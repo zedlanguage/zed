@@ -1,0 +1,429 @@
+//! Shared `O(V + E)` structural plan types, transitive function impurity mask, iterative effect
+//! classification, and backward-slice totality checks for `verify.rec_fuse_check`.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_precond.rs
+
+import ds.id.{fill_bools, set_bool};
+
+import intern.interner.{StringInterner, SymId};
+
+import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty};
+
+import verify.rec_fuse_check_emit.{collect_kind_children, node_inputs_or_empty};
+
+import verify.rec_fuse_check_precond_prim.{
+  EffectKind,
+  OptFuncId,
+  OptNodeId,
+  classify_node_effect,
+  effect_max,
+  type_contains_state,
+  value_def_empty,
+};
+
+import zir.arr.{OptInt, contains_int, get_int};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Result of classifying a region or node subtree effect (`#ok(eff)` or `#err(impure_node)`).
+type EffectRes = #ok(EffectKind) | #err(NodeId);
+
+/// Precomputed `O(1)` caller-region order and non-`TotalPure` prefix-sum index for batches.
+///
+/// Mirrors `rec_fuse_check_precond::CallerOrder`.
+struct CallerOrder { pos: Map(NodeId, int), non_total_prefix: [int] }
+
+/// Optional [CallerOrder].
+type OptCallerOrder = #none | #some(CallerOrder);
+
+/// Shared immutable analysis context for independent precondition verification.
+///
+/// Mirrors `rec_fuse_check_precond::PrecondCtx`.
+struct PrecondCtx {
+  module: ZirModule,
+  region_orders: [[NodeId]],
+  use_counts: [int],
+  remap_index: [OptInt],
+  keypath_regions: [bool],
+  func_impure: [bool],
+  interner: StringInterner,
+  caller_order: OptCallerOrder,
+}
+
+/// Verified structure of a TRMC list-building function (`TupleMake(head, rec)`).
+///
+/// Mirrors `rec_fuse_check_precond::TrmcListFuncInfo`.
+struct TrmcListFuncInfo {
+  body: RegionId,
+  gamma_node: NodeId,
+  rec_bi: int,
+  base_bi: int,
+  rec_br: RegionId,
+  base_br: RegionId,
+  call_node: NodeId,
+  ctor_node: NodeId,
+  nil_tag: SymId,
+  effect: EffectKind,
+}
+
+/// Verified structure of a tail-recursive list-folding consumer function.
+///
+/// Mirrors `rec_fuse_check_precond::FoldConsumerInfo`.
+struct FoldConsumerInfo {
+  body: RegionId,
+  base_br: RegionId,
+  rec_br: RegionId,
+  acc_slot: int,
+  base_acc_param: ValueId,
+  rec_acc_param: ValueId,
+  hd_node: NodeId,
+  hd_val: ValueId,
+  tl_node: NodeId,
+  tail_call: NodeId,
+  effect: EffectKind,
+}
+
+/// Verified structure of a TRMC stage-2 mapper function (`map_list_2(xs, extra...)`).
+///
+/// Mirrors `rec_fuse_check_precond::TrmcStage2Info`.
+struct TrmcStage2Info {
+  trmc: TrmcListFuncInfo,
+  base_extra_params: [ValueId],
+  rec_extra_params: [ValueId],
+  hd_node: NodeId,
+  hd_val: ValueId,
+  tl_node: NodeId,
+}
+
+/// Verified plan for replaying `#recDeforest`.
+///
+/// Mirrors `rec_fuse_check_precond::DeforestPlan`.
+struct DeforestPlan {
+  caller_func: FuncId,
+  caller_region: RegionId,
+  prod_call: NodeId,
+  cons_call: NodeId,
+  prod: TrmcListFuncInfo,
+  cons: FoldConsumerInfo,
+}
+
+/// Verified plan for replaying `#trmcStageFuse`.
+///
+/// Mirrors `rec_fuse_check_precond::TrmcStagePlan`.
+struct TrmcStagePlan {
+  caller_func: FuncId,
+  caller_region: RegionId,
+  stage1_call: NodeId,
+  stage2_call: NodeId,
+  stage1: TrmcListFuncInfo,
+  stage2: TrmcStage2Info,
+}
+
+/// Returns `true` iff any parameter of region [rid] carries a `State` type.
+local reg_has_state_param(m: ZirModule, rid: RegionId) -> bool {
+  reg = m.regions[rid] else #outOfBounds -> region_empty();
+  loop i {
+    initial .found = false;
+    while i < reg.params.len && !found;
+    pv = get_int(reg.params, i, -1);
+    found' = match zir_edge_fact(m, pv) { #some(ef) -> type_contains_state(ef.ty), #none -> false };
+  }.found
+}
+
+/// Scans one function [fid] for direct impurity and records reverse direct-call edges.
+local scan_func_impurity(m: ZirModule, fid: FuncId, impure_in: [bool], rev_in: [[int]]) -> ([bool], [[int]]) {
+  func = m.funcs[fid] else #outOfBounds -> func_def_empty();
+  empty_stk: [RegionId] = [];
+  empty_is: [int] = [];
+  empty_rev: [[int]] = [];
+  walk = loop {
+    initial .imp = impure_in;
+    initial .rev = rev_in;
+    initial stk: [RegionId] = [func.body];
+    while stk.len > 0;
+    (rest, rid) = stk.pop() else #empty -> (empty_stk, -1);
+    imp0 = if reg_has_state_param(m, rid) then set_bool(imp, fid, true) else imp;
+    reg = m.regions[rid] else #outOfBounds -> region_empty();
+    step = loop ni {
+      initial .im = imp0;
+      initial .rv = rev;
+      initial .st = rest;
+      while ni < reg.nodes.len;
+      nid = get_int(reg.nodes, ni, -1);
+      kind = (m.nodes[nid] else #outOfBounds -> node_empty()).kind;
+      (im1, rv1) = match kind {
+        #returnNode -> (set_bool(im, fid, true), rv),
+        #portCall(_, _) -> (set_bool(im, fid, true), rv),
+        #apply(#indirect) -> (set_bool(im, fid, true), rv),
+        #apply(#direct(c)) -> if c != fid && c >= 0 && c < rv.len {
+          cur = rv[c] else #outOfBounds -> empty_is;
+          (im, rv.set(c, cur.push(fid)) else #outOfBounds -> empty_rev)
+        } else { (im, rv) },
+        _ -> (im, rv),
+      };
+      im' = im1;
+      rv' = rv1;
+      kids = collect_kind_children(m, kind);
+      st' = loop ki {
+        initial .acc = st;
+        while ki < kids.len;
+        acc' = acc.push(get_int(kids, ki, -1));
+      }.acc;
+    };
+    imp' = step.im;
+    rev' = step.rv;
+    stk' = step.st;
+  };
+  (walk.imp, walk.rev)
+}
+
+/// Precomputes in strictly `O(V + E)` time whether each function directly or transitively performs an impure
+/// operation (`State`, `PortCall`, `Return`, or `Apply::Indirect`).
+///
+/// Mirrors `rec_fuse_check_precond::compute_func_impure_mask`.
+compute_func_impure_mask(m: ZirModule) -> [bool] {
+  fcount = m.funcs.len;
+  empty_is: [int] = [];
+  rev0 = loop i {
+    initial .acc: [[int]] = [];
+    while i < fcount;
+    acc' = acc.push(empty_is);
+  }.acc;
+  scanned = loop fid {
+    initial .imp = fill_bools(fcount, false);
+    initial .rev = rev0;
+    while fid < fcount;
+    (im1, rv1) = scan_func_impurity(m, fid, imp, rev);
+    imp' = im1;
+    rev' = rv1;
+  };
+  q0 = loop i {
+    initial .acc: [int] = [];
+    while i < fcount;
+    if scanned.imp[i] else #outOfBounds -> false {
+      acc' = acc.push(i);
+    };
+  }.acc;
+  loop {
+    initial .imp = scanned.imp;
+    initial q = q0;
+    while q.len > 0;
+    (rest, callee) = q.pop() else #empty -> (empty_is, -1);
+    callers = scanned.rev[callee] else #outOfBounds -> empty_is;
+    prop = loop ci {
+      initial .im = imp;
+      initial .qq = rest;
+      while ci < callers.len;
+      caller = get_int(callers, ci, -1);
+      if !(im[caller] else #outOfBounds -> true) {
+        im' = set_bool(im, caller, true);
+        qq' = qq.push(caller);
+      };
+    };
+    imp' = prop.im;
+    q' = prop.qq;
+  }.imp
+}
+
+/// Iteratively classifies the worst-case effect across every region on [init_stack].
+local classify_regions_stack(
+  m: ZirModule,
+  func_impure: [bool],
+  init_stack: [RegionId],
+  allowed_self: OptFuncId,
+  exempt_total: [NodeId],
+  init_worst: EffectKind,
+) -> EffectRes {
+  empty_stk: [RegionId] = [];
+  res = loop {
+    initial stk = init_stack;
+    initial .worst = init_worst;
+    initial .err_n: OptNodeId = #none;
+    while stk.len > 0 && err_n is #none;
+    (rest, rid) = stk.pop() else #empty -> (empty_stk, -1);
+    if reg_has_state_param(m, rid) {
+      err_n' = #some(0);
+    } else {
+      reg = m.regions[rid] else #outOfBounds -> region_empty();
+      step = loop ni {
+        initial .w = worst;
+        initial .st = rest;
+        initial .en: OptNodeId = #none;
+        while ni < reg.nodes.len && en is #none;
+        nid = get_int(reg.nodes, ni, -1);
+        eff = classify_node_effect(m, func_impure, nid, allowed_self, exempt_total);
+        if eff == #impure {
+          en' = #some(nid);
+        } else {
+          w' = effect_max(w, eff);
+          kids = collect_kind_children(m, (m.nodes[nid] else #outOfBounds -> node_empty()).kind);
+          st' = loop ki {
+            initial .acc = st;
+            while ki < kids.len;
+            acc' = acc.push(get_int(kids, ki, -1));
+          }.acc;
+        };
+      };
+      worst' = step.w;
+      stk' = step.st;
+      err_n' = step.en;
+    };
+  };
+  match res.err_n { #some(n) -> #err(n), #none -> #ok(res.worst) }
+}
+
+/// Iteratively classifies the worst-case effect across [root] and all child regions.
+///
+/// Mirrors `rec_fuse_check_precond::classify_region_effect`.
+classify_region_effect(
+  m: ZirModule,
+  func_impure: [bool],
+  root: RegionId,
+  allowed_self: OptFuncId,
+  exempt_total: [NodeId],
+) -> EffectRes = classify_regions_stack(m, func_impure, [root], allowed_self, exempt_total, #totalPure);
+
+/// Iteratively classifies the worst-case effect of [nid] and all its descendant regions.
+///
+/// Mirrors `rec_fuse_check_precond::classify_node_subtree_effect`.
+classify_node_subtree_effect(
+  m: ZirModule,
+  func_impure: [bool],
+  nid: NodeId,
+  allowed_self: OptFuncId,
+  exempt_total: [NodeId],
+) -> EffectRes {
+  eff = classify_node_effect(m, func_impure, nid, allowed_self, exempt_total);
+  if eff == #impure { #err(nid) } else {
+    kids = collect_kind_children(m, (m.nodes[nid] else #outOfBounds -> node_empty()).kind);
+    classify_regions_stack(m, func_impure, kids, allowed_self, exempt_total, eff)
+  }
+}
+
+/// Returns `true` iff every node in the intra-region backward slice of [roots] inside [region] (including
+/// nested child regions) is `#totalPure`.
+///
+/// Mirrors `rec_fuse_check_precond::backward_slice_is_total_pure`.
+backward_slice_is_total_pure(
+  m: ZirModule,
+  func_impure: [bool],
+  region: RegionId,
+  roots: [ValueId],
+  allowed_self: OptFuncId,
+  exempt_total: [NodeId],
+) -> bool {
+  empty_vs: [ValueId] = [];
+  loop {
+    initial seen: Set(NodeId) = Set();
+    initial work = roots;
+    initial .ok = true;
+    while work.len > 0 && ok;
+    (rest, vid) = work.pop() else #empty -> (empty_vs, -1);
+    def = m.values[vid] else #outOfBounds -> value_def_empty();
+    if def.region != region {
+      work' = rest;
+    } else {
+      match def.origin {
+        #nodeOutput(nid, _) -> if !seen.contains(nid) {
+          seen' = seen.insert(nid);
+          is_tot = match classify_node_subtree_effect(m, func_impure, nid, allowed_self, exempt_total) {
+            #ok(#totalPure) -> true,
+            _ -> false,
+          };
+          if !is_tot {
+            ok' = false;
+            work' = rest;
+          } else {
+            ins = node_inputs_or_empty(m, nid);
+            work' = loop ii {
+              initial .w = rest;
+              while ii < ins.len;
+              w' = w.push(get_int(ins, ii, -1));
+            }.w;
+          };
+        } else {
+          work' = rest;
+        },
+        #regionParam(_, _) -> {
+          work' = rest;
+        },
+      };
+    };
+  }.ok
+}
+
+/// Returns `true` iff any node or region inside [root] carries remap or keypath metadata.
+///
+/// Mirrors `rec_fuse_check_precond::region_has_metadata`.
+region_has_metadata(m: ZirModule, root: RegionId, remap_index: [OptInt], keypath_regions: [bool]) -> bool {
+  empty_stk: [RegionId] = [];
+  loop {
+    initial stk: [RegionId] = [root];
+    initial .found = false;
+    while stk.len > 0 && !found;
+    (rest, rid) = stk.pop() else #empty -> (empty_stk, -1);
+    if keypath_regions[rid] else #outOfBounds -> false {
+      found' = true;
+    } else {
+      reg = m.regions[rid] else #outOfBounds -> region_empty();
+      step = loop ni {
+        initial .f = false;
+        initial .st = rest;
+        while ni < reg.nodes.len && !f;
+        nid = get_int(reg.nodes, ni, -1);
+        has_rm = match remap_index[nid] else #outOfBounds -> #none { #some(_) -> true, #none -> false };
+        if has_rm {
+          f' = true;
+        } else {
+          kids = collect_kind_children(m, (m.nodes[nid] else #outOfBounds -> node_empty()).kind);
+          st' = loop ki {
+            initial .acc = st;
+            while ki < kids.len;
+            acc' = acc.push(get_int(kids, ki, -1));
+          }.acc;
+        };
+      };
+      found' = step.f;
+      stk' = step.st;
+    };
+  }.found
+}
+
+/// Returns `true` iff [root] or any descendant references [target] outside [allowed_node].
+///
+/// Mirrors `rec_fuse_check_precond::region_uses_val_except`.
+region_uses_val_except(m: ZirModule, root: RegionId, target: ValueId, allowed_node: OptNodeId) -> bool {
+  empty_stk: [RegionId] = [];
+  loop {
+    initial stk: [RegionId] = [root];
+    initial .found = false;
+    while stk.len > 0 && !found;
+    (rest, rid) = stk.pop() else #empty -> (empty_stk, -1);
+    reg = m.regions[rid] else #outOfBounds -> region_empty();
+    if rid != root && contains_int(reg.results, target) {
+      found' = true;
+    } else {
+      step = loop ni {
+        initial .f = false;
+        initial .st = rest;
+        while ni < reg.nodes.len && !f;
+        nid = get_int(reg.nodes, ni, -1);
+        is_allowed = match allowed_node { #some(an) -> an == nid, #none -> false };
+        if !is_allowed && contains_int(node_inputs_or_empty(m, nid), target) {
+          f' = true;
+        } else {
+          kids = collect_kind_children(m, (m.nodes[nid] else #outOfBounds -> node_empty()).kind);
+          st' = loop ki {
+            initial .acc = st;
+            while ki < kids.len;
+            acc' = acc.push(get_int(kids, ki, -1));
+          }.acc;
+        };
+      };
+      found' = step.f;
+      stk' = step.st;
+    };
+  }.found
+}

@@ -1,0 +1,374 @@
+//! Strictly iterative pattern matching and single-step leftmost-outermost rewrite application for Rung 3
+//! (`design/04-06 §3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung3.rs (`apply_one_rewrite_iter`, `match_pattern`) 1-to-1.
+
+import intern.interner.{SymId};
+
+import verify.discharge.expr_eq.{proof_expr_eq, proof_val_eq};
+
+import verify.discharge.expr_ops.{
+  ExprEnv,
+  OptProofExpr,
+  default_proof_expr,
+  expr_env_get,
+  expr_env_new,
+  expr_env_set,
+  pe_binary,
+  pe_call,
+  pe_unary,
+  sym_list_contains,
+};
+
+import verify.discharge.expr_util.{subst_expr};
+
+import verify.discharge.types.{RewriteLawSpec};
+
+import verify.proof_kernel.expr.{BinOp, ProofExpr, UnOp, binop_eq, unop_eq};
+
+import verify.proof_kernel.term.{LawId};
+
+/// Optional [ExprEnv] returned by [match_pattern].
+///
+/// ## Variants
+/// - [#envNone]: pattern did not match target expression.
+/// - [#envSome(ExprEnv)]: consistent binder instantiation map.
+type OptExprEnv = #envNone | #envSome(ExprEnv);
+
+/// Payload for call reconstruction on the iterative rewrite stack.
+///
+/// ## Fields
+/// - [func]: function [SymId].
+/// - [arity]: number of arguments to slice off output stack.
+local struct RwCallRebuild { func: SymId, arity: int }
+
+/// Stack step for strictly iterative [apply_one_rewrite_iter].
+///
+/// ## Variants
+/// - [#rwVisit(ProofExpr)]: test rewrite rules or descend into children.
+/// - [#rwRebuildUnary(UnOp)]: pop 1 child and rebuild unary node.
+/// - [#rwRebuildBinary(BinOp)]: pop rhs/lhs and rebuild binary node.
+/// - [#rwRebuildCall(RwCallRebuild)]: collect trailing args and rebuild call.
+local type RwStep = #rwVisit(ProofExpr)
+  | #rwRebuildUnary(UnOp)
+  | #rwRebuildBinary(BinOp)
+  | #rwRebuildCall(RwCallRebuild);
+
+/// Mutable state for [apply_one_rewrite_iter].
+///
+/// ## Fields
+/// - [applied]: becomes `true` once the first effective rewrite fires.
+/// - [stk]: active rewrite traversal stack.
+/// - [out]: rebuilt expression stack.
+local struct RwState { applied: bool, stk: [RwStep], out: [ProofExpr] }
+
+/// Pattern/target pair on the iterative [match_pattern] stack.
+///
+/// ## Fields
+/// - [pat]: pattern subexpression.
+/// - [target]: target subexpression.
+local struct PatPair { pat: ProofExpr, target: ProofExpr }
+
+/// Mutable state for strictly iterative [match_pattern].
+///
+/// ## Fields
+/// - [stk]: remaining pattern/target pairs to unify.
+/// - [env]: accumulated binder substitution map.
+/// - [ok]: `false` once any structural or binding conflict occurs.
+local struct MatchState { stk: [PatPair], env: ExprEnv, ok: bool }
+
+/// Pops the final [ProofExpr] from [stk], returning the prefix slice.
+///
+/// ## Params
+/// - [stk]: expression stack.
+///
+/// ## Returns
+/// Remaining prefix slice.
+local pop_expr(stk: [ProofExpr]) -> [ProofExpr] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    loop i {
+      initial .out: [ProofExpr] = [];
+      while i < n - 1;
+      el: ProofExpr = stk[i] else #outOfBounds -> default_proof_expr();
+      out' = out.push(el);
+    }.out
+  }
+}
+
+/// Splits the trailing [count] expressions off [stk] into `.prefix` and `.tail`.
+///
+/// ## Params
+/// - [stk]: expression stack.
+/// - [count]: number of trailing elements to split off.
+///
+/// ## Returns
+/// Dot-exposed `.prefix` and `.tail` slices.
+local split_expr_tail(stk: [ProofExpr], count: int) {
+  start = if stk.len > count then stk.len - count else 0;
+  .prefix = loop i {
+    initial .out: [ProofExpr] = [];
+    while i < start;
+    el: ProofExpr = stk[i] else #outOfBounds -> default_proof_expr();
+    out' = out.push(el);
+  }.out;
+  .tail = loop i {
+    initial .out: [ProofExpr] = [];
+    while start + i < stk.len;
+    el: ProofExpr = stk[start + i] else #outOfBounds -> default_proof_expr();
+    out' = out.push(el);
+  }.out;
+}
+
+/// Pops the final [PatPair] from [stk], returning the prefix slice.
+///
+/// ## Params
+/// - [stk]: pattern-matching worklist stack.
+///
+/// ## Returns
+/// Remaining prefix slice.
+local pop_pat_pair(stk: [PatPair]) -> [PatPair] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    def_p = PatPair(pat: default_proof_expr(), target: default_proof_expr());
+    loop i {
+      initial .out: [PatPair] = [];
+      while i < n - 1;
+      el = stk[i] else #outOfBounds -> def_p;
+      out' = out.push(el);
+    }.out
+  }
+}
+
+/// Matches one compound (`Unary`, `Binary`, `Call`) [PatPair] against [rest] and [env].
+///
+/// ## Params
+/// - [cur]: popped pattern/target pair.
+/// - [rest]: remaining pairs stack.
+/// - [env]: accumulated binder map.
+///
+/// ## Returns
+/// Updated [MatchState].
+local step_match_compound(cur: PatPair, rest: [PatPair], env: ExprEnv) -> MatchState = match cur.pat {
+  #unary(u1) -> match cur.target {
+    #unary(u2) -> if unop_eq(u1.op, u2.op) {
+      MatchState(stk: rest.push(PatPair(pat: u1.arg, target: u2.arg)), env:, ok: true)
+    } else { MatchState(stk: rest, env:, ok: false) },
+    _ -> MatchState(stk: rest, env:, ok: false),
+  },
+  #binary(b1) -> match cur.target {
+    #binary(b2) -> if binop_eq(b1.op, b2.op) {
+      s1 = rest.push(PatPair(pat: b1.lhs, target: b2.lhs));
+      MatchState(stk: s1.push(PatPair(pat: b1.rhs, target: b2.rhs)), env:, ok: true)
+    } else { MatchState(stk: rest, env:, ok: false) },
+    _ -> MatchState(stk: rest, env:, ok: false),
+  },
+  #call(c1) -> match cur.target {
+    #call(c2) -> if c1.func.raw == c2.func.raw && c1.args.len == c2.args.len {
+      s1 = loop i {
+        initial .s = rest;
+        while i < c1.args.len;
+        a1: ProofExpr = c1.args[i] else #outOfBounds -> default_proof_expr();
+        a2: ProofExpr = c2.args[i] else #outOfBounds -> default_proof_expr();
+        s' = s.push(PatPair(pat: a1, target: a2));
+      }.s;
+      MatchState(stk: s1, env:, ok: true)
+    } else { MatchState(stk: rest, env:, ok: false) },
+    _ -> MatchState(stk: rest, env:, ok: false),
+  },
+  _ -> MatchState(stk: rest, env:, ok: false),
+};
+
+/// Matches one [PatPair] (`Var`, `Val`, or compound) against [binders].
+///
+/// ## Params
+/// - [cur]: popped pattern/target pair.
+/// - [rest]: remaining pairs stack.
+/// - [env]: accumulated binder map.
+/// - [binders]: universally quantified pattern variable [SymId]s.
+///
+/// ## Returns
+/// Updated [MatchState].
+local step_match_pair(
+  cur: PatPair,
+  rest: [PatPair],
+  env: ExprEnv,
+  binders: [SymId],
+) -> MatchState = match cur.pat {
+  #var(sym) -> if sym_list_contains(binders, sym) {
+    match expr_env_get(env, sym) {
+      #peSome(prev) -> MatchState(stk: rest, env:, ok: proof_expr_eq(prev, cur.target)),
+      #peNone -> MatchState(stk: rest, env: expr_env_set(env, sym, cur.target), ok: true),
+    }
+  } else {
+    same_var = match cur.target { #var(s2) -> sym.raw == s2.raw, _ -> false };
+    MatchState(stk: rest, env:, ok: same_var)
+  },
+  #val(v1) -> {
+    same_val = match cur.target { #val(v2) -> proof_val_eq(v1, v2), _ -> false };
+    MatchState(stk: rest, env:, ok: same_val)
+  },
+  _ -> step_match_compound(cur, rest, env),
+};
+
+/// Matches pattern [pat] against [target] under universally quantified [binders].
+///
+/// Mirrors `rung3.rs::match_pattern` 1-to-1 strictly iteratively.
+///
+/// ## Params
+/// - [pat]: left-hand rule pattern.
+/// - [target]: candidate subexpression.
+/// - [binders]: universally quantified pattern variable [SymId]s.
+///
+/// ## Returns
+/// `#envSome(bindings)` on consistent match, or `#envNone`.
+match_pattern(pat: ProofExpr, target: ProofExpr, binders: [SymId]) -> OptExprEnv {
+  def_p = PatPair(pat: default_proof_expr(), target: default_proof_expr());
+  fin = loop {
+    initial .st: MatchState = MatchState(stk: [PatPair(pat:, target:)], env: expr_env_new(), ok: true);
+    while st.ok && st.stk.len > 0;
+    cur = st.stk[st.stk.len - 1] else #outOfBounds -> def_p;
+    st' = step_match_pair(cur, pop_pat_pair(st.stk), st.env, binders);
+  }.st;
+  if fin.ok then #envSome(fin.env) else #envNone
+}
+
+/// Pops the final [RwStep] from [stk], returning the prefix slice.
+///
+/// ## Params
+/// - [stk]: rewrite traversal stack.
+///
+/// ## Returns
+/// Remaining prefix slice.
+local pop_rw_step(stk: [RwStep]) -> [RwStep] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    def_s: RwStep = #rwRebuildUnary(#not);
+    loop i {
+      initial .out: [RwStep] = [];
+      while i < n - 1;
+      el: RwStep = stk[i] else #outOfBounds -> def_s;
+      out' = out.push(el);
+    }.out
+  }
+}
+
+/// Attempts all [rules] at [node], returning `#peSome(next)` on the first effective rewrite.
+///
+/// ## Params
+/// - [node]: candidate redex.
+/// - [rules]: ordered rewrite laws.
+///
+/// ## Returns
+/// `#peSome(rewritten)` if a rule fired and changed [node], else `#peNone`.
+local try_rules_at_node(node: ProofExpr, rules: [RewriteLawSpec]) -> OptProofExpr {
+  def_rule = RewriteLawSpec(
+    id: LawId(raw: 0),
+    binders: [],
+    lhs: default_proof_expr(),
+    rhs: default_proof_expr(),
+  );
+  loop i {
+    initial .hit: OptProofExpr = #peNone;
+    initial found = false;
+    while !found && i < rules.len;
+    rule = rules[i] else #outOfBounds -> def_rule;
+    match match_pattern(rule.lhs, node, rule.binders) {
+      #envSome(binding) -> {
+        next = subst_expr(rule.rhs, binding);
+        if !proof_expr_eq(next, node) {
+          hit' = #peSome(next);
+          found' = true;
+        };
+      },
+      #envNone -> {
+        found' = false;
+      },
+    };
+  }.hit
+}
+
+/// Processes one `#rwVisit(node)` step during [apply_one_rewrite_iter].
+///
+/// ## Params
+/// - [node]: visited expression node.
+/// - [rules]: rewrite rule list.
+/// - [rest]: remaining rewrite stack.
+/// - [st]: current rewrite state.
+///
+/// ## Returns
+/// Updated [RwState].
+local step_rw_visit(node: ProofExpr, rules: [RewriteLawSpec], rest: [RwStep], st: RwState) -> RwState {
+  fired = if !st.applied then try_rules_at_node(node, rules) else #peNone;
+  match fired {
+    #peSome(next) -> RwState(applied: true, stk: rest, out: st.out.push(next)),
+    #peNone -> match node {
+      #unary(u) -> RwState(
+        applied: st.applied,
+        stk: rest.push(#rwRebuildUnary(u.op)).push(#rwVisit(u.arg)),
+        out: st.out,
+      ),
+      #binary(b) -> RwState(
+        applied: st.applied,
+        stk: rest.push(#rwRebuildBinary(b.op)).push(#rwVisit(b.rhs)).push(#rwVisit(b.lhs)),
+        out: st.out,
+      ),
+      #call(c) -> {
+        s0 = rest.push(#rwRebuildCall(RwCallRebuild(func: c.func, arity: c.args.len)));
+        s1 = loop i {
+          initial .s = s0;
+          while i < c.args.len;
+          arg: ProofExpr = c.args[c.args.len - 1 - i] else #outOfBounds -> default_proof_expr();
+          s' = s.push(#rwVisit(arg));
+        }.s;
+        RwState(applied: st.applied, stk: s1, out: st.out)
+      },
+      _ -> RwState(applied: st.applied, stk: rest, out: st.out.push(node)),
+    },
+  }
+}
+
+/// Strictly iterative first-match single-step rewrite across [root].
+///
+/// Mirrors `rung3.rs::apply_one_rewrite_iter` 1-to-1.
+///
+/// ## Params
+/// - [root]: expression tree to rewrite.
+/// - [rules]: weakly term-acyclic rewrite rules.
+///
+/// ## Returns
+/// `#peSome(next)` if a rule fired, or `#peNone` at normal form.
+apply_one_rewrite_iter(root: ProofExpr, rules: [RewriteLawSpec]) -> OptProofExpr {
+  def_s: RwStep = #rwRebuildUnary(#not);
+  fin = loop {
+    initial .st: RwState = RwState(applied: false, stk: [#rwVisit(root)], out: []);
+    while st.stk.len > 0;
+    step: RwStep = st.stk[st.stk.len - 1] else #outOfBounds -> def_s;
+    rest = pop_rw_step(st.stk);
+    st' = match step {
+      #rwVisit(node) -> step_rw_visit(node, rules, rest, st),
+      #rwRebuildUnary(op) -> if st.out.len == 0 {
+        RwState(applied: st.applied, stk: rest, out: st.out)
+      } else {
+        a: ProofExpr = st.out[st.out.len - 1] else #outOfBounds -> default_proof_expr();
+        RwState(applied: st.applied, stk: rest, out: pop_expr(st.out).push(pe_unary(op, a)))
+      },
+      #rwRebuildBinary(op) -> if st.out.len < 2 {
+        RwState(applied: st.applied, stk: rest, out: st.out)
+      } else {
+        r: ProofExpr = st.out[st.out.len - 1] else #outOfBounds -> default_proof_expr();
+        o1 = pop_expr(st.out);
+        l: ProofExpr = o1[o1.len - 1] else #outOfBounds -> default_proof_expr();
+        o2 = pop_expr(o1);
+        RwState(applied: st.applied, stk: rest, out: o2.push(pe_binary(op, l, r)))
+      },
+      #rwRebuildCall(cr) -> {
+        sp = split_expr_tail(st.out, cr.arity);
+        RwState(applied: st.applied, stk: rest, out: sp.prefix.push(pe_call(cr.func, sp.tail)))
+      },
+    };
+  }.st;
+  if fin.applied && fin.out.len > 0 {
+    #peSome(fin.out[fin.out.len - 1] else #outOfBounds -> default_proof_expr())
+  } else { #peNone }
+}

@@ -1,0 +1,400 @@
+//! Post-ordered certificate term DAG types, constants, carrier sorts, totality and `@cryptosafe` secret-taint
+//! lattices for `verify.egraph_verify`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/term.rs and the top-level constants in
+//! `crates/zed-verify/src/egraph_verify.rs`.
+
+import num.rat.{Rat};
+
+/// Binary certificate kind discriminant for `EGraphCert` (`12`).
+///
+/// ## Returns
+/// Kind tag `12`.
+kind_egraph_cert() -> int = 12;
+
+/// Framed BLAKE3 domain tag for whole `EGraphCert` canonical digests.
+///
+/// ## Returns
+/// Domain string `"zed.verify.egraph_cert.v1"`.
+egraph_cert_hash_tag() -> Utf8String = "zed.verify.egraph_cert.v1";
+
+/// Framed BLAKE3 domain tag for canonical certificate term DAG digests.
+///
+/// ## Returns
+/// Domain string `"zed.verify.egraph_term.v1"`.
+egraph_term_hash_tag() -> Utf8String = "zed.verify.egraph_term.v1";
+
+/// Sentinel step reference inside congruence proofs indicating identical children (`u32::MAX`).
+///
+/// ## Returns
+/// `4294967295`.
+self_equal_step() -> int = 4294967295;
+
+/// Anti-OOM hard cap on terms inside one `EGraphCert` (`250_000`).
+///
+/// ## Returns
+/// `250000`.
+max_cert_terms() -> int = 250000;
+
+/// Anti-OOM hard cap on proof steps inside one `EGraphCert` (`500_000`).
+///
+/// ## Returns
+/// `500000`.
+max_cert_steps() -> int = 500000;
+
+/// Anti-OOM hard cap on operand arity of a single `AcMulti` or `Op` term (`4_096`).
+///
+/// ## Returns
+/// `4096`.
+max_cert_arity() -> int = 4096;
+
+/// Anti-OOM hard cap on child-proof references or transitivity chain length (`65_536`).
+///
+/// ## Returns
+/// `65536`.
+max_cert_chain_len() -> int = 65536;
+
+/// Anti-OOM hard cap on preserved ZIR version-rank entries (`250_000`).
+///
+/// ## Returns
+/// `250000`.
+max_cert_preserved_versions() -> int = 250000;
+
+/// Carrier sort attached to every node and variable in an `EGraphCert`.
+///
+/// ## Variants
+/// - [#csInt]: exact unbounded integer (`1`).
+/// - [#csRat]: exact canonical rational (`2`).
+/// - [#csF64]: IEEE 754 `f64` (`3`).
+/// - [#csF32]: IEEE 754 `f32` (`4`).
+/// - [#csBool]: boolean (`5`).
+/// - [#csOpaque]: unconstrained or custom-operator carrier (`6`).
+type CertSort = #csInt | #csRat | #csF64 | #csF32 | #csBool | #csOpaque;
+
+/// Optional [CertSort] lookup result.
+type OptCertSort = #none | #some(CertSort);
+
+/// Static fault/trap totality classification for a [CertNode] term.
+///
+/// ## Variants
+/// - [#tfTotal]: guaranteed total (`0`).
+/// - [#tfMayFault]: may produce a failure atom (`1`).
+type TotalityFact = #tfTotal | #tfMayFault;
+
+/// Monotone `@cryptosafe` secret-taint lattice value for a term or e-class.
+///
+/// ## Variants
+/// - [#stPublic]: public data (`0`).
+/// - [#stSecret]: secret-tainted data (`1`).
+type SecretTaint = #stPublic | #stSecret;
+
+/// Unary operator discriminant inside a certificate term DAG (`1..=9`).
+type CertUnaryOp = #cuNeg | #cuNot | #cuBitNot | #cuAbs | #cuExp | #cuLog | #cuSin | #cuCos | #cuWipe;
+
+/// Non-AC binary operator discriminant inside a certificate term DAG (`1..=12`).
+type CertBinOp = #cbSub
+  | #cbDiv
+  | #cbMod
+  | #cbPow
+  | #cbShl
+  | #cbShr
+  | #cbEq
+  | #cbNe
+  | #cbLt
+  | #cbLe
+  | #cbGt
+  | #cbGe;
+
+/// Associative-commutative n-ary operator discriminant inside a certificate term DAG (`1..=11`).
+type CertAcOp = #caAdd
+  | #caMul
+  | #caBitAnd
+  | #caBitOr
+  | #caBitXor
+  | #caMin
+  | #caMax
+  | #caAnd
+  | #caOr
+  | #caSetUnion
+  | #caSetInter;
+
+/// Payload for `#cnUnary`.
+///
+/// ## Fields
+/// - [op]: unary operator.
+/// - [arg]: operand `CertTermId`.
+struct CertUnaryNode { op: CertUnaryOp, arg: int }
+
+/// Payload for `#cnBinary`.
+///
+/// ## Fields
+/// - [op]: binary operator.
+/// - [lhs]: left operand `CertTermId`.
+/// - [rhs]: right operand `CertTermId`.
+struct CertBinaryNode { op: CertBinOp, lhs: int, rhs: int }
+
+/// Payload for `#cnAcMulti`.
+///
+/// ## Fields
+/// - [op]: associative-commutative operator.
+/// - [args]: ordered operand `CertTermId`s (`args.len >= 1`).
+struct CertAcNode { op: CertAcOp, args: [int] }
+
+/// Payload for `#cnCtSelect`.
+///
+/// ## Fields
+/// - [cond]: selector condition `CertTermId`.
+/// - [then_val]: value selected when condition holds.
+/// - [else_val]: value selected when condition does not hold.
+struct CertCtSelectNode { cond: int, then_val: int, else_val: int }
+
+/// Payload for `#cnOp`.
+///
+/// ## Fields
+/// - [tag]: stable operator discriminant.
+/// - [args]: ordered operand `CertTermId`s.
+struct CertOpNode { tag: int, args: [int] }
+
+/// One node inside a strictly post-ordered certificate term DAG (`child < i`).
+///
+/// Mirrors `CertNode` 1-to-1; float literals store canonical IEEE bit patterns.
+type CertNode = #cnConstInt(int)
+  | #cnConstRat(Rat)
+  | #cnConstF64(int)
+  | #cnConstF32(int)
+  | #cnConstBool(bool)
+  | #cnVar(int)
+  | #cnUnary(CertUnaryNode)
+  | #cnBinary(CertBinaryNode)
+  | #cnAcMulti(CertAcNode)
+  | #cnCtSelect(CertCtSelectNode)
+  | #cnOp(CertOpNode);
+
+/// Encodes [s] as its canonical wire tag (`1..=6`).
+///
+/// ## Params
+/// - [s]: carrier sort.
+///
+/// ## Returns
+/// Byte tag in `1..=6`.
+cert_sort_tag(s: CertSort) -> int = match s {
+  #csInt -> 1,
+  #csRat -> 2,
+  #csF64 -> 3,
+  #csF32 -> 4,
+  #csBool -> 5,
+  #csOpaque -> 6,
+};
+
+/// Decodes a canonical wire tag (`1..=6`) into [CertSort].
+///
+/// ## Params
+/// - [tag]: candidate byte tag.
+///
+/// ## Returns
+/// `#some(sort)` or `#none`.
+cert_sort_from_tag(tag: int) -> OptCertSort = match tag {
+  1 -> #some(#csInt),
+  2 -> #some(#csRat),
+  3 -> #some(#csF64),
+  4 -> #some(#csF32),
+  5 -> #some(#csBool),
+  6 -> #some(#csOpaque),
+  _ -> #none,
+};
+
+/// Returns `true` iff [s] is an IEEE floating-point carrier (`#csF64` or `#csF32`).
+///
+/// ## Params
+/// - [s]: carrier sort.
+///
+/// ## Returns
+/// `true` for float sorts.
+cert_sort_is_float(s: CertSort) -> bool = match s { #csF64 -> true, #csF32 -> true, _ -> false };
+
+/// Returns `true` iff [s] is a numeric carrier (`Int`, `Rat`, `F64`, `F32`).
+///
+/// ## Params
+/// - [s]: carrier sort.
+///
+/// ## Returns
+/// `true` for numeric sorts.
+cert_sort_is_numeric(s: CertSort) -> bool = match s {
+  #csInt -> true,
+  #csRat -> true,
+  #csF64 -> true,
+  #csF32 -> true,
+  _ -> false,
+};
+
+/// Checks exact equality of two [CertSort] values.
+///
+/// ## Params
+/// - [a]: first sort.
+/// - [b]: second sort.
+///
+/// ## Returns
+/// `true` iff `a == b`.
+cert_sort_eq(a: CertSort, b: CertSort) -> bool = cert_sort_tag(a) == cert_sort_tag(b);
+
+/// Monotone join of two totality facts (`#tfMayFault` dominates `#tfTotal`).
+///
+/// ## Params
+/// - [a]: first totality fact.
+/// - [b]: second totality fact.
+///
+/// ## Returns
+/// Joined [TotalityFact].
+totality_join(a: TotalityFact, b: TotalityFact) -> TotalityFact = match a {
+  #tfTotal -> b,
+  #tfMayFault -> #tfMayFault,
+};
+
+/// Monotone join of two secret-taint facts (`#stSecret` dominates `#stPublic`).
+///
+/// ## Params
+/// - [a]: first taint fact.
+/// - [b]: second taint fact.
+///
+/// ## Returns
+/// Joined [SecretTaint].
+secret_taint_join(a: SecretTaint, b: SecretTaint) -> SecretTaint = match a {
+  #stPublic -> b,
+  #stSecret -> #stSecret,
+};
+
+/// Returns `true` iff [t] is `#stSecret`.
+///
+/// ## Params
+/// - [t]: secret taint value.
+///
+/// ## Returns
+/// `true` when secret.
+secret_taint_is_secret(t: SecretTaint) -> bool = match t { #stSecret -> true, #stPublic -> false };
+
+/// Encodes [op] as its canonical wire tag (`1..=9`).
+///
+/// ## Params
+/// - [op]: unary operator.
+///
+/// ## Returns
+/// Tag in `1..=9`.
+cert_unary_tag(op: CertUnaryOp) -> int = match op {
+  #cuNeg -> 1,
+  #cuNot -> 2,
+  #cuBitNot -> 3,
+  #cuAbs -> 4,
+  #cuExp -> 5,
+  #cuLog -> 6,
+  #cuSin -> 7,
+  #cuCos -> 8,
+  #cuWipe -> 9,
+};
+
+/// Decodes a wire tag (`1..=9`) into [CertUnaryOp].
+///
+/// ## Params
+/// - [tag]: candidate byte tag.
+///
+/// ## Returns
+/// `#some(op)` or `#none`.
+cert_unary_from_tag(tag: int) -> #none | #some(CertUnaryOp) = match tag {
+  1 -> #some(#cuNeg),
+  2 -> #some(#cuNot),
+  3 -> #some(#cuBitNot),
+  4 -> #some(#cuAbs),
+  5 -> #some(#cuExp),
+  6 -> #some(#cuLog),
+  7 -> #some(#cuSin),
+  8 -> #some(#cuCos),
+  9 -> #some(#cuWipe),
+  _ -> #none,
+};
+
+/// Encodes [op] as its canonical wire tag (`1..=12`).
+///
+/// ## Params
+/// - [op]: binary operator.
+///
+/// ## Returns
+/// Tag in `1..=12`.
+cert_bin_tag(op: CertBinOp) -> int = match op {
+  #cbSub -> 1,
+  #cbDiv -> 2,
+  #cbMod -> 3,
+  #cbPow -> 4,
+  #cbShl -> 5,
+  #cbShr -> 6,
+  #cbEq -> 7,
+  #cbNe -> 8,
+  #cbLt -> 9,
+  #cbLe -> 10,
+  #cbGt -> 11,
+  #cbGe -> 12,
+};
+
+/// Decodes a wire tag (`1..=12`) into [CertBinOp].
+///
+/// ## Params
+/// - [tag]: candidate byte tag.
+///
+/// ## Returns
+/// `#some(op)` or `#none`.
+cert_bin_from_tag(tag: int) -> #none | #some(CertBinOp) = match tag {
+  1 -> #some(#cbSub),
+  2 -> #some(#cbDiv),
+  3 -> #some(#cbMod),
+  4 -> #some(#cbPow),
+  5 -> #some(#cbShl),
+  6 -> #some(#cbShr),
+  7 -> #some(#cbEq),
+  8 -> #some(#cbNe),
+  9 -> #some(#cbLt),
+  10 -> #some(#cbLe),
+  11 -> #some(#cbGt),
+  12 -> #some(#cbGe),
+  _ -> #none,
+};
+
+/// Encodes [op] as its canonical wire tag (`1..=11`).
+///
+/// ## Params
+/// - [op]: AC operator.
+///
+/// ## Returns
+/// Tag in `1..=11`.
+cert_ac_tag(op: CertAcOp) -> int = match op {
+  #caAdd -> 1,
+  #caMul -> 2,
+  #caBitAnd -> 3,
+  #caBitOr -> 4,
+  #caBitXor -> 5,
+  #caMin -> 6,
+  #caMax -> 7,
+  #caAnd -> 8,
+  #caOr -> 9,
+  #caSetUnion -> 10,
+  #caSetInter -> 11,
+};
+
+/// Decodes a wire tag (`1..=11`) into [CertAcOp].
+///
+/// ## Params
+/// - [tag]: candidate byte tag.
+///
+/// ## Returns
+/// `#some(op)` or `#none`.
+cert_ac_from_tag(tag: int) -> #none | #some(CertAcOp) = match tag {
+  1 -> #some(#caAdd),
+  2 -> #some(#caMul),
+  3 -> #some(#caBitAnd),
+  4 -> #some(#caBitOr),
+  5 -> #some(#caBitXor),
+  6 -> #some(#caMin),
+  7 -> #some(#caMax),
+  8 -> #some(#caAnd),
+  9 -> #some(#caOr),
+  10 -> #some(#caSetUnion),
+  11 -> #some(#caSetInter),
+  _ -> #none,
+};

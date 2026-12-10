@@ -1,0 +1,308 @@
+//! Independent Phase-2 (`OneSidedJoin`) soundness verifier and deterministic replayer.
+//!
+//! Mirrors: crates/zed-verify/src/stream_fuse_check_replay.rs
+//!
+//! Verifies that every lowered `StreamJoin`/`StreamSemijoin` probes an indexed right-hand `Arrangement` from
+//! a single-use, non-output, non-stateful ephemeral left stream (either directly or by bypassing a redundant
+//! single-use `IdentityKey` left `Arrangement` in the same region, wave scope, and order).
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import verify.stream_fuse_check_types.{
+  OptStageId,
+  ReplayPlanRes,
+  StreamFuseCheckError,
+  StreamFuseStep,
+  compact_with_redirects,
+  order_tag_eq,
+  stream_fuse_step_default,
+  stream_stage_default,
+};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.stream_ir.{StageJoinInfo, StreamPlan, StreamStage, StreamStageKind, stage_use_counts};
+
+import zir.stream_ir_ops.{stream_effect_is_impure};
+
+/// Shared verification context for Phase-2 one-sided join lowering.
+///
+/// ## Fields
+/// - [plan]: Phase-2 input plan.
+/// - [uses]: per-stage consumer reference counts.
+/// - [is_output]: observable plan output mask.
+/// - [redirect]: active redirect table (`-1` = not redirected).
+local struct OneSidedCtx { plan: StreamPlan, uses: [int], is_output: [bool], redirect: [int] }
+
+/// Optional left-arrangement bypass `(arr_idx, ephemeral_stream_id)`.
+///
+/// ## Variants
+/// - [#none]: direct ephemeral left stream without eliminating an arrangement.
+/// - [#some(int, int)]: `(arr_idx, ephemeral_stream_id)` to redirect and eliminate.
+local type OptElimArr = #none | #some(int, int);
+
+/// Result of [verify_one_sided_left].
+local type VerifyLeftRes = #ok(OptElimArr) | #err(StreamFuseCheckError);
+
+/// Verified Phase-2 rewrite target `(join_idx, opt_elim)`.
+///
+/// ## Fields
+/// - [j_i]: index of the `StreamJoin` or `StreamSemijoin` stage to mark one-sided.
+/// - [opt_elim]: optional bypassed left `Arrangement` redirect.
+local struct OneSidedTarget { j_i: int, opt_elim: OptElimArr }
+
+/// Result of [verify_one_sided_step].
+local type VerifyOneSidedRes = #ok(OneSidedTarget) | #err(StreamFuseCheckError);
+
+/// Extracted operands of a target join or semijoin stage.
+///
+/// ## Fields
+/// - [left]: left input stage id.
+/// - [right]: right input stage id.
+/// - [already_one_sided]: current `one_sided_left_ephemeral` flag.
+local struct JoinOperands { left: int, right: int, already_one_sided: bool }
+
+/// Returns `true` iff [kind] carries persistent internal state or scope transitions that disqualify it as an
+/// ephemeral unindexed left probe stream.
+///
+/// ## Params
+/// - [kind]: stage operator payload.
+///
+/// ## Returns
+/// `true` for `Arrangement`, `Integrate`, `Delay`, `EnterScope`, `LeaveScope`, or `NestedFixFeedback`.
+local is_stateful_stage_kind(kind: StreamStageKind) -> bool = match kind {
+  #arrangement(_) -> true,
+  #integrate(_) -> true,
+  #delay(_, _) -> true,
+  #enterScope(_, _) -> true,
+  #leaveScope(_) -> true,
+  #nestedFixFeedback(_, _) -> true,
+  _ -> false,
+};
+
+/// Verifies the ephemeral left-operand invariant for a `OneSidedJoin` witness.
+///
+/// ## Params
+/// - [ctx]: Phase-2 verification context.
+/// - [j_i]: target join stage index.
+/// - [left_id]: actual left input stage id on the join stage.
+/// - [right_id]: actual right input stage id on the join stage.
+/// - [ephemeral_stream]: declared ephemeral left stream stage id.
+/// - [eliminated_arrangement]: optional bypassed `IdentityKey` left arrangement id.
+/// - [step_idx]: zero-based global step index for diagnostics.
+///
+/// ## Returns
+/// `#ok(OptElimArr)` or `#err(#invalidOneSidedJoin(step_idx, reason))`.
+local verify_one_sided_left(
+  ctx: OneSidedCtx,
+  j_i: int,
+  left_id: int,
+  right_id: int,
+  ephemeral_stream: int,
+  eliminated_arrangement: OptStageId,
+  step_idx: int,
+) -> VerifyLeftRes {
+  n = ctx.plan.stages.len;
+  def_s = stream_stage_default();
+  join_s = ctx.plan.stages[j_i] else #outOfBounds -> def_s;
+  eph_s = ctx.plan.stages[ephemeral_stream] else #outOfBounds -> def_s;
+  match eliminated_arrangement {
+    #some(arr_id) -> {
+      arr_s = if arr_id >= 0 && arr_id < n { ctx.plan.stages[arr_id] else #outOfBounds -> def_s } else {
+        def_s
+      };
+      is_id_arr = match arr_s.kind {
+        #arrangement(a) -> a.input == ephemeral_stream
+          && match a.key_extractor { #identityKey -> true, _ -> false },
+        _ -> false,
+      };
+      arr_ok = arr_id >= 0
+        && arr_id < n
+        && arr_id == left_id
+        && arr_id != right_id
+        && get_int(ctx.uses, arr_id, 0) == 1
+        && !get_bool(ctx.is_output, arr_id, true)
+        && get_int(ctx.redirect, arr_id, -1) < 0
+        && !is_stateful_stage_kind(eph_s.kind)
+        && arr_s.region_id == join_s.region_id
+        && arr_s.scope == join_s.scope
+        && order_tag_eq(arr_s.order, join_s.order)
+        && !stream_effect_is_impure(arr_s.effect)
+        && is_id_arr;
+      if !arr_ok {
+        reason = "eliminated left arrangement must be non-impure single-use IdentityKey "
+          ++ "in same region/scope/order over non-stateful stream";
+        #err(#invalidOneSidedJoin(step_idx, reason))
+      } else { #ok(#some(arr_id, ephemeral_stream)) }
+    },
+    #none -> {
+      direct_ok = left_id == ephemeral_stream
+        && get_int(ctx.uses, ephemeral_stream, 0) == 1
+        && !get_bool(ctx.is_output, ephemeral_stream, true)
+        && eph_s.region_id == join_s.region_id
+        && eph_s.scope == join_s.scope
+        && !is_stateful_stage_kind(eph_s.kind);
+      if !direct_ok {
+        #err(
+          #invalidOneSidedJoin(
+            step_idx,
+            "direct ephemeral left stream must be single-use, same region/scope, and non-stateful",
+          ),
+        )
+      } else { #ok(#none) }
+    },
+  }
+}
+
+/// Verifies a single Phase-2 `OneSidedJoin` step against [ctx] and [touched_join].
+///
+/// ## Params
+/// - [ctx]: Phase-2 verification context.
+/// - [touched_join]: mask of join stages already lowered in Phase 2.
+/// - [step]: candidate certificate step.
+/// - [step_idx]: zero-based global step index for diagnostics.
+///
+/// ## Returns
+/// `#ok(OneSidedTarget)` or `#err(StreamFuseCheckError)`.
+local verify_one_sided_step(
+  ctx: OneSidedCtx,
+  touched_join: [bool],
+  step: StreamFuseStep,
+  step_idx: int,
+) -> VerifyOneSidedRes {
+  n = ctx.plan.stages.len;
+  def_s = stream_stage_default();
+  match step.kind {
+    #oneSidedJoin(os) -> {
+      j_i = os.join_stage;
+      r_i = os.indexed_arrangement;
+      e_i = os.ephemeral_stream;
+      if j_i < 0
+        || j_i >= n
+        || r_i < 0
+        || r_i >= n
+        || e_i < 0
+        || e_i >= n
+        || get_bool(touched_join, j_i, true) {
+        #err(#invalidOneSidedJoin(step_idx, "join or operand stage out of bounds or already rewritten"))
+      } else {
+        r_st = ctx.plan.stages[r_i] else #outOfBounds -> def_s;
+        right_is_arr = match r_st.kind { #arrangement(_) -> true, _ -> false };
+        if !right_is_arr {
+          #err(#invalidOneSidedJoin(step_idx, "right operand must be an indexed Arrangement"))
+        } else {
+          j_st = ctx.plan.stages[j_i] else #outOfBounds -> def_s;
+          ops_res: #ok(JoinOperands) | #err(StreamFuseCheckError) = match j_st.kind {
+            #streamJoin(j) -> if !os.is_semijoin {
+              #ok(JoinOperands(left: j.left, right: j.right, already_one_sided: j.one_sided_left_ephemeral))
+            } else {
+              #err(#invalidOneSidedJoin(step_idx, "target stage kind does not match OneSidedJoin witness"))
+            },
+            #streamSemijoin(j) -> if os.is_semijoin {
+              #ok(JoinOperands(left: j.left, right: j.right, already_one_sided: j.one_sided_left_ephemeral))
+            } else {
+              #err(#invalidOneSidedJoin(step_idx, "target stage kind does not match OneSidedJoin witness"))
+            },
+            _ -> #err(
+              #invalidOneSidedJoin(step_idx, "target stage kind does not match OneSidedJoin witness"),
+            ),
+          };
+          match ops_res {
+            #err(e) -> #err(e),
+            #ok(ops) -> if ops.already_one_sided || ops.right != r_i {
+              #err(#invalidOneSidedJoin(step_idx, "join already one-sided or right arrangement id mismatch"))
+            } else {
+              match verify_one_sided_left(
+                ctx,
+                j_i,
+                ops.left,
+                ops.right,
+                e_i,
+                os.eliminated_arrangement,
+                step_idx,
+              ) {
+                #err(e) -> #err(e),
+                #ok(opt_elim) -> #ok(OneSidedTarget(j_i:, opt_elim:)),
+              }
+            },
+          }
+        }
+      }
+    },
+    _ -> #err(#outOfOrderPhase(step_idx)),
+  }
+}
+
+/// Marks a `StreamJoin` or `StreamSemijoin` stage's `one_sided_left_ephemeral` flag `true`.
+///
+/// ## Params
+/// - [st]: target join or semijoin stage.
+///
+/// ## Returns
+/// Updated [StreamStage] with `one_sided_left_ephemeral = true`.
+local mark_stage_one_sided(st: StreamStage) -> StreamStage {
+  nk = match st.kind {
+    #streamJoin(j) -> #streamJoin(
+      StageJoinInfo(left: j.left, right: j.right, one_sided_left_ephemeral: true),
+    ),
+    #streamSemijoin(j) -> #streamSemijoin(
+      StageJoinInfo(left: j.left, right: j.right, one_sided_left_ephemeral: true),
+    ),
+    other -> other,
+  };
+  st with { kind = nk }
+}
+
+/// Replays Phase-2 `OneSidedJoin` steps `steps[start_idx..end_idx]` over [plan].
+///
+/// ## Params
+/// - [plan]: plan entering Phase 2.
+/// - [steps]: full certificate step array.
+/// - [start_idx]: inclusive start index of Phase-2 slice.
+/// - [end_idx]: exclusive end index of Phase-2 slice.
+///
+/// ## Returns
+/// `#ok(compacted_plan)` or `#err(StreamFuseCheckError)`.
+replay_phase_one_sided(
+  plan: StreamPlan,
+  steps: [StreamFuseStep],
+  start_idx: int,
+  end_idx: int,
+) -> ReplayPlanRes {
+  n = plan.stages.len;
+  uses = stage_use_counts(plan);
+  is_output = loop i {
+    initial .mask = fill_bools(n, false);
+    while i < plan.outputs.len;
+    mask' = set_bool(mask, get_int(plan.outputs, i, -1), true);
+  }.mask;
+  def_s = stream_stage_default();
+  def_step = stream_fuse_step_default();
+  empty_st: [StreamStage] = [];
+  res = loop offset {
+    initial .stages = plan.stages;
+    initial .redirect = fill_ints(n, -1);
+    initial .touched = fill_bools(n, false);
+    initial .err: #ok | #err(StreamFuseCheckError) = #ok;
+    while start_idx + offset < end_idx && match err { #ok -> true, _ -> false };
+    step_idx = start_idx + offset;
+    step = steps[step_idx] else #outOfBounds -> def_step;
+    ctx = OneSidedCtx(plan:, uses:, is_output:, redirect:);
+    match verify_one_sided_step(ctx, touched, step, step_idx) {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      #ok(t) -> {
+        next_red = match t.opt_elim { #none -> redirect, #some(a_i, eph) -> set_int(redirect, a_i, eph) };
+        old_j = stages[t.j_i] else #outOfBounds -> def_s;
+        stages' = stages.set(t.j_i, mark_stage_one_sided(old_j)) else #outOfBounds -> empty_st;
+        redirect' = next_red;
+        touched' = set_bool(touched, t.j_i, true);
+      },
+    };
+  };
+  match res.err {
+    #err(e) -> #err(e),
+    #ok -> #ok(compact_with_redirects(StreamPlan(stages: res.stages, outputs: plan.outputs), res.redirect)),
+  }
+}

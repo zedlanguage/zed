@@ -1,0 +1,331 @@
+//! Value-Hole TRMC structural linearity verification and `#trmcStageFuse` precondition checker.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_precond_trmc.rs
+
+import intern.interner.{SymId};
+
+import verify.codec_int.{arr_eq_int};
+
+import verify.fuse_check.zir_eq.{func_def_empty, region_empty};
+
+import verify.rec_fuse_check_emit.{node_inputs_or_empty, topo_nodes};
+
+import verify.rec_fuse_check_precond.{
+  PrecondCtx,
+  TrmcListFuncInfo,
+  TrmcStage2Info,
+  TrmcStagePlan,
+  backward_slice_is_total_pure,
+  classify_node_subtree_effect,
+  classify_region_effect,
+};
+
+import verify.rec_fuse_check_precond_pair.{
+  PrecondUnitRes,
+  check_caller_pair_order_pos,
+  check_trmc_stage_failure_safety,
+  verify_direct_call_pair,
+};
+
+import verify.rec_fuse_check_precond_prim.{OptNodeId};
+
+import verify.rec_fuse_check_precond_trmc_match.{
+  extract_cons_unpack,
+  find_structural_cons_tail,
+  find_structural_pred_nil,
+  match_nil_gamma_dispatch,
+  match_trmc_list_struct,
+  nil_dispatch_body_ok,
+};
+
+import verify.rec_fuse_check_types.{
+  RecFuseCheckError,
+  RecFuseWitness,
+  err_fail,
+  err_impure,
+  err_trmc,
+  err_witness,
+};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.ir.{Region};
+
+import zir.ir_ids.{FuncId, NodeId};
+
+/// Result of verifying a TRMC list-building function.
+type TrmcListRes = #ok(TrmcListFuncInfo) | #err(RecFuseCheckError);
+
+/// Result of verifying a `#trmcStageFuse` plan.
+type TrmcStagePlanRes = #ok(TrmcStagePlan) | #err(RecFuseCheckError);
+
+/// Result of verifying a TRMC stage-2 mapper function.
+local type TrmcStage2Res = #ok(TrmcStage2Info) | #err(RecFuseCheckError);
+
+/// Enforces that producer pre-`Gamma` header, recursive-call args, and post-call nodes are `TotalPure`.
+///
+/// Mirrors `rec_fuse_check_precond_trmc::check_trmc_producer_control_totality`.
+local check_trmc_producer_control_totality(
+  ctx: PrecondCtx,
+  fid: FuncId,
+  info: TrmcListFuncInfo,
+  call_pos: int,
+  pred_nil: OptNodeId,
+  cons_tl: OptNodeId,
+  step_index: int,
+) -> PrecondUnitRes {
+  m = ctx.module;
+  fi = ctx.func_impure;
+  hdr_ex: [NodeId] = match pred_nil { #some(n) -> [n], #none -> [] };
+  bo = topo_nodes(ctx.region_orders, info.body);
+  hdr_len = if bo.len > 0 then bo.len - 1 else 0;
+  hdr_ok = loop i {
+    initial .ok = true;
+    while i < hdr_len && ok;
+    nid = get_int(bo, i, -1);
+    ok' = match classify_node_subtree_effect(m, fi, nid, #some(fid), hdr_ex) {
+      #ok(#totalPure) -> true,
+      _ -> false,
+    };
+  }.ok;
+  if !hdr_ok { #err(err_fail(step_index, "may-fail op in TRMC pre-Gamma header")) } else {
+    call_ins = node_inputs_or_empty(m, info.call_node);
+    tl_ex: [NodeId] = match cons_tl { #some(n) -> [n], #none -> [] };
+    if !backward_slice_is_total_pure(m, fi, info.rec_br, call_ins, #some(fid), tl_ex) {
+      #err(err_fail(step_index, "may-fail op in TRMC recursive-call args"))
+    } else {
+      ro = topo_nodes(ctx.region_orders, info.rec_br);
+      post_ok = loop {
+        initial i = call_pos + 1;
+        initial .ok = true;
+        while i < ro.len && ok;
+        nid = get_int(ro, i, -1);
+        ok' = match classify_node_subtree_effect(m, fi, nid, #some(fid), []) {
+          #ok(#totalPure) -> true,
+          _ -> false,
+        };
+        i' = i + 1;
+      }.ok;
+      if !post_ok { #err(err_fail(step_index, "may-fail op after recursive call in TRMC branch")) } else {
+        #ok
+      }
+    }
+  }
+}
+
+/// Verifies Value-Hole TRMC list-builder linearity and control totality for function [fid].
+///
+/// Mirrors `rec_fuse_check_precond_trmc::verify_trmc_list_func`.
+verify_trmc_list_func(ctx: PrecondCtx, fid: FuncId, step_index: int) -> TrmcListRes {
+  if fid < 0 || fid >= ctx.module.funcs.len {
+    #err(err_trmc(step_index, "invalid Value-Hole TRMC list-builder linearity or base nil atom"))
+  } else {
+    body = (ctx.module.funcs[fid] else #outOfBounds -> func_def_empty()).body;
+    match classify_region_effect(ctx.module, ctx.func_impure, body, #some(fid), []) {
+      #err(node) -> #err(err_impure(step_index, node)),
+      #ok(raw_eff) -> match match_trmc_list_struct(ctx, fid, body, raw_eff) {
+        #none -> #err(
+          err_trmc(step_index, "invalid Value-Hole TRMC list-builder linearity or base nil atom"),
+        ),
+        #some(hit) -> {
+          pred_nil = find_structural_pred_nil(ctx, body, hit.info.gamma_node, hit.info.nil_tag);
+          cons_tl = find_structural_cons_tail(ctx, body, hit.info);
+          match check_trmc_producer_control_totality(
+            ctx,
+            fid,
+            hit.info,
+            hit.call_pos,
+            pred_nil,
+            cons_tl,
+            step_index,
+          ) {
+            #err(e) -> #err(e),
+            #ok -> if raw_eff == #mayFailPure {
+              exempt: [NodeId] = match pred_nil {
+                #some(pn) -> [hit.base_nil_node, pn],
+                #none -> [hit.base_nil_node],
+              };
+              refined = match classify_region_effect(ctx.module, ctx.func_impure, body, #some(fid), exempt) {
+                #ok(e) -> e,
+                #err(_) -> raw_eff,
+              };
+              #ok(hit.info with { effect = refined })
+            } else { #ok(hit.info) },
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Matches the stage-2 TRMC mapper `Gamma` forwarding, cons unpack, and recursive-call wiring.
+///
+/// Mirrors `rec_fuse_check_precond_trmc::match_trmc_stage2_struct`.
+local match_trmc_stage2_struct(ctx: PrecondCtx, trmc: TrmcListFuncInfo, body_reg: Region) -> #none
+  | #some(TrmcStage2Info) {
+  m = ctx.module;
+  uc = ctx.use_counts;
+  g_ins = node_inputs_or_empty(m, trmc.gamma_node);
+  base_reg = m.regions[trmc.base_br] else #outOfBounds -> region_empty();
+  rec_reg = m.regions[trmc.rec_br] else #outOfBounds -> region_empty();
+  if g_ins.len < 1 || body_reg.params.len < 1 || base_reg.params.len < 1 || rec_reg.params.len < 1 {
+    #none
+  } else {
+    g_fwds = slice_ints(g_ins, 1, g_ins.len - 1);
+    xs_fwd = get_int(rec_reg.params, 0, -1);
+    match extract_cons_unpack(m, ctx.region_orders, trmc.rec_br, xs_fwd, trmc.call_node) {
+      #none -> #none,
+      #some(cu) -> {
+        call_ins = node_inputs_or_empty(m, trmc.call_node);
+        extras_one = loop {
+          initial i = 1;
+          initial .ok = true;
+          while i < body_reg.params.len && ok;
+          ok' = get_int(uc, get_int(body_reg.params, i, -1), 0) == 1;
+          i' = i + 1;
+        }.ok;
+        rec_extra = slice_ints(rec_reg.params, 1, rec_reg.params.len - 1);
+        call_extra = if call_ins.len > 0 then slice_ints(call_ins, 1, call_ins.len - 1) else [];
+        ok = arr_eq_int(g_fwds, body_reg.params)
+          && get_int(uc, get_int(body_reg.params, 0, -1), 0) == 2
+          && extras_one
+          && get_int(uc, get_int(base_reg.params, 0, -1), 0) == 0
+          && call_ins.len == body_reg.params.len
+          && get_int(call_ins, 0, -1) == cu.tl_val
+          && arr_eq_int(call_extra, rec_extra)
+          && get_int(uc, xs_fwd, 0) == 2
+          && get_int(uc, cu.tl_val, 0) == 1;
+        if ok {
+          #some(
+            TrmcStage2Info(
+              trmc:,
+              base_extra_params: slice_ints(base_reg.params, 1, base_reg.params.len - 1),
+              rec_extra_params: rec_extra,
+              hd_node: cu.hd_node,
+              hd_val: cu.hd_val,
+              tl_node: cu.tl_node,
+            ),
+          )
+        } else { #none }
+      },
+    }
+  }
+}
+
+/// Verifies the stage-2 TRMC mapper function [fid] against stage-1's [expected_nil] atom.
+///
+/// Mirrors `rec_fuse_check_precond_trmc::verify_trmc_stage2_func`.
+local verify_trmc_stage2_func(
+  ctx: PrecondCtx,
+  fid: FuncId,
+  expected_nil: SymId,
+  step_index: int,
+) -> TrmcStage2Res {
+  match verify_trmc_list_func(ctx, fid, step_index) {
+    #err(e) -> #err(e),
+    #ok(trmc) -> {
+      body_reg = ctx.module.regions[trmc.body] else #outOfBounds -> region_empty();
+      p0 = get_int(body_reg.params, 0, -1);
+      match match_nil_gamma_dispatch(ctx.module, trmc.gamma_node, p0, expected_nil) {
+        #none -> #err(err_fail(step_index, "stage2 nil sentinel does not match stage1 base atom")),
+        #some(hit) -> {
+          eq_bi = if hit.is_eq then 1 else 0;
+          if eq_bi != trmc.base_bi {
+            #err(err_fail(step_index, "stage2 nil branch polarity disagrees with TRMC base branch"))
+          } else if !nil_dispatch_body_ok(ctx.module, ctx.use_counts, trmc.body, hit.pred_node, hit.opt_nil) {
+            #err(err_trmc(step_index, "stage2 body contains dropped pre-Gamma nodes or captured predicate"))
+          } else {
+            match match_trmc_stage2_struct(ctx, trmc, body_reg) {
+              #none -> #err(
+                err_trmc(step_index, "invalid stage2 Gamma forwarding, cons unpack, or recursive args"),
+              ),
+              #some(stage2_info) -> if stage2_info.trmc.effect == #mayFailPure {
+                base_reg = ctx.module.regions[stage2_info.trmc.base_br] else #outOfBounds -> region_empty();
+                base_nil = get_int(base_reg.nodes, 0, -1);
+                ex: [NodeId] = match hit.opt_nil {
+                  #some(nc) -> [base_nil, nc.node, stage2_info.hd_node, stage2_info.tl_node],
+                  #none -> [base_nil, stage2_info.hd_node, stage2_info.tl_node],
+                };
+                ref_eff = match classify_region_effect(
+                  ctx.module,
+                  ctx.func_impure,
+                  stage2_info.trmc.body,
+                  #some(fid),
+                  ex,
+                ) {
+                  #ok(e) -> e,
+                  #err(_) -> stage2_info.trmc.effect,
+                };
+                #ok(stage2_info with { trmc = stage2_info.trmc with { effect = ref_eff } })
+              } else { #ok(stage2_info) },
+            }
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Verifies all soundness preconditions for `#witTrmcStage`.
+///
+/// Mirrors `rec_fuse_check_precond_trmc::verify_trmc_stage_precond`.
+verify_trmc_stage_precond(
+  ctx: PrecondCtx,
+  witness: RecFuseWitness,
+  step_index: int,
+) -> TrmcStagePlanRes = match witness {
+  #witTrmcStage(w) -> if w.hole_field_index != 1 {
+    #err(err_trmc(step_index, "TRMC stage fusion requires hole_field_index == 1"))
+  } else if w.deforested_allocs != 1 {
+    #err(err_witness(step_index, "TrmcStageFuse deforested_allocs must equal 1"))
+  } else {
+    match verify_direct_call_pair(
+      ctx.module,
+      ctx.use_counts,
+      w.caller_func,
+      w.caller_region,
+      w.stage1_func,
+      w.stage2_func,
+      w.stage1_call,
+      w.stage2_call,
+      w.intermediate_value,
+      0,
+      step_index,
+    ) {
+      #err(e) -> #err(e),
+      #ok -> match verify_trmc_list_func(ctx, w.stage1_func, step_index) {
+        #err(e) -> #err(e),
+        #ok(stage1) -> match verify_trmc_stage2_func(ctx, w.stage2_func, stage1.nil_tag, step_index) {
+          #err(e) -> #err(e),
+          #ok(stage2) -> match check_trmc_stage_failure_safety(ctx, stage1, stage2, step_index) {
+            #err(e) -> #err(e),
+            #ok -> match check_caller_pair_order_pos(
+              ctx.module,
+              ctx.region_orders,
+              ctx.func_impure,
+              ctx.caller_order,
+              w.caller_region,
+              w.stage1_call,
+              w.stage2_call,
+              stage1.effect,
+              step_index,
+            ) {
+              #err(e) -> #err(e),
+              #ok -> #ok(
+                TrmcStagePlan(
+                  caller_func: w.caller_func,
+                  caller_region: w.caller_region,
+                  stage1_call: w.stage1_call,
+                  stage2_call: w.stage2_call,
+                  stage1:,
+                  stage2:,
+                ),
+              ),
+            },
+          },
+        },
+      },
+    }
+  },
+  _ -> #err(err_witness(step_index, "expected TrmcStageFuse witness")),
+};

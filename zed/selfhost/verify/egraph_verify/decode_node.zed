@@ -1,0 +1,377 @@
+//! Canonical low-level binary decoding primitives and [CertNode] arena decoder for
+//! `verify.egraph_verify.decode`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/decode.rs (low-level primitives and node decoder).
+
+import verify.codec.{
+  ReadInt,
+  Reader,
+  reader_byte,
+  reader_count_min,
+  reader_int,
+  reader_offset,
+  reader_take,
+  reader_u32v,
+};
+
+import verify.egraph_verify.error.{EGraphVerifyError, LimitErr};
+
+import verify.egraph_verify.term.{
+  CertAcNode,
+  CertBinaryNode,
+  CertCtSelectNode,
+  CertNode,
+  CertOpNode,
+  CertUnaryNode,
+  cert_ac_from_tag,
+  cert_bin_from_tag,
+  cert_unary_from_tag,
+  max_cert_arity,
+  max_cert_terms,
+};
+
+import verify.egraph_verify.term_ops.{canon_f32_bits, canon_f64_bits};
+
+import verify.egraph_verify.types.{CertRewriteSafety, safety_from_tag};
+
+import num.rat.{rat_zero};
+
+import verify.codec_int.{rat_den_zed, rat_new_zed, rat_num_zed};
+
+import zir.bytes.{le_bytes_to_uint};
+
+/// Decoded integer paired with updated [Reader] under [EGraphVerifyError].
+type EgIntRes = #ok(ReadInt) | #err(EGraphVerifyError);
+
+/// Decoded boolean paired with updated [Reader].
+///
+/// ## Fields
+/// - [val]: decoded boolean value.
+/// - [reader]: advanced reader.
+struct ReadBool { val: bool, reader: Reader }
+
+/// Decoded [CertRewriteSafety] paired with updated [Reader].
+///
+/// ## Fields
+/// - [val]: decoded safety class.
+/// - [reader]: advanced reader.
+struct ReadSafety { val: CertRewriteSafety, reader: Reader }
+
+/// Decoded `u32` array paired with updated [Reader].
+///
+/// ## Fields
+/// - [vals]: decoded `u32` integers.
+/// - [reader]: advanced reader.
+struct ReadU32Vec { vals: [int], reader: Reader }
+
+/// Decoded [CertNode] paired with updated [Reader].
+///
+/// ## Fields
+/// - [node]: decoded term node.
+/// - [reader]: advanced reader.
+struct ReadNode { node: CertNode, reader: Reader }
+
+/// Decoded term arena paired with updated [Reader].
+///
+/// ## Fields
+/// - [terms]: decoded term array.
+/// - [reader]: advanced reader.
+struct ReadTerms { terms: [CertNode], reader: Reader }
+
+/// Reads a bounded count enforcing both `reader_count_min` and explicit [limit].
+///
+/// ## Params
+/// - [r]: active reader.
+/// - [min_elem_bytes]: minimum wire bytes per element.
+/// - [limit]: anti-OOM hard cap.
+/// - [field]: field name for diagnostics.
+///
+/// ## Returns
+/// `#ok(ReadInt)` or `#err(EGraphVerifyError)`.
+read_capped_count(
+  r: Reader,
+  min_elem_bytes: int,
+  limit: int,
+  field: Utf8String,
+) -> EgIntRes = match reader_count_min(r, min_elem_bytes) {
+  #err(ce) -> #err(#egCodec(ce)),
+  #ok(res) -> if res.val > limit { #err(#egLimitExceeded(LimitErr(field:, count: res.val, limit:))) } else {
+    #ok(res)
+  },
+};
+
+/// Decodes a canonical `0`/`1` boolean byte.
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadBool)` or `#err(EGraphVerifyError)`.
+read_bool(r: Reader) -> #ok(ReadBool) | #err(EGraphVerifyError) {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(ce) -> #err(#egCodec(ce)),
+    #ok(rb) -> if rb.val == 0 { #ok(ReadBool(val: false, reader: rb.reader)) } else if rb.val == 1 {
+      #ok(ReadBool(val: true, reader: rb.reader))
+    } else { #err(#egCodec(#invalidTag(rb.val, off))) },
+  }
+}
+
+/// Decodes a canonical [CertRewriteSafety] discriminant byte.
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadSafety)` or `#err(EGraphVerifyError)`.
+read_safety(r: Reader) -> #ok(ReadSafety) | #err(EGraphVerifyError) {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(ce) -> #err(#egCodec(ce)),
+    #ok(rb) -> match safety_from_tag(rb.val) {
+      #none -> #err(#egCodec(#invalidTag(rb.val, off))),
+      #some(s) -> #ok(ReadSafety(val: s, reader: rb.reader)),
+    },
+  }
+}
+
+/// Decodes a length-prefixed vector of `u32` varints capped at [limit].
+///
+/// ## Params
+/// - [r]: active reader.
+/// - [limit]: anti-OOM cap.
+/// - [field]: diagnostic field name.
+///
+/// ## Returns
+/// `#ok(ReadU32Vec)` or `#err(EGraphVerifyError)`.
+read_u32_vec(r: Reader, limit: int, field: Utf8String) -> #ok(ReadU32Vec)
+  | #err(EGraphVerifyError) = match read_capped_count(r, 1, limit, field) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .vals: [int] = [];
+      initial .err: #ok | #err(EGraphVerifyError) = #ok;
+      while i < cnt.val && match err { #ok -> true, _ -> false };
+      match reader_u32v(cur) {
+        #err(ce) -> {
+          err' = #err(#egCodec(ce));
+        },
+        #ok(rv) -> {
+          cur' = rv.reader;
+          vals' = vals.push(rv.val);
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadU32Vec(vals: st.vals, reader: st.cur)) }
+  },
+};
+
+/// Decodes a canonical reduced rational (`den > 0`, `gcd(|num|, den) == 1`).
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadNode)` or `#err(#egNonCanonicalRat(offset))`.
+local read_canonical_rat(r: Reader) -> #ok(ReadNode) | #err(EGraphVerifyError) {
+  rat_off = reader_offset(r);
+  match reader_int(r) {
+    #err(ce) -> #err(#egCodec(ce)),
+    #ok(rn) -> match reader_int(rn.reader) {
+      #err(ce) -> #err(#egCodec(ce)),
+      #ok(rd) -> if rd.val <= 0 { #err(#egNonCanonicalRat(rat_off)) } else {
+        rat = rat_new_zed(rn.val, rd.val) else #divByZero -> rat_zero();
+        if rat_num_zed(rat) != rn.val || rat_den_zed(rat) != rd.val {
+          #err(#egNonCanonicalRat(rat_off))
+        } else { #ok(ReadNode(node: #cnConstRat(rat), reader: rd.reader)) }
+      },
+    },
+  }
+}
+
+/// Decodes a canonical 64-bit IEEE float (`CanonF64` NaN canonicalization check).
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadNode)` or `#err(#egNonCanonicalFloat(offset))`.
+local read_canonical_f64(r: Reader) -> #ok(ReadNode) | #err(EGraphVerifyError) {
+  f_off = reader_offset(r);
+  match reader_take(r, 8) {
+    #err(ce) -> #err(#egCodec(ce)),
+    #ok(tb) -> {
+      bits = le_bytes_to_uint(tb.bytes, 0, 8);
+      if canon_f64_bits(bits) != bits { #err(#egNonCanonicalFloat(f_off)) } else {
+        #ok(ReadNode(node: #cnConstF64(bits), reader: tb.reader))
+      }
+    },
+  }
+}
+
+/// Decodes a canonical 32-bit IEEE float (`CanonF32` NaN canonicalization check).
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadNode)` or `#err(#egNonCanonicalFloat(offset))`.
+local read_canonical_f32(r: Reader) -> #ok(ReadNode) | #err(EGraphVerifyError) {
+  f_off = reader_offset(r);
+  match reader_take(r, 4) {
+    #err(ce) -> #err(#egCodec(ce)),
+    #ok(tb) -> {
+      bits = le_bytes_to_uint(tb.bytes, 0, 4);
+      if canon_f32_bits(bits) != bits { #err(#egNonCanonicalFloat(f_off)) } else {
+        #ok(ReadNode(node: #cnConstF32(bits), reader: tb.reader))
+      }
+    },
+  }
+}
+
+/// Decodes a compound [CertNode] with tag `7..=11`.
+///
+/// ## Params
+/// - [r]: reader immediately after the tag byte.
+/// - [tag]: node discriminant tag.
+/// - [off]: byte offset of [tag].
+///
+/// ## Returns
+/// `#ok(ReadNode)` or `#err(EGraphVerifyError)`.
+local read_compound_node(r: Reader, tag: int, off: int) -> #ok(ReadNode)
+  | #err(EGraphVerifyError) = match tag {
+  7 -> {
+    op_off = reader_offset(r);
+    match reader_byte(r) {
+      #err(ce) -> #err(#egCodec(ce)),
+      #ok(rb) -> match cert_unary_from_tag(rb.val) {
+        #none -> #err(#egCodec(#invalidTag(rb.val, op_off))),
+        #some(op) -> match reader_u32v(rb.reader) {
+          #err(ce) -> #err(#egCodec(ce)),
+          #ok(ra) -> #ok(ReadNode(node: #cnUnary(CertUnaryNode(op:, arg: ra.val)), reader: ra.reader)),
+        },
+      },
+    }
+  },
+  8 -> {
+    op_off = reader_offset(r);
+    match reader_byte(r) {
+      #err(ce) -> #err(#egCodec(ce)),
+      #ok(rb) -> match cert_bin_from_tag(rb.val) {
+        #none -> #err(#egCodec(#invalidTag(rb.val, op_off))),
+        #some(op) -> match reader_u32v(rb.reader) {
+          #err(ce) -> #err(#egCodec(ce)),
+          #ok(ra) -> match reader_u32v(ra.reader) {
+            #err(ce) -> #err(#egCodec(ce)),
+            #ok(rb2) -> #ok(
+              ReadNode(node: #cnBinary(CertBinaryNode(op:, lhs: ra.val, rhs: rb2.val)), reader: rb2.reader),
+            ),
+          },
+        },
+      },
+    }
+  },
+  9 -> {
+    op_off = reader_offset(r);
+    match reader_byte(r) {
+      #err(ce) -> #err(#egCodec(ce)),
+      #ok(rb) -> match cert_ac_from_tag(rb.val) {
+        #none -> #err(#egCodec(#invalidTag(rb.val, op_off))),
+        #some(op) -> match read_u32_vec(rb.reader, max_cert_arity(), "ac_args") {
+          #err(e) -> #err(e),
+          #ok(rv) -> #ok(ReadNode(node: #cnAcMulti(CertAcNode(op:, args: rv.vals)), reader: rv.reader)),
+        },
+      },
+    }
+  },
+  10 -> match reader_u32v(r) {
+    #err(ce) -> #err(#egCodec(ce)),
+    #ok(rc) -> match reader_u32v(rc.reader) {
+      #err(ce) -> #err(#egCodec(ce)),
+      #ok(rt) -> match reader_u32v(rt.reader) {
+        #err(ce) -> #err(#egCodec(ce)),
+        #ok(re) -> #ok(
+          ReadNode(
+            node: #cnCtSelect(CertCtSelectNode(cond: rc.val, then_val: rt.val, else_val: re.val)),
+            reader: re.reader,
+          ),
+        ),
+      },
+    },
+  },
+  11 -> match reader_u32v(r) {
+    #err(ce) -> #err(#egCodec(ce)),
+    #ok(rt) -> match read_u32_vec(rt.reader, max_cert_arity(), "op_args") {
+      #err(e) -> #err(e),
+      #ok(rv) -> #ok(ReadNode(node: #cnOp(CertOpNode(tag: rt.val, args: rv.vals)), reader: rv.reader)),
+    },
+  },
+  _ -> #err(#egCodec(#invalidTag(tag, off))),
+};
+
+/// Decodes one [CertNode] from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadNode)` or `#err(EGraphVerifyError)`.
+read_node(r: Reader) -> #ok(ReadNode) | #err(EGraphVerifyError) {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(ce) -> #err(#egCodec(ce)),
+    #ok(rb) -> match rb.val {
+      1 -> match reader_int(rb.reader) {
+        #err(ce) -> #err(#egCodec(ce)),
+        #ok(ri) -> #ok(ReadNode(node: #cnConstInt(ri.val), reader: ri.reader)),
+      },
+      2 -> read_canonical_rat(rb.reader),
+      3 -> read_canonical_f64(rb.reader),
+      4 -> read_canonical_f32(rb.reader),
+      5 -> match read_bool(rb.reader) {
+        #err(e) -> #err(e),
+        #ok(b) -> #ok(ReadNode(node: #cnConstBool(b.val), reader: b.reader)),
+      },
+      6 -> match reader_u32v(rb.reader) {
+        #err(ce) -> #err(#egCodec(ce)),
+        #ok(rv) -> #ok(ReadNode(node: #cnVar(rv.val), reader: rv.reader)),
+      },
+      _ -> read_compound_node(rb.reader, rb.val, off),
+    },
+  }
+}
+
+/// Reads the length-prefixed term arena capped at `max_cert_terms()`.
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadTerms)` or `#err(EGraphVerifyError)`.
+read_terms(r: Reader) -> #ok(ReadTerms) | #err(EGraphVerifyError) = match read_capped_count(
+  r,
+  2,
+  max_cert_terms(),
+  "terms",
+) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .terms: [CertNode] = [];
+      initial .err: #ok | #err(EGraphVerifyError) = #ok;
+      while i < cnt.val && match err { #ok -> true, _ -> false };
+      match read_node(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(rn) -> {
+          cur' = rn.reader;
+          terms' = terms.push(rn.node);
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadTerms(terms: st.terms, reader: st.cur)) }
+  },
+};

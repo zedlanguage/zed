@@ -1,0 +1,299 @@
+//! All-28-law algebraic rewrite dispatcher and linear side-condition obligation checker.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay.rs
+//!
+//! Factored into `verify.law_replay.dispatch` so `verify.law_replay.incremental` and top-level
+//! `verify.law_replay` share `dispatch_law` and `check_linear_obligations` in a strictly acyclic module DAG.
+
+import hash.hasher.{hasher_hash_bytes};
+
+import intern.interner.{StringInterner};
+
+import verify.cert.{AlgebraLawId, LinearWitness, linear_witness_default};
+
+import verify.cert_codec_enc.{write_problem};
+
+import verify.cert_validate.{verify_linear_witness};
+
+import verify.codec.{writer_into_bytes, writer_new};
+
+import verify.law_replay.error.{LawReplayContext, LawReplayError};
+
+import verify.law_replay.group_a1.{replay_identity_reindex, replay_reindex_fusion};
+
+import verify.law_replay.group_a1_fam.{replay_fam_reindex_fusion};
+
+import verify.law_replay.group_a2.{replay_discard_identity_fusion};
+
+import verify.law_replay.group_a2_ext.{
+  replay_discard_reindex_commutation,
+  replay_disjoint_union_distribution,
+};
+
+import verify.law_replay.group_b1.{replay_empty_fold, replay_singleton_fold};
+
+import verify.law_replay.group_b1_fold.{replay_fold_disjoint_union};
+
+import verify.law_replay.group_b2.{replay_map_reduce_fusion};
+
+import verify.law_replay.group_b2_prune.{replay_dead_pruning};
+
+import verify.law_replay.group_c1.{replay_fix_fusion, replay_fix_unfolding};
+
+import verify.law_replay.group_c2.{replay_gen_key_only_split, replay_gen_unfolding_peel};
+
+import verify.law_replay.group_c3.{
+  replay_conditional_commuting,
+  replay_else_recovery,
+  replay_failure_bubbling,
+};
+
+import verify.law_replay.group_d1.{replay_discard_fam_fusion, replay_empty_singleton_fam};
+
+import verify.law_replay.group_d1b.{replay_join_equivalence};
+
+import verify.law_replay.group_d2.{replay_port_commutation_barrier, replay_predicate_pushdown};
+
+import verify.law_replay.group_d3.{replay_lookup_through_fam, replay_lookup_through_group};
+
+import verify.law_replay.group_d4.{
+  replay_order_preserving_reindex,
+  replay_order_reversal_dual_fold,
+  replay_rank_pass_bijection,
+};
+
+import verify.law_replay.index_batch.{BatchModOut, ReplayBatch};
+
+import verify.law_replay.index_core.{ReplayIndex};
+
+import verify.linear.{LinearProblem, linear_problem_default, linear_problem_eq};
+
+import zir.ir.{ZirModule};
+
+/// Bucketed exact set of [LinearProblem] values keyed by canonical BLAKE3 hex digest.
+local type ProblemBuckets = Map(Utf8String, [LinearProblem]);
+
+/// Result of inserting a [LinearProblem] into a [ProblemBuckets] set.
+///
+/// ## Fields
+/// - [buckets]: Updated bucket map.
+/// - [inserted]: `true` when the problem was not already structurally present.
+local struct ProblemInsertOut { buckets: ProblemBuckets, inserted: bool }
+
+/// Result of validating and deduplicating all supplied [LinearWitness] entries for one law step.
+///
+/// ## Fields
+/// - [buckets]: Exact set of distinct witness problems.
+/// - [count]: Cardinality of [buckets].
+local struct SideSetOut { buckets: ProblemBuckets, count: int }
+
+/// Computes the canonical BLAKE3-256 hex bucket key for [problem].
+///
+/// ## Params
+/// - [problem]: Target [LinearProblem].
+///
+/// ## Returns
+/// 64-character lowercase hexadecimal digest key.
+local problem_bucket_key(problem: LinearProblem) -> Utf8String {
+  bytes = writer_into_bytes(write_problem(writer_new(), problem));
+  hasher_hash_bytes(#cert, bytes).to_hex
+}
+
+/// Returns `true` iff [bucket] contains a [LinearProblem] structurally equal to [target].
+///
+/// ## Params
+/// - [bucket]: Bucket array of [LinearProblem] values.
+/// - [target]: Candidate [LinearProblem].
+///
+/// ## Returns
+/// `true` when an equal entry exists in [bucket].
+local bucket_contains_problem(bucket: [LinearProblem], target: LinearProblem) -> bool = loop i {
+  initial .found = false;
+  while i < bucket.len && !found;
+  item = bucket[i] else #outOfBounds -> linear_problem_default();
+  if linear_problem_eq(item, target) {
+    found' = true;
+  };
+}.found;
+
+/// Returns `true` iff [buckets] contains a [LinearProblem] structurally equal to [target].
+///
+/// ## Params
+/// - [buckets]: Active [ProblemBuckets].
+/// - [target]: Candidate [LinearProblem].
+///
+/// ## Returns
+/// `true` iff [target] is present.
+local problem_set_contains(buckets: ProblemBuckets, target: LinearProblem) -> bool {
+  key = problem_bucket_key(target);
+  bucket: [LinearProblem] = buckets.get(key) else #notFound -> [];
+  bucket_contains_problem(bucket, target)
+}
+
+/// Inserts [problem] into [buckets] if no structurally equal entry is present.
+///
+/// ## Params
+/// - [buckets]: Active [ProblemBuckets].
+/// - [problem]: Candidate [LinearProblem].
+///
+/// ## Returns
+/// [ProblemInsertOut] carrying updated buckets and insertion flag.
+local problem_set_insert(buckets: ProblemBuckets, problem: LinearProblem) -> ProblemInsertOut {
+  key = problem_bucket_key(problem);
+  bucket: [LinearProblem] = buckets.get(key) else #notFound -> [];
+  if bucket_contains_problem(bucket, problem) { ProblemInsertOut(buckets:, inserted: false) } else {
+    ProblemInsertOut(buckets: buckets.set(key, bucket.push(problem)), inserted: true)
+  }
+}
+
+/// Replays every witness in [sides], verifying goal entailment and strict problem uniqueness.
+///
+/// ## Params
+/// - [step_idx]: Zero-based rewrite step index.
+/// - [law_id]: Applied [AlgebraLawId].
+/// - [sides]: Supplied embedded [LinearWitness] array.
+///
+/// ## Returns
+/// `#ok(SideSetOut)` or `#err(LawReplayError)`.
+local verify_and_collect_sides(step_idx: int, law_id: AlgebraLawId, sides: [LinearWitness]) -> #ok(SideSetOut)
+  | #err(LawReplayError) {
+  st = loop i {
+    initial .buckets: ProblemBuckets = Map();
+    initial .count = 0;
+    initial .err: #none | #some(LawReplayError) = #none;
+    while i < sides.len && err is #none;
+    lw = sides[i] else #outOfBounds -> linear_witness_default();
+    match verify_linear_witness(lw) {
+      #err(source) -> {
+        err' = #some(#invalidLinearWitness(step_idx, source));
+      },
+      #ok(conclusion) -> if !(conclusion is #entailsGoal) {
+        err' = #some(#linearWitnessMismatch(step_idx, law_id));
+      } else {
+        ins = problem_set_insert(buckets, lw.problem);
+        if !ins.inserted {
+          err' = #some(#linearWitnessMismatch(step_idx, law_id));
+        } else {
+          buckets' = ins.buckets;
+          count' = count + 1;
+        };
+      },
+    };
+  };
+  match st.err { #some(e) -> #err(e), #none -> #ok(SideSetOut(buckets: st.buckets, count: st.count)) }
+}
+
+/// Verifies that the deduplicated [required] linear obligations equal the supplied [side_set].
+///
+/// ## Params
+/// - [step_idx]: Zero-based rewrite step index.
+/// - [law_id]: Applied [AlgebraLawId].
+/// - [required]: Required [LinearProblem] obligations recorded during replay.
+/// - [side_set]: Verified unique witness problem set from [verify_and_collect_sides].
+///
+/// ## Returns
+/// `#ok` when both finite sets match exactly, else `#err(#linearWitnessMismatch(step_idx, law_id))`.
+local match_required_problems(
+  step_idx: int,
+  law_id: AlgebraLawId,
+  required: [LinearProblem],
+  side_set: SideSetOut,
+) -> #ok | #err(LawReplayError) {
+  st = loop i {
+    initial .req_buckets: ProblemBuckets = Map();
+    initial .req_count = 0;
+    initial .ok = true;
+    while i < required.len && ok;
+    prob = required[i] else #outOfBounds -> linear_problem_default();
+    if !problem_set_contains(side_set.buckets, prob) {
+      ok' = false;
+    } else {
+      ins = problem_set_insert(req_buckets, prob);
+      if ins.inserted {
+        req_buckets' = ins.buckets;
+        req_count' = req_count + 1;
+      };
+    };
+  };
+  if st.ok && st.req_count == side_set.count { #ok } else { #err(#linearWitnessMismatch(step_idx, law_id)) }
+}
+
+/// Verifies embedded Farkas [LinearWitness] obligations against [batch]'s required linear problems.
+///
+/// Mirrors `crates/zed-verify/src/law_replay.rs::check_linear_obligations` 1-to-1: replays every supplied
+/// witness first, rejects non-entailing or duplicate witness problems, requires empty witnesses when no
+/// obligations were emitted, and enforces exact set equality with `batch.required_linear`.
+///
+/// ## Params
+/// - [step_idx]: Zero-based rewrite step index.
+/// - [law_id]: Applied [AlgebraLawId].
+/// - [sides]: Embedded [LinearWitness] slice carried by the step.
+/// - [batch]: Populated post-dispatch [ReplayBatch].
+///
+/// ## Returns
+/// `#ok` or the first typed [LawReplayError].
+check_linear_obligations(
+  step_idx: int,
+  law_id: AlgebraLawId,
+  sides: [LinearWitness],
+  batch: ReplayBatch,
+) -> #ok | #err(LawReplayError) = match verify_and_collect_sides(step_idx, law_id, sides) {
+  #err(e) -> #err(e),
+  #ok(side_set) -> if batch.required_linear.len == 0 {
+    if sides.len != 0 { #err(#linearWitnessMismatch(step_idx, law_id)) } else { #ok }
+  } else if sides.len == 0 { #err(#missingLinearWitness(step_idx, law_id)) } else {
+    match_required_problems(step_idx, law_id, batch.required_linear, side_set)
+  },
+};
+
+/// Dispatches single-step structural law replay across all 28 [AlgebraLawId] catalog variants.
+///
+/// Mirrors `crates/zed-verify/src/law_replay.rs::dispatch_law` 1-to-1.
+///
+/// ## Params
+/// - [law_id]: Applied [AlgebraLawId] (`1..=28`).
+/// - [m]: Active pre-step [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: Policy [LawReplayContext].
+/// - [batch]: Matched-site-guarded [ReplayBatch].
+///
+/// ## Returns
+/// [BatchModOut] carrying the updated [ReplayBatch] and [ZirModule].
+dispatch_law(
+  law_id: AlgebraLawId,
+  m: ZirModule,
+  idx: ReplayIndex,
+  interner: StringInterner,
+  ctx: LawReplayContext,
+  batch: ReplayBatch,
+) -> BatchModOut = match law_id {
+  #identityReindex -> replay_identity_reindex(m, idx, batch),
+  #reindexFusion -> replay_reindex_fusion(m, idx, interner, batch),
+  #famReindexFusion -> replay_fam_reindex_fusion(m, idx, batch),
+  #discardIdentityFusion -> replay_discard_identity_fusion(m, idx, batch),
+  #discardReindexCommutation -> replay_discard_reindex_commutation(m, idx, batch),
+  #disjointUnionDistribution -> replay_disjoint_union_distribution(m, idx, batch),
+  #emptyFold -> replay_empty_fold(m, idx, batch),
+  #singletonFold -> replay_singleton_fold(m, idx, batch),
+  #foldDisjointUnion -> replay_fold_disjoint_union(m, idx, ctx, batch),
+  #mapReduceFusion -> replay_map_reduce_fusion(m, idx, batch),
+  #deadPruning -> replay_dead_pruning(m, idx, batch),
+  #fixUnfolding -> replay_fix_unfolding(m, idx, ctx, batch),
+  #fixFusion -> replay_fix_fusion(m, idx, batch),
+  #genUnfoldingPeel -> replay_gen_unfolding_peel(m, idx, batch),
+  #genKeyOnlySplit -> replay_gen_key_only_split(m, idx, batch),
+  #failureBubbling -> replay_failure_bubbling(m, idx, batch),
+  #elseRecovery -> replay_else_recovery(m, idx, batch),
+  #conditionalCommuting -> replay_conditional_commuting(m, idx, batch),
+  #emptySingletonFam -> replay_empty_singleton_fam(m, idx, ctx, batch),
+  #discardFamFusion -> replay_discard_fam_fusion(m, idx, batch),
+  #joinEquivalence -> replay_join_equivalence(m, idx, batch),
+  #predicatePushdown -> replay_predicate_pushdown(m, idx, batch),
+  #portCommutationBarrier -> replay_port_commutation_barrier(m, idx, ctx, batch),
+  #lookupThroughFam -> replay_lookup_through_fam(m, idx, batch),
+  #lookupThroughGroup -> replay_lookup_through_group(m, idx, ctx, batch),
+  #orderPreservingReindex -> replay_order_preserving_reindex(m, idx, batch),
+  #rankPassBijection -> replay_rank_pass_bijection(m, idx, batch),
+  #orderReversalDualFold -> replay_order_reversal_dual_fold(m, idx, ctx, batch),
+};

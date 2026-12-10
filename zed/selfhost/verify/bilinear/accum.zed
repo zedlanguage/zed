@@ -1,0 +1,282 @@
+//! Sparse rank-slice co-iteration, budget counting, and $O(T \log R)$ balanced accumulation for
+//! [BilinearCert] verification.
+//!
+//! Mirrors: crates/zed-verify/src/bilinear.rs (`next_rank_slice`, `count_product_terms`, `accumulate_ranks`).
+//! Each active rank's outer product is already emitted in strictly ascending `(i, j, k)` order because `U`,
+//! `V`, `W` are validated strictly ascending by `(rank, index)`; pairwise merge sums collisions and drops
+//! zero-canceled entries deterministically.
+
+import verify.bilinear.types.{
+  BilinearCert,
+  BilinearError,
+  BudgetErr,
+  FactorEntry,
+  TensorCoords,
+  factor_entry_default,
+  tensor_coords_cmp,
+  u64_max_limit,
+};
+
+import verify.codec_int.{int_max};
+
+/// Half-open index range `[start..end)` spanning all entries of one rank in a factor array.
+///
+/// ## Fields
+/// - [start]: inclusive start index of the rank slice.
+/// - [end]: exclusive end index of the rank slice (also the next cursor position).
+struct RankSlice { start: int, end: int }
+
+/// Accumulated sparse nonzero tensor term at coordinate `(i, j, k)`.
+///
+/// ## Fields
+/// - [coords]: coordinate key `(i, j, k)`.
+/// - [val]: exact nonzero accumulated integer sum.
+struct AccTerm { coords: TensorCoords, val: int }
+
+/// Result type for [count_product_terms].
+///
+/// ## Variants
+/// - [#ok(int)]: total evaluated scalar triple products within budget.
+/// - [#err(BilinearError)]: `#productBudgetExceeded` when budget is exceeded.
+type CountRes = #ok(int) | #err(BilinearError);
+
+/// Returns a zero-initialized default [AccTerm] for bounds-safe array indexing.
+///
+/// ## Returns
+/// Default `AccTerm(coords: TensorCoords(i: 0, j: 0, k: 0), val: 0)`.
+acc_term_default() -> AccTerm = AccTerm(coords: TensorCoords(i: 0, j: 0, k: 0), val: 0);
+
+/// Clamps a non-negative integer [x] to `u64::MAX` (`18446744073709551615`).
+///
+/// Preserves exact Rust `u64::saturating_mul` and `u64::saturating_add` semantics.
+///
+/// ## Params
+/// - [x]: non-negative exact integer.
+///
+/// ## Returns
+/// `min(x, u64::MAX)`.
+local sat_u64(x: int) -> int {
+  lim = u64_max_limit();
+  if x > lim then lim else x
+}
+
+/// Advances [cursor] past ranks `< rank` and returns `[start..end)` for entries with `rank`.
+///
+/// Mirrors `crates/zed-verify/src/bilinear.rs::next_rank_slice`.
+///
+/// ## Params
+/// - [entries]: validated ascending factor array.
+/// - [cursor]: starting scan position.
+/// - [rank]: target rank to isolate.
+///
+/// ## Returns
+/// [RankSlice] `[start..end)` where `end` is the new cursor position.
+next_rank_slice(entries: [FactorEntry], cursor: int, rank: int) -> RankSlice {
+  def_f: FactorEntry = factor_entry_default();
+  // Skip any entries belonging to strictly smaller ranks.
+  start = loop {
+    initial .c = cursor;
+    while c < entries.len && (entries[c] else #outOfBounds -> def_f).rank < rank;
+    c' = c + 1;
+  }.c;
+  // Collect all contiguous entries matching `rank`.
+  end = loop {
+    initial .c = start;
+    while c < entries.len && (entries[c] else #outOfBounds -> def_f).rank == rank;
+    c' = c + 1;
+  }.c;
+  RankSlice(start:, end:)
+}
+
+/// Counts total scalar triple products across all ranks, failing closed if [limit] is exceeded.
+///
+/// Mirrors `crates/zed-verify/src/bilinear.rs::count_product_terms` including `u64` saturation.
+///
+/// ## Params
+/// - [cert]: structurally validated bilinear certificate.
+/// - [limit]: maximum allowed scalar triple products.
+///
+/// ## Returns
+/// `#ok(total_terms)` or `#err(#productBudgetExceeded(...))`.
+count_product_terms(cert: BilinearCert, limit: int) -> CountRes {
+  def_f: FactorEntry = factor_entry_default();
+  // Co-iterate the three sorted factor slices jumping directly to `max(r_u, r_v, r_w)`.
+  st = loop {
+    initial iu = 0;
+    initial iv = 0;
+    initial iw = 0;
+    initial .total = 0;
+    initial .err: #ok | #err(BilinearError) = #ok;
+    while iu < cert.u.len
+      && iv < cert.v.len
+      && iw < cert.w.len
+      && match err { #ok -> true, #err(_) -> false };
+    ru = (cert.u[iu] else #outOfBounds -> def_f).rank;
+    rv = (cert.v[iv] else #outOfBounds -> def_f).rank;
+    rw = (cert.w[iw] else #outOfBounds -> def_f).rank;
+    rank = int_max(int_max(ru, rv), rw);
+    us = next_rank_slice(cert.u, iu, rank);
+    vs = next_rank_slice(cert.v, iv, rank);
+    ws = next_rank_slice(cert.w, iw, rank);
+    // Saturate intermediate and running totals at `u64::MAX` identically to Rust.
+    prod = sat_u64(sat_u64((us.end - us.start) * (vs.end - vs.start)) * (ws.end - ws.start));
+    next_total = sat_u64(total + prod);
+    iu' = us.end;
+    iv' = vs.end;
+    iw' = ws.end;
+    total' = next_total;
+    if next_total > limit {
+      err' = #err(#productBudgetExceeded(BudgetErr(required: next_total, limit:)));
+    };
+  };
+  match st.err { #err(e) -> #err(e), #ok -> #ok(st.total) }
+}
+
+/// Expands one rank's triple outer product $U[\cdot, r] \otimes V[\cdot, r] \otimes W[\cdot, r]$ into a
+/// strictly ascending list of nonzero [AccTerm]s.
+///
+/// Because each factor slice is strictly ascending in `index`, nested `(i, j, k)` traversal yields terms in
+/// strictly ascending lexicographic order with zero sorting overhead.
+///
+/// ## Params
+/// - [cert]: validated bilinear certificate.
+/// - [us]: rank slice in `cert.u`.
+/// - [vs]: rank slice in `cert.v`.
+/// - [ws]: rank slice in `cert.w`.
+///
+/// ## Returns
+/// Strictly ascending array of nonzero rank-1 triple products.
+local expand_one_rank(cert: BilinearCert, us: RankSlice, vs: RankSlice, ws: RankSlice) -> [AccTerm] {
+  def_f: FactorEntry = factor_entry_default();
+  loop iu {
+    initial .out: [AccTerm] = [];
+    while iu < us.end - us.start;
+    ue: FactorEntry = cert.u[us.start + iu] else #outOfBounds -> def_f;
+    out' = loop iv {
+      initial .acc_v = out;
+      while iv < vs.end - vs.start;
+      ve: FactorEntry = cert.v[vs.start + iv] else #outOfBounds -> def_f;
+      // Hoist `U[i, r] * V[j, r]` outside the innermost `W[k, r]` loop.
+      uv = ue.value * ve.value;
+      acc_v' = loop iw {
+        initial .acc_w = acc_v;
+        while iw < ws.end - ws.start;
+        we: FactorEntry = cert.w[ws.start + iw] else #outOfBounds -> def_f;
+        coords = TensorCoords(i: ue.index, j: ve.index, k: we.index);
+        acc_w' = acc_w.push(AccTerm(coords:, val: uv * we.value));
+      }.acc_w;
+    }.acc_v;
+  }.out
+}
+
+/// Merges two strictly ascending [AccTerm] runs, summing duplicate coordinates and dropping zeros.
+///
+/// ## Params
+/// - [left]: first strictly ascending nonzero term run.
+/// - [right]: second strictly ascending nonzero term run.
+///
+/// ## Returns
+/// Strictly ascending merged run with zero-sum coordinates canceled out.
+local merge_acc_runs(left: [AccTerm], right: [AccTerm]) -> [AccTerm] {
+  def_a: AccTerm = acc_term_default();
+  loop {
+    initial li = 0;
+    initial ri = 0;
+    initial .out: [AccTerm] = [];
+    while li < left.len || ri < right.len;
+    if li >= left.len {
+      out' = out.push(right[ri] else #outOfBounds -> def_a);
+      ri' = ri + 1;
+    } else if ri >= right.len {
+      out' = out.push(left[li] else #outOfBounds -> def_a);
+      li' = li + 1;
+    } else {
+      la: AccTerm = left[li] else #outOfBounds -> def_a;
+      ra: AccTerm = right[ri] else #outOfBounds -> def_a;
+      cmp = tensor_coords_cmp(la.coords, ra.coords);
+      if cmp < 0 {
+        out' = out.push(la);
+        li' = li + 1;
+      } else if cmp > 0 {
+        out' = out.push(ra);
+        ri' = ri + 1;
+      } else {
+        // Equal coordinate: sum exact integer contributions and drop on cancellation to zero.
+        s = la.val + ra.val;
+        if s != 0 {
+          out' = out.push(AccTerm(coords: la.coords, val: s));
+        };
+        li' = li + 1;
+        ri' = ri + 1;
+      };
+    };
+  }.out
+}
+
+/// Performs balanced pairwise reduction of per-rank sorted runs in $O(T \log R)$ time.
+///
+/// ## Params
+/// - [runs]: list of strictly ascending per-rank [AccTerm] runs.
+///
+/// ## Returns
+/// Single strictly ascending nonzero accumulated tensor array.
+local reduce_acc_runs(runs: [[AccTerm]]) -> [AccTerm] {
+  empty_run: [AccTerm] = [];
+  if runs.len == 0 { empty_run } else {
+    // Pairwise merge halves the number of active runs on every pass (`ceil(log2 R)` rounds).
+    final_runs = loop {
+      initial .cur = runs;
+      while cur.len > 1;
+      cur' = loop {
+        initial pos = 0;
+        initial .next: [[AccTerm]] = [];
+        while pos < cur.len;
+        a: [AccTerm] = cur[pos] else #outOfBounds -> empty_run;
+        if pos + 1 < cur.len {
+          b: [AccTerm] = cur[pos + 1] else #outOfBounds -> empty_run;
+          next' = next.push(merge_acc_runs(a, b));
+        } else {
+          next' = next.push(a);
+        };
+        pos' = pos + 2;
+      }.next;
+    }.cur;
+    final_runs[0] else #outOfBounds -> empty_run
+  }
+}
+
+/// Accumulates $\sum_{r=0}^{R-1} U[i, r] \cdot V[j, r] \cdot W[k, r]$ across all active ranks.
+///
+/// Mirrors `crates/zed-verify/src/bilinear.rs::accumulate_ranks`, yielding a strictly ascending array of all
+/// nonzero accumulated coordinates.
+///
+/// ## Params
+/// - [cert]: validated bilinear certificate.
+///
+/// ## Returns
+/// Strictly ascending nonzero [AccTerm] array.
+accumulate_ranks(cert: BilinearCert) -> [AccTerm] {
+  def_f: FactorEntry = factor_entry_default();
+  runs = loop {
+    initial iu = 0;
+    initial iv = 0;
+    initial iw = 0;
+    initial .out: [[AccTerm]] = [];
+    while iu < cert.u.len && iv < cert.v.len && iw < cert.w.len;
+    ru = (cert.u[iu] else #outOfBounds -> def_f).rank;
+    rv = (cert.v[iv] else #outOfBounds -> def_f).rank;
+    rw = (cert.w[iw] else #outOfBounds -> def_f).rank;
+    rank = int_max(int_max(ru, rv), rw);
+    us = next_rank_slice(cert.u, iu, rank);
+    vs = next_rank_slice(cert.v, iv, rank);
+    ws = next_rank_slice(cert.w, iw, rank);
+    iu' = us.end;
+    iv' = vs.end;
+    iw' = ws.end;
+    // Skip inactive ranks missing any of U, V, or W entries.
+    if us.end > us.start && vs.end > vs.start && ws.end > ws.start {
+      out' = out.push(expand_one_rank(cert, us, vs, ws));
+    };
+  }.out;
+  reduce_acc_runs(runs)
+}

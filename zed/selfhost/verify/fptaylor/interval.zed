@@ -1,0 +1,341 @@
+//! Complete outward-rounded rational interval arithmetic ([RatInterval]) including division, reciprocal,
+//! elementary function enclosures (`sqrt`, `exp`, `log`, `sin`, `cos`), and full re-exports of
+//! `verify.fptaylor.interval_base`.
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor/interval.rs 1-to-1 while keeping the module import graph strictly
+//! acyclic (`interval_base -> elem/elem_trig -> interval`).
+
+import verify.fptaylor.elem.{RatIvRes, exp_point, log_point, rat_sqrt_hi, rat_sqrt_lo};
+
+import verify.fptaylor.elem_trig.{trig_interval};
+
+import verify.fptaylor.interval_base;
+
+import verify.fptaylor.model.{DivZeroErr, DomainViolErr};
+
+import num.rat.{Rat, rat_is_negative, rat_is_positive, rat_neg, rat_one};
+
+import verify.codec_int.{rat_cmp_int, rat_from_zed};
+
+import verify.fptaylor.format.{rat_div_or_zero};
+
+/// Re-export of [interval_base.RatInterval].
+type RatInterval = interval_base.RatInterval;
+
+/// Re-export of [interval_base.OptRatInterval].
+type OptRatInterval = interval_base.OptRatInterval;
+
+/// Maximum `|x|` admitted by `exp(x)` interval enclosure to prevent huge powers (`200`).
+///
+/// ## Returns
+/// Argument cap `200`.
+local max_exp_arg() -> int = 200;
+
+/// Re-export of [interval_base.round_down_if_wide].
+///
+/// ## Params
+/// - [r]: exact rational candidate.
+///
+/// ## Returns
+/// Compact outward lower bound $\le r$.
+round_down_if_wide(r: Rat) -> Rat = interval_base.round_down_if_wide(r);
+
+/// Re-export of [interval_base.round_up_if_wide].
+///
+/// ## Params
+/// - [r]: exact rational candidate.
+///
+/// ## Returns
+/// Compact outward upper bound $\ge r$.
+round_up_if_wide(r: Rat) -> Rat = interval_base.round_up_if_wide(r);
+
+/// Re-export of [interval_base.rat_iv_new].
+///
+/// ## Params
+/// - [lo]: lower bound.
+/// - [hi]: upper bound.
+///
+/// ## Returns
+/// `#some(RatInterval)` when `lo <= hi`, else `#none`.
+rat_iv_new(lo: Rat, hi: Rat) -> OptRatInterval = interval_base.rat_iv_new(lo, hi);
+
+/// Re-export of [interval_base.rat_iv_point].
+///
+/// ## Params
+/// - [v]: rational value.
+///
+/// ## Returns
+/// Point interval `[v, v]`.
+rat_iv_point(v: Rat) -> RatInterval = interval_base.rat_iv_point(v);
+
+/// Re-export of [interval_base.rat_iv_from_i64].
+///
+/// ## Params
+/// - [n]: integer value.
+///
+/// ## Returns
+/// Point interval `[n, n]`.
+rat_iv_from_i64(n: int) -> RatInterval = interval_base.rat_iv_from_i64(n);
+
+/// Re-export of [interval_base.rat_iv_from_i64_range].
+///
+/// ## Params
+/// - [lo]: integer lower bound.
+/// - [hi]: integer upper bound.
+///
+/// ## Returns
+/// `#some(RatInterval)` when `lo <= hi`, else `#none`.
+rat_iv_from_i64_range(lo: int, hi: int) -> OptRatInterval = interval_base.rat_iv_from_i64_range(lo, hi);
+
+/// Re-export of [interval_base.rat_iv_eq].
+///
+/// ## Params
+/// - [a]: first interval.
+/// - [b]: second interval.
+///
+/// ## Returns
+/// `true` iff endpoints match exactly.
+rat_iv_eq(a: RatInterval, b: RatInterval) -> bool = interval_base.rat_iv_eq(a, b);
+
+/// Re-export of [interval_base.rat_iv_contains_zero].
+///
+/// ## Params
+/// - [iv]: rational interval.
+///
+/// ## Returns
+/// `true` iff $0 \in iv$.
+rat_iv_contains_zero(iv: RatInterval) -> bool = interval_base.rat_iv_contains_zero(iv);
+
+/// Re-export of [interval_base.rat_iv_max_abs].
+///
+/// ## Params
+/// - [iv]: rational interval.
+///
+/// ## Returns
+/// $\max(|lo|, |hi|)$.
+rat_iv_max_abs(iv: RatInterval) -> Rat = interval_base.rat_iv_max_abs(iv);
+
+/// Re-export of [interval_base.rat_iv_min_abs].
+///
+/// ## Params
+/// - [iv]: rational interval.
+///
+/// ## Returns
+/// $\min_{x \in iv} |x|$.
+rat_iv_min_abs(iv: RatInterval) -> Rat = interval_base.rat_iv_min_abs(iv);
+
+/// Re-export of [interval_base.rat_iv_midpoint].
+///
+/// ## Params
+/// - [iv]: rational interval.
+///
+/// ## Returns
+/// Midpoint $(lo + hi) / 2$.
+rat_iv_midpoint(iv: RatInterval) -> Rat = interval_base.rat_iv_midpoint(iv);
+
+/// Re-export of [interval_base.rat_iv_inflate].
+///
+/// ## Params
+/// - [iv]: base interval.
+/// - [rad]: non-negative radius.
+///
+/// ## Returns
+/// Widened interval `[lo - rad, hi + rad]`.
+rat_iv_inflate(iv: RatInterval, rad: Rat) -> RatInterval = interval_base.rat_iv_inflate(iv, rad);
+
+/// Re-export of [interval_base.rat_iv_neg].
+///
+/// ## Params
+/// - [iv]: rational interval.
+///
+/// ## Returns
+/// Negated interval `[-hi, -lo]`.
+rat_iv_neg(iv: RatInterval) -> RatInterval = interval_base.rat_iv_neg(iv);
+
+/// Re-export of [interval_base.rat_iv_abs].
+///
+/// ## Params
+/// - [iv]: rational interval.
+///
+/// ## Returns
+/// Absolute-value image interval.
+rat_iv_abs(iv: RatInterval) -> RatInterval = interval_base.rat_iv_abs(iv);
+
+/// Re-export of [interval_base.rat_iv_add].
+///
+/// ## Params
+/// - [a]: left addend interval.
+/// - [b]: right addend interval.
+///
+/// ## Returns
+/// Sound interval sum.
+rat_iv_add(a: RatInterval, b: RatInterval) -> RatInterval = interval_base.rat_iv_add(a, b);
+
+/// Re-export of [interval_base.rat_iv_sub].
+///
+/// ## Params
+/// - [a]: minuend interval.
+/// - [b]: subtrahend interval.
+///
+/// ## Returns
+/// Sound interval difference.
+rat_iv_sub(a: RatInterval, b: RatInterval) -> RatInterval = interval_base.rat_iv_sub(a, b);
+
+/// Re-export of [interval_base.rat_iv_mul].
+///
+/// ## Params
+/// - [a]: left factor interval.
+/// - [b]: right factor interval.
+///
+/// ## Returns
+/// Sound interval product.
+rat_iv_mul(a: RatInterval, b: RatInterval) -> RatInterval = interval_base.rat_iv_mul(a, b);
+
+/// Re-export of [interval_base.rat_iv_fma].
+///
+/// ## Params
+/// - [a]: first multiplicand.
+/// - [b]: second multiplicand.
+/// - [c]: addend.
+///
+/// ## Returns
+/// Sound enclosure of `a * b + c`.
+rat_iv_fma(a: RatInterval, b: RatInterval, c: RatInterval) -> RatInterval = interval_base.rat_iv_fma(a, b, c);
+
+/// Re-export of [interval_base.rat_iv_clamp_unit].
+///
+/// ## Params
+/// - [iv]: rational interval.
+///
+/// ## Returns
+/// Clamped interval inside `[-1, 1]`.
+rat_iv_clamp_unit(iv: RatInterval) -> RatInterval = interval_base.rat_iv_clamp_unit(iv);
+
+/// Sound reciprocal $1 / iv$, failing closed with `#divisionByZero` when $0 \in iv$.
+///
+/// Mirrors `RatInterval::recip`.
+///
+/// ## Params
+/// - [iv]: denominator interval.
+/// - [node]: owning DAG node id for error diagnostics.
+///
+/// ## Returns
+/// `#ok(RatInterval)` enclosing $1 / iv$, or `#err(#divisionByZero)`.
+rat_iv_recip(iv: RatInterval, node: int) -> RatIvRes {
+  if interval_base.rat_iv_contains_zero(iv) { #err(#divisionByZero(DivZeroErr(node:, interval: iv))) } else {
+    // Since `0` is excluded, `1/x` is strictly decreasing on `iv`.
+    lo_raw = rat_div_or_zero(rat_one(), iv.hi);
+    hi_raw = rat_div_or_zero(rat_one(), iv.lo);
+    #ok(
+      interval_base.RatInterval(
+        lo: interval_base.round_down_if_wide(lo_raw),
+        hi: interval_base.round_up_if_wide(hi_raw),
+      ),
+    )
+  }
+}
+
+/// Sound interval division `lhs / rhs`, failing closed when $0 \in rhs$.
+///
+/// Mirrors `RatInterval::div`.
+///
+/// ## Params
+/// - [lhs]: numerator interval.
+/// - [rhs]: denominator interval.
+/// - [node]: owning DAG node id.
+///
+/// ## Returns
+/// `#ok(RatInterval)` enclosing `lhs / rhs`, or `#err(#divisionByZero)`.
+rat_iv_div(lhs: RatInterval, rhs: RatInterval, node: int) -> RatIvRes = match rat_iv_recip(rhs, node) {
+  #err(e) -> #err(e),
+  #ok(inv) -> #ok(interval_base.rat_iv_mul(lhs, inv)),
+};
+
+/// Sound interval square root $\sqrt{iv}$, failing closed when `iv.lo < 0`.
+///
+/// Mirrors `RatInterval::sqrt`.
+///
+/// ## Params
+/// - [iv]: operand interval.
+/// - [node]: owning DAG node id.
+///
+/// ## Returns
+/// `#ok(RatInterval)` enclosing $\sqrt{iv}$, or `#err(#domainViolation)`.
+rat_iv_sqrt(iv: RatInterval, node: int) -> RatIvRes {
+  if rat_is_negative(iv.lo) { #err(#domainViolation(DomainViolErr(op: "sqrt", node:, interval: iv))) } else {
+    match rat_sqrt_lo(iv.lo, node, iv) {
+      #err(e) -> #err(e),
+      #ok(lo) -> match rat_sqrt_hi(iv.hi, node, iv) {
+        #err(e) -> #err(e),
+        #ok(hi) -> #ok(interval_base.RatInterval(lo:, hi:)),
+      },
+    }
+  }
+}
+
+/// Sound interval exponential $\exp(iv)$, failing closed when $|x| > 200$.
+///
+/// Mirrors `RatInterval::exp`.
+///
+/// ## Params
+/// - [iv]: exponent interval.
+/// - [node]: owning DAG node id.
+///
+/// ## Returns
+/// `#ok(RatInterval)` enclosing $\exp(iv)$, or `#err(#domainViolation)`.
+rat_iv_exp(iv: RatInterval, node: int) -> RatIvRes {
+  cap = rat_from_zed(max_exp_arg());
+  if rat_cmp_int(iv.hi, cap) > 0 || rat_cmp_int(iv.lo, rat_neg(cap)) < 0 {
+    #err(#domainViolation(DomainViolErr(op: "exp", node:, interval: iv)))
+  } else {
+    // Monotonicity of `exp` yields `[exp(lo).lo, exp(hi).hi]`.
+    lo_iv = exp_point(iv.lo);
+    hi_iv = exp_point(iv.hi);
+    #ok(interval_base.RatInterval(lo: lo_iv.lo, hi: hi_iv.hi))
+  }
+}
+
+/// Sound interval natural logarithm $\ln(iv)$, failing closed when `iv.lo <= 0`.
+///
+/// Mirrors `RatInterval::log`.
+///
+/// ## Params
+/// - [iv]: positive operand interval.
+/// - [node]: owning DAG node id.
+///
+/// ## Returns
+/// `#ok(RatInterval)` enclosing $\ln(iv)$, or `#err(#domainViolation)`.
+rat_iv_log(iv: RatInterval, node: int) -> RatIvRes {
+  if !rat_is_positive(iv.lo) { #err(#domainViolation(DomainViolErr(op: "log", node:, interval: iv))) } else {
+    // Monotonicity of `ln` yields `[log(lo).lo, log(hi).hi]`.
+    match log_point(iv.lo, node, iv) {
+      #err(e) -> #err(e),
+      #ok(lo_iv) -> match log_point(iv.hi, node, iv) {
+        #err(e) -> #err(e),
+        #ok(hi_iv) -> #ok(interval_base.RatInterval(lo: lo_iv.lo, hi: hi_iv.hi)),
+      },
+    }
+  }
+}
+
+/// Sound interval sine $\sin(iv)$ clamped within $[-1, 1]$.
+///
+/// Mirrors `RatInterval::sin`.
+///
+/// ## Params
+/// - [iv]: angle interval.
+///
+/// ## Returns
+/// Proved [RatInterval] enclosing $\sin(iv)$.
+rat_iv_sin(iv: RatInterval) -> RatInterval = trig_interval(iv, true);
+
+/// Sound interval cosine $\cos(iv)$ clamped within $[-1, 1]$.
+///
+/// Mirrors `RatInterval::cos`.
+///
+/// ## Params
+/// - [iv]: angle interval.
+///
+/// ## Returns
+/// Proved [RatInterval] enclosing $\cos(iv)$.
+rat_iv_cos(iv: RatInterval) -> RatInterval = trig_interval(iv, false);

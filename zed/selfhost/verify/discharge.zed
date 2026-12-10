@@ -1,0 +1,181 @@
+//! Spec-fixed nine-rung obligation discharge engine, obligation grade lattice, and monotonic three-tier build
+//! policy (`design/04-06 §2–§3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge.rs 1-to-1, exposing the public facade functions over
+//! `verify.discharge.{engine,lattice,stirling,types,types_ops,verdict,rung7_shrink}`. All algorithms are
+//! deterministic, zero-wall-clock, and strictly iterative.
+
+import hash.digest.{Digest};
+
+import intern.interner.{SymId};
+
+import verify.discharge.engine.{BuildArtifactRes, build_witness_artifact, discharge_obligation};
+
+import verify.discharge.lattice.{BuildPolicy, ObligationCategory, TierAction, evaluate_tier_policy};
+
+import verify.discharge.poly_core.{SparsePoly};
+
+import verify.discharge.rung7_shrink.{
+  ShrinkColIntRes,
+  ShrinkColValRes,
+  ShrinkIntRes,
+  shrink_collection_halving,
+  shrink_collection_halving_vals,
+  shrink_int_halving,
+};
+
+import verify.discharge.stirling.{StirlingCongruenceResult, decide_stirling_congruence, stirling_second_kind};
+
+import verify.discharge.types.{DischargeConfig, DischargeRequest, ObligationBinder, obligation_hash_tag};
+
+import verify.discharge.verdict.{DischargeVerdict, compute_obligation_digest};
+
+import verify.proof_kernel.expr.{ProofExpr, ProofVal};
+
+/// Re-exports `OBLIGATION_HASH_TAG` (`"zed.verify.discharge.obligation.v1"`).
+///
+/// ## Returns
+/// Canonical obligation content-address domain tag.
+discharge_obligation_hash_tag() -> Utf8String = obligation_hash_tag();
+
+/// Runs the spec-fixed nine-rung obligation discharge ladder over [req] under [config].
+///
+/// Facade forwarding to `verify.discharge.engine.discharge_obligation`.
+///
+/// ## Params
+/// - [req]: full obligation discharge request.
+/// - [config]: deterministic work/step configuration.
+///
+/// ## Returns
+/// Complete [DischargeVerdict].
+discharge_run(req: DischargeRequest, config: DischargeConfig) -> DischargeVerdict = discharge_obligation(
+  req,
+  config,
+);
+
+/// Builds a canonical `zed.proof` witness artifact for verified Rung 2 Omega or Rung 8 certificates.
+///
+/// Facade forwarding to `verify.discharge.engine.build_witness_artifact`.
+///
+/// ## Params
+/// - [verdict]: discharge verdict.
+/// - [req]: originating discharge request.
+///
+/// ## Returns
+/// [BuildArtifactRes] containing `#zpaSome(artifact)`, `#zpaNone`, or `#bwaErr(error)`.
+discharge_build_witness_artifact(
+  verdict: DischargeVerdict,
+  req: DischargeRequest,
+) -> BuildArtifactRes = build_witness_artifact(verdict, req);
+
+/// Evaluates the exact normative §2.2 build-tier policy table.
+///
+/// Facade forwarding to `verify.discharge.lattice.evaluate_tier_policy`.
+///
+/// ## Params
+/// - [policy]: active monotonic build policy.
+/// - [category]: obligation policy category.
+/// - [is_proof_grade]: whether the obligation achieved proof grade.
+///
+/// ## Returns
+/// Prescribed [TierAction].
+discharge_evaluate_tier_policy(
+  policy: BuildPolicy,
+  category: ObligationCategory,
+  is_proof_grade: bool,
+) -> TierAction = evaluate_tier_policy(policy, category, is_proof_grade);
+
+/// Computes the canonical `Domain::Cert` BLAKE3 content address of an obligation.
+///
+/// Facade forwarding to `verify.discharge.verdict.compute_obligation_digest`.
+///
+/// ## Params
+/// - [binders]: obligation binders in declaration order.
+/// - [premises]: active premise expressions.
+/// - [goal]: target boolean proposition.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+discharge_compute_obligation_digest(
+  binders: [ObligationBinder],
+  premises: [ProofExpr],
+  goal: ProofExpr,
+) -> Digest = compute_obligation_digest(binders, premises, goal);
+
+/// Computes the exact Stirling number of the second kind $S(n, k)$ iteratively.
+///
+/// Facade forwarding to `verify.discharge.stirling.stirling_second_kind`.
+///
+/// ## Params
+/// - [n]: set size $n \ge 0$.
+/// - [k]: partition count $k \ge 0$.
+///
+/// ## Returns
+/// Exact Stirling number $S(n, k)$.
+discharge_stirling_second_kind(n: int, k: int) -> int = stirling_second_kind(n, k);
+
+/// Decides universal polynomial congruence $p(x) \bmod m = c$ via falling-factorial residues.
+///
+/// Facade forwarding to `verify.discharge.stirling.decide_stirling_congruence`.
+///
+/// ## Params
+/// - [poly]: canonical sparse integer polynomial.
+/// - [modulus]: strictly positive modulus $m > 0$.
+/// - [expected_rem]: target Euclidean remainder $c$.
+/// - [var_syms]: variable `SymId`s for refutation witness ordering.
+/// - [work_bound]: deterministic expansion ceiling $W$.
+///
+/// ## Returns
+/// [StirlingCongruenceResult] (`#scProved`, `#scRefuted`, or `#scExceedsBound`).
+discharge_decide_stirling_congruence(
+  poly: SparsePoly,
+  modulus: int,
+  expected_rem: int,
+  var_syms: [SymId],
+  work_bound: int,
+) -> StirlingCongruenceResult = decide_stirling_congruence(poly, modulus, expected_rem, var_syms, work_bound);
+
+/// Deterministic $O(\log |v|)$ integer halving shrinker toward `0`.
+///
+/// Facade forwarding to `verify.discharge.rung7_shrink.shrink_int_halving`.
+///
+/// ## Params
+/// - [init_val]: initial failing integer value.
+/// - [still_fails]: predicate returning `true` iff candidate still falsifies obligation.
+///
+/// ## Returns
+/// [ShrinkIntRes] carrying minimal failing integer and step count.
+discharge_shrink_int_halving(init_val: int, still_fails: int -> bool) -> ShrinkIntRes = shrink_int_halving(
+  init_val,
+  still_fails,
+);
+
+/// Deterministic $O(n \log n)$ integer collection halving shrinker.
+///
+/// Facade forwarding to `verify.discharge.rung7_shrink.shrink_collection_halving`.
+///
+/// ## Params
+/// - [init_items]: initial failing integer collection.
+/// - [still_fails]: predicate returning `true` iff candidate still falsifies obligation.
+///
+/// ## Returns
+/// [ShrinkColIntRes] carrying shrunk collection and step count.
+discharge_shrink_collection_halving(
+  init_items: [int],
+  still_fails: [int] -> bool,
+) -> ShrinkColIntRes = shrink_collection_halving(init_items, still_fails);
+
+/// Deterministic $O(n \log n)$ [ProofVal] collection halving shrinker.
+///
+/// Facade forwarding to `verify.discharge.rung7_shrink.shrink_collection_halving_vals`.
+///
+/// ## Params
+/// - [init_items]: initial failing value collection.
+/// - [still_fails]: predicate returning `true` iff candidate still falsifies obligation.
+///
+/// ## Returns
+/// [ShrinkColValRes] carrying shrunk collection and step count.
+discharge_shrink_collection_halving_vals(
+  init_items: [ProofVal],
+  still_fails: [ProofVal] -> bool,
+) -> ShrinkColValRes = shrink_collection_halving_vals(init_items, still_fails);

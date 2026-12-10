@@ -1,0 +1,490 @@
+//! Sequential acyclic equality substitution and CRT-combined Euclidean residue premise substitution stages
+//! for Rung 2 (`design/04-06 §3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung2_norm.rs (Stage 1 `apply_equality_premises` and Stage 2
+//! `apply_residue_premises`, `combine_crt`, `egcd_int`) 1-to-1.
+
+import intern.interner.{SymId, sym_id};
+
+import verify.codec_int.{int_div_rem_euclid};
+
+import verify.discharge.expr_ops.{
+  ExprEnv,
+  default_proof_expr,
+  expr_env_new,
+  expr_env_set,
+  pe_binary,
+  pe_int,
+  pe_var,
+  sym_list_contains,
+};
+
+import verify.discharge.expr_util.{collect_vars, subst_expr};
+
+import verify.discharge.types.{ObligationBinder};
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+import zir.arr.{contains_int};
+
+/// Modulus and remainder pair `(modulus, rem)` representing `x mod_euclid modulus == rem`.
+///
+/// Mirrors `ResidueInfo = (Int, Int)`.
+///
+/// ## Fields
+/// - [modulus]: strictly positive congruence modulus $m > 0$.
+/// - [rem]: canonical Euclidean remainder $r \in [0, m)$.
+struct ResidueInfo { modulus: int, rem: int }
+
+/// Single `(var, info)` entry inside the Stage 2 CRT residue map.
+///
+/// ## Fields
+/// - [var]: binder [SymId].
+/// - [info]: merged [ResidueInfo] for [var].
+struct ResidueEntry { var: SymId, info: ResidueInfo }
+
+/// Optional [ResidueInfo] lookup result for [residue_list_get].
+///
+/// ## Variants
+/// - [#riNone]: variable has no recorded residue constraint.
+/// - [#riSome(ResidueInfo)]: recorded `(modulus, rem)` constraint.
+type OptResidueInfo = #riNone | #riSome(ResidueInfo);
+
+/// Single eliminated equality step `var == repl` recorded by Stage 1.
+///
+/// ## Fields
+/// - [var]: eliminated variable [SymId].
+/// - [repl]: replacement expression substituted for [var].
+struct EqStep { var: SymId, repl: ProofExpr }
+
+/// Result of Stage 1 sequential acyclic equality substitution ([apply_equality_premises]).
+///
+/// ## Fields
+/// - [premises]: rewritten premise list after all acyclic substitutions.
+/// - [goal]: rewritten goal expression.
+/// - [steps]: ordered list of eliminated `(var, repl)` steps for witness reconstruction.
+struct EqSubstRes { premises: [ProofExpr], goal: ProofExpr, steps: [EqStep] }
+
+/// Result of Stage 2 CRT residue premise substitution ([apply_residue_premises]).
+///
+/// ## Fields
+/// - [premises]: reparameterized premise list (or original if vacuous / empty residues).
+/// - [goal]: reparameterized goal expression (or original if vacuous / empty residues).
+/// - [residues]: merged `(var, (modulus, rem))` constraints for witness reconstruction.
+/// - [vacuous]: `true` when an impossible remainder or CRT contradiction proved vacuity.
+struct ResSubstRes { premises: [ProofExpr], goal: ProofExpr, residues: [ResidueEntry], vacuous: bool }
+
+/// Extended Euclidean algorithm triple `(g, s, t)` satisfying `a * s + b * t == g`.
+///
+/// ## Fields
+/// - [g]: greatest common divisor $\gcd(a, b)$.
+/// - [s]: Bezout coefficient for `a`.
+/// - [t]: Bezout coefficient for `b`.
+struct EgcdRes { g: int, s: int, t: int }
+
+/// Result of merging two residue constraints via the Chinese Remainder Theorem ([combine_crt]).
+///
+/// Mirrors `CrtMerge`.
+///
+/// ## Variants
+/// - [#crtCombined(ResidueInfo)]: consistent merged congruence `(lcm, r_new)`.
+/// - [#crtContradiction]: inconsistent congruences ($\gcd(m_1, m_2) \nmid (r_2 - r_1)$).
+/// - [#crtTooLarge]: merged modulus exceeded $2^{30}$ (or division error).
+type CrtMerge = #crtCombined(ResidueInfo) | #crtContradiction | #crtTooLarge;
+
+/// Optional [EqStep] extracted from one candidate equality premise.
+///
+/// ## Variants
+/// - [#eqsNone]: premise is not an acyclic `var == rhs` binding.
+/// - [#eqsSome(EqStep)]: extracted acyclic equality step.
+local type OptEqStep = #eqsNone | #eqsSome(EqStep);
+
+/// Optional [ResidueEntry] extracted from one candidate `var % m == r` premise.
+///
+/// ## Variants
+/// - [#reNone]: premise is not a positive-modulus integer residue equality.
+/// - [#reSome(ResidueEntry)]: extracted `(var, (m, r))` constraint.
+local type OptResidueEntry = #reNone | #reSome(ResidueEntry);
+
+/// Looks up [var] in residue entry list [entries].
+///
+/// ## Params
+/// - [entries]: active residue entries.
+/// - [var]: binder [SymId] to query.
+///
+/// ## Returns
+/// `#riSome(info)` if present, otherwise `#riNone`.
+residue_list_get(entries: [ResidueEntry], var: SymId) -> OptResidueInfo {
+  def_e = ResidueEntry(var: sym_id(-1), info: ResidueInfo(modulus: 1, rem: 0));
+  loop i {
+    initial .res: OptResidueInfo = #riNone;
+    initial found = false;
+    while i < entries.len && !found;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.var.raw == var.raw {
+      res' = #riSome(e.info);
+      found' = true;
+    };
+  }.res
+}
+
+/// Inserts or updates `(var, info)` in [entries] using an `RC=1` linear update.
+///
+/// ## Params
+/// - [entries]: input residue entry list.
+/// - [var]: binder [SymId].
+/// - [info]: new merged [ResidueInfo].
+///
+/// ## Returns
+/// Updated residue entry list.
+local residue_list_set(entries: [ResidueEntry], var: SymId, info: ResidueInfo) -> [ResidueEntry] {
+  def_e = ResidueEntry(var: sym_id(-1), info: ResidueInfo(modulus: 1, rem: 0));
+  pos = loop i {
+    initial .idx = -1;
+    while i < entries.len && idx < 0;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.var.raw == var.raw {
+      idx' = i;
+    };
+  }.idx;
+  if pos >= 0 && pos < entries.len {
+    empty: [ResidueEntry] = [];
+    entries.set(pos, ResidueEntry(var:, info:)) else #outOfBounds -> empty
+  } else { entries.push(ResidueEntry(var:, info:)) }
+}
+
+/// Removes any entry for [var] from [entries].
+///
+/// ## Params
+/// - [entries]: input residue entry list.
+/// - [var]: binder [SymId] to delete.
+///
+/// ## Returns
+/// Filtered residue entry list without [var].
+local residue_list_remove(entries: [ResidueEntry], var: SymId) -> [ResidueEntry] {
+  def_e = ResidueEntry(var: sym_id(-1), info: ResidueInfo(modulus: 1, rem: 0));
+  loop i {
+    initial .out: [ResidueEntry] = [];
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.var.raw != var.raw {
+      out' = out.push(e);
+    };
+  }.out
+}
+
+/// Applies capture-avoiding substitution [env] to every expression in [exprs].
+///
+/// ## Params
+/// - [exprs]: expression list to rewrite.
+/// - [env]: substitution environment.
+///
+/// ## Returns
+/// Rewritten expression array of equal length.
+local subst_expr_list(exprs: [ProofExpr], env: ExprEnv) -> [ProofExpr] {
+  loop i {
+    initial .out: [ProofExpr] = [];
+    while i < exprs.len;
+    p: ProofExpr = exprs[i] else #outOfBounds -> default_proof_expr();
+    out' = out.push(subst_expr(p, env));
+  }.out
+}
+
+/// Checks whether [p] is an acyclic equality `Var(v) == rhs` eligible for Stage 1 elimination.
+///
+/// ## Params
+/// - [p]: candidate premise expression.
+/// - [eliminated]: [SymId]s already eliminated by earlier steps.
+///
+/// ## Returns
+/// `#eqsSome(step)` when eligible, otherwise `#eqsNone`.
+local extract_eq_step(p: ProofExpr, eliminated: [SymId]) -> OptEqStep = match p {
+  #binary(b) -> match b.op {
+    #eq -> match b.lhs {
+      #var(v) -> if !sym_list_contains(eliminated, v) && !contains_int(collect_vars(b.rhs), v.raw) {
+        #eqsSome(EqStep(var: v, repl: b.rhs))
+      } else { #eqsNone },
+      _ -> #eqsNone,
+    },
+    _ -> #eqsNone,
+  },
+  _ -> #eqsNone,
+};
+
+/// Mutable loop state threaded through [apply_equality_premises].
+///
+/// ## Fields
+/// - [cur_prems]: current rewritten premise expressions.
+/// - [cur_goal]: current rewritten goal expression.
+/// - [eliminated]: [SymId]s already eliminated.
+/// - [steps]: ordered list of elimination steps.
+local struct EqLoopState { cur_prems: [ProofExpr], cur_goal: ProofExpr, eliminated: [SymId], steps: [EqStep] }
+
+/// Mutable loop state threaded through [apply_residue_premises].
+///
+/// ## Fields
+/// - [residues]: active merged residue constraints.
+/// - [blocked]: variables dropped after exceeding the $2^{30}$ LCM ceiling.
+/// - [vacuous]: `true` once an unsatisfiable remainder or CRT contradiction is found.
+local struct ResLoopState { residues: [ResidueEntry], blocked: [SymId], vacuous: bool }
+
+/// Stage 1: sequential acyclic equality premise substitution.
+///
+/// Mirrors `apply_equality_premises` 1-to-1: scans [premises] left-to-right and eliminates each
+/// `Var(v) == rhs` where `v` has not yet been eliminated and does not appear free in `rhs`, substituting into
+/// both [goal] and all remaining premises.
+///
+/// ## Params
+/// - [premises]: active premise expressions.
+/// - [goal]: target goal expression.
+///
+/// ## Returns
+/// [EqSubstRes] holding rewritten premises, rewritten goal, and ordered elimination steps.
+apply_equality_premises(premises: [ProofExpr], goal: ProofExpr) -> EqSubstRes {
+  init_st = EqLoopState(cur_prems: premises, cur_goal: goal, eliminated: [], steps: []);
+  fin = loop idx {
+    initial .st: EqLoopState = init_st;
+    while idx < st.cur_prems.len;
+    p: ProofExpr = st.cur_prems[idx] else #outOfBounds -> default_proof_expr();
+    st' = match extract_eq_step(p, st.eliminated) {
+      #eqsSome(step) -> {
+        // Record the step and eagerly substitute `var -> repl` across goal and premises.
+        single = expr_env_set(expr_env_new(), step.var, step.repl);
+        EqLoopState(
+          cur_prems: subst_expr_list(st.cur_prems, single),
+          cur_goal: subst_expr(st.cur_goal, single),
+          eliminated: st.eliminated.push(step.var),
+          steps: st.steps.push(step),
+        )
+      },
+      #eqsNone -> st,
+    };
+  }.st;
+  EqSubstRes(premises: fin.cur_prems, goal: fin.cur_goal, steps: fin.steps)
+}
+
+/// Checks whether [sym] is declared in [binders] with an integer domain (`#bdInt` or `#bdIntRange`).
+///
+/// ## Params
+/// - [binders]: obligation binder list.
+/// - [sym]: variable [SymId] to test.
+///
+/// ## Returns
+/// `true` iff [sym] has domain `#bdInt` or `#bdIntRange`.
+local is_int_binder(binders: [ObligationBinder], sym: SymId) -> bool {
+  def_b = ObligationBinder(var: sym_id(-1), domain: #bdBool, explicit_bmc_bound: #bmcNone);
+  loop i {
+    initial .found = false;
+    while i < binders.len && !found;
+    b = binders[i] else #outOfBounds -> def_b;
+    if b.var.raw == sym.raw {
+      is_int = match b.domain { #bdInt -> true, #bdIntRange(_) -> true, _ -> false };
+      if is_int {
+        found' = true;
+      };
+    };
+  }.found
+}
+
+/// Extracts a `(var, (m, r))` residue constraint from `(var mod_euclid m) == r` with `m > 0`.
+///
+/// ## Params
+/// - [p]: candidate premise expression.
+/// - [binders]: obligation binders used to confirm `var` is an integer binder.
+///
+/// ## Returns
+/// `#reSome(entry)` when [p] matches `(Var mod m) == r` with `m > 0`, otherwise `#reNone`.
+local extract_residue_premise(p: ProofExpr, binders: [ObligationBinder]) -> OptResidueEntry = match p {
+  #binary(eq_b) -> match eq_b.op {
+    #eq -> match eq_b.lhs {
+      #binary(mod_b) -> match mod_b.op {
+        #modEuclid -> match mod_b.lhs {
+          #var(v) -> match mod_b.rhs {
+            #val(mv) -> match mv {
+              #int(m) -> match eq_b.rhs {
+                #val(rv) -> match rv {
+                  #int(r) -> if m > 0 && is_int_binder(binders, v) {
+                    #reSome(ResidueEntry(var: v, info: ResidueInfo(modulus: m, rem: r)))
+                  } else { #reNone },
+                  _ -> #reNone,
+                },
+                _ -> #reNone,
+              },
+              _ -> #reNone,
+            },
+            _ -> #reNone,
+          },
+          _ -> #reNone,
+        },
+        _ -> #reNone,
+      },
+      _ -> #reNone,
+    },
+    _ -> #reNone,
+  },
+  _ -> #reNone,
+};
+
+/// Extended Euclidean algorithm computing `(g, s, t)` such that `a * s + b * t == g`.
+///
+/// Mirrors `egcd_int` 1-to-1 using exact Euclidean division.
+///
+/// ## Params
+/// - [a]: first integer operand.
+/// - [b]: second integer operand.
+///
+/// ## Returns
+/// [EgcdRes] with `g = gcd(a, b)` and Bezout coefficients `(s, t)`.
+egcd_int(a: int, b: int) -> EgcdRes {
+  st = loop {
+    initial .old_r = a;
+    initial r = b;
+    initial .old_s = 1;
+    initial s = 0;
+    initial .old_t = 0;
+    initial t = 1;
+    initial halted = false;
+    while r != 0 && !halted;
+    match int_div_rem_euclid(old_r, r) {
+      #divByZero -> {
+        halted' = true;
+      },
+      dr -> {
+        q = dr.quot;
+        // Standard extended Euclidean step: `(old, cur) <- (cur, old - q * cur)`.
+        nr = old_r - q * r;
+        ns = old_s - q * s;
+        nt = old_t - q * t;
+        old_r' = r;
+        r' = nr;
+        old_s' = s;
+        s' = ns;
+        old_t' = t;
+        t' = nt;
+      },
+    };
+  };
+  EgcdRes(g: st.old_r, s: st.old_s, t: st.old_t)
+}
+
+/// Combines two congruences `x ≡ r1 (mod m1)` and `x ≡ r2 (mod m2)` via the CRT.
+///
+/// Mirrors `combine_crt` 1-to-1, enforcing the deterministic $2^{30}$ LCM ceiling.
+///
+/// ## Params
+/// - [m1]: first positive modulus.
+/// - [r1]: first canonical remainder.
+/// - [m2]: second positive modulus.
+/// - [r2]: second canonical remainder.
+///
+/// ## Returns
+/// `#crtCombined(info)`, `#crtContradiction`, or `#crtTooLarge`.
+combine_crt(m1: int, r1: int, m2: int, r2: int) -> CrtMerge {
+  eg = egcd_int(m1, m2);
+  diff = r2 - r1;
+  lcm_cap = shl(1, 30);
+  match int_div_rem_euclid(diff, eg.g) {
+    #divByZero -> #crtTooLarge,
+    dr_diff -> if dr_diff.rem != 0 {
+      // No integer satisfies both congruences when `gcd(m1, m2)` does not divide `r2 - r1`.
+      #crtContradiction
+    } else {
+      match int_div_rem_euclid(m1, eg.g) {
+        #divByZero -> #crtTooLarge,
+        dr_m1 -> match int_div_rem_euclid(m2, eg.g) {
+          #divByZero -> #crtTooLarge,
+          dr_m2 -> {
+            lcm = dr_m1.quot * m2;
+            if lcm > lcm_cap { #crtTooLarge } else {
+              // Lift `x = r1 + m1 * k` where `k ≡ (diff / g) * s (mod m2 / g)`.
+              match int_div_rem_euclid(dr_diff.quot * eg.s, dr_m2.quot) {
+                #divByZero -> #crtTooLarge,
+                dr_k -> match int_div_rem_euclid(r1 + m1 * dr_k.rem, lcm) {
+                  #divByZero -> #crtTooLarge,
+                  dr_r -> #crtCombined(ResidueInfo(modulus: lcm, rem: dr_r.rem)),
+                },
+              }
+            }
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Merges one extracted [ResidueEntry] into [st] via [combine_crt].
+///
+/// ## Params
+/// - [st]: current Stage 2 accumulator state.
+/// - [entry]: extracted positive-modulus residue constraint.
+///
+/// ## Returns
+/// Updated [ResLoopState].
+local step_residue_entry(st: ResLoopState, entry: ResidueEntry) -> ResLoopState {
+  m = entry.info.modulus;
+  r = entry.info.rem;
+  v = entry.var;
+  if r < 0 || r >= m {
+    // Euclidean remainder is always in `[0, m)`; out-of-range `r` is unsatisfiable.
+    ResLoopState(residues: st.residues, blocked: st.blocked, vacuous: true)
+  } else if sym_list_contains(st.blocked, v) { st } else {
+    match residue_list_get(st.residues, v) {
+      #riSome(prev) -> match combine_crt(prev.modulus, prev.rem, m, r) {
+        #crtContradiction -> ResLoopState(residues: st.residues, blocked: st.blocked, vacuous: true),
+        #crtCombined(merged) -> ResLoopState(
+          residues: residue_list_set(st.residues, v, merged),
+          blocked: st.blocked,
+          vacuous: false,
+        ),
+        #crtTooLarge -> ResLoopState(
+          residues: residue_list_remove(st.residues, v),
+          blocked: st.blocked.push(v),
+          vacuous: false,
+        ),
+      },
+      #riNone -> ResLoopState(residues: st.residues.push(entry), blocked: st.blocked, vacuous: false),
+    }
+  }
+}
+
+/// Stage 2: CRT-combined Euclidean residue premise substitution.
+///
+/// Mirrors `apply_residue_premises` 1-to-1: merges every `(var mod m) == r` premise on integer binders via
+/// [combine_crt], detects vacuous out-of-range remainders or CRT contradictions immediately, and
+/// reparameterizes surviving variables as `m * var + r`.
+///
+/// ## Params
+/// - [binders]: obligation binders.
+/// - [premises]: Stage 1 premise expressions.
+/// - [goal]: Stage 1 goal expression.
+///
+/// ## Returns
+/// [ResSubstRes] with reparameterized premises/goal, merged residues, and `vacuous` flag.
+apply_residue_premises(binders: [ObligationBinder], premises: [ProofExpr], goal: ProofExpr) -> ResSubstRes {
+  fin = loop i {
+    initial .st = ResLoopState(residues: [], blocked: [], vacuous: false);
+    while !st.vacuous && i < premises.len;
+    p: ProofExpr = premises[i] else #outOfBounds -> default_proof_expr();
+    st' = match extract_residue_premise(p, binders) {
+      #reNone -> st,
+      #reSome(entry) -> step_residue_entry(st, entry),
+    };
+  }.st;
+  if fin.vacuous || fin.residues.len == 0 {
+    ResSubstRes(premises:, goal:, residues: fin.residues, vacuous: fin.vacuous)
+  } else {
+    // Build `var -> m * var + r` reparameterization map and substitute across goal and premises.
+    def_e = ResidueEntry(var: sym_id(-1), info: ResidueInfo(modulus: 1, rem: 0));
+    subst = loop i {
+      initial .env = expr_env_new();
+      while i < fin.residues.len;
+      e = fin.residues[i] else #outOfBounds -> def_e;
+      scaled = pe_binary(#mul, pe_int(e.info.modulus), pe_var(e.var));
+      repl = pe_binary(#add, scaled, pe_int(e.info.rem));
+      env' = expr_env_set(env, e.var, repl);
+    }.env;
+    eff_goal = subst_expr(goal, subst);
+    eff_prems = subst_expr_list(premises, subst);
+    ResSubstRes(premises: eff_prems, goal: eff_goal, residues: fin.residues, vacuous: false)
+  }
+}

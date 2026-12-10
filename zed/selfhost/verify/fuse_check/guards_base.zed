@@ -1,0 +1,200 @@
+//! Core value, lambda, alias, and remap-certificate guard predicates.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/guards.rs
+//!
+//! Submodule of `verify.fuse_check.guards` holding all `VerifyIndexCore`-level predicates needed by
+//! `purity_cache`, `guards`, `guards_algebra`, and `analyze_high` without circular module dependencies.
+
+import intern.interner.{SymId};
+
+import verify.domain_fact_problems.{proved_nonzero_int_value, proved_positive_int_value};
+
+import verify.fuse_check.index_base.{VerifyIndexCore, core_const_of, core_producer};
+
+import verify.fuse_check.zir_eq.{int_fits_i64, node_empty};
+
+import zir.arr.{get_int};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.remap.{NodeRemapInfo, zir_cert_is_affine, zir_cert_is_layout_preserving_bijection};
+
+/// Returns the static atom [SymId] if [vid] is produced by `#const(#atom)` or `#atomWrap`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [core]: Precomputed [VerifyIndexCore].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(SymId)` or `#none`.
+static_failure_atom_core(m: ZirModule, core: VerifyIndexCore, vid: int) -> #some(SymId)
+  | #none = match core_producer(core, vid) {
+  #none -> #none,
+  #some(prod) -> if prod < 0 || prod >= m.nodes.len { #none } else {
+    nd = m.nodes[prod] else #outOfBounds -> node_empty();
+    match nd.kind {
+      #constVal(cid) -> if cid >= 0 && cid < m.consts.len {
+        match m.consts[cid] else #outOfBounds -> #unit { #atom(sym) -> #some(sym), _ -> #none }
+      } else { #none },
+      #prim(#atomWrap(sym)) -> #some(sym),
+      _ -> #none,
+    }
+  },
+};
+
+/// Returns the signed 64-bit integer payload of [vid] if it is a `#const(#int)` fitting `i64`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [core]: Precomputed [VerifyIndexCore].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(n)` when `n` fits in signed 64-bit range, else `#none`.
+const_i64_val_core(m: ZirModule, core: VerifyIndexCore, vid: int) -> #some(int) | #none = match core_const_of(
+  core,
+  m,
+  vid,
+) {
+  #some(#int(n)) -> if int_fits_i64(n) then #some(n) else #none,
+  _ -> #none,
+};
+
+/// Returns `true` iff [vid] is statically proved `>= 1` via sound domain bounds.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff strictly positive.
+proved_positive_int_val(m: ZirModule, vid: int) -> bool = proved_positive_int_value(m, vid);
+
+/// Returns `true` iff [vid] is statically proved nonzero via sound domain bounds.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff provably `!= 0`.
+proved_nonzero_int_val(m: ZirModule, vid: int) -> bool = match proved_nonzero_int_value(m, vid) {
+  #some(_) -> true,
+  #none -> false,
+};
+
+/// Returns the body `RegionId` if [val] is produced by a `#lambda` node.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [core]: Precomputed [VerifyIndexCore].
+/// - [val]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(body_rid)` or `#none`.
+lambda_body_of_core(m: ZirModule, core: VerifyIndexCore, val: int) -> #some(int)
+  | #none = match core_producer(core, val) {
+  #none -> #none,
+  #some(prod) -> if prod >= 0 && prod < m.nodes.len {
+    nd = m.nodes[prod] else #outOfBounds -> node_empty();
+    match nd.kind { #lambda(body, _, _) -> #some(body), _ -> #none }
+  } else { #none },
+};
+
+/// Returns `(param_count, result_count)` if [val] is produced by a `#lambda` node.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [core]: Precomputed [VerifyIndexCore].
+/// - [val]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some((param_count, result_count))` or `#none`.
+lambda_arity_core(m: ZirModule, core: VerifyIndexCore, val: int) -> #some((int, int))
+  | #none = match core_producer(core, val) {
+  #none -> #none,
+  #some(prod) -> if prod >= 0 && prod < m.nodes.len {
+    nd = m.nodes[prod] else #outOfBounds -> node_empty();
+    match nd.kind { #lambda(_, pc, rc) -> #some((pc, rc)), _ -> #none }
+  } else { #none },
+};
+
+/// Resolves a same-region `#loadParam(index)` alias back to its entry parameter `ValueId`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [core]: Precomputed [VerifyIndexCore].
+/// - [reg_id]: Region identifier owning [reg].
+/// - [reg]: Owning [Region].
+/// - [v]: Candidate `ValueId`.
+///
+/// ## Returns
+/// Underlying parameter `ValueId` if [v] is a local `#loadParam`, otherwise [v].
+resolve_region_param_alias_core(
+  m: ZirModule,
+  core: VerifyIndexCore,
+  reg_id: int,
+  reg: Region,
+  v: int,
+) -> int = match core_producer(core, v) {
+  #none -> v,
+  #some(p) -> if p >= 0 && p < m.nodes.len {
+    nd = m.nodes[p] else #outOfBounds -> node_empty();
+    if nd.region == reg_id {
+      match nd.kind {
+        #loadParam(index) -> if index >= 0 && index < reg.params.len { get_int(reg.params, index, v) } else {
+          v
+        },
+        _ -> v,
+      }
+    } else { v }
+  } else { v },
+};
+
+/// Returns `true` when [info] may surface runtime `#collision` atoms.
+///
+/// Reads the stored `NodeRemapInfo.may_collide` flag set by the remap emitter.
+///
+/// ## Params
+/// - [info]: Remap annotation record.
+///
+/// ## Returns
+/// `true` iff runtime key collisions may occur.
+remap_may_collide(info: NodeRemapInfo) -> bool = info.may_collide;
+
+/// Returns `true` iff [info] is a collision-free fusible logical morphism op.
+///
+/// Mirrors `NodeRemapInfo::is_fusible_logical_op`.
+///
+/// ## Params
+/// - [info]: Remap annotation record.
+///
+/// ## Returns
+/// `true` iff `!may_collide` and `op` is `#reindex`, `#group`, or `#discard`.
+remap_is_fusible_logical_op(info: NodeRemapInfo) -> bool = !remap_may_collide(info)
+  && match info.op { #reindex(_) -> true, #group -> true, #discard(_) -> true, _ -> false };
+
+/// Returns `true` iff [info] carries a collision-free layout-preserving bijection.
+///
+/// Mirrors `NodeRemapInfo::is_layout_bijection`.
+///
+/// ## Params
+/// - [info]: Remap annotation record.
+///
+/// ## Returns
+/// `true` iff `!may_collide` and its certificate is a layout-preserving bijection.
+remap_is_layout_bijection(info: NodeRemapInfo) -> bool = !remap_may_collide(info)
+  && match info.cert { #some(c) -> zir_cert_is_layout_preserving_bijection(c), #none -> false };
+
+/// Returns `true` iff [info] carries an affine layout-preserving bijection.
+///
+/// Mirrors `NodeRemapInfo::is_affine_layout_bijection`.
+///
+/// ## Params
+/// - [info]: Remap annotation record.
+///
+/// ## Returns
+/// `true` iff [remap_is_layout_bijection] holds and [zir_cert_is_affine] holds.
+remap_is_affine_layout_bijection(info: NodeRemapInfo) -> bool = remap_is_layout_bijection(info)
+  && match info.cert { #some(c) -> zir_cert_is_affine(c), #none -> false };

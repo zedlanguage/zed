@@ -1,0 +1,325 @@
+//! Exact-integer $O(|cert|)$ replayer for finite bilinear-contraction certificates ([BilinearCert], `R6-03`).
+//!
+//! Mirrors: crates/zed-verify/src/bilinear.rs 1-to-1. Independently verifies the exact sparse tensor identity
+//! $$D \cdot T[i, j, k] = \sum_{r=0}^{R-1} U[i, r] \cdot V[j, r] \cdot W[k, r]$$
+//! over arbitrary-precision integers ($D > 0$). When $D = 1$, the factorization holds over every commutative
+//! ring; when $D > 1$ (e.g., Toom-Cook 3-way with $D = 6$), it holds over every commutative ring in which $D$
+//! is invertible.
+
+import verify.bilinear.accum.{AccTerm, acc_term_default, accumulate_ranks, count_product_terms};
+
+import verify.bilinear.codec.{
+  bilinear_cert_digest,
+  bilinear_cert_hash_tag,
+  decode_bilinear_cert,
+  encode_bilinear_cert,
+  kind_bilinear_cert,
+};
+
+import verify.bilinear.types.{
+  BilinearCert,
+  BilinearDecodeRes,
+  BilinearError,
+  BilinearReport,
+  BilinearVerifyRes,
+  EntryMismatchErr,
+  FactorEntry,
+  FactorOobErr,
+  FactorPosErr,
+  FactorRole,
+  RingScope,
+  TargetOobErr,
+  TensorCoords,
+  TensorEntry,
+  ZeroDimErr,
+  default_max_product_terms,
+  factor_entry_default,
+  tensor_coords_cmp,
+  tensor_entry_coords,
+  tensor_entry_default,
+};
+
+import hash.digest.{Digest};
+
+/// Optional [AccTerm] used to track the earliest lexicographic spurious entry.
+///
+/// ## Fields
+/// - [has]: `true` when a spurious entry has been recorded.
+/// - [term]: first recorded spurious [AccTerm].
+local struct OptAccTerm { has: bool, term: AccTerm }
+
+/// Result type for structural validation and target comparison steps.
+local type CheckRes = #ok | #err(BilinearError);
+
+/// Validates target tensor entries: bounds, non-zero values, and strict ascending `(i, j, k)`.
+///
+/// Mirrors `crates/zed-verify/src/bilinear.rs::validate_target`.
+///
+/// ## Params
+/// - [cert]: bilinear certificate whose `target` list is validated.
+///
+/// ## Returns
+/// `#ok` when canonical, or `#err(BilinearError)`.
+local validate_target(cert: BilinearCert) -> CheckRes {
+  def_t: TensorEntry = tensor_entry_default();
+  // Walk target entries tracking the previous coordinate to enforce strict ascending order.
+  loop pos {
+    initial has_prev = false;
+    initial prev = TensorCoords(i: 0, j: 0, k: 0);
+    initial .err: CheckRes = #ok;
+    while pos < cert.target.len && match err { #ok -> true, #err(_) -> false };
+    e: TensorEntry = cert.target[pos] else #outOfBounds -> def_t;
+    oob = e.i < 0 || e.i >= cert.dim_a || e.j < 0 || e.j >= cert.dim_b || e.k < 0 || e.k >= cert.dim_c;
+    if oob {
+      err' = #err(#targetIndexOutOfRange(TargetOobErr(position: pos, i: e.i, j: e.j, k: e.k)));
+    } else if e.value == 0 {
+      err' = #err(#targetZeroEntry(pos));
+    } else {
+      coords = tensor_entry_coords(e);
+      if has_prev && tensor_coords_cmp(coords, prev) <= 0 {
+        err' = #err(#targetUnsortedOrDuplicate(pos));
+      } else {
+        has_prev' = true;
+        prev' = coords;
+      };
+    };
+  }.err
+}
+
+/// Validates one sparse factor matrix (`U`, `V`, or `W`): bounds, non-zero, ascending `(rank, index)`.
+///
+/// Mirrors `crates/zed-verify/src/bilinear.rs::validate_factor`.
+///
+/// ## Params
+/// - [role]: factor matrix role reported in diagnostics.
+/// - [entries]: factor entries to validate.
+/// - [rank_count]: total rank count ceiling (`0 <= rank < rank_count`).
+/// - [dim]: row dimension ceiling (`0 <= index < dim`).
+///
+/// ## Returns
+/// `#ok` when canonical, or `#err(BilinearError)`.
+local validate_factor(role: FactorRole, entries: [FactorEntry], rank_count: int, dim: int) -> CheckRes {
+  def_f: FactorEntry = factor_entry_default();
+  // Enforce strict ascending lexicographic `(rank, index)` order and nonzero values.
+  loop pos {
+    initial has_prev = false;
+    initial prev_rank = 0;
+    initial prev_idx = 0;
+    initial .err: CheckRes = #ok;
+    while pos < entries.len && match err { #ok -> true, #err(_) -> false };
+    e: FactorEntry = entries[pos] else #outOfBounds -> def_f;
+    if e.rank < 0 || e.rank >= rank_count || e.index < 0 || e.index >= dim {
+      err' = #err(#factorIndexOutOfRange(FactorOobErr(role:, position: pos, rank: e.rank, index: e.index)));
+    } else if e.value == 0 {
+      err' = #err(#factorZeroEntry(FactorPosErr(role:, position: pos)));
+    } else if has_prev && (e.rank < prev_rank || e.rank == prev_rank && e.index <= prev_idx) {
+      err' = #err(#factorUnsortedOrDuplicate(FactorPosErr(role:, position: pos)));
+    } else {
+      has_prev' = true;
+      prev_rank' = e.rank;
+      prev_idx' = e.index;
+    };
+  }.err
+}
+
+/// Validates dimensions, strictly positive scale $D$, target tensor, and all three factor matrices.
+///
+/// Mirrors `crates/zed-verify/src/bilinear.rs::validate_structure`.
+///
+/// ## Params
+/// - [cert]: bilinear certificate to validate.
+///
+/// ## Returns
+/// `#ok` or first structural [BilinearError].
+local validate_structure(cert: BilinearCert) -> CheckRes {
+  // Reject zero or negative tensor dimensions first.
+  if cert.dim_a <= 0 || cert.dim_b <= 0 || cert.dim_c <= 0 {
+    #err(#zeroDimension(ZeroDimErr(dim_a: cert.dim_a, dim_b: cert.dim_b, dim_c: cert.dim_c)))
+  } else if cert.scale <= 0 { #err(#nonPositiveScale) } else {
+    match validate_target(cert) {
+      #err(e) -> #err(e),
+      #ok -> match validate_factor(#roleU, cert.u, cert.rank_count, cert.dim_a) {
+        #err(e) -> #err(e),
+        #ok -> match validate_factor(#roleV, cert.v, cert.rank_count, cert.dim_b) {
+          #err(e) -> #err(e),
+          #ok -> validate_factor(#roleW, cert.w, cert.rank_count, cert.dim_c),
+        },
+      },
+    }
+  }
+}
+
+/// Finalizes spurious-entry reporting once every declared target entry matches.
+///
+/// ## Params
+/// - [spurious]: earliest spurious entry seen before or between target entries.
+/// - [acc]: sorted accumulated tensor terms.
+/// - [ai]: cursor index into [acc] after scanning all target entries.
+///
+/// ## Returns
+/// `#ok` if no spurious entries exist, otherwise `#err(#entryMismatch(...))`.
+local check_spurious_tail(spurious: OptAccTerm, acc: [AccTerm], ai: int) -> CheckRes {
+  def_a: AccTerm = acc_term_default();
+  if spurious.has {
+    sp = spurious.term;
+    #err(
+      #entryMismatch(
+        EntryMismatchErr(i: sp.coords.i, j: sp.coords.j, k: sp.coords.k, expected: 0, actual: sp.val),
+      ),
+    )
+  } else if ai < acc.len {
+    sp: AccTerm = acc[ai] else #outOfBounds -> def_a;
+    #err(
+      #entryMismatch(
+        EntryMismatchErr(i: sp.coords.i, j: sp.coords.j, k: sp.coords.k, expected: 0, actual: sp.val),
+      ),
+    )
+  } else { #ok }
+}
+
+/// Compares accumulated nonzero terms [acc] against `cert.scale * cert.target`.
+///
+/// Mirrors `crates/zed-verify/src/bilinear.rs::compare_against_target` with identical error precedence:
+/// target entries are checked in ascending order first, and only after all target entries match is the
+/// lexicographically smallest spurious entry reported.
+///
+/// ## Params
+/// - [cert]: validated bilinear certificate.
+/// - [acc]: strictly ascending nonzero accumulated tensor entries.
+///
+/// ## Returns
+/// `#ok` when all coordinates match identically, or `#err(#entryMismatch(...))`.
+local compare_against_target(cert: BilinearCert, acc: [AccTerm]) -> CheckRes {
+  def_t: TensorEntry = tensor_entry_default();
+  def_a: AccTerm = acc_term_default();
+  // Co-scan sorted `cert.target` and sorted `acc`; defer spurious entries until targets pass.
+  st = loop {
+    initial ti = 0;
+    initial .ai = 0;
+    initial .spurious = OptAccTerm(has: false, term: def_a);
+    initial .err: CheckRes = #ok;
+    while ti < cert.target.len && match err { #ok -> true, #err(_) -> false };
+    te: TensorEntry = cert.target[ti] else #outOfBounds -> def_t;
+    tc = tensor_entry_coords(te);
+    expected = cert.scale * te.value;
+    if ai < acc.len {
+      ae: AccTerm = acc[ai] else #outOfBounds -> def_a;
+      cmp = tensor_coords_cmp(ae.coords, tc);
+      if cmp < 0 {
+        // Spurious entry precedes `te`: remember the earliest one and continue checking targets.
+        if !spurious.has {
+          spurious' = OptAccTerm(has: true, term: ae);
+        };
+        ai' = ai + 1;
+      } else if cmp == 0 {
+        if ae.val != expected {
+          err' = #err(#entryMismatch(EntryMismatchErr(i: te.i, j: te.j, k: te.k, expected:, actual: ae.val)));
+        } else {
+          ti' = ti + 1;
+          ai' = ai + 1;
+        };
+      } else {
+        // Missing coordinate in `acc` implies `actual = 0 != expected`.
+        err' = #err(#entryMismatch(EntryMismatchErr(i: te.i, j: te.j, k: te.k, expected:, actual: 0)));
+      };
+    } else {
+      err' = #err(#entryMismatch(EntryMismatchErr(i: te.i, j: te.j, k: te.k, expected:, actual: 0)));
+    };
+  };
+  match st.err { #err(e) -> #err(e), #ok -> check_spurious_tail(st.spurious, acc, st.ai) }
+}
+
+/// Verifies [cert] with an explicit ceiling [max_product_terms] on total scalar triple products.
+///
+/// Mirrors `crates/zed-verify/src/bilinear.rs::verify_bilinear_cert_with_limit` 1-to-1.
+///
+/// ## Params
+/// - [cert]: sparse exact-integer bilinear certificate.
+/// - [max_product_terms]: upper bound on evaluated scalar triple products.
+///
+/// ## Returns
+/// `#ok(BilinearReport)` with `#proved` grade, or `#err(BilinearError)`.
+verify_bilinear_cert_with_limit(
+  cert: BilinearCert,
+  max_product_terms: int,
+) -> BilinearVerifyRes = match validate_structure(cert) {
+  #err(e) -> #err(e),
+  #ok -> match count_product_terms(cert, max_product_terms) {
+    #err(e) -> #err(e),
+    #ok(total_terms) -> {
+      acc = accumulate_ranks(cert);
+      match compare_against_target(cert, acc) {
+        #err(e) -> #err(e),
+        #ok -> {
+          // `D == 1` holds over all commutative rings; `D > 1` requires `D` invertible.
+          ring_scope: RingScope = if cert.scale == 1 { #allCommutativeRings } else {
+            #requiresInvertibleScale(cert.scale)
+          };
+          #ok(
+            BilinearReport(
+              grade: #proved,
+              ring_scope:,
+              cert_digest: bilinear_cert_digest(cert),
+              rank_count: cert.rank_count,
+              target_nnz: cert.target.len,
+              evaluated_terms: total_terms,
+            ),
+          )
+        },
+      }
+    },
+  },
+};
+
+/// Verifies [cert] using [default_max_product_terms] ($2^{20}$ scalar triple products).
+///
+/// Mirrors `crates/zed-verify/src/bilinear.rs::verify_bilinear_cert`.
+///
+/// ## Params
+/// - [cert]: sparse exact-integer bilinear certificate.
+///
+/// ## Returns
+/// `#ok(BilinearReport)` with `#proved` grade, or `#err(BilinearError)`.
+verify_bilinear_cert(cert: BilinearCert) -> BilinearVerifyRes = verify_bilinear_cert_with_limit(
+  cert,
+  default_max_product_terms(),
+);
+
+/// Re-exports `kind_bilinear_cert` (`8`) from `verify.bilinear.codec`.
+///
+/// ## Returns
+/// Kind tag `8`.
+bilinear_kind_tag() -> int = kind_bilinear_cert();
+
+/// Re-exports `bilinear_cert_hash_tag` from `verify.bilinear.codec`.
+///
+/// ## Returns
+/// Domain-separation tag string `"zed.verify.bilinear.cert.v1"`.
+bilinear_hash_tag() -> Utf8String = bilinear_cert_hash_tag();
+
+/// Re-exports `bilinear_cert_digest` from `verify.bilinear.codec`.
+///
+/// ## Params
+/// - [cert]: bilinear certificate.
+///
+/// ## Returns
+/// Canonical `Domain::Cert` BLAKE3-256 [Digest].
+bilinear_digest(cert: BilinearCert) -> Digest = bilinear_cert_digest(cert);
+
+/// Re-exports `encode_bilinear_cert` from `verify.bilinear.codec`.
+///
+/// ## Params
+/// - [cert]: bilinear certificate.
+///
+/// ## Returns
+/// Canonical encoded byte array.
+bilinear_encode(cert: BilinearCert) -> [int] = encode_bilinear_cert(cert);
+
+/// Re-exports `decode_bilinear_cert` from `verify.bilinear.codec`.
+///
+/// ## Params
+/// - [bytes]: encoded byte array.
+///
+/// ## Returns
+/// `#ok(BilinearCert)` or `#err(CertError)`.
+bilinear_decode(bytes: [int]) -> BilinearDecodeRes = decode_bilinear_cert(bytes);

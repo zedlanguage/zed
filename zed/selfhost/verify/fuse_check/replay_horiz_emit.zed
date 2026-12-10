@@ -1,0 +1,247 @@
+//! Fused guarded `Theta` emission for one horizontal fusion cluster.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/replay_horiz.rs
+//!
+//! Mirrors `HorizSlots`, `collect_horizontal_slots`, and `emit_horizontal_cluster` from
+//! `crates/zed-verify/src/fuse_check/replay_horiz.rs`; grouping and verification live in `replay_horiz`.
+
+import verify.fuse_check.analyze_types.{CountedLoop, loop_role_preserves_unique_reuse};
+
+import verify.fuse_check.emit_core.{ValsOut, emit_guarded_theta, emit_source_elem, emit_source_setup};
+
+import verify.fuse_check.error.{FuseCheckError, replay_mismatch};
+
+import verify.fuse_check.index.{VerifyIndex, index_node_span};
+
+import verify.fuse_check.index_edits.{EditBatch, edit_batch_mark_dead, edit_batch_substitute};
+
+import verify.fuse_check.inliner.{ValBind, inline_region_filtered};
+
+import verify.fuse_check.replay_base.{ThetaSlots};
+
+import verify.fuse_check.replay_horiz_summary.{ModuleHorizSummary};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+/// Concatenated accumulator slots of a cluster mirroring `replay_horiz::HorizSlots`.
+///
+/// ## Fields
+/// - [init_accs]: Initial accumulator `ValueId`s of every loop, in cluster order.
+/// - [acc_facts]: Adjusted accumulator [EdgeFact]s.
+/// - [slot_lo]: First slot index per loop.
+/// - [slot_hi]: One past the last slot index per loop.
+/// - [slot_unique]: Expected uniqueness per slot.
+/// - [preserves_unique]: `true` when every loop preserves unique reuse.
+struct HorizSlots {
+  init_accs: [int],
+  acc_facts: [EdgeFact],
+  slot_lo: [int],
+  slot_hi: [int],
+  slot_unique: [bool],
+  preserves_unique: bool,
+}
+
+/// State threaded through the per-group loop of `replay_horizontal`.
+///
+/// ## Fields
+/// - [module]: Module being rewritten.
+/// - [batch]: Active [EditBatch].
+/// - [summary]: Module summary, built when the first group is replayed (the Rust `Option`).
+/// - [pre_thetas]: Pre-compaction fused `Theta`s with their slot uniqueness.
+/// - [all_unique]: `true` while every cluster preserves unique reuse.
+struct HorizState {
+  module: ZirModule,
+  batch: EditBatch,
+  summary: #some(ModuleHorizSummary) | #none,
+  pre_thetas: [ThetaSlots],
+  all_unique: bool,
+}
+
+/// Concatenates the accumulator slots of every cluster loop.
+///
+/// Mirrors `replay_horiz::collect_horizontal_slots`: slot 0 of a non-preserving non-merger loop is demoted
+/// from `#unique` to `#shared`.
+///
+/// ## Params
+/// - [cluster]: Cluster loops.
+///
+/// ## Returns
+/// [HorizSlots].
+local collect_horizontal_slots(cluster: [CountedLoop]) -> HorizSlots = loop i {
+  initial hs: HorizSlots = HorizSlots(
+    init_accs: [],
+    acc_facts: [],
+    slot_lo: [],
+    slot_hi: [],
+    slot_unique: [],
+    preserves_unique: true,
+  );
+  while i < cluster.len;
+  c = cluster[i] else #outOfBounds -> #none;
+  hs' = match c {
+    #none -> hs,
+    cl -> {
+      u_pres = loop_role_preserves_unique_reuse(cl.role);
+      is_merger = cl.role is #merger;
+      facts = loop j {
+        initial fs: [EdgeFact] = hs.acc_facts;
+        initial us: [bool] = hs.slot_unique;
+        while j < cl.acc_facts.len;
+        f0 = cl.acc_facts[j] else #outOfBounds -> edge_fact_unknown();
+        f = if j == 0 && !u_pres && !is_merger && f0.alias is #unique then f0 with {
+          alias = #shared,
+        } else f0;
+        fs' = fs.push(f);
+        us' = us.push(f.alias is #unique);
+        (fs, us)
+      };
+      (fs, us) = facts;
+      hs with {
+        init_accs = hs.init_accs ++ cl.acc_inits,
+        acc_facts = fs,
+        slot_lo = hs.slot_lo.push(hs.init_accs.len),
+        slot_hi = hs.slot_hi.push(hs.init_accs.len + cl.acc_inits.len),
+        slot_unique = us,
+        preserves_unique = hs.preserves_unique && u_pres,
+      }
+    },
+  };
+  hs
+};
+
+/// Emits the fused guarded `Theta` of one horizontal cluster.
+///
+/// Mirrors `replay_horiz::emit_horizontal_cluster`: the fused loop is anchored at the last cluster loop and
+/// inlines each loop body against its own accumulator slot range.
+///
+/// ## Params
+/// - [st]: Current [HorizState].
+/// - [idx]: [VerifyIndex] of the pre-fusion module.
+/// - [rid]: Group `RegionId`.
+/// - [src]: Shared source `ValueId`.
+/// - [cluster]: Cluster loops.
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok(HorizState)` or `#err(FuseCheckError)` for an unsupported source.
+emit_horizontal_cluster(
+  st: HorizState,
+  idx: VerifyIndex,
+  rid: int,
+  src: int,
+  cluster: [CountedLoop],
+  step_idx: int,
+) -> #ok(HorizState) | #err(FuseCheckError) {
+  last = cluster[cluster.len - 1] else #outOfBounds -> #none;
+  anchor = match last { #none -> -1, l -> l.outer_node };
+  span = index_node_span(st.module, anchor);
+  setup = emit_source_setup(st.module, st.batch, rid, anchor, src, span);
+  match setup.iter {
+    #none -> #err(replay_mismatch(step_idx, "unsupported horizontal source collection type")),
+    #some(it) -> {
+      slots = collect_horizontal_slots(cluster);
+      g = emit_guarded_theta(
+        setup.module,
+        setup.batch,
+        rid,
+        anchor,
+        it,
+        slots.init_accs,
+        slots.acc_facts,
+        span,
+        (mm, b, body, idx_param, acc_params) -> {
+          e = emit_source_elem(mm, b, body, it, idx_param, span);
+          inline_cluster_bodies(e.module, e.batch, idx, body, idx_param, e.second, acc_params, cluster, slots)
+        },
+      );
+      // Each loop's results are replaced by its slot range of the fused outputs.
+      b2 = loop c {
+        initial b = g.batch;
+        while c < cluster.len;
+        cc = cluster[c] else #outOfBounds -> #none;
+        b' = match cc {
+          #none -> b,
+          cl -> {
+            lo = get_int(slots.slot_lo, c, 0);
+            hi = get_int(slots.slot_hi, c, 0);
+            bs = loop j {
+              initial bb = b;
+              while j < cl.out_vals.len && lo + j < hi;
+              bb' = edit_batch_substitute(bb, get_int(cl.out_vals, j, -1), get_int(g.outs, lo + j, -1));
+              bb
+            };
+            edit_batch_mark_dead(bs, cl.outer_node)
+          },
+        };
+        b
+      };
+      th = ThetaSlots(node: g.theta_nid, slots: slots.slot_unique);
+      #ok(
+        st with {
+          module = g.module,
+          batch = b2,
+          pre_thetas = st.pre_thetas.push(th),
+          all_unique = st.all_unique && slots.preserves_unique,
+        },
+      )
+    },
+  }
+}
+
+/// Inlines every cluster loop body into the fused `Theta` body.
+///
+/// The body-builder closure of `emit_horizontal_cluster`: loop `k` receives the induction index followed by
+/// its accumulator slots, with its element value bound to the shared current element.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [batch]: Active [EditBatch].
+/// - [idx]: [VerifyIndex] of the pre-fusion module.
+/// - [body]: Fused `Theta` body `RegionId`.
+/// - [idx_param]: Induction index parameter.
+/// - [cur_elem]: Current element value.
+/// - [acc_params]: Fused accumulator parameters.
+/// - [cluster]: Cluster loops.
+/// - [slots]: Cluster slot layout.
+///
+/// ## Returns
+/// [ValsOut] carrying the next accumulator values.
+local inline_cluster_bodies(
+  m: ZirModule,
+  batch: EditBatch,
+  idx: VerifyIndex,
+  body: int,
+  idx_param: int,
+  cur_elem: int,
+  acc_params: [int],
+  cluster: [CountedLoop],
+  slots: HorizSlots,
+) -> ValsOut = loop c {
+  initial out = ValsOut(module: m, batch:, vals: []);
+  while c < cluster.len && c < slots.slot_lo.len;
+  cc = cluster[c] else #outOfBounds -> #none;
+  out' = match cc {
+    #none -> out,
+    cl -> {
+      args = [idx_param] ++ acc_params.slice(get_int(slots.slot_lo, c, 0), get_int(slots.slot_hi, c, 0));
+      binds = [ValBind(old_val: cl.elem_val, new_val: cur_elem)];
+      r = inline_region_filtered(
+        out.batch,
+        out.module,
+        idx,
+        cl.theta_body,
+        body,
+        args,
+        binds,
+        cl.skip_nodes,
+        cl.acc_nexts,
+      );
+      ValsOut(module: r.module, batch: r.batch, vals: out.vals ++ r.values)
+    },
+  };
+  out
+};

@@ -1,0 +1,447 @@
+//! Canonical sparse multivariate integer polynomials (`Monomial`, `SparsePoly`) and bounded exact ring
+//! arithmetic (`+`, `-`, `*`, comparison, normalization).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung2_poly.rs (sparse polynomial core), replacing Rust's
+//! `BTreeMap<Vec<(u32, u32)>, Int>` with strictly ascending canonical arrays maintaining identical
+//! lexicographic ordering and zero-cancellation.
+
+import verify.codec_int.{int_cmp};
+
+import verify.proof_kernel.expr.{BinOp};
+
+/// Single factor $x_{\text{var}}^{\text{exp}}$ in a canonical [Monomial].
+///
+/// ## Fields
+/// - [var]: variable `SymId.raw` integer.
+/// - [exp]: strictly positive exponent (`1 <= exp <= u32::MAX`).
+struct MonoFactor { var: int, exp: int }
+
+/// Canonical monomial stored with [factors] strictly ascending by `var` and every `exp > 0`.
+///
+/// An empty [factors] array represents the constant monomial `1`.
+///
+/// ## Fields
+/// - [factors]: strictly ascending positive-exponent variable factors.
+struct Monomial { factors: [MonoFactor] }
+
+/// Single nonzero term `coeff * mono` inside a [SparsePoly].
+///
+/// ## Fields
+/// - [mono]: canonical [Monomial] key.
+/// - [coeff]: exact nonzero integer coefficient.
+struct PolyTerm { mono: Monomial, coeff: int }
+
+/// Canonical sparse multivariate integer polynomial sorted strictly ascending by [mono_cmp].
+///
+/// Mirrors `BTreeMap<Monomial, Int>` in `crates/zed-verify/src/discharge/stirling.rs`.
+///
+/// ## Fields
+/// - [terms]: strictly ascending nonzero [PolyTerm] entries.
+struct SparsePoly { terms: [PolyTerm] }
+
+/// Optional [Monomial] result for exponent-overflow-checked [mono_mul].
+///
+/// ## Variants
+/// - [#mnNone]: exponent sum overflowed `u32::MAX`.
+/// - [#mnSome(Monomial)]: canonical product monomial.
+type OptMonomial = #mnNone | #mnSome(Monomial);
+
+/// Optional [SparsePoly] result for work-bounded polynomial arithmetic.
+///
+/// ## Variants
+/// - [#spNone]: unsupported AST node, overflow, or term count exceeded work bound.
+/// - [#spSome(SparsePoly)]: canonical sparse polynomial within limit.
+type OptSparsePoly = #spNone | #spSome(SparsePoly);
+
+/// Returns the constant monomial `1` (empty factor list).
+///
+/// ## Returns
+/// Empty [Monomial].
+mono_one() -> Monomial = Monomial(factors: []);
+
+/// Returns the zero polynomial `0` (empty term list).
+///
+/// ## Returns
+/// Empty [SparsePoly].
+poly_zero() -> SparsePoly = SparsePoly(terms: []);
+
+/// Returns the constant polynomial `n` (empty when `n == 0`).
+///
+/// ## Params
+/// - [n]: exact integer constant.
+///
+/// ## Returns
+/// Canonical constant [SparsePoly].
+poly_const(n: int) -> SparsePoly {
+  if n == 0 { poly_zero() } else { SparsePoly(terms: [PolyTerm(mono: mono_one(), coeff: n)]) }
+}
+
+/// Returns the single-variable polynomial `1 * var^1`.
+///
+/// ## Params
+/// - [sym]: variable `SymId.raw`.
+///
+/// ## Returns
+/// Linear monomial polynomial for [sym].
+poly_var(sym: int) -> SparsePoly = SparsePoly(
+  terms: [PolyTerm(mono: Monomial(factors: [MonoFactor(var: sym, exp: 1)]), coeff: 1)],
+);
+
+/// Lexicographically compares two canonical [Monomial]s matching Rust `Vec<(u32, u32)>::cmp`.
+///
+/// ## Params
+/// - [a]: left monomial.
+/// - [b]: right monomial.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+mono_cmp(a: Monomial, b: Monomial) -> int {
+  lim = if a.factors.len < b.factors.len then a.factors.len else b.factors.len;
+  def_f = MonoFactor(var: 0, exp: 0);
+  st = loop i {
+    initial .ord = 0;
+    while i < lim && ord == 0;
+    fa = a.factors[i] else #outOfBounds -> def_f;
+    fb = b.factors[i] else #outOfBounds -> def_f;
+    if fa.var < fb.var {
+      ord' = -1;
+    } else if fa.var > fb.var {
+      ord' = 1;
+    } else if fa.exp < fb.exp {
+      ord' = -1;
+    } else if fa.exp > fb.exp {
+      ord' = 1;
+    };
+  };
+  if st.ord != 0 { st.ord } else { int_cmp(a.factors.len, b.factors.len) }
+}
+
+/// Multiplies two canonical [Monomial]s by two-pointer merge, checking `u32::MAX` exponent overflow.
+///
+/// Mirrors `rung2_poly.rs::mul_mono` 1-to-1.
+///
+/// ## Params
+/// - [a]: first monomial.
+/// - [b]: second monomial.
+///
+/// ## Returns
+/// `#mnSome(prod)` or `#mnNone` on `u32` exponent overflow.
+mono_mul(a: Monomial, b: Monomial) -> OptMonomial {
+  u32_max = shl(1, 32) - 1;
+  def_f = MonoFactor(var: 0, exp: 0);
+  na = a.factors.len;
+  nb = b.factors.len;
+  st = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [MonoFactor] = [];
+    initial .ok = true;
+    while ok && (i < na || j < nb);
+    if i < na && j < nb {
+      fa = a.factors[i] else #outOfBounds -> def_f;
+      fb = b.factors[j] else #outOfBounds -> def_f;
+      if fa.var < fb.var {
+        out' = out.push(fa);
+        i' = i + 1;
+      } else if fa.var > fb.var {
+        out' = out.push(fb);
+        j' = j + 1;
+      } else {
+        sum_e = fa.exp + fb.exp;
+        if sum_e > u32_max {
+          ok' = false;
+        } else {
+          out' = out.push(MonoFactor(var: fa.var, exp: sum_e));
+          i' = i + 1;
+          j' = j + 1;
+        };
+      };
+    } else if i < na {
+      fa = a.factors[i] else #outOfBounds -> def_f;
+      out' = out.push(fa);
+      i' = i + 1;
+    } else {
+      fb = b.factors[j] else #outOfBounds -> def_f;
+      out' = out.push(fb);
+      j' = j + 1;
+    };
+  };
+  if st.ok then #mnSome(Monomial(factors: st.out)) else #mnNone
+}
+
+/// Negates every coefficient of [p] in $O(|p|)$ time.
+///
+/// ## Params
+/// - [p]: sparse polynomial.
+///
+/// ## Returns
+/// Negated canonical [SparsePoly].
+poly_neg(p: SparsePoly) -> SparsePoly {
+  def_t = PolyTerm(mono: mono_one(), coeff: 0);
+  terms = loop i {
+    initial .out: [PolyTerm] = [];
+    while i < p.terms.len;
+    t = p.terms[i] else #outOfBounds -> def_t;
+    out' = out.push(PolyTerm(mono: t.mono, coeff: -t.coeff));
+  }.out;
+  SparsePoly(terms:)
+}
+
+/// Merges `a + sign * b` (`sign` in `{-1, 1}`) in $O(|a| + |b|)$, failing if term count > [limit].
+///
+/// ## Params
+/// - [a]: left polynomial.
+/// - [b]: right polynomial.
+/// - [sign]: `1` for addition, `-1` for subtraction.
+/// - [limit]: maximum permitted distinct monomials.
+///
+/// ## Returns
+/// `#spSome(merged)` or `#spNone` if `merged.terms.len > limit`.
+local poly_merge_signed(a: SparsePoly, b: SparsePoly, sign: int, limit: int) -> OptSparsePoly {
+  def_t = PolyTerm(mono: mono_one(), coeff: 0);
+  na = a.terms.len;
+  nb = b.terms.len;
+  st = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [PolyTerm] = [];
+    initial .ok = true;
+    while ok && (i < na || j < nb);
+    if i < na && j < nb {
+      ta = a.terms[i] else #outOfBounds -> def_t;
+      tb = b.terms[j] else #outOfBounds -> def_t;
+      c = mono_cmp(ta.mono, tb.mono);
+      if c < 0 {
+        out' = out.push(ta);
+        i' = i + 1;
+      } else if c > 0 {
+        out' = out.push(PolyTerm(mono: tb.mono, coeff: sign * tb.coeff));
+        j' = j + 1;
+      } else {
+        sum = ta.coeff + sign * tb.coeff;
+        if sum != 0 {
+          out' = out.push(PolyTerm(mono: ta.mono, coeff: sum));
+        };
+        i' = i + 1;
+        j' = j + 1;
+      };
+    } else if i < na {
+      ta = a.terms[i] else #outOfBounds -> def_t;
+      out' = out.push(ta);
+      i' = i + 1;
+    } else {
+      tb = b.terms[j] else #outOfBounds -> def_t;
+      out' = out.push(PolyTerm(mono: tb.mono, coeff: sign * tb.coeff));
+      j' = j + 1;
+    };
+    if out.len > limit {
+      ok' = false;
+    };
+  };
+  if st.ok && st.out.len <= limit then #spSome(SparsePoly(terms: st.out)) else #spNone
+}
+
+/// Computes `a + b` under monomial ceiling [limit].
+///
+/// ## Params
+/// - [a]: left polynomial.
+/// - [b]: right polynomial.
+/// - [limit]: maximum permitted distinct monomials.
+///
+/// ## Returns
+/// `#spSome(a + b)` or `#spNone` if work ceiling exceeded.
+poly_add(a: SparsePoly, b: SparsePoly, limit: int) -> OptSparsePoly = poly_merge_signed(a, b, 1, limit);
+
+/// Computes `a - b` under monomial ceiling [limit].
+///
+/// ## Params
+/// - [a]: minuend polynomial.
+/// - [b]: subtrahend polynomial.
+/// - [limit]: maximum permitted distinct monomials.
+///
+/// ## Returns
+/// `#spSome(a - b)` or `#spNone` if work ceiling exceeded.
+poly_sub(a: SparsePoly, b: SparsePoly, limit: int) -> OptSparsePoly = poly_merge_signed(a, b, -1, limit);
+
+/// Adds a single term `delta * mono` into [p] while maintaining canonical order and [limit].
+///
+/// ## Params
+/// - [p]: canonical polynomial.
+/// - [mono]: monomial key to add.
+/// - [delta]: signed coefficient delta.
+/// - [limit]: maximum permitted distinct monomials.
+///
+/// ## Returns
+/// `#spSome(updated)` or `#spNone` when term count exceeds [limit].
+poly_add_term(p: SparsePoly, mono: Monomial, delta: int, limit: int) -> OptSparsePoly {
+  if delta == 0 { #spSome(p) } else { poly_add(p, SparsePoly(terms: [PolyTerm(mono:, coeff: delta)]), limit) }
+}
+
+/// Computes `a * b` under monomial ceiling [limit].
+///
+/// Mirrors `rung2_poly.rs::poly_mul` 1-to-1.
+///
+/// ## Params
+/// - [a]: left polynomial.
+/// - [b]: right polynomial.
+/// - [limit]: maximum permitted distinct monomials.
+///
+/// ## Returns
+/// `#spSome(a * b)` or `#spNone` on overflow or term ceiling exceeded.
+poly_mul(a: SparsePoly, b: SparsePoly, limit: int) -> OptSparsePoly {
+  def_t = PolyTerm(mono: mono_one(), coeff: 0);
+  st = loop i {
+    initial .acc = poly_zero();
+    initial .ok = true;
+    while ok && i < a.terms.len;
+    t1 = a.terms[i] else #outOfBounds -> def_t;
+    inner = loop j {
+      initial .cur = acc;
+      initial .inner_ok = true;
+      while inner_ok && j < b.terms.len;
+      t2 = b.terms[j] else #outOfBounds -> def_t;
+      match mono_mul(t1.mono, t2.mono) {
+        #mnNone -> {
+          inner_ok' = false;
+        },
+        #mnSome(m) -> match poly_add_term(cur, m, t1.coeff * t2.coeff, limit) {
+          #spNone -> {
+            inner_ok' = false;
+          },
+          #spSome(nxt) -> {
+            cur' = nxt;
+          },
+        },
+      };
+    };
+    if !inner.inner_ok {
+      ok' = false;
+    } else {
+      acc' = inner.cur;
+    };
+  };
+  if st.ok then #spSome(st.acc) else #spNone
+}
+
+/// Compares two canonical [SparsePoly] values lexicographically matching Rust `BTreeMap::cmp`.
+///
+/// ## Params
+/// - [a]: first polynomial.
+/// - [b]: second polynomial.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+poly_cmp(a: SparsePoly, b: SparsePoly) -> int {
+  def_t = PolyTerm(mono: mono_one(), coeff: 0);
+  lim = if a.terms.len < b.terms.len then a.terms.len else b.terms.len;
+  st = loop i {
+    initial .ord = 0;
+    while i < lim && ord == 0;
+    ta = a.terms[i] else #outOfBounds -> def_t;
+    tb = b.terms[i] else #outOfBounds -> def_t;
+    mc = mono_cmp(ta.mono, tb.mono);
+    if mc != 0 {
+      ord' = mc;
+    } else {
+      cc = int_cmp(ta.coeff, tb.coeff);
+      if cc != 0 {
+        ord' = cc;
+      };
+    };
+  };
+  if st.ord != 0 then st.ord else int_cmp(a.terms.len, b.terms.len)
+}
+
+/// Checks exact structural equality of canonical polynomials [a] and [b].
+///
+/// ## Params
+/// - [a]: first polynomial.
+/// - [b]: second polynomial.
+///
+/// ## Returns
+/// `true` iff [a] and [b] represent the identical polynomial.
+poly_eq(a: SparsePoly, b: SparsePoly) -> bool = poly_cmp(a, b) == 0;
+
+/// Returns the constant-term coefficient of [p] (`0` when absent).
+///
+/// Since the empty monomial `[]` compares strictly smaller than every non-empty monomial, any constant term
+/// always resides at index `0`.
+///
+/// ## Params
+/// - [p]: canonical polynomial.
+///
+/// ## Returns
+/// Exact constant term integer (`0` if no constant term is present).
+poly_const_coeff(p: SparsePoly) -> int {
+  if p.terms.len == 0 { 0 } else {
+    def_t = PolyTerm(mono: mono_one(), coeff: 0);
+    t0 = p.terms[0] else #outOfBounds -> def_t;
+    if t0.mono.factors.len == 0 then t0.coeff else 0
+  }
+}
+
+/// Removes the constant term (if present at index `0`) from [p].
+///
+/// ## Params
+/// - [p]: canonical polynomial.
+///
+/// ## Returns
+/// Polynomial with its constant term removed.
+poly_without_const(p: SparsePoly) -> SparsePoly {
+  if p.terms.len == 0 { p } else {
+    def_t = PolyTerm(mono: mono_one(), coeff: 0);
+    t0 = p.terms[0] else #outOfBounds -> def_t;
+    if t0.mono.factors.len != 0 { p } else {
+      rest = loop i {
+        initial .out: [PolyTerm] = [];
+        while i + 1 < p.terms.len;
+        t = p.terms[i + 1] else #outOfBounds -> def_t;
+        out' = out.push(t);
+      }.out;
+      SparsePoly(terms: rest)
+    }
+  }
+}
+
+/// Returns `true` iff [p] is a non-negative constant polynomial (`0` or `c >= 0`).
+///
+/// Mirrors `rung2_poly.rs::is_const_nonneg` 1-to-1.
+///
+/// ## Params
+/// - [p]: canonical polynomial.
+///
+/// ## Returns
+/// `true` iff `p == 0` or `p == c` with `c >= 0`.
+is_const_nonneg(p: SparsePoly) -> bool {
+  if p.terms.len == 0 { true } else if p.terms.len == 1 {
+    def_t = PolyTerm(mono: mono_one(), coeff: 0);
+    t0 = p.terms[0] else #outOfBounds -> def_t;
+    t0.mono.factors.len == 0 && t0.coeff >= 0
+  } else { false }
+}
+
+/// Converts an integer comparison `pl op pr` into a polynomial `q` such that `q >= 0`.
+///
+/// Mirrors `rung2_poly.rs::cmp_to_nonneg` 1-to-1.
+///
+/// ## Params
+/// - [op]: comparison operator (`#le`, `#lt`, `#ge`, `#gt`).
+/// - [pl]: normalized left-hand polynomial.
+/// - [pr]: normalized right-hand polynomial.
+/// - [limit]: monomial count ceiling.
+///
+/// ## Returns
+/// `#spSome(q)` where `q >= 0` is equivalent to `pl op pr`, or `#spNone`.
+cmp_to_nonneg(op: BinOp, pl: SparsePoly, pr: SparsePoly, limit: int) -> OptSparsePoly = match op {
+  #le -> poly_sub(pr, pl, limit),
+  #lt -> match poly_sub(pr, pl, limit) {
+    #spSome(diff) -> poly_sub(diff, poly_const(1), limit),
+    #spNone -> #spNone,
+  },
+  #ge -> poly_sub(pl, pr, limit),
+  #gt -> match poly_sub(pl, pr, limit) {
+    #spSome(diff) -> poly_sub(diff, poly_const(1), limit),
+    #spNone -> #spNone,
+  },
+  _ -> #spNone,
+};

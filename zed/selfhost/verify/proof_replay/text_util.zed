@@ -1,0 +1,230 @@
+//! Low-level ASCII, decimal, lowercase-hex, and line/token splitting utilities for `text_codec`.
+//!
+//! Mirrors: crates/zed-verify/src/proof_replay/text_codec.rs (low-level ASCII/hex/line helpers).
+//!
+//! Splits string/hex primitives out of `verify.proof_replay.text_codec` so every file in
+//! `zed/selfhost/verify/proof_replay/` stays strictly under `500` LOC.
+
+import zir.arr.{get_int};
+
+import hash.digest.{Digest, digest_from_hex, digest_zero};
+
+/// Formats a non-negative integer as a base-10 ASCII string.
+///
+/// ## Params
+/// - [n]: Non-negative integer.
+///
+/// ## Returns
+/// Decimal string representation of [n].
+uint_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
+  digits = "0123456789";
+  loop {
+    initial cur = n;
+    initial out = "";
+    while cur > 0;
+    d = cur mod 10;
+    ch = digits.char_at(d) else #outOfBounds -> "0";
+    out' = ch ++ out;
+    cur' = cur div 10;
+    out
+  }
+};
+
+/// Parses a non-negative ASCII decimal string strictly (no leading signs or whitespace).
+///
+/// ## Params
+/// - [s]: Candidate decimal string.
+///
+/// ## Returns
+/// `#some(value)` or `#none` on empty or non-digit input.
+parse_uint_str(s: Utf8String) -> #some(int) | #none = if s.byte_len == 0 { #none } else {
+  st = loop i {
+    initial acc = 0;
+    initial ok = true;
+    while i < s.byte_len && ok;
+    b = s.byte_at(i) else #outOfBounds -> -1;
+    if b < 48 || b > 57 {
+      ok' = false;
+    } else {
+      acc' = acc * 10 + (b - 48);
+    };
+    {
+      .acc = acc;
+      .ok = ok;
+    }
+  };
+  if st.ok then #some(st.acc) else #none
+};
+
+/// Encodes raw bytes (`0..=255`) into a lowercase hexadecimal string.
+///
+/// ## Params
+/// - [bytes]: Byte array.
+///
+/// ## Returns
+/// Lowercase hex string of length `2 * bytes.len`.
+encode_lower_hex(bytes: [int]) -> Utf8String {
+  hex = "0123456789abcdef";
+  loop i {
+    initial out = "";
+    while i < bytes.len;
+    b = get_int(bytes, i, 0);
+    hi = hex.char_at(bitAnd(shr(b, 4), 15)) else #outOfBounds -> "0";
+    lo = hex.char_at(bitAnd(b, 15)) else #outOfBounds -> "0";
+    out' = out ++ hi ++ lo;
+    out
+  }
+}
+
+/// Parses one strictly lowercase hex ASCII byte (`0-9` or `a-f`), returning `-1` otherwise.
+///
+/// ## Params
+/// - [b]: ASCII byte code.
+///
+/// ## Returns
+/// Nibble in `0..=15`, or `-1`.
+lower_nibble(b: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else {
+  -1
+};
+
+/// Decodes a strictly lowercase hex string into bytes, enforcing [max_bytes].
+///
+/// ## Params
+/// - [hex]: Lowercase hex string.
+/// - [max_bytes]: Maximum decoded byte length.
+///
+/// ## Returns
+/// `#some([int])` or `#none` on odd length, uppercase/invalid chars, or size overflow.
+decode_lower_hex(hex: Utf8String, max_bytes: int) -> #some([int]) | #none {
+  n = hex.byte_len;
+  if n mod 2 != 0 || n div 2 > max_bytes { #none } else {
+    pairs = n div 2;
+    st = loop i {
+      initial out: [int] = [];
+      initial ok = true;
+      while i < pairs && ok;
+      hb = hex.byte_at(i * 2) else #outOfBounds -> -1;
+      lb = hex.byte_at(i * 2 + 1) else #outOfBounds -> -1;
+      hi = lower_nibble(hb);
+      lo = lower_nibble(lb);
+      if hi < 0 || lo < 0 {
+        ok' = false;
+      } else {
+        out' = out.push(bitOr(shl(hi, 4), lo));
+      };
+      {
+        .out = out;
+        .ok = ok;
+      }
+    };
+    if st.ok then #some(st.out) else #none
+  }
+}
+
+/// Parses a strictly 64-character lowercase hexadecimal [Digest].
+///
+/// ## Params
+/// - [s]: Candidate 64-char lowercase hex string.
+///
+/// ## Returns
+/// `#some(Digest)` or `#none`.
+parse_lower_digest(s: Utf8String) -> #some(Digest) | #none = if s.byte_len != 64 { #none } else {
+  all_lower = loop i {
+    initial ok = true;
+    while i < 64 && ok;
+    b = s.byte_at(i) else #outOfBounds -> -1;
+    if lower_nibble(b) < 0 {
+      ok' = false;
+    };
+    ok
+  };
+  if !all_lower { #none } else {
+    match digest_from_hex(s) { #invalidLength(_) -> #none, #invalidHexByte(_, _) -> #none, d -> #some(d) }
+  }
+};
+
+/// Joins a list of digests with `,` separators for canonical text output.
+///
+/// ## Params
+/// - [ds]: Digest list.
+///
+/// ## Returns
+/// Comma-separated lowercase hex string.
+join_digests(ds: [Digest]) -> Utf8String = loop i {
+  initial out = "";
+  while i < ds.len;
+  d = ds[i] else #outOfBounds -> digest_zero();
+  sep = if i > 0 then "," else "";
+  out' = out ++ sep ++ d.to_hex;
+  out
+};
+
+/// Splits [s] on single ASCII separator byte [sep] (preserving empty tokens).
+///
+/// ## Params
+/// - [s]: Input string.
+/// - [sep]: ASCII delimiter byte (e.g. `32` for space, `44` for comma).
+///
+/// ## Returns
+/// Array of token substrings.
+split_by_byte(s: Utf8String, sep: int) -> [Utf8String] {
+  n = s.byte_len;
+  st = loop i {
+    initial start = 0;
+    initial out: [Utf8String] = [];
+    while i < n;
+    b = s.byte_at(i) else #outOfBounds -> -1;
+    if b == sep {
+      out' = out.push(s.slice(start, i));
+      start' = i + 1;
+    };
+    {
+      .start = start;
+      .out = out;
+    }
+  };
+  st.out.push(s.slice(st.start, n))
+}
+
+/// Splits [text] into lines matching Rust `str::lines()` (`\n` and `\r\n`, dropping trailing empty).
+///
+/// ## Params
+/// - [text]: Full multi-line text artifact.
+///
+/// ## Returns
+/// Ordered array of line strings without line endings.
+split_lines(text: Utf8String) -> [Utf8String] = if text.byte_len == 0 { [] } else {
+  n = text.byte_len;
+  st = loop i {
+    initial start = 0;
+    initial out: [Utf8String] = [];
+    while i < n;
+    b = text.byte_at(i) else #outOfBounds -> -1;
+    if b == 10 {
+      prev = if i > start then (text.byte_at(i - 1) else #outOfBounds -> 0) else 0;
+      end = if i > start && prev == 13 then i - 1 else i;
+      out' = out.push(text.slice(start, end));
+      start' = i + 1;
+    };
+    {
+      .start = start;
+      .out = out;
+    }
+  };
+  if st.start < n then st.out.push(text.slice(st.start, n)) else st.out
+};
+
+/// Strips [prefix] from [s], returning `#some(tail)` when [s] starts with [prefix].
+///
+/// ## Params
+/// - [s]: Input string.
+/// - [prefix]: Required prefix string.
+///
+/// ## Returns
+/// `#some(rest)` or `#none`.
+strip_prefix_str(s: Utf8String, prefix: Utf8String) -> #some(Utf8String) | #none {
+  pn = prefix.byte_len;
+  if s.byte_len < pn { #none } else if s.slice(0, pn) == prefix { #some(s.slice(pn, s.byte_len)) } else {
+    #none
+  }
+}

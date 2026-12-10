@@ -1,0 +1,33 @@
+//! Independent ZIR-bound verification entry point for [TerminationCert].
+//!
+//! Mirrors `crates/zed-verify/src/termination_zir.rs`: delegates to `verify.termination_zir_ctx_api`, which
+//! validates and indexes the module once.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir.rs
+
+import intern.interner.{StringInterner};
+
+import zir.ir.{ZirModule};
+
+import verify.termination.{TerminationCert};
+
+import verify.termination_check.{TermReportRes};
+
+import verify.termination_zir_ctx_api.{ctx_verify_termination_cert_against_zir};
+
+/// Independently verifies [cert] and binds every member, call edge, allocation flag, loop or combinator
+/// claim, structural subterm claim and Farkas premise directly against [module].
+///
+/// ## Params
+/// - [cert]: termination certificate.
+/// - [module]: ZIR module.
+/// - [interner]: string interner.
+///
+/// ## Returns
+/// `#ok(VerifiedTerminationReport)`, or `#err` on any invalid certificate obligation or any discrepancy
+/// between [cert] and [module].
+verify_termination_cert_against_zir(
+  cert: TerminationCert,
+  module: ZirModule,
+  interner: StringInterner,
+) -> TermReportRes = ctx_verify_termination_cert_against_zir(cert, module, interner);

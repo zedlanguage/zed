@@ -1,0 +1,469 @@
+//! Incremental `O(|changed_func| + log F)` α-invariant BLAKE3 module hasher backed by live
+//! `zir.hash.merkle.FuncDigestTrie`.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_hash.rs
+
+import ds.graph.{DiGraph, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id as dsid;
+
+import ds.id.{fill_ints, node_id, set_int};
+
+import ds.scc.{tarjan_scc};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty};
+
+import verify.rec_fuse_check_emit.{collect_kind_children, node_outputs_or_empty};
+
+import verify.rec_fuse_check_hash_heap.{RankEntry, heap_pop, heap_push};
+
+import verify.rec_fuse_check_hash_region.{RegionTreeHasher, region_hash_tree, region_tree_hasher_new};
+
+import verify.rec_fuse_check_splice.{compact_live_module, extract_leaf_func_module};
+
+import zir.arr.{OptInt, get_int};
+
+import zir.error.{ZirError};
+
+import zir.hash.{alpha_hash_func, alpha_hash_module, combine_module_digest_with_trie};
+
+import zir.hash.merkle.{
+  func_digest_trie_from_entries,
+  func_digest_trie_insert,
+  func_digest_trie_remove,
+  func_digest_trie_root_digest,
+  func_digest_trie_with_capacity,
+};
+
+import zir.hash.merkle_ops.{FuncDigestEntry, FuncDigestTrie};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+/// Domain tag for a recursive SCC group digest (`0x11`).
+local tag_scc_group() -> int = 17;
+
+/// Domain tag for a recursive SCC member digest (`0x12`).
+local tag_scc_member() -> int = 18;
+
+/// Incremental α-invariant module hasher updating one rewritten function in `O(|changed_func| + log F)` time
+/// using [FuncDigestTrie].
+///
+/// Mirrors `rec_fuse_check_hash::RecFuseModuleHasher`.
+struct RecFuseModuleHasher {
+  incremental_active: bool,
+  func_digests: [Digest],
+  trie: FuncDigestTrie,
+  rev_callers: [[FuncId]],
+  topo_rank: [int],
+  region_hasher: RegionTreeHasher,
+}
+
+/// Summary properties of one function body needed by [hash_one_func].
+local struct FuncProps { is_self_rec: bool, has_other_direct_call: bool, has_meta: bool }
+
+/// Updates `xs[idx]` to `val` while preserving `RC=1`.
+local set_digest(xs: [Digest], idx: int, val: Digest) -> [Digest] {
+  empty: [Digest] = [];
+  if idx < 0 || idx >= xs.len { xs } else { xs.set(idx, val) else #outOfBounds -> empty }
+}
+
+/// Wraps a self-recursive singleton SCC digest matching `zir.hash` (`TAG_SCC_GROUP`, `TAG_SCC_MEMBER`).
+///
+/// Mirrors `rec_fuse_check_hash::wrap_self_scc_digest`.
+local wrap_self_scc_digest(raw: Digest) -> Digest {
+  group_digest = hasher_new(#zir).write_tag(tag_scc_group()).write_u64(1).write_digest(raw).finish;
+  hasher_new(#zir).write_tag(tag_scc_member()).write_digest(group_digest).write_digest(raw).finish
+}
+
+/// Indexes SCC ranks and flags whether any multi-function mutual SCC exists.
+///
+/// Mirrors `rec_fuse_check_hash::index_scc_ranks`.
+local index_scc_ranks(fcount: int, comps: [[dsid.NodeId]]) -> ([int], bool) {
+  empty_c: [dsid.NodeId] = [];
+  res = loop rank {
+    initial .topo = fill_ints(fcount, 0);
+    initial .multi = false;
+    while rank < comps.len;
+    comp = comps[rank] else #outOfBounds -> empty_c;
+    if comp.len > 1 {
+      multi' = true;
+    };
+    topo' = loop j {
+      initial .t = topo;
+      while j < comp.len;
+      u = (comp[j] else #outOfBounds -> node_id(0)).raw;
+      t' = set_int(t, u, rank);
+    }.t;
+  };
+  (res.topo, res.multi)
+}
+
+/// Returns `true` iff `xs[i]` holds `#some(_)`.
+local has_opt_idx(xs: [OptInt], i: int) -> bool = if i >= 0 && i < xs.len {
+  match xs[i] else #outOfBounds -> #none { #some(_) -> true, #none -> false }
+} else { false };
+
+/// Inspects direct calls and remap/keypath metadata within function [fid]'s body [body].
+///
+/// Mirrors `rec_fuse_check_hash::inspect_func_props`.
+local inspect_func_props(
+  m: ZirModule,
+  fid: FuncId,
+  body: RegionId,
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+) -> FuncProps {
+  empty_stk: [RegionId] = [];
+  res = loop {
+    initial .self_rec = false;
+    initial .other_call = false;
+    initial .meta = false;
+    initial stk: [RegionId] = [body];
+    while stk.len > 0;
+    (rest, rid) = stk.pop() else #empty -> (empty_stk, -1);
+    reg = m.regions[rid] else #outOfBounds -> region_empty();
+    p_meta = loop pi {
+      initial .hm = meta;
+      while pi < reg.params.len && !hm;
+      if has_opt_idx(keypath_index, get_int(reg.params, pi, -1)) {
+        hm' = true;
+      };
+    }.hm;
+    step = loop ni {
+      initial .sr = self_rec;
+      initial .oc = other_call;
+      initial .hm = p_meta;
+      initial .st = rest;
+      while ni < reg.nodes.len;
+      nid = get_int(reg.nodes, ni, -1);
+      if !hm {
+        if has_opt_idx(remap_index, nid) {
+          hm' = true;
+        } else {
+          outs = node_outputs_or_empty(m, nid);
+          hm' = loop oi {
+            initial .o = false;
+            while oi < outs.len && !o;
+            if has_opt_idx(keypath_index, get_int(outs, oi, -1)) {
+              o' = true;
+            };
+          }.o;
+        };
+      };
+      nd = m.nodes[nid] else #outOfBounds -> node_empty();
+      (sr1, oc1) = match nd.kind {
+        #apply(#direct(c)) -> if c == fid then (true, oc) else (sr, true),
+        _ -> (sr, oc),
+      };
+      sr' = sr1;
+      oc' = oc1;
+      kids = collect_kind_children(m, nd.kind);
+      st' = loop ki {
+        initial .acc = st;
+        while ki < kids.len;
+        acc' = acc.push(get_int(kids, ki, -1));
+      }.acc;
+    };
+    self_rec' = step.sr;
+    other_call' = step.oc;
+    meta' = step.hm;
+    stk' = step.st;
+  };
+  FuncProps(is_self_rec: res.self_rec, has_other_direct_call: res.other_call, has_meta: res.meta)
+}
+
+/// Builds the direct call graph and reverse-caller adjacency table across all functions of [m].
+///
+/// Mirrors `rec_fuse_check_hash::build_call_graph_and_rev`.
+local build_call_graph_and_rev(m: ZirModule) -> (DiGraph, [[FuncId]]) {
+  fcount = m.funcs.len;
+  empty_fs: [FuncId] = [];
+  empty_rev = loop i {
+    initial .acc: [[FuncId]] = [];
+    while i < fcount;
+    acc' = acc.push(empty_fs);
+  }.acc;
+  empty_stk: [RegionId] = [];
+  built = loop fid {
+    initial .gb = digraph_builder_with_nodes(fcount);
+    initial .rev = empty_rev;
+    while fid < fcount;
+    func = m.funcs[fid] else #outOfBounds -> func_def_empty();
+    walk = loop {
+      initial .g = gb;
+      initial .rv = rev;
+      initial stk: [RegionId] = [func.body];
+      while stk.len > 0;
+      (rest, rid) = stk.pop() else #empty -> (empty_stk, -1);
+      reg = m.regions[rid] else #outOfBounds -> region_empty();
+      step = loop ni {
+        initial .gg = g;
+        initial .rr = rv;
+        initial .st = rest;
+        while ni < reg.nodes.len;
+        nid = get_int(reg.nodes, ni, -1);
+        nd = m.nodes[nid] else #outOfBounds -> node_empty();
+        (gg1, rr1) = match nd.kind {
+          #apply(#direct(callee)) -> {
+            g1 = digraph_builder_add_edge(gg, node_id(fid), node_id(callee));
+            r1 = if callee != fid && callee >= 0 && callee < rr.len {
+              cur_list = rr[callee] else #outOfBounds -> empty_fs;
+              empty_rr: [[FuncId]] = [];
+              rr.set(callee, cur_list.push(fid)) else #outOfBounds -> empty_rr
+            } else { rr };
+            (g1, r1)
+          },
+          _ -> (gg, rr),
+        };
+        gg' = gg1;
+        rr' = rr1;
+        kids = collect_kind_children(m, nd.kind);
+        st' = loop ki {
+          initial .acc = st;
+          while ki < kids.len;
+          acc' = acc.push(get_int(kids, ki, -1));
+        }.acc;
+      };
+      g' = step.gg;
+      rv' = step.rr;
+      stk' = step.st;
+    };
+    gb' = walk.g;
+    rev' = walk.rv;
+  };
+  (digraph_builder_build(built.gb), built.rev)
+}
+
+/// Computes the combined module digest from [h]'s cached entry digest and [FuncDigestTrie] root.
+local current_module_digest(h: RecFuseModuleHasher, m: ZirModule) -> Digest {
+  entry_d: #none | #some(Digest) = match m.entry {
+    #none -> #none,
+    #some(fid) -> #some(h.func_digests[fid] else #outOfBounds -> digest_zero()),
+  };
+  combine_module_digest_with_trie(entry_d, func_digest_trie_root_digest(h.trie))
+}
+
+/// Hashes one function [fid] incrementally (returning `#none` when metadata + external call needs fallback).
+///
+/// Mirrors `RecFuseModuleHasher::hash_one_func`.
+local hash_one_func(
+  h: RecFuseModuleHasher,
+  m: ZirModule,
+  fid: FuncId,
+  region_orders: [[NodeId]],
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+  interner: StringInterner,
+) -> #ok((RecFuseModuleHasher, #none | #some(Digest))) | #err(ZirError) {
+  body = (m.funcs[fid] else #outOfBounds -> func_def_empty()).body;
+  props = inspect_func_props(m, fid, body, remap_index, keypath_index);
+  if props.has_meta {
+    if props.has_other_direct_call { #ok((h, #none)) } else {
+      match extract_leaf_func_module(m, fid, region_orders, remap_index, keypath_index) {
+        #err(e) -> #err(e),
+        #ok(mini) -> match alpha_hash_func(mini, 0, interner) { #err(e) -> #err(e), d -> #ok((h, #some(d))) },
+      }
+    }
+  } else {
+    (rh1, raw) = region_hash_tree(
+      h.region_hasher,
+      m,
+      body,
+      region_orders,
+      h.func_digests,
+      fid,
+      props.is_self_rec,
+      interner,
+    );
+    d = if props.is_self_rec then wrap_self_scc_digest(raw) else raw;
+    #ok((h with { region_hasher = rh1 }, #some(d)))
+  }
+}
+
+/// Compacts all live functions and runs exact whole-module [alpha_hash_module].
+///
+/// Mirrors `rec_fuse_check_hash::fallback_compacted_hash`.
+local fallback_compacted_hash(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+  interner: StringInterner,
+) -> #ok(Digest) | #err(ZirError) = match compact_live_module(m, region_orders, remap_index, keypath_index) {
+  #err(e) -> #err(e),
+  #ok(compact) -> match alpha_hash_module(compact, interner) { #err(e) -> #err(e), d -> #ok(d) },
+};
+
+/// Builds the initial trie from per-function digests and cross-checks against [expected_before_digest].
+local finalize_initial_hasher(
+  h: RecFuseModuleHasher,
+  before: ZirModule,
+  expected_before_digest: Digest,
+) -> RecFuseModuleHasher {
+  entries = loop fid {
+    initial .acc: [FuncDigestEntry] = [];
+    while fid < before.funcs.len;
+    exp = (before.funcs[fid] else #outOfBounds -> func_def_empty()).exported;
+    d = h.func_digests[fid] else #outOfBounds -> digest_zero();
+    acc' = acc.push(FuncDigestEntry(exported: exp, digest: d));
+  }.acc;
+  h_trie = h with { trie = func_digest_trie_from_entries(entries) };
+  active = digest_eq(current_module_digest(h_trie, before), expected_before_digest);
+  h_trie with { incremental_active = active }
+}
+
+/// Initializes incremental α-invariant hashing over [before], cross-checking against
+/// [expected_before_digest].
+///
+/// Mirrors `RecFuseModuleHasher::new`.
+rec_fuse_module_hasher_new(
+  before: ZirModule,
+  region_orders: [[NodeId]],
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+  expected_before_digest: Digest,
+  interner: StringInterner,
+) -> #ok(RecFuseModuleHasher) | #err(ZirError) {
+  fcount = before.funcs.len;
+  (call_graph, rev_callers) = build_call_graph_and_rev(before);
+  sccs = tarjan_scc(call_graph);
+  (topo_rank, has_multi_scc) = index_scc_ranks(fcount, sccs.components);
+  init_ds = loop i {
+    initial .acc: [Digest] = [];
+    while i < fcount;
+    acc' = acc.push(digest_zero());
+  }.acc;
+  base = RecFuseModuleHasher(
+    incremental_active: false,
+    func_digests: init_ds,
+    trie: func_digest_trie_with_capacity(fcount),
+    rev_callers:,
+    topo_rank:,
+    region_hasher: region_tree_hasher_new(),
+  );
+  if has_multi_scc { #ok(base) } else {
+    empty_c: [dsid.NodeId] = [];
+    pass = loop ci {
+      initial .cur = base;
+      initial .bail = false;
+      initial .err_v: #none | #some(ZirError) = #none;
+      while ci < sccs.components.len && !bail && err_v is #none;
+      comp = sccs.components[ci] else #outOfBounds -> empty_c;
+      fid = (comp[0] else #outOfBounds -> node_id(0)).raw;
+      match hash_one_func(cur, before, fid, region_orders, remap_index, keypath_index, interner) {
+        #err(e) -> {
+          err_v' = #some(e);
+        },
+        #ok((h1, #none)) -> {
+          cur' = h1;
+          bail' = true;
+        },
+        #ok((h1, #some(d))) -> {
+          cur' = h1 with { func_digests = set_digest(h1.func_digests, fid, d) };
+        },
+      };
+    };
+    match pass.err_v {
+      #some(e) -> #err(e),
+      #none -> if pass.bail { #ok(pass.cur) } else {
+        #ok(finalize_initial_hasher(pass.cur, before, expected_before_digest))
+      },
+    }
+  }
+}
+
+/// Enqueues all callers of [fid] not already queued in [in_q] onto min-heap [heap].
+local enqueue_callers(h: RecFuseModuleHasher, fid: FuncId, heap: [RankEntry], in_q: Set(int)) -> (
+  [RankEntry],
+  Set(int),
+) {
+  empty_fs: [FuncId] = [];
+  callers = h.rev_callers[fid] else #outOfBounds -> empty_fs;
+  res = loop ci {
+    initial .hp = heap;
+    initial .iq = in_q;
+    while ci < callers.len;
+    cf = get_int(callers, ci, -1);
+    if !iq.contains(cf) {
+      hp' = heap_push(hp, RankEntry(rank: get_int(h.topo_rank, cf, 0), fid: cf));
+      iq' = iq.insert(cf);
+    };
+  };
+  (res.hp, res.iq)
+}
+
+/// Recomputes the exact α-invariant module digest after [changed_fid] was rewritten.
+///
+/// Mirrors `RecFuseModuleHasher::update_func`.
+rec_fuse_module_hasher_update_func(
+  h: RecFuseModuleHasher,
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+  changed_fid: FuncId,
+  interner: StringInterner,
+) -> #ok((RecFuseModuleHasher, Digest)) | #err(ZirError) {
+  if !h.incremental_active {
+    match fallback_compacted_hash(m, region_orders, remap_index, keypath_index, interner) {
+      #err(e) -> #err(e),
+      #ok(d) -> #ok((h, d)),
+    }
+  } else {
+    r0 = get_int(h.topo_rank, changed_fid, 0);
+    q0: [RankEntry] = [RankEntry(rank: r0, fid: changed_fid)];
+    in0: Set(int) = Set().insert(changed_fid);
+    walk = loop {
+      initial .cur = h;
+      initial .heap = q0;
+      initial .in_q = in0;
+      initial .fallback = false;
+      initial .err_v: #none | #some(ZirError) = #none;
+      while heap.len > 0 && !fallback && err_v is #none;
+      (heap1, item) = heap_pop(heap);
+      in1 = in_q.remove(item.fid);
+      match hash_one_func(cur, m, item.fid, region_orders, remap_index, keypath_index, interner) {
+        #err(e) -> {
+          err_v' = #some(e);
+        },
+        #ok((h1, #none)) -> {
+          cur' = h1 with { incremental_active = false };
+          fallback' = true;
+        },
+        #ok((h1, #some(new_d))) -> {
+          old_d = h1.func_digests[item.fid] else #outOfBounds -> digest_zero();
+          if !digest_eq(new_d, old_d) {
+            exp = (m.funcs[item.fid] else #outOfBounds -> func_def_empty()).exported;
+            (t1, _rem) = func_digest_trie_remove(h1.trie, exp, old_d);
+            t2 = func_digest_trie_insert(t1, exp, new_d);
+            cur' = h1 with { trie = t2, func_digests = set_digest(h1.func_digests, item.fid, new_d) };
+            (hp2, iq2) = enqueue_callers(h1, item.fid, heap1, in1);
+            heap' = hp2;
+            in_q' = iq2;
+          } else {
+            cur' = h1;
+            heap' = heap1;
+            in_q' = in1;
+          };
+        },
+      };
+    };
+    match walk.err_v {
+      #some(e) -> #err(e),
+      #none -> if walk.fallback {
+        match fallback_compacted_hash(m, region_orders, remap_index, keypath_index, interner) {
+          #err(e) -> #err(e),
+          #ok(d) -> #ok((walk.cur, d)),
+        }
+      } else { #ok((walk.cur, current_module_digest(walk.cur, m))) },
+    }
+  }
+}

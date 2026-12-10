@@ -1,0 +1,369 @@
+//! Static weak term-acyclicity verification for Rung 3 rewrite rule sets (`design/04-06 §3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung3.rs (`HeadOp`, `bin_tag`, `head_of`, `var_multiplicity`,
+//! `collect_all_heads`, `is_weakly_term_acyclic`) 1-to-1 using strictly iterative $O(V + E)$ Kahn topological
+//! sorting.
+
+import ds.id.{set_int};
+
+import verify.discharge.expr_eq.{proof_expr_eq};
+
+import verify.discharge.expr_ops.{default_proof_expr};
+
+import verify.discharge.expr_util.{expr_ast_size};
+
+import verify.discharge.types.{RewriteLawSpec};
+
+import verify.proof_kernel.expr.{BinOp, ProofExpr, UnOp};
+
+import verify.proof_kernel.term.{LawId};
+
+import zir.arr.{dedup_sorted_ints, get_int, sort_ints};
+
+/// Dense dependency graph built across all head operators in a rewrite system.
+///
+/// ## Fields
+/// - [head_to_id]: maps injective encoded `HeadOp` key to dense vertex id `0..node_count`.
+/// - [adj]: outgoing neighbor lists indexed by dense vertex id.
+/// - [indeg]: in-degree counter indexed by dense vertex id.
+/// - [ok]: `false` once any rule violates size, linearity, or self-head rules.
+local struct AcyclicGraph { head_to_id: Map(int, int), adj: [[int]], indeg: [int], ok: bool }
+
+/// Result of registering or locating a head operator in [AcyclicGraph].
+///
+/// ## Fields
+/// - [graph]: updated graph with vertex ensured.
+/// - [vid]: dense vertex id `0..<graph.indeg.len`.
+local struct HeadVertexRes { graph: AcyclicGraph, vid: int }
+
+/// Maps [op] to its Rung 3 head-operator tag (`1..=14`).
+///
+/// Mirrors `rung3.rs::bin_tag`.
+///
+/// ## Params
+/// - [op]: binary operator.
+///
+/// ## Returns
+/// Tag in `1..=14`.
+local bin_head_tag(op: BinOp) -> int = match op {
+  #add -> 1,
+  #sub -> 2,
+  #mul -> 3,
+  #divEuclid -> 4,
+  #modEuclid -> 5,
+  #eq -> 6,
+  #ne -> 7,
+  #lt -> 8,
+  #le -> 9,
+  #gt -> 10,
+  #ge -> 11,
+  #and -> 12,
+  #or -> 13,
+  #implies -> 14,
+};
+
+/// Maps [op] to its Rung 3 unary head-operator tag (`1..=3`).
+///
+/// ## Params
+/// - [op]: unary operator.
+///
+/// ## Returns
+/// Tag in `1..=3`.
+local un_head_tag(op: UnOp) -> int = match op { #neg -> 1, #not -> 2, #abs -> 3 };
+
+/// Encodes the top-level head operator of [expr] injectively as a non-negative integer, or returns `-1` when
+/// [expr] has no operator head (`Val`, `Var`, `If`, `Tuple`, `Let`).
+///
+/// Encoding layout: `4 * sym + 0` for `#call`, `4 * bin_tag + 1` for `#binary`, `4 * un_tag + 2` for
+/// `#unary`. Mirrors `rung3.rs::head_of`.
+///
+/// ## Params
+/// - [expr]: expression node to inspect.
+///
+/// ## Returns
+/// Non-negative injective head key, or `-1`.
+local head_of(expr: ProofExpr) -> int = match expr {
+  #call(c) -> c.func.raw * 4,
+  #binary(b) -> bin_head_tag(b.op) * 4 + 1,
+  #unary(u) -> un_head_tag(u.op) * 4 + 2,
+  _ -> -1,
+};
+
+/// Pops the final [ProofExpr] from [stk], returning the prefix slice.
+///
+/// ## Params
+/// - [stk]: expression traversal stack.
+///
+/// ## Returns
+/// Remaining prefix slice.
+local pop_expr(stk: [ProofExpr]) -> [ProofExpr] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    loop i {
+      initial .out: [ProofExpr] = [];
+      while i < n - 1;
+      el: ProofExpr = stk[i] else #outOfBounds -> default_proof_expr();
+      out' = out.push(el);
+    }.out
+  }
+}
+
+/// Pushes child subexpressions of [node] onto traversal stack [rest].
+///
+/// ## Params
+/// - [node]: current AST node.
+/// - [rest]: remaining traversal stack.
+///
+/// ## Returns
+/// Traversal stack with children pushed.
+local push_children(node: ProofExpr, rest: [ProofExpr]) -> [ProofExpr] = match node {
+  #unary(u) -> rest.push(u.arg),
+  #binary(b) -> rest.push(b.lhs).push(b.rhs),
+  #ifExpr(c) -> rest.push(c.cond).push(c.then_branch).push(c.else_branch),
+  #tuple(es) -> loop i {
+    initial .s = rest;
+    while i < es.len;
+    el: ProofExpr = es[i] else #outOfBounds -> default_proof_expr();
+    s' = s.push(el);
+  }.s,
+  #call(c) -> loop i {
+    initial .s = rest;
+    while i < c.args.len;
+    el: ProofExpr = c.args[i] else #outOfBounds -> default_proof_expr();
+    s' = s.push(el);
+  }.s,
+  #letExpr(l) -> rest.push(l.value).push(l.body),
+  _ -> rest,
+};
+
+/// Counts occurrences of every `#var(s)` in [root] iteratively in $O(|root|)$ time.
+///
+/// Mirrors `rung3.rs::var_multiplicity` 1-to-1.
+///
+/// ## Params
+/// - [root]: expression tree to scan.
+///
+/// ## Returns
+/// `Map(int, int)` mapping `SymId.raw` to occurrence multiplicity.
+local var_multiplicity(root: ProofExpr) -> Map(int, int) {
+  loop {
+    initial stk: [ProofExpr] = [root];
+    initial .counts: Map(int, int) = Map();
+    while stk.len > 0;
+    node: ProofExpr = stk[stk.len - 1] else #outOfBounds -> default_proof_expr();
+    rest = pop_expr(stk);
+    match node {
+      #var(s) -> {
+        prev = counts.get(s.raw) else #notFound -> 0;
+        counts' = counts.set(s.raw, prev + 1);
+        stk' = rest;
+      },
+      _ -> {
+        stk' = push_children(node, rest);
+      },
+    };
+  }.counts
+}
+
+/// Collects all unique encoded head operators appearing anywhere inside [root].
+///
+/// Mirrors `rung3.rs::collect_all_heads` 1-to-1.
+///
+/// ## Params
+/// - [root]: expression tree to traverse.
+///
+/// ## Returns
+/// Sorted deduplicated array of encoded head-operator keys.
+local collect_all_heads(root: ProofExpr) -> [int] {
+  raw = loop {
+    initial stk: [ProofExpr] = [root];
+    initial .out: [int] = [];
+    while stk.len > 0;
+    node: ProofExpr = stk[stk.len - 1] else #outOfBounds -> default_proof_expr();
+    rest = pop_expr(stk);
+    h = head_of(node);
+    if h >= 0 {
+      out' = out.push(h);
+    };
+    stk' = push_children(node, rest);
+  }.out;
+  dedup_sorted_ints(sort_ints(raw))
+}
+
+/// Ensures [head_key] has a dense vertex id in [g], inserting a fresh vertex if absent.
+///
+/// ## Params
+/// - [g]: current dependency graph.
+/// - [head_key]: injective encoded head-operator key.
+///
+/// ## Returns
+/// [HeadVertexRes] containing updated graph and dense vertex id.
+local ensure_head_vertex(g: AcyclicGraph, head_key: int) -> HeadVertexRes {
+  existing = g.head_to_id.get(head_key) else #notFound -> -1;
+  if existing >= 0 { HeadVertexRes(graph: g, vid: existing) } else {
+    vid = g.indeg.len;
+    next_g = AcyclicGraph(
+      head_to_id: g.head_to_id.set(head_key, vid),
+      adj: g.adj.push([]),
+      indeg: g.indeg.push(0),
+      ok: g.ok,
+    );
+    HeadVertexRes(graph: next_g, vid:)
+  }
+}
+
+/// Adds directed edge `u -> v` to [g] and increments `indeg[v]` using `RC=1` array updates.
+///
+/// ## Params
+/// - [g]: dependency graph.
+/// - [u]: source dense vertex id.
+/// - [v]: destination dense vertex id.
+///
+/// ## Returns
+/// Updated [AcyclicGraph].
+local add_head_edge(g: AcyclicGraph, u: int, v: int) -> AcyclicGraph {
+  empty_row: [int] = [];
+  row: [int] = g.adj[u] else #outOfBounds -> empty_row;
+  next_row = row.push(v);
+  empty_adj: [[int]] = [];
+  next_adj = if u >= 0 && u < g.adj.len { g.adj.set(u, next_row) else #outOfBounds -> empty_adj } else {
+    g.adj
+  };
+  next_indeg = set_int(g.indeg, v, get_int(g.indeg, v, 0) + 1);
+  AcyclicGraph(head_to_id: g.head_to_id, adj: next_adj, indeg: next_indeg, ok: g.ok)
+}
+
+/// Checks whether every variable in `rhs` occurs no more frequently than in `lhs`.
+///
+/// ## Params
+/// - [lhs_counts]: variable multiplicities of rule left-hand side.
+/// - [rhs_counts]: variable multiplicities of rule right-hand side.
+///
+/// ## Returns
+/// `true` iff `rhs_counts[v] <= lhs_counts[v]` for every variable `v`.
+local rhs_vars_non_duplicating(lhs_counts: Map(int, int), rhs_counts: Map(int, int)) -> bool {
+  ks = rhs_counts.keys();
+  loop i {
+    initial .ok = true;
+    while ok && i < ks.len;
+    sym = get_int(ks, i, 0);
+    rc = rhs_counts.get(sym) else #notFound -> 0;
+    lc = lhs_counts.get(sym) else #notFound -> 0;
+    if rc > lc {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Validates one [RewriteLawSpec] and inserts its head-dependency edges into [g].
+///
+/// ## Params
+/// - [g]: accumulated dependency graph.
+/// - [rule]: rewrite rule to validate.
+///
+/// ## Returns
+/// Updated [AcyclicGraph] (`ok = false` if [rule] violates acyclicity constraints).
+local add_rule_to_graph(g: AcyclicGraph, rule: RewriteLawSpec) -> AcyclicGraph {
+  lhs_sz = expr_ast_size(rule.lhs);
+  rhs_sz = expr_ast_size(rule.rhs);
+  if proof_expr_eq(rule.lhs, rule.rhs) || rhs_sz > lhs_sz {
+    AcyclicGraph(head_to_id: g.head_to_id, adj: g.adj, indeg: g.indeg, ok: false)
+  } else if !rhs_vars_non_duplicating(var_multiplicity(rule.lhs), var_multiplicity(rule.rhs)) {
+    AcyclicGraph(head_to_id: g.head_to_id, adj: g.adj, indeg: g.indeg, ok: false)
+  } else {
+    lhs_head = head_of(rule.lhs);
+    if lhs_head < 0 {
+      if rhs_sz >= lhs_sz {
+        AcyclicGraph(head_to_id: g.head_to_id, adj: g.adj, indeg: g.indeg, ok: false)
+      } else { g }
+    } else {
+      u_res = ensure_head_vertex(g, lhs_head);
+      rhs_heads = collect_all_heads(rule.rhs);
+      loop i {
+        initial .cur = u_res.graph;
+        while cur.ok && i < rhs_heads.len;
+        rh = get_int(rhs_heads, i, -1);
+        if rh == lhs_head {
+          // Recursive self-head requires strict AST size decrease.
+          if rhs_sz >= lhs_sz {
+            cur' = AcyclicGraph(head_to_id: cur.head_to_id, adj: cur.adj, indeg: cur.indeg, ok: false);
+          };
+        } else {
+          v_res = ensure_head_vertex(cur, rh);
+          cur' = add_head_edge(v_res.graph, u_res.vid, v_res.vid);
+        };
+      }.cur
+    }
+  }
+}
+
+/// Runs iterative Kahn topological sorting over [g], returning `true` iff [g] is a DAG.
+///
+/// ## Params
+/// - [g]: validated head-dependency graph.
+///
+/// ## Returns
+/// `true` iff every vertex is visited (`visited == g.indeg.len`).
+local kahn_is_acyclic(g: AcyclicGraph) -> bool {
+  n = g.indeg.len;
+  // Seed queue with all zero-in-degree head operators.
+  init_q = loop i {
+    initial .q: [int] = [];
+    while i < n;
+    if get_int(g.indeg, i, 0) == 0 {
+      q' = q.push(i);
+    };
+  }.q;
+  visited = loop {
+    initial q = init_q;
+    initial head = 0;
+    initial deg = g.indeg;
+    initial .vis = 0;
+    while head < q.len;
+    u = get_int(q, head, 0);
+    head' = head + 1;
+    vis' = vis + 1;
+    empty_row: [int] = [];
+    nbrs: [int] = g.adj[u] else #outOfBounds -> empty_row;
+    inner = loop j {
+      initial .d = deg;
+      initial .nq = q;
+      while j < nbrs.len;
+      v = get_int(nbrs, j, 0);
+      next_d = get_int(d, v, 0) - 1;
+      d' = set_int(d, v, next_d);
+      if next_d == 0 {
+        nq' = nq.push(v);
+      };
+    };
+    deg' = inner.d;
+    q' = inner.nq;
+  }.vis;
+  visited == n
+}
+
+/// Static weak term-acyclicity check via iterative Kahn topological sort in $O(V + E)$.
+///
+/// Mirrors `rung3.rs::is_weakly_term_acyclic` 1-to-1.
+///
+/// ## Params
+/// - [rules]: rewrite rules submitted to Rung 3.
+///
+/// ## Returns
+/// `true` iff [rules] passes size, variable-multiplicity, and head-DAG acyclicity checks.
+is_weakly_term_acyclic(rules: [RewriteLawSpec]) -> bool {
+  def_rule = RewriteLawSpec(
+    id: LawId(raw: 0),
+    binders: [],
+    lhs: default_proof_expr(),
+    rhs: default_proof_expr(),
+  );
+  empty_map: Map(int, int) = Map();
+  g = loop i {
+    initial .cur = AcyclicGraph(head_to_id: empty_map, adj: [], indeg: [], ok: true);
+    while cur.ok && i < rules.len;
+    rule = rules[i] else #outOfBounds -> def_rule;
+    cur' = add_rule_to_graph(cur, rule);
+  }.cur;
+  if !g.ok then false else kahn_is_acyclic(g)
+}

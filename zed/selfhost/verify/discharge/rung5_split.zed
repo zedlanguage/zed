@@ -1,0 +1,279 @@
+//! Strictly iterative left-to-right search for the earliest `#ifExpr` conditional inside a [ProofExpr] for
+//! Rung 5 non-explosive splitting (`design/04-06 §3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung5.rs (`push_if_visit_node`, `split_earliest_if_iter`) 1-to-1.
+
+import intern.interner.{SymId};
+
+import verify.discharge.expr_ops.{OptProofExpr, default_proof_expr, pe_binary, pe_call, pe_unary};
+
+import verify.proof_kernel.expr.{BinOp, ProofExpr, UnOp};
+
+/// Payload returned when [split_earliest_if_iter] finds an `If` expression.
+///
+/// ## Fields
+/// - [cond]: condition expression of the earliest `#ifExpr`.
+/// - [then_goal]: goal expression with that `#ifExpr` replaced by its `then_branch`.
+/// - [else_goal]: goal expression with that `#ifExpr` replaced by its `else_branch`.
+struct IfSplitRes { cond: ProofExpr, then_goal: ProofExpr, else_goal: ProofExpr }
+
+/// Optional [IfSplitRes] returned by [split_earliest_if_iter].
+///
+/// ## Variants
+/// - [#isNone]: expression contains no splittable `#ifExpr`.
+/// - [#isSome(IfSplitRes)]: earliest `#ifExpr` split result.
+type OptIfSplit = #isNone | #isSome(IfSplitRes);
+
+/// Payload for call reconstruction during [split_earliest_if_iter].
+///
+/// ## Fields
+/// - [func]: function [SymId].
+/// - [arity]: number of arguments to reconstruct.
+local struct SplitCallRebuild { func: SymId, arity: int }
+
+/// Stack step for strictly iterative [split_earliest_if_iter].
+///
+/// ## Variants
+/// - [#spVisit(ProofExpr)]: visit node searching for earliest `#ifExpr`.
+/// - [#spRebuildUnary(UnOp)]: rebuild unary node on both branch stacks.
+/// - [#spRebuildBinary(BinOp)]: rebuild binary node on both branch stacks.
+/// - [#spRebuildCall(SplitCallRebuild)]: rebuild call node on both branch stacks.
+local type SplitStep = #spVisit(ProofExpr)
+  | #spRebuildUnary(UnOp)
+  | #spRebuildBinary(BinOp)
+  | #spRebuildCall(SplitCallRebuild);
+
+/// Mutable state threaded through [split_earliest_if_iter].
+///
+/// ## Fields
+/// - [found_cond]: earliest `#ifExpr` condition once located.
+/// - [stk]: active traversal stack.
+/// - [out_then]: reconstructed expression stack for the `then` branch.
+/// - [out_else]: reconstructed expression stack for the `else` branch.
+/// - [ok]: `false` on unexpected stack underflow.
+local struct SplitState {
+  found_cond: OptProofExpr,
+  stk: [SplitStep],
+  out_then: [ProofExpr],
+  out_else: [ProofExpr],
+  ok: bool,
+}
+
+/// Pops the final [ProofExpr] from [stk], returning the prefix slice.
+///
+/// ## Params
+/// - [stk]: expression stack.
+///
+/// ## Returns
+/// Remaining prefix slice.
+local pop_expr(stk: [ProofExpr]) -> [ProofExpr] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    loop i {
+      initial .out: [ProofExpr] = [];
+      while i < n - 1;
+      el: ProofExpr = stk[i] else #outOfBounds -> default_proof_expr();
+      out' = out.push(el);
+    }.out
+  }
+}
+
+/// Pops the final [SplitStep] from [stk], returning the prefix slice.
+///
+/// ## Params
+/// - [stk]: splitter step stack.
+///
+/// ## Returns
+/// Remaining prefix slice.
+local pop_split_step(stk: [SplitStep]) -> [SplitStep] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    def_s: SplitStep = #spRebuildUnary(#not);
+    loop i {
+      initial .out: [SplitStep] = [];
+      while i < n - 1;
+      el: SplitStep = stk[i] else #outOfBounds -> def_s;
+      out' = out.push(el);
+    }.out
+  }
+}
+
+/// Splits the trailing [count] expressions off [stk] into `.prefix` and `.tail`.
+///
+/// ## Params
+/// - [stk]: expression stack.
+/// - [count]: number of trailing items to detach.
+///
+/// ## Returns
+/// Dot-exposed `.prefix` and `.tail`.
+local split_tail(stk: [ProofExpr], count: int) {
+  start = if stk.len > count then stk.len - count else 0;
+  .prefix = loop i {
+    initial .out: [ProofExpr] = [];
+    while i < start;
+    el: ProofExpr = stk[i] else #outOfBounds -> default_proof_expr();
+    out' = out.push(el);
+  }.out;
+  .tail = loop i {
+    initial .out: [ProofExpr] = [];
+    while start + i < stk.len;
+    el: ProofExpr = stk[start + i] else #outOfBounds -> default_proof_expr();
+    out' = out.push(el);
+  }.out;
+}
+
+/// Expands one `#spVisit(node)` step during [split_earliest_if_iter].
+///
+/// ## Params
+/// - [node]: visited expression node.
+/// - [rest]: remaining step stack.
+/// - [st]: current split state.
+///
+/// ## Returns
+/// Updated [SplitState].
+local step_split_visit(node: ProofExpr, rest: [SplitStep], st: SplitState) -> SplitState {
+  already_found = match st.found_cond { #peSome(_) -> true, #peNone -> false };
+  if already_found {
+    SplitState(
+      found_cond: st.found_cond,
+      stk: rest,
+      out_then: st.out_then.push(node),
+      out_else: st.out_else.push(node),
+      ok: true,
+    )
+  } else {
+    match node {
+      #ifExpr(c) -> SplitState(
+        found_cond: #peSome(c.cond),
+        stk: rest,
+        out_then: st.out_then.push(c.then_branch),
+        out_else: st.out_else.push(c.else_branch),
+        ok: true,
+      ),
+      #unary(u) -> SplitState(
+        found_cond: st.found_cond,
+        stk: rest.push(#spRebuildUnary(u.op)).push(#spVisit(u.arg)),
+        out_then: st.out_then,
+        out_else: st.out_else,
+        ok: true,
+      ),
+      #binary(b) -> SplitState(
+        found_cond: st.found_cond,
+        stk: rest.push(#spRebuildBinary(b.op)).push(#spVisit(b.rhs)).push(#spVisit(b.lhs)),
+        out_then: st.out_then,
+        out_else: st.out_else,
+        ok: true,
+      ),
+      #call(c) -> {
+        s0 = rest.push(#spRebuildCall(SplitCallRebuild(func: c.func, arity: c.args.len)));
+        s1 = loop i {
+          initial .s = s0;
+          while i < c.args.len;
+          arg: ProofExpr = c.args[c.args.len - 1 - i] else #outOfBounds -> default_proof_expr();
+          s' = s.push(#spVisit(arg));
+        }.s;
+        SplitState(found_cond: st.found_cond, stk: s1, out_then: st.out_then, out_else: st.out_else, ok: true)
+      },
+      _ -> SplitState(
+        found_cond: st.found_cond,
+        stk: rest,
+        out_then: st.out_then.push(node),
+        out_else: st.out_else.push(node),
+        ok: true,
+      ),
+    }
+  }
+}
+
+/// Executes one non-visit rebuild step of [split_earliest_if_iter].
+///
+/// ## Params
+/// - [step]: rebuild step popped from stack.
+/// - [rest]: remaining step stack.
+/// - [st]: current split state.
+///
+/// ## Returns
+/// Updated [SplitState].
+local step_split_rebuild(step: SplitStep, rest: [SplitStep], st: SplitState) -> SplitState = match step {
+  #spRebuildUnary(op) -> if st.out_then.len == 0 || st.out_else.len == 0 {
+    SplitState(found_cond: st.found_cond, stk: rest, out_then: st.out_then, out_else: st.out_else, ok: false)
+  } else {
+    t: ProofExpr = st.out_then[st.out_then.len - 1] else #outOfBounds -> default_proof_expr();
+    e: ProofExpr = st.out_else[st.out_else.len - 1] else #outOfBounds -> default_proof_expr();
+    SplitState(
+      found_cond: st.found_cond,
+      stk: rest,
+      out_then: pop_expr(st.out_then).push(pe_unary(op, t)),
+      out_else: pop_expr(st.out_else).push(pe_unary(op, e)),
+      ok: true,
+    )
+  },
+  #spRebuildBinary(op) -> if st.out_then.len < 2 || st.out_else.len < 2 {
+    SplitState(found_cond: st.found_cond, stk: rest, out_then: st.out_then, out_else: st.out_else, ok: false)
+  } else {
+    tr: ProofExpr = st.out_then[st.out_then.len - 1] else #outOfBounds -> default_proof_expr();
+    t1 = pop_expr(st.out_then);
+    tl: ProofExpr = t1[t1.len - 1] else #outOfBounds -> default_proof_expr();
+    er: ProofExpr = st.out_else[st.out_else.len - 1] else #outOfBounds -> default_proof_expr();
+    e1 = pop_expr(st.out_else);
+    el: ProofExpr = e1[e1.len - 1] else #outOfBounds -> default_proof_expr();
+    SplitState(
+      found_cond: st.found_cond,
+      stk: rest,
+      out_then: pop_expr(t1).push(pe_binary(op, tl, tr)),
+      out_else: pop_expr(e1).push(pe_binary(op, el, er)),
+      ok: true,
+    )
+  },
+  #spRebuildCall(cr) -> {
+    spt = split_tail(st.out_then, cr.arity);
+    spe = split_tail(st.out_else, cr.arity);
+    SplitState(
+      found_cond: st.found_cond,
+      stk: rest,
+      out_then: spt.prefix.push(pe_call(cr.func, spt.tail)),
+      out_else: spe.prefix.push(pe_call(cr.func, spe.tail)),
+      ok: true,
+    )
+  },
+  _ -> st,
+};
+
+/// Strictly iterative left-to-right search for the earliest `#ifExpr` in [root].
+///
+/// Mirrors `rung5.rs::split_earliest_if_iter` 1-to-1.
+///
+/// ## Params
+/// - [root]: goal expression to search.
+///
+/// ## Returns
+/// `#isSome(IfSplitRes)` when a conditional exists, otherwise `#isNone`.
+split_earliest_if_iter(root: ProofExpr) -> OptIfSplit {
+  def_s: SplitStep = #spRebuildUnary(#not);
+  fin = loop {
+    initial .st: SplitState = SplitState(
+      found_cond: #peNone,
+      stk: [#spVisit(root)],
+      out_then: [],
+      out_else: [],
+      ok: true,
+    );
+    while st.ok && st.stk.len > 0;
+    step: SplitStep = st.stk[st.stk.len - 1] else #outOfBounds -> def_s;
+    rest = pop_split_step(st.stk);
+    st' = match step {
+      #spVisit(node) -> step_split_visit(node, rest, st),
+      _ -> step_split_rebuild(step, rest, st),
+    };
+  }.st;
+  if !fin.ok || fin.out_then.len == 0 || fin.out_else.len == 0 { #isNone } else {
+    match fin.found_cond {
+      #peNone -> #isNone,
+      #peSome(cond) -> {
+        tg: ProofExpr = fin.out_then[fin.out_then.len - 1] else #outOfBounds -> default_proof_expr();
+        eg: ProofExpr = fin.out_else[fin.out_else.len - 1] else #outOfBounds -> default_proof_expr();
+        #isSome(IfSplitRes(cond:, then_goal: tg, else_goal: eg))
+      },
+    }
+  }
+}

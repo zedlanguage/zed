@@ -1,0 +1,277 @@
+//! Strictly iterative $O(V + E)$ first-order symbolic Taylor error verifier with sound second-order remainder
+//! $R_2$ (`design/04-05 §4.3`).
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor/taylor.rs (`analyze_fptaylor_dag` and `verify_fptaylor_dag`)
+//! 1-to-1 using outward-rounded [DyadicInterval] passes and fail-closed overflow and range checks.
+
+import verify.fptaylor.dyadic.{dyadic_add_hi, dyadic_div_hi, dyadic_mul_hi, dyadic_to_rat_hi};
+
+import verify.fptaylor.dyadic_base.{Dyadic, OptDyadic, dyadic_is_overflow, dyadic_is_positive, dyadic_zero};
+
+import verify.fptaylor.dyadic_iv.{
+  DyadicInterval,
+  dyadic_iv_is_overflow,
+  dyadic_iv_max_abs,
+  dyadic_iv_min_abs,
+  dyadic_iv_mul,
+  dyadic_iv_one,
+  dyadic_iv_to_rat_interval,
+  dyadic_iv_zero,
+};
+
+import verify.fptaylor.model.{ErrorBudget, FpTaylorDag, FpTaylorError, OptRat, fp_node_default, overflow_err};
+
+import verify.fptaylor.taylor_check.{
+  FpTaylorReport,
+  check_budget_against_report,
+  check_fixed_node_ranges,
+  node_rounding_params,
+  validate_budget,
+  validate_node_operands,
+};
+
+import verify.fptaylor.taylor_ops.{backprop_adjoints, eval_exact_node, eval_perturbed_step};
+
+/// Fallible result of [analyze_fptaylor_dag] and [verify_fptaylor_dag].
+///
+/// ## Variants
+/// - [#ok(FpTaylorReport)]: verified symbolic Taylor error-bound report.
+/// - [#err(FpTaylorError)]: validation, singularity, overflow, or budget failure.
+type FpTaylorReportRes = #ok(FpTaylorReport) | #err(FpTaylorError);
+
+/// Forward-pass tables accumulated over all DAG nodes `0..n`.
+///
+/// ## Fields
+/// - [vals]: exact real value intervals $V_i$.
+/// - [errs]: worst-case perturbed error radii $e_i$.
+/// - [local_rem]: per-node local nonlinear remainders $\rho_i$.
+/// - [eps_rels]: per-node combined relative error bounds $\varepsilon_{\text{rel}, i}$.
+/// - [eps_abss]: per-node combined absolute error bounds $\varepsilon_{\text{abs}, i}$.
+local struct ForwardTables {
+  vals: [DyadicInterval],
+  errs: [Dyadic],
+  local_rem: [Dyadic],
+  eps_rels: [Dyadic],
+  eps_abss: [Dyadic],
+}
+
+/// Fallible result of [run_forward_pass].
+///
+/// ## Variants
+/// - [#ok(ForwardTables)]: completed forward tables.
+/// - [#err(FpTaylorError)]: first validation, domain, or overflow error encountered.
+local type ForwardRes = #ok(ForwardTables) | #err(FpTaylorError);
+
+/// Reverse-mode VJP adjoint pass outputs.
+///
+/// ## Fields
+/// - [adjoints]: per-node reverse adjoint intervals $A_i = \partial f / \partial u_i$.
+/// - [first_order]: accumulated first-order Taylor bound $E_1$.
+/// - [remainder]: accumulated second-order remainder bound $R_2$.
+local struct BackwardTables { adjoints: [DyadicInterval], first_order: Dyadic, remainder: Dyadic }
+
+/// Fallible result of [run_backward_pass].
+///
+/// ## Variants
+/// - [#ok(BackwardTables)]: completed reverse-pass sensitivities and remainder.
+/// - [#err(FpTaylorError)]: singularity or overflow error during backpropagation.
+local type BackwardRes = #ok(BackwardTables) | #err(FpTaylorError);
+
+/// Evaluates one forward step at node [idx] and appends its outputs to [st].
+///
+/// ## Params
+/// - [dag]: expression DAG.
+/// - [idx]: zero-based node index.
+/// - [st]: forward tables for `0..idx`.
+///
+/// ## Returns
+/// `#ok(ForwardTables)` extended with node [idx], or `#err(FpTaylorError)`.
+local forward_step(dag: FpTaylorDag, idx: int, st: ForwardTables) -> ForwardRes {
+  node = dag.nodes[idx] else #outOfBounds -> fp_node_default();
+  match validate_node_operands(idx, node) {
+    #err(e) -> #err(e),
+    #ok -> match node_rounding_params(idx, node) {
+      #err(e) -> #err(e),
+      #ok(rp) -> match eval_exact_node(idx, node.op, st.vals) {
+        #err(e) -> #err(e),
+        #ok(exact_iv) -> if dyadic_iv_is_overflow(exact_iv) { #err(overflow_err(idx)) } else {
+          match eval_perturbed_step(idx, node.op, st.vals, st.errs, exact_iv) {
+            #err(e) -> #err(e),
+            #ok(ps) -> {
+              // Combine local rounding with propagated perturbation and 2nd-order remainder.
+              pert_mag = dyadic_add_hi(dyadic_iv_max_abs(exact_iv), ps.delta_g);
+              step_err = dyadic_add_hi(
+                dyadic_add_hi(ps.delta_g, dyadic_mul_hi(pert_mag, rp.rel)),
+                rp.abs_err,
+              );
+              rho = dyadic_add_hi(ps.nl_rem, dyadic_mul_hi(ps.delta_g, rp.rel));
+              if dyadic_is_overflow(step_err) || dyadic_is_overflow(rho) { #err(overflow_err(idx)) } else {
+                #ok(
+                  ForwardTables(
+                    vals: st.vals.push(exact_iv),
+                    errs: st.errs.push(step_err),
+                    local_rem: st.local_rem.push(rho),
+                    eps_rels: st.eps_rels.push(rp.rel),
+                    eps_abss: st.eps_abss.push(rp.abs_err),
+                  ),
+                )
+              }
+            },
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Runs the forward interval and perturbed-radius pass over all nodes `0..n` of [dag].
+///
+/// ## Params
+/// - [dag]: non-empty expression DAG.
+///
+/// ## Returns
+/// `#ok(ForwardTables)` or `#err(FpTaylorError)`.
+local run_forward_pass(dag: FpTaylorDag) -> ForwardRes {
+  empty_fwd = ForwardTables(vals: [], errs: [], local_rem: [], eps_rels: [], eps_abss: []);
+  loop idx {
+    initial .acc: ForwardRes = #ok(empty_fwd);
+    while idx < dag.nodes.len && match acc { #ok(_) -> true, #err(_) -> false };
+    acc' = match acc { #err(e) -> #err(e), #ok(st) -> forward_step(dag, idx, st) };
+  }.acc
+}
+
+/// Allocates initial reverse-mode adjoint table `[0, ..., 0, 1]` of length [n].
+///
+/// ## Params
+/// - [n]: positive node count.
+///
+/// ## Returns
+/// Adjoint array seeded with `1` at output node `n - 1`.
+local init_adjoints(n: int) -> [DyadicInterval] {
+  loop i {
+    initial .out: [DyadicInterval] = [];
+    while i < n;
+    v = if i == n - 1 then dyadic_iv_one() else dyadic_iv_zero();
+    out' = out.push(v);
+  }.out
+}
+
+/// Runs the reverse-mode VJP adjoint accumulation pass from `n - 1` down to `0`.
+///
+/// ## Params
+/// - [dag]: non-empty expression DAG.
+/// - [fwd]: completed forward tables.
+///
+/// ## Returns
+/// `#ok(BackwardTables)` or `#err(FpTaylorError)`.
+local run_backward_pass(dag: FpTaylorDag, fwd: ForwardTables) -> BackwardRes {
+  n = dag.nodes.len;
+  init_bt = BackwardTables(adjoints: init_adjoints(n), first_order: dyadic_zero(), remainder: dyadic_zero());
+  loop step {
+    initial .acc: BackwardRes = #ok(init_bt);
+    while step < n && match acc { #ok(_) -> true, #err(_) -> false };
+    idx = n - 1 - step;
+    acc' = match acc {
+      #err(e) -> #err(e),
+      #ok(bt) -> {
+        adj = bt.adjoints[idx] else #outOfBounds -> dyadic_iv_zero();
+        v = fwd.vals[idx] else #outOfBounds -> dyadic_iv_zero();
+        er = fwd.eps_rels[idx] else #outOfBounds -> dyadic_zero();
+        ea = fwd.eps_abss[idx] else #outOfBounds -> dyadic_zero();
+        rem_i = fwd.local_rem[idx] else #outOfBounds -> dyadic_zero();
+        // Accumulate first-order sensitivity and local 2nd-order remainder contribution.
+        sens_rel = dyadic_iv_max_abs(dyadic_iv_mul(adj, v));
+        sens_abs = dyadic_iv_max_abs(adj);
+        term1 = dyadic_add_hi(dyadic_mul_hi(sens_rel, er), dyadic_mul_hi(sens_abs, ea));
+        next_fo = dyadic_add_hi(bt.first_order, term1);
+        next_rem = dyadic_add_hi(bt.remainder, dyadic_mul_hi(sens_abs, rem_i));
+        if dyadic_iv_is_overflow(adj) || dyadic_is_overflow(next_fo) || dyadic_is_overflow(next_rem) {
+          #err(overflow_err(idx))
+        } else {
+          node = dag.nodes[idx] else #outOfBounds -> fp_node_default();
+          match backprop_adjoints(idx, node.op, fwd.vals, fwd.errs, adj, bt.adjoints) {
+            #err(e) -> #err(e),
+            #ok(next_adj) -> #ok(
+              BackwardTables(adjoints: next_adj, first_order: next_fo, remainder: next_rem),
+            ),
+          }
+        }
+      },
+    };
+  }.acc
+}
+
+/// Computes sound value intervals, first-order sensitivities, and $R_2$ without checking a budget.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/taylor.rs::analyze_fptaylor_dag` 1-to-1.
+///
+/// ## Params
+/// - [dag]: expression DAG to analyze.
+///
+/// ## Returns
+/// `#ok(FpTaylorReport)` or `#err(FpTaylorError)`.
+analyze_fptaylor_dag(dag: FpTaylorDag) -> FpTaylorReportRes {
+  n = dag.nodes.len;
+  if n == 0 { #err(#emptyDag) } else {
+    match run_forward_pass(dag) {
+      #err(e) -> #err(e),
+      #ok(fwd) -> match run_backward_pass(dag, fwd) {
+        #err(e) -> #err(e),
+        #ok(bt) -> match check_fixed_node_ranges(dag, fwd.vals, fwd.errs, bt.adjoints) {
+          #err(e) -> #err(e),
+          #ok -> {
+            total_abs_d = dyadic_add_hi(bt.first_order, bt.remainder);
+            out_d = fwd.vals[n - 1] else #outOfBounds -> dyadic_iv_zero();
+            min_out = dyadic_iv_min_abs(out_d);
+            total_rel_d: OptDyadic = if dyadic_is_positive(min_out) {
+              #some(dyadic_div_hi(total_abs_d, min_out))
+            } else { #none };
+            rel_ov = match total_rel_d { #none -> false, #some(d) -> dyadic_is_overflow(d) };
+            if dyadic_is_overflow(total_abs_d) || rel_ov { #err(overflow_err(n - 1)) } else {
+              total_rel_error: OptRat = match total_rel_d {
+                #none -> #none,
+                #some(d) -> #some(dyadic_to_rat_hi(d)),
+              };
+              #ok(
+                FpTaylorReport(
+                  value_interval: dyadic_iv_to_rat_interval(out_d),
+                  first_order_error: dyadic_to_rat_hi(bt.first_order),
+                  remainder_error: dyadic_to_rat_hi(bt.remainder),
+                  total_abs_error: dyadic_to_rat_hi(total_abs_d),
+                  total_rel_error:,
+                  node_count: n,
+                  node_intervals: fwd.vals,
+                  node_error_radii: fwd.errs,
+                  node_adjoints: bt.adjoints,
+                ),
+              )
+            }
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Runs the full $O(V + E)$ symbolic Taylor analysis on [dag] and verifies [budget].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/taylor.rs::verify_fptaylor_dag` 1-to-1.
+///
+/// ## Params
+/// - [dag]: topologically ordered expression DAG.
+/// - [budget]: requested absolute, relative, or combined error budget.
+///
+/// ## Returns
+/// `#ok(FpTaylorReport)` when proved within [budget], or `#err(FpTaylorError)`.
+verify_fptaylor_dag(dag: FpTaylorDag, budget: ErrorBudget) -> FpTaylorReportRes = match validate_budget(
+  budget,
+) {
+  #err(e) -> #err(e),
+  #ok -> match analyze_fptaylor_dag(dag) {
+    #err(e) -> #err(e),
+    #ok(report) -> match check_budget_against_report(dag, report, budget) {
+      #err(e) -> #err(e),
+      #ok -> #ok(report),
+    },
+  },
+};

@@ -1,0 +1,405 @@
+//! Strictly `O(V + E)` horizontal multi-consumer fusion replay and barrier audit.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/replay_horiz.rs
+//!
+//! Mirrors `replay_horizontal`, `split_horizontal_clusters`, `verify_horizontal_cluster`, and
+//! `pick_horizontal_builder` from `crates/zed-verify/src/fuse_check/replay_horiz.rs`; the module summary
+//! lives in `replay_horiz_summary` and cluster emission in `replay_horiz_emit`.
+
+import verify.cert.{BuilderKind};
+
+import verify.cert_codec_enc.{builder_tag};
+
+import verify.fuse_check.analyze_types.{AnalyzedNode, CountedLoop, loop_role_builder_kind};
+
+import verify.fuse_check.error.{FuseCheckError, replay_mismatch};
+
+import verify.fuse_check.index.{VerifyIndex};
+
+import verify.fuse_check.index_edits.{edit_batch_new};
+
+import verify.fuse_check.replay_base.{ReplayedFusion, finish_replay};
+
+import verify.fuse_check.replay_horiz_emit.{HorizState, emit_horizontal_cluster};
+
+import verify.fuse_check.replay_horiz_summary.{
+  ModuleHorizSummary,
+  horiz_earliest_use,
+  horiz_ensure_prefix,
+  horiz_first_barrier_between,
+  horiz_summary_build,
+  no_pos,
+};
+
+import zir.arr.{get_int, sort_ints};
+
+import zir.ir.{ZirModule};
+
+/// One loop of a horizontal group with its producer flag (Rust `(&CountedLoop, bool)`).
+///
+/// ## Fields
+/// - [cl]: Analyzed [CountedLoop].
+/// - [is_prod]: `true` for a certificate producer, `false` for a consumer.
+struct HorizItem { cl: CountedLoop, is_prod: bool }
+
+/// Replays one horizontal fusion step from the pre-fusion module.
+///
+/// Mirrors `replay_horiz::replay_horizontal`: loops are grouped by `(region, src)` in ascending order, each
+/// group is split into producer-led clusters, every cluster of a group is verified, then each is fused.
+///
+/// ## Params
+/// - [before]: Pre-fusion [ZirModule].
+/// - [idx]: [VerifyIndex] of [before].
+/// - [declared]: Declared builder kind of the certificate.
+/// - [prod_map]: Analyzed producers keyed by `NodeId`.
+/// - [cons_map]: Analyzed consumers keyed by `NodeId`.
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok(ReplayedFusion)` or `#err(FuseCheckError)`.
+replay_horizontal(
+  before: ZirModule,
+  idx: VerifyIndex,
+  declared: BuilderKind,
+  prod_map: Map(int, AnalyzedNode),
+  cons_map: Map(int, AnalyzedNode),
+  step_idx: int,
+) -> #ok(ReplayedFusion) | #err(FuseCheckError) {
+  items = sort_items(loop_items(prod_map, true) ++ loop_items(cons_map, false));
+  st0 = HorizState(
+    module: before,
+    batch: edit_batch_new(before),
+    summary: #none,
+    pre_thetas: [],
+    all_unique: true,
+  );
+  res = loop {
+    initial start = 0;
+    initial r: #ok(HorizState) | #err(FuseCheckError) = #ok(st0);
+    while start < items.len && r is #ok;
+    end = group_end(items, start);
+    r' = match r {
+      #err(e) -> #err(e),
+      #ok(st) -> replay_group(before, idx, declared, items.slice(start, end), st, step_idx),
+    };
+    start' = end;
+    r
+  };
+  match res {
+    #err(e) -> #err(e),
+    #ok(st) -> finish_replay(st.module, st.batch, st.pre_thetas, 0, true, st.all_unique, step_idx),
+  }
+}
+
+/// Collects the counted-loop entries of [map] in ascending `NodeId` order.
+///
+/// ## Params
+/// - [map]: Analyzed nodes keyed by `NodeId`.
+/// - [is_prod]: Producer flag stamped on every item.
+///
+/// ## Returns
+/// [HorizItem]s of every `#loopNode` entry.
+local loop_items(map: Map(int, AnalyzedNode), is_prod: bool) -> [HorizItem] {
+  keys = sort_ints(map.keys());
+  loop i {
+    initial out = [];
+    while i < keys.len;
+    a = map.get(get_int(keys, i, -1)) else #notFound -> #none;
+    out' = match a { #loopNode(cl) -> out.push(HorizItem(cl:, is_prod:)), _ -> out };
+    out
+  }
+}
+
+/// Stable-sorts [items] by ascending `(region, src, pos_in_region)`.
+///
+/// Equals the Rust `BTreeMap` grouping by `(region, src)` followed by `sort_by_key(pos_in_region)`. Each item
+/// is encoded as `((region * ws + src) * wp + pos) * n + i`, so one integer sort orders the keys and the low
+/// digit recovers the index.
+///
+/// ## Params
+/// - [items]: Unsorted items.
+///
+/// ## Returns
+/// Sorted items.
+local sort_items(items: [HorizItem]) -> [HorizItem] {
+  n = items.len;
+  // Field widths: one more than the largest source and position.
+  ws = loop i {
+    initial mx = 0;
+    while i < n;
+    it = items[i] else #outOfBounds -> #none;
+    mx' = match it { #none -> mx, x -> if x.cl.src > mx then x.cl.src else mx };
+    mx + 1
+  };
+  wp = loop i {
+    initial mx = 0;
+    while i < n;
+    it = items[i] else #outOfBounds -> #none;
+    mx' = match it { #none -> mx, x -> if x.cl.pos_in_region > mx then x.cl.pos_in_region else mx };
+    mx + 1
+  };
+  enc = loop i {
+    initial out = [];
+    while i < n;
+    it = items[i] else #outOfBounds -> #none;
+    out' = match it {
+      #none -> out,
+      x -> out.push(((x.cl.region * ws + x.cl.src) * wp + x.cl.pos_in_region) * n + i),
+    };
+    out
+  };
+  sorted = sort_ints(enc);
+  loop k {
+    initial out = [];
+    while k < sorted.len;
+    code = get_int(sorted, k, 0);
+    it = items[code mod n else #divByZero -> 0] else #outOfBounds -> #none;
+    out' = match it { #none -> out, x -> out.push(x) };
+    out
+  }
+}
+
+/// Returns one past the last index of the `(region, src)` group starting at [start].
+///
+/// ## Params
+/// - [items]: Sorted items.
+/// - [start]: Group start index.
+///
+/// ## Returns
+/// Group end index.
+local group_end(items: [HorizItem], start: int) -> int = loop {
+  initial e = start + 1;
+  while e < items.len && same_group(items, start, e);
+  e' = e + 1;
+  e
+};
+
+/// `true` iff items [a] and [b] share `(region, src)`.
+///
+/// ## Params
+/// - [items]: Sorted items.
+/// - [a]: First index.
+/// - [b]: Second index.
+///
+/// ## Returns
+/// Group equality.
+local same_group(items: [HorizItem], a: int, b: int) -> bool {
+  x = items[a] else #outOfBounds -> #none;
+  y = items[b] else #outOfBounds -> #none;
+  match x {
+    #none -> false,
+    xa -> match y { #none -> false, yb -> xa.cl.region == yb.cl.region && xa.cl.src == yb.cl.src },
+  }
+}
+
+/// Splits, verifies, and fuses one `(region, src)` group.
+///
+/// Body of the `for ((rid, src), items) in by_key` loop of `replay_horizontal`: every cluster is verified
+/// before any cluster of the group is emitted.
+///
+/// ## Params
+/// - [before]: Pre-fusion [ZirModule].
+/// - [idx]: [VerifyIndex] of [before].
+/// - [declared]: Declared builder kind.
+/// - [items]: Group items sorted by position.
+/// - [st]: Current [HorizState].
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok(HorizState)` or `#err(FuseCheckError)`.
+local replay_group(
+  before: ZirModule,
+  idx: VerifyIndex,
+  declared: BuilderKind,
+  items: [HorizItem],
+  st: HorizState,
+  step_idx: int,
+) -> #ok(HorizState) | #err(FuseCheckError) = match split_horizontal_clusters(items, step_idx) {
+  #err(e) -> #err(e),
+  #ok(clusters) -> {
+    head = items[0] else #outOfBounds -> #none;
+    (rid, src) = match head { #none -> (-1, -1), h -> (h.cl.region, h.cl.src) };
+    base = match st.summary { #some(s) -> s, #none -> horiz_summary_build(before) };
+    summary = horiz_ensure_prefix(base, before, rid);
+    checked = loop c {
+      initial r: #ok | #err(FuseCheckError) = #ok;
+      while c < clusters.len && r is #ok;
+      cluster = clusters[c] else #outOfBounds -> [];
+      r' = verify_horizontal_cluster(summary, before, rid, cluster, declared, step_idx);
+      r
+    };
+    match checked {
+      #err(e) -> #err(e),
+      #ok -> loop c {
+        initial r: #ok(HorizState) | #err(FuseCheckError) = #ok(st with { summary = #some(summary) });
+        while c < clusters.len && r is #ok;
+        cluster = clusters[c] else #outOfBounds -> [];
+        r' = match r {
+          #err(e) -> #err(e),
+          #ok(s) -> emit_horizontal_cluster(s, idx, rid, src, cluster, step_idx),
+        };
+        r
+      },
+    }
+  },
+};
+
+/// Splits a position-sorted group into clusters, each led by one producer followed by its consumers.
+///
+/// Mirrors `replay_horiz::split_horizontal_clusters`.
+///
+/// ## Params
+/// - [items]: Group items sorted by position.
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok(clusters)` or `#err(FuseCheckError)` for a malformed group.
+local split_horizontal_clusters(items: [HorizItem], step_idx: int) -> #ok([[CountedLoop]])
+  | #err(FuseCheckError) {
+  empty_clusters: [[CountedLoop]] = [];
+  empty_cur: [CountedLoop] = [];
+  walk = loop i {
+    initial r: #ok(([[CountedLoop]], [CountedLoop])) | #err(FuseCheckError) = #ok(
+      (empty_clusters, empty_cur),
+    );
+    while i < items.len && r is #ok;
+    it = items[i] else #outOfBounds -> #none;
+    r' = match r {
+      #err(e) -> #err(e),
+      #ok(acc) -> {
+        (clusters, cur) = acc;
+        match it {
+          #none -> #ok(acc),
+          x -> if x.is_prod {
+            // A new producer closes the open cluster, which needs at least one consumer.
+            if cur.len > 0 && cur.len < 2 {
+              #err(replay_mismatch(step_idx, "horizontal cluster must have at least one consumer"))
+            } else { #ok((if cur.len > 0 then clusters.push(cur) else clusters, [x.cl])) }
+          } else if cur.len == 0 {
+            #err(replay_mismatch(step_idx, "horizontal consumer precedes its producer in region order"))
+          } else { #ok((clusters, cur.push(x.cl))) },
+        }
+      },
+    };
+    r
+  };
+  match walk {
+    #err(e) -> #err(e),
+    #ok(acc) -> {
+      (clusters, cur) = acc;
+      if cur.len < 2 { #err(replay_mismatch(step_idx, "horizontal cluster has fewer than 2 loops")) } else {
+        #ok(clusters.push(cur))
+      }
+    },
+  }
+}
+
+/// Checks barriers, independence, and the builder kind of one cluster.
+///
+/// Mirrors `replay_horiz::verify_horizontal_cluster`.
+///
+/// ## Params
+/// - [summary]: Module summary with the prefix of [rid] built.
+/// - [before]: Pre-fusion [ZirModule].
+/// - [rid]: Group `RegionId`.
+/// - [cluster]: Cluster loops in position order.
+/// - [declared]: Declared builder kind.
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok` or `#err(FuseCheckError)`.
+local verify_horizontal_cluster(
+  summary: ModuleHorizSummary,
+  before: ZirModule,
+  rid: int,
+  cluster: [CountedLoop],
+  declared: BuilderKind,
+  step_idx: int,
+) -> #ok | #err(FuseCheckError) {
+  f0 = cluster[0] else #outOfBounds -> #none;
+  match f0 {
+    #none -> #ok,
+    first -> {
+      // The earliest use of any earlier loop output must come after every later loop of the cluster.
+      min0 = min_earliest_use(summary, first.out_vals, no_pos());
+      walk = loop k {
+        initial r: #ok(int) | #err(FuseCheckError) = #ok(min0);
+        while k + 1 < cluster.len && r is #ok;
+        cc = cluster[k + 1] else #outOfBounds -> #none;
+        r' = match r {
+          #err(e) -> #err(e),
+          #ok(mn) -> match cc {
+            #none -> #ok(mn),
+            cand -> {
+              bn = horiz_first_barrier_between(summary, before, rid, first.pos_in_region, cand.pos_in_region);
+              if bn >= 0 { #err(#impureBarrier(bn)) } else if cand.pos_in_region >= mn {
+                #err(
+                  replay_mismatch(step_idx, "horizontal cluster loops are not independent (intervening use)"),
+                )
+              } else { #ok(min_earliest_use(summary, cand.out_vals, mn)) }
+            },
+          },
+        };
+        r
+      };
+      match walk {
+        #err(e) -> #err(e),
+        #ok(_) -> {
+          inferred = pick_horizontal_builder(cluster);
+          if builder_tag(inferred) != builder_tag(declared) {
+            #err(#builderMismatch(declared, inferred))
+          } else { #ok }
+        },
+      }
+    },
+  }
+}
+
+/// Folds the earliest use of every value in [vals] into [start] by minimum.
+///
+/// ## Params
+/// - [summary]: Module summary.
+/// - [vals]: `ValueId`s.
+/// - [start]: Initial minimum.
+///
+/// ## Returns
+/// Minimum earliest use.
+local min_earliest_use(summary: ModuleHorizSummary, vals: [int], start: int) -> int = loop i {
+  initial mn = start;
+  while i < vals.len;
+  u = horiz_earliest_use(summary, get_int(vals, i, -1));
+  mn' = if u < mn then u else mn;
+  mn
+};
+
+/// Picks the strongest builder kind present in a cluster.
+///
+/// Mirrors `replay_horiz::pick_horizontal_builder`:
+/// `DictMerger > GroupMerger > VecMerger > Appender > Merger`.
+///
+/// ## Params
+/// - [cluster]: Cluster loops.
+///
+/// ## Returns
+/// Inferred [BuilderKind].
+local pick_horizontal_builder(cluster: [CountedLoop]) -> BuilderKind {
+  // Rank: dictMerger 4 > groupMerger 3 > vecMerger 2 > appender 1 > merger 0.
+  best = loop i {
+    initial rank = 0;
+    while i < cluster.len;
+    c = cluster[i] else #outOfBounds -> #none;
+    r = match c {
+      #none -> 0,
+      cl -> match loop_role_builder_kind(cl.role) {
+        #dictMerger -> 4,
+        #groupMerger -> 3,
+        #vecMerger -> 2,
+        #appender -> 1,
+        #merger -> 0,
+      },
+    };
+    rank' = if r > rank then r else rank;
+    rank
+  };
+  match best { 4 -> #dictMerger, 3 -> #groupMerger, 2 -> #vecMerger, 1 -> #appender, _ -> #merger }
+}

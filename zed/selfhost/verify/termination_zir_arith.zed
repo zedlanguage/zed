@@ -1,0 +1,355 @@
+//! Exact `i64` interval extraction, domain bound extraction, scalar floating-point classification, and live
+//! ZIR unwrapping helpers for `@preallocated` ZIR-bound verification.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_arith.rs
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import verify.termination.{OptIntVal};
+
+import zir.arr.{get_int};
+
+import zir.facts.{DomainSummary, EdgeFact, OptInt, edge_fact_unknown};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ValueDef,
+  ZirModule,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ops.{ElseArm, IdSpan, PrimOp};
+
+/// Minimum signed 64-bit machine integer (`-2^63`).
+///
+/// ## Returns
+/// `-9223372036854775808`.
+i64_min_val() -> int = -9223372036854775807 - 1;
+
+/// Maximum signed 64-bit machine integer (`2^63 - 1`).
+///
+/// ## Returns
+/// `9223372036854775807`.
+i64_max_val() -> int = 9223372036854775807;
+
+/// Returns `true` iff [v] fits in a signed 64-bit machine integer (`Int::as_small`).
+///
+/// ## Params
+/// - [v]: exact integer value.
+///
+/// ## Returns
+/// `true` iff `i64::MIN <= v <= i64::MAX`.
+int_fits_i64(v: int) -> bool = v >= i64_min_val() && v <= i64_max_val();
+
+/// Returns input `ValueId`s for [nid] in [module], or `[]` when out of bounds.
+zir_inputs_or_empty(module: ZirModule, nid: int) -> [int] = match zir_node_inputs(module, nid) {
+  #some(xs) -> xs,
+  #none -> [],
+};
+
+/// Returns output `ValueId`s for [nid] in [module], or `[]` when out of bounds.
+zir_outputs_or_empty(module: ZirModule, nid: int) -> [int] = match zir_node_outputs(module, nid) {
+  #some(xs) -> xs,
+  #none -> [],
+};
+
+/// Returns branch `RegionId`s for pool span [sp] in [module], or `[]` when out of bounds.
+zir_regions_or_empty(module: ZirModule, sp: IdSpan) -> [int] = match zir_region_pool_slice(module, sp) {
+  #some(xs) -> xs,
+  #none -> [],
+};
+
+/// Returns [ElseArm] entries for pool span [sp] in [module], or `[]` when out of bounds.
+zir_else_arms_or_empty(module: ZirModule, sp: IdSpan) -> [ElseArm] = match zir_else_arms(module, sp) {
+  #some(xs) -> xs,
+  #none -> [],
+};
+
+/// Returns the [EdgeFact] of [vid] in [module], or [edge_fact_unknown] when out of bounds.
+zir_edge_fact_or_unknown(module: ZirModule, vid: int) -> EdgeFact = match zir_edge_fact(module, vid) {
+  #some(ef) -> ef,
+  #none -> edge_fact_unknown(),
+};
+
+/// Synthetic fallback [Region] for unreachable `#outOfBounds` array defaults.
+zir_empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Synthetic fallback [Node] for unreachable `#outOfBounds` array defaults.
+zir_empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Synthetic fallback [FuncDef] for unreachable `#outOfBounds` array defaults.
+zir_empty_func() -> FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+
+/// Synthetic fallback [ValueDef] for unreachable `#outOfBounds` array defaults.
+zir_empty_value_def() -> ValueDef = ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+
+/// Converts a live `zir.facts.OptInt` into an [OptIntVal].
+local opt_int_to_val(o: OptInt) -> OptIntVal = match o {
+  #none -> OptIntVal(has: false, val: 0),
+  #some(v) -> OptIntVal(has: true, val: v),
+};
+
+/// Optional `(lo, hi)` integer interval bounds extracted from a [DomainSummary].
+///
+/// ## Fields
+/// - [lo]: optional inclusive lower bound.
+/// - [hi]: optional inclusive upper bound.
+struct IntBoundPair { lo: OptIntVal, hi: OptIntVal }
+
+/// Tracked statically-proved `i64` interval `[lo..=hi]` plus member parameters whose `EdgeFact` bounds were
+/// relied on to derive it.
+///
+/// ## Fields
+/// - [lo]: inclusive signed 64-bit lower bound.
+/// - [hi]: inclusive signed 64-bit upper bound.
+/// - [param_deps]: deduplicated caller parameter indices relied on.
+struct I64Bound { lo: int, hi: int, param_deps: [int] }
+
+/// Optional [I64Bound] wrapper avoiding bare `#none` mixed with heap values.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: tracked `i64` bound when [has] is `true`.
+struct OptI64Bound { has: bool, val: I64Bound }
+
+/// One `(value_id, bound)` entry in a deterministic `ValueId -> I64Bound` map.
+///
+/// ## Fields
+/// - [vid]: SSA value identifier.
+/// - [bound]: statically proved `i64` bound.
+struct ValI64BoundEntry { vid: int, bound: I64Bound }
+
+/// Fallback extracting open or half-open interval endpoints from [dom].
+local fallback_open_interval(dom: DomainSummary) -> IntBoundPair {
+  none_iv = OptIntVal(has: false, val: 0);
+  match dom.interval {
+    #none -> IntBoundPair(lo: none_iv, hi: none_iv),
+    iv -> IntBoundPair(lo: opt_int_to_val(iv.lo), hi: opt_int_to_val(iv.hi)),
+  }
+}
+
+/// Extracts candidate `(lo, hi)` integer bounds from [dom] across closed/open intervals, singleton
+/// congruences (`modulus == 0`), and non-empty finite sets.
+///
+/// ## Params
+/// - [dom]: numeric abstract domain summary.
+///
+/// ## Returns
+/// [IntBoundPair] carrying optional inclusive lower and upper bounds.
+domain_int_bounds(dom: DomainSummary) -> IntBoundPair {
+  closed = match dom.interval {
+    #none -> false,
+    iv -> {
+      lo = opt_int_to_val(iv.lo);
+      hi = opt_int_to_val(iv.hi);
+      lo.has && hi.has && lo.val <= hi.val
+    },
+  };
+  if closed { fallback_open_interval(dom) } else {
+    is_sing = match dom.congruence { #none -> false, cg -> cg.modulus == 0 };
+    if is_sing {
+      match dom.congruence {
+        #none -> fallback_open_interval(dom),
+        cg -> IntBoundPair(lo: OptIntVal(has: true, val: cg.rem), hi: OptIntVal(has: true, val: cg.rem)),
+      }
+    } else {
+      match dom.finite_set {
+        #some(fs) -> if fs.len > 0 {
+          first = get_int(fs, 0, 0);
+          st = loop i {
+            initial .lo = first;
+            initial .hi = first;
+            while i < fs.len;
+            v = get_int(fs, i, 0);
+            lo' = if v < lo then v else lo;
+            hi' = if v > hi then v else hi;
+          };
+          IntBoundPair(lo: OptIntVal(has: true, val: st.lo), hi: OptIntVal(has: true, val: st.hi))
+        } else { fallback_open_interval(dom) },
+        #none -> fallback_open_interval(dom),
+      }
+    }
+  }
+}
+
+/// Extracts candidate `(lo, hi)` bounds from SSA value [vid]'s `EdgeFact` in [module].
+///
+/// ## Params
+/// - [module]: ZIR module owning `edge_facts`.
+/// - [vid]: SSA value identifier.
+///
+/// ## Returns
+/// [IntBoundPair] extracted from `vid`'s `EdgeFact.domain`, or both absent.
+extract_edge_fact_interval(module: ZirModule, vid: int) -> IntBoundPair {
+  none_iv = OptIntVal(has: false, val: 0);
+  if vid < 0 || vid >= module.edge_facts.len { IntBoundPair(lo: none_iv, hi: none_iv) } else {
+    ef = zir_edge_fact_or_unknown(module, vid);
+    match ef.domain { #none -> IntBoundPair(lo: none_iv, hi: none_iv), dom -> domain_int_bounds(dom) }
+  }
+}
+
+/// Extracts an exact `i64` interval from parameter [param_idx]'s `EdgeFact` when its `ZirType` is `#int` and
+/// both bounds fit in signed 64-bit range.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [vid]: parameter SSA value id.
+/// - [param_idx]: zero-based parameter index.
+///
+/// ## Returns
+/// [OptI64Bound] carrying `[lo..=hi]` and `[param_idx]`, or `has: false`.
+param_edge_fact_i64_bound(module: ZirModule, vid: int, param_idx: int) -> OptI64Bound {
+  def_b = I64Bound(lo: 0, hi: 0, param_deps: []);
+  if vid < 0 || vid >= module.edge_facts.len { OptI64Bound(has: false, val: def_b) } else {
+    ef = zir_edge_fact_or_unknown(module, vid);
+    is_int = match ef.ty { #int -> true, _ -> false };
+    if !is_int { OptI64Bound(has: false, val: def_b) } else {
+      match ef.domain {
+        #none -> OptI64Bound(has: false, val: def_b),
+        dom -> {
+          bp = domain_int_bounds(dom);
+          if bp.lo.has && bp.hi.has && int_fits_i64(bp.lo.val) && int_fits_i64(bp.hi.val) {
+            OptI64Bound(has: true, val: I64Bound(lo: bp.lo.val, hi: bp.hi.val, param_deps: [param_idx]))
+          } else { OptI64Bound(has: false, val: def_b) }
+        },
+      }
+    }
+  }
+}
+
+/// Returns `true` for exact-`Int` arithmetic and bitwise ops that may allocate a heap `BigInt` unless
+/// operands statically prove an `i64`-bounded result.
+///
+/// ## Params
+/// - [op]: primitive ZIR operation.
+///
+/// ## Returns
+/// `true` iff [op] is an exact integer arithmetic or bitwise operator.
+is_exact_arith_op(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #div -> true,
+  #mod -> true,
+  #neg -> true,
+  #abs -> true,
+  #pow -> true,
+  #shl -> true,
+  #shr -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #bitNot -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff SSA value [vid] in [module] has `#f64` or `#f32` type.
+local is_fp_val(module: ZirModule, vid: int) -> bool {
+  if vid < 0 || vid >= module.edge_facts.len { false } else {
+    match zir_edge_fact_or_unknown(module, vid).ty { #f64 -> true, #f32 -> true, _ -> false }
+  }
+}
+
+/// Returns `true` iff [op] is a basic scalar arithmetic op (`Add..Abs`).
+local is_basic_fp_arith_op(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #div -> true,
+  #mod -> true,
+  #neg -> true,
+  #abs -> true,
+  _ -> false,
+};
+
+/// Returns `true` ONLY when the runtime operands themselves prove non-allocating floating-point arithmetic,
+/// never trusting output `EdgeFact`s.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [op]: primitive ZIR operation.
+/// - [inputs]: operand SSA value ids.
+///
+/// ## Returns
+/// `true` when [op] on [inputs] executes purely in floating-point registers.
+is_non_alloc_scalar_arith(module: ZirModule, op: PrimOp, inputs: [int]) -> bool = match op {
+  #pow -> if inputs.len != 2 { false } else {
+    v0 = get_int(inputs, 0, -1);
+    v1 = get_int(inputs, 1, -1);
+    exp_ok = if v1 >= 0 && v1 < module.edge_facts.len {
+      match zir_edge_fact_or_unknown(module, v1).ty { #f64 -> true, #f32 -> true, #int -> true, _ -> false }
+    } else { false };
+    is_fp_val(module, v0) && exp_ok
+  },
+  _ -> if !is_basic_fp_arith_op(op) || inputs.len == 0 { false } else {
+    loop i {
+      initial .all_fp = true;
+      while i < inputs.len && all_fp;
+      if !is_fp_val(module, get_int(inputs, i, -1)) {
+        all_fp' = false;
+      };
+    }.all_fp
+  },
+};
+
+/// Looks up [vid] in a flat `ValueId -> I64Bound` entry table [bounds].
+///
+/// ## Params
+/// - [bounds]: tracked value-to-bound entries.
+/// - [vid]: SSA value id to query.
+///
+/// ## Returns
+/// [OptI64Bound] containing the latest bound for [vid], or `has: false`.
+i64_bounds_get(bounds: [ValI64BoundEntry], vid: int) -> OptI64Bound {
+  def_b = I64Bound(lo: 0, hi: 0, param_deps: []);
+  def_e = ValI64BoundEntry(vid: -1, bound: def_b);
+  st = loop i {
+    initial .found = false;
+    initial .val = def_b;
+    while i < bounds.len;
+    e = bounds[i] else #outOfBounds -> def_e;
+    if e.vid == vid {
+      found' = true;
+      val' = e.bound;
+    };
+  };
+  OptI64Bound(has: st.found, val: st.val)
+}
+
+/// Inserts or updates `(vid, bound)` in [bounds].
+///
+/// ## Params
+/// - [bounds]: existing entry array.
+/// - [vid]: SSA value id.
+/// - [bound]: new [I64Bound].
+///
+/// ## Returns
+/// Updated entry array.
+i64_bounds_insert(bounds: [ValI64BoundEntry], vid: int, bound: I64Bound) -> [ValI64BoundEntry] {
+  def_e = ValI64BoundEntry(vid: -1, bound: I64Bound(lo: 0, hi: 0, param_deps: []));
+  pos = loop i {
+    initial .idx = -1;
+    while i < bounds.len && idx < 0;
+    e = bounds[i] else #outOfBounds -> def_e;
+    if e.vid == vid {
+      idx' = i;
+    };
+  }.idx;
+  entry = ValI64BoundEntry(vid:, bound:);
+  if pos >= 0 && pos < bounds.len { bounds.set(pos, entry) else #outOfBounds -> [] } else {
+    bounds.push(entry)
+  }
+}

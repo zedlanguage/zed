@@ -1,0 +1,295 @@
+//! Unit tests covering `group_b1_scan`, `group_a2`, `group_d2`, `guards`, `monoid`, and
+//! `fuse_check.{purity_cache, unique_alias, guards_algebra}`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/r3_cov_laws2_tests.rs
+
+import intern.interner.{StringInterner, interner_intern, interner_new};
+
+import num.float.{CanonF64};
+
+import span.types.{span_synthetic};
+
+import verify.fuse_check.error.{fuse_check_context_relaxed, fuse_check_context_strict};
+
+import verify.fuse_check.guards_algebra.{check_prefix_scan_sound};
+
+import verify.fuse_check.index.{verify_index_build};
+
+import verify.fuse_check.purity_cache.{verify_purity_cache_build};
+
+import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
+
+import verify.law_replay.error.{law_replay_context_strict};
+
+import verify.law_replay.group_b1_scan.{StepSimplify, simplify_step};
+
+import verify.law_replay.guards.{
+  guard_compose_certs,
+  guard_lambda_arity,
+  guard_lambda_body_of,
+  guard_static_failure_atom,
+};
+
+import verify.law_replay.index.{replay_index_build};
+
+import verify.law_replay.index_batch.{BatchModOut, replay_batch_new};
+
+import verify.law_replay.keypath.{emit_site_before};
+
+import verify.law_replay.monoid.{port_const_int_key};
+
+import verify.law_replay.r3_cov_laws_helpers.{
+  TestBuild,
+  bit_if,
+  f_arr_f64,
+  f_arr_int,
+  f_bool,
+  f_f64,
+  f_fn,
+  f_int,
+  f_map_int,
+  f_set_int,
+  f_unique,
+  opt_int_eq,
+  push_discard_remap,
+  replay_one_err,
+  tb_apply,
+  tb_const,
+  tb_entry,
+  tb_finish,
+  tb_func,
+  tb_int,
+  tb_lambda,
+  tb_load_param,
+  tb_new,
+  tb_prim,
+  tb_region,
+  tb_results,
+  tb_theta,
+};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{keypath_from_steps, origin_synthetic, value_keypath_derived};
+
+/// Fixture holding the shared multi-lambda module and key IDs for laws2 unit checks.
+struct MiscFixture {
+  m: ZirModule,
+  interner: StringInterner,
+  ok: bool,
+  rid: int,
+  p0: int,
+  p2: int,
+  p3: int,
+  c0: int,
+  c1: int,
+  cb: int,
+  add_lam: int,
+  ps_bad1: int,
+  ps_bad2: int,
+  ps_f64: int,
+}
+
+/// Emits the four step lambdas (`add`, `neg`, `add(x,x)`, `f64 add`) into [rid].
+local emit_misc_lambdas(t0: TestBuild, rid: int) -> (TestBuild, int, int, int, int) {
+  int_fn = f_fn([#int, #int], [#int]);
+  f64_fn = f_fn([#f64, #f64], [#f64]);
+  (t1, lr, lp) = tb_region(t0, #lambda, [f_int(), f_int()]);
+  (t2, _, ladd) = tb_prim(t1, lr, #add, [get_int(lp, 0, 0), get_int(lp, 1, 0)], f_int());
+  t3 = tb_results(t2, lr, [ladd]);
+  (t4, _, add_lam) = tb_lambda(t3, rid, lr, 2, 1, [], int_fn);
+  (t5, lr_b1, lp_b1) = tb_region(t4, #lambda, [f_int(), f_int()]);
+  (t6, _, neg1) = tb_prim(t5, lr_b1, #neg, [get_int(lp_b1, 0, 0)], f_int());
+  t7 = tb_results(t6, lr_b1, [neg1]);
+  (t8, _, bad1_lam) = tb_lambda(t7, rid, lr_b1, 2, 1, [], int_fn);
+  (t9, lr_b2, lp_b2) = tb_region(t8, #lambda, [f_int(), f_int()]);
+  b2_0 = get_int(lp_b2, 0, 0);
+  (t10, _, same2) = tb_prim(t9, lr_b2, #add, [b2_0, b2_0], f_int());
+  t11 = tb_results(t10, lr_b2, [same2]);
+  (t12, _, bad2_lam) = tb_lambda(t11, rid, lr_b2, 2, 1, [], int_fn);
+  (t13, lr_f, lp_f) = tb_region(t12, #lambda, [f_f64(), f_f64()]);
+  (t14, _, fadd) = tb_prim(t13, lr_f, #add, [get_int(lp_f, 0, 0), get_int(lp_f, 1, 0)], f_f64());
+  t15 = tb_results(t14, lr_f, [fadd]);
+  (t16, _, fadd_lam) = tb_lambda(t15, rid, lr_f, 2, 1, [], f64_fn);
+  (t16, add_lam, bad1_lam, bad2_lam, fadd_lam)
+}
+
+/// Builds the shared `v_misc` ZIR module with scans, indirect apply, theta, and dynamic keypath.
+local build_misc_fixture() -> MiscFixture {
+  (interner, fn_sym) = interner_intern(interner_new(), "v_misc");
+  int_fn = f_fn([#int, #int], [#int]);
+  uniq_arr = f_unique(f_arr_int());
+  (t1, fid, rid, ps) = tb_func(tb_new(), fn_sym, [int_fn, f_arr_int(), f_int(), uniq_arr], true);
+  t2 = tb_entry(t1, fid);
+  (t3, _, c0) = tb_int(t2, rid, 0);
+  (t4, _, c1) = tb_int(t3, rid, 1);
+  (t5, _, cb) = tb_const(t4, rid, #bool(true), f_bool());
+  (t6, _, f0) = tb_const(t5, rid, #f64(CanonF64(bits: 0)), f_f64());
+  (t7, add_lam, bad1_lam, bad2_lam, fadd_lam) = emit_misc_lambdas(t6, rid);
+  (t8, _, fl_tree) = tb_int(t7, rid, 20);
+  p0 = get_int(ps, 0, 0);
+  p1 = get_int(ps, 1, 0);
+  p2 = get_int(ps, 2, 0);
+  p3 = get_int(ps, 3, 0);
+  (t9, ps_bad1, _) = tb_prim(t8, rid, #prefixScan, [p1, fl_tree, bad1_lam, c0], f_arr_int());
+  (t10, ps_bad2, _) = tb_prim(t9, rid, #prefixScan, [p1, fl_tree, bad2_lam, c0], f_arr_int());
+  (t11, ps_f64, _) = tb_prim(t10, rid, #prefixScan, [p1, fl_tree, fadd_lam, f0], f_arr_f64());
+  (t12, _, ind_res) = tb_apply(t11, rid, #indirect, [add_lam, c0, c1], [f_int()]);
+  (t13, tb, tp) = tb_region(t12, #thetaBody, [f_int(), f_int()]);
+  (t14, _, lp_acc) = tb_load_param(t13, tb, 1, f_int());
+  tp0 = get_int(tp, 0, 0);
+  (t15, _, t_sum) = tb_prim(t14, tb, #add, [lp_acc, tp0], f_int());
+  (t16, _, fls) = tb_const(t15, tb, #bool(false), f_bool());
+  t17 = tb_results(t16, tb, [fls, tp0, t_sum]);
+  (t18, _, _th_v) = tb_theta(t17, rid, tb, [c0, c1], [f_int(), f_int()]);
+  t19 = tb_results(t18, rid, [p3]);
+  m0 = tb_finish(t19);
+  kp = value_keypath_derived(
+    get_int(ind_res, 0, 0),
+    p3,
+    #preserve,
+    keypath_from_steps([#dynamicKey(p3)]),
+    origin_synthetic(),
+  );
+  m = m0 with { keypaths = m0.keypaths.push(kp) };
+  MiscFixture(
+    m:,
+    interner:,
+    ok: t19.ok,
+    rid:,
+    p0:,
+    p2:,
+    p3:,
+    c0:,
+    c1:,
+    cb:,
+    add_lam:,
+    ps_bad1:,
+    ps_bad2:,
+    ps_f64:,
+  )
+}
+
+/// Verifies `simplify_step` across fast-monoid and closure cases, including type mismatches.
+test_simplify_step_variants() -> bool {
+  fx = build_misc_fixture();
+  idx = replay_index_build(fx.m);
+  batch = replay_batch_new(fx.m, [fx.ps_bad1], [fx.ps_bad1], [0]);
+  st0 = BatchModOut(batch:, module: fx.m);
+  site = emit_site_before(fx.rid, fx.ps_bad1, span_synthetic());
+  fast_flags = bitOr(shl(1, 5), 16);
+  s_ok = StepSimplify(
+    step_fn: fx.add_lam,
+    flags: fast_flags,
+    init_opt: #some(fx.c1),
+    elem: fx.c0,
+    elem_ty: #int,
+    out_fact: f_int(),
+    forbid_float: false,
+  );
+  match simplify_step(st0, idx, site, s_ok) {
+    #none -> false,
+    #some(o1) -> {
+      c2 = simplify_step(o1.st, idx, site, s_ok with { out_fact = f_bool() }) is #none;
+      c3 = simplify_step(o1.st, idx, site, s_ok with { init_opt = #some(fx.cb) }) is #none;
+      s_clo = s_ok with { step_fn = fx.p0, flags = 16 };
+      match simplify_step(o1.st, idx, site, s_clo) {
+        #none -> false,
+        #some(o4) -> {
+          c5 = simplify_step(o4.st, idx, site, s_clo with { step_fn = fx.c0 }) is #none;
+          fx.ok && c2 && c3 && c5
+        },
+      }
+    },
+  }
+}
+
+/// Verifies `law_replay.guards` and `port_const_int_key` negative and positive boundary verdicts.
+test_guards_and_port_const_key() -> bool {
+  fx = build_misc_fixture();
+  idx = replay_index_build(fx.m);
+  fx.ok
+    && guard_compose_certs(#none, #none, fx.interner) is #none
+    && guard_static_failure_atom(fx.m, idx, fx.c0) is #none
+    && guard_static_failure_atom(fx.m, idx, fx.p2) is #none
+    && guard_lambda_body_of(fx.m, idx, fx.c0) is #none
+    && guard_lambda_arity(fx.m, idx, fx.c0) is #none
+    && opt_int_eq(port_const_int_key(fx.m, idx, fx.ps_bad1), 20)
+    && port_const_int_key(fx.m, idx, 0) is #none
+}
+
+/// Verifies `VerifyIndex`, `VerifyPurityCache`, unique-alias scan, and `check_prefix_scan_sound`.
+test_fuse_prefix_scan_soundness() -> bool {
+  fx = build_misc_fixture();
+  vidx = verify_index_build(fx.m);
+  pc = verify_purity_cache_build(fx.m, vidx.core);
+  multi = find_multi_use_unique_values(fx.m);
+  strict_ctx = fuse_check_context_strict();
+  relaxed_ctx = fuse_check_context_relaxed();
+  c1 = match check_prefix_scan_sound(fx.m, vidx, fx.ps_bad1, #array(#int), strict_ctx) {
+    #err(_) -> true,
+    #ok(_) -> false,
+  };
+  c2 = match check_prefix_scan_sound(fx.m, vidx, fx.ps_bad2, #array(#int), strict_ctx) {
+    #err(_) -> true,
+    #ok(_) -> false,
+  };
+  c3 = match check_prefix_scan_sound(fx.m, vidx, fx.ps_f64, #array(#f64), strict_ctx) {
+    #err(_) -> true,
+    #ok(_) -> false,
+  };
+  c4 = match check_prefix_scan_sound(fx.m, vidx, fx.ps_f64, #array(#f64), relaxed_ctx) {
+    #ok(_) -> true,
+    #err(_) -> false,
+  };
+  fx.ok && pc.region_pure_total.len == fx.m.regions.len && contains_int(multi, fx.p3) && c1 && c2 && c3 && c4
+}
+
+/// Verifies Law 22 (`#predicatePushdown`) rejects a predicate capturing a `#unique` value over a `Set` side.
+test_law22_unique_capture_rejected() -> bool {
+  (interner, fn_sym) = interner_intern(interner_new(), "v_misc");
+  uniq_arr = f_unique(f_arr_int());
+  (t1, fid, r2, p2) = tb_func(tb_new(), fn_sym, [f_set_int(), f_map_int(), uniq_arr], true);
+  t2 = tb_entry(t1, fid);
+  (t3, _, fl4) = tb_int(t2, r2, 4);
+  val_tup: ZirType = #tuple([#unit, #int]);
+  j_ef: EdgeFact = edge_fact_typed(#map(#int, val_tup));
+  (t4, jn, jv) = tb_prim(t3, r2, #join3, [get_int(p2, 0, 0), get_int(p2, 1, 0), fl4], j_ef);
+  (t5, pr, pp) = tb_region(t4, #lambda, [f_int(), edge_fact_typed(val_tup), uniq_arr]);
+  (t6, _, alen) = tb_prim(t5, pr, #arrayLen, [get_int(pp, 2, 0)], f_int());
+  (t7, _, gt) = tb_prim(t6, pr, #gt, [get_int(pp, 0, 0), alen], f_bool());
+  t8 = tb_results(t7, pr, [gt]);
+  pred_ef = f_fn([#int, val_tup], [#bool]);
+  (t9, _, pred) = tb_lambda(t8, r2, pr, 2, 1, [get_int(p2, 2, 0)], pred_ef);
+  (t10, dn, disc) = tb_prim(t9, r2, #discard, [jv, pred], j_ef);
+  t11 = tb_results(t10, r2, [disc]);
+  m2 = push_discard_remap(tb_finish(t11), dn);
+  t11.ok && replay_one_err(m2, interner, law_replay_context_strict(), #predicatePushdown, [jn, dn])
+}
+
+/// Verifies Law 4 (`#discardIdentityFusion`) on `Set(Int)` rejects an unchanged self-loop certificate.
+test_law4_discard_set_identity_rejected() -> bool {
+  (interner, fn_sym) = interner_intern(interner_new(), "v_misc");
+  (t1, fid, r3, _p3) = tb_func(tb_new(), fn_sym, [f_set_int()], true);
+  t2 = tb_entry(t1, fid);
+  (t3, _, set1) = tb_prim(t2, r3, #setMake, [], f_set_int());
+  (t4, pr3, _pp3) = tb_region(t3, #lambda, [f_int()]);
+  (t5, _, tr) = tb_const(t4, pr3, #bool(true), f_bool());
+  t6 = tb_results(t5, pr3, [tr]);
+  (t7, _, ptrue) = tb_lambda(t6, r3, pr3, 1, 1, [], f_fn([#int], [#bool]));
+  (t8, dn3, d3) = tb_prim(t7, r3, #discard, [set1, ptrue], f_set_int());
+  t9 = tb_results(t8, r3, [d3]);
+  m3 = push_discard_remap(tb_finish(t9), dn3);
+  t9.ok && replay_one_err(m3, interner, law_replay_context_strict(), #discardIdentityFusion, [dn3])
+}
+
+/// Runs all 5 `r3_cov_laws2_tests` cases and returns a 5-bit pass mask (`31` when all pass).
+run_r3_cov_laws2_tests() -> int = bit_if(0, test_simplify_step_variants())
+  + bit_if(1, test_guards_and_port_const_key())
+  + bit_if(2, test_fuse_prefix_scan_soundness())
+  + bit_if(3, test_law22_unique_capture_rejected())
+  + bit_if(4, test_law4_discard_set_identity_rejected());

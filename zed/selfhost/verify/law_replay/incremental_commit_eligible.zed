@@ -1,0 +1,457 @@
+//! Tier-1, Tier-2, and deferred-digest commit eligibility classifiers for `IncrementalReplayState`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/incremental_commit.rs
+//!
+//! Implements `is_unique_value`, `batch_may_create_multi_use_unique`, `eligible_tier1`, `eligible_tier2`, and
+//! `eligible_deferred`.
+
+import verify.law_replay.btree_seq.{region_node_tree_is_live};
+
+import verify.law_replay.incremental_edits_tables.{has_child_regions};
+
+import verify.law_replay.incremental_hash.{is_order_sensitive};
+
+import verify.law_replay.incremental_state.{IncrementalReplayState};
+
+import verify.law_replay.index_batch.{ReplayBatch, replay_batch_is_dead};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_use_count};
+
+import verify.law_replay.keypath.{node_inputs_arr, node_outputs_arr};
+
+import zir.arr.{contains_int, get_bool, get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.hash.util.{default_node, default_region, default_value_def};
+
+import zir.ir.{ZirModule};
+
+/// Optional `RegionId` used for exact `Option<RegionId>` equality checks.
+local type OptRid = #none | #some(int);
+
+/// Returns `true` iff two optional region IDs are equal.
+///
+/// ## Params
+/// - [a]: Left optional region ID.
+/// - [b]: Right optional region ID.
+///
+/// ## Returns
+/// `true` iff both are `#none` or both carry the same integer.
+local opt_rid_eq(a: OptRid, b: OptRid) -> bool = match a {
+  #none -> b is #none,
+  #some(x) -> match b { #none -> false, #some(y) -> x == y },
+};
+
+/// Returns `true` iff value [vid] in [m] carries `AliasClass::Unique`.
+///
+/// Mirrors `incremental_commit.rs::is_unique_value`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` when [vid] is in bounds and its edge fact has `alias == #unique`.
+is_unique_value(m: ZirModule, vid: int) -> bool = if vid >= 0 && vid < m.edge_facts.len {
+  ef = m.edge_facts[vid] else #outOfBounds -> edge_fact_unknown();
+  ef.alias is #unique
+} else { false };
+
+/// Returns `#some(node.region)` when [nid] is in bounds of `m.nodes`, else `#none`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// Optional owning `RegionId`.
+local node_region_opt(m: ZirModule, nid: int) -> OptRid = if nid >= 0 && nid < m.nodes.len {
+  #some((m.nodes[nid] else #outOfBounds -> default_node()).region)
+} else { #none };
+
+/// Returns `#some(vdef.region)` when [vid] is in bounds of `m.values`, else `#none`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [vid]: Candidate `ValueId`.
+///
+/// ## Returns
+/// Optional defining `RegionId`.
+local value_region_opt(m: ZirModule, vid: int) -> OptRid = if vid >= 0 && vid < m.values.len {
+  #some((m.values[vid] else #outOfBounds -> default_value_def()).region)
+} else { #none };
+
+/// Checks whether substituting [old_v] could introduce a cross-region use outside [rv_reg].
+///
+/// Mirrors `IncrementalReplayState::subst_reaches_other_region`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [old_v]: Replaced `ValueId`.
+/// - [rv_reg]: Defining region of the replacement value.
+/// - [batch]: Active [ReplayBatch].
+///
+/// ## Returns
+/// `true` if any live user or region result lies outside [rv_reg] (or keypaths exist).
+local subst_reaches_other_region(
+  st: IncrementalReplayState,
+  old_v: int,
+  rv_reg: OptRid,
+  batch: ReplayBatch,
+) -> bool = if st.module.keypaths.len != 0 { true } else {
+  empty_users: [int] = [];
+  users = if old_v >= 0 && old_v < st.value_users.len {
+    st.value_users[old_v] else #outOfBounds -> empty_users
+  } else { empty_users };
+  node_cross = loop i {
+    initial .hit = false;
+    while i < users.len && !hit;
+    u = get_int(users, i, -1);
+    if !replay_batch_is_dead(batch, u)
+      && region_node_tree_is_live(st.node_tree, u)
+      && !opt_rid_eq(node_region_opt(st.module, u), rv_reg) {
+      hit' = true;
+    };
+  }.hit;
+  if node_cross { true } else {
+    match st.region_results_users.get(old_v) {
+      #notFound -> false,
+      rids -> loop i {
+        initial .hit = false;
+        while i < rids.len && !hit;
+        rid = get_int(rids, i, -1);
+        if !opt_rid_eq(#some(rid), rv_reg) {
+          hit' = true;
+        };
+      }.hit,
+    }
+  }
+};
+
+/// Records [delta] additional uses of [v] in [added] and reports whether total uses exceed `1`.
+///
+/// ## Params
+/// - [idx]: Active [ReplayIndex].
+/// - [added]: Per-`ValueId` accumulated additional use count map.
+/// - [v]: Target unique `ValueId`.
+/// - [delta]: Additional uses introduced by the batch.
+///
+/// ## Returns
+/// Tuple `(updated_added, exceeds_one)`.
+local bump_unique_uses(idx: ReplayIndex, added: Map(int, int), v: int, delta: int) -> (Map(int, int), bool) {
+  cur = added.get(v) else #notFound -> 0;
+  next = cur + delta;
+  (added.set(v, next), replay_index_use_count(idx, v) + next > 1)
+}
+
+/// Checks conservatively whether [batch] could create a multi-use or cross-region `#unique` conflict.
+///
+/// Mirrors `IncrementalReplayState::batch_may_create_multi_use_unique`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [batch]: Active [ReplayBatch] with flattened `subst`.
+///
+/// ## Returns
+/// `true` when Tier 3 must run full unique-alias conflict analysis and downgrade.
+batch_may_create_multi_use_unique(st: IncrementalReplayState, batch: ReplayBatch) -> bool {
+  em_st = loop i {
+    initial .added: Map(int, int) = Map();
+    initial .conflict = false;
+    while i < batch.emitted_nodes.len && !conflict;
+    nid = get_int(batch.emitted_nodes, i, -1);
+    node_reg = node_region_opt(st.module, nid);
+    ins = node_inputs_arr(st.module, nid);
+    ist = loop j {
+      initial .a = added;
+      initial .bad = false;
+      while j < ins.len && !bad;
+      iv = get_int(ins, j, -1);
+      rv = batch.subst.get(iv) else #notFound -> iv;
+      if is_unique_value(st.module, rv) {
+        if !opt_rid_eq(value_region_opt(st.module, rv), node_reg) {
+          bad' = true;
+        } else {
+          (a1, over) = bump_unique_uses(st.idx, a, rv, 1);
+          a' = a1;
+          if over {
+            bad' = true;
+          };
+        };
+      };
+    };
+    added' = ist.a;
+    if ist.bad {
+      conflict' = true;
+    };
+  };
+  if em_st.conflict { true } else {
+    loop i {
+      initial added = em_st.added;
+      initial .conflict = false;
+      while i < batch.subst_order.len && !conflict;
+      (old_v, _) = batch.subst_order[i] else #outOfBounds -> (-1, -1);
+      rv = batch.subst.get(old_v) else #notFound -> old_v;
+      if rv != old_v && is_unique_value(st.module, rv) {
+        rv_reg = value_region_opt(st.module, rv);
+        (a1, over) = bump_unique_uses(st.idx, added, rv, replay_index_use_count(st.idx, old_v));
+        added' = a1;
+        if over || subst_reaches_other_region(st, old_v, rv_reg, batch) {
+          conflict' = true;
+        };
+      };
+    }.conflict
+  }
+}
+
+/// Verifies [rid] is a Tier-1-eligible `#function` region and appends it uniquely to [out].
+///
+/// Mirrors `IncrementalReplayState::record_tier1_rid`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [rid]: Candidate `RegionId`.
+/// - [out]: Deduplicated touched function-region list.
+///
+/// ## Returns
+/// `#some(updated_out)` or `#none` when [rid] is ineligible for Tier 1.
+local record_tier1_rid(st: IncrementalReplayState, rid: int, out: [int]) -> #some([int]) | #none = if rid < 0
+  || rid >= st.module.regions.len { #none } else {
+  reg = st.module.regions[rid] else #outOfBounds -> default_region();
+  if !(reg.kind is #function) { #none } else {
+    fid = get_int(st.region_owner_func, rid, -1);
+    if fid < 0 || !get_bool(st.func_tier1_ok, fid, false) { #none } else {
+      #some(if contains_int(out, rid) then out else out.push(rid))
+    }
+  }
+};
+
+/// Validates all newly emitted nodes in [batch] for Tier-1 eligibility and records their regions.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [batch]: Active [ReplayBatch].
+///
+/// ## Returns
+/// `#some(touched_rids)` or `#none`.
+local check_tier1_emitted(st: IncrementalReplayState, batch: ReplayBatch) -> #some([int]) | #none {
+  res = loop i {
+    initial .out: [int] = [];
+    initial .ok = true;
+    while i < batch.emitted_nodes.len && ok;
+    nid = get_int(batch.emitted_nodes, i, -1);
+    if nid < 0 || nid >= st.module.nodes.len {
+      ok' = false;
+    } else {
+      node = st.module.nodes[nid] else #outOfBounds -> default_node();
+      is_simple = node.kind is #constVal || node.kind is #prim;
+      outs = node_outputs_arr(st.module, nid);
+      outs_ok = if is_simple {
+        loop j {
+          initial .good = true;
+          while j < outs.len && good;
+          ov = get_int(outs, j, -1);
+          fact = st.module.edge_facts[ov] else #outOfBounds -> edge_fact_unknown();
+          if !(fact.purity is #pure) || fact.alias is #region {
+            good' = false;
+          };
+        }.good
+      } else { false };
+      if !outs_ok {
+        ok' = false;
+      } else {
+        match record_tier1_rid(st, node.region, out) {
+          #none -> {
+            ok' = false;
+          },
+          #some(next_out) -> {
+            out' = next_out;
+          },
+        };
+      };
+    };
+  };
+  if res.ok then #some(res.out) else #none
+}
+
+/// Classifies whether [batch] is eligible for $O(k \log n)$ Tier-1 incremental commit and Merkle hashing.
+///
+/// Mirrors `IncrementalReplayState::eligible_tier1`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [batch]: Active [ReplayBatch] with flattened `subst`.
+///
+/// ## Returns
+/// `#some(touched_rids)` when eligible, else `#none`.
+eligible_tier1(st: IncrementalReplayState, batch: ReplayBatch) -> #some([int])
+  | #none = if !st.all_func_digests_valid
+  || batch.alias_downgraded
+  || batch.created_regions.len != 0
+  || st.module.keypaths.len != 0
+  || st.module.remaps.len != batch.orig_remaps_len
+  || batch_may_create_multi_use_unique(st, batch) { #none } else {
+  match check_tier1_emitted(st, batch) {
+    #none -> #none,
+    #some(r0) -> {
+      d_res = loop i {
+        initial .out = r0;
+        initial .ok = true;
+        while i < batch.dead_order.len && ok;
+        nid = get_int(batch.dead_order, i, -1);
+        if nid < 0
+          || nid >= st.module.nodes.len
+          || has_child_regions(st.module, nid)
+          || is_order_sensitive(st.module, nid) {
+          ok' = false;
+        } else {
+          rid = (st.module.nodes[nid] else #outOfBounds -> default_node()).region;
+          match record_tier1_rid(st, rid, out) {
+            #none -> {
+              ok' = false;
+            },
+            #some(next_out) -> {
+              out' = next_out;
+            },
+          };
+        };
+      };
+      if !d_res.ok { #none } else {
+        s_res = loop i {
+          initial .out = d_res.out;
+          initial .ok = true;
+          while i < batch.subst_order.len && ok;
+          (old_v, _) = batch.subst_order[i] else #outOfBounds -> (-1, -1);
+          if old_v < 0 || old_v >= st.module.values.len {
+            ok' = false;
+          } else {
+            def_rid = (st.module.values[old_v] else #outOfBounds -> default_value_def()).region;
+            match record_tier1_rid(st, def_rid, out) {
+              #none -> {
+                ok' = false;
+              },
+              #some(next_out) -> {
+                out' = next_out;
+              },
+            };
+          };
+        };
+        if s_res.ok then #some(s_res.out) else #none
+      }
+    },
+  }
+};
+
+/// Appends the owning `FuncId` of [rid] into [funcs] if present and not yet listed.
+///
+/// ## Params
+/// - [owner_tbl]: Per-`RegionId` owning `FuncId` table (`-1` sentinel).
+/// - [rid]: Target `RegionId`.
+/// - [funcs]: Deduplicated list of touched `FuncId`s.
+///
+/// ## Returns
+/// `#some(updated_funcs)` or `#none` when [rid] has no owning function.
+local add_owner_func(owner_tbl: [int], rid: int, funcs: [int]) -> #some([int]) | #none {
+  fid = get_int(owner_tbl, rid, -1);
+  if fid < 0 { #none } else { #some(if contains_int(funcs, fid) then funcs else funcs.push(fid)) }
+}
+
+/// Shared eligibility check for in-place Tier-2 and deferred-digest commits, returning touched `FuncId`s.
+///
+/// Mirrors `IncrementalReplayState::eligible_in_place_funcs`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [batch]: Active [ReplayBatch] with flattened `subst`.
+/// - [check_remaps]: `true` for deferred-digest commits, `false` for Tier-2 commits.
+///
+/// ## Returns
+/// `#some(touched_funcs)` or `#none` when Tier 3 is required.
+local eligible_in_place_funcs(st: IncrementalReplayState, batch: ReplayBatch, check_remaps: bool) -> #some(
+  [int],
+)
+  | #none = if batch.alias_downgraded
+  || batch.created_regions.len != 0
+  || check_remaps && st.module.remaps.len != batch.orig_remaps_len
+  || batch_may_create_multi_use_unique(st, batch) { #none } else {
+  has_kids = loop i {
+    initial .hit = false;
+    while i < batch.dead_order.len && !hit;
+    if has_child_regions(st.module, get_int(batch.dead_order, i, -1)) {
+      hit' = true;
+    };
+  }.hit;
+  if has_kids { #none } else {
+    all_nodes = batch.emitted_nodes.concat(batch.dead_order);
+    n_res = loop i {
+      initial .funcs: [int] = [];
+      initial .ok = true;
+      while i < all_nodes.len && ok;
+      nid = get_int(all_nodes, i, -1);
+      if nid < 0 || nid >= st.module.nodes.len {
+        ok' = false;
+      } else {
+        rid = (st.module.nodes[nid] else #outOfBounds -> default_node()).region;
+        match add_owner_func(st.region_owner_func, rid, funcs) {
+          #none -> {
+            ok' = false;
+          },
+          #some(f1) -> {
+            funcs' = f1;
+          },
+        };
+      };
+    };
+    if !n_res.ok { #none } else {
+      s_res = loop i {
+        initial .funcs = n_res.funcs;
+        initial .ok = true;
+        while i < batch.subst_order.len && ok;
+        (old_v, _) = batch.subst_order[i] else #outOfBounds -> (-1, -1);
+        if old_v < 0 || old_v >= st.module.values.len {
+          ok' = false;
+        } else {
+          rid = (st.module.values[old_v] else #outOfBounds -> default_value_def()).region;
+          match add_owner_func(st.region_owner_func, rid, funcs) {
+            #none -> {
+              ok' = false;
+            },
+            #some(f1) -> {
+              funcs' = f1;
+            },
+          };
+        };
+      };
+      if s_res.ok then #some(s_res.funcs) else #none
+    }
+  }
+};
+
+/// Classifies whether [batch] is eligible for Tier-2 single-function extraction and rehashing.
+///
+/// Mirrors `IncrementalReplayState::eligible_tier2`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [batch]: Active [ReplayBatch] with flattened `subst`.
+///
+/// ## Returns
+/// `#some(touched_funcs)` or `#none`.
+eligible_tier2(st: IncrementalReplayState, batch: ReplayBatch) -> #some([int])
+  | #none = if !st.all_func_digests_valid || st.module.funcs.len <= 1 { #none } else {
+  eligible_in_place_funcs(st, batch, false)
+};
+
+/// Classifies whether [batch] is eligible for in-place deferred-digest commit.
+///
+/// Mirrors `IncrementalReplayState::eligible_deferred`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [batch]: Active [ReplayBatch] with flattened `subst`.
+///
+/// ## Returns
+/// `#some(touched_funcs)` or `#none`.
+eligible_deferred(st: IncrementalReplayState, batch: ReplayBatch) -> #some([int])
+  | #none = eligible_in_place_funcs(st, batch, true);

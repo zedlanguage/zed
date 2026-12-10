@@ -1,0 +1,420 @@
+//! Parameter bound tables, caller guard tightening, argument lower/upper bound evaluation, and call-site
+//! guard materialization for inductive SCC `EdgeFact` bound preservation.
+//!
+//! Mirrors the second half of `crates/zed-verify/src/termination_zir_bounds.rs` (`caller_param_bounds`,
+//! `tighten_lb`, `tighten_ub`, `eval_arg_lb`, `eval_arg_ub`, `materialize_site_guards`) plus deterministic
+//! map helpers.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_bounds.rs
+
+import verify.linear.{LinearIneq, LinearTerm, linear_ineq_default};
+
+import verify.termination_error.{IntMap, int_map_get, int_map_insert, int_map_new};
+
+import zir.arr.{get_int};
+
+import verify.termination.{OptIntVal};
+
+import verify.termination_zir_ineq.{CoeffEntry, FlatArg};
+
+import verify.termination_zir_ineq_ext.{VarTarget};
+
+import verify.termination_zir_walk_types.{ZirCallSite};
+
+/// One `((member, param), bound)` entry in an SCC candidate bound table.
+///
+/// ## Fields
+/// - [member]: zero-based SCC member index.
+/// - [param]: zero-based parameter index on [member].
+/// - [bound]: exact integer inclusive bound.
+struct MemberParamBound { member: int, param: int, bound: int }
+
+/// Surviving inductive parameter and return bounds for one SCC.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds.rs::ResolvedSccBounds`.
+///
+/// ## Fields
+/// - [cand_lo]: surviving `(member, param) -> lo` lower bounds.
+/// - [cand_hi]: surviving `(member, param) -> hi` upper bounds.
+/// - [cand_ret_lo]: surviving `member -> ret_lo` return lower bounds.
+struct ResolvedSccBounds { cand_lo: [MemberParamBound], cand_hi: [MemberParamBound], cand_ret_lo: IntMap }
+
+/// Pair of per-parameter lower/upper bound maps `(lbs, ubs)` for one caller site.
+///
+/// ## Fields
+/// - [lbs]: `param -> lo` lower bounds.
+/// - [ubs]: `param -> hi` upper bounds.
+struct ParamBoundsPair { lbs: IntMap, ubs: IntMap }
+
+/// Looks up `(member, param)` in [entries].
+///
+/// ## Params
+/// - [entries]: SCC member-parameter bound table.
+/// - [member]: member index.
+/// - [param]: parameter index.
+///
+/// ## Returns
+/// [OptIntVal] carrying the bound, or `has: false`.
+mp_bound_get(entries: [MemberParamBound], member: int, param: int) -> OptIntVal {
+  def_e = MemberParamBound(member: -1, param: -1, bound: 0);
+  st = loop i {
+    initial .found = false;
+    initial .val = 0;
+    while i < entries.len && !found;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.member == member && e.param == param {
+      found' = true;
+      val' = e.bound;
+    };
+  };
+  OptIntVal(has: st.found, val: st.val)
+}
+
+/// Inserts or updates `((member, param), bound)` in [entries].
+///
+/// ## Params
+/// - [entries]: SCC member-parameter bound table.
+/// - [member]: member index.
+/// - [param]: parameter index.
+/// - [bound]: exact integer bound.
+///
+/// ## Returns
+/// Updated bound table.
+mp_bound_insert(entries: [MemberParamBound], member: int, param: int, bound: int) -> [MemberParamBound] {
+  def_e = MemberParamBound(member: -1, param: -1, bound: 0);
+  pos = loop i {
+    initial .idx = -1;
+    while i < entries.len && idx < 0;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.member == member && e.param == param {
+      idx' = i;
+    };
+  }.idx;
+  entry = MemberParamBound(member:, param:, bound:);
+  if pos >= 0 && pos < entries.len { entries.set(pos, entry) else #outOfBounds -> [] } else {
+    entries.push(entry)
+  }
+}
+
+/// Removes `(member, param)` from [entries] if present.
+///
+/// ## Params
+/// - [entries]: SCC member-parameter bound table.
+/// - [member]: member index.
+/// - [param]: parameter index.
+///
+/// ## Returns
+/// Filtered table without `(member, param)`.
+mp_bound_remove(entries: [MemberParamBound], member: int, param: int) -> [MemberParamBound] {
+  def_e = MemberParamBound(member: -1, param: -1, bound: 0);
+  loop i {
+    initial .out: [MemberParamBound] = [];
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.member != member || e.param != param {
+      out' = out.push(e);
+    };
+  }.out
+}
+
+/// Removes [key] from an [IntMap] [m] if present.
+///
+/// ## Params
+/// - [m]: integer map.
+/// - [key]: key to remove.
+///
+/// ## Returns
+/// Filtered [IntMap] without [key].
+int_map_remove(m: IntMap, key: int) -> IntMap {
+  loop i {
+    initial .out = int_map_new();
+    while i < m.keys.len;
+    k = get_int(m.keys, i, 0);
+    if k != key {
+      out' = int_map_insert(out, k, get_int(m.vals, i, 0));
+    };
+  }.out
+}
+
+/// Tightens the inclusive lower bound of [var] in [lbs] to `max(cur, cand)`.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds.rs::tighten_lb`.
+///
+/// ## Params
+/// - [lbs]: parameter lower-bound map.
+/// - [var]: parameter index.
+/// - [cand]: candidate inclusive lower bound.
+///
+/// ## Returns
+/// Updated lower-bound map.
+local tighten_lb(lbs: IntMap, var: int, cand: int) -> IntMap {
+  has_old = match int_map_get(lbs, var) { #notFound -> false, _ -> true };
+  if !has_old { int_map_insert(lbs, var, cand) } else {
+    cur = int_map_get(lbs, var) else #notFound -> cand;
+    if cand > cur then int_map_insert(lbs, var, cand) else lbs
+  }
+}
+
+/// Tightens the inclusive upper bound of [var] in [ubs] to `min(cur, cand)`.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds.rs::tighten_ub`.
+///
+/// ## Params
+/// - [ubs]: parameter upper-bound map.
+/// - [var]: parameter index.
+/// - [cand]: candidate inclusive upper bound.
+///
+/// ## Returns
+/// Updated upper-bound map.
+local tighten_ub(ubs: IntMap, var: int, cand: int) -> IntMap {
+  has_old = match int_map_get(ubs, var) { #notFound -> false, _ -> true };
+  if !has_old { int_map_insert(ubs, var, cand) } else {
+    cur = int_map_get(ubs, var) else #notFound -> cand;
+    if cand < cur then int_map_insert(ubs, var, cand) else ubs
+  }
+}
+
+/// Computes effective `(lbs, ubs)` parameter bounds for caller [u] by combining surviving candidate bounds,
+/// single-variable [explicit_guards], and [raw_neq_guards].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds.rs::caller_param_bounds`.
+///
+/// ## Params
+/// - [u]: caller member index.
+/// - [explicit_guards]: branch-derived linear inequalities.
+/// - [raw_neq_guards]: single-variable `var != target` guards.
+/// - [cand_lo]: surviving `(member, param) -> lo` bounds.
+/// - [cand_hi]: surviving `(member, param) -> hi` bounds.
+///
+/// ## Returns
+/// [ParamBoundsPair] with tightened lower and upper bounds per parameter.
+caller_param_bounds(
+  u: int,
+  explicit_guards: [LinearIneq],
+  raw_neq_guards: [VarTarget],
+  cand_lo: [MemberParamBound],
+  cand_hi: [MemberParamBound],
+) -> ParamBoundsPair {
+  def_b = MemberParamBound(member: -1, param: -1, bound: 0);
+  def_g = linear_ineq_default();
+  def_t = LinearTerm(var: -1, coeff: 0);
+  def_vt = VarTarget(var: -1, target: 0);
+  // Seed `lbs` and `ubs` from candidate bounds belonging to member `u`.
+  init_lbs = loop i {
+    initial .m = int_map_new();
+    while i < cand_lo.len;
+    e = cand_lo[i] else #outOfBounds -> def_b;
+    if e.member == u {
+      m' = int_map_insert(m, e.param, e.bound);
+    };
+  }.m;
+  init_ubs = loop i {
+    initial .m = int_map_new();
+    while i < cand_hi.len;
+    e = cand_hi[i] else #outOfBounds -> def_b;
+    if e.member == u {
+      m' = int_map_insert(m, e.param, e.bound);
+    };
+  }.m;
+  // Tighten from single-variable explicit linear guards (`-x <= -lo` or `x <= hi`).
+  g_st = loop i {
+    initial .lbs = init_lbs;
+    initial .ubs = init_ubs;
+    while i < explicit_guards.len;
+    g = explicit_guards[i] else #outOfBounds -> def_g;
+    if g.terms.len == 1 {
+      t = g.terms[0] else #outOfBounds -> def_t;
+      if t.coeff == -1 {
+        lbs' = tighten_lb(lbs, t.var, -g.bound);
+      } else if t.coeff == 1 {
+        ubs' = tighten_ub(ubs, t.var, g.bound);
+      };
+    };
+  };
+  // Tighten boundary-endpoint disequalities (`x != lo => x >= lo + 1`, `x != hi => x <= hi - 1`).
+  n_st = loop i {
+    initial .lbs = g_st.lbs;
+    initial .ubs = g_st.ubs;
+    while i < raw_neq_guards.len;
+    vt = raw_neq_guards[i] else #outOfBounds -> def_vt;
+    lo_eq = match int_map_get(lbs, vt.var) { #notFound -> false, v -> v == vt.target };
+    if lo_eq {
+      lbs' = tighten_lb(lbs, vt.var, vt.target + 1);
+    };
+    hi_eq = match int_map_get(ubs, vt.var) { #notFound -> false, v -> v == vt.target };
+    if hi_eq {
+      ubs' = tighten_ub(ubs, vt.var, vt.target - 1);
+    };
+  };
+  ParamBoundsPair(lbs: n_st.lbs, ubs: n_st.ubs)
+}
+
+/// Evaluates an inclusive lower bound for call argument or return expression [arg].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds.rs::eval_arg_lb`.
+///
+/// ## Params
+/// - [arg]: materialized expression model.
+/// - [lbs]: caller parameter lower bounds.
+/// - [ubs]: caller parameter upper bounds.
+/// - [cand_ret_lo]: surviving intra-SCC return lower bounds.
+///
+/// ## Returns
+/// [OptIntVal] with proved lower bound, or `has: false`.
+eval_arg_lb(arg: FlatArg, lbs: IntMap, ubs: IntMap, cand_ret_lo: IntMap) -> OptIntVal {
+  none_iv = OptIntVal(has: false, val: 0);
+  match arg {
+    #faParam(p) -> match int_map_get(lbs, p) { #notFound -> none_iv, v -> OptIntVal(has: true, val: v) },
+    #faCallResult(callee) -> match int_map_get(cand_ret_lo, callee) {
+      #notFound -> none_iv,
+      v -> OptIntVal(has: true, val: v),
+    },
+    #faDivParam(dp) -> if dp.divisor >= 2 {
+      match int_map_get(lbs, dp.param) {
+        #notFound -> none_iv,
+        lb -> if lb >= 0 {
+          q = lb div dp.divisor else #divByZero -> 0;
+          OptIntVal(has: true, val: q)
+        } else { none_iv },
+      }
+    } else { none_iv },
+    #faAffine(ma) -> {
+      def_c = CoeffEntry(var: 0, coeff: 0);
+      st = loop i {
+        initial .sum = ma.constant;
+        initial .ok = true;
+        while i < ma.coeffs.len && ok;
+        e = ma.coeffs[i] else #outOfBounds -> def_c;
+        src = if e.coeff > 0 then lbs else ubs;
+        match int_map_get(src, e.var) {
+          #notFound -> {
+            ok' = false;
+          },
+          bv -> {
+            sum' = sum + e.coeff * bv;
+          },
+        };
+      };
+      if st.ok then OptIntVal(has: true, val: st.sum) else none_iv
+    },
+    _ -> none_iv,
+  }
+}
+
+/// Evaluates an inclusive upper bound for call argument expression [arg].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds.rs::eval_arg_ub`.
+///
+/// ## Params
+/// - [arg]: materialized expression model.
+/// - [lbs]: caller parameter lower bounds.
+/// - [ubs]: caller parameter upper bounds.
+///
+/// ## Returns
+/// [OptIntVal] with proved upper bound, or `has: false`.
+eval_arg_ub(arg: FlatArg, lbs: IntMap, ubs: IntMap) -> OptIntVal {
+  none_iv = OptIntVal(has: false, val: 0);
+  match arg {
+    #faParam(p) -> match int_map_get(ubs, p) { #notFound -> none_iv, v -> OptIntVal(has: true, val: v) },
+    #faDivParam(dp) -> if dp.divisor >= 2 {
+      match int_map_get(ubs, dp.param) {
+        #notFound -> none_iv,
+        ub -> if ub >= 0 {
+          q = ub div dp.divisor else #divByZero -> 0;
+          OptIntVal(has: true, val: q)
+        } else { none_iv },
+      }
+    } else { none_iv },
+    #faAffine(ma) -> {
+      def_c = CoeffEntry(var: 0, coeff: 0);
+      st = loop i {
+        initial .sum = ma.constant;
+        initial .ok = true;
+        while i < ma.coeffs.len && ok;
+        e = ma.coeffs[i] else #outOfBounds -> def_c;
+        src = if e.coeff > 0 then ubs else lbs;
+        match int_map_get(src, e.var) {
+          #notFound -> {
+            ok' = false;
+          },
+          bv -> {
+            sum' = sum + e.coeff * bv;
+          },
+        };
+      };
+      if st.ok then OptIntVal(has: true, val: st.sum) else none_iv
+    },
+    _ -> none_iv,
+  }
+}
+
+/// Materializes surviving inductive guards and tightened disequality bounds onto [site].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds.rs::materialize_site_guards`.
+///
+/// ## Params
+/// - [u]: caller member index.
+/// - [site]: intra-SCC call site.
+/// - [cand_lo]: surviving `(member, param) -> lo` bounds.
+/// - [cand_hi]: surviving `(member, param) -> hi` bounds.
+///
+/// ## Returns
+/// Updated [ZirCallSite] with `.guards` populated.
+materialize_site_guards(
+  u: int,
+  site: ZirCallSite,
+  cand_lo: [MemberParamBound],
+  cand_hi: [MemberParamBound],
+) -> ZirCallSite {
+  def_b = MemberParamBound(member: -1, param: -1, bound: 0);
+  def_vt = VarTarget(var: -1, target: 0);
+  pb = caller_param_bounds(u, site.explicit_guards, site.raw_neq_guards, cand_lo, cand_hi);
+  // Append surviving `-x[p] <= -lo` bounds for member `u`.
+  g1 = loop i {
+    initial .gs = site.explicit_guards;
+    while i < cand_lo.len;
+    e = cand_lo[i] else #outOfBounds -> def_b;
+    if e.member == u {
+      gs' = gs.push(LinearIneq(terms: [LinearTerm(var: e.param, coeff: -1)], bound: -e.bound));
+    };
+  }.gs;
+  // Append surviving `x[p] <= hi` bounds for member `u`.
+  g2 = loop i {
+    initial .gs = g1;
+    while i < cand_hi.len;
+    e = cand_hi[i] else #outOfBounds -> def_b;
+    if e.member == u {
+      gs' = gs.push(LinearIneq(terms: [LinearTerm(var: e.param, coeff: 1)], bound: e.bound));
+    };
+  }.gs;
+  // Append endpoint-tightened disequality guards (`x >= target + 1` or `x <= target - 1`).
+  g3 = loop i {
+    initial .gs = g2;
+    while i < site.raw_neq_guards.len;
+    vt = site.raw_neq_guards[i] else #outOfBounds -> def_vt;
+    lo_cand = mp_bound_get(cand_lo, u, vt.var);
+    lb = vt.target + 1;
+    add_lo = lo_cand.has
+      && lo_cand.val == vt.target
+      && match int_map_get(pb.lbs, vt.var) { #notFound -> false, cur -> cur >= lb };
+    gs1: [LinearIneq] = if add_lo {
+      gs.push(LinearIneq(terms: [LinearTerm(var: vt.var, coeff: -1)], bound: -lb))
+    } else { gs };
+    hi_cand = mp_bound_get(cand_hi, u, vt.var);
+    ub = vt.target - 1;
+    add_hi = hi_cand.has
+      && hi_cand.val == vt.target
+      && match int_map_get(pb.ubs, vt.var) { #notFound -> false, cur -> cur <= ub };
+    gs' = if add_hi { gs1.push(LinearIneq(terms: [LinearTerm(var: vt.var, coeff: 1)], bound: ub)) } else {
+      gs1
+    };
+  }.gs;
+  ZirCallSite(
+    callee: site.callee,
+    is_tail_call: site.is_tail_call,
+    explicit_guards: site.explicit_guards,
+    raw_neq_guards: site.raw_neq_guards,
+    guards: g3,
+    args: site.args,
+  )
+}

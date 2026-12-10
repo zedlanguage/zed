@@ -1,0 +1,282 @@
+//! Strictly iterative capture-avoiding substitution for [ProofExpr].
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/rewrite.rs (`subst_expr`) using an explicit worklist stack.
+//! Path-targeted rewriting (`rewrite_at_path`) lives in `verify.proof_kernel.rewrite_path`.
+
+import verify.proof_kernel.error.{ProofError};
+
+import verify.proof_kernel.expr.{
+  BinOp,
+  CallExpr,
+  ProofExpr,
+  UnOp,
+  expr_binary,
+  expr_bool,
+  expr_if,
+  expr_let,
+  expr_unary,
+};
+
+import verify.proof_kernel.hash.{collect_free_vars};
+
+import intern.interner.{SymId};
+
+/// Worklist task for strictly iterative capture-avoiding [subst_expr].
+///
+/// ## Variants
+/// - [#visit]: Inspect node and substitute free variables or queue children.
+/// - [#buildUnary]: Assemble `#unary` from top output expression.
+/// - [#buildBinary]: Assemble `#binary` from top two output expressions.
+/// - [#buildIf]: Assemble `#ifExpr` from top three output expressions.
+/// - [#buildTuple]: Assemble `#tuple` from top `n` output expressions.
+/// - [#buildCall]: Assemble `#call` from top `n` output expressions.
+/// - [#enterLetBody]: Shadow `name` and schedule `body` followed by `#finishLet`.
+/// - [#finishLet]: Unshadow `name` and assemble `#letExpr`.
+type SubstTask = #visit(ProofExpr)
+  | #buildUnary(UnOp)
+  | #buildBinary(BinOp)
+  | #buildIf
+  | #buildTuple(int)
+  | #buildCall(SymId, int)
+  | #enterLetBody(SymId, ProofExpr)
+  | #finishLet(SymId);
+
+/// Step result returned by [visit_subst].
+///
+/// ## Fields
+/// - [tasks]: Updated substitution worklist.
+/// - [out]: Updated rebuilt expression stack.
+struct SubstVisitOut { tasks: [SubstTask], out: [ProofExpr] }
+
+/// Computes the minimum captured variable raw id in [fvs] that is shadowed, or `-1`.
+///
+/// Selecting the smallest `SymId.raw` guarantees deterministic error reporting regardless of map iteration
+/// order, matching `rewrite.rs`.
+///
+/// ## Params
+/// - [fvs]: Free variables of a candidate replacement expression.
+/// - [shadowed]: Active binder refcount map.
+///
+/// ## Returns
+/// Smallest captured `SymId.raw`, or `-1` when capture-free.
+local find_min_captured(fvs: Map(int, bool), shadowed: Map(int, int)) -> int {
+  ks = fvs.keys;
+  loop i {
+    initial min_id = -1;
+    while i < ks.len;
+    raw = ks[i] else #outOfBounds -> -1;
+    if raw >= 0 && shadowed.contains(raw) {
+      if min_id < 0 || raw < min_id {
+        min_id' = raw;
+      };
+    };
+    min_id
+  }
+}
+
+/// Pushes child `#visit` tasks onto [tasks] in reverse order.
+///
+/// ## Params
+/// - [elems]: Child expressions to process left-to-right.
+/// - [tasks]: Active substitution worklist.
+///
+/// ## Returns
+/// Extended worklist.
+local push_rev_subst(elems: [ProofExpr], tasks: [SubstTask]) -> [SubstTask] = loop i {
+  initial acc = tasks;
+  while i < elems.len;
+  rev = elems.len - 1 - i;
+  e = elems[rev] else #outOfBounds -> expr_bool(false);
+  acc' = acc.push(#visit(e));
+  acc
+};
+
+/// Visits one node during [subst_expr], enforcing lexical shadowing and capture freedom.
+///
+/// ## Params
+/// - [node]: Expression node to visit.
+/// - [bindings]: Substitution map `SymId.raw -> ProofExpr`.
+/// - [rhs_free]: Precomputed free-variable sets for each bound replacement.
+/// - [shadowed]: Active `Let` binder depth counts.
+/// - [tasks]: Remaining substitution worklist.
+/// - [out]: Rebuilt expression stack.
+///
+/// ## Returns
+/// `#ok(SubstVisitOut)` or `#err(#captureDetected(var))`.
+local visit_subst(
+  node: ProofExpr,
+  bindings: Map(int, ProofExpr),
+  rhs_free: Map(int, Map(int, bool)),
+  shadowed: Map(int, int),
+  tasks: [SubstTask],
+  out: [ProofExpr],
+) -> #ok(SubstVisitOut) | #err(ProofError) = match node {
+  #val(v) -> #ok(SubstVisitOut(tasks:, out: out.push(#val(v)))),
+  #var(sym) -> if !shadowed.contains(sym.raw) && bindings.contains(sym.raw) {
+    repl = bindings.get(sym.raw) else #notFound -> #var(sym);
+    fvs = rhs_free.get(sym.raw) else #notFound -> Map();
+    cap = find_min_captured(fvs, shadowed);
+    if cap >= 0 { #err(#captureDetected(SymId(raw: cap))) } else {
+      #ok(SubstVisitOut(tasks:, out: out.push(repl)))
+    }
+  } else { #ok(SubstVisitOut(tasks:, out: out.push(#var(sym)))) },
+  #unary(u) -> #ok(SubstVisitOut(tasks: tasks.push(#buildUnary(u.op)).push(#visit(u.arg)), out:)),
+  #binary(b) -> {
+    t1 = tasks.push(#buildBinary(b.op)).push(#visit(b.rhs)).push(#visit(b.lhs));
+    #ok(SubstVisitOut(tasks: t1, out:))
+  },
+  #ifExpr(i) -> {
+    t1 = tasks.push(#buildIf).push(#visit(i.else_branch)).push(#visit(i.then_branch));
+    #ok(SubstVisitOut(tasks: t1.push(#visit(i.cond)), out:))
+  },
+  #tuple(elems) -> #ok(SubstVisitOut(tasks: push_rev_subst(elems, tasks.push(#buildTuple(elems.len))), out:)),
+  #call(c) -> #ok(
+    SubstVisitOut(tasks: push_rev_subst(c.args, tasks.push(#buildCall(c.func, c.args.len))), out:),
+  ),
+  #letExpr(l) -> {
+    // Visit `value` before shadowing `name`, then enter `body` under the shadow.
+    t1 = tasks.push(#enterLetBody(l.name, l.body)).push(#visit(l.value));
+    #ok(SubstVisitOut(tasks: t1, out:))
+  },
+};
+
+/// Pops one expression from [out], falling back to `false` on empty stack.
+///
+/// ## Params
+/// - [out]: Rebuilt expression stack.
+///
+/// ## Returns
+/// Pair of remaining stack and popped expression.
+local pop_subst_expr(out: [ProofExpr]) -> ([ProofExpr], ProofExpr) = match out.pop() {
+  #empty -> ([], expr_bool(false)),
+  (rest, top) -> (rest, top),
+};
+
+/// Applies one non-visit assembly task during [subst_expr].
+///
+/// ## Params
+/// - [task]: Assembly task (`#buildUnary`..`#buildCall`).
+/// - [out]: Rebuilt expression stack.
+///
+/// ## Returns
+/// Updated output expression stack.
+local apply_build_subst(task: SubstTask, out: [ProofExpr]) -> [ProofExpr] = match task {
+  #buildUnary(op) -> {
+    (o1, arg) = pop_subst_expr(out);
+    o1.push(expr_unary(op, arg))
+  },
+  #buildBinary(op) -> {
+    (o1, rhs) = pop_subst_expr(out);
+    (o2, lhs) = pop_subst_expr(o1);
+    o2.push(expr_binary(op, lhs, rhs))
+  },
+  #buildIf -> {
+    (o1, else_b) = pop_subst_expr(out);
+    (o2, then_b) = pop_subst_expr(o1);
+    (o3, cond) = pop_subst_expr(o2);
+    o3.push(expr_if(cond, then_b, else_b))
+  },
+  #buildTuple(len) -> {
+    start = max(0, out.len - len);
+    elems = out.slice(start, out.len);
+    out.slice(0, start).push(#tuple(elems))
+  },
+  #buildCall(func, len) -> {
+    start = max(0, out.len - len);
+    args = out.slice(start, out.len);
+    out.slice(0, start).push(#call(CallExpr(func:, args:)))
+  },
+  _ -> out,
+};
+
+/// Precomputes free-variable sets for every replacement expression in [bindings].
+///
+/// ## Params
+/// - [bindings]: Substitution map `SymId.raw -> ProofExpr`.
+///
+/// ## Returns
+/// Map from `SymId.raw` to its replacement's free-variable set.
+local precompute_rhs_free(bindings: Map(int, ProofExpr)) -> Map(int, Map(int, bool)) {
+  ks = bindings.keys;
+  loop i {
+    initial acc: Map(int, Map(int, bool)) = Map();
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> 0;
+    rhs = bindings.get(k) else #notFound -> expr_bool(false);
+    fvs = collect_free_vars(rhs, Map());
+    acc' = acc.set(k, fvs);
+    acc
+  }
+}
+
+/// Capture-avoiding strictly iterative substitution of [bindings] into [expr].
+///
+/// Mirrors `proof_kernel::rewrite::subst_expr`: respects `#letExpr` shadowing and fails closed with
+/// `#captureDetected` when an active replacement would be captured by a binder.
+///
+/// ## Params
+/// - [expr]: Source expression.
+/// - [bindings]: Substitution map keyed by `SymId.raw`.
+///
+/// ## Returns
+/// `#ok(ProofExpr)` or `#err(#captureDetected(var))`.
+subst_expr(expr: ProofExpr, bindings: Map(int, ProofExpr)) -> #ok(ProofExpr)
+  | #err(ProofError) = if bindings.len == 0 { #ok(expr) } else {
+  rhs_free = precompute_rhs_free(bindings);
+  res = loop {
+    initial shadowed: Map(int, int) = Map();
+    initial tasks: [SubstTask] = [#visit(expr)];
+    initial out: [ProofExpr] = [];
+    initial ok = true;
+    initial err: ProofError = #invalidRewritePath;
+    while tasks.len > 0 && ok;
+    match tasks.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, task) -> match task {
+        #visit(node) -> match visit_subst(node, bindings, rhs_free, shadowed, rest, out) {
+          #err(e) -> {
+            ok' = false;
+            err' = e;
+            tasks' = rest;
+          },
+          #ok(st) -> {
+            tasks' = st.tasks;
+            out' = st.out;
+          },
+        },
+        #enterLetBody(name, body) -> {
+          prev = shadowed.get(name.raw) else #notFound -> 0;
+          shadowed' = shadowed.set(name.raw, prev + 1);
+          tasks' = rest.push(#finishLet(name)).push(#visit(body));
+        },
+        #finishLet(name) -> {
+          prev = shadowed.get(name.raw) else #notFound -> 0;
+          if prev <= 1 {
+            shadowed' = shadowed.remove(name.raw);
+          } else {
+            shadowed' = shadowed.set(name.raw, prev - 1);
+          };
+          (o1, body) = pop_subst_expr(out);
+          (o2, val) = pop_subst_expr(o1);
+          tasks' = rest;
+          out' = o2.push(expr_let(name, val, body));
+        },
+        other -> {
+          tasks' = rest;
+          out' = apply_build_subst(other, out);
+        },
+      },
+    };
+    {
+      .ok = ok;
+      .err = err;
+      .out = out;
+    }
+  };
+  if !res.ok { #err(res.err) } else {
+    (_r, top) = pop_subst_expr(res.out);
+    #ok(top)
+  }
+};

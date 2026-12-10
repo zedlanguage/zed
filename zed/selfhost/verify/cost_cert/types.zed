@@ -1,0 +1,210 @@
+//! Core types, bounds summaries, memory contracts, verification reports, and error diagnostics.
+//!
+//! Mirrors: crates/zed-verify/src/cost_cert.rs (data types and `CostBoundsSummary::to_zir_cost_hint`),
+//! separated from the top-level `verify.cost_cert` facade so `dominance`, `codec`, and `verify` can import
+//! these definitions with a strictly acyclic module graph.
+
+import verify.cost_cert.expr.{
+  CostExpr,
+  OptU64,
+  cost_expr_constant_floor_u64,
+  cost_expr_eval_const_u64,
+  cost_expr_is_super_constant,
+  cost_expr_zero,
+  u64_max_val,
+};
+
+import verify.grade.{Grade};
+
+import hash.digest.{Digest, digest_zero};
+
+import verify.codec_int.{int_max, int_min};
+
+import zir.facts.{CostHint};
+
+/// Maximum UTF-8 byte length of a super-linearithmic `reason: "..."` explanation.
+///
+/// ## Returns
+/// Constant `512`.
+max_reason_bytes() -> int = 512;
+
+/// Canonical derived work, depth, and memory bounds published by `zed-check` and independently audited by
+/// `zed-verify`.
+///
+/// ## Fields
+/// - [work_lb]: proved lower bound on abstract CPU work ($W_{lb} \le W_{ub}$).
+/// - [work_ub]: proved upper bound on abstract CPU work ($W_{ub}$).
+/// - [depth_ub]: proved upper bound on critical-path depth/span ($D_{ub} \le W_{ub}$).
+/// - [alloc_bytes_ub]: proved upper bound on heap allocation in bytes (`0` implies `@noalloc`).
+/// - [stack_bytes_ub]: proved upper bound on stack frame bytes (`u64::MAX` if unbounded).
+/// - [fused]: `true` when zero intermediate collections are materialized across pipeline stages.
+/// - [preallocated_bytes]: optional static preallocated buffer size in bytes.
+struct CostBoundsSummary {
+  work_lb: CostExpr,
+  work_ub: CostExpr,
+  depth_ub: CostExpr,
+  alloc_bytes_ub: CostExpr,
+  stack_bytes_ub: int,
+  fused: bool,
+  preallocated_bytes: OptU64,
+}
+
+/// Projects [summary] into a ZIR `#workSpan` [CostHint] for `EdgeFact.cost` publication into downstream
+/// fork-quantum planning.
+///
+/// Mirrors `CostBoundsSummary::to_zir_cost_hint` 1-to-1.
+///
+/// ## Params
+/// - [summary]: derived cost bounds summary.
+///
+/// ## Returns
+/// Projected `#workSpan` [CostHint].
+cost_bounds_summary_to_zir_cost_hint(summary: CostBoundsSummary) -> CostHint {
+  super_constant = cost_expr_is_super_constant(summary.work_ub);
+  work_lb = cost_expr_constant_floor_u64(summary.work_lb);
+  lim = u64_max_val();
+  raw_wub = match cost_expr_eval_const_u64(summary.work_ub) { #some(v) -> v, #none -> lim };
+  work_ub = int_max(raw_wub, work_lb);
+  raw_dub = match cost_expr_eval_const_u64(summary.depth_ub) { #some(v) -> v, #none -> lim };
+  depth_ub = int_min(raw_dub, work_ub);
+  alloc_bytes_ub = match cost_expr_eval_const_u64(summary.alloc_bytes_ub) { #some(v) -> v, #none -> lim };
+  #workSpan(work_lb, work_ub, depth_ub, alloc_bytes_ub, super_constant)
+}
+
+/// Asymptotic or exact upper-bound claim kind (`design/04-06 §6.1`).
+///
+/// ## Variants
+/// - [#bigO]: Big-O asymptotic upper bound $O(e)$.
+/// - [#littleO]: Little-o strict asymptotic upper bound $o(e)$.
+/// - [#atMost]: exact monomial-by-monomial upper bound `atMost(e)` ($e - \text{derived} \ge 0$).
+type CostClaimKind = #bigO | #littleO | #atMost;
+
+/// Checked work or depth claim attached to a [CostCert].
+///
+/// ## Fields
+/// - [kind]: dominance relation (`#bigO`, `#littleO`, or `#atMost`).
+/// - [bound]: claimed upper-bound [CostExpr] (must be finite and canonical).
+struct CostClaim { kind: CostClaimKind, bound: CostExpr }
+
+/// Optional [CostClaim] field carried on [CostCert].
+type OptCostClaim = #some(CostClaim) | #none;
+
+/// Optional UTF-8 super-linearithmic justification string carried on [CostCert].
+type OptReason = #some(Utf8String) | #none;
+
+/// Resource and memory contract verified alongside work/depth bounds.
+///
+/// ## Fields
+/// - [noalloc]: requires `alloc_bytes_ub == 0` (`@noalloc`).
+/// - [preallocated_bytes]: requires static preallocated buffer bound `<= limit` (`@preallocated`).
+/// - [fused]: requires zero materialized intermediates (`@fused`).
+/// - [stack_bytes_limit]: requires `stack_bytes_ub <= limit` (`@stack(bytes: ...)`).
+struct MemoryContract { noalloc: bool, preallocated_bytes: OptU64, fused: bool, stack_bytes_limit: OptU64 }
+
+/// Constructs an empty default [MemoryContract] with all constraints disabled.
+///
+/// ## Returns
+/// Default [MemoryContract].
+memory_contract_default() -> MemoryContract = MemoryContract(
+  noalloc: false,
+  preallocated_bytes: #none,
+  fused: false,
+  stack_bytes_limit: #none,
+);
+
+/// Content-addressed symbolic cost, depth, and memory certificate (`KIND_COST_CERT = 10`).
+///
+/// ## Fields
+/// - [subject_digest]: canonical BLAKE3 digest binding this certificate to its function/unit.
+/// - [summary]: derived symbolic work/depth/allocation/stack/fusion summary.
+/// - [work_claim]: optional declared work claim (`@cost(O/o/atMost(...))`).
+/// - [depth_claim]: optional declared critical-path depth claim (`@cost(depth: ...)`).
+/// - [memory_contract]: declared memory/resource contract.
+/// - [unit_cost_required]: `true` when the enclosing unit declared `@cost(#required);`.
+/// - [super_linearithmic_reason]: explicit justification when cost exceeds $O(n \log n)$.
+struct CostCert {
+  subject_digest: Digest,
+  summary: CostBoundsSummary,
+  work_claim: OptCostClaim,
+  depth_claim: OptCostClaim,
+  memory_contract: MemoryContract,
+  unit_cost_required: bool,
+  super_linearithmic_reason: OptReason,
+}
+
+/// Returns a zeroed [CostCert] for bounds-guarded default bindings.
+///
+/// ## Returns
+/// Default empty [CostCert].
+cost_cert_default() -> CostCert {
+  z = cost_expr_zero();
+  CostCert(
+    subject_digest: digest_zero(),
+    summary: CostBoundsSummary(
+      work_lb: z,
+      work_ub: z,
+      depth_ub: z,
+      alloc_bytes_ub: z,
+      stack_bytes_ub: 0,
+      fused: false,
+      preallocated_bytes: #none,
+    ),
+    work_claim: #none,
+    depth_claim: #none,
+    memory_contract: memory_contract_default(),
+    unit_cost_required: false,
+    super_linearithmic_reason: #none,
+  )
+}
+
+/// Verification report emitted by `verify_cost_cert`.
+///
+/// ## Fields
+/// - [grade]: verification grade (`#proved`).
+/// - [cert_digest]: canonical domain-separated BLAKE3 digest of the verified [CostCert].
+/// - [zir_cost_hint]: projected ZIR `EdgeFact.cost` hint for fork-quantum planning.
+/// - [exceeds_n_log_n]: `true` when verified work exceeds $O(n \log n)$ under collapsed size $n$.
+struct CostVerifyReport { grade: Grade, cert_digest: Digest, zir_cost_hint: CostHint, exceeds_n_log_n: bool }
+
+/// Payload for `#nonCanonicalExpr` inside [CostCertError].
+///
+/// ## Fields
+/// - [field]: certificate field holding the invalid expression or reason.
+/// - [detail]: exact canonicality failure description.
+struct NonCanonicalExprErr { field: Utf8String, detail: Utf8String }
+
+/// Payload for `#claimNotSatisfied` inside [CostCertError].
+///
+/// ## Fields
+/// - [axis]: either `"work"` or `"depth"`.
+/// - [kind]: claimed dominance relation.
+struct ClaimNotSatisfiedErr { axis: Utf8String, kind: CostClaimKind }
+
+/// Payload for `#memoryContractViolated` inside [CostCertError].
+///
+/// ## Fields
+/// - [contract]: contract name (`"noalloc"`, `"preallocated"`, `"fused"`, or `"stack"`).
+/// - [detail]: concrete violation description.
+struct MemoryContractErr { contract: Utf8String, detail: Utf8String }
+
+/// Deterministic fail-closed refusal reasons returned by `verify_cost_cert`.
+///
+/// Mirrors `crates/zed-verify/src/cost_cert.rs::CostCertError` with every variant preserved.
+///
+/// ## Variants
+/// - [#subjectDigestMismatch]: certificate subject digest did not match expected subject.
+/// - [#nonCanonicalExpr(NonCanonicalExprErr)]: a `CostExpr` or reason violated canonicality or caps.
+/// - [#inconsistentSummary(Utf8String)]: summary violated $W_{lb} \le W_{ub}$ or $D_{ub} \le W_{ub}$.
+/// - [#unboundedClaim(Utf8String)]: claimed bound on `"work"` or `"depth"` was `#unbounded`.
+/// - [#unitCostRequiredViolation(Utf8String)]: unit `@cost(#required);` obligation violated.
+/// - [#missingSuperLinearithmicReason]: cost exceeded $O(n \log n)$ under `@cost(#required);` without reason.
+/// - [#claimNotSatisfied(ClaimNotSatisfiedErr)]: declared claim failed to dominate derived bound.
+/// - [#memoryContractViolated(MemoryContractErr)]: declared memory/resource contract failed.
+type CostCertError = #subjectDigestMismatch
+  | #nonCanonicalExpr(NonCanonicalExprErr)
+  | #inconsistentSummary(Utf8String)
+  | #unboundedClaim(Utf8String)
+  | #unitCostRequiredViolation(Utf8String)
+  | #missingSuperLinearithmicReason
+  | #claimNotSatisfied(ClaimNotSatisfiedErr)
+  | #memoryContractViolated(MemoryContractErr);

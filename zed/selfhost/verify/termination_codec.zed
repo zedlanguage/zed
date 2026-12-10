@@ -1,0 +1,409 @@
+//! Canonical binary encoder and framed `Domain::Zir` BLAKE3 digest for [TerminationCert].
+//!
+//! Mirrors `crates/zed-verify/src/termination_codec.rs` 1-to-1 together with `TerminationCert::new` and
+//! `TerminationCert::verify_digest` from `crates/zed-verify/src/termination.rs`. Uses an explicit worklist
+//! stack for `#recursiveWithLoops` so encoding uses `O(1)` native call stack depth.
+//!
+//! Mirrors: crates/zed-verify/src/termination_codec.rs
+
+import verify.codec.{
+  Writer,
+  writer_count,
+  writer_digest,
+  writer_header,
+  writer_int,
+  writer_into_bytes,
+  writer_new,
+  writer_tag,
+  writer_u32v,
+  writer_uvarint,
+};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import verify.termination.{
+  OptIntVal,
+  CombinatorSiteWitness,
+  ExplicitMeasureProof,
+  ExternalCalleeObligation,
+  LexLevelSpec,
+  LoopWitnessKind,
+  MeasureCallWitness,
+  SlotNumericWitness,
+  TermCallEdge,
+  TermEdgeOrigin,
+  TermSizeEdge,
+  TerminationCert,
+  TerminationMemberSpec,
+  TerminationProofWitness,
+  TerminationSccCert,
+  affine_measure_default,
+  linear_obligation_default,
+  numeric_edge_witness_default,
+  term_call_edge_default,
+  termination_member_default,
+};
+
+import verify.termination_codec_low.{
+  write_affine_measure,
+  write_bool,
+  write_lex_level,
+  write_linear_obligation,
+  write_loop_witnesses,
+  write_numeric_witness,
+  write_opt_uvarint,
+  write_term_str,
+};
+
+/// Kind tag (`3`) of an encoded [TerminationCert] inside `b"ZEDVCERT"`.
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::KIND_TERMINATION_CERT`.
+///
+/// ## Returns
+/// Wire kind tag integer `3`.
+kind_termination_cert() -> int = 3;
+
+/// Framed `Domain::Zir` BLAKE3 domain-separation tag for [TerminationCert].
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::TERM_CERT_HASH_TAG`.
+///
+/// ## Returns
+/// Exact domain separator string `"zed.verify.termination.cert.v1"`.
+term_cert_hash_tag() -> Utf8String = "zed.verify.termination.cert.v1";
+
+/// Computes the canonical framed `Domain::Zir` BLAKE3-256 digest of `cert.scc`.
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::compute_termination_cert_digest`.
+///
+/// ## Params
+/// - [cert]: termination certificate whose `scc` body is hashed.
+///
+/// ## Returns
+/// 32-byte canonical [Digest].
+compute_termination_cert_digest(cert: TerminationCert) -> Digest {
+  // Serialize only `cert.scc` into canonical bytes, then hash under Domain::Zir.
+  w = write_scc(writer_new(), cert.scc);
+  payload = writer_into_bytes(w);
+  hasher_new(#zir).write_str(term_cert_hash_tag()).write_bytes(payload).finish
+}
+
+/// Wraps [scc] in a [TerminationCert] populated with its canonical `Domain::Zir` digest.
+///
+/// Mirrors `crates/zed-verify/src/termination.rs::TerminationCert::new`.
+///
+/// ## Params
+/// - [scc]: self-contained SCC termination and memory certificate payload.
+///
+/// ## Returns
+/// Digest-sealed [TerminationCert].
+termination_cert_new(scc: TerminationSccCert) -> TerminationCert {
+  raw = TerminationCert(scc:, digest: digest_zero());
+  digest = compute_termination_cert_digest(raw);
+  TerminationCert(scc: raw.scc, digest:)
+}
+
+/// Returns `true` iff `cert.digest` equals the recomputed canonical hash of `cert.scc`.
+///
+/// Mirrors `crates/zed-verify/src/termination.rs::TerminationCert::verify_digest`.
+///
+/// ## Params
+/// - [cert]: termination certificate to authenticate.
+///
+/// ## Returns
+/// `true` when the embedded digest matches [compute_termination_cert_digest].
+termination_cert_verify_digest(cert: TerminationCert) -> bool = digest_eq(
+  cert.digest,
+  compute_termination_cert_digest(cert),
+);
+
+/// Encodes [cert] into its unique canonical binary representation with the 11-byte `ZEDVCERT` header
+/// (`version = 1`, `kind = 3`).
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::encode_termination_cert`.
+///
+/// ## Params
+/// - [cert]: termination certificate to encode.
+///
+/// ## Returns
+/// Canonical byte array (`0..=255`).
+encode_termination_cert(cert: TerminationCert) -> [int] {
+  w0 = writer_header(kind_termination_cert());
+  w1 = write_termination_cert_body(w0, cert);
+  writer_into_bytes(w1)
+}
+
+/// Appends the canonical body of [cert] (`scc` followed by raw 32-byte `digest`) onto [w].
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::write_termination_cert_body`.
+///
+/// ## Params
+/// - [w]: active binary writer positioned after the certificate header.
+/// - [cert]: termination certificate whose body is written.
+///
+/// ## Returns
+/// Updated [Writer].
+write_termination_cert_body(w: Writer, cert: TerminationCert) -> Writer {
+  w1 = write_scc(w, cert.scc);
+  writer_digest(w1, cert.digest)
+}
+
+/// Writes one [TerminationSccCert] payload onto [w].
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::write_scc`.
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [scc]: SCC certificate payload.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_scc(w: Writer, scc: TerminationSccCert) -> Writer {
+  // Phase 1: SCC identifier and member specs.
+  w0 = writer_u32v(w, scc.scc_id);
+  w1 = writer_count(w0, scc.members.len);
+  w2 = loop i {
+    initial .cur = w1;
+    while i < scc.members.len;
+    m = scc.members[i] else #outOfBounds -> termination_member_default();
+    cur' = write_member(cur, m);
+  }.cur;
+  // Phase 2: intra-SCC recursive call edges.
+  w3 = writer_count(w2, scc.call_edges.len);
+  w4 = loop i {
+    initial .cur = w3;
+    while i < scc.call_edges.len;
+    e = scc.call_edges[i] else #outOfBounds -> term_call_edge_default();
+    cur' = write_call_edge(cur, e);
+  }.cur;
+  // Phase 3: termination proof witness and `@preallocated` memory claims.
+  w5 = write_proof(w4, scc.proof_witness);
+  w6 = write_bool(w5, scc.claim_preallocated);
+  write_opt_uvarint(w6, scc.claimed_static_bytes)
+}
+
+/// Writes one [TerminationMemberSpec] onto [w].
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::write_member`.
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [m]: SCC member metadata.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_member(w: Writer, m: TerminationMemberSpec) -> Writer {
+  w1 = write_term_str(w, m.name);
+  w2 = writer_u32v(w1, m.param_count);
+  w3 = writer_uvarint(w2, m.own_frame_bytes);
+  w4 = write_bool(w3, m.has_heap_alloc);
+  w5 = write_bool(w4, m.has_combinator_alloc);
+  w6 = write_bool(w5, m.has_negative_mu_call);
+  w7 = write_bool(w6, m.has_indirect_call);
+  // Write all external callee obligations for this member in order.
+  w8 = writer_count(w7, m.external_callees.len);
+  def_ext = ExternalCalleeObligation(
+    name: "",
+    is_proved_total: false,
+    static_bytes: OptIntVal(has: false, val: 0),
+  );
+  loop i {
+    initial .cur = w8;
+    while i < m.external_callees.len;
+    ext = m.external_callees[i] else #outOfBounds -> def_ext;
+    c1 = write_term_str(cur, ext.name);
+    c2 = write_bool(c1, ext.is_proved_total);
+    cur' = write_opt_uvarint(c2, ext.static_bytes);
+  }.cur
+}
+
+/// Writes one [TermSizeEdge] onto [w].
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [se]: directed parameter size-change edge.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_size_edge(w: Writer, se: TermSizeEdge) -> Writer {
+  w1 = writer_u32v(w, se.src_param);
+  w2 = writer_u32v(w1, se.dst_param);
+  // Encode relation (`0 = Strict`, `1 = Weak`) and evidence origin (`0`, `1`, or `2 + int`).
+  rel_tag = match se.rel { #strict -> 0, #weak -> 1 };
+  w3 = writer_tag(w2, rel_tag);
+  match se.origin {
+    #structuralSubterm -> writer_tag(w3, 0),
+    #numericDiff -> writer_tag(w3, 1),
+    #numericDiv(d) -> writer_int(writer_tag(w3, 2), d),
+  }
+}
+
+/// Writes one [TermCallEdge] onto [w].
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::write_call_edge`.
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [e]: intra-SCC recursive call edge.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_call_edge(w: Writer, e: TermCallEdge) -> Writer {
+  w1 = writer_u32v(w, e.caller);
+  w2 = writer_u32v(w1, e.callee);
+  // Emit size-change edges.
+  w3 = writer_count(w2, e.edges.len);
+  def_se = TermSizeEdge(src_param: 0, dst_param: 0, rel: #strict, origin: #structuralSubterm);
+  w4 = loop i {
+    initial .cur = w3;
+    while i < e.edges.len;
+    se = e.edges[i] else #outOfBounds -> def_se;
+    cur' = write_size_edge(cur, se);
+  }.cur;
+  // Emit tail-call flag and per-slot numeric Farkas witnesses.
+  w5 = write_bool(w4, e.is_tail_call);
+  w6 = writer_count(w5, e.numeric_witnesses.len);
+  def_sw = SlotNumericWitness(src_param: 0, dst_param: 0, witness: numeric_edge_witness_default());
+  loop i {
+    initial .cur = w6;
+    while i < e.numeric_witnesses.len;
+    sw = e.numeric_witnesses[i] else #outOfBounds -> def_sw;
+    c1 = writer_u32v(cur, sw.src_param);
+    c2 = writer_u32v(c1, sw.dst_param);
+    cur' = write_numeric_witness(c2, sw.witness);
+  }.cur
+}
+
+/// Writes an [ExplicitMeasureProof] payload (tag `6` plus measures and call witnesses).
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [em]: explicit affine measure proof payload.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_explicit_measure_proof(w: Writer, em: ExplicitMeasureProof) -> Writer {
+  w0 = writer_count(writer_tag(w, 6), em.member_measures.len);
+  w1 = loop i {
+    initial .cur = w0;
+    while i < em.member_measures.len;
+    m = em.member_measures[i] else #outOfBounds -> affine_measure_default();
+    cur' = write_affine_measure(cur, m);
+  }.cur;
+  w2 = writer_count(w1, em.call_witnesses.len);
+  def_ob = linear_obligation_default();
+  def_cw = MeasureCallWitness(call_edge_idx: 0, floor: def_ob, decrease: def_ob);
+  loop i {
+    initial .cur = w2;
+    while i < em.call_witnesses.len;
+    cw = em.call_witnesses[i] else #outOfBounds -> def_cw;
+    c1 = writer_u32v(cur, cw.call_edge_idx);
+    c2 = write_linear_obligation(c1, cw.floor);
+    cur' = write_linear_obligation(c2, cw.decrease);
+  }.cur
+}
+
+/// Writes any non-wrapper [TerminationProofWitness] variant (`0..=7`) onto [w].
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [p]: non-`#recursiveWithLoops` proof witness.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_proof_leaf(w: Writer, p: TerminationProofWitness) -> Writer = match p {
+  #acyclic -> writer_tag(w, 0),
+  #structuralDescent(mp) -> writer_u32v(writer_tag(w, 1), mp),
+  #numericDescent(nd) -> writer_int(writer_u32v(writer_tag(w, 2), nd.member_param), nd.lower_bound),
+  #finiteCombinator(sites) -> {
+    w0 = writer_count(writer_tag(w, 3), sites.len);
+    def_site = CombinatorSiteWitness(is_finite_receiver: false, body_is_total: false);
+    loop i {
+      initial .cur = w0;
+      while i < sites.len;
+      s = sites[i] else #outOfBounds -> def_site;
+      cur' = write_bool(write_bool(cur, s.is_finite_receiver), s.body_is_total);
+    }.cur
+  },
+  #boundedLoop(loops) -> write_loop_witnesses(writer_tag(w, 4), loops),
+  #lexicographicRank(levels) -> {
+    w0 = writer_count(writer_tag(w, 5), levels.len);
+    def_lvl: LexLevelSpec = #paramTuple([]);
+    loop i {
+      initial .cur = w0;
+      while i < levels.len;
+      lvl: LexLevelSpec = levels[i] else #outOfBounds -> def_lvl;
+      cur' = write_lex_level(cur, lvl);
+    }.cur
+  },
+  #explicitMeasure(em) -> write_explicit_measure_proof(w, em),
+  #fuelBounded(fb) -> write_term_str(writer_uvarint(writer_tag(w, 7), fb.fuel), fb.exhaust_atom),
+  #recursiveWithLoops(_) -> w,
+};
+
+/// Worklist item enabling iterative `O(1)`-stack serialization of nested `#recursiveWithLoops` proofs.
+///
+/// ## Variants
+/// - [#wProof(TerminationProofWitness)]: proof node to serialize next.
+/// - [#wLoops([LoopWitnessKind])]: trailing embedded loop witnesses to emit after recursion.
+local type ProofWork = #wProof(TerminationProofWitness) | #wLoops([LoopWitnessKind]);
+
+/// Pops the last element from a [ProofWork] stack array.
+///
+/// ## Params
+/// - [xs]: worklist stack.
+///
+/// ## Returns
+/// Prefix array without its final element.
+local pop_proof_work(xs: [ProofWork]) -> [ProofWork] {
+  n = xs.len;
+  if n <= 1 { [] } else {
+    def_w: ProofWork = #wLoops([]);
+    loop i {
+      initial .out: [ProofWork] = [];
+      while i < n - 1;
+      item: ProofWork = xs[i] else #outOfBounds -> def_w;
+      out' = out.push(item);
+    }.out
+  }
+}
+
+/// Writes a [TerminationProofWitness] onto [w] iteratively with `O(1)` call stack.
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::write_proof`.
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [p]: termination proof witness.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_proof(w: Writer, p: TerminationProofWitness) -> Writer {
+  def_w: ProofWork = #wLoops([]);
+  // LIFO worklist preserves exact wire order: tag(8), then recursion, then embedded_loops.
+  loop {
+    initial .cur = w;
+    initial stk: [ProofWork] = [#wProof(p)];
+    while stk.len > 0;
+    top: ProofWork = stk[stk.len - 1] else #outOfBounds -> def_w;
+    rest = pop_proof_work(stk);
+    match top {
+      #wLoops(loops) -> {
+        cur' = write_loop_witnesses(cur, loops);
+        stk' = rest;
+      },
+      #wProof(node) -> match node {
+        #recursiveWithLoops(rl) -> {
+          // Emit tag `8`, then schedule `embedded_loops` after `rl.recursion`.
+          cur' = writer_tag(cur, 8);
+          stk' = rest.push(#wLoops(rl.embedded_loops)).push(#wProof(rl.recursion));
+        },
+        leaf -> {
+          cur' = write_proof_leaf(cur, leaf);
+          stk' = rest;
+        },
+      },
+    };
+  }.cur
+}

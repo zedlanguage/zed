@@ -1,0 +1,345 @@
+//! FlatMap and `HighReindex` (with the Entry-10 `is_affine` guard) stage emitters backing
+//! `verify.fuse_check.emit_stages`.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/emit_stages_ext.rs 1-to-1. The shared cursor and frame types
+//! live in `verify.fuse_check.emit_stages_base`.
+
+import span.types.{Span};
+
+import verify.fuse_check.analyze_types.{CountedLoop, FlatMapShape};
+
+import verify.fuse_check.emit_core.{drop_first};
+
+import verify.fuse_check.emit_stages_base.{FlatMapFrame, StageCursor, StageOut, open_filter_branches};
+
+import verify.fuse_check.index.{VerifyIndex};
+
+import verify.fuse_check.index_edits.{
+  EditBatch,
+  edit_batch_create_region,
+  edit_batch_emit_const,
+  edit_batch_emit_prim,
+};
+
+import verify.fuse_check.inliner.{
+  EvalLambdaOut,
+  ValBind,
+  eval_lambda_in_region,
+  inline_region_filtered_with_map,
+  lookup_mapped,
+};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Header values of an inner flatMap Theta mirroring the Rust `FlatMapHeader` tuple.
+///
+/// ## Fields
+/// - [module]: Updated [ZirModule].
+/// - [batch]: Updated [EditBatch].
+/// - [inner_zero]: Constant `0` `ValueId`.
+/// - [inner_len]: Sub-sequence length `ValueId`.
+/// - [has_sub]: Guard `ValueId` (`0 < len`).
+/// - [skip_br]: Pass-through Gamma branch.
+/// - [loop_br]: Gamma branch receiving the inner Theta.
+/// - [it_body]: Inner `ThetaBody` region.
+/// - [it_params]: Inner body parameters (index first, then accumulators).
+struct FlatMapHeader {
+  module: ZirModule,
+  batch: EditBatch,
+  inner_zero: int,
+  inner_len: int,
+  has_sub: int,
+  skip_br: int,
+  loop_br: int,
+  it_body: int,
+  it_params: [int],
+}
+
+/// Returns the edge fact of [v], or `#none` when [v] is out of range (Rust `module.edge_fact(v)`).
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [v]: `ValueId`.
+///
+/// ## Returns
+/// `#some(EdgeFact)` or `#none`.
+local fact_of(m: ZirModule, v: int) -> #some(EdgeFact) | #none = if v < 0 || v >= m.edge_facts.len {
+  #none
+} else { #some(m.edge_facts[v] else #outOfBounds -> edge_fact_unknown()) };
+
+/// Inlines a flatMap appender body up to its inner loop, then opens the inner guarded Theta.
+///
+/// Mirrors `emit_stages_ext::emit_flat_map_stage`: the inner loop's outer, condition, and length nodes are
+/// skipped because the inner Theta is re-emitted by [emit_flat_map_inner_theta].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Active [EditBatch].
+/// - [idx]: Read-only [VerifyIndex].
+/// - [cl]: Analyzed flatMap [CountedLoop].
+/// - [shape]: Its [FlatMapShape].
+/// - [acc_facts]: Accumulator [EdgeFact]s.
+/// - [cur]: Current [StageCursor].
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [StageOut] whose cursor points inside the new inner Theta body.
+emit_flat_map_stage(
+  m: ZirModule,
+  batch: EditBatch,
+  idx: VerifyIndex,
+  cl: CountedLoop,
+  shape: FlatMapShape,
+  acc_facts: [EdgeFact],
+  cur: StageCursor,
+  span: Span,
+) -> StageOut {
+  skip0 = cl.skip_nodes.push(shape.inner_outer).push(shape.inner_cond_node);
+  // The length node exists only for array sub-sequences.
+  skip = match shape.inner_len_node { #some(ln) -> skip0.push(ln), #none -> skip0 };
+  empty_map: Map(int, int) = Map();
+  binds = [ValBind(old_val: cl.elem_val, new_val: cur.elem)];
+  args = [cur.idx, get_int(cl.acc_params, 0, -1)];
+  r = inline_region_filtered_with_map(batch, m, idx, cl.theta_body, cur.region, args, binds, skip, empty_map);
+  mapped_sub = lookup_mapped(r.val_map, r.batch, shape.sub_seq);
+  emit_flat_map_inner_theta(r.module, r.batch, idx, shape, mapped_sub, r.val_map, acc_facts, cur, span)
+}
+
+/// Opens the inner flatMap Theta, reads one sub-element, inlines the inner body, and pushes the frame.
+///
+/// Mirrors `emit_stages_ext::emit_flat_map_inner_theta`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Active [EditBatch].
+/// - [idx]: Read-only [VerifyIndex].
+/// - [shape]: [FlatMapShape] of the stage.
+/// - [mapped_sub]: Sub-sequence `ValueId` in the fused region.
+/// - [val_map]: Value map from the outer inline.
+/// - [acc_facts]: Accumulator [EdgeFact]s.
+/// - [cur]: Current [StageCursor].
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [StageOut] whose cursor reads index, key, and element inside the inner Theta body.
+local emit_flat_map_inner_theta(
+  m: ZirModule,
+  batch: EditBatch,
+  idx: VerifyIndex,
+  shape: FlatMapShape,
+  mapped_sub: int,
+  val_map: Map(int, int),
+  acc_facts: [EdgeFact],
+  cur: StageCursor,
+  span: Span,
+) -> StageOut {
+  hd = open_flat_map_header(m, batch, cur.region, mapped_sub, shape.sub_is_range, cur.accs, acc_facts, span);
+  j_param = get_int(hd.it_params, 0, -1);
+  // The element fact is the sub-sequence's element type when known.
+  sub_elem_fact = match fact_of(hd.module, mapped_sub) {
+    #some(f) -> match f.ty {
+      #array(inner) -> edge_fact_typed(inner),
+      #range(inner) -> edge_fact_typed(inner),
+      _ -> edge_fact_unknown(),
+    },
+    #none -> edge_fact_unknown(),
+  };
+  // Ranges are read with `RangeGet`, arrays with `ArrayGet`.
+  get_op: PrimOp = if shape.sub_is_range then #rangeGet else #arrayGet;
+  z = edit_batch_emit_prim(
+    hd.batch,
+    hd.module,
+    hd.it_body,
+    #none,
+    get_op,
+    [mapped_sub, j_param],
+    sub_elem_fact,
+    span,
+  );
+  binds = [
+    ValBind(old_val: shape.inner_idx_param, new_val: j_param),
+    ValBind(old_val: shape.inner_elem_val, new_val: z.val),
+  ];
+  r = inline_region_filtered_with_map(
+    z.batch,
+    z.module,
+    idx,
+    shape.inner_body,
+    hd.it_body,
+    [j_param, shape.inner_acc_param],
+    binds,
+    shape.inner_skip_nodes,
+    val_map,
+  );
+  mapped_y = lookup_mapped(r.val_map, r.batch, shape.inner_yielded);
+  frame = FlatMapFrame(
+    parent_region: cur.region,
+    has_sub: hd.has_sub,
+    skip_br: hd.skip_br,
+    loop_br: hd.loop_br,
+    inner_theta_body: hd.it_body,
+    inner_zero: hd.inner_zero,
+    inner_len: hd.inner_len,
+    inner_idx_param: j_param,
+    outer_accs: cur.accs,
+  );
+  // Range sub-sequences key by element value; array sub-sequences key by inner index.
+  next = cur with {
+    frames = cur.frames.push(#flatMapTheta(frame)),
+    region = hd.it_body,
+    idx = j_param,
+    key = if shape.sub_is_range then z.val else j_param,
+    elem = mapped_y,
+    accs = drop_first(hd.it_params),
+  };
+  StageOut(module: r.module, batch: r.batch, cur: next)
+}
+
+/// Emits the length, zero, guard, branch regions, and `ThetaBody` region of an inner flatMap loop.
+///
+/// Mirrors `emit_stages_ext::open_flat_map_header`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Active [EditBatch].
+/// - [parent_region]: Region receiving the length and guard nodes.
+/// - [mapped_sub]: Sub-sequence `ValueId`.
+/// - [sub_is_range]: `true` for a range sub-sequence.
+/// - [cur_accs]: Accumulators passed through by the skip branch.
+/// - [acc_facts]: Accumulator [EdgeFact]s.
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [FlatMapHeader] with every created value and region.
+local open_flat_map_header(
+  m: ZirModule,
+  batch: EditBatch,
+  parent_region: int,
+  mapped_sub: int,
+  sub_is_range: bool,
+  cur_accs: [int],
+  acc_facts: [EdgeFact],
+  span: Span,
+) -> FlatMapHeader {
+  int_fact = edge_fact_typed(#int);
+  ln = if sub_is_range {
+    edit_batch_emit_prim(batch, m, parent_region, #none, #rangeLen, [mapped_sub], int_fact, span)
+  } else { edit_batch_emit_prim(batch, m, parent_region, #none, #arrayLen, [mapped_sub], int_fact, span) };
+  zero = edit_batch_emit_const(ln.batch, ln.module, parent_region, #none, #int(0), int_fact, span);
+  // `0 < len` guards the inner loop.
+  lt_args = [zero.val, ln.val];
+  has = edit_batch_emit_prim(
+    zero.batch,
+    zero.module,
+    parent_region,
+    #none,
+    #lt,
+    lt_args,
+    edge_fact_typed(#bool),
+    span,
+  );
+  br = open_filter_branches(has.module, has.batch, cur_accs);
+  it_facts = [int_fact] ++ acc_facts;
+  it = edit_batch_create_region(br.batch, br.module, #thetaBody, it_facts);
+  FlatMapHeader(
+    module: it.module,
+    batch: it.batch,
+    inner_zero: zero.val,
+    inner_len: ln.val,
+    has_sub: has.val,
+    skip_br: br.skip_br,
+    loop_br: br.keep_br,
+    it_body: it.rid,
+    it_params: it.params,
+  )
+}
+
+/// Emits the reindexed logical key for one element.
+///
+/// Mirrors `emit_stages_ext::emit_reindex_key`: when [affine_stride_ok] holds, an `#identity` certificate
+/// keeps [cur_key] and a `#monotoneIntAffine` certificate on an `int` key emits `slope * key + offset`;
+/// otherwise the key lambda is evaluated.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Active [EditBatch].
+/// - [idx]: Read-only [VerifyIndex].
+/// - [dst_region]: Region receiving the key computation.
+/// - [cur_key]: Current key `ValueId`.
+/// - [key_fn]: Key lambda `ValueId`.
+/// - [info]: Remap annotation carrying the certificate.
+/// - [affine_stride_ok]: `true` when the `is_affine` guard passed.
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [EvalLambdaOut] carrying the new key `ValueId`.
+emit_reindex_key(
+  m: ZirModule,
+  batch: EditBatch,
+  idx: VerifyIndex,
+  dst_region: int,
+  cur_key: int,
+  key_fn: int,
+  info: NodeRemapInfo,
+  affine_stride_ok: bool,
+  span: Span,
+) -> EvalLambdaOut {
+  key_is_int = match fact_of(m, cur_key) { #some(f) -> f.ty is #int, #none -> false };
+  // `0` evaluates the lambda, `1` keeps the key, `2` emits the affine form.
+  plan = if !affine_stride_ok { (0, 1, 0) } else {
+    match info.cert {
+      #none -> (0, 1, 0),
+      #some(c) -> match c.detail {
+        #identity -> (1, 1, 0),
+        #monotoneIntAffine(slope, offset) -> if key_is_int then (2, slope, offset) else (0, 1, 0),
+        _ -> (0, 1, 0),
+      },
+    }
+  };
+  (mode, slope, offset) = plan;
+  if mode == 1 { EvalLambdaOut(batch:, module: m, val: cur_key) } else if mode == 2 {
+    emit_affine_key(m, batch, dst_region, cur_key, slope, offset, span)
+  } else { eval_lambda_in_region(m, batch, idx, dst_region, key_fn, [cur_key], edge_fact_unknown(), span) }
+}
+
+/// Emits `cur_key * slope (+ offset)` with `int` facts.
+///
+/// Mirrors `emit_stages_ext::emit_affine_key`; the `Add` is omitted when [offset] is zero.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Active [EditBatch].
+/// - [dst_region]: Region receiving the nodes.
+/// - [cur_key]: Current `int` key `ValueId`.
+/// - [slope]: Affine slope.
+/// - [offset]: Affine offset.
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [EvalLambdaOut] carrying the affine key `ValueId`.
+local emit_affine_key(
+  m: ZirModule,
+  batch: EditBatch,
+  dst_region: int,
+  cur_key: int,
+  slope: int,
+  offset: int,
+  span: Span,
+) -> EvalLambdaOut {
+  int_fact = edge_fact_typed(#int);
+  cs = edit_batch_emit_const(batch, m, dst_region, #none, #int(slope), int_fact, span);
+  sc = edit_batch_emit_prim(cs.batch, cs.module, dst_region, #none, #mul, [cur_key, cs.val], int_fact, span);
+  if offset == 0 { EvalLambdaOut(batch: sc.batch, module: sc.module, val: sc.val) } else {
+    co = edit_batch_emit_const(sc.batch, sc.module, dst_region, #none, #int(offset), int_fact, span);
+    ad = edit_batch_emit_prim(co.batch, co.module, dst_region, #none, #add, [sc.val, co.val], int_fact, span);
+    EvalLambdaOut(batch: ad.batch, module: ad.module, val: ad.val)
+  }
+}

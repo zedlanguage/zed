@@ -1,0 +1,92 @@
+//! Independent Phase-4 (`PushPullFuse`) soundness verifier and deterministic replayer.
+//!
+//! Mirrors: crates/zed-verify/src/stream_fuse_check_fuse.rs
+//!
+//! Verifies strictly ascending single-use linear `Map`/`Where` chains (plus optional terminal `Fold`),
+//! enforces region/scope/order alignment, blocks `Impure` port barriers, blocks post-non-pair-injective
+//! stages (Z-set cancellation), and enforces failure-atom preservation across `MayFailPure` and `Pure`
+//! fallible operators before compacting via [compact_eliminated].
+
+import ds.id.{fill_bools, set_bool};
+
+import verify.stream_fuse_check_chain.{verify_push_pull_step};
+
+import verify.stream_fuse_check_types.{
+  ReplayPlanRes,
+  StreamFuseCheckError,
+  StreamFuseStep,
+  compact_eliminated,
+  stream_fuse_step_default,
+  stream_stage_default,
+};
+
+import zir.arr.{get_int};
+
+import zir.stream_ir.{StageFusedInfo, StreamPlan, StreamStage, stage_use_counts};
+
+/// Replays Phase-4 `PushPullFuse` steps `steps[start_idx..end_idx]` over [plan].
+///
+/// ## Params
+/// - [plan]: plan entering Phase 4.
+/// - [steps]: full certificate step array.
+/// - [start_idx]: inclusive start index of Phase-4 slice.
+/// - [end_idx]: exclusive end index of Phase-4 slice.
+///
+/// ## Returns
+/// `#ok(compacted_plan)` or `#err(StreamFuseCheckError)`.
+replay_phase_push_pull(
+  plan: StreamPlan,
+  steps: [StreamFuseStep],
+  start_idx: int,
+  end_idx: int,
+) -> ReplayPlanRes {
+  n = plan.stages.len;
+  uses = stage_use_counts(plan);
+  is_output = loop i {
+    initial .mask = fill_bools(n, false);
+    while i < plan.outputs.len;
+    mask' = set_bool(mask, get_int(plan.outputs, i, -1), true);
+  }.mask;
+  def_s = stream_stage_default();
+  def_step = stream_fuse_step_default();
+  empty_st: [StreamStage] = [];
+  res = loop offset {
+    initial .stages = plan.stages;
+    initial .eliminated = fill_bools(n, false);
+    initial .claimed = fill_bools(n, false);
+    initial .err: #ok | #err(StreamFuseCheckError) = #ok;
+    while start_idx + offset < end_idx && match err { #ok -> true, _ -> false };
+    step_idx = start_idx + offset;
+    step = steps[step_idx] else #outOfBounds -> def_step;
+    match verify_push_pull_step(plan, uses, is_output, claimed, step, step_idx) {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      #ok(chain) -> {
+        elim1 = loop j {
+          initial .el = eliminated;
+          while j < chain.intermediate_ids.len;
+          el' = set_bool(el, get_int(chain.intermediate_ids, j, -1), true);
+        }.el;
+        old_last = stages[chain.target_idx] else #outOfBounds -> def_s;
+        new_last = old_last with {
+          effect = chain.combined_effect,
+          kind = #fusedPushPull(
+            StageFusedInfo(
+              input: chain.chain_input,
+              steps: chain.fused_steps,
+              terminal_fold: chain.terminal_fold,
+            ),
+          ),
+        };
+        stages' = stages.set(chain.target_idx, new_last) else #outOfBounds -> empty_st;
+        eliminated' = elim1;
+        claimed' = chain.claimed;
+      },
+    };
+  };
+  match res.err {
+    #err(e) -> #err(e),
+    #ok -> #ok(compact_eliminated(StreamPlan(stages: res.stages, outputs: plan.outputs), res.eliminated)),
+  }
+}

@@ -1,0 +1,100 @@
+//! Compacts the graph produced by a law-replay batch and rechecks uniqueness of container values.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/compact.rs
+//!
+//! Substitutions are sparse until graph materialization. The two passes over the arenas share fusion replay's
+//! breadth-first numbering.
+
+import verify.fuse_check.compact.{compact_flat_edits};
+
+import verify.fuse_check.index_edits.{EditBatch, InsertBefore};
+
+import verify.fuse_check.unique_alias.{downgrade_shared_container_aliases};
+
+import verify.law_replay.index_batch.{ReplayBatch};
+
+import zir.ir.{ZirModule};
+
+/// Path-compresses sparse value substitutions, including joins and self-loops.
+///
+/// ## Params
+/// - [subst]: Map from replaced value IDs to immediate successors.
+///
+/// ## Returns
+/// A map with unchanged keys, each bound to the terminal ID reached along its chain.
+flatten_substitutions(subst: Map(int, int)) -> Map(int, int) {
+  keys = subst.keys;
+  loop i {
+    initial flat = subst;
+    initial done: Map(int, bool) = Map();
+    while i < keys.len;
+    start = keys[i] else #outOfBounds -> -1;
+    if !done.contains(start) {
+      // A completed suffix needs only one lookup. The length bound also terminates cyclic input.
+      walk = loop {
+        initial cur = flat.get(start) else #notFound -> start;
+        initial trail = [start];
+        initial stop = false;
+        while !stop;
+        match flat.get(cur) {
+          #notFound -> {
+            stop' = true;
+          },
+          next -> if done.contains(cur) {
+            cur' = next;
+            stop' = true;
+          } else if next == cur || trail.len >= keys.len {
+            stop' = true;
+          } else {
+            trail' = trail.push(cur);
+            cur' = next;
+          },
+        };
+        {
+          .cur = cur;
+          .trail = trail;
+        }
+      };
+      // Store the common representative once for each predecessor visited on this walk.
+      update = loop j {
+        initial table = flat;
+        initial seen = done;
+        while j < walk.trail.len;
+        key = walk.trail[j] else #outOfBounds -> start;
+        table' = table.set(key, walk.cur);
+        seen' = seen.set(key, true);
+        {
+          .table = table;
+          .seen = seen;
+        }
+      };
+      flat' = update.table;
+      done' = update.seen;
+    };
+    flat
+  }
+}
+
+/// Rebuilds a dense graph retaining exactly the live regions, nodes and values.
+///
+/// ## Params
+/// - [m]: Graph containing the original and newly emitted nodes.
+/// - [batch]: Insertions, substitutions and deletions to apply.
+///
+/// ## Returns
+/// Compacted graph with shared container alias claims downgraded. Work is linear in graph and batch size.
+compact_module(m: ZirModule, batch: ReplayBatch) -> ZirModule {
+  flat = flatten_substitutions(batch.subst);
+  // Project the sparse tables onto the same arena IDs used for reachability and materialization.
+  replacements = for v in 0..<m.values.len { flat.get(v) else #notFound -> -1 };
+  deleted = for n in 0..<m.nodes.len { batch.dead_nodes.contains(n) };
+  insertions = loop i {
+    initial out: [InsertBefore] = [];
+    while i < batch.insert_before.len;
+    (region, anchor, helper) = batch.insert_before[i] else #outOfBounds -> (-1, -1, -1);
+    out' = out.push(InsertBefore(region:, anchor:, helper:));
+    out
+  };
+  edits = EditBatch(subst: replacements, dead_nodes: deleted, insert_before: insertions);
+  downgrade_shared_container_aliases(compact_flat_edits(m, edits).module)
+}

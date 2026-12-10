@@ -1,0 +1,248 @@
+//! Strictly `O(V + E)` iterative orphaned-pure-definition cleanup for fusion replay.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/prune.rs 1-to-1 together with `verify.fuse_check.prune_uses`,
+//! cascade-deleting pure definitions transitively orphaned by nodes marked dead in an `EditBatch`.
+
+import verify.fuse_check.index_base.{node_outs};
+
+import verify.fuse_check.index_edits.{
+  EditBatch,
+  edit_batch_is_dead,
+  edit_batch_mark_dead,
+  edit_batch_resolve,
+};
+
+import verify.fuse_check.prune_uses.{
+  DecState,
+  compute_live_use_counts,
+  decrement_node_uses,
+  index_insertions_by_region,
+  seed_dead_node_inputs,
+};
+
+import verify.fuse_check.unique_alias.{downgrade_shared_container_aliases, find_multi_use_unique_values};
+
+import verify.fuse_check.zir_eq.{node_empty};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{ValueDef, ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// State threaded through the main iterative orphan-pruning worklist loop.
+///
+/// ## Fields
+/// - [batch]: Active [EditBatch] accumulating dead marks.
+/// - [live_regions]: Dense `RegionId -> live bool`.
+/// - [live_uses]: Dense `ValueId -> live use count`.
+/// - [worklist]: Candidate orphaned `ValueId` worklist.
+struct PruneState { batch: EditBatch, live_regions: [bool], live_uses: [int], worklist: [int] }
+
+/// Returns `true` iff [op] is a pure, non-failing primitive eligible for orphan pruning.
+///
+/// ## Params
+/// - [op]: Primitive opcode.
+///
+/// ## Returns
+/// `true` for the 25 prunable primitives in `prune::is_orphan_prunable`.
+local is_prunable_prim(op: PrimOp) -> bool = match op {
+  #arrayLen -> true,
+  #rangeLen -> true,
+  #mapLen -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #eq -> true,
+  #ne -> true,
+  #not -> true,
+  #and -> true,
+  #or -> true,
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #arrayMake -> true,
+  #mapMake -> true,
+  #setMake -> true,
+  #seqMake -> true,
+  #tupleMake -> true,
+  #recordMake -> true,
+  #rangeMake(_) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff node [nid] is pure and safe to delete when all its outputs are dead.
+///
+/// Mirrors `prune::is_orphan_prunable`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// `true` iff all outputs are `#pure` and opcode is `#const`, `#loadParam`, `#lambda`, or a prunable
+/// primitive.
+local is_orphan_prunable(m: ZirModule, nid: int) -> bool = if nid < 0 || nid >= m.nodes.len { false } else {
+  outs = node_outs(m, nid);
+  pure_outs = loop i {
+    initial ok = true;
+    while i < outs.len && ok;
+    ov = get_int(outs, i, -1);
+    if ov < 0 || ov >= m.edge_facts.len {
+      ok' = false;
+    } else {
+      ef = m.edge_facts[ov] else #outOfBounds -> edge_fact_unknown();
+      if !(ef.purity is #pure) {
+        ok' = false;
+      };
+    };
+    ok
+  };
+  if !pure_outs { false } else {
+    nd = m.nodes[nid] else #outOfBounds -> node_empty();
+    match nd.kind {
+      #constVal(_) -> true,
+      #loadParam(_) -> true,
+      #lambda(_, _, _) -> true,
+      #prim(op) -> is_prunable_prim(op),
+      _ -> false,
+    }
+  }
+};
+
+/// Returns the producing `NodeId` of [v], or `-1` for region parameters / out of bounds.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [v]: Target `ValueId`.
+///
+/// ## Returns
+/// Producing `NodeId` or `-1`.
+local value_def_node(m: ZirModule, v: int) -> int = if v >= 0 && v < m.values.len {
+  vd = m.values[v] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  match vd.origin { #nodeOutput(dn, _) -> dn, #regionParam(_, _) -> -1 }
+} else { -1 };
+
+/// Returns `true` iff any output of [def_nid] (or its substitution root) still has live uses.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [ps]: Current [PruneState].
+/// - [def_nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// `true` iff at least one output remains live.
+local node_has_live_output(m: ZirModule, ps: PruneState, def_nid: int) -> bool {
+  outs = node_outs(m, def_nid);
+  loop oi {
+    initial live = false;
+    while oi < outs.len && !live;
+    o = get_int(outs, oi, -1);
+    ro = edit_batch_resolve(ps.batch, o);
+    if get_int(ps.live_uses, o, 0) > 0 || get_int(ps.live_uses, ro, 0) > 0 {
+      live' = true;
+    };
+    live
+  }
+}
+
+/// Processes one popped candidate value [v] in the orphan-pruning worklist.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [by_region]: Helper nodes indexed by `RegionId`.
+/// - [ps]: Current [PruneState].
+/// - [rest]: Remaining worklist after popping [v].
+/// - [v]: Popped zero-use candidate `ValueId`.
+///
+/// ## Returns
+/// Updated [PruneState].
+local step_prune_value(
+  m: ZirModule,
+  by_region: Map(int, [int]),
+  ps: PruneState,
+  rest: [int],
+  v: int,
+) -> PruneState {
+  def_nid = value_def_node(m, v);
+  in_live = if def_nid >= 0 && def_nid < m.nodes.len {
+    nd = m.nodes[def_nid] else #outOfBounds -> node_empty();
+    get_bool(ps.live_regions, nd.region, false)
+  } else { false };
+  can_prune = in_live
+    && !edit_batch_is_dead(ps.batch, def_nid)
+    && is_orphan_prunable(m, def_nid)
+    && !node_has_live_output(m, ps, def_nid);
+  if !can_prune {
+    PruneState(batch: ps.batch, live_regions: ps.live_regions, live_uses: ps.live_uses, worklist: rest)
+  } else {
+    b1 = edit_batch_mark_dead(ps.batch, def_nid);
+    ds = decrement_node_uses(
+      m,
+      b1,
+      def_nid,
+      by_region,
+      DecState(live_regions: ps.live_regions, live_uses: ps.live_uses, worklist: rest),
+    );
+    PruneState(batch: b1, live_regions: ds.live_regions, live_uses: ds.live_uses, worklist: ds.worklist)
+  }
+}
+
+/// Cascade-deletes pure, non-failing definitions transitively orphaned by dead nodes.
+///
+/// Runs strictly in `O(V + E)` time. Mirrors `prune::prune_orphaned_pure_defs`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Active [EditBatch] with dead producer/consumer nodes marked.
+///
+/// ## Returns
+/// Updated [EditBatch] with orphaned pure definitions marked dead.
+prune_orphaned_pure_defs(m: ZirModule, batch: EditBatch) -> EditBatch {
+  by_region = index_insertions_by_region(batch.insert_before);
+  tables = compute_live_use_counts(m, batch, by_region);
+  seed_wl = seed_dead_node_inputs(m, batch);
+  fin = loop {
+    initial ps = PruneState(
+      batch:,
+      live_regions: tables.live_regions,
+      live_uses: tables.live_uses,
+      worklist: seed_wl,
+    );
+    while ps.worklist.len > 0;
+    match ps.worklist.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, v) -> {
+        ps' = step_prune_value(m, by_region, ps, rest, v);
+      },
+    };
+    ps
+  };
+  fin.batch
+}
+
+/// Re-exported helper forwarding to [find_multi_use_unique_values].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+///
+/// ## Returns
+/// Deterministic ascending list of conflicting unique `ValueId`s.
+prune_find_multi_use_unique_values(m: ZirModule) -> [int] = find_multi_use_unique_values(m);
+
+/// Re-exported helper forwarding to [downgrade_shared_container_aliases].
+///
+/// ## Params
+/// - [m]: Input [ZirModule].
+///
+/// ## Returns
+/// Updated [ZirModule].
+prune_downgrade_shared_container_aliases(m: ZirModule) -> ZirModule = downgrade_shared_container_aliases(m);

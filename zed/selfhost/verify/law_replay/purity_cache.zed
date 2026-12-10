@@ -1,0 +1,419 @@
+//! `O(V + E)` bottom-up memoized region/function purity cache for law replay.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/purity_cache.rs
+//!
+//! Pairs bottom-up postorder construction, $O(1)$ node updates, and $O(|F_{fid}|)$ single-function refresh
+//! with the node/primitive classifiers in `verify.law_replay.purity_classify`.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import verify.law_replay.guards_core.{static_failure_atom, type_admits_atom};
+
+import verify.law_replay.index_core.{ReplayIndex};
+
+import verify.law_replay.keypath.{ReplayPurityCache, purity_cache_empty, purity_cache_update_node_purity};
+
+import verify.law_replay.purity_classify.{
+  for_each_child_region_ids,
+  node_pure_total_with_table,
+  outer_lambda_bodies_of_node,
+};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.hash.util.{default_region};
+
+import zir.ir.{ZirModule};
+
+/// Pushes unvisited region IDs from [rids] onto DFS [stack] with `expanded = false`.
+///
+/// ## Params
+/// - [stack]: Active DFS stack of `(rid, expanded)` frames.
+/// - [rids]: Candidate child region IDs.
+/// - [state]: Per-region visit state (`0` unvisited, `1` active, `2` done).
+///
+/// ## Returns
+/// Extended DFS stack.
+local push_unvisited_regions(stack: [(int, bool)], rids: [int], state: [int]) -> [(int, bool)] = loop i {
+  initial s = stack;
+  while i < rids.len;
+  cr = rids[i] else #outOfBounds -> -1;
+  if cr >= 0 && cr < state.len && get_int(state, cr, 2) == 0 {
+    s' = s.push((cr, false));
+  };
+  s
+};
+
+/// Pushes region IDs from [rids] not yet present in [seen] onto DFS [stack].
+///
+/// ## Params
+/// - [stack]: Active DFS stack of `(rid, expanded)` frames.
+/// - [rids]: Candidate child region IDs.
+/// - [seen]: Set of already-visited region IDs.
+///
+/// ## Returns
+/// Extended DFS stack.
+local push_unseen_regions(stack: [(int, bool)], rids: [int], seen: Map(int, bool)) -> [(int, bool)] = loop i {
+  initial s = stack;
+  while i < rids.len;
+  cr = rids[i] else #outOfBounds -> -1;
+  if cr >= 0 && !seen.contains(cr) {
+    s' = s.push((cr, false));
+  };
+  s
+};
+
+/// Expands one unvisited region [rid] by pushing all child and HOF-lambda regions onto [base].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [rid]: Region being expanded.
+/// - [base]: Stack already containing `(rid, true)`.
+/// - [state]: Current visit state table.
+///
+/// ## Returns
+/// Stack with unvisited child/HOF regions pushed.
+local expand_region_state(m: ZirModule, idx: ReplayIndex, rid: int, base: [(int, bool)], state: [int]) -> [(
+  int,
+  bool,
+)] {
+  reg = m.regions[rid] else #outOfBounds -> default_region();
+  loop j {
+    initial s = base;
+    while j < reg.nodes.len;
+    nid = reg.nodes[j] else #outOfBounds -> -1;
+    s1 = push_unvisited_regions(s, for_each_child_region_ids(m, nid), state);
+    s' = push_unvisited_regions(s1, outer_lambda_bodies_of_node(m, idx, nid), state);
+    s
+  }
+}
+
+/// Computes iterative bottom-up postorder over all regions of [m] respecting child and HOF edges.
+///
+/// Mirrors `purity_cache.rs::compute_postorder`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+///
+/// ## Returns
+/// Postorder `RegionId` list.
+local compute_postorder(m: ZirModule, idx: ReplayIndex) -> [int] {
+  r_len = m.regions.len;
+  st = loop root {
+    initial state = fill_ints(r_len, 0);
+    initial post: [int] = [];
+    while root < r_len;
+    if get_int(state, root, 2) == 0 {
+      dfs = loop {
+        initial stk = [(root, false)];
+        initial st_arr = state;
+        initial out = post;
+        while stk.len > 0;
+        match stk.pop() {
+          #empty -> {
+            stk' = [];
+          },
+          (rest, frame) -> {
+            (rid, expanded) = frame;
+            cur_state = get_int(st_arr, rid, 2);
+            if expanded {
+              stk' = rest;
+              if cur_state == 1 {
+                st_arr' = set_int(st_arr, rid, 2);
+                out' = out.push(rid);
+              };
+            } else if cur_state != 0 {
+              stk' = rest;
+            } else {
+              st1 = set_int(st_arr, rid, 1);
+              st_arr' = st1;
+              stk' = expand_region_state(m, idx, rid, rest.push((rid, true)), st1);
+            };
+          },
+        };
+        {
+          .st_arr = st_arr;
+          .out = out;
+        }
+      };
+      state' = dfs.st_arr;
+      post' = dfs.out;
+    };
+    {
+      .post = post;
+    }
+  };
+  st.post
+}
+
+/// Evaluates node and region purity for every region in [postorder] into `(np, rp, rc)`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [postorder]: Bottom-up region visitation order.
+/// - [np0]: Initial `node_pure` table.
+/// - [rp0]: Initial `region_pure_total` table.
+/// - [rc0]: Initial `region_impure_count` table.
+///
+/// ## Returns
+/// Updated [ReplayPurityCache].
+local evaluate_regions_postorder(
+  m: ZirModule,
+  idx: ReplayIndex,
+  postorder: [int],
+  np0: [bool],
+  rp0: [bool],
+  rc0: [int],
+) -> ReplayPurityCache {
+  st = loop i {
+    initial np = np0;
+    initial rp = rp0;
+    initial rc = rc0;
+    while i < postorder.len;
+    rid = postorder[i] else #outOfBounds -> -1;
+    if rid >= 0 && rid < m.regions.len {
+      reg = m.regions[rid] else #outOfBounds -> default_region();
+      nst = loop j {
+        initial np_cur = np;
+        initial bad = 0;
+        while j < reg.nodes.len;
+        nid = reg.nodes[j] else #outOfBounds -> -1;
+        ok = node_pure_total_with_table(m, idx, nid, rp);
+        np_cur' = set_bool(np_cur, nid, ok);
+        if !ok {
+          bad' = bad + 1;
+        };
+        {
+          .np_cur = np_cur;
+          .bad = bad;
+        }
+      };
+      np' = nst.np_cur;
+      rc' = set_int(rc, rid, nst.bad);
+      rp' = set_bool(rp, rid, nst.bad == 0);
+    };
+    {
+      .np = np;
+      .rp = rp;
+      .rc = rc;
+    }
+  };
+  ReplayPurityCache(node_pure: st.np, region_pure_total: st.rp, region_impure_count: st.rc)
+}
+
+/// Computes bottom-up `node_pure`, `region_pure_total`, and `region_impure_count` in $O(V + E)$.
+///
+/// Mirrors `ReplayPurityCache::build`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [idx]: Raw [ReplayIndex].
+///
+/// ## Returns
+/// Populated [ReplayPurityCache].
+purity_cache_build(m: ZirModule, idx: ReplayIndex) -> ReplayPurityCache {
+  postorder = compute_postorder(m, idx);
+  evaluate_regions_postorder(
+    m,
+    idx,
+    postorder,
+    fill_bools(m.nodes.len, true),
+    fill_bools(m.regions.len, false),
+    fill_ints(m.regions.len, 0),
+  )
+}
+
+/// Collects bottom-up postorder of all regions reachable from a single function [root].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [root]: Function body `RegionId`.
+///
+/// ## Returns
+/// Reachable regions in bottom-up postorder.
+local collect_func_postorder(m: ZirModule, idx: ReplayIndex, root: int) -> [int] {
+  dfs = loop {
+    initial seen: Map(int, bool) = Map();
+    initial post: [int] = [];
+    initial stk = [(root, false)];
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, frame) -> {
+        (rid, expanded) = frame;
+        if expanded {
+          stk' = rest;
+          post' = post.push(rid);
+        } else if seen.contains(rid) {
+          stk' = rest;
+        } else {
+          seen1 = seen.set(rid, true);
+          seen' = seen1;
+          reg = m.regions[rid] else #outOfBounds -> default_region();
+          stk' = loop j {
+            initial s = rest.push((rid, true));
+            while j < reg.nodes.len;
+            nid = reg.nodes[j] else #outOfBounds -> -1;
+            s1 = push_unseen_regions(s, for_each_child_region_ids(m, nid), seen1);
+            s' = push_unseen_regions(s1, outer_lambda_bodies_of_node(m, idx, nid), seen1);
+            s
+          };
+        };
+      },
+    };
+    {
+      .post = post;
+    }
+  };
+  dfs.post
+}
+
+/// Extends a `[bool]` array with [val] until its length reaches at least [target_len].
+///
+/// ## Params
+/// - [xs]: Existing boolean array.
+/// - [target_len]: Desired minimum length.
+/// - [val]: Padding boolean value.
+///
+/// ## Returns
+/// Grown boolean array.
+local grow_bools(xs: [bool], target_len: int, val: bool) -> [bool] = loop {
+  initial out = xs;
+  while out.len < target_len;
+  out' = out.push(val);
+  out
+};
+
+/// Extends an `[int]` array with [val] until its length reaches at least [target_len].
+///
+/// ## Params
+/// - [xs]: Existing integer array.
+/// - [target_len]: Desired minimum length.
+/// - [val]: Padding integer value.
+///
+/// ## Returns
+/// Grown integer array.
+local grow_ints(xs: [int], target_len: int, val: int) -> [int] = loop {
+  initial out = xs;
+  while out.len < target_len;
+  out' = out.push(val);
+  out
+};
+
+/// Recomputes cached purity for a single function's reachable regions in $O(|F_{fid}|)$ time.
+///
+/// Mirrors `ReplayPurityCache::refresh_func`.
+///
+/// ## Params
+/// - [cache]: Current [ReplayPurityCache].
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [root]: Function body `RegionId`.
+///
+/// ## Returns
+/// Updated [ReplayPurityCache].
+purity_cache_refresh_func(
+  cache: ReplayPurityCache,
+  m: ZirModule,
+  idx: ReplayIndex,
+  root: int,
+) -> ReplayPurityCache {
+  np0 = grow_bools(cache.node_pure, m.nodes.len, true);
+  rp0 = grow_bools(cache.region_pure_total, m.regions.len, false);
+  rc0 = grow_ints(cache.region_impure_count, m.regions.len, 0);
+  post = collect_func_postorder(m, idx, root);
+  evaluate_regions_postorder(m, idx, post, np0, rp0, rc0)
+}
+
+/// Checks `region_cannot_fail` in $O(|results|)$ time using memoized `region_pure_total`.
+///
+/// Mirrors `purity_cache.rs::region_cannot_fail_cached`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [root]: Target `RegionId`.
+///
+/// ## Returns
+/// `true` iff [root] is pure-total and no region result may hold a failure atom.
+region_cannot_fail_cached(m: ZirModule, idx: ReplayIndex, root: int) -> bool = if !get_bool(
+  idx.purity.region_pure_total,
+  root,
+  false,
+)
+  || root < 0
+  || root >= m.regions.len { false } else {
+  reg = m.regions[root] else #outOfBounds -> default_region();
+  loop i {
+    initial ok = true;
+    while i < reg.results.len && ok;
+    v = reg.results[i] else #outOfBounds -> -1;
+    if !(static_failure_atom(m, idx, v) is #none) || v < 0 || v >= m.edge_facts.len {
+      ok' = false;
+    } else {
+      ef = m.edge_facts[v] else #outOfBounds -> edge_fact_unknown();
+      if type_admits_atom(ef.ty) {
+        ok' = false;
+      };
+    };
+    ok
+  }
+};
+
+/// Convenience wrapper for [purity_cache_empty].
+///
+/// ## Returns
+/// Empty [ReplayPurityCache].
+replay_purity_cache_empty() -> ReplayPurityCache = purity_cache_empty();
+
+/// Convenience wrapper for [purity_cache_update_node_purity].
+///
+/// ## Params
+/// - [cache]: Current [ReplayPurityCache].
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Target `NodeId`.
+/// - [new_pure]: Updated purity flag.
+///
+/// ## Returns
+/// Updated [ReplayPurityCache].
+replay_purity_cache_update(
+  cache: ReplayPurityCache,
+  rid: int,
+  nid: int,
+  new_pure: bool,
+) -> ReplayPurityCache = purity_cache_update_node_purity(cache, rid, nid, new_pure);
+
+/// Convenience wrapper for [node_pure_total_with_table].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [nid]: Target `NodeId`.
+/// - [region_pure]: Memoized region purity table.
+///
+/// ## Returns
+/// `true` iff [nid] is pure and total.
+purity_node_total_with_table(
+  m: ZirModule,
+  idx: ReplayIndex,
+  nid: int,
+  region_pure: [bool],
+) -> bool = node_pure_total_with_table(m, idx, nid, region_pure);
+
+/// Convenience wrapper for [for_each_child_region_ids].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Direct child `RegionId` slice.
+purity_child_regions(m: ZirModule, nid: int) -> [int] = for_each_child_region_ids(m, nid);

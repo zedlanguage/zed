@@ -1,0 +1,304 @@
+//! Bilinear non-negative premise extraction, pairwise sum/weakening augmentation, and bounded quadratic
+//! candidate verification helpers for `verify.discharge.rung2_poly`.
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung2_poly.rs (`collect_nonneg_premises`,
+//! `check_bilinear_discharge` internal phases) 1-to-1.
+
+import verify.discharge.expr_ops.{default_proof_expr};
+
+import verify.discharge.poly_core.{
+  OptSparsePoly,
+  SparsePoly,
+  cmp_to_nonneg,
+  is_const_nonneg,
+  poly_add,
+  poly_const_coeff,
+  poly_eq,
+  poly_mul,
+  poly_sub,
+  poly_without_const,
+  poly_zero,
+};
+
+import verify.discharge.poly_norm.{normalize_poly};
+
+import verify.proof_kernel.expr.{BinOp, ProofExpr};
+
+/// Intermediate state returned by [build_bilinear_candidates].
+///
+/// ## Fields
+/// - [cands]: candidate non-negative polynomials (premises plus pairwise products).
+/// - [ops]: deterministic operation budget consumed so far.
+/// - [ok]: `false` if operation count exceeded `limit`.
+struct BilinearPhase { cands: [SparsePoly], ops: int, ok: bool }
+
+/// Intermediate state returned by [check_single_candidates].
+///
+/// ## Fields
+/// - [proved]: `true` when `goal - cand` reduced to a non-negative constant.
+/// - [ops]: deterministic operation budget consumed so far.
+/// - [ok]: `false` if operation count exceeded `limit`.
+struct BilinearCheckRes { proved: bool, ops: int, ok: bool }
+
+/// Checks whether [target] already appears in polynomial array [list].
+///
+/// ## Params
+/// - [list]: array of canonical polynomials.
+/// - [target]: polynomial to search for.
+///
+/// ## Returns
+/// `true` iff some element of [list] equals [target] under `poly_eq`.
+local poly_list_contains(list: [SparsePoly], target: SparsePoly) -> bool {
+  def_p = poly_zero();
+  loop i {
+    initial .found = false;
+    while i < list.len && !found;
+    el = list[i] else #outOfBounds -> def_p;
+    if poly_eq(el, target) {
+      found' = true;
+    };
+  }.found
+}
+
+/// Returns `true` iff [op] is one of the four integer inequality operators (`<=`, `<`, `>=`, `>`).
+///
+/// ## Params
+/// - [op]: binary operator to classify.
+///
+/// ## Returns
+/// `true` for `#le`, `#lt`, `#ge`, or `#gt`.
+local is_ineq_binop(op: BinOp) -> bool = match op {
+  #le -> true,
+  #lt -> true,
+  #ge -> true,
+  #gt -> true,
+  _ -> false,
+};
+
+/// Attempts to convert a single premise [p] into a non-empty `q >= 0` polynomial.
+///
+/// ## Params
+/// - [p]: candidate premise expression.
+/// - [limit]: monomial ceiling passed to `normalize_poly` and `cmp_to_nonneg`.
+///
+/// ## Returns
+/// `#spSome(q)` when [p] is an integer inequality with non-empty normalized polynomial, else `#spNone`.
+local premise_to_nonneg(p: ProofExpr, limit: int) -> OptSparsePoly = match p {
+  #binary(b) -> if !is_ineq_binop(b.op) { #spNone } else {
+    match normalize_poly(b.lhs, limit) {
+      #spNone -> #spNone,
+      #spSome(pl) -> match normalize_poly(b.rhs, limit) {
+        #spNone -> #spNone,
+        #spSome(pr) -> match cmp_to_nonneg(b.op, pl, pr, limit) {
+          #spNone -> #spNone,
+          #spSome(nn) -> if nn.terms.len > 0 then #spSome(nn) else #spNone,
+        },
+      },
+    }
+  },
+  _ -> #spNone,
+};
+
+/// Normalizes every integer inequality premise in [premises] into a non-empty `p >= 0` polynomial.
+///
+/// ## Params
+/// - [premises]: active obligation premises.
+/// - [limit]: monomial ceiling passed to `normalize_poly` and `cmp_to_nonneg`.
+///
+/// ## Returns
+/// Non-empty base `p >= 0` polynomials extracted in declaration order.
+extract_base_nonneg(premises: [ProofExpr], limit: int) -> [SparsePoly] {
+  loop i {
+    initial .out: [SparsePoly] = [];
+    while i < premises.len;
+    p: ProofExpr = premises[i] else #outOfBounds -> default_proof_expr();
+    out' = match premise_to_nonneg(p, limit) { #spSome(nn) -> out.push(nn), #spNone -> out };
+  }.out
+}
+
+/// Extends [base] with single-round 2-term pairwise sums and sound negative-constant weakenings.
+///
+/// Sound weakening: if $e - c \ge 0$ with $c > 0$ (stored constant term $< 0$), then $e \ge c > 0$, so
+/// $e \ge 0$ holds unconditionally.
+///
+/// ## Params
+/// - [base]: base non-negative polynomials from [extract_base_nonneg].
+/// - [limit]: monomial ceiling for polynomial addition.
+///
+/// ## Returns
+/// Augmented non-negative polynomial list.
+augment_nonneg_premises(base: [SparsePoly], limit: int) -> [SparsePoly] {
+  def_p = poly_zero();
+  base_len = base.len;
+  // Add all single-round pairwise linear sums `out[i] + out[j]` with at most 2 terms.
+  with_sums = loop i {
+    initial .out = base;
+    while i < base_len;
+    pi = base[i] else #outOfBounds -> def_p;
+    out' = loop {
+      initial j = i + 1;
+      initial .acc = out;
+      while j < base_len;
+      pj = base[j] else #outOfBounds -> def_p;
+      acc' = match poly_add(pi, pj, limit) {
+        #spSome(sum) -> if sum.terms.len <= 2 && sum.terms.len > 0 then acc.push(sum) else acc,
+        #spNone -> acc,
+      };
+      j' = j + 1;
+    }.acc;
+  }.out;
+  // Apply sound weakening `e - c >= 0 (c > 0) => e >= 0`, deduplicated against `out`.
+  sum_len = with_sums.len;
+  loop i {
+    initial .out = with_sums;
+    while i < sum_len;
+    pi = with_sums[i] else #outOfBounds -> def_p;
+    if poly_const_coeff(pi) < 0 {
+      weakened = poly_without_const(pi);
+      if weakened.terms.len > 0 && !poly_list_contains(out, weakened) {
+        out' = out.push(weakened);
+      };
+    };
+  }.out
+}
+
+/// Phase 1 of bilinear discharge: generates pairwise products $p_i \cdot p_j \ge 0$.
+///
+/// ## Params
+/// - [prems]: base non-negative premise polynomials.
+/// - [limit]: deterministic operation and monomial ceiling $W$.
+///
+/// ## Returns
+/// [BilinearPhase] with augmented candidates, consumed `ops`, and budget status.
+build_bilinear_candidates(prems: [SparsePoly], limit: int) -> BilinearPhase {
+  def_p = poly_zero();
+  st = loop i {
+    initial .cands = prems;
+    initial .ops = 0;
+    initial .ok = true;
+    while ok && i < prems.len;
+    pi = prems[i] else #outOfBounds -> def_p;
+    inner = loop {
+      initial j = i;
+      initial .acc = cands;
+      initial .iops = ops;
+      initial .iok = true;
+      while iok && j < prems.len;
+      nxt_ops = iops + 1;
+      if nxt_ops > limit {
+        iops' = nxt_ops;
+        iok' = false;
+      } else {
+        pj = prems[j] else #outOfBounds -> def_p;
+        acc' = match poly_mul(pi, pj, limit) {
+          #spSome(prod) -> if prod.terms.len > 0 then acc.push(prod) else acc,
+          #spNone -> acc,
+        };
+        iops' = nxt_ops;
+        j' = j + 1;
+      };
+    };
+    cands' = inner.acc;
+    ops' = inner.iops;
+    ok' = inner.iok;
+  };
+  BilinearPhase(cands: st.cands, ops: st.ops, ok: st.ok)
+}
+
+/// Phase 2 of bilinear discharge: checks whether `goal - cand` is a non-negative constant.
+///
+/// ## Params
+/// - [cands]: candidate non-negative polynomials from [build_bilinear_candidates].
+/// - [goal]: target non-negative goal polynomial.
+/// - [init_ops]: operations already consumed in Phase 1.
+/// - [limit]: deterministic operation and monomial ceiling $W$.
+///
+/// ## Returns
+/// [BilinearCheckRes] recording proof outcome and updated `ops`.
+check_single_candidates(
+  cands: [SparsePoly],
+  goal: SparsePoly,
+  init_ops: int,
+  limit: int,
+) -> BilinearCheckRes {
+  def_p = poly_zero();
+  st = loop i {
+    initial .proved = false;
+    initial .ops = init_ops;
+    initial .ok = true;
+    while ok && !proved && i < cands.len;
+    nxt_ops = ops + 1;
+    if nxt_ops > limit {
+      ops' = nxt_ops;
+      ok' = false;
+    } else {
+      p = cands[i] else #outOfBounds -> def_p;
+      hit = match poly_sub(goal, p, limit) { #spSome(rem) -> is_const_nonneg(rem), #spNone -> false };
+      if hit {
+        proved' = true;
+      };
+      ops' = nxt_ops;
+    };
+  };
+  BilinearCheckRes(proved: st.proved, ops: st.ops, ok: st.ok)
+}
+
+/// Phase 3 of bilinear discharge: checks pairwise sums `goal - cand[i] - cand[j] >= 0` ($j \ge i$).
+///
+/// ## Params
+/// - [cands]: candidate non-negative polynomials from [build_bilinear_candidates].
+/// - [goal]: target non-negative goal polynomial.
+/// - [init_ops]: operations already consumed in Phases 1 and 2.
+/// - [limit]: deterministic operation and monomial ceiling $W$.
+///
+/// ## Returns
+/// `true` iff some pair `(cand[i], cand[j])` with `j >= i` discharges [goal] within [limit].
+check_pair_candidates(cands: [SparsePoly], goal: SparsePoly, init_ops: int, limit: int) -> bool {
+  def_p = poly_zero();
+  loop i {
+    initial .proved = false;
+    initial ops = init_ops;
+    initial ok = true;
+    while ok && !proved && i < cands.len;
+    ops1 = ops + 1;
+    if ops1 > limit {
+      ops' = ops1;
+      ok' = false;
+    } else {
+      ci = cands[i] else #outOfBounds -> def_p;
+      match poly_sub(goal, ci, limit) {
+        #spNone -> {
+          ops' = ops1;
+        },
+        #spSome(rem1) -> {
+          inner = loop {
+            initial j = i;
+            initial .ip = false;
+            initial .iops = ops1;
+            initial .iok = true;
+            while iok && !ip && j < cands.len;
+            ops2 = iops + 1;
+            if ops2 > limit {
+              iops' = ops2;
+              iok' = false;
+            } else {
+              cj = cands[j] else #outOfBounds -> def_p;
+              hit = match poly_sub(rem1, cj, limit) {
+                #spSome(rem2) -> is_const_nonneg(rem2),
+                #spNone -> false,
+              };
+              if hit {
+                ip' = true;
+              };
+              iops' = ops2;
+              j' = j + 1;
+            };
+          };
+          proved' = inner.ip;
+          ops' = inner.iops;
+          ok' = inner.iok;
+        },
+      };
+    };
+  }.proved
+}

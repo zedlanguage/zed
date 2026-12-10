@@ -1,0 +1,328 @@
+//! Independent tiny-TCB rewrite-rule kernel verifying built-in algebraic rules (`1..=19`, `100`) and
+//! policy-authorized custom `Grade::Proved` rules for `verify.egraph_verify`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/rules.rs 1-to-1.
+
+import verify.egraph_verify.custom_rules.{match_custom_rule};
+
+import verify.egraph_verify.error.{EGraphVerifyError, RuleMismatchErr, StepPairErr};
+
+import verify.egraph_verify.eval.{StepCheckRes, StepVerifyCtx, check_step_safety};
+
+import verify.egraph_verify.policy.{CertPat, VerifiedCustomRule, VerifyPolicy};
+
+import verify.egraph_verify.rules_match.{match_builtin_rule};
+
+import verify.egraph_verify.term.{CertNode, CertSort, OptCertSort, TotalityFact, cert_ac_tag};
+
+import verify.egraph_verify.types.{
+  CertRewriteSafety,
+  CertRuleGuard,
+  flag_approx_or_reals_bit,
+  flag_distributive_bit,
+  flag_exact_boolean_bitwise_bit,
+  flag_exact_integer_bit,
+  law_flags_contains,
+  safety_max,
+};
+
+import verify.egraph_verify.uf.{ec_uf_class_float, ec_uf_class_sort, unify_sorts};
+
+import zir.arr.{get_bool, get_int};
+
+/// Step metadata bundled for [verify_rule_step].
+///
+/// ## Fields
+/// - [step_idx]: proof step index.
+/// - [lhs]: left term handle.
+/// - [rhs]: right term handle.
+/// - [rule_id]: built-in or custom rule id.
+/// - [forward]: `true` for LHS->RHS orientation.
+/// - [claimed_safety]: claimed secret safety class.
+struct RuleStepArgs {
+  step_idx: int,
+  lhs: int,
+  rhs: int,
+  rule_id: int,
+  forward: bool,
+  claimed_safety: CertRewriteSafety,
+}
+
+/// Trusted built-in or custom rule guard metadata.
+///
+/// ## Fields
+/// - [safety]: minimum required safety class.
+/// - [guard]: domain guard.
+/// - [has_flag]: `true` when `required_flag_bit` is set.
+/// - [required_flag_bit]: required `CertLawFlags` bitmask when [has_flag] is `true`.
+local struct RuleMeta {
+  safety: CertRewriteSafety,
+  guard: CertRuleGuard,
+  has_flag: bool,
+  required_flag_bit: int,
+}
+
+/// Looks up trusted metadata for built-in rule [rule_id].
+///
+/// ## Params
+/// - [rule_id]: rule identifier.
+/// - [forward]: direction flag (rule 16 needs distributive bit in reverse).
+///
+/// ## Returns
+/// `#some(RuleMeta)` for `1..=19`, `100`, or `#none`.
+local builtin_rule_meta(rule_id: int, forward: bool) -> #none | #some(RuleMeta) {
+  int_f = flag_exact_integer_bit();
+  bit_f = flag_exact_boolean_bitwise_bit();
+  flt_f = flag_approx_or_reals_bit();
+  dist_f = flag_distributive_bit();
+  if rule_id == 1 || rule_id == 2 || rule_id == 4 || rule_id == 5 || rule_id == 6 || rule_id == 7 {
+    #some(
+      RuleMeta(safety: #crsSecretSafe, guard: #crgNonFloatClass, has_flag: true, required_flag_bit: int_f),
+    )
+  } else if rule_id == 16 {
+    fb = if forward then int_f else dist_f;
+    #some(RuleMeta(safety: #crsSecretSafe, guard: #crgNonFloatClass, has_flag: true, required_flag_bit: fb))
+  } else if rule_id == 3 {
+    #some(
+      RuleMeta(safety: #crsPublicOnly, guard: #crgNonFloatClass, has_flag: true, required_flag_bit: int_f),
+    )
+  } else if rule_id == 8 || rule_id == 9 || rule_id == 11 || rule_id == 13 {
+    #some(RuleMeta(safety: #crsSecretSafe, guard: #crgAlways, has_flag: true, required_flag_bit: bit_f))
+  } else if rule_id == 10 {
+    #some(
+      RuleMeta(safety: #crsSecretSafe, guard: #crgNonFloatClass, has_flag: true, required_flag_bit: bit_f),
+    )
+  } else if rule_id == 12 || rule_id == 14 || rule_id == 15 {
+    #some(RuleMeta(safety: #crsPublicOnly, guard: #crgAlways, has_flag: true, required_flag_bit: bit_f))
+  } else if rule_id >= 17 && rule_id <= 19 {
+    #some(
+      RuleMeta(safety: #crsSecretSafe, guard: #crgFloatClassOnly, has_flag: true, required_flag_bit: flt_f),
+    )
+  } else if rule_id == 100 {
+    #some(
+      RuleMeta(safety: #crsSecretSafe, guard: #crgNonFloatClass, has_flag: true, required_flag_bit: dist_f),
+    )
+  } else { #none }
+}
+
+/// Checks rule law-flag authorization, secret safety, and float/`Wipe` guards.
+///
+/// ## Params
+/// - [ctx]: shared step context.
+/// - [args]: rule step arguments.
+/// - [meta]: rule guard metadata.
+///
+/// ## Returns
+/// `#ok` or `#err(EGraphVerifyError)`.
+local verify_rule_guards(ctx: StepVerifyCtx, args: RuleStepArgs, meta: RuleMeta) -> StepCheckRes {
+  if meta.has_flag && !law_flags_contains(ctx.flags, meta.required_flag_bit) {
+    #err(#egUnauthorizedLawFlags(meta.required_flag_bit, ctx.flags.bits))
+  } else {
+    eff = safety_max(args.claimed_safety, meta.safety);
+    match check_step_safety(ctx, args.step_idx, args.lhs, args.rhs, eff) {
+      #err(e) -> #err(e),
+      #ok -> {
+        any_flt = get_bool(ctx.ta.float_tainted, args.lhs, false)
+          || get_bool(ctx.ta.float_tainted, args.rhs, false)
+          || ec_uf_class_float(ctx.uf, args.lhs)
+          || ec_uf_class_float(ctx.uf, args.rhs);
+        any_wipe = get_bool(ctx.ta.has_wipe, args.lhs, false) || get_bool(ctx.ta.has_wipe, args.rhs, false);
+        pair = StepPairErr(step: args.step_idx, lhs: args.lhs, rhs: args.rhs);
+        match meta.guard {
+          #crgAlways -> #ok,
+          #crgNonFloatClass -> if any_flt then #err(#egFloatTaintViolation(pair)) else #ok,
+          #crgFloatClassOnly -> if !any_flt then #err(#egFloatTaintViolation(pair)) else #ok,
+          #crgNoWipeInMatched -> if any_wipe then #err(#egWipeElisionViolation(pair)) else #ok,
+        }
+      },
+    }
+  }
+}
+
+/// Tests whether [tid] may fault in [ctx].
+///
+/// ## Params
+/// - [ctx]: step context.
+/// - [tid]: term handle.
+///
+/// ## Returns
+/// `true` iff `totality[tid] == #tfMayFault`.
+local term_may_fault(ctx: StepVerifyCtx, tid: int) -> bool {
+  def_tot: TotalityFact = #tfTotal;
+  tf: TotalityFact = ctx.ta.totality[tid] else #outOfBounds -> def_tot;
+  match tf { #tfMayFault -> true, #tfTotal -> false }
+}
+
+/// Checks carrier sort, discarded-operand totality, and finite-float requirements for built-in rule [args].
+///
+/// ## Params
+/// - [ctx]: step context.
+/// - [args]: rule step arguments.
+/// - [src]: matched source term handle.
+///
+/// ## Returns
+/// `#ok` or `#err(EGraphVerifyError)`.
+local verify_builtin_carrier_totality_and_finiteness(
+  ctx: StepVerifyCtx,
+  args: RuleStepArgs,
+  src: int,
+) -> StepCheckRes {
+  pair = StepPairErr(step: args.step_idx, lhs: args.lhs, rhs: args.rhs);
+  req_sort: OptCertSort = if args.rule_id >= 1 && args.rule_id <= 10
+    || args.rule_id == 16
+    || args.rule_id == 100 { #some(#csInt) } else if args.rule_id == 11 || args.rule_id == 12 {
+    #some(#csBool)
+  } else if args.rule_id >= 17 && args.rule_id <= 19 { #some(#csF64) } else { #none };
+  sort_bad = match req_sort {
+    #none -> false,
+    #some(req) -> {
+      ls = ec_uf_class_sort(ctx.uf, args.lhs);
+      rs = ec_uf_class_sort(ctx.uf, args.rhs);
+      u1 = match unify_sorts(ls, req) { #none -> true, #some(_) -> false };
+      u2 = match unify_sorts(rs, req) { #none -> true, #some(_) -> false };
+      u1 || u2
+    },
+  };
+  if sort_bad { #err(#egSortMismatch(pair)) } else {
+    def_nd: CertNode = #cnConstBool(false);
+    sn: CertNode = ctx.terms[src] else #outOfBounds -> def_nd;
+    disc_fault = match sn {
+      #cnAcMulti(a) -> if (args.rule_id == 3 || args.rule_id == 12) && a.args.len == 2 {
+        term_may_fault(ctx, get_int(a.args, 0, 0)) || term_may_fault(ctx, get_int(a.args, 1, 0))
+      } else if args.rule_id == 10 && cert_ac_tag(a.op) == 5 && a.args.len == 2 {
+        term_may_fault(ctx, get_int(a.args, 0, 0))
+      } else { false },
+      #cnBinary(b) -> if args.rule_id == 4 || args.rule_id == 19 {
+        match b.op { #cbSub -> term_may_fault(ctx, b.lhs), _ -> false }
+      } else { false },
+      #cnCtSelect(s) -> if args.rule_id == 13 { term_may_fault(ctx, s.cond) } else if args.rule_id == 14 {
+        term_may_fault(ctx, s.else_val)
+      } else if args.rule_id == 15 { term_may_fault(ctx, s.then_val) } else { false },
+      _ -> false,
+    };
+    if disc_fault { #err(#egTotalityViolation(pair)) } else {
+      nonfin_bad = if args.rule_id == 19 {
+        match sn {
+          #cnBinary(b) -> match b.op {
+            #cbSub -> get_bool(ctx.ta.may_be_nan_or_inf, b.lhs, false),
+            _ -> false,
+          },
+          _ -> false,
+        }
+      } else { false };
+      if nonfin_bad then #err(#egNonFiniteFloatViolation(pair)) else #ok
+    }
+  }
+}
+
+/// Checks whether built-in `CtSelect` rule `13..=15` discarded a `Wipe` operand.
+///
+/// ## Params
+/// - [terms]: term arena.
+/// - [has_wipe]: per-term `Wipe` flags.
+/// - [rule_id]: built-in rule id.
+/// - [src]: source term handle.
+///
+/// ## Returns
+/// `true` iff a `Wipe` operand was discarded.
+local discarded_builtin_wipe(terms: [CertNode], has_wipe: [bool], rule_id: int, src: int) -> bool {
+  def_nd: CertNode = #cnConstBool(false);
+  sn: CertNode = terms[src] else #outOfBounds -> def_nd;
+  match sn {
+    #cnCtSelect(s) -> if rule_id == 13 { get_bool(has_wipe, s.cond, false) } else if rule_id == 14 {
+      get_bool(has_wipe, s.else_val, false)
+    } else if rule_id == 15 { get_bool(has_wipe, s.then_val, false) } else { false },
+    _ -> false,
+  }
+}
+
+/// Looks up a caller-authorized [VerifiedCustomRule] by [rule_id].
+///
+/// ## Params
+/// - [rules]: policy custom rules.
+/// - [rule_id]: target rule identifier.
+///
+/// ## Returns
+/// `#some(rule)` or `#none`.
+local find_custom_rule(rules: [VerifiedCustomRule], rule_id: int) -> #none | #some(VerifiedCustomRule) {
+  empty_pat = CertPat(nodes: [], root: 0);
+  def_r = VerifiedCustomRule(
+    rule_id: -1,
+    lhs: empty_pat,
+    rhs: empty_pat,
+    safety: #crsPublicOnly,
+    guard: #crgAlways,
+    required_flag_bit: #none,
+  );
+  found = loop i {
+    initial .idx = -1;
+    while i < rules.len && idx < 0;
+    r = rules[i] else #outOfBounds -> def_r;
+    if r.rule_id == rule_id {
+      idx' = i;
+    };
+  }.idx;
+  if found >= 0 then #some(rules[found] else #outOfBounds -> def_r) else #none
+}
+
+/// Independently verifies one `CertJustification::Rule` step against the trusted built-in rule kernel
+/// (`1..=19`, `100`) or caller-authorized `policy.custom_rules`.
+///
+/// Mirrors `crates/zed-verify/src/egraph_verify/rules.rs::verify_rule_step`.
+///
+/// ## Params
+/// - [ctx]: shared step verification context.
+/// - [policy]: caller verification policy.
+/// - [args]: rule step arguments.
+///
+/// ## Returns
+/// `#ok` or `#err(EGraphVerifyError)`.
+verify_rule_step(ctx: StepVerifyCtx, policy: VerifyPolicy, args: RuleStepArgs) -> StepCheckRes {
+  pair = StepPairErr(step: args.step_idx, lhs: args.lhs, rhs: args.rhs);
+  if get_bool(ctx.ta.has_wipe, args.lhs, false) != get_bool(ctx.ta.has_wipe, args.rhs, false) {
+    #err(#egWipeElisionViolation(pair))
+  } else {
+    src = if args.forward then args.lhs else args.rhs;
+    dst = if args.forward then args.rhs else args.lhs;
+    match builtin_rule_meta(args.rule_id, args.forward) {
+      #some(spec) -> match verify_rule_guards(ctx, args, spec) {
+        #err(e) -> #err(e),
+        #ok -> if !match_builtin_rule(ctx.terms, args.rule_id, src, dst) {
+          #err(
+            #egRuleMismatch(
+              RuleMismatchErr(step: args.step_idx, rule_id: args.rule_id, lhs: args.lhs, rhs: args.rhs),
+            ),
+          )
+        } else {
+          match verify_builtin_carrier_totality_and_finiteness(ctx, args, src) {
+            #err(e) -> #err(e),
+            #ok -> if discarded_builtin_wipe(ctx.terms, ctx.ta.has_wipe, args.rule_id, src) {
+              #err(#egWipeElisionViolation(pair))
+            } else { #ok },
+          }
+        },
+      },
+      #none -> match find_custom_rule(policy.custom_rules, args.rule_id) {
+        #none -> #err(#egUnknownRule(args.step_idx, args.rule_id)),
+        #some(custom) -> {
+          (has_flag, req_bit) = match custom.required_flag_bit { #some(b) -> (true, b), #none -> (false, 0) };
+          meta = RuleMeta(safety: custom.safety, guard: custom.guard, has_flag:, required_flag_bit: req_bit);
+          match verify_rule_guards(ctx, args, meta) {
+            #err(e) -> #err(e),
+            #ok -> match match_custom_rule(ctx.terms, ctx.ta, custom, src, dst) {
+              #cmMatched -> #ok,
+              #cmWipeElided -> #err(#egWipeElisionViolation(pair)),
+              #cmNonTotalElided -> #err(#egTotalityViolation(pair)),
+              #cmNonFiniteElided -> #err(#egNonFiniteFloatViolation(pair)),
+              #cmNoMatch -> #err(
+                #egRuleMismatch(
+                  RuleMismatchErr(step: args.step_idx, rule_id: args.rule_id, lhs: args.lhs, rhs: args.rhs),
+                ),
+              ),
+            },
+          }
+        },
+      },
+    }
+  }
+}

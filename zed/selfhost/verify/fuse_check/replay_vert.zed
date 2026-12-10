@@ -1,0 +1,464 @@
+//! Strictly `O(V + E)` vertical producer-consumer fusion replay and stage-chain verification.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/replay_vert.rs; the producer walk lives in `replay_vert_chain`
+//! and the chain record [VerticalChain] in `replay_base`.
+
+import verify.cert.{FusionCert};
+
+import verify.cert_codec_enc.{builder_tag};
+
+import verify.fuse_check.analyze_loop.{check_loop_len_guard_exclusive};
+
+import verify.fuse_check.analyze_types.{
+  AnalyzedNode,
+  CountedLoop,
+  HighNode,
+  high_op_consumer_builder_kind,
+  high_op_src,
+  loop_role_builder_kind,
+  loop_role_preserves_unique_reuse,
+};
+
+import verify.fuse_check.emit_core.{emit_guarded_theta, emit_source_elem, emit_source_setup, source_kind_of};
+
+import verify.fuse_check.emit_stages.{emit_pipeline_body};
+
+import verify.fuse_check.error.{FuseCheckContext, FuseCheckError, replay_mismatch};
+
+import verify.fuse_check.index.{VerifyIndex, index_node_span};
+
+import verify.fuse_check.index_edits.{
+  EditBatch,
+  edit_batch_mark_dead,
+  edit_batch_new,
+  edit_batch_resolve,
+  edit_batch_substitute,
+};
+
+import verify.fuse_check.replay_base.{
+  ReplayedFusion,
+  ThetaSlots,
+  VertEmitOut,
+  VerticalChain,
+  finish_replay,
+  mark_all_dead,
+  slot_unique_flags,
+};
+
+import verify.fuse_check.replay_high.{emit_vertical_high};
+
+import verify.fuse_check.replay_vert_chain.{collect_vertical_chain, sort_highs_desc, sort_thetas_desc};
+
+import verify.fuse_check.roles_ext.{check_order_compatible};
+
+import zir.arr.{get_int, sort_ints};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{ZirModule};
+
+/// Consumers of one step, each list sorted by descending `(region, pos_in_region)`.
+///
+/// ## Fields
+/// - [thetas]: Counted-loop consumers.
+/// - [highs]: High-ZIR consumers.
+struct SortedConsumers { thetas: [CountedLoop], highs: [HighNode] }
+
+/// State threaded through the per-consumer replay loops of [replay_vertical].
+///
+/// ## Fields
+/// - [module]: Module being rewritten.
+/// - [batch]: Active [EditBatch].
+/// - [claimed]: Set of producer `NodeId`s already consumed by a chain.
+/// - [pre_thetas]: Pre-compaction fused `Theta`s with their slot uniqueness.
+/// - [deforested]: Total producers removed.
+/// - [all_affine]: `true` while every chain layout is affine.
+/// - [all_unique]: `true` while every consumer preserves unique reuse.
+struct VertState {
+  module: ZirModule,
+  batch: EditBatch,
+  claimed: Map(int, bool),
+  pre_thetas: [ThetaSlots],
+  deforested: int,
+  all_affine: bool,
+  all_unique: bool,
+}
+
+/// Replays one vertical fusion step from the pre-fusion module.
+///
+/// Mirrors `replay_vert::replay_vertical`: `Theta` consumers are fused first, then High-ZIR consumers, each
+/// in descending `(region, pos_in_region)` order; every certificate producer must be claimed by a chain.
+///
+/// ## Params
+/// - [before]: Pre-fusion [ZirModule].
+/// - [idx]: [VerifyIndex] of [before].
+/// - [fusion]: Declared [FusionCert].
+/// - [ctx]: Active [FuseCheckContext].
+/// - [prod_map]: Analyzed producers keyed by `NodeId`.
+/// - [cons_map]: Analyzed consumers keyed by `NodeId`.
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok(ReplayedFusion)` or `#err(FuseCheckError)`.
+replay_vertical(
+  before: ZirModule,
+  idx: VerifyIndex,
+  fusion: FusionCert,
+  ctx: FuseCheckContext,
+  prod_map: Map(int, AnalyzedNode),
+  cons_map: Map(int, AnalyzedNode),
+  step_idx: int,
+) -> #ok(ReplayedFusion) | #err(FuseCheckError) = match collect_sorted_consumers(fusion, cons_map) {
+  #err(e) -> #err(e),
+  #ok(cs) -> {
+    st0 = VertState(
+      module: before,
+      batch: edit_batch_new(before),
+      claimed: Map(),
+      pre_thetas: [],
+      deforested: 0,
+      all_affine: true,
+      all_unique: true,
+    );
+    // Theta consumers first, then High-ZIR consumers, sharing the claimed-producer set.
+    th = loop i {
+      initial res: #ok(VertState) | #err(FuseCheckError) = #ok(st0);
+      while i < cs.thetas.len && res is #ok;
+      c = cs.thetas[i] else #outOfBounds -> #none;
+      res' = match res {
+        #err(e) -> #err(e),
+        #ok(st) -> match c {
+          #none -> #ok(st),
+          cl -> replay_theta_consumer(before, idx, ctx, prod_map, cl, st, step_idx),
+        },
+      };
+      res
+    };
+    hi = loop j {
+      initial res = th;
+      while j < cs.highs.len && res is #ok;
+      h = cs.highs[j] else #outOfBounds -> #none;
+      res' = match res {
+        #err(e) -> #err(e),
+        #ok(st) -> match h {
+          #none -> #ok(st),
+          hn -> replay_high_consumer(before, idx, prod_map, hn, st, step_idx),
+        },
+      };
+      res
+    };
+    match hi {
+      #err(e) -> #err(e),
+      #ok(st) -> if st.claimed.len != prod_map.len {
+        #err(replay_mismatch(step_idx, "unconsumed producer node listed in fusion certificate"))
+      } else {
+        finish_replay(
+          st.module,
+          st.batch,
+          st.pre_thetas,
+          st.deforested,
+          st.all_affine,
+          st.all_unique,
+          step_idx,
+        )
+      },
+    }
+  },
+};
+
+/// Folds one emitted fused `Theta` into the replay state.
+///
+/// ## Params
+/// - [st]: Current [VertState].
+/// - [claimed]: Claimed set after collecting the chain.
+/// - [o]: [VertEmitOut] of the fused `Theta`.
+///
+/// ## Returns
+/// Updated [VertState].
+local absorb_emit(st: VertState, claimed: Map(int, bool), o: VertEmitOut) -> VertState = st with {
+  module = o.module,
+  batch = o.batch,
+  claimed = claimed,
+  pre_thetas = st.pre_thetas.push(ThetaSlots(node: o.theta_nid, slots: o.slot_unique)),
+  deforested = st.deforested + o.chain.producer_nodes.len,
+  all_affine = st.all_affine && o.chain.layout.is_affine,
+  all_unique = st.all_unique && o.u_pres,
+};
+
+/// Collects and fuses the chain feeding one `Theta` consumer.
+///
+/// ## Params
+/// - [before]: Pre-fusion [ZirModule].
+/// - [idx]: [VerifyIndex] of [before].
+/// - [ctx]: Active [FuseCheckContext].
+/// - [prod_map]: Analyzed producers.
+/// - [cl]: Consumer [CountedLoop].
+/// - [st]: Current [VertState].
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok(VertState)` or `#err(FuseCheckError)`.
+local replay_theta_consumer(
+  before: ZirModule,
+  idx: VerifyIndex,
+  ctx: FuseCheckContext,
+  prod_map: Map(int, AnalyzedNode),
+  cl: CountedLoop,
+  st: VertState,
+  step_idx: int,
+) -> #ok(VertState) | #err(FuseCheckError) = match check_loop_len_guard_exclusive(idx, cl) {
+  #err(e) -> #err(e),
+  #ok -> match collect_vertical_chain(
+    before,
+    idx,
+    prod_map,
+    cl.region,
+    cl.src,
+    cl.src_internal_uses,
+    st.claimed,
+    step_idx,
+  ) {
+    #err(e) -> #err(e),
+    #ok(co) -> match emit_vertical_theta(st.module, idx, cl, co.chain, ctx, st.batch, step_idx) {
+      #err(e) -> #err(e),
+      #ok(o) -> #ok(absorb_emit(st, co.claimed, o)),
+    },
+  },
+};
+
+/// Collects and fuses the chain feeding one High-ZIR consumer.
+///
+/// ## Params
+/// - [before]: Pre-fusion [ZirModule].
+/// - [idx]: [VerifyIndex] of [before].
+/// - [prod_map]: Analyzed producers.
+/// - [hn]: Consumer [HighNode].
+/// - [st]: Current [VertState].
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok(VertState)` or `#err(FuseCheckError)`.
+local replay_high_consumer(
+  before: ZirModule,
+  idx: VerifyIndex,
+  prod_map: Map(int, AnalyzedNode),
+  hn: HighNode,
+  st: VertState,
+  step_idx: int,
+) -> #ok(VertState) | #err(FuseCheckError) = match collect_vertical_chain(
+  before,
+  idx,
+  prod_map,
+  hn.region,
+  high_op_src(hn.op),
+  1,
+  st.claimed,
+  step_idx,
+) {
+  #err(e) -> #err(e),
+  #ok(co) -> match emit_vertical_high(st.module, idx, hn, co.chain, st.batch, step_idx) {
+    #err(e) -> #err(e),
+    #ok(o) -> #ok(absorb_emit(st, co.claimed, o)),
+  },
+};
+
+/// Splits [cons_map] into `Theta` and High-ZIR consumers, checks each builder kind, and sorts both lists.
+///
+/// Mirrors `replay_vert::collect_sorted_consumers`. Consumers are visited in ascending `NodeId` order, so the
+/// first builder mismatch reported is deterministic.
+///
+/// ## Params
+/// - [fusion]: Declared [FusionCert].
+/// - [cons_map]: Analyzed consumers keyed by `NodeId`.
+///
+/// ## Returns
+/// `#ok(SortedConsumers)` or `#err(#builderMismatch)`.
+local collect_sorted_consumers(fusion: FusionCert, cons_map: Map(int, AnalyzedNode)) -> #ok(SortedConsumers)
+  | #err(FuseCheckError) {
+  keys = sort_ints(cons_map.keys());
+  res = loop i {
+    initial out: #ok(SortedConsumers) | #err(FuseCheckError) = #ok(SortedConsumers(thetas: [], highs: []));
+    while i < keys.len && out is #ok;
+    a = cons_map.get(get_int(keys, i, -1)) else #notFound -> #none;
+    out' = match out {
+      #err(e) -> #err(e),
+      #ok(sc) -> match a {
+        #none -> #ok(sc),
+        #loopNode(cl) -> {
+          inferred = loop_role_builder_kind(cl.role);
+          if builder_tag(inferred) != builder_tag(fusion.builder) {
+            #err(#builderMismatch(fusion.builder, inferred))
+          } else { #ok(sc with { thetas = sc.thetas.push(cl) }) }
+        },
+        #highNode(hn) -> {
+          inferred = high_op_consumer_builder_kind(hn.op);
+          if builder_tag(inferred) != builder_tag(fusion.builder) {
+            #err(#builderMismatch(fusion.builder, inferred))
+          } else { #ok(sc with { highs = sc.highs.push(hn) }) }
+        },
+      },
+    };
+    out
+  };
+  match res {
+    #err(e) -> #err(e),
+    #ok(sc) -> #ok(SortedConsumers(thetas: sort_thetas_desc(sc.thetas), highs: sort_highs_desc(sc.highs))),
+  }
+}
+
+/// Checks that a `Theta` consumer may read the chain output.
+///
+/// Mirrors `replay_vert::check_theta_consumer_compat`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [batch]: Active [EditBatch].
+/// - [consumer]: Consumer [CountedLoop].
+/// - [chain]: Verified [VerticalChain].
+/// - [ctx]: Active [FuseCheckContext].
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok` or `#err(FuseCheckError)`.
+local check_theta_consumer_compat(
+  m: ZirModule,
+  batch: EditBatch,
+  consumer: CountedLoop,
+  chain: VerticalChain,
+  ctx: FuseCheckContext,
+  step_idx: int,
+) -> #ok | #err(FuseCheckError) {
+  if !chain.index_preserving && consumer.uses_idx_in_body {
+    return #err(
+      #keyValidityViolation(
+        consumer.outer_node,
+        "consumer reads induction index after index-shifting producer",
+      ),
+    );
+  };
+  if !consumer.is_guarded && chain.may_shrink_to_empty {
+    return #err(replay_mismatch(step_idx, "unguarded Theta consumer follows a shrinking producer"));
+  };
+  // The reordering producer defaults to the first producer when none was recorded.
+  reord = match chain.first_reordering { #some(n) -> n, #none -> get_int(chain.producer_nodes, 0, -1) };
+  ord = if chain.order_preserving then #ok else check_order_compatible(
+    consumer.role,
+    reord,
+    consumer.outer_node,
+    ctx,
+  );
+  match ord {
+    #err(e) -> #err(e),
+    #ok -> match source_kind_of(m, edit_batch_resolve(batch, chain.root_src)) {
+      #none -> #err(replay_mismatch(step_idx, "unsupported root source collection type")),
+      #some(kind) -> if kind is #map && consumer.uses_idx_in_body {
+        #err(#keyValidityViolation(consumer.outer_node, "consumer reads ordinal index over Map root source"))
+      } else { #ok },
+    },
+  }
+}
+
+/// Adjusts the first accumulator fact's alias class for the consumer's unique-reuse behavior.
+///
+/// ## Params
+/// - [consumer]: Consumer [CountedLoop].
+/// - [u_pres]: `true` when the consumer role preserves unique reuse.
+///
+/// ## Returns
+/// Accumulator facts with slot 0 adjusted.
+local adjust_first_alias(consumer: CountedLoop, u_pres: bool) -> [EdgeFact] {
+  first = consumer.acc_facts[0] else #outOfBounds -> #none;
+  match first {
+    #none -> consumer.acc_facts,
+    f -> {
+      // A non-preserving non-merger role demotes a unique slot to shared.
+      nf = if u_pres { f with { alias = #unique } } else if f.alias is #unique
+        && !(consumer.role is #merger) { f with { alias = #shared } } else { f };
+      consumer.acc_facts.set(0, nf) else #outOfBounds -> []
+    },
+  }
+}
+
+/// Replays fusion of a vertical chain into one `Theta` consumer.
+///
+/// Mirrors `replay_vert::emit_vertical_theta`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [VerifyIndex] of the pre-fusion module.
+/// - [consumer]: Consumer [CountedLoop].
+/// - [chain]: Verified [VerticalChain].
+/// - [ctx]: Active [FuseCheckContext].
+/// - [batch]: Active [EditBatch].
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok(VertEmitOut)` or `#err(FuseCheckError)`.
+local emit_vertical_theta(
+  m: ZirModule,
+  idx: VerifyIndex,
+  consumer: CountedLoop,
+  chain: VerticalChain,
+  ctx: FuseCheckContext,
+  batch: EditBatch,
+  step_idx: int,
+) -> #ok(VertEmitOut) | #err(FuseCheckError) = match check_theta_consumer_compat(
+  m,
+  batch,
+  consumer,
+  chain,
+  ctx,
+  step_idx,
+) {
+  #err(e) -> #err(e),
+  #ok -> {
+    span = index_node_span(m, consumer.outer_node);
+    setup = emit_source_setup(m, batch, consumer.region, consumer.outer_node, chain.root_src, span);
+    match setup.iter {
+      #none -> #err(replay_mismatch(step_idx, "cannot emit source setup for root collection")),
+      #some(it) -> {
+        u_pres = loop_role_preserves_unique_reuse(consumer.role);
+        acc_facts = adjust_first_alias(consumer, u_pres);
+        slot_unique = slot_unique_flags(acc_facts);
+        stages = chain.stages;
+        terminal = #thetaLoop(consumer);
+        g = emit_guarded_theta(
+          setup.module,
+          setup.batch,
+          consumer.region,
+          consumer.outer_node,
+          it,
+          consumer.acc_inits,
+          acc_facts,
+          span,
+          (mm, b, body, idx_param, acc_params) -> {
+            e = emit_source_elem(mm, b, body, it, idx_param, span);
+            emit_pipeline_body(
+              e.module,
+              e.batch,
+              idx,
+              body,
+              idx_param,
+              e.first,
+              e.second,
+              acc_params,
+              acc_facts,
+              stages,
+              terminal,
+              span,
+            )
+          },
+        );
+        // Each consumer result is replaced by the matching fused output (zip semantics).
+        b1 = loop i {
+          initial b = g.batch;
+          while i < consumer.out_vals.len && i < g.outs.len;
+          b' = edit_batch_substitute(b, get_int(consumer.out_vals, i, -1), get_int(g.outs, i, -1));
+          b
+        };
+        b2 = mark_all_dead(edit_batch_mark_dead(b1, consumer.outer_node), chain.producer_nodes);
+        #ok(VertEmitOut(module: g.module, batch: b2, theta_nid: g.theta_nid, slot_unique:, u_pres:, chain:))
+      },
+    }
+  },
+};

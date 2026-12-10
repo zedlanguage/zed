@@ -1,0 +1,287 @@
+//! Core fixed-precision binary dyadic rational representation ($\text{mant} \cdot 2^{\text{exp}}$), sticky
+//! overflow sentinel, arithmetic shifts, normalization, and total ordering.
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor/dyadic.rs (representation, normalization `norm_lo`/`norm_hi`, and
+//! total `Ord` including sticky overflow) 1-to-1.
+
+import verify.codec_int.{int_abs, int_bit_len, int_cmp, int_div_floor, int_sign, safe_shl, safe_shr};
+
+/// Target mantissa bit width (`53`, so $|mant| \le 2^{53}$ and $mant^2$ fits in `i128`).
+///
+/// ## Returns
+/// Mantissa width `53`.
+dyadic_mant_bits() -> int = 53;
+
+/// Maximum safe binary exponent (`16384`, strictly below `u16::MAX`).
+///
+/// ## Returns
+/// Exponent cap `16384`.
+dyadic_max_safe_exp() -> int = 16384;
+
+/// Negative exponent export cap (`2048`) for outward `Rat` conversion of tiny dyadics.
+///
+/// ## Returns
+/// Negative export cap `2048`.
+dyadic_max_rat_neg_exp() -> int = 2048;
+
+/// Sticky overflow sentinel exponent (`i32::MAX = 2147483647`).
+///
+/// ## Returns
+/// Sentinel exponent `2147483647`.
+dyadic_overflow_exp() -> int = 2147483647;
+
+/// Exact fixed-precision dyadic rational $\text{mant} \cdot 2^{\text{exp}}$ or sticky overflow.
+///
+/// ## Fields
+/// - [mant]: signed mantissa with $|mant| \le 2^{53}$ (or `0` for zero / overflow).
+/// - [exp]: binary exponent with $|exp| \le 16384$, or `2147483647` for sticky overflow.
+struct Dyadic { mant: int, exp: int }
+
+/// Optional [Dyadic] value.
+///
+/// ## Variants
+/// - [#none]: absent dyadic value (e.g. exact or fixed formats without a float finite cap).
+/// - [#some(Dyadic)]: present dyadic value.
+type OptDyadic = #none | #some(Dyadic);
+
+/// Returns canonical dyadic zero $0 \cdot 2^0$.
+///
+/// Mirrors `Dyadic::ZERO`.
+///
+/// ## Returns
+/// Zero [Dyadic].
+dyadic_zero() -> Dyadic = Dyadic(mant: 0, exp: 0);
+
+/// Returns canonical dyadic one $1 \cdot 2^0$.
+///
+/// Mirrors `Dyadic::ONE`.
+///
+/// ## Returns
+/// Unit [Dyadic].
+dyadic_one() -> Dyadic = Dyadic(mant: 1, exp: 0);
+
+/// Returns canonical dyadic minus one $-1 \cdot 2^0$.
+///
+/// ## Returns
+/// Negative unit [Dyadic].
+dyadic_neg_one() -> Dyadic = Dyadic(mant: -1, exp: 0);
+
+/// Returns the sticky fail-closed overflow sentinel (`Dyadic(mant: 0, exp: 2147483647)`).
+///
+/// Mirrors `Dyadic::OVERFLOW`.
+///
+/// ## Returns
+/// Sticky overflow [Dyadic].
+dyadic_overflow() -> Dyadic = Dyadic(mant: 0, exp: dyadic_overflow_exp());
+
+/// Returns exact power of two $1 \cdot 2^{\text{exp}}$.
+///
+/// Mirrors `Dyadic::pow2`.
+///
+/// ## Params
+/// - [exp]: binary exponent.
+///
+/// ## Returns
+/// Dyadic $2^{\text{exp}}$.
+dyadic_pow2(exp: int) -> Dyadic = Dyadic(mant: 1, exp:);
+
+/// Returns `true` iff [d] is the sticky overflow sentinel (`d.exp > 16384`).
+///
+/// Mirrors `Dyadic::is_overflow`.
+///
+/// ## Params
+/// - [d]: dyadic operand.
+///
+/// ## Returns
+/// `true` when [d] has overflowed.
+dyadic_is_overflow(d: Dyadic) -> bool = d.exp > dyadic_max_safe_exp();
+
+/// Returns `true` iff [d] is finite and equal to zero.
+///
+/// Mirrors `Dyadic::is_zero`.
+///
+/// ## Params
+/// - [d]: dyadic operand.
+///
+/// ## Returns
+/// `true` iff `!dyadic_is_overflow(d) && d.mant == 0`.
+dyadic_is_zero(d: Dyadic) -> bool = !dyadic_is_overflow(d) && d.mant == 0;
+
+/// Returns `true` iff [d] is finite and strictly positive.
+///
+/// Mirrors `Dyadic::is_positive`.
+///
+/// ## Params
+/// - [d]: dyadic operand.
+///
+/// ## Returns
+/// `true` iff `!dyadic_is_overflow(d) && d.mant > 0`.
+dyadic_is_positive(d: Dyadic) -> bool = !dyadic_is_overflow(d) && d.mant > 0;
+
+/// Returns `true` iff [d] is finite and strictly negative.
+///
+/// Mirrors `Dyadic::is_negative`.
+///
+/// ## Params
+/// - [d]: dyadic operand.
+///
+/// ## Returns
+/// `true` iff `!dyadic_is_overflow(d) && d.mant < 0`.
+dyadic_is_negative(d: Dyadic) -> bool = !dyadic_is_overflow(d) && d.mant < 0;
+
+/// Negates [d], preserving sticky overflow.
+///
+/// Mirrors `Dyadic::neg`.
+///
+/// ## Params
+/// - [d]: dyadic operand.
+///
+/// ## Returns
+/// `-d`, or `dyadic_overflow()` if [d] overflowed.
+dyadic_neg(d: Dyadic) -> Dyadic {
+  if dyadic_is_overflow(d) then dyadic_overflow() else Dyadic(mant: -d.mant, exp: d.exp)
+}
+
+/// Returns absolute value `|d|`, preserving sticky overflow.
+///
+/// Mirrors `Dyadic::abs`.
+///
+/// ## Params
+/// - [d]: dyadic operand.
+///
+/// ## Returns
+/// `|d|`, or `dyadic_overflow()` if [d] overflowed.
+dyadic_abs(d: Dyadic) -> Dyadic {
+  if dyadic_is_overflow(d) { dyadic_overflow() } else if d.mant < 0 { dyadic_neg(d) } else { d }
+}
+
+/// Exact arithmetic right shift $\lfloor x / 2^{\text{sh}} \rfloor$ matching Rust signed `x >> sh`.
+///
+/// Uses logical shift for `x >= 0` and exact floor division by $2^{\text{sh}}$ for `x < 0` so negative values
+/// always round toward $-\infty$.
+///
+/// ## Params
+/// - [x]: signed integer to shift.
+/// - [sh]: non-negative shift count (`<= 0` returns [x]).
+///
+/// ## Returns
+/// Arithmetic floor quotient $\lfloor x / 2^{\text{sh}} \rfloor$.
+int_ashr(x: int, sh: int) -> int {
+  if sh <= 0 { x } else if x >= 0 { safe_shr(x, sh) } else {
+    int_div_floor(x, safe_shl(1, sh)) else #divByZero -> 0
+  }
+}
+
+/// Exact signed left shift $x \cdot 2^{\text{sh}}$ safe for both positive and negative [x].
+///
+/// ## Params
+/// - [x]: signed integer to scale.
+/// - [sh]: non-negative shift count (`<= 0` returns [x]).
+///
+/// ## Returns
+/// Exact integer $x \cdot 2^{\text{sh}}$.
+int_shl_signed(x: int, sh: int) -> int = if sh > 0 then x * safe_shl(1, sh) else x;
+
+/// Counts trailing zero bits in a nonzero signed integer [n] (matching Rust `i64::trailing_zeros`).
+///
+/// ## Params
+/// - [n]: nonzero signed integer.
+///
+/// ## Returns
+/// Largest $t \ge 0$ such that $2^t \mid n$.
+local dyadic_trailing_zeros(n: int) -> int {
+  loop {
+    initial cur = int_abs(n);
+    initial .tz = 0;
+    while cur > 0 && bitAnd(cur, 1) == 0;
+    cur' = shr(cur, 1);
+    tz' = tz + 1;
+  }.tz
+}
+
+/// Normalizes exact integer value $p \cdot 2^{\text{exp}}$ into a 53-bit [Dyadic] rounded downward toward
+/// $-\infty$, returning sticky overflow when MSB exceeds `16384`.
+///
+/// Mirrors `Dyadic::norm_lo` bit-for-bit across positive, negative, zero, subnormal, and overflow boundaries.
+///
+/// ## Params
+/// - [p]: signed exact mantissa product or sum.
+/// - [exp]: signed binary exponent.
+///
+/// ## Returns
+/// Normalized [Dyadic] $\le p \cdot 2^{\text{exp}}$, or `dyadic_overflow()`.
+dyadic_norm_lo(p: int, exp: int) -> Dyadic {
+  if p == 0 { dyadic_zero() } else {
+    // Truncate excess bits above 53 toward `-inf` via arithmetic floor right shift.
+    bits = int_bit_len(p);
+    sh = if bits > dyadic_mant_bits() then bits - dyadic_mant_bits() else 0;
+    q = int_ashr(p, sh);
+    e = exp + sh;
+    // Strip trailing zeros so canonical mantissa is odd whenever finite and un-clamped.
+    tz = dyadic_trailing_zeros(q);
+    mant = int_ashr(q, tz);
+    final_e = e + tz;
+    msb = final_e + int_bit_len(mant);
+    max_e = dyadic_max_safe_exp();
+    if msb > max_e { dyadic_overflow() } else if final_e < -max_e {
+      if msb < -max_e {
+        // Underflow below `2^{-16384}` rounds down to `-2^{-16384}` if negative, else `0`.
+        if mant < 0 then Dyadic(mant: -1, exp: -max_e) else dyadic_zero()
+      } else {
+        sh_under = -max_e - final_e;
+        shifted = int_ashr(mant, sh_under);
+        if shifted == 0 then dyadic_zero() else Dyadic(mant: shifted, exp: -max_e)
+      }
+    } else { Dyadic(mant:, exp: final_e) }
+  }
+}
+
+/// Normalizes exact integer value $p \cdot 2^{\text{exp}}$ into a 53-bit [Dyadic] rounded upward toward
+/// $+\infty$, returning sticky overflow on exponent overflow.
+///
+/// Mirrors `Dyadic::norm_hi`.
+///
+/// ## Params
+/// - [p]: signed exact mantissa product or sum.
+/// - [exp]: signed binary exponent.
+///
+/// ## Returns
+/// Normalized [Dyadic] $\ge p \cdot 2^{\text{exp}}$, or `dyadic_overflow()`.
+dyadic_norm_hi(p: int, exp: int) -> Dyadic = dyadic_neg(dyadic_norm_lo(-p, exp));
+
+/// Compares two [Dyadic] values [a] and [b] by total order (`OVERFLOW` strictly greater than finite).
+///
+/// Mirrors `impl Ord for Dyadic` in `crates/zed-verify/src/fptaylor/dyadic.rs` 1-to-1.
+///
+/// ## Params
+/// - [a]: first dyadic operand.
+/// - [b]: second dyadic operand.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+dyadic_cmp(a: Dyadic, b: Dyadic) -> int {
+  oa = dyadic_is_overflow(a);
+  ob = dyadic_is_overflow(b);
+  if oa && ob { 0 } else if oa { 1 } else if ob { -1 } else {
+    sa = int_sign(a.mant);
+    sb = int_sign(b.mant);
+    if sa != sb { int_cmp(sa, sb) } else if sa == 0 { 0 } else {
+      // Compare most significant bit positions first to avoid large shifts.
+      ma = a.exp + int_bit_len(a.mant);
+      mb = b.exp + int_bit_len(b.mant);
+      if ma != mb { if sa > 0 then int_cmp(ma, mb) else int_cmp(mb, ma) } else if a.exp >= b.exp {
+        int_cmp(int_shl_signed(a.mant, a.exp - b.exp), b.mant)
+      } else { int_cmp(a.mant, int_shl_signed(b.mant, b.exp - a.exp)) }
+    }
+  }
+}
+
+/// Checks exact structural equality of two [Dyadic] records [a] and [b].
+///
+/// ## Params
+/// - [a]: first dyadic operand.
+/// - [b]: second dyadic operand.
+///
+/// ## Returns
+/// `true` iff `a.mant == b.mant && a.exp == b.exp`.
+dyadic_eq(a: Dyadic, b: Dyadic) -> bool = a.mant == b.mant && a.exp == b.exp;

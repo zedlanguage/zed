@@ -1,0 +1,424 @@
+//! Producer-chain collection for vertical fusion replay: the backward producer walk, per-producer stage
+//! Mirrors: crates/zed-verify/src/fuse_check/replay_vert.rs construction, and the descending consumer sort.
+//!
+//! Mirrors `ChainAccum`, `collect_vertical_chain`, `step_chain_producer`, `step_high_producer`, and the
+//! consumer ordering of `collect_sorted_consumers` from `crates/zed-verify/src/fuse_check/replay_vert.rs`.
+
+import verify.fuse_check.analyze_loop.{check_loop_len_guard_exclusive};
+
+import verify.fuse_check.analyze_types.{AnalyzedNode, CountedLoop, HighNode};
+
+import verify.fuse_check.emit_stages_base.{HighDiscardStage, HighReindexStage, ProducerStage};
+
+import verify.fuse_check.error.{FuseCheckError, replay_mismatch};
+
+import verify.fuse_check.guards_algebra.{
+  LayoutFlags,
+  layout_flags_merge,
+  layout_flags_none,
+  reindex_is_strictly_order_preserving,
+  remap_layout_flags,
+};
+
+import verify.fuse_check.index.{VerifyIndex, idx_producer, idx_use_count};
+
+import verify.fuse_check.replay_base.{VerticalChain, verify_stage_properties};
+
+import zir.arr.{get_int, sort_ints};
+
+import zir.ir.{ZirModule};
+
+/// Chain accumulator mirroring `replay_vert::ChainAccum`.
+///
+/// ## Fields
+/// - [rev_stages]: Stages in walk order (consumer side first).
+/// - [producer_nodes]: Producer `NodeId`s in walk order.
+/// - [layout]: Merged reindex [LayoutFlags].
+/// - [order_preserving]: `true` while no stage reorders elements.
+/// - [first_reordering]: First reordering reindex `NodeId`, when any.
+struct ChainAccum {
+  rev_stages: [ProducerStage],
+  producer_nodes: [int],
+  layout: LayoutFlags,
+  order_preserving: bool,
+  first_reordering: #some(int) | #none,
+}
+
+/// One step result of the chain walk: the accumulator and the next source with its expected use count.
+///
+/// ## Fields
+/// - [acc]: Updated [ChainAccum].
+/// - [next_val]: Next source `ValueId`.
+/// - [next_uses]: Expected use count of [next_val].
+struct ChainStep { acc: ChainAccum, next_val: int, next_uses: int }
+
+/// Chain-walk loop state of [collect_vertical_chain].
+///
+/// ## Fields
+/// - [acc]: Current [ChainAccum].
+/// - [cur_val]: Current source `ValueId`.
+/// - [cur_uses]: Expected use count of [cur_val].
+/// - [seen]: Set of visited source `ValueId`s.
+/// - [claimed]: Set of claimed producer `NodeId`s.
+/// - [done]: `true` once the walk stops.
+/// - [err]: First error, when any.
+struct ChainWalk {
+  acc: ChainAccum,
+  cur_val: int,
+  cur_uses: int,
+  seen: Map(int, bool),
+  claimed: Map(int, bool),
+  done: bool,
+  err: #some(FuseCheckError) | #none,
+}
+
+/// A verified chain plus the claimed-producer set after collecting it.
+///
+/// ## Fields
+/// - [chain]: Verified [VerticalChain].
+/// - [claimed]: Updated claimed-producer set.
+struct ChainOut { chain: VerticalChain, claimed: Map(int, bool) }
+
+/// Returns the stable descending-order permutation of `(regions[i], poss[i])`.
+///
+/// Each pair is encoded as `(region * w + pos) * n + (n - 1 - i)` with `w = max(pos) + 1`, so one ascending
+/// integer sort read backward gives descending keys with ties kept in input order, like the stable
+/// `sort_by_key(Reverse(..))` of the Rust code.
+///
+/// ## Params
+/// - [regions]: `RegionId` per entry.
+/// - [poss]: Position in region per entry.
+///
+/// ## Returns
+/// Entry indices in descending key order.
+local desc_order(regions: [int], poss: [int]) -> [int] {
+  n = regions.len;
+  // Width of the position field: one more than the largest position.
+  w = loop i {
+    initial mx = 0;
+    while i < n;
+    p = get_int(poss, i, 0);
+    mx' = if p > mx then p else mx;
+    mx + 1
+  };
+  enc = loop i {
+    initial out = [];
+    while i < n;
+    out' = out.push((get_int(regions, i, 0) * w + get_int(poss, i, 0)) * n + (n - 1 - i));
+    out
+  };
+  sorted = sort_ints(enc);
+  // Reading the sorted codes backward yields descending keys; the low digit recovers the index.
+  loop k {
+    initial perm = [];
+    while k < n;
+    code = get_int(sorted, n - 1 - k, 0);
+    low = code mod n else #divByZero -> 0;
+    perm' = perm.push(n - 1 - low);
+    perm
+  }
+}
+
+/// Sorts `Theta` consumers by descending `(region, pos_in_region)`.
+///
+/// ## Params
+/// - [xs]: Consumer [CountedLoop]s.
+///
+/// ## Returns
+/// Sorted consumers.
+sort_thetas_desc(xs: [CountedLoop]) -> [CountedLoop] {
+  regions = loop i {
+    initial out = [];
+    while i < xs.len;
+    c = xs[i] else #outOfBounds -> #none;
+    out' = match c { #none -> out, cl -> out.push(cl.region) };
+    out
+  };
+  poss = loop i {
+    initial out = [];
+    while i < xs.len;
+    c = xs[i] else #outOfBounds -> #none;
+    out' = match c { #none -> out, cl -> out.push(cl.pos_in_region) };
+    out
+  };
+  perm = desc_order(regions, poss);
+  loop k {
+    initial out = [];
+    while k < perm.len;
+    c = xs[get_int(perm, k, -1)] else #outOfBounds -> #none;
+    out' = match c { #none -> out, cl -> out.push(cl) };
+    out
+  }
+}
+
+/// Sorts High-ZIR consumers by descending `(region, pos_in_region)`.
+///
+/// ## Params
+/// - [xs]: Consumer [HighNode]s.
+///
+/// ## Returns
+/// Sorted consumers.
+sort_highs_desc(xs: [HighNode]) -> [HighNode] {
+  regions = loop i {
+    initial out = [];
+    while i < xs.len;
+    h = xs[i] else #outOfBounds -> #none;
+    out' = match h { #none -> out, hn -> out.push(hn.region) };
+    out
+  };
+  poss = loop i {
+    initial out = [];
+    while i < xs.len;
+    h = xs[i] else #outOfBounds -> #none;
+    out' = match h { #none -> out, hn -> out.push(hn.pos_in_region) };
+    out
+  };
+  perm = desc_order(regions, poss);
+  loop k {
+    initial out = [];
+    while k < perm.len;
+    h = xs[get_int(perm, k, -1)] else #outOfBounds -> #none;
+    out' = match h { #none -> out, hn -> out.push(hn) };
+    out
+  }
+}
+
+/// Walks producers backward from [start_src] and verifies the resulting stage chain.
+///
+/// Mirrors `replay_vert::collect_vertical_chain`: the walk follows each source to its producer while the
+/// producer is listed in [prod_map]; a producer already claimed, or a source with extra uses, escapes.
+///
+/// ## Params
+/// - [before]: Pre-fusion [ZirModule].
+/// - [idx]: [VerifyIndex] of [before].
+/// - [prod_map]: Analyzed producers.
+/// - [rid]: Consumer `RegionId`.
+/// - [start_src]: Consumer source `ValueId`.
+/// - [start_uses]: Expected use count of [start_src].
+/// - [claimed]: Claimed-producer set.
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok(ChainOut)` or `#err(FuseCheckError)`.
+collect_vertical_chain(
+  before: ZirModule,
+  idx: VerifyIndex,
+  prod_map: Map(int, AnalyzedNode),
+  rid: int,
+  start_src: int,
+  start_uses: int,
+  claimed: Map(int, bool),
+  step_idx: int,
+) -> #ok(ChainOut) | #err(FuseCheckError) {
+  acc0 = ChainAccum(
+    rev_stages: [],
+    producer_nodes: [],
+    layout: layout_flags_none(),
+    order_preserving: true,
+    first_reordering: #none,
+  );
+  walk = loop {
+    initial w: ChainWalk = ChainWalk(
+      acc: acc0,
+      cur_val: start_src,
+      cur_uses: start_uses,
+      seen: Map(),
+      claimed:,
+      done: false,
+      err: #none,
+    );
+    while !w.done;
+    w' = chain_walk_step(before, idx, prod_map, rid, w, step_idx);
+    w
+  };
+  match walk.err {
+    #some(e) -> #err(e),
+    #none -> if walk.acc.rev_stages.len == 0 {
+      #err(replay_mismatch(step_idx, "consumer has no matching producer chain in certificate"))
+    } else {
+      stages = reverse_stages(walk.acc.rev_stages);
+      match verify_stage_properties(stages, step_idx) {
+        #err(e) -> #err(e),
+        #ok(props) -> #ok(
+          ChainOut(
+            chain: VerticalChain(
+              root_src: walk.cur_val,
+              stages:,
+              producer_nodes: walk.acc.producer_nodes,
+              layout: walk.acc.layout,
+              index_preserving: props.idx_ok,
+              key_valid: props.key_ok,
+              order_preserving: walk.acc.order_preserving,
+              first_reordering: walk.acc.first_reordering,
+              may_shrink_to_empty: props.may_shrink,
+            ),
+            claimed: walk.claimed,
+          ),
+        ),
+      }
+    },
+  }
+}
+
+/// Returns [xs] in reverse order.
+///
+/// ## Params
+/// - [xs]: Stages in walk order.
+///
+/// ## Returns
+/// Stages in execution order.
+local reverse_stages(xs: [ProducerStage]) -> [ProducerStage] = loop i {
+  initial out = [];
+  while i < xs.len;
+  s = xs[xs.len - 1 - i] else #outOfBounds -> #none;
+  out' = match s { #none -> out, stg -> out.push(stg) };
+  out
+};
+
+/// Advances the chain walk by one producer.
+///
+/// One iteration of the `while seen_vals.insert(cur_val)` loop of `collect_vertical_chain`.
+///
+/// ## Params
+/// - [before]: Pre-fusion [ZirModule].
+/// - [idx]: [VerifyIndex] of [before].
+/// - [prod_map]: Analyzed producers.
+/// - [rid]: Consumer `RegionId`.
+/// - [w]: Current [ChainWalk].
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// Next [ChainWalk]; `done` is set on a stop or an error.
+local chain_walk_step(
+  before: ZirModule,
+  idx: VerifyIndex,
+  prod_map: Map(int, AnalyzedNode),
+  rid: int,
+  w: ChainWalk,
+  step_idx: int,
+) -> ChainWalk = if w.seen.contains(w.cur_val) { w with { done = true } } else {
+  w1 = w with { seen = w.seen.set(w.cur_val, true) };
+  match idx_producer(idx, w.cur_val) {
+    #none -> w1 with { done = true },
+    #some(pn) -> {
+      found = prod_map.get(pn) else #notFound -> #none;
+      match found {
+        #none -> w1 with { done = true },
+        an -> if w1.claimed.contains(pn) || idx_use_count(idx, w.cur_val) != w.cur_uses {
+          w1 with { done = true, err = #some(#escapingIntermediate(w.cur_val)) }
+        } else {
+          w2 = w1 with { claimed = w1.claimed.set(pn, true) };
+          match step_chain_producer(before, idx, prod_map, rid, an, w2.acc, step_idx) {
+            #err(e) -> w2 with { done = true, err = #some(e) },
+            #ok(cs) -> w2 with { acc = cs.acc, cur_val = cs.next_val, cur_uses = cs.next_uses },
+          }
+        },
+      }
+    },
+  }
+};
+
+/// Appends one analyzed producer to the chain.
+///
+/// Mirrors `replay_vert::step_chain_producer`.
+///
+/// ## Params
+/// - [before]: Pre-fusion [ZirModule].
+/// - [idx]: [VerifyIndex] of [before].
+/// - [prod_map]: Analyzed producers.
+/// - [rid]: Consumer `RegionId`.
+/// - [analyzed]: Producer [AnalyzedNode].
+/// - [acc]: Current [ChainAccum].
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok(ChainStep)` or `#err(FuseCheckError)`.
+local step_chain_producer(
+  before: ZirModule,
+  idx: VerifyIndex,
+  prod_map: Map(int, AnalyzedNode),
+  rid: int,
+  analyzed: AnalyzedNode,
+  acc: ChainAccum,
+  step_idx: int,
+) -> #ok(ChainStep) | #err(FuseCheckError) = match analyzed {
+  #loopNode(pl) -> if pl.region != rid || !(pl.role is #appender) || pl.out_vals.len != 1 {
+    #err(
+      replay_mismatch(
+        step_idx,
+        "intermediate producer must be a single-output Appender loop in the same region",
+      ),
+    )
+  } else {
+    acc1 = acc with {
+      producer_nodes = acc.producer_nodes.push(pl.outer_node),
+      rev_stages = acc.rev_stages.push(#thetaApp(pl)),
+    };
+    // A producer fed by another listed producer must also own its length guard.
+    prev_listed = match idx_producer(idx, pl.src) { #some(prev) -> prod_map.contains(prev), #none -> false };
+    chk = if prev_listed then check_loop_len_guard_exclusive(idx, pl) else #ok;
+    match chk {
+      #err(e) -> #err(e),
+      #ok -> #ok(ChainStep(acc: acc1, next_val: pl.src, next_uses: pl.src_internal_uses)),
+    }
+  },
+  #highNode(ph) -> step_high_producer(before, rid, ph, acc, step_idx),
+};
+
+/// Appends one High-ZIR producer to the chain.
+///
+/// Mirrors `replay_vert::step_high_producer`.
+///
+/// ## Params
+/// - [before]: Pre-fusion [ZirModule].
+/// - [rid]: Consumer `RegionId`.
+/// - [ph]: Producer [HighNode].
+/// - [acc]: Current [ChainAccum].
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok(ChainStep)` or `#err(FuseCheckError)`.
+local step_high_producer(before: ZirModule, rid: int, ph: HighNode, acc: ChainAccum, step_idx: int) -> #ok(
+  ChainStep,
+)
+  | #err(FuseCheckError) = if ph.region != rid {
+  #err(replay_mismatch(step_idx, "High-ZIR producer must reside in the consumer region"))
+} else {
+  is_array_out = ph.out_fact.ty is #array;
+  match ph.op {
+    #reindex(src, key_fn, val_fn, info) -> {
+      flags = remap_layout_flags(info);
+      reorders = !reindex_is_strictly_order_preserving(before, src, info);
+      // Only the first reordering producer is recorded.
+      first = match acc.first_reordering {
+        #some(n) -> #some(n),
+        #none -> if reorders then #some(ph.node) else #none,
+      };
+      stage = HighReindexStage(
+        node: ph.node,
+        key_fn:,
+        val_fn:,
+        info:,
+        affine_stride_ok: flags.linear_stride_eligible,
+        is_array_out:,
+      );
+      acc1 = acc with {
+        layout = layout_flags_merge(acc.layout, flags),
+        order_preserving = acc.order_preserving && !reorders,
+        first_reordering = first,
+        producer_nodes = acc.producer_nodes.push(ph.node),
+        rev_stages = acc.rev_stages.push(#highReindex(stage)),
+      };
+      #ok(ChainStep(acc: acc1, next_val: src, next_uses: 1))
+    },
+    #discard(src, pred_fn, pred_arity) -> {
+      stage = HighDiscardStage(node: ph.node, pred_fn:, pred_arity:, is_array_out:);
+      acc1 = acc with {
+        producer_nodes = acc.producer_nodes.push(ph.node),
+        rev_stages = acc.rev_stages.push(#highDiscard(stage)),
+      };
+      #ok(ChainStep(acc: acc1, next_val: src, next_uses: 1))
+    },
+    _ -> #err(replay_mismatch(step_idx, "Group/PrefixScan cannot act as an intermediate vertical producer")),
+  }
+};

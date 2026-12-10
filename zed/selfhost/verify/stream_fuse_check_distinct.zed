@@ -1,0 +1,210 @@
+//! Independent Phase-3 (`ElideDistinct`) soundness verifier and deterministic replayer.
+//!
+//! Mirrors: crates/zed-verify/src/stream_fuse_check_fuse.rs
+//!
+//! Re-derives upstream distinctness conservation directly from the plan (via `Source.initially_distinct`,
+//! `Distinct`, non-impure `Where`/`Delay`, and pair-injective `Map` stages carrying sound remap-conservation
+//! witnesses) and compacts elided `Distinct` stages via [compact_with_redirects].
+
+import ds.id.{fill_ints, set_int};
+
+import verify.stream_fuse_check_types.{
+  OptStageId,
+  ReplayPlanRes,
+  StreamFuseCheckError,
+  StreamFuseStep,
+  compact_with_redirects,
+  opt_stage_id_eq,
+  opt_stream_witness_eq,
+  stream_fuse_step_default,
+  stream_stage_default,
+};
+
+import zir.arr.{get_int};
+
+import zir.stream_ir.{StreamPlan, preserves_key_uniqueness, stream_witness_is_sound_for_distinct_elision};
+
+import zir.stream_ir_ops.{stream_effect_is_impure, stream_map_is_pair_injective};
+
+/// Independently derived distinctness status for one stage in a Phase-3 plan.
+///
+/// ## Fields
+/// - [is_distinct]: `true` when the stage's output is provably distinct (weights in `{0, 1}`).
+/// - [witness_stage]: optional nearest upstream `Map` stage supplying the injectivity witness.
+local struct DistinctFlag { is_distinct: bool, witness_stage: OptStageId }
+
+/// Verified `(distinct_stage_idx, upstream_stage_id)` pair for one `ElideDistinct` step.
+///
+/// ## Fields
+/// - [d_i]: zero-based index of the elided `Distinct` stage.
+/// - [upstream]: stage id replacing [d_i] in all downstream consumers.
+local struct ElideTarget { d_i: int, upstream: int }
+
+/// Result of [verify_elide_distinct_step].
+local type VerifyElideRes = #ok(ElideTarget) | #err(StreamFuseCheckError);
+
+/// Independently computes per-stage distinctness conservation flags across [plan] in `O(V)`.
+///
+/// ## Params
+/// - [plan]: validated Phase-3 input plan.
+///
+/// ## Returns
+/// Dense array of [DistinctFlag] indexed by stage id.
+local compute_independent_distinct_flags(plan: StreamPlan) -> [DistinctFlag] {
+  n = plan.stages.len;
+  def_s = stream_stage_default();
+  def_df = DistinctFlag(is_distinct: false, witness_stage: #none);
+  loop idx {
+    initial .flags: [DistinctFlag] = [];
+    while idx < n;
+    stage = plan.stages[idx] else #outOfBounds -> def_s;
+    flag = match stage.kind {
+      #source(_, initially_distinct) -> DistinctFlag(is_distinct: initially_distinct, witness_stage: #none),
+      #distinct(_) -> DistinctFlag(is_distinct: true, witness_stage: #none),
+      #whereFilter(inp, _) -> if !stream_effect_is_impure(stage.effect) && inp < idx {
+        flags[inp] else #outOfBounds -> def_df
+      } else { def_df },
+      #delay(inp, _) -> if !stream_effect_is_impure(stage.effect) && inp < idx {
+        flags[inp] else #outOfBounds -> def_df
+      } else { def_df },
+      #map(m) -> {
+        up = flags[m.input] else #outOfBounds -> def_df;
+        wit_sound = match m.witness {
+          #none -> false,
+          #some(w) -> stream_witness_is_sound_for_distinct_elision(w),
+        };
+        if up.is_distinct
+          && !stream_effect_is_impure(stage.effect)
+          && stream_map_is_pair_injective(m.op)
+          && preserves_key_uniqueness(m.invertibility)
+          && wit_sound { DistinctFlag(is_distinct: true, witness_stage: #some(stage.id)) } else { def_df }
+      },
+      _ -> def_df,
+    };
+    flags' = flags.push(flag);
+  }.flags
+}
+
+/// Verifies a single Phase-3 `ElideDistinct` step against [plan] and [guaranteed_distinct].
+///
+/// ## Params
+/// - [plan]: Phase-3 input plan.
+/// - [guaranteed_distinct]: independently derived distinctness table.
+/// - [redirect]: current redirect table (`-1` = not yet elided).
+/// - [step]: candidate certificate step.
+/// - [step_idx]: zero-based global step index for diagnostics.
+///
+/// ## Returns
+/// `#ok(ElideTarget)` or `#err(StreamFuseCheckError)`.
+local verify_elide_distinct_step(
+  plan: StreamPlan,
+  guaranteed_distinct: [DistinctFlag],
+  redirect: [int],
+  step: StreamFuseStep,
+  step_idx: int,
+) -> VerifyElideRes {
+  n = plan.stages.len;
+  def_s = stream_stage_default();
+  def_df = DistinctFlag(is_distinct: false, witness_stage: #none);
+  match step.kind {
+    #elideDistinct(ed) -> {
+      d_i = ed.distinct_stage;
+      u_i = ed.upstream_stage;
+      if d_i < 0 || d_i >= n || u_i < 0 || u_i >= n || get_int(redirect, d_i, -1) >= 0 {
+        #err(
+          #invalidDistinctElision(step_idx, "distinct or upstream stage id out of bounds or already elided"),
+        )
+      } else {
+        d_st = plan.stages[d_i] else #outOfBounds -> def_s;
+        is_target_distinct = !stream_effect_is_impure(d_st.effect)
+          && match d_st.kind { #distinct(inp) -> inp == u_i, _ -> false };
+        if !is_target_distinct {
+          #err(
+            #invalidDistinctElision(step_idx, "target stage is impure or not Distinct over upstream_stage"),
+          )
+        } else {
+          flag = guaranteed_distinct[u_i] else #outOfBounds -> def_df;
+          if !flag.is_distinct {
+            #err(
+              #invalidDistinctElision(
+                step_idx,
+                "upstream stage is not provably distinct under remap conservation",
+              ),
+            )
+          } else {
+            match ed.witness_stage {
+              #some(w_id) -> {
+                w_st = if w_id >= 0 && w_id <= u_i { plan.stages[w_id] else #outOfBounds -> def_s } else {
+                  def_s
+                };
+                valid_map = opt_stage_id_eq(flag.witness_stage, #some(w_id))
+                  && w_id >= 0
+                  && w_id <= u_i
+                  && !stream_effect_is_impure(w_st.effect)
+                  && match w_st.kind {
+                    #map(m) -> stream_map_is_pair_injective(m.op)
+                      && preserves_key_uniqueness(m.invertibility)
+                      && opt_stream_witness_eq(m.witness, ed.witness)
+                      && match m.witness {
+                        #none -> false,
+                        #some(w) -> stream_witness_is_sound_for_distinct_elision(w),
+                      },
+                    _ -> false,
+                  };
+                if !valid_map {
+                  #err(
+                    #invalidDistinctElision(
+                      step_idx,
+                      "witness_stage is off-chain or lacks a sound pair-injective witness",
+                    ),
+                  )
+                } else { #ok(ElideTarget(d_i:, upstream: u_i)) }
+              },
+              #none -> match ed.witness {
+                #some(_) -> #err(#invalidDistinctElision(step_idx, "witness provided without witness_stage")),
+                #none -> #ok(ElideTarget(d_i:, upstream: u_i)),
+              },
+            }
+          }
+        }
+      }
+    },
+    _ -> #err(#outOfOrderPhase(step_idx)),
+  }
+}
+
+/// Replays Phase-3 `ElideDistinct` steps `steps[start_idx..end_idx]` over [plan].
+///
+/// ## Params
+/// - [plan]: plan entering Phase 3.
+/// - [steps]: full certificate step array.
+/// - [start_idx]: inclusive start index of Phase-3 slice.
+/// - [end_idx]: exclusive end index of Phase-3 slice.
+///
+/// ## Returns
+/// `#ok(compacted_plan)` or `#err(StreamFuseCheckError)`.
+replay_phase_elide_distinct(
+  plan: StreamPlan,
+  steps: [StreamFuseStep],
+  start_idx: int,
+  end_idx: int,
+) -> ReplayPlanRes {
+  distinct_flags = compute_independent_distinct_flags(plan);
+  def_step = stream_fuse_step_default();
+  res = loop offset {
+    initial .redirect = fill_ints(plan.stages.len, -1);
+    initial .err: #ok | #err(StreamFuseCheckError) = #ok;
+    while start_idx + offset < end_idx && match err { #ok -> true, _ -> false };
+    step_idx = start_idx + offset;
+    step = steps[step_idx] else #outOfBounds -> def_step;
+    match verify_elide_distinct_step(plan, distinct_flags, redirect, step, step_idx) {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      #ok(t) -> {
+        redirect' = set_int(redirect, t.d_i, t.upstream);
+      },
+    };
+  };
+  match res.err { #err(e) -> #err(e), #ok -> #ok(compact_with_redirects(plan, res.redirect)) }
+}

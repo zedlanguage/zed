@@ -1,0 +1,297 @@
+//! Canonical goal inequality builders, anti-vacuity premise guards, and Farkas goal-replay helper for
+//! termination linear obligations.
+//!
+//! Mirrors the goal-construction and premise-validation half of `crates/zed-verify/src/termination_linear.rs`
+//! 1-to-1.
+//!
+//! Mirrors: crates/zed-verify/src/termination_linear.rs
+
+import verify.farkas.{verify_farkas};
+
+import verify.linear.{FarkasStep, LinearIneq, LinearTerm, linear_ineq_default, linear_ineq_is_contradiction};
+
+import verify.codec_int.{int_div_floor};
+
+import verify.termination.{AffineMeasure, AffineTerm, LinearObligationWitness};
+
+import verify.termination_error.{TerminationVerifyError};
+
+/// Unit verification outcome carrying `#ok` or a [TerminationVerifyError].
+type TermUnitRes = #ok | #err(TerminationVerifyError);
+
+/// Result of constructing a target [LinearIneq] (may fail on `u32` var overflow).
+type BuildIneqRes = #ok(LinearIneq) | #err(TerminationVerifyError);
+
+/// Checks exact structural equality of two [LinearIneq] rows (terms and bound).
+///
+/// ## Params
+/// - [a]: first sparse inequality.
+/// - [b]: second sparse inequality.
+///
+/// ## Returns
+/// `true` iff [a] and [b] have identical bounds and term lists.
+linear_ineq_eq(a: LinearIneq, b: LinearIneq) -> bool {
+  if a.bound != b.bound || a.terms.len != b.terms.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < a.terms.len && eq;
+      ta = a.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+      tb = b.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+      if ta.var != tb.var || ta.coeff != tb.coeff {
+        eq' = false;
+      };
+    }.eq
+  }
+}
+
+/// Builds the canonical floor goal inequality `-x[0] <= -lower_bound` (`x[0] >= lower_bound`).
+///
+/// Mirrors `crates/zed-verify/src/termination_linear.rs::floor_goal_ineq`.
+///
+/// ## Params
+/// - [lower_bound]: verified finite integer lower bound.
+///
+/// ## Returns
+/// Target [LinearIneq] `-1 * x[0] <= -lower_bound`.
+floor_goal_ineq_raw(lower_bound: int) -> LinearIneq = LinearIneq(
+  terms: [LinearTerm(var: 0, coeff: -1)],
+  bound: -lower_bound,
+);
+
+/// Builds the canonical difference goal inequality `-x[0] + x[1] <= rhs`.
+///
+/// Mirrors `crates/zed-verify/src/termination_linear.rs::diff_goal_ineq`.
+///
+/// ## Params
+/// - [rhs]: integer right-hand side (`-1` for strict decrease, `0` for weak preservation).
+///
+/// ## Returns
+/// Target [LinearIneq] `-1 * x[0] + 1 * x[1] <= rhs`.
+diff_goal_ineq_raw(rhs: int) -> LinearIneq = LinearIneq(
+  terms: [LinearTerm(var: 0, coeff: -1), LinearTerm(var: 1, coeff: 1)],
+  bound: rhs,
+);
+
+/// Builds the measure non-negativity goal `-M(x) <= 0` for [measure].
+///
+/// Mirrors `crates/zed-verify/src/termination_linear.rs::build_measure_floor_goal`.
+///
+/// ## Params
+/// - [measure]: canonical caller affine measure.
+///
+/// ## Returns
+/// Target [LinearIneq] with negated coefficients and `bound = measure.constant`.
+build_measure_floor_goal_raw(measure: AffineMeasure) -> LinearIneq {
+  // Rewrite `sum c_i * x_i + constant >= 0` as `sum (-c_i) * x_i <= constant`.
+  terms = loop i {
+    initial .out: [LinearTerm] = [];
+    while i < measure.terms.len;
+    t = measure.terms[i] else #outOfBounds -> AffineTerm(var: 0, coeff: 0);
+    out' = out.push(LinearTerm(var: t.var, coeff: -t.coeff));
+  }.out;
+  LinearIneq(terms:, bound: measure.constant)
+}
+
+/// Builds the measure decrease goal `M_callee(y) - M_caller(x) <= -1` over concatenated variables
+/// `[x_0..x_{caller_params-1}, y_0..y_{callee_params-1}]`.
+///
+/// Rejects `u32` variable-index overflow (`> 4294967295`) with `#malformedAffineMeasure`. Mirrors
+/// `crates/zed-verify/src/termination_linear.rs::build_measure_decrease_goal`.
+///
+/// ## Params
+/// - [caller_m]: caller affine measure over `0..<caller_params`.
+/// - [caller_params]: formal parameter count of the caller.
+/// - [callee_idx]: SCC member index of the callee (for error diagnostics).
+/// - [callee_m]: callee affine measure shifted by [caller_params].
+///
+/// ## Returns
+/// `#ok(goal)` or `#err(#malformedAffineMeasure)`.
+build_measure_decrease_goal_raw(
+  caller_m: AffineMeasure,
+  caller_params: int,
+  callee_idx: int,
+  callee_m: AffineMeasure,
+) -> BuildIneqRes {
+  // Phase 1: emit `-M_caller(x)` terms over `0..<caller_params`.
+  caller_terms = loop i {
+    initial .out: [LinearTerm] = [];
+    while i < caller_m.terms.len;
+    t = caller_m.terms[i] else #outOfBounds -> AffineTerm(var: 0, coeff: 0);
+    out' = out.push(LinearTerm(var: t.var, coeff: -t.coeff));
+  }.out;
+  // Phase 2: append `+M_callee(y)` shifted by `caller_params`, guarding `u32::MAX`.
+  st = loop i {
+    initial .out = caller_terms;
+    initial .err: TermUnitRes = #ok;
+    while i < callee_m.terms.len && match err { #ok -> true, #err(_) -> false };
+    t = callee_m.terms[i] else #outOfBounds -> AffineTerm(var: 0, coeff: 0);
+    shifted = caller_params + t.var;
+    if shifted < 0 || shifted > 4294967295 {
+      err' = #err(#malformedAffineMeasure(callee_idx, "caller and callee parameter indices overflow u32"));
+    } else {
+      out' = out.push(LinearTerm(var: shifted, coeff: t.coeff));
+    };
+  };
+  match st.err {
+    #err(e) -> #err(e),
+    #ok -> {
+      // Rewrite `M_callee(y) - M_caller(x) <= -1` as linear terms <= c_caller - c_callee - 1.
+      bound = caller_m.constant - callee_m.constant - 1;
+      #ok(LinearIneq(terms: st.out, bound:))
+    },
+  }
+}
+
+/// Returns `true` iff [premise] equals `k * goal` (including exact scaled RHS
+/// `premise.bound == k * goal.bound`) for some positive integer `k >= 1`.
+///
+/// Mirrors `crates/zed-verify/src/termination_linear.rs::is_tautological_copy_of`.
+///
+/// ## Params
+/// - [premise]: candidate premise inequality.
+/// - [goal]: expected target inequality.
+///
+/// ## Returns
+/// `true` when [premise] is an exact positive integer multiple of [goal].
+local is_tautological_copy_of(premise: LinearIneq, goal: LinearIneq) -> bool {
+  if premise.terms.len != goal.terms.len { false } else if premise.terms.len == 0 {
+    premise.bound == goal.bound
+  } else {
+    first_p = premise.terms[0] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+    first_g = goal.terms[0] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+    if first_p.var != first_g.var || first_g.coeff == 0 { false } else {
+      k = int_div_floor(first_p.coeff, first_g.coeff) else #divByZero -> 0;
+      if k <= 0 { false } else {
+        // Verify every sparse term scales by the exact same `k`, and the RHS matches.
+        terms_ok = loop i {
+          initial .ok = true;
+          while i < premise.terms.len && ok;
+          pt = premise.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+          gt = goal.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+          if pt.var != gt.var || gt.coeff * k != pt.coeff {
+            ok' = false;
+          };
+        }.ok;
+        terms_ok && goal.bound * k == premise.bound
+      }
+    }
+  }
+}
+
+/// Checks whether [witness]'s Farkas proof cites exactly one distinct premise ID and that cited premise is a
+/// tautological copy of [expected_goal].
+///
+/// Uses `O(1)` tracking (`distinct_count` in `0..=2` plus `sole_id`) without allocation.
+///
+/// ## Params
+/// - [witness]: linear obligation witness.
+/// - [expected_goal]: target inequality.
+///
+/// ## Returns
+/// `#ok` or `#err(#vacuousLinearPremise)`.
+local check_sole_cited_copy(witness: LinearObligationWitness, expected_goal: LinearIneq) -> TermUnitRes {
+  // Scan all steps tracking whether exactly one distinct premise index is cited.
+  st = loop i {
+    initial .distinct = 0;
+    initial .sole_id = -1;
+    while i < witness.cert.steps.len && distinct < 2;
+    def_step: FarkasStep = #negatedGoal;
+    step: FarkasStep = witness.cert.steps[i] else #outOfBounds -> def_step;
+    prem_id = match step { #premise(id) -> id, #negatedGoal -> -1, #combine(_) -> -1 };
+    if prem_id >= 0 {
+      if distinct == 0 {
+        distinct' = 1;
+        sole_id' = prem_id;
+      } else if distinct == 1 && prem_id != sole_id {
+        distinct' = 2;
+      };
+    };
+  };
+  if st.distinct == 1 && st.sole_id >= 0 && st.sole_id < witness.problem.premises.len {
+    p = witness.problem.premises[st.sole_id] else #outOfBounds -> linear_ineq_default();
+    if is_tautological_copy_of(p, expected_goal) {
+      #err(#vacuousLinearPremise("floor witness derives the goal solely from itself"))
+    } else { #ok }
+  } else { #ok }
+}
+
+/// Enforces non-vacuous premises on [witness] against [expected_goal].
+///
+/// Rejects unsatisfiable goals, empty premise lists, unsatisfiable premises, single-premise tautologies, and
+/// (when [reject_sole_cited_copy] is `true`) proofs citing only a tautological copy of the goal. Mirrors
+/// `crates/zed-verify/src/termination_linear.rs::check_non_vacuous_premises`.
+///
+/// ## Params
+/// - [witness]: linear obligation witness.
+/// - [expected_goal]: required target inequality.
+/// - [reject_sole_cited_copy]: `true` for floor obligations, `false` for step obligations.
+///
+/// ## Returns
+/// `#ok` or `#err(#vacuousLinearPremise)`.
+local check_non_vacuous_premises(
+  witness: LinearObligationWitness,
+  expected_goal: LinearIneq,
+  reject_sole_cited_copy: bool,
+) -> TermUnitRes {
+  if linear_ineq_is_contradiction(expected_goal) {
+    #err(#vacuousLinearPremise("linear goal is an unsatisfiable constant inequality"))
+  } else if witness.problem.premises.len == 0 {
+    #err(#vacuousLinearPremise("linear witness supplies no premises"))
+  } else {
+    // Reject any unsatisfiable constant premise `0 <= b` with `b < 0`.
+    has_contra = loop i {
+      initial .bad = false;
+      while i < witness.problem.premises.len && !bad;
+      p = witness.problem.premises[i] else #outOfBounds -> linear_ineq_default();
+      if linear_ineq_is_contradiction(p) {
+        bad' = true;
+      };
+    }.bad;
+    if has_contra {
+      #err(#vacuousLinearPremise("linear witness contains an unsatisfiable constant premise"))
+    } else if witness.problem.premises.len == 1 {
+      p0 = witness.problem.premises[0] else #outOfBounds -> linear_ineq_default();
+      if is_tautological_copy_of(p0, expected_goal) {
+        #err(#vacuousLinearPremise("linear witness assumes the goal itself as its sole premise"))
+      } else if reject_sole_cited_copy { check_sole_cited_copy(witness, expected_goal) } else { #ok }
+    } else if reject_sole_cited_copy { check_sole_cited_copy(witness, expected_goal) } else { #ok }
+  }
+}
+
+/// Verifies exact goal identity, non-vacuity, and `FarkasConclusion::EntailsGoal` replay for [witness]
+/// against [expected_goal].
+///
+/// Mirrors `crates/zed-verify/src/termination_linear.rs::verify_goal_witness`.
+///
+/// ## Params
+/// - [witness]: embedded Farkas witness `(problem, cert)`.
+/// - [expected_goal]: exact required goal inequality.
+/// - [reject_sole_cited_copy]: whether to reject citing only a copy of [expected_goal].
+/// - [detail]: diagnostic message emitted on goal mismatch.
+///
+/// ## Returns
+/// `#ok` or `#err(TerminationVerifyError)`.
+verify_goal_witness(
+  witness: LinearObligationWitness,
+  expected_goal: LinearIneq,
+  reject_sole_cited_copy: bool,
+  detail: Utf8String,
+) -> TermUnitRes {
+  goal_ok = match witness.problem.goal { #none -> false, #some(g) -> linear_ineq_eq(g, expected_goal) };
+  if !goal_ok { #err(#numericGoalMismatch(detail)) } else {
+    match check_non_vacuous_premises(witness, expected_goal, reject_sole_cited_copy) {
+      #err(e) -> #err(e),
+      #ok -> match verify_farkas(witness.problem, witness.cert) {
+        #err(fe) -> #err(#linearReplayFailed(fe)),
+        #ok(conc) -> match conc {
+          #entailsGoal -> #ok,
+          #infeasible -> #err(
+            #numericGoalMismatch(
+              "Farkas replay did not cite NegatedGoal (Infeasible instead of EntailsGoal)",
+            ),
+          ),
+        },
+      },
+    }
+  }
+}

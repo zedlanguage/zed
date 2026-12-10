@@ -1,0 +1,408 @@
+//! Table growth, emitted-node registration, substitution rewrites, and exact DAG reachability helpers for
+//! `incremental_edits`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/incremental_edits.rs
+//!
+//! Supporting submodule of `verify.law_replay.incremental_edits` implementing `grow_tables_for_emitted`,
+//! `register_emitted_node`, `rewrite_node_users`, `rewrite_region_results`, `mark_region_nodes_mutated`,
+//! `inc_reach_val`, and `dec_reach_val`.
+
+import ds.id.{set_bool, set_int};
+
+import verify.law_replay.btree_seq.{region_node_tree_is_live};
+
+import verify.law_replay.incremental_edits_tables.{
+  grow_int_buckets,
+  in_region_producer,
+  push_int_bucket,
+  push_region_result_user,
+  take_int_bucket,
+};
+
+import verify.law_replay.incremental_hash.{get_opt_digest};
+
+import verify.law_replay.incremental_state.{IncrementalReplayState};
+
+import verify.law_replay.incremental_state_arr.{
+  grow_bool_vec,
+  grow_int_vec,
+  grow_opt_digests,
+  update_region_unreached,
+};
+
+import verify.law_replay.index_batch.{ReplayBatch, replay_batch_is_dead};
+
+import verify.law_replay.index_emit.{set_region_slot};
+
+import verify.law_replay.keypath.{node_inputs_arr, node_outputs_arr};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.hash.util.{default_node, default_region};
+
+/// Output of [mark_region_nodes_mutated] carrying updated state and touched child-region worklist.
+///
+/// ## Fields
+/// - [state]: Updated [IncrementalReplayState].
+/// - [touched_child]: Deduplicated list of touched non-function child `RegionId`s.
+struct MarkRegionOut { state: IncrementalReplayState, touched_child: [int] }
+
+/// Output of [rewrite_node_users] carrying updated state and appended dirty nodes.
+///
+/// ## Fields
+/// - [state]: Updated [IncrementalReplayState].
+/// - [dirty_nodes]: Accumulated dirty `NodeId`s.
+struct RewriteUsersOut { state: IncrementalReplayState, dirty_nodes: [int] }
+
+/// Grows per-node and per-value side tables in [st] to match any newly emitted nodes and values.
+///
+/// Mirrors `IncrementalReplayState::grow_tables_for_emitted`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+///
+/// ## Returns
+/// Updated [IncrementalReplayState] with resized tables.
+grow_tables_for_emitted(st: IncrementalReplayState) -> IncrementalReplayState {
+  n_len = st.module.nodes.len;
+  v_len = st.module.values.len;
+  st1 = if st.idx.remap_by_node.len < n_len {
+    next_purity = st.idx.purity with { node_pure = grow_bool_vec(st.idx.purity.node_pure, n_len, true) };
+    next_idx = st.idx with {
+      remap_by_node = grow_int_vec(st.idx.remap_by_node, n_len, -1),
+      purity = next_purity,
+    };
+    st with {
+      idx = next_idx,
+      node_digests = grow_opt_digests(st.node_digests, n_len),
+      reach_count = grow_int_vec(st.reach_count, n_len, 0),
+    }
+  } else { st };
+  if st1.idx.value_producer.len < v_len {
+    next_idx = st1.idx with {
+      value_producer = grow_int_vec(st1.idx.value_producer, v_len, -1),
+      use_counts = grow_int_vec(st1.idx.use_counts, v_len, 0),
+      keypath_by_value = grow_int_vec(st1.idx.keypath_by_value, v_len, -1),
+      value_const = grow_int_vec(st1.idx.value_const, v_len, -1),
+    };
+    st1 with {
+      idx = next_idx,
+      value_users = grow_int_buckets(st1.value_users, v_len),
+      value_digests = grow_opt_digests(st1.value_digests, v_len),
+    }
+  } else { st1 }
+}
+
+/// Marks [rid] dirty in `region_nodes_dirty` and records non-function child regions in [touched_child].
+///
+/// Mirrors `IncrementalReplayState::mark_region_nodes_mutated`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [rid]: Mutated `RegionId`.
+/// - [touched_child]: Accumulated touched non-function child `RegionId`s.
+///
+/// ## Returns
+/// [MarkRegionOut] with updated state and touched child list.
+mark_region_nodes_mutated(st: IncrementalReplayState, rid: int, touched_child: [int]) -> MarkRegionOut {
+  next_dirty = set_bool(st.region_nodes_dirty, rid, true);
+  is_child = if rid >= 0 && rid < st.module.regions.len {
+    reg = st.module.regions[rid] else #outOfBounds -> default_region();
+    !(reg.kind is #function)
+  } else { false };
+  next_touched = if is_child && !contains_int(touched_child, rid) { touched_child.push(rid) } else {
+    touched_child
+  };
+  MarkRegionOut(state: st with { region_nodes_dirty = next_dirty }, touched_child: next_touched)
+}
+
+/// Increments intra-region DAG reachability for the producer of [vid] in [rid], updating `region_unreached`.
+///
+/// Mirrors `IncrementalReplayState::inc_reach_val`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [rid]: Target `RegionId`.
+/// - [vid]: Newly referenced `ValueId`.
+///
+/// ## Returns
+/// Updated [IncrementalReplayState].
+inc_reach_val(
+  st: IncrementalReplayState,
+  rid: int,
+  vid: int,
+) -> IncrementalReplayState = match in_region_producer(st.module, rid, vid) {
+  #none -> st,
+  #some(root) -> {
+    done = loop {
+      initial stk = [root];
+      initial .rc = st.reach_count;
+      initial .unr = st.region_unreached;
+      while stk.len > 0;
+      empty_stk: [int] = [];
+      (rest, nid) = stk.pop() else #empty -> (empty_stk, -1);
+      prev = get_int(rc, nid, 0);
+      rc' = set_int(rc, nid, prev + 1);
+      if prev == 0 {
+        unr' = match get_opt_digest(st.node_digests, nid) {
+          #none -> unr,
+          #some(nd) -> update_region_unreached(unr, rid, false, nd),
+        };
+        ins = node_inputs_arr(st.module, nid);
+        stk' = loop j {
+          initial .s = rest;
+          while j < ins.len;
+          inp = get_int(ins, j, -1);
+          s' = match in_region_producer(st.module, rid, inp) { #none -> s, #some(p) -> s.push(p) };
+        }.s;
+      } else {
+        stk' = rest;
+      };
+    };
+    st with { reach_count = done.rc, region_unreached = done.unr }
+  },
+};
+
+/// Decrements intra-region DAG reachability for the producer of [vid] in [rid], updating `region_unreached`.
+///
+/// Mirrors `IncrementalReplayState::dec_reach_val`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [rid]: Target `RegionId`.
+/// - [vid]: No-longer-referenced `ValueId`.
+///
+/// ## Returns
+/// Updated [IncrementalReplayState].
+dec_reach_val(
+  st: IncrementalReplayState,
+  rid: int,
+  vid: int,
+) -> IncrementalReplayState = match in_region_producer(st.module, rid, vid) {
+  #none -> st,
+  #some(root) -> {
+    done = loop {
+      initial stk = [root];
+      initial .rc = st.reach_count;
+      initial .unr = st.region_unreached;
+      while stk.len > 0;
+      empty_stk: [int] = [];
+      (rest, nid) = stk.pop() else #empty -> (empty_stk, -1);
+      cur = get_int(rc, nid, 0);
+      if cur > 0 {
+        next = cur - 1;
+        rc' = set_int(rc, nid, next);
+        if next == 0 {
+          unr' = match get_opt_digest(st.node_digests, nid) {
+            #none -> unr,
+            #some(nd) -> update_region_unreached(unr, rid, true, nd),
+          };
+          ins = node_inputs_arr(st.module, nid);
+          stk' = loop j {
+            initial .s = rest;
+            while j < ins.len;
+            inp = get_int(ins, j, -1);
+            s' = match in_region_producer(st.module, rid, inp) { #none -> s, #some(p) -> s.push(p) };
+          }.s;
+        } else {
+          stk' = rest;
+        };
+      } else {
+        stk' = rest;
+      };
+    };
+    st with { reach_count = done.rc, region_unreached = done.unr }
+  },
+};
+
+/// Applies `count` pairs of `(dec_reach_val(rid, old_v), inc_reach_val(rid, new_v))`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [rid]: Target `RegionId`.
+/// - [old_v]: Replaced `ValueId`.
+/// - [new_v]: Replacement `ValueId`.
+/// - [count]: Number of rewritten edges.
+///
+/// ## Returns
+/// Updated [IncrementalReplayState].
+local transfer_reach_edges(
+  st: IncrementalReplayState,
+  rid: int,
+  old_v: int,
+  new_v: int,
+  count: int,
+) -> IncrementalReplayState = loop k {
+  initial .cur = st;
+  while k < count;
+  cur' = inc_reach_val(dec_reach_val(cur, rid, old_v), rid, new_v);
+}.cur;
+
+/// Registers a newly emitted node [nid] in producer, const, use-count, and reverse-user tables.
+///
+/// Mirrors `IncrementalReplayState::register_emitted_node`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [nid]: Newly emitted `NodeId`.
+/// - [batch]: Active [ReplayBatch] carrying flattened `subst`.
+///
+/// ## Returns
+/// Updated [IncrementalReplayState].
+register_emitted_node(
+  st: IncrementalReplayState,
+  nid: int,
+  batch: ReplayBatch,
+) -> IncrementalReplayState = if nid < 0 || nid >= st.module.nodes.len { st } else {
+  node = st.module.nodes[nid] else #outOfBounds -> default_node();
+  cid = match node.kind { #constVal(c) -> c, _ -> -1 };
+  outs = node_outputs_arr(st.module, nid);
+  out_st = loop i {
+    initial .vp = st.idx.value_producer;
+    initial .vc = st.idx.value_const;
+    while i < outs.len;
+    ov = get_int(outs, i, -1);
+    vp' = set_int(vp, ov, nid);
+    vc' = set_int(vc, ov, cid);
+  };
+  s = node.inputs.start;
+  in_len = node.inputs.len;
+  count_uses = !(node.kind is #returnNode);
+  in_st = loop off {
+    initial .pool = st.module.value_pool;
+    initial .uc = st.idx.use_counts;
+    initial .vu = st.value_users;
+    while off < in_len;
+    pos = s + off;
+    raw = get_int(pool, pos, 0);
+    resolved = batch.subst.get(raw) else #notFound -> raw;
+    pool' = set_int(pool, pos, resolved);
+    if count_uses {
+      uc' = set_int(uc, resolved, get_int(uc, resolved, 0) + 1);
+    };
+    vu' = push_int_bucket(vu, resolved, nid);
+  };
+  next_idx = st.idx with { value_producer = out_st.vp, value_const = out_st.vc, use_counts = in_st.uc };
+  st with { module = st.module with { value_pool = in_st.pool }, idx = next_idx, value_users = in_st.vu }
+};
+
+/// Rewrites every live node input referencing [old_v] to [new_v], maintaining use counts and reachability.
+///
+/// Mirrors `IncrementalReplayState::rewrite_node_users`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [old_v]: Replaced `ValueId`.
+/// - [new_v]: Replacement `ValueId`.
+/// - [batch]: Active [ReplayBatch].
+/// - [track_reach]: `true` during Tier-1 commits to maintain exact DAG reachability.
+/// - [dirty_nodes]: Accumulated dirty `NodeId`s.
+///
+/// ## Returns
+/// [RewriteUsersOut] carrying updated state and dirty node list.
+rewrite_node_users(
+  st: IncrementalReplayState,
+  old_v: int,
+  new_v: int,
+  batch: ReplayBatch,
+  track_reach: bool,
+  dirty_nodes: [int],
+) -> RewriteUsersOut {
+  (vu0, users) = take_int_bucket(st.value_users, old_v);
+  st0 = st with { value_users = vu0 };
+  done = loop i {
+    initial .cur = st0;
+    initial .dirty = dirty_nodes;
+    while i < users.len;
+    c = get_int(users, i, -1);
+    if !replay_batch_is_dead(batch, c)
+      && region_node_tree_is_live(cur.node_tree, c)
+      && c >= 0
+      && c < cur.module.nodes.len {
+      node = cur.module.nodes[c] else #outOfBounds -> default_node();
+      s = node.inputs.start;
+      in_len = node.inputs.len;
+      rw = loop off {
+        initial .pool = cur.module.value_pool;
+        initial .cnt = 0;
+        while off < in_len;
+        pos = s + off;
+        if get_int(pool, pos, -1) == old_v {
+          pool' = set_int(pool, pos, new_v);
+          cnt' = cnt + 1;
+        };
+      };
+      if rw.cnt > 0 {
+        uc1 = if !(node.kind is #returnNode) {
+          uc0 = set_int(cur.idx.use_counts, old_v, max(0, get_int(cur.idx.use_counts, old_v, 0) - rw.cnt));
+          set_int(uc0, new_v, get_int(uc0, new_v, 0) + rw.cnt)
+        } else { cur.idx.use_counts };
+        st1 = cur with {
+          module = cur.module with { value_pool = rw.pool },
+          idx = cur.idx with { use_counts = uc1 },
+          value_users = push_int_bucket(cur.value_users, new_v, c),
+        };
+        dirty' = dirty.push(c);
+        cur' = if track_reach && get_int(st1.reach_count, c, 0) > 0 {
+          transfer_reach_edges(st1, node.region, old_v, new_v, rw.cnt)
+        } else { st1 };
+      };
+    };
+  };
+  RewriteUsersOut(state: done.cur, dirty_nodes: done.dirty)
+}
+
+/// Rewrites every region-result slot referencing [old_v] to [new_v], maintaining use counts and reachability.
+///
+/// Mirrors `IncrementalReplayState::rewrite_region_results`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [old_v]: Replaced `ValueId`.
+/// - [new_v]: Replacement `ValueId`.
+/// - [track_reach]: `true` during Tier-1 commits to maintain exact DAG reachability.
+///
+/// ## Returns
+/// Updated [IncrementalReplayState].
+rewrite_region_results(
+  st: IncrementalReplayState,
+  old_v: int,
+  new_v: int,
+  track_reach: bool,
+) -> IncrementalReplayState = match st.region_results_users.get(old_v) {
+  #notFound -> st,
+  rids -> {
+    st0 = st with { region_results_users = st.region_results_users.remove(old_v) };
+    loop i {
+      initial .cur = st0;
+      while i < rids.len;
+      rid = get_int(rids, i, -1);
+      if rid >= 0 && rid < cur.module.regions.len {
+        reg = cur.module.regions[rid] else #outOfBounds -> default_region();
+        rw = loop j {
+          initial .res = reg.results;
+          initial .cnt = 0;
+          while j < res.len;
+          if get_int(res, j, -1) == old_v {
+            res' = set_int(res, j, new_v);
+            cnt' = cnt + 1;
+          };
+        };
+        if rw.cnt > 0 {
+          regs1 = set_region_slot(cur.module.regions, rid, reg with { results = rw.res });
+          uc0 = set_int(cur.idx.use_counts, old_v, max(0, get_int(cur.idx.use_counts, old_v, 0) - rw.cnt));
+          uc1 = if new_v >= 0 && new_v < uc0.len {
+            set_int(uc0, new_v, get_int(uc0, new_v, 0) + rw.cnt)
+          } else { uc0 };
+          rru1 = push_region_result_user(cur.region_results_users, new_v, rid);
+          st1 = cur with {
+            module = cur.module with { regions = regs1 },
+            idx = cur.idx with { use_counts = uc1 },
+            region_results_users = rru1,
+          };
+          cur' = if track_reach then transfer_reach_edges(st1, rid, old_v, new_v, rw.cnt) else st1;
+        };
+      };
+    }.cur
+  },
+};

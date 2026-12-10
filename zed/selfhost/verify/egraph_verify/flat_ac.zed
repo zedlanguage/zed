@@ -1,0 +1,127 @@
+//! Strictly `O(|terms|)` associative-commutative flattened digest computation using a 512-bit modular
+//! multiset accumulator so nested same-op `AcMulti` chains never materialize flattened lists.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/trace_preserve.rs (`compute_all_flat_ac_digests`).
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import verify.codec_int.{safe_shl};
+
+import verify.egraph_verify.codec.{hash_compound_node, hash_scalar_node};
+
+import verify.egraph_verify.term.{CertAcOp, CertNode, cert_ac_tag, egraph_term_hash_tag};
+
+import verify.egraph_verify.term_ops.{cert_node_children};
+
+import zir.arr.{get_int};
+
+import zir.bytes.{int_to_le_bytes, le_bytes_to_uint};
+
+/// 512-bit modular multiset accumulator plus 128-bit leaf count `(l0, l1, l2, l3, cnt)` modulo `2^128`.
+local struct AcAccum { l0: int, l1: int, l2: int, l3: int, cnt: int }
+
+/// Optional `(op, AcAccum)` stored per term index for `O(1)` nested same-op `AcMulti` accumulation.
+local type OptAcEntry = #none | #some((CertAcOp, AcAccum));
+
+/// Returns the 128-bit all-ones mask `2^128 - 1`.
+local u128_mask() -> int = safe_shl(1, 128) - 1;
+
+/// Wraps [x] modulo `2^128`.
+local wrap_u128(x: int) -> int = bitAnd(x, u128_mask());
+
+/// Hashes `(tag, op, d)` under `#cert` and splits the 32-byte digest into two little-endian `u128` lanes.
+local hash_ac_pair(tag: Utf8String, op: CertAcOp, d: Digest) -> (int, int) {
+  b = hasher_new(#cert).write_str(tag).write_u8(cert_ac_tag(op)).write_digest(d).finish.as_bytes;
+  lo = le_bytes_to_uint(b, 0, 16);
+  hi = le_bytes_to_uint(b, 16, 16);
+  (lo, hi)
+}
+
+/// Computes the 512-bit modular multiset contribution of a single non-same-op leaf [d] under [op].
+local ac_leaf_accum(op: CertAcOp, d: Digest) -> AcAccum {
+  (l0, l1) = hash_ac_pair("zed.egraph_ac_elem_lo.v1", op, d);
+  (l2, l3) = hash_ac_pair("zed.egraph_ac_elem_hi.v1", op, d);
+  AcAccum(l0:, l1:, l2:, l3:, cnt: 1)
+}
+
+/// Adds two 512-bit modular multiset accumulators component-wise modulo `2^128`.
+local add_ac_accum(a: AcAccum, b: AcAccum) -> AcAccum = AcAccum(
+  l0: wrap_u128(a.l0 + b.l0),
+  l1: wrap_u128(a.l1 + b.l1),
+  l2: wrap_u128(a.l2 + b.l2),
+  l3: wrap_u128(a.l3 + b.l3),
+  cnt: wrap_u128(a.cnt + b.cnt),
+);
+
+/// Finalizes an `AcMulti` accumulator [sum] under [op] into its canonical flattened [Digest].
+local finish_ac_digest(op: CertAcOp, sum: AcAccum) -> Digest {
+  h0 = hasher_new(#cert).write_str("zed.egraph_flat_ac.v1").write_u8(cert_ac_tag(op));
+  h1 = h0.write_bytes(int_to_le_bytes(sum.l0, 16));
+  h2 = h1.write_bytes(int_to_le_bytes(sum.l1, 16));
+  h3 = h2.write_bytes(int_to_le_bytes(sum.l2, 16));
+  h4 = h3.write_bytes(int_to_le_bytes(sum.l3, 16));
+  h4.write_bytes(int_to_le_bytes(sum.cnt, 16)).finish
+}
+
+/// Computes strictly `O(|terms|)` associative-commutative flattened digests for every node in [terms].
+///
+/// ## Params
+/// - [terms]: post-ordered certificate term arena.
+///
+/// ## Returns
+/// `#some(digests)` or `#none` when post-order acyclicity is violated.
+compute_all_flat_ac_digests(terms: [CertNode]) -> #none | #some([Digest]) {
+  def_nd: CertNode = #cnConstBool(false);
+  z = digest_zero();
+  st = loop idx {
+    initial .digests: [Digest] = [];
+    initial .accums: [OptAcEntry] = [];
+    initial .ok = true;
+    while idx < terms.len && ok;
+    node: CertNode = terms[idx] else #outOfBounds -> def_nd;
+    cs = cert_node_children(node);
+    valid = loop k {
+      initial .v = true;
+      while k < cs.len && v;
+      c = get_int(cs, k, idx);
+      if c < 0 || c >= idx {
+        v' = false;
+      };
+    }.v;
+    if !valid {
+      ok' = false;
+    } else {
+      (dg, ent): (Digest, OptAcEntry) = match node {
+        #cnAcMulti(a) -> {
+          op_t = cert_ac_tag(a.op);
+          sum = loop k {
+            initial .cur = AcAccum(l0: 0, l1: 0, l2: 0, l3: 0, cnt: 0);
+            while k < a.args.len;
+            ci = get_int(a.args, k, 0);
+            ce: OptAcEntry = accums[ci] else #outOfBounds -> #none;
+            cur' = match ce {
+              #some((cop, cacc)) -> if cert_ac_tag(cop) == op_t { add_ac_accum(cur, cacc) } else {
+                add_ac_accum(cur, ac_leaf_accum(a.op, digests[ci] else #outOfBounds -> z))
+              },
+              #none -> add_ac_accum(cur, ac_leaf_accum(a.op, digests[ci] else #outOfBounds -> z)),
+            };
+          }.cur;
+          (finish_ac_digest(a.op, sum), #some((a.op, sum)))
+        },
+        _ -> {
+          h0 = hasher_new(#cert).write_str(egraph_term_hash_tag());
+          h1 = match hash_scalar_node(h0, node) {
+            #some(hs) -> hs,
+            #none -> hash_compound_node(h0, node, digests),
+          };
+          (h1.finish, #none)
+        },
+      };
+      digests' = digests.push(dg);
+      accums' = accums.push(ent);
+    };
+  };
+  if st.ok then #some(st.digests) else #none
+}

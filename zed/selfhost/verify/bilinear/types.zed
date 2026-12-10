@@ -1,0 +1,366 @@
+//! Shared data structures, algebraic scope tags, and error taxonomy for exact-integer finite
+//! bilinear-contraction certificates (`BilinearCert`, `R6-03`).
+//!
+//! Mirrors: crates/zed-verify/src/bilinear.rs (type definitions) 1-to-1 and sits below both
+//! `verify.bilinear.codec` and `verify.bilinear` so the module graph stays strictly acyclic.
+
+import verify.cert_error.{CertError};
+
+import verify.grade.{Grade};
+
+import hash.digest.{Digest};
+
+/// Default anti-OOM ceiling ($2^{20} = 1\,048\,576$) on total rank-1 scalar triple products evaluated during
+/// a single `verify_bilinear_cert` replay.
+///
+/// Mirrors `crates/zed-verify/src/bilinear.rs::DEFAULT_MAX_PRODUCT_TERMS`.
+///
+/// ## Returns
+/// Integer constant `1048576`.
+default_max_product_terms() -> int = 1048576;
+
+/// Unsigned 64-bit saturation ceiling ($2^{64} - 1$) matching Rust `u64::MAX`.
+///
+/// ## Returns
+/// Exact integer `18446744073709551615`.
+u64_max_limit() -> int = 18446744073709551615;
+
+/// Three-dimensional coordinate key `(i, j, k)` indexing a bilinear target tensor.
+///
+/// ## Fields
+/// - [i]: first input index (`0 <= i < dim_a`).
+/// - [j]: second input index (`0 <= j < dim_b`).
+/// - [k]: output index (`0 <= k < dim_c`).
+struct TensorCoords { i: int, j: int, k: int }
+
+/// One nonzero entry $T[i, j, k] = \text{value}$ of a target bilinear tensor.
+///
+/// Mirrors `crates/zed-verify/src/bilinear.rs::TensorEntry`.
+///
+/// ## Fields
+/// - [i]: first input index (`0 <= i < dim_a`).
+/// - [j]: second input index (`0 <= j < dim_b`).
+/// - [k]: output index (`0 <= k < dim_c`).
+/// - [value]: exact nonzero integer tensor coefficient.
+struct TensorEntry { i: int, j: int, k: int, value: int }
+
+/// One nonzero entry $M[\text{index}, \text{rank}] = \text{value}$ of a sparse factor matrix ($U$, $V$, or
+/// $W$).
+///
+/// Canonical ordering is strictly ascending by `(rank, index)` so each rank forms one contiguous slice with
+/// zero auxiliary grouping allocations. Mirrors `crates/zed-verify/src/bilinear.rs::FactorEntry`.
+///
+/// ## Fields
+/// - [rank]: rank index (`0 <= rank < rank_count`).
+/// - [index]: row index (`0 <= index < dim_*`).
+/// - [value]: exact nonzero integer factor coefficient.
+struct FactorEntry { rank: int, index: int, value: int }
+
+/// Identifies which factor matrix ($U$, $V$, or $W$) failed structural validation.
+///
+/// Mirrors `crates/zed-verify/src/bilinear.rs::FactorRole`.
+///
+/// ## Variants
+/// - [#roleU]: left input factor $U$ (`dim_a x rank_count`).
+/// - [#roleV]: right input factor $V$ (`dim_b x rank_count`).
+/// - [#roleW]: output recombination factor $W$ (`dim_c x rank_count`).
+type FactorRole = #roleU | #roleV | #roleW;
+
+/// Commutative-ring universality guaranteed by an accepted [BilinearCert].
+///
+/// Mirrors `crates/zed-verify/src/bilinear.rs::RingScope`.
+///
+/// ## Variants
+/// - [#allCommutativeRings]: $D = 1$; identity holds over every commutative ring.
+/// - [#requiresInvertibleScale(int)]: $D > 1$; holds over every commutative ring where `scale` is invertible.
+type RingScope = #allCommutativeRings | #requiresInvertibleScale(int);
+
+/// Sparse exact-integer bilinear-contraction certificate witnessing
+/// $D \cdot T[i, j, k] = \sum_{r=0}^{R-1} U[i, r] \cdot V[j, r] \cdot W[k, r]$.
+///
+/// Mirrors `crates/zed-verify/src/bilinear.rs::BilinearCert`.
+///
+/// ## Fields
+/// - [dim_a]: dimension of left input vector $A$ (`> 0`).
+/// - [dim_b]: dimension of right input vector $B$ (`> 0`).
+/// - [dim_c]: dimension of output vector $C$ (`> 0`).
+/// - [rank_count]: number of rank-1 bilinear products $R$.
+/// - [scale]: strictly positive exact integer scale/denominator $D$.
+/// - [target]: canonical nonzero entries of $T$ in strictly ascending `(i, j, k)` order.
+/// - [u]: canonical nonzero entries of $U$ in strictly ascending `(rank, index)` order.
+/// - [v]: canonical nonzero entries of $V$ in strictly ascending `(rank, index)` order.
+/// - [w]: canonical nonzero entries of $W$ in strictly ascending `(rank, index)` order.
+struct BilinearCert {
+  dim_a: int,
+  dim_b: int,
+  dim_c: int,
+  rank_count: int,
+  scale: int,
+  target: [TensorEntry],
+  u: [FactorEntry],
+  v: [FactorEntry],
+  w: [FactorEntry],
+}
+
+/// Verified audit report returned on acceptance by `verify_bilinear_cert`.
+///
+/// Mirrors `crates/zed-verify/src/bilinear.rs::BilinearReport`.
+///
+/// ## Fields
+/// - [grade]: achieved verification grade (`#proved` on acceptance).
+/// - [ring_scope]: algebraic ring validity scope implied by `scale`.
+/// - [cert_digest]: canonical `Domain::Cert` BLAKE3 digest of the verified certificate.
+/// - [rank_count]: number of rank-1 products verified.
+/// - [target_nnz]: number of nonzero target tensor entries matched.
+/// - [evaluated_terms]: total scalar triple products accumulated across all ranks.
+struct BilinearReport {
+  grade: Grade,
+  ring_scope: RingScope,
+  cert_digest: Digest,
+  rank_count: int,
+  target_nnz: int,
+  evaluated_terms: int,
+}
+
+/// Payload for `#zeroDimension` carrying the rejected `(dim_a, dim_b, dim_c)` triple.
+///
+/// ## Fields
+/// - [dim_a]: left input dimension.
+/// - [dim_b]: right input dimension.
+/// - [dim_c]: output dimension.
+struct ZeroDimErr { dim_a: int, dim_b: int, dim_c: int }
+
+/// Payload for `#targetIndexOutOfRange` recording an out-of-bounds target coordinate.
+///
+/// ## Fields
+/// - [position]: zero-based position in `target`.
+/// - [i]: offending left index.
+/// - [j]: offending right index.
+/// - [k]: offending output index.
+struct TargetOobErr { position: int, i: int, j: int, k: int }
+
+/// Payload for `#factorIndexOutOfRange` recording an out-of-bounds factor coordinate.
+///
+/// ## Fields
+/// - [role]: factor matrix role ($U$, $V$, or $W$).
+/// - [position]: zero-based position in the factor list.
+/// - [rank]: offending rank index.
+/// - [index]: offending row index.
+struct FactorOobErr { role: FactorRole, position: int, rank: int, index: int }
+
+/// Payload for `#factorZeroEntry` and `#factorUnsortedOrDuplicate`.
+///
+/// ## Fields
+/// - [role]: factor matrix role ($U$, $V$, or $W$).
+/// - [position]: zero-based position in the factor list.
+struct FactorPosErr { role: FactorRole, position: int }
+
+/// Payload for `#productBudgetExceeded`.
+///
+/// ## Fields
+/// - [required]: required scalar triple products (saturated at `u64::MAX`).
+/// - [limit]: configured budget ceiling.
+struct BudgetErr { required: int, limit: int }
+
+/// Payload for `#entryMismatch` comparing expected $D \cdot T[i, j, k]$ vs accumulated sum.
+///
+/// ## Fields
+/// - [i]: left index.
+/// - [j]: right index.
+/// - [k]: output index.
+/// - [expected]: exact expected value $D \cdot T[i, j, k]$.
+/// - [actual]: exact accumulated sum $\sum_r U[i, r] V[j, r] W[k, r]$.
+struct EntryMismatchErr { i: int, j: int, k: int, expected: int, actual: int }
+
+/// Rejection reasons of the exact-integer [BilinearCert] replayer.
+///
+/// Mirrors `crates/zed-verify/src/bilinear.rs::BilinearError` with all 10 variants preserved 1-to-1.
+///
+/// ## Variants
+/// - [#zeroDimension(ZeroDimErr)]: one of `dim_a`, `dim_b`, or `dim_c` is zero or negative.
+/// - [#nonPositiveScale]: scale factor $D \le 0$.
+/// - [#targetIndexOutOfRange(TargetOobErr)]: target entry coordinate out of bounds.
+/// - [#targetZeroEntry(int)]: target entry at zero-based position carries zero value.
+/// - [#targetUnsortedOrDuplicate(int)]: target entry at position is unsorted or duplicate.
+/// - [#factorIndexOutOfRange(FactorOobErr)]: factor entry rank or row index out of bounds.
+/// - [#factorZeroEntry(FactorPosErr)]: factor entry carries zero value.
+/// - [#factorUnsortedOrDuplicate(FactorPosErr)]: factor entry is unsorted or duplicate.
+/// - [#productBudgetExceeded(BudgetErr)]: outer-product expansion exceeds configured budget.
+/// - [#entryMismatch(EntryMismatchErr)]: accumulated sum disagrees with $D \cdot T[i, j, k]$.
+type BilinearError = #zeroDimension(ZeroDimErr)
+  | #nonPositiveScale
+  | #targetIndexOutOfRange(TargetOobErr)
+  | #targetZeroEntry(int)
+  | #targetUnsortedOrDuplicate(int)
+  | #factorIndexOutOfRange(FactorOobErr)
+  | #factorZeroEntry(FactorPosErr)
+  | #factorUnsortedOrDuplicate(FactorPosErr)
+  | #productBudgetExceeded(BudgetErr)
+  | #entryMismatch(EntryMismatchErr);
+
+/// Result type returned by `verify_bilinear_cert` and `verify_bilinear_cert_with_limit`.
+///
+/// ## Variants
+/// - [#ok(BilinearReport)]: accepted audit report.
+/// - [#err(BilinearError)]: first structural, budget, or arithmetic mismatch error.
+type BilinearVerifyRes = #ok(BilinearReport) | #err(BilinearError);
+
+/// Result type returned by `decode_bilinear_cert`.
+///
+/// ## Variants
+/// - [#ok(BilinearCert)]: decoded bilinear certificate.
+/// - [#err(CertError)]: canonical binary codec or anti-OOM error.
+type BilinearDecodeRes = #ok(BilinearCert) | #err(CertError);
+
+/// Constructs a [TensorEntry] from coordinates ([i], [j], [k]) and exact integer [value].
+///
+/// Mirrors `TensorEntry::new`.
+///
+/// ## Params
+/// - [i]: first input coordinate.
+/// - [j]: second input coordinate.
+/// - [k]: output coordinate.
+/// - [value]: exact integer coefficient.
+///
+/// ## Returns
+/// Constructed [TensorEntry].
+tensor_entry_new(i: int, j: int, k: int, value: int) -> TensorEntry = TensorEntry(i:, j:, k:, value:);
+
+/// Extracts the coordinate key `(i, j, k)` from [entry].
+///
+/// Mirrors `TensorEntry::coords`.
+///
+/// ## Params
+/// - [entry]: target tensor entry.
+///
+/// ## Returns
+/// Coordinate triple [TensorCoords].
+tensor_entry_coords(entry: TensorEntry) -> TensorCoords = TensorCoords(i: entry.i, j: entry.j, k: entry.k);
+
+/// Returns a zero-initialized default [TensorEntry] for bounds-safe array indexing.
+///
+/// ## Returns
+/// Default `TensorEntry(i: 0, j: 0, k: 0, value: 0)`.
+tensor_entry_default() -> TensorEntry = TensorEntry(i: 0, j: 0, k: 0, value: 0);
+
+/// Constructs a [FactorEntry] from [rank], row [index], and exact integer [value].
+///
+/// Mirrors `FactorEntry::new`.
+///
+/// ## Params
+/// - [rank]: rank index.
+/// - [index]: row index.
+/// - [value]: exact integer coefficient.
+///
+/// ## Returns
+/// Constructed [FactorEntry].
+factor_entry_new(rank: int, index: int, value: int) -> FactorEntry = FactorEntry(rank:, index:, value:);
+
+/// Returns a zero-initialized default [FactorEntry] for bounds-safe array indexing.
+///
+/// ## Returns
+/// Default `FactorEntry(rank: 0, index: 0, value: 0)`.
+factor_entry_default() -> FactorEntry = FactorEntry(rank: 0, index: 0, value: 0);
+
+/// Lexicographically compares coordinate triples [a] and [b].
+///
+/// ## Params
+/// - [a]: first `(i, j, k)` coordinate.
+/// - [b]: second `(i, j, k)` coordinate.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+tensor_coords_cmp(a: TensorCoords, b: TensorCoords) -> int {
+  // Compare `i`, then `j`, then `k` in canonical lexicographic order.
+  if a.i != b.i { if a.i < b.i then -1 else 1 } else if a.j != b.j { if a.j < b.j then -1 else 1 } else if a.k
+    != b.k { if a.k < b.k then -1 else 1 } else { 0 }
+}
+
+/// Checks exact structural equality of two [TensorEntry] values [a] and [b].
+///
+/// ## Params
+/// - [a]: first entry.
+/// - [b]: second entry.
+///
+/// ## Returns
+/// `true` iff coordinates and exact coefficients match.
+tensor_entry_eq(a: TensorEntry, b: TensorEntry) -> bool = a.i == b.i
+  && a.j == b.j
+  && a.k == b.k
+  && a.value == b.value;
+
+/// Checks exact structural equality of two [FactorEntry] values [a] and [b].
+///
+/// ## Params
+/// - [a]: first entry.
+/// - [b]: second entry.
+///
+/// ## Returns
+/// `true` iff rank, row index, and exact coefficient match.
+factor_entry_eq(a: FactorEntry, b: FactorEntry) -> bool = a.rank == b.rank
+  && a.index == b.index
+  && a.value == b.value;
+
+/// Checks exact equality of two [TensorEntry] arrays [a] and [b].
+///
+/// ## Params
+/// - [a]: first target array.
+/// - [b]: second target array.
+///
+/// ## Returns
+/// `true` iff lengths and every element match.
+local target_arr_eq(a: [TensorEntry], b: [TensorEntry]) -> bool {
+  if a.len != b.len { false } else {
+    def_t: TensorEntry = tensor_entry_default();
+    loop idx {
+      initial .same = true;
+      while idx < a.len && same;
+      ea: TensorEntry = a[idx] else #outOfBounds -> def_t;
+      eb: TensorEntry = b[idx] else #outOfBounds -> def_t;
+      if !tensor_entry_eq(ea, eb) {
+        same' = false;
+      };
+    }.same
+  }
+}
+
+/// Checks exact equality of two [FactorEntry] arrays [a] and [b].
+///
+/// ## Params
+/// - [a]: first factor array.
+/// - [b]: second factor array.
+///
+/// ## Returns
+/// `true` iff lengths and every element match.
+local factor_arr_eq(a: [FactorEntry], b: [FactorEntry]) -> bool {
+  if a.len != b.len { false } else {
+    def_f: FactorEntry = factor_entry_default();
+    loop idx {
+      initial .same = true;
+      while idx < a.len && same;
+      ea: FactorEntry = a[idx] else #outOfBounds -> def_f;
+      eb: FactorEntry = b[idx] else #outOfBounds -> def_f;
+      if !factor_entry_eq(ea, eb) {
+        same' = false;
+      };
+    }.same
+  }
+}
+
+/// Checks exact structural equality of two [BilinearCert] instances [a] and [b].
+///
+/// ## Params
+/// - [a]: first bilinear certificate.
+/// - [b]: second bilinear certificate.
+///
+/// ## Returns
+/// `true` iff dimensions, rank count, scale, target, and all three factor lists match.
+bilinear_cert_eq(a: BilinearCert, b: BilinearCert) -> bool = a.dim_a == b.dim_a
+  && a.dim_b == b.dim_b
+  && a.dim_c == b.dim_c
+  && a.rank_count == b.rank_count
+  && a.scale == b.scale
+  && target_arr_eq(a.target, b.target)
+  && factor_arr_eq(a.u, b.u)
+  && factor_arr_eq(a.v, b.v)
+  && factor_arr_eq(a.w, b.w);

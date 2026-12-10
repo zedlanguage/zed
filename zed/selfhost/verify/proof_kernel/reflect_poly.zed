@@ -1,0 +1,440 @@
+//! Canonical sparse multivariate integer polynomial normalizer for `#reflect`.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/reflect.rs (`NormalizedPolyEq`) using lexicographically sorted
+//! sparse monomials, exact arbitrary-precision coefficients, `u32` exponent overflow checking, and a hard
+//! `4_096` distinct-monomial anti-blowup ceiling.
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+import intern.interner.{SymId};
+
+import ds.id.{u32_max};
+
+/// Anti-blowup ceiling on distinct monomials in `#normalizedPolyEq` (`4_096`).
+///
+/// ## Returns
+/// `4096`.
+max_poly_monomials() -> int = 4096;
+
+/// Single variable-exponent factor $x_{var}^{exp}$ inside a canonical monomial.
+///
+/// ## Fields
+/// - [var]: Variable `SymId.raw` (strictly ascending across a monomial).
+/// - [exp]: Positive exponent (`1 <= exp <= u32_max()`).
+struct MonoPow { var: int, exp: int }
+
+/// One nonzero term `coeff * mono` of a canonical [SparsePoly].
+///
+/// ## Fields
+/// - [mono]: Strictly ascending variable powers (`[]` for constant term).
+/// - [coeff]: Exact nonzero integer coefficient.
+struct PolyTerm { mono: [MonoPow], coeff: int }
+
+/// Canonical multivariate integer polynomial sorted ascending by lexicographic [mono_cmp].
+///
+/// ## Fields
+/// - [terms]: Strictly ascending [PolyTerm] entries with nonzero coefficients.
+struct SparsePoly { terms: [PolyTerm] }
+
+/// Lexicographically compares two canonical monomials (`-1`, `0`, or `1`).
+///
+/// Matches Rust's derived `Ord` on `Vec<(u32, u32)>` identically.
+///
+/// ## Params
+/// - [a]: Left monomial.
+/// - [b]: Right monomial.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
+local mono_cmp(a: [MonoPow], b: [MonoPow]) -> int {
+  limit = min(a.len, b.len);
+  ord = loop i {
+    initial r = 0;
+    while i < limit && r == 0;
+    pa = a[i] else #outOfBounds -> MonoPow(var: 0, exp: 0);
+    pb = b[i] else #outOfBounds -> MonoPow(var: 0, exp: 0);
+    if pa.var < pb.var {
+      r' = -1;
+    } else if pa.var > pb.var {
+      r' = 1;
+    } else if pa.exp < pb.exp {
+      r' = -1;
+    } else if pa.exp > pb.exp {
+      r' = 1;
+    };
+    r
+  };
+  if ord != 0 { ord } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+/// Multiplies two sorted monomials in `O(|a| + |b|)` merge time, guarding `u32` exponent overflow.
+///
+/// ## Params
+/// - [a]: Left sorted monomial.
+/// - [b]: Right sorted monomial.
+///
+/// ## Returns
+/// `#some([MonoPow])` or `#none` if any summed exponent exceeds `u32_max()`.
+local mul_monomials(a: [MonoPow], b: [MonoPow]) -> #some([MonoPow]) | #none {
+  res = loop {
+    initial i = 0;
+    initial j = 0;
+    initial out: [MonoPow] = [];
+    initial ok = true;
+    while (i < a.len || j < b.len) && ok;
+    has_a = i < a.len;
+    has_b = j < b.len;
+    pa = a[i] else #outOfBounds -> MonoPow(var: 0, exp: 0);
+    pb = b[j] else #outOfBounds -> MonoPow(var: 0, exp: 0);
+    if has_a && has_b && pa.var == pb.var {
+      exp = pa.exp + pb.exp;
+      if exp > u32_max() {
+        ok' = false;
+      } else {
+        out' = out.push(MonoPow(var: pa.var, exp:));
+        i' = i + 1;
+        j' = j + 1;
+      };
+    } else if has_a && (!has_b || pa.var < pb.var) {
+      out' = out.push(pa);
+      i' = i + 1;
+    } else {
+      out' = out.push(pb);
+      j' = j + 1;
+    };
+    {
+      .ok = ok;
+      .out = out;
+    }
+  };
+  if res.ok then #some(res.out) else #none
+}
+
+/// Constructs a constant [SparsePoly] (empty when `n == 0`).
+///
+/// ## Params
+/// - [n]: Exact integer constant.
+///
+/// ## Returns
+/// Canonical constant [SparsePoly].
+local poly_const(n: int) -> SparsePoly = if n == 0 then SparsePoly(terms: []) else SparsePoly(
+  terms: [PolyTerm(mono: [], coeff: n)],
+);
+
+/// Constructs a single-variable [SparsePoly] `1 * sym^1`.
+///
+/// ## Params
+/// - [sym]: Variable symbol.
+///
+/// ## Returns
+/// Canonical linear variable [SparsePoly].
+local poly_var(sym: SymId) -> SparsePoly = SparsePoly(
+  terms: [PolyTerm(mono: [MonoPow(var: sym.raw, exp: 1)], coeff: 1)],
+);
+
+/// Negates every coefficient of [p].
+///
+/// ## Params
+/// - [p]: Input polynomial.
+///
+/// ## Returns
+/// `-p`.
+local poly_neg(p: SparsePoly) -> SparsePoly {
+  terms = loop i {
+    initial out: [PolyTerm] = [];
+    while i < p.terms.len;
+    t = p.terms[i] else #outOfBounds -> PolyTerm(mono: [], coeff: 0);
+    out' = out.push(PolyTerm(mono: t.mono, coeff: -t.coeff));
+    out
+  };
+  SparsePoly(terms:)
+}
+
+/// Merges `a + b` (or `a - b` when [subtract]) in `O(|a| + |b|)` time, enforcing monomial cap.
+///
+/// ## Params
+/// - [a]: Left canonical polynomial.
+/// - [b]: Right canonical polynomial.
+/// - [subtract]: When `true`, computes `a - b`.
+///
+/// ## Returns
+/// `#some(SparsePoly)` or `#none` when distinct monomials exceed [max_poly_monomials].
+local poly_add(a: SparsePoly, b: SparsePoly, subtract: bool) -> #some(SparsePoly) | #none {
+  cap = max_poly_monomials();
+  res = loop {
+    initial i = 0;
+    initial j = 0;
+    initial out: [PolyTerm] = [];
+    initial ok = true;
+    while (i < a.terms.len || j < b.terms.len) && ok;
+    has_a = i < a.terms.len;
+    has_b = j < b.terms.len;
+    ta = a.terms[i] else #outOfBounds -> PolyTerm(mono: [], coeff: 0);
+    tb = b.terms[j] else #outOfBounds -> PolyTerm(mono: [], coeff: 0);
+    ord = if has_a && has_b { mono_cmp(ta.mono, tb.mono) } else if has_a { -1 } else { 1 };
+    if ord == 0 {
+      delta = if subtract then -tb.coeff else tb.coeff;
+      sum = ta.coeff + delta;
+      if sum != 0 {
+        if out.len >= cap {
+          ok' = false;
+        } else {
+          out' = out.push(PolyTerm(mono: ta.mono, coeff: sum));
+        };
+      };
+      i' = i + 1;
+      j' = j + 1;
+    } else if ord < 0 {
+      if out.len >= cap {
+        ok' = false;
+      } else {
+        out' = out.push(ta);
+        i' = i + 1;
+      };
+    } else {
+      c = if subtract then -tb.coeff else tb.coeff;
+      if out.len >= cap {
+        ok' = false;
+      } else {
+        out' = out.push(PolyTerm(mono: tb.mono, coeff: c));
+        j' = j + 1;
+      };
+    };
+    {
+      .ok = ok;
+      .out = out;
+    }
+  };
+  if res.ok then #some(SparsePoly(terms: res.out)) else #none
+}
+
+/// Multiplies two canonical [SparsePoly] values while maintaining canonical order and cap.
+///
+/// ## Params
+/// - [a]: Left polynomial.
+/// - [b]: Right polynomial.
+///
+/// ## Returns
+/// `#some(SparsePoly)` or `#none` on exponent overflow or monomial blowup.
+local poly_mul(a: SparsePoly, b: SparsePoly) -> #some(SparsePoly) | #none {
+  res = loop i {
+    initial acc = SparsePoly(terms: []);
+    initial ok = true;
+    while i < a.terms.len && ok;
+    ta = a.terms[i] else #outOfBounds -> PolyTerm(mono: [], coeff: 0);
+    inner = loop j {
+      initial cur = acc;
+      initial j_ok = true;
+      while j < b.terms.len && j_ok;
+      tb = b.terms[j] else #outOfBounds -> PolyTerm(mono: [], coeff: 0);
+      match mul_monomials(ta.mono, tb.mono) {
+        #none -> {
+          j_ok' = false;
+        },
+        #some(mono) -> {
+          prod = SparsePoly(terms: [PolyTerm(mono:, coeff: ta.coeff * tb.coeff)]);
+          match poly_add(cur, prod, false) {
+            #none -> {
+              j_ok' = false;
+            },
+            #some(next) -> {
+              cur' = next;
+            },
+          };
+        },
+      };
+      {
+        .ok = j_ok;
+        .cur = cur;
+      }
+    };
+    if !inner.ok {
+      ok' = false;
+    } else {
+      acc' = inner.cur;
+    };
+    {
+      .ok = ok;
+      .acc = acc;
+    }
+  };
+  if res.ok then #some(res.acc) else #none
+}
+
+/// Tests exact canonical equality of two [SparsePoly] values.
+///
+/// ## Params
+/// - [a]: Left canonical polynomial.
+/// - [b]: Right canonical polynomial.
+///
+/// ## Returns
+/// `true` iff term counts, monomials, and coefficients match at every index.
+local poly_eq(a: SparsePoly, b: SparsePoly) -> bool = if a.terms.len != b.terms.len { false } else {
+  loop i {
+    initial ok = true;
+    while i < a.terms.len && ok;
+    ta = a.terms[i] else #outOfBounds -> PolyTerm(mono: [], coeff: 0);
+    tb = b.terms[i] else #outOfBounds -> PolyTerm(mono: [], coeff: 1);
+    if ta.coeff != tb.coeff || mono_cmp(ta.mono, tb.mono) != 0 {
+      ok' = false;
+    };
+    ok
+  }
+};
+
+/// Worklist task for strictly iterative [normalize_poly].
+///
+/// ## Variants
+/// - [#visit]: Inspect one polynomial expression node.
+/// - [#neg]: Negate top polynomial.
+/// - [#add]: Add top two polynomials.
+/// - [#sub]: Subtract top two polynomials.
+/// - [#mul]: Multiply top two polynomials.
+type PolyTask = #visit(ProofExpr) | #neg | #add | #sub | #mul;
+
+/// Result of inspecting one expression node during [normalize_poly].
+///
+/// ## Fields
+/// - [ok]: `false` on unsupported AST constructs.
+/// - [tasks]: Updated task stack.
+/// - [vals]: Updated polynomial value stack.
+struct PolyVisitOut { ok: bool, tasks: [PolyTask], vals: [SparsePoly] }
+
+/// Pops one [SparsePoly] from [vals], falling back to the zero polynomial.
+///
+/// ## Params
+/// - [vals]: Polynomial stack.
+///
+/// ## Returns
+/// Pair of remaining stack and top [SparsePoly].
+local pop_poly_pair(vals: [SparsePoly]) -> ([SparsePoly], SparsePoly) = match vals.pop() {
+  #empty -> ([], SparsePoly(terms: [])),
+  (rest, top) -> (rest, top),
+};
+
+/// Expands one `#visit` expression node during [normalize_poly].
+///
+/// ## Params
+/// - [node]: Candidate polynomial AST node.
+/// - [tasks]: Active worklist.
+/// - [vals]: Active polynomial stack.
+///
+/// ## Returns
+/// [PolyVisitOut] carrying validity and updated stacks.
+local visit_poly_node(node: ProofExpr, tasks: [PolyTask], vals: [SparsePoly]) -> PolyVisitOut = match node {
+  #val(v) -> match v {
+    #int(n) -> PolyVisitOut(ok: true, tasks:, vals: vals.push(poly_const(n))),
+    _ -> PolyVisitOut(ok: false, tasks:, vals:),
+  },
+  #var(sym) -> PolyVisitOut(ok: true, tasks:, vals: vals.push(poly_var(sym))),
+  #unary(u) -> match u.op {
+    #neg -> PolyVisitOut(ok: true, tasks: tasks.push(#neg).push(#visit(u.arg)), vals:),
+    _ -> PolyVisitOut(ok: false, tasks:, vals:),
+  },
+  #binary(b) -> match b.op {
+    #add -> PolyVisitOut(ok: true, tasks: tasks.push(#add).push(#visit(b.rhs)).push(#visit(b.lhs)), vals:),
+    #sub -> PolyVisitOut(ok: true, tasks: tasks.push(#sub).push(#visit(b.rhs)).push(#visit(b.lhs)), vals:),
+    #mul -> PolyVisitOut(ok: true, tasks: tasks.push(#mul).push(#visit(b.rhs)).push(#visit(b.lhs)), vals:),
+    _ -> PolyVisitOut(ok: false, tasks:, vals:),
+  },
+  _ -> PolyVisitOut(ok: false, tasks:, vals:),
+};
+
+/// Normalizes integer polynomial expression [expr] strictly iteratively into a [SparsePoly].
+///
+/// ## Params
+/// - [expr]: Candidate polynomial over integer literals, variables, unary `-`, `+`, `-`, `*`.
+///
+/// ## Returns
+/// `#some(SparsePoly)` or `#none` on unsupported operators, overflow, or monomial blowup.
+local normalize_poly(expr: ProofExpr) -> #some(SparsePoly) | #none {
+  res = loop {
+    initial tasks: [PolyTask] = [#visit(expr)];
+    initial vals: [SparsePoly] = [];
+    initial ok = true;
+    while tasks.len > 0 && ok;
+    match tasks.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, task) -> match task {
+        #visit(node) -> {
+          st = visit_poly_node(node, rest, vals);
+          ok' = st.ok;
+          tasks' = st.tasks;
+          vals' = st.vals;
+        },
+        #neg -> {
+          (v1, a) = pop_poly_pair(vals);
+          tasks' = rest;
+          vals' = v1.push(poly_neg(a));
+        },
+        #add -> {
+          (v1, b) = pop_poly_pair(vals);
+          (v2, a) = pop_poly_pair(v1);
+          tasks' = rest;
+          match poly_add(a, b, false) {
+            #none -> {
+              ok' = false;
+            },
+            #some(p) -> {
+              vals' = v2.push(p);
+            },
+          };
+        },
+        #sub -> {
+          (v1, b) = pop_poly_pair(vals);
+          (v2, a) = pop_poly_pair(v1);
+          tasks' = rest;
+          match poly_add(a, b, true) {
+            #none -> {
+              ok' = false;
+            },
+            #some(p) -> {
+              vals' = v2.push(p);
+            },
+          };
+        },
+        #mul -> {
+          (v1, b) = pop_poly_pair(vals);
+          (v2, a) = pop_poly_pair(v1);
+          tasks' = rest;
+          match poly_mul(a, b) {
+            #none -> {
+              ok' = false;
+            },
+            #some(p) -> {
+              vals' = v2.push(p);
+            },
+          };
+        },
+      },
+    };
+    {
+      .ok = ok;
+      .vals = vals;
+    }
+  };
+  if !res.ok { #none } else {
+    (_r, top) = pop_poly_pair(res.vals);
+    #some(top)
+  }
+}
+
+/// Decides exact multivariate integer polynomial equality `lhs == rhs`.
+///
+/// ## Params
+/// - [formula]: Candidate equality proposition.
+///
+/// ## Returns
+/// `true` iff [formula] is `lhs == rhs` with identical normalized integer polynomials.
+decide_normalized_poly_eq(formula: ProofExpr) -> bool = match formula {
+  #binary(b) -> match b.op {
+    #eq -> match normalize_poly(b.lhs) {
+      #none -> false,
+      #some(pl) -> match normalize_poly(b.rhs) { #none -> false, #some(pr) -> poly_eq(pl, pr) },
+    },
+    _ -> false,
+  },
+  _ -> false,
+};

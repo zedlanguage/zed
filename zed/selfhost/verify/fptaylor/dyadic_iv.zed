@@ -1,0 +1,447 @@
+//! Outward-rounded [DyadicInterval] operations with sticky overflow propagation for $O(1)$-per-node symbolic
+//! Taylor passes.
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor/dyadic_iv.rs 1-to-1.
+
+import verify.fptaylor.dyadic.{
+  dyadic_add_hi,
+  dyadic_add_lo,
+  dyadic_div_hi,
+  dyadic_div_lo,
+  dyadic_from_rat_hi,
+  dyadic_from_rat_lo,
+  dyadic_mul_hi,
+  dyadic_mul_lo,
+  dyadic_sub_hi,
+  dyadic_sub_lo,
+  dyadic_to_rat_hi,
+  dyadic_to_rat_lo,
+};
+
+import verify.fptaylor.dyadic_base.{
+  Dyadic,
+  dyadic_abs,
+  dyadic_cmp,
+  dyadic_is_negative,
+  dyadic_is_overflow,
+  dyadic_is_positive,
+  dyadic_neg,
+  dyadic_neg_one,
+  dyadic_one,
+  dyadic_overflow,
+  dyadic_zero,
+};
+
+import verify.fptaylor.interval.{rat_iv_cos, rat_iv_exp, rat_iv_log, rat_iv_sin, rat_iv_sqrt};
+
+import verify.fptaylor.interval_base.{RatInterval};
+
+import verify.fptaylor.model.{DivZeroErr, FpTaylorError, overflow_err};
+
+/// Outward-rounded dyadic interval `[lo, hi]` with $lo \le hi$.
+///
+/// ## Fields
+/// - [lo]: dyadic lower bound.
+/// - [hi]: dyadic upper bound.
+struct DyadicInterval { lo: Dyadic, hi: Dyadic }
+
+/// Fallible dyadic interval result returned by division and elementary ops.
+///
+/// ## Variants
+/// - [#ok(DyadicInterval)]: proved dyadic enclosure.
+/// - [#err(FpTaylorError)]: division-by-zero, domain violation, or overflow error.
+type DyadicIvRes = #ok(DyadicInterval) | #err(FpTaylorError);
+
+/// Returns point interval `[0, 0]`.
+///
+/// Mirrors `DyadicInterval::ZERO`.
+///
+/// ## Returns
+/// Zero [DyadicInterval].
+dyadic_iv_zero() -> DyadicInterval = DyadicInterval(lo: dyadic_zero(), hi: dyadic_zero());
+
+/// Returns point interval `[1, 1]`.
+///
+/// Mirrors `DyadicInterval::ONE`.
+///
+/// ## Returns
+/// Unit point [DyadicInterval].
+dyadic_iv_one() -> DyadicInterval = DyadicInterval(lo: dyadic_one(), hi: dyadic_one());
+
+/// Returns point interval `[-1, -1]`.
+///
+/// Mirrors `DyadicInterval::NEG_ONE`.
+///
+/// ## Returns
+/// Negative unit point [DyadicInterval].
+dyadic_iv_neg_one() -> DyadicInterval = DyadicInterval(lo: dyadic_neg_one(), hi: dyadic_neg_one());
+
+/// Returns closed unit interval `[-1, 1]`.
+///
+/// Mirrors `DyadicInterval::UNIT`.
+///
+/// ## Returns
+/// Unit range `[-1, 1]`.
+dyadic_iv_unit() -> DyadicInterval = DyadicInterval(lo: dyadic_neg_one(), hi: dyadic_one());
+
+/// Returns sticky overflow sentinel interval `[OVERFLOW, OVERFLOW]`.
+///
+/// Mirrors `DyadicInterval::OVERFLOW`.
+///
+/// ## Returns
+/// Sticky overflow [DyadicInterval].
+dyadic_iv_overflow() -> DyadicInterval = DyadicInterval(lo: dyadic_overflow(), hi: dyadic_overflow());
+
+/// Returns `true` iff either endpoint of [iv] has overflowed.
+///
+/// Mirrors `DyadicInterval::is_overflow`.
+///
+/// ## Params
+/// - [iv]: dyadic interval.
+///
+/// ## Returns
+/// `true` when `lo` or `hi` is `dyadic_overflow()`.
+dyadic_iv_is_overflow(iv: DyadicInterval) -> bool = dyadic_is_overflow(iv.lo) || dyadic_is_overflow(iv.hi);
+
+/// Outwardly encloses exact [RatInterval] [iv] into a [DyadicInterval].
+///
+/// Mirrors `DyadicInterval::from_rat_interval`.
+///
+/// ## Params
+/// - [iv]: rational interval.
+///
+/// ## Returns
+/// Outward-rounded [DyadicInterval].
+dyadic_iv_from_rat_interval(iv: RatInterval) -> DyadicInterval = DyadicInterval(
+  lo: dyadic_from_rat_lo(iv.lo),
+  hi: dyadic_from_rat_hi(iv.hi),
+);
+
+/// Outwardly exports [iv] into an exact [RatInterval].
+///
+/// Mirrors `DyadicInterval::to_rat_interval`.
+///
+/// ## Params
+/// - [iv]: dyadic interval.
+///
+/// ## Returns
+/// Outward-rounded [RatInterval].
+dyadic_iv_to_rat_interval(iv: DyadicInterval) -> RatInterval = RatInterval(
+  lo: dyadic_to_rat_lo(iv.lo),
+  hi: dyadic_to_rat_hi(iv.hi),
+);
+
+/// Returns `true` iff $0 \in iv$.
+///
+/// Mirrors `DyadicInterval::contains_zero`.
+///
+/// ## Params
+/// - [iv]: dyadic interval.
+///
+/// ## Returns
+/// `true` when `!is_positive(lo) && !is_negative(hi)`.
+dyadic_iv_contains_zero(iv: DyadicInterval) -> bool = !dyadic_is_positive(iv.lo)
+  && !dyadic_is_negative(iv.hi);
+
+/// Returns $\max(|lo|, |hi|)$, or `dyadic_overflow()` if [iv] overflowed.
+///
+/// Mirrors `DyadicInterval::max_abs`.
+///
+/// ## Params
+/// - [iv]: dyadic interval.
+///
+/// ## Returns
+/// Maximum absolute magnitude [Dyadic].
+dyadic_iv_max_abs(iv: DyadicInterval) -> Dyadic {
+  if dyadic_iv_is_overflow(iv) { dyadic_overflow() } else {
+    a = dyadic_abs(iv.lo);
+    b = dyadic_abs(iv.hi);
+    if dyadic_cmp(a, b) >= 0 then a else b
+  }
+}
+
+/// Returns $\min_{x \in iv} |x|$ (`0` when $0 \in iv$).
+///
+/// Mirrors `DyadicInterval::min_abs`.
+///
+/// ## Params
+/// - [iv]: dyadic interval.
+///
+/// ## Returns
+/// Minimum absolute magnitude [Dyadic].
+dyadic_iv_min_abs(iv: DyadicInterval) -> Dyadic {
+  if dyadic_iv_contains_zero(iv) { dyadic_zero() } else if dyadic_is_positive(iv.lo) { iv.lo } else {
+    dyadic_neg(iv.hi)
+  }
+}
+
+/// Outwardly widens [iv] by non-negative radius [rad] (`[lo - rad, hi + rad]`).
+///
+/// Mirrors `DyadicInterval::inflate`.
+///
+/// ## Params
+/// - [iv]: base dyadic interval.
+/// - [rad]: non-negative radius.
+///
+/// ## Returns
+/// Widened [DyadicInterval].
+dyadic_iv_inflate(iv: DyadicInterval, rad: Dyadic) -> DyadicInterval = DyadicInterval(
+  lo: dyadic_sub_lo(iv.lo, rad),
+  hi: dyadic_add_hi(iv.hi, rad),
+);
+
+/// Negates [iv] to `[-hi, -lo]`.
+///
+/// Mirrors `DyadicInterval::neg`.
+///
+/// ## Params
+/// - [iv]: dyadic interval.
+///
+/// ## Returns
+/// Negated [DyadicInterval].
+dyadic_iv_neg(iv: DyadicInterval) -> DyadicInterval = DyadicInterval(
+  lo: dyadic_neg(iv.hi),
+  hi: dyadic_neg(iv.lo),
+);
+
+/// Returns the absolute-value image $\{|x| : x \in iv\}$.
+///
+/// Mirrors `DyadicInterval::abs`.
+///
+/// ## Params
+/// - [iv]: dyadic interval.
+///
+/// ## Returns
+/// Non-negative [DyadicInterval] enclosing `|x|`.
+dyadic_iv_abs(iv: DyadicInterval) -> DyadicInterval {
+  if !dyadic_is_negative(iv.lo) { iv } else if !dyadic_is_positive(iv.hi) { dyadic_iv_neg(iv) } else {
+    DyadicInterval(lo: dyadic_zero(), hi: dyadic_iv_max_abs(iv))
+  }
+}
+
+/// Outward-rounded dyadic interval addition `a + b`.
+///
+/// Mirrors `DyadicInterval::add`.
+///
+/// ## Params
+/// - [a]: left interval.
+/// - [b]: right interval.
+///
+/// ## Returns
+/// Sound enclosure of `a + b`.
+dyadic_iv_add(a: DyadicInterval, b: DyadicInterval) -> DyadicInterval = DyadicInterval(
+  lo: dyadic_add_lo(a.lo, b.lo),
+  hi: dyadic_add_hi(a.hi, b.hi),
+);
+
+/// Outward-rounded dyadic interval subtraction `a - b`.
+///
+/// Mirrors `DyadicInterval::sub`.
+///
+/// ## Params
+/// - [a]: minuend interval.
+/// - [b]: subtrahend interval.
+///
+/// ## Returns
+/// Sound enclosure of `a - b`.
+dyadic_iv_sub(a: DyadicInterval, b: DyadicInterval) -> DyadicInterval = DyadicInterval(
+  lo: dyadic_sub_lo(a.lo, b.hi),
+  hi: dyadic_sub_hi(a.hi, b.lo),
+);
+
+/// Returns the smaller of two finite [Dyadic] values [a] and [b].
+///
+/// ## Params
+/// - [a]: first dyadic value.
+/// - [b]: second dyadic value.
+///
+/// ## Returns
+/// Minimum of [a] and [b].
+local dyadic_min(a: Dyadic, b: Dyadic) -> Dyadic = if dyadic_cmp(a, b) <= 0 then a else b;
+
+/// Returns the larger of two finite [Dyadic] values [a] and [b].
+///
+/// ## Params
+/// - [a]: first dyadic value.
+/// - [b]: second dyadic value.
+///
+/// ## Returns
+/// Maximum of [a] and [b].
+local dyadic_max(a: Dyadic, b: Dyadic) -> Dyadic = if dyadic_cmp(a, b) >= 0 then a else b;
+
+/// Outward-rounded dyadic interval multiplication `a * b` with sticky overflow propagation.
+///
+/// Mirrors `DyadicInterval::mul` bit-for-bit.
+///
+/// ## Params
+/// - [a]: left factor interval.
+/// - [b]: right factor interval.
+///
+/// ## Returns
+/// Sound enclosure of `a * b`, or `dyadic_iv_overflow()`.
+dyadic_iv_mul(a: DyadicInterval, b: DyadicInterval) -> DyadicInterval {
+  if dyadic_iv_is_overflow(a) || dyadic_iv_is_overflow(b) { dyadic_iv_overflow() } else {
+    // Evaluate all four lower-rounded and upper-rounded corner products.
+    l0 = dyadic_mul_lo(a.lo, b.lo);
+    l1 = dyadic_mul_lo(a.lo, b.hi);
+    l2 = dyadic_mul_lo(a.hi, b.lo);
+    l3 = dyadic_mul_lo(a.hi, b.hi);
+    h0 = dyadic_mul_hi(a.lo, b.lo);
+    h1 = dyadic_mul_hi(a.lo, b.hi);
+    h2 = dyadic_mul_hi(a.hi, b.lo);
+    h3 = dyadic_mul_hi(a.hi, b.hi);
+    any_ov = dyadic_is_overflow(l0)
+      || dyadic_is_overflow(l1)
+      || dyadic_is_overflow(l2)
+      || dyadic_is_overflow(l3)
+      || dyadic_is_overflow(h0)
+      || dyadic_is_overflow(h1)
+      || dyadic_is_overflow(h2)
+      || dyadic_is_overflow(h3);
+    if any_ov { dyadic_iv_overflow() } else {
+      lo = dyadic_min(dyadic_min(l0, l1), dyadic_min(l2, l3));
+      hi = dyadic_max(dyadic_max(h0, h1), dyadic_max(h2, h3));
+      DyadicInterval(lo:, hi:)
+    }
+  }
+}
+
+/// Outward-rounded reciprocal $1 / iv$, failing closed on overflow or $0 \in iv$.
+///
+/// Mirrors `DyadicInterval::recip`.
+///
+/// ## Params
+/// - [iv]: denominator interval.
+/// - [node]: owning DAG node id.
+///
+/// ## Returns
+/// `#ok(DyadicInterval)` enclosing $1 / iv$, or `#err(FpTaylorError)`.
+dyadic_iv_recip(iv: DyadicInterval, node: int) -> DyadicIvRes {
+  if dyadic_iv_is_overflow(iv) { #err(overflow_err(node)) } else if dyadic_iv_contains_zero(iv) {
+    #err(#divisionByZero(DivZeroErr(node:, interval: dyadic_iv_to_rat_interval(iv))))
+  } else {
+    #ok(DyadicInterval(lo: dyadic_div_lo(dyadic_one(), iv.hi), hi: dyadic_div_hi(dyadic_one(), iv.lo)))
+  }
+}
+
+/// Outward-rounded dyadic interval division `lhs / rhs`.
+///
+/// Mirrors `DyadicInterval::div`.
+///
+/// ## Params
+/// - [lhs]: numerator interval.
+/// - [rhs]: denominator interval.
+/// - [node]: owning DAG node id.
+///
+/// ## Returns
+/// `#ok(DyadicInterval)` enclosing `lhs / rhs`, or `#err(FpTaylorError)`.
+dyadic_iv_div(lhs: DyadicInterval, rhs: DyadicInterval, node: int) -> DyadicIvRes = match dyadic_iv_recip(
+  rhs,
+  node,
+) {
+  #err(e) -> #err(e),
+  #ok(inv) -> #ok(dyadic_iv_mul(lhs, inv)),
+};
+
+/// Outward-rounded fused multiply-add enclosure `a * b + c`.
+///
+/// Mirrors `DyadicInterval::fma`.
+///
+/// ## Params
+/// - [a]: first multiplicand interval.
+/// - [b]: second multiplicand interval.
+/// - [c]: addend interval.
+///
+/// ## Returns
+/// Sound enclosure of `a * b + c`.
+dyadic_iv_fma(a: DyadicInterval, b: DyadicInterval, c: DyadicInterval) -> DyadicInterval = dyadic_iv_add(
+  dyadic_iv_mul(a, b),
+  c,
+);
+
+/// Outward-rounded dyadic square root $\sqrt{iv}$ via exact rational enclosure.
+///
+/// Mirrors `DyadicInterval::sqrt`.
+///
+/// ## Params
+/// - [iv]: operand interval.
+/// - [node]: owning DAG node id.
+///
+/// ## Returns
+/// `#ok(DyadicInterval)` enclosing $\sqrt{iv}$, or `#err(FpTaylorError)`.
+dyadic_iv_sqrt(iv: DyadicInterval, node: int) -> DyadicIvRes {
+  if dyadic_iv_is_overflow(iv) { #err(overflow_err(node)) } else {
+    match rat_iv_sqrt(dyadic_iv_to_rat_interval(iv), node) {
+      #err(e) -> #err(e),
+      #ok(r) -> #ok(dyadic_iv_from_rat_interval(r)),
+    }
+  }
+}
+
+/// Outward-rounded dyadic exponential $\exp(iv)$ via exact rational enclosure.
+///
+/// Mirrors `DyadicInterval::exp`.
+///
+/// ## Params
+/// - [iv]: exponent interval.
+/// - [node]: owning DAG node id.
+///
+/// ## Returns
+/// `#ok(DyadicInterval)` enclosing $\exp(iv)$, or `#err(FpTaylorError)`.
+dyadic_iv_exp(iv: DyadicInterval, node: int) -> DyadicIvRes {
+  if dyadic_iv_is_overflow(iv) { #err(overflow_err(node)) } else {
+    match rat_iv_exp(dyadic_iv_to_rat_interval(iv), node) {
+      #err(e) -> #err(e),
+      #ok(r) -> #ok(dyadic_iv_from_rat_interval(r)),
+    }
+  }
+}
+
+/// Outward-rounded dyadic natural logarithm $\ln(iv)$ via exact rational enclosure.
+///
+/// Mirrors `DyadicInterval::log`.
+///
+/// ## Params
+/// - [iv]: positive operand interval.
+/// - [node]: owning DAG node id.
+///
+/// ## Returns
+/// `#ok(DyadicInterval)` enclosing $\ln(iv)$, or `#err(FpTaylorError)`.
+dyadic_iv_log(iv: DyadicInterval, node: int) -> DyadicIvRes {
+  if dyadic_iv_is_overflow(iv) { #err(overflow_err(node)) } else {
+    match rat_iv_log(dyadic_iv_to_rat_interval(iv), node) {
+      #err(e) -> #err(e),
+      #ok(r) -> #ok(dyadic_iv_from_rat_interval(r)),
+    }
+  }
+}
+
+/// Outward-rounded dyadic sine $\sin(iv)$ clamped within $[-1, 1]$.
+///
+/// Mirrors `DyadicInterval::sin`.
+///
+/// ## Params
+/// - [iv]: angle interval.
+///
+/// ## Returns
+/// Sound [DyadicInterval] enclosing $\sin(iv)$.
+dyadic_iv_sin(iv: DyadicInterval) -> DyadicInterval {
+  if dyadic_iv_is_overflow(iv) { dyadic_iv_overflow() } else {
+    dyadic_iv_from_rat_interval(rat_iv_sin(dyadic_iv_to_rat_interval(iv)))
+  }
+}
+
+/// Outward-rounded dyadic cosine $\cos(iv)$ clamped within $[-1, 1]$.
+///
+/// Mirrors `DyadicInterval::cos`.
+///
+/// ## Params
+/// - [iv]: angle interval.
+///
+/// ## Returns
+/// Sound [DyadicInterval] enclosing $\cos(iv)$.
+dyadic_iv_cos(iv: DyadicInterval) -> DyadicInterval {
+  if dyadic_iv_is_overflow(iv) { dyadic_iv_overflow() } else {
+    dyadic_iv_from_rat_interval(rat_iv_cos(dyadic_iv_to_rat_interval(iv)))
+  }
+}

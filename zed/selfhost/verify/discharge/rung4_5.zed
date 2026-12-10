@@ -1,0 +1,121 @@
+//! Rung 4 (structural, Park fixpoint, Hoare loop `@invariant`, and functional induction) and shared Rung 1–3
+//! subgoal discharge (`design/04-06 §3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung4_5.rs (`run_rung4`, `discharge_subgoal`) 1-to-1.
+
+import intern.interner.{sym_id};
+
+import verify.discharge.expr_ops.{default_proof_expr};
+
+import verify.discharge.expr_util.{ProvedOutcome, RungOutcome, collect_vars};
+
+import verify.discharge.rung1.{run_rung1};
+
+import verify.discharge.rung2.{run_rung2};
+
+import verify.discharge.rung3.{run_rung3};
+
+import verify.discharge.rung4_subgoals.{build_validated_induction_subgoals};
+
+import verify.discharge.rung4_util.{IndCtx, rung_cert};
+
+import verify.discharge.types.{DischargeConfig, ObligationBinder, OptInductionHint, RewriteLawSpec};
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+import zir.arr.{concat_ints, contains_int, dedup_sorted_ints, sort_ints};
+
+/// Attempts to discharge subgoal `premises => goal` through Rungs 1 -> 2 -> 3, restricting [binders] strictly
+/// to free variables appearing in [premises] or [goal].
+///
+/// Mirrors `rung4_5.rs::discharge_subgoal` 1-to-1.
+///
+/// ## Params
+/// - [binders]: enclosing obligation binders.
+/// - [premises]: subgoal premises.
+/// - [goal]: subgoal conclusion.
+/// - [rewrite_laws]: available rewrite laws for Rung 3.
+/// - [config]: discharge configuration.
+///
+/// ## Returns
+/// First non-`#roOpen` [RungOutcome] from Rung 1..3, or `#roOpen`.
+discharge_subgoal(
+  binders: [ObligationBinder],
+  premises: [ProofExpr],
+  goal: ProofExpr,
+  rewrite_laws: [RewriteLawSpec],
+  config: DischargeConfig,
+) -> RungOutcome {
+  all_vars = loop i {
+    initial .vs = collect_vars(goal);
+    while i < premises.len;
+    p: ProofExpr = premises[i] else #outOfBounds -> default_proof_expr();
+    vs' = concat_ints(vs, collect_vars(p));
+  }.vs;
+  uniq_vars = dedup_sorted_ints(sort_ints(all_vars));
+  def_b = ObligationBinder(var: sym_id(0), domain: #bdBool, explicit_bmc_bound: #bmcNone);
+  sub_binders = loop i {
+    initial .out: [ObligationBinder] = [];
+    while i < binders.len;
+    b = binders[i] else #outOfBounds -> def_b;
+    if contains_int(uniq_vars, b.var.raw) {
+      out' = out.push(b);
+    };
+  }.out;
+  r1 = run_rung1(sub_binders, premises, goal, false, config);
+  match r1 {
+    #roOpen -> {
+      r2 = run_rung2(sub_binders, premises, goal, config);
+      match r2 { #roOpen -> run_rung3(sub_binders, premises, goal, rewrite_laws, config), done -> done }
+    },
+    done -> done,
+  }
+}
+
+/// Executes Rung 4: fail-closed structural, Park fixpoint, Hoare loop `@invariant`, or functional induction
+/// driven by [hint].
+///
+/// Mirrors `rung4_5.rs::run_rung4` 1-to-1.
+///
+/// ## Params
+/// - [binders]: obligation binders.
+/// - [premises]: active premise expressions.
+/// - [goal]: target proposition expression.
+/// - [hint]: optional Rung 4 induction hint.
+/// - [rewrite_laws]: rewrite rules forwarded to subgoal discharge.
+/// - [config]: discharge configuration.
+///
+/// ## Returns
+/// `#roProved` when both validated base and step subgoals are proved, else `#roOpen`.
+run_rung4(
+  binders: [ObligationBinder],
+  premises: [ProofExpr],
+  goal: ProofExpr,
+  hint: OptInductionHint,
+  rewrite_laws: [RewriteLawSpec],
+  config: DischargeConfig,
+) -> RungOutcome = match hint {
+  #ihNone -> #roOpen,
+  #ihSome(h) -> {
+    ctx = IndCtx(binders:, premises:, goal:, config:);
+    match build_validated_induction_subgoals(ctx, h) {
+      #isgNone -> #roOpen,
+      #isgSome(sub) -> {
+        base_ok = match discharge_subgoal(binders, sub.base_premises, sub.base_goal, rewrite_laws, config) {
+          #roProved(_) -> true,
+          _ -> false,
+        };
+        if !base_ok { #roOpen } else {
+          step_ok = match discharge_subgoal(binders, sub.step_premises, sub.step_goal, rewrite_laws, config) {
+            #roProved(_) -> true,
+            _ -> false,
+          };
+          if step_ok {
+            cert = rung_cert("rung4_induction", sub.base_goal, sub.step_goal);
+            #roProved(ProvedOutcome(grade: #ogProved(cert), witness: #ptNone))
+          } else { #roOpen }
+        }
+      },
+    }
+  },
+};

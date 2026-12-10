@@ -1,0 +1,319 @@
+//! Group D1b law replay (Law 21): `JoinEquivalence` (`Join3`, `JoinDiff`, `JoinNWay`).
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_d1b.rs
+//!
+//! Independently replays empty-side `Join3` simplifications, self-difference `JoinDiff` elimination, and
+//! idempotent/annihilating `JoinNWay` range-sequence equivalences.
+
+import verify.law_replay.group_util.{fact_at, node_opt};
+
+import verify.law_replay.guards.{value_non_atom_pure};
+
+import verify.law_replay.guards_core.{
+  const_i64,
+  decode_join3_flags,
+  policy_assert_empty,
+  policy_drop,
+  policy_keep,
+};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_mark_covered,
+  replay_batch_mark_dead,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_producer};
+
+import verify.law_replay.index_emit.{collect_prim_nodes, node_span, replay_batch_emit_prim};
+
+import verify.law_replay.keypath.{emit_site_before, node_inputs_arr, node_outputs_arr};
+
+import verify.law_replay.monoid.{static_empty_collection};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs};
+
+/// Law 21 (`JoinEquivalence`): Canonical `Join3`, `JoinDiff`, and `JoinNWay` laws.
+///
+/// Mirrors `group_d1b::replay_join_equivalence`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_join_equivalence(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  st1 = replay_join3_equiv(m, idx, b);
+  st2 = replay_join_diff_equiv(st1.module, idx, st1.batch);
+  replay_join_nway_equiv(st2.module, idx, st2.batch)
+}
+
+/// Replays empty-operand `Join3` simplifications over all matched `Join3` nodes.
+///
+/// Mirrors `group_d1b::replay_join3_equiv`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local replay_join3_equiv(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  cands = collect_prim_nodes(m, b, #join3);
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < cands.len;
+    cand = cands[i] else #outOfBounds -> (-1, -1);
+    (rid, nid) = cand;
+    st' = if replay_batch_can_fire_one(st.batch, nid) then join3_equiv_one(st, idx, rid, nid) else st;
+    st
+  }
+}
+
+/// Attempts empty-side simplification on one matched `Join3` node [nid].
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Candidate `Join3` `NodeId`.
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local join3_equiv_one(st: BatchModOut, idx: ReplayIndex, rid: int, nid: int) -> BatchModOut {
+  m = st.module;
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  in0 = inputs[0] else #outOfBounds -> -1;
+  in1 = inputs[1] else #outOfBounds -> -1;
+  in2 = inputs[2] else #outOfBounds -> -1;
+  out0 = outputs[0] else #outOfBounds -> -1;
+  flags_opt = if inputs.len >= 3 && outputs.len == 1 then const_i64(m, idx, in2) else #none;
+  match flags_opt {
+    #none -> st,
+    #some(raw) -> {
+      f = decode_join3_flags(raw);
+      if f.has_handlers || f.left_semi { st } else {
+        l_empty = !(static_empty_collection(m, idx, in0) is #none);
+        r_empty = !(static_empty_collection(m, idx, in1) is #none);
+        out_fact = fact_at(m, out0);
+        empty_drop = l_empty
+          && f.rp == policy_drop()
+          && f.lp != policy_assert_empty()
+          && value_non_atom_pure(m, idx, in1)
+          || r_empty
+            && f.lp == policy_drop()
+            && f.rp != policy_assert_empty()
+            && value_non_atom_pure(m, idx, in0);
+        site = emit_site_before(rid, nid, node_span(m, nid));
+        if empty_drop {
+          em = replay_batch_emit_prim(st.batch, m, site, #mapMake, [], out_fact);
+          b1 = replay_batch_mark_dead(replay_batch_substitute(em.batch, out0, em.vid), nid);
+          BatchModOut(batch: replay_batch_mark_covered(b1, nid), module: em.module)
+        } else if l_empty
+          && f.rp == policy_keep()
+          && f.bp == policy_drop()
+          && f.lp == policy_drop()
+          && f.ra == 0
+          && is_non_atom_map(m, idx, in1) {
+          repl = replay_batch_resolve(st.batch, in1);
+          b1 = replay_batch_mark_dead(replay_batch_substitute(st.batch, out0, repl), nid);
+          st with { batch = replay_batch_mark_covered(b1, nid) }
+        } else if r_empty
+          && f.lp == policy_keep()
+          && f.bp == policy_drop()
+          && f.rp == policy_drop()
+          && f.la == 0
+          && is_non_atom_map(m, idx, in0) {
+          repl = replay_batch_resolve(st.batch, in0);
+          b1 = replay_batch_mark_dead(replay_batch_substitute(st.batch, out0, repl), nid);
+          st with { batch = replay_batch_mark_covered(b1, nid) }
+        } else { st }
+      }
+    },
+  }
+}
+
+/// Replays self-difference elimination `joinDiff(x, x, ..) == {}` over matched `JoinDiff` nodes.
+///
+/// Mirrors `group_d1b::replay_join_diff_equiv`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local replay_join_diff_equiv(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  cands = collect_prim_nodes(m, b, #joinDiff);
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < cands.len;
+    cand = cands[i] else #outOfBounds -> (-1, -1);
+    (rid, nid) = cand;
+    st' = if replay_batch_can_fire_one(st.batch, nid) then join_diff_equiv_one(st, idx, rid, nid) else st;
+    st
+  }
+}
+
+/// Attempts self-difference elimination on one matched `JoinDiff` node [nid].
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Candidate `JoinDiff` `NodeId`.
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local join_diff_equiv_one(st: BatchModOut, idx: ReplayIndex, rid: int, nid: int) -> BatchModOut {
+  m = st.module;
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  in0 = inputs[0] else #outOfBounds -> -1;
+  in1 = inputs[1] else #outOfBounds -> -1;
+  mode_ok = inputs.len <= 2 || value_non_atom_pure(m, idx, inputs[2] else #outOfBounds -> -1);
+  ok = inputs.len >= 2 && outputs.len == 1 && in0 == in1 && is_non_atom_map_or_set(m, idx, in0) && mode_ok;
+  if !ok { st } else {
+    out0 = outputs[0] else #outOfBounds -> -1;
+    out_fact = fact_at(m, out0);
+    site = emit_site_before(rid, nid, node_span(m, nid));
+    em = replay_batch_emit_prim(st.batch, m, site, #mapMake, [], out_fact);
+    b1 = replay_batch_mark_dead(replay_batch_substitute(em.batch, out0, em.vid), nid);
+    BatchModOut(batch: replay_batch_mark_covered(b1, nid), module: em.module)
+  }
+}
+
+/// Replays idempotent and annihilating range-sequence equivalences over matched `JoinNWay` nodes.
+///
+/// Mirrors `group_d1b::replay_join_nway_equiv`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local replay_join_nway_equiv(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  cands = collect_prim_nodes(m, b, #joinNWay);
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < cands.len;
+    cand = cands[i] else #outOfBounds -> (-1, -1);
+    (rid, nid) = cand;
+    st' = if replay_batch_can_fire_one(st.batch, nid) then join_nway_equiv_one(st, idx, rid, nid) else st;
+    st
+  }
+}
+
+/// Attempts canonical simplification on one matched `JoinNWay` node [nid].
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Candidate `JoinNWay` `NodeId`.
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local join_nway_equiv_one(st: BatchModOut, idx: ReplayIndex, rid: int, nid: int) -> BatchModOut {
+  m = st.module;
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  in0 = inputs[0] else #outOfBounds -> -1;
+  mode_opt = if outputs.len == 1 && inputs.len >= 1 then const_i64(m, idx, in0) else #none;
+  match mode_opt {
+    #none -> st,
+    #some(mode) -> {
+      out0 = outputs[0] else #outOfBounds -> -1;
+      in1 = inputs[1] else #outOfBounds -> -1;
+      in2 = inputs[2] else #outOfBounds -> -1;
+      out_fact = fact_at(m, out0);
+      same_operands = inputs.len == 3 && in1 == in2;
+      site = emit_site_before(rid, nid, node_span(m, nid));
+      if same_operands && (mode == 4 || mode == 5) && is_canonical_range_seq(m, idx, in1) {
+        repl = replay_batch_resolve(st.batch, in1);
+        b1 = replay_batch_mark_dead(replay_batch_substitute(st.batch, out0, repl), nid);
+        st with { batch = replay_batch_mark_covered(b1, nid) }
+      } else if same_operands && mode == 6 && value_non_atom_pure(m, idx, in1) {
+        em = replay_batch_emit_prim(st.batch, m, site, #seqMake, [], out_fact);
+        b1 = replay_batch_mark_dead(replay_batch_substitute(em.batch, out0, em.vid), nid);
+        BatchModOut(batch: replay_batch_mark_covered(b1, nid), module: em.module)
+      } else { st }
+    },
+  }
+}
+
+/// Returns `true` iff [v] is pure, non-atom, and statically typed as `#map`.
+///
+/// Mirrors `group_d1b::is_non_atom_map`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [v]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` for a pure non-atom map value.
+local is_non_atom_map(m: ZirModule, idx: ReplayIndex, v: int) -> bool = value_non_atom_pure(m, idx, v)
+  && match zir_edge_fact(m, v) { #none -> false, #some(f) -> match f.ty { #map(_, _) -> true, _ -> false } };
+
+/// Returns `true` iff [v] is pure, non-atom, and statically typed as `#map` or `#set`.
+///
+/// Mirrors `group_d1b::is_non_atom_map_or_set`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [v]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` for a pure non-atom map or set value.
+local is_non_atom_map_or_set(m: ZirModule, idx: ReplayIndex, v: int) -> bool = value_non_atom_pure(m, idx, v)
+  && match zir_edge_fact(m, v) {
+    #none -> false,
+    #some(f) -> match f.ty { #map(_, _) -> true, #set(_) -> true, _ -> false },
+  };
+
+/// Returns `true` iff [v] is produced by an empty `SeqMake` or a canonical range-mode `JoinNWay` (`4..=6`).
+///
+/// Mirrors `group_d1b::is_canonical_range_seq`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [v]: Candidate sequence `ValueId`.
+///
+/// ## Returns
+/// `true` when [v] is a canonical range sequence.
+local is_canonical_range_seq(m: ZirModule, idx: ReplayIndex, v: int) -> bool = match replay_index_producer(
+  idx,
+  v,
+) {
+  #none -> false,
+  #some(p) -> match node_opt(m, p) {
+    #none -> false,
+    #some(n) -> match n.kind {
+      #prim(#seqMake) -> match zir_node_inputs(m, p) { #none -> false, #some(ins) -> ins.len == 0 },
+      #prim(#joinNWay) -> match zir_node_inputs(m, p) {
+        #none -> false,
+        #some(ins) -> if ins.len == 0 { false } else {
+          match const_i64(m, idx, ins[0] else #outOfBounds -> -1) {
+            #none -> false,
+            #some(mv) -> mv >= 4 && mv <= 6,
+          }
+        },
+      },
+      _ -> false,
+    },
+  },
+};

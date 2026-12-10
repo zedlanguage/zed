@@ -1,0 +1,349 @@
+//! Expression DAG IR ([FpOp], [FpNode], [FpTaylorDag]), error budgets ([ErrorBudget]), counterexample
+//! witnesses ([WitnessPoint]), and typed verification errors ([FpTaylorError]).
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor.rs (data model definitions) 1-to-1.
+
+import verify.fptaylor.format.{FpFormat, is_exact_const_in_format};
+
+import verify.fptaylor.interval_base.{RatInterval, rat_iv_from_i64};
+
+import num.rat.{Rat, rat_zero};
+
+/// Optional exact rational value.
+///
+/// ## Variants
+/// - [#none]: absent rational value.
+/// - [#some(Rat)]: present rational value.
+type OptRat = #none | #some(Rat);
+
+/// Payload for `#opInput`: input variable index and closed rational domain.
+///
+/// ## Fields
+/// - [index]: input variable index (`0..input_count`).
+/// - [domain]: closed rational input enclosure `[lo, hi]`.
+struct FpInputOp { index: int, domain: RatInterval }
+
+/// Payload for binary operations (`#opAdd`, `#opSub`, `#opMul`, `#opDiv`).
+///
+/// ## Fields
+/// - [a]: left operand node index (`< current node`).
+/// - [b]: right operand node index (`< current node`).
+struct FpBinOp { a: int, b: int }
+
+/// Payload for fused multiply-add (`#opFma`: `a * b + c`).
+///
+/// ## Fields
+/// - [a]: first multiplicand node index (`< current node`).
+/// - [b]: second multiplicand node index (`< current node`).
+/// - [c]: addend node index (`< current node`).
+struct FpFmaOp { a: int, b: int, c: int }
+
+/// Pure arithmetic or elementary operation inside an [FpTaylorDag].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor.rs::FpOp` 1-to-1.
+///
+/// ## Variants
+/// - [#opInput(FpInputOp)]: bounded real/float input variable.
+/// - [#opConst(Rat)]: exact rational constant.
+/// - [#opNeg(int)]: exact unary negation `-a`.
+/// - [#opAbs(int)]: exact absolute value `|a|`.
+/// - [#opAdd(FpBinOp)]: addition `a + b`.
+/// - [#opSub(FpBinOp)]: subtraction `a - b`.
+/// - [#opMul(FpBinOp)]: multiplication `a * b`.
+/// - [#opDiv(FpBinOp)]: division `a / b` (requires $0 \notin b$).
+/// - [#opFma(FpFmaOp)]: single-rounding fused multiply-add `a * b + c`.
+/// - [#opSqrt(int)]: square root $\sqrt{a}$ (requires $a > 0$ for sensitivity).
+/// - [#opExp(int)]: exponential $\exp(a)$.
+/// - [#opLog(int)]: natural logarithm $\ln(a)$ (requires $a > 0$).
+/// - [#opSin(int)]: sine $\sin(a)$.
+/// - [#opCos(int)]: cosine $\cos(a)$.
+type FpOp = #opInput(FpInputOp)
+  | #opConst(Rat)
+  | #opNeg(int)
+  | #opAbs(int)
+  | #opAdd(FpBinOp)
+  | #opSub(FpBinOp)
+  | #opMul(FpBinOp)
+  | #opDiv(FpBinOp)
+  | #opFma(FpFmaOp)
+  | #opSqrt(int)
+  | #opExp(int)
+  | #opLog(int)
+  | #opSin(int)
+  | #opCos(int);
+
+/// One node in a topologically ordered [FpTaylorDag].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor.rs::FpNode`.
+///
+/// ## Fields
+/// - [op]: operation and strictly earlier operand node indices.
+/// - [format]: rounding format applied to this node's result.
+/// - [extra_rel_err]: optional extra relative approximation bound $\varepsilon_{\text{rel}} \ge 0$.
+/// - [extra_abs_err]: optional extra absolute approximation bound $\varepsilon_{\text{abs}} \ge 0$.
+struct FpNode { op: FpOp, format: FpFormat, extra_rel_err: OptRat, extra_abs_err: OptRat }
+
+/// Topologically ordered expression DAG for symbolic Taylor error verification.
+///
+/// The final node (`nodes.len - 1`) is the verified expression output. Mirrors
+/// `crates/zed-verify/src/fptaylor.rs::FpTaylorDag`.
+///
+/// ## Fields
+/// - [nodes]: topologically ordered nodes (operand indices strictly `< current index`).
+struct FpTaylorDag { nodes: [FpNode] }
+
+/// Result of pushing a node onto an [FpTaylorDag].
+///
+/// ## Fields
+/// - [dag]: updated DAG containing the appended node.
+/// - [id]: zero-based `u32` node id assigned to the appended node.
+struct DagPushRes { dag: FpTaylorDag, id: int }
+
+/// Payload for `#budgetBoth` specifying simultaneous absolute and relative error ceilings.
+///
+/// ## Fields
+/// - [abs_err]: maximum permitted absolute error.
+/// - [rel_err]: maximum permitted relative error.
+struct BothBudget { abs_err: Rat, rel_err: Rat }
+
+/// Requested error budget verified against the proved symbolic Taylor bound.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor.rs::ErrorBudget`.
+///
+/// ## Variants
+/// - [#budgetAbs(Rat)]: absolute error budget $|\tilde{f}(x) - f(x)| \le \text{abs\_err}$.
+/// - [#budgetRel(Rat)]: relative error budget $|\tilde{f}(x) - f(x)| \le \text{rel\_err} \cdot |f(x)|$.
+/// - [#budgetBoth(BothBudget)]: simultaneous absolute and relative error budgets.
+type ErrorBudget = #budgetAbs(Rat) | #budgetRel(Rat) | #budgetBoth(BothBudget);
+
+/// Single `(input_index, value)` assignment inside a [WitnessPoint].
+///
+/// ## Fields
+/// - [index]: input variable index.
+/// - [value]: concrete corner endpoint selected for this input.
+struct WitnessEntry { index: int, value: Rat }
+
+/// Concrete input assignment witnessing a worst-case corner or overflow failure.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor.rs::WitnessPoint`.
+///
+/// ## Fields
+/// - [inputs]: witness entries sorted in ascending order by `index`.
+struct WitnessPoint { inputs: [WitnessEntry] }
+
+/// Payload for `#invalidOperand`.
+///
+/// ## Fields
+/// - [node]: offending node index.
+/// - [operand]: out-of-order operand index (`>= node`).
+struct InvalidOperandErr { node: int, operand: int }
+
+/// Payload for `#invalidParameter`.
+///
+/// ## Fields
+/// - [node]: node index, or `4294967295` (`u32::MAX`) for global budget parameters.
+/// - [reason]: human-readable rejection reason.
+struct InvalidParamErr { node: int, reason: Utf8String }
+
+/// Payload for `#divisionByZero`.
+///
+/// ## Fields
+/// - [node]: division node index.
+/// - [interval]: denominator interval that contained zero.
+struct DivZeroErr { node: int, interval: RatInterval }
+
+/// Payload for `#domainViolation`.
+///
+/// ## Fields
+/// - [op]: operation name (`"sqrt"`, `"log"`, `"exp"`, `"overflow"`, or `"float_overflow"`).
+/// - [node]: node index.
+/// - [interval]: violating operand or overflow interval.
+struct DomainViolErr { op: Utf8String, node: int, interval: RatInterval }
+
+/// Payload for `#derivativeSingularity`.
+///
+/// ## Fields
+/// - [op]: operation or budget name (`"sqrt"` or `"relErr"`).
+/// - [node]: node index.
+/// - [interval]: interval touching the singularity.
+struct DerivSingErr { op: Utf8String, node: int, interval: RatInterval }
+
+/// Payload for `#budgetExceeded`.
+///
+/// ## Fields
+/// - [proved]: proved upper bound (absolute or relative).
+/// - [budget]: requested budget ceiling.
+/// - [witness]: concrete worst-case corner input witness.
+struct BudgetExceededErr { proved: Rat, budget: Rat, witness: WitnessPoint }
+
+/// Payload for `#fixedOverflow`.
+///
+/// ## Fields
+/// - [node]: overflowing node index.
+/// - [required_int_bits]: minimum required integer bits.
+/// - [declared_int_bits]: declared integer bits.
+/// - [interval]: perturbed value interval at the overflowing node.
+/// - [witness]: concrete worst-case corner input witness.
+struct FixedOverflowErr {
+  node: int,
+  required_int_bits: int,
+  declared_int_bits: int,
+  interval: RatInterval,
+  witness: WitnessPoint,
+}
+
+/// Payload for `#fixedSynthesisFailed`.
+///
+/// ## Fields
+/// - [budget]: requested absolute error budget that could not fit in `i16..=i128`.
+struct FixedSynthFailErr { budget: Rat }
+
+/// Payload for `#certMismatch`.
+///
+/// ## Fields
+/// - [reason]: exact replay mismatch description.
+struct CertMismatchErr { reason: Utf8String }
+
+/// Errors returned by symbolic Taylor verification, fixed-point verification, and cert replay.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor.rs::FpTaylorError` 1-to-1.
+///
+/// ## Variants
+/// - [#emptyDag]: expression DAG contains zero nodes.
+/// - [#invalidOperand(InvalidOperandErr)]: node references an operand `>= node`.
+/// - [#invalidParameter(InvalidParamErr)]: invalid interval, format width, or error parameter.
+/// - [#divisionByZero(DivZeroErr)]: denominator interval contains zero.
+/// - [#domainViolation(DomainViolErr)]: elementary domain violation or numeric overflow.
+/// - [#derivativeSingularity(DerivSingErr)]: derivative singularity or `relErr` over zero.
+/// - [#budgetExceeded(BudgetExceededErr)]: proved bound exceeds requested budget.
+/// - [#fixedOverflow(FixedOverflowErr)]: fixed-point node or accumulator overflows.
+/// - [#fixedSynthesisFailed(FixedSynthFailErr)]: auto-integerization could not fit budget.
+/// - [#certMismatch(CertMismatchErr)]: certificate replay mismatch.
+type FpTaylorError = #emptyDag
+  | #invalidOperand(InvalidOperandErr)
+  | #invalidParameter(InvalidParamErr)
+  | #divisionByZero(DivZeroErr)
+  | #domainViolation(DomainViolErr)
+  | #derivativeSingularity(DerivSingErr)
+  | #budgetExceeded(BudgetExceededErr)
+  | #fixedOverflow(FixedOverflowErr)
+  | #fixedSynthesisFailed(FixedSynthFailErr)
+  | #certMismatch(CertMismatchErr);
+
+/// Sentinel global-parameter node id (`u32::MAX = 4294967295`).
+///
+/// ## Returns
+/// `4294967295`.
+global_param_node_id() -> int = 4294967295;
+
+/// Constructs an [FpNode] with standard format rounding and no extra approximation errors.
+///
+/// Mirrors `FpNode::new`.
+///
+/// ## Params
+/// - [op]: node operation.
+/// - [format]: node rounding format.
+///
+/// ## Returns
+/// Initialized [FpNode].
+fp_node_new(op: FpOp, format: FpFormat) -> FpNode = FpNode(
+  op:,
+  format:,
+  extra_rel_err: #none,
+  extra_abs_err: #none,
+);
+
+/// Returns a default [FpNode] (`Const(0)` in `#fmtExact`) for safe array indexing.
+///
+/// ## Returns
+/// Default [FpNode].
+fp_node_default() -> FpNode = fp_node_new(#opConst(rat_zero()), #fmtExact);
+
+/// Attaches an extra relative approximation error bound `rel >= 0` onto [node].
+///
+/// Mirrors `FpNode::with_extra_rel`.
+///
+/// ## Params
+/// - [node]: target node.
+/// - [rel]: non-negative relative approximation bound.
+///
+/// ## Returns
+/// Updated [FpNode] with `extra_rel_err = #some(rel)`.
+fp_node_with_extra_rel(node: FpNode, rel: Rat) -> FpNode = FpNode(
+  op: node.op,
+  format: node.format,
+  extra_rel_err: #some(rel),
+  extra_abs_err: node.extra_abs_err,
+);
+
+/// Attaches an extra absolute approximation error bound `abs_err >= 0` onto [node].
+///
+/// Mirrors `FpNode::with_extra_abs`.
+///
+/// ## Params
+/// - [node]: target node.
+/// - [abs_err]: non-negative absolute approximation bound.
+///
+/// ## Returns
+/// Updated [FpNode] with `extra_abs_err = #some(abs_err)`.
+fp_node_with_extra_abs(node: FpNode, abs_err: Rat) -> FpNode = FpNode(
+  op: node.op,
+  format: node.format,
+  extra_rel_err: node.extra_rel_err,
+  extra_abs_err: #some(abs_err),
+);
+
+/// Returns `true` when [node] introduces zero format rounding error in `node.format`.
+///
+/// `Input`, `Neg`, and `Abs` are rounding-free; `Const(c)` is rounding-free iff `c` is exactly representable
+/// in `node.format`. Mirrors `FpNode::is_rounding_free`.
+///
+/// ## Params
+/// - [node]: DAG node.
+///
+/// ## Returns
+/// `true` iff format rounding error is zero.
+fp_node_is_rounding_free(node: FpNode) -> bool = match node.op {
+  #opInput(_) -> true,
+  #opNeg(_) -> true,
+  #opAbs(_) -> true,
+  #opConst(c) -> is_exact_const_in_format(c, node.format),
+  _ -> false,
+};
+
+/// Constructs an empty [FpTaylorDag].
+///
+/// Mirrors `FpTaylorDag::new`.
+///
+/// ## Returns
+/// Empty DAG with zero nodes.
+fp_taylor_dag_new() -> FpTaylorDag = FpTaylorDag(nodes: []);
+
+/// Appends [node] to [dag] and returns both the updated DAG and assigned `u32` node id.
+///
+/// Mirrors `FpTaylorDag::push`.
+///
+/// ## Params
+/// - [dag]: current DAG (consumed linearly).
+/// - [node]: node to append.
+///
+/// ## Returns
+/// [DagPushRes] pairing the updated DAG with the assigned node id.
+fp_taylor_dag_push(dag: FpTaylorDag, node: FpNode) -> DagPushRes {
+  raw_id = dag.nodes.len;
+  id = if raw_id > 4294967295 then 4294967295 else raw_id;
+  DagPushRes(dag: FpTaylorDag(nodes: dag.nodes.push(node)), id:)
+}
+
+/// Constructs the canonical sticky-overflow `#domainViolation` error at [node].
+///
+/// Mirrors `dyadic_iv::ov_err` and `taylor::overflow_err`.
+///
+/// ## Params
+/// - [node]: offending node index.
+///
+/// ## Returns
+/// `#domainViolation` with `op: "overflow"` and interval `[0, 0]`.
+overflow_err(node: int) -> FpTaylorError = #domainViolation(
+  DomainViolErr(op: "overflow", node:, interval: rat_iv_from_i64(0)),
+);

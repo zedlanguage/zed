@@ -1,0 +1,430 @@
+//! Independent `O(V + E)` `@cryptosafe` region and `#secret` taint derivation for `verify.par_fork_verify`
+//! (`design/05-05 §3.5`).
+//!
+//! Mirrors: crates/zed-verify/src/par_fork_verify/crypto.rs 1-to-1, including transitive direct-call
+//! `@cryptosafe` propagation (`propagate_cryptosafe_calls`) and `#loadParam` / direct-call `#secret` taint
+//! propagation.
+
+import ds.bitset.{
+  BitSet,
+  bitset_contains,
+  bitset_insert,
+  bitset_is_empty,
+  bitset_ones_collect,
+  bitset_with_capacity,
+};
+
+import ds.id.{fill_ints, set_int};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import verify.par_fork_verify.crypto_taint.{propagate_secret_values_linear, push_child_regions};
+
+import verify.par_fork_verify.types.{ParForkVerifyPolicy};
+
+import zir.arr.{get_int};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.par_fork.{ParForkPlan};
+
+import zir.theta.{ThetaLoopPlan, theta_key_only_split_default};
+
+import hash.digest.{digest_zero};
+
+/// Derived `@cryptosafe` region set and `#secret`-tainted value set.
+///
+/// ## Fields
+/// - [cryptosafe_regions]: bitset of `RegionId`s inside `@cryptosafe` scope.
+/// - [secret_values]: bitset of `ValueId`s tainted `#secret`.
+struct DerivedCryptosafe { cryptosafe_regions: BitSet, secret_values: BitSet }
+
+/// Intermediate seed state accumulated by [seed_structural_cryptosafe].
+///
+/// ## Fields
+/// - [cs_regions]: seeded `@cryptosafe` regions.
+/// - [seeded_funcs]: seeded `@cryptosafe` functions.
+/// - [secrets]: seeded `#secret` values.
+local struct CryptoSeedState { cs_regions: BitSet, seeded_funcs: BitSet, secrets: BitSet }
+
+/// Returns a fallback empty [Region].
+local def_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Returns a fallback empty [Node].
+local def_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Returns a fallback empty [FuncDef].
+local def_func() -> FuncDef = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+
+/// Returns a fallback empty [ParForkPlan].
+local def_par_fork_plan() -> ParForkPlan = ParForkPlan(
+  node: -1,
+  branch_quanta: [],
+  guard: #none,
+  spec_mem_headroom_pct: 0,
+  cryptosafe: false,
+);
+
+/// Returns a fallback empty [ThetaLoopPlan].
+local def_theta_plan() -> ThetaLoopPlan = ThetaLoopPlan(
+  kind: #genLoop,
+  gen_vars: [],
+  step_locals: [],
+  stops: [],
+  checkpoints: [],
+  step_count: #exactConst(0),
+  demanded_bound: #none,
+  key_only_split: theta_key_only_split_default(),
+  has_step_index: false,
+  loop_debug_name: #none,
+  span: span_synthetic(),
+  digest: digest_zero(),
+);
+
+/// Maps every reachable `RegionId` to its owning top-level `FuncId` (`-1` if unowned).
+local map_regions_to_funcs(m: ZirModule) -> [int] {
+  empty_stk: [int] = [];
+  loop fid {
+    initial .owner = fill_ints(m.regions.len, -1);
+    while fid < m.funcs.len;
+    fdef = m.funcs[fid] else #outOfBounds -> def_func();
+    owner' = loop {
+      initial .ow = owner;
+      initial stk: [int] = [fdef.body];
+      while stk.len > 0;
+      (stk_pop, rid) = stk.pop() else #empty -> (empty_stk, -1);
+      if rid < 0 || rid >= m.regions.len || get_int(ow, rid, -1) >= 0 {
+        stk' = stk_pop;
+      } else {
+        ow' = set_int(ow, rid, fid);
+        reg = m.regions[rid] else #outOfBounds -> def_region();
+        stk' = loop k {
+          initial .s2 = stk_pop;
+          while k < reg.nodes.len;
+          nid = get_int(reg.nodes, k, -1);
+          if nid >= 0 && nid < m.nodes.len {
+            nd = m.nodes[nid] else #outOfBounds -> def_node();
+            s2' = push_child_regions(m, nd.kind, s2);
+          };
+        }.s2;
+      };
+    }.ow;
+  }.owner
+}
+
+/// Seeds `@cryptosafe` regions and functions from `ThetaLoopPlan.key_only_split.cryptosafe_padded_bound`.
+local seed_theta_cryptosafe(m: ZirModule, region_owner: [int], st: CryptoSeedState) -> CryptoSeedState {
+  has_cs_theta = loop ti {
+    initial .found = false;
+    while ti < m.theta_plans.len && !found;
+    tp = m.theta_plans[ti] else #outOfBounds -> def_theta_plan();
+    if match tp.key_only_split.cryptosafe_padded_bound { #some(_) -> true, #none -> false } {
+      found' = true;
+    };
+  }.found;
+  if !has_cs_theta { st } else {
+    th = loop nid {
+      initial .cs = st.cs_regions;
+      initial .sf = st.seeded_funcs;
+      initial .found_theta = false;
+      while nid < m.nodes.len;
+      nd = m.nodes[nid] else #outOfBounds -> def_node();
+      is_th = match nd.kind { #theta(_) -> true, _ -> false };
+      if is_th {
+        found_theta' = true;
+        cs' = bitset_insert(cs, nd.region)[0];
+        own_f = get_int(region_owner, nd.region, -1);
+        if own_f >= 0 {
+          sf' = bitset_insert(sf, own_f)[0];
+        };
+      };
+    };
+    sf_final = if th.found_theta { th.sf } else {
+      loop rid {
+        initial .sf = th.sf;
+        while rid < region_owner.len;
+        own_f = get_int(region_owner, rid, -1);
+        if own_f >= 0 {
+          sf' = bitset_insert(sf, own_f)[0];
+        };
+      }.sf
+    };
+    CryptoSeedState(cs_regions: th.cs, seeded_funcs: sf_final, secrets: st.secrets)
+  }
+}
+
+/// Seeds structural `@cryptosafe` regions, functions, and `#secret` values from ZIR markers.
+local seed_structural_cryptosafe(
+  m: ZirModule,
+  region_owner: [int],
+  init_st: CryptoSeedState,
+) -> CryptoSeedState {
+  s1 = loop nid {
+    initial .cs = init_st.cs_regions;
+    initial .sf = init_st.seeded_funcs;
+    initial .sec = init_st.secrets;
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_node();
+    is_fs = match nd.kind { #parBool(_, full_scan, _) -> full_scan, _ -> false };
+    if is_fs {
+      cs' = bitset_insert(cs, nd.region)[0];
+      own_f = get_int(region_owner, nd.region, -1);
+      if own_f >= 0 {
+        sf' = bitset_insert(sf, own_f)[0];
+      };
+      outs = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+      sec' = loop k {
+        initial .s2 = sec;
+        while k < outs.len;
+        s2' = bitset_insert(s2, get_int(outs, k, -1))[0];
+      }.s2;
+    };
+  };
+  sf2 = loop pi {
+    initial .sf = s1.sf;
+    while pi < m.par_fork_plans.len;
+    plan = m.par_fork_plans[pi] else #outOfBounds -> def_par_fork_plan();
+    if plan.cryptosafe && plan.node >= 0 && plan.node < m.nodes.len {
+      nd = m.nodes[plan.node] else #outOfBounds -> def_node();
+      own_f = get_int(region_owner, nd.region, -1);
+      if own_f >= 0 {
+        sf' = bitset_insert(sf, own_f)[0];
+      };
+    };
+  }.sf;
+  seed_theta_cryptosafe(
+    m,
+    region_owner,
+    CryptoSeedState(cs_regions: s1.cs, seeded_funcs: sf2, secrets: s1.sec),
+  )
+}
+
+/// Runs iterative CSR call-graph reachability from [seeded] over `(us, vs)` for `0..<n_funcs`.
+local close_call_reachability(n_funcs: int, us: [int], vs: [int], seeded: BitSet) -> BitSet {
+  out_deg = loop i {
+    initial .deg = fill_ints(n_funcs, 0);
+    while i < us.len;
+    u = get_int(us, i, 0);
+    deg' = set_int(deg, u, get_int(deg, u, 0) + 1);
+  }.deg;
+  off_st = loop i {
+    initial .offs: [int] = [0];
+    initial .acc = 0;
+    while i < n_funcs;
+    nxt = acc + get_int(out_deg, i, 0);
+    offs' = offs.push(nxt);
+    acc' = nxt;
+  };
+  filled = loop i {
+    initial .cur = loop k {
+      initial .c: [int] = [];
+      while k < n_funcs;
+      c' = c.push(get_int(off_st.offs, k, 0));
+    }.c;
+    initial .succs = fill_ints(off_st.acc, 0);
+    while i < us.len;
+    u = get_int(us, i, 0);
+    pos = get_int(cur, u, 0);
+    succs' = set_int(succs, pos, get_int(vs, i, 0));
+    cur' = set_int(cur, u, pos + 1);
+  };
+  empty_stk: [int] = [];
+  loop {
+    initial .funcs = seeded;
+    initial work = bitset_ones_collect(seeded);
+    while work.len > 0;
+    (w_pop, caller) = work.pop() else #empty -> (empty_stk, -1);
+    if caller < 0 || caller >= n_funcs {
+      work' = w_pop;
+    } else {
+      lo = get_int(off_st.offs, caller, 0);
+      hi = get_int(off_st.offs, caller + 1, lo);
+      step = loop j {
+        initial .f = funcs;
+        initial .w = w_pop;
+        while lo + j < hi;
+        callee = get_int(filled.succs, lo + j, -1);
+        (f2, inserted) = bitset_insert(f, callee);
+        if inserted {
+          f' = f2;
+          w' = w.push(callee);
+        };
+      };
+      funcs' = step.f;
+      work' = step.w;
+    };
+  }.funcs
+}
+
+/// Propagates `@cryptosafe` transitively through all direct `#apply` call edges in `O(V + E)`.
+local propagate_cryptosafe_calls(
+  m: ZirModule,
+  owner: [int],
+  cs_regions: BitSet,
+  seeded_funcs: BitSet,
+) -> BitSet {
+  if bitset_is_empty(seeded_funcs) && bitset_is_empty(cs_regions) { seeded_funcs } else {
+    n_funcs = m.funcs.len;
+    scan = loop nid {
+      initial .funcs = seeded_funcs;
+      initial .us: [int] = [];
+      initial .vs: [int] = [];
+      while nid < m.nodes.len;
+      nd = m.nodes[nid] else #outOfBounds -> def_node();
+      callee = match nd.kind { #apply(#direct(cid)) -> cid, _ -> -1 };
+      if callee >= 0 {
+        if bitset_contains(cs_regions, nd.region) {
+          funcs' = bitset_insert(funcs, callee)[0];
+        };
+        caller = get_int(owner, nd.region, -1);
+        if caller >= 0 && caller < n_funcs && callee < n_funcs {
+          us' = us.push(caller);
+          vs' = vs.push(callee);
+        };
+      };
+    };
+    close_call_reachability(n_funcs, scan.us, scan.vs, scan.funcs)
+  }
+}
+
+/// Computes derived `@cryptosafe` regions and `#secret` values for [m] and [policy].
+///
+/// ## Params
+/// - [m]: live ZIR module.
+/// - [policy]: caller-supplied [ParForkVerifyPolicy].
+///
+/// ## Returns
+/// Complete [DerivedCryptosafe] summary.
+derived_cryptosafe_compute(m: ZirModule, policy: ParForkVerifyPolicy) -> DerivedCryptosafe {
+  cs0 = loop i {
+    initial .bs = bitset_with_capacity(m.regions.len);
+    while i < policy.cryptosafe_regions.len;
+    bs' = bitset_insert(bs, get_int(policy.cryptosafe_regions, i, -1))[0];
+  }.bs;
+  sf0 = loop i {
+    initial .bs = bitset_with_capacity(m.funcs.len);
+    while i < policy.cryptosafe_funcs.len;
+    bs' = bitset_insert(bs, get_int(policy.cryptosafe_funcs, i, -1))[0];
+  }.bs;
+  sec0 = loop i {
+    initial .bs = bitset_with_capacity(m.values.len);
+    while i < policy.secret_values.len;
+    bs' = bitset_insert(bs, get_int(policy.secret_values, i, -1))[0];
+  }.bs;
+  region_owner = map_regions_to_funcs(m);
+  seeded = seed_structural_cryptosafe(
+    m,
+    region_owner,
+    CryptoSeedState(cs_regions: cs0, seeded_funcs: sf0, secrets: sec0),
+  );
+  all_funcs = propagate_cryptosafe_calls(m, region_owner, seeded.cs_regions, seeded.seeded_funcs);
+  cs_regions = loop rid {
+    initial .cs = seeded.cs_regions;
+    while rid < region_owner.len;
+    fid = get_int(region_owner, rid, -1);
+    if fid >= 0 && bitset_contains(all_funcs, fid) {
+      cs' = bitset_insert(cs, rid)[0];
+    };
+  }.cs;
+  secret_values = propagate_secret_values_linear(m, seeded.secrets);
+  DerivedCryptosafe(cryptosafe_regions: cs_regions, secret_values:)
+}
+
+/// Checks whether any value in [vals] is tainted `#secret` in [secrets].
+local any_secret(vals: [int], secrets: BitSet) -> bool = loop i {
+  initial .hit = false;
+  while i < vals.len && !hit;
+  if bitset_contains(secrets, get_int(vals, i, -1)) {
+    hit' = true;
+  };
+}.hit;
+
+/// Checks iteratively whether region [root] or any nested sub-region touches [secrets].
+local region_touches_secret(m: ZirModule, root: RegionId, secrets: BitSet) -> bool {
+  if bitset_is_empty(secrets) { false } else {
+    empty_stk: [int] = [];
+    loop {
+      initial stk: [int] = [root];
+      initial seen = bitset_with_capacity(m.regions.len);
+      initial .found = false;
+      while stk.len > 0 && !found;
+      (stk_pop, rid) = stk.pop() else #empty -> (empty_stk, -1);
+      if rid < 0 || rid >= m.regions.len {
+        stk' = stk_pop;
+      } else {
+        (seen1, inserted) = bitset_insert(seen, rid);
+        if !inserted {
+          stk' = stk_pop;
+        } else {
+          seen' = seen1;
+          reg = m.regions[rid] else #outOfBounds -> def_region();
+          if any_secret(reg.params, secrets) || any_secret(reg.results, secrets) {
+            found' = true;
+            stk' = stk_pop;
+          } else {
+            step = loop k {
+              initial .s2 = stk_pop;
+              initial .hit = false;
+              while k < reg.nodes.len && !hit;
+              nid = get_int(reg.nodes, k, -1);
+              inps = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+              outs = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+              if any_secret(inps, secrets) || any_secret(outs, secrets) {
+                hit' = true;
+              } else if nid >= 0 && nid < m.nodes.len {
+                nd = m.nodes[nid] else #outOfBounds -> def_node();
+                s2' = push_child_regions(m, nd.kind, s2);
+              };
+            };
+            found' = step.hit;
+            stk' = step.s2;
+          };
+        };
+      };
+    }.found
+  }
+}
+
+/// Returns `true` iff node [nid] or any of its [sub_regions] is `@cryptosafe` or touches `#secret`.
+///
+/// ## Params
+/// - [dcs]: derived `@cryptosafe` / `#secret` analysis.
+/// - [m]: live ZIR module.
+/// - [nid]: node id being inspected.
+/// - [sub_regions]: child branch or chunk `RegionId`s.
+///
+/// ## Returns
+/// `true` when `@cryptosafe` restrictions apply to [nid].
+derived_cryptosafe_node_is_cryptosafe(
+  dcs: DerivedCryptosafe,
+  m: ZirModule,
+  nid: NodeId,
+  sub_regions: [RegionId],
+) -> bool {
+  in_cs_reg = nid >= 0
+    && nid < m.nodes.len
+    && bitset_contains(dcs.cryptosafe_regions, (m.nodes[nid] else #outOfBounds -> def_node()).region);
+  inps = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+  outs = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+  if in_cs_reg || any_secret(inps, dcs.secret_values) || any_secret(outs, dcs.secret_values) { true } else {
+    loop i {
+      initial .hit = false;
+      while i < sub_regions.len && !hit;
+      r = get_int(sub_regions, i, -1);
+      if bitset_contains(dcs.cryptosafe_regions, r) || region_touches_secret(m, r, dcs.secret_values) {
+        hit' = true;
+      };
+    }.hit
+  }
+}

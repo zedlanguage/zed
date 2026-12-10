@@ -1,0 +1,329 @@
+//! Strictly iterative canonical `Domain::Cert` BLAKE3 hashing and free-variable collection.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/hash.rs bit-for-bit so `expr_digest` yields the exact same
+//! 32-byte digest as Rust `zed_verify::proof_kernel::expr_digest` for every [ProofExpr], including
+//! `BigInt::to_signed_bytes_le` framing for zero (`[0]`).
+
+import verify.proof_kernel.expr.{BinOp, ProofExpr, ProofVal, UnOp, expr_bool};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import verify.codec_int.{int_to_signed_le_minimal};
+
+/// Framed `Domain::Cert` domain-separation tag for [expr_digest].
+///
+/// ## Returns
+/// `"zed.verify.proof_kernel.expr.v1"`.
+expr_hash_tag() -> Utf8String = "zed.verify.proof_kernel.expr.v1";
+
+/// Canonical tag byte for [UnOp] used in hashing and binary serialization.
+///
+/// ## Params
+/// - [op]: Unary operator.
+///
+/// ## Returns
+/// Tag byte in `0..=2`.
+unop_tag(op: UnOp) -> int = match op { #neg -> 0, #not -> 1, #abs -> 2 };
+
+/// Canonical tag byte for [BinOp] used in hashing and binary serialization.
+///
+/// ## Params
+/// - [op]: Binary operator.
+///
+/// ## Returns
+/// Tag byte in `0..=13`.
+binop_tag(op: BinOp) -> int = match op {
+  #add -> 0,
+  #sub -> 1,
+  #mul -> 2,
+  #divEuclid -> 3,
+  #modEuclid -> 4,
+  #eq -> 5,
+  #ne -> 6,
+  #lt -> 7,
+  #le -> 8,
+  #gt -> 9,
+  #ge -> 10,
+  #and -> 11,
+  #or -> 12,
+  #implies -> 13,
+};
+
+/// Encodes exact integer [n] identically to `num_bigint::BigInt::to_signed_bytes_le()`.
+///
+/// Unlike minimal two's-complement certificate integers where `0` encodes as `[]`,
+/// `BigInt::to_signed_bytes_le` represents `0` as `[0]` and matches [int_to_signed_le_minimal] for nonzero
+/// integer.
+///
+/// ## Params
+/// - [n]: Exact arbitrary-precision integer.
+///
+/// ## Returns
+/// Little-endian two's-complement byte array matching `BigInt::to_signed_bytes_le`.
+local int_to_bigint_signed_le(n: int) -> [int] = if n == 0 then [0] else int_to_signed_le_minimal(n);
+
+/// Worklist item for strictly iterative BLAKE3 hashing of expressions and values.
+///
+/// ## Variants
+/// - [#expr]: Hash one [ProofExpr] node.
+/// - [#val]: Hash one [ProofVal] node.
+type DigestItem = #expr(ProofExpr) | #val(ProofVal);
+
+/// Pair threading the active [Hasher] and remaining worklist stack.
+///
+/// ## Fields
+/// - [hasher]: Updated BLAKE3 hasher.
+/// - [stack]: Updated worklist stack.
+struct HashStep { hasher: Hasher, stack: [DigestItem] }
+
+/// Pushes child [ProofVal] items onto [stack] in reverse so pops visit left-to-right.
+///
+/// ## Params
+/// - [xs]: Tuple value elements.
+/// - [stack]: Active digest worklist.
+///
+/// ## Returns
+/// Extended worklist stack.
+local push_rev_vals(xs: [ProofVal], stack: [DigestItem]) -> [DigestItem] = loop i {
+  initial acc = stack;
+  while i < xs.len;
+  rev = xs.len - 1 - i;
+  v = xs[rev] else #outOfBounds -> #bool(false);
+  acc' = acc.push(#val(v));
+  acc
+};
+
+/// Pushes child [ProofExpr] items onto [stack] in reverse so pops visit left-to-right.
+///
+/// ## Params
+/// - [xs]: Child expressions.
+/// - [stack]: Active digest worklist.
+///
+/// ## Returns
+/// Extended worklist stack.
+local push_rev_exprs(xs: [ProofExpr], stack: [DigestItem]) -> [DigestItem] = loop i {
+  initial acc = stack;
+  while i < xs.len;
+  rev = xs.len - 1 - i;
+  e = xs[rev] else #outOfBounds -> expr_bool(false);
+  acc' = acc.push(#expr(e));
+  acc
+};
+
+/// Hashes one [ProofVal] node into [h] and queues any nested tuple children.
+///
+/// ## Params
+/// - [h]: Active [Hasher].
+/// - [val]: Value node to hash.
+/// - [stack]: Active worklist.
+///
+/// ## Returns
+/// Updated [HashStep].
+local hash_val_node(h: Hasher, val: ProofVal, stack: [DigestItem]) -> HashStep = match val {
+  #bool(b) -> HashStep(hasher: h.write_tag(0).write_tag(if b then 1 else 0), stack:),
+  #int(n) -> {
+    bytes = int_to_bigint_signed_le(n);
+    HashStep(hasher: h.write_tag(1).write_bytes(bytes), stack:)
+  },
+  #atom(a) -> HashStep(hasher: h.write_tag(2).write_u64(a.raw), stack:),
+  #tuple(xs) -> HashStep(hasher: h.write_tag(3).write_u64(xs.len), stack: push_rev_vals(xs, stack)),
+};
+
+/// Hashes one [ProofExpr] node into [h] and queues child expressions/values.
+///
+/// ## Params
+/// - [h]: Active [Hasher].
+/// - [node]: Expression node to hash.
+/// - [stack]: Active worklist.
+///
+/// ## Returns
+/// Updated [HashStep].
+local hash_expr_node(h: Hasher, node: ProofExpr, stack: [DigestItem]) -> HashStep = match node {
+  #val(v) -> HashStep(hasher: h.write_tag(10), stack: stack.push(#val(v))),
+  #var(v) -> HashStep(hasher: h.write_tag(11).write_u64(v.raw), stack:),
+  #unary(u) -> HashStep(hasher: h.write_tag(12).write_tag(unop_tag(u.op)), stack: stack.push(#expr(u.arg))),
+  #binary(b) -> HashStep(
+    hasher: h.write_tag(13).write_tag(binop_tag(b.op)),
+    stack: stack.push(#expr(b.rhs)).push(#expr(b.lhs)),
+  ),
+  #ifExpr(i) -> {
+    s1 = stack.push(#expr(i.else_branch)).push(#expr(i.then_branch)).push(#expr(i.cond));
+    HashStep(hasher: h.write_tag(14), stack: s1)
+  },
+  #tuple(elems) -> HashStep(
+    hasher: h.write_tag(15).write_u64(elems.len),
+    stack: push_rev_exprs(elems, stack),
+  ),
+  #call(c) -> HashStep(
+    hasher: h.write_tag(16).write_u64(c.func.raw).write_u64(c.args.len),
+    stack: push_rev_exprs(c.args, stack),
+  ),
+  #letExpr(l) -> HashStep(
+    hasher: h.write_tag(17).write_u64(l.name.raw),
+    stack: stack.push(#expr(l.body)).push(#expr(l.value)),
+  ),
+};
+
+/// Computes the canonical framed `Domain::Cert` BLAKE3 digest of [expr] strictly iteratively.
+///
+/// Mirrors `zed_verify::proof_kernel::expr_digest` bit-for-bit across all 8 [ProofExpr] variants and all 4
+/// [ProofVal] variants.
+///
+/// ## Params
+/// - [expr]: Expression tree to hash.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+expr_digest(expr: ProofExpr) -> Digest {
+  h0 = hasher_new(#cert).write_str(expr_hash_tag());
+  final_h = loop {
+    initial h = h0;
+    initial stack: [DigestItem] = [#expr(expr)];
+    while stack.len > 0;
+    match stack.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, item) -> {
+        step = match item {
+          #val(v) -> hash_val_node(h, v, rest),
+          #expr(node) -> hash_expr_node(h, node, rest),
+        };
+        h' = step.hasher;
+        stack' = step.stack;
+      },
+    };
+    h
+  };
+  final_h.finish
+}
+
+/// Computes a canonical framed `Domain::Cert` BLAKE3 digest of ground value [val].
+///
+/// Used for `O(1)` bucket indexing of finite [ProofVal] sets without risking hash collisions.
+///
+/// ## Params
+/// - [val]: Ground value tree to hash.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+val_digest(val: ProofVal) -> Digest {
+  h0 = hasher_new(#cert).write_str("zed.verify.proof_kernel.val.v1");
+  final_h = loop {
+    initial h = h0;
+    initial stack: [DigestItem] = [#val(val)];
+    while stack.len > 0;
+    match stack.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, item) -> {
+        step = match item {
+          #val(v) -> hash_val_node(h, v, rest),
+          #expr(node) -> hash_expr_node(h, node, rest),
+        };
+        h' = step.hasher;
+        stack' = step.stack;
+      },
+    };
+    h
+  };
+  final_h.finish
+}
+
+/// Worklist action for iterative free-variable collection respecting `#letExpr` shadowing.
+///
+/// ## Variants
+/// - [#visit]: Inspect one expression node.
+/// - [#pushShadow]: Increment shadow depth for symbol raw id.
+/// - [#popShadow]: Decrement shadow depth for symbol raw id.
+type FvAction = #visit(ProofExpr) | #pushShadow(int) | #popShadow(int);
+
+/// Pushes child `#visit` actions onto [stack] in reverse order.
+///
+/// ## Params
+/// - [elems]: Child expressions.
+/// - [stack]: Active action stack.
+///
+/// ## Returns
+/// Updated action stack.
+local push_rev_fv_visits(elems: [ProofExpr], stack: [FvAction]) -> [FvAction] = loop i {
+  initial acc = stack;
+  while i < elems.len;
+  rev = elems.len - 1 - i;
+  e = elems[rev] else #outOfBounds -> expr_bool(false);
+  acc' = acc.push(#visit(e));
+  acc
+};
+
+/// Collects all free variable symbol raw IDs of [expr] into [out] strictly iteratively.
+///
+/// Respects `#letExpr` lexical shadowing identically to `proof_kernel::hash::collect_free_vars`.
+///
+/// ## Params
+/// - [expr]: Expression to scan.
+/// - [out]: Existing free-variable set (`SymId.raw -> true`) to extend.
+///
+/// ## Returns
+/// Updated free-variable set containing all previously present plus newly discovered free vars.
+collect_free_vars(expr: ProofExpr, out: Map(int, bool)) -> Map(int, bool) = loop {
+  initial bound: Map(int, int) = Map();
+  initial acc = out;
+  initial stack: [FvAction] = [#visit(expr)];
+  while stack.len > 0;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, action) -> match action {
+      #pushShadow(raw) -> {
+        prev = bound.get(raw) else #notFound -> 0;
+        bound' = bound.set(raw, prev + 1);
+        stack' = rest;
+      },
+      #popShadow(raw) -> {
+        prev = bound.get(raw) else #notFound -> 0;
+        if prev <= 1 {
+          bound' = bound.remove(raw);
+        } else {
+          bound' = bound.set(raw, prev - 1);
+        };
+        stack' = rest;
+      },
+      #visit(node) -> match node {
+        #val(_) -> {
+          stack' = rest;
+        },
+        #var(sym) -> {
+          if !bound.contains(sym.raw) {
+            acc' = acc.set(sym.raw, true);
+          };
+          stack' = rest;
+        },
+        #unary(u) -> {
+          stack' = rest.push(#visit(u.arg));
+        },
+        #binary(b) -> {
+          stack' = rest.push(#visit(b.rhs)).push(#visit(b.lhs));
+        },
+        #ifExpr(i) -> {
+          stack' = rest.push(#visit(i.else_branch)).push(#visit(i.then_branch)).push(#visit(i.cond));
+        },
+        #tuple(elems) -> {
+          stack' = push_rev_fv_visits(elems, rest);
+        },
+        #call(c) -> {
+          stack' = push_rev_fv_visits(c.args, rest);
+        },
+        #letExpr(l) -> {
+          // Visit `value` outside the binder, then `body` inside the shadowed binder.
+          s1 = rest.push(#popShadow(l.name.raw)).push(#visit(l.body));
+          stack' = s1.push(#pushShadow(l.name.raw)).push(#visit(l.value));
+        },
+      },
+    },
+  };
+  acc
+};

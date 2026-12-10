@@ -1,0 +1,418 @@
+//! Group C1 law replay (Law 13): `FixFusion` lockstep `Theta` loop fusion.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_c1.rs
+//!
+//! Fuses adjacent independent lockstep `Theta` loops in the same region that share an identical induction
+//! driver and initial value. Law 12 (`FixUnfolding`) and the combined Group C1 facade live in `group_c1`.
+
+import span.types.{u32_max};
+
+import verify.law_replay.clone.{inline_region_into, region_tree_uses_any_set};
+
+import verify.law_replay.group_util.{fact_at, node_opt, region_opt};
+
+import verify.law_replay.guards.{is_pure_total_region};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_pair,
+  replay_batch_mark_covered_pair,
+  replay_batch_mark_dead,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of, replay_index_producer};
+
+import verify.law_replay.index_emit.{
+  node_span,
+  replay_batch_create_region,
+  replay_batch_emit_node,
+  set_region_results,
+};
+
+import verify.law_replay.keypath.{EmitSite, emit_site_before, node_inputs_arr, node_outputs_arr};
+
+import verify.law_replay.prim_eq.{prim_op_eq};
+
+import zir.arr.{concat_ints, slice_ints};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// Outcome of attempting to fuse one adjacent `Theta` pair.
+///
+/// ## Fields
+/// - [st]: Updated [BatchModOut] (preserving any emitted artifacts).
+/// - [fused]: `true` when the pair was fused and the loop should advance by two.
+local struct FuseOut { st: BatchModOut, fused: bool }
+
+/// Result of emitting a fused `Theta` node before output substitution.
+///
+/// ## Fields
+/// - [st]: Updated [BatchModOut].
+/// - [outs]: Output `ValueId`s of the fused `Theta`, or `#none` on arity mismatch.
+local struct FusedThetaOut { st: BatchModOut, outs: #some([int]) | #none }
+
+/// Canonical induction-variable step and loop-continuation comparison extracted from a `Theta` body.
+///
+/// ## Fields
+/// - [step_op]: Induction increment/update [PrimOp].
+/// - [step_c]: Constant step operand.
+/// - [cmp_op]: Continuation comparison [PrimOp].
+/// - [bound_c]: Constant comparison bound.
+/// - [cmp_uses_next]: `true` when the comparison reads `next_i` rather than entry parameter `p0`.
+local struct InductionDriver {
+  step_op: PrimOp,
+  step_c: int,
+  cmp_op: PrimOp,
+  bound_c: int,
+  cmp_uses_next: bool,
+}
+
+/// Law 13 (`FixFusion`): Fuses adjacent independent lockstep `Theta` loops.
+///
+/// Mirrors `group_c1::replay_fix_fusion`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_fix_fusion_impl(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  nodes = b.matched_nodes;
+  ranks = b.matched_ranks;
+  loop {
+    initial i = 0;
+    initial st = BatchModOut(batch: b, module: m);
+    while i + 1 < nodes.len;
+    t1 = nodes[i] else #outOfBounds -> -1;
+    t2 = nodes[i + 1] else #outOfBounds -> -1;
+    r0 = ranks[i] else #outOfBounds -> -1;
+    r1 = ranks[i + 1] else #outOfBounds -> -2;
+    r0_next = if r0 >= u32_max() then u32_max() else r0 + 1;
+    res = if r0 >= 0 && r1 == r0_next && replay_batch_can_fire_pair(st.batch, t2, t1) {
+      try_fuse_pair_nodes(st, idx, t1, t2)
+    } else { FuseOut(st:, fused: false) };
+    st' = res.st;
+    i' = if res.fused then i + 2 else i + 1;
+    st
+  }
+}
+
+/// Checks that [t1] and [t2] are `#theta` nodes in the same region and attempts lockstep fusion.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [t1]: First `NodeId`.
+/// - [t2]: Second `NodeId`.
+///
+/// ## Returns
+/// [FuseOut] carrying updated state and whether fusion fired.
+local try_fuse_pair_nodes(st: BatchModOut, idx: ReplayIndex, t1: int, t2: int) -> FuseOut = match (
+  node_opt(st.module, t1),
+  node_opt(st.module, t2),
+) {
+  (#some(n1), #some(n2)) -> if n1.region != n2.region { FuseOut(st:, fused: false) } else {
+    match (n1.kind, n2.kind) {
+      (#theta(b1), #theta(b2)) -> try_fuse_lockstep_thetas(st, idx, n1.region, t1, b1, t2, b2),
+      _ -> FuseOut(st:, fused: false),
+    }
+  },
+  _ -> FuseOut(st:, fused: false),
+};
+
+/// Returns `true` iff any value in [xs] appears as a key in [set].
+///
+/// ## Params
+/// - [xs]: Candidate `ValueId` array.
+/// - [set]: Membership map.
+///
+/// ## Returns
+/// `true` when intersection is non-empty.
+local any_in_set(xs: [int], set: Map(int, bool)) -> bool = loop i {
+  initial hit = false;
+  while i < xs.len && !hit;
+  if set.contains(xs[i] else #outOfBounds -> -1) {
+    hit' = true;
+  };
+  hit
+};
+
+/// Attempts to fuse two adjacent pure-total lockstep `Theta` loops into one.
+///
+/// Mirrors `group_c1::try_fuse_lockstep_thetas`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [rid]: Enclosing `RegionId`.
+/// - [t1]: First `Theta` `NodeId`.
+/// - [b1]: Body `RegionId` of [t1].
+/// - [t2]: Second `Theta` `NodeId`.
+/// - [b2]: Body `RegionId` of [t2].
+///
+/// ## Returns
+/// [FuseOut] carrying updated state and whether fusion succeeded.
+local try_fuse_lockstep_thetas(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  rid: int,
+  t1: int,
+  b1: int,
+  t2: int,
+  b2: int,
+) -> FuseOut {
+  m = st.module;
+  in1 = node_inputs_arr(m, t1);
+  in2 = node_inputs_arr(m, t2);
+  out1 = node_outputs_arr(m, t1);
+  out2 = node_outputs_arr(m, t2);
+  out1_set = loop i {
+    initial acc: Map(int, bool) = Map();
+    while i < out1.len;
+    acc' = acc.set(out1[i] else #outOfBounds -> -1, true);
+    acc
+  };
+  in1_0 = in1[0] else #outOfBounds -> -1;
+  in2_0 = in2[0] else #outOfBounds -> -1;
+  eligible = in1.len > 0
+    && in2.len > 0
+    && is_pure_total_region(m, idx, b1)
+    && is_pure_total_region(m, idx, b2)
+    && !any_in_set(in2, out1_set)
+    && !region_tree_uses_any_set(m, b2, out1_set)
+    && same_value_or_int_const(m, idx, in1_0, in2_0)
+    && same_induction_driver(m, idx, b1, b2);
+  if !eligible { FuseOut(st:, fused: false) } else {
+    site = emit_site_before(rid, t2, node_span(m, t1));
+    ft = emit_fused_theta(st, idx, site, b1, b2, in1, in2, out1, out2);
+    match ft.outs {
+      #none -> FuseOut(st: ft.st, fused: false),
+      #some(fused_outs) -> finish_fused_theta(ft.st, t1, t2, in1.len, out1, out2, fused_outs),
+    }
+  }
+}
+
+/// Rewires outputs, retires both original `Theta` nodes, and marks the pair covered.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut] containing the newly emitted fused `Theta`.
+/// - [t1]: First original `Theta` `NodeId`.
+/// - [t2]: Second original `Theta` `NodeId`.
+/// - [in1_len]: Input arity of [t1].
+/// - [out1]: Original outputs of [t1].
+/// - [out2]: Original outputs of [t2].
+/// - [fused_outs]: Outputs of the fused `Theta`.
+///
+/// ## Returns
+/// [FuseOut] with `fused = true`.
+local finish_fused_theta(
+  st: BatchModOut,
+  t1: int,
+  t2: int,
+  in1_len: int,
+  out1: [int],
+  out2: [int],
+  fused_outs: [int],
+) -> FuseOut {
+  fo0 = fused_outs[0] else #outOfBounds -> -1;
+  b1 = replay_batch_substitute(st.batch, out1[0] else #outOfBounds -> -1, fo0);
+  // Map loop-carried accumulators of the first loop to slots `1..in1_len`.
+  b2 = loop j {
+    initial bb = b1;
+    while j + 1 < out1.len && j + 1 < in1_len && j + 1 < fused_outs.len;
+    o = out1[j + 1] else #outOfBounds -> -1;
+    fo = fused_outs[j + 1] else #outOfBounds -> -1;
+    bb' = replay_batch_substitute(bb, o, fo);
+    bb
+  };
+  b3 = replay_batch_substitute(b2, out2[0] else #outOfBounds -> -1, fo0);
+  // Map loop-carried accumulators of the second loop to slots `in1_len..`.
+  b4 = loop j {
+    initial bb = b3;
+    while j + 1 < out2.len && in1_len + j < fused_outs.len;
+    o = out2[j + 1] else #outOfBounds -> -1;
+    fo = fused_outs[in1_len + j] else #outOfBounds -> -1;
+    bb' = replay_batch_substitute(bb, o, fo);
+    bb
+  };
+  b5 = replay_batch_mark_dead(replay_batch_mark_dead(b4, t1), t2);
+  b6 = replay_batch_mark_covered_pair(b5, t2, t1);
+  FuseOut(st: BatchModOut(batch: b6, module: st.module), fused: true)
+}
+
+/// Resolves every `ValueId` in [xs] through [b].
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [xs]: Source `ValueId` array.
+///
+/// ## Returns
+/// Resolved `ValueId` array.
+local resolve_all(b: ReplayBatch, xs: [int]) -> [int] = loop i {
+  initial acc: [int] = [];
+  while i < xs.len;
+  acc' = acc.push(replay_batch_resolve(b, xs[i] else #outOfBounds -> -1));
+  acc
+};
+
+/// Collects [EdgeFact]s for each `ValueId` in [xs] from [m].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [xs]: Target `ValueId` array.
+///
+/// ## Returns
+/// Parallel [EdgeFact] array.
+local facts_of(m: ZirModule, xs: [int]) -> [EdgeFact] = loop i {
+  initial acc: [EdgeFact] = [];
+  while i < xs.len;
+  acc' = acc.push(fact_at(m, xs[i] else #outOfBounds -> -1));
+  acc
+};
+
+/// Constructs and emits the fused `Theta` body and node for two lockstep loops.
+///
+/// Mirrors `group_c1::emit_fused_theta`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [site]: Target [EmitSite].
+/// - [b1]: First `Theta` body `RegionId`.
+/// - [b2]: Second `Theta` body `RegionId`.
+/// - [in1]: Inputs of the first `Theta`.
+/// - [in2]: Inputs of the second `Theta`.
+/// - [out1]: Outputs of the first `Theta`.
+/// - [out2]: Outputs of the second `Theta`.
+///
+/// ## Returns
+/// [FusedThetaOut] carrying updated state and optional fused output `ValueId`s.
+local emit_fused_theta(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  site: EmitSite,
+  b1: int,
+  b2: int,
+  in1: [int],
+  in2: [int],
+  out1: [int],
+  out2: [int],
+) -> FusedThetaOut {
+  fused_in = concat_ints(resolve_all(st.batch, in1), resolve_all(st.batch, slice_ints(in2, 1, in2.len)));
+  p_facts = facts_of(st.module, fused_in);
+  cr = replay_batch_create_region(st.batch, st.module, #thetaBody, p_facts);
+  fp0 = cr.params[0] else #outOfBounds -> -1;
+  b1_args = slice_ints(cr.params, 0, in1.len);
+  b2_args = concat_ints([fp0], slice_ints(cr.params, in1.len, cr.params.len));
+  res1 = inline_region_into(cr.batch, cr.module, idx, b1, cr.rid, #none, b1_args);
+  res2 = inline_region_into(res1.batch, res1.module, idx, b2, cr.rid, #none, b2_args);
+  if res1.results.len != in1.len + 1 || res2.results.len != in2.len + 1 {
+    FusedThetaOut(st: BatchModOut(batch: res2.batch, module: res2.module), outs: #none)
+  } else {
+    // Share the continuation flag and induction update from loop 1, appending loop 2 accumulators.
+    fused_res = concat_ints(res1.results, slice_ints(res2.results, 2, res2.results.len));
+    m1 = set_region_results(res2.module, cr.rid, fused_res);
+    out1_0 = out1[0] else #outOfBounds -> -1;
+    out_tail = concat_ints(slice_ints(out1, 1, out1.len), slice_ints(out2, 1, out2.len));
+    out_ids = concat_ints([out1_0], out_tail);
+    out_facts = facts_of(m1, out_ids);
+    em = replay_batch_emit_node(res2.batch, m1, site, #theta(cr.rid), fused_in, out_facts);
+    FusedThetaOut(st: BatchModOut(batch: em.batch, module: em.module), outs: #some(em.outs))
+  }
+}
+
+/// Returns `true` iff [a] and [b] are the same SSA value or equal constant integers.
+///
+/// Mirrors `group_c1::same_value_or_int_const`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [a]: First `ValueId`.
+/// - [b]: Second `ValueId`.
+///
+/// ## Returns
+/// `true` when both values agree statically.
+local same_value_or_int_const(m: ZirModule, idx: ReplayIndex, a: int, b: int) -> bool = a == b
+  || match (replay_index_const_of(idx, m, a), replay_index_const_of(idx, m, b)) {
+    (#some(#int(x)), #some(#int(y))) -> x == y,
+    _ -> false,
+  };
+
+/// Extracts the constant-step induction driver from a `Theta` body region [rid].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [rid]: `Theta` body `RegionId`.
+///
+/// ## Returns
+/// `#some(InductionDriver)` or `#none`.
+local extract_induction_driver(m: ZirModule, idx: ReplayIndex, rid: int) -> #some(InductionDriver)
+  | #none = match region_opt(m, rid) {
+  #none -> #none,
+  #some(reg) -> if reg.params.len < 1 || reg.results.len < 2 { #none } else {
+    p0 = reg.params[0] else #outOfBounds -> -1;
+    cont = reg.results[0] else #outOfBounds -> -1;
+    next_i = reg.results[1] else #outOfBounds -> -1;
+    match (replay_index_producer(idx, next_i), replay_index_producer(idx, cont)) {
+      (#some(step_n), #some(cmp_n)) -> match (node_opt(m, step_n), node_opt(m, cmp_n)) {
+        (#some(sn), #some(cn)) -> match (sn.kind, cn.kind) {
+          (#prim(step_op), #prim(cmp_op)) -> {
+            step_in = node_inputs_arr(m, step_n);
+            cmp_in = node_inputs_arr(m, cmp_n);
+            s0 = step_in[0] else #outOfBounds -> -1;
+            s1 = step_in[1] else #outOfBounds -> -1;
+            c0 = cmp_in[0] else #outOfBounds -> -1;
+            c1 = cmp_in[1] else #outOfBounds -> -1;
+            shape_ok = step_in.len == 2 && s0 == p0 && cmp_in.len == 2 && (c0 == p0 || c0 == next_i);
+            if !shape_ok { #none } else {
+              match (replay_index_const_of(idx, m, s1), replay_index_const_of(idx, m, c1)) {
+                (#some(#int(step_c)), #some(#int(bound_c))) -> #some(
+                  InductionDriver(step_op:, step_c:, cmp_op:, bound_c:, cmp_uses_next: c0 == next_i),
+                ),
+                _ -> #none,
+              }
+            }
+          },
+          _ -> #none,
+        },
+        _ -> #none,
+      },
+      _ -> #none,
+    }
+  },
+};
+
+/// Returns `true` iff `Theta` bodies [b1] and [b2] share an identical constant-step induction driver.
+///
+/// Mirrors `group_c1::same_induction_driver`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b1]: First `Theta` body `RegionId`.
+/// - [b2]: Second `Theta` body `RegionId`.
+///
+/// ## Returns
+/// `true` when both loops run in lockstep under the same driver.
+local same_induction_driver(m: ZirModule, idx: ReplayIndex, b1: int, b2: int) -> bool = match (
+  extract_induction_driver(m, idx, b1),
+  extract_induction_driver(m, idx, b2),
+) {
+  (#some(d1), #some(d2)) -> prim_op_eq(d1.step_op, d2.step_op)
+    && d1.step_c == d2.step_c
+    && prim_op_eq(d1.cmp_op, d2.cmp_op)
+    && d1.bound_c == d2.bound_c
+    && d1.cmp_uses_next == d2.cmp_uses_next,
+  _ -> false,
+};

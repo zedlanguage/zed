@@ -1,0 +1,188 @@
+//! Farkas certificate pruning, self-checking finalization, and integer witness checking.
+//!
+//! Mirrors: crates/zed-verify/src/tactics/omega.rs (`prune_farkas_cert`, `finalize_proved`,
+//! `verify_integer_assignment`, and `run_ingest_and_elim`).
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import verify.farkas.{verify_farkas};
+
+import verify.linear.{Combine, FarkasCert, FarkasStep, LinearIneq, LinearProblem, LinearTerm, ineq_const};
+
+import verify.tactics.omega_elim.{state_ingest_problem, state_run_elimination};
+
+import verify.tactics.omega_state.{SolverState};
+
+import verify.tactics.types.{OmegaVerdict};
+
+/// Compacts [steps] to the minimal backward-reachable DAG ending at [root_step].
+///
+/// ## Params
+/// - [steps]: Full trace of derivation steps produced during elimination.
+/// - [root_step]: Index of the contradiction step.
+///
+/// ## Returns
+/// Compacted `FarkasCert` with renumbered step indices.
+prune_farkas_cert(steps: [FarkasStep], root_step: int) -> FarkasCert {
+  // Backward DFS from `root_step` marks every reachable ancestor step.
+  keep = loop {
+    initial marked = fill_bools(steps.len, false);
+    initial stack: [int] = [root_step];
+    while stack.len > 0;
+    (rest_raw, idx) = stack.pop() else #empty -> ([], -1);
+    rest: [int] = rest_raw;
+    already = marked[idx] else #outOfBounds -> true;
+    if already {
+      stack' = rest;
+    } else {
+      marked' = set_bool(marked, idx, true);
+      step = steps[idx] else #outOfBounds -> #negatedGoal;
+      match step {
+        #combine(c) -> {
+          stack' = rest.push(c.r1).push(c.r2);
+        },
+        #premise(_) -> {
+          stack' = rest;
+        },
+        #negatedGoal -> {
+          stack' = rest;
+        },
+      };
+    };
+    marked
+  };
+  // Emit reachable steps in topological order while remapping child indices.
+  out = loop old_idx {
+    initial remap = fill_ints(steps.len, 0);
+    initial .kept: [FarkasStep] = [];
+    while old_idx < steps.len;
+    is_kept = keep[old_idx] else #outOfBounds -> false;
+    if is_kept {
+      remap' = set_int(remap, old_idx, kept.len);
+      step = steps[old_idx] else #outOfBounds -> #negatedGoal;
+      mapped: FarkasStep = match step {
+        #premise(id) -> #premise(id),
+        #negatedGoal -> #negatedGoal,
+        #combine(c) -> #combine(
+          Combine(
+            w1: c.w1,
+            r1: remap[c.r1] else #outOfBounds -> 0,
+            w2: c.w2,
+            r2: remap[c.r2] else #outOfBounds -> 0,
+            divisor: c.divisor,
+          ),
+        ),
+      };
+      kept' = kept.push(mapped);
+    };
+  };
+  FarkasCert(steps: out.kept)
+}
+
+/// Prunes [steps] at [contra_step] and independently replays the cert via `verify_farkas`.
+///
+/// ## Params
+/// - [problem]: Target linear problem.
+/// - [steps]: Full solver step trace.
+/// - [contra_step]: Contradiction step index.
+///
+/// ## Returns
+/// `#proved(cert, conclusion, steps_used)` on independent replay, else `#refused`.
+finalize_proved(problem: LinearProblem, steps: [FarkasStep], contra_step: int) -> OmegaVerdict {
+  cert = prune_farkas_cert(steps, contra_step);
+  steps_used = cert.steps.len;
+  match verify_farkas(problem, cert) {
+    #ok(conclusion) -> #proved(cert, conclusion, steps_used),
+    #err(err) -> #refused(#malformedProblem(err)),
+  }
+}
+
+/// Evaluates the linear form of [row] under exact integer assignment [env].
+///
+/// ## Params
+/// - [row]: Linear inequality whose left-hand side is evaluated.
+/// - [env]: Exact integer assignment indexed by variable id.
+///
+/// ## Returns
+/// `#some(sum)` or `#none` if any variable index is out of bounds.
+local eval_row_under_env(row: LinearIneq, env: [int]) -> #some(int) | #none {
+  res = loop i {
+    initial .sum = 0;
+    initial .ok = true;
+    while i < row.terms.len && ok;
+    t = row.terms[i] else #outOfBounds -> LinearTerm(var: -1, coeff: 0);
+    if t.var < 0 || t.var >= env.len {
+      ok' = false;
+    } else {
+      val = env[t.var] else #outOfBounds -> 0;
+      sum' = sum + t.coeff * val;
+    };
+  };
+  if res.ok then #some(res.sum) else #none
+}
+
+/// Independently verifies that [env] satisfies every premise and violates `problem.goal`.
+///
+/// ## Params
+/// - [problem]: Target linear problem.
+/// - [env]: Candidate integer assignment (`env.len == problem.domains.len`).
+///
+/// ## Returns
+/// `true` iff [env] is a valid counterexample to [problem].
+verify_integer_assignment(problem: LinearProblem, env: [int]) -> bool = if env.len != problem.domains.len {
+  false
+} else {
+  // Every premise `a·x <= b` must evaluate to `<= b`.
+  prems_ok = loop i {
+    initial ok = true;
+    while i < problem.premises.len && ok;
+    prem = problem.premises[i] else #outOfBounds -> ineq_const(0);
+    match eval_row_under_env(prem, env) {
+      #none -> {
+        ok' = false;
+      },
+      #some(val) -> if val > prem.bound {
+        ok' = false;
+      },
+    };
+    ok
+  };
+  if !prems_ok { false } else {
+    // When a goal is present, a counterexample must strictly violate `a·x <= b`.
+    match problem.goal {
+      #none -> true,
+      #some(g) -> match eval_row_under_env(g, env) { #none -> false, #some(val) -> val > g.bound },
+    }
+  }
+};
+
+/// Runs problem ingestion followed by elimination, returning an early verdict if decided.
+///
+/// ## Params
+/// - [state]: Initial solver state.
+/// - [defer_var]: Optional deferred variable index.
+///
+/// ## Returns
+/// `(final_state, #some(verdict) | #none)`.
+run_ingest_and_elim(state: SolverState, defer_var: #some(int) | #none) -> (
+  SolverState,
+  #some(OmegaVerdict) | #none,
+) = match state_ingest_problem(state) {
+  #err(refusal) -> (state, #some(#refused(refusal))),
+  #ok(ing) -> {
+    (s1, c1) = ing;
+    match c1 {
+      #some(contra) -> (s1, #some(finalize_proved(s1.problem, s1.steps, contra))),
+      #none -> match state_run_elimination(s1, defer_var) {
+        #err(refusal) -> (s1, #some(#refused(refusal))),
+        #ok(el) -> {
+          (s2, c2) = el;
+          match c2 {
+            #some(contra) -> (s2, #some(finalize_proved(s2.problem, s2.steps, contra))),
+            #none -> (s2, #none),
+          }
+        },
+      },
+    }
+  },
+};

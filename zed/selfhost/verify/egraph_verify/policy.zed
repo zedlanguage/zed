@@ -1,0 +1,243 @@
+//! Caller-supplied verification policy and `Grade::Proved` custom law pattern types for
+//! `verify.egraph_verify`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/policy.rs 1-to-1.
+
+import verify.egraph_verify.term.{CertAcOp, CertBinOp, CertSort, CertUnaryOp, OptCertSort};
+
+import verify.egraph_verify.types.{
+  CertLawFlags,
+  CertRewriteSafety,
+  CertRuleGuard,
+  VarSortEntry,
+  flag_approx_or_reals_bit,
+  flag_distributive_bit,
+  law_flags_exact_default,
+  law_flags_with_bits,
+};
+
+import num.rat.{Rat};
+
+import zir.arr.{OptInt};
+
+/// One `(op_tag, arg_sorts, ret_sort)` signature entry inside [BoundSorts].
+///
+/// ## Fields
+/// - [tag]: custom operator tag.
+/// - [arg_sorts]: expected argument carrier sorts.
+/// - [ret_sort]: expected return carrier sort.
+struct BoundOpSig { tag: int, arg_sorts: [CertSort], ret_sort: CertSort }
+
+/// Internal caller-bound carrier-sort constraints derived from ZIR module signatures.
+///
+/// ## Fields
+/// - [op_sigs]: required `(arg_sorts, ret_sort)` per bound `CertNode::Op` tag.
+/// - [root_sort]: optional required carrier sort for `initial_root` and `final_root`.
+/// - [param_sorts]: caller-mandated parameter carrier sorts `(0..param_sorts.len)`.
+/// - [cryptosafe_param_count]: number of leading `@cryptosafe` secret parameter indices.
+struct BoundSorts {
+  op_sigs: int ->? BoundOpSig,
+  root_sort: OptCertSort,
+  param_sorts: [CertSort],
+  cryptosafe_param_count: int,
+}
+
+/// Unary pattern node payload.
+///
+/// ## Fields
+/// - [op]: unary operator.
+/// - [arg]: child pattern index.
+struct PatUnary { op: CertUnaryOp, arg: int }
+
+/// Binary pattern node payload.
+///
+/// ## Fields
+/// - [op]: binary operator.
+/// - [lhs]: left child pattern index.
+/// - [rhs]: right child pattern index.
+struct PatBinary { op: CertBinOp, lhs: int, rhs: int }
+
+/// Associative-commutative multiset pattern node payload.
+///
+/// ## Fields
+/// - [op]: AC operator.
+/// - [args]: child pattern indices.
+struct PatAc { op: CertAcOp, args: [int] }
+
+/// Constant-time selection pattern node payload.
+///
+/// ## Fields
+/// - [cond]: condition pattern index.
+/// - [then_val]: true-branch pattern index.
+/// - [else_val]: false-branch pattern index.
+struct PatCtSelect { cond: int, then_val: int, else_val: int }
+
+/// Tagged n-ary operator pattern node payload.
+///
+/// ## Fields
+/// - [tag]: operator tag.
+/// - [args]: child pattern indices.
+struct PatOp { tag: int, args: [int] }
+
+/// Pattern node inside a caller-authorized [VerifiedCustomRule].
+type CertPatNode = #cpVar(int)
+  | #cpConstInt(int)
+  | #cpConstRat(Rat)
+  | #cpConstF64(int)
+  | #cpConstF32(int)
+  | #cpConstBool(bool)
+  | #cpUnary(PatUnary)
+  | #cpBinary(PatBinary)
+  | #cpAcMulti(PatAc)
+  | #cpCtSelect(PatCtSelect)
+  | #cpOp(PatOp);
+
+/// Post-ordered pattern arena used by caller-supplied [VerifiedCustomRule]s.
+///
+/// ## Fields
+/// - [nodes]: pattern nodes (`child < i` for every child index).
+/// - [root]: root pattern index.
+struct CertPat { nodes: [CertPatNode], root: int }
+
+/// Caller-supplied `Grade::Proved` custom equational law rule authorized in [VerifyPolicy].
+///
+/// ## Fields
+/// - [rule_id]: unique rule identifier outside built-in IDs `1..=19` and `100`.
+/// - [lhs]: left-hand pattern.
+/// - [rhs]: right-hand pattern.
+/// - [safety]: `@cryptosafe` safety classification.
+/// - [guard]: structural float/wipe guard.
+/// - [required_flag_bit]: optional required bit inside [CertLawFlags].
+struct VerifiedCustomRule {
+  rule_id: int,
+  lhs: CertPat,
+  rhs: CertPat,
+  safety: CertRewriteSafety,
+  guard: CertRuleGuard,
+  required_flag_bit: OptInt,
+}
+
+/// Caller verification policy controlling permitted law flags, mandated secret variables, carrier sorts, and
+/// custom rules.
+///
+/// ## Fields
+/// - [permitted_flags]: authorized [CertLawFlags] bitmask.
+/// - [required_secret_vars]: caller-mandated secret variable indices.
+/// - [required_var_sorts]: caller-mandated `(var_id, CertSort)` constraints.
+/// - [custom_rules]: caller-verified `Grade::Proved` rules.
+struct VerifyPolicy {
+  permitted_flags: CertLawFlags,
+  required_secret_vars: [int],
+  required_var_sorts: [VarSortEntry],
+  custom_rules: [VerifiedCustomRule],
+}
+
+/// Returns an empty [BoundSorts] with no op signatures or root sort constraint.
+///
+/// ## Returns
+/// Default empty [BoundSorts].
+bound_sorts_default() -> BoundSorts = BoundSorts(
+  op_sigs: Map(),
+  root_sort: #none,
+  param_sorts: [],
+  cryptosafe_param_count: 0,
+);
+
+/// Looks up [tag] in [bound]'s `op_sigs` table in `O(1)` time.
+///
+/// ## Params
+/// - [bound]: caller-bound sort constraints.
+/// - [tag]: custom operator tag.
+///
+/// ## Returns
+/// `#some(sig)` if found, otherwise `#none`.
+bound_sorts_get_op(bound: BoundSorts, tag: int) -> #none | #some(BoundOpSig) = match bound.op_sigs.get(tag) {
+  #notFound -> #none,
+  sig -> #some(sig),
+};
+
+/// Constructs the default strict [VerifyPolicy] (`EXACT_DEFAULT`, no float approx).
+///
+/// Mirrors `VerifyPolicy::strict_default`.
+///
+/// ## Returns
+/// Strict default [VerifyPolicy].
+verify_policy_strict_default() -> VerifyPolicy = VerifyPolicy(
+  permitted_flags: law_flags_exact_default(),
+  required_secret_vars: [],
+  required_var_sorts: [],
+  custom_rules: [],
+);
+
+/// Enables explicit `@approx` / `#reals` float rewrites on [p].
+///
+/// ## Params
+/// - [p]: base policy.
+///
+/// ## Returns
+/// Updated [VerifyPolicy].
+verify_policy_allow_float_approx(p: VerifyPolicy) -> VerifyPolicy = VerifyPolicy(
+  permitted_flags: law_flags_with_bits(p.permitted_flags, flag_approx_or_reals_bit()),
+  required_secret_vars: p.required_secret_vars,
+  required_var_sorts: p.required_var_sorts,
+  custom_rules: p.custom_rules,
+);
+
+/// Enables explicit distributive expansion rules on [p].
+///
+/// ## Params
+/// - [p]: base policy.
+///
+/// ## Returns
+/// Updated [VerifyPolicy].
+verify_policy_allow_distributive(p: VerifyPolicy) -> VerifyPolicy = VerifyPolicy(
+  permitted_flags: law_flags_with_bits(p.permitted_flags, flag_distributive_bit()),
+  required_secret_vars: p.required_secret_vars,
+  required_var_sorts: p.required_var_sorts,
+  custom_rules: p.custom_rules,
+);
+
+/// Mandates `@cryptosafe` secret variable indices on [p].
+///
+/// ## Params
+/// - [p]: base policy.
+/// - [secret_vars]: mandated secret variable ids.
+///
+/// ## Returns
+/// Updated [VerifyPolicy].
+verify_policy_with_secret_vars(p: VerifyPolicy, secret_vars: [int]) -> VerifyPolicy = VerifyPolicy(
+  permitted_flags: p.permitted_flags,
+  required_secret_vars: secret_vars,
+  required_var_sorts: p.required_var_sorts,
+  custom_rules: p.custom_rules,
+);
+
+/// Mandates `(var_id, CertSort)` carrier sorts on [p].
+///
+/// ## Params
+/// - [p]: base policy.
+/// - [var_sorts]: mandated carrier sorts.
+///
+/// ## Returns
+/// Updated [VerifyPolicy].
+verify_policy_with_var_sorts(p: VerifyPolicy, var_sorts: [VarSortEntry]) -> VerifyPolicy = VerifyPolicy(
+  permitted_flags: p.permitted_flags,
+  required_secret_vars: p.required_secret_vars,
+  required_var_sorts: var_sorts,
+  custom_rules: p.custom_rules,
+);
+
+/// Attaches caller-verified custom `@law` rules to [p].
+///
+/// ## Params
+/// - [p]: base policy.
+/// - [rules]: verified custom rules.
+///
+/// ## Returns
+/// Updated [VerifyPolicy].
+verify_policy_with_custom_rules(p: VerifyPolicy, rules: [VerifiedCustomRule]) -> VerifyPolicy = VerifyPolicy(
+  permitted_flags: p.permitted_flags,
+  required_secret_vars: p.required_secret_vars,
+  required_var_sorts: p.required_var_sorts,
+  custom_rules: rules,
+);

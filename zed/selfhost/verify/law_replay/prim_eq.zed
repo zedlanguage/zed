@@ -1,0 +1,156 @@
+//! Structural equality for `PrimOp` opcodes and payloads (`prim_op_eq`).
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/index.rs
+//!
+//! Supporting leaf helper backing `verify.law_replay.index_emit` so every module stays strictly under 500 LOC
+//! and every function stays under 80 LOC.
+
+import zir.intrinsics.{intrinsic_to_u16};
+
+import zir.ir_ops.{PrimOp};
+
+/// Encodes `(tag, payload)` for the first 50 [PrimOp] variants (`0..=49`), or `(-1, 0)`.
+///
+/// ## Params
+/// - [op]: Primitive operation.
+///
+/// ## Returns
+/// `(tag, payload)` with `tag >= 0`, or `(-1, 0)` when in the upper half.
+local prim_key_lo(op: PrimOp) -> (int, int) = match op {
+  #add -> (0, 0),
+  #sub -> (1, 0),
+  #mul -> (2, 0),
+  #div -> (3, 0),
+  #mod -> (4, 0),
+  #neg -> (5, 0),
+  #abs -> (6, 0),
+  #pow -> (7, 0),
+  #eq -> (8, 0),
+  #ne -> (9, 0),
+  #lt -> (10, 0),
+  #le -> (11, 0),
+  #gt -> (12, 0),
+  #ge -> (13, 0),
+  #and -> (14, 0),
+  #or -> (15, 0),
+  #not -> (16, 0),
+  #xor -> (17, 0),
+  #bitAnd -> (18, 0),
+  #bitOr -> (19, 0),
+  #bitXor -> (20, 0),
+  #bitNot -> (21, 0),
+  #shl -> (22, 0),
+  #shr -> (23, 0),
+  #tupleMake -> (24, 0),
+  #tupleGet(i) -> (25, i),
+  #arrayMake -> (26, 0),
+  #arrayGet -> (27, 0),
+  #arrayLen -> (28, 0),
+  #arraySlice -> (29, 0),
+  #atomWrap(s) -> (30, s.raw),
+  #atomTag -> (31, 0),
+  #atomPayload -> (32, 0),
+  #atomIs(s) -> (33, s.raw),
+  #isAnyAtom -> (34, 0),
+  #recordMake -> (35, 0),
+  #recordGet(s) -> (36, s.raw),
+  #recordWith(s) -> (37, s.raw),
+  #arrayPush -> (38, 0),
+  #arrayPop -> (39, 0),
+  #arraySet -> (40, 0),
+  #arrayConcat -> (41, 0),
+  #mapMake -> (42, 0),
+  #mapGet -> (43, 0),
+  #mapSet -> (44, 0),
+  #mapRemove -> (45, 0),
+  #mapLen -> (46, 0),
+  #mapContains -> (47, 0),
+  #mapKeys -> (48, 0),
+  #mapValues -> (49, 0),
+  _ -> (-1, 0),
+};
+
+/// Encodes `(tag, payload)` for the upper [PrimOp] variants (`50..=97`).
+///
+/// ## Params
+/// - [op]: Primitive operation.
+///
+/// ## Returns
+/// `(tag, payload)` pair.
+local prim_key_hi(op: PrimOp) -> (int, int) = match op {
+  #setMake -> (50, 0),
+  #setInsert -> (51, 0),
+  #setRemove -> (52, 0),
+  #setContains -> (53, 0),
+  #setLen -> (54, 0),
+  #setUnion -> (55, 0),
+  #setInter -> (56, 0),
+  #setDiff -> (57, 0),
+  #bytesMake -> (58, 0),
+  #bytesLen -> (59, 0),
+  #bytesGet -> (60, 0),
+  #bytesSlice -> (61, 0),
+  #bytesConcat -> (62, 0),
+  #rangeMake(inc) -> (63, if inc then 1 else 0),
+  #rangeMakeOpen -> (64, 0),
+  #rangeLen -> (65, 0),
+  #rangeGet -> (66, 0),
+  #rangeContains -> (67, 0),
+  #rangeSlice -> (68, 0),
+  #reindex -> (69, 0),
+  #group -> (70, 0),
+  #discard -> (71, 0),
+  #mapInverse -> (72, 0),
+  #mapImage -> (73, 0),
+  #classes -> (74, 0),
+  #seqMake -> (75, 0),
+  #seqConcat -> (76, 0),
+  #seqSlice -> (77, 0),
+  #seqSliceByKey -> (78, 0),
+  #seqSort -> (79, 0),
+  #seqChunkBy -> (80, 0),
+  #seqRangeSummary -> (81, 0),
+  #seqOrderedValues -> (82, 0),
+  #prefixScan -> (83, 0),
+  #join3 -> (84, 0),
+  #joinDiff -> (85, 0),
+  #joinNWay -> (86, 0),
+  #boxAllocZeroed -> (87, 0),
+  #writeHoleSlot -> (88, 0),
+  #targetHasIntrinsic(id) -> (89, intrinsic_to_u16(id)),
+  #strFromCodepoint -> (90, 0),
+  #strCharAt -> (91, 0),
+  #strSlice -> (92, 0),
+  #strByteAt -> (93, 0),
+  #strLen -> (94, 0),
+  #strByteLen -> (95, 0),
+  #strBytes -> (96, 0),
+  #strFromBytes -> (97, 0),
+  #castToInt -> (98, 0),
+  #castToF64 -> (99, 0),
+  #castToF32 -> (100, 0),
+  #castToStr -> (101, 0),
+  #castF32ToStr -> (102, 0),
+  #strCodepoints -> (103, 0),
+  #strSplit -> (104, 0),
+  #strLower -> (105, 0),
+  #strUpper -> (106, 0),
+  #strTrim -> (107, 0),
+  _ -> (-2, 0),
+};
+
+/// Tests exact structural equality between two [PrimOp] values in $O(1)$ time.
+///
+/// ## Params
+/// - [a]: Left primitive operation.
+/// - [b]: Right primitive operation.
+///
+/// ## Returns
+/// `true` iff both represent the same opcode and payload.
+prim_op_eq(a: PrimOp, b: PrimOp) -> bool {
+  (ta0, pa0) = prim_key_lo(a);
+  (ta, pa) = if ta0 >= 0 then (ta0, pa0) else prim_key_hi(a);
+  (tb0, pb0) = prim_key_lo(b);
+  (tb, pb) = if tb0 >= 0 then (tb0, pb0) else prim_key_hi(b);
+  ta == tb && pa == pb
+}

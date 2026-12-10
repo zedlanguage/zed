@@ -1,0 +1,319 @@
+//! Step and witness binary decoders for `RecFuseCert` (`R4-02b/rec-fuse`).
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_codec.rs
+//!
+//! Mirrors the decoding helpers (`read_step`, `read_witness`, `read_container_witness`, `read_bool`) 1-to-1
+//! over live `verify.codec.Reader` and `zir.ir_ids`.
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{Reader, reader_byte, reader_digest, reader_offset, reader_u32v};
+
+import verify.rec_fuse_check_types.{
+  ContainerFuseSubKind,
+  RecContainerFuseWitness,
+  RecDeforestWitness,
+  RecFuseKind,
+  RecFuseStep,
+  RecFuseWitness,
+  TrmcStageFuseWitness,
+};
+
+import zir.ir_ids.{NodeId};
+
+/// Decoded boolean flag paired with advanced [Reader].
+///
+/// ## Fields
+/// - [flag]: Decoded boolean (`0 -> false`, `1 -> true`).
+/// - [reader]: Advanced reader state.
+local struct ReadBoolOut { flag: bool, reader: Reader }
+
+/// Result type for [read_bool_tag].
+local type ReadBoolRes = #ok(ReadBoolOut) | #err(CertError);
+
+/// Decoded [RecFuseWitness] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [witness]: Decoded structural witness.
+/// - [reader]: Advanced reader state.
+local struct ReadWitnessOut { witness: RecFuseWitness, reader: Reader }
+
+/// Result type for witness decoding helpers.
+local type ReadWitnessRes = #ok(ReadWitnessOut) | #err(CertError);
+
+/// Decoded [RecFuseStep] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [step]: Decoded rewrite step.
+/// - [reader]: Advanced reader state.
+struct ReadStepOut { step: RecFuseStep, reader: Reader }
+
+/// Result type for [read_rec_fuse_step].
+type ReadStepRes = #ok(ReadStepOut) | #err(CertError);
+
+/// Decoded optional `u32` node id paired with advanced [Reader].
+///
+/// ## Fields
+/// - [opt]: Decoded optional `NodeId`.
+/// - [reader]: Advanced reader state.
+local struct ReadOptNodeOut { opt: #none | #some(NodeId), reader: Reader }
+
+/// Result type for [read_opt_node].
+local type ReadOptNodeRes = #ok(ReadOptNodeOut) | #err(CertError);
+
+/// Decoded sequence of `u32` varints paired with advanced [Reader].
+///
+/// ## Fields
+/// - [vals]: Decoded unsigned 32-bit integers.
+/// - [reader]: Advanced reader state.
+local struct ReadU32SeqOut { vals: [int], reader: Reader }
+
+/// Result type for [read_n_u32v].
+local type ReadU32SeqRes = #ok(ReadU32SeqOut) | #err(CertError);
+
+/// Decodes [count] consecutive canonical `u32` varints from [r] into an array.
+///
+/// ## Params
+/// - [r]: Active reader.
+/// - [count]: Number of `u32` varints to read.
+///
+/// ## Returns
+/// `#ok(ReadU32SeqOut)` or `#err(CertError)`.
+local read_n_u32v(r: Reader, count: int) -> ReadU32SeqRes {
+  st = loop i {
+    initial .cur = r;
+    initial .vals: [int] = [];
+    initial .err: #ok | #err(CertError) = #ok;
+    while i < count && match err { #ok -> true, #err(_) -> false };
+    match reader_u32v(cur) {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      #ok(vr) -> {
+        cur' = vr.reader;
+        vals' = vals.push(vr.val);
+      },
+    };
+  };
+  match st.err { #err(e) -> #err(e), #ok -> #ok(ReadU32SeqOut(vals: st.vals, reader: st.cur)) }
+}
+
+/// Decodes a canonical boolean byte (`0` or `1`), failing with `#invalidTag` otherwise.
+///
+/// Mirrors `rec_fuse_check_codec::read_bool`.
+///
+/// ## Params
+/// - [r]: Active reader.
+///
+/// ## Returns
+/// `#ok(ReadBoolOut)` or `#err(CertError)`.
+local read_bool_tag(r: Reader) -> ReadBoolRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(b) -> if b.val == 0 { #ok(ReadBoolOut(flag: false, reader: b.reader)) } else if b.val == 1 {
+      #ok(ReadBoolOut(flag: true, reader: b.reader))
+    } else { #err(#invalidTag(off, b.val)) },
+  }
+}
+
+/// Decodes an optional `u32` node id (`0` -> `#none`, `1` -> `#some(u32v)`).
+///
+/// ## Params
+/// - [r]: Active reader.
+///
+/// ## Returns
+/// `#ok(ReadOptNodeOut)` or `#err(CertError)`.
+local read_opt_node(r: Reader) -> ReadOptNodeRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(b) -> if b.val == 0 { #ok(ReadOptNodeOut(opt: #none, reader: b.reader)) } else if b.val == 1 {
+      match reader_u32v(b.reader) {
+        #err(e) -> #err(e),
+        #ok(n) -> #ok(ReadOptNodeOut(opt: #some(n.val), reader: n.reader)),
+      }
+    } else { #err(#invalidTag(off, b.val)) },
+  }
+}
+
+/// Decodes the body fields of a [RecContainerFuseWitness] once [sub_kind] is read.
+///
+/// ## Params
+/// - [r]: Active reader positioned at `caller_func`.
+/// - [sub_kind]: Decoded container fusion sub-kind.
+///
+/// ## Returns
+/// `#ok(ReadWitnessOut)` or `#err(CertError)`.
+local read_container_fields(r: Reader, sub_kind: ContainerFuseSubKind) -> ReadWitnessRes = match read_n_u32v(
+  r,
+  5,
+) {
+  #err(e) -> #err(e),
+  #ok(h5) -> match read_opt_node(h5.reader) {
+    #err(e) -> #err(e),
+    #ok(aux_r) -> match reader_u32v(aux_r.reader) {
+      #err(e) -> #err(e),
+      #ok(fn_r) -> match read_bool_tag(fn_r.reader) {
+        #err(e) -> #err(e),
+        #ok(aff_r) -> match read_bool_tag(aff_r.reader) {
+          #err(e) -> #err(e),
+          #ok(str_r) -> match reader_u32v(str_r.reader) {
+            #err(e) -> #err(e),
+            #ok(da_r) -> #ok(
+              ReadWitnessOut(
+                witness: #witContainer(
+                  RecContainerFuseWitness(
+                    sub_kind:,
+                    caller_func: h5.vals[0] else #outOfBounds -> 0,
+                    caller_region: h5.vals[1] else #outOfBounds -> 0,
+                    producer_node: h5.vals[2] else #outOfBounds -> 0,
+                    consumer_node: h5.vals[3] else #outOfBounds -> 0,
+                    intermediate_value: h5.vals[4] else #outOfBounds -> 0,
+                    aux_node: aux_r.opt,
+                    fused_node: fn_r.val,
+                    is_affine_layout: aff_r.flag,
+                    uses_linear_stride: str_r.flag,
+                    deforested_allocs: da_r.val,
+                  ),
+                ),
+                reader: da_r.reader,
+              ),
+            ),
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Decodes a [RecContainerFuseWitness] payload from [r].
+///
+/// Mirrors `rec_fuse_check_codec::read_container_witness`.
+///
+/// ## Params
+/// - [r]: Active reader positioned at the `sub_kind` byte.
+///
+/// ## Returns
+/// `#ok(ReadWitnessOut)` or `#err(CertError)`.
+local read_container_witness(r: Reader) -> ReadWitnessRes {
+  sub_offset = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(sb) -> {
+      sres: #ok(ContainerFuseSubKind) | #err(CertError) = if sb.val == 0 {
+        #ok(#thetaStreamToFold)
+      } else if sb.val == 1 { #ok(#reindexMapFold) } else { #err(#invalidTag(sub_offset, sb.val)) };
+      match sres { #err(e) -> #err(e), #ok(sub_kind) -> read_container_fields(sb.reader, sub_kind) }
+    },
+  }
+}
+
+/// Decodes one [RecFuseWitness] from [r].
+///
+/// Mirrors `rec_fuse_check_codec::read_witness`.
+///
+/// ## Params
+/// - [r]: Active reader.
+///
+/// ## Returns
+/// `#ok(ReadWitnessOut)` or `#err(CertError)`.
+local read_witness(r: Reader) -> ReadWitnessRes {
+  tag_offset = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> if tb.val == 0 {
+      match read_n_u32v(tb.reader, 10) {
+        #err(e) -> #err(e),
+        #ok(seq) -> #ok(
+          ReadWitnessOut(
+            witness: #witDeforest(
+              RecDeforestWitness(
+                caller_func: seq.vals[0] else #outOfBounds -> 0,
+                caller_region: seq.vals[1] else #outOfBounds -> 0,
+                producer_func: seq.vals[2] else #outOfBounds -> 0,
+                consumer_func: seq.vals[3] else #outOfBounds -> 0,
+                producer_call: seq.vals[4] else #outOfBounds -> 0,
+                consumer_call: seq.vals[5] else #outOfBounds -> 0,
+                intermediate_value: seq.vals[6] else #outOfBounds -> 0,
+                consumer_list_slot: seq.vals[7] else #outOfBounds -> 0,
+                fused_theta: seq.vals[8] else #outOfBounds -> 0,
+                deforested_allocs: seq.vals[9] else #outOfBounds -> 0,
+              ),
+            ),
+            reader: seq.reader,
+          ),
+        ),
+      }
+    } else if tb.val == 1 {
+      match read_n_u32v(tb.reader, 10) {
+        #err(e) -> #err(e),
+        #ok(seq) -> #ok(
+          ReadWitnessOut(
+            witness: #witTrmcStage(
+              TrmcStageFuseWitness(
+                caller_func: seq.vals[0] else #outOfBounds -> 0,
+                caller_region: seq.vals[1] else #outOfBounds -> 0,
+                stage1_func: seq.vals[2] else #outOfBounds -> 0,
+                stage2_func: seq.vals[3] else #outOfBounds -> 0,
+                stage1_call: seq.vals[4] else #outOfBounds -> 0,
+                stage2_call: seq.vals[5] else #outOfBounds -> 0,
+                intermediate_value: seq.vals[6] else #outOfBounds -> 0,
+                hole_field_index: seq.vals[7] else #outOfBounds -> 0,
+                fused_theta: seq.vals[8] else #outOfBounds -> 0,
+                deforested_allocs: seq.vals[9] else #outOfBounds -> 0,
+              ),
+            ),
+            reader: seq.reader,
+          ),
+        ),
+      }
+    } else if tb.val == 2 { read_container_witness(tb.reader) } else {
+      #err(#invalidTag(tag_offset, tb.val))
+    },
+  }
+}
+
+/// Decodes one [RecFuseStep] from [r].
+///
+/// Mirrors `rec_fuse_check_codec::read_step`.
+///
+/// ## Params
+/// - [r]: Active reader.
+///
+/// ## Returns
+/// `#ok(ReadStepOut)` or `#err(CertError)`.
+read_rec_fuse_step(r: Reader) -> ReadStepRes {
+  kind_offset = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(kb) -> {
+      kres: #ok(RecFuseKind) | #err(CertError) = if kb.val == 0 { #ok(#recDeforest) } else if kb.val == 1 {
+        #ok(#trmcStageFuse)
+      } else if kb.val == 2 { #ok(#recContainerFuse) } else { #err(#invalidTag(kind_offset, kb.val)) };
+      match kres {
+        #err(e) -> #err(e),
+        #ok(kind) -> match read_witness(kb.reader) {
+          #err(e) -> #err(e),
+          #ok(wr) -> match reader_digest(wr.reader) {
+            #err(e) -> #err(e),
+            #ok(bd) -> match reader_digest(bd.reader) {
+              #err(e) -> #err(e),
+              #ok(ad) -> #ok(
+                ReadStepOut(
+                  step: RecFuseStep(
+                    kind:,
+                    witness: wr.witness,
+                    before_step_digest: bd.digest,
+                    after_step_digest: ad.digest,
+                  ),
+                  reader: ad.reader,
+                ),
+              ),
+            },
+          },
+        },
+      }
+    },
+  }
+}

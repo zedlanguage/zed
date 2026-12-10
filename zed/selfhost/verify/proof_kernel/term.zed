@@ -1,0 +1,375 @@
+//! The ten normative LCF `Proof` constructors and supporting witness types.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/term.rs identically (`Eval`, `Domain`, `Rewrite`, `Chain`,
+//! `Cases`, `Induction`, `Use`, `Implies`, `Reflect`, and `Assume`). Iterative structural cloning and
+//! equality for [ProofTerm] live in `proof_kernel.term_ops`.
+
+import verify.proof_kernel.expr.{ProofExpr, ProofVal, expr_bool};
+
+import verify.proof_kernel.expr_ops.{expr_eq, val_list_eq};
+
+import intern.interner.{SymId};
+
+import hash.digest.{Digest};
+
+import verify.linear.{FarkasCert, LinearProblem};
+
+/// Dense identifier referencing a registered law inside a `LawContext` mirroring `LawId`.
+///
+/// ## Fields
+/// - [raw]: Zero-based unsigned 32-bit index into `LawContext.laws`.
+struct LawId { raw: int }
+
+/// One structural navigation step into a [ProofExpr] used by `#rewrite` mirroring `PathStep`.
+///
+/// ## Variants
+/// - [#unaryArg]: Descend into `UnaryExpr.arg`.
+/// - [#binaryLhs]: Descend into `BinaryExpr.lhs`.
+/// - [#binaryRhs]: Descend into `BinaryExpr.rhs`.
+/// - [#ifCond]: Descend into `IfExpr.cond`.
+/// - [#ifThen]: Descend into `IfExpr.then_branch`.
+/// - [#ifElse]: Descend into `IfExpr.else_branch`.
+/// - [#tupleElem]: Descend into `#tuple` element at `index`.
+/// - [#callArg]: Descend into `CallExpr.args` at `index`.
+/// - [#letValue]: Descend into `LetExpr.value`.
+/// - [#letBody]: Descend into `LetExpr.body`.
+type PathStep = #unaryArg
+  | #binaryLhs
+  | #binaryRhs
+  | #ifCond
+  | #ifThen
+  | #ifElse
+  | #tupleElem(int)
+  | #callArg(int)
+  | #letValue
+  | #letBody;
+
+/// Ordered sequence of structural steps from the root of a proposition to a target subexpression.
+///
+/// ## Fields
+/// - [steps]: Ordered navigation steps from root to target.
+struct ProofPath { steps: [PathStep] }
+
+/// Direction of an equational rewrite rule `lhs == rhs` mirroring `RewriteDir`.
+///
+/// ## Variants
+/// - [#leftToRight]: Replace instantiated `lhs` with `rhs`.
+/// - [#rightToLeft]: Replace instantiated `rhs` with `lhs`.
+type RewriteDir = #leftToRight | #rightToLeft;
+
+/// Transitivity relation verified by `#chain` mirroring `ChainKind`.
+///
+/// ## Variants
+/// - [#equality]: Equality chain `c[0] == c[1] == ... == c[k]`.
+/// - [#implication]: Implication chain `c[0] => c[1] => ... => c[k]`.
+type ChainKind = #equality | #implication;
+
+/// Finite domain enumerated by `#eval` mirroring `EvalDomain`.
+///
+/// ## Variants
+/// - [#bool]: Boolean domain `{false, true}`.
+/// - [#intRange]: Inclusive integer range `lo..=hi` (`lo <= hi`).
+/// - [#finiteVals]: Explicit non-empty finite list of [ProofVal] values.
+type EvalDomain = #bool | #intRange(int, int) | #finiteVals([ProofVal]);
+
+/// Binder assignment for `#eval` mirroring `EvalBinding`.
+///
+/// ## Fields
+/// - [var]: Variable symbol being enumerated.
+/// - [domain]: Finite domain for [var].
+struct EvalBinding { var: SymId, domain: EvalDomain }
+
+/// Exhaustive case-split domain for `#cases` mirroring `CaseDomain`.
+///
+/// ## Variants
+/// - [#bool]: Boolean excluded-middle split on `on` vs `!on`.
+/// - [#finiteAtoms]: Finite atom union justified by an active disjunction `(on == a0) || ...`.
+/// - [#intRange]: Finite integer range justified by active bounds `lo <= on` and `on <= hi`.
+type CaseDomain = #bool | #finiteAtoms([SymId]) | #intRange(int, int);
+
+/// One branch of a `#cases` split mirroring `CaseArm`.
+///
+/// ## Fields
+/// - [value]: Case value handled by this arm.
+/// - [body]: Subproof discharging the current goal under this case assumption.
+struct CaseArm { value: ProofVal, body: ProofTerm }
+
+/// Registered pure iterative decision procedure bound to a reflection law mirroring `ReflectProc`.
+///
+/// ## Variants
+/// - [#tautology]: Decides structural boolean and reflexivity tautologies.
+/// - [#normalizedPolyEq]: Decides exact multivariate integer polynomial equalities `lhs == rhs`.
+type ReflectProc = #tautology | #normalizedPolyEq;
+
+/// Symbol-to-expression binding pair used by `#rewrite`.
+///
+/// ## Fields
+/// - [var]: Law binder symbol.
+/// - [expr]: Instantiation expression.
+struct SymExprBind { var: SymId, expr: ProofExpr }
+
+/// Symbol-to-value binding pair reported in `#evalCounterexample`.
+///
+/// ## Fields
+/// - [var]: Enumerated variable symbol.
+/// - [val]: Concrete counterexample value.
+struct SymValBind { var: SymId, val: ProofVal }
+
+/// Payload of `#eval` (Rung 1 exhaustive finite-domain evaluation).
+///
+/// ## Fields
+/// - [domains]: Variable domains to enumerate (empty for ground propositions).
+/// - [max_points]: Caller-specified point ceiling (clamped to `65_536`).
+struct EvalTerm { domains: [EvalBinding], max_points: int }
+
+/// Payload of `#domain` (Rung 2 Farkas / Gomory-Chvatal linear contradiction witness).
+///
+/// ## Fields
+/// - [var_map]: Mapping from linear variable index `0..problem.domains.len` to [SymId].
+/// - [problem]: Linear constraint system bound to active hypotheses and current goal.
+/// - [cert]: Exact 3-opcode linear contradiction certificate.
+struct DomainTerm { var_map: [SymId], problem: LinearProblem, cert: FarkasCert }
+
+/// Payload of `#rewrite` (single capture-avoiding equational rewrite).
+///
+/// ## Fields
+/// - [rule]: Registered equality law identifier.
+/// - [direction]: Rewrite direction (`lhs -> rhs` or `rhs -> lhs`).
+/// - [at]: Exact path to the rewritten subexpression inside the current goal.
+/// - [bindings]: Instantiation bindings for every binder of [rule].
+struct RewriteTerm { rule: LawId, direction: RewriteDir, at: ProofPath, bindings: [SymExprBind] }
+
+/// Payload of `#chain` (contiguous transitivity chain linking `claims[0]` to `claims[k]`).
+///
+/// ## Fields
+/// - [kind]: Equality or implication transitivity.
+/// - [claims]: Intermediate claims (`claims.len == steps.len + 1`).
+/// - [steps]: Subproof for each adjacent pair `(claims[i], claims[i + 1])`.
+struct ChainTerm { kind: ChainKind, claims: [ProofExpr], steps: [ProofTerm] }
+
+/// Payload of `#cases` (exhaustive case split over a boolean, atom union, or int range).
+///
+/// ## Fields
+/// - [on]: Scrutinee expression.
+/// - [domain]: Finite domain covered by [arms].
+/// - [arms]: One subproof per domain member (exhaustive, duplicate-free).
+struct CasesTerm { on: ProofExpr, domain: CaseDomain, arms: [CaseArm] }
+
+/// Payload of `#induction` (natural-number induction over `on >= 0`).
+///
+/// ## Fields
+/// - [on]: Induction variable symbol.
+/// - [base]: Base-case proof at `on := 0`.
+/// - [step]: Step-case proof at `on := on + 1` with scoped `on >= 0` and induction hypothesis.
+struct InductionTerm { on: SymId, base: ProofTerm, step: ProofTerm }
+
+/// Payload of `#use` (instantiation of a registered law with argument expressions in binder order).
+///
+/// ## Fields
+/// - [rule]: Registered law identifier.
+/// - [args]: Argument expressions matching [rule]'s declared binder order.
+struct UseTerm { rule: LawId, args: [ProofExpr] }
+
+/// Payload of `#implies` (implication introduction: assume antecedent, prove consequent).
+///
+/// ## Fields
+/// - [assume]: Antecedent proposition assumed locally.
+/// - [then_proof]: Subproof of the consequent under [assume].
+struct ImpliesTerm { assume: ProofExpr, then_proof: ProofTerm }
+
+/// Payload of `#reflect` (proof by reflection backed by a proof-grade soundness law).
+///
+/// ## Fields
+/// - [sound]: Soundness law (`grade >= #proved`) bound to a [ReflectProc].
+/// - [formula]: Reified formula matching the current goal.
+/// - [formula_digest]: Expected canonical `Domain::Cert` digest of [formula].
+struct ReflectTerm { sound: LawId, formula: ProofExpr, formula_digest: Digest }
+
+/// Payload of `#assume` (Rung 9 explicit waiver; always produces `#assumed`, never upgrades).
+///
+/// ## Fields
+/// - [why]: Non-empty human-readable justification string.
+struct AssumeTerm { why: Utf8String }
+
+/// The ten normative LCF `Proof` constructors mirroring `ProofTerm`.
+///
+/// ## Variants
+/// - [#eval]: Exhaustive finite-domain evaluation ([EvalTerm]).
+/// - [#domain]: 3-opcode Farkas / Gomory-Chvatal contradiction witness ([DomainTerm]).
+/// - [#rewrite]: Single capture-avoiding equational rewrite ([RewriteTerm]).
+/// - [#chain]: Contiguous equality or implication transitivity chain ([ChainTerm]).
+/// - [#cases]: Exhaustive case split ([CasesTerm]).
+/// - [#induction]: Natural-number induction over `on >= 0` ([InductionTerm]).
+/// - [#use]: Registered law instantiation ([UseTerm]).
+/// - [#implies]: Implication introduction ([ImpliesTerm]).
+/// - [#reflect]: Proof by reflection via a proved soundness law ([ReflectTerm]).
+/// - [#assume]: Explicit unproved waiver ([AssumeTerm]).
+type ProofTerm = #eval(EvalTerm)
+  | #domain(DomainTerm)
+  | #rewrite(RewriteTerm)
+  | #chain(ChainTerm)
+  | #cases(CasesTerm)
+  | #induction(InductionTerm)
+  | #use(UseTerm)
+  | #implies(ImpliesTerm)
+  | #reflect(ReflectTerm)
+  | #assume(AssumeTerm);
+
+/// Tests exact equality of two [SymId] slices.
+///
+/// ## Params
+/// - [a]: Left symbol slice.
+/// - [b]: Right symbol slice.
+///
+/// ## Returns
+/// `true` iff lengths and every `SymId.raw` match.
+syms_eq(a: [SymId], b: [SymId]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial ok = true;
+    while i < a.len && ok;
+    sa = a[i] else #outOfBounds -> SymId(raw: -1);
+    sb = b[i] else #outOfBounds -> SymId(raw: -2);
+    if sa.raw != sb.raw {
+      ok' = false;
+    };
+    ok
+  }
+};
+
+/// Tests exact equality of two [PathStep] values.
+///
+/// ## Params
+/// - [a]: Left step.
+/// - [b]: Right step.
+///
+/// ## Returns
+/// `true` iff variants and index payloads match.
+path_step_eq(a: PathStep, b: PathStep) -> bool = match a {
+  #unaryArg -> b is #unaryArg,
+  #binaryLhs -> b is #binaryLhs,
+  #binaryRhs -> b is #binaryRhs,
+  #ifCond -> b is #ifCond,
+  #ifThen -> b is #ifThen,
+  #ifElse -> b is #ifElse,
+  #tupleElem(x) -> match b { #tupleElem(y) -> x == y, _ -> false },
+  #callArg(x) -> match b { #callArg(y) -> x == y, _ -> false },
+  #letValue -> b is #letValue,
+  #letBody -> b is #letBody,
+};
+
+/// Tests exact equality of two [ProofPath] paths.
+///
+/// ## Params
+/// - [a]: Left path.
+/// - [b]: Right path.
+///
+/// ## Returns
+/// `true` iff step counts and every step match identically.
+proof_path_eq(a: ProofPath, b: ProofPath) -> bool = if a.steps.len != b.steps.len { false } else {
+  loop i {
+    initial ok = true;
+    while i < a.steps.len && ok;
+    sa = a.steps[i] else #outOfBounds -> #unaryArg;
+    sb = b.steps[i] else #outOfBounds -> #letBody;
+    if !path_step_eq(sa, sb) {
+      ok' = false;
+    };
+    ok
+  }
+};
+
+/// Tests exact equality of two [RewriteDir] directions.
+///
+/// ## Params
+/// - [a]: Left direction.
+/// - [b]: Right direction.
+///
+/// ## Returns
+/// `true` iff directions match.
+rewrite_dir_eq(a: RewriteDir, b: RewriteDir) -> bool = match a {
+  #leftToRight -> b is #leftToRight,
+  #rightToLeft -> b is #rightToLeft,
+};
+
+/// Tests exact equality of two [ChainKind] tags.
+///
+/// ## Params
+/// - [a]: Left chain kind.
+/// - [b]: Right chain kind.
+///
+/// ## Returns
+/// `true` iff chain kinds match.
+chain_kind_eq(a: ChainKind, b: ChainKind) -> bool = match a {
+  #equality -> b is #equality,
+  #implication -> b is #implication,
+};
+
+/// Tests exact equality of two [EvalDomain] specifications.
+///
+/// ## Params
+/// - [a]: Left evaluation domain.
+/// - [b]: Right evaluation domain.
+///
+/// ## Returns
+/// `true` iff variants and bounds/value lists match identically.
+eval_domain_eq(a: EvalDomain, b: EvalDomain) -> bool = match a {
+  #bool -> b is #bool,
+  #intRange(lo1, hi1) -> match b { #intRange(lo2, hi2) -> lo1 == lo2 && hi1 == hi2, _ -> false },
+  #finiteVals(v1) -> match b { #finiteVals(v2) -> val_list_eq(v1, v2), _ -> false },
+};
+
+/// Tests exact equality of two [EvalBinding] lists.
+///
+/// ## Params
+/// - [a]: Left bindings.
+/// - [b]: Right bindings.
+///
+/// ## Returns
+/// `true` iff lengths, symbols, and domains all match.
+eval_bindings_eq(a: [EvalBinding], b: [EvalBinding]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial ok = true;
+    while i < a.len && ok;
+    ba = a[i] else #outOfBounds -> EvalBinding(var: SymId(raw: -1), domain: #bool);
+    bb = b[i] else #outOfBounds -> EvalBinding(var: SymId(raw: -2), domain: #bool);
+    if ba.var.raw != bb.var.raw || !eval_domain_eq(ba.domain, bb.domain) {
+      ok' = false;
+    };
+    ok
+  }
+};
+
+/// Tests exact equality of two [CaseDomain] specifications.
+///
+/// ## Params
+/// - [a]: Left case domain.
+/// - [b]: Right case domain.
+///
+/// ## Returns
+/// `true` iff variants and atom lists or integer bounds match identically.
+case_domain_eq(a: CaseDomain, b: CaseDomain) -> bool = match a {
+  #bool -> b is #bool,
+  #finiteAtoms(xs) -> match b { #finiteAtoms(ys) -> syms_eq(xs, ys), _ -> false },
+  #intRange(lo1, hi1) -> match b { #intRange(lo2, hi2) -> lo1 == lo2 && hi1 == hi2, _ -> false },
+};
+
+/// Tests exact equality of two [SymExprBind] slices.
+///
+/// ## Params
+/// - [a]: Left rewrite bindings.
+/// - [b]: Right rewrite bindings.
+///
+/// ## Returns
+/// `true` iff lengths, symbols, and expressions match at every index.
+sym_expr_binds_eq(a: [SymExprBind], b: [SymExprBind]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial ok = true;
+    while i < a.len && ok;
+    ba = a[i] else #outOfBounds -> SymExprBind(var: SymId(raw: -1), expr: expr_bool(false));
+    bb = b[i] else #outOfBounds -> SymExprBind(var: SymId(raw: -2), expr: expr_bool(false));
+    if ba.var.raw != bb.var.raw || !expr_eq(ba.expr, bb.expr) {
+      ok' = false;
+    };
+    ok
+  }
+};

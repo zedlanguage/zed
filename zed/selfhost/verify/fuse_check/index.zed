@@ -1,0 +1,419 @@
+//! Complete `O(V + E)` RVSDG structural index combining core tables and purity cache.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/index.rs (`VerifyIndex` and its query API), unifying
+//! `verify.fuse_check.index_base`, `verify.fuse_check.index_edits`, and `verify.fuse_check.purity_cache`
+//! cleanly with zero circular module imports.
+
+import span.types.{Span};
+
+import verify.fuse_check.index_base.{
+  VerifyIndexCore,
+  collect_child_regions,
+  collect_kind_children,
+  core_const_of,
+  core_is_in_region_subtree,
+  core_is_single_use,
+  core_producer,
+  core_remap_of,
+  core_use_count,
+  empty_span,
+  gamma_brs,
+  node_ins,
+  node_outs,
+  node_span,
+  set_region_results,
+  verify_index_core_build,
+};
+
+import verify.fuse_check.index_edits.{
+  CreateRegionOut,
+  EditBatch,
+  EmitNodeOut,
+  EmitValOut,
+  InsertBefore,
+  edit_batch_create_region,
+  edit_batch_emit_const,
+  edit_batch_emit_node,
+  edit_batch_emit_prim,
+  edit_batch_is_dead,
+  edit_batch_mark_dead,
+  edit_batch_new,
+  edit_batch_resolve,
+  edit_batch_substitute,
+};
+
+import verify.fuse_check.purity_cache.{VerifyPurityCache, verify_purity_cache_build};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{RegionKind, ZirModule};
+
+import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Read-only `O(V + E)` structural index built once over a validated [ZirModule].
+///
+/// Mirrors `zed_verify::fuse_check::index::VerifyIndex`, pairing the six dense structural tables in [core]
+/// with the bottom-up memoized [purity] cache.
+///
+/// ## Fields
+/// - [core]: Dense producer, use-count, remap, constant, parent-region, and position tables.
+/// - [purity]: Memoized bottom-up `region_pure_total`, `region_cannot_fail`, and `region_plain_fuse_safe`
+///   tables.
+struct VerifyIndex { core: VerifyIndexCore, purity: VerifyPurityCache }
+
+/// Builds a complete [VerifyIndex] for [m] in a single `O(V + E)` pass.
+///
+/// Mirrors `VerifyIndex::build`.
+///
+/// ## Params
+/// - [m]: Validated [ZirModule].
+///
+/// ## Returns
+/// Populated [VerifyIndex] ready for `O(1)` structural and purity queries.
+verify_index_build(m: ZirModule) -> VerifyIndex {
+  core = verify_index_core_build(m);
+  purity = verify_purity_cache_build(m, core);
+  VerifyIndex(core:, purity:)
+}
+
+/// Returns the producing `NodeId` of [vid], or `#none` for region parameters / out of bounds.
+///
+/// ## Params
+/// - [idx]: Built [VerifyIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(node_id)` or `#none`.
+idx_producer(idx: VerifyIndex, vid: int) -> #some(int) | #none = core_producer(idx.core, vid);
+
+/// Returns the constant literal payload of [vid] when produced by a `#const` node.
+///
+/// ## Params
+/// - [idx]: Built [VerifyIndex].
+/// - [m]: Owning [ZirModule].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(ConstVal)` or `#none`.
+idx_const_of(idx: VerifyIndex, m: ZirModule, vid: int) -> #some(ConstVal) | #none = core_const_of(
+  idx.core,
+  m,
+  vid,
+);
+
+/// Returns the [NodeRemapInfo] attached to node [nid], if present.
+///
+/// ## Params
+/// - [idx]: Built [VerifyIndex].
+/// - [m]: Owning [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `#some(NodeRemapInfo)` or `#none`.
+idx_remap_of(idx: VerifyIndex, m: ZirModule, nid: int) -> #some(NodeRemapInfo) | #none = core_remap_of(
+  idx.core,
+  m,
+  nid,
+);
+
+/// Returns the total live use count of [vid] across node inputs and region results.
+///
+/// ## Params
+/// - [idx]: Built [VerifyIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Non-negative use count (`0` if out of bounds).
+idx_use_count(idx: VerifyIndex, vid: int) -> int = core_use_count(idx.core, vid);
+
+/// Returns `true` iff [vid] has at most one live use (`use_count <= 1`).
+///
+/// ## Params
+/// - [idx]: Built [VerifyIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` when [vid] is unused or single-use.
+idx_is_single_use(idx: VerifyIndex, vid: int) -> bool = core_is_single_use(idx.core, vid);
+
+/// Returns `true` iff [target] lies inside the region subtree rooted at [root].
+///
+/// ## Params
+/// - [idx]: Built [VerifyIndex].
+/// - [root]: Ancestor `RegionId`.
+/// - [target]: Candidate descendant `RegionId`.
+///
+/// ## Returns
+/// `true` iff `target == root` or an ancestor of [target] equals [root].
+idx_is_in_region_subtree(idx: VerifyIndex, root: int, target: int) -> bool = core_is_in_region_subtree(
+  idx.core,
+  root,
+  target,
+);
+
+/// Returns the zero-based position of node [nid] inside its owning region's `nodes` array.
+///
+/// ## Params
+/// - [idx]: Built [VerifyIndex].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Zero-based position (`0` if out of bounds).
+idx_node_pos(idx: VerifyIndex, nid: int) -> int = get_int(idx.core.node_pos, nid, 0);
+
+/// Returns the immediate enclosing parent `RegionId` of [rid], or `#none` for top-level regions.
+///
+/// ## Params
+/// - [idx]: Built [VerifyIndex].
+/// - [rid]: Target `RegionId`.
+///
+/// ## Returns
+/// `#some(parent_rid)` or `#none`.
+idx_region_parent(idx: VerifyIndex, rid: int) -> #some(int) | #none {
+  p = get_int(idx.core.region_parent, rid, -1);
+  if p >= 0 then #some(p) else #none
+}
+
+/// Returns the canonical empty synthetic [Span].
+///
+/// ## Returns
+/// Zero-width synthetic [Span].
+index_empty_span() -> Span = empty_span();
+
+/// Extracts the input `ValueId` slice of node [nid].
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Input `ValueId` array.
+index_node_ins(m: ZirModule, nid: int) -> [int] = node_ins(m, nid);
+
+/// Extracts the output `ValueId` slice of node [nid].
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Output `ValueId` array.
+index_node_outs(m: ZirModule, nid: int) -> [int] = node_outs(m, nid);
+
+/// Extracts the branch `RegionId` slice of [branches].
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [branches]: Pool [IdSpan].
+///
+/// ## Returns
+/// Branch `RegionId` array.
+index_gamma_brs(m: ZirModule, branches: IdSpan) -> [int] = gamma_brs(m, branches);
+
+/// Returns the source [Span] of node [nid].
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Node [Span] or synthetic fallback.
+index_node_span(m: ZirModule, nid: int) -> Span = node_span(m, nid);
+
+/// Replaces `m.regions[rid].results` with [results].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [rid]: Target `RegionId`.
+/// - [results]: Replacement exit `ValueId`s.
+///
+/// ## Returns
+/// Updated [ZirModule].
+index_set_region_results(m: ZirModule, rid: int, results: [int]) -> ZirModule = set_region_results(
+  m,
+  rid,
+  results,
+);
+
+/// Collects direct child regions of node [nid].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Child `RegionId` array.
+index_collect_child_regions(m: ZirModule, nid: int) -> [int] = collect_child_regions(m, nid);
+
+/// Collects direct child regions of [kind].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [kind]: Target [NodeKind].
+///
+/// ## Returns
+/// Child `RegionId` array.
+index_collect_kind_children(m: ZirModule, kind: NodeKind) -> [int] = collect_kind_children(m, kind);
+
+/// Initializes a fresh [EditBatch] for [m].
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+///
+/// ## Returns
+/// Fresh [EditBatch].
+index_edit_batch_new(m: ZirModule) -> EditBatch = edit_batch_new(m);
+
+/// Checks whether [nid] is marked dead in [batch].
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `true` iff dead.
+index_edit_batch_is_dead(batch: EditBatch, nid: int) -> bool = edit_batch_is_dead(batch, nid);
+
+/// Marks [nid] dead in [batch].
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Updated [EditBatch].
+index_edit_batch_mark_dead(batch: EditBatch, nid: int) -> EditBatch = edit_batch_mark_dead(batch, nid);
+
+/// Substitutes `old_vid -> new_vid` in [batch].
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [old_vid]: Replaced `ValueId`.
+/// - [new_vid]: Replacement `ValueId`.
+///
+/// ## Returns
+/// Updated [EditBatch].
+index_edit_batch_substitute(
+  batch: EditBatch,
+  old_vid: int,
+  new_vid: int,
+) -> EditBatch = edit_batch_substitute(batch, old_vid, new_vid);
+
+/// Resolves [vid] through [batch] substitutions.
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Root `ValueId`.
+index_edit_batch_resolve(batch: EditBatch, vid: int) -> int = edit_batch_resolve(batch, vid);
+
+/// Emits a general RVSDG node into [m] via [batch].
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [m]: Owning [ZirModule].
+/// - [region]: Owning `RegionId`.
+/// - [anchor]: Optional anchor `NodeId`.
+/// - [kind]: New [NodeKind].
+/// - [inputs]: Input `ValueId`s.
+/// - [out_facts]: Output [EdgeFact]s.
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [EmitNodeOut] record.
+index_edit_batch_emit_node(
+  batch: EditBatch,
+  m: ZirModule,
+  region: int,
+  anchor: #some(int) | #none,
+  kind: NodeKind,
+  inputs: [int],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> EmitNodeOut = edit_batch_emit_node(batch, m, region, anchor, kind, inputs, out_facts, span);
+
+/// Emits a pooled constant node via [batch].
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [m]: Owning [ZirModule].
+/// - [region]: Owning `RegionId`.
+/// - [anchor]: Optional anchor `NodeId`.
+/// - [val]: [ConstVal] literal.
+/// - [fact]: Output [EdgeFact].
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [EmitValOut] record.
+index_edit_batch_emit_const(
+  batch: EditBatch,
+  m: ZirModule,
+  region: int,
+  anchor: #some(int) | #none,
+  val: ConstVal,
+  fact: EdgeFact,
+  span: Span,
+) -> EmitValOut = edit_batch_emit_const(batch, m, region, anchor, val, fact, span);
+
+/// Emits a single-output primitive node via [batch].
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [m]: Owning [ZirModule].
+/// - [region]: Owning `RegionId`.
+/// - [anchor]: Optional anchor `NodeId`.
+/// - [op]: [PrimOp] opcode.
+/// - [inputs]: Input `ValueId`s.
+/// - [fact]: Output [EdgeFact].
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [EmitValOut] record.
+index_edit_batch_emit_prim(
+  batch: EditBatch,
+  m: ZirModule,
+  region: int,
+  anchor: #some(int) | #none,
+  op: PrimOp,
+  inputs: [int],
+  fact: EdgeFact,
+  span: Span,
+) -> EmitValOut = edit_batch_emit_prim(batch, m, region, anchor, op, inputs, fact, span);
+
+/// Allocates a new region via [batch].
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [m]: Owning [ZirModule].
+/// - [kind]: Structural [RegionKind].
+/// - [param_facts]: Per-parameter [EdgeFact]s.
+///
+/// ## Returns
+/// [CreateRegionOut] record.
+index_edit_batch_create_region(
+  batch: EditBatch,
+  m: ZirModule,
+  kind: RegionKind,
+  param_facts: [EdgeFact],
+) -> CreateRegionOut = edit_batch_create_region(batch, m, kind, param_facts);
+
+/// Constructs a pending [InsertBefore] record.
+///
+/// ## Params
+/// - [region]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId`.
+/// - [helper]: Inserted `NodeId`.
+///
+/// ## Returns
+/// [InsertBefore] splice descriptor.
+index_insert_before(region: int, anchor: int, helper: int) -> InsertBefore = InsertBefore(
+  region:,
+  anchor:,
+  helper:,
+);

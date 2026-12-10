@@ -1,0 +1,376 @@
+//! Group C1 law replay (Laws 12-13): `FixUnfolding` and `FixFusion`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_c1.rs
+//!
+//! Implements Law 12 (`replay_fix_unfolding`) and delegates Law 13 (`replay_fix_fusion`) to
+//! `verify.law_replay.group_c1_fusion` so every file stays strictly under 500 lines.
+
+import intern.interner.{SymId};
+
+import verify.law_replay.clone.{clone_region_tree, inline_region_into};
+
+import verify.law_replay.error.{LawReplayContext};
+
+import verify.law_replay.group_c1_fusion.{replay_fix_fusion_impl};
+
+import verify.law_replay.group_util.{fact_at, node_opt, region_opt};
+
+import verify.law_replay.guards.{is_pure_total_region};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_downgrade_unique,
+  replay_batch_mark_covered,
+  replay_batch_mark_dead,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of};
+
+import verify.law_replay.index_emit.{
+  EmitNodeOut,
+  collect_theta_nodes,
+  node_span,
+  replay_batch_create_region,
+  replay_batch_emit_node,
+  set_region_results,
+};
+
+import verify.law_replay.keypath.{
+  EmitSite,
+  else_arms_arr,
+  emit_site_append,
+  emit_site_before,
+  node_inputs_arr,
+  node_outputs_arr,
+  region_slice_arr,
+};
+
+import zir.arr.{concat_ints, slice_ints};
+
+import zir.facts.{EdgeFact};
+
+import zir.hash.util.{default_value_def};
+
+import zir.ir.{Node, Region, ZirModule};
+
+import zir.ir_ops.{ElseArm, IdSpan};
+
+/// Law 12 (`FixUnfolding`): `fix(F) == F(fix(F))` — one-step `Theta` peel.
+///
+/// Mirrors `group_c1::replay_fix_unfolding`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [ctx]: [LawReplayContext] carrying `max_unfold_nodes`.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_fix_unfolding(m: ZirModule, idx: ReplayIndex, ctx: LawReplayContext, b: ReplayBatch) -> BatchModOut {
+  cands = collect_theta_nodes(m, b);
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < cands.len;
+    cand = cands[i] else #outOfBounds -> (-1, -1, -1);
+    (rid, nid, body) = cand;
+    st' = if replay_batch_can_fire_one(st.batch, nid) then try_unfold_theta_one(
+      st,
+      idx,
+      ctx,
+      rid,
+      nid,
+      body,
+    ) else st;
+    st
+  }
+}
+
+/// Law 13 (`FixFusion`): Fuses adjacent independent lockstep `Theta` loops.
+///
+/// Mirrors `group_c1::replay_fix_fusion`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_fix_fusion(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut = replay_fix_fusion_impl(
+  m,
+  idx,
+  b,
+);
+
+/// Returns `true` iff [body_reg]'s continuation result is not the constant `false`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [body_reg]: `Theta` body [Region].
+///
+/// ## Returns
+/// `true` unless the first result of [body_reg] is `#bool(false)`.
+local body_not_const_false(m: ZirModule, idx: ReplayIndex, body_reg: Region) -> bool = if body_reg.results.len
+  == 0 { true } else {
+  c = body_reg.results[0] else #outOfBounds -> -1;
+  match replay_index_const_of(idx, m, c) { #some(#bool(v)) -> v, _ -> true }
+};
+
+/// Returns `true` iff at least one value in [inputs] is a statically known constant.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [inputs]: Candidate `ValueId` list.
+///
+/// ## Returns
+/// `true` when any input resolves to `#some(ConstVal)`.
+local any_const_input(m: ZirModule, idx: ReplayIndex, inputs: [int]) -> bool = loop i {
+  initial hit = false;
+  while i < inputs.len && !hit;
+  v = inputs[i] else #outOfBounds -> -1;
+  if !(replay_index_const_of(idx, m, v) is #none) {
+    hit' = true;
+  };
+  hit
+};
+
+/// Attempts a one-step peel of one matched `Theta` node.
+///
+/// Mirrors `group_c1::try_unfold_theta_one`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [ctx]: [LawReplayContext].
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Candidate `Theta` `NodeId`.
+/// - [body]: `Theta` body `RegionId`.
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local try_unfold_theta_one(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  ctx: LawReplayContext,
+  rid: int,
+  nid: int,
+  body: int,
+) -> BatchModOut {
+  m = st.module;
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  parent_ok = match region_opt(m, rid) { #some(r) -> !(r.kind is #gammaBranch), #none -> false };
+  body_ok = match region_opt(m, body) {
+    #some(br) -> br.nodes.len <= ctx.max_unfold_nodes
+      && is_pure_total_region(m, idx, body)
+      && body_not_const_false(m, idx, br),
+    #none -> false,
+  };
+  if !(parent_ok && body_ok && inputs.len > 0 && any_const_input(m, idx, inputs)) { st } else {
+    st1 = downgrade_outer_unique_refs(st, body);
+    inl = inline_region_into(st1.batch, st1.module, idx, body, rid, #some(nid), inputs);
+    if inl.results.len != outputs.len + 1 { BatchModOut(batch: inl.batch, module: inl.module) } else {
+      site = emit_site_before(rid, nid, node_span(inl.module, nid));
+      cont1 = inl.results[0] else #outOfBounds -> -1;
+      next1 = slice_ints(inl.results, 1, inl.results.len);
+      g = emit_unfold_gamma(
+        BatchModOut(batch: inl.batch, module: inl.module),
+        idx,
+        site,
+        body,
+        cont1,
+        next1,
+        outputs,
+      );
+      b1 = loop j {
+        initial bb = g.batch;
+        while j < outputs.len && j < g.outs.len;
+        old_o = outputs[j] else #outOfBounds -> -1;
+        new_o = g.outs[j] else #outOfBounds -> -1;
+        bb' = replay_batch_substitute(bb, old_o, new_o);
+        bb
+      };
+      b2 = replay_batch_mark_covered(replay_batch_mark_dead(b1, nid), nid);
+      BatchModOut(batch: b2, module: g.module)
+    }
+  }
+}
+
+/// Child regions traversed by [downgrade_outer_unique_refs], matching the exact Rust `NodeKind` arms.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [n]: Target [Node].
+///
+/// ## Returns
+/// Direct child `RegionId`s for `#lambda`, `#theta`, `#gamma`, and `#elseHandle`.
+local unfold_child_regions(m: ZirModule, n: Node) -> [int] = match n.kind {
+  #lambda(body, _, _) -> [body],
+  #theta(body) -> [body],
+  #gamma(branches) -> region_slice_arr(m, branches),
+  #elseHandle(body, arms, default_arm) -> {
+    arm_list = else_arms_arr(m, arms);
+    with_arms = loop i {
+      initial acc = [body];
+      while i < arm_list.len;
+      a = arm_list[i] else #outOfBounds -> ElseArm(atom: SymId(raw: 0), handler: -1);
+      acc' = acc.push(a.handler);
+      acc
+    };
+    match default_arm { #some(dr) -> with_arms.push(dr), #none -> with_arms }
+  },
+  _ -> [],
+};
+
+/// Collected inner regions and referenced values of a `Theta` body subtree.
+///
+/// ## Fields
+/// - [inner]: Set of `RegionId`s inside the body tree.
+/// - [referenced]: Ordered list of all referenced `ValueId`s.
+local struct OuterRefScan { inner: Map(int, bool), referenced: [int] }
+
+/// Walks [root] iteratively to collect inner regions and all values referenced inside them.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [root]: Root `Theta` body `RegionId`.
+///
+/// ## Returns
+/// [OuterRefScan] containing the inner region set and referenced values.
+local scan_subtree_refs(m: ZirModule, root: int) -> OuterRefScan = loop {
+  initial inner: Map(int, bool) = Map();
+  initial stack = [root];
+  initial referenced: [int] = [];
+  while stack.len > 0;
+  match stack.pop() {
+    #empty -> {
+      stack' = [];
+    },
+    (rest, rid) -> if inner.contains(rid) {
+      stack' = rest;
+    } else {
+      inner' = inner.set(rid, true);
+      match region_opt(m, rid) {
+        #none -> {
+          stack' = rest;
+        },
+        #some(reg) -> {
+          // Record region exit results and every node's inputs, pushing child regions onto the stack.
+          step = loop i {
+            initial s = rest;
+            initial refs = concat_ints(referenced, reg.results);
+            while i < reg.nodes.len;
+            nid = reg.nodes[i] else #outOfBounds -> -1;
+            refs' = concat_ints(refs, node_inputs_arr(m, nid));
+            s' = match node_opt(m, nid) {
+              #none -> s,
+              #some(nd) -> concat_ints(s, unfold_child_regions(m, nd)),
+            };
+            {
+              .s = s;
+              .refs = refs;
+            }
+          };
+          stack' = step.s;
+          referenced' = step.refs;
+        },
+      };
+    },
+  };
+  OuterRefScan(inner:, referenced:)
+};
+
+/// Downgrades any outer `#unique` values referenced by [root] because peeling duplicates their uses.
+///
+/// Mirrors `group_c1::downgrade_outer_unique_refs`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [root]: `Theta` body `RegionId`.
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local downgrade_outer_unique_refs(st: BatchModOut, root: int) -> BatchModOut {
+  scan = scan_subtree_refs(st.module, root);
+  loop i {
+    initial cur = st;
+    while i < scan.referenced.len;
+    v = scan.referenced[i] else #outOfBounds -> -1;
+    rv = replay_batch_resolve(cur.batch, v);
+    if rv >= 0 && rv < cur.module.values.len {
+      vd = cur.module.values[rv] else #outOfBounds -> default_value_def();
+      if !scan.inner.contains(vd.region) {
+        cur' = replay_batch_downgrade_unique(cur.batch, cur.module, rv);
+      };
+    };
+    cur
+  }
+}
+
+/// Collects [EdgeFact]s for each `ValueId` in [xs] from [m].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [xs]: Target `ValueId` list.
+///
+/// ## Returns
+/// Parallel [EdgeFact] array.
+local facts_for_values(m: ZirModule, xs: [int]) -> [EdgeFact] = loop i {
+  initial acc: [EdgeFact] = [];
+  while i < xs.len;
+  acc' = acc.push(fact_at(m, xs[i] else #outOfBounds -> -1));
+  acc
+};
+
+/// Emits the post-peel two-branch `Gamma` (done pass-through vs residual cloned `Theta`).
+///
+/// Mirrors `group_c1::emit_unfold_gamma`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [site]: Target [EmitSite] for the outer `Gamma`.
+/// - [body]: Original `Theta` body `RegionId`.
+/// - [cont1]: Peeled continuation boolean `ValueId`.
+/// - [next1]: Peeled state `ValueId`s forwarded into the `Gamma`.
+/// - [outputs]: Original `Theta` output `ValueId`s (for output facts).
+///
+/// ## Returns
+/// [EmitNodeOut] of the emitted `Gamma` node.
+local emit_unfold_gamma(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  site: EmitSite,
+  body: int,
+  cont1: int,
+  next1: [int],
+  outputs: [int],
+) -> EmitNodeOut {
+  next_facts = facts_for_values(st.module, next1);
+  out_facts = facts_for_values(st.module, outputs);
+  c_done = replay_batch_create_region(st.batch, st.module, #gammaBranch, next_facts);
+  m1 = set_region_results(c_done.module, c_done.rid, c_done.params);
+  c_cont = replay_batch_create_region(c_done.batch, m1, #gammaBranch, next_facts);
+  empty_map: Map(int, int) = Map();
+  cl = clone_region_tree(c_cont.batch, c_cont.module, idx, body, #thetaBody, empty_map);
+  th = replay_batch_emit_node(
+    cl.batch,
+    cl.module,
+    emit_site_append(c_cont.rid, site.span),
+    #theta(cl.rid),
+    c_cont.params,
+    out_facts,
+  );
+  m2 = set_region_results(th.module, c_cont.rid, th.outs);
+  br_start = m2.region_pool.len;
+  m3 = m2 with { region_pool = m2.region_pool.push(c_done.rid).push(c_cont.rid) };
+  gamma_in = concat_ints([cont1], next1);
+  replay_batch_emit_node(th.batch, m3, site, #gamma(IdSpan(start: br_start, len: 2)), gamma_in, out_facts)
+}

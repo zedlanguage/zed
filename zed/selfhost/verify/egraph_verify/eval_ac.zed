@@ -1,0 +1,241 @@
+//! Associative-commutative leaf flattening, multiset equivalence, identity stripping, idempotence
+//! deduplication, and binary float swap checks for `verify.egraph_verify.eval`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/eval.rs (AC leaf flattening and reductions) so every module
+//! stays strictly under 500 LOC.
+
+import verify.egraph_verify.error.{EGraphVerifyError, LimitErr};
+
+import verify.egraph_verify.term.{CertAcOp, CertNode, cert_ac_tag, max_cert_arity};
+
+import verify.egraph_verify.types.{
+  CertLawFlags,
+  flag_exact_boolean_bitwise_bit,
+  flag_exact_integer_bit,
+  law_flags_contains,
+};
+
+import verify.egraph_verify.uf.{TermAnalysis};
+
+import ds.id.{set_int};
+
+import verify.codec_int.{arr_eq_int};
+
+import zir.arr.{dedup_sorted_ints, get_bool, get_int, sort_ints};
+
+/// Result of [collect_ac_leaves].
+type AcLeavesRes = #ok([int]) | #err(EGraphVerifyError);
+
+/// Checks exact binary IEEE 754 commutativity (`a + b == b + a` or `a * b == b * a` with canonical NaNs),
+/// without reassociation or n-ary flattening.
+///
+/// ## Params
+/// - [terms]: term arena.
+/// - [src]: source term handle.
+/// - [dst]: destination term handle.
+///
+/// ## Returns
+/// `true` iff [src] and [dst] are exact binary `+`/`*` swaps.
+is_exact_binary_float_swap(terms: [CertNode], src: int, dst: int) -> bool {
+  def_nd: CertNode = #cnConstBool(false);
+  sn: CertNode = terms[src] else #outOfBounds -> def_nd;
+  dn: CertNode = terms[dst] else #outOfBounds -> def_nd;
+  match sn {
+    #cnAcMulti(sa) -> match dn {
+      #cnAcMulti(da) -> {
+        is_add_mul = match sa.op { #caAdd -> true, #caMul -> true, _ -> false };
+        if cert_ac_tag(sa.op) == cert_ac_tag(da.op) && is_add_mul && sa.args.len == 2 && da.args.len == 2 {
+          x0 = get_int(sa.args, 0, -1);
+          x1 = get_int(sa.args, 1, -1);
+          y0 = get_int(da.args, 0, -1);
+          y1 = get_int(da.args, 1, -1);
+          x0 == y0 && x1 == y1 || x0 == y1 && x1 == y0
+        } else { false }
+      },
+      _ -> false,
+    },
+    _ -> false,
+  }
+}
+
+/// Flattens nested `AcMulti(op, ...)` nodes iteratively into leaf handles with anti-OOM caps.
+///
+/// ## Params
+/// - [terms]: term arena.
+/// - [root]: starting term handle.
+/// - [op]: associative-commutative operator to flatten.
+///
+/// ## Returns
+/// `#ok(leaves)` or `#err(#egLimitExceeded(...))`.
+collect_ac_leaves(terms: [CertNode], root: int, op: CertAcOp) -> AcLeavesRes {
+  def_nd: CertNode = #cnConstBool(false);
+  op_t = cert_ac_tag(op);
+  max_a = max_cert_arity();
+  max_v = max_a * 2;
+  st = loop {
+    initial .out: [int] = [];
+    initial stack: [int] = [root];
+    initial visits = 0;
+    initial .err: #ok | #err(EGraphVerifyError) = #ok;
+    while stack.len > 0 && match err { #ok -> true, _ -> false };
+    nv = visits + 1;
+    if nv > max_v {
+      err' = #err(#egLimitExceeded(LimitErr(field: "ac_leaves", count: nv, limit: max_a)));
+    } else {
+      visits' = nv;
+      empty_s: [int] = [];
+      (spop, cur) = stack.pop() else #empty -> (empty_s, 0);
+      nd: CertNode = terms[cur] else #outOfBounds -> def_nd;
+      match nd {
+        #cnAcMulti(ac) -> if cert_ac_tag(ac.op) == op_t {
+          proj = out.len + spop.len + ac.args.len;
+          if proj > max_a {
+            err' = #err(#egLimitExceeded(LimitErr(field: "ac_leaves", count: proj, limit: max_a)));
+          } else {
+            // Push children in reverse order to preserve left-to-right flattening.
+            snext = loop k {
+              initial .s = spop;
+              while k < ac.args.len;
+              s' = s.push(get_int(ac.args, ac.args.len - 1 - k, 0));
+            }.s;
+            stack' = snext;
+          };
+        } else {
+          out' = out.push(cur);
+          stack' = spop;
+        },
+        _ -> {
+          out' = out.push(cur);
+          stack' = spop;
+        },
+      };
+    };
+  };
+  match st.err { #err(e) -> #err(e), #ok -> #ok(st.out) }
+}
+
+/// Checks whether [a] and [b] contain the exact same multiset of term handles.
+///
+/// ## Params
+/// - [a]: first leaf list.
+/// - [b]: second leaf list.
+///
+/// ## Returns
+/// `true` iff sorted [a] equals sorted [b].
+same_multiset(a: [int], b: [int]) -> bool {
+  if a.len != b.len then false else arr_eq_int(sort_ints(a), sort_ints(b))
+}
+
+/// Checks whether [tid] is the algebraic identity constant for AC operator [op].
+///
+/// ## Params
+/// - [terms]: term arena.
+/// - [op]: AC operator.
+/// - [tid]: candidate leaf term handle.
+///
+/// ## Returns
+/// `true` for `(Add, 0)`, `(Mul, 1)`, `(And, true)`, or `(Or, false)`.
+is_ac_identity_term(terms: [CertNode], op: CertAcOp, tid: int) -> bool {
+  def_nd: CertNode = #cnConstBool(false);
+  nd: CertNode = terms[tid] else #outOfBounds -> def_nd;
+  match op {
+    #caAdd -> match nd { #cnConstInt(v) -> v == 0, _ -> false },
+    #caMul -> match nd { #cnConstInt(v) -> v == 1, _ -> false },
+    #caAnd -> match nd { #cnConstBool(b) -> b, _ -> false },
+    #caOr -> match nd { #cnConstBool(b) -> !b, _ -> false },
+    _ -> false,
+  }
+}
+
+/// Checks whether [dst_leaves] is obtained from [src_leaves] by stripping one or more wipe-free identity
+/// terms for [op] under active [flags].
+///
+/// ## Params
+/// - [terms]: term arena.
+/// - [ta]: term analysis.
+/// - [flags]: active law flags.
+/// - [op]: AC operator.
+/// - [src_leaves]: source flattened leaves.
+/// - [dst_leaves]: destination flattened leaves.
+///
+/// ## Returns
+/// `true` iff valid identity stripping.
+ac_identity_reduction_ok(
+  terms: [CertNode],
+  ta: TermAnalysis,
+  flags: CertLawFlags,
+  op: CertAcOp,
+  src_leaves: [int],
+  dst_leaves: [int],
+) -> bool {
+  flag_ok = match op {
+    #caAdd -> law_flags_contains(flags, flag_exact_integer_bit()),
+    #caMul -> law_flags_contains(flags, flag_exact_integer_bit()),
+    #caAnd -> law_flags_contains(flags, flag_exact_boolean_bitwise_bit()),
+    #caOr -> law_flags_contains(flags, flag_exact_boolean_bitwise_bit()),
+    _ -> false,
+  };
+  if !flag_ok || dst_leaves.len >= src_leaves.len { false } else {
+    // Two-pointer scan over sorted leaves: every unmatched source leaf must be a wipe-free identity.
+    ss = sort_ints(src_leaves);
+    ds = sort_ints(dst_leaves);
+    st = loop {
+      initial i = 0;
+      initial .j = 0;
+      initial .ok = true;
+      initial .removed = false;
+      while i < ss.len && ok;
+      sv = get_int(ss, i, 0);
+      if j < ds.len && get_int(ds, j, -1) == sv {
+        i' = i + 1;
+        j' = j + 1;
+      } else if get_bool(ta.has_wipe, sv, false) || !is_ac_identity_term(terms, op, sv) {
+        ok' = false;
+      } else {
+        removed' = true;
+        i' = i + 1;
+      };
+    };
+    st.ok && st.removed && st.j == ds.len
+  }
+}
+
+/// Checks whether [dst_leaves] is obtained from [src_leaves] by idempotent deduplication.
+///
+/// ## Params
+/// - [flags]: active law flags.
+/// - [op]: AC operator.
+/// - [src_leaves]: source flattened leaves.
+/// - [dst_leaves]: destination flattened leaves.
+///
+/// ## Returns
+/// `true` iff [op] is idempotent under [flags] and both leaf sets have identical unique sets.
+ac_idempotent_reduction_ok(flags: CertLawFlags, op: CertAcOp, src_leaves: [int], dst_leaves: [int]) -> bool {
+  ok_op = match op {
+    #caAnd -> law_flags_contains(flags, flag_exact_boolean_bitwise_bit()),
+    #caOr -> law_flags_contains(flags, flag_exact_boolean_bitwise_bit()),
+    #caBitAnd -> law_flags_contains(flags, flag_exact_boolean_bitwise_bit()),
+    #caBitOr -> law_flags_contains(flags, flag_exact_boolean_bitwise_bit()),
+    #caMin -> true,
+    #caMax -> true,
+    #caSetUnion -> true,
+    #caSetInter -> true,
+    _ -> false,
+  };
+  if !ok_op || dst_leaves.len >= src_leaves.len { false } else {
+    s_set = dedup_sorted_ints(sort_ints(src_leaves));
+    d_set = dedup_sorted_ints(sort_ints(dst_leaves));
+    arr_eq_int(s_set, d_set)
+  }
+}
+
+/// Helper re-exporting linear int array set for downstream egraph modules.
+///
+/// ## Params
+/// - [xs]: array.
+/// - [idx]: slot index.
+/// - [val]: value.
+///
+/// ## Returns
+/// Updated array.
+ac_set_int(xs: [int], idx: int, val: int) -> [int] = set_int(xs, idx, val);

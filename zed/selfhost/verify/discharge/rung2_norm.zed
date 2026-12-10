@@ -1,0 +1,399 @@
+//! Rung 2 structural normalization helpers: factor-preserved equality, deterministic expansion-work
+//! prediction, and the Rung 2 certificate digest.
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung2_norm.rs (`is_factor_preserved_eq`, `collect_power_factors`,
+//! `predict_expansion_work`, `rung2_norm_cert`) 1-to-1. The GF(2) ANF and lattice deciders live in
+//! `verify.discharge.rung2_norm_decide`; equality and residue substitution live in
+//! `verify.discharge.rung2_subst`.
+
+import hash.digest.{Digest, digest_cmp, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{SymId};
+
+import verify.discharge.types.{OptSym};
+
+import verify.proof_kernel.expr.{ProofExpr, expr_bool};
+
+import verify.proof_kernel.hash.{expr_digest};
+
+/// Largest representable work or multiplicity value, $2^{63} - 1$.
+///
+/// ## Returns
+/// The signed 64-bit maximum used as the saturation point.
+local sat_max() -> int = 9223372036854775807;
+
+/// Saturating addition of two non-negative work counts.
+///
+/// ## Params
+/// - [a]: first non-negative count.
+/// - [b]: second non-negative count.
+///
+/// ## Returns
+/// `a + b`, or [sat_max] when the sum would overflow.
+local sat_add(a: int, b: int) -> int = if a > sat_max() - b then sat_max() else a + b;
+
+/// Saturating multiplication of two non-negative work counts.
+///
+/// ## Params
+/// - [a]: first non-negative count.
+/// - [b]: second non-negative count.
+///
+/// ## Returns
+/// `a * b`, or [sat_max] when the product would overflow.
+local sat_mul(a: int, b: int) -> int {
+  if a == 0 || b == 0 { 0 } else if a > sat_max() div b { sat_max() } else { a * b }
+}
+
+/// One `(digest, multiplicity)` entry of a canonical factor multiset.
+///
+/// ## Fields
+/// - [digest]: structural digest of the factor expression.
+/// - [mult]: accumulated multiplicity of that factor.
+local struct FactorEntry { digest: Digest, mult: int }
+
+/// Optional factor multiset returned by [collect_power_factors].
+///
+/// ## Variants
+/// - [#pfNone]: a multiplicity overflowed, so no canonical form exists.
+/// - [#pfSome([FactorEntry])]: factor entries sorted by digest, one per distinct digest.
+local type OptFactors = #pfNone | #pfSome([FactorEntry]);
+
+/// One pending `(node, multiplicity)` frame of [collect_power_factors].
+///
+/// ## Fields
+/// - [node]: subexpression still to visit.
+/// - [mult]: multiplicity inherited from enclosing `pow` calls.
+local struct PfFrame { node: ProofExpr, mult: int }
+
+/// Loop state of [collect_power_factors].
+///
+/// ## Fields
+/// - [stk]: pending frames (top at the end).
+/// - [facs]: factor entries accumulated so far, sorted by digest.
+/// - [ok]: `false` once a multiplicity overflowed.
+local struct PfState { stk: [PfFrame], facs: [FactorEntry], ok: bool }
+
+/// Adds [mult] to the entry for [d] in the sorted factor list [facs].
+///
+/// Keeps [facs] sorted by [digest_cmp], so two multisets are equal exactly when their entry lists are equal
+/// element by element.
+///
+/// ## Params
+/// - [facs]: digest-sorted factor entries.
+/// - [d]: digest of the factor being added.
+/// - [mult]: multiplicity to add.
+///
+/// ## Returns
+/// `#pfSome(updated)`, or `#pfNone` when the summed multiplicity overflows.
+local add_factor(facs: [FactorEntry], d: Digest, mult: int) -> OptFactors {
+  def_e = FactorEntry(digest: d, mult: 0);
+  // Find the first entry whose digest is not smaller than `d`.
+  pos = loop {
+    initial .k = 0;
+    while k < facs.len && digest_cmp((facs[k] else #outOfBounds -> def_e).digest, d) < 0;
+    k' = k + 1;
+  }.k;
+  cur = facs[pos] else #outOfBounds -> def_e;
+  if pos < facs.len && digest_cmp(cur.digest, d) == 0 {
+    // Existing factor: checked addition of the multiplicities.
+    if cur.mult > sat_max() - mult { #pfNone } else {
+      #pfSome(facs.set(pos, FactorEntry(digest: d, mult: cur.mult + mult)) else #outOfBounds -> [])
+    }
+  } else {
+    // New factor: splice it in at its sorted position.
+    #pfSome(facs.slice(0, pos).push(FactorEntry(digest: d, mult:)) ++ facs.slice(pos, facs.len))
+  }
+}
+
+/// Records [node] as an opaque factor of multiplicity [mult] in [st].
+///
+/// ## Params
+/// - [st]: current loop state.
+/// - [rest]: frame stack with the current frame already removed.
+/// - [node]: factor expression.
+/// - [mult]: its multiplicity.
+///
+/// ## Returns
+/// Updated [PfState]; `ok` is `false` on multiplicity overflow.
+local record_factor(st: PfState, rest: [PfFrame], node: ProofExpr, mult: int) -> PfState = match add_factor(
+  st.facs,
+  expr_digest(node),
+  mult,
+) {
+  #pfSome(facs) -> PfState(stk: rest, facs:, ok: true),
+  #pfNone -> PfState(stk: rest, facs: st.facs, ok: false),
+};
+
+/// Handles a two-argument call frame during [collect_power_factors].
+///
+/// A call to the bound `pow` symbol with a constant exponent $e \ge 1$ multiplies the inherited multiplicity
+/// by $e$ and descends into the base; any other call is an opaque factor.
+///
+/// ## Params
+/// - [st]: current loop state.
+/// - [rest]: frame stack without the current frame.
+/// - [node]: the call expression.
+/// - [func]: called symbol.
+/// - [args]: call arguments.
+/// - [mult]: inherited multiplicity.
+/// - [pow_sym]: optional bound `pow` symbol.
+///
+/// ## Returns
+/// Updated [PfState].
+local step_pf_call(
+  st: PfState,
+  rest: [PfFrame],
+  node: ProofExpr,
+  func: SymId,
+  args: [ProofExpr],
+  mult: int,
+  pow_sym: OptSym,
+) -> PfState {
+  is_pow = match pow_sym { #symSome(p) -> p.raw == func.raw && args.len == 2, #symNone -> false };
+  // Exponent `e`, or 0 when the call is not `pow(base, <int literal>)`.
+  e = if is_pow {
+    match args[1] else #outOfBounds -> expr_bool(false) {
+      #val(v) -> match v { #int(n) -> n, _ -> 0 },
+      _ -> 0,
+    }
+  } else { 0 };
+  if e >= 1 {
+    if mult > sat_max() div e {
+      // `checked_mul` overflow: no canonical factorization.
+      PfState(stk: rest, facs: st.facs, ok: false)
+    } else {
+      base = args[0] else #outOfBounds -> node;
+      PfState(stk: rest.push(PfFrame(node: base, mult: mult * e)), facs: st.facs, ok: true)
+    }
+  } else { record_factor(st, rest, node, mult) }
+}
+
+/// Collects the canonical multiplicative/power factor multiset of [root].
+///
+/// `a * b` contributes the factors of both sides; `pow(x, e)` with literal $e \ge 1$ contributes the factors
+/// of `x` with multiplicity scaled by $e$; anything else is an opaque factor keyed by its structural digest.
+/// Mirrors `collect_power_factors`.
+///
+/// ## Params
+/// - [root]: expression to factor.
+/// - [pow_sym]: optional bound `pow` symbol.
+///
+/// ## Returns
+/// `#pfSome(entries)` sorted by digest, or `#pfNone` on multiplicity overflow.
+local collect_power_factors(root: ProofExpr, pow_sym: OptSym) -> OptFactors {
+  def_f = PfFrame(node: root, mult: 1);
+  fin = loop {
+    initial .st = PfState(stk: [PfFrame(node: root, mult: 1)], facs: [], ok: true);
+    while st.ok && st.stk.len > 0;
+    top = st.stk[st.stk.len - 1] else #outOfBounds -> def_f;
+    rest = st.stk.slice(0, st.stk.len - 1);
+    st' = match top.node {
+      // Products split into both operands at the same multiplicity.
+      #binary(b) -> match b.op {
+        #mul -> PfState(
+          stk: rest.push(PfFrame(node: b.lhs, mult: top.mult)).push(PfFrame(node: b.rhs, mult: top.mult)),
+          facs: st.facs,
+          ok: true,
+        ),
+        _ -> record_factor(st, rest, top.node, top.mult),
+      },
+      #call(c) -> step_pf_call(st, rest, top.node, c.func, c.args, top.mult, pow_sym),
+      _ -> record_factor(st, rest, top.node, top.mult),
+    };
+  }.st;
+  if fin.ok then #pfSome(fin.facs) else #pfNone
+}
+
+/// Compares two digest-sorted factor lists for equality.
+///
+/// ## Params
+/// - [a]: first factor list.
+/// - [b]: second factor list.
+///
+/// ## Returns
+/// `true` when both lists hold the same digests with the same multiplicities.
+local factors_eq(a: [FactorEntry], b: [FactorEntry]) -> bool {
+  def_e = FactorEntry(digest: digest_zero(), mult: -1);
+  a.len == b.len
+    && loop i {
+      initial .same = true;
+      while same && i < a.len;
+      x = a[i] else #outOfBounds -> def_e;
+      y = b[i] else #outOfBounds -> def_e;
+      same' = x.mult == y.mult && digest_cmp(x.digest, y.digest) == 0;
+    }.same
+}
+
+/// Structurally compares canonical multiplicative and power factorizations without expanding.
+///
+/// Mirrors `rung2_norm.rs::is_factor_preserved_eq` 1-to-1.
+///
+/// ## Params
+/// - [lhs]: left side of the equality goal.
+/// - [rhs]: right side of the equality goal.
+/// - [pow_sym]: optional bound `pow` symbol from `OperatorSyms`.
+///
+/// ## Returns
+/// `true` when both sides have the same factor multiset; `false` otherwise or on overflow.
+is_factor_preserved_eq(lhs: ProofExpr, rhs: ProofExpr, pow_sym: OptSym) -> bool = match collect_power_factors(
+  lhs,
+  pow_sym,
+) {
+  #pfSome(lf) -> match collect_power_factors(rhs, pow_sym) {
+    #pfSome(rf) -> factors_eq(lf, rf),
+    #pfNone -> false,
+  },
+  #pfNone -> false,
+};
+
+/// Explicit stack frame of [predict_expansion_work].
+///
+/// ## Variants
+/// - [#pwVisit(ProofExpr)]: visit a subexpression.
+/// - [#pwAdd]: combine the top two term counts additively.
+/// - [#pwMul]: combine the top two term counts multiplicatively.
+/// - [#pwPowConst(int)]: raise the top term count to a constant exponent.
+local type PwStep = #pwVisit(ProofExpr) | #pwAdd | #pwMul | #pwPowConst(int);
+
+/// Loop state of [predict_expansion_work].
+///
+/// ## Fields
+/// - [stk]: pending steps (top at the end).
+/// - [terms]: term-count operand stack.
+local struct PwState { stk: [PwStep], terms: [int] }
+
+/// Pops one term count, defaulting to `1` on an empty stack (Rust `unwrap_or(1)`).
+///
+/// ## Params
+/// - [terms]: term-count stack.
+///
+/// ## Returns
+/// The top count, or `1` when [terms] is empty.
+local top_term(terms: [int]) -> int = terms[terms.len - 1] else #outOfBounds -> 1;
+
+/// Removes the top entry of [terms], leaving an empty stack unchanged.
+///
+/// ## Params
+/// - [terms]: term-count stack.
+///
+/// ## Returns
+/// [terms] without its last entry.
+local drop_term(terms: [int]) -> [int] = if terms.len == 0 then terms else terms.slice(0, terms.len - 1);
+
+/// Saturating power `base^exp` for $base \ge 2$ and $0 \le exp \le 64$.
+///
+/// ## Params
+/// - [base]: non-negative base.
+/// - [exp]: exponent, already clamped to at most 64.
+///
+/// ## Returns
+/// `base^exp`, saturated at [sat_max].
+local sat_pow(base: int, exp: int) -> int = loop i {
+  initial .acc = 1;
+  while i < exp;
+  acc' = sat_mul(acc, base);
+}.acc;
+
+/// Expands one `#pwVisit` frame of [predict_expansion_work].
+///
+/// ## Params
+/// - [node]: visited expression.
+/// - [rest]: step stack without the current frame.
+/// - [terms]: term-count stack.
+/// - [pow_sym]: optional bound `pow` symbol.
+///
+/// ## Returns
+/// Updated [PwState].
+local step_pw_visit(node: ProofExpr, rest: [PwStep], terms: [int], pow_sym: OptSym) -> PwState = match node {
+  #unary(u) -> PwState(stk: rest.push(#pwVisit(u.arg)), terms:),
+  // Binary nodes push the combiner first so it runs after both operands.
+  #binary(b) -> {
+    comb: PwStep = match b.op { #mul -> #pwMul, _ -> #pwAdd };
+    PwState(stk: rest.push(comb).push(#pwVisit(b.rhs)).push(#pwVisit(b.lhs)), terms:)
+  },
+  #call(c) -> {
+    is_pow = match pow_sym { #symSome(p) -> p.raw == c.func.raw && c.args.len == 2, #symNone -> false };
+    // Exponent, or -1 when the second argument is not a non-negative integer literal.
+    e = if is_pow {
+      match c.args[1] else #outOfBounds -> expr_bool(false) {
+        #val(v) -> match v { #int(n) -> n, _ -> -1 },
+        _ -> -1,
+      }
+    } else { -1 };
+    if e >= 0 {
+      base = c.args[0] else #outOfBounds -> node;
+      PwState(stk: rest.push(#pwPowConst(e)).push(#pwVisit(base)), terms:)
+    } else { PwState(stk: rest, terms: terms.push(1)) }
+  },
+  // Values, variables, and every other node count as one term.
+  _ -> PwState(stk: rest, terms: terms.push(1)),
+};
+
+/// Predicts the polynomial expansion term count of [root] before any expansion.
+///
+/// Sums term counts across additive nodes, multiplies them across `*`, and raises them to constant `pow`
+/// exponents (clamped at 64). Mirrors `predict_expansion_work`.
+///
+/// ## Params
+/// - [root]: effective Rung 2 goal.
+/// - [pow_sym]: optional bound `pow` symbol.
+///
+/// ## Returns
+/// Predicted work units, saturated at $2^{63} - 1$.
+predict_expansion_work(root: ProofExpr, pow_sym: OptSym) -> int {
+  def_s: PwStep = #pwAdd;
+  fin = loop {
+    initial .st = PwState(stk: [#pwVisit(root)], terms: []);
+    while st.stk.len > 0;
+    step: PwStep = st.stk[st.stk.len - 1] else #outOfBounds -> def_s;
+    rest = st.stk.slice(0, st.stk.len - 1);
+    st' = match step {
+      #pwVisit(node) -> step_pw_visit(node, rest, st.terms, pow_sym),
+      #pwAdd -> {
+        b = top_term(st.terms);
+        t1 = drop_term(st.terms);
+        a = top_term(t1);
+        PwState(stk: rest, terms: drop_term(t1).push(sat_add(a, b)))
+      },
+      #pwMul -> {
+        b = top_term(st.terms);
+        t1 = drop_term(st.terms);
+        a = top_term(t1);
+        PwState(stk: rest, terms: drop_term(t1).push(sat_mul(a, b)))
+      },
+      #pwPowConst(e) -> {
+        base = top_term(st.terms);
+        // Bases 0 and 1 stay at one term; larger bases grow as `base^min(e, 64)`.
+        est = if base <= 1 then 1 else sat_pow(base, if e < 64 then e else 64);
+        PwState(stk: rest, terms: drop_term(st.terms).push(est))
+      },
+    };
+  }.st;
+  top_term(fin.terms)
+}
+
+/// Computes the Rung 2 certificate digest for a proved obligation.
+///
+/// Hashes the version label, the decider [tag], the premise count, every premise digest, and the goal digest
+/// under the `#cert` domain. Mirrors `rung2_norm_cert`.
+///
+/// ## Params
+/// - [tag]: decider tag such as `"tautology"` or `"sparse_poly_eq"`.
+/// - [premises]: premises the proof used.
+/// - [goal]: proved goal.
+///
+/// ## Returns
+/// Deterministic certificate [Digest].
+rung2_norm_cert(tag: Utf8String, premises: [ProofExpr], goal: ProofExpr) -> Digest {
+  h0 = hasher_new(#cert).write_str("zed.verify.discharge.rung2.v1").write_str(tag).write_u64(premises.len);
+  // Fold every premise digest in order.
+  h1 = loop i {
+    initial .h = h0;
+    while i < premises.len;
+    p = premises[i] else #outOfBounds -> goal;
+    h' = h.write_digest(expr_digest(p));
+  }.h;
+  h1.write_digest(expr_digest(goal)).finish
+}

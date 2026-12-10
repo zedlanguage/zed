@@ -1,0 +1,287 @@
+//! Per-kind semantic IR binding checks (`BoundsCheck`, `DivByZeroCheck`, `OverflowCheck`) and domain-fact
+//! error definitions backing `verify.domain_fact`.
+//!
+//! Mirrors: crates/zed-verify/src/domain_fact.rs (`verify_bounds`, `verify_slice_bounds`,
+//! `verify_div_by_zero`, `verify_overflow`) 1-to-1.
+
+import verify.cert.{DomainFactKind};
+
+import verify.domain_fact_bounds.{
+  ClosedIntBounds,
+  OptClosedIntBounds,
+  OptLinearProblem,
+  derived_arith_bounds,
+  dfp_proved_nonzero_int_value,
+  dfp_sound_int_bounds,
+  i64_max,
+  i64_min,
+  sound_coll_len,
+};
+
+import verify.domain_fact_problems.{
+  bounds_check_problem,
+  law_in_half_open_range_problem,
+  law_nonzero_int_problem,
+  overflow_check_problem,
+  slice_bounds_problem,
+};
+
+import verify.farkas.{FarkasError};
+
+import verify.linear.{LinearProblem, linear_problem_eq};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Rejection reasons raised by semantic IR binding verification of `#justDomainFact` steps.
+///
+/// Mirrors the domain-fact error variants of `crates/zed-verify/src/cert_replay.rs::CombinedReplayError`.
+///
+/// ## Variants
+/// - [#invalidDomainFactMatched(int, Utf8String)]: `(step, reason)` invalid matched node set.
+/// - [#invalidDomainFactWitness(int, FarkasError)]: `(step, source)` linear witness replay failed.
+/// - [#domainFactStateChange(int)]: `step` claimed `step.before != step.after`.
+/// - [#domainFactBindingMismatch(int, DomainFactKind, Utf8String)]: `(step, kind, reason)` IR-to-witness
+///   binding mismatch.
+type DfError = #invalidDomainFactMatched(int, Utf8String)
+  | #invalidDomainFactWitness(int, FarkasError)
+  | #domainFactStateChange(int)
+  | #domainFactBindingMismatch(int, DomainFactKind, Utf8String);
+
+/// Result type of semantic domain-fact binding verification.
+///
+/// ## Variants
+/// - [#ok]: domain-fact binding verified.
+/// - [#err(DfError)]: typed rejection reason.
+type DfRes = #ok | #err(DfError);
+
+/// Constructs a `#domainFactBindingMismatch` error result.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact.rs::mismatch`.
+///
+/// ## Params
+/// - [step]: zero-based rewrite step index.
+/// - [kind]: declared [DomainFactKind].
+/// - [reason]: human-readable mismatch cause.
+///
+/// ## Returns
+/// `#err(#domainFactBindingMismatch(step, kind, reason))`.
+df_mismatch(step: int, kind: DomainFactKind, reason: Utf8String) -> DfRes = #err(
+  #domainFactBindingMismatch(step, kind, reason),
+);
+
+/// Returns `true` when [opt] holds a [LinearProblem] structurally equal to [problem].
+///
+/// ## Params
+/// - [opt]: optional expected problem.
+/// - [problem]: witness linear problem to compare.
+///
+/// ## Returns
+/// `true` iff [opt] is `#some(p)` with `linear_problem_eq(p, problem)`.
+opt_problem_matches(opt: OptLinearProblem, problem: LinearProblem) -> bool = match opt {
+  #none -> false,
+  #some(p) -> linear_problem_eq(p, problem),
+};
+
+/// Extracts closed finite integer bounds `[lo, hi]` for [vid] when both endpoints are statically known.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [vid]: SSA value identifier.
+///
+/// ## Returns
+/// `#some(ClosedIntBounds)` when both endpoints exist, else `#none`.
+local finite_bounds_of(m: ZirModule, vid: ValueId) -> OptClosedIntBounds = match dfp_sound_int_bounds(
+  m,
+  vid,
+) {
+  #none -> #none,
+  #some(b) -> match b.lo {
+    #none -> #none,
+    #some(lo) -> match b.hi { #none -> #none, #some(hi) -> #some(ClosedIntBounds(lo:, hi:)) },
+  },
+};
+
+/// Verifies a `#boundsCheck` witness on an `#arraySlice` node.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact.rs::verify_slice_bounds`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [inputs]: slice node input `ValueId`s `[coll, start, end]`.
+/// - [len]: statically proved collection length.
+/// - [problem]: witness [LinearProblem].
+/// - [step_idx]: zero-based rewrite step index.
+///
+/// ## Returns
+/// `#ok` or `#err(DfError)`.
+local verify_slice_bounds(
+  m: ZirModule,
+  inputs: [ValueId],
+  len: int,
+  problem: LinearProblem,
+  step_idx: int,
+) -> DfRes {
+  kind: DomainFactKind = #boundsCheck;
+  if inputs.len < 3 { df_mismatch(step_idx, kind, "missing slice bounds operands") } else {
+    s_opt = finite_bounds_of(m, get_int(inputs, 1, -1));
+    e_opt = finite_bounds_of(m, get_int(inputs, 2, -1));
+    match s_opt {
+      #none -> df_mismatch(step_idx, kind, "slice bounds lack sound finite intervals"),
+      #some(s) -> match e_opt {
+        #none -> df_mismatch(step_idx, kind, "slice bounds lack sound finite intervals"),
+        #some(e) -> {
+          // Require `0 <= s.lo <= s.hi <= e.lo <= e.hi <= len` and exact problem equality.
+          valid = s.lo >= 0 && s.hi <= e.lo && e.hi <= len;
+          expected: OptLinearProblem = if valid {
+            #some(slice_bounds_problem(s.lo, s.hi, e.lo, e.hi, len))
+          } else { #none };
+          if opt_problem_matches(expected, problem) { #ok } else {
+            df_mismatch(step_idx, kind, "linear problem does not match derived slice bounds obligation")
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Verifies a `#boundsCheck` witness on `#arrayGet`, `#arraySet`, `#rangeGet`, or `#arraySlice`.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact.rs::verify_bounds`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [op]: matched primitive operation.
+/// - [inputs]: matched node input `ValueId`s.
+/// - [problem]: witness [LinearProblem].
+/// - [step_idx]: zero-based rewrite step index.
+///
+/// ## Returns
+/// `#ok` or `#err(DfError)`.
+verify_bounds_fact(
+  m: ZirModule,
+  op: PrimOp,
+  inputs: [ValueId],
+  problem: LinearProblem,
+  step_idx: int,
+) -> DfRes {
+  kind: DomainFactKind = #boundsCheck;
+  is_bounds_op = match op {
+    #arrayGet -> true,
+    #arraySet -> true,
+    #rangeGet -> true,
+    #arraySlice -> true,
+    _ -> false,
+  };
+  is_slice = match op { #arraySlice -> true, _ -> false };
+  if !is_bounds_op { df_mismatch(step_idx, kind, "opcode is not a bounds-checked op") } else if inputs.len
+    < 1 { df_mismatch(step_idx, kind, "missing collection operand") } else {
+    match sound_coll_len(m, get_int(inputs, 0, -1)) {
+      #none -> df_mismatch(step_idx, kind, "collection length is not statically proved"),
+      #some(len) -> if is_slice { verify_slice_bounds(m, inputs, len, problem, step_idx) } else if inputs.len
+        < 2 { df_mismatch(step_idx, kind, "missing index operand") } else {
+        match finite_bounds_of(m, get_int(inputs, 1, -1)) {
+          #none -> df_mismatch(step_idx, kind, "index operand lacks a sound finite integer interval"),
+          #some(b) -> if b.lo < 0 || b.hi >= len {
+            df_mismatch(step_idx, kind, "index interval is not contained in [0, len)")
+          } else {
+            exact = bounds_check_problem(b.lo, b.hi, len);
+            const_compat: OptLinearProblem = if b.lo == b.hi {
+              law_in_half_open_range_problem(b.hi, 0, len)
+            } else { #none };
+            if linear_problem_eq(problem, exact) || opt_problem_matches(const_compat, problem) { #ok } else {
+              df_mismatch(step_idx, kind, "linear problem does not match derived bounds obligation")
+            }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Verifies a `#divByZeroCheck` witness on `#div` or `#mod`.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact.rs::verify_div_by_zero`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [op]: matched primitive operation.
+/// - [inputs]: matched node input `ValueId`s.
+/// - [problem]: witness [LinearProblem].
+/// - [step_idx]: zero-based rewrite step index.
+///
+/// ## Returns
+/// `#ok` or `#err(DfError)`.
+verify_div_by_zero_fact(
+  m: ZirModule,
+  op: PrimOp,
+  inputs: [ValueId],
+  problem: LinearProblem,
+  step_idx: int,
+) -> DfRes {
+  kind: DomainFactKind = #divByZeroCheck;
+  is_div_mod = match op { #div -> true, #mod -> true, _ -> false };
+  if !is_div_mod { df_mismatch(step_idx, kind, "opcode is not Div or Mod") } else if inputs.len < 2 {
+    df_mismatch(step_idx, kind, "missing divisor operand")
+  } else {
+    expected: OptLinearProblem = match dfp_proved_nonzero_int_value(m, get_int(inputs, 1, -1)) {
+      #none -> #none,
+      #some(nz) -> law_nonzero_int_problem(nz),
+    };
+    if opt_problem_matches(expected, problem) { #ok } else {
+      df_mismatch(step_idx, kind, "linear problem does not match derived nonzero-divisor obligation")
+    }
+  }
+}
+
+/// Verifies an `#overflowCheck` witness on an integer arithmetic primitive operation.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact.rs::verify_overflow`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [op]: matched primitive operation (`#add`, `#sub`, `#mul`, `#neg`, `#abs`, `#div`, `#mod`).
+/// - [inputs]: matched node input `ValueId`s.
+/// - [problem]: witness [LinearProblem].
+/// - [step_idx]: zero-based rewrite step index.
+///
+/// ## Returns
+/// `#ok` or `#err(DfError)`.
+verify_overflow_fact(
+  m: ZirModule,
+  op: PrimOp,
+  inputs: [ValueId],
+  problem: LinearProblem,
+  step_idx: int,
+) -> DfRes {
+  kind: DomainFactKind = #overflowCheck;
+  is_arith = match op {
+    #add -> true,
+    #sub -> true,
+    #mul -> true,
+    #neg -> true,
+    #abs -> true,
+    #div -> true,
+    #mod -> true,
+    _ -> false,
+  };
+  if !is_arith { df_mismatch(step_idx, kind, "opcode is not an integer arithmetic op") } else {
+    match derived_arith_bounds(m, op, inputs) {
+      #none -> df_mismatch(step_idx, kind, "operands lack sound finite integer intervals"),
+      #some(out) -> if out.lo < i64_min() || out.hi > i64_max() {
+        df_mismatch(step_idx, kind, "derived result interval exceeds signed 64-bit bounds")
+      } else {
+        upper = overflow_check_problem(out.lo, out.hi, true);
+        lower = overflow_check_problem(out.lo, out.hi, false);
+        if linear_problem_eq(problem, upper) || linear_problem_eq(problem, lower) { #ok } else {
+          df_mismatch(step_idx, kind, "linear problem does not match derived overflow obligation")
+        }
+      },
+    }
+  }
+}

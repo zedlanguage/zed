@@ -1,0 +1,217 @@
+//! Fail-closed `TraceOrderCert` exact-version and DDG Tiers 1-3 trace-acyclicity preservation verifier across
+//! e-graph rewrites (`R7-02a/egraph-cert`).
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/trace_preserve.rs 1-to-1. The `O(|terms|)` 512-bit modular
+//! multiset helper `compute_all_flat_ac_digests` lives in `verify.egraph_verify.flat_ac` to keep the module
+//! dependency graph strictly acyclic with `verify.egraph_verify.trace_bind`.
+
+import hash.digest.{digest_eq};
+
+import intern.interner.{StringInterner};
+
+import verify.egraph_verify.error.{EGraphTraceVerifyReport, EGraphVerifyError, LimitErr};
+
+import verify.egraph_verify.eval.{StepCheckRes};
+
+import verify.egraph_verify.policy.{VerifyPolicy};
+
+import verify.egraph_verify.replay.{verify_egraph_cert};
+
+import verify.egraph_verify.term.{max_cert_preserved_versions};
+
+import verify.egraph_verify.trace_bind.{verify_module_cert_binding};
+
+import verify.egraph_verify.types.{EGraphCert, TraceOrderPreservationWitness, VersionPreservationEntry};
+
+import verify.grade.{Grade};
+
+import verify.trace_order.{verify_trace_order_cert};
+
+import verify.trace_order_types.{TraceOrderCert, TraceOrderReport};
+
+import zir.ddg_rank.{ValueDdgRank, VersionRank, version_rank_default};
+
+import zir.ir.{ZirModule, zir_index_ddg_ranks};
+
+/// Result of [verify_egraph_cert_with_trace_order].
+type VerifyEGraphTraceRes = #ok(EGraphTraceVerifyReport) | #err(EGraphVerifyError);
+
+/// Tests whether [g] is `#checked`.
+local is_checked_grade(g: Grade) -> bool = match g { #checked -> true, _ -> false };
+
+/// Tests exact `(epoch, step)` equality of two [VersionRank] values.
+local version_rank_eq(a: VersionRank, b: VersionRank) -> bool = a.epoch == b.epoch && a.step == b.step;
+
+/// Checks all four module alpha-hash and trace-certificate digest bindings on [witness].
+local check_trace_digests(
+  witness: TraceOrderPreservationWitness,
+  before_rep: TraceOrderReport,
+  after_rep: TraceOrderReport,
+) -> StepCheckRes {
+  if !digest_eq(before_rep.module_alpha_hash, witness.before_module_alpha_hash) {
+    #err(#egTraceDigestMismatch("before_module_alpha_hash"))
+  } else if !digest_eq(before_rep.cert_digest, witness.before_trace_cert_digest) {
+    #err(#egTraceDigestMismatch("before_trace_cert_digest"))
+  } else if !digest_eq(after_rep.module_alpha_hash, witness.after_module_alpha_hash) {
+    #err(#egTraceDigestMismatch("after_module_alpha_hash"))
+  } else if !digest_eq(after_rep.cert_digest, witness.after_trace_cert_digest) {
+    #err(#egTraceDigestMismatch("after_trace_cert_digest"))
+  } else { #ok }
+}
+
+/// Checks one [VersionPreservationEntry] against pre- and post-rewrite value ranges and rank tables.
+local check_preserved_entry(
+  entry: VersionPreservationEntry,
+  before_val_len: int,
+  after_val_len: int,
+  before_ranks: int ->? VersionRank,
+  after_ranks: int ->? VersionRank,
+) -> StepCheckRes {
+  if entry.before_value < 0
+    || entry.before_value >= before_val_len
+    || entry.after_value < 0
+    || entry.after_value >= after_val_len { #err(#egInvalidPreservedVersions(entry.after_value)) } else {
+    match before_ranks.get(entry.before_value) {
+      #notFound -> #err(#egVersionRankMismatch(entry.after_value, entry.before_value)),
+      b_rank -> match after_ranks.get(entry.after_value) {
+        #notFound -> #err(#egVersionRankMismatch(entry.after_value, entry.before_value)),
+        a_rank -> if !version_rank_eq(b_rank, entry.expected_rank)
+          || !version_rank_eq(a_rank, entry.expected_rank) {
+          #err(#egVersionRankMismatch(entry.after_value, entry.before_value))
+        } else { #ok },
+      },
+    }
+  }
+}
+
+/// Verifies that every entry in `witness.preserved_versions` is strictly ascending by `after_value`, matches
+/// exact `(before, after)` `VersionRank` bindings, and covers every post-rewrite ranked value.
+local verify_preserved_versions(
+  witness: TraceOrderPreservationWitness,
+  before_module: ZirModule,
+  after_module: ZirModule,
+) -> StepCheckRes {
+  before_ranks = zir_index_ddg_ranks(before_module);
+  after_ranks = zir_index_ddg_ranks(after_module);
+  def_pe = VersionPreservationEntry(after_value: -1, before_value: -1, expected_rank: version_rank_default());
+  st = loop i {
+    initial .has_prev = false;
+    initial .prev_after = -1;
+    initial .covered: int ->? bool = Map();
+    initial .err: StepCheckRes = #ok;
+    while i < witness.preserved_versions.len && match err { #ok -> true, _ -> false };
+    entry = witness.preserved_versions[i] else #outOfBounds -> def_pe;
+    if has_prev && entry.after_value <= prev_after {
+      err' = #err(#egInvalidPreservedVersions(entry.after_value));
+    } else {
+      has_prev' = true;
+      prev_after' = entry.after_value;
+      match check_preserved_entry(
+        entry,
+        before_module.values.len,
+        after_module.values.len,
+        before_ranks,
+        after_ranks,
+      ) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok -> {
+          covered' = covered.set(entry.after_value, true);
+        },
+      };
+    };
+  };
+  match st.err {
+    #err(e) -> #err(e),
+    #ok -> {
+      def_dr = ValueDdgRank(
+        value: -1,
+        source: #none,
+        edge_rank: #tier1Static,
+        version_rank: version_rank_default(),
+      );
+      loop j {
+        initial .cov_err: StepCheckRes = #ok;
+        while j < after_module.ddg_ranks.len && match cov_err { #ok -> true, _ -> false };
+        dr = after_module.ddg_ranks[j] else #outOfBounds -> def_dr;
+        if !st.covered.contains(dr.value) {
+          cov_err' = #err(#egInvalidPreservedVersions(dr.value));
+        };
+      }.cov_err
+    },
+  }
+}
+
+/// Independently verifies [cert], both [before_trace] (against [before_module]) and [after_trace] (against
+/// [after_module]), cryptographic digest bindings, exact `VersionRank` preservation across every post-rewrite
+/// versioned value, and structural module-to-certificate binding.
+///
+/// Mirrors `crates/zed-verify/src/egraph_verify/trace_preserve.rs::verify_egraph_cert_with_trace_order`.
+///
+/// ## Params
+/// - [cert]: e-graph rewrite certificate carrying a `TraceOrderPreservationWitness`.
+/// - [policy]: caller verification policy.
+/// - [before_module]: pre-rewrite ZIR module.
+/// - [before_trace]: pre-rewrite `TraceOrderCert`.
+/// - [after_module]: post-rewrite ZIR module.
+/// - [after_trace]: post-rewrite `TraceOrderCert`.
+/// - [interner]: string interner for alpha-hashing and termination checking.
+///
+/// ## Returns
+/// `#ok(EGraphTraceVerifyReport)` or the first [EGraphVerifyError].
+verify_egraph_cert_with_trace_order(
+  cert: EGraphCert,
+  policy: VerifyPolicy,
+  before_module: ZirModule,
+  before_trace: TraceOrderCert,
+  after_module: ZirModule,
+  after_trace: TraceOrderCert,
+  interner: StringInterner,
+) -> VerifyEGraphTraceRes = match verify_egraph_cert(cert, policy) {
+  #err(e) -> #err(e),
+  #ok(egraph0) -> match cert.trace_preservation {
+    #none -> #err(#egMissingTraceWitness),
+    #some(witness) -> if witness.preserved_versions.len > max_cert_preserved_versions() {
+      #err(
+        #egLimitExceeded(
+          LimitErr(
+            field: "preserved_versions",
+            count: witness.preserved_versions.len,
+            limit: max_cert_preserved_versions(),
+          ),
+        ),
+      )
+    } else {
+      match verify_trace_order_cert(before_module, before_trace, interner) {
+        #err(src) -> #err(#egTraceOrderFailed("before", src)),
+        #ok(before_rep) -> match verify_trace_order_cert(after_module, after_trace, interner) {
+          #err(src) -> #err(#egTraceOrderFailed("after", src)),
+          #ok(after_rep) -> match check_trace_digests(witness, before_rep, after_rep) {
+            #err(e) -> #err(e),
+            #ok -> match verify_preserved_versions(witness, before_module, after_module) {
+              #err(e) -> #err(e),
+              #ok -> match verify_module_cert_binding(cert, policy, egraph0, before_module, after_module) {
+                #err(e) -> #err(e),
+                #ok(egraph) -> {
+                  grade: Grade = if is_checked_grade(before_rep.grade)
+                    || is_checked_grade(after_rep.grade)
+                    || is_checked_grade(egraph.grade) { #checked } else { #proved };
+                  #ok(
+                    EGraphTraceVerifyReport(
+                      grade:,
+                      egraph:,
+                      before_trace_digest: before_rep.cert_digest,
+                      after_trace_digest: after_rep.cert_digest,
+                      preserved_version_count: witness.preserved_versions.len,
+                    ),
+                  )
+                },
+              },
+            },
+          },
+        },
+      }
+    },
+  },
+};

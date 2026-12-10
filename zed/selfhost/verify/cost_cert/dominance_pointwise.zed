@@ -1,0 +1,184 @@
+//! Pointwise monomial dominance helpers for exact `atMost` polynomial transfer and positive-size ($v \ge 1$)
+//! depth-within-work verification.
+//!
+//! Mirrors: crates/zed-verify/src/cost_cert/dominance.rs (pointwise dominance helpers).
+
+import verify.cost_cert.dominance_mono.{poly_exp_for};
+
+import verify.cost_cert.expr_mono.{CostMonomial};
+
+import verify.cost_cert.expr_var.{ExpFactor, SizeVar, VarFactor, max_mono_factors, size_var_eq};
+
+import verify.codec_int.{safe_shl};
+
+/// Optional integer count returned by [match_exps_pointwise_ge].
+type OptCount = #some(int) | #none;
+
+/// Checks whether pure-polynomial [higher] dominates pure-polynomial [lower] on identical support
+/// ($n^2 \ge n$ for all $n \ge 0$).
+///
+/// Mirrors `same_support_ge_poly` in `crates/zed-verify/src/cost_cert/dominance.rs`.
+///
+/// ## Params
+/// - [higher]: candidate surplus monomial.
+/// - [lower]: candidate deficit monomial.
+///
+/// ## Returns
+/// `true` iff both are pure polynomial on the exact same sorted variables with `ph >= pl`.
+same_support_ge_poly(higher: CostMonomial, lower: CostMonomial) -> bool {
+  if higher.logs.len > 0 || higher.exps.len > 0 || higher.poly.len != lower.poly.len { false } else {
+    def_vf = VarFactor(var: #param(0), exp: 0);
+    loop i {
+      initial .ok = true;
+      while i < higher.poly.len && ok;
+      fh = higher.poly[i] else #outOfBounds -> def_vf;
+      fl = lower.poly[i] else #outOfBounds -> def_vf;
+      if !size_var_eq(fh.var, fl.var) || fh.exp < fl.exp {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Greedily matches every exponential factor of [dm] on [v] against unused factors of [sm] satisfying
+/// `ef_s.var_power >= ef_d.var_power` and `ef_s.base >= ef_d.base`.
+///
+/// Mirrors `match_exps_pointwise_ge` in `crates/zed-verify/src/cost_cert/dominance.rs`.
+///
+/// ## Params
+/// - [sm]: surplus monomial.
+/// - [dm]: deficit monomial.
+/// - [v]: size variable.
+///
+/// ## Returns
+/// `#some(unmatched_sm_count)` when all `dm` exponentials are matched, else `#none`.
+match_exps_pointwise_ge(sm: CostMonomial, dm: CostMonomial, v: SizeVar) -> OptCount {
+  cap = max_mono_factors();
+  if sm.exps.len > cap || dm.exps.len > cap { #none } else {
+    def_ef = ExpFactor(var: #param(0), var_power: 1, base: 2);
+    // Count how many exponential factors of `sm` belong to variable `v`.
+    s_count = loop i {
+      initial .cnt = 0;
+      while i < sm.exps.len;
+      ef = sm.exps[i] else #outOfBounds -> def_ef;
+      if size_var_eq(ef.var, v) {
+        cnt' = cnt + 1;
+      };
+    }.cnt;
+    // Match each `dm` factor on `v` against the first unused dominating `sm` factor.
+    st = loop di {
+      initial used_mask = 0;
+      initial .matched = 0;
+      initial .ok = true;
+      while di < dm.exps.len && ok;
+      efd = dm.exps[di] else #outOfBounds -> def_ef;
+      if size_var_eq(efd.var, v) {
+        pick = loop si {
+          initial .found = false;
+          initial .next_mask = used_mask;
+          while si < sm.exps.len && !found;
+          efs = sm.exps[si] else #outOfBounds -> def_ef;
+          bit = safe_shl(1, si);
+          if size_var_eq(efs.var, v)
+            && bitAnd(used_mask, bit) == 0
+            && efs.var_power >= efd.var_power
+            && efs.base >= efd.base {
+            found' = true;
+            next_mask' = bitOr(used_mask, bit);
+          };
+        };
+        if pick.found {
+          used_mask' = pick.next_mask;
+          matched' = matched + 1;
+        } else {
+          ok' = false;
+        };
+      };
+    };
+    if !st.ok { #none } else {
+      extra = if s_count > st.matched then s_count - st.matched else 0;
+      #some(extra)
+    }
+  }
+}
+
+/// Checks pointwise dominance of [sm] over [dm] on variable [v] for all $v \ge 1$.
+///
+/// Uses $2^{v^d} \ge v$ and $v \ge \log_2(v)$ for all $v \ge 1$ while preventing surplus logarithm factors
+/// from vanishing at $v = 1$.
+///
+/// ## Params
+/// - [sm]: surplus monomial.
+/// - [dm]: deficit monomial.
+/// - [v]: size variable.
+///
+/// ## Returns
+/// `true` iff [sm] pointwise dominates [dm] on [v].
+local var_pointwise_ge_pos(sm: CostMonomial, dm: CostMonomial, v: SizeVar) -> bool {
+  ls = poly_exp_for(sm.logs, v);
+  ld = poly_exp_for(dm.logs, v);
+  if ls > 0 && ld == 0 { false } else {
+    match match_exps_pointwise_ge(sm, dm, v) {
+      #none -> false,
+      #some(extra_exps) -> {
+        eff_ps = poly_exp_for(sm.poly, v) + extra_exps;
+        pd = poly_exp_for(dm.poly, v);
+        extra_logs = if ld > ls then ld - ls else 0;
+        eff_ps >= pd + extra_logs
+      },
+    }
+  }
+}
+
+/// Checks pointwise dominance of [sm] over [dm] across all positive-size assignments ($v \ge 1$).
+///
+/// Mirrors `monomial_pointwise_ge_pos` in `crates/zed-verify/src/cost_cert/dominance.rs`.
+///
+/// ## Params
+/// - [sm]: surplus monomial.
+/// - [dm]: deficit monomial.
+///
+/// ## Returns
+/// `true` iff $sm(v) \ge dm(v)$ for all positive integers $v \ge 1$.
+monomial_pointwise_ge_pos(sm: CostMonomial, dm: CostMonomial) -> bool {
+  def_vf = VarFactor(var: #param(0), exp: 0);
+  def_ef = ExpFactor(var: #param(0), var_power: 1, base: 2);
+  ok1 = loop i {
+    initial .ok = true;
+    while i < sm.logs.len && ok;
+    f = sm.logs[i] else #outOfBounds -> def_vf;
+    if !var_pointwise_ge_pos(sm, dm, f.var) {
+      ok' = false;
+    };
+  }.ok;
+  if !ok1 { false } else {
+    ok2 = loop i {
+      initial .ok = true;
+      while i < dm.poly.len && ok;
+      f = dm.poly[i] else #outOfBounds -> def_vf;
+      if !var_pointwise_ge_pos(sm, dm, f.var) {
+        ok' = false;
+      };
+    }.ok;
+    if !ok2 { false } else {
+      ok3 = loop i {
+        initial .ok = true;
+        while i < dm.logs.len && ok;
+        f = dm.logs[i] else #outOfBounds -> def_vf;
+        if !var_pointwise_ge_pos(sm, dm, f.var) {
+          ok' = false;
+        };
+      }.ok;
+      if !ok3 { false } else {
+        loop i {
+          initial .ok = true;
+          while i < dm.exps.len && ok;
+          ef = dm.exps[i] else #outOfBounds -> def_ef;
+          if !var_pointwise_ge_pos(sm, dm, ef.var) {
+            ok' = false;
+          };
+        }.ok
+      }
+    }
+  }
+}

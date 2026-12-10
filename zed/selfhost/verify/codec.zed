@@ -1,0 +1,267 @@
+//! Canonical deterministic binary primitives: minimal LEB128 varints, minimal two's-complement exact
+//! integers, raw digests, certificate headers, and anti-OOM bounded counts.
+//!
+//! Mirrors: crates/zed-verify/src/codec.rs 1-to-1. Every decoder accepts exactly one canonical byte string
+//! per value so `encode(decode(bytes)) == bytes`.
+
+import hash.digest.{Digest, digest_from_bytes};
+
+import verify.cert_error.{CertError};
+
+import verify.codec_int.{
+  arr_eq_int,
+  int_from_signed_le,
+  int_is_redundant_top,
+  int_to_signed_le_minimal,
+  safe_shl,
+};
+
+import zir.arr.{concat_ints, get_int, slice_ints};
+
+/// Canonical 8-byte ASCII certificate magic `"ZEDVCERT"`.
+cert_magic() -> [int] = [90, 69, 68, 86, 67, 69, 82, 84];
+
+/// Canonical certificate binary wire format version (`1`).
+cert_wire_version() -> int = 1;
+
+/// Append-only canonical binary encoder.
+///
+/// ## Fields
+/// - [buf]: accumulated unsigned bytes (`0..=255`).
+struct Writer { buf: [int] }
+
+/// Bounds-checked canonical binary decoder over one byte buffer.
+///
+/// ## Fields
+/// - [bytes]: immutable input byte buffer.
+/// - [pos]: current zero-based read offset.
+struct Reader { bytes: [int], pos: int }
+
+/// Decoded integer paired with the advanced [Reader].
+///
+/// ## Fields
+/// - [val]: decoded integer value.
+/// - [reader]: advanced decoder state.
+struct ReadInt { val: int, reader: Reader }
+
+/// Decoded byte slice paired with the advanced [Reader].
+///
+/// ## Fields
+/// - [bytes]: copied slice bytes.
+/// - [reader]: advanced decoder state.
+struct ReadBytes { bytes: [int], reader: Reader }
+
+/// Decoded 32-byte [Digest] paired with the advanced [Reader].
+///
+/// ## Fields
+/// - [digest]: decoded 32-byte digest.
+/// - [reader]: advanced decoder state.
+struct ReadDigest { digest: Digest, reader: Reader }
+
+/// Result type for integer decoding calls.
+type ReadIntRes = #ok(ReadInt) | #err(CertError);
+
+/// Result type for byte-slice decoding calls.
+type ReadBytesRes = #ok(ReadBytes) | #err(CertError);
+
+/// Result type for digest decoding calls.
+type ReadDigestRes = #ok(ReadDigest) | #err(CertError);
+
+/// Result type for header decoding calls.
+type ReadHeaderRes = #ok(Reader) | #err(CertError);
+
+/// Result type for [reader_finish].
+type FinishRes = #ok | #err(CertError);
+
+/// Creates an empty [Writer].
+writer_new() -> Writer = Writer(buf: []);
+
+/// Creates a [Writer] initialized with the canonical 11-byte certificate header (`ZEDVCERT`, v1, [kind]).
+writer_header(kind: int) -> Writer {
+  w0 = writer_raw(writer_new(), cert_magic());
+  w1 = writer_tag(w0, bitAnd(cert_wire_version(), 255));
+  w2 = writer_tag(w1, bitAnd(shr(cert_wire_version(), 8), 255));
+  writer_tag(w2, kind)
+}
+
+/// Consumes [w] and returns its encoded byte buffer.
+writer_into_bytes(w: Writer) -> [int] = w.buf;
+
+/// Appends raw bytes [bytes] directly onto [w].
+writer_raw(w: Writer, bytes: [int]) -> Writer = Writer(buf: concat_ints(w.buf, bytes));
+
+/// Appends a single unsigned tag byte [tag] onto [w].
+writer_tag(w: Writer, tag: int) -> Writer = Writer(buf: w.buf.push(bitAnd(tag, 255)));
+
+/// Appends minimal unsigned LEB128 varint encoding of non-negative [value] onto [w].
+writer_uvarint(w: Writer, value: int) -> Writer {
+  buf = loop {
+    initial cur = value;
+    initial .out = w.buf;
+    initial done = false;
+    while !done;
+    low = bitAnd(cur, 127);
+    next_cur = shr(cur, 7);
+    if next_cur == 0 {
+      out' = out.push(low);
+      done' = true;
+    } else {
+      out' = out.push(bitOr(low, 128));
+      cur' = next_cur;
+    };
+  }.out;
+  Writer(buf:)
+}
+
+/// Appends a `u32` encoded as a minimal unsigned varint.
+writer_u32v(w: Writer, value: int) -> Writer = writer_uvarint(w, value);
+
+/// Appends an element count encoded as a minimal unsigned varint.
+writer_count(w: Writer, len: int) -> Writer = writer_uvarint(w, len);
+
+/// Appends all 32 raw bytes of [digest] onto [w].
+writer_digest(w: Writer, digest: Digest) -> Writer = writer_raw(w, digest.bytes);
+
+/// Writes exact integer [value] as a length-prefixed minimal little-endian two's-complement byte string.
+writer_int(w: Writer, value: int) -> Writer {
+  raw = int_to_signed_le_minimal(value);
+  w1 = writer_count(w, raw.len);
+  writer_raw(w1, raw)
+}
+
+/// Creates a [Reader] positioned at byte `0` of [bytes].
+reader_new(bytes: [int]) -> Reader = Reader(bytes:, pos: 0);
+
+/// Returns the current byte offset of [r].
+reader_offset(r: Reader) -> int = r.pos;
+
+/// Returns the number of unread bytes remaining in [r].
+reader_remaining(r: Reader) -> int = r.bytes.len - r.pos;
+
+/// Consumes exactly [len] bytes from [r], failing with `#truncated` if too few remain.
+reader_take(r: Reader, len: int) -> ReadBytesRes {
+  end = r.pos + len;
+  if len < 0 || end > r.bytes.len { #err(#truncated(r.pos)) } else {
+    slice = slice_ints(r.bytes, r.pos, end);
+    #ok(ReadBytes(bytes: slice, reader: Reader(bytes: r.bytes, pos: end)))
+  }
+}
+
+/// Consumes one unsigned byte from [r].
+reader_byte(r: Reader) -> ReadIntRes {
+  if r.pos >= r.bytes.len { #err(#truncated(r.pos)) } else {
+    b = bitAnd(get_int(r.bytes, r.pos, 0), 255);
+    #ok(ReadInt(val: b, reader: Reader(bytes: r.bytes, pos: r.pos + 1)))
+  }
+}
+
+/// Decodes and validates the canonical 11-byte certificate header (`ZEDVCERT`, version `1`, [expected_kind]).
+reader_header(r: Reader, expected_kind: int) -> ReadHeaderRes = match reader_take(r, 8) {
+  #err(e) -> #err(e),
+  #ok(m) -> if !arr_eq_int(m.bytes, cert_magic()) { #err(#badMagic) } else {
+    match reader_take(m.reader, 2) {
+      #err(e) -> #err(e),
+      #ok(vb) -> {
+        ver = get_int(vb.bytes, 0, 0) + get_int(vb.bytes, 1, 0) * 256;
+        if ver != cert_wire_version() { #err(#unsupportedVersion(ver)) } else {
+          match reader_byte(vb.reader) {
+            #err(e) -> #err(e),
+            #ok(kb) -> if kb.val != expected_kind { #err(#wrongKind(expected_kind, kb.val)) } else {
+              #ok(kb.reader)
+            },
+          }
+        }
+      },
+    }
+  },
+};
+
+/// Decodes a canonical unsigned 64-bit LEB128 varint from [r].
+reader_uvarint(r: Reader) -> ReadIntRes {
+  offset = r.pos;
+  st = loop {
+    initial shift = 0;
+    initial .acc = 0;
+    initial .cur = r;
+    initial .done = false;
+    initial .err: #ok | #err(CertError) = #ok;
+    while !done && shift < 64 && match err { #ok -> true, _ -> false };
+    match reader_byte(cur) {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      #ok(rb) -> {
+        byte = rb.val;
+        payload = bitAnd(byte, 127);
+        cur' = rb.reader;
+        if shift == 63 && payload > 1 {
+          err' = #err(#varintOutOfRange(offset));
+        } else {
+          acc' = bitOr(acc, safe_shl(payload, shift));
+          if bitAnd(byte, 128) == 0 {
+            if byte == 0 && shift > 0 {
+              err' = #err(#nonCanonicalVarint(offset));
+            } else {
+              done' = true;
+            };
+          } else {
+            shift' = shift + 7;
+          };
+        };
+      },
+    };
+  };
+  match st.err {
+    #err(e) -> #err(e),
+    #ok -> if st.done { #ok(ReadInt(val: st.acc, reader: st.cur)) } else { #err(#varintOutOfRange(offset)) },
+  }
+}
+
+/// Decodes a canonical `u32` varint from [r], failing with `#varintOutOfRange` above `2^32 - 1`.
+reader_u32v(r: Reader) -> ReadIntRes {
+  offset = r.pos;
+  match reader_uvarint(r) {
+    #err(e) -> #err(e),
+    #ok(res) -> if res.val > 4294967295 { #err(#varintOutOfRange(offset)) } else { #ok(res) },
+  }
+}
+
+/// Reads an element count bounded by remaining bytes divided by `max(min_elem_bytes, 1)`.
+reader_count_min(r: Reader, min_elem_bytes: int) -> ReadIntRes {
+  offset = r.pos;
+  match reader_uvarint(r) {
+    #err(e) -> #err(e),
+    #ok(res) -> {
+      step_bytes = if min_elem_bytes > 1 then min_elem_bytes else 1;
+      rem = reader_remaining(res.reader);
+      max_items = rem div step_bytes;
+      if res.val > max_items { #err(#lengthExceedsInput(offset, res.val)) } else { #ok(res) }
+    },
+  }
+}
+
+/// Reads an element count with minimum 1 byte per element (`reader_count_min(r, 1)`).
+reader_count(r: Reader) -> ReadIntRes = reader_count_min(r, 1);
+
+/// Reads a raw 32-byte [Digest] from [r].
+reader_digest(r: Reader) -> ReadDigestRes = match reader_take(r, 32) {
+  #err(e) -> #err(e),
+  #ok(tb) -> #ok(ReadDigest(digest: digest_from_bytes(tb.bytes), reader: tb.reader)),
+};
+
+/// Decodes a canonical length-prefixed minimal signed two's-complement exact integer from [r].
+reader_int(r: Reader) -> ReadIntRes = match reader_count(r) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    offset = cnt.reader.pos;
+    match reader_take(cnt.reader, cnt.val) {
+      #err(e) -> #err(e),
+      #ok(tb) -> if int_is_redundant_top(tb.bytes) { #err(#nonCanonicalInt(offset)) } else {
+        #ok(ReadInt(val: int_from_signed_le(tb.bytes), reader: tb.reader))
+      },
+    }
+  },
+};
+
+/// Verifies that [r] has consumed every byte of its buffer (`0` trailing bytes).
+reader_finish(r: Reader) -> FinishRes = if r.pos == r.bytes.len then #ok else #err(#trailingBytes(r.pos));

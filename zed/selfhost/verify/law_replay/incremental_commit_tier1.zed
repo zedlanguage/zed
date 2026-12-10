@@ -1,0 +1,402 @@
+//! Tier-1 incremental Merkle frontier propagation, region finalization, and commit driver for
+//! `IncrementalReplayState`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/incremental_commit.rs
+//!
+//! Implements an exact $O(k \log k)$ binary min-heap on `(rank, nid)` for `hash_dirty_frontier`,
+//! `finalize_touched_regions`, and `commit_tier1`.
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import intern.interner.{StringInterner};
+
+import verify.law_replay.btree_seq.{region_node_tree_is_live, region_node_tree_rank_of};
+
+import verify.law_replay.error.{LawReplayError};
+
+import verify.law_replay.incremental_edits.{apply_in_place_edits, refresh_tier1_purity};
+
+import verify.law_replay.incremental_hash.{get_opt_digest, hash_node_and_outputs, module_digest_from_trie};
+
+import verify.law_replay.incremental_hash_region.{finalize_region_digest};
+
+import verify.law_replay.incremental_hash_types.{digest_multiset_empty};
+
+import verify.law_replay.incremental_state.{IncrementalReplayState};
+
+import verify.law_replay.incremental_state_arr.{
+  set_digest_slot,
+  set_opt_digest_slot,
+  update_region_unreached,
+};
+
+import verify.law_replay.incremental_validate.{validate_tier1_edits_inc};
+
+import verify.law_replay.index_batch.{ReplayBatch};
+
+import verify.law_replay.keypath.{node_outputs_arr};
+
+import zir.arr.{get_int};
+
+import zir.error.{ZirError};
+
+import zir.hash.merkle.{func_digest_trie_update};
+
+import zir.hash.util.{default_func_def, default_node};
+
+/// Min-heap element pairing topological region rank and physical `NodeId`.
+///
+/// Mirrors `Reverse<(usize, NodeId)>` in `incremental_commit.rs::hash_dirty_frontier`.
+///
+/// ## Fields
+/// - [rank]: Zero-based position of [nid] in its enclosing region.
+/// - [nid]: Physical `NodeId`.
+local struct RankNode { rank: int, nid: int }
+
+/// Default sentinel [RankNode] for bounds-checked heap operations.
+///
+/// ## Returns
+/// Zeroed [RankNode].
+local default_rn() -> RankNode = RankNode(rank: 0, nid: 0);
+
+/// Lexicographic strict ordering `(a.rank, a.nid) < (b.rank, b.nid)` for the frontier min-heap.
+///
+/// ## Params
+/// - [a]: Left entry.
+/// - [b]: Right entry.
+///
+/// ## Returns
+/// `true` iff [a] has strictly higher priority than [b].
+local rn_lt(a: RankNode, b: RankNode) -> bool = a.rank < b.rank || a.rank == b.rank && a.nid < b.nid;
+
+/// Updates `xs[idx]` linearly at `RC=1` when in bounds.
+///
+/// ## Params
+/// - [xs]: Owned `[RankNode]` heap backing array.
+/// - [idx]: Target slot index.
+/// - [val]: Replacement [RankNode].
+///
+/// ## Returns
+/// Updated `[RankNode]` array.
+local set_rn(xs: [RankNode], idx: int, val: RankNode) -> [RankNode] = if idx >= 0 && idx < xs.len {
+  empty: [RankNode] = [];
+  xs.set(idx, val) else #outOfBounds -> empty
+} else { xs };
+
+/// Pushes [item] onto binary min-heap [h] in $O(\log |h|)$ time.
+///
+/// ## Params
+/// - [h]: Owned min-heap array.
+/// - [item]: [RankNode] to insert.
+///
+/// ## Returns
+/// Updated min-heap array.
+local heap_push(h: [RankNode], item: RankNode) -> [RankNode] {
+  h0 = h.push(item);
+  loop {
+    initial .arr = h0;
+    initial idx = h0.len - 1;
+    initial done = false;
+    while idx > 0 && !done;
+    parent = shr(idx - 1, 1);
+    cur = arr[idx] else #outOfBounds -> default_rn();
+    par = arr[parent] else #outOfBounds -> default_rn();
+    if rn_lt(cur, par) {
+      arr' = set_rn(set_rn(arr, idx, par), parent, cur);
+      idx' = parent;
+    } else {
+      done' = true;
+    };
+  }.arr
+}
+
+/// Pops the minimum [RankNode] from non-empty binary min-heap [h] in $O(\log |h|)$ time.
+///
+/// ## Params
+/// - [h]: Owned non-empty min-heap array.
+///
+/// ## Returns
+/// Tuple `(remaining_heap, min_item)`.
+local heap_pop(h: [RankNode]) -> ([RankNode], RankNode) {
+  empty_h: [RankNode] = [];
+  top = h[0] else #outOfBounds -> default_rn();
+  (rest, last) = h.pop() else #empty -> (empty_h, default_rn());
+  if rest.len == 0 { (rest, top) } else {
+    h0 = set_rn(rest, 0, last);
+    n = h0.len;
+    sifted = loop {
+      initial .arr = h0;
+      initial idx = 0;
+      initial done = false;
+      while !done;
+      left = shl(idx, 1) + 1;
+      if left >= n {
+        done' = true;
+      } else {
+        right = left + 1;
+        cur = arr[idx] else #outOfBounds -> default_rn();
+        lv = arr[left] else #outOfBounds -> default_rn();
+        best_i = if right < n {
+          rv = arr[right] else #outOfBounds -> default_rn();
+          if rn_lt(rv, lv) then right else left
+        } else { left };
+        best_v = arr[best_i] else #outOfBounds -> default_rn();
+        if rn_lt(best_v, cur) {
+          arr' = set_rn(set_rn(arr, idx, best_v), best_i, cur);
+          idx' = best_i;
+        } else {
+          done' = true;
+        };
+      };
+    }.arr;
+    (sifted, top)
+  }
+}
+
+/// Propagates changed output digests of one hashed node [nid] and enqueues affected live users.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [nid]: Just-hashed `NodeId`.
+/// - [out_ds]: Newly computed output [Digest]s of [nid].
+/// - [heap0]: Active frontier min-heap.
+/// - [queued0]: Membership set of nodes already queued.
+///
+/// ## Returns
+/// Record with `.state`, `.heap`, and `.queued`.
+local propagate_node_outputs(
+  st: IncrementalReplayState,
+  nid: int,
+  out_ds: [Digest],
+  heap0: [RankNode],
+  queued0: Map(int, bool),
+) {
+  outs = node_outputs_arr(st.module, nid);
+  lim = min(outs.len, out_ds.len);
+  done = loop i {
+    initial .vd = st.value_digests;
+    initial .heap = heap0;
+    initial .queued = queued0;
+    while i < lim;
+    ov = get_int(outs, i, -1);
+    d = out_ds[i] else #outOfBounds -> digest_zero();
+    changed = match get_opt_digest(vd, ov) { #none -> true, #some(prev_d) -> !digest_eq(prev_d, d) };
+    vd' = set_opt_digest_slot(vd, ov, #some(d));
+    if changed {
+      empty_u: [int] = [];
+      users = if ov >= 0 && ov < st.value_users.len { st.value_users[ov] else #outOfBounds -> empty_u } else {
+        empty_u
+      };
+      enq = loop j {
+        initial .h = heap;
+        initial .q = queued;
+        while j < users.len;
+        user = get_int(users, j, -1);
+        if region_node_tree_is_live(st.node_tree, user) && !q.contains(user) {
+          (q1, h1) = match region_node_tree_rank_of(st.node_tree, user) {
+            #none -> (q, h),
+            #some(rank) -> (q.set(user, true), heap_push(h, RankNode(rank:, nid: user))),
+          };
+          q' = q1;
+          h' = h1;
+        };
+      };
+      heap' = enq.h;
+      queued' = enq.q;
+    };
+  };
+  {
+    .state = st with { value_digests = done.vd };
+    .heap = done.heap;
+    .queued = done.queued;
+  }
+}
+
+/// Incrementally rehashes every node in the topological dirty frontier seeded by [seed_dirty].
+///
+/// Mirrors `IncrementalReplayState::hash_dirty_frontier`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [seed_dirty]: Emitted and input-rewritten `NodeId`s.
+/// - [emitted_set]: Membership set of newly emitted `NodeId`s.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#ok(IncrementalReplayState)` or `#err(#nodeOutOfBounds(...))`.
+hash_dirty_frontier(
+  st: IncrementalReplayState,
+  seed_dirty: [int],
+  emitted_set: Map(int, bool),
+  interner: StringInterner,
+) -> #ok(IncrementalReplayState) | #err(ZirError) {
+  seeded = loop i {
+    initial .heap: [RankNode] = [];
+    initial .queued: Map(int, bool) = Map();
+    while i < seed_dirty.len;
+    nid = get_int(seed_dirty, i, -1);
+    if region_node_tree_is_live(st.node_tree, nid) && !queued.contains(nid) {
+      (q1, h1) = match region_node_tree_rank_of(st.node_tree, nid) {
+        #none -> (queued, heap),
+        #some(rank) -> (queued.set(nid, true), heap_push(heap, RankNode(rank:, nid:))),
+      };
+      queued' = q1;
+      heap' = h1;
+    };
+  };
+  done = loop {
+    initial .cur = st;
+    initial heap = seeded.heap;
+    initial queued = seeded.queued;
+    initial .bad_nid = -1;
+    while heap.len > 0 && bad_nid < 0;
+    (h1, item) = heap_pop(heap);
+    nid = item.nid;
+    rid = if nid >= 0 && nid < cur.module.nodes.len {
+      (cur.module.nodes[nid] else #outOfBounds -> default_node()).region
+    } else { 0 };
+    old_nd = get_opt_digest(cur.node_digests, nid);
+    match hash_node_and_outputs(cur.module, cur.idx, nid, cur.value_digests, cur.region_digests, interner) {
+      #none -> {
+        bad_nid' = nid;
+        heap' = h1;
+      },
+      #some(pair) -> {
+        (new_nd, out_ds) = pair;
+        nd1 = set_opt_digest_slot(cur.node_digests, nid, #some(new_nd));
+        unr1 = if get_int(cur.reach_count, nid, 0) == 0 {
+          unr0 = if !emitted_set.contains(nid) {
+            match old_nd {
+              #none -> cur.region_unreached,
+              #some(prev) -> update_region_unreached(cur.region_unreached, rid, false, prev),
+            }
+          } else { cur.region_unreached };
+          update_region_unreached(unr0, rid, true, new_nd)
+        } else { cur.region_unreached };
+        st1 = cur with { node_digests = nd1, region_unreached = unr1 };
+        prop = propagate_node_outputs(st1, nid, out_ds, h1, queued);
+        cur' = prop.state;
+        heap' = prop.heap;
+        queued' = prop.queued;
+      },
+    };
+  };
+  if done.bad_nid >= 0 { #err(#nodeOutOfBounds(done.bad_nid, done.cur.module.nodes.len)) } else {
+    #ok(done.cur)
+  }
+}
+
+/// Recomputes cached region digests and updates `func_digests` + `func_trie` for all [touched_rids].
+///
+/// Mirrors `IncrementalReplayState::finalize_touched_regions`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [touched_rids]: Function `RegionId`s touched during Tier-1 commit.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#ok(IncrementalReplayState)` or `#err(#regionOutOfBounds(...))`.
+finalize_touched_regions(st: IncrementalReplayState, touched_rids: [int], interner: StringInterner) -> #ok(
+  IncrementalReplayState,
+)
+  | #err(ZirError) {
+  done = loop i {
+    initial .cur = st;
+    initial .bad_rid = -1;
+    while i < touched_rids.len && bad_rid < 0;
+    rid = get_int(touched_rids, i, -1);
+    empty_eff: [int] = [];
+    effects = if rid >= 0 && rid < cur.region_effect_nodes.len {
+      cur.region_effect_nodes[rid] else #outOfBounds -> empty_eff
+    } else { empty_eff };
+    unr = if rid >= 0 && rid < cur.region_unreached.len {
+      cur.region_unreached[rid] else #outOfBounds -> digest_multiset_empty()
+    } else { digest_multiset_empty() };
+    match finalize_region_digest(
+      cur.module,
+      rid,
+      cur.value_digests,
+      cur.node_digests,
+      effects,
+      unr,
+      interner,
+    ) {
+      #none -> {
+        bad_rid' = rid;
+      },
+      #some(rd) -> {
+        r_ds1 = set_opt_digest_slot(cur.region_digests, rid, #some(rd));
+        fid = get_int(cur.region_owner_func, rid, -1);
+        if fid >= 0 {
+          old_d = cur.func_digests[fid] else #outOfBounds -> digest_zero();
+          f_ds1 = set_digest_slot(cur.func_digests, fid, rd);
+          trie1 = if fid < cur.module.funcs.len {
+            f = cur.module.funcs[fid] else #outOfBounds -> default_func_def();
+            (t_next, _) = func_digest_trie_update(cur.func_trie, f.exported, old_d, rd);
+            t_next
+          } else { cur.func_trie };
+          cur' = cur with { region_digests = r_ds1, func_digests = f_ds1, func_trie = trie1 };
+        } else {
+          cur' = cur with { region_digests = r_ds1 };
+        };
+      },
+    };
+  };
+  if done.bad_rid >= 0 { #err(#regionOutOfBounds(done.bad_rid, done.cur.module.regions.len)) } else {
+    #ok(done.cur)
+  }
+}
+
+/// Executes a full $O(k \log n)$ Tier-1 incremental commit, local validation, and Merkle digest update.
+///
+/// Mirrors `IncrementalReplayState::commit_tier1`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [batch]: Active [ReplayBatch] with flattened `subst`.
+/// - [touched_rids]: Function `RegionId`s touched by [batch].
+/// - [step_idx]: Zero-based step index.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#ok(IncrementalReplayState)` or `#err(LawReplayError)`.
+commit_tier1(
+  st: IncrementalReplayState,
+  batch: ReplayBatch,
+  touched_rids: [int],
+  step_idx: int,
+  interner: StringInterner,
+) -> #ok(IncrementalReplayState) | #err(LawReplayError) {
+  emitted_set = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < batch.emitted_nodes.len;
+    m' = m.set(get_int(batch.emitted_nodes, i, -1), true);
+  }.m;
+  match apply_in_place_edits(st, batch, true) {
+    #err(source) -> #err(#invalidReplayedZir(step_idx, source)),
+    #ok(ed) -> {
+      st1 = refresh_tier1_purity(ed.state, ed.dirty_nodes);
+      match validate_tier1_edits_inc(
+        st1.module,
+        st1.node_tree,
+        batch.emitted_nodes,
+        ed.dirty_nodes,
+        emitted_set,
+        touched_rids,
+      ) {
+        #err(source) -> #err(#invalidReplayedZir(step_idx, source)),
+        #ok -> match hash_dirty_frontier(st1, ed.dirty_nodes, emitted_set, interner) {
+          #err(source) -> #err(#invalidReplayedZir(step_idx, source)),
+          #ok(st2) -> match finalize_touched_regions(st2, touched_rids, interner) {
+            #err(source) -> #err(#invalidReplayedZir(step_idx, source)),
+            #ok(st3) -> {
+              cur_d = module_digest_from_trie(st3.module, st3.func_digests, st3.func_trie);
+              #ok(st3 with { current_digest = cur_d })
+            },
+          },
+        },
+      }
+    },
+  }
+}

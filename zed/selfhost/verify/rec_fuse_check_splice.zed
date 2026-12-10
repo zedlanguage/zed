@@ -1,0 +1,348 @@
+//! Incremental single-function RVSDG arena splicing, `O(log F)` Fenwick prefix sums for canonical compacted
+//! `NodeId` coordinates, live use/metadata indexing, single-function extraction, and full live-module
+//! compaction (`R4-02b`).
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_splice.rs
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty, value_keypath_empty};
+
+import verify.rec_fuse_check_builder.{
+  VerifyCloneScratch,
+  VerifyEmitter,
+  emitter_begin_function,
+  emitter_new,
+  emitter_set_entry,
+  scratch_new,
+  scratch_set_r,
+};
+
+import verify.rec_fuse_check_emit.{
+  bind_vmap_pairs,
+  clone_region_iterative,
+  collect_kind_children,
+  node_inputs_or_empty,
+  param_specs_for_vals,
+};
+
+import verify.rec_fuse_check_emit_meta.{attach_func_metadata, finish_remapped_aliases};
+
+import verify.rec_fuse_check_splice_append.{
+  ArenaOffsets,
+  SpliceIndexState,
+  append_patch_arenas,
+  clear_dead_func_metadata,
+  tally_keypath_uses,
+};
+
+import zir.arr.{OptInt, fill_opt_ints, get_int, set_opt_int};
+
+import zir.error.{ZirError};
+
+import zir.ir.{FuncDef, ValueDef, ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+import zir.rc_liveness.{analyze_liveness, liveness_region};
+
+import zir.remap.{NodeRemapInfo};
+
+/// 1-indexed binary indexed tree over per-function live node counts (`O(log F)`).
+///
+/// Mirrors `rec_fuse_check_splice::FuncNodeFenwick`.
+///
+/// ## Fields
+/// - [counts]: Per-function live node counts indexed by `FuncId`.
+/// - [tree]: 1-indexed Fenwick prefix tree (`len == counts.len + 1`).
+struct FuncNodeFenwick { counts: [int], tree: [int] }
+
+/// Dense `O(1)` lookup indices for remaps, keypaths, and keypath-bearing regions.
+///
+/// ## Fields
+/// - [remap_index]: `NodeId -> index in module.remaps`.
+/// - [keypath_index]: `ValueId -> index in module.keypaths`.
+/// - [keypath_regions]: `true` iff any value owned by `rid` carries a keypath.
+struct MetadataIndices { remap_index: [OptInt], keypath_index: [OptInt], keypath_regions: [bool] }
+
+/// Successful result of [splice_func_patch].
+///
+/// ## Fields
+/// - [module]: Updated [ZirModule] with `caller_func`'s body replaced.
+/// - [idx]: Updated [SpliceIndexState].
+/// - [new_nodes]: Live node count of the spliced patch.
+struct SplicePatchOut { module: ZirModule, idx: SpliceIndexState, new_nodes: int }
+
+/// Isolates the lowest set bit $2^{\text{ctz}(x)}$ of positive integer [x] using non-negative operands.
+local lowbit(x: int) -> int = x - bitAnd(x, x - 1);
+
+/// Builds a [FuncNodeFenwick] tree over [counts] in `O(F log F)` time.
+///
+/// Mirrors `FuncNodeFenwick::new`.
+fenwick_new(counts: [int]) -> FuncNodeFenwick {
+  n = counts.len;
+  tree = loop i {
+    initial .t = fill_ints(n + 1, 0);
+    while i < n;
+    delta = get_int(counts, i, 0);
+    t' = loop {
+      initial .cur = t;
+      initial j = i + 1;
+      while j <= n;
+      cur' = set_int(cur, j, get_int(cur, j, 0) + delta);
+      j' = j + lowbit(j);
+    }.cur;
+  }.t;
+  FuncNodeFenwick(counts:, tree:)
+}
+
+/// Returns the sum of live node counts across functions `0..<func_idx` in `O(log F)`.
+///
+/// Mirrors `FuncNodeFenwick::prefix_sum`.
+fenwick_prefix_sum(fw: FuncNodeFenwick, func_idx: int) -> int {
+  clamped = if func_idx < 0 then 0 else if func_idx > fw.counts.len then fw.counts.len else func_idx;
+  loop {
+    initial .sum = 0;
+    initial i = clamped;
+    while i > 0;
+    sum' = sum + get_int(fw.tree, i, 0);
+    i' = bitAnd(i, i - 1);
+  }.sum
+}
+
+/// Updates function [func_idx]'s live node count to [new_count] in `O(log F)`.
+///
+/// Mirrors `FuncNodeFenwick::set`.
+fenwick_set(fw: FuncNodeFenwick, func_idx: int, new_count: int) -> FuncNodeFenwick {
+  if func_idx < 0 || func_idx >= fw.counts.len { fw } else {
+    old = get_int(fw.counts, func_idx, 0);
+    delta = new_count - old;
+    n = fw.counts.len;
+    tree = loop {
+      initial .cur = fw.tree;
+      initial i = func_idx + 1;
+      while i <= n;
+      cur' = set_int(cur, i, get_int(cur, i, 0) + delta);
+      i' = i + lowbit(i);
+    }.cur;
+    FuncNodeFenwick(counts: set_int(fw.counts, func_idx, new_count), tree:)
+  }
+}
+
+/// Counts live nodes owned by each function in [m] in `O(V + E)` time.
+///
+/// Mirrors `rec_fuse_check_splice::compute_func_node_counts`.
+compute_func_node_counts(m: ZirModule) -> [int] {
+  empty_stk: [RegionId] = [];
+  loop fid {
+    initial .counts: [int] = [];
+    while fid < m.funcs.len;
+    f = m.funcs[fid] else #outOfBounds -> func_def_empty();
+    n = loop {
+      initial .total = 0;
+      initial stk: [RegionId] = [f.body];
+      while stk.len > 0;
+      (rest, rid) = stk.pop() else #empty -> (empty_stk, -1);
+      reg = m.regions[rid] else #outOfBounds -> region_empty();
+      total' = total + reg.nodes.len;
+      stk' = loop ni {
+        initial .st = rest;
+        while ni < reg.nodes.len;
+        nid = get_int(reg.nodes, ni, -1);
+        nd = m.nodes[nid] else #outOfBounds -> node_empty();
+        kids = collect_kind_children(m, nd.kind);
+        st' = loop ki {
+          initial .acc = st;
+          while ki < kids.len;
+          acc' = acc.push(get_int(kids, ki, -1));
+        }.acc;
+      }.st;
+    }.total;
+    counts' = counts.push(n);
+  }.counts
+}
+
+/// Extracts per-region topological schedules (`region_orders[rid]`) via live
+/// `zir.rc_liveness.analyze_liveness`.
+///
+/// Mirrors `rec_fuse_check_splice::compute_module_region_orders`.
+compute_module_region_orders(m: ZirModule) -> #ok([[NodeId]]) | #err(ZirError) = match analyze_liveness(m) {
+  #err(e) -> #err(e),
+  liv -> {
+    empty_ord: [NodeId] = [];
+    orders = loop rid {
+      initial .acc: [[NodeId]] = [];
+      while rid < m.regions.len;
+      ord = match liveness_region(liv, rid) { #some(rl) -> rl.node_order, #none -> empty_ord };
+      acc' = acc.push(ord);
+    }.acc;
+    #ok(orders)
+  },
+};
+
+/// Updates `funcs[idx]` in place while keeping `RC=1`.
+local set_func(fs: [FuncDef], idx: int, val: FuncDef) -> [FuncDef] {
+  empty: [FuncDef] = [];
+  if idx < 0 || idx >= fs.len { fs } else { fs.set(idx, val) else #outOfBounds -> empty }
+}
+
+/// Splices single-function [patch] into [current], replacing [caller_func]'s body in strictly
+/// `O(|old_func| + |patch|)` time without touching any other function.
+///
+/// Mirrors `rec_fuse_check_splice::splice_func_patch`.
+splice_func_patch(
+  current: ZirModule,
+  caller_func: FuncId,
+  old_body: RegionId,
+  patch: ZirModule,
+  idx: SpliceIndexState,
+) -> #ok(SplicePatchOut) | #err(ZirError) = match compute_module_region_orders(patch) {
+  #err(e) -> #err(e),
+  #ok(patch_orders) -> {
+    idx0 = clear_dead_func_metadata(current, old_body, idx);
+    off = ArenaOffsets(
+      r: current.regions.len,
+      n: current.nodes.len,
+      v: current.values.len,
+      c: current.consts.len,
+      vp: current.value_pool.len,
+      rp: current.region_pool.len,
+      ep: current.else_arm_pool.len,
+    );
+    patch_nodes = patch.nodes.len;
+    patch_body = (patch.funcs[0] else #outOfBounds -> func_def_empty()).body;
+    (c1, idx1) = append_patch_arenas(current, patch, patch_orders, off, idx0);
+    c2 = if caller_func >= 0 && caller_func < c1.funcs.len {
+      fdef = c1.funcs[caller_func] else #outOfBounds -> func_def_empty();
+      c1 with { funcs = set_func(c1.funcs, caller_func, fdef with { body = off.r + patch_body }) }
+    } else { c1 };
+    #ok(SplicePatchOut(module: c2, idx: idx1, new_nodes: patch_nodes))
+  },
+};
+
+/// Counts every reference to each `ValueId` across all node inputs, region results, and `m.keypaths`.
+///
+/// Mirrors `rec_fuse_check_splice::compute_value_use_counts`.
+compute_value_use_counts(m: ZirModule) -> [int] {
+  c0 = fill_ints(m.values.len, 0);
+  c1 = loop rid {
+    initial .cnt = c0;
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> region_empty();
+    cnt' = loop ri {
+      initial .u = cnt;
+      while ri < reg.results.len;
+      rv = get_int(reg.results, ri, -1);
+      if rv >= 0 && rv < u.len {
+        u' = set_int(u, rv, get_int(u, rv, 0) + 1);
+      };
+    }.u;
+  }.cnt;
+  c2 = loop nid {
+    initial .cnt = c1;
+    while nid < m.nodes.len;
+    ins = node_inputs_or_empty(m, nid);
+    cnt' = loop ii {
+      initial .u = cnt;
+      while ii < ins.len;
+      iv = get_int(ins, ii, -1);
+      if iv >= 0 && iv < u.len {
+        u' = set_int(u, iv, get_int(u, iv, 0) + 1);
+      };
+    }.u;
+  }.cnt;
+  loop ki {
+    initial .cnt = c2;
+    while ki < m.keypaths.len;
+    kp = m.keypaths[ki] else #outOfBounds -> value_keypath_empty();
+    cnt' = tally_keypath_uses(kp, cnt);
+  }.cnt
+}
+
+/// Builds `O(1)` lookup indices for remaps, keypaths, and keypath-bearing regions.
+///
+/// Mirrors `rec_fuse_check_splice::compute_metadata_indices`.
+compute_metadata_indices(m: ZirModule) -> MetadataIndices {
+  def_rem = NodeRemapInfo(
+    node: -1,
+    op: #group,
+    cert: #none,
+    lineage: #root,
+    empty_level_policy: #preserveEmpty,
+    may_collide: false,
+  );
+  def_vd = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+  ri = loop i {
+    initial .acc = fill_opt_ints(m.nodes.len);
+    while i < m.remaps.len;
+    info = m.remaps[i] else #outOfBounds -> def_rem;
+    acc' = set_opt_int(acc, info.node, #some(i));
+  }.acc;
+  kstep = loop i {
+    initial .ki = fill_opt_ints(m.values.len);
+    initial .kr = fill_bools(m.regions.len, false);
+    while i < m.keypaths.len;
+    kp = m.keypaths[i] else #outOfBounds -> value_keypath_empty();
+    ki' = set_opt_int(ki, kp.value, #some(i));
+    v_reg = (m.values[kp.value] else #outOfBounds -> def_vd).region;
+    kr' = set_bool(kr, v_reg, true);
+  };
+  MetadataIndices(remap_index: ri, keypath_index: kstep.ki, keypath_regions: kstep.kr)
+}
+
+/// Clones one top-level function [func] into `(em, sc)` and returns `(em, sc, new_fid)`.
+///
+/// Mirrors `rec_fuse_check_splice::clone_func_into_emitter`.
+local clone_func_into_emitter(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  func: FuncDef,
+  em: VerifyEmitter,
+  sc: VerifyCloneScratch,
+) -> (VerifyEmitter, VerifyCloneScratch, FuncId) {
+  orig_reg = m.regions[func.body] else #outOfBounds -> region_empty();
+  specs = param_specs_for_vals(m, orig_reg.params);
+  (e1, nfid, nbody, nps) = emitter_begin_function(em, func.name, specs, func.exported, func.span);
+  sc1 = bind_vmap_pairs(scratch_set_r(sc, func.body, nbody), orig_reg.params, nps);
+  (e2, sc2) = clone_region_iterative(m, region_orders, e1, func.body, nbody, sc1);
+  (e2, sc2, nfid)
+}
+
+/// Extracts a standalone 1-function [ZirModule] containing only live function [fid] in `O(|fid|)` time.
+///
+/// Mirrors `rec_fuse_check_splice::extract_leaf_func_module`.
+extract_leaf_func_module(
+  m: ZirModule,
+  fid: FuncId,
+  region_orders: [[NodeId]],
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+) -> #ok(ZirModule) | #err(ZirError) {
+  func = m.funcs[fid] else #outOfBounds -> func_def_empty();
+  (e1, sc1, _nfid) = clone_func_into_emitter(m, region_orders, func, emitter_new(), scratch_new());
+  e2 = attach_func_metadata(m, func.body, e1, sc1, remap_index, keypath_index, #none);
+  finish_remapped_aliases(e2, sc1)
+}
+
+/// Compacts all live functions in [m] into a dead-region-free [ZirModule] in strictly `O(V + E)` time.
+///
+/// Mirrors `rec_fuse_check_splice::compact_live_module`.
+compact_live_module(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+) -> #ok(ZirModule) | #err(ZirError) {
+  res = loop fid {
+    initial .cur_e = emitter_new();
+    initial .cur_sc = scratch_new();
+    while fid < m.funcs.len;
+    func = m.funcs[fid] else #outOfBounds -> func_def_empty();
+    (e1, sc1, new_fid) = clone_func_into_emitter(m, region_orders, func, cur_e, cur_sc);
+    is_entry = match m.entry { #some(ef) -> ef == fid, #none -> false };
+    e2 = if is_entry then emitter_set_entry(e1, new_fid) else e1;
+    cur_e' = attach_func_metadata(m, func.body, e2, sc1, remap_index, keypath_index, #none);
+    cur_sc' = sc1;
+  };
+  finish_remapped_aliases(res.cur_e, res.cur_sc)
+}

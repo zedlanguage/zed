@@ -1,0 +1,386 @@
+//! Structural matchers for Value-Hole TRMC list builders, nil-sentinel `Gamma` dispatch, and cons-pair
+//! unpacking (`TupleGet(0/1)`).
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_precond_trmc.rs
+
+import intern.interner.{SymId};
+
+import verify.fuse_check.zir_eq.{node_empty, region_empty};
+
+import verify.rec_fuse_check_emit.{node_inputs_or_empty, node_outputs_or_empty, topo_nodes};
+
+import verify.rec_fuse_check_precond.{
+  PrecondCtx,
+  TrmcListFuncInfo,
+  region_has_metadata,
+  region_uses_val_except,
+};
+
+import verify.rec_fuse_check_precond_pair.{gamma_branches_or_empty, index_of_int, region_has_self_call};
+
+import verify.rec_fuse_check_precond_prim.{EffectKind, OptNodeId, value_def_empty};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.ir.{ZirModule, zir_const_val};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Matched constant atom literal `(node, sym)`.
+struct ConstAtomHit { node: NodeId, sym: SymId }
+
+/// Optional constant atom node `(node, val)` used inside `Eq`/`Ne` nil checks.
+struct NilConstPair { node: NodeId, val: ValueId }
+
+/// Optional [NilConstPair].
+type OptNilConstPair = #none | #some(NilConstPair);
+
+/// Matched nil-sentinel `Gamma` dispatch predicate.
+struct NilDispatchHit { is_eq: bool, pred_node: NodeId, opt_nil: OptNilConstPair }
+
+/// Matched `(head, tail)` cons-pair unpack inside a branch region.
+struct ConsUnpackHit { hd_node: NodeId, hd_val: ValueId, tl_node: NodeId, tl_val: ValueId }
+
+/// Matched recursive branch structure of a TRMC list builder.
+struct TrmcRecBranchHit { call_node: NodeId, ctor_node: NodeId, call_pos: int }
+
+/// Matched full TRMC list-builder structure.
+struct TrmcListStructHit { info: TrmcListFuncInfo, base_nil_node: NodeId, call_pos: int }
+
+/// Single `(node, value)` pair used when scanning cons-pair projections.
+local struct NodeValPair { node: NodeId, val: ValueId }
+
+/// Matches a constant `#atom(sym)` producing value [v].
+///
+/// Mirrors `rec_fuse_check_precond_trmc::const_atom_node`.
+const_atom_node(m: ZirModule, v: ValueId) -> #none | #some(ConstAtomHit) {
+  vd = m.values[v] else #outOfBounds -> value_def_empty();
+  match vd.origin {
+    #nodeOutput(nid, 0) -> match (m.nodes[nid] else #outOfBounds -> node_empty()).kind {
+      #constVal(cid) -> match zir_const_val(m, cid) {
+        #some(#atom(sym)) -> #some(ConstAtomHit(node: nid, sym:)),
+        _ -> #none,
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  }
+}
+
+/// Matches a `Gamma` predicate dispatching [target_val] against [nil_tag] via `AtomIs`, `Eq`, or `Ne`.
+///
+/// Mirrors `rec_fuse_check_precond_trmc::match_nil_gamma_dispatch`.
+match_nil_gamma_dispatch(m: ZirModule, gamma_node: NodeId, target_val: ValueId, nil_tag: SymId) -> #none
+  | #some(NilDispatchHit) {
+  g_ins = node_inputs_or_empty(m, gamma_node);
+  if g_ins.len == 0 { #none } else {
+    pred = get_int(g_ins, 0, -1);
+    vd = m.values[pred] else #outOfBounds -> value_def_empty();
+    match vd.origin {
+      #nodeOutput(nid, 0) -> {
+        ins = node_inputs_or_empty(m, nid);
+        match (m.nodes[nid] else #outOfBounds -> node_empty()).kind {
+          #prim(#atomIs(sym)) -> if sym.raw == nil_tag.raw
+            && ins.len == 1
+            && get_int(ins, 0, -1) == target_val {
+            #some(NilDispatchHit(is_eq: true, pred_node: nid, opt_nil: #none))
+          } else { #none },
+          #prim(#eq) -> match_nil_eq_ne(m, nid, ins, target_val, nil_tag, true),
+          #prim(#ne) -> match_nil_eq_ne(m, nid, ins, target_val, nil_tag, false),
+          _ -> #none,
+        }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Helper matching `Eq`/`Ne` between [target_val] and a constant [nil_tag] atom.
+local match_nil_eq_ne(
+  m: ZirModule,
+  nid: NodeId,
+  ins: [ValueId],
+  target_val: ValueId,
+  nil_tag: SymId,
+  is_eq: bool,
+) -> #none | #some(NilDispatchHit) {
+  if ins.len != 2 { #none } else {
+    i0 = get_int(ins, 0, -1);
+    i1 = get_int(ins, 1, -1);
+    nil_val = if i0 == target_val then i1 else if i1 == target_val then i0 else -1;
+    if nil_val < 0 { #none } else {
+      match const_atom_node(m, nil_val) {
+        #some(hit) -> if hit.sym.raw == nil_tag.raw {
+          #some(
+            NilDispatchHit(
+              is_eq:,
+              pred_node: nid,
+              opt_nil: #some(NilConstPair(node: hit.node, val: nil_val)),
+            ),
+          )
+        } else { #none },
+        #none -> #none,
+      }
+    }
+  }
+}
+
+/// Verifies that [body] contains only the single-use nil dispatch predicate (plus optional nil constant) and
+/// the terminal `Gamma`.
+///
+/// Mirrors `rec_fuse_check_precond_trmc::nil_dispatch_body_ok`.
+nil_dispatch_body_ok(
+  m: ZirModule,
+  use_counts: [int],
+  body: RegionId,
+  pred_node: NodeId,
+  opt_nil: OptNilConstPair,
+) -> bool {
+  reg = m.regions[body] else #outOfBounds -> region_empty();
+  p_outs = node_outputs_or_empty(m, pred_node);
+  if p_outs.len == 0 { false } else {
+    pred_val = get_int(p_outs, 0, -1);
+    p_nd = m.nodes[pred_node] else #outOfBounds -> node_empty();
+    if p_nd.region != body || get_int(use_counts, pred_val, 0) != 1 { false } else {
+      match opt_nil {
+        #some(nc) -> (m.nodes[nc.node] else #outOfBounds -> node_empty()).region == body
+          && get_int(use_counts, nc.val, 0) == 1
+          && reg.nodes.len == 3,
+        #none -> reg.nodes.len == 2,
+      }
+    }
+  }
+}
+
+/// Locates unique `TupleGet(0/1, xs_fwd)` in [br] with zero extra uses of `tl_val`.
+///
+/// Mirrors `rec_fuse_check_precond_trmc::extract_cons_unpack`.
+extract_cons_unpack(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  br: RegionId,
+  xs_fwd: ValueId,
+  allowed_tl_consumer: NodeId,
+) -> #none | #some(ConsUnpackHit) {
+  order = topo_nodes(region_orders, br);
+  scan = loop i {
+    initial .hd: #none | #some(NodeValPair) = #none;
+    initial .tl: #none | #some(NodeValPair) = #none;
+    initial .ok = true;
+    while i < order.len && ok;
+    nid = get_int(order, i, -1);
+    if contains_int(node_inputs_or_empty(m, nid), xs_fwd) {
+      outs = node_outputs_or_empty(m, nid);
+      if outs.len == 0 {
+        ok' = false;
+      } else {
+        out0 = get_int(outs, 0, -1);
+        match (m.nodes[nid] else #outOfBounds -> node_empty()).kind {
+          #prim(#tupleGet(0)) -> if hd is #none {
+            hd' = #some(NodeValPair(node: nid, val: out0));
+          } else {
+            ok' = false;
+          },
+          #prim(#tupleGet(1)) -> if tl is #none {
+            tl' = #some(NodeValPair(node: nid, val: out0));
+          } else {
+            ok' = false;
+          },
+          _ -> {
+            ok' = false;
+          },
+        };
+      };
+    };
+  };
+  if !scan.ok { #none } else {
+    match scan.hd {
+      #none -> #none,
+      #some(h) -> match scan.tl {
+        #none -> #none,
+        #some(t) -> if !region_uses_val_except(m, br, t.val, #some(allowed_tl_consumer)) {
+          #some(ConsUnpackHit(hd_node: h.node, hd_val: h.val, tl_node: t.node, tl_val: t.val))
+        } else { #none },
+      },
+    }
+  }
+}
+
+/// Matches the unique self-recursive call and terminal `TupleMake(head, rec_call)` in TRMC branch [br].
+///
+/// Mirrors `rec_fuse_check_precond_trmc::match_trmc_rec_branch`.
+match_trmc_rec_branch(m: ZirModule, region_orders: [[NodeId]], fid: FuncId, br: RegionId) -> #none
+  | #some(TrmcRecBranchHit) {
+  reg = m.regions[br] else #outOfBounds -> region_empty();
+  order = topo_nodes(region_orders, br);
+  scan = loop pos {
+    initial .found_n = -1;
+    initial .found_pos = -1;
+    initial .dup = false;
+    while pos < order.len && !dup;
+    nid = get_int(order, pos, -1);
+    is_self = match (m.nodes[nid] else #outOfBounds -> node_empty()).kind {
+      #apply(#direct(c)) -> c == fid,
+      _ -> false,
+    };
+    if is_self {
+      if found_n >= 0 {
+        dup' = true;
+      } else {
+        found_n' = nid;
+        found_pos' = pos;
+      };
+    };
+  };
+  if scan.dup || scan.found_n < 0 || order.len == 0 { #none } else {
+    call_node = scan.found_n;
+    call_outs = node_outputs_or_empty(m, call_node);
+    ctor_node = get_int(order, order.len - 1, -1);
+    cins = node_inputs_or_empty(m, ctor_node);
+    couts = node_outputs_or_empty(m, ctor_node);
+    is_tmake = match (m.nodes[ctor_node] else #outOfBounds -> node_empty()).kind {
+      #prim(#tupleMake) -> true,
+      _ -> false,
+    };
+    ok = call_outs.len == 1
+      && ctor_node != call_node
+      && reg.results.len == 1
+      && couts.len == 1
+      && get_int(couts, 0, -1) == get_int(reg.results, 0, -2)
+      && is_tmake
+      && cins.len == 2
+      && get_int(cins, 1, -1) == get_int(call_outs, 0, -2)
+      && get_int(cins, 0, -1) != get_int(call_outs, 0, -1)
+      && !region_uses_val_except(m, br, get_int(call_outs, 0, -1), #some(ctor_node))
+      && !region_uses_val_except(m, br, get_int(reg.results, 0, -1), #none);
+    if ok then #some(TrmcRecBranchHit(call_node:, ctor_node:, call_pos: scan.found_pos)) else #none
+  }
+}
+
+/// Matches the full Value-Hole TRMC list-builder shape on function [fid]'s body [body].
+///
+/// Mirrors `rec_fuse_check_precond_trmc::match_trmc_list_struct`.
+match_trmc_list_struct(ctx: PrecondCtx, fid: FuncId, body: RegionId, effect: EffectKind) -> #none
+  | #some(TrmcListStructHit) {
+  m = ctx.module;
+  reg = m.regions[body] else #outOfBounds -> region_empty();
+  order = topo_nodes(ctx.region_orders, body);
+  if order.len == 0 { #none } else {
+    gamma_node = get_int(order, order.len - 1, -1);
+    match (m.nodes[gamma_node] else #outOfBounds -> node_empty()).kind {
+      #gamma(branches) -> {
+        brs = gamma_branches_or_empty(m, branches);
+        g_outs = node_outputs_or_empty(m, gamma_node);
+        pre_self = loop i {
+          initial .hit = false;
+          while i < order.len - 1 && !hit;
+          nid = get_int(order, i, -1);
+          hit' = match (m.nodes[nid] else #outOfBounds -> node_empty()).kind {
+            #apply(#direct(c)) -> c == fid,
+            _ -> false,
+          };
+        }.hit;
+        header_ok = reg.params.len > 0
+          && reg.results.len == 1
+          && !region_has_metadata(m, body, ctx.remap_index, ctx.keypath_regions)
+          && brs.len == 2
+          && g_outs.len == 1
+          && get_int(g_outs, 0, -1) == get_int(reg.results, 0, -2)
+          && !pre_self;
+        b0 = get_int(brs, 0, -1);
+        b1 = get_int(brs, 1, -1);
+        r0 = header_ok && region_has_self_call(m, fid, b0);
+        r1 = header_ok && region_has_self_call(m, fid, b1);
+        if !header_ok || r0 == r1 { #none } else {
+          rec_bi = if r1 then 1 else 0;
+          base_bi = 1 - rec_bi;
+          rec_br = if r1 then b1 else b0;
+          base_br = if r1 then b0 else b1;
+          match match_trmc_rec_branch(m, ctx.region_orders, fid, rec_br) {
+            #none -> #none,
+            #some(rh) -> {
+              base_reg = m.regions[base_br] else #outOfBounds -> region_empty();
+              if base_reg.results.len != 1 || base_reg.nodes.len != 1 { #none } else {
+                match const_atom_node(m, get_int(base_reg.results, 0, -1)) {
+                  #none -> #none,
+                  #some(ah) -> if (m.nodes[ah.node] else #outOfBounds -> node_empty()).region == base_br {
+                    info = TrmcListFuncInfo(
+                      body:,
+                      gamma_node:,
+                      rec_bi:,
+                      base_bi:,
+                      rec_br:,
+                      base_br:,
+                      call_node: rh.call_node,
+                      ctor_node: rh.ctor_node,
+                      nil_tag: ah.sym,
+                      effect:,
+                    );
+                    #some(TrmcListStructHit(info:, base_nil_node: ah.node, call_pos: rh.call_pos))
+                  } else { #none },
+                }
+              }
+            },
+          }
+        }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Locates a structural nil-atom constant node used solely by the body `Gamma` predicate.
+///
+/// Mirrors `rec_fuse_check_precond_trmc::find_structural_pred_nil`.
+find_structural_pred_nil(ctx: PrecondCtx, body: RegionId, g: NodeId, nil: SymId) -> OptNodeId {
+  m = ctx.module;
+  breg = m.regions[body] else #outOfBounds -> region_empty();
+  if breg.params.len == 0 { #none } else {
+    p0 = get_int(breg.params, 0, -1);
+    match match_nil_gamma_dispatch(m, g, p0, nil) {
+      #none -> #none,
+      #some(hit) -> {
+        p_reg = (m.nodes[hit.pred_node] else #outOfBounds -> node_empty()).region;
+        if p_reg != body { #none } else {
+          match hit.opt_nil {
+            #none -> #none,
+            #some(nc) -> if (m.nodes[nc.node] else #outOfBounds -> node_empty()).region == body
+              && get_int(ctx.use_counts, nc.val, 0) == 1 { #some(nc.node) } else { #none },
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Locates a structural `TupleGet(1)` tail-unpack node feeding the self-call's first argument.
+///
+/// Mirrors `rec_fuse_check_precond_trmc::find_structural_cons_tail`.
+find_structural_cons_tail(ctx: PrecondCtx, body: RegionId, info: TrmcListFuncInfo) -> OptNodeId {
+  m = ctx.module;
+  breg = m.regions[body] else #outOfBounds -> region_empty();
+  if breg.params.len == 0 { #none } else {
+    p0 = get_int(breg.params, 0, -1);
+    match match_nil_gamma_dispatch(m, info.gamma_node, p0, info.nil_tag) {
+      #none -> #none,
+      #some(hit) -> {
+        eq_bi = if hit.is_eq then 1 else 0;
+        if eq_bi != info.base_bi { #none } else {
+          g_ins = node_inputs_or_empty(m, info.gamma_node);
+          lp = if g_ins.len > 1 then index_of_int(g_ins, p0) - 1 else -1;
+          rec_reg = m.regions[info.rec_br] else #outOfBounds -> region_empty();
+          if lp < 0 || lp >= rec_reg.params.len { #none } else {
+            xs = get_int(rec_reg.params, lp, -1);
+            match extract_cons_unpack(m, ctx.region_orders, info.rec_br, xs, info.call_node) {
+              #none -> #none,
+              #some(cu) -> {
+                c_ins = node_inputs_or_empty(m, info.call_node);
+                if c_ins.len > 0 && get_int(c_ins, 0, -1) == cu.tl_val then #some(cu.tl_node) else #none
+              },
+            }
+          }
+        }
+      },
+    }
+  }
+}

@@ -1,0 +1,400 @@
+//! Phase-4 `PushPullFuse` chain verification helper returning a verified fused stage descriptor.
+//!
+//! Mirrors: crates/zed-verify/src/stream_fuse_check_fuse.rs
+
+import ds.id.{set_bool};
+
+import verify.stream_fuse_check_types.{
+  StreamFuseCheckError,
+  StreamFuseStep,
+  order_tag_eq,
+  stream_stage_default,
+};
+
+import zir.arr.{get_bool, get_int, slice_ints};
+
+import zir.stream_ir.{OptTerminalFold, StreamPlan, StreamStage, StreamStageKind};
+
+import zir.stream_ir_ops.{
+  FusedChainStep,
+  FusedTerminalFold,
+  StreamEffect,
+  stream_default_overflow_atom,
+  stream_effect_is_impure,
+  stream_effect_may_fail,
+  stream_fold_can_fail,
+  stream_map_can_fail_stage,
+  stream_map_is_pair_injective,
+  stream_pred_can_fail,
+};
+
+/// Optional [StreamEffect] for tracking the single allowed `#mayFailPure` stage in a fused chain.
+local type OptStreamEffect = #none | #some(StreamEffect);
+
+/// Verified fused chain metadata returned by [verify_push_pull_step].
+///
+/// ## Fields
+/// - [target_idx]: index of the final stage rewritten into `#fusedPushPull`.
+/// - [chain_input]: upstream stage feeding the head of the fused chain.
+/// - [combined_effect]: combined effect (`#pure` or single `#mayFailPure`).
+/// - [fused_steps]: ordered fused `Map`/`Where` steps.
+/// - [terminal_fold]: optional fused terminal fold.
+/// - [intermediate_ids]: intermediate stage ids eliminated by fusion.
+/// - [claimed]: updated boolean mask of claimed stages across Phase 4.
+struct VerifiedFusedChain {
+  target_idx: int,
+  chain_input: int,
+  combined_effect: StreamEffect,
+  fused_steps: [FusedChainStep],
+  terminal_fold: OptTerminalFold,
+  intermediate_ids: [int],
+  claimed: [bool],
+}
+
+/// Immutable verification context for one `PushPullFuse` step.
+///
+/// ## Fields
+/// - [plan]: Phase-4 input plan.
+/// - [uses]: per-stage consumer reference counts.
+/// - [is_output]: per-stage observable plan output flags.
+/// - [head]: head stage (`stage_ids[0]`) providing required region/scope/order.
+/// - [has_terminal_fold]: `true` iff witness declares a terminal `Fold`.
+/// - [step_idx]: zero-based global step index for diagnostics.
+local struct ChainVerifyCtx {
+  plan: StreamPlan,
+  uses: [int],
+  is_output: [bool],
+  head: StreamStage,
+  has_terminal_fold: bool,
+  step_idx: int,
+}
+
+/// Running effect, cancellation, and fused-step accumulator along a chain.
+///
+/// ## Fields
+/// - [active_may_fail]: optional single `#mayFailPure` encountered in the chain.
+/// - [seen_pure_fallible]: `true` once any `#pure` stage with fallible op has appeared.
+/// - [seen_non_pair_injective]: `true` once a non-pair-injective `Map` has appeared.
+/// - [fused_steps]: accumulated fused `Map`/`Where` steps.
+/// - [terminal_fold]: optional accumulated terminal fold.
+local struct ChainAccum {
+  active_may_fail: OptStreamEffect,
+  seen_pure_fallible: bool,
+  seen_non_pair_injective: bool,
+  fused_steps: [FusedChainStep],
+  terminal_fold: OptTerminalFold,
+}
+
+/// Result of verifying one chain stage (`#ok(ChainAccum)` or `#err(StreamFuseCheckError)`).
+local type ChainAccumRes = #ok(ChainAccum) | #err(StreamFuseCheckError);
+
+/// Result of [verify_push_pull_step].
+type VerifyChainRes = #ok(VerifiedFusedChain) | #err(StreamFuseCheckError);
+
+/// Returns `true` iff [eff] is `#mayFailPure(tag)` with `tag != STREAM_DEFAULT_OVERFLOW_ATOM`.
+///
+/// ## Params
+/// - [eff]: stream stage effect.
+///
+/// ## Returns
+/// `true` for non-default `MayFailPure` tags.
+local is_non_default_may_fail(eff: StreamEffect) -> bool = match eff {
+  #mayFailPure(tag) -> tag != stream_default_overflow_atom(),
+  _ -> false,
+};
+
+/// Returns `true` iff [kind]'s operator can emit a failure atom even on a `#pure` stage.
+///
+/// ## Params
+/// - [kind]: stage operator payload.
+///
+/// ## Returns
+/// `true` when `Map`, `Where`, or `Fold` may emit a runtime failure atom.
+local stage_op_can_fail(kind: StreamStageKind) -> bool = match kind {
+  #map(m) -> stream_map_can_fail_stage(m.op),
+  #whereFilter(_, pred) -> stream_pred_can_fail(pred),
+  #fold(_, op) -> stream_fold_can_fail(op),
+  _ -> false,
+};
+
+/// Validates stage kind and producer link for [st] and appends its fused entry onto [accum].
+///
+/// ## Params
+/// - [ctx]: chain verification context.
+/// - [st]: candidate stage in the fused chain.
+/// - [expected_in]: expected direct upstream stage id.
+/// - [is_last]: `true` when [st] is the final stage in `stage_ids`.
+/// - [accum]: running chain accumulator.
+///
+/// ## Returns
+/// `#ok(next_accum)` or `#err(StreamFuseCheckError)`.
+local check_chain_stage_kind(
+  ctx: ChainVerifyCtx,
+  st: StreamStage,
+  expected_in: int,
+  is_last: bool,
+  accum: ChainAccum,
+) -> ChainAccumRes {
+  step_idx = ctx.step_idx;
+  match st.kind {
+    #map(m) -> if m.input != expected_in {
+      #err(#invalidPushPullFuse(step_idx, "stage kind or producer link breaks push-pull chain"))
+    } else if is_last && ctx.has_terminal_fold {
+      #err(#invalidPushPullFuse(step_idx, "witness declared terminal fold but final stage is Map"))
+    } else {
+      #ok(
+        ChainAccum(
+          active_may_fail: accum.active_may_fail,
+          seen_pure_fallible: accum.seen_pure_fallible,
+          seen_non_pair_injective: accum.seen_non_pair_injective || !stream_map_is_pair_injective(m.op),
+          fused_steps: accum.fused_steps.push(#mapStep(m.op, st.effect)),
+          terminal_fold: accum.terminal_fold,
+        ),
+      )
+    },
+    #whereFilter(inp, pred) -> if inp != expected_in {
+      #err(#invalidPushPullFuse(step_idx, "stage kind or producer link breaks push-pull chain"))
+    } else if is_last && ctx.has_terminal_fold {
+      #err(#invalidPushPullFuse(step_idx, "witness declared terminal fold but final stage is Where"))
+    } else {
+      #ok(
+        ChainAccum(
+          active_may_fail: accum.active_may_fail,
+          seen_pure_fallible: accum.seen_pure_fallible,
+          seen_non_pair_injective: accum.seen_non_pair_injective,
+          fused_steps: accum.fused_steps.push(#whereStep(pred, st.effect)),
+          terminal_fold: accum.terminal_fold,
+        ),
+      )
+    },
+    #fold(inp, op) -> if is_last && ctx.has_terminal_fold && inp == expected_in {
+      #ok(
+        ChainAccum(
+          active_may_fail: accum.active_may_fail,
+          seen_pure_fallible: accum.seen_pure_fallible,
+          seen_non_pair_injective: accum.seen_non_pair_injective,
+          fused_steps: accum.fused_steps,
+          terminal_fold: #some(FusedTerminalFold(op:, effect: st.effect)),
+        ),
+      )
+    } else { #err(#invalidPushPullFuse(step_idx, "stage kind or producer link breaks push-pull chain")) },
+    _ -> #err(#invalidPushPullFuse(step_idx, "stage kind or producer link breaks push-pull chain")),
+  }
+}
+
+/// Validates failure-atom ordering barriers for stage [st] against [accum].
+///
+/// ## Params
+/// - [step_idx]: zero-based global step index for diagnostics.
+/// - [st]: candidate stage in the fused chain.
+/// - [accum]: running chain accumulator.
+///
+/// ## Returns
+/// `#ok(updated_accum)` or `#err(#invalidPushPullFuse(step_idx, reason))`.
+local check_chain_stage_effect(step_idx: int, st: StreamStage, accum: ChainAccum) -> ChainAccumRes {
+  op_can_fail = stage_op_can_fail(st.kind);
+  if stream_effect_may_fail(st.effect) {
+    has_active = match accum.active_may_fail { #some(_) -> true, #none -> false };
+    if has_active || is_non_default_may_fail(st.effect) && accum.seen_pure_fallible {
+      #err(
+        #invalidPushPullFuse(
+          step_idx,
+          "cannot fuse multiple potentially-failing stages with distinct failure tags",
+        ),
+      )
+    } else {
+      #ok(
+        ChainAccum(
+          active_may_fail: #some(st.effect),
+          seen_pure_fallible: accum.seen_pure_fallible,
+          seen_non_pair_injective: accum.seen_non_pair_injective,
+          fused_steps: accum.fused_steps,
+          terminal_fold: accum.terminal_fold,
+        ),
+      )
+    }
+  } else if op_can_fail {
+    active_non_def = match accum.active_may_fail { #some(e) -> is_non_default_may_fail(e), #none -> false };
+    if active_non_def {
+      #err(#invalidPushPullFuse(step_idx, "cannot fuse Pure fallible op with non-default MayFailPure stage"))
+    } else {
+      #ok(
+        ChainAccum(
+          active_may_fail: accum.active_may_fail,
+          seen_pure_fallible: true,
+          seen_non_pair_injective: accum.seen_non_pair_injective,
+          fused_steps: accum.fused_steps,
+          terminal_fold: accum.terminal_fold,
+        ),
+      )
+    }
+  } else { #ok(accum) }
+}
+
+/// Validates one stage [sid] at position [pos] inside a `PushPullFuse` chain.
+///
+/// ## Params
+/// - [ctx]: chain verification context.
+/// - [claimed]: mask of stages already claimed by earlier or current chains.
+/// - [sid]: candidate stage id.
+/// - [pos]: zero-based position inside `stage_ids`.
+/// - [expected_in]: expected upstream input stage id.
+/// - [is_last]: `true` when [pos] is the final slot in `stage_ids`.
+/// - [accum]: running chain accumulator.
+///
+/// ## Returns
+/// `#ok(next_accum)` or `#err(StreamFuseCheckError)`.
+local check_chain_stage(
+  ctx: ChainVerifyCtx,
+  claimed: [bool],
+  sid: int,
+  pos: int,
+  expected_in: int,
+  is_last: bool,
+  accum: ChainAccum,
+) -> ChainAccumRes {
+  step_idx = ctx.step_idx;
+  def_s = stream_stage_default();
+  if sid < 0 || sid >= ctx.plan.stages.len || get_bool(claimed, sid, true) || pos > 0 && sid <= expected_in {
+    #err(#invalidPushPullFuse(step_idx, "chain stage id out of bounds, non-ascending, or overlapping"))
+  } else {
+    st = ctx.plan.stages[sid] else #outOfBounds -> def_s;
+    if st.region_id != ctx.head.region_id
+      || st.scope != ctx.head.scope
+      || !order_tag_eq(st.order, ctx.head.order) {
+      #err(#invalidPushPullFuse(step_idx, "fused stages must share region, wave scope, and order tag"))
+    } else if stream_effect_is_impure(st.effect) {
+      #err(#invalidPushPullFuse(step_idx, "cannot fuse across StreamEffect::Impure port barrier"))
+    } else if accum.seen_non_pair_injective {
+      #err(
+        #invalidPushPullFuse(
+          step_idx,
+          "cannot append stages after non-pair-injective Map (Z-set cancellation risk)",
+        ),
+      )
+    } else {
+      match check_chain_stage_effect(step_idx, st, accum) {
+        #err(e) -> #err(e),
+        #ok(acc1) -> if !is_last && (get_int(ctx.uses, sid, 0) != 1 || get_bool(ctx.is_output, sid, false)) {
+          #err(#invalidPushPullFuse(step_idx, "intermediate fused stage must be single-use and non-output"))
+        } else { check_chain_stage_kind(ctx, st, expected_in, is_last, acc1) },
+      }
+    }
+  }
+}
+
+/// Runs the sequential stage-verification loop across [stage_ids] for one `PushPullFuse` step.
+///
+/// ## Params
+/// - [ctx]: chain verification context.
+/// - [stage_ids]: strictly ascending candidate fused stage ids (`len >= 2`).
+/// - [chain_input]: upstream input stage feeding `stage_ids[0]`.
+/// - [claimed]: mask of stages already claimed by earlier chains.
+///
+/// ## Returns
+/// `#ok(VerifiedFusedChain)` or `#err(StreamFuseCheckError)`.
+local verify_chain_stages(
+  ctx: ChainVerifyCtx,
+  stage_ids: [int],
+  chain_input: int,
+  claimed: [bool],
+) -> VerifyChainRes {
+  init_acc = ChainAccum(
+    active_may_fail: #none,
+    seen_pure_fallible: false,
+    seen_non_pair_injective: false,
+    fused_steps: [],
+    terminal_fold: #none,
+  );
+  run = loop pos {
+    initial .acc = init_acc;
+    initial .clm = claimed;
+    initial .err: #ok | #err(StreamFuseCheckError) = #ok;
+    while pos < stage_ids.len && match err { #ok -> true, _ -> false };
+    sid = get_int(stage_ids, pos, -1);
+    is_last = pos + 1 == stage_ids.len;
+    expected_in = if pos == 0 then chain_input else get_int(stage_ids, pos - 1, -1);
+    match check_chain_stage(ctx, clm, sid, pos, expected_in, is_last, acc) {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      #ok(next_acc) -> {
+        acc' = next_acc;
+        clm' = set_bool(clm, sid, true);
+      },
+    };
+  };
+  match run.err {
+    #err(e) -> #err(e),
+    #ok -> {
+      combined: StreamEffect = match run.acc.active_may_fail { #none -> #pure, #some(e) -> e };
+      last_pos = stage_ids.len - 1;
+      #ok(
+        VerifiedFusedChain(
+          target_idx: get_int(stage_ids, last_pos, 0),
+          chain_input:,
+          combined_effect: combined,
+          fused_steps: run.acc.fused_steps,
+          terminal_fold: run.acc.terminal_fold,
+          intermediate_ids: slice_ints(stage_ids, 0, last_pos),
+          claimed: run.clm,
+        ),
+      )
+    },
+  }
+}
+
+/// Verifies a complete Phase-4 `PushPullFuse` step and returns its [VerifiedFusedChain].
+///
+/// ## Params
+/// - [plan]: Phase-4 input plan.
+/// - [uses]: per-stage consumer reference counts.
+/// - [is_output]: observable plan output mask.
+/// - [claimed]: mask of stages already claimed by earlier chains.
+/// - [step]: candidate certificate step.
+/// - [step_idx]: zero-based global step index for diagnostics.
+///
+/// ## Returns
+/// `#ok(VerifiedFusedChain)` or `#err(StreamFuseCheckError)`.
+verify_push_pull_step(
+  plan: StreamPlan,
+  uses: [int],
+  is_output: [bool],
+  claimed: [bool],
+  step: StreamFuseStep,
+  step_idx: int,
+) -> VerifyChainRes {
+  n = plan.stages.len;
+  def_s = stream_stage_default();
+  match step.kind {
+    #pushPullFuse(pf) -> {
+      stage_ids = pf.stage_ids;
+      head_id = get_int(stage_ids, 0, -1);
+      if stage_ids.len < 2 || head_id < 0 || head_id >= n {
+        #err(#invalidPushPullFuse(step_idx, "push-pull fusion chain requires >= 2 valid stages"))
+      } else {
+        head = plan.stages[head_id] else #outOfBounds -> def_s;
+        head_in: #ok(int) | #err(StreamFuseCheckError) = match head.kind {
+          #map(m) -> #ok(m.input),
+          #whereFilter(inp, _) -> #ok(inp),
+          _ -> #err(#invalidPushPullFuse(step_idx, "push-pull chain must start with a Map or Where stage")),
+        };
+        match head_in {
+          #err(e) -> #err(e),
+          #ok(chain_input) -> {
+            ctx = ChainVerifyCtx(
+              plan:,
+              uses:,
+              is_output:,
+              head:,
+              has_terminal_fold: pf.has_terminal_fold,
+              step_idx:,
+            );
+            verify_chain_stages(ctx, stage_ids, chain_input, claimed)
+          },
+        }
+      }
+    },
+    _ -> #err(#outOfOrderPhase(step_idx)),
+  }
+}

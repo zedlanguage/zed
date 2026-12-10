@@ -1,0 +1,444 @@
+//! Cross-SCC verified callee summaries, proof-used parameter bound requirements, and module function-name
+//! index slots for ZIR-bound termination verification.
+//!
+//! Extracted from `crates/zed-verify/src/termination_zir_ctx.rs` and `termination_zir_bounds_ext.rs` so
+//! `termination_zir_bounds_ext` and `termination_zir_ctx` share [VerifiedCalleeContext],
+//! [VerifiedCalleeInfo], [ParamBoundReq], and [NameSlot] without circular imports.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_bounds_ext.rs
+
+import verify.termination.{OptIntVal};
+
+/// Proved parameter lower/upper bound required at every external call site.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds_ext.rs::ParamBoundReq`.
+///
+/// ## Fields
+/// - [param]: zero-based callee parameter index.
+/// - [lo]: optional inclusive lower bound required on [param].
+/// - [hi]: optional inclusive upper bound required on [param].
+struct ParamBoundReq { param: int, lo: OptIntVal, hi: OptIntVal }
+
+/// Independently verified summary for a callee function already checked by `verify`.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_ctx.rs::VerifiedCalleeInfo`.
+///
+/// ## Fields
+/// - [is_proved_total]: `true` iff callee was independently proved `AlwaysEnds` (`#proved`).
+/// - [static_bytes]: independently verified static memory byte bound (`has: true` iff `@preallocated`).
+struct VerifiedCalleeInfo { is_proved_total: bool, static_bytes: OptIntVal }
+
+/// Optional [VerifiedCalleeInfo] wrapper avoiding bare `#none` mixed with heap values.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: callee summary when [has] is `true`.
+struct OptVerifiedCalleeInfo { has: bool, val: VerifiedCalleeInfo }
+
+/// One `(fid, info)` entry inside [VerifiedCalleeContext].
+///
+/// ## Fields
+/// - [fid]: ZIR `FuncId`.
+/// - [info]: verified callee summary.
+struct FuncCalleeEntry { fid: int, info: VerifiedCalleeInfo }
+
+/// One `(name, info)` entry inside [VerifiedCalleeContext].
+///
+/// ## Fields
+/// - [name]: canonical UTF-8 function name.
+/// - [info]: verified callee summary.
+struct NameCalleeEntry { name: Utf8String, info: VerifiedCalleeInfo }
+
+/// One `(fid, reqs)` entry storing proof-used parameter bounds keyed by `FuncId`.
+///
+/// ## Fields
+/// - [fid]: ZIR `FuncId`.
+/// - [reqs]: sorted parameter bound requirements.
+struct FuncBoundsEntry { fid: int, reqs: [ParamBoundReq] }
+
+/// One `(name, reqs)` entry storing proof-used parameter bounds keyed by name.
+///
+/// ## Fields
+/// - [name]: canonical UTF-8 function name.
+/// - [reqs]: sorted parameter bound requirements.
+struct NameBoundsEntry { name: Utf8String, reqs: [ParamBoundReq] }
+
+/// Cross-SCC table of independently verified callees keyed by `FuncId` and/or name.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_ctx.rs::VerifiedCalleeContext`.
+///
+/// ## Fields
+/// - [by_func]: verified summaries keyed by `FuncId`.
+/// - [by_name]: verified summaries keyed by function name.
+/// - [bounds_by_func]: proof-used parameter bounds keyed by `FuncId`.
+/// - [bounds_by_name]: proof-used parameter bounds keyed by function name.
+struct VerifiedCalleeContext {
+  by_func: [FuncCalleeEntry],
+  by_name: [NameCalleeEntry],
+  bounds_by_func: [FuncBoundsEntry],
+  bounds_by_name: [NameBoundsEntry],
+}
+
+/// Optional [VerifiedCalleeContext] wrapper avoiding bare `#none` mixed with heap values.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: callee context when [has] is `true`.
+struct OptVerifiedCalleeContext { has: bool, val: VerifiedCalleeContext }
+
+/// Resolution status of one function name in a ZIR module.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_ctx.rs::NameSlot`.
+///
+/// ## Variants
+/// - [#nsUnique(int, int)]: `(fid, body_region)` uniquely bound to this name.
+/// - [#nsDuplicate]: two or more functions in the module share this name.
+type NameSlot = #nsUnique(int, int) | #nsDuplicate;
+
+/// One `(name, slot)` entry in `ZirTerminationContext.by_name`.
+///
+/// ## Fields
+/// - [name]: resolved UTF-8 function name.
+/// - [slot]: unique binding or `#nsDuplicate`.
+struct NameSlotEntry { name: Utf8String, slot: NameSlot }
+
+/// Optional [NameSlot] lookup result.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: matched [NameSlot] when [has] is `true`.
+struct OptNameSlot { has: bool, val: NameSlot }
+
+/// Creates an empty [VerifiedCalleeContext].
+///
+/// Mirrors `VerifiedCalleeContext::new`.
+///
+/// ## Returns
+/// Fresh empty callee context.
+verified_callee_ctx_new() -> VerifiedCalleeContext = VerifiedCalleeContext(
+  by_func: [],
+  by_name: [],
+  bounds_by_func: [],
+  bounds_by_name: [],
+);
+
+/// Returns a default [VerifiedCalleeInfo] for safe indexing fallbacks.
+///
+/// ## Returns
+/// Unproved non-static callee summary.
+verified_callee_info_default() -> VerifiedCalleeInfo = VerifiedCalleeInfo(
+  is_proved_total: false,
+  static_bytes: OptIntVal(has: false, val: 0),
+);
+
+/// Records an independently verified callee keyed by ZIR `FuncId` [fid].
+///
+/// Mirrors `VerifiedCalleeContext::insert_func`.
+///
+/// ## Params
+/// - [ctx]: callee context.
+/// - [fid]: ZIR `FuncId`.
+/// - [info]: verified callee summary.
+///
+/// ## Returns
+/// Updated [VerifiedCalleeContext].
+verified_callee_ctx_insert_func(
+  ctx: VerifiedCalleeContext,
+  fid: int,
+  info: VerifiedCalleeInfo,
+) -> VerifiedCalleeContext {
+  def_e = FuncCalleeEntry(fid: -1, info: verified_callee_info_default());
+  pos = loop i {
+    initial .idx = -1;
+    while i < ctx.by_func.len && idx < 0;
+    e = ctx.by_func[i] else #outOfBounds -> def_e;
+    if e.fid == fid {
+      idx' = i;
+    };
+  }.idx;
+  entry = FuncCalleeEntry(fid:, info:);
+  next_bf = if pos >= 0 && pos < ctx.by_func.len {
+    ctx.by_func.set(pos, entry) else #outOfBounds -> []
+  } else { ctx.by_func.push(entry) };
+  VerifiedCalleeContext(
+    by_func: next_bf,
+    by_name: ctx.by_name,
+    bounds_by_func: ctx.bounds_by_func,
+    bounds_by_name: ctx.bounds_by_name,
+  )
+}
+
+/// Records an independently verified callee keyed by function [name].
+///
+/// Mirrors `VerifiedCalleeContext::insert_name`.
+///
+/// ## Params
+/// - [ctx]: callee context.
+/// - [name]: canonical UTF-8 function name.
+/// - [info]: verified callee summary.
+///
+/// ## Returns
+/// Updated [VerifiedCalleeContext].
+verified_callee_ctx_insert_name(
+  ctx: VerifiedCalleeContext,
+  name: Utf8String,
+  info: VerifiedCalleeInfo,
+) -> VerifiedCalleeContext {
+  def_e = NameCalleeEntry(name: "", info: verified_callee_info_default());
+  pos = loop i {
+    initial .idx = -1;
+    while i < ctx.by_name.len && idx < 0;
+    e = ctx.by_name[i] else #outOfBounds -> def_e;
+    if e.name == name {
+      idx' = i;
+    };
+  }.idx;
+  entry = NameCalleeEntry(name:, info:);
+  next_bn = if pos >= 0 && pos < ctx.by_name.len {
+    ctx.by_name.set(pos, entry) else #outOfBounds -> []
+  } else { ctx.by_name.push(entry) };
+  VerifiedCalleeContext(
+    by_func: ctx.by_func,
+    by_name: next_bn,
+    bounds_by_func: ctx.bounds_by_func,
+    bounds_by_name: ctx.bounds_by_name,
+  )
+}
+
+/// Records non-empty proof-used parameter bounds [reqs] keyed by `FuncId` [fid].
+///
+/// Mirrors `VerifiedCalleeContext::insert_func_bounds`.
+///
+/// ## Params
+/// - [ctx]: callee context.
+/// - [fid]: ZIR `FuncId`.
+/// - [reqs]: sorted parameter bound requirements.
+///
+/// ## Returns
+/// Updated [VerifiedCalleeContext].
+verified_callee_ctx_insert_func_bounds(
+  ctx: VerifiedCalleeContext,
+  fid: int,
+  reqs: [ParamBoundReq],
+) -> VerifiedCalleeContext {
+  if reqs.len == 0 { ctx } else {
+    def_e = FuncBoundsEntry(fid: -1, reqs: []);
+    pos = loop i {
+      initial .idx = -1;
+      while i < ctx.bounds_by_func.len && idx < 0;
+      e = ctx.bounds_by_func[i] else #outOfBounds -> def_e;
+      if e.fid == fid {
+        idx' = i;
+      };
+    }.idx;
+    entry = FuncBoundsEntry(fid:, reqs:);
+    next_bbf = if pos >= 0 && pos < ctx.bounds_by_func.len {
+      ctx.bounds_by_func.set(pos, entry) else #outOfBounds -> []
+    } else { ctx.bounds_by_func.push(entry) };
+    VerifiedCalleeContext(
+      by_func: ctx.by_func,
+      by_name: ctx.by_name,
+      bounds_by_func: next_bbf,
+      bounds_by_name: ctx.bounds_by_name,
+    )
+  }
+}
+
+/// Records non-empty proof-used parameter bounds [reqs] keyed by function [name].
+///
+/// Mirrors `VerifiedCalleeContext::insert_name_bounds`.
+///
+/// ## Params
+/// - [ctx]: callee context.
+/// - [name]: canonical UTF-8 function name.
+/// - [reqs]: sorted parameter bound requirements.
+///
+/// ## Returns
+/// Updated [VerifiedCalleeContext].
+verified_callee_ctx_insert_name_bounds(
+  ctx: VerifiedCalleeContext,
+  name: Utf8String,
+  reqs: [ParamBoundReq],
+) -> VerifiedCalleeContext {
+  if reqs.len == 0 { ctx } else {
+    def_e = NameBoundsEntry(name: "", reqs: []);
+    pos = loop i {
+      initial .idx = -1;
+      while i < ctx.bounds_by_name.len && idx < 0;
+      e = ctx.bounds_by_name[i] else #outOfBounds -> def_e;
+      if e.name == name {
+        idx' = i;
+      };
+    }.idx;
+    entry = NameBoundsEntry(name:, reqs:);
+    next_bbn = if pos >= 0 && pos < ctx.bounds_by_name.len {
+      ctx.bounds_by_name.set(pos, entry) else #outOfBounds -> []
+    } else { ctx.bounds_by_name.push(entry) };
+    VerifiedCalleeContext(
+      by_func: ctx.by_func,
+      by_name: ctx.by_name,
+      bounds_by_func: ctx.bounds_by_func,
+      bounds_by_name: next_bbn,
+    )
+  }
+}
+
+/// Looks up verified callee info first by `FuncId` [fid], falling back to [name].
+///
+/// Mirrors `VerifiedCalleeContext::lookup`.
+///
+/// ## Params
+/// - [ctx]: callee context.
+/// - [fid]: ZIR `FuncId`.
+/// - [name]: resolved function name.
+///
+/// ## Returns
+/// [OptVerifiedCalleeInfo] carrying the matching summary, or `has: false`.
+verified_callee_ctx_lookup(ctx: VerifiedCalleeContext, fid: int, name: Utf8String) -> OptVerifiedCalleeInfo {
+  def_i = verified_callee_info_default();
+  def_fe = FuncCalleeEntry(fid: -1, info: def_i);
+  f_st = loop i {
+    initial .found = false;
+    initial .val = def_i;
+    while i < ctx.by_func.len && !found;
+    e = ctx.by_func[i] else #outOfBounds -> def_fe;
+    if e.fid == fid {
+      found' = true;
+      val' = e.info;
+    };
+  };
+  if f_st.found { OptVerifiedCalleeInfo(has: true, val: f_st.val) } else {
+    def_ne = NameCalleeEntry(name: "", info: def_i);
+    n_st = loop i {
+      initial .found = false;
+      initial .val = def_i;
+      while i < ctx.by_name.len && !found;
+      e = ctx.by_name[i] else #outOfBounds -> def_ne;
+      if e.name == name {
+        found' = true;
+        val' = e.info;
+      };
+    };
+    OptVerifiedCalleeInfo(has: n_st.found, val: n_st.val)
+  }
+}
+
+/// Looks up recorded proof-used parameter bounds by `FuncId` [fid], falling back to [name].
+///
+/// Mirrors `VerifiedCalleeContext::lookup_bounds`.
+///
+/// ## Params
+/// - [ctx]: callee context.
+/// - [fid]: ZIR `FuncId`.
+/// - [name]: resolved function name.
+///
+/// ## Returns
+/// Array of [ParamBoundReq] (empty when none are recorded).
+verified_callee_ctx_lookup_bounds(ctx: VerifiedCalleeContext, fid: int, name: Utf8String) -> [ParamBoundReq] {
+  def_fe = FuncBoundsEntry(fid: -1, reqs: []);
+  f_st = loop i {
+    initial .found = false;
+    initial .val: [ParamBoundReq] = [];
+    while i < ctx.bounds_by_func.len && !found;
+    e = ctx.bounds_by_func[i] else #outOfBounds -> def_fe;
+    if e.fid == fid {
+      found' = true;
+      val' = e.reqs;
+    };
+  };
+  if f_st.found { f_st.val } else {
+    def_ne = NameBoundsEntry(name: "", reqs: []);
+    loop i {
+      initial .found = false;
+      initial .val: [ParamBoundReq] = [];
+      while i < ctx.bounds_by_name.len && !found;
+      e = ctx.bounds_by_name[i] else #outOfBounds -> def_ne;
+      if e.name == name {
+        found' = true;
+        val' = e.reqs;
+      };
+    }.val
+  }
+}
+
+/// Returns `true` iff [ctx] records at least one non-empty parameter bound list.
+///
+/// Mirrors `VerifiedCalleeContext::has_any_bounds`.
+///
+/// ## Params
+/// - [ctx]: callee context.
+///
+/// ## Returns
+/// `true` when any `FuncId` or name carries a required parameter bound.
+verified_callee_ctx_has_any_bounds(ctx: VerifiedCalleeContext) -> bool {
+  def_fe = FuncBoundsEntry(fid: -1, reqs: []);
+  in_f = loop i {
+    initial .any = false;
+    while i < ctx.bounds_by_func.len && !any;
+    e = ctx.bounds_by_func[i] else #outOfBounds -> def_fe;
+    if e.reqs.len > 0 {
+      any' = true;
+    };
+  }.any;
+  if in_f { true } else {
+    def_ne = NameBoundsEntry(name: "", reqs: []);
+    loop i {
+      initial .any = false;
+      while i < ctx.bounds_by_name.len && !any;
+      e = ctx.bounds_by_name[i] else #outOfBounds -> def_ne;
+      if e.reqs.len > 0 {
+        any' = true;
+      };
+    }.any
+  }
+}
+
+/// Looks up [name] in a `ZirTerminationContext` name-slot table [table].
+///
+/// ## Params
+/// - [table]: indexed name-slot entries.
+/// - [name]: UTF-8 function name.
+///
+/// ## Returns
+/// [OptNameSlot] carrying the matching slot, or `has: false`.
+name_slot_lookup(table: [NameSlotEntry], name: Utf8String) -> OptNameSlot {
+  def_ns: NameSlot = #nsDuplicate;
+  def_e = NameSlotEntry(name: "", slot: def_ns);
+  st = loop i {
+    initial .found = false;
+    initial .val: NameSlot = def_ns;
+    while i < table.len && !found;
+    e = table[i] else #outOfBounds -> def_e;
+    if e.name == name {
+      found' = true;
+      val' = e.slot;
+    };
+  };
+  OptNameSlot(has: st.found, val: st.val)
+}
+
+/// Inserts or marks `#nsDuplicate` for `(name, fid, body)` in [table].
+///
+/// ## Params
+/// - [table]: existing name-slot entries.
+/// - [name]: resolved UTF-8 function name.
+/// - [fid]: ZIR `FuncId`.
+/// - [body]: function body `RegionId`.
+///
+/// ## Returns
+/// Updated name-slot table.
+name_slot_insert(table: [NameSlotEntry], name: Utf8String, fid: int, body: int) -> [NameSlotEntry] {
+  def_ns: NameSlot = #nsDuplicate;
+  def_e = NameSlotEntry(name: "", slot: def_ns);
+  pos = loop i {
+    initial .idx = -1;
+    while i < table.len && idx < 0;
+    e = table[i] else #outOfBounds -> def_e;
+    if e.name == name {
+      idx' = i;
+    };
+  }.idx;
+  if pos >= 0 && pos < table.len {
+    table.set(pos, NameSlotEntry(name:, slot: #nsDuplicate)) else #outOfBounds -> []
+  } else { table.push(NameSlotEntry(name:, slot: #nsUnique(fid, body))) }
+}

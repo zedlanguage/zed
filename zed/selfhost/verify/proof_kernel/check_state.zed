@@ -1,0 +1,391 @@
+//! Iterative proof-checking state, hypothesis multiset scoping, and worklist frames.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/check.rs (`CheckState`, `Work`), split so `check_rules.zed`
+//! and `check.zed` form a strictly acyclic module DAG. Enforces exact hypothesis refcounting, ordered
+//! hiding/restoration of `#induction` guards, and monotonic `Grade` lowering.
+
+import verify.proof_kernel.context.{LawContext};
+
+import verify.proof_kernel.expr.{BinOp, ProofExpr, ProofVal, expr_binary, expr_bool, expr_unary};
+
+import verify.proof_kernel.expr_ops.{expr_eq};
+
+import verify.proof_kernel.hash.{expr_digest};
+
+import verify.proof_kernel.linear_bind.{is_nonneg_guard};
+
+import verify.proof_kernel.term.{CaseArm, ChainKind, LawId, ProofTerm};
+
+import intern.interner.{SymId};
+
+import verify.grade.{Grade, grade_min};
+
+/// One hypothesis entry stored inside a digest bucket with multiplicity count.
+///
+/// ## Fields
+/// - [expr]: Distinct active hypothesis proposition.
+/// - [count]: Positive multiplicity of [expr] currently pushed on the hypothesis stack.
+struct HypEntry { expr: ProofExpr, count: int }
+
+/// Hypothesis temporarily hidden during `#induction` along with its original stack index.
+///
+/// ## Fields
+/// - [index]: Original zero-based stack position before hiding.
+/// - [hyp]: Hidden non-negativity guard proposition.
+struct HiddenHyp { index: int, hyp: ProofExpr }
+
+/// Worklist item requesting verification of [term] against [goal].
+///
+/// ## Fields
+/// - [goal]: Target proposition to establish.
+/// - [term]: Proof term to check.
+struct VerifyWork { goal: ProofExpr, term: ProofTerm }
+
+/// Worklist item iterating through adjacent pairs of a `#chain` proof.
+///
+/// ## Fields
+/// - [kind]: Equality or implication relation.
+/// - [claims]: Intermediate claim expressions.
+/// - [steps]: Per-step subproof terms.
+/// - [idx]: Current zero-based step index.
+struct ChainStepWork { kind: ChainKind, claims: [ProofExpr], steps: [ProofTerm], idx: int }
+
+/// Worklist item iterating through exhaustive arms of a `#cases` proof.
+///
+/// ## Fields
+/// - [on]: Scrutinee expression.
+/// - [is_bool]: `true` when splitting over `#bool` (adds `on` / `!on`).
+/// - [goal]: Goal proposition verified in each arm.
+/// - [arms]: Case arms slice.
+/// - [idx]: Current zero-based arm index.
+struct CasesArmWork { on: ProofExpr, is_bool: bool, goal: ProofExpr, arms: [CaseArm], idx: int }
+
+/// Iterative checker worklist frame mirroring `proof_kernel::check::Work`.
+///
+/// ## Variants
+/// - [#verify]: Verify a proof term against a goal.
+/// - [#popHyps]: Pop `n` scoped hypotheses from the hypothesis stack.
+/// - [#pushHyps]: Push a batch of scoped hypotheses onto the hypothesis stack.
+/// - [#restoreHidden]: Re-insert previously hidden `#induction` guards at original positions.
+/// - [#chainStep]: Advance a `#chain` transitivity step.
+/// - [#casesArm]: Advance a `#cases` arm under its case hypothesis.
+type Work = #verify(VerifyWork)
+  | #popHyps(int)
+  | #pushHyps([ProofExpr])
+  | #restoreHidden([HiddenHyp])
+  | #chainStep(ChainStepWork)
+  | #casesArm(CasesArmWork);
+
+/// Mutable-by-value state threaded through the iterative proof checker mirroring `CheckState`.
+///
+/// ## Fields
+/// - [ctx]: Immutable [LawContext] registry.
+/// - [hyps]: Scoped hypothesis stack.
+/// - [hyp_buckets]: Digest-bucketed multiset for `O(1)` amortized exact hypothesis lookup.
+/// - [grade]: Monotonically lowered evidence [Grade] (starts at `#proved`).
+/// - [law_deps]: Set of cited `LawId.raw` dependencies (`LawId.raw -> true`).
+struct CheckState {
+  ctx: LawContext,
+  hyps: [ProofExpr],
+  hyp_buckets: Map(Utf8String, [HypEntry]),
+  grade: Grade,
+  law_deps: Map(int, bool),
+}
+
+/// Pair returned by [check_state_remove_nonneg_hyps].
+///
+/// ## Fields
+/// - [state]: Updated [CheckState] with matching guards removed.
+/// - [hidden]: Removed guards in ascending original stack index order.
+struct HideHypsOut { state: CheckState, hidden: [HiddenHyp] }
+
+/// Creates a fresh [CheckState] with empty hypotheses and initial grade `#proved`.
+///
+/// ## Params
+/// - [ctx]: Law registry used during verification.
+///
+/// ## Returns
+/// Initialized [CheckState].
+check_state_new(ctx: LawContext) -> CheckState = CheckState(
+  ctx:,
+  hyps: [],
+  hyp_buckets: Map(),
+  grade: #proved,
+  law_deps: Map(),
+);
+
+/// Increments the multiplicity of [hyp] inside digest-bucketed multiset [buckets].
+///
+/// ## Params
+/// - [buckets]: Current bucket map.
+/// - [hyp]: Hypothesis proposition being pushed.
+///
+/// ## Returns
+/// Updated bucket map with [hyp] count incremented by `1`.
+local buckets_inc(buckets: Map(Utf8String, [HypEntry]), hyp: ProofExpr) -> Map(Utf8String, [HypEntry]) {
+  key = expr_digest(hyp).to_hex;
+  empty: [HypEntry] = [];
+  bucket = buckets.get(key) else #notFound -> empty;
+  res = loop i {
+    initial out: [HypEntry] = [];
+    initial found = false;
+    while i < bucket.len;
+    e = bucket[i] else #outOfBounds -> HypEntry(expr: expr_bool(false), count: 0);
+    if !found && expr_eq(e.expr, hyp) {
+      out' = out.push(HypEntry(expr: e.expr, count: e.count + 1));
+      found' = true;
+    } else {
+      out' = out.push(e);
+    };
+    {
+      .out = out;
+      .found = found;
+    }
+  };
+  next_bucket = if res.found then res.out else res.out.push(HypEntry(expr: hyp, count: 1));
+  buckets.set(key, next_bucket)
+}
+
+/// Decrements the multiplicity of [hyp] inside digest-bucketed multiset [buckets].
+///
+/// Removes the bucket key entirely when its last entry reaches count `0`.
+///
+/// ## Params
+/// - [buckets]: Current bucket map.
+/// - [hyp]: Hypothesis proposition being popped or hidden.
+///
+/// ## Returns
+/// Updated bucket map with [hyp] count decremented by `1`.
+local buckets_dec(buckets: Map(Utf8String, [HypEntry]), hyp: ProofExpr) -> Map(Utf8String, [HypEntry]) {
+  key = expr_digest(hyp).to_hex;
+  empty: [HypEntry] = [];
+  bucket = buckets.get(key) else #notFound -> empty;
+  next_bucket = loop i {
+    initial out: [HypEntry] = [];
+    initial done = false;
+    while i < bucket.len;
+    e = bucket[i] else #outOfBounds -> HypEntry(expr: expr_bool(false), count: 0);
+    if !done && expr_eq(e.expr, hyp) {
+      done' = true;
+      if e.count > 1 {
+        out' = out.push(HypEntry(expr: e.expr, count: e.count - 1));
+      };
+    } else {
+      out' = out.push(e);
+    };
+    out
+  };
+  if next_bucket.len == 0 then buckets.remove(key) else buckets.set(key, next_bucket)
+}
+
+/// Pushes [hyp] onto [st]'s hypothesis stack and multiset index.
+///
+/// ## Params
+/// - [st]: Current [CheckState].
+/// - [hyp]: Scoped hypothesis to add.
+///
+/// ## Returns
+/// Updated [CheckState].
+check_state_push_hyp(st: CheckState, hyp: ProofExpr) -> CheckState = CheckState(
+  ctx: st.ctx,
+  hyps: st.hyps.push(hyp),
+  hyp_buckets: buckets_inc(st.hyp_buckets, hyp),
+  grade: st.grade,
+  law_deps: st.law_deps,
+);
+
+/// Pops up to [count] scoped hypotheses from [st], keeping the multiset synchronized.
+///
+/// ## Params
+/// - [st]: Current [CheckState].
+/// - [count]: Number of top hypotheses to pop.
+///
+/// ## Returns
+/// Updated [CheckState].
+check_state_pop_hyps(st: CheckState, count: int) -> CheckState = loop i {
+  initial hyps = st.hyps;
+  initial buckets = st.hyp_buckets;
+  while i < count && hyps.len > 0;
+  match hyps.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, h) -> {
+      hyps' = rest;
+      buckets' = buckets_dec(buckets, h);
+    },
+  };
+  CheckState(ctx: st.ctx, hyps:, hyp_buckets: buckets, grade: st.grade, law_deps: st.law_deps)
+};
+
+/// Checks in `O(1)` amortized time whether [expr] is structurally active in [st].
+///
+/// ## Params
+/// - [st]: Current [CheckState].
+/// - [expr]: Candidate hypothesis proposition.
+///
+/// ## Returns
+/// `true` iff [expr] is currently present with count `>= 1`.
+check_state_has_hyp(st: CheckState, expr: ProofExpr) -> bool {
+  key = expr_digest(expr).to_hex;
+  empty: [HypEntry] = [];
+  bucket = st.hyp_buckets.get(key) else #notFound -> empty;
+  loop i {
+    initial found = false;
+    while i < bucket.len && !found;
+    e = bucket[i] else #outOfBounds -> HypEntry(expr: expr_bool(false), count: 0);
+    if e.count > 0 && expr_eq(e.expr, expr) {
+      found' = true;
+    };
+    found
+  }
+}
+
+/// Monotonically lowers [st]'s grade via `min(st.grade, min(sub, #proved))`.
+///
+/// Enforces that `#axiom` laws produce `#proved` theorems and `#assumed` never upgrades.
+///
+/// ## Params
+/// - [st]: Current [CheckState].
+/// - [sub]: Grade of a cited law or subproof.
+///
+/// ## Returns
+/// Updated [CheckState].
+check_state_lower_grade(st: CheckState, sub: Grade) -> CheckState = st with {
+  grade = grade_min(st.grade, grade_min(sub, #proved)),
+};
+
+/// Records cited law [id] in `st.law_deps`.
+///
+/// ## Params
+/// - [st]: Current [CheckState].
+/// - [id]: Cited [LawId].
+///
+/// ## Returns
+/// Updated [CheckState].
+check_state_add_dep(st: CheckState, id: LawId) -> CheckState = st with {
+  law_deps = st.law_deps.set(id.raw, true),
+};
+
+/// Removes every non-negativity guard for [on] from [st], preserving original stack indices.
+///
+/// Mirrors `CheckState::remove_matching_hyps(|h| is_nonneg_guard(h, on))`.
+///
+/// ## Params
+/// - [st]: Current [CheckState].
+/// - [on]: Induction variable symbol.
+///
+/// ## Returns
+/// [HideHypsOut] containing updated state and hidden guards in ascending index order.
+check_state_remove_nonneg_hyps(st: CheckState, on: SymId) -> HideHypsOut {
+  res = loop idx {
+    initial kept: [ProofExpr] = [];
+    initial removed: [HiddenHyp] = [];
+    initial buckets = st.hyp_buckets;
+    while idx < st.hyps.len;
+    h = st.hyps[idx] else #outOfBounds -> expr_bool(false);
+    if is_nonneg_guard(h, on) {
+      buckets' = buckets_dec(buckets, h);
+      removed' = removed.push(HiddenHyp(index: idx, hyp: h));
+    } else {
+      kept' = kept.push(h);
+    };
+    {
+      .kept = kept;
+      .removed = removed;
+      .buckets = buckets;
+    }
+  };
+  next_st = CheckState(
+    ctx: st.ctx,
+    hyps: res.kept,
+    hyp_buckets: res.buckets,
+    grade: st.grade,
+    law_deps: st.law_deps,
+  );
+  HideHypsOut(state: next_st, hidden: res.removed)
+}
+
+/// Re-inserts [hidden] guards at their original ascending stack indices.
+///
+/// Mirrors `CheckState::restore_hidden_hyps` so every enclosing `#popHyps` continues to pop strictly the
+/// hypotheses pushed by its own scope.
+///
+/// ## Params
+/// - [st]: Current [CheckState].
+/// - [hidden]: Hidden guards sorted ascending by `HiddenHyp.index`.
+///
+/// ## Returns
+/// Updated [CheckState] with hidden guards restored in place.
+check_state_restore_hidden(st: CheckState, hidden: [HiddenHyp]) -> CheckState {
+  merged_res = loop hi {
+    initial merged: [ProofExpr] = [];
+    initial ki = 0;
+    initial buckets = st.hyp_buckets;
+    while hi < hidden.len;
+    entry = hidden[hi] else #outOfBounds -> HiddenHyp(index: 0, hyp: expr_bool(false));
+    // Emit kept hypotheses up to `entry.index`, then re-insert `entry.hyp`.
+    fill = loop {
+      initial m = merged;
+      initial k = ki;
+      while m.len < entry.index && k < st.hyps.len;
+      h = st.hyps[k] else #outOfBounds -> expr_bool(false);
+      m' = m.push(h);
+      k' = k + 1;
+      {
+        .m = m;
+        .k = k;
+      }
+    };
+    merged' = fill.m.push(entry.hyp);
+    ki' = fill.k;
+    buckets' = buckets_inc(buckets, entry.hyp);
+    {
+      .merged = merged;
+      .ki = ki;
+      .buckets = buckets;
+    }
+  };
+  // Append any remaining kept hypotheses after the final hidden slot.
+  final_hyps = loop {
+    initial m = merged_res.merged;
+    initial k = merged_res.ki;
+    while k < st.hyps.len;
+    h = st.hyps[k] else #outOfBounds -> expr_bool(false);
+    m' = m.push(h);
+    k' = k + 1;
+    m
+  };
+  CheckState(
+    ctx: st.ctx,
+    hyps: final_hyps,
+    hyp_buckets: merged_res.buckets,
+    grade: st.grade,
+    law_deps: st.law_deps,
+  )
+}
+
+/// Maps [kind] to its corresponding binary relation operator (`#eq` or `#implies`).
+///
+/// ## Params
+/// - [kind]: Chain transitivity relation.
+///
+/// ## Returns
+/// `#eq` for `#equality`, `#implies` for `#implication`.
+chain_op(kind: ChainKind) -> BinOp = match kind { #equality -> #eq, #implication -> #implies };
+
+/// Constructs the scoped arm hypothesis introduced for one `#cases` branch.
+///
+/// Mirrors `proof_kernel::check::case_arm_hypothesis`: boolean splits introduce `on` or `!on`, while
+/// finite-atom and integer-range splits introduce `on == val`.
+///
+/// ## Params
+/// - [on]: Scrutinee expression.
+/// - [is_bool]: `true` when `CaseDomain` is `#bool`.
+/// - [val]: Arm value.
+///
+/// ## Returns
+/// Scoped hypothesis [ProofExpr] for this branch.
+case_arm_hypothesis(on: ProofExpr, is_bool: bool, val: ProofVal) -> ProofExpr = if is_bool {
+  match val { #bool(b) -> if b then on else expr_unary(#not, on), _ -> expr_unary(#not, on) }
+} else { expr_binary(#eq, on, #val(val)) };

@@ -1,0 +1,304 @@
+//! Canonical binary encoding and framed `Domain::Cert` BLAKE3 hashing for [FpTaylorCert] and [FpTaylorDag]
+//! (`KIND_FPTAYLOR_CERT = 9`).
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor/cert.rs (certificate data model, digest helpers, and binary
+//! encoder) 1-to-1.
+
+import verify.codec.{
+  Writer,
+  writer_count,
+  writer_digest,
+  writer_header,
+  writer_int,
+  writer_into_bytes,
+  writer_new,
+  writer_tag,
+  writer_u32v,
+};
+
+import verify.fptaylor.format.{FpFormat};
+
+import verify.fptaylor.interval_base.{RatInterval, rat_iv_from_i64};
+
+import verify.fptaylor.model.{ErrorBudget, FpOp, FpTaylorDag, OptRat, fp_node_default};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import num.rat.{Rat};
+
+import verify.codec_int.{rat_den_zed, rat_num_zed};
+
+/// Kind tag (`9`) of an encoded [FpTaylorCert] inside `b"ZEDVCERT"`.
+///
+/// Mirrors `KIND_FPTAYLOR_CERT`.
+///
+/// ## Returns
+/// Kind discriminant `9`.
+kind_fptaylor_cert() -> int = 9;
+
+/// Framed `Domain::Cert` BLAKE3 domain-separation tag for [FpTaylorCert].
+///
+/// Mirrors `FPTAYLOR_CERT_HASH_TAG`.
+///
+/// ## Returns
+/// Domain string `"zed.verify.fptaylor.cert.v1"`.
+fptaylor_cert_hash_tag() -> Utf8String = "zed.verify.fptaylor.cert.v1";
+
+/// Framed `Domain::Cert` BLAKE3 domain-separation tag for [FpTaylorDag].
+///
+/// Mirrors `FPTAYLOR_DAG_HASH_TAG`.
+///
+/// ## Returns
+/// Domain string `"zed.verify.fptaylor.dag.v1"`.
+fptaylor_dag_hash_tag() -> Utf8String = "zed.verify.fptaylor.dag.v1";
+
+/// One `(input_index, domain)` entry in a canonical [FpTaylorCert] input domain box.
+///
+/// ## Fields
+/// - [index]: input variable index (`u32`).
+/// - [domain]: closed rational input enclosure `[lo, hi]`.
+struct InputDomainEntry { index: int, domain: RatInterval }
+
+/// Content-addressed symbolic Taylor error-bound certificate.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::FpTaylorCert` 1-to-1.
+///
+/// ## Fields
+/// - [dag_digest]: canonical BLAKE3 digest of the verified [FpTaylorDag].
+/// - [input_domains]: input domain box entries in sorted canonical order.
+/// - [output_format]: output node rounding format.
+/// - [budget]: verified error budget (`#budgetAbs`, `#budgetRel`, or `#budgetBoth`).
+/// - [value_interval]: proved exact real output enclosure $f(X)$.
+/// - [first_order_error]: proved first-order symbolic Taylor error bound $E_1$.
+/// - [remainder_error]: proved sound second-order remainder bound $R_2$ (never dropped).
+/// - [total_abs_error]: proved total absolute error bound ($E_1 + R_2$).
+/// - [total_rel_error]: proved total relative error bound (present iff $0 \notin f(X)$).
+struct FpTaylorCert {
+  dag_digest: Digest,
+  input_domains: [InputDomainEntry],
+  output_format: FpFormat,
+  budget: ErrorBudget,
+  value_interval: RatInterval,
+  first_order_error: Rat,
+  remainder_error: Rat,
+  total_abs_error: Rat,
+  total_rel_error: OptRat,
+}
+
+/// Writes canonical rational [r] as two length-prefixed minimal signed integers `(num, den)`.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::write_rat`.
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [r]: exact canonical rational.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_rat(w: Writer, r: Rat) -> Writer = writer_int(writer_int(w, rat_num_zed(r)), rat_den_zed(r));
+
+/// Writes optional rational [opt] as tag `0` (none) or tag `1` followed by rational bytes.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::write_opt_rat`.
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [opt]: optional rational.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_opt_rat(w: Writer, opt: OptRat) -> Writer = match opt {
+  #none -> writer_tag(w, 0),
+  #some(v) -> write_rat(writer_tag(w, 1), v),
+};
+
+/// Writes closed rational interval [iv] as `(lo, hi)`.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::write_interval`.
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [iv]: rational interval.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_interval(w: Writer, iv: RatInterval) -> Writer = write_rat(write_rat(w, iv.lo), iv.hi);
+
+/// Writes [FpFormat] discriminant tag and fixed-point parameters onto [w].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::write_format`.
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [fmt]: rounding format.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_format(w: Writer, fmt: FpFormat) -> Writer = match fmt {
+  #fmtExact -> writer_tag(w, 0),
+  #fmtF16 -> writer_tag(w, 1),
+  #fmtBf16 -> writer_tag(w, 2),
+  #fmtF32 -> writer_tag(w, 3),
+  #fmtF64 -> writer_tag(w, 4),
+  #fmtFixed(f) -> {
+    w1 = writer_tag(w, 5);
+    w2 = writer_u32v(w1, f.int_bits);
+    w3 = writer_u32v(w2, f.frac_bits);
+    writer_tag(w3, if f.signed then 1 else 0)
+  },
+};
+
+/// Writes [ErrorBudget] discriminant tag and rational ceiling(s) onto [w].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::write_budget`.
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [b]: error budget.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_budget(w: Writer, b: ErrorBudget) -> Writer = match b {
+  #budgetAbs(a) -> write_rat(writer_tag(w, 0), a),
+  #budgetRel(r) -> write_rat(writer_tag(w, 1), r),
+  #budgetBoth(bb) -> write_rat(write_rat(writer_tag(w, 2), bb.abs_err), bb.rel_err),
+};
+
+/// Writes unary operation tag [tag] and operand index [a].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::write_u1`.
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [tag]: operation tag byte.
+/// - [a]: operand index.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_u1(w: Writer, tag: int, a: int) -> Writer = writer_u32v(writer_tag(w, tag), a);
+
+/// Writes binary operation tag [tag] and operand indices [a], [b].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::write_u2`.
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [tag]: operation tag byte.
+/// - [a]: left operand index.
+/// - [b]: right operand index.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_u2(w: Writer, tag: int, a: int, b: int) -> Writer = writer_u32v(
+  writer_u32v(writer_tag(w, tag), a),
+  b,
+);
+
+/// Writes canonical binary encoding of [op] onto [w].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::write_op` tag-for-tag (`0..=13`).
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [op]: DAG node operation.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_op(w: Writer, op: FpOp) -> Writer = match op {
+  #opInput(inp) -> write_interval(writer_u32v(writer_tag(w, 0), inp.index), inp.domain),
+  #opConst(c) -> write_rat(writer_tag(w, 1), c),
+  #opNeg(a) -> write_u1(w, 2, a),
+  #opAbs(a) -> write_u1(w, 3, a),
+  #opAdd(b) -> write_u2(w, 4, b.a, b.b),
+  #opSub(b) -> write_u2(w, 5, b.a, b.b),
+  #opMul(b) -> write_u2(w, 6, b.a, b.b),
+  #opDiv(b) -> write_u2(w, 7, b.a, b.b),
+  #opFma(f) -> writer_u32v(writer_u32v(writer_u32v(writer_tag(w, 8), f.a), f.b), f.c),
+  #opSqrt(a) -> write_u1(w, 9, a),
+  #opExp(a) -> write_u1(w, 10, a),
+  #opLog(a) -> write_u1(w, 11, a),
+  #opSin(a) -> write_u1(w, 12, a),
+  #opCos(a) -> write_u1(w, 13, a),
+};
+
+/// Writes the canonical payload fields of [cert] (excluding the 11-byte header) onto [w].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::write_cert_payload` 1-to-1.
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [cert]: certificate to serialize.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_cert_payload(w: Writer, cert: FpTaylorCert) -> Writer {
+  w0 = writer_digest(w, cert.dag_digest);
+  w1 = writer_count(w0, cert.input_domains.len);
+  def_ent = InputDomainEntry(index: 0, domain: rat_iv_from_i64(0));
+  w2 = loop i {
+    initial .cur = w1;
+    while i < cert.input_domains.len;
+    ent = cert.input_domains[i] else #outOfBounds -> def_ent;
+    cur' = write_interval(writer_u32v(cur, ent.index), ent.domain);
+  }.cur;
+  w3 = write_format(w2, cert.output_format);
+  w4 = write_budget(w3, cert.budget);
+  w5 = write_interval(w4, cert.value_interval);
+  w6 = write_rat(w5, cert.first_order_error);
+  w7 = write_rat(w6, cert.remainder_error);
+  w8 = write_rat(w7, cert.total_abs_error);
+  write_opt_rat(w8, cert.total_rel_error)
+}
+
+/// Computes the canonical framed `Domain::Cert` BLAKE3-256 digest of [dag].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::dag_digest` bit-for-bit.
+///
+/// ## Params
+/// - [dag]: expression DAG.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+compute_dag_digest(dag: FpTaylorDag) -> Digest {
+  w0 = writer_count(writer_new(), dag.nodes.len);
+  w1 = loop i {
+    initial .cur = w0;
+    while i < dag.nodes.len;
+    node = dag.nodes[i] else #outOfBounds -> fp_node_default();
+    c1 = write_op(cur, node.op);
+    c2 = write_format(c1, node.format);
+    c3 = write_opt_rat(c2, node.extra_rel_err);
+    cur' = write_opt_rat(c3, node.extra_abs_err);
+  }.cur;
+  payload = writer_into_bytes(w1);
+  hasher_new(#cert).write_str(fptaylor_dag_hash_tag()).write_bytes(payload).finish
+}
+
+/// Computes the canonical framed `Domain::Cert` BLAKE3-256 digest of [cert].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::fptaylor_cert_digest` bit-for-bit.
+///
+/// ## Params
+/// - [cert]: certificate to hash.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+fptaylor_cert_digest(cert: FpTaylorCert) -> Digest {
+  payload = writer_into_bytes(write_cert_payload(writer_new(), cert));
+  hasher_new(#cert).write_str(fptaylor_cert_hash_tag()).write_bytes(payload).finish
+}
+
+/// Encodes [cert] into its unique canonical `ZEDVCERT` binary representation (`kind = 9`).
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::encode_fptaylor_cert` bit-for-bit.
+///
+/// ## Params
+/// - [cert]: certificate to encode.
+///
+/// ## Returns
+/// Canonical byte array.
+encode_fptaylor_cert(cert: FpTaylorCert) -> [int] = writer_into_bytes(
+  write_cert_payload(writer_header(kind_fptaylor_cert()), cert),
+);

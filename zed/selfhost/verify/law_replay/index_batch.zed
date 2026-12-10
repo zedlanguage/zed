@@ -1,0 +1,297 @@
+//! Sparse `O(|matched|)` single-step replay edit accumulator (`ReplayBatch`).
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/index.rs
+//!
+//! Covers batch tracking, substitution, dead-node, coverage, linear obligation, and unique-alias downgrade
+//! methods.
+
+import verify.linear.{LinearProblem};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+/// Sparse $O(|matched|)$ single-step replay edit accumulator strictly guarded by `step.matched`.
+///
+/// Mirrors `zed_verify::law_replay::index::ReplayBatch`.
+///
+/// ## Fields
+/// - [subst]: Value substitution map `old_vid -> new_vid`.
+/// - [subst_order]: Deterministic insertion-order log of `(old_vid, new_vid)` pairs.
+/// - [dead_nodes]: Set of `NodeId`s marked dead during this step.
+/// - [dead_order]: Deterministic log of dead `NodeId`s.
+/// - [insert_before]: Pending `(region_id, anchor_nid, new_nid)` insertions.
+/// - [emitted_nodes]: All newly emitted `NodeId`s during this step.
+/// - [created_regions]: All newly created `RegionId`s during this step.
+/// - [matched_compact]: Matched compact IDs ordered by `(region, rank, id)`.
+/// - [matched_nodes]: Corresponding physical `NodeId`s.
+/// - [matched_ranks]: Corresponding per-region ranks.
+/// - [allowed_matched]: Membership map of physical `NodeId`s allowed to fire.
+/// - [covered_matched]: Membership map of matched `NodeId`s explained by the rewrite.
+/// - [required_linear]: Linear side-condition obligations collected during replay.
+/// - [orig_remaps_len]: Snapshot of `module.remaps.len` before this step.
+/// - [alias_downgraded]: `true` when any `#unique` alias was downgraded to `#shared`.
+struct ReplayBatch {
+  subst: Map(int, int),
+  subst_order: [(int, int)],
+  dead_nodes: Map(int, bool),
+  dead_order: [int],
+  insert_before: [(int, int, int)],
+  emitted_nodes: [int],
+  created_regions: [int],
+  matched_compact: [int],
+  matched_nodes: [int],
+  matched_ranks: [int],
+  allowed_matched: Map(int, bool),
+  covered_matched: Map(int, bool),
+  required_linear: [LinearProblem],
+  orig_remaps_len: int,
+  alias_downgraded: bool,
+}
+
+/// Result pair returned when mutating both [ReplayBatch] and [ZirModule] together.
+///
+/// ## Fields
+/// - [batch]: Updated [ReplayBatch].
+/// - [module]: Updated [ZirModule].
+struct BatchModOut { batch: ReplayBatch, module: ZirModule }
+
+/// Updates `xs[idx]` linearly at `RC=1` without retaining an alias on `#outOfBounds`.
+///
+/// ## Params
+/// - [xs]: Owned [EdgeFact] array.
+/// - [idx]: Target slot index.
+/// - [val]: Replacement [EdgeFact].
+///
+/// ## Returns
+/// Updated [EdgeFact] array.
+local set_edge_fact_slot(xs: [EdgeFact], idx: int, val: EdgeFact) -> [EdgeFact] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Creates a fresh [ReplayBatch] guarded strictly to [matched_nodes].
+///
+/// ## Params
+/// - [m]: Pre-step [ZirModule].
+/// - [matched_compact]: Ordered compact node IDs.
+/// - [matched_nodes]: Corresponding physical `NodeId`s.
+/// - [matched_ranks]: Corresponding per-region node ranks.
+///
+/// ## Returns
+/// Initialized [ReplayBatch].
+replay_batch_new(
+  m: ZirModule,
+  matched_compact: [int],
+  matched_nodes: [int],
+  matched_ranks: [int],
+) -> ReplayBatch {
+  allowed = loop i {
+    initial acc: Map(int, bool) = Map();
+    while i < matched_nodes.len;
+    nid = matched_nodes[i] else #outOfBounds -> -1;
+    acc' = acc.set(nid, true);
+    acc
+  };
+  ReplayBatch(
+    subst: Map(),
+    subst_order: [],
+    dead_nodes: Map(),
+    dead_order: [],
+    insert_before: [],
+    emitted_nodes: [],
+    created_regions: [],
+    matched_compact:,
+    matched_nodes:,
+    matched_ranks:,
+    allowed_matched: allowed,
+    covered_matched: Map(),
+    required_linear: [],
+    orig_remaps_len: m.remaps.len,
+    alias_downgraded: false,
+  )
+}
+
+/// Returns `true` iff [nid] has been marked dead in [b].
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// `true` when [nid] is dead.
+replay_batch_is_dead(b: ReplayBatch, nid: int) -> bool = b.dead_nodes.contains(nid);
+
+/// Returns `true` iff [nid] belongs to the step's allowed matched set.
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// `true` when [nid] is allowed to fire.
+replay_batch_is_allowed(b: ReplayBatch, nid: int) -> bool = b.allowed_matched.contains(nid);
+
+/// Returns `true` iff [nid] is allowed and not yet dead.
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// `true` when [nid] can fire.
+replay_batch_can_fire_one(b: ReplayBatch, nid: int) -> bool = !replay_batch_is_dead(b, nid)
+  && replay_batch_is_allowed(b, nid);
+
+/// Returns `true` iff both [primary] and [partner] are live and allowed to fire.
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [primary]: First matched `NodeId`.
+/// - [partner]: Second matched `NodeId`.
+///
+/// ## Returns
+/// `true` when both nodes can fire.
+replay_batch_can_fire_pair(b: ReplayBatch, primary: int, partner: int) -> bool = replay_batch_can_fire_one(
+  b,
+  primary,
+)
+  && replay_batch_can_fire_one(b, partner);
+
+/// Marks [nid] dead in [b], recording it once in `dead_order`.
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [nid]: `NodeId` to delete.
+///
+/// ## Returns
+/// Updated [ReplayBatch].
+replay_batch_mark_dead(b: ReplayBatch, nid: int) -> ReplayBatch = if b.dead_nodes.contains(nid) { b } else {
+  b with { dead_nodes = b.dead_nodes.set(nid, true), dead_order = b.dead_order.push(nid) }
+};
+
+/// Downgrades `m.edge_facts[vid].alias` from `#unique` to `#shared` and flags `alias_downgraded`.
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [m]: Active [ZirModule].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// [BatchModOut] carrying updated batch and module.
+replay_batch_downgrade_unique(b: ReplayBatch, m: ZirModule, vid: int) -> BatchModOut = if vid >= 0
+  && vid < m.edge_facts.len {
+  ef = m.edge_facts[vid] else #outOfBounds -> edge_fact_unknown();
+  if ef.alias is #unique {
+    next_ef = ef with { alias = #shared };
+    next_m = m with { edge_facts = set_edge_fact_slot(m.edge_facts, vid, next_ef) };
+    BatchModOut(batch: b with { alias_downgraded = true }, module: next_m)
+  } else { BatchModOut(batch: b, module: m) }
+} else { BatchModOut(batch: b, module: m) };
+
+/// Marks [nid] as covered/explained by the replayed law.
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [nid]: Covered `NodeId`.
+///
+/// ## Returns
+/// Updated [ReplayBatch].
+replay_batch_mark_covered(b: ReplayBatch, nid: int) -> ReplayBatch = b with {
+  covered_matched = b.covered_matched.set(nid, true),
+};
+
+/// Marks both [primary] and [partner] as covered/explained by the replayed law.
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [primary]: First covered `NodeId`.
+/// - [partner]: Second covered `NodeId`.
+///
+/// ## Returns
+/// Updated [ReplayBatch].
+replay_batch_mark_covered_pair(b: ReplayBatch, primary: int, partner: int) -> ReplayBatch = b with {
+  covered_matched = b.covered_matched.set(primary, true).set(partner, true),
+};
+
+/// Records a required Farkas [LinearProblem] side-condition obligation.
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [problem]: Required [LinearProblem].
+///
+/// ## Returns
+/// Updated [ReplayBatch].
+replay_batch_require_linear(b: ReplayBatch, problem: LinearProblem) -> ReplayBatch = b with {
+  required_linear = b.required_linear.push(problem),
+};
+
+/// Returns the first compact ID in `matched_compact` whose physical node was not covered.
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// `#some(compact_id)` or `#none` when every matched node is covered.
+replay_batch_first_uncovered(b: ReplayBatch) -> #some(int) | #none {
+  found = loop i {
+    initial out = -1;
+    while i < b.matched_compact.len && i < b.matched_nodes.len && out < 0;
+    phys = b.matched_nodes[i] else #outOfBounds -> -1;
+    if !b.covered_matched.contains(phys) {
+      out' = b.matched_compact[i] else #outOfBounds -> -1;
+    };
+    out
+  };
+  if found >= 0 then #some(found) else #none
+}
+
+/// Records value substitution `old_vid -> new_vid`, updating `subst_order` deterministically.
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [old_vid]: Replaced `ValueId`.
+/// - [new_vid]: Replacement `ValueId`.
+///
+/// ## Returns
+/// Updated [ReplayBatch].
+replay_batch_substitute(b: ReplayBatch, old_vid: int, new_vid: int) -> ReplayBatch = if old_vid == new_vid {
+  b
+} else if !b.subst.contains(old_vid) {
+  b with { subst = b.subst.set(old_vid, new_vid), subst_order = b.subst_order.push((old_vid, new_vid)) }
+} else {
+  // Update existing entry in `subst_order` in place to keep ordering stable.
+  next_ord = loop i {
+    initial acc: [(int, int)] = [];
+    while i < b.subst_order.len;
+    pair = b.subst_order[i] else #outOfBounds -> (-1, -1);
+    (k, v) = pair;
+    acc' = acc.push(if k == old_vid then (k, new_vid) else (k, v));
+    acc
+  };
+  b with { subst = b.subst.set(old_vid, new_vid), subst_order = next_ord }
+};
+
+/// Transitively resolves [vid] through `b.subst` with cycle-safe hop cap `b.subst.len`.
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [vid]: Input `ValueId`.
+///
+/// ## Returns
+/// Resolved target `ValueId`.
+replay_batch_resolve(b: ReplayBatch, vid: int) -> int {
+  limit = b.subst.len;
+  loop {
+    initial cur = vid;
+    initial hops = 0;
+    initial done = false;
+    while !done;
+    next_v = b.subst.get(cur) else #notFound -> -1;
+    if next_v < 0 || next_v == cur || hops > limit {
+      done' = true;
+    } else {
+      cur' = next_v;
+      hops' = hops + 1;
+    };
+    cur
+  }
+}

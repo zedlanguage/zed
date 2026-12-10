@@ -1,0 +1,489 @@
+//! Independent builder fusion equivalence and memory-plan audit pass (`R3-03b2/fuse-check`).
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check.rs
+//!
+//! Mirrors the public and crate-level entry points of `crates/zed-verify/src/fuse_check.rs`. The policy
+//! context `FuseCheckContext` lives in `verify.fuse_check.error` to keep the module graph acyclic; the
+//! submodules under `verify.fuse_check.*` are imported directly.
+
+import hash.digest.{Digest, digest_eq};
+
+import intern.interner.{StringInterner};
+
+import verify.cert.{FusionCert, RewriteStep, VerifyCert};
+
+import verify.cert_validate.{validate_verify_cert};
+
+import verify.fuse_check.audit.{
+  audit_rc_module,
+  check_function_signatures,
+  check_no_multi_use_unique,
+  validate_fusion_step_sets,
+};
+
+import verify.fuse_check.error.{FuseCheckContext, FuseCheckError};
+
+import verify.fuse_check.step_audit.{
+  FusionAuditReport,
+  extract_fusion_cert,
+  hash_of,
+  hash_pair,
+  replay_intermediate_step,
+  verify_step_body,
+  zir_check,
+};
+
+import zir.ir.{ZirModule};
+
+/// Independently verifies one fusion transition `(before -> after)` against [step].
+///
+/// Mirrors `fuse_check::verify_fusion_step`: both modules are validated, the node sets checked, both endpoint
+/// hashes compared, and the step body audited including the before-module RC plan.
+///
+/// ## Params
+/// - [before]: Module before the step.
+/// - [after]: Module after the step.
+/// - [step]: Certified [RewriteStep].
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: [FuseCheckContext].
+///
+/// ## Returns
+/// `#ok(FusionAuditReport)` or the first `#err(FuseCheckError)`.
+verify_fusion_step(
+  before: ZirModule,
+  after: ZirModule,
+  step: RewriteStep,
+  interner: StringInterner,
+  ctx: FuseCheckContext,
+) -> #ok(FusionAuditReport) | #err(FuseCheckError) = match zir_check(before) {
+  #err(e) -> #err(e),
+  #ok -> match zir_check(after) {
+    #err(e) -> #err(e),
+    #ok -> match extract_fusion_cert(step, 0) {
+      #err(e) -> #err(e),
+      #ok(fusion) -> match validate_fusion_step_sets(before, step, fusion) {
+        #err(e) -> #err(e),
+        #ok -> match hash_pair(
+          before,
+          step.before,
+          #beforeHashMismatch,
+          after,
+          step.after,
+          #afterHashMismatch,
+          interner,
+        ) {
+          #err(e) -> #err(e),
+          #ok(after_hash) -> verify_step_body(before, after, after_hash, fusion, 0, interner, ctx, true),
+        },
+      },
+    },
+  },
+};
+
+/// Validates and verifies a single- or multi-step fusion [VerifyCert] from [before] to [after].
+///
+/// Mirrors `fuse_check::verify_fusion_cert`: intermediate modules are produced by independent replay, and
+/// only the last step is audited against [after].
+///
+/// ## Params
+/// - [before]: Initial module.
+/// - [after]: Final module.
+/// - [cert]: Certificate.
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: [FuseCheckContext].
+///
+/// ## Returns
+/// `#ok(reports)` (one per step) or the first `#err(FuseCheckError)`.
+verify_fusion_cert(
+  before: ZirModule,
+  after: ZirModule,
+  cert: VerifyCert,
+  interner: StringInterner,
+  ctx: FuseCheckContext,
+) -> #ok([FusionAuditReport]) | #err(FuseCheckError) = match validate_verify_cert(cert) {
+  #err(e) -> #err(#invalidCert(e)),
+  #ok -> match zir_check(before) {
+    #err(e) -> #err(e),
+    #ok -> match zir_check(after) {
+      #err(e) -> #err(e),
+      #ok -> match hash_pair(
+        before,
+        cert.initial_addr,
+        #initialHashMismatch,
+        after,
+        cert.final_addr,
+        #finalHashMismatch,
+        interner,
+      ) {
+        #err(e) -> #err(e),
+        #ok(after_hash) -> match audit_rc_module(before, false) {
+          #err(e) -> #err(e),
+          #ok -> if cert.steps.len == 0 { empty_cert_checks(before, after) } else {
+            cert_steps(before, after, after_hash, cert, interner, ctx)
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Checks signatures and the after-module RC plan of a certificate with no steps.
+///
+/// ## Params
+/// - [before]: Initial module.
+/// - [after]: Final module.
+///
+/// ## Returns
+/// `#ok([])` or `#err(FuseCheckError)`.
+local empty_cert_checks(before: ZirModule, after: ZirModule) -> #ok([FusionAuditReport])
+  | #err(FuseCheckError) {
+  empty: [FusionAuditReport] = [];
+  match check_function_signatures(before, after) {
+    #err(e) -> #err(e),
+    #ok -> match audit_rc_module(after, true) { #err(e) -> #err(e), #ok -> #ok(empty) },
+  }
+}
+
+/// Replays every certificate step, auditing the last one against [after].
+///
+/// ## Params
+/// - [before]: Initial module.
+/// - [after]: Final module.
+/// - [after_hash]: Digest of [after].
+/// - [cert]: Certificate with at least one step.
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: [FuseCheckContext].
+///
+/// ## Returns
+/// `#ok(reports)` or the first `#err(FuseCheckError)`.
+local cert_steps(
+  before: ZirModule,
+  after: ZirModule,
+  after_hash: Digest,
+  cert: VerifyCert,
+  interner: StringInterner,
+  ctx: FuseCheckContext,
+) -> #ok([FusionAuditReport]) | #err(FuseCheckError) {
+  last_idx = cert.steps.len - 1;
+  empty: [FusionAuditReport] = [];
+  walk = loop i {
+    // [current] is the Rust `current.unwrap_or(before)`.
+    initial current = before;
+    initial r: #ok([FusionAuditReport]) | #err(FuseCheckError) = #ok(empty);
+    while i < cert.steps.len && r is #ok;
+    step = cert.steps[i] else #outOfBounds -> #none;
+    out = match step {
+      #none -> (current, r),
+      s -> match r {
+        #err(e) -> (current, #err(e)),
+        #ok(reports) -> cert_one_step(
+          current,
+          after,
+          after_hash,
+          s,
+          i,
+          i == last_idx,
+          reports,
+          interner,
+          ctx,
+        ),
+      },
+    };
+    (nxt, res) = out;
+    current' = nxt;
+    r' = res;
+    (current, r)
+  };
+  (_, r) = walk;
+  r
+}
+
+/// Verifies or replays step [step_idx] starting from [step_before].
+///
+/// ## Params
+/// - [step_before]: Module before this step.
+/// - [after]: Final module.
+/// - [after_hash]: Digest of [after].
+/// - [step]: The [RewriteStep].
+/// - [step_idx]: Step index.
+/// - [is_last]: `true` for the last step.
+/// - [reports]: Reports so far.
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: [FuseCheckContext].
+///
+/// ## Returns
+/// The next module paired with the extended reports or the error.
+local cert_one_step(
+  step_before: ZirModule,
+  after: ZirModule,
+  after_hash: Digest,
+  step: RewriteStep,
+  step_idx: int,
+  is_last: bool,
+  reports: [FusionAuditReport],
+  interner: StringInterner,
+  ctx: FuseCheckContext,
+) -> (ZirModule, #ok([FusionAuditReport]) | #err(FuseCheckError)) = match extract_fusion_cert(
+  step,
+  step_idx,
+) {
+  #err(e) -> (step_before, #err(e)),
+  #ok(fusion) -> match validate_fusion_step_sets(step_before, step, fusion) {
+    #err(e) -> (step_before, #err(e)),
+    #ok -> if is_last {
+      match verify_step_body(step_before, after, after_hash, fusion, step_idx, interner, ctx, false) {
+        #err(e) -> (step_before, #err(e)),
+        #ok(rep) -> (step_before, #ok(reports.push(rep))),
+      }
+    } else {
+      match replay_intermediate_step(step_before, step, fusion, step_idx, interner, ctx) {
+        #err(e) -> (step_before, #err(e)),
+        #ok(pair) -> {
+          (next_mod, rep) = pair;
+          (next_mod, #ok(reports.push(rep)))
+        },
+      }
+    },
+  },
+};
+
+/// Verifies a fusion [VerifyCert] against explicit post-step module snapshots.
+///
+/// Mirrors `fuse_check::verify_fusion_trace`.
+///
+/// ## Params
+/// - [init_mod]: Initial module.
+/// - [states_after]: One post-step module per certificate step.
+/// - [cert]: Certificate.
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: [FuseCheckContext].
+///
+/// ## Returns
+/// `#ok(reports)` or the first `#err(FuseCheckError)`.
+verify_fusion_trace(
+  init_mod: ZirModule,
+  states_after: [ZirModule],
+  cert: VerifyCert,
+  interner: StringInterner,
+  ctx: FuseCheckContext,
+) -> #ok([FusionAuditReport]) | #err(FuseCheckError) = match validate_verify_cert(cert) {
+  #err(e) -> #err(#invalidCert(e)),
+  #ok -> if states_after.len != cert.steps.len {
+    #err(#traceLengthMismatch(cert.steps.len, states_after.len))
+  } else { trace_checked(init_mod, states_after, cert, interner, ctx) },
+};
+
+/// Continues [verify_fusion_trace] once the certificate and the trace length are valid.
+///
+/// ## Params
+/// - [init_mod]: Initial module.
+/// - [states_after]: Post-step snapshots.
+/// - [cert]: Certificate.
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: [FuseCheckContext].
+///
+/// ## Returns
+/// `#ok(reports)` or the first `#err(FuseCheckError)`.
+local trace_checked(
+  init_mod: ZirModule,
+  states_after: [ZirModule],
+  cert: VerifyCert,
+  interner: StringInterner,
+  ctx: FuseCheckContext,
+) -> #ok([FusionAuditReport]) | #err(FuseCheckError) {
+  empty: [FusionAuditReport] = [];
+  match zir_check(init_mod) {
+    #err(e) -> #err(e),
+    #ok -> match hash_of(init_mod, interner) {
+      #err(e) -> #err(e),
+      #ok(h) -> if !digest_eq(h, cert.initial_addr) { #err(#initialHashMismatch) } else {
+        match audit_rc_module(init_mod, false) {
+          #err(e) -> #err(e),
+          #ok -> if cert.steps.len == 0 {
+            match check_no_multi_use_unique(init_mod) { #err(e) -> #err(e), #ok -> #ok(empty) }
+          } else { trace_steps(init_mod, states_after, cert, interner, ctx) },
+        }
+      },
+    },
+  }
+}
+
+/// Audits each step of a trace against its snapshot.
+///
+/// ## Params
+/// - [init_mod]: Initial module.
+/// - [states_after]: Post-step snapshots.
+/// - [cert]: Certificate.
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: [FuseCheckContext].
+///
+/// ## Returns
+/// `#ok(reports)` or the first `#err(FuseCheckError)`.
+local trace_steps(
+  init_mod: ZirModule,
+  states_after: [ZirModule],
+  cert: VerifyCert,
+  interner: StringInterner,
+  ctx: FuseCheckContext,
+) -> #ok([FusionAuditReport]) | #err(FuseCheckError) {
+  empty: [FusionAuditReport] = [];
+  walk = loop i {
+    initial prev = init_mod;
+    initial r: #ok([FusionAuditReport]) | #err(FuseCheckError) = #ok(empty);
+    while i < cert.steps.len && r is #ok;
+    step = cert.steps[i] else #outOfBounds -> #none;
+    next = states_after[i] else #outOfBounds -> #none;
+    r' = match step {
+      #none -> r,
+      s -> match next {
+        #none -> r,
+        nm -> match r {
+          #err(e) -> #err(e),
+          #ok(reports) -> trace_one_step(prev, nm, s, i, reports, interner, ctx),
+        },
+      },
+    };
+    prev' = match next { #none -> prev, nm -> nm };
+    (prev, r)
+  };
+  (_, r) = walk;
+  r
+}
+
+/// Audits one trace step `(prev -> next_state)`.
+///
+/// ## Params
+/// - [prev]: Module before the step.
+/// - [next_state]: Snapshot after the step.
+/// - [step]: The [RewriteStep].
+/// - [step_idx]: Step index.
+/// - [reports]: Reports so far.
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: [FuseCheckContext].
+///
+/// ## Returns
+/// `#ok(reports)` extended by one, or `#err(FuseCheckError)`.
+local trace_one_step(
+  prev: ZirModule,
+  next_state: ZirModule,
+  step: RewriteStep,
+  step_idx: int,
+  reports: [FusionAuditReport],
+  interner: StringInterner,
+  ctx: FuseCheckContext,
+) -> #ok([FusionAuditReport]) | #err(FuseCheckError) = match zir_check(next_state) {
+  #err(e) -> #err(e),
+  #ok -> match extract_fusion_cert(step, step_idx) {
+    #err(e) -> #err(e),
+    #ok(fusion) -> match validate_fusion_step_sets(prev, step, fusion) {
+      #err(e) -> #err(e),
+      #ok -> match hash_of(next_state, interner) {
+        #err(e) -> #err(e),
+        #ok(nh) -> if !digest_eq(nh, step.after) { #err(#afterHashMismatch) } else {
+          match verify_step_body(prev, next_state, nh, fusion, step_idx, interner, ctx, false) {
+            #err(e) -> #err(e),
+            #ok(rep) -> #ok(reports.push(rep)),
+          }
+        },
+      },
+    },
+  },
+};
+
+/// Runs RC planning and balance verification only.
+///
+/// ## Params
+/// - [module]: Module to audit.
+/// - [after]: `true` for a post-step module.
+///
+/// ## Returns
+/// `#ok` or `#err(FuseCheckError)`.
+check_rc_balance_only(module: ZirModule, after: bool) -> #ok | #err(FuseCheckError) = audit_rc_module(
+  module,
+  after,
+);
+
+/// Rejects conflicting multi-use `#unique` values only.
+///
+/// ## Params
+/// - [module]: Module to check.
+///
+/// ## Returns
+/// `#ok` or `#err(#forgedUniqueAlias(value))`.
+check_unique_aliases_only(module: ZirModule) -> #ok | #err(FuseCheckError) = check_no_multi_use_unique(
+  module,
+);
+
+/// Checks function signature preservation only.
+///
+/// ## Params
+/// - [before]: Module before.
+/// - [after]: Module after.
+///
+/// ## Returns
+/// `#ok` or `#err(#signatureMismatch(func, reason))`.
+check_signatures_only(before: ZirModule, after: ZirModule) -> #ok
+  | #err(FuseCheckError) = check_function_signatures(before, after);
+
+/// Verifies the final fusion step of a combined certificate.
+///
+/// ## Params
+/// - [before]: Module before the step.
+/// - [after]: Final module.
+/// - [after_hash]: Digest of [after].
+/// - [step]: The [RewriteStep].
+/// - [fusion]: Its [FusionCert].
+/// - [step_idx]: Step index.
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: [FuseCheckContext].
+/// - [check_before_rc]: `true` to audit the RC plan of [before].
+///
+/// ## Returns
+/// `#ok(FusionAuditReport)` or `#err(FuseCheckError)`.
+verify_single_fusion_final(
+  before: ZirModule,
+  after: ZirModule,
+  after_hash: Digest,
+  step: RewriteStep,
+  fusion: FusionCert,
+  step_idx: int,
+  interner: StringInterner,
+  ctx: FuseCheckContext,
+  check_before_rc: bool,
+) -> #ok(FusionAuditReport) | #err(FuseCheckError) = match validate_fusion_step_sets(before, step, fusion) {
+  #err(e) -> #err(e),
+  #ok -> verify_step_body(before, after, after_hash, fusion, step_idx, interner, ctx, check_before_rc),
+};
+
+/// Replays an intermediate fusion step of a combined certificate.
+///
+/// ## Params
+/// - [before]: Module before the step.
+/// - [step]: The [RewriteStep].
+/// - [fusion]: Its [FusionCert].
+/// - [step_idx]: Step index.
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: [FuseCheckContext].
+/// - [check_before_rc]: `true` to audit the RC plan of [before].
+///
+/// ## Returns
+/// `#ok((replayed module, report))` or `#err(FuseCheckError)`.
+replay_single_fusion_intermediate(
+  before: ZirModule,
+  step: RewriteStep,
+  fusion: FusionCert,
+  step_idx: int,
+  interner: StringInterner,
+  ctx: FuseCheckContext,
+  check_before_rc: bool,
+) -> #ok((ZirModule, FusionAuditReport)) | #err(FuseCheckError) = match validate_fusion_step_sets(
+  before,
+  step,
+  fusion,
+) {
+  #err(e) -> #err(e),
+  #ok -> match if check_before_rc { audit_rc_module(before, false) } else { #ok } {
+    #err(e) -> #err(e),
+    #ok -> replay_intermediate_step(before, step, fusion, step_idx, interner, ctx),
+  },
+};

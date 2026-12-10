@@ -1,0 +1,464 @@
+//! Strictly `O(V + E)` execution-order-aware `AliasClass::Unique` conflict detection shared by the verifier
+//! and optimizer compaction.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/unique_alias.rs 1-to-1 together with
+//! `verify.fuse_check.unique_alias_check`.
+
+import ds.id.{fill_ints, set_int};
+
+import num.int.{I64_MAX};
+
+import verify.fuse_check.index_base.{collect_child_regions, gamma_brs, node_ins};
+
+import verify.fuse_check.unique_alias_check.{RegionOwners, UseSite, unique_use_sites_conflict};
+
+import verify.fuse_check.unique_alias_read.{is_borrowed_read_slot};
+
+import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty, value_keypath_empty};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ValueDef, ZirModule};
+
+import zir.keypath.{ValueKeyPath, key_step_dynamic_value};
+
+/// BFS worklist accumulator used during [build_region_owners].
+///
+/// ## Fields
+/// - [gamma_nid]: Enclosing `#gamma` `NodeId` table.
+/// - [gamma_bi]: Enclosing `#gamma` branch index table.
+/// - [gamma_pos]: Enclosing `#gamma` position table.
+/// - [ctrl_reg]: Parent control region table.
+/// - [ctrl_nid]: Parent control `NodeId` table.
+/// - [ctrl_pos]: Parent control position table.
+/// - [non_branch]: Nearest enclosing non-branch scope table.
+/// - [lam_owner]: Nearest enclosing lambda/function scope table.
+/// - [queue]: BFS region queue.
+struct OwnerBfs {
+  gamma_nid: [int],
+  gamma_bi: [int],
+  gamma_pos: [int],
+  ctrl_reg: [int],
+  ctrl_nid: [int],
+  ctrl_pos: [int],
+  non_branch: [int],
+  lam_owner: [int],
+  queue: [int],
+}
+
+/// Records `#gamma` branch ownership entries for a `#gamma` node at `(nid, pos)`.
+///
+/// ## Params
+/// - [brs]: Branch `RegionId` slice of the `#gamma` node.
+/// - [nid]: `#gamma` `NodeId`.
+/// - [pos]: Topological position of [nid] in its region.
+/// - [bfs]: Current [OwnerBfs] state.
+///
+/// ## Returns
+/// Updated [OwnerBfs] with `gamma_*` tables populated for every branch in [brs].
+local record_gamma_branches(brs: [int], nid: int, pos: int, bfs: OwnerBfs) -> OwnerBfs = loop bi {
+  initial gn = bfs.gamma_nid;
+  initial gb = bfs.gamma_bi;
+  initial gp = bfs.gamma_pos;
+  while bi < brs.len;
+  br = get_int(brs, bi, -1);
+  if br >= 0 && br < gn.len {
+    gn' = set_int(gn, br, nid);
+    gb' = set_int(gb, br, bi);
+    gp' = set_int(gp, br, pos);
+  };
+  OwnerBfs(
+    gamma_nid: gn,
+    gamma_bi: gb,
+    gamma_pos: gp,
+    ctrl_reg: bfs.ctrl_reg,
+    ctrl_nid: bfs.ctrl_nid,
+    ctrl_pos: bfs.ctrl_pos,
+    non_branch: bfs.non_branch,
+    lam_owner: bfs.lam_owner,
+    queue: bfs.queue,
+  )
+};
+
+/// Enqueues unvisited direct child regions of node [nid] at `(rid, pos)` during BFS.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [rid]: Parent `RegionId`.
+/// - [nid]: Owning control `NodeId`.
+/// - [pos]: Position of [nid] in [rid].
+/// - [owner]: Active non-branch scope `RegionId`.
+/// - [lam_owner]: Active lambda scope `RegionId`.
+/// - [bfs]: Current [OwnerBfs] state.
+///
+/// ## Returns
+/// Updated [OwnerBfs].
+local enqueue_node_children(
+  m: ZirModule,
+  rid: int,
+  nid: int,
+  pos: int,
+  owner: int,
+  lam_owner: int,
+  bfs: OwnerBfs,
+) -> OwnerBfs {
+  children = collect_child_regions(m, nid);
+  loop ci {
+    initial cr = bfs.ctrl_reg;
+    initial cn = bfs.ctrl_nid;
+    initial cp = bfs.ctrl_pos;
+    initial nb = bfs.non_branch;
+    initial lo = bfs.lam_owner;
+    initial q = bfs.queue;
+    while ci < children.len;
+    child = get_int(children, ci, -1);
+    if child >= 0 && child < nb.len && get_int(nb, child, -1) < 0 {
+      creg = m.regions[child] else #outOfBounds -> region_empty();
+      child_nb = match creg.kind { #thetaBody -> child, #lambda -> child, _ -> owner };
+      child_lo = match creg.kind { #lambda -> child, _ -> lam_owner };
+      nb' = set_int(nb, child, child_nb);
+      lo' = set_int(lo, child, child_lo);
+      cr' = set_int(cr, child, rid);
+      cn' = set_int(cn, child, nid);
+      cp' = set_int(cp, child, pos);
+      q' = q.push(child);
+    };
+    OwnerBfs(
+      gamma_nid: bfs.gamma_nid,
+      gamma_bi: bfs.gamma_bi,
+      gamma_pos: bfs.gamma_pos,
+      ctrl_reg: cr,
+      ctrl_nid: cn,
+      ctrl_pos: cp,
+      non_branch: nb,
+      lam_owner: lo,
+      queue: q,
+    )
+  }
+}
+
+/// Computes [RegionOwners] for every reachable region in [m] via `O(V + E)` iterative BFS.
+///
+/// Mirrors `unique_alias::build_region_owners`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+///
+/// ## Returns
+/// Populated [RegionOwners].
+local build_region_owners(m: ZirModule) -> RegionOwners {
+  r_len = m.regions.len;
+  empty_q: [int] = [];
+  // Seed BFS queue with all top-level function body regions.
+  seeded = loop fid {
+    initial bfs = OwnerBfs(
+      gamma_nid: fill_ints(r_len, -1),
+      gamma_bi: fill_ints(r_len, -1),
+      gamma_pos: fill_ints(r_len, 0),
+      ctrl_reg: fill_ints(r_len, -1),
+      ctrl_nid: fill_ints(r_len, -1),
+      ctrl_pos: fill_ints(r_len, 0),
+      non_branch: fill_ints(r_len, -1),
+      lam_owner: fill_ints(r_len, -1),
+      queue: empty_q,
+    );
+    while fid < m.funcs.len;
+    fn_def = m.funcs[fid] else #outOfBounds -> func_def_empty();
+    body = fn_def.body;
+    if body >= 0 && body < r_len && get_int(bfs.non_branch, body, -1) < 0 {
+      bfs' = OwnerBfs(
+        gamma_nid: bfs.gamma_nid,
+        gamma_bi: bfs.gamma_bi,
+        gamma_pos: bfs.gamma_pos,
+        ctrl_reg: bfs.ctrl_reg,
+        ctrl_nid: bfs.ctrl_nid,
+        ctrl_pos: bfs.ctrl_pos,
+        non_branch: set_int(bfs.non_branch, body, body),
+        lam_owner: set_int(bfs.lam_owner, body, body),
+        queue: bfs.queue.push(body),
+      );
+    };
+    bfs
+  };
+  // Drain BFS queue across nested regions.
+  fin = loop {
+    initial head = 0;
+    initial bfs = seeded;
+    while head < bfs.queue.len;
+    rid = get_int(bfs.queue, head, -1);
+    head' = head + 1;
+    if rid >= 0 && rid < r_len {
+      o_raw = get_int(bfs.non_branch, rid, -1);
+      owner = if o_raw >= 0 then o_raw else rid;
+      l_raw = get_int(bfs.lam_owner, rid, -1);
+      lam_owner = if l_raw >= 0 then l_raw else rid;
+      reg = m.regions[rid] else #outOfBounds -> region_empty();
+      bfs' = loop pos {
+        initial cur = bfs;
+        while pos < reg.nodes.len;
+        nid = get_int(reg.nodes, pos, -1);
+        cur1 = if nid >= 0 && nid < m.nodes.len {
+          nd = m.nodes[nid] else #outOfBounds -> node_empty();
+          match nd.kind {
+            #gamma(branches) -> record_gamma_branches(gamma_brs(m, branches), nid, pos, cur),
+            _ -> cur,
+          }
+        } else { cur };
+        cur' = enqueue_node_children(m, rid, nid, pos, owner, lam_owner, cur1);
+        cur
+      };
+    };
+    bfs
+  };
+  RegionOwners(
+    gamma_owner_nid: fin.gamma_nid,
+    gamma_owner_bi: fin.gamma_bi,
+    gamma_owner_pos: fin.gamma_pos,
+    parent_ctrl_reg: fin.ctrl_reg,
+    parent_ctrl_nid: fin.ctrl_nid,
+    parent_ctrl_pos: fin.ctrl_pos,
+    non_branch_owner: fin.non_branch,
+    lambda_owner: fin.lam_owner,
+  )
+}
+
+/// Appends one [UseSite] to `sites[vid]` when [vid] is marked unique in [is_unique].
+///
+/// ## Params
+/// - [sites]: Map from `ValueId` to its recorded [UseSite] array.
+/// - [is_unique]: Dense `ValueId -> bool` unique mask.
+/// - [vid]: Target `ValueId`.
+/// - [site]: Recorded [UseSite].
+///
+/// ## Returns
+/// Updated `sites` map.
+local push_site_if_unique(sites: Map(int, [UseSite]), is_unique: [bool], vid: int, site: UseSite) -> Map(
+  int,
+  [UseSite],
+) = if get_bool(is_unique, vid, false) {
+  prev: [UseSite] = sites.get(vid) else #notFound -> [];
+  sites.set(vid, prev.push(site))
+} else { sites };
+
+/// Collects the consuming and borrowed use sites that region nodes and results make of unique values.
+///
+/// Mirrors the region loop of `unique_alias::collect_use_sites` in `O(V + E)` time.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [is_unique]: Dense boolean mask of `AliasClass::Unique` values.
+///
+/// ## Returns
+/// Map from unique `ValueId` to its ordered [UseSite] list.
+local collect_region_use_sites(m: ZirModule, is_unique: [bool]) -> Map(int, [UseSite]) = loop rid {
+  initial sites: Map(int, [UseSite]) = Map();
+  while rid < m.regions.len;
+  reg = m.regions[rid] else #outOfBounds -> region_empty();
+  // Visit every non-Return node in topological order.
+  after_nodes = loop pos {
+    initial s = sites;
+    while pos < reg.nodes.len;
+    nid = get_int(reg.nodes, pos, -1);
+    if nid >= 0 && nid < m.nodes.len {
+      nd = m.nodes[nid] else #outOfBounds -> node_empty();
+      if !(nd.kind is #returnNode) {
+        s1 = match nd.kind {
+          #loadParam(index) -> if index >= 0 && index < reg.params.len {
+            pvid = get_int(reg.params, index, -1);
+            push_site_if_unique(s, is_unique, pvid, #consuming(#some(rid), pos))
+          } else { s },
+          _ -> s,
+        };
+        ins = node_ins(m, nid);
+        s' = loop slot {
+          initial cur = s1;
+          while slot < ins.len;
+          iv = get_int(ins, slot, -1);
+          site: UseSite = if is_borrowed_read_slot(m, ins, iv, nd.kind, slot) { #borrowed(rid, pos) } else {
+            #consuming(#some(rid), pos)
+          };
+          cur' = push_site_if_unique(cur, is_unique, iv, site);
+          cur
+        };
+      };
+    };
+    s
+  };
+  // Region results consume their yielded values at `I64_MAX` (after all nodes in `rid`).
+  sites' = loop ri {
+    initial cur = after_nodes;
+    while ri < reg.results.len;
+    rv = get_int(reg.results, ri, -1);
+    cur' = push_site_if_unique(cur, is_unique, rv, #consuming(#some(rid), I64_MAX));
+    cur
+  };
+  sites
+};
+
+/// Returns `true` when the node producing [kp_val] already takes [src] as a direct input.
+///
+/// Mirrors `unique_alias::keypath_source_is_producer_input`: such a `kp.source` describes the same edge as
+/// the node input, so it is not a second use.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [kp_val]: Keypath-annotated `ValueId`.
+/// - [src]: Keypath source `ValueId`.
+///
+/// ## Returns
+/// `true` iff [src] is an input of the producer of [kp_val].
+local keypath_source_is_producer_input(m: ZirModule, kp_val: int, src: int) -> bool {
+  vd = m.values[kp_val] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  match vd.origin {
+    #nodeOutput(nid, _) -> {
+      ins = node_ins(m, nid);
+      // Linear scan of the producer's inputs, as `contains` does in Rust.
+      loop i {
+        initial found = false;
+        while i < ins.len && !found;
+        found' = get_int(ins, i, -1) == src;
+        found
+      }
+    },
+    #regionParam(_, _) -> false,
+  }
+}
+
+/// Adds the keypath uses of unique values to [sites]: sources and dynamic keys consume with no region.
+///
+/// Mirrors the `module.keypaths` loop of `unique_alias::collect_use_sites`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [is_unique]: Dense boolean mask of `AliasClass::Unique` values.
+/// - [sites]: Use sites collected from regions.
+///
+/// ## Returns
+/// Updated map from unique `ValueId` to its [UseSite] list.
+local push_keypath_sites(m: ZirModule, is_unique: [bool], sites: Map(int, [UseSite])) -> Map(
+  int,
+  [UseSite],
+) = loop i {
+  initial acc = sites;
+  while i < m.keypaths.len;
+  kp: ValueKeyPath = m.keypaths[i] else #outOfBounds -> value_keypath_empty();
+  // A source that is not already an input of the producer is one more consuming use.
+  acc1 = match kp.source {
+    #some(src) -> if keypath_source_is_producer_input(m, kp.value, src) { acc } else {
+      push_site_if_unique(acc, is_unique, src, #consuming(#none, I64_MAX))
+    },
+    #none -> acc,
+  };
+  acc' = loop k {
+    initial cur = acc1;
+    while k < kp.keypath.steps.len;
+    step = kp.keypath.steps[k] else #outOfBounds -> #rank(0);
+    cur' = match key_step_dynamic_value(step) {
+      #some(dv) -> push_site_if_unique(cur, is_unique, dv, #consuming(#none, I64_MAX)),
+      #none -> cur,
+    };
+    cur
+  };
+  acc
+};
+
+/// Collects all consuming and borrowed use sites for every unique value across [m].
+///
+/// Mirrors `unique_alias::collect_use_sites` in `O(V + E)` time: region uses first, then keypath uses.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [is_unique]: Dense boolean mask of `AliasClass::Unique` values.
+///
+/// ## Returns
+/// Map from unique `ValueId` to its ordered [UseSite] list.
+local collect_use_sites(m: ZirModule, is_unique: [bool]) -> Map(int, [UseSite]) = push_keypath_sites(
+  m,
+  is_unique,
+  collect_region_use_sites(m, is_unique),
+);
+
+/// Returns every `AliasClass::Unique` value whose live uses conflict along a single path.
+///
+/// Checks consuming multi-use, cross-scope capture, and borrowed reads not provably preceding every reachable
+/// consume, strictly in `O(V + E)` time and deterministic ascending `ValueId` order. Mirrors
+/// `unique_alias::find_multi_use_unique_values`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+///
+/// ## Returns
+/// Deterministic ascending list of conflicting unique `ValueId`s.
+find_multi_use_unique_values(m: ZirModule) -> [int] {
+  v_len = m.values.len;
+  // Build dense `AliasClass::Unique` mask and fast-exit when no unique edges exist.
+  mask_pass = loop vid {
+    initial mask: [bool] = [];
+    initial any = false;
+    while vid < v_len;
+    is_u = if vid < m.edge_facts.len {
+      ef = m.edge_facts[vid] else #outOfBounds -> edge_fact_unknown();
+      ef.alias is #unique
+    } else { false };
+    mask' = mask.push(is_u);
+    if is_u {
+      any' = true;
+    };
+    {
+      .mask = mask;
+      .any = any;
+    }
+  };
+  if !mask_pass.any { [] } else {
+    owners = build_region_owners(m);
+    sites = collect_use_sites(m, mask_pass.mask);
+    loop vid {
+      initial multi: [int] = [];
+      while vid < v_len;
+      if get_bool(mask_pass.mask, vid, false) {
+        us: [UseSite] = sites.get(vid) else #notFound -> [];
+        if unique_use_sites_conflict(m, vid, us, owners) {
+          multi' = multi.push(vid);
+        };
+      };
+      multi
+    }
+  }
+}
+
+/// Downgrades any conflicting `AliasClass::Unique` edge in [m] to `AliasClass::Shared`.
+///
+/// Strictly `O(V + E)` in-place when [m] is uniquely owned. Mirrors
+/// `unique_alias::downgrade_shared_container_aliases`.
+///
+/// ## Params
+/// - [m]: Input [ZirModule].
+///
+/// ## Returns
+/// Updated [ZirModule] with conflicting unique edges downgraded to `#shared`.
+downgrade_shared_container_aliases(m: ZirModule) -> ZirModule {
+  bad = find_multi_use_unique_values(m);
+  if bad.len == 0 { m } else {
+    facts1 = loop i {
+      initial fs = m.edge_facts;
+      while i < bad.len;
+      vid = get_int(bad, i, -1);
+      if vid >= 0 && vid < fs.len {
+        ef = fs[vid] else #outOfBounds -> edge_fact_unknown();
+        upd = EdgeFact(
+          ty: ef.ty,
+          domain: ef.domain,
+          alias: #shared,
+          purity: ef.purity,
+          cost: ef.cost,
+          fact_addr: ef.fact_addr,
+        );
+        fs' = fs.set(vid, upd) else #outOfBounds -> [];
+      };
+      fs
+    };
+    m with { edge_facts = facts1 }
+  }
+}

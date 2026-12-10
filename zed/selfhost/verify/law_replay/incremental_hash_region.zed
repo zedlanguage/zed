@@ -1,0 +1,184 @@
+//! Region digest finalization for Tier-1 incremental law replay.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/incremental_hash.rs
+//!
+//! Implements `finalize_region_digest`. The region digest frames, in order: the region tag and kind, every
+//! parameter edge fact, every result value digest, every order-sensitive node digest, and the sorted multiset
+//! of unreached pure node digests.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner};
+
+import verify.law_replay.incremental_hash.{get_opt_digest, write_digest_slice};
+
+import verify.law_replay.incremental_hash_types.{
+  DigestMultiset,
+  digest_multiset_to_flat,
+  hash_edge_fact_no_region,
+};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.hash.util.{default_region};
+
+import zir.hash_facts.{hash_region_kind};
+
+import zir.ir.{Region, ZirModule};
+
+/// Canonical BLAKE3 framing tag for regions (`0x20 = 32`).
+///
+/// ## Returns
+/// Tag byte `32`.
+local tag_region() -> int = 32;
+
+/// Writes the edge fact of every parameter of [reg] onto [h].
+///
+/// ## Params
+/// - [h]: Hasher holding the region tag, kind, and parameter count.
+/// - [m]: Owning [ZirModule].
+/// - [reg]: Region whose parameters are hashed.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#some(Hasher)`, or `#none` when a parameter has no edge fact or a region-scoped alias.
+local hash_region_params(h: Hasher, m: ZirModule, reg: Region, interner: StringInterner) -> #some(Hasher)
+  | #none {
+  pst = loop i {
+    initial cur = h;
+    initial ok = true;
+    while i < reg.params.len && ok;
+    p = reg.params[i] else #outOfBounds -> -1;
+    // A parameter outside the edge-fact table fails closed.
+    if p < 0 || p >= m.edge_facts.len {
+      ok' = false;
+    } else {
+      ef = m.edge_facts[p] else #outOfBounds -> edge_fact_unknown();
+      match hash_edge_fact_no_region(cur, ef, interner) {
+        #some(hn) -> {
+          cur' = hn;
+        },
+        #none -> {
+          ok' = false;
+        },
+      };
+    };
+    {
+      .cur = cur;
+      .ok = ok;
+    }
+  };
+  if pst.ok then #some(pst.cur) else #none
+}
+
+/// Writes the result count and every result value digest onto [h].
+///
+/// ## Params
+/// - [h]: Hasher after the parameter facts.
+/// - [results]: Result `ValueId`s of the region.
+/// - [value_digests]: Per-`ValueId` optional digests.
+///
+/// ## Returns
+/// `#some(Hasher)`, or `#none` when a result digest is missing.
+local hash_region_results(h: Hasher, results: [int], value_digests: [#some(Digest) | #none]) -> #some(Hasher)
+  | #none {
+  rst = loop i {
+    initial cur = h.write_u64(results.len);
+    initial ok = true;
+    while i < results.len && ok;
+    rv = results[i] else #outOfBounds -> -1;
+    // Every result must already have a cached digest.
+    match get_opt_digest(value_digests, rv) {
+      #some(d) -> {
+        cur' = cur.write_digest(d);
+      },
+      #none -> {
+        ok' = false;
+      },
+    };
+    {
+      .cur = cur;
+      .ok = ok;
+    }
+  };
+  if rst.ok then #some(rst.cur) else #none
+}
+
+/// Collects the cached digests of the order-sensitive nodes, in order.
+///
+/// ## Params
+/// - [effect_nodes]: Ordered order-sensitive `NodeId`s.
+/// - [node_digests]: Per-`NodeId` optional digests.
+///
+/// ## Returns
+/// `#some([Digest])`, or `#none` when a node digest is missing.
+local collect_effect_digests(effect_nodes: [int], node_digests: [#some(Digest) | #none]) -> #some([Digest])
+  | #none {
+  est = loop i {
+    initial eds: [Digest] = [];
+    initial ok = true;
+    while i < effect_nodes.len && ok;
+    enid = effect_nodes[i] else #outOfBounds -> -1;
+    // Every order-sensitive node must already have a cached digest.
+    match get_opt_digest(node_digests, enid) {
+      #some(d) -> {
+        eds' = eds.push(d);
+      },
+      #none -> {
+        ok' = false;
+      },
+    };
+    {
+      .eds = eds;
+      .ok = ok;
+    }
+  };
+  if est.ok then #some(est.eds) else #none
+}
+
+/// Finalizes the α-invariant BLAKE3 digest of region [rid] from its cached components.
+///
+/// Mirrors `incremental_hash.rs::finalize_region_digest`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [rid]: Target `RegionId`.
+/// - [value_digests]: Per-`ValueId` optional digests.
+/// - [node_digests]: Per-`NodeId` optional digests.
+/// - [effect_nodes]: Ordered order-sensitive `NodeId`s in [rid].
+/// - [unreached]: Sorted [DigestMultiset] of unreached pure nodes in [rid].
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#some(Digest)` or `#none` on missing region/fact/digest.
+finalize_region_digest(
+  m: ZirModule,
+  rid: int,
+  value_digests: [#some(Digest) | #none],
+  node_digests: [#some(Digest) | #none],
+  effect_nodes: [int],
+  unreached: DigestMultiset,
+  interner: StringInterner,
+) -> #some(Digest) | #none = if rid < 0 || rid >= m.regions.len { #none } else {
+  reg = m.regions[rid] else #outOfBounds -> default_region();
+  // Region tag, region kind, then parameter count.
+  kinded = hash_region_kind(hasher_new(#zir).write_tag(tag_region()), reg.kind);
+  h0 = kinded.write_u64(reg.params.len);
+  match hash_region_params(h0, m, reg, interner) {
+    #none -> #none,
+    #some(hp) -> match hash_region_results(hp, reg.results, value_digests) {
+      #none -> #none,
+      #some(hr) -> match collect_effect_digests(effect_nodes, node_digests) {
+        #none -> #none,
+        // Ordered effects, then the sorted unreached multiset.
+        #some(eds) -> {
+          h_eff = write_digest_slice(hr, eds);
+          h_unr = write_digest_slice(h_eff, digest_multiset_to_flat(unreached));
+          #some(h_unr.finish)
+        },
+      },
+    },
+  }
+};

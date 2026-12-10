@@ -1,0 +1,412 @@
+//! Group D1 Law 20 replay (`DiscardFamFusion`).
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_d1.rs
+//!
+//! Implements static integer predicate analysis, distinct constant-key verification via `FxHasher`, and
+//! `replay_discard_fam_fusion` (`discard(fam(D, g), p) == fam({k in D | p(k)}, g)`). Law 19 lives in
+//! `group_d1`.
+
+import hash.fx.{FxHasher, fx_hasher_new};
+
+import num.int.{int_to_zed};
+
+import verify.law_replay.group_util.{fact_at, node_opt, region_opt};
+
+import verify.law_replay.guards.{is_pure_total_region, value_non_atom_pure};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_can_fire_pair,
+  replay_batch_mark_covered_pair,
+  replay_batch_mark_dead,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{
+  ReplayIndex,
+  replay_index_const_of,
+  replay_index_is_single_use,
+  replay_index_producer,
+  replay_index_remap_of,
+};
+
+import verify.law_replay.index_emit.{
+  collect_prim_nodes,
+  node_span,
+  replay_batch_emit_const,
+  replay_batch_emit_prim,
+};
+
+import verify.law_replay.keypath.{
+  EmitSite,
+  const_val_eq,
+  emit_site_before,
+  node_inputs_arr,
+  node_outputs_arr,
+};
+
+import zir.bytes.{int_to_signed_bytes_be};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir.{ZirModule, zir_node_inputs};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Replacement value paired with updated module and batch state.
+struct DiscardFamOut { st: BatchModOut, vid: int }
+
+/// Static predicate payload extracted from a Law 20 discard lambda mirroring `StaticPredKind`.
+type StaticPredKind = #constBool(bool) | #cmp(PrimOp, int);
+
+/// Analyzed pure-total static integer predicate lambda mirroring `StaticIntPred`.
+struct StaticIntPred { arity: int, arg_idx: int, kind: StaticPredKind }
+
+/// Law 20 (`DiscardFamFusion`): `discard(fam(D, g), p) == fam({k in D | p(k)}, g)`.
+///
+/// Mirrors `group_d1::replay_discard_fam_fusion`.
+replay_discard_fam_fusion_impl(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  cands = collect_prim_nodes(m, b, #discard);
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < cands.len;
+    cand = cands[i] else #outOfBounds -> (-1, -1);
+    (rid, nid) = cand;
+    st' = if replay_batch_can_fire_one(st.batch, nid) then try_discard_fam_one(st, idx, rid, nid) else st;
+    st
+  }
+}
+
+/// Returns `true` iff every value in [vals] is pure, total, and provably non-atom.
+local all_non_atom_pure(m: ZirModule, idx: ReplayIndex, vals: [int]) -> bool = loop i {
+  initial ok = true;
+  while i < vals.len && ok;
+  v = vals[i] else #outOfBounds -> -1;
+  ok' = value_non_atom_pure(m, idx, v);
+  ok
+};
+
+/// Attempts Law 20 fusion at a single matched `Discard` node [nid].
+///
+/// Mirrors `group_d1::try_discard_fam_one`.
+local try_discard_fam_one(st: BatchModOut, idx: ReplayIndex, rid: int, nid: int) -> BatchModOut {
+  m = st.module;
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  may_collide = match replay_index_remap_of(idx, m, nid) { #some(info) -> info.may_collide, #none -> false };
+  in0 = inputs[0] else #outOfBounds -> -1;
+  in1 = inputs[1] else #outOfBounds -> -1;
+  out0 = outputs[0] else #outOfBounds -> -1;
+  head_ok = inputs.len == 2 && outputs.len == 1 && !may_collide;
+  if !head_ok { st } else {
+    match (analyze_static_int_pred(m, idx, in1), replay_index_producer(idx, in0)) {
+      (#some(pred), #some(fam_nid)) -> {
+        fam_in = node_inputs_arr(m, fam_nid);
+        out_fact = fact_at(m, out0);
+        site = emit_site_before(rid, nid, node_span(m, nid));
+        can_fire = replay_batch_can_fire_pair(st.batch, nid, fam_nid) && all_non_atom_pure(m, idx, fam_in);
+        if !can_fire { st } else {
+          match filter_static_fam(st, idx, site, fam_nid, fam_in, pred, out_fact) {
+            #none -> st,
+            #some(repl) -> {
+              b1 = replay_batch_mark_dead(replay_batch_substitute(repl.st.batch, out0, repl.vid), nid);
+              b2 = if replay_index_is_single_use(idx, in0) then replay_batch_mark_dead(b1, fam_nid) else b1;
+              BatchModOut(batch: replay_batch_mark_covered_pair(b2, nid, fam_nid), module: repl.st.module)
+            },
+          }
+        }
+      },
+      _ -> st,
+    }
+  }
+}
+
+/// Evaluates [pred] over a static literal `MapMake`, `ArrayMake`, or `SeqMake` family constructor.
+///
+/// Mirrors `group_d1::filter_static_fam`.
+local filter_static_fam(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  site: EmitSite,
+  fam_nid: int,
+  fam_in: [int],
+  pred: StaticIntPred,
+  out_fact: EdgeFact,
+) -> #some(DiscardFamOut) | #none {
+  out_ok = match out_fact.ty { #map(_, _) -> true, #unknown -> true, _ -> false };
+  if !out_ok { #none } else {
+    match node_opt(st.module, fam_nid) {
+      #none -> #none,
+      #some(n) -> match n.kind {
+        #prim(#mapMake) -> filter_static_map(st, idx, site, fam_in, pred, out_fact),
+        #prim(#arrayMake) -> filter_static_seq(st, idx, site, fam_in, pred, out_fact),
+        #prim(#seqMake) -> filter_static_seq(st, idx, site, fam_in, pred, out_fact),
+        _ -> #none,
+      },
+    }
+  }
+}
+
+/// Filters a literal `MapMake` operand slice `(k0, v0, ...)` under [pred].
+local filter_static_map(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  site: EmitSite,
+  fam_in: [int],
+  pred: StaticIntPred,
+  out_fact: EdgeFact,
+) -> #some(DiscardFamOut) | #none {
+  m = st.module;
+  key_only = pred.arity == 2 && pred.arg_idx == 0;
+  is_cmp = match pred.kind { #cmp(_, _) -> true, _ -> false };
+  value_dep = !key_only && is_cmp;
+  dup_risk = fam_in.len >= 4 && value_dep && !map_keys_statically_distinct(m, idx, fam_in);
+  if fam_in.len mod 2 != 0 || dup_risk { #none } else {
+    // Evaluate each `(k, v)` pair in order, aborting cleanly if any target is non-constant.
+    res = loop {
+      initial j = 0;
+      initial ok = true;
+      initial kept: [int] = [];
+      while j + 1 < fam_in.len && ok;
+      k_vid = fam_in[j] else #outOfBounds -> -1;
+      v_vid = fam_in[j + 1] else #outOfBounds -> -1;
+      target = if key_only then k_vid else v_vid;
+      match eval_static_pred(m, idx, pred, target) {
+        #none -> {
+          ok' = false;
+        },
+        #some(keep) -> {
+          if keep {
+            kept' = kept
+              .push(replay_batch_resolve(st.batch, k_vid))
+              .push(replay_batch_resolve(st.batch, v_vid));
+          };
+        },
+      };
+      j' = j + 2;
+      {
+        .ok = ok;
+        .kept = kept;
+      }
+    };
+    if !res.ok { #none } else {
+      em = replay_batch_emit_prim(st.batch, m, site, #mapMake, res.kept, out_fact);
+      #some(DiscardFamOut(st: BatchModOut(batch: em.batch, module: em.module), vid: em.vid))
+    }
+  }
+}
+
+/// Filters a literal `ArrayMake`/`SeqMake` operand slice under [pred], emitting integer index keys.
+local filter_static_seq(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  site: EmitSite,
+  fam_in: [int],
+  pred: StaticIntPred,
+  out_fact: EdgeFact,
+) -> #some(DiscardFamOut) | #none {
+  key_only = pred.arity == 2 && pred.arg_idx == 0;
+  int_fact = edge_fact_typed(#int);
+  res = loop i {
+    initial ok = true;
+    initial cur_b = st.batch;
+    initial cur_m = st.module;
+    initial kept: [int] = [];
+    while i < fam_in.len && ok;
+    elem = fam_in[i] else #outOfBounds -> -1;
+    keep_opt = if key_only then #some(eval_static_int_val(pred, i)) else eval_static_pred(
+      cur_m,
+      idx,
+      pred,
+      elem,
+    );
+    match keep_opt {
+      #none -> {
+        ok' = false;
+      },
+      #some(keep) -> {
+        if keep {
+          em = replay_batch_emit_const(cur_b, cur_m, site, #int(i), int_fact);
+          cur_b' = em.batch;
+          cur_m' = em.module;
+          kept' = kept.push(em.vid).push(replay_batch_resolve(em.batch, elem));
+        };
+      },
+    };
+    {
+      .ok = ok;
+      .b = cur_b;
+      .m = cur_m;
+      .kept = kept;
+    }
+  };
+  if !res.ok { #none } else {
+    em = replay_batch_emit_prim(res.b, res.m, site, #mapMake, res.kept, out_fact);
+    #some(DiscardFamOut(st: BatchModOut(batch: em.batch, module: em.module), vid: em.vid))
+  }
+}
+
+/// Computes a 64-bit FxHash digest for a [ConstVal] mirroring `group_b1::ConstKey`'s `Hash` impl.
+local hash_const_val(cv: ConstVal) -> int {
+  h0: FxHasher = fx_hasher_new();
+  h1 = match cv {
+    #unit -> h0.add_word(0),
+    #bool(b) -> h0.add_word(1).add_word(if b then 1 else 0),
+    #int(n) -> h0.add_word(2).add_bytes(int_to_signed_bytes_be(n)),
+    #rat(r) -> h0
+      .add_word(3)
+      .add_bytes(int_to_signed_bytes_be(int_to_zed(r.num)))
+      .add_word(0xFF)
+      .add_bytes(int_to_signed_bytes_be(int_to_zed(r.den))),
+    #f64(f) -> h0.add_word(4).add_word(f.bits),
+    #f32(f) -> h0.add_word(5).add_word(f.bits),
+    #str(s) -> h0.add_word(6).add_str(s),
+    #bytes(bs) -> h0.add_word(7).add_bytes(bs),
+    #atom(sym) -> h0.add_word(8).add_word(sym.raw),
+  };
+  h1.finish
+}
+
+/// Returns `true` iff [bucket] already contains a constant structurally equal to [cv].
+local bucket_contains_const(bucket: [ConstVal], cv: ConstVal) -> bool = loop i {
+  initial hit = false;
+  while i < bucket.len && !hit;
+  cur = bucket[i] else #outOfBounds -> #unit;
+  if const_val_eq(cur, cv) {
+    hit' = true;
+  };
+  hit
+};
+
+/// Returns `true` iff every key operand in `MapMake` slice [fam_in] is a distinct constant literal.
+///
+/// Mirrors `group_d1::map_keys_statically_distinct` in $O(|fam\_in|)$ expected time.
+local map_keys_statically_distinct(m: ZirModule, idx: ReplayIndex, fam_in: [int]) -> bool = loop {
+  initial j = 0;
+  initial ok = true;
+  initial seen: Map(int, [ConstVal]) = Map();
+  while j + 1 < fam_in.len && ok;
+  k_vid = fam_in[j] else #outOfBounds -> -1;
+  match replay_index_const_of(idx, m, k_vid) {
+    #none -> {
+      ok' = false;
+    },
+    #some(kc) -> {
+      h = hash_const_val(kc);
+      empty_b: [ConstVal] = [];
+      bucket: [ConstVal] = seen.get(h) else #notFound -> empty_b;
+      if bucket_contains_const(bucket, kc) {
+        ok' = false;
+      } else {
+        seen' = seen.set(h, bucket.push(kc));
+      };
+    },
+  };
+  j' = j + 2;
+  ok
+};
+
+/// Returns `true` iff [op] is one of the six integer comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`).
+local is_int_cmp_prim(op: PrimOp) -> bool = op is #eq
+  || op is #ne
+  || op is #lt
+  || op is #le
+  || op is #gt
+  || op is #ge;
+
+/// Returns the first index in [params] equal to [needle], or `-1` when absent.
+local find_param_pos(params: [int], needle: int) -> int = loop i {
+  initial pos = -1;
+  while i < params.len && pos < 0;
+  if (params[i] else #outOfBounds -> -2) == needle {
+    pos' = i;
+  };
+  pos
+};
+
+/// Recognizes a pure-total 1- or 2-arg lambda returning either a constant bool or `param <cmp> const_int`.
+///
+/// Mirrors `group_d1::analyze_static_int_pred`.
+local analyze_static_int_pred(m: ZirModule, idx: ReplayIndex, pred_val: int) -> #some(StaticIntPred)
+  | #none = match replay_index_producer(idx, pred_val) {
+  #none -> #none,
+  #some(p_nid) -> match node_opt(m, p_nid) {
+    #none -> #none,
+    #some(p_node) -> match p_node.kind {
+      #lambda(body, param_count, result_count) -> if result_count != 1
+        || !is_pure_total_region(m, idx, body) { #none } else {
+        match region_opt(m, body) {
+          #none -> #none,
+          #some(reg) -> if param_count != 1 && param_count != 2
+            || reg.params.len != param_count
+            || reg.results.len != 1 { #none } else {
+            res = reg.results[0] else #outOfBounds -> -1;
+            match replay_index_const_of(idx, m, res) {
+              #some(#bool(b)) -> #some(StaticIntPred(arity: param_count, arg_idx: 0, kind: #constBool(b))),
+              _ -> analyze_static_cmp_result(m, idx, param_count, reg.params, res),
+            }
+          },
+        }
+      },
+      _ -> #none,
+    },
+  },
+};
+
+/// Extracts `param <cmp> const_int` from a non-constant predicate result [res].
+local analyze_static_cmp_result(m: ZirModule, idx: ReplayIndex, arity: int, params: [int], res: int) -> #some(
+  StaticIntPred,
+)
+  | #none = match replay_index_producer(idx, res) {
+  #none -> #none,
+  #some(r_prod) -> match node_opt(m, r_prod) {
+    #none -> #none,
+    #some(r_node) -> match r_node.kind {
+      #prim(op) -> if !is_int_cmp_prim(op) { #none } else {
+        match zir_node_inputs(m, r_prod) {
+          #none -> #none,
+          #some(r_in) -> if r_in.len != 2 { #none } else {
+            arg_idx = find_param_pos(params, r_in[0] else #outOfBounds -> -1);
+            if arg_idx < 0 { #none } else {
+              match replay_index_const_of(idx, m, r_in[1] else #outOfBounds -> -1) {
+                #some(#int(c)) -> #some(StaticIntPred(arity:, arg_idx:, kind: #cmp(op, c))),
+                _ -> #none,
+              }
+            }
+          },
+        }
+      },
+      _ -> #none,
+    },
+  },
+};
+
+/// Evaluates [pred] on an exact integer value [lhs].
+///
+/// Mirrors `group_d1::eval_static_int_val`.
+local eval_static_int_val(pred: StaticIntPred, lhs: int) -> bool = match pred.kind {
+  #constBool(b) -> b,
+  #cmp(op, rhs) -> match op {
+    #eq -> lhs == rhs,
+    #ne -> lhs != rhs,
+    #lt -> lhs < rhs,
+    #le -> lhs <= rhs,
+    #gt -> lhs > rhs,
+    _ -> lhs >= rhs,
+  },
+};
+
+/// Evaluates [pred] on SSA value [val] when constant (or always for `#constBool`).
+///
+/// Mirrors `group_d1::eval_static_pred`.
+local eval_static_pred(m: ZirModule, idx: ReplayIndex, pred: StaticIntPred, val: int) -> #some(bool)
+  | #none = match pred.kind {
+  #constBool(b) -> #some(b),
+  #cmp(_, _) -> match replay_index_const_of(idx, m, val) {
+    #some(#int(lhs)) -> #some(eval_static_int_val(pred, lhs)),
+    _ -> #none,
+  },
+};

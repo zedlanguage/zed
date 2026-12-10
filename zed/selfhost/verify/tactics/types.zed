@@ -1,0 +1,162 @@
+//! Core work-budget, verdict, refusal, and bilinear catalog types for `tactics`.
+//!
+//! Mirrors: crates/zed-verify/src/tactics/types.rs (with `KernelOmegaOutcome` exposed from
+//! `tactics/kernel_bridge.zed` and re-exported by `tactics.zed`).
+
+import verify.bilinear.types.{BilinearError, RingScope};
+
+import verify.farkas.{FarkasConclusion, FarkasError};
+
+import verify.linear.{FarkasCert};
+
+import verify.proof_replay.types.{ReplayError};
+
+/// Deterministic zero-wall-clock resource limits guarding the Omega/Presburger tactic.
+///
+/// ## Fields
+/// - [max_steps]: Maximum number of `FarkasStep`s generated during search.
+/// - [max_rows]: Maximum number of tracked active/derived rows during elimination.
+/// - [max_coeff_bits]: Maximum exact integer coefficient or RHS bit length permitted.
+/// - [max_box_samples]: Maximum bounded integer box samples evaluated on gray shadows.
+struct OmegaWorkBudget { max_steps: int, max_rows: int, max_coeff_bits: int, max_box_samples: int }
+
+/// Returns the normative deterministic work budget for routine Presburger proofs.
+///
+/// ## Returns
+/// Default [OmegaWorkBudget] (`16384` steps, `8192` rows, `256` bits, `512` samples).
+omega_work_budget_default() -> OmegaWorkBudget = OmegaWorkBudget(
+  max_steps: 16384,
+  max_rows: 8192,
+  max_coeff_bits: 256,
+  max_box_samples: 512,
+);
+
+/// Constructs a strict custom [OmegaWorkBudget] for bounded or adversarial runs.
+///
+/// ## Params
+/// - [max_steps]: Maximum `FarkasStep` count.
+/// - [max_rows]: Maximum tracked row count.
+/// - [max_coeff_bits]: Maximum exact coefficient bit width.
+///
+/// ## Returns
+/// Strict [OmegaWorkBudget] with `max_box_samples = 64`.
+omega_work_budget_strict(
+  max_steps: int,
+  max_rows: int,
+  max_coeff_bits: int,
+) -> OmegaWorkBudget = OmegaWorkBudget(max_steps:, max_rows:, max_coeff_bits:, max_box_samples: 64);
+
+/// Fail-closed refusal reasons returned when Omega/Presburger cannot certify or refute.
+///
+/// ## Variants
+/// - `#malformedProblem(FarkasError)`: Input problem failed canonical row validation.
+/// - `#nonIntegerGoal(int)`: Goal mentions a rational variable index.
+/// - `#budgetExceeded(Utf8String)`: Resource tag (`"steps"`, `"rows"`, `"coeff_bits"`).
+/// - `#unresolvedIntegerShadow`: Real shadow feasible, integer status unresolved in budget.
+type OmegaRefusal = #malformedProblem(FarkasError)
+  | #nonIntegerGoal(int)
+  | #budgetExceeded(Utf8String)
+  | #unresolvedIntegerShadow;
+
+/// Self-checking verdict returned by `prove_presburger_linear`.
+///
+/// ## Variants
+/// - `#proved(FarkasCert, FarkasConclusion, int)`: Compacted cert, conclusion, step count.
+/// - `#counterexample([int])`: Verified integer variable assignment.
+/// - `#refused(OmegaRefusal)`: Deterministic fail-closed refusal.
+type OmegaVerdict = #proved(FarkasCert, FarkasConclusion, int)
+  | #counterexample([int])
+  | #refused(OmegaRefusal);
+
+/// Canonical exact-ring bilinear multiplication schemes in the conformance catalog.
+///
+/// ## Variants
+/// - `#gaussComplex3Mul`: Gauss 3-mul complex multiplication (`2x2 -> 2`, `R = 3`, `D = 1`).
+/// - `#deGrooteQuat8Mul`: de Groote 8-mul quaternion multiplication (`4x4 -> 4`, `R = 8`, `D = 2`).
+/// - `#karatsuba2Limb`: Karatsuba degree-1 polynomial mul (`2x2 -> 3`, `R = 3`, `D = 1`).
+/// - `#toomCook3Way`: Toom-Cook 3-way polynomial mul (`3x3 -> 5`, `R = 5`, `D = 6`).
+/// - `#strassenWinograd2x2`: Strassen-Winograd 2x2 matrix mul (`4x4 -> 4`, `R = 7`, `D = 1`).
+type BilinearCatalogKind = #gaussComplex3Mul
+  | #deGrooteQuat8Mul
+  | #karatsuba2Limb
+  | #toomCook3Way
+  | #strassenWinograd2x2;
+
+/// Returns the complete ordered list of all five canonical catalog schemes.
+///
+/// ## Returns
+/// Five-element array of [BilinearCatalogKind] in canonical order.
+bilinear_catalog_all() -> [BilinearCatalogKind] = [
+  #gaussComplex3Mul,
+  #deGrooteQuat8Mul,
+  #karatsuba2Limb,
+  #toomCook3Way,
+  #strassenWinograd2x2,
+];
+
+/// Returns the canonical snake_case identifier for [kind].
+///
+/// ## Params
+/// - [kind]: Bilinear catalog scheme.
+///
+/// ## Returns
+/// Scheme name string.
+bilinear_catalog_name(kind: BilinearCatalogKind) -> Utf8String = match kind {
+  #gaussComplex3Mul -> "gauss_complex_3mul",
+  #deGrooteQuat8Mul -> "de_groote_quat_8mul",
+  #karatsuba2Limb -> "karatsuba_2limb",
+  #toomCook3Way -> "toom_cook_3way",
+  #strassenWinograd2x2 -> "strassen_winograd_2x2",
+};
+
+/// Returns the expected verified bilinear rank `R` for [kind].
+///
+/// ## Params
+/// - [kind]: Bilinear catalog scheme.
+///
+/// ## Returns
+/// Exact rank count (`3`, `5`, `7`, or `8`).
+bilinear_catalog_expected_rank(kind: BilinearCatalogKind) -> int = match kind {
+  #gaussComplex3Mul -> 3,
+  #karatsuba2Limb -> 3,
+  #toomCook3Way -> 5,
+  #strassenWinograd2x2 -> 7,
+  #deGrooteQuat8Mul -> 8,
+};
+
+/// Returns the expected verified positive scale denominator `D` for [kind].
+///
+/// ## Params
+/// - [kind]: Bilinear catalog scheme.
+///
+/// ## Returns
+/// Exact denominator (`1`, `2`, or `6`).
+bilinear_catalog_expected_scale_denom(kind: BilinearCatalogKind) -> int = match kind {
+  #gaussComplex3Mul -> 1,
+  #karatsuba2Limb -> 1,
+  #strassenWinograd2x2 -> 1,
+  #deGrooteQuat8Mul -> 2,
+  #toomCook3Way -> 6,
+};
+
+/// Returns the expected `RingScope` returned by `verify_bilinear_cert` for [kind].
+///
+/// ## Params
+/// - [kind]: Bilinear catalog scheme.
+///
+/// ## Returns
+/// `#allCommutativeRings` when `D == 1`, else `#requiresInvertibleScale(D)`.
+bilinear_catalog_expected_ring_scope(kind: BilinearCatalogKind) -> RingScope {
+  d = bilinear_catalog_expected_scale_denom(kind);
+  if d == 1 { #allCommutativeRings } else { #requiresInvertibleScale(d) }
+}
+
+/// Errors returned by bilinear catalog evaluation and proof-artifact packaging.
+///
+/// ## Variants
+/// - `#verify(BilinearError)`: Underlying `verify_bilinear_cert` check failed.
+/// - `#evalDimMismatch(int, int, int, int)`: `(expected_a, expected_b, got_a, got_b)`.
+/// - `#replay(ReplayError)`: Proof-artifact replay failed.
+type BilinearCatalogError = #verify(BilinearError)
+  | #evalDimMismatch(int, int, int, int)
+  | #replay(ReplayError);

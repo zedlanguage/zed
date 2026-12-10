@@ -1,0 +1,182 @@
+//! Sealed LCF-style 10-constructor tiny-TCB `Proof` kernel facade (`R6-03`).
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel.rs, exposing the normative constants and primary entry points
+//! for the 10-constructor LCF proof checker (`Eval`, `Domain`, `Rewrite`, `Chain`, `Cases`, `Induction`,
+//! `Use`, `Implies`, `Reflect`, and `Assume`), canonical `Domain::Cert` BLAKE3 hashing, and iterative
+//! `b"ZEDVCERT"` binary codec.
+//!
+//! Submodules under `verify.proof_kernel.*` provide full direct imports for all AST, witness, context,
+//! checker, and codec types (`expr`, `expr_ops`, `expr_clone`, `hash`, `term`, `term_ops`, `term_clone`,
+//! `error`, `context`, `rewrite`, `rewrite_path`, `linear_affine`, `linear_rows`, `linear_bind`, `eval`,
+//! `eval_exhaustive`, `reflect`, `reflect_poly`, `check_state`, `check_rules`, `check`, `decode_expr`,
+//! `decode_aux`, `decode`, `codec_write`, and `codec`).
+
+import verify.proof_kernel.check.{proof_kernel_verify};
+
+import verify.proof_kernel.codec.{
+  decode_proof_term,
+  encode_proof_term,
+  kind_proof_term,
+  proof_term_digest,
+  proof_term_hash_tag,
+};
+
+import verify.proof_kernel.context.{
+  LawContext,
+  LawRegOut,
+  Theorem,
+  law_context_bind_reflect_proc,
+  law_context_new,
+  law_context_register_axiom,
+  law_context_register_checked_law,
+  law_context_register_theorem,
+  max_case_arms,
+  max_eval_points,
+  theorem_hash_tag,
+};
+
+import verify.proof_kernel.error.{ProofError};
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+import verify.proof_kernel.hash.{expr_digest};
+
+import verify.proof_kernel.term.{LawId, ProofTerm, ReflectProc};
+
+import verify.cert_error.{CertError};
+
+import intern.interner.{SymId};
+
+import hash.digest.{Digest};
+
+/// Hard ceiling on total finite-domain points evaluated by one `#eval` (`65_536`).
+///
+/// ## Returns
+/// `65536`.
+kernel_max_eval_points() -> int = max_eval_points();
+
+/// Hard ceiling on finite case arms in one `#cases` split (`4_096`).
+///
+/// ## Returns
+/// `4096`.
+kernel_max_case_arms() -> int = max_case_arms();
+
+/// Binary certificate kind tag for encoded [ProofTerm] values (`7`).
+///
+/// ## Returns
+/// `7`.
+kernel_kind_proof_term() -> int = kind_proof_term();
+
+/// Framed `Domain::Cert` BLAKE3 tag for [ProofTerm] digests.
+///
+/// ## Returns
+/// `"zed.verify.proof_kernel.term.v1"`.
+kernel_proof_term_hash_tag() -> Utf8String = proof_term_hash_tag();
+
+/// Framed `Domain::Cert` BLAKE3 tag for sealed [Theorem] digests.
+///
+/// ## Returns
+/// `"zed.verify.proof_kernel.theorem.v1"`.
+kernel_theorem_hash_tag() -> Utf8String = theorem_hash_tag();
+
+/// Creates an empty sealed [LawContext] containing zero hidden axioms.
+///
+/// ## Returns
+/// Fresh empty [LawContext].
+kernel_law_context_new() -> LawContext = law_context_new();
+
+/// Registers an explicit TCB axiom (`#axiom`) in [ctx].
+///
+/// ## Params
+/// - [ctx]: Active [LawContext].
+/// - [binders]: Universally quantified binders.
+/// - [prop]: Axiom proposition.
+///
+/// ## Returns
+/// `#ok(LawRegOut)` or `#err(ProofError)`.
+kernel_register_axiom(ctx: LawContext, binders: [SymId], prop: ProofExpr) -> #ok(LawRegOut)
+  | #err(ProofError) = law_context_register_axiom(ctx, binders, prop);
+
+/// Registers a bounded non-proof-grade law (`#checked`) in [ctx].
+///
+/// ## Params
+/// - [ctx]: Active [LawContext].
+/// - [binders]: Universally quantified binders.
+/// - [prop]: Checked proposition.
+///
+/// ## Returns
+/// `#ok(LawRegOut)` or `#err(ProofError)`.
+kernel_register_checked_law(ctx: LawContext, binders: [SymId], prop: ProofExpr) -> #ok(LawRegOut)
+  | #err(ProofError) = law_context_register_checked_law(ctx, binders, prop);
+
+/// Registers a previously sealed [Theorem] into [ctx], preserving its exact grade and digest.
+///
+/// ## Params
+/// - [ctx]: Active [LawContext].
+/// - [binders]: Universally quantified binders.
+/// - [thm]: Sealed [Theorem].
+///
+/// ## Returns
+/// `#ok(LawRegOut)` or `#err(ProofError)`.
+kernel_register_theorem(ctx: LawContext, binders: [SymId], thm: Theorem) -> #ok(LawRegOut)
+  | #err(ProofError) = law_context_register_theorem(ctx, binders, thm);
+
+/// Binds a pure kernel reflection decision procedure [proc] to soundness law [sound].
+///
+/// ## Params
+/// - [ctx]: Active [LawContext].
+/// - [sound]: Registered soundness law identifier.
+/// - [proc]: Bound [ReflectProc].
+///
+/// ## Returns
+/// `#ok(LawContext)` or `#err(ProofError)`.
+kernel_bind_reflect_proc(ctx: LawContext, sound: LawId, proc: ReflectProc) -> #ok(LawContext)
+  | #err(ProofError) = law_context_bind_reflect_proc(ctx, sound, proc);
+
+/// Independently checks [term] against [goal] under [ctx], sealing a [Theorem] on success.
+///
+/// ## Params
+/// - [ctx]: Sealed [LawContext].
+/// - [goal]: Target proposition.
+/// - [term]: Untrusted [ProofTerm].
+///
+/// ## Returns
+/// `#ok(Theorem)` or `#err(ProofError)`.
+kernel_verify(ctx: LawContext, goal: ProofExpr, term: ProofTerm) -> #ok(Theorem)
+  | #err(ProofError) = proof_kernel_verify(ctx, goal, term);
+
+/// Computes the canonical `Domain::Cert` BLAKE3 digest of [expr].
+///
+/// ## Params
+/// - [expr]: Expression tree.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+kernel_expr_digest(expr: ProofExpr) -> Digest = expr_digest(expr);
+
+/// Computes the canonical `Domain::Cert` BLAKE3 digest of [term].
+///
+/// ## Params
+/// - [term]: Proof term.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+kernel_proof_term_digest(term: ProofTerm) -> Digest = proof_term_digest(term);
+
+/// Encodes [term] into canonical `b"ZEDVCERT"` bytes.
+///
+/// ## Params
+/// - [term]: Proof term to encode.
+///
+/// ## Returns
+/// Canonical byte array.
+kernel_encode_proof_term(term: ProofTerm) -> [int] = encode_proof_term(term);
+
+/// Decodes a canonical `b"ZEDVCERT"` byte array back into a [ProofTerm].
+///
+/// ## Params
+/// - [bytes]: Encoded certificate bytes.
+///
+/// ## Returns
+/// `#ok(ProofTerm)` or `#err(CertError)`.
+kernel_decode_proof_term(bytes: [int]) -> #ok(ProofTerm) | #err(CertError) = decode_proof_term(bytes);

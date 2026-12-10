@@ -1,0 +1,312 @@
+//! [DischargeVerdict] outcome record and canonical BLAKE3 obligation content address computation
+//! (`design/04-06 §2–§3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/verdict.rs 1-to-1. Every verdict predicate runs in $O(1)$ time,
+//! and [compute_obligation_digest] matches the Rust framed `Domain::Cert` BLAKE3 digest bit-for-bit across
+//! all binder domains.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{sym_id};
+
+import verify.discharge.expr_ops.{default_proof_expr, default_proof_val, int_to_dec_str};
+
+import verify.discharge.lattice.{
+  BuildPolicy,
+  ObligationCategory,
+  ObligationGrade,
+  TierAction,
+  WaiverRecord,
+  evaluate_tier_policy,
+  obligation_grade_is_proof,
+  waiver_kind_eq,
+};
+
+import verify.discharge.types.{
+  BinderDomain,
+  CounterexampleWitness,
+  ObligationBinder,
+  OptProofTerm,
+  OptWaiverRecord,
+  RungId,
+  StructuralRefusal,
+  obligation_hash_tag,
+};
+
+import verify.proof_kernel.expr.{ProofExpr, ProofVal};
+
+import verify.proof_kernel.hash.{expr_digest};
+
+import verify.proof_replay.types.{ZedProofArtifact};
+
+/// Optional achieved [RungId] in [DischargeVerdict].
+///
+/// ## Variants
+/// - [#ridNone]: no rung achieved a positive grade yet.
+/// - [#ridSome(RungId)]: rung that produced `verdict.grade`.
+type OptRungId = #ridNone | #ridSome(RungId);
+
+/// Optional [CounterexampleWitness] in [DischargeVerdict].
+///
+/// ## Variants
+/// - [#ceNone]: no counterexample discovered.
+/// - [#ceSome(CounterexampleWitness)]: refuting witness overriding all waivers.
+type OptCounterexample = #ceNone | #ceSome(CounterexampleWitness);
+
+/// Optional [StructuralRefusal] in [DischargeVerdict].
+///
+/// ## Variants
+/// - [#srNone]: no structural refusal recorded.
+/// - [#srSome(StructuralRefusal)]: latest deterministic structural refusal.
+type OptRefusal = #srNone | #srSome(StructuralRefusal);
+
+/// Outcome of mandatory Rung 8 `ProofKernel` validation when a proof term was supplied.
+///
+/// ## Variants
+/// - [#r8None]: no Rung 8 `ProofTerm` was supplied.
+/// - [#r8Ok(Digest)]: verified theorem digest produced by Rung 8.
+/// - [#r8Err(Utf8String)]: failure detail from Rung 8 validation.
+type OptRung8Verify = #r8None | #r8Ok(Digest) | #r8Err(Utf8String);
+
+/// Optional sealed [ZedProofArtifact] attached to [DischargeVerdict].
+///
+/// ## Variants
+/// - [#zpaNone]: no artifact built (routine non-witness checks or unproved).
+/// - [#zpaSome(ZedProofArtifact)]: sealed `zed.proof` witness artifact for Rung 2 Omega or Rung 8.
+type OptZedProofArtifact = #zpaNone | #zpaSome(ZedProofArtifact);
+
+/// Complete deterministic outcome of running the nine-rung discharge ladder.
+///
+/// ## Fields
+/// - [obligation_digest]: canonical `Domain::Cert` BLAKE3 content address.
+/// - [grade]: highest achieved grade on the obligation grade lattice.
+/// - [achieved_rung]: rung that produced [grade], if any.
+/// - [rungs_attempted]: ordered list of rungs attempted.
+/// - [refutation]: concrete counterexample witness when refuted (overrides waivers).
+/// - [refusal]: latest deterministic structural refusal, if any.
+/// - [rung8_verified]: result of mandatory Rung 8 validation when supplied.
+/// - [waiver]: orthogonal waiver recorded at Rung 9, if present.
+/// - [unneeded_waiver]: `true` when a waiver was written on a proof-grade obligation.
+/// - [witness_term]: optional `ProofTerm` synthesized or verified during discharge.
+/// - [witness_artifact]: optional `ZedProofArtifact` for verified Omega or Rung 8 certificates.
+struct DischargeVerdict {
+  obligation_digest: Digest,
+  grade: ObligationGrade,
+  achieved_rung: OptRungId,
+  rungs_attempted: [RungId],
+  refutation: OptCounterexample,
+  refusal: OptRefusal,
+  rung8_verified: OptRung8Verify,
+  waiver: OptWaiverRecord,
+  unneeded_waiver: bool,
+  witness_term: OptProofTerm,
+  witness_artifact: OptZedProofArtifact,
+}
+
+/// Returns `true` iff [verdict] carries a Rung 8 validation failure (`#r8Err`).
+///
+/// ## Params
+/// - [verdict]: discharge verdict to inspect.
+///
+/// ## Returns
+/// `true` iff `verdict.rung8_verified` is `#r8Err(_)`.
+verdict_rung8_failed(verdict: DischargeVerdict) -> bool = match verdict.rung8_verified {
+  #r8Err(_) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [verdict] was refuted by a concrete counterexample.
+///
+/// Mirrors `DischargeVerdict::is_refuted`.
+///
+/// ## Params
+/// - [verdict]: discharge verdict to inspect.
+///
+/// ## Returns
+/// `true` iff `verdict.refutation` is `#ceSome(_)`.
+verdict_is_refuted(verdict: DischargeVerdict) -> bool = match verdict.refutation {
+  #ceSome(_) -> true,
+  #ceNone -> false,
+};
+
+/// Returns `true` iff [verdict] achieved proof grade with no refutation and no Rung 8 error.
+///
+/// Mirrors `DischargeVerdict::is_proved`.
+///
+/// ## Params
+/// - [verdict]: discharge verdict to inspect.
+///
+/// ## Returns
+/// `true` iff the obligation is proved cleanly.
+verdict_is_proved(verdict: DischargeVerdict) -> bool = !verdict_is_refuted(verdict)
+  && !verdict_rung8_failed(verdict)
+  && obligation_grade_is_proof(verdict.grade);
+
+/// Returns `true` iff [verdict] licenses semantic rewrites or optimizations.
+///
+/// Mirrors `DischargeVerdict::licenses_optimization` (`design/04-06 §2.1`): union of proof grade and
+/// orthogonal waiver, strictly blocked by refutation or Rung 8 failure.
+///
+/// ## Params
+/// - [verdict]: discharge verdict to inspect.
+///
+/// ## Returns
+/// `true` iff optimizations are licensed.
+verdict_licenses_optimization(verdict: DischargeVerdict) -> bool {
+  has_waiver = match verdict.waiver { #wrSome(_) -> true, #wrNone -> false };
+  !verdict_is_refuted(verdict)
+    && !verdict_rung8_failed(verdict)
+    && (obligation_grade_is_proof(verdict.grade) || has_waiver)
+}
+
+/// Evaluates the exact §2.2 build-tier action for [verdict] under [policy] and [category].
+///
+/// Mirrors `DischargeVerdict::policy_action` 1-to-1. Refutations, Rung 8 failures, `#ocRefuted`, and
+/// `#ocHole` ALWAYS reject regardless of waivers.
+///
+/// ## Params
+/// - [verdict]: discharge verdict.
+/// - [policy]: active build policy.
+/// - [category]: obligation policy category.
+///
+/// ## Returns
+/// Prescribed [TierAction].
+verdict_policy_action(
+  verdict: DischargeVerdict,
+  policy: BuildPolicy,
+  category: ObligationCategory,
+) -> TierAction {
+  is_hard_reject_cat = match category { #ocRefuted -> true, #ocHole -> true, _ -> false };
+  if verdict_is_refuted(verdict) || verdict_rung8_failed(verdict) || is_hard_reject_cat { #taReject } else {
+    match verdict.waiver {
+      #wrSome(w) -> if waiver_kind_eq(w.kind, #wkForeignGranted) {
+        #taNote
+      } else if obligation_grade_is_proof(verdict.grade) {
+        // Unneeded waiver on an already proof-grade obligation: note in Default, reject in Strict/Total.
+        match policy.tier { #btDefault -> #taNote, #btStrict -> #taReject, #btTotal -> #taReject }
+      } else { evaluate_tier_policy(policy, #ocWrittenTrust, false) },
+      #wrNone -> evaluate_tier_policy(policy, category, obligation_grade_is_proof(verdict.grade)),
+    }
+  }
+}
+
+/// Pops the top [BinderDomain] from [stk], returning the prefix array.
+///
+/// ## Params
+/// - [stk]: domain hashing stack.
+///
+/// ## Returns
+/// Remaining stack prefix.
+local pop_dom_hash(stk: [BinderDomain]) -> [BinderDomain] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    def_d: BinderDomain = #bdInt;
+    loop i {
+      initial .out: [BinderDomain] = [];
+      while i < n - 1;
+      el: BinderDomain = stk[i] else #outOfBounds -> def_d;
+      out' = out.push(el);
+    }.out
+  }
+}
+
+/// Feeds a single [BinderDomain] tree into [h] strictly iteratively, matching `verdict.rs::hash_domain`
+/// byte-for-byte.
+///
+/// ## Params
+/// - [h]: active framed [Hasher].
+/// - [root]: root binder domain.
+///
+/// ## Returns
+/// Updated [Hasher].
+local hash_domain(h: Hasher, root: BinderDomain) -> Hasher {
+  def_d: BinderDomain = #bdInt;
+  loop {
+    initial .cur_h = h;
+    initial stk: [BinderDomain] = [root];
+    while stk.len > 0;
+    dom: BinderDomain = stk[stk.len - 1] else #outOfBounds -> def_d;
+    rest = pop_dom_hash(stk);
+    match dom {
+      #bdBool -> {
+        cur_h' = cur_h.write_tag(1);
+        stk' = rest;
+      },
+      #bdFiniteAtoms(atoms) -> {
+        h1 = cur_h.write_tag(2).write_u64(atoms.len);
+        cur_h' = loop i {
+          initial .ha = h1;
+          while i < atoms.len;
+          a = atoms[i] else #outOfBounds -> sym_id(0);
+          ha' = ha.write_u32(a.raw);
+        }.ha;
+        stk' = rest;
+      },
+      #bdFiniteVals(vals) -> {
+        h1 = cur_h.write_tag(3).write_u64(vals.len);
+        cur_h' = loop i {
+          initial .hv = h1;
+          while i < vals.len;
+          v: ProofVal = vals[i] else #outOfBounds -> default_proof_val();
+          hv' = hv.write_digest(expr_digest(#val(v)));
+        }.hv;
+        stk' = rest;
+      },
+      #bdIntRange(bounds) -> {
+        cur_h' = cur_h.write_tag(4).write_str(int_to_dec_str(bounds.lo)).write_str(int_to_dec_str(bounds.hi));
+        stk' = rest;
+      },
+      #bdInt -> {
+        cur_h' = cur_h.write_tag(5);
+        stk' = rest;
+      },
+      #bdParametricShape(ps) -> {
+        cur_h' = cur_h.write_tag(6).write_u32(ps.type_var.raw).write_u64(ps.arity);
+        stk' = rest;
+      },
+      #bdTuple(elems) -> {
+        cur_h' = cur_h.write_tag(7).write_u64(elems.len);
+        // Push tuple elements in reverse so stack pop visits them left-to-right.
+        stk' = loop i {
+          initial .s = rest;
+          while i < elems.len;
+          idx = elems.len - 1 - i;
+          el: BinderDomain = elems[idx] else #outOfBounds -> def_d;
+          s' = s.push(el);
+        }.s;
+      },
+    };
+  }.cur_h
+}
+
+/// Computes the canonical `Domain::Cert` BLAKE3 content address of an obligation.
+///
+/// Mirrors `compute_obligation_digest` bit-for-bit across binders, premises, and goal.
+///
+/// ## Params
+/// - [binders]: quantified obligation binders in declaration order.
+/// - [premises]: active premise expressions.
+/// - [goal]: target proposition expression.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+compute_obligation_digest(binders: [ObligationBinder], premises: [ProofExpr], goal: ProofExpr) -> Digest {
+  def_b = ObligationBinder(var: sym_id(0), domain: #bdInt, explicit_bmc_bound: #bmcNone);
+  h0 = hasher_new(#cert).write_str(obligation_hash_tag()).write_u64(binders.len);
+  h1 = loop i {
+    initial .hb = h0;
+    while i < binders.len;
+    b = binders[i] else #outOfBounds -> def_b;
+    hb' = hash_domain(hb.write_u32(b.var.raw), b.domain);
+  }.hb;
+  h2 = h1.write_u64(premises.len);
+  h3 = loop i {
+    initial .hp = h2;
+    while i < premises.len;
+    p: ProofExpr = premises[i] else #outOfBounds -> default_proof_expr();
+    hp' = hp.write_digest(expr_digest(p));
+  }.hp;
+  h3.write_digest(expr_digest(goal)).finish
+}

@@ -1,0 +1,221 @@
+//! Strictly iterative structural equality for [ProofTerm] and [FarkasCert].
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/term_ops.rs (iterative `PartialEq for ProofTerm`) using an
+//! explicit worklist stack. Iterative deep cloning lives in `verify.proof_kernel.term_clone`.
+
+import verify.proof_kernel.expr_ops.{expr_eq, expr_list_eq, val_eq};
+
+import verify.proof_kernel.term.{
+  AssumeTerm,
+  CaseArm,
+  ProofTerm,
+  case_domain_eq,
+  chain_kind_eq,
+  eval_bindings_eq,
+  proof_path_eq,
+  rewrite_dir_eq,
+  sym_expr_binds_eq,
+  syms_eq,
+};
+
+import hash.digest.{digest_eq};
+
+import verify.linear.{FarkasCert, FarkasStep, linear_problem_eq};
+
+/// Tests exact structural equality of two [FarkasStep] opcodes.
+///
+/// ## Params
+/// - [a]: Left Farkas step.
+/// - [b]: Right Farkas step.
+///
+/// ## Returns
+/// `true` iff both opcodes and all weights, indices, and optional divisors match.
+farkas_step_eq(a: FarkasStep, b: FarkasStep) -> bool = match a {
+  #premise(p1) -> match b { #premise(p2) -> p1 == p2, _ -> false },
+  #negatedGoal -> b is #negatedGoal,
+  #combine(c1) -> match b {
+    #combine(c2) -> c1.w1 == c2.w1
+      && c1.r1 == c2.r1
+      && c1.w2 == c2.w2
+      && c1.r2 == c2.r2
+      && match c1.divisor {
+        #none -> match c2.divisor { #none -> true, #some(_) -> false },
+        #some(d1) -> match c2.divisor { #none -> false, #some(d2) -> d1 == d2 },
+      },
+    _ -> false,
+  },
+};
+
+/// Tests exact structural equality of two [FarkasCert] certificates.
+///
+/// ## Params
+/// - [a]: Left certificate.
+/// - [b]: Right certificate.
+///
+/// ## Returns
+/// `true` iff step counts and every step opcode match identically.
+farkas_cert_eq(a: FarkasCert, b: FarkasCert) -> bool = if a.steps.len != b.steps.len { false } else {
+  loop i {
+    initial ok = true;
+    while i < a.steps.len && ok;
+    sa = a.steps[i] else #outOfBounds -> #negatedGoal;
+    sb = b.steps[i] else #outOfBounds -> #premise(-1);
+    if !farkas_step_eq(sa, sb) {
+      ok' = false;
+    };
+    ok
+  }
+};
+
+/// Pair of [ProofTerm] trees queued for iterative structural equality comparison.
+///
+/// ## Fields
+/// - [left]: Left proof term.
+/// - [right]: Right proof term.
+struct TermPair { left: ProofTerm, right: ProofTerm }
+
+/// Result of comparing one pair of branching [ProofTerm] nodes.
+///
+/// ## Fields
+/// - [ok]: `false` on immediate structural mismatch.
+/// - [stack]: Updated comparison worklist stack.
+struct TermEqStep { ok: bool, stack: [TermPair] }
+
+/// Compares leaf [ProofTerm] constructors, returning `#none` for branching constructors.
+///
+/// ## Params
+/// - [a]: Left proof term.
+/// - [b]: Right proof term.
+///
+/// ## Returns
+/// `#some(bool)` for leaf constructors, or `#none` to fall through to [proof_branch_eq].
+local proof_leaf_eq(a: ProofTerm, b: ProofTerm) -> #some(bool) | #none = match a {
+  #eval(e1) -> match b {
+    #eval(e2) -> #some(e1.max_points == e2.max_points && eval_bindings_eq(e1.domains, e2.domains)),
+    _ -> #some(false),
+  },
+  #domain(d1) -> match b {
+    #domain(d2) -> #some(
+      syms_eq(d1.var_map, d2.var_map)
+        && linear_problem_eq(d1.problem, d2.problem)
+        && farkas_cert_eq(d1.cert, d2.cert),
+    ),
+    _ -> #some(false),
+  },
+  #rewrite(r1) -> match b {
+    #rewrite(r2) -> #some(
+      r1.rule.raw == r2.rule.raw
+        && rewrite_dir_eq(r1.direction, r2.direction)
+        && proof_path_eq(r1.at, r2.at)
+        && sym_expr_binds_eq(r1.bindings, r2.bindings),
+    ),
+    _ -> #some(false),
+  },
+  #use(u1) -> match b {
+    #use(u2) -> #some(u1.rule.raw == u2.rule.raw && expr_list_eq(u1.args, u2.args)),
+    _ -> #some(false),
+  },
+  #reflect(r1) -> match b {
+    #reflect(r2) -> #some(
+      r1.sound.raw == r2.sound.raw
+        && expr_eq(r1.formula, r2.formula)
+        && digest_eq(r1.formula_digest, r2.formula_digest),
+    ),
+    _ -> #some(false),
+  },
+  #assume(a1) -> match b { #assume(a2) -> #some(a1.why == a2.why), _ -> #some(false) },
+  _ -> #none,
+};
+
+/// Compares branching [ProofTerm] constructors and pushes child subproof pairs onto [stack].
+///
+/// ## Params
+/// - [a]: Left proof term.
+/// - [b]: Right proof term.
+/// - [stack]: Active comparison worklist.
+///
+/// ## Returns
+/// [TermEqStep] carrying match status and updated worklist.
+local proof_branch_eq(a: ProofTerm, b: ProofTerm, stack: [TermPair]) -> TermEqStep = match a {
+  #chain(c1) -> match b {
+    #chain(c2) -> if !chain_kind_eq(c1.kind, c2.kind)
+      || !expr_list_eq(c1.claims, c2.claims)
+      || c1.steps.len != c2.steps.len { TermEqStep(ok: false, stack:) } else {
+      next = loop i {
+        initial acc = stack;
+        while i < c1.steps.len;
+        s1 = c1.steps[i] else #outOfBounds -> #assume(AssumeTerm(why: ""));
+        s2 = c2.steps[i] else #outOfBounds -> #assume(AssumeTerm(why: ""));
+        acc' = acc.push(TermPair(left: s1, right: s2));
+        acc
+      };
+      TermEqStep(ok: true, stack: next)
+    },
+    _ -> TermEqStep(ok: false, stack:),
+  },
+  #cases(c1) -> match b {
+    #cases(c2) -> if !expr_eq(c1.on, c2.on)
+      || !case_domain_eq(c1.domain, c2.domain)
+      || c1.arms.len != c2.arms.len { TermEqStep(ok: false, stack:) } else {
+      loop i {
+        initial acc = stack;
+        initial ok = true;
+        while i < c1.arms.len && ok;
+        a1 = c1.arms[i] else #outOfBounds -> CaseArm(value: #bool(false), body: #assume(AssumeTerm(why: "")));
+        a2 = c2.arms[i] else #outOfBounds -> CaseArm(value: #bool(true), body: #assume(AssumeTerm(why: "")));
+        if !val_eq(a1.value, a2.value) {
+          ok' = false;
+        } else {
+          acc' = acc.push(TermPair(left: a1.body, right: a2.body));
+        };
+        TermEqStep(ok:, stack: acc)
+      }
+    },
+    _ -> TermEqStep(ok: false, stack:),
+  },
+  #induction(i1) -> match b {
+    #induction(i2) -> if i1.on.raw != i2.on.raw { TermEqStep(ok: false, stack:) } else {
+      s1 = stack.push(TermPair(left: i1.base, right: i2.base));
+      TermEqStep(ok: true, stack: s1.push(TermPair(left: i1.step, right: i2.step)))
+    },
+    _ -> TermEqStep(ok: false, stack:),
+  },
+  #implies(m1) -> match b {
+    #implies(m2) -> if !expr_eq(m1.assume, m2.assume) { TermEqStep(ok: false, stack:) } else {
+      TermEqStep(ok: true, stack: stack.push(TermPair(left: m1.then_proof, right: m2.then_proof)))
+    },
+    _ -> TermEqStep(ok: false, stack:),
+  },
+  _ -> TermEqStep(ok: false, stack:),
+};
+
+/// Strictly iterative structural equality for [ProofTerm] mirroring `PartialEq for ProofTerm`.
+///
+/// ## Params
+/// - [a]: Left proof term.
+/// - [b]: Right proof term.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are structurally identical at every node.
+term_eq(a: ProofTerm, b: ProofTerm) -> bool = loop {
+  initial stack: [TermPair] = [TermPair(left: a, right: b)];
+  initial eq = true;
+  while stack.len > 0 && eq;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, pair) -> match proof_leaf_eq(pair.left, pair.right) {
+      #some(ok) -> {
+        stack' = rest;
+        eq' = ok;
+      },
+      #none -> {
+        step = proof_branch_eq(pair.left, pair.right, rest);
+        stack' = step.stack;
+        eq' = step.ok;
+      },
+    },
+  };
+  eq
+};

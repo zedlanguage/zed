@@ -1,0 +1,450 @@
+//! Whole-module uncertified caller scanning for proof-used callee parameter bounds.
+//!
+//! Mirrors lines 232-440 of `crates/zed-verify/src/termination_zir_bounds_ext.rs`
+//! (`find_uncertified_bound_violations`, `check_uncertified_func_sites`, `build_uncert_own_cands`,
+//! `collect_uncert_param_reqs`, `propagate_violated_uncert_deps`). The Rust hash maps and hash sets become
+//! linear [IntMap] tables and integer arrays; every lookup returns the same answer, so the set of reported
+//! violated callees is identical.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_bounds_ext.rs
+
+import ds.graph.{
+  DiGraph,
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+  digraph_successors,
+};
+
+import ds.id.{NodeId, fill_bools, node_id, set_bool};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import verify.termination_error.{IntMap, int_map_get, int_map_insert, int_map_new};
+
+import zir.arr.{contains_int, get_bool, get_int};
+
+import verify.termination_zir_arith.{zir_empty_func};
+
+import zir.ir.{FuncDef, ZirModule};
+
+import verify.termination_zir_bounds_eval.{MemberParamBound, mp_bound_insert};
+
+import verify.termination_zir_bounds_ext.{insert_param_bound_req, site_satisfies_reqs};
+
+import verify.termination_zir_callees.{
+  ParamBoundReq,
+  VerifiedCalleeContext,
+  verified_callee_ctx_has_any_bounds,
+  verified_callee_ctx_lookup_bounds,
+};
+
+import verify.termination_zir_walk.{extract_member_facts};
+
+import verify.termination_zir_walk_types.{
+  ZirExtCallSite,
+  ZirMemberFacts,
+  zir_ext_call_site_default,
+  zir_member_facts_empty,
+};
+
+/// Function a proof-used bound dependency points at.
+///
+/// ## Variants
+/// - [#bdCert]: certified callee `FuncId`.
+/// - [#bdUncert]: position of an uncertified function in [UncertIndex].
+local type BoundDepTarget = #bdCert(int) | #bdUncert(int);
+
+/// Uncertified functions of a module with their extracted facts.
+///
+/// ## Fields
+/// - [fids]: uncertified `FuncId`s in module order.
+/// - [idx]: map from uncertified `FuncId` to its position in [fids].
+/// - [facts]: extracted facts for each uncertified function, aligned with [fids].
+local struct UncertIndex { fids: [int], idx: IntMap, facts: [ZirMemberFacts] }
+
+/// Accumulated per-function results of the uncertified caller scan.
+///
+/// ## Fields
+/// - [prop_reqs]: parameter bounds each uncertified wrapper passes on to its callers.
+/// - [req_deps]: callees whose bounds each uncertified function relied on its own bounds for.
+/// - [violated_cert]: certified callee `FuncId`s whose bounds a caller violated.
+/// - [bad_uncert]: uncertified functions whose propagated bounds a caller violated.
+local struct UncertBoundState {
+  prop_reqs: [[ParamBoundReq]],
+  req_deps: [[BoundDepTarget]],
+  violated_cert: [int],
+  bad_uncert: [int],
+}
+
+/// Required bounds at one external call site and the function they come from.
+///
+/// ## Fields
+/// - [reqs]: required callee parameter bounds (empty when none are recorded).
+/// - [target]: function the bounds belong to.
+local struct SiteReqs { reqs: [ParamBoundReq], target: BoundDepTarget }
+
+/// Collects every module function outside [certified_fids] with its extracted facts.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [certified_fids]: `FuncId`s already covered by a verified certificate.
+///
+/// ## Returns
+/// [UncertIndex] over the uncertified functions in module order.
+local collect_uncert_funcs(module: ZirModule, certified_fids: [int]) -> UncertIndex {
+  def_func = zir_empty_func();
+  // Uncertified functions are walked as one-function SCCs with no intra-SCC members.
+  st = loop fid {
+    initial .fids: [int] = [];
+    initial .idx = int_map_new();
+    initial .facts: [ZirMemberFacts] = [];
+    while fid < module.funcs.len;
+    if !contains_int(certified_fids, fid) {
+      func = module.funcs[fid] else #outOfBounds -> def_func;
+      idx' = int_map_insert(idx, fid, fids.len);
+      fids' = fids.push(fid);
+      facts' = facts.push(extract_member_facts(module, func.body, int_map_new()));
+    };
+  };
+  UncertIndex(fids: st.fids, idx: st.idx, facts: st.facts)
+}
+
+/// Builds the call graph among uncertified functions.
+///
+/// ## Params
+/// - [ix]: uncertified function index.
+///
+/// ## Returns
+/// [DiGraph] with an edge `u -> v` for every uncertified callee `v` of `u`.
+local build_uncert_graph(ix: UncertIndex) -> DiGraph {
+  def_f = zir_member_facts_empty();
+  built = loop u {
+    initial .g = digraph_builder_with_nodes(ix.fids.len);
+    while u < ix.facts.len;
+    f = ix.facts[u] else #outOfBounds -> def_f;
+    // Only callees that are themselves uncertified add graph edges.
+    g' = loop k {
+      initial .gg = g;
+      while k < f.ext_callees.len;
+      callee = get_int(f.ext_callees, k, -1);
+      gg' = match int_map_get(ix.idx, callee) {
+        #notFound -> gg,
+        v -> digraph_builder_add_edge(gg, node_id(u), node_id(v)),
+      };
+    }.gg;
+  }.g;
+  digraph_builder_build(built)
+}
+
+/// Returns `true` iff vertex [u] has a direct self-edge `u -> u` in [graph].
+local has_self_edge(graph: DiGraph, u: int) -> bool {
+  succs = digraph_successors(graph, node_id(u));
+  loop k {
+    initial .found = false;
+    while k < succs.len && !found;
+    nid = succs[k] else #outOfBounds -> node_id(-1);
+    if nid.raw == u {
+      found' = true;
+    };
+  }.found
+}
+
+/// Converts an uncertified function's own parameter bound candidates into bound tables.
+///
+/// Mirrors `termination_zir_bounds_ext.rs::build_uncert_own_cands`.
+///
+/// ## Params
+/// - [facts]: extracted facts of the uncertified function.
+///
+/// ## Returns
+/// Dot fields `.lo` and `.hi`: `(0, param) -> bound` tables.
+local build_uncert_own_cands(facts: ZirMemberFacts) {
+  lo_tab = loop i {
+    initial .acc: [MemberParamBound] = [];
+    while i < facts.param_cand_lo.keys.len;
+    p = get_int(facts.param_cand_lo.keys, i, 0);
+    v = get_int(facts.param_cand_lo.vals, i, 0);
+    acc' = mp_bound_insert(acc, 0, p, v);
+  }.acc;
+  hi_tab = loop i {
+    initial .acc: [MemberParamBound] = [];
+    while i < facts.param_cand_hi.keys.len;
+    p = get_int(facts.param_cand_hi.keys, i, 0);
+    v = get_int(facts.param_cand_hi.vals, i, 0);
+    acc' = mp_bound_insert(acc, 0, p, v);
+  }.acc;
+  .lo = lo_tab;
+  .hi = hi_tab;
+}
+
+/// Collects an uncertified wrapper's own parameter bounds as requirements for its callers.
+///
+/// Mirrors `termination_zir_bounds_ext.rs::collect_uncert_param_reqs`.
+///
+/// ## Params
+/// - [facts]: extracted facts of the uncertified function.
+///
+/// ## Returns
+/// [ParamBoundReq] list sorted ascending by parameter index.
+local collect_uncert_param_reqs(facts: ZirMemberFacts) -> [ParamBoundReq] {
+  // `insert_param_bound_req` keeps the list sorted and merges `lo`/`hi` per parameter.
+  with_lo = loop i {
+    initial .acc: [ParamBoundReq] = [];
+    while i < facts.param_cand_lo.keys.len;
+    p = get_int(facts.param_cand_lo.keys, i, 0);
+    acc' = insert_param_bound_req(acc, p, true, get_int(facts.param_cand_lo.vals, i, 0));
+  }.acc;
+  loop i {
+    initial .acc = with_lo;
+    while i < facts.param_cand_hi.keys.len;
+    p = get_int(facts.param_cand_hi.keys, i, 0);
+    acc' = insert_param_bound_req(acc, p, false, get_int(facts.param_cand_hi.vals, i, 0));
+  }.acc
+}
+
+/// Looks up the required bounds for the callee of external call [site].
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [interner]: string interner.
+/// - [callees]: verified callee context.
+/// - [idx]: map from uncertified `FuncId` to its scan position.
+/// - [state]: scan state holding propagated uncertified requirements.
+/// - [site]: external call site.
+///
+/// ## Returns
+/// [SiteReqs] naming the bounds and the function they belong to.
+local site_reqs(
+  module: ZirModule,
+  interner: StringInterner,
+  callees: VerifiedCalleeContext,
+  idx: IntMap,
+  state: UncertBoundState,
+  site: ZirExtCallSite,
+) -> SiteReqs {
+  def_func = zir_empty_func();
+  empty: [ParamBoundReq] = [];
+  match int_map_get(idx, site.callee) {
+    #notFound -> {
+      // A certified callee: an unresolved name falls back to the empty string, as in Rust.
+      in_range = site.callee >= 0 && site.callee < module.funcs.len;
+      func = module.funcs[site.callee] else #outOfBounds -> def_func;
+      ext_name = if !in_range { "" } else {
+        match interner_resolve(interner, func.name) { #none -> "", s -> s }
+      };
+      SiteReqs(
+        reqs: verified_callee_ctx_lookup_bounds(callees, site.callee, ext_name),
+        target: #bdCert(site.callee),
+      )
+    },
+    v_pos -> SiteReqs(reqs: state.prop_reqs[v_pos] else #outOfBounds -> empty, target: #bdUncert(v_pos)),
+  }
+}
+
+/// Records that function [pos] relied on its own bounds to satisfy [target].
+///
+/// ## Params
+/// - [state]: scan state.
+/// - [pos]: uncertified caller position.
+/// - [target]: callee whose bounds were satisfied.
+///
+/// ## Returns
+/// Updated [UncertBoundState].
+local add_req_dep(state: UncertBoundState, pos: int, target: BoundDepTarget) -> UncertBoundState {
+  empty: [BoundDepTarget] = [];
+  row = state.req_deps[pos] else #outOfBounds -> empty;
+  state with { req_deps = state.req_deps.set(pos, row.push(target)) else #outOfBounds -> state.req_deps }
+}
+
+/// Records that a caller violated the bounds of [target].
+///
+/// ## Params
+/// - [state]: scan state.
+/// - [target]: callee whose bounds were violated.
+///
+/// ## Returns
+/// Updated [UncertBoundState].
+local add_violation(state: UncertBoundState, target: BoundDepTarget) -> UncertBoundState {
+  match target {
+    #bdCert(fid) -> {
+      // `violated_cert` is a set: insert each `FuncId` once.
+      if contains_int(state.violated_cert, fid) { state } else {
+        state with { violated_cert = state.violated_cert.push(fid) }
+      }
+    },
+    #bdUncert(v_pos) -> state with { bad_uncert = state.bad_uncert.push(v_pos) },
+  }
+}
+
+/// Checks every external call site of uncertified function [pos] against callee bounds.
+///
+/// Mirrors `termination_zir_bounds_ext.rs::check_uncertified_func_sites`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [interner]: string interner.
+/// - [callees]: verified callee context.
+/// - [idx]: map from uncertified `FuncId` to its scan position.
+/// - [pos]: position of the uncertified function.
+/// - [facts]: extracted facts of the uncertified function.
+/// - [is_acyclic]: `true` when the function is a singleton SCC without a self-call.
+/// - [state]: scan state.
+///
+/// ## Returns
+/// Updated [UncertBoundState].
+local check_uncertified_func_sites(
+  module: ZirModule,
+  interner: StringInterner,
+  callees: VerifiedCalleeContext,
+  idx: IntMap,
+  pos: int,
+  facts: ZirMemberFacts,
+  is_acyclic: bool,
+  state: UncertBoundState,
+) -> UncertBoundState {
+  def_site = zir_ext_call_site_default();
+  empty_cand: [MemberParamBound] = [];
+  // Only acyclic wrappers may rely on their own parameter bounds.
+  own = if is_acyclic {
+    c = build_uncert_own_cands(facts);
+    .lo = c.lo;
+    .hi = c.hi;
+  } else {
+    .lo = empty_cand;
+    .hi = empty_cand;
+  };
+  has_own = is_acyclic && (own.lo.len > 0 || own.hi.len > 0);
+  st = loop i {
+    initial .s = state;
+    initial .relied = false;
+    while i < facts.ext_calls.len;
+    site = facts.ext_calls[i] else #outOfBounds -> def_site;
+    sr = site_reqs(module, interner, callees, idx, s, site);
+    if sr.reqs.len > 0 && !site_satisfies_reqs(0, site, sr.reqs, empty_cand, empty_cand, int_map_new()) {
+      if has_own && site_satisfies_reqs(0, site, sr.reqs, own.lo, own.hi, int_map_new()) {
+        relied' = true;
+        s' = add_req_dep(s, pos, sr.target);
+      } else {
+        s' = add_violation(s, sr.target);
+      };
+    };
+  };
+  if st.relied {
+    // The wrapper's own bounds become requirements on its callers.
+    reqs = collect_uncert_param_reqs(facts);
+    st.s with { prop_reqs = st.s.prop_reqs.set(pos, reqs) else #outOfBounds -> st.s.prop_reqs }
+  } else { st.s }
+}
+
+/// Propagates violations of uncertified wrappers to the callees whose bounds they relied on.
+///
+/// Mirrors `termination_zir_bounds_ext.rs::propagate_violated_uncert_deps`.
+///
+/// ## Params
+/// - [state]: completed scan state.
+///
+/// ## Returns
+/// Violated certified callee `FuncId`s (no duplicates).
+local propagate_violated_uncert_deps(state: UncertBoundState) -> [int] {
+  empty: [BoundDepTarget] = [];
+  loop {
+    initial .violated = state.violated_cert;
+    initial seen = fill_bools(state.req_deps.len, false);
+    initial work = state.bad_uncert;
+    while work.len > 0;
+    u = get_int(work, work.len - 1, 0);
+    rest = work.slice(0, work.len - 1);
+    if get_bool(seen, u, true) {
+      work' = rest;
+    } else {
+      seen' = set_bool(seen, u, true);
+      deps = state.req_deps[u] else #outOfBounds -> empty;
+      // Each dependency is either a certified callee to report or a wrapper to visit.
+      step = loop k {
+        initial .v = violated;
+        initial .w = rest;
+        while k < deps.len;
+        d: BoundDepTarget = deps[k] else #outOfBounds -> #bdUncert(-1);
+        match d {
+          #bdCert(fid) -> {
+            if !contains_int(v, fid) {
+              v' = v.push(fid);
+            };
+          },
+          #bdUncert(next) -> {
+            if next >= 0 && !get_bool(seen, next, true) {
+              w' = w.push(next);
+            };
+          },
+        };
+      };
+      violated' = step.v;
+      work' = step.w;
+    };
+  }.violated
+}
+
+/// Scans every uncertified function in [module] (including nested `Lambda` bodies and multi-hop acyclic
+/// uncertified wrapper chains) and returns all verified callee `FuncId`s whose recorded proof-used parameter
+/// bounds are violated.
+///
+/// Mirrors `termination_zir_bounds_ext.rs::find_uncertified_bound_violations`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [interner]: string interner.
+/// - [certified_fids]: `FuncId`s covered by verified certificates.
+/// - [callees]: verified callee context with recorded bounds.
+///
+/// ## Returns
+/// Violated callee `FuncId`s (empty when no caller breaks a recorded bound).
+find_uncertified_bound_violations(
+  module: ZirModule,
+  interner: StringInterner,
+  certified_fids: [int],
+  callees: VerifiedCalleeContext,
+) -> [int] {
+  if !verified_callee_ctx_has_any_bounds(callees) { [] } else {
+    ix = collect_uncert_funcs(module, certified_fids);
+    if ix.fids.len == 0 { [] } else {
+      graph = build_uncert_graph(ix);
+      scc_res = tarjan_scc(graph);
+      n = ix.fids.len;
+      init = UncertBoundState(
+        prop_reqs: loop i {
+          initial .o: [[ParamBoundReq]] = [];
+          while i < n;
+          o' = o.push([]);
+        }.o,
+        req_deps: loop i {
+          initial .o: [[BoundDepTarget]] = [];
+          while i < n;
+          o' = o.push([]);
+        }.o,
+        violated_cert: [],
+        bad_uncert: [],
+      );
+      def_f = zir_member_facts_empty();
+      // Components arrive callees first, so wrapper requirements exist before their callers.
+      state = loop c {
+        initial .s = init;
+        while c < scc_res.components.len;
+        empty_comp: [NodeId] = [];
+        comp = scc_res.components[c] else #outOfBounds -> empty_comp;
+        first = (comp[0] else #outOfBounds -> node_id(-1)).raw;
+        is_acyclic = comp.len == 1 && !has_self_edge(graph, first);
+        s' = loop j {
+          initial .ss = s;
+          while j < comp.len;
+          p = (comp[j] else #outOfBounds -> node_id(0)).raw;
+          f = ix.facts[p] else #outOfBounds -> def_f;
+          ss' = check_uncertified_func_sites(module, interner, callees, ix.idx, p, f, is_acyclic, ss);
+        }.ss;
+      }.s;
+      propagate_violated_uncert_deps(state)
+    }
+  }
+}

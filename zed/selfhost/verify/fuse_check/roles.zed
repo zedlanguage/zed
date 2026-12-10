@@ -1,0 +1,205 @@
+//! Independent builder role classifier (`Appender`, `Merger`, `DictMerger`, `GroupMerger`, `VecMerger`).
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/roles.rs 1-to-1. The FlatMap matcher and the Merger order
+//! classifier live in `verify.fuse_check.roles_ext`.
+
+import intern.interner.{StringInterner};
+
+import verify.fuse_check.analyze_types.{LoopRole};
+
+import verify.fuse_check.error.{FuseCheckError};
+
+import verify.fuse_check.index.{VerifyIndex, idx_producer, idx_use_count};
+
+import verify.fuse_check.roles_appender.{match_appender_shape};
+
+import verify.fuse_check.roles_base.{is_empty_array_make, is_empty_map_make};
+
+import verify.fuse_check.roles_ext.{classify_merger_order};
+
+import verify.fuse_check.roles_merger.{match_map_merger_role, match_vec_merger_role};
+
+import verify.fuse_check.zir_eq.{node_empty, region_empty};
+
+import zir.ir.{Node, ZirModule};
+
+/// Classified loop role with its permitted special nodes, mirroring `roles::ClassifiedRole`.
+///
+/// Tuple layout: `(role, allowed_special_prims, allowed_else_handles, allow_inner_theta)`.
+type ClassifiedRole = (LoopRole, [int], [int], #some(int) | #none);
+
+/// Accumulator slot lists `(acc_params, acc_inits, acc_nexts)` of one counted loop.
+type AccSlots = ([int], [int], [int]);
+
+/// Builds the fallback `#merger` role with no special nodes.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [body]: Loop body `RegionId`.
+/// - [accs]: Accumulator slot lists.
+///
+/// ## Returns
+/// `(#merger(order), [], [], #none)`.
+local merger_role(m: ZirModule, idx: VerifyIndex, body: int, accs: AccSlots) -> ClassifiedRole {
+  (acc_params, acc_inits, acc_nexts) = accs;
+  // The merger order is computed only on this fallback path, as in Rust.
+  order = classify_merger_order(m, idx, body, acc_params, acc_inits, acc_nexts);
+  (#merger(order), [], [], #none)
+}
+
+/// Classifies the builder role of a counted loop from its accumulator slots.
+///
+/// Mirrors `roles::classify_loop_role`: single-accumulator loops are tried as Appender, then
+/// Dict/GroupMerger, then VecMerger; anything else is a plain Merger.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [interner]: Symbol [StringInterner] used to resolve `#notFound` arm atoms.
+/// - [outer_node]: Outer theta `NodeId` reported in errors.
+/// - [body]: Loop body `RegionId`.
+/// - [is_guarded]: Whether the loop sits under a length guard (init used twice).
+/// - [acc_params]: Accumulator parameter `ValueId`s.
+/// - [acc_inits]: Accumulator initial `ValueId`s.
+/// - [acc_nexts]: Accumulator next-iteration `ValueId`s.
+///
+/// ## Returns
+/// `#ok(ClassifiedRole)` or `#err(FuseCheckError)`.
+classify_loop_role(
+  m: ZirModule,
+  idx: VerifyIndex,
+  interner: StringInterner,
+  outer_node: int,
+  body: int,
+  is_guarded: bool,
+  acc_params: [int],
+  acc_inits: [int],
+  acc_nexts: [int],
+) -> #ok(ClassifiedRole) | #err(FuseCheckError) {
+  accs = (acc_params, acc_inits, acc_nexts);
+  init_uses = if is_guarded then 2 else 1;
+  // Only single-accumulator loops whose next value is produced inside the body are specialized.
+  next0 = acc_nexts[0] else #outOfBounds -> -1;
+  if acc_params.len != 1 || body < 0 || body >= m.regions.len { #ok(merger_role(m, idx, body, accs)) } else {
+    match idx_producer(idx, next0) {
+      #none -> #ok(merger_role(m, idx, body, accs)),
+      #some(prod) -> {
+        node = m.nodes[prod] else #outOfBounds -> node_empty();
+        if prod < 0 || prod >= m.nodes.len || node.region != body {
+          #ok(merger_role(m, idx, body, accs))
+        } else { classify_single_acc(m, idx, interner, outer_node, body, (prod, node), init_uses, accs) }
+      },
+    }
+  }
+}
+
+/// Tries the Appender, Dict/GroupMerger, and VecMerger patterns for a single accumulator.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [interner]: Symbol [StringInterner].
+/// - [outer_node]: Outer theta `NodeId`.
+/// - [body]: Loop body `RegionId` (in bounds).
+/// - [pn]: `(NodeId, Node)` producing the accumulator's next value inside [body].
+/// - [init_uses]: Expected use count of an exclusively owned initial value.
+/// - [accs]: Accumulator slot lists (exactly one slot).
+///
+/// ## Returns
+/// `#ok(ClassifiedRole)` or `#err(FuseCheckError)`.
+local classify_single_acc(
+  m: ZirModule,
+  idx: VerifyIndex,
+  interner: StringInterner,
+  outer_node: int,
+  body: int,
+  pn: (int, Node),
+  init_uses: int,
+  accs: AccSlots,
+) -> #ok(ClassifiedRole) | #err(FuseCheckError) {
+  (prod, node) = pn;
+  (acc_params, acc_inits, _acc_nexts) = accs;
+  reg = m.regions[body] else #outOfBounds -> region_empty();
+  param = acc_params[0] else #outOfBounds -> -1;
+  init = acc_inits[0] else #outOfBounds -> -1;
+  exclusive_init = idx_use_count(idx, init) == init_uses;
+  app = if is_empty_array_make(m, idx, init) {
+    match_appender_shape(m, idx, outer_node, body, reg, (prod, node), param)
+  } else { #ok(#none) };
+  match app {
+    #err(e) -> #err(e),
+    #ok(found) -> match found {
+      #some(am) -> {
+        (shape, special, inner_t) = am;
+        #ok((#appender(shape, exclusive_init), special, [], inner_t))
+      },
+      // Not an appender: try the map-backed and vector-backed mergers in Rust order.
+      #none -> classify_merger_acc(
+        m,
+        idx,
+        interner,
+        outer_node,
+        body,
+        pn,
+        (param, init, exclusive_init),
+        accs,
+      ),
+    },
+  }
+}
+
+/// Tries the Dict/GroupMerger then VecMerger patterns, falling back to a plain Merger.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [interner]: Symbol [StringInterner].
+/// - [outer_node]: Outer theta `NodeId`.
+/// - [body]: Loop body `RegionId` (in bounds).
+/// - [pn]: `(NodeId, Node)` producing the accumulator's next value.
+/// - [acc]: `(acc_param, acc_init, exclusive_init)` of the single accumulator.
+/// - [accs]: Accumulator slot lists for the fallback.
+///
+/// ## Returns
+/// `#ok(ClassifiedRole)` or `#err(FuseCheckError)`.
+local classify_merger_acc(
+  m: ZirModule,
+  idx: VerifyIndex,
+  interner: StringInterner,
+  outer_node: int,
+  body: int,
+  pn: (int, Node),
+  acc: (int, int, bool),
+  accs: AccSlots,
+) -> #ok(ClassifiedRole) | #err(FuseCheckError) {
+  (param, init, exclusive_init) = acc;
+  reg = m.regions[body] else #outOfBounds -> region_empty();
+  mm = if is_empty_map_make(m, idx, init) {
+    match_map_merger_role(m, idx, interner, outer_node, body, reg, pn, param)
+  } else { #ok(#none) };
+  match mm {
+    #err(e) -> #err(e),
+    #ok(#some(t)) -> {
+      (is_group, else_nid, get_nid) = t;
+      role: LoopRole = if is_group then #groupMerger(exclusive_init) else #dictMerger(exclusive_init);
+      #ok((role, [get_nid], [else_nid], #none))
+    },
+    #ok(#none) -> match match_vec_merger_role(
+      m,
+      idx,
+      outer_node,
+      body,
+      reg,
+      pn,
+      (param, init, exclusive_init),
+    ) {
+      #err(e) -> #err(e),
+      #ok(#some(vm)) -> {
+        (preserves_unique, special) = vm;
+        #ok((#vecMerger(preserves_unique), special, [], #none))
+      },
+      #ok(#none) -> #ok(merger_role(m, idx, body, accs)),
+    },
+  }
+}

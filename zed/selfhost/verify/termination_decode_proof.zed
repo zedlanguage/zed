@@ -1,0 +1,296 @@
+//! Bounded canonical decoder for [TerminationProofWitness] honoring exact `allow_wrapper` restrictions on
+//! `#recursiveWithLoops`.
+//!
+//! Mirrors `read_proof` in `crates/zed-verify/src/termination_decode.rs` 1-to-1 without recursion
+//! (non-wrapper inner proofs decode through `read_proof_base`).
+//!
+//! Mirrors: crates/zed-verify/src/termination_decode.rs
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{
+  Reader,
+  reader_byte,
+  reader_count_min,
+  reader_int,
+  reader_offset,
+  reader_u32v,
+  reader_uvarint,
+};
+
+import verify.termination.{
+  AffineMeasure,
+  CombinatorSiteWitness,
+  ExplicitMeasureProof,
+  FuelBoundedProof,
+  LexLevelSpec,
+  MeasureCallWitness,
+  NumericDescentProof,
+  RecursiveWithLoopsProof,
+  TerminationProofWitness,
+};
+
+import verify.termination_decode_linear.{read_affine_measure, read_linear_obligation};
+
+import verify.termination_decode_utf8.{read_bool, read_str};
+
+import verify.termination_decode_witness.{read_lex_level, read_loops};
+
+/// Decoded [TerminationProofWitness] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [witness]: decoded termination proof witness.
+/// - [reader]: advanced reader state.
+struct ReadProof { witness: TerminationProofWitness, reader: Reader }
+
+/// Result type for [read_proof].
+type ReadProofRes = #ok(ReadProof) | #err(CertError);
+
+/// Decodes a counted array of [CombinatorSiteWitness] (`count_min(2)`) after tag `3`.
+///
+/// ## Params
+/// - [r]: reader positioned right after proof tag `3`.
+///
+/// ## Returns
+/// `#ok(ReadProof)` or `#err(CertError)`.
+local read_combinator_sites(r: Reader) -> ReadProofRes = match reader_count_min(r, 2) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .sites: [CombinatorSiteWitness] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < cnt.val && match err { #ok -> true, #err(_) -> false };
+      match read_bool(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(fr) -> match read_bool(fr.reader) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(bt) -> {
+            cur' = bt.reader;
+            sites' = sites.push(CombinatorSiteWitness(is_finite_receiver: fr.val, body_is_total: bt.val));
+          },
+        },
+      };
+    };
+    match st.err {
+      #err(e) -> #err(e),
+      #ok -> #ok(ReadProof(witness: #finiteCombinator(st.sites), reader: st.cur)),
+    }
+  },
+};
+
+/// Decodes a counted array of [LexLevelSpec] (`count_min(2)`) after tag `5`.
+///
+/// ## Params
+/// - [r]: reader positioned right after proof tag `5`.
+///
+/// ## Returns
+/// `#ok(ReadProof)` or `#err(CertError)`.
+local read_lex_rank_proof(r: Reader) -> ReadProofRes = match reader_count_min(r, 2) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .lvls: [LexLevelSpec] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < cnt.val && match err { #ok -> true, #err(_) -> false };
+      match read_lex_level(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(lr) -> {
+          cur' = lr.reader;
+          lvls' = lvls.push(lr.level);
+        },
+      };
+    };
+    match st.err {
+      #err(e) -> #err(e),
+      #ok -> #ok(ReadProof(witness: #lexicographicRank(st.lvls), reader: st.cur)),
+    }
+  },
+};
+
+/// Decodes `call_witnesses` (`count_min(4)`) and finishes an `#explicitMeasure` proof.
+///
+/// ## Params
+/// - [r]: reader positioned at the `call_witnesses` count.
+/// - [member_measures]: already decoded member affine measures.
+///
+/// ## Returns
+/// `#ok(ReadProof)` or `#err(CertError)`.
+local read_measure_call_witnesses(
+  r: Reader,
+  member_measures: [AffineMeasure],
+) -> ReadProofRes = match reader_count_min(r, 4) {
+  #err(e) -> #err(e),
+  #ok(ccnt) -> {
+    cst = loop i {
+      initial .cur = ccnt.reader;
+      initial .cws: [MeasureCallWitness] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < ccnt.val && match err { #ok -> true, #err(_) -> false };
+      match reader_u32v(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(ei) -> match read_linear_obligation(ei.reader) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(fl) -> match read_linear_obligation(fl.reader) {
+            #err(e) -> {
+              err' = #err(e);
+            },
+            #ok(dec) -> {
+              cur' = dec.reader;
+              cws' = cws.push(MeasureCallWitness(call_edge_idx: ei.val, floor: fl.ob, decrease: dec.ob));
+            },
+          },
+        },
+      };
+    };
+    match cst.err {
+      #err(e) -> #err(e),
+      #ok -> #ok(
+        ReadProof(
+          witness: #explicitMeasure(ExplicitMeasureProof(member_measures:, call_witnesses: cst.cws)),
+          reader: cst.cur,
+        ),
+      ),
+    }
+  },
+};
+
+/// Decodes an `#explicitMeasure` proof (`member_measures` min 2, `call_witnesses` min 4).
+///
+/// ## Params
+/// - [r]: reader positioned immediately after proof tag `6`.
+///
+/// ## Returns
+/// `#ok(ReadProof)` or `#err(CertError)`.
+local read_explicit_measure_proof(r: Reader) -> ReadProofRes = match reader_count_min(r, 2) {
+  #err(e) -> #err(e),
+  #ok(mcnt) -> {
+    mst = loop i {
+      initial .cur = mcnt.reader;
+      initial .ms: [AffineMeasure] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < mcnt.val && match err { #ok -> true, #err(_) -> false };
+      match read_affine_measure(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(mr) -> {
+          cur' = mr.reader;
+          ms' = ms.push(mr.measure);
+        },
+      };
+    };
+    match mst.err { #err(e) -> #err(e), #ok -> read_measure_call_witnesses(mst.cur, mst.ms) }
+  },
+};
+
+/// Dispatches non-wrapper recursive proof tags (`1`, `2`, `5`, `6`), rejecting all others.
+///
+/// ## Params
+/// - [r]: reader positioned right after the proof tag byte.
+/// - [offset]: offset of the tag byte for `#invalidTag` diagnostics.
+/// - [tag]: decoded tag byte value.
+///
+/// ## Returns
+/// `#ok(ReadProof)` or `#err(CertError)`.
+local read_proof_base_tag(r: Reader, offset: int, tag: int) -> ReadProofRes {
+  if tag == 1 {
+    match reader_u32v(r) {
+      #err(e) -> #err(e),
+      #ok(mp) -> #ok(ReadProof(witness: #structuralDescent(mp.val), reader: mp.reader)),
+    }
+  } else if tag == 2 {
+    match reader_u32v(r) {
+      #err(e) -> #err(e),
+      #ok(mp) -> match reader_int(mp.reader) {
+        #err(e) -> #err(e),
+        #ok(lb) -> #ok(
+          ReadProof(
+            witness: #numericDescent(NumericDescentProof(member_param: mp.val, lower_bound: lb.val)),
+            reader: lb.reader,
+          ),
+        ),
+      },
+    }
+  } else if tag == 5 { read_lex_rank_proof(r) } else if tag == 6 { read_explicit_measure_proof(r) } else {
+    #err(#invalidTag(offset, tag))
+  }
+}
+
+/// Decodes a non-wrapper recursive proof (`allow_wrapper == false` inside `#recursiveWithLoops`).
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok(ReadProof)` or `#err(CertError)`.
+local read_proof_base(r: Reader) -> ReadProofRes {
+  offset = reader_offset(r);
+  match reader_byte(r) { #err(e) -> #err(e), #ok(tb) -> read_proof_base_tag(tb.reader, offset, tb.val) }
+}
+
+/// Decodes a [TerminationProofWitness] from [r], honoring [allow_wrapper] exactly.
+///
+/// Mirrors `crates/zed-verify/src/termination_decode.rs::read_proof`.
+///
+/// ## Params
+/// - [r]: active binary reader.
+/// - [allow_wrapper]: `true` at top level, `false` inside `#recursiveWithLoops.recursion`.
+///
+/// ## Returns
+/// `#ok(ReadProof)` or `#err(CertError)`.
+read_proof(r: Reader, allow_wrapper: bool) -> ReadProofRes {
+  offset = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> if tb.val == 0 && allow_wrapper {
+      #ok(ReadProof(witness: #acyclic, reader: tb.reader))
+    } else if tb.val == 3 && allow_wrapper { read_combinator_sites(tb.reader) } else if tb.val == 4
+      && allow_wrapper {
+      match read_loops(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(lr) -> #ok(ReadProof(witness: #boundedLoop(lr.loops), reader: lr.reader)),
+      }
+    } else if tb.val == 7 && allow_wrapper {
+      match reader_uvarint(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(fl) -> match read_str(fl.reader) {
+          #err(e) -> #err(e),
+          #ok(ea) -> #ok(
+            ReadProof(
+              witness: #fuelBounded(FuelBoundedProof(fuel: fl.val, exhaust_atom: ea.text)),
+              reader: ea.reader,
+            ),
+          ),
+        },
+      }
+    } else if tb.val == 8 && allow_wrapper {
+      // Inner recursion forbids wrappers (`allow_wrapper == false`) to prevent nesting bombs.
+      match read_proof_base(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(rec) -> match read_loops(rec.reader) {
+          #err(e) -> #err(e),
+          #ok(lr) -> #ok(
+            ReadProof(
+              witness: #recursiveWithLoops(
+                RecursiveWithLoopsProof(recursion: rec.witness, embedded_loops: lr.loops),
+              ),
+              reader: lr.reader,
+            ),
+          ),
+        },
+      }
+    } else { read_proof_base_tag(tb.reader, offset, tb.val) },
+  }
+}

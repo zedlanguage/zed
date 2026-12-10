@@ -1,0 +1,120 @@
+//! Remap-hash variant coverage helper split out from `verify.law_replay.r3_cov_inc_tests`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/r3_cov_inc_tests.rs
+
+import hash.digest.{Digest, digest_zero};
+
+import intern.interner.{StringInterner, SymId};
+
+import verify.law_replay.incremental_hash.{hash_node_and_outputs};
+
+import verify.law_replay.index.{replay_index_build};
+
+import verify.law_replay.r3_cov_inc_helpers.{make_id_cert};
+
+import zir.hash.{alpha_hash_cert};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{LineageTransform};
+
+import zir.remap.{
+  NodeRemapInfo,
+  ZirEdgeInvertibility,
+  ZirInjectivityCert,
+  ZirReindexMeta,
+  ZirRemapOp,
+  zir_injectivity_catalog_version,
+};
+
+/// Optional digest type alias for incremental hash tables.
+local type OptDig = #some(Digest) | #none;
+
+/// Builds the certificate variant for remap hash index [i].
+local remap_case_cert(i: int, inv: ZirEdgeInvertibility, interner: StringInterner, sym: SymId) -> #some(
+  ZirInjectivityCert,
+)
+  | #none = if i mod 4 == 0 { #none } else if i mod 4 == 1 { #some(make_id_cert(interner, inv)) } else if i
+  mod 4
+  == 2 {
+  c0 = ZirInjectivityCert(
+    catalog_version: zir_injectivity_catalog_version(),
+    entry: #strictMonotone,
+    invertibility: inv,
+    requires_collision_atom: false,
+    digest: digest_zero(),
+    detail: #monotoneIntAffine(2, 1),
+    sub_witnesses: [],
+  );
+  #some(c0 with { digest = alpha_hash_cert(c0, interner) })
+} else {
+  #some(
+    ZirInjectivityCert(
+      catalog_version: zir_injectivity_catalog_version(),
+      entry: #identity,
+      invertibility: inv,
+      requires_collision_atom: false,
+      digest: digest_zero(),
+      detail: #tagged(sym),
+      sub_witnesses: [],
+    ),
+  )
+};
+
+/// Checks all 11 `ZirRemapOp` variants, lineages, invertibilities, cert details, and sub-witness rejection.
+check_remap_hash_variants(
+  m: ZirModule,
+  n_tg: int,
+  vds: [OptDig],
+  rds: [OptDig],
+  interner: StringInterner,
+  sym: SymId,
+) -> bool {
+  ops: [ZirRemapOp] = [
+    #reindex(ZirReindexMeta(move_kind: #repack, has_val_fn: false)),
+    #reindex(ZirReindexMeta(move_kind: #widen, has_val_fn: true)),
+    #reindex(ZirReindexMeta(move_kind: #truncate(true), has_val_fn: false)),
+    #group,
+    #discard(true),
+    #inverse,
+    #image,
+    #classes(#pairSeq),
+    #classes(#pairSet),
+    #classes(#linkMap),
+    #classes(#adjMap),
+  ];
+  lineages: [LineageTransform] = [#root, #preserve, #widen, #repack([0]), #truncate(1), #genStep];
+  invs: [ZirEdgeInvertibility] = [#bijective, #injective, #finitelyInvertible, #backlinked];
+  loop_ok = loop i {
+    initial .ok = true;
+    while i < ops.len && ok;
+    op = ops[i] else #outOfBounds -> #group;
+    inv = invs[i mod 4] else #outOfBounds -> #bijective;
+    rm = NodeRemapInfo(
+      node: n_tg,
+      op:,
+      cert: remap_case_cert(i, inv, interner, sym),
+      lineage: lineages[i mod 6] else #outOfBounds -> #root,
+      empty_level_policy: if i mod 2 == 0 then #preserveEmpty else #dropExplicit,
+      may_collide: false,
+    );
+    mi = m with { remaps = [rm] };
+    got = hash_node_and_outputs(mi, replay_index_build(mi), n_tg, vds, rds, interner);
+    is_some = match got { #some(_) -> true, #none -> false };
+    if is_some != (i mod 4 != 3) {
+      ok' = false;
+    };
+  }.ok;
+  leaf = make_id_cert(interner, #bijective) with { digest = digest_zero() };
+  sub_cert = leaf with { sub_witnesses = [leaf] };
+  rm_sub = NodeRemapInfo(
+    node: n_tg,
+    op: #group,
+    cert: #some(sub_cert),
+    lineage: #root,
+    empty_level_policy: #preserveEmpty,
+    may_collide: false,
+  );
+  m_sub = m with { remaps = [rm_sub] };
+  loop_ok && hash_node_and_outputs(m_sub, replay_index_build(m_sub), n_tg, vds, rds, interner) is #none
+}

@@ -1,0 +1,124 @@
+//! Termination zir theta comparison. Mirrors `crates/zed-verify/src/termination_zir_theta.rs`. Builds a
+//! symbolic [BoolPred] for comparison `op` (`Eq`/`Ne`/`Lt`/`Le`/`Gt`/`Ge`).
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_theta.rs
+
+import zir.arr.{contains_int};
+
+import zir.ir_ops.{PrimOp};
+
+import verify.termination_zir_ineq.{AffineArena, ValModel, val_models_get, val_models_insert};
+
+import verify.termination_zir_ineq_ext.{build_theta_order_ineqs};
+
+import verify.termination_zir_theta_maps.{monotone_vals_get, slot_origin_get};
+
+import verify.termination_zir_theta_types.{BoolPred, FixStopPair, ThetaFrame, canonical_val, theta_slot_eq};
+
+/// Increments [v] with unsigned 32-bit saturation (`u32::MAX = 4294967295`).
+///
+/// ## Params
+/// - [v]: current variable counter.
+///
+/// ## Returns
+/// `min(v + 1, 4294967295)`.
+sat_inc_u32(v: int) -> int = if v < 4294967295 then v + 1 else 4294967295;
+
+/// Returns the existing [ValModel] of [vid], or allocates a fresh linear variable and registers outer
+/// (non-local) values in `outer_inv_vars`.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta.rs::ensure_var_for_value`.
+///
+/// ## Params
+/// - [frame]: active `Theta` frame.
+/// - [vid]: SSA value id.
+///
+/// ## Returns
+/// Record `{ frame, model }` carrying updated frame and resolved [ValModel].
+local ensure_var_for_value(frame: ThetaFrame, vid: int) {
+  om = val_models_get(frame.models, vid);
+  if om.has {
+    .frame = frame;
+    .model = om.val;
+  } else {
+    var = frame.next_var;
+    next_var = sat_inc_u32(frame.next_var);
+    // Any value defined outside the `Theta` body is invariant across iterations.
+    outer_inv_vars = if !contains_int(frame.local_vals, vid) then frame.outer_inv_vars.push(
+      var,
+    ) else frame.outer_inv_vars;
+    m: ValModel = #vmParam(var);
+    models = val_models_insert(frame.models, vid, m);
+    .frame = ThetaFrame(
+      region: frame.region,
+      guards: frame.guards,
+      fix_stops: frame.fix_stops,
+      models:,
+      slot_origin: frame.slot_origin,
+      slot_var: frame.slot_var,
+      next_var:,
+      arr_writes: frame.arr_writes,
+      arr_base: frame.arr_base,
+      monotone_vals: frame.monotone_vals,
+      bool_preds: frame.bool_preds,
+      val_alias: frame.val_alias,
+      local_vals: frame.local_vals,
+      outer_inv_vars:,
+    );
+    .model = m;
+  }
+}
+
+/// Matches a `(monotone_updated_value, original_slot_value)` pair for fixpoint equality.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta.rs::match_fix_pair`.
+///
+/// ## Params
+/// - [frame]: active `Theta` frame.
+/// - [mono_v]: candidate monotone-join output SSA value id.
+/// - [orig_v]: candidate original-slot SSA value id.
+///
+/// ## Returns
+/// Record `{ has, val }` carrying `(slot, canonical_val(mono_v))` when slots match.
+local match_fix_pair(frame: ThetaFrame, mono_v: int, orig_v: int) {
+  def_fp = FixStopPair(slot: #tsParam(0), new_v: -1);
+  omv = monotone_vals_get(frame.monotone_vals, mono_v);
+  os = slot_origin_get(frame.slot_origin, orig_v);
+  ok = omv.has && os.has && theta_slot_eq(omv.val.slot, os.val);
+  .has = ok;
+  .val = if ok then FixStopPair(slot: omv.val.slot, new_v: canonical_val(frame, mono_v)) else def_fp;
+}
+
+/// Builds a symbolic [BoolPred] for comparison [op] (`Eq`/`Ne`/`Lt`/`Le`/`Gt`/`Ge`).
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta.rs::build_theta_cmp_pred`.
+///
+/// ## Params
+/// - [op]: comparison primitive op.
+/// - [lhs]: left operand SSA value id.
+/// - [rhs]: right operand SSA value id.
+/// - [frame]: active `Theta` frame.
+/// - [arena]: affine expression arena.
+///
+/// ## Returns
+/// Record `{ frame, pred }` carrying updated frame and derived [BoolPred].
+build_theta_cmp_pred(op: PrimOp, lhs: int, rhs: int, frame: ThetaFrame, arena: AffineArena) {
+  is_eq_ne = match op { #eq -> true, #ne -> true, _ -> false };
+  if is_eq_ne {
+    // Equality / disequality: recognize fixpoint stop `new_slot == old_slot`.
+    fp1 = match_fix_pair(frame, lhs, rhs);
+    fp = if fp1.has then fp1 else match_fix_pair(frame, rhs, lhs);
+    .frame = frame;
+    .pred: BoolPred = if fp.has {
+      eq: BoolPred = #bpFixEq(fp.val.slot, fp.val.new_v);
+      match op { #eq -> eq, _ -> #bpNot(eq) }
+    } else { #bpUnknown };
+  } else {
+    // Order comparison: allocate variables for outer values, then build linear pair.
+    r1 = ensure_var_for_value(frame, lhs);
+    r2 = ensure_var_for_value(r1.frame, rhs);
+    ip = build_theta_order_ineqs(op, r1.model, r2.model, arena);
+    .frame = r2.frame;
+    .pred: BoolPred = if ip.has then #bpCmp(ip.val) else #bpUnknown;
+  }
+}

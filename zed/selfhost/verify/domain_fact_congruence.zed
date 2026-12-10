@@ -1,0 +1,199 @@
+//! Congruence-elision (`#congruenceElision`) semantic IR binding verifier backing `verify.domain_fact`.
+//!
+//! Mirrors: crates/zed-verify/src/domain_fact.rs (`verify_congruence` and `sound_congruence`) 1-to-1.
+
+import verify.cert.{DomainFactKind};
+
+import verify.codec_int.{int_div_rem_euclid};
+
+import verify.domain_fact_bounds.{OptLinearProblem, fits_i64, literal_int, producer_of};
+
+import verify.domain_fact_checks.{DfRes, df_mismatch, opt_problem_matches};
+
+import verify.domain_fact_problems.{congruence_mod_problem, congruence_neq_problem};
+
+import verify.linear.{LinearProblem};
+
+import zir.arr.{OptInt, get_int};
+
+import zir.ir.{Node, ZirModule, zir_const_val, zir_edge_fact};
+
+import zir.ir_ids.{ConstId, ValueId};
+
+import zir.ir_ops.{PrimOp, id_span_empty};
+
+/// Congruence witness pair `(rem, modulus)` derived from a sound IR operand.
+///
+/// ## Fields
+/// - [rem]: canonical non-negative remainder (`0 <= rem < modulus`).
+/// - [modulus]: strictly positive modulus.
+local struct SoundCong { rem: int, modulus: int }
+
+/// Optional [SoundCong] derivation result.
+///
+/// ## Variants
+/// - [#none]: operand lacks a sound congruence class.
+/// - [#some(SoundCong)]: verified `(rem, modulus)` pair.
+local type OptSoundCong = #none | #some(SoundCong);
+
+/// Derives a congruence witness directly from a `#constVal` node [cid] under [op] and [rhs].
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [cid]: constant pool index.
+/// - [op]: congruence-eligible primitive operation.
+/// - [rhs]: literal integer right-hand operand.
+///
+/// ## Returns
+/// Derived [OptSoundCong], or `#none` if ineligible.
+local sound_const_congruence(m: ZirModule, cid: ConstId, op: PrimOp, rhs: int) -> OptSoundCong {
+  match zir_const_val(m, cid) {
+    #some(#int(n)) -> {
+      modulus = match op {
+        #div -> if rhs > 0 then rhs else 0,
+        #mod -> if rhs > 0 then rhs else 0,
+        #bitAnd -> if rhs >= 0 then rhs + 1 else 0,
+        _ -> 0,
+      };
+      if modulus <= 0 { #none } else {
+        match int_div_rem_euclid(n, modulus) {
+          #divByZero -> #none,
+          dr -> #some(SoundCong(rem: dr.rem, modulus:)),
+        }
+      }
+    },
+    _ -> #none,
+  }
+}
+
+/// Derives a sound `(rem, modulus)` congruence class for [lhs] under [op] and literal [rhs].
+///
+/// Mirrors `crates/zed-verify/src/domain_fact.rs::sound_congruence`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [lhs]: left-hand SSA value identifier.
+/// - [op]: congruence-eligible primitive operation.
+/// - [rhs]: literal integer right-hand operand.
+///
+/// ## Returns
+/// Derived [OptSoundCong], or `#none` when no sound congruence holds.
+local sound_congruence(m: ZirModule, lhs: ValueId, op: PrimOp, rhs: int) -> OptSoundCong {
+  def_nd = Node(region: 0, kind: #returnNode, inputs: id_span_empty(), outputs: id_span_empty());
+  const_cid: OptInt = match producer_of(m, lhs) {
+    #some(prod) -> if prod >= 0 && prod < m.nodes.len {
+      nd = m.nodes[prod] else #outOfBounds -> def_nd;
+      match nd.kind { #constVal(cid) -> #some(cid), _ -> #none }
+    } else { #none },
+    #none -> #none,
+  };
+  match const_cid {
+    // Decide directly from literal constant without trusting `EdgeFact`.
+    #some(cid) -> sound_const_congruence(m, cid, op, rhs),
+    #none -> match zir_edge_fact(m, lhs) {
+      #none -> #none,
+      #some(fact) -> {
+        is_int = match fact.ty { #int -> true, _ -> false };
+        if !is_int { #none } else {
+          match fact.domain {
+            #none -> #none,
+            dom -> if dom.is_bottom { #none } else {
+              match dom.congruence {
+                #none -> #none,
+                cg -> if cg.modulus <= 0 || cg.rem < 0 || cg.rem >= cg.modulus { #none } else {
+                  #some(SoundCong(rem: cg.rem, modulus: cg.modulus))
+                },
+              }
+            },
+          }
+        }
+      },
+    },
+  }
+}
+
+/// Computes the expected congruence [LinearProblem] for [op], derived [sc], and literal [rhs_int].
+///
+/// ## Params
+/// - [op]: congruence-eligible primitive operation (`#div`, `#mod`, `#bitAnd`, `#eq`, `#ne`).
+/// - [sc]: verified `(rem, modulus)` congruence class on LHS.
+/// - [rhs_int]: literal integer RHS operand.
+///
+/// ## Returns
+/// Expected [OptLinearProblem], or `#none` when divisibility/disequality fails.
+local expected_congruence_problem(op: PrimOp, sc: SoundCong, rhs_int: int) -> OptLinearProblem = match op {
+  #mod -> {
+    divides = if rhs_int > 0 {
+      match int_div_rem_euclid(sc.modulus, rhs_int) { #divByZero -> false, dr -> dr.rem == 0 }
+    } else { false };
+    if divides then #some(congruence_mod_problem(sc.rem, sc.modulus)) else #none
+  },
+  #div -> {
+    divides = if rhs_int > 0 {
+      match int_div_rem_euclid(sc.modulus, rhs_int) { #divByZero -> false, dr -> dr.rem == 0 }
+    } else { false };
+    if divides then #some(congruence_mod_problem(sc.rem, sc.modulus)) else #none
+  },
+  #bitAnd -> {
+    // Require `m = rhs + 1` positive `i64` power of two dividing `modulus`.
+    pow_m = rhs_int + 1;
+    is_pow2 = fits_i64(pow_m) && pow_m > 0 && bitAnd(pow_m, pow_m - 1) == 0;
+    divides = if is_pow2 {
+      match int_div_rem_euclid(sc.modulus, pow_m) { #divByZero -> false, dr -> dr.rem == 0 }
+    } else { false };
+    if divides then #some(congruence_mod_problem(sc.rem, sc.modulus)) else #none
+  },
+  _ -> {
+    // `#eq`/`#ne`: require `rhs mod modulus != rem mod modulus`.
+    rhs_r: OptInt = match int_div_rem_euclid(rhs_int, sc.modulus) {
+      #divByZero -> #none,
+      dr -> #some(dr.rem),
+    };
+    lhs_r: OptInt = match int_div_rem_euclid(sc.rem, sc.modulus) { #divByZero -> #none, dr -> #some(dr.rem) };
+    match rhs_r {
+      #none -> #none,
+      #some(rr) -> match lhs_r {
+        #none -> #none,
+        #some(lr) -> if rr != lr then #some(congruence_neq_problem(sc.rem, sc.modulus, rhs_int)) else #none,
+      },
+    }
+  },
+};
+
+/// Verifies a `#congruenceElision` witness on `#mod`, `#div`, `#bitAnd`, `#eq`, or `#ne`.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact.rs::verify_congruence`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [op]: matched primitive operation (`#div`, `#mod`, `#bitAnd`, `#eq`, `#ne`).
+/// - [inputs]: matched node input `ValueId`s.
+/// - [problem]: witness [LinearProblem].
+/// - [step_idx]: zero-based rewrite step index.
+///
+/// ## Returns
+/// `#ok` or `#err(DfError)`.
+verify_congruence_fact(
+  m: ZirModule,
+  op: PrimOp,
+  inputs: [ValueId],
+  problem: LinearProblem,
+  step_idx: int,
+) -> DfRes {
+  kind: DomainFactKind = #congruenceElision;
+  eligible = match op { #mod -> true, #div -> true, #bitAnd -> true, #eq -> true, #ne -> true, _ -> false };
+  if !eligible {
+    df_mismatch(step_idx, kind, "opcode is not eligible for congruence elision")
+  } else if inputs.len < 2 { df_mismatch(step_idx, kind, "missing congruence operands") } else {
+    lhs = get_int(inputs, 0, -1);
+    match literal_int(m, get_int(inputs, 1, -1)) {
+      #none -> df_mismatch(step_idx, kind, "congruence RHS must be a literal integer"),
+      #some(rhs_int) -> match sound_congruence(m, lhs, op, rhs_int) {
+        #none -> df_mismatch(step_idx, kind, "LHS lacks a sound congruence matching RHS"),
+        #some(sc) -> if opt_problem_matches(expected_congruence_problem(op, sc, rhs_int), problem) {
+          #ok
+        } else { df_mismatch(step_idx, kind, "linear problem does not match derived congruence obligation") },
+      },
+    }
+  }
+}

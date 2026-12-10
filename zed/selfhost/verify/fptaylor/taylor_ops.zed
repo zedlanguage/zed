@@ -1,0 +1,427 @@
+//! Forward exact/perturbed step evaluation and reverse-mode VJP adjoint backpropagation helpers for
+//! `verify.fptaylor.taylor`.
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor/taylor_ops.rs 1-to-1 using strictly linear `RC=1` array updates
+//! and outward-rounded [DyadicInterval] arithmetic.
+
+import verify.fptaylor.dyadic.{
+  dyadic_add_hi,
+  dyadic_div_hi,
+  dyadic_from_rat_hi,
+  dyadic_from_rat_lo,
+  dyadic_mul_hi,
+  dyadic_mul_lo,
+};
+
+import verify.fptaylor.dyadic_base.{
+  Dyadic,
+  dyadic_is_negative,
+  dyadic_is_positive,
+  dyadic_one,
+  dyadic_pow2,
+  dyadic_zero,
+};
+
+import verify.fptaylor.dyadic_iv.{
+  DyadicInterval,
+  DyadicIvRes,
+  dyadic_iv_abs,
+  dyadic_iv_add,
+  dyadic_iv_cos,
+  dyadic_iv_div,
+  dyadic_iv_exp,
+  dyadic_iv_fma,
+  dyadic_iv_from_rat_interval,
+  dyadic_iv_inflate,
+  dyadic_iv_log,
+  dyadic_iv_max_abs,
+  dyadic_iv_mul,
+  dyadic_iv_neg,
+  dyadic_iv_neg_one,
+  dyadic_iv_one,
+  dyadic_iv_recip,
+  dyadic_iv_sin,
+  dyadic_iv_sqrt,
+  dyadic_iv_sub,
+  dyadic_iv_to_rat_interval,
+  dyadic_iv_unit,
+  dyadic_iv_zero,
+};
+
+import verify.fptaylor.model.{DerivSingErr, DomainViolErr, FpOp, FpTaylorError};
+
+/// Forward perturbed step bounds `(delta_g, nl_rem)` for one DAG operation.
+///
+/// ## Fields
+/// - [delta_g]: sound upper bound on $|g(\tilde{x}) - g(x)|$.
+/// - [nl_rem]: sound upper bound on the second-order nonlinear remainder $R_2$.
+struct PertStep { delta_g: Dyadic, nl_rem: Dyadic }
+
+/// Fallible result of [eval_perturbed_step].
+///
+/// ## Variants
+/// - [#ok(PertStep)]: sound perturbation and nonlinear remainder bounds.
+/// - [#err(FpTaylorError)]: singularity, division-by-zero, or domain error.
+type PertStepRes = #ok(PertStep) | #err(FpTaylorError);
+
+/// Fallible result of [backprop_adjoints].
+///
+/// ## Variants
+/// - [#ok([DyadicInterval])]: updated reverse-mode adjoint table.
+/// - [#err(FpTaylorError)]: division-by-zero or overflow during adjoint evaluation.
+type AdjointsRes = #ok([DyadicInterval]) | #err(FpTaylorError);
+
+/// Safely reads `vals[idx]`, returning `dyadic_iv_zero()` if out of bounds.
+///
+/// ## Params
+/// - [vals]: table of evaluated node value intervals.
+/// - [idx]: operand node index.
+///
+/// ## Returns
+/// Value interval at [idx].
+local get_val(vals: [DyadicInterval], idx: int) -> DyadicInterval = vals[idx]
+  else #outOfBounds -> dyadic_iv_zero();
+
+/// Safely reads `errs[idx]`, returning `dyadic_zero()` if out of bounds.
+///
+/// ## Params
+/// - [errs]: table of evaluated node error radii.
+/// - [idx]: operand node index.
+///
+/// ## Returns
+/// Error radius at [idx].
+local get_err(errs: [Dyadic], idx: int) -> Dyadic = errs[idx] else #outOfBounds -> dyadic_zero();
+
+/// Accumulates `adj * factor` into `adjoints[idx]` via a linear `RC=1` in-place `.set`.
+///
+/// ## Params
+/// - [adjoints]: adjoint array (consumed linearly).
+/// - [idx]: target operand index.
+/// - [adj]: incoming node adjoint interval.
+/// - [factor]: local partial derivative interval $\partial g / \partial u_{\text{idx}}$.
+///
+/// ## Returns
+/// Updated adjoint array.
+local add_adj(
+  adjoints: [DyadicInterval],
+  idx: int,
+  adj: DyadicInterval,
+  factor: DyadicInterval,
+) -> [DyadicInterval] {
+  if idx >= 0 && idx < adjoints.len {
+    cur = adjoints[idx] else #outOfBounds -> dyadic_iv_zero();
+    updated = dyadic_iv_add(cur, dyadic_iv_mul(adj, factor));
+    adjoints.set(idx, updated) else #outOfBounds -> []
+  } else { adjoints }
+}
+
+/// Evaluates the exact real interval enclosure $g(V_{\text{args}})$ for node [id].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/taylor_ops.rs::eval_exact_node` 1-to-1.
+///
+/// ## Params
+/// - [id]: current node index.
+/// - [op]: node operation.
+/// - [vals]: previously computed exact value intervals (`0..id`).
+///
+/// ## Returns
+/// `#ok(DyadicInterval)` or `#err(FpTaylorError)`.
+eval_exact_node(id: int, op: FpOp, vals: [DyadicInterval]) -> DyadicIvRes = match op {
+  #opInput(inp) -> #ok(dyadic_iv_from_rat_interval(inp.domain)),
+  #opConst(c) -> #ok(DyadicInterval(lo: dyadic_from_rat_lo(c), hi: dyadic_from_rat_hi(c))),
+  #opNeg(a) -> #ok(dyadic_iv_neg(get_val(vals, a))),
+  #opAbs(a) -> #ok(dyadic_iv_abs(get_val(vals, a))),
+  #opAdd(b) -> #ok(dyadic_iv_add(get_val(vals, b.a), get_val(vals, b.b))),
+  #opSub(b) -> #ok(dyadic_iv_sub(get_val(vals, b.a), get_val(vals, b.b))),
+  #opMul(b) -> #ok(dyadic_iv_mul(get_val(vals, b.a), get_val(vals, b.b))),
+  #opDiv(b) -> dyadic_iv_div(get_val(vals, b.a), get_val(vals, b.b), id),
+  #opFma(f) -> #ok(dyadic_iv_fma(get_val(vals, f.a), get_val(vals, f.b), get_val(vals, f.c))),
+  #opSqrt(a) -> dyadic_iv_sqrt(get_val(vals, a), id),
+  #opExp(a) -> dyadic_iv_exp(get_val(vals, a), id),
+  #opLog(a) -> dyadic_iv_log(get_val(vals, a), id),
+  #opSin(a) -> #ok(dyadic_iv_sin(get_val(vals, a))),
+  #opCos(a) -> #ok(dyadic_iv_cos(get_val(vals, a))),
+};
+
+/// Computes perturbed step bounds `(delta_g, nl_rem)` for division `a / b` over `pert_a`/`pert_b`.
+///
+/// Uses the exact 2D Lagrange remainder $|R_2| \le |b|^{-2} e_a e_b + |a| |b|^{-3} e_b^2$ evaluated over
+/// inflated perturbed intervals `pert_a` and `pert_b`.
+///
+/// ## Params
+/// - [id]: division node index.
+/// - [a]: numerator node index.
+/// - [b]: denominator node index.
+/// - [vals]: exact node value intervals.
+/// - [errs]: worst-case node error radii.
+///
+/// ## Returns
+/// `#ok(PertStep)` or `#err(FpTaylorError)`.
+local eval_pert_div(id: int, a: int, b: int, vals: [DyadicInterval], errs: [Dyadic]) -> PertStepRes {
+  ea = get_err(errs, a);
+  eb = get_err(errs, b);
+  pert_a = dyadic_iv_inflate(get_val(vals, a), ea);
+  pert_b = dyadic_iv_inflate(get_val(vals, b), eb);
+  match dyadic_iv_recip(pert_b, id) {
+    #err(e) -> #err(e),
+    #ok(inv_b) -> {
+      inv_b2 = dyadic_iv_mul(inv_b, inv_b);
+      inv_b3 = dyadic_iv_mul(inv_b2, inv_b);
+      pa_max = dyadic_iv_max_abs(pert_a);
+      t1 = dyadic_mul_hi(dyadic_mul_hi(dyadic_iv_max_abs(inv_b2), ea), eb);
+      t2 = dyadic_mul_hi(dyadic_mul_hi(dyadic_mul_hi(pa_max, dyadic_iv_max_abs(inv_b3)), eb), eb);
+      nl = dyadic_add_hi(t1, t2);
+      l1 = dyadic_mul_hi(dyadic_iv_max_abs(inv_b), ea);
+      l2 = dyadic_mul_hi(dyadic_mul_hi(pa_max, dyadic_iv_max_abs(inv_b2)), eb);
+      lin = dyadic_add_hi(l1, l2);
+      #ok(PertStep(delta_g: dyadic_add_hi(lin, nl), nl_rem: nl))
+    },
+  }
+}
+
+/// Computes perturbed step bounds for $\sqrt{a}$, failing closed on derivative singularity at `0`.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/taylor_ops.rs::eval_pert_sqrt` 1-to-1.
+///
+/// ## Params
+/// - [id]: `sqrt` node index.
+/// - [a]: operand node index.
+/// - [vals]: exact node value intervals.
+/// - [errs]: worst-case node error radii.
+///
+/// ## Returns
+/// `#ok(PertStep)` or `#err(#derivativeSingularity)` / `#err(#domainViolation)`.
+eval_pert_sqrt(id: int, a: int, vals: [DyadicInterval], errs: [Dyadic]) -> PertStepRes {
+  ea = get_err(errs, a);
+  pert_a = dyadic_iv_inflate(get_val(vals, a), ea);
+  if !dyadic_is_positive(pert_a.lo) {
+    #err(
+      #derivativeSingularity(DerivSingErr(op: "sqrt", node: id, interval: dyadic_iv_to_rat_interval(pert_a))),
+    )
+  } else {
+    match dyadic_iv_sqrt(pert_a, id) {
+      #err(e) -> #err(e),
+      #ok(sq_iv) -> {
+        sq_lo = sq_iv.lo;
+        // Lower-bound `2 * sqrt(pert_a.lo)` and `8 * pert_a.lo * sqrt(pert_a.lo)`.
+        two_sq = dyadic_mul_lo(sq_lo, dyadic_pow2(1));
+        denom = dyadic_mul_lo(dyadic_mul_lo(pert_a.lo, sq_lo), dyadic_pow2(3));
+        if !dyadic_is_positive(two_sq) || !dyadic_is_positive(denom) {
+          #err(
+            #derivativeSingularity(
+              DerivSingErr(op: "sqrt", node: id, interval: dyadic_iv_to_rat_interval(pert_a)),
+            ),
+          )
+        } else {
+          lin = dyadic_div_hi(ea, two_sq);
+          nl = dyadic_div_hi(dyadic_mul_hi(ea, ea), denom);
+          #ok(PertStep(delta_g: dyadic_add_hi(lin, nl), nl_rem: nl))
+        }
+      },
+    }
+  }
+}
+
+/// Computes perturbed step bounds for $\exp(a)$ using Lagrange remainder $\frac{1}{2} e^{hi} e_a^2$.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/taylor_ops.rs::eval_pert_exp` 1-to-1.
+///
+/// ## Params
+/// - [id]: `exp` node index.
+/// - [a]: operand node index.
+/// - [vals]: exact node value intervals.
+/// - [errs]: worst-case node error radii.
+/// - [exact_iv]: exact value enclosure $\exp(V_a)$.
+///
+/// ## Returns
+/// `#ok(PertStep)` or `#err(FpTaylorError)`.
+eval_pert_exp(
+  id: int,
+  a: int,
+  vals: [DyadicInterval],
+  errs: [Dyadic],
+  exact_iv: DyadicInterval,
+) -> PertStepRes {
+  ea = get_err(errs, a);
+  pert_a = dyadic_iv_inflate(get_val(vals, a), ea);
+  match dyadic_iv_exp(pert_a, id) {
+    #err(e) -> #err(e),
+    #ok(exp_iv) -> {
+      exp_hi = exp_iv.hi;
+      nl = dyadic_mul_hi(dyadic_mul_hi(dyadic_mul_hi(dyadic_pow2(-1), exp_hi), ea), ea);
+      lin = dyadic_mul_hi(exact_iv.hi, ea);
+      #ok(PertStep(delta_g: dyadic_add_hi(lin, nl), nl_rem: nl))
+    },
+  }
+}
+
+/// Computes perturbed step bounds for $\ln(a)$, failing closed when `pert_a.lo <= 0`.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/taylor_ops.rs::eval_pert_log` 1-to-1.
+///
+/// ## Params
+/// - [id]: `log` node index.
+/// - [a]: operand node index.
+/// - [vals]: exact node value intervals.
+/// - [errs]: worst-case node error radii.
+///
+/// ## Returns
+/// `#ok(PertStep)` or `#err(#domainViolation)`.
+eval_pert_log(id: int, a: int, vals: [DyadicInterval], errs: [Dyadic]) -> PertStepRes {
+  ea = get_err(errs, a);
+  pert_a = dyadic_iv_inflate(get_val(vals, a), ea);
+  if !dyadic_is_positive(pert_a.lo) {
+    #err(#domainViolation(DomainViolErr(op: "log", node: id, interval: dyadic_iv_to_rat_interval(pert_a))))
+  } else {
+    inv_lo = dyadic_div_hi(dyadic_one(), pert_a.lo);
+    nl_a = dyadic_mul_hi(dyadic_mul_hi(dyadic_pow2(-1), inv_lo), inv_lo);
+    nl = dyadic_mul_hi(dyadic_mul_hi(nl_a, ea), ea);
+    lin = dyadic_mul_hi(inv_lo, ea);
+    #ok(PertStep(delta_g: dyadic_add_hi(lin, nl), nl_rem: nl))
+  }
+}
+
+/// Evaluates perturbed step bounds `(delta_g, nl_rem)` bounding $|g(\tilde{x}) - g(x)|$ and its second-order
+/// nonlinear remainder at node [id].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/taylor_ops.rs::eval_perturbed_step` 1-to-1.
+///
+/// ## Params
+/// - [id]: current node index.
+/// - [op]: node operation.
+/// - [vals]: exact node value intervals (`0..id`).
+/// - [errs]: worst-case node error radii (`0..id`).
+/// - [exact_iv]: exact value interval of node [id].
+///
+/// ## Returns
+/// `#ok(PertStep)` or `#err(FpTaylorError)`.
+eval_perturbed_step(
+  id: int,
+  op: FpOp,
+  vals: [DyadicInterval],
+  errs: [Dyadic],
+  exact_iv: DyadicInterval,
+) -> PertStepRes = match op {
+  #opInput(_) -> #ok(PertStep(delta_g: dyadic_zero(), nl_rem: dyadic_zero())),
+  #opConst(_) -> #ok(PertStep(delta_g: dyadic_zero(), nl_rem: dyadic_zero())),
+  #opNeg(a) -> #ok(PertStep(delta_g: get_err(errs, a), nl_rem: dyadic_zero())),
+  #opAbs(a) -> #ok(PertStep(delta_g: get_err(errs, a), nl_rem: dyadic_zero())),
+  #opAdd(b) -> #ok(
+    PertStep(delta_g: dyadic_add_hi(get_err(errs, b.a), get_err(errs, b.b)), nl_rem: dyadic_zero()),
+  ),
+  #opSub(b) -> #ok(
+    PertStep(delta_g: dyadic_add_hi(get_err(errs, b.a), get_err(errs, b.b)), nl_rem: dyadic_zero()),
+  ),
+  #opMul(b) -> {
+    ea = get_err(errs, b.a);
+    eb = get_err(errs, b.b);
+    nl = dyadic_mul_hi(ea, eb);
+    lin = dyadic_add_hi(
+      dyadic_mul_hi(dyadic_iv_max_abs(get_val(vals, b.b)), ea),
+      dyadic_mul_hi(dyadic_iv_max_abs(get_val(vals, b.a)), eb),
+    );
+    #ok(PertStep(delta_g: dyadic_add_hi(lin, nl), nl_rem: nl))
+  },
+  #opFma(f) -> {
+    ea = get_err(errs, f.a);
+    eb = get_err(errs, f.b);
+    ec = get_err(errs, f.c);
+    nl = dyadic_mul_hi(ea, eb);
+    lin_ab = dyadic_add_hi(
+      dyadic_mul_hi(dyadic_iv_max_abs(get_val(vals, f.b)), ea),
+      dyadic_mul_hi(dyadic_iv_max_abs(get_val(vals, f.a)), eb),
+    );
+    lin = dyadic_add_hi(lin_ab, ec);
+    #ok(PertStep(delta_g: dyadic_add_hi(lin, nl), nl_rem: nl))
+  },
+  #opDiv(b) -> eval_pert_div(id, b.a, b.b, vals, errs),
+  #opSqrt(a) -> eval_pert_sqrt(id, a, vals, errs),
+  #opExp(a) -> eval_pert_exp(id, a, vals, errs, exact_iv),
+  #opLog(a) -> eval_pert_log(id, a, vals, errs),
+  #opSin(a) -> {
+    ea = get_err(errs, a);
+    nl = dyadic_mul_hi(dyadic_mul_hi(dyadic_pow2(-1), ea), ea);
+    #ok(PertStep(delta_g: dyadic_add_hi(ea, nl), nl_rem: nl))
+  },
+  #opCos(a) -> {
+    ea = get_err(errs, a);
+    nl = dyadic_mul_hi(dyadic_mul_hi(dyadic_pow2(-1), ea), ea);
+    #ok(PertStep(delta_g: dyadic_add_hi(ea, nl), nl_rem: nl))
+  },
+};
+
+/// Backpropagates reverse-mode VJP adjoint [adj] from node [id] into its operand slots.
+///
+/// For `#opAbs(a)`, evaluates the Clarke subdifferential over the perturbed interval
+/// `vals[a].inflate(errs[a])` so sign crossings always widen the derivative to `[-1, 1]`. Mirrors
+/// `crates/zed-verify/src/fptaylor/taylor_ops.rs::backprop_adjoints` 1-to-1.
+///
+/// ## Params
+/// - [id]: current node index.
+/// - [op]: node operation.
+/// - [vals]: exact node value intervals (`0..n`).
+/// - [errs]: worst-case node error radii (`0..n`).
+/// - [adj]: accumulated adjoint interval $A_{\text{id}} = \partial f / \partial u_{\text{id}}$.
+/// - [adjoints]: adjoint array updated linearly.
+///
+/// ## Returns
+/// `#ok(adjoints)` or `#err(FpTaylorError)`.
+backprop_adjoints(
+  id: int,
+  op: FpOp,
+  vals: [DyadicInterval],
+  errs: [Dyadic],
+  adj: DyadicInterval,
+  adjoints: [DyadicInterval],
+) -> AdjointsRes = match op {
+  #opInput(_) -> #ok(adjoints),
+  #opConst(_) -> #ok(adjoints),
+  #opNeg(a) -> #ok(add_adj(adjoints, a, adj, dyadic_iv_neg_one())),
+  #opAbs(a) -> {
+    // Use perturbed enclosure `vals[a] +/- errs[a]` so sign-crossing abs stays sound.
+    pa = dyadic_iv_inflate(get_val(vals, a), get_err(errs, a));
+    deriv = if !dyadic_is_negative(pa.lo) { dyadic_iv_one() } else if !dyadic_is_positive(pa.hi) {
+      dyadic_iv_neg_one()
+    } else { dyadic_iv_unit() };
+    #ok(add_adj(adjoints, a, adj, deriv))
+  },
+  #opAdd(b) -> {
+    a1 = add_adj(adjoints, b.a, adj, dyadic_iv_one());
+    #ok(add_adj(a1, b.b, adj, dyadic_iv_one()))
+  },
+  #opSub(b) -> {
+    a1 = add_adj(adjoints, b.a, adj, dyadic_iv_one());
+    #ok(add_adj(a1, b.b, adj, dyadic_iv_neg_one()))
+  },
+  #opMul(b) -> {
+    a1 = add_adj(adjoints, b.a, adj, get_val(vals, b.b));
+    #ok(add_adj(a1, b.b, adj, get_val(vals, b.a)))
+  },
+  #opFma(f) -> {
+    a1 = add_adj(adjoints, f.a, adj, get_val(vals, f.b));
+    a2 = add_adj(a1, f.b, adj, get_val(vals, f.a));
+    #ok(add_adj(a2, f.c, adj, dyadic_iv_one()))
+  },
+  #opDiv(b) -> match dyadic_iv_recip(get_val(vals, b.b), id) {
+    #err(e) -> #err(e),
+    #ok(inv_b) -> {
+      a1 = add_adj(adjoints, b.a, adj, inv_b);
+      db_factor = dyadic_iv_neg(dyadic_iv_mul(dyadic_iv_mul(get_val(vals, b.a), inv_b), inv_b));
+      #ok(add_adj(a1, b.b, adj, db_factor))
+    },
+  },
+  #opSqrt(a) -> {
+    two = DyadicInterval(lo: dyadic_pow2(1), hi: dyadic_pow2(1));
+    match dyadic_iv_recip(dyadic_iv_mul(get_val(vals, id), two), id) {
+      #err(e) -> #err(e),
+      #ok(factor) -> #ok(add_adj(adjoints, a, adj, factor)),
+    }
+  },
+  #opExp(a) -> #ok(add_adj(adjoints, a, adj, get_val(vals, id))),
+  #opLog(a) -> match dyadic_iv_recip(get_val(vals, a), id) {
+    #err(e) -> #err(e),
+    #ok(factor) -> #ok(add_adj(adjoints, a, adj, factor)),
+  },
+  #opSin(a) -> #ok(add_adj(adjoints, a, adj, dyadic_iv_cos(get_val(vals, a)))),
+  #opCos(a) -> #ok(add_adj(adjoints, a, adj, dyadic_iv_neg(dyadic_iv_sin(get_val(vals, a))))),
+};

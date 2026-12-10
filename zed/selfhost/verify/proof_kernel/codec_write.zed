@@ -1,0 +1,387 @@
+//! Strictly iterative canonical binary writers for expressions, values, and linear witnesses.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/codec.rs (leaf writers) bit-for-bit using explicit stacks with
+//! zero native recursion on AST depth.
+
+import verify.proof_kernel.expr.{ProofExpr, ProofVal, expr_bool};
+
+import verify.proof_kernel.hash.{binop_tag, unop_tag};
+
+import verify.proof_kernel.term.{
+  CaseDomain,
+  EvalBinding,
+  EvalDomain,
+  LawId,
+  ProofPath,
+  ProofTerm,
+  RewriteDir,
+  SymExprBind,
+};
+
+import intern.interner.{SymId};
+
+import verify.codec.{Writer, writer_count, writer_int, writer_tag, writer_u32v};
+
+import verify.linear.{FarkasCert, LinearIneq, LinearProblem, LinearTerm, domain_tag, ineq_const};
+
+/// Worklist item for strictly iterative binary serialization mirroring `EncodeItem`.
+///
+/// ## Variants
+/// - [#term]: Encode a [ProofTerm] node.
+/// - [#expr]: Encode a [ProofExpr] node.
+/// - [#val]: Encode a [ProofVal] node.
+type EncodeItem = #term(ProofTerm) | #expr(ProofExpr) | #val(ProofVal);
+
+/// Pair threading the active [Writer] and remaining [EncodeItem] stack.
+///
+/// ## Fields
+/// - [writer]: Updated [Writer].
+/// - [stack]: Updated worklist stack.
+struct WriteStep { writer: Writer, stack: [EncodeItem] }
+
+/// Pushes [ProofVal] elements onto [stack] in reverse order so LIFO emits left-to-right.
+///
+/// ## Params
+/// - [xs]: Tuple values.
+/// - [stack]: Active encoder stack.
+///
+/// ## Returns
+/// Extended encoder stack.
+local push_rev_val_enc(xs: [ProofVal], stack: [EncodeItem]) -> [EncodeItem] = loop i {
+  initial acc = stack;
+  while i < xs.len;
+  rev = xs.len - 1 - i;
+  v = xs[rev] else #outOfBounds -> #bool(false);
+  acc' = acc.push(#val(v));
+  acc
+};
+
+/// Pushes [ProofExpr] elements onto [stack] in reverse order so LIFO emits left-to-right.
+///
+/// ## Params
+/// - [xs]: Child expressions.
+/// - [stack]: Active encoder stack.
+///
+/// ## Returns
+/// Extended encoder stack.
+local push_rev_expr_enc(xs: [ProofExpr], stack: [EncodeItem]) -> [EncodeItem] = loop i {
+  initial acc = stack;
+  while i < xs.len;
+  rev = xs.len - 1 - i;
+  e = xs[rev] else #outOfBounds -> expr_bool(false);
+  acc' = acc.push(#expr(e));
+  acc
+};
+
+/// Encodes one [ProofVal] node into [w] and pushes any tuple children onto [stack].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [val]: Value node to encode.
+/// - [stack]: Active encoder stack.
+///
+/// ## Returns
+/// Updated [WriteStep].
+write_val_node(w: Writer, val: ProofVal, stack: [EncodeItem]) -> WriteStep = match val {
+  #bool(b) -> WriteStep(writer: writer_tag(writer_tag(w, 0), if b then 1 else 0), stack:),
+  #int(n) -> WriteStep(writer: writer_int(writer_tag(w, 1), n), stack:),
+  #atom(a) -> WriteStep(writer: writer_u32v(writer_tag(w, 2), a.raw), stack:),
+  #tuple(xs) -> WriteStep(writer: writer_count(writer_tag(w, 3), xs.len), stack: push_rev_val_enc(xs, stack)),
+};
+
+/// Encodes one [ProofExpr] node into [w] and pushes child expressions/values onto [stack].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [expr]: Expression node to encode.
+/// - [stack]: Active encoder stack.
+///
+/// ## Returns
+/// Updated [WriteStep].
+write_expr_node(w: Writer, expr: ProofExpr, stack: [EncodeItem]) -> WriteStep = match expr {
+  #val(v) -> WriteStep(writer: writer_tag(w, 0), stack: stack.push(#val(v))),
+  #var(sym) -> WriteStep(writer: writer_u32v(writer_tag(w, 1), sym.raw), stack:),
+  #unary(u) -> WriteStep(
+    writer: writer_tag(writer_tag(w, 2), unop_tag(u.op)),
+    stack: stack.push(#expr(u.arg)),
+  ),
+  #binary(b) -> WriteStep(
+    writer: writer_tag(writer_tag(w, 3), binop_tag(b.op)),
+    stack: stack.push(#expr(b.rhs)).push(#expr(b.lhs)),
+  ),
+  #ifExpr(i) -> WriteStep(
+    writer: writer_tag(w, 4),
+    stack: stack.push(#expr(i.else_branch)).push(#expr(i.then_branch)).push(#expr(i.cond)),
+  ),
+  #tuple(elems) -> WriteStep(
+    writer: writer_count(writer_tag(w, 5), elems.len),
+    stack: push_rev_expr_enc(elems, stack),
+  ),
+  #call(c) -> WriteStep(
+    writer: writer_count(writer_u32v(writer_tag(w, 6), c.func.raw), c.args.len),
+    stack: push_rev_expr_enc(c.args, stack),
+  ),
+  #letExpr(l) -> WriteStep(
+    writer: writer_u32v(writer_tag(w, 7), l.name.raw),
+    stack: stack.push(#expr(l.body)).push(#expr(l.value)),
+  ),
+};
+
+/// Encodes an entire [ProofVal] tree strictly iteratively into [w].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [root]: Root value tree.
+///
+/// ## Returns
+/// Updated [Writer].
+write_val_iter(w: Writer, root: ProofVal) -> Writer = loop {
+  initial cur = w;
+  initial stack: [EncodeItem] = [#val(root)];
+  while stack.len > 0;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, item) -> match item {
+      #val(v) -> {
+        step = write_val_node(cur, v, rest);
+        cur' = step.writer;
+        stack' = step.stack;
+      },
+      _ -> {
+        stack' = rest;
+      },
+    },
+  };
+  cur
+};
+
+/// Encodes an entire [ProofExpr] tree strictly iteratively into [w].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [root]: Root expression tree.
+///
+/// ## Returns
+/// Updated [Writer].
+write_expr_iter(w: Writer, root: ProofExpr) -> Writer = loop {
+  initial cur = w;
+  initial stack: [EncodeItem] = [#expr(root)];
+  while stack.len > 0;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, item) -> match item {
+      #expr(e) -> {
+        step = write_expr_node(cur, e, rest);
+        cur' = step.writer;
+        stack' = step.stack;
+      },
+      #val(v) -> {
+        step = write_val_node(cur, v, rest);
+        cur' = step.writer;
+        stack' = step.stack;
+      },
+      #term(_) -> {
+        stack' = rest;
+      },
+    },
+  };
+  cur
+};
+
+/// Encodes a length-prefixed [SymId] slice into [w].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [syms]: Symbol slice.
+///
+/// ## Returns
+/// Updated [Writer].
+write_syms(w: Writer, syms: [SymId]) -> Writer = loop i {
+  initial cur = writer_count(w, syms.len);
+  while i < syms.len;
+  s = syms[i] else #outOfBounds -> SymId(raw: 0);
+  cur' = writer_u32v(cur, s.raw);
+  cur
+};
+
+/// Encodes an [EvalDomain] into [w].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [dom]: Evaluation domain.
+///
+/// ## Returns
+/// Updated [Writer].
+write_eval_domain(w: Writer, dom: EvalDomain) -> Writer = match dom {
+  #bool -> writer_tag(w, 0),
+  #intRange(lo, hi) -> writer_int(writer_int(writer_tag(w, 1), lo), hi),
+  #finiteVals(vals) -> loop i {
+    initial cur = writer_count(writer_tag(w, 2), vals.len);
+    while i < vals.len;
+    v = vals[i] else #outOfBounds -> #bool(false);
+    cur' = write_val_iter(cur, v);
+    cur
+  },
+};
+
+/// Encodes a [CaseDomain] into [w].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [dom]: Case-split domain.
+///
+/// ## Returns
+/// Updated [Writer].
+write_case_domain(w: Writer, dom: CaseDomain) -> Writer = match dom {
+  #bool -> writer_tag(w, 0),
+  #finiteAtoms(atoms) -> write_syms(writer_tag(w, 1), atoms),
+  #intRange(lo, hi) -> writer_int(writer_int(writer_tag(w, 2), lo), hi),
+};
+
+/// Encodes a [ProofPath] into [w].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [path]: Structural rewrite path.
+///
+/// ## Returns
+/// Updated [Writer].
+write_path(w: Writer, path: ProofPath) -> Writer = loop i {
+  initial cur = writer_count(w, path.steps.len);
+  while i < path.steps.len;
+  step = path.steps[i] else #outOfBounds -> #unaryArg;
+  cur' = match step {
+    #unaryArg -> writer_tag(cur, 0),
+    #binaryLhs -> writer_tag(cur, 1),
+    #binaryRhs -> writer_tag(cur, 2),
+    #ifCond -> writer_tag(cur, 3),
+    #ifThen -> writer_tag(cur, 4),
+    #ifElse -> writer_tag(cur, 5),
+    #tupleElem(idx) -> writer_u32v(writer_tag(cur, 6), idx),
+    #callArg(idx) -> writer_u32v(writer_tag(cur, 7), idx),
+    #letValue -> writer_tag(cur, 8),
+    #letBody -> writer_tag(cur, 9),
+  };
+  cur
+};
+
+/// Encodes a [LinearIneq] into [w].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [row]: Canonical sparse inequality row.
+///
+/// ## Returns
+/// Updated [Writer].
+write_linear_ineq(w: Writer, row: LinearIneq) -> Writer {
+  w_terms = loop i {
+    initial cur = writer_count(w, row.terms.len);
+    while i < row.terms.len;
+    t = row.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+    cur' = writer_int(writer_u32v(cur, t.var), t.coeff);
+    cur
+  };
+  writer_int(w_terms, row.bound)
+}
+
+/// Encodes a [LinearProblem] into [w].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [problem]: Linear constraint store.
+///
+/// ## Returns
+/// Updated [Writer].
+write_linear_problem(w: Writer, problem: LinearProblem) -> Writer {
+  w1 = loop i {
+    initial cur = writer_count(w, problem.domains.len);
+    while i < problem.domains.len;
+    d = problem.domains[i] else #outOfBounds -> #intDom;
+    cur' = writer_tag(cur, domain_tag(d));
+    cur
+  };
+  w2 = loop i {
+    initial cur = writer_count(w1, problem.premises.len);
+    while i < problem.premises.len;
+    p = problem.premises[i] else #outOfBounds -> ineq_const(0);
+    cur' = write_linear_ineq(cur, p);
+    cur
+  };
+  match problem.goal { #some(g) -> write_linear_ineq(writer_tag(w2, 1), g), #none -> writer_tag(w2, 0) }
+}
+
+/// Encodes a [FarkasCert] into [w].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [cert]: 3-opcode Farkas certificate.
+///
+/// ## Returns
+/// Updated [Writer].
+write_farkas_cert(w: Writer, cert: FarkasCert) -> Writer = loop i {
+  initial cur = writer_count(w, cert.steps.len);
+  while i < cert.steps.len;
+  step = cert.steps[i] else #outOfBounds -> #negatedGoal;
+  cur' = match step {
+    #premise(id) -> writer_u32v(writer_tag(cur, 0), id),
+    #negatedGoal -> writer_tag(cur, 1),
+    #combine(c) -> {
+      w1 = writer_u32v(writer_int(writer_u32v(writer_int(writer_tag(cur, 2), c.w1), c.r1), c.w2), c.r2);
+      match c.divisor { #some(d) -> writer_int(writer_tag(w1, 1), d), #none -> writer_tag(w1, 0) }
+    },
+  };
+  cur
+};
+
+/// Encodes an `#eval` term node (tag `0`) into [w].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [domains]: Enumerated variable bindings.
+/// - [max_points]: Caller-specified point ceiling.
+///
+/// ## Returns
+/// Updated [Writer].
+write_eval_node(w: Writer, domains: [EvalBinding], max_points: int) -> Writer = loop i {
+  initial cur = writer_count(writer_u32v(writer_tag(w, 0), max_points), domains.len);
+  while i < domains.len;
+  b = domains[i] else #outOfBounds -> EvalBinding(var: SymId(raw: 0), domain: #bool);
+  cur' = write_eval_domain(writer_u32v(cur, b.var.raw), b.domain);
+  cur
+};
+
+/// Encodes a `#rewrite` term node (tag `2`) into [w].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [rule]: Cited equality law identifier.
+/// - [direction]: Rewrite orientation.
+/// - [at]: Target structural path.
+/// - [bindings]: Binder instantiation list.
+///
+/// ## Returns
+/// Updated [Writer].
+write_rewrite_node(
+  w: Writer,
+  rule: LawId,
+  direction: RewriteDir,
+  at: ProofPath,
+  bindings: [SymExprBind],
+) -> Writer {
+  dir_tag = match direction { #leftToRight -> 0, #rightToLeft -> 1 };
+  w0 = writer_count(
+    write_path(writer_tag(writer_u32v(writer_tag(w, 2), rule.raw), dir_tag), at),
+    bindings.len,
+  );
+  loop i {
+    initial cur = w0;
+    while i < bindings.len;
+    b = bindings[i] else #outOfBounds -> SymExprBind(var: SymId(raw: 0), expr: expr_bool(false));
+    cur' = write_expr_iter(writer_u32v(cur, b.var.raw), b.expr);
+    cur
+  }
+}

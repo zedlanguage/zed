@@ -1,0 +1,243 @@
+//! Canonical [LinearProblem] obligation builders backing `verify.domain_fact`.
+//!
+//! Mirrors: crates/zed-verify/src/domain_fact_problems.rs (`bounds_check_problem`, `slice_bounds_problem`,
+//! `overflow_check_problem`, `congruence_mod_problem`, `congruence_neq_problem`), re-exports
+//! `sound_int_bounds`, `proved_nonzero_int_value`, and `proved_positive_int_value` from
+//! `verify.domain_fact_bounds`, and provides bit-exact mirrors of
+//! `law_replay/monoid.rs::{nonzero_int_problem, in_half_open_range_problem}`.
+
+import verify.domain_fact_bounds.{
+  OptIntBounds,
+  OptLinearProblem,
+  dfp_proved_nonzero_int_value,
+  dfp_proved_positive_int_value,
+  dfp_sound_int_bounds,
+  i64_max,
+  i64_min,
+};
+
+import verify.linear.{IntVarPair, LinearIneq, LinearProblem, LinearTerm, linear_ineq_from_pairs};
+
+import zir.arr.{OptInt};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{ValueId};
+
+/// Builds a single-variable inequality `coeff * x[var] <= bound`.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::single_var_ineq`.
+///
+/// ## Params
+/// - [var]: zero-based variable index.
+/// - [coeff]: integer variable coefficient.
+/// - [bound]: exact integer right-hand side.
+///
+/// ## Returns
+/// Single-term [LinearIneq].
+local single_var_ineq(var: int, coeff: int, bound: int) -> LinearIneq = linear_ineq_from_pairs(
+  [IntVarPair(var:, coeff:)],
+  bound,
+);
+
+/// Returns the sparse term lists for `x - modulus * k` and `-x + modulus * k`.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::cong_terms`.
+///
+/// ## Params
+/// - [modulus]: positive congruence modulus.
+///
+/// ## Returns
+/// Dot-exposed `.pos` (`x - m*k`) and `.neg` (`-x + m*k`) term arrays.
+local cong_terms(modulus: int) {
+  .pos = [LinearTerm(var: 0, coeff: 1), LinearTerm(var: 1, coeff: -modulus)];
+  .neg = [LinearTerm(var: 0, coeff: -1), LinearTerm(var: 1, coeff: modulus)];
+}
+
+/// Builds the canonical 1-variable bounds-check [LinearProblem] for `lo <= x <= hi => x <= len - 1`.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::bounds_check_problem`.
+///
+/// ## Params
+/// - [lo]: inclusive index lower bound.
+/// - [hi]: inclusive index upper bound.
+/// - [len]: statically proved collection length.
+///
+/// ## Returns
+/// Canonical [LinearProblem].
+bounds_check_problem(lo: int, hi: int, len: int) -> LinearProblem = LinearProblem(
+  domains: [#intDom],
+  premises: [single_var_ineq(0, 1, hi), single_var_ineq(0, -1, -lo)],
+  goal: #some(single_var_ineq(0, 1, len - 1)),
+);
+
+/// Builds the canonical 2-variable slice-bounds [LinearProblem] for `s in [s_lo, s_hi]`, `e in [e_lo, e_hi]`,
+/// goal `e <= len`.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::slice_bounds_problem`.
+///
+/// ## Params
+/// - [s_lo]: slice start lower bound.
+/// - [s_hi]: slice start upper bound.
+/// - [e_lo]: slice end lower bound.
+/// - [e_hi]: slice end upper bound.
+/// - [len]: statically proved collection length.
+///
+/// ## Returns
+/// Canonical 2-variable [LinearProblem].
+slice_bounds_problem(s_lo: int, s_hi: int, e_lo: int, e_hi: int, len: int) -> LinearProblem = LinearProblem(
+  domains: [#intDom, #intDom],
+  premises: [
+    single_var_ineq(0, 1, s_hi),
+    single_var_ineq(0, -1, -s_lo),
+    single_var_ineq(1, 1, e_hi),
+    single_var_ineq(1, -1, -e_lo),
+  ],
+  goal: #some(single_var_ineq(1, 1, len)),
+);
+
+/// Builds the canonical 1-variable signed 64-bit overflow-check [LinearProblem].
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::overflow_check_problem`.
+///
+/// ## Params
+/// - [out_lo]: derived output lower bound.
+/// - [out_hi]: derived output upper bound.
+/// - [check_upper]: `true` for `x <= i64::MAX`, `false` for `-x <= -i64::MIN`.
+///
+/// ## Returns
+/// Canonical 1-variable [LinearProblem].
+overflow_check_problem(out_lo: int, out_hi: int, check_upper: bool) -> LinearProblem {
+  goal = if check_upper { single_var_ineq(0, 1, i64_max()) } else { single_var_ineq(0, -1, -i64_min()) };
+  LinearProblem(
+    domains: [#intDom],
+    premises: [single_var_ineq(0, 1, out_hi), single_var_ineq(0, -1, -out_lo)],
+    goal: #some(goal),
+  )
+}
+
+/// Builds the canonical 2-variable congruence-modulo [LinearProblem] for `x - m * k == rem`.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::congruence_mod_problem`.
+///
+/// ## Params
+/// - [rem]: canonical remainder.
+/// - [modulus]: positive congruence modulus.
+///
+/// ## Returns
+/// Canonical 2-variable [LinearProblem].
+congruence_mod_problem(rem: int, modulus: int) -> LinearProblem {
+  ct = cong_terms(modulus);
+  LinearProblem(
+    domains: [#intDom, #intDom],
+    premises: [LinearIneq(terms: ct.pos, bound: rem), LinearIneq(terms: ct.neg, bound: -rem)],
+    goal: #some(LinearIneq(terms: ct.pos, bound: rem)),
+  )
+}
+
+/// Builds the canonical 2-variable congruence-disequality [LinearProblem] proving `x != c`.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::congruence_neq_problem`.
+///
+/// ## Params
+/// - [rem]: canonical remainder.
+/// - [modulus]: positive congruence modulus.
+/// - [c]: literal RHS constant with `c mod modulus != rem mod modulus`.
+///
+/// ## Returns
+/// Canonical 2-variable [LinearProblem].
+congruence_neq_problem(rem: int, modulus: int, c: int) -> LinearProblem {
+  ct = cong_terms(modulus);
+  LinearProblem(
+    domains: [#intDom, #intDom],
+    premises: [
+      LinearIneq(terms: ct.pos, bound: rem),
+      LinearIneq(terms: ct.neg, bound: -rem),
+      single_var_ineq(0, 1, c),
+    ],
+    goal: #some(single_var_ineq(0, 1, c - 1)),
+  )
+}
+
+/// Builds the canonical 1-variable `val != 0` linear problem matching `law_replay/monoid.rs`.
+///
+/// Mirrors `crates/zed-verify/src/law_replay/monoid.rs::nonzero_int_problem` bit-for-bit.
+///
+/// ## Params
+/// - [val]: witness integer value proved positive or negative.
+///
+/// ## Returns
+/// `#some(problem)` when `val != 0`, or `#none` when `val == 0`.
+law_nonzero_int_problem(val: int) -> OptLinearProblem {
+  if val == 0 { #none } else {
+    // Positive witness asserts `-x <= -val => -x <= -1`; negative asserts `x <= val => x <= -1`.
+    coeff = if val > 0 then -1 else 1;
+    prem_bound = if val > 0 then -val else val;
+    #some(
+      LinearProblem(
+        domains: [#intDom],
+        premises: [single_var_ineq(0, coeff, prem_bound)],
+        goal: #some(single_var_ineq(0, coeff, -1)),
+      ),
+    )
+  }
+}
+
+/// Builds the canonical 1-variable `lo <= k < hi` linear problem matching `law_replay/monoid.rs`.
+///
+/// Mirrors `crates/zed-verify/src/law_replay/monoid.rs::in_half_open_range_problem` bit-for-bit.
+///
+/// ## Params
+/// - [k]: proved constant index value.
+/// - [lo]: inclusive lower bound.
+/// - [hi]: exclusive upper bound.
+///
+/// ## Returns
+/// `#some(problem)` when `lo <= k < hi`, otherwise `#none`.
+law_in_half_open_range_problem(k: int, lo: int, hi: int) -> OptLinearProblem {
+  if k < lo || k >= hi { #none } else {
+    #some(
+      LinearProblem(
+        domains: [#intDom],
+        premises: [single_var_ineq(0, 1, k), single_var_ineq(0, -1, -lo)],
+        goal: #some(single_var_ineq(0, 1, hi - 1)),
+      ),
+    )
+  }
+}
+
+/// Derives sound `(lo, hi)` integer bounds for [vid].
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::sound_int_bounds`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [vid]: SSA value identifier.
+///
+/// ## Returns
+/// Sound [OptIntBounds] for [vid].
+sound_int_bounds(m: ZirModule, vid: ValueId) -> OptIntBounds = dfp_sound_int_bounds(m, vid);
+
+/// Returns a sound nonzero integer witness when [vid] is statically proved nonzero.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::proved_nonzero_int_value`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [vid]: SSA value identifier.
+///
+/// ## Returns
+/// `#some(v)` nonzero witness when proved, else `#none`.
+proved_nonzero_int_value(m: ZirModule, vid: ValueId) -> OptInt = dfp_proved_nonzero_int_value(m, vid);
+
+/// Returns `true` iff [vid] is statically proved `>= 1`.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::proved_positive_int_value`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [vid]: SSA value identifier.
+///
+/// ## Returns
+/// `true` iff [vid] is statically proved `>= 1`.
+proved_positive_int_value(m: ZirModule, vid: ValueId) -> bool = dfp_proved_positive_int_value(m, vid);

@@ -1,0 +1,424 @@
+//! Independent precondition verifier for `#thetaStreamToFold` (`Theta` array-building stream producer ->
+//! guarded `Theta` fold consumer).
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_precond_stream.rs
+
+import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty};
+
+import verify.rec_fuse_check_emit.{node_inputs_or_empty, node_outputs_or_empty};
+
+import verify.rec_fuse_check_precond.{PrecondCtx, classify_region_effect, region_has_metadata};
+
+import verify.rec_fuse_check_precond_fold.{ExtractedFoldTheta, extract_array_fold_theta, match_gt_zero_node};
+
+import verify.rec_fuse_check_precond_pair.{
+  check_caller_pair_order,
+  gamma_branches_or_empty,
+  index_of_int,
+  is_strictly_forced_in_region,
+};
+
+import verify.rec_fuse_check_precond_prim.{EffectKind, OptNodeId, value_def_empty};
+
+import verify.rec_fuse_check_types.{
+  RecContainerFuseWitness,
+  RecFuseCheckError,
+  RecFuseWitness,
+  StepValueErr,
+  err_fail,
+  err_impure,
+  err_witness,
+};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Verified plan for `#thetaStreamToFold`.
+///
+/// Mirrors `rec_fuse_check_precond_stream::ThetaStreamPlan`.
+struct ThetaStreamPlan {
+  caller_func: FuncId,
+  caller_region: RegionId,
+  arr_init_node: NodeId,
+  prod_theta: NodeId,
+  prod_body: RegionId,
+  prod_arr_slot: int,
+  prod_push_node: NodeId,
+  len_node: NodeId,
+  guard_cmp_node: NodeId,
+  cons_gamma: NodeId,
+  cons_body: RegionId,
+  cons_get_node: NodeId,
+  cons_elem_val: ValueId,
+  cons_acc_param: ValueId,
+  cons_next_acc: ValueId,
+  cons_init_acc: ValueId,
+  cons_step_skip: [NodeId],
+}
+
+/// Result of verifying a `#thetaStreamToFold` plan.
+type ThetaStreamPlanRes = #ok(ThetaStreamPlan) | #err(RecFuseCheckError);
+
+/// Matched stream producer structure.
+local struct StreamProdHit {
+  prod_body: RegionId,
+  prod_arr_slot: int,
+  arr_init_node: NodeId,
+  prod_push_node: NodeId,
+  prod_eff: EffectKind,
+}
+
+/// Matched stream guard `Gamma` wiring.
+local struct StreamGuardHit {
+  guard_cmp_node: NodeId,
+  empty_br: RegionId,
+  run_br: RegionId,
+  cons_init_acc: ValueId,
+}
+
+/// Matches a direct `ArrayPush(arr_val, elem)` producing [out_val].
+local is_push_of(m: ZirModule, out_val: ValueId, arr_val: ValueId) -> OptNodeId {
+  vd = m.values[out_val] else #outOfBounds -> value_def_empty();
+  match vd.origin {
+    #nodeOutput(nid, 0) -> {
+      is_push = match (m.nodes[nid] else #outOfBounds -> node_empty()).kind {
+        #prim(#arrayPush) -> true,
+        _ -> false,
+      };
+      ins = node_inputs_or_empty(m, nid);
+      if is_push && ins.len > 0 && get_int(ins, 0, -1) == arr_val then #some(nid) else #none
+    },
+    _ -> #none,
+  }
+}
+
+/// Locates the single linear `ArrayPush` in producer `Theta` body [tb] (either direct or inside a 2-arm
+/// filter `Gamma` whose other arm passes the array unchanged).
+local find_single_array_push(m: ZirModule, tb: RegionId, arr_slot: int, use_counts: [int]) -> OptNodeId {
+  reg = m.regions[tb] else #outOfBounds -> region_empty();
+  if arr_slot < 0 || arr_slot >= reg.params.len || 1 + arr_slot >= reg.results.len { #none } else {
+    arr_p = get_int(reg.params, arr_slot, -1);
+    arr_res = get_int(reg.results, 1 + arr_slot, -1);
+    if get_int(use_counts, arr_p, 0) != 1 || get_int(use_counts, arr_res, 0) != 1 { #none } else {
+      match is_push_of(m, arr_res, arr_p) {
+        #some(pn) -> #some(pn),
+        #none -> {
+          vd = m.values[arr_res] else #outOfBounds -> value_def_empty();
+          match vd.origin {
+            #nodeOutput(gn, index) -> match (m.nodes[gn] else #outOfBounds -> node_empty()).kind {
+              #gamma(branches) -> {
+                brs = gamma_branches_or_empty(m, branches);
+                g_ins = node_inputs_or_empty(m, gn);
+                g_fwds = if g_ins.len > 1 then slice_ints(g_ins, 1, g_ins.len - 1) else [];
+                arr_fwd_i = index_of_int(g_fwds, arr_p);
+                if brs.len != 2 || arr_fwd_i < 0 { #none } else {
+                  scan = loop bi {
+                    initial .push_n: OptNodeId = #none;
+                    initial .pass_cnt = 0;
+                    initial .ok = true;
+                    while bi < brs.len && ok;
+                    breg = m.regions[get_int(brs, bi, -1)] else #outOfBounds -> region_empty();
+                    if arr_fwd_i >= breg.params.len || index < 0 || index >= breg.results.len {
+                      ok' = false;
+                    } else {
+                      bp = get_int(breg.params, arr_fwd_i, -1);
+                      br_v = get_int(breg.results, index, -1);
+                      if get_int(use_counts, bp, 0) != 1 || get_int(use_counts, br_v, 0) != 1 {
+                        ok' = false;
+                      } else if br_v == bp {
+                        pass_cnt' = pass_cnt + 1;
+                      } else {
+                        match is_push_of(m, br_v, bp) {
+                          #some(pn) -> {
+                            push_n' = #some(pn);
+                          },
+                          #none -> {
+                            ok' = false;
+                          },
+                        };
+                      };
+                    };
+                  };
+                  if scan.ok && scan.pass_cnt == 1 then scan.push_n else #none
+                }
+              },
+              _ -> #none,
+            },
+            _ -> #none,
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Matches the stream producer `Theta` structure and verifies its body purity.
+local verify_stream_producer(
+  ctx: PrecondCtx,
+  caller_region: RegionId,
+  producer_node: NodeId,
+  intermediate_value: ValueId,
+  step_index: int,
+) -> #ok(StreamProdHit) | #err(RecFuseCheckError) {
+  m = ctx.module;
+  if producer_node < 0 || producer_node >= m.nodes.len {
+    #err(err_witness(step_index, "invalid ThetaStreamToFold producer shape or metadata"))
+  } else {
+    match (m.nodes[producer_node] else #outOfBounds -> node_empty()).kind {
+      #theta(prod_body) -> {
+        prod_ins = node_inputs_or_empty(m, producer_node);
+        prod_outs = node_outputs_or_empty(m, producer_node);
+        other_dead = loop i {
+          initial .ok = true;
+          while i < prod_outs.len - 1 && ok;
+          ok' = get_int(ctx.use_counts, get_int(prod_outs, i, -1), 0) == 0;
+        }.ok;
+        if prod_ins.len == 0
+          || prod_outs.len == 0
+          || get_int(prod_outs, prod_outs.len - 1, -1) != intermediate_value
+          || !other_dead {
+          #err(err_witness(step_index, "invalid ThetaStreamToFold producer shape or metadata"))
+        } else {
+          prod_arr_slot = prod_ins.len - 1;
+          arr_init_val = get_int(prod_ins, prod_arr_slot, -1);
+          avd = m.values[arr_init_val] else #outOfBounds -> value_def_empty();
+          match avd.origin {
+            #nodeOutput(arr_init_node, 0) -> {
+              init_nd = m.nodes[arr_init_node] else #outOfBounds -> node_empty();
+              is_amake = match init_nd.kind { #prim(#arrayMake) -> true, _ -> false };
+              init_ok = init_nd.region == caller_region
+                && is_amake
+                && node_inputs_or_empty(m, arr_init_node).len == 0
+                && get_int(ctx.use_counts, arr_init_val, 0) == 1
+                && !region_has_metadata(m, prod_body, ctx.remap_index, ctx.keypath_regions);
+              if !init_ok {
+                #err(err_witness(step_index, "invalid ThetaStreamToFold producer shape or metadata"))
+              } else {
+                match find_single_array_push(m, prod_body, prod_arr_slot, ctx.use_counts) {
+                  #none -> #err(
+                    err_witness(step_index, "invalid ThetaStreamToFold producer shape or metadata"),
+                  ),
+                  #some(prod_push_node) -> match classify_region_effect(
+                    m,
+                    ctx.func_impure,
+                    prod_body,
+                    #none,
+                    [],
+                  ) {
+                    #err(node) -> #err(err_impure(step_index, node)),
+                    #ok(prod_eff) -> #ok(
+                      StreamProdHit(prod_body:, prod_arr_slot:, arr_init_node:, prod_push_node:, prod_eff:),
+                    ),
+                  },
+                }
+              }
+            },
+            _ -> #err(err_witness(step_index, "invalid ThetaStreamToFold producer shape or metadata")),
+          }
+        }
+      },
+      _ -> #err(err_witness(step_index, "invalid ThetaStreamToFold producer shape or metadata")),
+    }
+  }
+}
+
+/// Verifies `ArrayLen` + `len > 0` guard `Gamma` wiring around [mid_arr].
+local verify_stream_guard_wiring(
+  m: ZirModule,
+  use_counts: [int],
+  caller_region: RegionId,
+  mid_arr: ValueId,
+  len_node: NodeId,
+  consumer_node: NodeId,
+  step_index: int,
+) -> #ok(StreamGuardHit) | #err(RecFuseCheckError) {
+  len_ok = len_node >= 0
+    && len_node < m.nodes.len
+    && {
+      lnd = m.nodes[len_node] else #outOfBounds -> node_empty();
+      lins = node_inputs_or_empty(m, len_node);
+      is_alen = match lnd.kind { #prim(#arrayLen) -> true, _ -> false };
+      lnd.region == caller_region && is_alen && lins.len == 1 && get_int(lins, 0, -1) == mid_arr
+    };
+  if !len_ok || get_int(use_counts, mid_arr, 0) != 2 {
+    #err(#intermediateEscapes(StepValueErr(step_index:, value: mid_arr)))
+  } else {
+    len_outs = node_outputs_or_empty(m, len_node);
+    if len_outs.len == 0 || consumer_node < 0 || consumer_node >= m.nodes.len {
+      #err(err_witness(step_index, "consumer Gamma must guard [mid_arr, len, init_acc] on len > 0"))
+    } else {
+      len_val = get_int(len_outs, 0, -1);
+      match (m.nodes[consumer_node] else #outOfBounds -> node_empty()).kind {
+        #gamma(c_brs) -> {
+          c_ins = node_inputs_or_empty(m, consumer_node);
+          brs = gamma_branches_or_empty(m, c_brs);
+          ok = c_ins.len == 4
+            && brs.len == 2
+            && get_int(c_ins, 1, -1) == mid_arr
+            && get_int(c_ins, 2, -1) == len_val
+            && get_int(use_counts, len_val, 0) == 2
+            && get_int(use_counts, get_int(c_ins, 0, -1), 0) == 1;
+          if !ok {
+            #err(err_witness(step_index, "consumer Gamma must guard [mid_arr, len, init_acc] on len > 0"))
+          } else {
+            match match_gt_zero_node(m, get_int(c_ins, 0, -1), len_val) {
+              #some(g) -> if (m.nodes[g] else #outOfBounds -> node_empty()).region == caller_region {
+                #ok(
+                  StreamGuardHit(
+                    guard_cmp_node: g,
+                    empty_br: get_int(brs, 0, -1),
+                    run_br: get_int(brs, 1, -1),
+                    cons_init_acc: get_int(c_ins, 3, -1),
+                  ),
+                )
+              } else {
+                #err(err_witness(step_index, "consumer Gamma must guard [mid_arr, len, init_acc] on len > 0"))
+              },
+              #none -> #err(
+                err_witness(step_index, "consumer Gamma must guard [mid_arr, len, init_acc] on len > 0"),
+              ),
+            }
+          }
+        },
+        _ -> #err(err_witness(step_index, "consumer Gamma must guard [mid_arr, len, init_acc] on len > 0")),
+      }
+    }
+  }
+}
+
+/// Verifies the empty and non-empty branches of the guarded stream fold consumer.
+local verify_stream_consumer_branches(
+  ctx: PrecondCtx,
+  prod_eff: EffectKind,
+  empty_br: RegionId,
+  run_br: RegionId,
+  step_index: int,
+) -> #ok(ExtractedFoldTheta) | #err(RecFuseCheckError) {
+  m = ctx.module;
+  empty_reg = m.regions[empty_br] else #outOfBounds -> region_empty();
+  empty_ok = empty_reg.nodes.len == 0
+    && empty_reg.results.len == 1
+    && empty_reg.params.len >= 3
+    && get_int(empty_reg.results, 0, -1) == get_int(empty_reg.params, 2, -2)
+    && !region_has_metadata(m, run_br, ctx.remap_index, ctx.keypath_regions);
+  if !empty_ok { #err(err_witness(step_index, "invalid empty branch or consumer metadata")) } else {
+    match classify_region_effect(m, ctx.func_impure, run_br, #none, []) {
+      #err(node) -> #err(err_impure(step_index, node)),
+      #ok(_) -> match extract_array_fold_theta(m, ctx.region_orders, run_br, ctx.use_counts) {
+        #none -> #err(err_witness(step_index, "consumer run_br must be canonical ArrayGet fold Theta")),
+        #some(cons) -> match classify_region_effect(
+          m,
+          ctx.func_impure,
+          run_br,
+          #none,
+          [cons.theta_node, cons.get_node],
+        ) {
+          #err(node) -> #err(err_impure(step_index, node)),
+          #ok(cons_eff) -> if prod_eff == #mayFailPure && cons_eff == #mayFailPure {
+            #err(err_fail(step_index, "both stream producer and consumer may fail"))
+          } else if prod_eff != #totalPure
+            && !is_strictly_forced_in_region(m, ctx.region_orders, cons.body, cons.elem_val, cons.next_acc) {
+            #err(err_fail(step_index, "MayFailPure stream element must be strictly forced by consumer fold"))
+          } else { #ok(cons) },
+        },
+      },
+    }
+  }
+}
+
+/// Verifies producer, guard wiring, consumer branches, and caller order for `#thetaStreamToFold`.
+local verify_theta_stream_inner(
+  ctx: PrecondCtx,
+  w: RecContainerFuseWitness,
+  len_node: NodeId,
+  step_index: int,
+) -> ThetaStreamPlanRes = match verify_stream_producer(
+  ctx,
+  w.caller_region,
+  w.producer_node,
+  w.intermediate_value,
+  step_index,
+) {
+  #err(e) -> #err(e),
+  #ok(prod) -> match verify_stream_guard_wiring(
+    ctx.module,
+    ctx.use_counts,
+    w.caller_region,
+    w.intermediate_value,
+    len_node,
+    w.consumer_node,
+    step_index,
+  ) {
+    #err(e) -> #err(e),
+    #ok(guard) -> match verify_stream_consumer_branches(
+      ctx,
+      prod.prod_eff,
+      guard.empty_br,
+      guard.run_br,
+      step_index,
+    ) {
+      #err(e) -> #err(e),
+      #ok(cons) -> match check_caller_pair_order(
+        ctx.module,
+        ctx.region_orders,
+        ctx.func_impure,
+        w.caller_region,
+        w.producer_node,
+        w.consumer_node,
+        prod.prod_eff,
+        step_index,
+      ) {
+        #err(e) -> #err(e),
+        #ok -> #ok(
+          ThetaStreamPlan(
+            caller_func: w.caller_func,
+            caller_region: w.caller_region,
+            arr_init_node: prod.arr_init_node,
+            prod_theta: w.producer_node,
+            prod_body: prod.prod_body,
+            prod_arr_slot: prod.prod_arr_slot,
+            prod_push_node: prod.prod_push_node,
+            len_node:,
+            guard_cmp_node: guard.guard_cmp_node,
+            cons_gamma: w.consumer_node,
+            cons_body: cons.body,
+            cons_get_node: cons.get_node,
+            cons_elem_val: cons.elem_val,
+            cons_acc_param: cons.acc_param,
+            cons_next_acc: cons.next_acc,
+            cons_init_acc: guard.cons_init_acc,
+            cons_step_skip: cons.step_skip,
+          ),
+        ),
+      },
+    },
+  },
+};
+
+/// Verifies all soundness preconditions for `#thetaStreamToFold`.
+///
+/// Mirrors `rec_fuse_check_precond_stream::verify_theta_stream_precond`.
+verify_theta_stream_precond(
+  ctx: PrecondCtx,
+  witness: RecFuseWitness,
+  step_index: int,
+) -> ThetaStreamPlanRes = match witness {
+  #witContainer(w) -> match w.sub_kind {
+    #thetaStreamToFold -> match w.aux_node {
+      #some(len_node) -> if w.uses_linear_stride {
+        #err(err_witness(step_index, "invalid ThetaStreamToFold witness or flags"))
+      } else if w.deforested_allocs != 1
+        || w.caller_func < 0
+        || w.caller_func >= ctx.module.funcs.len
+        || (ctx.module.funcs[w.caller_func] else #outOfBounds -> func_def_empty()).body != w.caller_region {
+        #err(err_witness(step_index, "invalid ThetaStreamToFold allocs (must equal derived 1) or caller"))
+      } else { verify_theta_stream_inner(ctx, w, len_node, step_index) },
+      #none -> #err(err_witness(step_index, "invalid ThetaStreamToFold witness or flags")),
+    },
+    _ -> #err(err_witness(step_index, "invalid ThetaStreamToFold witness or flags")),
+  },
+  _ -> #err(err_witness(step_index, "invalid ThetaStreamToFold witness or flags")),
+};

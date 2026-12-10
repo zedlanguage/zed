@@ -1,0 +1,303 @@
+//! $O(V + E)$ direct SSA operand and RVSDG region-boundary `VersionRank` precedence enforcement for
+//! `verify.trace_order_scc`.
+//!
+//! Mirrors: crates/zed-verify/src/trace_order_scc.rs
+
+import intern.interner.{sym_id};
+
+import verify.termination_error.{IntMap, int_map_get};
+
+import verify.termination_zir_arith.{
+  zir_else_arms_or_empty,
+  zir_empty_node,
+  zir_empty_region,
+  zir_empty_value_def,
+  zir_inputs_or_empty,
+  zir_outputs_or_empty,
+  zir_regions_or_empty,
+};
+
+import verify.trace_order_error.{ToValPair, TraceCheckRes, TraceOrderError};
+
+import verify.trace_order_types.{check_version_rank_order};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.ddg_rank.{VersionRank};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{ElseArm, NodeKind};
+
+/// Indexed map of SSA `ValueId -> VersionRank`.
+///
+/// ## Fields
+/// - [val_to_slot]: `IntMap` from `ValueId` to index in [ranks].
+/// - [ranks]: dense array of [VersionRank] values.
+struct RankMap { val_to_slot: IntMap, ranks: [VersionRank] }
+
+/// Child RVSDG region paired with its parameter offset and `Theta` invariant flag.
+///
+/// ## Fields
+/// - [rid]: child `RegionId`.
+/// - [off]: parameter index offset for forwarded parent inputs.
+/// - [inv_theta]: `true` for `#theta` bodies.
+struct ChildRegionOff { rid: int, off: int, inv_theta: bool }
+
+/// Optional maximum `(rank, value_id)` accumulator for operand rank scanning.
+local struct OptLatestRank { has: bool, rank: VersionRank, val_id: int }
+
+/// Result of absorbing an upstream source rank into [OptLatestRank].
+local type LatestRes = #ok(OptLatestRank) | #err(TraceOrderError);
+
+/// Looks up `VersionRank` of [vid] in [rm], returning `#some(rank)` or `#none`.
+///
+/// ## Params
+/// - [rm]: indexed rank map.
+/// - [vid]: SSA value id.
+///
+/// ## Returns
+/// `#some(VersionRank)` or `#none`.
+rank_map_get(rm: RankMap, vid: int) -> #none | #some(VersionRank) {
+  slot = int_map_get(rm.val_to_slot, vid) else #notFound -> -1;
+  if slot < 0 { #none } else { #some(rm.ranks[slot] else #outOfBounds -> VersionRank(epoch: 0, step: 0)) }
+}
+
+/// Extracts child RVSDG regions and parameter forwarding offsets for [kind].
+///
+/// Mirrors `crates/zed-verify/src/trace_order_scc.rs::child_regions_with_offsets`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [kind]: RVSDG node kind.
+///
+/// ## Returns
+/// Array of [ChildRegionOff].
+child_regions_with_offsets(module: ZirModule, kind: NodeKind) -> [ChildRegionOff] = match kind {
+  #gamma(sp) -> {
+    brs = zir_regions_or_empty(module, sp);
+    loop i {
+      initial .out: [ChildRegionOff] = [];
+      while i < brs.len;
+      out' = out.push(ChildRegionOff(rid: get_int(brs, i, 0), off: 0, inv_theta: false));
+    }.out
+  },
+  #theta(body) -> [ChildRegionOff(rid: body, off: 0, inv_theta: true)],
+  #lambda(body, param_count, _) -> [ChildRegionOff(rid: body, off: param_count, inv_theta: false)],
+  #elseHandle(body, arms_sp, default_arm) -> {
+    def_arm = ElseArm(atom: sym_id(0), handler: 0);
+    arms = zir_else_arms_or_empty(module, arms_sp);
+    base: [ChildRegionOff] = [ChildRegionOff(rid: body, off: 0, inv_theta: false)];
+    with_arms = loop i {
+      initial .out = base;
+      while i < arms.len;
+      arm = arms[i] else #outOfBounds -> def_arm;
+      out' = out.push(ChildRegionOff(rid: arm.handler, off: 1, inv_theta: false));
+    }.out;
+    match default_arm {
+      #some(d) -> with_arms.push(ChildRegionOff(rid: d, off: 1, inv_theta: false)),
+      #none -> with_arms,
+    }
+  },
+  _ -> [],
+};
+
+/// Absorbs upstream source [src]'s rank into [acc], rejecting unranked sources.
+local absorb_ranked(
+  rm: RankMap,
+  consumer: int,
+  src: int,
+  acc: OptLatestRank,
+) -> LatestRes = match rank_map_get(rm, src) {
+  #none -> #err(#toUnrankedSource(ToValPair(value: consumer, other: src))),
+  #some(r) -> {
+    better = !acc.has
+      || check_version_rank_order(acc.rank, r)
+      || acc.rank.epoch == r.epoch && acc.rank.step == r.step && src > acc.val_id;
+    if better { #ok(OptLatestRank(has: true, rank: r, val_id: src)) } else { #ok(acc) }
+  },
+};
+
+/// Checks strict parent-input-to-child-param rank ordering on region [rid].
+local check_region_param_slice(
+  module: ZirModule,
+  rid: int,
+  inp_slice: [int],
+  off: int,
+  rm: RankMap,
+) -> TraceCheckRes {
+  if rid < 0 || rid >= module.regions.len { #ok } else {
+    reg: Region = module.regions[rid] else #outOfBounds -> zir_empty_region();
+    loop i {
+      initial .err: TraceCheckRes = #ok;
+      while i < inp_slice.len && off + i < reg.params.len && match err { #ok -> true, _ -> false };
+      inp = get_int(inp_slice, i, 0);
+      param = get_int(reg.params, off + i, 0);
+      // An unranked parameter imposes no order; `#ok` keeps the scan going.
+      err' = match rank_map_get(rm, param) {
+        #none -> #ok,
+        #some(pr) -> match rank_map_get(rm, inp) {
+          #none -> #err(#toUnrankedSource(ToValPair(value: param, other: inp))),
+          #some(ir) -> if !check_version_rank_order(ir, pr) {
+            #err(#toNonIncreasingVersionRank(ToValPair(value: param, other: inp)))
+          } else { #ok },
+        },
+      };
+    }.err
+  }
+}
+
+/// Checks child-region parameter forwarding rank order for node [nid].
+local verify_child_param_order(module: ZirModule, nid: int, kind: NodeKind, rm: RankMap) -> TraceCheckRes {
+  ins = zir_inputs_or_empty(module, nid);
+  fwd = match kind { #gamma(_) -> if ins.len > 1 then slice_ints(ins, 1, ins.len) else [], _ -> ins };
+  kids = child_regions_with_offsets(module, kind);
+  def_c = ChildRegionOff(rid: 0, off: 0, inv_theta: false);
+  loop i {
+    initial .err: TraceCheckRes = #ok;
+    while i < kids.len && match err { #ok -> true, _ -> false };
+    c = kids[i] else #outOfBounds -> def_c;
+    err' = check_region_param_slice(module, c.rid, fwd, c.off, rm);
+  }.err
+}
+
+/// Computes maximum upstream rank across direct inputs and `#loadParam` source.
+local max_direct_input_rank(
+  module: ZirModule,
+  nid: int,
+  kind: NodeKind,
+  first_out: int,
+  rm: RankMap,
+) -> LatestRes {
+  ins = zir_inputs_or_empty(module, nid);
+  st = loop i {
+    initial .acc = OptLatestRank(has: false, rank: VersionRank(epoch: 0, step: 0), val_id: 0);
+    initial .err: TraceCheckRes = #ok;
+    while i < ins.len && match err { #ok -> true, _ -> false };
+    match absorb_ranked(rm, first_out, get_int(ins, i, 0), acc) {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      #ok(na) -> {
+        acc' = na;
+      },
+    };
+  };
+  match st.err {
+    #err(e) -> #err(e),
+    #ok -> match kind {
+      #loadParam(idx) -> if first_out >= 0 && first_out < module.values.len {
+        vd = module.values[first_out] else #outOfBounds -> zir_empty_value_def();
+        if vd.region >= 0 && vd.region < module.regions.len {
+          reg: Region = module.regions[vd.region] else #outOfBounds -> zir_empty_region();
+          if idx >= 0 && idx < reg.params.len {
+            absorb_ranked(rm, first_out, get_int(reg.params, idx, 0), st.acc)
+          } else { #ok(st.acc) }
+        } else { #ok(st.acc) }
+      } else { #ok(st.acc) },
+      _ -> #ok(st.acc),
+    },
+  }
+}
+
+/// Absorbs all child-region result ranks (except `#lambda`) into [acc0].
+local max_child_region_result(
+  module: ZirModule,
+  kind: NodeKind,
+  first_out: int,
+  rm: RankMap,
+  acc0: OptLatestRank,
+) -> LatestRes {
+  is_lam = match kind { #lambda(_, _, _) -> true, _ -> false };
+  if is_lam { #ok(acc0) } else {
+    kids = child_regions_with_offsets(module, kind);
+    def_c = ChildRegionOff(rid: 0, off: 0, inv_theta: false);
+    st = loop i {
+      initial .acc = acc0;
+      initial .err: TraceCheckRes = #ok;
+      while i < kids.len && match err { #ok -> true, _ -> false };
+      c = kids[i] else #outOfBounds -> def_c;
+      if c.rid >= 0 && c.rid < module.regions.len {
+        reg: Region = module.regions[c.rid] else #outOfBounds -> zir_empty_region();
+        inner = loop k {
+          initial .a2 = acc;
+          initial .e2: TraceCheckRes = #ok;
+          while k < reg.results.len && match e2 { #ok -> true, _ -> false };
+          match absorb_ranked(rm, first_out, get_int(reg.results, k, 0), a2) {
+            #err(e) -> {
+              e2' = #err(e);
+            },
+            #ok(na) -> {
+              a2' = na;
+            },
+          };
+        };
+        acc' = inner.a2;
+        err' = inner.e2;
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(st.acc) }
+  }
+}
+
+/// Rejects any ranked node output whose direct inputs, `LoadParam` source, or child region results are
+/// unranked or fail to strictly precede the output rank, and enforces strict parent-input-to-child-param rank
+/// ordering in $O(V + E)$.
+///
+/// Mirrors `crates/zed-verify/src/trace_order_scc.rs::verify_operand_rank_order`.
+///
+/// ## Params
+/// - [module]: target ZIR module.
+/// - [rm]: dense `ValueId -> VersionRank` lookup map.
+///
+/// ## Returns
+/// `#ok` or `#err(TraceOrderError)`.
+verify_operand_rank_order(module: ZirModule, rm: RankMap) -> TraceCheckRes {
+  def_nd = zir_empty_node();
+  loop nid {
+    initial .err: TraceCheckRes = #ok;
+    while nid < module.nodes.len && match err { #ok -> true, _ -> false };
+    nd = module.nodes[nid] else #outOfBounds -> def_nd;
+    match verify_child_param_order(module, nid, nd.kind, rm) {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      #ok -> {
+        outs = zir_outputs_or_empty(module, nid);
+        first_out = loop k {
+          initial .found = -1;
+          while k < outs.len && found < 0;
+          ov = get_int(outs, k, -1);
+          // `-1` (not found) keeps the scan going.
+          found' = match rank_map_get(rm, ov) { #some(_) -> ov, #none -> -1 };
+        }.found;
+        if first_out >= 0 {
+          match max_direct_input_rank(module, nid, nd.kind, first_out, rm) {
+            #err(e) -> {
+              err' = #err(e);
+            },
+            #ok(l1) -> match max_child_region_result(module, nd.kind, first_out, rm, l1) {
+              #err(e) -> {
+                err' = #err(e);
+              },
+              #ok(l2) -> if l2.has {
+                err' = loop k {
+                  initial .oe: TraceCheckRes = #ok;
+                  while k < outs.len && match oe { #ok -> true, _ -> false };
+                  ov = get_int(outs, k, -1);
+                  // Unranked outputs impose no order; `#ok` keeps the scan going.
+                  oe' = match rank_map_get(rm, ov) {
+                    #none -> #ok,
+                    #some(orank) -> if !check_version_rank_order(l2.rank, orank) {
+                      #err(#toNonIncreasingVersionRank(ToValPair(value: ov, other: l2.val_id)))
+                    } else { #ok },
+                  };
+                }.oe;
+              },
+            },
+          };
+        };
+      },
+    };
+  }.err
+}

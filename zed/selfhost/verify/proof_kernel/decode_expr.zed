@@ -1,0 +1,261 @@
+//! Strictly iterative canonical binary decoder for [ProofExpr].
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/decode_expr.rs (`read_expr`) with full anti-OOM element count
+//! checks and zero native recursion on AST depth.
+
+import verify.proof_kernel.decode_val.{read_binop, read_unop, read_val};
+
+import verify.proof_kernel.expr.{
+  BinOp,
+  CallExpr,
+  ProofExpr,
+  UnOp,
+  expr_binary,
+  expr_bool,
+  expr_if,
+  expr_let,
+  expr_unary,
+};
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{Reader, reader_byte, reader_count_min, reader_u32v};
+
+import intern.interner.{SymId};
+
+/// Pair returned when decoding one [ProofExpr] from a [Reader].
+///
+/// ## Fields
+/// - [reader]: Advanced [Reader].
+/// - [expr]: Decoded [ProofExpr].
+struct ReadExpr { reader: Reader, expr: ProofExpr }
+
+/// Worklist frame for strictly iterative [read_expr].
+///
+/// ## Variants
+/// - [#read]: Read one expression tag and schedule children.
+/// - [#buildUnary]: Assemble `#unary`.
+/// - [#buildBinary]: Assemble `#binary`.
+/// - [#buildIf]: Assemble `#ifExpr`.
+/// - [#buildTuple]: Assemble `#tuple` from `n` elements.
+/// - [#buildCall]: Assemble `#call` from `n` arguments.
+/// - [#buildLet]: Assemble `#letExpr`.
+type ExprFrame = #read
+  | #buildUnary(UnOp)
+  | #buildBinary(BinOp)
+  | #buildIf
+  | #buildTuple(int)
+  | #buildCall(SymId, int)
+  | #buildLet(SymId);
+
+/// State returned by [read_expr_head].
+///
+/// ## Fields
+/// - [reader]: Advanced [Reader].
+/// - [frames]: Updated expression decoder worklist.
+/// - [exprs]: Updated decoded expression stack.
+struct ExprHeadOut { reader: Reader, frames: [ExprFrame], exprs: [ProofExpr] }
+
+/// Pushes [n] `#read` frames onto [frames].
+///
+/// ## Params
+/// - [frames]: Active expression frame stack.
+/// - [n]: Number of child reads to push.
+///
+/// ## Returns
+/// Extended frame stack.
+local push_n_expr_reads(frames: [ExprFrame], n: int) -> [ExprFrame] = loop i {
+  initial acc = frames;
+  while i < n;
+  acc' = acc.push(#read);
+  acc
+};
+
+/// Pops one decoded [ProofExpr] from [exprs], falling back to `false` on empty stack.
+///
+/// ## Params
+/// - [exprs]: Decoded expression stack.
+///
+/// ## Returns
+/// Pair of remaining stack and top expression.
+local pop_dec_expr(exprs: [ProofExpr]) -> ([ProofExpr], ProofExpr) = match exprs.pop() {
+  #empty -> ([], expr_bool(false)),
+  (rest, top) -> (rest, top),
+};
+
+/// Reads one expression head tag (`0..=7`) and schedules children mirroring `read_expr_head`.
+///
+/// ## Params
+/// - [r]: Active [Reader].
+/// - [frames]: Remaining expression worklist.
+/// - [exprs]: Decoded expression stack.
+///
+/// ## Returns
+/// `#ok(ExprHeadOut)` or `#err(CertError)`.
+local read_expr_head(r: Reader, frames: [ExprFrame], exprs: [ProofExpr]) -> #ok(ExprHeadOut)
+  | #err(CertError) {
+  off = r.pos;
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> if tb.val == 0 {
+      match read_val(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(rv) -> #ok(ExprHeadOut(reader: rv.reader, frames:, exprs: exprs.push(#val(rv.val)))),
+      }
+    } else if tb.val == 1 {
+      match reader_u32v(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(vi) -> #ok(ExprHeadOut(reader: vi.reader, frames:, exprs: exprs.push(#var(SymId(raw: vi.val))))),
+      }
+    } else if tb.val == 2 {
+      match read_unop(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(ro) -> #ok(
+          ExprHeadOut(reader: ro.reader, frames: frames.push(#buildUnary(ro.op)).push(#read), exprs:),
+        ),
+      }
+    } else if tb.val == 3 {
+      match read_binop(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(ro) -> #ok(
+          ExprHeadOut(
+            reader: ro.reader,
+            frames: frames.push(#buildBinary(ro.op)).push(#read).push(#read),
+            exprs:,
+          ),
+        ),
+      }
+    } else if tb.val == 4 {
+      #ok(
+        ExprHeadOut(
+          reader: tb.reader,
+          frames: frames.push(#buildIf).push(#read).push(#read).push(#read),
+          exprs:,
+        ),
+      )
+    } else if tb.val == 5 {
+      match reader_count_min(tb.reader, 2) {
+        #err(e) -> #err(e),
+        #ok(ci) -> #ok(
+          ExprHeadOut(
+            reader: ci.reader,
+            frames: push_n_expr_reads(frames.push(#buildTuple(ci.val)), ci.val),
+            exprs:,
+          ),
+        ),
+      }
+    } else if tb.val == 6 {
+      match reader_u32v(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(fi) -> match reader_count_min(fi.reader, 2) {
+          #err(e) -> #err(e),
+          #ok(ci) -> {
+            f1 = frames.push(#buildCall(SymId(raw: fi.val), ci.val));
+            #ok(ExprHeadOut(reader: ci.reader, frames: push_n_expr_reads(f1, ci.val), exprs:))
+          },
+        },
+      }
+    } else if tb.val == 7 {
+      match reader_u32v(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(ni) -> {
+          f1 = frames.push(#buildLet(SymId(raw: ni.val))).push(#read).push(#read);
+          #ok(ExprHeadOut(reader: ni.reader, frames: f1, exprs:))
+        },
+      }
+    } else { #err(#invalidTag(off, tb.val)) },
+  }
+}
+
+/// Applies one non-read assembly frame during [read_expr].
+///
+/// ## Params
+/// - [frame]: Assembly [ExprFrame].
+/// - [exprs]: Decoded expression stack.
+///
+/// ## Returns
+/// Updated decoded expression stack.
+local apply_expr_build(frame: ExprFrame, exprs: [ProofExpr]) -> [ProofExpr] = match frame {
+  #buildUnary(op) -> {
+    (e1, arg) = pop_dec_expr(exprs);
+    e1.push(expr_unary(op, arg))
+  },
+  #buildBinary(op) -> {
+    (e1, rhs) = pop_dec_expr(exprs);
+    (e2, lhs) = pop_dec_expr(e1);
+    e2.push(expr_binary(op, lhs, rhs))
+  },
+  #buildIf -> {
+    (e1, else_b) = pop_dec_expr(exprs);
+    (e2, then_b) = pop_dec_expr(e1);
+    (e3, cond) = pop_dec_expr(e2);
+    e3.push(expr_if(cond, then_b, else_b))
+  },
+  #buildTuple(n) -> {
+    start = max(0, exprs.len - n);
+    elems = exprs.slice(start, exprs.len);
+    exprs.slice(0, start).push(#tuple(elems))
+  },
+  #buildCall(func, n) -> {
+    start = max(0, exprs.len - n);
+    args = exprs.slice(start, exprs.len);
+    exprs.slice(0, start).push(#call(CallExpr(func:, args:)))
+  },
+  #buildLet(name) -> {
+    (e1, body) = pop_dec_expr(exprs);
+    (e2, val) = pop_dec_expr(e1);
+    e2.push(expr_let(name, val, body))
+  },
+  #read -> exprs,
+};
+
+/// Strictly iterative canonical decoder for [ProofExpr] mirroring `read_expr`.
+///
+/// ## Params
+/// - [r]: Active [Reader].
+///
+/// ## Returns
+/// `#ok(ReadExpr)` or `#err(CertError)`.
+read_expr(r: Reader) -> #ok(ReadExpr) | #err(CertError) {
+  res = loop {
+    initial cur = r;
+    initial frames: [ExprFrame] = [#read];
+    initial exprs: [ProofExpr] = [];
+    initial ok = true;
+    initial err: CertError = #badMagic;
+    while frames.len > 0 && ok;
+    match frames.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, frame) -> match frame {
+        #read -> match read_expr_head(cur, rest, exprs) {
+          #err(e) -> {
+            ok' = false;
+            err' = e;
+            frames' = rest;
+          },
+          #ok(st) -> {
+            cur' = st.reader;
+            frames' = st.frames;
+            exprs' = st.exprs;
+          },
+        },
+        other -> {
+          frames' = rest;
+          exprs' = apply_expr_build(other, exprs);
+        },
+      },
+    };
+    {
+      .ok = ok;
+      .err = err;
+      .cur = cur;
+      .exprs = exprs;
+    }
+  };
+  if !res.ok { #err(res.err) } else {
+    (_r, top) = pop_dec_expr(res.exprs);
+    #ok(ReadExpr(reader: res.cur, expr: top))
+  }
+}

@@ -1,0 +1,137 @@
+//! Term-node inspection, structural equality, and IEEE-754 bit-pattern helpers for `verify.egraph_verify`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/term.rs (node inspection, equality, and float bits).
+
+import verify.egraph_verify.term.{CertNode, cert_ac_tag, cert_bin_tag, cert_unary_tag};
+
+import num.rat.{rat_eq};
+
+import verify.codec_int.{arr_eq_int};
+
+import zir.arr.{get_int};
+
+/// Returns direct child `CertTermId`s of [node] in left-to-right order.
+///
+/// ## Params
+/// - [node]: term node.
+///
+/// ## Returns
+/// Array of direct child indices.
+cert_node_children(node: CertNode) -> [int] = match node {
+  #cnUnary(u) -> [u.arg],
+  #cnBinary(b) -> [b.lhs, b.rhs],
+  #cnAcMulti(a) -> a.args,
+  #cnCtSelect(s) -> [s.cond, s.then_val, s.else_val],
+  #cnOp(o) -> o.args,
+  _ -> [],
+};
+
+/// Returns the number of direct child terms of [node].
+///
+/// ## Params
+/// - [node]: term node.
+///
+/// ## Returns
+/// Non-negative arity.
+cert_node_arity(node: CertNode) -> int = match node {
+  #cnUnary(_) -> 1,
+  #cnBinary(_) -> 2,
+  #cnCtSelect(_) -> 3,
+  #cnAcMulti(a) -> a.args.len,
+  #cnOp(o) -> o.args.len,
+  _ -> 0,
+};
+
+/// Checks exact structural equality of two [CertNode] values.
+///
+/// ## Params
+/// - [a]: first node.
+/// - [b]: second node.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are identical.
+cert_node_eq(a: CertNode, b: CertNode) -> bool = match a {
+  #cnConstInt(x) -> match b { #cnConstInt(y) -> x == y, _ -> false },
+  #cnConstRat(x) -> match b { #cnConstRat(y) -> rat_eq(x, y), _ -> false },
+  #cnConstF64(x) -> match b { #cnConstF64(y) -> x == y, _ -> false },
+  #cnConstF32(x) -> match b { #cnConstF32(y) -> x == y, _ -> false },
+  #cnConstBool(x) -> match b { #cnConstBool(y) -> x == y, _ -> false },
+  #cnVar(x) -> match b { #cnVar(y) -> x == y, _ -> false },
+  #cnUnary(x) -> match b {
+    #cnUnary(y) -> cert_unary_tag(x.op) == cert_unary_tag(y.op) && x.arg == y.arg,
+    _ -> false,
+  },
+  #cnBinary(x) -> match b {
+    #cnBinary(y) -> cert_bin_tag(x.op) == cert_bin_tag(y.op) && x.lhs == y.lhs && x.rhs == y.rhs,
+    _ -> false,
+  },
+  #cnAcMulti(x) -> match b {
+    #cnAcMulti(y) -> cert_ac_tag(x.op) == cert_ac_tag(y.op) && arr_eq_int(x.args, y.args),
+    _ -> false,
+  },
+  #cnCtSelect(x) -> match b {
+    #cnCtSelect(y) -> x.cond == y.cond && x.then_val == y.then_val && x.else_val == y.else_val,
+    _ -> false,
+  },
+  #cnOp(x) -> match b { #cnOp(y) -> x.tag == y.tag && arr_eq_int(x.args, y.args), _ -> false },
+};
+
+/// Returns `true` when IEEE-754 binary64 bit pattern [bits] is finite (`exp < 2047`).
+///
+/// ## Params
+/// - [bits]: unsigned 64-bit IEEE pattern.
+///
+/// ## Returns
+/// `true` iff finite.
+f64_bits_is_finite(bits: int) -> bool = bitAnd(shr(bits, 52), 2047) != 2047;
+
+/// Returns `true` when IEEE-754 binary32 bit pattern [bits] is finite (`exp < 255`).
+///
+/// ## Params
+/// - [bits]: unsigned 32-bit IEEE pattern.
+///
+/// ## Returns
+/// `true` iff finite.
+f32_bits_is_finite(bits: int) -> bool = bitAnd(shr(bits, 23), 255) != 255;
+
+/// Canonicalizes an IEEE-754 binary64 bit pattern matching `zed_num::CanonF64::from_bits`.
+///
+/// Maps any NaN to canonical quiet NaN `0x7ff8_0000_0000_0000` (`9221120237041090560`) while preserving all
+/// finite and infinite bit patterns (including `-0.0`).
+///
+/// ## Params
+/// - [bits]: unsigned 64-bit IEEE pattern.
+///
+/// ## Returns
+/// Canonical 64-bit IEEE pattern.
+canon_f64_bits(bits: int) -> int {
+  exp_raw = bitAnd(shr(bits, 52), 2047);
+  frac = bitAnd(bits, shl(1, 52) - 1);
+  if exp_raw == 2047 && frac != 0 then 9221120237041090560 else bits
+}
+
+/// Canonicalizes an IEEE-754 binary32 bit pattern matching `zed_num::CanonF32::from_bits`.
+///
+/// Maps any NaN to canonical quiet NaN `0x7fc0_0000` (`2143289344`).
+///
+/// ## Params
+/// - [bits]: unsigned 32-bit IEEE pattern.
+///
+/// ## Returns
+/// Canonical 32-bit IEEE pattern.
+canon_f32_bits(bits: int) -> int {
+  exp_raw = bitAnd(shr(bits, 23), 255);
+  frac = bitAnd(bits, shl(1, 23) - 1);
+  if exp_raw == 255 && frac != 0 then 2143289344 else bits
+}
+
+/// Returns element [idx] of [xs] or [def] when out of bounds.
+///
+/// ## Params
+/// - [xs]: integer array.
+/// - [idx]: index.
+/// - [def]: fallback.
+///
+/// ## Returns
+/// Element or fallback.
+term_get_int(xs: [int], idx: int, def: int) -> int = get_int(xs, idx, def);

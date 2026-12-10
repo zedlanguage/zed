@@ -1,0 +1,408 @@
+//! Iterative ZIR `Theta` loop progress extractor (`design/03-04`).
+//!
+//! Mirrors `crates/zed-verify/src/termination_zir_theta.rs` (`extract_theta_info`, `build_init_frame`,
+//! `matching_single_gamma`, `step_theta_node`, `expand_theta_gamma`), delegating primitive and value-state
+//! transfers to `verify.termination_zir_theta_step` and leaf finalization to
+//! `verify.termination_zir_theta_leaf`.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_theta.rs
+
+import verify.termination_error.{int_map_insert};
+
+import zir.arr.{get_int, slice_ints};
+
+import verify.termination_zir_arith.{
+  zir_empty_node,
+  zir_empty_region,
+  zir_inputs_or_empty,
+  zir_outputs_or_empty,
+  zir_regions_or_empty,
+};
+
+import zir.ir.{Node, Region, ZirModule};
+
+import zir.ir_ops.{ConstVal, IdSpan};
+
+import verify.termination_zir_ineq.{
+  AffineArena,
+  affine_arena_new,
+  affine_arena_push_const,
+  val_models_insert,
+};
+
+import verify.termination_zir_theta_leaf.{finalize_theta_leaf};
+
+import verify.termination_zir_theta_maps.{bool_preds_insert, slot_origin_insert, slot_var_insert};
+
+import verify.termination_zir_theta_step.{
+  add_unique_int,
+  copy_val_state,
+  step_theta_prim,
+  theta_frame_with_locals,
+  theta_frame_with_models,
+  theta_frame_with_preds,
+};
+
+import verify.termination_zir_theta_types.{
+  ThetaContPath,
+  ThetaFrame,
+  ThetaSlot,
+  ZirThetaInfo,
+  theta_frame_empty,
+};
+
+import verify.termination_zir_theta_branches.{GammaOutEntry, expand_theta_gamma};
+
+/// Optional [GammaOutEntry] wrapper avoiding bare `#none` mixed with heap values.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: matched [GammaOutEntry] when [has] is `true`.
+local struct OptGammaOutEntry { has: bool, val: GammaOutEntry }
+
+/// Updated symbolic state returned by [step_theta_node].
+///
+/// ## Fields
+/// - [frame]: updated [ThetaFrame].
+/// - [arena]: updated [AffineArena].
+/// - [gamma_outs]: updated region-local `Gamma` output table.
+local struct StepNodeRes { frame: ThetaFrame, arena: AffineArena, gamma_outs: [GammaOutEntry] }
+
+/// Returns a default [GammaOutEntry] for safe indexing fallbacks.
+///
+/// ## Returns
+/// Empty default with negative ids.
+local gamma_out_default() -> GammaOutEntry = GammaOutEntry(
+  vid: -1,
+  nid: -1,
+  out_idx: -1,
+  pred: -1,
+  fwd: [],
+  brs: [],
+);
+
+/// Looks up [vid] in the region-local [entries] table.
+///
+/// ## Params
+/// - [entries]: active `Gamma` output table.
+/// - [vid]: SSA value id to query.
+///
+/// ## Returns
+/// [OptGammaOutEntry] carrying the latest entry for [vid], or `has: false`.
+local gamma_outs_get(entries: [GammaOutEntry], vid: int) -> OptGammaOutEntry {
+  def_g = gamma_out_default();
+  st = loop i {
+    initial .found = false;
+    initial .val = def_g;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_g;
+    if e.vid == vid {
+      found' = true;
+      val' = e;
+    };
+  };
+  OptGammaOutEntry(has: st.found, val: st.val)
+}
+
+/// Inserts or updates [entry] keyed by `entry.vid` in [entries].
+///
+/// ## Params
+/// - [entries]: active `Gamma` output table.
+/// - [entry]: new `Gamma` output record.
+///
+/// ## Returns
+/// Updated table.
+local gamma_outs_insert(entries: [GammaOutEntry], entry: GammaOutEntry) -> [GammaOutEntry] {
+  def_g = gamma_out_default();
+  pos = loop i {
+    initial .idx = -1;
+    while i < entries.len && idx < 0;
+    e = entries[i] else #outOfBounds -> def_g;
+    if e.vid == entry.vid {
+      idx' = i;
+    };
+  }.idx;
+  if pos >= 0 && pos < entries.len { entries.set(pos, entry) else #outOfBounds -> [] } else {
+    entries.push(entry)
+  }
+}
+
+/// Pops the last frame from a [ThetaFrame] worklist stack (`LIFO`).
+///
+/// ## Params
+/// - [work]: active worklist stack.
+///
+/// ## Returns
+/// Prefix array of length `max(0, work.len - 1)`.
+local pop_theta_frame(work: [ThetaFrame]) -> [ThetaFrame] {
+  n = work.len;
+  if n <= 1 { [] } else {
+    def_f = theta_frame_empty(0, 0);
+    loop i {
+      initial .out: [ThetaFrame] = [];
+      while i < n - 1;
+      out' = out.push(work[i] else #outOfBounds -> def_f);
+    }.out
+  }
+}
+
+/// Builds the initial symbolic [ThetaFrame] seeded from the `Theta` body's [params].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta.rs::build_init_frame`.
+///
+/// ## Params
+/// - [body]: root `RegionId` of the `Theta` body.
+/// - [params]: loop-carried parameter `ValueId`s of [body].
+/// - [param_count]: number of loop-carried parameters.
+///
+/// ## Returns
+/// Seeded [ThetaFrame] with every parameter registered as a `#tsParam` slot and array base.
+local build_init_frame(body: int, params: [int], param_count: int) -> ThetaFrame {
+  init = theta_frame_empty(body, param_count);
+  st = loop idx {
+    initial .local_vals = init.local_vals;
+    initial .models = init.models;
+    initial .slot_origin = init.slot_origin;
+    initial .slot_var = init.slot_var;
+    initial .arr_base = init.arr_base;
+    while idx < params.len;
+    p_vid = get_int(params, idx, -1);
+    slot: ThetaSlot = #tsParam(idx);
+    local_vals' = add_unique_int(local_vals, p_vid);
+    models' = val_models_insert(models, p_vid, #vmParam(idx));
+    slot_origin' = slot_origin_insert(slot_origin, p_vid, slot);
+    slot_var' = slot_var_insert(slot_var, slot, idx);
+    arr_base' = int_map_insert(arr_base, p_vid, idx);
+  };
+  ThetaFrame(
+    region: init.region,
+    guards: init.guards,
+    fix_stops: init.fix_stops,
+    models: st.models,
+    slot_origin: st.slot_origin,
+    slot_var: st.slot_var,
+    next_var: init.next_var,
+    arr_writes: init.arr_writes,
+    arr_base: st.arr_base,
+    monotone_vals: init.monotone_vals,
+    bool_preds: init.bool_preds,
+    val_alias: init.val_alias,
+    local_vals: st.local_vals,
+    outer_inv_vars: init.outer_inv_vars,
+  )
+}
+
+/// Checks whether [results] come in exact output order from one single `Gamma` node.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta.rs::matching_single_gamma`.
+///
+/// ## Params
+/// - [results]: region exit result `ValueId`s.
+/// - [param_len]: loop parameter count (`results.len` must equal `param_len + 1`).
+/// - [gamma_outs]: region-local `Gamma` output table.
+///
+/// ## Returns
+/// [OptGammaOutEntry] carrying the first output's metadata when all outputs match.
+local matching_single_gamma(results: [int], param_len: int, gamma_outs: [GammaOutEntry]) -> OptGammaOutEntry {
+  def_g = gamma_out_default();
+  if results.len != param_len + 1 { OptGammaOutEntry(has: false, val: def_g) } else {
+    first = gamma_outs_get(gamma_outs, get_int(results, 0, -1));
+    if !first.has { OptGammaOutEntry(has: false, val: def_g) } else {
+      // Every result slot `k` must be output `k` of the exact same `Gamma` node.
+      all_match = loop k {
+        initial .ok = true;
+        while k < results.len && ok;
+        g = gamma_outs_get(gamma_outs, get_int(results, k, -1));
+        if !g.has || g.val.nid != first.val.nid || g.val.out_idx != k {
+          ok' = false;
+        };
+      }.ok;
+      if all_match then first else OptGammaOutEntry(has: false, val: def_g)
+    }
+  }
+}
+
+/// Handles `NodeKind::Const` inside a `Theta` region, tracking integer and boolean constants.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [cid]: constant pool index.
+/// - [outputs]: node output `ValueId`s.
+/// - [frame]: active `Theta` frame.
+/// - [arena]: affine expression arena.
+/// - [gamma_outs]: region-local `Gamma` output table.
+///
+/// ## Returns
+/// [StepNodeRes] carrying updated frame and arena.
+local step_theta_const(
+  module: ZirModule,
+  cid: int,
+  outputs: [int],
+  frame: ThetaFrame,
+  arena: AffineArena,
+  gamma_outs: [GammaOutEntry],
+) -> StepNodeRes {
+  if cid >= 0 && cid < module.consts.len && outputs.len > 0 {
+    def_cv: ConstVal = #unit;
+    out = get_int(outputs, 0, -1);
+    cv: ConstVal = module.consts[cid] else #outOfBounds -> def_cv;
+    match cv {
+      #int(n) -> {
+        pr = affine_arena_push_const(arena, n);
+        f1 = theta_frame_with_models(frame, val_models_insert(frame.models, out, #vmAffine(pr.id)));
+        StepNodeRes(frame: f1, arena: pr.arena, gamma_outs:)
+      },
+      #bool(b) -> {
+        f1 = theta_frame_with_preds(frame, bool_preds_insert(frame.bool_preds, out, #bpConst(b)));
+        StepNodeRes(frame: f1, arena:, gamma_outs:)
+      },
+      _ -> StepNodeRes(frame:, arena:, gamma_outs:),
+    }
+  } else { StepNodeRes(frame:, arena:, gamma_outs:) }
+}
+
+/// Executes symbolic transfer for one ZIR `NodeId` [nid] inside a `Theta` region.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta.rs::step_theta_node`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [nid]: node index to step.
+/// - [frame]: active `Theta` frame.
+/// - [arena]: affine expression arena.
+/// - [gamma_outs]: region-local `Gamma` output table.
+///
+/// ## Returns
+/// [StepNodeRes] carrying updated frame, arena, and `Gamma` output table.
+local step_theta_node(
+  module: ZirModule,
+  nid: int,
+  frame: ThetaFrame,
+  arena: AffineArena,
+  gamma_outs: [GammaOutEntry],
+) -> StepNodeRes {
+  if nid < 0 || nid >= module.nodes.len { StepNodeRes(frame:, arena:, gamma_outs:) } else {
+    def_nd = zir_empty_node();
+    def_reg = zir_empty_region();
+    node = module.nodes[nid] else #outOfBounds -> def_nd;
+    inputs = zir_inputs_or_empty(module, nid);
+    outputs = zir_outputs_or_empty(module, nid);
+    // Mark all outputs of this node as locally defined inside the `Theta` body.
+    lv = loop i {
+      initial .acc = frame.local_vals;
+      while i < outputs.len;
+      acc' = add_unique_int(acc, get_int(outputs, i, -1));
+    }.acc;
+    f0 = theta_frame_with_locals(frame, lv);
+    match node.kind {
+      #loadParam(index) -> {
+        f1 = if node.region >= 0 && node.region < module.regions.len && outputs.len > 0 {
+          reg = module.regions[node.region] else #outOfBounds -> def_reg;
+          if index >= 0 && index < reg.params.len {
+            copy_val_state(f0, get_int(reg.params, index, -1), get_int(outputs, 0, -1))
+          } else { f0 }
+        } else { f0 };
+        StepNodeRes(frame: f1, arena:, gamma_outs:)
+      },
+      #constVal(cid) -> step_theta_const(module, cid, outputs, f0, arena, gamma_outs),
+      #prim(op) -> {
+        sr = step_theta_prim(op, inputs, outputs, f0, arena);
+        StepNodeRes(frame: sr.frame, arena: sr.arena, gamma_outs:)
+      },
+      #gamma(branches) -> if inputs.len > 0 {
+        pred = get_int(inputs, 0, -1);
+        fwd = slice_ints(inputs, 1, inputs.len);
+        brs = zir_regions_or_empty(module, branches);
+        go1 = loop i {
+          initial .go = gamma_outs;
+          while i < outputs.len;
+          out = get_int(outputs, i, -1);
+          go' = gamma_outs_insert(go, GammaOutEntry(vid: out, nid:, out_idx: i, pred:, fwd:, brs:));
+        }.go;
+        StepNodeRes(frame: f0, arena:, gamma_outs: go1)
+      } else { StepNodeRes(frame: f0, arena:, gamma_outs:) },
+      _ -> StepNodeRes(frame: f0, arena:, gamma_outs:),
+    }
+  }
+}
+
+/// Iteratively extracts all continuation paths (`cont != ConstVal::Bool(false)`) of a ZIR `NodeKind::Theta`
+/// loop body [body].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta.rs::extract_theta_info`. Explores up to
+/// `MAX_THETA_PATHS` (`256`) frames using an explicit LIFO stack.
+///
+/// ## Params
+/// - [module]: ZIR module containing the `Theta` region hierarchy.
+/// - [body]: `RegionId` of the `Theta` body.
+///
+/// ## Returns
+/// Extracted [ZirThetaInfo] summary (with `path_overflow: true` on missing/empty region or path limit
+/// overflow).
+extract_theta_info(module: ZirModule, body: int) -> ZirThetaInfo {
+  if body < 0 || body >= module.regions.len {
+    ZirThetaInfo(param_count: 0, path_overflow: true, cont_paths: [])
+  } else {
+    def_reg = zir_empty_region();
+    def_f = theta_frame_empty(0, 0);
+    root_reg = module.regions[body] else #outOfBounds -> def_reg;
+    param_count = root_reg.params.len;
+    init_work = [build_init_frame(body, root_reg.params, param_count)];
+    // Iterative LIFO worklist capped at `MAX_THETA_PATHS = 256`.
+    st = loop {
+      initial arena = affine_arena_new();
+      initial work = init_work;
+      initial visited = 0;
+      initial .path_overflow = false;
+      initial stopped = false;
+      initial .cont_paths: [ThetaContPath] = [];
+      while work.len > 0 && !stopped;
+      frame = work[work.len - 1] else #outOfBounds -> def_f;
+      rest_work = pop_theta_frame(work);
+      next_vis = visited + 1;
+      if next_vis > 256 || cont_paths.len + rest_work.len >= 256 {
+        path_overflow' = true;
+        stopped' = true;
+        visited' = next_vis;
+        work' = rest_work;
+      } else if frame.region < 0 || frame.region >= module.regions.len {
+        path_overflow' = true;
+        visited' = next_vis;
+        work' = rest_work;
+      } else {
+        reg = module.regions[frame.region] else #outOfBounds -> def_reg;
+        if reg.results.len == 0 {
+          path_overflow' = true;
+          visited' = next_vis;
+          work' = rest_work;
+        } else {
+          // Step every RVSDG node in `reg.nodes` in topological order.
+          stepped = loop ni {
+            initial .fr = frame;
+            initial .ar = arena;
+            initial .go: [GammaOutEntry] = [];
+            while ni < reg.nodes.len;
+            nid = get_int(reg.nodes, ni, -1);
+            res = step_theta_node(module, nid, fr, ar, go);
+            fr' = res.frame;
+            ar' = res.arena;
+            go' = res.gamma_outs;
+          };
+          mg = matching_single_gamma(reg.results, param_count, stepped.go);
+          if mg.has {
+            work' = expand_theta_gamma(module, stepped.fr, mg.val, rest_work);
+          } else {
+            leaf = finalize_theta_leaf(stepped.fr, stepped.ar, reg.results, param_count);
+            if leaf.has {
+              cont_paths' = cont_paths.push(leaf.val);
+            };
+            work' = rest_work;
+          };
+          arena' = stepped.ar;
+          visited' = next_vis;
+        };
+      };
+    };
+    ZirThetaInfo(param_count:, path_overflow: st.path_overflow, cont_paths: st.cont_paths)
+  }
+}

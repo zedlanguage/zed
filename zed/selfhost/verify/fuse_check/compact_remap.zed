@@ -1,0 +1,288 @@
+//! Node-kind and metadata remappers backing `verify.fuse_check.compact_emit`.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/compact.rs
+//!
+//! Submodule of `verify.fuse_check.compact` mirroring `remap_edge_fact`, `remap_node_kind`, and
+//! `remap_metadata` from `crates/zed-verify/src/fuse_check/compact.rs`.
+
+import ds.id.{fill_bools, set_bool};
+
+import intern.interner.{SymId};
+
+import verify.fuse_check.index_base.{else_arms_slice, gamma_brs, remap_info_empty};
+
+import verify.fuse_check.index_edits.{EditBatch};
+
+import verify.fuse_check.zir_eq.{value_keypath_empty};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+import zir.keypath.{KeyPath, KeyStep, ValueKeyPath};
+
+/// Pre-to-post dense arena ID mappings computed in Pass 1 of compaction.
+///
+/// Uses `-1` for unreachable/dropped entries.
+///
+/// ## Fields
+/// - [region_map]: Dense `old RegionId -> new RegionId` (`-1` if dead).
+/// - [node_map]: Dense `old NodeId -> new NodeId` (`-1` if dead).
+/// - [value_map]: Dense `old ValueId -> new ValueId` (`-1` if dead).
+/// - [reachable_regions]: BFS-ordered live `old RegionId` list.
+struct CompactMaps { region_map: [int], node_map: [int], value_map: [int], reachable_regions: [int] }
+
+/// Pair returning updated output [ZirModule] and remapped [NodeKind].
+///
+/// ## Fields
+/// - [out]: Extended output [ZirModule] (pools appended).
+/// - [kind]: Remapped [NodeKind].
+struct RemapKindOut { out: ZirModule, kind: NodeKind }
+
+/// Pair returning updated output [ZirModule] and remapped region-pool [IdSpan].
+///
+/// ## Fields
+/// - [out]: Extended output [ZirModule].
+/// - [span]: New [IdSpan] inside `out.region_pool`.
+struct RemapSpanOut { out: ZirModule, span: IdSpan }
+
+/// Remaps a `RegionId` through `maps.region_map`, keeping [r] if unmapped.
+///
+/// ## Params
+/// - [maps]: Computed [CompactMaps].
+/// - [r]: Old `RegionId`.
+///
+/// ## Returns
+/// New `RegionId`.
+compact_map_reg_id(maps: CompactMaps, r: int) -> int {
+  nr = get_int(maps.region_map, r, -1);
+  if nr >= 0 then nr else r
+}
+
+/// Remaps `AliasClass::Region(old_r)` through [region_map], clearing dead regions to `#unknown`.
+///
+/// Mirrors `compact::remap_edge_fact`.
+///
+/// ## Params
+/// - [fact]: Original [EdgeFact].
+/// - [region_map]: Dense `old -> new` region map.
+///
+/// ## Returns
+/// Updated [EdgeFact].
+remap_edge_fact(fact: EdgeFact, region_map: [int]) -> EdgeFact = match fact.alias {
+  #region(old_r) -> {
+    nr = get_int(region_map, old_r, -1);
+    new_alias = if nr >= 0 then #region(nr) else #unknown;
+    EdgeFact(
+      ty: fact.ty,
+      domain: fact.domain,
+      alias: new_alias,
+      purity: fact.purity,
+      cost: fact.cost,
+      fact_addr: fact.fact_addr,
+    )
+  },
+  _ -> fact,
+};
+
+/// Remaps a slice of region IDs from `m.region_pool` into `out.region_pool`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [branches]: Source pool [IdSpan].
+/// - [maps]: Computed [CompactMaps].
+/// - [out]: Output [ZirModule].
+///
+/// ## Returns
+/// [RemapSpanOut] with updated [ZirModule] and new pool [IdSpan].
+local remap_region_span(m: ZirModule, branches: IdSpan, maps: CompactMaps, out: ZirModule) -> RemapSpanOut {
+  brs = gamma_brs(m, branches);
+  start = out.region_pool.len;
+  rpool1 = loop i {
+    initial rp = out.region_pool;
+    while i < brs.len;
+    rp' = rp.push(compact_map_reg_id(maps, get_int(brs, i, -1)));
+    rp
+  };
+  span_len = rpool1.len - start;
+  out1 = out with { region_pool = rpool1 };
+  RemapSpanOut(out: out1, span: IdSpan(start:, len: span_len))
+}
+
+/// Remaps all child-region handles inside [kind] into [out]'s pools.
+///
+/// Mirrors `compact::remap_node_kind` and also remaps `#parFork` and `#dagSchedule`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [kind]: Original [NodeKind].
+/// - [maps]: Computed [CompactMaps].
+/// - [out]: Output [ZirModule].
+///
+/// ## Returns
+/// [RemapKindOut] carrying updated [ZirModule] and remapped [NodeKind].
+remap_node_kind(
+  m: ZirModule,
+  kind: NodeKind,
+  maps: CompactMaps,
+  out: ZirModule,
+) -> RemapKindOut = match kind {
+  #lambda(body, pc, rc) -> RemapKindOut(out:, kind: #lambda(compact_map_reg_id(maps, body), pc, rc)),
+  #theta(body) -> RemapKindOut(out:, kind: #theta(compact_map_reg_id(maps, body))),
+  #gamma(brs) -> {
+    rs = remap_region_span(m, brs, maps, out);
+    RemapKindOut(out: rs.out, kind: #gamma(rs.span))
+  },
+  #parBool(op, fs, brs) -> {
+    rs = remap_region_span(m, brs, maps, out);
+    RemapKindOut(out: rs.out, kind: #parBool(op, fs, rs.span))
+  },
+  #parFork(jm, fm, mask, brs) -> {
+    rs = remap_region_span(m, brs, maps, out);
+    RemapKindOut(out: rs.out, kind: #parFork(jm, fm, mask, rs.span))
+  },
+  #dagSchedule(fm, chunks, sidx) -> {
+    rs = remap_region_span(m, chunks, maps, out);
+    RemapKindOut(out: rs.out, kind: #dagSchedule(fm, rs.span, sidx))
+  },
+  #elseHandle(body, arms_span, def_arm) -> {
+    arms = else_arms_slice(m, arms_span);
+    start = out.else_arm_pool.len;
+    apool1 = loop i {
+      initial ap = out.else_arm_pool;
+      while i < arms.len;
+      arm = arms[i] else #outOfBounds -> ElseArm(atom: SymId(raw: 0), handler: -1);
+      ap' = ap.push(ElseArm(atom: arm.atom, handler: compact_map_reg_id(maps, arm.handler)));
+      ap
+    };
+    span_len = apool1.len - start;
+    new_def: #some(int) | #none = match def_arm {
+      #none -> #none,
+      #some(dr) -> #some(compact_map_reg_id(maps, dr)),
+    };
+    out1 = out with { else_arm_pool = apool1 };
+    new_body = compact_map_reg_id(maps, body);
+    RemapKindOut(out: out1, kind: #elseHandle(new_body, IdSpan(start:, len: span_len), new_def))
+  },
+  other -> RemapKindOut(out:, kind: other),
+};
+
+/// Resolves [v] through the flattened `batch.subst` table and then `maps.value_map`.
+///
+/// Mirrors the `map_live` closure of `compact::remap_metadata`.
+///
+/// ## Params
+/// - [batch]: Flattened [EditBatch].
+/// - [maps]: Computed [CompactMaps].
+/// - [v]: Old `ValueId`.
+///
+/// ## Returns
+/// `#some(new ValueId)` when the resolved value survived, otherwise `#none`.
+local map_live(batch: EditBatch, maps: CompactMaps, v: int) -> #some(int) | #none {
+  sub = get_int(batch.subst, v, -1);
+  // A substituted value resolves to its root before the dense value map is consulted.
+  resolved = if sub >= 0 then sub else v;
+  mapped = get_int(maps.value_map, resolved, -1);
+  if mapped >= 0 then #some(mapped) else #none
+}
+
+/// Remaps one [ValueKeyPath] into compacted value coordinates.
+///
+/// The annotated value maps through `maps.value_map` directly; the source and every `#dynamicKey` step map
+/// through [map_live]. Any dropped dependency drops the whole keypath.
+///
+/// ## Params
+/// - [batch]: Flattened [EditBatch].
+/// - [maps]: Computed [CompactMaps].
+/// - [kp]: Source [ValueKeyPath].
+///
+/// ## Returns
+/// `#some(remapped keypath)` or `#none` when it does not survive.
+local remap_one_keypath(batch: EditBatch, maps: CompactMaps, kp: ValueKeyPath) -> #some(ValueKeyPath)
+  | #none {
+  new_val = get_int(maps.value_map, kp.value, -1);
+  src_st = match kp.source {
+    #none -> (true, #none),
+    #some(s) -> match map_live(batch, maps, s) { #some(ns) -> (true, #some(ns)), #none -> (false, #none) },
+  };
+  (src_ok, new_src) = src_st;
+  if new_val < 0 || !src_ok { #none } else {
+    st = loop i {
+      initial steps: [KeyStep] = [];
+      initial valid = true;
+      while i < kp.keypath.steps.len && valid;
+      step = kp.keypath.steps[i] else #outOfBounds -> #rank(0);
+      match step {
+        #dynamicKey(v) -> match map_live(batch, maps, v) {
+          #some(nv) -> {
+            steps' = steps.push(#dynamicKey(nv));
+          },
+          #none -> {
+            valid' = false;
+          },
+        },
+        other -> {
+          steps' = steps.push(other);
+        },
+      };
+      {
+        .steps = steps;
+        .valid = valid;
+      }
+    };
+    if st.valid {
+      #some(
+        ValueKeyPath(
+          value: new_val,
+          source: new_src,
+          transform: kp.transform,
+          keypath: KeyPath(steps: st.steps),
+          origin: kp.origin,
+        ),
+      )
+    } else { #none }
+  }
+}
+
+/// Remaps surviving `NodeRemapInfo` and [ValueKeyPath] metadata into [out].
+///
+/// Mirrors `compact::remap_metadata`: remap records are deduplicated per new `NodeId`, and keypaths survive
+/// only when their value, source, and dynamic-key dependencies all survive.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [batch]: Flattened [EditBatch].
+/// - [maps]: Computed [CompactMaps].
+/// - [out]: Materialized output [ZirModule].
+///
+/// ## Returns
+/// Output [ZirModule] with remapped `remaps` and `keypaths`.
+remap_metadata(m: ZirModule, batch: EditBatch, maps: CompactMaps, out: ZirModule) -> ZirModule {
+  res = loop i {
+    initial seen = fill_bools(out.nodes.len, false);
+    initial remaps = out.remaps;
+    while i < m.remaps.len;
+    info = m.remaps[i] else #outOfBounds -> remap_info_empty();
+    new_nid = get_int(maps.node_map, info.node, -1);
+    if new_nid >= 0 && new_nid < seen.len && !get_bool(seen, new_nid, true) {
+      seen' = set_bool(seen, new_nid, true);
+      remaps' = remaps.push(info with { node = new_nid });
+    };
+    {
+      .seen = seen;
+      .remaps = remaps;
+    }
+  };
+  kps = loop i {
+    initial acc = out.keypaths;
+    while i < m.keypaths.len;
+    kp = m.keypaths[i] else #outOfBounds -> value_keypath_empty();
+    acc' = match remap_one_keypath(batch, maps, kp) { #some(nk) -> acc.push(nk), #none -> acc };
+    acc
+  };
+  out with { remaps = res.remaps, keypaths = kps }
+}

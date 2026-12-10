@@ -1,0 +1,362 @@
+//! Ancestor-dirtying iterative region fuse-safety checker.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/guards.rs
+//!
+//! Submodule of `verify.fuse_check.guards` mirroring `check_region_fuse_safe`, `check_node_fuse_safe`, and
+//! `apply_is_fuse_safe` from `crates/zed-verify/src/fuse_check/guards.rs`. Skips clean regions in `O(1)`
+//! using `VerifyPurityCache.region_plain_fuse_safe`.
+
+import verify.fuse_check.error.{FuseCheckError, replay_mismatch};
+
+import verify.fuse_check.guards_base.{lambda_body_of_core, static_failure_atom_core};
+
+import verify.fuse_check.guards_type.{type_admits_atom};
+
+import verify.fuse_check.index.{VerifyIndex, idx_region_parent};
+
+import verify.fuse_check.index_base.{collect_child_regions, gamma_brs, node_ins, node_outs};
+
+import verify.fuse_check.purity_prim.{node_pure_total_with_tables};
+
+import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty};
+
+import zir.arr.{concat_ints, get_bool, get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{ApplyTarget};
+
+/// Internal loop status for per-output and per-region fuse-safety checks.
+///
+/// ## Fields
+/// - [ok]: `true` while no error has occurred.
+/// - [err]: First [FuseCheckError] when `ok == false`.
+struct FuseSafeStatus { ok: bool, err: FuseCheckError }
+
+/// Internal loop state while scanning one region's nodes inside `check_region_fuse_safe`.
+///
+/// ## Fields
+/// - [stk]: Updated pending child-region stack.
+/// - [ok]: `true` while all visited nodes passed.
+/// - [err]: First [FuseCheckError] when `ok == false`.
+struct RegionScanState { stk: [int], ok: bool, err: FuseCheckError }
+
+/// Marks [start_rid] and its ancestors up to [root] inside the [dirty] map.
+///
+/// ## Params
+/// - [idx]: Built [VerifyIndex].
+/// - [root]: Stop ancestor `RegionId`.
+/// - [start_rid]: Starting `RegionId`.
+/// - [dirty]: Current dirty-region membership map.
+///
+/// ## Returns
+/// Updated dirty-region map.
+local mark_ancestors_dirty(idx: VerifyIndex, root: int, start_rid: int, dirty: Map(int, bool)) -> Map(
+  int,
+  bool,
+) = loop {
+  initial rid = start_rid;
+  initial dm = dirty;
+  initial done = false;
+  while !done && rid >= 0;
+  already = dm.get(rid) else #notFound -> false;
+  if already {
+    done' = true;
+  } else {
+    dm' = dm.set(rid, true);
+    if rid == root {
+      done' = true;
+    } else {
+      match idx_region_parent(idx, rid) {
+        #some(p) -> {
+          rid' = p;
+        },
+        #none -> {
+          done' = true;
+        },
+      };
+    };
+  };
+  dm
+};
+
+/// Marks ancestors of every node in [nids] dirty up to [root].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [root]: Stop ancestor `RegionId`.
+/// - [nids]: Whitelisted `NodeId` slice.
+/// - [dirty]: Current dirty-region map.
+///
+/// ## Returns
+/// Updated dirty-region map.
+local mark_nodes_dirty(m: ZirModule, idx: VerifyIndex, root: int, nids: [int], dirty: Map(int, bool)) -> Map(
+  int,
+  bool,
+) = loop i {
+  initial dm = dirty;
+  while i < nids.len;
+  nid = get_int(nids, i, -1);
+  if nid >= 0 && nid < m.nodes.len {
+    nd = m.nodes[nid] else #outOfBounds -> node_empty();
+    dm' = mark_ancestors_dirty(idx, root, nd.region, dm);
+  };
+  dm
+};
+
+/// Builds a `Map(int, bool)` membership set from an integer slice.
+///
+/// ## Params
+/// - [ids]: Element list.
+///
+/// ## Returns
+/// Membership map mapping every element of [ids] to `true`.
+local int_set_from(ids: [int]) -> Map(int, bool) = loop i {
+  initial s: Map(int, bool) = Map();
+  while i < ids.len;
+  s' = s.set(get_int(ids, i, -1), true);
+  s
+};
+
+/// Returns `true` iff a `#apply` node with [target] invokes a non-failing callable.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [nid]: `#apply` `NodeId`.
+/// - [target]: Direct or indirect [ApplyTarget].
+///
+/// ## Returns
+/// `true` iff target callee body cannot fail.
+local apply_is_fuse_safe(
+  m: ZirModule,
+  idx: VerifyIndex,
+  nid: int,
+  target: ApplyTarget,
+) -> bool = match target {
+  #direct(fid) -> if fid >= 0 && fid < m.funcs.len {
+    fn_def = m.funcs[fid] else #outOfBounds -> func_def_empty();
+    get_bool(idx.purity.region_cannot_fail, fn_def.body, false)
+  } else { false },
+  #indirect -> {
+    ins = node_ins(m, nid);
+    if ins.len == 0 { false } else {
+      match lambda_body_of_core(m, idx.core, get_int(ins, 0, -1)) {
+        #some(body) -> get_bool(idx.purity.region_cannot_fail, body, false),
+        #none -> false,
+      }
+    }
+  },
+};
+
+/// Checks all output edges of node [nid] for presence of edge facts and unhandled atoms.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [nid]: Target `NodeId`.
+/// - [is_special]: `true` when [nid] is whitelisted in `allowed_prims`.
+/// - [step_idx]: Rewrite step index for diagnostics.
+///
+/// ## Returns
+/// [FuseSafeStatus] indicating whether outputs passed.
+local check_node_outputs_safe(
+  m: ZirModule,
+  idx: VerifyIndex,
+  nid: int,
+  is_special: bool,
+  step_idx: int,
+) -> FuseSafeStatus {
+  outs = node_outs(m, nid);
+  loop i {
+    initial ok = true;
+    initial err: FuseCheckError = replay_mismatch(step_idx, "missing edge fact");
+    while i < outs.len && ok;
+    ov = get_int(outs, i, -1);
+    if ov < 0 || ov >= m.edge_facts.len {
+      ok' = false;
+      err' = replay_mismatch(step_idx, "missing edge fact in fused region");
+    } else if !is_special {
+      ef = m.edge_facts[ov] else #outOfBounds -> edge_fact_unknown();
+      has_atom = !(static_failure_atom_core(m, idx.core, ov) is #none);
+      if has_atom || type_admits_atom(ef.ty) {
+        ok' = false;
+        err' = replay_mismatch(step_idx, "fused loop body emits unhandled failure atom");
+      };
+    };
+    FuseSafeStatus(ok:, err:)
+  }
+}
+
+/// Validates one node inside a fused loop body and appends its child regions to [child_stack].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [nid]: Target `NodeId`.
+/// - [allowed_prims]: Whitelisted structural primitive `NodeId` set.
+/// - [allowed_else]: Whitelisted `#elseHandle` `NodeId` set.
+/// - [allow_inner_theta]: Optional whitelisted inner `#theta` body `RegionId`.
+/// - [step_idx]: Rewrite step index for diagnostics.
+/// - [child_stack]: Active region worklist.
+///
+/// ## Returns
+/// `#ok(next_stack)` or `#err(FuseCheckError)`.
+local check_node_fuse_safe(
+  m: ZirModule,
+  idx: VerifyIndex,
+  nid: int,
+  allowed_prims: Map(int, bool),
+  allowed_else: Map(int, bool),
+  allow_inner_theta: #some(int) | #none,
+  step_idx: int,
+  child_stack: [int],
+) -> #ok([int]) | #err(FuseCheckError) = if nid < 0 || nid >= m.nodes.len {
+  #err(replay_mismatch(step_idx, "missing node during fuse-safety check"))
+} else {
+  is_special = allowed_prims.get(nid) else #notFound -> false;
+  is_else = allowed_else.get(nid) else #notFound -> false;
+  out_chk = check_node_outputs_safe(m, idx, nid, is_special, step_idx);
+  if !out_chk.ok { #err(out_chk.err) } else {
+    nd = m.nodes[nid] else #outOfBounds -> node_empty();
+    bad_node = replay_mismatch(step_idx, "non-total or unsupported node inside fused loop body");
+    match nd.kind {
+      #returnNode -> #ok(child_stack),
+      #constVal(_) -> #ok(child_stack),
+      #loadParam(_) -> #ok(child_stack),
+      #lambda(body, _, _) -> #ok(child_stack.push(body)),
+      #theta(body) -> {
+        theta_ok = match allow_inner_theta { #some(tb) -> tb == body, #none -> false };
+        if theta_ok then #ok(child_stack.push(body)) else #err(bad_node)
+      },
+      #gamma(brs) -> #ok(concat_ints(child_stack, gamma_brs(m, brs))),
+      #elseHandle(_, _, _) -> if is_else {
+        #ok(concat_ints(child_stack, collect_child_regions(m, nid)))
+      } else { #err(#missingNotFoundHandler(nid)) },
+      #apply(tgt) -> if apply_is_fuse_safe(m, idx, nid, tgt) { #ok(child_stack) } else { #err(bad_node) },
+      #prim(_) -> {
+        pure = node_pure_total_with_tables(
+          m,
+          idx.core,
+          nid,
+          idx.purity.region_pure_total,
+          idx.purity.region_cannot_fail,
+        );
+        if is_special || pure then #ok(child_stack) else #err(bad_node)
+      },
+      _ -> #err(bad_node),
+    }
+  }
+};
+
+/// Scans every node in region [rid] against the fuse-safety rules, pushing child regions.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [rid]: Current `RegionId`.
+/// - [prim_set]: Whitelisted primitive set.
+/// - [else_set]: Whitelisted `#elseHandle` set.
+/// - [allow_inner_theta]: Optional whitelisted inner `#theta` body.
+/// - [step_idx]: Rewrite step index.
+/// - [rest]: Remaining worklist stack.
+///
+/// ## Returns
+/// [RegionScanState] after inspecting all nodes in [rid].
+local scan_region_fuse_safe(
+  m: ZirModule,
+  idx: VerifyIndex,
+  rid: int,
+  prim_set: Map(int, bool),
+  else_set: Map(int, bool),
+  allow_inner_theta: #some(int) | #none,
+  step_idx: int,
+  rest: [int],
+) -> RegionScanState {
+  reg = m.regions[rid] else #outOfBounds -> region_empty();
+  loop ni {
+    initial stk = rest;
+    initial ok = true;
+    initial err: FuseCheckError = replay_mismatch(step_idx, "fuse-safety");
+    while ni < reg.nodes.len && ok;
+    nid = get_int(reg.nodes, ni, -1);
+    match check_node_fuse_safe(m, idx, nid, prim_set, else_set, allow_inner_theta, step_idx, stk) {
+      #ok(next_stk) -> {
+        stk' = next_stk;
+      },
+      #err(e) -> {
+        ok' = false;
+        err' = e;
+      },
+    };
+    RegionScanState(stk:, ok:, err:)
+  }
+}
+
+/// Verifies that [root] and all nested child regions are pure, port-free, and failure-safe.
+///
+/// Uses `O(1)` memoized answers from `idx.purity.region_plain_fuse_safe` on clean regions. Mirrors
+/// `guards::check_region_fuse_safe`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [root]: Loop body `RegionId` to audit.
+/// - [allowed_prims]: Whitelisted structural primitive `NodeId`s.
+/// - [allowed_else]: Whitelisted `#elseHandle` `NodeId`s.
+/// - [allow_inner_theta]: Optional whitelisted inner `#theta` body for `FlatMap`.
+/// - [step_idx]: Rewrite step index for diagnostics.
+///
+/// ## Returns
+/// `#ok` or `#err(FuseCheckError)`.
+check_region_fuse_safe_impl(
+  m: ZirModule,
+  idx: VerifyIndex,
+  root: int,
+  allowed_prims: [int],
+  allowed_else: [int],
+  allow_inner_theta: #some(int) | #none,
+  step_idx: int,
+) -> #ok | #err(FuseCheckError) {
+  dirty0 = mark_nodes_dirty(m, idx, root, allowed_prims, Map());
+  dirty1 = mark_nodes_dirty(m, idx, root, allowed_else, dirty0);
+  dirty = match allow_inner_theta {
+    #some(tb) -> mark_ancestors_dirty(idx, root, tb, dirty1),
+    #none -> dirty1,
+  };
+  prim_set = int_set_from(allowed_prims);
+  else_set = int_set_from(allowed_else);
+  res = loop {
+    initial stack = [root];
+    initial ok = true;
+    initial err: FuseCheckError = replay_mismatch(step_idx, "fuse-safety");
+    while stack.len > 0 && ok;
+    match stack.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, rid) -> {
+        is_dirty = dirty.get(rid) else #notFound -> false;
+        if !is_dirty && get_bool(idx.purity.region_plain_fuse_safe, rid, false) {
+          stack' = rest;
+        } else if rid < 0 || rid >= m.regions.len {
+          stack' = rest;
+          ok' = false;
+          err' = replay_mismatch(step_idx, "missing region during fuse-safety check");
+        } else {
+          scan = scan_region_fuse_safe(m, idx, rid, prim_set, else_set, allow_inner_theta, step_idx, rest);
+          stack' = scan.stk;
+          if !scan.ok {
+            ok' = false;
+            err' = scan.err;
+          };
+        };
+      },
+    };
+    FuseSafeStatus(ok:, err:)
+  };
+  if res.ok then #ok else #err(res.err)
+}

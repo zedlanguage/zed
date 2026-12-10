@@ -1,0 +1,230 @@
+//! Core types, constants, and linear `RC=1` array primitives for `RegionNodeTree`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/btree_seq.rs
+//!
+//! Supporting submodule of `verify.law_replay.btree_seq` containing the data layout and sentinel constants.
+
+import ds.id.{set_int};
+
+/// Maximum element count stored inside a single B-tree leaf before splitting (`64`).
+///
+/// ## Returns
+/// Leaf capacity threshold `64`.
+btree_max_leaf() -> int = 64;
+
+/// Maximum child count stored inside a single B-tree branch before splitting (`64`).
+///
+/// ## Returns
+/// Branch fanout threshold `64`.
+btree_max_branch() -> int = 64;
+
+/// Target chunk size used during bulk bottom-up tree construction (`32`).
+///
+/// ## Returns
+/// Initial build chunk size `32`.
+btree_build_chunk() -> int = 32;
+
+/// Sentinel parent/leaf identifier denoting absence of a parent or live leaf (`-1`).
+///
+/// ## Returns
+/// Sentinel integer `-1`.
+btree_no_parent() -> int = -1;
+
+/// Node inside a counted per-region order-statistic B-tree mirroring `BNode`.
+///
+/// ## Variants
+/// - [#leaf]: Contiguous slice of live `NodeId`s in region order.
+/// - [#branch]: Parallel `(children, counts)` arrays tracking child B-node IDs and subtree sizes.
+type BNode = #leaf([int]) | #branch([int], [int]);
+
+/// Returns an empty `#leaf([])` sentinel [BNode] for typed out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Empty leaf [BNode].
+bnode_empty() -> BNode = #leaf([]);
+
+/// Multi-region counted B-tree arena mirroring `RegionNodeTree`.
+///
+/// Maintains each reachable region's ordered live `NodeId` sequence with $O(\log |R|)$ indexed lookup, rank
+/// query, insertion before anchor, and deletion.
+///
+/// ## Fields
+/// - [nodes]: Flat arena of leaf and branch [BNode]s.
+/// - [parent]: Parent B-node index per B-node (`-1` for region roots).
+/// - [roots]: Root B-node index per `RegionId` (`-1` for unreachable regions).
+/// - [region_lens]: Current live node count per `RegionId`.
+/// - [leaf_of_node]: Owning leaf B-node index per `NodeId` (`-1` when dead/untracked).
+struct RegionNodeTree { nodes: [BNode], parent: [int], roots: [int], region_lens: [int], leaf_of_node: [int] }
+
+/// Returns an empty [RegionNodeTree] with typed empty arrays.
+///
+/// ## Returns
+/// Empty [RegionNodeTree].
+region_node_tree_empty() -> RegionNodeTree = RegionNodeTree(
+  nodes: [],
+  parent: [],
+  roots: [],
+  region_lens: [],
+  leaf_of_node: [],
+);
+
+/// Result pair returned when allocating a fresh [BNode] inside [RegionNodeTree].
+///
+/// ## Fields
+/// - [tree]: Updated [RegionNodeTree].
+/// - [id]: Allocated B-node index in `tree.nodes`.
+struct AllocBNodeOut { tree: RegionNodeTree, id: int }
+
+/// Result pair returned by mutating [RegionNodeTree] insertion or deletion operations.
+///
+/// ## Fields
+/// - [tree]: Updated [RegionNodeTree].
+/// - [ok]: `true` when the mutation succeeded, `false` when target/anchor was missing.
+struct TreeMutOut { tree: RegionNodeTree, ok: bool }
+
+/// Updates `xs[idx]` to [val] linearly at `RC=1` without retaining an alias on `#outOfBounds`.
+///
+/// ## Params
+/// - [xs]: Owned [BNode] array.
+/// - [idx]: Zero-based slot index.
+/// - [val]: Replacement [BNode].
+///
+/// ## Returns
+/// Updated [BNode] array (unchanged if [idx] is out of range).
+set_bnode(xs: [BNode], idx: int, val: BNode) -> [BNode] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Allocates a new [BNode] in [t] with parent initialized to [btree_no_parent].
+///
+/// ## Params
+/// - [t]: Current [RegionNodeTree].
+/// - [node]: Leaf or branch [BNode] to push.
+///
+/// ## Returns
+/// [AllocBNodeOut] carrying the updated tree and newly assigned B-node index.
+bnode_alloc(t: RegionNodeTree, node: BNode) -> AllocBNodeOut {
+  id = t.nodes.len;
+  next = t with { nodes = t.nodes.push(node), parent = t.parent.push(btree_no_parent()) };
+  AllocBNodeOut(tree: next, id:)
+}
+
+/// Returns the first index of [target] inside [xs], or `-1` when absent.
+///
+/// ## Params
+/// - [xs]: Integer array to scan.
+/// - [target]: Value to locate.
+///
+/// ## Returns
+/// Zero-based position, or `-1` if absent.
+array_find_int(xs: [int], target: int) -> int = loop i {
+  initial found = -1;
+  while i < xs.len && found < 0;
+  v = xs[i] else #outOfBounds -> target - 1;
+  if v == target {
+    found' = i;
+  };
+  found
+};
+
+/// Inserts [val] into [xs] at index [pos] (`0 <= pos <= xs.len`), preserving order.
+///
+/// ## Params
+/// - [xs]: Source integer array.
+/// - [pos]: Insertion index.
+/// - [val]: Value to insert.
+///
+/// ## Returns
+/// New integer array of length `xs.len + 1`.
+array_insert_int(xs: [int], pos: int, val: int) -> [int] = loop i {
+  initial out: [int] = [];
+  while i <= xs.len;
+  if i == pos {
+    out' = out.push(val);
+  } else {
+    src_i = if i < pos then i else i - 1;
+    out' = out.push(xs[src_i] else #outOfBounds -> 0);
+  };
+  out
+};
+
+/// Removes element at index [pos] from [xs], preserving order of remaining elements.
+///
+/// ## Params
+/// - [xs]: Source integer array.
+/// - [pos]: Index to drop.
+///
+/// ## Returns
+/// New integer array of length `max(0, xs.len - 1)`.
+array_remove_int(xs: [int], pos: int) -> [int] = loop i {
+  initial out: [int] = [];
+  while i < xs.len;
+  if i != pos {
+    out' = out.push(xs[i] else #outOfBounds -> 0);
+  };
+  out
+};
+
+/// Extends [xs] with [fill_val] until `xs.len >= target_len`.
+///
+/// ## Params
+/// - [xs]: Existing integer array.
+/// - [target_len]: Desired minimum length.
+/// - [fill_val]: Padding value appended for newly allocated slots.
+///
+/// ## Returns
+/// Array with length `max(xs.len, target_len)`.
+resize_ints(xs: [int], target_len: int, fill_val: int) -> [int] = loop {
+  initial out = xs;
+  while out.len < target_len;
+  out' = out.push(fill_val);
+  out
+};
+
+/// Sums all integers in [xs].
+///
+/// ## Params
+/// - [xs]: Integer slice.
+///
+/// ## Returns
+/// Exact sum of all elements.
+sum_ints(xs: [int]) -> int = loop i {
+  initial acc = 0;
+  while i < xs.len;
+  acc' = acc + (xs[i] else #outOfBounds -> 0);
+  acc
+};
+
+/// Updates leaf backpointers in [leaf_of_node] for every `NodeId` in [items] to [leaf_id].
+///
+/// ## Params
+/// - [leaf_of_node]: Current node-to-leaf table.
+/// - [items]: Node IDs now owned by [leaf_id].
+/// - [leaf_id]: Target leaf B-node index.
+///
+/// ## Returns
+/// Updated `leaf_of_node` array.
+set_leaf_owners(leaf_of_node: [int], items: [int], leaf_id: int) -> [int] = loop i {
+  initial owners = leaf_of_node;
+  while i < items.len;
+  nid = items[i] else #outOfBounds -> -1;
+  owners' = set_int(owners, nid, leaf_id);
+  owners
+};
+
+/// Updates parent backpointers in [parent] for every child B-node in [children] to [parent_id].
+///
+/// ## Params
+/// - [parent]: Current B-node parent array.
+/// - [children]: Child B-node indices.
+/// - [parent_id]: New parent B-node index.
+///
+/// ## Returns
+/// Updated `parent` array.
+set_children_parent(parent: [int], children: [int], parent_id: int) -> [int] = loop i {
+  initial ps = parent;
+  while i < children.len;
+  cid = children[i] else #outOfBounds -> -1;
+  ps' = set_int(ps, cid, parent_id);
+  ps
+};

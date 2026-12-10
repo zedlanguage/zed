@@ -1,0 +1,433 @@
+//! Strictly iterative anti-OOM canonical binary decoder for [ProofTerm].
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/decode.rs together with `verify.proof_kernel.decode_leaves`,
+//! `decode_domains`, `decode_linear`, `decode_expr`, and `decode_val` using an explicit frame stack with zero
+//! native recursion on proof depth.
+
+import verify.proof_kernel.decode_domains.{read_case_domain};
+
+import verify.proof_kernel.decode_expr.{read_expr};
+
+import verify.proof_kernel.decode_leaves.{
+  ReadTerm,
+  read_assume_term,
+  read_domain_term,
+  read_eval_term,
+  read_reflect_term,
+  read_rewrite_term,
+  read_use_term,
+};
+
+import verify.proof_kernel.decode_val.{pop_many_vals, read_val};
+
+import verify.proof_kernel.expr.{ProofExpr, ProofVal};
+
+import verify.proof_kernel.term.{
+  AssumeTerm,
+  CaseArm,
+  CaseDomain,
+  CasesTerm,
+  ChainKind,
+  ChainTerm,
+  ImpliesTerm,
+  InductionTerm,
+  ProofTerm,
+};
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{Reader, reader_byte, reader_count, reader_count_min, reader_u32v};
+
+import intern.interner.{SymId};
+
+/// Payload queued to assemble a decoded `#chain` term once its step proofs are decoded.
+///
+/// ## Fields
+/// - [kind]: Chain transitivity relation.
+/// - [claims]: Decoded intermediate claims.
+/// - [step_count]: Number of step proof terms to pop.
+struct DecChainTask { kind: ChainKind, claims: [ProofExpr], step_count: int }
+
+/// Payload queued to assemble a decoded `#cases` term once its arm values and proofs are decoded.
+///
+/// ## Fields
+/// - [on]: Decoded scrutinee expression.
+/// - [domain]: Decoded case domain.
+/// - [arm_count]: Number of `(value, proof)` arms to pop and zip.
+struct DecCasesTask { on: ProofExpr, domain: CaseDomain, arm_count: int }
+
+/// Iterative decoder worklist frame mirroring `proof_kernel::decode::TermFrame`.
+///
+/// ## Variants
+/// - [#readTerm]: Read one term head tag and schedule child subterms.
+/// - [#buildChain]: Pop `step_count` decoded terms and assemble `#chain`.
+/// - [#readCaseArmVal]: Decode one `#cases` arm [ProofVal].
+/// - [#buildCases]: Pop `arm_count` decoded terms and values and assemble `#cases`.
+/// - [#buildInduction]: Pop step and base terms and assemble `#induction`.
+/// - [#buildImplies]: Pop consequent term and assemble `#implies`.
+type TermFrame = #readTerm
+  | #buildChain(DecChainTask)
+  | #readCaseArmVal
+  | #buildCases(DecCasesTask)
+  | #buildInduction(SymId)
+  | #buildImplies(ProofExpr);
+
+/// State returned by [read_term_head].
+///
+/// ## Fields
+/// - [reader]: Advanced [Reader].
+/// - [frames]: Updated decoder worklist.
+/// - [terms]: Updated decoded term stack.
+struct TermHeadOut { reader: Reader, frames: [TermFrame], terms: [ProofTerm] }
+
+/// Decodes a `#chain` head (tag already consumed) and queues child `#readTerm` frames.
+///
+/// ## Params
+/// - [r]: [Reader] positioned right after tag `3`.
+/// - [frames]: Remaining worklist stack.
+///
+/// ## Returns
+/// `#ok({ reader, frames })` or `#err(CertError)`.
+local read_chain_head(r: Reader, frames: [TermFrame]) -> #ok({ reader: Reader, frames: [TermFrame] })
+  | #err(CertError) {
+  off = r.pos;
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(kb) -> if kb.val != 0 && kb.val != 1 { #err(#invalidTag(off, kb.val)) } else {
+      kind: ChainKind = if kb.val == 0 then #equality else #implication;
+      match reader_count_min(kb.reader, 2) {
+        #err(e) -> #err(e),
+        #ok(cc) -> {
+          c_res = loop i {
+            initial cur = cc.reader;
+            initial claims: [ProofExpr] = [];
+            initial ok = true;
+            initial err: CertError = #badMagic;
+            while i < cc.val && ok;
+            match read_expr(cur) {
+              #err(e) -> {
+                ok' = false;
+                err' = e;
+              },
+              #ok(re) -> {
+                cur' = re.reader;
+                claims' = claims.push(re.expr);
+              },
+            };
+            {
+              .ok = ok;
+              .err = err;
+              .cur = cur;
+              .claims = claims;
+            }
+          };
+          if !c_res.ok { #err(c_res.err) } else {
+            match reader_count(c_res.cur) {
+              #err(e) -> #err(e),
+              #ok(sc) -> {
+                f0 = frames.push(#buildChain(DecChainTask(kind:, claims: c_res.claims, step_count: sc.val)));
+                next_f = loop i {
+                  initial acc = f0;
+                  while i < sc.val;
+                  acc' = acc.push(#readTerm);
+                  acc
+                };
+                #ok(
+                  {
+                    .reader = sc.reader;
+                    .frames = next_f;
+                  },
+                )
+              },
+            }
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Decodes a `#cases` head (tag already consumed) and queues arm value + subproof frames.
+///
+/// ## Params
+/// - [r]: [Reader] positioned right after tag `4`.
+/// - [frames]: Remaining worklist stack.
+///
+/// ## Returns
+/// `#ok({ reader, frames })` or `#err(CertError)`.
+local read_cases_head(r: Reader, frames: [TermFrame]) -> #ok({ reader: Reader, frames: [TermFrame] })
+  | #err(CertError) = match read_expr(r) {
+  #err(e) -> #err(e),
+  #ok(re) -> match read_case_domain(re.reader) {
+    #err(e) -> #err(e),
+    #ok(cd) -> match reader_count_min(cd.reader, 2) {
+      #err(e) -> #err(e),
+      #ok(ac) -> {
+        f0 = frames.push(#buildCases(DecCasesTask(on: re.expr, domain: cd.domain, arm_count: ac.val)));
+        next_f = loop i {
+          initial acc = f0;
+          while i < ac.val;
+          // Push `#readTerm` before `#readCaseArmVal` so LIFO decodes value then proof.
+          acc' = acc.push(#readTerm).push(#readCaseArmVal);
+          acc
+        };
+        #ok(
+          {
+            .reader = ac.reader;
+            .frames = next_f;
+          },
+        )
+      },
+    },
+  },
+};
+
+/// Decodes one [ProofTerm] head tag (`0..=9`) mirroring `read_term_head`.
+///
+/// ## Params
+/// - [r]: Active [Reader].
+/// - [frames]: Remaining worklist stack.
+/// - [terms]: Decoded term stack.
+///
+/// ## Returns
+/// `#ok(TermHeadOut)` or `#err(CertError)`.
+local read_term_head(r: Reader, frames: [TermFrame], terms: [ProofTerm]) -> #ok(TermHeadOut)
+  | #err(CertError) {
+  off = r.pos;
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> if tb.val == 0 {
+      match read_eval_term(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(rt) -> #ok(TermHeadOut(reader: rt.reader, frames:, terms: terms.push(rt.term))),
+      }
+    } else if tb.val == 1 {
+      match read_domain_term(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(rt) -> #ok(TermHeadOut(reader: rt.reader, frames:, terms: terms.push(rt.term))),
+      }
+    } else if tb.val == 2 {
+      match read_rewrite_term(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(rt) -> #ok(TermHeadOut(reader: rt.reader, frames:, terms: terms.push(rt.term))),
+      }
+    } else if tb.val == 3 {
+      match read_chain_head(tb.reader, frames) {
+        #err(e) -> #err(e),
+        #ok(ch) -> #ok(TermHeadOut(reader: ch.reader, frames: ch.frames, terms:)),
+      }
+    } else if tb.val == 4 {
+      match read_cases_head(tb.reader, frames) {
+        #err(e) -> #err(e),
+        #ok(cs) -> #ok(TermHeadOut(reader: cs.reader, frames: cs.frames, terms:)),
+      }
+    } else if tb.val == 5 {
+      match reader_u32v(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(oi) -> {
+          f1 = frames.push(#buildInduction(SymId(raw: oi.val))).push(#readTerm).push(#readTerm);
+          #ok(TermHeadOut(reader: oi.reader, frames: f1, terms:))
+        },
+      }
+    } else if tb.val == 6 {
+      match read_use_term(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(rt) -> #ok(TermHeadOut(reader: rt.reader, frames:, terms: terms.push(rt.term))),
+      }
+    } else if tb.val == 7 {
+      match read_expr(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(re) -> #ok(
+          TermHeadOut(reader: re.reader, frames: frames.push(#buildImplies(re.expr)).push(#readTerm), terms:),
+        ),
+      }
+    } else if tb.val == 8 {
+      match read_reflect_term(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(rt) -> #ok(TermHeadOut(reader: rt.reader, frames:, terms: terms.push(rt.term))),
+      }
+    } else if tb.val == 9 {
+      match read_assume_term(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(rt) -> #ok(TermHeadOut(reader: rt.reader, frames:, terms: terms.push(rt.term))),
+      }
+    } else { #err(#invalidTag(off, tb.val)) },
+  }
+}
+
+/// Pops one [ProofTerm] from [stack], or fails with `#truncated(offset)`.
+///
+/// ## Params
+/// - [stack]: Decoded term stack.
+/// - [offset]: Current byte offset for error reporting.
+///
+/// ## Returns
+/// `#ok((rest, term))` or `#err(#truncated(offset))`.
+local pop_term_checked(stack: [ProofTerm], offset: int) -> #ok(([ProofTerm], ProofTerm))
+  | #err(CertError) = match stack.pop() {
+  #empty -> #err(#truncated(offset)),
+  (rest, top) -> #ok((rest, top)),
+};
+
+/// Pops trailing [n] terms from [stack], or fails with `#truncated(offset)`.
+///
+/// ## Params
+/// - [stack]: Decoded term stack.
+/// - [n]: Exact element count to pop.
+/// - [offset]: Current byte offset for error reporting.
+///
+/// ## Returns
+/// `#ok((prefix, popped))` or `#err(#truncated(offset))`.
+local pop_many_terms_checked(stack: [ProofTerm], n: int, offset: int) -> #ok(([ProofTerm], [ProofTerm]))
+  | #err(CertError) = if stack.len < n { #err(#truncated(offset)) } else {
+  start = stack.len - n;
+  #ok((stack.slice(0, start), stack.slice(start, stack.len)))
+};
+
+/// Applies one assembly frame (`#buildChain`, `#buildCases`, `#buildInduction`, `#buildImplies`).
+///
+/// ## Params
+/// - [frame]: Assembly [TermFrame].
+/// - [terms]: Decoded term stack.
+/// - [arm_vals]: Decoded `#cases` arm value stack.
+/// - [offset]: Current byte offset for truncation diagnostics.
+///
+/// ## Returns
+/// `#ok({ terms, arm_vals })` or `#err(CertError)`.
+local apply_term_build(frame: TermFrame, terms: [ProofTerm], arm_vals: [ProofVal], offset: int) -> #ok(
+  { terms: [ProofTerm], arm_vals: [ProofVal] },
+)
+  | #err(CertError) = match frame {
+  #buildChain(bc) -> match pop_many_terms_checked(terms, bc.step_count, offset) {
+    #err(e) -> #err(e),
+    #ok((prefix, steps)) -> #ok(
+      {
+        .terms = prefix.push(#chain(ChainTerm(kind: bc.kind, claims: bc.claims, steps:)));
+        .arm_vals = arm_vals;
+      },
+    ),
+  },
+  #buildCases(bc) -> match pop_many_terms_checked(terms, bc.arm_count, offset) {
+    #err(e) -> #err(e),
+    #ok((t_prefix, proofs)) -> {
+      (v_prefix, vals) = pop_many_vals(arm_vals, bc.arm_count);
+      arms = loop i {
+        initial acc: [CaseArm] = [];
+        while i < vals.len && i < proofs.len;
+        v = vals[i] else #outOfBounds -> #bool(false);
+        p = proofs[i] else #outOfBounds -> #assume(AssumeTerm(why: ""));
+        acc' = acc.push(CaseArm(value: v, body: p));
+        acc
+      };
+      #ok(
+        {
+          .terms = t_prefix.push(#cases(CasesTerm(on: bc.on, domain: bc.domain, arms:)));
+          .arm_vals = v_prefix;
+        },
+      )
+    },
+  },
+  #buildInduction(on) -> match pop_term_checked(terms, offset) {
+    #err(e) -> #err(e),
+    #ok((t1, step)) -> match pop_term_checked(t1, offset) {
+      #err(e) -> #err(e),
+      #ok((t2, base)) -> #ok(
+        {
+          .terms = t2.push(#induction(InductionTerm(on:, base:, step:)));
+          .arm_vals = arm_vals;
+        },
+      ),
+    },
+  },
+  #buildImplies(assume) -> match pop_term_checked(terms, offset) {
+    #err(e) -> #err(e),
+    #ok((t1, then_proof)) -> #ok(
+      {
+        .terms = t1.push(#implies(ImpliesTerm(assume:, then_proof:)));
+        .arm_vals = arm_vals;
+      },
+    ),
+  },
+  _ -> #ok(
+    {
+      .terms = terms;
+      .arm_vals = arm_vals;
+    },
+  ),
+};
+
+/// Strictly iterative canonical decoder for [ProofTerm] mirroring `read_proof_term`.
+///
+/// ## Params
+/// - [r]: [Reader] positioned right after the 11-byte `ZEDVCERT` header.
+///
+/// ## Returns
+/// `#ok(ReadTerm)` or `#err(CertError)`.
+read_proof_term(r: Reader) -> #ok(ReadTerm) | #err(CertError) {
+  res = loop {
+    initial cur = r;
+    initial frames: [TermFrame] = [#readTerm];
+    initial terms: [ProofTerm] = [];
+    initial arm_vals: [ProofVal] = [];
+    initial ok = true;
+    initial err: CertError = #badMagic;
+    while frames.len > 0 && ok;
+    match frames.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, frame) -> match frame {
+        #readTerm -> match read_term_head(cur, rest, terms) {
+          #err(e) -> {
+            ok' = false;
+            err' = e;
+            frames' = rest;
+          },
+          #ok(st) -> {
+            cur' = st.reader;
+            frames' = st.frames;
+            terms' = st.terms;
+          },
+        },
+        #readCaseArmVal -> {
+          frames' = rest;
+          match read_val(cur) {
+            #err(e) -> {
+              ok' = false;
+              err' = e;
+            },
+            #ok(rv) -> {
+              cur' = rv.reader;
+              arm_vals' = arm_vals.push(rv.val);
+            },
+          };
+        },
+        other -> {
+          frames' = rest;
+          match apply_term_build(other, terms, arm_vals, cur.pos) {
+            #err(e) -> {
+              ok' = false;
+              err' = e;
+            },
+            #ok(st) -> {
+              terms' = st.terms;
+              arm_vals' = st.arm_vals;
+            },
+          };
+        },
+      },
+    };
+    {
+      .ok = ok;
+      .err = err;
+      .cur = cur;
+      .terms = terms;
+    }
+  };
+  if !res.ok { #err(res.err) } else {
+    match pop_term_checked(res.terms, res.cur.pos) {
+      #err(e) -> #err(e),
+      #ok((_rest, term)) -> #ok(ReadTerm(reader: res.cur, term:)),
+    }
+  }
+}

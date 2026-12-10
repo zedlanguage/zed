@@ -1,0 +1,282 @@
+//! Unit tests covering `fuse_check.{analyze_loop_uses, unique_alias}` and
+//! `law_replay.{guards, monoid, group_a2, group_b1, group_b2, group_d2, group_d3}`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/r3_cov_laws4_tests.rs
+
+import intern.interner.{interner_intern, interner_new};
+
+import verify.fuse_check.analyze_loop_uses.{acc_used_only_at_sites};
+
+import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
+
+import verify.law_replay.error.{law_replay_context_strict, law_replay_context_with_port_policy};
+
+import verify.law_replay.guards.{guard_compose_certs, guard_proved_nonzero_int, guard_static_failure_atom};
+
+import verify.law_replay.index.{replay_index_build};
+
+import verify.law_replay.monoid.{check_port_commutation};
+
+import verify.law_replay.r3_cov_laws_helpers.{
+  TestBuild,
+  bit_if,
+  f_arr_int,
+  f_bool,
+  f_fn,
+  f_int,
+  f_map_int,
+  f_range_int,
+  f_set_int,
+  f_state,
+  f_unique,
+  f_unit,
+  f_unk,
+  identity_cert,
+  push_discard_remap,
+  push_reindex_remap,
+  replay_one_err,
+  set_node_at,
+  tb_const,
+  tb_else,
+  tb_entry,
+  tb_finish,
+  tb_func,
+  tb_gamma,
+  tb_int,
+  tb_lambda,
+  tb_load_param,
+  tb_new,
+  tb_port,
+  tb_prim,
+  tb_region,
+  tb_results,
+  tb_theta,
+};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.hash.util.{default_node};
+
+import zir.ir_ops.{ElseArm, id_span_new};
+
+import zir.keypath.{keypath_from_steps, origin_synthetic, value_keypath_derived};
+
+import zir.validate.{validate_module};
+
+/// Verifies `acc_used_only_at_sites` across `LoadParam(1)`, `#elseHandle` forwarding, and OOB region.
+test_acc_used_only_at_sites_else_forward() -> bool {
+  (it1, fn_sym) = interner_intern(interner_new(), "v4_fuse");
+  (_it2, boom) = interner_intern(it1, "boom");
+  (t1, fid, rid, ps) = tb_func(tb_new(), fn_sym, [f_arr_int()], true);
+  t2 = tb_entry(t1, fid);
+  (t3, _, c0) = tb_int(t2, rid, 0);
+  (t4, tb, tp) = tb_region(t3, #thetaBody, [f_int(), f_arr_int()]);
+  tp0 = get_int(tp, 0, 0);
+  tp1 = get_int(tp, 1, 0);
+  (t5, _, lp_acc) = tb_load_param(t4, tb, 1, f_arr_int());
+  (t6, eb, _ep) = tb_region(t5, #elseBody, [f_arr_int()]);
+  (t7, _, lp_eb) = tb_load_param(t6, eb, 0, f_arr_int());
+  (t8, push_n, pv) = tb_prim(t7, eb, #arrayPush, [lp_eb, tp0], f_arr_int());
+  t9 = tb_results(t8, eb, [pv]);
+  (t10, ha, hp) = tb_region(t9, #elseHandler, [f_int(), f_arr_int()]);
+  t11 = tb_results(t10, ha, [get_int(hp, 1, 0)]);
+  arms = [ElseArm(atom: boom, handler: ha)];
+  (t12, eh_n, eh_v) = tb_else(t11, tb, eb, arms, #none, [lp_acc], [f_arr_int()]);
+  (t13, _, fls) = tb_const(t12, tb, #bool(false), f_bool());
+  t14 = tb_results(t13, tb, [fls, tp0, get_int(eh_v, 0, 0)]);
+  (t15, _, th) = tb_theta(t14, rid, tb, [c0, get_int(ps, 0, 0)], [f_int(), f_arr_int()]);
+  t16 = tb_results(t15, rid, [get_int(th, 1, 0)]);
+  m = tb_finish(t16);
+  t16.ok
+    && acc_used_only_at_sites(m, tb, tp1, [push_n], #some(eh_n))
+    && !acc_used_only_at_sites(m, tb, tp1, [], #some(eh_n))
+    && !acc_used_only_at_sites(m, 99, tp1, [], #none)
+}
+
+/// Emits one outer `#gamma` with a nested inner `#gamma` consuming [u_2g] and [u_nest].
+local emit_nested_gamma_pair(
+  t0: TestBuild,
+  rid: int,
+  pred: int,
+  c0: int,
+  u_2g: int,
+  u_nest: int,
+) -> TestBuild {
+  (t1, b0, _) = tb_region(t0, #gammaBranch, []);
+  (t2, _, p0) = tb_prim(t1, b0, #arrayPush, [u_2g, c0], f_arr_int());
+  t3 = tb_results(t2, b0, [p0]);
+  (t4, b1, _) = tb_region(t3, #gammaBranch, []);
+  (t5, nb0, _) = tb_region(t4, #gammaBranch, []);
+  (t6, _, np0) = tb_prim(t5, nb0, #arrayPush, [u_nest, c0], f_arr_int());
+  t7 = tb_results(t6, nb0, [np0]);
+  (t8, nb1, _) = tb_region(t7, #gammaBranch, []);
+  (t9, _, np1) = tb_prim(t8, nb1, #arrayPush, [u_nest, c0], f_arr_int());
+  t10 = tb_results(t9, nb1, [np1]);
+  (t11, _, ng) = tb_gamma(t10, b1, pred, [], [nb0, nb1], [f_arr_int()]);
+  t12 = tb_results(t11, b1, [get_int(ng, 0, 0)]);
+  (t13, _, _) = tb_gamma(t12, rid, pred, [], [b0, b1], [f_arr_int()]);
+  t13
+}
+
+/// Verifies local `#unique` conflict detection across borrow-only, keypath, `#theta`, and nested `#gamma`s.
+test_local_unique_conflict_matrix() -> bool {
+  (_it, fn_sym) = interner_intern(interner_new(), "v4_fuse");
+  uniq_arr = f_unique(f_arr_int());
+  (t1, fid, rid, ps) = tb_func(tb_new(), fn_sym, [f_bool()], true);
+  t2 = tb_entry(t1, fid);
+  pred = get_int(ps, 0, 0);
+  (t3, _, c0) = tb_int(t2, rid, 0);
+  (t4, _, u_bor) = tb_prim(t3, rid, #arrayMake, [c0], uniq_arr);
+  (t5, _, _) = tb_prim(t4, rid, #arrayLen, [u_bor], f_int());
+  (t6, _, u_kp) = tb_prim(t5, rid, #arrayMake, [c0], uniq_arr);
+  (t7, _, u_th) = tb_prim(t6, rid, #arrayMake, [c0], uniq_arr);
+  (t8, _, u_2g) = tb_prim(t7, rid, #arrayMake, [c0], uniq_arr);
+  (t9, _, u_nest) = tb_prim(t8, rid, #arrayMake, [c0], uniq_arr);
+  (t10, tb, tp) = tb_region(t9, #thetaBody, [f_int()]);
+  tp0 = get_int(tp, 0, 0);
+  (t11, _, _) = tb_prim(t10, tb, #arrayPush, [u_th, tp0], f_arr_int());
+  (t12, _, fls) = tb_const(t11, tb, #bool(false), f_bool());
+  t13 = tb_results(t12, tb, [fls, tp0]);
+  (t14, _, _) = tb_theta(t13, rid, tb, [c0], [f_int()]);
+  t15 = emit_nested_gamma_pair(t14, rid, pred, c0, u_2g, u_nest);
+  t16 = emit_nested_gamma_pair(t15, rid, pred, c0, u_2g, u_nest);
+  t17 = tb_results(t16, rid, [u_kp]);
+  m0 = tb_finish(t17);
+  kp = value_keypath_derived(
+    u_bor,
+    u_kp,
+    #preserve,
+    keypath_from_steps([#dynamicKey(u_kp)]),
+    origin_synthetic(),
+  );
+  m = m0 with { keypaths = m0.keypaths.push(kp) };
+  bad = find_multi_use_unique_values(m);
+  t17.ok
+    && contains_int(bad, u_kp)
+    && contains_int(bad, u_th)
+    && contains_int(bad, u_2g)
+    && contains_int(bad, u_nest)
+    && !contains_int(bad, u_bor)
+}
+
+/// Verifies `guards` OOB/0-input edge cases and `#keypath` disjoint-field `check_port_commutation`.
+test_guards_oob_const_and_keypath_port_commute() -> bool {
+  (it1, fn_sym) = interner_intern(interner_new(), "v4_fuse");
+  (it2, port_sym) = interner_intern(it1, "p");
+  (it3, fld_a) = interner_intern(it2, "a");
+  (interner, fld_b) = interner_intern(it3, "b");
+  st_f = f_state(port_sym);
+  (t1, fid, rid, ps) = tb_func(tb_new(), fn_sym, [st_f, f_arr_int()], true);
+  t2 = tb_entry(t1, fid);
+  p0 = get_int(ps, 0, 0);
+  p1 = get_int(ps, 1, 0);
+  (t3, _, c5) = tb_int(t2, rid, 5);
+  (t4, _, c5b) = tb_int(t3, rid, 5);
+  (t5, bad_cn, bad_cv) = tb_int(t4, rid, 1);
+  (t6, al0_n, al0_v) = tb_prim(t5, rid, #arrayLen, [p1], f_int());
+  (t7, pc1, p1o) = tb_port(t6, rid, port_sym, #sync, [p0, c5], [st_f, f_int()]);
+  (t8, pc2, p2o) = tb_port(t7, rid, port_sym, #sync, [get_int(p1o, 0, 0), c5b], [st_f, f_int()]);
+  t9 = tb_results(t8, rid, [get_int(p2o, 0, 0), get_int(p2o, 1, 0)]);
+  m0 = tb_finish(t9);
+  bad_nd = m0.nodes[bad_cn] else #outOfBounds -> default_node();
+  m1 = set_node_at(m0, bad_cn, bad_nd with { kind = #constVal(999) });
+  al0_nd = m1.nodes[al0_n] else #outOfBounds -> default_node();
+  m2 = set_node_at(m1, al0_n, al0_nd with { inputs = id_span_new(al0_nd.inputs.start, 0) });
+  kp1 = value_keypath_derived(
+    c5,
+    p1,
+    #preserve,
+    keypath_from_steps([#constKey(#int(1)), #rank(0), #dynamicKey(c5), #dynamicKey(c5), #field(fld_a)]),
+    origin_synthetic(),
+  );
+  kp2 = value_keypath_derived(
+    c5b,
+    p1,
+    #preserve,
+    keypath_from_steps([#constKey(#int(1)), #rank(0), #dynamicKey(c5), #dynamicKey(c5b), #field(fld_b)]),
+    origin_synthetic(),
+  );
+  m = m2 with { keypaths = m2.keypaths.push(kp1).push(kp2) };
+  idx = replay_index_build(m);
+  dummy_c = identity_cert(interner, false);
+  ctx = law_replay_context_with_port_policy(law_replay_context_strict(), port_sym, #keypath);
+  t9.ok
+    && guard_compose_certs(#some(dummy_c), #none, interner) is #none
+    && guard_static_failure_atom(m, idx, bad_cv) is #none
+    && guard_proved_nonzero_int(m, idx, al0_v) is #none
+    && !(check_port_commutation(m, idx, ctx, pc1, port_sym, pc2, port_sym, false) is #none)
+}
+
+/// Verifies Law 9 (`#foldDisjointUnion`) rejects a multi-use `SetUnion` consumed by `SetLen`.
+test_law9_multi_use_set_union_rejected() -> bool {
+  (interner, fn_sym) = interner_intern(interner_new(), "v4_laws");
+  uset = f_unique(f_set_int());
+  (t1, fid, rid, _) = tb_func(tb_new(), fn_sym, [], true);
+  t2 = tb_entry(t1, fid);
+  (t3, _, c1) = tb_int(t2, rid, 1);
+  (t4, _, c2) = tb_int(t3, rid, 2);
+  (t5, _, c0) = tb_int(t4, rid, 0);
+  (t6, _, sent) = tb_const(t5, rid, #unit, f_unit());
+  (t7, _, fl) = tb_int(t6, rid, bitOr(shl(1, 5), 16));
+  (t8, _, sa_v) = tb_prim(t7, rid, #setMake, [c1], uset);
+  (t9, _, sb_v) = tb_prim(t8, rid, #setMake, [c2], uset);
+  (t10, un, u) = tb_prim(t9, rid, #setUnion, [sa_v, sb_v], f_set_int());
+  (t11, _, _) = tb_prim(t10, rid, #setLen, [u], f_int());
+  (t12, pn, p) = tb_prim(t11, rid, #prefixScan, [u, fl, sent, c0], f_int());
+  t13 = tb_results(t12, rid, [p]);
+  m = tb_finish(t13);
+  t13.ok && replay_one_err(m, interner, law_replay_context_strict(), #foldDisjointUnion, [un, pn])
+}
+
+/// Verifies Laws 22, 4, 24, and 10 reject unchanged self-loop certificates on a validated ZIR module.
+test_law22_law4_law24_law10_valid_module_rejected() -> bool {
+  (interner, fn_sym) = interner_intern(interner_new(), "v4_laws");
+  ctx = law_replay_context_strict();
+  umap = f_unique(f_map_int());
+  (t1, fid, rid, ps) = tb_func(tb_new(), fn_sym, [f_unk(), umap, f_arr_int()], true);
+  t2 = tb_entry(t1, fid);
+  p2 = get_int(ps, 2, 0);
+  (t3, _, c0) = tb_int(t2, rid, 0);
+  (t4, _, c5) = tb_int(t3, rid, 5);
+  (t5, _, c10) = tb_int(t4, rid, 10);
+  (t6, _, fl4) = tb_int(t5, rid, 4);
+  (t7, _, sent) = tb_const(t6, rid, #unit, f_unit());
+  (t8, _, fl_s) = tb_int(t7, rid, bitOr(shl(1, 5), 16));
+  val_t = #tuple([#unknown, #int]);
+  j_ef = edge_fact_typed(#map(#int, val_t));
+  (t9, jn, jv) = tb_prim(t8, rid, #join3, [get_int(ps, 0, 0), get_int(ps, 1, 0), fl4], j_ef);
+  (t10, pr, pp) = tb_region(t9, #lambda, [f_int(), edge_fact_typed(val_t), f_int()]);
+  (t11, _, gt) = tb_prim(t10, pr, #gt, [get_int(pp, 0, 0), get_int(pp, 2, 0)], f_bool());
+  t12 = tb_results(t11, pr, [gt]);
+  (t13, _, pred) = tb_lambda(t12, rid, pr, 2, 1, [c0], f_fn([#int, val_t], [#bool]));
+  (t14, dn, disc) = tb_prim(t13, rid, #discard, [jv, pred], j_ef);
+  (t15, pr_t, _) = tb_region(t14, #lambda, [f_int()]);
+  (t16, _, ct) = tb_const(t15, pr_t, #bool(true), f_bool());
+  t17 = tb_results(t16, pr_t, [ct]);
+  (t18, _, ptrue) = tb_lambda(t17, rid, pr_t, 1, 1, [], f_fn([#int], [#bool]));
+  (t19, da_n, _) = tb_prim(t18, rid, #discard, [p2, ptrue], f_arr_int());
+  (t20, _, rng) = tb_prim(t19, rid, #rangeMake(false), [c0, c5], f_range_int());
+  (t21, rg_hi, _) = tb_prim(t20, rid, #rangeGet, [rng, c10], f_int());
+  (t22, rn, rv) = tb_prim(t21, rid, #reindex, [p2, ptrue], f_arr_int());
+  (t23, ps_n, _) = tb_prim(t22, rid, #prefixScan, [rv, fl_s, sent, c0], f_int());
+  t24 = tb_results(t23, rid, [disc]);
+  id_c = identity_cert(interner, true);
+  m0 = push_discard_remap(push_discard_remap(tb_finish(t24), dn), da_n);
+  m = push_reindex_remap(m0, rn, false, #some(id_c));
+  valid = match validate_module(m) { #ok -> true, #err(_) -> false };
+  t24.ok
+    && valid
+    && replay_one_err(m, interner, ctx, #predicatePushdown, [jn, dn])
+    && replay_one_err(m, interner, ctx, #discardIdentityFusion, [da_n])
+    && replay_one_err(m, interner, ctx, #lookupThroughFam, [rg_hi])
+    && replay_one_err(m, interner, ctx, #mapReduceFusion, [rn, ps_n])
+}
+
+/// Runs all 5 `r3_cov_laws4_tests` cases and returns a 5-bit pass mask (`31` when all pass).
+run_r3_cov_laws4_tests() -> int = bit_if(0, test_acc_used_only_at_sites_else_forward())
+  + bit_if(1, test_local_unique_conflict_matrix())
+  + bit_if(2, test_guards_oob_const_and_keypath_port_commute())
+  + bit_if(3, test_law9_multi_use_set_union_rejected())
+  + bit_if(4, test_law22_law4_law24_law10_valid_module_rejected());

@@ -1,0 +1,384 @@
+//! Linear inequality extraction, slot projection, measure argument encoding, and `Theta` order-comparison
+//! builders for ZIR-bound termination verification.
+//!
+//! Mirrors the second half of `crates/zed-verify/src/termination_zir_ineq.rs` (`sub_affine`, `affine_le`,
+//! `affine_ge`, `extract_single_var_target`, `project_slot_guards`, `push_slot_arg_ineqs`,
+//! `push_measure_arg_ineqs`, `build_theta_order_ineqs`, `build_div_order_ineqs`).
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_ineq.rs
+
+import verify.linear.{LinearIneq, LinearTerm, linear_ineq_default};
+
+import zir.ir_ops.{PrimOp};
+
+import verify.termination_zir_ineq.{
+  AffineArena,
+  CoeffEntry,
+  FlatArg,
+  MatAffine,
+  ValModel,
+  affine_arena_as_const_int,
+  affine_arena_materialize,
+  coeff_map_add,
+  coeff_map_get,
+};
+
+/// Single-variable equality/disequality target `(var, target)` extracted from `±(var - target)`.
+///
+/// ## Fields
+/// - [var]: zero-based variable index.
+/// - [target]: exact integer comparison target.
+struct VarTarget { var: int, target: int }
+
+/// Optional [VarTarget] wrapper avoiding bare `#none` mixed with heap values.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: extracted target when [has] is `true`.
+struct OptVarTarget { has: bool, val: VarTarget }
+
+/// Pair of complementary linear inequalities `(true_ineq, false_ineq)` for a comparison.
+///
+/// ## Fields
+/// - [true_ineq]: inequality holding when comparison evaluates to `true`.
+/// - [false_ineq]: inequality holding when comparison evaluates to `false`.
+struct IneqPair { true_ineq: LinearIneq, false_ineq: LinearIneq }
+
+/// Optional [IneqPair] wrapper avoiding bare `#none` mixed with heap values.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: inequality pair when [has] is `true`.
+struct OptIneqPair { has: bool, val: IneqPair }
+
+/// Computes exact affine difference `(lhs - rhs)` by subtracting every entry in [rhs].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_ineq.rs::sub_affine`.
+///
+/// ## Params
+/// - [lhs]: left-hand materialized affine form.
+/// - [rhs]: right-hand materialized affine form.
+///
+/// ## Returns
+/// Exact difference [MatAffine] with zero coefficients cancelled.
+sub_affine(lhs: MatAffine, rhs: MatAffine) -> MatAffine {
+  def_c = CoeffEntry(var: 0, coeff: 0);
+  coeffs = loop i {
+    initial .acc = lhs.coeffs;
+    while i < rhs.coeffs.len;
+    e = rhs.coeffs[i] else #outOfBounds -> def_c;
+    acc' = coeff_map_add(acc, e.var, -e.coeff);
+  }.acc;
+  MatAffine(coeffs:, constant: lhs.constant - rhs.constant)
+}
+
+/// Inserts [term] into [sorted] maintaining strictly ascending `var` order.
+///
+/// ## Params
+/// - [sorted]: existing ascending [LinearTerm] list.
+/// - [term]: nonzero term to insert.
+///
+/// ## Returns
+/// Sorted [LinearTerm] array containing [term].
+local insert_linear_term_sorted(sorted: [LinearTerm], term: LinearTerm) -> [LinearTerm] {
+  def_t = LinearTerm(var: 0, coeff: 0);
+  st = loop i {
+    initial .out: [LinearTerm] = [];
+    initial .inserted = false;
+    while i < sorted.len;
+    cur = sorted[i] else #outOfBounds -> def_t;
+    if !inserted && term.var < cur.var {
+      out' = out.push(term).push(cur);
+      inserted' = true;
+    } else {
+      out' = out.push(cur);
+    };
+  };
+  if st.inserted then st.out else st.out.push(term)
+}
+
+/// Builds canonical [LinearIneq] $\sum c_i x_i \le \text{bound}$ from sparse [map].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_ineq.rs::affine_le`.
+///
+/// ## Params
+/// - [map]: sparse coefficient entries.
+/// - [bound]: integer upper bound.
+///
+/// ## Returns
+/// Canonical sorted [LinearIneq] with nonzero terms.
+affine_le(map: [CoeffEntry], bound: int) -> LinearIneq {
+  def_c = CoeffEntry(var: 0, coeff: 0);
+  terms = loop i {
+    initial .acc: [LinearTerm] = [];
+    while i < map.len;
+    e = map[i] else #outOfBounds -> def_c;
+    if e.coeff != 0 {
+      acc' = insert_linear_term_sorted(acc, LinearTerm(var: e.var, coeff: e.coeff));
+    };
+  }.acc;
+  LinearIneq(terms:, bound:)
+}
+
+/// Builds canonical [LinearIneq] $\sum (-c_i) x_i \le -\text{min\_val}$ (i.e. $\ge \text{min\_val}$).
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_ineq.rs::affine_ge`.
+///
+/// ## Params
+/// - [map]: sparse coefficient entries.
+/// - [min_val]: inclusive lower bound.
+///
+/// ## Returns
+/// Canonical sorted [LinearIneq] encoding lower bound.
+affine_ge(map: [CoeffEntry], min_val: int) -> LinearIneq {
+  def_c = CoeffEntry(var: 0, coeff: 0);
+  terms = loop i {
+    initial .acc: [LinearTerm] = [];
+    while i < map.len;
+    e = map[i] else #outOfBounds -> def_c;
+    if e.coeff != 0 {
+      acc' = insert_linear_term_sorted(acc, LinearTerm(var: e.var, coeff: -e.coeff));
+    };
+  }.acc;
+  LinearIneq(terms:, bound: -min_val)
+}
+
+/// Extracts `(var, target)` from a single-variable affine difference `±(var - target)`.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_ineq.rs::extract_single_var_target`.
+///
+/// ## Params
+/// - [diff]: materialized difference `lhs - rhs`.
+///
+/// ## Returns
+/// [OptVarTarget] when `diff` has exactly one unit-coefficient variable, else `has: false`.
+extract_single_var_target(diff: MatAffine) -> OptVarTarget {
+  none_vt = OptVarTarget(has: false, val: VarTarget(var: 0, target: 0));
+  if diff.coeffs.len != 1 { none_vt } else {
+    e = diff.coeffs[0] else #outOfBounds -> CoeffEntry(var: 0, coeff: 0);
+    if e.coeff == 1 {
+      OptVarTarget(has: true, val: VarTarget(var: e.var, target: -diff.constant))
+    } else if e.coeff == -1 {
+      OptVarTarget(has: true, val: VarTarget(var: e.var, target: diff.constant))
+    } else { none_vt }
+  }
+}
+
+/// Projects single-variable guards targeting [src_param] onto slot variable `0`.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_ineq.rs::project_slot_guards`.
+///
+/// ## Params
+/// - [guards]: full parameter guard inequalities.
+/// - [src_param]: caller parameter or loop slot variable index.
+///
+/// ## Returns
+/// Projected single-variable inequalities over variable `0`.
+project_slot_guards(guards: [LinearIneq], src_param: int) -> [LinearIneq] {
+  def_g = linear_ineq_default();
+  def_t = LinearTerm(var: -1, coeff: 0);
+  loop i {
+    initial .out: [LinearIneq] = [];
+    while i < guards.len;
+    g = guards[i] else #outOfBounds -> def_g;
+    if g.terms.len == 1 {
+      t = g.terms[0] else #outOfBounds -> def_t;
+      if t.var == src_param {
+        out' = out.push(LinearIneq(terms: [LinearTerm(var: 0, coeff: t.coeff)], bound: g.bound));
+      };
+    };
+  }.out
+}
+
+/// Appends exact two-variable `(x[0] = src, x[1] = dst)` inequalities derived from call argument / loop
+/// update [arg_m] onto [out].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_ineq.rs::push_slot_arg_ineqs`.
+///
+/// ## Params
+/// - [src_param]: source parameter/slot variable index mapped to `x[0]`.
+/// - [arg_m]: materialized call argument or loop update model.
+/// - [out]: destination inequality list (consumed linearly).
+///
+/// ## Returns
+/// Extended inequality array.
+push_slot_arg_ineqs(src_param: int, arg_m: FlatArg, out: [LinearIneq]) -> [LinearIneq] = match arg_m {
+  #faParam(p) -> if p == src_param {
+    // Exact passthrough `y = x`: `-x + y <= 0` and `x - y <= 0`.
+    r1 = LinearIneq(terms: [LinearTerm(var: 0, coeff: -1), LinearTerm(var: 1, coeff: 1)], bound: 0);
+    r2 = LinearIneq(terms: [LinearTerm(var: 0, coeff: 1), LinearTerm(var: 1, coeff: -1)], bound: 0);
+    out.push(r1).push(r2)
+  } else { out },
+  #faAffine(ma) -> {
+    oc = coeff_map_get(ma.coeffs, src_param);
+    if ma.coeffs.len == 1 && oc.has && oc.val == 1 {
+      // Exact affine step `y = x + c`: `-x + y <= c` and `x - y <= -c`.
+      r1 = LinearIneq(
+        terms: [LinearTerm(var: 0, coeff: -1), LinearTerm(var: 1, coeff: 1)],
+        bound: ma.constant,
+      );
+      r2 = LinearIneq(
+        terms: [LinearTerm(var: 0, coeff: 1), LinearTerm(var: 1, coeff: -1)],
+        bound: -ma.constant,
+      );
+      out.push(r1).push(r2)
+    } else { out }
+  },
+  #faDivParam(d) -> if d.param == src_param {
+    // Euclidean division `y = x div d`: `d*y <= x` and `x <= d*y + (d - 1)`.
+    r1 = LinearIneq(terms: [LinearTerm(var: 0, coeff: -1), LinearTerm(var: 1, coeff: d.divisor)], bound: 0);
+    r2 = LinearIneq(
+      terms: [LinearTerm(var: 0, coeff: 1), LinearTerm(var: 1, coeff: -d.divisor)],
+      bound: d.divisor - 1,
+    );
+    out.push(r1).push(r2)
+  } else { out },
+  _ -> out,
+};
+
+/// Appends exact equality-pair inequalities encoding `x[y_var] = arg_m` onto [out] for `@measure(e)`
+/// call-site grounding.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_ineq.rs::push_measure_arg_ineqs`.
+///
+/// ## Params
+/// - [y_var]: callee argument variable index (`caller_params + arg_idx`).
+/// - [arg_m]: materialized call argument model.
+/// - [out]: destination inequality list (consumed linearly).
+///
+/// ## Returns
+/// Extended inequality array.
+push_measure_arg_ineqs(y_var: int, arg_m: FlatArg, out: [LinearIneq]) -> [LinearIneq] {
+  def_c = CoeffEntry(var: 0, coeff: 0);
+  ma_opt = match arg_m {
+    #faParam(p) -> OptIneqPair(
+      has: true,
+      val: IneqPair(
+        true_ineq: affine_le([CoeffEntry(var: p, coeff: -1), CoeffEntry(var: y_var, coeff: 1)], 0),
+        false_ineq: affine_le([CoeffEntry(var: p, coeff: 1), CoeffEntry(var: y_var, coeff: -1)], 0),
+      ),
+    ),
+    #faAffine(ma) -> {
+      // Build `y_var - sum(c_i x_i) <= c` and `-y_var + sum(c_i x_i) <= -c`.
+      st = loop i {
+        initial .hi_m: [CoeffEntry] = [];
+        initial .lo_m: [CoeffEntry] = [];
+        while i < ma.coeffs.len;
+        e = ma.coeffs[i] else #outOfBounds -> def_c;
+        hi_m' = hi_m.push(CoeffEntry(var: e.var, coeff: -e.coeff));
+        lo_m' = lo_m.push(e);
+      };
+      hi_all = coeff_map_add(st.hi_m, y_var, 1);
+      lo_all = coeff_map_add(st.lo_m, y_var, -1);
+      OptIneqPair(
+        has: true,
+        val: IneqPair(true_ineq: affine_le(hi_all, ma.constant), false_ineq: affine_le(lo_all, -ma.constant)),
+      )
+    },
+    _ -> OptIneqPair(
+      has: false,
+      val: IneqPair(true_ineq: linear_ineq_default(), false_ineq: linear_ineq_default()),
+    ),
+  };
+  if ma_opt.has then out.push(ma_opt.val.true_ineq).push(ma_opt.val.false_ineq) else out
+}
+
+/// Builds `(true_ineq, false_ineq)` for `(param div d) > c` or `(param div d) >= c` with `d >= 2` and
+/// positive quotient threshold `lb_quot >= 1`.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_ineq.rs::build_div_order_ineqs`.
+///
+/// ## Params
+/// - [op]: comparison op (`Gt = 12`, `Ge = 13`).
+/// - [lm_v]: left operand value model.
+/// - [rm_v]: right operand value model.
+/// - [arena]: affine expression arena.
+///
+/// ## Returns
+/// [OptIneqPair] carrying threshold inequalities `param >= lb_quot * d` and negation.
+local build_div_order_ineqs(op: PrimOp, lm_v: ValModel, rm_v: ValModel, arena: AffineArena) -> OptIneqPair {
+  none_ip = OptIneqPair(
+    has: false,
+    val: IneqPair(true_ineq: linear_ineq_default(), false_ineq: linear_ineq_default()),
+  );
+  match lm_v {
+    #vmDivParam(dp) -> {
+      oc = affine_arena_as_const_int(arena, rm_v);
+      if !oc.has || dp.divisor < 2 { none_ip } else {
+        is_gt_ge = match op { #gt -> true, #ge -> true, _ -> false };
+        if !is_gt_ge { none_ip } else {
+          lb_quot = match op { #gt -> oc.val + 1, _ -> oc.val };
+          if lb_quot < 1 { none_ip } else {
+            threshold = lb_quot * dp.divisor;
+            dm = [CoeffEntry(var: dp.param, coeff: 1)];
+            OptIneqPair(
+              has: true,
+              val: IneqPair(true_ineq: affine_ge(dm, threshold), false_ineq: affine_le(dm, threshold - 1)),
+            )
+          }
+        }
+      }
+    },
+    _ -> none_ip,
+  }
+}
+
+/// Builds `(true_ineq, false_ineq)` for an order comparison (`Lt=10`, `Le=11`, `Gt=12`, `Ge=13`) between two
+/// affine/div value models inside a `Theta` body.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_ineq.rs::build_theta_order_ineqs`.
+///
+/// ## Params
+/// - [op]: comparison primitive op.
+/// - [lm_v]: left operand value model.
+/// - [rm_v]: right operand value model.
+/// - [arena]: affine expression arena.
+///
+/// ## Returns
+/// [OptIneqPair] carrying true/false branch inequalities, or `has: false`.
+build_theta_order_ineqs(op: PrimOp, lm_v: ValModel, rm_v: ValModel, arena: AffineArena) -> OptIneqPair {
+  none_ip = OptIneqPair(
+    has: false,
+    val: IneqPair(true_ineq: linear_ineq_default(), false_ineq: linear_ineq_default()),
+  );
+  div_res = build_div_order_ineqs(op, lm_v, rm_v, arena);
+  if div_res.has { div_res } else {
+    ml = affine_arena_materialize(arena, lm_v);
+    mr = affine_arena_materialize(arena, rm_v);
+    if !ml.has || !mr.has { none_ip } else {
+      diff = sub_affine(ml.val, mr.val);
+      neg_c = -diff.constant;
+      match op {
+        #lt -> OptIneqPair(
+          has: true,
+          val: IneqPair(
+            true_ineq: affine_le(diff.coeffs, neg_c - 1),
+            false_ineq: affine_ge(diff.coeffs, neg_c),
+          ),
+        ),
+        #le -> OptIneqPair(
+          has: true,
+          val: IneqPair(
+            true_ineq: affine_le(diff.coeffs, neg_c),
+            false_ineq: affine_ge(diff.coeffs, neg_c + 1),
+          ),
+        ),
+        #gt -> OptIneqPair(
+          has: true,
+          val: IneqPair(
+            true_ineq: affine_ge(diff.coeffs, neg_c + 1),
+            false_ineq: affine_le(diff.coeffs, neg_c),
+          ),
+        ),
+        #ge -> OptIneqPair(
+          has: true,
+          val: IneqPair(
+            true_ineq: affine_ge(diff.coeffs, neg_c),
+            false_ineq: affine_le(diff.coeffs, neg_c - 1),
+          ),
+        ),
+        _ -> none_ip,
+      }
+    }
+  }
+}

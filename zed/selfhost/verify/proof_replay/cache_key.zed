@@ -1,0 +1,300 @@
+//! Canonical `ProofCacheKey` constructors, digest helpers, and `ZedProofArtifact::build`.
+//!
+//! Mirrors: crates/zed-verify/src/proof_replay/types.rs (`ProofCacheKey`, `ZedProofArtifact::build`), split
+//! from `verify.proof_replay.types` so every module stays strictly under `500` LOC.
+
+import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import verify.proof_replay.types.{
+  ProofCacheKey,
+  ProofSubjectBinding,
+  ReplayError,
+  WitnessBlock,
+  ZedProofArtifact,
+  proof_cache_key_hash_tag,
+  proof_kernel_version,
+};
+
+/// Returns `true` iff [digests] is strictly ascending (sorted and duplicate-free).
+///
+/// ## Params
+/// - [digests]: Candidate digest array.
+///
+/// ## Returns
+/// `true` iff `digests[i] < digests[i + 1]` for every adjacent pair.
+strictly_ascending_digests(digests: [Digest]) -> bool = loop i {
+  initial ok = true;
+  while i + 1 < digests.len && ok;
+  da = digests[i] else #outOfBounds -> digest_zero();
+  db = digests[i + 1] else #outOfBounds -> digest_zero();
+  if digest_cmp(da, db) >= 0 {
+    ok' = false;
+  };
+  ok
+};
+
+/// Sorts and deduplicates [digests] into canonical strictly ascending order.
+///
+/// ## Params
+/// - [digests]: Arbitrary digest array.
+///
+/// ## Returns
+/// Strictly ascending duplicate-free digest array.
+sort_dedup_digests(digests: [Digest]) -> [Digest] = loop i {
+  initial sorted: [Digest] = [];
+  while i < digests.len;
+  d = digests[i] else #outOfBounds -> digest_zero();
+  ins = loop j {
+    initial acc: [Digest] = [];
+    initial done = false;
+    while j < sorted.len;
+    cur = sorted[j] else #outOfBounds -> digest_zero();
+    cmp = digest_cmp(d, cur);
+    if !done && cmp == 0 {
+      acc' = acc.push(cur);
+      done' = true;
+    } else if !done && cmp < 0 {
+      acc' = acc.push(d).push(cur);
+      done' = true;
+    } else {
+      acc' = acc.push(cur);
+    };
+    {
+      .acc = acc;
+      .done = done;
+    }
+  };
+  sorted' = if ins.done then ins.acc else ins.acc.push(d);
+  sorted
+};
+
+/// Constructs a canonical [ProofCacheKey] with sorted, deduplicated digest lists.
+///
+/// ## Params
+/// - [obligation_hash]: Obligation digest.
+/// - [kernel_ver]: Proof kernel version.
+/// - [decides_digests]: Unsorted `@decides` digests.
+/// - [interface_digests]: Unsorted `interface` digests.
+///
+/// ## Returns
+/// Canonical [ProofCacheKey].
+proof_cache_key_new(
+  obligation_hash: Digest,
+  kernel_ver: int,
+  decides_digests: [Digest],
+  interface_digests: [Digest],
+) -> ProofCacheKey = ProofCacheKey(
+  obligation_hash:,
+  proof_kernel_version: kernel_ver,
+  decides_digests: sort_dedup_digests(decides_digests),
+  interface_digests: sort_dedup_digests(interface_digests),
+);
+
+/// Constructs a canonical interface-pinned [ProofCacheKey] ignoring provider implementation.
+///
+/// ## Params
+/// - [obligation_hash]: Obligation digest.
+/// - [decides_digests]: `@decides` helper signature digests.
+/// - [interface_signature_digests]: Referenced `interface` signature digests.
+/// - [provider_impl_digest]: Private provider implementation digest (deliberately ignored).
+///
+/// ## Returns
+/// Canonical interface-pinned [ProofCacheKey].
+proof_cache_key_from_provider(
+  obligation_hash: Digest,
+  decides_digests: [Digest],
+  interface_signature_digests: [Digest],
+  provider_impl_digest: Digest,
+) -> ProofCacheKey {
+  _ignored = provider_impl_digest;
+  proof_cache_key_new(obligation_hash, proof_kernel_version(), decides_digests, interface_signature_digests)
+}
+
+/// Returns `true` iff both digest lists inside [key] are strictly ascending.
+///
+/// ## Params
+/// - [key]: Candidate [ProofCacheKey].
+///
+/// ## Returns
+/// `true` iff canonical.
+proof_cache_key_is_canonical(key: ProofCacheKey) -> bool = strictly_ascending_digests(key.decides_digests)
+  && strictly_ascending_digests(key.interface_digests);
+
+/// Computes the canonical framed `Domain::Cert` BLAKE3-256 digest of [key].
+///
+/// ## Params
+/// - [key]: Interface-pinned [ProofCacheKey].
+///
+/// ## Returns
+/// 32-byte [Digest] matching `ProofCacheKey::key_digest`.
+proof_cache_key_digest(key: ProofCacheKey) -> Digest {
+  h0 = hasher_new(#cert)
+    .write_str(proof_cache_key_hash_tag())
+    .write_digest(key.obligation_hash)
+    .write_u64(key.proof_kernel_version);
+  h1 = loop i {
+    initial cur = h0.write_u64(key.decides_digests.len);
+    while i < key.decides_digests.len;
+    d = key.decides_digests[i] else #outOfBounds -> digest_zero();
+    cur' = cur.write_digest(d);
+    cur
+  };
+  h2 = loop i {
+    initial cur = h1.write_u64(key.interface_digests.len);
+    while i < key.interface_digests.len;
+    d = key.interface_digests[i] else #outOfBounds -> digest_zero();
+    cur' = cur.write_digest(d);
+    cur
+  };
+  h2.finish
+}
+
+/// Default zeroed [ProofSubjectBinding] for bounds-safe array fallbacks.
+///
+/// ## Returns
+/// Default zeroed [ProofSubjectBinding].
+empty_subject_binding() -> ProofSubjectBinding = ProofSubjectBinding(
+  subject_digest: digest_zero(),
+  cache_key: ProofCacheKey(
+    obligation_hash: digest_zero(),
+    proof_kernel_version: 0,
+    decides_digests: [],
+    interface_digests: [],
+  ),
+  witness_digest: digest_zero(),
+);
+
+/// Default empty [WitnessBlock] for bounds-safe array fallbacks.
+///
+/// ## Returns
+/// Default empty [WitnessBlock].
+empty_witness_block() -> WitnessBlock = WitnessBlock(
+  witness_digest: digest_zero(),
+  kind: #proofKernel,
+  payload: [],
+);
+
+/// Inserts [item] into ascending [subjects], rejecting duplicate `subject_digest`.
+///
+/// ## Params
+/// - [subjects]: Currently sorted subject bindings.
+/// - [item]: New binding to insert.
+///
+/// ## Returns
+/// `#ok([ProofSubjectBinding])` or `#err(#duplicateSubject(item.subject_digest))`.
+local insert_subject_sorted(subjects: [ProofSubjectBinding], item: ProofSubjectBinding) -> #ok(
+  [ProofSubjectBinding],
+)
+  | #err(ReplayError) {
+  res = loop i {
+    initial out: [ProofSubjectBinding] = [];
+    initial inserted = false;
+    initial dup = false;
+    while i < subjects.len && !dup;
+    cur = subjects[i] else #outOfBounds -> empty_subject_binding();
+    cmp = digest_cmp(item.subject_digest, cur.subject_digest);
+    if cmp == 0 {
+      dup' = true;
+    } else if !inserted && cmp < 0 {
+      out' = out.push(item).push(cur);
+      inserted' = true;
+    } else {
+      out' = out.push(cur);
+    };
+    {
+      .out = out;
+      .inserted = inserted;
+      .dup = dup;
+    }
+  };
+  if res.dup { #err(#duplicateSubject(item.subject_digest)) } else if res.inserted { #ok(res.out) } else {
+    #ok(res.out.push(item))
+  }
+}
+
+/// Inserts [blk] into ascending [witnesses], deduplicating identical `witness_digest`.
+///
+/// ## Params
+/// - [witnesses]: Currently sorted deduplicated witness blocks.
+/// - [blk]: Candidate witness block.
+///
+/// ## Returns
+/// Updated sorted deduplicated witness array.
+local insert_witness_dedup(witnesses: [WitnessBlock], blk: WitnessBlock) -> [WitnessBlock] {
+  res = loop i {
+    initial out: [WitnessBlock] = [];
+    initial done = false;
+    while i < witnesses.len;
+    cur = witnesses[i] else #outOfBounds -> empty_witness_block();
+    cmp = digest_cmp(blk.witness_digest, cur.witness_digest);
+    if !done && cmp == 0 {
+      out' = out.push(cur);
+      done' = true;
+    } else if !done && cmp < 0 {
+      out' = out.push(blk).push(cur);
+      done' = true;
+    } else {
+      out' = out.push(cur);
+    };
+    {
+      .out = out;
+      .done = done;
+    }
+  };
+  if res.done then res.out else res.out.push(blk)
+}
+
+/// Builds a canonically sorted and witness-deduplicated [ZedProofArtifact].
+///
+/// Mirrors `ZedProofArtifact::build`: rejects non-canonical cache keys or
+/// `obligation_hash != subject_digest`, sorts subjects by `subject_digest` while rejecting duplicates, and
+/// sorts/deduplicates witness blocks by `witness_digest`.
+///
+/// ## Params
+/// - [kernel_version]: Proof kernel version.
+/// - [entries]: Unsorted `(subject_digest, cache_key, witness_block)` triples.
+///
+/// ## Returns
+/// `#ok(ZedProofArtifact)` or `#err(ReplayError)`.
+proof_artifact_build(kernel_version: int, entries: [(Digest, ProofCacheKey, WitnessBlock)]) -> #ok(
+  ZedProofArtifact,
+)
+  | #err(ReplayError) {
+  st = loop i {
+    initial subjects: [ProofSubjectBinding] = [];
+    initial witnesses: [WitnessBlock] = [];
+    initial ok = true;
+    initial err: ReplayError = #unsortedSubjects(0);
+    while i < entries.len && ok;
+    triple = entries[i]
+      else #outOfBounds -> (digest_zero(), empty_subject_binding().cache_key, empty_witness_block());
+    (sdig, key, blk) = triple;
+    if !proof_cache_key_is_canonical(key) || !digest_eq(key.obligation_hash, sdig) {
+      ok' = false;
+      err' = #nonCanonicalCacheKey(sdig);
+    } else {
+      binding = ProofSubjectBinding(subject_digest: sdig, cache_key: key, witness_digest: blk.witness_digest);
+      match insert_subject_sorted(subjects, binding) {
+        #err(e) -> {
+          ok' = false;
+          err' = e;
+        },
+        #ok(next_s) -> {
+          subjects' = next_s;
+          witnesses' = insert_witness_dedup(witnesses, blk);
+        },
+      };
+    };
+    {
+      .subjects = subjects;
+      .witnesses = witnesses;
+      .ok = ok;
+      .err = err;
+    }
+  };
+  if st.ok { #ok(ZedProofArtifact(kernel_version:, subjects: st.subjects, witnesses: st.witnesses)) } else {
+    #err(st.err)
+  }
+}

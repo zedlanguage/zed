@@ -1,0 +1,385 @@
+//! Deterministic canonical text codec for `zed.proof` artifacts and `zed.pins` proof pins.
+//!
+//! Mirrors: crates/zed-verify/src/proof_replay/text_codec.rs (`encode_proof_artifact_text`,
+//! `decode_proof_artifact_text`, `format_proof_pin`, `parse_proof_pin`, `verify_proof_pin`).
+
+import hash.digest.{Digest};
+
+import ds.id.{u32_max};
+
+import verify.proof_replay.cache_key.{empty_subject_binding, empty_witness_block};
+
+import verify.proof_replay.text_util.{
+  decode_lower_hex,
+  encode_lower_hex,
+  join_digests,
+  parse_lower_digest,
+  parse_uint_str,
+  split_by_byte,
+  split_lines,
+  strip_prefix_str,
+  uint_to_str,
+};
+
+import verify.proof_replay.types.{
+  ProofCacheKey,
+  ProofSubjectBinding,
+  ReplayError,
+  WitnessBlock,
+  ZedProofArtifact,
+  max_key_digests,
+  max_proof_subjects,
+  max_proof_witnesses,
+  max_witness_payload_bytes,
+  proof_artifact_text_header,
+  witness_kind_as_str,
+  witness_kind_parse_str,
+};
+
+/// Encodes [artifact] into its deterministic canonical text `zed.proof` format.
+///
+/// ## Params
+/// - [artifact]: Proof artifact.
+///
+/// ## Returns
+/// Canonical multi-line `zed.proof v1` UTF-8 text string.
+encode_proof_artifact_text(artifact: ZedProofArtifact) -> Utf8String {
+  hdr = proof_artifact_text_header()
+    ++ " kernel="
+    ++ uint_to_str(artifact.kernel_version)
+    ++ " subjects="
+    ++ uint_to_str(artifact.subjects.len)
+    ++ " witnesses="
+    ++ uint_to_str(artifact.witnesses.len)
+    ++ "\n";
+  with_w = loop i {
+    initial out = hdr;
+    while i < artifact.witnesses.len;
+    w = artifact.witnesses[i] else #outOfBounds -> empty_witness_block();
+    line = "witness "
+      ++ witness_kind_as_str(w.kind)
+      ++ " "
+      ++ w.witness_digest.to_hex
+      ++ " "
+      ++ encode_lower_hex(w.payload)
+      ++ "\n";
+    out' = out ++ line;
+    out
+  };
+  loop i {
+    initial out = with_w;
+    while i < artifact.subjects.len;
+    s = artifact.subjects[i] else #outOfBounds -> empty_subject_binding();
+    line = "subject "
+      ++ s.subject_digest.to_hex
+      ++ " "
+      ++ s.cache_key.obligation_hash.to_hex
+      ++ " "
+      ++ uint_to_str(s.cache_key.proof_kernel_version)
+      ++ " decides=["
+      ++ join_digests(s.cache_key.decides_digests)
+      ++ "] interfaces=["
+      ++ join_digests(s.cache_key.interface_digests)
+      ++ "] -> "
+      ++ s.witness_digest.to_hex
+      ++ "\n";
+    out' = out ++ line;
+    out
+  }
+}
+
+/// Parses a `<key><uint>` token enforcing `<= max_val`.
+///
+/// ## Params
+/// - [tok]: Header token.
+/// - [key]: Expected prefix including `=`.
+/// - [max_val]: Upper ceiling.
+/// - [line_no]: One-based line number.
+///
+/// ## Returns
+/// `#ok(int)` or `#err(ReplayError)`.
+local parse_kv_bounded(tok: Utf8String, key: Utf8String, max_val: int, line_no: int) -> #ok(int)
+  | #err(ReplayError) = match strip_prefix_str(tok, key) {
+  #none -> #err(#textParse(line_no, "missing expected header key prefix")),
+  #some(val_s) -> match parse_uint_str(val_s) {
+    #none -> #err(#textParse(line_no, "invalid unsigned integer in header")),
+    #some(v) -> if v > max_val { #err(#textParse(line_no, "header count exceeds ceiling")) } else { #ok(v) },
+  },
+};
+
+/// Parses a `zed.proof v1 kernel=<v> subjects=<n> witnesses=<m>` header line.
+///
+/// ## Params
+/// - [line]: Header line text.
+///
+/// ## Returns
+/// `#ok((kernel_ver, expected_subjects, expected_witnesses))` or `#err(ReplayError)`.
+local parse_text_header(line: Utf8String) -> #ok((int, int, int))
+  | #err(ReplayError) = match strip_prefix_str(line, proof_artifact_text_header()) {
+  #none -> #err(#textParse(1, "missing `zed.proof v1` header")),
+  #some(rest) -> {
+    raw_parts = split_by_byte(rest, 32);
+    parts = loop i {
+      initial acc: [Utf8String] = [];
+      while i < raw_parts.len;
+      tok = raw_parts[i] else #outOfBounds -> "";
+      if tok.byte_len > 0 {
+        acc' = acc.push(tok);
+      };
+      acc
+    };
+    if parts.len != 3 { #err(#textParse(1, "expected `kernel=<v> subjects=<n> witnesses=<m>`")) } else {
+      p0 = parts[0] else #outOfBounds -> "";
+      p1 = parts[1] else #outOfBounds -> "";
+      p2 = parts[2] else #outOfBounds -> "";
+      match parse_kv_bounded(p0, "kernel=", u32_max(), 1) {
+        #err(e) -> #err(e),
+        #ok(kv) -> match parse_kv_bounded(p1, "subjects=", max_proof_subjects(), 1) {
+          #err(e) -> #err(e),
+          #ok(sc) -> match parse_kv_bounded(p2, "witnesses=", max_proof_witnesses(), 1) {
+            #err(e) -> #err(e),
+            #ok(wc) -> #ok((kv, sc, wc)),
+          },
+        },
+      }
+    }
+  },
+};
+
+/// Parses one `witness <kind> <digest> <hex-payload>` line.
+///
+/// ## Params
+/// - [line_no]: One-based line number.
+/// - [line]: Raw witness line text.
+///
+/// ## Returns
+/// `#ok(WitnessBlock)` or `#err(ReplayError)`.
+local parse_witness_line(line_no: int, line: Utf8String) -> #ok(WitnessBlock) | #err(ReplayError) {
+  parts = split_by_byte(line, 32);
+  if parts.len != 4 || (parts[0] else #outOfBounds -> "") != "witness" {
+    #err(#textParse(line_no, "expected `witness <kind> <digest> <hex-payload>`"))
+  } else {
+    kind_s = parts[1] else #outOfBounds -> "";
+    dig_s = parts[2] else #outOfBounds -> "";
+    hex_s = parts[3] else #outOfBounds -> "";
+    match witness_kind_parse_str(kind_s) {
+      #none -> #err(#textParse(line_no, "unknown witness kind")),
+      #some(kind) -> match parse_lower_digest(dig_s) {
+        #none -> #err(#textParse(line_no, "invalid 64-char lowercase witness digest")),
+        #some(wdig) -> match decode_lower_hex(hex_s, max_witness_payload_bytes()) {
+          #none -> #err(#textParse(line_no, "invalid or oversized lowercase hex payload")),
+          #some(payload) -> #ok(WitnessBlock(witness_digest: wdig, kind:, payload:)),
+        },
+      },
+    }
+  }
+}
+
+/// Parses a `prefix=[d0,d1,...]` bracketed lowercase-digest list.
+///
+/// ## Params
+/// - [tok]: Token text.
+/// - [prefix]: Required prefix (`"decides="` or `"interfaces="`).
+/// - [line_no]: One-based line number.
+///
+/// ## Returns
+/// `#ok([Digest])` or `#err(ReplayError)`.
+local parse_bracket_digests(tok: Utf8String, prefix: Utf8String, line_no: int) -> #ok([Digest])
+  | #err(ReplayError) = match strip_prefix_str(tok, prefix) {
+  #none -> #err(#textParse(line_no, "missing bracket list prefix")),
+  #some(rest) -> {
+    rn = rest.byte_len;
+    if rn < 2
+      || (rest.byte_at(0) else #outOfBounds -> 0) != 91
+      || (rest.byte_at(rn - 1) else #outOfBounds -> 0) != 93 {
+      #err(#textParse(line_no, "unclosed bracket digest list"))
+    } else {
+      inner = rest.slice(1, rn - 1);
+      if inner.byte_len == 0 { #ok([]) } else {
+        items = split_by_byte(inner, 44);
+        if items.len > max_key_digests() {
+          #err(#textParse(line_no, "digest list exceeds MAX_KEY_DIGESTS"))
+        } else {
+          st = loop i {
+            initial out: [Digest] = [];
+            initial ok = true;
+            while i < items.len && ok;
+            it = items[i] else #outOfBounds -> "";
+            match parse_lower_digest(it) {
+              #none -> {
+                ok' = false;
+              },
+              #some(d) -> {
+                out' = out.push(d);
+              },
+            };
+            {
+              .out = out;
+              .ok = ok;
+            }
+          };
+          if st.ok { #ok(st.out) } else { #err(#textParse(line_no, "invalid lowercase digest in list")) }
+        }
+      }
+    }
+  },
+};
+
+/// Parses one `subject <subj> <obl> <kv> decides=[...] interfaces=[...] -> <wit>` line.
+///
+/// ## Params
+/// - [line_no]: One-based line number.
+/// - [line]: Raw subject line text.
+///
+/// ## Returns
+/// `#ok(ProofSubjectBinding)` or `#err(ReplayError)`.
+local parse_subject_line(line_no: int, line: Utf8String) -> #ok(ProofSubjectBinding) | #err(ReplayError) {
+  parts = split_by_byte(line, 32);
+  if parts.len != 8
+    || (parts[0] else #outOfBounds -> "") != "subject"
+    || (parts[6] else #outOfBounds -> "") != "->" {
+    #err(#textParse(line_no, "expected `subject <subj> <obl> <kv> decides=[...] interfaces=[...] -> <wit>`"))
+  } else {
+    match parse_lower_digest(parts[1] else #outOfBounds -> "") {
+      #none -> #err(#textParse(line_no, "invalid subject digest")),
+      #some(sdig) -> match parse_lower_digest(parts[2] else #outOfBounds -> "") {
+        #none -> #err(#textParse(line_no, "invalid obligation digest")),
+        #some(odig) -> match parse_uint_str(parts[3] else #outOfBounds -> "") {
+          #none -> #err(#textParse(line_no, "invalid kernel version in subject line")),
+          #some(kv) -> if kv > u32_max() { #err(#textParse(line_no, "kernel version exceeds u32")) } else {
+            parse_subject_lists(parts, sdig, odig, kv, line_no)
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Parses the `decides`, `interfaces`, and target witness fields of a subject line.
+///
+/// ## Params
+/// - [parts]: Eight whitespace-split tokens of the subject line.
+/// - [sdig]: Subject digest.
+/// - [odig]: Obligation digest.
+/// - [kv]: Kernel version.
+/// - [line_no]: One-based line number.
+///
+/// ## Returns
+/// `#ok(ProofSubjectBinding)` or `#err(ReplayError)`.
+local parse_subject_lists(parts: [Utf8String], sdig: Digest, odig: Digest, kv: int, line_no: int) -> #ok(
+  ProofSubjectBinding,
+)
+  | #err(ReplayError) = match parse_bracket_digests(parts[4] else #outOfBounds -> "", "decides=", line_no) {
+  #err(e) -> #err(e),
+  #ok(decs) -> match parse_bracket_digests(parts[5] else #outOfBounds -> "", "interfaces=", line_no) {
+    #err(e) -> #err(e),
+    #ok(ifs) -> match parse_lower_digest(parts[7] else #outOfBounds -> "") {
+      #none -> #err(#textParse(line_no, "invalid target witness digest")),
+      #some(wdig) -> #ok(
+        ProofSubjectBinding(
+          subject_digest: sdig,
+          cache_key: ProofCacheKey(
+            obligation_hash: odig,
+            proof_kernel_version: kv,
+            decides_digests: decs,
+            interface_digests: ifs,
+          ),
+          witness_digest: wdig,
+        ),
+      ),
+    },
+  },
+};
+
+/// Parses the witness and subject tables after header and line-count validation.
+///
+/// ## Params
+/// - [lines]: Split artifact lines.
+/// - [kv]: Parsed kernel version.
+/// - [exp_w]: Expected witness line count.
+/// - [exp_s]: Expected subject line count.
+///
+/// ## Returns
+/// `#ok(ZedProofArtifact)` or `#err(ReplayError)`.
+local decode_text_tables(lines: [Utf8String], kv: int, exp_w: int, exp_s: int) -> #ok(ZedProofArtifact)
+  | #err(ReplayError) {
+  wst = loop i {
+    initial out: [WitnessBlock] = [];
+    initial ok = true;
+    initial err: ReplayError = #textParse(1, "");
+    while i < exp_w && ok;
+    ln = lines[1 + i] else #outOfBounds -> "";
+    match parse_witness_line(2 + i, ln) {
+      #err(e) -> {
+        ok' = false;
+        err' = e;
+      },
+      #ok(wb) -> {
+        out' = out.push(wb);
+      },
+    };
+    {
+      .out = out;
+      .ok = ok;
+      .err = err;
+    }
+  };
+  if !wst.ok { #err(wst.err) } else {
+    sst = loop i {
+      initial out: [ProofSubjectBinding] = [];
+      initial ok = true;
+      initial err: ReplayError = #textParse(1, "");
+      while i < exp_s && ok;
+      ln = lines[1 + exp_w + i] else #outOfBounds -> "";
+      match parse_subject_line(2 + exp_w + i, ln) {
+        #err(e) -> {
+          ok' = false;
+          err' = e;
+        },
+        #ok(sb) -> {
+          out' = out.push(sb);
+        },
+      };
+      {
+        .out = out;
+        .ok = ok;
+        .err = err;
+      }
+    };
+    if sst.ok { #ok(ZedProofArtifact(kernel_version: kv, subjects: sst.out, witnesses: wst.out)) } else {
+      #err(sst.err)
+    }
+  }
+}
+
+/// Parses a canonical text `zed.proof` artifact losslessly.
+///
+/// ## Params
+/// - [text]: Canonical text `zed.proof v1` artifact.
+///
+/// ## Returns
+/// `#ok(ZedProofArtifact)` or `#err(ReplayError)`.
+decode_proof_artifact_text(text: Utf8String) -> #ok(ZedProofArtifact) | #err(ReplayError) {
+  lines = split_lines(text);
+  if lines.len == 0 { #err(#textParse(1, "empty zed.proof artifact")) } else {
+    hdr = lines[0] else #outOfBounds -> "";
+    match parse_text_header(hdr) {
+      #err(e) -> #err(e),
+      #ok(hp) -> {
+        (kv, exp_s, exp_w) = hp;
+        body_bytes = max(0, text.byte_len - hdr.byte_len);
+        if exp_w > body_bytes div 64 {
+          #err(#textParse(1, "declared witness count exceeds text size"))
+        } else if exp_s > body_bytes div 128 {
+          #err(#textParse(1, "declared subject count exceeds text size"))
+        } else if lines.len < 1 + exp_w {
+          #err(#textParse(lines.len + 1, "truncated zed.proof witness table"))
+        } else if lines.len < 1 + exp_w + exp_s {
+          #err(#textParse(lines.len + 1, "truncated zed.proof subject table"))
+        } else if lines.len > 1 + exp_w + exp_s {
+          #err(#textParse(2 + exp_w + exp_s, "unexpected trailing line in zed.proof"))
+        } else { decode_text_tables(lines, kv, exp_w, exp_s) }
+      },
+    }
+  }
+}

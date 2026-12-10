@@ -1,0 +1,364 @@
+//! Symbolic environment and node stepping helpers for Euler-tour `.fold`/`.map` enter helper verification
+//! (`crates/zed-zir/src/rec/{emit,lower}.rs`).
+//!
+//! Split from `verify.termination_zir_euler_enter` so every Euler-tour module stays strictly under 500 LOC.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_euler.rs
+
+import zir.arr.{contains_int, get_int, slice_ints};
+
+import verify.termination.{OptIntVal};
+
+import verify.termination_zir_arith.{
+  zir_empty_node,
+  zir_empty_region,
+  zir_inputs_or_empty,
+  zir_outputs_or_empty,
+  zir_regions_or_empty,
+};
+
+import zir.ir.{Node, Region, ZirModule};
+
+import zir.ir_ops.{ConstVal, IdSpan, PrimOp};
+
+/// One `(vid, is_nonzero)` entry mapping an integer constant SSA value to its phase flag.
+///
+/// ## Fields
+/// - [vid]: SSA value id.
+/// - [is_nonzero]: `true` for exit phase (`!= 0`), `false` for enter phase (`== 0`).
+struct ValPhaseEntry { vid: int, is_nonzero: bool }
+
+/// Optional boolean phase flag lookup result.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: phase flag when [has] is `true`.
+local struct OptBool { has: bool, val: bool }
+
+/// Symbolic value-tracking environment inside an Euler-tour enter helper region.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_euler.rs::EnterEnv`.
+///
+/// ## Fields
+/// - [work_chain]: SSA values holding the monotonically extended worklist stack.
+/// - [node_vals]: SSA values holding the current tree node parameter.
+/// - [subterm_vals]: SSA values holding proper structural subterms of [node_vals].
+/// - [int_consts]: phase flags (`false` = enter `0`, `true` = exit `!= 0`).
+/// - [valid_frames]: SSA values holding valid 4-tuple worklist frames.
+struct EnterEnv {
+  work_chain: [int],
+  node_vals: [int],
+  subterm_vals: [int],
+  int_consts: [ValPhaseEntry],
+  valid_frames: [int],
+}
+
+/// One queued child `Gamma` branch `(rid, env)` awaiting enter-helper verification.
+///
+/// ## Fields
+/// - [rid]: branch `RegionId`.
+/// - [env]: forwarded branch [EnterEnv].
+struct GammaBranchItem { rid: int, env: EnterEnv }
+
+/// Pending child `Gamma` verification state on an [EnterFrame].
+///
+/// ## Fields
+/// - [has]: `true` when a `Gamma` expansion is currently active on this frame.
+/// - [out_v]: optional single output SSA value of the `Gamma` node.
+/// - [remaining]: remaining `(rid, env)` branches to check (LIFO stack).
+/// - [all_ok]: conjunction of child branch verification outcomes.
+struct PendingGamma { has: bool, out_v: OptIntVal, remaining: [GammaBranchItem], all_ok: bool }
+
+/// Explicit DFS frame for strictly iterative `walk_euler_enter`.
+///
+/// ## Fields
+/// - [rid]: active `RegionId`.
+/// - [node_idx]: next node index inside `reg.nodes`.
+/// - [env]: current [EnterEnv].
+/// - [pending_gamma]: active child `Gamma` state (`has: false` when idle).
+struct EnterFrame { rid: int, node_idx: int, env: EnterEnv, pending_gamma: PendingGamma }
+
+/// Result of [step_enter_node]: boolean validity plus updated [EnterFrame].
+///
+/// ## Fields
+/// - [ok]: `true` when the node obeys Euler-enter constraints.
+/// - [frame]: updated [EnterFrame].
+struct StepEnterRes { ok: bool, frame: EnterFrame }
+
+/// Returns an empty [EnterEnv].
+///
+/// ## Returns
+/// Empty enter environment.
+enter_env_empty() -> EnterEnv = EnterEnv(
+  work_chain: [],
+  node_vals: [],
+  subterm_vals: [],
+  int_consts: [],
+  valid_frames: [],
+);
+
+/// Returns an idle [PendingGamma] sentinel (`has: false`).
+///
+/// ## Returns
+/// Inactive [PendingGamma].
+pending_gamma_none() -> PendingGamma = PendingGamma(
+  has: false,
+  out_v: OptIntVal(has: false, val: -1),
+  remaining: [],
+  all_ok: true,
+);
+
+/// Inserts [v] into integer set [xs] if not already present.
+///
+/// ## Params
+/// - [xs]: existing integer set.
+/// - [v]: value to insert.
+///
+/// ## Returns
+/// Updated set containing [v].
+euler_set_insert_int(xs: [int], v: int) -> [int] = if contains_int(xs, v) then xs else xs.push(v);
+
+/// Looks up [vid] in [entries] (`ValueId -> is_nonzero`).
+///
+/// ## Params
+/// - [entries]: phase constant table.
+/// - [vid]: SSA value id.
+///
+/// ## Returns
+/// [OptBool] with phase flag, or `has: false`.
+local phase_map_get(entries: [ValPhaseEntry], vid: int) -> OptBool {
+  def_e = ValPhaseEntry(vid: -1, is_nonzero: false);
+  st = loop i {
+    initial .found = false;
+    initial .val = false;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.vid == vid {
+      found' = true;
+      val' = e.is_nonzero;
+    };
+  };
+  OptBool(has: st.found, val: st.val)
+}
+
+/// Inserts or updates `(vid, is_nonzero)` in [entries].
+///
+/// ## Params
+/// - [entries]: phase constant table.
+/// - [vid]: SSA value id.
+/// - [is_nonzero]: phase flag.
+///
+/// ## Returns
+/// Updated phase constant table.
+local phase_map_insert(entries: [ValPhaseEntry], vid: int, is_nonzero: bool) -> [ValPhaseEntry] {
+  def_e = ValPhaseEntry(vid: -1, is_nonzero: false);
+  pos = loop i {
+    initial .idx = -1;
+    while i < entries.len && idx < 0;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.vid == vid {
+      idx' = i;
+    };
+  }.idx;
+  entry = ValPhaseEntry(vid:, is_nonzero:);
+  if pos >= 0 && pos < entries.len { entries.set(pos, entry) else #outOfBounds -> [] } else {
+    entries.push(entry)
+  }
+}
+
+/// Copies all symbolic enter-helper tags from [src] onto [dst] in [env].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_euler.rs::copy_enter_val`.
+///
+/// ## Params
+/// - [env]: enter environment.
+/// - [src]: source SSA value id.
+/// - [dst]: destination SSA value id.
+///
+/// ## Returns
+/// Updated [EnterEnv].
+local copy_enter_val(env: EnterEnv, src: int, dst: int) -> EnterEnv {
+  wc = if contains_int(env.work_chain, src) { euler_set_insert_int(env.work_chain, dst) } else {
+    env.work_chain
+  };
+  nv = if contains_int(env.node_vals, src) { euler_set_insert_int(env.node_vals, dst) } else {
+    env.node_vals
+  };
+  sv = if contains_int(env.subterm_vals, src) { euler_set_insert_int(env.subterm_vals, dst) } else {
+    env.subterm_vals
+  };
+  op = phase_map_get(env.int_consts, src);
+  ic = if op.has then phase_map_insert(env.int_consts, dst, op.val) else env.int_consts;
+  vf = if contains_int(env.valid_frames, src) { euler_set_insert_int(env.valid_frames, dst) } else {
+    env.valid_frames
+  };
+  EnterEnv(work_chain: wc, node_vals: nv, subterm_vals: sv, int_consts: ic, valid_frames: vf)
+}
+
+/// Updates [env] for one primitive op [op] producing [out_v] from [ins].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_euler.rs::step_enter_prim`.
+///
+/// ## Params
+/// - [op]: primitive ZIR op.
+/// - [ins]: operand SSA value ids.
+/// - [out_v]: primary output SSA value id.
+/// - [env]: enter environment.
+///
+/// ## Returns
+/// Updated [EnterEnv].
+local step_enter_prim(op: PrimOp, ins: [int], out_v: int, env: EnterEnv) -> EnterEnv = match op {
+  #atomPayload -> if ins.len == 1 {
+    v0 = get_int(ins, 0, -1);
+    if contains_int(env.node_vals, v0) || contains_int(env.subterm_vals, v0) {
+      env with { subterm_vals = euler_set_insert_int(env.subterm_vals, out_v) }
+    } else { env }
+  } else { env },
+  #tupleGet(_) -> if ins.len == 1 && contains_int(env.subterm_vals, get_int(ins, 0, -1)) {
+    env with { subterm_vals = euler_set_insert_int(env.subterm_vals, out_v) }
+  } else { env },
+  #tupleMake -> if ins.len == 4 {
+    op0 = phase_map_get(env.int_consts, get_int(ins, 0, -1));
+    v2 = get_int(ins, 2, -1);
+    if op0.has && (op0.val || contains_int(env.subterm_vals, v2)) {
+      env with { valid_frames = euler_set_insert_int(env.valid_frames, out_v) }
+    } else { env }
+  } else { env },
+  #arrayPush -> if ins.len == 2 {
+    v0 = get_int(ins, 0, -1);
+    v1 = get_int(ins, 1, -1);
+    if contains_int(env.work_chain, v0) && contains_int(env.valid_frames, v1) {
+      env with { work_chain = euler_set_insert_int(env.work_chain, out_v) }
+    } else { env }
+  } else { env },
+  _ -> env,
+};
+
+/// Prepares reversed child branch queue for a `Gamma` node inside [step_enter_node].
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [branches]: branch `IdSpan`.
+/// - [ins]: `Gamma` input value ids (`[pred, fwd...]`).
+/// - [outs]: `Gamma` output value ids.
+/// - [frame]: active [EnterFrame].
+///
+/// ## Returns
+/// [StepEnterRes] with `pending_gamma` populated, or `ok: false` if malformed.
+local step_enter_gamma(
+  module: ZirModule,
+  branches: IdSpan,
+  ins: [int],
+  outs: [int],
+  frame: EnterFrame,
+) -> StepEnterRes {
+  def_reg = zir_empty_region();
+  brs = zir_regions_or_empty(module, branches);
+  fwd = slice_ints(ins, 1, ins.len);
+  children = loop k {
+    initial .out: [GammaBranchItem] = [];
+    while k < brs.len;
+    br = get_int(brs, brs.len - 1 - k, -1);
+    if br >= 0 && br < module.regions.len {
+      breg = module.regions[br] else #outOfBounds -> def_reg;
+      lim = if fwd.len < breg.params.len then fwd.len else breg.params.len;
+      cenv = loop j {
+        initial .e = frame.env;
+        while j < lim;
+        src = get_int(fwd, j, -1);
+        dst = get_int(breg.params, j, -1);
+        e' = copy_enter_val(e, src, dst);
+      }.e;
+      out' = out.push(GammaBranchItem(rid: br, env: cenv));
+    };
+  }.out;
+  if brs.len == 0 || children.len != brs.len { StepEnterRes(ok: false, frame:) } else {
+    out_v = if outs.len == 1 { OptIntVal(has: true, val: get_int(outs, 0, -1)) } else {
+      OptIntVal(has: false, val: -1)
+    };
+    pg = PendingGamma(has: true, out_v:, remaining: children, all_ok: true);
+    StepEnterRes(
+      ok: true,
+      frame: EnterFrame(rid: frame.rid, node_idx: frame.node_idx, env: frame.env, pending_gamma: pg),
+    )
+  }
+}
+
+/// Processes one node [nid] inside region [reg] during `walk_euler_enter`.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_euler.rs::step_enter_node`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [reg]: enclosing [Region].
+/// - [nid]: node id to inspect.
+/// - [frame]: current [EnterFrame].
+///
+/// ## Returns
+/// [StepEnterRes] carrying updated frame and validity flag.
+step_enter_node(module: ZirModule, reg: Region, nid: int, frame: EnterFrame) -> StepEnterRes {
+  if nid < 0 || nid >= module.nodes.len { StepEnterRes(ok: false, frame:) } else {
+    def_nd = zir_empty_node();
+    nd = module.nodes[nid] else #outOfBounds -> def_nd;
+    ins = zir_inputs_or_empty(module, nid);
+    outs = zir_outputs_or_empty(module, nid);
+    has_o = outs.len > 0;
+    o0 = get_int(outs, 0, -1);
+    match nd.kind {
+      #constVal(cid) -> if has_o && cid >= 0 && cid < module.consts.len {
+        def_cv: ConstVal = #unit;
+        cv: ConstVal = module.consts[cid] else #outOfBounds -> def_cv;
+        next_env = match cv {
+          #int(n) -> EnterEnv(
+            work_chain: frame.env.work_chain,
+            node_vals: frame.env.node_vals,
+            subterm_vals: frame.env.subterm_vals,
+            int_consts: phase_map_insert(frame.env.int_consts, o0, n != 0),
+            valid_frames: frame.env.valid_frames,
+          ),
+          _ -> frame.env,
+        };
+        StepEnterRes(
+          ok: true,
+          frame: EnterFrame(
+            rid: frame.rid,
+            node_idx: frame.node_idx,
+            env: next_env,
+            pending_gamma: frame.pending_gamma,
+          ),
+        )
+      } else { StepEnterRes(ok: true, frame:) },
+      #loadParam(index) -> if has_o && index >= 0 && index < reg.params.len {
+        p = get_int(reg.params, index, -1);
+        next_env = copy_enter_val(frame.env, p, o0);
+        StepEnterRes(
+          ok: true,
+          frame: EnterFrame(
+            rid: frame.rid,
+            node_idx: frame.node_idx,
+            env: next_env,
+            pending_gamma: frame.pending_gamma,
+          ),
+        )
+      } else { StepEnterRes(ok: true, frame:) },
+      #prim(op) -> if has_o {
+        next_env = step_enter_prim(op, ins, o0, frame.env);
+        StepEnterRes(
+          ok: true,
+          frame: EnterFrame(
+            rid: frame.rid,
+            node_idx: frame.node_idx,
+            env: next_env,
+            pending_gamma: frame.pending_gamma,
+          ),
+        )
+      } else { StepEnterRes(ok: true, frame:) },
+      #gamma(branches) -> step_enter_gamma(module, branches, ins, outs, frame),
+      #theta(_) -> StepEnterRes(ok: false, frame:),
+      #apply(_) -> StepEnterRes(ok: false, frame:),
+      #lambda(_, _, _) -> StepEnterRes(ok: false, frame:),
+      #elseHandle(_, _, _) -> StepEnterRes(ok: false, frame:),
+      _ -> StepEnterRes(ok: true, frame:),
+    }
+  }
+}

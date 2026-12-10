@@ -1,0 +1,466 @@
+//! Strictly iterative bounded pattern matcher for caller-authorized [VerifiedCustomRule]s in
+//! `verify.egraph_verify`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/custom_rules.rs 1-to-1 with an explicit backtracking stack
+//! bounded at 64 frames for 2-operand `AcMulti` commutativity and full `Wipe`, totality, and finite-float
+//! elision checks.
+
+import verify.egraph_verify.policy.{CertPat, CertPatNode, VerifiedCustomRule};
+
+import verify.egraph_verify.term.{
+  CertNode,
+  TotalityFact,
+  cert_ac_tag,
+  cert_bin_tag,
+  cert_unary_tag,
+  max_cert_arity,
+};
+
+import verify.egraph_verify.uf.{TermAnalysis};
+
+import num.rat.{rat_eq};
+
+import zir.arr.{contains_int, get_bool, get_int};
+
+/// Maximum number of explicit backtracking frames spawned for 2-arg `AcMulti` symmetry.
+///
+/// ## Returns
+/// Bound `64`.
+local max_custom_match_frames() -> int = 64;
+
+/// Result of attempting to match a caller-authorized [VerifiedCustomRule].
+///
+/// ## Variants
+/// - `#cmMatched`: both sides matched without discarding `Wipe`, non-total, or non-finite operands.
+/// - `#cmWipeElided`: matched only by discarding or introducing a `Wipe` barrier.
+/// - `#cmNonTotalElided`: matched only by discarding or introducing a potentially faulting operand.
+/// - `#cmNonFiniteElided`: matched only by discarding or introducing a non-finite float operand.
+/// - `#cmNoMatch`: pattern did not structurally match `(src, dst)`.
+type CustomMatchOutcome = #cmMatched | #cmWipeElided | #cmNonTotalElided | #cmNonFiniteElided | #cmNoMatch;
+
+/// One pending `(is_rhs, pat_node_id, term_id)` structural match work item.
+///
+/// ## Fields
+/// - [is_rhs]: `true` when matching against `rule.rhs`, `false` for `rule.lhs`.
+/// - [pid]: node index in pattern arena.
+/// - [tid]: term index in certificate arena.
+local struct WorkItem { is_rhs: bool, pid: int, tid: int }
+
+/// Explicit backtracking frame holding pending work and variable bindings.
+///
+/// ## Fields
+/// - [work]: pending `(is_rhs, pid, tid)` stack.
+/// - [env]: bound `pat_var -> term_id` substitution map.
+/// - [bound_vars]: list of keys inserted into [env] for deterministic traversal.
+local struct MatchFrame { work: [WorkItem], env: int ->? int, bound_vars: [int] }
+
+/// Collected pattern variables and explicit `Wipe` count for one pattern.
+///
+/// ## Fields
+/// - [vars]: distinct pattern variable ids reachable from `pat.root`.
+/// - [wipes]: count of reachable `CertUnaryOp::Wipe` nodes.
+local struct PatVarsWipes { vars: [int], wipes: int }
+
+/// Mutable step result threaded across [step_match_pair].
+///
+/// ## Fields
+/// - [ok]: `true` when the pair matched structurally.
+/// - [frame]: updated active match frame.
+/// - [frames]: updated backtracking frame stack.
+/// - [spawned]: total frames spawned so far.
+local struct StepPairOut { ok: bool, frame: MatchFrame, frames: [MatchFrame], spawned: int }
+
+/// Checks that [pat] is non-empty, has a valid root, and is strictly post-ordered within arity caps.
+///
+/// ## Params
+/// - [pat]: pattern arena to validate.
+///
+/// ## Returns
+/// `true` iff [pat] is well-formed.
+local is_valid_pat(pat: CertPat) -> bool {
+  if pat.nodes.len == 0 || pat.root < 0 || pat.root >= pat.nodes.len { false } else {
+    def_pn: CertPatNode = #cpConstBool(false);
+    loop i {
+      initial .ok = true;
+      while i < pat.nodes.len && ok;
+      pn: CertPatNode = pat.nodes[i] else #outOfBounds -> def_pn;
+      node_ok = match pn {
+        #cpUnary(u) -> u.arg >= 0 && u.arg < i,
+        #cpBinary(b) -> b.lhs >= 0 && b.lhs < i && b.rhs >= 0 && b.rhs < i,
+        #cpCtSelect(s) -> s.cond >= 0
+          && s.cond < i
+          && s.then_val >= 0
+          && s.then_val < i
+          && s.else_val >= 0
+          && s.else_val < i,
+        #cpAcMulti(a) -> a.args.len > 0
+          && a.args.len <= max_cert_arity()
+          && loop k {
+            initial .aok = true;
+            while k < a.args.len && aok;
+            c = get_int(a.args, k, i);
+            if c < 0 || c >= i {
+              aok' = false;
+            };
+          }.aok,
+        #cpOp(o) -> o.args.len <= max_cert_arity()
+          && loop k {
+            initial .aok = true;
+            while k < o.args.len && aok;
+            c = get_int(o.args, k, i);
+            if c < 0 || c >= i {
+              aok' = false;
+            };
+          }.aok,
+        _ -> true,
+      };
+      if !node_ok {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Collects reachable pattern variable ids and `Wipe` node count from `pat.root`.
+///
+/// ## Params
+/// - [pat]: validated pattern arena.
+///
+/// ## Returns
+/// [PatVarsWipes] with reachable variables and `Wipe` count.
+local collect_pat_vars_and_wipes(pat: CertPat) -> PatVarsWipes {
+  def_pn: CertPatNode = #cpConstBool(false);
+  st = loop {
+    initial stack = [pat.root];
+    initial .vars: [int] = [];
+    initial .wipes = 0;
+    while stack.len > 0;
+    empty_s: [int] = [];
+    (s0, pid) = stack.pop() else #empty -> (empty_s, 0);
+    pn: CertPatNode = pat.nodes[pid] else #outOfBounds -> def_pn;
+    match pn {
+      #cpVar(v) -> {
+        stack' = s0;
+        if !contains_int(vars, v) {
+          vars' = vars.push(v);
+        };
+      },
+      #cpUnary(u) -> {
+        if cert_unary_tag(u.op) == 9 {
+          wipes' = wipes + 1;
+        };
+        stack' = s0.push(u.arg);
+      },
+      #cpBinary(b) -> {
+        stack' = s0.push(b.lhs).push(b.rhs);
+      },
+      #cpCtSelect(s) -> {
+        stack' = s0.push(s.cond).push(s.then_val).push(s.else_val);
+      },
+      #cpAcMulti(a) -> {
+        stack' = loop k {
+          initial .st2 = s0;
+          while k < a.args.len;
+          st2' = st2.push(get_int(a.args, k, 0));
+        }.st2;
+      },
+      #cpOp(o) -> {
+        stack' = loop k {
+          initial .st2 = s0;
+          while k < o.args.len;
+          st2' = st2.push(get_int(o.args, k, 0));
+        }.st2;
+      },
+      _ -> {
+        stack' = s0;
+      },
+    };
+  };
+  PatVarsWipes(vars: st.vars, wipes: st.wipes)
+}
+
+/// Pushes zipped `(pa[k], ta[k])` work items in reverse order onto [work].
+///
+/// ## Params
+/// - [work]: existing worklist.
+/// - [is_rhs]: pattern side flag.
+/// - [pa]: pattern child indices.
+/// - [ta]: term child indices (same length as [pa]).
+///
+/// ## Returns
+/// Extended worklist.
+local push_zipped_rev(work: [WorkItem], is_rhs: bool, pa: [int], ta: [int]) -> [WorkItem] {
+  loop {
+    initial idx = pa.len - 1;
+    initial .out = work;
+    while idx >= 0;
+    out' = out.push(WorkItem(is_rhs:, pid: get_int(pa, idx, 0), tid: get_int(ta, idx, 0)));
+    idx' = idx - 1;
+  }.out
+}
+
+/// Matches a compound [CertPatNode] against [tnode] and updates [frame] / [frames].
+///
+/// ## Params
+/// - [is_rhs]: pattern side flag.
+/// - [pnode]: pattern node.
+/// - [tnode]: term node.
+/// - [frame]: current frame (with top item already popped).
+/// - [frames]: backtracking frame stack.
+/// - [spawned]: total frames spawned so far.
+///
+/// ## Returns
+/// [StepPairOut] carrying match success and updated stacks.
+local step_match_compound(
+  is_rhs: bool,
+  pnode: CertPatNode,
+  tnode: CertNode,
+  frame: MatchFrame,
+  frames: [MatchFrame],
+  spawned: int,
+) -> StepPairOut = match pnode {
+  #cpUnary(pu) -> match tnode {
+    #cnUnary(tu) -> if cert_unary_tag(pu.op) == cert_unary_tag(tu.op) {
+      nf = frame with { work = frame.work.push(WorkItem(is_rhs:, pid: pu.arg, tid: tu.arg)) };
+      StepPairOut(ok: true, frame: nf, frames:, spawned:)
+    } else { StepPairOut(ok: false, frame:, frames:, spawned:) },
+    _ -> StepPairOut(ok: false, frame:, frames:, spawned:),
+  },
+  #cpBinary(pb) -> match tnode {
+    #cnBinary(tb) -> if cert_bin_tag(pb.op) == cert_bin_tag(tb.op) {
+      w2 = frame.work
+        .push(WorkItem(is_rhs:, pid: pb.rhs, tid: tb.rhs))
+        .push(WorkItem(is_rhs:, pid: pb.lhs, tid: tb.lhs));
+      StepPairOut(ok: true, frame: frame with { work = w2 }, frames:, spawned:)
+    } else { StepPairOut(ok: false, frame:, frames:, spawned:) },
+    _ -> StepPairOut(ok: false, frame:, frames:, spawned:),
+  },
+  #cpCtSelect(ps) -> match tnode {
+    #cnCtSelect(ts) -> {
+      w2 = frame.work
+        .push(WorkItem(is_rhs:, pid: ps.else_val, tid: ts.else_val))
+        .push(WorkItem(is_rhs:, pid: ps.then_val, tid: ts.then_val))
+        .push(WorkItem(is_rhs:, pid: ps.cond, tid: ts.cond));
+      StepPairOut(ok: true, frame: frame with { work = w2 }, frames:, spawned:)
+    },
+    _ -> StepPairOut(ok: false, frame:, frames:, spawned:),
+  },
+  #cpOp(po) -> match tnode {
+    #cnOp(to) -> if po.tag == to.tag && po.args.len == to.args.len {
+      nf = frame with { work = push_zipped_rev(frame.work, is_rhs, po.args, to.args) };
+      StepPairOut(ok: true, frame: nf, frames:, spawned:)
+    } else { StepPairOut(ok: false, frame:, frames:, spawned:) },
+    _ -> StepPairOut(ok: false, frame:, frames:, spawned:),
+  },
+  #cpAcMulti(pa) -> match tnode {
+    #cnAcMulti(ta) -> if cert_ac_tag(pa.op) == cert_ac_tag(ta.op) && pa.args.len == ta.args.len {
+      spawn_alt = pa.args.len == 2 && spawned < max_custom_match_frames();
+      frames2 = if spawn_alt {
+        alt_w = frame.work
+          .push(WorkItem(is_rhs:, pid: get_int(pa.args, 1, 0), tid: get_int(ta.args, 0, 0)))
+          .push(WorkItem(is_rhs:, pid: get_int(pa.args, 0, 0), tid: get_int(ta.args, 1, 0)));
+        frames.push(frame with { work = alt_w })
+      } else { frames };
+      sp2 = if spawn_alt then spawned + 1 else spawned;
+      nf = frame with { work = push_zipped_rev(frame.work, is_rhs, pa.args, ta.args) };
+      StepPairOut(ok: true, frame: nf, frames: frames2, spawned: sp2)
+    } else { StepPairOut(ok: false, frame:, frames:, spawned:) },
+    _ -> StepPairOut(ok: false, frame:, frames:, spawned:),
+  },
+  _ -> StepPairOut(ok: false, frame:, frames:, spawned:),
+};
+
+/// Attempts to match one `(pnode, tnode)` pair and update [frame] / [frames].
+local step_match_pair(
+  is_rhs: bool,
+  pnode: CertPatNode,
+  tnode: CertNode,
+  tid: int,
+  frame: MatchFrame,
+  frames: [MatchFrame],
+  spawned: int,
+) -> StepPairOut = match pnode {
+  #cpVar(v) -> {
+    got = frame.env.get(v) else #notFound -> -1;
+    if got >= 0 { StepPairOut(ok: got == tid, frame:, frames:, spawned:) } else {
+      nf = MatchFrame(work: frame.work, env: frame.env.set(v, tid), bound_vars: frame.bound_vars.push(v));
+      StepPairOut(ok: true, frame: nf, frames:, spawned:)
+    }
+  },
+  #cpConstInt(a) -> StepPairOut(
+    ok: match tnode { #cnConstInt(b) -> a == b, _ -> false },
+    frame:,
+    frames:,
+    spawned:,
+  ),
+  #cpConstRat(a) -> StepPairOut(
+    ok: match tnode { #cnConstRat(b) -> rat_eq(a, b), _ -> false },
+    frame:,
+    frames:,
+    spawned:,
+  ),
+  #cpConstF64(a) -> StepPairOut(
+    ok: match tnode { #cnConstF64(b) -> a == b, _ -> false },
+    frame:,
+    frames:,
+    spawned:,
+  ),
+  #cpConstF32(a) -> StepPairOut(
+    ok: match tnode { #cnConstF32(b) -> a == b, _ -> false },
+    frame:,
+    frames:,
+    spawned:,
+  ),
+  #cpConstBool(a) -> StepPairOut(
+    ok: match tnode { #cnConstBool(b) -> a == b, _ -> false },
+    frame:,
+    frames:,
+    spawned:,
+  ),
+  _ -> step_match_compound(is_rhs, pnode, tnode, frame, frames, spawned),
+};
+
+/// Drains one [MatchFrame]'s worklist against [terms] and [rule].
+///
+/// ## Params
+/// - [terms]: term arena.
+/// - [rule]: custom rewrite rule.
+/// - [frame]: starting match frame.
+/// - [frames]: backtracking frame stack.
+/// - [spawned]: spawned frame count.
+///
+/// ## Returns
+/// [StepPairOut] with `ok: true` iff all work items matched.
+local run_match_frame(
+  terms: [CertNode],
+  rule: VerifiedCustomRule,
+  frame: MatchFrame,
+  frames: [MatchFrame],
+  spawned: int,
+) -> StepPairOut {
+  def_w = WorkItem(is_rhs: false, pid: 0, tid: 0);
+  def_pn: CertPatNode = #cpConstBool(false);
+  def_tn: CertNode = #cnConstBool(false);
+  st = loop {
+    initial .ok = true;
+    initial .cur = frame;
+    initial .fs = frames;
+    initial .sp = spawned;
+    while ok && cur.work.len > 0;
+    empty_w: [WorkItem] = [];
+    (w_rest, item) = cur.work.pop() else #empty -> (empty_w, def_w);
+    f0 = MatchFrame(work: w_rest, env: cur.env, bound_vars: cur.bound_vars);
+    pat = if item.is_rhs then rule.rhs else rule.lhs;
+    pnode: CertPatNode = pat.nodes[item.pid] else #outOfBounds -> def_pn;
+    tnode: CertNode = terms[item.tid] else #outOfBounds -> def_tn;
+    res = step_match_pair(item.is_rhs, pnode, tnode, item.tid, f0, fs, sp);
+    ok' = res.ok;
+    cur' = res.frame;
+    fs' = res.frames;
+    sp' = res.spawned;
+  };
+  StepPairOut(ok: st.ok, frame: st.cur, frames: st.fs, spawned: st.sp)
+}
+
+/// Checks whether any variable in the symmetric difference `(lhs_vars XOR rhs_vars)` maps to a term violating
+/// check kind `mode` (`0` = `has_wipe`, `1` = `MayFault`, `2` = non-finite).
+///
+/// ## Params
+/// - [frame]: matched frame with populated environment.
+/// - [lhs_vars]: variable ids in `rule.lhs`.
+/// - [rhs_vars]: variable ids in `rule.rhs`.
+/// - [ta]: term analysis.
+/// - [mode]: property selector (`0`, `1`, or `2`).
+///
+/// ## Returns
+/// `true` iff any dropped/introduced pattern variable satisfies the forbidden property.
+local sym_diff_violates(
+  frame: MatchFrame,
+  lhs_vars: [int],
+  rhs_vars: [int],
+  ta: TermAnalysis,
+  mode: int,
+) -> bool {
+  def_tot: TotalityFact = #tfTotal;
+  loop i {
+    initial .hit = false;
+    while i < frame.bound_vars.len && !hit;
+    v = get_int(frame.bound_vars, i, 0);
+    if contains_int(lhs_vars, v) != contains_int(rhs_vars, v) {
+      tid = frame.env.get(v) else #notFound -> -1;
+      if tid >= 0 {
+        bad = if mode == 0 { get_bool(ta.has_wipe, tid, false) } else if mode == 1 {
+          tf: TotalityFact = ta.totality[tid] else #outOfBounds -> def_tot;
+          match tf { #tfMayFault -> true, #tfTotal -> false }
+        } else { get_bool(ta.may_be_nan_or_inf, tid, false) };
+        if bad {
+          hit' = true;
+        };
+      };
+    };
+  }.hit
+}
+
+/// Strictly iterative matcher checking `(rule.lhs, rule.rhs)` against `(src, dst)` under a shared
+/// substitution with bounded backtracking and safety elision checks.
+///
+/// Mirrors `crates/zed-verify/src/egraph_verify/custom_rules.rs::match_custom_rule`.
+///
+/// ## Params
+/// - [terms]: post-ordered term arena.
+/// - [ta]: finalized term analysis.
+/// - [rule]: caller-authorized custom rule.
+/// - [src]: source term handle.
+/// - [dst]: destination term handle.
+///
+/// ## Returns
+/// [CustomMatchOutcome].
+match_custom_rule(
+  terms: [CertNode],
+  ta: TermAnalysis,
+  rule: VerifiedCustomRule,
+  src: int,
+  dst: int,
+) -> CustomMatchOutcome {
+  if !is_valid_pat(rule.lhs) || !is_valid_pat(rule.rhs) { #cmNoMatch } else {
+    lv = collect_pat_vars_and_wipes(rule.lhs);
+    rv = collect_pat_vars_and_wipes(rule.rhs);
+    init_f = MatchFrame(
+      work: [
+        WorkItem(is_rhs: true, pid: rule.rhs.root, tid: dst),
+        WorkItem(is_rhs: false, pid: rule.lhs.root, tid: src),
+      ],
+      env: Map(),
+      bound_vars: [],
+    );
+    def_f = MatchFrame(work: [], env: Map(), bound_vars: []);
+    st = loop {
+      initial frames: [MatchFrame] = [init_f];
+      initial spawned = 1;
+      initial .matched = false;
+      initial .saw_wipe = false;
+      initial .saw_non_total = false;
+      initial .saw_non_finite = false;
+      while frames.len > 0 && !matched;
+      empty_f: [MatchFrame] = [];
+      (rest, cur) = frames.pop() else #empty -> (empty_f, def_f);
+      res = run_match_frame(terms, rule, cur, rest, spawned);
+      frames' = res.frames;
+      spawned' = res.spawned;
+      if res.ok {
+        if lv.wipes != rv.wipes || sym_diff_violates(res.frame, lv.vars, rv.vars, ta, 0) {
+          saw_wipe' = true;
+        } else if sym_diff_violates(res.frame, lv.vars, rv.vars, ta, 1) {
+          saw_non_total' = true;
+        } else if sym_diff_violates(res.frame, lv.vars, rv.vars, ta, 2) {
+          saw_non_finite' = true;
+        } else {
+          matched' = true;
+        };
+      };
+    };
+    if st.matched { #cmMatched } else if st.saw_wipe { #cmWipeElided } else if st.saw_non_total {
+      #cmNonTotalElided
+    } else if st.saw_non_finite { #cmNonFiniteElided } else { #cmNoMatch }
+  }
+}

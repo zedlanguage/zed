@@ -1,0 +1,267 @@
+//! Linear side-condition problem builders and Law-23 port-commutation checks.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/monoid.rs
+//!
+//! Supporting submodule of `verify.law_replay.monoid` implementing `nonzero_int_problem`,
+//! `distinct_ints_problem`, `in_half_open_range_problem`, `check_port_commutation`, `port_const_int_key`, and
+//! `port_keypaths_disjoint`.
+
+import intern.interner.{SymId};
+
+import verify.law_replay.error.{LawReplayContext, PortCommutePolicy, law_replay_context_port_policy};
+
+import verify.law_replay.index_core.{
+  ReplayIndex,
+  replay_index_const_of,
+  replay_index_keypath_of,
+  replay_index_producer,
+};
+
+import verify.law_replay.keypath.{const_val_eq, node_inputs_arr, origin_descriptor_eq};
+
+import verify.linear.{LinearIneq, LinearProblem, LinearTerm, ineq_single};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{KeyStep};
+
+/// Builds the canonical [LinearProblem] asserting `val != 0`.
+///
+/// Mirrors `monoid.rs::nonzero_int_problem`:
+/// - For `val > 0`: premise $-x_0 \le -val$, goal $-x_0 \le -1$.
+/// - For `val < 0`: premise $x_0 \le val$, goal $x_0 \le -1$.
+///
+/// ## Params
+/// - [val]: Exact arbitrary-precision integer.
+///
+/// ## Returns
+/// `#some(LinearProblem)` when `val != 0`, or `#none` when `val == 0`.
+build_nonzero_int_problem(val: int) -> #some(LinearProblem) | #none = if val == 0 { #none } else {
+  coeff = if val > 0 then -1 else 1;
+  prem_bound = if val > 0 then -val else val;
+  #some(
+    LinearProblem(
+      domains: [#intDom],
+      premises: [ineq_single(0, coeff, prem_bound)],
+      goal: #some(ineq_single(0, coeff, -1)),
+    ),
+  )
+};
+
+/// Builds the canonical [LinearProblem] asserting `k1 != k2`.
+///
+/// Mirrors `monoid.rs::distinct_ints_problem`.
+///
+/// ## Params
+/// - [k1]: First integer key.
+/// - [k2]: Second integer key.
+///
+/// ## Returns
+/// `#some(LinearProblem)` when `k1 != k2`, or `#none` when `k1 == k2`.
+build_distinct_ints_problem(k1: int, k2: int) -> #some(LinearProblem) | #none = if k1 == k2 { #none } else {
+  diff = k1 - k2;
+  c0 = if diff > 0 then -1 else 1;
+  c1 = if diff > 0 then 1 else -1;
+  prem_bound = if diff > 0 then -diff else diff;
+  terms = [LinearTerm(var: 0, coeff: c0), LinearTerm(var: 1, coeff: c1)];
+  #some(
+    LinearProblem(
+      domains: [#intDom, #intDom],
+      premises: [LinearIneq(terms:, bound: prem_bound)],
+      goal: #some(LinearIneq(terms:, bound: -1)),
+    ),
+  )
+};
+
+/// Builds the canonical [LinearProblem] asserting `lo <= k < hi`.
+///
+/// Mirrors `monoid.rs::in_half_open_range_problem`.
+///
+/// ## Params
+/// - [k]: Integer index.
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Exclusive upper bound.
+///
+/// ## Returns
+/// `#some(LinearProblem)` when `lo <= k < hi`, otherwise `#none`.
+build_in_half_open_range_problem(k: int, lo: int, hi: int) -> #some(LinearProblem) | #none = if k < lo
+  || k >= hi { #none } else {
+  #some(
+    LinearProblem(
+      domains: [#intDom],
+      premises: [ineq_single(0, 1, k), ineq_single(0, -1, -lo)],
+      goal: #some(ineq_single(0, 1, hi - 1)),
+    ),
+  )
+};
+
+/// Extracts an integer constant key from the payload operand (`inputs[1]`) of `#portCall` [nid].
+///
+/// Accepts either a direct `#const(#int(n))` payload or a `#tupleMake` whose first element is
+/// `#const(#int(n))`, matching `monoid.rs::port_const_int_key`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [nid]: `PortCall` `NodeId`.
+///
+/// ## Returns
+/// `#some(key_int)` or `#none`.
+extract_port_const_int_key(m: ZirModule, idx: ReplayIndex, nid: int) -> #some(int) | #none {
+  ins = node_inputs_arr(m, nid);
+  if ins.len < 2 { #none } else {
+    payload = ins[1] else #outOfBounds -> -1;
+    match replay_index_const_of(idx, m, payload) {
+      #some(#int(n)) -> #some(n),
+      _ -> match replay_index_producer(idx, payload) {
+        #none -> #none,
+        #some(prod) -> {
+          pn = m.nodes[prod] else #outOfBounds -> default_node();
+          is_tuple = match pn.kind { #prim(#tupleMake) -> true, _ -> false };
+          if is_tuple {
+            pins = node_inputs_arr(m, prod);
+            if pins.len >= 1 {
+              match replay_index_const_of(idx, m, pins[0] else #outOfBounds -> -1) {
+                #some(#int(n)) -> #some(n),
+                _ -> #none,
+              }
+            } else { #none }
+          } else { #none }
+        },
+      },
+    }
+  }
+}
+
+/// Compares one zipped pair of [KeyStep]s for disjointness (`1` disjoint, `0` equal, `-1` unknown).
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [s1]: Left keypath step.
+/// - [s2]: Right keypath step.
+///
+/// ## Returns
+/// `1` if provably disjoint, `0` if provably equal (keep scanning), `-1` if undecidable.
+local compare_key_steps(m: ZirModule, idx: ReplayIndex, s1: KeyStep, s2: KeyStep) -> int = match s1 {
+  #field(a) -> match s2 { #field(b) -> if a.raw != b.raw then 1 else 0, _ -> -1 },
+  #constKey(a) -> match s2 { #constKey(b) -> if !const_val_eq(a, b) then 1 else 0, _ -> -1 },
+  #rank(a) -> match s2 { #rank(b) -> if a != b then 1 else 0, _ -> -1 },
+  #dynamicKey(v1) -> match s2 {
+    #dynamicKey(v2) -> if v1 == v2 { 0 } else {
+      match replay_index_const_of(idx, m, v1) {
+        #some(ca) -> match replay_index_const_of(idx, m, v2) {
+          #some(cb) -> if const_val_eq(ca, cb) then 0 else 1,
+          #none -> -1,
+        },
+        #none -> -1,
+      }
+    },
+    _ -> -1,
+  },
+  _ -> -1,
+};
+
+/// Returns `true` iff the keypaths attached to payloads of `PortCall` nodes [n1] and [n2] are disjoint.
+///
+/// Mirrors `monoid.rs::port_keypaths_disjoint`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [n1]: First `PortCall` `NodeId`.
+/// - [n2]: Second `PortCall` `NodeId`.
+///
+/// ## Returns
+/// `true` iff both share a compatible preserved root and diverge statically at some prefix step.
+port_keypaths_disjoint(m: ZirModule, idx: ReplayIndex, n1: int, n2: int) -> bool {
+  ins1 = node_inputs_arr(m, n1);
+  ins2 = node_inputs_arr(m, n2);
+  if ins1.len < 2 || ins2.len < 2 { false } else {
+    match replay_index_keypath_of(idx, ins1[1] else #outOfBounds -> -1) {
+      #none -> false,
+      #some(k1) -> match replay_index_keypath_of(idx, ins2[1] else #outOfBounds -> -1) {
+        #none -> false,
+        #some(k2) -> {
+          same_root = match k1.source {
+            #none -> match k2.source {
+              #none -> origin_descriptor_eq(k1.origin, k2.origin),
+              #some(_) -> false,
+            },
+            #some(s1) -> match k2.source {
+              #some(s2) -> s1 == s2 && k1.transform is #preserve && k2.transform is #preserve,
+              #none -> false,
+            },
+          };
+          if !same_root { false } else {
+            limit = min(k1.keypath.steps.len, k2.keypath.steps.len);
+            res = loop i {
+              initial status = 0;
+              while i < limit && status == 0;
+              st1 = k1.keypath.steps[i] else #outOfBounds -> #rank(0);
+              st2 = k2.keypath.steps[i] else #outOfBounds -> #rank(0);
+              status' = compare_key_steps(m, idx, st1, st2);
+              status
+            };
+            res == 1
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Independently verifies whether two `PortCall` nodes may commute under Law 23.
+///
+/// Mirrors `monoid.rs::check_port_commutation`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [ctx]: Active [LawReplayContext].
+/// - [n1]: First `PortCall` `NodeId`.
+/// - [p1]: Interned port symbol of [n1].
+/// - [n2]: Second `PortCall` `NodeId`.
+/// - [p2]: Interned port symbol of [n2].
+/// - [in_theta]: `true` when both calls reside inside a `Theta` loop body.
+///
+/// ## Returns
+/// `#some((PortCommutePolicy, optional LinearProblem))` when authorized, or `#none`.
+verify_port_commutation(
+  m: ZirModule,
+  idx: ReplayIndex,
+  ctx: LawReplayContext,
+  n1: int,
+  p1: SymId,
+  n2: int,
+  p2: SymId,
+  in_theta: bool,
+) -> #some((PortCommutePolicy, #some(LinearProblem) | #none)) | #none {
+  pol1 = law_replay_context_port_policy(ctx, p1);
+  pol2 = law_replay_context_port_policy(ctx, p2);
+  if p1.raw != p2.raw {
+    if pol1 is #all && pol2 is #all { #some((#all, #none)) } else if (pol1 is #all
+      || pol1 is #interchangeable)
+      && (pol2 is #all || pol2 is #interchangeable)
+      && !in_theta { #some((#interchangeable, #none)) } else { #none }
+  } else {
+    match pol1 {
+      #none -> #none,
+      #all -> #some((#all, #none)),
+      #interchangeable -> if !in_theta then #some((#interchangeable, #none)) else #none,
+      #distinctKeys -> match extract_port_const_int_key(m, idx, n1) {
+        #none -> #none,
+        #some(k1) -> match extract_port_const_int_key(m, idx, n2) {
+          #none -> #none,
+          #some(k2) -> match build_distinct_ints_problem(k1, k2) {
+            #some(prob) -> #some((#distinctKeys, #some(prob))),
+            #none -> #none,
+          },
+        },
+      },
+      #keypath -> if port_keypaths_disjoint(m, idx, n1, n2) { #some((#keypath, #none)) } else { #none },
+    }
+  }
+}

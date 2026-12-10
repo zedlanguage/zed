@@ -1,0 +1,216 @@
+//! Independent tiny-TCB certificate verifier facade for DBSP push-pull stream fusion, shared indexed
+//! `Arrangement` CSE, one-sided unindexed `StreamJoin`/`StreamSemijoin`, and remap-conservation static
+//! `distinct` elision (`R5-02a/stream-fuse`).
+//!
+//! Mirrors: crates/zed-verify/src/stream_fuse_check.rs
+//!
+//! Wires together `verify.stream_fuse_check_{types,codec,codec_dec,replay}` directly on top of live
+//! `zir.stream_ir*` without any duplicated stream-IR definitions.
+
+import hash.digest.{Digest};
+
+import verify.stream_fuse_check_codec.{
+  compute_stream_fuse_cert_digest,
+  compute_stream_fuse_step_digest,
+  encode_stream_fuse_cert,
+};
+
+import verify.stream_fuse_check_codec_dec.{DecodeStreamFuseCertRes, decode_stream_fuse_cert};
+
+import verify.stream_fuse_check_replay.{verify_stream_fuse_cert};
+
+import verify.stream_fuse_check_types.{
+  StreamFuseCert,
+  StreamFuseStepKind,
+  VerifyStreamFuseRes,
+  kind_stream_fuse_cert,
+  max_fused_chain_steps,
+  max_stream_fuse_steps,
+  stream_fuse_cert_hash_tag,
+  stream_fuse_step_hash_tag,
+  stream_fuse_step_kind_phase_order,
+};
+
+import zir.stream_ir.{ArrangementKey, OrderTag, StreamIrError, StreamPlan, WaveScopeDepth};
+
+import zir.stream_ir_hash.{
+  arrangement_key_hash_tag,
+  compute_arrangement_key,
+  compute_stage_alpha_digests,
+  compute_stream_plan_digest,
+  stream_ir_hash_tag,
+};
+
+import zir.stream_ir_ops.{KeyExtractorOp, StreamEffect, stream_default_overflow_atom};
+
+import zir.stream_ir_validate.{validate_stream_plan};
+
+/// Result of [sf_validate_plan].
+type ValidateStreamPlanRes = #ok | #err(StreamIrError);
+
+/// Re-exports `KIND_STREAM_FUSE_CERT` (`5`).
+///
+/// ## Returns
+/// Integer kind tag `5`.
+sf_kind_stream_fuse_cert() -> int = kind_stream_fuse_cert();
+
+/// Re-exports `STREAM_FUSE_CERT_HASH_TAG`.
+///
+/// ## Returns
+/// `"zed.verify.stream_fuse.cert.v1"`.
+sf_cert_hash_tag() -> Utf8String = stream_fuse_cert_hash_tag();
+
+/// Re-exports `STREAM_FUSE_STEP_HASH_TAG`.
+///
+/// ## Returns
+/// `"zed.verify.stream_fuse.step.v1"`.
+sf_step_hash_tag() -> Utf8String = stream_fuse_step_hash_tag();
+
+/// Re-exports `MAX_STREAM_FUSE_STEPS` (`65536`).
+///
+/// ## Returns
+/// Maximum decoded step count `65536`.
+sf_max_steps() -> int = max_stream_fuse_steps();
+
+/// Re-exports `MAX_FUSED_CHAIN_STEPS` (`4096`).
+///
+/// ## Returns
+/// Maximum decoded fused chain length `4096`.
+sf_max_chain_steps() -> int = max_fused_chain_steps();
+
+/// Re-exports `STREAM_DEFAULT_OVERFLOW_ATOM` (`1`).
+///
+/// ## Returns
+/// Default overflow failure atom `1`.
+sf_default_overflow_atom() -> int = stream_default_overflow_atom();
+
+/// Re-exports `STREAM_IR_HASH_TAG`.
+///
+/// ## Returns
+/// `"zed.zir.stream_ir.plan.v1"`.
+sf_plan_hash_tag() -> Utf8String = stream_ir_hash_tag();
+
+/// Re-exports `ARRANGEMENT_KEY_HASH_TAG`.
+///
+/// ## Returns
+/// `"zed.zir.stream_ir.arrangement_key.v1"`.
+sf_arrangement_key_hash_tag() -> Utf8String = arrangement_key_hash_tag();
+
+/// Re-exports `StreamFuseStepKind::phase_order` (`0..=3`).
+///
+/// ## Params
+/// - [kind]: typed step witness.
+///
+/// ## Returns
+/// Phase ordinal in `0..=3`.
+sf_phase_order(kind: StreamFuseStepKind) -> int = stream_fuse_step_kind_phase_order(kind);
+
+/// Re-exports [compute_stream_fuse_step_digest].
+///
+/// ## Params
+/// - [before_chain_digest]: running digest immediately before this step.
+/// - [kind]: typed step witness.
+///
+/// ## Returns
+/// Rolling step transcript [Digest].
+sf_compute_step_digest(
+  before_chain_digest: Digest,
+  kind: StreamFuseStepKind,
+) -> Digest = compute_stream_fuse_step_digest(before_chain_digest, kind);
+
+/// Re-exports [compute_stream_fuse_cert_digest].
+///
+/// ## Params
+/// - [cert]: stream fusion certificate.
+///
+/// ## Returns
+/// Canonical whole-certificate [Digest].
+sf_compute_cert_digest(cert: StreamFuseCert) -> Digest = compute_stream_fuse_cert_digest(cert);
+
+/// Re-exports [encode_stream_fuse_cert].
+///
+/// ## Params
+/// - [cert]: stream fusion certificate.
+///
+/// ## Returns
+/// Canonical encoded byte array.
+sf_encode_cert(cert: StreamFuseCert) -> [int] = encode_stream_fuse_cert(cert);
+
+/// Re-exports [decode_stream_fuse_cert].
+///
+/// ## Params
+/// - [bytes]: encoded certificate bytes.
+///
+/// ## Returns
+/// `#ok(StreamFuseCert)` or `#err(CertError)`.
+sf_decode_cert(bytes: [int]) -> DecodeStreamFuseCertRes = decode_stream_fuse_cert(bytes);
+
+/// Re-exports [validate_stream_plan].
+///
+/// ## Params
+/// - [plan]: candidate streaming dataflow plan.
+///
+/// ## Returns
+/// `#ok` or `#err(StreamIrError)`.
+sf_validate_plan(plan: StreamPlan) -> ValidateStreamPlanRes = validate_stream_plan(plan);
+
+/// Re-exports [compute_stream_plan_digest].
+///
+/// ## Params
+/// - [plan]: streaming dataflow plan.
+///
+/// ## Returns
+/// Canonical 32-byte structural [Digest].
+sf_compute_plan_digest(plan: StreamPlan) -> Digest = compute_stream_plan_digest(plan);
+
+/// Re-exports [compute_stage_alpha_digests].
+///
+/// ## Params
+/// - [plan]: streaming dataflow plan (acyclic or cyclic).
+///
+/// ## Returns
+/// Dense array of per-stage alpha-invariant [Digest]s.
+sf_compute_stage_alpha_digests(plan: StreamPlan) -> [Digest] = compute_stage_alpha_digests(plan);
+
+/// Re-exports [compute_arrangement_key].
+///
+/// ## Params
+/// - [region_id]: enclosing ZIR region id.
+/// - [scope]: hierarchical wave scope depth.
+/// - [order]: ordering / comparator tag.
+/// - [effect]: arrangement stage effect.
+/// - [key_extractor]: arrangement key projection operator.
+/// - [input_alpha_digest]: upstream stage alpha digest.
+///
+/// ## Returns
+/// Alpha-invariant [ArrangementKey].
+sf_compute_arrangement_key(
+  region_id: int,
+  scope: WaveScopeDepth,
+  order: OrderTag,
+  effect: StreamEffect,
+  key_extractor: KeyExtractorOp,
+  input_alpha_digest: Digest,
+) -> ArrangementKey = compute_arrangement_key(
+  region_id,
+  scope,
+  order,
+  effect,
+  key_extractor,
+  input_alpha_digest,
+);
+
+/// Re-exports [verify_stream_fuse_cert], the top-level 4-phase certificate verifier.
+///
+/// ## Params
+/// - [before]: unoptimized input [StreamPlan].
+/// - [after]: optimized output [StreamPlan].
+/// - [cert]: content-addressed [StreamFuseCert].
+///
+/// ## Returns
+/// `#ok(StreamFuseAuditReport)` with `#proved` or `#err(StreamFuseCheckError)`.
+sf_verify_cert(
+  before: StreamPlan,
+  after: StreamPlan,
+  cert: StreamFuseCert,
+) -> VerifyStreamFuseRes = verify_stream_fuse_cert(before, after, cert);

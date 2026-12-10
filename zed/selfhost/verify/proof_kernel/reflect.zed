@@ -1,0 +1,80 @@
+//! Pure iterative kernel reflection decision procedures for `#reflect`.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/reflect.rs together with `verify.proof_kernel.reflect_poly`,
+//! providing `O(|formula|)` structural tautology checking (`#tautology`) and multivariate integer polynomial
+//! equality (`#normalizedPolyEq`).
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+import verify.proof_kernel.expr_ops.{expr_eq};
+
+import verify.proof_kernel.reflect_poly.{decide_normalized_poly_eq};
+
+import verify.proof_kernel.term.{ReflectProc};
+
+/// Returns `true` when [a] is `!b` or [b] is `!a` mirroring `is_negation_pair`.
+///
+/// ## Params
+/// - [a]: First proposition.
+/// - [b]: Second proposition.
+///
+/// ## Returns
+/// `true` iff one operand is the direct `#not` negation of the other.
+local is_negation_pair(a: ProofExpr, b: ProofExpr) -> bool {
+  a_not_b = match a { #unary(u) -> match u.op { #not -> expr_eq(u.arg, b), _ -> false }, _ -> false };
+  b_not_a = match b { #unary(u) -> match u.op { #not -> expr_eq(u.arg, a), _ -> false }, _ -> false };
+  a_not_b || b_not_a
+}
+
+/// Decides structural boolean and reflexivity tautologies in `O(|formula|)`.
+///
+/// Mirrors `proof_kernel::reflect::decide_tautology` across all 6 syntactic tautology shapes.
+///
+/// ## Params
+/// - [formula]: Candidate tautology proposition.
+///
+/// ## Returns
+/// `true` iff [formula] matches one of the verified structural tautologies.
+local decide_tautology(formula: ProofExpr) -> bool = match formula {
+  #val(v) -> match v { #bool(b) -> b, _ -> false },
+  #unary(u) -> match u.op {
+    #not -> match u.arg {
+      #val(v) -> match v { #bool(b) -> !b, _ -> false },
+      #binary(b) -> match b.op { #and -> is_negation_pair(b.lhs, b.rhs), _ -> false },
+      _ -> false,
+    },
+    _ -> false,
+  },
+  #binary(b) -> match b.op {
+    #eq -> expr_eq(b.lhs, b.rhs),
+    #or -> is_negation_pair(b.lhs, b.rhs),
+    #implies -> if expr_eq(b.lhs, b.rhs) { true } else {
+      lhs_and_match = match b.lhs {
+        #binary(bl) -> match bl.op { #and -> expr_eq(bl.lhs, b.rhs) || expr_eq(bl.rhs, b.rhs), _ -> false },
+        _ -> false,
+      };
+      rhs_or_match = match b.rhs {
+        #binary(br) -> match br.op { #or -> expr_eq(br.lhs, b.lhs) || expr_eq(br.rhs, b.lhs), _ -> false },
+        _ -> false,
+      };
+      lhs_and_match || rhs_or_match
+    },
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Executes a bound reflection decision procedure iteratively on [formula].
+///
+/// Mirrors `proof_kernel::reflect::run_reflect_proc`.
+///
+/// ## Params
+/// - [proc]: Bound [ReflectProc] decision procedure.
+/// - [formula]: Reified proposition matching the current goal.
+///
+/// ## Returns
+/// `true` iff [proc] establishes truth of [formula].
+run_reflect_proc(proc: ReflectProc, formula: ProofExpr) -> bool = match proc {
+  #tautology -> decide_tautology(formula),
+  #normalizedPolyEq -> decide_normalized_poly_eq(formula),
+};

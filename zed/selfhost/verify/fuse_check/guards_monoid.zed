@@ -1,0 +1,341 @@
+//! IEEE-754 float reachability, monoid algebra classification, and scan step verifier.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/guards_algebra.rs
+//!
+//! Submodule of `verify.fuse_check.guards_algebra` mirroring `is_float_type`, `MonoidKind`,
+//! `classify_prim_monoid`, and `check_scan_step_monoid` from
+//! `crates/zed-verify/src/fuse_check/guards_algebra.rs`.
+
+import intern.interner.{SymId};
+
+import num.float.{canon_f64_is_neg_zero};
+
+import num.float32.{canon_f32_is_neg_zero};
+
+import verify.fuse_check.error.{FuseCheckContext, FuseCheckError};
+
+import verify.fuse_check.guards.{lambda_body_of, resolve_region_param_alias};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import verify.fuse_check.index.{VerifyIndex, idx_producer};
+
+import verify.fuse_check.index_base.{node_ins};
+
+import verify.fuse_check.zir_eq.{canon_f32_is_one, canon_f64_is_one, node_empty, region_empty};
+
+import zir.arr.{get_int};
+
+import num.rat.{rat_eq, rat_is_zero, rat_one};
+
+import zir.facts.{ZirRecordField, ZirType, edge_fact_unknown};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Pushes every [ZirType] in [elems] onto [stack].
+///
+/// ## Params
+/// - [stack]: Current float-search worklist.
+/// - [elems]: Child type slice.
+///
+/// ## Returns
+/// Extended worklist.
+local push_types(stack: [ZirType], elems: [ZirType]) -> [ZirType] = loop i {
+  initial st = stack;
+  while i < elems.len;
+  t = elems[i] else #outOfBounds -> #unknown;
+  st' = st.push(t);
+  st
+};
+
+/// Iteratively returns `true` iff [ty] contains an IEEE float (`#f64` or `#f32`).
+///
+/// Mirrors `guards_algebra::is_float_type` over arrays, sets, ranges, maps, tuples, unions, and records
+/// without recursion.
+///
+/// ## Params
+/// - [ty]: Candidate [ZirType].
+///
+/// ## Returns
+/// `true` iff any reachable sub-type is `#f64` or `#f32`.
+is_float_type(ty: ZirType) -> bool = loop {
+  initial stack: [ZirType] = [ty];
+  initial found = false;
+  while stack.len > 0 && !found;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, cur) -> match cur {
+      #f64 -> {
+        stack' = rest;
+        found' = true;
+      },
+      #f32 -> {
+        stack' = rest;
+        found' = true;
+      },
+      #array(inner) -> {
+        stack' = rest.push(inner);
+      },
+      #set(inner) -> {
+        stack' = rest.push(inner);
+      },
+      #range(inner) -> {
+        stack' = rest.push(inner);
+      },
+      #map(k, v) -> {
+        stack' = rest.push(k).push(v);
+      },
+      #tuple(elems) -> {
+        stack' = push_types(rest, elems);
+      },
+      #union(elems) -> {
+        stack' = push_types(rest, elems);
+      },
+      #record(fields) -> {
+        stack' = loop i {
+          initial st = rest;
+          while i < fields.len;
+          rf = fields[i] else #outOfBounds -> ZirRecordField(field: SymId(raw: 0), ty: #unknown);
+          st' = st.push(rf.ty);
+          st
+        };
+      },
+      _ -> {
+        stack' = rest;
+      },
+    },
+  };
+  found
+};
+
+/// Independent monoid algebra classification for `Merger` and `PrefixScan` soundness.
+///
+/// Mirrors `guards_algebra::MonoidKind`.
+///
+/// ## Variants
+/// - [#exactCommAssoc]: Exact commutative and associative monoid (order-independent).
+/// - [#floatCommNonAssoc]: IEEE float op (requires `determinism_relaxed`).
+/// - [#exactAssocNonComm]: Exact associative but non-commutative monoid (scan-safe only).
+type MonoidKind = #exactCommAssoc | #floatCommNonAssoc | #exactAssocNonComm;
+
+/// Checks additive and multiplicative identity constants (`+`, `*`) over `Int`/`Rat`/`F64`/`F32`.
+///
+/// Note that IEEE-754 floating-point addition has `-0.0` (not `+0.0`) as its exact identity because
+/// `-0.0 + (-0.0) == -0.0` while `+0.0 + (-0.0) == +0.0`.
+///
+/// ## Params
+/// - [is_add]: `true` for `#add`, `false` for `#mul`.
+/// - [ty]: Carrier [ZirType].
+/// - [init_const]: Supplied constant payload.
+///
+/// ## Returns
+/// `true` iff [init_const] is the exact two-sided identity.
+local arith_identity_matches(is_add: bool, ty: ZirType, init_const: ConstVal) -> bool = if is_add {
+  match ty {
+    #int -> match init_const { #int(n) -> n == 0, _ -> false },
+    #rat -> match init_const { #rat(r) -> rat_is_zero(r), _ -> false },
+    #f64 -> match init_const { #f64(f) -> canon_f64_is_neg_zero(f), _ -> false },
+    #f32 -> match init_const { #f32(f) -> canon_f32_is_neg_zero(f), _ -> false },
+    _ -> false,
+  }
+} else {
+  match ty {
+    #int -> match init_const { #int(n) -> n == 1, _ -> false },
+    #rat -> match init_const { #rat(r) -> rat_eq(r, rat_one()), _ -> false },
+    #f64 -> match init_const { #f64(f) -> canon_f64_is_one(f), _ -> false },
+    #f32 -> match init_const { #f32(f) -> canon_f32_is_one(f), _ -> false },
+    _ -> false,
+  }
+};
+
+/// Checks whether [init_const] matches the exact mathematical identity of `(prim, ty)`.
+///
+/// ## Params
+/// - [prim]: Binary primitive opcode.
+/// - [ty]: Carrier [ZirType].
+/// - [init_const]: Supplied constant identity payload.
+///
+/// ## Returns
+/// `true` iff [init_const] is the exact two-sided identity.
+local monoid_identity_matches(prim: PrimOp, ty: ZirType, init_const: ConstVal) -> bool = match prim {
+  #add -> arith_identity_matches(true, ty, init_const),
+  #mul -> arith_identity_matches(false, ty, init_const),
+  #and -> ty is #bool && match init_const { #bool(b) -> b, _ -> false },
+  #or -> ty is #bool && match init_const { #bool(b) -> !b, _ -> false },
+  #bitAnd -> ty is #int && match init_const { #int(n) -> n == -1, _ -> false },
+  #bitOr -> ty is #int && match init_const { #int(n) -> n == 0, _ -> false },
+  #bitXor -> ty is #int && match init_const { #int(n) -> n == 0, _ -> false },
+  #bytesConcat -> ty is #bytes && match init_const { #bytes(bs) -> bs.len == 0, _ -> false },
+  _ -> false,
+};
+
+/// Classifies `(prim, ty)` into a [MonoidKind] and verifies optional [init_const] identity.
+///
+/// Mirrors `guards_algebra::classify_prim_monoid`.
+///
+/// ## Params
+/// - [prim]: Binary primitive opcode.
+/// - [ty]: Carrier [ZirType].
+/// - [init_const]: Optional constant initializer to validate as monoid identity.
+///
+/// ## Returns
+/// `#some(MonoidKind)` when valid, otherwise `#none`.
+classify_prim_monoid(prim: PrimOp, ty: ZirType, init_const: #some(ConstVal) | #none) -> #some(MonoidKind)
+  | #none {
+  kind_opt: #some(MonoidKind) | #none = match prim {
+    #add -> match ty {
+      #int -> #some(#exactCommAssoc),
+      #rat -> #some(#exactCommAssoc),
+      #f64 -> #some(#floatCommNonAssoc),
+      #f32 -> #some(#floatCommNonAssoc),
+      _ -> #none,
+    },
+    #mul -> match ty {
+      #int -> #some(#exactCommAssoc),
+      #rat -> #some(#exactCommAssoc),
+      #f64 -> #some(#floatCommNonAssoc),
+      #f32 -> #some(#floatCommNonAssoc),
+      _ -> #none,
+    },
+    #and -> if ty is #bool then #some(#exactCommAssoc) else #none,
+    #or -> if ty is #bool then #some(#exactCommAssoc) else #none,
+    #bitAnd -> if ty is #int then #some(#exactCommAssoc) else #none,
+    #bitOr -> if ty is #int then #some(#exactCommAssoc) else #none,
+    #bitXor -> if ty is #int then #some(#exactCommAssoc) else #none,
+    #bytesConcat -> if ty is #bytes then #some(#exactAssocNonComm) else #none,
+    #arrayConcat -> match ty { #array(_) -> #some(#exactAssocNonComm), _ -> #none },
+    _ -> #none,
+  };
+  match kind_opt {
+    #none -> #none,
+    #some(kind) -> match init_const {
+      #none -> #some(kind),
+      #some(cv) -> if monoid_identity_matches(prim, ty, cv) then #some(kind) else #none,
+    },
+  }
+}
+
+/// Validates a binary primitive [prim] inside a `PrefixScan` step body against [init_val].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [scan_nid]: `PrefixScan` `NodeId`.
+/// - [body]: Step lambda body `RegionId`.
+/// - [reg]: Step lambda body [Region].
+/// - [op_nid]: Binary primitive `NodeId`.
+/// - [prim]: Binary primitive opcode.
+/// - [res_v]: Step result `ValueId`.
+/// - [init_val]: Initial accumulator `ValueId`.
+/// - [ctx]: Active [FuseCheckContext].
+///
+/// ## Returns
+/// `#ok` or `#err(FuseCheckError)`.
+local verify_scan_prim_monoid(
+  m: ZirModule,
+  idx: VerifyIndex,
+  scan_nid: int,
+  body: int,
+  reg: Region,
+  op_nid: int,
+  prim: PrimOp,
+  res_v: int,
+  init_val: int,
+  ctx: FuseCheckContext,
+) -> #ok | #err(FuseCheckError) {
+  ins = node_ins(m, op_nid);
+  if ins.len != 2 { #err(#unsoundPrefixScan(scan_nid, "step_fn primitive must be binary")) } else {
+    p0 = get_int(reg.params, 0, -1);
+    p1 = get_int(reg.params, 1, -1);
+    a = resolve_region_param_alias(m, idx, body, reg, get_int(ins, 0, -1));
+    b = resolve_region_param_alias(m, idx, body, reg, get_int(ins, 1, -1));
+    combines = a == p0 && b == p1 || a == p1 && b == p0;
+    if !combines {
+      #err(#unsoundPrefixScan(scan_nid, "step_fn primitive must combine both parameters"))
+    } else if init_val < 0 || init_val >= m.edge_facts.len || res_v < 0 || res_v >= m.edge_facts.len {
+      #err(#unsoundPrefixScan(scan_nid, "missing init or step result edge fact"))
+    } else {
+      init_f = m.edge_facts[init_val] else #outOfBounds -> edge_fact_unknown();
+      res_f = m.edge_facts[res_v] else #outOfBounds -> edge_fact_unknown();
+      if !zir_type_eq(init_f.ty, res_f.ty) {
+        #err(#unsoundPrefixScan(scan_nid, "step_fn result carrier does not match init carrier"))
+      } else {
+        match classify_prim_monoid(prim, init_f.ty, #none) {
+          #some(#exactCommAssoc) -> #ok,
+          #some(#exactAssocNonComm) -> #ok,
+          #some(#floatCommNonAssoc) -> if ctx.determinism_relaxed { #ok } else {
+            #err(
+              #strictFloatDeterminism(
+                scan_nid,
+                "non-associative IEEE float PrefixScan rejected under strict determinism",
+              ),
+            )
+          },
+          #none -> #err(#unsoundPrefixScan(scan_nid, "step_fn is not a proved associative monoid")),
+        }
+      }
+    }
+  }
+}
+
+/// Verifies that a `PrefixScan` step lambda computes a binary associative monoid op.
+///
+/// Mirrors `guards_algebra::check_scan_step_monoid`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [scan_nid]: `PrefixScan` `NodeId`.
+/// - [step_fn]: Step lambda `ValueId`.
+/// - [init_val]: Initial accumulator `ValueId`.
+/// - [ctx]: Active [FuseCheckContext].
+///
+/// ## Returns
+/// `#ok` or `#err(FuseCheckError)`.
+check_scan_step_monoid(
+  m: ZirModule,
+  idx: VerifyIndex,
+  scan_nid: int,
+  step_fn: int,
+  init_val: int,
+  ctx: FuseCheckContext,
+) -> #ok | #err(FuseCheckError) = match lambda_body_of(m, idx, step_fn) {
+  #none -> #err(#unsoundPrefixScan(scan_nid, "step_fn is not a known Lambda")),
+  #some(body) -> if body < 0 || body >= m.regions.len {
+    #err(#unsoundPrefixScan(scan_nid, "missing step_fn body region"))
+  } else {
+    reg = m.regions[body] else #outOfBounds -> region_empty();
+    if reg.params.len != 2 || reg.results.len != 1 {
+      #err(#unsoundPrefixScan(scan_nid, "step_fn must have 2 parameters and 1 result"))
+    } else {
+      res_v = get_int(reg.results, 0, -1);
+      match idx_producer(idx, res_v) {
+        #none -> #err(#unsoundPrefixScan(scan_nid, "step_fn result is not a node output")),
+        #some(op_nid) -> if op_nid < 0 || op_nid >= m.nodes.len {
+          #err(#unsoundPrefixScan(scan_nid, "step_fn must be a primitive binary monoid op"))
+        } else {
+          nd = m.nodes[op_nid] else #outOfBounds -> node_empty();
+          match nd.kind {
+            #prim(prim) -> verify_scan_prim_monoid(
+              m,
+              idx,
+              scan_nid,
+              body,
+              reg,
+              op_nid,
+              prim,
+              res_v,
+              init_val,
+              ctx,
+            ),
+            _ -> #err(#unsoundPrefixScan(scan_nid, "step_fn must be a primitive binary monoid op")),
+          }
+        },
+      }
+    }
+  },
+};

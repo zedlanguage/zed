@@ -1,0 +1,195 @@
+//! Typed term-DAG digests, direct-apply signature validation, refined fact checks, and bound certificate
+//! re-verification for `verify.egraph_verify.trace_bind`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/codec.rs (`compute_typed_term_digests`,
+//! `validate_direct_apply_sorts`, `check_after_refined_facts`, `check_var_sorts_against_params`,
+//! `reverify_cert_bound`).
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import verify.egraph_verify.error.{EGraphVerifyError};
+
+import verify.egraph_verify.eval.{StepCheckRes};
+
+import verify.egraph_verify.policy.{BoundOpSig, BoundSorts, VerifyPolicy, bound_sorts_get_op};
+
+import verify.egraph_verify.replay.{VerifyEGraphRes, verify_egraph_cert_bound};
+
+import verify.egraph_verify.term.{CertNode, CertSort, cert_sort_eq, cert_sort_tag};
+
+import verify.egraph_verify.term_ops.{cert_node_children};
+
+import verify.egraph_verify.trace_bind_facts.{hash_refined_fields, is_refined_edge_fact};
+
+import verify.egraph_verify.types.{EGraphCert, VarSortEntry};
+
+import verify.egraph_verify.uf.{get_sort};
+
+import zir.arr.{get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+/// Result of [compute_typed_term_digests].
+///
+/// ## Fields
+/// - [typed]: sort- and edge-fact-bound per-node digests.
+/// - [refined]: node indices carrying refined edge facts.
+struct TypedDigestsOut { typed: [Digest], refined: [int] }
+
+/// Builds a `#egModuleBindingMismatch` error carrying [reason].
+bind_err(reason: Utf8String) -> EGraphVerifyError = #egModuleBindingMismatch(reason);
+
+/// Computes sort- and edge-fact-bound bottom-up BLAKE3-256 digests for every node in [terms] in `O(|terms|)`.
+compute_typed_term_digests(
+  terms: [CertNode],
+  raw_digests: [Digest],
+  sorts: [CertSort],
+  vids: [int],
+  module: ZirModule,
+) -> TypedDigestsOut {
+  def_nd: CertNode = #cnConstBool(false);
+  z = digest_zero();
+  st = loop idx {
+    initial .typed: [Digest] = [];
+    initial .refined: [int] = [];
+    while idx < terms.len;
+    node: CertNode = terms[idx] else #outOfBounds -> def_nd;
+    h2 = hasher_new(#cert)
+      .write_str("zed.egraph_typed_term.v1")
+      .write_digest(raw_digests[idx] else #outOfBounds -> z)
+      .write_u8(cert_sort_tag(get_sort(sorts, idx)));
+    vid = get_int(vids, idx, -1);
+    h3 = if vid >= 0 && vid < module.edge_facts.len {
+      fact = module.edge_facts[vid] else #outOfBounds -> edge_fact_unknown();
+      if is_refined_edge_fact(fact) {
+        refined' = refined.push(idx);
+        hash_refined_fields(h2.write_u8(1), fact)
+      } else { h2.write_u8(0) }
+    } else { h2 };
+    cs = cert_node_children(node);
+    h4 = loop k {
+      initial .cur = h3;
+      while k < cs.len;
+      ci = get_int(cs, k, 0);
+      cur' = cur.write_digest(typed[ci] else #outOfBounds -> z);
+    }.cur;
+    typed' = typed.push(h4.finish);
+  };
+  TypedDigestsOut(typed: st.typed, refined: st.refined)
+}
+
+/// Validates a single direct-call `CertNode::Op` against [bound].
+local check_one_apply_op(
+  idx: int,
+  tag: int,
+  args: [int],
+  raw_sorts: [CertSort],
+  tag_base: int,
+  bound: BoundSorts,
+) -> StepCheckRes {
+  if tag < tag_base { #ok } else {
+    match bound_sorts_get_op(bound, tag) {
+      #none -> #err(bind_err("direct Apply targets unknown function")),
+      #some(sig) -> {
+        arg_bad = args.len != sig.arg_sorts.len
+          || !cert_sort_eq(get_sort(raw_sorts, idx), sig.ret_sort)
+          || loop k {
+            initial .bad = false;
+            while k < args.len && !bad;
+            ai = get_int(args, k, 0);
+            if !cert_sort_eq(get_sort(raw_sorts, ai), get_sort(sig.arg_sorts, k)) {
+              bad' = true;
+            };
+          }.bad;
+        if arg_bad then #err(bind_err("direct Apply sort or arity mismatch")) else #ok
+      },
+    }
+  }
+}
+
+/// Validates every direct-call `CertNode::Op { tag >= tag_base }` against the callee's declared
+/// `(param_sorts, result_sort)` signature in [bound].
+validate_direct_apply_sorts(
+  raw_terms: [CertNode],
+  raw_sorts: [CertSort],
+  tag_base: int,
+  bound: BoundSorts,
+) -> StepCheckRes {
+  def_nd: CertNode = #cnConstBool(false);
+  loop idx {
+    initial .err: StepCheckRes = #ok;
+    while idx < raw_terms.len && match err { #ok -> true, _ -> false };
+    node: CertNode = raw_terms[idx] else #outOfBounds -> def_nd;
+    step_res: StepCheckRes = match node {
+      #cnOp(o) -> check_one_apply_op(idx, o.tag, o.args, raw_sorts, tag_base, bound),
+      _ -> #ok,
+    };
+    err' = step_res;
+  }.err
+}
+
+/// Fails closed in `O(|b_refined| + |a_refined|)` if any after-module node carries a refined edge fact not
+/// identically present in `before`.
+check_after_refined_facts(
+  b_typed: [Digest],
+  b_refined: [int],
+  a_typed: [Digest],
+  a_refined: [int],
+) -> StepCheckRes {
+  if a_refined.len == 0 { #ok } else {
+    z = digest_zero();
+    before_set = loop j {
+      initial .m: Utf8String ->? bool = Map();
+      while j < b_refined.len;
+      bi = get_int(b_refined, j, 0);
+      bd = b_typed[bi] else #outOfBounds -> z;
+      m' = m.set(bd.to_hex, true);
+    }.m;
+    ok = loop i {
+      initial .good = true;
+      while i < a_refined.len && good;
+      ai = get_int(a_refined, i, 0);
+      ad = a_typed[ai] else #outOfBounds -> z;
+      if !before_set.contains(ad.to_hex) {
+        good' = false;
+      };
+    }.good;
+    if ok then #ok else #err(bind_err("unverified after-module edge fact refinement"))
+  }
+}
+
+/// Checks that every non-opaque entry in `cert.var_sorts` agrees with [param_sorts].
+check_var_sorts_against_params(cert: EGraphCert, param_sorts: [CertSort]) -> bool {
+  def_vs = VarSortEntry(var_id: 0, sort: #csOpaque);
+  loop i {
+    initial .ok = true;
+    while i < cert.var_sorts.len && ok;
+    e = cert.var_sorts[i] else #outOfBounds -> def_vs;
+    if cert_sort_tag(e.sort) != 6 && e.var_id >= 0 && e.var_id < param_sorts.len {
+      if !cert_sort_eq(get_sort(param_sorts, e.var_id), e.sort) {
+        ok' = false;
+      };
+    };
+  }.ok
+}
+
+/// Re-verifies [cert] with function parameter sorts, direct-call [op_sigs], [root_sort], and `@cryptosafe`
+/// parameter count injected as mandatory caller-bound constraints.
+reverify_cert_bound(
+  cert: EGraphCert,
+  policy: VerifyPolicy,
+  param_sorts: [CertSort],
+  op_sigs: int ->? BoundOpSig,
+  root_sort: CertSort,
+  is_cryptosafe: bool,
+) -> VerifyEGraphRes {
+  cs_count = if is_cryptosafe { if param_sorts.len > 4294967295 then 4294967295 else param_sorts.len } else {
+    0
+  };
+  bound = BoundSorts(op_sigs:, root_sort: #some(root_sort), param_sorts:, cryptosafe_param_count: cs_count);
+  verify_egraph_cert_bound(cert, policy, bound)
+}

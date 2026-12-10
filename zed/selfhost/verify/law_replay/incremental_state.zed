@@ -1,0 +1,345 @@
+//! Persistent `O((n + s) log n)` incremental certificate replay state, constructors, finalization, and
+//! non-dispatch methods extracted from `incremental.rs`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/incremental.rs
+//!
+//! Defines `IncrementalReplayState` and its non-dispatch lifecycle API (`incremental_state_new`,
+//! `incremental_state_from_owned`, `incremental_state_sync_dirty_regions`,
+//! `incremental_state_materialize_compacted`, `incremental_state_finish_and_materialize`,
+//! `incremental_state_finish`, and `incremental_state_verify_domain_fact`) so `incremental_edits`,
+//! `incremental_commit`, and top-level `incremental` compose in a strictly acyclic import DAG.
+
+import ds.id.{fill_bools, set_bool};
+
+import hash.digest.{Digest, digest_eq};
+
+import intern.interner.{StringInterner};
+
+import verify.cert.{DomainFactKind, LinearWitness, RewriteStep};
+
+import verify.domain_fact.{DomainFactRes};
+
+import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
+
+import verify.law_replay.btree_seq.{
+  Fenwick,
+  fenwick_build,
+  region_node_tree_build,
+  region_node_tree_collect_region,
+  region_node_tree_region_len,
+};
+
+import verify.law_replay.btree_seq_types.{RegionNodeTree};
+
+import verify.law_replay.compact.{compact_module};
+
+import verify.law_replay.error.{LawReplayError};
+
+import verify.law_replay.incremental_edits_tables.{build_bfs_regions, build_use_and_call_tables};
+
+import verify.law_replay.incremental_hash_types.{DigestMultiset};
+
+import verify.law_replay.incremental_state_arr.{OptDigest};
+
+import verify.law_replay.incremental_state_hash.{init_replay_hashes};
+
+import verify.law_replay.incremental_validate.{verify_domain_fact_inc};
+
+import verify.law_replay.index.{replay_index_build};
+
+import verify.law_replay.index_batch.{replay_batch_new};
+
+import verify.law_replay.index_core.{ReplayIndex};
+
+import verify.law_replay.index_emit.{set_region_slot};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.hash.merkle_ops.{FuncDigestTrie};
+
+import zir.hash.util.{default_region};
+
+import zir.ir.{ZirModule};
+
+import zir.validate.{validate_module};
+
+/// Persistent mutable state threaded across multi-step incremental certificate replay.
+///
+/// Mirrors `zed_verify::law_replay::incremental::IncrementalReplayState` field-for-field, using `-1`
+/// sentinels in [region_bfs_pos] and [region_owner_func] for unreachable regions.
+///
+/// ## Fields
+/// - [module]: Persistent in-place [ZirModule] graph.
+/// - [idx]: Incremental [ReplayIndex] (producers, use counts, remaps, keypaths, purity cache).
+/// - [value_users]: Reverse `ValueId -> [NodeId]` def-use table.
+/// - [region_results_users]: Reverse `ValueId -> [RegionId]` table for region exits.
+/// - [bfs_regions]: Reachable `RegionId`s in BFS discovery order.
+/// - [region_bfs_pos]: BFS index per `RegionId` (`-1` when unreachable).
+/// - [region_owner_func]: Owning `FuncId` per `RegionId` (`-1` when unreachable).
+/// - [region_nodes_dirty]: Per-`RegionId` dirty bit when `node_tree` diverged from `reg.nodes`.
+/// - [node_tree]: Per-region order-statistic B-tree [RegionNodeTree].
+/// - [fenwick]: Prefix-sum [Fenwick] tree over live region node counts.
+/// - [func_digests]: Per-`FuncId` cached α-invariant digests.
+/// - [func_trie]: Canonical [FuncDigestTrie] over `(exported, func_digest)`.
+/// - [func_has_calls]: Per-`FuncId` direct-call flag table.
+/// - [has_any_unique_conflict]: `true` when the module had conflicting multi-use `#unique` values.
+/// - [func_tier1_ok]: Per-`FuncId` Tier-1 incremental hashing eligibility mask.
+/// - [all_func_digests_valid]: `true` when [func_digests] and [func_trie] are synchronized.
+/// - [region_digests]: Per-`RegionId` optional cached digests.
+/// - [node_digests]: Per-`NodeId` optional cached digests.
+/// - [value_digests]: Per-`ValueId` optional cached digests.
+/// - [reach_count]: Per-`NodeId` intra-region DAG reachability reference counts.
+/// - [region_effect_nodes]: Ordered order-sensitive `NodeId` lists per region.
+/// - [region_unreached]: Per-region sorted [DigestMultiset] of unreached pure nodes.
+/// - [use_raw_ids]: `true` before step 0 commits (raw physical IDs), `false` thereafter.
+/// - [current_digest]: Current validated α-invariant module [Digest].
+/// - [digest_deferred]: `true` when per-step hashing was deferred until final materialization.
+/// - [tier3_commits]: Counter of Tier-3 full-compaction fallback commits performed.
+struct IncrementalReplayState {
+  module: ZirModule,
+  idx: ReplayIndex,
+  value_users: [[int]],
+  region_results_users: Map(int, [int]),
+  bfs_regions: [int],
+  region_bfs_pos: [int],
+  region_owner_func: [int],
+  region_nodes_dirty: [bool],
+  node_tree: RegionNodeTree,
+  fenwick: Fenwick,
+  func_digests: [Digest],
+  func_trie: FuncDigestTrie,
+  func_has_calls: [bool],
+  has_any_unique_conflict: bool,
+  func_tier1_ok: [bool],
+  all_func_digests_valid: bool,
+  region_digests: [OptDigest],
+  node_digests: [OptDigest],
+  value_digests: [OptDigest],
+  reach_count: [int],
+  region_effect_nodes: [[int]],
+  region_unreached: [DigestMultiset],
+  use_raw_ids: bool,
+  current_digest: Digest,
+  digest_deferred: bool,
+  tier3_commits: int,
+}
+
+/// Pair returned by materialization helpers carrying updated replay state and dense compacted module.
+///
+/// ## Fields
+/// - [state]: Updated [IncrementalReplayState] with dirty regions synced and deferred state cleared.
+/// - [module]: Dense compacted [ZirModule].
+struct MaterializeOut { state: IncrementalReplayState, module: ZirModule }
+
+/// Builds persistent [IncrementalReplayState] from an owned [ZirModule] and its validated digest.
+///
+/// Mirrors `IncrementalReplayState::from_owned`.
+///
+/// ## Params
+/// - [m]: Validated [ZirModule].
+/// - [before_hash]: Validated α-invariant [Digest] of [m].
+/// - [interner]: Symbol interner.
+/// - [use_raw_ids]: `true` for initial step-0 raw IDs, `false` after Tier-3 rebuilds.
+///
+/// ## Returns
+/// Fully initialized [IncrementalReplayState].
+incremental_state_from_owned(
+  m: ZirModule,
+  before_hash: Digest,
+  interner: StringInterner,
+  use_raw_ids: bool,
+) -> IncrementalReplayState {
+  idx = replay_index_build(m);
+  bfs_out = build_bfs_regions(m);
+  node_tree = region_node_tree_build(m, bfs_out.bfs_regions);
+  counts = loop i {
+    initial .acc: [int] = [];
+    while i < bfs_out.bfs_regions.len;
+    rid = get_int(bfs_out.bfs_regions, i, -1);
+    acc' = acc.push(region_node_tree_region_len(node_tree, rid));
+  }.acc;
+  fenwick = fenwick_build(counts);
+  tables = build_use_and_call_tables(m, bfs_out.bfs_regions, bfs_out.region_owner_func);
+  has_conflict = find_multi_use_unique_values(m).len != 0;
+  hashes = init_replay_hashes(m, idx, node_tree, tables.func_has_calls, has_conflict, before_hash, interner);
+  IncrementalReplayState(
+    module: m,
+    idx:,
+    value_users: tables.value_users,
+    region_results_users: tables.region_results_users,
+    bfs_regions: bfs_out.bfs_regions,
+    region_bfs_pos: bfs_out.region_bfs_pos,
+    region_owner_func: bfs_out.region_owner_func,
+    region_nodes_dirty: fill_bools(m.regions.len, false),
+    node_tree:,
+    fenwick:,
+    func_digests: hashes.func_digests,
+    func_trie: hashes.func_trie,
+    func_has_calls: tables.func_has_calls,
+    has_any_unique_conflict: has_conflict,
+    func_tier1_ok: hashes.func_tier1_ok,
+    all_func_digests_valid: hashes.all_func_digests_valid,
+    region_digests: hashes.region_digests,
+    node_digests: hashes.node_digests,
+    value_digests: hashes.value_digests,
+    reach_count: hashes.reach_count,
+    region_effect_nodes: hashes.region_effect_nodes,
+    region_unreached: hashes.region_unreached,
+    use_raw_ids:,
+    current_digest: before_hash,
+    digest_deferred: false,
+    tier3_commits: 0,
+  )
+}
+
+/// Builds the initial $O(V + E)$ persistent replay state from a validated [before] module.
+///
+/// Mirrors `IncrementalReplayState::new`.
+///
+/// ## Params
+/// - [before]: Validated pre-replay [ZirModule].
+/// - [before_hash]: Validated α-invariant [Digest] of [before].
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// Initialized [IncrementalReplayState] with `use_raw_ids = true`.
+incremental_state_new(
+  before: ZirModule,
+  before_hash: Digest,
+  interner: StringInterner,
+) -> IncrementalReplayState = incremental_state_from_owned(before, before_hash, interner, true);
+
+/// Flushes every dirty region's ordered live node list from `st.node_tree` back into `st.module.regions`.
+///
+/// Mirrors `IncrementalReplayState::sync_all_dirty_regions`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+///
+/// ## Returns
+/// Updated [IncrementalReplayState] with all `region_nodes_dirty` bits cleared.
+incremental_state_sync_dirty_regions(st: IncrementalReplayState) -> IncrementalReplayState {
+  synced = loop i {
+    initial .regs = st.module.regions;
+    initial .dirty = st.region_nodes_dirty;
+    while i < st.bfs_regions.len;
+    rid = get_int(st.bfs_regions, i, -1);
+    if get_bool(dirty, rid, false) {
+      nodes = region_node_tree_collect_region(st.node_tree, rid);
+      if rid >= 0 && rid < regs.len {
+        reg = regs[rid] else #outOfBounds -> default_region();
+        regs' = set_region_slot(regs, rid, reg with { nodes = nodes });
+      };
+      dirty' = set_bool(dirty, rid, false);
+    };
+  };
+  st with { module = st.module with { regions = synced.regs }, region_nodes_dirty = synced.dirty }
+}
+
+/// Materializes a dense compacted [ZirModule] after flushing dirty regions.
+///
+/// Mirrors `IncrementalReplayState::materialize_compacted`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+///
+/// ## Returns
+/// [MaterializeOut] carrying synced state and dense compacted module.
+incremental_state_materialize_compacted(st: IncrementalReplayState) -> MaterializeOut {
+  st1 = incremental_state_sync_dirty_regions(st);
+  empty_ids: [int] = [];
+  empty_batch = replay_batch_new(st1.module, empty_ids, empty_ids, empty_ids);
+  compacted = compact_module(st1.module, empty_batch);
+  MaterializeOut(state: st1, module: compacted)
+}
+
+/// Finalizes any deferred digest and returns both the updated state and dense compacted module.
+///
+/// Mirrors `IncrementalReplayState::finish_and_materialize`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [expected]: Expected final α-invariant module [Digest].
+/// - [n_steps]: Total certificate step count.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#ok(MaterializeOut)` or `#err(LawReplayError)`.
+incremental_state_finish_and_materialize(
+  st: IncrementalReplayState,
+  expected: Digest,
+  n_steps: int,
+  interner: StringInterner,
+) -> #ok(MaterializeOut) | #err(LawReplayError) {
+  mat = incremental_state_materialize_compacted(st);
+  if !mat.state.digest_deferred { #ok(mat) } else {
+    err_step = max(0, n_steps - 1);
+    match validate_module(mat.module) {
+      #err(source) -> #err(#invalidReplayedZir(err_step, source)),
+      #ok -> match alpha_hash_module(mat.module, interner) {
+        #err(source) -> #err(#invalidReplayedZir(err_step, source)),
+        actual -> if !digest_eq(actual, expected) { #err(#afterHashMismatch(n_steps)) } else {
+          done_st = mat.state with { current_digest = actual, digest_deferred = false };
+          #ok(MaterializeOut(state: done_st, module: mat.module))
+        },
+      },
+    }
+  }
+}
+
+/// Finalizes deferred-digest replay by compacting once, running `validate_module`, and checking [expected].
+///
+/// Mirrors `IncrementalReplayState::finish`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [expected]: Expected final α-invariant module [Digest].
+/// - [n_steps]: Total certificate step count.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#ok(IncrementalReplayState)` or `#err(LawReplayError)`.
+incremental_state_finish(
+  st: IncrementalReplayState,
+  expected: Digest,
+  n_steps: int,
+  interner: StringInterner,
+) -> #ok(IncrementalReplayState) | #err(LawReplayError) = if !st.digest_deferred { #ok(st) } else {
+  match incremental_state_finish_and_materialize(st, expected, n_steps, interner) {
+    #err(e) -> #err(e),
+    #ok(mat) -> #ok(mat.state),
+  }
+};
+
+/// Verifies a `#justDomainFact` step against [st] in $O(|\text{matched}| \log n)$ time.
+///
+/// Mirrors `IncrementalReplayState::verify_domain_fact`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [step]: Certificate [RewriteStep].
+/// - [kind]: Declared [DomainFactKind].
+/// - [witness]: Embedded [LinearWitness].
+/// - [step_idx]: Zero-based step index.
+///
+/// ## Returns
+/// [DomainFactRes] (`#ok` or `#err(DomainFactError)`).
+incremental_state_verify_domain_fact(
+  st: IncrementalReplayState,
+  step: RewriteStep,
+  kind: DomainFactKind,
+  witness: LinearWitness,
+  step_idx: int,
+) -> DomainFactRes = verify_domain_fact_inc(
+  st.module,
+  st.use_raw_ids,
+  st.fenwick,
+  st.bfs_regions,
+  st.node_tree,
+  step,
+  kind,
+  witness,
+  step_idx,
+);

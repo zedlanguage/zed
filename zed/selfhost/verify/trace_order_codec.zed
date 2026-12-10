@@ -1,0 +1,428 @@
+//! Canonical deterministic binary codec and framed `Domain::Cert` BLAKE3 digest for [TraceOrderCert]
+//! (`KIND_TRACE_ORDER_CERT = 6`).
+//!
+//! Mirrors: crates/zed-verify/src/trace_order_codec.rs
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{
+  Reader,
+  Writer,
+  reader_byte,
+  reader_count_min,
+  reader_digest,
+  reader_finish,
+  reader_header,
+  reader_new,
+  reader_offset,
+  reader_u32v,
+  writer_count,
+  writer_digest,
+  writer_header,
+  writer_int,
+  writer_into_bytes,
+  writer_new,
+  writer_tag,
+  writer_u32v,
+  writer_uvarint,
+};
+
+import verify.termination.{OptIntVal, TerminationCert, TerminationSccCert};
+
+import verify.termination_codec.{write_termination_cert_body};
+
+import verify.termination_decode.{read_termination_cert_body};
+
+import verify.trace_order_decode_witnesses.{read_disjoint_witnesses, read_hyperplane_witnesses};
+
+import verify.trace_order_types.{
+  DisjointWriteWitness,
+  GenLagWitness,
+  GenPlanRef,
+  HyperplaneWitness,
+  TraceOrderCert,
+  WaveDelayWitness,
+  kind_trace_order_cert,
+  trace_order_cert_hash_tag,
+};
+
+import zir.arr.{get_int};
+
+/// Result of [decode_trace_order_cert].
+type DecodeTraceOrderRes = #ok(TraceOrderCert) | #err(CertError);
+
+/// Decoded `[GenLagWitness]` paired with updated [Reader].
+local struct ReadGenLagVec { vals: [GenLagWitness], reader: Reader }
+
+/// Decoded `[WaveDelayWitness]` paired with updated [Reader].
+local struct ReadWaveDelayVec { vals: [WaveDelayWitness], reader: Reader }
+
+/// Decoded `[TerminationCert]` paired with updated [Reader].
+local struct ReadTermCertVec { vals: [TerminationCert], reader: Reader }
+
+/// Writes a length-prefixed signed `i64` vector onto [w].
+local write_i64_vec(w: Writer, vals: [int]) -> Writer {
+  w1 = writer_count(w, vals.len);
+  loop i {
+    initial .cur = w1;
+    while i < vals.len;
+    cur' = writer_int(cur, get_int(vals, i, 0));
+  }.cur
+}
+
+/// Writes disjoint-write and hyperplane witness tables of [cert] onto [w].
+local write_disjoint_and_hyperplane_tables(w: Writer, cert: TraceOrderCert) -> Writer {
+  def_dw = DisjointWriteWitness(witness_id: 0, target_value: 0, region: 0, partition_keys: []);
+  w1 = loop i {
+    initial .cur = writer_count(w, cert.disjoint_witnesses.len);
+    while i < cert.disjoint_witnesses.len;
+    dw = cert.disjoint_witnesses[i] else #outOfBounds -> def_dw;
+    c0 = writer_count(
+      writer_u32v(writer_u32v(writer_u32v(cur, dw.witness_id), dw.target_value), dw.region),
+      dw.partition_keys.len,
+    );
+    cur' = loop k {
+      initial .ck = c0;
+      while k < dw.partition_keys.len;
+      ck' = writer_uvarint(ck, get_int(dw.partition_keys, k, 0));
+    }.ck;
+  }.cur;
+  def_hp = HyperplaneWitness(schedule_id: 0, target_value: 0, region: 0, normal: [], deps: []);
+  empty_dep: [int] = [];
+  loop i {
+    initial .cur = writer_count(w1, cert.hyperplane_witnesses.len);
+    while i < cert.hyperplane_witnesses.len;
+    hp: HyperplaneWitness = cert.hyperplane_witnesses[i] else #outOfBounds -> def_hp;
+    c0 = writer_count(
+      write_i64_vec(
+        writer_u32v(writer_u32v(writer_u32v(cur, hp.schedule_id), hp.target_value), hp.region),
+        hp.normal,
+      ),
+      hp.deps.len,
+    );
+    cur' = loop k {
+      initial .ck = c0;
+      while k < hp.deps.len;
+      dep: [int] = hp.deps[k] else #outOfBounds -> empty_dep;
+      ck' = write_i64_vec(ck, dep);
+    }.ck;
+  }.cur
+}
+
+/// Encodes all payload fields of [cert] (everything except header and trailing digest).
+local write_payload(w: Writer, cert: TraceOrderCert) -> Writer {
+  w1 = writer_digest(w, cert.module_alpha_hash);
+  w2 = write_disjoint_and_hyperplane_tables(w1, cert);
+  def_gl = GenLagWitness(target_value: 0, theta_node: 0, plan: #gprFramePlan(0), var_slot: 0);
+  w3 = loop i {
+    initial .cur = writer_count(w2, cert.gen_lag_witnesses.len);
+    while i < cert.gen_lag_witnesses.len;
+    gl = cert.gen_lag_witnesses[i] else #outOfBounds -> def_gl;
+    c0 = writer_u32v(writer_u32v(cur, gl.target_value), gl.theta_node);
+    c1 = match gl.plan {
+      #gprFramePlan(idx) -> writer_u32v(writer_tag(c0, 1), idx),
+      #gprThetaPlan(idx) -> writer_u32v(writer_tag(c0, 2), idx),
+    };
+    cur' = writer_u32v(c1, gl.var_slot);
+  }.cur;
+  def_wd = WaveDelayWitness(target_value: 0, plan_index: 0, stage_id: 0);
+  w4 = loop i {
+    initial .cur = writer_count(w3, cert.wave_delay_witnesses.len);
+    while i < cert.wave_delay_witnesses.len;
+    wd = cert.wave_delay_witnesses[i] else #outOfBounds -> def_wd;
+    cur' = writer_u32v(writer_u32v(writer_u32v(cur, wd.target_value), wd.plan_index), wd.stage_id);
+  }.cur;
+  def_scc = TerminationSccCert(
+    scc_id: 0,
+    members: [],
+    call_edges: [],
+    proof_witness: #acyclic,
+    claim_preallocated: false,
+    claimed_static_bytes: OptIntVal(has: false, val: 0),
+  );
+  def_tc = TerminationCert(scc: def_scc, digest: digest_zero());
+  loop i {
+    initial .cur = writer_count(w4, cert.termination_certs.len);
+    while i < cert.termination_certs.len;
+    tc = cert.termination_certs[i] else #outOfBounds -> def_tc;
+    cur' = write_termination_cert_body(cur, tc);
+  }.cur
+}
+
+/// Computes the canonical framed `Domain::Cert` BLAKE3-256 digest of [cert]'s payload.
+///
+/// Mirrors `crates/zed-verify/src/trace_order_codec.rs::compute_trace_order_cert_digest`.
+///
+/// ## Params
+/// - [cert]: trace-order certificate.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+compute_trace_order_cert_digest(cert: TraceOrderCert) -> Digest {
+  payload = writer_into_bytes(write_payload(writer_new(), cert));
+  hasher_new(#cert).write_str(trace_order_cert_hash_tag()).write_bytes(payload).finish
+}
+
+/// Constructs a [TraceOrderCert] with explicit Tier-3 bindings and stamps its canonical digest.
+///
+/// Mirrors `TraceOrderCert::new_with_bindings`.
+///
+/// ## Params
+/// - [module_alpha_hash]: module alpha hash.
+/// - [disjoint_witnesses]: disjoint-write witnesses.
+/// - [hyperplane_witnesses]: hyperplane witnesses.
+/// - [gen_lag_witnesses]: generation-lag witnesses.
+/// - [wave_delay_witnesses]: wave-delay witnesses.
+/// - [termination_certs]: termination certificates.
+///
+/// ## Returns
+/// Sealed [TraceOrderCert].
+trace_order_cert_new_with_bindings(
+  module_alpha_hash: Digest,
+  disjoint_witnesses: [DisjointWriteWitness],
+  hyperplane_witnesses: [HyperplaneWitness],
+  gen_lag_witnesses: [GenLagWitness],
+  wave_delay_witnesses: [WaveDelayWitness],
+  termination_certs: [TerminationCert],
+) -> TraceOrderCert {
+  raw = TraceOrderCert(
+    module_alpha_hash:,
+    disjoint_witnesses:,
+    hyperplane_witnesses:,
+    gen_lag_witnesses:,
+    wave_delay_witnesses:,
+    termination_certs:,
+    cert_digest: digest_zero(),
+  );
+  d = compute_trace_order_cert_digest(raw);
+  raw with { cert_digest = d }
+}
+
+/// Constructs a [TraceOrderCert] with empty Tier-3 lag/delay tables and stamps its digest.
+///
+/// Mirrors `TraceOrderCert::new`.
+trace_order_cert_new(
+  module_alpha_hash: Digest,
+  disjoint_witnesses: [DisjointWriteWitness],
+  hyperplane_witnesses: [HyperplaneWitness],
+  termination_certs: [TerminationCert],
+) -> TraceOrderCert = trace_order_cert_new_with_bindings(
+  module_alpha_hash,
+  disjoint_witnesses,
+  hyperplane_witnesses,
+  [],
+  [],
+  termination_certs,
+);
+
+/// Attaches explicit Tier-3 lag/delay bindings to [cert] and recomputes `cert_digest`.
+///
+/// Mirrors `TraceOrderCert::with_tier3_bindings`.
+trace_order_cert_with_tier3_bindings(
+  cert: TraceOrderCert,
+  gen_lag_witnesses: [GenLagWitness],
+  wave_delay_witnesses: [WaveDelayWitness],
+) -> TraceOrderCert = trace_order_cert_new_with_bindings(
+  cert.module_alpha_hash,
+  cert.disjoint_witnesses,
+  cert.hyperplane_witnesses,
+  gen_lag_witnesses,
+  wave_delay_witnesses,
+  cert.termination_certs,
+);
+
+/// Returns `true` iff `cert.cert_digest` equals its recomputed canonical digest.
+///
+/// Mirrors `TraceOrderCert::verify_digest`.
+trace_order_cert_verify_digest(cert: TraceOrderCert) -> bool = digest_eq(
+  cert.cert_digest,
+  compute_trace_order_cert_digest(cert),
+);
+
+/// Encodes [cert] into its unique canonical binary wire representation.
+///
+/// Mirrors `crates/zed-verify/src/trace_order_codec.rs::encode_trace_order_cert`.
+///
+/// ## Params
+/// - [cert]: certificate to encode.
+///
+/// ## Returns
+/// Canonical byte array.
+encode_trace_order_cert(cert: TraceOrderCert) -> [int] {
+  w0 = writer_header(kind_trace_order_cert());
+  w1 = write_payload(w0, cert);
+  writer_into_bytes(writer_digest(w1, cert.cert_digest))
+}
+
+/// Decodes `[GenLagWitness]` from [r].
+local read_gen_lag_witnesses(r: Reader) -> #ok(ReadGenLagVec) | #err(CertError) = match reader_count_min(
+  r,
+  5,
+) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .vals: [GenLagWitness] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < cnt.val && match err { #ok -> true, _ -> false };
+      match reader_u32v(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(rt) -> match reader_u32v(rt.reader) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(rth) -> {
+            off = reader_offset(rth.reader);
+            match reader_byte(rth.reader) {
+              #err(e) -> {
+                err' = #err(e);
+              },
+              #ok(rtag) -> match reader_u32v(rtag.reader) {
+                #err(e) -> {
+                  err' = #err(e);
+                },
+                #ok(rpid) -> if rtag.val != 1 && rtag.val != 2 {
+                  err' = #err(#invalidTag(off, rtag.val));
+                } else {
+                  plan: GenPlanRef = if rtag.val == 1 then #gprFramePlan(rpid.val) else #gprThetaPlan(
+                    rpid.val,
+                  );
+                  match reader_u32v(rpid.reader) {
+                    #err(e) -> {
+                      err' = #err(e);
+                    },
+                    #ok(rvs) -> {
+                      cur' = rvs.reader;
+                      vals' = vals.push(
+                        GenLagWitness(target_value: rt.val, theta_node: rth.val, plan:, var_slot: rvs.val),
+                      );
+                    },
+                  };
+                },
+              },
+            };
+          },
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadGenLagVec(vals: st.vals, reader: st.cur)) }
+  },
+};
+
+/// Decodes `[WaveDelayWitness]` from [r].
+local read_wave_delay_witnesses(r: Reader) -> #ok(ReadWaveDelayVec)
+  | #err(CertError) = match reader_count_min(r, 3) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .vals: [WaveDelayWitness] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < cnt.val && match err { #ok -> true, _ -> false };
+      match reader_u32v(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(rt) -> match reader_u32v(rt.reader) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(rp) -> match reader_u32v(rp.reader) {
+            #err(e) -> {
+              err' = #err(e);
+            },
+            #ok(rs) -> {
+              cur' = rs.reader;
+              vals' = vals.push(WaveDelayWitness(target_value: rt.val, plan_index: rp.val, stage_id: rs.val));
+            },
+          },
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadWaveDelayVec(vals: st.vals, reader: st.cur)) }
+  },
+};
+
+/// Decodes `[TerminationCert]` from [r].
+local read_termination_certs(r: Reader) -> #ok(ReadTermCertVec) | #err(CertError) = match reader_count_min(
+  r,
+  36,
+) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .vals: [TerminationCert] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < cnt.val && match err { #ok -> true, _ -> false };
+      match read_termination_cert_body(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(rtc) -> {
+          cur' = rtc.reader;
+          vals' = vals.push(rtc.cert);
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadTermCertVec(vals: st.vals, reader: st.cur)) }
+  },
+};
+
+/// Decodes a canonical [TraceOrderCert] byte string with full bounds and anti-OOM checks.
+///
+/// Mirrors `crates/zed-verify/src/trace_order_codec.rs::decode_trace_order_cert`.
+///
+/// ## Params
+/// - [bytes]: raw encoded certificate bytes.
+///
+/// ## Returns
+/// `#ok(TraceOrderCert)` or `#err(CertError)`.
+decode_trace_order_cert(bytes: [int]) -> DecodeTraceOrderRes = match reader_header(
+  reader_new(bytes),
+  kind_trace_order_cert(),
+) {
+  #err(e) -> #err(e),
+  #ok(rh) -> match reader_digest(rh) {
+    #err(e) -> #err(e),
+    #ok(rmh) -> match read_disjoint_witnesses(rmh.reader) {
+      #err(e) -> #err(e),
+      #ok(rdw) -> match read_hyperplane_witnesses(rdw.reader) {
+        #err(e) -> #err(e),
+        #ok(rhp) -> match read_gen_lag_witnesses(rhp.reader) {
+          #err(e) -> #err(e),
+          #ok(rgl) -> match read_wave_delay_witnesses(rgl.reader) {
+            #err(e) -> #err(e),
+            #ok(rwd) -> match read_termination_certs(rwd.reader) {
+              #err(e) -> #err(e),
+              #ok(rtc) -> match reader_digest(rtc.reader) {
+                #err(e) -> #err(e),
+                #ok(rcd) -> match reader_finish(rcd.reader) {
+                  #err(e) -> #err(e),
+                  #ok -> #ok(
+                    TraceOrderCert(
+                      module_alpha_hash: rmh.digest,
+                      disjoint_witnesses: rdw.vals,
+                      hyperplane_witnesses: rhp.vals,
+                      gen_lag_witnesses: rgl.vals,
+                      wave_delay_witnesses: rwd.vals,
+                      termination_certs: rtc.vals,
+                      cert_digest: rcd.digest,
+                    ),
+                  ),
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+};

@@ -1,0 +1,424 @@
+//! Independent static certification verifier for `#parFork` and `#dagSchedule` (`R7-02b/par-fork-plan`,
+//! `design/05-05 §3.4-§3.5`).
+//!
+//! Mirrors: crates/zed-verify/src/par_fork_verify.rs 1-to-1 on top of live `zir` (`validate_module`,
+//! `validate_dag_acyclic_and_transitive_reduced`, `analyze_share`, `verify_share_plan`, `plan_module_rc`,
+//! `verify_rc_balance`, `version_rank_strictly_precedes`).
+
+import ds.dense_map.{DenseMap, dense_map_get, dense_map_insert, dense_map_with_capacity};
+
+import verify.par_fork_verify.crypto.{
+  DerivedCryptosafe,
+  derived_cryptosafe_compute,
+  derived_cryptosafe_node_is_cryptosafe,
+};
+
+import verify.par_fork_verify.spec.{verify_cancellable_arms, verify_speculative_arms};
+
+import verify.par_fork_verify.types.{
+  ParForkVerifyError,
+  ParForkVerifyPolicy,
+  ParForkVerifyReport,
+  ParForkVerifyRes,
+  par_fork_verify_policy_default,
+  par_fork_verify_report_default,
+};
+
+import zir.arr.{get_int};
+
+import zir.ddg_rank.{ValueDdgRank, VersionRank, version_rank_strictly_precedes};
+
+import zir.error.{ZirError};
+
+import zir.ir.{Node, Region, ZirModule, zir_dag_schedule_plan, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId};
+
+import zir.ir_ops.{ForkMode, IdSpan, JoinMode};
+
+import zir.par_fork.{DagChunkEdge, DagChunkMeta, DagSchedulePlan, ParForkPlan, work_quantum_zero};
+
+import zir.par_fork_io_dag.{validate_dag_acyclic_and_transitive_reduced};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model.{ModuleRcPlan, node_rc_ops_empty};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.share.{ShareRoots};
+
+import zir.share_analyze.{analyze_share};
+
+import zir.share_verify.{verify_share_plan};
+
+import zir.validate.{validate_module};
+
+/// Result of indexing `ParForkPlan` entries by target `NodeId`.
+local type PlanIndexRes = #ok(DenseMap) | #err(ParForkVerifyError);
+
+/// Result of building a bounds-checked `ValueId -> VersionRank` map.
+local type RankMapRes = #ok((int ->? VersionRank, int)) | #err(ZirError);
+
+/// Returns a fallback empty [Node].
+local def_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Returns a fallback empty [Region].
+local def_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Returns a fallback empty [ParForkPlan].
+local def_par_fork_plan() -> ParForkPlan = ParForkPlan(
+  node: -1,
+  branch_quanta: [],
+  guard: #none,
+  spec_mem_headroom_pct: 0,
+  cryptosafe: false,
+);
+
+/// Returns a fallback empty [DagChunkMeta].
+local def_chunk_meta() -> DagChunkMeta = DagChunkMeta(
+  region: -1,
+  quantum: work_quantum_zero(),
+  heft_rank: 0,
+  lpt_rank: 0,
+  heft_lane: 0,
+  input_sources: [],
+  result_count: 0,
+);
+
+/// Builds a `NodeId -> plan_index` dense map while rejecting out-of-range or duplicate `ParForkPlan` entries.
+local index_par_fork_plans(m: ZirModule) -> PlanIndexRes {
+  st = loop i {
+    initial .map = dense_map_with_capacity(m.nodes.len);
+    initial .err: #ok | #err(ParForkVerifyError) = #ok;
+    while i < m.par_fork_plans.len && match err { #ok -> true, #err(_) -> false };
+    plan = m.par_fork_plans[i] else #outOfBounds -> def_par_fork_plan();
+    if plan.node < 0 || plan.node >= m.nodes.len {
+      err' = #err(#planLinkage(plan.node, "ParForkPlan node out of range"));
+    } else {
+      match dense_map_get(map, plan.node) {
+        #none -> {
+          map' = dense_map_insert(map, plan.node, i)[0];
+        },
+        _ -> {
+          err' = #err(#planLinkage(plan.node, "duplicate ParForkPlan for same NodeId"));
+        },
+      };
+    };
+  };
+  match st.err { #err(e) -> #err(e), #ok -> #ok(st.map) }
+}
+
+/// Builds a bounds-checked `ValueId -> VersionRank` map from `m.ddg_ranks`.
+local build_rank_map(m: ZirModule) -> RankMapRes {
+  def_rk = ValueDdgRank(
+    value: -1,
+    source: #none,
+    edge_rank: #tier1Static,
+    version_rank: VersionRank(epoch: 0, step: 0),
+  );
+  st = loop i {
+    initial .tbl: int ->? VersionRank = Map();
+    initial .cnt = 0;
+    initial .err: #ok | #err(ZirError) = #ok;
+    while i < m.ddg_ranks.len && match err { #ok -> true, #err(_) -> false };
+    entry = m.ddg_ranks[i] else #outOfBounds -> def_rk;
+    if entry.value < 0 || entry.value >= m.values.len {
+      err' = #err(#valueOutOfBounds(entry.value, m.values.len));
+    } else {
+      tbl' = tbl.set(entry.value, entry.version_rank);
+      cnt' = cnt + 1;
+    };
+  };
+  match st.err { #err(e) -> #err(e), #ok -> #ok((st.tbl, st.cnt)) }
+}
+
+/// Verifies a single `#parFork` node's `@cryptosafe`, speculative-arm, and cancellable-arm invariants.
+local verify_par_fork_node(
+  m: ZirModule,
+  nid: NodeId,
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  spec_arm_mask: int,
+  branches: IdSpan,
+  plan: ParForkPlan,
+  derived_cs: DerivedCryptosafe,
+  report: ParForkVerifyReport,
+) -> ParForkVerifyRes {
+  r1 = report with {
+    par_fork_count = report.par_fork_count + 1,
+    inline_fork_count = report.inline_fork_count + (if fork_mode == #inline then 1 else 0),
+    parallel_fork_count = report.parallel_fork_count + (if fork_mode != #inline then 1 else 0),
+  };
+  br_ids = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> [] };
+  is_cs = plan.cryptosafe || derived_cryptosafe_node_is_cryptosafe(derived_cs, m, nid, br_ids);
+  has_guard = match plan.guard { #some(_) -> true, #none -> false };
+  is_cancel = match join_mode { #cancelOnFalse -> true, #cancelOnTrue -> true, _ -> false };
+  cs_check: #ok | #err(ParForkVerifyError) = if !is_cs { #ok } else if join_mode == #speculativeSelect {
+    #err(#cryptosafeViolation(nid, "SpeculativeSelect forbidden inside @cryptosafe"))
+  } else if fork_mode == #guarded || has_guard {
+    #err(#cryptosafeViolation(nid, "dynamic ForkGuard forbidden inside @cryptosafe"))
+  } else if is_cancel && fork_mode != #inline {
+    #err(#cryptosafeViolation(nid, "parallel short-circuit cancellation forbidden inside @cryptosafe"))
+  } else { #ok };
+  match cs_check {
+    #err(e) -> #err(e),
+    #ok -> if join_mode == #speculativeSelect {
+      r2 = r1 with { speculative_select_count = r1.speculative_select_count + 1 };
+      match verify_speculative_arms(m, nid, spec_arm_mask, branches) { #err(e) -> #err(e), #ok -> #ok(r2) }
+    } else if fork_mode != #inline && is_cancel {
+      match verify_cancellable_arms(m, nid, br_ids) { #err(e) -> #err(e), #ok -> #ok(r1) }
+    } else { #ok(r1) },
+  }
+}
+
+/// Verifies `VersionRank` strict inter-chunk ordering across every `#chunkOutput` edge of [plan].
+local verify_dag_trace_order(
+  m: ZirModule,
+  schedule_idx: int,
+  plan: DagSchedulePlan,
+  rank_by_val: int ->? VersionRank,
+) -> #ok | #err(ParForkVerifyError) = loop ci {
+  initial .err: #ok | #err(ParForkVerifyError) = #ok;
+  while ci < plan.chunks.len && match err { #ok -> true, #err(_) -> false };
+  meta = plan.chunks[ci] else #outOfBounds -> def_chunk_meta();
+  if meta.region >= 0 && meta.region < m.regions.len {
+    dst_reg = m.regions[meta.region] else #outOfBounds -> def_region();
+    lim = if meta.input_sources.len < dst_reg.params.len then meta.input_sources.len else dst_reg.params.len;
+    err' = loop pi {
+      initial .pe: #ok | #err(ParForkVerifyError) = #ok;
+      while pi < lim && match pe { #ok -> true, #err(_) -> false };
+      dst_param = get_int(dst_reg.params, pi, -1);
+      src = meta.input_sources[pi] else #outOfBounds -> #outerInput(0);
+      pe' = match src {
+        #chunkOutput(chunk, result_idx) -> match rank_by_val.get(dst_param) {
+          #notFound -> pe,
+          dr -> {
+            sr_opt: #none | #some(VersionRank) = if chunk >= 0 && chunk < plan.chunks.len {
+              c = plan.chunks[chunk] else #outOfBounds -> def_chunk_meta();
+              if c.region >= 0 && c.region < m.regions.len {
+                r = m.regions[c.region] else #outOfBounds -> def_region();
+                if result_idx >= 0 && result_idx < r.results.len {
+                  pv = get_int(r.results, result_idx, -1);
+                  match rank_by_val.get(pv) { #notFound -> #none, sr -> #some(sr) }
+                } else { #none }
+              } else { #none }
+            } else { #none };
+            match sr_opt {
+              #none -> #err(
+                #dagOrderViolation(schedule_idx, "ranked chunk input missing ranked producer VersionRank"),
+              ),
+              #some(sr) -> if !version_rank_strictly_precedes(sr, dr) {
+                #err(
+                  #dagOrderViolation(
+                    schedule_idx,
+                    "inter-chunk edge violates acyclic VersionRank trace order",
+                  ),
+                )
+              } else { pe },
+            }
+          },
+        },
+        #outerInput(_) -> pe,
+      };
+    }.pe;
+  };
+}.err;
+
+/// Verifies a single `#dagSchedule` node's `@cryptosafe`, acyclicity, transitive reduction, HEFT rank, and
+/// `VersionRank` invariants.
+local verify_dag_schedule_node(
+  m: ZirModule,
+  nid: NodeId,
+  schedule_idx: int,
+  fork_mode: ForkMode,
+  chunks: IdSpan,
+  plan: DagSchedulePlan,
+  rank_by_val: int ->? VersionRank,
+  rank_count: int,
+  derived_cs: DerivedCryptosafe,
+  report: ParForkVerifyReport,
+) -> ParForkVerifyRes {
+  r1 = report with {
+    dag_schedule_count = report.dag_schedule_count + 1,
+    inline_fork_count = report.inline_fork_count + (if fork_mode == #inline then 1 else 0),
+    parallel_fork_count = report.parallel_fork_count + (if fork_mode != #inline then 1 else 0),
+  };
+  ch_ids = match zir_region_pool_slice(m, chunks) { #some(xs) -> xs, #none -> [] };
+  if fork_mode == #guarded && derived_cryptosafe_node_is_cryptosafe(derived_cs, m, nid, ch_ids) {
+    #err(#cryptosafeViolation(nid, "dynamic ForkGuard on DagSchedule forbidden inside @cryptosafe"))
+  } else {
+    n = plan.chunks.len;
+    match validate_dag_acyclic_and_transitive_reduced(schedule_idx, n, plan.edges) {
+      #err(e) -> #err(#invalidZir(e)),
+      _ -> {
+        def_edge = DagChunkEdge(from_chunk: 0, to_chunk: 0);
+        heft_err = loop ei {
+          initial .he: #ok | #err(ParForkVerifyError) = #ok;
+          while ei < plan.edges.len && match he { #ok -> true, #err(_) -> false };
+          edge = plan.edges[ei] else #outOfBounds -> def_edge;
+          cu = plan.chunks[edge.from_chunk] else #outOfBounds -> def_chunk_meta();
+          cv = plan.chunks[edge.to_chunk] else #outOfBounds -> def_chunk_meta();
+          if cu.heft_rank < cv.heft_rank {
+            he' = #err(
+              #dagOrderViolation(
+                schedule_idx,
+                "HEFT upward rank must be non-increasing along every directed edge",
+              ),
+            );
+          };
+        }.he;
+        match heft_err {
+          #err(e) -> #err(e),
+          #ok -> {
+            trace_res = if rank_count > 0 {
+              verify_dag_trace_order(m, schedule_idx, plan, rank_by_val)
+            } else { #ok };
+            match trace_res {
+              #err(e) -> #err(e),
+              #ok -> #ok(
+                r1 with {
+                  dag_chunks_verified = r1.dag_chunks_verified + n,
+                  dag_edges_verified = r1.dag_edges_verified + plan.edges.len,
+                },
+              ),
+            }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Counts total Perceus RC ops across all populated `node_ops` entries of [rc_plan].
+local count_rc_ops(rc_plan: ModuleRcPlan) -> int {
+  def_ops = node_rc_ops_empty();
+  loop i {
+    initial .total = 0;
+    while i < rc_plan.node_ops.len;
+    present = rc_plan.node_ops_present[i] else #outOfBounds -> false;
+    if present {
+      ops = rc_plan.node_ops[i] else #outOfBounds -> def_ops;
+      total' = total + ops.pre.len + ops.post.len;
+    };
+  }.total
+}
+
+/// Runs the final module-wide ZIR validation, `SharePlan` verification, and Perceus RC verification passes.
+local verify_module_plans_tail(
+  m: ZirModule,
+  share_roots: ShareRoots,
+  report: ParForkVerifyReport,
+) -> ParForkVerifyRes = match validate_module(m) {
+  #err(e) -> #err(#invalidZir(e)),
+  #ok -> match analyze_share(m, share_roots) {
+    #err(e) -> #err(#invalidSharePlan(e)),
+    #ok(share_plan) -> match verify_share_plan(m, share_roots, share_plan) {
+      #err(e) -> #err(#invalidSharePlan(e)),
+      #ok -> match plan_module_rc(m) {
+        #err(e) -> #err(#invalidRcPlan(e)),
+        #ok(rc_plan) -> match verify_rc_balance(m, rc_plan) {
+          #err(e) -> #err(#invalidRcPlan(e)),
+          #ok -> #ok(
+            report with {
+              share_promotions = share_plan.promote_to_atomic.len,
+              rc_ops_verified = count_rc_ops(rc_plan),
+            },
+          ),
+        },
+      },
+    },
+  },
+};
+
+/// Independently certifies all five `R7-02b` static invariants on [m] while additionally enforcing
+/// caller-supplied `@cryptosafe` / `#secret` scopes independently of self-reported `ParForkPlan.cryptosafe`.
+///
+/// ## Params
+/// - [m]: live ZIR module to certify.
+/// - [share_roots]: external parallel/shared roots for `SharePlan` verification.
+/// - [policy]: caller-supplied `@cryptosafe` and `#secret` policy.
+///
+/// ## Returns
+/// `#ok(ParForkVerifyReport)` or the first typed `#err(ParForkVerifyError)`.
+verify_par_fork_module_with_policy(
+  m: ZirModule,
+  share_roots: ShareRoots,
+  policy: ParForkVerifyPolicy,
+) -> ParForkVerifyRes = match index_par_fork_plans(m) {
+  #err(e) -> #err(e),
+  #ok(plan_by_node) -> match build_rank_map(m) {
+    #err(e) -> #err(#invalidZir(e)),
+    #ok((rank_by_val, rank_count)) -> {
+      derived_cs = derived_cryptosafe_compute(m, policy);
+      loop_res = loop nid {
+        initial .rep = par_fork_verify_report_default();
+        initial .err: #ok | #err(ParForkVerifyError) = #ok;
+        while nid < m.nodes.len && match err { #ok -> true, #err(_) -> false };
+        nd = m.nodes[nid] else #outOfBounds -> def_node();
+        step: ParForkVerifyRes = match nd.kind {
+          #parFork(join_mode, fork_mode, spec_arm_mask, branches) -> match dense_map_get(plan_by_node, nid) {
+            #none -> #err(#planLinkage(nid, "ParFork node missing attached ParForkPlan")),
+            p_idx -> {
+              plan = m.par_fork_plans[p_idx] else #outOfBounds -> def_par_fork_plan();
+              verify_par_fork_node(
+                m,
+                nid,
+                join_mode,
+                fork_mode,
+                spec_arm_mask,
+                branches,
+                plan,
+                derived_cs,
+                rep,
+              )
+            },
+          },
+          #dagSchedule(fork_mode, chunks, schedule_idx) -> match zir_dag_schedule_plan(m, schedule_idx) {
+            #none -> #err(#dagOrderViolation(schedule_idx, "schedule_idx out of bounds")),
+            #some(plan) -> verify_dag_schedule_node(
+              m,
+              nid,
+              schedule_idx,
+              fork_mode,
+              chunks,
+              plan,
+              rank_by_val,
+              rank_count,
+              derived_cs,
+              rep,
+            ),
+          },
+          _ -> #ok(rep),
+        };
+        match step {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(r2) -> {
+            rep' = r2;
+          },
+        };
+      };
+      match loop_res.err { #err(e) -> #err(e), #ok -> verify_module_plans_tail(m, share_roots, loop_res.rep) }
+    },
+  },
+};
+
+/// Independently certifies all five `R7-02b` static invariants on [m] with the default empty policy.
+///
+/// ## Params
+/// - [m]: live ZIR module to certify.
+/// - [share_roots]: external parallel/shared roots for `SharePlan` verification.
+///
+/// ## Returns
+/// `#ok(ParForkVerifyReport)` or `#err(ParForkVerifyError)`.
+verify_par_fork_module(
+  m: ZirModule,
+  share_roots: ShareRoots,
+) -> ParForkVerifyRes = verify_par_fork_module_with_policy(m, share_roots, par_fork_verify_policy_default());

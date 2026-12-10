@@ -1,0 +1,77 @@
+//! Fixed-point representable range and minimum required integer-bit derivation.
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor/fixed.rs (`fixed_range` and `required_int_bits`) 1-to-1, separated
+//! into a lower layer so `fptaylor.taylor_check` and `fptaylor.fixed` remain strictly acyclic.
+
+import verify.fptaylor.format.{FixedFormat, OptInt, fixed_format_is_valid, rat_inv_pow2, rat_pow2};
+
+import verify.fptaylor.interval_base.{OptRatInterval, RatInterval, rat_iv_new};
+
+import num.rat.{rat_is_negative, rat_mul, rat_neg, rat_sub, rat_zero};
+
+import verify.codec_int.{rat_ceil_zed, rat_floor_zed, safe_shl};
+
+/// Returns the exact representable rational range of [fmt]:
+/// - Signed `Fixed(m, n)`: $[-2^{m-1},\; 2^{m-1} - 2^{-n}]$
+/// - Unsigned `UFixed(m, n)`: $[0,\; 2^m - 2^{-n}]$
+///
+/// Returns `#none` when [fmt] fails [fixed_format_is_valid]. Mirrors
+/// `crates/zed-verify/src/fptaylor/fixed.rs::fixed_range`.
+///
+/// ## Params
+/// - [fmt]: fixed-point Q-format specification.
+///
+/// ## Returns
+/// `#some(RatInterval)` for valid formats, or `#none` when invalid.
+fixed_range(fmt: FixedFormat) -> OptRatInterval {
+  if !fixed_format_is_valid(fmt) { #none } else {
+    ulp = rat_inv_pow2(fmt.frac_bits);
+    if fmt.signed {
+      lim = rat_pow2(fmt.int_bits - 1);
+      rat_iv_new(rat_neg(lim), rat_sub(lim, ulp))
+    } else {
+      lim = rat_pow2(fmt.int_bits);
+      rat_iv_new(rat_zero(), rat_sub(lim, ulp))
+    }
+  }
+}
+
+/// Derives the minimum exact integer bits $m$ so every value in [iv] fits in `Fixed(m, frac_bits)` (signed)
+/// or `UFixed(m, frac_bits)` (unsigned).
+///
+/// Returns `#none` when `signed == false` and `iv.lo < 0`, or when no $m$ with
+/// $1 \le m + \text{frac\_bits} \le 128$ encloses [iv]. Mirrors
+/// `crates/zed-verify/src/fptaylor/fixed.rs::required_int_bits`.
+///
+/// ## Params
+/// - [iv]: perturbed value interval to enclose.
+/// - [frac_bits]: non-negative fractional bit count $n$.
+/// - [signed]: `true` for signed `Fixed`, `false` for unsigned `UFixed`.
+///
+/// ## Returns
+/// `#some(m)` for the smallest fitting integer bit width, or `#none`.
+required_int_bits(iv: RatInterval, frac_bits: int, signed: bool) -> OptInt {
+  if !signed && rat_is_negative(iv.lo) || frac_bits < 0 { #none } else {
+    // Project endpoints onto the integer lattice `Z * 2^{-frac_bits}` outward.
+    scale = rat_pow2(frac_bits);
+    q_lo = rat_floor_zed(rat_mul(iv.lo, scale));
+    q_hi = rat_ceil_zed(rat_mul(iv.hi, scale));
+    min_m = if signed then 1 else 0;
+    // Scan candidate integer bit widths in ascending order up to 128 total bits.
+    st = loop {
+      initial m = min_m;
+      initial .found: OptInt = #none;
+      while m <= 128 && match found { #none -> true, #some(_) -> false };
+      total = m + frac_bits;
+      if total >= 1 && total <= 128 {
+        min_q = if signed then -safe_shl(1, m - 1 + frac_bits) else 0;
+        max_q = if signed then safe_shl(1, m - 1 + frac_bits) - 1 else safe_shl(1, m + frac_bits) - 1;
+        if q_lo >= min_q && q_hi <= max_q {
+          found' = #some(m);
+        };
+      };
+      m' = m + 1;
+    };
+    st.found
+  }
+}

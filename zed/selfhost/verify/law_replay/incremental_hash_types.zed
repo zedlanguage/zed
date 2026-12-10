@@ -1,0 +1,285 @@
+//! Canonical sorted digest multiset, Merkle trie update, and remap hashing helpers.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/incremental_hash.rs
+//!
+//! Supporting submodule of `verify.law_replay.incremental_hash` providing the sorted `DigestMultiset`,
+//! `FuncDigestTrie` incremental update wrapper, and `hash_simple_remap` / `hash_simple_cert` /
+//! `hash_edge_fact_no_region` helpers over live `zir`.
+
+import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
+
+import hash.hasher.{Hasher};
+
+import intern.interner.{StringInterner};
+
+import verify.codec_int.{hasher_begin_slice, hasher_begin_variant, hasher_write_end};
+
+import verify.law_replay.keypath.{remap_may_collide};
+
+import zir.facts.{EdgeFact};
+
+import zir.hash.merkle.{func_digest_trie_insert, func_digest_trie_new, func_digest_trie_remove};
+
+import zir.hash.merkle_ops.{FuncDigestTrie};
+
+import zir.hash_facts_core.{hash_edge_fact, hash_int};
+
+import zir.keypath.{LineageTransform};
+
+import zir.remap.{NodeRemapInfo, ZirEdgeInvertibility, ZirInjectivityCert, zir_catalog_entry_number};
+
+/// Maps [inv] to its canonical wire tag byte (`1..=4`).
+local invertibility_tag(inv: ZirEdgeInvertibility) -> int = match inv {
+  #bijective -> 1,
+  #injective -> 2,
+  #finitelyInvertible -> 3,
+  #backlinked -> 4,
+};
+
+/// Canonical BLAKE3 framing tag for node remap metadata (`0x68 = 104`).
+///
+/// ## Returns
+/// Tag byte `104`.
+tag_node_remap() -> int = 104;
+
+/// Canonical sorted digest multiset mirroring `BTreeMap<Digest, u32>`.
+///
+/// Stores `(digest, count)` pairs in strictly ascending [digest_cmp] order with `count >= 1` so iteration
+/// yields exact sorted digest order matching Rust's `BTreeMap`.
+///
+/// ## Fields
+/// - [entries]: Strictly ascending `(Digest, int)` count pairs.
+struct DigestMultiset { entries: [(Digest, int)] }
+
+/// Returns an empty [DigestMultiset].
+///
+/// ## Returns
+/// Empty [DigestMultiset].
+digest_multiset_empty() -> DigestMultiset = DigestMultiset(entries: []);
+
+/// Inserts one copy of [d] into [ms], incrementing its count or inserting in sorted order.
+///
+/// ## Params
+/// - [ms]: Current [DigestMultiset].
+/// - [d]: 32-byte [Digest] to insert.
+///
+/// ## Returns
+/// Updated [DigestMultiset].
+digest_multiset_insert(ms: DigestMultiset, d: Digest) -> DigestMultiset {
+  st = loop i {
+    initial out: [(Digest, int)] = [];
+    initial placed = false;
+    while i < ms.entries.len;
+    pair = ms.entries[i] else #outOfBounds -> (digest_zero(), 0);
+    (cur_d, cur_c) = pair;
+    if placed {
+      out' = out.push((cur_d, cur_c));
+    } else {
+      ord = digest_cmp(d, cur_d);
+      if ord == 0 {
+        out' = out.push((cur_d, cur_c + 1));
+        placed' = true;
+      } else if ord < 0 {
+        out' = out.push((d, 1)).push((cur_d, cur_c));
+        placed' = true;
+      } else {
+        out' = out.push((cur_d, cur_c));
+      };
+    };
+    {
+      .out = out;
+      .placed = placed;
+    }
+  };
+  DigestMultiset(entries: if st.placed then st.out else st.out.push((d, 1)))
+}
+
+/// Removes one copy of [d] from [ms], dropping the entry when its count reaches zero.
+///
+/// Mirrors `incremental_edits.rs::remove_unreached`.
+///
+/// ## Params
+/// - [ms]: Current [DigestMultiset].
+/// - [d]: 32-byte [Digest] to decrement/remove.
+///
+/// ## Returns
+/// Updated [DigestMultiset].
+digest_multiset_remove(ms: DigestMultiset, d: Digest) -> DigestMultiset {
+  out = loop i {
+    initial acc: [(Digest, int)] = [];
+    while i < ms.entries.len;
+    pair = ms.entries[i] else #outOfBounds -> (digest_zero(), 0);
+    (cur_d, cur_c) = pair;
+    if digest_eq(cur_d, d) {
+      if cur_c > 1 {
+        acc' = acc.push((cur_d, cur_c - 1));
+      };
+    } else {
+      acc' = acc.push((cur_d, cur_c));
+    };
+    acc
+  };
+  DigestMultiset(entries: out)
+}
+
+/// Expands [ms] into a flat sorted `[Digest]` array repeating each digest `count` times.
+///
+/// ## Params
+/// - [ms]: Canonical [DigestMultiset].
+///
+/// ## Returns
+/// Flat sorted `[Digest]` array.
+digest_multiset_to_flat(ms: DigestMultiset) -> [Digest] = loop i {
+  initial out: [Digest] = [];
+  while i < ms.entries.len;
+  pair = ms.entries[i] else #outOfBounds -> (digest_zero(), 0);
+  (d, c) = pair;
+  out' = loop j {
+    initial acc = out;
+    while j < c;
+    acc' = acc.push(d);
+    acc
+  };
+  out
+};
+
+/// Returns an empty [FuncDigestTrie].
+///
+/// ## Returns
+/// Empty [FuncDigestTrie].
+func_trie_empty() -> FuncDigestTrie = func_digest_trie_new();
+
+/// Replaces one occurrence of `(exported, old_d)` in [trie] with `(exported, new_d)` in $O(\log F)$.
+///
+/// Mirrors `FuncDigestTrie::update` using live `zir.hash.merkle`.
+///
+/// ## Params
+/// - [trie]: Current [FuncDigestTrie].
+/// - [exported]: Function export flag.
+/// - [old_d]: Previous function digest.
+/// - [new_d]: Replacement function digest.
+///
+/// ## Returns
+/// Updated canonical [FuncDigestTrie].
+func_trie_update(trie: FuncDigestTrie, exported: bool, old_d: Digest, new_d: Digest) -> FuncDigestTrie {
+  (t1, _) = func_digest_trie_remove(trie, exported, old_d);
+  func_digest_trie_insert(t1, exported, new_d)
+}
+
+/// Hashes an [EdgeFact] into [h], returning `#none` if `fact.alias` is `#region(_)`.
+///
+/// Mirrors `incremental_hash.rs::hash_edge_fact_no_region`.
+///
+/// ## Params
+/// - [h]: Active [Hasher].
+/// - [fact]: Edge fact record.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#some(Hasher)` or `#none` when a region-scoped alias forbids Tier-1 hashing.
+hash_edge_fact_no_region(h: Hasher, fact: EdgeFact, interner: StringInterner) -> #some(Hasher)
+  | #none = match fact.alias {
+  // Region-scoped aliases are excluded from Tier-1 hashing.
+  #region(_) -> #none,
+  // Every other alias class hashes normally without needing region depths.
+  _ -> {
+    no_depths: int ->? int = Map();
+    #some(hash_edge_fact(h, fact, interner, no_depths))
+  },
+};
+
+/// Hashes a Tier-1-eligible simple [ZirInjectivityCert] (identity or integer affine).
+///
+/// Mirrors `incremental_hash.rs::hash_simple_cert`.
+///
+/// ## Params
+/// - [h]: Active [Hasher].
+/// - [cert]: Attached injectivity certificate.
+///
+/// ## Returns
+/// `#some(Hasher)` for a leaf `#identity` or `#monotoneIntAffine` certificate, or `#none` for complex
+/// certificates requiring Tier 2/3.
+local hash_simple_cert(h: Hasher, cert: ZirInjectivityCert) -> #some(Hasher) | #none {
+  // Only leaf identity or integer affine certificates qualify; `#none` marks "not simple".
+  affine = if cert.sub_witnesses.len > 0 { #reject } else {
+    match cert.detail {
+      #identity -> #ident,
+      #monotoneIntAffine(slope, offset) -> #aff(slope, offset),
+      _ -> #reject,
+    }
+  };
+  if affine is #reject { #none } else {
+    h1 = h.write_tag(1).write_u32(cert.catalog_version);
+    h2 = h1.write_tag(zir_catalog_entry_number(cert.entry)).write_tag(invertibility_tag(cert.invertibility));
+    h3 = h2.write_bool(cert.requires_collision_atom).write_digest(cert.digest);
+    h4 = match affine {
+      #aff(slope, offset) -> hash_int(hash_int(h3.write_tag(6), slope), offset),
+      _ -> h3.write_tag(1),
+    };
+    #some(h4.write_u64(0))
+  }
+}
+
+/// Hashes one [LineageTransform] into [h] with the tag layout of `incremental_hash.rs::hash_simple_remap`.
+///
+/// ## Params
+/// - [h]: Active [Hasher].
+/// - [lt]: Lineage transform stored on the remap.
+///
+/// ## Returns
+/// Updated [Hasher].
+local hash_lineage(h: Hasher, lt: LineageTransform) -> Hasher = match lt {
+  #root -> h.write_tag(0),
+  #preserve -> h.write_tag(1),
+  #widen -> h.write_tag(2),
+  #repack(perm) -> {
+    // `write_variant(3, write_slice(perm, write_u32))`: each element is closed by an end marker.
+    body = loop i {
+      initial cur = hasher_begin_slice(hasher_begin_variant(h, 3), perm.len);
+      while i < perm.len;
+      axis = perm[i] else #outOfBounds -> 0;
+      cur' = hasher_write_end(cur.write_u32(axis));
+      cur
+    };
+    hasher_write_end(body)
+  },
+  #truncate(kept) -> hasher_write_end(hasher_begin_variant(h, 4).write_u32(kept)),
+  #genStep -> h.write_tag(5),
+};
+
+/// Hashes Tier-1-eligible [NodeRemapInfo] metadata into [h].
+///
+/// Mirrors `incremental_hash.rs::hash_simple_remap`.
+///
+/// ## Params
+/// - [h]: Active [Hasher].
+/// - [info]: Node remap metadata.
+///
+/// ## Returns
+/// `#some(Hasher)` or `#none` when the certificate is not Tier-1-simple.
+hash_simple_remap(h: Hasher, info: NodeRemapInfo) -> #some(Hasher) | #none {
+  h0 = h.write_tag(tag_node_remap());
+  h1 = match info.op {
+    #reindex(rm) -> {
+      hm = match rm.move_kind {
+        #repack -> h0.write_tag(0).write_tag(0),
+        #widen -> h0.write_tag(0).write_tag(1),
+        #truncate(red) -> h0.write_tag(0).write_tag(2).write_bool(red),
+      };
+      hm.write_bool(rm.has_val_fn)
+    },
+    #group -> h0.write_tag(1),
+    #discard(td) -> h0.write_tag(2).write_bool(td),
+    #inverse -> h0.write_tag(3),
+    #image -> h0.write_tag(4),
+    #classes(mode) -> {
+      mt = match mode { #pairSeq -> 0, #pairSet -> 1, #linkMap -> 2, #adjMap -> 3 };
+      h0.write_tag(5).write_tag(mt)
+    },
+  };
+  // Encode the stored lineage transform, as `hash_simple_remap` does.
+  h2 = hash_lineage(h1, info.lineage);
+  pol_tag = if info.empty_level_policy is #dropExplicit then 1 else 0;
+  h3 = h2.write_tag(pol_tag).write_bool(remap_may_collide(info));
+  match info.cert { #none -> #some(h3.write_tag(0)), #some(cert) -> hash_simple_cert(h3, cert) }
+}

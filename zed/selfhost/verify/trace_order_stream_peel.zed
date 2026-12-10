@@ -1,0 +1,365 @@
+//! Top-down $O((D + 1)(V + E))$ Tarjan SCC cycle-progress peeler ($\Delta(C) > 0$) for
+//! `verify.trace_order_stream`.
+//!
+//! Mirrors: crates/zed-verify/src/trace_order_stream_peel.rs
+
+import ds.id.{fill_ints, set_int};
+
+import verify.termination.{OptIntVal};
+
+import verify.trace_order_error.{ToStreamCycleErr, TraceCheckRes};
+
+import zir.arr.{get_int};
+
+import zir.stream_ir.{StreamStage, StreamStageKind, stage_inputs};
+
+/// Forward CSR graph of a stream plan (`src -> dst` edges).
+///
+/// ## Fields
+/// - [offsets]: length `n + 1` row pointer array.
+/// - [edges]: flat destination stage indices.
+local struct ForwardCsr { offsets: [int], edges: [int] }
+
+/// Explicit iterative Tarjan DFS call frame `(node, next_edge_idx)`.
+local struct TarjanFrame { node: int, edge_idx: int }
+
+/// Reusable epoch-stamped Tarjan SCC state across scope peeling levels.
+local struct PeelTarjan {
+  plan_index: int,
+  epoch: int,
+  member_ep: [int],
+  visit_ep: [int],
+  disc: [int],
+  low: [int],
+  on_stack: [int],
+  stack: [int],
+  frames: [TarjanFrame],
+}
+
+/// Output of popping one SCC or running one DFS pass.
+local struct PeelStepOut { state: PeelTarjan, next_disc: int, worklist: [[int]], err: TraceCheckRes }
+
+/// Returns the positive delay/feedback step of [kind] when it advances wave time.
+///
+/// Mirrors `crates/zed-verify/src/trace_order_stream.rs::stage_positive_delay`.
+///
+/// ## Params
+/// - [kind]: stream stage operator kind.
+///
+/// ## Returns
+/// [OptIntVal] with `has: true` and `val >= 1` for `Delay` or `NestedFixFeedback`.
+stage_positive_delay(kind: StreamStageKind) -> OptIntVal = match kind {
+  #delay(_, depth) -> if depth >= 1 then OptIntVal(has: true, val: depth) else OptIntVal(has: false, val: 0),
+  #nestedFixFeedback(_, inc) -> if inc >= 1 then OptIntVal(has: true, val: inc) else OptIntVal(
+    has: false,
+    val: 0,
+  ),
+  _ -> OptIntVal(has: false, val: 0),
+};
+
+/// Default dummy [StreamStage] for unreachable `#outOfBounds` array defaults.
+local dummy_stage() -> StreamStage = StreamStage(
+  id: 0,
+  region_id: 0,
+  scope: 0,
+  order: #lex,
+  effect: #pure,
+  kind: #source(0, false),
+);
+
+/// Returns `true` iff incoming edges into [dst] survive peeling at depth [min_depth].
+local edge_survives(dst: StreamStage, min_depth: int) -> bool = !(stage_positive_delay(dst.kind).has
+  && dst.scope <= min_depth);
+
+/// Increments the out-degree entry for [src] when `src >= 0`.
+local bump_deg(d: [int], src: int) -> [int] = if src >= 0 { set_int(d, src, get_int(d, src, 0) + 1) } else {
+  d
+};
+
+/// Builds the forward CSR adjacency representation (`input -> stage`) of [stages].
+local build_forward_csr(stages: [StreamStage]) -> ForwardCsr {
+  n = stages.len;
+  def_s = dummy_stage();
+  deg = loop i {
+    initial .d = fill_ints(n, 0);
+    while i < n;
+    st = stages[i] else #outOfBounds -> def_s;
+    (in0, in1) = stage_inputs(st.kind);
+    d' = bump_deg(bump_deg(d, in0), in1);
+  }.d;
+  offsets = loop i {
+    initial .off: [int] = [0];
+    while i < n;
+    prev = get_int(off, i, 0);
+    off' = off.push(prev + get_int(deg, i, 0));
+  }.off;
+  total = get_int(offsets, n, 0);
+  filled = loop dst {
+    initial .edges = fill_ints(total, 0);
+    initial .cursor = offsets.slice(0, n);
+    while dst < n;
+    st = stages[dst] else #outOfBounds -> def_s;
+    (in0, in1) = stage_inputs(st.kind);
+    e1 = if in0 >= 0 { set_int(edges, get_int(cursor, in0, 0), dst) } else { edges };
+    c1 = if in0 >= 0 { set_int(cursor, in0, get_int(cursor, in0, 0) + 1) } else { cursor };
+    edges' = if in1 >= 0 { set_int(e1, get_int(c1, in1, 0), dst) } else { e1 };
+    cursor' = if in1 >= 0 { set_int(c1, in1, get_int(c1, in1, 0) + 1) } else { c1 };
+  };
+  ForwardCsr(offsets:, edges: filled.edges)
+}
+
+/// Pushes node [u] onto the Tarjan stack and DFS frame stack.
+local tarjan_push(st: PeelTarjan, u: int, first_edge: int, next_disc: int) -> PeelTarjan {
+  ep = st.epoch;
+  st with {
+    visit_ep = set_int(st.visit_ep, u, ep),
+    disc = set_int(st.disc, u, next_disc),
+    low = set_int(st.low, u, next_disc),
+    on_stack = set_int(st.on_stack, u, ep),
+    stack = st.stack.push(u),
+    frames = st.frames.push(TarjanFrame(node: u, edge_idx: first_edge)),
+  }
+}
+
+/// Pops one SCC rooted at [root], rejecting zero-delay cycles at [min_depth] or enqueueing deeper SCCs.
+local tarjan_pop_scc(
+  st: PeelTarjan,
+  stages: [StreamStage],
+  csr: ForwardCsr,
+  root: int,
+  min_depth: int,
+  next_disc: int,
+  worklist: [[int]],
+) -> PeelStepOut {
+  popped = loop {
+    initial .stk = st.stack;
+    initial .os = st.on_stack;
+    initial .scc: [int] = [];
+    initial done = false;
+    while !done && stk.len > 0;
+    top = stk.len - 1;
+    w = get_int(stk, top, 0);
+    stk' = stk.slice(0, top);
+    os' = set_int(os, w, 0);
+    scc' = scc.push(w);
+    if w == root {
+      done' = true;
+    };
+  };
+  st2 = st with { on_stack = popped.os, stack = popped.stk };
+  def_s = dummy_stage();
+  r_stage = stages[root] else #outOfBounds -> def_s;
+  self_loop = popped.scc.len == 1
+    && edge_survives(r_stage, min_depth)
+    && loop ei {
+      initial .hit = false;
+      initial cur = get_int(csr.offsets, root, 0);
+      while cur < get_int(csr.offsets, root + 1, 0) && !hit;
+      if get_int(csr.edges, cur, -1) == root {
+        hit' = true;
+      };
+      cur' = cur + 1;
+      _ = ei;
+    }.hit;
+  if popped.scc.len >= 2 || self_loop {
+    best = loop i {
+      initial .min_d = 65535;
+      initial .offender = r_stage.id;
+      while i < popped.scc.len;
+      u = get_int(popped.scc, i, 0);
+      us = stages[u] else #outOfBounds -> def_s;
+      if us.scope < min_d {
+        min_d' = us.scope;
+        offender' = us.id;
+      };
+    };
+    if best.min_d == min_depth {
+      PeelStepOut(
+        state: st2,
+        next_disc:,
+        worklist:,
+        err: #err(
+          #toZeroDelayStreamCycle(ToStreamCycleErr(plan_index: st2.plan_index, stage: best.offender)),
+        ),
+      )
+    } else { PeelStepOut(state: st2, next_disc:, worklist: worklist.push(popped.scc), err: #ok) }
+  } else { PeelStepOut(state: st2, next_disc:, worklist:, err: #ok) }
+}
+
+/// Processes one outgoing CSR edge `(u, ei)` during iterative Tarjan DFS.
+local tarjan_advance_edge(
+  st: PeelTarjan,
+  stages: [StreamStage],
+  csr: ForwardCsr,
+  u: int,
+  ei: int,
+  rest_frames: [TarjanFrame],
+  min_depth: int,
+  nd: int,
+  wl: [[int]],
+) -> PeelStepOut {
+  def_s = dummy_stage();
+  st_next = st with { frames = rest_frames.push(TarjanFrame(node: u, edge_idx: ei + 1)) };
+  v = get_int(csr.edges, ei, 0);
+  vs = stages[v] else #outOfBounds -> def_s;
+  if get_int(st_next.member_ep, v, 0) != st_next.epoch || !edge_survives(vs, min_depth) {
+    PeelStepOut(state: st_next, next_disc: nd, worklist: wl, err: #ok)
+  } else if get_int(st_next.visit_ep, v, 0) != st_next.epoch {
+    st_pushed = tarjan_push(st_next, v, get_int(csr.offsets, v, 0), nd);
+    PeelStepOut(state: st_pushed, next_disc: nd + 1, worklist: wl, err: #ok)
+  } else if get_int(st_next.on_stack, v, 0) == st_next.epoch {
+    lu = get_int(st_next.low, u, 0);
+    dv = get_int(st_next.disc, v, 0);
+    new_low = if dv < lu then set_int(st_next.low, u, dv) else st_next.low;
+    PeelStepOut(state: st_next with { low = new_low }, next_disc: nd, worklist: wl, err: #ok)
+  } else { PeelStepOut(state: st_next, next_disc: nd, worklist: wl, err: #ok) }
+}
+
+/// Completes vertex [u] after all its outgoing CSR edges have been scanned.
+local tarjan_finish_vertex(
+  st: PeelTarjan,
+  stages: [StreamStage],
+  csr: ForwardCsr,
+  u: int,
+  rest_frames: [TarjanFrame],
+  min_depth: int,
+  nd: int,
+  wl: [[int]],
+) -> PeelStepOut {
+  def_f = TarjanFrame(node: 0, edge_idx: 0);
+  low2 = if rest_frames.len > 0 {
+    p = (rest_frames[rest_frames.len - 1] else #outOfBounds -> def_f).node;
+    lp = get_int(st.low, p, 0);
+    lu = get_int(st.low, u, 0);
+    if lu < lp then set_int(st.low, p, lu) else st.low
+  } else { st.low };
+  st_done = st with { low = low2, frames = rest_frames };
+  if get_int(st_done.low, u, 0) == get_int(st_done.disc, u, 0) {
+    tarjan_pop_scc(st_done, stages, csr, u, min_depth, nd, wl)
+  } else { PeelStepOut(state: st_done, next_disc: nd, worklist: wl, err: #ok) }
+}
+
+/// Runs iterative Tarjan DFS from [start] at scope level [min_depth].
+local tarjan_dfs(
+  st0: PeelTarjan,
+  stages: [StreamStage],
+  csr: ForwardCsr,
+  start: int,
+  min_depth: int,
+  next_disc0: int,
+  wl0: [[int]],
+) -> PeelStepOut {
+  cleared = st0 with { stack = [], frames = [] };
+  init_st = tarjan_push(cleared, start, get_int(csr.offsets, start, 0), next_disc0);
+  def_f = TarjanFrame(node: 0, edge_idx: 0);
+  res = loop {
+    initial .st = init_st;
+    initial .nd = next_disc0 + 1;
+    initial .wl = wl0;
+    initial .err: TraceCheckRes = #ok;
+    while st.frames.len > 0 && match err { #ok -> true, _ -> false };
+    top = st.frames.len - 1;
+    fr = st.frames[top] else #outOfBounds -> def_f;
+    rest_frames = st.frames.slice(0, top);
+    u = fr.node;
+    ei = fr.edge_idx;
+    step = if ei < get_int(csr.offsets, u + 1, 0) {
+      tarjan_advance_edge(st, stages, csr, u, ei, rest_frames, min_depth, nd, wl)
+    } else { tarjan_finish_vertex(st, stages, csr, u, rest_frames, min_depth, nd, wl) };
+    st' = step.state;
+    nd' = step.next_disc;
+    wl' = step.worklist;
+    err' = step.err;
+  };
+  PeelStepOut(state: res.st, next_disc: res.nd, worklist: res.wl, err: res.err)
+}
+
+/// Peels one scope-depth subgraph [nodes] at minimum depth [min_depth].
+local peel_scope_level(
+  st0: PeelTarjan,
+  stages: [StreamStage],
+  csr: ForwardCsr,
+  nodes: [int],
+  min_depth: int,
+  wl0: [[int]],
+) -> PeelStepOut {
+  ep = st0.epoch + 1;
+  mep = loop i {
+    initial .m = st0.member_ep;
+    while i < nodes.len;
+    m' = set_int(m, get_int(nodes, i, 0), ep);
+  }.m;
+  st1 = st0 with { epoch = ep, member_ep = mep };
+  res = loop i {
+    initial .st = st1;
+    initial .nd = 1;
+    initial .wl = wl0;
+    initial .err: TraceCheckRes = #ok;
+    while i < nodes.len && match err { #ok -> true, _ -> false };
+    start = get_int(nodes, i, 0);
+    if get_int(st.visit_ep, start, 0) != ep {
+      step = tarjan_dfs(st, stages, csr, start, min_depth, nd, wl);
+      st' = step.state;
+      nd' = step.next_disc;
+      wl' = step.worklist;
+      err' = step.err;
+    };
+  };
+  PeelStepOut(state: res.st, next_disc: res.nd, worklist: res.wl, err: res.err)
+}
+
+/// Checks that every directed cycle in [stages] has strictly positive net progress ($\Delta(C) > 0$) at its
+/// outermost scope depth $m(C)$.
+///
+/// Mirrors `crates/zed-verify/src/trace_order_stream_peel.rs::check_stream_cycles_delta_positive`.
+///
+/// ## Params
+/// - [plan_index]: stream plan index for diagnostics.
+/// - [stages]: dense stream stage array.
+///
+/// ## Returns
+/// `#ok` or `#err(#toZeroDelayStreamCycle(...))`.
+check_stream_cycles_delta_positive(plan_index: int, stages: [StreamStage]) -> TraceCheckRes {
+  n = stages.len;
+  csr = build_forward_csr(stages);
+  init_st = PeelTarjan(
+    plan_index:,
+    epoch: 0,
+    member_ep: fill_ints(n, 0),
+    visit_ep: fill_ints(n, 0),
+    disc: fill_ints(n, 0),
+    low: fill_ints(n, 0),
+    on_stack: fill_ints(n, 0),
+    stack: [],
+    frames: [],
+  );
+  all_nodes = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i);
+  }.out;
+  def_s = dummy_stage();
+  empty_ns: [int] = [];
+  loop {
+    initial .st = init_st;
+    initial .wl: [[int]] = [all_nodes];
+    initial .err: TraceCheckRes = #ok;
+    while wl.len > 0 && match err { #ok -> true, _ -> false };
+    top = wl.len - 1;
+    nodes: [int] = wl[top] else #outOfBounds -> empty_ns;
+    rest = wl.slice(0, top);
+    min_d = loop i {
+      initial .md = 65535;
+      while i < nodes.len;
+      u = get_int(nodes, i, 0);
+      d = (stages[u] else #outOfBounds -> def_s).scope;
+      if d < md {
+        md' = d;
+      };
+    }.md;
+    step = peel_scope_level(st, stages, csr, nodes, min_d, rest);
+    st' = step.state;
+    wl' = step.worklist;
+    err' = step.err;
+  }.err
+}

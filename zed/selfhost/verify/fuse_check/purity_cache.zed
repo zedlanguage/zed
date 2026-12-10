@@ -1,0 +1,319 @@
+//! Bottom-up `O(V + E)` memoized region purity and fuse-safety cache.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/purity_cache.rs 1-to-1, computing iterative postorder region
+//! traversal and three `O(1)` lookup tables: `region_pure_total`, `region_cannot_fail`, and
+//! `region_plain_fuse_safe`.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import verify.fuse_check.guards_base.{lambda_body_of_core, static_failure_atom_core};
+
+import verify.fuse_check.guards_type.{type_admits_atom};
+
+import verify.fuse_check.index_base.{VerifyIndexCore, collect_child_regions, gamma_brs, node_ins, node_outs};
+
+import verify.fuse_check.purity_prim.{all_regions_true, node_pure_total_with_tables, outer_lambda_bodies};
+
+import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+/// Precomputed `O(1)`-query region purity and plain fuse-safety tables.
+///
+/// Mirrors `zed_verify::fuse_check::purity_cache::VerifyPurityCache`.
+///
+/// ## Fields
+/// - [region_pure_total]: `true` iff every node in region `rid` is pure and total.
+/// - [region_cannot_fail]: `true` iff `region_pure_total[rid]` and no exit yields an atom.
+/// - [region_plain_fuse_safe]: `true` iff region `rid` is fuse-safe with no special whitelist.
+struct VerifyPurityCache {
+  region_pure_total: [bool],
+  region_cannot_fail: [bool],
+  region_plain_fuse_safe: [bool],
+}
+
+/// Constructs an empty [VerifyPurityCache] with zero entries.
+///
+/// ## Returns
+/// Empty [VerifyPurityCache].
+verify_purity_cache_empty() -> VerifyPurityCache = VerifyPurityCache(
+  region_pure_total: [],
+  region_cannot_fail: [],
+  region_plain_fuse_safe: [],
+);
+
+/// Stack frame for iterative postorder DFS over module regions.
+///
+/// ## Fields
+/// - [rid]: Target `RegionId`.
+/// - [expanded]: `false` on first push, `true` when children have been pushed.
+struct PostFrame { rid: int, expanded: bool }
+
+/// State pair threaded across iterative postorder DFS components.
+///
+/// ## Fields
+/// - [state]: Visitation marks (`0` unvisited, `1` active, `2` finished).
+/// - [post]: Accumulated postorder `RegionId` list.
+struct PostState { state: [int], post: [int] }
+
+/// Pass-1 purity table pair produced in bottom-up postorder.
+///
+/// ## Fields
+/// - [r_pure]: Per-region `region_pure_total` table.
+/// - [r_no_fail]: Per-region `region_cannot_fail` table.
+struct PurityPass1 { r_pure: [bool], r_no_fail: [bool] }
+
+/// Pushes unvisited region IDs from [rids] onto [stack] (`state[r] == 0`).
+///
+/// ## Params
+/// - [rids]: Candidate child or outer-lambda `RegionId`s.
+/// - [state]: DFS visitation marks.
+/// - [stack]: Iterative DFS stack.
+///
+/// ## Returns
+/// Updated DFS stack.
+local push_unvisited_regions(rids: [int], state: [int], stack: [PostFrame]) -> [PostFrame] = loop i {
+  initial st = stack;
+  while i < rids.len;
+  r = get_int(rids, i, -1);
+  if r >= 0 && r < state.len && get_int(state, r, 2) == 0 {
+    st' = st.push(PostFrame(rid: r, expanded: false));
+  };
+  st
+};
+
+/// Runs one iterative DFS component starting from unvisited [root] region.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [core]: Structural [VerifyIndexCore].
+/// - [root]: Unvisited root `RegionId`.
+/// - [init_st]: Current [PostState].
+///
+/// ## Returns
+/// Updated [PostState] with [root]'s reachable subgraph appended in postorder.
+local dfs_postorder_component(
+  m: ZirModule,
+  core: VerifyIndexCore,
+  root: int,
+  init_st: PostState,
+) -> PostState = loop {
+  initial st = init_st.state;
+  initial po = init_st.post;
+  initial stack: [PostFrame] = [PostFrame(rid: root, expanded: false)];
+  while stack.len > 0;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, frame) -> {
+      rid = frame.rid;
+      mark = get_int(st, rid, 2);
+      if frame.expanded {
+        stack' = rest;
+        if mark == 1 {
+          st' = set_int(st, rid, 2);
+          po' = po.push(rid);
+        };
+      } else if mark != 0 {
+        stack' = rest;
+      } else {
+        // Mark active, re-push expanded sentinel, then push direct & lambda children.
+        st1 = set_int(st, rid, 1);
+        st' = st1;
+        reg = m.regions[rid] else #outOfBounds -> region_empty();
+        stack' = loop ni {
+          initial cur = rest.push(PostFrame(rid:, expanded: true));
+          while ni < reg.nodes.len;
+          nid = get_int(reg.nodes, ni, -1);
+          cur1 = push_unvisited_regions(collect_child_regions(m, nid), st1, cur);
+          cur' = push_unvisited_regions(outer_lambda_bodies(m, core, nid), st1, cur1);
+          cur
+        };
+      };
+    },
+  };
+  PostState(state: st, post: po)
+};
+
+/// Computes iterative postorder over all regions (including outer-lambda dependencies).
+///
+/// Mirrors `compute_postorder` in `purity_cache.rs` strictly in `O(V + E)` time.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [core]: Structural [VerifyIndexCore].
+///
+/// ## Returns
+/// Postorder `RegionId` array (children and referenced lambdas before parents).
+local compute_postorder(m: ZirModule, core: VerifyIndexCore) -> [int] {
+  r_len = m.regions.len;
+  res = loop root {
+    initial ps = PostState(state: fill_ints(r_len, 0), post: []);
+    while root < r_len;
+    if get_int(ps.state, root, 2) == 0 {
+      ps' = dfs_postorder_component(m, core, root, ps);
+    };
+    ps
+  };
+  res.post
+}
+
+/// Returns `true` iff every value in [vals] has a non-atom-admitting edge fact and no static atom.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [core]: Structural [VerifyIndexCore].
+/// - [vals]: Candidate `ValueId` list.
+///
+/// ## Returns
+/// `true` iff all values are statically failure-atom-free.
+local values_non_atom(m: ZirModule, core: VerifyIndexCore, vals: [int]) -> bool = loop i {
+  initial ok = true;
+  while i < vals.len && ok;
+  v = get_int(vals, i, -1);
+  if v < 0 || v >= m.edge_facts.len {
+    ok' = false;
+  } else {
+    ef = m.edge_facts[v] else #outOfBounds -> edge_fact_unknown();
+    if !(static_failure_atom_core(m, core, v) is #none) || type_admits_atom(ef.ty) {
+      ok' = false;
+    };
+  };
+  ok
+};
+
+/// Checks whether node [nid] is plain fuse-safe (no whitelisted special nodes or atoms).
+///
+/// Mirrors `node_plain_fuse_safe` in `purity_cache.rs`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [core]: Structural [VerifyIndexCore].
+/// - [nid]: Target `NodeId`.
+/// - [region_pure]: Memoized `region_pure_total` table.
+/// - [region_no_fail]: Memoized `region_cannot_fail` table.
+/// - [func_no_fail]: Precomputed `func_pure_total` table.
+/// - [plain_safe]: Memoized `region_plain_fuse_safe` table.
+///
+/// ## Returns
+/// `true` iff node [nid] is safe inside a plain fused loop body.
+local node_plain_fuse_safe(
+  m: ZirModule,
+  core: VerifyIndexCore,
+  nid: int,
+  region_pure: [bool],
+  region_no_fail: [bool],
+  func_no_fail: [bool],
+  plain_safe: [bool],
+) -> bool = if nid < 0 || nid >= m.nodes.len || !values_non_atom(m, core, node_outs(m, nid)) { false } else {
+  nd = m.nodes[nid] else #outOfBounds -> node_empty();
+  match nd.kind {
+    #returnNode -> true,
+    #constVal(_) -> true,
+    #loadParam(_) -> true,
+    #lambda(body, _, _) -> get_bool(plain_safe, body, false),
+    #gamma(brs) -> all_regions_true(gamma_brs(m, brs), plain_safe),
+    #parBool(_, _, brs) -> all_regions_true(gamma_brs(m, brs), plain_safe),
+    #parFork(_, _, _, brs) -> all_regions_true(gamma_brs(m, brs), plain_safe),
+    #dagSchedule(_, chunks, _) -> all_regions_true(gamma_brs(m, chunks), plain_safe),
+    #apply(tgt) -> match tgt {
+      #direct(fid) -> get_bool(func_no_fail, fid, false),
+      #indirect -> {
+        ins = node_ins(m, nid);
+        if ins.len == 0 { false } else {
+          match lambda_body_of_core(m, core, get_int(ins, 0, -1)) {
+            #some(b) -> get_bool(region_no_fail, b, false),
+            #none -> false,
+          }
+        }
+      },
+    },
+    #prim(_) -> node_pure_total_with_tables(m, core, nid, region_pure, region_no_fail),
+    _ -> false,
+  }
+};
+
+/// Computes Pass-1 `region_pure_total` and `region_cannot_fail` tables in postorder.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [core]: Structural [VerifyIndexCore].
+/// - [post]: Bottom-up postorder `RegionId` list.
+///
+/// ## Returns
+/// Populated [PurityPass1].
+local compute_purity_pass1(m: ZirModule, core: VerifyIndexCore, post: [int]) -> PurityPass1 = loop i {
+  initial r_pure = fill_bools(m.regions.len, false);
+  initial r_no_fail = fill_bools(m.regions.len, false);
+  while i < post.len;
+  rid = get_int(post, i, -1);
+  if rid >= 0 && rid < m.regions.len {
+    reg = m.regions[rid] else #outOfBounds -> region_empty();
+    pure = loop ni {
+      initial ok = true;
+      while ni < reg.nodes.len && ok;
+      nid = get_int(reg.nodes, ni, -1);
+      if !node_pure_total_with_tables(m, core, nid, r_pure, r_no_fail) {
+        ok' = false;
+      };
+      ok
+    };
+    no_fail = pure && values_non_atom(m, core, reg.results);
+    r_pure' = set_bool(r_pure, rid, pure);
+    r_no_fail' = set_bool(r_no_fail, rid, no_fail);
+  };
+  PurityPass1(r_pure:, r_no_fail:)
+};
+
+/// Computes bottom-up purity and plain fuse-safety tables for [m] in `O(V + E)` time.
+///
+/// Mirrors `VerifyPurityCache::build` in `purity_cache.rs`.
+///
+/// ## Params
+/// - [m]: Validated [ZirModule].
+/// - [core]: Precomputed [VerifyIndexCore].
+///
+/// ## Returns
+/// Populated [VerifyPurityCache].
+verify_purity_cache_build(m: ZirModule, core: VerifyIndexCore) -> VerifyPurityCache {
+  post = compute_postorder(m, core);
+  pass1 = compute_purity_pass1(m, core, post);
+  // Summarize per-function totality directly from each function body's `region_cannot_fail`.
+  func_pure = loop fid {
+    initial fp = fill_bools(m.funcs.len, false);
+    while fid < m.funcs.len;
+    fn_def = m.funcs[fid] else #outOfBounds -> func_def_empty();
+    fp' = set_bool(fp, fid, get_bool(pass1.r_no_fail, fn_def.body, false));
+    fp
+  };
+  // Compute `region_plain_fuse_safe` bottom-up in postorder.
+  plain_safe = loop i {
+    initial ps = fill_bools(m.regions.len, false);
+    while i < post.len;
+    rid = get_int(post, i, -1);
+    if rid >= 0 && rid < m.regions.len {
+      reg = m.regions[rid] else #outOfBounds -> region_empty();
+      safe = loop ni {
+        initial ok = true;
+        while ni < reg.nodes.len && ok;
+        nid = get_int(reg.nodes, ni, -1);
+        if !node_plain_fuse_safe(m, core, nid, pass1.r_pure, pass1.r_no_fail, func_pure, ps) {
+          ok' = false;
+        };
+        ok
+      };
+      ps' = set_bool(ps, rid, safe);
+    };
+    ps
+  };
+  VerifyPurityCache(
+    region_pure_total: pass1.r_pure,
+    region_cannot_fail: pass1.r_no_fail,
+    region_plain_fuse_safe: plain_safe,
+  )
+}

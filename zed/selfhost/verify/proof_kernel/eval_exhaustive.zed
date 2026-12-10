@@ -1,0 +1,396 @@
+//! Finite-domain Cartesian exhaustive verification for `#eval`.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/eval.rs (`eval_exhaustive`), enforcing binder uniqueness,
+//! point ceilings, active-hypothesis domain justification, free-variable completeness, and exact
+//! counterexample reporting.
+
+import verify.proof_kernel.context.{max_eval_points};
+
+import verify.proof_kernel.error.{EvalTooLargeErr, ProofError};
+
+import verify.proof_kernel.eval.{eval_expr};
+
+import verify.proof_kernel.expr.{ProofExpr, ProofVal, expr_bool, expr_var};
+
+import verify.proof_kernel.hash.{collect_free_vars};
+
+import verify.proof_kernel.linear_bind.{
+  hyps_justify_finite_vals,
+  hyps_justify_int_range,
+  val_set_empty,
+  val_set_insert,
+};
+
+import verify.proof_kernel.term.{EvalBinding, SymValBind};
+
+import intern.interner.{SymId};
+
+import ds.id.{fill_ints, set_int};
+
+import num.int.{I64_MAX};
+
+import num.int.convert.{U64_MAX};
+
+import zir.arr.{get_int};
+
+/// Materialized domain values associated with one enumerated variable.
+///
+/// ## Fields
+/// - [var]: Enumerated variable symbol.
+/// - [vals]: Non-empty concrete value list.
+struct DomainVals { var: SymId, vals: [ProofVal] }
+
+/// Result returned when advancing mixed-radix indices across finite domains.
+///
+/// ## Fields
+/// - [has_next]: `true` when another Cartesian point exists.
+/// - [indices]: Updated per-slot indices.
+struct RadixStep { has_next: bool, indices: [int] }
+
+/// Empty sentinel [DomainVals] used as unreachable `#outOfBounds` fallback.
+///
+/// ## Returns
+/// Typed empty [DomainVals].
+local empty_domain_vals() -> DomainVals {
+  empty: [ProofVal] = [];
+  DomainVals(var: SymId(raw: 0), vals: empty)
+}
+
+/// Materializes one [EvalBinding] into its concrete value list, enforcing [limit].
+///
+/// Mirrors `proof_kernel::eval::materialize_domain` including `i64::MAX` / `u64::MAX` overflow saturation on
+/// huge integer ranges.
+///
+/// ## Params
+/// - [binding]: Variable and finite domain specification.
+/// - [limit]: Clamped maximum evaluation point ceiling.
+///
+/// ## Returns
+/// `#ok([ProofVal])` or `#err(ProofError)`.
+local materialize_domain(binding: EvalBinding, limit: int) -> #ok([ProofVal])
+  | #err(ProofError) = match binding.domain {
+  #bool -> #ok([#bool(false), #bool(true)]),
+  #intRange(lo, hi) -> if lo > hi { #err(#emptyEvalDomain(binding.var)) } else {
+    span = hi - lo + 1;
+    if span > I64_MAX { #err(#evalDomainTooLarge(EvalTooLargeErr(points: U64_MAX, limit:))) } else if span
+      > limit { #err(#evalDomainTooLarge(EvalTooLargeErr(points: span, limit:))) } else {
+      out = loop i {
+        initial acc: [ProofVal] = [];
+        while i < span;
+        acc' = acc.push(#int(lo + i));
+        acc
+      };
+      #ok(out)
+    }
+  },
+  #finiteVals(vals) -> if vals.len == 0 { #err(#emptyEvalDomain(binding.var)) } else { #ok(vals) },
+};
+
+/// Verifies that [binding]'s finite domain is justified by active hypotheses [hyps].
+///
+/// Mirrors `proof_kernel::eval::ensure_domain_justified`: `#intRange` requires `lo <= var` and `var <= hi`,
+/// while `#bool` and `#finiteVals` require a membership disjunction.
+///
+/// ## Params
+/// - [binding]: Enumerated variable binding.
+/// - [values]: Materialized values for [binding].
+/// - [hyps]: Active scoped hypotheses.
+///
+/// ## Returns
+/// `#ok` when justified, or `#err(#unjustifiedEvalDomain(binding.var))`.
+local ensure_domain_justified(binding: EvalBinding, values: [ProofVal], hyps: [ProofExpr]) -> #ok
+  | #err(ProofError) {
+  target = expr_var(binding.var);
+  justified = match binding.domain {
+    #intRange(lo, hi) -> hyps_justify_int_range(hyps, target, lo, hi),
+    _ -> {
+      allowed = loop i {
+        initial s = val_set_empty();
+        while i < values.len;
+        v = values[i] else #outOfBounds -> #bool(false);
+        s' = val_set_insert(s, v);
+        s
+      };
+      hyps_justify_finite_vals(hyps, target, allowed)
+    },
+  };
+  if justified then #ok else #err(#unjustifiedEvalDomain(binding.var))
+}
+
+/// Verifies that every free variable of [goal] and [hyps] is bound in [bound].
+///
+/// Reports the smallest unbound `SymId.raw` deterministically matching `ensure_all_vars_bound`.
+///
+/// ## Params
+/// - [goal]: Target goal proposition.
+/// - [hyps]: Active scoped hypotheses.
+/// - [bound]: Set of variables covered by `domains` (`SymId.raw -> true`).
+///
+/// ## Returns
+/// `#ok` or `#err(#unboundEvalVar(var))`.
+local ensure_all_vars_bound(goal: ProofExpr, hyps: [ProofExpr], bound: Map(int, bool)) -> #ok
+  | #err(ProofError) {
+  needed0 = collect_free_vars(goal, Map());
+  needed = loop i {
+    initial acc = needed0;
+    while i < hyps.len;
+    h = hyps[i] else #outOfBounds -> expr_bool(false);
+    acc' = collect_free_vars(h, acc);
+    acc
+  };
+  ks = needed.keys;
+  min_missing = loop i {
+    initial best = -1;
+    while i < ks.len;
+    raw = ks[i] else #outOfBounds -> -1;
+    if raw >= 0 && !bound.contains(raw) {
+      if best < 0 || raw < best {
+        best' = raw;
+      };
+    };
+    best
+  };
+  if min_missing >= 0 then #err(#unboundEvalVar(SymId(raw: min_missing))) else #ok
+}
+
+/// Evaluates `hyps => goal` at a single Cartesian assignment point mirroring `check_point`.
+///
+/// Short-circuits to `#ok` as soon as any hypothesis evaluates to `false`.
+///
+/// ## Params
+/// - [domain_vals]: Materialized per-variable domains.
+/// - [indices]: Current mixed-radix index vector.
+/// - [env]: Concrete variable environment for this point.
+/// - [hyps]: Active scoped hypotheses.
+/// - [goal]: Target goal proposition.
+///
+/// ## Returns
+/// `#ok` or `#err(ProofError)` (`#evalCounterexample` or `#evalFailed`).
+local check_point(
+  domain_vals: [DomainVals],
+  indices: [int],
+  env: Map(int, ProofVal),
+  hyps: [ProofExpr],
+  goal: ProofExpr,
+) -> #ok | #err(ProofError) {
+  // Evaluate all hypotheses first; any `false` hypothesis vacuously discharges this point.
+  hyp_res = loop i {
+    initial active = true;
+    initial ok = true;
+    initial err: ProofError = #evalFailed("hypothesis did not evaluate to bool");
+    while i < hyps.len && active && ok;
+    h = hyps[i] else #outOfBounds -> expr_bool(false);
+    match eval_expr(h, env) {
+      #err(e) -> {
+        ok' = false;
+        err' = e;
+      },
+      #ok(v) -> match v {
+        #bool(b) -> if !b {
+          active' = false;
+        },
+        _ -> {
+          ok' = false;
+          err' = #evalFailed("hypothesis did not evaluate to bool");
+        },
+      },
+    };
+    {
+      .active = active;
+      .ok = ok;
+      .err = err;
+    }
+  };
+  if !hyp_res.ok { #err(hyp_res.err) } else if !hyp_res.active { #ok } else {
+    match eval_expr(goal, env) {
+      #err(e) -> #err(e),
+      #ok(v) -> match v {
+        #bool(b) -> if b { #ok } else {
+          bindings = loop slot {
+            initial out: [SymValBind] = [];
+            while slot < domain_vals.len;
+            dv = domain_vals[slot] else #outOfBounds -> empty_domain_vals();
+            idx = get_int(indices, slot, 0);
+            val = dv.vals[idx] else #outOfBounds -> #bool(false);
+            out' = out.push(SymValBind(var: dv.var, val:));
+            out
+          };
+          #err(#evalCounterexample(bindings))
+        },
+        _ -> #err(#evalFailed("goal did not evaluate to bool")),
+      },
+    }
+  }
+}
+
+/// Advances mixed-radix counter [indices] in place over [domain_vals].
+///
+/// ## Params
+/// - [indices]: Current index vector.
+/// - [domain_vals]: Domain cardinalities per slot.
+///
+/// ## Returns
+/// [RadixStep] indicating whether a next point exists and the updated indices.
+local advance_mixed_radix(indices: [int], domain_vals: [DomainVals]) -> RadixStep = loop {
+  initial slot = indices.len - 1;
+  initial cur = indices;
+  initial advanced = false;
+  while slot >= 0 && !advanced;
+  dv = domain_vals[slot] else #outOfBounds -> empty_domain_vals();
+  next_v = get_int(cur, slot, 0) + 1;
+  if next_v < dv.vals.len {
+    cur' = set_int(cur, slot, next_v);
+    advanced' = true;
+  } else {
+    cur' = set_int(cur, slot, 0);
+    slot' = slot - 1;
+  };
+  RadixStep(has_next: advanced, indices: cur)
+};
+
+/// Materializes and checks cardinality of all bindings in [domains].
+///
+/// ## Params
+/// - [domains]: Enumerated variable bindings.
+/// - [limit]: Clamped evaluation ceiling.
+///
+/// ## Returns
+/// `#ok(record)` with `domain_vals`, `seen_vars`, `total_points`, or `#err(ProofError)`.
+local collect_domains(domains: [EvalBinding], limit: int) -> #ok(
+  { domain_vals: [DomainVals], seen_vars: Map(int, bool), total_points: int },
+)
+  | #err(ProofError) {
+  res = loop i {
+    initial seen: Map(int, bool) = Map();
+    initial dvals: [DomainVals] = [];
+    initial total = 1;
+    initial ok = true;
+    initial err: ProofError = #evalFailed("domain check");
+    while i < domains.len && ok;
+    b = domains[i] else #outOfBounds -> EvalBinding(var: SymId(raw: 0), domain: #bool);
+    if seen.contains(b.var.raw) {
+      ok' = false;
+      err' = #duplicateBinder(b.var);
+    } else {
+      seen' = seen.set(b.var.raw, true);
+      match materialize_domain(b, limit) {
+        #err(e) -> {
+          ok' = false;
+          err' = e;
+        },
+        #ok(vs) -> {
+          prod = total * vs.len;
+          sat = if prod > U64_MAX then U64_MAX else prod;
+          total' = sat;
+          if sat > limit {
+            ok' = false;
+            err' = #evalDomainTooLarge(EvalTooLargeErr(points: sat, limit:));
+          } else {
+            dvals' = dvals.push(DomainVals(var: b.var, vals: vs));
+          };
+        },
+      };
+    };
+    {
+      .ok = ok;
+      .err = err;
+      .seen = seen;
+      .dvals = dvals;
+      .total = total;
+    }
+  };
+  if !res.ok { #err(res.err) } else if limit <= 0 {
+    #err(#evalDomainTooLarge(EvalTooLargeErr(points: res.total, limit:)))
+  } else {
+    #ok(
+      {
+        .domain_vals = res.dvals;
+        .seen_vars = res.seen;
+        .total_points = res.total;
+      },
+    )
+  }
+}
+
+/// Exhaustively verifies `hyps => goal` over the finite Cartesian product of [domains].
+///
+/// Mirrors `proof_kernel::eval::eval_exhaustive` identically across all error cases.
+///
+/// ## Params
+/// - [domains]: Variable domains to enumerate (empty for ground propositions).
+/// - [max_points]: Caller-supplied ceiling (clamped to `max_eval_points()`).
+/// - [hyps]: Active scoped hypotheses.
+/// - [goal]: Target goal proposition.
+///
+/// ## Returns
+/// `#ok` when every point satisfies `hyps => goal`, or `#err(ProofError)`.
+eval_exhaustive(domains: [EvalBinding], max_points: int, hyps: [ProofExpr], goal: ProofExpr) -> #ok
+  | #err(ProofError) {
+  limit = min(max(0, max_points), max_eval_points());
+  match collect_domains(domains, limit) {
+    #err(e) -> #err(e),
+    #ok(collected) -> {
+      // Verify every declared domain is justified by active hypotheses.
+      just = loop i {
+        initial ok = true;
+        initial err: ProofError = #evalFailed("unjustified");
+        while i < domains.len && ok;
+        b = domains[i] else #outOfBounds -> EvalBinding(var: SymId(raw: 0), domain: #bool);
+        dv = collected.domain_vals[i] else #outOfBounds -> empty_domain_vals();
+        chk = ensure_domain_justified(b, dv.vals, hyps);
+        if !(chk is #ok) {
+          match chk {
+            #err(e) -> {
+              ok' = false;
+              err' = e;
+            },
+          };
+        };
+        {
+          .ok = ok;
+          .err = err;
+        }
+      };
+      if !just.ok { #err(just.err) } else {
+        match ensure_all_vars_bound(goal, hyps, collected.seen_vars) {
+          #err(e) -> #err(e),
+          #ok -> {
+            // Enumerate the full mixed-radix Cartesian product (1 point when empty).
+            run = loop {
+              initial indices = fill_ints(collected.domain_vals.len, 0);
+              initial more = true;
+              initial ok = true;
+              initial err: ProofError = #evalFailed("eval loop");
+              while more && ok;
+              env = loop slot {
+                initial m: Map(int, ProofVal) = Map();
+                while slot < collected.domain_vals.len;
+                dv = collected.domain_vals[slot] else #outOfBounds -> empty_domain_vals();
+                idx = get_int(indices, slot, 0);
+                val = dv.vals[idx] else #outOfBounds -> #bool(false);
+                m' = m.set(dv.var.raw, val);
+                m
+              };
+              match check_point(collected.domain_vals, indices, env, hyps, goal) {
+                #err(e) -> {
+                  ok' = false;
+                  err' = e;
+                },
+                #ok -> {
+                  step = advance_mixed_radix(indices, collected.domain_vals);
+                  indices' = step.indices;
+                  more' = step.has_next;
+                },
+              };
+              {
+                .ok = ok;
+                .err = err;
+              }
+            };
+            if run.ok then #ok else #err(run.err)
+          },
+        }
+      }
+    },
+  }
+}

@@ -1,0 +1,151 @@
+//! Primitive ZIR value-model evaluator (`eval_prim_model`) for lazy affine expressions, constant division,
+//! and structural subterm extraction.
+//!
+//! Mirrors `crates/zed-verify/src/termination_zir_ineq.rs::eval_prim_model`.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_ineq.rs
+
+import zir.arr.{get_int};
+
+import verify.termination.{OptIntVal};
+
+import zir.ir_ops.{PrimOp};
+
+import verify.termination_zir_arith.{int_fits_i64};
+
+import verify.termination_zir_ineq.{
+  AffineArena,
+  DivParamInfo,
+  OptValModel,
+  ValModel,
+  ValModelEntry,
+  affine_arena_materialize,
+  affine_arena_push_add,
+  affine_arena_push_param,
+  affine_arena_push_sub,
+  val_models_get,
+};
+
+/// Result of [eval_prim_model]: updated arena plus optional [ValModel].
+///
+/// ## Fields
+/// - [arena]: updated [AffineArena].
+/// - [model]: optional derived [ValModel].
+struct EvalPrimModelRes { arena: AffineArena, model: OptValModel }
+
+/// Result of converting a [ValModel] to an [AffineArena] expression id.
+///
+/// ## Fields
+/// - [arena]: updated arena.
+/// - [id]: optional expression id.
+local struct AsExprIdRes { arena: AffineArena, id: OptIntVal }
+
+/// Resolves [model] into an expression node id inside [arena], pushing `#aeParam` if needed.
+///
+/// ## Params
+/// - [arena]: affine arena.
+/// - [model]: value model.
+///
+/// ## Returns
+/// Updated arena and optional node id.
+local arena_as_expr_id(arena: AffineArena, model: ValModel) -> AsExprIdRes = match model {
+  #vmAffine(id) -> AsExprIdRes(arena:, id: OptIntVal(has: true, val: id)),
+  #vmParam(p) -> {
+    pr = affine_arena_push_param(arena, p);
+    AsExprIdRes(arena: pr.arena, id: OptIntVal(has: true, val: pr.id))
+  },
+  _ -> AsExprIdRes(arena:, id: OptIntVal(has: false, val: 0)),
+};
+
+/// Evaluates `Add` (`0`) or `Sub` (`1`) into an $O(1)$ lazy DAG node in [arena].
+///
+/// ## Params
+/// - [is_add]: `true` for `Add`, `false` for `Sub`.
+/// - [inputs]: two operand SSA value ids.
+/// - [models]: active value-model table.
+/// - [arena]: affine arena.
+///
+/// ## Returns
+/// [EvalPrimModelRes] with updated arena and optional `#vmAffine`.
+local eval_add_sub_model(
+  is_add: bool,
+  inputs: [int],
+  models: [ValModelEntry],
+  arena: AffineArena,
+) -> EvalPrimModelRes {
+  none_m = OptValModel(has: false, val: #vmParam(0));
+  m0 = val_models_get(models, get_int(inputs, 0, -1));
+  m1 = val_models_get(models, get_int(inputs, 1, -1));
+  if m0.has && m1.has {
+    r0 = arena_as_expr_id(arena, m0.val);
+    if r0.id.has {
+      r1 = arena_as_expr_id(r0.arena, m1.val);
+      if r1.id.has {
+        pr = if is_add { affine_arena_push_add(r1.arena, r0.id.val, r1.id.val) } else {
+          affine_arena_push_sub(r1.arena, r0.id.val, r1.id.val)
+        };
+        EvalPrimModelRes(arena: pr.arena, model: OptValModel(has: true, val: #vmAffine(pr.id)))
+      } else { EvalPrimModelRes(arena: r1.arena, model: none_m) }
+    } else { EvalPrimModelRes(arena: r0.arena, model: none_m) }
+  } else { EvalPrimModelRes(arena:, model: none_m) }
+}
+
+/// Evaluates the symbolic [ValModel] produced by primitive ZIR operation [op] on [inputs].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_ineq.rs::eval_prim_model`.
+///
+/// ## Params
+/// - [op]: primitive ZIR op (`Add=0`, `Sub=1`, `Div=3`, `AtomPayload=32`, `TupleGet=25`, `RecordGet=35`).
+/// - [inputs]: operand SSA value ids.
+/// - [models]: active value-to-model table.
+/// - [arena]: active lazy affine arena.
+///
+/// ## Returns
+/// [EvalPrimModelRes] with updated arena and optional derived [ValModel].
+eval_prim_model(op: PrimOp, inputs: [int], models: [ValModelEntry], arena: AffineArena) -> EvalPrimModelRes {
+  none_m = OptValModel(has: false, val: #vmParam(0));
+  match op {
+    #add -> if inputs.len == 2 then eval_add_sub_model(true, inputs, models, arena) else EvalPrimModelRes(
+      arena:,
+      model: none_m,
+    ),
+    #sub -> if inputs.len == 2 then eval_add_sub_model(false, inputs, models, arena) else EvalPrimModelRes(
+      arena:,
+      model: none_m,
+    ),
+    #div -> if inputs.len != 2 { EvalPrimModelRes(arena:, model: none_m) } else {
+      m0 = val_models_get(models, get_int(inputs, 0, -1));
+      m1 = val_models_get(models, get_int(inputs, 1, -1));
+      if m0.has && m1.has {
+        match m0.val {
+          #vmParam(param) -> {
+            rm = affine_arena_materialize(arena, m1.val);
+            if rm.has && rm.val.coeffs.len == 0 && int_fits_i64(rm.val.constant) && rm.val.constant >= 2 {
+              EvalPrimModelRes(
+                arena:,
+                model: OptValModel(
+                  has: true,
+                  val: #vmDivParam(DivParamInfo(param:, divisor: rm.val.constant)),
+                ),
+              )
+            } else { EvalPrimModelRes(arena:, model: none_m) }
+          },
+          _ -> EvalPrimModelRes(arena:, model: none_m),
+        }
+      } else { EvalPrimModelRes(arena:, model: none_m) }
+    },
+    _ -> {
+      is_subterm = match op { #atomPayload -> true, #tupleGet(_) -> true, #recordGet(_) -> true, _ -> false };
+      if !is_subterm || inputs.len == 0 { EvalPrimModelRes(arena:, model: none_m) } else {
+        m0 = val_models_get(models, get_int(inputs, 0, -1));
+        if m0.has {
+          match m0.val {
+            #vmParam(p) -> EvalPrimModelRes(arena:, model: OptValModel(has: true, val: #vmSubtermOf(p))),
+            #vmSubtermOf(p) -> EvalPrimModelRes(arena:, model: OptValModel(has: true, val: #vmSubtermOf(p))),
+            _ -> EvalPrimModelRes(arena:, model: none_m),
+          }
+        } else { EvalPrimModelRes(arena:, model: none_m) }
+      }
+    },
+  }
+}

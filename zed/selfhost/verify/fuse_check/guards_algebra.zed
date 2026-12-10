@@ -1,0 +1,267 @@
+//! Entry-10 `is_affine` layout guards, order-preserving `Reindex` checks, and `PrefixScan` soundness
+//! verification.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/guards_algebra.rs 1-to-1 together with
+//! `verify.fuse_check.guards_monoid` (`is_float_type`, `MonoidKind`, `classify_prim_monoid`,
+//! `check_scan_step_monoid`).
+
+import verify.fuse_check.error.{FuseCheckContext, FuseCheckError};
+
+import verify.fuse_check.guards.{const_i64_val, proved_nonzero_int, proved_positive_int};
+
+import verify.fuse_check.guards_base.{remap_is_affine_layout_bijection, remap_is_layout_bijection};
+
+import verify.fuse_check.guards_monoid.{
+  MonoidKind,
+  check_scan_step_monoid,
+  classify_prim_monoid,
+  is_float_type,
+};
+
+import verify.fuse_check.index.{VerifyIndex};
+
+import verify.fuse_check.index_base.{node_ins};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirType, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+import zir.remap.{NodeRemapInfo, zir_cert_is_affine};
+
+/// Layout bijection and Entry-10 `is_affine` classification across a fused pipeline.
+///
+/// Mirrors `guards_algebra::LayoutFlags`.
+///
+/// ## Fields
+/// - [has_bijection]: `true` when any stage carries a layout-preserving bijection.
+/// - [is_affine]: `true` iff every stage is integer/rational-affine (false on XOR swizzle).
+/// - [linear_stride_eligible]: `true` iff linear stride-stepping optimization is sound.
+struct LayoutFlags { has_bijection: bool, is_affine: bool, linear_stride_eligible: bool }
+
+/// Returns neutral [LayoutFlags] for a pipeline with no layout-transforming stages.
+///
+/// ## Returns
+/// `LayoutFlags(has_bijection: false, is_affine: true, linear_stride_eligible: true)`.
+layout_flags_none() -> LayoutFlags = LayoutFlags(
+  has_bijection: false,
+  is_affine: true,
+  linear_stride_eligible: true,
+);
+
+/// Combines two [LayoutFlags] summaries across consecutive pipeline stages.
+///
+/// Mirrors `LayoutFlags::merge`: `has_bijection` ORs while affineness flags AND.
+///
+/// ## Params
+/// - [lhs]: Accumulated flags.
+/// - [rhs]: Stage flags to fold in.
+///
+/// ## Returns
+/// Merged [LayoutFlags].
+layout_flags_merge(lhs: LayoutFlags, rhs: LayoutFlags) -> LayoutFlags = LayoutFlags(
+  has_bijection: lhs.has_bijection || rhs.has_bijection,
+  is_affine: lhs.is_affine && rhs.is_affine,
+  linear_stride_eligible: lhs.linear_stride_eligible && rhs.linear_stride_eligible,
+);
+
+/// Evaluates §4.3 `is_affine` layout flags for one `Reindex` [NodeRemapInfo].
+///
+/// Mirrors `guards_algebra::remap_layout_flags`.
+///
+/// ## Params
+/// - [info]: Remap annotation record.
+///
+/// ## Returns
+/// Computed [LayoutFlags] for this stage.
+remap_layout_flags(info: NodeRemapInfo) -> LayoutFlags {
+  has_bij = remap_is_layout_bijection(info);
+  affine_bij = remap_is_affine_layout_bijection(info);
+  if has_bij {
+    LayoutFlags(has_bijection: true, is_affine: affine_bij, linear_stride_eligible: affine_bij)
+  } else {
+    cert_affine = match info.cert { #none -> true, #some(c) -> zir_cert_is_affine(c) };
+    LayoutFlags(has_bijection: false, is_affine: cert_affine, linear_stride_eligible: cert_affine)
+  }
+}
+
+/// Returns `true` iff [info] proves a strictly increasing integer key map on [src].
+///
+/// Mirrors `guards_algebra::reindex_is_strictly_order_preserving`: requires an `#array` or `#range` source
+/// plus an `#identity` or positive-slope `#monotoneIntAffine` certificate detail.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [src]: Source collection `ValueId`.
+/// - [info]: Remap annotation record.
+///
+/// ## Returns
+/// `true` iff integer key ordering is strictly preserved.
+reindex_is_strictly_order_preserving(m: ZirModule, src: int, info: NodeRemapInfo) -> bool = if src < 0
+  || src >= m.edge_facts.len { false } else {
+  ef = m.edge_facts[src] else #outOfBounds -> edge_fact_unknown();
+  src_has_int_keys = match ef.ty { #array(_) -> true, #range(_) -> true, _ -> false };
+  if !src_has_int_keys { false } else {
+    match info.cert {
+      #none -> false,
+      #some(c) -> match c.detail { #identity -> true, #monotoneIntAffine(slope, _) -> slope > 0, _ -> false },
+    }
+  }
+};
+
+/// Returns the normative strict-determinism rejection message for float `PrefixScan`.
+///
+/// ## Returns
+/// Diagnostic message string.
+local strict_scan_float_msg() -> Utf8String {
+  // Split only to respect the line-width limit; the joined text matches the Rust message.
+  head = "cannot sequentialize #canonicalTree/#parallel IEEE float";
+  head ++ " PrefixScan under strict determinism"
+}
+
+/// Checks whether [vid] has an edge fact whose type contains an IEEE float.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff `m.edge_facts[vid]` exists and satisfies [is_float_type].
+local value_has_float_type(m: ZirModule, vid: int) -> bool = if vid >= 0 && vid < m.edge_facts.len {
+  ef = m.edge_facts[vid] else #outOfBounds -> edge_fact_unknown();
+  is_float_type(ef.ty)
+} else { false };
+
+/// Verifies `PrimOp::PrefixScan` flags, `#array` output, and IEEE / monoid soundness.
+///
+/// Mirrors `guards_algebra::check_prefix_scan_sound`. Returns `#ok(exclusive)` where
+/// `exclusive == (dir == 1)` when the scan is sound.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [scan_nid]: `PrefixScan` `NodeId`.
+/// - [out_ty]: Static output [ZirType].
+/// - [ctx]: Active [FuseCheckContext].
+///
+/// ## Returns
+/// `#ok(is_exclusive)` or `#err(FuseCheckError)`.
+check_prefix_scan_sound(
+  m: ZirModule,
+  idx: VerifyIndex,
+  scan_nid: int,
+  out_ty: ZirType,
+  ctx: FuseCheckContext,
+) -> #ok(bool) | #err(FuseCheckError) {
+  ins = node_ins(m, scan_nid);
+  if ins.len != 4 {
+    #err(#unsoundPrefixScan(scan_nid, "PrefixScan must have 4 inputs"))
+  } else if !(out_ty is #array) {
+    #err(#unsoundPrefixScan(scan_nid, "PrefixScan output type must be Array"))
+  } else {
+    match const_i64_val(m, idx, get_int(ins, 1, -1)) {
+      #none -> #err(#unsoundPrefixScan(scan_nid, "PrefixScan flags must be a constant Int")),
+      #some(flags) -> {
+        dir = bitAnd(flags, 3);
+        strategy = bitAnd(shr(flags, 2), 3);
+        has_init = bitAnd(flags, 16) != 0;
+        fast_op = bitAnd(shr(flags, 5), 31);
+        allow_atom_acc = bitAnd(flags, 1024) != 0;
+        if dir > 1 || strategy > 2 || !has_init || fast_op != 0 || allow_atom_acc {
+          #err(
+            #unsoundPrefixScan(
+              scan_nid,
+              "unsupported PrefixScan flags (direction, strategy, init, fast_op, or atom_acc)",
+            ),
+          )
+        } else if strategy != 0 {
+          src_v = get_int(ins, 0, -1);
+          step_v = get_int(ins, 2, -1);
+          init_v = get_int(ins, 3, -1);
+          has_float = is_float_type(out_ty)
+            || value_has_float_type(m, src_v)
+            || value_has_float_type(m, init_v);
+          if !ctx.determinism_relaxed && has_float {
+            #err(#strictFloatDeterminism(scan_nid, strict_scan_float_msg()))
+          } else {
+            match check_scan_step_monoid(m, idx, scan_nid, step_v, init_v, ctx) {
+              #ok -> #ok(dir == 1),
+              #err(e) -> #err(e),
+            }
+          }
+        } else { #ok(dir == 1) }
+      },
+    }
+  }
+}
+
+/// Convenience forwarder for [const_i64_val] matching `guards_algebra::const_i64_val`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(n)` or `#none`.
+algebra_const_i64_val(m: ZirModule, idx: VerifyIndex, vid: int) -> #some(int) | #none = const_i64_val(
+  m,
+  idx,
+  vid,
+);
+
+/// Convenience forwarder for [proved_positive_int].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff strictly positive.
+algebra_proved_positive_int(m: ZirModule, idx: VerifyIndex, vid: int) -> bool = proved_positive_int(
+  m,
+  idx,
+  vid,
+);
+
+/// Convenience forwarder for [proved_nonzero_int].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff provably nonzero.
+algebra_proved_nonzero_int(m: ZirModule, idx: VerifyIndex, vid: int) -> bool = proved_nonzero_int(
+  m,
+  idx,
+  vid,
+);
+
+/// Convenience forwarder for [is_float_type].
+///
+/// ## Params
+/// - [ty]: Candidate [ZirType].
+///
+/// ## Returns
+/// `true` iff `#f64` or `#f32` appears anywhere inside [ty].
+algebra_is_float_type(ty: ZirType) -> bool = is_float_type(ty);
+
+/// Convenience forwarder for [classify_prim_monoid].
+///
+/// ## Params
+/// - [prim]: Binary primitive opcode.
+/// - [ty]: Carrier [ZirType].
+/// - [init_const]: Optional constant identity.
+///
+/// ## Returns
+/// `#some(MonoidKind)` or `#none`.
+algebra_classify_prim_monoid(prim: PrimOp, ty: ZirType, init_const: #some(ConstVal) | #none) -> #some(
+  MonoidKind,
+)
+  | #none = classify_prim_monoid(prim, ty, init_const);

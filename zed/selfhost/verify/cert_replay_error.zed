@@ -1,0 +1,175 @@
+//! Policy context, audit summary, and typed rejection errors for unified mixed-step certificate replay.
+//!
+//! Mirrors: crates/zed-verify/src/cert_replay_err.rs
+//!
+//! Factored from `verify.cert_replay` to keep every file strictly under 500 LOC while wiring directly to the
+//! live `verify.law_replay.error`, `verify.fuse_check.error`, `verify.fuse_check.step_audit`,
+//! `verify.domain_fact`, `verify.cert_error`, `verify.farkas`, `verify.grade`, and `zir.error` modules.
+
+import verify.cert.{DomainFactKind};
+
+import verify.cert_error.{CertError};
+
+import verify.domain_fact.{DomainFactError};
+
+import verify.farkas.{FarkasError};
+
+import verify.fuse_check.error.{
+  FuseCheckContext,
+  FuseCheckError,
+  fuse_check_context_relaxed,
+  fuse_check_context_strict,
+};
+
+import verify.fuse_check.step_audit.{FusionAuditReport};
+
+import verify.grade.{Grade};
+
+import verify.law_replay.error.{
+  LawReplayContext,
+  LawReplayError,
+  law_replay_context_strict,
+  law_replay_context_with_determinism_relaxed,
+};
+
+import zir.error.{ZirError};
+
+/// Combined policy context for unified `Law` + `Fusion` + `DomainFact` certificate verification.
+///
+/// Mirrors `crates/zed-verify/src/cert_replay.rs::CombinedReplayContext`.
+///
+/// ## Fields
+/// - [law_ctx]: Policy context for algebraic 28-law steps.
+/// - [fuse_ctx]: Policy context for Weld builder fusion steps.
+struct CombinedReplayContext { law_ctx: LawReplayContext, fuse_ctx: FuseCheckContext }
+
+/// Constructs the normative fail-closed strict [CombinedReplayContext].
+///
+/// Mirrors `CombinedReplayContext::strict`.
+///
+/// ## Returns
+/// Strict fail-closed [CombinedReplayContext].
+combined_replay_context_strict() -> CombinedReplayContext = CombinedReplayContext(
+  law_ctx: law_replay_context_strict(),
+  fuse_ctx: fuse_check_context_strict(),
+);
+
+/// Constructs the default [CombinedReplayContext], identical to [combined_replay_context_strict].
+///
+/// Mirrors `Default for CombinedReplayContext`.
+///
+/// ## Returns
+/// Strict fail-closed [CombinedReplayContext].
+combined_replay_context_default() -> CombinedReplayContext = combined_replay_context_strict();
+
+/// Constructs a [CombinedReplayContext] permitting relaxed IEEE-754 float determinism.
+///
+/// Mirrors `CombinedReplayContext::relaxed`.
+///
+/// ## Returns
+/// Relaxed [CombinedReplayContext].
+combined_replay_context_relaxed() -> CombinedReplayContext = CombinedReplayContext(
+  law_ctx: law_replay_context_with_determinism_relaxed(law_replay_context_strict(), true),
+  fuse_ctx: fuse_check_context_relaxed(),
+);
+
+/// Returns [ctx] with its algebraic law policy context replaced by [law_ctx].
+///
+/// Mirrors `CombinedReplayContext::with_law`.
+///
+/// ## Params
+/// - [ctx]: Existing [CombinedReplayContext].
+/// - [law_ctx]: Replacement [LawReplayContext].
+///
+/// ## Returns
+/// Updated [CombinedReplayContext].
+combined_replay_context_with_law(
+  ctx: CombinedReplayContext,
+  law_ctx: LawReplayContext,
+) -> CombinedReplayContext = ctx with { law_ctx = law_ctx };
+
+/// Returns [ctx] with its Weld fusion policy context replaced by [fuse_ctx].
+///
+/// Mirrors `CombinedReplayContext::with_fuse`.
+///
+/// ## Params
+/// - [ctx]: Existing [CombinedReplayContext].
+/// - [fuse_ctx]: Replacement [FuseCheckContext].
+///
+/// ## Returns
+/// Updated [CombinedReplayContext].
+combined_replay_context_with_fuse(
+  ctx: CombinedReplayContext,
+  fuse_ctx: FuseCheckContext,
+) -> CombinedReplayContext = ctx with { fuse_ctx = fuse_ctx };
+
+/// Verified audit summary returned by `verify_combined_cert` and `verify_combined_trace`.
+///
+/// Mirrors `crates/zed-verify/src/cert_replay.rs::CombinedAuditReport`.
+///
+/// ## Fields
+/// - [grade]: Overall evidence [Grade] (`#proved` on successful verification).
+/// - [law_steps]: Number of independently replayed algebraic law steps.
+/// - [fusion_reports]: Ordered per-step Weld [FusionAuditReport]s.
+/// - [domain_fact_steps]: Number of independently verified `DomainFact` witness steps.
+struct CombinedAuditReport {
+  grade: Grade,
+  law_steps: int,
+  fusion_reports: [FusionAuditReport],
+  domain_fact_steps: int,
+}
+
+/// Typed rejection reasons of the unified mixed-step certificate verifier.
+///
+/// Mirrors all 14 variants of `crates/zed-verify/src/cert_replay.rs::CombinedReplayError` 1-to-1.
+///
+/// ## Variants
+/// - [#invalidBeforeZir(ZirError)]: Input `before` module failed structural ZIR validation.
+/// - [#invalidAfterZir(ZirError)]: Output `after` or trace post-step module failed ZIR validation.
+/// - [#invalidCert(CertError)]: Certificate failed structural validation or hash chaining.
+/// - [#initialHashMismatch]: `alpha_hash_module(before)` disagrees with `cert.initial_addr`.
+/// - [#finalHashMismatch]: `alpha_hash_module(after)` disagrees with `cert.final_addr`.
+/// - [#afterHashMismatch(int)]: Trace snapshot post-step hash disagrees with `step.after`.
+/// - [#traceLengthMismatch(int, int)]: `(expected, found)` snapshot count disagrees with step count.
+/// - [#rcOrSignature(FuseCheckError)]: Endpoint Perceus RC balance or signature check failed.
+/// - [#lawStep(int, LawReplayError)]: `(step, source)` algebraic law step failed replay.
+/// - [#fusionStep(int, FuseCheckError)]: `(step, source)` Weld fusion step failed audit.
+/// - [#invalidDomainFactMatched(int, Utf8String)]: `(step, reason)` invalid domain-fact matched set.
+/// - [#invalidDomainFactWitness(int, FarkasError)]: `(step, source)` domain-fact witness failed replay.
+/// - [#domainFactStateChange(int)]: Domain-fact step claimed `step.before != step.after`.
+/// - [#domainFactBindingMismatch(int, DomainFactKind, Utf8String)]: Semantic IR binding mismatch.
+type CombinedReplayError = #invalidBeforeZir(ZirError)
+  | #invalidAfterZir(ZirError)
+  | #invalidCert(CertError)
+  | #initialHashMismatch
+  | #finalHashMismatch
+  | #afterHashMismatch(int)
+  | #traceLengthMismatch(int, int)
+  | #rcOrSignature(FuseCheckError)
+  | #lawStep(int, LawReplayError)
+  | #fusionStep(int, FuseCheckError)
+  | #invalidDomainFactMatched(int, Utf8String)
+  | #invalidDomainFactWitness(int, FarkasError)
+  | #domainFactStateChange(int)
+  | #domainFactBindingMismatch(int, DomainFactKind, Utf8String);
+
+/// Result of `verify_combined_cert` and `verify_combined_trace`.
+///
+/// ## Variants
+/// - [#ok(CombinedAuditReport)]: Verification succeeded with verified audit summary.
+/// - [#err(CombinedReplayError)]: First typed rejection error.
+type CombinedAuditRes = #ok(CombinedAuditReport) | #err(CombinedReplayError);
+
+/// Lifts a [DomainFactError] into [CombinedReplayError] preserving exact variant tags and payloads.
+///
+/// ## Params
+/// - [err]: Typed [DomainFactError].
+///
+/// ## Returns
+/// Corresponding [CombinedReplayError] variant.
+lift_domain_fact_error(err: DomainFactError) -> CombinedReplayError = match err {
+  #invalidDomainFactMatched(step, reason) -> #invalidDomainFactMatched(step, reason),
+  #invalidDomainFactWitness(step, source) -> #invalidDomainFactWitness(step, source),
+  #domainFactStateChange(step) -> #domainFactStateChange(step),
+  #domainFactBindingMismatch(step, kind, reason) -> #domainFactBindingMismatch(step, kind, reason),
+};

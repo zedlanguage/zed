@@ -1,0 +1,493 @@
+//! Unit tests for `domain_fact`, `domain_fact_problems`, `incremental_extract`, and `purity_cache`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/r3_cov_domain_tests.rs
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{SymId, interner_intern, interner_new};
+
+import num.int.{I64_MAX};
+
+import verify.cert.{DomainFactKind, LinearWitness};
+
+import verify.domain_fact.{DomainFactRes, sound_int_bounds, verify_domain_fact_step};
+
+import verify.domain_fact_bounds.{derived_arith_bounds};
+
+import verify.domain_fact_problems.{bounds_check_problem};
+
+import verify.law_replay.btree_seq.{region_node_tree_build};
+
+import verify.law_replay.incremental_extract.{extract_single_func_module};
+
+import verify.law_replay.index.{replay_index_build};
+
+import verify.law_replay.purity_cache.{
+  purity_cache_refresh_func,
+  replay_purity_cache_empty,
+  replay_purity_cache_update,
+};
+
+import verify.law_replay.r3_cov_inc_helpers.{
+  TestBuild,
+  bit_if,
+  domain_step,
+  entails_farkas_cert,
+  f_arr_int,
+  f_bool,
+  f_int,
+  f_range_int,
+  make_id_cert,
+  mod_set_fact,
+  mod_set_node_in_len,
+  mod_set_node_kind,
+  sp,
+  tb_apply,
+  tb_const,
+  tb_else_handle,
+  tb_entry,
+  tb_finish,
+  tb_func,
+  tb_gamma,
+  tb_lambda,
+  tb_new,
+  tb_prim,
+  tb_region,
+  tb_results,
+  tb_theta,
+};
+
+import verify.linear.{LinearIneq, LinearProblem, LinearTerm, farkas_cert_default};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.facts.{
+  Congruence,
+  DomainSummary,
+  IntInterval,
+  domain_summary_bottom,
+  domain_summary_default,
+  domain_summary_from_interval,
+  edge_fact_typed,
+  edge_fact_with_domain,
+  int_interval_closed,
+};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{ElseArm};
+
+import zir.keypath.{ValueKeyPath, keypath_from_steps, origin_new};
+
+import zir.remap.{NodeRemapInfo, ZirInjectivityCert, ZirReindexMeta};
+
+/// Built `rich` + `callee` extraction test module and handles.
+local struct RichFixture { m: ZirModule, ok: bool, fid0: int, fid1: int, r0: int, sum: int }
+
+/// Intermediate builder state for `df_all` base constants and ranges.
+local struct DfBase {
+  t: TestBuild,
+  rid: int,
+  ps: [int],
+  c0: int,
+  c2: int,
+  c5: int,
+  cb: int,
+  arr3: int,
+  arr3_len: int,
+  par_len: int,
+  add_const: int,
+  add_v: int,
+  rg_big1: int,
+  rg_big2: int,
+  rng_dyn: int,
+  rng_bool: int,
+  rng_e: int,
+}
+
+/// Intermediate builder state after bounds and slice operations for `df_all`.
+local struct DfBoundsOps {
+  t: TestBuild,
+  ag_lit_c0: int,
+  ag_ok_iv: int,
+  rg_oob: int,
+  ag_no_in: int,
+  ag_one_in: int,
+  sl_short: int,
+  checks: [(int, DomainFactKind)],
+}
+
+/// Bundle holding the built `df_all` module and node/value handles for domain-fact error checks.
+local struct DfAllFixture {
+  m: ZirModule,
+  ok: bool,
+  ps: [int],
+  c0: int,
+  c5: int,
+  cb: int,
+  arr3_len: int,
+  par_len: int,
+  add_v: int,
+  rg_oob: int,
+  ag_ok_iv: int,
+  ag_lit_c0: int,
+  checks: [(int, DomainFactKind)],
+}
+
+/// Attaches the remap and three keypaths (including two unmapped guards) onto `rich`.
+local attach_rich_meta(
+  m0: ZirModule,
+  eh_n: int,
+  sum: int,
+  p0_1: int,
+  c1: int,
+  c1_dup: int,
+  fld: SymId,
+  id_cert: ZirInjectivityCert,
+) -> ZirModule {
+  rm = NodeRemapInfo(
+    node: eh_n,
+    op: #reindex(ZirReindexMeta(move_kind: #repack, has_val_fn: false)),
+    cert: #some(id_cert),
+    lineage: #preserve,
+    empty_level_policy: #preserveEmpty,
+    may_collide: false,
+  );
+  kp0 = ValueKeyPath(
+    value: sum,
+    source: #some(p0_1),
+    transform: #preserve,
+    keypath: keypath_from_steps([#field(fld), #dynamicKey(c1)]),
+    origin: origin_new(#none, sp()),
+  );
+  kp1 = ValueKeyPath(
+    value: c1,
+    source: #some(999),
+    transform: #preserve,
+    keypath: keypath_from_steps([#field(fld)]),
+    origin: origin_new(#none, sp()),
+  );
+  kp2 = ValueKeyPath(
+    value: c1_dup,
+    source: #none,
+    transform: #root,
+    keypath: keypath_from_steps([#dynamicKey(999)]),
+    origin: origin_new(#none, sp()),
+  );
+  m0 with { remaps = m0.remaps.push(rm), keypaths = m0.keypaths.push(kp0).push(kp1).push(kp2) }
+}
+
+/// Builds the rich two-function module with theta, gamma, else-handle, remap, and keypaths.
+local build_rich_extract_module() -> RichFixture {
+  (i1, f0) = interner_intern(interner_new(), "rich");
+  (i2, f1) = interner_intern(i1, "callee");
+  (i3, err_sym) = interner_intern(i2, "boom");
+  (i4, fld) = interner_intern(i3, "k");
+  id_cert = make_id_cert(i4, #bijective);
+  (t1, fid0, r0, p0) = tb_func(tb_new(), f0, [f_bool(), f_int()], true);
+  t2 = tb_entry(t1, fid0);
+  (t3, _, c1) = tb_const(t2, r0, #int(1), f_int() with { alias = #region(r0) });
+  (t4, c1_dup_n, c1_dup) = tb_const(t3, r0, #int(1), f_int());
+  (t5, lr, lp) = tb_region(t4, #lambda, [f_int()]);
+  t6 = tb_results(t5, lr, [get_int(lp, 0, 0)]);
+  fn_ef = edge_fact_typed(#func([#int], [#int]));
+  (t7, _, id_lam) = tb_lambda(t6, r0, lr, 1, 1, [], fn_ef);
+  (t8, tb, tp) = tb_region(t7, #thetaBody, [f_int()]);
+  (t9, _, fls) = tb_const(t8, tb, #bool(false), f_bool());
+  t10 = tb_results(t9, tb, [fls, get_int(tp, 0, 0)]);
+  (t11, _, th_v) = tb_theta(t10, r0, tb, [c1], [f_int()]);
+  (t12, gb0, gp0) = tb_region(t11, #gammaBranch, [f_int()]);
+  t13 = tb_results(t12, gb0, [get_int(gp0, 0, 0)]);
+  (t14, gb1, gp1) = tb_region(t13, #gammaBranch, [f_int()]);
+  (t15, _, re_v) = tb_prim(t14, gb1, #reindex, [get_int(gp1, 0, 0), id_lam], f_int());
+  t16 = tb_results(t15, gb1, [re_v]);
+  (t17, _, gm_v) = tb_gamma(t16, r0, get_int(p0, 0, 0), [get_int(th_v, 0, 0)], [gb0, gb1], [f_int()]);
+  (t18, eb, ep) = tb_region(t17, #elseBody, [f_int()]);
+  t19 = tb_results(t18, eb, [get_int(ep, 0, 0)]);
+  (t20, ha, hp) = tb_region(t19, #elseHandler, [f_int(), f_int()]);
+  t21 = tb_results(t20, ha, [get_int(hp, 0, 0)]);
+  (t22, da, dp) = tb_region(t21, #elseHandler, [f_int(), f_int()]);
+  t23 = tb_results(t22, da, [get_int(dp, 0, 0)]);
+  arms = [ElseArm(atom: err_sym, handler: ha)];
+  (t24, eh_n, eh_v) = tb_else_handle(t23, r0, eb, arms, #some(da), [get_int(gm_v, 0, 0)], [f_int()]);
+  (t25, _, sum) = tb_prim(t24, r0, #add, [get_int(eh_v, 0, 0), c1_dup], f_int());
+  t26 = tb_results(t25, r0, [sum]);
+  (t27, fid1, r1, p1) = tb_func(t26, f1, [f_bool(), f_int()], true);
+  (t28, _, cv) = tb_apply(t27, r1, #direct(fid0), [get_int(p1, 0, 0), get_int(p1, 1, 0)], [f_int()]);
+  t29 = tb_results(t28, r1, [get_int(cv, 0, 0)]);
+  m0 = mod_set_node_kind(tb_finish(t29), c1_dup_n, #constVal(0));
+  m = attach_rich_meta(m0, eh_n, sum, get_int(p0, 1, 0), c1, c1_dup, fld, id_cert);
+  RichFixture(m:, ok: t29.ok, fid0:, fid1:, r0:, sum:)
+}
+
+/// Exercises single-function extraction on rich control flow and purity-cache refresh/update.
+cov_extract_rich_func_direct_call_and_purity_cache_resize() -> bool {
+  fx = build_rich_extract_module();
+  idx = replay_index_build(fx.m);
+  rids = loop i {
+    initial .acc: [int] = [];
+    while i < fx.m.regions.len;
+    acc' = acc.push(i);
+  }.acc;
+  tree = region_node_tree_build(fx.m, rids);
+  ext0_ok = match extract_single_func_module(fx.m, idx, tree, fx.fid0) {
+    #none -> false,
+    #some(mini) -> mini.funcs.len == 1 && mini.remaps.len == 1 && mini.keypaths.len == 1,
+  };
+  ext1_none = extract_single_func_module(fx.m, idx, tree, fx.fid1) is #none;
+  ext99_none = extract_single_func_module(fx.m, idx, tree, 99) is #none;
+  m2 = mod_set_fact(fx.m, fx.sum, f_int() with { purity = #impure });
+  idx2 = replay_index_build(m2);
+  pc1 = purity_cache_refresh_func(replay_purity_cache_empty(), m2, idx2, fx.r0);
+  pc2 = replay_purity_cache_update(pc1, fx.r0, 0, false);
+  pc3 = replay_purity_cache_update(pc2, fx.r0, 0, true);
+  pc4 = replay_purity_cache_update(pc3, 99, 999, false);
+  pur_ok = !get_bool(pc1.region_pure_total, fx.r0, true)
+    && !get_bool(pc2.node_pure, 0, true)
+    && get_bool(pc3.node_pure, 0, false)
+    && pc4.node_pure.len == m2.nodes.len;
+  fx.ok && ext0_ok && ext1_none && ext99_none && pur_ok
+}
+
+/// Builds the 9 parameter facts covering bottom, inverted, mixed, half-open, and congruence domains.
+local build_df_all_params() {
+  bot_f = edge_fact_with_domain(f_int(), domain_summary_bottom());
+  inv_f = edge_fact_with_domain(f_int(), domain_summary_from_interval(int_interval_closed(5, 1)));
+  zero_iv = edge_fact_with_domain(f_int(), domain_summary_from_interval(int_interval_closed(-1, 1)));
+  in_rng = edge_fact_with_domain(f_int(), domain_summary_from_interval(int_interval_closed(0, 2)));
+  ho_iv = IntInterval(lo: #some(1), hi: #none);
+  half_open = edge_fact_with_domain(f_int(), domain_summary_from_interval(ho_iv));
+  cg_ok_d: DomainSummary = domain_summary_default() with { congruence = Congruence(rem: 0, modulus: 2) };
+  cg_bad_d: DomainSummary = domain_summary_default() with { congruence = Congruence(rem: -1, modulus: 2) };
+  cg_ok = edge_fact_with_domain(f_int(), cg_ok_d);
+  cg_bad = edge_fact_with_domain(f_int(), cg_bad_d);
+  [f_int(), bot_f, inv_f, zero_iv, in_rng, half_open, f_bool(), cg_ok, cg_bad]
+}
+
+/// Emits the base constants, arrays, and range constructors for `df_all`.
+local build_df_all_base() -> DfBase {
+  (_, fn_sym) = interner_intern(interner_new(), "df_all");
+  (t1, fid, rid, ps) = tb_func(tb_new(), fn_sym, build_df_all_params(), true);
+  t2 = tb_entry(t1, fid);
+  (t3, _, c0) = tb_const(t2, rid, #int(0), f_int());
+  (t4, _, c2) = tb_const(t3, rid, #int(2), f_int());
+  (t5, _, c5) = tb_const(t4, rid, #int(5), f_int());
+  (t6, _, cbig) = tb_const(t5, rid, #int(I64_MAX * 2), f_int());
+  (t7, _, cb) = tb_const(t6, rid, #bool(true), f_bool());
+  (t8, _, arr3) = tb_prim(t7, rid, #arrayMake, [c0, c2, c5], f_arr_int());
+  (t9, _, arr3_len) = tb_prim(t8, rid, #arrayLen, [arr3], f_int());
+  (t10, _, par_len) = tb_prim(t9, rid, #arrayLen, [get_int(ps, 0, 0)], f_int());
+  (t11, add_const, add_v) = tb_prim(t10, rid, #add, [c5, c2], f_int());
+  (t12, _, rng_big) = tb_prim(t11, rid, #rangeMake(false), [cbig, c5], f_range_int());
+  (t13, _, rng_big2) = tb_prim(t12, rid, #rangeMake(false), [c0, cbig], f_range_int());
+  (t14, rg_big1, _) = tb_prim(t13, rid, #rangeGet, [rng_big, c0], f_int());
+  (t15, rg_big2, _) = tb_prim(t14, rid, #rangeGet, [rng_big2, c0], f_int());
+  (t16, _, rng_dyn) = tb_prim(t15, rid, #rangeMake(false), [add_v, c5], f_range_int());
+  (t17, _, rng_bool) = tb_prim(t16, rid, #rangeMake(false), [cb, c5], f_range_int());
+  (t18, _, rng_e) = tb_prim(t17, rid, #rangeMake(false), [c5, c0], f_range_int());
+  DfBase(
+    t: t18,
+    rid:,
+    ps:,
+    c0:,
+    c2:,
+    c5:,
+    cb:,
+    arr3:,
+    arr3_len:,
+    par_len:,
+    add_const:,
+    add_v:,
+    rg_big1:,
+    rg_big2:,
+    rng_dyn:,
+    rng_bool:,
+    rng_e:,
+  )
+}
+
+/// Emits the bounds-check and slice primitive nodes for `df_all`.
+local build_df_all_bounds_ops(b: DfBase) -> DfBoundsOps {
+  r = b.rid;
+  p0 = get_int(b.ps, 0, 0);
+  p1 = get_int(b.ps, 1, 0);
+  p2 = get_int(b.ps, 2, 0);
+  p4 = get_int(b.ps, 4, 0);
+  (t1, ag_lit_c0, _) = tb_prim(b.t, r, #arrayGet, [b.arr3, b.c0], f_int());
+  (t2, ag_ok_iv, _) = tb_prim(t1, r, #arrayGet, [b.arr3, p4], f_int());
+  (t3, ag_bad_coll, _) = tb_prim(t2, r, #arrayGet, [b.add_v, b.c0], f_int());
+  (t4, rg_dyn, _) = tb_prim(t3, r, #rangeGet, [b.rng_dyn, b.c0], f_int());
+  (t5, rg_bool, _) = tb_prim(t4, r, #rangeGet, [b.rng_bool, b.c0], f_int());
+  (t6, rg_oob, _) = tb_prim(t5, r, #rangeGet, [b.rng_e, b.c0], f_int());
+  (t7, rg_bot, _) = tb_prim(t6, r, #rangeGet, [b.rng_e, p1], f_int());
+  (t8, rg_inv, _) = tb_prim(t7, r, #rangeGet, [b.rng_e, p2], f_int());
+  (t9, sl_unb, _) = tb_prim(t8, r, #arraySlice, [b.arr3, p0, b.c2], f_arr_int());
+  (t10, sl_bad_coll, _) = tb_prim(t9, r, #arraySlice, [p0, b.c0, b.c2], f_arr_int());
+  (t11, sl_ok_bad_w, _) = tb_prim(t10, r, #arraySlice, [b.arr3, b.c0, b.c2], f_arr_int());
+  (t12, ag_no_in, _) = tb_prim(t11, r, #arrayGet, [b.arr3, b.c0], f_int());
+  (t13, ag_one_in, _) = tb_prim(t12, r, #arrayGet, [b.arr3, b.c0], f_int());
+  (t14, sl_short, _) = tb_prim(t13, r, #arraySlice, [b.arr3, b.c0, b.c2], f_arr_int());
+  checks: [(int, DomainFactKind)] = [
+    (ag_lit_c0, #boundsCheck),
+    (ag_ok_iv, #boundsCheck),
+    (ag_bad_coll, #boundsCheck),
+    (b.rg_big1, #boundsCheck),
+    (b.rg_big2, #boundsCheck),
+    (rg_dyn, #boundsCheck),
+    (rg_bool, #boundsCheck),
+    (rg_oob, #boundsCheck),
+    (rg_bot, #boundsCheck),
+    (rg_inv, #boundsCheck),
+    (sl_unb, #boundsCheck),
+    (sl_bad_coll, #boundsCheck),
+    (sl_ok_bad_w, #boundsCheck),
+    (ag_no_in, #boundsCheck),
+    (ag_one_in, #boundsCheck),
+    (sl_short, #boundsCheck),
+    (b.add_const, #boundsCheck),
+  ];
+  DfBoundsOps(t: t14, ag_lit_c0:, ag_ok_iv:, rg_oob:, ag_no_in:, ag_one_in:, sl_short:, checks:)
+}
+
+/// Completes the `df_all` fixture with arithmetic/congruence nodes and truncated input spans.
+local build_df_all_fixture() -> DfAllFixture {
+  b = build_df_all_base();
+  bo = build_df_all_bounds_ops(b);
+  r = b.rid;
+  p0 = get_int(b.ps, 0, 0);
+  p1 = get_int(b.ps, 1, 0);
+  p3 = get_int(b.ps, 3, 0);
+  p6 = get_int(b.ps, 6, 0);
+  p7 = get_int(b.ps, 7, 0);
+  p8 = get_int(b.ps, 8, 0);
+  (t1, div_zero_iv, _) = tb_prim(bo.t, r, #div, [b.c5, p3], f_int());
+  (t2, div_cg, _) = tb_prim(t1, r, #div, [b.c5, b.c2], f_int());
+  (t3, mod_zero, _) = tb_prim(t2, r, #mod, [b.c5, b.c0], f_int());
+  (t4, mod_bool_c, _) = tb_prim(t3, r, #mod, [b.cb, b.c2], f_int());
+  (t5, mod_bool_p, _) = tb_prim(t4, r, #mod, [p6, b.c2], f_int());
+  (t6, mod_bot_p, _) = tb_prim(t5, r, #mod, [p1, b.c2], f_int());
+  (t7, mod_bad_cg, _) = tb_prim(t6, r, #mod, [p8, b.c2], f_int());
+  (t8, add_cg_op, _) = tb_prim(t7, r, #add, [p7, b.c2], f_int());
+  (t9, bit_lit, _) = tb_prim(t8, r, #bitAnd, [b.c5, b.c0], f_int());
+  (t10, bad_cg_rhs, _) = tb_prim(t9, r, #mod, [b.c5, p0], f_int());
+  (t11, div_short, _) = tb_prim(t10, r, #div, [b.c5, b.c2], f_int());
+  (t12, mod_short, _) = tb_prim(t11, r, #mod, [b.c5, b.c2], f_int());
+  t13 = tb_results(t12, r, [b.arr3_len]);
+  m1 = mod_set_node_in_len(tb_finish(t13), bo.ag_no_in, 0);
+  m2 = mod_set_node_in_len(m1, bo.ag_one_in, 1);
+  m3 = mod_set_node_in_len(m2, bo.sl_short, 2);
+  m4 = mod_set_node_in_len(m3, div_short, 1);
+  m5 = mod_set_node_in_len(m4, mod_short, 1);
+  extra: [(int, DomainFactKind)] = [
+    (div_short, #divByZeroCheck),
+    (div_zero_iv, #overflowCheck),
+    (b.add_const, #overflowCheck),
+    (bo.rg_oob, #overflowCheck),
+    (add_cg_op, #congruenceElision),
+    (bad_cg_rhs, #congruenceElision),
+    (mod_zero, #congruenceElision),
+    (mod_bool_c, #congruenceElision),
+    (mod_bool_p, #congruenceElision),
+    (mod_bot_p, #congruenceElision),
+    (mod_bad_cg, #congruenceElision),
+    (div_cg, #congruenceElision),
+    (mod_short, #congruenceElision),
+    (bit_lit, #congruenceElision),
+  ];
+  checks = loop i {
+    initial .acc = bo.checks;
+    while i < extra.len;
+    acc' = acc.push(extra[i] else #outOfBounds -> (-1, #boundsCheck));
+  }.acc;
+  DfAllFixture(
+    m: m5,
+    ok: t13.ok,
+    ps: b.ps,
+    c0: b.c0,
+    c5: b.c5,
+    cb: b.cb,
+    arr3_len: b.arr3_len,
+    par_len: b.par_len,
+    add_v: b.add_v,
+    rg_oob: bo.rg_oob,
+    ag_ok_iv: bo.ag_ok_iv,
+    ag_lit_c0: bo.ag_lit_c0,
+    checks:,
+  )
+}
+
+/// Verifies `sound_int_bounds` and `derived_arith_bounds` edge cases on [fx].
+local check_sound_and_arith_bounds(fx: DfAllFixture) -> bool {
+  p0 = get_int(fx.ps, 0, 0);
+  p3 = get_int(fx.ps, 3, 0);
+  p5 = get_int(fx.ps, 5, 0);
+  p6 = get_int(fx.ps, 6, 0);
+  arr3_ok = match sound_int_bounds(fx.m, fx.arr3_len) {
+    #some(ib) -> match (ib.lo, ib.hi) { (#some(l), #some(h)) -> l == 3 && h == 3, _ -> false },
+    #none -> false,
+  };
+  sound_int_bounds(fx.m, 9999) is #none
+    && sound_int_bounds(fx.m, fx.par_len) is #none
+    && sound_int_bounds(fx.m, fx.cb) is #none
+    && arr3_ok
+    && sound_int_bounds(fx.m, fx.add_v) is #none
+    && sound_int_bounds(fx.m, p6) is #none
+    && derived_arith_bounds(fx.m, #add, []) is #none
+    && derived_arith_bounds(fx.m, #add, [fx.c5]) is #none
+    && derived_arith_bounds(fx.m, #add, [p0, fx.c0]) is #none
+    && derived_arith_bounds(fx.m, #add, [fx.c0, p0]) is #none
+    && derived_arith_bounds(fx.m, #div, [fx.c5, p3]) is #none
+    && derived_arith_bounds(fx.m, #eq, [fx.c5, fx.c0]) is #none
+    && derived_arith_bounds(fx.m, #add, [p5, fx.c0]) is #none
+    && derived_arith_bounds(fx.m, #add, [fx.c0, p5]) is #none
+}
+
+/// Returns `true` iff domain-fact verification [r] returned `#err(_)`.
+local df_is_err(r: DomainFactRes) -> bool = match r { #err(_) -> true, #ok -> false };
+
+/// Exercises every domain-fact mismatch/error path plus `sound_int_bounds` and `derived_arith_bounds`.
+cov_domain_fact_and_problems_all_error_and_bound_paths() -> bool {
+  fx = build_df_all_fixture();
+  z = digest_zero();
+  row = LinearIneq(terms: [LinearTerm(var: 0, coeff: 1)], bound: 0);
+  entail = LinearWitness(
+    problem: LinearProblem(domains: [#intDom], premises: [row], goal: #some(row)),
+    cert: entails_farkas_cert(),
+  );
+  bad_cert_w = LinearWitness(problem: bounds_check_problem(0, 0, 3), cert: farkas_cert_default());
+  unsorted_ok = match verify_domain_fact_step(
+    fx.m,
+    domain_step(z, z, [fx.rg_oob, fx.ag_ok_iv], #boundsCheck, entail),
+    #boundsCheck,
+    entail,
+    0,
+  ) {
+    #err(#invalidDomainFactMatched(_, _)) -> true,
+    _ -> false,
+  };
+  empty_cert_err = df_is_err(
+    verify_domain_fact_step(
+      fx.m,
+      domain_step(z, z, [fx.ag_lit_c0], #boundsCheck, entail),
+      #boundsCheck,
+      bad_cert_w,
+      0,
+    ),
+  );
+  all_err = loop i {
+    initial .ok = true;
+    while i < fx.checks.len && ok;
+    (nid, kind) = fx.checks[i] else #outOfBounds -> (-1, #boundsCheck);
+    st = domain_step(z, z, [nid], #boundsCheck, entail);
+    if !df_is_err(verify_domain_fact_step(fx.m, st, kind, entail, 0)) {
+      ok' = false;
+    };
+  }.ok;
+  fx.ok && unsorted_ok && empty_cert_err && all_err && check_sound_and_arith_bounds(fx)
+}
+
+/// Runs all `r3_cov_domain_tests` cases and returns a 2-bit passing bitmask (`3` when all pass).
+run_r3_cov_domain_tests() -> int = bitOr(
+  bit_if(cov_extract_rich_func_direct_call_and_purity_cache_resize(), 0),
+  bit_if(cov_domain_fact_and_problems_all_error_and_bound_paths(), 1),
+);

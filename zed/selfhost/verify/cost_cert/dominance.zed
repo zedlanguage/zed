@@ -1,0 +1,346 @@
+//! Sound multi-variable asymptotic (`O`, `o`), exact (`atMost`), and positive-size depth-vs-work dominance
+//! relations over canonical [CostExpr] normal forms.
+//!
+//! Mirrors: crates/zed-verify/src/cost_cert/dominance.rs 1-to-1.
+
+import verify.cost_cert.dominance_mono.{
+  expr_factors_bounded,
+  monomial_big_o_dominates,
+  monomial_little_o_dominates,
+};
+
+import verify.cost_cert.dominance_pointwise.{monomial_pointwise_ge_pos, same_support_ge_poly};
+
+import verify.cost_cert.expr.{CostExpr, CostTerm, cost_expr_is_unbounded, cost_term_default};
+
+import verify.cost_cert.expr_mono.{CostMonomial, cost_monomial_cmp, cost_monomial_one};
+
+import verify.cost_cert.types.{CostClaimKind};
+
+import num.rat.{Rat, rat_is_positive, rat_sub, rat_zero};
+
+import verify.codec_int.{rat_cmp_int};
+
+/// Residual `(monomial, coeff)` budget entry produced when splitting surplus vs deficits.
+///
+/// ## Fields
+/// - [monomial]: symbolic monomial.
+/// - [coeff]: positive remaining rational budget.
+local struct TermBudget { monomial: CostMonomial, coeff: Rat }
+
+/// Paired surplus and deficit budget arrays produced by [split_surplus_deficits].
+///
+/// ## Fields
+/// - [surplus]: target terms with positive remaining coefficient above derived.
+/// - [deficits]: derived terms exceeding target coefficient.
+local struct SplitBudgets { surplus: [TermBudget], deficits: [TermBudget] }
+
+/// Default [TermBudget] for bounds-guarded indexing.
+///
+/// ## Returns
+/// Zero-coefficient constant budget entry.
+local term_budget_default() -> TermBudget = TermBudget(monomial: cost_monomial_one(), coeff: rat_zero());
+
+/// Zero-allocation check: returns `true` iff $\text{derived} = O(\text{target})$.
+///
+/// Mirrors `cost_big_o_dominates` in `crates/zed-verify/src/cost_cert/dominance.rs`.
+///
+/// ## Params
+/// - [target]: claimed upper-bound expression.
+/// - [derived]: derived expression.
+///
+/// ## Returns
+/// `true` iff every monomial of [derived] is Big-O dominated by some monomial of [target].
+cost_big_o_dominates(target: CostExpr, derived: CostExpr) -> bool = match target {
+  #unbounded -> true,
+  #sum(ts) -> match derived {
+    #unbounded -> false,
+    #sum(ds) -> if ds.len == 0 { true } else if ts.len == 0 { false } else {
+      def_t = cost_term_default();
+      loop i {
+        initial .all_ok = true;
+        while i < ds.len && all_ok;
+        d = ds[i] else #outOfBounds -> def_t;
+        found = loop j {
+          initial .ok = false;
+          while j < ts.len && !ok;
+          t = ts[j] else #outOfBounds -> def_t;
+          if monomial_big_o_dominates(t.monomial, d.monomial) {
+            ok' = true;
+          };
+        }.ok;
+        if !found {
+          all_ok' = false;
+        };
+      }.all_ok
+    },
+  },
+};
+
+/// Zero-allocation check: returns `true` iff $\text{derived} = o(\text{target})$.
+///
+/// Mirrors `cost_little_o_dominates` in `crates/zed-verify/src/cost_cert/dominance.rs`.
+///
+/// ## Params
+/// - [target]: claimed strict upper-bound expression.
+/// - [derived]: derived expression.
+///
+/// ## Returns
+/// `true` iff [derived] is strictly dominated by [target].
+cost_little_o_dominates(target: CostExpr, derived: CostExpr) -> bool = match derived {
+  #unbounded -> false,
+  #sum(ds) -> match target {
+    #unbounded -> true,
+    #sum(ts) -> if ts.len == 0 { false } else if ds.len == 0 { true } else {
+      def_t = cost_term_default();
+      loop i {
+        initial .all_ok = true;
+        while i < ds.len && all_ok;
+        d = ds[i] else #outOfBounds -> def_t;
+        found = loop j {
+          initial .ok = false;
+          while j < ts.len && !ok;
+          t = ts[j] else #outOfBounds -> def_t;
+          if monomial_little_o_dominates(t.monomial, d.monomial) {
+            ok' = true;
+          };
+        }.ok;
+        if !found {
+          all_ok' = false;
+        };
+      }.all_ok
+    },
+  },
+};
+
+/// Partitions descending canonical term arrays [ts] and [ds] into positive surplus and deficits.
+///
+/// Mirrors `split_surplus_deficits` in `crates/zed-verify/src/cost_cert/dominance.rs`.
+///
+/// ## Params
+/// - [ts]: target expression terms (descending Hardy order).
+/// - [ds]: derived expression terms (descending Hardy order).
+///
+/// ## Returns
+/// [SplitBudgets] containing residual surplus and deficit lists.
+local split_surplus_deficits(ts: [CostTerm], ds: [CostTerm]) -> SplitBudgets {
+  def_t = cost_term_default();
+  st = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .surplus: [TermBudget] = [];
+    initial .deficits: [TermBudget] = [];
+    while i < ts.len || j < ds.len;
+    if i >= ts.len {
+      d = ds[j] else #outOfBounds -> def_t;
+      deficits' = deficits.push(TermBudget(monomial: d.monomial, coeff: d.coeff));
+      j' = j + 1;
+    } else if j >= ds.len {
+      t = ts[i] else #outOfBounds -> def_t;
+      surplus' = surplus.push(TermBudget(monomial: t.monomial, coeff: t.coeff));
+      i' = i + 1;
+    } else {
+      t = ts[i] else #outOfBounds -> def_t;
+      d = ds[j] else #outOfBounds -> def_t;
+      c = cost_monomial_cmp(d.monomial, t.monomial);
+      if c < 0 {
+        surplus' = surplus.push(TermBudget(monomial: t.monomial, coeff: t.coeff));
+        i' = i + 1;
+      } else if c > 0 {
+        deficits' = deficits.push(TermBudget(monomial: d.monomial, coeff: d.coeff));
+        j' = j + 1;
+      } else {
+        cc = rat_cmp_int(t.coeff, d.coeff);
+        if cc > 0 {
+          surplus' = surplus.push(TermBudget(monomial: t.monomial, coeff: rat_sub(t.coeff, d.coeff)));
+        } else if cc < 0 {
+          deficits' = deficits.push(TermBudget(monomial: d.monomial, coeff: rat_sub(d.coeff, t.coeff)));
+        };
+        i' = i + 1;
+        j' = j + 1;
+      };
+    };
+  };
+  SplitBudgets(surplus: st.surplus, deficits: st.deficits)
+}
+
+/// Checks whether surplus monomial [sm] can discharge deficit monomial [dm] under the chosen rule.
+///
+/// ## Params
+/// - [sm]: candidate surplus monomial.
+/// - [dm]: target deficit monomial.
+/// - [pointwise_pos]: `false` for pure-poly `atMost`, `true` for $v \ge 1$ `depth <= work`.
+///
+/// ## Returns
+/// `true` iff transfer from [sm] to [dm] is sound.
+local can_discharge_pair(sm: CostMonomial, dm: CostMonomial, pointwise_pos: bool) -> bool {
+  if pointwise_pos { monomial_pointwise_ge_pos(sm, dm) } else {
+    dm.poly.len > 0 && dm.logs.len == 0 && dm.exps.len == 0 && same_support_ge_poly(sm, dm)
+  }
+}
+
+/// Deducts surplus budget in reverse Hardy order to cover every deficit without double-counting.
+///
+/// Mirrors `discharge_deficits` in `crates/zed-verify/src/cost_cert/dominance.rs`.
+///
+/// ## Params
+/// - [surplus]: available surplus terms (consumed linearly).
+/// - [deficits]: deficit terms to discharge.
+/// - [pointwise_pos]: selects `monomial_pointwise_ge_pos` vs same-support polynomial transfer.
+///
+/// ## Returns
+/// `true` iff every deficit is completely discharged.
+local discharge_deficits(surplus: [TermBudget], deficits: [TermBudget], pointwise_pos: bool) -> bool {
+  def_b = term_budget_default();
+  // Walk deficits from lowest Hardy order upward so smaller surplus terms are spent first.
+  loop {
+    initial di = deficits.len - 1;
+    initial cur_surp = surplus;
+    initial .ok = true;
+    while di >= 0 && ok;
+    db = deficits[di] else #outOfBounds -> def_b;
+    inner = loop {
+      initial si = cur_surp.len - 1;
+      initial .s_arr = cur_surp;
+      initial .need = db.coeff;
+      while si >= 0 && rat_is_positive(need);
+      sb = s_arr[si] else #outOfBounds -> def_b;
+      if rat_is_positive(sb.coeff) && can_discharge_pair(sb.monomial, db.monomial, pointwise_pos) {
+        if rat_cmp_int(sb.coeff, need) >= 0 {
+          rem = TermBudget(monomial: sb.monomial, coeff: rat_sub(sb.coeff, need));
+          s_arr' = if si >= 0 && si < s_arr.len { s_arr.set(si, rem) else #outOfBounds -> [] } else { s_arr };
+          need' = rat_zero();
+        } else {
+          need' = rat_sub(need, sb.coeff);
+          zero_sb = TermBudget(monomial: sb.monomial, coeff: rat_zero());
+          s_arr' = if si >= 0 && si < s_arr.len { s_arr.set(si, zero_sb) else #outOfBounds -> [] } else {
+            s_arr
+          };
+        };
+      };
+      si' = si - 1;
+    };
+    cur_surp' = inner.s_arr;
+    if rat_is_positive(inner.need) {
+      ok' = false;
+    };
+    di' = di - 1;
+  }.ok
+}
+
+/// Exact monomial-by-monomial check: returns `true` iff $\text{target} - \text{derived} \ge 0$ holds over all
+/// non-negative integer size assignments ($v \ge 0$).
+///
+/// Fails closed (`false`) if any monomial exceeds `max_mono_factors()`.
+///
+/// ## Params
+/// - [target]: claimed exact upper bound.
+/// - [derived]: derived cost expression.
+///
+/// ## Returns
+/// `true` iff `target >= derived` holds everywhere on $\mathbb{Z}_{\ge 0}$.
+cost_at_most_dominates(target: CostExpr, derived: CostExpr) -> bool {
+  if !expr_factors_bounded(target) || !expr_factors_bounded(derived) { false } else {
+    match target {
+      #unbounded -> true,
+      #sum(ts) -> match derived {
+        #unbounded -> false,
+        #sum(ds) -> {
+          sb = split_surplus_deficits(ts, ds);
+          if sb.deficits.len == 0 { true } else { discharge_deficits(sb.surplus, sb.deficits, false) }
+        },
+      },
+    }
+  }
+}
+
+/// Exact surplus-accounting check that `depth_ub <= work_ub` over all positive integer size assignments
+/// ($v \ge 1$), deducting spent work budget without double-counting.
+///
+/// Mirrors `cost_depth_within_work` in `crates/zed-verify/src/cost_cert/dominance.rs`.
+///
+/// ## Params
+/// - [work_ub]: derived upper bound on total work.
+/// - [depth_ub]: derived upper bound on critical-path depth.
+///
+/// ## Returns
+/// `true` iff `depth_ub <= work_ub` is soundly verified.
+cost_depth_within_work(work_ub: CostExpr, depth_ub: CostExpr) -> bool {
+  if !expr_factors_bounded(work_ub) || !expr_factors_bounded(depth_ub) {
+    false
+  } else if cost_at_most_dominates(work_ub, depth_ub) { true } else {
+    match work_ub {
+      #unbounded -> false,
+      #sum(ws) -> match depth_ub {
+        #unbounded -> false,
+        #sum(ds) -> {
+          sb = split_surplus_deficits(ws, ds);
+          discharge_deficits(sb.surplus, sb.deficits, true)
+        },
+      },
+    }
+  }
+}
+
+/// Zero-allocation exact term-by-term comparison when no surplus transfer is needed.
+///
+/// ## Params
+/// - [target]: claimed upper bound.
+/// - [derived]: derived cost expression.
+///
+/// ## Returns
+/// `true` iff every term of [derived] appears in [target] with `target.coeff >= derived.coeff`.
+local exact_termwise_ge_zero_alloc(target: CostExpr, derived: CostExpr) -> bool = match target {
+  #unbounded -> true,
+  #sum(ts) -> match derived {
+    #unbounded -> cost_expr_is_unbounded(target),
+    #sum(ds) -> {
+      def_t = cost_term_default();
+      st = loop {
+        initial i = 0;
+        initial .j = 0;
+        initial .ok = true;
+        while i < ts.len && j < ds.len && ok;
+        t = ts[i] else #outOfBounds -> def_t;
+        d = ds[j] else #outOfBounds -> def_t;
+        c = cost_monomial_cmp(d.monomial, t.monomial);
+        if c < 0 {
+          i' = i + 1;
+        } else if c > 0 {
+          ok' = false;
+        } else if rat_cmp_int(t.coeff, d.coeff) < 0 {
+          ok' = false;
+        } else {
+          i' = i + 1;
+          j' = j + 1;
+        };
+      };
+      st.ok && st.j == ds.len
+    },
+  },
+};
+
+/// Zero-allocation dominance query for `O`, `o`, and fast-path exact `atMost`.
+///
+/// Mirrors `check_claim_dominates_zero_alloc` in `crates/zed-verify/src/cost_cert/dominance.rs`.
+///
+/// ## Params
+/// - [bound]: claimed upper bound expression.
+/// - [kind]: dominance relation (`#bigO`, `#littleO`, or `#atMost`).
+/// - [derived]: derived expression to verify against [bound].
+///
+/// ## Returns
+/// `true` iff [bound] dominates [derived] under [kind].
+check_claim_dominates_zero_alloc(
+  bound: CostExpr,
+  kind: CostClaimKind,
+  derived: CostExpr,
+) -> bool = match kind {
+  #bigO -> cost_big_o_dominates(bound, derived),
+  #littleO -> cost_little_o_dominates(bound, derived),
+  #atMost -> if !expr_factors_bounded(bound) || !expr_factors_bounded(derived) {
+    false
+  } else if exact_termwise_ge_zero_alloc(bound, derived) { true } else {
+    cost_at_most_dominates(bound, derived)
+  },
+};

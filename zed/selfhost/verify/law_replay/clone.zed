@@ -1,0 +1,264 @@
+//! Iterative RVSDG region inliner, deep region-tree cloner, and predicate key-only / region-use analyzers for
+//! law replay.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/clone.rs
+//!
+//! Pairs `verify.law_replay.clone_ctx` with `inline_region_into`, `clone_region_tree`,
+//! `region_tree_uses_any_set`, and `is_key_only_binary_pred`.
+
+import verify.law_replay.clone_ctx.{
+  CloneCtx,
+  clone_node,
+  drain_clone_worklist,
+  map_or_resolve,
+  queue_child_clone,
+};
+
+import verify.law_replay.index_batch.{ReplayBatch, replay_batch_resolve};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_producer};
+
+import verify.law_replay.keypath.{child_regions_of_node, node_inputs_arr, node_outputs_arr};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{RegionKind, ZirModule};
+
+/// Result returned by [inline_region_into].
+///
+/// ## Fields
+/// - [batch]: Updated [ReplayBatch].
+/// - [module]: Updated [ZirModule].
+/// - [results]: Mapped exit `ValueId` slice produced by the inlined region.
+struct InlineRegionOut { batch: ReplayBatch, module: ZirModule, results: [int] }
+
+/// Result returned by [clone_region_tree].
+///
+/// ## Fields
+/// - [batch]: Updated [ReplayBatch].
+/// - [module]: Updated [ZirModule].
+/// - [rid]: Newly allocated root `RegionId` of the cloned tree.
+struct CloneRegionOut { batch: ReplayBatch, module: ZirModule, rid: int }
+
+/// Iteratively clones all non-`#return` nodes of [src_region] into [dst_region] before [anchor].
+///
+/// Maps `src_region.params` (and inline `#loadParam` nodes) to [arg_vals]. Mirrors
+/// `clone.rs::inline_region_into`.
+///
+/// ## Params
+/// - [batch]: Active [ReplayBatch].
+/// - [m]: Active [ZirModule].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [src_region]: Source `RegionId` to inline.
+/// - [dst_region]: Destination `RegionId`.
+/// - [anchor]: Optional anchor `NodeId` to insert before.
+/// - [arg_vals]: Argument `ValueId` slice bound to `src_region.params`.
+///
+/// ## Returns
+/// [InlineRegionOut] carrying updated batch, module, and mapped result `ValueId`s.
+inline_region_into(
+  batch: ReplayBatch,
+  m: ZirModule,
+  idx: ReplayIndex,
+  src_region: int,
+  dst_region: int,
+  anchor: #some(int) | #none,
+  arg_vals: [int],
+) -> InlineRegionOut {
+  rm0: Map(int, int) = Map();
+  ctx0 = CloneCtx(batch:, module: m, idx:, worklist: [], region_map: rm0.set(src_region, dst_region));
+  src_reg = if src_region >= 0 && src_region < m.regions.len {
+    m.regions[src_region] else #outOfBounds -> default_region()
+  } else { default_region() };
+  vm0 = loop i {
+    initial vm: Map(int, int) = Map();
+    while i < src_reg.params.len && i < arg_vals.len;
+    p = src_reg.params[i] else #outOfBounds -> -1;
+    a = arg_vals[i] else #outOfBounds -> -1;
+    vm' = vm.set(p, replay_batch_resolve(ctx0.batch, a));
+    vm
+  };
+  nst = loop i {
+    initial c = ctx0;
+    initial vm = vm0;
+    while i < src_reg.nodes.len;
+    s_nid = src_reg.nodes[i] else #outOfBounds -> -1;
+    lp_idx = if s_nid >= 0 && s_nid < c.module.nodes.len {
+      n = c.module.nodes[s_nid] else #outOfBounds -> default_node();
+      match n.kind { #loadParam(pidx) -> pidx, _ -> -1 }
+    } else { -1 };
+    outs = node_outputs_arr(c.module, s_nid);
+    if lp_idx >= 0 && lp_idx < arg_vals.len && outs.len >= 1 {
+      old_out = outs[0] else #outOfBounds -> -1;
+      arg_v = arg_vals[lp_idx] else #outOfBounds -> -1;
+      vm' = vm.set(old_out, replay_batch_resolve(c.batch, arg_v));
+    } else {
+      step = clone_node(c, s_nid, dst_region, anchor, vm);
+      c' = step.ctx;
+      vm' = step.val_map;
+    };
+    {
+      .c = c;
+      .vm = vm;
+    }
+  };
+  drained = drain_clone_worklist(nst.c);
+  results = loop i {
+    initial acc: [int] = [];
+    while i < src_reg.results.len;
+    rv = src_reg.results[i] else #outOfBounds -> -1;
+    acc' = acc.push(map_or_resolve(drained, nst.vm, rv));
+    acc
+  };
+  InlineRegionOut(batch: drained.batch, module: drained.module, results:)
+}
+
+/// Iteratively deep-clones [src_region] into a fresh region of [new_kind].
+///
+/// Mirrors `clone.rs::clone_region_tree`.
+///
+/// ## Params
+/// - [batch]: Active [ReplayBatch].
+/// - [m]: Active [ZirModule].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [src_region]: Source `RegionId`.
+/// - [new_kind]: Target [RegionKind].
+/// - [outer_map]: Enclosing `ValueId` mapping.
+///
+/// ## Returns
+/// [CloneRegionOut] carrying updated batch, module, and newly created `RegionId`.
+clone_region_tree(
+  batch: ReplayBatch,
+  m: ZirModule,
+  idx: ReplayIndex,
+  src_region: int,
+  new_kind: RegionKind,
+  outer_map: Map(int, int),
+) -> CloneRegionOut {
+  ctx0 = CloneCtx(batch:, module: m, idx:, worklist: [], region_map: Map());
+  q = queue_child_clone(ctx0, src_region, new_kind, outer_map);
+  drained = drain_clone_worklist(q.ctx);
+  CloneRegionOut(batch: drained.batch, module: drained.module, rid: q.rid)
+}
+
+/// Returns `true` iff any value in [vals] is present in [needles].
+///
+/// ## Params
+/// - [vals]: Candidate `ValueId` slice.
+/// - [needles]: Target value set.
+///
+/// ## Returns
+/// `true` iff intersection is non-empty.
+local any_in_map(vals: [int], needles: Map(int, bool)) -> bool = loop i {
+  initial hit = false;
+  while i < vals.len && !hit;
+  if needles.contains(vals[i] else #outOfBounds -> -1) {
+    hit' = true;
+  };
+  hit
+};
+
+/// Iteratively checks whether [root] or any nested child region references any value in [needles].
+///
+/// Runs in $O(|subtree|)$ time. Mirrors `clone.rs::region_tree_uses_any_set`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [root]: Root `RegionId`.
+/// - [needles]: Map of target `ValueId`s.
+///
+/// ## Returns
+/// `true` iff any node input or region result in the subtree lies in [needles].
+region_tree_uses_any_set(m: ZirModule, root: int, needles: Map(int, bool)) -> bool = loop {
+  initial stack = [root];
+  initial found = false;
+  while stack.len > 0 && !found;
+  match stack.pop() {
+    #empty -> {
+      stack' = [];
+    },
+    (rest, rid) -> if rid < 0 || rid >= m.regions.len {
+      stack' = rest;
+    } else {
+      reg = m.regions[rid] else #outOfBounds -> default_region();
+      if any_in_map(reg.results, needles) {
+        found' = true;
+        stack' = rest;
+      } else {
+        nst = loop i {
+          initial s = rest;
+          initial hit = false;
+          while i < reg.nodes.len && !hit;
+          nid = reg.nodes[i] else #outOfBounds -> -1;
+          if any_in_map(node_inputs_arr(m, nid), needles) {
+            hit' = true;
+          } else if nid >= 0 && nid < m.nodes.len {
+            n = m.nodes[nid] else #outOfBounds -> default_node();
+            kids = child_regions_of_node(m, n);
+            s' = loop k {
+              initial sk = s;
+              while k < kids.len;
+              sk' = sk.push(kids[k] else #outOfBounds -> -1);
+              sk
+            };
+          };
+          {
+            .s = s;
+            .hit = hit;
+          }
+        };
+        if nst.hit {
+          found' = true;
+        };
+        stack' = nst.s;
+      };
+    },
+  };
+  found
+};
+
+/// Returns `true` iff [pred] is a 2-arg `(k, v) -> bool` lambda whose value parameter is unused.
+///
+/// Mirrors `clone.rs::is_key_only_binary_pred`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [pred]: Predicate closure `ValueId`.
+///
+/// ## Returns
+/// `true` iff `params[1]` is unused across the lambda's entire region tree and `#loadParam(1)` is absent.
+is_key_only_binary_pred(m: ZirModule, idx: ReplayIndex, pred: int) -> bool = match replay_index_producer(
+  idx,
+  pred,
+) {
+  #none -> false,
+  #some(prod) -> if prod < 0 || prod >= m.nodes.len { false } else {
+    n = m.nodes[prod] else #outOfBounds -> default_node();
+    match n.kind {
+      #lambda(body, pc, rc) -> if pc != 2 || rc != 1 || body < 0 || body >= m.regions.len { false } else {
+        reg = m.regions[body] else #outOfBounds -> default_region();
+        if reg.params.len < 2 || reg.results.len != 1 { false } else {
+          p1 = reg.params[1] else #outOfBounds -> -1;
+          needles0: Map(int, bool) = Map();
+          needles = needles0.set(p1, true);
+          if region_tree_uses_any_set(m, body, needles) { false } else {
+            // Reject if any node explicitly loads parameter slot 1.
+            loop i {
+              initial ok = true;
+              while i < reg.nodes.len && ok;
+              nid = reg.nodes[i] else #outOfBounds -> -1;
+              rn = m.nodes[nid] else #outOfBounds -> default_node();
+              is_lp1 = match rn.kind { #loadParam(slot) -> slot == 1, _ -> false };
+              if is_lp1 {
+                ok' = false;
+              };
+              ok
+            }
+          }
+        }
+      },
+      _ -> false,
+    }
+  },
+};

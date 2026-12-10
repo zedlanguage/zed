@@ -1,0 +1,321 @@
+//! Group A1 Law 3 replay: `FamReindexFusion`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_a1.rs
+//!
+//! Implements `replay_fam_reindex_fusion`, `FamReindexMatch`, `try_fam_reindex_one`, `match_fam_reindex`,
+//! `fuse_map_make_affine`, and `fuse_lambda_affine`; Laws 1-2 and shared lambda emitters live in `group_a1`.
+
+import verify.law_replay.group_util.{fact_at, kind_is_prim, node_opt};
+
+import verify.law_replay.guards.{is_pure_total_lambda_val};
+
+import verify.law_replay.guards_core.{is_float_type};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_can_fire_pair,
+  replay_batch_mark_covered_pair,
+  replay_batch_mark_dead,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{
+  ReplayIndex,
+  replay_index_const_of,
+  replay_index_is_single_use,
+  replay_index_producer,
+  replay_index_remap_of,
+};
+
+import verify.law_replay.index_emit.{
+  EmitValOut,
+  collect_prim_nodes,
+  node_span,
+  replay_batch_create_region,
+  replay_batch_emit_apply_indirect,
+  replay_batch_emit_const,
+  replay_batch_emit_lambda,
+  replay_batch_emit_prim,
+  set_region_results,
+};
+
+import verify.law_replay.group_a1.{is_plain_reindex};
+
+import verify.law_replay.keypath.{
+  EmitSite,
+  emit_site_append,
+  emit_site_before,
+  node_inputs_arr,
+  node_outputs_arr,
+};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Law 3 (`FamReindexFusion`): `reindex(fam(D, g), r) == fam(r(D), g . r^-1)`.
+///
+/// Mirrors `group_a1::replay_fam_reindex_fusion`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_fam_reindex_fusion(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  cands = collect_prim_nodes(m, b, #reindex);
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < cands.len;
+    cand = cands[i] else #outOfBounds -> (-1, -1);
+    (rid, nid) = cand;
+    st' = if replay_batch_can_fire_one(st.batch, nid) then try_fam_reindex_one(st, idx, rid, nid) else st;
+    st
+  }
+}
+
+/// Matched operands of one Law 3 site mirroring `group_a1::FamReindexMatch`.
+///
+/// ## Fields
+/// - [slope]: Affine certificate slope.
+/// - [offset]: Affine certificate offset.
+/// - [fam_val]: Family operand `ValueId`.
+/// - [out_v]: `Reindex` output `ValueId`.
+/// - [fam_nid]: Producer node of [fam_val].
+/// - [out_fact]: [EdgeFact] of [out_v].
+/// - [site]: [EmitSite] anchored before the `Reindex` node.
+struct FamReindexMatch {
+  slope: int,
+  offset: int,
+  fam_val: int,
+  out_v: int,
+  fam_nid: int,
+  out_fact: EdgeFact,
+  site: EmitSite,
+}
+
+/// Rewrites one Law 3 site when the family is a `MapMake` or a pure-total lambda.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [rid]: Region of [nid].
+/// - [nid]: Candidate `Reindex` node.
+///
+/// ## Returns
+/// Updated [BatchModOut]; unchanged when nothing matches.
+local try_fam_reindex_one(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  rid: int,
+  nid: int,
+) -> BatchModOut = match match_fam_reindex(st.module, idx, st.batch, rid, nid) {
+  #none -> st,
+  #some(fm) -> {
+    // Family kind: 1 = `MapMake` (consumed), 2 = lambda (kept), 0 = unsupported.
+    fam_kind = match node_opt(st.module, fm.fam_nid) {
+      #none -> 0,
+      #some(n) -> match n.kind { #lambda(_, _, _) -> 2, k -> if kind_is_prim(k, #mapMake) then 1 else 0 },
+    };
+    fused = if fam_kind == 1 then fuse_map_make_affine(st, idx, fm) else if fam_kind
+      == 2 then fuse_lambda_affine(st, idx, fm) else #none;
+    match fused {
+      #none -> st,
+      #some(fo) -> {
+        b1 = replay_batch_substitute(fo.batch, fm.out_v, fo.vid);
+        b2 = replay_batch_mark_dead(b1, nid);
+        // A consumed `MapMake` family dies with its single use.
+        b3 = if fam_kind == 1 && replay_index_is_single_use(idx, fm.fam_val) then replay_batch_mark_dead(
+          b2,
+          fm.fam_nid,
+        ) else b2;
+        BatchModOut(batch: replay_batch_mark_covered_pair(b3, nid, fm.fam_nid), module: fo.module)
+      },
+    }
+  },
+};
+
+/// Returns the `(slope, offset)` of a monotone integer affine certificate on [info], or `#none`.
+///
+/// ## Params
+/// - [info]: Remap metadata of the candidate node.
+///
+/// ## Returns
+/// `#some((slope, offset))` or `#none`.
+local affine_detail_of(info: NodeRemapInfo) -> #some((int, int)) | #none = match info.cert {
+  #none -> #none,
+  #some(cert) -> match cert.detail {
+    #monotoneIntAffine(slope, offset) -> #some((slope, offset)),
+    _ -> #none,
+  },
+};
+
+/// Returns `true` iff [info] carries a bijective certificate.
+///
+/// ## Params
+/// - [info]: Remap metadata of the candidate node.
+///
+/// ## Returns
+/// `true` when the certificate exists and is `#bijective`.
+local cert_is_bijective(info: NodeRemapInfo) -> bool = match info.cert {
+  #none -> false,
+  #some(cert) -> cert.invertibility is #bijective,
+};
+
+/// Matches a Law 3 site: a plain bijective affine `Reindex` over a fusable family.
+///
+/// Mirrors `group_a1::match_fam_reindex`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+/// - [rid]: Region of [nid].
+/// - [nid]: Candidate `Reindex` node.
+///
+/// ## Returns
+/// `#some(FamReindexMatch)` or `#none`.
+local match_fam_reindex(m: ZirModule, idx: ReplayIndex, b: ReplayBatch, rid: int, nid: int) -> #some(
+  FamReindexMatch,
+)
+  | #none = match replay_index_remap_of(idx, m, nid) {
+  #none -> #none,
+  #some(info) -> match affine_detail_of(info) {
+    #none -> #none,
+    #some(aff) -> {
+      (slope, offset) = aff;
+      inputs = node_inputs_arr(m, nid);
+      outputs = node_outputs_arr(m, nid);
+      in0 = inputs[0] else #outOfBounds -> -1;
+      in1 = inputs[1] else #outOfBounds -> -1;
+      out0 = outputs[0] else #outOfBounds -> -1;
+      head_ok = is_plain_reindex(info)
+        && cert_is_bijective(info)
+        && inputs.len == 2
+        && outputs.len == 1
+        && is_pure_total_lambda_val(m, idx, in1);
+      prod = if head_ok then replay_index_producer(idx, in0) else #none;
+      match prod {
+        #none -> #none,
+        #some(fam_nid) -> {
+          out_fact = fact_at(m, out0);
+          // Float outputs are excluded: affine key arithmetic is exact only on integers.
+          if replay_batch_can_fire_pair(b, nid, fam_nid) && !is_float_type(out_fact.ty) then #some(
+            FamReindexMatch(
+              slope:,
+              offset:,
+              fam_val: in0,
+              out_v: out0,
+              fam_nid:,
+              out_fact:,
+              site: emit_site_before(rid, nid, node_span(m, nid)),
+            ),
+          ) else #none
+        },
+      }
+    },
+  },
+};
+
+/// Rewrites a `MapMake` family by mapping every constant key through `slope * k + offset`.
+///
+/// Mirrors `group_a1::fuse_map_make_affine`: returns `#none` before emitting anything when the input count is
+/// odd or any key is not an integer constant.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [fm]: Matched [FamReindexMatch].
+///
+/// ## Returns
+/// `#some(EmitValOut)` holding the new `MapMake` output, or `#none`.
+local fuse_map_make_affine(st: BatchModOut, idx: ReplayIndex, fm: FamReindexMatch) -> #some(EmitValOut)
+  | #none {
+  fam_in = node_inputs_arr(st.module, fm.fam_nid);
+  if fam_in.len mod 2 != 0 { #none } else {
+    // First pass: map every key without emitting, so a non-constant key aborts cleanly.
+    mapped = loop j {
+      initial acc: [(int, int)] = [];
+      initial ok = true;
+      while ok && j < fam_in.len div 2;
+      k_vid = fam_in[2 * j] else #outOfBounds -> -1;
+      v_vid = fam_in[2 * j + 1] else #outOfBounds -> -1;
+      kc = replay_index_const_of(idx, st.module, k_vid);
+      ok' = match kc { #some(#int(_)) -> true, _ -> false };
+      acc' = match kc {
+        #some(#int(k)) -> acc.push((fm.slope * k + fm.offset, replay_batch_resolve(st.batch, v_vid))),
+        _ -> acc,
+      };
+      (acc, ok)
+    };
+    (pairs, all_const) = mapped;
+    if !all_const { #none } else {
+      // Second pass: emit each new key constant and interleave it with its (resolved) value.
+      emitted = loop j {
+        initial cur = BatchModOut(batch: st.batch, module: st.module);
+        initial flat: [int] = [];
+        while j < pairs.len;
+        pr = pairs[j] else #outOfBounds -> (0, -1);
+        (new_k, v_val) = pr;
+        ec = replay_batch_emit_const(cur.batch, cur.module, fm.site, #int(new_k), edge_fact_typed(#int));
+        cur' = BatchModOut(batch: ec.batch, module: ec.module);
+        flat' = flat.push(ec.vid).push(v_val);
+        (cur, flat)
+      };
+      (cur, flat) = emitted;
+      #some(replay_batch_emit_prim(cur.batch, cur.module, fm.site, #mapMake, flat, fm.out_fact))
+    }
+  }
+}
+
+/// Rewrites a lambda family `g` into `k -> g(r^-1(k))` for slopes `1` and `-1`.
+///
+/// Mirrors `group_a1::fuse_lambda_affine`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [fm]: Matched [FamReindexMatch].
+///
+/// ## Returns
+/// `#some(EmitValOut)` holding the new lambda, or `#none`.
+local fuse_lambda_affine(st: BatchModOut, idx: ReplayIndex, fm: FamReindexMatch) -> #some(EmitValOut)
+  | #none = if !is_pure_total_lambda_val(st.module, idx, fm.fam_val) || fm.slope != 1 && fm.slope != -1 {
+  #none
+} else {
+  cap_fam = replay_batch_resolve(st.batch, fm.fam_val);
+  fam_fact = fact_at(st.module, cap_fam);
+  int_fact = edge_fact_typed(#int);
+  // Body parameters: the key `k` and the captured family `g`.
+  cr = replay_batch_create_region(st.batch, st.module, #lambda, [int_fact, fam_fact]);
+  p0 = cr.params[0] else #outOfBounds -> -1;
+  p1 = cr.params[1] else #outOfBounds -> -1;
+  body_site = emit_site_append(cr.rid, fm.site.span);
+  off = replay_batch_emit_const(cr.batch, cr.module, body_site, #int(fm.offset), int_fact);
+  shifted = replay_batch_emit_prim(off.batch, off.module, body_site, #sub, [p0, off.vid], int_fact);
+  // Slope `-1` inverts as `-(k - offset)`; slope `1` as `k - offset`.
+  inv_k = if fm.slope == -1 then replay_batch_emit_prim(
+    shifted.batch,
+    shifted.module,
+    body_site,
+    #neg,
+    [shifted.vid],
+    int_fact,
+  ) else shifted;
+  app = replay_batch_emit_apply_indirect(
+    inv_k.batch,
+    inv_k.module,
+    body_site,
+    [p1, inv_k.vid],
+    edge_fact_unknown(),
+  );
+  m2 = set_region_results(app.module, cr.rid, [app.vid]);
+  #some(replay_batch_emit_lambda(app.batch, m2, fm.site, cr.rid, [cap_fam], [#int], [#unknown]))
+};

@@ -1,0 +1,206 @@
+//! Checked-in exact-integer `BilinearCert` conformance catalog and `zed.proof` packager.
+//!
+//! Mirrors: crates/zed-verify/src/tactics/bilinear_catalog.rs (catalog dispatch, verification, exact
+//! contraction evaluation, and cold-cache `--replay-only` artifact builder).
+
+import verify.proof_replay.cache_key.{proof_artifact_build, proof_cache_key_new};
+
+import verify.proof_replay.codec.{proof_artifact_digest};
+
+import verify.proof_replay.context.{
+  replay_context_new,
+  replay_context_with_expected_subject,
+  replay_context_with_required_pin,
+};
+
+import verify.proof_replay.pin.{format_proof_pin};
+
+import verify.proof_replay.types.{
+  ProofCacheKey,
+  WitnessBlock,
+  ZedProofArtifact,
+  proof_kernel_version,
+  witness_block_new,
+};
+
+import verify.proof_replay.verify.{verify_proof_artifact_replay_only};
+
+import ds.id.{fill_ints, set_int};
+
+import hash.digest.{Digest, digest_zero};
+
+import verify.bilinear.{verify_bilinear_cert};
+
+import verify.bilinear.codec.{bilinear_cert_digest, encode_bilinear_cert};
+
+import verify.bilinear.types.{BilinearCert, BilinearError, BilinearReport, FactorEntry};
+
+import verify.codec_int.{int_div_floor};
+
+import verify.tactics.bilinear_catalog_data.{
+  de_groote_quat_8mul_cert,
+  gauss_complex_3mul_cert,
+  karatsuba_2limb_cert,
+  strassen_winograd_2x2_cert,
+  toom_cook_3way_cert,
+};
+
+import verify.tactics.types.{BilinearCatalogError, BilinearCatalogKind, bilinear_catalog_all};
+
+/// Canonical package identifier used when pinning the bilinear catalog artifact in `zed.pins`.
+///
+/// ## Returns
+/// `"zed.bilinear_catalog"`.
+bilinear_catalog_package() -> Utf8String = "zed.bilinear_catalog";
+
+/// Returns the checked-in `BilinearCert` for [kind].
+///
+/// ## Params
+/// - [kind]: Canonical catalog scheme identifier.
+///
+/// ## Returns
+/// Exact `BilinearCert` for [kind].
+bilinear_catalog_cert(kind: BilinearCatalogKind) -> BilinearCert = match kind {
+  #gaussComplex3Mul -> gauss_complex_3mul_cert(),
+  #deGrooteQuat8Mul -> de_groote_quat_8mul_cert(),
+  #karatsuba2Limb -> karatsuba_2limb_cert(),
+  #toomCook3Way -> toom_cook_3way_cert(),
+  #strassenWinograd2x2 -> strassen_winograd_2x2_cert(),
+};
+
+/// Returns all five checked-in catalog `(kind, cert)` pairs in canonical order.
+///
+/// ## Returns
+/// Array of five `(BilinearCatalogKind, BilinearCert)` pairs.
+all_bilinear_catalog_certs() -> [(BilinearCatalogKind, BilinearCert)] {
+  kinds = bilinear_catalog_all();
+  loop i {
+    initial out: [(BilinearCatalogKind, BilinearCert)] = [];
+    while i < kinds.len;
+    k = kinds[i] else #outOfBounds -> #gaussComplex3Mul;
+    out' = out.push((k, bilinear_catalog_cert(k)));
+    out
+  }
+}
+
+/// Independently verifies every checked-in catalog certificate through `verify_bilinear_cert`.
+///
+/// ## Returns
+/// `#ok([(BilinearCatalogKind, BilinearReport)])` or the first `#err(BilinearError)`.
+verify_bilinear_catalog() -> #ok([(BilinearCatalogKind, BilinearReport)]) | #err(BilinearError) {
+  all_certs = all_bilinear_catalog_certs();
+  run = loop i {
+    initial .reports: [(BilinearCatalogKind, BilinearReport)] = [];
+    initial .err: #some(BilinearError) | #none = #none;
+    while i < all_certs.len && err is #none;
+    (kind, cert) = all_certs[i] else #outOfBounds -> (#gaussComplex3Mul, gauss_complex_3mul_cert());
+    match verify_bilinear_cert(cert) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #ok(rep) -> {
+        reports' = reports.push((kind, rep));
+      },
+    };
+  };
+  match run.err { #some(e) -> #err(e), #none -> #ok(run.reports) }
+}
+
+/// Accumulates factor-vector linear combinations `sum_{e} e.value * vec[e.index]` by rank.
+///
+/// ## Params
+/// - [rank_count]: Number of bilinear multiplication ranks.
+/// - [entries]: Sparse factor entries (`u` or `v`).
+/// - [vec]: Input operand vector (`a` or `b`).
+///
+/// ## Returns
+/// Dense `[int]` array of length [rank_count].
+local eval_factor_forms(rank_count: int, entries: [FactorEntry], vec: [int]) -> [int] = loop i {
+  initial acc = fill_ints(rank_count, 0);
+  while i < entries.len;
+  e = entries[i] else #outOfBounds -> FactorEntry(rank: 0, index: 0, value: 0);
+  cur = acc[e.rank] else #outOfBounds -> 0;
+  v = vec[e.index] else #outOfBounds -> 0;
+  acc' = set_int(acc, e.rank, cur + e.value * v);
+  acc
+};
+
+/// Independently verifies [cert] and evaluates `c[k] = (sum_r W[k,r] * (U_r·a) * (V_r·b)) / D`.
+///
+/// ## Params
+/// - [cert]: Exact bilinear multiplication certificate.
+/// - [a]: Left operand vector (`a.len == cert.dim_a`).
+/// - [b]: Right operand vector (`b.len == cert.dim_b`).
+///
+/// ## Returns
+/// `#ok([int])` exact contracted output vector or `#err(BilinearCatalogError)`.
+eval_bilinear_cert_exact(cert: BilinearCert, a: [int], b: [int]) -> #ok([int])
+  | #err(BilinearCatalogError) = match verify_bilinear_cert(cert) {
+  #err(e) -> #err(#verify(e)),
+  #ok(_) -> if a.len != cert.dim_a || b.len != cert.dim_b {
+    #err(#evalDimMismatch(cert.dim_a, cert.dim_b, a.len, b.len))
+  } else {
+    u_vals = eval_factor_forms(cert.rank_count, cert.u, a);
+    v_vals = eval_factor_forms(cert.rank_count, cert.v, b);
+    numerators = loop i {
+      initial acc = fill_ints(cert.dim_c, 0);
+      while i < cert.w.len;
+      e = cert.w[i] else #outOfBounds -> FactorEntry(rank: 0, index: 0, value: 0);
+      ur = u_vals[e.rank] else #outOfBounds -> 0;
+      vr = v_vals[e.rank] else #outOfBounds -> 0;
+      cur = acc[e.index] else #outOfBounds -> 0;
+      acc' = set_int(acc, e.index, cur + e.value * (ur * vr));
+      acc
+    };
+    out = loop i {
+      initial res: [int] = [];
+      while i < numerators.len;
+      num = numerators[i] else #outOfBounds -> 0;
+      q = int_div_floor(num, cert.scale) else #divByZero -> 0;
+      res' = res.push(q);
+      res
+    };
+    #ok(out)
+  },
+};
+
+/// Packages all five catalog certificates into a verified `ZedProofArtifact` and `zed.pins` line.
+///
+/// ## Returns
+/// `#ok((artifact, pin_line))` verified cold-cache under `--replay-only`, or `#err`.
+build_bilinear_catalog_proof_artifact() -> #ok((ZedProofArtifact, Utf8String)) | #err(BilinearCatalogError) {
+  all_certs = all_bilinear_catalog_certs();
+  kv = proof_kernel_version();
+  packed = loop i {
+    initial .entries: [(Digest, ProofCacheKey, WitnessBlock)] = [];
+    initial .expected_subjects: [Digest] = [];
+    while i < all_certs.len;
+    (_, cert) = all_certs[i] else #outOfBounds -> (#gaussComplex3Mul, gauss_complex_3mul_cert());
+    subject = bilinear_cert_digest(cert);
+    payload = encode_bilinear_cert(cert);
+    block = witness_block_new(#bilinearCert, payload);
+    key = proof_cache_key_new(subject, kv, [], []);
+    expected_subjects' = expected_subjects.push(subject);
+    entries' = entries.push((subject, key, block));
+  };
+  match proof_artifact_build(kv, packed.entries) {
+    #err(e) -> #err(#replay(e)),
+    #ok(artifact) -> match format_proof_pin(proof_artifact_digest(artifact), bilinear_catalog_package()) {
+      #err(e) -> #err(#replay(e)),
+      #ok(pin) -> {
+        ctx0 = replay_context_with_required_pin(replay_context_new(), pin);
+        ctx = loop i {
+          initial c = ctx0;
+          while i < packed.expected_subjects.len;
+          subj = packed.expected_subjects[i] else #outOfBounds -> digest_zero();
+          c' = replay_context_with_expected_subject(c, subj);
+          c
+        };
+        match verify_proof_artifact_replay_only(artifact, ctx) {
+          #err(e) -> #err(#replay(e)),
+          #ok(_) -> #ok((artifact, pin)),
+        }
+      },
+    },
+  }
+}

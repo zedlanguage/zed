@@ -1,0 +1,47 @@
+//! Typed errors for certificate decoding and structural validation.
+//!
+//! Mirrors: crates/zed-verify/src/cert_error.rs 1-to-1.
+
+import verify.farkas.{FarkasError};
+
+/// Rejection reasons of the certificate codec and structural validator.
+///
+/// ## Variants
+/// - [#badMagic]: input does not start with `ZEDVCERT`.
+/// - [#unsupportedVersion(int)]: declared little-endian `u16` format version is unsupported.
+/// - [#wrongKind(int, int)]: `(expected, found)` top-level certificate kind tag mismatch.
+/// - [#truncated(int)]: byte offset where more input was required.
+/// - [#trailingBytes(int)]: byte offset of the first unexpected trailing byte.
+/// - [#nonCanonicalVarint(int)]: byte offset of an overlong LEB128 varint.
+/// - [#varintOutOfRange(int)]: byte offset of a varint exceeding 64 bits or field width.
+/// - [#nonCanonicalInt(int)]: byte offset of a non-minimal two's-complement integer.
+/// - [#invalidTag(int, int)]: `(offset, tag)` for an unrecognized enum or option tag.
+/// - [#lengthExceedsInput(int, int)]: `(offset, declared)` count exceeding remaining input.
+/// - [#initialHashMismatch]: `steps[0].before` does not match `initial`.
+/// - [#brokenChain(int)]: zero-based index of the disconnected step.
+/// - [#finalHashMismatch]: final cursor hash does not match `final_addr`.
+/// - [#unsortedMatchedNodes(int)]: step index with non-ascending matched node ids.
+/// - [#emptyFusionSet(int)]: step index whose fusion witness has an empty producer or consumer set.
+/// - [#unsortedFusionSet(int)]: step index whose fusion witness node set is not strictly ascending.
+/// - [#overlappingFusionSets(int, int)]: `(step, node)` listed as both producer and consumer.
+/// - [#linear(int, FarkasError)]: `(step, source)` for an invalid embedded linear witness.
+/// - [#nonCanonicalLawSides(int)]: step index with `< 2` or unsorted multi-side law witnesses.
+type CertError = #badMagic
+  | #unsupportedVersion(int)
+  | #wrongKind(int, int)
+  | #truncated(int)
+  | #trailingBytes(int)
+  | #nonCanonicalVarint(int)
+  | #varintOutOfRange(int)
+  | #nonCanonicalInt(int)
+  | #invalidTag(int, int)
+  | #lengthExceedsInput(int, int)
+  | #initialHashMismatch
+  | #brokenChain(int)
+  | #finalHashMismatch
+  | #unsortedMatchedNodes(int)
+  | #emptyFusionSet(int)
+  | #unsortedFusionSet(int)
+  | #overlappingFusionSets(int, int)
+  | #linear(int, FarkasError)
+  | #nonCanonicalLawSides(int);

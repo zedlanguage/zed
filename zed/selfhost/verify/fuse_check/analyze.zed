@@ -1,0 +1,474 @@
+//! Independent `O(V + E)` counted-loop and High-ZIR certificate node analyzer.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/analyze.rs
+//!
+//! Mirrors the functions of `crates/zed-verify/src/fuse_check/analyze.rs` 1-to-1. The shared data types
+//! (`CountedLoop`, `HighNode`, `AnalyzedNode`, ...) live in `verify.fuse_check.analyze_types`.
+
+import intern.interner.{StringInterner};
+
+import verify.fuse_check.analyze_high.{analyze_high_node};
+
+import verify.fuse_check.analyze_loop.{
+  find_sole_theta_in_region,
+  match_induction_step,
+  match_len_positive_guard,
+  match_source_read,
+};
+
+import verify.fuse_check.analyze_loop_uses.{body_uses_idx_outside_skip};
+
+import verify.fuse_check.analyze_types.{AnalyzedNode, CountedLoop};
+
+import verify.fuse_check.error.{FuseCheckContext, FuseCheckError, replay_mismatch};
+
+import verify.fuse_check.guards.{
+  check_region_fuse_safe,
+  const_i64_val,
+  first_impure_node,
+  proved_positive_int,
+};
+
+import verify.fuse_check.index.{VerifyIndex, idx_node_pos, idx_producer};
+
+import verify.fuse_check.index_base.{gamma_brs, node_ins, node_outs};
+
+import verify.fuse_check.roles.{ClassifiedRole, classify_loop_role};
+
+import verify.fuse_check.zir_eq.{node_empty, region_empty};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{IdSpan};
+
+/// Theta loop site under analysis, mirroring `analyze::ThetaSite`.
+///
+/// ## Fields
+/// - [rid]: Enclosing `RegionId` of the outer node.
+/// - [outer_node]: Outer node (`#gamma` guard or bare `#theta`).
+/// - [pos]: Position of [outer_node] inside [rid].
+/// - [theta_nid]: The `#theta` node.
+/// - [body]: Theta body `RegionId`.
+/// - [expected_len]: Guard length value for guarded loops.
+/// - [guard_val]: Guard selector value for guarded loops.
+/// - [override_outs]: Gamma outputs replacing the Theta accumulator outputs for guarded loops.
+struct ThetaSite {
+  rid: int,
+  outer_node: int,
+  pos: int,
+  theta_nid: int,
+  body: int,
+  expected_len: #some(int) | #none,
+  guard_val: #some(int) | #none,
+  override_outs: #some([int]) | #none,
+}
+
+/// Independently classifies a certificate-referenced node as a fuse-safe counted loop or High-ZIR op.
+///
+/// Mirrors `analyze::analyze_cert_node`, surfacing typed soundness errors on rejection.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: Active [FuseCheckContext].
+/// - [nid]: Certificate-referenced `NodeId`.
+/// - [step_idx]: Rewrite step index used in errors.
+///
+/// ## Returns
+/// `#ok(AnalyzedNode)` or `#err(FuseCheckError)`.
+analyze_cert_node(
+  m: ZirModule,
+  idx: VerifyIndex,
+  interner: StringInterner,
+  ctx: FuseCheckContext,
+  nid: int,
+  step_idx: int,
+) -> #ok(AnalyzedNode) | #err(FuseCheckError) = match first_impure_node(m, nid) {
+  #some(imp) -> #err(#impureBarrier(imp)),
+  #none -> if nid < 0 || nid >= m.nodes.len { #err(#nodeOutOfBounds(nid, m.nodes.len)) } else {
+    node = m.nodes[nid] else #outOfBounds -> node_empty();
+    rid = node.region;
+    pos = idx_node_pos(idx, nid);
+    match node.kind {
+      #gamma(branches) -> match analyze_guarded_loop(m, idx, interner, (rid, nid, pos), branches, step_idx) {
+        #err(e) -> #err(e),
+        #ok(cl) -> #ok(#loopNode(cl)),
+      },
+      #theta(body) -> {
+        site = ThetaSite(
+          rid:,
+          outer_node: nid,
+          pos:,
+          theta_nid: nid,
+          body:,
+          expected_len: #none,
+          guard_val: #none,
+          override_outs: #none,
+        );
+        match analyze_theta_core(m, idx, interner, site, step_idx) {
+          #err(e) -> #err(e),
+          // A bare Theta runs its body at least once, so its length must be provably positive.
+          #ok(cl) -> if !proved_positive_int(m, idx, cl.len_val) {
+            #err(replay_mismatch(step_idx, "bare unguarded Theta requires statically proved len >= 1"))
+          } else { #ok(#loopNode(cl)) },
+        }
+      },
+      #prim(op) -> match analyze_high_node(m, idx, ctx, rid, nid, pos, op, step_idx) {
+        #err(e) -> #err(e),
+        #ok(hn) -> #ok(#highNode(hn)),
+      },
+      _ -> #err(
+        replay_mismatch(
+          step_idx,
+          "certificate references a node that is neither a counted loop nor a fusible High-ZIR op",
+        ),
+      ),
+    }
+  },
+};
+
+/// Tests whether every node of [reg] is a `#return`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [reg]: Inspected [Region].
+///
+/// ## Returns
+/// `true` iff all nodes exist and are `#return`.
+local all_return_nodes(m: ZirModule, reg: Region) -> bool = loop i {
+  initial ok = true;
+  while i < reg.nodes.len && ok;
+  n = reg.nodes[i] else #outOfBounds -> -1;
+  nd = m.nodes[n] else #outOfBounds -> node_empty();
+  // An out-of-bounds node counts as a mismatch, like `nodes.get(n)` returning `None`.
+  ok' = n >= 0 && n < m.nodes.len && nd.kind is #returnNode;
+  ok
+};
+
+/// Tests element-wise equality of two `ValueId` lists.
+///
+/// ## Params
+/// - [a]: Left list.
+/// - [b]: Right list.
+///
+/// ## Returns
+/// `true` iff both lists have equal length and elements.
+local ids_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial ok = true;
+    while i < a.len && ok;
+    x = a[i] else #outOfBounds -> -1;
+    y = b[i] else #outOfBounds -> -2;
+    ok' = x == y;
+    ok
+  }
+};
+
+/// Validates a length-guarded loop `#gamma(0 < len) { empty | theta }` and analyzes its inner Theta.
+///
+/// Mirrors `analyze::analyze_guarded_loop`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [interner]: Symbol [StringInterner].
+/// - [at]: `(rid, gamma NodeId, pos)` of the guard.
+/// - [branches]: Gamma branch span.
+/// - [step_idx]: Rewrite step index.
+///
+/// ## Returns
+/// `#ok(CountedLoop)` or `#err(FuseCheckError)`.
+local analyze_guarded_loop(
+  m: ZirModule,
+  idx: VerifyIndex,
+  interner: StringInterner,
+  at: (int, int, int),
+  branches: IdSpan,
+  step_idx: int,
+) -> #ok(CountedLoop) | #err(FuseCheckError) {
+  (_rid, gamma_nid, _pos) = at;
+  brs = gamma_brs(m, branches);
+  g_in = node_ins(m, gamma_nid);
+  sel = g_in[0] else #outOfBounds -> -1;
+  if brs.len != 2 || g_in.len != 1 {
+    #err(replay_mismatch(step_idx, "guarded loop Gamma must have 2 branches and 1 selector"))
+  } else {
+    match idx_producer(idx, sel) {
+      #none -> #err(replay_mismatch(step_idx, "guarded loop selector is not a node output")),
+      #some(cond_nid) -> match match_len_positive_guard(m, idx, cond_nid) {
+        #none -> #err(replay_mismatch(step_idx, "missing 0 < len loop guard")),
+        #some(expected_len) -> analyze_guard_branches(
+          m,
+          idx,
+          interner,
+          at,
+          (brs, sel, expected_len),
+          step_idx,
+        ),
+      },
+    }
+  }
+}
+
+/// Checks the empty/loop branch shapes of a guarded loop and analyzes the sole inner Theta.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [interner]: Symbol [StringInterner].
+/// - [at]: `(rid, gamma NodeId, pos)` of the guard.
+/// - [g]: `(branches, selector ValueId, expected len ValueId)`.
+/// - [step_idx]: Rewrite step index.
+///
+/// ## Returns
+/// `#ok(CountedLoop)` or `#err(FuseCheckError)`.
+local analyze_guard_branches(
+  m: ZirModule,
+  idx: VerifyIndex,
+  interner: StringInterner,
+  at: (int, int, int),
+  g: ([int], int, int),
+  step_idx: int,
+) -> #ok(CountedLoop) | #err(FuseCheckError) {
+  (rid, gamma_nid, pos) = at;
+  (brs, sel, expected_len) = g;
+  g_outs = node_outs(m, gamma_nid);
+  e_id = brs[0] else #outOfBounds -> -1;
+  l_id = brs[1] else #outOfBounds -> -1;
+  empty_br = m.regions[e_id] else #outOfBounds -> region_empty();
+  loop_br = m.regions[l_id] else #outOfBounds -> region_empty();
+  if e_id < 0 || e_id >= m.regions.len || l_id < 0 || l_id >= m.regions.len {
+    #err(replay_mismatch(step_idx, "missing empty or loop branch"))
+  } else if empty_br.params.len != 0
+    || loop_br.params.len != 0
+    || empty_br.results.len != g_outs.len
+    || loop_br.results.len != g_outs.len
+    || !all_return_nodes(m, empty_br) {
+    #err(replay_mismatch(step_idx, "guarded loop empty/loop branch shape mismatch"))
+  } else {
+    match find_sole_theta_in_region(m, loop_br) {
+      #none -> #err(replay_mismatch(step_idx, "loop branch lacks sole Theta")),
+      #some(st) -> {
+        t_outs = node_outs(m, st.theta_nid);
+        // The loop branch must forward exactly the Theta accumulator outputs (all but the index).
+        if t_outs.len != g_outs.len + 1 || !ids_eq(loop_br.results, t_outs.slice(1, t_outs.len)) {
+          #err(replay_mismatch(step_idx, "loop branch results do not forward Theta accumulators"))
+        } else {
+          site = ThetaSite(
+            rid:,
+            outer_node: gamma_nid,
+            pos:,
+            theta_nid: st.theta_nid,
+            body: st.body,
+            expected_len: #some(expected_len),
+            guard_val: #some(sel),
+            override_outs: #some(g_outs),
+          );
+          match analyze_theta_core(m, idx, interner, site, step_idx) {
+            #err(e) -> #err(e),
+            #ok(cl) -> if !ids_eq(empty_br.results, cl.acc_inits) {
+              #err(replay_mismatch(step_idx, "empty branch results do not match Theta initial accumulators"))
+            } else { #ok(cl) },
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Validates the Theta header `(0, inits..) -> (cont, i + 1, nexts..)`.
+///
+/// Mirrors `analyze::validate_theta_header`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [site]: Analyzed [ThetaSite].
+/// - [step_idx]: Rewrite step index.
+///
+/// ## Returns
+/// `#ok((theta inputs, theta outputs, body Region))` or `#err(#replayMismatch)`.
+local validate_theta_header(m: ZirModule, idx: VerifyIndex, site: ThetaSite, step_idx: int) -> #ok(
+  ([int], [int], Region),
+)
+  | #err(FuseCheckError) {
+  t_in = node_ins(m, site.theta_nid);
+  t_out = node_outs(m, site.theta_nid);
+  reg = m.regions[site.body] else #outOfBounds -> region_empty();
+  in0 = t_in[0] else #outOfBounds -> -1;
+  zero_init = match const_i64_val(m, idx, in0) { #some(c) -> c == 0, #none -> false };
+  if site.body < 0 || site.body >= m.regions.len {
+    #err(replay_mismatch(step_idx, "missing Theta body region"))
+  } else if t_in.len < 2 || reg.params.len != t_in.len || reg.results.len != t_in.len + 1 || !zero_init {
+    #err(replay_mismatch(step_idx, "Theta header is not a zero-initialized counted loop"))
+  } else { #ok((t_in, t_out, reg)) }
+}
+
+/// Analyzes a validated Theta: induction, source read, builder role, fuse safety, and edge facts.
+///
+/// Mirrors `analyze::analyze_theta_core`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [interner]: Symbol [StringInterner].
+/// - [site]: Analyzed [ThetaSite].
+/// - [step_idx]: Rewrite step index.
+///
+/// ## Returns
+/// `#ok(CountedLoop)` or `#err(FuseCheckError)`.
+local analyze_theta_core(
+  m: ZirModule,
+  idx: VerifyIndex,
+  interner: StringInterner,
+  site: ThetaSite,
+  step_idx: int,
+) -> #ok(CountedLoop) | #err(FuseCheckError) = match validate_theta_header(m, idx, site, step_idx) {
+  #err(e) -> #err(e),
+  #ok(hdr) -> {
+    (t_in, t_out, reg) = hdr;
+    match extract_theta_induction_and_source(m, idx, site, reg, step_idx) {
+      #err(e) -> #err(e),
+      #ok(parts) -> {
+        // Slot 0 is the induction variable; slots 1.. are accumulators (results carry `cont` first).
+        acc_params = reg.params.slice(1, reg.params.len);
+        acc_inits = t_in.slice(1, t_in.len);
+        acc_nexts = reg.results.slice(2, reg.results.len);
+        out_vals = match site.override_outs { #some(o) -> o, #none -> t_out.slice(1, t_out.len) };
+        is_guarded = match site.expected_len { #some(_e) -> true, #none -> false };
+        match classify_loop_role(
+          m,
+          idx,
+          interner,
+          site.outer_node,
+          site.body,
+          is_guarded,
+          acc_params,
+          acc_inits,
+          acc_nexts,
+        ) {
+          #err(e) -> #err(e),
+          #ok(cr) -> finish_counted_loop(
+            m,
+            idx,
+            site,
+            (reg, parts, cr),
+            (acc_params, acc_inits, acc_nexts, out_vals),
+            step_idx,
+          ),
+        }
+      },
+    }
+  },
+};
+
+/// Induction and source-read parts `(len_val, src, elem_get_nid, elem_val, src_internal_uses, skip_nodes)`.
+type InductionParts = (int, int, int, int, int, [int]);
+
+/// Runs the fuse-safety scan and assembles the [CountedLoop] record.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [site]: Analyzed [ThetaSite].
+/// - [pc]: `(body Region, InductionParts, classified role)`.
+/// - [accs]: `(acc_params, acc_inits, acc_nexts, out_vals)`.
+/// - [step_idx]: Rewrite step index.
+///
+/// ## Returns
+/// `#ok(CountedLoop)` or `#err(FuseCheckError)`.
+local finish_counted_loop(
+  m: ZirModule,
+  idx: VerifyIndex,
+  site: ThetaSite,
+  pc: (Region, InductionParts, ClassifiedRole),
+  accs: ([int], [int], [int], [int]),
+  step_idx: int,
+) -> #ok(CountedLoop) | #err(FuseCheckError) {
+  (reg, parts, cr) = pc;
+  (acc_params, acc_inits, acc_nexts, out_vals) = accs;
+  (len_val, src, elem_get_nid, elem_val, src_internal_uses, skip_nodes) = parts;
+  (role, allowed_prims0, allowed_else, allow_inner) = cr;
+  // The source element read is always an allowed special primitive.
+  allowed_prims = allowed_prims0.push(elem_get_nid);
+  match check_region_fuse_safe(m, idx, site.body, allowed_prims, allowed_else, allow_inner, step_idx) {
+    #err(e) -> #err(e),
+    #ok -> {
+      acc_facts = loop i {
+        initial fs: [EdgeFact] = [];
+        while i < out_vals.len;
+        v = out_vals[i] else #outOfBounds -> -1;
+        fs' = fs.push(m.edge_facts[v] else #outOfBounds -> edge_fact_unknown());
+        fs
+      };
+      idx_param = reg.params[0] else #outOfBounds -> -1;
+      #ok(
+        CountedLoop(
+          region: site.rid,
+          outer_node: site.outer_node,
+          pos_in_region: site.pos,
+          theta_body: site.body,
+          src:,
+          len_val:,
+          guard_val: site.guard_val,
+          is_guarded: match site.expected_len { #some(_e) -> true, #none -> false },
+          elem_val:,
+          uses_idx_in_body: body_uses_idx_outside_skip(m, site.body, idx_param, skip_nodes),
+          skip_nodes:,
+          acc_params:,
+          acc_inits:,
+          acc_nexts:,
+          acc_facts:,
+          out_vals:,
+          src_internal_uses:,
+          role:,
+        ),
+      )
+    },
+  }
+}
+
+/// Matches the `i + 1 < len` induction step and the single loop-invariant source read.
+///
+/// Mirrors `analyze::extract_theta_induction_and_source`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [site]: Analyzed [ThetaSite].
+/// - [reg]: Theta body [Region].
+/// - [step_idx]: Rewrite step index.
+///
+/// ## Returns
+/// `#ok(InductionParts)` or `#err(#replayMismatch)`.
+local extract_theta_induction_and_source(
+  m: ZirModule,
+  idx: VerifyIndex,
+  site: ThetaSite,
+  reg: Region,
+  step_idx: int,
+) -> #ok(InductionParts) | #err(FuseCheckError) {
+  idx_param = reg.params[0] else #outOfBounds -> -1;
+  match match_induction_step(m, idx, site.body, reg, idx_param) {
+    #none -> #err(replay_mismatch(step_idx, "Theta induction step is not i + 1 < len")),
+    #some(ind) -> {
+      len_mismatch = match site.expected_len { #some(exp) -> exp != ind.len_val, #none -> false };
+      if len_mismatch {
+        #err(replay_mismatch(step_idx, "Theta bound does not match empty-guard length"))
+      } else {
+        match match_source_read(m, idx, site.body, reg, idx_param, ind.len_val) {
+          #none -> #err(replay_mismatch(step_idx, "Theta body lacks single loop-invariant source read")),
+          #some(sr) -> {
+            skip0 = [sr.elem_get_nid, ind.next_i_nid, ind.cont_nid];
+            // The constant `1` node is skipped only when the step uses a dedicated one.
+            skip_nodes = match ind.one_nid { #some(o) -> skip0.push(o), #none -> skip0 };
+            #ok((ind.len_val, sr.src, sr.elem_get_nid, sr.elem_val, sr.src_internal_uses, skip_nodes))
+          },
+        }
+      }
+    },
+  }
+}

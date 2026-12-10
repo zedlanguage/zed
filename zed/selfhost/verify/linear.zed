@@ -1,0 +1,286 @@
+//! Exact sparse linear inequality rows, linear problems, and the 3-opcode Farkas / Gomory-Chvatal linear
+//! contradiction certificate (`LinearCert`).
+//!
+//! Mirrors: crates/zed-verify/src/linear.rs 1-to-1. Every row denotes
+//! $\sum_i c_i \cdot x[\text{var}_i] \le \text{bound}$ over exact integers. Rational-coefficient constraints
+//! are scaled through the positive `lcm` of all denominators using live `num.rat.Rat`.
+
+import num.rat.{Rat};
+
+import verify.codec_int.{int_div_floor, int_lcm, rat_den_zed, rat_num_zed};
+
+/// Value domain of one linear variable.
+///
+/// ## Variants
+/// - [#intDom]: integer-valued variable (eligible for Gomory-Chvatal tightening).
+/// - [#ratDom]: rational-valued variable (only positive linear combination is sound).
+type VarDomain = #intDom | #ratDom;
+
+/// Returns the canonical wire tag byte for [domain] (`0` for `#intDom`, `1` for `#ratDom`).
+domain_tag(domain: VarDomain) -> int = match domain { #intDom -> 0, #ratDom -> 1 };
+
+/// One sparse term `coeff * x[var]`.
+///
+/// ## Fields
+/// - [var]: zero-based variable index into [LinearProblem]'s `domains`.
+/// - [coeff]: exact nonzero arbitrary-precision integer coefficient.
+struct LinearTerm { var: int, coeff: int }
+
+/// One integer pair `(var, coeff)` used to construct a [LinearIneq].
+///
+/// ## Fields
+/// - [var]: variable index.
+/// - [coeff]: integer coefficient.
+struct IntVarPair { var: int, coeff: int }
+
+/// One rational pair `(var, coeff)` used by [linear_ineq_from_rat_pairs].
+///
+/// ## Fields
+/// - [var]: variable index.
+/// - [coeff]: exact live [Rat] coefficient.
+struct RatVarPair { var: int, coeff: Rat }
+
+/// Canonical sparse inequality $\sum_i c_i \cdot x[\text{var}_i] \le \text{bound}$.
+///
+/// ## Fields
+/// - [terms]: strictly ascending nonzero sparse terms.
+/// - [bound]: exact integer right-hand side.
+struct LinearIneq { terms: [LinearTerm], bound: int }
+
+/// Structural defect in a premise or goal row.
+///
+/// ## Variants
+/// - [#unsortedOrDuplicateVar(int)]: zero-based term position repeating or preceding prior var.
+/// - [#zeroCoefficient(int)]: zero-based term position carrying a zero coefficient.
+/// - [#varOutOfRange(int)]: offending variable index outside the declared domain table.
+type RowDefect = #unsortedOrDuplicateVar(int) | #zeroCoefficient(int) | #varOutOfRange(int);
+
+/// Optional goal inequality for [LinearProblem].
+type OptLinearIneq = #none | #some(LinearIneq);
+
+/// Linear constraint store cited by a [FarkasCert].
+///
+/// ## Fields
+/// - [domains]: value domain of every variable `x[0..domains.len]`.
+/// - [premises]: premise inequalities cited by `#premise(id)`.
+/// - [goal]: optional target inequality refuted via `#negatedGoal`.
+struct LinearProblem { domains: [VarDomain], premises: [LinearIneq], goal: OptLinearIneq }
+
+/// Optional positive tightening divisor for [Combine].
+type OptInt = #none | #some(int);
+
+/// Strictly positive exact combination `w1 * row[r1] + w2 * row[r2]` with optional Gomory-Chvatal
+/// divide-and-floor tightening by [divisor].
+///
+/// ## Fields
+/// - [w1]: strictly positive weight of `row[r1]`.
+/// - [r1]: earlier step index of the first row.
+/// - [w2]: strictly positive weight of `row[r2]`.
+/// - [r2]: earlier step index of the second row (may equal [r1]).
+/// - [divisor]: optional strictly positive integer tightening divisor.
+struct Combine { w1: int, r1: int, w2: int, r2: int, divisor: OptInt }
+
+/// One opcode of the 3-opcode linear contradiction certificate.
+///
+/// ## Variants
+/// - [#premise(int)]: cites `problem.premises[id]`.
+/// - [#negatedGoal]: cites the integer negation `-a * x <= -b - 1` of the goal.
+/// - [#combine(Combine)]: positive combination plus optional tightening of two earlier rows.
+type FarkasStep = #premise(int) | #negatedGoal | #combine(Combine);
+
+/// Ordered 3-opcode linear contradiction certificate whose final row must be `0 <= b`, `b < 0`.
+///
+/// ## Fields
+/// - [steps]: topologically ordered steps (every reference points strictly backward).
+struct FarkasCert { steps: [FarkasStep] }
+
+/// Design-level alias for [FarkasCert].
+type LinearCert = FarkasCert;
+
+/// Returns an empty [LinearIneq] representing `0 <= 0`.
+linear_ineq_default() -> LinearIneq = LinearIneq(terms: [], bound: 0);
+
+/// Returns a constant [LinearIneq] representing `0 <= bound`.
+ineq_const(bound: int) -> LinearIneq = LinearIneq(terms: [], bound:);
+
+/// Returns a single-variable [LinearIneq] `coeff * x[var] <= bound`.
+ineq_single(var: int, coeff: int, bound: int) -> LinearIneq = LinearIneq(
+  terms: if coeff == 0 then [] else [LinearTerm(var:, coeff:)],
+  bound:,
+);
+
+/// Returns an empty [LinearProblem] with zero variables, zero premises, and no goal.
+linear_problem_default() -> LinearProblem = LinearProblem(domains: [], premises: [], goal: #none);
+
+/// Returns an empty [FarkasCert] with zero steps.
+farkas_cert_default() -> FarkasCert = FarkasCert(steps: []);
+
+/// Builds a [LinearIneq] from `(var, coeff)` pairs without canonicalizing.
+linear_ineq_from_pairs(pairs: [IntVarPair], bound: int) -> LinearIneq {
+  terms = loop i {
+    initial .out: [LinearTerm] = [];
+    while i < pairs.len;
+    p = pairs[i] else #outOfBounds -> IntVarPair(var: 0, coeff: 0);
+    out' = out.push(LinearTerm(var: p.var, coeff: p.coeff));
+  }.out;
+  LinearIneq(terms:, bound:)
+}
+
+/// Scales live rational [r] by common denominator [scale] to an exact integer.
+local scale_rat_by(r: Rat, scale: int) -> int {
+  factor = int_div_floor(scale, rat_den_zed(r)) else #divByZero -> 1;
+  rat_num_zed(r) * factor
+}
+
+/// Builds an equivalent exact integer [LinearIneq] from live rational `(var, coeff)` pairs and a rational
+/// [bound] by scaling through the positive `lcm` of all denominators.
+linear_ineq_from_rat_pairs(pairs: [RatVarPair], bound: Rat) -> LinearIneq {
+  scale = loop i {
+    initial .acc = rat_den_zed(bound);
+    while i < pairs.len;
+    p = pairs[i] else #outOfBounds -> RatVarPair(var: 0, coeff: bound);
+    acc' = int_lcm(acc, rat_den_zed(p.coeff));
+  }.acc;
+  terms = loop i {
+    initial .out: [LinearTerm] = [];
+    while i < pairs.len;
+    p = pairs[i] else #outOfBounds -> RatVarPair(var: 0, coeff: bound);
+    out' = out.push(LinearTerm(var: p.var, coeff: scale_rat_by(p.coeff, scale)));
+  }.out;
+  LinearIneq(terms:, bound: scale_rat_by(bound, scale))
+}
+
+/// Returns `true` when [row] is the trivially false constant `0 <= b` with `b < 0`.
+linear_ineq_is_contradiction(row: LinearIneq) -> bool = row.terms.len == 0 && row.bound < 0;
+
+/// Checks exact structural equality of two [LinearIneq] rows.
+ineq_eq(a: LinearIneq, b: LinearIneq) -> bool {
+  if a.bound != b.bound || a.terms.len != b.terms.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < a.terms.len && eq;
+      ta = a.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+      tb = b.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+      if ta.var != tb.var || ta.coeff != tb.coeff {
+        eq' = false;
+      };
+    }.eq
+  }
+}
+
+/// Checks exact structural equality of two [LinearProblem] instances.
+linear_problem_eq(a: LinearProblem, b: LinearProblem) -> bool {
+  if a.domains.len != b.domains.len || a.premises.len != b.premises.len { false } else {
+    dom_ok = loop i {
+      initial .eq = true;
+      while i < a.domains.len && eq;
+      da = a.domains[i] else #outOfBounds -> #intDom;
+      db = b.domains[i] else #outOfBounds -> #intDom;
+      if domain_tag(da) != domain_tag(db) {
+        eq' = false;
+      };
+    }.eq;
+    if !dom_ok { false } else {
+      prem_ok = loop i {
+        initial .eq = true;
+        while i < a.premises.len && eq;
+        pa = a.premises[i] else #outOfBounds -> linear_ineq_default();
+        pb = b.premises[i] else #outOfBounds -> linear_ineq_default();
+        if !ineq_eq(pa, pb) {
+          eq' = false;
+        };
+      }.eq;
+      if !prem_ok { false } else {
+        match a.goal {
+          #none -> match b.goal { #none -> true, #some(_) -> false },
+          #some(ga) -> match b.goal { #none -> false, #some(gb) -> ineq_eq(ga, gb) },
+        }
+      }
+    }
+  }
+}
+
+/// Constructs a pure positive linear combination step `w1 * row[r1] + w2 * row[r2]`.
+farkas_step_add_scaled(w1: int, r1: int, w2: int, r2: int) -> FarkasStep = #combine(
+  Combine(w1:, r1:, w2:, r2:, divisor: #none),
+);
+
+/// Constructs a single-row Gomory-Chvatal divide-and-floor tightening of [row] by [divisor].
+farkas_step_gomory_cut(row: int, divisor: int) -> FarkasStep = #combine(
+  Combine(w1: 1, r1: row, w2: 1, r2: row, divisor: #some(divisor * 2)),
+);
+
+/// Checks that [row] is canonical (strictly ascending vars, nonzero coeffs) and references only variables in
+/// `0..<var_count`.
+check_row(row: LinearIneq, var_count: int) -> #ok | RowDefect {
+  st = loop i {
+    initial has_prev = false;
+    initial prev_var = 0;
+    initial .err: #ok | RowDefect = #ok;
+    while i < row.terms.len && match err { #ok -> true, _ -> false };
+    term = row.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+    if term.var < 0 || term.var >= var_count {
+      err' = #varOutOfRange(term.var);
+    } else if has_prev && term.var <= prev_var {
+      err' = #unsortedOrDuplicateVar(i);
+    } else if term.coeff == 0 {
+      err' = #zeroCoefficient(i);
+    } else {
+      has_prev' = true;
+      prev_var' = term.var;
+    };
+  };
+  st.err
+}
+
+/// Computes `w1 * a + w2 * b` via a single sparse merge in $O(\text{nnz}(a) + \text{nnz}(b))$, dropping
+/// cancelled zero terms so the resulting row stays canonical.
+weighted_sum(w1: int, a: LinearIneq, w2: int, b: LinearIneq) -> LinearIneq {
+  na = a.terms.len;
+  nb = b.terms.len;
+  terms = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [LinearTerm] = [];
+    while i < na || j < nb;
+    if i < na && j < nb {
+      ta = a.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+      tb = b.terms[j] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+      if ta.var == tb.var {
+        c = w1 * ta.coeff + w2 * tb.coeff;
+        if c != 0 {
+          out' = out.push(LinearTerm(var: ta.var, coeff: c));
+        };
+        i' = i + 1;
+        j' = j + 1;
+      } else if ta.var < tb.var {
+        c = w1 * ta.coeff;
+        if c != 0 {
+          out' = out.push(LinearTerm(var: ta.var, coeff: c));
+        };
+        i' = i + 1;
+      } else {
+        c = w2 * tb.coeff;
+        if c != 0 {
+          out' = out.push(LinearTerm(var: tb.var, coeff: c));
+        };
+        j' = j + 1;
+      };
+    } else if i < na {
+      ta = a.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+      c = w1 * ta.coeff;
+      if c != 0 {
+        out' = out.push(LinearTerm(var: ta.var, coeff: c));
+      };
+      i' = i + 1;
+    } else {
+      tb = b.terms[j] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+      c = w2 * tb.coeff;
+      if c != 0 {
+        out' = out.push(LinearTerm(var: tb.var, coeff: c));
+      };
+      j' = j + 1;
+    };
+  }.out;
+  LinearIneq(terms:, bound: w1 * a.bound + w2 * b.bound)
+}

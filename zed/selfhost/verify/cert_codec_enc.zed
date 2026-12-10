@@ -1,0 +1,401 @@
+//! Canonical binary writers, tag encoders, BLAKE3 digest helpers, and canonical multi-side law constructor.
+//!
+//! Mirrors: crates/zed-verify/src/cert_codec.rs (encoding half, kept separate from `cert_decode` so the
+//! module import graph stays strictly acyclic).
+
+import hash.digest.{Digest, digest_cmp, digest_zero};
+
+import hash.hasher.{hasher_hash_bytes};
+
+import verify.cert.{
+  AlgebraLawId,
+  BuilderKind,
+  DomainFactKind,
+  FusionCert,
+  LawJust,
+  LawMultiJust,
+  LinearWitness,
+  RewriteStep,
+  StepJustification,
+  VerifyCert,
+  algebra_law_number,
+  linear_witness_default,
+};
+
+import verify.codec.{
+  Writer,
+  writer_count,
+  writer_digest,
+  writer_header,
+  writer_int,
+  writer_into_bytes,
+  writer_tag,
+  writer_u32v,
+};
+
+import verify.linear.{FarkasCert, FarkasStep, LinearIneq, LinearProblem, LinearTerm, VarDomain};
+
+import zir.arr.{get_int};
+
+/// Leading 8-byte ASCII magic (`b"ZEDVCERT"`) of every encoded certificate.
+///
+/// ## Returns
+/// `[90, 69, 68, 86, 67, 69, 82, 84]`.
+cert_magic() -> [int] = [90, 69, 68, 86, 67, 69, 82, 84];
+
+/// Kind tag (`1`) of an encoded [VerifyCert].
+///
+/// ## Returns
+/// Tag integer `1`.
+kind_verify_cert() -> int = 1;
+
+/// Kind tag (`2`) of an encoded [LinearWitness].
+///
+/// ## Returns
+/// Tag integer `2`.
+kind_linear_witness() -> int = 2;
+
+/// Initializes a [Writer] with the canonical header: `ZEDVCERT` + LE `u16` version + [kind].
+///
+/// ## Params
+/// - [kind]: top-level certificate kind tag.
+///
+/// ## Returns
+/// [Writer] seeded with the 11-byte certificate header.
+write_cert_header(kind: int) -> Writer = writer_header(kind);
+
+/// Encodes [domain] as its canonical wire tag (`0 = Int`, `1 = Rat`).
+///
+/// ## Params
+/// - [domain]: variable domain.
+///
+/// ## Returns
+/// Canonical byte tag (`0` or `1`).
+domain_tag(domain: VarDomain) -> int = match domain { #intDom -> 0, #ratDom -> 1 };
+
+/// Encodes [kind] as its canonical wire tag (`0..=3`).
+///
+/// ## Params
+/// - [kind]: domain-fact elision kind.
+///
+/// ## Returns
+/// Canonical byte tag in `0..=3`.
+fact_tag(kind: DomainFactKind) -> int = match kind {
+  #boundsCheck -> 0,
+  #overflowCheck -> 1,
+  #divByZeroCheck -> 2,
+  #congruenceElision -> 3,
+};
+
+/// Encodes [kind] as its canonical wire tag (`0..=4`).
+///
+/// ## Params
+/// - [kind]: Weld builder kind.
+///
+/// ## Returns
+/// Canonical byte tag in `0..=4`.
+builder_tag(kind: BuilderKind) -> int = match kind {
+  #appender -> 0,
+  #merger -> 1,
+  #dictMerger -> 2,
+  #groupMerger -> 3,
+  #vecMerger -> 4,
+};
+
+/// Writes a varint-counted sequence of `u32` node ids onto [w].
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [ids]: non-negative node identifiers.
+///
+/// ## Returns
+/// Updated [Writer].
+write_ids(w: Writer, ids: [int]) -> Writer {
+  w0 = writer_count(w, ids.len);
+  loop i {
+    initial .cur = w0;
+    while i < ids.len;
+    cur' = writer_u32v(cur, get_int(ids, i, 0));
+  }.cur
+}
+
+/// Writes one [LinearIneq] onto [w].
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [row]: sparse inequality to serialize.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_ineq(w: Writer, row: LinearIneq) -> Writer {
+  w0 = writer_count(w, row.terms.len);
+  w1 = loop i {
+    initial .cur = w0;
+    while i < row.terms.len;
+    t = row.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+    c1 = writer_u32v(cur, t.var);
+    cur' = writer_int(c1, t.coeff);
+  }.cur;
+  writer_int(w1, row.bound)
+}
+
+/// Writes a [LinearProblem] onto [w].
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [problem]: linear constraint store.
+///
+/// ## Returns
+/// Updated [Writer].
+write_problem(w: Writer, problem: LinearProblem) -> Writer {
+  w0 = writer_count(w, problem.domains.len);
+  w1 = loop i {
+    initial .cur = w0;
+    while i < problem.domains.len;
+    def_dom: VarDomain = #intDom;
+    d: VarDomain = problem.domains[i] else #outOfBounds -> def_dom;
+    cur' = writer_tag(cur, domain_tag(d));
+  }.cur;
+  w2 = writer_count(w1, problem.premises.len);
+  w3 = loop i {
+    initial .cur = w2;
+    while i < problem.premises.len;
+    row = problem.premises[i] else #outOfBounds -> LinearIneq(terms: [], bound: 0);
+    cur' = write_ineq(cur, row);
+  }.cur;
+  match problem.goal { #none -> writer_tag(w3, 0), #some(g) -> write_ineq(writer_tag(w3, 1), g) }
+}
+
+/// Writes a 3-opcode [FarkasCert] onto [w].
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [cert]: linear contradiction certificate.
+///
+/// ## Returns
+/// Updated [Writer].
+write_farkas(w: Writer, cert: FarkasCert) -> Writer {
+  w0 = writer_count(w, cert.steps.len);
+  loop i {
+    initial .cur = w0;
+    while i < cert.steps.len;
+    def_step: FarkasStep = #negatedGoal;
+    step: FarkasStep = cert.steps[i] else #outOfBounds -> def_step;
+    cur' = match step {
+      #premise(id) -> writer_u32v(writer_tag(cur, 0), id),
+      #negatedGoal -> writer_tag(cur, 1),
+      #combine(c) -> {
+        c1 = writer_tag(cur, 2);
+        c2 = writer_int(c1, c.w1);
+        c3 = writer_u32v(c2, c.r1);
+        c4 = writer_int(c3, c.w2);
+        c5 = writer_u32v(c4, c.r2);
+        match c.divisor { #none -> writer_tag(c5, 0), #some(d) -> writer_int(writer_tag(c5, 1), d) }
+      },
+    };
+  }.cur
+}
+
+/// Writes a [LinearWitness] (problem + Farkas cert) onto [w].
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [witness]: linear witness.
+///
+/// ## Returns
+/// Updated [Writer].
+write_linear(w: Writer, witness: LinearWitness) -> Writer = write_farkas(
+  write_problem(w, witness.problem),
+  witness.cert,
+);
+
+/// Writes a [FusionCert] onto [w].
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [fusion]: Weld fusion witness.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_fusion(w: Writer, fusion: FusionCert) -> Writer {
+  w0 = writer_tag(w, builder_tag(fusion.builder));
+  w1 = write_ids(w0, fusion.producers);
+  w2 = write_ids(w1, fusion.consumers);
+  writer_u32v(w2, fusion.fused)
+}
+
+/// Writes one [RewriteStep] onto [w].
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [step]: rewrite step.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_step(w: Writer, step: RewriteStep) -> Writer {
+  w0 = writer_digest(w, step.before);
+  w1 = writer_digest(w0, step.after);
+  w2 = write_ids(w1, step.matched);
+  match step.justification {
+    #justLaw(j) -> {
+      w3 = writer_tag(writer_tag(w2, 0), algebra_law_number(j.law_id));
+      match j.side { #none -> writer_tag(w3, 0), #some(lw) -> write_linear(writer_tag(w3, 1), lw) }
+    },
+    #justDomainFact(j) -> {
+      w3 = writer_tag(writer_tag(w2, 1), fact_tag(j.kind));
+      write_linear(w3, j.witness)
+    },
+    #justFusion(f) -> write_fusion(writer_tag(w2, 2), f),
+    #justLawMulti(j) -> {
+      w3 = writer_count(writer_tag(writer_tag(w2, 3), algebra_law_number(j.law_id)), j.sides.len);
+      loop i {
+        initial .cur = w3;
+        while i < j.sides.len;
+        lw = j.sides[i] else #outOfBounds -> linear_witness_default();
+        cur' = write_linear(cur, lw);
+      }.cur
+    },
+  }
+}
+
+/// Encodes [cert] into its unique canonical byte string.
+///
+/// Mirrors `crates/zed-verify/src/cert_codec.rs::encode_verify_cert`.
+///
+/// ## Params
+/// - [cert]: rewrite certificate to encode.
+///
+/// ## Returns
+/// Canonical byte array.
+encode_verify_cert(cert: VerifyCert) -> [int] {
+  w0 = write_cert_header(kind_verify_cert());
+  w1 = writer_digest(w0, cert.initial_addr);
+  w2 = writer_digest(w1, cert.final_addr);
+  w3 = writer_count(w2, cert.steps.len);
+  w4 = loop i {
+    initial .cur = w3;
+    while i < cert.steps.len;
+    def_step = RewriteStep(
+      before: digest_zero(),
+      after: digest_zero(),
+      matched: [],
+      justification: #justLaw(LawJust(law_id: #identityReindex, side: #none)),
+    );
+    s = cert.steps[i] else #outOfBounds -> def_step;
+    cur' = write_step(cur, s);
+  }.cur;
+  writer_into_bytes(w4)
+}
+
+/// Computes the canonical `Domain::Cert` BLAKE3 digest of [cert]'s canonical encoding.
+///
+/// Mirrors `crates/zed-verify/src/cert_codec.rs::verify_cert_digest`.
+///
+/// ## Params
+/// - [cert]: rewrite certificate.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+verify_cert_digest(cert: VerifyCert) -> Digest = hasher_hash_bytes(#cert, encode_verify_cert(cert));
+
+/// Encodes a standalone [LinearWitness] into its unique canonical byte string.
+///
+/// Mirrors `crates/zed-verify/src/cert_codec.rs::encode_linear_witness`.
+///
+/// ## Params
+/// - [witness]: linear witness to encode.
+///
+/// ## Returns
+/// Canonical byte array.
+encode_linear_witness(witness: LinearWitness) -> [int] {
+  w0 = write_cert_header(kind_linear_witness());
+  writer_into_bytes(write_linear(w0, witness))
+}
+
+/// Computes the canonical `Domain::Cert` BLAKE3 digest of [witness]'s canonical encoding.
+///
+/// Mirrors `crates/zed-verify/src/cert_codec.rs::linear_witness_digest`.
+///
+/// ## Params
+/// - [witness]: linear witness.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+linear_witness_digest(witness: LinearWitness) -> Digest = hasher_hash_bytes(
+  #cert,
+  encode_linear_witness(witness),
+);
+
+/// Keyed `(digest, witness)` pair used for sorting and deduplicating multi-side law witnesses.
+///
+/// ## Fields
+/// - [digest]: canonical witness digest.
+/// - [witness]: associated [LinearWitness].
+local struct KeyedWitness { digest: Digest, witness: LinearWitness }
+
+/// Inserts [item] into sorted deduplicated array [sorted] by strictly ascending `digest`.
+///
+/// ## Params
+/// - [sorted]: existing strictly ascending keyed witnesses.
+/// - [item]: candidate keyed witness.
+///
+/// ## Returns
+/// Updated strictly ascending keyed witness list.
+local insert_keyed_unique(sorted: [KeyedWitness], item: KeyedWitness) -> [KeyedWitness] {
+  def_kw = KeyedWitness(digest: digest_zero(), witness: linear_witness_default());
+  st = loop i {
+    initial .out: [KeyedWitness] = [];
+    initial .inserted = false;
+    while i < sorted.len;
+    cur = sorted[i] else #outOfBounds -> def_kw;
+    if !inserted {
+      c = digest_cmp(item.digest, cur.digest);
+      if c == 0 {
+        out' = out.push(cur);
+        inserted' = true;
+      } else if c < 0 {
+        out' = out.push(item).push(cur);
+        inserted' = true;
+      } else {
+        out' = out.push(cur);
+      };
+    } else {
+      out' = out.push(cur);
+    };
+  };
+  if st.inserted then st.out else st.out.push(item)
+}
+
+/// Constructs a canonical [StepJustification] for [law_id] from zero, one, or multiple linear side-condition
+/// witnesses (sorted and deduplicated by [linear_witness_digest]).
+///
+/// Mirrors `crates/zed-verify/src/cert.rs::StepJustification::law_with_sides`.
+///
+/// ## Params
+/// - [law_id]: applied catalog law.
+/// - [sides]: raw linear witnesses.
+///
+/// ## Returns
+/// Canonical `#justLaw` (0 or 1 unique witness) or `#justLawMulti` (`>= 2` unique witnesses).
+step_justification_law_with_sides(law_id: AlgebraLawId, sides: [LinearWitness]) -> StepJustification {
+  sorted = loop i {
+    initial .acc: [KeyedWitness] = [];
+    while i < sides.len;
+    w = sides[i] else #outOfBounds -> linear_witness_default();
+    kw = KeyedWitness(digest: linear_witness_digest(w), witness: w);
+    acc' = insert_keyed_unique(acc, kw);
+  }.acc;
+  def_kw = KeyedWitness(digest: digest_zero(), witness: linear_witness_default());
+  if sorted.len == 0 { #justLaw(LawJust(law_id:, side: #none)) } else if sorted.len == 1 {
+    only = sorted[0] else #outOfBounds -> def_kw;
+    #justLaw(LawJust(law_id:, side: #some(only.witness)))
+  } else {
+    deduped = loop i {
+      initial .out: [LinearWitness] = [];
+      while i < sorted.len;
+      kw = sorted[i] else #outOfBounds -> def_kw;
+      out' = out.push(kw.witness);
+    }.out;
+    #justLawMulti(LawMultiJust(law_id:, sides: deduped))
+  }
+}

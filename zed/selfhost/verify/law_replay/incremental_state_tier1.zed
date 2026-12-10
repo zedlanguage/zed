@@ -1,0 +1,466 @@
+//! Per-function Tier-1 bottom-up BLAKE3 hash and reachability initializer for `IncrementalReplayState`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/incremental.rs
+//!
+//! Implements `init_func_tier1`, `enter_region_hash`, `next_unhashed_child`, `propagate_region_reach`,
+//! `init_region_reach_and_finalize`, and `hash_tier1_step_node`.
+
+import ds.id.{set_int};
+
+import hash.digest.{Digest, digest_zero};
+
+import intern.interner.{StringInterner};
+
+import verify.law_replay.incremental_edits_tables.{in_region_producer, set_int_bucket};
+
+import verify.law_replay.incremental_hash.{
+  get_opt_digest,
+  hash_node_and_outputs,
+  hash_param_digest,
+  is_order_sensitive,
+};
+
+import verify.law_replay.incremental_hash_region.{finalize_region_digest};
+
+import verify.law_replay.incremental_hash_types.{
+  DigestMultiset,
+  digest_multiset_empty,
+  digest_multiset_insert,
+};
+
+import verify.law_replay.incremental_state_arr.{
+  OptDigest,
+  max_tier1_effects,
+  set_digest_multiset_slot,
+  set_opt_digest_slot,
+};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_keypath_of, replay_index_use_count};
+
+import verify.law_replay.keypath.{node_inputs_arr, node_outputs_arr};
+
+import verify.law_replay.purity_classify.{for_each_child_region_ids};
+
+import zir.arr.{get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.hash.util.{default_func_def, default_region, default_value_def};
+
+import zir.ir.{Region, ZirModule};
+
+/// Mutable Tier-1 per-region hashing tables threaded through [init_func_tier1].
+///
+/// ## Fields
+/// - [region_digests]: Per-`RegionId` optional digests.
+/// - [node_digests]: Per-`NodeId` optional digests.
+/// - [value_digests]: Per-`ValueId` optional digests.
+/// - [reach_count]: Per-`NodeId` DAG reachability reference counts.
+/// - [region_effect_nodes]: Ordered order-sensitive `NodeId` lists per region.
+/// - [region_unreached]: Per-region sorted [DigestMultiset] of unreached pure nodes.
+struct Tier1Tables {
+  region_digests: [OptDigest],
+  node_digests: [OptDigest],
+  value_digests: [OptDigest],
+  reach_count: [int],
+  region_effect_nodes: [[int]],
+  region_unreached: [DigestMultiset],
+}
+
+/// Result of attempting Tier-1 hash initialization for one function.
+///
+/// ## Fields
+/// - [digest]: `#some(Digest)` when Tier-1 succeeded, `#none` to fall back to Tier 2.
+/// - [tbl]: Updated [Tier1Tables].
+struct InitFuncOut { digest: OptDigest, tbl: Tier1Tables }
+
+/// Explicit iterative DFS frame used by [init_func_tier1].
+///
+/// ## Fields
+/// - [rid]: Current `RegionId`.
+/// - [depth]: Lexical nesting depth (`0` for function root).
+/// - [cursor]: Next node index inside `m.regions[rid].nodes`.
+local struct HashFrame { rid: int, depth: int, cursor: int }
+
+/// Default sentinel [HashFrame] for bounds-checked stack operations.
+///
+/// ## Returns
+/// Zeroed [HashFrame].
+local default_frame() -> HashFrame = HashFrame(rid: -1, depth: 0, cursor: 0);
+
+/// Returns `true` iff any value in [vals] is out of bounds or defined outside region [rid].
+///
+/// Mirrors `incremental.rs::has_outer_ref`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [rid]: Enclosing `RegionId`.
+/// - [vals]: Referenced `ValueId` list.
+///
+/// ## Returns
+/// `true` when any value references an outer scope (or is invalid).
+local has_outer_ref(m: ZirModule, rid: int, vals: [int]) -> bool = loop i {
+  initial .outer = false;
+  while i < vals.len && !outer;
+  v = get_int(vals, i, -1);
+  if v < 0 || v >= m.values.len {
+    outer' = true;
+  } else {
+    vd = m.values[v] else #outOfBounds -> default_value_def();
+    if vd.region != rid {
+      outer' = true;
+    };
+  };
+}.outer;
+
+/// Returns the first child region of [nid] lacking a cached digest in [region_digests].
+///
+/// Mirrors `incremental.rs::next_unhashed_child`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [region_digests]: Per-`RegionId` optional digest cache.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `#some(child_rid)` or `#none`.
+local next_unhashed_child(m: ZirModule, region_digests: [OptDigest], nid: int) -> #some(int) | #none {
+  kids = for_each_child_region_ids(m, nid);
+  found = loop i {
+    initial .out = -1;
+    while i < kids.len && out < 0;
+    child = get_int(kids, i, -1);
+    if get_opt_digest(region_digests, child) is #none {
+      out' = child;
+    };
+  }.out;
+  if found >= 0 then #some(found) else #none
+}
+
+/// Hashes all parameters of [rid] at lexical [depth] and pushes its [HashFrame] onto [stack].
+///
+/// Mirrors `incremental.rs::enter_region_hash`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [rid]: Target `RegionId`.
+/// - [depth]: Lexical nesting depth.
+/// - [interner]: Symbol interner.
+/// - [vd0]: Per-`ValueId` optional digest table.
+/// - [stack]: Active [HashFrame] stack.
+///
+/// ## Returns
+/// `#some((updated_vd, updated_stack))` or `#none` when Tier-1 hashing is ineligible.
+local enter_region_hash(
+  m: ZirModule,
+  idx: ReplayIndex,
+  rid: int,
+  depth: int,
+  interner: StringInterner,
+  vd0: [OptDigest],
+  stack: [HashFrame],
+) -> #some(([OptDigest], [HashFrame])) | #none = if rid < 0 || rid >= m.regions.len { #none } else {
+  reg = m.regions[rid] else #outOfBounds -> default_region();
+  st = loop pi {
+    initial .vd = vd0;
+    initial .ok = true;
+    while pi < reg.params.len && ok;
+    pvid = get_int(reg.params, pi, -1);
+    if !(replay_index_keypath_of(idx, pvid) is #none) {
+      ok' = false;
+    } else {
+      fact = m.edge_facts[pvid] else #outOfBounds -> edge_fact_unknown();
+      if fact.alias is #unique && replay_index_use_count(idx, pvid) > 1 {
+        ok' = false;
+      } else {
+        match hash_param_digest(depth, pi, fact, interner) {
+          #none -> {
+            ok' = false;
+          },
+          #some(d) -> {
+            vd' = set_opt_digest_slot(vd, pvid, #some(d));
+          },
+        };
+      };
+    };
+  };
+  if st.ok then #some((st.vd, stack.push(HashFrame(rid:, depth:, cursor: 0)))) else #none
+};
+
+/// Increments `reach_count[nid]` and enqueues [nid] iff its prior reach count was zero.
+///
+/// ## Params
+/// - [rc]: Owned per-`NodeId` reach count array.
+/// - [q]: Active reachability worklist.
+/// - [nid]: Reached `NodeId`.
+///
+/// ## Returns
+/// Tuple `(updated_rc, updated_q)`.
+local bump_reach(rc: [int], q: [int], nid: int) -> ([int], [int]) {
+  prev = get_int(rc, nid, 0);
+  next_q = if prev == 0 then q.push(nid) else q;
+  (set_int(rc, nid, prev + 1), next_q)
+}
+
+/// Propagates initial intra-region DAG reachability from [reg]'s results and [effects].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [rid]: Target `RegionId`.
+/// - [reg]: Target [Region].
+/// - [effects]: Order-sensitive `NodeId`s in [rid].
+/// - [rc0]: Initial `reach_count` table.
+///
+/// ## Returns
+/// Updated `reach_count` table.
+local propagate_region_reach(m: ZirModule, rid: int, reg: Region, effects: [int], rc0: [int]) -> [int] {
+  r0 = loop i {
+    initial .rc = rc0;
+    initial .q: [int] = [];
+    while i < reg.results.len;
+    res = get_int(reg.results, i, -1);
+    (rc1, q1) = match in_region_producer(m, rid, res) {
+      #none -> (rc, q),
+      #some(prod) -> bump_reach(rc, q, prod),
+    };
+    rc' = rc1;
+    q' = q1;
+  };
+  r1 = loop i {
+    initial .rc = r0.rc;
+    initial .q = r0.q;
+    while i < effects.len;
+    enid = get_int(effects, i, -1);
+    (rc1, q1) = bump_reach(rc, q, enid);
+    rc' = rc1;
+    q' = q1;
+  };
+  loop {
+    initial .rc = r1.rc;
+    initial q = r1.q;
+    while q.len > 0;
+    empty_q: [int] = [];
+    (rest, nid) = q.pop() else #empty -> (empty_q, -1);
+    ins = node_inputs_arr(m, nid);
+    step = loop j {
+      initial .rc_i = rc;
+      initial .q_i = rest;
+      while j < ins.len;
+      inp = get_int(ins, j, -1);
+      (rc2, q2) = match in_region_producer(m, rid, inp) {
+        #none -> (rc_i, q_i),
+        #some(prod) -> bump_reach(rc_i, q_i, prod),
+      };
+      rc_i' = rc2;
+      q_i' = q2;
+    };
+    rc' = step.rc_i;
+    q' = step.q_i;
+  }.rc
+}
+
+/// Computes initial intra-region reachability, unreached multiset, and region digest for [rid].
+///
+/// Mirrors `incremental.rs::init_region_reach_and_finalize`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [rid]: Completed `RegionId`.
+/// - [tbl]: Active [Tier1Tables].
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#some((digest, updated_tbl))` or `#none` when effect cap is exceeded or hashing fails.
+local init_region_reach_and_finalize(
+  m: ZirModule,
+  rid: int,
+  tbl: Tier1Tables,
+  interner: StringInterner,
+) -> #some((Digest, Tier1Tables)) | #none = if rid < 0 || rid >= m.regions.len { #none } else {
+  reg = m.regions[rid] else #outOfBounds -> default_region();
+  effects = loop i {
+    initial .acc: [int] = [];
+    while i < reg.nodes.len;
+    nid = get_int(reg.nodes, i, -1);
+    if is_order_sensitive(m, nid) {
+      acc' = acc.push(nid);
+    };
+  }.acc;
+  if effects.len > max_tier1_effects() { #none } else {
+    rc_fin = propagate_region_reach(m, rid, reg, effects, tbl.reach_count);
+    unr = loop i {
+      initial .ms = digest_multiset_empty();
+      initial .ok = true;
+      while i < reg.nodes.len && ok;
+      nid = get_int(reg.nodes, i, -1);
+      if get_int(rc_fin, nid, 0) == 0 {
+        match get_opt_digest(tbl.node_digests, nid) {
+          #none -> {
+            ok' = false;
+          },
+          #some(nd) -> {
+            ms' = digest_multiset_insert(ms, nd);
+          },
+        };
+      };
+    };
+    if !unr.ok { #none } else {
+      match finalize_region_digest(m, rid, tbl.value_digests, tbl.node_digests, effects, unr.ms, interner) {
+        #none -> #none,
+        #some(rd) -> {
+          next_tbl = tbl with {
+            reach_count = rc_fin,
+            region_effect_nodes = set_int_bucket(tbl.region_effect_nodes, rid, effects),
+            region_unreached = set_digest_multiset_slot(tbl.region_unreached, rid, unr.ms),
+            region_digests = set_opt_digest_slot(tbl.region_digests, rid, #some(rd)),
+          };
+          #some((rd, next_tbl))
+        },
+      }
+    }
+  }
+};
+
+/// Hashes one RVSDG node [nid] and stores its node and output digests into [tbl].
+///
+/// Rejects (`#none`) on outer captures at `depth > 0`, non-Tier-1 opcodes, or multi-use `#unique` outputs.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [rid]: Enclosing `RegionId`.
+/// - [depth]: Lexical region nesting depth.
+/// - [nid]: Target `NodeId`.
+/// - [tbl]: Active [Tier1Tables].
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#some(updated_tbl)` or `#none`.
+local hash_tier1_step_node(
+  m: ZirModule,
+  idx: ReplayIndex,
+  rid: int,
+  depth: int,
+  nid: int,
+  tbl: Tier1Tables,
+  interner: StringInterner,
+) -> #some(Tier1Tables) | #none = if depth > 0 && has_outer_ref(m, rid, node_inputs_arr(m, nid)) {
+  #none
+} else {
+  match hash_node_and_outputs(m, idx, nid, tbl.value_digests, tbl.region_digests, interner) {
+    #none -> #none,
+    #some(pair) -> {
+      (nd, out_ds) = pair;
+      outs = node_outputs_arr(m, nid);
+      lim = min(outs.len, out_ds.len);
+      ost = loop i {
+        initial .vd = tbl.value_digests;
+        initial .ok = true;
+        while i < lim && ok;
+        ov = get_int(outs, i, -1);
+        d = out_ds[i] else #outOfBounds -> digest_zero();
+        ef = m.edge_facts[ov] else #outOfBounds -> edge_fact_unknown();
+        if ef.alias is #unique && replay_index_use_count(idx, ov) > 1 {
+          ok' = false;
+        } else {
+          vd' = set_opt_digest_slot(vd, ov, #some(d));
+        };
+      };
+      if ost.ok {
+        #some(
+          tbl with {
+            node_digests = set_opt_digest_slot(tbl.node_digests, nid, #some(nd)),
+            value_digests = ost.vd,
+          },
+        )
+      } else { #none }
+    },
+  }
+};
+
+/// Attempts full Tier-1 bottom-up hash initialization for function [fid].
+///
+/// Mirrors `incremental.rs::init_func_tier1`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [fid]: Target `FuncId`.
+/// - [tbl0]: Current [Tier1Tables].
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// [InitFuncOut] with optional function digest and updated [Tier1Tables].
+init_func_tier1(
+  m: ZirModule,
+  idx: ReplayIndex,
+  fid: int,
+  tbl0: Tier1Tables,
+  interner: StringInterner,
+) -> InitFuncOut = if fid < 0 || fid >= m.funcs.len { InitFuncOut(digest: #none, tbl: tbl0) } else {
+  root = (m.funcs[fid] else #outOfBounds -> default_func_def()).body;
+  empty_stk: [HashFrame] = [];
+  match enter_region_hash(m, idx, root, 0, interner, tbl0.value_digests, empty_stk) {
+    #none -> InitFuncOut(digest: #none, tbl: tbl0),
+    #some(entered) -> {
+      (vd1, stk1) = entered;
+      done = loop {
+        initial .tbl = tbl0 with { value_digests = vd1 };
+        initial stk = stk1;
+        initial .ok = true;
+        while stk.len > 0 && ok;
+        (rest, top) = stk.pop() else #empty -> (empty_stk, default_frame());
+        reg = m.regions[top.rid] else #outOfBounds -> default_region();
+        nodes_len = if top.rid >= 0 && top.rid < m.regions.len then reg.nodes.len else 0;
+        if top.cursor < nodes_len {
+          nid = get_int(reg.nodes, top.cursor, 0);
+          match next_unhashed_child(m, tbl.region_digests, nid) {
+            #some(child) -> match enter_region_hash(
+              m,
+              idx,
+              child,
+              top.depth + 1,
+              interner,
+              tbl.value_digests,
+              rest.push(top),
+            ) {
+              #none -> {
+                ok' = false;
+              },
+              #some(ent) -> {
+                (vd2, stk2) = ent;
+                tbl' = tbl with { value_digests = vd2 };
+                stk' = stk2;
+              },
+            },
+            #none -> match hash_tier1_step_node(m, idx, top.rid, top.depth, nid, tbl, interner) {
+              #none -> {
+                ok' = false;
+              },
+              #some(t2) -> {
+                tbl' = t2;
+                stk' = rest.push(top with { cursor = top.cursor + 1 });
+              },
+            },
+          };
+        } else if top.depth > 0 && has_outer_ref(m, top.rid, reg.results) {
+          ok' = false;
+        } else {
+          match init_region_reach_and_finalize(m, top.rid, tbl, interner) {
+            #none -> {
+              ok' = false;
+            },
+            #some(fin) -> {
+              (_, t2) = fin;
+              tbl' = t2;
+              stk' = rest;
+            },
+          };
+        };
+      };
+      res_d: OptDigest = if done.ok then get_opt_digest(done.tbl.region_digests, root) else #none;
+      InitFuncOut(digest: res_d, tbl: done.tbl)
+    },
+  }
+};

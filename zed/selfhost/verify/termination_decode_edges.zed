@@ -1,0 +1,194 @@
+//! Termination decode edges. Mirrors `crates/zed-verify/src/termination_decode.rs`. Decodes
+//! `numeric_witnesses` (`count_min(4)`) and completes a [TermCallEdge].
+//!
+//! Mirrors: crates/zed-verify/src/termination_decode.rs
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{Reader, reader_byte, reader_count_min, reader_offset, reader_u32v};
+
+import verify.termination.{SlotNumericWitness, TermCallEdge, TermSizeEdge, TermSizeRel};
+
+import verify.termination_decode_utf8.{read_bool, read_i64_int};
+
+import verify.termination_decode_witness.{read_numeric_witness};
+
+/// Decoded [TermSizeEdge] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [edge]: decoded size-change edge.
+/// - [reader]: advanced reader state.
+local struct ReadSizeEdge { edge: TermSizeEdge, reader: Reader }
+
+/// Result type for [read_size_edge].
+local type ReadSizeEdgeRes = #ok(ReadSizeEdge) | #err(CertError);
+
+/// Decoded [TermCallEdge] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [edge]: decoded intra-SCC call edge.
+/// - [reader]: advanced reader state.
+local struct ReadCallEdge { edge: TermCallEdge, reader: Reader }
+
+/// Result type for [read_call_edge].
+local type ReadCallEdgeRes = #ok(ReadCallEdge) | #err(CertError);
+
+/// Decodes one [TermSizeEdge] from [r].
+///
+/// Mirrors `crates/zed-verify/src/termination_decode.rs::read_size_edge`.
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok(ReadSizeEdge)` or `#err(CertError)`.
+local read_size_edge(r: Reader) -> ReadSizeEdgeRes = match reader_u32v(r) {
+  #err(e) -> #err(e),
+  #ok(sp) -> match reader_u32v(sp.reader) {
+    #err(e) -> #err(e),
+    #ok(dp) -> {
+      ro = reader_offset(dp.reader);
+      match reader_byte(dp.reader) {
+        #err(e) -> #err(e),
+        #ok(rb) -> if rb.val != 0 && rb.val != 1 { #err(#invalidTag(ro, rb.val)) } else {
+          rel: TermSizeRel = if rb.val == 0 then #strict else #weak;
+          oo = reader_offset(rb.reader);
+          match reader_byte(rb.reader) {
+            #err(e) -> #err(e),
+            #ok(ob) -> if ob.val == 0 {
+              #ok(
+                ReadSizeEdge(
+                  edge: TermSizeEdge(src_param: sp.val, dst_param: dp.val, rel:, origin: #structuralSubterm),
+                  reader: ob.reader,
+                ),
+              )
+            } else if ob.val == 1 {
+              #ok(
+                ReadSizeEdge(
+                  edge: TermSizeEdge(src_param: sp.val, dst_param: dp.val, rel:, origin: #numericDiff),
+                  reader: ob.reader,
+                ),
+              )
+            } else if ob.val == 2 {
+              // Anchor `oo` at the origin tag byte matching Rust `read_size_edge`.
+              match read_i64_int(ob.reader, oo) {
+                #err(e) -> #err(e),
+                #ok(dv) -> #ok(
+                  ReadSizeEdge(
+                    edge: TermSizeEdge(
+                      src_param: sp.val,
+                      dst_param: dp.val,
+                      rel:,
+                      origin: #numericDiv(dv.val),
+                    ),
+                    reader: dv.reader,
+                  ),
+                ),
+              }
+            } else { #err(#invalidTag(oo, ob.val)) },
+          }
+        },
+      }
+    },
+  },
+};
+
+/// Decodes one [TermCallEdge] (`edges` min 4, `numeric_witnesses` min 4).
+///
+/// Mirrors `crates/zed-verify/src/termination_decode.rs::read_call_edge`.
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok(ReadCallEdge)` or `#err(CertError)`.
+read_call_edge(r: Reader) -> ReadCallEdgeRes = match reader_u32v(r) {
+  #err(e) -> #err(e),
+  #ok(cl) -> match reader_u32v(cl.reader) {
+    #err(e) -> #err(e),
+    #ok(ce) -> match reader_count_min(ce.reader, 4) {
+      #err(e) -> #err(e),
+      #ok(ecnt) -> {
+        est = loop i {
+          initial .cur = ecnt.reader;
+          initial .edges: [TermSizeEdge] = [];
+          initial .err: #ok | #err(CertError) = #ok;
+          while i < ecnt.val && match err { #ok -> true, #err(_) -> false };
+          match read_size_edge(cur) {
+            #err(e) -> {
+              err' = #err(e);
+            },
+            #ok(sr) -> {
+              cur' = sr.reader;
+              edges' = edges.push(sr.edge);
+            },
+          };
+        };
+        match est.err {
+          #err(e) -> #err(e),
+          #ok -> match read_bool(est.cur) {
+            #err(e) -> #err(e),
+            #ok(tc) -> read_call_edge_witnesses(tc.reader, cl.val, ce.val, est.edges, tc.val),
+          },
+        }
+      },
+    },
+  },
+};
+
+/// Decodes `numeric_witnesses` (`count_min(4)`) and completes a [TermCallEdge].
+///
+/// ## Params
+/// - [r]: reader positioned at the `numeric_witnesses` count.
+/// - [caller]: caller member index.
+/// - [callee]: callee member index.
+/// - [edges]: decoded size-change edges.
+/// - [is_tail_call]: tail-call flag.
+///
+/// ## Returns
+/// `#ok(ReadCallEdge)` or `#err(CertError)`.
+local read_call_edge_witnesses(
+  r: Reader,
+  caller: int,
+  callee: int,
+  edges: [TermSizeEdge],
+  is_tail_call: bool,
+) -> ReadCallEdgeRes = match reader_count_min(r, 4) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .nws: [SlotNumericWitness] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < cnt.val && match err { #ok -> true, #err(_) -> false };
+      match reader_u32v(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(sp) -> match reader_u32v(sp.reader) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(dp) -> match read_numeric_witness(dp.reader) {
+            #err(e) -> {
+              err' = #err(e);
+            },
+            #ok(wr) -> {
+              cur' = wr.reader;
+              nws' = nws.push(SlotNumericWitness(src_param: sp.val, dst_param: dp.val, witness: wr.witness));
+            },
+          },
+        },
+      };
+    };
+    match st.err {
+      #err(e) -> #err(e),
+      #ok -> #ok(
+        ReadCallEdge(
+          edge: TermCallEdge(caller:, callee:, edges:, is_tail_call:, numeric_witnesses: st.nws),
+          reader: st.cur,
+        ),
+      ),
+    }
+  },
+};

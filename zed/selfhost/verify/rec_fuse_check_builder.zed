@@ -1,0 +1,372 @@
+//! Error-latching RVSDG [ModuleBuilder] wrapper and reusable clone scratch maps for strictly `O(|patch|)`
+//! single-function replay in `verify.rec_fuse_check`.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_builder.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import zir.builder.{
+  ModuleBuilder,
+  ParamSpec,
+  builder_attach_keypath,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_lambda,
+  builder_emit_load_param,
+  builder_emit_port_call,
+  builder_emit_prim,
+  builder_emit_return,
+  builder_emit_theta,
+};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{RegionKind, ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ApplyTarget, ConstVal, ElseArm, OptRegionId, PortOp, PrimOp};
+
+import zir.keypath.{ValueKeyPath};
+
+import zir.remap.{NodeRemapInfo};
+
+import zir.remap_emit.{builder_attach_remap};
+
+/// Reusable single-function clone scratch maps (`O(|patch|)` per step, zero `O(V)` resets).
+///
+/// Mirrors `VerifyCloneScratch`.
+///
+/// ## Fields
+/// - [vmap]: Mapping from old `ValueId` to cloned `ValueId`.
+/// - [rmap]: Mapping from old `RegionId` to cloned `RegionId`.
+/// - [nmap]: Mapping from old `NodeId` to cloned `NodeId`.
+struct VerifyCloneScratch { vmap: Map(int, int), rmap: Map(int, int), nmap: Map(int, int) }
+
+/// Creates an empty [VerifyCloneScratch].
+///
+/// ## Returns
+/// Fresh empty [VerifyCloneScratch].
+scratch_new() -> VerifyCloneScratch = VerifyCloneScratch(vmap: Map(), rmap: Map(), nmap: Map());
+
+/// Clears all three maps in [sc] for a fresh single-function replay patch.
+///
+/// ## Params
+/// - [sc]: Previous scratch state.
+///
+/// ## Returns
+/// Empty [VerifyCloneScratch].
+scratch_clear(sc: VerifyCloneScratch) -> VerifyCloneScratch {
+  _ = sc;
+  scratch_new()
+}
+
+/// Inserts `(old_v -> new_v)` into `sc.vmap`.
+scratch_set_v(sc: VerifyCloneScratch, old_v: ValueId, new_v: ValueId) -> VerifyCloneScratch = sc with {
+  vmap = sc.vmap.set(old_v, new_v),
+};
+
+/// Inserts `(old_r -> new_r)` into `sc.rmap`.
+scratch_set_r(sc: VerifyCloneScratch, old_r: RegionId, new_r: RegionId) -> VerifyCloneScratch = sc with {
+  rmap = sc.rmap.set(old_r, new_r),
+};
+
+/// Inserts `(old_n -> new_n)` into `sc.nmap`.
+scratch_set_n(sc: VerifyCloneScratch, old_n: NodeId, new_n: NodeId) -> VerifyCloneScratch = sc with {
+  nmap = sc.nmap.set(old_n, new_n),
+};
+
+/// Looks up [old_v] in `sc.vmap`, returning `#none` when absent.
+scratch_get_v(sc: VerifyCloneScratch, old_v: ValueId) -> #none | #some(ValueId) = match sc.vmap.get(old_v) {
+  #notFound -> #none,
+  v -> #some(v),
+};
+
+/// Looks up [old_r] in `sc.rmap`, returning `#none` when absent.
+scratch_get_r(sc: VerifyCloneScratch, old_r: RegionId) -> #none | #some(RegionId) = match sc.rmap.get(old_r) {
+  #notFound -> #none,
+  r -> #some(r),
+};
+
+/// Looks up [old_n] in `sc.nmap`, returning `#none` when absent.
+scratch_get_n(sc: VerifyCloneScratch, old_n: NodeId) -> #none | #some(NodeId) = match sc.nmap.get(old_n) {
+  #notFound -> #none,
+  n -> #some(n),
+};
+
+/// Error-latching [ModuleBuilder] wrapper for zero-panic iterative replay.
+///
+/// Mirrors `VerifyEmitter`.
+///
+/// ## Fields
+/// - [builder]: Live underlying [ModuleBuilder].
+/// - [err]: First latched [ZirError], if any.
+struct VerifyEmitter { builder: ModuleBuilder, err: #none | #some(ZirError) }
+
+/// Creates an empty [VerifyEmitter] with no latched error.
+emitter_new() -> VerifyEmitter = VerifyEmitter(builder: builder_new(), err: #none);
+
+/// Latches [e] into [em] if no earlier error has been latched.
+local latch_err(em: VerifyEmitter, e: ZirError) -> VerifyEmitter = match em.err {
+  #none -> em with { err = #some(e) },
+  #some(_) -> em,
+};
+
+/// Maps [old] through [vmap], latching `#valueOutOfBounds` and returning `0` on miss.
+///
+/// Mirrors `VerifyEmitter::map_val`.
+emitter_map_val(em: VerifyEmitter, vmap: Map(int, int), old: ValueId) -> (
+  VerifyEmitter,
+  ValueId,
+) = match vmap.get(old) { #notFound -> (latch_err(em, #valueOutOfBounds(old, vmap.len)), 0), v -> (em, v) };
+
+/// Sets the designated entry function on [em].
+emitter_set_entry(em: VerifyEmitter, func: FuncId) -> VerifyEmitter = em with {
+  builder = builder_set_entry(em.builder, func),
+};
+
+/// Begins a new top-level function on [em], latching any [ZirError].
+emitter_begin_function(em: VerifyEmitter, name: SymId, params: [ParamSpec], exported: bool, span: Span) -> (
+  VerifyEmitter,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match builder_begin_function(em.builder, name, params, exported, span) {
+  #err(e) -> (latch_err(em, e), 0, 0, []),
+  (b1, fid, rid, pvs) -> (em with { builder = b1 }, fid, rid, pvs),
+};
+
+/// Creates a new region of [kind] with [params] on [em], latching any [ZirError].
+emitter_create_region(em: VerifyEmitter, kind: RegionKind, params: [ParamSpec]) -> (
+  VerifyEmitter,
+  RegionId,
+  [ValueId],
+) = match builder_create_region(em.builder, kind, params) {
+  #err(e) -> (latch_err(em, e), 0, []),
+  (b1, rid, pvs) -> (em with { builder = b1 }, rid, pvs),
+};
+
+/// Sets the results yielded by [region] on [em], latching any [ZirError].
+emitter_set_region_results(
+  em: VerifyEmitter,
+  region: RegionId,
+  results: [ValueId],
+) -> VerifyEmitter = match builder_set_region_results(em.builder, region, results) {
+  #err(e) -> latch_err(em, e),
+  b1 -> em with { builder = b1 },
+};
+
+/// Emits a `Const` node into [region] on [em].
+emitter_emit_const(em: VerifyEmitter, region: RegionId, val: ConstVal, fact: EdgeFact, span: Span) -> (
+  VerifyEmitter,
+  NodeId,
+  ValueId,
+) = match builder_emit_const(em.builder, region, val, fact, span) {
+  #err(e) -> (latch_err(em, e), 0, 0),
+  (b1, nid, vid) -> (em with { builder = b1 }, nid, vid),
+};
+
+/// Emits a `Prim` node into [region] on [em].
+emitter_emit_prim(
+  em: VerifyEmitter,
+  region: RegionId,
+  op: PrimOp,
+  inputs: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> (VerifyEmitter, NodeId, ValueId) = match builder_emit_prim(em.builder, region, op, inputs, fact, span) {
+  #err(e) -> (latch_err(em, e), 0, 0),
+  (b1, nid, vid) -> (em with { builder = b1 }, nid, vid),
+};
+
+/// Emits a direct or indirect `Apply` node into [region] on [em].
+emitter_emit_apply(
+  em: VerifyEmitter,
+  region: RegionId,
+  target: ApplyTarget,
+  inputs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (VerifyEmitter, NodeId, [ValueId]) = match builder_emit_apply(
+  em.builder,
+  region,
+  target,
+  inputs,
+  out_facts,
+  span,
+) {
+  #err(e) -> (latch_err(em, e), 0, []),
+  (b1, nid, outs) -> (em with { builder = b1 }, nid, outs),
+};
+
+/// Emits a `Gamma` node into [region] on [em].
+emitter_emit_gamma(
+  em: VerifyEmitter,
+  region: RegionId,
+  pred: ValueId,
+  fwds: [ValueId],
+  branches: [RegionId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (VerifyEmitter, NodeId, [ValueId]) = match builder_emit_gamma(
+  em.builder,
+  region,
+  pred,
+  fwds,
+  branches,
+  out_facts,
+  span,
+) {
+  #err(e) -> (latch_err(em, e), 0, []),
+  (b1, nid, outs) -> (em with { builder = b1 }, nid, outs),
+};
+
+/// Emits a `Theta` node into [region] on [em].
+emitter_emit_theta(
+  em: VerifyEmitter,
+  region: RegionId,
+  body: RegionId,
+  inits: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (VerifyEmitter, NodeId, [ValueId]) = match builder_emit_theta(
+  em.builder,
+  region,
+  body,
+  inits,
+  out_facts,
+  span,
+) {
+  #err(e) -> (latch_err(em, e), 0, []),
+  (b1, nid, outs) -> (em with { builder = b1 }, nid, outs),
+};
+
+/// Emits a `Lambda` node into [region] on [em].
+emitter_emit_lambda(
+  em: VerifyEmitter,
+  region: RegionId,
+  body: RegionId,
+  param_count: int,
+  result_count: int,
+  captures: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> (VerifyEmitter, NodeId, ValueId) = match builder_emit_lambda(
+  em.builder,
+  region,
+  body,
+  param_count,
+  result_count,
+  captures,
+  fact,
+  span,
+) {
+  #err(e) -> (latch_err(em, e), 0, 0),
+  (b1, nid, vid) -> (em with { builder = b1 }, nid, vid),
+};
+
+/// Emits a `LoadParam` node into [region] on [em].
+emitter_emit_load_param(em: VerifyEmitter, region: RegionId, index: int, fact: EdgeFact, span: Span) -> (
+  VerifyEmitter,
+  NodeId,
+  ValueId,
+) = match builder_emit_load_param(em.builder, region, index, fact, span) {
+  #err(e) -> (latch_err(em, e), 0, 0),
+  (b1, nid, vid) -> (em with { builder = b1 }, nid, vid),
+};
+
+/// Emits a `Return` node into [region] on [em].
+emitter_emit_return(em: VerifyEmitter, region: RegionId, inputs: [ValueId], span: Span) -> (
+  VerifyEmitter,
+  NodeId,
+) = match builder_emit_return(em.builder, region, inputs, span) {
+  #err(e) -> (latch_err(em, e), 0),
+  (b1, nid) -> (em with { builder = b1 }, nid),
+};
+
+/// Emits a `PortCall` node into [region] on [em].
+emitter_emit_port_call(
+  em: VerifyEmitter,
+  region: RegionId,
+  port: SymId,
+  op: PortOp,
+  inputs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (VerifyEmitter, NodeId, [ValueId]) = match builder_emit_port_call(
+  em.builder,
+  region,
+  port,
+  op,
+  inputs,
+  out_facts,
+  span,
+) {
+  #err(e) -> (latch_err(em, e), 0, []),
+  (b1, nid, outs) -> (em with { builder = b1 }, nid, outs),
+};
+
+/// Emits an `ElseHandle` node into [region] on [em].
+emitter_emit_else_handle(
+  em: VerifyEmitter,
+  region: RegionId,
+  body: RegionId,
+  arms: [ElseArm],
+  default_arm: OptRegionId,
+  inputs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (VerifyEmitter, NodeId, [ValueId]) = match builder_emit_else_handle(
+  em.builder,
+  region,
+  body,
+  arms,
+  default_arm,
+  inputs,
+  out_facts,
+  span,
+) {
+  #err(e) -> (latch_err(em, e), 0, []),
+  (b1, nid, outs) -> (em with { builder = b1 }, nid, outs),
+};
+
+/// Attaches [kp] onto [em], latching any [ZirError].
+emitter_attach_keypath(em: VerifyEmitter, kp: ValueKeyPath) -> VerifyEmitter = match builder_attach_keypath(
+  em.builder,
+  kp,
+) {
+  #err(e) -> latch_err(em, e),
+  b1 -> em with { builder = b1 },
+};
+
+/// Attaches [info] onto [em], latching any [ZirError].
+emitter_attach_remap(em: VerifyEmitter, info: NodeRemapInfo) -> VerifyEmitter = match builder_attach_remap(
+  em.builder,
+  info,
+) {
+  #err(e) -> latch_err(em, e),
+  b1 -> em with { builder = b1 },
+};
+
+/// Finishes [em], returning the first latched [ZirError] or the built [ZirModule].
+///
+/// Mirrors `VerifyEmitter::finish`.
+emitter_finish(em: VerifyEmitter) -> #ok(ZirModule) | #err(ZirError) = match em.err {
+  #some(e) -> #err(e),
+  #none -> #ok(builder_finish(em.builder)),
+};

@@ -1,0 +1,271 @@
+//! Shared constructors, decimal string formatting, and `Map`-backed symbol environments over [ProofVal] and
+//! [ProofExpr] for `discharge`.
+//!
+//! Mirrors: crates/zed-verify/src/discharge/expr_util.rs (environment and AST builder support), delegating
+//! directly to live `verify.proof_kernel.expr` and native Zed `Map`.
+
+import ds.id.{int_to_str};
+
+import intern.interner.{SymId, sym_id};
+
+import verify.proof_kernel.expr.{
+  BinOp,
+  ProofExpr,
+  ProofVal,
+  UnOp,
+  expr_binary,
+  expr_bool,
+  expr_call,
+  expr_eq,
+  expr_if,
+  expr_implies,
+  expr_int,
+  expr_let,
+  expr_unary,
+  expr_var,
+};
+
+/// Optional [ProofVal] lookup result.
+///
+/// ## Variants
+/// - [#pvNone]: symbol not bound in environment.
+/// - [#pvSome(ProofVal)]: bound ground value.
+type OptProofVal = #pvNone | #pvSome(ProofVal);
+
+/// Optional [ProofExpr] lookup result.
+///
+/// ## Variants
+/// - [#peNone]: symbol not bound in substitution map.
+/// - [#peSome(ProofExpr)]: bound replacement expression.
+type OptProofExpr = #peNone | #peSome(ProofExpr);
+
+/// Environment mapping `SymId.raw` keys to ground [ProofVal]s in $O(1)$ amortized time.
+type ValEnv = Map(int, ProofVal);
+
+/// Environment mapping `SymId.raw` keys to replacement [ProofExpr]s in $O(1)$ amortized time.
+type ExprEnv = Map(int, ProofExpr);
+
+/// Returns the default sentinel [ProofVal] (`#bool(false)`).
+///
+/// ## Returns
+/// Ground boolean `false`.
+default_proof_val() -> ProofVal = #bool(false);
+
+/// Returns the default sentinel [ProofExpr] (`#val(#bool(false))`).
+///
+/// ## Returns
+/// Constant boolean expression `false`.
+default_proof_expr() -> ProofExpr = expr_bool(false);
+
+/// Constructs a boolean literal [ProofExpr].
+///
+/// ## Params
+/// - [b]: boolean literal value.
+///
+/// ## Returns
+/// `#val(#bool(b))`.
+pe_bool(b: bool) -> ProofExpr = expr_bool(b);
+
+/// Constructs an exact integer literal [ProofExpr].
+///
+/// ## Params
+/// - [n]: integer literal value.
+///
+/// ## Returns
+/// `#val(#int(n))`.
+pe_int(n: int) -> ProofExpr = expr_int(n);
+
+/// Constructs a variable reference [ProofExpr].
+///
+/// ## Params
+/// - [sym]: variable [SymId].
+///
+/// ## Returns
+/// `#var(sym)`.
+pe_var(sym: SymId) -> ProofExpr = expr_var(sym);
+
+/// Constructs a unary [ProofExpr].
+///
+/// ## Params
+/// - [op]: unary operator.
+/// - [arg]: operand expression.
+///
+/// ## Returns
+/// `#unary(UnaryExpr(op:, arg:))`.
+pe_unary(op: UnOp, arg: ProofExpr) -> ProofExpr = expr_unary(op, arg);
+
+/// Constructs a binary [ProofExpr].
+///
+/// ## Params
+/// - [op]: binary operator.
+/// - [lhs]: left operand.
+/// - [rhs]: right operand.
+///
+/// ## Returns
+/// `#binary(BinaryExpr(op:, lhs:, rhs:))`.
+pe_binary(op: BinOp, lhs: ProofExpr, rhs: ProofExpr) -> ProofExpr = expr_binary(op, lhs, rhs);
+
+/// Constructs an equality [ProofExpr] `lhs == rhs`.
+///
+/// ## Params
+/// - [lhs]: left-hand expression.
+/// - [rhs]: right-hand expression.
+///
+/// ## Returns
+/// `#binary(BinaryExpr(op: #eq, lhs:, rhs:))`.
+pe_eq(lhs: ProofExpr, rhs: ProofExpr) -> ProofExpr = expr_eq(lhs, rhs);
+
+/// Constructs an implication [ProofExpr] `lhs => rhs`.
+///
+/// ## Params
+/// - [lhs]: antecedent expression.
+/// - [rhs]: consequent expression.
+///
+/// ## Returns
+/// `#binary(BinaryExpr(op: #implies, lhs:, rhs:))`.
+pe_implies(lhs: ProofExpr, rhs: ProofExpr) -> ProofExpr = expr_implies(lhs, rhs);
+
+/// Constructs a conditional [ProofExpr].
+///
+/// ## Params
+/// - [cond]: boolean guard.
+/// - [then_branch]: true branch.
+/// - [else_branch]: false branch.
+///
+/// ## Returns
+/// `#ifExpr(IfExpr(cond:, then_branch:, else_branch:))`.
+pe_if(cond: ProofExpr, then_branch: ProofExpr, else_branch: ProofExpr) -> ProofExpr = expr_if(
+  cond,
+  then_branch,
+  else_branch,
+);
+
+/// Constructs a function-call [ProofExpr].
+///
+/// ## Params
+/// - [func]: function [SymId].
+/// - [args]: argument expressions.
+///
+/// ## Returns
+/// `#call(CallExpr(func:, args:))`.
+pe_call(func: SymId, args: [ProofExpr]) -> ProofExpr = expr_call(func, args);
+
+/// Constructs a local let-binding [ProofExpr].
+///
+/// ## Params
+/// - [name]: bound [SymId].
+/// - [value]: bound expression.
+/// - [body]: scoped body expression.
+///
+/// ## Returns
+/// `#letExpr(LetExpr(name:, value:, body:))`.
+pe_let(name: SymId, value: ProofExpr, body: ProofExpr) -> ProofExpr = expr_let(name, value, body);
+
+/// Formats exact arbitrary-precision integer [n] in canonical base-10 ASCII matching Rust
+/// `zed_num::Int::to_string()`.
+///
+/// ## Params
+/// - [n]: signed integer to format.
+///
+/// ## Returns
+/// Canonical decimal string (`"0"`, `"42"`, `"-17"`, etc.).
+int_to_dec_str(n: int) -> Utf8String = int_to_str(n);
+
+/// Returns `true` iff [target] appears in symbol array [syms].
+///
+/// ## Params
+/// - [syms]: symbol slice to scan.
+/// - [target]: symbol to search for.
+///
+/// ## Returns
+/// `true` iff some element matches `target.raw`.
+sym_list_contains(syms: [SymId], target: SymId) -> bool {
+  loop i {
+    initial .found = false;
+    while i < syms.len && !found;
+    s = syms[i] else #outOfBounds -> sym_id(-1);
+    if s.raw == target.raw {
+      found' = true;
+    };
+  }.found
+}
+
+/// Creates an empty [ValEnv].
+///
+/// ## Returns
+/// Empty symbol-to-[ProofVal] map.
+val_env_new() -> ValEnv = Map();
+
+/// Looks up [key] in [env], returning `#pvSome(v)` or `#pvNone`.
+///
+/// ## Params
+/// - [env]: value environment.
+/// - [key]: symbol [SymId].
+///
+/// ## Returns
+/// [OptProofVal] lookup result.
+val_env_get(env: ValEnv, key: SymId) -> OptProofVal = match env.get(key.raw) {
+  #notFound -> #pvNone,
+  v -> #pvSome(v),
+};
+
+/// Inserts or updates `(key, val)` in [env].
+///
+/// ## Params
+/// - [env]: input environment.
+/// - [key]: symbol [SymId].
+/// - [val]: replacement [ProofVal].
+///
+/// ## Returns
+/// Updated [ValEnv].
+val_env_set(env: ValEnv, key: SymId, val: ProofVal) -> ValEnv = env.set(key.raw, val);
+
+/// Removes [key] from [env] if present.
+///
+/// ## Params
+/// - [env]: input environment.
+/// - [key]: symbol [SymId] to delete.
+///
+/// ## Returns
+/// Updated [ValEnv] without [key].
+val_env_remove(env: ValEnv, key: SymId) -> ValEnv = env.remove(key.raw);
+
+/// Creates an empty [ExprEnv].
+///
+/// ## Returns
+/// Empty symbol-to-[ProofExpr] map.
+expr_env_new() -> ExprEnv = Map();
+
+/// Looks up [key] in [env], returning `#peSome(e)` or `#peNone`.
+///
+/// ## Params
+/// - [env]: expression environment.
+/// - [key]: symbol [SymId].
+///
+/// ## Returns
+/// [OptProofExpr] lookup result.
+expr_env_get(env: ExprEnv, key: SymId) -> OptProofExpr = match env.get(key.raw) {
+  #notFound -> #peNone,
+  e -> #peSome(e),
+};
+
+/// Inserts or updates `(key, val)` in [env].
+///
+/// ## Params
+/// - [env]: input expression environment.
+/// - [key]: symbol [SymId].
+/// - [val]: replacement [ProofExpr].
+///
+/// ## Returns
+/// Updated [ExprEnv].
+expr_env_set(env: ExprEnv, key: SymId, val: ProofExpr) -> ExprEnv = env.set(key.raw, val);
+
+/// Removes [key] from [env] if present.
+///
+/// ## Params
+/// - [env]: input expression environment.
+/// - [key]: symbol [SymId] to delete.
+///
+/// ## Returns
+/// Updated [ExprEnv] without [key].
+expr_env_remove(env: ExprEnv, key: SymId) -> ExprEnv = env.remove(key.raw);

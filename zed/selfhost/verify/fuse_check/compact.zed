@@ -1,0 +1,388 @@
+//! Strictly `O(V + E)` iterative two-pass RVSDG `ZirModule` compactor.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/compact.rs 1-to-1 together with
+//! `verify.fuse_check.compact_emit`. Splices anchored insertions, flattens substitution chains in linear time
+//! (with join and cycle guards), assigns dense reachable IDs via iterative BFS, materializes compacted
+//! arenas, and remaps surviving metadata.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import verify.fuse_check.compact_emit.{allocate_skeleton_arenas, materialize_regions_and_nodes};
+
+import verify.fuse_check.compact_remap.{CompactMaps, remap_metadata};
+
+import verify.fuse_check.index_base.{collect_kind_children, node_outs};
+
+import verify.fuse_check.index_edits.{EditBatch, InsertBefore, edit_batch_is_dead};
+
+import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty};
+
+import zir.arr.{concat_ints, get_bool, get_int};
+
+import zir.ir.{FuncDef, Region, ZirModule, zir_module_new};
+
+/// Output record of [compact_module_with_node_map].
+///
+/// ## Fields
+/// - [module]: Dense compacted [ZirModule].
+/// - [node_map]: Pre-to-post dense `old NodeId -> new NodeId` (`-1` if dropped).
+struct CompactOut { module: ZirModule, node_map: [int] }
+
+/// Substitution-flattening state carrying the compressed table and visited marks.
+///
+/// ## Fields
+/// - [subst]: Dense `ValueId -> replacement ValueId` (`-1` if root).
+/// - [done]: Dense `ValueId -> flattened bool`.
+struct FlattenState { subst: [int], done: [bool] }
+
+/// BFS ID-assignment accumulator for Pass 1 of compaction.
+///
+/// ## Fields
+/// - [region_map]: Dense `old RegionId -> new RegionId` (`-1` if unvisited).
+/// - [node_map]: Dense `old NodeId -> new NodeId` (`-1` if dead).
+/// - [value_map]: Dense `old ValueId -> new ValueId` (`-1` if dead).
+/// - [reachable]: BFS-ordered reachable `old RegionId`s.
+/// - [next_r]: Next fresh `RegionId`.
+/// - [next_n]: Next fresh `NodeId`.
+/// - [next_v]: Next fresh `ValueId`.
+/// - [queue]: BFS region queue.
+struct ReachState {
+  region_map: [int],
+  node_map: [int],
+  value_map: [int],
+  reachable: [int],
+  next_r: int,
+  next_n: int,
+  next_v: int,
+  queue: [int],
+}
+
+/// Splices all pending [InsertBefore] helper nodes directly before their anchor nodes.
+///
+/// Mirrors `compact::splice_insertions` in `O(V + |insertions|)` time.
+///
+/// ## Params
+/// - [m]: Input [ZirModule].
+/// - [insertions]: Pending [InsertBefore] list from `EditBatch`.
+///
+/// ## Returns
+/// Updated [ZirModule] with spliced `regions[*].nodes`.
+local splice_insertions(m: ZirModule, insertions: [InsertBefore]) -> ZirModule = if insertions.len == 0 {
+  m
+} else {
+  // Group inserted helpers by anchor `NodeId` and count insertions per region.
+  indexed = loop i {
+    initial by_anchor: Map(int, [int]) = Map();
+    initial reg_cnt = fill_ints(m.regions.len, 0);
+    while i < insertions.len;
+    ins = insertions[i] else #outOfBounds -> InsertBefore(region: -1, anchor: -1, helper: -1);
+    if ins.anchor >= 0 && ins.region >= 0 && ins.region < reg_cnt.len {
+      prev: [int] = by_anchor.get(ins.anchor) else #notFound -> [];
+      by_anchor' = by_anchor.set(ins.anchor, prev.push(ins.helper));
+      reg_cnt' = set_int(reg_cnt, ins.region, get_int(reg_cnt, ins.region, 0) + 1);
+    };
+    {
+      .by_anchor = by_anchor;
+      .reg_cnt = reg_cnt;
+    }
+  };
+  regs1 = loop rid {
+    initial regs = m.regions;
+    while rid < regs.len;
+    if get_int(indexed.reg_cnt, rid, 0) > 0 {
+      reg = regs[rid] else #outOfBounds -> region_empty();
+      rebuilt = loop ni {
+        initial acc: [int] = [];
+        while ni < reg.nodes.len;
+        nid = get_int(reg.nodes, ni, -1);
+        helpers: [int] = indexed.by_anchor.get(nid) else #notFound -> [];
+        acc' = concat_ints(acc, helpers).push(nid);
+        acc
+      };
+      upd = Region(kind: reg.kind, params: reg.params, nodes: rebuilt, results: reg.results);
+      regs' = regs.set(rid, upd) else #outOfBounds -> [];
+    };
+    regs
+  };
+  m with { regions = regs1 }
+};
+
+/// Path-compresses every substitution chain in [subst] in strict `O(|subst|)` time.
+///
+/// Mirrors `compact::flatten_substitutions`, handling chains, joins into already-compressed nodes, and
+/// self-loops/cycles safely without recursion.
+///
+/// ## Params
+/// - [subst]: Raw dense substitution table (`-1` means root / unsubstituted).
+///
+/// ## Returns
+/// Flattened substitution table where every substituted slot points directly to its root.
+flatten_substitutions(subst: [int]) -> [int] {
+  limit = subst.len;
+  fin = loop start {
+    initial fs = FlattenState(subst:, done: fill_bools(limit, false));
+    while start < limit;
+    if !get_bool(fs.done, start, true) {
+      first = get_int(fs.subst, start, -1);
+      if first < 0 {
+        fs' = FlattenState(subst: fs.subst, done: set_bool(fs.done, start, true));
+      } else {
+        // Walk until root (`< 0`), an already-done slot, self-loop, or length cap.
+        walk = loop {
+          initial cur = first;
+          initial trail = [start];
+          initial stop = false;
+          while !stop;
+          nxt = get_int(fs.subst, cur, -1);
+          if nxt < 0 {
+            stop' = true;
+          } else if get_bool(fs.done, cur, false) || nxt == cur || trail.len >= limit {
+            cur' = nxt;
+            stop' = true;
+          } else {
+            trail' = trail.push(cur);
+            cur' = nxt;
+          };
+          {
+            .cur = cur;
+            .trail = trail;
+          }
+        };
+        fs' = loop ti {
+          initial sub = fs.subst;
+          initial dn = fs.done;
+          while ti < walk.trail.len;
+          idx = get_int(walk.trail, ti, -1);
+          sub' = set_int(sub, idx, walk.cur);
+          dn' = set_bool(dn, idx, true);
+          FlattenState(subst: sub, done: dn)
+        };
+      };
+    };
+    fs
+  };
+  fin.subst
+}
+
+/// Marks [child] reachable and assigns it the next dense `RegionId` if unvisited.
+///
+/// ## Params
+/// - [child]: Candidate `RegionId`.
+/// - [st]: Current [ReachState].
+///
+/// ## Returns
+/// Updated [ReachState].
+local visit_region(child: int, st: ReachState) -> ReachState = if child >= 0
+  && child < st.region_map.len
+  && get_int(st.region_map, child, -1) < 0 {
+  ReachState(
+    region_map: set_int(st.region_map, child, st.next_r),
+    node_map: st.node_map,
+    value_map: st.value_map,
+    reachable: st.reachable,
+    next_r: st.next_r + 1,
+    next_n: st.next_n,
+    next_v: st.next_v,
+    queue: st.queue.push(child),
+  )
+} else { st };
+
+/// Assigns dense IDs to all live parameters, nodes, outputs, and child regions of [rid].
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [batch]: Current [EditBatch].
+/// - [rid]: Reachable `RegionId`.
+/// - [st0]: Current [ReachState].
+///
+/// ## Returns
+/// Updated [ReachState].
+local visit_region_contents(m: ZirModule, batch: EditBatch, rid: int, st0: ReachState) -> ReachState {
+  reg = m.regions[rid] else #outOfBounds -> region_empty();
+  // Map region entry parameters first to match `allocate_skeleton_arenas` order.
+  after_params = loop pi {
+    initial vm = st0.value_map;
+    initial nv = st0.next_v;
+    while pi < reg.params.len;
+    p = get_int(reg.params, pi, -1);
+    vm' = set_int(vm, p, nv);
+    nv' = nv + 1;
+    {
+      .vm = vm;
+      .nv = nv;
+    }
+  };
+  st_p = ReachState(
+    region_map: st0.region_map,
+    node_map: st0.node_map,
+    value_map: after_params.vm,
+    reachable: st0.reachable,
+    next_r: st0.next_r,
+    next_n: st0.next_n,
+    next_v: after_params.nv,
+    queue: st0.queue,
+  );
+  loop ni {
+    initial st = st_p;
+    while ni < reg.nodes.len;
+    nid = get_int(reg.nodes, ni, -1);
+    if !edit_batch_is_dead(batch, nid) && nid >= 0 && nid < m.nodes.len {
+      nm1 = set_int(st.node_map, nid, st.next_n);
+      outs = node_outs(m, nid);
+      after_outs = loop oi {
+        initial vm = st.value_map;
+        initial nv = st.next_v;
+        while oi < outs.len;
+        ov = get_int(outs, oi, -1);
+        vm' = set_int(vm, ov, nv);
+        nv' = nv + 1;
+        {
+          .vm = vm;
+          .nv = nv;
+        }
+      };
+      st1 = ReachState(
+        region_map: st.region_map,
+        node_map: nm1,
+        value_map: after_outs.vm,
+        reachable: st.reachable,
+        next_r: st.next_r,
+        next_n: st.next_n + 1,
+        next_v: after_outs.nv,
+        queue: st.queue,
+      );
+      nd = m.nodes[nid] else #outOfBounds -> node_empty();
+      kids = collect_kind_children(m, nd.kind);
+      st' = loop ci {
+        initial cur = st1;
+        while ci < kids.len;
+        cur' = visit_region(get_int(kids, ci, -1), cur);
+        cur
+      };
+    };
+    st
+  }
+}
+
+/// Performs Pass 1 BFS reachability and assigns contiguous dense IDs for live IR elements.
+///
+/// Mirrors `compact::assign_reachable_ids`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [batch]: Current [EditBatch].
+///
+/// ## Returns
+/// Populated [CompactMaps].
+local assign_reachable_ids(m: ZirModule, batch: EditBatch) -> CompactMaps {
+  empty_ids: [int] = [];
+  seeded = loop fid {
+    initial st = ReachState(
+      region_map: fill_ints(m.regions.len, -1),
+      node_map: fill_ints(m.nodes.len, -1),
+      value_map: fill_ints(m.values.len, -1),
+      reachable: empty_ids,
+      next_r: 0,
+      next_n: 0,
+      next_v: 0,
+      queue: empty_ids,
+    );
+    while fid < m.funcs.len;
+    fn_def = m.funcs[fid] else #outOfBounds -> func_def_empty();
+    st' = visit_region(fn_def.body, st);
+    st
+  };
+  fin = loop {
+    initial head = 0;
+    initial st = seeded;
+    while head < st.queue.len;
+    rid = get_int(st.queue, head, -1);
+    head' = head + 1;
+    st_rec = ReachState(
+      region_map: st.region_map,
+      node_map: st.node_map,
+      value_map: st.value_map,
+      reachable: st.reachable.push(rid),
+      next_r: st.next_r,
+      next_n: st.next_n,
+      next_v: st.next_v,
+      queue: st.queue,
+    );
+    st' = if rid >= 0 && rid < m.regions.len { visit_region_contents(m, batch, rid, st_rec) } else { st_rec };
+    st
+  };
+  CompactMaps(
+    region_map: fin.region_map,
+    node_map: fin.node_map,
+    value_map: fin.value_map,
+    reachable_regions: fin.reachable,
+  )
+}
+
+/// Applies pending insertions, substitutions, and dead-node deletions in [batch].
+///
+/// Returns both the dense compacted [ZirModule] and the pre-to-post `node_map` (`-1` when dropped). Mirrors
+/// `compact::compact_module_with_node_map`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [batch]: Accumulated [EditBatch].
+///
+/// ## Returns
+/// [CompactOut] carrying the dense module and pre-to-post `node_map`.
+compact_module_with_node_map(m: ZirModule, batch: EditBatch) -> CompactOut {
+  flat = batch with { subst = flatten_substitutions(batch.subst) };
+  compact_flat_edits(m, flat)
+}
+
+/// Compacts a batch whose substitution chains already point to their final values.
+///
+/// Fusion and law replay use the same child-region order, arena numbering and metadata remapping.
+///
+/// ## Params
+/// - [m]: Graph before insertion splicing.
+/// - [flat_batch]: Edits with path-compressed substitutions.
+///
+/// ## Returns
+/// Dense graph and the original-to-new node IDs.
+compact_flat_edits(m: ZirModule, flat_batch: EditBatch) -> CompactOut {
+  m_spliced = splice_insertions(m, flat_batch.insert_before);
+  maps = assign_reachable_ids(m_spliced, flat_batch);
+  funcs1 = loop fid {
+    initial acc: [FuncDef] = [];
+    while fid < m_spliced.funcs.len;
+    f = m_spliced.funcs[fid] else #outOfBounds -> func_def_empty();
+    nb = get_int(maps.region_map, f.body, -1);
+    new_body = if nb >= 0 then nb else f.body;
+    acc' = acc.push(FuncDef(name: f.name, body: new_body, exported: f.exported, span: f.span));
+    acc
+  };
+  out0 = zir_module_new() with { entry = m_spliced.entry, funcs = funcs1, consts = m_spliced.consts };
+  out1 = allocate_skeleton_arenas(m_spliced, maps, out0);
+  out2 = materialize_regions_and_nodes(m_spliced, flat_batch, maps, out1);
+  out3 = remap_metadata(m_spliced, flat_batch, maps, out2);
+  CompactOut(module: out3, node_map: maps.node_map)
+}
+
+/// Compacts [m] with [batch] and returns only the compacted [ZirModule].
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [batch]: Accumulated [EditBatch].
+///
+/// ## Returns
+/// Dense compacted [ZirModule].
+compact_module(m: ZirModule, batch: EditBatch) -> ZirModule = compact_module_with_node_map(m, batch).module;
+
+/// Looks up the compacted `NodeId` of [old_nid] inside `CompactOut.node_map`.
+///
+/// ## Params
+/// - [node_map]: Dense `old -> new` node map returned by [compact_module_with_node_map].
+/// - [old_nid]: Pre-compaction `NodeId`.
+///
+/// ## Returns
+/// `#some(new_nid)` when [old_nid] survived compaction, otherwise `#none`.
+compact_node_lookup(node_map: [int], old_nid: int) -> #some(int) | #none {
+  mapped = get_int(node_map, old_nid, -1);
+  if mapped >= 0 then #some(mapped) else #none
+}

@@ -1,0 +1,402 @@
+//! Independent fail-closed verifier for [CostCert] (`R6-03/cost-plan`).
+//!
+//! Mirrors: crates/zed-verify/src/cost_cert/verify.rs 1-to-1. Validates canonicality, summary consistency
+//! ($W_{lb} \le W_{ub}$ and $D_{ub} \le W_{ub}$), `@cost(#required);` obligations, work/depth claims, and all
+//! memory/resource contracts (`@noalloc`, `@preallocated`, `@fused`, `@stack`).
+
+import verify.cost_cert.codec_enc.{cost_cert_digest};
+
+import verify.cost_cert.dominance.{
+  check_claim_dominates_zero_alloc,
+  cost_at_most_dominates,
+  cost_depth_within_work,
+};
+
+import verify.cost_cert.expr.{
+  CostExpr,
+  cost_expr_eval_const_u64,
+  cost_expr_exceeds_n_log_n,
+  cost_expr_is_unbounded,
+  cost_expr_is_zero,
+  cost_expr_validate_canonical,
+};
+
+import verify.cost_cert.types.{
+  ClaimNotSatisfiedErr,
+  CostCert,
+  CostCertError,
+  CostClaim,
+  CostVerifyReport,
+  MemoryContract,
+  MemoryContractErr,
+  NonCanonicalExprErr,
+  OptReason,
+  cost_bounds_summary_to_zir_cost_hint,
+  max_reason_bytes,
+};
+
+import hash.digest.{Digest, digest_eq};
+
+import verify.codec_int.{safe_shl};
+
+/// Verification outcome of [verify_cost_cert] and [verify_cost_cert_with_subject].
+type VerifyCostCertRes = #ok(CostVerifyReport) | #err(CostCertError);
+
+/// Internal step-check outcome carrying `#ok` or a [CostCertError].
+local type CheckRes = #ok | #err(CostCertError);
+
+/// Validates canonical form of one [CostExpr] certificate field.
+///
+/// ## Params
+/// - [expr]: expression to validate.
+/// - [field]: certificate field name for diagnostics.
+///
+/// ## Returns
+/// `#ok` or `#err(#nonCanonicalExpr(...))`.
+local validate_expr_field(expr: CostExpr, field: Utf8String) -> CheckRes = match cost_expr_validate_canonical(
+  expr,
+) {
+  #ok -> #ok,
+  #err(detail) -> #err(#nonCanonicalExpr(NonCanonicalExprErr(field:, detail:))),
+};
+
+/// Validates canonicality of all four summary expressions and checks $W_{lb} \le W_{ub}$ and
+/// $D_{ub} \le W_{ub}$.
+///
+/// ## Params
+/// - [cert]: certificate under verification.
+///
+/// ## Returns
+/// `#ok` or `#err(CostCertError)`.
+local validate_summary_canonical_and_consistent(cert: CostCert) -> CheckRes {
+  s = cert.summary;
+  match validate_expr_field(s.work_lb, "summary.work_lb") {
+    #err(e) -> #err(e),
+    #ok -> match validate_expr_field(s.work_ub, "summary.work_ub") {
+      #err(e) -> #err(e),
+      #ok -> match validate_expr_field(s.depth_ub, "summary.depth_ub") {
+        #err(e) -> #err(e),
+        #ok -> match validate_expr_field(s.alloc_bytes_ub, "summary.alloc_bytes_ub") {
+          #err(e) -> #err(e),
+          #ok -> if !cost_at_most_dominates(s.work_ub, s.work_lb) {
+            #err(#inconsistentSummary("work_lb exceeds work_ub"))
+          } else if !cost_depth_within_work(s.work_ub, s.depth_ub) {
+            #err(#inconsistentSummary("depth_ub exceeds work_ub"))
+          } else { #ok },
+        },
+      },
+    },
+  }
+}
+
+/// Checks that any attached `super_linearithmic_reason` stays within `MAX_REASON_BYTES` (`512`).
+///
+/// ## Params
+/// - [cert]: certificate under verification.
+///
+/// ## Returns
+/// `#ok` or `#err(#nonCanonicalExpr(...))`.
+local validate_reason_cap(cert: CostCert) -> CheckRes = match cert.super_linearithmic_reason {
+  #none -> #ok,
+  #some(reason) -> if reason.byte_len > max_reason_bytes() {
+    #err(
+      #nonCanonicalExpr(
+        NonCanonicalExprErr(field: "super_linearithmic_reason", detail: "reason exceeds MAX_REASON_BYTES"),
+      ),
+    )
+  } else { #ok },
+};
+
+/// Returns `true` iff Unicode scalar value [cp] has the `White_Space` property (`char::is_whitespace`).
+///
+/// ## Params
+/// - [cp]: decoded Unicode scalar value.
+///
+/// ## Returns
+/// `true` for every Unicode `White_Space` codepoint.
+local is_unicode_whitespace(cp: int) -> bool = cp >= 9 && cp <= 13
+  || cp == 32
+  || cp == 133
+  || cp == 160
+  || cp == 5760
+  || cp >= 8192 && cp <= 8202
+  || cp == 8232
+  || cp == 8233
+  || cp == 8239
+  || cp == 8287
+  || cp == 12288;
+
+/// Returns `true` iff [reason] is `#some(s)` with at least one non-whitespace Unicode scalar.
+///
+/// Mirrors `has_nonempty_reason` (`!s.trim().is_empty()`) in `crates/zed-verify/src/cost_cert/verify.rs`.
+///
+/// ## Params
+/// - [reason]: optional super-linearithmic justification string.
+///
+/// ## Returns
+/// `true` when [reason] is present and non-blank.
+local has_nonempty_reason(reason: OptReason) -> bool = match reason {
+  #none -> false,
+  #some(s) -> {
+    n = s.byte_len;
+    loop {
+      initial i = 0;
+      initial .nonempty = false;
+      while i < n && !nonempty;
+      b0 = s.byte_at(i) else #outOfBounds -> 0;
+      // Decode the next valid UTF-8 codepoint and test Unicode White_Space membership.
+      if b0 < 128 {
+        if !is_unicode_whitespace(b0) {
+          nonempty' = true;
+        };
+        i' = i + 1;
+      } else if b0 < 224 && i + 1 < n {
+        b1 = s.byte_at(i + 1) else #outOfBounds -> 0;
+        cp = safe_shl(bitAnd(b0, 31), 6) + bitAnd(b1, 63);
+        if !is_unicode_whitespace(cp) {
+          nonempty' = true;
+        };
+        i' = i + 2;
+      } else if b0 < 240 && i + 2 < n {
+        b1 = s.byte_at(i + 1) else #outOfBounds -> 0;
+        b2 = s.byte_at(i + 2) else #outOfBounds -> 0;
+        cp = safe_shl(bitAnd(b0, 15), 12) + safe_shl(bitAnd(b1, 63), 6) + bitAnd(b2, 63);
+        if !is_unicode_whitespace(cp) {
+          nonempty' = true;
+        };
+        i' = i + 3;
+      } else if i + 3 < n {
+        b1 = s.byte_at(i + 1) else #outOfBounds -> 0;
+        b2 = s.byte_at(i + 2) else #outOfBounds -> 0;
+        b3 = s.byte_at(i + 3) else #outOfBounds -> 0;
+        cp = safe_shl(bitAnd(b0, 7), 18)
+          + safe_shl(bitAnd(b1, 63), 12)
+          + safe_shl(bitAnd(b2, 63), 6)
+          + bitAnd(b3, 63);
+        if !is_unicode_whitespace(cp) {
+          nonempty' = true;
+        };
+        i' = i + 4;
+      } else {
+        nonempty' = true;
+        i' = n;
+      };
+    }.nonempty
+  },
+};
+
+/// Verifies a single declared work or depth [claim] against [derived].
+///
+/// Mirrors `verify_single_claim` in `crates/zed-verify/src/cost_cert/verify.rs`.
+///
+/// ## Params
+/// - [axis]: `"work"` or `"depth"`.
+/// - [claim]: declared cost claim.
+/// - [derived]: derived upper bound expression.
+///
+/// ## Returns
+/// `#ok` or `#err(CostCertError)`.
+local verify_single_claim(
+  axis: Utf8String,
+  claim: CostClaim,
+  derived: CostExpr,
+) -> CheckRes = match validate_expr_field(claim.bound, axis) {
+  #err(e) -> #err(e),
+  #ok -> if cost_expr_is_unbounded(claim.bound) {
+    #err(#unboundedClaim(axis))
+  } else if !check_claim_dominates_zero_alloc(claim.bound, claim.kind, derived) {
+    #err(#claimNotSatisfied(ClaimNotSatisfiedErr(axis:, kind: claim.kind)))
+  } else { #ok },
+};
+
+/// Checks unit `@cost(#required);` policy obligations on [cert].
+///
+/// ## Params
+/// - [cert]: certificate under verification.
+/// - [exceeds_n_log_n]: whether derived work or work claim exceeds $O(n \log n)$.
+///
+/// ## Returns
+/// `#ok` or `#err(CostCertError)`.
+local verify_unit_cost_required(cert: CostCert, exceeds_n_log_n: bool) -> CheckRes {
+  if !cert.unit_cost_required { #ok } else if cost_expr_is_unbounded(cert.summary.work_ub) {
+    #err(#unitCostRequiredViolation("derived work is `#unbounded` under `@cost(#required);`"))
+  } else {
+    match cert.work_claim {
+      #none -> #err(
+        #unitCostRequiredViolation("missing explicit `@cost(...)` claim under `@cost(#required);`"),
+      ),
+      #some(wc) -> if cost_expr_is_unbounded(wc.bound) {
+        #err(#unboundedClaim("work"))
+      } else if exceeds_n_log_n && !has_nonempty_reason(cert.super_linearithmic_reason) {
+        #err(#missingSuperLinearithmicReason)
+      } else { #ok },
+    }
+  }
+}
+
+/// Checks `@preallocated` buffer bound against [cert] summary.
+///
+/// ## Params
+/// - [limit]: declared maximum preallocated buffer bytes.
+/// - [cert]: certificate under verification.
+///
+/// ## Returns
+/// `#ok` or `#err(#memoryContractViolated(...))`.
+local verify_preallocated_contract(limit: int, cert: CostCert) -> CheckRes {
+  s = cert.summary;
+  match s.preallocated_bytes {
+    #none -> #err(
+      #memoryContractViolated(
+        MemoryContractErr(contract: "preallocated", detail: "missing static preallocated buffer bound"),
+      ),
+    ),
+    #some(pre) -> match cost_expr_eval_const_u64(s.alloc_bytes_ub) {
+      #none -> #err(
+        #memoryContractViolated(
+          MemoryContractErr(
+            contract: "preallocated",
+            detail: "heap allocation bound is symbolic/unbounded under `@preallocated`",
+          ),
+        ),
+      ),
+      #some(alloc_const) -> if pre > limit || alloc_const > limit {
+        #err(
+          #memoryContractViolated(
+            MemoryContractErr(
+              contract: "preallocated",
+              detail: "required buffer bytes exceed declared `@preallocated` bound",
+            ),
+          ),
+        )
+      } else { #ok },
+    },
+  }
+}
+
+/// Verifies all memory/resource contracts (`@noalloc`, `@preallocated`, `@fused`, `@stack`).
+///
+/// Mirrors `verify_memory_contract` in `crates/zed-verify/src/cost_cert/verify.rs`.
+///
+/// ## Params
+/// - [c]: declared [MemoryContract].
+/// - [cert]: certificate under verification.
+///
+/// ## Returns
+/// `#ok` or `#err(#memoryContractViolated(...))`.
+local verify_memory_contract(c: MemoryContract, cert: CostCert) -> CheckRes {
+  s = cert.summary;
+  if c.noalloc && !cost_expr_is_zero(s.alloc_bytes_ub) {
+    #err(
+      #memoryContractViolated(
+        MemoryContractErr(contract: "noalloc", detail: "function may allocate heap bytes under `@noalloc`"),
+      ),
+    )
+  } else {
+    pre_res = match c.preallocated_bytes {
+      #none -> #ok,
+      #some(limit) -> verify_preallocated_contract(limit, cert),
+    };
+    match pre_res {
+      #err(e) -> #err(e),
+      #ok -> if c.fused && !s.fused {
+        #err(
+          #memoryContractViolated(
+            MemoryContractErr(
+              contract: "fused",
+              detail: "pipeline materializes intermediate collection under `@fused`",
+            ),
+          ),
+        )
+      } else {
+        match c.stack_bytes_limit {
+          #none -> #ok,
+          #some(limit) -> if s.stack_bytes_ub > limit {
+            #err(
+              #memoryContractViolated(
+                MemoryContractErr(
+                  contract: "stack",
+                  detail: "derived stack frame bound exceeds declared `@stack(bytes: ...)` limit",
+                ),
+              ),
+            )
+          } else { #ok },
+        }
+      },
+    }
+  }
+}
+
+/// Independently verifies every canonical, consistency, asymptotic/exact claim, `@cost(#required);`, and
+/// memory-contract obligation on [cert].
+///
+/// Mirrors `verify_cost_cert` in `crates/zed-verify/src/cost_cert/verify.rs` 1-to-1.
+///
+/// ## Params
+/// - [cert]: cost certificate to verify.
+///
+/// ## Returns
+/// `#ok(CostVerifyReport)` with `grade: #proved`, or `#err(CostCertError)`.
+verify_cost_cert(cert: CostCert) -> VerifyCostCertRes = match validate_summary_canonical_and_consistent(
+  cert,
+) {
+  #err(e) -> #err(e),
+  #ok -> match validate_reason_cap(cert) {
+    #err(e) -> #err(e),
+    #ok -> {
+      work_exceeds = cost_expr_exceeds_n_log_n(cert.summary.work_ub);
+      claim_exceeds = match cert.work_claim {
+        #none -> false,
+        #some(wc) -> cost_expr_exceeds_n_log_n(wc.bound),
+      };
+      exceeds_n_log_n = work_exceeds || claim_exceeds;
+      match verify_unit_cost_required(cert, exceeds_n_log_n) {
+        #err(e) -> #err(e),
+        #ok -> {
+          w_res = match cert.work_claim {
+            #none -> #ok,
+            #some(wc) -> verify_single_claim("work", wc, cert.summary.work_ub),
+          };
+          match w_res {
+            #err(e) -> #err(e),
+            #ok -> {
+              d_res = match cert.depth_claim {
+                #none -> #ok,
+                #some(dc) -> verify_single_claim("depth", dc, cert.summary.depth_ub),
+              };
+              match d_res {
+                #err(e) -> #err(e),
+                #ok -> match verify_memory_contract(cert.memory_contract, cert) {
+                  #err(e) -> #err(e),
+                  #ok -> #ok(
+                    CostVerifyReport(
+                      grade: #proved,
+                      cert_digest: cost_cert_digest(cert),
+                      zir_cost_hint: cost_bounds_summary_to_zir_cost_hint(cert.summary),
+                      exceeds_n_log_n:,
+                    ),
+                  ),
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  },
+};
+
+/// Independently verifies [cert], confirming its `subject_digest` matches [expected_subject].
+///
+/// Mirrors `verify_cost_cert_with_subject` in `crates/zed-verify/src/cost_cert/verify.rs`.
+///
+/// ## Params
+/// - [cert]: cost certificate to verify.
+/// - [expected_subject]: expected canonical function/unit subject digest.
+///
+/// ## Returns
+/// `#ok(CostVerifyReport)` or `#err(CostCertError)`.
+verify_cost_cert_with_subject(cert: CostCert, expected_subject: Digest) -> VerifyCostCertRes {
+  if !digest_eq(cert.subject_digest, expected_subject) { #err(#subjectDigestMismatch) } else {
+    verify_cost_cert(cert)
+  }
+}

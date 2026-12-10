@@ -1,0 +1,478 @@
+//! Structural index core tables and RVSDG region navigation helpers.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/index.rs
+//!
+//! Mirrors the read-only structural half of `crates/zed-verify/src/fuse_check/index.rs` (`VerifyIndexCore`,
+//! `node_ins`, `node_outs`, `gamma_brs`, `node_span`, `set_region_results`, `collect_child_regions`,
+//! `collect_kind_children`). Separating core tables here keeps `index`, `purity_cache`, and `guards` acyclic.
+//!
+//! `collect_kind_children` covers every structured RVSDG child-region owner including `#parFork` and
+//! `#dagSchedule`, matching `zed_zir::validate::for_each_child_region`.
+
+import ds.id.{fill_ints, set_int};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, byte_pos_new, file_id_new, span_new};
+
+import verify.fuse_check.zir_eq.{node_empty, region_empty, value_keypath_empty, zir_else_arms_or_empty};
+
+import zir.arr.{get_int};
+
+import zir.ir.{Region, ValueDef, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind};
+
+import zir.keypath.{ValueKeyPath, key_step_dynamic_value};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Canonical empty synthetic [Span] mirroring `EMPTY_SPAN` (`file: 0, start: 0, end: 0`).
+///
+/// ## Returns
+/// Zero-width synthetic [Span].
+empty_span() -> Span = span_new(file_id_new(0), byte_pos_new(0), byte_pos_new(0));
+
+/// Returns an empty typed `[ElseArm]` slice for bounds-checked fallbacks.
+///
+/// ## Returns
+/// Typed empty `[ElseArm]`.
+local empty_else_arms() -> [ElseArm] = [];
+
+/// Returns a sentinel [NodeRemapInfo] for unreachable bounds-checked fallbacks.
+///
+/// ## Returns
+/// Sentinel [NodeRemapInfo] with `node: -1`.
+remap_info_empty() -> NodeRemapInfo = NodeRemapInfo(
+  node: -1,
+  op: #group,
+  empty_level_policy: #preserveEmpty,
+  cert: #none,
+  lineage: #root,
+  may_collide: false,
+);
+
+/// Extracts the input `ValueId` slice of node [nid] in [m], or `[]` when out of bounds.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Ordered input `ValueId` array.
+node_ins(m: ZirModule, nid: int) -> [int] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+
+/// Extracts the output `ValueId` slice of node [nid] in [m], or `[]` when out of bounds.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Ordered output `ValueId` array.
+node_outs(m: ZirModule, nid: int) -> [int] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+
+/// Extracts the child `RegionId` slice for a branch/chunk [IdSpan] in [m].
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [branches]: Pool [IdSpan] inside `m.region_pool`.
+///
+/// ## Returns
+/// Ordered branch `RegionId` array (`[]` when span is out of bounds).
+gamma_brs(m: ZirModule, branches: IdSpan) -> [int] = match zir_region_pool_slice(m, branches) {
+  #some(xs) -> xs,
+  #none -> [],
+};
+
+/// Extracts the [ElseArm] slice for [arms_span] in `m.else_arm_pool`, or empty if out of bounds.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [arms_span]: Pool [IdSpan] inside `m.else_arm_pool`.
+///
+/// ## Returns
+/// Typed [ElseArm] array.
+else_arms_slice(m: ZirModule, arms_span: IdSpan) -> [ElseArm] = if arms_span.start < 0
+  || arms_span.len < 0
+  || arms_span.start + arms_span.len > m.else_arm_pool.len { empty_else_arms() } else {
+  zir_else_arms_or_empty(m, arms_span)
+};
+
+/// Returns the source [Span] attached to node [nid], or [empty_span] when out of bounds.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Attached source [Span] or synthetic fallback.
+node_span(m: ZirModule, nid: int) -> Span = if nid >= 0 && nid < m.node_spans.len {
+  m.node_spans[nid] else #outOfBounds -> empty_span()
+} else { empty_span() };
+
+/// Replaces `m.regions[rid].results` with [results] in `O(1)` in-place when uniquely owned.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [rid]: Target `RegionId`.
+/// - [results]: Replacement region exit `ValueId` list.
+///
+/// ## Returns
+/// Updated [ZirModule] (unchanged if [rid] is out of bounds).
+set_region_results(m: ZirModule, rid: int, results: [int]) -> ZirModule = if rid >= 0 && rid < m.regions.len {
+  reg = m.regions[rid] else #outOfBounds -> region_empty();
+  upd = Region(kind: reg.kind, params: reg.params, nodes: reg.nodes, results:);
+  // Bounds already verified so `#outOfBounds` is unreachable; keep RC=1 via `[]`.
+  regs = m.regions.set(rid, upd) else #outOfBounds -> [];
+  m with { regions = regs }
+} else { m };
+
+/// Collects all direct child `RegionId`s owned by [kind] inside [m].
+///
+/// Covers `#theta`, `#lambda`, `#gamma`, `#parBool`, `#parFork`, `#dagSchedule`, and `#elseHandle` (body,
+/// every arm handler, and optional default handler).
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [kind]: RVSDG [NodeKind] opcode.
+///
+/// ## Returns
+/// Ordered child `RegionId` array.
+collect_kind_children(m: ZirModule, kind: NodeKind) -> [int] = match kind {
+  #theta(body) -> [body],
+  #lambda(body, _, _) -> [body],
+  #gamma(branches) -> gamma_brs(m, branches),
+  #parBool(_, _, branches) -> gamma_brs(m, branches),
+  #parFork(_, _, _, branches) -> gamma_brs(m, branches),
+  #dagSchedule(_, chunks, _) -> gamma_brs(m, chunks),
+  #elseHandle(body, arms_span, def_arm) -> {
+    arms = else_arms_slice(m, arms_span);
+    with_arms = loop i {
+      initial out = [body];
+      while i < arms.len;
+      arm = arms[i] else #outOfBounds -> ElseArm(atom: SymId(raw: 0), handler: -1);
+      out' = out.push(arm.handler);
+      out
+    };
+    match def_arm { #none -> with_arms, #some(dr) -> with_arms.push(dr) }
+  },
+  _ -> [],
+};
+
+/// Collects all direct child `RegionId`s owned by node [nid] inside [m].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Ordered child `RegionId` array (`[]` when [nid] is out of bounds or a leaf node).
+collect_child_regions(m: ZirModule, nid: int) -> [int] = if nid >= 0 && nid < m.nodes.len {
+  nd = m.nodes[nid] else #outOfBounds -> node_empty();
+  collect_kind_children(m, nd.kind)
+} else { [] };
+
+/// Core `O(V + E)` structural tables backing `VerifyIndex` prior to purity caching.
+///
+/// Uses `-1` as the absent sentinel in dense `int` tables for `O(1)` lookup.
+///
+/// ## Fields
+/// - [value_producer]: Dense `ValueId -> NodeId` (`-1` for region parameters).
+/// - [use_counts]: Dense `ValueId -> use_count` across node inputs and region results.
+/// - [remap_by_node]: Dense `NodeId -> index in m.remaps` (`-1` when none).
+/// - [value_const]: Dense `ValueId -> ConstId` (`-1` when not a `#const` output).
+/// - [region_parent]: Dense `RegionId -> parent RegionId` (`-1` for top-level regions).
+/// - [node_pos]: Dense `NodeId -> zero-based index` within its owning region's `nodes`.
+struct VerifyIndexCore {
+  value_producer: [int],
+  use_counts: [int],
+  remap_by_node: [int],
+  value_const: [int],
+  region_parent: [int],
+  node_pos: [int],
+}
+
+/// Pair of value-indexed structural tables produced during `VerifyIndexCore` construction.
+///
+/// ## Fields
+/// - [value_producer]: Dense `ValueId -> producer NodeId` (`-1` if param).
+/// - [value_const]: Dense `ValueId -> ConstId` (`-1` if non-const).
+struct ValueTables { value_producer: [int], value_const: [int] }
+
+/// Accumulator holding region-pass tables during `VerifyIndexCore` construction.
+///
+/// ## Fields
+/// - [uc]: Dense `ValueId -> use_count`.
+/// - [rp]: Dense `RegionId -> parent RegionId`.
+/// - [np]: Dense `NodeId -> position in region`.
+struct RegTables { uc: [int], rp: [int], np: [int] }
+
+/// Increments `counts[vid]` by `1` when [vid] is in bounds.
+///
+/// ## Params
+/// - [counts]: Linear use-count array.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Updated use-count array.
+local inc_use(counts: [int], vid: int) -> [int] = if vid >= 0 && vid < counts.len then set_int(
+  counts,
+  vid,
+  get_int(counts, vid, 0) + 1,
+) else counts;
+
+/// Records [parent] as the owning parent region for every direct child of [kind].
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [parent]: Enclosing `RegionId`.
+/// - [kind]: Node opcode whose child regions receive [parent].
+/// - [region_parent]: Current dense parent table.
+///
+/// ## Returns
+/// Updated `region_parent` table.
+local record_child_parents(m: ZirModule, parent: int, kind: NodeKind, region_parent: [int]) -> [int] {
+  children = collect_kind_children(m, kind);
+  loop i {
+    initial rp = region_parent;
+    while i < children.len;
+    child = get_int(children, i, -1);
+    if child >= 0 && child < rp.len {
+      rp' = set_int(rp, child, parent);
+    };
+    rp
+  }
+}
+
+/// Extracts the constant pool ID if node [nid] is `#const(cid)`, else `-1`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Constant ID or `-1`.
+local node_const_id(m: ZirModule, nid: int) -> int = if nid >= 0 && nid < m.nodes.len {
+  nd = m.nodes[nid] else #outOfBounds -> node_empty();
+  match nd.kind { #constVal(cid) -> cid, _ -> -1 }
+} else { -1 };
+
+/// Populates `value_producer` and `value_const` tables in one pass over `m.values`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+///
+/// ## Returns
+/// Populated [ValueTables].
+local build_value_tables(m: ZirModule) -> ValueTables = loop vid {
+  initial vp = fill_ints(m.values.len, -1);
+  initial vc = fill_ints(m.values.len, -1);
+  while vid < m.values.len;
+  vdef = m.values[vid] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  if vdef.origin is #nodeOutput {
+    nid = match vdef.origin { #nodeOutput(n, _) -> n, #regionParam(_, _) -> -1 };
+    vp' = set_int(vp, vid, nid);
+    cid = node_const_id(m, nid);
+    if cid >= 0 {
+      vc' = set_int(vc, vid, cid);
+    };
+  };
+  ValueTables(value_producer: vp, value_const: vc)
+};
+
+/// Processes one region during [verify_index_core_build], updating use counts and parents.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [rid]: Current `RegionId`.
+/// - [acc]: Accumulated [RegTables].
+///
+/// ## Returns
+/// Updated [RegTables].
+local scan_region_tables(m: ZirModule, rid: int, acc: RegTables) -> RegTables {
+  reg = m.regions[rid] else #outOfBounds -> region_empty();
+  // Visit every node in topological order to record positions, child parents, and input uses.
+  after_nodes = loop pos {
+    initial nuc = acc.uc;
+    initial nrp = acc.rp;
+    initial nnp = acc.np;
+    while pos < reg.nodes.len;
+    nid = get_int(reg.nodes, pos, -1);
+    if nid >= 0 && nid < m.nodes.len {
+      nnp' = set_int(nnp, nid, pos);
+      nd = m.nodes[nid] else #outOfBounds -> node_empty();
+      nrp' = record_child_parents(m, rid, nd.kind, nrp);
+      ins = node_ins(m, nid);
+      nuc' = loop k {
+        initial cur_uc = nuc;
+        while k < ins.len;
+        cur_uc' = inc_use(cur_uc, get_int(ins, k, -1));
+        cur_uc
+      };
+    };
+    RegTables(uc: nuc, rp: nrp, np: nnp)
+  };
+  // Count every exit result edge of the region.
+  uc_done = loop ri {
+    initial cur_uc = after_nodes.uc;
+    while ri < reg.results.len;
+    cur_uc' = inc_use(cur_uc, get_int(reg.results, ri, -1));
+    cur_uc
+  };
+  RegTables(uc: uc_done, rp: after_nodes.rp, np: after_nodes.np)
+}
+
+/// Adds one use for each keypath source and each dynamic-key value in `m.keypaths`.
+///
+/// Mirrors `index.rs::count_keypath_uses`: keypath provenance keeps those values alive.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [counts]: Dense `ValueId -> use count` table after the region scan.
+///
+/// ## Returns
+/// Updated use-count table.
+local count_keypath_uses(m: ZirModule, counts: [int]) -> [int] = loop i {
+  initial uc = counts;
+  while i < m.keypaths.len;
+  kp: ValueKeyPath = m.keypaths[i] else #outOfBounds -> value_keypath_empty();
+  // The keypath source is one use of that value.
+  uc1 = match kp.source { #some(src) -> inc_use(uc, src), #none -> uc };
+  // Each dynamic key step is one more use of its key value.
+  uc' = loop k {
+    initial cur = uc1;
+    while k < kp.keypath.steps.len;
+    step = kp.keypath.steps[k] else #outOfBounds -> #rank(0);
+    cur' = match key_step_dynamic_value(step) { #some(dep) -> inc_use(cur, dep), #none -> cur };
+    cur
+  };
+  uc
+};
+
+/// Builds all six structural tables of [VerifyIndexCore] in a single `O(V + E)` pass.
+///
+/// ## Params
+/// - [m]: Validated [ZirModule].
+///
+/// ## Returns
+/// Populated [VerifyIndexCore].
+verify_index_core_build(m: ZirModule) -> VerifyIndexCore {
+  vt = build_value_tables(m);
+  init_rt = RegTables(
+    uc: fill_ints(m.values.len, 0),
+    rp: fill_ints(m.regions.len, -1),
+    np: fill_ints(m.nodes.len, 0),
+  );
+  reg_pass = loop rid {
+    initial rt = init_rt;
+    while rid < m.regions.len;
+    rt' = scan_region_tables(m, rid, rt);
+    rt
+  };
+  // Keypath sources and dynamic keys count as uses, as in `VerifyIndex::build`.
+  uc_kp = count_keypath_uses(m, reg_pass.uc);
+  remap_tbl = loop ri {
+    initial tbl = fill_ints(m.nodes.len, -1);
+    while ri < m.remaps.len;
+    info = m.remaps[ri] else #outOfBounds -> remap_info_empty();
+    if info.node >= 0 && info.node < tbl.len {
+      tbl' = set_int(tbl, info.node, ri);
+    };
+    tbl
+  };
+  VerifyIndexCore(
+    value_producer: vt.value_producer,
+    use_counts: uc_kp,
+    remap_by_node: remap_tbl,
+    value_const: vt.value_const,
+    region_parent: reg_pass.rp,
+    node_pos: reg_pass.np,
+  )
+}
+
+/// Returns the producing `NodeId` of [vid], or `#none` for region parameters / out of bounds.
+///
+/// ## Params
+/// - [core]: Precomputed [VerifyIndexCore].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(node_id)` or `#none`.
+core_producer(core: VerifyIndexCore, vid: int) -> #some(int) | #none {
+  nid = get_int(core.value_producer, vid, -1);
+  if nid >= 0 then #some(nid) else #none
+}
+
+/// Returns the constant literal payload of [vid] when produced by a `#const` node.
+///
+/// ## Params
+/// - [core]: Precomputed [VerifyIndexCore].
+/// - [m]: Source [ZirModule].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(ConstVal)` or `#none`.
+core_const_of(core: VerifyIndexCore, m: ZirModule, vid: int) -> #some(ConstVal) | #none {
+  cid = get_int(core.value_const, vid, -1);
+  if cid >= 0 && cid < m.consts.len { #some(m.consts[cid] else #outOfBounds -> #unit) } else { #none }
+}
+
+/// Returns the [NodeRemapInfo] attached to node [nid], if present.
+///
+/// ## Params
+/// - [core]: Precomputed [VerifyIndexCore].
+/// - [m]: Source [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `#some(NodeRemapInfo)` or `#none`.
+core_remap_of(core: VerifyIndexCore, m: ZirModule, nid: int) -> #some(NodeRemapInfo) | #none {
+  ridx = get_int(core.remap_by_node, nid, -1);
+  if ridx >= 0 && ridx < m.remaps.len { #some(m.remaps[ridx] else #outOfBounds -> remap_info_empty()) } else {
+    #none
+  }
+}
+
+/// Returns the total live use count of [vid] across node inputs and region results.
+///
+/// ## Params
+/// - [core]: Precomputed [VerifyIndexCore].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Non-negative use count (`0` if out of bounds).
+core_use_count(core: VerifyIndexCore, vid: int) -> int = get_int(core.use_counts, vid, 0);
+
+/// Returns `true` when [vid] has at most one live use (`use_count <= 1`).
+///
+/// ## Params
+/// - [core]: Precomputed [VerifyIndexCore].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff `core_use_count(core, vid) <= 1`.
+core_is_single_use(core: VerifyIndexCore, vid: int) -> bool = core_use_count(core, vid) <= 1;
+
+/// Returns `true` iff [target] lies inside the region tree rooted at [root].
+///
+/// ## Params
+/// - [core]: Precomputed [VerifyIndexCore].
+/// - [root]: Ancestor `RegionId`.
+/// - [target]: Candidate descendant `RegionId`.
+///
+/// ## Returns
+/// `true` iff `target == root` or an ancestor of [target] equals [root].
+core_is_in_region_subtree(core: VerifyIndexCore, root: int, target: int) -> bool = loop {
+  initial cur = target;
+  initial steps = 0;
+  initial found = false;
+  while cur >= 0 && !found && steps <= core.region_parent.len;
+  if cur == root {
+    found' = true;
+  } else {
+    cur' = get_int(core.region_parent, cur, -1);
+    steps' = steps + 1;
+  };
+  found
+};

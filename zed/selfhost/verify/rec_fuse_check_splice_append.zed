@@ -1,0 +1,356 @@
+//! Low-level flat-arena coordinate shifting, dead-body metadata clearing, and patch-appending helpers for
+//! strictly `O(|patch|)` single-function RVSDG splicing in `verify.rec_fuse_check`.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_splice.rs
+
+import ds.id.{set_bool, set_int};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import verify.fuse_check.zir_eq.{node_empty, region_empty, value_keypath_empty};
+
+import verify.rec_fuse_check_emit.{collect_kind_children, node_inputs_or_empty, node_outputs_or_empty};
+
+import zir.arr.{OptInt, get_int, set_opt_int};
+
+import zir.facts.{AliasClass, EdgeFact, edge_fact_unknown};
+
+import zir.ir.{Node, Region, ValueDef, ValueOrigin, ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, ElseArm, NodeKind, OptRegionId, id_span_new};
+
+import zir.keypath.{KeyStep, ValueKeyPath, key_step_dynamic_value, keypath_from_steps};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Mutable incremental index state maintained across `O(|patch| + log F)` splices.
+///
+/// Mirrors `rec_fuse_check_splice::SpliceIndexState`.
+///
+/// ## Fields
+/// - [region_orders]: Per-region topological node schedules.
+/// - [use_counts]: Per-value live use counts.
+/// - [remap_index]: `NodeId -> index in module.remaps` for live remap entries.
+/// - [keypath_index]: `ValueId -> index in module.keypaths` for live keypath entries.
+/// - [keypath_regions]: Per-region flag indicating whether any value in the region carries a keypath.
+struct SpliceIndexState {
+  region_orders: [[NodeId]],
+  use_counts: [int],
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+  keypath_regions: [bool],
+}
+
+/// Base flat-arena index offsets for shifting a single-function patch into `current`.
+///
+/// Mirrors `rec_fuse_check_splice::ArenaOffsets`.
+struct ArenaOffsets { r: int, n: int, v: int, c: int, vp: int, rp: int, ep: int }
+
+/// Default [NodeRemapInfo] sentinel for bounds-checked fallbacks.
+local default_remap() -> NodeRemapInfo = NodeRemapInfo(
+  node: -1,
+  op: #group,
+  cert: #none,
+  lineage: #root,
+  empty_level_policy: #preserveEmpty,
+  may_collide: false,
+);
+
+/// Grows an `[int]` array to at least [target] slots by appending `0`.
+local grow_ints(xs: [int], target: int) -> [int] = loop {
+  initial .acc = xs;
+  while acc.len < target;
+  acc' = acc.push(0);
+}.acc;
+
+/// Grows an `[OptInt]` array to at least [target] slots by appending `#none`.
+local grow_opt_ints(xs: [OptInt], target: int) -> [OptInt] = loop {
+  initial .acc = xs;
+  while acc.len < target;
+  acc' = acc.push(#none);
+}.acc;
+
+/// Grows a `[bool]` array to at least [target] slots by appending `false`.
+local grow_bools(xs: [bool], target: int) -> [bool] = loop {
+  initial .acc = xs;
+  while acc.len < target;
+  acc' = acc.push(false);
+}.acc;
+
+/// Increments `counts[vid]` by 1 when in bounds.
+local inc_use(counts: [int], vid: ValueId) -> [int] = if vid >= 0 && vid < counts.len {
+  set_int(counts, vid, get_int(counts, vid, 0) + 1)
+} else { counts };
+
+/// Tallies value uses referenced by [kp] (`value`, optional `source`, and `#dynamicKey` steps).
+///
+/// Mirrors `rec_fuse_check_splice::tally_keypath_uses`.
+tally_keypath_uses(kp: ValueKeyPath, use_counts: [int]) -> [int] {
+  c1 = inc_use(use_counts, kp.value);
+  c2 = match kp.source { #some(s) -> inc_use(c1, s), #none -> c1 };
+  loop i {
+    initial .acc = c2;
+    while i < kp.keypath.steps.len;
+    step: KeyStep = kp.keypath.steps[i] else #outOfBounds -> #rank(0);
+    acc' = match key_step_dynamic_value(step) { #some(dv) -> inc_use(acc, dv), #none -> acc };
+  }.acc
+}
+
+/// Clears live `remap_index` and `keypath_index` slots for every region/node owned by [old_body].
+///
+/// Mirrors `rec_fuse_check_splice::clear_dead_func_metadata`.
+clear_dead_func_metadata(m: ZirModule, old_body: RegionId, idx: SpliceIndexState) -> SpliceIndexState {
+  empty_stk: [RegionId] = [];
+  res = loop {
+    initial .ri = idx.remap_index;
+    initial .ki = idx.keypath_index;
+    initial stk: [RegionId] = [old_body];
+    while stk.len > 0;
+    (rest, rid) = stk.pop() else #empty -> (empty_stk, -1);
+    reg = m.regions[rid] else #outOfBounds -> region_empty();
+    ki1 = loop pi {
+      initial .k = ki;
+      while pi < reg.params.len;
+      k' = set_opt_int(k, get_int(reg.params, pi, -1), #none);
+    }.k;
+    step = loop ni {
+      initial .r = ri;
+      initial .k = ki1;
+      initial .st = rest;
+      while ni < reg.nodes.len;
+      nid = get_int(reg.nodes, ni, -1);
+      r' = set_opt_int(r, nid, #none);
+      outs = node_outputs_or_empty(m, nid);
+      k' = loop oi {
+        initial .kk = k;
+        while oi < outs.len;
+        kk' = set_opt_int(kk, get_int(outs, oi, -1), #none);
+      }.kk;
+      nd = m.nodes[nid] else #outOfBounds -> node_empty();
+      kids = collect_kind_children(m, nd.kind);
+      st' = loop ci {
+        initial .acc = st;
+        while ci < kids.len;
+        acc' = acc.push(get_int(kids, ci, -1));
+      }.acc;
+    };
+    ri' = step.r;
+    ki' = step.k;
+    stk' = step.st;
+  };
+  idx with { remap_index = res.ri, keypath_index = res.ki }
+}
+
+/// Shifts all arena handles inside [kind] by [off].
+///
+/// Mirrors `rec_fuse_check_splice::shift_node_kind`.
+local shift_node_kind(kind: NodeKind, off: ArenaOffsets) -> NodeKind = match kind {
+  #constVal(c) -> #constVal(off.c + c),
+  #lambda(body, param_count, result_count) -> #lambda(off.r + body, param_count, result_count),
+  #gamma(branches) -> #gamma(id_span_new(off.rp + branches.start, branches.len)),
+  #theta(body) -> #theta(off.r + body),
+  #elseHandle(body, arms, default_arm) -> {
+    ndef: OptRegionId = match default_arm { #some(d) -> #some(off.r + d), #none -> #none };
+    #elseHandle(off.r + body, id_span_new(off.ep + arms.start, arms.len), ndef)
+  },
+  other -> other,
+};
+
+/// Shifts all `ValueId` handles inside [kp] by [base_v].
+///
+/// Mirrors `rec_fuse_check_splice::shift_keypath`.
+local shift_keypath(kp: ValueKeyPath, base_v: int) -> ValueKeyPath {
+  steps = loop i {
+    initial .acc: [KeyStep] = [];
+    while i < kp.keypath.steps.len;
+    step: KeyStep = kp.keypath.steps[i] else #outOfBounds -> #rank(0);
+    shifted: KeyStep = match step { #dynamicKey(dv) -> #dynamicKey(base_v + dv), other -> other };
+    acc' = acc.push(shifted);
+  }.acc;
+  nsrc: #none | #some(ValueId) = match kp.source { #some(s) -> #some(base_v + s), #none -> #none };
+  ValueKeyPath(
+    value: base_v + kp.value,
+    source: nsrc,
+    transform: kp.transform,
+    keypath: keypath_from_steps(steps),
+    origin: kp.origin,
+  )
+}
+
+/// Shifts every `int` element of [xs] by [delta].
+local shift_ints(xs: [int], delta: int) -> [int] = loop i {
+  initial .acc: [int] = [];
+  while i < xs.len;
+  acc' = acc.push(delta + get_int(xs, i, 0));
+}.acc;
+
+/// Appends shifted patch regions, nodes, spans, and schedules onto `(current, idx)`.
+///
+/// Mirrors `rec_fuse_check_splice::append_patch_regions_nodes`.
+local append_patch_regions_nodes(
+  current: ZirModule,
+  patch: ZirModule,
+  patch_orders: [[NodeId]],
+  off: ArenaOffsets,
+  idx: SpliceIndexState,
+) -> (ZirModule, SpliceIndexState) {
+  empty_ord: [NodeId] = [];
+  rstep = loop rid {
+    initial .regs = current.regions;
+    initial .orders = idx.region_orders;
+    initial .uses = idx.use_counts;
+    while rid < patch.regions.len;
+    reg = patch.regions[rid] else #outOfBounds -> region_empty();
+    s_res = shift_ints(reg.results, off.v);
+    shifted = Region(
+      kind: reg.kind,
+      params: shift_ints(reg.params, off.v),
+      nodes: shift_ints(reg.nodes, off.n),
+      results: s_res,
+    );
+    uses' = loop ri {
+      initial .u = uses;
+      while ri < s_res.len;
+      u' = inc_use(u, get_int(s_res, ri, -1));
+    }.u;
+    regs' = regs.push(shifted);
+    po = patch_orders[rid] else #outOfBounds -> empty_ord;
+    orders' = orders.push(shift_ints(po, off.n));
+  };
+  nstep = loop nid {
+    initial .nds = current.nodes;
+    initial .sps = current.node_spans;
+    initial .uses = rstep.uses;
+    while nid < patch.nodes.len;
+    nd = patch.nodes[nid] else #outOfBounds -> node_empty();
+    shifted = Node(
+      region: off.r + nd.region,
+      kind: shift_node_kind(nd.kind, off),
+      inputs: id_span_new(off.vp + nd.inputs.start, nd.inputs.len),
+      outputs: id_span_new(off.vp + nd.outputs.start, nd.outputs.len),
+    );
+    ins = node_inputs_or_empty(patch, nid);
+    uses' = loop ii {
+      initial .u = uses;
+      while ii < ins.len;
+      u' = inc_use(u, off.v + get_int(ins, ii, 0));
+    }.u;
+    nds' = nds.push(shifted);
+    sps' = sps.push(patch.node_spans[nid] else #outOfBounds -> span_synthetic());
+  };
+  (
+    current with { regions = rstep.regs, nodes = nstep.nds, node_spans = nstep.sps },
+    idx with { region_orders = rstep.orders, use_counts = nstep.uses },
+  )
+}
+
+/// Appends shifted patch values, edge facts, remaps, and keypaths onto `(current, idx)`.
+///
+/// Mirrors `rec_fuse_check_splice::append_patch_values_meta`.
+local append_patch_values_meta(
+  current: ZirModule,
+  patch: ZirModule,
+  off: ArenaOffsets,
+  idx: SpliceIndexState,
+) -> (ZirModule, SpliceIndexState) {
+  def_vd = ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+  vals = loop i {
+    initial .acc = current.values;
+    while i < patch.values.len;
+    vd = patch.values[i] else #outOfBounds -> def_vd;
+    org: ValueOrigin = match vd.origin {
+      #regionParam(r, slot) -> #regionParam(off.r + r, slot),
+      #nodeOutput(n, slot) -> #nodeOutput(off.n + n, slot),
+    };
+    acc' = acc.push(ValueDef(region: off.r + vd.region, origin: org, name: vd.name));
+  }.acc;
+  facts = loop i {
+    initial .acc = current.edge_facts;
+    while i < patch.edge_facts.len;
+    ef = patch.edge_facts[i] else #outOfBounds -> edge_fact_unknown();
+    upd = match ef.alias { #region(r) -> ef with { alias = #region(off.r + r) }, _ -> ef };
+    acc' = acc.push(upd);
+  }.acc;
+  rstep = loop i {
+    initial .rems = current.remaps;
+    initial .ri = idx.remap_index;
+    while i < patch.remaps.len;
+    info = patch.remaps[i] else #outOfBounds -> default_remap();
+    shifted = info with { node = off.n + info.node };
+    r_idx = rems.len;
+    ri' = set_opt_int(ri, shifted.node, #some(r_idx));
+    rems' = rems.push(shifted);
+  };
+  kstep = loop i {
+    initial .kps = current.keypaths;
+    initial .ki = idx.keypath_index;
+    initial .kr = idx.keypath_regions;
+    initial .uses = idx.use_counts;
+    while i < patch.keypaths.len;
+    kp = patch.keypaths[i] else #outOfBounds -> value_keypath_empty();
+    shifted = shift_keypath(kp, off.v);
+    uses' = tally_keypath_uses(shifted, uses);
+    v_reg = (vals[shifted.value] else #outOfBounds -> def_vd).region;
+    kr' = set_bool(kr, v_reg, true);
+    k_idx = kps.len;
+    ki' = set_opt_int(ki, shifted.value, #some(k_idx));
+    kps' = kps.push(shifted);
+  };
+  (
+    current with { values = vals, edge_facts = facts, remaps = rstep.rems, keypaths = kstep.kps },
+    idx with {
+      use_counts = kstep.uses,
+      remap_index = rstep.ri,
+      keypath_index = kstep.ki,
+      keypath_regions = kstep.kr,
+    },
+  )
+}
+
+/// Appends all shifted pools, arenas, and metadata of [patch] onto `(current, idx)`.
+///
+/// Mirrors `rec_fuse_check_splice::append_patch_arenas`.
+append_patch_arenas(
+  current: ZirModule,
+  patch: ZirModule,
+  patch_orders: [[NodeId]],
+  off: ArenaOffsets,
+  idx: SpliceIndexState,
+) -> (ZirModule, SpliceIndexState) {
+  consts = loop i {
+    initial .acc = current.consts;
+    while i < patch.consts.len;
+    cv: ConstVal = patch.consts[i] else #outOfBounds -> #unit;
+    acc' = acc.push(cv);
+  }.acc;
+  vp = loop i {
+    initial .acc = current.value_pool;
+    while i < patch.value_pool.len;
+    acc' = acc.push(off.v + get_int(patch.value_pool, i, 0));
+  }.acc;
+  rp = loop i {
+    initial .acc = current.region_pool;
+    while i < patch.region_pool.len;
+    acc' = acc.push(off.r + get_int(patch.region_pool, i, 0));
+  }.acc;
+  def_arm = ElseArm(atom: sym_id(0), handler: 0);
+  ep = loop i {
+    initial .acc = current.else_arm_pool;
+    while i < patch.else_arm_pool.len;
+    a = patch.else_arm_pool[i] else #outOfBounds -> def_arm;
+    acc' = acc.push(ElseArm(atom: a.atom, handler: off.r + a.handler));
+  }.acc;
+  c1 = current with { consts = consts, value_pool = vp, region_pool = rp, else_arm_pool = ep };
+  idx1 = idx with {
+    use_counts = grow_ints(idx.use_counts, current.values.len + patch.values.len),
+    remap_index = grow_opt_ints(idx.remap_index, current.nodes.len + patch.nodes.len),
+    keypath_index = grow_opt_ints(idx.keypath_index, current.values.len + patch.values.len),
+    keypath_regions = grow_bools(idx.keypath_regions, current.regions.len + patch.regions.len),
+  };
+  (c2, idx2) = append_patch_regions_nodes(c1, patch, patch_orders, off, idx1);
+  append_patch_values_meta(c2, patch, off, idx2)
+}

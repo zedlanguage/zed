@@ -1,0 +1,237 @@
+//! Binary min-heap, canonical linear-term keys, and row algebra helpers for Omega.
+//!
+//! Mirrors: crates/zed-verify/src/tactics/omega.rs (min-heap, row negation, and GCD algebra), matching
+//! `BinaryHeap<Reverse<(usize, u32)>>` and exact row negation, coefficient lookup, and GCD division.
+
+import ds.id.{int_to_str};
+
+import verify.codec_int.{int_div_floor, int_gcd};
+
+import verify.linear.{LinearIneq, LinearTerm};
+
+/// Priority-queue entry ordered lexicographically by `(score, var)`.
+///
+/// ## Fields
+/// - [score]: Elimination cost estimate `pos_deg * neg_deg`.
+/// - [var]: Variable index.
+struct HeapEntry { score: int, var: int }
+
+/// Returns a sentinel [HeapEntry] for bounds-safe array fallbacks.
+///
+/// ## Returns
+/// Zeroed [HeapEntry].
+heap_entry_empty() -> HeapEntry = HeapEntry(score: 0, var: 0);
+
+/// Returns `true` iff [a] precedes [b] in lexicographic `(score, var)` order.
+///
+/// ## Params
+/// - [a]: Left entry.
+/// - [b]: Right entry.
+///
+/// ## Returns
+/// `true` iff `a < b`.
+local heap_entry_lt(a: HeapEntry, b: HeapEntry) -> bool = a.score < b.score
+  || a.score == b.score && a.var < b.var;
+
+/// Updates element [idx] of a [HeapEntry] array at `RC=1`.
+///
+/// ## Params
+/// - [xs]: Heap backing array.
+/// - [idx]: Index to update.
+/// - [val]: Replacement entry.
+///
+/// ## Returns
+/// Updated heap array.
+local set_heap_entry(xs: [HeapEntry], idx: int, val: HeapEntry) -> [HeapEntry] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Pushes [entry] onto the binary min-heap [heap], preserving the heap invariant.
+///
+/// ## Params
+/// - [heap]: Existing binary min-heap.
+/// - [entry]: New `(score, var)` entry.
+///
+/// ## Returns
+/// Updated min-heap containing [entry].
+heap_push(heap: [HeapEntry], entry: HeapEntry) -> [HeapEntry] {
+  start_idx = heap.len;
+  pushed = heap.push(entry);
+  // Sift the newly appended entry upward until its parent is no larger.
+  loop {
+    initial arr = pushed;
+    initial idx = start_idx;
+    while idx > 0;
+    parent = (idx - 1) div 2;
+    cur = arr[idx] else #outOfBounds -> heap_entry_empty();
+    par = arr[parent] else #outOfBounds -> heap_entry_empty();
+    if heap_entry_lt(cur, par) {
+      swapped = set_heap_entry(arr, idx, par);
+      arr' = set_heap_entry(swapped, parent, cur);
+      idx' = parent;
+    } else {
+      idx' = 0;
+    };
+    arr
+  }
+}
+
+/// Pops the smallest `(score, var)` entry from the binary min-heap [heap].
+///
+/// ## Params
+/// - [heap]: Binary min-heap.
+///
+/// ## Returns
+/// `#none` if empty, else `#some((min_entry, remaining_heap))`.
+heap_pop(heap: [HeapEntry]) -> #some((HeapEntry, [HeapEntry])) | #none = if heap.len == 0 {
+  #none
+} else if heap.len == 1 {
+  top = heap[0] else #outOfBounds -> heap_entry_empty();
+  #some((top, []))
+} else {
+  top = heap[0] else #outOfBounds -> heap_entry_empty();
+  (rest_raw, last) = heap.pop() else #empty -> ([], heap_entry_empty());
+  rest: [HeapEntry] = rest_raw;
+  rooted = set_heap_entry(rest, 0, last);
+  n = rooted.len;
+  // Sift the moved tail element downward to restore the min-heap property.
+  fixed = loop {
+    initial arr = rooted;
+    initial idx = 0;
+    initial moving = true;
+    while moving;
+    left = 2 * idx + 1;
+    right = left + 1;
+    if left >= n {
+      moving' = false;
+    } else {
+      cur = arr[idx] else #outOfBounds -> heap_entry_empty();
+      lv = arr[left] else #outOfBounds -> heap_entry_empty();
+      best_idx = if right < n {
+        rv = arr[right] else #outOfBounds -> heap_entry_empty();
+        if heap_entry_lt(rv, lv) then right else left
+      } else { left };
+      best_val = arr[best_idx] else #outOfBounds -> heap_entry_empty();
+      if heap_entry_lt(best_val, cur) {
+        s1 = set_heap_entry(arr, idx, best_val);
+        arr' = set_heap_entry(s1, best_idx, cur);
+        idx' = best_idx;
+      } else {
+        moving' = false;
+      };
+    };
+    arr
+  };
+  #some((top, fixed))
+};
+
+/// Encodes a canonical sorted `[LinearTerm]` vector into an injective map key.
+///
+/// ## Params
+/// - [terms]: Strictly sorted non-zero linear terms.
+///
+/// ## Returns
+/// Canonical delimiter-framed key string (`"var:coeff,..."`).
+terms_map_key(terms: [LinearTerm]) -> Utf8String = loop i {
+  initial acc = "";
+  while i < terms.len;
+  t = terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+  acc' = acc ++ int_to_str(t.var) ++ ":" ++ int_to_str(t.coeff) ++ ",";
+  acc
+};
+
+/// Negates an integer inequality `a·x <= b` to `-a·x <= -b - 1` (`a·x >= b + 1`).
+///
+/// ## Params
+/// - [goal]: Integer linear inequality to strictly negate.
+///
+/// ## Returns
+/// Strictly negated [LinearIneq].
+negate_int_ineq_row(goal: LinearIneq) -> LinearIneq {
+  neg_terms = loop i {
+    initial out: [LinearTerm] = [];
+    while i < goal.terms.len;
+    t = goal.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+    out' = out.push(LinearTerm(var: t.var, coeff: -t.coeff));
+    out
+  };
+  LinearIneq(terms: neg_terms, bound: -(goal.bound + 1))
+}
+
+/// Alias of [negate_int_ineq_row] negating `a·x <= b` to `-a·x <= -b - 1`.
+///
+/// ## Params
+/// - [goal]: Integer linear inequality to strictly negate.
+///
+/// ## Returns
+/// Strictly negated [LinearIneq].
+negate_int_ineq(goal: LinearIneq) -> LinearIneq = negate_int_ineq_row(goal);
+
+/// Looks up the coefficient of [var] in sorted row [row] via binary search.
+///
+/// ## Params
+/// - [row]: Canonical linear inequality with sorted terms.
+/// - [var]: Variable index to query.
+///
+/// ## Returns
+/// Exact coefficient of [var], or `0` when absent.
+coeff_of(row: LinearIneq, var: int) -> int = loop {
+  initial lo = 0;
+  initial hi = row.terms.len;
+  initial found = 0;
+  initial done = false;
+  while lo < hi && !done;
+  mid = lo + (hi - lo) div 2;
+  t = row.terms[mid] else #outOfBounds -> LinearTerm(var: -1, coeff: 0);
+  if t.var == var {
+    found' = t.coeff;
+    done' = true;
+  } else if t.var < var {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+  found
+};
+
+/// Computes the positive GCD of all term coefficients in [row].
+///
+/// ## Params
+/// - [row]: Canonical linear inequality.
+///
+/// ## Returns
+/// `#none` when [row] has no terms, else `#some(gcd)`.
+row_coeff_gcd(row: LinearIneq) -> #some(int) | #none = if row.terms.len == 0 { #none } else {
+  first = row.terms[0] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+  first_abs = if first.coeff < 0 then -first.coeff else first.coeff;
+  g = loop i {
+    initial cur = first_abs;
+    while i + 1 < row.terms.len && cur != 1;
+    t = row.terms[i + 1] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+    t_abs = if t.coeff < 0 then -t.coeff else t.coeff;
+    cur' = int_gcd(cur, t_abs);
+    cur
+  };
+  #some(g)
+};
+
+/// Divides every coefficient and the bound of [row] by positive [g] using floor division.
+///
+/// ## Params
+/// - [row]: Linear inequality whose coefficients are divisible by [g].
+/// - [g]: Positive GCD divisor.
+///
+/// ## Returns
+/// Tightened [LinearIneq].
+divide_floor_row(row: LinearIneq, g: int) -> LinearIneq {
+  div_terms = loop i {
+    initial out: [LinearTerm] = [];
+    while i < row.terms.len;
+    t = row.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+    c = int_div_floor(t.coeff, g) else #divByZero -> 0;
+    out' = out.push(LinearTerm(var: t.var, coeff: c));
+    out
+  };
+  b = int_div_floor(row.bound, g) else #divByZero -> 0;
+  LinearIneq(terms: div_terms, bound: b)
+}

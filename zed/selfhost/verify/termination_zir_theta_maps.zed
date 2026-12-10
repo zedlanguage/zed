@@ -1,0 +1,314 @@
+//! Deterministic table lookup and `RC=1` update helpers for `ThetaFrame` and `ThetaContPath` maps
+//! (`slot_origin`, `slot_var`, `slot_updates`, `arr_writes`, `monotone_vals`, `bool_preds`).
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_theta.rs
+
+import verify.termination.{OptIntVal};
+
+import verify.termination_zir_theta_types.{
+  ArrWriteEntry,
+  BoolPred,
+  MonotoneValEntry,
+  OptMonotoneVal,
+  OptThetaSlot,
+  OptThetaSlotUpdate,
+  SlotUpdateEntry,
+  SlotVarEntry,
+  ThetaSlot,
+  ThetaSlotUpdate,
+  ValPredEntry,
+  ValSlotEntry,
+  theta_slot_eq,
+};
+
+/// Looks up [vid] in [entries] (`ValueId -> ThetaSlot`).
+///
+/// ## Params
+/// - [entries]: slot-origin table.
+/// - [vid]: SSA value id.
+///
+/// ## Returns
+/// [OptThetaSlot] containing the origin slot, or `has: false`.
+slot_origin_get(entries: [ValSlotEntry], vid: int) -> OptThetaSlot {
+  def_s: ThetaSlot = #tsParam(0);
+  def_e = ValSlotEntry(vid: -1, slot: def_s);
+  st = loop i {
+    initial .found = false;
+    initial .val: ThetaSlot = def_s;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.vid == vid {
+      found' = true;
+      val' = e.slot;
+    };
+  };
+  OptThetaSlot(has: st.found, val: st.val)
+}
+
+/// Inserts or updates `(vid, slot)` in [entries].
+///
+/// ## Params
+/// - [entries]: slot-origin table.
+/// - [vid]: SSA value id.
+/// - [slot]: origin [ThetaSlot].
+///
+/// ## Returns
+/// Updated slot-origin table.
+slot_origin_insert(entries: [ValSlotEntry], vid: int, slot: ThetaSlot) -> [ValSlotEntry] {
+  def_e = ValSlotEntry(vid: -1, slot: #tsParam(0));
+  pos = loop i {
+    initial .idx = -1;
+    while i < entries.len && idx < 0;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.vid == vid {
+      idx' = i;
+    };
+  }.idx;
+  entry = ValSlotEntry(vid:, slot:);
+  if pos >= 0 && pos < entries.len { entries.set(pos, entry) else #outOfBounds -> [] } else {
+    entries.push(entry)
+  }
+}
+
+/// Looks up [slot] in [entries] (`ThetaSlot -> var`).
+///
+/// ## Params
+/// - [entries]: slot-to-var table.
+/// - [slot]: target slot.
+///
+/// ## Returns
+/// [OptIntVal] carrying the variable index, or `has: false`.
+slot_var_get(entries: [SlotVarEntry], slot: ThetaSlot) -> OptIntVal {
+  def_e = SlotVarEntry(slot: #tsParam(0), var: 0);
+  st = loop i {
+    initial .found = false;
+    initial .val = 0;
+    while i < entries.len && !found;
+    e = entries[i] else #outOfBounds -> def_e;
+    if theta_slot_eq(e.slot, slot) {
+      found' = true;
+      val' = e.var;
+    };
+  };
+  OptIntVal(has: st.found, val: st.val)
+}
+
+/// Inserts or updates `(slot, var)` in [entries].
+///
+/// ## Params
+/// - [entries]: slot-to-var table.
+/// - [slot]: target slot.
+/// - [var]: linear variable index.
+///
+/// ## Returns
+/// Updated slot-to-var table.
+slot_var_insert(entries: [SlotVarEntry], slot: ThetaSlot, var: int) -> [SlotVarEntry] {
+  def_e = SlotVarEntry(slot: #tsParam(0), var: 0);
+  pos = loop i {
+    initial .idx = -1;
+    while i < entries.len && idx < 0;
+    e = entries[i] else #outOfBounds -> def_e;
+    if theta_slot_eq(e.slot, slot) {
+      idx' = i;
+    };
+  }.idx;
+  entry = SlotVarEntry(slot:, var:);
+  if pos >= 0 && pos < entries.len { entries.set(pos, entry) else #outOfBounds -> [] } else {
+    entries.push(entry)
+  }
+}
+
+/// Looks up [slot] in [entries] (`ThetaSlot -> ThetaSlotUpdate`).
+///
+/// ## Params
+/// - [entries]: slot-update table.
+/// - [slot]: target slot.
+///
+/// ## Returns
+/// [OptThetaSlotUpdate] carrying the update, or `has: false`.
+slot_updates_get(entries: [SlotUpdateEntry], slot: ThetaSlot) -> OptThetaSlotUpdate {
+  def_u: ThetaSlotUpdate = #tsuUnknown;
+  def_e = SlotUpdateEntry(slot: #tsParam(0), update: def_u);
+  st = loop i {
+    initial .found = false;
+    initial .val: ThetaSlotUpdate = def_u;
+    while i < entries.len && !found;
+    e = entries[i] else #outOfBounds -> def_e;
+    if theta_slot_eq(e.slot, slot) {
+      found' = true;
+      val' = e.update;
+    };
+  };
+  OptThetaSlotUpdate(has: st.found, val: st.val)
+}
+
+/// Inserts or updates `(slot, update)` in [entries].
+///
+/// ## Params
+/// - [entries]: slot-update table.
+/// - [slot]: target slot.
+/// - [update]: abstract [ThetaSlotUpdate].
+///
+/// ## Returns
+/// Updated slot-update table.
+slot_updates_insert(
+  entries: [SlotUpdateEntry],
+  slot: ThetaSlot,
+  update: ThetaSlotUpdate,
+) -> [SlotUpdateEntry] {
+  def_e = SlotUpdateEntry(slot: #tsParam(0), update: #tsuUnknown);
+  pos = loop i {
+    initial .idx = -1;
+    while i < entries.len && idx < 0;
+    e = entries[i] else #outOfBounds -> def_e;
+    if theta_slot_eq(e.slot, slot) {
+      idx' = i;
+    };
+  }.idx;
+  entry = SlotUpdateEntry(slot:, update:);
+  if pos >= 0 && pos < entries.len { entries.set(pos, entry) else #outOfBounds -> [] } else {
+    entries.push(entry)
+  }
+}
+
+/// Looks up `(arr_vid, index)` in [writes].
+///
+/// ## Params
+/// - [writes]: recorded constant-index array writes.
+/// - [arr_vid]: array SSA value id.
+/// - [index]: element index.
+///
+/// ## Returns
+/// [OptIntVal] carrying the written `val_vid`, or `has: false`.
+arr_writes_get(writes: [ArrWriteEntry], arr_vid: int, index: int) -> OptIntVal {
+  def_e = ArrWriteEntry(arr_vid: -1, index: -1, val_vid: -1);
+  st = loop i {
+    initial .found = false;
+    initial .val = 0;
+    while i < writes.len;
+    e = writes[i] else #outOfBounds -> def_e;
+    if e.arr_vid == arr_vid && e.index == index {
+      found' = true;
+      val' = e.val_vid;
+    };
+  };
+  OptIntVal(has: st.found, val: st.val)
+}
+
+/// Inserts or updates `((arr_vid, index), val_vid)` in [writes].
+///
+/// ## Params
+/// - [writes]: recorded array writes.
+/// - [arr_vid]: array SSA value id.
+/// - [index]: constant element index.
+/// - [val_vid]: written element SSA value id.
+///
+/// ## Returns
+/// Updated array-write table.
+arr_writes_insert(writes: [ArrWriteEntry], arr_vid: int, index: int, val_vid: int) -> [ArrWriteEntry] {
+  def_e = ArrWriteEntry(arr_vid: -1, index: -1, val_vid: -1);
+  pos = loop i {
+    initial .idx = -1;
+    while i < writes.len && idx < 0;
+    e = writes[i] else #outOfBounds -> def_e;
+    if e.arr_vid == arr_vid && e.index == index {
+      idx' = i;
+    };
+  }.idx;
+  entry = ArrWriteEntry(arr_vid:, index:, val_vid:);
+  if pos >= 0 && pos < writes.len { writes.set(pos, entry) else #outOfBounds -> [] } else {
+    writes.push(entry)
+  }
+}
+
+/// Looks up [vid] in [entries] (`ValueId -> MonotoneValEntry`).
+///
+/// ## Params
+/// - [entries]: tracked monotone values.
+/// - [vid]: SSA value id.
+///
+/// ## Returns
+/// [OptMonotoneVal] carrying the entry, or `has: false`.
+monotone_vals_get(entries: [MonotoneValEntry], vid: int) -> OptMonotoneVal {
+  def_e = MonotoneValEntry(vid: -1, slot: #tsParam(0), is_overwrite: false, deps: []);
+  st = loop i {
+    initial .found = false;
+    initial .val = def_e;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.vid == vid {
+      found' = true;
+      val' = e;
+    };
+  };
+  OptMonotoneVal(has: st.found, val: st.val)
+}
+
+/// Inserts or updates [entry] keyed by `entry.vid` in [entries].
+///
+/// ## Params
+/// - [entries]: tracked monotone values.
+/// - [entry]: new monotone value record.
+///
+/// ## Returns
+/// Updated monotone value table.
+monotone_vals_insert(entries: [MonotoneValEntry], entry: MonotoneValEntry) -> [MonotoneValEntry] {
+  def_e = MonotoneValEntry(vid: -1, slot: #tsParam(0), is_overwrite: false, deps: []);
+  pos = loop i {
+    initial .idx = -1;
+    while i < entries.len && idx < 0;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.vid == entry.vid {
+      idx' = i;
+    };
+  }.idx;
+  if pos >= 0 && pos < entries.len { entries.set(pos, entry) else #outOfBounds -> [] } else {
+    entries.push(entry)
+  }
+}
+
+/// Looks up [vid] in [entries] (`ValueId -> BoolPred`), returning `#bpUnknown` if absent.
+///
+/// ## Params
+/// - [entries]: boolean predicate table.
+/// - [vid]: boolean SSA value id.
+///
+/// ## Returns
+/// Stored [BoolPred], or `#bpUnknown`.
+bool_preds_get(entries: [ValPredEntry], vid: int) -> BoolPred {
+  def_p: BoolPred = #bpUnknown;
+  def_e = ValPredEntry(vid: -1, pred: def_p);
+  loop i {
+    initial .val: BoolPred = def_p;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.vid == vid {
+      val' = e.pred;
+    };
+  }.val
+}
+
+/// Inserts or updates `(vid, pred)` in [entries].
+///
+/// ## Params
+/// - [entries]: boolean predicate table.
+/// - [vid]: boolean SSA value id.
+/// - [pred]: symbolic [BoolPred].
+///
+/// ## Returns
+/// Updated boolean predicate table.
+bool_preds_insert(entries: [ValPredEntry], vid: int, pred: BoolPred) -> [ValPredEntry] {
+  def_e = ValPredEntry(vid: -1, pred: #bpUnknown);
+  pos = loop i {
+    initial .idx = -1;
+    while i < entries.len && idx < 0;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.vid == vid {
+      idx' = i;
+    };
+  }.idx;
+  entry = ValPredEntry(vid:, pred:);
+  if pos >= 0 && pos < entries.len { entries.set(pos, entry) else #outOfBounds -> [] } else {
+    entries.push(entry)
+  }
+}

@@ -1,0 +1,329 @@
+//! Single-node primitive totality and outer-lambda extraction for `VerifyPurityCache`.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/purity_cache.rs
+//!
+//! Submodule of `verify.fuse_check.purity_cache` mirroring `node_pure_total_with_tables`,
+//! `is_always_total_prim`, `prim_pure_total`, and `for_each_outer_lambda` from
+//! `crates/zed-verify/src/fuse_check/purity_cache.rs`.
+
+import verify.fuse_check.guards_base.{
+  const_i64_val_core,
+  lambda_body_of_core,
+  proved_nonzero_int_val,
+  remap_may_collide,
+};
+
+import verify.fuse_check.index_base.{
+  VerifyIndexCore,
+  collect_child_regions,
+  core_remap_of,
+  gamma_brs,
+  node_ins,
+  node_outs,
+};
+
+import verify.fuse_check.zir_eq.{node_empty};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// Returns `true` iff every region ID in [rids] has `table[r] == true`.
+///
+/// ## Params
+/// - [rids]: Target `RegionId` list.
+/// - [table]: Boolean property table indexed by `RegionId`.
+///
+/// ## Returns
+/// `true` iff all listed regions satisfy [table].
+all_regions_true(rids: [int], table: [bool]) -> bool = loop i {
+  initial ok = true;
+  while i < rids.len && ok;
+  if !get_bool(table, get_int(rids, i, -1), false) {
+    ok' = false;
+  };
+  ok
+};
+
+/// Collects outer lambda body regions passed as closure arguments to high-level prims.
+///
+/// Mirrors `for_each_outer_lambda` in `purity_cache.rs` for `Reindex`, `Group`, `Discard`, `Classes`, and
+/// `SeqSort`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [core]: Structural [VerifyIndexCore].
+/// - [nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// Array of referenced lambda body `RegionId`s.
+outer_lambda_bodies(m: ZirModule, core: VerifyIndexCore, nid: int) -> [int] = if nid < 0
+  || nid >= m.nodes.len { [] } else {
+  nd = m.nodes[nid] else #outOfBounds -> node_empty();
+  match nd.kind {
+    #prim(op) -> {
+      ins = node_ins(m, nid);
+      args: [int] = match op {
+        #reindex -> if ins.len > 1 then ins.slice(1, ins.len) else [],
+        #group -> if ins.len > 1 then ins.slice(1, ins.len) else [],
+        #discard -> if ins.len > 1 then ins.slice(1, ins.len) else [],
+        #classes -> if ins.len > 1 then ins.slice(1, ins.len) else [],
+        #seqSort -> if ins.len > 2 then ins.slice(2, 3) else [],
+        _ -> [],
+      };
+      loop i {
+        initial bodies: [int] = [];
+        while i < args.len;
+        arg = get_int(args, i, -1);
+        opt = lambda_body_of_core(m, core, arg);
+        if opt is #some {
+          b = match opt { #some(rid) -> rid };
+          bodies' = bodies.push(b);
+        };
+        bodies
+      }
+    },
+    _ -> [],
+  }
+};
+
+/// Returns `true` iff [op] is unconditionally pure and total on all valid typed operands.
+///
+/// Mirrors `is_always_total_prim` in `purity_cache.rs` across all 59 total primitives.
+///
+/// ## Params
+/// - [op]: Primitive opcode.
+///
+/// ## Returns
+/// `true` iff [op] can never fail or perform observable effects.
+is_always_total_prim(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #neg -> true,
+  #abs -> true,
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #and -> true,
+  #or -> true,
+  #not -> true,
+  #xor -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #bitNot -> true,
+  #tupleMake -> true,
+  #tupleGet(_) -> true,
+  #recordMake -> true,
+  #recordGet(_) -> true,
+  #recordWith(_) -> true,
+  #atomWrap(_) -> true,
+  #atomTag -> true,
+  #atomPayload -> true,
+  #atomIs(_) -> true,
+  #isAnyAtom -> true,
+  #arrayMake -> true,
+  #arrayLen -> true,
+  #arrayPush -> true,
+  #arrayConcat -> true,
+  #mapMake -> true,
+  #mapSet -> true,
+  #mapRemove -> true,
+  #mapLen -> true,
+  #mapContains -> true,
+  #mapKeys -> true,
+  #mapValues -> true,
+  #mapImage -> true,
+  #setMake -> true,
+  #setInsert -> true,
+  #setRemove -> true,
+  #setContains -> true,
+  #setLen -> true,
+  #setUnion -> true,
+  #setInter -> true,
+  #setDiff -> true,
+  #bytesLen -> true,
+  #bytesConcat -> true,
+  #rangeMake(_) -> true,
+  #rangeMakeOpen -> true,
+  #rangeLen -> true,
+  #rangeContains -> true,
+  #seqMake -> true,
+  #seqConcat -> true,
+  #seqOrderedValues -> true,
+  _ -> false,
+};
+
+/// Checks whether every lambda operand in [args] resolves to a non-failing body region.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [core]: Structural [VerifyIndexCore].
+/// - [args]: Closure argument `ValueId` slice.
+/// - [region_no_fail]: Precomputed `region_cannot_fail` table.
+///
+/// ## Returns
+/// `true` iff every argument is a known lambda whose body cannot fail.
+local all_lambdas_cannot_fail(
+  m: ZirModule,
+  core: VerifyIndexCore,
+  args: [int],
+  region_no_fail: [bool],
+) -> bool = loop i {
+  initial ok = true;
+  while i < args.len && ok;
+  arg = get_int(args, i, -1);
+  ok' = match lambda_body_of_core(m, core, arg) {
+    #some(b) -> get_bool(region_no_fail, b, false),
+    #none -> false,
+  };
+  ok
+};
+
+/// Checks remap-op purity: collision-free remap metadata and non-failing closure arguments.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [core]: Structural [VerifyIndexCore].
+/// - [nid]: Remap `NodeId`.
+/// - [ins]: Input `ValueId` slice.
+/// - [region_no_fail]: Precomputed `region_cannot_fail` table.
+///
+/// ## Returns
+/// `true` iff metadata forbids collision and all closure inputs (`ins[1..]`) cannot fail.
+local remap_prim_pure_total(
+  m: ZirModule,
+  core: VerifyIndexCore,
+  nid: int,
+  ins: [int],
+  region_no_fail: [bool],
+) -> bool = match core_remap_of(core, m, nid) {
+  #none -> false,
+  #some(info) -> {
+    closures: [int] = if ins.len > 1 then ins.slice(1, ins.len) else [];
+    !remap_may_collide(info) && all_lambdas_cannot_fail(m, core, closures, region_no_fail)
+  },
+};
+
+/// Classifies conditional totality of primitive [op] at node [nid] using [region_no_fail].
+///
+/// Mirrors `prim_pure_total` in `purity_cache.rs` for `Div`/`Mod`, remap ops, `Join3`, and `SeqSort`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [core]: Structural [VerifyIndexCore].
+/// - [nid]: Target `NodeId`.
+/// - [op]: Primitive opcode.
+/// - [region_no_fail]: Precomputed `region_cannot_fail` table.
+///
+/// ## Returns
+/// `true` iff primitive invocation [nid] is pure and total.
+local prim_pure_total(
+  m: ZirModule,
+  core: VerifyIndexCore,
+  nid: int,
+  op: PrimOp,
+  region_no_fail: [bool],
+) -> bool = if is_always_total_prim(op) { true } else {
+  ins = node_ins(m, nid);
+  match op {
+    #div -> ins.len >= 2 && proved_nonzero_int_val(m, get_int(ins, 1, -1)),
+    #mod -> ins.len >= 2 && proved_nonzero_int_val(m, get_int(ins, 1, -1)),
+    #reindex -> remap_prim_pure_total(m, core, nid, ins, region_no_fail),
+    #group -> remap_prim_pure_total(m, core, nid, ins, region_no_fail),
+    #discard -> remap_prim_pure_total(m, core, nid, ins, region_no_fail),
+    #classes -> remap_prim_pure_total(m, core, nid, ins, region_no_fail),
+    #join3 -> if ins.len >= 3 {
+      match const_i64_val_core(m, core, get_int(ins, 2, -1)) {
+        #some(raw) -> {
+          lp = bitAnd(raw, 3);
+          bp = bitAnd(shr(raw, 2), 3);
+          rp = bitAnd(shr(raw, 4), 3);
+          lp != 2 && bp != 2 && rp != 2 && bitAnd(raw, 1024) == 0
+        },
+        #none -> false,
+      }
+    } else { false },
+    #seqSort -> if ins.len > 2 {
+      match lambda_body_of_core(m, core, get_int(ins, 2, -1)) {
+        #some(b) -> get_bool(region_no_fail, b, false),
+        #none -> false,
+      }
+    } else { true },
+    _ -> false,
+  }
+};
+
+/// Checks whether every output edge of node [nid] carries `Purity::Pure`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `true` iff all outputs exist in `m.edge_facts` with `purity == #pure`.
+local all_outputs_pure(m: ZirModule, nid: int) -> bool {
+  outs = node_outs(m, nid);
+  loop i {
+    initial ok = true;
+    while i < outs.len && ok;
+    ov = get_int(outs, i, -1);
+    if ov < 0 || ov >= m.edge_facts.len {
+      ok' = false;
+    } else {
+      ef = m.edge_facts[ov] else #outOfBounds -> edge_fact_unknown();
+      if !(ef.purity is #pure) {
+        ok' = false;
+      };
+    };
+    ok
+  }
+}
+
+/// Checks single-node purity in `O(deg(nid))` using memoized region purity tables.
+///
+/// Mirrors `node_pure_total_with_tables` in `purity_cache.rs`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [core]: Structural [VerifyIndexCore].
+/// - [nid]: Target `NodeId`.
+/// - [region_pure]: Memoized `region_pure_total` table.
+/// - [region_no_fail]: Memoized `region_cannot_fail` table.
+///
+/// ## Returns
+/// `true` iff node [nid] is pure and total.
+node_pure_total_with_tables(
+  m: ZirModule,
+  core: VerifyIndexCore,
+  nid: int,
+  region_pure: [bool],
+  region_no_fail: [bool],
+) -> bool = if nid < 0 || nid >= m.nodes.len { false } else {
+  nd = m.nodes[nid] else #outOfBounds -> node_empty();
+  if nd.kind is #returnNode { true } else if !all_outputs_pure(m, nid) { false } else {
+    match nd.kind {
+      #returnNode -> true,
+      #constVal(_) -> true,
+      #loadParam(_) -> true,
+      #lambda(body, _, _) -> get_bool(region_pure, body, false),
+      #gamma(brs) -> all_regions_true(gamma_brs(m, brs), region_pure),
+      #parBool(_, _, brs) -> all_regions_true(gamma_brs(m, brs), region_pure),
+      #parFork(_, _, _, brs) -> all_regions_true(gamma_brs(m, brs), region_pure),
+      #dagSchedule(_, chunks, _) -> all_regions_true(gamma_brs(m, chunks), region_pure),
+      #elseHandle(_, _, _) -> all_regions_true(collect_child_regions(m, nid), region_pure),
+      #prim(op) -> prim_pure_total(m, core, nid, op, region_no_fail),
+      #apply(_) -> false,
+      #theta(_) -> false,
+      #portCall(_, _) -> false,
+    }
+  }
+};

@@ -1,0 +1,224 @@
+//! Symbolic size variables, factor tuples, exponential factors, and anti-OOM caps.
+//!
+//! Mirrors: crates/zed-verify/src/cost_cert/expr.rs (factor layer: [SizeVar], [VarFactor], [ExpFactor],
+//! canonical total ordering helpers, and anti-OOM limits shared across `expr_mono`, `expr`, `algebra`,
+//! `dominance`, and `codec`).
+
+import verify.codec_int.{int_cmp};
+
+/// Maximum monomial terms permitted in one canonical `CostExpr` (anti-OOM cap).
+///
+/// ## Returns
+/// Constant `256`.
+max_cost_terms() -> int = 256;
+
+/// Maximum distinct variable factors per list inside one `CostMonomial`.
+///
+/// ## Returns
+/// Constant `32`.
+max_mono_factors() -> int = 32;
+
+/// Maximum polynomial exponent on a single size variable.
+///
+/// ## Returns
+/// Constant `64`.
+max_poly_exp() -> int = 64;
+
+/// Maximum base-2 logarithm exponent on a single size variable.
+///
+/// ## Returns
+/// Constant `32`.
+max_log_exp() -> int = 32;
+
+/// Maximum exponent power inside an exponential factor $b^{v^d}$.
+///
+/// ## Returns
+/// Constant `8`.
+max_exp_power() -> int = 8;
+
+/// Maximum bit-length of an exponential integer base ($b \ge 2$).
+///
+/// ## Returns
+/// Constant `128`.
+max_exp_base_bits() -> int = 128;
+
+/// Symbolic size parameter referenced by a cost monomial.
+///
+/// Ordered by variant tag (`#param < #len < #card < #shapeDim < #fieldSize`) and then lexicographically by
+/// payload integers.
+///
+/// ## Variants
+/// - [#param(int)]: integer parameter value (0-based parameter index).
+/// - [#len(int)]: sequence/array/string length `xs::len` (0-based parameter index).
+/// - [#card(int)]: map/set/graph cardinality `m::card` (0-based parameter index).
+/// - [#shapeDim(int, int)]: tensor shape dimension `(param_index, axis_index)`.
+/// - [#fieldSize(int, int)]: derived struct/graph field size `(param_index, field_slot)`.
+type SizeVar = #param(int) | #len(int) | #card(int) | #shapeDim(int, int) | #fieldSize(int, int);
+
+/// Single `(var, exp)` polynomial or base-2 logarithm factor inside a `CostMonomial`.
+///
+/// ## Fields
+/// - [var]: symbolic size variable.
+/// - [exp]: positive integer exponent ($1 \le \text{exp} \le \text{cap}$).
+struct VarFactor { var: SizeVar, exp: int }
+
+/// Exponential growth factor $b^{v^d}$ with exact integer base $b \ge 2$ and $d \ge 1$.
+///
+/// ## Fields
+/// - [var]: size variable in the exponent.
+/// - [var_power]: positive degree $d$ on [var] (`1` for $2^n$, `2` for $2^{n^2}$).
+/// - [base]: exact integer base ($b \ge 2$, bit-length $\le 128$).
+struct ExpFactor { var: SizeVar, var_power: int, base: int }
+
+/// Result of validating canonical monomial or expression invariants.
+type ValidateRes = #ok | #err(Utf8String);
+
+/// Maps [v] to its canonical variant discriminant rank (`0..=4`).
+///
+/// ## Params
+/// - [v]: symbolic size variable.
+///
+/// ## Returns
+/// Rank integer matching Rust `SizeVar` derive order.
+local size_var_rank(v: SizeVar) -> int = match v {
+  #param(_) -> 0,
+  #len(_) -> 1,
+  #card(_) -> 2,
+  #shapeDim(_, _) -> 3,
+  #fieldSize(_, _) -> 4,
+};
+
+/// Returns the primary parameter index carried by [v].
+///
+/// ## Params
+/// - [v]: symbolic size variable.
+///
+/// ## Returns
+/// First payload integer (`param_index`).
+local size_var_first(v: SizeVar) -> int = match v {
+  #param(i) -> i,
+  #len(i) -> i,
+  #card(i) -> i,
+  #shapeDim(i, _) -> i,
+  #fieldSize(i, _) -> i,
+};
+
+/// Returns the secondary axis or slot index carried by [v] (`0` for unary variants).
+///
+/// ## Params
+/// - [v]: symbolic size variable.
+///
+/// ## Returns
+/// Second payload integer, or `0` for unary variants.
+local size_var_second(v: SizeVar) -> int = match v {
+  #param(_) -> 0,
+  #len(_) -> 0,
+  #card(_) -> 0,
+  #shapeDim(_, ax) -> ax,
+  #fieldSize(_, slot) -> slot,
+};
+
+/// Compares two [SizeVar] values in canonical total order.
+///
+/// ## Params
+/// - [a]: first size variable.
+/// - [b]: second size variable.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+size_var_cmp(a: SizeVar, b: SizeVar) -> int {
+  c0 = int_cmp(size_var_rank(a), size_var_rank(b));
+  if c0 != 0 { c0 } else {
+    c1 = int_cmp(size_var_first(a), size_var_first(b));
+    if c1 != 0 then c1 else int_cmp(size_var_second(a), size_var_second(b))
+  }
+}
+
+/// Checks exact structural equality of [a] and [b].
+///
+/// ## Params
+/// - [a]: first size variable.
+/// - [b]: second size variable.
+///
+/// ## Returns
+/// `true` iff `a == b`.
+size_var_eq(a: SizeVar, b: SizeVar) -> bool = size_var_cmp(a, b) == 0;
+
+/// Compares two [VarFactor] entries lexicographically by `(var, exp)`.
+///
+/// ## Params
+/// - [a]: first variable factor.
+/// - [b]: second variable factor.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+var_factor_cmp(a: VarFactor, b: VarFactor) -> int {
+  cv = size_var_cmp(a.var, b.var);
+  if cv != 0 then cv else int_cmp(a.exp, b.exp)
+}
+
+/// Compares two [ExpFactor] entries lexicographically by `(var, var_power, base)`.
+///
+/// Mirrors `Ord for ExpFactor` in `crates/zed-verify/src/cost_cert/expr.rs`.
+///
+/// ## Params
+/// - [a]: first exponential factor.
+/// - [b]: second exponential factor.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+exp_factor_cmp(a: ExpFactor, b: ExpFactor) -> int {
+  cv = size_var_cmp(a.var, b.var);
+  if cv != 0 { cv } else {
+    cp = int_cmp(a.var_power, b.var_power);
+    if cp != 0 then cp else int_cmp(a.base, b.base)
+  }
+}
+
+/// Lexicographically compares two [VarFactor] lists.
+///
+/// ## Params
+/// - [a]: first factor list.
+/// - [b]: second factor list.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+var_factor_list_cmp(a: [VarFactor], b: [VarFactor]) -> int {
+  lim = if a.len < b.len then a.len else b.len;
+  def_vf = VarFactor(var: #param(0), exp: 0);
+  st = loop i {
+    initial .ord = 0;
+    while i < lim && ord == 0;
+    fa = a[i] else #outOfBounds -> def_vf;
+    fb = b[i] else #outOfBounds -> def_vf;
+    c = var_factor_cmp(fa, fb);
+    if c != 0 {
+      ord' = c;
+    };
+  };
+  if st.ord != 0 then st.ord else int_cmp(a.len, b.len)
+}
+
+/// Lexicographically compares two [ExpFactor] lists.
+///
+/// ## Params
+/// - [a]: first exponential factor list.
+/// - [b]: second exponential factor list.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+exp_factor_list_cmp(a: [ExpFactor], b: [ExpFactor]) -> int {
+  lim = if a.len < b.len then a.len else b.len;
+  def_ef = ExpFactor(var: #param(0), var_power: 1, base: 2);
+  st = loop i {
+    initial .ord = 0;
+    while i < lim && ord == 0;
+    fa = a[i] else #outOfBounds -> def_ef;
+    fb = b[i] else #outOfBounds -> def_ef;
+    c = exp_factor_cmp(fa, fb);
+    if c != 0 {
+      ord' = c;
+    };
+  };
+  if st.ord != 0 then st.ord else int_cmp(a.len, b.len)
+}

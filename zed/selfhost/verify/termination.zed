@@ -1,0 +1,465 @@
+//! Core data model for independent termination, BKN07 lexicographic ranking, explicit linear `@measure`,
+//! loop/combinator, and `@preallocated` static-memory certificates (`design/05-02 §4.1-§4.4`).
+//!
+//! Mirrors `crates/zed-verify/src/termination.rs` 1-to-1. Kept strictly free of encoder/checker imports so
+//! `termination_codec`, `termination_decode`, `termination_linear`, `termination_lex`, `termination_check`,
+//! and all `termination_zir_*` modules form a strictly acyclic dependency DAG.
+//!
+//! Mirrors: crates/zed-verify/src/termination.rs
+
+import verify.grade.{Grade};
+
+import verify.linear.{FarkasCert, LinearProblem, farkas_cert_default, linear_problem_default};
+
+import hash.digest.{Digest, digest_zero};
+
+/// Optional integer value used across termination and trace-order certificates.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: stored integer value when [has] is `true`.
+struct OptIntVal { has: bool, val: int }
+
+/// Parameter size-change relation carried on an intra-SCC call edge.
+///
+/// ## Variants
+/// - [#strict]: strict decrease (`dst < src`).
+/// - [#weak]: non-increasing preservation (`dst <= src`).
+type TermSizeRel = #strict | #weak;
+
+/// Evidence origin justifying a [TermSizeEdge].
+///
+/// ## Variants
+/// - [#structuralSubterm]: proper structural subterm on a contractive `Mu` or compound value.
+/// - [#numericDiff]: linear numeric difference decrease (`dst <= src - c`, `c >= 1`).
+/// - [#numericDiv(int)]: constant-factor integer division (`dst <= src div d`, `d >= 2`, `src >= 1`).
+type TermEdgeOrigin = #structuralSubterm | #numericDiff | #numericDiv(int);
+
+/// Directed parameter relation `src_param -> dst_param` at one intra-SCC call site.
+///
+/// ## Fields
+/// - [src_param]: zero-based parameter index in the caller function.
+/// - [dst_param]: zero-based parameter index in the callee function.
+/// - [rel]: strict (`<`) or weak (`<=`) size-change relation.
+/// - [origin]: justifying evidence origin.
+struct TermSizeEdge { src_param: int, dst_param: int, rel: TermSizeRel, origin: TermEdgeOrigin }
+
+/// Embedded 3-opcode Farkas linear witness `(problem, cert)` replayed independently via `verify_farkas`.
+///
+/// ## Fields
+/// - [problem]: exact integer/rational constraint store with explicit target `goal`.
+/// - [cert]: 3-opcode Farkas / Gomory-Chvatal contradiction certificate refuting `!goal`.
+struct LinearObligationWitness { problem: LinearProblem, cert: FarkasCert }
+
+/// Payload for `#linearDecrease` inside [NumericEdgeWitness].
+///
+/// Proves $x \ge \text{lower\_bound}$ (`-x[0] <= -lower_bound`) and $y \le x - 1$ (`-x[0] + x[1] <= -1`).
+///
+/// ## Fields
+/// - [lower_bound]: verified finite integer lower bound establishing well-foundedness.
+/// - [floor]: Farkas witness entailing `-x[0] <= -lower_bound`.
+/// - [decrease]: Farkas witness entailing `-x[0] + x[1] <= -1`.
+struct LinearDecreaseWitness {
+  lower_bound: int,
+  floor: LinearObligationWitness,
+  decrease: LinearObligationWitness,
+}
+
+/// Payload for `#constantHalving` inside [NumericEdgeWitness].
+///
+/// Proves $x \ge \text{lower\_bound} \ge 1$ and $\text{divisor} \cdot y \le x$ for `divisor >= 2`.
+///
+/// ## Fields
+/// - [divisor]: constant integer divisor (`>= 2`).
+/// - [lower_bound]: verified positive integer lower bound (`>= 1`).
+/// - [floor]: Farkas witness entailing `-x[0] <= -lower_bound`.
+/// - [decrease]: Farkas witness entailing `-x[0] + divisor * x[1] <= 0`.
+struct ConstantHalvingWitness {
+  divisor: int,
+  lower_bound: int,
+  floor: LinearObligationWitness,
+  decrease: LinearObligationWitness,
+}
+
+/// Payload for `#weakNonIncrease` inside [NumericEdgeWitness].
+///
+/// Proves $x \ge \text{lower\_bound}$ and weak preservation $y \le x$ (`-x[0] + x[1] <= 0`).
+///
+/// ## Fields
+/// - [lower_bound]: verified finite integer lower bound establishing well-foundedness.
+/// - [floor]: Farkas witness entailing `-x[0] <= -lower_bound`.
+/// - [non_increase]: Farkas witness entailing `-x[0] + x[1] <= 0`.
+struct WeakNonIncreaseWitness {
+  lower_bound: int,
+  floor: LinearObligationWitness,
+  non_increase: LinearObligationWitness,
+}
+
+/// Independently replayed numeric decrease and well-founded floor witness for one recursive call or numeric
+/// loop step (`x[0]` = source, `x[1]` = next/argument).
+///
+/// ## Variants
+/// - [#linearDecrease(LinearDecreaseWitness)]: strict linear decrease `y <= x - 1`.
+/// - [#constantHalving(ConstantHalvingWitness)]: positive constant halving `d * y <= x`.
+/// - [#weakNonIncrease(WeakNonIncreaseWitness)]: weak preservation `y <= x`.
+type NumericEdgeWitness = #linearDecrease(LinearDecreaseWitness)
+  | #constantHalving(ConstantHalvingWitness)
+  | #weakNonIncrease(WeakNonIncreaseWitness);
+
+/// Optional [NumericEdgeWitness] wrapper avoiding bare `#none` mixed with heap values.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: witness payload when [has] is `true`.
+struct OptNumericEdgeWitness { has: bool, val: NumericEdgeWitness }
+
+/// Numeric Farkas witness bound strictly to one `(src_param -> dst_param)` slot on a [TermCallEdge].
+///
+/// ## Fields
+/// - [src_param]: zero-based parameter index in the caller function.
+/// - [dst_param]: zero-based parameter index in the callee function.
+/// - [witness]: independently replayed Farkas floor and step witness.
+struct SlotNumericWitness { src_param: int, dst_param: int, witness: NumericEdgeWitness }
+
+/// Single intra-SCC recursive call edge inside [TerminationSccCert].
+///
+/// ## Fields
+/// - [caller]: zero-based caller index in `TerminationSccCert.members`.
+/// - [callee]: zero-based callee index in `TerminationSccCert.members`.
+/// - [edges]: proved `(src_param -> dst_param)` size-change edges at this call site.
+/// - [is_tail_call]: `true` iff this intra-SCC call is strictly in tail position.
+/// - [numeric_witnesses]: per-slot numeric Farkas witnesses keyed by `(src_param, dst_param)`.
+struct TermCallEdge {
+  caller: int,
+  callee: int,
+  edges: [TermSizeEdge],
+  is_tail_call: bool,
+  numeric_witnesses: [SlotNumericWitness],
+}
+
+/// External (out-of-SCC) callee obligation recorded on an SCC member.
+///
+/// ## Fields
+/// - [name]: canonical callee name.
+/// - [is_proved_total]: `true` iff the callee was independently verified terminating.
+/// - [static_bytes]: optional verified static stack bytes (`has: false` if allocating).
+struct ExternalCalleeObligation { name: Utf8String, is_proved_total: bool, static_bytes: OptIntVal }
+
+/// Per-member structural and memory metadata within one SCC certificate.
+///
+/// ## Fields
+/// - [name]: canonical callable name.
+/// - [param_count]: formal parameter arity (`0..<param_count`).
+/// - [own_frame_bytes]: local static stack frame footprint in bytes (`>= 16`).
+/// - [has_heap_alloc]: `true` iff the member performs any heap allocation.
+/// - [has_combinator_alloc]: `true` iff the member invokes an allocating collection combinator.
+/// - [has_negative_mu_call]: `true` iff the member invokes a negative recursive `Mu` type.
+/// - [has_indirect_call]: `true` iff the member performs an indirect call through an unproved value.
+/// - [external_callees]: external callees referenced by this member.
+struct TerminationMemberSpec {
+  name: Utf8String,
+  param_count: int,
+  own_frame_bytes: int,
+  has_heap_alloc: bool,
+  has_combinator_alloc: bool,
+  has_negative_mu_call: bool,
+  has_indirect_call: bool,
+  external_callees: [ExternalCalleeObligation],
+}
+
+/// One sparse `(var, coeff)` term inside an [AffineMeasure].
+///
+/// ## Fields
+/// - [var]: zero-based parameter index (`0..<param_count`).
+/// - [coeff]: nonzero exact integer coefficient.
+struct AffineTerm { var: int, coeff: int }
+
+/// Canonical sparse affine measure $\sum_i c_i \cdot x[\text{var}_i] + \text{constant}$.
+///
+/// Canonical form requires [terms] strictly ascending by `var < param_count` with every `coeff != 0`.
+///
+/// ## Fields
+/// - [terms]: strictly ascending nonzero `(var, coeff)` entries.
+/// - [constant]: exact integer constant offset.
+struct AffineMeasure { terms: [AffineTerm], constant: int }
+
+/// Finite collection combinator obligation witness (Catalog Entry 4).
+///
+/// ## Fields
+/// - [is_finite_receiver]: `true` iff the receiver is statically proved finite.
+/// - [body_is_total]: `true` iff the combinator callback/body is itself verified total.
+struct CombinatorSiteWitness { is_finite_receiver: bool, body_is_total: bool }
+
+/// Finite lattice height witness for a `Fix` loop (Catalog Entry 5).
+///
+/// ## Variants
+/// - [#finiteDomain(int)]: monotone updates over finite domain of height `max_height >= 1`.
+/// - [#invariantJoin(int)]: idempotent monotone join over `invariant_operands >= 1` inputs.
+type FixHeightWitness = #finiteDomain(int) | #invariantJoin(int);
+
+/// Payload for `#numericVariant` inside [LoopWitnessKind].
+///
+/// ## Fields
+/// - [initialized]: `true` iff the loop variant is explicitly initialized in `initial`.
+/// - [not_shadowed]: `true` iff no step-local binding shadows the variant variable.
+/// - [floor_bound]: exact finite lower bound on the loop variant.
+/// - [witness]: independently replayed Farkas floor and strict decrease witness.
+struct NumericVariantWitness {
+  initialized: bool,
+  not_shadowed: bool,
+  floor_bound: int,
+  witness: NumericEdgeWitness,
+}
+
+/// Per-loop termination witness (Catalog Entry 5).
+///
+/// ## Variants
+/// - [#finiteFor(bool)]: bounded `for` loop (`domain_is_finite` must be `true`).
+/// - [#numericVariant(NumericVariantWitness)]: numeric countdown/countup/halving variant.
+/// - [#finiteFix(FixHeightWitness)]: monotone fixpoint loop with finite lattice height.
+type LoopWitnessKind = #finiteFor(bool)
+  | #numericVariant(NumericVariantWitness)
+  | #finiteFix(FixHeightWitness);
+
+/// Payload for `#swapSum` inside [LexLevelSpec].
+///
+/// ## Fields
+/// - [member_idx]: single SCC member index.
+/// - [param_a]: first swapped parameter index.
+/// - [param_b]: second swapped parameter index (`param_a != param_b`).
+struct SwapSumSpec { member_idx: int, param_a: int, param_b: int }
+
+/// Single level of a BKN07 lexicographic ranking witness (Catalog Entry 6).
+///
+/// ## Variants
+/// - [#paramTuple([OptIntVal])]: one optional parameter index per SCC member.
+/// - [#swapSum(SwapSumSpec)]: symmetric single-function swap sum-descent.
+type LexLevelSpec = #paramTuple([OptIntVal]) | #swapSum(SwapSumSpec);
+
+/// Per-call-edge Farkas witness for explicit `@measure(e)` proofs.
+///
+/// ## Fields
+/// - [call_edge_idx]: index into `TerminationSccCert.call_edges`.
+/// - [floor]: Farkas witness entailing `-M_caller(x) <= 0`.
+/// - [decrease]: Farkas witness entailing `M_callee(y) - M_caller(x) <= -1`.
+struct MeasureCallWitness {
+  call_edge_idx: int,
+  floor: LinearObligationWitness,
+  decrease: LinearObligationWitness,
+}
+
+/// Payload for `#numericDescent` inside [TerminationProofWitness].
+///
+/// ## Fields
+/// - [member_param]: zero-based descending parameter index on member 0.
+/// - [lower_bound]: verified finite integer lower bound.
+struct NumericDescentProof { member_param: int, lower_bound: int }
+
+/// Payload for `#explicitMeasure` inside [TerminationProofWitness].
+///
+/// ## Fields
+/// - [member_measures]: one canonical [AffineMeasure] per SCC member.
+/// - [call_witnesses]: one verified [MeasureCallWitness] per intra-SCC call edge.
+struct ExplicitMeasureProof { member_measures: [AffineMeasure], call_witnesses: [MeasureCallWitness] }
+
+/// Payload for `#fuelBounded` inside [TerminationProofWitness].
+///
+/// ## Fields
+/// - [fuel]: strictly positive fuel cap (`>= 1`).
+/// - [exhaust_atom]: non-empty exhaustion atom name (e.g. `"fuelExhausted"`).
+struct FuelBoundedProof { fuel: int, exhaust_atom: Utf8String }
+
+/// Payload for `#recursiveWithLoops` inside [TerminationProofWitness].
+///
+/// ## Fields
+/// - [recursion]: underlying recursive SCC proof (`#structuralDescent`, `#numericDescent`,
+///   `#lexicographicRank`, or `#explicitMeasure`).
+/// - [embedded_loops]: non-empty loop witnesses grounding every embedded loop.
+struct RecursiveWithLoopsProof { recursion: TerminationProofWitness, embedded_loops: [LoopWitnessKind] }
+
+/// Closed 6-entry termination catalog plus `@measure`, `@fuel(n)`, and joint recursive-with-embedded-loops
+/// witness.
+///
+/// ## Variants
+/// - [#acyclic]: Entry 1, acyclic call graph with zero cycles and zero self-loops.
+/// - [#structuralDescent(int)]: Entry 2, strict structural subterm descent on `member_param`.
+/// - [#numericDescent(NumericDescentProof)]: Entry 3, lower-bounded numeric descent.
+/// - [#finiteCombinator([CombinatorSiteWitness])]: Entry 4, finite collection combinators.
+/// - [#boundedLoop([LoopWitnessKind])]: Entry 5, bounded `for`, numeric variant, or `fix` loops.
+/// - [#lexicographicRank([LexLevelSpec])]: Entry 6, polynomial BKN07 lexicographic ranking.
+/// - [#explicitMeasure(ExplicitMeasureProof)]: explicit `@measure(e)` Farkas proof.
+/// - [#fuelBounded(FuelBoundedProof)]: `@fuel(n)` cap yielding `#checked` grade.
+/// - [#recursiveWithLoops(RecursiveWithLoopsProof)]: recursive SCC proof plus embedded loops.
+type TerminationProofWitness = #acyclic
+  | #structuralDescent(int)
+  | #numericDescent(NumericDescentProof)
+  | #finiteCombinator([CombinatorSiteWitness])
+  | #boundedLoop([LoopWitnessKind])
+  | #lexicographicRank([LexLevelSpec])
+  | #explicitMeasure(ExplicitMeasureProof)
+  | #fuelBounded(FuelBoundedProof)
+  | #recursiveWithLoops(RecursiveWithLoopsProof);
+
+/// Complete self-contained SCC termination and `@preallocated` obligation payload.
+///
+/// Mirrors `TerminationSccCert` (field `proof_witness` corresponds to Rust `proof`, avoiding Zed's reserved
+/// `proof` keyword).
+///
+/// ## Fields
+/// - [scc_id]: deterministic SCC identifier.
+/// - [members]: SCC member definitions in deterministic order.
+/// - [call_edges]: all intra-SCC recursive call edges with size-change and Farkas witnesses.
+/// - [proof_witness]: termination proof witness from the closed catalog, measure, or fuel.
+/// - [claim_preallocated]: `true` iff `@preallocated` static memory is required for this SCC.
+/// - [claimed_static_bytes]: optional claimed static stack-byte upper bound across the SCC.
+struct TerminationSccCert {
+  scc_id: int,
+  members: [TerminationMemberSpec],
+  call_edges: [TermCallEdge],
+  proof_witness: TerminationProofWitness,
+  claim_preallocated: bool,
+  claimed_static_bytes: OptIntVal,
+}
+
+/// Content-addressed, snapshot-free termination certificate verified by `verify`.
+///
+/// ## Fields
+/// - [scc]: self-contained SCC termination and memory obligations.
+/// - [digest]: framed `Domain::Zir` BLAKE3-256 digest over canonical encoding of [scc].
+struct TerminationCert { scc: TerminationSccCert, digest: Digest }
+
+/// Independent verification outcome returned by `verify_termination_cert`.
+///
+/// ## Fields
+/// - [scc_id]: verified SCC identifier.
+/// - [member_count]: number of verified members in the SCC.
+/// - [call_edge_count]: number of intra-SCC call edges verified.
+/// - [grade]: `#proved` for unconditional termination, `#checked` for `#fuelBounded`.
+/// - [verified_always_ends]: `true` iff termination is unconditionally proved.
+/// - [verified_preallocated]: `true` iff whole-SCC `@preallocated` memory was verified.
+/// - [verified_static_bytes]: independently recomputed static stack byte bound when verified.
+/// - [digest]: verified canonical `Domain::Zir` certificate digest.
+struct VerifiedTerminationReport {
+  scc_id: int,
+  member_count: int,
+  call_edge_count: int,
+  grade: Grade,
+  verified_always_ends: bool,
+  verified_preallocated: bool,
+  verified_static_bytes: OptIntVal,
+  digest: Digest,
+}
+
+/// Returns a default empty [LinearObligationWitness].
+///
+/// ## Returns
+/// Witness with empty problem and empty Farkas certificate.
+linear_obligation_default() -> LinearObligationWitness = LinearObligationWitness(
+  problem: linear_problem_default(),
+  cert: farkas_cert_default(),
+);
+
+/// Returns a default [NumericEdgeWitness] for safe array indexing fallbacks.
+///
+/// ## Returns
+/// Zeroed `#linearDecrease` witness.
+numeric_edge_witness_default() -> NumericEdgeWitness {
+  def_ob = linear_obligation_default();
+  #linearDecrease(LinearDecreaseWitness(lower_bound: 0, floor: def_ob, decrease: def_ob))
+}
+
+/// Returns a default [TerminationMemberSpec] for safe array indexing fallbacks.
+///
+/// ## Returns
+/// Empty member spec with zero arity and zero frame bytes.
+termination_member_default() -> TerminationMemberSpec = TerminationMemberSpec(
+  name: "",
+  param_count: 0,
+  own_frame_bytes: 0,
+  has_heap_alloc: false,
+  has_combinator_alloc: false,
+  has_negative_mu_call: false,
+  has_indirect_call: false,
+  external_callees: [],
+);
+
+/// Returns a default [TermCallEdge] for safe array indexing fallbacks.
+///
+/// ## Returns
+/// Empty call edge from member `0` to member `0`.
+term_call_edge_default() -> TermCallEdge = TermCallEdge(
+  caller: 0,
+  callee: 0,
+  edges: [],
+  is_tail_call: false,
+  numeric_witnesses: [],
+);
+
+/// Returns a default empty [AffineMeasure] representing constant `0`.
+///
+/// ## Returns
+/// Zero affine measure.
+affine_measure_default() -> AffineMeasure = AffineMeasure(terms: [], constant: 0);
+
+/// Returns a default empty [TerminationCert] for safe indexing fallbacks.
+///
+/// ## Returns
+/// Empty acyclic certificate with zero digest.
+termination_cert_default() -> TerminationCert = TerminationCert(
+  scc: TerminationSccCert(
+    scc_id: 0,
+    members: [],
+    call_edges: [],
+    proof_witness: #acyclic,
+    claim_preallocated: false,
+    claimed_static_bytes: OptIntVal(has: false, val: 0),
+  ),
+  digest: digest_zero(),
+);
+
+/// Returns the claimed integer floor lower bound of [w].
+///
+/// Mirrors `NumericEdgeWitness::lower_bound`.
+///
+/// ## Params
+/// - [w]: numeric edge witness.
+///
+/// ## Returns
+/// Exact integer lower bound.
+numeric_witness_lower_bound(w: NumericEdgeWitness) -> int = match w {
+  #linearDecrease(d) -> d.lower_bound,
+  #constantHalving(h) -> h.lower_bound,
+  #weakNonIncrease(wn) -> wn.lower_bound,
+};
+
+/// Looks up the numeric Farkas witness explicitly bound to `(src_param, dst_param)` on [edge].
+///
+/// Mirrors `TermCallEdge::numeric_witness_for`.
+///
+/// ## Params
+/// - [edge]: intra-SCC call edge.
+/// - [src_param]: caller parameter index.
+/// - [dst_param]: callee parameter index.
+///
+/// ## Returns
+/// [OptNumericEdgeWitness] containing the first matching slot witness, or `has: false`.
+term_call_edge_numeric_witness_for(
+  edge: TermCallEdge,
+  src_param: int,
+  dst_param: int,
+) -> OptNumericEdgeWitness {
+  def_nw = numeric_edge_witness_default();
+  def_sw = SlotNumericWitness(src_param: 0, dst_param: 0, witness: def_nw);
+  // Linear scan over `edge.numeric_witnesses` matching exact `(src_param, dst_param)`.
+  st = loop i {
+    initial .found = false;
+    initial .val: NumericEdgeWitness = def_nw;
+    while i < edge.numeric_witnesses.len && !found;
+    sw = edge.numeric_witnesses[i] else #outOfBounds -> def_sw;
+    if sw.src_param == src_param && sw.dst_param == dst_param {
+      found' = true;
+      val' = sw.witness;
+    };
+  };
+  OptNumericEdgeWitness(has: st.found, val: st.val)
+}

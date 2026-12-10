@@ -1,0 +1,183 @@
+//! Demand-driven deletion of pure, total nodes for Law 11.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_b2.rs
+//!
+//! Producers become ready after their last consumer is removed, even across regions with reversed node ID
+//! order.
+
+import verify.law_replay.group_util.{node_opt};
+
+import verify.law_replay.guards.{is_pure_total_node};
+
+import verify.law_replay.guards_bounds.{proved_nonzero_int};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_mark_covered,
+  replay_batch_mark_dead,
+  replay_batch_require_linear,
+};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_producer, replay_index_use_count};
+
+import verify.law_replay.keypath.{node_inputs_arr, node_outputs_arr};
+
+import verify.law_replay.monoid.{nonzero_int_problem};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{NodeKind};
+
+/// Checks that every result has lost all its original consumers.
+///
+/// ## Params
+/// - [outputs]: Results of a candidate deletion.
+/// - [idx]: Original use counts.
+/// - [removed]: Number of uses removed per value.
+///
+/// ## Returns
+/// False for a node with no outputs, independently of the use table.
+local outputs_all_dead(outputs: [int], idx: ReplayIndex, removed: Map(int, int)) -> bool = loop i {
+  initial dead = outputs.len > 0;
+  while dead && i < outputs.len;
+  v = outputs[i] else #outOfBounds -> -1;
+  count = removed.get(v) else #notFound -> 0;
+  dead' = replay_index_use_count(idx, v) <= count;
+  dead
+};
+
+/// Stores the pending deletions and the consumer edges already removed.
+///
+/// ## Fields
+/// - [ready]: LIFO worklist of candidates with dead outputs.
+/// - [removed]: Per-value count of removed input edges.
+/// - [batch]: Coverage, deletion and linear-proof obligations.
+local struct PruneState { ready: [int], removed: Map(int, int), batch: ReplayBatch }
+
+/// Releases each input and enqueues a producer when its final used output becomes dead.
+///
+/// ## Params
+/// - [st]: Current deletion state.
+/// - [m]: Original graph.
+/// - [idx]: Original producer and use tables.
+/// - [inputs]: Operands of the deleted consumer.
+///
+/// ## Returns
+/// Updated worklist and counts. Repeated operands each contribute one edge.
+local release_inputs(st: PruneState, m: ZirModule, idx: ReplayIndex, inputs: [int]) -> PruneState = loop i {
+  initial cur = st;
+  while i < inputs.len;
+  v = inputs[i] else #outOfBounds -> -1;
+  count = (cur.removed.get(v) else #notFound -> 0) + 1;
+  counts = cur.removed.set(v, count);
+  // Inspect the producer only on the transition that consumes its last use of this value.
+  next = if replay_index_use_count(idx, v) == count {
+    match replay_index_producer(idx, v) {
+      #none -> cur.ready,
+      #some(p) -> if replay_batch_can_fire_one(cur.batch, p)
+        && outputs_all_dead(node_outputs_arr(m, p), idx, counts) { cur.ready.push(p) } else { cur.ready },
+    }
+  } else { cur.ready };
+  cur' = cur with { ready = next, removed = counts };
+  cur
+};
+
+/// Checks the additional nonzero-divisor obligation for exact division and remainder.
+///
+/// ## Params
+/// - [m]: Source module.
+/// - [idx]: Facts and producers of the input values.
+/// - [kind]: Operation being removed.
+/// - [ins]: Its input operands.
+/// - [batch]: Pending replay obligations.
+///
+/// ## Returns
+/// The updated batch, or `#none` when pruning would hide a possible failure.
+local prune_obligation(
+  m: ZirModule,
+  idx: ReplayIndex,
+  kind: NodeKind,
+  ins: [int],
+  batch: ReplayBatch,
+) -> #some(ReplayBatch) | #none = match kind {
+  #prim(op) -> if op is #div || op is #mod {
+    d = ins[1] else #outOfBounds -> -1;
+    match proved_nonzero_int(m, idx, d) {
+      #none -> #none,
+      #some(v) -> match nonzero_int_problem(v) {
+        #none -> #none,
+        #some(p) -> #some(replay_batch_require_linear(batch, p)),
+      },
+    }
+  } else { #some(batch) },
+  #returnNode -> #none,
+  #portCall(_, _) -> #none,
+  _ -> #some(batch),
+};
+
+/// Processes one ready node after extracting it from the worklist.
+///
+/// ## Params
+/// - [st]: Remaining work and current batch.
+/// - [m]: Original graph.
+/// - [idx]: Precomputed purity and use counts.
+/// - [nid]: Candidate node.
+///
+/// ## Returns
+/// Updated deletion state. Covered or impure nodes release no operands.
+local prune_one(st: PruneState, m: ZirModule, idx: ReplayIndex, nid: int) -> PruneState {
+  if !replay_batch_can_fire_one(st.batch, nid) || !is_pure_total_node(m, idx, nid) { st } else {
+    match node_opt(m, nid) {
+      #none -> st,
+      #some(n) -> {
+        ins = node_inputs_arr(m, nid);
+        match prune_obligation(m, idx, n.kind, ins, st.batch) {
+          #none -> st,
+          #some(b) -> {
+            next = release_inputs(st with { batch = b }, m, idx, ins);
+            next with { batch = replay_batch_mark_covered(replay_batch_mark_dead(next.batch, nid), nid) }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Replays Law 11 by following removed edges from consumers to their producers.
+///
+/// ## Params
+/// - [m]: Original graph.
+/// - [idx]: Precomputed purity, producers and use counts.
+/// - [b]: Matched nodes and prior edits.
+///
+/// ## Returns
+/// The batch containing exactly the deletions justified by the worklist.
+replay_dead_pruning(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  empty: Map(int, int) = Map();
+  ready = loop i {
+    initial found: [int] = [];
+    while i < b.matched_nodes.len;
+    nid = b.matched_nodes[i] else #outOfBounds -> -1;
+    if outputs_all_dead(node_outputs_arr(m, nid), idx, empty) {
+      found' = found.push(nid);
+    };
+    found
+  };
+  // The order of the initial stack matches the original matched-node sequence.
+  final = loop {
+    initial st = PruneState(ready:, removed: empty, batch: b);
+    while st.ready.len > 0;
+    match st.ready.pop() {
+      #empty -> {
+        st' = st with { ready = [] };
+      },
+      (rest, nid) -> {
+        st' = prune_one(st with { ready = rest }, m, idx, nid);
+      },
+    };
+    st
+  };
+  BatchModOut(batch: final.batch, module: m)
+}

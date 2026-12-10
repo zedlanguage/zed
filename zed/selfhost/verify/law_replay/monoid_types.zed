@@ -1,0 +1,230 @@
+//! Exact monoid carrier/identity enums and algebraic property classification.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/monoid.rs
+//!
+//! Supporting submodule of `verify.law_replay.monoid` providing `MonoidKind`, `Carrier`, `IdentityKind`,
+//! `MonoidProps`, `ScanMonoid`, `carrier_of`, `monoid_kind_of`, `classify_monoid`, and
+//! `const_matches_identity`.
+
+import num.float.{CanonF64, canon_f64_is_neg_zero};
+
+import num.float32.{CanonF32, canon_f32_is_neg_zero};
+
+import num.rat.{rat_eq};
+
+import verify.codec_int.{rat_from_zed};
+
+import zir.facts.{ZirType};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Returns `true` when canonical binary64 [x] equals `+1.0` (`0x3ff0_0000_0000_0000`).
+local canon_f64_is_one(x: CanonF64) -> bool = x.bits == 4607182418800017408;
+
+/// Returns `true` when canonical binary32 [x] equals `+1.0f32` (`0x3f80_0000`).
+local canon_f32_is_one(x: CanonF32) -> bool = x.bits == 1065353216;
+
+/// Algebraic monoid operator family mirroring `monoid::MonoidKind`.
+///
+/// ## Variants
+/// - [#add] .. [#concat]: Eight supported scan/fold monoid operators.
+type MonoidKind = #add | #mul | #and | #or | #bitAnd | #bitOr | #bitXor | #concat;
+
+/// Scalar or sequence carrier type of a [ScanMonoid] mirroring `monoid::Carrier`.
+///
+/// ## Variants
+/// - [#int] .. [#array]: Seven supported monoid carrier types.
+type Carrier = #int | #rat | #bool | #f64 | #f32 | #bytes | #array;
+
+/// Canonical identity element kind for a `(MonoidKind, Carrier)` pair mirroring `IdentityKind`.
+///
+/// ## Variants
+/// - [#intZero] .. [#emptyArray]: Eleven exact identity literals/constructors.
+type IdentityKind = #intZero
+  | #intOne
+  | #intMinusOne
+  | #ratZero
+  | #ratOne
+  | #boolTrue
+  | #boolFalse
+  | #floatNegZero
+  | #floatOne
+  | #emptyBytes
+  | #emptyArray;
+
+/// Algebraic laws satisfied by a [ScanMonoid] mirroring `monoid::MonoidProps`.
+///
+/// ## Fields
+/// - [associative]: `true` when `(a * b) * c == a * (b * c)` bit-identically.
+/// - [commutative]: `true` when `a * b == b * a`.
+/// - [idempotent]: `true` when `a * a == a`.
+/// - [exact]: `true` for exact carriers (false for IEEE-754 `#f64`/`#f32`).
+struct MonoidProps { associative: bool, commutative: bool, idempotent: bool, exact: bool }
+
+/// Complete scan/fold monoid descriptor mirroring `monoid::ScanMonoid`.
+///
+/// ## Fields
+/// - [op]: Operator family [MonoidKind].
+/// - [carrier]: Value [Carrier].
+/// - [identity]: Canonical [IdentityKind].
+/// - [props]: Algebraic [MonoidProps].
+struct ScanMonoid { op: MonoidKind, carrier: Carrier, identity: IdentityKind, props: MonoidProps }
+
+/// Maps [c] to a stable discriminant integer (`0..=6`).
+///
+/// ## Params
+/// - [c]: Monoid carrier.
+///
+/// ## Returns
+/// Integer tag in `0..=6`.
+carrier_tag(c: Carrier) -> int = match c {
+  #int -> 0,
+  #rat -> 1,
+  #bool -> 2,
+  #f64 -> 3,
+  #f32 -> 4,
+  #bytes -> 5,
+  #array -> 6,
+};
+
+/// Tests exact equality between two [Carrier] values.
+///
+/// ## Params
+/// - [a]: Left carrier.
+/// - [b]: Right carrier.
+///
+/// ## Returns
+/// `true` iff both denote the same carrier.
+carrier_eq(a: Carrier, b: Carrier) -> bool = carrier_tag(a) == carrier_tag(b);
+
+/// Maps [ty] to its monoid [Carrier], or `#none` if unsupported.
+///
+/// ## Params
+/// - [ty]: Static [ZirType].
+///
+/// ## Returns
+/// `#some(Carrier)` or `#none`.
+carrier_of(ty: ZirType) -> #some(Carrier) | #none = match ty {
+  #int -> #some(#int),
+  #rat -> #some(#rat),
+  #bool -> #some(#bool),
+  #f64 -> #some(#f64),
+  #f32 -> #some(#f32),
+  #bytes -> #some(#bytes),
+  #array(_) -> #some(#array),
+  _ -> #none,
+};
+
+/// Maps primitive opcode [op] to its [MonoidKind], or `#none`.
+///
+/// ## Params
+/// - [op]: Primitive operation.
+///
+/// ## Returns
+/// `#some(MonoidKind)` or `#none`.
+monoid_kind_of(op: PrimOp) -> #some(MonoidKind) | #none = match op {
+  #add -> #some(#add),
+  #mul -> #some(#mul),
+  #and -> #some(#and),
+  #or -> #some(#or),
+  #bitAnd -> #some(#bitAnd),
+  #bitOr -> #some(#bitOr),
+  #bitXor -> #some(#bitXor),
+  #arrayConcat -> #some(#concat),
+  #bytesConcat -> #some(#concat),
+  _ -> #none,
+};
+
+/// Resolves the `(IdentityKind, PrimOp)` pair for a valid `(op, carrier)` combination.
+///
+/// ## Params
+/// - [op]: Monoid operator family.
+/// - [carrier]: Value carrier.
+///
+/// ## Returns
+/// `#some((IdentityKind, PrimOp))` or `#none` when incompatible.
+local monoid_identity_and_prim(op: MonoidKind, carrier: Carrier) -> #some((IdentityKind, PrimOp))
+  | #none = match op {
+  #add -> match carrier {
+    #int -> #some((#intZero, #add)),
+    #rat -> #some((#ratZero, #add)),
+    #f64 -> #some((#floatNegZero, #add)),
+    #f32 -> #some((#floatNegZero, #add)),
+    _ -> #none,
+  },
+  #mul -> match carrier {
+    #int -> #some((#intOne, #mul)),
+    #rat -> #some((#ratOne, #mul)),
+    #f64 -> #some((#floatOne, #mul)),
+    #f32 -> #some((#floatOne, #mul)),
+    _ -> #none,
+  },
+  #bitOr -> match carrier { #int -> #some((#intZero, #bitOr)), _ -> #none },
+  #bitXor -> match carrier { #int -> #some((#intZero, #bitXor)), _ -> #none },
+  #bitAnd -> match carrier { #int -> #some((#intMinusOne, #bitAnd)), _ -> #none },
+  #and -> match carrier { #bool -> #some((#boolTrue, #and)), _ -> #none },
+  #or -> match carrier { #bool -> #some((#boolFalse, #or)), _ -> #none },
+  #concat -> match carrier {
+    #bytes -> #some((#emptyBytes, #bytesConcat)),
+    #array -> #some((#emptyArray, #arrayConcat)),
+    _ -> #none,
+  },
+};
+
+/// Classifies a `(op, carrier)` pair into a [ScanMonoid] and its canonical [PrimOp].
+///
+/// Mirrors `monoid.rs::classify_monoid`.
+///
+/// ## Params
+/// - [op]: Monoid operator family.
+/// - [carrier]: Value carrier.
+///
+/// ## Returns
+/// `#some((ScanMonoid, PrimOp))` or `#none` when invalid.
+classify_monoid(op: MonoidKind, carrier: Carrier) -> #some((ScanMonoid, PrimOp))
+  | #none = match monoid_identity_and_prim(op, carrier) {
+  #none -> #none,
+  #some(pair) -> {
+    (identity, prim) = pair;
+    exact = !(carrier is #f64) && !(carrier is #f32);
+    props = match op {
+      #add -> MonoidProps(associative: exact, commutative: true, idempotent: false, exact:),
+      #mul -> MonoidProps(associative: exact, commutative: true, idempotent: false, exact:),
+      #bitXor -> MonoidProps(associative: true, commutative: true, idempotent: false, exact: true),
+      #and -> MonoidProps(associative: true, commutative: true, idempotent: true, exact: true),
+      #or -> MonoidProps(associative: true, commutative: true, idempotent: true, exact: true),
+      #bitAnd -> MonoidProps(associative: true, commutative: true, idempotent: true, exact: true),
+      #bitOr -> MonoidProps(associative: true, commutative: true, idempotent: true, exact: true),
+      #concat -> MonoidProps(associative: true, commutative: false, idempotent: false, exact: true),
+    };
+    #some((ScanMonoid(op:, carrier:, identity:, props:), prim))
+  },
+};
+
+/// Tests whether constant literal [val] equals the exact identity element [id_kind].
+///
+/// Mirrors `monoid.rs::const_matches_identity` (including IEEE-754 `-0.0` for float `+`).
+///
+/// ## Params
+/// - [val]: Constant literal [ConstVal].
+/// - [id_kind]: Required [IdentityKind].
+///
+/// ## Returns
+/// `true` iff [val] is the exact monoid identity.
+const_matches_identity(val: ConstVal, id_kind: IdentityKind) -> bool = match id_kind {
+  #intZero -> match val { #int(i) -> i == 0, _ -> false },
+  #intOne -> match val { #int(i) -> i == 1, _ -> false },
+  #intMinusOne -> match val { #int(i) -> i == -1, _ -> false },
+  #ratZero -> match val { #rat(r) -> rat_eq(r, rat_from_zed(0)), _ -> false },
+  #ratOne -> match val { #rat(r) -> rat_eq(r, rat_from_zed(1)), _ -> false },
+  #boolTrue -> match val { #bool(b) -> b, _ -> false },
+  #boolFalse -> match val { #bool(b) -> !b, _ -> false },
+  #floatNegZero -> match val {
+    #f64(f) -> canon_f64_is_neg_zero(f),
+    #f32(f) -> canon_f32_is_neg_zero(f),
+    _ -> false,
+  },
+  #floatOne -> match val { #f64(f) -> canon_f64_is_one(f), #f32(f) -> canon_f32_is_one(f), _ -> false },
+  #emptyBytes -> match val { #bytes(bs) -> bs.len == 0, _ -> false },
+  #emptyArray -> false,
+};

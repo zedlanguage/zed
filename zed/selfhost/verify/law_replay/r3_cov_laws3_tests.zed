@@ -1,0 +1,303 @@
+//! Unit tests covering `fuse_check.{purity_cache, guards, guards_algebra, unique_alias}` and
+//! `law_replay.{guards, monoid, group_a2, group_b1, group_b2, group_d1, group_d2, group_d3, group_d4}`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/r3_cov_laws3_tests.rs
+
+import intern.interner.{interner_intern, interner_new};
+
+import verify.fuse_check.error.{fuse_check_context_strict};
+
+import verify.fuse_check.guards as fg;
+
+import verify.fuse_check.guards_algebra.{check_prefix_scan_sound};
+
+import verify.fuse_check.index.{verify_index_build};
+
+import verify.fuse_check.purity_cache.{verify_purity_cache_build};
+
+import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
+
+import verify.law_replay.error.{law_replay_context_strict};
+
+import verify.law_replay.guards.{
+  guard_lambda_arity,
+  guard_lambda_body_of,
+  guard_proved_nonzero_int,
+  guard_static_failure_atom,
+  is_pure_total_node,
+};
+
+import verify.law_replay.index.{replay_index_build};
+
+import verify.law_replay.monoid.{
+  classify_scan_monoid,
+  nonzero_int_problem,
+  port_const_int_key,
+  static_empty_collection,
+  static_singleton_collection,
+};
+
+import verify.law_replay.r3_cov_laws_helpers.{
+  bit_if,
+  f_arr_int,
+  f_bool,
+  f_fn,
+  f_int,
+  f_int_interval,
+  f_map_int,
+  f_range_int,
+  f_set_int,
+  f_state,
+  f_unique,
+  f_unit,
+  f_unk,
+  opt_int_eq,
+  push_discard_remap,
+  replay_one_err,
+  set_node_at,
+  tb_apply,
+  tb_const,
+  tb_entry,
+  tb_finish,
+  tb_func,
+  tb_int,
+  tb_lambda,
+  tb_load_param,
+  tb_new,
+  tb_port,
+  tb_prim,
+  tb_region,
+  tb_results,
+};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{keypath_from_steps, origin_synthetic, value_keypath_derived};
+
+/// Fixture holding the module and handles for the guards/monoid/scan edge cases.
+struct EdgesFixture {
+  m: ZirModule,
+  ok: bool,
+  p1: int,
+  c0: int,
+  add_v: int,
+  alen_p: int,
+  alen_a: int,
+  pc1: int,
+  pc2: int,
+  lp_n: int,
+  lam_n: int,
+  ps_oob: int,
+}
+
+/// Builds the `v3_pure` module exercising indirect-apply purity cache plain fuse-safety.
+test_fuse_indirect_purity_cache() -> bool {
+  (_it, fn_sym) = interner_intern(interner_new(), "v3_pure");
+  int_fn = f_fn([#int, #int], [#int]);
+  (t1, fid, rid, _) = tb_func(tb_new(), fn_sym, [], true);
+  t2 = tb_entry(t1, fid);
+  (t3, _, c0) = tb_int(t2, rid, 0);
+  (t4, _, c1) = tb_int(t3, rid, 1);
+  (t5, lr, lp) = tb_region(t4, #lambda, [f_int(), f_int()]);
+  (t6, _, ladd) = tb_prim(t5, lr, #add, [get_int(lp, 0, 0), get_int(lp, 1, 0)], f_int());
+  t7 = tb_results(t6, lr, [ladd]);
+  (t8, _, lam) = tb_lambda(t7, rid, lr, 2, 1, [], int_fn);
+  (t9, _, call_v) = tb_apply(t8, rid, #indirect, [lam, c0, c1], [f_int()]);
+  t10 = tb_results(t9, rid, [get_int(call_v, 0, 0)]);
+  m = tb_finish(t10);
+  vidx = verify_index_build(m);
+  pc = verify_purity_cache_build(m, vidx.core);
+  t10.ok && get_bool(pc.region_plain_fuse_safe, rid, false)
+}
+
+/// Builds the module with ports, tuples, keypaths, loadParam, and a scan lambda for edge checks.
+local build_edges_fixture() -> EdgesFixture {
+  (it1, fn_sym) = interner_intern(interner_new(), "v3_pure");
+  (it2, port_sym) = interner_intern(it1, "p");
+  (it3, fld_a) = interner_intern(it2, "a");
+  (_it4, fld_b) = interner_intern(it3, "b");
+  st_f = f_state(port_sym);
+  (t1, fid, rid, ps) = tb_func(tb_new(), fn_sym, [f_arr_int(), f_int(), st_f], true);
+  t2 = tb_entry(t1, fid);
+  p0 = get_int(ps, 0, 0);
+  p1 = get_int(ps, 1, 0);
+  p2 = get_int(ps, 2, 0);
+  (t3, _, c0) = tb_int(t2, rid, 0);
+  (t4, _, c5) = tb_int(t3, rid, 5);
+  (t5, _, cb) = tb_const(t4, rid, #bool(true), f_bool());
+  (t6, _, add_v) = tb_prim(t5, rid, #add, [p1, c5], f_int());
+  (t7, _, alen_p) = tb_prim(t6, rid, #arrayLen, [p0], f_int());
+  (t8, _, alen_a) = tb_prim(t7, rid, #arrayLen, [add_v], f_int());
+  (t9, _, tup_i) = tb_prim(t8, rid, #tupleMake, [c5], edge_fact_typed(#tuple([#int])));
+  (t10, _, tup_b) = tb_prim(t9, rid, #tupleMake, [cb], edge_fact_typed(#tuple([#bool])));
+  (t11, pc1, p1_out) = tb_port(t10, rid, port_sym, #sync, [p2, tup_i], [st_f, f_int()]);
+  (t12, pc2, p2_out) = tb_port(t11, rid, port_sym, #sync, [get_int(p1_out, 0, 0), tup_b], [st_f, f_int()]);
+  (t13, lp_n, _) = tb_load_param(t12, rid, 1, f_int());
+  (t14, lr, lp) = tb_region(t13, #lambda, [f_int(), f_int()]);
+  (t15, _, ladd) = tb_prim(t14, lr, #add, [get_int(lp, 0, 0), get_int(lp, 1, 0)], f_int());
+  t16 = tb_results(t15, lr, [ladd]);
+  (t17, lam_n, lam_v) = tb_lambda(t16, rid, lr, 2, 1, [], f_fn([#int, #int], [#int]));
+  (t18, _, fl20) = tb_int(t17, rid, 20);
+  (t19, ps_oob, _) = tb_prim(t18, rid, #prefixScan, [p0, fl20, lam_v, c0], f_arr_int());
+  t20 = tb_results(t19, rid, [get_int(p2_out, 0, 0), get_int(p2_out, 1, 0)]);
+  m0 = tb_finish(t20);
+  kp_a = value_keypath_derived(
+    tup_i,
+    p0,
+    #preserve,
+    keypath_from_steps([#constKey(#int(1)), #rank(0), #dynamicKey(c5), #field(fld_a)]),
+    origin_synthetic(),
+  );
+  kp_b = value_keypath_derived(
+    tup_b,
+    p0,
+    #preserve,
+    keypath_from_steps([#constKey(#int(1)), #rank(0), #dynamicKey(c5), #field(fld_b)]),
+    origin_synthetic(),
+  );
+  m = m0 with { keypaths = m0.keypaths.push(kp_a).push(kp_b) };
+  EdgesFixture(m:, ok: t20.ok, p1:, c0:, add_v:, alen_p:, alen_a:, pc1:, pc2:, lp_n:, lam_n:, ps_oob:)
+}
+
+/// Verifies `law_replay` and `fuse_check` guard/monoid `#none`/`false` branches plus OOB lambda scan.
+test_guards_monoid_and_oob_scan_edges() -> bool {
+  fx = build_edges_fixture();
+  ridx = replay_index_build(fx.m);
+  law_ok = guard_proved_nonzero_int(fx.m, ridx, 9999) is #none
+    && guard_proved_nonzero_int(fx.m, ridx, fx.alen_p) is #none
+    && guard_proved_nonzero_int(fx.m, ridx, fx.alen_a) is #none
+    && guard_proved_nonzero_int(fx.m, ridx, fx.c0) is #none
+    && guard_static_failure_atom(fx.m, ridx, 9999) is #none
+    && guard_lambda_body_of(fx.m, ridx, fx.p1) is #none
+    && guard_lambda_arity(fx.m, ridx, fx.p1) is #none
+    && is_pure_total_node(fx.m, ridx, fx.lp_n)
+    && !is_pure_total_node(fx.m, ridx, 9999)
+    && opt_int_eq(port_const_int_key(fx.m, ridx, fx.pc1), 5)
+    && port_const_int_key(fx.m, ridx, fx.pc2) is #none
+    && static_empty_collection(fx.m, ridx, fx.add_v) is #none
+    && static_singleton_collection(fx.m, ridx, fx.add_v) is #none
+    && classify_scan_monoid(fx.m, ridx, fx.c0, 0, #int) is #none
+    && nonzero_int_problem(0) is #none;
+  vidx = verify_index_build(fx.m);
+  fuse_ok = !fg.is_pure_total_node(fx.m, vidx, 9999)
+    && fg.static_failure_atom(fx.m, vidx, 9999) is #none
+    && fg.lambda_body_of(fx.m, vidx, fx.p1) is #none
+    && fg.lambda_arity(fx.m, vidx, fx.p1) is #none
+    && !fg.proved_positive_int(fx.m, vidx, fx.c0)
+    && !fg.proved_positive_int(fx.m, vidx, fx.alen_p)
+    && !fg.proved_positive_int(fx.m, vidx, fx.alen_a)
+    && !fg.proved_nonzero_int(fx.m, vidx, fx.alen_p)
+    && !fg.proved_nonzero_int(fx.m, vidx, fx.alen_a)
+    && find_multi_use_unique_values(fx.m).len == 0;
+  old_lam = fx.m.nodes[fx.lam_n] else #outOfBounds -> default_node();
+  m2 = set_node_at(fx.m, fx.lam_n, old_lam with { kind = #lambda(99, 2, 1) });
+  vidx2 = verify_index_build(m2);
+  scan_err = match check_prefix_scan_sound(m2, vidx2, fx.ps_oob, #array(#int), fuse_check_context_strict()) {
+    #err(_) -> true,
+    #ok(_) -> false,
+  };
+  fx.ok && law_ok && fuse_ok && scan_err
+}
+
+/// Verifies Law 9 (`#foldDisjointUnion`) with two `#unique` `SetMake` operands rejects self-loop replay.
+test_law9_unique_set_makes_rejected() -> bool {
+  (interner, fn_sym) = interner_intern(interner_new(), "v3_laws");
+  uset = f_unique(f_set_int());
+  (t1, fid, rid, _) = tb_func(tb_new(), fn_sym, [], true);
+  t2 = tb_entry(t1, fid);
+  (t3, _, c1) = tb_int(t2, rid, 1);
+  (t4, _, c2) = tb_int(t3, rid, 2);
+  (t5, _, c0) = tb_int(t4, rid, 0);
+  (t6, _, sent) = tb_const(t5, rid, #unit, f_unit());
+  (t7, _, fl) = tb_int(t6, rid, bitOr(shl(1, 5), 16));
+  (t8, sa_n, sa_v) = tb_prim(t7, rid, #setMake, [c1], uset);
+  (t9, sb_n, sb_v) = tb_prim(t8, rid, #setMake, [c2], uset);
+  (t10, un, u) = tb_prim(t9, rid, #setUnion, [sa_v, sb_v], f_set_int());
+  (t11, pn, p) = tb_prim(t10, rid, #prefixScan, [u, fl, sent, c0], f_int());
+  t12 = tb_results(t11, rid, [p]);
+  m = tb_finish(t12);
+  t12.ok && replay_one_err(m, interner, law_replay_context_strict(), #foldDisjointUnion, [sa_n, sb_n, un, pn])
+}
+
+/// Verifies 7 law rejections across `group_a2`, `group_b2`, `group_d1`, `group_d3`, and `group_d4`.
+test_borderline_laws_a2_b2_d1_d3_d4() -> bool {
+  (interner, fn_sym) = interner_intern(interner_new(), "v3_laws");
+  ctx = law_replay_context_strict();
+  (t1, fid, rid, ps) = tb_func(tb_new(), fn_sym, [f_arr_int(), f_int()], true);
+  t2 = tb_entry(t1, fid);
+  p0 = get_int(ps, 0, 0);
+  (t3, _, c0) = tb_int(t2, rid, 0);
+  (t4, _, c1) = tb_int(t3, rid, 1);
+  (t5, _, arr) = tb_prim(t4, rid, #arrayMake, [c0, c1], f_arr_int());
+  (t6, pr, pp) = tb_region(t5, #lambda, [f_int(), f_int()]);
+  (t7, _, c_zero) = tb_int(t6, pr, 0);
+  (t8, _, gt) = tb_prim(t7, pr, #gt, [get_int(pp, 0, 0), c_zero], f_bool());
+  t9 = tb_results(t8, pr, [gt]);
+  (t10, _, pred2) = tb_lambda(t9, rid, pr, 2, 1, [], f_fn([#int, #int], [#bool]));
+  (t11, dn_arr, d_arr) = tb_prim(t10, rid, #discard, [arr, pred2], f_arr_int());
+  (t12, _, rng) = tb_prim(t11, rid, #rangeMake(false), [c1, c0], f_range_int());
+  (t13, rg_oob, _) = tb_prim(t12, rid, #rangeGet, [rng, c0], f_int());
+  (t14, rn_bad, _) = tb_prim(t13, rid, #reindex, [p0, pred2], f_arr_int());
+  (t15, sn_bad, _) = tb_prim(t14, rid, #seqSort, [p0, c0], f_arr_int());
+  t16 = tb_results(t15, rid, [d_arr]);
+  m = push_discard_remap(tb_finish(t16), dn_arr);
+  t16.ok
+    && replay_one_err(m, interner, ctx, #discardIdentityFusion, [dn_arr])
+    && replay_one_err(m, interner, ctx, #discardFamFusion, [dn_arr])
+    && replay_one_err(m, interner, ctx, #lookupThroughFam, [rg_oob])
+    && replay_one_err(m, interner, ctx, #mapReduceFusion, [rn_bad])
+    && replay_one_err(m, interner, ctx, #orderPreservingReindex, [sn_bad])
+    && replay_one_err(m, interner, ctx, #rankPassBijection, [rn_bad])
+    && replay_one_err(m, interner, ctx, #orderReversalDualFold, [sn_bad])
+}
+
+/// Verifies Law 22 (`#predicatePushdown`) rejects `Unknown` + `#unique` Map sides and a non-lambda predicate.
+test_law22_unknown_and_non_lambda_rejected() -> bool {
+  (interner, fn_sym) = interner_intern(interner_new(), "v3_laws");
+  umap = f_unique(f_map_int());
+  (t1, fid, rid, ps) = tb_func(tb_new(), fn_sym, [f_unk(), umap, f_int()], true);
+  t2 = tb_entry(t1, fid);
+  (t3, _, fl4) = tb_int(t2, rid, 4);
+  j_ef = edge_fact_typed(#map(#int, #tuple([#unknown, #int])));
+  (t4, jn, jv) = tb_prim(t3, rid, #join3, [get_int(ps, 0, 0), get_int(ps, 1, 0), fl4], j_ef);
+  (t5, dn, disc) = tb_prim(t4, rid, #discard, [jv, get_int(ps, 2, 0)], j_ef);
+  t6 = tb_results(t5, rid, [disc]);
+  m = push_discard_remap(tb_finish(t6), dn);
+  t6.ok && replay_one_err(m, interner, law_replay_context_strict(), #predicatePushdown, [jn, dn])
+}
+
+/// Verifies a forged `[1..=1]` interval on zero/empty-length values is rejected by both fuse and law guards.
+test_forged_pos_one_interval_rejected() -> bool {
+  (_it, fn_sym) = interner_intern(interner_new(), "verify_r3_02_unit");
+  forged = f_int_interval(#some(1), #some(1));
+  (t1, fid, rid, _) = tb_func(tb_new(), fn_sym, [], true);
+  t2 = tb_entry(t1, fid);
+  (t3, _, c0) = tb_const(t2, rid, #int(0), forged);
+  (t4, _, emp) = tb_prim(t3, rid, #arrayMake, [], f_arr_int());
+  (t5, _, alen0) = tb_prim(t4, rid, #arrayLen, [emp], forged);
+  t6 = tb_results(t5, rid, [alen0]);
+  m = tb_finish(t6);
+  vidx = verify_index_build(m);
+  ridx = replay_index_build(m);
+  t6.ok
+    && !fg.proved_positive_int(m, vidx, c0)
+    && !fg.proved_positive_int(m, vidx, alen0)
+    && !fg.proved_nonzero_int(m, vidx, c0)
+    && !fg.proved_nonzero_int(m, vidx, alen0)
+    && guard_proved_nonzero_int(m, ridx, c0) is #none
+    && guard_proved_nonzero_int(m, ridx, alen0) is #none
+}
+
+/// Runs all 6 `r3_cov_laws3_tests` cases and returns a 6-bit pass mask (`63` when all pass).
+run_r3_cov_laws3_tests() -> int = bit_if(0, test_fuse_indirect_purity_cache())
+  + bit_if(1, test_guards_monoid_and_oob_scan_edges())
+  + bit_if(2, test_law9_unique_set_makes_rejected())
+  + bit_if(3, test_borderline_laws_a2_b2_d1_d3_d4())
+  + bit_if(4, test_law22_unknown_and_non_lambda_rejected())
+  + bit_if(5, test_forged_pos_one_interval_rejected());

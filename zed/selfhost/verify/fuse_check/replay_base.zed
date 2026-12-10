@@ -1,0 +1,254 @@
+//! Replay result record, replay finishing, and stage-chain property checks shared by the vertical and
+//! Mirrors: crates/zed-verify/src/fuse_check/replay.rs horizontal Weld fusion replays.
+//!
+//! Mirrors `ReplayedFusion`, `finish_replay`, `verify_stage_properties`, and `step_stage_props` from
+//! `crates/zed-verify/src/fuse_check/replay.rs`. They live in this unit so that `replay_vert`,
+//! `replay_horiz`, and `replay_high` can use them without importing the `replay` orchestrator, which imports
+//! them.
+
+import verify.fuse_check.compact.{compact_module_with_node_map};
+
+import verify.fuse_check.emit_stages_base.{ProducerStage};
+
+import verify.fuse_check.error.{FuseCheckError, replay_mismatch};
+
+import verify.fuse_check.guards_algebra.{LayoutFlags};
+
+import verify.fuse_check.index_edits.{EditBatch, edit_batch_mark_dead};
+
+import verify.fuse_check.prune.{prune_orphaned_pure_defs};
+
+import verify.fuse_check.unique_alias.{downgrade_shared_container_aliases};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+/// Expected per-slot uniqueness of one fused `Theta` (Rust `(NodeId, Vec<bool>)`).
+///
+/// ## Fields
+/// - [node]: Fused `Theta` `NodeId`.
+/// - [slots]: Expected uniqueness flag per accumulator slot.
+struct ThetaSlots { node: int, slots: [bool] }
+
+/// Independently replayed fusion step mirroring `replay::ReplayedFusion`.
+///
+/// ## Fields
+/// - [module]: Compacted replayed [ZirModule].
+/// - [fused_thetas]: Post-compaction `NodeId`s of the synthesized outer fused `Theta`s.
+/// - [deforested_count]: Number of intermediate containers removed.
+/// - [is_affine_layout]: `true` when every reindex stage is an affine layout bijection.
+/// - [unique_alias_preserved]: `true` when unique container aliasing is preserved.
+/// - [expected_slot_unique]: Expected slot uniqueness per fused `Theta`.
+struct ReplayedFusion {
+  module: ZirModule,
+  fused_thetas: [int],
+  deforested_count: int,
+  is_affine_layout: bool,
+  unique_alias_preserved: bool,
+  expected_slot_unique: [ThetaSlots],
+}
+
+/// Running stage-chain properties threaded through [verify_stage_properties].
+///
+/// ## Fields
+/// - [idx_ok]: The induction index still equals the logical position.
+/// - [key_ok]: Logical keys are still valid.
+/// - [may_shrink]: Some earlier stage may drop elements.
+struct StageProps { idx_ok: bool, key_ok: bool, may_shrink: bool }
+
+/// Prunes orphaned pure definitions, compacts the module, and remaps the fused `Theta` IDs.
+///
+/// Mirrors `replay::finish_replay`; a dropped `Theta` keeps its pre-compaction ID (Rust `unwrap_or(pre_tn)`).
+///
+/// ## Params
+/// - [m]: Replayed [ZirModule] before compaction.
+/// - [batch]: Active [EditBatch].
+/// - [pre_thetas]: Fused `Theta`s with their slot uniqueness, in pre-compaction IDs.
+/// - [deforested_count]: Number of deforested containers.
+/// - [is_affine_layout]: Affine layout flag.
+/// - [unique_alias_preserved]: Unique alias flag.
+/// - [step_idx]: Rewrite step index used in errors.
+///
+/// ## Returns
+/// `#ok(ReplayedFusion)`, or `#err(#replayMismatch)` when no fused `Theta` was produced.
+finish_replay(
+  m: ZirModule,
+  batch: EditBatch,
+  pre_thetas: [ThetaSlots],
+  deforested_count: int,
+  is_affine_layout: bool,
+  unique_alias_preserved: bool,
+  step_idx: int,
+) -> #ok(ReplayedFusion) | #err(FuseCheckError) {
+  pruned = prune_orphaned_pure_defs(m, batch);
+  co = compact_module_with_node_map(m, pruned);
+  compacted = downgrade_shared_container_aliases(co.module);
+  // Each pre-compaction `Theta` ID is mapped through the dense node map.
+  mapped = loop i {
+    initial out: [ThetaSlots] = [];
+    while i < pre_thetas.len;
+    ts = pre_thetas[i] else #outOfBounds -> ThetaSlots(node: -1, slots: []);
+    nm = co.node_map[ts.node] else #outOfBounds -> -1;
+    out' = out.push(ts with { node = if nm < 0 then ts.node else nm });
+    out
+  };
+  if mapped.len == 0 { #err(replay_mismatch(step_idx, "replay produced zero fused Theta nodes")) } else {
+    fused = loop i {
+      initial out: [int] = [];
+      while i < mapped.len;
+      ts = mapped[i] else #outOfBounds -> ThetaSlots(node: -1, slots: []);
+      out' = out.push(ts.node);
+      out
+    };
+    #ok(
+      ReplayedFusion(
+        module: compacted,
+        fused_thetas: fused,
+        deforested_count:,
+        is_affine_layout:,
+        unique_alias_preserved:,
+        expected_slot_unique: mapped,
+      ),
+    )
+  }
+}
+
+/// Checks index validity, key validity, and shrink ordering across a producer stage chain.
+///
+/// Mirrors `replay::verify_stage_properties`.
+///
+/// ## Params
+/// - [stages]: Producer stages in pipeline order.
+/// - [step_idx]: Rewrite step index used in errors.
+///
+/// ## Returns
+/// `#ok(StageProps)` with the final `(idx_ok, key_ok, may_shrink)`, or the first violation.
+verify_stage_properties(stages: [ProducerStage], step_idx: int) -> #ok(StageProps)
+  | #err(FuseCheckError) = loop i {
+  initial out: #ok(StageProps) | #err(FuseCheckError) = #ok(
+    StageProps(idx_ok: true, key_ok: true, may_shrink: false),
+  );
+  while i < stages.len;
+  s = stages[i] else #outOfBounds -> #none;
+  // The first error stops the scan; `#none` cannot occur because `i < stages.len`.
+  out' = match out {
+    #err(e) -> #err(e),
+    #ok(p) -> match s { #none -> #ok(p), stg -> step_stage_props(stg, p, step_idx) },
+  };
+  out
+};
+
+/// Applies one stage to the running [StageProps].
+///
+/// Mirrors `replay::step_stage_props`: a map stage keeps key validity equal to index validity; any other
+/// Theta stage invalidates both and may shrink; a discard stage needs valid keys for a 2-argument predicate;
+/// a non-identity reindex invalidates the index (and the keys when its output is an array).
+///
+/// ## Params
+/// - [st]: [ProducerStage] to apply.
+/// - [p]: Properties before [st].
+/// - [step_idx]: Rewrite step index used in errors.
+///
+/// ## Returns
+/// `#ok(StageProps)` after [st], or the violation.
+local step_stage_props(st: ProducerStage, p: StageProps, step_idx: int) -> #ok(StageProps)
+  | #err(FuseCheckError) = match st {
+  #thetaApp(pl) -> if !p.idx_ok && pl.uses_idx_in_body {
+    #err(#keyValidityViolation(pl.outer_node, "stage reads induction index after index-shifting stage"))
+  } else if !pl.is_guarded && p.may_shrink {
+    #err(replay_mismatch(step_idx, "unguarded Theta stage follows a shrinking stage"))
+  } else {
+    is_map = match pl.role { #appender(shape, _) -> shape is #map, _ -> false };
+    #ok(
+      if is_map then p with { key_ok = p.idx_ok } else StageProps(
+        idx_ok: false,
+        key_ok: false,
+        may_shrink: true,
+      ),
+    )
+  },
+  #highDiscard(hd) -> if hd.pred_arity == 2 && !p.key_ok {
+    #err(#keyValidityViolation(hd.node, "2-arg HighDiscard predicate requires valid logical keys"))
+  } else { #ok(StageProps(idx_ok: false, key_ok: p.key_ok && !hd.is_array_out, may_shrink: true)) },
+  #highReindex(hr) -> if !p.key_ok {
+    #err(#keyValidityViolation(hr.node, "HighReindex requires valid logical keys from upstream"))
+  } else {
+    is_id = match hr.info.cert { #some(c) -> c.detail is #identity, #none -> false };
+    #ok(if is_id then p else p with { idx_ok = false, key_ok = p.key_ok && !hr.is_array_out })
+  },
+};
+
+/// Verified producer chain feeding one consumer, mirroring `replay_vert::VerticalChain`.
+///
+/// ## Fields
+/// - [root_src]: Root source `ValueId` the fused loop iterates.
+/// - [stages]: Producer stages in execution order (root first).
+/// - [producer_nodes]: `NodeId`s of every deforested producer, in walk order (consumer side first).
+/// - [layout]: Merged [LayoutFlags] of every reindex stage.
+/// - [index_preserving]: `true` when no stage shifts the induction index.
+/// - [key_valid]: `true` when logical keys stay valid through every stage.
+/// - [order_preserving]: `true` when no stage reorders elements.
+/// - [first_reordering]: First reordering producer `NodeId`, when any.
+/// - [may_shrink_to_empty]: `true` when some stage can drop elements.
+struct VerticalChain {
+  root_src: int,
+  stages: [ProducerStage],
+  producer_nodes: [int],
+  layout: LayoutFlags,
+  index_preserving: bool,
+  key_valid: bool,
+  order_preserving: bool,
+  first_reordering: #some(int) | #none,
+  may_shrink_to_empty: bool,
+}
+
+/// Result of emitting one fused vertical `Theta` (Rust `(NodeId, Vec<bool>, bool)` plus the threaded state).
+///
+/// ## Fields
+/// - [module]: Updated [ZirModule].
+/// - [batch]: Updated [EditBatch].
+/// - [theta_nid]: Fused `Theta` `NodeId`.
+/// - [slot_unique]: Expected uniqueness flag per accumulator slot.
+/// - [u_pres]: `true` when unique container reuse is preserved.
+/// - [chain]: Chain after consumer preparation (a `Reindex` consumer merges its layout flags into it).
+struct VertEmitOut {
+  module: ZirModule,
+  batch: EditBatch,
+  theta_nid: int,
+  slot_unique: [bool],
+  u_pres: bool,
+  chain: VerticalChain,
+}
+
+/// Returns `true` for each fact whose alias class is `#unique`.
+///
+/// ## Params
+/// - [facts]: Accumulator [EdgeFact]s.
+///
+/// ## Returns
+/// One flag per fact.
+slot_unique_flags(facts: [EdgeFact]) -> [bool] = loop i {
+  initial out = [];
+  while i < facts.len;
+  f = facts[i] else #outOfBounds -> edge_fact_unknown();
+  out' = out.push(f.alias is #unique);
+  out
+};
+
+/// Marks every `NodeId` in [nodes] dead in [batch].
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [nodes]: `NodeId`s to mark dead.
+///
+/// ## Returns
+/// Updated [EditBatch].
+mark_all_dead(batch: EditBatch, nodes: [int]) -> EditBatch = loop i {
+  initial b = batch;
+  while i < nodes.len;
+  b' = edit_batch_mark_dead(b, get_int(nodes, i, -1));
+  b
+};

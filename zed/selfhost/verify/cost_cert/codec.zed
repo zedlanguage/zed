@@ -1,0 +1,329 @@
+//! Canonical binary decoder and codec facade (`KIND_COST_CERT = 10`) for [CostCert].
+//!
+//! Mirrors: crates/zed-verify/src/cost_cert/codec.rs 1-to-1. Rejects malformed headers, unknown tags,
+//! non-canonical numbers/expressions, invalid UTF-8 reasons, oversized counts, and trailing bytes.
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{
+  Reader,
+  reader_byte,
+  reader_count,
+  reader_digest,
+  reader_finish,
+  reader_header,
+  reader_new,
+  reader_offset,
+  reader_take,
+  reader_uvarint,
+};
+
+import verify.cost_cert.codec_dec_expr.{read_cost_expr};
+
+import verify.cost_cert.codec_enc.{cost_cert_digest, cost_cert_hash_tag, encode_cost_cert, kind_cost_cert};
+
+import verify.cost_cert.expr.{OptU64};
+
+import verify.cost_cert.types.{
+  CostBoundsSummary,
+  CostCert,
+  CostClaim,
+  CostClaimKind,
+  MemoryContract,
+  OptCostClaim,
+  OptReason,
+  max_reason_bytes,
+};
+
+import hash.digest.{Digest};
+
+import zir.bytes.{byte_list_to_str};
+
+/// Result of [decode_cost_cert]: decoded [CostCert] or [CertError].
+type DecodeCostCertRes = #ok(CostCert) | #err(CertError);
+
+/// Decoded boolean paired with the advanced [Reader].
+local struct ReadBool { val: bool, reader: Reader }
+
+/// Result of [read_bool].
+local type ReadBoolRes = #ok(ReadBool) | #err(CertError);
+
+/// Decoded optional `u64` paired with the advanced [Reader].
+local struct ReadOptU64 { val: OptU64, reader: Reader }
+
+/// Result of [read_opt_u64].
+local type ReadOptU64Res = #ok(ReadOptU64) | #err(CertError);
+
+/// Decoded optional UTF-8 reason paired with the advanced [Reader].
+local struct ReadOptReason { val: OptReason, reader: Reader }
+
+/// Result of [read_opt_reason].
+local type ReadOptReasonRes = #ok(ReadOptReason) | #err(CertError);
+
+/// Decoded optional [CostClaim] paired with the advanced [Reader].
+local struct ReadOptClaim { val: OptCostClaim, reader: Reader }
+
+/// Result of [read_opt_claim].
+local type ReadOptClaimRes = #ok(ReadOptClaim) | #err(CertError);
+
+/// Decoded [CostCert] payload paired with the advanced [Reader].
+local struct ReadCostCert { cert: CostCert, reader: Reader }
+
+/// Result of [read_cert_payload].
+local type ReadCostCertRes = #ok(ReadCostCert) | #err(CertError);
+
+/// Decodes a canonical boolean byte (`0` or `1`) from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadBool)` or `#err(#invalidTag(offset, tag))`.
+local read_bool(r: Reader) -> ReadBoolRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(rb) -> if rb.val == 0 { #ok(ReadBool(val: false, reader: rb.reader)) } else if rb.val == 1 {
+      #ok(ReadBool(val: true, reader: rb.reader))
+    } else { #err(#invalidTag(off, rb.val)) },
+  }
+}
+
+/// Decodes an optional `u64` (`0` = `#none`, `1` + uvarint = `#some`) from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadOptU64)` or `#err(CertError)`.
+local read_opt_u64(r: Reader) -> ReadOptU64Res {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(rb) -> if rb.val == 0 { #ok(ReadOptU64(val: #none, reader: rb.reader)) } else if rb.val == 1 {
+      match reader_uvarint(rb.reader) {
+        #err(e) -> #err(e),
+        #ok(rv) -> #ok(ReadOptU64(val: #some(rv.val), reader: rv.reader)),
+      }
+    } else { #err(#invalidTag(off, rb.val)) },
+  }
+}
+
+/// Decodes an optional length-prefixed UTF-8 reason string (`<= MAX_REASON_BYTES`) from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadOptReason)` or `#err(CertError)`.
+local read_opt_reason(r: Reader) -> ReadOptReasonRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(rb) -> if rb.val == 0 { #ok(ReadOptReason(val: #none, reader: rb.reader)) } else if rb.val == 1 {
+      len_off = reader_offset(rb.reader);
+      match reader_count(rb.reader) {
+        #err(e) -> #err(e),
+        #ok(rc) -> if rc.val > max_reason_bytes() { #err(#varintOutOfRange(len_off)) } else {
+          match reader_take(rc.reader, rc.val) {
+            #err(e) -> #err(e),
+            #ok(tb) -> match byte_list_to_str(tb.bytes) {
+              #badEncoding -> #err(#nonCanonicalInt(len_off)),
+              s -> #ok(ReadOptReason(val: #some(s), reader: tb.reader)),
+            },
+          }
+        },
+      }
+    } else { #err(#invalidTag(off, rb.val)) },
+  }
+}
+
+/// Decodes an optional [CostClaim] from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadOptClaim)` or `#err(CertError)`.
+local read_opt_claim(r: Reader) -> ReadOptClaimRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(rb) -> if rb.val == 0 { #ok(ReadOptClaim(val: #none, reader: rb.reader)) } else if rb.val == 1 {
+      koff = reader_offset(rb.reader);
+      match reader_byte(rb.reader) {
+        #err(e) -> #err(e),
+        #ok(kb) -> {
+          kres: #ok(CostClaimKind) | #err(CertError) = if kb.val == 0 { #ok(#bigO) } else if kb.val == 1 {
+            #ok(#littleO)
+          } else if kb.val == 2 { #ok(#atMost) } else { #err(#invalidTag(koff, kb.val)) };
+          match kres {
+            #err(e) -> #err(e),
+            #ok(kind) -> match read_cost_expr(kb.reader) {
+              #err(e) -> #err(e),
+              #ok(re) -> {
+                cl = CostClaim(kind:, bound: re.val);
+                #ok(ReadOptClaim(val: #some(cl), reader: re.reader))
+              },
+            },
+          }
+        },
+      }
+    } else { #err(#invalidTag(off, rb.val)) },
+  }
+}
+
+/// Decodes the trailing contract, unit-required flag, and reason fields of [CostCert].
+///
+/// ## Params
+/// - [r]: reader positioned at `memory_contract.noalloc`.
+/// - [subject_digest]: already-decoded subject digest.
+/// - [summary]: already-decoded bounds summary.
+/// - [work_claim]: already-decoded work claim.
+/// - [depth_claim]: already-decoded depth claim.
+///
+/// ## Returns
+/// `#ok(ReadCostCert)` or `#err(CertError)`.
+local read_cert_tail(
+  r: Reader,
+  subject_digest: Digest,
+  summary: CostBoundsSummary,
+  work_claim: OptCostClaim,
+  depth_claim: OptCostClaim,
+) -> ReadCostCertRes = match read_bool(r) {
+  #err(e) -> #err(e),
+  #ok(na) -> match read_opt_u64(na.reader) {
+    #err(e) -> #err(e),
+    #ok(pre) -> match read_bool(pre.reader) {
+      #err(e) -> #err(e),
+      #ok(fu) -> match read_opt_u64(fu.reader) {
+        #err(e) -> #err(e),
+        #ok(st_lim) -> match read_bool(st_lim.reader) {
+          #err(e) -> #err(e),
+          #ok(ucr) -> match read_opt_reason(ucr.reader) {
+            #err(e) -> #err(e),
+            #ok(rsn) -> {
+              mc = MemoryContract(
+                noalloc: na.val,
+                preallocated_bytes: pre.val,
+                fused: fu.val,
+                stack_bytes_limit: st_lim.val,
+              );
+              cert = CostCert(
+                subject_digest:,
+                summary:,
+                work_claim:,
+                depth_claim:,
+                memory_contract: mc,
+                unit_cost_required: ucr.val,
+                super_linearithmic_reason: rsn.val,
+              );
+              #ok(ReadCostCert(cert:, reader: rsn.reader))
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Decodes a complete unheadered [CostCert] payload from [r].
+///
+/// ## Params
+/// - [r]: reader positioned right after the 11-byte certificate header.
+///
+/// ## Returns
+/// `#ok(ReadCostCert)` or `#err(CertError)`.
+local read_cert_payload(r: Reader) -> ReadCostCertRes = match reader_digest(r) {
+  #err(e) -> #err(e),
+  #ok(sd) -> match read_cost_expr(sd.reader) {
+    #err(e) -> #err(e),
+    #ok(wlb) -> match read_cost_expr(wlb.reader) {
+      #err(e) -> #err(e),
+      #ok(wub) -> match read_cost_expr(wub.reader) {
+        #err(e) -> #err(e),
+        #ok(dub) -> match read_cost_expr(dub.reader) {
+          #err(e) -> #err(e),
+          #ok(ab) -> match reader_uvarint(ab.reader) {
+            #err(e) -> #err(e),
+            #ok(sb) -> match read_bool(sb.reader) {
+              #err(e) -> #err(e),
+              #ok(fu) -> match read_opt_u64(fu.reader) {
+                #err(e) -> #err(e),
+                #ok(pre) -> match read_opt_claim(pre.reader) {
+                  #err(e) -> #err(e),
+                  #ok(wc) -> match read_opt_claim(wc.reader) {
+                    #err(e) -> #err(e),
+                    #ok(dc) -> {
+                      summary = CostBoundsSummary(
+                        work_lb: wlb.val,
+                        work_ub: wub.val,
+                        depth_ub: dub.val,
+                        alloc_bytes_ub: ab.val,
+                        stack_bytes_ub: sb.val,
+                        fused: fu.val,
+                        preallocated_bytes: pre.val,
+                      );
+                      read_cert_tail(dc.reader, sd.digest, summary, wc.val, dc.val)
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Decodes a canonical [CostCert] byte array, rejecting malformed headers, unknown tags, non-canonical
+/// numbers/expressions, invalid UTF-8 reasons, oversized counts, and trailing bytes.
+///
+/// Mirrors `decode_cost_cert` in `crates/zed-verify/src/cost_cert/codec.rs` 1-to-1.
+///
+/// ## Params
+/// - [bytes]: encoded certificate bytes (`0..=255`).
+///
+/// ## Returns
+/// `#ok(cert)` or `#err(CertError)`.
+decode_cost_cert(bytes: [int]) -> DecodeCostCertRes = match reader_header(
+  reader_new(bytes),
+  kind_cost_cert(),
+) {
+  #err(e) -> #err(e),
+  #ok(r1) -> match read_cert_payload(r1) {
+    #err(e) -> #err(e),
+    #ok(res) -> match reader_finish(res.reader) { #err(e) -> #err(e), #ok -> #ok(res.cert) },
+  },
+};
+
+/// Re-exports `kind_cost_cert` (`10`).
+///
+/// ## Returns
+/// Constant `10`.
+codec_kind_cost_cert() -> int = kind_cost_cert();
+
+/// Re-exports `cost_cert_hash_tag` (`"zed.verify.cost.cert.v1"`).
+///
+/// ## Returns
+/// Domain-separation tag string.
+codec_cost_cert_hash_tag() -> Utf8String = cost_cert_hash_tag();
+
+/// Re-exports `cost_cert_digest`.
+///
+/// ## Params
+/// - [cert]: cost certificate.
+///
+/// ## Returns
+/// Canonical 32-byte BLAKE3 [Digest].
+codec_cost_cert_digest(cert: CostCert) -> Digest = cost_cert_digest(cert);
+
+/// Re-exports `encode_cost_cert`.
+///
+/// ## Params
+/// - [cert]: cost certificate.
+///
+/// ## Returns
+/// Canonical encoded byte array.
+codec_encode_cost_cert(cert: CostCert) -> [int] = encode_cost_cert(cert);

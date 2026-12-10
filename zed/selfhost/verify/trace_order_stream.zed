@@ -1,0 +1,350 @@
+//! Independent $O(V + E)$ scoped `StreamPlan` validator (exact `EnterScope`/`LeaveScope` discipline, stage
+//! kind invariants, and top-down Tarjan SCC peeling $\Delta(C) > 0$) for `verify.trace_order`.
+//!
+//! Mirrors: crates/zed-verify/src/trace_order_stream.rs
+
+import verify.trace_order_error.{ToStreamScopeErr, TraceCheckRes};
+
+import verify.trace_order_stream_peel.{check_stream_cycles_delta_positive, stage_positive_delay};
+
+import zir.arr.{get_int};
+
+import zir.stream_ir.{OptTerminalFold, OrderTag, StreamPlan, StreamStage, stage_inputs};
+
+import zir.stream_ir_ops.{
+  FusedChainStep,
+  StreamEffect,
+  StreamMapOp,
+  fused_chain_step_effect,
+  stream_effect_is_impure,
+  stream_effect_may_fail,
+};
+
+/// Maximum permitted nested wave scope depth (`MAX_WAVE_SCOPE_DEPTH = 64`).
+local max_wave_scope_depth() -> int = 64;
+
+/// Sentinel dummy stage for unreachable `#outOfBounds` array defaults.
+local dummy_stage() -> StreamStage = StreamStage(
+  id: 0,
+  region_id: 0,
+  scope: 0,
+  order: #lex,
+  effect: #pure,
+  kind: #source(0, false),
+);
+
+/// Builds a `#toInvalidStreamScope` error.
+local scope_err(plan_index: int, stage: int, detail: Utf8String) -> TraceCheckRes = #err(
+  #toInvalidStreamScope(ToStreamScopeErr(plan_index:, stage:, detail:)),
+);
+
+/// Checks exact equality of two [StreamEffect] values.
+local eff_eq(a: StreamEffect, b: StreamEffect) -> bool = match a {
+  #pure -> match b { #pure -> true, _ -> false },
+  #mayFailPure(x) -> match b { #mayFailPure(y) -> x == y, _ -> false },
+  #impure(x) -> match b { #impure(y) -> x == y, _ -> false },
+};
+
+/// Checks exact equality of two [OrderTag] values.
+local order_tag_eq(a: OrderTag, b: OrderTag) -> bool = match a {
+  #lex -> match b { #lex -> true, _ -> false },
+  #wave -> match b { #wave -> true, _ -> false },
+  #arrival -> match b { #arrival -> true, _ -> false },
+  #customComparator(x) -> match b { #customComparator(y) -> x == y, _ -> false },
+};
+
+/// Validates [op] invariants for `Map` / `FlatMap` / fused map steps against [effect].
+local check_map_op_invariant(
+  plan_index: int,
+  stage: int,
+  op: StreamMapOp,
+  effect: StreamEffect,
+) -> TraceCheckRes = match op {
+  #keyMod(modulus) -> if modulus <= 0 { scope_err(plan_index, stage, "KeyMod modulus must be >= 1") } else {
+    #ok
+  },
+  #externalPort(port_id) -> if !eff_eq(effect, #impure(port_id)) {
+    scope_err(plan_index, stage, "ExternalPort map requires matching StreamEffect::Impure port")
+  } else { #ok },
+  _ -> #ok,
+};
+
+/// Checks that input [inp] (when `>= 0`) matches [expected_scope].
+local check_input_same_scope(
+  plan_index: int,
+  sid: int,
+  inp: int,
+  expected_scope: int,
+  stages: [StreamStage],
+) -> TraceCheckRes {
+  def_s = dummy_stage();
+  if inp < 0 { #ok } else {
+    in_sc = (stages[inp] else #outOfBounds -> def_s).scope;
+    if expected_scope != in_sc {
+      scope_err(plan_index, sid, "wave scope depth must match input scope without EnterScope/LeaveScope")
+    } else { #ok }
+  }
+}
+
+/// Validates wave scope nesting rules for one [StreamStage].
+local check_stage_scope(plan_index: int, stage: StreamStage, stages: [StreamStage]) -> TraceCheckRes {
+  sid = stage.id;
+  def_s = dummy_stage();
+  match stage.kind {
+    #enterScope(inp, inner_scope) -> {
+      in_sc = (stages[inp] else #outOfBounds -> def_s).scope;
+      if in_sc + 1 != stage.scope || inner_scope != stage.scope || stage.scope > 65535 {
+        scope_err(plan_index, sid, "EnterScope must increment wave scope depth by exactly 1")
+      } else { #ok }
+    },
+    #leaveScope(inp) -> {
+      in_sc = (stages[inp] else #outOfBounds -> def_s).scope;
+      if in_sc == 0 || in_sc - 1 != stage.scope {
+        scope_err(plan_index, sid, "LeaveScope must decrement non-zero wave scope depth by exactly 1")
+      } else { #ok }
+    },
+    #streamJoin(j) -> {
+      ls = (stages[j.left] else #outOfBounds -> def_s).scope;
+      rs = (stages[j.right] else #outOfBounds -> def_s).scope;
+      if ls != stage.scope || rs != stage.scope {
+        scope_err(plan_index, sid, "stream join/semijoin inputs must match stage wave scope depth")
+      } else { #ok }
+    },
+    #streamSemijoin(j) -> {
+      ls = (stages[j.left] else #outOfBounds -> def_s).scope;
+      rs = (stages[j.right] else #outOfBounds -> def_s).scope;
+      if ls != stage.scope || rs != stage.scope {
+        scope_err(plan_index, sid, "stream join/semijoin inputs must match stage wave scope depth")
+      } else { #ok }
+    },
+    #delay(inp, depth) -> {
+      in_sc = (stages[inp] else #outOfBounds -> def_s).scope;
+      if depth == 0 || in_sc != stage.scope {
+        scope_err(plan_index, sid, "Delay requires depth >= 1 and matching input wave scope")
+      } else { #ok }
+    },
+    #nestedFixFeedback(inp, inc) -> {
+      in_sc = (stages[inp] else #outOfBounds -> def_s).scope;
+      if inc == 0 || stage.scope == 0 || in_sc != stage.scope {
+        scope_err(plan_index, sid, "NestedFixFeedback requires step_inc >= 1 and nested scope >= 1")
+      } else { #ok }
+    },
+    _ -> {
+      (in0, in1) = stage_inputs(stage.kind);
+      match check_input_same_scope(plan_index, sid, in0, stage.scope, stages) {
+        #err(e) -> #err(e),
+        #ok -> check_input_same_scope(plan_index, sid, in1, stage.scope, stages),
+      }
+    },
+  }
+}
+
+/// Validates fused push-pull chain effect composition and map-op invariants.
+local check_fused_stage_invariant(
+  plan_index: int,
+  stage: StreamStage,
+  steps: [FusedChainStep],
+  term_fold: OptTerminalFold,
+) -> TraceCheckRes {
+  sid = stage.id;
+  if steps.len == 0 || stream_effect_is_impure(stage.effect) {
+    scope_err(plan_index, sid, "FusedPushPull requires non-empty non-impure chain")
+  } else {
+    def_step: FusedChainStep = #whereStep(#alwaysTrue, #pure);
+    st = loop i {
+      initial .has_mf = false;
+      initial .mf_eff: StreamEffect = #pure;
+      initial .err: TraceCheckRes = #ok;
+      while i < steps.len && match err { #ok -> true, _ -> false };
+      s = steps[i] else #outOfBounds -> def_step;
+      seff = fused_chain_step_effect(s);
+      if stream_effect_is_impure(seff) {
+        err' = scope_err(plan_index, sid, "FusedPushPull cannot contain StreamEffect::Impure steps");
+      } else {
+        map_r = match s {
+          #mapStep(op, _) -> check_map_op_invariant(plan_index, sid, op, seff),
+          #whereStep(_, _) -> #ok,
+        };
+        match map_r {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok -> if stream_effect_may_fail(seff) {
+            if has_mf {
+              err' = scope_err(plan_index, sid, "FusedPushPull cannot fuse multiple MayFailPure steps");
+            } else {
+              has_mf' = true;
+              mf_eff' = seff;
+            };
+          },
+        };
+      };
+    };
+    match st.err {
+      #err(e) -> #err(e),
+      #ok -> match term_fold {
+        #none -> {
+          expected: StreamEffect = if st.has_mf then st.mf_eff else #pure;
+          if !eff_eq(stage.effect, expected) {
+            scope_err(plan_index, sid, "FusedPushPull stage effect must match combined chain effect")
+          } else { #ok }
+        },
+        #some(fold) -> if stream_effect_is_impure(fold.effect)
+          || stream_effect_may_fail(fold.effect) && st.has_mf {
+          scope_err(plan_index, sid, "FusedPushPull terminal fold effect conflicts with chain")
+        } else {
+          expected: StreamEffect = if stream_effect_may_fail(fold.effect) { fold.effect } else if st.has_mf {
+            st.mf_eff
+          } else { #pure };
+          if !eff_eq(stage.effect, expected) {
+            scope_err(plan_index, sid, "FusedPushPull stage effect must match combined chain effect")
+          } else { #ok }
+        },
+      },
+    }
+  }
+}
+
+/// Validates operator-specific invariants for one [StreamStage].
+local check_stage_invariants(plan_index: int, stage: StreamStage, stages: [StreamStage]) -> TraceCheckRes {
+  sid = stage.id;
+  def_s = dummy_stage();
+  match stage.kind {
+    #map(m) -> check_map_op_invariant(plan_index, sid, m.op, stage.effect),
+    #flatMap(fm) -> check_map_op_invariant(plan_index, sid, fm.op, stage.effect),
+    #arrangement(a) -> if !order_tag_eq(a.order, stage.order) || a.scope != stage.scope {
+      scope_err(plan_index, sid, "arrangement order/scope metadata must match enclosing stage")
+    } else {
+      match a.key_extractor {
+        #modBucket(m) -> if m <= 0 {
+          scope_err(plan_index, sid, "arrangement ModBucket modulus must be >= 1")
+        } else { #ok },
+        _ -> #ok,
+      }
+    },
+    #streamJoin(j) -> if j.one_sided_left_ephemeral {
+      rs = stages[j.right] else #outOfBounds -> def_s;
+      match rs.kind {
+        #arrangement(_) -> #ok,
+        _ -> scope_err(plan_index, sid, "one-sided stream join/semijoin requires indexed right Arrangement"),
+      }
+    } else { #ok },
+    #streamSemijoin(j) -> if j.one_sided_left_ephemeral {
+      rs = stages[j.right] else #outOfBounds -> def_s;
+      match rs.kind {
+        #arrangement(_) -> #ok,
+        _ -> scope_err(plan_index, sid, "one-sided stream join/semijoin requires indexed right Arrangement"),
+      }
+    } else { #ok },
+    #tumblingWindow(w) -> if w.width <= 0 || w.allowed_lateness < 0 {
+      scope_err(plan_index, sid, "tumbling window requires width >= 1 and allowed_lateness >= 0")
+    } else { #ok },
+    #fusedPushPull(f) -> check_fused_stage_invariant(plan_index, stage, f.steps, f.terminal_fold),
+    _ -> #ok,
+  }
+}
+
+/// Outcome of validating one stage input slot for bounds and back-edge legality.
+local struct BackEdgeCheck { has_back: bool, err: TraceCheckRes }
+
+/// Checks one stage input slot [inp] (`-1` means unused) against stage index [idx].
+local check_stage_input_slot(
+  plan_index: int,
+  sid: int,
+  idx: int,
+  n: int,
+  inp: int,
+  has_del: bool,
+  has_back: bool,
+) -> BackEdgeCheck {
+  if inp < 0 { BackEdgeCheck(has_back:, err: #ok) } else if inp >= n {
+    BackEdgeCheck(has_back:, err: scope_err(plan_index, sid, "stage input index out of bounds"))
+  } else if inp >= idx {
+    if !has_del {
+      BackEdgeCheck(has_back:, err: scope_err(plan_index, sid, "non-delay stage carries cyclic back-edge"))
+    } else { BackEdgeCheck(has_back: true, err: #ok) }
+  } else { BackEdgeCheck(has_back:, err: #ok) }
+}
+
+/// Validates a single [StreamPlan] for scope caps, dense ids, back-edges, scopes, invariants, and cycles.
+local verify_single_stream_plan(plan_index: int, plan: StreamPlan) -> TraceCheckRes {
+  n = plan.stages.len;
+  def_s = dummy_stage();
+  p1 = loop idx {
+    initial .has_back = false;
+    initial .err: TraceCheckRes = #ok;
+    while idx < n && match err { #ok -> true, _ -> false };
+    st = plan.stages[idx] else #outOfBounds -> def_s;
+    if st.scope > max_wave_scope_depth() {
+      err' = scope_err(plan_index, st.id, "wave scope depth exceeds 64");
+    } else if st.id != idx {
+      err' = scope_err(plan_index, st.id, "stage id does not match dense index");
+    } else {
+      has_del = stage_positive_delay(st.kind).has;
+      (in0, in1) = stage_inputs(st.kind);
+      r0 = check_stage_input_slot(plan_index, st.id, idx, n, in0, has_del, has_back);
+      match r0.err {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok -> {
+          r1 = check_stage_input_slot(plan_index, st.id, idx, n, in1, has_del, r0.has_back);
+          has_back' = r1.has_back;
+          err' = r1.err;
+        },
+      };
+    };
+  };
+  match p1.err {
+    #err(e) -> #err(e),
+    #ok -> {
+      p2 = loop idx {
+        initial .err: TraceCheckRes = #ok;
+        while idx < n && match err { #ok -> true, _ -> false };
+        st = plan.stages[idx] else #outOfBounds -> def_s;
+        err' = match check_stage_scope(plan_index, st, plan.stages) {
+          #err(e) -> #err(e),
+          #ok -> check_stage_invariants(plan_index, st, plan.stages),
+        };
+      }.err;
+      match p2 {
+        #err(e) -> #err(e),
+        #ok -> {
+          p3 = loop i {
+            initial .err: TraceCheckRes = #ok;
+            while i < plan.outputs.len && match err { #ok -> true, _ -> false };
+            out_id = get_int(plan.outputs, i, -1);
+            if out_id < 0 || out_id >= n {
+              err' = scope_err(plan_index, out_id, "stream plan output stage index out of bounds");
+            };
+          }.err;
+          match p3 {
+            #err(e) -> #err(e),
+            #ok -> if p1.has_back { check_stream_cycles_delta_positive(plan_index, plan.stages) } else {
+              #ok
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Independently validates every attached [StreamPlan] in [plans].
+///
+/// Mirrors `crates/zed-verify/src/trace_order_stream.rs::verify_all_stream_plans`.
+///
+/// ## Params
+/// - [plans]: attached stream plans.
+///
+/// ## Returns
+/// `#ok` or `#err(TraceOrderError)`.
+verify_all_stream_plans(plans: [StreamPlan]) -> TraceCheckRes {
+  def_p = StreamPlan(stages: [], outputs: []);
+  loop i {
+    initial .err: TraceCheckRes = #ok;
+    while i < plans.len && match err { #ok -> true, _ -> false };
+    pl = plans[i] else #outOfBounds -> def_p;
+    err' = verify_single_stream_plan(i, pl);
+  }.err
+}

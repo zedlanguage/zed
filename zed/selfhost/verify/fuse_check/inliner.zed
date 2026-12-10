@@ -1,0 +1,370 @@
+//! Strictly iterative RVSDG region inliner and lambda evaluator for fusion replay.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/inliner.rs 1-to-1 together with
+//! `verify.fuse_check.inliner_clone`, exposing `inline_region_filtered_with_map`, `inline_region_filtered`,
+//! `lookup_mapped`, and `eval_lambda_in_region`.
+
+import span.types.{Span};
+
+import verify.fuse_check.index.{VerifyIndex, idx_producer};
+
+import verify.fuse_check.index_base.{node_ins, node_outs, set_region_results};
+
+import verify.fuse_check.index_edits.{EditBatch, edit_batch_resolve};
+
+import verify.fuse_check.inliner_clone.{CloneCtx, ClonedNode, clone_map_or_resolve, clone_single_node};
+
+import verify.fuse_check.zir_eq.{node_empty, region_empty};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{ZirModule};
+
+/// Extra value substitution entry `(old_val, new_val)` passed to region inliners.
+///
+/// ## Fields
+/// - [old_val]: Source `ValueId` to replace.
+/// - [new_val]: Target `ValueId` in the destination region.
+struct ValBind { old_val: int, new_val: int }
+
+/// Result record returned by [inline_region_filtered_with_map].
+///
+/// ## Fields
+/// - [batch]: Updated [EditBatch].
+/// - [module]: Updated [ZirModule].
+/// - [val_map]: Populated source-to-destination `ValueId` mapping.
+struct InlineMapOut { batch: EditBatch, module: ZirModule, val_map: Map(int, int) }
+
+/// Result record returned by [inline_region_filtered].
+///
+/// ## Fields
+/// - [batch]: Updated [EditBatch].
+/// - [module]: Updated [ZirModule].
+/// - [values]: Mapped destination `ValueId`s corresponding to `query_vals`.
+struct InlineValsOut { batch: EditBatch, module: ZirModule, values: [int] }
+
+/// Result record returned by [eval_lambda_in_region].
+///
+/// ## Fields
+/// - [batch]: Updated [EditBatch].
+/// - [module]: Updated [ZirModule].
+/// - [val]: Evaluated output `ValueId` inside `dst_region` (or resolved `lam_val` fallback).
+struct EvalLambdaOut { batch: EditBatch, module: ZirModule, val: int }
+
+/// Checks whether [target] appears anywhere in [xs].
+///
+/// ## Params
+/// - [xs]: Integer array.
+/// - [target]: Candidate ID.
+///
+/// ## Returns
+/// `true` iff [target] is present in [xs].
+local contains_int(xs: [int], target: int) -> bool = loop i {
+  initial found = false;
+  while i < xs.len && !found;
+  if get_int(xs, i, -1) == target {
+    found' = true;
+  };
+  found
+};
+
+/// Resolves [v] through [val_map], falling back to `edit_batch_resolve(batch, v)`.
+///
+/// Mirrors `inliner::lookup_mapped`.
+///
+/// ## Params
+/// - [val_map]: Caller-owned value map.
+/// - [batch]: Active [EditBatch].
+/// - [v]: Source `ValueId`.
+///
+/// ## Returns
+/// Mapped destination `ValueId` or resolved `ValueId`.
+lookup_mapped(val_map: Map(int, int), batch: EditBatch, v: int) -> int = clone_map_or_resolve(
+  val_map,
+  batch,
+  v,
+);
+
+/// Seeds [val_map] with parameter bindings and `extra_map` substitutions.
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [src_params]: Source region parameter `ValueId`s.
+/// - [arg_vals]: Actual argument `ValueId`s bound to [src_params].
+/// - [extra_map]: Additional explicit [ValBind] pairs.
+/// - [val_map]: Initial caller map.
+///
+/// ## Returns
+/// Seeded `Map(int, int)`.
+local seed_inline_map(
+  batch: EditBatch,
+  src_params: [int],
+  arg_vals: [int],
+  extra_map: [ValBind],
+  val_map: Map(int, int),
+) -> Map(int, int) {
+  vm1 = loop i {
+    initial vm = val_map;
+    while i < src_params.len && i < arg_vals.len;
+    p = get_int(src_params, i, -1);
+    arg = get_int(arg_vals, i, -1);
+    vm' = vm.set(p, edit_batch_resolve(batch, arg));
+    vm
+  };
+  loop i {
+    initial vm = vm1;
+    while i < extra_map.len;
+    b = extra_map[i] else #outOfBounds -> ValBind(old_val: -1, new_val: -1);
+    vm' = vm.set(b.old_val, edit_batch_resolve(batch, b.new_val));
+    vm
+  }
+}
+
+/// Iteratively drains `ctx.worklist`, cloning every queued child region and its results.
+///
+/// Mirrors `CloneCtx::drain`.
+///
+/// ## Params
+/// - [ctx0]: Active [CloneCtx] with queued child regions.
+///
+/// ## Returns
+/// Final drained [CloneCtx].
+local drain_clone_ctx(ctx0: CloneCtx) -> CloneCtx = loop {
+  initial ctx = ctx0;
+  while ctx.worklist.len > 0;
+  match ctx.worklist.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, work) -> {
+      c0 = CloneCtx(
+        batch: ctx.batch,
+        module: ctx.module,
+        idx: ctx.idx,
+        worklist: rest,
+        region_map: ctx.region_map,
+      );
+      s_reg = if work.src_rid >= 0 && work.src_rid < c0.module.regions.len {
+        c0.module.regions[work.src_rid] else #outOfBounds -> region_empty()
+      } else { region_empty() };
+      after_nodes = loop ni {
+        initial cn = ClonedNode(ctx: c0, val_map: work.vmap);
+        while ni < s_reg.nodes.len;
+        cn' = clone_single_node(cn.ctx, get_int(s_reg.nodes, ni, -1), work.dst_rid, cn.val_map);
+        cn
+      };
+      d_results = loop ri {
+        initial acc: [int] = [];
+        while ri < s_reg.results.len;
+        rv = get_int(s_reg.results, ri, -1);
+        acc' = acc.push(clone_map_or_resolve(after_nodes.val_map, after_nodes.ctx.batch, rv));
+        acc
+      };
+      m1 = set_region_results(after_nodes.ctx.module, work.dst_rid, d_results);
+      ctx' = CloneCtx(
+        batch: after_nodes.ctx.batch,
+        module: m1,
+        idx: after_nodes.ctx.idx,
+        worklist: after_nodes.ctx.worklist,
+        region_map: after_nodes.ctx.region_map,
+      );
+    },
+  };
+  ctx
+};
+
+/// Iteratively clones a filtered subset of [src_region] into [dst_region].
+///
+/// Threads caller-owned [val_map] across all cloned nodes and nested child regions, eliding nodes in
+/// [skip_nodes] and folding `#loadParam` directly into [arg_vals]. Mirrors
+/// `inliner::inline_region_filtered_with_map`.
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [src_region]: Source `RegionId`.
+/// - [dst_region]: Destination `RegionId`.
+/// - [arg_vals]: Argument `ValueId`s bound to `src_region.params`.
+/// - [extra_map]: Additional explicit value bindings.
+/// - [skip_nodes]: `NodeId`s in [src_region] to omit while inlining.
+/// - [val_map]: Caller-owned initial value mapping.
+///
+/// ## Returns
+/// [InlineMapOut] carrying updated batch, module, and extended `val_map`.
+inline_region_filtered_with_map(
+  batch: EditBatch,
+  m: ZirModule,
+  idx: VerifyIndex,
+  src_region: int,
+  dst_region: int,
+  arg_vals: [int],
+  extra_map: [ValBind],
+  skip_nodes: [int],
+  val_map: Map(int, int),
+) -> InlineMapOut {
+  rmap0: Map(int, int) = Map();
+  ctx0 = CloneCtx(batch:, module: m, idx:, worklist: [], region_map: rmap0.set(src_region, dst_region));
+  src_reg = if src_region >= 0 && src_region < ctx0.module.regions.len {
+    ctx0.module.regions[src_region] else #outOfBounds -> region_empty()
+  } else { region_empty() };
+  vm0 = seed_inline_map(ctx0.batch, src_reg.params, arg_vals, extra_map, val_map);
+  // Clone every non-skipped node, short-circuiting `#loadParam` straight to `arg_vals`.
+  after_top = loop ni {
+    initial cn = ClonedNode(ctx: ctx0, val_map: vm0);
+    while ni < src_reg.nodes.len;
+    src_nid = get_int(src_reg.nodes, ni, -1);
+    if !contains_int(skip_nodes, src_nid) {
+      folded = if src_nid >= 0 && src_nid < cn.ctx.module.nodes.len {
+        nd = cn.ctx.module.nodes[src_nid] else #outOfBounds -> node_empty();
+        match nd.kind {
+          #loadParam(lp_idx) -> {
+            outs = node_outs(cn.ctx.module, src_nid);
+            if lp_idx >= 0 && lp_idx < arg_vals.len && outs.len > 0 {
+              arg = get_int(arg_vals, lp_idx, -1);
+              old_out = get_int(outs, 0, -1);
+              vm_next = cn.val_map.set(old_out, edit_batch_resolve(cn.ctx.batch, arg));
+              #some(ClonedNode(ctx: cn.ctx, val_map: vm_next))
+            } else { #none }
+          },
+          _ -> #none,
+        }
+      } else { #none };
+      cn' = match folded {
+        #some(updated) -> updated,
+        #none -> clone_single_node(cn.ctx, src_nid, dst_region, cn.val_map),
+      };
+    };
+    cn
+  };
+  drained = drain_clone_ctx(after_top.ctx);
+  InlineMapOut(batch: drained.batch, module: drained.module, val_map: after_top.val_map)
+}
+
+/// Iteratively clones a filtered subset of [src_region] into [dst_region] and resolves [query_vals].
+///
+/// Mirrors `inliner::inline_region_filtered`.
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [src_region]: Source `RegionId`.
+/// - [dst_region]: Destination `RegionId`.
+/// - [arg_vals]: Argument `ValueId`s.
+/// - [extra_map]: Additional explicit value bindings.
+/// - [skip_nodes]: `NodeId`s to omit while inlining.
+/// - [query_vals]: Source `ValueId`s whose mapped outputs are returned.
+///
+/// ## Returns
+/// [InlineValsOut] carrying updated batch, module, and mapped `values`.
+inline_region_filtered(
+  batch: EditBatch,
+  m: ZirModule,
+  idx: VerifyIndex,
+  src_region: int,
+  dst_region: int,
+  arg_vals: [int],
+  extra_map: [ValBind],
+  skip_nodes: [int],
+  query_vals: [int],
+) -> InlineValsOut {
+  empty_map: Map(int, int) = Map();
+  res = inline_region_filtered_with_map(
+    batch,
+    m,
+    idx,
+    src_region,
+    dst_region,
+    arg_vals,
+    extra_map,
+    skip_nodes,
+    empty_map,
+  );
+  mapped = loop i {
+    initial acc: [int] = [];
+    while i < query_vals.len;
+    v = get_int(query_vals, i, -1);
+    acc' = acc.push(lookup_mapped(res.val_map, res.batch, v));
+    acc
+  };
+  InlineValsOut(batch: res.batch, module: res.module, values: mapped)
+}
+
+/// Evaluates a verified `#lambda` value [lam_val] on [args] inside [dst_region].
+///
+/// Inlines the lambda body with explicit captures appended after [args]. Mirrors
+/// `inliner::eval_lambda_in_region`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Active [EditBatch].
+/// - [idx]: Built [VerifyIndex].
+/// - [dst_region]: Destination `RegionId`.
+/// - [lam_val]: Callee `#lambda` `ValueId`.
+/// - [args]: Explicit call arguments.
+/// - [out_fact]: Output [EdgeFact] (preserved for signature parity).
+/// - [span]: Source [Span] (preserved for signature parity).
+///
+/// ## Returns
+/// [EvalLambdaOut] with updated batch, module, and evaluated result `ValueId`.
+eval_lambda_in_region(
+  m: ZirModule,
+  batch: EditBatch,
+  idx: VerifyIndex,
+  dst_region: int,
+  lam_val: int,
+  args: [int],
+  out_fact: EdgeFact,
+  span: Span,
+) -> EvalLambdaOut {
+  _unused_span = span.start;
+  _unused_fact = out_fact.purity;
+  resolved = edit_batch_resolve(batch, lam_val);
+  match idx_producer(idx, resolved) {
+    #none -> EvalLambdaOut(batch:, module: m, val: resolved),
+    #some(prod) -> if prod < 0 || prod >= m.nodes.len {
+      EvalLambdaOut(batch:, module: m, val: resolved)
+    } else {
+      nd = m.nodes[prod] else #outOfBounds -> node_empty();
+      match nd.kind {
+        #lambda(body, pc, rc) -> if rc == 1 && pc == args.len {
+          captures = node_ins(m, prod);
+          args_res = loop i {
+            initial acc: [int] = [];
+            while i < args.len;
+            acc' = acc.push(edit_batch_resolve(batch, get_int(args, i, -1)));
+            acc
+          };
+          all_args = loop i {
+            initial acc = args_res;
+            while i < captures.len;
+            acc' = acc.push(edit_batch_resolve(batch, get_int(captures, i, -1)));
+            acc
+          };
+          src_results: [int] = if body >= 0 && body < m.regions.len {
+            reg = m.regions[body] else #outOfBounds -> region_empty();
+            reg.results
+          } else { [] };
+          empty_binds: [ValBind] = [];
+          inl = inline_region_filtered(
+            batch,
+            m,
+            idx,
+            body,
+            dst_region,
+            all_args,
+            empty_binds,
+            [],
+            src_results,
+          );
+          out_v = if inl.values.len > 0 then get_int(inl.values, 0, resolved) else resolved;
+          EvalLambdaOut(batch: inl.batch, module: inl.module, val: out_v)
+        } else { EvalLambdaOut(batch:, module: m, val: resolved) },
+        _ -> EvalLambdaOut(batch:, module: m, val: resolved),
+      }
+    },
+  }
+}

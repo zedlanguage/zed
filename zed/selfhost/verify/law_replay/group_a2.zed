@@ -1,0 +1,362 @@
+//! Group A2 law replay, Law 4 (`DiscardIdentityFusion`).
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_a2.rs
+//!
+//! Implements `replay_discard_identity_fusion`, `discard_identity_preserves_repr`,
+//! `lambda_returns_const_bool`, `DiscardPairMatch`, `try_fuse_discard_pair`, `match_discard_pair`, and
+//! `emit_conj_pred_lambda`. Laws 5 and 6 live in `group_a2_ext`.
+
+import verify.law_replay.group_util.{fact_at, node_is_prim, node_opt, node_region};
+
+import verify.law_replay.guards.{is_bool_selector_lambda, is_pure_total_region};
+
+import verify.law_replay.guards_core.{lambda_arity};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_can_fire_pair,
+  replay_batch_mark_covered,
+  replay_batch_mark_covered_pair,
+  replay_batch_mark_dead,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{
+  ReplayIndex,
+  replay_index_const_of,
+  replay_index_is_single_use,
+  replay_index_producer,
+  replay_index_remap_of,
+};
+
+import verify.law_replay.index_emit.{
+  EmitValOut,
+  collect_prim_nodes,
+  node_span,
+  replay_batch_create_region,
+  replay_batch_emit_apply_indirect,
+  replay_batch_emit_lambda,
+  replay_batch_emit_prim,
+  set_region_results,
+};
+
+import span.types.{Span};
+
+import verify.law_replay.keypath.{
+  EmitSite,
+  emit_site_append,
+  emit_site_before,
+  empty_policy_eq,
+  node_inputs_arr,
+  node_outputs_arr,
+  remap_op_eq,
+};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.hash.util.{default_region};
+
+import zir.ir.{ZirModule};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Law 4 (`DiscardIdentityFusion`): `discard(f, true) == f` and
+/// `discard(discard(f, p), q) == discard(f, p && q)`.
+///
+/// Mirrors `group_a2::replay_discard_identity_fusion`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_discard_identity_fusion(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  cands = collect_prim_nodes(m, b, #discard);
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < cands.len;
+    cand = cands[i] else #outOfBounds -> (-1, -1);
+    (rid, nid) = cand;
+    st' = if replay_batch_can_fire_one(st.batch, nid) then discard_identity_one(st, idx, rid, nid) else st;
+    st
+  }
+}
+
+/// Applies Law 4 at one `Discard` node: the constant-`true` case first, then pair fusion.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [rid]: Region of [nid].
+/// - [nid]: Candidate `Discard` node.
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local discard_identity_one(st: BatchModOut, idx: ReplayIndex, rid: int, nid: int) -> BatchModOut {
+  inputs = node_inputs_arr(st.module, nid);
+  outputs = node_outputs_arr(st.module, nid);
+  if inputs.len != 2 || outputs.len != 1 { st } else {
+    in0 = inputs[0] else #outOfBounds -> -1;
+    in1 = inputs[1] else #outOfBounds -> -1;
+    out0 = outputs[0] else #outOfBounds -> -1;
+    // `discard(f, _ -> true)` keeps every entry, so the output is the source itself.
+    keeps_all = match lambda_returns_const_bool(st.module, idx, in1) { #some(v) -> v, #none -> false };
+    if keeps_all && discard_identity_preserves_repr(st.module, idx, in0, out0) {
+      repl = replay_batch_resolve(st.batch, in0);
+      b1 = replay_batch_mark_dead(replay_batch_substitute(st.batch, out0, repl), nid);
+      st with { batch = replay_batch_mark_covered(b1, nid) }
+    } else { try_fuse_discard_pair(st, idx, rid, nid, in0, in1, out0) }
+  }
+}
+
+/// Returns `true` iff dropping an always-true `Discard` keeps the container representation.
+///
+/// Mirrors `group_a2::discard_identity_preserves_repr`: only map-to-map and set-to-set discards qualify, and
+/// the source must not be an ordered-collection constructor or a constructor of the other kind.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [src]: Discard source `ValueId`.
+/// - [out]: Discard output `ValueId`.
+///
+/// ## Returns
+/// `true` when the identity rewrite preserves the representation.
+local discard_identity_preserves_repr(m: ZirModule, idx: ReplayIndex, src: int, out: int) -> bool {
+  prod = match replay_index_producer(idx, src) { #none -> -1, #some(p) -> p };
+  // Ordered constructors (`ArrayMake`, `SeqMake`, `RangeMake`) never qualify.
+  is_ordered_make = node_is_prim(m, prod, #arrayMake)
+    || node_is_prim(m, prod, #seqMake)
+    || match node_opt(m, prod) {
+      #some(n) -> match n.kind { #prim(#rangeMake(_)) -> true, _ -> false },
+      #none -> false,
+    };
+  match (fact_at(m, src).ty, fact_at(m, out).ty) {
+    (#map(_, _), #map(_, _)) -> !is_ordered_make && !node_is_prim(m, prod, #setMake),
+    (#set(_), #set(_)) -> !is_ordered_make && !node_is_prim(m, prod, #mapMake),
+    _ -> false,
+  }
+}
+
+/// Returns the constant boolean a pure-total single-result lambda [val] returns, or `#none`.
+///
+/// Mirrors `group_a2::lambda_returns_const_bool`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [val]: Candidate closure `ValueId`.
+///
+/// ## Returns
+/// `#some(bool)` or `#none`.
+local lambda_returns_const_bool(m: ZirModule, idx: ReplayIndex, val: int) -> #some(bool) | #none {
+  body = match replay_index_producer(idx, val) {
+    #none -> -1,
+    #some(prod) -> match node_opt(m, prod) {
+      #some(n) -> match n.kind { #lambda(bd, _, _) -> bd, _ -> -1 },
+      #none -> -1,
+    },
+  };
+  if body < 0 || body >= m.regions.len || !is_pure_total_region(m, idx, body) { #none } else {
+    reg = m.regions[body] else #outOfBounds -> default_region();
+    r0 = reg.results[0] else #outOfBounds -> -1;
+    if reg.results.len != 1 { #none } else {
+      match replay_index_const_of(idx, m, r0) { #some(#bool(v)) -> #some(v), _ -> #none }
+    }
+  }
+}
+
+/// Matched operands of one `discard(discard(f, p), q)` site mirroring `group_a2::DiscardPairMatch`.
+///
+/// ## Fields
+/// - [n1]: Inner `Discard` node.
+/// - [in1]: Inputs of [n1].
+/// - [info2]: Remap metadata of the outer node.
+/// - [arity]: Shared predicate arity (`1` or `2`).
+/// - [sp1]: Span of [n1].
+/// - [sp2]: Span of the outer node.
+struct DiscardPairMatch { n1: int, in1: [int], info2: NodeRemapInfo, arity: int, sp1: Span, sp2: Span }
+
+/// Fuses `discard(discard(f, p), q)` into `discard(f, p && q)`.
+///
+/// Mirrors `group_a2::try_fuse_discard_pair`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [rid]: Region of [n2].
+/// - [n2]: Outer `Discard` node.
+/// - [src]: Outer source (the inner output).
+/// - [q_fn]: Outer predicate.
+/// - [out_v]: Outer output `ValueId`.
+///
+/// ## Returns
+/// Updated [BatchModOut]; unchanged when the pair does not match.
+local try_fuse_discard_pair(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  rid: int,
+  n2: int,
+  src: int,
+  q_fn: int,
+  out_v: int,
+) -> BatchModOut = match match_discard_pair(st.module, idx, st.batch, rid, n2, src, q_fn) {
+  #none -> st,
+  #some(dp) -> {
+    in1_0 = dp.in1[0] else #outOfBounds -> -1;
+    in1_1 = dp.in1[1] else #outOfBounds -> -1;
+    site2 = emit_site_before(rid, n2, dp.sp2);
+    pq = emit_conj_pred_lambda(st.module, st.batch, site2, in1_1, q_fn, dp.arity, dp.sp1);
+    out_fact = fact_at(pq.module, out_v);
+    f_res = replay_batch_resolve(pq.batch, in1_0);
+    fused = replay_batch_emit_prim(pq.batch, pq.module, site2, #discard, [f_res, pq.vid], out_fact);
+    // The fused node keeps the outer node's remap metadata.
+    m2 = fused.module with { remaps = fused.module.remaps.push(dp.info2 with { node = fused.nid }) };
+    b1 = replay_batch_mark_dead(replay_batch_substitute(fused.batch, out_v, fused.vid), n2);
+    b2 = if replay_index_is_single_use(idx, src) then replay_batch_mark_dead(b1, dp.n1) else b1;
+    BatchModOut(batch: replay_batch_mark_covered_pair(b2, n2, dp.n1), module: m2)
+  },
+};
+
+/// Returns the shared predicate arity of two single-result predicates, or `-1` when they differ.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [p_fn]: Inner predicate.
+/// - [q_fn]: Outer predicate.
+///
+/// ## Returns
+/// `1` or `2` on a match, otherwise `-1`.
+local shared_pred_arity(m: ZirModule, idx: ReplayIndex, p_fn: int, q_fn: int) -> int = match (
+  lambda_arity(m, idx, p_fn),
+  lambda_arity(m, idx, q_fn),
+) {
+  (#some(pa), #some(qa)) -> {
+    (a, ra) = pa;
+    (bq, rb) = qa;
+    if ra == 1 && rb == 1 && a == bq && (a == 1 || a == 2) then a else -1
+  },
+  _ -> -1,
+};
+
+/// Matches the inner `Discard` of a Law 4 pair.
+///
+/// Mirrors `group_a2::match_discard_pair`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+/// - [rid]: Region of [n2].
+/// - [n2]: Outer `Discard` node.
+/// - [src]: Outer source `ValueId`.
+/// - [q_fn]: Outer predicate.
+///
+/// ## Returns
+/// `#some(DiscardPairMatch)` or `#none`.
+local match_discard_pair(
+  m: ZirModule,
+  idx: ReplayIndex,
+  b: ReplayBatch,
+  rid: int,
+  n2: int,
+  src: int,
+  q_fn: int,
+) -> #some(DiscardPairMatch) | #none = match replay_index_producer(idx, src) {
+  #none -> #none,
+  #some(n1) -> if !replay_batch_can_fire_pair(b, n2, n1)
+    || node_region(m, n1) != rid
+    || !node_is_prim(m, n1, #discard) { #none } else {
+    in1 = node_inputs_arr(m, n1);
+    match (replay_index_remap_of(idx, m, n1), replay_index_remap_of(idx, m, n2)) {
+      (#some(info1), #some(info2)) -> if in1.len < 2 { #none } else {
+        in1_1 = in1[1] else #outOfBounds -> -1;
+        arity = shared_pred_arity(m, idx, in1_1, q_fn);
+        // Both discards must agree on remap op and empty policy, and both predicates must select booleans.
+        ok = arity > 0
+          && in1.len == 2
+          && !info1.may_collide
+          && !info2.may_collide
+          && remap_op_eq(info1.op, info2.op)
+          && empty_policy_eq(info1.empty_level_policy, info2.empty_level_policy)
+          && is_bool_selector_lambda(m, idx, in1_1)
+          && is_bool_selector_lambda(m, idx, q_fn);
+        if ok then #some(
+          DiscardPairMatch(n1:, in1:, info2:, arity:, sp1: node_span(m, n1), sp2: node_span(m, n2)),
+        ) else #none
+      },
+      _ -> #none,
+    }
+  },
+};
+
+/// Emits the conjunction lambda `(args..) -> p(args..) && q(args..)` over [arity] arguments.
+///
+/// Mirrors `group_a2::emit_conj_pred_lambda`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [b]: Active [ReplayBatch].
+/// - [site]: Emission [EmitSite] for the lambda node.
+/// - [p_fn]: Inner predicate.
+/// - [q_fn]: Outer predicate.
+/// - [arity]: Predicate arity.
+/// - [sp1]: Span used for the `p` application.
+///
+/// ## Returns
+/// [EmitValOut] holding the conjunction lambda.
+local emit_conj_pred_lambda(
+  m: ZirModule,
+  b: ReplayBatch,
+  site: EmitSite,
+  p_fn: int,
+  q_fn: int,
+  arity: int,
+  sp1: Span,
+) -> EmitValOut {
+  p_cap = replay_batch_resolve(b, p_fn);
+  q_cap = replay_batch_resolve(b, q_fn);
+  // Body parameters: `arity` arguments, then the two captured predicates.
+  arg_facts = loop i {
+    initial fs: [EdgeFact] = [];
+    while i < arity;
+    fs' = fs.push(edge_fact_unknown());
+    fs
+  };
+  cr = replay_batch_create_region(b, m, #lambda, arg_facts ++ [fact_at(m, p_cap), fact_at(m, q_cap)]);
+  args = cr.params.slice(0, arity);
+  pp = cr.params[arity] else #outOfBounds -> -1;
+  qp = cr.params[arity + 1] else #outOfBounds -> -1;
+  bool_fact = edge_fact_typed(#bool);
+  p_res = replay_batch_emit_apply_indirect(
+    cr.batch,
+    cr.module,
+    emit_site_append(cr.rid, sp1),
+    [pp] ++ args,
+    bool_fact,
+  );
+  body_site = emit_site_append(cr.rid, site.span);
+  q_res = replay_batch_emit_apply_indirect(p_res.batch, p_res.module, body_site, [qp] ++ args, bool_fact);
+  conj = replay_batch_emit_prim(
+    q_res.batch,
+    q_res.module,
+    body_site,
+    #and,
+    [p_res.vid, q_res.vid],
+    bool_fact,
+  );
+  m2 = set_region_results(conj.module, cr.rid, [conj.vid]);
+  param_tys = loop i {
+    initial ts: [ZirType] = [];
+    while i < arity;
+    ts' = ts.push(#unknown);
+    ts
+  };
+  replay_batch_emit_lambda(conj.batch, m2, site, cr.rid, [p_cap, q_cap], param_tys, [#bool])
+}

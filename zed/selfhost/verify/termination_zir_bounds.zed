@@ -1,0 +1,370 @@
+//! Greatest-fixpoint inductive `EdgeFact` bound preservation across SCCs.
+//!
+//! Mirrors the first half of `crates/zed-verify/src/termination_zir_bounds.rs` (`resolve_inductive_bounds`,
+//! `run_inductive_gfp`, `all_calls_preserve_lo`, `all_calls_preserve_hi`, `all_returns_preserve_lo`),
+//! importing evaluation and guard materialization from `verify.termination_zir_bounds_eval`.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_bounds.rs
+
+import verify.termination_error.{IntMap, int_map_get, int_map_insert, int_map_new};
+
+import zir.arr.{get_int};
+
+import verify.termination_zir_bounds_eval.{
+  MemberParamBound,
+  ResolvedSccBounds,
+  caller_param_bounds,
+  eval_arg_lb,
+  eval_arg_ub,
+  int_map_remove,
+  materialize_site_guards,
+  mp_bound_get,
+  mp_bound_insert,
+  mp_bound_remove,
+};
+
+import verify.termination_zir_ineq.{OptFlatArg};
+
+import verify.termination_zir_walk_types.{
+  ReturnVal,
+  ZirCallSite,
+  ZirMemberFacts,
+  zir_call_site_default,
+  zir_member_facts_empty,
+};
+
+/// Result of [resolve_inductive_bounds]: updated member facts plus surviving SCC bounds.
+///
+/// ## Fields
+/// - [facts]: member facts with call-site guards materialized and unpreserved `i64` deps flagged.
+/// - [bounds]: surviving inductive parameter and return bounds.
+struct ResolveBoundsRes { facts: [ZirMemberFacts], bounds: ResolvedSccBounds }
+
+/// Checks that every intra-SCC call to `(callee, dst_p)` preserves lower bound `>= req_lo`.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds.rs::all_calls_preserve_lo`.
+///
+/// ## Params
+/// - [facts]: extracted per-member ZIR facts.
+/// - [callee]: target callee member index.
+/// - [dst_p]: target callee parameter index.
+/// - [req_lo]: required inclusive lower bound.
+/// - [cand_lo]: current surviving lower bounds.
+/// - [cand_hi]: current surviving upper bounds.
+/// - [cand_ret_lo]: current surviving return lower bounds.
+///
+/// ## Returns
+/// `true` iff every call site to [callee] proves argument [dst_p] `>= req_lo`.
+local all_calls_preserve_lo(
+  facts: [ZirMemberFacts],
+  callee: int,
+  dst_p: int,
+  req_lo: int,
+  cand_lo: [MemberParamBound],
+  cand_hi: [MemberParamBound],
+  cand_ret_lo: IntMap,
+) -> bool {
+  def_f = zir_member_facts_empty();
+  def_s = zir_call_site_default();
+  def_arg = OptFlatArg(has: false, val: #faParam(0));
+  loop u {
+    initial .ok = true;
+    while u < facts.len && ok;
+    f = facts[u] else #outOfBounds -> def_f;
+    ok' = loop si {
+      initial .s_ok = true;
+      while si < f.intra_calls.len && s_ok;
+      site = f.intra_calls[si] else #outOfBounds -> def_s;
+      if site.callee == callee {
+        pb = caller_param_bounds(u, site.explicit_guards, site.raw_neq_guards, cand_lo, cand_hi);
+        if dst_p < 0 || dst_p >= site.args.len {
+          s_ok' = false;
+        } else {
+          oa = site.args[dst_p] else #outOfBounds -> def_arg;
+          if !oa.has {
+            s_ok' = false;
+          } else {
+            lb = eval_arg_lb(oa.val, pb.lbs, pb.ubs, cand_ret_lo);
+            if !lb.has || lb.val < req_lo {
+              s_ok' = false;
+            };
+          };
+        };
+      };
+    }.s_ok;
+  }.ok
+}
+
+/// Checks that every intra-SCC call to `(callee, dst_p)` preserves upper bound `<= req_hi`.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds.rs::all_calls_preserve_hi`.
+///
+/// ## Params
+/// - [facts]: extracted per-member ZIR facts.
+/// - [callee]: target callee member index.
+/// - [dst_p]: target callee parameter index.
+/// - [req_hi]: required inclusive upper bound.
+/// - [cand_lo]: current surviving lower bounds.
+/// - [cand_hi]: current surviving upper bounds.
+///
+/// ## Returns
+/// `true` iff every call site to [callee] proves argument [dst_p] `<= req_hi`.
+local all_calls_preserve_hi(
+  facts: [ZirMemberFacts],
+  callee: int,
+  dst_p: int,
+  req_hi: int,
+  cand_lo: [MemberParamBound],
+  cand_hi: [MemberParamBound],
+) -> bool {
+  def_f = zir_member_facts_empty();
+  def_s = zir_call_site_default();
+  def_arg = OptFlatArg(has: false, val: #faParam(0));
+  loop u {
+    initial .ok = true;
+    while u < facts.len && ok;
+    f = facts[u] else #outOfBounds -> def_f;
+    ok' = loop si {
+      initial .s_ok = true;
+      while si < f.intra_calls.len && s_ok;
+      site = f.intra_calls[si] else #outOfBounds -> def_s;
+      if site.callee == callee {
+        pb = caller_param_bounds(u, site.explicit_guards, site.raw_neq_guards, cand_lo, cand_hi);
+        if dst_p < 0 || dst_p >= site.args.len {
+          s_ok' = false;
+        } else {
+          oa = site.args[dst_p] else #outOfBounds -> def_arg;
+          if !oa.has {
+            s_ok' = false;
+          } else {
+            ub = eval_arg_ub(oa.val, pb.lbs, pb.ubs);
+            if !ub.has || ub.val > req_hi {
+              s_ok' = false;
+            };
+          };
+        };
+      };
+    }.s_ok;
+  }.ok
+}
+
+/// Checks that every tail return of member [u] preserves return lower bound `>= req_lo`.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds.rs::all_returns_preserve_lo`.
+///
+/// ## Params
+/// - [u]: member index.
+/// - [f]: member ZIR facts.
+/// - [req_lo]: required inclusive return lower bound.
+/// - [cand_lo]: current surviving parameter lower bounds.
+/// - [cand_hi]: current surviving parameter upper bounds.
+/// - [cand_ret_lo]: current surviving return lower bounds.
+///
+/// ## Returns
+/// `true` iff `f.return_vals` is non-empty and every return proves `>= req_lo`.
+local all_returns_preserve_lo(
+  u: int,
+  f: ZirMemberFacts,
+  req_lo: int,
+  cand_lo: [MemberParamBound],
+  cand_hi: [MemberParamBound],
+  cand_ret_lo: IntMap,
+) -> bool {
+  if f.return_vals.len == 0 { false } else {
+    def_rv: ReturnVal = #rvUnknown;
+    loop i {
+      initial .ok = true;
+      while i < f.return_vals.len && ok;
+      rv: ReturnVal = f.return_vals[i] else #outOfBounds -> def_rv;
+      ok' = match rv {
+        #rvUnknown -> false,
+        #rvIntraCall(callee) -> match int_map_get(cand_ret_lo, callee) {
+          #notFound -> false,
+          lo -> lo >= req_lo,
+        },
+        #rvExpr(ev) -> {
+          pb = caller_param_bounds(u, ev.explicit_guards, ev.raw_neq_guards, cand_lo, cand_hi);
+          vl = eval_arg_lb(ev.arg, pb.lbs, pb.ubs, cand_ret_lo);
+          vl.has && vl.val >= req_lo
+        },
+      };
+    }.ok
+  }
+}
+
+/// Executes one pruning sweep over lower, upper, and return candidate bounds.
+///
+/// ## Params
+/// - [facts]: extracted per-member ZIR facts.
+/// - [cand_lo]: current lower-bound candidates.
+/// - [cand_hi]: current upper-bound candidates.
+/// - [cand_ret_lo]: current return lower-bound candidates.
+///
+/// ## Returns
+/// Dot-exposed `.changed`, `.lo`, `.hi`, `.ret_lo`.
+local gfp_sweep_once(
+  facts: [ZirMemberFacts],
+  cand_lo: [MemberParamBound],
+  cand_hi: [MemberParamBound],
+  cand_ret_lo: IntMap,
+) {
+  def_b = MemberParamBound(member: -1, param: -1, bound: 0);
+  def_f = zir_member_facts_empty();
+  // Prune any lower bound violated by an intra-SCC call site.
+  lo_st = loop i {
+    initial .cur = cand_lo;
+    initial .ch = false;
+    while i < cand_lo.len;
+    e = cand_lo[i] else #outOfBounds -> def_b;
+    cur_e = mp_bound_get(cur, e.member, e.param);
+    if cur_e.has && !all_calls_preserve_lo(facts, e.member, e.param, cur_e.val, cur, cand_hi, cand_ret_lo) {
+      cur' = mp_bound_remove(cur, e.member, e.param);
+      ch' = true;
+    };
+  };
+  // Prune any upper bound violated by an intra-SCC call site.
+  hi_st = loop i {
+    initial .cur = cand_hi;
+    initial .ch = lo_st.ch;
+    while i < cand_hi.len;
+    e = cand_hi[i] else #outOfBounds -> def_b;
+    cur_e = mp_bound_get(cur, e.member, e.param);
+    if cur_e.has && !all_calls_preserve_hi(facts, e.member, e.param, cur_e.val, lo_st.cur, cur) {
+      cur' = mp_bound_remove(cur, e.member, e.param);
+      ch' = true;
+    };
+  };
+  // Prune any return lower bound violated by a member's tail returns.
+  ret_st = loop i {
+    initial .cur = cand_ret_lo;
+    initial .ch = hi_st.ch;
+    while i < cand_ret_lo.keys.len;
+    u = get_int(cand_ret_lo.keys, i, -1);
+    has_r = match int_map_get(cur, u) { #notFound -> false, _ -> true };
+    if has_r && u >= 0 && u < facts.len {
+      req_lo = int_map_get(cur, u) else #notFound -> 0;
+      fu = facts[u] else #outOfBounds -> def_f;
+      if !all_returns_preserve_lo(u, fu, req_lo, lo_st.cur, hi_st.cur, cur) {
+        cur' = int_map_remove(cur, u);
+        ch' = true;
+      };
+    };
+  };
+  .changed = ret_st.ch;
+  .lo = lo_st.cur;
+  .hi = hi_st.cur;
+  .ret_lo = ret_st.cur;
+}
+
+/// Seeds initial candidate bounds across all SCC members and counts intra-SCC calls.
+///
+/// ## Params
+/// - [facts]: extracted per-member ZIR facts.
+///
+/// ## Returns
+/// Dot-exposed `.lo`, `.hi`, `.ret_lo`, `.total_calls`.
+local seed_scc_bounds(facts: [ZirMemberFacts]) {
+  def_f = zir_member_facts_empty();
+  st = loop u {
+    initial .lo: [MemberParamBound] = [];
+    initial .hi: [MemberParamBound] = [];
+    initial .ret_lo = int_map_new();
+    initial .total_calls = 0;
+    while u < facts.len;
+    f = facts[u] else #outOfBounds -> def_f;
+    total_calls' = total_calls + f.intra_calls.len;
+    lo' = loop j {
+      initial .acc = lo;
+      while j < f.param_cand_lo.keys.len;
+      p = get_int(f.param_cand_lo.keys, j, 0);
+      v = get_int(f.param_cand_lo.vals, j, 0);
+      acc' = mp_bound_insert(acc, u, p, v);
+    }.acc;
+    hi' = loop j {
+      initial .acc = hi;
+      while j < f.param_cand_hi.keys.len;
+      p = get_int(f.param_cand_hi.keys, j, 0);
+      v = get_int(f.param_cand_hi.vals, j, 0);
+      acc' = mp_bound_insert(acc, u, p, v);
+    }.acc;
+    if f.ret_cand_lo.has {
+      ret_lo' = int_map_insert(ret_lo, u, f.ret_cand_lo.val);
+    };
+  };
+  .lo = st.lo;
+  .hi = st.hi;
+  .ret_lo = st.ret_lo;
+  .total_calls = st.total_calls;
+}
+
+/// Runs a greatest-fixpoint inductive preservation check over all candidate `EdgeFact` parameter/return
+/// bounds across the SCC, materializes verified guards on every intra-SCC call site, and flags
+/// `@preallocated` arithmetic whose relied-on parameter bounds failed inductive preservation.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds.rs::resolve_inductive_bounds`.
+///
+/// ## Params
+/// - [facts]: extracted per-member ZIR facts for the SCC.
+///
+/// ## Returns
+/// [ResolveBoundsRes] carrying updated facts and surviving [ResolvedSccBounds].
+resolve_inductive_bounds(facts: [ZirMemberFacts]) -> ResolveBoundsRes {
+  def_f = zir_member_facts_empty();
+  def_s = zir_call_site_default();
+  seed = seed_scc_bounds(facts);
+  // Iterate greatest-fixpoint pruning whenever intra-SCC recursive calls exist.
+  gfp = if seed.total_calls > 0 {
+    st = loop {
+      initial .lo = seed.lo;
+      initial .hi = seed.hi;
+      initial .ret_lo = seed.ret_lo;
+      initial changed = true;
+      while changed;
+      sw = gfp_sweep_once(facts, lo, hi, ret_lo);
+      lo' = sw.lo;
+      hi' = sw.hi;
+      ret_lo' = sw.ret_lo;
+      changed' = sw.changed;
+    };
+    ResolvedSccBounds(cand_lo: st.lo, cand_hi: st.hi, cand_ret_lo: st.ret_lo)
+  } else { ResolvedSccBounds(cand_lo: seed.lo, cand_hi: seed.hi, cand_ret_lo: seed.ret_lo) };
+  // Flag unpreserved `i64` arithmetic deps and materialize surviving site guards.
+  upd_facts = loop u {
+    initial .out: [ZirMemberFacts] = [];
+    while u < facts.len;
+    f = facts[u] else #outOfBounds -> def_f;
+    bigint_alloc = loop k {
+      initial .bad = f.has_bigint_arith_alloc;
+      while k < f.i64_arith_param_deps.len && !bad;
+      dep_p = get_int(f.i64_arith_param_deps, k, -1);
+      if !mp_bound_get(gfp.cand_lo, u, dep_p).has || !mp_bound_get(gfp.cand_hi, u, dep_p).has {
+        bad' = true;
+      };
+    }.bad;
+    sites = loop si {
+      initial .acc: [ZirCallSite] = [];
+      while si < f.intra_calls.len;
+      s = f.intra_calls[si] else #outOfBounds -> def_s;
+      acc' = acc.push(materialize_site_guards(u, s, gfp.cand_lo, gfp.cand_hi));
+    }.acc;
+    out' = out.push(
+      ZirMemberFacts(
+        intra_calls: sites,
+        ext_callees: f.ext_callees,
+        ext_calls: f.ext_calls,
+        has_indirect_call: f.has_indirect_call,
+        has_heap_alloc: f.has_heap_alloc,
+        has_bigint_arith_alloc: bigint_alloc,
+        i64_arith_param_deps: f.i64_arith_param_deps,
+        has_combinator_op: f.has_combinator_op,
+        has_open_range: f.has_open_range,
+        thetas: f.thetas,
+        param_cand_lo: f.param_cand_lo,
+        param_cand_hi: f.param_cand_hi,
+        ret_cand_lo: f.ret_cand_lo,
+        return_vals: f.return_vals,
+      ),
+    );
+  }.out;
+  ResolveBoundsRes(facts: upd_facts, bounds: gfp)
+}

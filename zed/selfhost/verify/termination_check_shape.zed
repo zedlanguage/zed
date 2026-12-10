@@ -1,0 +1,255 @@
+//! Structural checks on a termination SCC certificate: member names and frame sizes, call-edge member and
+//! parameter indices, numeric divisors, duplicate numeric witnesses, and the totality prerequisites every
+//! member must meet.
+//!
+//! Mirrors the shape half of `crates/zed-verify/src/termination_check.rs` (`check_members_and_edges`,
+//! `check_slot_numeric_witnesses`, `check_size_edges`, `check_total_member_prerequisites`).
+//!
+//! Mirrors: crates/zed-verify/src/termination_check.rs
+
+import verify.termination.{
+  OptIntVal,
+  ExternalCalleeObligation,
+  SlotNumericWitness,
+  TermCallEdge,
+  TermSizeEdge,
+  TerminationMemberSpec,
+  TerminationSccCert,
+  numeric_edge_witness_default,
+  term_call_edge_default,
+  termination_member_default,
+};
+
+import verify.termination_linear_goals.{TermUnitRes};
+
+/// Returns `true` iff [r] is `#ok`.
+///
+/// ## Params
+/// - [r]: unit result.
+///
+/// ## Returns
+/// `true` on `#ok`, `false` on `#err`.
+term_ok(r: TermUnitRes) -> bool = match r { #ok -> true, #err(_) -> false };
+
+/// Returns `true` iff the member at [idx] has a name equal to an earlier member's name.
+///
+/// Rust uses a hash set; a linear scan over earlier members reports the same first offending member, because
+/// both stop at the first name already seen.
+///
+/// ## Params
+/// - [members]: SCC members.
+/// - [idx]: index of the member to test.
+///
+/// ## Returns
+/// `true` iff some `j < idx` has the same name.
+local name_seen_before(members: [TerminationMemberSpec], idx: int) -> bool {
+  def_m = termination_member_default();
+  m = members[idx] else #outOfBounds -> def_m;
+  loop j {
+    initial .hit = false;
+    while !hit && j < idx;
+    other = members[j] else #outOfBounds -> def_m;
+    hit' = other.name == m.name;
+  }.hit
+}
+
+/// Checks per-member names and frame sizes (`check_members_and_edges`, member half).
+///
+/// ## Params
+/// - [members]: SCC members.
+///
+/// ## Returns
+/// `#ok`, or `#err(#invalidMemberName)` / `#err(#zeroFrameBytes)` for the first bad member.
+local check_members(members: [TerminationMemberSpec]) -> TermUnitRes {
+  def_m = termination_member_default();
+  loop idx {
+    initial .err: TermUnitRes = #ok;
+    while term_ok(err) && idx < members.len;
+    m = members[idx] else #outOfBounds -> def_m;
+    // An empty name or a repeated name is rejected before the frame size is looked at.
+    if m.name == "" || name_seen_before(members, idx) {
+      err' = #err(#invalidMemberName(m.name));
+    } else if m.own_frame_bytes == 0 {
+      err' = #err(#zeroFrameBytes(idx));
+    };
+  }.err
+}
+
+/// Checks that every size edge stays inside both arities and has a divisor of at least 2.
+///
+/// Mirrors `termination_check.rs::check_size_edges`.
+///
+/// ## Params
+/// - [edges]: size-change edges of one call edge.
+/// - [u]: caller member index.
+/// - [caller_arity]: caller parameter count.
+/// - [v]: callee member index.
+/// - [callee_arity]: callee parameter count.
+///
+/// ## Returns
+/// `#ok` or the first `#invalidParamIndex` / `#invalidNumericDivisor`.
+local check_size_edges(
+  edges: [TermSizeEdge],
+  u: int,
+  caller_arity: int,
+  v: int,
+  callee_arity: int,
+) -> TermUnitRes {
+  def_se = TermSizeEdge(src_param: 0, dst_param: 0, rel: #weak, origin: #numericDiff);
+  loop i {
+    initial .err: TermUnitRes = #ok;
+    while term_ok(err) && i < edges.len;
+    se = edges[i] else #outOfBounds -> def_se;
+    // Divisors below 2 do not shrink the argument, so `NumericDiv` needs `d >= 2`.
+    div_bad = match se.origin { #numericDiv(d) -> d < 2, #structuralSubterm -> false, #numericDiff -> false };
+    if se.src_param >= caller_arity {
+      err' = #err(#invalidParamIndex(u, se.src_param, caller_arity));
+    } else if se.dst_param >= callee_arity {
+      err' = #err(#invalidParamIndex(v, se.dst_param, callee_arity));
+    } else if div_bad {
+      err' = #err(
+        #invalidNumericDivisor(
+          match se.origin { #numericDiv(d) -> d, #structuralSubterm -> 0, #numericDiff -> 0 },
+        ),
+      );
+    };
+  }.err
+}
+
+/// Checks numeric witness slots for range and uniqueness of `(src_param, dst_param)`.
+///
+/// Mirrors `termination_check.rs::check_slot_numeric_witnesses`.
+///
+/// ## Params
+/// - [edge_idx]: call-edge index for error reporting.
+/// - [witnesses]: slot witnesses of the call edge.
+/// - [u]: caller member index.
+/// - [caller_arity]: caller parameter count.
+/// - [v]: callee member index.
+/// - [callee_arity]: callee parameter count.
+///
+/// ## Returns
+/// `#ok` or the first `#invalidParamIndex` / `#duplicateNumericWitness`.
+local check_slot_numeric_witnesses(
+  edge_idx: int,
+  witnesses: [SlotNumericWitness],
+  u: int,
+  caller_arity: int,
+  v: int,
+  callee_arity: int,
+) -> TermUnitRes {
+  def_sw = SlotNumericWitness(src_param: 0, dst_param: 0, witness: numeric_edge_witness_default());
+  loop i {
+    initial .err: TermUnitRes = #ok;
+    while term_ok(err) && i < witnesses.len;
+    sw = witnesses[i] else #outOfBounds -> def_sw;
+    // A pair is a duplicate iff an earlier witness on this edge has the same slot pair.
+    dup = loop j {
+      initial .hit = false;
+      while !hit && j < i;
+      prev = witnesses[j] else #outOfBounds -> def_sw;
+      hit' = prev.src_param == sw.src_param && prev.dst_param == sw.dst_param;
+    }.hit;
+    if sw.src_param >= caller_arity {
+      err' = #err(#invalidParamIndex(u, sw.src_param, caller_arity));
+    } else if sw.dst_param >= callee_arity {
+      err' = #err(#invalidParamIndex(v, sw.dst_param, callee_arity));
+    } else if dup {
+      err' = #err(#duplicateNumericWitness(edge_idx, sw.src_param, sw.dst_param));
+    };
+  }.err
+}
+
+/// Checks one call edge: member indices, size edges, then slot witnesses.
+///
+/// ## Params
+/// - [scc]: SCC certificate.
+/// - [edge_idx]: index of [edge].
+/// - [edge]: call edge to check.
+///
+/// ## Returns
+/// `#ok` or the first error for this edge.
+local check_one_edge(scc: TerminationSccCert, edge_idx: int, edge: TermCallEdge) -> TermUnitRes {
+  n = scc.members.len;
+  def_m = termination_member_default();
+  if edge.caller >= n || edge.callee >= n {
+    #err(#invalidMemberIndex(edge_idx, edge.caller, edge.callee))
+  } else {
+    mu = scc.members[edge.caller] else #outOfBounds -> def_m;
+    mv = scc.members[edge.callee] else #outOfBounds -> def_m;
+    match check_size_edges(edge.edges, edge.caller, mu.param_count, edge.callee, mv.param_count) {
+      #err(e) -> #err(e),
+      #ok -> check_slot_numeric_witnesses(
+        edge_idx,
+        edge.numeric_witnesses,
+        edge.caller,
+        mu.param_count,
+        edge.callee,
+        mv.param_count,
+      ),
+    }
+  }
+}
+
+/// Checks members and every call edge of [scc].
+///
+/// Mirrors `termination_check.rs::check_members_and_edges`.
+///
+/// ## Params
+/// - [scc]: SCC certificate.
+///
+/// ## Returns
+/// `#ok` or the first structural error.
+check_members_and_edges(scc: TerminationSccCert) -> TermUnitRes {
+  if scc.members.len == 0 { #err(#emptyScc(scc.scc_id)) } else {
+    match check_members(scc.members) {
+      #err(e) -> #err(e),
+      #ok -> loop edge_idx {
+        initial .err: TermUnitRes = #ok;
+        while term_ok(err) && edge_idx < scc.call_edges.len;
+        edge = scc.call_edges[edge_idx] else #outOfBounds -> term_call_edge_default();
+        err' = check_one_edge(scc, edge_idx, edge);
+      }.err,
+    }
+  }
+}
+
+/// Checks that no member makes a negative `Mu` call, an indirect call, or an unproved external call.
+///
+/// Mirrors `termination_check.rs::check_total_member_prerequisites`.
+///
+/// ## Params
+/// - [members]: SCC members.
+///
+/// ## Returns
+/// `#ok` or the first prerequisite failure.
+check_total_member_prerequisites(members: [TerminationMemberSpec]) -> TermUnitRes {
+  def_m = termination_member_default();
+  def_ext = ExternalCalleeObligation(
+    name: "",
+    is_proved_total: true,
+    static_bytes: OptIntVal(has: false, val: 0),
+  );
+  loop idx {
+    initial .err: TermUnitRes = #ok;
+    while term_ok(err) && idx < members.len;
+    m = members[idx] else #outOfBounds -> def_m;
+    // First external callee that is not proved total, or `-1`.
+    bad_ext = loop k {
+      initial .found = -1;
+      while found < 0 && k < m.external_callees.len;
+      ext = m.external_callees[k] else #outOfBounds -> def_ext;
+      if !ext.is_proved_total {
+        found' = k;
+      };
+    }.found;
+    if m.has_negative_mu_call {
+      err' = #err(#negativeMuCallNotTotal(idx));
+    } else if m.has_indirect_call {
+      err' = #err(#indirectCallNotTotal(idx));
+    } else if bad_ext >= 0 {
+      ext = m.external_callees[bad_ext] else #outOfBounds -> def_ext;
+      err' = #err(#unprovedExternalCallee(idx, ext.name));
+    };
+  }.err
+}

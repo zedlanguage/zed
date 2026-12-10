@@ -1,0 +1,245 @@
+//! Rung 2: sequential equality and CRT residue premise substitution, the falling-factorial Stirling
+//! congruence test, the sparse polynomial and bilinear premise layer, and structural refusal at the
+//! anti-blowup bound `W` and the Hilbert's 10th boundary (`design/04-06 §3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung2.rs 1-to-1. This module holds the entry point [run_rung2]
+//! and its pre-processing (implication peeling, trivial tautologies, decider dispatch); the deciders and
+//! counterexample validation live in `verify.discharge.rung2_decide`.
+
+import verify.discharge.expr_eq.{proof_expr_eq};
+
+import verify.discharge.expr_ops.{int_to_dec_str};
+
+import verify.discharge.expr_util.{RungOutcome};
+
+import verify.discharge.rung2_decide.{
+  contains_nonlinear_poly,
+  probe_sample_refutation,
+  proved_r2,
+  refuted_r2,
+  try_poly_and_bilinear,
+  try_stirling_congruence,
+  validate_refutation,
+};
+
+import verify.discharge.rung2_environment.{Rung2Ctx};
+
+import verify.discharge.rung2_norm.{is_factor_preserved_eq, predict_expansion_work};
+
+import verify.discharge.rung2_norm_decide.{try_bool_anf, try_lattice_normal_form};
+
+import verify.discharge.rung2_subst.{apply_equality_premises, apply_residue_premises};
+
+import verify.discharge.types.{DischargeConfig, ExpansionWorkInfo, ObligationBinder, StructuralRefusal};
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+/// Premises and goal after peeling goal implications and flattening conjunctions.
+///
+/// ## Fields
+/// - [premises]: flattened premise list, in left-to-right conjunct order.
+/// - [goal]: innermost non-implication goal.
+local struct Peeled { premises: [ProofExpr], goal: ProofExpr }
+
+/// Moves goal antecedents into the premises and flattens every `&&` premise.
+///
+/// `p => (q => g)` becomes premises `[.., p, q]` with goal `g`; each premise `a && b` is replaced by `a`, `b`
+/// in order. Mirrors `peel_goal_implications`.
+///
+/// ## Params
+/// - [premises]: original premises.
+/// - [goal]: original goal.
+///
+/// ## Returns
+/// The [Peeled] premises and goal.
+local peel_goal_implications(premises: [ProofExpr], goal: ProofExpr) -> Peeled {
+  // Peel `lhs => rhs` layers off the goal.
+  raw = loop {
+    initial .acc = premises;
+    initial .cur = goal;
+    initial go = true;
+    while go;
+    match cur {
+      #binary(b) -> match b.op {
+        #implies -> {
+          acc' = acc.push(b.lhs);
+          cur' = b.rhs;
+        },
+        _ -> {
+          go' = false;
+        },
+      },
+      _ -> {
+        go' = false;
+      },
+    };
+  };
+  // Flatten conjunctions with an explicit stack seeded in reverse premise order.
+  seed = loop {
+    initial k = raw.acc.len - 1;
+    initial .out: [ProofExpr] = [];
+    while k >= 0;
+    out' = out.push(raw.acc[k] else #outOfBounds -> goal);
+    k' = k - 1;
+  }.out;
+  flat = loop {
+    initial stk = seed;
+    initial .out: [ProofExpr] = [];
+    while stk.len > 0;
+    p = stk[stk.len - 1] else #outOfBounds -> goal;
+    rest = stk.slice(0, stk.len - 1);
+    conj = match p { #binary(b) -> match b.op { #and -> true, _ -> false }, _ -> false };
+    if conj {
+      // Push the right conjunct first so the left one is emitted first.
+      stk' = match p { #binary(b) -> rest.push(b.rhs).push(b.lhs), _ -> rest };
+    } else {
+      stk' = rest;
+      out' = out.push(p);
+    };
+  }.out;
+  Peeled(premises: flat, goal: raw.cur)
+}
+
+/// Returns `true` for syntactically trivial implications.
+///
+/// The goal is the literal `true`, some premise is the literal `false` or equals the goal, or the goal is
+/// `x == x`. Mirrors `is_trivial_tautology`.
+///
+/// ## Params
+/// - [premises]: flattened premises.
+/// - [goal]: peeled goal.
+///
+/// ## Returns
+/// `true` when the implication holds trivially.
+local is_trivial_tautology(premises: [ProofExpr], goal: ProofExpr) -> bool {
+  goal_true = match goal { #val(v) -> match v { #bool(b) -> b, _ -> false }, _ -> false };
+  prem_hit = loop i {
+    initial .hit = false;
+    while !hit && i < premises.len;
+    p = premises[i] else #outOfBounds -> goal;
+    is_false = match p { #val(v) -> match v { #bool(b) -> !b, _ -> false }, _ -> false };
+    hit' = is_false || proof_expr_eq(p, goal);
+  }.hit;
+  refl = match goal {
+    #binary(b) -> match b.op { #eq -> proof_expr_eq(b.lhs, b.rhs), _ -> false },
+    _ -> false,
+  };
+  goal_true || prem_hit || refl
+}
+
+/// Runs the Rung 2 deciders in their fixed order on a prepared context.
+///
+/// Mirrors `rung2.rs::dispatch_rung2_deciders` 1-to-1. A GF(2) ANF refutation is re-validated against the
+/// original obligation; an invalid one yields `#roOpen`.
+///
+/// ## Params
+/// - [ctx]: decider context.
+///
+/// ## Returns
+/// The first applicable [RungOutcome], or `#roOpen`.
+local dispatch_rung2_deciders(ctx: Rung2Ctx) -> RungOutcome = match try_stirling_congruence(ctx) {
+  #oroSome(out) -> out,
+  #oroNone -> match try_poly_and_bilinear(ctx) {
+    #oroSome(out) -> out,
+    #oroNone -> match try_bool_anf(ctx.binders, ctx.orig_premises, ctx.orig_goal) {
+      #oroSome(out) -> match out {
+        #roRefuted(ce) -> match validate_refutation(ctx, ce.bindings, false) {
+          #obSome(valid) -> #roRefuted(ce with { bindings = valid }),
+          #obNone -> #roOpen,
+        },
+        _ -> out,
+      },
+      #oroNone -> match try_lattice_normal_form(ctx.eff_goal, ctx.config.op_syms) {
+        #oroSome(out) -> out,
+        #oroNone -> dispatch_nonlinear(ctx),
+      },
+    },
+  },
+};
+
+/// Final Rung 2 stage: probe or refuse nonlinear goals, otherwise stay open.
+///
+/// ## Params
+/// - [ctx]: decider context.
+///
+/// ## Returns
+/// `#roRefuted` for a validated sample, `#roRefused(#rcNonlinearDiophantine)` for an unrefuted nonlinear
+/// goal, else `#roOpen`.
+local dispatch_nonlinear(ctx: Rung2Ctx) -> RungOutcome = if contains_nonlinear_poly(ctx.eff_goal) {
+  match probe_sample_refutation(ctx) {
+    #obSome(valid) -> refuted_r2(valid, "deterministic sample point refuted nonlinear goal"),
+    #obNone -> #roRefused(
+      StructuralRefusal(
+        rung: #rung2,
+        refusal_class: #rcNonlinearDiophantine,
+        detail: "nonlinear Diophantine goal exceeds tractable polynomial core",
+      ),
+    ),
+  }
+} else { #roOpen };
+
+/// Executes Rung 2 deterministically under the work ceiling `config.expansion_work_bound`.
+///
+/// Mirrors `rung2.rs::run_rung2` 1-to-1: peel implications, accept trivial tautologies and factor-preserved
+/// equalities, substitute equalities (Stage 1) and then residues (Stage 2), refuse when predicted expansion
+/// work exceeds `W`, and otherwise dispatch the deciders.
+///
+/// ## Params
+/// - [binders]: obligation binders.
+/// - [premises]: premises.
+/// - [goal]: goal.
+/// - [config]: discharge configuration.
+///
+/// ## Returns
+/// The Rung 2 [RungOutcome].
+run_rung2(
+  binders: [ObligationBinder],
+  premises: [ProofExpr],
+  goal: ProofExpr,
+  config: DischargeConfig,
+) -> RungOutcome {
+  pg = peel_goal_implications(premises, goal);
+  factor_eq = match pg.goal {
+    #binary(b) -> match b.op {
+      #eq -> is_factor_preserved_eq(b.lhs, b.rhs, config.op_syms.pow_sym),
+      _ -> false,
+    },
+    _ -> false,
+  };
+  if is_trivial_tautology(pg.premises, pg.goal) {
+    proved_r2("tautology", pg.premises, pg.goal)
+  } else if factor_eq { proved_r2("factor_preserved", pg.premises, pg.goal) } else {
+    // Stage 1: sequential acyclic equality substitution before any residue step.
+    eq = apply_equality_premises(pg.premises, pg.goal);
+    // Stage 2: CRT-combined residue substitution after equalities are eliminated.
+    res = apply_residue_premises(binders, eq.premises, eq.goal);
+    predicted = predict_expansion_work(res.goal, config.op_syms.pow_sym);
+    bound = config.expansion_work_bound;
+    if res.vacuous { proved_r2("vacuous_residue_premise", pg.premises, pg.goal) } else if predicted > bound {
+      detail = "predicted polynomial expansion work "
+        ++ int_to_dec_str(predicted)
+        ++ " exceeds deterministic bound W="
+        ++ int_to_dec_str(bound);
+      #roRefused(
+        StructuralRefusal(
+          rung: #rung2,
+          refusal_class: #rcExpansionWorkExceeded(ExpansionWorkInfo(predicted_work: predicted, limit: bound)),
+          detail:,
+        ),
+      )
+    } else {
+      dispatch_rung2_deciders(
+        Rung2Ctx(
+          binders:,
+          orig_premises: pg.premises,
+          orig_goal: pg.goal,
+          eff_premises: res.premises,
+          eff_goal: res.goal,
+          eq_steps: eq.steps,
+          residues: res.residues,
+          config:,
+        ),
+      )
+    }
+  }
+}

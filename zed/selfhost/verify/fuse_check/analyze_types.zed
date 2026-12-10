@@ -1,0 +1,270 @@
+//! Analyzed counted-loop, High-ZIR combinator, and builder-role IR types.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/analyze.rs
+//!
+//! Submodule of `verify.fuse_check.analyze` holding the shared data types from
+//! `crates/zed-verify/src/fuse_check/analyze.rs` and `roles_ext.rs` (`MergerOrderKind`, `FilterMapShape`,
+//! `FlatMapShape`, `AppShape`, `LoopRole`, `CountedLoop`, `HighOp`, `HighNode`, `AnalyzedNode`) so
+//! `analyze_loop`, `roles_ext`, `roles`, `analyze_high`, and `analyze` form a strictly acyclic module DAG.
+
+import verify.cert.{BuilderKind};
+
+import verify.fuse_check.error.{FuseCheckContext, FuseCheckError};
+
+import zir.facts.{EdgeFact};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Algebraic summary of `Merger` accumulator slots for order-independence checks.
+///
+/// Mirrors `roles_ext::MergerOrderKind`.
+///
+/// ## Variants
+/// - [#exactOrderIndependent]: Every accumulator uses an exact comm/assoc monoid.
+/// - [#floatRelaxedOnly]: At least one accumulator is IEEE float (needs relaxed mode).
+/// - [#orderSensitive]: At least one accumulator depends on iteration order.
+type MergerOrderKind = #exactOrderIndependent | #floatRelaxedOnly | #orderSensitive;
+
+/// Matched conditional `FilterMap` appender body inside a counted loop.
+///
+/// Mirrors `analyze::FilterMapShape`.
+///
+/// ## Fields
+/// - [gamma_node]: Dispatch `#gamma` `NodeId`.
+/// - [pred]: Boolean selector `ValueId`.
+/// - [keep_branch]: Branch `RegionId` containing the `#arrayPush`.
+/// - [invert_pred]: `true` when branch `0` is the keep branch (`!pred`).
+/// - [push_node]: `#arrayPush` `NodeId` inside [keep_branch].
+/// - [yielded]: Element `ValueId` pushed onto the accumulator.
+struct FilterMapShape {
+  gamma_node: int,
+  pred: int,
+  keep_branch: int,
+  invert_pred: bool,
+  push_node: int,
+  yielded: int,
+}
+
+/// Matched nested counted-loop `FlatMap` appender body inside an outer counted loop.
+///
+/// Mirrors `analyze::FlatMapShape`.
+///
+/// ## Fields
+/// - [inner_outer]: Guarded inner `#gamma` `NodeId`.
+/// - [inner_cond_node]: `0 < inner_len` guard `NodeId`.
+/// - [inner_len_node]: Optional producer `NodeId` of `inner_len`.
+/// - [inner_body]: Inner `#theta` body `RegionId`.
+/// - [sub_seq]: Inner sequence `ValueId` traversed by the inner loop.
+/// - [sub_is_range]: `true` when [sub_seq] is read via `#rangeGet` rather than `#arrayGet`.
+/// - [inner_elem_get]: Inner element-read `NodeId`.
+/// - [inner_idx_param]: Inner induction index parameter `ValueId`.
+/// - [inner_acc_param]: Inner accumulator parameter `ValueId`.
+/// - [inner_elem_val]: Inner element output `ValueId`.
+/// - [inner_yielded]: Value pushed onto the accumulator in the inner body.
+/// - [inner_skip_nodes]: Inner structural loop nodes skipped during inlining.
+struct FlatMapShape {
+  inner_outer: int,
+  inner_cond_node: int,
+  inner_len_node: #some(int) | #none,
+  inner_body: int,
+  sub_seq: int,
+  sub_is_range: bool,
+  inner_elem_get: int,
+  inner_idx_param: int,
+  inner_acc_param: int,
+  inner_elem_val: int,
+  inner_yielded: int,
+  inner_skip_nodes: [int],
+}
+
+/// Shape of an `Appender` loop body mirroring `analyze::AppShape`.
+///
+/// ## Variants
+/// - [#map]: `(push_node, yielded)` unconditional element push per iteration.
+/// - [#filterMap]: Conditional element push governed by a boolean `#gamma`.
+/// - [#flatMap]: Nested counted-loop push over per-element subsequences.
+type AppShape = #map(int, int) | #filterMap(FilterMapShape) | #flatMap(FlatMapShape);
+
+/// Classified Weld builder role of a counted loop mirroring `analyze::LoopRole`.
+///
+/// ## Variants
+/// - [#appender]: `(shape, preserves_unique)` segmented appender loop.
+/// - [#merger]: `(order)` scalar/tuple fold accumulator loop.
+/// - [#dictMerger]: `(preserves_unique)` reduce-by-key map merger loop.
+/// - [#groupMerger]: `(preserves_unique)` group-by-key map-of-arrays merger loop.
+/// - [#vecMerger]: `(preserves_unique)` indexed scatter / histogram update loop.
+type LoopRole = #appender(AppShape, bool)
+  | #merger(MergerOrderKind)
+  | #dictMerger(bool)
+  | #groupMerger(bool)
+  | #vecMerger(bool);
+
+/// Maps a [LoopRole] to its normative Weld [BuilderKind].
+///
+/// Mirrors `LoopRole::builder_kind`.
+///
+/// ## Params
+/// - [role]: Classified [LoopRole].
+///
+/// ## Returns
+/// Corresponding [BuilderKind].
+loop_role_builder_kind(role: LoopRole) -> BuilderKind = match role {
+  #appender(_, _) -> #appender,
+  #merger(_) -> #merger,
+  #dictMerger(_) -> #dictMerger,
+  #groupMerger(_) -> #groupMerger,
+  #vecMerger(_) -> #vecMerger,
+};
+
+/// Returns `true` iff [role] preserves exclusive `AliasClass::Unique` container reuse.
+///
+/// Mirrors `LoopRole::preserves_unique_reuse`.
+///
+/// ## Params
+/// - [role]: Classified [LoopRole].
+///
+/// ## Returns
+/// `true` when the builder role maintains exclusive unique ownership.
+loop_role_preserves_unique_reuse(role: LoopRole) -> bool = match role {
+  #appender(_, pu) -> pu,
+  #dictMerger(pu) -> pu,
+  #groupMerger(pu) -> pu,
+  #vecMerger(pu) -> pu,
+  #merger(_) -> false,
+};
+
+/// Checks whether a consumer [role] is compatible with a key-reordering producer under [ctx].
+///
+/// Mirrors `LoopRole::check_order_compatible` in `roles_ext.rs`.
+///
+/// ## Params
+/// - [role]: Consumer [LoopRole].
+/// - [producer_node]: Reordering producer `NodeId`.
+/// - [consumer_node]: Consumer loop `NodeId`.
+/// - [ctx]: Active [FuseCheckContext].
+///
+/// ## Returns
+/// `#ok` when order-independent, or `#err(#strictFloatDeterminism / #orderViolation)`.
+loop_role_check_order_compatible(
+  role: LoopRole,
+  producer_node: int,
+  consumer_node: int,
+  ctx: FuseCheckContext,
+) -> #ok | #err(FuseCheckError) = match role {
+  #merger(#exactOrderIndependent) -> #ok,
+  #merger(#floatRelaxedOnly) -> if ctx.determinism_relaxed { #ok } else {
+    #err(
+      #strictFloatDeterminism(
+        consumer_node,
+        "reordering producer cannot fuse into IEEE float Merger under strict determinism",
+      ),
+    )
+  },
+  _ -> #err(#orderViolation(producer_node, consumer_node)),
+};
+
+/// Verified counted-loop descriptor extracted from a guarded `#gamma` or bare `#theta`.
+///
+/// Mirrors `analyze::CountedLoop`.
+///
+/// ## Fields
+/// - [region]: Enclosing `RegionId` owning [outer_node].
+/// - [outer_node]: Guard `#gamma` or bare `#theta` `NodeId`.
+/// - [pos_in_region]: Topological position of [outer_node] in [region].
+/// - [theta_body]: Inner `#theta` body `RegionId`.
+/// - [src]: Loop-invariant source collection `ValueId`.
+/// - [len_val]: Loop-invariant length `ValueId`.
+/// - [guard_val]: Optional `0 < len` boolean guard `ValueId`.
+/// - [is_guarded]: `true` when wrapped by an empty-check `#gamma`.
+/// - [elem_val]: Source element `ValueId` read inside [theta_body].
+/// - [uses_idx_in_body]: `true` iff the induction index escapes outside [skip_nodes].
+/// - [skip_nodes]: Structural induction/read nodes elided during fusion inlining.
+/// - [acc_params]: Accumulator entry parameter `ValueId`s (`params[1..]`).
+/// - [acc_inits]: Accumulator initial `ValueId`s (`t_in[1..]`).
+/// - [acc_nexts]: Accumulator exit next-state `ValueId`s (`results[2..]`).
+/// - [acc_facts]: Per-accumulator output [EdgeFact]s.
+/// - [out_vals]: Outer output `ValueId`s exposed by the loop node.
+/// - [src_internal_uses]: Count of internal source uses consumed by the loop (`2`).
+/// - [role]: Independently classified [LoopRole].
+struct CountedLoop {
+  region: int,
+  outer_node: int,
+  pos_in_region: int,
+  theta_body: int,
+  src: int,
+  len_val: int,
+  guard_val: #some(int) | #none,
+  is_guarded: bool,
+  elem_val: int,
+  uses_idx_in_body: bool,
+  skip_nodes: [int],
+  acc_params: [int],
+  acc_inits: [int],
+  acc_nexts: [int],
+  acc_facts: [EdgeFact],
+  out_vals: [int],
+  src_internal_uses: int,
+  role: LoopRole,
+}
+
+/// Verified High-ZIR morphism or scan combinator payload mirroring `analyze::HighOp`.
+///
+/// ## Variants
+/// - [#reindex]: `(src, key_fn, val_fn, info)` certified logical reindex.
+/// - [#discard]: `(src, pred_fn, pred_arity)` flat logical filter.
+/// - [#group]: `(src, key_fn, key_arity)` keyed widening group-by.
+/// - [#prefixScan]: `(src, step_fn, init, exclusive)` associative prefix scan.
+type HighOp = #reindex(int, int, #some(int) | #none, NodeRemapInfo)
+  | #discard(int, int, int)
+  | #group(int, int, int)
+  | #prefixScan(int, int, int, bool);
+
+/// Maps a [HighOp] consumer to its normative Weld [BuilderKind].
+///
+/// Mirrors `HighOp::consumer_builder_kind`.
+///
+/// ## Params
+/// - [op]: Analyzed [HighOp].
+///
+/// ## Returns
+/// Target [BuilderKind] (`#appender`, `#merger`, or `#groupMerger`).
+high_op_consumer_builder_kind(op: HighOp) -> BuilderKind = match op {
+  #reindex(_, _, _, _) -> #appender,
+  #discard(_, _, _) -> #appender,
+  #prefixScan(_, _, _, _) -> #merger,
+  #group(_, _, _) -> #groupMerger,
+};
+
+/// Returns the primary source collection `ValueId` consumed by [op].
+///
+/// Mirrors `HighOp::src`.
+///
+/// ## Params
+/// - [op]: Analyzed [HighOp].
+///
+/// ## Returns
+/// Source collection `ValueId`.
+high_op_src(op: HighOp) -> int = match op {
+  #reindex(src, _, _, _) -> src,
+  #discard(src, _, _) -> src,
+  #group(src, _, _) -> src,
+  #prefixScan(src, _, _, _) -> src,
+};
+
+/// Verified High-ZIR combinator node descriptor mirroring `analyze::HighNode`.
+///
+/// ## Fields
+/// - [region]: Enclosing `RegionId`.
+/// - [node]: Combinator `NodeId`.
+/// - [pos_in_region]: Topological position of [node] in [region].
+/// - [out_val]: Sole output `ValueId`.
+/// - [out_fact]: Output [EdgeFact].
+/// - [op]: Classified [HighOp] payload.
+struct HighNode { region: int, node: int, pos_in_region: int, out_val: int, out_fact: EdgeFact, op: HighOp }
+
+/// Top-level classification of a certificate-referenced node mirroring `analyze::AnalyzedNode`.
+///
+/// ## Variants
+/// - [#loopNode]: Counted loop (`Gamma`-guarded or bare proved-positive `Theta`).
+/// - [#highNode]: Fusible High-ZIR combinator (`Reindex`, `Discard`, `Group`, `PrefixScan`).
+type AnalyzedNode = #loopNode(CountedLoop) | #highNode(HighNode);

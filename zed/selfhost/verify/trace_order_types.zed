@@ -1,0 +1,122 @@
+//! Core certificate schema and `VersionRank` precedence checks for `verify.trace_order`.
+//!
+//! Mirrors: crates/zed-verify/src/trace_order.rs
+
+import hash.digest.{Digest};
+
+import verify.grade.{Grade};
+
+import verify.termination.{TerminationCert};
+
+import zir.ddg_rank.{VersionRank, version_rank_strictly_precedes};
+
+/// Binary certificate kind tag (`6`) for `TraceOrderCert` inside `b"ZEDVCERT"`.
+///
+/// ## Returns
+/// Kind tag `6`.
+kind_trace_order_cert() -> int = 6;
+
+/// Framed `Domain::Cert` BLAKE3 domain-separation tag for `TraceOrderCert`.
+///
+/// ## Returns
+/// `"zed.verify.trace_order.cert.v2"`.
+trace_order_cert_hash_tag() -> Utf8String = "zed.verify.trace_order.cert.v2";
+
+/// Verified value- and region-bound partition witness grounding `Tier2DisjointWrite`.
+///
+/// ## Fields
+/// - [witness_id]: unique witness identifier.
+/// - [target_value]: exact SSA value in `module.values`.
+/// - [region]: enclosing RVSDG `RegionId` owning [target_value].
+/// - [partition_keys]: strictly ascending pairwise-distinct partition keys (`len >= 2`).
+struct DisjointWriteWitness { witness_id: int, target_value: int, region: int, partition_keys: [int] }
+
+/// Generalized $d$-D hyperplane wavefront schedule witness grounding `Tier3Hyperplane`.
+///
+/// ## Fields
+/// - [schedule_id]: unique schedule identifier.
+/// - [target_value]: exact SSA value governed by this schedule.
+/// - [region]: enclosing RVSDG `RegionId`.
+/// - [normal]: wavefront normal vector of dimension $d \ge 1$.
+/// - [deps]: non-empty list of $d$-dimensional dependence vectors.
+struct HyperplaneWitness { schedule_id: int, target_value: int, region: int, normal: [int], deps: [[int]] }
+
+/// Specific attached loop retention plan referenced by a [GenLagWitness].
+///
+/// ## Variants
+/// - `#gprFramePlan(int)`: zero-based index into `module.frame_plans`.
+/// - `#gprThetaPlan(int)`: zero-based index into `module.theta_plans`.
+type GenPlanRef = #gprFramePlan(int) | #gprThetaPlan(int);
+
+/// Plan- and `Theta`-bound witness grounding `Tier3GenLag`.
+///
+/// ## Fields
+/// - [target_value]: exact SSA value carrying `Tier3GenLag`.
+/// - [theta_node]: owning `NodeKind::Theta` `NodeId`.
+/// - [plan]: specific attached `FrameWindowPlan` or `ThetaLoopPlan`.
+/// - [var_slot]: zero-based variable slot inside [plan].
+struct GenLagWitness { target_value: int, theta_node: int, plan: GenPlanRef, var_slot: int }
+
+/// Plan- and stage-bound witness grounding `Tier3WaveDelay`.
+///
+/// ## Fields
+/// - [target_value]: exact SSA value carrying `Tier3WaveDelay`.
+/// - [plan_index]: zero-based index into `module.stream_plans`.
+/// - [stage_id]: zero-based `Delay` or `NestedFixFeedback` stage index.
+struct WaveDelayWitness { target_value: int, plan_index: int, stage_id: int }
+
+/// Self-contained, module-bound tiny-TCB certificate unifying algebraic DDG trace-acyclicity and exact
+/// version-binding checks across Tiers 1, 2, and 3.
+///
+/// ## Fields
+/// - [module_alpha_hash]: alpha-invariant BLAKE3-256 digest of target `ZirModule`.
+/// - [disjoint_witnesses]: Tier-2 disjoint-write witnesses.
+/// - [hyperplane_witnesses]: Tier-3 hyperplane schedule witnesses.
+/// - [gen_lag_witnesses]: Tier-3 generation-lag plan bindings.
+/// - [wave_delay_witnesses]: Tier-3 wave-delay stage bindings.
+/// - [termination_certs]: Tier-3 recursive SCC termination certificates.
+/// - [cert_digest]: framed `Domain::Cert` BLAKE3-256 digest over payload fields.
+struct TraceOrderCert {
+  module_alpha_hash: Digest,
+  disjoint_witnesses: [DisjointWriteWitness],
+  hyperplane_witnesses: [HyperplaneWitness],
+  gen_lag_witnesses: [GenLagWitness],
+  wave_delay_witnesses: [WaveDelayWitness],
+  termination_certs: [TerminationCert],
+  cert_digest: Digest,
+}
+
+/// Independent verification outcome returned by `verify_trace_order_cert`.
+///
+/// ## Fields
+/// - [grade]: overall proof grade (`#proved` or `#checked`).
+/// - [module_alpha_hash]: independently recomputed module alpha-hash.
+/// - [cert_digest]: verified canonical certificate digest.
+/// - [tier1_count]: count of verified Tier-1 static annotations.
+/// - [tier2_count]: count of verified Tier-2 dynamic annotations.
+/// - [tier3_count]: count of verified Tier-3 higher-order annotations.
+/// - [verified_stream_plans]: count of verified attached stream plans.
+struct TraceOrderReport {
+  grade: Grade,
+  module_alpha_hash: Digest,
+  cert_digest: Digest,
+  tier1_count: int,
+  tier2_count: int,
+  tier3_count: int,
+  verified_stream_plans: int,
+}
+
+/// $O(1)$ zero-allocation lexicographic [VersionRank] strict precedence check.
+///
+/// Returns `true` iff [src] strictly precedes [dst] in `(epoch, step)` order.
+///
+/// ## Params
+/// - [src]: upstream version rank.
+/// - [dst]: downstream version rank.
+///
+/// ## Returns
+/// `true` iff `src < dst` lexicographically.
+check_version_rank_order(src: VersionRank, dst: VersionRank) -> bool = version_rank_strictly_precedes(
+  src,
+  dst,
+);

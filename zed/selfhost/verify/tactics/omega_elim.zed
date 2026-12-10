@@ -1,0 +1,322 @@
+//! Problem ingestion and Fourier-Motzkin variable elimination for Omega/Presburger.
+//!
+//! Mirrors: crates/zed-verify/src/tactics/omega.rs (`ingest_problem`, `eliminate_var`, and `run_elimination`
+//! on `SolverState`).
+
+import ds.id.{set_bool};
+
+import verify.codec_int.{int_div_floor, int_gcd};
+
+import verify.linear.{LinearProblem, LinearTerm, check_row, farkas_step_add_scaled, ineq_const, weighted_sum};
+
+import verify.tactics.omega_heap.{HeapEntry, coeff_of, heap_pop, heap_push, negate_int_ineq};
+
+import verify.tactics.omega_state.{
+  SolverState,
+  TrackedRow,
+  state_add_row,
+  state_deactivate_row,
+  state_push_step,
+  tracked_row_empty,
+};
+
+import verify.tactics.types.{OmegaRefusal};
+
+/// Validates premises and optional goal of [problem] before ingestion.
+///
+/// ## Params
+/// - [problem]: Input linear problem.
+///
+/// ## Returns
+/// `#ok` or `#err(OmegaRefusal)`.
+local validate_problem_rows(problem: LinearProblem) -> #ok | #err(OmegaRefusal) {
+  n = problem.domains.len;
+  prem_chk: #ok | #err(OmegaRefusal) = loop i {
+    initial res: #ok | #err(OmegaRefusal) = #ok;
+    while i < problem.premises.len && res is #ok;
+    row = problem.premises[i] else #outOfBounds -> ineq_const(0);
+    chk = check_row(row, n);
+    if !(chk is #ok) {
+      res' = #err(#malformedProblem(#malformedPremise(i, chk)));
+    };
+    res
+  };
+  match prem_chk {
+    #err(e) -> #err(e),
+    #ok -> match problem.goal {
+      #none -> #ok,
+      #some(goal) -> match check_row(goal, n) {
+        #ok -> loop i {
+          initial res: #ok | #err(OmegaRefusal) = #ok;
+          while i < goal.terms.len && res is #ok;
+          t = goal.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+          dom = problem.domains[t.var] else #outOfBounds -> #ratDom;
+          if !(dom is #intDom) {
+            res' = #err(#nonIntegerGoal(t.var));
+          };
+          res
+        },
+        defect -> #err(#malformedProblem(#malformedGoal(defect))),
+      },
+    },
+  }
+}
+
+/// Ingests the negated goal (if present) and seeds the variable elimination heap.
+///
+/// ## Params
+/// - [state]: Solver state after premise ingestion.
+///
+/// ## Returns
+/// `#ok((next_state, #some(contra_step) | #none))` or `#err(OmegaRefusal)`.
+local ingest_goal_and_seed_heap(state: SolverState) -> #ok((SolverState, #some(int) | #none))
+  | #err(OmegaRefusal) {
+  after_goal: #ok((SolverState, #some(int) | #none)) | #err(OmegaRefusal) = match state.problem.goal {
+    #none -> #ok((state, #none)),
+    #some(goal_row) -> match state_push_step(state, #negatedGoal) {
+      #err(e) -> #err(e),
+      #ok(p) -> {
+        (s1, sid) = p;
+        state_add_row(s1, negate_int_ineq(goal_row), sid)
+      },
+    },
+  };
+  match after_goal {
+    #err(e) -> #err(e),
+    #ok(p) -> {
+      (s2, c_opt) = p;
+      match c_opt {
+        #some(c) -> #ok((s2, #some(c))),
+        #none -> {
+          // Seed heap with initial `pos_deg * neg_deg` scores for all variables.
+          hp2 = loop v {
+            initial h = s2.heap;
+            while v < s2.problem.domains.len;
+            pd = s2.pos_deg[v] else #outOfBounds -> 0;
+            nd = s2.neg_deg[v] else #outOfBounds -> 0;
+            h' = heap_push(h, HeapEntry(score: pd * nd, var: v));
+            h
+          };
+          #ok((s2 with { heap = hp2 }, #none))
+        },
+      }
+    },
+  }
+}
+
+/// Validates and ingests all premises and negated goal into [state].
+///
+/// ## Params
+/// - [state]: Freshly initialized solver state.
+///
+/// ## Returns
+/// `#ok((next_state, #some(contra_step) | #none))` or `#err(OmegaRefusal)`.
+state_ingest_problem(state: SolverState) -> #ok((SolverState, #some(int) | #none))
+  | #err(OmegaRefusal) = match validate_problem_rows(state.problem) {
+  #err(e) -> #err(e),
+  #ok -> {
+    // Ingest each premise row as a `#premise(idx)` leaf step.
+    prem_out = loop i {
+      initial .st = state;
+      initial .contra: #some(int) | #none = #none;
+      initial .err: #some(OmegaRefusal) | #none = #none;
+      while i < state.problem.premises.len && contra is #none && err is #none;
+      row = state.problem.premises[i] else #outOfBounds -> ineq_const(0);
+      match state_push_step(st, #premise(i)) {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        #ok(p) -> {
+          (s1, sid) = p;
+          match state_add_row(s1, row, sid) {
+            #err(e) -> {
+              err' = #some(e);
+            },
+            #ok(ar) -> {
+              (s2, c_opt) = ar;
+              st' = s2;
+              contra' = c_opt;
+            },
+          };
+        },
+      };
+    };
+    match prem_out.err {
+      #some(e) -> #err(e),
+      #none -> match prem_out.contra {
+        #some(c) -> #ok((prem_out.st, #some(c))),
+        #none -> ingest_goal_and_seed_heap(prem_out.st),
+      },
+    }
+  },
+};
+
+/// Filters a variable's adjacency list to row indices that are currently alive.
+///
+/// ## Params
+/// - [rows]: All tracked rows.
+/// - [bucket]: Candidate row indices.
+///
+/// ## Returns
+/// Filtered list of live row indices.
+local alive_rows_in_bucket(rows: [TrackedRow], bucket: [int]) -> [int] = loop i {
+  initial out: [int] = [];
+  while i < bucket.len;
+  r = bucket[i] else #outOfBounds -> -1;
+  tr = rows[r] else #outOfBounds -> tracked_row_empty();
+  if tr.alive {
+    out' = out.push(r);
+  };
+  out
+};
+
+/// Combines every alive positive/negative row pair on [var] and deactivates them.
+///
+/// ## Params
+/// - [state]: Current solver state.
+/// - [var]: Variable index to eliminate.
+///
+/// ## Returns
+/// `#ok((next_state, #some(contra_step) | #none))` or `#err(OmegaRefusal)`.
+state_eliminate_var(state: SolverState, var: int) -> #ok((SolverState, #some(int) | #none))
+  | #err(OmegaRefusal) {
+  elim2 = set_bool(state.eliminated, var, true);
+  order2 = state.elim_order.push(var);
+  s0 = state with { eliminated = elim2, elim_order = order2 };
+  empty_b: [int] = [];
+  pos = alive_rows_in_bucket(s0.rows, s0.pos_rows[var] else #outOfBounds -> empty_b);
+  neg = alive_rows_in_bucket(s0.rows, s0.neg_rows[var] else #outOfBounds -> empty_b);
+  // Combine each `(u_idx, l_idx)` pair using reduced LCM weights `c/g` and `a/g`.
+  comb = loop ui {
+    initial .st = s0;
+    initial .contra: #some(int) | #none = #none;
+    initial .err: #some(OmegaRefusal) | #none = #none;
+    while ui < pos.len && contra is #none && err is #none;
+    u_idx = pos[ui] else #outOfBounds -> 0;
+    inner = loop li {
+      initial .ist = st;
+      initial .ic: #some(int) | #none = #none;
+      initial .ie: #some(OmegaRefusal) | #none = #none;
+      while li < neg.len && ic is #none && ie is #none;
+      l_idx = neg[li] else #outOfBounds -> 0;
+      u_tr = ist.rows[u_idx] else #outOfBounds -> tracked_row_empty();
+      l_tr = ist.rows[l_idx] else #outOfBounds -> tracked_row_empty();
+      a = coeff_of(u_tr.ineq, var);
+      c = -coeff_of(l_tr.ineq, var);
+      g = int_gcd(a, c);
+      w_u = int_div_floor(c, g) else #divByZero -> 1;
+      w_l = int_div_floor(a, g) else #divByZero -> 1;
+      combined = weighted_sum(w_u, u_tr.ineq, w_l, l_tr.ineq);
+      match state_push_step(ist, farkas_step_add_scaled(w_u, u_tr.step_id, w_l, l_tr.step_id)) {
+        #err(e) -> {
+          ie' = #some(e);
+        },
+        #ok(p) -> {
+          (s1, sid) = p;
+          match state_add_row(s1, combined, sid) {
+            #err(e) -> {
+              ie' = #some(e);
+            },
+            #ok(ar) -> {
+              (s2, c_opt) = ar;
+              ist' = s2;
+              ic' = c_opt;
+            },
+          };
+        },
+      };
+    };
+    st' = inner.ist;
+    contra' = inner.ic;
+    err' = inner.ie;
+  };
+  match comb.err {
+    #some(e) -> #err(e),
+    #none -> match comb.contra {
+      #some(c) -> #ok((comb.st, #some(c))),
+      #none -> {
+        s_pos = loop i {
+          initial s = comb.st;
+          while i < pos.len;
+          r = pos[i] else #outOfBounds -> 0;
+          s' = state_deactivate_row(s, r);
+          s
+        };
+        s_neg = loop i {
+          initial s = s_pos;
+          while i < neg.len;
+          r = neg[i] else #outOfBounds -> 0;
+          s' = state_deactivate_row(s, r);
+          s
+        };
+        #ok((s_neg, #none))
+      },
+    },
+  }
+}
+
+/// Runs min-degree lazy-heap Fourier-Motzkin elimination, optionally deferring [defer_var].
+///
+/// ## Params
+/// - [state]: Ingested solver state.
+/// - [defer_var]: Optional variable index held until all others are eliminated.
+///
+/// ## Returns
+/// `#ok((next_state, #some(contra_step) | #none))` or `#err(OmegaRefusal)`.
+state_run_elimination(state: SolverState, defer_var: #some(int) | #none) -> #ok(
+  (SolverState, #some(int) | #none),
+)
+  | #err(OmegaRefusal) {
+  main_res = loop {
+    initial .st = state;
+    initial .contra: #some(int) | #none = #none;
+    initial .err: #some(OmegaRefusal) | #none = #none;
+    initial .running = true;
+    while running && contra is #none && err is #none;
+    match heap_pop(st.heap) {
+      #none -> {
+        running' = false;
+      },
+      #some(popped) -> {
+        (entry, rest_heap) = popped;
+        s1 = st with { heap = rest_heap };
+        v = entry.var;
+        is_elim = s1.eliminated[v] else #outOfBounds -> true;
+        is_deferred = match defer_var { #some(dv) -> dv == v, #none -> false };
+        if is_elim || is_deferred {
+          st' = s1;
+        } else {
+          pd = s1.pos_deg[v] else #outOfBounds -> 0;
+          nd = s1.neg_deg[v] else #outOfBounds -> 0;
+          if pd * nd != entry.score {
+            st' = s1;
+          } else {
+            match state_eliminate_var(s1, v) {
+              #err(e) -> {
+                err' = #some(e);
+              },
+              #ok(er) -> {
+                (s2, c_opt) = er;
+                st' = s2;
+                contra' = c_opt;
+              },
+            };
+          };
+        };
+      },
+    };
+  };
+  match main_res.err {
+    #some(e) -> #err(e),
+    #none -> match main_res.contra {
+      #some(c) -> #ok((main_res.st, #some(c))),
+      #none -> match defer_var {
+        #none -> #ok((main_res.st, #none)),
+        #some(dv) -> {
+          already = main_res.st.eliminated[dv] else #outOfBounds -> true;
+          if already { #ok((main_res.st, #none)) } else { state_eliminate_var(main_res.st, dv) }
+        },
+      },
+    },
+  }
+}

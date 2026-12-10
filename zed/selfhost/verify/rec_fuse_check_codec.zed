@@ -1,0 +1,266 @@
+//! Canonical deterministic binary codec and framed `Domain::Zir` BLAKE3 digest for [RecFuseCert]
+//! (`R4-02b/rec-fuse`).
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_codec.rs
+//!
+//! Layout: `b"ZEDVCERT"`, little-endian `u16` format version (`1`), `u8` kind tag (`KIND_REC_FUSE_CERT = 4`),
+//! `before_digest`, `after_digest`, bounded `steps` sequence (`MIN_STEP_ENCODED_BYTES = 76` anti-OOM floor),
+//! and trailing 32-byte `cert_digest`.
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{
+  Writer,
+  reader_count_min,
+  reader_digest,
+  reader_finish,
+  reader_header,
+  reader_new,
+  writer_count,
+  writer_digest,
+  writer_header,
+  writer_into_bytes,
+  writer_new,
+  writer_tag,
+  writer_u32v,
+};
+
+import verify.rec_fuse_check_codec_dec.{read_rec_fuse_step};
+
+import verify.rec_fuse_check_types.{
+  RecContainerFuseWitness,
+  RecDeforestWitness,
+  RecFuseCert,
+  RecFuseStep,
+  RecFuseWitness,
+};
+
+/// Result type of [decode_rec_fuse_cert].
+type DecodeRecFuseCertRes = #ok(RecFuseCert) | #err(CertError);
+
+/// Kind tag (`4`) of an encoded [RecFuseCert] inside `b"ZEDVCERT"`.
+///
+/// Mirrors `KIND_REC_FUSE_CERT`.
+///
+/// ## Returns
+/// Byte tag `4`.
+kind_rec_fuse_cert() -> int = 4;
+
+/// Framed `Domain::Zir` BLAKE3 domain-separation tag for [RecFuseCert].
+///
+/// Mirrors `REC_FUSE_CERT_HASH_TAG`.
+///
+/// ## Returns
+/// `"zed.verify.rec_fuse.cert.v1"`.
+rec_fuse_cert_hash_tag() -> Utf8String = "zed.verify.rec_fuse.cert.v1";
+
+/// Exact minimum encoded byte size of one [RecFuseStep] (`1` kind + `1` witness tag + `10` single-byte
+/// varints + `64` digest bytes = `76` bytes).
+///
+/// ## Returns
+/// Integer constant `76`.
+local min_step_encoded_bytes() -> int = 76;
+
+/// Returns a sentinel [RecFuseStep] for bounds-checked indexed fallbacks.
+///
+/// ## Returns
+/// Default zero-valued [RecFuseStep].
+default_rec_fuse_step() -> RecFuseStep = RecFuseStep(
+  kind: #recDeforest,
+  witness: #witDeforest(
+    RecDeforestWitness(
+      caller_func: 0,
+      caller_region: 0,
+      producer_func: 0,
+      consumer_func: 0,
+      producer_call: 0,
+      consumer_call: 0,
+      intermediate_value: 0,
+      consumer_list_slot: 0,
+      fused_theta: 0,
+      deforested_allocs: 0,
+    ),
+  ),
+  before_step_digest: digest_zero(),
+  after_step_digest: digest_zero(),
+);
+
+/// Computes the canonical framed `Domain::Zir` BLAKE3-256 digest committing
+/// `(before_digest, after_digest, steps)`.
+///
+/// Mirrors `crates/zed-verify/src/rec_fuse_check_codec.rs::compute_rec_fuse_cert_digest`.
+///
+/// ## Params
+/// - [cert]: Certificate whose body is committed.
+///
+/// ## Returns
+/// Canonical 32-byte BLAKE3-256 [Digest].
+compute_rec_fuse_cert_digest(cert: RecFuseCert) -> Digest {
+  payload = writer_into_bytes(write_cert_body(writer_new(), cert));
+  hasher_new(#zir).write_str(rec_fuse_cert_hash_tag()).write_bytes(payload).finish
+}
+
+/// Encodes [cert] into its unique canonical binary byte string.
+///
+/// Mirrors `crates/zed-verify/src/rec_fuse_check_codec.rs::encode_rec_fuse_cert`.
+///
+/// ## Params
+/// - [cert]: Certificate to encode.
+///
+/// ## Returns
+/// Canonical byte array (`0..=255`).
+encode_rec_fuse_cert(cert: RecFuseCert) -> [int] {
+  w0 = writer_header(kind_rec_fuse_cert());
+  w1 = write_cert_body(w0, cert);
+  writer_into_bytes(writer_digest(w1, cert.cert_digest))
+}
+
+/// Decodes a canonical [RecFuseCert] byte string with strict anti-OOM bounds.
+///
+/// Mirrors `crates/zed-verify/src/rec_fuse_check_codec.rs::decode_rec_fuse_cert`.
+///
+/// ## Params
+/// - [bytes]: Raw encoded byte array.
+///
+/// ## Returns
+/// `#ok(cert)` or `#err(CertError)` on malformed, truncated, or trailing-byte input.
+decode_rec_fuse_cert(bytes: [int]) -> DecodeRecFuseCertRes = match reader_header(
+  reader_new(bytes),
+  kind_rec_fuse_cert(),
+) {
+  #err(e) -> #err(e),
+  #ok(r0) -> match reader_digest(r0) {
+    #err(e) -> #err(e),
+    #ok(bd) -> match reader_digest(bd.reader) {
+      #err(e) -> #err(e),
+      #ok(ad) -> match reader_count_min(ad.reader, min_step_encoded_bytes()) {
+        #err(e) -> #err(e),
+        #ok(sc) -> {
+          // Decode exactly `sc.val` steps sequentially, short-circuiting on error.
+          st = loop i {
+            initial .cur = sc.reader;
+            initial .steps: [RecFuseStep] = [];
+            initial .err: #ok | #err(CertError) = #ok;
+            while i < sc.val && match err { #ok -> true, #err(_) -> false };
+            match read_rec_fuse_step(cur) {
+              #err(e) -> {
+                err' = #err(e);
+              },
+              #ok(sr) -> {
+                cur' = sr.reader;
+                steps' = steps.push(sr.step);
+              },
+            };
+          };
+          match st.err {
+            #err(e) -> #err(e),
+            #ok -> match reader_digest(st.cur) {
+              #err(e) -> #err(e),
+              #ok(cd) -> match reader_finish(cd.reader) {
+                #err(e) -> #err(e),
+                #ok -> #ok(
+                  RecFuseCert(
+                    before_digest: bd.digest,
+                    after_digest: ad.digest,
+                    steps: st.steps,
+                    cert_digest: cd.digest,
+                  ),
+                ),
+              },
+            },
+          }
+        },
+      },
+    },
+  },
+};
+
+/// Writes the canonical certificate body `(before_digest, after_digest, steps)`.
+///
+/// ## Params
+/// - [w]: Active writer.
+/// - [cert]: Certificate to serialize.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_cert_body(w: Writer, cert: RecFuseCert) -> Writer {
+  w0 = writer_digest(w, cert.before_digest);
+  w1 = writer_digest(w0, cert.after_digest);
+  w2 = writer_count(w1, cert.steps.len);
+  def_s = default_rec_fuse_step();
+  loop i {
+    initial .cur = w2;
+    while i < cert.steps.len;
+    step = cert.steps[i] else #outOfBounds -> def_s;
+    cur' = write_step(cur, step);
+  }.cur
+}
+
+/// Writes one [RecFuseStep] onto [w].
+///
+/// ## Params
+/// - [w]: Active writer.
+/// - [step]: Fusion step.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_step(w: Writer, step: RecFuseStep) -> Writer {
+  ktag = match step.kind { #recDeforest -> 0, #trmcStageFuse -> 1, #recContainerFuse -> 2 };
+  w0 = writer_tag(w, ktag);
+  w1 = write_witness(w0, step.witness);
+  w2 = writer_digest(w1, step.before_step_digest);
+  writer_digest(w2, step.after_step_digest)
+}
+
+/// Writes one [RecFuseWitness] variant onto [w].
+///
+/// ## Params
+/// - [w]: Active writer.
+/// - [witness]: Witness payload.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_witness(w: Writer, witness: RecFuseWitness) -> Writer = match witness {
+  #witDeforest(d) -> {
+    w0 = writer_tag(w, 0);
+    w1 = writer_u32v(writer_u32v(w0, d.caller_func), d.caller_region);
+    w2 = writer_u32v(writer_u32v(w1, d.producer_func), d.consumer_func);
+    w3 = writer_u32v(writer_u32v(w2, d.producer_call), d.consumer_call);
+    w4 = writer_u32v(writer_u32v(w3, d.intermediate_value), d.consumer_list_slot);
+    writer_u32v(writer_u32v(w4, d.fused_theta), d.deforested_allocs)
+  },
+  #witTrmcStage(t) -> {
+    w0 = writer_tag(w, 1);
+    w1 = writer_u32v(writer_u32v(w0, t.caller_func), t.caller_region);
+    w2 = writer_u32v(writer_u32v(w1, t.stage1_func), t.stage2_func);
+    w3 = writer_u32v(writer_u32v(w2, t.stage1_call), t.stage2_call);
+    w4 = writer_u32v(writer_u32v(w3, t.intermediate_value), t.hole_field_index);
+    writer_u32v(writer_u32v(w4, t.fused_theta), t.deforested_allocs)
+  },
+  #witContainer(c) -> write_container_witness(w, c),
+};
+
+/// Writes a [RecContainerFuseWitness] payload onto [w].
+///
+/// ## Params
+/// - [w]: Active writer.
+/// - [c]: Container fusion witness.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_container_witness(w: Writer, c: RecContainerFuseWitness) -> Writer {
+  stag = match c.sub_kind { #thetaStreamToFold -> 0, #reindexMapFold -> 1 };
+  w0 = writer_tag(writer_tag(w, 2), stag);
+  w1 = writer_u32v(writer_u32v(w0, c.caller_func), c.caller_region);
+  w2 = writer_u32v(writer_u32v(w1, c.producer_node), c.consumer_node);
+  w3 = writer_u32v(w2, c.intermediate_value);
+  w4 = match c.aux_node { #none -> writer_tag(w3, 0), #some(an) -> writer_u32v(writer_tag(w3, 1), an) };
+  w5 = writer_u32v(w4, c.fused_node);
+  w6 = writer_tag(w5, if c.is_affine_layout then 1 else 0);
+  w7 = writer_tag(w6, if c.uses_linear_stride then 1 else 0);
+  writer_u32v(w7, c.deforested_allocs)
+}

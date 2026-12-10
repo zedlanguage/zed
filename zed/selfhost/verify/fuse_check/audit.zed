@@ -1,0 +1,487 @@
+//! Independent post-replay RC, signature, allocation, and `Theta` identity audits for builder fusion steps.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/audit.rs 1-to-1. The forged-unique alias checks live in
+//! `audit_alias`; the linear hashing checks live in `audit_hash`.
+
+import ds.id.{fill_bools, ints_eq, set_bool};
+
+import hash.digest.{Digest, digest_eq};
+
+import intern.interner.{StringInterner};
+
+import verify.cert.{FusionCert, RewriteStep};
+
+import verify.codec_int.{arr_is_strictly_ascending};
+
+import verify.fuse_check.audit_alias.{check_forged_unique_aliases};
+
+import verify.fuse_check.audit_hash.{
+  check_fused_theta_identity_linear,
+  check_uninvolved_funcs_linear,
+  map_regions_to_funcs,
+};
+
+import verify.fuse_check.error.{FuseCheckError, replay_mismatch};
+
+import verify.fuse_check.guards.{first_impure_node};
+
+import verify.fuse_check.index_base.{collect_child_regions};
+
+import verify.fuse_check.replay_base.{ReplayedFusion};
+
+import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
+
+import verify.fuse_check.zir_eq.{node_empty, region_empty};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.arr.{get_int, sort_ints};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_verify.{verify_rc_balance};
+
+/// Validates the producer, consumer, and `step.matched` node sets against [before].
+///
+/// Mirrors `audit::validate_fusion_step_sets`: both sets must be non-empty, strictly ascending, in bounds,
+/// disjoint, and their sorted union must equal `step.matched`.
+///
+/// ## Params
+/// - [before]: Module before the step.
+/// - [step]: Certified [RewriteStep].
+/// - [fusion]: Its [FusionCert].
+///
+/// ## Returns
+/// `#ok` or the first `#err(FuseCheckError)`.
+validate_fusion_step_sets(before: ZirModule, step: RewriteStep, fusion: FusionCert) -> #ok
+  | #err(FuseCheckError) {
+  prods = fusion.producers;
+  conss = fusion.consumers;
+  if prods.len == 0 || conss.len == 0 {
+    return #err(#emptyFusionSet);
+  };
+  sorted_ok = arr_is_strictly_ascending(prods)
+    && arr_is_strictly_ascending(conss)
+    && arr_is_strictly_ascending(step.matched);
+  if !sorted_ok {
+    return #err(#unsortedNodeSet);
+  };
+  count = before.nodes.len;
+  // Producers are scanned before consumers, as in the Rust `chain`.
+  match first_out_of_bounds(prods ++ conss, count) {
+    #some(id) -> #err(#nodeOutOfBounds(id, count)),
+    #none -> match merge_disjoint(prods, conss) {
+      #err(e) -> #err(e),
+      #ok(union) -> if ints_eq(step.matched, union) { #ok } else { #err(#matchedSetMismatch) },
+    },
+  }
+}
+
+/// Returns the first `NodeId` of [ids] outside `[0, count)`.
+///
+/// ## Params
+/// - [ids]: Candidate `NodeId`s.
+/// - [count]: Node count of the module.
+///
+/// ## Returns
+/// `#some(id)` or `#none`.
+local first_out_of_bounds(ids: [int], count: int) -> #some(int) | #none = loop i {
+  initial hit: #some(int) | #none = #none;
+  while i < ids.len && hit is #none;
+  id = get_int(ids, i, -1);
+  hit' = if id < 0 || id >= count then #some(id) else #none;
+  hit
+};
+
+/// Merges two strictly ascending sets, rejecting a shared element.
+///
+/// ## Params
+/// - [prods]: Producer `NodeId`s.
+/// - [conss]: Consumer `NodeId`s.
+///
+/// ## Returns
+/// `#ok(union)` or `#err(#overlappingFusionSets(node))`.
+local merge_disjoint(prods: [int], conss: [int]) -> #ok([int]) | #err(FuseCheckError) {
+  empty: [int] = [];
+  merged = loop {
+    initial i = 0;
+    initial j = 0;
+    initial out = empty;
+    initial clash: #some(int) | #none = #none;
+    while i < prods.len && j < conss.len && clash is #none;
+    p = get_int(prods, i, -1);
+    c = get_int(conss, j, -1);
+    // Equal heads mean a node is both producer and consumer.
+    clash' = if p == c then #some(p) else #none;
+    out' = if p < c then out.push(p) else if p > c then out.push(c) else out;
+    i' = if p < c then i + 1 else i;
+    j' = if p > c then j + 1 else j;
+    (out, i, j, clash)
+  };
+  (out, i, j, clash) = merged;
+  match clash {
+    #some(n) -> #err(#overlappingFusionSets(n)),
+    #none -> #ok(out ++ prods.slice(i, prods.len) ++ conss.slice(j, conss.len)),
+  }
+}
+
+/// Verifies that function signatures are preserved identically across fusion.
+///
+/// Mirrors `audit::check_function_signatures`: the entry, the function count, every `exported` flag, and the
+/// parameter and result arities and types of every function body must match.
+///
+/// ## Params
+/// - [before]: Module before the step.
+/// - [after]: Module after the step.
+///
+/// ## Returns
+/// `#ok` or `#err(#signatureMismatch(func, reason))`.
+check_function_signatures(before: ZirModule, after: ZirModule) -> #ok | #err(FuseCheckError) {
+  same_entry = match before.entry {
+    #some(b) -> match after.entry { #some(a) -> a == b, #none -> false },
+    #none -> after.entry is #none,
+  };
+  // The reported function is `before.entry.or(after.entry).unwrap_or(FuncId(0))`.
+  entry_fid = match before.entry { #some(b) -> b, #none -> match after.entry { #some(a) -> a, #none -> 0 } };
+  if !same_entry {
+    return #err(#signatureMismatch(entry_fid, "module entry function changed"));
+  };
+  if before.funcs.len != after.funcs.len {
+    return #err(#signatureMismatch(0, "module function count changed"));
+  };
+  loop fid {
+    initial r: #ok | #err(FuseCheckError) = #ok;
+    while fid < before.funcs.len && r is #ok;
+    r' = check_one_signature(before, after, fid);
+    r
+  }
+}
+
+/// Compares the signature of function [fid] in [before] and [after].
+///
+/// ## Params
+/// - [before]: Module before the step.
+/// - [after]: Module after the step.
+/// - [fid]: `FuncId`.
+///
+/// ## Returns
+/// `#ok` or `#err(#signatureMismatch(fid, reason))`.
+local check_one_signature(before: ZirModule, after: ZirModule, fid: int) -> #ok | #err(FuseCheckError) {
+  bf = before.funcs[fid] else #outOfBounds -> #none;
+  af = after.funcs[fid] else #outOfBounds -> #none;
+  match bf {
+    #none -> #ok,
+    b -> match af {
+      #none -> #ok,
+      a -> if b.exported != a.exported {
+        #err(#signatureMismatch(fid, "function exported flag changed"))
+      } else {
+        // Bodies outside the region table are skipped, as the Rust `if let (Some, Some)` does.
+        b_ok = b.body >= 0 && b.body < before.regions.len;
+        a_ok = a.body >= 0 && a.body < after.regions.len;
+        if b_ok && a_ok { check_body_signature(before, after, fid, b.body, a.body) } else { #ok }
+      },
+    },
+  }
+}
+
+/// Compares parameter and result arities and types of two function body regions.
+///
+/// ## Params
+/// - [before]: Module before the step.
+/// - [after]: Module after the step.
+/// - [fid]: `FuncId` for diagnostics.
+/// - [brid]: Body `RegionId` in [before].
+/// - [arid]: Body `RegionId` in [after].
+///
+/// ## Returns
+/// `#ok` or `#err(#signatureMismatch(fid, reason))`.
+local check_body_signature(before: ZirModule, after: ZirModule, fid: int, brid: int, arid: int) -> #ok
+  | #err(FuseCheckError) {
+  br = before.regions[brid] else #outOfBounds -> region_empty();
+  ar = after.regions[arid] else #outOfBounds -> region_empty();
+  if br.params.len != ar.params.len || br.results.len != ar.results.len {
+    #err(#signatureMismatch(fid, "function parameter or result arity changed"))
+  } else if !types_match(before, br.params, after, ar.params) {
+    #err(#signatureMismatch(fid, "function parameter type changed"))
+  } else if !types_match(before, br.results, after, ar.results) {
+    #err(#signatureMismatch(fid, "function result type changed"))
+  } else { #ok }
+}
+
+/// `true` iff the edge-fact types of [bvals] and [avals] agree pairwise.
+///
+/// A missing edge fact compares equal only to another missing edge fact (`Option` equality).
+///
+/// ## Params
+/// - [b]: First module.
+/// - [bvals]: `ValueId`s in [b].
+/// - [a]: Second module.
+/// - [avals]: `ValueId`s in [a], zipped with [bvals].
+///
+/// ## Returns
+/// Pairwise type equality.
+local types_match(b: ZirModule, bvals: [int], a: ZirModule, avals: [int]) -> bool = loop i {
+  initial ok = true;
+  while i < bvals.len && i < avals.len && ok;
+  bv = get_int(bvals, i, -1);
+  av = get_int(avals, i, -1);
+  bf = if bv >= 0 then (b.edge_facts[bv] else #outOfBounds -> #none) else #none;
+  af = if av >= 0 then (a.edge_facts[av] else #outOfBounds -> #none) else #none;
+  ok' = match bf { #none -> af is #none, x -> match af { #none -> false, y -> zir_type_eq(x.ty, y.ty) } };
+  ok
+};
+
+/// Rejects any module containing a conflicting multi-use `#unique` value.
+///
+/// ## Params
+/// - [module]: Module to check.
+///
+/// ## Returns
+/// `#ok` or `#err(#forgedUniqueAlias(value))` for the smallest conflicting value.
+check_no_multi_use_unique(module: ZirModule) -> #ok | #err(FuseCheckError) {
+  multi = sort_ints(find_multi_use_unique_values(module));
+  if multi.len > 0 { #err(#forgedUniqueAlias(get_int(multi, 0, -1))) } else { #ok }
+}
+
+/// Runs RC planning and static ownership balance verification on [module].
+///
+/// Mirrors `audit::audit_rc_module` via `plan_module_rc` and `verify_rc_balance`.
+///
+/// ## Params
+/// - [module]: Module to audit.
+/// - [after]: `true` for the post-step module, which must also have no multi-use unique values.
+///
+/// ## Returns
+/// `#ok` or `#err(FuseCheckError)`.
+audit_rc_module(module: ZirModule, after: bool) -> #ok | #err(FuseCheckError) = match plan_module_rc(module) {
+  #err(e) -> #err(#rcImbalance(after, e)),
+  #ok(plan) -> match verify_rc_balance(module, plan) {
+    #err(e) -> #err(#rcImbalance(after, e)),
+    #ok -> if after { check_no_multi_use_unique(module) } else { #ok },
+  },
+};
+
+/// Audits [after] against [before], [fusion], and the independent [replayed] result.
+///
+/// Mirrors `audit::audit_after_module`.
+///
+/// ## Params
+/// - [before]: Module before the step.
+/// - [after]: Module after the step.
+/// - [fusion]: Certified [FusionCert].
+/// - [replayed]: Independent [ReplayedFusion].
+/// - [step_idx]: Certificate step index.
+/// - [after_hash]: Whole-module digest of [after].
+/// - [interner]: Symbol [StringInterner].
+///
+/// ## Returns
+/// `#ok` or the first `#err(FuseCheckError)`.
+audit_after_module(
+  before: ZirModule,
+  after: ZirModule,
+  fusion: FusionCert,
+  replayed: ReplayedFusion,
+  step_idx: int,
+  after_hash: Digest,
+  interner: StringInterner,
+) -> #ok | #err(FuseCheckError) {
+  fused = fusion.fused;
+  if fused < 0 || fused >= after.nodes.len {
+    return #err(#invalidFusedNode(fused, "fused node ID is out of bounds in after module"));
+  };
+  nd = after.nodes[fused] else #outOfBounds -> node_empty();
+  match nd.kind {
+    #theta(after_body) -> match first_impure_node(after, fused) {
+      #some(imp) -> #err(#impureBarrier(imp)),
+      #none -> audit_fused_body(before, after, fusion, replayed, step_idx, after_hash, interner, after_body),
+    },
+    _ -> #err(#invalidFusedNode(fused, "fused node is not a Theta loop")),
+  }
+}
+
+/// Runs the post-classification audits of [audit_after_module] on fused body [after_body].
+///
+/// ## Params
+/// - [before]: Module before the step.
+/// - [after]: Module after the step.
+/// - [fusion]: Certified [FusionCert].
+/// - [replayed]: Independent [ReplayedFusion].
+/// - [step_idx]: Certificate step index.
+/// - [after_hash]: Whole-module digest of [after].
+/// - [interner]: Symbol [StringInterner].
+/// - [after_body]: Body `RegionId` of the fused `Theta`.
+///
+/// ## Returns
+/// `#ok` or the first `#err(FuseCheckError)`.
+local audit_fused_body(
+  before: ZirModule,
+  after: ZirModule,
+  fusion: FusionCert,
+  replayed: ReplayedFusion,
+  step_idx: int,
+  after_hash: Digest,
+  interner: StringInterner,
+  after_body: int,
+) -> #ok | #err(FuseCheckError) {
+  fused = fusion.fused;
+  touched = compute_touched_funcs(before, fusion);
+  r1 = check_uninvolved_funcs_linear(before, after, touched, interner);
+  if r1 is #err {
+    return r1;
+  };
+  r2 = check_forged_unique_aliases(after, replayed, fused, after_body);
+  if r2 is #err {
+    return r2;
+  };
+  match alpha_hash_module(replayed.module, interner) {
+    #err(e) -> #err(#invalidZir(e)),
+    rh -> {
+      r3 = check_allocation_inflation(before, after, replayed.module);
+      same = digest_eq(rh, after_hash);
+      // Non-affine tampering is only checked when the layouts disagree.
+      r4 = if r3 is #ok && !replayed.is_affine_layout && !same {
+        check_non_affine_tampering(after, after_body, replayed, fused)
+      } else { r3 };
+      r5 = if r4 is #ok {
+        check_fused_theta_identity_linear(
+          after,
+          after_body,
+          fused,
+          touched,
+          replayed,
+          rh,
+          after_hash,
+          interner,
+        )
+      } else { r4 };
+      if r5 is #ok && !same {
+        #err(replay_mismatch(step_idx, "after module does not match independent fusion replay"))
+      } else { r5 }
+    },
+  }
+}
+
+/// Marks every function containing a certificate producer or consumer.
+///
+/// ## Params
+/// - [before]: Module before the step.
+/// - [fusion]: Certified [FusionCert].
+///
+/// ## Returns
+/// Per-`FuncId` involvement flags.
+local compute_touched_funcs(before: ZirModule, fusion: FusionCert) -> [bool] {
+  reg_func = map_regions_to_funcs(before);
+  ids = fusion.producers ++ fusion.consumers;
+  loop i {
+    initial touched = fill_bools(before.funcs.len, false);
+    while i < ids.len;
+    id = get_int(ids, i, -1);
+    // The region's owning function is `-1` when unmapped.
+    fid = if id >= 0 && id < before.nodes.len {
+      nd = before.nodes[id] else #outOfBounds -> node_empty();
+      get_int(reg_func, nd.region, -1)
+    } else { -1 };
+    touched' = if fid >= 0 then set_bool(touched, fid, true) else touched;
+    touched
+  }
+}
+
+/// Rejects a step whose container allocations exceed both the input and the replay.
+///
+/// ## Params
+/// - [before]: Module before the step.
+/// - [after]: Module after the step.
+/// - [replayed]: Replayed module.
+///
+/// ## Returns
+/// `#ok` or `#err(#allocationInflation(before_allocs, after_allocs))`.
+local check_allocation_inflation(before: ZirModule, after: ZirModule, replayed: ZirModule) -> #ok
+  | #err(FuseCheckError) {
+  before_allocs = count_container_allocs(before);
+  after_allocs = count_container_allocs(after);
+  replayed_allocs = count_container_allocs(replayed);
+  if after_allocs > replayed_allocs && after_allocs > before_allocs {
+    #err(#allocationInflation(before_allocs, after_allocs))
+  } else { #ok }
+}
+
+/// Counts `ArrayMake`, `MapMake`, `SetMake`, and `SeqMake` primitive nodes.
+///
+/// ## Params
+/// - [module]: Module to scan.
+///
+/// ## Returns
+/// Container allocation count.
+local count_container_allocs(module: ZirModule) -> int = loop i {
+  initial n = 0;
+  while i < module.nodes.len;
+  nd = module.nodes[i] else #outOfBounds -> node_empty();
+  hit = match nd.kind {
+    #prim(op) -> match op {
+      #arrayMake -> true,
+      #mapMake -> true,
+      #setMake -> true,
+      #seqMake -> true,
+      _ -> false,
+    },
+    _ -> false,
+  };
+  n' = if hit then n + 1 else n;
+  n
+};
+
+/// Rejects replacement of a replayed non-affine (XOR swizzle or call) body by linear stride arithmetic.
+local check_non_affine_tampering(
+  after: ZirModule,
+  after_body: int,
+  replayed: ReplayedFusion,
+  fused_nid: int,
+) -> #ok | #err(FuseCheckError) {
+  rm = replayed.module;
+  rep_has_xor = loop i {
+    initial any = false;
+    while i < replayed.fused_thetas.len && !any;
+    tn = get_int(replayed.fused_thetas, i, -1);
+    nd = if tn >= 0 then (rm.nodes[tn] else #outOfBounds -> node_empty()) else node_empty();
+    any' = match nd.kind { #theta(body) -> region_has_non_affine_op(rm, body), _ -> false };
+    any
+  };
+  if rep_has_xor && !region_has_non_affine_op(after, after_body) {
+    #err(
+      #nonAffineLayoutViolation(
+        fused_nid,
+        "Entry-10 non-affine XOR swizzle was replaced with linear stride arithmetic",
+      ),
+    )
+  } else { #ok }
+}
+
+/// `true` iff the region tree under [root] contains a `BitXor` primitive or an `Apply` node.
+local region_has_non_affine_op(module: ZirModule, root: int) -> bool = loop {
+  initial stack: [int] = [root];
+  initial found = false;
+  while stack.len > 0 && !found;
+  rid = get_int(stack, stack.len - 1, -1);
+  rest = stack.slice(0, stack.len - 1);
+  reg = if rid >= 0 then (module.regions[rid] else #outOfBounds -> region_empty()) else region_empty();
+  // Scan the region's nodes, pushing child regions until a non-affine node is found.
+  scan = loop k {
+    initial st = rest;
+    initial hit = false;
+    while k < reg.nodes.len && !hit;
+    nid = get_int(reg.nodes, k, -1);
+    nd = if nid >= 0 then (module.nodes[nid] else #outOfBounds -> node_empty()) else node_empty();
+    hit' = match nd.kind { #prim(op) -> op is #bitXor, #apply(_) -> true, _ -> false };
+    st' = st ++ collect_child_regions(module, nid);
+    (st, hit)
+  };
+  (st, hit) = scan;
+  stack' = st;
+  found' = hit;
+  found
+};

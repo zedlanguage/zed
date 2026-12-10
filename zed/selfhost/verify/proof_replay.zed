@@ -1,0 +1,332 @@
+//! Canonical `zed.proof` artifact, `--replay-only` verifier, and `zed.pins` checker facade.
+//!
+//! Mirrors: crates/zed-verify/src/proof_replay.rs, exposing all normative constants and primary entrypoints
+//! for binary/text codecs, pin checks, cold-cache replay, and `O(1)` interface-pinned `ProofArtifactCache`
+//! reuse.
+
+import verify.proof_replay.cache_key.{
+  proof_artifact_build,
+  proof_cache_key_digest,
+  proof_cache_key_from_provider,
+  proof_cache_key_is_canonical,
+  proof_cache_key_new,
+};
+
+import verify.proof_replay.codec.{decode_proof_artifact, encode_proof_artifact, proof_artifact_digest};
+
+import verify.proof_replay.context.{ReplayContext, replay_context_new};
+
+import verify.proof_replay.pin.{format_proof_pin, parse_proof_pin, verify_proof_pin};
+
+import verify.proof_replay.text_codec.{decode_proof_artifact_text, encode_proof_artifact_text};
+
+import verify.proof_replay.types.{
+  ProofCacheKey,
+  ProofPinLine,
+  ProofSubjectBinding,
+  ReplayError,
+  ReplayReport,
+  WitnessBlock,
+  WitnessKind,
+  ZedProofArtifact,
+  kind_proof_artifact,
+  max_key_digests,
+  max_pin_package_bytes,
+  max_proof_subjects,
+  max_proof_witnesses,
+  max_witness_payload_bytes,
+  proof_artifact_hash_tag,
+  proof_artifact_text_header,
+  proof_cache_key_hash_tag,
+  proof_kernel_version,
+  witness_block_digest,
+  witness_block_hash_tag,
+  witness_block_new,
+};
+
+import verify.proof_replay.verify.{
+  ProofArtifactCache,
+  proof_artifact_cache_from_verified,
+  proof_artifact_cache_lookup_key,
+  verify_proof_artifact_replay_only,
+};
+
+import verify.cert_error.{CertError};
+
+import hash.digest.{Digest};
+
+/// Returns `KIND_PROOF_ARTIFACT = 11`.
+///
+/// ## Returns
+/// Binary certificate kind tag `11`.
+replay_kind_proof_artifact() -> int = kind_proof_artifact();
+
+/// Returns `PROOF_ARTIFACT_HASH_TAG`.
+///
+/// ## Returns
+/// `"zed.verify.proof_replay.artifact.v1"`.
+replay_proof_artifact_hash_tag() -> Utf8String = proof_artifact_hash_tag();
+
+/// Returns `PROOF_CACHE_KEY_HASH_TAG`.
+///
+/// ## Returns
+/// `"zed.verify.proof_replay.cache_key.v1"`.
+replay_proof_cache_key_hash_tag() -> Utf8String = proof_cache_key_hash_tag();
+
+/// Returns `WITNESS_BLOCK_HASH_TAG`.
+///
+/// ## Returns
+/// `"zed.verify.proof_replay.witness.v1"`.
+replay_witness_block_hash_tag() -> Utf8String = witness_block_hash_tag();
+
+/// Returns `PROOF_ARTIFACT_TEXT_HEADER`.
+///
+/// ## Returns
+/// `"zed.proof v1"`.
+replay_proof_artifact_text_header() -> Utf8String = proof_artifact_text_header();
+
+/// Returns `PROOF_KERNEL_VERSION = 1`.
+///
+/// ## Returns
+/// Kernel version `1`.
+replay_proof_kernel_version() -> int = proof_kernel_version();
+
+/// Returns `MAX_PROOF_SUBJECTS = 65536`.
+///
+/// ## Returns
+/// `65536`.
+replay_max_proof_subjects() -> int = max_proof_subjects();
+
+/// Returns `MAX_PROOF_WITNESSES = 65536`.
+///
+/// ## Returns
+/// `65536`.
+replay_max_proof_witnesses() -> int = max_proof_witnesses();
+
+/// Returns `MAX_KEY_DIGESTS = 4096`.
+///
+/// ## Returns
+/// `4096`.
+replay_max_key_digests() -> int = max_key_digests();
+
+/// Returns `MAX_WITNESS_PAYLOAD_BYTES = 16777216`.
+///
+/// ## Returns
+/// `16777216`.
+replay_max_witness_payload_bytes() -> int = max_witness_payload_bytes();
+
+/// Returns `MAX_PIN_PACKAGE_BYTES = 256`.
+///
+/// ## Returns
+/// `256`.
+replay_max_pin_package_bytes() -> int = max_pin_package_bytes();
+
+/// Builds a canonical content-addressed `ZedProofArtifact` from subject/witness triples.
+///
+/// ## Params
+/// - [kernel_version]: Proof kernel version.
+/// - [entries]: Array of `(subject_digest, cache_key, witness_block)`.
+///
+/// ## Returns
+/// `#ok(ZedProofArtifact)` or `#err(ReplayError)`.
+replay_build_artifact(kernel_version: int, entries: [(Digest, ProofCacheKey, WitnessBlock)]) -> #ok(
+  ZedProofArtifact,
+)
+  | #err(ReplayError) = proof_artifact_build(kernel_version, entries);
+
+/// Computes the canonical `Domain::Cert` BLAKE3 digest of [artifact].
+///
+/// ## Params
+/// - [artifact]: Proof artifact.
+///
+/// ## Returns
+/// 32-byte `Digest`.
+replay_artifact_digest(artifact: ZedProofArtifact) -> Digest = proof_artifact_digest(artifact);
+
+/// Computes the content-addressed digest of a witness block.
+///
+/// ## Params
+/// - [kind]: Witness kind.
+/// - [payload]: Encoded certificate payload bytes.
+///
+/// ## Returns
+/// 32-byte `Digest`.
+replay_witness_digest(kind: WitnessKind, payload: [int]) -> Digest = witness_block_digest(kind, payload);
+
+/// Encodes [artifact] into canonical binary `b"ZEDVCERT"` bytes.
+///
+/// ## Params
+/// - [artifact]: Proof artifact.
+///
+/// ## Returns
+/// Encoded byte array.
+replay_encode_artifact(artifact: ZedProofArtifact) -> [int] = encode_proof_artifact(artifact);
+
+/// Decodes canonical binary `b"ZEDVCERT"` bytes into a `ZedProofArtifact`.
+///
+/// ## Params
+/// - [bytes]: Encoded bytes.
+///
+/// ## Returns
+/// `#ok(ZedProofArtifact)` or `#err(CertError)`.
+replay_decode_artifact(bytes: [int]) -> #ok(ZedProofArtifact) | #err(CertError) = decode_proof_artifact(
+  bytes,
+);
+
+/// Encodes [artifact] into canonical `zed.proof v1` text.
+///
+/// ## Params
+/// - [artifact]: Proof artifact.
+///
+/// ## Returns
+/// Canonical UTF-8 text.
+replay_encode_text(artifact: ZedProofArtifact) -> Utf8String = encode_proof_artifact_text(artifact);
+
+/// Decodes canonical `zed.proof v1` text into a `ZedProofArtifact`.
+///
+/// ## Params
+/// - [text]: Canonical UTF-8 text.
+///
+/// ## Returns
+/// `#ok(ZedProofArtifact)` or `#err(ReplayError)`.
+replay_decode_text(text: Utf8String) -> #ok(ZedProofArtifact)
+  | #err(ReplayError) = decode_proof_artifact_text(text);
+
+/// Formats a canonical `zed.pins` `proof <blake3> <pkg>` line.
+///
+/// ## Params
+/// - [digest]: Artifact digest.
+/// - [package]: Pinned package name.
+///
+/// ## Returns
+/// `#ok(Utf8String)` or `#err(ReplayError)`.
+replay_format_pin(digest: Digest, package: Utf8String) -> #ok(Utf8String)
+  | #err(ReplayError) = format_proof_pin(digest, package);
+
+/// Parses a `zed.pins` `proof <blake3> <pkg>` line strictly.
+///
+/// ## Params
+/// - [line]: Raw pin line.
+///
+/// ## Returns
+/// `#ok(ProofPinLine)` or `#err(ReplayError)`.
+replay_parse_pin(line: Utf8String) -> #ok(ProofPinLine) | #err(ReplayError) = parse_proof_pin(line);
+
+/// Verifies [artifact] against a `zed.pins` pin line.
+///
+/// ## Params
+/// - [artifact]: Proof artifact.
+/// - [pin_line]: Pin line string.
+///
+/// ## Returns
+/// `#ok(ProofPinLine)` or `#err(ReplayError)`.
+replay_verify_pin(artifact: ZedProofArtifact, pin_line: Utf8String) -> #ok(ProofPinLine)
+  | #err(ReplayError) = verify_proof_pin(artifact, pin_line);
+
+/// Creates a default fail-closed `ReplayContext`.
+///
+/// ## Returns
+/// Fresh `ReplayContext`.
+replay_new_context() -> ReplayContext = replay_context_new();
+
+/// Verifies [artifact] cold-cache under `--replay-only`.
+///
+/// ## Params
+/// - [artifact]: Proof artifact.
+/// - [ctx]: External verification context.
+///
+/// ## Returns
+/// `#ok(ReplayReport)` or `#err(ReplayError)`.
+replay_verify_only(artifact: ZedProofArtifact, ctx: ReplayContext) -> #ok(ReplayReport)
+  | #err(ReplayError) = verify_proof_artifact_replay_only(artifact, ctx);
+
+/// Verifies [artifact] and constructs an `O(1)` lookup `ProofArtifactCache`.
+///
+/// ## Params
+/// - [artifact]: Proof artifact.
+/// - [ctx]: External verification context.
+///
+/// ## Returns
+/// `#ok((ProofArtifactCache, ReplayReport))` or `#err(ReplayError)`.
+replay_build_cache(artifact: ZedProofArtifact, ctx: ReplayContext) -> #ok((ProofArtifactCache, ReplayReport))
+  | #err(ReplayError) = proof_artifact_cache_from_verified(artifact, ctx);
+
+/// Looks up a verified `(binding, witness)` by interface-pinned [key].
+///
+/// ## Params
+/// - [cache]: Verified `ProofArtifactCache`.
+/// - [key]: Interface-pinned `ProofCacheKey`.
+///
+/// ## Returns
+/// `#some((ProofSubjectBinding, WitnessBlock))` or `#none`.
+replay_cache_lookup(cache: ProofArtifactCache, key: ProofCacheKey) -> #some(
+  (ProofSubjectBinding, WitnessBlock),
+)
+  | #none = proof_artifact_cache_lookup_key(cache, key);
+
+/// Constructs a canonical `ProofCacheKey` directly.
+///
+/// ## Params
+/// - [obligation_hash]: Obligation digest.
+/// - [kernel_version]: Proof kernel version.
+/// - [decides_digests]: Referenced `@decides` signature digests.
+/// - [interface_digests]: Referenced `interface` signature digests.
+///
+/// ## Returns
+/// Canonical `ProofCacheKey`.
+replay_cache_key(
+  obligation_hash: Digest,
+  kernel_version: int,
+  decides_digests: [Digest],
+  interface_digests: [Digest],
+) -> ProofCacheKey = proof_cache_key_new(obligation_hash, kernel_version, decides_digests, interface_digests);
+
+/// Constructs a provider-pinned `ProofCacheKey` ignoring private [provider_impl_digest].
+///
+/// ## Params
+/// - [obligation_hash]: Obligation digest.
+/// - [decides_digests]: Referenced `@decides` digests.
+/// - [interface_digests]: Referenced `interface` digests.
+/// - [provider_impl_digest]: Private provider implementation digest (deliberately ignored).
+///
+/// ## Returns
+/// Canonical `ProofCacheKey`.
+replay_cache_key_provider(
+  obligation_hash: Digest,
+  decides_digests: [Digest],
+  interface_digests: [Digest],
+  provider_impl_digest: Digest,
+) -> ProofCacheKey = proof_cache_key_from_provider(
+  obligation_hash,
+  decides_digests,
+  interface_digests,
+  provider_impl_digest,
+);
+
+/// Checks whether [key] has strictly ascending, duplicate-free digest arrays.
+///
+/// ## Params
+/// - [key]: Cache key to inspect.
+///
+/// ## Returns
+/// `true` iff canonical.
+replay_cache_key_canonical(key: ProofCacheKey) -> bool = proof_cache_key_is_canonical(key);
+
+/// Computes the canonical BLAKE3 digest of [key].
+///
+/// ## Params
+/// - [key]: Cache key.
+///
+/// ## Returns
+/// 32-byte `Digest`.
+replay_cache_key_hash(key: ProofCacheKey) -> Digest = proof_cache_key_digest(key);
+
+/// Constructs a content-addressed `WitnessBlock` from [kind] and [payload].
+///
+/// ## Params
+/// - [kind]: Witness kind.
+/// - [payload]: Encoded certificate bytes.
+///
+/// ## Returns
+/// Populated `WitnessBlock`.
+replay_witness_block(kind: WitnessKind, payload: [int]) -> WitnessBlock = witness_block_new(kind, payload);

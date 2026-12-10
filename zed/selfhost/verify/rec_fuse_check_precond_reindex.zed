@@ -1,0 +1,393 @@
+//! Independent precondition verifier for `#reindexMapFold`, including the normative Entry-10 `is_affine`
+//! non-affine XOR swizzle guard, structural cert-to-body binding, and runtime `Map(_, Int)` value totality.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_precond_reindex.rs
+
+import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty};
+
+import verify.rec_fuse_check_emit.{node_inputs_or_empty, node_outputs_or_empty};
+
+import verify.rec_fuse_check_precond.{
+  PrecondCtx,
+  classify_region_effect,
+  region_has_metadata,
+  region_uses_val_except,
+};
+
+import verify.rec_fuse_check_precond_fold.{ExtractedFoldTheta, extract_array_fold_theta, match_gt_zero_node};
+
+import verify.rec_fuse_check_precond_pair.{PrecondUnitRes, gamma_branches_or_empty};
+
+import verify.rec_fuse_check_precond_prim.{OptNodeId, value_def_empty};
+
+import verify.rec_fuse_check_reindex_bind.{verify_reindex_cert_and_key_fn};
+
+import verify.rec_fuse_check_reindex_int.{verify_reindex_map_and_init_pure_int};
+
+import verify.rec_fuse_check_types.{
+  RecContainerFuseWitness,
+  RecFuseCheckError,
+  RecFuseWitness,
+  StepNodeErr,
+  StepValueErr,
+  err_fail,
+  err_impure,
+  err_witness,
+};
+
+import zir.arr.{OptInt, get_int};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.remap.{ZirInjectivityCert, node_remap_is_affine_layout_bijection, node_remap_is_layout_bijection};
+
+import zir.remap_validate.{zir_cert_verify_structure};
+
+/// Verified plan for `#reindexMapFold`.
+///
+/// Mirrors `rec_fuse_check_precond_reindex::ReindexMapPlan`.
+struct ReindexMapPlan {
+  caller_func: FuncId,
+  caller_region: RegionId,
+  reindex_node: NodeId,
+  drop_key_fn_node: OptNodeId,
+  map_vals_node: NodeId,
+  src_map_val: ValueId,
+}
+
+/// Result of verifying a `#reindexMapFold` plan.
+type ReindexMapPlanRes = #ok(ReindexMapPlan) | #err(RecFuseCheckError);
+
+/// Verified bijection inputs and certificate from [verify_bijection_and_affine_guard].
+local struct BijectionHit { src_map_val: ValueId, key_fn_val: ValueId, cert: ZirInjectivityCert }
+
+/// Verified `key_fn` lambda handle and body region.
+local struct KeyFnHit { kf_node: NodeId, kf_body: RegionId }
+
+/// Returns `true` iff [v] has static edge-fact type `#int`.
+local val_is_int_ty(m: ZirModule, v: ValueId) -> bool = match zir_edge_fact(m, v) {
+  #some(ef) -> match ef.ty { #int -> true, _ -> false },
+  #none -> false,
+};
+
+/// Verifies `Reindex -> MapValues` wiring, single-use intermediate, bijective cert, and Entry-10
+/// `is_affine_layout` / `uses_linear_stride` guard.
+local verify_bijection_and_affine_guard(
+  m: ZirModule,
+  remap_index: [OptInt],
+  caller_region: RegionId,
+  producer_node: NodeId,
+  consumer_node: NodeId,
+  intermediate_value: ValueId,
+  is_affine_layout: bool,
+  uses_linear_stride: bool,
+  use_counts: [int],
+  step_index: int,
+) -> #ok(BijectionHit) | #err(RecFuseCheckError) {
+  nodes_ok = producer_node >= 0
+    && producer_node < m.nodes.len
+    && consumer_node >= 0
+    && consumer_node < m.nodes.len
+    && {
+      p = m.nodes[producer_node] else #outOfBounds -> node_empty();
+      c = m.nodes[consumer_node] else #outOfBounds -> node_empty();
+      pk = match p.kind { #prim(#reindex) -> true, _ -> false };
+      ck = match c.kind { #prim(#mapValues) -> true, _ -> false };
+      p.region == caller_region && c.region == caller_region && pk && ck
+    };
+  p_ins = node_inputs_or_empty(m, producer_node);
+  p_outs = node_outputs_or_empty(m, producer_node);
+  c_ins = node_inputs_or_empty(m, consumer_node);
+  wiring_ok = p_ins.len == 2
+    && p_outs.len == 1
+    && get_int(p_outs, 0, -1) == intermediate_value
+    && c_ins.len == 1
+    && get_int(c_ins, 0, -1) == intermediate_value;
+  if !nodes_ok || !wiring_ok {
+    #err(err_witness(step_index, "invalid Reindex -> MapValues wiring or injectivity cert"))
+  } else {
+    match remap_index[producer_node] else #outOfBounds -> #none {
+      #none -> #err(err_witness(step_index, "invalid Reindex -> MapValues wiring or injectivity cert")),
+      #some(ridx) -> match m.remaps[ridx] {
+        #outOfBounds -> #err(
+          err_witness(step_index, "invalid Reindex -> MapValues wiring or injectivity cert"),
+        ),
+        info -> {
+          op_ok = match info.op { #reindex(rm) -> !rm.has_val_fn, _ -> false };
+          match info.cert {
+            #none -> #err(err_witness(step_index, "invalid Reindex -> MapValues wiring or injectivity cert")),
+            #some(cert) -> if !op_ok
+              || !node_remap_is_layout_bijection(info)
+              || !zir_cert_verify_structure(cert) {
+              #err(err_witness(step_index, "invalid Reindex -> MapValues wiring or injectivity cert"))
+            } else {
+              actual_affine = node_remap_is_affine_layout_bijection(info);
+              if uses_linear_stride && !actual_affine || is_affine_layout != actual_affine {
+                #err(#nonAffineSwizzleStride(StepNodeErr(step_index:, node: producer_node)))
+              } else if get_int(use_counts, intermediate_value, 0) != 1 {
+                #err(#intermediateEscapes(StepValueErr(step_index:, value: intermediate_value)))
+              } else {
+                #ok(
+                  BijectionHit(src_map_val: get_int(p_ins, 0, -1), key_fn_val: get_int(p_ins, 1, -1), cert:),
+                )
+              }
+            },
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Verifies `Map(_, Int)` source type, `TotalPure` `key_fn` lambda, and cert-to-body binding.
+local verify_src_map_and_key_fn(
+  ctx: PrecondCtx,
+  producer_node: NodeId,
+  src_map_val: ValueId,
+  key_fn_val: ValueId,
+  cert: ZirInjectivityCert,
+  step_index: int,
+) -> #ok(KeyFnHit) | #err(RecFuseCheckError) {
+  m = ctx.module;
+  src_ok = match zir_edge_fact(m, src_map_val) {
+    #some(ef) -> match ef.ty { #map(_, #int) -> true, _ -> false },
+    #none -> false,
+  };
+  if !src_ok { #err(err_witness(step_index, "ReindexMapFold requires Map(_, Int) source")) } else {
+    kvd = m.values[key_fn_val] else #outOfBounds -> value_def_empty();
+    match kvd.origin {
+      #nodeOutput(kf_node, 0) -> match (m.nodes[kf_node] else #outOfBounds -> node_empty()).kind {
+        #lambda(kf_body, param_count, result_count) -> match classify_region_effect(
+          m,
+          ctx.func_impure,
+          kf_body,
+          #none,
+          [],
+        ) {
+          #err(node) -> #err(err_impure(step_index, node)),
+          #ok(kf_eff) -> if param_count != 1 && param_count != 2
+            || result_count != 1
+            || kf_eff != #totalPure {
+            #err(err_fail(step_index, "Reindex key_fn must be TotalPure with arity 1 or 2 and 1 result"))
+          } else if !verify_reindex_cert_and_key_fn(m, kf_node, kf_body, param_count, cert, ctx.interner) {
+            #err(
+              err_witness(
+                step_index,
+                "Reindex injectivity cert digest or structural key_fn binding mismatch",
+              ),
+            )
+          } else { #ok(KeyFnHit(kf_node:, kf_body:)) },
+        },
+        _ -> #err(err_impure(step_index, producer_node)),
+      },
+      _ -> #err(err_impure(step_index, producer_node)),
+    }
+  }
+}
+
+/// Checks that the extracted fold body's combiner is a single commutative `Int` op (`Add`/`Mul`/`BitXor`).
+local check_commutative_comb_node(m: ZirModule, cons: ExtractedFoldTheta) -> bool {
+  nvd = m.values[cons.next_acc] else #outOfBounds -> value_def_empty();
+  match nvd.origin {
+    #nodeOutput(comb_n, 0) -> {
+      cins = node_inputs_or_empty(m, comb_n);
+      cnd = m.nodes[comb_n] else #outOfBounds -> node_empty();
+      is_comm = match cnd.kind {
+        #prim(#add) -> true,
+        #prim(#mul) -> true,
+        #prim(#bitXor) -> true,
+        _ -> false,
+      };
+      pair_ok = cins.len == 2
+        && (get_int(cins, 0, -1) == cons.acc_param && get_int(cins, 1, -1) == cons.elem_val
+          || get_int(cins, 0, -1) == cons.elem_val && get_int(cins, 1, -1) == cons.acc_param);
+      breg = m.regions[cons.body] else #outOfBounds -> region_empty();
+      breg.nodes.len == 5
+        && cnd.region == cons.body
+        && val_is_int_ty(m, cons.acc_param)
+        && val_is_int_ty(m, cons.elem_val)
+        && val_is_int_ty(m, cons.next_acc)
+        && is_comm
+        && pair_ok
+        && !region_uses_val_except(m, cons.body, cons.acc_param, #some(comb_n))
+        && !region_uses_val_except(m, cons.body, cons.elem_val, #some(comb_n))
+    },
+    _ -> false,
+  }
+}
+
+/// Verifies that `MapValues` output feeds only a commutative/associative exact-`Int` fold (`Add`, `Mul`,
+/// `BitXor`) and returns its `init_acc` value.
+local verify_commutative_int_fold_consumer(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  caller_region: RegionId,
+  vals_out: ValueId,
+  fold_gamma: NodeId,
+  use_counts: [int],
+) -> OptNodeId {
+  if fold_gamma < 0 || fold_gamma >= m.nodes.len { #none } else {
+    g_node = m.nodes[fold_gamma] else #outOfBounds -> node_empty();
+    match g_node.kind {
+      #gamma(branches) -> {
+        brs = gamma_branches_or_empty(m, branches);
+        g_ins = node_inputs_or_empty(m, fold_gamma);
+        if g_node.region != caller_region
+          || brs.len != 2
+          || g_ins.len != 4
+          || get_int(g_ins, 1, -1) != vals_out { #none } else {
+          lvd = m.values[get_int(g_ins, 2, -1)] else #outOfBounds -> value_def_empty();
+          len_ok = match lvd.origin {
+            #nodeOutput(ln, 0) -> {
+              lnd = m.nodes[ln] else #outOfBounds -> node_empty();
+              lins = node_inputs_or_empty(m, ln);
+              is_alen = match lnd.kind { #prim(#arrayLen) -> true, _ -> false };
+              lnd.region == caller_region && is_alen && lins.len == 1 && get_int(lins, 0, -1) == vals_out
+            },
+            _ -> false,
+          };
+          empty_reg = m.regions[get_int(brs, 0, -1)] else #outOfBounds -> region_empty();
+          guard_ok = match match_gt_zero_node(m, get_int(g_ins, 0, -1), get_int(g_ins, 2, -1)) {
+            #some(gn) -> (m.nodes[gn] else #outOfBounds -> node_empty()).region == caller_region,
+            #none -> false,
+          };
+          hdr_ok = len_ok
+            && get_int(use_counts, vals_out, 0) == 2
+            && guard_ok
+            && empty_reg.nodes.len == 0
+            && empty_reg.results.len == 1
+            && empty_reg.params.len >= 3
+            && get_int(empty_reg.results, 0, -1) == get_int(empty_reg.params, 2, -2);
+          if !hdr_ok { #none } else {
+            match extract_array_fold_theta(m, region_orders, get_int(brs, 1, -1), use_counts) {
+              #none -> #none,
+              #some(cons) -> if check_commutative_comb_node(m, cons) { #some(get_int(g_ins, 3, -1)) } else {
+                #none
+              },
+            }
+          }
+        }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Verifies the commutative exact-`Int` fold consumer and runtime `Map(_, Int)` + `init_acc` totality.
+local verify_fold_and_runtime_int(
+  ctx: PrecondCtx,
+  caller_region: RegionId,
+  src_map_val: ValueId,
+  vals_out: ValueId,
+  fold_node: NodeId,
+  step_index: int,
+) -> PrecondUnitRes {
+  match verify_commutative_int_fold_consumer(
+    ctx.module,
+    ctx.region_orders,
+    caller_region,
+    vals_out,
+    fold_node,
+    ctx.use_counts,
+  ) {
+    #none -> #err(err_fail(step_index, "MapValues output must feed only a commutative exact-Int reduction")),
+    #some(init_acc) -> if !verify_reindex_map_and_init_pure_int(
+      ctx.module,
+      caller_region,
+      src_map_val,
+      init_acc,
+      ctx.remap_index,
+    ) {
+      #err(err_fail(step_index, "Reindex source map values and fold init accumulator must be total-pure Int"))
+    } else { #ok },
+  }
+}
+
+/// Runs bijection, key-fn binding, and commutative-int fold checks for a validated `#reindexMapFold` witness.
+local verify_reindex_map_inner(
+  ctx: PrecondCtx,
+  w: RecContainerFuseWitness,
+  fold_node: NodeId,
+  step_index: int,
+) -> ReindexMapPlanRes = match verify_bijection_and_affine_guard(
+  ctx.module,
+  ctx.remap_index,
+  w.caller_region,
+  w.producer_node,
+  w.consumer_node,
+  w.intermediate_value,
+  w.is_affine_layout,
+  w.uses_linear_stride,
+  ctx.use_counts,
+  step_index,
+) {
+  #err(e) -> #err(e),
+  #ok(bij) -> match verify_src_map_and_key_fn(
+    ctx,
+    w.producer_node,
+    bij.src_map_val,
+    bij.key_fn_val,
+    bij.cert,
+    step_index,
+  ) {
+    #err(e) -> #err(e),
+    #ok(kf) -> {
+      vals_out = get_int(node_outputs_or_empty(ctx.module, w.consumer_node), 0, -1);
+      match verify_fold_and_runtime_int(
+        ctx,
+        w.caller_region,
+        bij.src_map_val,
+        vals_out,
+        fold_node,
+        step_index,
+      ) {
+        #err(e) -> #err(e),
+        #ok -> {
+          kf_has_rm = match ctx.remap_index[kf.kf_node] else #outOfBounds -> #none {
+            #some(_) -> true,
+            #none -> false,
+          };
+          drop_kf: OptNodeId = if get_int(ctx.use_counts, bij.key_fn_val, 0) == 1
+            && (ctx.module.nodes[kf.kf_node] else #outOfBounds -> node_empty()).region == w.caller_region
+            && !region_has_metadata(ctx.module, kf.kf_body, ctx.remap_index, ctx.keypath_regions)
+            && !kf_has_rm { #some(kf.kf_node) } else { #none };
+          #ok(
+            ReindexMapPlan(
+              caller_func: w.caller_func,
+              caller_region: w.caller_region,
+              reindex_node: w.producer_node,
+              drop_key_fn_node: drop_kf,
+              map_vals_node: w.consumer_node,
+              src_map_val: bij.src_map_val,
+            ),
+          )
+        },
+      }
+    },
+  },
+};
+
+/// Verifies all soundness preconditions for `#reindexMapFold`.
+///
+/// Mirrors `rec_fuse_check_precond_reindex::verify_reindex_map_precond`.
+verify_reindex_map_precond(
+  ctx: PrecondCtx,
+  witness: RecFuseWitness,
+  step_index: int,
+) -> ReindexMapPlanRes = match witness {
+  #witContainer(w) -> match w.sub_kind {
+    #reindexMapFold -> match w.aux_node {
+      #some(fold_node) -> if w.deforested_allocs != 1
+        || w.caller_func < 0
+        || w.caller_func >= ctx.module.funcs.len
+        || (ctx.module.funcs[w.caller_func] else #outOfBounds -> func_def_empty()).body != w.caller_region {
+        #err(err_witness(step_index, "invalid ReindexMapFold allocs (must equal derived 1) or caller region"))
+      } else { verify_reindex_map_inner(ctx, w, fold_node, step_index) },
+      #none -> #err(err_witness(step_index, "invalid ReindexMapFold witness")),
+    },
+    _ -> #err(err_witness(step_index, "invalid ReindexMapFold witness")),
+  },
+  _ -> #err(err_witness(step_index, "invalid ReindexMapFold witness")),
+};

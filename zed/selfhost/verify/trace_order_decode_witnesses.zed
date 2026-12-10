@@ -1,0 +1,209 @@
+//! Witness table decoders (`DisjointWriteWitness` and `HyperplaneWitness`) for `verify.trace_order_codec`.
+//!
+//! Mirrors: crates/zed-verify/src/trace_order_codec.rs
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{Reader, reader_count_min, reader_int, reader_offset, reader_u32v, reader_uvarint};
+
+import verify.codec_int.{safe_shl};
+
+import verify.trace_order_types.{DisjointWriteWitness, HyperplaneWitness};
+
+/// Decoded `i64` vector paired with updated [Reader].
+local struct ReadI64Vec { vals: [int], reader: Reader }
+
+/// Decoded `[DisjointWriteWitness]` paired with updated [Reader].
+struct ReadDisjointVec { vals: [DisjointWriteWitness], reader: Reader }
+
+/// Decoded `[HyperplaneWitness]` paired with updated [Reader].
+struct ReadHyperplaneVec { vals: [HyperplaneWitness], reader: Reader }
+
+/// Signed 64-bit minimum (`-2^63`).
+local i64_min() -> int = -safe_shl(1, 63);
+
+/// Signed 64-bit maximum (`2^63 - 1`).
+local i64_max() -> int = safe_shl(1, 63) - 1;
+
+/// Decodes a length-prefixed signed `i64` vector from [r].
+local read_i64_vec(r: Reader) -> #ok(ReadI64Vec) | #err(CertError) = match reader_count_min(r, 1) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    lo = i64_min();
+    hi = i64_max();
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .vals: [int] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < cnt.val && match err { #ok -> true, _ -> false };
+      off = reader_offset(cur);
+      match reader_int(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(ri) -> if ri.val < lo || ri.val > hi {
+          err' = #err(#varintOutOfRange(off));
+        } else {
+          cur' = ri.reader;
+          vals' = vals.push(ri.val);
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadI64Vec(vals: st.vals, reader: st.cur)) }
+  },
+};
+
+/// Decodes `[DisjointWriteWitness]` from [r].
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok(ReadDisjointVec)` or `#err(CertError)`.
+read_disjoint_witnesses(r: Reader) -> #ok(ReadDisjointVec) | #err(CertError) = match reader_count_min(r, 4) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .vals: [DisjointWriteWitness] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < cnt.val && match err { #ok -> true, _ -> false };
+      match reader_u32v(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(rw) -> match reader_u32v(rw.reader) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(rt) -> match reader_u32v(rt.reader) {
+            #err(e) -> {
+              err' = #err(e);
+            },
+            #ok(rr) -> match reader_count_min(rr.reader, 1) {
+              #err(e) -> {
+                err' = #err(e);
+              },
+              #ok(kc) -> {
+                kst = loop k {
+                  initial .ck = kc.reader;
+                  initial .ks: [int] = [];
+                  initial .ke: #ok | #err(CertError) = #ok;
+                  while k < kc.val && match ke { #ok -> true, _ -> false };
+                  match reader_uvarint(ck) {
+                    #err(e) -> {
+                      ke' = #err(e);
+                    },
+                    #ok(rk) -> {
+                      ck' = rk.reader;
+                      ks' = ks.push(rk.val);
+                    },
+                  };
+                };
+                match kst.ke {
+                  #err(e) -> {
+                    err' = #err(e);
+                  },
+                  #ok -> {
+                    cur' = kst.ck;
+                    vals' = vals.push(
+                      DisjointWriteWitness(
+                        witness_id: rw.val,
+                        target_value: rt.val,
+                        region: rr.val,
+                        partition_keys: kst.ks,
+                      ),
+                    );
+                  },
+                };
+              },
+            },
+          },
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadDisjointVec(vals: st.vals, reader: st.cur)) }
+  },
+};
+
+/// Decodes `[HyperplaneWitness]` from [r].
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok(ReadHyperplaneVec)` or `#err(CertError)`.
+read_hyperplane_witnesses(r: Reader) -> #ok(ReadHyperplaneVec) | #err(CertError) = match reader_count_min(
+  r,
+  5,
+) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .vals: [HyperplaneWitness] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < cnt.val && match err { #ok -> true, _ -> false };
+      match reader_u32v(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(rs) -> match reader_u32v(rs.reader) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(rt) -> match reader_u32v(rt.reader) {
+            #err(e) -> {
+              err' = #err(e);
+            },
+            #ok(rr) -> match read_i64_vec(rr.reader) {
+              #err(e) -> {
+                err' = #err(e);
+              },
+              #ok(rn) -> match reader_count_min(rn.reader, 1) {
+                #err(e) -> {
+                  err' = #err(e);
+                },
+                #ok(dc) -> {
+                  dst = loop k {
+                    initial .ck = dc.reader;
+                    initial .ds: [[int]] = [];
+                    initial .de: #ok | #err(CertError) = #ok;
+                    while k < dc.val && match de { #ok -> true, _ -> false };
+                    match read_i64_vec(ck) {
+                      #err(e) -> {
+                        de' = #err(e);
+                      },
+                      #ok(rd) -> {
+                        ck' = rd.reader;
+                        ds' = ds.push(rd.vals);
+                      },
+                    };
+                  };
+                  match dst.de {
+                    #err(e) -> {
+                      err' = #err(e);
+                    },
+                    #ok -> {
+                      cur' = dst.ck;
+                      vals' = vals.push(
+                        HyperplaneWitness(
+                          schedule_id: rs.val,
+                          target_value: rt.val,
+                          region: rr.val,
+                          normal: rn.vals,
+                          deps: dst.ds,
+                        ),
+                      );
+                    },
+                  };
+                },
+              },
+            },
+          },
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadHyperplaneVec(vals: st.vals, reader: st.cur)) }
+  },
+};

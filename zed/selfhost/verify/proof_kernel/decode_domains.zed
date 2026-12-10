@@ -1,0 +1,258 @@
+//! Canonical binary decoders for [EvalDomain], [CaseDomain], [ProofPath], and [SymId] lists.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/decode_expr.rs (`read_eval_domain`, `read_case_domain`,
+//! `read_path`, and `read_syms`).
+
+import verify.proof_kernel.decode_val.{read_val};
+
+import verify.proof_kernel.expr.{ProofVal};
+
+import verify.proof_kernel.term.{CaseDomain, EvalDomain, PathStep, ProofPath};
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{Reader, reader_byte, reader_count, reader_count_min, reader_int, reader_u32v};
+
+import intern.interner.{SymId};
+
+/// Pair returned when decoding a [SymId] slice.
+///
+/// ## Fields
+/// - [reader]: Advanced [Reader].
+/// - [syms]: Decoded symbol slice.
+struct ReadSyms { reader: Reader, syms: [SymId] }
+
+/// Pair returned when decoding an [EvalDomain].
+///
+/// ## Fields
+/// - [reader]: Advanced [Reader].
+/// - [domain]: Decoded [EvalDomain].
+struct ReadEvalDomain { reader: Reader, domain: EvalDomain }
+
+/// Pair returned when decoding a [CaseDomain].
+///
+/// ## Fields
+/// - [reader]: Advanced [Reader].
+/// - [domain]: Decoded [CaseDomain].
+struct ReadCaseDomain { reader: Reader, domain: CaseDomain }
+
+/// Pair returned when decoding a [ProofPath].
+///
+/// ## Fields
+/// - [reader]: Advanced [Reader].
+/// - [path]: Decoded [ProofPath].
+struct ReadPath { reader: Reader, path: ProofPath }
+
+/// Decodes a length-prefixed [SymId] slice mirroring `read_syms`.
+///
+/// ## Params
+/// - [r]: Active [Reader].
+///
+/// ## Returns
+/// `#ok(ReadSyms)` or `#err(CertError)`.
+read_syms(r: Reader) -> #ok(ReadSyms) | #err(CertError) = match reader_count(r) {
+  #err(e) -> #err(e),
+  #ok(rc) -> {
+    res = loop i {
+      initial cur = rc.reader;
+      initial out: [SymId] = [];
+      initial ok = true;
+      initial err: CertError = #badMagic;
+      while i < rc.val && ok;
+      match reader_u32v(cur) {
+        #err(e) -> {
+          ok' = false;
+          err' = e;
+        },
+        #ok(ri) -> {
+          cur' = ri.reader;
+          out' = out.push(SymId(raw: ri.val));
+        },
+      };
+      {
+        .ok = ok;
+        .err = err;
+        .cur = cur;
+        .out = out;
+      }
+    };
+    if res.ok then #ok(ReadSyms(reader: res.cur, syms: res.out)) else #err(res.err)
+  },
+};
+
+/// Decodes an [EvalDomain] mirroring `read_eval_domain`.
+///
+/// ## Params
+/// - [r]: Active [Reader].
+///
+/// ## Returns
+/// `#ok(ReadEvalDomain)` or `#err(CertError)`.
+read_eval_domain(r: Reader) -> #ok(ReadEvalDomain) | #err(CertError) {
+  off = r.pos;
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> if tb.val == 0 { #ok(ReadEvalDomain(reader: tb.reader, domain: #bool)) } else if tb.val == 1 {
+      match reader_int(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(lo) -> match reader_int(lo.reader) {
+          #err(e) -> #err(e),
+          #ok(hi) -> #ok(ReadEvalDomain(reader: hi.reader, domain: #intRange(lo.val, hi.val))),
+        },
+      }
+    } else if tb.val == 2 {
+      match reader_count_min(tb.reader, 2) {
+        #err(e) -> #err(e),
+        #ok(rc) -> {
+          res = loop i {
+            initial cur = rc.reader;
+            initial vals: [ProofVal] = [];
+            initial ok = true;
+            initial err: CertError = #badMagic;
+            while i < rc.val && ok;
+            match read_val(cur) {
+              #err(e) -> {
+                ok' = false;
+                err' = e;
+              },
+              #ok(rv) -> {
+                cur' = rv.reader;
+                vals' = vals.push(rv.val);
+              },
+            };
+            {
+              .ok = ok;
+              .err = err;
+              .cur = cur;
+              .vals = vals;
+            }
+          };
+          if res.ok { #ok(ReadEvalDomain(reader: res.cur, domain: #finiteVals(res.vals))) } else {
+            #err(res.err)
+          }
+        },
+      }
+    } else { #err(#invalidTag(off, tb.val)) },
+  }
+}
+
+/// Decodes a [CaseDomain] mirroring `read_case_domain`.
+///
+/// ## Params
+/// - [r]: Active [Reader].
+///
+/// ## Returns
+/// `#ok(ReadCaseDomain)` or `#err(CertError)`.
+read_case_domain(r: Reader) -> #ok(ReadCaseDomain) | #err(CertError) {
+  off = r.pos;
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> if tb.val == 0 { #ok(ReadCaseDomain(reader: tb.reader, domain: #bool)) } else if tb.val == 1 {
+      match read_syms(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(rs) -> #ok(ReadCaseDomain(reader: rs.reader, domain: #finiteAtoms(rs.syms))),
+      }
+    } else if tb.val == 2 {
+      match reader_int(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(lo) -> match reader_int(lo.reader) {
+          #err(e) -> #err(e),
+          #ok(hi) -> #ok(ReadCaseDomain(reader: hi.reader, domain: #intRange(lo.val, hi.val))),
+        },
+      }
+    } else { #err(#invalidTag(off, tb.val)) },
+  }
+}
+
+/// Maps a payload-free [PathStep] discriminant to its step.
+///
+/// ## Params
+/// - [t]: Discriminant byte.
+///
+/// ## Returns
+/// `#some(step)` for `0..=5`, `8`, and `9`; `#none` for the indexed steps `6`/`7` and unknown tags.
+local nullary_path_step(t: int) -> #some(PathStep) | #none = match t {
+  0 -> #some(#unaryArg),
+  1 -> #some(#binaryLhs),
+  2 -> #some(#binaryRhs),
+  3 -> #some(#ifCond),
+  4 -> #some(#ifThen),
+  5 -> #some(#ifElse),
+  8 -> #some(#letValue),
+  9 -> #some(#letBody),
+  // `6`/`7` carry an index payload and anything else is an invalid tag.
+  _ -> #none,
+};
+
+/// Decodes one [PathStep] discriminant (`0..=9`) with index payload for `6` and `7`.
+///
+/// ## Params
+/// - [r]: Active [Reader].
+///
+/// ## Returns
+/// `#ok({ reader, step })` or `#err(CertError)`.
+local read_path_step(r: Reader) -> #ok({ reader: Reader, step: PathStep }) | #err(CertError) {
+  off = r.pos;
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> match nullary_path_step(tb.val) {
+      #some(step) -> #ok(
+        {
+          .reader = tb.reader;
+          .step = step;
+        },
+      ),
+      #none -> if tb.val == 6 || tb.val == 7 {
+        // `#tupleElem` and `#callArg` are followed by a u32 varint index.
+        match reader_u32v(tb.reader) {
+          #err(e) -> #err(e),
+          #ok(ri) -> {
+            step: PathStep = if tb.val == 6 then #tupleElem(ri.val) else #callArg(ri.val);
+            #ok(
+              {
+                .reader = ri.reader;
+                .step = step;
+              },
+            )
+          },
+        }
+      } else { #err(#invalidTag(off, tb.val)) },
+    },
+  }
+}
+
+/// Decodes a [ProofPath] mirroring `read_path`.
+///
+/// ## Params
+/// - [r]: Active [Reader].
+///
+/// ## Returns
+/// `#ok(ReadPath)` or `#err(CertError)`.
+read_path(r: Reader) -> #ok(ReadPath) | #err(CertError) = match reader_count(r) {
+  #err(e) -> #err(e),
+  #ok(rc) -> {
+    res = loop i {
+      initial cur = rc.reader;
+      initial steps: [PathStep] = [];
+      initial ok = true;
+      initial err: CertError = #badMagic;
+      while i < rc.val && ok;
+      match read_path_step(cur) {
+        #err(e) -> {
+          ok' = false;
+          err' = e;
+        },
+        #ok(ps) -> {
+          cur' = ps.reader;
+          steps' = steps.push(ps.step);
+        },
+      };
+      {
+        .ok = ok;
+        .err = err;
+        .cur = cur;
+        .steps = steps;
+      }
+    };
+    if res.ok then #ok(ReadPath(reader: res.cur, path: ProofPath(steps: res.steps))) else #err(res.err)
+  },
+};

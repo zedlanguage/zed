@@ -1,0 +1,378 @@
+//! Rung 6 (explicit-bound bounded model checking), Rung 7 (BLAKE3-seeded deterministic property testing with
+//! the halving shrinker), and Rung 8 (mandatory proof-kernel validation) of the discharge ladder
+//! (`design/04-06 §3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung6_9.rs 1-to-1. Rung 9 waivers are applied by the engine. Zed
+//! `int` is arbitrary precision, so the Rust `u64`/`u128` PRNG arithmetic is reproduced exactly with
+//! non-negative values.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{sym_id};
+
+import verify.discharge.eval.{eval_implication};
+
+import verify.discharge.expr_mat.{advance_odometer, materialize_finite_domain};
+
+import verify.discharge.expr_ops.{ValEnv, int_to_dec_str, val_env_new, val_env_set};
+
+import verify.discharge.expr_util.{ProvedOutcome, RungOutcome, combine_premises_goal};
+
+import verify.discharge.lattice.{BoundedGrade, CheckedExhaustiveGrade, ObligatedGrade};
+
+import verify.discharge.rung7_sampling.{sample_case};
+
+import verify.discharge.rung7_shrink.{shrink_assignment};
+
+import verify.discharge.rung8_err.{proof_error_display};
+
+import verify.discharge.types.{
+  CounterexampleWitness,
+  DischargeConfig,
+  ObligationBinder,
+  OptLawContext,
+  SymValBinding,
+};
+
+import verify.discharge.types_ops.{
+  binder_domain_contains_parametric,
+  binder_domain_finite_cardinality,
+  binder_domain_is_empty,
+  binder_domain_is_unbounded,
+};
+
+import verify.grade.{Grade};
+
+import verify.proof_kernel.check.{proof_kernel_verify};
+
+import verify.proof_kernel.context.{law_context_new, theorem_digest, theorem_grade};
+
+import verify.proof_kernel.expr.{ProofExpr, ProofVal};
+
+import verify.proof_kernel.term.{ProofTerm};
+
+/// Result of [run_rung8] (`Result<(Grade, Digest), String>`).
+///
+/// ## Variants
+/// - [#r8vOk(Grade, Digest)]: kernel grade and theorem digest.
+/// - [#r8vErr(Utf8String)]: kernel rejection text.
+type Rung8Res = #r8vOk(Grade, Digest) | #r8vErr(Utf8String);
+
+/// Materialized Rung 6 search space (`BmcDomains`).
+///
+/// ## Fields
+/// - [domains]: value list per binder slot.
+/// - [digest]: digest of the explicit bounds.
+struct BmcDomains { domains: [[ProofVal]], digest: Digest }
+
+/// Optional [BmcDomains].
+///
+/// ## Variants
+/// - [#bmcdNone]: Rung 6 does not apply.
+/// - [#bmcdSome(BmcDomains)]: materialized domains.
+type OptBmcDomains = #bmcdNone | #bmcdSome(BmcDomains);
+
+/// Whether any binder domain contains a parametric shape.
+///
+/// ## Params
+/// - [binders]: obligation binders.
+///
+/// ## Returns
+/// `true` iff some binder domain is parametric.
+local any_parametric(binders: [ObligationBinder]) -> bool = loop i {
+  initial .hit = false;
+  while !hit && i < binders.len;
+  b = binders[i]
+    else #outOfBounds -> ObligationBinder(var: sym_id(0), domain: #bdBool, explicit_bmc_bound: #bmcNone);
+  hit' = binder_domain_contains_parametric(b.domain);
+}.hit;
+
+/// Effective Rung 6 domain of one binder, or `#cardNone`-style failure.
+///
+/// ## Params
+/// - [b]: obligation binder.
+///
+/// ## Returns
+/// Dot-exposed `.ok` and `.dom` (the explicit bound intersected with the declared domain).
+local effective_bmc_domain(b: ObligationBinder) = match b.explicit_bmc_bound {
+  #bmcSome(bd) -> match b.domain {
+    #bdInt -> {
+      .ok = true;
+      .dom = #bdIntRange(bd);
+    },
+    #bdIntRange(d) -> {
+      // Intersect the explicit bound with the declared range.
+      lo = if bd.lo > d.lo then bd.lo else d.lo;
+      hi = if bd.hi < d.hi then bd.hi else d.hi;
+      .ok = true;
+      .dom = #bdIntRange(d with { lo = lo, hi = hi });
+    },
+    _ -> {
+      .ok = false;
+      .dom = b.domain;
+    },
+  },
+  #bmcNone -> {
+    .ok = !binder_domain_is_unbounded(b.domain);
+    .dom = b.domain;
+  },
+};
+
+/// Builds the Rung 6 search space (`build_bmc_domains`).
+///
+/// ## Params
+/// - [binders]: obligation binders.
+/// - [config]: discharge configuration.
+///
+/// ## Returns
+/// `#bmcdSome(domains)` when every binder is finitely bounded within `max_eval_points`.
+local build_bmc_domains(binders: [ObligationBinder], config: DischargeConfig) -> OptBmcDomains {
+  def_b = ObligationBinder(var: sym_id(0), domain: #bdBool, explicit_bmc_bound: #bmcNone);
+  any_bound = loop i {
+    initial .hit = false;
+    while !hit && i < binders.len;
+    b = binders[i] else #outOfBounds -> def_b;
+    hit' = match b.explicit_bmc_bound { #bmcSome(_) -> true, #bmcNone -> false };
+  }.hit;
+  if binders.len == 0 || !any_bound { #bmcdNone } else {
+    st = loop i {
+      initial .ok = true;
+      initial .doms: [[ProofVal]] = [];
+      initial total = 1;
+      initial next_idx = 0;
+      initial .h = hasher_new(#cert).write_str("zed.verify.discharge.rung6.bmc.v1");
+      while ok && i < binders.len;
+      b = binders[i] else #outOfBounds -> def_b;
+      // Only explicitly bounded binders contribute to the bound digest.
+      h' = match b.explicit_bmc_bound {
+        #bmcSome(bd) -> h
+          .write_u32(b.var.raw)
+          .write_str(int_to_dec_str(bd.lo))
+          .write_str(int_to_dec_str(bd.hi)),
+        #bmcNone -> h,
+      };
+      eff = effective_bmc_domain(b);
+      card = match binder_domain_finite_cardinality(eff.dom) { #cardSome(c) -> c, #cardNone -> -1 };
+      // Exact product: a `u64` `checked_mul` overflow also exceeds every `u64` point limit.
+      total' = if card < 0 then total else total * card;
+      if !eff.ok || card < 0 || total * card > config.max_eval_points {
+        ok' = false;
+      } else {
+        mat = materialize_finite_domain(eff.dom, config.max_eval_points, next_idx);
+        next_idx' = mat.next_index;
+        if !mat.ok || mat.vals.len == 0 {
+          ok' = false;
+        } else {
+          doms' = doms.push(mat.vals);
+        };
+      };
+    };
+    if st.ok then #bmcdSome(BmcDomains(domains: st.doms, digest: st.h.finish)) else #bmcdNone
+  }
+}
+
+/// Binds every binder to its current odometer value.
+///
+/// ## Params
+/// - [binders]: obligation binders.
+/// - [domains]: materialized value lists.
+/// - [idx]: per-slot indices.
+///
+/// ## Returns
+/// The current assignment in binder order.
+local odometer_bindings(binders: [ObligationBinder], domains: [[ProofVal]], idx: [int]) -> [SymValBinding] {
+  def_b = ObligationBinder(var: sym_id(0), domain: #bdBool, explicit_bmc_bound: #bmcNone);
+  loop i {
+    initial .out: [SymValBinding] = [];
+    while i < binders.len;
+    b = binders[i] else #outOfBounds -> def_b;
+    vs: [ProofVal] = domains[i] else #outOfBounds -> [];
+    k = idx[i] else #outOfBounds -> 0;
+    v: ProofVal = vs[k] else #outOfBounds -> #bool(false);
+    out' = out.push(SymValBinding(var: b.var, val: v));
+  }.out
+}
+
+/// Builds an evaluation environment from [bindings]; later entries overwrite earlier ones.
+///
+/// ## Params
+/// - [bindings]: assignment pairs.
+///
+/// ## Returns
+/// [ValEnv] holding the assignment.
+local bindings_env(bindings: [SymValBinding]) -> ValEnv = loop i {
+  initial .env: ValEnv = val_env_new();
+  while i < bindings.len;
+  b = bindings[i] else #outOfBounds -> SymValBinding(var: sym_id(0), val: #bool(false));
+  env' = val_env_set(env, b.var, b.val);
+}.env;
+
+/// Rung 6: exhaustive check of the explicitly bounded search space (`run_rung6`).
+///
+/// ## Params
+/// - [binders]: obligation binders.
+/// - [premises]: premises.
+/// - [goal]: goal.
+/// - [parametric_naturality_safe]: whether parametric binders may be instantiated.
+/// - [config]: discharge configuration.
+///
+/// ## Returns
+/// `#roProved` with a `#ogBounded` grade, `#roRefuted` with the failing point, or `#roOpen`.
+run_rung6(
+  binders: [ObligationBinder],
+  premises: [ProofExpr],
+  goal: ProofExpr,
+  parametric_naturality_safe: bool,
+  config: DischargeConfig,
+) -> RungOutcome = if !parametric_naturality_safe && any_parametric(binders) { #roOpen } else {
+  match build_bmc_domains(binders, config) {
+    #bmcdNone -> #roOpen,
+    #bmcdSome(built) -> {
+      zeros = loop i {
+        initial .z: [int] = [];
+        while i < binders.len;
+        z' = z.push(0);
+      }.z;
+      st = loop {
+        initial idx = zeros;
+        initial .checked = 0;
+        initial .res = 0;
+        initial .fail: [SymValBinding] = [];
+        while res == 0;
+        point = odometer_bindings(binders, built.domains, idx);
+        // `res`: 0 running, 1 exhausted, 2 refuted, 3 evaluation error.
+        match eval_implication(premises, goal, bindings_env(point)) {
+          #impOk(holds) -> if holds {
+            checked' = checked + 1;
+            adv = advance_odometer(idx, built.domains);
+            idx' = adv.indices;
+            if !adv.advanced {
+              res' = 1;
+            };
+          } else {
+            fail' = point;
+            res' = 2;
+          },
+          #impErr(_) -> {
+            res' = 3;
+          },
+        };
+      };
+      if st.res == 2 {
+        #roRefuted(
+          CounterexampleWitness(
+            rung: #rung6,
+            bindings: st.fail,
+            shrink_steps: 0,
+            detail: "explicit-bound BMC discovered counterexample trace",
+          ),
+        )
+      } else if st.res == 3 { #roOpen } else {
+        grade = #ogBounded(BoundedGrade(bound_digest: built.digest, checked_points: st.checked));
+        #roProved(ProvedOutcome(grade:, witness: #ptNone))
+      }
+    },
+  }
+};
+
+/// Rung 7: deterministic property testing with shrinking (`run_rung7`).
+///
+/// ## Params
+/// - [obligation_digest]: PRNG seed and evidence digest.
+/// - [binders]: obligation binders.
+/// - [premises]: premises.
+/// - [goal]: goal.
+/// - [parametric_naturality_safe]: whether parametric binders may be instantiated.
+/// - [config]: discharge configuration.
+///
+/// ## Returns
+/// `#roProved` (`#ogObligated`, or `#ogCheckedExhaustive` for an empty domain), `#roRefuted` with the shrunk
+/// counterexample, or `#roOpen`.
+run_rung7(
+  obligation_digest: Digest,
+  binders: [ObligationBinder],
+  premises: [ProofExpr],
+  goal: ProofExpr,
+  parametric_naturality_safe: bool,
+  config: DischargeConfig,
+) -> RungOutcome {
+  def_b = ObligationBinder(var: sym_id(0), domain: #bdBool, explicit_bmc_bound: #bmcNone);
+  any_empty = loop i {
+    initial .hit = false;
+    while !hit && i < binders.len;
+    b = binders[i] else #outOfBounds -> def_b;
+    hit' = binder_domain_is_empty(b.domain);
+  }.hit;
+  if binders.len == 0
+    || config.prop_test_cases == 0
+    || !parametric_naturality_safe && any_parametric(binders) { #roOpen } else if any_empty {
+    grade = #ogCheckedExhaustive(CheckedExhaustiveGrade(domain_digest: obligation_digest, checked_points: 0));
+    #roProved(ProvedOutcome(grade:, witness: #ptNone))
+  } else {
+    // `res`: 0 running, 1 all passed, 2 refuted, 3 open.
+    st = loop case_idx {
+      initial .passed = 0;
+      initial .res = 0;
+      initial .fail: [SymValBinding] = [];
+      while res == 0;
+      if case_idx >= config.prop_test_cases {
+        res' = 1;
+      } else {
+        sc = sample_case(obligation_digest, case_idx, binders);
+        if !sc.ok {
+          res' = 3;
+        } else {
+          match eval_implication(premises, goal, bindings_env(sc.assign)) {
+            #impOk(holds) -> if holds {
+              passed' = passed + 1;
+            } else {
+              fail' = sc.assign;
+              res' = 2;
+            },
+            #impErr(_) -> {
+              res' = 3;
+            },
+          };
+        };
+      };
+    };
+    if st.res == 2 {
+      shrunk = shrink_assignment(binders, st.fail, premises, goal);
+      #roRefuted(
+        CounterexampleWitness(
+          rung: #rung7,
+          bindings: shrunk.bindings,
+          shrink_steps: shrunk.steps,
+          detail: "BLAKE3-seeded property test falsified obligation",
+        ),
+      )
+    } else if st.res == 3 { #roOpen } else {
+      test_id = hasher_new(#cert)
+        .write_str("zed.verify.discharge.rung7.proptest.v1")
+        .write_digest(obligation_digest)
+        .write_u32(st.passed).finish;
+      grade = #ogObligated(ObligatedGrade(test_id:, case_count: st.passed));
+      #roProved(ProvedOutcome(grade:, witness: #ptNone))
+    }
+  }
+}
+
+/// Rung 8: mandatory proof-kernel validation (`run_rung8`).
+///
+/// ## Params
+/// - [premises]: premises.
+/// - [goal]: goal.
+/// - [term]: proof term to check against `premises => goal`.
+/// - [law_ctx]: optional law context; the empty context when absent.
+///
+/// ## Returns
+/// `#r8vOk(grade, theorem_digest)` or `#r8vErr(reason)`.
+run_rung8(premises: [ProofExpr], goal: ProofExpr, term: ProofTerm, law_ctx: OptLawContext) -> Rung8Res {
+  ctx = match law_ctx { #lcSome(c) -> c, #lcNone -> law_context_new() };
+  match proof_kernel_verify(ctx, combine_premises_goal(premises, goal), term) {
+    #ok(thm) -> #r8vOk(theorem_grade(thm), theorem_digest(thm)),
+    #err(err) -> #r8vErr(proof_error_display(err)),
+  }
+}

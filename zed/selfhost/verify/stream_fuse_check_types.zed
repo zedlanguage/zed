@@ -1,0 +1,444 @@
+//! Core certificate, step-witness, audit-report, error types, and plan-compaction helpers for stream fusion
+//! verification (`R5-02a/stream-fuse`).
+//!
+//! Mirrors: crates/zed-verify/src/stream_fuse_check.rs
+//!
+//! Separated from the codec, phase replayers, and facade entry module so every submodule in
+//! `verify.stream_fuse_check*` forms a strictly acyclic import DAG over live `zir.stream_ir*`.
+
+import ds.id.{fill_ints, set_int};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import verify.grade.{Grade};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.remap.{ZirEdgeInvertibility, ZirProofGrade, zir_catalog_entry_number};
+
+import zir.stream_ir.{
+  ArrangementKey,
+  OptStreamWitness,
+  OrderTag,
+  StreamIrError,
+  StreamPlan,
+  StreamStage,
+  WaveScopeDepth,
+  remap_stage_inputs,
+};
+
+import zir.stream_ir_ops.{KeyExtractorOp, StreamEffect};
+
+/// Reserved kind tag (`5`) of an encoded [StreamFuseCert] inside `b"ZEDVCERT"`.
+///
+/// ## Returns
+/// Integer constant `5`.
+kind_stream_fuse_cert() -> int = 5;
+
+/// Framed `Domain::Zir` BLAKE3 tag for whole [StreamFuseCert] digests.
+///
+/// ## Returns
+/// `"zed.verify.stream_fuse.cert.v1"`.
+stream_fuse_cert_hash_tag() -> Utf8String = "zed.verify.stream_fuse.cert.v1";
+
+/// Framed `Domain::Zir` BLAKE3 tag for rolling per-step transcript digests.
+///
+/// ## Returns
+/// `"zed.verify.stream_fuse.step.v1"`.
+stream_fuse_step_hash_tag() -> Utf8String = "zed.verify.stream_fuse.step.v1";
+
+/// Hard anti-OOM upper bound (`65536`) on transformation steps in one [StreamFuseCert].
+///
+/// ## Returns
+/// Integer constant `65536`.
+max_stream_fuse_steps() -> int = 65536;
+
+/// Hard anti-OOM upper bound (`4096`) on stage identifiers inside one `PushPullFuse` chain.
+///
+/// ## Returns
+/// Integer constant `4096`.
+max_fused_chain_steps() -> int = 4096;
+
+/// Optional zero-based streaming stage identifier.
+///
+/// ## Variants
+/// - [#none]: no stage identifier present.
+/// - [#some(int)]: present zero-based stage identifier.
+type OptStageId = #none | #some(int);
+
+/// Phase 1 witness payload: shared indexed `Arrangement` CSE merge.
+///
+/// ## Fields
+/// - [duplicate_stage]: redundant `Arrangement` stage eliminated in favor of [canonical_stage].
+/// - [canonical_stage]: earlier canonical `Arrangement` stage reused by all consumers.
+/// - [arrangement_key]: expected alpha-invariant BLAKE3 `ArrangementKey`.
+/// - [region_id]: enclosing ZIR region id (must match both arrangements).
+/// - [scope]: hierarchical wave nesting depth (must match both arrangements).
+/// - [order]: ordering / comparator tag (must match both arrangements).
+struct ShareArrangementStep {
+  duplicate_stage: int,
+  canonical_stage: int,
+  arrangement_key: ArrangementKey,
+  region_id: int,
+  scope: WaveScopeDepth,
+  order: OrderTag,
+}
+
+/// Phase 2 witness payload: one-sided unindexed `StreamJoin` or `StreamSemijoin`.
+///
+/// ## Fields
+/// - [join_stage]: target `StreamJoin` or `StreamSemijoin` stage in the Phase-2 plan.
+/// - [is_semijoin]: `true` for `StreamSemijoin`, `false` for `StreamJoin`.
+/// - [ephemeral_stream]: ephemeral single-use left input stream probing [indexed_arrangement].
+/// - [indexed_arrangement]: persistent right-hand `Arrangement` stage probed by [ephemeral_stream].
+/// - [eliminated_arrangement]: optional redundant single-use `IdentityKey` left `Arrangement`.
+struct OneSidedJoinStep {
+  join_stage: int,
+  is_semijoin: bool,
+  ephemeral_stream: int,
+  indexed_arrangement: int,
+  eliminated_arrangement: OptStageId,
+}
+
+/// Phase 3 witness payload: static `Distinct` elision backed by remap conservation.
+///
+/// ## Fields
+/// - [distinct_stage]: redundant `Distinct` stage eliminated in the Phase-3 plan.
+/// - [upstream_stage]: direct upstream stage whose output is already guaranteed distinct.
+/// - [witness_stage]: optional `Map` stage supplying the verified injectivity witness.
+/// - [witness]: optional verified injectivity witness copied from [witness_stage].
+struct ElideDistinctStep {
+  distinct_stage: int,
+  upstream_stage: int,
+  witness_stage: OptStageId,
+  witness: OptStreamWitness,
+}
+
+/// Phase 4 witness payload: hybrid push-pull fusion of a linear `Map`/`Where` chain.
+///
+/// ## Fields
+/// - [stage_ids]: strictly ascending chain of fused stage ids (`len >= 2`) in the Phase-4 plan.
+/// - [has_terminal_fold]: `true` iff the final stage in [stage_ids] is a terminal `Fold`.
+struct PushPullFuseStep { stage_ids: [int], has_terminal_fold: bool }
+
+/// Typed optimization step witness recorded inside a [StreamFuseCert].
+///
+/// ## Variants
+/// - [#shareArrangement(ShareArrangementStep)]: Phase 1 (`0`), shared `Arrangement` CSE.
+/// - [#oneSidedJoin(OneSidedJoinStep)]: Phase 2 (`1`), one-sided unindexed join probe.
+/// - [#elideDistinct(ElideDistinctStep)]: Phase 3 (`2`), static `Distinct` elision.
+/// - [#pushPullFuse(PushPullFuseStep)]: Phase 4 (`3`), push-pull linear chain fusion.
+type StreamFuseStepKind = #shareArrangement(ShareArrangementStep)
+  | #oneSidedJoin(OneSidedJoinStep)
+  | #elideDistinct(ElideDistinctStep)
+  | #pushPullFuse(PushPullFuseStep);
+
+/// One cryptographically chained step inside a [StreamFuseCert].
+///
+/// ## Fields
+/// - [kind]: typed transformation witness.
+/// - [before_chain_digest]: running step-chain digest immediately before this step.
+/// - [after_chain_digest]: running step-chain digest committing `(before_chain_digest, kind)`.
+struct StreamFuseStep { kind: StreamFuseStepKind, before_chain_digest: Digest, after_chain_digest: Digest }
+
+/// Self-contained content-addressed certificate backing `R5-02a/stream-fuse`.
+///
+/// ## Fields
+/// - [before_digest]: BLAKE3 digest of the unoptimized input [StreamPlan].
+/// - [after_digest]: BLAKE3 digest of the optimized output [StreamPlan].
+/// - [final_chain_digest]: final rolling transcript digest ([before_digest] when empty).
+/// - [steps]: ordered transformation steps grouped monotonically by phase (`0..=3`).
+/// - [cert_digest]: BLAKE3 digest committing `(before_digest, after_digest, final_chain_digest, steps)`.
+struct StreamFuseCert {
+  before_digest: Digest,
+  after_digest: Digest,
+  final_chain_digest: Digest,
+  steps: [StreamFuseStep],
+  cert_digest: Digest,
+}
+
+/// Summary report returned when `verify_stream_fuse_cert` succeeds with `#proved`.
+///
+/// ## Fields
+/// - [grade]: independently established verification [Grade] (`#proved`).
+/// - [arrangements_shared]: number of duplicate `Arrangement` nodes merged by CSE.
+/// - [one_sided_joins]: number of `StreamJoin`/`StreamSemijoin` nodes lowered to one-sided probes.
+/// - [distincts_elided]: number of `Distinct` stages elided via verified injectivity conservation.
+/// - [chains_fused]: number of push-pull `map`/`where`/`fold` chains fused.
+struct StreamFuseAuditReport {
+  grade: Grade,
+  arrangements_shared: int,
+  one_sided_joins: int,
+  distincts_elided: int,
+  chains_fused: int,
+}
+
+/// Independent verification rejection errors for [StreamFuseCert].
+///
+/// ## Variants
+/// - [#invalidPlan(StreamIrError)]: input or output stream plan failed structural validation.
+/// - [#certDigestMismatch]: certificate `cert_digest` does not match its canonical body.
+/// - [#beforeDigestMismatch]: certificate `before_digest` does not match the input plan.
+/// - [#afterDigestMismatch]: certificate `after_digest` does not match the output plan.
+/// - [#brokenStepChain(int)]: zero-based step index where rolling step-chain digest broke.
+/// - [#outOfOrderPhase(int)]: step index violating monotonic phase ordering (`0..=3`).
+/// - [#invalidArrangementShare(int, Utf8String)]: `(step, reason)` for unsound CSE merge.
+/// - [#invalidOneSidedJoin(int, Utf8String)]: `(step, reason)` for unsound one-sided join.
+/// - [#invalidDistinctElision(int, Utf8String)]: `(step, reason)` for unsound distinct elision.
+/// - [#invalidPushPullFuse(int, Utf8String)]: `(step, reason)` for unsound push-pull fusion.
+/// - [#replayDigestMismatch]: independently replayed plan digest mismatches `after`.
+type StreamFuseCheckError = #invalidPlan(StreamIrError)
+  | #certDigestMismatch
+  | #beforeDigestMismatch
+  | #afterDigestMismatch
+  | #brokenStepChain(int)
+  | #outOfOrderPhase(int)
+  | #invalidArrangementShare(int, Utf8String)
+  | #invalidOneSidedJoin(int, Utf8String)
+  | #invalidDistinctElision(int, Utf8String)
+  | #invalidPushPullFuse(int, Utf8String)
+  | #replayDigestMismatch;
+
+/// Result of top-level `verify_stream_fuse_cert`.
+///
+/// ## Variants
+/// - [#ok(StreamFuseAuditReport)]: verification succeeded with `#proved`.
+/// - [#err(StreamFuseCheckError)]: fail-closed verification rejection.
+type VerifyStreamFuseRes = #ok(StreamFuseAuditReport) | #err(StreamFuseCheckError);
+
+/// Result of replaying one monotonic phase on a [StreamPlan].
+///
+/// ## Variants
+/// - [#ok(StreamPlan)]: compacted plan after the phase.
+/// - [#err(StreamFuseCheckError)]: fail-closed phase verification error.
+type ReplayPlanRes = #ok(StreamPlan) | #err(StreamFuseCheckError);
+
+/// Returns the monotonic replay phase ordinal (`0..=3`) for [kind].
+///
+/// ## Params
+/// - [kind]: typed transformation witness.
+///
+/// ## Returns
+/// `0` for `#shareArrangement`, `1` for `#oneSidedJoin`, `2` for `#elideDistinct`, or `3` for
+/// `#pushPullFuse`.
+stream_fuse_step_kind_phase_order(kind: StreamFuseStepKind) -> int = match kind {
+  #shareArrangement(_) -> 0,
+  #oneSidedJoin(_) -> 1,
+  #elideDistinct(_) -> 2,
+  #pushPullFuse(_) -> 3,
+};
+
+/// Returns a default [StreamFuseStep] for bounds-checked array defaults.
+///
+/// ## Returns
+/// Default [StreamFuseStep] with empty `#pushPullFuse` and zero digests.
+stream_fuse_step_default() -> StreamFuseStep = StreamFuseStep(
+  kind: #pushPullFuse(PushPullFuseStep(stage_ids: [], has_terminal_fold: false)),
+  before_chain_digest: digest_zero(),
+  after_chain_digest: digest_zero(),
+);
+
+/// Returns a synthetic fallback [StreamStage] for unreachable `#outOfBounds` array defaults.
+///
+/// ## Returns
+/// Empty `#source(0, false)` stage.
+stream_stage_default() -> StreamStage = StreamStage(
+  id: 0,
+  region_id: 0,
+  scope: 0,
+  order: #lex,
+  effect: #pure,
+  kind: #source(0, false),
+);
+
+/// Checks structural equality of two [OptStageId] values.
+///
+/// ## Params
+/// - [a]: left optional stage identifier.
+/// - [b]: right optional stage identifier.
+///
+/// ## Returns
+/// `true` iff both are `#none` or wrap equal stage ids.
+opt_stage_id_eq(a: OptStageId, b: OptStageId) -> bool = match a {
+  #none -> match b { #none -> true, #some(_) -> false },
+  #some(va) -> match b { #none -> false, #some(vb) -> va == vb },
+};
+
+/// Checks exact equality of two [OrderTag] values.
+///
+/// ## Params
+/// - [a]: left ordering tag.
+/// - [b]: right ordering tag.
+///
+/// ## Returns
+/// `true` iff variant and custom comparator fingerprint match.
+order_tag_eq(a: OrderTag, b: OrderTag) -> bool = match a {
+  #lex -> match b { #lex -> true, _ -> false },
+  #wave -> match b { #wave -> true, _ -> false },
+  #arrival -> match b { #arrival -> true, _ -> false },
+  #customComparator(fa) -> match b { #customComparator(fb) -> fa == fb, _ -> false },
+};
+
+/// Checks exact equality of two [StreamEffect] values.
+///
+/// ## Params
+/// - [a]: left stage effect.
+/// - [b]: right stage effect.
+///
+/// ## Returns
+/// `true` iff variant and tag or port identifier match.
+stream_effect_eq(a: StreamEffect, b: StreamEffect) -> bool = match a {
+  #pure -> match b { #pure -> true, _ -> false },
+  #mayFailPure(fa) -> match b { #mayFailPure(fb) -> fa == fb, _ -> false },
+  #impure(pa) -> match b { #impure(pb) -> pa == pb, _ -> false },
+};
+
+/// Checks exact equality of two [KeyExtractorOp] values.
+///
+/// ## Params
+/// - [a]: left key extractor operator.
+/// - [b]: right key extractor operator.
+///
+/// ## Returns
+/// `true` iff variant and parameters match.
+key_extractor_eq(a: KeyExtractorOp, b: KeyExtractorOp) -> bool = match a {
+  #identityKey -> match b { #identityKey -> true, _ -> false },
+  #affineKey(sa, oa) -> match b { #affineKey(sb, ob) -> sa == sb && oa == ob, _ -> false },
+  #modBucket(ma) -> match b { #modBucket(mb) -> ma == mb, _ -> false },
+  #valueAsKey -> match b { #valueAsKey -> true, _ -> false },
+  #customKey(da) -> match b { #customKey(db) -> digest_eq(da, db), _ -> false },
+};
+
+/// Returns the canonical wire tag (`0..=3`) for [inv].
+///
+/// ## Params
+/// - [inv]: push-pull invertibility tier.
+///
+/// ## Returns
+/// Wire byte `0` (`#bijective`), `1` (`#injective`), `2` (`#finitelyInvertible`), or `3` (`#backlinked`).
+zir_invertibility_tag(inv: ZirEdgeInvertibility) -> int = match inv {
+  #bijective -> 0,
+  #injective -> 1,
+  #finitelyInvertible -> 2,
+  #backlinked -> 3,
+};
+
+/// Returns the canonical wire tag (`0..=6`) for [grade].
+///
+/// ## Params
+/// - [grade]: ZIR injectivity proof grade.
+///
+/// ## Returns
+/// Wire byte `0..=6`.
+zir_proof_grade_tag(grade: ZirProofGrade) -> int = match grade {
+  #axiom -> 0,
+  #checkedExhaustive -> 1,
+  #proved -> 2,
+  #bounded -> 3,
+  #obligated -> 4,
+  #assumed -> 5,
+  #unknown -> 6,
+};
+
+/// Checks exact structural equality of two [OptStreamWitness] values.
+///
+/// ## Params
+/// - [a]: left optional stream injectivity witness.
+/// - [b]: right optional stream injectivity witness.
+///
+/// ## Returns
+/// `true` iff both are `#none` or carry identical witness fields.
+opt_stream_witness_eq(a: OptStreamWitness, b: OptStreamWitness) -> bool = match a {
+  #none -> match b { #none -> true, #some(_) -> false },
+  #some(wa) -> match b {
+    #none -> false,
+    #some(wb) -> zir_catalog_entry_number(wa.catalog_entry) == zir_catalog_entry_number(wb.catalog_entry)
+      && zir_invertibility_tag(wa.invertibility) == zir_invertibility_tag(wb.invertibility)
+      && zir_proof_grade_tag(wa.grade) == zir_proof_grade_tag(wb.grade)
+      && wa.requires_collision_atom == wb.requires_collision_atom
+      && digest_eq(wa.cert_digest, wb.cert_digest),
+  },
+};
+
+/// Compacts [plan] by dropping every stage whose [redirect] entry is non-negative and rewriting all
+/// downstream inputs and outputs through the transitively resolved canonical stage ids.
+///
+/// ## Params
+/// - [plan]: source [StreamPlan].
+/// - [redirect]: dense table indexed by stage id (`-1` = keep, `>= 0` = redirect to earlier stage).
+///
+/// ## Returns
+/// Compacted [StreamPlan] with dense `0..kept.len` stage ids.
+compact_with_redirects(plan: StreamPlan, redirect: [int]) -> StreamPlan {
+  n = plan.stages.len;
+  def_s = stream_stage_default();
+  resolved = loop idx {
+    initial .res: [int] = [];
+    while idx < n;
+    red = get_int(redirect, idx, -1);
+    target = if red >= 0 then get_int(res, red, idx) else idx;
+    res' = res.push(target);
+  }.res;
+  built = loop idx {
+    initial .new_id = fill_ints(n, 0);
+    initial .kept: [StreamStage] = [];
+    while idx < n;
+    if get_int(redirect, idx, -1) >= 0 {
+      new_id' = set_int(new_id, idx, get_int(new_id, get_int(resolved, idx, 0), 0));
+    } else {
+      st = plan.stages[idx] else #outOfBounds -> def_s;
+      assigned = kept.len;
+      new_id' = set_int(new_id, idx, assigned);
+      kept' = kept.push(st with { id = assigned });
+    };
+  };
+  remapped = loop i {
+    initial .out: [StreamStage] = [];
+    while i < built.kept.len;
+    st = built.kept[i] else #outOfBounds -> def_s;
+    out' = out.push(st with { kind = remap_stage_inputs(st.kind, built.new_id) });
+  }.out;
+  outputs = loop i {
+    initial .out: [int] = [];
+    while i < plan.outputs.len;
+    out' = out.push(get_int(built.new_id, get_int(plan.outputs, i, 0), 0));
+  }.out;
+  StreamPlan(stages: remapped, outputs:)
+}
+
+/// Compacts [plan] by removing every stage flagged `true` in [eliminated] and remapping remaining stage
+/// inputs and outputs to dense indices `0..kept.len`.
+///
+/// ## Params
+/// - [plan]: source [StreamPlan] after rewriting chain targets.
+/// - [eliminated]: boolean mask of stages eliminated by Phase-4 push-pull fusion.
+///
+/// ## Returns
+/// Compacted [StreamPlan] with dense stage ids.
+compact_eliminated(plan: StreamPlan, eliminated: [bool]) -> StreamPlan {
+  n = plan.stages.len;
+  def_s = stream_stage_default();
+  built = loop idx {
+    initial .new_id = fill_ints(n, 0);
+    initial .kept: [StreamStage] = [];
+    while idx < n;
+    if !get_bool(eliminated, idx, false) {
+      st = plan.stages[idx] else #outOfBounds -> def_s;
+      assigned = kept.len;
+      new_id' = set_int(new_id, idx, assigned);
+      kept' = kept.push(st with { id = assigned });
+    };
+  };
+  remapped = loop i {
+    initial .out: [StreamStage] = [];
+    while i < built.kept.len;
+    st = built.kept[i] else #outOfBounds -> def_s;
+    out' = out.push(st with { kind = remap_stage_inputs(st.kind, built.new_id) });
+  }.out;
+  outputs = loop i {
+    initial .out: [int] = [];
+    while i < plan.outputs.len;
+    out' = out.push(get_int(built.new_id, get_int(plan.outputs, i, 0), 0));
+  }.out;
+  StreamPlan(stages: remapped, outputs:)
+}

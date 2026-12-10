@@ -1,0 +1,332 @@
+//! Exact integer/Farkas linear obligation verification for numeric descent, weak numeric preservation,
+//! numeric loop variants, and explicit `@measure(e)`.
+//!
+//! Mirrors `crates/zed-verify/src/termination_linear.rs` 1-to-1, exporting all measure validators, goal
+//! inequality constructors, and Farkas obligation verifiers.
+//!
+//! Mirrors: crates/zed-verify/src/termination_linear.rs
+
+import verify.linear.{LinearIneq, LinearTerm, OptInt};
+
+import verify.termination.{AffineMeasure, AffineTerm, LinearObligationWitness, NumericEdgeWitness};
+
+import verify.termination_error.{TerminationVerifyError};
+
+import verify.termination_linear_goals.{
+  BuildIneqRes,
+  TermUnitRes,
+  build_measure_decrease_goal_raw,
+  build_measure_floor_goal_raw,
+  diff_goal_ineq_raw,
+  floor_goal_ineq_raw,
+  verify_goal_witness,
+};
+
+/// Validates that [measure] has strictly ascending `var < param_count` nonzero terms.
+///
+/// Mirrors `crates/zed-verify/src/termination_linear.rs::check_affine_measure`.
+///
+/// ## Params
+/// - [member_idx]: zero-based SCC member index for error reporting.
+/// - [measure]: sparse affine measure to validate.
+/// - [param_count]: formal parameter arity of the member.
+///
+/// ## Returns
+/// `#ok` when canonical, or `#err(#malformedAffineMeasure)`.
+check_affine_measure(member_idx: int, measure: AffineMeasure, param_count: int) -> TermUnitRes {
+  st = loop i {
+    initial has_prev = false;
+    initial prev_var = 0;
+    initial .err: TermUnitRes = #ok;
+    while i < measure.terms.len && match err { #ok -> true, #err(_) -> false };
+    t = measure.terms[i] else #outOfBounds -> AffineTerm(var: 0, coeff: 0);
+    if t.var < 0 || t.var >= param_count {
+      err' = #err(#malformedAffineMeasure(member_idx, "measure variable index out of parameter range"));
+    } else if has_prev && t.var <= prev_var {
+      err' = #err(
+        #malformedAffineMeasure(member_idx, "measure terms must be strictly sorted with distinct variables"),
+      );
+    } else if t.coeff == 0 {
+      err' = #err(#malformedAffineMeasure(member_idx, "measure term carries zero coefficient"));
+    } else {
+      has_prev' = true;
+      prev_var' = t.var;
+    };
+  };
+  st.err
+}
+
+/// Checks that [actual] equals [expected] whenever [expected] is `#some(...)`.
+///
+/// Mirrors `crates/zed-verify/src/termination_linear.rs::check_expected_floor`.
+///
+/// ## Params
+/// - [expected]: optional required floor lower bound.
+/// - [actual]: floor bound carried inside the witness.
+/// - [detail]: diagnostic message on disagreement.
+///
+/// ## Returns
+/// `#ok` or `#err(#numericGoalMismatch)`.
+local check_expected_floor(
+  expected: OptInt,
+  actual: int,
+  detail: Utf8String,
+) -> TermUnitRes = match expected {
+  #none -> #ok,
+  #some(exp) -> if actual != exp then #err(#numericGoalMismatch(detail)) else #ok,
+};
+
+/// Builds the canonical floor goal inequality `-x[0] <= -lower_bound`.
+///
+/// Mirrors `crates/zed-verify/src/termination_linear.rs::floor_goal_ineq`.
+///
+/// ## Params
+/// - [lower_bound]: verified finite integer lower bound.
+///
+/// ## Returns
+/// Canonical [LinearIneq] `-x[0] <= -lower_bound`.
+floor_goal_ineq(lower_bound: int) -> LinearIneq = floor_goal_ineq_raw(lower_bound);
+
+/// Builds the canonical difference goal inequality `-x[0] + x[1] <= rhs`.
+///
+/// Mirrors `crates/zed-verify/src/termination_linear.rs::diff_goal_ineq`.
+///
+/// ## Params
+/// - [rhs]: right-hand side bound (`-1` for strict decrease, `0` for weak preservation).
+///
+/// ## Returns
+/// Canonical [LinearIneq] `-x[0] + x[1] <= rhs`.
+diff_goal_ineq(rhs: int) -> LinearIneq = diff_goal_ineq_raw(rhs);
+
+/// Builds the measure non-negativity goal `-M(x) <= 0` for [measure].
+///
+/// Mirrors `crates/zed-verify/src/termination_linear.rs::build_measure_floor_goal`.
+///
+/// ## Params
+/// - [measure]: canonical affine measure.
+///
+/// ## Returns
+/// Target [LinearIneq] `-M(x) <= 0`.
+build_measure_floor_goal(measure: AffineMeasure) -> LinearIneq = build_measure_floor_goal_raw(measure);
+
+/// Builds the measure decrease goal `M_callee(y) - M_caller(x) <= -1`, rejecting `u32` parameter-index
+/// overflow (`> 4294967295`).
+///
+/// Mirrors `crates/zed-verify/src/termination_linear.rs::build_measure_decrease_goal`.
+///
+/// ## Params
+/// - [caller_m]: caller affine measure.
+/// - [caller_params]: caller parameter count.
+/// - [callee_idx]: callee SCC member index.
+/// - [callee_m]: callee affine measure.
+///
+/// ## Returns
+/// `#ok(goal)` or `#err(#malformedAffineMeasure)`.
+build_measure_decrease_goal(
+  caller_m: AffineMeasure,
+  caller_params: int,
+  callee_idx: int,
+  callee_m: AffineMeasure,
+) -> BuildIneqRes = build_measure_decrease_goal_raw(caller_m, caller_params, callee_idx, callee_m);
+
+/// Verifies the `(floor, decrease)` pair of a `#linearDecrease` numeric witness.
+///
+/// ## Params
+/// - [lower_bound]: verified finite lower bound.
+/// - [floor]: Farkas floor witness.
+/// - [decrease]: Farkas strict decrease witness.
+///
+/// ## Returns
+/// `#ok` or `#err(TerminationVerifyError)`.
+local verify_linear_decrease_pair(
+  lower_bound: int,
+  floor: LinearObligationWitness,
+  decrease: LinearObligationWitness,
+) -> TermUnitRes = match verify_goal_witness(
+  floor,
+  floor_goal_ineq(lower_bound),
+  true,
+  "numeric floor goal must be -x[0] <= -lower_bound",
+) {
+  #err(e) -> #err(e),
+  #ok -> verify_goal_witness(
+    decrease,
+    diff_goal_ineq(-1),
+    false,
+    "numeric decrease goal must be -x[0] + x[1] <= -1",
+  ),
+};
+
+/// Verifies the `(floor, decrease)` pair of a `#constantHalving` numeric witness.
+///
+/// ## Params
+/// - [divisor]: constant integer divisor (`>= 2`).
+/// - [lower_bound]: verified positive lower bound (`>= 1`).
+/// - [floor]: Farkas floor witness.
+/// - [decrease]: Farkas halving witness.
+///
+/// ## Returns
+/// `#ok` or `#err(TerminationVerifyError)`.
+local verify_halving_pair(
+  divisor: int,
+  lower_bound: int,
+  floor: LinearObligationWitness,
+  decrease: LinearObligationWitness,
+) -> TermUnitRes = match verify_goal_witness(
+  floor,
+  floor_goal_ineq(lower_bound),
+  true,
+  "halving floor goal must be -x[0] <= -lower_bound (with lower_bound >= 1)",
+) {
+  #err(e) -> #err(e),
+  #ok -> {
+    expected_dec = LinearIneq(
+      terms: [LinearTerm(var: 0, coeff: -1), LinearTerm(var: 1, coeff: divisor)],
+      bound: 0,
+    );
+    verify_goal_witness(decrease, expected_dec, false, "halving decrease goal must be -x[0] + d*x[1] <= 0")
+  },
+};
+
+/// Verifies the `(floor, non_increase)` pair of a `#weakNonIncrease` numeric witness.
+///
+/// ## Params
+/// - [lower_bound]: verified finite lower bound.
+/// - [floor]: Farkas floor witness.
+/// - [non_increase]: Farkas weak preservation witness.
+///
+/// ## Returns
+/// `#ok` or `#err(TerminationVerifyError)`.
+local verify_weak_non_increase_pair(
+  lower_bound: int,
+  floor: LinearObligationWitness,
+  non_increase: LinearObligationWitness,
+) -> TermUnitRes = match verify_goal_witness(
+  floor,
+  floor_goal_ineq(lower_bound),
+  true,
+  "weak numeric floor goal must be -x[0] <= -lower_bound",
+) {
+  #err(e) -> #err(e),
+  #ok -> verify_goal_witness(
+    non_increase,
+    diff_goal_ineq(0),
+    false,
+    "weak numeric non-increase goal must be -x[0] + x[1] <= 0",
+  ),
+};
+
+/// Independently replays a strict [NumericEdgeWitness] (`#linearDecrease` or `#constantHalving`), rejecting
+/// `#weakNonIncrease`.
+///
+/// Mirrors `crates/zed-verify/src/termination_linear.rs::verify_strict_numeric_edge_witness`.
+///
+/// ## Params
+/// - [expected_lower_bound]: optional required floor lower bound.
+/// - [witness]: numeric witness to verify.
+///
+/// ## Returns
+/// `#ok` or `#err(TerminationVerifyError)`.
+verify_strict_numeric_edge_witness(expected_lower_bound: OptInt, witness: NumericEdgeWitness) -> TermUnitRes {
+  is_weak = match witness {
+    #weakNonIncrease(_) -> true,
+    #linearDecrease(_) -> false,
+    #constantHalving(_) -> false,
+  };
+  if is_weak {
+    #err(#numericGoalMismatch("strict numeric obligation requires LinearDecrease or ConstantHalving"))
+  } else { verify_numeric_edge_witness(expected_lower_bound, witness) }
+}
+
+/// Independently replays a [NumericEdgeWitness] via `verify_farkas`, checking exact goal identity,
+/// non-vacuity, optional [expected_lower_bound] agreement, and `#entailsGoal`.
+///
+/// Mirrors `crates/zed-verify/src/termination_linear.rs::verify_numeric_edge_witness`.
+///
+/// ## Params
+/// - [expected_lower_bound]: optional required floor lower bound.
+/// - [witness]: numeric witness to replay.
+///
+/// ## Returns
+/// `#ok` or `#err(TerminationVerifyError)`.
+verify_numeric_edge_witness(
+  expected_lower_bound: OptInt,
+  witness: NumericEdgeWitness,
+) -> TermUnitRes = match witness {
+  #linearDecrease(d) -> match check_expected_floor(
+    expected_lower_bound,
+    d.lower_bound,
+    "numeric witness lower_bound disagrees with claimed floor",
+  ) {
+    #err(e) -> #err(e),
+    #ok -> verify_linear_decrease_pair(d.lower_bound, d.floor, d.decrease),
+  },
+  #constantHalving(h) -> if h.divisor < 2 { #err(#invalidNumericDivisor(h.divisor)) } else if h.lower_bound
+    < 1 { #err(#numericGoalMismatch("halving witness lower_bound must be >= 1")) } else {
+    match check_expected_floor(
+      expected_lower_bound,
+      h.lower_bound,
+      "halving witness lower_bound disagrees with claimed floor",
+    ) {
+      #err(e) -> #err(e),
+      #ok -> verify_halving_pair(h.divisor, h.lower_bound, h.floor, h.decrease),
+    }
+  },
+  #weakNonIncrease(wn) -> match check_expected_floor(
+    expected_lower_bound,
+    wn.lower_bound,
+    "weak numeric witness lower_bound disagrees with claimed floor",
+  ) {
+    #err(e) -> #err(e),
+    #ok -> verify_weak_non_increase_pair(wn.lower_bound, wn.floor, wn.non_increase),
+  },
+};
+
+/// Verifies caller measure non-negativity `-M_caller(x) <= 0` via Farkas replay.
+///
+/// Mirrors `crates/zed-verify/src/termination_linear.rs::verify_measure_floor_witness`.
+///
+/// ## Params
+/// - [measure]: caller affine measure.
+/// - [witness]: embedded Farkas floor witness.
+///
+/// ## Returns
+/// `#ok` or `#err(TerminationVerifyError)`.
+verify_measure_floor_witness(
+  measure: AffineMeasure,
+  witness: LinearObligationWitness,
+) -> TermUnitRes = verify_goal_witness(
+  witness,
+  build_measure_floor_goal(measure),
+  true,
+  "measure floor goal must equal -M_caller(x) <= 0",
+);
+
+/// Verifies strict measure decrease `M_callee(y) - M_caller(x) <= -1` via Farkas replay.
+///
+/// Mirrors `crates/zed-verify/src/termination_linear.rs::verify_measure_decrease_witness`.
+///
+/// ## Params
+/// - [caller_m]: caller affine measure.
+/// - [caller_params]: caller parameter count.
+/// - [callee_idx]: callee SCC member index.
+/// - [callee_m]: callee affine measure.
+/// - [witness]: embedded Farkas decrease witness.
+///
+/// ## Returns
+/// `#ok` or `#err(TerminationVerifyError)`.
+verify_measure_decrease_witness(
+  caller_m: AffineMeasure,
+  caller_params: int,
+  callee_idx: int,
+  callee_m: AffineMeasure,
+  witness: LinearObligationWitness,
+) -> TermUnitRes = match build_measure_decrease_goal(caller_m, caller_params, callee_idx, callee_m) {
+  #err(e) -> #err(e),
+  #ok(expected) -> verify_goal_witness(
+    witness,
+    expected,
+    false,
+    "measure decrease goal must equal M_callee(y) - M_caller(x) <= -1",
+  ),
+};

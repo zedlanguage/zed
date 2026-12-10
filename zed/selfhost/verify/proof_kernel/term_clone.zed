@@ -1,0 +1,266 @@
+//! Strictly iterative deep cloning for [ProofTerm].
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/term_ops.rs (iterative `Clone for ProofTerm`) using explicit
+//! worklist stacks so arbitrarily deep proof trees never overflow the native call stack.
+
+import verify.proof_kernel.expr.{ProofExpr, ProofVal, expr_bool};
+
+import verify.proof_kernel.expr_clone.{expr_clone, val_clone};
+
+import verify.proof_kernel.term.{
+  AssumeTerm,
+  CaseArm,
+  CaseDomain,
+  CasesTerm,
+  ChainKind,
+  ChainTerm,
+  DomainTerm,
+  EvalBinding,
+  EvalTerm,
+  ImpliesTerm,
+  InductionTerm,
+  ProofTerm,
+  ReflectTerm,
+  RewriteTerm,
+  SymExprBind,
+  UseTerm,
+};
+
+import intern.interner.{SymId};
+
+/// Payload queued to assemble a cloned `#chain` term once its step proofs are built.
+///
+/// ## Fields
+/// - [kind]: Chain transitivity relation.
+/// - [claims]: Cloned intermediate claims.
+/// - [step_count]: Number of step proofs to pop from the output stack.
+struct BuildChainTask { kind: ChainKind, claims: [ProofExpr], step_count: int }
+
+/// Payload queued to assemble a cloned `#cases` term once its arm proofs are built.
+///
+/// ## Fields
+/// - [on]: Cloned scrutinee expression.
+/// - [domain]: Cloned case domain.
+/// - [vals]: Cloned arm values in original order.
+struct BuildCasesTask { on: ProofExpr, domain: CaseDomain, vals: [ProofVal] }
+
+/// Worklist task for strictly iterative [term_clone].
+///
+/// ## Variants
+/// - [#visit]: Inspect node and either emit leaf clone or queue branch assembly.
+/// - [#buildChain]: Pop cloned step proofs and assemble `#chain`.
+/// - [#buildCases]: Pop cloned arm proofs and assemble `#cases`.
+/// - [#buildInduction]: Pop step and base proofs and assemble `#induction`.
+/// - [#buildImplies]: Pop consequent proof and assemble `#implies`.
+type TermCloneTask = #visit(ProofTerm)
+  | #buildChain(BuildChainTask)
+  | #buildCases(BuildCasesTask)
+  | #buildInduction(SymId)
+  | #buildImplies(ProofExpr);
+
+/// Deeply clones every expression in [xs] iteratively.
+///
+/// ## Params
+/// - [xs]: Source expression slice.
+///
+/// ## Returns
+/// Fresh expression slice with each element cloned via [expr_clone].
+local clone_exprs(xs: [ProofExpr]) -> [ProofExpr] = loop i {
+  initial out: [ProofExpr] = [];
+  while i < xs.len;
+  e = xs[i] else #outOfBounds -> expr_bool(false);
+  out' = out.push(expr_clone(e));
+  out
+};
+
+/// Deeply clones every rewrite binding in [xs] iteratively.
+///
+/// ## Params
+/// - [xs]: Source rewrite bindings.
+///
+/// ## Returns
+/// Fresh binding slice with each expression cloned.
+local clone_sym_expr_binds(xs: [SymExprBind]) -> [SymExprBind] = loop i {
+  initial out: [SymExprBind] = [];
+  while i < xs.len;
+  b = xs[i] else #outOfBounds -> SymExprBind(var: SymId(raw: 0), expr: expr_bool(false));
+  out' = out.push(SymExprBind(var: b.var, expr: expr_clone(b.expr)));
+  out
+};
+
+/// Deeply clones every [EvalBinding] in [xs] iteratively.
+///
+/// ## Params
+/// - [xs]: Source eval bindings.
+///
+/// ## Returns
+/// Fresh eval binding slice with nested `#finiteVals` values cloned.
+local clone_eval_bindings(xs: [EvalBinding]) -> [EvalBinding] = loop i {
+  initial out: [EvalBinding] = [];
+  while i < xs.len;
+  b = xs[i] else #outOfBounds -> EvalBinding(var: SymId(raw: 0), domain: #bool);
+  dom = match b.domain {
+    #bool -> #bool,
+    #intRange(lo, hi) -> #intRange(lo, hi),
+    #finiteVals(vs) -> {
+      cloned_vs = loop j {
+        initial acc: [ProofVal] = [];
+        while j < vs.len;
+        v = vs[j] else #outOfBounds -> #bool(false);
+        acc' = acc.push(val_clone(v));
+        acc
+      };
+      #finiteVals(cloned_vs)
+    },
+  };
+  out' = out.push(EvalBinding(var: b.var, domain: dom));
+  out
+};
+
+/// Attempts to clone a leaf [ProofTerm] directly without pushing child term tasks.
+///
+/// ## Params
+/// - [node]: Candidate leaf term.
+///
+/// ## Returns
+/// `#some(ProofTerm)` for leaf constructors, or `#none` for branching constructors.
+local clone_leaf_term(node: ProofTerm) -> #some(ProofTerm) | #none = match node {
+  #eval(e) -> #some(#eval(EvalTerm(domains: clone_eval_bindings(e.domains), max_points: e.max_points))),
+  #domain(d) -> #some(#domain(DomainTerm(var_map: d.var_map, problem: d.problem, cert: d.cert))),
+  #rewrite(r) -> #some(
+    #rewrite(
+      RewriteTerm(rule: r.rule, direction: r.direction, at: r.at, bindings: clone_sym_expr_binds(r.bindings)),
+    ),
+  ),
+  #use(u) -> #some(#use(UseTerm(rule: u.rule, args: clone_exprs(u.args)))),
+  #reflect(rf) -> #some(
+    #reflect(
+      ReflectTerm(sound: rf.sound, formula: expr_clone(rf.formula), formula_digest: rf.formula_digest),
+    ),
+  ),
+  #assume(a) -> #some(#assume(AssumeTerm(why: a.why))),
+  _ -> #none,
+};
+
+/// Queues child clone tasks for a branching [ProofTerm] (`#chain`, `#cases`, `#induction`, `#implies`).
+///
+/// ## Params
+/// - [node]: Branching proof term.
+/// - [tasks]: Active clone task stack.
+///
+/// ## Returns
+/// Extended task stack.
+local push_branch_clone(node: ProofTerm, tasks: [TermCloneTask]) -> [TermCloneTask] = match node {
+  #chain(ch) -> {
+    t0 = tasks.push(
+      #buildChain(BuildChainTask(kind: ch.kind, claims: clone_exprs(ch.claims), step_count: ch.steps.len)),
+    );
+    loop i {
+      initial acc = t0;
+      while i < ch.steps.len;
+      rev = ch.steps.len - 1 - i;
+      s = ch.steps[rev] else #outOfBounds -> #assume(AssumeTerm(why: ""));
+      acc' = acc.push(#visit(s));
+      acc
+    }
+  },
+  #cases(cs) -> {
+    vals = loop i {
+      initial vs: [ProofVal] = [];
+      while i < cs.arms.len;
+      arm = cs.arms[i] else #outOfBounds -> CaseArm(value: #bool(false), body: #assume(AssumeTerm(why: "")));
+      vs' = vs.push(val_clone(arm.value));
+      vs
+    };
+    t0 = tasks.push(#buildCases(BuildCasesTask(on: expr_clone(cs.on), domain: cs.domain, vals:)));
+    loop i {
+      initial acc = t0;
+      while i < cs.arms.len;
+      rev = cs.arms.len - 1 - i;
+      arm = cs.arms[rev]
+        else #outOfBounds -> CaseArm(value: #bool(false), body: #assume(AssumeTerm(why: "")));
+      acc' = acc.push(#visit(arm.body));
+      acc
+    }
+  },
+  #induction(ind) -> tasks.push(#buildInduction(ind.on)).push(#visit(ind.step)).push(#visit(ind.base)),
+  #implies(imp) -> tasks.push(#buildImplies(expr_clone(imp.assume))).push(#visit(imp.then_proof)),
+  _ -> tasks,
+};
+
+/// Pops one [ProofTerm] from [out], falling back to an empty `#assume` sentinel.
+///
+/// ## Params
+/// - [out]: Rebuilt term stack.
+///
+/// ## Returns
+/// Pair of remaining stack and top term.
+local pop_term_pair(out: [ProofTerm]) -> ([ProofTerm], ProofTerm) = match out.pop() {
+  #empty -> ([], #assume(AssumeTerm(why: ""))),
+  (rest, top) -> (rest, top),
+};
+
+/// Strictly iterative deep clone of [term] mirroring `Clone for ProofTerm`.
+///
+/// ## Params
+/// - [term]: Source proof term.
+///
+/// ## Returns
+/// Structurally identical [ProofTerm] constructed without native recursion.
+term_clone(term: ProofTerm) -> ProofTerm {
+  final_out = loop {
+    initial tasks: [TermCloneTask] = [#visit(term)];
+    initial out: [ProofTerm] = [];
+    while tasks.len > 0;
+    match tasks.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, task) -> match task {
+        #visit(node) -> match clone_leaf_term(node) {
+          #some(leaf) -> {
+            tasks' = rest;
+            out' = out.push(leaf);
+          },
+          #none -> {
+            tasks' = push_branch_clone(node, rest);
+          },
+        },
+        #buildChain(bc) -> {
+          start = max(0, out.len - bc.step_count);
+          steps = out.slice(start, out.len);
+          tasks' = rest;
+          out' = out.slice(0, start).push(#chain(ChainTerm(kind: bc.kind, claims: bc.claims, steps:)));
+        },
+        #buildCases(bc) -> {
+          start = max(0, out.len - bc.vals.len);
+          proofs = out.slice(start, out.len);
+          arms = loop i {
+            initial acc: [CaseArm] = [];
+            while i < bc.vals.len && i < proofs.len;
+            v = bc.vals[i] else #outOfBounds -> #bool(false);
+            p = proofs[i] else #outOfBounds -> #assume(AssumeTerm(why: ""));
+            acc' = acc.push(CaseArm(value: v, body: p));
+            acc
+          };
+          tasks' = rest;
+          out' = out.slice(0, start).push(#cases(CasesTerm(on: bc.on, domain: bc.domain, arms:)));
+        },
+        #buildInduction(on) -> {
+          (o1, step) = pop_term_pair(out);
+          (o2, base) = pop_term_pair(o1);
+          tasks' = rest;
+          out' = o2.push(#induction(InductionTerm(on:, base:, step:)));
+        },
+        #buildImplies(assume) -> {
+          (o1, then_proof) = pop_term_pair(out);
+          tasks' = rest;
+          out' = o1.push(#implies(ImpliesTerm(assume:, then_proof:)));
+        },
+      },
+    };
+    out
+  };
+  (_r, top) = pop_term_pair(final_out);
+  top
+}

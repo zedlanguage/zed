@@ -1,0 +1,108 @@
+//! `Theta` structural-ownership predicates for Tier-3 hyperplane and generation-lag grounding.
+//!
+//! Mirrors: crates/zed-verify/src/trace_order_tier3.rs
+
+import verify.termination.{OptIntVal};
+
+import verify.termination_zir_arith.{
+  zir_empty_node,
+  zir_empty_region,
+  zir_empty_value_def,
+  zir_inputs_or_empty,
+};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+/// Returns `true` iff [value] originates as an output of node [target].
+local is_output_of_node(module: ZirModule, value: int, target: int) -> bool {
+  def_vd = zir_empty_value_def();
+  if value < 0 || value >= module.values.len { false } else {
+    vd = module.values[value] else #outOfBounds -> def_vd;
+    match vd.origin { #nodeOutput(nid, _) -> nid == target, _ -> false }
+  }
+}
+
+/// Returns `true` iff [value] originates as an output of any `#theta` node.
+local is_theta_output(module: ZirModule, value: int) -> bool {
+  def_vd = zir_empty_value_def();
+  def_nd = zir_empty_node();
+  if value < 0 || value >= module.values.len { false } else {
+    vd = module.values[value] else #outOfBounds -> def_vd;
+    match vd.origin {
+      #nodeOutput(nid, _) -> if nid < 0 || nid >= module.nodes.len { false } else {
+        nd = module.nodes[nid] else #outOfBounds -> def_nd;
+        match nd.kind { #theta(_) -> true, _ -> false }
+      },
+      _ -> false,
+    }
+  }
+}
+
+/// Checks whether [value] is structurally owned by a `#theta` loop (matching [req_theta] when `req_theta.has`
+/// is `true`).
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [value]: candidate SSA value id.
+/// - [req_theta]: optional required `Theta` node id.
+///
+/// ## Returns
+/// `true` iff structurally tied to the required (or any) `Theta` loop.
+is_theta_tied_value(module: ZirModule, value: int, req_theta: OptIntVal) -> bool {
+  def_vd = zir_empty_value_def();
+  def_nd = zir_empty_node();
+  def_reg = zir_empty_region();
+  if value < 0 || value >= module.values.len { false } else {
+    vd = module.values[value] else #outOfBounds -> def_vd;
+    match vd.origin {
+      #nodeOutput(nid, _) -> if nid < 0 || nid >= module.nodes.len { false } else {
+        nd = module.nodes[nid] else #outOfBounds -> def_nd;
+        trivial = match nd.kind {
+          #constVal(_) -> true,
+          #loadParam(_) -> true,
+          #returnNode -> true,
+          _ -> false,
+        };
+        if trivial { false } else {
+          is_th = match nd.kind { #theta(_) -> true, _ -> false };
+          if is_th { !req_theta.has || req_theta.val == nid } else if req_theta.has {
+            if req_theta.val < 0 || req_theta.val >= module.nodes.len { false } else {
+              rn = module.nodes[req_theta.val] else #outOfBounds -> def_nd;
+              match rn.kind {
+                #theta(body) -> if vd.region == body { true } else {
+                  ins = zir_inputs_or_empty(module, nid);
+                  loop i {
+                    initial .hit = false;
+                    while i < ins.len && !hit;
+                    if is_output_of_node(module, get_int(ins, i, -1), req_theta.val) {
+                      hit' = true;
+                    };
+                  }.hit
+                },
+                _ -> false,
+              }
+            }
+          } else {
+            in_theta_reg = if vd.region >= 0 && vd.region < module.regions.len {
+              reg = module.regions[vd.region] else #outOfBounds -> def_reg;
+              match reg.kind { #thetaBody -> true, _ -> false }
+            } else { false };
+            if in_theta_reg { true } else {
+              ins = zir_inputs_or_empty(module, nid);
+              loop i {
+                initial .hit = false;
+                while i < ins.len && !hit;
+                if is_theta_output(module, get_int(ins, i, -1)) {
+                  hit' = true;
+                };
+              }.hit
+            }
+          }
+        }
+      },
+      _ -> false,
+    }
+  }
+}

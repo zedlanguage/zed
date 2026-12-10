@@ -1,0 +1,326 @@
+//! Primitive and single-node effect classification plus iterative `State` type detection for
+//! `verify.rec_fuse_check`.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_precond.rs
+
+import intern.interner.{sym_id};
+
+import verify.fuse_check.zir_eq.{node_empty};
+
+import verify.rec_fuse_check_emit.{node_inputs_or_empty};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import zir.ir.{ValueDef, ZirModule, zir_const_val, zir_edge_fact};
+
+import zir.ir_ids.{FuncId, NodeId, ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Observable effect classification of an RVSDG region subtree.
+///
+/// Mirrors `rec_fuse_check_precond::EffectKind`.
+type EffectKind = #totalPure | #mayFailPure | #impure;
+
+/// Optional `FuncId` parameter.
+type OptFuncId = #none | #some(FuncId);
+
+/// Optional `NodeId` parameter.
+type OptNodeId = #none | #some(NodeId);
+
+/// Optional [ZirType] extracted from an edge fact.
+local type OptZirType = #none | #some(ZirType);
+
+/// Returns the integer severity rank of [e] (`0 = totalPure`, `1 = mayFailPure`, `2 = impure`).
+effect_rank(e: EffectKind) -> int = match e { #totalPure -> 0, #mayFailPure -> 1, #impure -> 2 };
+
+/// Returns the more severe of two [EffectKind] classifications.
+effect_max(a: EffectKind, b: EffectKind) -> EffectKind = if effect_rank(a) >= effect_rank(b) then a else b;
+
+/// Returns a sentinel [ValueDef] for out-of-bounds guards.
+value_def_empty() -> ValueDef = ValueDef(region: -1, origin: #regionParam(-1, -1), name: #none);
+
+/// Returns the static [ZirType] of value [v] in [m], or `#none` when missing.
+local val_type(m: ZirModule, v: ValueId) -> OptZirType = match zir_edge_fact(m, v) {
+  #some(ef) -> #some(ef.ty),
+  #none -> #none,
+};
+
+/// Returns the static [ZirType] of `ins[idx]`, or `#none` when missing.
+local input_type(m: ZirModule, ins: [ValueId], idx: int) -> OptZirType {
+  if idx < 0 || idx >= ins.len { #none } else { val_type(m, get_int(ins, idx, -1)) }
+}
+
+/// Iteratively checks whether [root] contains any `#state(_)` at any nesting depth.
+///
+/// Mirrors `rec_fuse_check_replay::type_contains_state`.
+type_contains_state(root: ZirType) -> bool {
+  empty_ts: [ZirType] = [];
+  def_rf = ZirRecordField(field: sym_id(0), ty: #unknown);
+  loop {
+    initial stk: [ZirType] = [root];
+    initial .found = false;
+    while stk.len > 0 && !found;
+    (rest, ty) = stk.pop() else #empty -> (empty_ts, #unknown);
+    match ty {
+      #state(_) -> {
+        found' = true;
+      },
+      #tuple(ts) -> {
+        stk' = loop i {
+          initial .s = rest;
+          while i < ts.len;
+          s' = s.push(ts[i] else #outOfBounds -> #unknown);
+        }.s;
+      },
+      #union(ts) -> {
+        stk' = loop i {
+          initial .s = rest;
+          while i < ts.len;
+          s' = s.push(ts[i] else #outOfBounds -> #unknown);
+        }.s;
+      },
+      #record(fs) -> {
+        stk' = loop i {
+          initial .s = rest;
+          while i < fs.len;
+          s' = s.push((fs[i] else #outOfBounds -> def_rf).ty);
+        }.s;
+      },
+      #array(inner) -> {
+        stk' = rest.push(inner);
+      },
+      #set(inner) -> {
+        stk' = rest.push(inner);
+      },
+      #range(inner) -> {
+        stk' = rest.push(inner);
+      },
+      #map(k, v) -> {
+        stk' = rest.push(k).push(v);
+      },
+      #func(ps, rs) -> {
+        s1 = loop i {
+          initial .s = rest;
+          while i < ps.len;
+          s' = s.push(ps[i] else #outOfBounds -> #unknown);
+        }.s;
+        stk' = loop i {
+          initial .s = s1;
+          while i < rs.len;
+          s' = s.push(rs[i] else #outOfBounds -> #unknown);
+        }.s;
+      },
+      _ -> {
+        stk' = rest;
+      },
+    };
+  }.found
+}
+
+/// Returns `true` iff shift node [nid] shifts an `#int` by a constant integer in `0..=63`.
+local shift_amount_is_safe_const(m: ZirModule, nid: NodeId) -> bool {
+  ins = node_inputs_or_empty(m, nid);
+  lhs_int = match input_type(m, ins, 0) { #some(#int) -> true, _ -> false };
+  if ins.len != 2 || !lhs_int { false } else {
+    vd = m.values[get_int(ins, 1, -1)] else #outOfBounds -> value_def_empty();
+    match vd.origin {
+      #nodeOutput(c_nid, 0) -> match (m.nodes[c_nid] else #outOfBounds -> node_empty()).kind {
+        #constVal(cid) -> match zir_const_val(m, cid) { #some(#int(n)) -> n >= 0 && n <= 63, _ -> false },
+        _ -> false,
+      },
+      _ -> false,
+    }
+  }
+}
+
+/// Returns `true` iff [v] is produced by a constant `#atom(_)` node.
+local val_is_const_atom(m: ZirModule, v: ValueId) -> bool {
+  vd = m.values[v] else #outOfBounds -> value_def_empty();
+  match vd.origin {
+    #nodeOutput(nid, 0) -> match (m.nodes[nid] else #outOfBounds -> node_empty()).kind {
+      #constVal(cid) -> match zir_const_val(m, cid) { #some(#atom(_)) -> true, _ -> false },
+      _ -> false,
+    },
+    _ -> false,
+  }
+}
+
+/// Returns `true` iff [v] has static atom type or is a constant atom literal.
+local val_is_const_or_atom(m: ZirModule, v: ValueId) -> bool = match val_type(m, v) {
+  #some(#atomAny) -> true,
+  #some(#atomSym(_)) -> true,
+  _ -> val_is_const_atom(m, v),
+};
+
+/// Returns `1` (`#int`), `2` (`#bool`), `3` (`#str`), or `0` for non-orderable types.
+local orderable_scalar_tag(ty: ZirType) -> int = match ty { #int -> 1, #bool -> 2, #str -> 3, _ -> 0 };
+
+/// Returns the orderable scalar tag of value [v], or `0` when absent or non-orderable.
+local val_orderable_tag(m: ZirModule, v: ValueId) -> int = match val_type(m, v) {
+  #some(t) -> orderable_scalar_tag(t),
+  #none -> 0,
+};
+
+/// Returns `true` iff every `step`-strided key in [ins] has the same orderable scalar type.
+local keys_uniform_orderable(m: ZirModule, ins: [ValueId], step: int) -> bool {
+  if ins.len == 0 { true } else {
+    k0 = val_orderable_tag(m, get_int(ins, 0, -1));
+    if k0 == 0 { false } else {
+      loop {
+        initial i = step;
+        initial .ok = true;
+        while i < ins.len && ok;
+        ok' = val_orderable_tag(m, get_int(ins, i, -1)) == k0;
+        i' = i + step;
+      }.ok
+    }
+  }
+}
+
+/// Returns `true` iff [a] and [b] are both `#some` and structurally equal.
+local opt_ty_eq(a: OptZirType, b: OptZirType) -> bool = match a {
+  #some(ta) -> match b { #some(tb) -> zir_type_eq(ta, tb), #none -> false },
+  #none -> false,
+};
+
+/// Returns `true` iff [t] is `#int`, `#f32`, or `#f64`.
+local is_num_ty(t: OptZirType) -> bool = match t {
+  #some(#int) -> true,
+  #some(#f32) -> true,
+  #some(#f64) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [t] is `#int`, `#f32`, `#f64`, or `#str`.
+local is_ord_ty(t: OptZirType) -> bool = is_num_ty(t) || match t { #some(#str) -> true, _ -> false };
+
+/// Returns `true` iff [t] is a total equality scalar (`#int`, `#bool`, `#f32`, `#f64`, `#str`, `#unit`).
+local is_eq_scalar_ty(t: OptZirType) -> bool = is_ord_ty(t)
+  || match t { #some(#bool) -> true, #some(#unit) -> true, _ -> false };
+
+/// Returns `true` iff all even-indexed inputs of `RecordMake` are constant atoms.
+local record_keys_const_atoms(m: ZirModule, ins: [ValueId]) -> bool {
+  if ins.len mod 2 != 0 { false } else {
+    loop {
+      initial i = 0;
+      initial .ok = true;
+      while i < ins.len && ok;
+      ok' = val_is_const_atom(m, get_int(ins, i, -1));
+      i' = i + 2;
+    }.ok
+  }
+}
+
+/// Classifies the totality of a primitive operation node [nid] with opcode [op].
+///
+/// Mirrors `rec_fuse_check_precond::classify_prim_effect`.
+local classify_prim_effect(m: ZirModule, nid: NodeId, op: PrimOp) -> EffectKind {
+  ins = node_inputs_or_empty(m, nid);
+  t0 = input_type(m, ins, 0);
+  t1 = input_type(m, ins, 1);
+  total = match op {
+    #tupleMake -> true,
+    #arrayMake -> true,
+    #atomIs(_) -> true,
+    #isAnyAtom -> true,
+    #recordMake -> record_keys_const_atoms(m, ins),
+    #mapMake -> ins.len mod 2 == 0 && keys_uniform_orderable(m, ins, 2),
+    #setMake -> keys_uniform_orderable(m, ins, 1),
+    #add -> ins.len == 2 && is_num_ty(t0) && opt_ty_eq(t0, t1),
+    #sub -> ins.len == 2 && is_num_ty(t0) && opt_ty_eq(t0, t1),
+    #mul -> ins.len == 2 && is_num_ty(t0) && opt_ty_eq(t0, t1),
+    #neg -> ins.len == 1 && is_num_ty(t0),
+    #abs -> ins.len == 1 && is_num_ty(t0),
+    #eq -> ins.len == 2
+      && (val_is_const_or_atom(m, get_int(ins, 0, -1))
+        || val_is_const_or_atom(m, get_int(ins, 1, -1))
+        || is_eq_scalar_ty(t0) && opt_ty_eq(t0, t1)),
+    #ne -> ins.len == 2
+      && (val_is_const_or_atom(m, get_int(ins, 0, -1))
+        || val_is_const_or_atom(m, get_int(ins, 1, -1))
+        || is_eq_scalar_ty(t0) && opt_ty_eq(t0, t1)),
+    #lt -> ins.len == 2 && is_ord_ty(t0) && opt_ty_eq(t0, t1),
+    #le -> ins.len == 2 && is_ord_ty(t0) && opt_ty_eq(t0, t1),
+    #gt -> ins.len == 2 && is_ord_ty(t0) && opt_ty_eq(t0, t1),
+    #ge -> ins.len == 2 && is_ord_ty(t0) && opt_ty_eq(t0, t1),
+    #and -> ins.len == 2 && match t0 { #some(#bool) -> true, _ -> false } && opt_ty_eq(t0, t1),
+    #or -> ins.len == 2 && match t0 { #some(#bool) -> true, _ -> false } && opt_ty_eq(t0, t1),
+    #xor -> ins.len == 2 && match t0 { #some(#bool) -> true, _ -> false } && opt_ty_eq(t0, t1),
+    #not -> ins.len == 1 && match t0 { #some(#bool) -> true, _ -> false },
+    #bitAnd -> ins.len == 2 && match t0 { #some(#int) -> true, _ -> false } && opt_ty_eq(t0, t1),
+    #bitOr -> ins.len == 2 && match t0 { #some(#int) -> true, _ -> false } && opt_ty_eq(t0, t1),
+    #bitXor -> ins.len == 2 && match t0 { #some(#int) -> true, _ -> false } && opt_ty_eq(t0, t1),
+    #bitNot -> ins.len == 1 && match t0 { #some(#int) -> true, _ -> false },
+    #tupleGet(i) -> ins.len == 1 && match t0 { #some(#tuple(es)) -> i >= 0 && i < es.len, _ -> false },
+    #arrayLen -> ins.len == 1 && match t0 { #some(#array(_)) -> true, _ -> false },
+    #arrayPush -> ins.len == 2 && match t0 { #some(#array(_)) -> true, _ -> false },
+    #atomTag -> ins.len == 1 && match t0 { #some(#atomAny) -> true, #some(#atomSym(_)) -> true, _ -> false },
+    #mapLen -> ins.len == 1 && match t0 { #some(#map(_, _)) -> true, _ -> false },
+    #mapKeys -> ins.len == 1 && match t0 { #some(#map(_, _)) -> true, _ -> false },
+    #mapValues -> ins.len == 1 && match t0 { #some(#map(_, _)) -> true, _ -> false },
+    #mapContains -> ins.len == 2
+      && match t0 {
+        #some(#map(k, _)) -> orderable_scalar_tag(k) != 0 && opt_ty_eq(t1, #some(k)),
+        _ -> false,
+      },
+    #setLen -> ins.len == 1 && match t0 { #some(#set(_)) -> true, _ -> false },
+    _ -> false,
+  };
+  if total then #totalPure else #mayFailPure
+}
+
+/// Classifies the direct effect of one node [nid], treating [allowed_self] self-calls and verified structural
+/// nodes in [exempt_total] as `#totalPure`.
+///
+/// Mirrors `rec_fuse_check_precond::classify_node_effect`.
+classify_node_effect(
+  m: ZirModule,
+  func_impure: [bool],
+  nid: NodeId,
+  allowed_self: OptFuncId,
+  exempt_total: [NodeId],
+) -> EffectKind {
+  nd = m.nodes[nid] else #outOfBounds -> node_empty();
+  match nd.kind {
+    #constVal(cid) -> match zir_const_val(m, cid) {
+      #some(#atom(_)) -> if contains_int(exempt_total, nid) then #totalPure else #mayFailPure,
+      _ -> #totalPure,
+    },
+    #theta(_) -> if contains_int(exempt_total, nid) then #totalPure else #mayFailPure,
+    #loadParam(_) -> #totalPure,
+    #lambda(_, _, _) -> #totalPure,
+    #gamma(_) -> #totalPure,
+    #elseHandle(_, _, _) -> #totalPure,
+    #returnNode -> #impure,
+    #parBool(_, _, _) -> #impure,
+    #parFork(_, _, _, _) -> #impure,
+    #dagSchedule(_, _, _) -> #impure,
+    #portCall(_, _) -> #impure,
+    #apply(#indirect) -> #impure,
+    #apply(#direct(c)) -> {
+      is_self = match allowed_self { #some(s) -> s == c, #none -> false };
+      if is_self { #totalPure } else if func_impure[c] else #outOfBounds -> true { #impure } else {
+        #mayFailPure
+      }
+    },
+    #prim(op) -> match op {
+      #arrayGet -> if contains_int(exempt_total, nid) { #totalPure } else {
+        classify_prim_effect(m, nid, op)
+      },
+      #tupleGet(0) -> if contains_int(exempt_total, nid) { #totalPure } else {
+        classify_prim_effect(m, nid, op)
+      },
+      #tupleGet(1) -> if contains_int(exempt_total, nid) { #totalPure } else {
+        classify_prim_effect(m, nid, op)
+      },
+      #shr -> if shift_amount_is_safe_const(m, nid) then #totalPure else #mayFailPure,
+      #shl -> if shift_amount_is_safe_const(m, nid) then #totalPure else #mayFailPure,
+      _ -> classify_prim_effect(m, nid, op),
+    },
+  }
+}

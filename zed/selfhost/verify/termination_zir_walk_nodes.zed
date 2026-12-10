@@ -1,0 +1,330 @@
+//! Termination zir walk nodes. Mirrors `crates/zed-verify/src/termination_zir_walk.rs`. Visits one RVSDG node
+//! `nid` inside the active region, updating `state`.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_walk.rs
+
+import intern.interner.{sym_id};
+
+import verify.linear.{LinearIneq};
+
+import verify.termination_error.{IntMap};
+
+import zir.arr.{get_int};
+
+import verify.termination.{OptIntVal};
+
+import verify.termination_zir_arith.{
+  I64Bound,
+  i64_bounds_get,
+  i64_bounds_insert,
+  int_fits_i64,
+  zir_else_arms_or_empty,
+  zir_empty_node,
+  zir_empty_region,
+  zir_inputs_or_empty,
+  zir_outputs_or_empty,
+  zir_regions_or_empty,
+};
+
+import zir.ir.{Node, Region, ZirModule};
+
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, OptRegionId};
+
+import verify.termination_zir_ineq.{affine_arena_push_const, val_models_get, val_models_insert};
+
+import verify.termination_zir_ineq_ext.{VarTarget};
+
+import verify.termination_zir_theta.{extract_theta_info};
+
+import verify.termination_zir_walk_state.{ZirWalkState};
+
+import verify.termination_zir_walk_ext.{
+  push_region,
+  record_apply,
+  record_prim,
+  schedule_gamma,
+  walk_add_unique,
+};
+
+import verify.termination_zir_walk_types.{ZirMemberFacts};
+
+/// Marks `state.facts.has_heap_alloc = true`.
+///
+/// ## Params
+/// - [state]: active walker state.
+///
+/// ## Returns
+/// Updated [ZirWalkState] with `has_heap_alloc` set.
+local set_heap_alloc(state: ZirWalkState) -> ZirWalkState {
+  f = state.facts;
+  facts = ZirMemberFacts(
+    intra_calls: f.intra_calls,
+    ext_callees: f.ext_callees,
+    ext_calls: f.ext_calls,
+    has_indirect_call: f.has_indirect_call,
+    has_heap_alloc: true,
+    has_bigint_arith_alloc: f.has_bigint_arith_alloc,
+    i64_arith_param_deps: f.i64_arith_param_deps,
+    has_combinator_op: f.has_combinator_op,
+    has_open_range: f.has_open_range,
+    thetas: f.thetas,
+    param_cand_lo: f.param_cand_lo,
+    param_cand_hi: f.param_cand_hi,
+    ret_cand_lo: f.ret_cand_lo,
+    return_vals: f.return_vals,
+  );
+  ZirWalkState(
+    arena: state.arena,
+    models: state.models,
+    int_bounds: state.int_bounds,
+    gamma_outputs: state.gamma_outputs,
+    facts:,
+    work: state.work,
+  )
+}
+
+/// Processes a `NodeKind::Const` node, recording `i64` intervals, heap constants, and affine constant models.
+///
+/// Mirrors `ZirWalkState::visit_const`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [state]: active walker state.
+/// - [cid]: constant pool index.
+/// - [outputs]: node output SSA value ids.
+///
+/// ## Returns
+/// Updated [ZirWalkState].
+local visit_const(module: ZirModule, state: ZirWalkState, cid: int, outputs: [int]) -> ZirWalkState {
+  if cid < 0 || cid >= module.consts.len { state } else {
+    def_cv: ConstVal = #unit;
+    cv: ConstVal = module.consts[cid] else #outOfBounds -> def_cv;
+    f = state.facts;
+    match cv {
+      #int(n) -> {
+        fits = int_fits_i64(n);
+        // Small `i64` literals seed singleton intervals; bigints require heap allocation.
+        int_bounds = if fits && outputs.len > 0 {
+          i64_bounds_insert(state.int_bounds, get_int(outputs, 0, -1), I64Bound(lo: n, hi: n, param_deps: []))
+        } else { state.int_bounds };
+        facts = ZirMemberFacts(
+          intra_calls: f.intra_calls,
+          ext_callees: f.ext_callees,
+          ext_calls: f.ext_calls,
+          has_indirect_call: f.has_indirect_call,
+          has_heap_alloc: if fits then f.has_heap_alloc else true,
+          has_bigint_arith_alloc: f.has_bigint_arith_alloc,
+          i64_arith_param_deps: f.i64_arith_param_deps,
+          has_combinator_op: f.has_combinator_op,
+          has_open_range: f.has_open_range,
+          thetas: f.thetas,
+          param_cand_lo: f.param_cand_lo,
+          param_cand_hi: f.param_cand_hi,
+          ret_cand_lo: f.ret_cand_lo,
+          return_vals: f.return_vals,
+        );
+        if outputs.len > 0 {
+          pr = affine_arena_push_const(state.arena, n);
+          models = val_models_insert(state.models, get_int(outputs, 0, -1), #vmAffine(pr.id));
+          ZirWalkState(
+            arena: pr.arena,
+            models:,
+            int_bounds:,
+            gamma_outputs: state.gamma_outputs,
+            facts:,
+            work: state.work,
+          )
+        } else {
+          ZirWalkState(
+            arena: state.arena,
+            models: state.models,
+            int_bounds:,
+            gamma_outputs: state.gamma_outputs,
+            facts:,
+            work: state.work,
+          )
+        }
+      },
+      #str(_) -> set_heap_alloc(state),
+      #bytes(_) -> set_heap_alloc(state),
+      #rat(_) -> set_heap_alloc(state),
+      _ -> state,
+    }
+  }
+}
+
+/// Propagates `models` and `int_bounds` for a `NodeKind::LoadParam` node.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [state]: active walker state.
+/// - [region_id]: enclosing `RegionId` of the node.
+/// - [index]: zero-based region parameter index.
+/// - [outputs]: node output SSA value ids.
+///
+/// ## Returns
+/// Updated [ZirWalkState].
+local step_load_param(
+  module: ZirModule,
+  state: ZirWalkState,
+  region_id: int,
+  index: int,
+  outputs: [int],
+) -> ZirWalkState {
+  if region_id < 0 || region_id >= module.regions.len || outputs.len == 0 { state } else {
+    def_reg = zir_empty_region();
+    reg = module.regions[region_id] else #outOfBounds -> def_reg;
+    if index < 0 || index >= reg.params.len { state } else {
+      param_vid = get_int(reg.params, index, -1);
+      out = get_int(outputs, 0, -1);
+      om = val_models_get(state.models, param_vid);
+      models = if om.has then val_models_insert(state.models, out, om.val) else state.models;
+      oib = i64_bounds_get(state.int_bounds, param_vid);
+      int_bounds = if oib.has then i64_bounds_insert(state.int_bounds, out, oib.val) else state.int_bounds;
+      ZirWalkState(
+        arena: state.arena,
+        models:,
+        int_bounds:,
+        gamma_outputs: state.gamma_outputs,
+        facts: state.facts,
+        work: state.work,
+      )
+    }
+  }
+}
+
+/// Pushes every region in `module.region_pool` covered by [span] with `in_tail: false`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [state]: active walker state.
+/// - [span]: half-open span into `module.region_pool`.
+/// - [guards]: linear path guards.
+/// - [neq_guards]: disequality path guards.
+///
+/// ## Returns
+/// Updated [ZirWalkState].
+local push_region_span(
+  module: ZirModule,
+  state: ZirWalkState,
+  span: IdSpan,
+  guards: [LinearIneq],
+  neq_guards: [VarTarget],
+) -> ZirWalkState {
+  brs = zir_regions_or_empty(module, span);
+  loop i {
+    initial .st = state;
+    while i < brs.len;
+    st' = push_region(st, get_int(brs, i, -1), false, guards, neq_guards);
+  }.st
+}
+
+/// Pushes [body], every handler arm in [arms_span], and optional [default_arm] of an `ElseHandle`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [state]: active walker state.
+/// - [body]: primary try-body region id.
+/// - [arms_span]: span of atom-specific recovery arms.
+/// - [default_arm]: optional fallback recovery arm.
+/// - [guards]: linear path guards.
+/// - [neq_guards]: disequality path guards.
+///
+/// ## Returns
+/// Updated [ZirWalkState].
+local push_else_handle(
+  module: ZirModule,
+  state: ZirWalkState,
+  body: int,
+  arms_span: IdSpan,
+  default_arm: OptRegionId,
+  guards: [LinearIneq],
+  neq_guards: [VarTarget],
+) -> ZirWalkState {
+  st0 = push_region(state, body, false, guards, neq_guards);
+  arms = zir_else_arms_or_empty(module, arms_span);
+  st1 = loop i {
+    initial .st = st0;
+    while i < arms.len;
+    arm = arms[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+    st' = push_region(st, arm.handler, false, guards, neq_guards);
+  }.st;
+  match default_arm { #some(dr) -> push_region(st1, dr, false, guards, neq_guards), #none -> st1 }
+}
+
+/// Visits one RVSDG node [nid] inside the active region, updating [state].
+///
+/// Mirrors `ZirWalkState::visit_node`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [func_to_member]: map from SCC `FuncId` to member index.
+/// - [state]: active walker state.
+/// - [nid]: node index to visit.
+/// - [tail_val]: optional tail result SSA value id.
+/// - [guards]: linear path guards.
+/// - [neq_guards]: disequality path guards.
+///
+/// ## Returns
+/// Updated [ZirWalkState].
+visit_node(
+  module: ZirModule,
+  func_to_member: IntMap,
+  state: ZirWalkState,
+  nid: int,
+  tail_val: OptIntVal,
+  guards: [LinearIneq],
+  neq_guards: [VarTarget],
+) -> ZirWalkState {
+  if nid < 0 || nid >= module.nodes.len { state } else {
+    def_nd = zir_empty_node();
+    node = module.nodes[nid] else #outOfBounds -> def_nd;
+    inputs = zir_inputs_or_empty(module, nid);
+    outputs = zir_outputs_or_empty(module, nid);
+    match node.kind {
+      #loadParam(index) -> step_load_param(module, state, node.region, index, outputs),
+      #constVal(cid) -> visit_const(module, state, cid, outputs),
+      #prim(op) -> record_prim(module, state, op, inputs, outputs),
+      #lambda(body, _, _) -> push_region(set_heap_alloc(state), body, false, guards, neq_guards),
+      #apply(target) -> record_apply(
+        func_to_member,
+        state,
+        target,
+        inputs,
+        outputs,
+        tail_val,
+        guards,
+        neq_guards,
+      ),
+      #gamma(branches) -> {
+        go = loop i {
+          initial .acc = state.gamma_outputs;
+          while i < outputs.len;
+          acc' = walk_add_unique(acc, get_int(outputs, i, -1));
+        }.acc;
+        st1 = state with { gamma_outputs = go };
+        schedule_gamma(module, st1, branches, inputs, outputs, tail_val, guards, neq_guards)
+      },
+      #theta(body) -> {
+        th = extract_theta_info(module, body);
+        f = state.facts;
+        st1 = state with { facts = f with { thetas = f.thetas.push(th) } };
+        push_region(st1, body, false, guards, neq_guards)
+      },
+      #elseHandle(body, arms, def_arm) -> push_else_handle(
+        module,
+        state,
+        body,
+        arms,
+        def_arm,
+        guards,
+        neq_guards,
+      ),
+      #parBool(_, _, branches) -> push_region_span(module, state, branches, guards, neq_guards),
+      #parFork(_, _, _, branches) -> push_region_span(module, state, branches, guards, neq_guards),
+      #dagSchedule(_, chunks, _) -> push_region_span(module, state, chunks, guards, neq_guards),
+      #portCall(_, _) -> state,
+      #returnNode -> state,
+    }
+  }
+}

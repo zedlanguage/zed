@@ -1,0 +1,346 @@
+//! Static graph-table builders and pure RVSDG helpers for incremental law replay.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/incremental_edits.rs
+//!
+//! Provides `build_bfs_regions`, `build_use_and_call_tables`, `remove_unreached`, `in_region_producer`,
+//! `has_child_regions`, and linear `RC=1` bucket-array helpers shared by `incremental_state`,
+//! `incremental_edits`, and `incremental_commit` without import cycles.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import hash.digest.{Digest};
+
+import verify.law_replay.incremental_hash_types.{DigestMultiset, digest_multiset_remove};
+
+import verify.law_replay.keypath.{node_inputs_arr};
+
+import verify.law_replay.purity_classify.{for_each_child_region_ids};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_func_def, default_node, default_region, default_value_def};
+
+import zir.ir.{ZirModule};
+
+/// Reachable region BFS order together with dense position and owning-function maps.
+///
+/// Uses `-1` sentinels for unreachable regions in [region_bfs_pos] and [region_owner_func].
+///
+/// ## Fields
+/// - [bfs_regions]: Reachable `RegionId`s in BFS discovery order.
+/// - [region_bfs_pos]: Zero-based BFS position per `RegionId` (`-1` when unreachable).
+/// - [region_owner_func]: Owning top-level `FuncId` per `RegionId` (`-1` when unreachable).
+struct BfsRegionsOut { bfs_regions: [int], region_bfs_pos: [int], region_owner_func: [int] }
+
+/// Initial reverse def-use and direct-call tables built across all reachable regions.
+///
+/// Mirrors `incremental_edits.rs::UseAndCallTables`.
+///
+/// ## Fields
+/// - [value_users]: Reverse `ValueId -> [NodeId]` use lists.
+/// - [region_results_users]: Reverse `ValueId -> [RegionId]` map for region results.
+/// - [func_has_calls]: Per-`FuncId` flag set when the function makes or receives a direct call.
+struct UseAndCallTables {
+  value_users: [[int]],
+  region_results_users: Map(int, [int]),
+  func_has_calls: [bool],
+}
+
+/// Allocates a length-[n] array of empty `[int]` buckets in $O(n)$ time.
+///
+/// ## Params
+/// - [n]: Desired bucket count.
+///
+/// ## Returns
+/// Array of `max(n, 0)` empty `[int]` arrays.
+fill_int_buckets(n: int) -> [[int]] = loop i {
+  initial .out: [[int]] = [];
+  while i < n;
+  empty: [int] = [];
+  out' = out.push(empty);
+}.out;
+
+/// Appends [val] to `tbl[idx]` linearly at `RC=1` without copying the outer or inner array.
+///
+/// ## Params
+/// - [tbl]: Owned bucket table.
+/// - [idx]: Target bucket index.
+/// - [val]: Element to push.
+///
+/// ## Returns
+/// Updated bucket table (unchanged when [idx] is out of bounds).
+push_int_bucket(tbl: [[int]], idx: int, val: int) -> [[int]] = if idx >= 0 && idx < tbl.len {
+  empty: [int] = [];
+  empty_tbl: [[int]] = [];
+  cur: [int] = tbl[idx] else #outOfBounds -> empty;
+  // Detach `tbl[idx]` first so `cur` drops back to `RC=1` before `.push`.
+  t0: [[int]] = tbl.set(idx, empty) else #outOfBounds -> empty_tbl;
+  t0.set(idx, cur.push(val)) else #outOfBounds -> empty_tbl
+} else { tbl };
+
+/// Replaces `tbl[idx]` with [bucket] linearly at `RC=1`.
+///
+/// ## Params
+/// - [tbl]: Owned bucket table.
+/// - [idx]: Target bucket index.
+/// - [bucket]: Replacement `[int]` bucket.
+///
+/// ## Returns
+/// Updated bucket table (unchanged when [idx] is out of bounds).
+set_int_bucket(tbl: [[int]], idx: int, bucket: [int]) -> [[int]] = if idx >= 0 && idx < tbl.len {
+  empty_tbl: [[int]] = [];
+  tbl.set(idx, bucket) else #outOfBounds -> empty_tbl
+} else { tbl };
+
+/// Swaps `tbl[idx]` with an empty bucket and returns `(updated_tbl, taken_bucket)` at `RC=1`.
+///
+/// Mirrors `std::mem::take(&mut table[idx])`.
+///
+/// ## Params
+/// - [tbl]: Owned bucket table.
+/// - [idx]: Target bucket index.
+///
+/// ## Returns
+/// Tuple `(updated_tbl, taken_bucket)`.
+take_int_bucket(tbl: [[int]], idx: int) -> ([[int]], [int]) = if idx >= 0 && idx < tbl.len {
+  empty: [int] = [];
+  empty_tbl: [[int]] = [];
+  cur: [int] = tbl[idx] else #outOfBounds -> empty;
+  t0: [[int]] = tbl.set(idx, empty) else #outOfBounds -> empty_tbl;
+  (t0, cur)
+} else { (tbl, []) };
+
+/// Extends [tbl] with empty `[int]` buckets until its length reaches at least [target_len].
+///
+/// ## Params
+/// - [tbl]: Owned bucket table.
+/// - [target_len]: Desired minimum length.
+///
+/// ## Returns
+/// Grown bucket table.
+grow_int_buckets(tbl: [[int]], target_len: int) -> [[int]] = loop {
+  initial .out = tbl;
+  while out.len < target_len;
+  empty: [int] = [];
+  out' = out.push(empty);
+}.out;
+
+/// Appends [rid] to the bucket mapped to [vid] inside [m].
+///
+/// ## Params
+/// - [m]: Reverse region-result user map.
+/// - [vid]: Referenced `ValueId`.
+/// - [rid]: Owning `RegionId`.
+///
+/// ## Returns
+/// Updated map with [rid] appended under [vid].
+push_region_result_user(m: Map(int, [int]), vid: int, rid: int) -> Map(int, [int]) {
+  prev: [int] = m.get(vid) else #notFound -> [];
+  m.set(vid, prev.push(rid))
+}
+
+/// Computes the canonical BFS reachable-region order, positions, and owning top-level functions.
+///
+/// Mirrors `incremental_edits.rs::build_bfs_regions`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+///
+/// ## Returns
+/// [BfsRegionsOut] carrying `bfs_regions`, `region_bfs_pos`, and `region_owner_func`.
+build_bfs_regions(m: ZirModule) -> BfsRegionsOut {
+  r_len = m.regions.len;
+  // Seed BFS with every top-level function body in FuncId order.
+  seeded = loop fid {
+    initial .bfs: [int] = [];
+    initial .pos = fill_ints(r_len, -1);
+    initial .owner = fill_ints(r_len, -1);
+    while fid < m.funcs.len;
+    func = m.funcs[fid] else #outOfBounds -> default_func_def();
+    ri = func.body;
+    if ri >= 0 && ri < r_len && get_int(pos, ri, -1) < 0 {
+      pos' = set_int(pos, ri, bfs.len);
+      owner' = set_int(owner, ri, fid);
+      bfs' = bfs.push(ri);
+    };
+  };
+  // Drain BFS queue across child regions of every reachable node.
+  done = loop {
+    initial .bfs = seeded.bfs;
+    initial .pos = seeded.pos;
+    initial .owner = seeded.owner;
+    initial head = 0;
+    while head < bfs.len;
+    rid = get_int(bfs, head, -1);
+    head' = head + 1;
+    if rid >= 0 && rid < r_len {
+      fid = get_int(owner, rid, -1);
+      reg = m.regions[rid] else #outOfBounds -> default_region();
+      nst = loop j {
+        initial .b = bfs;
+        initial .p = pos;
+        initial .o = owner;
+        while j < reg.nodes.len;
+        nid = get_int(reg.nodes, j, -1);
+        kids = for_each_child_region_ids(m, nid);
+        kst = loop k {
+          initial .kb = b;
+          initial .kp = p;
+          initial .ko = o;
+          while k < kids.len;
+          ci = get_int(kids, k, -1);
+          if ci >= 0 && ci < r_len && get_int(kp, ci, -1) < 0 {
+            kp' = set_int(kp, ci, kb.len);
+            ko' = set_int(ko, ci, fid);
+            kb' = kb.push(ci);
+          };
+        };
+        b' = kst.kb;
+        p' = kst.kp;
+        o' = kst.ko;
+      };
+      bfs' = nst.b;
+      pos' = nst.p;
+      owner' = nst.o;
+    };
+  };
+  BfsRegionsOut(bfs_regions: done.bfs, region_bfs_pos: done.pos, region_owner_func: done.owner)
+}
+
+/// Records node-level reverse def-use and direct-call flags for one region [rid].
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [rid]: Target `RegionId`.
+/// - [caller]: Owning `FuncId` (`-1` when none).
+/// - [vu0]: Initial `value_users` table.
+/// - [fc0]: Initial `func_has_calls` mask.
+///
+/// ## Returns
+/// Record with updated `.vu` and `.fc`.
+local scan_region_node_uses(m: ZirModule, rid: int, caller: int, vu0: [[int]], fc0: [bool]) {
+  reg = m.regions[rid] else #outOfBounds -> default_region();
+  loop j {
+    initial .vu = vu0;
+    initial .fc = fc0;
+    while j < reg.nodes.len;
+    nid = get_int(reg.nodes, j, -1);
+    nd = if nid >= 0 && nid < m.nodes.len { m.nodes[nid] else #outOfBounds -> default_node() } else {
+      default_node()
+    };
+    vu1 = if nid >= 0 && nid < m.nodes.len {
+      match nd.kind {
+        #loadParam(pidx) -> if pidx >= 0 && pidx < reg.params.len {
+          push_int_bucket(vu, get_int(reg.params, pidx, -1), nid)
+        } else { vu },
+        _ -> vu,
+      }
+    } else { vu };
+    fc' = if nid >= 0 && nid < m.nodes.len {
+      match nd.kind {
+        #apply(#direct(callee)) -> {
+          f1 = if caller >= 0 then set_bool(fc, caller, true) else fc;
+          if callee >= 0 && callee < f1.len then set_bool(f1, callee, true) else f1
+        },
+        _ -> fc,
+      }
+    } else { fc };
+    ins = node_inputs_arr(m, nid);
+    vu' = loop k {
+      initial .acc = vu1;
+      while k < ins.len;
+      acc' = push_int_bucket(acc, get_int(ins, k, -1), nid);
+    }.acc;
+  }
+}
+
+/// Builds reverse `value_users`, `region_results_users`, and `func_has_calls` tables over [bfs_regions].
+///
+/// Mirrors `incremental_edits.rs::build_use_and_call_tables`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [bfs_regions]: Reachable `RegionId`s in BFS order.
+/// - [region_owner_func]: Owning `FuncId` per `RegionId` (`-1` when unreachable).
+///
+/// ## Returns
+/// Populated [UseAndCallTables].
+build_use_and_call_tables(m: ZirModule, bfs_regions: [int], region_owner_func: [int]) -> UseAndCallTables {
+  st = loop i {
+    initial .vu = fill_int_buckets(m.values.len);
+    initial .rru: Map(int, [int]) = Map();
+    initial .fc = fill_bools(m.funcs.len, false);
+    while i < bfs_regions.len;
+    rid = get_int(bfs_regions, i, -1);
+    if rid >= 0 && rid < m.regions.len {
+      caller = get_int(region_owner_func, rid, -1);
+      nst = scan_region_node_uses(m, rid, caller, vu, fc);
+      vu' = nst.vu;
+      fc' = nst.fc;
+      reg = m.regions[rid] else #outOfBounds -> default_region();
+      rru' = loop k {
+        initial .rm = rru;
+        while k < reg.results.len;
+        rv = get_int(reg.results, k, -1);
+        rm' = push_region_result_user(rm, rv, rid);
+      }.rm;
+    };
+  };
+  UseAndCallTables(value_users: st.vu, region_results_users: st.rru, func_has_calls: st.fc)
+}
+
+/// Decrements one copy of [d] from unreached-node multiset [ms], dropping zeroed entries.
+///
+/// Mirrors `incremental_edits.rs::remove_unreached`.
+///
+/// ## Params
+/// - [ms]: Current [DigestMultiset].
+/// - [d]: Node [Digest] to decrement/remove.
+///
+/// ## Returns
+/// Updated [DigestMultiset].
+remove_unreached(ms: DigestMultiset, d: Digest) -> DigestMultiset = digest_multiset_remove(ms, d);
+
+/// Returns the producing `NodeId` of [vid] when [vid] is defined by a node inside [rid].
+///
+/// Mirrors `incremental_edits.rs::in_region_producer`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [rid]: Target `RegionId`.
+/// - [vid]: Candidate `ValueId`.
+///
+/// ## Returns
+/// `#some(nid)` when [vid] is a `#nodeOutput` inside [rid], else `#none`.
+in_region_producer(m: ZirModule, rid: int, vid: int) -> #some(int) | #none = if vid < 0
+  || vid >= m.values.len { #none } else {
+  def = m.values[vid] else #outOfBounds -> default_value_def();
+  if def.region != rid { #none } else {
+    match def.origin { #nodeOutput(node, _) -> #some(node), #regionParam(_, _) -> #none }
+  }
+};
+
+/// Returns `true` iff node [nid] owns one or more child regions.
+///
+/// Mirrors `incremental_edits.rs::has_child_regions` (including `#parBool`, `#parFork`, and `#dagSchedule`
+/// child-bearing structural nodes consistently with `for_each_child_region_ids`).
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// `true` iff [nid] is a child-region-bearing structural node.
+has_child_regions(m: ZirModule, nid: int) -> bool = if nid < 0 || nid >= m.nodes.len { false } else {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  match nd.kind {
+    #lambda(_, _, _) -> true,
+    #theta(_) -> true,
+    #gamma(_) -> true,
+    #elseHandle(_, _, _) -> true,
+    #parBool(_, _, _) -> true,
+    #parFork(_, _, _, _) -> true,
+    #dagSchedule(_, _, _) -> true,
+    _ -> false,
+  }
+};

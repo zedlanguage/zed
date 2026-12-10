@@ -1,0 +1,328 @@
+//! Independent side-condition analyzers for 28-law structural replay.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/guards.rs
+//!
+//! Combines purity-cached region/value/lambda analyzers with `verify.law_replay.{guards_core,guards_bounds}`.
+
+import intern.interner.{StringInterner, SymId};
+
+import verify.law_replay.guards_bounds.{is_hard_bubbling_boundary, proved_nonzero_int};
+
+import verify.law_replay.guards_core.{
+  Join3Flags,
+  cert_is_identity,
+  compose_certs,
+  decode_join3_flags,
+  is_float_type,
+  lambda_arity,
+  lambda_body_of,
+  static_failure_atom,
+  type_admits_atom,
+};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_producer};
+
+import verify.law_replay.purity_cache.{region_cannot_fail_cached};
+
+import verify.law_replay.purity_classify.{node_pure_total_with_table};
+
+import zir.arr.{get_bool};
+
+import zir.facts.{ZirType, edge_fact_unknown};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{ZirModule};
+
+import zir.remap.{NodeRemapInfo, ZirInjectivityCert};
+
+/// Returns `true` iff node [nid] is pure and guaranteed not to fail or touch ports ($O(\deg)$).
+///
+/// Mirrors `guards.rs::is_pure_total_node`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `true` iff [nid] is pure and total.
+is_pure_total_node(m: ZirModule, idx: ReplayIndex, nid: int) -> bool = node_pure_total_with_table(
+  m,
+  idx,
+  nid,
+  idx.purity.region_pure_total,
+);
+
+/// Returns `true` iff every node in [root] (and nested regions) is pure and total ($O(1)$).
+///
+/// Mirrors `guards.rs::is_pure_total_region`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule] (signature parity with Rust).
+/// - [idx]: Active [ReplayIndex].
+/// - [root]: Target `RegionId`.
+///
+/// ## Returns
+/// `true` iff [root] is cached as pure and total.
+is_pure_total_region(m: ZirModule, idx: ReplayIndex, root: int) -> bool {
+  _unused_len = m.regions.len;
+  get_bool(idx.purity.region_pure_total, root, false)
+}
+
+/// Returns `true` iff [v] is a region param or produced by a pure total node.
+///
+/// Mirrors `guards.rs::value_pure_total`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [v]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff [v] cannot fail or perform observable effects.
+value_pure_total(m: ZirModule, idx: ReplayIndex, v: int) -> bool = match replay_index_producer(idx, v) {
+  #none -> true,
+  #some(p) -> is_pure_total_node(m, idx, p),
+};
+
+/// Returns `true` iff [v] is pure, total, and provably cannot carry a failure atom.
+///
+/// Mirrors `guards.rs::value_non_atom_pure`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [v]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff [v] is pure, total, non-atom-typed, and not a static atom producer.
+value_non_atom_pure(m: ZirModule, idx: ReplayIndex, v: int) -> bool = if !(static_failure_atom(
+  m,
+  idx,
+  v,
+) is #none)
+  || v < 0
+  || v >= m.edge_facts.len { false } else {
+  ef = m.edge_facts[v] else #outOfBounds -> edge_fact_unknown();
+  !type_admits_atom(ef.ty) && value_pure_total(m, idx, v)
+};
+
+/// Returns `true` iff [val] is a pure unary identity lambda $\lambda x.\; x$.
+///
+/// Mirrors `guards.rs::is_identity_lambda`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [val]: Candidate closure `ValueId`.
+///
+/// ## Returns
+/// `true` iff [val] is a 1-param, 1-result pure-total identity lambda.
+is_identity_lambda(m: ZirModule, idx: ReplayIndex, val: int) -> bool = match replay_index_producer(idx, val) {
+  #none -> false,
+  #some(prod) -> if prod < 0 || prod >= m.nodes.len { false } else {
+    n = m.nodes[prod] else #outOfBounds -> default_node();
+    match n.kind {
+      #lambda(body, pc, rc) -> if pc != 1 || rc != 1 || body < 0 || body >= m.regions.len { false } else {
+        reg = m.regions[body] else #outOfBounds -> default_region();
+        p0 = reg.params[0] else #outOfBounds -> -1;
+        r0 = reg.results[0] else #outOfBounds -> -2;
+        reg.params.len >= 1 && reg.results.len == 1 && r0 == p0 && is_pure_total_region(m, idx, body)
+      },
+      _ -> false,
+    }
+  },
+};
+
+/// Returns `true` iff [val] is a `#lambda` whose body is strictly pure and total ($O(1)$).
+///
+/// Mirrors `guards.rs::is_pure_total_lambda_val`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [val]: Candidate closure `ValueId`.
+///
+/// ## Returns
+/// `true` iff [val] produces a pure-total lambda body.
+is_pure_total_lambda_val(m: ZirModule, idx: ReplayIndex, val: int) -> bool = match lambda_body_of(
+  m,
+  idx,
+  val,
+) {
+  #some(body) -> is_pure_total_region(m, idx, body),
+  #none -> false,
+};
+
+/// Returns `true` iff [root] is pure-total and none of its result types admit atoms ($O(|results|)$).
+///
+/// Mirrors `guards.rs::region_cannot_fail`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [root]: Target `RegionId`.
+///
+/// ## Returns
+/// `true` iff [root] cannot raise any failure atom.
+region_cannot_fail(m: ZirModule, idx: ReplayIndex, root: int) -> bool = region_cannot_fail_cached(
+  m,
+  idx,
+  root,
+);
+
+/// Returns `true` iff [val] is a pure, total, atom-free `#lambda` returning strictly `#bool`.
+///
+/// Mirrors `guards.rs::is_bool_selector_lambda`, rejecting `#boundary` and arbitrary atom-returning discard
+/// selectors.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [val]: Candidate predicate closure `ValueId`.
+///
+/// ## Returns
+/// `true` iff [val] is a pure-total strict boolean selector.
+is_bool_selector_lambda(m: ZirModule, idx: ReplayIndex, val: int) -> bool = match lambda_body_of(
+  m,
+  idx,
+  val,
+) {
+  #none -> false,
+  #some(body) -> if !region_cannot_fail(m, idx, body) || body < 0 || body >= m.regions.len { false } else {
+    reg = m.regions[body] else #outOfBounds -> default_region();
+    if reg.results.len != 1 { false } else {
+      r0 = reg.results[0] else #outOfBounds -> -1;
+      if !(static_failure_atom(m, idx, r0) is #none) || r0 < 0 || r0 >= m.edge_facts.len { false } else {
+        ef = m.edge_facts[r0] else #outOfBounds -> edge_fact_unknown();
+        ef.ty is #bool
+      }
+    }
+  },
+};
+
+/// Decodes packed `Join3` flags via `guards_core.decode_join3_flags`.
+///
+/// ## Params
+/// - [raw]: Packed flags integer.
+///
+/// ## Returns
+/// Decoded [Join3Flags].
+guard_decode_join3_flags(raw: int) -> Join3Flags = decode_join3_flags(raw);
+
+/// Composes two injectivity certificates via `guards_core.compose_certs`.
+///
+/// ## Params
+/// - [c1]: Optional first certificate.
+/// - [c2]: Optional second certificate.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// Composed certificate or `#none`.
+guard_compose_certs(
+  c1: #some(ZirInjectivityCert) | #none,
+  c2: #some(ZirInjectivityCert) | #none,
+  interner: StringInterner,
+) -> #some(ZirInjectivityCert) | #none = compose_certs(c1, c2, interner);
+
+/// Tests whether [ty] contains IEEE floats via `guards_core.is_float_type`.
+///
+/// ## Params
+/// - [ty]: Candidate [ZirType].
+///
+/// ## Returns
+/// `true` iff float-bearing.
+guard_is_float_type(ty: ZirType) -> bool = is_float_type(ty);
+
+/// Tests whether [ty] admits failure atoms via `guards_core.type_admits_atom`.
+///
+/// ## Params
+/// - [ty]: Candidate [ZirType].
+///
+/// ## Returns
+/// `true` iff atom-admitting.
+guard_type_admits_atom(ty: ZirType) -> bool = type_admits_atom(ty);
+
+/// Extracts a static failure atom symbol via `guards_core.static_failure_atom`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(SymId)` or `#none`.
+guard_static_failure_atom(m: ZirModule, idx: ReplayIndex, vid: int) -> #some(SymId)
+  | #none = static_failure_atom(m, idx, vid);
+
+/// Derives a sound nonzero integer witness via `guards_bounds.proved_nonzero_int`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [vid]: Candidate integer `ValueId`.
+///
+/// ## Returns
+/// `#some(witness)` or `#none`.
+guard_proved_nonzero_int(m: ZirModule, idx: ReplayIndex, vid: int) -> #some(int) | #none = proved_nonzero_int(
+  m,
+  idx,
+  vid,
+);
+
+/// Extracts lambda body `RegionId` via `guards_core.lambda_body_of`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [val]: Candidate closure `ValueId`.
+///
+/// ## Returns
+/// `#some(body_rid)` or `#none`.
+guard_lambda_body_of(m: ZirModule, idx: ReplayIndex, val: int) -> #some(int) | #none = lambda_body_of(
+  m,
+  idx,
+  val,
+);
+
+/// Extracts lambda `(param_count, result_count)` via `guards_core.lambda_arity`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [val]: Candidate closure `ValueId`.
+///
+/// ## Returns
+/// `#some((param_count, result_count))` or `#none`.
+guard_lambda_arity(m: ZirModule, idx: ReplayIndex, val: int) -> #some((int, int)) | #none = lambda_arity(
+  m,
+  idx,
+  val,
+);
+
+/// Tests whether [info] carries an identity certificate via `guards_core.cert_is_identity`.
+///
+/// ## Params
+/// - [info]: Node remap metadata.
+///
+/// ## Returns
+/// `true` iff identity certificate.
+guard_cert_is_identity(info: NodeRemapInfo) -> bool = cert_is_identity(info);
+
+/// Checks all 10 Law-16 bubbling boundaries via `guards_bounds.is_hard_bubbling_boundary`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [nid]: Consumer `NodeId`.
+/// - [input_idx]: Input slot index.
+///
+/// ## Returns
+/// `true` iff failure bubbling must stop.
+guard_is_hard_bubbling_boundary(
+  m: ZirModule,
+  idx: ReplayIndex,
+  nid: int,
+  input_idx: int,
+) -> bool = is_hard_bubbling_boundary(m, idx, nid, input_idx);

@@ -1,0 +1,487 @@
+//! Exact falling-factorial Stirling residue decision procedure for universal integer congruences
+//! $p(x) \bmod m = c$ (`design/04-06 §3`, Rung 2 item 3).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/stirling.rs 1-to-1. Any multivariate integer polynomial
+//! $P(x) = p(x) - c$ expands uniquely in the falling-factorial basis
+//! $\sum_\kappa c_\kappa \prod_i x_i^{(\kappa_i)}$ via Stirling numbers of the second kind $S(n, k)$. By the
+//! finite-difference divisibility theorem, $m \mid P(x)$ for all $x \in \mathbb{Z}^k$ iff
+//! $m \mid (c_\kappa \prod_i \kappa_i!)$ for every multi-index $\kappa$. On failure, the total-degree-minimal
+//! violating multi-index $\kappa^*$ yields an exact concrete refutation witness $x = \kappa^*$ in the box
+//! $0..\!=\kappa^*$.
+
+import ds.id.{fill_ints, set_int};
+
+import intern.interner.{SymId, sym_id};
+
+import verify.codec_int.{int_div_rem_euclid};
+
+import verify.discharge.poly_core.{
+  MonoFactor,
+  Monomial,
+  OptMonomial,
+  OptSparsePoly,
+  PolyTerm,
+  SparsePoly,
+  mono_cmp,
+  mono_one,
+  poly_add_term,
+  poly_zero,
+};
+
+import zir.arr.{get_int};
+
+/// Maximum per-variable degree supported before structural refusal (`anti-blowup`).
+///
+/// Mirrors `MAX_STIRLING_DEGREE`.
+///
+/// ## Returns
+/// Degree ceiling `16`.
+max_stirling_degree() -> int = 16;
+
+/// Single concrete `(var, val)` integer assignment in a Stirling refutation witness.
+///
+/// ## Fields
+/// - [var]: binder [SymId].
+/// - [val]: assigned integer value in `0..=kappa*`.
+struct StirlingWitnessEntry { var: SymId, val: int }
+
+/// Result of the exact falling-factorial Stirling congruence test.
+///
+/// Mirrors `StirlingCongruenceResult`.
+///
+/// ## Variants
+/// - [#scProved]: universally proved ($m \mid (p(x) - c)$ for all integers $x$).
+/// - [#scRefuted([StirlingWitnessEntry])]: universally refuted with minimal witness in $0..\!=\kappa^*$.
+/// - [#scExceedsBound]: exceeded per-variable degree `16`, non-positive modulus, or work ceiling $W$.
+type StirlingCongruenceResult = #scProved | #scRefuted([StirlingWitnessEntry]) | #scExceedsBound;
+
+/// Intermediate result returned by [expand_single_monomial].
+///
+/// ## Fields
+/// - [terms]: expanded falling-factorial terms for one input monomial.
+/// - [work]: cumulative Cartesian expansion work units consumed so far.
+/// - [ok]: `false` once cumulative work exceeds `work_bound`.
+local struct ExpandMonoRes { terms: [PolyTerm], work: int, ok: bool }
+
+/// Computes the exact Stirling number of the second kind $S(n, k)$ iteratively.
+///
+/// Uses $S(n, k) = k \cdot S(n - 1, k) + S(n - 1, k - 1)$ in $O(n \cdot k)$ time and $O(k)$ space with `RC=1`
+/// in-place row updates.
+///
+/// ## Params
+/// - [n]: set size exponent ($n \ge 0$).
+/// - [k]: partition count ($k \ge 0$).
+///
+/// ## Returns
+/// Exact integer value $S(n, k)$.
+stirling_second_kind(n: int, k: int) -> int {
+  if n == 0 && k == 0 { 1 } else if k <= 0 || k > n { 0 } else {
+    // Maintain a rolling DP row updated right-to-left each step.
+    init_row = set_int(fill_ints(k + 1, 0), 0, 1);
+    fin = loop step {
+      initial .row = init_row;
+      while step < n;
+      // Sweep `j = k, ..., 1` so `row[j - 1]` retains the previous step's entry.
+      updated = loop off {
+        initial .r = row;
+        while off < k;
+        j = k - off;
+        r' = set_int(r, j, get_int(r, j, 0) * j + get_int(r, j - 1, 0));
+      }.r;
+      row' = set_int(updated, 0, 0);
+    }.row;
+    get_int(fin, k, 0)
+  }
+}
+
+/// Precomputes the lower-triangular table `table[n][k] = S(n, k)` for `0 <= k <= n <= max_deg`.
+///
+/// Mirrors `stirling_table` 1-to-1 in $O(\text{max\_deg}^2)$ time.
+///
+/// ## Params
+/// - [max_deg]: highest per-variable exponent appearing in the shifted polynomial.
+///
+/// ## Returns
+/// Lower-triangular array where entry `[n][k]` equals $S(n, k)$.
+stirling_table(max_deg: int) -> [[int]] {
+  md = if max_deg < 0 then 0 else max_deg;
+  empty_row: [int] = [];
+  loop step {
+    initial .tbl: [[int]] = [[1]];
+    while step < md;
+    n = step + 1;
+    prev_row = tbl[n - 1] else #outOfBounds -> empty_row;
+    // Row `n` starts with `S(n, 0) = 0` followed by `k = 1..=n`.
+    row = loop off {
+      initial .acc: [int] = [0];
+      while off < n;
+      k = off + 1;
+      prev_same = if k < n then get_int(prev_row, k, 0) * k else 0;
+      acc' = acc.push(prev_same + get_int(prev_row, k - 1, 0));
+    }.acc;
+    tbl' = tbl.push(row);
+  }.tbl
+}
+
+/// Precomputes the factorial table `facs[i] = i!` for `0 <= i <= max_deg`.
+///
+/// Mirrors `factorial_table` 1-to-1 in $O(\text{max\_deg})$ time.
+///
+/// ## Params
+/// - [max_deg]: highest factorial index required.
+///
+/// ## Returns
+/// Array of length `max(0, max_deg) + 1` with `facs[i] == i!`.
+factorial_table(max_deg: int) -> [int] {
+  md = if max_deg < 0 then 0 else max_deg;
+  loop idx {
+    initial .facs: [int] = [1];
+    while idx < md;
+    prev = get_int(facs, idx, 1);
+    facs' = facs.push(prev * (idx + 1));
+  }.facs
+}
+
+/// Expands one monomial factor `(var_raw, exp)` across every accumulated prefix in [cur].
+///
+/// ## Params
+/// - [cur]: partial falling-factorial expansion terms for preceding variables.
+/// - [var_raw]: variable `SymId.raw` strictly greater than all variables in [cur].
+/// - [exp]: positive exponent $e_i \ge 1$.
+/// - [s_row]: precomputed Stirling row `S(exp, 0..=exp)`.
+///
+/// ## Returns
+/// Next expansion layer containing all nonzero $S(e_i, k)$ extensions.
+local expand_factor_layer(cur: [PolyTerm], var_raw: int, exp: int, s_row: [int]) -> [PolyTerm] {
+  def_t = PolyTerm(mono: mono_one(), coeff: 0);
+  loop ci {
+    initial .next_terms: [PolyTerm] = [];
+    while ci < cur.len;
+    pref = cur[ci] else #outOfBounds -> def_t;
+    // Append `x_var^{(k)}` for each `k in 1..=exp` with nonzero `S(exp, k)`.
+    next_terms' = loop off {
+      initial .acc = next_terms;
+      while off < exp;
+      k = off + 1;
+      s_val = get_int(s_row, k, 0);
+      if s_val != 0 {
+        m = Monomial(factors: pref.mono.factors.push(MonoFactor(var: var_raw, exp: k)));
+        acc' = acc.push(PolyTerm(mono: m, coeff: pref.coeff * s_val));
+      };
+    }.acc;
+  }.next_terms
+}
+
+/// Expands a single monomial `coeff * mono` in the falling-factorial basis under [work_bound].
+///
+/// ## Params
+/// - [mono]: canonical input monomial.
+/// - [coeff]: nonzero integer coefficient.
+/// - [s_tbl]: precomputed Stirling table from [stirling_table].
+/// - [work_init]: cumulative work units consumed by prior monomials.
+/// - [work_bound]: deterministic expansion work ceiling $W$.
+///
+/// ## Returns
+/// [ExpandMonoRes] with expanded terms, updated work count, and `ok` status.
+local expand_single_monomial(
+  mono: Monomial,
+  coeff: int,
+  s_tbl: [[int]],
+  work_init: int,
+  work_bound: int,
+) -> ExpandMonoRes {
+  def_f = MonoFactor(var: 0, exp: 0);
+  empty_row: [int] = [];
+  st = loop fi {
+    initial .cur: [PolyTerm] = [PolyTerm(mono: mono_one(), coeff:)];
+    initial .work = work_init;
+    initial .ok = true;
+    while ok && fi < mono.factors.len;
+    fac = mono.factors[fi] else #outOfBounds -> def_f;
+    // Account for Cartesian expansion fan-out `cur.len * exp` before allocating.
+    next_cap = cur.len * fac.exp;
+    next_work = work + next_cap;
+    if next_work > work_bound {
+      ok' = false;
+    } else {
+      s_row = s_tbl[fac.exp] else #outOfBounds -> empty_row;
+      cur' = expand_factor_layer(cur, fac.var, fac.exp, s_row);
+      work' = next_work;
+    };
+  };
+  ExpandMonoRes(terms: st.cur, work: st.work, ok: st.ok)
+}
+
+/// Converts standard-basis polynomial [poly] into falling-factorial coefficients under [work_bound].
+///
+/// Mirrors `expand_falling_factorial` 1-to-1, checking both Cartesian work and resulting distinct multi-index
+/// count against [work_bound].
+///
+/// ## Params
+/// - [poly]: shifted standard-basis polynomial $P(x) = p(x) - c$.
+/// - [s_tbl]: precomputed Stirling table from [stirling_table].
+/// - [work_bound]: deterministic work ceiling $W$.
+///
+/// ## Returns
+/// `#spSome(ff_coeffs)` mapping each $\kappa$ to $c_\kappa$, or `#spNone` if [work_bound] is exceeded.
+expand_falling_factorial(poly: SparsePoly, s_tbl: [[int]], work_bound: int) -> OptSparsePoly {
+  def_t = PolyTerm(mono: mono_one(), coeff: 0);
+  st = loop ti {
+    initial .out = poly_zero();
+    initial work = 0;
+    initial .ok = true;
+    while ok && ti < poly.terms.len;
+    term = poly.terms[ti] else #outOfBounds -> def_t;
+    if term.coeff != 0 {
+      exp_res = expand_single_monomial(term.mono, term.coeff, s_tbl, work, work_bound);
+      if !exp_res.ok {
+        ok' = false;
+      } else {
+        // Fold every generated falling-factorial term into the canonical sparse map.
+        folded = loop ki {
+          initial .acc = out;
+          initial .fold_ok = true;
+          while fold_ok && ki < exp_res.terms.len;
+          ft = exp_res.terms[ki] else #outOfBounds -> def_t;
+          match poly_add_term(acc, ft.mono, ft.coeff, work_bound) {
+            #spSome(nxt) -> {
+              acc' = nxt;
+            },
+            #spNone -> {
+              fold_ok' = false;
+            },
+          };
+        };
+        if !folded.fold_ok {
+          ok' = false;
+        } else {
+          out' = folded.acc;
+          work' = exp_res.work;
+        };
+      };
+    };
+  };
+  if st.ok then #spSome(st.out) else #spNone
+}
+
+/// Computes the total degree $\sum_i e_i$ of canonical monomial [mono].
+///
+/// Mirrors `total_degree` 1-to-1 in $O(|\text{mono}|)$ time.
+///
+/// ## Params
+/// - [mono]: canonical monomial.
+///
+/// ## Returns
+/// Non-negative sum of all variable exponents in [mono].
+total_degree(mono: Monomial) -> int {
+  def_f = MonoFactor(var: 0, exp: 0);
+  loop i {
+    initial .sum = 0;
+    while i < mono.factors.len;
+    fac = mono.factors[i] else #outOfBounds -> def_f;
+    sum' = sum + fac.exp;
+  }.sum
+}
+
+/// Looks up the exponent of variable [sym_raw] inside [kappa], returning `0` if absent.
+///
+/// ## Params
+/// - [kappa]: violating multi-index monomial.
+/// - [sym_raw]: variable `SymId.raw` to locate.
+///
+/// ## Returns
+/// Exponent $\kappa_{\text{sym}}$ if present, otherwise `0`.
+local mono_var_exp(kappa: Monomial, sym_raw: int) -> int {
+  def_f = MonoFactor(var: 0, exp: 0);
+  loop i {
+    initial .val = 0;
+    initial found = false;
+    while i < kappa.factors.len && !found;
+    fac = kappa.factors[i] else #outOfBounds -> def_f;
+    if fac.var == sym_raw {
+      val' = fac.exp;
+      found' = true;
+    };
+  }.val
+}
+
+/// Checks whether [entries] already contains an assignment for variable [sym_raw].
+///
+/// ## Params
+/// - [entries]: constructed witness entries.
+/// - [sym_raw]: variable `SymId.raw` to test.
+///
+/// ## Returns
+/// `true` iff [sym_raw] appears in [entries].
+local witness_has_var(entries: [StirlingWitnessEntry], sym_raw: int) -> bool {
+  def_e = StirlingWitnessEntry(var: sym_id(-1), val: 0);
+  loop i {
+    initial .found = false;
+    while i < entries.len && !found;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.var.raw == sym_raw {
+      found' = true;
+    };
+  }.found
+}
+
+/// Materializes the concrete integer counterexample witness $x = \kappa$ for [var_syms].
+///
+/// Mirrors `build_witness` 1-to-1: assigns $\kappa_v$ (or `0` if absent) for every variable in [var_syms],
+/// then appends any extra variable occurring in [kappa].
+///
+/// ## Params
+/// - [kappa]: total-degree-minimal violating multi-index $\kappa^*$.
+/// - [var_syms]: integer binder [SymId]s in declaration order.
+///
+/// ## Returns
+/// Concrete integer witness array in $0..\!=\kappa^*$.
+build_witness(kappa: Monomial, var_syms: [SymId]) -> [StirlingWitnessEntry] {
+  def_f = MonoFactor(var: 0, exp: 0);
+  // First populate every declared integer binder in declaration order.
+  base = loop i {
+    initial .out: [StirlingWitnessEntry] = [];
+    while i < var_syms.len;
+    sym = var_syms[i] else #outOfBounds -> sym_id(0);
+    out' = out.push(StirlingWitnessEntry(var: sym, val: mono_var_exp(kappa, sym.raw)));
+  }.out;
+  // Append any remaining multi-index variable not listed in `var_syms`.
+  loop i {
+    initial .out = base;
+    while i < kappa.factors.len;
+    fac = kappa.factors[i] else #outOfBounds -> def_f;
+    if fac.var >= 0 && !witness_has_var(out, fac.var) {
+      out' = out.push(StirlingWitnessEntry(var: sym_id(fac.var), val: fac.exp));
+    };
+  }.out
+}
+
+/// Finds the maximum per-variable exponent in [poly], or `-1` if any exceeds [max_stirling_degree].
+///
+/// ## Params
+/// - [poly]: shifted polynomial to inspect.
+///
+/// ## Returns
+/// Maximum exponent in `0..=16`, or `-1` when the degree cap is violated.
+local max_poly_degree(poly: SparsePoly) -> int {
+  cap = max_stirling_degree();
+  def_t = PolyTerm(mono: mono_one(), coeff: 0);
+  def_f = MonoFactor(var: 0, exp: 0);
+  st = loop ti {
+    initial .max_deg = 0;
+    initial .ok = true;
+    while ok && ti < poly.terms.len;
+    term = poly.terms[ti] else #outOfBounds -> def_t;
+    inner = loop fi {
+      initial .md = max_deg;
+      initial .f_ok = true;
+      while f_ok && fi < term.mono.factors.len;
+      fac = term.mono.factors[fi] else #outOfBounds -> def_f;
+      if fac.exp > cap {
+        f_ok' = false;
+      } else if fac.exp > md {
+        md' = fac.exp;
+      };
+    };
+    if !inner.f_ok {
+      ok' = false;
+    } else {
+      max_deg' = inner.md;
+    };
+  };
+  if st.ok then st.max_deg else -1
+}
+
+/// Finds the `(total_degree, mono_cmp)`-minimal multi-index violating $m \mid c_\kappa \prod \kappa_i!$.
+///
+/// ## Params
+/// - [ff_coeffs]: falling-factorial expansion polynomial.
+/// - [f_tbl]: precomputed factorial table from [factorial_table].
+/// - [modulus]: strictly positive congruence modulus $m > 0$.
+///
+/// ## Returns
+/// `#mnSome(best)` for the minimal violator, or `#mnNone` when universally divisible.
+local find_minimal_violator(ff_coeffs: SparsePoly, f_tbl: [int], modulus: int) -> OptMonomial {
+  def_t = PolyTerm(mono: mono_one(), coeff: 0);
+  def_f = MonoFactor(var: 0, exp: 0);
+  st = loop ti {
+    initial .has_best = false;
+    initial .best = mono_one();
+    initial best_deg = 0;
+    while ti < ff_coeffs.terms.len;
+    term = ff_coeffs.terms[ti] else #outOfBounds -> def_t;
+    if term.coeff != 0 {
+      // Compute `c_kappa * prod_i (kappa_i!)` using exact integer arithmetic.
+      prod = loop fi {
+        initial .acc = term.coeff;
+        while fi < term.mono.factors.len;
+        fac = term.mono.factors[fi] else #outOfBounds -> def_f;
+        acc' = acc * get_int(f_tbl, fac.exp, 1);
+      }.acc;
+      rem_is_zero = match int_div_rem_euclid(prod, modulus) { #divByZero -> false, dr -> dr.rem == 0 };
+      if !rem_is_zero {
+        d = total_degree(term.mono);
+        // Any total-degree-minimal violator is componentwise minimal, giving a valid witness.
+        better = !has_best || d < best_deg || d == best_deg && mono_cmp(term.mono, best) < 0;
+        if better {
+          has_best' = true;
+          best' = term.mono;
+          best_deg' = d;
+        };
+      };
+    };
+  };
+  if st.has_best then #mnSome(st.best) else #mnNone
+}
+
+/// Decides whether $p(x) \bmod m = c$ holds universally over all integers $x$ for $m > 0$.
+///
+/// Mirrors `decide_stirling_congruence` 1-to-1, returning `#scProved`, `#scRefuted(witness)` in
+/// $0..\!=\kappa^*$, or `#scExceedsBound` when the modulus is non-positive, a variable degree exceeds `16`,
+/// or expansion work exceeds [work_bound].
+///
+/// ## Params
+/// - [poly]: normalized polynomial $p(x)$.
+/// - [modulus]: integer congruence modulus $m$.
+/// - [expected_rem]: expected Euclidean remainder $c$.
+/// - [var_syms]: declared integer binder [SymId]s.
+/// - [work_bound]: deterministic expansion work ceiling $W$.
+///
+/// ## Returns
+/// Exact [StirlingCongruenceResult].
+decide_stirling_congruence(
+  poly: SparsePoly,
+  modulus: int,
+  expected_rem: int,
+  var_syms: [SymId],
+  work_bound: int,
+) -> StirlingCongruenceResult {
+  if modulus <= 0 { #scExceedsBound } else if expected_rem < 0 || expected_rem >= modulus {
+    // Euclidean remainder lies strictly in `0..<modulus`; any `c` outside fails at `x = 0`.
+    zeros = loop i {
+      initial .out: [StirlingWitnessEntry] = [];
+      while i < var_syms.len;
+      sym = var_syms[i] else #outOfBounds -> sym_id(0);
+      out' = out.push(StirlingWitnessEntry(var: sym, val: 0));
+    }.out;
+    #scRefuted(zeros)
+  } else {
+    // Shift constant term to form `P(x) = p(x) - expected_rem`.
+    shifted = match poly_add_term(poly, mono_one(), -expected_rem, poly.terms.len + 1) {
+      #spSome(p) -> p,
+      #spNone -> poly,
+    };
+    max_deg = max_poly_degree(shifted);
+    if max_deg < 0 { #scExceedsBound } else {
+      s_tbl = stirling_table(max_deg);
+      f_tbl = factorial_table(max_deg);
+      match expand_falling_factorial(shifted, s_tbl, work_bound) {
+        #spNone -> #scExceedsBound,
+        #spSome(ff_coeffs) -> match find_minimal_violator(ff_coeffs, f_tbl, modulus) {
+          #mnNone -> #scProved,
+          #mnSome(best) -> #scRefuted(build_witness(best, var_syms)),
+        },
+      }
+    }
+  }
+}

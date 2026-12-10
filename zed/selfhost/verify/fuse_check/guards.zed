@@ -1,0 +1,351 @@
+//! Independent purity, totality, failure-atom, and region fuse-safety guards.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/guards.rs 1-to-1, providing `O(1)` memoized purity/totality
+//! queries, iterative impure-barrier detection, ancestor-dirtying `check_region_fuse_safe`, and local
+//! `#loadParam` alias resolution.
+
+import intern.interner.{SymId};
+
+import verify.fuse_check.error.{FuseCheckError};
+
+import verify.fuse_check.guards_base.{
+  const_i64_val_core,
+  lambda_arity_core,
+  lambda_body_of_core,
+  proved_nonzero_int_val,
+  proved_positive_int_val,
+  resolve_region_param_alias_core,
+  static_failure_atom_core,
+};
+
+import verify.fuse_check.guards_safe.{check_region_fuse_safe_impl};
+
+import verify.fuse_check.guards_type.{type_admits_atom};
+
+import verify.fuse_check.index.{VerifyIndex, idx_producer};
+
+import verify.fuse_check.index_base.{collect_child_regions, node_outs};
+
+import verify.fuse_check.purity_prim.{node_pure_total_with_tables};
+
+import verify.fuse_check.zir_eq.{node_empty, region_empty};
+
+import zir.arr.{concat_ints, get_bool, get_int};
+
+import zir.facts.{ZirType, edge_fact_unknown};
+
+import zir.ir.{Region, ZirModule};
+
+/// Internal state when scanning a single region for impure barriers in [first_impure_node].
+///
+/// ## Fields
+/// - [stk]: Updated pending child-region stack.
+/// - [imp]: First impure `NodeId` encountered, or `-1`.
+struct ImpureScan { stk: [int], imp: int }
+
+/// Iteratively returns `true` iff [ty] may hold a runtime failure atom.
+///
+/// ## Params
+/// - [ty]: Candidate [ZirType].
+///
+/// ## Returns
+/// `true` iff `#unknown` or `#atom(_)` is reachable in [ty].
+guard_type_admits_atom(ty: ZirType) -> bool = type_admits_atom(ty);
+
+/// Returns the static atom symbol if [vid] is produced by `#const(#atom)` or `#atomWrap`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(SymId)` or `#none`.
+static_failure_atom(m: ZirModule, idx: VerifyIndex, vid: int) -> #some(SymId)
+  | #none = static_failure_atom_core(m, idx.core, vid);
+
+/// Returns the signed 64-bit integer payload of [vid] if it is a constant `#int` fitting `i64`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(n)` or `#none`.
+const_i64_val(m: ZirModule, idx: VerifyIndex, vid: int) -> #some(int) | #none = const_i64_val_core(
+  m,
+  idx.core,
+  vid,
+);
+
+/// Returns `true` iff [vid] is statically proved `>= 1`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff strictly positive.
+proved_positive_int(m: ZirModule, idx: VerifyIndex, vid: int) -> bool {
+  _unused = idx.core.node_pos.len;
+  proved_positive_int_val(m, vid)
+}
+
+/// Returns `true` iff [vid] is statically proved nonzero (`!= 0`).
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff provably nonzero.
+proved_nonzero_int(m: ZirModule, idx: VerifyIndex, vid: int) -> bool {
+  _unused = idx.core.node_pos.len;
+  proved_nonzero_int_val(m, vid)
+}
+
+/// Returns the body `RegionId` if [val] is produced by a `#lambda` node.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [val]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(body_rid)` or `#none`.
+lambda_body_of(m: ZirModule, idx: VerifyIndex, val: int) -> #some(int) | #none = lambda_body_of_core(
+  m,
+  idx.core,
+  val,
+);
+
+/// Returns `(param_count, result_count)` if [val] is produced by a `#lambda` node.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [val]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some((param_count, result_count))` or `#none`.
+lambda_arity(m: ZirModule, idx: VerifyIndex, val: int) -> #some((int, int)) | #none = lambda_arity_core(
+  m,
+  idx.core,
+  val,
+);
+
+/// Returns `true` iff [v] is failure-free, non-atom-typed, and produced by a pure total node.
+///
+/// Mirrors `guards::value_non_atom_pure`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [v]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff [v] is pure and guaranteed non-atom.
+value_non_atom_pure(m: ZirModule, idx: VerifyIndex, v: int) -> bool = if v < 0 || v >= m.edge_facts.len {
+  false
+} else {
+  ef = m.edge_facts[v] else #outOfBounds -> edge_fact_unknown();
+  no_atom = static_failure_atom(m, idx, v) is #none && !type_admits_atom(ef.ty);
+  prod_ok = match idx_producer(idx, v) { #none -> true, #some(p) -> is_pure_total_node(m, idx, p) };
+  no_atom && prod_ok
+};
+
+/// Checks single-node purity and totality in `O(deg(nid))` using [idx]'s purity cache.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `true` iff node [nid] is pure and total.
+is_pure_total_node(m: ZirModule, idx: VerifyIndex, nid: int) -> bool = node_pure_total_with_tables(
+  m,
+  idx.core,
+  nid,
+  idx.purity.region_pure_total,
+  idx.purity.region_cannot_fail,
+);
+
+/// Returns `true` iff [val] is a `#lambda` whose body region cannot fail.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [val]: Candidate lambda `ValueId`.
+///
+/// ## Returns
+/// `true` iff lambda body satisfies [region_cannot_fail].
+is_pure_total_lambda_val(m: ZirModule, idx: VerifyIndex, val: int) -> bool = match lambda_body_of(
+  m,
+  idx,
+  val,
+) {
+  #none -> false,
+  #some(body) -> region_cannot_fail(m, idx, body),
+};
+
+/// Returns `true` iff region [root] is statically memoized as pure and failure-free.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [root]: Target `RegionId`.
+///
+/// ## Returns
+/// `idx.purity.region_cannot_fail[root]` (`false` when out of bounds).
+region_cannot_fail(m: ZirModule, idx: VerifyIndex, root: int) -> bool {
+  _unused = m.regions.len;
+  get_bool(idx.purity.region_cannot_fail, root, false)
+}
+
+/// Returns `true` iff [nid] itself is a `#portCall` or yields any non-`#pure` output edge.
+///
+/// Does not recurse into child regions (`O(|outputs|)`). Mirrors `is_node_directly_impure`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `true` iff [nid] is missing, a `#portCall`, or has any output with `purity != #pure`.
+is_node_directly_impure(m: ZirModule, nid: int) -> bool = if nid < 0 || nid >= m.nodes.len { true } else {
+  nd = m.nodes[nid] else #outOfBounds -> node_empty();
+  if nd.kind is #portCall { true } else {
+    outs = node_outs(m, nid);
+    loop i {
+      initial bad = false;
+      while i < outs.len && !bad;
+      ov = get_int(outs, i, -1);
+      if ov >= 0 && ov < m.edge_facts.len {
+        ef = m.edge_facts[ov] else #outOfBounds -> edge_fact_unknown();
+        if !(ef.purity is #pure) {
+          bad' = true;
+        };
+      };
+      bad
+    }
+  }
+};
+
+/// Scans one region's nodes for a directly impure node, appending child regions to [rest].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [rid]: Target `RegionId`.
+/// - [rest]: Remaining region stack.
+///
+/// ## Returns
+/// [ImpureScan] with updated stack and first impure `NodeId` (`-1` if none).
+local scan_region_impure(m: ZirModule, rid: int, rest: [int]) -> ImpureScan {
+  reg = m.regions[rid] else #outOfBounds -> region_empty();
+  loop ni {
+    initial stk = rest;
+    initial imp = -1;
+    while ni < reg.nodes.len && imp < 0;
+    cnid = get_int(reg.nodes, ni, -1);
+    if is_node_directly_impure(m, cnid) {
+      imp' = cnid;
+    } else {
+      stk' = concat_ints(stk, collect_child_regions(m, cnid));
+    };
+    ImpureScan(stk:, imp:)
+  }
+}
+
+/// Iteratively returns the first `#portCall` or non-`#pure` node inside [root_nid].
+///
+/// Mirrors `guards::first_impure_node` using an explicit child-region stack.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [root_nid]: Root `NodeId` to inspect (including nested child regions).
+///
+/// ## Returns
+/// `#some(impure_nid)` or `#none` when the entire subtree is `#pure`.
+first_impure_node(m: ZirModule, root_nid: int) -> #some(int) | #none = if is_node_directly_impure(
+  m,
+  root_nid,
+) { #some(root_nid) } else {
+  res = loop {
+    initial regions = collect_child_regions(m, root_nid);
+    initial found = -1;
+    while regions.len > 0 && found < 0;
+    match regions.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, rid) -> if rid < 0 || rid >= m.regions.len {
+        // Missing region aborts search returning `#none`, matching Rust `?`.
+        regions' = [];
+      } else {
+        scan = scan_region_impure(m, rid, rest);
+        regions' = scan.stk;
+        if scan.imp >= 0 {
+          found' = scan.imp;
+        };
+      },
+    };
+    found
+  };
+  if res >= 0 then #some(res) else #none
+};
+
+/// Verifies that [root] and all nested child regions are pure, port-free, and failure-safe.
+///
+/// Mirrors `guards::check_region_fuse_safe`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [root]: Loop body `RegionId` to audit.
+/// - [allowed_prims]: Whitelisted structural primitive `NodeId`s.
+/// - [allowed_else]: Whitelisted `#elseHandle` `NodeId`s.
+/// - [allow_inner_theta]: Optional whitelisted inner `#theta` body for `FlatMap`.
+/// - [step_idx]: Rewrite step index for diagnostics.
+///
+/// ## Returns
+/// `#ok` or `#err(FuseCheckError)`.
+check_region_fuse_safe(
+  m: ZirModule,
+  idx: VerifyIndex,
+  root: int,
+  allowed_prims: [int],
+  allowed_else: [int],
+  allow_inner_theta: #some(int) | #none,
+  step_idx: int,
+) -> #ok | #err(FuseCheckError) = check_region_fuse_safe_impl(
+  m,
+  idx,
+  root,
+  allowed_prims,
+  allowed_else,
+  allow_inner_theta,
+  step_idx,
+);
+
+/// Resolves a same-region `#loadParam(index)` alias back to its entry parameter `ValueId`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [reg_id]: Owning `RegionId`.
+/// - [reg]: Owning [Region].
+/// - [v]: Candidate `ValueId`.
+///
+/// ## Returns
+/// Parameter `ValueId` if [v] is a local `#loadParam`, otherwise [v].
+resolve_region_param_alias(
+  m: ZirModule,
+  idx: VerifyIndex,
+  reg_id: int,
+  reg: Region,
+  v: int,
+) -> int = resolve_region_param_alias_core(m, idx.core, reg_id, reg, v);

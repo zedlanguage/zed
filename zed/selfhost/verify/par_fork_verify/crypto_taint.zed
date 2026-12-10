@@ -1,0 +1,281 @@
+//! Linear-time `O(V + E)` `#secret` taint propagation and child-region traversal helpers for
+//! `verify.par_fork_verify.crypto` (`design/05-05 §3.5`).
+//!
+//! Mirrors: crates/zed-verify/src/par_fork_verify/crypto.rs (`push_child_regions`,
+//! `propagate_secret_values_linear`, `mark_reachable`).
+
+import ds.bitset.{BitSet, bitset_insert, bitset_is_empty, bitset_ones_collect};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.arr.{get_int};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ZirModule,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+/// Parallel source/target edge arrays for linear-time CSR taint graph construction.
+///
+/// ## Fields
+/// - [us]: source vertex indices.
+/// - [vs]: target vertex indices.
+struct TaintEdges { us: [int], vs: [int] }
+
+/// Returns a fallback empty [Region].
+local def_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Returns a fallback empty [Node].
+local def_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Returns a fallback empty [FuncDef].
+local def_func() -> FuncDef = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+
+/// Appends every element of [xs] onto [out].
+local extend_ints(out: [int], xs: [int]) -> [int] = loop i {
+  initial .acc = out;
+  while i < xs.len;
+  acc' = acc.push(get_int(xs, i, -1));
+}.acc;
+
+/// Appends every child `RegionId` owned by [kind] in [m] onto [out].
+///
+/// ## Params
+/// - [m]: live ZIR module.
+/// - [kind]: node opcode whose child regions are extracted.
+/// - [out]: destination region stack.
+///
+/// ## Returns
+/// Extended region stack.
+push_child_regions(m: ZirModule, kind: NodeKind, out: [RegionId]) -> [RegionId] = match kind {
+  #gamma(branches) -> match zir_region_pool_slice(m, branches) {
+    #some(rs) -> extend_ints(out, rs),
+    #none -> out,
+  },
+  #parBool(_, _, branches) -> match zir_region_pool_slice(m, branches) {
+    #some(rs) -> extend_ints(out, rs),
+    #none -> out,
+  },
+  #parFork(_, _, _, branches) -> match zir_region_pool_slice(m, branches) {
+    #some(rs) -> extend_ints(out, rs),
+    #none -> out,
+  },
+  #dagSchedule(_, chunks, _) -> match zir_region_pool_slice(m, chunks) {
+    #some(rs) -> extend_ints(out, rs),
+    #none -> out,
+  },
+  #theta(body) -> out.push(body),
+  #lambda(body, _, _) -> out.push(body),
+  #elseHandle(body, arms, default_arm) -> {
+    o1 = out.push(body);
+    ea_list: [ElseArm] = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> [] };
+    def_ea = ElseArm(atom: sym_id(0), handler: -1);
+    o2 = loop k {
+      initial .acc = o1;
+      while k < ea_list.len;
+      ea = ea_list[k] else #outOfBounds -> def_ea;
+      acc' = acc.push(ea.handler);
+    }.acc;
+    match default_arm { #some(d) -> o2.push(d), #none -> o2 }
+  },
+  _ -> out,
+};
+
+/// Appends directed edge `(u -> v)` to [es] iff both endpoints satisfy `0 <= id < limit`.
+local push_checked(es: TaintEdges, u: int, v: int, limit: int) -> TaintEdges = if u >= 0
+  && u < limit
+  && v >= 0
+  && v < limit { TaintEdges(us: es.us.push(u), vs: es.vs.push(v)) } else { es };
+
+/// Appends zipped edges `xs[i] -> ys[i]` up to `min(xs.len, ys.len)` bounded by [limit].
+local push_zipped_edges(es: TaintEdges, xs: [int], ys: [int], limit: int) -> TaintEdges {
+  n = if xs.len < ys.len then xs.len else ys.len;
+  loop i {
+    initial .acc = es;
+    while i < n;
+    acc' = push_checked(acc, get_int(xs, i, -1), get_int(ys, i, -1), limit);
+  }.acc
+}
+
+/// Appends taint edges induced by `#loadParam`, direct `#apply`, and child regions of node [nid].
+local append_node_extra_edges(
+  m: ZirModule,
+  nid: NodeId,
+  nd: Node,
+  inps: [int],
+  outs: [int],
+  nv: int,
+  limit: int,
+  es0: TaintEdges,
+) -> TaintEdges {
+  es1 = match nd.kind {
+    #loadParam(index) -> if nd.region >= 0 && nd.region < m.regions.len {
+      reg = m.regions[nd.region] else #outOfBounds -> def_region();
+      if index >= 0 && index < reg.params.len {
+        push_checked(es0, get_int(reg.params, index, -1), nv, limit)
+      } else { es0 }
+    } else { es0 },
+    #apply(#direct(fid)) -> if fid >= 0 && fid < m.funcs.len {
+      fdef = m.funcs[fid] else #outOfBounds -> def_func();
+      if fdef.body >= 0 && fdef.body < m.regions.len {
+        body = m.regions[fdef.body] else #outOfBounds -> def_region();
+        ea = push_zipped_edges(es0, inps, body.params, limit);
+        push_zipped_edges(ea, body.results, outs, limit)
+      } else { es0 }
+    } else { es0 },
+    _ -> es0,
+  };
+  children = push_child_regions(m, nd.kind, []);
+  loop ci {
+    initial .acc = es1;
+    while ci < children.len;
+    crid = get_int(children, ci, -1);
+    if crid >= 0 && crid < m.regions.len {
+      reg = m.regions[crid] else #outOfBounds -> def_region();
+      a1 = loop pi {
+        initial .e = acc;
+        while pi < reg.params.len;
+        e' = push_checked(e, nv, get_int(reg.params, pi, -1), limit);
+      }.e;
+      acc' = loop ri {
+        initial .e = a1;
+        while ri < reg.results.len;
+        e' = push_checked(e, get_int(reg.results, ri, -1), nv, limit);
+      }.e;
+    };
+  }.acc
+}
+
+/// Builds CSR `(offsets, succs)` from directed edges [es] over `0..<total` in `O(V + E)`.
+local build_csr(total: int, es: TaintEdges) -> ([int], [int]) {
+  out_deg = loop i {
+    initial .deg = fill_ints(total, 0);
+    while i < es.us.len;
+    u = get_int(es.us, i, 0);
+    deg' = set_int(deg, u, get_int(deg, u, 0) + 1);
+  }.deg;
+  off_st = loop i {
+    initial .offs: [int] = [0];
+    initial .acc = 0;
+    while i < total;
+    nxt = acc + get_int(out_deg, i, 0);
+    offs' = offs.push(nxt);
+    acc' = nxt;
+  };
+  cursor0 = loop i {
+    initial .c: [int] = [];
+    while i < total;
+    c' = c.push(get_int(off_st.offs, i, 0));
+  }.c;
+  filled = loop i {
+    initial .cur = cursor0;
+    initial .succs = fill_ints(off_st.acc, 0);
+    while i < es.us.len;
+    u = get_int(es.us, i, 0);
+    v = get_int(es.vs, i, 0);
+    pos = get_int(cur, u, 0);
+    succs' = set_int(succs, pos, v);
+    cur' = set_int(cur, u, pos + 1);
+  };
+  (off_st.offs, filled.succs)
+}
+
+/// Runs `O(V + E)` BFS reachability from [secrets] over CSR `(offsets, succs)` and inserts all reachable
+/// `ValueId`s (`0..<num_vals`) into [secrets].
+local mark_reachable(secrets: BitSet, num_vals: int, total: int, es: TaintEdges) -> BitSet {
+  (offsets, succs) = build_csr(total, es);
+  seed_vals = bitset_ones_collect(secrets);
+  init_bfs = loop i {
+    initial .tainted = fill_bools(total, false);
+    initial .queue: [int] = [];
+    while i < seed_vals.len;
+    sv = get_int(seed_vals, i, -1);
+    if sv >= 0 && sv < num_vals && !(tainted[sv] else #outOfBounds -> true) {
+      tainted' = set_bool(tainted, sv, true);
+      queue' = queue.push(sv);
+    };
+  };
+  final_tainted = loop {
+    initial .tainted = init_bfs.tainted;
+    initial .queue = init_bfs.queue;
+    initial .head = 0;
+    while head < queue.len;
+    u = get_int(queue, head, 0);
+    head' = head + 1;
+    lo = get_int(offsets, u, 0);
+    hi = get_int(offsets, u + 1, lo);
+    step = loop j {
+      initial .t = tainted;
+      initial .q = queue;
+      while lo + j < hi;
+      v = get_int(succs, lo + j, 0);
+      if !(t[v] else #outOfBounds -> true) {
+        t' = set_bool(t, v, true);
+        q' = q.push(v);
+      };
+    };
+    tainted' = step.t;
+    queue' = step.q;
+  }.tainted;
+  loop raw {
+    initial .out = secrets;
+    while raw < num_vals;
+    if final_tainted[raw] else #outOfBounds -> false {
+      out' = bitset_insert(out, raw)[0];
+    };
+  }.out
+}
+
+/// Propagates `#secret` taint across all value/node/param/call/region edges in strictly `O(V + E)` time.
+///
+/// ## Params
+/// - [m]: live ZIR module.
+/// - [secrets]: initially seeded `#secret` `ValueId` set.
+///
+/// ## Returns
+/// Transitive closure of `#secret` `ValueId`s.
+propagate_secret_values_linear(m: ZirModule, secrets: BitSet) -> BitSet {
+  if bitset_is_empty(secrets) { secrets } else {
+    num_vals = m.values.len;
+    total = num_vals + m.nodes.len;
+    edges = loop nid {
+      initial .es = TaintEdges(us: [], vs: []);
+      while nid < m.nodes.len;
+      nd = m.nodes[nid] else #outOfBounds -> def_node();
+      nv = num_vals + nid;
+      inps = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+      outs = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+      e1 = loop k {
+        initial .a = es;
+        while k < inps.len;
+        a' = push_checked(a, get_int(inps, k, -1), nv, total);
+      }.a;
+      e2 = loop k {
+        initial .a = e1;
+        while k < outs.len;
+        a' = push_checked(a, nv, get_int(outs, k, -1), total);
+      }.a;
+      es' = append_node_extra_edges(m, nid, nd, inps, outs, nv, total, e2);
+    }.es;
+    mark_reachable(secrets, num_vals, total, edges)
+  }
+}

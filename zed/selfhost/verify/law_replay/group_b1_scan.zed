@@ -1,0 +1,349 @@
+//! Law 8 (`SingletonFold`) scan-step simplification helpers.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_b1_scan.rs
+//!
+//! A singleton `PrefixScan` reduces to one application of its step function; these helpers emit that
+//! application, or skip it when the init value is the monoid identity.
+
+import verify.law_replay.group_util.{arity_is, fact_at, node_opt};
+
+import verify.law_replay.guards_core.{is_float_type, lambda_arity, lambda_body_of};
+
+import verify.law_replay.guards.{region_cannot_fail};
+
+import verify.law_replay.index_batch.{BatchModOut, ReplayBatch, replay_batch_resolve};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of, replay_index_producer};
+
+import verify.law_replay.index_emit.{replay_batch_emit_apply_indirect, replay_batch_emit_prim};
+
+import verify.law_replay.keypath.{EmitSite};
+
+import verify.law_replay.monoid.{classify_scan_monoid, init_is_identity};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.validate_ports.type_check.{zir_type_eq};
+
+/// `PrefixScan` flags value (low two bits) selecting an exclusive scan (the Rust `SCAN_FLAG_EXCLUSIVE`).
+///
+/// ## Returns
+/// The constant `1`.
+scan_flag_exclusive() -> int = 1;
+
+/// Inputs of one singleton scan-step simplification mirroring `group_b1_scan::StepSimplify`.
+///
+/// ## Fields
+/// - [step_fn]: Step function `ValueId`.
+/// - [flags]: Packed `PrefixScan` flags word.
+/// - [init_opt]: Optional init `ValueId`.
+/// - [elem]: Resolved singleton element `ValueId`.
+/// - [elem_ty]: Static type of [elem].
+/// - [out_fact]: [EdgeFact] of the step result.
+/// - [forbid_float]: `true` when the scan output is a float collection.
+struct StepSimplify {
+  step_fn: int,
+  flags: int,
+  init_opt: #some(int) | #none,
+  elem: int,
+  elem_ty: ZirType,
+  out_fact: EdgeFact,
+  forbid_float: bool,
+}
+
+/// Result of a successful step simplification: the updated state and the step result value.
+///
+/// ## Fields
+/// - [st]: Updated [BatchModOut].
+/// - [vid]: Step result `ValueId`.
+struct StepOut { st: BatchModOut, vid: int }
+
+/// Returns `true` iff [ty] is a concrete non-atom type (it cannot carry a failure atom or `Unknown`).
+///
+/// Mirrors `group_b1::is_concrete_non_atom_type`; the Rust crate keeps an identical copy in
+/// `group_b1_scan.rs`, and both Zed callers share this one.
+///
+/// ## Params
+/// - [ty]: Candidate [ZirType].
+///
+/// ## Returns
+/// `true` for `Unit`, `Bool`, numbers, strings, bytes, collections, tuples, records and functions.
+is_concrete_non_atom_type(ty: ZirType) -> bool = match ty {
+  // `Unknown`, `Atom`, `State` and `Union` may carry an atom or an unresolved type.
+  #unknown -> false,
+  #atomAny -> false,
+  #atomSym(_) -> false,
+  #state(_) -> false,
+  #union(_) -> false,
+  #unit -> true,
+  #bool -> true,
+  #int -> true,
+  #rat -> true,
+  #f64 -> true,
+  #f32 -> true,
+  #str -> true,
+  #bytes -> true,
+  #tuple(_) -> true,
+  #record(_) -> true,
+  #array(_) -> true,
+  #map(_, _) -> true,
+  #set(_) -> true,
+  #range(_) -> true,
+  #func(_, _) -> true,
+};
+
+/// Maps a builtin scan monoid tag to `(PrimOp, carrier type, exact)` (the Rust `fast_scan_prim`).
+///
+/// ## Params
+/// - [fast_op]: Tag `(flags >> 5) & 0x1F`.
+///
+/// ## Returns
+/// `#some((op, carrier, exact))` or `#none` for an unknown tag.
+local fast_scan_prim(fast_op: int) -> #some((PrimOp, ZirType, bool)) | #none = if fast_op == 1 {
+  #some((#add, #int, true))
+} else if fast_op == 2 { #some((#mul, #int, true)) } else if fast_op == 5 {
+  #some((#bitAnd, #int, true))
+} else if fast_op == 6 { #some((#bitOr, #int, true)) } else if fast_op == 7 {
+  #some((#bitXor, #int, true))
+} else if fast_op == 8 { #some((#and, #bool, true)) } else if fast_op == 9 {
+  #some((#or, #bool, true))
+} else if fast_op == 10 { #some((#xor, #bool, true)) } else if fast_op == 11 {
+  #some((#add, #f64, false))
+} else if fast_op == 12 { #some((#mul, #f64, false)) } else { #none };
+
+/// Returns the [EdgeFact] for the single step result of a singleton scan, or `#none` when unsafe.
+///
+/// Mirrors `group_b1_scan::singleton_step_fact`.
+///
+/// ## Params
+/// - [out_fact]: Scan output [EdgeFact] (an array).
+/// - [elem_fact]: Singleton element [EdgeFact].
+///
+/// ## Returns
+/// `#some(EdgeFact)` or `#none`.
+singleton_step_fact(out_fact: EdgeFact, elem_fact: EdgeFact) -> #some(EdgeFact)
+  | #none = if !is_concrete_non_atom_type(elem_fact.ty) { #none } else {
+  match out_fact.ty {
+    // A concrete element type wins; the element fact is kept only when it already matches.
+    #array(inner) -> if is_concrete_non_atom_type(inner) {
+      #some(if zir_type_eq(elem_fact.ty, inner) then elem_fact else edge_fact_typed(inner))
+    } else if inner is #unknown { #some(elem_fact) } else { #none },
+    _ -> #none,
+  }
+};
+
+/// Simplifies one singleton scan step, dispatching on the builtin monoid tag.
+///
+/// Mirrors `group_b1_scan::simplify_step`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [site]: Emission [EmitSite].
+/// - [s]: [StepSimplify] inputs.
+///
+/// ## Returns
+/// `#some(StepOut)` or `#none` when the step cannot be simplified.
+simplify_step(st: BatchModOut, idx: ReplayIndex, site: EmitSite, s: StepSimplify) -> #some(StepOut)
+  | #none = if bitAnd(shr(s.flags, 5), 31) != 0 { simplify_fast_step(st, idx, site, s) } else {
+  simplify_closure_step(st, idx, site, s)
+};
+
+/// Simplifies a step whose monoid is a builtin tag (`Add`, `Mul`, bit ops, Boolean ops, float `Add`/`Mul`).
+///
+/// Mirrors `group_b1_scan::simplify_fast_step`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [site]: Emission [EmitSite].
+/// - [s]: [StepSimplify] inputs.
+///
+/// ## Returns
+/// `#some(StepOut)` or `#none`.
+local simplify_fast_step(st: BatchModOut, idx: ReplayIndex, site: EmitSite, s: StepSimplify) -> #some(StepOut)
+  | #none = match fast_scan_prim(bitAnd(shr(s.flags, 5), 31)) {
+  #none -> #none,
+  #some(fast) -> {
+    (prim_op, carrier_ty, is_exact) = fast;
+    m = st.module;
+    // The step operand is either the unit sentinel or a lambda node.
+    unit_step = match replay_index_const_of(idx, m, s.step_fn) { #some(#unit) -> true, _ -> false };
+    lambda_step = match replay_index_producer(idx, s.step_fn) {
+      #none -> false,
+      #some(p) -> match node_opt(m, p) {
+        #some(n) -> match n.kind { #lambda(_, _, _) -> true, _ -> false },
+        #none -> false,
+      },
+    };
+    step_ok = unit_step || lambda_step;
+    if !step_ok || !zir_type_eq(s.out_fact.ty, carrier_ty) || !zir_type_eq(s.elem_ty, carrier_ty) {
+      #none
+    } else {
+      match s.init_opt {
+        // No init: the scan of `[x]` is `[x]`.
+        #none -> #some(StepOut(st:, vid: s.elem)),
+        #some(init_v) -> fast_step_with_init(st, idx, site, s, init_v, prim_op, carrier_ty, is_exact),
+      }
+    }
+  },
+};
+
+/// Finishes [simplify_fast_step] once an init value is present.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [site]: Emission [EmitSite].
+/// - [s]: [StepSimplify] inputs.
+/// - [init_v]: Init `ValueId`.
+/// - [prim_op]: Builtin combining [PrimOp].
+/// - [carrier_ty]: Carrier [ZirType].
+/// - [is_exact]: `true` for exact (non-float) carriers.
+///
+/// ## Returns
+/// `#some(StepOut)` or `#none`.
+local fast_step_with_init(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  site: EmitSite,
+  s: StepSimplify,
+  init_v: int,
+  prim_op: PrimOp,
+  carrier_ty: ZirType,
+  is_exact: bool,
+) -> #some(StepOut) | #none = if !zir_type_eq(fact_at(st.module, init_v).ty, carrier_ty) {
+  #none
+} else if bitAnd(s.flags, 3) == scan_flag_exclusive() {
+  // An exclusive scan of `[x]` yields only the init value.
+  #some(StepOut(st:, vid: replay_batch_resolve(st.batch, init_v)))
+} else if is_exact && !s.forbid_float && init_is_identity_for(st.module, idx, s, init_v) {
+  #some(StepOut(st:, vid: s.elem))
+} else {
+  e = replay_batch_emit_prim(
+    st.batch,
+    st.module,
+    site,
+    prim_op,
+    [replay_batch_resolve(st.batch, init_v), s.elem],
+    s.out_fact,
+  );
+  #some(StepOut(st: BatchModOut(batch: e.batch, module: e.module), vid: e.vid))
+};
+
+/// Returns `true` iff the step monoid is exact and [init_v] is its identity element.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [s]: [StepSimplify] inputs.
+/// - [init_v]: Init `ValueId`.
+///
+/// ## Returns
+/// `true` when `init ⊕ x == x` holds exactly.
+local init_is_identity_for(
+  m: ZirModule,
+  idx: ReplayIndex,
+  s: StepSimplify,
+  init_v: int,
+) -> bool = match classify_scan_monoid(m, idx, s.step_fn, s.flags, s.out_fact.ty) {
+  #none -> false,
+  #some((spec, _prim)) -> spec.props.exact && init_is_identity(m, idx, init_v, spec.identity),
+};
+
+/// Returns `true` iff [ty] is a function type with [np] parameters and one concrete non-atom result when
+/// [need_concrete] is set, or with [np] parameters and one result otherwise.
+///
+/// ## Params
+/// - [ty]: Candidate [ZirType].
+/// - [np]: Required parameter count, or `-1` for any count.
+/// - [need_concrete]: Require the single result type to be concrete and non-atom.
+///
+/// ## Returns
+/// `true` on a match.
+local fn_type_shape(ty: ZirType, np: int, need_concrete: bool) -> bool = match ty {
+  #func(params, results) -> (np < 0 || params.len == np)
+    && results.len == 1
+    && (!need_concrete
+      || {
+        r0 = results[0] else #outOfBounds -> #unknown;
+        is_concrete_non_atom_type(r0)
+      }),
+  _ -> false,
+};
+
+/// Simplifies a step whose monoid is a user closure.
+///
+/// Mirrors `group_b1_scan::simplify_closure_step`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [site]: Emission [EmitSite].
+/// - [s]: [StepSimplify] inputs.
+///
+/// ## Returns
+/// `#some(StepOut)` or `#none`.
+local simplify_closure_step(st: BatchModOut, idx: ReplayIndex, site: EmitSite, s: StepSimplify) -> #some(
+  StepOut,
+)
+  | #none {
+  m = st.module;
+  // The step must be a binary single-result callable that is not a constant.
+  not_const = match replay_index_const_of(idx, m, s.step_fn) { #none -> true, #some(_) -> false };
+  callable = not_const
+    && (arity_is(lambda_arity(m, idx, s.step_fn), 2, 1) || fn_type_shape(fact_at(m, s.step_fn).ty, 2, false));
+  if !callable { #none } else {
+    match s.init_opt {
+      #none -> #some(StepOut(st:, vid: s.elem)),
+      #some(init_v) -> if bitAnd(s.flags, 3) == scan_flag_exclusive() {
+        // Exclusive scan: the init value must be concrete and the step must not fail.
+        init_ok = is_concrete_non_atom_type(fact_at(m, init_v).ty);
+        body_no_fail = match lambda_body_of(m, idx, s.step_fn) {
+          #some(bd) -> region_cannot_fail(m, idx, bd),
+          #none -> false,
+        };
+        if body_no_fail && init_ok then #some(
+          StepOut(st:, vid: replay_batch_resolve(st.batch, init_v)),
+        ) else #none
+      } else { closure_step_inclusive(st, idx, site, s, init_v) },
+    }
+  }
+}
+
+/// Finishes [simplify_closure_step] for an inclusive scan with an init value.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [site]: Emission [EmitSite].
+/// - [s]: [StepSimplify] inputs.
+/// - [init_v]: Init `ValueId`.
+///
+/// ## Returns
+/// `#some(StepOut)` or `#none`.
+local closure_step_inclusive(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  site: EmitSite,
+  s: StepSimplify,
+  init_v: int,
+) -> #some(StepOut) | #none {
+  m = st.module;
+  // A lambda body must not fail; an opaque callable must return one concrete non-atom value.
+  step_no_atom = match lambda_body_of(m, idx, s.step_fn) {
+    #some(bd) -> region_cannot_fail(m, idx, bd),
+    #none -> fn_type_shape(fact_at(m, s.step_fn).ty, -1, true),
+  };
+  if !step_no_atom { #none } else if !s.forbid_float
+    && !is_float_type(s.out_fact.ty)
+    && init_is_identity_for(m, idx, s, init_v) { #some(StepOut(st:, vid: s.elem)) } else {
+    args = [replay_batch_resolve(st.batch, s.step_fn), replay_batch_resolve(st.batch, init_v), s.elem];
+    e = replay_batch_emit_apply_indirect(st.batch, m, site, args, s.out_fact);
+    #some(StepOut(st: BatchModOut(batch: e.batch, module: e.module), vid: e.vid))
+  }
+}

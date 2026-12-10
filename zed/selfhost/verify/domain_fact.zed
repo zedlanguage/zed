@@ -1,0 +1,204 @@
+//! Semantic IR binding verifier for [DomainFactKind] steps.
+//!
+//! Mirrors: crates/zed-verify/src/domain_fact.rs 1-to-1. Independently verifies in `O(|step.matched|)` time
+//! that every matched node has a matching primitive opcode and that the step's [LinearWitness] proves the
+//! exact [LinearProblem] derived from sound IR facts (never trusting forged `EdgeFact` intervals over literal
+//! constants or literal collections).
+
+import hash.digest.{digest_eq};
+
+import verify.cert.{DomainFactKind, LinearWitness, RewriteStep, verify_linear_witness};
+
+import verify.codec_int.{arr_is_strictly_ascending};
+
+import verify.domain_fact_bounds.{
+  OptIntBounds,
+  dfp_proved_nonzero_int_value,
+  dfp_proved_positive_int_value,
+  dfp_sound_int_bounds,
+};
+
+import verify.domain_fact_checks.{
+  DfError,
+  DfRes,
+  df_mismatch,
+  verify_bounds_fact,
+  verify_div_by_zero_fact,
+  verify_overflow_fact,
+};
+
+import verify.domain_fact_congruence.{verify_congruence_fact};
+
+import verify.linear.{LinearProblem};
+
+import zir.arr.{OptInt, get_int};
+
+import zir.ir.{Node, ZirModule, zir_node_inputs};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.ir_ops.{id_span_empty};
+
+/// Public error alias for domain-fact semantic IR binding verification.
+type DomainFactError = DfError;
+
+/// Public result alias for domain-fact semantic IR binding verification.
+type DomainFactRes = DfRes;
+
+/// Re-exports [dfp_sound_int_bounds] for callers importing from `verify.domain_fact`.
+///
+/// Mirrors `pub use crate::domain_fact_problems::sound_int_bounds`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [vid]: SSA value identifier.
+///
+/// ## Returns
+/// Sound [OptIntBounds] for [vid].
+sound_int_bounds(m: ZirModule, vid: ValueId) -> OptIntBounds = dfp_sound_int_bounds(m, vid);
+
+/// Re-exports [dfp_proved_nonzero_int_value] for callers such as `verify.par_fork_verify`.
+///
+/// Mirrors `pub use crate::domain_fact_problems::proved_nonzero_int_value`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [vid]: SSA value identifier.
+///
+/// ## Returns
+/// `#some(v)` nonzero witness when proved, else `#none`.
+proved_nonzero_int_value(m: ZirModule, vid: ValueId) -> OptInt = dfp_proved_nonzero_int_value(m, vid);
+
+/// Re-exports [dfp_proved_positive_int_value] for callers such as `verify.par_fork_verify`.
+///
+/// Mirrors `pub use crate::domain_fact_problems::proved_positive_int_value`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [vid]: SSA value identifier.
+///
+/// ## Returns
+/// `true` iff [vid] is statically proved `>= 1`.
+proved_positive_int_value(m: ZirModule, vid: ValueId) -> bool = dfp_proved_positive_int_value(m, vid);
+
+/// Dispatches semantic binding verification for a single matched node [nid].
+///
+/// Mirrors `crates/zed-verify/src/domain_fact.rs::verify_single_node`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [nid]: matched `NodeId`.
+/// - [kind]: declared [DomainFactKind].
+/// - [problem]: witness [LinearProblem].
+/// - [step_idx]: zero-based rewrite step index.
+///
+/// ## Returns
+/// `#ok` or `#err(DomainFactError)`.
+local verify_single_node(
+  m: ZirModule,
+  nid: NodeId,
+  kind: DomainFactKind,
+  problem: LinearProblem,
+  step_idx: int,
+) -> DomainFactRes {
+  def_nd = Node(region: 0, kind: #returnNode, inputs: id_span_empty(), outputs: id_span_empty());
+  if nid < 0 || nid >= m.nodes.len {
+    df_mismatch(step_idx, kind, "matched node is not a primitive operation")
+  } else {
+    nd = m.nodes[nid] else #outOfBounds -> def_nd;
+    match nd.kind {
+      #prim(op) -> {
+        inputs = match zir_node_inputs(m, nid) { #none -> [], #some(ins) -> ins };
+        match kind {
+          #boundsCheck -> verify_bounds_fact(m, op, inputs, problem, step_idx),
+          #divByZeroCheck -> verify_div_by_zero_fact(m, op, inputs, problem, step_idx),
+          #overflowCheck -> verify_overflow_fact(m, op, inputs, problem, step_idx),
+          #congruenceElision -> verify_congruence_fact(m, op, inputs, problem, step_idx),
+        }
+      },
+      _ -> df_mismatch(step_idx, kind, "matched node is not a primitive operation"),
+    }
+  }
+}
+
+/// Verifies a `#justDomainFact` step against validated pre-step IR node ids [matched_nodes].
+///
+/// Mirrors `crates/zed-verify/src/domain_fact.rs::verify_domain_fact_nodes`.
+///
+/// ## Params
+/// - [before]: pre-step ZIR module.
+/// - [step]: rewrite step record.
+/// - [matched_nodes]: validated matched `NodeId`s.
+/// - [kind]: declared [DomainFactKind].
+/// - [witness]: embedded [LinearWitness].
+/// - [step_idx]: zero-based rewrite step index.
+///
+/// ## Returns
+/// `#ok` when witness entails a goal, hashes are unchanged, and every node matches.
+verify_domain_fact_nodes(
+  before: ZirModule,
+  step: RewriteStep,
+  matched_nodes: [NodeId],
+  kind: DomainFactKind,
+  witness: LinearWitness,
+  step_idx: int,
+) -> DomainFactRes = match verify_linear_witness(witness) {
+  #err(source) -> #err(#invalidDomainFactWitness(step_idx, source)),
+  #ok(conclusion) -> {
+    entails = match conclusion { #entailsGoal -> true, #infeasible -> false };
+    if !entails {
+      df_mismatch(
+        step_idx,
+        kind,
+        "domain-fact witness must entail a goal obligation, not only refute premises",
+      )
+    } else if !digest_eq(step.before, step.after) { #err(#domainFactStateChange(step_idx)) } else {
+      loop i {
+        initial .err: DomainFactRes = #ok;
+        while i < matched_nodes.len && match err { #ok -> true, _ -> false };
+        nid = get_int(matched_nodes, i, -1);
+        err' = verify_single_node(before, nid, kind, witness.problem, step_idx);
+      }.err
+    }
+  },
+};
+
+/// Validates `step.matched` bounds/order on [before] and delegates to [verify_domain_fact_nodes].
+///
+/// Mirrors `crates/zed-verify/src/domain_fact.rs::verify_domain_fact_step`.
+///
+/// ## Params
+/// - [before]: pre-step ZIR module.
+/// - [step]: rewrite step record.
+/// - [kind]: declared [DomainFactKind].
+/// - [witness]: embedded [LinearWitness].
+/// - [step_idx]: zero-based rewrite step index.
+///
+/// ## Returns
+/// `#ok` or `#err(DomainFactError)`.
+verify_domain_fact_step(
+  before: ZirModule,
+  step: RewriteStep,
+  kind: DomainFactKind,
+  witness: LinearWitness,
+  step_idx: int,
+) -> DomainFactRes {
+  if step.matched.len == 0 {
+    #err(#invalidDomainFactMatched(step_idx, "domain-fact step has an empty matched node set"))
+  } else if !arr_is_strictly_ascending(step.matched) {
+    #err(#invalidDomainFactMatched(step_idx, "domain-fact matched node ids must be strictly ascending"))
+  } else {
+    count = before.nodes.len;
+    oob = loop i {
+      initial .bad = false;
+      while i < step.matched.len && !bad;
+      nid = get_int(step.matched, i, -1);
+      if nid < 0 || nid >= count {
+        bad' = true;
+      };
+    }.bad;
+    if oob {
+      #err(#invalidDomainFactMatched(step_idx, "domain-fact matched node id is out of bounds"))
+    } else { verify_domain_fact_nodes(before, step, step.matched, kind, witness, step_idx) }
+  }
+}

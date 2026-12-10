@@ -1,0 +1,155 @@
+//! Extracted per-member ZIR call-site, return-value, and fact summaries for ZIR-bound termination
+//! verification (`design/05-02 §4.1-§4.4`).
+//!
+//! Separated from `termination_zir_walk` so `termination_zir_bounds`, `termination_zir_edges`, and
+//! `termination_zir_theta_check` can share [ZirMemberFacts], [ZirCallSite], [ZirExtCallSite], and [ReturnVal]
+//! cleanly.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_walk.rs
+
+import verify.linear.{LinearIneq};
+
+import verify.termination_error.{IntMap, int_map_new};
+
+import verify.termination.{OptIntVal};
+
+import verify.termination_zir_ineq.{FlatArg, OptFlatArg};
+
+import verify.termination_zir_ineq_ext.{VarTarget};
+
+import verify.termination_zir_theta_types.{ZirThetaInfo};
+
+/// Intra-SCC call site extracted from a ZIR member body.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_walk.rs::ZirCallSite`.
+///
+/// ## Fields
+/// - [callee]: callee member index within the SCC.
+/// - [is_tail_call]: `true` iff the `Apply` output flows directly into the tail return.
+/// - [explicit_guards]: branch-derived linear guards holding at the call site.
+/// - [raw_neq_guards]: single-variable disequality guards `(var, target)` (`var != target`).
+/// - [guards]: materialized guards combining [explicit_guards] with surviving inductive bounds.
+/// - [args]: materialized argument models aligned with callee parameters.
+struct ZirCallSite {
+  callee: int,
+  is_tail_call: bool,
+  explicit_guards: [LinearIneq],
+  raw_neq_guards: [VarTarget],
+  guards: [LinearIneq],
+  args: [OptFlatArg],
+}
+
+/// Payload for `#rvExpr` inside [ReturnVal].
+///
+/// ## Fields
+/// - [arg]: materialized returned expression.
+/// - [explicit_guards]: branch-derived linear guards at the return site.
+/// - [raw_neq_guards]: single-variable disequality guards at the return site.
+struct ReturnExprVal { arg: FlatArg, explicit_guards: [LinearIneq], raw_neq_guards: [VarTarget] }
+
+/// Tail return-value abstraction for inductive return-lower-bound propagation.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_walk.rs::ReturnVal`.
+///
+/// ## Variants
+/// - [#rvIntraCall(int)]: tail return directly forwarding intra-SCC call to `callee`.
+/// - [#rvExpr(ReturnExprVal)]: tail return of a tracked expression under path guards.
+/// - [#rvUnknown]: untracked return expression.
+type ReturnVal = #rvIntraCall(int) | #rvExpr(ReturnExprVal) | #rvUnknown;
+
+/// External (out-of-SCC) direct call site extracted from a ZIR member body.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_walk.rs::ZirExtCallSite`.
+///
+/// ## Fields
+/// - [callee]: target ZIR `FuncId`.
+/// - [explicit_guards]: branch-derived linear guards at the call site.
+/// - [raw_neq_guards]: single-variable disequality guards at the call site.
+/// - [args]: materialized argument models aligned with callee parameters.
+struct ZirExtCallSite {
+  callee: int,
+  explicit_guards: [LinearIneq],
+  raw_neq_guards: [VarTarget],
+  args: [OptFlatArg],
+}
+
+/// Complete extracted ZIR facts for one SCC member function body.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_walk.rs::ZirMemberFacts`.
+///
+/// ## Fields
+/// - [intra_calls]: all intra-SCC direct call sites.
+/// - [ext_callees]: deduplicated external callee `FuncId`s invoked.
+/// - [ext_calls]: all external direct call sites with argument models and guards.
+/// - [has_indirect_call]: `true` when any `ApplyTarget::Indirect` appears.
+/// - [has_heap_alloc]: `true` when any heap-allocating op, closure, or non-`i64` const appears.
+/// - [has_bigint_arith_alloc]: `true` when exact arithmetic lacks proved `i64` bounds.
+/// - [i64_arith_param_deps]: deduplicated parameter indices whose `EdgeFact` bounds grounded `i64` ops.
+/// - [has_combinator_op]: `true` when any finite collection combinator op appears.
+/// - [has_open_range]: `true` when any `RangeMakeOpen` appears.
+/// - [thetas]: extracted summaries for every `NodeKind::Theta` loop.
+/// - [param_cand_lo]: candidate parameter lower bounds from `EdgeFact` (`param -> lo`).
+/// - [param_cand_hi]: candidate parameter upper bounds from `EdgeFact` (`param -> hi`).
+/// - [ret_cand_lo]: candidate return lower bound from root result `EdgeFact`.
+/// - [return_vals]: all tail return-value abstractions.
+struct ZirMemberFacts {
+  intra_calls: [ZirCallSite],
+  ext_callees: [int],
+  ext_calls: [ZirExtCallSite],
+  has_indirect_call: bool,
+  has_heap_alloc: bool,
+  has_bigint_arith_alloc: bool,
+  i64_arith_param_deps: [int],
+  has_combinator_op: bool,
+  has_open_range: bool,
+  thetas: [ZirThetaInfo],
+  param_cand_lo: IntMap,
+  param_cand_hi: IntMap,
+  ret_cand_lo: OptIntVal,
+  return_vals: [ReturnVal],
+}
+
+/// Returns an empty default [ZirCallSite] for safe array indexing fallbacks.
+///
+/// ## Returns
+/// Default non-tail call site targeting member `0`.
+zir_call_site_default() -> ZirCallSite = ZirCallSite(
+  callee: 0,
+  is_tail_call: false,
+  explicit_guards: [],
+  raw_neq_guards: [],
+  guards: [],
+  args: [],
+);
+
+/// Returns an empty default [ZirExtCallSite] for safe array indexing fallbacks.
+///
+/// ## Returns
+/// Default external call site targeting `FuncId` `0`.
+zir_ext_call_site_default() -> ZirExtCallSite = ZirExtCallSite(
+  callee: 0,
+  explicit_guards: [],
+  raw_neq_guards: [],
+  args: [],
+);
+
+/// Returns a fresh empty [ZirMemberFacts] accumulator.
+///
+/// ## Returns
+/// Zeroed [ZirMemberFacts].
+zir_member_facts_empty() -> ZirMemberFacts = ZirMemberFacts(
+  intra_calls: [],
+  ext_callees: [],
+  ext_calls: [],
+  has_indirect_call: false,
+  has_heap_alloc: false,
+  has_bigint_arith_alloc: false,
+  i64_arith_param_deps: [],
+  has_combinator_op: false,
+  has_open_range: false,
+  thetas: [],
+  param_cand_lo: int_map_new(),
+  param_cand_hi: int_map_new(),
+  ret_cand_lo: OptIntVal(has: false, val: 0),
+  return_vals: [],
+);

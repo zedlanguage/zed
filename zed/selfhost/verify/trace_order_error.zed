@@ -1,0 +1,88 @@
+//! Structured fail-closed error taxonomy for `verify.trace_order`.
+//!
+//! Mirrors: crates/zed-verify/src/trace_order_error.rs
+
+import hash.digest.{Digest};
+
+import verify.cert_error.{CertError};
+
+import verify.termination_error.{TerminationVerifyError};
+
+/// Payload for `#toModuleAlphaHashMismatch`.
+struct ToDigestPair { expected: Digest, found: Digest }
+
+/// Payload for `#toOutOfBoundsValue`.
+struct ToValCount { value: int, count: int }
+
+/// Payload for `#toUnrankedSource` and `#toNonIncreasingVersionRank`.
+struct ToValPair { value: int, other: int }
+
+/// Payload for `#toFutureVersionedRead` and `#toVersionedReadSourceEpochMismatch`.
+struct ToVerReadErr { value: int, ver_epoch: int, other_epoch: int }
+
+/// Payload for `#toInvalidDisjointWitness` and `#toInvalidHyperplaneWitness`.
+struct ToIdDetailErr { id: int, detail: Utf8String }
+
+/// Payload for `#toUngroundedDisjointWrite` and `#toUngroundedHyperplane`.
+struct ToValIdDetailErr { value: int, id: int, detail: Utf8String }
+
+/// Payload for `#toInvalidGenLag` and `#toUngroundedGenLag`.
+struct ToGenLagErr { value: int, min_lag: int, max_window: int }
+
+/// Payload for `#toNonPositiveHyperplaneDot`.
+struct ToDotErr { schedule_id: int, dep_index: int }
+
+/// Payload for `#toInvalidWaveDelay` and `#toUngroundedWaveDelay`.
+struct ToWaveDelayErr { value: int, delta_scope: int, min_delay: int }
+
+/// Payload for `#toInvalidStreamScope`.
+struct ToStreamScopeErr { plan_index: int, stage: int, detail: Utf8String }
+
+/// Payload for `#toZeroDelayStreamCycle`.
+struct ToStreamCycleErr { plan_index: int, stage: int }
+
+/// Payload for `#toTerminationVerificationFailed`.
+struct ToTermFailErr { scc_id: int, source: TerminationVerifyError }
+
+/// Structured fail-closed rejection reasons returned by `verify_trace_order_cert`.
+///
+/// Mirrors `crates/zed-verify/src/trace_order_error.rs::TraceOrderError` 1-to-1 across all 36 variants.
+type TraceOrderError = #toDigestMismatch
+  | #toModuleAlphaHashMismatch(ToDigestPair)
+  | #toInvalidZirModule(Utf8String)
+  | #toEmptyDdgRanks(int)
+  | #toOutOfBoundsValue(ToValCount)
+  | #toDuplicateValueRank(int)
+  | #toSelfReferentialRank(int)
+  | #toUnrankedSource(ToValPair)
+  | #toNonIncreasingVersionRank(ToValPair)
+  | #toUngroundedBranchInduced(int)
+  | #toFutureVersionedRead(ToVerReadErr)
+  | #toVersionedReadWithoutRankedSource(int)
+  | #toVersionedReadSourceEpochMismatch(ToVerReadErr)
+  | #toDuplicateDisjointWitness(int)
+  | #toInvalidDisjointWitness(ToIdDetailErr)
+  | #toMissingDisjointWitness(int, int)
+  | #toUngroundedDisjointWrite(ToValIdDetailErr)
+  | #toDuplicateGenLagWitness(int)
+  | #toInvalidGenLag(ToGenLagErr)
+  | #toUngroundedGenLag(ToGenLagErr)
+  | #toDuplicateHyperplaneWitness(int)
+  | #toInvalidHyperplaneWitness(ToIdDetailErr)
+  | #toNonPositiveHyperplaneDot(ToDotErr)
+  | #toMissingHyperplaneWitness(int, int)
+  | #toUngroundedHyperplane(ToValIdDetailErr)
+  | #toDuplicateTerminationCert(int)
+  | #toMissingTerminationCert(int, int)
+  | #toUngroundedRecCall(int, int)
+  | #toUncertifiedRecursiveScc(int)
+  | #toTerminationVerificationFailed(ToTermFailErr)
+  | #toDuplicateWaveDelayWitness(int)
+  | #toInvalidWaveDelay(ToWaveDelayErr)
+  | #toUngroundedWaveDelay(ToWaveDelayErr)
+  | #toInvalidStreamScope(ToStreamScopeErr)
+  | #toZeroDelayStreamCycle(ToStreamCycleErr)
+  | #toCodec(CertError);
+
+/// Unit result type returning `#ok` or `#err(TraceOrderError)`.
+type TraceCheckRes = #ok | #err(TraceOrderError);

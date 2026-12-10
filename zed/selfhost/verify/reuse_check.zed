@@ -1,0 +1,407 @@
+//! Independent tiny-TCB certificate verifier for whole-loop Perceus reuse, Value-Hole TRMC lowering, and
+//! `REFCOUNT_FRAME` escape specialization (`R4-02b/reuse-opt`, `design/05-01 §2.4, §2.4.1-§2.4.3`).
+//!
+//! Mirrors: crates/zed-verify/src/reuse_check.rs 1-to-1. Depends only on Layer-0/1 primitives (`hash`,
+//! `intern`, `zir`, `verify.grade`) and independently replays the `(before -> after)` TRMC lowering and
+//! alias-writeback transition so any forged or semantically mutated `after` module is rejected fail-closed.
+
+import hash.digest.{Digest, digest_eq};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+import verify.grade.{Grade};
+
+import zir.error.{ZirError};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_alias.{apply_alias_facts};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.rc_reuse.layout.{reuse_layout_key, reuse_size_class_key};
+
+import zir.reuse_loop_codec_decode.{decode_reuse_loop_plan};
+
+import zir.reuse_loop_error.{ReuseLoopError};
+
+import zir.reuse_loop_plan.{plan_reuse_loop_with_trmc};
+
+import zir.reuse_loop_trmc.{lower_trmc_module};
+
+import zir.reuse_loop_types.{
+  FrameCallableSite,
+  FuncEscapeSummary,
+  ReuseLoopPlan,
+  ReuseLoopStats,
+  ReuseSitePlan,
+  TrmcLoweredFunc,
+  closure_alloc_mode_tag,
+  reuse_dispatch_kind_tag,
+  reuse_scope_tag,
+  trmc_hole_op_tag,
+};
+
+import zir.reuse_loop_verify.{verify_reuse_loop_plan};
+
+import zir.validate.{validate_module};
+
+/// Domain-separation version tag for [ReuseOptCert] BLAKE3 commitments.
+reuse_opt_cert_hash_tag() -> Utf8String = "zed.opt.reuse_cert.v1";
+
+/// Self-contained verifiable certificate binding `before_digest -> after_digest` to the verified
+/// [ReuseLoopPlan] digest and optional canonical binary bytes.
+///
+/// ## Fields
+/// - [before_digest]: alpha-invariant BLAKE3 digest of the input [ZirModule].
+/// - [after_digest]: alpha-invariant BLAKE3 digest of the optimized [ZirModule].
+/// - [plan_digest]: alpha-invariant BLAKE3 digest of the verified [ReuseLoopPlan].
+/// - [plan_bytes]: optional canonical versioned binary encoding of [ReuseLoopPlan].
+/// - [cert_digest]: framed `Domain::Zir` BLAKE3 commitment over `(before, after, plan_digest)`.
+struct ReuseOptCert {
+  before_digest: Digest,
+  after_digest: Digest,
+  plan_digest: Digest,
+  plan_bytes: #none | #some([int]),
+  cert_digest: Digest,
+}
+
+/// Verified audit report returned by [verify_reuse_opt_cert].
+///
+/// ## Fields
+/// - [trmc_funcs_verified]: number of independently replayed and verified TRMC-lowered functions.
+/// - [reuse_sites_verified]: number of independently verified Perceus reuse sites.
+/// - [frame_callables_verified]: number of verified `FrameCallable` stack closures.
+/// - [grade]: proof grade (`#proved` on successful verification).
+struct ReuseAuditReport {
+  trmc_funcs_verified: int,
+  reuse_sites_verified: int,
+  frame_callables_verified: int,
+  grade: Grade,
+}
+
+/// Fail-closed error taxonomy for independent tiny-TCB [ReuseOptCert] verification.
+///
+/// ## Variants
+/// - [#invalidZir(ZirError)]: input or output ZIR failed structural validation.
+/// - [#reuseLoop(ReuseLoopError)]: reuse-loop plan verification, RC balance, or binary codec failed.
+/// - [#certMismatch(Utf8String)]: certificate digest or embedded binary payload commitment failed.
+/// - [#transitionMismatch(Utf8String)]: independent `(before -> after)` replay disagreed with `after`.
+type ReuseCheckError = #invalidZir(ZirError)
+  | #reuseLoop(ReuseLoopError)
+  | #certMismatch(Utf8String)
+  | #transitionMismatch(Utf8String);
+
+/// Result type returned by [verify_reuse_opt_cert].
+type ReuseCheckRes = #ok(ReuseAuditReport) | #err(ReuseCheckError);
+
+/// Result type for internal digest computations during reuse certificate verification.
+local type ReuseDigestRes = #ok(Digest) | #err(ReuseCheckError);
+
+/// Result type for internal validation steps during reuse certificate verification.
+local type ReuseUnitRes = #ok | #err(ReuseCheckError);
+
+/// Computes the framed `#zir`-domain BLAKE3 commitment over `(before_digest, after_digest, plan_digest)`.
+///
+/// ## Params
+/// - [before_digest]: alpha-invariant digest of the input module.
+/// - [after_digest]: alpha-invariant digest of the optimized module.
+/// - [plan_digest]: digest of the verified reuse-loop plan.
+///
+/// ## Returns
+/// Framed BLAKE3-256 commitment [Digest].
+compute_reuse_opt_cert_digest(before_digest: Digest, after_digest: Digest, plan_digest: Digest) -> Digest {
+  h0 = hasher_new(#zir).write_str(reuse_opt_cert_hash_tag());
+  h1 = h0.write_bytes(before_digest.as_bytes);
+  h2 = h1.write_bytes(after_digest.as_bytes);
+  h2.write_bytes(plan_digest.as_bytes).finish
+}
+
+/// Tests structural equality of two [ReuseSitePlan] records field by field.
+local reuse_site_eq(a: ReuseSitePlan, b: ReuseSitePlan) -> bool = a.region == b.region
+  && a.from == b.from
+  && a.target_node == b.target_node
+  && reuse_layout_key(a.from_layout) == reuse_layout_key(b.from_layout)
+  && reuse_layout_key(a.target_layout) == reuse_layout_key(b.target_layout)
+  && reuse_size_class_key(a.size_class) == reuse_size_class_key(b.size_class)
+  && reuse_scope_tag(a.scope) == reuse_scope_tag(b.scope)
+  && reuse_dispatch_kind_tag(a.dispatch) == reuse_dispatch_kind_tag(b.dispatch)
+  && a.composes_with_dismantle == b.composes_with_dismantle
+  && a.respects_restitution == b.respects_restitution;
+
+/// Tests element-wise equality of two [ReuseSitePlan] arrays.
+local reuse_sites_eq(a: [ReuseSitePlan], b: [ReuseSitePlan]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < a.len && eq;
+      eq' = match a[i] {
+        #outOfBounds -> false,
+        sa -> match b[i] { #outOfBounds -> false, sb -> reuse_site_eq(sa, sb) },
+      };
+    }.eq
+  }
+}
+
+/// Tests structural equality of two [TrmcLoweredFunc] witnesses field by field.
+local trmc_func_eq(a: TrmcLoweredFunc, b: TrmcLoweredFunc) -> bool = a.func == b.func
+  && a.theta_node == b.theta_node
+  && reuse_layout_key(a.constructor_layout) == reuse_layout_key(b.constructor_layout)
+  && a.hole_field_index == b.hole_field_index
+  && trmc_hole_op_tag(a.zero_init_op) == trmc_hole_op_tag(b.zero_init_op)
+  && trmc_hole_op_tag(a.write_hole_op) == trmc_hole_op_tag(b.write_hole_op)
+  && a.abort_drop_safe == b.abort_drop_safe;
+
+/// Tests element-wise equality of two [TrmcLoweredFunc] arrays.
+local trmc_funcs_eq(a: [TrmcLoweredFunc], b: [TrmcLoweredFunc]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < a.len && eq;
+      eq' = match a[i] {
+        #outOfBounds -> false,
+        fa -> match b[i] { #outOfBounds -> false, fb -> trmc_func_eq(fa, fb) },
+      };
+    }.eq
+  }
+}
+
+/// Tests structural equality of two [FuncEscapeSummary] records field by field.
+local func_escape_eq(a: FuncEscapeSummary, b: FuncEscapeSummary) -> bool = a.func == b.func
+  && a.param_count == b.param_count
+  && a.nonescaping_fn_params == b.nonescaping_fn_params;
+
+/// Tests element-wise equality of two [FuncEscapeSummary] arrays.
+local func_escapes_eq(a: [FuncEscapeSummary], b: [FuncEscapeSummary]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < a.len && eq;
+      eq' = match a[i] {
+        #outOfBounds -> false,
+        ea -> match b[i] { #outOfBounds -> false, eb -> func_escape_eq(ea, eb) },
+      };
+    }.eq
+  }
+}
+
+/// Tests optional integer equality.
+local opt_int_eq(a: #none | #some(int), b: #none | #some(int)) -> bool = match (a, b) {
+  (#none, #none) -> true,
+  (#some(x), #some(y)) -> x == y,
+  _ -> false,
+};
+
+/// Tests structural equality of two [FrameCallableSite] records field by field.
+local closure_site_eq(a: FrameCallableSite, b: FrameCallableSite) -> bool = a.region == b.region
+  && a.lambda_node == b.lambda_node
+  && a.lambda_value == b.lambda_value
+  && closure_alloc_mode_tag(a.alloc_mode) == closure_alloc_mode_tag(b.alloc_mode)
+  && opt_int_eq(a.refcount_sentinel, b.refcount_sentinel);
+
+/// Tests element-wise equality of two [FrameCallableSite] arrays.
+local closure_sites_eq(a: [FrameCallableSite], b: [FrameCallableSite]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < a.len && eq;
+      eq' = match a[i] {
+        #outOfBounds -> false,
+        ca -> match b[i] { #outOfBounds -> false, cb -> closure_site_eq(ca, cb) },
+      };
+    }.eq
+  }
+}
+
+/// Tests structural equality of two [ReuseLoopStats] summaries field by field.
+local stats_eq(a: ReuseLoopStats, b: ReuseLoopStats) -> bool = a.total_reuse_sites == b.total_reuse_sites
+  && a.theta_loop_reuses == b.theta_loop_reuses
+  && a.recursive_func_reuses == b.recursive_func_reuses
+  && a.static_unique_reuses == b.static_unique_reuses
+  && a.dynamic_rc_reuses == b.dynamic_rc_reuses
+  && a.dismantle_composed_reuses == b.dismantle_composed_reuses
+  && a.trmc_lowered_funcs == b.trmc_lowered_funcs
+  && a.frame_callable_closures == b.frame_callable_closures
+  && a.heap_rc_closures == b.heap_rc_closures;
+
+/// Tests exact structural equality of two [ReuseLoopPlan] values.
+local reuse_loop_plan_eq(a: ReuseLoopPlan, b: ReuseLoopPlan) -> bool = reuse_sites_eq(
+  a.reuse_sites,
+  b.reuse_sites,
+)
+  && trmc_funcs_eq(a.trmc_funcs, b.trmc_funcs)
+  && func_escapes_eq(a.func_escapes, b.func_escapes)
+  && closure_sites_eq(a.closure_sites, b.closure_sites)
+  && stats_eq(a.stats, b.stats)
+  && digest_eq(a.digest, b.digest);
+
+/// Computes the alpha-invariant digest of [module], mapping [ZirError] into [ReuseCheckError].
+local hash_mod(module: ZirModule, interner: StringInterner) -> ReuseDigestRes = match alpha_hash_module(
+  module,
+  interner,
+) {
+  #err(e) -> #err(#invalidZir(e)),
+  d -> #ok(d),
+};
+
+/// Independently replays Perceus planning and alias-fact writeback on [base] and hashes the resulting module.
+local replay_writeback_digest(
+  base: ZirModule,
+  trmc_funcs: [TrmcLoweredFunc],
+  interner: StringInterner,
+) -> ReuseDigestRes = match plan_reuse_loop_with_trmc(base, trmc_funcs, interner) {
+  #err(e) -> #err(#reuseLoop(e)),
+  (_, expected_rc) -> hash_mod(apply_alias_facts(base, expected_rc), interner),
+};
+
+/// Verifies the `(before -> after)` transition when [plan] declares non-empty TRMC-lowered functions.
+local verify_trmc_transition(
+  before: ZirModule,
+  after_digest: Digest,
+  plan: ReuseLoopPlan,
+  interner: StringInterner,
+) -> ReuseUnitRes = match lower_trmc_module(before) {
+  #err(e) -> #err(#reuseLoop(e)),
+  (trmc_mod, expected_trmc) -> if !trmc_funcs_eq(plan.trmc_funcs, expected_trmc) {
+    #err(#transitionMismatch("plan.trmc_funcs disagrees with independent TRMC lowering of before"))
+  } else {
+    match hash_mod(trmc_mod, interner) {
+      #err(e) -> #err(e),
+      #ok(trmc_digest) -> if digest_eq(after_digest, trmc_digest) { #ok } else {
+        match replay_writeback_digest(trmc_mod, expected_trmc, interner) {
+          #err(e) -> #err(e),
+          #ok(trmc_with_wb) -> if !digest_eq(after_digest, trmc_with_wb) {
+            #err(
+              #transitionMismatch(
+                "after module does not match independent TRMC + alias-writeback replay of before",
+              ),
+            )
+          } else { #ok },
+        }
+      },
+    }
+  },
+};
+
+/// Independently replays TRMC lowering and Perceus alias-writeback to prove `after` derives from `before`.
+local verify_reuse_transition(
+  before: ZirModule,
+  before_digest: Digest,
+  after_digest: Digest,
+  plan: ReuseLoopPlan,
+  interner: StringInterner,
+) -> ReuseUnitRes {
+  if plan.trmc_funcs.len == 0 {
+    if digest_eq(after_digest, before_digest) { #ok } else {
+      match replay_writeback_digest(before, [], interner) {
+        #err(e) -> #err(e),
+        #ok(expected_wb) -> if !digest_eq(after_digest, expected_wb) {
+          #err(
+            #transitionMismatch("after module does not match independent alias-writeback replay of before"),
+          )
+        } else { #ok },
+      }
+    }
+  } else { verify_trmc_transition(before, after_digest, plan, interner) }
+}
+
+/// Checks certificate digest commitments and optional embedded binary plan round-trip equality.
+local verify_cert_commitments(
+  actual_before: Digest,
+  actual_after: Digest,
+  plan: ReuseLoopPlan,
+  cert: ReuseOptCert,
+) -> ReuseUnitRes {
+  if !digest_eq(cert.before_digest, actual_before) {
+    #err(#certMismatch("before_digest does not match input module"))
+  } else if !digest_eq(cert.after_digest, actual_after) {
+    #err(#certMismatch("after_digest does not match optimized module"))
+  } else if !digest_eq(cert.plan_digest, plan.digest) {
+    #err(#certMismatch("plan_digest does not match ReuseLoopPlan.digest"))
+  } else {
+    expected_cert_digest = compute_reuse_opt_cert_digest(
+      cert.before_digest,
+      cert.after_digest,
+      cert.plan_digest,
+    );
+    if !digest_eq(cert.cert_digest, expected_cert_digest) {
+      #err(#certMismatch("cert_digest commitment mismatch"))
+    } else { #ok }
+  }
+}
+
+/// Verifies optional embedded canonical binary [plan_bytes] against [plan].
+local verify_embedded_plan_bytes(
+  plan_bytes: #none | #some([int]),
+  plan: ReuseLoopPlan,
+) -> ReuseUnitRes = match plan_bytes {
+  #none -> #ok,
+  #some(bytes) -> match decode_reuse_loop_plan(bytes) {
+    #err(e) -> #err(#reuseLoop(e)),
+    decoded -> if !reuse_loop_plan_eq(decoded, plan) {
+      #err(#certMismatch("embedded binary plan_bytes disagrees with ReuseLoopPlan"))
+    } else { #ok },
+  },
+};
+
+/// Independently verifies a [ReuseOptCert] against `(before, after, rc_plan, plan)` from Layer-0/1 primitives
+/// alone, including:
+/// 1. Structural validation and alpha-invariant BLAKE3 digest checks on [before] and [after],
+/// 2. Framed certificate commitment and optional binary `plan_bytes` round-trip equality,
+/// 3. Full fail-closed [verify_reuse_loop_plan] check on [after], and
+/// 4. Independent deterministic `(before -> after)` replay of TRMC lowering and Perceus `AliasClass`
+///    writeback proving [after] cannot diverge from [before].
+///
+/// ## Params
+/// - [before]: input ZIR module prior to reuse optimization.
+/// - [after]: optimized ZIR module.
+/// - [rc_plan]: module RC plan accompanying [after].
+/// - [plan]: whole-loop reuse, TRMC, and frame-callable plan for [after].
+/// - [cert]: certificate committing `(before, after, plan)`.
+/// - [interner]: string interner used by alpha-invariant ZIR hashing.
+///
+/// ## Returns
+/// `#ok(ReuseAuditReport)` with grade `#proved`, or `#err(ReuseCheckError)` on the first violation.
+verify_reuse_opt_cert(
+  before: ZirModule,
+  after: ZirModule,
+  rc_plan: ModuleRcPlan,
+  plan: ReuseLoopPlan,
+  cert: ReuseOptCert,
+  interner: StringInterner,
+) -> ReuseCheckRes = match validate_module(before) {
+  #err(e) -> #err(#invalidZir(e)),
+  #ok -> match validate_module(after) {
+    #err(e) -> #err(#invalidZir(e)),
+    #ok -> match hash_mod(before, interner) {
+      #err(e) -> #err(e),
+      #ok(actual_before) -> match hash_mod(after, interner) {
+        #err(e) -> #err(e),
+        #ok(actual_after) -> match verify_cert_commitments(actual_before, actual_after, plan, cert) {
+          #err(e) -> #err(e),
+          #ok -> match verify_reuse_loop_plan(after, rc_plan, plan, interner) {
+            #err(e) -> #err(#reuseLoop(e)),
+            #ok -> match verify_embedded_plan_bytes(cert.plan_bytes, plan) {
+              #err(e) -> #err(e),
+              #ok -> match verify_reuse_transition(before, actual_before, actual_after, plan, interner) {
+                #err(e) -> #err(e),
+                #ok -> #ok(
+                  ReuseAuditReport(
+                    trmc_funcs_verified: plan.trmc_funcs.len,
+                    reuse_sites_verified: plan.reuse_sites.len,
+                    frame_callables_verified: plan.stats.frame_callable_closures,
+                    grade: #proved,
+                  ),
+                ),
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+};

@@ -1,0 +1,414 @@
+//! Core public types, structural witnesses, audit reports, and fail-closed error taxonomy for
+//! recursive/container fusion verification (`R4-02b/rec-fuse`).
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check.rs
+//!
+//! Kept strictly free of codec, emitter, and replay imports so every `rec_fuse_check_*.zed` module forms a
+//! strictly acyclic dependency DAG over live `zir.*` and `verify.*` types.
+
+import hash.digest.{Digest, digest_eq};
+
+import verify.grade.{Grade};
+
+import zir.error.{ZirError};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.rc_model.{RcPlanError};
+
+/// Certified recursive/container fusion rewrite kind (`R4-02b/rec-fuse`).
+///
+/// ## Variants
+/// - [#recDeforest]: Recursive constructor-building producer fused into a single-use tail-recursive fold.
+/// - [#trmcStageFuse]: Chained Value-Hole TRMC passes composed into a single two-phase `Theta` loop.
+/// - [#recContainerFuse]: Multi-stage container pipeline fusion (`Theta` stream-to-fold or bijective
+///   `Reindex` before commutative integer fold).
+type RecFuseKind = #recDeforest | #trmcStageFuse | #recContainerFuse;
+
+/// Concrete sub-pattern for `#recContainerFuse`.
+///
+/// ## Variants
+/// - [#thetaStreamToFold]: `Theta` array-building producer (`ArrayPush`) fused into a guarded `Theta` fold.
+/// - [#reindexMapFold]: Bijective `PrimOp::Reindex` fused out before `MapValues` -> exact integer
+///   commutative/associative fold, guarded by Entry-10 `is_affine`.
+type ContainerFuseSubKind = #thetaStreamToFold | #reindexMapFold;
+
+/// Structural witness payload for `#recDeforest`.
+///
+/// ## Fields
+/// - [caller_func]: Enclosing caller `FuncId` containing the producer/consumer calls.
+/// - [caller_region]: Enclosing caller `RegionId` containing both calls.
+/// - [producer_func]: Recursive constructor-building producer `FuncId`.
+/// - [consumer_func]: Tail-recursive list-folding consumer `FuncId`.
+/// - [producer_call]: Producer `Apply(Direct(producer_func))` `NodeId` in `before`.
+/// - [consumer_call]: Consumer `Apply(Direct(consumer_func))` `NodeId` in `before`.
+/// - [intermediate_value]: Single-use intermediate `ValueId` from producer to consumer.
+/// - [consumer_list_slot]: Input slot (`0` or `1`) of [consumer_call] taking the list.
+/// - [fused_theta]: Fused `Theta` `NodeId` emitted in `after`.
+/// - [deforested_allocs]: Eliminated intermediate constructor allocation count.
+struct RecDeforestWitness {
+  caller_func: FuncId,
+  caller_region: RegionId,
+  producer_func: FuncId,
+  consumer_func: FuncId,
+  producer_call: NodeId,
+  consumer_call: NodeId,
+  intermediate_value: ValueId,
+  consumer_list_slot: int,
+  fused_theta: NodeId,
+  deforested_allocs: int,
+}
+
+/// Structural witness payload for `#trmcStageFuse`.
+///
+/// ## Fields
+/// - [caller_func]: Enclosing caller `FuncId` containing the chained TRMC calls.
+/// - [caller_region]: Enclosing caller `RegionId` containing both calls.
+/// - [stage1_func]: First Value-Hole TRMC constructor-tail stage `FuncId`.
+/// - [stage2_func]: Second Value-Hole TRMC constructor-tail stage `FuncId`.
+/// - [stage1_call]: Stage-1 `Apply(Direct(stage1_func))` `NodeId` in `before`.
+/// - [stage2_call]: Stage-2 `Apply(Direct(stage2_func))` `NodeId` in `before`.
+/// - [intermediate_value]: Single-use intermediate list `ValueId` from stage 1 to stage 2.
+/// - [hole_field_index]: Constructor hole slot index (must equal `1` for `(head, tail)`).
+/// - [fused_theta]: Fused Phase-1 Value-Hole `Theta` `NodeId` emitted in `after`.
+/// - [deforested_allocs]: Eliminated intermediate constructor allocation count.
+struct TrmcStageFuseWitness {
+  caller_func: FuncId,
+  caller_region: RegionId,
+  stage1_func: FuncId,
+  stage2_func: FuncId,
+  stage1_call: NodeId,
+  stage2_call: NodeId,
+  intermediate_value: ValueId,
+  hole_field_index: int,
+  fused_theta: NodeId,
+  deforested_allocs: int,
+}
+
+/// Structural witness payload for `#recContainerFuse`.
+///
+/// ## Fields
+/// - [sub_kind]: Container fusion sub-pattern ([ContainerFuseSubKind]).
+/// - [caller_func]: Enclosing caller `FuncId`.
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [producer_node]: Producer `NodeId` (`Theta` or `PrimOp::Reindex`).
+/// - [consumer_node]: Consumer `NodeId` (`Gamma` or `PrimOp::MapValues`).
+/// - [intermediate_value]: Single-use intermediate container `ValueId`.
+/// - [aux_node]: Optional auxiliary `NodeId` (`ArrayLen` or fold `Gamma`).
+/// - [fused_node]: Target fused `NodeId` in `after`.
+/// - [is_affine_layout]: `true` iff the fused layout bijection is integer/rational-affine.
+/// - [uses_linear_stride]: `true` iff linear stride-stepping was assumed (forbidden when non-affine).
+/// - [deforested_allocs]: Eliminated intermediate container allocation count.
+struct RecContainerFuseWitness {
+  sub_kind: ContainerFuseSubKind,
+  caller_func: FuncId,
+  caller_region: RegionId,
+  producer_node: NodeId,
+  consumer_node: NodeId,
+  intermediate_value: ValueId,
+  aux_node: #none | #some(NodeId),
+  fused_node: NodeId,
+  is_affine_layout: bool,
+  uses_linear_stride: bool,
+  deforested_allocs: int,
+}
+
+/// Self-contained structural witness backing one [RecFuseStep].
+///
+/// ## Variants
+/// - [#witDeforest(RecDeforestWitness)]: Witness for `#recDeforest`.
+/// - [#witTrmcStage(TrmcStageFuseWitness)]: Witness for `#trmcStageFuse`.
+/// - [#witContainer(RecContainerFuseWitness)]: Witness for `#recContainerFuse`.
+type RecFuseWitness = #witDeforest(RecDeforestWitness)
+  | #witTrmcStage(TrmcStageFuseWitness)
+  | #witContainer(RecContainerFuseWitness);
+
+/// One atomic certified recursive/container fusion transition.
+///
+/// ## Fields
+/// - [kind]: Fusion transformation class (must match `rec_fuse_witness_kind(witness)`).
+/// - [witness]: Self-contained structural witness for independent TCB replay.
+/// - [before_step_digest]: α-invariant BLAKE3 module digest immediately before this step.
+/// - [after_step_digest]: α-invariant BLAKE3 module digest immediately after this step.
+struct RecFuseStep {
+  kind: RecFuseKind,
+  witness: RecFuseWitness,
+  before_step_digest: Digest,
+  after_step_digest: Digest,
+}
+
+/// Self-contained certificate covering an ordered chain of [RecFuseStep]s.
+///
+/// ## Fields
+/// - [before_digest]: α-invariant BLAKE3 digest of the unoptimized `before` module.
+/// - [after_digest]: α-invariant BLAKE3 digest of the fused `after` module.
+/// - [steps]: Ordered fusion steps linking [before_digest] to [after_digest].
+/// - [cert_digest]: Framed `Domain::Zir` BLAKE3 commitment over the certificate body.
+struct RecFuseCert { before_digest: Digest, after_digest: Digest, steps: [RecFuseStep], cert_digest: Digest }
+
+/// Verified audit report returned by `verify_rec_fuse_cert` / `verify_rec_fuse_step`.
+///
+/// ## Fields
+/// - [steps_verified]: Number of independently verified and replayed fusion steps.
+/// - [deforest_steps]: Count of verified `#recDeforest` steps.
+/// - [trmc_stage_steps]: Count of verified `#trmcStageFuse` steps.
+/// - [container_stage_steps]: Count of verified `#recContainerFuse` steps.
+/// - [total_deforested_allocs]: Total eliminated intermediate allocations across all steps.
+/// - [rc_balanced]: `true` iff `before` and `after` passed Perceus RC balance.
+/// - [unique_aliases_clean]: `true` iff zero multi-use `#unique` violations exist.
+/// - [grade]: Proof evidence [Grade] (`#proved` on successful verification).
+struct RecFuseAuditReport {
+  steps_verified: int,
+  deforest_steps: int,
+  trmc_stage_steps: int,
+  container_stage_steps: int,
+  total_deforested_allocs: int,
+  rc_balanced: bool,
+  unique_aliases_clean: bool,
+  grade: Grade,
+}
+
+/// Enclosing caller `(func, region)` handle pair returned by [rec_fuse_witness_caller].
+///
+/// ## Fields
+/// - [caller_func]: Caller `FuncId`.
+/// - [caller_region]: Caller `RegionId`.
+struct CallerPair { caller_func: FuncId, caller_region: RegionId }
+
+/// Payload for step-scoped errors carrying `(step_index, reason)`.
+///
+/// ## Fields
+/// - [step_index]: Zero-based step index.
+/// - [reason]: Diagnostic rejection reason.
+struct StepReasonErr { step_index: int, reason: Utf8String }
+
+/// Payload for step-scoped errors naming an offending node `(step_index, node)`.
+///
+/// ## Fields
+/// - [step_index]: Zero-based step index.
+/// - [node]: Offending `NodeId`.
+struct StepNodeErr { step_index: int, node: NodeId }
+
+/// Payload for `#intermediateEscapes` `(step_index, value)`.
+///
+/// ## Fields
+/// - [step_index]: Zero-based step index.
+/// - [value]: Escaping or aliased intermediate `ValueId`.
+struct StepValueErr { step_index: int, value: ValueId }
+
+/// Payload for `#signatureMismatch` `(step_index, func, reason)`.
+///
+/// ## Fields
+/// - [step_index]: Zero-based step index.
+/// - [func]: Offending `FuncId`.
+/// - [reason]: Diagnostic mismatch reason.
+struct SignatureErr { step_index: int, func: FuncId, reason: Utf8String }
+
+/// Fail-closed error taxonomy for independent `R4-02b/rec-fuse` certificate verification.
+///
+/// Mirrors `crates/zed-verify/src/rec_fuse_check.rs::RecFuseCheckError` 1-to-1.
+///
+/// ## Variants
+/// - [#invalidZir(ZirError)]: Input, intermediate, or output ZIR failed validation.
+/// - [#rcBalance(RcPlanError)]: Perceus RC planning or static RC balance check failed.
+/// - [#certDigestMismatch]: `cert.cert_digest` disagrees with recomputed BLAKE3 commitment.
+/// - [#beforeDigestMismatch]: `cert.before_digest` disagrees with `before` digest.
+/// - [#afterDigestMismatch]: `cert.after_digest` disagrees with `after` digest.
+/// - [#stepChainBroken(int)]: Zero-based step index breaking hash chaining.
+/// - [#invalidStepWitness(StepReasonErr)]: Mismatched kind, invalid handles, or bad counts.
+/// - [#intermediateEscapes(StepValueErr)]: Intermediate producer value escapes or aliases.
+/// - [#impureReorderForbidden(StepNodeErr)]: Step tried to reorder impure/stateful node.
+/// - [#failureOrderViolation(StepReasonErr)]: Step would drop or reorder failure atoms.
+/// - [#invalidTrmcLinearity(StepReasonErr)]: Value-Hole TRMC linearity invariant violated.
+/// - [#nonAffineSwizzleStride(StepNodeErr)]: Non-affine Entry-10 swizzle used linear stride.
+/// - [#multiUseUniqueViolation(ValueId)]: Offending `ValueId` violating `#unique`.
+/// - [#signatureMismatch(SignatureErr)]: Function signature or module entry changed.
+/// - [#replayDigestMismatch(int)]: Independent replay digest differed at step index.
+type RecFuseCheckError = #invalidZir(ZirError)
+  | #rcBalance(RcPlanError)
+  | #certDigestMismatch
+  | #beforeDigestMismatch
+  | #afterDigestMismatch
+  | #stepChainBroken(int)
+  | #invalidStepWitness(StepReasonErr)
+  | #intermediateEscapes(StepValueErr)
+  | #impureReorderForbidden(StepNodeErr)
+  | #failureOrderViolation(StepReasonErr)
+  | #invalidTrmcLinearity(StepReasonErr)
+  | #nonAffineSwizzleStride(StepNodeErr)
+  | #multiUseUniqueViolation(ValueId)
+  | #signatureMismatch(SignatureErr)
+  | #replayDigestMismatch(int);
+
+/// Result of `verify_rec_fuse_cert` and `verify_rec_fuse_step`.
+///
+/// ## Variants
+/// - [#ok(RecFuseAuditReport)]: Certificate replayed and every soundness check held.
+/// - [#err(RecFuseCheckError)]: First rejection error.
+type RecFuseVerifyRes = #ok(RecFuseAuditReport) | #err(RecFuseCheckError);
+
+/// Returns the matching [RecFuseKind] discriminant for [witness].
+///
+/// Mirrors `RecFuseWitness::kind`.
+///
+/// ## Params
+/// - [witness]: Structural step witness.
+///
+/// ## Returns
+/// Matching [RecFuseKind] variant.
+rec_fuse_witness_kind(witness: RecFuseWitness) -> RecFuseKind = match witness {
+  #witDeforest(_) -> #recDeforest,
+  #witTrmcStage(_) -> #trmcStageFuse,
+  #witContainer(_) -> #recContainerFuse,
+};
+
+/// Checks exact equality of two [RecFuseKind] values [a] and [b].
+///
+/// ## Params
+/// - [a]: First kind.
+/// - [b]: Second kind.
+///
+/// ## Returns
+/// `true` iff [a] and [b] name the same variant.
+rec_fuse_kind_eq(a: RecFuseKind, b: RecFuseKind) -> bool {
+  ta = match a { #recDeforest -> 0, #trmcStageFuse -> 1, #recContainerFuse -> 2 };
+  tb = match b { #recDeforest -> 0, #trmcStageFuse -> 1, #recContainerFuse -> 2 };
+  ta == tb
+}
+
+/// Returns the enclosing `(caller_func, caller_region)` targeted by [witness].
+///
+/// Mirrors `RecFuseWitness::caller`.
+///
+/// ## Params
+/// - [witness]: Structural step witness.
+///
+/// ## Returns
+/// [CallerPair] identifying the rewritten caller function and body region.
+rec_fuse_witness_caller(witness: RecFuseWitness) -> CallerPair = match witness {
+  #witDeforest(w) -> CallerPair(caller_func: w.caller_func, caller_region: w.caller_region),
+  #witTrmcStage(w) -> CallerPair(caller_func: w.caller_func, caller_region: w.caller_region),
+  #witContainer(w) -> CallerPair(caller_func: w.caller_func, caller_region: w.caller_region),
+};
+
+/// Returns the claimed eliminated allocation count for [witness].
+///
+/// Mirrors `RecFuseWitness::deforested_allocs`.
+///
+/// ## Params
+/// - [witness]: Structural step witness.
+///
+/// ## Returns
+/// Non-negative eliminated allocation count.
+rec_fuse_witness_deforested_allocs(witness: RecFuseWitness) -> int = match witness {
+  #witDeforest(w) -> w.deforested_allocs,
+  #witTrmcStage(w) -> w.deforested_allocs,
+  #witContainer(w) -> w.deforested_allocs,
+};
+
+/// Constructs an `#invalidStepWitness` error at [step_index] with diagnostic [reason].
+///
+/// Mirrors `precond_rec::err_witness`.
+///
+/// ## Params
+/// - [step_index]: Zero-based step index.
+/// - [reason]: Diagnostic message.
+///
+/// ## Returns
+/// Typed [RecFuseCheckError].
+err_witness(step_index: int, reason: Utf8String) -> RecFuseCheckError = #invalidStepWitness(
+  StepReasonErr(step_index:, reason:),
+);
+
+/// Constructs an `#invalidTrmcLinearity` error at [step_index] with diagnostic [reason].
+///
+/// Mirrors `precond_trmc::err_trmc`.
+///
+/// ## Params
+/// - [step_index]: Zero-based step index.
+/// - [reason]: Diagnostic message.
+///
+/// ## Returns
+/// Typed [RecFuseCheckError].
+err_trmc(step_index: int, reason: Utf8String) -> RecFuseCheckError = #invalidTrmcLinearity(
+  StepReasonErr(step_index:, reason:),
+);
+
+/// Constructs a `#failureOrderViolation` error at [step_index] with diagnostic [reason].
+///
+/// Mirrors `precond_trmc::err_fail`.
+///
+/// ## Params
+/// - [step_index]: Zero-based step index.
+/// - [reason]: Diagnostic message.
+///
+/// ## Returns
+/// Typed [RecFuseCheckError].
+err_fail(step_index: int, reason: Utf8String) -> RecFuseCheckError = #failureOrderViolation(
+  StepReasonErr(step_index:, reason:),
+);
+
+/// Constructs an `#impureReorderForbidden` error at [step_index] naming [node].
+///
+/// ## Params
+/// - [step_index]: Zero-based step index.
+/// - [node]: Offending `NodeId` (`0` for state parameter).
+///
+/// ## Returns
+/// Typed [RecFuseCheckError].
+err_impure(step_index: int, node: NodeId) -> RecFuseCheckError = #impureReorderForbidden(
+  StepNodeErr(step_index:, node:),
+);
+
+/// Returns a zero-count `#proved` [RecFuseAuditReport].
+///
+/// ## Returns
+/// Initial [RecFuseAuditReport] with `rc_balanced = true`, `unique_aliases_clean = true`, `grade = #proved`.
+proved_report() -> RecFuseAuditReport = RecFuseAuditReport(
+  steps_verified: 0,
+  deforest_steps: 0,
+  trmc_stage_steps: 0,
+  container_stage_steps: 0,
+  total_deforested_allocs: 0,
+  rc_balanced: true,
+  unique_aliases_clean: true,
+  grade: #proved,
+);
+
+/// Accepts an empty certificate only when `actual_before == actual_after`.
+///
+/// Mirrors `rec_fuse_check::empty_cert_report`.
+///
+/// ## Params
+/// - [actual_before]: Recomputed digest of `before`.
+/// - [actual_after]: Recomputed digest of `after`.
+///
+/// ## Returns
+/// `#ok(proved_report())` or `#err(#afterDigestMismatch)`.
+empty_cert_report(actual_before: Digest, actual_after: Digest) -> RecFuseVerifyRes = if digest_eq(
+  actual_before,
+  actual_after,
+) { #ok(proved_report()) } else { #err(#afterDigestMismatch) };
+
+/// Tallies one verified [RecFuseStep] into [report].
+///
+/// Mirrors `rec_fuse_check::tally_step`.
+///
+/// ## Params
+/// - [report]: Running [RecFuseAuditReport].
+/// - [step]: Verified [RecFuseStep].
+///
+/// ## Returns
+/// Updated [RecFuseAuditReport].
+tally_step(report: RecFuseAuditReport, step: RecFuseStep) -> RecFuseAuditReport {
+  base = report with {
+    steps_verified = report.steps_verified + 1,
+    total_deforested_allocs = report.total_deforested_allocs
+      + rec_fuse_witness_deforested_allocs(step.witness),
+  };
+  match step.kind {
+    #recDeforest -> base with { deforest_steps = base.deforest_steps + 1 },
+    #trmcStageFuse -> base with { trmc_stage_steps = base.trmc_stage_steps + 1 },
+    #recContainerFuse -> base with { container_stage_steps = base.container_stage_steps + 1 },
+  }
+}

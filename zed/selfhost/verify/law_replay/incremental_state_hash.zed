@@ -1,0 +1,212 @@
+//! Module-level 3-tier BLAKE3 hash initialization coordinator for `IncrementalReplayState`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/incremental.rs
+//!
+//! Coordinates per-function Tier-1 initialization (`verify.law_replay.incremental_state_tier1`), Tier-2
+//! single-function extraction fallback, and canonical `FuncDigestTrie` digest verification.
+
+import ds.id.{fill_bools, fill_ints, set_bool};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import intern.interner.{StringInterner};
+
+import verify.law_replay.btree_seq_types.{RegionNodeTree};
+
+import verify.law_replay.incremental_edits_tables.{fill_int_buckets};
+
+import verify.law_replay.incremental_extract.{extract_single_func_module};
+
+import verify.law_replay.incremental_hash.{module_digest_from_trie};
+
+import verify.law_replay.incremental_hash_types.{DigestMultiset};
+
+import verify.law_replay.incremental_state_arr.{
+  OptDigest,
+  fill_digest_multisets,
+  fill_digests,
+  fill_opt_digests,
+  set_digest_slot,
+};
+
+import verify.law_replay.incremental_state_tier1.{Tier1Tables, init_func_tier1};
+
+import verify.law_replay.index_core.{ReplayIndex};
+
+import zir.arr.{get_bool};
+
+import zir.hash.{alpha_hash_func};
+
+import zir.hash.merkle.{func_digest_trie_from_entries, func_digest_trie_new};
+
+import zir.hash.merkle_ops.{FuncDigestEntry, FuncDigestTrie};
+
+import zir.hash.util.{default_func_def};
+
+import zir.ir.{ZirModule};
+
+/// Initialized 3-tier hash and reachability state produced by [init_replay_hashes].
+///
+/// ## Fields
+/// - [func_digests]: Per-`FuncId` cached α-invariant digests.
+/// - [func_trie]: Canonical [FuncDigestTrie] over `(exported, func_digest)`.
+/// - [func_tier1_ok]: Per-`FuncId` Tier-1 incremental hashing eligibility mask.
+/// - [all_func_digests_valid]: `true` when [func_digests] and [func_trie] match the module digest.
+/// - [region_digests]: Per-`RegionId` optional digests.
+/// - [node_digests]: Per-`NodeId` optional digests.
+/// - [value_digests]: Per-`ValueId` optional digests.
+/// - [reach_count]: Per-`NodeId` DAG reachability reference counts.
+/// - [region_effect_nodes]: Ordered order-sensitive `NodeId` lists per region.
+/// - [region_unreached]: Per-region sorted [DigestMultiset] of unreached pure nodes.
+struct InitHashesOut {
+  func_digests: [Digest],
+  func_trie: FuncDigestTrie,
+  func_tier1_ok: [bool],
+  all_func_digests_valid: bool,
+  region_digests: [OptDigest],
+  node_digests: [OptDigest],
+  value_digests: [OptDigest],
+  reach_count: [int],
+  region_effect_nodes: [[int]],
+  region_unreached: [DigestMultiset],
+}
+
+/// Builds an invalid/empty [InitHashesOut] using [base_tbl] when incremental hashing is bypassed.
+///
+/// ## Params
+/// - [f_len]: Function count.
+/// - [base_tbl]: Preallocated empty [Tier1Tables].
+///
+/// ## Returns
+/// Uninitialized [InitHashesOut] with `all_func_digests_valid = false`.
+local empty_init_hashes(f_len: int, base_tbl: Tier1Tables) -> InitHashesOut = InitHashesOut(
+  func_digests: fill_digests(f_len, digest_zero()),
+  func_trie: func_digest_trie_new(),
+  func_tier1_ok: fill_bools(f_len, false),
+  all_func_digests_valid: false,
+  region_digests: base_tbl.region_digests,
+  node_digests: base_tbl.node_digests,
+  value_digests: base_tbl.value_digests,
+  reach_count: base_tbl.reach_count,
+  region_effect_nodes: base_tbl.region_effect_nodes,
+  region_unreached: base_tbl.region_unreached,
+);
+
+/// Builds the [FuncDigestTrie], verifies equality against [expected_hash], and packages [InitHashesOut].
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [fd]: Computed per-`FuncId` digests.
+/// - [t1]: Per-`FuncId` Tier-1 eligibility flags.
+/// - [tbl]: Populated [Tier1Tables].
+/// - [all_ok]: Whether every function produced a digest.
+/// - [expected_hash]: Expected whole-module α-invariant digest.
+///
+/// ## Returns
+/// Finalized [InitHashesOut].
+local finalize_init_hashes(
+  m: ZirModule,
+  fd: [Digest],
+  t1: [bool],
+  tbl: Tier1Tables,
+  all_ok: bool,
+  expected_hash: Digest,
+) -> InitHashesOut {
+  f_len = m.funcs.len;
+  entries = if all_ok {
+    loop fid {
+      initial .acc: [FuncDigestEntry] = [];
+      while fid < f_len;
+      f = m.funcs[fid] else #outOfBounds -> default_func_def();
+      d = fd[fid] else #outOfBounds -> digest_zero();
+      acc' = acc.push(FuncDigestEntry(exported: f.exported, digest: d));
+    }.acc
+  } else { [] };
+  trie = if all_ok then func_digest_trie_from_entries(entries) else func_digest_trie_new();
+  valid = all_ok && digest_eq(module_digest_from_trie(m, fd, trie), expected_hash);
+  InitHashesOut(
+    func_digests: fd,
+    func_trie: if valid then trie else func_digest_trie_new(),
+    func_tier1_ok: if valid then t1 else fill_bools(f_len, false),
+    all_func_digests_valid: valid,
+    region_digests: tbl.region_digests,
+    node_digests: tbl.node_digests,
+    value_digests: tbl.value_digests,
+    reach_count: tbl.reach_count,
+    region_effect_nodes: tbl.region_effect_nodes,
+    region_unreached: tbl.region_unreached,
+  )
+}
+
+/// Initializes 3-tier per-function and per-region BLAKE3 caches for a new `IncrementalReplayState`.
+///
+/// Mirrors `incremental.rs::init_hashes`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [idx]: Built [ReplayIndex].
+/// - [node_tree]: Built [RegionNodeTree].
+/// - [func_has_calls]: Per-`FuncId` direct-call flag table.
+/// - [has_any_unique_conflict]: `true` when [m] already contains conflicting multi-use `#unique` values.
+/// - [expected_hash]: Validated module [Digest] of [m].
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// Populated [InitHashesOut] ready to embed in `IncrementalReplayState`.
+init_replay_hashes(
+  m: ZirModule,
+  idx: ReplayIndex,
+  node_tree: RegionNodeTree,
+  func_has_calls: [bool],
+  has_any_unique_conflict: bool,
+  expected_hash: Digest,
+  interner: StringInterner,
+) -> InitHashesOut {
+  f_len = m.funcs.len;
+  base_tbl = Tier1Tables(
+    region_digests: fill_opt_digests(m.regions.len),
+    node_digests: fill_opt_digests(m.nodes.len),
+    value_digests: fill_opt_digests(m.values.len),
+    reach_count: fill_ints(m.nodes.len, 0),
+    region_effect_nodes: fill_int_buckets(m.regions.len),
+    region_unreached: fill_digest_multisets(m.regions.len),
+  );
+  any_calls = loop i {
+    initial .hit = false;
+    while i < func_has_calls.len && !hit;
+    if get_bool(func_has_calls, i, false) {
+      hit' = true;
+    };
+  }.hit;
+  if has_any_unique_conflict || any_calls { empty_init_hashes(f_len, base_tbl) } else {
+    st = loop fid {
+      initial .fd = fill_digests(f_len, digest_zero());
+      initial .t1 = fill_bools(f_len, false);
+      initial .tbl = base_tbl;
+      initial .all_ok = true;
+      while fid < f_len && all_ok;
+      res = init_func_tier1(m, idx, fid, tbl, interner);
+      tbl' = res.tbl;
+      match res.digest {
+        #some(d) -> {
+          fd' = set_digest_slot(fd, fid, d);
+          t1' = set_bool(t1, fid, true);
+        },
+        #none -> match extract_single_func_module(m, idx, node_tree, fid) {
+          #none -> {
+            all_ok' = false;
+          },
+          #some(mini) -> match alpha_hash_func(mini, 0, interner) {
+            #err(_) -> {
+              all_ok' = false;
+            },
+            d -> {
+              fd' = set_digest_slot(fd, fid, d);
+            },
+          },
+        },
+      };
+    };
+    finalize_init_hashes(m, st.fd, st.t1, st.tbl, st.all_ok, expected_hash)
+  }
+}

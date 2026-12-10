@@ -1,0 +1,444 @@
+//! Fixed-point `Fixed(m, n)` / `UFixed(m, n)` static zero-overflow verification, intermediate product
+//! widening derivation, quantization error verification, and `@approx(absErr: e, prefer: #fixed)`
+//! auto-integerization synthesis (`design/04-05 §5`).
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor/fixed.rs 1-to-1.
+
+import verify.fptaylor.cert.{certify_fptaylor};
+
+import verify.fptaylor.cert_enc.{FpTaylorCert};
+
+import verify.fptaylor.dyadic_base.{dyadic_zero};
+
+import verify.fptaylor.dyadic_iv.{dyadic_iv_inflate, dyadic_iv_to_rat_interval, dyadic_iv_zero};
+
+import verify.fptaylor.fixed_base.{fixed_range, required_int_bits};
+
+import verify.fptaylor.format.{
+  FixedFormat,
+  FpFormat,
+  IntContainer,
+  container_for_bits,
+  fixed_container_bits,
+  fixed_format_total_bits,
+  rat_inv_pow2,
+  u16_sat_add,
+};
+
+import verify.fptaylor.interval_base.{RatInterval, rat_iv_from_i64, rat_iv_inflate};
+
+import verify.fptaylor.model.{
+  BudgetExceededErr,
+  FixedOverflowErr,
+  FixedSynthFailErr,
+  FpNode,
+  FpTaylorDag,
+  FpTaylorError,
+  InvalidParamErr,
+  fp_node_default,
+  global_param_node_id,
+};
+
+import verify.fptaylor.taylor.{analyze_fptaylor_dag};
+
+import verify.fptaylor.taylor_check.{FpTaylorReport, worst_case_corner};
+
+import num.rat.{Rat, rat_is_positive};
+
+import verify.codec_int.{int_max, rat_cmp_int};
+
+/// Optional widened intermediate product [FixedFormat].
+///
+/// ## Variants
+/// - [#none]: node is not a `Mul` or `Fma` product node.
+/// - [#some(FixedFormat)]: widened product format $Q(m_1 + m_2).(n_1 + n_2)$.
+type OptFixedFormat = #none | #some(FixedFormat);
+
+/// Per-node derived fixed-point format and intermediate product widening spec.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/fixed.rs::FixedNodeSpec` 1-to-1.
+///
+/// ## Fields
+/// - [node]: node index inside the verified DAG.
+/// - [required_int_bits]: minimum required integer bits $m_i$ at this node.
+/// - [widened_product_fmt]: widened product format $Q(m_1 + m_2).(2n)$ for `Mul`/`Fma`.
+/// - [perturbed_interval]: perturbed value enclosure `[lo - e, hi + e]` proved in-range.
+struct FixedNodeSpec {
+  node: int,
+  required_int_bits: int,
+  widened_product_fmt: OptFixedFormat,
+  perturbed_interval: RatInterval,
+}
+
+/// Complete fixed-point verification report proving zero overflow and error $\le \text{abs\_err}$.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/fixed.rs::FixedVerifyReport` 1-to-1.
+///
+/// ## Fields
+/// - [format]: target fixed-point container format.
+/// - [node_specs]: per-node integer-bit derivation and widening metadata.
+/// - [peak_int_bits]: maximum required integer bits across all nodes.
+/// - [total_error]: proved total quantization error $\le \text{abs\_err}$.
+/// - [accumulator_container]: integer container holding the peak intermediate width.
+struct FixedVerifyReport {
+  format: FixedFormat,
+  node_specs: [FixedNodeSpec],
+  peak_int_bits: int,
+  total_error: Rat,
+  accumulator_container: IntContainer,
+}
+
+/// Auto-integerization synthesis output for `@approx(absErr: e, prefer: #fixed)`.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/fixed.rs::FixedSynthesisPlan` 1-to-1.
+///
+/// ## Fields
+/// - [format]: synthesized minimal fixed-point output format.
+/// - [value_container]: minimal integer container for the synthesized format.
+/// - [accumulator_container]: minimal widening accumulator container for intermediate products.
+/// - [proved_error]: proved total worst-case error ($\le$ requested `abs_err`).
+/// - [cert]: independently replayable [FpTaylorCert] witnessing the synthesized plan.
+struct FixedSynthesisPlan {
+  format: FixedFormat,
+  value_container: IntContainer,
+  accumulator_container: IntContainer,
+  proved_error: Rat,
+  cert: FpTaylorCert,
+}
+
+/// Summary returned by [collect_fixed_node_specs].
+///
+/// ## Fields
+/// - [specs]: per-node fixed-point specs.
+/// - [peak_int_bits]: peak required integer bit width.
+/// - [peak_accum_bits]: peak total bit width across nodes and widened products.
+struct FixedSpecsSummary { specs: [FixedNodeSpec], peak_int_bits: int, peak_accum_bits: int }
+
+/// Fallible result of [verify_fixed_dag].
+///
+/// ## Variants
+/// - [#ok(FixedVerifyReport)]: verified fixed-point report.
+/// - [#err(FpTaylorError)]: invalid parameter, overflow, or budget error.
+type FixedVerifyRes = #ok(FixedVerifyReport) | #err(FpTaylorError);
+
+/// Fallible result of [synthesize_fixed_plan].
+///
+/// ## Variants
+/// - [#ok(FixedSynthesisPlan)]: synthesized minimal plan and replayable certificate.
+/// - [#err(FpTaylorError)]: invalid parameter, analysis error, or synthesis failure.
+type FixedSynthRes = #ok(FixedSynthesisPlan) | #err(FpTaylorError);
+
+/// Outcome of scanning candidate integer widths at one `frac_bits`: found plan, none, or fatal err.
+///
+/// ## Variants
+/// - [#noMatch]: no `extra_m in 0..=2` satisfied the budget/container bounds.
+/// - [#matched(FixedSynthesisPlan)]: verified and certified synthesis plan.
+/// - [#fatal(FpTaylorError)]: unexpected certification error.
+local type TryFracRes = #noMatch | #matched(FixedSynthesisPlan) | #fatal(FpTaylorError);
+
+/// Rewrites every node in [dag] to execute in rounding format [fmt], preserving ops and extra errors.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/fixed.rs::rewrite_dag_format` 1-to-1.
+///
+/// ## Params
+/// - [dag]: source expression DAG.
+/// - [fmt]: replacement rounding format.
+///
+/// ## Returns
+/// Rewritten [FpTaylorDag].
+rewrite_dag_format(dag: FpTaylorDag, fmt: FpFormat) -> FpTaylorDag {
+  nodes = loop i {
+    initial .out: [FpNode] = [];
+    while i < dag.nodes.len;
+    n = dag.nodes[i] else #outOfBounds -> fp_node_default();
+    out' = out.push(
+      FpNode(op: n.op, format: fmt, extra_rel_err: n.extra_rel_err, extra_abs_err: n.extra_abs_err),
+    );
+  }.out;
+  FpTaylorDag(nodes:)
+}
+
+/// Computes the smallest fractional width `frac in 1..=60` with $2^{-(frac+1)} \le \text{abs\_err}$.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/fixed.rs::min_frac_bits_for_budget` 1-to-1.
+///
+/// ## Params
+/// - [abs_err]: positive absolute error ceiling.
+///
+/// ## Returns
+/// Starting fractional bit count in `1..=60`.
+min_frac_bits_for_budget(abs_err: Rat) -> int {
+  loop {
+    initial .frac = 1;
+    while frac < 60 && rat_cmp_int(rat_inv_pow2(frac + 1), abs_err) > 0;
+    frac' = frac + 1;
+  }.frac
+}
+
+/// Returns a default [FixedNodeSpec] for safe array indexing.
+///
+/// ## Returns
+/// Default zero [FixedNodeSpec].
+local fixed_node_spec_default() -> FixedNodeSpec = FixedNodeSpec(
+  node: 0,
+  required_int_bits: 0,
+  widened_product_fmt: #none,
+  perturbed_interval: rat_iv_from_i64(0),
+);
+
+/// Derives per-node required integer bits and widened `Mul`/`Fma` product specs across [fixed_dag].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/fixed.rs::collect_fixed_node_specs` 1-to-1.
+///
+/// ## Params
+/// - [fixed_dag]: DAG rewritten to [fmt].
+/// - [fmt]: target fixed-point format.
+/// - [report]: symbolic Taylor report for [fixed_dag].
+///
+/// ## Returns
+/// [FixedSpecsSummary] with per-node specs, `peak_int_bits`, and `peak_accum_bits`.
+collect_fixed_node_specs(
+  fixed_dag: FpTaylorDag,
+  fmt: FixedFormat,
+  report: FpTaylorReport,
+) -> FixedSpecsSummary {
+  init_int = if fmt.signed then 1 else 0;
+  init_accum = fixed_format_total_bits(fmt);
+  frac2 = if fmt.frac_bits * 2 > 65535 then 65535 else fmt.frac_bits * 2;
+  st = loop idx {
+    initial .specs: [FixedNodeSpec] = [];
+    initial .peak_int_bits = init_int;
+    initial .peak_accum_bits = init_accum;
+    while idx < fixed_dag.nodes.len;
+    node = fixed_dag.nodes[idx] else #outOfBounds -> fp_node_default();
+    iv = report.node_intervals[idx] else #outOfBounds -> dyadic_iv_zero();
+    rad = report.node_error_radii[idx] else #outOfBounds -> dyadic_zero();
+    pert = dyadic_iv_to_rat_interval(dyadic_iv_inflate(iv, rad));
+    req_m = match required_int_bits(pert, fmt.frac_bits, fmt.signed) { #some(m) -> m, #none -> fmt.int_bits };
+    peak_int_bits' = int_max(peak_int_bits, req_m);
+    // Compute widened product format `Q(m_a + m_b).(2n)` for `Mul` and `Fma` nodes.
+    w_fmt: OptFixedFormat = match node.op {
+      #opMul(b) -> {
+        sa = specs[b.a] else #outOfBounds -> fixed_node_spec_default();
+        sb = specs[b.b] else #outOfBounds -> fixed_node_spec_default();
+        #some(
+          FixedFormat(
+            int_bits: u16_sat_add(sa.required_int_bits, sb.required_int_bits),
+            frac_bits: frac2,
+            signed: fmt.signed,
+          ),
+        )
+      },
+      #opFma(f) -> {
+        sa = specs[f.a] else #outOfBounds -> fixed_node_spec_default();
+        sb = specs[f.b] else #outOfBounds -> fixed_node_spec_default();
+        sc = specs[f.c] else #outOfBounds -> fixed_node_spec_default();
+        prod_int = u16_sat_add(sa.required_int_bits, sb.required_int_bits);
+        accum_int = int_max(int_max(prod_int, sc.required_int_bits), req_m);
+        #some(FixedFormat(int_bits: accum_int, frac_bits: frac2, signed: fmt.signed))
+      },
+      _ -> #none,
+    };
+    next_accum = match w_fmt {
+      #none -> peak_accum_bits,
+      #some(pf) -> int_max(peak_accum_bits, fixed_format_total_bits(pf)),
+    };
+    peak_accum_bits' = next_accum;
+    spec = FixedNodeSpec(
+      node: idx,
+      required_int_bits: req_m,
+      widened_product_fmt: w_fmt,
+      perturbed_interval: pert,
+    );
+    specs' = specs.push(spec);
+  };
+  FixedSpecsSummary(specs: st.specs, peak_int_bits: st.peak_int_bits, peak_accum_bits: st.peak_accum_bits)
+}
+
+/// Verifies zero overflow at every node and worst-case quantization error $\le \text{abs\_err}$ for [dag]
+/// executing in [fmt].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/fixed.rs::verify_fixed_dag` 1-to-1.
+///
+/// ## Params
+/// - [dag]: expression DAG.
+/// - [fmt]: declared fixed-point format.
+/// - [abs_err]: strictly positive absolute quantization error ceiling.
+///
+/// ## Returns
+/// `#ok(FixedVerifyReport)` or `#err(FpTaylorError)`.
+verify_fixed_dag(dag: FpTaylorDag, fmt: FixedFormat, abs_err: Rat) -> FixedVerifyRes {
+  has_range = match fixed_range(fmt) { #none -> false, #some(_) -> true };
+  if !has_range {
+    #err(
+      #invalidParameter(
+        InvalidParamErr(node: global_param_node_id(), reason: "invalid Fixed(m, n) bit widths"),
+      ),
+    )
+  } else if !rat_is_positive(abs_err) {
+    #err(
+      #invalidParameter(
+        InvalidParamErr(
+          node: global_param_node_id(),
+          reason: "fixed-point absErr budget must be strictly positive",
+        ),
+      ),
+    )
+  } else {
+    fixed_dag = rewrite_dag_format(dag, #fmtFixed(fmt));
+    match analyze_fptaylor_dag(fixed_dag) {
+      #err(e) -> #err(e),
+      #ok(report) -> {
+        summary = collect_fixed_node_specs(fixed_dag, fmt, report);
+        if rat_cmp_int(report.total_abs_error, abs_err) > 0 {
+          #err(
+            #budgetExceeded(
+              BudgetExceededErr(
+                proved: report.total_abs_error,
+                budget: abs_err,
+                witness: worst_case_corner(fixed_dag, report.node_adjoints),
+              ),
+            ),
+          )
+        } else {
+          match container_for_bits(summary.peak_accum_bits) {
+            #none -> {
+              last_id = if fixed_dag.nodes.len > 0 then fixed_dag.nodes.len - 1 else 0;
+              frac2 = if fmt.frac_bits * 2 > 65535 then 65535 else fmt.frac_bits * 2;
+              req_int = if summary.peak_accum_bits > frac2 { summary.peak_accum_bits - frac2 } else { 0 };
+              #err(
+                #fixedOverflow(
+                  FixedOverflowErr(
+                    node: last_id,
+                    required_int_bits: req_int,
+                    declared_int_bits: fmt.int_bits,
+                    interval: report.value_interval,
+                    witness: worst_case_corner(fixed_dag, report.node_adjoints),
+                  ),
+                ),
+              )
+            },
+            #some(accum_container) -> #ok(
+              FixedVerifyReport(
+                format: fmt,
+                node_specs: summary.specs,
+                peak_int_bits: summary.peak_int_bits,
+                total_error: report.total_abs_error,
+                accumulator_container: accum_container,
+              ),
+            ),
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Evaluates candidate integer bit widths `max_m ..= max_m + 2` for one fractional width [frac_bits].
+///
+/// ## Params
+/// - [dag]: source expression DAG.
+/// - [base]: exact-arithmetic baseline report of [dag].
+/// - [abs_err]: requested absolute error budget.
+/// - [signed]: signedness flag.
+/// - [frac_bits]: candidate fractional bit count.
+///
+/// ## Returns
+/// `#matched(plan)`, `#noMatch`, or `#fatal(err)`.
+local try_synthesize_for_frac(
+  dag: FpTaylorDag,
+  base: FpTaylorReport,
+  abs_err: Rat,
+  signed: bool,
+  frac_bits: int,
+) -> TryFracRes {
+  // Derive baseline `max_m` over exact intervals padded by `2^{-frac_bits}`.
+  safety_pad = rat_inv_pow2(frac_bits);
+  pad_st = loop i {
+    initial .max_m = if signed then 1 else 0;
+    initial .feasible = true;
+    while i < base.node_intervals.len && feasible;
+    iv = base.node_intervals[i] else #outOfBounds -> dyadic_iv_zero();
+    padded = rat_iv_inflate(dyadic_iv_to_rat_interval(iv), safety_pad);
+    match required_int_bits(padded, frac_bits, signed) {
+      #none -> {
+        feasible' = false;
+      },
+      #some(m) -> {
+        max_m' = int_max(max_m, m);
+      },
+    };
+  };
+  if !pad_st.feasible { #noMatch } else {
+    // Try `extra_m in 0..=2` to absorb rounding-induced range growth.
+    loop extra_m {
+      initial .found: TryFracRes = #noMatch;
+      while extra_m <= 2 && match found { #noMatch -> true, _ -> false };
+      int_bits = u16_sat_add(pad_st.max_m, extra_m);
+      fmt = FixedFormat(int_bits:, frac_bits:, signed:);
+      found' = match fixed_container_bits(fmt) {
+        #none -> #noMatch,
+        #some(val_container) -> match verify_fixed_dag(dag, fmt, abs_err) {
+          #err(_) -> #noMatch,
+          #ok(rep) -> {
+            fixed_dag = rewrite_dag_format(dag, #fmtFixed(fmt));
+            match certify_fptaylor(fixed_dag, #budgetAbs(abs_err)) {
+              #err(e) -> #fatal(e),
+              #ok(cert) -> #matched(
+                FixedSynthesisPlan(
+                  format: fmt,
+                  value_container: val_container,
+                  accumulator_container: rep.accumulator_container,
+                  proved_error: rep.total_error,
+                  cert:,
+                ),
+              ),
+            }
+          },
+        },
+      };
+    }.found
+  }
+}
+
+/// Synthesizes a minimal provably overflow-free fixed-point plan and [FpTaylorCert] satisfying
+/// $|f_{\text{fixed}}(x) - f(x)| \le \text{abs\_err}$.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/fixed.rs::synthesize_fixed_plan` 1-to-1.
+///
+/// ## Params
+/// - [dag]: source expression DAG.
+/// - [abs_err]: strictly positive absolute error budget.
+/// - [signed]: `true` for signed `Fixed(m, n)`, `false` for unsigned `UFixed(m, n)`.
+///
+/// ## Returns
+/// `#ok(FixedSynthesisPlan)` or `#err(FpTaylorError)`.
+synthesize_fixed_plan(dag: FpTaylorDag, abs_err: Rat, signed: bool) -> FixedSynthRes {
+  if !rat_is_positive(abs_err) {
+    #err(
+      #invalidParameter(
+        InvalidParamErr(node: global_param_node_id(), reason: "absErr budget must be strictly positive"),
+      ),
+    )
+  } else {
+    exact_dag = rewrite_dag_format(dag, #fmtExact);
+    match analyze_fptaylor_dag(exact_dag) {
+      #err(e) -> #err(e),
+      #ok(base) -> {
+        start_frac = min_frac_bits_for_budget(abs_err);
+        st = loop {
+          initial frac_bits = start_frac;
+          initial .res: TryFracRes = #noMatch;
+          while frac_bits <= 60 && match res { #noMatch -> true, _ -> false };
+          res' = try_synthesize_for_frac(dag, base, abs_err, signed, frac_bits);
+          frac_bits' = frac_bits + 1;
+        };
+        match st.res {
+          #matched(plan) -> #ok(plan),
+          #fatal(e) -> #err(e),
+          #noMatch -> #err(#fixedSynthesisFailed(FixedSynthFailErr(budget: abs_err))),
+        }
+      },
+    }
+  }
+}

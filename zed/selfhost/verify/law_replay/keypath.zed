@@ -1,0 +1,322 @@
+//! Keypath provenance types, constant equality, emit sites, and purity-cache core.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/index.rs
+//!
+//! Shared Layer-0 data definitions backing
+//! `verify.law_replay.{index_core,index_batch,purity_cache,guards,monoid,incremental_extract}` so the module
+//! import graph stays strictly acyclic and every `.zed` file stays well under 500 LOC.
+
+import ds.id.{ints_eq, set_bool, set_int};
+
+import num.rat.{rat_eq};
+
+import intern.interner.{SymId};
+
+import span.types.{BytePos, FileId, Span, span_eq};
+
+import zir.arr.{concat_ints, get_bool, get_int};
+
+import zir.ir.{Node, ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan};
+
+import zir.keypath.{KeyPath, OriginDescriptor, ValueKeyPath, origin_synthetic};
+
+import zir.remap.{EmptyLevelPolicy, NodeRemapInfo, RemapMoveKind, ZirClassesMode, ZirRemapOp};
+
+/// Fallback synthetic source [Span] `(0, 0, 0)` mirroring `EMPTY_SPAN`.
+///
+/// ## Returns
+/// Synthetic zero-width [Span].
+empty_span() -> Span = Span(file: FileId(raw: 0), start: BytePos(raw: 0), end: BytePos(raw: 0));
+
+/// Tests exact structural equality between two [ConstVal] literals.
+///
+/// ## Params
+/// - [a]: Left constant literal.
+/// - [b]: Right constant literal.
+///
+/// ## Returns
+/// `true` iff both constants have the same variant and identical payload bits/values.
+const_val_eq(a: ConstVal, b: ConstVal) -> bool = match a {
+  #unit -> match b { #unit -> true, _ -> false },
+  #bool(x) -> match b { #bool(y) -> x == y, _ -> false },
+  #int(x) -> match b { #int(y) -> x == y, _ -> false },
+  #rat(x) -> match b { #rat(y) -> rat_eq(x, y), _ -> false },
+  #f64(x) -> match b { #f64(y) -> x.bits == y.bits, _ -> false },
+  #f32(x) -> match b { #f32(y) -> x.bits == y.bits, _ -> false },
+  #str(x) -> match b { #str(y) -> x == y, _ -> false },
+  #bytes(x) -> match b { #bytes(y) -> ints_eq(x, y), _ -> false },
+  #atom(x) -> match b { #atom(y) -> x.raw == y.raw, _ -> false },
+};
+
+/// Placement target for emitting a new RVSDG node during replay mirroring `EmitSite`.
+///
+/// ## Fields
+/// - [region]: Enclosing `RegionId`.
+/// - [anchor]: Optional anchor `NodeId` to insert immediately before (`#none` appends).
+/// - [span]: Source [Span] attributed to the emitted node.
+struct EmitSite { region: int, anchor: #some(int) | #none, span: Span }
+
+/// Creates an [EmitSite] inserting immediately before [anchor] in [region].
+///
+/// ## Params
+/// - [region]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId`.
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// Anchored [EmitSite].
+emit_site_before(region: int, anchor: int, span: Span) -> EmitSite = EmitSite(
+  region:,
+  anchor: #some(anchor),
+  span:,
+);
+
+/// Creates an [EmitSite] appending to the end of [region].
+///
+/// ## Params
+/// - [region]: Enclosing `RegionId`.
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// Appending [EmitSite].
+emit_site_append(region: int, span: Span) -> EmitSite = EmitSite(region:, anchor: #none, span:);
+
+/// Precomputed $O(1)$-query region purity tables built in $O(V + E)$ mirroring `ReplayPurityCache`.
+///
+/// ## Fields
+/// - [node_pure]: Per-`NodeId` cached purity/totality flag.
+/// - [region_pure_total]: Per-`RegionId` flag (`true` iff `region_impure_count[r] == 0`).
+/// - [region_impure_count]: Per-`RegionId` count of impure or non-total child nodes.
+struct ReplayPurityCache { node_pure: [bool], region_pure_total: [bool], region_impure_count: [int] }
+
+/// Constructs an empty [ReplayPurityCache].
+///
+/// ## Returns
+/// Empty [ReplayPurityCache] with zero entries.
+purity_cache_empty() -> ReplayPurityCache = ReplayPurityCache(
+  node_pure: [],
+  region_pure_total: [],
+  region_impure_count: [],
+);
+
+/// Updates one node's cached purity and its enclosing region's impurity counter in $O(1)$ time.
+///
+/// Mirrors `ReplayPurityCache::update_node_purity`.
+///
+/// ## Params
+/// - [cache]: Active [ReplayPurityCache].
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Target `NodeId`.
+/// - [new_pure]: Updated purity/totality classification for [nid].
+///
+/// ## Returns
+/// Updated [ReplayPurityCache].
+purity_cache_update_node_purity(
+  cache: ReplayPurityCache,
+  rid: int,
+  nid: int,
+  new_pure: bool,
+) -> ReplayPurityCache {
+  old_pure = get_bool(cache.node_pure, nid, true);
+  if old_pure == new_pure { cache } else {
+    next_np = set_bool(cache.node_pure, nid, new_pure);
+    if rid >= 0 && rid < cache.region_impure_count.len {
+      old_cnt = get_int(cache.region_impure_count, rid, 0);
+      next_cnt = if new_pure then max(0, old_cnt - 1) else old_cnt + 1;
+      next_rc = set_int(cache.region_impure_count, rid, next_cnt);
+      next_rp = set_bool(cache.region_pure_total, rid, next_cnt == 0);
+      ReplayPurityCache(node_pure: next_np, region_pure_total: next_rp, region_impure_count: next_rc)
+    } else { cache with { node_pure = next_np } }
+  }
+}
+
+/// Reads the stored `NodeRemapInfo.may_collide` flag set by the remap emitter.
+///
+/// ## Params
+/// - [info]: Node remap metadata.
+///
+/// ## Returns
+/// `true` iff [info] may collide at runtime.
+remap_may_collide(info: NodeRemapInfo) -> bool = info.may_collide;
+
+/// Returns a sentinel empty [ValueKeyPath] for typed `#outOfBounds` fallbacks.
+///
+/// ## Returns
+/// Fallback [ValueKeyPath] with `value = -1`.
+value_keypath_empty() -> ValueKeyPath = ValueKeyPath(
+  value: -1,
+  source: #none,
+  transform: #root,
+  keypath: KeyPath(steps: []),
+  origin: origin_synthetic(),
+);
+
+/// Returns a sentinel empty [NodeRemapInfo] for typed `#outOfBounds` fallbacks.
+///
+/// ## Returns
+/// Fallback [NodeRemapInfo] with `node = -1`.
+default_remap_info() -> NodeRemapInfo = NodeRemapInfo(
+  node: -1,
+  op: #group,
+  cert: #none,
+  lineage: #root,
+  empty_level_policy: #preserveEmpty,
+  may_collide: false,
+);
+
+/// Returns the input `ValueId` list of [nid], or `[]` when out of bounds.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Input `ValueId` array.
+node_inputs_arr(m: ZirModule, nid: int) -> [int] = match zir_node_inputs(m, nid) {
+  #none -> [],
+  #some(xs) -> xs,
+};
+
+/// Returns the output `ValueId` list of [nid], or `[]` when out of bounds.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Output `ValueId` array.
+node_outputs_arr(m: ZirModule, nid: int) -> [int] = match zir_node_outputs(m, nid) {
+  #none -> [],
+  #some(xs) -> xs,
+};
+
+/// Returns the branch `RegionId` list of pool span [sp], or `[]` when out of bounds.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [sp]: Pool span into `m.region_pool`.
+///
+/// ## Returns
+/// Branch `RegionId` array.
+region_slice_arr(m: ZirModule, sp: IdSpan) -> [int] = match zir_region_pool_slice(m, sp) {
+  #none -> [],
+  #some(xs) -> xs,
+};
+
+/// Returns the [ElseArm] list of pool span [sp], or `[]` when out of bounds.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [sp]: Pool span into `m.else_arm_pool`.
+///
+/// ## Returns
+/// [ElseArm] array.
+else_arms_arr(m: ZirModule, sp: IdSpan) -> [ElseArm] = match zir_else_arms(m, sp) {
+  #none -> [],
+  #some(xs) -> xs,
+};
+
+/// Collects all direct child `RegionId`s owned by RVSDG node [n] in structural order.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [n]: Target [Node].
+///
+/// ## Returns
+/// Ordered child `RegionId` array.
+child_regions_of_node(m: ZirModule, n: Node) -> [int] = match n.kind {
+  #lambda(body, _, _) -> [body],
+  #theta(body) -> [body],
+  #gamma(branches) -> region_slice_arr(m, branches),
+  #parBool(_, _, branches) -> region_slice_arr(m, branches),
+  #parFork(_, _, _, branches) -> region_slice_arr(m, branches),
+  #dagSchedule(_, chunks, _) -> region_slice_arr(m, chunks),
+  #elseHandle(body, arms, def_arm) -> {
+    arm_list = else_arms_arr(m, arms);
+    with_arms = loop i {
+      initial acc = [body];
+      while i < arm_list.len;
+      a = arm_list[i] else #outOfBounds -> ElseArm(atom: SymId(raw: 0), handler: -1);
+      acc' = acc.push(a.handler);
+      acc
+    };
+    match def_arm { #some(dr) -> with_arms.push(dr), #none -> with_arms }
+  },
+  _ -> [],
+};
+
+/// Tests exact structural equality of two [RemapMoveKind] tags.
+local remap_move_kind_eq(a: RemapMoveKind, b: RemapMoveKind) -> bool = match a {
+  #repack -> b is #repack,
+  #widen -> b is #widen,
+  #truncate(x) -> match b { #truncate(y) -> x == y, _ -> false },
+};
+
+/// Tests exact structural equality of two [ZirClassesMode] tags.
+local classes_mode_eq(a: ZirClassesMode, b: ZirClassesMode) -> bool = match a {
+  #pairSeq -> b is #pairSeq,
+  #pairSet -> b is #pairSet,
+  #linkMap -> b is #linkMap,
+  #adjMap -> b is #adjMap,
+};
+
+/// Tests exact structural equality of two [ZirRemapOp] values.
+///
+/// ## Params
+/// - [a]: Left remap operation.
+/// - [b]: Right remap operation.
+///
+/// ## Returns
+/// `true` iff both carry the same tag and payload.
+remap_op_eq(a: ZirRemapOp, b: ZirRemapOp) -> bool = match a {
+  #reindex(ma) -> match b {
+    #reindex(mb) -> remap_move_kind_eq(ma.move_kind, mb.move_kind) && ma.has_val_fn == mb.has_val_fn,
+    _ -> false,
+  },
+  #group -> b is #group,
+  #discard(t1) -> match b { #discard(t2) -> t1 == t2, _ -> false },
+  #inverse -> b is #inverse,
+  #image -> b is #image,
+  #classes(m1) -> match b { #classes(m2) -> classes_mode_eq(m1, m2), _ -> false },
+};
+
+/// Tests exact structural equality of two [EmptyLevelPolicy] values.
+///
+/// ## Params
+/// - [a]: Left policy.
+/// - [b]: Right policy.
+///
+/// ## Returns
+/// `true` iff equal.
+empty_policy_eq(a: EmptyLevelPolicy, b: EmptyLevelPolicy) -> bool = match a {
+  #preserveEmpty -> b is #preserveEmpty,
+  #dropExplicit -> b is #dropExplicit,
+};
+
+/// Tests exact structural equality of two [OriginDescriptor] values.
+///
+/// ## Params
+/// - [a]: Left origin descriptor.
+/// - [b]: Right origin descriptor.
+///
+/// ## Returns
+/// `true` iff labels and source spans match.
+origin_descriptor_eq(a: OriginDescriptor, b: OriginDescriptor) -> bool {
+  lbl_ok = match a.label {
+    #none -> b.label is #none,
+    #some(sa) -> match b.label { #none -> false, #some(sb) -> sa.raw == sb.raw },
+  };
+  lbl_ok && span_eq(a.span, b.span)
+}
+
+/// Concatenates two `[int]` arrays in `O(|a| + |b|)` time (delegating to `zir.arr.concat_ints`).
+///
+/// ## Params
+/// - [a]: Prefix array.
+/// - [b]: Suffix array.
+///
+/// ## Returns
+/// Combined `[int]` array.
+append_ints_arr(a: [int], b: [int]) -> [int] = concat_ints(a, b);

@@ -1,0 +1,246 @@
+//! Strictly iterative canonical binary decoders for [ProofVal] and primitive operator tags.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/decode_expr.rs (value and operator decoders) with anti-OOM
+//! count checks and zero native recursion on tuple nesting depth.
+
+import verify.proof_kernel.expr.{BinOp, ProofVal, UnOp};
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{Reader, reader_byte, reader_count_min, reader_int, reader_u32v};
+
+import intern.interner.{SymId};
+
+/// Pair returned when decoding one boolean flag (`0` or `1`) from a [Reader].
+///
+/// ## Fields
+/// - [reader]: Advanced [Reader].
+/// - [val]: Decoded boolean flag.
+struct ReadBool { reader: Reader, val: bool }
+
+/// Pair returned when decoding one [UnOp] discriminant from a [Reader].
+///
+/// ## Fields
+/// - [reader]: Advanced [Reader].
+/// - [op]: Decoded [UnOp].
+struct ReadUnOp { reader: Reader, op: UnOp }
+
+/// Pair returned when decoding one [BinOp] discriminant from a [Reader].
+///
+/// ## Fields
+/// - [reader]: Advanced [Reader].
+/// - [op]: Decoded [BinOp].
+struct ReadBinOp { reader: Reader, op: BinOp }
+
+/// Pair returned when decoding one [ProofVal] from a [Reader].
+///
+/// ## Fields
+/// - [reader]: Advanced [Reader].
+/// - [val]: Decoded [ProofVal].
+struct ReadVal { reader: Reader, val: ProofVal }
+
+/// Decodes a canonical boolean byte (`0` -> `false`, `1` -> `true`) mirroring `read_flag`.
+///
+/// ## Params
+/// - [r]: Active [Reader].
+///
+/// ## Returns
+/// `#ok(ReadBool)` or `#err(#truncated | #invalidTag)`.
+read_flag(r: Reader) -> #ok(ReadBool) | #err(CertError) {
+  off = r.pos;
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(rb) -> if rb.val == 0 { #ok(ReadBool(reader: rb.reader, val: false)) } else if rb.val == 1 {
+      #ok(ReadBool(reader: rb.reader, val: true))
+    } else { #err(#invalidTag(off, rb.val)) },
+  }
+}
+
+/// Decodes a [UnOp] discriminant (`0..=2`) mirroring `read_unop`.
+///
+/// ## Params
+/// - [r]: Active [Reader].
+///
+/// ## Returns
+/// `#ok(ReadUnOp)` or `#err(#truncated | #invalidTag)`.
+read_unop(r: Reader) -> #ok(ReadUnOp) | #err(CertError) {
+  off = r.pos;
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(rb) -> if rb.val == 0 { #ok(ReadUnOp(reader: rb.reader, op: #neg)) } else if rb.val == 1 {
+      #ok(ReadUnOp(reader: rb.reader, op: #not))
+    } else if rb.val == 2 { #ok(ReadUnOp(reader: rb.reader, op: #abs)) } else {
+      #err(#invalidTag(off, rb.val))
+    },
+  }
+}
+
+/// Decodes a [BinOp] discriminant (`0..=13`) mirroring `read_binop`.
+///
+/// ## Params
+/// - [r]: Active [Reader].
+///
+/// ## Returns
+/// `#ok(ReadBinOp)` or `#err(#truncated | #invalidTag)`.
+read_binop(r: Reader) -> #ok(ReadBinOp) | #err(CertError) {
+  off = r.pos;
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(rb) -> {
+      t = rb.val;
+      if t == 0 { #ok(ReadBinOp(reader: rb.reader, op: #add)) } else if t == 1 {
+        #ok(ReadBinOp(reader: rb.reader, op: #sub))
+      } else if t == 2 { #ok(ReadBinOp(reader: rb.reader, op: #mul)) } else if t == 3 {
+        #ok(ReadBinOp(reader: rb.reader, op: #divEuclid))
+      } else if t == 4 { #ok(ReadBinOp(reader: rb.reader, op: #modEuclid)) } else if t == 5 {
+        #ok(ReadBinOp(reader: rb.reader, op: #eq))
+      } else if t == 6 { #ok(ReadBinOp(reader: rb.reader, op: #ne)) } else if t == 7 {
+        #ok(ReadBinOp(reader: rb.reader, op: #lt))
+      } else if t == 8 { #ok(ReadBinOp(reader: rb.reader, op: #le)) } else if t == 9 {
+        #ok(ReadBinOp(reader: rb.reader, op: #gt))
+      } else if t == 10 { #ok(ReadBinOp(reader: rb.reader, op: #ge)) } else if t == 11 {
+        #ok(ReadBinOp(reader: rb.reader, op: #and))
+      } else if t == 12 { #ok(ReadBinOp(reader: rb.reader, op: #or)) } else if t == 13 {
+        #ok(ReadBinOp(reader: rb.reader, op: #implies))
+      } else { #err(#invalidTag(off, t)) }
+    },
+  }
+}
+
+/// Worklist frame for strictly iterative [read_val].
+///
+/// ## Variants
+/// - [#read]: Read one value head tag and payload.
+/// - [#buildTuple]: Pop `n` decoded values and assemble `#tuple`.
+type ValFrame = #read | #buildTuple(int);
+
+/// State returned by [read_val_head].
+///
+/// ## Fields
+/// - [reader]: Advanced [Reader].
+/// - [frames]: Updated value decoder worklist.
+/// - [vals]: Updated decoded value stack.
+struct ValHeadOut { reader: Reader, frames: [ValFrame], vals: [ProofVal] }
+
+/// Pushes [n] `#read` frames onto [frames].
+///
+/// ## Params
+/// - [frames]: Active value frame stack.
+/// - [n]: Number of child value reads to schedule.
+///
+/// ## Returns
+/// Extended frame stack.
+local push_n_val_reads(frames: [ValFrame], n: int) -> [ValFrame] = loop i {
+  initial acc = frames;
+  while i < n;
+  acc' = acc.push(#read);
+  acc
+};
+
+/// Pops the trailing [n] elements from [stack] returning `(prefix, popped)`.
+///
+/// ## Params
+/// - [stack]: Value stack.
+/// - [n]: Number of trailing elements to extract.
+///
+/// ## Returns
+/// Tuple `(remaining_prefix, extracted_slice)`.
+pop_many_vals(stack: [ProofVal], n: int) -> ([ProofVal], [ProofVal]) {
+  start = max(0, stack.len - n);
+  (stack.slice(0, start), stack.slice(start, stack.len))
+}
+
+/// Reads one [ProofVal] head tag and schedules tuple children if needed.
+///
+/// ## Params
+/// - [r]: Active [Reader].
+/// - [frames]: Remaining value decoder worklist.
+/// - [vals]: Decoded value stack.
+///
+/// ## Returns
+/// `#ok(ValHeadOut)` or `#err(CertError)`.
+local read_val_head(r: Reader, frames: [ValFrame], vals: [ProofVal]) -> #ok(ValHeadOut) | #err(CertError) {
+  off = r.pos;
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> if tb.val == 0 {
+      match read_flag(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(fb) -> #ok(ValHeadOut(reader: fb.reader, frames:, vals: vals.push(#bool(fb.val)))),
+      }
+    } else if tb.val == 1 {
+      match reader_int(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(ni) -> #ok(ValHeadOut(reader: ni.reader, frames:, vals: vals.push(#int(ni.val)))),
+      }
+    } else if tb.val == 2 {
+      match reader_u32v(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(ai) -> #ok(ValHeadOut(reader: ai.reader, frames:, vals: vals.push(#atom(SymId(raw: ai.val))))),
+      }
+    } else if tb.val == 3 {
+      match reader_count_min(tb.reader, 2) {
+        #err(e) -> #err(e),
+        #ok(ci) -> #ok(
+          ValHeadOut(
+            reader: ci.reader,
+            frames: push_n_val_reads(frames.push(#buildTuple(ci.val)), ci.val),
+            vals:,
+          ),
+        ),
+      }
+    } else { #err(#invalidTag(off, tb.val)) },
+  }
+}
+
+/// Strictly iterative canonical decoder for [ProofVal] mirroring `read_val`.
+///
+/// ## Params
+/// - [r]: Active [Reader].
+///
+/// ## Returns
+/// `#ok(ReadVal)` or `#err(CertError)`.
+read_val(r: Reader) -> #ok(ReadVal) | #err(CertError) {
+  res = loop {
+    initial cur = r;
+    initial frames: [ValFrame] = [#read];
+    initial vals: [ProofVal] = [];
+    initial ok = true;
+    initial err: CertError = #badMagic;
+    while frames.len > 0 && ok;
+    match frames.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, frame) -> match frame {
+        #read -> match read_val_head(cur, rest, vals) {
+          #err(e) -> {
+            ok' = false;
+            err' = e;
+            frames' = rest;
+          },
+          #ok(st) -> {
+            cur' = st.reader;
+            frames' = st.frames;
+            vals' = st.vals;
+          },
+        },
+        #buildTuple(n) -> {
+          (prefix, elems) = pop_many_vals(vals, n);
+          vals' = prefix.push(#tuple(elems));
+          frames' = rest;
+        },
+      },
+    };
+    {
+      .ok = ok;
+      .err = err;
+      .cur = cur;
+      .vals = vals;
+    }
+  };
+  if !res.ok { #err(res.err) } else {
+    top = match res.vals.pop() { #empty -> #bool(false), (_r, v) -> v };
+    #ok(ReadVal(reader: res.cur, val: top))
+  }
+}

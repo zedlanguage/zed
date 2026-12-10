@@ -1,0 +1,482 @@
+//! Order-statistic B-tree per region and Fenwick prefix tree for $O(\log n)$ compact-`NodeId` translation and
+//! in-place region edits during incremental certificate replay.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/btree_seq.rs
+//!
+//! Pairs [Fenwick] with [RegionNodeTree] from `verify.law_replay.btree_seq_ops`.
+
+import ds.id.{fill_ints, set_int};
+
+import verify.law_replay.btree_seq_ops.{tree_insert_before, tree_remove};
+
+import verify.law_replay.btree_seq_types.{
+  AllocBNodeOut,
+  RegionNodeTree,
+  TreeMutOut,
+  array_find_int,
+  bnode_alloc,
+  bnode_empty,
+  btree_build_chunk,
+  btree_no_parent,
+  set_children_parent,
+  set_leaf_owners,
+};
+
+import zir.arr.{concat_ints, get_int};
+
+import zir.hash.util.{default_region};
+
+import zir.ir.{ZirModule};
+
+/// Binary Indexed Tree maintaining prefix sums of live node counts across BFS-ordered reachable regions
+/// (`O(log R)` update and binary-lifting lookup).
+///
+/// Mirrors `zed_verify::law_replay::btree_seq::Fenwick`.
+///
+/// ## Fields
+/// - [tree]: 1-indexed Fenwick prefix sum array (`tree[0]` unused).
+/// - [total]: Cached sum of all entries in `0..counts.len`.
+struct Fenwick { tree: [int], total: int }
+
+/// Returns an empty [Fenwick] tree with zero total count.
+///
+/// ## Returns
+/// Empty [Fenwick] (`tree: [0]`, `total: 0`).
+fenwick_empty() -> Fenwick = Fenwick(tree: [0], total: 0);
+
+/// Builds a [Fenwick] tree from initial per-region live node [counts] in $O(R)$ time.
+///
+/// ## Params
+/// - [counts]: Per-region live node counts in BFS order.
+///
+/// ## Returns
+/// Constructed [Fenwick] prefix tree.
+fenwick_build(counts: [int]) -> Fenwick {
+  n = counts.len;
+  st = loop idx {
+    initial tree = fill_ints(n + 1, 0);
+    initial total = 0;
+    while idx < n;
+    c = counts[idx] else #outOfBounds -> 0;
+    i = idx + 1;
+    // Add `c` to slot `i`, then propagate to its immediate Fenwick parent `i + (i & -i)`.
+    cur_i = get_int(tree, i, 0) + c;
+    t1 = set_int(tree, i, cur_i);
+    p = i + bitAnd(i, -i);
+    t2 = if p <= n { set_int(t1, p, get_int(t1, p, 0) + cur_i) } else { t1 };
+    tree' = t2;
+    total' = total + c;
+    {
+      .tree = tree;
+      .total = total;
+    }
+  };
+  Fenwick(tree: st.tree, total: st.total)
+}
+
+/// Returns the total live node count tracked by [fw] in $O(1)$ time.
+///
+/// ## Params
+/// - [fw]: Active [Fenwick] tree.
+///
+/// ## Returns
+/// Total live node count across all reachable regions.
+fenwick_total(fw: Fenwick) -> int = fw.total;
+
+/// Adds signed [delta] to entry [idx] of [fw] in $O(\log R)$ time.
+///
+/// ## Params
+/// - [fw]: Current [Fenwick] tree.
+/// - [idx]: Zero-based region BFS index.
+/// - [delta]: Signed adjustment (`+1` on insertion, `-1` on deletion).
+///
+/// ## Returns
+/// Updated [Fenwick] tree.
+fenwick_add(fw: Fenwick, idx: int, delta: int) -> Fenwick {
+  next_tree = loop {
+    initial tree = fw.tree;
+    initial i = idx + 1;
+    while i > 0 && i < tree.len;
+    tree' = set_int(tree, i, get_int(tree, i, 0) + delta);
+    i' = i + bitAnd(i, -i);
+    tree
+  };
+  Fenwick(tree: next_tree, total: fw.total + delta)
+}
+
+/// Translates compact index [target] (`0 <= target < total`) into `(region_bfs_idx, offset)`.
+///
+/// Uses binary lifting over power-of-two Fenwick strides in strictly $O(\log R)$ time.
+///
+/// ## Params
+/// - [fw]: Active [Fenwick] tree.
+/// - [target]: Compact global node index.
+///
+/// ## Returns
+/// `#some((region_bfs_idx, offset_in_region))` or `#none` if [target] is out of bounds.
+fenwick_find(fw: Fenwick, target: int) -> #some((int, int)) | #none = if target < 0 || target >= fw.total {
+  #none
+} else {
+  n = if fw.tree.len > 0 then fw.tree.len - 1 else 0;
+  // Find the largest power of two <= n as the starting binary-lifting stride.
+  start_bit = loop {
+    initial bit = 1;
+    while shl(bit, 1) <= n;
+    bit' = shl(bit, 1);
+    bit
+  };
+  st = loop {
+    initial pos = 0;
+    initial acc = 0;
+    initial bit = start_bit;
+    while bit > 0;
+    next = pos + bit;
+    if next <= n {
+      v = get_int(fw.tree, next, 0);
+      if acc + v <= target {
+        pos' = next;
+        acc' = acc + v;
+      };
+    };
+    bit' = shr(bit, 1);
+    {
+      .pos = pos;
+      .acc = acc;
+    }
+  };
+  #some((st.pos, target - st.acc))
+};
+
+/// Builds the initial leaf level of a region's B-tree from [slice] in chunks of 32.
+///
+/// ## Params
+/// - [t]: Active [RegionNodeTree].
+/// - [slice]: Non-empty ordered `NodeId` slice for one region.
+///
+/// ## Returns
+/// Record carrying updated `.tree` and `.level` of `(bnode_id, count)` pairs.
+local build_leaf_level(t: RegionNodeTree, slice: [int]) {
+  chunk_sz = btree_build_chunk();
+  loop {
+    initial cur_t = t;
+    initial offset = 0;
+    initial level: [(int, int)] = [];
+    while offset < slice.len;
+    end = min(offset + chunk_sz, slice.len);
+    chunk = slice.slice(offset, end);
+    alloc = bnode_alloc(cur_t, #leaf(chunk));
+    owners = set_leaf_owners(alloc.tree.leaf_of_node, chunk, alloc.id);
+    cur_t' = alloc.tree with { leaf_of_node = owners };
+    level' = level.push((alloc.id, chunk.len));
+    offset' = end;
+    {
+      .tree = cur_t;
+      .level = level;
+    }
+  }
+}
+
+/// Builds one parent branch level above [level] grouping up to 32 children per branch.
+///
+/// ## Params
+/// - [t]: Active [RegionNodeTree].
+/// - [level]: Current `(bnode_id, count)` level pairs (`level.len > 1`).
+///
+/// ## Returns
+/// Record carrying updated `.tree` and `.level` for the next higher level.
+local build_branch_level(t: RegionNodeTree, level: [(int, int)]) {
+  chunk_sz = btree_build_chunk();
+  loop {
+    initial cur_t = t;
+    initial offset = 0;
+    initial next_level: [(int, int)] = [];
+    while offset < level.len;
+    end = min(offset + chunk_sz, level.len);
+    // Unpack child IDs and subtree sizes for this branch chunk.
+    grp = loop j {
+      initial ch: [int] = [];
+      initial cnts: [int] = [];
+      initial total = 0;
+      while offset + j < end;
+      pair = level[offset + j] else #outOfBounds -> (0, 0);
+      (cid, cnt) = pair;
+      ch' = ch.push(cid);
+      cnts' = cnts.push(cnt);
+      total' = total + cnt;
+      {
+        .ch = ch;
+        .cnts = cnts;
+        .total = total;
+      }
+    };
+    alloc = bnode_alloc(cur_t, #branch(grp.ch, grp.cnts));
+    ps = set_children_parent(alloc.tree.parent, grp.ch, alloc.id);
+    cur_t' = alloc.tree with { parent = ps };
+    next_level' = next_level.push((alloc.id, grp.total));
+    offset' = end;
+    {
+      .tree = cur_t;
+      .level = next_level;
+    }
+  }
+}
+
+/// Bulk-builds a balanced counted B-tree for one region's ordered node [slice].
+///
+/// ## Params
+/// - [t]: Active [RegionNodeTree].
+/// - [slice]: Ordered `NodeId` slice of the region.
+///
+/// ## Returns
+/// [AllocBNodeOut] carrying the updated tree and the region's root B-node index.
+local build_region_tree(t: RegionNodeTree, slice: [int]) -> AllocBNodeOut = if slice.len == 0 {
+  bnode_alloc(t, #leaf([]))
+} else {
+  leaves = build_leaf_level(t, slice);
+  // Fold branch levels upward until a single root B-node remains.
+  top = loop {
+    initial cur_t = leaves.tree;
+    initial cur_lvl = leaves.level;
+    while cur_lvl.len > 1;
+    up = build_branch_level(cur_t, cur_lvl);
+    cur_t' = up.tree;
+    cur_lvl' = up.level;
+    {
+      .tree = cur_t;
+      .level = cur_lvl;
+    }
+  };
+  root_pair = top.level[0] else #outOfBounds -> (btree_no_parent(), 0);
+  (root_id, _) = root_pair;
+  AllocBNodeOut(tree: top.tree, id: root_id)
+};
+
+/// Builds a [RegionNodeTree] covering every reachable region in [bfs_regions] in $O(V)$ time.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [bfs_regions]: Reachable `RegionId`s in BFS order.
+///
+/// ## Returns
+/// Populated [RegionNodeTree].
+region_node_tree_build(m: ZirModule, bfs_regions: [int]) -> RegionNodeTree {
+  init_tree = RegionNodeTree(
+    nodes: [],
+    parent: [],
+    roots: fill_ints(m.regions.len, btree_no_parent()),
+    region_lens: fill_ints(m.regions.len, 0),
+    leaf_of_node: fill_ints(m.nodes.len, btree_no_parent()),
+  );
+  loop i {
+    initial cur_t = init_tree;
+    while i < bfs_regions.len;
+    rid = bfs_regions[i] else #outOfBounds -> -1;
+    if rid >= 0 && rid < m.regions.len {
+      reg = m.regions[rid] else #outOfBounds -> default_region();
+      t1 = cur_t with { region_lens = set_int(cur_t.region_lens, rid, reg.nodes.len) };
+      built = build_region_tree(t1, reg.nodes);
+      cur_t' = built.tree with { roots = set_int(built.tree.roots, rid, built.id) };
+    };
+    cur_t
+  }
+}
+
+/// Returns the live node count of region [rid] in $O(1)$ time.
+///
+/// ## Params
+/// - [t]: Active [RegionNodeTree].
+/// - [rid]: Target `RegionId`.
+///
+/// ## Returns
+/// Number of live nodes in [rid] (`0` when absent or unreachable).
+region_node_tree_region_len(t: RegionNodeTree, rid: int) -> int = get_int(t.region_lens, rid, 0);
+
+/// Returns `true` iff node [nid] is currently live inside [t] in $O(1)$ time.
+///
+/// ## Params
+/// - [t]: Active [RegionNodeTree].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `true` iff `leaf_of_node[nid] != -1`.
+region_node_tree_is_live(t: RegionNodeTree, nid: int) -> bool = get_int(
+  t.leaf_of_node,
+  nid,
+  btree_no_parent(),
+)
+  != btree_no_parent();
+
+/// Looks up the [pos]-th live `NodeId` of region [rid] in $O(\log |R|)$ time.
+///
+/// ## Params
+/// - [t]: Active [RegionNodeTree].
+/// - [rid]: Target `RegionId`.
+/// - [pos]: Zero-based offset within [rid].
+///
+/// ## Returns
+/// `#some(nid)` or `#none` if [rid] is unreachable or [pos] is out of range.
+region_node_tree_nth(t: RegionNodeTree, rid: int, pos: int) -> #some(int) | #none {
+  root = get_int(t.roots, rid, btree_no_parent());
+  if root == btree_no_parent() || pos < 0 { #none } else {
+    st = loop {
+      initial cur = root;
+      initial rem = pos;
+      initial done = false;
+      initial found = -1;
+      while !done;
+      bnode = t.nodes[cur] else #outOfBounds -> bnode_empty();
+      match bnode {
+        #leaf(items) -> {
+          found' = if rem >= 0 && rem < items.len then (items[rem] else #outOfBounds -> -1) else -1;
+          done' = true;
+        },
+        #branch(children, counts) -> {
+          // Locate the first child subtree spanning `rem`.
+          step = loop j {
+            initial r = rem;
+            initial next_c = -1;
+            while j < children.len && next_c < 0;
+            c = get_int(counts, j, 0);
+            if r < c {
+              next_c' = get_int(children, j, -1);
+            } else {
+              r' = r - c;
+            };
+            {
+              .r = r;
+              .next_c = next_c;
+            }
+          };
+          if step.next_c < 0 {
+            done' = true;
+          } else {
+            cur' = step.next_c;
+            rem' = step.r;
+          };
+        },
+      };
+      {
+        .found = found;
+      }
+    };
+    if st.found >= 0 then #some(st.found) else #none
+  }
+}
+
+/// Computes the zero-based rank of live node [nid] within its region in $O(\log |R|)$ time.
+///
+/// ## Params
+/// - [t]: Active [RegionNodeTree].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `#some(rank)` or `#none` when [nid] is not live.
+region_node_tree_rank_of(t: RegionNodeTree, nid: int) -> #some(int) | #none {
+  leaf_id = get_int(t.leaf_of_node, nid, btree_no_parent());
+  if leaf_id == btree_no_parent() { #none } else {
+    leaf_node = t.nodes[leaf_id] else #outOfBounds -> bnode_empty();
+    in_leaf = match leaf_node { #leaf(items) -> array_find_int(items, nid), #branch(_, _) -> -1 };
+    if in_leaf < 0 { #none } else {
+      // Walk upward to the root, summing counts of all left-sibling subtrees.
+      total_rank = loop {
+        initial cur = leaf_id;
+        initial rank = in_leaf;
+        while get_int(t.parent, cur, btree_no_parent()) != btree_no_parent();
+        p = get_int(t.parent, cur, btree_no_parent());
+        p_node = t.nodes[p] else #outOfBounds -> bnode_empty();
+        add_left = match p_node {
+          #branch(children, counts) -> loop j {
+            initial acc = 0;
+            initial hit = false;
+            while j < children.len && !hit;
+            cid = get_int(children, j, -1);
+            if cid == cur {
+              hit' = true;
+            } else {
+              acc' = acc + get_int(counts, j, 0);
+            };
+            acc
+          },
+          #leaf(_) -> 0,
+        };
+        rank' = rank + add_left;
+        cur' = p;
+        rank
+      };
+      #some(total_rank)
+    }
+  }
+}
+
+/// Inserts [new_nid] immediately before [anchor] in region [rid] in $O(\log |R|)$ time.
+///
+/// ## Params
+/// - [t]: Current [RegionNodeTree].
+/// - [rid]: Owning `RegionId`.
+/// - [anchor]: Existing live anchor `NodeId`.
+/// - [new_nid]: Newly emitted `NodeId`.
+///
+/// ## Returns
+/// [TreeMutOut] carrying the updated tree and success flag.
+region_node_tree_insert_before(
+  t: RegionNodeTree,
+  rid: int,
+  anchor: int,
+  new_nid: int,
+) -> TreeMutOut = tree_insert_before(t, rid, anchor, new_nid);
+
+/// Removes live node [nid] from region [rid] in $O(\log |R|)$ time.
+///
+/// ## Params
+/// - [t]: Current [RegionNodeTree].
+/// - [rid]: Owning `RegionId`.
+/// - [nid]: Live `NodeId` to remove.
+///
+/// ## Returns
+/// [TreeMutOut] carrying the updated tree and success flag.
+region_node_tree_remove(t: RegionNodeTree, rid: int, nid: int) -> TreeMutOut = tree_remove(t, rid, nid);
+
+/// Collects all live `NodeId`s of region [rid] in left-to-right order in $O(|R|)$ time.
+///
+/// ## Params
+/// - [t]: Active [RegionNodeTree].
+/// - [rid]: Target `RegionId`.
+///
+/// ## Returns
+/// Ordered live `NodeId` array (`[]` if [rid] is unreachable).
+region_node_tree_collect_region(t: RegionNodeTree, rid: int) -> [int] {
+  root = get_int(t.roots, rid, btree_no_parent());
+  if root == btree_no_parent() { [] } else {
+    // Explicit pre-order DFS stack pushing children in reverse order.
+    loop {
+      initial stack = [root];
+      initial out: [int] = [];
+      while stack.len > 0;
+      match stack.pop() {
+        #empty -> {
+          stack' = [];
+        },
+        (rest, cur) -> {
+          bnode = t.nodes[cur] else #outOfBounds -> bnode_empty();
+          match bnode {
+            #leaf(items) -> {
+              stack' = rest;
+              out' = concat_ints(out, items);
+            },
+            #branch(children, _) -> {
+              next_stk = loop j {
+                initial s = rest;
+                while j < children.len;
+                rev_idx = children.len - 1 - j;
+                s' = s.push(get_int(children, rev_idx, -1));
+                s
+              };
+              stack' = next_stk;
+            },
+          };
+        },
+      };
+      out
+    }
+  }
+}

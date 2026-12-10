@@ -1,0 +1,339 @@
+//! Per-proof checks for termination catalog entries 2-5 and explicit `@measure`: structural descent,
+//! lower-bounded numeric descent, finite combinators, bounded loops, and per-edge Farkas measure witnesses.
+//!
+//! Mirrors the descent half of `crates/zed-verify/src/termination_check.rs` (`verify_structural_descent`,
+//! `verify_numeric_descent`, `verify_finite_combinators`, `verify_bounded_loops`, `verify_explicit_measure`).
+//!
+//! Mirrors: crates/zed-verify/src/termination_check.rs
+
+import ds.id.{fill_bools, set_bool};
+
+import zir.arr.{get_bool};
+
+import verify.termination.{
+  AffineMeasure,
+  CombinatorSiteWitness,
+  LoopWitnessKind,
+  MeasureCallWitness,
+  NumericEdgeWitness,
+  TermCallEdge,
+  TermSizeEdge,
+  TerminationSccCert,
+  affine_measure_default,
+  linear_obligation_default,
+  term_call_edge_default,
+  term_call_edge_numeric_witness_for,
+  termination_member_default,
+};
+
+import verify.termination_check_shape.{term_ok};
+
+import verify.termination_linear.{
+  check_affine_measure,
+  verify_measure_decrease_witness,
+  verify_measure_floor_witness,
+  verify_strict_numeric_edge_witness,
+};
+
+import verify.termination_linear_goals.{TermUnitRes};
+
+/// Checks the shared preconditions of a member-0 descent proof.
+///
+/// ## Params
+/// - [scc]: SCC certificate.
+/// - [member_param]: descending parameter index on member 0.
+///
+/// ## Returns
+/// `#err(#missingCallEdgesForRecursiveProof)`, `#err(#invalidParamIndex)`, or `#ok`.
+local check_descent_param(scc: TerminationSccCert, member_param: int) -> TermUnitRes {
+  m0 = scc.members[0] else #outOfBounds -> termination_member_default();
+  if scc.call_edges.len == 0 { #err(#missingCallEdgesForRecursiveProof) } else if member_param
+    >= m0.param_count { #err(#invalidParamIndex(0, member_param, m0.param_count)) } else { #ok }
+}
+
+/// Returns `true` iff [edge] is a member-0 self call with a strict structural edge on [member_param].
+///
+/// ## Params
+/// - [edge]: call edge.
+/// - [member_param]: descending parameter index.
+///
+/// ## Returns
+/// `true` iff such a size edge exists.
+local has_strict_structural_edge(edge: TermCallEdge, member_param: int) -> bool {
+  def_se = TermSizeEdge(src_param: 0, dst_param: 0, rel: #weak, origin: #numericDiff);
+  self_call = edge.caller == 0 && edge.callee == 0;
+  self_call
+    && loop i {
+      initial .hit = false;
+      while !hit && i < edge.edges.len;
+      se = edge.edges[i] else #outOfBounds -> def_se;
+      strict = match se.rel { #strict -> true, #weak -> false };
+      structural = match se.origin {
+        #structuralSubterm -> true,
+        #numericDiff -> false,
+        #numericDiv(_) -> false,
+      };
+      hit' = se.src_param == member_param && se.dst_param == member_param && strict && structural;
+    }.hit
+}
+
+/// Catalog entry 2: every call edge is a member-0 self call with strict structural descent.
+///
+/// ## Params
+/// - [scc]: SCC certificate.
+/// - [member_param]: descending parameter index on member 0.
+///
+/// ## Returns
+/// `#ok` or the first failure.
+verify_structural_descent(
+  scc: TerminationSccCert,
+  member_param: int,
+) -> TermUnitRes = match check_descent_param(scc, member_param) {
+  #err(e) -> #err(e),
+  #ok -> loop edge_idx {
+    initial .err: TermUnitRes = #ok;
+    while term_ok(err) && edge_idx < scc.call_edges.len;
+    edge = scc.call_edges[edge_idx] else #outOfBounds -> term_call_edge_default();
+    if !has_strict_structural_edge(edge, member_param) {
+      err' = #err(#missingStrictStructuralEdge(edge_idx, member_param));
+    };
+  }.err,
+};
+
+/// Returns `true` iff [se] origin and [witness] kind agree (`NumericDiff` with linear decrease,
+/// `NumericDiv(d)` with constant halving by the same `d`).
+///
+/// ## Params
+/// - [se]: size edge.
+/// - [witness]: numeric witness bound to the slot.
+///
+/// ## Returns
+/// `true` iff compatible.
+local origin_matches_witness(se: TermSizeEdge, witness: NumericEdgeWitness) -> bool = match se.origin {
+  #numericDiff -> match witness {
+    #linearDecrease(_) -> true,
+    #constantHalving(_) -> false,
+    #weakNonIncrease(_) -> false,
+  },
+  #numericDiv(d) -> match witness {
+    #constantHalving(h) -> d == h.divisor,
+    #linearDecrease(_) -> false,
+    #weakNonIncrease(_) -> false,
+  },
+  #structuralSubterm -> false,
+};
+
+/// Returns `true` iff [edge] is a member-0 self call carrying a strict numeric size edge on [member_param]
+/// whose origin agrees with [witness].
+///
+/// ## Params
+/// - [edge]: call edge.
+/// - [member_param]: descending parameter index.
+/// - [witness]: numeric witness bound to `(member_param, member_param)`.
+///
+/// ## Returns
+/// `true` iff such a size edge exists.
+local has_matching_numeric_edge(edge: TermCallEdge, member_param: int, witness: NumericEdgeWitness) -> bool {
+  def_se = TermSizeEdge(src_param: 0, dst_param: 0, rel: #weak, origin: #numericDiff);
+  edge.caller == 0
+    && edge.callee == 0
+    && loop i {
+      initial .hit = false;
+      while !hit && i < edge.edges.len;
+      se = edge.edges[i] else #outOfBounds -> def_se;
+      strict = match se.rel { #strict -> true, #weak -> false };
+      hit' = se.src_param == member_param
+        && se.dst_param == member_param
+        && strict
+        && origin_matches_witness(se, witness);
+    }.hit
+}
+
+/// Catalog entry 3: every call edge carries a strict numeric witness on [member_param] whose floor equals
+/// [lower_bound].
+///
+/// ## Params
+/// - [scc]: SCC certificate.
+/// - [member_param]: descending parameter index on member 0.
+/// - [lower_bound]: claimed finite lower bound.
+///
+/// ## Returns
+/// `#ok` or the first failure.
+verify_numeric_descent(
+  scc: TerminationSccCert,
+  member_param: int,
+  lower_bound: int,
+) -> TermUnitRes = match check_descent_param(scc, member_param) {
+  #err(e) -> #err(e),
+  #ok -> loop edge_idx {
+    initial .err: TermUnitRes = #ok;
+    while term_ok(err) && edge_idx < scc.call_edges.len;
+    edge = scc.call_edges[edge_idx] else #outOfBounds -> term_call_edge_default();
+    ow = term_call_edge_numeric_witness_for(edge, member_param, member_param);
+    if !ow.has || !has_matching_numeric_edge(edge, member_param, ow.val) {
+      err' = #err(#missingNumericWitness(edge_idx));
+    } else {
+      err' = verify_strict_numeric_edge_witness(#some(lower_bound), ow.val);
+    };
+  }.err,
+};
+
+/// Catalog entry 4: every combinator site has a finite receiver and a total body.
+///
+/// ## Params
+/// - [sites]: combinator site witnesses.
+///
+/// ## Returns
+/// `#ok` or the first failure.
+verify_finite_combinators(sites: [CombinatorSiteWitness]) -> TermUnitRes {
+  def_s = CombinatorSiteWitness(is_finite_receiver: true, body_is_total: true);
+  if sites.len == 0 { #err(#emptyCombinatorSites) } else {
+    loop site_idx {
+      initial .err: TermUnitRes = #ok;
+      while term_ok(err) && site_idx < sites.len;
+      site = sites[site_idx] else #outOfBounds -> def_s;
+      if !site.is_finite_receiver {
+        err' = #err(#nonFiniteCombinator(site_idx));
+      } else if !site.body_is_total {
+        err' = #err(#nonTotalCombinatorBody(site_idx));
+      };
+    }.err
+  }
+}
+
+/// Checks one loop witness (`verify_bounded_loops` loop body).
+///
+/// ## Params
+/// - [loop_idx]: loop index for error reporting.
+/// - [lp]: loop witness.
+///
+/// ## Returns
+/// `#ok` or the failure for this loop.
+local verify_one_loop(loop_idx: int, lp: LoopWitnessKind) -> TermUnitRes = match lp {
+  #finiteFor(domain_is_finite) -> if domain_is_finite then #ok else #err(#nonFiniteForDomain(loop_idx)),
+  #numericVariant(nv) -> if !nv.initialized || !nv.not_shadowed {
+    #err(#shadowedOrUninitializedLoopVariant(loop_idx))
+  } else { verify_strict_numeric_edge_witness(#some(nv.floor_bound), nv.witness) },
+  #finiteFix(height) -> {
+    // Either witness form needs a positive count to bound the fixpoint iteration.
+    positive = match height {
+      #finiteDomain(max_height) -> max_height >= 1,
+      #invariantJoin(invariant_operands) -> invariant_operands >= 1,
+    };
+    if positive then #ok else #err(#nonFiniteFixHeight(loop_idx))
+  },
+};
+
+/// Catalog entry 5: a non-empty list of loop witnesses, each valid.
+///
+/// ## Params
+/// - [loops]: loop witnesses.
+///
+/// ## Returns
+/// `#ok` or the first failure.
+verify_bounded_loops(loops: [LoopWitnessKind]) -> TermUnitRes {
+  if loops.len == 0 { #err(#emptyLoopObligations) } else {
+    loop loop_idx {
+      initial .err: TermUnitRes = #ok;
+      while term_ok(err) && loop_idx < loops.len;
+      lp: LoopWitnessKind = loops[loop_idx] else #outOfBounds -> #finiteFor(true);
+      err' = verify_one_loop(loop_idx, lp);
+    }.err
+  }
+}
+
+/// Checks every member measure for canonical form (`check_affine_measure` per member).
+///
+/// ## Params
+/// - [scc]: SCC certificate.
+/// - [member_measures]: one measure per member.
+///
+/// ## Returns
+/// `#ok` or the first malformed measure.
+local check_member_measures(
+  scc: TerminationSccCert,
+  member_measures: [AffineMeasure],
+) -> TermUnitRes = loop idx {
+  initial .err: TermUnitRes = #ok;
+  while term_ok(err) && idx < scc.members.len;
+  m = scc.members[idx] else #outOfBounds -> termination_member_default();
+  aff = member_measures[idx] else #outOfBounds -> affine_measure_default();
+  err' = check_affine_measure(idx, aff, m.param_count);
+}.err;
+
+/// Checks one measure call witness: floor on the caller, strict decrease to the callee.
+///
+/// ## Params
+/// - [scc]: SCC certificate.
+/// - [member_measures]: one measure per member.
+/// - [w]: call witness (its edge index is already range-checked).
+///
+/// ## Returns
+/// `#ok` or the first Farkas replay failure.
+local check_measure_call(
+  scc: TerminationSccCert,
+  member_measures: [AffineMeasure],
+  w: MeasureCallWitness,
+) -> TermUnitRes {
+  edge = scc.call_edges[w.call_edge_idx] else #outOfBounds -> term_call_edge_default();
+  mu = member_measures[edge.caller] else #outOfBounds -> affine_measure_default();
+  mv = member_measures[edge.callee] else #outOfBounds -> affine_measure_default();
+  caller = scc.members[edge.caller] else #outOfBounds -> termination_member_default();
+  match verify_measure_floor_witness(mu, w.floor) {
+    #err(e) -> #err(e),
+    #ok -> verify_measure_decrease_witness(mu, caller.param_count, edge.callee, mv, w.decrease),
+  }
+}
+
+/// Explicit `@measure`: canonical measures for every member and exactly one valid Farkas witness pair per
+/// call edge.
+///
+/// ## Params
+/// - [scc]: SCC certificate.
+/// - [member_measures]: one measure per member.
+/// - [call_witnesses]: per-edge witnesses.
+///
+/// ## Returns
+/// `#ok` or the first failure.
+verify_explicit_measure(
+  scc: TerminationSccCert,
+  member_measures: [AffineMeasure],
+  call_witnesses: [MeasureCallWitness],
+) -> TermUnitRes {
+  def_ob = linear_obligation_default();
+  def_w = MeasureCallWitness(call_edge_idx: 0, floor: def_ob, decrease: def_ob);
+  n_edges = scc.call_edges.len;
+  if n_edges == 0 { #err(#missingCallEdgesForRecursiveProof) } else if member_measures.len
+    != scc.members.len { #err(#measureCountMismatch(scc.members.len, member_measures.len)) } else {
+    match check_member_measures(scc, member_measures) {
+      #err(e) -> #err(e),
+      #ok -> {
+        st = loop i {
+          initial .covered = fill_bools(n_edges, false);
+          initial .err: TermUnitRes = #ok;
+          while term_ok(err) && i < call_witnesses.len;
+          w = call_witnesses[i] else #outOfBounds -> def_w;
+          eidx = w.call_edge_idx;
+          // An out-of-range or repeated edge index is reported as a missing witness.
+          if eidx >= n_edges || get_bool(covered, eidx, true) {
+            err' = #err(#missingMeasureWitness(eidx));
+          } else {
+            covered' = set_bool(covered, eidx, true);
+            err' = check_measure_call(scc, member_measures, w);
+          };
+        };
+        // Every call edge must be covered by exactly one witness.
+        first_gap = loop j {
+          initial .gap = -1;
+          while gap < 0 && j < n_edges;
+          if !get_bool(st.covered, j, false) {
+            gap' = j;
+          };
+        }.gap;
+        if !term_ok(st.err) then st.err else if first_gap >= 0 then #err(
+          #missingMeasureWitness(first_gap),
+        ) else #ok
+      },
+    }
+  }
+}

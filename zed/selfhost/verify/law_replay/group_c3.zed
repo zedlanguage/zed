@@ -1,0 +1,332 @@
+//! Group C3 law replay (Laws 16-18): `FailureBubbling`, `ElseRecovery`, and `ConditionalCommuting`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_c3.rs
+//!
+//! Implements Law 16 (`replay_failure_bubbling`) and Law 17 (`replay_else_recovery`), and delegates Law 18
+//! (`replay_conditional_commuting`) to `verify.law_replay.group_c3_commute` so every file stays strictly
+//! under 500 lines.
+
+import intern.interner.{SymId};
+
+import verify.law_replay.clone.{inline_region_into};
+
+import verify.law_replay.group_c3_commute.{replay_conditional_commuting_impl};
+
+import verify.law_replay.group_util.{node_opt, region_opt};
+
+import verify.law_replay.guards.{is_pure_total_region, region_cannot_fail, value_non_atom_pure};
+
+import verify.law_replay.guards_bounds.{is_hard_bubbling_boundary};
+
+import verify.law_replay.guards_core.{static_failure_atom};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_mark_covered,
+  replay_batch_mark_dead,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of};
+
+import verify.law_replay.keypath.{else_arms_arr, node_inputs_arr, node_outputs_arr};
+
+import zir.arr.{concat_ints};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+/// First static failure-atom operand discovered on a candidate bubbling node.
+///
+/// ## Fields
+/// - [idx]: Operand position inside `inputs`.
+/// - [val]: Resolved `ValueId` carrying the failure atom.
+/// - [sym]: Interned failure atom [SymId].
+local struct FailOperand { idx: int, val: int, sym: SymId }
+
+/// Snapshot of one matched `#elseHandle` candidate before replay rewrites begin.
+///
+/// ## Fields
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: `ElseHandle` `NodeId`.
+/// - [body]: Guarded body `RegionId`.
+/// - [arms]: Pool span of [ElseArm] handlers.
+/// - [default_arm]: Optional fallback handler region.
+local struct ElseCandidate { rid: int, nid: int, body: int, arms: IdSpan, default_arm: OptRegionId }
+
+/// Law 16 (`FailureBubbling`): `strict_op(..., #fail, ...) == #fail`, strictly stopping at all 10 hard
+/// boundaries of `design/03-02 §2.6`.
+///
+/// Mirrors `group_c3::replay_failure_bubbling`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_failure_bubbling(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  matched = b.matched_nodes;
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < matched.len;
+    nid = matched[i] else #outOfBounds -> -1;
+    st' = if replay_batch_can_fire_one(st.batch, nid) then try_bubble_failure_one(st, idx, nid) else st;
+    st
+  }
+}
+
+/// Finds the first resolved operand in [inputs] that statically produces a failure atom.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+/// - [inputs]: Node input `ValueId` list.
+///
+/// ## Returns
+/// `#some(FailOperand)` or `#none`.
+local find_first_fail_operand(m: ZirModule, idx: ReplayIndex, b: ReplayBatch, inputs: [int]) -> #some(
+  FailOperand,
+)
+  | #none = loop i {
+  initial found: #some(FailOperand) | #none = #none;
+  while i < inputs.len && found is #none;
+  v = inputs[i] else #outOfBounds -> -1;
+  rv = replay_batch_resolve(b, v);
+  found' = match static_failure_atom(m, idx, rv) {
+    #some(sym) -> #some(FailOperand(idx: i, val: rv, sym:)),
+    #none -> found,
+  };
+  found
+};
+
+/// Checks that every sibling operand other than [fail] is pure non-atom or an identical bare failure atom.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+/// - [inputs]: Node input `ValueId` list.
+/// - [fail]: Matched [FailOperand].
+/// - [fail_is_bare]: `true` when [fail] is a bare `#const(#atom)` rather than `#atomWrap`.
+///
+/// ## Returns
+/// `true` iff all sibling operands are safe for bubbling.
+local siblings_safe_for_bubbling(
+  m: ZirModule,
+  idx: ReplayIndex,
+  b: ReplayBatch,
+  inputs: [int],
+  fail: FailOperand,
+  fail_is_bare: bool,
+) -> bool = loop j {
+  initial ok = true;
+  while j < inputs.len && ok;
+  if j != fail.idx {
+    v = inputs[j] else #outOfBounds -> -1;
+    rv = replay_batch_resolve(b, v);
+    ok' = value_non_atom_pure(m, idx, rv) || fail_is_bare && is_bare_const_atom(m, idx, rv, fail.sym);
+  };
+  ok
+};
+
+/// Attempts Law 16 failure bubbling on a single matched node [nid].
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local try_bubble_failure_one(st: BatchModOut, idx: ReplayIndex, nid: int) -> BatchModOut {
+  m = st.module;
+  outputs = node_outputs_arr(m, nid);
+  inputs = node_inputs_arr(m, nid);
+  if outputs.len != 1 { st } else {
+    match find_first_fail_operand(m, idx, st.batch, inputs) {
+      #none -> st,
+      #some(fail) -> {
+        fail_is_bare = is_bare_const_atom(m, idx, fail.val, fail.sym);
+        siblings_ok = siblings_safe_for_bubbling(m, idx, st.batch, inputs, fail, fail_is_bare);
+        if is_hard_bubbling_boundary(m, idx, nid, fail.idx) || !siblings_ok { st } else {
+          out0 = outputs[0] else #outOfBounds -> -1;
+          b1 = replay_batch_substitute(st.batch, out0, fail.val);
+          b2 = replay_batch_mark_covered(replay_batch_mark_dead(b1, nid), nid);
+          st with { batch = b2 }
+        }
+      },
+    }
+  }
+}
+
+/// Returns `true` iff [v] is a bare constant atom equal to [sym].
+///
+/// Mirrors `group_c3::is_bare_const_atom`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [v]: Candidate `ValueId`.
+/// - [sym]: Expected atom [SymId].
+///
+/// ## Returns
+/// `true` iff `const_of(v) == #atom(sym)`.
+local is_bare_const_atom(m: ZirModule, idx: ReplayIndex, v: int, sym: SymId) -> bool {
+  match replay_index_const_of(idx, m, v) { #some(#atom(s)) -> s.raw == sym.raw, _ -> false }
+}
+
+/// Law 17 (`ElseRecovery`): `(#a else #a -> d) == d` and `(v else ...) == v` when `body` is provably pure and
+/// cannot fail.
+///
+/// Mirrors `group_c3::replay_else_recovery`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_else_recovery(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  cands = loop k {
+    initial acc: [ElseCandidate] = [];
+    while k < b.matched_nodes.len;
+    nid = b.matched_nodes[k] else #outOfBounds -> -1;
+    acc' = match node_opt(m, nid) {
+      #some(n) -> match n.kind {
+        #elseHandle(body, arms, default_arm) -> acc.push(
+          ElseCandidate(rid: n.region, nid:, body:, arms:, default_arm:),
+        ),
+        _ -> acc,
+      },
+      #none -> acc,
+    };
+    acc
+  };
+  empty_cand = ElseCandidate(rid: -1, nid: -1, body: -1, arms: IdSpan(start: 0, len: 0), default_arm: #none);
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < cands.len;
+    cand = cands[i] else #outOfBounds -> empty_cand;
+    st' = if replay_batch_can_fire_one(st.batch, cand.nid) then try_else_recovery_one(st, idx, cand) else st;
+    st
+  }
+}
+
+/// Resolves the handler `RegionId` matching failure atom [sym] in [arms], falling back to [default_arm].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [arms]: Pool span of [ElseArm] handlers.
+/// - [default_arm]: Optional fallback handler region.
+/// - [sym]: Raised static failure atom [SymId].
+///
+/// ## Returns
+/// `#some(handler_rid)` or `#none`.
+local find_else_handler(m: ZirModule, arms: IdSpan, default_arm: OptRegionId, sym: SymId) -> #some(int)
+  | #none {
+  arm_list = else_arms_arr(m, arms);
+  found = loop i {
+    initial h: #some(int) | #none = #none;
+    while i < arm_list.len && h is #none;
+    a = arm_list[i] else #outOfBounds -> ElseArm(atom: SymId(raw: 0), handler: -1);
+    if a.atom.raw == sym.raw {
+      h' = #some(a.handler);
+    };
+    h
+  };
+  match found {
+    #some(hr) -> #some(hr),
+    #none -> match default_arm { #some(dr) -> #some(dr), #none -> #none },
+  }
+}
+
+/// Attempts Law 17 recovery on one `#elseHandle` node.
+///
+/// Mirrors `group_c3::try_else_recovery_one`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [cand]: Candidate [ElseCandidate].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local try_else_recovery_one(st: BatchModOut, idx: ReplayIndex, cand: ElseCandidate) -> BatchModOut {
+  m = st.module;
+  inputs = node_inputs_arr(m, cand.nid);
+  outputs = node_outputs_arr(m, cand.nid);
+  body_res: [int] = match region_opt(m, cand.body) { #some(r) -> r.results, #none -> [] };
+  handler_opt: #some(int) | #none = if is_pure_total_region(m, idx, cand.body) && body_res.len == 1 {
+    r0 = body_res[0] else #outOfBounds -> -1;
+    match static_failure_atom(m, idx, r0) {
+      #some(sym) -> find_else_handler(m, cand.arms, cand.default_arm, sym),
+      #none -> #none,
+    }
+  } else { #none };
+  match handler_opt {
+    #some(h_rid) -> {
+      b_inl = inline_region_into(st.batch, m, idx, cand.body, cand.rid, #some(cand.nid), inputs);
+      b_res0 = b_inl.results[0] else #outOfBounds -> -1;
+      h_args = concat_ints([b_res0], inputs);
+      h_inl = inline_region_into(b_inl.batch, b_inl.module, idx, h_rid, cand.rid, #some(cand.nid), h_args);
+      h_st = BatchModOut(batch: h_inl.batch, module: h_inl.module);
+      finish_else_elim(h_st, cand.nid, outputs, h_inl.results)
+    },
+    #none -> if region_cannot_fail(m, idx, cand.body) {
+      b_inl = inline_region_into(st.batch, m, idx, cand.body, cand.rid, #some(cand.nid), inputs);
+      b_st = BatchModOut(batch: b_inl.batch, module: b_inl.module);
+      finish_else_elim(b_st, cand.nid, outputs, b_inl.results)
+    } else { st },
+  }
+}
+
+/// Substitutes [outputs] with [repls], retires [nid], and marks [nid] covered.
+///
+/// Mirrors `group_c3::finish_else_elim`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [nid]: Eliminated `ElseHandle` `NodeId`.
+/// - [outputs]: Original output `ValueId`s.
+/// - [repls]: Replacement `ValueId`s.
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local finish_else_elim(st: BatchModOut, nid: int, outputs: [int], repls: [int]) -> BatchModOut {
+  b1 = loop j {
+    initial bb = st.batch;
+    while j < outputs.len && j < repls.len;
+    ov = outputs[j] else #outOfBounds -> -1;
+    nv = repls[j] else #outOfBounds -> -1;
+    bb' = replay_batch_substitute(bb, ov, nv);
+    bb
+  };
+  b2 = replay_batch_mark_covered(replay_batch_mark_dead(b1, nid), nid);
+  st with { batch = b2 }
+}
+
+/// Law 18 (`ConditionalCommuting`): Constant-condition `Gamma` elimination and strict pure context `E[_]`
+/// commuting into a 2-branch `Gamma`.
+///
+/// Mirrors `group_c3::replay_conditional_commuting`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_conditional_commuting(
+  m: ZirModule,
+  idx: ReplayIndex,
+  b: ReplayBatch,
+) -> BatchModOut = replay_conditional_commuting_impl(m, idx, b);

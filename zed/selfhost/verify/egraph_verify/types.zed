@@ -1,0 +1,252 @@
+//! Core proof-step, law-flag, trace-preservation witness, and [EGraphCert] container types for
+//! `verify.egraph_verify`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/types.rs 1-to-1. Digest-stamping builders (`egraph_cert_new`,
+//! `egraph_cert_with_*`) live in `egraph_verify.codec` so the module dependency graph stays strictly acyclic.
+
+import verify.egraph_verify.term.{CertNode, CertSort};
+
+import hash.digest.{Digest};
+
+import zir.ddg_rank.{VersionRank};
+
+/// `@cryptosafe` safety classification attached to a rewrite justification.
+///
+/// ## Variants
+/// - [#crsSecretSafe]: DIT-preserving, branch-free on public and secret values (`0`).
+/// - [#crsPublicOnly]: refused on any secret-tainted term (`1`).
+/// - [#crsEliminatesWipe]: eliminates a `Wipe` barrier; refused on wipe/secret terms (`2`).
+type CertRewriteSafety = #crsSecretSafe | #crsPublicOnly | #crsEliminatesWipe;
+
+/// Bitmask of proof-enablement law flags authorized for an [EGraphCert].
+///
+/// ## Fields
+/// - [bits]: validated 4-bit bitmask (`0..=15`).
+struct CertLawFlags { bits: int }
+
+/// Structural match-time guard on a caller-authorized custom rule.
+///
+/// ## Variants
+/// - [#crgAlways]: no carrier/wipe restriction beyond safety and flags.
+/// - [#crgNonFloatClass]: only fires on non-float-tainted terms.
+/// - [#crgFloatClassOnly]: only fires on float-tainted terms.
+/// - [#crgNoWipeInMatched]: refuses when any matched term carries a `Wipe` barrier.
+type CertRuleGuard = #crgAlways | #crgNonFloatClass | #crgFloatClassOnly | #crgNoWipeInMatched;
+
+/// Payload for `#cjRule`.
+///
+/// ## Fields
+/// - [rule_id]: stable deterministic rule ID.
+/// - [forward]: `true` for `lhs -> rhs`, `false` for reverse.
+/// - [safety]: claimed `@cryptosafe` safety class.
+struct JustRule { rule_id: int, forward: bool, safety: CertRewriteSafety }
+
+/// Payload for `#cjConstantFold`.
+///
+/// ## Fields
+/// - [forward]: `true` when `lhs` folds to `rhs`.
+/// - [safety]: claimed `@cryptosafe` safety class.
+struct JustConstFold { forward: bool, safety: CertRewriteSafety }
+
+/// Atomic justification for one proved equality [CertStep] (`lhs == rhs`).
+///
+/// ## Variants
+/// - [#cjReflexivity]: structural reflexivity (`lhs == rhs`).
+/// - [#cjRule(JustRule)]: equational application of a trusted built-in or custom rule.
+/// - [#cjConstantFold(JustConstFold)]: exact constant fold or `PublicOnly` AC annihilation.
+/// - [#cjAcCanonicalize(bool)]: AC flattening/permutation/identity/idempotence (`forward`).
+/// - [#cjCongruence(int array)]: structural congruence with one child proof index per child.
+/// - [#cjChain(int array)]: transitive chain of `>= 2` strictly earlier step indices.
+type CertJustification = #cjReflexivity
+  | #cjRule(JustRule)
+  | #cjConstantFold(JustConstFold)
+  | #cjAcCanonicalize(bool)
+  | #cjCongruence([int])
+  | #cjChain([int]);
+
+/// One machine-checkable equational proof step establishing `lhs == rhs`.
+///
+/// ## Fields
+/// - [lhs]: left-hand `CertTermId`.
+/// - [rhs]: right-hand `CertTermId`.
+/// - [justification]: atomic proof justification.
+struct CertStep { lhs: int, rhs: int, justification: CertJustification }
+
+/// Exact ZIR [VersionRank] preservation binding across an e-graph rewrite.
+///
+/// ## Fields
+/// - [after_value]: post-rewrite SSA `ValueId`.
+/// - [before_value]: pre-rewrite provenance SSA `ValueId`.
+/// - [expected_rank]: exact preserved [VersionRank].
+struct VersionPreservationEntry { after_value: int, before_value: int, expected_rank: VersionRank }
+
+/// Witness certifying exact `VersionRank` and DDG Tiers 1-3 `TraceOrderCert` preservation.
+///
+/// ## Fields
+/// - [before_module_alpha_hash]: α-invariant digest of pre-rewrite `ZirModule`.
+/// - [before_trace_cert_digest]: canonical digest of pre-rewrite `TraceOrderCert`.
+/// - [after_module_alpha_hash]: α-invariant digest of post-rewrite `ZirModule`.
+/// - [after_trace_cert_digest]: canonical digest of post-rewrite `TraceOrderCert`.
+/// - [preserved_versions]: strictly ascending (by `after_value`) preservation table.
+struct TraceOrderPreservationWitness {
+  before_module_alpha_hash: Digest,
+  before_trace_cert_digest: Digest,
+  after_module_alpha_hash: Digest,
+  after_trace_cert_digest: Digest,
+  preserved_versions: [VersionPreservationEntry],
+}
+
+/// Optional [TraceOrderPreservationWitness].
+type OptTraceWitness = #none | #some(TraceOrderPreservationWitness);
+
+/// One `(var_id, sort)` carrier sort declaration entry.
+///
+/// ## Fields
+/// - [var_id]: variable index.
+/// - [sort]: declared [CertSort].
+struct VarSortEntry { var_id: int, sort: CertSort }
+
+/// Self-contained compact union-explanation proof certificate verified by `egraph_verify`.
+///
+/// ## Fields
+/// - [terms]: strictly post-ordered DAG-shared term arena.
+/// - [initial_root]: root `CertTermId` before rewriting.
+/// - [final_root]: root `CertTermId` after rewriting.
+/// - [secret_vars]: strictly ascending unique `@cryptosafe` secret variable ids.
+/// - [secret_roots]: strictly ascending unique `@cryptosafe` secret term handles.
+/// - [active_flags]: active proof-enablement law flags.
+/// - [steps]: ordered equational proof steps deriving `initial_root == final_root`.
+/// - [trace_preservation]: optional ZIR trace-order preservation witness.
+/// - [var_sorts]: strictly ascending unique `(var_id, CertSort)` declarations.
+/// - [cert_digest]: framed `Domain::Cert` BLAKE3-256 digest over payload fields.
+struct EGraphCert {
+  terms: [CertNode],
+  initial_root: int,
+  final_root: int,
+  secret_vars: [int],
+  secret_roots: [int],
+  active_flags: CertLawFlags,
+  steps: [CertStep],
+  trace_preservation: OptTraceWitness,
+  var_sorts: [VarSortEntry],
+  cert_digest: Digest,
+}
+
+/// Encodes [s] as its canonical wire tag (`0`, `1`, or `2`).
+///
+/// ## Params
+/// - [s]: rewrite safety class.
+///
+/// ## Returns
+/// Tag in `0..=2`.
+safety_tag(s: CertRewriteSafety) -> int = match s {
+  #crsSecretSafe -> 0,
+  #crsPublicOnly -> 1,
+  #crsEliminatesWipe -> 2,
+};
+
+/// Decodes a canonical tag byte (`0..=2`) into [CertRewriteSafety].
+///
+/// ## Params
+/// - [tag]: candidate tag byte.
+///
+/// ## Returns
+/// `#some(safety)` or `#none`.
+safety_from_tag(tag: int) -> #none | #some(CertRewriteSafety) = match tag {
+  0 -> #some(#crsSecretSafe),
+  1 -> #some(#crsPublicOnly),
+  2 -> #some(#crsEliminatesWipe),
+  _ -> #none,
+};
+
+/// Returns the stricter (maximum) of two [CertRewriteSafety] classifications.
+///
+/// ## Params
+/// - [a]: first safety class.
+/// - [b]: second safety class.
+///
+/// ## Returns
+/// More restrictive of [a] and [b].
+safety_max(a: CertRewriteSafety, b: CertRewriteSafety) -> CertRewriteSafety = if safety_tag(a)
+  >= safety_tag(b) then a else b;
+
+/// Bit `1 << 0` (`1`): exact unbounded-integer ring laws.
+///
+/// ## Returns
+/// `1`.
+flag_exact_integer_bit() -> int = 1;
+
+/// Bit `1 << 1` (`2`): exact Boolean, bitwise, and `ctselect` laws.
+///
+/// ## Returns
+/// `2`.
+flag_exact_boolean_bitwise_bit() -> int = 2;
+
+/// Bit `1 << 2` (`4`): explicit `@approx` / `#reals` IEEE float rewrite opt-in.
+///
+/// ## Returns
+/// `4`.
+flag_approx_or_reals_bit() -> int = 4;
+
+/// Bit `1 << 3` (`8`): explicit distributive expansion law.
+///
+/// ## Returns
+/// `8`.
+flag_distributive_bit() -> int = 8;
+
+/// Mask of all valid law-flag bits (`15`).
+///
+/// ## Returns
+/// `15`.
+flag_valid_mask() -> int = 15;
+
+/// Returns the empty [CertLawFlags] (`0`).
+///
+/// ## Returns
+/// Empty law flags.
+law_flags_empty() -> CertLawFlags = CertLawFlags(bits: 0);
+
+/// Returns default exact algebraic law flags (`EXACT_INTEGER | EXACT_BOOLEAN_BITWISE = 3`).
+///
+/// ## Returns
+/// Default exact law flags.
+law_flags_exact_default() -> CertLawFlags = CertLawFlags(bits: 3);
+
+/// Returns [CertLawFlags] with all valid bits enabled (`15`).
+///
+/// ## Returns
+/// Full law flags.
+law_flags_all() -> CertLawFlags = CertLawFlags(bits: 15);
+
+/// Constructs a validated [CertLawFlags], returning `#none` if unknown bits are set.
+///
+/// ## Params
+/// - [raw]: raw byte bitmask.
+///
+/// ## Returns
+/// `#some(flags)` when `raw & ~0x0f == 0`, otherwise `#none`.
+law_flags_from_bits(raw: int) -> #none | #some(CertLawFlags) {
+  if raw >= 0 && bitAnd(raw, flag_valid_mask()) == raw { #some(CertLawFlags(bits: raw)) } else { #none }
+}
+
+/// Returns `true` when every bit in [mask] is set in [flags].
+///
+/// ## Params
+/// - [flags]: active law flags.
+/// - [mask]: required bitmask.
+///
+/// ## Returns
+/// `true` iff `(flags.bits & mask) == mask`.
+law_flags_contains(flags: CertLawFlags, mask: int) -> bool = bitAnd(flags.bits, mask) == mask;
+
+/// Returns a copy of [flags] with [mask] bits enabled (masked to valid bits).
+///
+/// ## Params
+/// - [flags]: base law flags.
+/// - [mask]: bits to enable.
+///
+/// ## Returns
+/// Updated [CertLawFlags].
+law_flags_with_bits(flags: CertLawFlags, mask: int) -> CertLawFlags = CertLawFlags(
+  bits: bitAnd(bitOr(flags.bits, mask), flag_valid_mask()),
+);

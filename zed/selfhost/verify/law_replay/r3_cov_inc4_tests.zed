@@ -1,0 +1,459 @@
+//! Unit tests for `incremental_commit`, `incremental_edits`, and `incremental` Tier-1/2/3 negative paths.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/r3_cov_inc4_tests.rs
+
+import hash.digest.{Digest, digest_zero};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+
+import verify.cert.{LawJust, RewriteStep};
+
+import verify.domain_fact.{DomainFactRes};
+
+import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
+
+import verify.law_replay.error.{LawReplayError, law_replay_context_strict};
+
+import verify.law_replay.incremental.{apply_law_step, incremental_new, incremental_verify_domain_fact};
+
+import verify.law_replay.incremental_commit.{commit_batch};
+
+import verify.law_replay.incremental_edits.{apply_in_place_edits, refresh_tier1_purity};
+
+import verify.law_replay.incremental_state.{IncrementalReplayState};
+
+import verify.law_replay.index_batch.{replay_batch_mark_dead, replay_batch_new, replay_batch_substitute};
+
+import verify.law_replay.index_emit.{replay_batch_emit_const, replay_batch_emit_node, replay_batch_emit_prim};
+
+import verify.law_replay.keypath.{emit_site_before};
+
+import verify.law_replay.r3_cov_inc_helpers.{
+  bad_linear_witness,
+  bit_if,
+  domain_step,
+  f_arr_int,
+  f_int,
+  hash_mod_ok,
+  mod_set_node_kind,
+  sp,
+  tb_const,
+  tb_entry,
+  tb_finish,
+  tb_func,
+  tb_lambda,
+  tb_new,
+  tb_prim,
+  tb_region,
+  tb_results,
+};
+
+import zir.arr.{get_int};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{ValueKeyPath, keypath_from_steps, origin_new};
+
+import zir.remap.{NodeRemapInfo, ZirReindexMeta};
+
+/// Fixture for Block 3 Tier-1 rejection and in-place edit tests.
+local struct Inc4Mod3 {
+  m: ZirModule,
+  ok: bool,
+  r0: int,
+  p0: int,
+  c0n: int,
+  c0: int,
+  c1n: int,
+  c1: int,
+  an: int,
+  bn: int,
+  bv: int,
+}
+
+/// Fixture for Block 4 unreached frontier and `translate_matched` error tests.
+local struct Inc4Mod4 {
+  m: ZirModule,
+  ok: bool,
+  r: int,
+  z1: int,
+  un1: int,
+  uv1: int,
+  un2: int,
+  ua: int,
+  ub: int,
+  rv: int,
+  lr2: int,
+  ln: int,
+  lv: int,
+}
+
+/// Returns `true` iff replay state result is `#ok(_)`.
+local st_ok(r: #ok(IncrementalReplayState) | #err(LawReplayError)) -> bool = match r {
+  #ok(_) -> true,
+  #err(_) -> false,
+};
+
+/// Returns `true` iff replay state result is `#err(_)`.
+local st_err(r: #ok(IncrementalReplayState) | #err(LawReplayError)) -> bool = match r {
+  #ok(_) -> false,
+  #err(_) -> true,
+};
+
+/// Returns `true` iff domain-fact result is `#err(_)`.
+local df_err(r: DomainFactRes) -> bool = match r { #ok -> false, #err(_) -> true };
+
+/// Appends [nid] onto `st.value_users[vid]` safely.
+local push_val_user(st: IncrementalReplayState, vid: int, nid: int) -> IncrementalReplayState = if vid < 0
+  || vid >= st.value_users.len { st } else {
+  cur: [int] = st.value_users[vid] else #outOfBounds -> [];
+  empty_uu: [[int]] = [];
+  st with { value_users = st.value_users.set(vid, cur.push(nid)) else #outOfBounds -> empty_uu }
+};
+
+/// Block 1: Two-function Tier-2 root commit + `use_raw_ids` false/true OOB and domain-fact errors.
+cov_inc4_tier2_root_and_raw_mode() -> bool {
+  (i1, f0) = interner_intern(interner_new(), "ic_f0");
+  (i2, f1) = interner_intern(i1, "ic_f1");
+  (interner, fld) = interner_intern(i2, "k");
+  (t1, id0, r0, p0) = tb_func(tb_new(), f0, [f_int()], true);
+  t2 = tb_entry(t1, id0);
+  (t3, _, c0) = tb_const(t2, r0, #int(0), f_int());
+  (t4, an, av) = tb_prim(t3, r0, #add, [get_int(p0, 0, 0), c0], f_int());
+  t5 = tb_results(t4, r0, [av]);
+  (t6, _, r1, p1) = tb_func(t5, f1, [f_int()], true);
+  t7 = tb_results(t6, r1, [get_int(p1, 0, 0)]);
+  m0 = tb_finish(t7);
+  kp = ValueKeyPath(
+    value: c0,
+    source: #none,
+    transform: #root,
+    keypath: keypath_from_steps([#field(fld)]),
+    origin: origin_new(#none, sp()),
+  );
+  m = m0 with { keypaths = m0.keypaths.push(kp) };
+  (h, h_ok) = hash_mod_ok(m, interner);
+  st = incremental_new(m, h, interner);
+  em = replay_batch_emit_const(
+    replay_batch_new(st.module, [an], [an], [1]),
+    st.module,
+    emit_site_before(r0, an, sp()),
+    #int(7),
+    f_int(),
+  );
+  bt = replay_batch_mark_dead(replay_batch_substitute(em.batch, av, em.vid), an);
+  match commit_batch(st with { module = em.module }, bt, #identityReindex, 0, interner) {
+    #err(_) -> false,
+    #ok(st1) -> {
+      st2 = st1 with { use_raw_ids = false };
+      oob = RewriteStep(
+        before: st2.current_digest,
+        after: st2.current_digest,
+        matched: [999],
+        justification: #justLaw(LawJust(law_id: #identityReindex, side: #none)),
+      );
+      err1 = st_err(apply_law_step(st2, oob, 1, interner, law_replay_context_strict()));
+      st3 = st2 with { use_raw_ids = true };
+      bad_lw = bad_linear_witness();
+      dfs = domain_step(st3.current_digest, st3.current_digest, [0], #boundsCheck, bad_lw);
+      err2 = df_err(incremental_verify_domain_fact(st3, dfs, #boundsCheck, bad_lw, 0));
+      t7.ok && h_ok && err1 && err2
+    },
+  }
+}
+
+/// Block 2: Tier-2 & Tier-3 multi-use Unique downgrades plus bad anchor and OOB value errors.
+cov_inc4_tier2_tier3_unique_and_errors() -> bool {
+  (i1, f0) = interner_intern(interner_new(), "ic_f0");
+  (i2, f1) = interner_intern(i1, "ic_f1");
+  (interner, fld) = interner_intern(i2, "k");
+  uniq_arr = f_arr_int() with { alias = #unique };
+  (t1, id0, r0, _) = tb_func(tb_new(), f0, [], true);
+  t2 = tb_entry(t1, id0);
+  (t3, _, c0) = tb_const(t2, r0, #int(0), f_int());
+  (t4, _, u1) = tb_prim(t3, r0, #arrayMake, [c0], uniq_arr);
+  (t5, _, u2) = tb_prim(t4, r0, #arrayMake, [c0], uniq_arr);
+  (t6, p1n, p1v) = tb_prim(t5, r0, #arrayPush, [u1, c0], f_arr_int());
+  (t7, p2n, p2v) = tb_prim(t6, r0, #arrayPush, [u2, c0], f_arr_int());
+  t8 = tb_results(t7, r0, [p1v, p2v]);
+  (t9, _, r1, p1) = tb_func(t8, f1, [f_int()], true);
+  t10 = tb_results(t9, r1, [get_int(p1, 0, 0)]);
+  m0 = tb_finish(t10);
+  kp = ValueKeyPath(
+    value: c0,
+    source: #none,
+    transform: #root,
+    keypath: keypath_from_steps([#field(fld)]),
+    origin: origin_new(#none, sp()),
+  );
+  m = m0 with { keypaths = m0.keypaths.push(kp) };
+  (h, h_ok) = hash_mod_ok(m, interner);
+  st2 = incremental_new(m, h, interner);
+  b2 = replay_batch_substitute(replay_batch_new(st2.module, [p2n], [p2n], [4]), u2, u1);
+  ok2 = match commit_batch(st2, b2, #identityReindex, 0, interner) {
+    #err(_) -> false,
+    #ok(s) -> find_multi_use_unique_values(s.module).len == 0,
+  };
+  st2e = incremental_new(m, h, interner);
+  b2e0 = replay_batch_new(st2e.module, [p1n], [p1n], [3]);
+  b2e = b2e0 with { insert_before = b2e0.insert_before.push((r0, 999, p1n)) };
+  err2e = st_err(commit_batch(st2e, b2e, #identityReindex, 0, interner));
+  st2v = incremental_new(m, h, interner);
+  b2v = replay_batch_substitute(replay_batch_new(st2v.module, [p1n], [p1n], [3]), p1v, 999);
+  err2v = st_err(commit_batch(st2v, b2v, #identityReindex, 0, interner));
+  st3 = incremental_new(m, digest_zero(), interner);
+  b3 = replay_batch_substitute(replay_batch_new(st3.module, [p2n], [p2n], [4]), u2, u1);
+  ok3 = match commit_batch(st3, b3, #identityReindex, 0, interner) {
+    #err(_) -> false,
+    #ok(s) -> find_multi_use_unique_values(s.module).len == 0,
+  };
+  st3v = incremental_new(m, digest_zero(), interner);
+  b3v = replay_batch_substitute(replay_batch_new(st3v.module, [p1n], [p1n], [3]), p1v, 999);
+  err3v = st_err(commit_batch(st3v, b3v, #identityReindex, 0, interner));
+  t10.ok && h_ok && ok2 && err2e && err2v && ok3 && err3v
+}
+
+/// Builds the module for Block 3 Tier-1 rejection and in-place edit tests.
+local build_inc4_mod3(f0: SymId) -> Inc4Mod3 {
+  (t1, id0, r0, ps) = tb_func(tb_new(), f0, [f_int()], true);
+  t2 = tb_entry(t1, id0);
+  p0 = get_int(ps, 0, 0);
+  (t3, c0n, c0) = tb_const(t2, r0, #int(0), f_int());
+  (t4, c1n, c1) = tb_const(t3, r0, #int(1), f_int());
+  (t5, an, av) = tb_prim(t4, r0, #add, [p0, c0], f_int());
+  (t6, bn, bv) = tb_prim(t5, r0, #add, [av, c1], f_int());
+  (t7, lr, _) = tb_region(t6, #lambda, []);
+  (t8, _, lc0) = tb_const(t7, lr, #int(0), f_int());
+  t9 = tb_results(t8, lr, [lc0]);
+  (t10, _, _) = tb_lambda(t9, r0, lr, 0, 1, [], edge_fact_typed(#func([], [#int])));
+  t11 = tb_results(t10, r0, [bv]);
+  Inc4Mod3(m: tb_finish(t11), ok: t11.ok, r0:, p0:, c0n:, c0:, c1n:, c1:, an:, bn:, bv:)
+}
+
+/// Block 3: Tier-1 rejection cases, dominance/OOB errors, all-borrowed Unique, and direct in-place edits.
+cov_inc4_tier1_rejects_and_in_place_edits() -> bool {
+  (interner, f0) = interner_intern(interner_new(), "ic_f0");
+  fx = build_inc4_mod3(f0);
+  (h, h_ok) = hash_mod_ok(fx.m, interner);
+  rej_ran = loop c {
+    initial .cnt = 0;
+    while c < 5;
+    st = incremental_new(fx.m, h, interner);
+    bt0 = replay_batch_new(st.module, [fx.an], [fx.an], [2]);
+    (st1, bt1) = if c == 0 {
+      imp = f_int() with { purity = #impure };
+      em = replay_batch_emit_const(bt0, st.module, emit_site_before(fx.r0, fx.an, sp()), #int(9), imp);
+      (st with { module = em.module }, em.batch)
+    } else if c == 1 { (st, replay_batch_substitute(bt0, fx.c0, fx.c1)) } else if c == 2 {
+      (st, bt0 with { emitted_nodes = bt0.emitted_nodes.push(999) })
+    } else if c == 3 { (st, bt0 with { dead_order = bt0.dead_order.push(999) }) } else {
+      (st, bt0 with { subst_order = bt0.subst_order.push((999, fx.c1)) })
+    };
+    _ = commit_batch(st1, bt1, #identityReindex, 0, interner);
+    cnt' = cnt + 1;
+  }.cnt
+    == 5;
+  st_e1 = incremental_new(fx.m, h, interner);
+  em_e1 = replay_batch_emit_prim(
+    replay_batch_new(st_e1.module, [fx.c0n], [fx.c0n], [0]),
+    st_e1.module,
+    emit_site_before(fx.r0, fx.c0n, sp()),
+    #add,
+    [fx.bv, fx.c0],
+    f_int(),
+  );
+  st_e1_m = st_e1 with { module = em_e1.module };
+  err1 = st_err(commit_batch(st_e1_m, em_e1.batch, #identityReindex, 0, interner));
+  st_e2 = incremental_new(fx.m, h, interner);
+  b_e2 = replay_batch_substitute(replay_batch_new(st_e2.module, [fx.an], [fx.an], [2]), fx.c0, fx.bv);
+  err2 = st_err(commit_batch(st_e2, b_e2, #identityReindex, 0, interner));
+  st_e3 = incremental_new(fx.m, h, interner);
+  b_e3 = replay_batch_substitute(replay_batch_new(st_e3.module, [fx.bn], [fx.bn], [3]), fx.bv, 999);
+  err3 = st_err(commit_batch(st_e3, b_e3, #identityReindex, 0, interner));
+  fx.ok && h_ok && rej_ran && err1 && err2 && err3 && check_inc4_borrowed_and_edits(fx, h, interner)
+}
+
+/// Checks all-borrowed multi-use Unique fallback and direct `apply_in_place_edits` + `refresh_tier1_purity`.
+local check_inc4_borrowed_and_edits(fx: Inc4Mod3, h: Digest, interner: StringInterner) -> bool {
+  site_an = emit_site_before(fx.r0, fx.an, sp());
+  st_b = incremental_new(fx.m, h, interner);
+  uniq_arr = f_arr_int() with { alias = #unique };
+  em_u = replay_batch_emit_prim(
+    replay_batch_new(st_b.module, [fx.an], [fx.an], [2]),
+    st_b.module,
+    site_an,
+    #arrayMake,
+    [fx.c0],
+    uniq_arr,
+  );
+  em_l1 = replay_batch_emit_prim(em_u.batch, em_u.module, site_an, #arrayLen, [em_u.vid], f_int());
+  em_l2 = replay_batch_emit_prim(em_l1.batch, em_l1.module, site_an, #arrayLen, [em_u.vid], f_int());
+  st_b2 = st_b with { module = em_l2.module };
+  ok_borr = st_ok(commit_batch(st_b2, em_l2.batch, #identityReindex, 0, interner));
+  st_ed0 = push_val_user(incremental_new(fx.m, h, interner), fx.p0, fx.c1n);
+  cur_rr: [int] = st_ed0.region_results_users.get(fx.p0) else #notFound -> [];
+  st_ed1 = st_ed0 with { region_results_users = st_ed0.region_results_users.set(fx.p0, cur_rr.push(fx.r0)) };
+  bt_ed0 = replay_batch_new(st_ed1.module, [fx.an], [fx.an], [2]);
+  bt_ed1 = replay_batch_substitute(
+    bt_ed0 with { subst_order = bt_ed0.subst_order.push((fx.c1, fx.c1)) },
+    fx.p0,
+    fx.c1,
+  );
+  em_d = replay_batch_emit_const(bt_ed1, st_ed1.module, site_an, #int(3), f_int());
+  rm_d = NodeRemapInfo(
+    node: em_d.nid,
+    op: #reindex(ZirReindexMeta(move_kind: #repack, has_val_fn: false)),
+    cert: #none,
+    lineage: #preserve,
+    empty_level_policy: #preserveEmpty,
+    may_collide: false,
+  );
+  m_d = em_d.module with { remaps = em_d.module.remaps.push(rm_d) };
+  bt_ed2 = em_d.batch with { dead_order = em_d.batch.dead_order.push(em_d.nid).push(em_d.nid).push(999) };
+  ed_ok = match apply_in_place_edits(st_ed1 with { module = m_d }, bt_ed2, true) {
+    #err(_) -> false,
+    #ok(ed) -> refresh_tier1_purity(ed.state, ed.dirty_nodes).module.nodes.len == m_d.nodes.len,
+  };
+  ok_borr && ed_ok
+}
+
+/// Builds the Block 4 module with a 2-hop unreached chain, Unique pair, and nested Lambda.
+local build_inc4_mod4(f0: SymId) -> Inc4Mod4 {
+  (t1, id, r, p) = tb_func(tb_new(), f0, [f_int()], true);
+  t2 = tb_entry(t1, id);
+  p0 = get_int(p, 0, 0);
+  (t3, _, z0) = tb_const(t2, r, #int(0), f_int());
+  (t4, _, z1) = tb_const(t3, r, #int(1), f_int());
+  (t5, un1, uv1) = tb_prim(t4, r, #add, [p0, z0], f_int());
+  (t6, un2, uv2) = tb_prim(t5, r, #add, [uv1, z1], f_int());
+  (t7, _, _) = tb_prim(t6, r, #add, [uv2, z1], f_int());
+  uef = f_arr_int() with { alias = #unique };
+  (t8, _, ua) = tb_prim(t7, r, #arrayMake, [z0], uef);
+  (t9, _, ub) = tb_prim(t8, r, #arrayMake, [z1], uef);
+  (t10, _, _) = tb_prim(t9, r, #arrayPush, [ua, z0], f_arr_int());
+  (t11, _, _) = tb_prim(t10, r, #arrayPush, [ub, z1], f_arr_int());
+  (t12, _, rv) = tb_prim(t11, r, #add, [p0, z1], f_int());
+  (t13, lr2, _) = tb_region(t12, #lambda, []);
+  (t14, _, lz0) = tb_const(t13, lr2, #int(0), f_int());
+  (t15, ln, lv) = tb_prim(t14, lr2, #add, [lz0, lz0], f_int());
+  t16 = tb_results(t15, lr2, [lv]);
+  (t17, _, _) = tb_lambda(t16, r, lr2, 0, 1, [], edge_fact_typed(#func([], [#int])));
+  t18 = tb_results(t17, r, [rv]);
+  Inc4Mod4(m: tb_finish(t18), ok: t18.ok, r:, z1:, un1:, uv1:, un2:, ua:, ub:, rv:, lr2:, ln:, lv:)
+}
+
+/// Checks `translate_matched`, `verify_domain_fact`, and `apply_law_step` error matrices in raw/compact mode.
+local check_inc4_translate_matrix(m: ZirModule, hm: Digest, interner: StringInterner) -> bool {
+  st0 = incremental_new(m, hm, interner);
+  bad_lw = bad_linear_witness();
+  ctx = law_replay_context_strict();
+  m_cases: [[int]] = [[], [1, 0], [999], [0]];
+  mat_ok = loop ri {
+    initial .ok = true;
+    while ri < 2 && ok;
+    st = st0 with { use_raw_ids = ri == 0 };
+    ok' = loop ci {
+      initial .cok = true;
+      while ci < m_cases.len && cok;
+      m_ids = m_cases[ci] else #outOfBounds -> [];
+      df = domain_step(hm, hm, m_ids, #boundsCheck, bad_lw);
+      ls = RewriteStep(
+        before: hm,
+        after: digest_zero(),
+        matched: m_ids,
+        justification: #justLaw(LawJust(law_id: #identityReindex, side: #some(bad_lw))),
+      );
+      if !df_err(incremental_verify_domain_fact(st, df, #boundsCheck, bad_lw, 0))
+        || !st_err(apply_law_step(st, ls, 0, interner, ctx)) {
+        cok' = false;
+      };
+    }.cok;
+  }.ok;
+  non_law = domain_step(hm, hm, [0], #boundsCheck, bad_lw);
+  mat_ok && st_err(apply_law_step(st0, non_law, 0, interner, ctx))
+}
+
+/// Block 4: Unreached dirty frontier, Tier-1 Unique fallback, hash error, `eligible_tier1`, and error matrix.
+cov_inc4_unreached_frontier_and_translate_errors() -> bool {
+  (interner, f0) = interner_intern(interner_new(), "ic_f0");
+  fx = build_inc4_mod4(f0);
+  (hm, hm_ok) = hash_mod_ok(fx.m, interner);
+  st0 = push_val_user(incremental_new(fx.m, hm, interner), fx.uv1, fx.un1);
+  em0 = replay_batch_emit_const(
+    replay_batch_new(st0.module, [fx.un1], [fx.un1], [2]),
+    st0.module,
+    emit_site_before(fx.r, fx.un1, sp()),
+    #int(5),
+    f_int(),
+  );
+  bt0 = replay_batch_mark_dead(replay_batch_substitute(em0.batch, fx.uv1, em0.vid), fx.un1);
+  ok_chain = st_ok(commit_batch(st0 with { module = em0.module }, bt0, #identityReindex, 0, interner));
+  st_u = incremental_new(fx.m, hm, interner);
+  bt_u = replay_batch_substitute(replay_batch_new(st_u.module, [fx.un1], [fx.un1], [2]), fx.ub, fx.ua);
+  ok_u = match commit_batch(st_u, bt_u, #identityReindex, 0, interner) {
+    #err(_) -> false,
+    #ok(s) -> find_multi_use_unique_values(s.module).len == 0,
+  };
+  st_d = incremental_new(fx.m, hm, interner);
+  bt_d = replay_batch_substitute(replay_batch_new(st_d.module, [fx.un1], [fx.un1], [2]), fx.uv1, fx.rv);
+  err_dom = st_err(commit_batch(st_d, bt_d, #identityReindex, 0, interner));
+  st_he = incremental_new(fx.m, hm, interner);
+  bt_he = replay_batch_substitute(replay_batch_new(st_he.module, [fx.un1], [fx.un1], [2]), fx.uv1, fx.z1);
+  m_he = mod_set_node_kind(st_he.module, fx.un2, #constVal(999));
+  err_he = st_err(commit_batch(st_he with { module = m_he }, bt_he, #identityReindex, 0, interner));
+  elig_ran = loop c {
+    initial .cnt = 0;
+    while c < 5;
+    st_q = incremental_new(fx.m, hm, interner);
+    bt_q0 = replay_batch_new(st_q.module, [fx.un1], [fx.un1], [2]);
+    (st_q1, bt_q1) = if c == 0 {
+      em = replay_batch_emit_node(
+        bt_q0,
+        st_q.module,
+        emit_site_before(fx.r, fx.un1, sp()),
+        #lambda(fx.lr2, 0, 1),
+        [],
+        [edge_fact_typed(#func([], [#int]))],
+      );
+      (st_q with { module = em.module }, em.batch)
+    } else if c == 1 { (st_q, replay_batch_substitute(bt_q0, fx.lv, fx.z1)) } else if c == 2 {
+      (st_q, replay_batch_mark_dead(bt_q0, fx.ln))
+    } else if c == 3 {
+      s_ln = emit_site_before(fx.lr2, fx.ln, sp());
+      em = replay_batch_emit_const(bt_q0, st_q.module, s_ln, #int(4), f_int());
+      (st_q with { module = em.module }, em.batch)
+    } else {
+      s_un = emit_site_before(fx.r, fx.un1, sp());
+      em = replay_batch_emit_prim(bt_q0, st_q.module, s_un, #arrayLen, [fx.ua], f_int());
+      (st_q with { module = em.module }, em.batch)
+    };
+    _ = commit_batch(st_q1, bt_q1, #identityReindex, 0, interner);
+    cnt' = cnt + 1;
+  }.cnt
+    == 5;
+  fx.ok
+    && hm_ok
+    && ok_chain
+    && ok_u
+    && err_dom
+    && err_he
+    && elig_ran
+    && check_inc4_translate_matrix(fx.m, hm, interner)
+}
+
+/// Runs all four `r3_cov_inc4_tests` blocks combined.
+cov_incremental_commit_all_tiers_negative_paths_and_edits() -> bool = cov_inc4_tier2_root_and_raw_mode()
+  && cov_inc4_tier2_tier3_unique_and_errors()
+  && cov_inc4_tier1_rejects_and_in_place_edits()
+  && cov_inc4_unreached_frontier_and_translate_errors();
+
+/// Runs all `r3_cov_inc4_tests` cases and returns a 4-bit passing bitmask (`15` when all pass).
+run_r3_cov_inc4_tests() -> int = bitOr(
+  bitOr(bit_if(cov_inc4_tier2_root_and_raw_mode(), 0), bit_if(cov_inc4_tier2_tier3_unique_and_errors(), 1)),
+  bitOr(
+    bit_if(cov_inc4_tier1_rejects_and_in_place_edits(), 2),
+    bit_if(cov_inc4_unreached_frontier_and_translate_errors(), 3),
+  ),
+);

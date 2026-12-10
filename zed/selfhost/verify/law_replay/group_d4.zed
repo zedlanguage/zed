@@ -1,0 +1,268 @@
+//! Group D4 law replay (Laws 26-28): `OrderPreservingReindex`, `RankPassBijection`, and
+//! `OrderReversalDualFold`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_d4.rs
+//!
+//! Implements Law 26 (`replay_order_preserving_reindex`) directly and delegates Laws 27-28 to `group_d4_ext`
+//! so every module stays well below 500 LOC.
+
+import verify.law_replay.error.{LawReplayContext};
+
+import verify.law_replay.group_d4_ext.{
+  replay_order_reversal_dual_fold_impl,
+  replay_rank_pass_bijection_impl,
+  same_concrete_carrier,
+  sort_flag_elide_noop,
+  sort_flag_has_key_fn,
+  sort_flag_reverse_only,
+};
+
+import verify.law_replay.group_util.{fact_at, node_is_prim, node_opt};
+
+import verify.law_replay.guards.{is_pure_total_lambda_val};
+
+import verify.law_replay.guards_core.{const_i64};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_can_fire_pair,
+  replay_batch_mark_covered_pair,
+  replay_batch_mark_dead,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{
+  ReplayIndex,
+  replay_index_is_single_use,
+  replay_index_producer,
+  replay_index_remap_of,
+};
+
+import verify.law_replay.index_emit.{collect_prim_nodes, node_span, replay_batch_emit_prim};
+
+import verify.law_replay.keypath.{emit_site_before, node_inputs_arr, node_outputs_arr};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs};
+
+import zir.remap.{NodeRemapInfo};
+
+/// `SeqSort` flags bit selecting descending order (`SORT_FLAG_DESC`).
+local sort_flag_desc() -> int = 1;
+
+/// Law 26 (`OrderPreservingReindex`): Idempotent `SeqSort` and strictly order-preserving (`slope > 0`)
+/// `Reindex` sort elimination/commutation.
+///
+/// Mirrors `group_d4::replay_order_preserving_reindex`.
+replay_order_preserving_reindex(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  cands = collect_prim_nodes(m, b, #seqSort);
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < cands.len;
+    cand = cands[i] else #outOfBounds -> (-1, -1);
+    (rid, nid) = cand;
+    st' = if replay_batch_can_fire_one(st.batch, nid) { order_preserving_one(st, idx, rid, nid) } else { st };
+    st
+  }
+}
+
+/// Law 27 (`RankPassBijection`): Rank-order bijection cancellation — `ELIDE_NOOP` `SeqSort`, double-reverse
+/// involution `rev(rev(f)) == f`, and exact inverse affine `reindex(reindex(f, r), r^-1) == f`.
+///
+/// Mirrors `group_d4::replay_rank_pass_bijection`, delegating to `group_d4_ext`.
+replay_rank_pass_bijection(
+  m: ZirModule,
+  idx: ReplayIndex,
+  b: ReplayBatch,
+) -> BatchModOut = replay_rank_pass_bijection_impl(m, idx, b);
+
+/// Law 28 (`OrderReversalDualFold`): Eliminates `SeqSort(REVERSE_ONLY)` feeding a scalar fold over an exact
+/// commutative associative monoid.
+///
+/// Mirrors `group_d4::replay_order_reversal_dual_fold`, delegating to `group_d4_ext`.
+replay_order_reversal_dual_fold(
+  m: ZirModule,
+  idx: ReplayIndex,
+  ctx: LawReplayContext,
+  b: ReplayBatch,
+) -> BatchModOut = replay_order_reversal_dual_fold_impl(m, idx, ctx, b);
+
+/// Attempts Law 26 idempotence or commutation on one matched `SeqSort` node [nid].
+local order_preserving_one(st: BatchModOut, idx: ReplayIndex, rid: int, nid: int) -> BatchModOut {
+  m = st.module;
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  in0 = inputs[0] else #outOfBounds -> -1;
+  in1 = inputs[1] else #outOfBounds -> -1;
+  out0 = outputs[0] else #outOfBounds -> -1;
+  flags_opt = if inputs.len >= 2 && outputs.len == 1 then const_i64(m, idx, in1) else #none;
+  match flags_opt {
+    #none -> st,
+    #some(flags) -> {
+      disallowed = sort_flag_reverse_only() + sort_flag_elide_noop() + sort_flag_has_key_fn();
+      if bitAnd(flags, disallowed) != 0 { st } else {
+        match replay_index_producer(idx, in0) {
+          #none -> st,
+          #some(inner_nid) -> if !replay_batch_can_fire_pair(st.batch, nid, inner_nid) { st } else {
+            match node_opt(m, inner_nid) {
+              #none -> st,
+              #some(inn) -> match inn.kind {
+                #prim(#seqSort) -> idempotent_sort_one(st, idx, nid, inner_nid, in0, out0, flags),
+                #prim(#reindex) -> commute_order_preserving(
+                  st,
+                  idx,
+                  rid,
+                  nid,
+                  inner_nid,
+                  in0,
+                  in1,
+                  out0,
+                  flags,
+                ),
+                _ -> st,
+              },
+            }
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Eliminates an outer `SeqSort` whose operand is already produced by a matching `SeqSort`.
+local idempotent_sort_one(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  nid: int,
+  inner_nid: int,
+  in0: int,
+  out0: int,
+  flags: int,
+) -> BatchModOut {
+  m = st.module;
+  same_flags = match zir_node_inputs(m, inner_nid) {
+    #none -> false,
+    #some(ins) -> if ins.len < 2 { false } else {
+      match const_i64(m, idx, ins[1] else #outOfBounds -> -1) { #some(fv) -> fv == flags, #none -> false }
+    },
+  };
+  if same_concrete_carrier(m, out0, in0) && same_flags {
+    repl = replay_batch_resolve(st.batch, in0);
+    b1 = replay_batch_mark_dead(replay_batch_substitute(st.batch, out0, repl), nid);
+    st with { batch = replay_batch_mark_covered_pair(b1, nid, inner_nid) }
+  } else { st }
+}
+
+/// Eliminates or commutes `SeqSort` across an order-preserving dense identity `Reindex`.
+///
+/// Mirrors `group_d4::commute_order_preserving`.
+local commute_order_preserving(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  rid: int,
+  n_sort: int,
+  n_reidx: int,
+  reidx_val: int,
+  flags_val: int,
+  out_v: int,
+  flags: int,
+) -> BatchModOut {
+  m = st.module;
+  match match_order_preserving_reindex(m, idx, n_reidx) {
+    #none -> st,
+    #some(matched) -> {
+      (r_info, r_in) = matched;
+      r_in0 = r_in[0] else #outOfBounds -> -1;
+      r_in1 = r_in[1] else #outOfBounds -> -1;
+      is_arr = match zir_edge_fact(m, out_v) {
+        #none -> false,
+        #some(f) -> match f.ty { #array(_) -> true, _ -> false },
+      };
+      carrier_ok = is_arr
+        && same_concrete_carrier(m, out_v, reidx_val)
+        && same_concrete_carrier(m, out_v, r_in0);
+      if !carrier_ok { st } else if inner_already_sorted(m, idx, r_in0, flags) {
+        repl = replay_batch_resolve(st.batch, reidx_val);
+        b1 = replay_batch_mark_dead(replay_batch_substitute(st.batch, out_v, repl), n_sort);
+        st with { batch = replay_batch_mark_covered_pair(b1, n_sort, n_reidx) }
+      } else {
+        f_fact = fact_at(m, r_in0);
+        sorted_f = replay_batch_emit_prim(
+          st.batch,
+          m,
+          emit_site_before(rid, n_sort, node_span(m, n_sort)),
+          #seqSort,
+          [replay_batch_resolve(st.batch, r_in0), replay_batch_resolve(st.batch, flags_val)],
+          f_fact,
+        );
+        out_fact = fact_at(sorted_f.module, out_v);
+        new_r = replay_batch_emit_prim(
+          sorted_f.batch,
+          sorted_f.module,
+          emit_site_before(rid, n_sort, node_span(sorted_f.module, n_reidx)),
+          #reindex,
+          [sorted_f.vid, replay_batch_resolve(sorted_f.batch, r_in1)],
+          out_fact,
+        );
+        m1 = new_r.module with { remaps = new_r.module.remaps.push(r_info with { node = new_r.nid }) };
+        b1 = replay_batch_mark_dead(replay_batch_substitute(new_r.batch, out_v, new_r.vid), n_sort);
+        b2 = if replay_index_is_single_use(idx, reidx_val) then replay_batch_mark_dead(b1, n_reidx) else b1;
+        BatchModOut(batch: replay_batch_mark_covered_pair(b2, n_sort, n_reidx), module: m1)
+      }
+    },
+  }
+}
+
+/// Checks whether [n_reidx] is a collision-free key-only dense-identity `Reindex` with pure key lambda.
+///
+/// Mirrors `group_d4::match_order_preserving_reindex`.
+local match_order_preserving_reindex(m: ZirModule, idx: ReplayIndex, n_reidx: int) -> #some(
+  (NodeRemapInfo, [int]),
+)
+  | #none = match (replay_index_remap_of(idx, m, n_reidx), zir_node_inputs(m, n_reidx)) {
+  (#some(r_info), #some(r_in)) -> {
+    is_dense_id = match r_info.cert {
+      #none -> false,
+      #some(c) -> match c.detail {
+        #identity -> true,
+        #monotoneIntAffine(slope, offset) -> slope == 1 && offset == 0,
+        _ -> false,
+      },
+    };
+    key_only = match r_info.op { #reindex(meta) -> !meta.has_val_fn, _ -> false };
+    r_in1 = r_in[1] else #outOfBounds -> -1;
+    ok = !r_info.may_collide
+      && is_dense_id
+      && key_only
+      && r_in.len == 2
+      && is_pure_total_lambda_val(m, idx, r_in1);
+    if ok then #some((r_info, r_in)) else #none
+  },
+  _ -> #none,
+};
+
+/// Returns `true` iff [v] is already produced by a key-free `SeqSort` matching the direction of [flags].
+///
+/// Mirrors `group_d4::inner_already_sorted`.
+local inner_already_sorted(
+  m: ZirModule,
+  idx: ReplayIndex,
+  v: int,
+  flags: int,
+) -> bool = match replay_index_producer(idx, v) {
+  #none -> false,
+  #some(src_sort) -> if !node_is_prim(m, src_sort, #seqSort) { false } else {
+    match zir_node_inputs(m, src_sort) {
+      #none -> false,
+      #some(ins) -> if ins.len < 2 { false } else {
+        match const_i64(m, idx, ins[1] else #outOfBounds -> -1) {
+          #none -> false,
+          #some(sf) -> bitAnd(sf, sort_flag_reverse_only() + sort_flag_has_key_fn()) == 0
+            && bitAnd(sf, sort_flag_desc()) == bitAnd(flags, sort_flag_desc()),
+        }
+      },
+    }
+  },
+};

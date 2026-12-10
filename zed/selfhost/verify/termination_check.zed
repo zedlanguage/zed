@@ -1,0 +1,287 @@
+//! Independent SCC termination, loop and combinator, explicit `@measure`, and whole-SCC `@preallocated`
+//! static-bytes checker, plus the `verify_termination_cert` entry point.
+//!
+//! Mirrors `crates/zed-verify/src/termination_check.rs` (`verify_scc_obligations`, `verify_proof_obligation`,
+//! `verify_recursive_base_proof`, `verify_memory_obligation`) and
+//! `crates/zed-verify/src/termination.rs::verify_termination_cert`. The entry point lives here rather than in
+//! `verify.termination`, because that module must stay free of checker imports. Structural checks are in
+//! `verify.termination_check_shape`; per-proof checks are in `verify.termination_check_descent`.
+//!
+//! Mirrors: crates/zed-verify/src/termination_check.rs
+
+import verify.grade.{Grade};
+
+import hash.digest.{Digest};
+
+import verify.termination.{
+  OptIntVal,
+  ExternalCalleeObligation,
+  TerminationCert,
+  TerminationProofWitness,
+  TerminationSccCert,
+  VerifiedTerminationReport,
+  term_call_edge_default,
+  termination_member_default,
+};
+
+import verify.termination_check_descent.{
+  verify_bounded_loops,
+  verify_explicit_measure,
+  verify_finite_combinators,
+  verify_numeric_descent,
+  verify_structural_descent,
+};
+
+import verify.termination_check_shape.{check_members_and_edges, check_total_member_prerequisites, term_ok};
+
+import verify.termination_codec.{termination_cert_verify_digest};
+
+import verify.termination_error.{TerminationVerifyError};
+
+import verify.termination_lex.{verify_acyclic, verify_lexicographic_rank};
+
+import verify.termination_linear_goals.{TermUnitRes};
+
+/// Result of [verify_scc_obligations] and [verify_termination_cert].
+///
+/// ## Variants
+/// - [#ok(VerifiedTerminationReport)]: every obligation verified.
+/// - [#err(TerminationVerifyError)]: first failure.
+type TermReportRes = #ok(VerifiedTerminationReport) | #err(TerminationVerifyError);
+
+/// Grade and always-ends flag of a verified proof obligation.
+///
+/// ## Fields
+/// - [grade]: `#proved`, or `#checked` for `#fuelBounded`.
+/// - [always_ends]: `true` iff termination is unconditionally proved.
+local struct ProofOutcome { grade: Grade, always_ends: bool }
+
+/// Result of [verify_proof_obligation].
+///
+/// ## Variants
+/// - [#ok(ProofOutcome)]: proof verified.
+/// - [#err(TerminationVerifyError)]: first failure.
+local type ProofRes = #ok(ProofOutcome) | #err(TerminationVerifyError);
+
+/// Verified memory claim.
+///
+/// ## Fields
+/// - [preallocated]: `true` iff `@preallocated` was claimed and verified.
+/// - [static_bytes]: verified static byte bound (`has: false` when not claimed).
+local struct MemoryOutcome { preallocated: bool, static_bytes: OptIntVal }
+
+/// Result of [verify_memory_obligation].
+///
+/// ## Variants
+/// - [#ok(MemoryOutcome)]: memory obligation verified.
+/// - [#err(TerminationVerifyError)]: first failure.
+local type MemoryRes = #ok(MemoryOutcome) | #err(TerminationVerifyError);
+
+/// Verifies the recursive base proof of [scc] (`verify_recursive_base_proof`).
+///
+/// ## Params
+/// - [scc]: SCC certificate.
+/// - [pw]: recursive proof witness.
+///
+/// ## Returns
+/// `#ok`, a proof failure, or `#err(#invalidRecursiveWithLoopsBase)` for a non-recursive form.
+local verify_recursive_base_proof(
+  scc: TerminationSccCert,
+  pw: TerminationProofWitness,
+) -> TermUnitRes = match pw {
+  #structuralDescent(member_param) -> verify_structural_descent(scc, member_param),
+  #numericDescent(nd) -> verify_numeric_descent(scc, nd.member_param, nd.lower_bound),
+  #lexicographicRank(levels) -> verify_lexicographic_rank(scc, levels),
+  #explicitMeasure(em) -> verify_explicit_measure(scc, em.member_measures, em.call_witnesses),
+  #acyclic -> #err(#invalidRecursiveWithLoopsBase),
+  #finiteCombinator(_) -> #err(#invalidRecursiveWithLoopsBase),
+  #boundedLoop(_) -> #err(#invalidRecursiveWithLoopsBase),
+  #fuelBounded(_) -> #err(#invalidRecursiveWithLoopsBase),
+  #recursiveWithLoops(_) -> #err(#invalidRecursiveWithLoopsBase),
+};
+
+/// Verifies the termination proof of [scc] (`verify_proof_obligation`).
+///
+/// ## Params
+/// - [scc]: SCC certificate.
+///
+/// ## Returns
+/// `#ok(outcome)` or the first failure.
+local verify_proof_obligation(scc: TerminationSccCert) -> ProofRes {
+  proved = ProofOutcome(grade: #proved, always_ends: true);
+  match check_total_member_prerequisites(scc.members) {
+    #err(e) -> #err(e),
+    #ok -> {
+      // Each arm runs its checks in Rust order and stops at the first failure.
+      r: TermUnitRes = match scc.proof_witness {
+        #fuelBounded(fb) -> if fb.fuel == 0 then #err(#zeroFuelBound) else if fb.exhaust_atom == "" then #err(
+          #emptyExhaustAtom,
+        ) else #ok,
+        #acyclic -> verify_acyclic(scc),
+        #finiteCombinator(sites) -> match verify_acyclic(scc) {
+          #err(e) -> #err(e),
+          #ok -> verify_finite_combinators(sites),
+        },
+        #boundedLoop(loops) -> match verify_acyclic(scc) {
+          #err(e) -> #err(e),
+          #ok -> verify_bounded_loops(loops),
+        },
+        #recursiveWithLoops(rwl) -> match verify_recursive_base_proof(scc, rwl.recursion) {
+          #err(e) -> #err(e),
+          #ok -> verify_bounded_loops(rwl.embedded_loops),
+        },
+        #structuralDescent(_) -> verify_recursive_base_proof(scc, scc.proof_witness),
+        #numericDescent(_) -> verify_recursive_base_proof(scc, scc.proof_witness),
+        #lexicographicRank(_) -> verify_recursive_base_proof(scc, scc.proof_witness),
+        #explicitMeasure(_) -> verify_recursive_base_proof(scc, scc.proof_witness),
+      };
+      is_fuel = match scc.proof_witness {
+        #fuelBounded(_) -> true,
+        #acyclic -> false,
+        #structuralDescent(_) -> false,
+        #numericDescent(_) -> false,
+        #finiteCombinator(_) -> false,
+        #boundedLoop(_) -> false,
+        #lexicographicRank(_) -> false,
+        #explicitMeasure(_) -> false,
+        #recursiveWithLoops(_) -> false,
+      };
+      match r {
+        #err(e) -> #err(e),
+        #ok -> #ok(if is_fuel then ProofOutcome(grade: #checked, always_ends: false) else proved),
+      }
+    },
+  }
+}
+
+/// Computes the largest own frame and the largest external static bound across members, failing on heap or
+/// combinator allocation and on unbounded external callees.
+///
+/// ## Params
+/// - [scc]: SCC certificate.
+///
+/// ## Returns
+/// Dot-exposed `.err`, `.max_frame` and `.max_ext`.
+local scan_member_memory(scc: TerminationSccCert) = loop member_idx {
+  initial .err: TermUnitRes = #ok;
+  initial .max_frame = 0;
+  initial .max_ext = 0;
+  while term_ok(err) && member_idx < scc.members.len;
+  m = scc.members[member_idx] else #outOfBounds -> termination_member_default();
+  def_ext = ExternalCalleeObligation(
+    name: "",
+    is_proved_total: true,
+    static_bytes: OptIntVal(has: true, val: 0),
+  );
+  // First external callee without a static bound, and the largest bound seen before it.
+  ext_scan = loop k {
+    initial .bad = -1;
+    initial .best = max_ext;
+    while bad < 0 && k < m.external_callees.len;
+    ext = m.external_callees[k] else #outOfBounds -> def_ext;
+    if !ext.static_bytes.has {
+      bad' = k;
+    } else if ext.static_bytes.val > best {
+      best' = ext.static_bytes.val;
+    };
+  };
+  if m.has_heap_alloc {
+    err' = #err(#preallocatedHeapAlloc(member_idx));
+  } else if m.has_combinator_alloc {
+    err' = #err(#preallocatedCombinatorAlloc(member_idx));
+  } else if ext_scan.bad >= 0 {
+    ext = m.external_callees[ext_scan.bad] else #outOfBounds -> def_ext;
+    err' = #err(#preallocatedUnboundedCallee(member_idx, ext.name));
+  } else {
+    max_frame' = if m.own_frame_bytes > max_frame then m.own_frame_bytes else max_frame;
+    max_ext' = ext_scan.best;
+  };
+};
+
+/// Verifies the `@preallocated` claim of [scc] (`verify_memory_obligation`).
+///
+/// ## Params
+/// - [scc]: SCC certificate.
+///
+/// ## Returns
+/// `#ok(outcome)` or the first failure.
+local verify_memory_obligation(scc: TerminationSccCert) -> MemoryRes {
+  u64_max = 18446744073709551615;
+  if !scc.claim_preallocated {
+    if scc.claimed_static_bytes.has { #err(#unclaimedStaticBytes(scc.claimed_static_bytes.val)) } else {
+      #ok(MemoryOutcome(preallocated: false, static_bytes: OptIntVal(has: false, val: 0)))
+    }
+  } else {
+    mem = scan_member_memory(scc);
+    non_tail = loop edge_idx {
+      initial .bad = -1;
+      while bad < 0 && edge_idx < scc.call_edges.len;
+      edge = scc.call_edges[edge_idx] else #outOfBounds -> term_call_edge_default();
+      if !edge.is_tail_call {
+        bad' = edge_idx;
+      };
+    }.bad;
+    // `u64::checked_add` in Rust: a sum above `u64::MAX` is an overflow.
+    required = mem.max_frame + mem.max_ext;
+    claimed = scc.claimed_static_bytes;
+    match mem.err {
+      #err(e) -> #err(e),
+      #ok -> if non_tail >= 0 { #err(#preallocatedNonTailCall(non_tail)) } else if required > u64_max {
+        #err(#staticBytesOverflow)
+      } else if claimed.has && claimed.val < required {
+        #err(#staticBytesUnderclaimed(claimed.val, required))
+      } else {
+        verified = if claimed.has then claimed.val else required;
+        #ok(MemoryOutcome(preallocated: true, static_bytes: OptIntVal(has: true, val: verified)))
+      },
+    }
+  }
+}
+
+/// Verifies every structural, termination, and `@preallocated` obligation on [scc].
+///
+/// Mirrors `termination_check.rs::verify_scc_obligations`.
+///
+/// ## Params
+/// - [scc]: SCC certificate.
+/// - [digest]: certificate digest copied into the report.
+///
+/// ## Returns
+/// `#ok(report)` or the first failure.
+verify_scc_obligations(
+  scc: TerminationSccCert,
+  digest: Digest,
+) -> TermReportRes = match check_members_and_edges(scc) {
+  #err(e) -> #err(e),
+  #ok -> match verify_proof_obligation(scc) {
+    #err(e) -> #err(e),
+    #ok(po) -> match verify_memory_obligation(scc) {
+      #err(e) -> #err(e),
+      #ok(mo) -> #ok(
+        VerifiedTerminationReport(
+          scc_id: scc.scc_id,
+          member_count: scc.members.len,
+          call_edge_count: scc.call_edges.len,
+          grade: po.grade,
+          verified_always_ends: po.always_ends,
+          verified_preallocated: mo.preallocated,
+          verified_static_bytes: mo.static_bytes,
+          digest:,
+        ),
+      ),
+    },
+  },
+};
+
+/// Independently verifies a [TerminationCert]: digest first, then every SCC obligation.
+///
+/// Mirrors `crates/zed-verify/src/termination.rs::verify_termination_cert`.
+///
+/// ## Params
+/// - [cert]: termination certificate.
+///
+/// ## Returns
+/// `#ok(report)`, `#err(#digestMismatch)`, or the first obligation failure.
+verify_termination_cert(cert: TerminationCert) -> TermReportRes = if termination_cert_verify_digest(
+  cert,
+) then verify_scc_obligations(cert.scc, cert.digest) else #err(#digestMismatch);

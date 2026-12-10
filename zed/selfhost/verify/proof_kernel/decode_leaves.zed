@@ -1,0 +1,397 @@
+//! Leaf [ProofTerm] decoders (`#eval`, `#domain`, `#rewrite`, `#use`, `#assume`) and UTF-8.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/decode.rs (`read_eval_term`, `read_domain_term`,
+//! `read_rewrite_term`, `read_assume_term`, and `#use`) with strict RFC 3629 UTF-8 validation matching
+//! `std::str::from_utf8`.
+
+import verify.proof_kernel.decode_domains.{read_eval_domain, read_path, read_syms};
+
+import verify.proof_kernel.decode_expr.{read_expr};
+
+import verify.proof_kernel.decode_linear.{read_farkas_cert, read_linear_problem};
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+import verify.proof_kernel.term.{
+  AssumeTerm,
+  DomainTerm,
+  EvalBinding,
+  EvalTerm,
+  LawId,
+  ProofTerm,
+  ReflectTerm,
+  RewriteDir,
+  RewriteTerm,
+  SymExprBind,
+  UseTerm,
+};
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{
+  Reader,
+  reader_byte,
+  reader_count,
+  reader_count_min,
+  reader_digest,
+  reader_take,
+  reader_u32v,
+};
+
+import intern.interner.{SymId};
+
+import zir.arr.{get_int};
+
+/// Pair returned when decoding one [ProofTerm].
+///
+/// ## Fields
+/// - [reader]: Advanced [Reader].
+/// - [term]: Decoded [ProofTerm].
+struct ReadTerm { reader: Reader, term: ProofTerm }
+
+/// Returns `true` when [b] is a valid UTF-8 continuation byte (`0x80..=0xBF`).
+///
+/// ## Params
+/// - [b]: Byte value `0..=255`.
+///
+/// ## Returns
+/// `true` iff `128 <= b <= 191`.
+local is_utf8_cont(b: int) -> bool = b >= 128 && b <= 191;
+
+/// Converts a high-plane Unicode scalar (`0xE000..=0x10FFFF`) into a 1-char string.
+///
+/// ## Params
+/// - [cp]: Candidate scalar above the surrogate range.
+///
+/// ## Returns
+/// `#some(Utf8String)` when `57344 <= cp <= 1114111`, else `#none`.
+local hi_scalar_to_str(cp: int) -> #some(Utf8String) | #none = if cp >= 57344 && cp <= 1114111 then #some(
+  from_codepoint(cp),
+) else #none;
+
+/// Converts validated scalar codepoint [cp] into a 1-character `Utf8String` or `#none`.
+///
+/// Statically refines [cp] into the valid Unicode scalar domain `0..=0xD7FF | 0xE000..=0x10FFFF` so
+/// `from_codepoint` is verified statically total.
+///
+/// ## Params
+/// - [cp]: Decoded codepoint candidate.
+///
+/// ## Returns
+/// `#some(Utf8String)` when [cp] is a valid Unicode scalar, else `#none`.
+local scalar_to_str(cp: int) -> #some(Utf8String) | #none = if cp >= 0 && cp <= 55295 then #some(
+  from_codepoint(cp),
+) else hi_scalar_to_str(cp);
+
+/// Strictly validates RFC 3629 UTF-8 bytes and reconstructs the exact `Utf8String`.
+///
+/// Rejects overlong sequences, UTF-16 surrogates, out-of-range scalars (`> 0x10FFFF`), truncated multi-byte
+/// sequences, and stray continuation bytes with `#invalidTag`, matching `std::str::from_utf8` in
+/// `read_assume_term`.
+///
+/// ## Params
+/// - [raw]: Unsigned byte slice (`0..=255`).
+/// - [str_offset]: Starting byte offset inside the input buffer for error reporting.
+///
+/// ## Returns
+/// `#ok(Utf8String)` or `#err(#invalidTag(str_offset, raw[0]))`.
+local decode_utf8_strict(raw: [int], str_offset: int) -> #ok(Utf8String) | #err(CertError) {
+  res = loop {
+    initial i = 0;
+    initial out = "";
+    initial ok = true;
+    while i < raw.len && ok;
+    b0 = get_int(raw, i, -1);
+    if b0 >= 0 && b0 <= 127 {
+      out' = out ++ from_codepoint(b0);
+      i' = i + 1;
+    } else if b0 >= 194 && b0 <= 223 && i + 1 < raw.len {
+      b1 = get_int(raw, i + 1, 0);
+      if !is_utf8_cont(b1) {
+        ok' = false;
+      } else {
+        cp = bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63));
+        match scalar_to_str(cp) {
+          #none -> {
+            ok' = false;
+          },
+          #some(ch) -> {
+            out' = out ++ ch;
+            i' = i + 2;
+          },
+        };
+      };
+    } else if b0 >= 224 && b0 <= 239 && i + 2 < raw.len {
+      b1 = get_int(raw, i + 1, 0);
+      b2 = get_int(raw, i + 2, 0);
+      valid_b1 = is_utf8_cont(b1) && (b0 != 224 || b1 >= 160) && (b0 != 237 || b1 <= 159);
+      if !valid_b1 || !is_utf8_cont(b2) {
+        ok' = false;
+      } else {
+        cp = bitOr(shl(bitAnd(b0, 15), 12), bitOr(shl(bitAnd(b1, 63), 6), bitAnd(b2, 63)));
+        match scalar_to_str(cp) {
+          #none -> {
+            ok' = false;
+          },
+          #some(ch) -> {
+            out' = out ++ ch;
+            i' = i + 3;
+          },
+        };
+      };
+    } else if b0 >= 240 && b0 <= 244 && i + 3 < raw.len {
+      b1 = get_int(raw, i + 1, 0);
+      b2 = get_int(raw, i + 2, 0);
+      b3 = get_int(raw, i + 3, 0);
+      valid_b1 = is_utf8_cont(b1) && (b0 != 240 || b1 >= 144) && (b0 != 244 || b1 <= 143);
+      if !valid_b1 || !is_utf8_cont(b2) || !is_utf8_cont(b3) {
+        ok' = false;
+      } else {
+        cp = bitOr(
+          shl(bitAnd(b0, 7), 18),
+          bitOr(shl(bitAnd(b1, 63), 12), bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63))),
+        );
+        match scalar_to_str(cp) {
+          #none -> {
+            ok' = false;
+          },
+          #some(ch) -> {
+            out' = out ++ ch;
+            i' = i + 4;
+          },
+        };
+      };
+    } else {
+      ok' = false;
+    };
+    {
+      .ok = ok;
+      .out = out;
+    }
+  };
+  if res.ok then #ok(res.out) else #err(#invalidTag(str_offset, get_int(raw, 0, 0)))
+}
+
+/// Decodes a `#assume` term body mirroring `read_assume_term`.
+///
+/// ## Params
+/// - [r]: [Reader] positioned right after tag `9`.
+///
+/// ## Returns
+/// `#ok(ReadTerm)` or `#err(CertError)`.
+read_assume_term(r: Reader) -> #ok(ReadTerm) | #err(CertError) = match reader_count(r) {
+  #err(e) -> #err(e),
+  #ok(rc) -> {
+    str_off = rc.reader.pos;
+    match reader_take(rc.reader, rc.val) {
+      #err(e) -> #err(e),
+      #ok(rb) -> match decode_utf8_strict(rb.bytes, str_off) {
+        #err(e) -> #err(e),
+        #ok(why) -> #ok(ReadTerm(reader: rb.reader, term: #assume(AssumeTerm(why:)))),
+      },
+    }
+  },
+};
+
+/// Decodes an `#eval` term body mirroring `read_eval_term`.
+///
+/// ## Params
+/// - [r]: [Reader] positioned right after tag `0`.
+///
+/// ## Returns
+/// `#ok(ReadTerm)` or `#err(CertError)`.
+read_eval_term(r: Reader) -> #ok(ReadTerm) | #err(CertError) = match reader_u32v(r) {
+  #err(e) -> #err(e),
+  #ok(mp) -> match reader_count_min(mp.reader, 2) {
+    #err(e) -> #err(e),
+    #ok(rc) -> {
+      res = loop i {
+        initial cur = rc.reader;
+        initial domains: [EvalBinding] = [];
+        initial ok = true;
+        initial err: CertError = #badMagic;
+        while i < rc.val && ok;
+        match reader_u32v(cur) {
+          #err(e) -> {
+            ok' = false;
+            err' = e;
+          },
+          #ok(vi) -> match read_eval_domain(vi.reader) {
+            #err(e) -> {
+              ok' = false;
+              err' = e;
+            },
+            #ok(rd) -> {
+              cur' = rd.reader;
+              domains' = domains.push(EvalBinding(var: SymId(raw: vi.val), domain: rd.domain));
+            },
+          },
+        };
+        {
+          .ok = ok;
+          .err = err;
+          .cur = cur;
+          .domains = domains;
+        }
+      };
+      if res.ok {
+        #ok(ReadTerm(reader: res.cur, term: #eval(EvalTerm(domains: res.domains, max_points: mp.val))))
+      } else { #err(res.err) }
+    },
+  },
+};
+
+/// Decodes a `#domain` term body mirroring `read_domain_term`.
+///
+/// ## Params
+/// - [r]: [Reader] positioned right after tag `1`.
+///
+/// ## Returns
+/// `#ok(ReadTerm)` or `#err(CertError)`.
+read_domain_term(r: Reader) -> #ok(ReadTerm) | #err(CertError) = match read_syms(r) {
+  #err(e) -> #err(e),
+  #ok(vm) -> match read_linear_problem(vm.reader) {
+    #err(e) -> #err(e),
+    #ok(lp) -> match read_farkas_cert(lp.reader) {
+      #err(e) -> #err(e),
+      #ok(fc) -> #ok(
+        ReadTerm(
+          reader: fc.reader,
+          term: #domain(DomainTerm(var_map: vm.syms, problem: lp.problem, cert: fc.cert)),
+        ),
+      ),
+    },
+  },
+};
+
+/// Decodes a `#rewrite` term body mirroring `read_rewrite_term`.
+///
+/// ## Params
+/// - [r]: [Reader] positioned right after tag `2`.
+///
+/// ## Returns
+/// `#ok(ReadTerm)` or `#err(CertError)`.
+read_rewrite_term(r: Reader) -> #ok(ReadTerm) | #err(CertError) = match reader_u32v(r) {
+  #err(e) -> #err(e),
+  #ok(ri) -> {
+    dir_off = ri.reader.pos;
+    match reader_byte(ri.reader) {
+      #err(e) -> #err(e),
+      #ok(db) -> if db.val != 0 && db.val != 1 { #err(#invalidTag(dir_off, db.val)) } else {
+        direction: RewriteDir = if db.val == 0 then #leftToRight else #rightToLeft;
+        match read_path(db.reader) {
+          #err(e) -> #err(e),
+          #ok(rp) -> match reader_count_min(rp.reader, 3) {
+            #err(e) -> #err(e),
+            #ok(rc) -> {
+              res = loop i {
+                initial cur = rc.reader;
+                initial binds: [SymExprBind] = [];
+                initial ok = true;
+                initial err: CertError = #badMagic;
+                while i < rc.val && ok;
+                match reader_u32v(cur) {
+                  #err(e) -> {
+                    ok' = false;
+                    err' = e;
+                  },
+                  #ok(si) -> match read_expr(si.reader) {
+                    #err(e) -> {
+                      ok' = false;
+                      err' = e;
+                    },
+                    #ok(re) -> {
+                      cur' = re.reader;
+                      binds' = binds.push(SymExprBind(var: SymId(raw: si.val), expr: re.expr));
+                    },
+                  },
+                };
+                {
+                  .ok = ok;
+                  .err = err;
+                  .cur = cur;
+                  .binds = binds;
+                }
+              };
+              if res.ok {
+                #ok(
+                  ReadTerm(
+                    reader: res.cur,
+                    term: #rewrite(
+                      RewriteTerm(rule: LawId(raw: ri.val), direction:, at: rp.path, bindings: res.binds),
+                    ),
+                  ),
+                )
+              } else { #err(res.err) }
+            },
+          },
+        }
+      },
+    }
+  },
+};
+
+/// Decodes a `#use` leaf term (tag `6` already consumed).
+///
+/// ## Params
+/// - [r]: [Reader] positioned right after tag `6`.
+///
+/// ## Returns
+/// `#ok(ReadTerm)` or `#err(CertError)`.
+read_use_term(r: Reader) -> #ok(ReadTerm) | #err(CertError) = match reader_u32v(r) {
+  #err(e) -> #err(e),
+  #ok(ri) -> match reader_count_min(ri.reader, 2) {
+    #err(e) -> #err(e),
+    #ok(ac) -> {
+      res = loop i {
+        initial cur = ac.reader;
+        initial args: [ProofExpr] = [];
+        initial ok = true;
+        initial err: CertError = #badMagic;
+        while i < ac.val && ok;
+        match read_expr(cur) {
+          #err(e) -> {
+            ok' = false;
+            err' = e;
+          },
+          #ok(re) -> {
+            cur' = re.reader;
+            args' = args.push(re.expr);
+          },
+        };
+        {
+          .ok = ok;
+          .err = err;
+          .cur = cur;
+          .args = args;
+        }
+      };
+      if res.ok {
+        #ok(ReadTerm(reader: res.cur, term: #use(UseTerm(rule: LawId(raw: ri.val), args: res.args))))
+      } else { #err(res.err) }
+    },
+  },
+};
+
+/// Decodes a `#reflect` leaf term (tag `8` already consumed).
+///
+/// ## Params
+/// - [r]: [Reader] positioned right after tag `8`.
+///
+/// ## Returns
+/// `#ok(ReadTerm)` or `#err(CertError)`.
+read_reflect_term(r: Reader) -> #ok(ReadTerm) | #err(CertError) = match reader_u32v(r) {
+  #err(e) -> #err(e),
+  #ok(si) -> match reader_digest(si.reader) {
+    #err(e) -> #err(e),
+    #ok(rd) -> match read_expr(rd.reader) {
+      #err(e) -> #err(e),
+      #ok(re) -> #ok(
+        ReadTerm(
+          reader: re.reader,
+          term: #reflect(ReflectTerm(sound: LawId(raw: si.val), formula: re.expr, formula_digest: rd.digest)),
+        ),
+      ),
+    },
+  },
+};

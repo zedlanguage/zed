@@ -1,0 +1,63 @@
+//! Rung 2 decider context and candidate counterexample environment seeding.
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung2.rs (`Rung2Ctx` and environment seeding).
+
+import intern.interner.{sym_id};
+
+import verify.discharge.expr_ops.{ValEnv, val_env_new, val_env_set};
+
+import verify.discharge.rung2_subst.{EqStep, ResidueEntry, residue_list_get};
+
+import verify.discharge.types.{DischargeConfig, ObligationBinder, SymValBinding};
+
+import verify.proof_kernel.expr.{ProofExpr, ProofVal};
+
+/// Shared read-only context of the Rung 2 deciders.
+///
+/// ## Fields
+/// - [binders]: obligation binders.
+/// - [orig_premises]: premises after implication peeling, before substitution.
+/// - [orig_goal]: goal after implication peeling, before substitution.
+/// - [eff_premises]: premises after equality and residue substitution.
+/// - [eff_goal]: goal after equality and residue substitution.
+/// - [eq_steps]: Stage 1 eliminated equalities in elimination order.
+/// - [residues]: Stage 2 merged residue constraints.
+/// - [config]: discharge configuration.
+struct Rung2Ctx {
+  binders: [ObligationBinder],
+  orig_premises: [ProofExpr],
+  orig_goal: ProofExpr,
+  eff_premises: [ProofExpr],
+  eff_goal: ProofExpr,
+  eq_steps: [EqStep],
+  residues: [ResidueEntry],
+  config: DischargeConfig,
+}
+
+/// Seeds the evaluation environment from raw candidate bindings.
+///
+/// With [from_substituted], an integer `q` for a residue-reparameterized variable maps back to `m * q + r`.
+/// Later bindings for the same symbol overwrite earlier ones.
+///
+/// ## Params
+/// - [ctx]: decider context.
+/// - [raw]: candidate bindings.
+/// - [from_substituted]: whether [raw] lives in the substituted variable space.
+///
+/// ## Returns
+/// The seeded [ValEnv].
+seed_env(ctx: Rung2Ctx, raw: [SymValBinding], from_substituted: bool) -> ValEnv = loop i {
+  initial .env = val_env_new();
+  while i < raw.len;
+  rb = raw[i] else #outOfBounds -> SymValBinding(var: sym_id(0), val: #bool(false));
+  mapped: ProofVal = if from_substituted {
+    match rb.val {
+      #int(q) -> match residue_list_get(ctx.residues, rb.var) {
+        #riSome(info) -> #int(info.modulus * q + info.rem),
+        #riNone -> rb.val,
+      },
+      _ -> rb.val,
+    }
+  } else { rb.val };
+  env' = val_env_set(env, rb.var, mapped);
+}.env;

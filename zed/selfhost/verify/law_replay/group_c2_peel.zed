@@ -1,0 +1,356 @@
+//! Group C2 law replay (Law 14): `GenUnfoldingPeel` generator head-peeling for `PrefixScan`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_c2.rs
+//!
+//! Implements `replay_gen_unfolding_peel_impl` peeling the first element from a `RangeMake` or literal
+//! sequence inside `PrefixScan`. Law 15 (`GenKeyOnlySplit`) and the combined Group C2 facade live in
+//! `group_c2`.
+
+import verify.law_replay.group_b1_scan.{is_concrete_non_atom_type};
+
+import verify.law_replay.group_util.{arity_is, fact_at, node_opt, out0};
+
+import verify.law_replay.guards.{region_cannot_fail, value_non_atom_pure};
+
+import verify.law_replay.guards_core.{const_i64, lambda_arity, lambda_body_of};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_can_fire_pair,
+  replay_batch_downgrade_unique,
+  replay_batch_mark_covered_pair,
+  replay_batch_mark_dead,
+  replay_batch_require_linear,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of, replay_index_producer};
+
+import verify.law_replay.index_emit.{
+  collect_prim_nodes,
+  node_span,
+  replay_batch_emit_apply_indirect,
+  replay_batch_emit_const,
+  replay_batch_emit_prim,
+};
+
+import verify.law_replay.keypath.{EmitSite, emit_site_before, node_inputs_arr, node_outputs_arr};
+
+import verify.law_replay.monoid.{in_half_open_range_problem};
+
+import verify.linear.{LinearProblem};
+
+import zir.bytes.{int_fits_i64};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// `PrefixScan` flags bit marking an explicit init operand (`SCAN_FLAG_HAS_INIT`).
+///
+/// ## Returns
+/// The constant `16`.
+local scan_flag_has_init() -> int = 16;
+
+/// `PrefixScan` flags mask for direction and strategy bits (`SCAN_DIR_STRATEGY_MASK = 0x0F`).
+///
+/// ## Returns
+/// The constant `15`.
+local scan_dir_strategy_mask() -> int = 15;
+
+/// `PrefixScan` flags mask for builtin fast-op bits (`SCAN_FAST_OP_MASK = 0x1F << 5`).
+///
+/// ## Returns
+/// The constant `992`.
+local scan_fast_op_mask() -> int = 992;
+
+/// `PrefixScan` flags bit permitting atom accumulators (`SCAN_FLAG_ALLOW_ATOM_ACC`).
+///
+/// ## Returns
+/// The constant `1024`.
+local scan_flag_allow_atom_acc() -> int = 1024;
+
+/// Result of peeling one element and residual collection from a `PrefixScan` generator.
+///
+/// ## Fields
+/// - [st]: Updated [BatchModOut] containing the emitted residual collection.
+/// - [first_elem]: Resolved `ValueId` of the peeled head element.
+/// - [rest_coll]: `ValueId` of the residual collection.
+/// - [req_prob]: Optional Farkas [LinearProblem] proving the range was non-empty.
+local struct PeelOut {
+  st: BatchModOut,
+  first_elem: int,
+  rest_coll: int,
+  req_prob: #some(LinearProblem) | #none,
+}
+
+/// Law 14 (`GenUnfoldingPeel`): Peels the first element from `RangeMake` / literal seq in `PrefixScan`.
+///
+/// Mirrors `group_c2::replay_gen_unfolding_peel`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_gen_unfolding_peel_impl(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  cands = collect_prim_nodes(m, b, #prefixScan);
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < cands.len;
+    (rid, nid) = cands[i] else #outOfBounds -> (-1, -1);
+    st' = if replay_batch_can_fire_one(st.batch, nid) then try_peel_gen_one(st, idx, rid, nid) else st;
+    st
+  }
+}
+
+/// Checks Law 14 side conditions on one `PrefixScan` node and emits the peeled scan when eligible.
+///
+/// Mirrors `group_c2::try_peel_gen_one`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Candidate `PrefixScan` `NodeId`.
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local try_peel_gen_one(st: BatchModOut, idx: ReplayIndex, rid: int, nid: int) -> BatchModOut {
+  m = st.module;
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  out0_v = outputs[0] else #outOfBounds -> -1;
+  out_fact = fact_at(m, out0_v);
+  match out_fact.ty {
+    #array(inner_ty) -> {
+      in0 = inputs[0] else #outOfBounds -> -1;
+      in1 = inputs[1] else #outOfBounds -> -1;
+      in2 = inputs[2] else #outOfBounds -> -1;
+      in3 = inputs[3] else #outOfBounds -> -1;
+      flags = match const_i64(m, idx, in1) { #some(f) -> f, #none -> 0 };
+      step_ok = inputs.len > 2
+        && arity_is(lambda_arity(m, idx, in2), 2, 1)
+        && match lambda_body_of(m, idx, in2) { #some(bd) -> region_cannot_fail(m, idx, bd), #none -> false };
+      ok = inputs.len == 4
+        && outputs.len == 1
+        && is_concrete_non_atom_type(inner_ty)
+        && bitAnd(flags, scan_dir_strategy_mask()) == 0
+        && bitAnd(flags, scan_flag_has_init()) != 0
+        && bitAnd(flags, scan_fast_op_mask()) == 0
+        && bitAnd(flags, scan_flag_allow_atom_acc()) == 0
+        && !(replay_index_const_of(idx, m, in3) is #none)
+        && value_non_atom_pure(m, idx, in3)
+        && step_ok;
+      match if ok then replay_index_producer(idx, in0) else #none {
+        #none -> st,
+        #some(coll_nid) -> if !replay_batch_can_fire_pair(st.batch, nid, coll_nid) { st } else {
+          elem_fact = edge_fact_typed(inner_ty);
+          site = emit_site_before(rid, nid, node_span(m, nid));
+          peeled = peel_collection_head(st, idx, site, coll_nid);
+          match peeled {
+            #none -> st,
+            #some(p) -> emit_peeled_scan(p, site, nid, coll_nid, inputs, out0_v, flags, elem_fact, out_fact),
+          }
+        },
+      }
+    },
+    _ -> st,
+  }
+}
+
+/// Dispatches head peeling across `RangeMake`, `ArrayMake`, and `SeqMake` producers.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [site]: Emission [EmitSite].
+/// - [coll_nid]: Producer collection `NodeId`.
+///
+/// ## Returns
+/// `#some(PeelOut)` or `#none`.
+local peel_collection_head(st: BatchModOut, idx: ReplayIndex, site: EmitSite, coll_nid: int) -> #some(PeelOut)
+  | #none = match node_opt(st.module, coll_nid) {
+  #none -> #none,
+  #some(cn) -> match cn.kind {
+    #prim(#rangeMake(inclusive)) -> peel_range_make(st, idx, site, coll_nid, inclusive),
+    #prim(#arrayMake) -> peel_literal_seq(st, idx, site, coll_nid, #arrayMake),
+    #prim(#seqMake) -> peel_literal_seq(st, idx, site, coll_nid, #seqMake),
+    _ -> #none,
+  },
+};
+
+/// Emits `SeqConcat(SeqMake([step(init, x0)]), PrefixScan(rest, flags, step, init1))` and rewires [nid].
+///
+/// Mirrors `group_c2::emit_peeled_scan`.
+///
+/// ## Params
+/// - [p]: [PeelOut] carrying the peeled head element, residual collection, and optional linear obligation.
+/// - [site]: Target [EmitSite].
+/// - [nid]: Original `PrefixScan` `NodeId`.
+/// - [coll_nid]: Producer collection `NodeId`.
+/// - [inputs]: Original `PrefixScan` inputs.
+/// - [out_v]: Original `PrefixScan` output `ValueId`.
+/// - [flags]: Constant packed scan flags word.
+/// - [elem_fact]: Element [EdgeFact].
+/// - [out_fact]: Scan output [EdgeFact].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local emit_peeled_scan(
+  p: PeelOut,
+  site: EmitSite,
+  nid: int,
+  coll_nid: int,
+  inputs: [int],
+  out_v: int,
+  flags: int,
+  elem_fact: EdgeFact,
+  out_fact: EdgeFact,
+) -> BatchModOut {
+  in2 = inputs[2] else #outOfBounds -> -1;
+  in3 = inputs[3] else #outOfBounds -> -1;
+  step_v = replay_batch_resolve(p.st.batch, in2);
+  d1 = replay_batch_downgrade_unique(p.st.batch, p.st.module, step_v);
+  init_v = replay_batch_resolve(d1.batch, in3);
+  e_init1 = replay_batch_emit_apply_indirect(
+    d1.batch,
+    d1.module,
+    site,
+    [step_v, init_v, p.first_elem],
+    elem_fact,
+  );
+  e_head = replay_batch_emit_prim(e_init1.batch, e_init1.module, site, #seqMake, [e_init1.vid], out_fact);
+  e_flags = replay_batch_emit_const(e_head.batch, e_head.module, site, #int(flags), edge_fact_typed(#int));
+  e_tail = replay_batch_emit_prim(
+    e_flags.batch,
+    e_flags.module,
+    site,
+    #prefixScan,
+    [p.rest_coll, e_flags.vid, step_v, e_init1.vid],
+    out_fact,
+  );
+  e_join = replay_batch_emit_prim(
+    e_tail.batch,
+    e_tail.module,
+    site,
+    #seqConcat,
+    [e_head.vid, e_tail.vid],
+    out_fact,
+  );
+  b1 = replay_batch_mark_dead(replay_batch_substitute(e_join.batch, out_v, e_join.vid), nid);
+  b2 = match p.req_prob { #some(prob) -> replay_batch_require_linear(b1, prob), #none -> b1 };
+  b3 = replay_batch_mark_covered_pair(b2, nid, coll_nid);
+  BatchModOut(batch: b3, module: e_join.module)
+}
+
+/// Peels `lo` from a constant integer `RangeMake`, emitting `RangeMake(lo + 1, hi)` and its range obligation.
+///
+/// Mirrors `group_c2::peel_range_make`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [site]: Emission [EmitSite].
+/// - [coll_nid]: `RangeMake` `NodeId`.
+/// - [inclusive]: `true` for an inclusive upper bound.
+///
+/// ## Returns
+/// `#some(PeelOut)` or `#none`.
+local peel_range_make(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  site: EmitSite,
+  coll_nid: int,
+  inclusive: bool,
+) -> #some(PeelOut) | #none {
+  m = st.module;
+  r_in = node_inputs_arr(m, coll_nid);
+  if r_in.len != 2 { #none } else {
+    r0 = r_in[0] else #outOfBounds -> -1;
+    r1 = r_in[1] else #outOfBounds -> -1;
+    match (replay_index_const_of(idx, m, r0), replay_index_const_of(idx, m, r1)) {
+      (#some(#int(lo)), #some(#int(hi))) -> {
+        lo_next = lo + 1;
+        if !int_fits_i64(lo) || !int_fits_i64(hi) || !int_fits_i64(lo_next) { #none } else {
+          hi_excl = if inclusive then hi + 1 else hi;
+          match in_half_open_range_problem(lo, lo, hi_excl) {
+            #none -> #none,
+            #some(prob) -> {
+              e_lo1 = replay_batch_emit_const(st.batch, m, site, #int(lo_next), edge_fact_typed(#int));
+              coll_fact = fact_at(e_lo1.module, out0(e_lo1.module, coll_nid));
+              r1_res = replay_batch_resolve(e_lo1.batch, r1);
+              e_rest = replay_batch_emit_prim(
+                e_lo1.batch,
+                e_lo1.module,
+                site,
+                #rangeMake(inclusive),
+                [e_lo1.vid, r1_res],
+                coll_fact,
+              );
+              first_elem = replay_batch_resolve(e_rest.batch, r0);
+              #some(
+                PeelOut(
+                  st: BatchModOut(batch: e_rest.batch, module: e_rest.module),
+                  first_elem:,
+                  rest_coll: e_rest.vid,
+                  req_prob: #some(prob),
+                ),
+              )
+            },
+          }
+        }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Peels the leading pure non-atom element from a literal `ArrayMake`/`SeqMake` with at least two elements.
+///
+/// Mirrors `group_c2::peel_literal_seq`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [site]: Emission [EmitSite].
+/// - [coll_nid]: Literal constructor `NodeId`.
+/// - [op]: Constructor [PrimOp] (`#arrayMake` or `#seqMake`).
+///
+/// ## Returns
+/// `#some(PeelOut)` or `#none`.
+local peel_literal_seq(st: BatchModOut, idx: ReplayIndex, site: EmitSite, coll_nid: int, op: PrimOp) -> #some(
+  PeelOut,
+)
+  | #none {
+  m = st.module;
+  elems = node_inputs_arr(m, coll_nid);
+  e0 = elems[0] else #outOfBounds -> -1;
+  if elems.len < 2 || !value_non_atom_pure(m, idx, e0) { #none } else {
+    rest = loop i {
+      initial acc: [int] = [];
+      while i + 1 < elems.len;
+      v = elems[i + 1] else #outOfBounds -> -1;
+      acc' = acc.push(replay_batch_resolve(st.batch, v));
+      acc
+    };
+    coll_fact = fact_at(m, out0(m, coll_nid));
+    e_rest = replay_batch_emit_prim(st.batch, m, site, op, rest, coll_fact);
+    first_elem = replay_batch_resolve(e_rest.batch, e0);
+    #some(
+      PeelOut(
+        st: BatchModOut(batch: e_rest.batch, module: e_rest.module),
+        first_elem:,
+        rest_coll: e_rest.vid,
+        req_prob: #none,
+      ),
+    )
+  }
+}

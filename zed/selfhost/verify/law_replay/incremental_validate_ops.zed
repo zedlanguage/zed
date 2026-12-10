@@ -1,0 +1,303 @@
+//! Local `O(log n)` node/result dominance validators and raw-ID merge sort for `incremental_validate`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/incremental_validate.rs
+//!
+//! Supporting submodule of `verify.law_replay.incremental_validate` holding the core dominance checks,
+//! auxiliary Tier-1/deferred loops, and `O(k log k)` iterative sort for step-0 raw matched IDs.
+
+import verify.law_replay.btree_seq.{region_node_tree_is_live, region_node_tree_rank_of};
+
+import verify.law_replay.btree_seq_types.{RegionNodeTree};
+
+import verify.law_replay.keypath.{node_inputs_arr, node_outputs_arr};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.error.{ZirError};
+
+import zir.hash.util.{default_node, default_region, default_value_def};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{prim_arity_expected_count, prim_arity_matches, prim_op_arity};
+
+/// Sort key entry used when ordering raw step-0 matched nodes by `(rid_key, rank, id)`.
+///
+/// ## Fields
+/// - [rid_key]: Owning region ID (`u32_max()` when out of bounds).
+/// - [rank]: Zero-based region rank (`I64_MAX` when absent from the node tree).
+/// - [id]: Raw physical `NodeId`.
+struct MatchedSortEntry { rid_key: int, rank: int, id: int }
+
+/// Default sentinel [MatchedSortEntry] for bounds-checked array reads.
+///
+/// ## Returns
+/// Zeroed [MatchedSortEntry].
+default_sort_entry() -> MatchedSortEntry = MatchedSortEntry(rid_key: 0, rank: 0, id: 0);
+
+/// Returns `true` iff [a] precedes or equals [b] in lexicographic `(rid_key, rank, id)` order.
+///
+/// ## Params
+/// - [a]: Left entry.
+/// - [b]: Right entry.
+///
+/// ## Returns
+/// `true` iff `(a.rid_key, a.rank, a.id) <= (b.rid_key, b.rank, b.id)`.
+local sort_entry_le(a: MatchedSortEntry, b: MatchedSortEntry) -> bool = if a.rid_key != b.rid_key {
+  a.rid_key < b.rid_key
+} else if a.rank != b.rank { a.rank < b.rank } else { a.id <= b.id };
+
+/// Merges two sorted runs `[lo..mid)` and `[mid..hi)` of [src] in ascending `(rid_key, rank, id)` order.
+///
+/// ## Params
+/// - [src]: Source array containing both sorted runs.
+/// - [lo]: Start index of the left run.
+/// - [mid]: End of left run / start of right run.
+/// - [hi]: Exclusive end of the right run.
+///
+/// ## Returns
+/// Merged sorted slice of length `hi - lo`.
+local merge_sort_runs(src: [MatchedSortEntry], lo: int, mid: int, hi: int) -> [MatchedSortEntry] = loop step {
+  initial ia = lo;
+  initial ib = mid;
+  initial .out: [MatchedSortEntry] = [];
+  while step < hi - lo;
+  if ia < mid && ib < hi {
+    ea = src[ia] else #outOfBounds -> default_sort_entry();
+    eb = src[ib] else #outOfBounds -> default_sort_entry();
+    if sort_entry_le(ea, eb) {
+      ia' = ia + 1;
+      out' = out.push(ea);
+    } else {
+      ib' = ib + 1;
+      out' = out.push(eb);
+    };
+  } else if ia < mid {
+    ea = src[ia] else #outOfBounds -> default_sort_entry();
+    ia' = ia + 1;
+    out' = out.push(ea);
+  } else {
+    eb = src[ib] else #outOfBounds -> default_sort_entry();
+    ib' = ib + 1;
+    out' = out.push(eb);
+  };
+}.out;
+
+/// Sorts [entries] in ascending `(rid_key, rank, id)` order via iterative merge sort ($O(k \log k)$).
+///
+/// ## Params
+/// - [entries]: Unsorted [MatchedSortEntry] array.
+///
+/// ## Returns
+/// Sorted [MatchedSortEntry] array.
+sort_matched_entries(entries: [MatchedSortEntry]) -> [MatchedSortEntry] = if entries.len <= 1 {
+  entries
+} else {
+  n = entries.len;
+  loop {
+    initial width = 1;
+    initial .cur = entries;
+    while width < n;
+    cur' = loop {
+      initial lo = 0;
+      initial .next: [MatchedSortEntry] = [];
+      while lo < n;
+      mid = min(lo + width, n);
+      hi = min(lo + width * 2, n);
+      merged = merge_sort_runs(cur, lo, mid, hi);
+      next' = next.concat(merged);
+      lo' = hi;
+    }.next;
+    width' = width * 2;
+  }.cur
+};
+
+/// Returns `true` when optional [ZirError] [err] is `#none`.
+///
+/// ## Params
+/// - [err]: Optional error accumulator.
+///
+/// ## Returns
+/// `true` iff [err] is `#none`.
+opt_zir_err_none(err: #none | #some(ZirError)) -> bool = match err { #none -> true, #some(_) -> false };
+
+/// Validates that [vid] is live and dominates [use_node] in [use_rid] in $O(\log n)$ time.
+///
+/// Mirrors `incremental_validate.rs::validate_def_dominates_node`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [node_tree]: Active [RegionNodeTree].
+/// - [use_rid]: Enclosing `RegionId` of [use_node].
+/// - [use_node]: Consuming `NodeId`.
+/// - [vid]: Referenced input `ValueId`.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+validate_def_dominates_node_core(
+  m: ZirModule,
+  node_tree: RegionNodeTree,
+  use_rid: int,
+  use_node: int,
+  vid: int,
+) -> #ok | #err(ZirError) = if vid < 0 || vid >= m.values.len {
+  #err(#valueOutOfBounds(vid, m.values.len))
+} else {
+  def = m.values[vid] else #outOfBounds -> default_value_def();
+  if def.region != use_rid { #err(#scopeViolation(vid, def.region, use_rid, #some(use_node))) } else {
+    match def.origin {
+      #regionParam(_, _) -> #ok,
+      #nodeOutput(def_n, _) -> match region_node_tree_rank_of(node_tree, def_n) {
+        #none -> #err(#scopeViolation(vid, def.region, use_rid, #some(use_node))),
+        #some(def_rank) -> match region_node_tree_rank_of(node_tree, use_node) {
+          #none -> #err(#nodeOutOfBounds(use_node, m.nodes.len)),
+          #some(use_rank) -> if def_rank >= use_rank {
+            #err(#scopeViolation(vid, def.region, use_rid, #some(use_node)))
+          } else { #ok },
+        },
+      },
+    }
+  }
+};
+
+/// Validates arity and dominance of a newly emitted `#constVal` / `#prim` node in $O(\log n)$ time.
+///
+/// Mirrors `incremental_validate.rs::validate_emitted_node_local`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [node_tree]: Active [RegionNodeTree].
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Newly emitted `NodeId`.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+validate_emitted_node_core(m: ZirModule, node_tree: RegionNodeTree, rid: int, nid: int) -> #ok
+  | #err(ZirError) = if nid < 0 || nid >= m.nodes.len { #err(#nodeOutOfBounds(nid, m.nodes.len)) } else {
+  node = m.nodes[nid] else #outOfBounds -> default_node();
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  arity_res: #ok | #err(ZirError) = match node.kind {
+    #constVal(cid) -> if inputs.len != 0 || outputs.len != 1 || cid < 0 || cid >= m.consts.len {
+      #err(#arityMismatch(rid, nid, 0, inputs.len))
+    } else { #ok },
+    #prim(op) -> {
+      arity = prim_op_arity(op);
+      if !prim_arity_matches(arity, inputs.len) || outputs.len != 1 {
+        #err(#arityMismatch(rid, nid, prim_arity_expected_count(arity), inputs.len))
+      } else { #ok }
+    },
+    _ -> #ok,
+  };
+  match arity_res {
+    #err(e) -> #err(e),
+    #ok -> {
+      first_err = loop i {
+        initial .err: #none | #some(ZirError) = #none;
+        while i < inputs.len && opt_zir_err_none(err);
+        inp = get_int(inputs, i, -1);
+        err' = match validate_def_dominates_node_core(m, node_tree, rid, nid, inp) {
+          #ok -> #none,
+          #err(e) -> #some(e),
+        };
+      }.err;
+      match first_err { #none -> #ok, #some(e) -> #err(e) }
+    },
+  }
+};
+
+/// Validates that [vid] is live in [rid] for a `reg.results` entry in $O(1)$ time.
+///
+/// Mirrors `incremental_validate.rs::validate_def_dominates_result`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [node_tree]: Active [RegionNodeTree].
+/// - [rid]: Target `RegionId`.
+/// - [vid]: Result `ValueId`.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+validate_def_dominates_result_core(m: ZirModule, node_tree: RegionNodeTree, rid: int, vid: int) -> #ok
+  | #err(ZirError) = if vid < 0 || vid >= m.values.len { #err(#valueOutOfBounds(vid, m.values.len)) } else {
+  def = m.values[vid] else #outOfBounds -> default_value_def();
+  live = match def.origin {
+    #regionParam(_, _) -> true,
+    #nodeOutput(node, _) -> region_node_tree_is_live(node_tree, node),
+  };
+  if def.region == rid && live { #ok } else { #err(#scopeViolation(vid, def.region, rid, #none)) }
+};
+
+/// Validates inputs of all live non-emitted dirty nodes for Tier-1 commits.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [node_tree]: Active [RegionNodeTree].
+/// - [dirty_nodes]: Nodes whose inputs were modified.
+/// - [emitted_set]: Membership set of newly emitted `NodeId`s.
+///
+/// ## Returns
+/// `#ok` or first `#err(ZirError)`.
+validate_tier1_dirty_users(
+  m: ZirModule,
+  node_tree: RegionNodeTree,
+  dirty_nodes: [int],
+  emitted_set: Map(int, bool),
+) -> #ok | #err(ZirError) {
+  first_err = loop i {
+    initial .err: #none | #some(ZirError) = #none;
+    while i < dirty_nodes.len && opt_zir_err_none(err);
+    c = get_int(dirty_nodes, i, -1);
+    if !emitted_set.contains(c) && region_node_tree_is_live(node_tree, c) {
+      rid = if c >= 0 && c < m.nodes.len { (m.nodes[c] else #outOfBounds -> default_node()).region } else {
+        0
+      };
+      ins = node_inputs_arr(m, c);
+      err' = loop j {
+        initial .e_in: #none | #some(ZirError) = #none;
+        while j < ins.len && opt_zir_err_none(e_in);
+        inp = get_int(ins, j, -1);
+        e_in' = match validate_def_dominates_node_core(m, node_tree, rid, c, inp) {
+          #ok -> #none,
+          #err(e) -> #some(e),
+        };
+      }.e_in;
+    };
+  }.err;
+  match first_err { #none -> #ok, #some(e) -> #err(e) }
+}
+
+/// Validates value bounds and same-region result dominance across [subst_order] for deferred commits.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [node_tree]: Active [RegionNodeTree].
+/// - [subst_order]: Ordered `(old_v, new_v)` substitution pairs.
+///
+/// ## Returns
+/// `#ok` or first `#err(ZirError)`.
+validate_deferred_subst_results(m: ZirModule, node_tree: RegionNodeTree, subst_order: [(int, int)]) -> #ok
+  | #err(ZirError) {
+  vcount = m.values.len;
+  first_err = loop i {
+    initial .err: #none | #some(ZirError) = #none;
+    while i < subst_order.len && opt_zir_err_none(err);
+    (old_v, new_v) = subst_order[i] else #outOfBounds -> (-1, -1);
+    if new_v < 0 || new_v >= vcount {
+      err' = #some(#valueOutOfBounds(new_v, vcount));
+    } else if old_v >= 0 && old_v < vcount {
+      new_def = m.values[new_v] else #outOfBounds -> default_value_def();
+      old_def = m.values[old_v] else #outOfBounds -> default_value_def();
+      if old_def.region == new_def.region && old_def.region >= 0 && old_def.region < m.regions.len {
+        reg = m.regions[old_def.region] else #outOfBounds -> default_region();
+        if contains_int(reg.results, new_v) {
+          err' = match validate_def_dominates_result_core(m, node_tree, old_def.region, new_v) {
+            #ok -> #none,
+            #err(e) -> #some(e),
+          };
+        };
+      };
+    };
+  }.err;
+  match first_err { #none -> #ok, #some(e) -> #err(e) }
+}

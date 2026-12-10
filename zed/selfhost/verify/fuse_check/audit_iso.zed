@@ -1,0 +1,316 @@
+//! Strictly `O(V + E)` lock-step RVSDG region isomorphism engine with inline `ValueKeyPath`, `NodeRemapInfo`,
+//! and outer-origin compatibility checks.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/audit_iso.rs; the opcode and fact comparisons live in
+//! `verify.fuse_check.audit_iso_base`.
+
+import verify.fuse_check.audit_iso_base.{IsoState, IsoStep, facts_iso, kinds_iso, outer_origin_compat};
+
+import verify.fuse_check.index_base.{node_ins, node_outs, remap_info_empty};
+
+import verify.fuse_check.zir_eq.{
+  lineage_transform_eq,
+  node_empty,
+  node_remap_iso,
+  origin_descriptor_eq,
+  region_empty,
+  region_kind_eq,
+  value_keypath_empty,
+};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{KeyStep, ValueKeyPath};
+
+import zir.keypath_ops.{key_step_eq};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Read-only inputs of one isomorphism check (the immutable half of Rust `IsoState`).
+///
+/// ## Fields
+/// - [b]: `before` [ZirModule].
+/// - [a]: `after` [ZirModule].
+/// - [b_remaps]: `NodeId -> remap index` for [b] (`-1` when absent).
+/// - [a_remaps]: `NodeId -> remap index` for [a] (`-1` when absent).
+/// - [b_kps]: `ValueId -> keypath index` for [b] (`-1` when absent).
+/// - [a_kps]: `ValueId -> keypath index` for [a] (`-1` when absent).
+/// - [allow_outer]: Whether values defined outside the roots may be paired on first use.
+struct IsoCtx {
+  b: ZirModule,
+  a: ZirModule,
+  b_remaps: [int],
+  a_remaps: [int],
+  b_kps: [int],
+  a_kps: [int],
+  allow_outer: bool,
+}
+
+/// Checks that `before` value [bv] corresponds to `after` value [av], pairing outer values on first use.
+///
+/// Mirrors `IsoState::val_matches`.
+///
+/// ## Params
+/// - [cx]: Read-only [IsoCtx].
+/// - [st]: Current [IsoState].
+/// - [bv]: `before` `ValueId`.
+/// - [av]: `after` `ValueId`.
+///
+/// ## Returns
+/// [IsoStep] carrying the match result and the possibly extended outer map.
+local val_matches(cx: IsoCtx, st: IsoState, bv: int, av: int) -> IsoStep = match st.vmap.get(bv) {
+  #notFound -> if !cx.allow_outer { IsoStep(ok: false, st:) } else {
+    match st.outer_map.get(bv) {
+      // A free value not seen before is paired once its fact and origin agree.
+      #notFound -> if st.outer_rev.contains(av)
+        || !facts_iso(cx.b, cx.a, bv, av, st.rmap)
+        || !outer_origin_compat(cx.b, cx.a, bv, av) { IsoStep(ok: false, st:) } else {
+        IsoStep(
+          ok: true,
+          st: st with { outer_map = st.outer_map.set(bv, av), outer_rev = st.outer_rev.set(av, bv) },
+        )
+      },
+      mapped -> IsoStep(ok: mapped == av, st:),
+    }
+  },
+  mapped -> IsoStep(ok: mapped == av, st:),
+};
+
+/// Compares two keypath step lists in order, matching dynamic keys through [val_matches].
+///
+/// ## Params
+/// - [cx]: Read-only [IsoCtx].
+/// - [st]: Current [IsoState].
+/// - [b_steps]: `before` [KeyStep]s.
+/// - [a_steps]: `after` [KeyStep]s.
+///
+/// ## Returns
+/// [IsoStep] with `ok == false` on the first differing step.
+local steps_iso(cx: IsoCtx, st: IsoState, b_steps: [KeyStep], a_steps: [KeyStep]) -> IsoStep = if b_steps.len
+  != a_steps.len { IsoStep(ok: false, st:) } else {
+  loop i {
+    initial acc = IsoStep(ok: true, st:);
+    while i < b_steps.len && acc.ok;
+    bs = b_steps[i] else #outOfBounds -> #rank(0);
+    as_ = a_steps[i] else #outOfBounds -> #rank(0);
+    // Dynamic keys are SSA values and match through the value maps; other steps compare structurally.
+    acc' = match bs {
+      #dynamicKey(bv2) -> match as_ {
+        #dynamicKey(av2) -> val_matches(cx, acc.st, bv2, av2),
+        _ -> IsoStep(ok: false, st: acc.st),
+      },
+      _ -> IsoStep(ok: key_step_eq(bs, as_), st: acc.st),
+    };
+    acc
+  }
+};
+
+/// Compares the keypaths attached to `before` value [bv] and `after` value [av].
+///
+/// Mirrors `IsoState::keypaths_iso`: both absent match; otherwise source, transform, origin, and steps must
+/// agree.
+///
+/// ## Params
+/// - [cx]: Read-only [IsoCtx].
+/// - [st]: Current [IsoState].
+/// - [bv]: `before` `ValueId`.
+/// - [av]: `after` `ValueId`.
+///
+/// ## Returns
+/// [IsoStep] with the comparison result.
+local keypaths_iso(cx: IsoCtx, st: IsoState, bv: int, av: int) -> IsoStep {
+  bk = get_int(cx.b_kps, bv, -1);
+  ak = get_int(cx.a_kps, av, -1);
+  if bk < 0 || ak < 0 { IsoStep(ok: bk < 0 && ak < 0, st:) } else {
+    bkp: ValueKeyPath = cx.b.keypaths[bk] else #outOfBounds -> value_keypath_empty();
+    akp: ValueKeyPath = cx.a.keypaths[ak] else #outOfBounds -> value_keypath_empty();
+    // The source is compared first, as in Rust, so it may pair an outer value.
+    src = match bkp.source {
+      #none -> IsoStep(ok: akp.source is #none, st:),
+      #some(bs) -> match akp.source {
+        #some(asrc) -> val_matches(cx, st, bs, asrc),
+        #none -> IsoStep(ok: false, st:),
+      },
+    };
+    if !src.ok
+      || !lineage_transform_eq(bkp.transform, akp.transform)
+      || !origin_descriptor_eq(bkp.origin, akp.origin) { IsoStep(ok: false, st: src.st) } else {
+      steps_iso(cx, src.st, bkp.keypath.steps, akp.keypath.steps)
+    }
+  }
+}
+
+/// Compares the remap records attached to `before` node [bn] and `after` node [an].
+///
+/// ## Params
+/// - [cx]: Read-only [IsoCtx].
+/// - [bn]: `before` `NodeId`.
+/// - [an]: `after` `NodeId`.
+///
+/// ## Returns
+/// `true` iff both are absent or both exist and match field by field.
+local remaps_iso(cx: IsoCtx, bn: int, an: int) -> bool {
+  bi = get_int(cx.b_remaps, bn, -1);
+  ai = get_int(cx.a_remaps, an, -1);
+  if bi < 0 || ai < 0 { bi < 0 && ai < 0 } else {
+    bm: NodeRemapInfo = cx.b.remaps[bi] else #outOfBounds -> remap_info_empty();
+    am: NodeRemapInfo = cx.a.remaps[ai] else #outOfBounds -> bm;
+    node_remap_iso(bm, am)
+  }
+}
+
+/// Compares two value lists pairwise through [val_matches].
+///
+/// ## Params
+/// - [cx]: Read-only [IsoCtx].
+/// - [st]: Current [IsoState].
+/// - [bs]: `before` `ValueId`s.
+/// - [as_]: `after` `ValueId`s (same length as [bs]).
+///
+/// ## Returns
+/// [IsoStep] with `ok == false` on the first mismatch.
+local vals_match(cx: IsoCtx, st: IsoState, bs: [int], as_: [int]) -> IsoStep = loop i {
+  initial acc = IsoStep(ok: true, st:);
+  while i < bs.len && acc.ok;
+  acc' = val_matches(cx, acc.st, get_int(bs, i, -1), get_int(as_, i, -1));
+  acc
+};
+
+/// Checks the facts and keypaths of paired defined values, then records each pair in `vmap`.
+///
+/// Used for node outputs and region parameters, which Rust handles with the same loop body.
+///
+/// ## Params
+/// - [cx]: Read-only [IsoCtx].
+/// - [st]: Current [IsoState].
+/// - [bs]: `before` defined `ValueId`s.
+/// - [as_]: `after` defined `ValueId`s (same length as [bs]).
+///
+/// ## Returns
+/// [IsoStep] with `ok == false` on the first mismatch.
+local bind_defs(cx: IsoCtx, st: IsoState, bs: [int], as_: [int]) -> IsoStep = loop i {
+  initial acc = IsoStep(ok: true, st:);
+  while i < bs.len && acc.ok;
+  bv = get_int(bs, i, -1);
+  av = get_int(as_, i, -1);
+  acc' = if !facts_iso(cx.b, cx.a, bv, av, acc.st.rmap) { IsoStep(ok: false, st: acc.st) } else {
+    kp = keypaths_iso(cx, acc.st, bv, av);
+    // A pair is recorded only once it has passed both checks; later pairs may refer to it.
+    if kp.ok { IsoStep(ok: true, st: kp.st with { vmap = kp.st.vmap.set(bv, av) }) } else { kp }
+  };
+  acc
+};
+
+/// Compares `before` node [bn] with `after` node [an] and records their outputs.
+///
+/// Mirrors `IsoState::check_node`.
+///
+/// ## Params
+/// - [cx]: Read-only [IsoCtx].
+/// - [st]: Current [IsoState].
+/// - [bn]: `before` `NodeId`.
+/// - [an]: `after` `NodeId`.
+///
+/// ## Returns
+/// [IsoStep] with the comparison result.
+local check_node(cx: IsoCtx, st: IsoState, bn: int, an: int) -> IsoStep = if bn < 0
+  || bn >= cx.b.nodes.len
+  || an < 0
+  || an >= cx.a.nodes.len { IsoStep(ok: false, st:) } else {
+  b_node = cx.b.nodes[bn] else #outOfBounds -> node_empty();
+  a_node = cx.a.nodes[an] else #outOfBounds -> node_empty();
+  // Opcodes first: this also pairs and queues the child regions.
+  ks = kinds_iso(cx.b, cx.a, b_node.kind, a_node.kind, st);
+  b_ins = node_ins(cx.b, bn);
+  a_ins = node_ins(cx.a, an);
+  if !ks.ok || b_ins.len != a_ins.len { IsoStep(ok: false, st: ks.st) } else {
+    ins = vals_match(cx, ks.st, b_ins, a_ins);
+    b_outs = node_outs(cx.b, bn);
+    a_outs = node_outs(cx.a, an);
+    if !ins.ok || b_outs.len != a_outs.len { IsoStep(ok: false, st: ins.st) } else {
+      outs = bind_defs(cx, ins.st, b_outs, a_outs);
+      if !outs.ok { outs } else { IsoStep(ok: remaps_iso(cx, bn, an), st: outs.st) }
+    }
+  }
+};
+
+/// Compares one queued region pair: shape, parameters, nodes in order, then results.
+///
+/// ## Params
+/// - [cx]: Read-only [IsoCtx].
+/// - [st]: Current [IsoState].
+/// - [br_id]: `before` `RegionId`.
+/// - [ar_id]: `after` `RegionId`.
+///
+/// ## Returns
+/// [IsoStep] with the comparison result.
+local check_region(cx: IsoCtx, st: IsoState, br_id: int, ar_id: int) -> IsoStep = if br_id < 0
+  || br_id >= cx.b.regions.len
+  || ar_id < 0
+  || ar_id >= cx.a.regions.len { IsoStep(ok: false, st:) } else {
+  br = cx.b.regions[br_id] else #outOfBounds -> region_empty();
+  ar = cx.a.regions[ar_id] else #outOfBounds -> region_empty();
+  if !region_kind_eq(br.kind, ar.kind)
+    || br.params.len != ar.params.len
+    || br.nodes.len != ar.nodes.len
+    || br.results.len != ar.results.len { IsoStep(ok: false, st:) } else {
+    params = bind_defs(cx, st, br.params, ar.params);
+    // Nodes are compared in topological order so every input is mapped before it is used.
+    nodes = loop i {
+      initial acc = params;
+      while i < br.nodes.len && acc.ok;
+      acc' = check_node(cx, acc.st, get_int(br.nodes, i, -1), get_int(ar.nodes, i, -1));
+      acc
+    };
+    if !nodes.ok { nodes } else { vals_match(cx, nodes.st, br.results, ar.results) }
+  }
+};
+
+/// Checks lock-step structural isomorphism of two regions in `O(min(|r1|, |r2|))` time.
+///
+/// Mirrors `audit_iso.rs::regions_isomorphic`: FIFO region traversal maps dominating values before use.
+///
+/// ## Params
+/// - [b]: `before` [ZirModule].
+/// - [a]: `after` [ZirModule].
+/// - [b_root]: `before` root `RegionId`.
+/// - [a_root]: `after` root `RegionId`.
+/// - [b_remaps]: `NodeId -> remap index` for [b] (`-1` when absent).
+/// - [a_remaps]: `NodeId -> remap index` for [a] (`-1` when absent).
+/// - [b_kps]: `ValueId -> keypath index` for [b] (`-1` when absent).
+/// - [a_kps]: `ValueId -> keypath index` for [a] (`-1` when absent).
+/// - [allow_outer]: Whether free values defined outside the roots may be paired on first use.
+///
+/// ## Returns
+/// `true` iff the two region trees are isomorphic.
+regions_isomorphic(
+  b: ZirModule,
+  a: ZirModule,
+  b_root: int,
+  a_root: int,
+  b_remaps: [int],
+  a_remaps: [int],
+  b_kps: [int],
+  a_kps: [int],
+  allow_outer: bool,
+) -> bool {
+  cx = IsoCtx(b:, a:, b_remaps:, a_remaps:, b_kps:, a_kps:, allow_outer:);
+  st0 = IsoState(
+    rmap: Map().set(b_root, a_root),
+    vmap: Map(),
+    outer_map: Map(),
+    outer_rev: Map(),
+    queue_b: [b_root],
+    queue_a: [a_root],
+  );
+  // Regions are compared in FIFO order; comparing nodes may append child pairs to the queue.
+  done = loop head {
+    initial acc = IsoStep(ok: true, st: st0);
+    while head < acc.st.queue_b.len && acc.ok;
+    acc' = check_region(cx, acc.st, get_int(acc.st.queue_b, head, -1), get_int(acc.st.queue_a, head, -1));
+    acc
+  };
+  done.ok
+}

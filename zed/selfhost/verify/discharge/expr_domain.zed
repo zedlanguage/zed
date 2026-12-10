@@ -1,0 +1,261 @@
+//! Strictly iterative binder-domain membership and deterministic default-value selection over [BinderDomain]
+//! and [ProofVal].
+//!
+//! Mirrors: crates/zed-verify/src/discharge/expr_util.rs (`val_in_domain`, `default_domain_val`) 1-to-1;
+//! finite-domain materialization and odometer advancement live in `verify.discharge.expr_mat`.
+
+import intern.interner.{sym_id};
+
+import verify.discharge.expr_eq.{val_list_contains};
+
+import verify.discharge.expr_ops.{OptProofVal, default_proof_val, sym_list_contains};
+
+import verify.discharge.types.{BinderDomain};
+
+import verify.proof_kernel.expr.{ProofVal};
+
+/// Worklist pair for strictly iterative [val_in_domain].
+///
+/// ## Fields
+/// - [val]: ground value to test.
+/// - [dom]: expected binder domain.
+local struct ValDomPair { val: ProofVal, dom: BinderDomain }
+
+/// Step result for [step_val_in_domain].
+///
+/// ## Fields
+/// - [ok]: whether the current pair matched its domain shape.
+/// - [stk]: updated membership worklist stack.
+local struct VdStep { ok: bool, stk: [ValDomPair] }
+
+/// Stack step for strictly iterative [default_domain_val].
+///
+/// ## Variants
+/// - [#dvEmit(BinderDomain)]: emit one default value for this domain.
+/// - [#dvBuildTuple(int)]: collect trailing `n` values into `#tuple`.
+local type DefValStep = #dvEmit(BinderDomain) | #dvBuildTuple(int);
+
+/// Mutable state threaded through one iteration of [default_domain_val].
+///
+/// ## Fields
+/// - [stk]: active emission step stack.
+/// - [out]: constructed ground value stack.
+/// - [ok]: `false` once an empty domain is encountered.
+local struct DefValState { stk: [DefValStep], out: [ProofVal], ok: bool }
+
+/// Pops the final [ValDomPair] from [stk], returning the remaining prefix.
+///
+/// ## Params
+/// - [stk]: membership worklist stack.
+///
+/// ## Returns
+/// Remaining stack prefix.
+local pop_vd_pair(stk: [ValDomPair]) -> [ValDomPair] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    def_p = ValDomPair(val: default_proof_val(), dom: #bdInt);
+    loop i {
+      initial .out: [ValDomPair] = [];
+      while i < n - 1;
+      el = stk[i] else #outOfBounds -> def_p;
+      out' = out.push(el);
+    }.out
+  }
+}
+
+/// Checks whether every element of [es] is `#int(_)`.
+///
+/// ## Params
+/// - [es]: tuple element values.
+///
+/// ## Returns
+/// `true` iff all elements are integers.
+local all_pv_int(es: [ProofVal]) -> bool {
+  loop i {
+    initial .ok = true;
+    while i < es.len && ok;
+    el: ProofVal = es[i] else #outOfBounds -> default_proof_val();
+    is_int = match el { #int(_) -> true, _ -> false };
+    if !is_int {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Checks one `(val, dom)` pair against its domain constructor and pushes tuple children.
+///
+/// ## Params
+/// - [cur]: popped value-domain pair.
+/// - [rest]: remaining worklist stack.
+///
+/// ## Returns
+/// [VdStep] with match outcome and updated stack.
+local step_val_in_domain(cur: ValDomPair, rest: [ValDomPair]) -> VdStep = match cur.dom {
+  #bdBool -> match cur.val { #bool(_) -> VdStep(ok: true, stk: rest), _ -> VdStep(ok: false, stk: rest) },
+  #bdInt -> match cur.val { #int(_) -> VdStep(ok: true, stk: rest), _ -> VdStep(ok: false, stk: rest) },
+  #bdFiniteAtoms(atoms) -> match cur.val {
+    #atom(a) -> VdStep(ok: sym_list_contains(atoms, a), stk: rest),
+    _ -> VdStep(ok: false, stk: rest),
+  },
+  #bdFiniteVals(vals) -> VdStep(ok: val_list_contains(vals, cur.val), stk: rest),
+  #bdIntRange(bounds) -> match cur.val {
+    #int(n) -> VdStep(ok: n >= bounds.lo && n <= bounds.hi, stk: rest),
+    _ -> VdStep(ok: false, stk: rest),
+  },
+  #bdParametricShape(ps) -> match cur.val {
+    #tuple(es) -> VdStep(ok: es.len == ps.arity && all_pv_int(es), stk: rest),
+    _ -> VdStep(ok: false, stk: rest),
+  },
+  #bdTuple(ds) -> match cur.val {
+    #tuple(es) -> if es.len != ds.len { VdStep(ok: false, stk: rest) } else {
+      next_stk = loop i {
+        initial .s = rest;
+        while i < es.len;
+        ev: ProofVal = es[i] else #outOfBounds -> default_proof_val();
+        ed: BinderDomain = ds[i] else #outOfBounds -> #bdInt;
+        s' = s.push(ValDomPair(val: ev, dom: ed));
+      }.s;
+      VdStep(ok: true, stk: next_stk)
+    },
+    _ -> VdStep(ok: false, stk: rest),
+  },
+};
+
+/// Strictly iterative membership predicate checking whether [val] belongs to [dom].
+///
+/// Mirrors `val_in_domain` 1-to-1 in $O(|val| + |dom|)$ time.
+///
+/// ## Params
+/// - [val]: candidate ground value.
+/// - [dom]: declared binder domain.
+///
+/// ## Returns
+/// `true` iff [val] is a valid inhabitant of [dom].
+val_in_domain(val: ProofVal, dom: BinderDomain) -> bool {
+  def_p = ValDomPair(val: default_proof_val(), dom: #bdInt);
+  loop {
+    initial stk: [ValDomPair] = [ValDomPair(val:, dom:)];
+    initial .ok = true;
+    while ok && stk.len > 0;
+    cur = stk[stk.len - 1] else #outOfBounds -> def_p;
+    step = step_val_in_domain(cur, pop_vd_pair(stk));
+    ok' = step.ok;
+    stk' = step.stk;
+  }.ok
+}
+
+/// Pops the final [DefValStep] from [stk], returning the remaining prefix.
+///
+/// ## Params
+/// - [stk]: default-value step stack.
+///
+/// ## Returns
+/// Remaining stack prefix.
+local pop_dv_step(stk: [DefValStep]) -> [DefValStep] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    def_s: DefValStep = #dvBuildTuple(0);
+    loop i {
+      initial .out: [DefValStep] = [];
+      while i < n - 1;
+      el: DefValStep = stk[i] else #outOfBounds -> def_s;
+      out' = out.push(el);
+    }.out
+  }
+}
+
+/// Emits one default ground value (or tuple expansion) for [d] onto `st`.
+///
+/// ## Params
+/// - [d]: domain to inhabit.
+/// - [rest]: remaining step stack.
+/// - [out]: current output value stack.
+///
+/// ## Returns
+/// Updated [DefValState].
+local step_def_emit(d: BinderDomain, rest: [DefValStep], out: [ProofVal]) -> DefValState = match d {
+  #bdBool -> DefValState(stk: rest, out: out.push(#bool(false)), ok: true),
+  #bdInt -> DefValState(stk: rest, out: out.push(#int(0)), ok: true),
+  #bdFiniteAtoms(atoms) -> if atoms.len == 0 { DefValState(stk: rest, out:, ok: false) } else {
+    a0 = atoms[0] else #outOfBounds -> sym_id(0);
+    DefValState(stk: rest, out: out.push(#atom(a0)), ok: true)
+  },
+  #bdFiniteVals(vals) -> if vals.len == 0 { DefValState(stk: rest, out:, ok: false) } else {
+    v0: ProofVal = vals[0] else #outOfBounds -> default_proof_val();
+    DefValState(stk: rest, out: out.push(v0), ok: true)
+  },
+  #bdIntRange(bounds) -> if bounds.hi < bounds.lo { DefValState(stk: rest, out:, ok: false) } else {
+    pick = if 0 >= bounds.lo && 0 <= bounds.hi then 0 else bounds.lo;
+    DefValState(stk: rest, out: out.push(#int(pick)), ok: true)
+  },
+  #bdParametricShape(ps) -> {
+    slots = loop i {
+      initial .acc: [ProofVal] = [];
+      while i < ps.arity;
+      acc' = acc.push(#int(i));
+    }.acc;
+    DefValState(stk: rest, out: out.push(#tuple(slots)), ok: true)
+  },
+  #bdTuple(elems) -> {
+    s0 = rest.push(#dvBuildTuple(elems.len));
+    s1 = loop i {
+      initial .s = s0;
+      while i < elems.len;
+      ed: BinderDomain = elems[elems.len - 1 - i] else #outOfBounds -> #bdInt;
+      s' = s.push(#dvEmit(ed));
+    }.s;
+    DefValState(stk: s1, out:, ok: true)
+  },
+};
+
+/// Combines trailing [n] ground values on [out] into a single `#tuple`.
+///
+/// ## Params
+/// - [n]: tuple arity.
+/// - [out]: output value stack.
+///
+/// ## Returns
+/// Value stack with trailing [n] entries replaced by their tuple.
+local build_def_tuple(n: int, out: [ProofVal]) -> [ProofVal] {
+  start = if out.len > n then out.len - n else 0;
+  prefix = loop i {
+    initial .p: [ProofVal] = [];
+    while i < start;
+    el: ProofVal = out[i] else #outOfBounds -> default_proof_val();
+    p' = p.push(el);
+  }.p;
+  elems = loop i {
+    initial .e: [ProofVal] = [];
+    while start + i < out.len;
+    el: ProofVal = out[start + i] else #outOfBounds -> default_proof_val();
+    e' = e.push(el);
+  }.e;
+  prefix.push(#tuple(elems))
+}
+
+/// Returns one deterministic in-domain [ProofVal] for [dom], or `#pvNone` if empty.
+///
+/// Mirrors `default_domain_val` 1-to-1 strictly iteratively.
+///
+/// ## Params
+/// - [dom]: binder domain to inhabit.
+///
+/// ## Returns
+/// `#pvSome(val)` when inhabited, or `#pvNone` if [dom] is empty.
+default_domain_val(dom: BinderDomain) -> OptProofVal {
+  def_s: DefValStep = #dvBuildTuple(0);
+  fin = loop {
+    initial .st: DefValState = DefValState(stk: [#dvEmit(dom)], out: [], ok: true);
+    while st.ok && st.stk.len > 0;
+    step: DefValStep = st.stk[st.stk.len - 1] else #outOfBounds -> def_s;
+    rest = pop_dv_step(st.stk);
+    st' = match step {
+      #dvEmit(d) -> step_def_emit(d, rest, st.out),
+      #dvBuildTuple(n) -> DefValState(stk: rest, out: build_def_tuple(n, st.out), ok: true),
+    };
+  }.st;
+  if !fin.ok || fin.out.len == 0 { #pvNone } else {
+    res: ProofVal = fin.out[fin.out.len - 1] else #outOfBounds -> default_proof_val();
+    #pvSome(res)
+  }
+}

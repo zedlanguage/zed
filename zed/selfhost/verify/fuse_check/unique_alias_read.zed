@@ -1,0 +1,122 @@
+//! Slot-aware borrowed-read classification and atom-value checks for `unique_alias`.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/unique_alias.rs (`is_atom_inspection_op`, `value_may_be_atom`,
+//! `value_is_numeric_non_atom`, and `is_borrowed_read_slot`), delegating `prim_is_non_retaining_read` to live
+//! `zir.prim_meta`.
+
+import verify.fuse_check.guards_type.{type_admits_atom};
+
+import verify.fuse_check.zir_eq.{node_empty};
+
+import zir.arr.{get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{ValueDef, ZirModule};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+import zir.prim_meta.{prim_is_non_retaining_read};
+
+/// Slot-aware non-retaining read predicate mirroring `zed_zir::prim_is_non_retaining_read`.
+///
+/// ## Params
+/// - [op]: Primitive opcode.
+/// - [slot]: Zero-based input operand index.
+///
+/// ## Returns
+/// `true` iff operand [slot] of [op] is a non-retaining borrowed read (for non-atom inputs).
+prim_is_non_retaining_read_slot(op: PrimOp, slot: int) -> bool = prim_is_non_retaining_read(op, slot);
+
+/// Returns `true` iff [op] inspects an atom without retaining it as a container value.
+///
+/// ## Params
+/// - [op]: Primitive opcode.
+///
+/// ## Returns
+/// `true` for `#atomTag`, `#atomIs`, `#isAnyAtom`, and `#atomPayload`.
+local is_atom_inspection_op(op: PrimOp) -> bool = match op {
+  #atomTag -> true,
+  #atomIs(_) -> true,
+  #isAnyAtom -> true,
+  #atomPayload -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [vid] may evaluate to a failure atom (producer or type admits atom).
+///
+/// Mirrors `unique_alias::value_may_be_atom`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` if [vid] is produced by `#atomWrap`/`#constVal(#atom)`, lacks an edge fact, or has an
+/// atom-admitting type.
+local value_may_be_atom(m: ZirModule, vid: int) -> bool {
+  prod_atom = if vid >= 0 && vid < m.values.len {
+    vd = m.values[vid] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+    match vd.origin {
+      #nodeOutput(nid, _) -> if nid >= 0 && nid < m.nodes.len {
+        nd = m.nodes[nid] else #outOfBounds -> node_empty();
+        match nd.kind {
+          #prim(#atomWrap(_)) -> true,
+          #constVal(cid) -> if cid >= 0 && cid < m.consts.len {
+            (m.consts[cid] else #outOfBounds -> #unit) is #atom
+          } else { false },
+          _ -> false,
+        }
+      } else { false },
+      #regionParam(_, _) -> false,
+    }
+  } else { false };
+  if prod_atom { true } else if vid < 0 || vid >= m.edge_facts.len { true } else {
+    ef = m.edge_facts[vid] else #outOfBounds -> edge_fact_unknown();
+    type_admits_atom(ef.ty)
+  }
+}
+
+/// Returns `true` iff [vid] is a non-atom numeric scalar (`#int`, `#rat`, `#f64`, `#f32`).
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff [vid] is strictly numeric and cannot carry an atom.
+local value_is_numeric_non_atom(m: ZirModule, vid: int) -> bool = !value_may_be_atom(m, vid)
+  && if vid >= 0 && vid < m.edge_facts.len {
+    ef = m.edge_facts[vid] else #outOfBounds -> edge_fact_unknown();
+    match ef.ty { #int -> true, #rat -> true, #f64 -> true, #f32 -> true, _ -> false }
+  } else { false };
+
+/// Returns `true` iff operand [slot] carrying [vid] in a node of [kind] is a borrowed read.
+///
+/// Mirrors `unique_alias::is_borrowed_read_slot`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [ins]: All input `ValueId`s of the node.
+/// - [vid]: Value at [slot].
+/// - [kind]: Node [NodeKind].
+/// - [slot]: Zero-based operand slot index.
+///
+/// ## Returns
+/// `true` iff this operand use borrows [vid] without retaining ownership.
+is_borrowed_read_slot(m: ZirModule, ins: [int], vid: int, kind: NodeKind, slot: int) -> bool = match kind {
+  #prim(#add) -> ins.len > 0
+    && loop i {
+      initial ok = true;
+      while i < ins.len && ok;
+      if !value_is_numeric_non_atom(m, get_int(ins, i, -1)) {
+        ok' = false;
+      };
+      ok
+    },
+  #prim(op) -> prim_is_non_retaining_read_slot(op, slot)
+    && (is_atom_inspection_op(op) || !value_may_be_atom(m, vid)),
+  #apply(#indirect) -> slot == 0,
+  #gamma(_) -> slot == 0,
+  _ -> false,
+};

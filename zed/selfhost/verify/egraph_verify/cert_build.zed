@@ -1,0 +1,122 @@
+//! [EGraphCert] constructor and field-update builders that re-stamp the digest.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/types.rs (certificate constructors, policy and trace
+//! bindings, and digest updates). Every builder recomputes `cert_digest` through
+//! [egraph_cert_with_computed_digest] after the update.
+
+import verify.egraph_verify.codec.{egraph_cert_with_computed_digest};
+
+import verify.egraph_verify.term.{CertNode};
+
+import verify.egraph_verify.types.{
+  CertLawFlags,
+  CertStep,
+  EGraphCert,
+  OptTraceWitness,
+  VarSortEntry,
+  law_flags_exact_default,
+};
+
+import hash.digest.{digest_zero};
+
+/// Builds a new [EGraphCert] with the default exact law flags, no secret annotations, no trace witness and no
+/// sort declarations, then stamps its digest.
+///
+/// Mirrors `EGraphCert::new`.
+///
+/// ## Params
+/// - [terms]: post-ordered term arena.
+/// - [initial_root]: root term before rewriting.
+/// - [final_root]: root term after rewriting.
+/// - [steps]: ordered equational proof steps.
+///
+/// ## Returns
+/// The sealed certificate.
+egraph_cert_new(terms: [CertNode], initial_root: int, final_root: int, steps: [CertStep]) -> EGraphCert {
+  // The digest starts at zero and is replaced by the computed commitment.
+  draft = EGraphCert(
+    terms:,
+    initial_root:,
+    final_root:,
+    secret_vars: [],
+    secret_roots: [],
+    active_flags: law_flags_exact_default(),
+    steps:,
+    trace_preservation: #none,
+    var_sorts: [],
+    cert_digest: digest_zero(),
+  );
+  egraph_cert_restamp_digest(draft)
+}
+
+/// Recomputes and stores `cert_digest` over the canonical payload encoding.
+///
+/// Mirrors `EGraphCert::restamp_digest`.
+///
+/// ## Params
+/// - [cert]: certificate to re-stamp.
+///
+/// ## Returns
+/// [cert] with its digest recomputed.
+egraph_cert_restamp_digest(cert: EGraphCert) -> EGraphCert = egraph_cert_with_computed_digest(cert);
+
+/// Replaces the `(var_id, CertSort)` declarations and re-stamps the digest.
+///
+/// Mirrors `EGraphCert::with_var_sorts`.
+///
+/// ## Params
+/// - [cert]: certificate to update.
+/// - [var_sorts]: sorted variable sort declarations.
+///
+/// ## Returns
+/// The updated, re-stamped certificate.
+egraph_cert_with_var_sorts(
+  cert: EGraphCert,
+  var_sorts: [VarSortEntry],
+) -> EGraphCert = egraph_cert_restamp_digest(cert with { var_sorts = var_sorts });
+
+/// Replaces the `@cryptosafe` secret variables and roots and re-stamps the digest.
+///
+/// Mirrors `EGraphCert::with_secrets`.
+///
+/// ## Params
+/// - [cert]: certificate to update.
+/// - [secret_vars]: secret variable ids.
+/// - [secret_roots]: secret term handles.
+///
+/// ## Returns
+/// The updated, re-stamped certificate.
+egraph_cert_with_secrets(cert: EGraphCert, secret_vars: [int], secret_roots: [int]) -> EGraphCert {
+  // Both secret tables change together, as in Rust.
+  egraph_cert_restamp_digest(cert with { secret_vars = secret_vars, secret_roots = secret_roots })
+}
+
+/// Replaces the active law flags and re-stamps the digest.
+///
+/// Mirrors `EGraphCert::with_active_flags`.
+///
+/// ## Params
+/// - [cert]: certificate to update.
+/// - [active_flags]: new law flags.
+///
+/// ## Returns
+/// The updated, re-stamped certificate.
+egraph_cert_with_active_flags(
+  cert: EGraphCert,
+  active_flags: CertLawFlags,
+) -> EGraphCert = egraph_cert_restamp_digest(cert with { active_flags = active_flags });
+
+/// Attaches or clears the trace-order preservation witness and re-stamps the digest.
+///
+/// Mirrors `EGraphCert::with_trace_preservation`.
+///
+/// ## Params
+/// - [cert]: certificate to update.
+/// - [witness]: `#some(w)` to attach, `#none` to clear.
+///
+/// ## Returns
+/// The updated, re-stamped certificate.
+egraph_cert_with_trace_preservation(
+  cert: EGraphCert,
+  witness: OptTraceWitness,
+) -> EGraphCert = egraph_cert_restamp_digest(cert with { trace_preservation = witness });

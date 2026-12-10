@@ -1,0 +1,285 @@
+//! Exact integer witness back-substitution and bounded gray-shadow box search.
+//!
+//! Mirrors: crates/zed-verify/src/tactics/omega_witness.rs (`bounds_for_var`, `pick_int_in_bounds`,
+//! `extract_witness_or_resolve_gray`, `bounded_gray_box_search`).
+
+import verify.codec_int.{int_div_floor};
+
+import verify.linear.{LinearIneq, LinearTerm, ineq_const};
+
+import verify.tactics.omega_prune.{verify_integer_assignment};
+
+import verify.tactics.omega_state.{SolverState, tracked_row_empty};
+
+/// Optional exact integer slot used during reverse-elimination assignment.
+///
+/// ## Variants
+/// - `#none`: Variable has not been assigned yet.
+/// - `#some(int)`: Assigned exact integer value.
+type OptInt = #some(int) | #none;
+
+/// Creates an array of [n] `#none` integer assignment slots.
+///
+/// ## Params
+/// - [n]: Number of variables.
+///
+/// ## Returns
+/// Unassigned `[OptInt]` vector of length [n].
+local fill_none_ints(n: int) -> [OptInt] = loop i {
+  initial out: [OptInt] = [];
+  while i < n;
+  out' = out.push(#none);
+  out
+};
+
+/// Updates slot [idx] of an `[OptInt]` vector at `RC=1`.
+///
+/// ## Params
+/// - [xs]: Assignment array.
+/// - [idx]: Variable index.
+/// - [val]: Replacement optional integer.
+///
+/// ## Returns
+/// Updated `[OptInt]` array.
+local set_opt_int(xs: [OptInt], idx: int, val: OptInt) -> [OptInt] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Computes `ceil(num / den)` for positive [den] via `-floor(-num / den)`.
+///
+/// ## Params
+/// - [num]: Signed numerator.
+/// - [den]: Positive denominator.
+///
+/// ## Returns
+/// Exact ceiling quotient.
+local div_ceil_pos(num: int, den: int) -> int = -(int_div_floor(-num, den) else #divByZero -> 0);
+
+/// Collects all tracked inequalities from [state] into a flat slice.
+///
+/// ## Params
+/// - [state]: Solver state after elimination.
+///
+/// ## Returns
+/// Flat `[LinearIneq]` array aligned with `state.rows`.
+local collect_all_rows(state: SolverState) -> [LinearIneq] = loop i {
+  initial out: [LinearIneq] = [];
+  while i < state.rows.len;
+  tr = state.rows[i] else #outOfBounds -> tracked_row_empty();
+  out' = out.push(tr.ineq);
+  out
+};
+
+/// Computes exact integer interval `(lo, hi)` allowed for [var] given [assigned].
+///
+/// ## Params
+/// - [rows]: All active and eliminated rows from elimination.
+/// - [var]: Target variable being back-substituted.
+/// - [assigned]: Already-assigned values for later-eliminated variables.
+///
+/// ## Returns
+/// Tightest `(OptInt, OptInt)` lower and upper bounds implied by [rows].
+bounds_for_var(rows: [LinearIneq], var: int, assigned: [OptInt]) -> (OptInt, OptInt) {
+  res = loop ri {
+    initial .lo: OptInt = #none;
+    initial .hi: OptInt = #none;
+    while ri < rows.len;
+    row = rows[ri] else #outOfBounds -> ineq_const(0);
+    // Evaluate all other variables in `row`; skip if any other variable is unassigned.
+    scan = loop ti {
+      initial .target_c: OptInt = #none;
+      initial .rest = 0;
+      initial .skip = false;
+      while ti < row.terms.len && !skip;
+      t = row.terms[ti] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+      if t.var == var {
+        target_c' = #some(t.coeff);
+      } else {
+        slot = assigned[t.var] else #outOfBounds -> #none;
+        match slot {
+          #some(val) -> {
+            rest' = rest + t.coeff * val;
+          },
+          #none -> {
+            skip' = true;
+          },
+        };
+      };
+    };
+    tc = scan.target_c;
+    if !scan.skip && !(tc is #none) {
+      match tc {
+        #some(c) -> {
+          rhs = row.bound - scan.rest;
+          if c > 0 {
+            ub = int_div_floor(rhs, c) else #divByZero -> 0;
+            hi' = match hi { #some(cur) -> #some(if cur < ub then cur else ub), #none -> #some(ub) };
+          } else {
+            lb = div_ceil_pos(-rhs, -c);
+            lo' = match lo { #some(cur) -> #some(if cur > lb then cur else lb), #none -> #some(lb) };
+          };
+        },
+      };
+    };
+  };
+  (res.lo, res.hi)
+}
+
+/// Picks a deterministic integer inside `[lo, hi]` (preferring `0` when feasible).
+///
+/// ## Params
+/// - [lo]: Optional lower bound.
+/// - [hi]: Optional upper bound.
+///
+/// ## Returns
+/// `#some(int)` if an integer exists in `[lo, hi]`, else `#none`.
+pick_int_in_bounds(lo: OptInt, hi: OptInt) -> OptInt = match lo {
+  #some(l) -> match hi {
+    #some(u) -> if l > u { #none } else if l <= 0 && u >= 0 { #some(0) } else { #some(l) },
+    #none -> #some(if l <= 0 then 0 else l),
+  },
+  #none -> match hi { #some(u) -> #some(if u >= 0 then 0 else u), #none -> #some(0) },
+};
+
+/// Converts an `[OptInt]` vector to `[int]`, defaulting `#none` slots to `0`.
+///
+/// ## Params
+/// - [assigned]: Partial integer assignment.
+///
+/// ## Returns
+/// Dense `[int]` environment.
+local unwrap_assigned_env(assigned: [OptInt]) -> [int] = loop i {
+  initial out: [int] = [];
+  while i < assigned.len;
+  slot = assigned[i] else #outOfBounds -> #none;
+  val = match slot { #some(v) -> v, #none -> 0 };
+  out' = out.push(val);
+  out
+};
+
+/// Attempts exact integer back-substitution in reverse elimination order.
+///
+/// ## Params
+/// - [state]: Completed elimination state without contradiction.
+///
+/// ## Returns
+/// `#ok(env)` if verified against `state.problem`, else `#err(#some(stuck_var) | #none)`.
+extract_witness_or_resolve_gray(state: SolverState) -> #ok([int]) | #err(OptInt) {
+  n = state.problem.domains.len;
+  all_rows = collect_all_rows(state);
+  back = loop step {
+    initial .assigned = fill_none_ints(n);
+    initial .stuck: OptInt = #none;
+    while step < state.elim_order.len && stuck is #none;
+    rev_idx = state.elim_order.len - 1 - step;
+    var = state.elim_order[rev_idx] else #outOfBounds -> 0;
+    (lo, hi) = bounds_for_var(all_rows, var, assigned);
+    match pick_int_in_bounds(lo, hi) {
+      #some(val) -> {
+        assigned' = set_opt_int(assigned, var, #some(val));
+      },
+      #none -> {
+        stuck' = #some(var);
+      },
+    };
+  };
+  match back.stuck {
+    #some(sv) -> #err(#some(sv)),
+    #none -> {
+      env = unwrap_assigned_env(back.assigned);
+      if verify_integer_assignment(state.problem, env) { #ok(env) } else { #err(#none) }
+    },
+  }
+}
+
+/// Probes narrow integer slices around the last eliminated variable on gray shadows.
+///
+/// ## Params
+/// - [state]: Completed elimination state after deferred retry.
+///
+/// ## Returns
+/// `#some(env)` when a verified integer counterexample is found, else `#none`.
+bounded_gray_box_search(state: SolverState) -> #some([int]) | #none {
+  all_int = loop i {
+    initial ok = true;
+    while i < state.problem.domains.len && ok;
+    dom = state.problem.domains[i] else #outOfBounds -> #ratDom;
+    if !(dom is #intDom) {
+      ok' = false;
+    };
+    ok
+  };
+  if !all_int || state.elim_order.len == 0 { #none } else {
+    last_var = state.elim_order[state.elim_order.len - 1] else #outOfBounds -> 0;
+    all_rows = collect_all_rows(state);
+    n = state.problem.domains.len;
+    (lo_opt, hi_opt) = bounds_for_var(all_rows, last_var, fill_none_ints(n));
+    match pick_int_in_bounds(lo_opt, hi_opt) {
+      #none -> #none,
+      #some(center) -> {
+        max_probes = min(state.budget.max_box_samples, 128);
+        probe_gray_slices(state, all_rows, last_var, center, lo_opt, hi_opt, max_probes)
+      },
+    }
+  }
+}
+
+/// Evaluates up to [max_probes] alternating integer offsets around [center] for [last_var].
+///
+/// ## Params
+/// - [state]: Solver state.
+/// - [all_rows]: Flattened tracked inequalities.
+/// - [last_var]: Variable sliced around [center].
+/// - [center]: Starting integer value.
+/// - [lo_opt]: Optional lower bound on [last_var].
+/// - [hi_opt]: Optional upper bound on [last_var].
+/// - [max_probes]: Maximum probes to evaluate.
+///
+/// ## Returns
+/// `#some(env)` on first verified counterexample, else `#none`.
+local probe_gray_slices(
+  state: SolverState,
+  all_rows: [LinearIneq],
+  last_var: int,
+  center: int,
+  lo_opt: OptInt,
+  hi_opt: OptInt,
+  max_probes: int,
+) -> #some([int]) | #none {
+  n = state.problem.domains.len;
+  loop step {
+    initial found: #some([int]) | #none = #none;
+    while step < max_probes && found is #none;
+    delta = if step mod 2 == 0 then step div 2 else -(step div 2 + 1);
+    cand = center + delta;
+    below_lo = match lo_opt { #some(l) -> cand < l, #none -> false };
+    above_hi = match hi_opt { #some(u) -> cand > u, #none -> false };
+    if !below_lo && !above_hi {
+      seed = set_opt_int(fill_none_ints(n), last_var, #some(cand));
+      trial = loop k {
+        initial .assigned = seed;
+        initial .ok = true;
+        while k < state.elim_order.len && ok;
+        var = state.elim_order[state.elim_order.len - 1 - k] else #outOfBounds -> 0;
+        if var != last_var {
+          (l, u) = bounds_for_var(all_rows, var, assigned);
+          match pick_int_in_bounds(l, u) {
+            #some(v) -> {
+              assigned' = set_opt_int(assigned, var, #some(v));
+            },
+            #none -> {
+              ok' = false;
+            },
+          };
+        };
+      };
+      if trial.ok {
+        env = unwrap_assigned_env(trial.assigned);
+        if verify_integer_assignment(state.problem, env) {
+          found' = #some(env);
+        };
+      };
+    };
+    found
+  }
+}

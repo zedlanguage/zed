@@ -1,0 +1,185 @@
+//! Complete `O(V + E)` RVSDG structural index entrypoint (`ReplayIndex`) and batch facade.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/index.rs
+//!
+//! Combines raw table indexing (`verify.law_replay.index_core`), bottom-up memoized purity
+//! (`verify.law_replay.purity_cache`), and sparse matched-site-guarded emitters
+//! (`verify.law_replay.{index_batch,index_emit}`).
+
+import span.types.{Span};
+
+import verify.law_replay.index_batch.{ReplayBatch, replay_batch_new};
+
+import verify.law_replay.index_core.{
+  ReplayIndex,
+  replay_index_build_raw,
+  replay_index_const_of,
+  replay_index_is_single_use,
+  replay_index_keypath_of,
+  replay_index_producer,
+  replay_index_remap_of,
+  replay_index_use_count,
+};
+
+import verify.law_replay.index_emit.{collect_prim_nodes, collect_theta_nodes, node_span, set_region_results};
+
+import verify.law_replay.purity_cache.{purity_cache_build};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+import zir.keypath.{ValueKeyPath};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Builds a complete [ReplayIndex] including bottom-up `ReplayPurityCache` in $O(V + E)$ time.
+///
+/// Mirrors `ReplayIndex::build`, indexing the attached `m.keypaths` provenance table.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+///
+/// ## Returns
+/// Fully populated [ReplayIndex] with memoized purity tables.
+replay_index_build(m: ZirModule) -> ReplayIndex {
+  raw = replay_index_build_raw(m);
+  raw with { purity = purity_cache_build(m, raw) }
+}
+
+/// Looks up the producing `NodeId` of [vid] in [idx].
+///
+/// ## Params
+/// - [idx]: Active [ReplayIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(nid)` or `#none`.
+index_producer(idx: ReplayIndex, vid: int) -> #some(int) | #none = replay_index_producer(idx, vid);
+
+/// Looks up the constant literal value produced by [vid] in [m].
+///
+/// ## Params
+/// - [idx]: Active [ReplayIndex].
+/// - [m]: Owning [ZirModule].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(ConstVal)` or `#none`.
+index_const_of(idx: ReplayIndex, m: ZirModule, vid: int) -> #some(ConstVal) | #none = replay_index_const_of(
+  idx,
+  m,
+  vid,
+);
+
+/// Looks up [NodeRemapInfo] attached to node [nid] in [m].
+///
+/// ## Params
+/// - [idx]: Active [ReplayIndex].
+/// - [m]: Owning [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `#some(NodeRemapInfo)` or `#none`.
+index_remap_of(idx: ReplayIndex, m: ZirModule, nid: int) -> #some(NodeRemapInfo)
+  | #none = replay_index_remap_of(idx, m, nid);
+
+/// Looks up [ValueKeyPath] attached to [vid] in [idx].
+///
+/// ## Params
+/// - [idx]: Active [ReplayIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(ValueKeyPath)` or `#none`.
+index_keypath_of(idx: ReplayIndex, vid: int) -> #some(ValueKeyPath) | #none = replay_index_keypath_of(
+  idx,
+  vid,
+);
+
+/// Returns active use count of [vid] in [idx].
+///
+/// ## Params
+/// - [idx]: Active [ReplayIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Use count integer.
+index_use_count(idx: ReplayIndex, vid: int) -> int = replay_index_use_count(idx, vid);
+
+/// Returns `true` iff [vid] has at most one active use.
+///
+/// ## Params
+/// - [idx]: Active [ReplayIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` when single-use or unused.
+index_is_single_use(idx: ReplayIndex, vid: int) -> bool = replay_index_is_single_use(idx, vid);
+
+/// Constructs a fresh matched-site-guarded [ReplayBatch].
+///
+/// ## Params
+/// - [m]: Pre-step [ZirModule].
+/// - [matched_compact]: Ordered compact node IDs.
+/// - [matched_nodes]: Corresponding physical `NodeId`s.
+/// - [matched_ranks]: Corresponding per-region ranks.
+///
+/// ## Returns
+/// Initialized [ReplayBatch].
+index_batch_new(
+  m: ZirModule,
+  matched_compact: [int],
+  matched_nodes: [int],
+  matched_ranks: [int],
+) -> ReplayBatch = replay_batch_new(m, matched_compact, matched_nodes, matched_ranks);
+
+/// Collects matched `#prim(op)` nodes as `(region_id, nid)` pairs.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [b]: Active [ReplayBatch].
+/// - [op]: Target [PrimOp].
+///
+/// ## Returns
+/// Matching `(region_id, nid)` pairs.
+index_collect_prim_nodes(m: ZirModule, b: ReplayBatch, op: PrimOp) -> [(int, int)] = collect_prim_nodes(
+  m,
+  b,
+  op,
+);
+
+/// Collects matched `#theta` nodes as `(region_id, nid, body_rid)` triples.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Matching `(region_id, nid, body_rid)` triples.
+index_collect_theta_nodes(m: ZirModule, b: ReplayBatch) -> [(int, int, int)] = collect_theta_nodes(m, b);
+
+/// Returns source [Span] of node [nid] or synthetic zero-width span.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Source [Span].
+index_node_span(m: ZirModule, nid: int) -> Span = node_span(m, nid);
+
+/// Replaces `m.regions[rid].results` with [results].
+///
+/// ## Params
+/// - [m]: Active [ZirModule].
+/// - [rid]: Target `RegionId`.
+/// - [results]: New exit `ValueId` list.
+///
+/// ## Returns
+/// Updated [ZirModule].
+index_set_region_results(m: ZirModule, rid: int, results: [int]) -> ZirModule = set_region_results(
+  m,
+  rid,
+  results,
+);

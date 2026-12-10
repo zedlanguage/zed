@@ -1,0 +1,385 @@
+//! Strictly iterative domain cardinality/membership predicates and constructors for the types defined in
+//! `verify.discharge.types`.
+//!
+//! Mirrors: crates/zed-verify/src/discharge/types.rs (`RungId::number`,
+//! `BinderDomain::{finite_cardinality, is_unbounded, contains_parametric, is_empty_domain}`,
+//! `ObligationBinder::{new, with_explicit_bmc_bound}`, `DischargeConfig::default`, and
+//! `DischargeRequest::soundness`) 1-to-1.
+
+import intern.interner.{SymId};
+
+import verify.discharge.types.{
+  BinderDomain,
+  DischargeConfig,
+  DischargeRequest,
+  IntRangeBounds,
+  ObligationBinder,
+  OperatorSyms,
+  OptBmcBound,
+  RungId,
+};
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+import verify.tactics.types.{omega_work_budget_default};
+
+/// Optional finite cardinality returned by [binder_domain_finite_cardinality].
+///
+/// ## Variants
+/// - [#cardNone]: domain is unbounded or overflows `u64` / `i64` span bounds.
+/// - [#cardSome(int)]: exact non-negative finite cardinality fitting in `u64`.
+type OptCard = #cardNone | #cardSome(int);
+
+/// Returns the canonical 1-based rung number (`1..=9`) of [rung].
+///
+/// Mirrors `RungId::number`.
+///
+/// ## Params
+/// - [rung]: discharge rung identifier.
+///
+/// ## Returns
+/// Integer in `1..=9`.
+rung_id_number(rung: RungId) -> int = match rung {
+  #rung1 -> 1,
+  #rung2 -> 2,
+  #rung3 -> 3,
+  #rung4 -> 4,
+  #rung5 -> 5,
+  #rung6 -> 6,
+  #rung7 -> 7,
+  #rung8 -> 8,
+  #rung9 -> 9,
+};
+
+/// Checks exact equality of two [RungId] values [a] and [b].
+///
+/// ## Params
+/// - [a]: first rung identifier.
+/// - [b]: second rung identifier.
+///
+/// ## Returns
+/// `true` iff [a] and [b] name the same rung.
+rung_id_eq(a: RungId, b: RungId) -> bool = rung_id_number(a) == rung_id_number(b);
+
+/// Constructs an empty [OperatorSyms] with no bound algebraic operator symbols.
+///
+/// Mirrors `OperatorSyms::default`.
+///
+/// ## Returns
+/// Empty [OperatorSyms].
+operator_syms_default() -> OperatorSyms = OperatorSyms(
+  pow_sym: #symNone,
+  min_sym: #symNone,
+  max_sym: #symNone,
+);
+
+/// Pops the last [BinderDomain] from a non-empty stack array, returning the remaining prefix.
+///
+/// ## Params
+/// - [stk]: domain traversal stack.
+///
+/// ## Returns
+/// Prefix slice of length `max(0, stk.len - 1)`.
+local pop_domain_stack(stk: [BinderDomain]) -> [BinderDomain] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    loop i {
+      initial .out: [BinderDomain] = [];
+      while i < n - 1;
+      def_d: BinderDomain = #bdInt;
+      el: BinderDomain = stk[i] else #outOfBounds -> def_d;
+      out' = out.push(el);
+    }.out
+  }
+}
+
+/// Pushes every element of [elems] onto [stk] in order.
+///
+/// ## Params
+/// - [stk]: active domain traversal stack.
+/// - [elems]: tuple element domains to enqueue.
+///
+/// ## Returns
+/// Extended traversal stack.
+local push_domain_list(stk: [BinderDomain], elems: [BinderDomain]) -> [BinderDomain] {
+  loop i {
+    initial .out = stk;
+    while i < elems.len;
+    def_d: BinderDomain = #bdInt;
+    el: BinderDomain = elems[i] else #outOfBounds -> def_d;
+    out' = out.push(el);
+  }.out
+}
+
+/// Returns the exact finite cardinality of [dom], or `#cardNone` if unbounded or overflowing.
+///
+/// Strictly iterative in $O(|dom|)$ work. Matches `BinderDomain::finite_cardinality` including exact `i64`
+/// range-span and `u64` product overflow checks.
+///
+/// ## Params
+/// - [dom]: binder domain tree to measure.
+///
+/// ## Returns
+/// `#cardSome(count)` when finite within `u64`, otherwise `#cardNone`.
+binder_domain_finite_cardinality(dom: BinderDomain) -> OptCard {
+  // Exact 64-bit signed/unsigned ceilings matching Rust `span.to_i64()` and `u64::checked_mul`.
+  i64_max = shl(1, 63) - 1;
+  u64_max = shl(1, 64) - 1;
+  st = loop {
+    initial stk: [BinderDomain] = [dom];
+    initial .total = 1;
+    initial .ok = true;
+    while ok && stk.len > 0;
+    def_d: BinderDomain = #bdInt;
+    cur: BinderDomain = stk[stk.len - 1] else #outOfBounds -> def_d;
+    rest = pop_domain_stack(stk);
+    match cur {
+      #bdBool -> {
+        prod = total * 2;
+        if prod > u64_max {
+          ok' = false;
+        } else {
+          total' = prod;
+        };
+        stk' = rest;
+      },
+      #bdFiniteAtoms(atoms) -> {
+        prod = total * atoms.len;
+        if prod > u64_max {
+          ok' = false;
+        } else {
+          total' = prod;
+        };
+        stk' = rest;
+      },
+      #bdFiniteVals(vals) -> {
+        prod = total * vals.len;
+        if prod > u64_max {
+          ok' = false;
+        } else {
+          total' = prod;
+        };
+        stk' = rest;
+      },
+      #bdIntRange(bounds) -> {
+        if bounds.hi < bounds.lo {
+          total' = 0;
+        } else {
+          span = bounds.hi - bounds.lo + 1;
+          if span > i64_max {
+            ok' = false;
+          } else {
+            prod = total * span;
+            if prod > u64_max {
+              ok' = false;
+            } else {
+              total' = prod;
+            };
+          };
+        };
+        stk' = rest;
+      },
+      #bdInt -> {
+        ok' = false;
+        stk' = rest;
+      },
+      #bdParametricShape(_) -> {
+        // Parametric shape contributes factor `1` (single index-instance representative).
+        stk' = rest;
+      },
+      #bdTuple(elems) -> {
+        stk' = push_domain_list(rest, elems);
+      },
+    };
+  };
+  if st.ok then #cardSome(st.total) else #cardNone
+}
+
+/// Returns `true` iff [dom] contains an unbounded `#bdInt` component anywhere in its tree.
+///
+/// Mirrors `BinderDomain::is_unbounded` iteratively in $O(|dom|)$ time.
+///
+/// ## Params
+/// - [dom]: binder domain tree to inspect.
+///
+/// ## Returns
+/// `true` iff any leaf is `#bdInt`.
+binder_domain_is_unbounded(dom: BinderDomain) -> bool {
+  loop {
+    initial stk: [BinderDomain] = [dom];
+    initial .found = false;
+    while !found && stk.len > 0;
+    def_d: BinderDomain = #bdBool;
+    cur: BinderDomain = stk[stk.len - 1] else #outOfBounds -> def_d;
+    rest = pop_domain_stack(stk);
+    match cur {
+      #bdInt -> {
+        found' = true;
+        stk' = rest;
+      },
+      #bdTuple(elems) -> {
+        stk' = push_domain_list(rest, elems);
+      },
+      _ -> {
+        stk' = rest;
+      },
+    };
+  }.found
+}
+
+/// Returns `true` iff [dom] contains any nested `#bdParametricShape` component.
+///
+/// Mirrors `BinderDomain::contains_parametric` iteratively in $O(|dom|)$ time.
+///
+/// ## Params
+/// - [dom]: binder domain tree to inspect.
+///
+/// ## Returns
+/// `true` iff any node is `#bdParametricShape`.
+binder_domain_contains_parametric(dom: BinderDomain) -> bool {
+  loop {
+    initial stk: [BinderDomain] = [dom];
+    initial .found = false;
+    while !found && stk.len > 0;
+    def_d: BinderDomain = #bdBool;
+    cur: BinderDomain = stk[stk.len - 1] else #outOfBounds -> def_d;
+    rest = pop_domain_stack(stk);
+    match cur {
+      #bdParametricShape(_) -> {
+        found' = true;
+        stk' = rest;
+      },
+      #bdTuple(elems) -> {
+        stk' = push_domain_list(rest, elems);
+      },
+      _ -> {
+        stk' = rest;
+      },
+    };
+  }.found
+}
+
+/// Returns `true` iff [dom] is provably empty (cardinality `0`).
+///
+/// Mirrors `BinderDomain::is_empty_domain` iteratively in $O(|dom|)$ time.
+///
+/// ## Params
+/// - [dom]: binder domain tree to inspect.
+///
+/// ## Returns
+/// `true` iff [dom] has zero inhabitants.
+binder_domain_is_empty(dom: BinderDomain) -> bool {
+  loop {
+    initial stk: [BinderDomain] = [dom];
+    initial .empty = false;
+    while !empty && stk.len > 0;
+    def_d: BinderDomain = #bdBool;
+    cur: BinderDomain = stk[stk.len - 1] else #outOfBounds -> def_d;
+    rest = pop_domain_stack(stk);
+    match cur {
+      #bdFiniteAtoms(atoms) -> {
+        if atoms.len == 0 {
+          empty' = true;
+        };
+        stk' = rest;
+      },
+      #bdFiniteVals(vals) -> {
+        if vals.len == 0 {
+          empty' = true;
+        };
+        stk' = rest;
+      },
+      #bdIntRange(bounds) -> {
+        if bounds.hi < bounds.lo {
+          empty' = true;
+        };
+        stk' = rest;
+      },
+      #bdTuple(elems) -> {
+        stk' = push_domain_list(rest, elems);
+      },
+      _ -> {
+        stk' = rest;
+      },
+    };
+  }.empty
+}
+
+/// Constructs an [ObligationBinder] with no explicit source-written BMC bound.
+///
+/// Mirrors `ObligationBinder::new`.
+///
+/// ## Params
+/// - [var]: binder [SymId].
+/// - [domain]: declared [BinderDomain].
+///
+/// ## Returns
+/// [ObligationBinder] with `explicit_bmc_bound = #bmcNone`.
+obligation_binder_new(var: SymId, domain: BinderDomain) -> ObligationBinder = ObligationBinder(
+  var:,
+  domain:,
+  explicit_bmc_bound: #bmcNone,
+);
+
+/// Attaches an explicit source-written finite BMC bound `[lo..=hi]` to [binder].
+///
+/// Mirrors `ObligationBinder::with_explicit_bmc_bound`.
+///
+/// ## Params
+/// - [binder]: existing binder.
+/// - [lo]: inclusive lower BMC bound.
+/// - [hi]: inclusive upper BMC bound.
+///
+/// ## Returns
+/// Updated [ObligationBinder] with `#bmcSome(IntRangeBounds(lo:, hi:))`.
+obligation_binder_with_bmc_bound(binder: ObligationBinder, lo: int, hi: int) -> ObligationBinder {
+  bound: OptBmcBound = #bmcSome(IntRangeBounds(lo:, hi:));
+  ObligationBinder(var: binder.var, domain: binder.domain, explicit_bmc_bound: bound)
+}
+
+/// Returns the canonical deterministic default [DischargeConfig].
+///
+/// Mirrors `DischargeConfig::default` (`omega_budget = OmegaWorkBudget::DEFAULT`, `max_eval_points = 4096`,
+/// `expansion_work_bound = 16384`, `prop_test_cases = 32`, `max_rewrite_steps = 64`, `max_split_depth = 8`).
+///
+/// ## Returns
+/// Default [DischargeConfig].
+discharge_config_default() -> DischargeConfig = DischargeConfig(
+  omega_budget: omega_work_budget_default(),
+  max_eval_points: 4096,
+  expansion_work_bound: 16384,
+  prop_test_cases: 32,
+  max_rewrite_steps: 64,
+  max_split_depth: 8,
+  op_syms: operator_syms_default(),
+);
+
+/// Creates a minimal soundness [DischargeRequest] over [binders] and [goal].
+///
+/// Mirrors `DischargeRequest::soundness`.
+///
+/// ## Params
+/// - [name]: human-readable obligation name.
+/// - [binders]: quantified binders in declaration order.
+/// - [goal]: target boolean proposition.
+///
+/// ## Returns
+/// Minimal [DischargeRequest] with category `#ocSoundnessOrSafety`.
+discharge_request_soundness(
+  name: Utf8String,
+  binders: [ObligationBinder],
+  goal: ProofExpr,
+) -> DischargeRequest = DischargeRequest(
+  name:,
+  category: #ocSoundnessOrSafety,
+  binders:,
+  premises: [],
+  goal:,
+  parametric_naturality_safe: false,
+  rewrite_laws: [],
+  induction_hint: #ihNone,
+  decision_list: #dlNone,
+  rung8_proof: #ptNone,
+  law_ctx: #lcNone,
+  waiver: #wrNone,
+);

@@ -1,0 +1,284 @@
+//! Core $O(V + E)$ trace-order certificate verifier across DDG Tiers 1, 2 and 3.
+//!
+//! Mirrors: crates/zed-verify/src/trace_order_verify.rs
+
+import hash.digest.{digest_eq};
+
+import intern.interner.{StringInterner};
+
+import verify.grade.{Grade, grade_min, grade_rank};
+
+import verify.termination.{TerminationCert};
+
+import verify.termination_error.{int_map_get, int_map_insert, int_map_new};
+
+import verify.termination_zir_callees.{VerifiedCalleeContext, verified_callee_ctx_new};
+
+import verify.termination_zir_ctx.{ZirTerminationContext, zir_termination_context_new};
+
+import verify.termination_zir_ctx_api.{
+  zir_ctx_find_uncertified_caller_bound_violations,
+  zir_ctx_verify_cert_with_callees_and_members,
+};
+
+import verify.trace_order_codec.{trace_order_cert_verify_digest};
+
+import verify.trace_order_disjoint.{index_region_keyed_writes, verify_and_index_disjoint};
+
+import verify.trace_order_error.{ToDigestPair, ToTermFailErr, TraceCheckRes, TraceOrderError};
+
+import verify.trace_order_scc.{VerifiedSccMembers, verify_recursive_scc_completeness};
+
+import verify.trace_order_stream.{verify_all_stream_plans};
+
+import verify.trace_order_tier3.{
+  index_gen_lag_witnesses,
+  index_wave_delay_witnesses,
+  verify_and_index_hyperplanes,
+};
+
+import verify.trace_order_types.{TraceOrderCert, TraceOrderReport};
+
+import verify.trace_order_verify_ranks.{
+  CertIndices,
+  RecCallRef,
+  index_termination_certs,
+  trace_res_ok,
+  verify_module_ddg_ranks,
+};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.error_show.{zir_error_show};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.validate.{validate_module};
+
+/// Grade and verified SCC member sets returned by [verify_zir_and_terminations].
+local struct TermOut { grade: Grade, sccs: [VerifiedSccMembers] }
+
+/// Result of [verify_zir_and_terminations].
+local type TermOutRes = #ok(TermOut) | #err(TraceOrderError);
+
+/// Result of [verify_trace_order_cert_impl].
+type TraceReportRes = #ok(TraceOrderReport) | #err(TraceOrderError);
+
+/// Checks that every Tier-3 recursive-call value is a direct apply into its cited SCC.
+local verify_rec_call_grounding(
+  module: ZirModule,
+  rec_calls: [RecCallRef],
+  sccs: [VerifiedSccMembers],
+) -> TraceCheckRes {
+  def_r = RecCallRef(value: -1, scc_id: -1);
+  bad: RecCallRef = loop i {
+    initial .b: RecCallRef = def_r;
+    while i < rec_calls.len && b.value < 0;
+    rc = rec_calls[i] else #outOfBounds -> def_r;
+    callee = match module.values[rc.value] {
+      #outOfBounds -> -1,
+      d -> match d.origin {
+        #regionParam(_, _) -> -1,
+        #nodeOutput(node, _) -> match module.nodes[node] {
+          #outOfBounds -> -1,
+          nd -> match nd.kind { #apply(tgt) -> match tgt { #direct(c) -> c, #indirect -> -1 }, _ -> -1 },
+        },
+      },
+    };
+    grounded = callee >= 0
+      && loop k {
+        initial .hit = false;
+        while k < sccs.len && !hit;
+        s = sccs[k] else #outOfBounds -> VerifiedSccMembers(scc_id: -1, members: []);
+        hit' = s.scc_id == rc.scc_id && contains_int(s.members, callee);
+      }.hit;
+    if !grounded {
+      b' = rc;
+    };
+  }.b;
+  if bad.value >= 0 then #err(#toUngroundedRecCall(bad.value, bad.scc_id)) else #ok
+}
+
+/// Wraps the termination-context construction error matching Rust's `to_string`.
+local ctx_build_error() -> TraceOrderError = #toInvalidZirModule(
+  "termination certificate ZIR binding mismatch: ZIR module failed structural validation",
+);
+
+/// Verifies [certs] in order inside [ctx], then checks uncertified callers.
+local verify_term_certs_in_ctx(ctx: ZirTerminationContext, certs: [TerminationCert]) -> TermOutRes {
+  st = loop i {
+    initial .callees: VerifiedCalleeContext = verified_callee_ctx_new();
+    initial .sccs: [VerifiedSccMembers] = [];
+    initial .fids: [int] = [];
+    initial .fid_to_scc = int_map_new();
+    initial .grade: Grade = #proved;
+    initial .err: TraceCheckRes = #ok;
+    while i < certs.len && trace_res_ok(err);
+    match certs[i] {
+      #outOfBounds -> {
+        err' = #err(#toEmptyDdgRanks(0));
+      },
+      tc -> {
+        sid = tc.scc.scc_id;
+        match zir_ctx_verify_cert_with_callees_and_members(ctx, tc, callees) {
+          #err(e) -> {
+            err' = #err(#toTerminationVerificationFailed(ToTermFailErr(scc_id: sid, source: e)));
+          },
+          #ok(out) -> {
+            callees' = out.callees;
+            grade' = grade_min(grade, out.report.grade);
+            sccs' = sccs.push(VerifiedSccMembers(scc_id: sid, members: out.fids));
+            acc = loop k {
+              initial .fs = fids;
+              initial .fm = fid_to_scc;
+              while k < out.fids.len;
+              f = get_int(out.fids, k, -1);
+              if !contains_int(fs, f) {
+                fs' = fs.push(f);
+              };
+              fm' = int_map_insert(fm, f, sid);
+            };
+            fids' = acc.fs;
+            fid_to_scc' = acc.fm;
+          },
+        };
+      },
+    };
+  };
+  match st.err {
+    #err(e) -> #err(e),
+    #ok -> {
+      viol = zir_ctx_find_uncertified_caller_bound_violations(ctx, st.fids, st.callees);
+      // Rust reports the smallest violated `FuncId`.
+      bad = loop k {
+        initial .m = -1;
+        while k < viol.len;
+        f = get_int(viol, k, -1);
+        if m < 0 || f < m {
+          m' = f;
+        };
+      }.m;
+      if bad >= 0 {
+        sid = int_map_get(st.fid_to_scc, bad) else #notFound -> 0;
+        #err(
+          #toTerminationVerificationFailed(
+            ToTermFailErr(
+              scc_id: sid,
+              source: #zirBindingMismatch("uncertified caller violates verified callee parameter bounds"),
+            ),
+          ),
+        )
+      } else { #ok(TermOut(grade: st.grade, sccs: st.sccs)) }
+    },
+  }
+}
+
+/// Validates [module] and verifies every embedded termination certificate in order.
+local verify_zir_and_terminations(
+  module: ZirModule,
+  certs: [TerminationCert],
+  interner: StringInterner,
+) -> TermOutRes {
+  if certs.len == 0 {
+    match validate_module(module) {
+      #err(e) -> #err(#toInvalidZirModule(zir_error_show(e))),
+      #ok -> #ok(TermOut(grade: #proved, sccs: [])),
+    }
+  } else {
+    match zir_termination_context_new(module, interner) {
+      #err(_) -> #err(ctx_build_error()),
+      #ok(ctx) -> verify_term_certs_in_ctx(ctx, certs),
+    }
+  }
+}
+
+/// Builds every verified witness and certificate index in Rust order.
+local build_indices(module: ZirModule, cert: TraceOrderCert) -> #ok(CertIndices) | #err(TraceOrderError) {
+  match verify_and_index_disjoint(module, cert.disjoint_witnesses) {
+    #err(e) -> #err(e),
+    #ok(dj) -> match verify_and_index_hyperplanes(module, cert.hyperplane_witnesses) {
+      #err(e) -> #err(e),
+      #ok(hp) -> match index_gen_lag_witnesses(module, cert.gen_lag_witnesses) {
+        #err(e) -> #err(e),
+        #ok(gl) -> match index_wave_delay_witnesses(module, cert.wave_delay_witnesses) {
+          #err(e) -> #err(e),
+          #ok(wd) -> match index_termination_certs(cert.termination_certs) {
+            #err(e) -> #err(e),
+            #ok(ts) -> match verify_all_stream_plans(module.stream_plans) {
+              #err(e) -> #err(e),
+              #ok -> #ok(
+                CertIndices(
+                  disjoint: dj,
+                  hyperplanes: hp,
+                  gen_lags: gl,
+                  wave_delays: wd,
+                  term_sccs: ts,
+                  region_write_keys: index_region_keyed_writes(module),
+                ),
+              ),
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Independently verifies [cert] directly against [module] across DDG Tiers 1 to 3.
+///
+/// Mirrors `crates/zed-verify/src/trace_order_verify.rs::verify_trace_order_cert_impl`.
+///
+/// ## Params
+/// - [module]: target ZIR module.
+/// - [cert]: trace-order certificate.
+/// - [interner]: string interner.
+///
+/// ## Returns
+/// `#ok(TraceOrderReport)` or the first [TraceOrderError].
+verify_trace_order_cert_impl(
+  module: ZirModule,
+  cert: TraceOrderCert,
+  interner: StringInterner,
+) -> TraceReportRes {
+  if !trace_order_cert_verify_digest(cert) { #err(#toDigestMismatch) } else {
+    match alpha_hash_module(module, interner) {
+      #err(e) -> #err(#toInvalidZirModule(zir_error_show(e))),
+      actual -> if !digest_eq(actual, cert.module_alpha_hash) {
+        #err(#toModuleAlphaHashMismatch(ToDigestPair(expected: cert.module_alpha_hash, found: actual)))
+      } else {
+        match build_indices(module, cert) {
+          #err(e) -> #err(e),
+          #ok(ix) -> match verify_module_ddg_ranks(module, ix) {
+            #err(e) -> #err(e),
+            #ok(scan) -> match verify_zir_and_terminations(module, cert.termination_certs, interner) {
+              #err(e) -> #err(e),
+              #ok(tv) -> match verify_recursive_scc_completeness(module, tv.sccs) {
+                #err(e) -> #err(e),
+                #ok(info) -> match verify_rec_call_grounding(module, scan.rec_calls, tv.sccs) {
+                  #err(e) -> #err(e),
+                  #ok -> {
+                    // Unresolved indirect calls cap the grade at `Checked`.
+                    capped = info.has_unresolved_indirect && grade_rank(tv.grade) > grade_rank(#checked);
+                    #ok(
+                      TraceOrderReport(
+                        grade: if capped then #checked else tv.grade,
+                        module_alpha_hash: actual,
+                        cert_digest: cert.cert_digest,
+                        tier1_count: scan.counts.t1,
+                        tier2_count: scan.counts.t2,
+                        tier3_count: scan.counts.t3,
+                        verified_stream_plans: module.stream_plans.len,
+                      ),
+                    )
+                  },
+                },
+              },
+            },
+          },
+        }
+      },
+    }
+  }
+}

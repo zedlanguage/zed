@@ -1,0 +1,274 @@
+//! Shared data structures for iterative ZIR `Theta` loop progress extraction and proof-witness matching
+//! (`design/03-04`).
+//!
+//! Extracted from `crates/zed-verify/src/termination_zir_theta.rs` (with map lookup/insert helpers in
+//! `verify.termination_zir_theta_maps`) so every `termination_zir_theta*` module stays strictly acyclic and
+//! `<= 500` LOC.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_theta.rs
+
+import verify.linear.{LinearIneq};
+
+import verify.termination_error.{IntMap, int_map_get, int_map_new};
+
+import verify.termination_zir_ineq.{FlatArg, ValModelEntry};
+
+import verify.termination_zir_ineq_ext.{IneqPair};
+
+/// Loop-carried state slot tracked inside a `Theta` body.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta.rs::ThetaSlot`.
+///
+/// ## Variants
+/// - [#tsParam(int)]: direct loop-carried parameter `param`.
+/// - [#tsArraySlot(int, int)]: `(param, index)` constant-indexed slot of array parameter.
+type ThetaSlot = #tsParam(int) | #tsArraySlot(int, int);
+
+/// Optional [ThetaSlot] wrapper avoiding bare `#none` mixed with heap values.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: slot value when [has] is `true`.
+struct OptThetaSlot { has: bool, val: ThetaSlot }
+
+/// Dependency classification for one RHS operand of a monotone fixpoint join.
+///
+/// ## Variants
+/// - [#jdOuterOrConst]: value defined outside the `Theta` body or constant integer.
+/// - [#jdParam(int)]: loop parameter `param` (checked for global invariance).
+/// - [#jdNonInvariant]: locally computed non-invariant dependency.
+type JoinDep = #jdOuterOrConst | #jdParam(int) | #jdNonInvariant;
+
+/// Abstract update of a carried [ThetaSlot] on one continuation path.
+///
+/// ## Variants
+/// - [#tsuInvariant]: slot preserves its previous value identically.
+/// - [#tsuExpr(FlatArg)]: exact symbolic update expression.
+/// - [#tsuMonotoneJoin([JoinDep])]: idempotent monotone join (`SetUnion`/`SetInsert`/`BitOr`/`Or`).
+/// - [#tsuDeterministicOverwrite([JoinDep])]: deterministic overwrite (`MapSet`).
+/// - [#tsuUnknown]: opaque or untracked update.
+type ThetaSlotUpdate = #tsuInvariant
+  | #tsuExpr(FlatArg)
+  | #tsuMonotoneJoin([JoinDep])
+  | #tsuDeterministicOverwrite([JoinDep])
+  | #tsuUnknown;
+
+/// Optional [ThetaSlotUpdate] wrapper.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: slot update when [has] is `true`.
+struct OptThetaSlotUpdate { has: bool, val: ThetaSlotUpdate }
+
+/// One `(slot, update)` entry in `ThetaContPath.slot_updates`.
+///
+/// ## Fields
+/// - [slot]: target loop-carried slot.
+/// - [update]: abstract slot update.
+struct SlotUpdateEntry { slot: ThetaSlot, update: ThetaSlotUpdate }
+
+/// One `(slot, var)` entry mapping a [ThetaSlot] to its linear inequality variable id.
+///
+/// ## Fields
+/// - [slot]: target loop-carried slot.
+/// - [var]: linear variable index.
+struct SlotVarEntry { slot: ThetaSlot, var: int }
+
+/// One `(vid, slot)` entry mapping a ZIR `ValueId` to its origin [ThetaSlot].
+///
+/// ## Fields
+/// - [vid]: SSA value id.
+/// - [slot]: originating [ThetaSlot].
+struct ValSlotEntry { vid: int, slot: ThetaSlot }
+
+/// One `((arr_vid, index), val_vid)` entry recording a constant-index `ArraySet` write.
+///
+/// ## Fields
+/// - [arr_vid]: resulting array SSA value id.
+/// - [index]: non-negative constant array index.
+/// - [val_vid]: written element SSA value id.
+struct ArrWriteEntry { arr_vid: int, index: int, val_vid: int }
+
+/// One `(vid, slot, is_overwrite, deps)` entry for a tracked monotone update value.
+///
+/// ## Fields
+/// - [vid]: output SSA value id.
+/// - [slot]: updated base [ThetaSlot].
+/// - [is_overwrite]: `true` when any step in the chain is a deterministic overwrite (`MapSet`).
+/// - [deps]: operand SSA value ids joined into the slot.
+struct MonotoneValEntry { vid: int, slot: ThetaSlot, is_overwrite: bool, deps: [int] }
+
+/// Optional [MonotoneValEntry] wrapper.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: monotone value record when [has] is `true`.
+struct OptMonotoneVal { has: bool, val: MonotoneValEntry }
+
+/// Tracked boolean predicate AST for `Theta` branch guards and continuation conditions.
+///
+/// ## Variants
+/// - [#bpConst(bool)]: constant boolean literal.
+/// - [#bpCmp(IneqPair)]: linear order comparison with true/false inequalities.
+/// - [#bpNot(BoolPred)]: logical negation.
+/// - [#bpAnd([BoolPred])]: logical conjunction.
+/// - [#bpFixEq(ThetaSlot, int)]: fixpoint equality `new_val == old_slot` (`slot`, `new_v`).
+/// - [#bpUnknown]: untracked boolean expression.
+type BoolPred = #bpConst(bool)
+  | #bpCmp(IneqPair)
+  | #bpNot(BoolPred)
+  | #bpAnd([BoolPred])
+  | #bpFixEq(ThetaSlot, int)
+  | #bpUnknown;
+
+/// One `(vid, pred)` entry in `ThetaFrame.bool_preds`.
+///
+/// ## Fields
+/// - [vid]: boolean SSA value id.
+/// - [pred]: symbolic [BoolPred].
+struct ValPredEntry { vid: int, pred: BoolPred }
+
+/// One `(slot, new_v)` pair recording a `new_v != old_slot` continuation assumption.
+///
+/// ## Fields
+/// - [slot]: loop-carried slot compared for change.
+/// - [new_v]: canonical SSA value id of the updated slot.
+struct FixStopPair { slot: ThetaSlot, new_v: int }
+
+/// Summary of one continuation exit path (`cont != ConstVal::Bool(false)`) of a `Theta` loop.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta.rs::ThetaContPath`.
+///
+/// ## Fields
+/// - [cont_guards]: linear inequalities holding along this continuation path.
+/// - [cont_fix_stops]: slots proved changed (`new != old`) on continuation.
+/// - [slot_updates]: map from carried [ThetaSlot] to its [ThetaSlotUpdate].
+/// - [slot_var]: map from [ThetaSlot] to linear variable index.
+/// - [inv_params]: loop parameter indices unchanged along this path.
+/// - [preserved_arr_params]: array parameter indices whose base array identity is preserved.
+/// - [outer_inv_vars]: linear variable indices for loop-invariant outer SSA values.
+struct ThetaContPath {
+  cont_guards: [LinearIneq],
+  cont_fix_stops: [ThetaSlot],
+  slot_updates: [SlotUpdateEntry],
+  slot_var: [SlotVarEntry],
+  inv_params: [int],
+  preserved_arr_params: [int],
+  outer_inv_vars: [int],
+}
+
+/// Extracted progress summary for a single ZIR `NodeKind::Theta`.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta.rs::ZirThetaInfo`.
+///
+/// ## Fields
+/// - [param_count]: number of loop-carried parameters of the `Theta` body.
+/// - [path_overflow]: `true` when path enumeration exceeded `MAX_THETA_PATHS` (`256`).
+/// - [cont_paths]: all reachable continuation exit paths.
+struct ZirThetaInfo { param_count: int, path_overflow: bool, cont_paths: [ThetaContPath] }
+
+/// Active symbolic execution frame during iterative `Theta` path exploration.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta.rs::ThetaFrame`.
+///
+/// ## Fields
+/// - [region]: active `RegionId`.
+/// - [guards]: accumulated linear guards on the path to [region].
+/// - [fix_stops]: accumulated `new != old` fixpoint continuation pairs.
+/// - [models]: value-to-`ValModel` table.
+/// - [slot_origin]: value-to-[ThetaSlot] provenance table.
+/// - [slot_var]: [ThetaSlot]-to-variable-index table.
+/// - [next_var]: next fresh linear variable index.
+/// - [arr_writes]: constant-index array element writes.
+/// - [arr_base]: map from array SSA value id to original parameter index.
+/// - [monotone_vals]: tracked monotone join / overwrite values.
+/// - [bool_preds]: tracked boolean predicate expressions.
+/// - [val_alias]: canonical value alias map through `LoadParam` and `Gamma` forwarding.
+/// - [local_vals]: SSA value ids defined locally inside the `Theta` body.
+/// - [outer_inv_vars]: fresh variable indices allocated for outer loop-invariant values.
+struct ThetaFrame {
+  region: int,
+  guards: [LinearIneq],
+  fix_stops: [FixStopPair],
+  models: [ValModelEntry],
+  slot_origin: [ValSlotEntry],
+  slot_var: [SlotVarEntry],
+  next_var: int,
+  arr_writes: [ArrWriteEntry],
+  arr_base: IntMap,
+  monotone_vals: [MonotoneValEntry],
+  bool_preds: [ValPredEntry],
+  val_alias: IntMap,
+  local_vals: [int],
+  outer_inv_vars: [int],
+}
+
+/// Returns `true` iff two [ThetaSlot] values [a] and [b] are identical.
+///
+/// ## Params
+/// - [a]: first slot.
+/// - [b]: second slot.
+///
+/// ## Returns
+/// `true` when both variants and indices match.
+theta_slot_eq(a: ThetaSlot, b: ThetaSlot) -> bool = match a {
+  #tsParam(pa) -> match b { #tsParam(pb) -> pa == pb, _ -> false },
+  #tsArraySlot(pa, ia) -> match b { #tsArraySlot(pb, ib) -> pa == pb && ia == ib, _ -> false },
+};
+
+/// Returns `true` iff [slots] contains a slot equal to [target].
+///
+/// ## Params
+/// - [slots]: slot array.
+/// - [target]: slot to search for.
+///
+/// ## Returns
+/// `true` when [target] appears in [slots].
+theta_slot_contains(slots: [ThetaSlot], target: ThetaSlot) -> bool {
+  def_s: ThetaSlot = #tsParam(0);
+  loop i {
+    initial .found = false;
+    while i < slots.len && !found;
+    s: ThetaSlot = slots[i] else #outOfBounds -> def_s;
+    if theta_slot_eq(s, target) {
+      found' = true;
+    };
+  }.found
+}
+
+/// Creates a default empty [ThetaFrame] positioned at region [region] with [next_var].
+///
+/// ## Params
+/// - [region]: initial `RegionId`.
+/// - [next_var]: starting fresh variable index.
+///
+/// ## Returns
+/// Empty [ThetaFrame].
+theta_frame_empty(region: int, next_var: int) -> ThetaFrame = ThetaFrame(
+  region:,
+  guards: [],
+  fix_stops: [],
+  models: [],
+  slot_origin: [],
+  slot_var: [],
+  next_var:,
+  arr_writes: [],
+  arr_base: int_map_new(),
+  monotone_vals: [],
+  bool_preds: [],
+  val_alias: int_map_new(),
+  local_vals: [],
+  outer_inv_vars: [],
+);
+
+/// Resolves the canonical SSA value id of [vid] through `frame.val_alias`.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta.rs::canonical_val`.
+///
+/// ## Params
+/// - [frame]: active `Theta` frame.
+/// - [vid]: SSA value id.
+///
+/// ## Returns
+/// Canonical aliased value id, or [vid] itself if unaliased.
+canonical_val(frame: ThetaFrame, vid: int) -> int = int_map_get(frame.val_alias, vid) else #notFound -> vid;

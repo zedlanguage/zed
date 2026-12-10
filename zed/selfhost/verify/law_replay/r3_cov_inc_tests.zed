@@ -1,0 +1,461 @@
+//! Unit tests for `RegionNodeTree`/`Fenwick`, `incremental_validate`, and `incremental_hash`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/r3_cov_inc_tests.rs
+
+import hash.digest.{Digest, digest_zero};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+
+import num.float.{canon_f64_new};
+
+import num.float32.{canon_f32_from_bits};
+
+import num.int.{I64_MAX, int_from_zed};
+
+import num.rat.{Rat};
+
+import verify.law_replay.btree_seq.{
+  fenwick_add,
+  fenwick_build,
+  fenwick_find,
+  region_node_tree_build,
+  region_node_tree_collect_region,
+  region_node_tree_insert_before,
+  region_node_tree_nth,
+  region_node_tree_rank_of,
+  region_node_tree_region_len,
+  region_node_tree_remove,
+};
+
+import verify.law_replay.btree_seq_types.{RegionNodeTree};
+
+import verify.law_replay.incremental_hash.{hash_node_and_outputs, hash_param_digest, is_order_sensitive};
+
+import verify.law_replay.incremental_hash_region.{finalize_region_digest};
+
+import verify.law_replay.incremental_hash_types.{digest_multiset_empty, digest_multiset_insert};
+
+import verify.law_replay.incremental_validate.{
+  validate_def_dominates_node,
+  validate_def_dominates_result,
+  validate_emitted_node_local,
+};
+
+import verify.law_replay.index.{replay_index_build};
+
+import verify.law_replay.r3_cov_inc_helpers.{
+  bit_if,
+  f_bool,
+  f_int,
+  mod_set_node_in_len,
+  tb_const,
+  tb_entry,
+  tb_finish,
+  tb_func,
+  tb_gamma,
+  tb_lambda,
+  tb_load_param,
+  tb_new,
+  tb_prim,
+  tb_region,
+  tb_results,
+  tb_return,
+  tb_theta,
+};
+
+import verify.law_replay.r3_cov_inc_remap.{check_remap_hash_variants};
+
+import zir.arr.{get_int};
+
+import zir.error.{ZirError};
+
+import zir.facts.{
+  AliasClass,
+  Congruence,
+  CostHint,
+  DomainSummary,
+  FactAddress,
+  Purity,
+  ZirRecordField,
+  ZirType,
+  edge_fact_typed,
+  edge_fact_with_domain,
+  edge_fact_with_fact_addr,
+  int_interval_closed,
+};
+
+import zir.ir.{ZirModule, zir_node_outputs};
+
+import zir.ir_ops.{ConstVal};
+
+/// Optional digest type alias for incremental hash tables.
+local type OptDig = #some(Digest) | #none;
+
+/// Built hash-coverage fixture module and node handles.
+local struct HashModFixture {
+  m: ZirModule,
+  ok: bool,
+  rid: int,
+  all_nodes: [int],
+  n_tg: int,
+  n_ret: int,
+  n_imp: int,
+  n_lam: int,
+  n_gam: int,
+  n_th: int,
+}
+
+/// Checks if an optional pair equals `#some((a, b))`.
+local opt_pair_eq(p: #some((int, int)) | #none, a: int, b: int) -> bool = match p {
+  #some((x, y)) -> x == a && y == b,
+  #none -> false,
+};
+
+/// Checks if an optional int equals `#some(want)`.
+local opt_int_eq(o: #some(int) | #none, want: int) -> bool = match o {
+  #some(x) -> x == want,
+  #none -> false,
+};
+
+/// Returns `true` iff a ZIR validation result is `#err(_)`.
+local zir_is_err(r: #ok | #err(ZirError)) -> bool = match r { #ok -> false, #err(_) -> true };
+
+/// Returns `true` iff an optional digest is `#some(_)`.
+local dig_is_some(d: OptDig) -> bool = match d { #some(_) -> true, #none -> false };
+
+/// Allocates a length-[n] array filled with optional digest [val].
+local fill_opt_digs(n: int, val: OptDig) -> [OptDig] = loop i {
+  initial .acc: [OptDig] = [];
+  while i < n;
+  acc' = acc.push(val);
+}.acc;
+
+/// Exercises Fenwick prefix-sum lookup and signed delta updates.
+local check_fenwick_ops() -> bool {
+  fw0 = fenwick_build([3, 0, 5, 2]);
+  ok0 = opt_pair_eq(fenwick_find(fw0, 0), 0, 0)
+    && opt_pair_eq(fenwick_find(fw0, 3), 2, 0)
+    && opt_pair_eq(fenwick_find(fw0, 9), 3, 1)
+    && fenwick_find(fw0, 10) is #none;
+  fw1 = fenwick_add(fw0, 1, 4);
+  fw2 = fenwick_add(fw1, 1, -2);
+  ok0
+    && opt_pair_eq(fenwick_find(fw1, 4), 1, 1)
+    && opt_pair_eq(fenwick_find(fw2, 4), 1, 1)
+    && opt_pair_eq(fenwick_find(fw2, 5), 2, 0)
+}
+
+/// Runs multi-level 2,200-node insertions and full tail-first deletion on [tree0].
+local check_btree_splits_and_pruning(tree0: RegionNodeTree, rid: int, nids: [int]) -> bool {
+  n0 = get_int(nids, 0, 0);
+  n127 = get_int(nids, 127, 0);
+  ins0 = region_node_tree_insert_before(tree0, rid, n0, 500);
+  rm0 = region_node_tree_remove(ins0.tree, rid, 500);
+  st_ins = loop k {
+    initial .tr = rm0.tree;
+    initial .ok = ins0.ok && rm0.ok;
+    while k < 2200 && ok;
+    r = region_node_tree_insert_before(tr, rid, n0, 500 + k);
+    tr' = r.tree;
+    ok' = r.ok;
+  };
+  mid_ok = st_ins.ok
+    && region_node_tree_region_len(st_ins.tr, rid) == 2328
+    && opt_int_eq(region_node_tree_rank_of(st_ins.tr, 500), 0)
+    && opt_int_eq(region_node_tree_rank_of(st_ins.tr, n127), 2327)
+    && opt_int_eq(region_node_tree_nth(st_ins.tr, rid, 1500), 2000)
+    && region_node_tree_collect_region(st_ins.tr, rid).len == 2328;
+  st_rm1 = loop k {
+    initial .tr = st_ins.tr;
+    initial .ok = mid_ok;
+    while k < 128 && ok;
+    r = region_node_tree_remove(tr, rid, get_int(nids, k, 0));
+    tr' = r.tree;
+    ok' = r.ok;
+  };
+  tail_ok = st_rm1.ok
+    && region_node_tree_region_len(st_rm1.tr, rid) == 2200
+    && opt_int_eq(region_node_tree_nth(st_rm1.tr, rid, 0), 500);
+  st_rm2 = loop k {
+    initial .tr = st_rm1.tr;
+    initial .ok = tail_ok;
+    while k < 2200 && ok;
+    r = region_node_tree_remove(tr, rid, 500 + k);
+    tr' = r.tree;
+    ok' = r.ok;
+  };
+  st_rm2.ok
+    && region_node_tree_region_len(st_rm2.tr, rid) == 0
+    && region_node_tree_collect_region(st_rm2.tr, rid).len == 0
+    && region_node_tree_nth(st_rm2.tr, rid, 0) is #none
+    && region_node_tree_rank_of(st_rm2.tr, n0) is #none
+    && !region_node_tree_insert_before(st_rm2.tr, rid, n0, 9000).ok
+    && !region_node_tree_remove(st_rm2.tr, rid, n0).ok
+}
+
+/// Exercises Fenwick and multi-level RegionNodeTree build, lookup, splits, and empty-branch pruning.
+cov_btree_seq_and_fenwick_full_operations() -> bool {
+  (_, fn_sym) = interner_intern(interner_new(), "bt");
+  (t1, fid, rid, _) = tb_func(tb_new(), fn_sym, [], true);
+  t2 = tb_entry(t1, fid);
+  built = loop i {
+    initial .t = t2;
+    initial .nids: [int] = [];
+    initial .last_v = 0;
+    while i < 128;
+    (tn, n, v) = tb_const(t, rid, #int(i), f_int());
+    t' = tn;
+    nids' = nids.push(n);
+    last_v' = v;
+  };
+  (t3, empty_r, ep) = tb_region(built.t, #lambda, [f_int()]);
+  t4 = tb_results(t3, empty_r, [get_int(ep, 0, 0)]);
+  t5 = tb_results(t4, rid, [built.last_v]);
+  m = tb_finish(t5);
+  tree = region_node_tree_build(m, [rid]);
+  n0 = get_int(built.nids, 0, 0);
+  base_ok = t5.ok
+    && region_node_tree_nth(tree, empty_r, 0) is #none
+    && region_node_tree_collect_region(tree, empty_r).len == 0
+    && region_node_tree_region_len(tree, rid) == 128
+    && opt_int_eq(region_node_tree_nth(tree, rid, 0), n0)
+    && opt_int_eq(region_node_tree_nth(tree, rid, 127), get_int(built.nids, 127, 0))
+    && region_node_tree_nth(tree, rid, 9999) is #none
+    && region_node_tree_nth(tree, 99, 0) is #none
+    && opt_int_eq(region_node_tree_rank_of(tree, get_int(built.nids, 75, 0)), 75)
+    && region_node_tree_rank_of(tree, 9999) is #none
+    && !region_node_tree_insert_before(tree, rid, 9999, 500).ok
+    && !region_node_tree_insert_before(tree, 99, n0, 500).ok
+    && !region_node_tree_remove(tree, rid, 9999).ok
+    && !region_node_tree_remove(tree, 99, n0).ok
+    && region_node_tree_collect_region(tree, 99).len == 0;
+  check_fenwick_ops() && base_ok && check_btree_splits_and_pruning(tree, rid, built.nids)
+}
+
+/// Exercises every valid and error branch of `incremental_validate`.
+cov_incremental_validate_all_error_paths() -> bool {
+  (_, fn_sym) = interner_intern(interner_new(), "val");
+  (t1, fid, rid, ps) = tb_func(tb_new(), fn_sym, [f_int()], true);
+  t2 = tb_entry(t1, fid);
+  p0 = get_int(ps, 0, 0);
+  (t3, n0, v0) = tb_const(t2, rid, #int(1), f_int());
+  (t4, n1, v1) = tb_prim(t3, rid, #add, [p0, v0], f_int());
+  (t5, lr, lp) = tb_region(t4, #lambda, [f_int()]);
+  lp0 = get_int(lp, 0, 0);
+  t6 = tb_results(t5, lr, [lp0]);
+  (t7, n2, _) = tb_lambda(t6, rid, lr, 1, 1, [], edge_fact_typed(#func([#int], [#int])));
+  t8 = tb_results(t7, rid, [v1]);
+  m = tb_finish(t8);
+  tree = region_node_tree_build(m, [rid, lr]);
+  ok_valid = validate_emitted_node_local(m, tree, rid, n0) is #ok
+    && validate_emitted_node_local(m, tree, rid, n1) is #ok
+    && validate_emitted_node_local(m, tree, rid, n2) is #ok
+    && validate_def_dominates_result(m, tree, rid, p0) is #ok
+    && validate_def_dominates_result(m, tree, rid, v1) is #ok;
+  ok_errs = zir_is_err(validate_emitted_node_local(m, tree, rid, 999))
+    && zir_is_err(validate_def_dominates_node(m, tree, rid, n1, 999))
+    && zir_is_err(validate_def_dominates_node(m, tree, rid, n1, lp0))
+    && zir_is_err(validate_def_dominates_node(m, tree, rid, n0, v1))
+    && zir_is_err(validate_def_dominates_node(m, tree, rid, 999, v0))
+    && zir_is_err(validate_def_dominates_result(m, tree, rid, 999))
+    && zir_is_err(validate_def_dominates_result(m, tree, rid, lp0));
+  rm = region_node_tree_remove(tree, rid, n0);
+  dead_errs = rm.ok
+    && zir_is_err(validate_def_dominates_node(m, rm.tree, rid, n1, v0))
+    && zir_is_err(validate_def_dominates_result(m, rm.tree, rid, v0));
+  m1 = mod_set_node_in_len(m, n0, 1);
+  m2 = mod_set_node_in_len(m1, n1, 0);
+  arity_errs = zir_is_err(validate_emitted_node_local(m1, rm.tree, rid, n0))
+    && zir_is_err(validate_emitted_node_local(m2, rm.tree, rid, n1));
+  t8.ok && ok_valid && ok_errs && dead_errs && arity_errs
+}
+
+/// Checks `hash_param_digest` over region alias rejection and all 19 `ZirType` variants.
+local check_hash_param_variants(interner: StringInterner, sym: SymId, fld: SymId) -> bool {
+  reg_none = hash_param_digest(0, 0, f_int() with { alias = #region(0) }, interner) is #none;
+  rich_types: [ZirType] = [
+    #unknown,
+    #unit,
+    #bool,
+    #int,
+    #rat,
+    #f64,
+    #f32,
+    #str,
+    #bytes,
+    #atomSym(sym),
+    #state(sym),
+    #tuple([#int, #bool]),
+    #array(#int),
+    #set(#int),
+    #range(#int),
+    #func([#int], [#bool]),
+    #union([#int, #bool]),
+    #record([ZirRecordField(field: fld, ty: #int), ZirRecordField(field: sym, ty: #bool)]),
+    #map(#int, #str),
+  ];
+  aliases: [AliasClass] = [#unknown, #unique, #shared, #borrowed];
+  purities: [Purity] = [#pure, #readOnly, #impure];
+  costs: [CostHint] = [#unknown, #constant(3), #linear, #linearLog, #bounded(4, 8)];
+  dom = DomainSummary(
+    interval: int_interval_closed(-3, 5),
+    congruence: Congruence(rem: 1, modulus: 2),
+    finite_set: #some([0, 1]),
+    is_bottom: false,
+  );
+  all_some = loop i {
+    initial .ok = true;
+    while i < rich_types.len && ok;
+    ty = rich_types[i] else #outOfBounds -> #unknown;
+    al = aliases[i mod 4] else #outOfBounds -> #unknown;
+    pu = purities[i mod 3] else #outOfBounds -> #pure;
+    co = costs[i mod 5] else #outOfBounds -> #unknown;
+    ef0 = edge_fact_with_domain(edge_fact_typed(ty), dom) with { alias = al, purity = pu, cost = co };
+    ef = if i == 0 then edge_fact_with_fact_addr(ef0, FactAddress(digest: digest_zero())) else ef0;
+    if !dig_is_some(hash_param_digest(0, i, ef, interner)) {
+      ok' = false;
+    };
+  }.ok;
+  reg_none && all_some
+}
+
+/// Builds a module covering all 12 `ConstVal` variants, payload prims, `LoadParam`, `Return`, and regions.
+local build_hash_coverage_module(fn_sym: SymId, sym: SymId, fld: SymId) -> HashModFixture {
+  (t1, fid, rid, ps) = tb_func(tb_new(), fn_sym, [f_int()], true);
+  t2 = tb_entry(t1, fid);
+  p0 = get_int(ps, 0, 0);
+  consts: [ConstVal] = [
+    #unit,
+    #bool(true),
+    #int(0),
+    #int(-7),
+    #int(1000),
+    #int(I64_MAX * 4),
+    #rat(Rat(num: int_from_zed(3), den: int_from_zed(4))),
+    #f64(canon_f64_new(1.5)),
+    #f32(canon_f32_from_bits(1075838976)),
+    #str("hi"),
+    #bytes([1, 2]),
+    #atom(sym),
+  ];
+  cs = loop i {
+    initial .t = t2;
+    initial .ns: [int] = [];
+    initial .vs: [int] = [];
+    while i < consts.len;
+    (tn, n, v) = tb_const(t, rid, consts[i] else #outOfBounds -> #unit, f_int());
+    t' = tn;
+    ns' = ns.push(n);
+    vs' = vs.push(v);
+  };
+  c1 = get_int(cs.vs, 1, 0);
+  c2 = get_int(cs.vs, 2, 0);
+  (t3, n_tg, _) = tb_prim(cs.t, rid, #tupleGet(0), [p0], f_int());
+  (t4, n_aw, _) = tb_prim(t3, rid, #atomWrap(sym), [p0], f_int());
+  (t5, n_ai, _) = tb_prim(t4, rid, #atomIs(sym), [p0], f_bool());
+  (t6, n_rg, _) = tb_prim(t5, rid, #recordGet(fld), [p0], f_int());
+  (t7, n_rw, _) = tb_prim(t6, rid, #recordWith(fld), [p0, c2], f_int());
+  (t8, n_lp, _) = tb_load_param(t7, rid, 0, f_int());
+  (t9, n_ret) = tb_return(t8, rid, [p0]);
+  (t10, n_imp, _) = tb_prim(t9, rid, #add, [p0, c2], f_int() with { purity = #impure });
+  (t11, lr, lp) = tb_region(t10, #lambda, [f_int()]);
+  t12 = tb_results(t11, lr, [get_int(lp, 0, 0)]);
+  (t13, n_lam, _) = tb_lambda(t12, rid, lr, 1, 1, [], edge_fact_typed(#func([#int], [#int])));
+  (t14, gb0, gp0) = tb_region(t13, #gammaBranch, [f_int()]);
+  t15 = tb_results(t14, gb0, [get_int(gp0, 0, 0)]);
+  (t16, gb1, gp1) = tb_region(t15, #gammaBranch, [f_int()]);
+  t17 = tb_results(t16, gb1, [get_int(gp1, 0, 0)]);
+  (t18, n_gam, _) = tb_gamma(t17, rid, c1, [p0], [gb0, gb1], [f_int()]);
+  (t19, tb, tp) = tb_region(t18, #thetaBody, [f_int()]);
+  (t20, _, tb_f) = tb_const(t19, tb, #bool(false), f_bool());
+  t21 = tb_results(t20, tb, [tb_f, get_int(tp, 0, 0)]);
+  (t22, n_th, _) = tb_theta(t21, rid, tb, [p0], [f_int()]);
+  t23 = tb_results(t22, rid, [p0]);
+  extra = [n_tg, n_aw, n_ai, n_rg, n_rw, n_lp, n_ret, n_imp, n_lam, n_gam, n_th];
+  all_nodes = loop i {
+    initial .acc = cs.ns;
+    while i < extra.len;
+    acc' = acc.push(get_int(extra, i, 0));
+  }.acc;
+  HashModFixture(
+    m: tb_finish(t23),
+    ok: t23.ok,
+    rid:,
+    all_nodes:,
+    n_tg:,
+    n_ret:,
+    n_imp:,
+    n_lam:,
+    n_gam:,
+    n_th:,
+  )
+}
+
+/// Exercises `hash_param_digest`, `is_order_sensitive`, `hash_node_and_outputs`, and `finalize_region_digest`
+cov_incremental_hash_all_const_type_fact_and_remap_variants() -> bool {
+  (i1, fn_sym) = interner_intern(interner_new(), "h");
+  (i2, sym) = interner_intern(i1, "tag");
+  (interner, fld) = interner_intern(i2, "fld");
+  fx = build_hash_coverage_module(fn_sym, sym, fld);
+  idx = replay_index_build(fx.m);
+  ord_ok = is_order_sensitive(fx.m, fx.n_ret)
+    && is_order_sensitive(fx.m, fx.n_imp)
+    && !is_order_sensitive(fx.m, 9999);
+  z = digest_zero();
+  vds0 = fill_opt_digs(fx.m.values.len, #some(z));
+  rds = fill_opt_digs(fx.m.regions.len, #some(z));
+  nds0 = fill_opt_digs(fx.m.nodes.len, #none);
+  empty_vds = fill_opt_digs(fx.m.values.len, #none);
+  empty_rds = fill_opt_digs(fx.m.regions.len, #none);
+  hashed = loop i {
+    initial .vds = vds0;
+    initial .nds = nds0;
+    initial .ok = true;
+    while i < fx.all_nodes.len && ok;
+    n = get_int(fx.all_nodes, i, 0);
+    match hash_node_and_outputs(fx.m, idx, n, vds, rds, interner) {
+      #none -> {
+        ok' = false;
+      },
+      #some((nd, outs)) -> {
+        nds' = nds.set(n, #some(nd)) else #outOfBounds -> [];
+        n_outs = match zir_node_outputs(fx.m, n) { #some(xs) -> xs, #none -> [] };
+        vds' = loop j {
+          initial .vt = vds;
+          while j < n_outs.len && j < outs.len;
+          ov = get_int(n_outs, j, -1);
+          od = outs[j] else #outOfBounds -> z;
+          if ov >= 0 && ov < vt.len {
+            vt' = vt.set(ov, #some(od)) else #outOfBounds -> [];
+          };
+        }.vt;
+      },
+    };
+  };
+  neg_ok = hash_node_and_outputs(fx.m, idx, 9999, hashed.vds, rds, interner) is #none
+    && hash_node_and_outputs(fx.m, idx, fx.n_tg, empty_vds, rds, interner) is #none
+    && hash_node_and_outputs(fx.m, idx, fx.n_lam, hashed.vds, empty_rds, interner) is #none
+    && hash_node_and_outputs(fx.m, idx, fx.n_gam, hashed.vds, empty_rds, interner) is #none
+    && hash_node_and_outputs(fx.m, idx, fx.n_th, hashed.vds, empty_rds, interner) is #none;
+  unr = digest_multiset_insert(digest_multiset_insert(digest_multiset_empty(), z), z);
+  fin0 = finalize_region_digest(fx.m, fx.rid, hashed.vds, hashed.nds, [fx.n_imp], unr, interner);
+  fin_ok = dig_is_some(fin0)
+    && finalize_region_digest(fx.m, 99, hashed.vds, hashed.nds, [fx.n_imp], unr, interner) is #none
+    && finalize_region_digest(fx.m, fx.rid, empty_vds, hashed.nds, [fx.n_imp], unr, interner) is #none;
+  fx.ok
+    && check_hash_param_variants(interner, sym, fld)
+    && ord_ok
+    && hashed.ok
+    && neg_ok
+    && fin_ok
+    && check_remap_hash_variants(fx.m, fx.n_tg, hashed.vds, rds, interner, sym)
+}
+
+/// Runs all `r3_cov_inc_tests` cases and returns a 3-bit passing bitmask (`7` when all pass).
+run_r3_cov_inc_tests() -> int = bitOr(
+  bitOr(
+    bit_if(cov_btree_seq_and_fenwick_full_operations(), 0),
+    bit_if(cov_incremental_validate_all_error_paths(), 1),
+  ),
+  bit_if(cov_incremental_hash_all_const_type_fact_and_remap_variants(), 2),
+);

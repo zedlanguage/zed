@@ -1,0 +1,432 @@
+//! Rung 1: Exhaustive finite-domain evaluation, parametric naturality index instances, and mixed
+//! finite+infinite partial evaluation (`design/04-06 §3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung1.rs 1-to-1. Executes ground evaluation, parametric
+//! naturality checks, finite Cartesian enumeration, and mixed finite+infinite specialization forwarding
+//! residuals to Rung 2.
+
+import ds.id.{fill_ints};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{sym_id};
+
+import verify.discharge.eval.{eval_implication};
+
+import verify.discharge.expr_mat.{advance_odometer, materialize_finite_domain};
+
+import verify.discharge.expr_ops.{
+  default_proof_expr,
+  default_proof_val,
+  expr_env_new,
+  expr_env_set,
+  val_env_new,
+  val_env_set,
+};
+
+import verify.discharge.expr_util.{ProvedOutcome, RungOutcome, subst_expr};
+
+import verify.discharge.lattice.{CheckedExhaustiveGrade, obligation_grade_label};
+
+import verify.discharge.rung2.{run_rung2};
+
+import verify.discharge.types.{
+  CounterexampleWitness,
+  DischargeConfig,
+  ObligationBinder,
+  OptProofTerm,
+  SymValBinding,
+};
+
+import verify.discharge.types_ops.{
+  binder_domain_contains_parametric,
+  binder_domain_finite_cardinality,
+  binder_domain_is_unbounded,
+};
+
+import verify.discharge.verdict.{compute_obligation_digest};
+
+import verify.proof_kernel.expr.{ProofExpr, ProofVal};
+
+import verify.proof_kernel.hash.{expr_digest};
+
+import verify.proof_kernel.term.{EvalBinding, EvalTerm};
+
+import zir.arr.{get_int};
+
+/// Evaluates a zero-binder ground implication `premises => goal`.
+///
+/// Mirrors `rung1.rs::eval_ground_only` 1-to-1.
+///
+/// ## Params
+/// - [premises]: ground premise expressions.
+/// - [goal]: ground goal expression.
+///
+/// ## Returns
+/// `#roProved`, `#roRefuted`, or `#roOpen`.
+local eval_ground_only(premises: [ProofExpr], goal: ProofExpr) -> RungOutcome {
+  match eval_implication(premises, goal, val_env_new()) {
+    #impOk(ok) -> if ok {
+      grade = #ogCheckedExhaustive(
+        CheckedExhaustiveGrade(domain_digest: expr_digest(goal), checked_points: 1),
+      );
+      witness: OptProofTerm = #ptSome(#eval(EvalTerm(domains: [], max_points: 1)));
+      #roProved(ProvedOutcome(grade:, witness:))
+    } else {
+      #roRefuted(
+        CounterexampleWitness(
+          rung: #rung1,
+          bindings: [],
+          shrink_steps: 0,
+          detail: "ground proposition evaluated to false",
+        ),
+      )
+    },
+    #impErr(_) -> #roOpen,
+  }
+}
+
+/// Converts a materialized finite [ObligationBinder] list into an optional `#eval` witness.
+///
+/// Mirrors `rung1.rs::build_eval_witness` 1-to-1; returns `#ptNone` when any binder uses a tuple or
+/// parametric domain not directly expressible in `EvalDomain`.
+///
+/// ## Params
+/// - [binders]: finite obligation binders.
+/// - [checked]: number of evaluated points.
+///
+/// ## Returns
+/// `#ptSome(#eval(...))` or `#ptNone`.
+local build_eval_witness(binders: [ObligationBinder], checked: int) -> OptProofTerm {
+  def_b = ObligationBinder(var: sym_id(0), domain: #bdInt, explicit_bmc_bound: #bmcNone);
+  u32_max = shl(1, 32) - 1;
+  st = loop i {
+    initial .doms: [EvalBinding] = [];
+    initial .ok = true;
+    while ok && i < binders.len;
+    b = binders[i] else #outOfBounds -> def_b;
+    match b.domain {
+      #bdBool -> {
+        doms' = doms.push(EvalBinding(var: b.var, domain: #bool));
+      },
+      #bdIntRange(r) -> {
+        doms' = doms.push(EvalBinding(var: b.var, domain: #intRange(r.lo, r.hi)));
+      },
+      #bdFiniteVals(vs) -> {
+        doms' = doms.push(EvalBinding(var: b.var, domain: #finiteVals(vs)));
+      },
+      #bdFiniteAtoms(atoms) -> {
+        vs = loop j {
+          initial .acc: [ProofVal] = [];
+          while j < atoms.len;
+          a = atoms[j] else #outOfBounds -> sym_id(0);
+          acc' = acc.push(#atom(a));
+        }.acc;
+        doms' = doms.push(EvalBinding(var: b.var, domain: #finiteVals(vs)));
+      },
+      _ -> {
+        ok' = false;
+      },
+    };
+  };
+  if !st.ok { #ptNone } else {
+    clamped = if checked < 1 then 1 else if checked > u32_max then u32_max else checked;
+    #ptSome(#eval(EvalTerm(domains: st.doms, max_points: clamped)))
+  }
+}
+
+/// Builds a `ValEnv` and `[SymValBinding]` snapshot for the current odometer [idx].
+///
+/// ## Params
+/// - [binders]: finite binders.
+/// - [domains]: materialized value lists per binder.
+/// - [idx]: current mixed-radix odometer indices.
+///
+/// ## Returns
+/// Dot-exposed `.env` and `.bindings`.
+local build_point_env(binders: [ObligationBinder], domains: [[ProofVal]], idx: [int]) {
+  def_b = ObligationBinder(var: sym_id(0), domain: #bdInt, explicit_bmc_bound: #bmcNone);
+  empty_vs: [ProofVal] = [];
+  st = loop i {
+    initial .env = val_env_new();
+    initial .bindings: [SymValBinding] = [];
+    while i < binders.len;
+    b = binders[i] else #outOfBounds -> def_b;
+    dom: [ProofVal] = domains[i] else #outOfBounds -> empty_vs;
+    val: ProofVal = dom[get_int(idx, i, 0)] else #outOfBounds -> default_proof_val();
+    env' = val_env_set(env, b.var, val);
+    bindings' = bindings.push(SymValBinding(var: b.var, val:));
+  };
+  .env = st.env;
+  .bindings = st.bindings;
+}
+
+/// Exhaustively evaluates `premises => goal` over the Cartesian product [domains].
+///
+/// Mirrors `rung1.rs::enumerate_all_finite` 1-to-1.
+///
+/// ## Params
+/// - [binders]: finite obligation binders.
+/// - [domains]: non-empty materialized ground values per binder.
+/// - [premises]: premise expressions.
+/// - [goal]: goal expression.
+///
+/// ## Returns
+/// `#roProved`, `#roRefuted`, or `#roOpen`.
+local enumerate_all_finite(
+  binders: [ObligationBinder],
+  domains: [[ProofVal]],
+  premises: [ProofExpr],
+  goal: ProofExpr,
+) -> RungOutcome {
+  st = loop {
+    initial idx = fill_ints(binders.len, 0);
+    initial .checked = 0;
+    initial .done = false;
+    initial .failed = false;
+    initial .errored = false;
+    initial .ce_bindings: [SymValBinding] = [];
+    while !done;
+    pt = build_point_env(binders, domains, idx);
+    match eval_implication(premises, goal, pt.env) {
+      #impOk(ok) -> if ok {
+        checked' = checked + 1;
+        nxt = advance_odometer(idx, domains);
+        idx' = nxt.indices;
+        if !nxt.advanced {
+          done' = true;
+        };
+      } else {
+        failed' = true;
+        ce_bindings' = pt.bindings;
+        done' = true;
+      },
+      #impErr(_) -> {
+        errored' = true;
+        done' = true;
+      },
+    };
+  };
+  if st.errored { #roOpen } else if st.failed {
+    #roRefuted(
+      CounterexampleWitness(
+        rung: #rung1,
+        bindings: st.ce_bindings,
+        shrink_steps: 0,
+        detail: "exhaustive evaluation falsified proposition",
+      ),
+    )
+  } else {
+    witness = build_eval_witness(binders, st.checked);
+    dom_digest = compute_obligation_digest(binders, premises, goal);
+    grade = #ogCheckedExhaustive(
+      CheckedExhaustiveGrade(domain_digest: dom_digest, checked_points: st.checked),
+    );
+    #roProved(ProvedOutcome(grade:, witness:))
+  }
+}
+
+/// Substitutes one finite-binder point into [premises] and [goal] and runs Rung 2 on residuals.
+///
+/// Mirrors `rung1.rs::enumerate_mixed_to_rung2` 1-to-1.
+///
+/// ## Params
+/// - [finite_binders]: bounded binders being specialized.
+/// - [infinite_binders]: remaining unbounded binders passed to Rung 2.
+/// - [domains]: materialized finite value lists per finite binder.
+/// - [premises]: original premise expressions.
+/// - [goal]: original goal expression.
+/// - [config]: discharge configuration.
+///
+/// ## Returns
+/// `#roProved`, `#roRefuted`, `#roRefused`, or `#roOpen`.
+local enumerate_mixed_to_rung2(
+  finite_binders: [ObligationBinder],
+  infinite_binders: [ObligationBinder],
+  domains: [[ProofVal]],
+  premises: [ProofExpr],
+  goal: ProofExpr,
+  config: DischargeConfig,
+) -> RungOutcome {
+  def_b = ObligationBinder(var: sym_id(0), domain: #bdInt, explicit_bmc_bound: #bmcNone);
+  empty_vs: [ProofVal] = [];
+  h0 = hasher_new(#cert).write_str("zed.verify.discharge.rung1_mixed.v1");
+  st = loop {
+    initial idx = fill_ints(finite_binders.len, 0);
+    initial .h = h0;
+    initial .done = false;
+    initial .early: RungOutcome = #roOpen;
+    initial .has_early = false;
+    while !done;
+    // Build substitution map for this finite point.
+    sub_env = loop i {
+      initial .env = expr_env_new();
+      while i < finite_binders.len;
+      b = finite_binders[i] else #outOfBounds -> def_b;
+      dom: [ProofVal] = domains[i] else #outOfBounds -> empty_vs;
+      v: ProofVal = dom[get_int(idx, i, 0)] else #outOfBounds -> default_proof_val();
+      env' = expr_env_set(env, b.var, #val(v));
+    }.env;
+    sub_premises = loop i {
+      initial .out: [ProofExpr] = [];
+      while i < premises.len;
+      p: ProofExpr = premises[i] else #outOfBounds -> default_proof_expr();
+      out' = out.push(subst_expr(p, sub_env));
+    }.out;
+    sub_goal = subst_expr(goal, sub_env);
+    r2 = run_rung2(infinite_binders, sub_premises, sub_goal, config);
+    match r2 {
+      #roProved(po) -> {
+        h' = h.write_str(obligation_grade_label(po.grade));
+        nxt = advance_odometer(idx, domains);
+        idx' = nxt.indices;
+        if !nxt.advanced {
+          done' = true;
+        };
+      },
+      #roRefuted(ce) -> {
+        // Attach the active finite-binder assignments to the Rung 2 counterexample.
+        full_bindings = loop i {
+          initial .bs = ce.bindings;
+          while i < finite_binders.len;
+          b = finite_binders[i] else #outOfBounds -> def_b;
+          dom: [ProofVal] = domains[i] else #outOfBounds -> empty_vs;
+          v: ProofVal = dom[get_int(idx, i, 0)] else #outOfBounds -> default_proof_val();
+          bs' = bs.push(SymValBinding(var: b.var, val: v));
+        }.bs;
+        early' = #roRefuted(
+          CounterexampleWitness(
+            rung: ce.rung,
+            bindings: full_bindings,
+            shrink_steps: ce.shrink_steps,
+            detail: ce.detail,
+          ),
+        );
+        has_early' = true;
+        done' = true;
+      },
+      other -> {
+        early' = other;
+        has_early' = true;
+        done' = true;
+      },
+    };
+  };
+  if st.has_early { st.early } else {
+    #roProved(ProvedOutcome(grade: #ogProved(st.h.finish), witness: #ptNone))
+  }
+}
+
+/// Checks product cardinality across [finite_binders] against [max_eval_points] and materializes every finite
+/// binder domain.
+///
+/// ## Params
+/// - [finite_binders]: bounded obligation binders.
+/// - [max_eval_points]: maximum permitted Cartesian product size.
+///
+/// ## Returns
+/// Dot-exposed `.ok`, `.vacuous`, and `.domains`.
+local prepare_finite_domains(finite_binders: [ObligationBinder], max_eval_points: int) {
+  def_b = ObligationBinder(var: sym_id(0), domain: #bdInt, explicit_bmc_bound: #bmcNone);
+  u64_max = shl(1, 64) - 1;
+  card_ok = loop i {
+    initial total = 1;
+    initial .ok = true;
+    while ok && i < finite_binders.len;
+    b = finite_binders[i] else #outOfBounds -> def_b;
+    match binder_domain_finite_cardinality(b.domain) {
+      #cardNone -> {
+        ok' = false;
+      },
+      #cardSome(c) -> {
+        prod = total * c;
+        if prod > u64_max || prod > max_eval_points {
+          ok' = false;
+        } else {
+          total' = prod;
+        };
+      },
+    };
+  }.ok;
+  if !card_ok {
+    .ok = false;
+    .vacuous = false;
+    .domains = [];
+  } else {
+    mat = loop i {
+      initial next_idx = 0;
+      initial .doms: [[ProofVal]] = [];
+      initial .ok = true;
+      initial .vac = false;
+      while ok && !vac && i < finite_binders.len;
+      b = finite_binders[i] else #outOfBounds -> def_b;
+      m = materialize_finite_domain(b.domain, max_eval_points, next_idx);
+      next_idx' = m.next_index;
+      if !m.ok {
+        ok' = false;
+      } else if m.vals.len == 0 {
+        vac' = true;
+      } else {
+        doms' = doms.push(m.vals);
+      };
+    };
+    .ok = mat.ok;
+    .vacuous = mat.vac;
+    .domains = mat.doms;
+  }
+}
+
+/// Executes Rung 1 in strict spec order (`design/04-06 §3`).
+///
+/// Mirrors `rung1.rs::run_rung1` 1-to-1: ground evaluation, parametric naturality gating, exhaustive
+/// finite-domain evaluation, and mixed finite+infinite Rung 2 dispatch.
+///
+/// ## Params
+/// - [binders]: obligation binders.
+/// - [premises]: premise expressions.
+/// - [goal]: goal expression.
+/// - [parametric_naturality_safe]: whether parametric naturality precondition holds.
+/// - [config]: discharge configuration.
+///
+/// ## Returns
+/// [RungOutcome] from Rung 1.
+run_rung1(
+  binders: [ObligationBinder],
+  premises: [ProofExpr],
+  goal: ProofExpr,
+  parametric_naturality_safe: bool,
+  config: DischargeConfig,
+) -> RungOutcome {
+  if binders.len == 0 { eval_ground_only(premises, goal) } else {
+    def_b = ObligationBinder(var: sym_id(0), domain: #bdInt, explicit_bmc_bound: #bmcNone);
+    split = loop i {
+      initial .has_param = false;
+      initial .fin: [ObligationBinder] = [];
+      initial .inf: [ObligationBinder] = [];
+      while i < binders.len;
+      b = binders[i] else #outOfBounds -> def_b;
+      if binder_domain_contains_parametric(b.domain) {
+        has_param' = true;
+      };
+      if binder_domain_is_unbounded(b.domain) {
+        inf' = inf.push(b);
+      } else {
+        fin' = fin.push(b);
+      };
+    };
+    if split.has_param && !parametric_naturality_safe || split.fin.len == 0 { #roOpen } else {
+      prep = prepare_finite_domains(split.fin, config.max_eval_points);
+      if !prep.ok { #roOpen } else if prep.vacuous {
+        grade = #ogCheckedExhaustive(
+          CheckedExhaustiveGrade(
+            domain_digest: compute_obligation_digest(binders, premises, goal),
+            checked_points: 0,
+          ),
+        );
+        #roProved(ProvedOutcome(grade:, witness: #ptNone))
+      } else if split.inf.len == 0 { enumerate_all_finite(split.fin, prep.domains, premises, goal) } else {
+        enumerate_mixed_to_rung2(split.fin, split.inf, prep.domains, premises, goal, config)
+      }
+    }
+  }
+}

@@ -1,0 +1,367 @@
+//! Public certificate-against-ZIR verification entry points and the batch verifier.
+//!
+//! Mirrors the wrapper half of `crates/zed-verify/src/termination_zir_ctx.rs` Methods of
+//! `ZirTerminationContext` for SCC verification, recording and caller-bound diagnostics.
+//! `verify_termination_cert_against_zir`, `verify_termination_certs_against_zir`). Each wrapper returns the
+//! updated [VerifiedCalleeContext] where Rust mutates it.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_ctx.rs
+
+import intern.interner.{StringInterner};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.ir.{ZirModule};
+
+import verify.termination.{TerminationCert, VerifiedTerminationReport, termination_member_default};
+
+import verify.termination_check.{TermReportRes};
+
+import verify.termination_error.{TerminationVerifyError};
+
+import verify.termination_zir_bounds_ext.{OptIntList};
+
+import verify.termination_zir_bounds_uncert.{find_uncertified_bound_violations};
+
+import verify.termination_zir_callees.{
+  OptVerifiedCalleeContext,
+  ParamBoundReq,
+  VerifiedCalleeContext,
+  VerifiedCalleeInfo,
+  verified_callee_ctx_insert_func,
+  verified_callee_ctx_insert_func_bounds,
+  verified_callee_ctx_insert_name,
+  verified_callee_ctx_insert_name_bounds,
+  verified_callee_ctx_new,
+};
+
+import verify.termination_zir_ctx.{
+  VerifiedCertInternal,
+  ZirTerminationContext,
+  verify_cert_internal,
+  zir_termination_context_new,
+};
+
+/// Report and bound `FuncId`s returned by [zir_ctx_verify_cert_with_callees_and_members].
+///
+/// ## Fields
+/// - [report]: verified termination report.
+/// - [fids]: `FuncId`s bound to SCC members.
+/// - [callees]: callee context with the verified members recorded by name.
+struct CertMembersOut { report: VerifiedTerminationReport, fids: [int], callees: VerifiedCalleeContext }
+
+/// Result of [zir_ctx_verify_cert_with_callees_and_members].
+type CertMembersRes = #ok(CertMembersOut) | #err(TerminationVerifyError);
+
+/// Report and updated callee context returned by [zir_ctx_verify_cert_for_funcs_and_record].
+///
+/// ## Fields
+/// - [report]: verified termination report.
+/// - [callees]: callee context with the verified members recorded by `FuncId`.
+struct CertRecordOut { report: VerifiedTerminationReport, callees: VerifiedCalleeContext }
+
+/// Result of [zir_ctx_verify_cert_for_funcs_and_record].
+type CertRecordRes = #ok(CertRecordOut) | #err(TerminationVerifyError);
+
+/// Result of [verify_termination_certs_against_zir].
+type CertBatchRes = #ok([VerifiedTerminationReport]) | #err(TerminationVerifyError);
+
+/// Returns an absent optional integer list.
+///
+/// ## Returns
+/// [OptIntList] with `has: false`.
+local no_list() -> OptIntList = OptIntList(has: false, val: []);
+
+/// Returns an absent optional callee context.
+///
+/// ## Returns
+/// [OptVerifiedCalleeContext] with `has: false`.
+local no_callees() -> OptVerifiedCalleeContext = OptVerifiedCalleeContext(
+  has: false,
+  val: verified_callee_ctx_new(),
+);
+
+/// Builds the callee summary recorded for every member of a verified SCC.
+///
+/// ## Params
+/// - [rep]: verified termination report.
+///
+/// ## Returns
+/// [VerifiedCalleeInfo] with the proved totality and static byte bound.
+local callee_info(rep: VerifiedTerminationReport) -> VerifiedCalleeInfo = VerifiedCalleeInfo(
+  is_proved_total: rep.verified_always_ends,
+  static_bytes: rep.verified_static_bytes,
+);
+
+/// Records every member of [cert] by name, with its proof-used parameter bounds.
+///
+/// ## Params
+/// - [callees]: callee context.
+/// - [cert]: verified certificate.
+/// - [vi]: internal verification output.
+///
+/// ## Returns
+/// Updated [VerifiedCalleeContext].
+local record_by_name(
+  callees: VerifiedCalleeContext,
+  cert: TerminationCert,
+  vi: VerifiedCertInternal,
+) -> VerifiedCalleeContext {
+  def_m = termination_member_default();
+  info = callee_info(vi.report);
+  // Rust zips members with requirement lists, so the shorter list sets the count.
+  n = if cert.scc.members.len < vi.member_reqs.len then cert.scc.members.len else vi.member_reqs.len;
+  loop i {
+    initial .c = callees;
+    while i < n;
+    m = cert.scc.members[i] else #outOfBounds -> def_m;
+    empty: [ParamBoundReq] = [];
+    reqs = vi.member_reqs[i] else #outOfBounds -> empty;
+    c' = verified_callee_ctx_insert_name_bounds(
+      verified_callee_ctx_insert_name(c, m.name, info),
+      m.name,
+      reqs,
+    );
+  }.c
+}
+
+/// Verifies [cert] against the module using name binding.
+///
+/// Mirrors `ZirTerminationContext::verify_cert`. Without a callee context, the result holds only if every
+/// caller satisfies the proof-used parameter bounds.
+///
+/// ## Params
+/// - [ctx]: verification context.
+/// - [cert]: termination certificate.
+///
+/// ## Returns
+/// `#ok(VerifiedTerminationReport)` or the first error.
+zir_ctx_verify_cert(
+  ctx: ZirTerminationContext,
+  cert: TerminationCert,
+) -> TermReportRes = match verify_cert_internal(ctx, cert, no_list(), no_callees(), no_list()) {
+  #err(e) -> #err(e),
+  #ok(vi) -> #ok(vi.report),
+};
+
+/// Verifies [cert] and cross-checks every external callee against [callees].
+///
+/// Mirrors `ZirTerminationContext::verify_cert_with_callees`.
+///
+/// ## Params
+/// - [ctx]: verification context.
+/// - [cert]: termination certificate.
+/// - [callees]: verified callee context.
+///
+/// ## Returns
+/// `#ok(VerifiedTerminationReport)` or the first error.
+zir_ctx_verify_cert_with_callees(
+  ctx: ZirTerminationContext,
+  cert: TerminationCert,
+  callees: VerifiedCalleeContext,
+) -> TermReportRes {
+  oc = OptVerifiedCalleeContext(has: true, val: callees);
+  match verify_cert_internal(ctx, cert, no_list(), oc, no_list()) {
+    #err(e) -> #err(e),
+    #ok(vi) -> #ok(vi.report),
+  }
+}
+
+/// Verifies [cert] with [callees], then records each member by name.
+///
+/// Mirrors `ZirTerminationContext::verify_cert_with_callees_and_members`.
+///
+/// ## Params
+/// - [ctx]: verification context.
+/// - [cert]: termination certificate.
+/// - [callees]: verified callee context.
+///
+/// ## Returns
+/// `#ok(CertMembersOut)` or the first error.
+zir_ctx_verify_cert_with_callees_and_members(
+  ctx: ZirTerminationContext,
+  cert: TerminationCert,
+  callees: VerifiedCalleeContext,
+) -> CertMembersRes {
+  oc = OptVerifiedCalleeContext(has: true, val: callees);
+  match verify_cert_internal(ctx, cert, no_list(), oc, no_list()) {
+    #err(e) -> #err(e),
+    #ok(vi) -> #ok(
+      CertMembersOut(report: vi.report, fids: vi.verified_fids, callees: record_by_name(callees, cert, vi)),
+    ),
+  }
+}
+
+/// Verifies [cert] bound to explicit `FuncId`s, recognizing synthesized Euler-tour drivers outside
+/// [known_user_funcs].
+///
+/// Mirrors `ZirTerminationContext::verify_cert_for_funcs`.
+///
+/// ## Params
+/// - [ctx]: verification context.
+/// - [cert]: termination certificate.
+/// - [member_fids]: explicit `FuncId`s aligned with `cert.scc.members`.
+/// - [callees]: verified callee context.
+/// - [known_user_funcs]: user-defined `FuncId`s.
+///
+/// ## Returns
+/// `#ok(VerifiedTerminationReport)` or the first error.
+zir_ctx_verify_cert_for_funcs(
+  ctx: ZirTerminationContext,
+  cert: TerminationCert,
+  member_fids: [int],
+  callees: VerifiedCalleeContext,
+  known_user_funcs: [int],
+) -> TermReportRes {
+  ef = OptIntList(has: true, val: member_fids);
+  oc = OptVerifiedCalleeContext(has: true, val: callees);
+  ku = OptIntList(has: true, val: known_user_funcs);
+  match verify_cert_internal(ctx, cert, ef, oc, ku) { #err(e) -> #err(e), #ok(vi) -> #ok(vi.report) }
+}
+
+/// Verifies [cert] bound to [member_fids], then records each member by `FuncId`.
+///
+/// Mirrors `ZirTerminationContext::verify_cert_for_funcs_and_record`.
+///
+/// ## Params
+/// - [ctx]: verification context.
+/// - [cert]: termination certificate.
+/// - [member_fids]: explicit `FuncId`s aligned with `cert.scc.members`.
+/// - [callees]: verified callee context.
+/// - [known_user_funcs]: user-defined `FuncId`s.
+///
+/// ## Returns
+/// `#ok(CertRecordOut)` or the first error.
+zir_ctx_verify_cert_for_funcs_and_record(
+  ctx: ZirTerminationContext,
+  cert: TerminationCert,
+  member_fids: [int],
+  callees: VerifiedCalleeContext,
+  known_user_funcs: [int],
+) -> CertRecordRes {
+  ef = OptIntList(has: true, val: member_fids);
+  oc = OptVerifiedCalleeContext(has: true, val: callees);
+  ku = OptIntList(has: true, val: known_user_funcs);
+  match verify_cert_internal(ctx, cert, ef, oc, ku) {
+    #err(e) -> #err(e),
+    #ok(vi) -> {
+      info = callee_info(vi.report);
+      n = if member_fids.len < vi.member_reqs.len then member_fids.len else vi.member_reqs.len;
+      updated = loop i {
+        initial .c = callees;
+        while i < n;
+        fid = get_int(member_fids, i, -1);
+        empty: [ParamBoundReq] = [];
+        reqs = vi.member_reqs[i] else #outOfBounds -> empty;
+        c' = verified_callee_ctx_insert_func_bounds(verified_callee_ctx_insert_func(c, fid, info), fid, reqs);
+      }.c;
+      #ok(CertRecordOut(report: vi.report, callees: updated))
+    },
+  }
+}
+
+/// Returns verified callee `FuncId`s whose proof-used bounds some uncertified caller violates.
+///
+/// Mirrors `ZirTerminationContext::find_uncertified_caller_bound_violations`.
+///
+/// ## Params
+/// - [ctx]: verification context.
+/// - [certified_fids]: `FuncId`s covered by verified certificates.
+/// - [callees]: verified callee context.
+///
+/// ## Returns
+/// Violated callee `FuncId`s.
+zir_ctx_find_uncertified_caller_bound_violations(
+  ctx: ZirTerminationContext,
+  certified_fids: [int],
+  callees: VerifiedCalleeContext,
+) -> [int] = find_uncertified_bound_violations(ctx.module, ctx.interner, certified_fids, callees);
+
+/// Verifies [cert] against [module] by name binding, without a callee context.
+///
+/// Mirrors `termination_zir_ctx.rs::verify_termination_cert_against_zir`.
+///
+/// ## Params
+/// - [cert]: termination certificate.
+/// - [module]: ZIR module.
+/// - [interner]: string interner.
+///
+/// ## Returns
+/// `#ok(VerifiedTerminationReport)` or the first error.
+ctx_verify_termination_cert_against_zir(
+  cert: TerminationCert,
+  module: ZirModule,
+  interner: StringInterner,
+) -> TermReportRes = match zir_termination_context_new(module, interner) {
+  #err(e) -> #err(e),
+  #ok(ctx) -> zir_ctx_verify_cert(ctx, cert),
+};
+
+/// Verifies [certs] in callee-first order against one module, threading verified callee facts across SCCs,
+/// then checks every uncertified caller against the recorded proof-used parameter bounds.
+///
+/// Mirrors `termination_zir_ctx.rs::verify_termination_certs_against_zir`.
+///
+/// ## Params
+/// - [certs]: certificates in callee-first order.
+/// - [module]: ZIR module.
+/// - [interner]: string interner.
+///
+/// ## Returns
+/// `#ok(reports)` aligned with [certs], or the first error.
+verify_termination_certs_against_zir(
+  certs: [TerminationCert],
+  module: ZirModule,
+  interner: StringInterner,
+) -> CertBatchRes {
+  match zir_termination_context_new(module, interner) {
+    #err(e) -> #err(e),
+    #ok(ctx) -> {
+      st = loop i {
+        initial .callees = verified_callee_ctx_new();
+        initial .fids: [int] = [];
+        initial .reports: [VerifiedTerminationReport] = [];
+        initial .err: #ok | #err(TerminationVerifyError) = #ok;
+        initial run = true;
+        while i < certs.len && run;
+        match certs[i] {
+          #outOfBounds -> {
+            run' = false;
+          },
+          cert -> {
+            oc = OptVerifiedCalleeContext(has: true, val: callees);
+            match verify_cert_internal(ctx, cert, no_list(), oc, no_list()) {
+              #err(e) -> {
+                err' = #err(e);
+                run' = false;
+              },
+              #ok(vi) -> {
+                // `certified_fids` is a set: add each `FuncId` once.
+                fids' = loop k {
+                  initial .acc = fids;
+                  while k < vi.verified_fids.len;
+                  f = get_int(vi.verified_fids, k, -1);
+                  if !contains_int(acc, f) {
+                    acc' = acc.push(f);
+                  };
+                }.acc;
+                callees' = record_by_name(callees, cert, vi);
+                reports' = reports.push(vi.report);
+              },
+            };
+          },
+        };
+      };
+      match st.err {
+        #err(e) -> #err(e),
+        #ok -> if find_uncertified_bound_violations(module, interner, st.fids, st.callees).len > 0 {
+          #err(
+            #zirBindingMismatch(
+              "uncertified caller argument does not satisfy callee's proved parameter bounds",
+            ),
+          )
+        } else { #ok(st.reports) },
+      }
+    },
+  }
+}

@@ -1,0 +1,469 @@
+//! Group C3 law replay (Law 18): `ConditionalCommuting` (`Gamma` constant elimination and strict-context
+//! commuting).
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_c3.rs
+//!
+//! Implements `replay_conditional_commuting` (constant-condition `Gamma` elimination followed by pushing a
+//! strict pure primitive context into a single-use 2-branch `Gamma`). Laws 16-17 and the combined Group C3
+//! facade live in `group_c3`.
+
+import span.types.{Span};
+
+import verify.law_replay.clone.{clone_region_tree, inline_region_into};
+
+import verify.law_replay.group_util.{fact_at, node_opt, region_opt};
+
+import verify.law_replay.guards.{is_pure_total_node, value_non_atom_pure};
+
+import verify.law_replay.guards_bounds.{is_hard_bubbling_boundary};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_can_fire_pair,
+  replay_batch_is_dead,
+  replay_batch_mark_covered,
+  replay_batch_mark_covered_pair,
+  replay_batch_mark_dead,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{
+  ReplayIndex,
+  replay_index_const_of,
+  replay_index_is_single_use,
+  replay_index_producer,
+  replay_index_remap_of,
+};
+
+import verify.law_replay.index_emit.{
+  node_span,
+  replay_batch_emit_node,
+  replay_batch_emit_prim,
+  set_region_results,
+};
+
+import verify.law_replay.keypath.{
+  emit_site_append,
+  emit_site_before,
+  node_inputs_arr,
+  node_outputs_arr,
+  region_slice_arr,
+};
+
+import zir.arr.{slice_ints};
+
+import zir.bytes.{int_fits_i64};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{ZirModule, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ops.{IdSpan, PrimOp};
+
+/// Parameters describing a strict primitive context pushed into each cloned `Gamma` branch.
+///
+/// Mirrors `group_c3::BranchPushSpec`.
+///
+/// ## Fields
+/// - [op]: Primitive operation to push into each branch.
+/// - [e_in]: Original input `ValueId` list of the outer primitive.
+/// - [g_pos]: Operand index holding the single-use `Gamma` output.
+/// - [out_fact]: Output [EdgeFact] of the outer primitive.
+/// - [sp_e]: Source [Span] of the outer primitive.
+local struct BranchPushSpec { op: PrimOp, e_in: [int], g_pos: int, out_fact: EdgeFact, sp_e: Span }
+
+/// Matched single-use 2-branch `Gamma` operand of a strict primitive node.
+///
+/// ## Fields
+/// - [g_pos]: Operand position inside `e_in`.
+/// - [g_nid]: Producer `Gamma` `NodeId`.
+/// - [brs]: Two branch `RegionId`s of [g_nid].
+local struct GammaInputMatch { g_pos: int, g_nid: int, brs: [int] }
+
+/// Law 18 (`ConditionalCommuting`): Constant-condition `Gamma` elimination and strict pure context `E[_]`
+/// commuting into a 2-branch `Gamma`.
+///
+/// Mirrors `group_c3::replay_conditional_commuting`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_conditional_commuting_impl(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  st1 = replay_const_gamma_elim(m, idx, b);
+  replay_strict_context_commute(st1.module, idx, st1.batch)
+}
+
+/// Selects the statically taken branch of a `Gamma` from its constant selector, or `#none`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [inputs]: `Gamma` input `ValueId`s (selector at index 0).
+/// - [brs]: `Gamma` branch `RegionId`s.
+///
+/// ## Returns
+/// `#some(chosen_rid)` or `#none`.
+local select_const_gamma_branch(m: ZirModule, idx: ReplayIndex, inputs: [int], brs: [int]) -> #some(int)
+  | #none = if inputs.len == 0 { #none } else {
+  pred = inputs[0] else #outOfBounds -> -1;
+  match replay_index_const_of(idx, m, pred) {
+    #some(#bool(bv)) -> if brs.len == 2 { #some(brs[if bv then 1 else 0] else #outOfBounds -> -1) } else {
+      #none
+    },
+    #some(#int(n)) -> if brs.len > 0 {
+      raw = if int_fits_i64(n) then n else -1;
+      slot = if raw >= 0 && raw + 1 < brs.len then raw else brs.len - 1;
+      #some(brs[slot] else #outOfBounds -> -1)
+    } else { #none },
+    _ -> #none,
+  }
+};
+
+/// Eliminates every matched `Gamma` whose selector is a statically known boolean or integer constant.
+///
+/// Mirrors `group_c3::replay_const_gamma_elim`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local replay_const_gamma_elim(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  gammas = loop k {
+    initial acc: [(int, int, IdSpan)] = [];
+    while k < b.matched_nodes.len;
+    nid = b.matched_nodes[k] else #outOfBounds -> -1;
+    acc' = match node_opt(m, nid) {
+      #some(n) -> match n.kind { #gamma(branches) -> acc.push((n.region, nid, branches)), _ -> acc },
+      #none -> acc,
+    };
+    acc
+  };
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < gammas.len;
+    (rid, nid, branches) = gammas[i] else #outOfBounds -> (-1, -1, IdSpan(start: 0, len: 0));
+    st' = if replay_batch_can_fire_one(st.batch, nid) {
+      inputs = node_inputs_arr(st.module, nid);
+      outputs = node_outputs_arr(st.module, nid);
+      brs = region_slice_arr(st.module, branches);
+      match select_const_gamma_branch(st.module, idx, inputs, brs) {
+        #none -> st,
+        #some(chosen_rid) -> {
+          args = slice_ints(inputs, 1, inputs.len);
+          inl = inline_region_into(st.batch, st.module, idx, chosen_rid, rid, #some(nid), args);
+          b1 = loop j {
+            initial bb = inl.batch;
+            while j < outputs.len && j < inl.results.len;
+            ov = outputs[j] else #outOfBounds -> -1;
+            nv = inl.results[j] else #outOfBounds -> -1;
+            bb' = replay_batch_substitute(bb, ov, nv);
+            bb
+          };
+          b2 = replay_batch_mark_covered(replay_batch_mark_dead(b1, nid), nid);
+          BatchModOut(batch: b2, module: inl.module)
+        },
+      }
+    } else { st };
+    st
+  }
+}
+
+/// Commutes matched strict pure primitive contexts into single-use 2-branch `Gamma` operands.
+///
+/// Mirrors `group_c3::replay_strict_context_commute`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local replay_strict_context_commute(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  matched = b.matched_nodes;
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < matched.len;
+    e_nid = matched[i] else #outOfBounds -> -1;
+    st' = if replay_batch_can_fire_one(st.batch, e_nid) {
+      match node_opt(st.module, e_nid) {
+        #some(n) -> try_commute_context_one(st, idx, n.region, e_nid),
+        #none -> st,
+      }
+    } else { st };
+    st
+  }
+}
+
+/// Checks that every non-`Gamma` operand of [e_in] is a pure non-atom constant or region parameter.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [e_in]: Input `ValueId` list of the outer primitive.
+/// - [g_pos]: Operand index of the `Gamma` output.
+///
+/// ## Returns
+/// `true` iff every sibling operand satisfies the commutation safety check.
+local extra_operands_ok(m: ZirModule, idx: ReplayIndex, e_in: [int], g_pos: int) -> bool = loop i {
+  initial ok = true;
+  while i < e_in.len && ok;
+  if i != g_pos {
+    v = e_in[i] else #outOfBounds -> -1;
+    const_or_param = !(replay_index_const_of(idx, m, v) is #none) || replay_index_producer(idx, v) is #none;
+    ok' = const_or_param && value_non_atom_pure(m, idx, v);
+  };
+  ok
+};
+
+/// Returns `true` iff every branch region in [brs] exists and yields exactly one result.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [brs]: Branch `RegionId` list.
+///
+/// ## Returns
+/// `true` when all branches are single-result.
+local all_branches_single_result(m: ZirModule, brs: [int]) -> bool = loop i {
+  initial ok = true;
+  while i < brs.len && ok;
+  br = brs[i] else #outOfBounds -> -1;
+  ok' = match region_opt(m, br) { #some(r) -> r.results.len == 1, #none -> false };
+  ok
+};
+
+/// Attempts to push one strict pure primitive [e_nid] into its single-use 2-branch `Gamma` operand.
+///
+/// Mirrors `group_c3::try_commute_context_one`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [rid]: Enclosing `RegionId`.
+/// - [e_nid]: Outer primitive `NodeId`.
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local try_commute_context_one(st: BatchModOut, idx: ReplayIndex, rid: int, e_nid: int) -> BatchModOut {
+  m = st.module;
+  op_opt: #some(PrimOp) | #none = match node_opt(m, e_nid) {
+    #some(n) -> match n.kind { #prim(op) -> #some(op), _ -> #none },
+    #none -> #none,
+  };
+  match op_opt {
+    #none -> st,
+    #some(op) -> if !is_pure_total_node(m, idx, e_nid) || !(replay_index_remap_of(idx, m, e_nid) is #none) {
+      st
+    } else {
+      e_in = node_inputs_arr(m, e_nid);
+      e_out = node_outputs_arr(m, e_nid);
+      if e_in.len == 0 || e_out.len != 1 { st } else {
+        match find_single_use_gamma_input(m, idx, rid, e_in, st.batch) {
+          #none -> st,
+          #some(gm) -> commute_with_gamma(st, idx, rid, e_nid, op, e_in, e_out, gm),
+        }
+      }
+    },
+  }
+}
+
+/// Validates side conditions and emits the commuted `Gamma` for matched pair `([e_nid], [gm])`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [rid]: Enclosing `RegionId`.
+/// - [e_nid]: Outer primitive `NodeId`.
+/// - [op]: Outer primitive [PrimOp].
+/// - [e_in]: Outer primitive inputs.
+/// - [e_out]: Outer primitive outputs.
+/// - [gm]: Matched [GammaInputMatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local commute_with_gamma(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  rid: int,
+  e_nid: int,
+  op: PrimOp,
+  e_in: [int],
+  e_out: [int],
+  gm: GammaInputMatch,
+) -> BatchModOut {
+  m = st.module;
+  g_in = node_inputs_arr(m, gm.g_nid);
+  sel_ok = g_in.len > 0 && value_non_atom_pure(m, idx, g_in[0] else #outOfBounds -> -1);
+  ok = replay_batch_can_fire_pair(st.batch, e_nid, gm.g_nid)
+    && sel_ok
+    && extra_operands_ok(m, idx, e_in, gm.g_pos)
+    && !is_hard_bubbling_boundary(m, idx, e_nid, gm.g_pos)
+    && all_branches_single_result(m, gm.brs)
+    && any_branch_returns_const(m, idx, gm.brs);
+  if !ok { st } else {
+    e_out0 = e_out[0] else #outOfBounds -> -1;
+    out_fact = fact_at(m, e_out0);
+    sp_e = node_span(m, e_nid);
+    sp_g = node_span(m, gm.g_nid);
+    br_start = m.region_pool.len;
+    spec = BranchPushSpec(op:, e_in:, g_pos: gm.g_pos, out_fact:, sp_e:);
+    st1 = loop i {
+      initial cur = st;
+      while i < gm.brs.len;
+      br = gm.brs[i] else #outOfBounds -> -1;
+      cur' = clone_branch_with_prim(cur, idx, br, spec);
+      cur
+    };
+    em = replay_batch_emit_node(
+      st1.batch,
+      st1.module,
+      emit_site_before(rid, e_nid, sp_g),
+      #gamma(IdSpan(start: br_start, len: gm.brs.len)),
+      g_in,
+      [out_fact],
+    );
+    new_g0 = em.outs[0] else #outOfBounds -> -1;
+    b1 = replay_batch_substitute(em.batch, e_out0, new_g0);
+    b2 = replay_batch_mark_dead(replay_batch_mark_dead(b1, e_nid), gm.g_nid);
+    b3 = replay_batch_mark_covered_pair(b2, e_nid, gm.g_nid);
+    BatchModOut(batch: b3, module: em.module)
+  }
+}
+
+/// Clones one `Gamma` branch [br], appends the pushed primitive [spec], and appends the new branch to
+/// `region_pool`.
+///
+/// Mirrors `group_c3::clone_branch_with_prim`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [br]: Source branch `RegionId`.
+/// - [spec]: [BranchPushSpec] describing the pushed primitive.
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local clone_branch_with_prim(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  br: int,
+  spec: BranchPushSpec,
+) -> BatchModOut {
+  empty_map: Map(int, int) = Map();
+  cl = clone_region_tree(st.batch, st.module, idx, br, #gammaBranch, empty_map);
+  fallback = spec.e_in[spec.g_pos] else #outOfBounds -> -1;
+  br_val = match region_opt(cl.module, cl.rid) {
+    #some(r) -> if r.results.len > 0 then (r.results[0] else #outOfBounds -> fallback) else fallback,
+    #none -> fallback,
+  };
+  pushed_args = loop i {
+    initial acc: [int] = [];
+    while i < spec.e_in.len;
+    v = spec.e_in[i] else #outOfBounds -> -1;
+    arg = if i == spec.g_pos then br_val else replay_batch_resolve(cl.batch, v);
+    acc' = acc.push(arg);
+    acc
+  };
+  em = replay_batch_emit_prim(
+    cl.batch,
+    cl.module,
+    emit_site_append(cl.rid, spec.sp_e),
+    spec.op,
+    pushed_args,
+    spec.out_fact,
+  );
+  m1 = set_region_results(em.module, cl.rid, [em.vid]);
+  m2 = m1 with { region_pool = m1.region_pool.push(cl.rid) };
+  BatchModOut(batch: em.batch, module: m2)
+}
+
+/// Searches [e_in] for the first live, same-region, single-use, single-output 2-branch `Gamma` operand.
+///
+/// Mirrors `group_c3::find_single_use_gamma_input`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [rid]: Required enclosing `RegionId`.
+/// - [e_in]: Input `ValueId` list of the outer primitive.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// `#some(GammaInputMatch)` or `#none`.
+local find_single_use_gamma_input(
+  m: ZirModule,
+  idx: ReplayIndex,
+  rid: int,
+  e_in: [int],
+  b: ReplayBatch,
+) -> #some(GammaInputMatch) | #none = loop i {
+  initial res: #some(GammaInputMatch) | #none = #none;
+  initial stop = false;
+  while i < e_in.len && !stop;
+  v = e_in[i] else #outOfBounds -> -1;
+  step: (#some(GammaInputMatch) | #none, bool) = if !replay_index_is_single_use(idx, v) {
+    (#none, false)
+  } else {
+    match replay_index_producer(idx, v) {
+      #none -> (#none, false),
+      #some(g_nid) -> if replay_batch_is_dead(b, g_nid) { (#none, false) } else {
+        match node_opt(m, g_nid) {
+          #none -> (#none, true),
+          #some(gn) -> if gn.region != rid { (#none, false) } else {
+            match gn.kind {
+              #gamma(branches) -> match (zir_region_pool_slice(m, branches), zir_node_outputs(m, g_nid)) {
+                (#some(brs), #some(outs)) -> if brs.len == 2 && outs.len == 1 {
+                  (#some(GammaInputMatch(g_pos: i, g_nid:, brs:)), true)
+                } else { (#none, false) },
+                _ -> (#none, true),
+              },
+              _ -> (#none, false),
+            }
+          },
+        }
+      },
+    }
+  };
+  (next_res, next_stop) = step;
+  res' = next_res;
+  stop' = next_stop;
+  res
+};
+
+/// Returns `true` iff at least one branch in [brs] returns a statically known constant value.
+///
+/// Mirrors `group_c3::any_branch_returns_const`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [brs]: Branch `RegionId` list.
+///
+/// ## Returns
+/// `true` when any branch yields a constant result.
+local any_branch_returns_const(m: ZirModule, idx: ReplayIndex, brs: [int]) -> bool = loop i {
+  initial hit = false;
+  while i < brs.len && !hit;
+  br = brs[i] else #outOfBounds -> -1;
+  is_c = match region_opt(m, br) {
+    #none -> false,
+    #some(r) -> if r.results.len == 0 { false } else {
+      r0 = r.results[0] else #outOfBounds -> -1;
+      !(replay_index_const_of(idx, m, r0) is #none)
+    },
+  };
+  if is_c {
+    hit' = true;
+  };
+  hit
+};

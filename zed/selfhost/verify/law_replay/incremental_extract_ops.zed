@@ -1,0 +1,435 @@
+//! Population passes for single-function $O(|F_{fid}|)$ module extraction.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/incremental_extract.rs
+//!
+//! Supporting submodule of `verify.law_replay.incremental_extract` implementing `populate_extracted_values`,
+//! `populate_extracted_nodes`, and `remap_kind`; keypath remapping lives in
+//! `verify.law_replay.incremental_extract_keypaths`.
+
+import intern.interner.{SymId};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_remap_of};
+
+import verify.law_replay.index_emit.{set_region_slot};
+
+import verify.law_replay.keypath.{
+  else_arms_arr,
+  empty_span,
+  node_inputs_arr,
+  node_outputs_arr,
+  region_slice_arr,
+};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+/// Single region entry recorded during BFS extraction order mirroring `ExtractedOrder`.
+///
+/// ## Fields
+/// - [old_rid]: Source `RegionId` in the full module.
+/// - [new_rid]: Dense target `RegionId` in the extracted 1-function module.
+/// - [live_nodes]: Ordered live `NodeId`s collected from `RegionNodeTree`.
+struct ExtractedRegionEntry { old_rid: int, new_rid: int, live_nodes: [int] }
+
+/// Sentinel empty [ExtractedRegionEntry] for typed `#outOfBounds` fallbacks.
+///
+/// ## Returns
+/// Empty fallback [ExtractedRegionEntry].
+extracted_entry_empty() -> ExtractedRegionEntry = ExtractedRegionEntry(
+  old_rid: -1,
+  new_rid: -1,
+  live_nodes: [],
+);
+
+/// Sentinel empty [ElseArm] for typed `#outOfBounds` fallbacks.
+///
+/// ## Returns
+/// Fallback [ElseArm].
+local else_arm_empty() -> ElseArm = ElseArm(atom: SymId(raw: 0), handler: -1);
+
+/// Maps an old `RegionId` through [region_map], returning `-1` if absent.
+///
+/// ## Params
+/// - [region_map]: Old-to-new `RegionId` map.
+/// - [rid]: Old `RegionId`.
+///
+/// ## Returns
+/// Mapped `RegionId` or `-1`.
+local map_rid(region_map: Map(int, int), rid: int) -> int = region_map.get(rid) else #notFound -> -1;
+
+/// Maps an old `ValueId` through [value_map], returning `-1` if absent.
+///
+/// ## Params
+/// - [value_map]: Old-to-new `ValueId` map.
+/// - [vid]: Old `ValueId`.
+///
+/// ## Returns
+/// Mapped `ValueId` or `-1`.
+local map_vid(value_map: Map(int, int), vid: int) -> int = value_map.get(vid) else #notFound -> -1;
+
+/// Remaps any `#region(r)` alias inside [fact] through [region_map] (falling back to `#unknown`).
+///
+/// ## Params
+/// - [fact]: Original [EdgeFact].
+/// - [region_map]: Old-to-new `RegionId` map.
+///
+/// ## Returns
+/// Remapped [EdgeFact].
+local remap_extracted_fact(fact: EdgeFact, region_map: Map(int, int)) -> EdgeFact = match fact.alias {
+  #region(r) -> {
+    nr = region_map.get(r) else #notFound -> -1;
+    if nr >= 0 then fact with { alias = #region(nr) } else fact with { alias = #unknown }
+  },
+  _ -> fact,
+};
+
+/// Reads optional debug name from `m.values[vid]`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [vid]: Old `ValueId`.
+///
+/// ## Returns
+/// `#some(SymId)` or `#none`.
+local value_name_of(m: ZirModule, vid: int) -> #some(SymId) | #none = if vid >= 0 && vid < m.values.len {
+  vd = m.values[vid] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+  vd.name
+} else { #none };
+
+/// Reads `m.edge_facts[vid]` or `edge_fact_unknown()` when out of bounds.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [vid]: Old `ValueId`.
+///
+/// ## Returns
+/// [EdgeFact].
+local edge_fact_of(m: ZirModule, vid: int) -> EdgeFact = if vid >= 0 && vid < m.edge_facts.len {
+  m.edge_facts[vid] else #outOfBounds -> edge_fact_unknown()
+} else { edge_fact_unknown() };
+
+/// Populates dense parameter/output `ValueDef`s, `EdgeFact`s, and empty regions in [out].
+///
+/// Mirrors `incremental_extract.rs::populate_extracted_values`.
+///
+/// ## Params
+/// - [m]: Full source [ZirModule].
+/// - [order]: BFS [ExtractedRegionEntry] list.
+/// - [region_map]: Old-to-new `RegionId` map.
+/// - [node_map]: Old-to-new `NodeId` map.
+/// - [out]: Partially built extracted [ZirModule].
+///
+/// ## Returns
+/// Updated [ZirModule] with values, edge facts, and region parameter lists populated.
+populate_extracted_values(
+  m: ZirModule,
+  order: [ExtractedRegionEntry],
+  region_map: Map(int, int),
+  node_map: Map(int, int),
+  out: ZirModule,
+) -> ZirModule = loop i {
+  initial cur = out;
+  while i < order.len;
+  ent = order[i] else #outOfBounds -> extracted_entry_empty();
+  if ent.old_rid >= 0 && ent.old_rid < m.regions.len {
+    old_reg = m.regions[ent.old_rid] else #outOfBounds -> default_region();
+    // Allocate new parameter ValueDefs for `ent.new_rid`.
+    pst = loop pi {
+      initial vals = cur.values;
+      initial facts = cur.edge_facts;
+      initial nps: [int] = [];
+      while pi < old_reg.params.len;
+      old_p = old_reg.params[pi] else #outOfBounds -> -1;
+      nv = vals.len;
+      vals' = vals.push(
+        ValueDef(region: ent.new_rid, origin: #regionParam(ent.new_rid, pi), name: value_name_of(m, old_p)),
+      );
+      facts' = facts.push(remap_extracted_fact(edge_fact_of(m, old_p), region_map));
+      nps' = nps.push(nv);
+      {
+        .vals = vals;
+        .facts = facts;
+        .nps = nps;
+      }
+    };
+    regs1 = cur.regions.push(Region(kind: old_reg.kind, params: pst.nps, nodes: [], results: []));
+    // Allocate new node output ValueDefs in exact BFS node order.
+    ost = loop j {
+      initial vals = pst.vals;
+      initial facts = pst.facts;
+      while j < ent.live_nodes.len;
+      old_nid = ent.live_nodes[j] else #outOfBounds -> -1;
+      new_nid = node_map.get(old_nid) else #notFound -> 0;
+      outs = node_outputs_arr(m, old_nid);
+      inner = loop oi {
+        initial vs = vals;
+        initial fs = facts;
+        while oi < outs.len;
+        old_v = outs[oi] else #outOfBounds -> -1;
+        vs' = vs.push(
+          ValueDef(region: ent.new_rid, origin: #nodeOutput(new_nid, oi), name: value_name_of(m, old_v)),
+        );
+        fs' = fs.push(remap_extracted_fact(edge_fact_of(m, old_v), region_map));
+        {
+          .vs = vs;
+          .fs = fs;
+        }
+      };
+      vals' = inner.vs;
+      facts' = inner.fs;
+      {
+        .vals = vals;
+        .facts = facts;
+      }
+    };
+    cur' = cur with { regions = regs1, values = ost.vals, edge_facts = ost.facts };
+  };
+  cur
+};
+
+/// Result pair returned when remapping a [NodeKind] into the extracted [ZirModule].
+///
+/// ## Fields
+/// - [out]: Updated extracted [ZirModule].
+/// - [const_map]: Updated old-to-new `ConstId` map.
+/// - [kind]: Remapped [NodeKind].
+struct RemapKindOut { out: ZirModule, const_map: Map(int, int), kind: NodeKind }
+
+/// Remaps a pool span of child branch regions into `out.region_pool`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [span]: Original `region_pool` [IdSpan].
+/// - [region_map]: Old-to-new `RegionId` map.
+/// - [out]: Extracted [ZirModule].
+///
+/// ## Returns
+/// Record carrying `.out` and `.span` (`IdSpan`).
+local remap_region_span(m: ZirModule, span: IdSpan, region_map: Map(int, int), out: ZirModule) {
+  brs = region_slice_arr(m, span);
+  start = out.region_pool.len;
+  pool1 = loop i {
+    initial p = out.region_pool;
+    while i < brs.len;
+    p' = p.push(map_rid(region_map, brs[i] else #outOfBounds -> -1));
+    p
+  };
+  {
+    .out = out with { region_pool = pool1 };
+    .span = IdSpan(start:, len: pool1.len - start);
+  }
+}
+
+/// Remaps [kind] constants and child region handles into [out].
+///
+/// Mirrors `incremental_extract.rs::remap_kind` (and also remaps `#parBool`, `#parFork`, and `#dagSchedule`
+/// child spans cleanly).
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [kind]: Original [NodeKind].
+/// - [region_map]: Old-to-new `RegionId` map.
+/// - [const_map]: Old-to-new `ConstId` map.
+/// - [out]: Extracted [ZirModule].
+///
+/// ## Returns
+/// [RemapKindOut] carrying updated module, constant map, and remapped [NodeKind].
+local remap_kind(
+  m: ZirModule,
+  kind: NodeKind,
+  region_map: Map(int, int),
+  const_map: Map(int, int),
+  out: ZirModule,
+) -> RemapKindOut = match kind {
+  #constVal(old_c) -> {
+    existing = const_map.get(old_c) else #notFound -> -1;
+    if existing >= 0 { RemapKindOut(out:, const_map:, kind: #constVal(existing)) } else {
+      cv = if old_c >= 0 && old_c < m.consts.len { m.consts[old_c] else #outOfBounds -> #unit } else {
+        #unit
+      };
+      new_c = out.consts.len;
+      RemapKindOut(
+        out: out with { consts = out.consts.push(cv) },
+        const_map: const_map.set(old_c, new_c),
+        kind: #constVal(new_c),
+      )
+    }
+  },
+  #lambda(body, pc, rc) -> RemapKindOut(out:, const_map:, kind: #lambda(map_rid(region_map, body), pc, rc)),
+  #theta(body) -> RemapKindOut(out:, const_map:, kind: #theta(map_rid(region_map, body))),
+  #gamma(brs) -> {
+    r = remap_region_span(m, brs, region_map, out);
+    RemapKindOut(out: r.out, const_map:, kind: #gamma(r.span))
+  },
+  #parBool(op, fs, brs) -> {
+    r = remap_region_span(m, brs, region_map, out);
+    RemapKindOut(out: r.out, const_map:, kind: #parBool(op, fs, r.span))
+  },
+  #parFork(jm, fm, mask, brs) -> {
+    r = remap_region_span(m, brs, region_map, out);
+    RemapKindOut(out: r.out, const_map:, kind: #parFork(jm, fm, mask, r.span))
+  },
+  #dagSchedule(fm, chunks, sidx) -> {
+    r = remap_region_span(m, chunks, region_map, out);
+    RemapKindOut(out: r.out, const_map:, kind: #dagSchedule(fm, r.span, sidx))
+  },
+  #elseHandle(body, arms_span, def_arm) -> {
+    old_arms = else_arms_arr(m, arms_span);
+    start = out.else_arm_pool.len;
+    ap1 = loop i {
+      initial p = out.else_arm_pool;
+      while i < old_arms.len;
+      arm = old_arms[i] else #outOfBounds -> else_arm_empty();
+      p' = p.push(ElseArm(atom: arm.atom, handler: map_rid(region_map, arm.handler)));
+      p
+    };
+    new_def = match def_arm { #none -> #none, #some(d) -> #some(map_rid(region_map, d)) };
+    new_arms = IdSpan(start:, len: ap1.len - start);
+    RemapKindOut(
+      out: out with { else_arm_pool = ap1 },
+      const_map:,
+      kind: #elseHandle(map_rid(region_map, body), new_arms, new_def),
+    )
+  },
+  other -> RemapKindOut(out:, const_map:, kind: other),
+};
+
+/// Appends the remapped dense `ValueId` of each old value ID in [ids] to [pool].
+///
+/// ## Params
+/// - [pool]: Value pool (or result list) to extend.
+/// - [value_map]: Old-to-new `ValueId` map.
+/// - [ids]: Old value IDs in order.
+///
+/// ## Returns
+/// [pool] extended by `ids.len` remapped IDs (`-1` for unmapped IDs).
+local push_mapped_values(pool: [int], value_map: Map(int, int), ids: [int]) -> [int] = loop k {
+  initial p = pool;
+  while k < ids.len;
+  // `-1` marks an unmapped value, matching `map_vid`.
+  p' = p.push(map_vid(value_map, ids[k] else #outOfBounds -> -1));
+  p
+};
+
+/// Appends one remapped node, its value-pool spans, span, and remap info to [cm].
+///
+/// Mirrors the per-node body of `incremental_extract.rs::populate_extracted_nodes`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [new_rid]: Dense target `RegionId` that owns the node.
+/// - [old_nid]: Source `NodeId` (must be in bounds).
+/// - [maps]: Old-to-new `(RegionId, ValueId)` maps.
+/// - [cm_map]: Constant-pool remap so far.
+/// - [cm]: Extracted [ZirModule] so far.
+///
+/// ## Returns
+/// [RemapKindOut] with the extended module, the updated constant map, and the remapped kind.
+local emit_extracted_node(
+  m: ZirModule,
+  idx: ReplayIndex,
+  new_rid: int,
+  old_nid: int,
+  maps: (Map(int, int), Map(int, int)),
+  cm_map: Map(int, int),
+  cm: ZirModule,
+) -> RemapKindOut {
+  (region_map, value_map) = maps;
+  old_node = m.nodes[old_nid] else #outOfBounds -> default_node();
+  rk = remap_kind(m, old_node.kind, region_map, cm_map, cm);
+  // Inputs then outputs occupy two consecutive spans of the value pool.
+  in_start = rk.out.value_pool.len;
+  vp1 = push_mapped_values(rk.out.value_pool, value_map, node_inputs_arr(m, old_nid));
+  out_start = vp1.len;
+  vp2 = push_mapped_values(vp1, value_map, node_outputs_arr(m, old_nid));
+  new_nid = rk.out.nodes.len;
+  nd = Node(
+    region: new_rid,
+    kind: rk.kind,
+    inputs: IdSpan(start: in_start, len: out_start - in_start),
+    outputs: IdSpan(start: out_start, len: vp2.len - out_start),
+  );
+  sp = if old_nid < m.node_spans.len { m.node_spans[old_nid] else #outOfBounds -> empty_span() } else {
+    empty_span()
+  };
+  // Carry replay remap provenance across, renumbered to the dense node ID.
+  remaps1 = match replay_index_remap_of(idx, m, old_nid) {
+    #some(info) -> rk.out.remaps.push(info with { node = new_nid }),
+    #none -> rk.out.remaps,
+  };
+  out1 = rk.out with {
+    nodes = rk.out.nodes.push(nd),
+    node_spans = rk.out.node_spans.push(sp),
+    value_pool = vp2,
+    remaps = remaps1,
+  };
+  RemapKindOut(out: out1, const_map: rk.const_map, kind: rk.kind)
+}
+
+/// Populates dense extracted nodes, value pools, spans, remaps, and region exit lists in [out].
+///
+/// Mirrors `incremental_extract.rs::populate_extracted_nodes`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [order]: BFS [ExtractedRegionEntry] list.
+/// - [region_map]: Old-to-new `RegionId` map.
+/// - [value_map]: Old-to-new `ValueId` map.
+/// - [out]: Extracted [ZirModule] with values already allocated.
+///
+/// ## Returns
+/// Fully populated extracted [ZirModule].
+populate_extracted_nodes(
+  m: ZirModule,
+  idx: ReplayIndex,
+  order: [ExtractedRegionEntry],
+  region_map: Map(int, int),
+  value_map: Map(int, int),
+  out: ZirModule,
+) -> ZirModule {
+  st = loop i {
+    initial cur = out;
+    initial cmap: Map(int, int) = Map();
+    while i < order.len;
+    ent = order[i] else #outOfBounds -> extracted_entry_empty();
+    if ent.old_rid >= 0 && ent.old_rid < m.regions.len {
+      old_reg = m.regions[ent.old_rid] else #outOfBounds -> default_region();
+      new_results = push_mapped_values([], value_map, old_reg.results);
+      nst = loop j {
+        initial cm = cur;
+        initial cm_map = cmap;
+        initial new_nodes: [int] = [];
+        while j < ent.live_nodes.len;
+        old_nid = ent.live_nodes[j] else #outOfBounds -> -1;
+        if old_nid >= 0 && old_nid < m.nodes.len {
+          // The new node ID equals the node count before the append.
+          new_nodes' = new_nodes.push(cm.nodes.len);
+          en = emit_extracted_node(m, idx, ent.new_rid, old_nid, (region_map, value_map), cm_map, cm);
+          cm' = en.out;
+          cm_map' = en.const_map;
+        };
+        {
+          .cm = cm;
+          .cm_map = cm_map;
+          .new_nodes = new_nodes;
+        }
+      };
+      // Install the dense node list and remapped exit values on the target region.
+      cur_reg = nst.cm.regions[ent.new_rid] else #outOfBounds -> default_region();
+      upd_reg = cur_reg with { nodes = nst.new_nodes, results = new_results };
+      cur' = nst.cm with { regions = set_region_slot(nst.cm.regions, ent.new_rid, upd_reg) };
+      cmap' = nst.cm_map;
+    };
+    {
+      .cur = cur;
+    }
+  };
+  st.cur
+}

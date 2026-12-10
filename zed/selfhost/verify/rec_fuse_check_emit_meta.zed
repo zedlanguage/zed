@@ -1,0 +1,363 @@
+//! Metadata remapping, `AliasClass::Region` / `AliasClass::Unique` patch finalization, and function signature
+//! checks for `verify.rec_fuse_check`.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_emit.rs
+
+import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
+
+import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty, value_keypath_empty};
+
+import verify.rec_fuse_check_builder.{
+  VerifyCloneScratch,
+  VerifyEmitter,
+  emitter_attach_keypath,
+  emitter_attach_remap,
+  emitter_finish,
+  scratch_get_n,
+  scratch_get_r,
+  scratch_get_v,
+};
+
+import verify.rec_fuse_check_emit.{collect_kind_children, node_outputs_or_empty};
+
+import verify.rec_fuse_check_types.{RecFuseCheckError, SignatureErr};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.arr.{OptInt, get_int};
+
+import zir.error.{ZirError};
+
+import zir.facts.{AliasClass, EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.keypath.{KeyStep, ValueKeyPath, keypath_from_steps};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Returns a sentinel [NodeRemapInfo] for unreachable bounds-checked fallbacks.
+local default_remap_info() -> NodeRemapInfo = NodeRemapInfo(
+  node: -1,
+  op: #group,
+  cert: #none,
+  lineage: #root,
+  empty_level_policy: #preserveEmpty,
+  may_collide: false,
+);
+
+/// Looks up an optional table index in a dense `[OptInt]` index array.
+local opt_idx_get(xs: [OptInt], i: int) -> OptInt = if i >= 0 && i < xs.len {
+  xs[i] else #outOfBounds -> #none
+} else { #none };
+
+/// Remaps [kp] through [sc]'s `vmap`, returning `#none` if any referenced value was dropped.
+///
+/// Mirrors `rec_fuse_check_emit::remap_keypath`.
+local remap_keypath(kp: ValueKeyPath, sc: VerifyCloneScratch) -> #none | #some(ValueKeyPath) {
+  match scratch_get_v(sc, kp.value) {
+    #none -> #none,
+    #some(new_value) -> {
+      src_res: #none | #some(#none | #some(ValueId)) = match kp.source {
+        #none -> #some(#none),
+        #some(s) -> match scratch_get_v(sc, s) { #none -> #none, #some(ns) -> #some(#some(ns)) },
+      };
+      match src_res {
+        #none -> #none,
+        #some(new_source) -> {
+          st = loop i {
+            initial .ok = true;
+            initial .steps: [KeyStep] = [];
+            while i < kp.keypath.steps.len && ok;
+            step: KeyStep = kp.keypath.steps[i] else #outOfBounds -> #rank(0);
+            match step {
+              #dynamicKey(dv) -> match scratch_get_v(sc, dv) {
+                #none -> {
+                  ok' = false;
+                },
+                #some(ndv) -> {
+                  steps' = steps.push(#dynamicKey(ndv));
+                },
+              },
+              other -> {
+                steps' = steps.push(other);
+              },
+            };
+          };
+          if !st.ok { #none } else {
+            #some(
+              ValueKeyPath(
+                value: new_value,
+                source: new_source,
+                transform: kp.transform,
+                keypath: keypath_from_steps(st.steps),
+                origin: kp.origin,
+              ),
+            )
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Attaches remapped keypath for [vid] onto [em] if [vid] carries a keypath in [orig].
+local maybe_attach_kp(
+  orig: ZirModule,
+  em: VerifyEmitter,
+  sc: VerifyCloneScratch,
+  keypath_index: [OptInt],
+  vid: ValueId,
+) -> VerifyEmitter = match opt_idx_get(keypath_index, vid) {
+  #none -> em,
+  #some(kp_idx) -> {
+    kp = orig.keypaths[kp_idx] else #outOfBounds -> value_keypath_empty();
+    match remap_keypath(kp, sc) { #none -> em, #some(remapped) -> emitter_attach_keypath(em, remapped) }
+  },
+};
+
+/// Remaps live remap and keypath metadata inside [old_body], skipping any node in [dropped_remaps].
+///
+/// Mirrors `rec_fuse_check_emit::attach_func_metadata_many`.
+///
+/// ## Params
+/// - [orig]: Source [ZirModule].
+/// - [old_body]: Root `RegionId` of the rewritten function in [orig].
+/// - [em]: Active [VerifyEmitter].
+/// - [sc]: Populated [VerifyCloneScratch].
+/// - [remap_index]: `NodeId -> index in orig.remaps`.
+/// - [keypath_index]: `ValueId -> index in orig.keypaths`.
+/// - [dropped_remaps]: Original `NodeId`s whose remap metadata was intentionally eliminated.
+///
+/// ## Returns
+/// Updated [VerifyEmitter].
+attach_func_metadata_many(
+  orig: ZirModule,
+  old_body: RegionId,
+  em: VerifyEmitter,
+  sc: VerifyCloneScratch,
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+  dropped_remaps: [NodeId],
+) -> VerifyEmitter {
+  dropped = loop i {
+    initial .s: Set(int) = Set();
+    while i < dropped_remaps.len;
+    s' = s.insert(get_int(dropped_remaps, i, -1));
+  }.s;
+  empty_stk: [RegionId] = [];
+  loop {
+    initial .cur = em;
+    initial stk: [RegionId] = [old_body];
+    while stk.len > 0;
+    (rest, rid) = stk.pop() else #empty -> (empty_stk, -1);
+    reg = orig.regions[rid] else #outOfBounds -> region_empty();
+    e1 = loop pi {
+      initial .e = cur;
+      while pi < reg.params.len;
+      e' = maybe_attach_kp(orig, e, sc, keypath_index, get_int(reg.params, pi, -1));
+    }.e;
+    step = loop ni {
+      initial .e = e1;
+      initial .st = rest;
+      while ni < reg.nodes.len;
+      nid = get_int(reg.nodes, ni, -1);
+      e_rem = if !dropped.contains(nid) {
+        match opt_idx_get(remap_index, nid) {
+          #none -> e,
+          #some(r_idx) -> match scratch_get_n(sc, nid) {
+            #none -> e,
+            #some(new_nid) -> {
+              info = orig.remaps[r_idx] else #outOfBounds -> default_remap_info();
+              emitter_attach_remap(e, info with { node = new_nid })
+            },
+          },
+        }
+      } else { e };
+      outs = node_outputs_or_empty(orig, nid);
+      e' = loop oi {
+        initial .ek = e_rem;
+        while oi < outs.len;
+        ek' = maybe_attach_kp(orig, ek, sc, keypath_index, get_int(outs, oi, -1));
+      }.ek;
+      nd = orig.nodes[nid] else #outOfBounds -> node_empty();
+      kids = collect_kind_children(orig, nd.kind);
+      st' = loop ki {
+        initial .acc = st;
+        while ki < kids.len;
+        acc' = acc.push(get_int(kids, ki, -1));
+      }.acc;
+    };
+    cur' = step.e;
+    stk' = step.st;
+  }.cur
+}
+
+/// Convenience wrapper for [attach_func_metadata_many] with a single optional dropped remap.
+///
+/// Mirrors `rec_fuse_check_emit::attach_func_metadata`.
+attach_func_metadata(
+  orig: ZirModule,
+  old_body: RegionId,
+  em: VerifyEmitter,
+  sc: VerifyCloneScratch,
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+  dropped_remap: OptInt,
+) -> VerifyEmitter {
+  drops: [NodeId] = match dropped_remap { #none -> [], #some(nid) -> [nid] };
+  attach_func_metadata_many(orig, old_body, em, sc, remap_index, keypath_index, drops)
+}
+
+/// Finishes [em] and rewrites every `AliasClass::Region(old_rid)` via `sc.rmap`.
+///
+/// Mirrors `rec_fuse_check_emit::finish_remapped_aliases`.
+///
+/// ## Params
+/// - [em]: Active [VerifyEmitter].
+/// - [sc]: Populated [VerifyCloneScratch].
+///
+/// ## Returns
+/// `#ok(module)` or `#err(ZirError)`.
+finish_remapped_aliases(em: VerifyEmitter, sc: VerifyCloneScratch) -> #ok(ZirModule)
+  | #err(ZirError) = match emitter_finish(em) {
+  #err(e) -> #err(e),
+  #ok(out) -> {
+    facts = loop i {
+      initial .acc: [EdgeFact] = [];
+      while i < out.edge_facts.len;
+      ef = out.edge_facts[i] else #outOfBounds -> edge_fact_unknown();
+      upd = match ef.alias {
+        #region(old_rid) -> {
+          na: AliasClass = match scratch_get_r(sc, old_rid) { #some(nr) -> #region(nr), #none -> #shared };
+          ef with { alias = na }
+        },
+        _ -> ef,
+      };
+      acc' = acc.push(upd);
+    }.acc;
+    #ok(out with { edge_facts = facts })
+  },
+};
+
+/// Finalizes a single-function patch: remaps metadata, rewrites region aliases, and downgrades multi-use
+/// `#unique` values via live `find_multi_use_unique_values`.
+///
+/// Mirrors `rec_fuse_check_emit::finalize_func_patch`.
+finalize_func_patch(
+  orig: ZirModule,
+  old_body: RegionId,
+  em: VerifyEmitter,
+  sc: VerifyCloneScratch,
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+  dropped_remaps: [NodeId],
+) -> #ok(ZirModule) | #err(ZirError) {
+  e1 = attach_func_metadata_many(orig, old_body, em, sc, remap_index, keypath_index, dropped_remaps);
+  match finish_remapped_aliases(e1, sc) {
+    #err(e) -> #err(e),
+    #ok(out) -> {
+      bad = find_multi_use_unique_values(out);
+      if bad.len == 0 { #ok(out) } else {
+        facts1 = loop i {
+          initial .fs = out.edge_facts;
+          while i < bad.len;
+          vid = get_int(bad, i, -1);
+          if vid >= 0 && vid < fs.len {
+            ef = fs[vid] else #outOfBounds -> edge_fact_unknown();
+            empty_fs: [EdgeFact] = [];
+            fs' = fs.set(vid, ef with { alias = #shared }) else #outOfBounds -> empty_fs;
+          };
+        }.fs;
+        #ok(out with { edge_facts = facts1 })
+      }
+    },
+  }
+}
+
+/// Checks whether two parallel value arrays in [ma] and [mb] have identical lengths and edge-fact types.
+local val_types_match(ma: ZirModule, va: [ValueId], mb: ZirModule, vb: [ValueId]) -> bool {
+  if va.len != vb.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < va.len && ok;
+      fa = zir_edge_fact(ma, get_int(va, i, -1));
+      fb = zir_edge_fact(mb, get_int(vb, i, -1));
+      ok' = match fa {
+        #none -> fb is #none,
+        #some(ea) -> match fb { #none -> false, #some(eb) -> zir_type_eq(ea.ty, eb.ty) },
+      };
+    }.ok
+  }
+}
+
+/// Verifies a single rewritten function kept identical parameter and result types.
+///
+/// Mirrors `rec_fuse_check_emit::check_single_func_signature`.
+check_single_func_signature(
+  before: ZirModule,
+  old_body: RegionId,
+  patch: ZirModule,
+  fid: FuncId,
+  step_index: int,
+) -> #ok | #err(RecFuseCheckError) {
+  br = before.regions[old_body] else #outOfBounds -> region_empty();
+  pf = patch.funcs[0] else #outOfBounds -> func_def_empty();
+  ar = patch.regions[pf.body] else #outOfBounds -> region_empty();
+  same = val_types_match(before, br.params, patch, ar.params)
+    && val_types_match(before, br.results, patch, ar.results);
+  if same { #ok } else {
+    #err(
+      #signatureMismatch(
+        SignatureErr(step_index:, func: fid, reason: "function parameter or result signature changed"),
+      ),
+    )
+  }
+}
+
+/// Checks whether two optional entry handles are equal.
+local opt_func_eq(a: #none | #some(FuncId), b: #none | #some(FuncId)) -> bool = match a {
+  #none -> b is #none,
+  #some(fa) -> match b { #none -> false, #some(fb) -> fa == fb },
+};
+
+/// Verifies outer module signatures (`entry`, function count, `exported`, arities, types).
+///
+/// Mirrors `rec_fuse_check_emit::check_function_signatures`.
+check_function_signatures(before: ZirModule, after: ZirModule, step_index: int) -> #ok
+  | #err(RecFuseCheckError) {
+  if !opt_func_eq(before.entry, after.entry) || before.funcs.len != after.funcs.len {
+    ef = match before.entry { #some(f) -> f, #none -> match after.entry { #some(f) -> f, #none -> 0 } };
+    #err(
+      #signatureMismatch(
+        SignatureErr(step_index:, func: ef, reason: "module entry or function count changed"),
+      ),
+    )
+  } else {
+    res = loop fid {
+      initial .err: #none | #some(RecFuseCheckError) = #none;
+      while fid < before.funcs.len && err is #none;
+      bf = before.funcs[fid] else #outOfBounds -> func_def_empty();
+      af = after.funcs[fid] else #outOfBounds -> func_def_empty();
+      if bf.exported != af.exported {
+        err' = #some(
+          #signatureMismatch(SignatureErr(step_index:, func: fid, reason: "function exported flag changed")),
+        );
+      } else {
+        br = before.regions[bf.body] else #outOfBounds -> region_empty();
+        ar = after.regions[af.body] else #outOfBounds -> region_empty();
+        if !val_types_match(before, br.params, after, ar.params)
+          || !val_types_match(before, br.results, after, ar.results) {
+          err' = #some(
+            #signatureMismatch(
+              SignatureErr(step_index:, func: fid, reason: "function parameter or result signature changed"),
+            ),
+          );
+        };
+      };
+    }.err;
+    match res { #some(e) -> #err(e), #none -> #ok }
+  }
+}

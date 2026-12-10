@@ -1,0 +1,393 @@
+//! Canonical binary decoder with anti-OOM bounds checking for [FpTaylorCert] (`KIND_FPTAYLOR_CERT = 9`).
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor/cert.rs (binary decoding half) 1-to-1, preserving every
+//! [CertError] variant and exact error byte offset.
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{
+  Reader,
+  reader_byte,
+  reader_count_min,
+  reader_digest,
+  reader_finish,
+  reader_header,
+  reader_int,
+  reader_new,
+  reader_offset,
+  reader_u32v,
+};
+
+import verify.fptaylor.cert_enc.{FpTaylorCert, InputDomainEntry, kind_fptaylor_cert};
+
+import verify.fptaylor.format.{FixedFormat, FpFormat, fixed_format_is_valid};
+
+import verify.fptaylor.interval_base.{RatInterval, rat_iv_new};
+
+import verify.fptaylor.model.{BothBudget, ErrorBudget, OptRat};
+
+import hash.digest.{Digest};
+
+import num.rat.{Rat};
+
+import verify.codec_int.{rat_den_zed, rat_new_zed, rat_num_zed};
+
+/// Decoded canonical [Rat] paired with the advanced [Reader].
+///
+/// ## Fields
+/// - [val]: canonical reduced rational.
+/// - [reader]: advanced reader state.
+local struct ReadRat { val: Rat, reader: Reader }
+
+/// Fallible result of [read_rat].
+///
+/// ## Variants
+/// - [#ok(ReadRat)]: decoded canonical rational.
+/// - [#err(CertError)]: codec or non-canonical rational error.
+local type ReadRatRes = #ok(ReadRat) | #err(CertError);
+
+/// Decoded [OptRat] paired with the advanced [Reader].
+///
+/// ## Fields
+/// - [val]: optional rational.
+/// - [reader]: advanced reader state.
+local struct ReadOptRat { val: OptRat, reader: Reader }
+
+/// Fallible result of [read_opt_rat].
+///
+/// ## Variants
+/// - [#ok(ReadOptRat)]: decoded optional rational.
+/// - [#err(CertError)]: codec or invalid option tag error.
+local type ReadOptRatRes = #ok(ReadOptRat) | #err(CertError);
+
+/// Decoded validated [RatInterval] paired with the advanced [Reader].
+///
+/// ## Fields
+/// - [iv]: validated rational interval (`lo <= hi`).
+/// - [reader]: advanced reader state.
+local struct ReadInterval { iv: RatInterval, reader: Reader }
+
+/// Fallible result of [read_interval].
+///
+/// ## Variants
+/// - [#ok(ReadInterval)]: decoded interval.
+/// - [#err(CertError)]: codec error or inverted interval (`lo > hi`).
+local type ReadIntervalRes = #ok(ReadInterval) | #err(CertError);
+
+/// Decoded [FpFormat] paired with the advanced [Reader].
+///
+/// ## Fields
+/// - [fmt]: validated rounding format.
+/// - [reader]: advanced reader state.
+local struct ReadFormat { fmt: FpFormat, reader: Reader }
+
+/// Fallible result of [read_format].
+///
+/// ## Variants
+/// - [#ok(ReadFormat)]: decoded format.
+/// - [#err(CertError)]: invalid tag or out-of-range fixed-point width.
+local type ReadFormatRes = #ok(ReadFormat) | #err(CertError);
+
+/// Decoded [ErrorBudget] paired with the advanced [Reader].
+///
+/// ## Fields
+/// - [budget]: decoded error budget.
+/// - [reader]: advanced reader state.
+local struct ReadBudget { budget: ErrorBudget, reader: Reader }
+
+/// Fallible result of [read_budget].
+///
+/// ## Variants
+/// - [#ok(ReadBudget)]: decoded error budget.
+/// - [#err(CertError)]: invalid tag or rational error.
+local type ReadBudgetRes = #ok(ReadBudget) | #err(CertError);
+
+/// Decoded canonical input-domain array paired with the advanced [Reader].
+///
+/// ## Fields
+/// - [entries]: decoded `(index, domain)` pairs.
+/// - [reader]: advanced reader state.
+local struct ReadInputs { entries: [InputDomainEntry], reader: Reader }
+
+/// Fallible result of [read_input_domains].
+///
+/// ## Variants
+/// - [#ok(ReadInputs)]: decoded input domain box.
+/// - [#err(CertError)]: count bound or item decoding failure.
+local type ReadInputsRes = #ok(ReadInputs) | #err(CertError);
+
+/// Result of [decode_fptaylor_cert].
+///
+/// ## Variants
+/// - [#ok(FpTaylorCert)]: canonically decoded certificate.
+/// - [#err(CertError)]: header, framing, tag, or trailing-byte error.
+type DecodeFpTaylorCertRes = #ok(FpTaylorCert) | #err(CertError);
+
+/// Decodes a canonical reduced rational `(num, den)` rejecting `den <= 0` or unreduced pairs.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::read_rat` 1-to-1.
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadRat)` or `#err(CertError)`.
+local read_rat(r: Reader) -> ReadRatRes {
+  offset = reader_offset(r);
+  match reader_int(r) {
+    #err(e) -> #err(e),
+    #ok(rn) -> match reader_int(rn.reader) {
+      #err(e) -> #err(e),
+      #ok(rd) -> if rd.val <= 0 { #err(#nonCanonicalInt(offset)) } else {
+        match rat_new_zed(rn.val, rd.val) {
+          #divByZero -> #err(#nonCanonicalInt(offset)),
+          canon -> if rat_num_zed(canon) != rn.val || rat_den_zed(canon) != rd.val {
+            #err(#nonCanonicalInt(offset))
+          } else { #ok(ReadRat(val: canon, reader: rd.reader)) },
+        }
+      },
+    },
+  }
+}
+
+/// Decodes an optional canonical rational (`0 => #none`, `1 => #some(rat)`).
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::read_opt_rat` 1-to-1.
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadOptRat)` or `#err(CertError)`.
+local read_opt_rat(r: Reader) -> ReadOptRatRes {
+  offset = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> if tb.val == 0 { #ok(ReadOptRat(val: #none, reader: tb.reader)) } else if tb.val == 1 {
+      match read_rat(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(rr) -> #ok(ReadOptRat(val: #some(rr.val), reader: rr.reader)),
+      }
+    } else { #err(#invalidTag(offset, tb.val)) },
+  }
+}
+
+/// Decodes a validated rational interval `[lo, hi]`, rejecting `lo > hi` with `#nonCanonicalInt`.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::read_interval` 1-to-1.
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadInterval)` or `#err(CertError)`.
+local read_interval(r: Reader) -> ReadIntervalRes {
+  offset = reader_offset(r);
+  match read_rat(r) {
+    #err(e) -> #err(e),
+    #ok(rlo) -> match read_rat(rlo.reader) {
+      #err(e) -> #err(e),
+      #ok(rhi) -> match rat_iv_new(rlo.val, rhi.val) {
+        #none -> #err(#nonCanonicalInt(offset)),
+        #some(iv) -> #ok(ReadInterval(iv:, reader: rhi.reader)),
+      },
+    },
+  }
+}
+
+/// Decodes the `#fmtFixed(m, n, signed)` payload after tag `5`, checking `u16` and validity bounds.
+///
+/// ## Params
+/// - [r]: reader positioned right after tag byte `5`.
+/// - [offset]: byte offset of tag `5` reported in error diagnostics.
+///
+/// ## Returns
+/// `#ok(ReadFormat)` or `#err(CertError)`.
+local read_fixed_format_payload(r: Reader, offset: int) -> ReadFormatRes = match reader_u32v(r) {
+  #err(e) -> #err(e),
+  #ok(rm) -> if rm.val > 65535 { #err(#varintOutOfRange(offset)) } else {
+    match reader_u32v(rm.reader) {
+      #err(e) -> #err(e),
+      #ok(rn) -> if rn.val > 65535 { #err(#varintOutOfRange(offset)) } else {
+        match reader_byte(rn.reader) {
+          #err(e) -> #err(e),
+          #ok(sb) -> if sb.val != 0 && sb.val != 1 { #err(#invalidTag(offset, sb.val)) } else {
+            fixed = FixedFormat(int_bits: rm.val, frac_bits: rn.val, signed: sb.val == 1);
+            if !fixed_format_is_valid(fixed) { #err(#varintOutOfRange(offset)) } else {
+              #ok(ReadFormat(fmt: #fmtFixed(fixed), reader: sb.reader))
+            }
+          },
+        }
+      },
+    }
+  },
+};
+
+/// Decodes a canonical [FpFormat] tag and optional fixed-point descriptor.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::read_format` 1-to-1.
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadFormat)` or `#err(CertError)`.
+local read_format(r: Reader) -> ReadFormatRes {
+  offset = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> if tb.val == 0 { #ok(ReadFormat(fmt: #fmtExact, reader: tb.reader)) } else if tb.val == 1 {
+      #ok(ReadFormat(fmt: #fmtF16, reader: tb.reader))
+    } else if tb.val == 2 { #ok(ReadFormat(fmt: #fmtBf16, reader: tb.reader)) } else if tb.val == 3 {
+      #ok(ReadFormat(fmt: #fmtF32, reader: tb.reader))
+    } else if tb.val == 4 { #ok(ReadFormat(fmt: #fmtF64, reader: tb.reader)) } else if tb.val == 5 {
+      read_fixed_format_payload(tb.reader, offset)
+    } else { #err(#invalidTag(offset, tb.val)) },
+  }
+}
+
+/// Decodes a canonical [ErrorBudget] (`0 => Abs`, `1 => Rel`, `2 => Both`).
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::read_budget` 1-to-1.
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadBudget)` or `#err(CertError)`.
+local read_budget(r: Reader) -> ReadBudgetRes {
+  offset = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> if tb.val == 0 {
+      match read_rat(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(ra) -> #ok(ReadBudget(budget: #budgetAbs(ra.val), reader: ra.reader)),
+      }
+    } else if tb.val == 1 {
+      match read_rat(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(rr) -> #ok(ReadBudget(budget: #budgetRel(rr.val), reader: rr.reader)),
+      }
+    } else if tb.val == 2 {
+      match read_rat(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(ra) -> match read_rat(ra.reader) {
+          #err(e) -> #err(e),
+          #ok(rr) -> #ok(
+            ReadBudget(budget: #budgetBoth(BothBudget(abs_err: ra.val, rel_err: rr.val)), reader: rr.reader),
+          ),
+        },
+      }
+    } else { #err(#invalidTag(offset, tb.val)) },
+  }
+}
+
+/// Decodes the anti-OOM-bounded (`min_elem_bytes = 5`) sequence of input-domain entries.
+///
+/// ## Params
+/// - [r]: reader positioned at the input count varint.
+///
+/// ## Returns
+/// `#ok(ReadInputs)` or `#err(CertError)`.
+local read_input_domains(r: Reader) -> ReadInputsRes = match reader_count_min(r, 5) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    init_res: ReadInputsRes = #ok(ReadInputs(entries: [], reader: cnt.reader));
+    loop i {
+      initial .acc = init_res;
+      while i < cnt.val && match acc { #ok(_) -> true, #err(_) -> false };
+      acc' = match acc {
+        #err(e) -> #err(e),
+        #ok(st) -> match reader_u32v(st.reader) {
+          #err(e) -> #err(e),
+          #ok(ri) -> match read_interval(ri.reader) {
+            #err(e) -> #err(e),
+            #ok(riv) -> {
+              ent = InputDomainEntry(index: ri.val, domain: riv.iv);
+              #ok(ReadInputs(entries: st.entries.push(ent), reader: riv.reader))
+            },
+          },
+        },
+      };
+    }.acc
+  },
+};
+
+/// Decodes the error-bound tail fields of an [FpTaylorCert] and enforces exact EOF.
+///
+/// ## Params
+/// - [r]: reader positioned at `value_interval`.
+/// - [dg]: decoded `dag_digest`.
+/// - [inputs]: decoded `input_domains`.
+/// - [fmt]: decoded `output_format`.
+/// - [budget]: decoded `budget`.
+///
+/// ## Returns
+/// `#ok(FpTaylorCert)` or `#err(CertError)`.
+local read_cert_bounds_tail(
+  r: Reader,
+  dg: Digest,
+  inputs: [InputDomainEntry],
+  fmt: FpFormat,
+  budget: ErrorBudget,
+) -> DecodeFpTaylorCertRes = match read_interval(r) {
+  #err(e) -> #err(e),
+  #ok(rv) -> match read_rat(rv.reader) {
+    #err(e) -> #err(e),
+    #ok(rfo) -> match read_rat(rfo.reader) {
+      #err(e) -> #err(e),
+      #ok(rrem) -> match read_rat(rrem.reader) {
+        #err(e) -> #err(e),
+        #ok(rabs) -> match read_opt_rat(rabs.reader) {
+          #err(e) -> #err(e),
+          #ok(rrel) -> match reader_finish(rrel.reader) {
+            #err(e) -> #err(e),
+            #ok -> #ok(
+              FpTaylorCert(
+                dag_digest: dg,
+                input_domains: inputs,
+                output_format: fmt,
+                budget:,
+                value_interval: rv.iv,
+                first_order_error: rfo.val,
+                remainder_error: rrem.val,
+                total_abs_error: rabs.val,
+                total_rel_error: rrel.val,
+              ),
+            ),
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Decodes a canonical [FpTaylorCert] with anti-OOM bounds checking and exact EOF check.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/cert.rs::decode_fptaylor_cert` 1-to-1.
+///
+/// ## Params
+/// - [bytes]: encoded byte buffer.
+///
+/// ## Returns
+/// `#ok(FpTaylorCert)` or `#err(CertError)`.
+decode_fptaylor_cert(bytes: [int]) -> DecodeFpTaylorCertRes = match reader_header(
+  reader_new(bytes),
+  kind_fptaylor_cert(),
+) {
+  #err(e) -> #err(e),
+  #ok(r1) -> match reader_digest(r1) {
+    #err(e) -> #err(e),
+    #ok(rd) -> match read_input_domains(rd.reader) {
+      #err(e) -> #err(e),
+      #ok(rin) -> match read_format(rin.reader) {
+        #err(e) -> #err(e),
+        #ok(rf) -> match read_budget(rf.reader) {
+          #err(e) -> #err(e),
+          #ok(rb) -> read_cert_bounds_tail(rb.reader, rd.digest, rin.entries, rf.fmt, rb.budget),
+        },
+      },
+    },
+  },
+};

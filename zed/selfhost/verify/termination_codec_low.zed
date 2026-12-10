@@ -1,0 +1,286 @@
+//! Low-level canonical binary serializers for termination certificate sub-structures (linear obligations,
+//! affine measures, numeric witnesses, loop witnesses, and BKN07 lexicographic levels).
+//!
+//! Mirrors the lower-level writer helpers of `crates/zed-verify/src/termination_codec.rs` 1-to-1. Every value
+//! maps to a unique canonical byte sequence without ambiguity.
+//!
+//! Mirrors: crates/zed-verify/src/termination_codec.rs
+
+import verify.codec.{Writer, writer_count, writer_int, writer_raw, writer_tag, writer_u32v, writer_uvarint};
+
+import verify.linear.{FarkasStep, LinearIneq, LinearTerm, VarDomain, domain_tag};
+
+import zir.bytes.{str_to_byte_list};
+
+import verify.termination.{
+  OptIntVal,
+  AffineMeasure,
+  AffineTerm,
+  FixHeightWitness,
+  LexLevelSpec,
+  LinearObligationWitness,
+  LoopWitnessKind,
+  NumericEdgeWitness,
+};
+
+/// Writes a canonical boolean flag byte (`0` for `false`, `1` for `true`) onto [w].
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::write_bool`.
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [v]: boolean value to serialize.
+///
+/// ## Returns
+/// Updated [Writer].
+write_bool(w: Writer, v: bool) -> Writer = writer_tag(w, if v then 1 else 0);
+
+/// Writes a UTF-8 string [s] as a varint byte length followed by raw UTF-8 bytes.
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::write_str`.
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [s]: UTF-8 string to serialize.
+///
+/// ## Returns
+/// Updated [Writer].
+write_term_str(w: Writer, s: Utf8String) -> Writer {
+  // Extract exact UTF-8 byte sequence so length counts bytes, matching Rust `s.len()`.
+  raw = str_to_byte_list(s);
+  w1 = writer_count(w, raw.len);
+  writer_raw(w1, raw)
+}
+
+/// Writes an optional `u64` encoded as tag `0` (absent) or tag `1` + `uvarint` (present).
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [opt]: optional integer value wrapper.
+///
+/// ## Returns
+/// Updated [Writer].
+write_opt_uvarint(w: Writer, opt: OptIntVal) -> Writer {
+  if opt.has { writer_uvarint(writer_tag(w, 1), opt.val) } else { writer_tag(w, 0) }
+}
+
+/// Writes one sparse [LinearIneq] row (term count, `(var, coeff)` pairs, and RHS bound).
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::write_ineq`.
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [ineq]: canonical sparse inequality row.
+///
+/// ## Returns
+/// Updated [Writer].
+write_ineq(w: Writer, ineq: LinearIneq) -> Writer {
+  // Emit sparse term count followed by each `(var, coeff)` pair in order.
+  w0 = writer_count(w, ineq.terms.len);
+  w1 = loop i {
+    initial .cur = w0;
+    while i < ineq.terms.len;
+    t = ineq.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+    c1 = writer_u32v(cur, t.var);
+    cur' = writer_int(c1, t.coeff);
+  }.cur;
+  // Emit the exact integer RHS bound.
+  writer_int(w1, ineq.bound)
+}
+
+/// Writes one 3-opcode [FarkasStep] onto [w].
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::write_farkas_step`.
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [step]: Farkas proof step opcode.
+///
+/// ## Returns
+/// Updated [Writer].
+write_farkas_step(w: Writer, step: FarkasStep) -> Writer = match step {
+  #premise(id) -> writer_u32v(writer_tag(w, 0), id),
+  #negatedGoal -> writer_tag(w, 1),
+  #combine(c) -> {
+    // Emit tag `2`, weights/references, and optional Gomory-Chvatal divisor.
+    w1 = writer_tag(w, 2);
+    w2 = writer_int(w1, c.w1);
+    w3 = writer_u32v(w2, c.r1);
+    w4 = writer_int(w3, c.w2);
+    w5 = writer_u32v(w4, c.r2);
+    match c.divisor { #none -> writer_tag(w5, 0), #some(d) -> writer_int(writer_tag(w5, 1), d) }
+  },
+};
+
+/// Writes an embedded [LinearObligationWitness] (domains, premises, optional goal, steps).
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::write_linear_obligation`.
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [ob]: linear obligation witness `(problem, cert)`.
+///
+/// ## Returns
+/// Updated [Writer].
+write_linear_obligation(w: Writer, ob: LinearObligationWitness) -> Writer {
+  // Phase 1: write variable domain tags (`0 = Int`, `1 = Rat`).
+  w0 = writer_count(w, ob.problem.domains.len);
+  w1 = loop i {
+    initial .cur = w0;
+    while i < ob.problem.domains.len;
+    def_dom: VarDomain = #intDom;
+    dom: VarDomain = ob.problem.domains[i] else #outOfBounds -> def_dom;
+    cur' = writer_tag(cur, domain_tag(dom));
+  }.cur;
+  // Phase 2: write premise inequality rows.
+  w2 = writer_count(w1, ob.problem.premises.len);
+  w3 = loop i {
+    initial .cur = w2;
+    while i < ob.problem.premises.len;
+    row = ob.problem.premises[i] else #outOfBounds -> LinearIneq(terms: [], bound: 0);
+    cur' = write_ineq(cur, row);
+  }.cur;
+  // Phase 3: write optional target goal inequality.
+  w4 = match ob.problem.goal { #none -> writer_tag(w3, 0), #some(g) -> write_ineq(writer_tag(w3, 1), g) };
+  // Phase 4: write 3-opcode Farkas certificate steps.
+  w5 = writer_count(w4, ob.cert.steps.len);
+  loop i {
+    initial .cur = w5;
+    while i < ob.cert.steps.len;
+    def_step: FarkasStep = #negatedGoal;
+    step: FarkasStep = ob.cert.steps[i] else #outOfBounds -> def_step;
+    cur' = write_farkas_step(cur, step);
+  }.cur
+}
+
+/// Writes one sparse [AffineMeasure] onto [w].
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::write_affine_measure`.
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [m]: canonical affine measure.
+///
+/// ## Returns
+/// Updated [Writer].
+write_affine_measure(w: Writer, m: AffineMeasure) -> Writer {
+  // Emit sparse `(var, coeff)` terms followed by the constant offset.
+  w0 = writer_count(w, m.terms.len);
+  w1 = loop i {
+    initial .cur = w0;
+    while i < m.terms.len;
+    t = m.terms[i] else #outOfBounds -> AffineTerm(var: 0, coeff: 0);
+    c1 = writer_u32v(cur, t.var);
+    cur' = writer_int(c1, t.coeff);
+  }.cur;
+  writer_int(w1, m.constant)
+}
+
+/// Writes one [NumericEdgeWitness] (`#linearDecrease`, `#constantHalving`, or `#weakNonIncrease`) onto [w].
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::write_numeric_witness`.
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [nw]: numeric decrease or preservation witness.
+///
+/// ## Returns
+/// Updated [Writer].
+write_numeric_witness(w: Writer, nw: NumericEdgeWitness) -> Writer = match nw {
+  #linearDecrease(d) -> {
+    // Tag `0`: lower_bound, floor witness, strict decrease witness.
+    w1 = writer_int(writer_tag(w, 0), d.lower_bound);
+    w2 = write_linear_obligation(w1, d.floor);
+    write_linear_obligation(w2, d.decrease)
+  },
+  #constantHalving(h) -> {
+    // Tag `1`: divisor (as exact int), lower_bound, floor witness, halving witness.
+    w1 = writer_int(writer_tag(w, 1), h.divisor);
+    w2 = writer_int(w1, h.lower_bound);
+    w3 = write_linear_obligation(w2, h.floor);
+    write_linear_obligation(w3, h.decrease)
+  },
+  #weakNonIncrease(wn) -> {
+    // Tag `2`: lower_bound, floor witness, non-increase witness.
+    w1 = writer_int(writer_tag(w, 2), wn.lower_bound);
+    w2 = write_linear_obligation(w1, wn.floor);
+    write_linear_obligation(w2, wn.non_increase)
+  },
+};
+
+/// Writes one [LoopWitnessKind] (`#finiteFor`, `#numericVariant`, or `#finiteFix`) onto [w].
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::write_loop_witness`.
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [lp]: loop termination witness.
+///
+/// ## Returns
+/// Updated [Writer].
+write_loop_witness(w: Writer, lp: LoopWitnessKind) -> Writer = match lp {
+  #finiteFor(fin) -> write_bool(writer_tag(w, 0), fin),
+  #numericVariant(nv) -> {
+    // Tag `1`: initialized flag, not_shadowed flag, floor_bound, and numeric witness.
+    w1 = write_bool(writer_tag(w, 1), nv.initialized);
+    w2 = write_bool(w1, nv.not_shadowed);
+    w3 = writer_int(w2, nv.floor_bound);
+    write_numeric_witness(w3, nv.witness)
+  },
+  #finiteFix(height) -> {
+    // Tag `2`: nested tag `0` (FiniteDomain uvarint) or `1` (InvariantJoin u32v).
+    w1 = writer_tag(w, 2);
+    match height {
+      #finiteDomain(max_h) -> writer_uvarint(writer_tag(w1, 0), max_h),
+      #invariantJoin(inv_ops) -> writer_u32v(writer_tag(w1, 1), inv_ops),
+    }
+  },
+};
+
+/// Writes a counted list of [LoopWitnessKind] entries onto [w].
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [loops]: loop termination witnesses.
+///
+/// ## Returns
+/// Updated [Writer].
+write_loop_witnesses(w: Writer, loops: [LoopWitnessKind]) -> Writer {
+  w0 = writer_count(w, loops.len);
+  loop i {
+    initial .cur = w0;
+    while i < loops.len;
+    def_lp: LoopWitnessKind = #finiteFor(false);
+    lp: LoopWitnessKind = loops[i] else #outOfBounds -> def_lp;
+    cur' = write_loop_witness(cur, lp);
+  }.cur
+}
+
+/// Writes one BKN07 [LexLevelSpec] (`#paramTuple` or `#swapSum`) onto [w].
+///
+/// Mirrors `crates/zed-verify/src/termination_codec.rs::write_lex_level`.
+///
+/// ## Params
+/// - [w]: active binary writer.
+/// - [lvl]: lexicographic ranking level specification.
+///
+/// ## Returns
+/// Updated [Writer].
+write_lex_level(w: Writer, lvl: LexLevelSpec) -> Writer = match lvl {
+  #paramTuple(slots) -> {
+    // Tag `0`: slot count followed by `0` (absent) or `1 + u32v` (present) per member.
+    w0 = writer_count(writer_tag(w, 0), slots.len);
+    loop i {
+      initial .cur = w0;
+      while i < slots.len;
+      opt_s = slots[i] else #outOfBounds -> OptIntVal(has: false, val: 0);
+      cur' = if opt_s.has { writer_u32v(writer_tag(cur, 1), opt_s.val) } else { writer_tag(cur, 0) };
+    }.cur
+  },
+  #swapSum(sw) -> {
+    // Tag `1`: member index and swapped parameter indices `(param_a, param_b)`.
+    w1 = writer_u32v(writer_tag(w, 1), sw.member_idx);
+    w2 = writer_u32v(w1, sw.param_a);
+    writer_u32v(w2, sw.param_b)
+  },
+};

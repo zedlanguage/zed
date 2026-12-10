@@ -1,0 +1,301 @@
+//! Self-contained expression and proposition AST checked by the sealed proof kernel.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/expr.rs identically. Iterative structural equality, cloning,
+//! and hashing over arbitrarily deep ASTs live in `verify.proof_kernel.expr_ops` so untrusted expressions
+//! never overflow the call stack.
+
+import intern.interner.{SymId};
+
+/// Unary operators supported by the tiny-TCB expression language mirroring `UnOp`.
+///
+/// ## Variants
+/// - [#neg]: Exact integer negation `-x`.
+/// - [#not]: Boolean negation `!b`.
+/// - [#abs]: Exact integer absolute value `|x|`.
+type UnOp = #neg | #not | #abs;
+
+/// Tests exact equality of two [UnOp] operators.
+///
+/// ## Params
+/// - [a]: Left unary operator.
+/// - [b]: Right unary operator.
+///
+/// ## Returns
+/// `true` iff [a] and [b] name the same operator.
+unop_eq(a: UnOp, b: UnOp) -> bool = match a { #neg -> b is #neg, #not -> b is #not, #abs -> b is #abs };
+
+/// Binary operators supported by the tiny-TCB expression language mirroring `BinOp`.
+///
+/// ## Variants
+/// - [#add]: Exact integer addition `a + b`.
+/// - [#sub]: Exact integer subtraction `a - b`.
+/// - [#mul]: Exact integer multiplication `a * b`.
+/// - [#divEuclid]: Exact Euclidean quotient `a div b` (fails closed on `b == 0`).
+/// - [#modEuclid]: Exact Euclidean remainder `a mod b` in `0..|b|` (fails closed on `b == 0`).
+/// - [#eq]: Structural value equality `a == b`.
+/// - [#ne]: Structural value inequality `a != b`.
+/// - [#lt]: Exact integer strict less-than `a < b`.
+/// - [#le]: Exact integer less-than-or-equal `a <= b`.
+/// - [#gt]: Exact integer strict greater-than `a > b`.
+/// - [#ge]: Exact integer greater-than-or-equal `a >= b`.
+/// - [#and]: Short-circuiting boolean conjunction `a && b`.
+/// - [#or]: Short-circuiting boolean disjunction `a || b`.
+/// - [#implies]: Short-circuiting boolean implication `!a || b`.
+type BinOp = #add
+  | #sub
+  | #mul
+  | #divEuclid
+  | #modEuclid
+  | #eq
+  | #ne
+  | #lt
+  | #le
+  | #gt
+  | #ge
+  | #and
+  | #or
+  | #implies;
+
+/// Maps [op] to its canonical integer ordinal (`0..=13`) for `O(1)` equality tests.
+///
+/// ## Params
+/// - [op]: Binary operator variant.
+///
+/// ## Returns
+/// Ordinal in `0..=13`.
+local binop_ord(op: BinOp) -> int = match op {
+  #add -> 0,
+  #sub -> 1,
+  #mul -> 2,
+  #divEuclid -> 3,
+  #modEuclid -> 4,
+  #eq -> 5,
+  #ne -> 6,
+  #lt -> 7,
+  #le -> 8,
+  #gt -> 9,
+  #ge -> 10,
+  #and -> 11,
+  #or -> 12,
+  #implies -> 13,
+};
+
+/// Tests exact equality of two [BinOp] operators.
+///
+/// ## Params
+/// - [a]: Left binary operator.
+/// - [b]: Right binary operator.
+///
+/// ## Returns
+/// `true` iff [a] and [b] name the same operator.
+binop_eq(a: BinOp, b: BinOp) -> bool = binop_ord(a) == binop_ord(b);
+
+/// Ground runtime value evaluated inside the proof kernel mirroring `ProofVal`.
+///
+/// ## Variants
+/// - [#bool]: Boolean truth value.
+/// - [#int]: Exact arbitrary-precision integer.
+/// - [#atom]: Interned atom tag ([SymId]).
+/// - [#tuple]: Finite product tuple of nested [ProofVal] elements.
+type ProofVal = #bool(bool) | #int(int) | #atom(SymId) | #tuple([ProofVal]);
+
+/// Payload of a unary expression node (`ProofExpr::Unary`).
+///
+/// ## Fields
+/// - [op]: Unary operator kind.
+/// - [arg]: Operand expression.
+struct UnaryExpr { op: UnOp, arg: ProofExpr }
+
+/// Payload of a binary expression node (`ProofExpr::Binary`).
+///
+/// ## Fields
+/// - [op]: Binary operator kind.
+/// - [lhs]: Left operand expression.
+/// - [rhs]: Right operand expression.
+struct BinaryExpr { op: BinOp, lhs: ProofExpr, rhs: ProofExpr }
+
+/// Payload of a conditional branch expression (`ProofExpr::If`).
+///
+/// ## Fields
+/// - [cond]: Boolean guard expression.
+/// - [then_branch]: Branch evaluated when [cond] is `true`.
+/// - [else_branch]: Branch evaluated when [cond] is `false`.
+struct IfExpr { cond: ProofExpr, then_branch: ProofExpr, else_branch: ProofExpr }
+
+/// Payload of an uninterpreted or axiomatized function application (`ProofExpr::Call`).
+///
+/// ## Fields
+/// - [func]: Function symbol identifier.
+/// - [args]: Indexed argument expressions.
+struct CallExpr { func: SymId, args: [ProofExpr] }
+
+/// Payload of a scoped local binding `let name = value in body` (`ProofExpr::Let`).
+///
+/// ## Fields
+/// - [name]: Bound variable symbol.
+/// - [value]: Initializer expression evaluated outside the scope of [name].
+/// - [body]: Body expression where [name] is in scope.
+struct LetExpr { name: SymId, value: ProofExpr, body: ProofExpr }
+
+/// Self-contained expression and proposition AST checked by the proof kernel mirroring `ProofExpr`.
+///
+/// ## Variants
+/// - [#val]: Ground literal [ProofVal].
+/// - [#var]: Variable reference [SymId].
+/// - [#unary]: Unary operation ([UnaryExpr]).
+/// - [#binary]: Binary operation ([BinaryExpr]).
+/// - [#ifExpr]: Conditional branch ([IfExpr]).
+/// - [#tuple]: Finite product tuple of subexpressions.
+/// - [#call]: Application of an uninterpreted or axiomatized function symbol ([CallExpr]).
+/// - [#letExpr]: Scoped local binding ([LetExpr]).
+type ProofExpr = #val(ProofVal)
+  | #var(SymId)
+  | #unary(UnaryExpr)
+  | #binary(BinaryExpr)
+  | #ifExpr(IfExpr)
+  | #tuple([ProofExpr])
+  | #call(CallExpr)
+  | #letExpr(LetExpr);
+
+/// Constructs a boolean literal expression mirroring `ProofExpr::bool_lit`.
+///
+/// ## Params
+/// - [value]: Boolean truth value.
+///
+/// ## Returns
+/// `#val(#bool(value))`.
+expr_bool(value: bool) -> ProofExpr = #val(#bool(value));
+
+/// Constructs an exact integer literal expression mirroring `ProofExpr::int_lit`.
+///
+/// ## Params
+/// - [value]: Arbitrary-precision integer literal.
+///
+/// ## Returns
+/// `#val(#int(value))`.
+expr_int(value: int) -> ProofExpr = #val(#int(value));
+
+/// Constructs an atom literal expression mirroring `ProofExpr::atom_lit`.
+///
+/// ## Params
+/// - [atom]: Interned atom [SymId].
+///
+/// ## Returns
+/// `#val(#atom(atom))`.
+expr_atom(atom: SymId) -> ProofExpr = #val(#atom(atom));
+
+/// Constructs a variable reference expression mirroring `ProofExpr::var`.
+///
+/// ## Params
+/// - [sym]: Variable [SymId].
+///
+/// ## Returns
+/// `#var(sym)`.
+expr_var(sym: SymId) -> ProofExpr = #var(sym);
+
+/// Constructs a unary expression mirroring `ProofExpr::unary`.
+///
+/// ## Params
+/// - [op]: Unary operator.
+/// - [arg]: Operand expression.
+///
+/// ## Returns
+/// `#unary(UnaryExpr(op:, arg:))`.
+expr_unary(op: UnOp, arg: ProofExpr) -> ProofExpr = #unary(UnaryExpr(op:, arg:));
+
+/// Constructs a binary expression mirroring `ProofExpr::binary`.
+///
+/// ## Params
+/// - [op]: Binary operator.
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+///
+/// ## Returns
+/// `#binary(BinaryExpr(op:, lhs:, rhs:))`.
+expr_binary(op: BinOp, lhs: ProofExpr, rhs: ProofExpr) -> ProofExpr = #binary(BinaryExpr(op:, lhs:, rhs:));
+
+/// Constructs `lhs == rhs` mirroring `ProofExpr::eq`.
+///
+/// ## Params
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+///
+/// ## Returns
+/// Equality expression `lhs == rhs`.
+expr_eq(lhs: ProofExpr, rhs: ProofExpr) -> ProofExpr = expr_binary(#eq, lhs, rhs);
+
+/// Constructs `lhs <= rhs` mirroring `ProofExpr::le`.
+///
+/// ## Params
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+///
+/// ## Returns
+/// Ordering expression `lhs <= rhs`.
+expr_le(lhs: ProofExpr, rhs: ProofExpr) -> ProofExpr = expr_binary(#le, lhs, rhs);
+
+/// Constructs `lhs => rhs` mirroring `ProofExpr::implies`.
+///
+/// ## Params
+/// - [lhs]: Antecedent proposition.
+/// - [rhs]: Consequent proposition.
+///
+/// ## Returns
+/// Implication expression `lhs => rhs`.
+expr_implies(lhs: ProofExpr, rhs: ProofExpr) -> ProofExpr = expr_binary(#implies, lhs, rhs);
+
+/// Constructs `lhs && rhs` mirroring `ProofExpr::and`.
+///
+/// ## Params
+/// - [lhs]: Left conjunct.
+/// - [rhs]: Right conjunct.
+///
+/// ## Returns
+/// Conjunction expression `lhs && rhs`.
+expr_and(lhs: ProofExpr, rhs: ProofExpr) -> ProofExpr = expr_binary(#and, lhs, rhs);
+
+/// Constructs `lhs || rhs` mirroring `ProofExpr::or`.
+///
+/// ## Params
+/// - [lhs]: Left disjunct.
+/// - [rhs]: Right disjunct.
+///
+/// ## Returns
+/// Disjunction expression `lhs || rhs`.
+expr_or(lhs: ProofExpr, rhs: ProofExpr) -> ProofExpr = expr_binary(#or, lhs, rhs);
+
+/// Constructs `func(args...)` mirroring `ProofExpr::call`.
+///
+/// ## Params
+/// - [func]: Function symbol.
+/// - [args]: Indexed arguments.
+///
+/// ## Returns
+/// `#call(CallExpr(func:, args:))`.
+expr_call(func: SymId, args: [ProofExpr]) -> ProofExpr = #call(CallExpr(func:, args:));
+
+/// Constructs `if cond { then_branch } else { else_branch }`.
+///
+/// ## Params
+/// - [cond]: Boolean guard.
+/// - [then_branch]: True branch.
+/// - [else_branch]: False branch.
+///
+/// ## Returns
+/// `#ifExpr(IfExpr(cond:, then_branch:, else_branch:))`.
+expr_if(cond: ProofExpr, then_branch: ProofExpr, else_branch: ProofExpr) -> ProofExpr = #ifExpr(
+  IfExpr(cond:, then_branch:, else_branch:),
+);
+
+/// Constructs `let name = value in body`.
+///
+/// ## Params
+/// - [name]: Bound variable symbol.
+/// - [value]: Bound value expression.
+/// - [body]: Body expression.
+///
+/// ## Returns
+/// `#letExpr(LetExpr(name:, value:, body:))`.
+expr_let(name: SymId, value: ProofExpr, body: ProofExpr) -> ProofExpr = #letExpr(
+  LetExpr(name:, value:, body:),
+);

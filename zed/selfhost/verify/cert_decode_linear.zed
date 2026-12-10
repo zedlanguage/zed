@@ -1,0 +1,380 @@
+//! Bounded canonical decoders for linear problems, Farkas certificates, and [LinearWitness] payloads.
+//!
+//! Mirrors: crates/zed-verify/src/cert_decode.rs (linear decoding half).
+
+import verify.cert.{LinearWitness};
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{
+  Reader,
+  reader_byte,
+  reader_count,
+  reader_count_min,
+  reader_int,
+  reader_offset,
+  reader_u32v,
+};
+
+import verify.linear.{
+  Combine,
+  FarkasCert,
+  FarkasStep,
+  LinearIneq,
+  LinearProblem,
+  LinearTerm,
+  OptInt,
+  OptLinearIneq,
+  VarDomain,
+};
+
+/// Decoded boolean flag paired with advanced [Reader].
+///
+/// ## Fields
+/// - [flag]: decoded boolean (`0 -> false`, `1 -> true`).
+/// - [reader]: advanced reader.
+struct ReadBool { flag: bool, reader: Reader }
+
+/// Result for boolean flag decoding.
+type ReadBoolRes = #ok(ReadBool) | #err(CertError);
+
+/// Decoded node-id list paired with advanced [Reader].
+///
+/// ## Fields
+/// - [ids]: decoded `u32` identifiers.
+/// - [reader]: advanced reader.
+struct ReadIds { ids: [int], reader: Reader }
+
+/// Result for node-id list decoding.
+type ReadIdsRes = #ok(ReadIds) | #err(CertError);
+
+/// Decoded [LinearIneq] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [ineq]: decoded inequality.
+/// - [reader]: advanced reader.
+local struct ReadIneq { ineq: LinearIneq, reader: Reader }
+
+/// Result for [LinearIneq] decoding.
+local type ReadIneqRes = #ok(ReadIneq) | #err(CertError);
+
+/// Decoded [LinearProblem] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [problem]: decoded problem.
+/// - [reader]: advanced reader.
+local struct ReadProblem { problem: LinearProblem, reader: Reader }
+
+/// Result for [LinearProblem] decoding.
+local type ReadProblemRes = #ok(ReadProblem) | #err(CertError);
+
+/// Decoded [FarkasStep] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [step]: decoded opcode.
+/// - [reader]: advanced reader.
+local struct ReadFarkasStep { step: FarkasStep, reader: Reader }
+
+/// Result for [FarkasStep] decoding.
+local type ReadFarkasStepRes = #ok(ReadFarkasStep) | #err(CertError);
+
+/// Decoded [FarkasCert] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [cert]: decoded certificate.
+/// - [reader]: advanced reader.
+local struct ReadFarkas { cert: FarkasCert, reader: Reader }
+
+/// Result for [FarkasCert] decoding.
+local type ReadFarkasRes = #ok(ReadFarkas) | #err(CertError);
+
+/// Decoded [LinearWitness] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [witness]: decoded linear witness.
+/// - [reader]: advanced reader.
+struct ReadLinearWitness { witness: LinearWitness, reader: Reader }
+
+/// Result for [read_linear_witness].
+type ReadLinearWitnessRes = #ok(ReadLinearWitness) | #err(CertError);
+
+/// Reads a canonical boolean byte (`0` or `1`), rejecting any other value with `#invalidTag`.
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadBool)` or `#err(CertError)`.
+read_flag(r: Reader) -> ReadBoolRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(b) -> if b.val == 0 { #ok(ReadBool(flag: false, reader: b.reader)) } else if b.val == 1 {
+      #ok(ReadBool(flag: true, reader: b.reader))
+    } else { #err(#invalidTag(off, b.val)) },
+  }
+}
+
+/// Reads a varint-counted array of `u32` node ids.
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadIds)` or `#err(CertError)`.
+read_ids(r: Reader) -> ReadIdsRes = match reader_count(r) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .ids: [int] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < cnt.val && match err { #ok -> true, _ -> false };
+      match reader_u32v(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(v) -> {
+          cur' = v.reader;
+          ids' = ids.push(v.val);
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadIds(ids: st.ids, reader: st.cur)) }
+  },
+};
+
+/// Reads one sparse [LinearIneq] from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadIneq)` or `#err(CertError)`.
+local read_ineq(r: Reader) -> ReadIneqRes = match reader_count_min(r, 2) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .terms: [LinearTerm] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < cnt.val && match err { #ok -> true, _ -> false };
+      match reader_u32v(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(vr) -> match reader_int(vr.reader) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(cr) -> {
+            cur' = cr.reader;
+            terms' = terms.push(LinearTerm(var: vr.val, coeff: cr.val));
+          },
+        },
+      };
+    };
+    match st.err {
+      #err(e) -> #err(e),
+      #ok -> match reader_int(st.cur) {
+        #err(e) -> #err(e),
+        #ok(br) -> #ok(ReadIneq(ineq: LinearIneq(terms: st.terms, bound: br.val), reader: br.reader)),
+      },
+    }
+  },
+};
+
+/// Variable domains decoded from a linear problem.
+///
+/// ## Fields
+/// - [doms]: domain tag for each variable in declaration order.
+/// - [reader]: first byte after the domain vector.
+local struct ReadDomains { doms: [VarDomain], reader: Reader }
+
+/// Result for [read_domains].
+local type ReadDomainsRes = #ok(ReadDomains) | #err(CertError);
+
+/// Decodes variable domain tags (`0 = Int`, `1 = Rat`) for a linear problem.
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadDomains)` or `#err(CertError)`.
+local read_domains(r: Reader) -> ReadDomainsRes = match reader_count(r) {
+  #err(e) -> #err(e),
+  #ok(dcnt) -> {
+    st = loop i {
+      initial .cur = dcnt.reader;
+      initial .doms: [VarDomain] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < dcnt.val && match err { #ok -> true, _ -> false };
+      off = reader_offset(cur);
+      match reader_byte(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(b) -> if b.val == 0 {
+          cur' = b.reader;
+          doms' = doms.push(#intDom);
+        } else if b.val == 1 {
+          cur' = b.reader;
+          doms' = doms.push(#ratDom);
+        } else {
+          err' = #err(#invalidTag(off, b.val));
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadDomains(doms: st.doms, reader: st.cur)) }
+  },
+};
+
+/// Reads a [LinearProblem] from [r] (domains, premises, optional goal).
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadProblem)` or `#err(CertError)`.
+local read_problem(r: Reader) -> ReadProblemRes = match read_domains(r) {
+  #err(e) -> #err(e),
+  #ok(dr) -> match reader_count_min(dr.reader, 2) {
+    #err(e) -> #err(e),
+    #ok(pcnt) -> {
+      pst = loop i {
+        initial .cur = pcnt.reader;
+        initial .prems: [LinearIneq] = [];
+        initial .err: #ok | #err(CertError) = #ok;
+        while i < pcnt.val && match err { #ok -> true, _ -> false };
+        match read_ineq(cur) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(ir) -> {
+            cur' = ir.reader;
+            prems' = prems.push(ir.ineq);
+          },
+        };
+      };
+      match pst.err {
+        #err(e) -> #err(e),
+        #ok -> match read_flag(pst.cur) {
+          #err(e) -> #err(e),
+          #ok(fl) -> if fl.flag {
+            match read_ineq(fl.reader) {
+              #err(e) -> #err(e),
+              #ok(gr) -> {
+                g: OptLinearIneq = #some(gr.ineq);
+                prob = LinearProblem(domains: dr.doms, premises: pst.prems, goal: g);
+                #ok(ReadProblem(problem: prob, reader: gr.reader))
+              },
+            }
+          } else {
+            prob = LinearProblem(domains: dr.doms, premises: pst.prems, goal: #none);
+            #ok(ReadProblem(problem: prob, reader: fl.reader))
+          },
+        },
+      }
+    },
+  },
+};
+
+/// Reads one 3-opcode [FarkasStep] from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadFarkasStep)` or `#err(CertError)`.
+local read_step_op(r: Reader) -> ReadFarkasStepRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> if tb.val == 0 {
+      match reader_u32v(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(id) -> #ok(ReadFarkasStep(step: #premise(id.val), reader: id.reader)),
+      }
+    } else if tb.val == 1 { #ok(ReadFarkasStep(step: #negatedGoal, reader: tb.reader)) } else if tb.val == 2 {
+      match reader_int(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(w1r) -> match reader_u32v(w1r.reader) {
+          #err(e) -> #err(e),
+          #ok(r1r) -> match reader_int(r1r.reader) {
+            #err(e) -> #err(e),
+            #ok(w2r) -> match reader_u32v(w2r.reader) {
+              #err(e) -> #err(e),
+              #ok(r2r) -> match read_flag(r2r.reader) {
+                #err(e) -> #err(e),
+                #ok(fl) -> if fl.flag {
+                  match reader_int(fl.reader) {
+                    #err(e) -> #err(e),
+                    #ok(dr) -> {
+                      div_opt: OptInt = #some(dr.val);
+                      comb = Combine(w1: w1r.val, r1: r1r.val, w2: w2r.val, r2: r2r.val, divisor: div_opt);
+                      #ok(ReadFarkasStep(step: #combine(comb), reader: dr.reader))
+                    },
+                  }
+                } else {
+                  comb = Combine(w1: w1r.val, r1: r1r.val, w2: w2r.val, r2: r2r.val, divisor: #none);
+                  #ok(ReadFarkasStep(step: #combine(comb), reader: fl.reader))
+                },
+              },
+            },
+          },
+        },
+      }
+    } else { #err(#invalidTag(off, tb.val)) },
+  }
+}
+
+/// Reads a [FarkasCert] from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadFarkas)` or `#err(CertError)`.
+local read_farkas(r: Reader) -> ReadFarkasRes = match reader_count(r) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .steps: [FarkasStep] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < cnt.val && match err { #ok -> true, _ -> false };
+      match read_step_op(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(sr) -> {
+          cur' = sr.reader;
+          steps' = steps.push(sr.step);
+        },
+      };
+    };
+    match st.err {
+      #err(e) -> #err(e),
+      #ok -> #ok(ReadFarkas(cert: FarkasCert(steps: st.steps), reader: st.cur)),
+    }
+  },
+};
+
+/// Decodes a [LinearWitness] payload from [r].
+///
+/// Mirrors `crates/zed-verify/src/cert_decode.rs::read_linear_witness`.
+///
+/// ## Params
+/// - [r]: active reader positioned at the witness body.
+///
+/// ## Returns
+/// `#ok(ReadLinearWitness)` or `#err(CertError)`.
+read_linear_witness(r: Reader) -> ReadLinearWitnessRes = match read_problem(r) {
+  #err(e) -> #err(e),
+  #ok(pr) -> match read_farkas(pr.reader) {
+    #err(e) -> #err(e),
+    #ok(fr) -> #ok(
+      ReadLinearWitness(witness: LinearWitness(problem: pr.problem, cert: fr.cert), reader: fr.reader),
+    ),
+  },
+};

@@ -1,0 +1,254 @@
+//! High-ZIR morphism and scan combinator analyzer (`Reindex`, `Discard`, `Group`, `PrefixScan`).
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/analyze_high.rs 1-to-1, backing `verify.fuse_check.analyze`. The
+//! [HighNode] and [HighOp] types live in `verify.fuse_check.analyze_types`.
+
+import verify.fuse_check.analyze_types.{HighNode, HighOp};
+
+import verify.fuse_check.error.{FuseCheckContext, FuseCheckError, replay_mismatch};
+
+import verify.fuse_check.guards.{is_pure_total_lambda_val, lambda_arity, lambda_body_of, value_non_atom_pure};
+
+import verify.fuse_check.guards_algebra.{check_prefix_scan_sound};
+
+import verify.fuse_check.guards_base.{remap_is_fusible_logical_op};
+
+import verify.fuse_check.index.{VerifyIndex, idx_remap_of};
+
+import verify.fuse_check.index_base.{node_ins, node_outs};
+
+import verify.fuse_check.zir_eq.{region_empty};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// Classifies a High-ZIR primitive node as a fusible `Reindex`, `Discard`, `Group`, or `PrefixScan`.
+///
+/// Mirrors `analyze_high::analyze_high_node`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [ctx]: Active [FuseCheckContext].
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Primitive `NodeId`.
+/// - [pos]: Position of [nid] inside [rid].
+/// - [op]: Primitive op of [nid].
+/// - [step_idx]: Rewrite step index used in errors.
+///
+/// ## Returns
+/// `#ok(HighNode)` or `#err(FuseCheckError)`.
+analyze_high_node(
+  m: ZirModule,
+  idx: VerifyIndex,
+  ctx: FuseCheckContext,
+  rid: int,
+  nid: int,
+  pos: int,
+  op: PrimOp,
+  step_idx: int,
+) -> #ok(HighNode) | #err(FuseCheckError) {
+  ins = node_ins(m, nid);
+  outs = node_outs(m, nid);
+  if outs.len != 1 { #err(replay_mismatch(step_idx, "High-ZIR node must have exactly 1 output")) } else {
+    out_val = outs[0] else #outOfBounds -> -1;
+    // A missing edge fact defaults to the unknown fact, as `unwrap_or_default` does in Rust.
+    out_fact = m.edge_facts[out_val] else #outOfBounds -> edge_fact_unknown();
+    high: #ok(HighOp) | #err(FuseCheckError) = match op {
+      #reindex -> analyze_high_reindex(m, idx, nid, ins, step_idx),
+      #discard -> analyze_high_discard(m, idx, nid, ins, step_idx),
+      #group -> analyze_high_group(m, idx, nid, ins, step_idx),
+      #prefixScan -> analyze_high_scan(m, idx, ctx, nid, ins, out_fact),
+      _ -> #err(replay_mismatch(step_idx, "primitive is not a fusible High-ZIR combinator")),
+    };
+    match high {
+      #err(e) -> #err(e),
+      #ok(hop) -> #ok(HighNode(region: rid, node: nid, pos_in_region: pos, out_val:, out_fact:, op: hop)),
+    }
+  }
+}
+
+/// Validates a fusible `Reindex(src, key_fn[, val_fn])` with pure total 1-arg lambdas.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [nid]: Reindex `NodeId`.
+/// - [ins]: Node inputs.
+/// - [step_idx]: Rewrite step index.
+///
+/// ## Returns
+/// `#ok(#reindex(..))` or `#err(#replayMismatch)`.
+local analyze_high_reindex(m: ZirModule, idx: VerifyIndex, nid: int, ins: [int], step_idx: int) -> #ok(HighOp)
+  | #err(FuseCheckError) = match idx_remap_of(idx, m, nid) {
+  #none -> #err(replay_mismatch(step_idx, "Reindex missing remap metadata")),
+  #some(info) -> if !remap_is_fusible_logical_op(info) || ins.len < 2 || ins.len > 3 {
+    #err(replay_mismatch(step_idx, "Reindex is not a fusible logical op or has invalid arity"))
+  } else {
+    src = ins[0] else #outOfBounds -> -1;
+    key_fn = ins[1] else #outOfBounds -> -1;
+    // `val_fn` is the optional third input.
+    val_fn: #some(int) | #none = if ins.len == 3 then #some(ins[2] else #outOfBounds -> -1) else #none;
+    val_ok = match val_fn { #some(vf) -> lambda_pure_non_failing(m, idx, vf, 1), #none -> true };
+    if !lambda_pure_non_failing(m, idx, key_fn, 1) {
+      #err(replay_mismatch(step_idx, "Reindex key_fn is not a pure total 1-arg lambda"))
+    } else if !val_ok {
+      #err(replay_mismatch(step_idx, "Reindex val_fn is not a pure total 1-arg lambda"))
+    } else { #ok(#reindex(src, key_fn, val_fn, info)) }
+  },
+};
+
+/// Tests whether the sole result of [lam]'s body has a `Bool` edge fact.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [lam]: Lambda `ValueId`.
+///
+/// ## Returns
+/// `true` iff the first body result is typed `#bool`.
+local lambda_body_is_bool(m: ZirModule, idx: VerifyIndex, lam: int) -> bool = match lambda_body_of(
+  m,
+  idx,
+  lam,
+) {
+  #none -> false,
+  #some(b) -> {
+    r = m.regions[b] else #outOfBounds -> region_empty();
+    v = r.results[0] else #outOfBounds -> -1;
+    // Every missing link (region, result, fact) yields `false`, matching the Rust `Option` chain.
+    in_range = b >= 0 && b < m.regions.len && r.results.len > 0 && v >= 0 && v < m.edge_facts.len;
+    f = m.edge_facts[v] else #outOfBounds -> edge_fact_unknown();
+    in_range && f.ty is #bool
+  },
+};
+
+/// Validates a fusible flat (`top_down = false`) `Discard(src, pred_fn)`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [nid]: Discard `NodeId`.
+/// - [ins]: Node inputs.
+/// - [step_idx]: Rewrite step index.
+///
+/// ## Returns
+/// `#ok(#discard(..))`, `#err(#topDownDiscardUnsupported)`, or `#err(#replayMismatch)`.
+local analyze_high_discard(m: ZirModule, idx: VerifyIndex, nid: int, ins: [int], step_idx: int) -> #ok(HighOp)
+  | #err(FuseCheckError) = match idx_remap_of(idx, m, nid) {
+  #none -> #err(replay_mismatch(step_idx, "Discard missing remap metadata")),
+  #some(info) -> {
+    top_down = match info.op { #discard(td) -> td, _ -> false };
+    flat = match info.op { #discard(td) -> !td, _ -> false };
+    if top_down { #err(#topDownDiscardUnsupported(nid)) } else if !remap_is_fusible_logical_op(info)
+      || !flat
+      || ins.len != 2 {
+      #err(replay_mismatch(step_idx, "Discard is not a fusible flat logical discard"))
+    } else {
+      src = ins[0] else #outOfBounds -> -1;
+      pred_fn = ins[1] else #outOfBounds -> -1;
+      match lambda_arity(m, idx, pred_fn) {
+        #none -> #err(replay_mismatch(step_idx, "Discard predicate is not a lambda")),
+        #some(ar) -> {
+          (arity, res_c) = ar;
+          // Predicates take `(elem)` or `(key, elem)` and must return a single Bool.
+          if res_c != 1
+            || !(arity == 1 || arity == 2)
+            || !lambda_pure_non_failing(m, idx, pred_fn, arity)
+            || !lambda_body_is_bool(m, idx, pred_fn) {
+            #err(replay_mismatch(step_idx, "Discard predicate is not a pure total bool 1/2-arg lambda"))
+          } else { #ok(#discard(src, pred_fn, arity)) }
+        },
+      }
+    }
+  },
+};
+
+/// Validates a fusible `Group(src, key_fn)` with a pure total 1/2-arg key lambda.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [nid]: Group `NodeId`.
+/// - [ins]: Node inputs.
+/// - [step_idx]: Rewrite step index.
+///
+/// ## Returns
+/// `#ok(#group(..))` or `#err(#replayMismatch)`.
+local analyze_high_group(m: ZirModule, idx: VerifyIndex, nid: int, ins: [int], step_idx: int) -> #ok(HighOp)
+  | #err(FuseCheckError) = match idx_remap_of(idx, m, nid) {
+  #none -> #err(replay_mismatch(step_idx, "Group missing remap metadata")),
+  #some(info) -> if !remap_is_fusible_logical_op(info) || ins.len != 2 {
+    #err(replay_mismatch(step_idx, "Group is not a fusible logical op"))
+  } else {
+    src = ins[0] else #outOfBounds -> -1;
+    key_fn = ins[1] else #outOfBounds -> -1;
+    match lambda_arity(m, idx, key_fn) {
+      #none -> #err(replay_mismatch(step_idx, "Group key_fn is not a lambda")),
+      #some(ar) -> {
+        (arity, res_c) = ar;
+        if res_c != 1 || !(arity == 1 || arity == 2) || !lambda_pure_non_failing(m, idx, key_fn, arity) {
+          #err(replay_mismatch(step_idx, "Group key_fn is not a pure total 1/2-arg lambda"))
+        } else { #ok(#group(src, key_fn, arity)) }
+      },
+    }
+  },
+};
+
+/// Validates a sound `PrefixScan(src, _, step_fn, init)`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [ctx]: Active [FuseCheckContext].
+/// - [nid]: PrefixScan `NodeId`.
+/// - [ins]: Node inputs.
+/// - [out_fact]: Edge fact of the scan output.
+///
+/// ## Returns
+/// `#ok(#prefixScan(..))` or `#err(FuseCheckError)`.
+local analyze_high_scan(
+  m: ZirModule,
+  idx: VerifyIndex,
+  ctx: FuseCheckContext,
+  nid: int,
+  ins: [int],
+  out_fact: EdgeFact,
+) -> #ok(HighOp) | #err(FuseCheckError) = match check_prefix_scan_sound(m, idx, nid, out_fact.ty, ctx) {
+  #err(e) -> #err(e),
+  #ok(exclusive) -> {
+    // `check_prefix_scan_sound` already rejected any arity other than 4.
+    src = ins[0] else #outOfBounds -> -1;
+    step_fn = ins[2] else #outOfBounds -> -1;
+    init = ins[3] else #outOfBounds -> -1;
+    if !lambda_pure_non_failing(m, idx, step_fn, 2) {
+      #err(#unsoundPrefixScan(nid, "PrefixScan step_fn is not a pure total 2-arg lambda"))
+    } else if !value_non_atom_pure(m, idx, init) {
+      #err(#unsoundPrefixScan(nid, "PrefixScan init is not pure and failure-free"))
+    } else { #ok(#prefixScan(src, step_fn, init, exclusive)) }
+  },
+};
+
+/// Tests whether [lam] is a pure total lambda of [expected_arity] params and one result.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [lam]: Lambda `ValueId`.
+/// - [expected_arity]: Required parameter count.
+///
+/// ## Returns
+/// `true` iff the arity is `(expected_arity, 1)` and the body cannot fail.
+local lambda_pure_non_failing(m: ZirModule, idx: VerifyIndex, lam: int, expected_arity: int) -> bool {
+  arity_ok = match lambda_arity(m, idx, lam) {
+    #some(ar) -> {
+      (a, r) = ar;
+      a == expected_arity && r == 1
+    },
+    #none -> false,
+  };
+  arity_ok && is_pure_total_lambda_val(m, idx, lam)
+}

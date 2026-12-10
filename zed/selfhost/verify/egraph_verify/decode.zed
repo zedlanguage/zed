@@ -1,0 +1,465 @@
+//! Canonical fail-closed binary decoder for [EGraphCert] in `verify.egraph_verify`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/decode.rs 1-to-1, delegating low-level primitives and
+//! `CertNode` arena decoding to `decode_node`.
+
+import verify.codec.{
+  cert_magic,
+  cert_wire_version,
+  Reader,
+  reader_byte,
+  reader_digest,
+  reader_finish,
+  reader_new,
+  reader_offset,
+  reader_take,
+  reader_u32v,
+  reader_uvarint,
+};
+
+import verify.egraph_verify.codec.{verify_egraph_cert_digest};
+
+import verify.egraph_verify.decode_node.{read_bool, read_capped_count, read_safety, read_terms, read_u32_vec};
+
+import verify.egraph_verify.error.{EGraphVerifyError};
+
+import verify.egraph_verify.term.{
+  cert_sort_from_tag,
+  kind_egraph_cert,
+  max_cert_arity,
+  max_cert_chain_len,
+  max_cert_preserved_versions,
+  max_cert_steps,
+  max_cert_terms,
+};
+
+import verify.egraph_verify.types.{
+  CertStep,
+  EGraphCert,
+  JustConstFold,
+  JustRule,
+  OptTraceWitness,
+  TraceOrderPreservationWitness,
+  VarSortEntry,
+  VersionPreservationEntry,
+  law_flags_from_bits,
+};
+
+import hash.digest.{digest_zero};
+
+import verify.codec_int.{arr_eq_int};
+
+import zir.bytes.{le_bytes_to_uint};
+
+import zir.ddg_rank.{VersionRank};
+
+/// Result of [decode_egraph_cert].
+type DecodeEGraphRes = #ok(EGraphCert) | #err(EGraphVerifyError);
+
+/// Decoded [CertStep] paired with updated [Reader].
+local struct ReadStep { step: CertStep, reader: Reader }
+
+/// Decoded proof step array paired with updated [Reader].
+local struct ReadSteps { steps: [CertStep], reader: Reader }
+
+/// Decoded [TraceOrderPreservationWitness] paired with updated [Reader].
+local struct ReadTraceWit { tw: TraceOrderPreservationWitness, reader: Reader }
+
+/// Decoded optional trace witness paired with updated [Reader].
+local struct ReadOptTraceWit { tw: OptTraceWitness, reader: Reader }
+
+/// Decoded `[VarSortEntry]` paired with updated [Reader].
+local struct ReadVarSorts { entries: [VarSortEntry], reader: Reader }
+
+/// Decoded [EGraphCert] body paired with updated [Reader].
+local struct ReadCert { cert: EGraphCert, reader: Reader }
+
+/// Decodes one [CertStep] justification payload given `(lhs, rhs)` and tag [j_tag].
+///
+/// ## Params
+/// - [r]: reader immediately after the justification tag byte.
+/// - [lhs]: left term handle.
+/// - [rhs]: right term handle.
+/// - [j_tag]: justification discriminant (`0..=5`).
+/// - [j_off]: byte offset of [j_tag].
+///
+/// ## Returns
+/// `#ok(ReadStep)` or `#err(EGraphVerifyError)`.
+local read_step_just(r: Reader, lhs: int, rhs: int, j_tag: int, j_off: int) -> #ok(ReadStep)
+  | #err(EGraphVerifyError) = match j_tag {
+  0 -> #ok(ReadStep(step: CertStep(lhs:, rhs:, justification: #cjReflexivity), reader: r)),
+  1 -> match reader_u32v(r) {
+    #err(ce) -> #err(#egCodec(ce)),
+    #ok(rid) -> match read_bool(rid.reader) {
+      #err(e) -> #err(e),
+      #ok(fwd) -> match read_safety(fwd.reader) {
+        #err(e) -> #err(e),
+        #ok(sf) -> #ok(
+          ReadStep(
+            step: CertStep(
+              lhs:,
+              rhs:,
+              justification: #cjRule(JustRule(rule_id: rid.val, forward: fwd.val, safety: sf.val)),
+            ),
+            reader: sf.reader,
+          ),
+        ),
+      },
+    },
+  },
+  2 -> match read_bool(r) {
+    #err(e) -> #err(e),
+    #ok(fwd) -> match read_safety(fwd.reader) {
+      #err(e) -> #err(e),
+      #ok(sf) -> #ok(
+        ReadStep(
+          step: CertStep(
+            lhs:,
+            rhs:,
+            justification: #cjConstantFold(JustConstFold(forward: fwd.val, safety: sf.val)),
+          ),
+          reader: sf.reader,
+        ),
+      ),
+    },
+  },
+  3 -> match read_bool(r) {
+    #err(e) -> #err(e),
+    #ok(fwd) -> #ok(
+      ReadStep(step: CertStep(lhs:, rhs:, justification: #cjAcCanonicalize(fwd.val)), reader: fwd.reader),
+    ),
+  },
+  4 -> match read_u32_vec(r, max_cert_arity(), "child_proofs") {
+    #err(e) -> #err(e),
+    #ok(cp) -> #ok(
+      ReadStep(step: CertStep(lhs:, rhs:, justification: #cjCongruence(cp.vals)), reader: cp.reader),
+    ),
+  },
+  5 -> match read_u32_vec(r, max_cert_chain_len(), "chain_steps") {
+    #err(e) -> #err(e),
+    #ok(cs) -> #ok(ReadStep(step: CertStep(lhs:, rhs:, justification: #cjChain(cs.vals)), reader: cs.reader)),
+  },
+  _ -> #err(#egCodec(#invalidTag(j_tag, j_off))),
+};
+
+/// Decodes one [CertStep] from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadStep)` or `#err(EGraphVerifyError)`.
+local read_step(r: Reader) -> #ok(ReadStep) | #err(EGraphVerifyError) = match reader_u32v(r) {
+  #err(ce) -> #err(#egCodec(ce)),
+  #ok(rl) -> match reader_u32v(rl.reader) {
+    #err(ce) -> #err(#egCodec(ce)),
+    #ok(rr) -> {
+      j_off = reader_offset(rr.reader);
+      match reader_byte(rr.reader) {
+        #err(ce) -> #err(#egCodec(ce)),
+        #ok(rj) -> read_step_just(rj.reader, rl.val, rr.val, rj.val, j_off),
+      }
+    },
+  },
+};
+
+/// Reads the length-prefixed proof step list capped at `max_cert_steps()`.
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadSteps)` or `#err(EGraphVerifyError)`.
+local read_steps(r: Reader) -> #ok(ReadSteps) | #err(EGraphVerifyError) = match read_capped_count(
+  r,
+  3,
+  max_cert_steps(),
+  "steps",
+) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .steps: [CertStep] = [];
+      initial .err: #ok | #err(EGraphVerifyError) = #ok;
+      while i < cnt.val && match err { #ok -> true, _ -> false };
+      match read_step(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(rs) -> {
+          cur' = rs.reader;
+          steps' = steps.push(rs.step);
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadSteps(steps: st.steps, reader: st.cur)) }
+  },
+};
+
+/// Decodes a [TraceOrderPreservationWitness] from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadTraceWit)` or `#err(EGraphVerifyError)`.
+local read_trace_witness(r: Reader) -> #ok(ReadTraceWit) | #err(EGraphVerifyError) = match reader_digest(r) {
+  #err(ce) -> #err(#egCodec(ce)),
+  #ok(d1) -> match reader_digest(d1.reader) {
+    #err(ce) -> #err(#egCodec(ce)),
+    #ok(d2) -> match reader_digest(d2.reader) {
+      #err(ce) -> #err(#egCodec(ce)),
+      #ok(d3) -> match reader_digest(d3.reader) {
+        #err(ce) -> #err(#egCodec(ce)),
+        #ok(d4) -> match read_capped_count(
+          d4.reader,
+          4,
+          max_cert_preserved_versions(),
+          "preserved_versions",
+        ) {
+          #err(e) -> #err(e),
+          #ok(cnt) -> {
+            st = loop i {
+              initial .cur = cnt.reader;
+              initial .entries: [VersionPreservationEntry] = [];
+              initial .err: #ok | #err(EGraphVerifyError) = #ok;
+              while i < cnt.val && match err { #ok -> true, _ -> false };
+              match reader_u32v(cur) {
+                #err(ce) -> {
+                  err' = #err(#egCodec(ce));
+                },
+                #ok(av) -> match reader_u32v(av.reader) {
+                  #err(ce) -> {
+                    err' = #err(#egCodec(ce));
+                  },
+                  #ok(bv) -> match reader_uvarint(bv.reader) {
+                    #err(ce) -> {
+                      err' = #err(#egCodec(ce));
+                    },
+                    #ok(ep) -> match reader_uvarint(ep.reader) {
+                      #err(ce) -> {
+                        err' = #err(#egCodec(ce));
+                      },
+                      #ok(stp) -> {
+                        cur' = stp.reader;
+                        entries' = entries.push(
+                          VersionPreservationEntry(
+                            after_value: av.val,
+                            before_value: bv.val,
+                            expected_rank: VersionRank(epoch: ep.val, step: stp.val),
+                          ),
+                        );
+                      },
+                    },
+                  },
+                },
+              };
+            };
+            match st.err {
+              #err(e) -> #err(e),
+              #ok -> #ok(
+                ReadTraceWit(
+                  tw: TraceOrderPreservationWitness(
+                    before_module_alpha_hash: d1.digest,
+                    before_trace_cert_digest: d2.digest,
+                    after_module_alpha_hash: d3.digest,
+                    after_trace_cert_digest: d4.digest,
+                    preserved_versions: st.entries,
+                  ),
+                  reader: st.cur,
+                ),
+              ),
+            }
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Decodes the optional `trace_preservation` field from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadOptTraceWit)` or `#err(EGraphVerifyError)`.
+local read_opt_trace_witness(r: Reader) -> #ok(ReadOptTraceWit) | #err(EGraphVerifyError) {
+  tw_off = reader_offset(r);
+  match reader_byte(r) {
+    #err(ce) -> #err(#egCodec(ce)),
+    #ok(rtw_tag) -> if rtw_tag.val == 0 {
+      #ok(ReadOptTraceWit(tw: #none, reader: rtw_tag.reader))
+    } else if rtw_tag.val == 1 {
+      match read_trace_witness(rtw_tag.reader) {
+        #err(e) -> #err(e),
+        #ok(rtw) -> #ok(ReadOptTraceWit(tw: #some(rtw.tw), reader: rtw.reader)),
+      }
+    } else { #err(#egCodec(#invalidTag(rtw_tag.val, tw_off))) },
+  }
+}
+
+/// Decodes the trailing `var_sorts` table from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadVarSorts)` or `#err(EGraphVerifyError)`.
+local read_var_sorts(r: Reader) -> #ok(ReadVarSorts) | #err(EGraphVerifyError) = match read_capped_count(
+  r,
+  2,
+  max_cert_terms(),
+  "var_sorts",
+) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .entries: [VarSortEntry] = [];
+      initial .err: #ok | #err(EGraphVerifyError) = #ok;
+      while i < cnt.val && match err { #ok -> true, _ -> false };
+      match reader_u32v(cur) {
+        #err(ce) -> {
+          err' = #err(#egCodec(ce));
+        },
+        #ok(rv) -> {
+          s_off = reader_offset(rv.reader);
+          match reader_byte(rv.reader) {
+            #err(ce) -> {
+              err' = #err(#egCodec(ce));
+            },
+            #ok(rs) -> match cert_sort_from_tag(rs.val) {
+              #none -> {
+                err' = #err(#egCodec(#invalidTag(rs.val, s_off)));
+              },
+              #some(sort) -> {
+                cur' = rs.reader;
+                entries' = entries.push(VarSortEntry(var_id: rv.val, sort:));
+              },
+            },
+          };
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadVarSorts(entries: st.entries, reader: st.cur)) }
+  },
+};
+
+/// Decodes the body of an [EGraphCert] (prior to the trailing 32-byte digest).
+///
+/// ## Params
+/// - [r]: active reader positioned right after kind byte.
+///
+/// ## Returns
+/// `#ok(ReadCert)` or `#err(EGraphVerifyError)`.
+local read_cert_body(r: Reader) -> #ok(ReadCert) | #err(EGraphVerifyError) = match read_terms(r) {
+  #err(e) -> #err(e),
+  #ok(rt) -> match reader_u32v(rt.reader) {
+    #err(ce) -> #err(#egCodec(ce)),
+    #ok(ri) -> match reader_u32v(ri.reader) {
+      #err(ce) -> #err(#egCodec(ce)),
+      #ok(rf) -> match read_u32_vec(rf.reader, max_cert_terms(), "secret_vars") {
+        #err(e) -> #err(e),
+        #ok(sv) -> match read_u32_vec(sv.reader, max_cert_terms(), "secret_roots") {
+          #err(e) -> #err(e),
+          #ok(sr) -> {
+            fl_off = reader_offset(sr.reader);
+            match reader_byte(sr.reader) {
+              #err(ce) -> #err(#egCodec(ce)),
+              #ok(rfl) -> match law_flags_from_bits(rfl.val) {
+                #none -> #err(#egCodec(#invalidTag(rfl.val, fl_off))),
+                #some(flags) -> match read_steps(rfl.reader) {
+                  #err(e) -> #err(e),
+                  #ok(rst) -> match read_opt_trace_witness(rst.reader) {
+                    #err(e) -> #err(e),
+                    #ok(twv) -> match read_var_sorts(twv.reader) {
+                      #err(e) -> #err(e),
+                      #ok(rvs) -> #ok(
+                        ReadCert(
+                          cert: EGraphCert(
+                            terms: rt.terms,
+                            initial_root: ri.val,
+                            final_root: rf.val,
+                            secret_vars: sv.vals,
+                            secret_roots: sr.vals,
+                            active_flags: flags,
+                            steps: rst.steps,
+                            trace_preservation: twv.tw,
+                            var_sorts: rvs.entries,
+                            cert_digest: digest_zero(),
+                          ),
+                          reader: rvs.reader,
+                        ),
+                      ),
+                    },
+                  },
+                },
+              },
+            }
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Decodes a canonical binary [EGraphCert], enforcing anti-OOM bounds, canonical float/rational encodings,
+/// trailing-byte refusal, and framed BLAKE3 digest integrity.
+///
+/// Mirrors `crates/zed-verify/src/egraph_verify/decode.rs::decode_egraph_cert`.
+///
+/// ## Params
+/// - [bytes]: raw encoded certificate bytes.
+///
+/// ## Returns
+/// `#ok(EGraphCert)` or `#err(EGraphVerifyError)`.
+decode_egraph_cert(bytes: [int]) -> DecodeEGraphRes {
+  r0 = reader_new(bytes);
+  magic = cert_magic();
+  match reader_take(r0, magic.len) {
+    #err(ce) -> #err(#egCodec(ce)),
+    #ok(rm) -> if !arr_eq_int(rm.bytes, magic) { #err(#egCodec(#badMagic)) } else {
+      match reader_take(rm.reader, 2) {
+        #err(ce) -> #err(#egCodec(ce)),
+        #ok(rv) -> {
+          ver = le_bytes_to_uint(rv.bytes, 0, 2);
+          if ver != cert_wire_version() { #err(#egCodec(#unsupportedVersion(ver))) } else {
+            match reader_byte(rv.reader) {
+              #err(ce) -> #err(#egCodec(ce)),
+              #ok(rk) -> if rk.val != kind_egraph_cert() {
+                #err(#egCodec(#wrongKind(kind_egraph_cert(), rk.val)))
+              } else {
+                match read_cert_body(rk.reader) {
+                  #err(e) -> #err(e),
+                  #ok(rc) -> match reader_digest(rc.reader) {
+                    #err(ce) -> #err(#egCodec(ce)),
+                    #ok(rd) -> match reader_finish(rd.reader) {
+                      #err(ce) -> #err(#egCodec(ce)),
+                      #ok -> {
+                        cert = EGraphCert(
+                          terms: rc.cert.terms,
+                          initial_root: rc.cert.initial_root,
+                          final_root: rc.cert.final_root,
+                          secret_vars: rc.cert.secret_vars,
+                          secret_roots: rc.cert.secret_roots,
+                          active_flags: rc.cert.active_flags,
+                          steps: rc.cert.steps,
+                          trace_preservation: rc.cert.trace_preservation,
+                          var_sorts: rc.cert.var_sorts,
+                          cert_digest: rd.digest,
+                        );
+                        if !verify_egraph_cert_digest(cert) { #err(#egDigestMismatch) } else { #ok(cert) }
+                      },
+                    },
+                  },
+                }
+              },
+            }
+          }
+        },
+      }
+    },
+  }
+}

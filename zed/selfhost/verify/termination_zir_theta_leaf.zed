@@ -1,0 +1,357 @@
+//! Predicate assumption extraction and `Theta` continuation-leaf finalization.
+//!
+//! Mirrors the first 200 lines of `crates/zed-verify/src/termination_zir_theta_check.rs`
+//! (`apply_pred_assumption`, `finalize_theta_leaf`, `ground_fix_stops`, `collect_theta_slot_updates`,
+//! `classify_join_dep`, `record_slot_update`) separated from `termination_zir_theta_check` so
+//! `termination_zir_theta` imports leaf finalization without depending on `termination_zir_walk`.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_theta_check.rs
+
+import verify.linear.{LinearIneq};
+
+import verify.termination_error.{int_map_get};
+
+import zir.arr.{contains_int, get_int};
+
+import verify.termination_zir_ineq.{
+  AffineArena,
+  affine_arena_as_const_int,
+  affine_arena_materialize_arg,
+  val_models_get,
+};
+
+import verify.termination_zir_theta_maps.{
+  arr_writes_get,
+  bool_preds_get,
+  monotone_vals_get,
+  slot_origin_get,
+  slot_updates_insert,
+};
+
+import verify.termination_zir_theta_types.{
+  ArrWriteEntry,
+  BoolPred,
+  FixStopPair,
+  JoinDep,
+  SlotUpdateEntry,
+  ThetaContPath,
+  ThetaFrame,
+  ThetaSlot,
+  ThetaSlotUpdate,
+  canonical_val,
+  theta_slot_contains,
+  theta_slot_eq,
+};
+
+/// Result of [apply_pred_assumption]: extended linear guards and fixpoint stop pairs.
+///
+/// ## Fields
+/// - [guards]: updated path guards.
+/// - [fix_stops]: updated fixpoint stop pairs.
+struct ApplyPredRes { guards: [LinearIneq], fix_stops: [FixStopPair] }
+
+/// Optional [ThetaContPath] returned by [finalize_theta_leaf].
+///
+/// ## Fields
+/// - [has]: `true` when continuation is reachable (not statically `false`).
+/// - [val]: extracted continuation path when [has] is `true`.
+struct OptThetaContPath { has: bool, val: ThetaContPath }
+
+/// Stack entry used by iterative [apply_pred_assumption].
+///
+/// ## Fields
+/// - [pred]: predicate sub-tree.
+/// - [is_true]: assumed truth polarity.
+local struct PredWorkItem { pred: BoolPred, is_true: bool }
+
+/// Pops the last element from a [PredWorkItem] array.
+///
+/// ## Params
+/// - [stk]: active work stack.
+///
+/// ## Returns
+/// Prefix array of length `max(0, stk.len - 1)`.
+local pop_pred_work(stk: [PredWorkItem]) -> [PredWorkItem] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    def_w = PredWorkItem(pred: #bpUnknown, is_true: false);
+    loop i {
+      initial .out: [PredWorkItem] = [];
+      while i < n - 1;
+      out' = out.push(stk[i] else #outOfBounds -> def_w);
+    }.out
+  }
+}
+
+/// Iteratively extracts linear guards and fixpoint stop assumptions from [pred] under polarity
+/// [assumed_true].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta_check.rs::apply_pred_assumption`.
+///
+/// ## Params
+/// - [pred]: symbolic boolean predicate.
+/// - [assumed_true]: `true` for the taken branch / continuation, `false` for negation.
+/// - [guards]: existing linear path guards.
+/// - [fix_stops]: existing fixpoint continuation stop assumptions.
+///
+/// ## Returns
+/// [ApplyPredRes] carrying the extended guards and fixpoint stop pairs.
+apply_pred_assumption(
+  pred: BoolPred,
+  assumed_true: bool,
+  guards: [LinearIneq],
+  fix_stops: [FixStopPair],
+) -> ApplyPredRes {
+  def_w = PredWorkItem(pred: #bpUnknown, is_true: false);
+  def_p: BoolPred = #bpUnknown;
+  st = loop {
+    initial .gs = guards;
+    initial .fs = fix_stops;
+    initial stk = [PredWorkItem(pred:, is_true: assumed_true)];
+    while stk.len > 0;
+    top = stk[stk.len - 1] else #outOfBounds -> def_w;
+    rest = pop_pred_work(stk);
+    match top.pred {
+      #bpNot(inner) -> {
+        stk' = rest.push(PredWorkItem(pred: inner, is_true: !top.is_true));
+      },
+      #bpAnd(parts) -> if top.is_true {
+        stk' = loop i {
+          initial .s = rest;
+          while i < parts.len;
+          p: BoolPred = parts[i] else #outOfBounds -> def_p;
+          s' = s.push(PredWorkItem(pred: p, is_true: true));
+        }.s;
+      } else {
+        stk' = rest;
+      },
+      #bpFixEq(slot, new_v) -> {
+        if !top.is_true {
+          fs' = fs.push(FixStopPair(slot:, new_v:));
+        };
+        stk' = rest;
+      },
+      #bpCmp(pair) -> {
+        gs' = gs.push(if top.is_true then pair.true_ineq else pair.false_ineq);
+        stk' = rest;
+      },
+      _ -> {
+        stk' = rest;
+      },
+    };
+  };
+  ApplyPredRes(guards: st.gs, fix_stops: st.fs)
+}
+
+/// Filters [raw_fix_stops] to slots whose returned next value actually equals `new_v`.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta_check.rs::ground_fix_stops`.
+///
+/// ## Params
+/// - [frame]: active `Theta` frame.
+/// - [results]: region exit results `[cont, next_p0, ...]`.
+/// - [raw_fix_stops]: ungrounded `new != old` pairs collected along the path.
+///
+/// ## Returns
+/// Deduplicated grounded [ThetaSlot] list.
+local ground_fix_stops(frame: ThetaFrame, results: [int], raw_fix_stops: [FixStopPair]) -> [ThetaSlot] {
+  def_fp = FixStopPair(slot: #tsParam(0), new_v: -1);
+  loop i {
+    initial .out: [ThetaSlot] = [];
+    while i < raw_fix_stops.len;
+    fp = raw_fix_stops[i] else #outOfBounds -> def_fp;
+    matched = match fp.slot {
+      #tsParam(j) -> {
+        ridx = 1 + j;
+        if ridx >= 0 && ridx < results.len {
+          canonical_val(frame, get_int(results, ridx, -1)) == fp.new_v
+        } else { false }
+      },
+      #tsArraySlot(param, index) -> {
+        ridx = 1 + param;
+        if ridx >= 0 && ridx < results.len {
+          arr_v = get_int(results, ridx, -1);
+          ow = arr_writes_get(frame.arr_writes, arr_v, index);
+          ow.has && canonical_val(frame, ow.val) == fp.new_v
+        } else { false }
+      },
+    };
+    if matched && !theta_slot_contains(out, fp.slot) {
+      out' = out.push(fp.slot);
+    };
+  }.out
+}
+
+/// Classifies one RHS operand [vid] of a monotone fixpoint join or overwrite.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta_check.rs::classify_join_dep`.
+///
+/// ## Params
+/// - [frame]: active `Theta` frame.
+/// - [arena]: affine expression arena.
+/// - [vid]: operand SSA value id.
+///
+/// ## Returns
+/// [JoinDep] classification (`#jdOuterOrConst`, `#jdParam`, or `#jdNonInvariant`).
+local classify_join_dep(frame: ThetaFrame, arena: AffineArena, vid: int) -> JoinDep {
+  is_const = {
+    om = val_models_get(frame.models, vid);
+    om.has && affine_arena_as_const_int(arena, om.val).has
+  };
+  if !contains_int(frame.local_vals, vid) || is_const { #jdOuterOrConst } else {
+    os = slot_origin_get(frame.slot_origin, vid);
+    if os.has { match os.val { #tsParam(p) -> #jdParam(p), _ -> #jdNonInvariant } } else { #jdNonInvariant }
+  }
+}
+
+/// Records the abstract [ThetaSlotUpdate] of [slot] from next-iteration value [val_v].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta_check.rs::record_slot_update`.
+///
+/// ## Params
+/// - [frame]: active `Theta` frame.
+/// - [arena]: affine expression arena.
+/// - [slot]: target carried slot.
+/// - [val_v]: next-iteration SSA value id.
+/// - [slot_updates]: existing slot-update table.
+///
+/// ## Returns
+/// Updated slot-update table.
+local record_slot_update(
+  frame: ThetaFrame,
+  arena: AffineArena,
+  slot: ThetaSlot,
+  val_v: int,
+  slot_updates: [SlotUpdateEntry],
+) -> [SlotUpdateEntry] {
+  omv = monotone_vals_get(frame.monotone_vals, val_v);
+  if omv.has && theta_slot_eq(omv.val.slot, slot) {
+    classified = loop i {
+      initial .out: [JoinDep] = [];
+      while i < omv.val.deps.len;
+      dep_v = get_int(omv.val.deps, i, -1);
+      out' = out.push(classify_join_dep(frame, arena, dep_v));
+    }.out;
+    upd: ThetaSlotUpdate = if omv.val.is_overwrite { #tsuDeterministicOverwrite(classified) } else {
+      #tsuMonotoneJoin(classified)
+    };
+    slot_updates_insert(slot_updates, slot, upd)
+  } else {
+    om = val_models_get(frame.models, val_v);
+    if om.has {
+      slot_updates_insert(slot_updates, slot, #tsuExpr(affine_arena_materialize_arg(arena, om.val)))
+    } else { slot_updates_insert(slot_updates, slot, #tsuUnknown) }
+  }
+}
+
+/// Updates [slot_updates] for all constant-index array writes attached to [next_v].
+///
+/// ## Params
+/// - [frame]: active `Theta` frame.
+/// - [arena]: affine expression arena.
+/// - [param_j]: loop parameter index `j`.
+/// - [next_v]: returned array SSA value id for parameter `j`.
+/// - [slot_updates]: active slot-update table.
+///
+/// ## Returns
+/// Updated slot-update table.
+local collect_arr_slot_updates(
+  frame: ThetaFrame,
+  arena: AffineArena,
+  param_j: int,
+  next_v: int,
+  slot_updates: [SlotUpdateEntry],
+) -> [SlotUpdateEntry] {
+  def_aw = ArrWriteEntry(arr_vid: -1, index: -1, val_vid: -1);
+  loop i {
+    initial .su = slot_updates;
+    while i < frame.arr_writes.len;
+    aw = frame.arr_writes[i] else #outOfBounds -> def_aw;
+    if aw.arr_vid == next_v {
+      aslot: ThetaSlot = #tsArraySlot(param_j, aw.index);
+      os = slot_origin_get(frame.slot_origin, aw.val_vid);
+      if os.has && theta_slot_eq(os.val, aslot) {
+        su' = slot_updates_insert(su, aslot, #tsuInvariant);
+      } else {
+        su' = record_slot_update(frame, arena, aslot, aw.val_vid, su);
+      };
+    };
+  }.su
+}
+
+/// Finalizes one leaf region of a `Theta` body into a [ThetaContPath] when continuation is not statically
+/// `ConstVal::Bool(false)`.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta_check.rs::finalize_theta_leaf`.
+///
+/// ## Params
+/// - [frame]: completed path frame.
+/// - [arena]: affine expression arena.
+/// - [results]: region exit results `[cont, next_p0, ...]`.
+/// - [param_count]: number of `Theta` loop parameters.
+///
+/// ## Returns
+/// [OptThetaContPath] carrying the continuation summary, or `has: false` when dead.
+finalize_theta_leaf(
+  frame: ThetaFrame,
+  arena: AffineArena,
+  results: [int],
+  param_count: int,
+) -> OptThetaContPath {
+  def_path = ThetaContPath(
+    cont_guards: [],
+    cont_fix_stops: [],
+    slot_updates: [],
+    slot_var: [],
+    inv_params: [],
+    preserved_arr_params: [],
+    outer_inv_vars: [],
+  );
+  if results.len == 0 { OptThetaContPath(has: false, val: def_path) } else {
+    cont_vid = get_int(results, 0, -1);
+    cont_pred = bool_preds_get(frame.bool_preds, cont_vid);
+    is_false = match cont_pred { #bpConst(b) -> !b, _ -> false };
+    if is_false { OptThetaContPath(has: false, val: def_path) } else {
+      applied = apply_pred_assumption(cont_pred, true, frame.guards, frame.fix_stops);
+      st = loop j {
+        initial .su: [SlotUpdateEntry] = [];
+        initial .inv: [int] = [];
+        initial .pres_arr: [int] = [];
+        while j < param_count;
+        ridx = 1 + j;
+        if ridx < results.len {
+          next_v = get_int(results, ridx, -1);
+          ab = int_map_get(frame.arr_base, next_v) else #notFound -> -1;
+          if ab == j && !contains_int(pres_arr, j) {
+            pres_arr' = pres_arr.push(j);
+          };
+          slot: ThetaSlot = #tsParam(j);
+          os = slot_origin_get(frame.slot_origin, next_v);
+          om = val_models_get(frame.models, next_v);
+          is_same_param = om.has && match om.val { #vmParam(p) -> p == j, _ -> false };
+          is_inv = os.has && theta_slot_eq(os.val, slot) || is_same_param;
+          su1 = if is_inv { slot_updates_insert(su, slot, #tsuInvariant) } else {
+            record_slot_update(frame, arena, slot, next_v, su)
+          };
+          if is_inv && !contains_int(inv, j) {
+            inv' = inv.push(j);
+          };
+          su' = collect_arr_slot_updates(frame, arena, j, next_v, su1);
+        };
+      };
+      stops = ground_fix_stops(frame, results, applied.fix_stops);
+      OptThetaContPath(
+        has: true,
+        val: ThetaContPath(
+          cont_guards: applied.guards,
+          cont_fix_stops: stops,
+          slot_updates: st.su,
+          slot_var: frame.slot_var,
+          inv_params: st.inv,
+          preserved_arr_params: st.pres_arr,
+          outer_inv_vars: frame.outer_inv_vars,
+        ),
+      )
+    }
+  }
+}

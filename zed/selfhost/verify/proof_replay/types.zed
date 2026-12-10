@@ -1,0 +1,354 @@
+//! Core data types and constants for canonical `zed.proof` artifacts and replay errors.
+//!
+//! Mirrors: crates/zed-verify/src/proof_replay/types.rs and the normative constants from
+//! `crates/zed-verify/src/proof_replay.rs`, including `WitnessKind` (`1..=8`), `ProofCacheKey`,
+//! `WitnessBlock`, `ProofSubjectBinding`, `ZedProofArtifact`, `ProofPinLine`, `ReplayReport`, and fail-closed
+//! `ReplayError`.
+
+import hash.digest.{Digest, digest_eq};
+
+import hash.hasher.{hasher_new};
+
+import verify.cert_error.{CertError};
+
+import verify.grade.{Grade};
+
+/// Kind tag of a canonical [ZedProofArtifact] inside `b"ZEDVCERT"` (`11`).
+///
+/// ## Returns
+/// `11`.
+kind_proof_artifact() -> int = 11;
+
+/// Framed `Domain::Cert` BLAKE3 tag for [ZedProofArtifact].
+///
+/// ## Returns
+/// `"zed.verify.proof_replay.artifact.v1"`.
+proof_artifact_hash_tag() -> Utf8String = "zed.verify.proof_replay.artifact.v1";
+
+/// Framed `Domain::Cert` BLAKE3 tag for [ProofCacheKey].
+///
+/// ## Returns
+/// `"zed.verify.proof_replay.cache_key.v1"`.
+proof_cache_key_hash_tag() -> Utf8String = "zed.verify.proof_replay.cache_key.v1";
+
+/// Framed `Domain::Cert` BLAKE3 tag for content-addressed [WitnessBlock] entries.
+///
+/// ## Returns
+/// `"zed.verify.proof_replay.witness.v1"`.
+witness_block_hash_tag() -> Utf8String = "zed.verify.proof_replay.witness.v1";
+
+/// Canonical text format header for serialized `zed.proof` artifacts.
+///
+/// ## Returns
+/// `"zed.proof v1"`.
+proof_artifact_text_header() -> Utf8String = "zed.proof v1";
+
+/// Current tiny-TCB proof kernel version encoded into every [ProofCacheKey] (`1`).
+///
+/// ## Returns
+/// `1`.
+proof_kernel_version() -> int = 1;
+
+/// Hard ceiling on subject bindings in one [ZedProofArtifact] (`65_536`).
+///
+/// ## Returns
+/// `65536`.
+max_proof_subjects() -> int = 65536;
+
+/// Hard ceiling on witness blocks in one [ZedProofArtifact] (`65_536`).
+///
+/// ## Returns
+/// `65536`.
+max_proof_witnesses() -> int = 65536;
+
+/// Hard ceiling on `@decides` or `interface` signature digests per [ProofCacheKey] (`4_096`).
+///
+/// ## Returns
+/// `4096`.
+max_key_digests() -> int = 4096;
+
+/// Hard ceiling on one encoded witness payload in bytes (`16 MiB`).
+///
+/// ## Returns
+/// `16777216`.
+max_witness_payload_bytes() -> int = 16777216;
+
+/// Hard ceiling on package identifier byte length in a `zed.pins` `proof` line (`256`).
+///
+/// ## Returns
+/// `256`.
+max_pin_package_bytes() -> int = 256;
+
+/// Exhaustive set of tiny-TCB witness block kinds carried in `zed.proof`.
+///
+/// ## Variants
+/// - [#proofKernel]: Sealed LCF `ProofTerm` (`1`).
+/// - [#linearCert]: 3-opcode Farkas `LinearWitness` (`2`).
+/// - [#bilinearCert]: Exact sparse bilinear contraction `BilinearCert` (`3`).
+/// - [#fpTaylorCert]: Symbolic Taylor roundoff `FpTaylorCert` (`4`).
+/// - [#costCert]: Symbolic cost / depth / memory `CostCert` (`5`).
+/// - [#traceOrderCert]: DDG Tiers 1-3 `TraceOrderCert` (`6`).
+/// - [#terminationCert]: Lexicographic / Farkas `TerminationCert` (`7`).
+/// - [#combinedOptCert]: Combined `Law` + `Fusion` + `DomainFact` `VerifyCert` (`8`).
+type WitnessKind = #proofKernel
+  | #linearCert
+  | #bilinearCert
+  | #fpTaylorCert
+  | #costCert
+  | #traceOrderCert
+  | #terminationCert
+  | #combinedOptCert;
+
+/// Encodes [kind] into its canonical wire tag (`1..=8`).
+///
+/// ## Params
+/// - [kind]: Witness kind variant.
+///
+/// ## Returns
+/// Wire tag in `1..=8`.
+witness_kind_to_tag(kind: WitnessKind) -> int = match kind {
+  #proofKernel -> 1,
+  #linearCert -> 2,
+  #bilinearCert -> 3,
+  #fpTaylorCert -> 4,
+  #costCert -> 5,
+  #traceOrderCert -> 6,
+  #terminationCert -> 7,
+  #combinedOptCert -> 8,
+};
+
+/// Decodes a canonical wire tag (`1..=8`) into [WitnessKind] via table lookup.
+///
+/// ## Params
+/// - [tag]: Raw wire tag byte.
+///
+/// ## Returns
+/// `#some(WitnessKind)` for `1..=8`, or `#none`.
+witness_kind_from_tag(tag: int) -> #some(WitnessKind) | #none {
+  tbl: [WitnessKind] = [
+    #proofKernel,
+    #linearCert,
+    #bilinearCert,
+    #fpTaylorCert,
+    #costCert,
+    #traceOrderCert,
+    #terminationCert,
+    #combinedOptCert,
+  ];
+  if tag >= 1 && tag <= 8 { #some(tbl[tag - 1] else #outOfBounds -> #proofKernel) } else { #none }
+}
+
+/// Returns the canonical ASCII keyword used in text `zed.proof` artifacts for [kind].
+///
+/// ## Params
+/// - [kind]: Witness kind variant.
+///
+/// ## Returns
+/// Canonical ASCII identifier string.
+witness_kind_as_str(kind: WitnessKind) -> Utf8String = match kind {
+  #proofKernel -> "proof_kernel",
+  #linearCert -> "linear_cert",
+  #bilinearCert -> "bilinear_cert",
+  #fpTaylorCert -> "fptaylor_cert",
+  #costCert -> "cost_cert",
+  #traceOrderCert -> "trace_order_cert",
+  #terminationCert -> "termination_cert",
+  #combinedOptCert -> "combined_opt_cert",
+};
+
+/// Parses a canonical ASCII keyword from a text `zed.proof` artifact.
+///
+/// ## Params
+/// - [s]: Candidate ASCII keyword.
+///
+/// ## Returns
+/// `#some(WitnessKind)` or `#none`.
+witness_kind_parse_str(s: Utf8String) -> #some(WitnessKind) | #none {
+  names = [
+    "proof_kernel",
+    "linear_cert",
+    "bilinear_cert",
+    "fptaylor_cert",
+    "cost_cert",
+    "trace_order_cert",
+    "termination_cert",
+    "combined_opt_cert",
+  ];
+  kinds: [WitnessKind] = [
+    #proofKernel,
+    #linearCert,
+    #bilinearCert,
+    #fpTaylorCert,
+    #costCert,
+    #traceOrderCert,
+    #terminationCert,
+    #combinedOptCert,
+  ];
+  found = loop i {
+    initial idx = -1;
+    while i < 8 && idx < 0;
+    nm = names[i] else #outOfBounds -> "";
+    if nm == s {
+      idx' = i;
+    };
+    idx
+  };
+  if found >= 0 { #some(kinds[found] else #outOfBounds -> #proofKernel) } else { #none }
+}
+
+/// Computes the canonical framed `Domain::Cert` BLAKE3-256 digest of a `(kind, payload)` block.
+///
+/// ## Params
+/// - [kind]: Witness kind.
+/// - [payload]: Canonical encoded witness payload bytes.
+///
+/// ## Returns
+/// 32-byte [Digest] matching `zed_verify::witness_block_digest`.
+witness_block_digest(kind: WitnessKind, payload: [int]) -> Digest {
+  h0 = hasher_new(#cert).write_str(witness_block_hash_tag());
+  h1 = h0.write_tag(witness_kind_to_tag(kind));
+  h1.write_bytes(payload).finish
+}
+
+/// Interface-pinned cache key for caller proof reuse mirroring `ProofCacheKey`.
+///
+/// ## Fields
+/// - [obligation_hash]: Canonical BLAKE3 digest of the checked obligation.
+/// - [proof_kernel_version]: Proof kernel version that checked this obligation.
+/// - [decides_digests]: Strictly ascending deduplicated `@decides` signature digests.
+/// - [interface_digests]: Strictly ascending deduplicated `interface` signature digests.
+struct ProofCacheKey {
+  obligation_hash: Digest,
+  proof_kernel_version: int,
+  decides_digests: [Digest],
+  interface_digests: [Digest],
+}
+
+/// Content-addressed witness block stored inside [ZedProofArtifact] mirroring `WitnessBlock`.
+///
+/// ## Fields
+/// - [witness_digest]: Canonical BLAKE3 digest `witness_block_digest(kind, payload)`.
+/// - [kind]: Tiny-TCB [WitnessKind].
+/// - [payload]: Canonical binary encoding of the underlying certificate.
+struct WitnessBlock { witness_digest: Digest, kind: WitnessKind, payload: [int] }
+
+/// Constructs a content-addressed [WitnessBlock] with its canonical digest.
+///
+/// ## Params
+/// - [kind]: Witness kind.
+/// - [payload]: Encoded certificate bytes.
+///
+/// ## Returns
+/// Content-addressed [WitnessBlock].
+witness_block_new(kind: WitnessKind, payload: [int]) -> WitnessBlock = WitnessBlock(
+  witness_digest: witness_block_digest(kind, payload),
+  kind:,
+  payload:,
+);
+
+/// Returns `true` iff `block.witness_digest` matches `witness_block_digest(block.kind, block.payload)`.
+///
+/// ## Params
+/// - [block]: Candidate [WitnessBlock].
+///
+/// ## Returns
+/// `true` iff the digest header binds the kind and payload bytes.
+witness_block_verify_digest(block: WitnessBlock) -> bool = digest_eq(
+  block.witness_digest,
+  witness_block_digest(block.kind, block.payload),
+);
+
+/// Decoupled binding mapping a subject digest and cache key to a witness block.
+///
+/// ## Fields
+/// - [subject_digest]: Canonical digest of the verified subject.
+/// - [cache_key]: Interface-pinned [ProofCacheKey].
+/// - [witness_digest]: Referenced [WitnessBlock] digest.
+struct ProofSubjectBinding { subject_digest: Digest, cache_key: ProofCacheKey, witness_digest: Digest }
+
+/// Canonically sorted `zed.proof` artifact mirroring `ZedProofArtifact`.
+///
+/// ## Fields
+/// - [kernel_version]: Proof kernel version that emitted this artifact.
+/// - [subjects]: Strictly ascending [ProofSubjectBinding] list by `subject_digest`.
+/// - [witnesses]: Strictly ascending deduplicated [WitnessBlock] list by `witness_digest`.
+struct ZedProofArtifact { kernel_version: int, subjects: [ProofSubjectBinding], witnesses: [WitnessBlock] }
+
+/// Parsed `proof <64-lowercase-hex> <pkg>` pin line from `zed.pins`.
+///
+/// ## Fields
+/// - [digest]: Expected BLAKE3 digest of the pinned `zed.proof` artifact.
+/// - [package]: Pinned package identifier.
+struct ProofPinLine { digest: Digest, package: Utf8String }
+
+/// Verified audit entry for one subject inside a [ReplayReport].
+///
+/// ## Fields
+/// - [subject_digest]: Verified subject digest.
+/// - [cache_key_digest]: Canonical digest of the subject's [ProofCacheKey].
+/// - [witness_digest]: Digest of the replayed [WitnessBlock].
+/// - [kind]: Dispatched [WitnessKind].
+/// - [grade]: Achieved independent [Grade].
+struct VerifiedSubjectSummary {
+  subject_digest: Digest,
+  cache_key_digest: Digest,
+  witness_digest: Digest,
+  kind: WitnessKind,
+  grade: Grade,
+}
+
+/// Audit summary returned by `verify_proof_artifact_replay_only` mirroring `ReplayReport`.
+///
+/// ## Fields
+/// - [grade]: Minimum achieved [Grade] across all replayed subjects.
+/// - [artifact_digest]: Canonical BLAKE3 digest of the verified [ZedProofArtifact].
+/// - [verified_subjects]: Per-subject summaries matching `artifact.subjects`.
+/// - [verified_witnesses]: Number of distinct verified witness blocks.
+/// - [reused_witness_blocks]: Number of subject bindings sharing a deduplicated block.
+struct ReplayReport {
+  grade: Grade,
+  artifact_digest: Digest,
+  verified_subjects: [VerifiedSubjectSummary],
+  verified_witnesses: int,
+  reused_witness_blocks: int,
+}
+
+/// Fail-closed rejection reasons for `zed.proof` decoding, pin checking, and replay.
+///
+/// ## Variants
+/// - [#unsupportedKernelVersion]: `(expected, found)`.
+/// - [#unsortedSubjects]: `(index)`.
+/// - [#duplicateSubject]: `(subject)`.
+/// - [#unsortedWitnesses]: `(index)`.
+/// - [#duplicateWitness]: `(witness)`.
+/// - [#nonCanonicalCacheKey]: `(subject)`.
+/// - [#witnessDigestMismatch]: `(expected, found)`.
+/// - [#missingWitness]: `(subject, witness)`.
+/// - [#unreferencedWitness]: `(witness)`.
+/// - [#missingExpectedSubject]: `(subject)`.
+/// - [#pinMismatch]: `(package, expected, found)`.
+/// - [#invalidPinFormat]: `(detail)`.
+/// - [#missingReplayContext]: `(subject, kind)`.
+/// - [#subjectMismatch]: `(subject, kind, detail)`.
+/// - [#witnessDecode]: `(witness, kind, detail)`.
+/// - [#witnessVerifyFailed]: `(subject, kind, detail)`.
+/// - [#codec]: `(cert_error)`.
+/// - [#textParse]: `(line, detail)`.
+type ReplayError = #unsupportedKernelVersion(int, int)
+  | #unsortedSubjects(int)
+  | #duplicateSubject(Digest)
+  | #unsortedWitnesses(int)
+  | #duplicateWitness(Digest)
+  | #nonCanonicalCacheKey(Digest)
+  | #witnessDigestMismatch(Digest, Digest)
+  | #missingWitness(Digest, Digest)
+  | #unreferencedWitness(Digest)
+  | #missingExpectedSubject(Digest)
+  | #pinMismatch(Utf8String, Digest, Digest)
+  | #invalidPinFormat(Utf8String)
+  | #missingReplayContext(Digest, WitnessKind)
+  | #subjectMismatch(Digest, WitnessKind, Utf8String)
+  | #witnessDecode(Digest, WitnessKind, Utf8String)
+  | #witnessVerifyFailed(Digest, WitnessKind, Utf8String)
+  | #codec(CertError)
+  | #textParse(int, Utf8String);

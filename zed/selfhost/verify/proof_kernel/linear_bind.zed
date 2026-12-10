@@ -1,0 +1,375 @@
+//! Hypothesis/goal binding for `#domain`, `#cases`, `#eval`, and `#induction`.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/linear_bind.rs together with
+//! `verify.proof_kernel.linear_affine`. Ensures every `#domain` premise and goal binds strictly to active
+//! hypotheses and the current goal, and verifies range/membership hypotheses for finite-domain `#eval`,
+//! `#cases`, and `#induction` guards.
+
+import verify.proof_kernel.error.{ProofError};
+
+import verify.proof_kernel.expr.{ProofExpr, ProofVal, expr_bool, expr_var};
+
+import verify.proof_kernel.expr_ops.{expr_eq, val_eq};
+
+import verify.proof_kernel.hash.{val_digest};
+
+import verify.proof_kernel.linear_rows.{collect_hyp_linear_rows, ineq_set_contains, prop_to_single_ineq};
+
+import intern.interner.{SymId};
+
+import verify.farkas.{verify_farkas};
+
+import verify.linear.{FarkasCert, LinearIneq, LinearProblem, domain_tag, ineq_const, ineq_eq};
+
+/// Single hash-bucket wrapper holding distinct [ProofVal] entries sharing a digest key.
+///
+/// ## Fields
+/// - [elems]: Distinct ground values in this bucket.
+struct ValBucket { elems: [ProofVal] }
+
+/// Collision-safe bucketed set of ground [ProofVal] values keyed by canonical BLAKE3 hex.
+///
+/// ## Fields
+/// - [buckets]: Map from 64-char hex digest of [val_digest] to a [ValBucket].
+/// - [count]: Total distinct elements stored.
+struct ValSet { buckets: Map(Utf8String, ValBucket), count: int }
+
+/// Creates an empty [ValSet].
+///
+/// ## Returns
+/// Fresh empty [ValSet].
+val_set_empty() -> ValSet = ValSet(buckets: Map(), count: 0);
+
+/// Checks whether [val] is structurally present in [set] using exact [val_eq].
+///
+/// ## Params
+/// - [set]: Bucketed value set.
+/// - [val]: Candidate [ProofVal].
+///
+/// ## Returns
+/// `true` iff an equal [ProofVal] is present.
+val_set_contains(set: ValSet, val: ProofVal) -> bool {
+  key = val_digest(val).to_hex;
+  match set.buckets.get(key) {
+    #notFound -> false,
+    bucket -> loop i {
+      initial found = false;
+      while i < bucket.elems.len && !found;
+      cand = bucket.elems[i] else #outOfBounds -> #bool(false);
+      if val_eq(cand, val) {
+        found' = true;
+      };
+      found
+    },
+  }
+}
+
+/// Inserts [val] into [set] when absent, keeping [ValSet::count] exact.
+///
+/// ## Params
+/// - [set]: Current [ValSet].
+/// - [val]: Value to insert.
+///
+/// ## Returns
+/// Updated [ValSet].
+val_set_insert(set: ValSet, val: ProofVal) -> ValSet = if val_set_contains(set, val) { set } else {
+  key = val_digest(val).to_hex;
+  next_b = match set.buckets.get(key) {
+    #notFound -> ValBucket(elems: [val]),
+    bucket -> ValBucket(elems: bucket.elems.push(val)),
+  };
+  ValSet(buckets: set.buckets.set(key, next_b), count: set.count + 1)
+};
+
+/// Verifies a `#domain` proof step by binding `problem.premises` and `problem.goal`.
+///
+/// Mirrors `proof_kernel::linear_bind::verify_domain_step`: validates that every variable has `#int` domain
+/// with unique symbols, every premise row is entailed by [hyps], any declared linear goal matches [goal], and
+/// [verify_farkas] accepts [cert].
+///
+/// ## Params
+/// - [var_map]: Mapping from linear variable index `0..problem.domains.len` to [SymId].
+/// - [problem]: Linear constraint system.
+/// - [cert]: 3-opcode Farkas / Gomory-Chvatal contradiction certificate.
+/// - [hyps]: Active scoped hypotheses.
+/// - [goal]: Current goal proposition.
+///
+/// ## Returns
+/// `#ok` on acceptance or `#err(ProofError)` on any binding or replay rejection.
+verify_domain_step(
+  var_map: [SymId],
+  problem: LinearProblem,
+  cert: FarkasCert,
+  hyps: [ProofExpr],
+  goal: ProofExpr,
+) -> #ok | #err(ProofError) = if var_map.len != problem.domains.len { #err(#domainInvalidVarMap) } else {
+  // Validate every variable is `#int` and symbols are pairwise distinct.
+  vm = loop idx {
+    initial var_to_idx: Map(int, int) = Map();
+    initial ok = true;
+    while idx < var_map.len && ok;
+    sym = var_map[idx] else #outOfBounds -> SymId(raw: -1);
+    dom = problem.domains[idx] else #outOfBounds -> #ratDom;
+    if domain_tag(dom) != 0 || var_to_idx.contains(sym.raw) {
+      ok' = false;
+    } else {
+      var_to_idx' = var_to_idx.set(sym.raw, idx);
+    };
+    {
+      .ok = ok;
+      .var_to_idx = var_to_idx;
+    }
+  };
+  if !vm.ok { #err(#domainInvalidVarMap) } else {
+    // Collect all canonical linear rows justified by active hypotheses.
+    hyp_rows = loop i {
+      initial rows: Map(Utf8String, [LinearIneq]) = Map();
+      while i < hyps.len;
+      h = hyps[i] else #outOfBounds -> expr_bool(false);
+      rows' = collect_hyp_linear_rows(h, vm.var_to_idx, rows);
+      rows
+    };
+    missing = loop i {
+      initial bad = -1;
+      while i < problem.premises.len && bad < 0;
+      p = problem.premises[i] else #outOfBounds -> ineq_const(0);
+      if !ineq_set_contains(hyp_rows, p) {
+        bad' = i;
+      };
+      bad
+    };
+    if missing >= 0 { #err(#domainUnboundPremise(missing)) } else {
+      goal_ok = match problem.goal {
+        #none -> true,
+        #some(pg) -> match prop_to_single_ineq(goal, vm.var_to_idx) {
+          #none -> false,
+          #some(expected) -> ineq_eq(expected, pg),
+        },
+      };
+      if !goal_ok { #err(#domainGoalMismatch) } else {
+        match verify_farkas(problem, cert) { #err(fe) -> #err(#farkas(fe)), #ok(_) -> #ok }
+      }
+    }
+  }
+};
+
+/// Returns `true` when [expr] is the exact integer literal [expected].
+///
+/// ## Params
+/// - [expr]: Candidate expression.
+/// - [expected]: Expected integer value.
+///
+/// ## Returns
+/// `true` iff `expr == #val(#int(expected))`.
+local matches_int_const(expr: ProofExpr, expected: int) -> bool = match expr {
+  #val(v) -> match v { #int(n) -> n == expected, _ -> false },
+  _ -> false,
+};
+
+/// Returns `true` when [expr] states `target >= lo` or `lo <= target`.
+///
+/// ## Params
+/// - [expr]: Candidate bound proposition.
+/// - [target]: Scrutinee expression.
+/// - [lo]: Inclusive lower bound integer.
+///
+/// ## Returns
+/// `true` iff [expr] structurally matches the lower bound.
+local matches_lower_bound(expr: ProofExpr, target: ProofExpr, lo: int) -> bool = match expr {
+  #binary(b) -> match b.op {
+    #ge -> expr_eq(b.lhs, target) && matches_int_const(b.rhs, lo),
+    #le -> expr_eq(b.rhs, target) && matches_int_const(b.lhs, lo),
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Returns `true` when [expr] states `target <= hi` or `hi >= target`.
+///
+/// ## Params
+/// - [expr]: Candidate bound proposition.
+/// - [target]: Scrutinee expression.
+/// - [hi]: Inclusive upper bound integer.
+///
+/// ## Returns
+/// `true` iff [expr] structurally matches the upper bound.
+local matches_upper_bound(expr: ProofExpr, target: ProofExpr, hi: int) -> bool = match expr {
+  #binary(b) -> match b.op {
+    #le -> expr_eq(b.lhs, target) && matches_int_const(b.rhs, hi),
+    #ge -> expr_eq(b.rhs, target) && matches_int_const(b.lhs, hi),
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Checks whether active hypotheses [hyps] justify both `lo <= on` and `on <= hi`.
+///
+/// Mirrors `proof_kernel::linear_bind::hyps_justify_int_range` iteratively across conjunctions.
+///
+/// ## Params
+/// - [hyps]: Active hypotheses in scope.
+/// - [on]: Target scrutinee expression.
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+///
+/// ## Returns
+/// `true` iff both lower and upper bounds appear as top-level conjuncts in [hyps].
+hyps_justify_int_range(hyps: [ProofExpr], on: ProofExpr, lo: int, hi: int) -> bool = loop {
+  initial work = hyps;
+  initial has_lo = false;
+  initial has_hi = false;
+  while work.len > 0 && !(has_lo && has_hi);
+  match work.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, expr) -> {
+      is_and = match expr { #binary(b) -> match b.op { #and -> true, _ -> false }, _ -> false };
+      if is_and {
+        work' = match expr { #binary(b) -> rest.push(b.rhs).push(b.lhs), _ -> rest };
+      } else {
+        work' = rest;
+        if matches_lower_bound(expr, on, lo) {
+          has_lo' = true;
+        };
+        if matches_upper_bound(expr, on, hi) {
+          has_hi' = true;
+        };
+      };
+    },
+  };
+  has_lo && has_hi
+};
+
+/// Extracts `#val(v)` from [expr], or returns `#none`.
+///
+/// ## Params
+/// - [expr]: Candidate literal expression.
+///
+/// ## Returns
+/// `#some(ProofVal)` or `#none`.
+local extract_val(expr: ProofExpr) -> #some(ProofVal) | #none = match expr {
+  #val(v) -> #some(v),
+  _ -> #none,
+};
+
+/// Checks whether [expr] is a non-empty disjunction of `(on == v)` with every `v` in [allowed_vals].
+///
+/// ## Params
+/// - [expr]: Candidate membership disjunction.
+/// - [on]: Target scrutinee expression.
+/// - [allowed_vals]: Allowed finite [ValSet].
+///
+/// ## Returns
+/// `true` iff every disjunct constrains [on] to a value in [allowed_vals].
+local is_val_membership_disjunction(expr: ProofExpr, on: ProofExpr, allowed_vals: ValSet) -> bool = loop {
+  initial disjuncts: [ProofExpr] = [expr];
+  initial saw_any = false;
+  initial ok = true;
+  while disjuncts.len > 0 && ok;
+  match disjuncts.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, node) -> match node {
+      #binary(b) -> match b.op {
+        #or -> {
+          disjuncts' = rest.push(b.rhs).push(b.lhs);
+        },
+        #eq -> {
+          disjuncts' = rest;
+          val_opt = if expr_eq(b.lhs, on) { extract_val(b.rhs) } else if expr_eq(b.rhs, on) {
+            extract_val(b.lhs)
+          } else { #none };
+          match val_opt {
+            #some(v) -> if val_set_contains(allowed_vals, v) {
+              saw_any' = true;
+            } else {
+              ok' = false;
+            },
+            #none -> {
+              ok' = false;
+            },
+          };
+        },
+        _ -> {
+          disjuncts' = rest;
+          ok' = false;
+        },
+      },
+      _ -> {
+        disjuncts' = rest;
+        ok' = false;
+      },
+    },
+  };
+  ok && saw_any
+};
+
+/// Checks whether active [hyps] contain a disjunction constraining [on] to [allowed_vals].
+///
+/// Mirrors `proof_kernel::linear_bind::hyps_justify_finite_vals`.
+///
+/// ## Params
+/// - [hyps]: Active scoped hypotheses.
+/// - [on]: Target expression.
+/// - [allowed_vals]: Permitted finite [ValSet].
+///
+/// ## Returns
+/// `true` iff a top-level conjunct in [hyps] justifies finite membership in [allowed_vals].
+hyps_justify_finite_vals(hyps: [ProofExpr], on: ProofExpr, allowed_vals: ValSet) -> bool = loop {
+  initial work = hyps;
+  initial justified = false;
+  while work.len > 0 && !justified;
+  match work.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, expr) -> {
+      is_and = match expr { #binary(b) -> match b.op { #and -> true, _ -> false }, _ -> false };
+      if is_and {
+        work' = match expr { #binary(b) -> rest.push(b.rhs).push(b.lhs), _ -> rest };
+      } else {
+        work' = rest;
+        if is_val_membership_disjunction(expr, on, allowed_vals) {
+          justified' = true;
+        };
+      };
+    },
+  };
+  justified
+};
+
+/// Checks whether active [hyps] contain a disjunction constraining [on] to [allowed_atoms].
+///
+/// Mirrors `proof_kernel::linear_bind::hyps_justify_finite_atoms`.
+///
+/// ## Params
+/// - [hyps]: Active scoped hypotheses.
+/// - [on]: Target scrutinee expression.
+/// - [allowed_atoms]: Atom symbol list.
+///
+/// ## Returns
+/// `true` iff [hyps] justifies finite atom membership.
+hyps_justify_finite_atoms(hyps: [ProofExpr], on: ProofExpr, allowed_atoms: [SymId]) -> bool {
+  allowed_vals = loop i {
+    initial acc = val_set_empty();
+    while i < allowed_atoms.len;
+    a = allowed_atoms[i] else #outOfBounds -> SymId(raw: 0);
+    acc' = val_set_insert(acc, #atom(a));
+    acc
+  };
+  hyps_justify_finite_vals(hyps, on, allowed_vals)
+}
+
+/// Returns `true` when [expr] expresses the non-negativity guard `on >= 0` or `0 <= on`.
+///
+/// Mirrors `proof_kernel::linear_bind::is_nonneg_guard`.
+///
+/// ## Params
+/// - [expr]: Candidate guard expression.
+/// - [on]: Induction variable symbol.
+///
+/// ## Returns
+/// `true` iff [expr] matches `on >= 0` or `0 <= on`.
+is_nonneg_guard(expr: ProofExpr, on: SymId) -> bool = matches_lower_bound(expr, expr_var(on), 0);

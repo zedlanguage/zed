@@ -1,0 +1,307 @@
+//! Monomial-level multi-variable asymptotic (`O`, `o`) dominance relations.
+//!
+//! Mirrors: crates/zed-verify/src/cost_cert/dominance.rs (Big-O and Little-o monomial helpers). All queries
+//! operate via sorted factor scans and binary search with zero intermediate heap allocations.
+
+import verify.cost_cert.expr.{CostExpr, cost_term_default};
+
+import verify.cost_cert.expr_mono.{CostMonomial, cost_monomial_is_const};
+
+import verify.cost_cert.expr_var.{ExpFactor, SizeVar, VarFactor, max_mono_factors, size_var_cmp, size_var_eq};
+
+import verify.codec_int.{int_cmp};
+
+/// Per-variable growth comparison of `target` against `derived` on one [SizeVar].
+///
+/// ## Variants
+/// - [#fail]: `target` fails to dominate `derived` on this variable.
+/// - [#equal]: `target` and `derived` share the same growth class on this variable.
+/// - [#strict]: `target` strictly dominates `derived` ($\text{derived}/\text{target} \to 0$).
+type VarDom = #fail | #equal | #strict;
+
+/// Returns `true` iff every factor list of [m] is within `max_mono_factors()` (`32`).
+///
+/// ## Params
+/// - [m]: monomial to check.
+///
+/// ## Returns
+/// `true` when all three factor lengths are `<= 32`.
+mono_factors_bounded(m: CostMonomial) -> bool {
+  cap = max_mono_factors();
+  m.poly.len <= cap && m.logs.len <= cap && m.exps.len <= cap
+}
+
+/// Returns `true` iff [expr] is `#unbounded` or every term's monomial is factor-bounded.
+///
+/// ## Params
+/// - [expr]: cost expression to check.
+///
+/// ## Returns
+/// `true` when every monomial respects `max_mono_factors()`.
+expr_factors_bounded(expr: CostExpr) -> bool = match expr {
+  #unbounded -> true,
+  #sum(ts) -> {
+    def_t = cost_term_default();
+    loop i {
+      initial .ok = true;
+      while i < ts.len && ok;
+      t = ts[i] else #outOfBounds -> def_t;
+      if !mono_factors_bounded(t.monomial) {
+        ok' = false;
+      };
+    }.ok
+  },
+};
+
+/// Binary-searches sorted [list] for the exponent of [v], returning `0` when absent.
+///
+/// Mirrors `poly_exp_for` in `crates/zed-verify/src/cost_cert/dominance.rs`.
+///
+/// ## Params
+/// - [list]: strictly ascending [VarFactor] array.
+/// - [v]: target size variable.
+///
+/// ## Returns
+/// Exponent of [v] if present, otherwise `0`.
+poly_exp_for(list: [VarFactor], v: SizeVar) -> int {
+  def_vf = VarFactor(var: #param(0), exp: 0);
+  loop {
+    initial lo = 0;
+    initial hi = list.len;
+    initial .found = 0;
+    initial done = false;
+    while !done && lo < hi;
+    mid = lo + (hi - lo) div 2;
+    f = list[mid] else #outOfBounds -> def_vf;
+    c = size_var_cmp(f.var, v);
+    if c == 0 {
+      found' = f.exp;
+      done' = true;
+    } else if c < 0 {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.found
+}
+
+/// Finds the largest index `<= start` in [exps] whose variable equals [v], or `-1`.
+///
+/// ## Params
+/// - [exps]: exponential factor array.
+/// - [start]: starting reverse scan index.
+/// - [v]: size variable to match.
+///
+/// ## Returns
+/// Matching index in `0..=start`, or `-1` when none exists.
+local prev_exp_for_var(exps: [ExpFactor], start: int, v: SizeVar) -> int {
+  def_ef = ExpFactor(var: #param(0), var_power: 1, base: 2);
+  loop {
+    initial idx = start;
+    initial .res = -1;
+    initial done = false;
+    while !done && idx >= 0;
+    ef = exps[idx] else #outOfBounds -> def_ef;
+    if size_var_eq(ef.var, v) {
+      res' = idx;
+      done' = true;
+    } else {
+      idx' = idx - 1;
+    };
+  }.res
+}
+
+/// Compares exponential growth of [target] vs [derived] on size variable [v].
+///
+/// Scans both exponential lists in reverse (highest `var_power` first) without allocating.
+///
+/// ## Params
+/// - [target]: claimed dominating monomial.
+/// - [derived]: derived monomial.
+/// - [v]: size variable under comparison.
+///
+/// ## Returns
+/// `#strict`, `#fail`, or `#equal` (when exponential tiers match completely).
+local compare_var_exps(target: CostMonomial, derived: CostMonomial, v: SizeVar) -> VarDom {
+  def_ef = ExpFactor(var: #param(0), var_power: 1, base: 2);
+  loop {
+    initial ti = target.exps.len - 1;
+    initial di = derived.exps.len - 1;
+    initial .dom: VarDom = #equal;
+    initial done = false;
+    while !done;
+    nt = prev_exp_for_var(target.exps, ti, v);
+    nd = prev_exp_for_var(derived.exps, di, v);
+    if nt >= 0 && nd < 0 {
+      dom' = #strict;
+      done' = true;
+    } else if nt < 0 && nd >= 0 {
+      dom' = #fail;
+      done' = true;
+    } else if nt < 0 && nd < 0 {
+      done' = true;
+    } else {
+      a = target.exps[nt] else #outOfBounds -> def_ef;
+      b = derived.exps[nd] else #outOfBounds -> def_ef;
+      cp = int_cmp(a.var_power, b.var_power);
+      c = if cp != 0 then cp else int_cmp(a.base, b.base);
+      if c > 0 {
+        dom' = #strict;
+        done' = true;
+      } else if c < 0 {
+        dom' = #fail;
+        done' = true;
+      } else {
+        ti' = nt - 1;
+        di' = nd - 1;
+      };
+    };
+  }.dom
+}
+
+/// Compares [target] vs [derived] growth on a single size variable [v].
+///
+/// Mirrors `compare_var_growth` in `crates/zed-verify/src/cost_cert/dominance.rs`.
+///
+/// ## Params
+/// - [target]: claimed dominating monomial.
+/// - [derived]: derived monomial.
+/// - [v]: size variable under comparison.
+///
+/// ## Returns
+/// [VarDom] classifying dominance on [v].
+compare_var_growth(
+  target: CostMonomial,
+  derived: CostMonomial,
+  v: SizeVar,
+) -> VarDom = match compare_var_exps(target, derived, v) {
+  #strict -> #strict,
+  #fail -> #fail,
+  #equal -> {
+    tp = poly_exp_for(target.poly, v);
+    dp = poly_exp_for(derived.poly, v);
+    if tp > dp { #strict } else if tp < dp { #fail } else {
+      tl = poly_exp_for(target.logs, v);
+      dl = poly_exp_for(derived.logs, v);
+      if tl > dl then #strict else if tl == dl then #equal else #fail
+    }
+  },
+};
+
+/// Checks `compare_var_growth` over all variables in a [VarFactor] list, accumulating strictness.
+///
+/// ## Params
+/// - [target]: claimed dominating monomial.
+/// - [derived]: derived monomial.
+/// - [list]: factor list of [derived] to scan.
+/// - [strict_in]: whether a strict dominance witness was already seen.
+///
+/// ## Returns
+/// `#fail` if any variable fails, `#strict` if any is strict, otherwise `#equal`.
+local scan_var_factors_dom(
+  target: CostMonomial,
+  derived: CostMonomial,
+  list: [VarFactor],
+  strict_in: bool,
+) -> VarDom {
+  def_vf = VarFactor(var: #param(0), exp: 0);
+  st = loop i {
+    initial .failed = false;
+    initial .strict = strict_in;
+    while i < list.len && !failed;
+    f = list[i] else #outOfBounds -> def_vf;
+    d = compare_var_growth(target, derived, f.var);
+    if match d { #fail -> true, _ -> false } {
+      failed' = true;
+    } else if match d { #strict -> true, _ -> false } {
+      strict' = true;
+    };
+  };
+  if st.failed then #fail else if st.strict then #strict else #equal
+}
+
+/// Checks `compare_var_growth` over all variables in an [ExpFactor] list.
+///
+/// ## Params
+/// - [target]: claimed dominating monomial.
+/// - [derived]: derived monomial.
+/// - [list]: exponential factor list of [derived] to scan.
+/// - [strict_in]: whether a strict dominance witness was already seen.
+///
+/// ## Returns
+/// `#fail`, `#strict`, or `#equal`.
+local scan_exp_factors_dom(
+  target: CostMonomial,
+  derived: CostMonomial,
+  list: [ExpFactor],
+  strict_in: bool,
+) -> VarDom {
+  def_ef = ExpFactor(var: #param(0), var_power: 1, base: 2);
+  st = loop i {
+    initial .failed = false;
+    initial .strict = strict_in;
+    while i < list.len && !failed;
+    ef = list[i] else #outOfBounds -> def_ef;
+    d = compare_var_growth(target, derived, ef.var);
+    if match d { #fail -> true, _ -> false } {
+      failed' = true;
+    } else if match d { #strict -> true, _ -> false } {
+      strict' = true;
+    };
+  };
+  if st.failed then #fail else if st.strict then #strict else #equal
+}
+
+/// Zero-allocation check: returns `true` iff $\text{derived} = O(\text{target})$ across all size variables
+/// under the standard positive-size ($v \ge 1$) convention.
+///
+/// Fails closed (`false`) if either monomial exceeds `max_mono_factors()`.
+///
+/// ## Params
+/// - [target]: claimed upper-bound monomial.
+/// - [derived]: derived monomial.
+///
+/// ## Returns
+/// `true` iff `derived = O(target)`.
+monomial_big_o_dominates(target: CostMonomial, derived: CostMonomial) -> bool {
+  if !mono_factors_bounded(target) || !mono_factors_bounded(derived) { false } else {
+    match scan_var_factors_dom(target, derived, derived.poly, false) {
+      #fail -> false,
+      _ -> match scan_var_factors_dom(target, derived, derived.logs, false) {
+        #fail -> false,
+        _ -> match scan_exp_factors_dom(target, derived, derived.exps, false) { #fail -> false, _ -> true },
+      },
+    }
+  }
+}
+
+/// Zero-allocation check: returns `true` iff $\text{derived} = o(\text{target})$ under the standard
+/// positive-size ($v \ge 1$) convention.
+///
+/// Fails closed (`false`) if either monomial exceeds `max_mono_factors()`.
+///
+/// ## Params
+/// - [target]: claimed strict upper-bound monomial.
+/// - [derived]: derived monomial.
+///
+/// ## Returns
+/// `true` iff `derived = o(target)`.
+monomial_little_o_dominates(target: CostMonomial, derived: CostMonomial) -> bool {
+  if !mono_factors_bounded(target) || !mono_factors_bounded(derived) { false } else if cost_monomial_is_const(
+    derived,
+  ) { !cost_monomial_is_const(target) } else {
+    match scan_var_factors_dom(target, derived, derived.poly, false) {
+      #fail -> false,
+      r1 -> {
+        s1 = match r1 { #strict -> true, _ -> false };
+        match scan_var_factors_dom(target, derived, derived.logs, s1) {
+          #fail -> false,
+          r2 -> {
+            s2 = match r2 { #strict -> true, _ -> false };
+            match scan_exp_factors_dom(target, derived, derived.exps, s2) { #strict -> true, _ -> false }
+          },
+        }
+      },
+    }
+  }
+}

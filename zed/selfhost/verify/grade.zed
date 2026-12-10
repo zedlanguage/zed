@@ -1,0 +1,137 @@
+//! Proof-evidence [Grade] lattice, top-level [VerifyError], and [verify_hash_chain].
+//!
+//! Mirrors: crates/zed-verify/src/lib.rs (`Grade`, `VerifyError`, `verify_hash_chain`).
+
+import hash.digest.{Digest, digest_eq};
+
+import zir.error.{ZirError};
+
+import zir.rc_plan.{ZirGraph, zir_graph_content_address, zir_graph_validate};
+
+/// Strength of evidence backing a compiler obligation.
+///
+/// Ordered strictly: `#assumed < #checked < #proved < #axiom`.
+///
+/// ## Variants
+/// - [#assumed]: unproved user waiver (`@assume`).
+/// - [#checked]: checked on finite test or model instances.
+/// - [#proved]: mechanically proved and rechecked.
+/// - [#axiom]: primitive kernel axiom.
+type Grade = #assumed | #checked | #proved | #axiom;
+
+/// Errors reported by [verify_hash_chain].
+///
+/// ## Variants
+/// - [#invalidZir(ZirError)]: input or output ZIR graph failed validation.
+/// - [#initialHashMismatch]: initial certificate hash does not match input graph.
+/// - [#finalHashMismatch]: final certificate hash does not match output graph.
+/// - [#brokenChain(int)]: zero-based step index where hash chain disconnected.
+type VerifyError = #invalidZir(ZirError) | #initialHashMismatch | #finalHashMismatch | #brokenChain(int);
+
+/// Maps [g] to its total-order rank (`0 = #assumed`, `1 = #checked`, `2 = #proved`, `3 = #axiom`).
+///
+/// ## Params
+/// - [g]: evidence grade.
+///
+/// ## Returns
+/// Integer rank in `0..=3`.
+grade_rank(g: Grade) -> int = match g { #assumed -> 0, #checked -> 1, #proved -> 2, #axiom -> 3 };
+
+/// Compares two evidence grades [a] and [b] in the total lattice order.
+///
+/// ## Params
+/// - [a]: first grade.
+/// - [b]: second grade.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+grade_cmp(a: Grade, b: Grade) -> int {
+  ra = grade_rank(a);
+  rb = grade_rank(b);
+  if ra < rb then -1 else if ra > rb then 1 else 0
+}
+
+/// Returns `true` when evidence grade [a] is at least as strong as [b].
+///
+/// ## Params
+/// - [a]: candidate grade.
+/// - [b]: minimum required grade.
+///
+/// ## Returns
+/// `true` iff `grade_rank(a) >= grade_rank(b)`.
+grade_ge(a: Grade, b: Grade) -> bool = grade_rank(a) >= grade_rank(b);
+
+/// Returns the weaker (meet / minimum) of two evidence grades [a] and [b].
+///
+/// ## Params
+/// - [a]: first grade.
+/// - [b]: second grade.
+///
+/// ## Returns
+/// `min(a, b)` in `#assumed < #checked < #proved < #axiom`.
+grade_min(a: Grade, b: Grade) -> Grade = if grade_rank(a) <= grade_rank(b) then a else b;
+
+/// Returns the stronger (join / maximum) of two evidence grades [a] and [b].
+///
+/// ## Params
+/// - [a]: first grade.
+/// - [b]: second grade.
+///
+/// ## Returns
+/// `max(a, b)` in `#assumed < #checked < #proved < #axiom`.
+grade_max(a: Grade, b: Grade) -> Grade = if grade_rank(a) >= grade_rank(b) then a else b;
+
+/// One certificate step `(from, to)` in a content-address hash chain.
+///
+/// ## Fields
+/// - [from]: content address before the step.
+/// - [to]: content address after the step.
+struct HashChainStep { from: Digest, to: Digest }
+
+/// Result of [verify_hash_chain].
+///
+/// ## Variants
+/// - [#hcOk(Grade)]: chain verified; the grade is always `#proved`.
+/// - [#hcErr(VerifyError)]: first failure found.
+type HashChainRes = #hcOk(Grade) | #hcErr(VerifyError);
+
+/// Validates that [before] and [after] are well-formed graphs joined by a contiguous hash chain.
+///
+/// Mirrors `crates/zed-verify/src/lib.rs::verify_hash_chain`: an empty chain requires equal addresses;
+/// otherwise the first step must start at the address of [before], each step must start where the previous
+/// one ended, and the last step must end at the address of [after].
+///
+/// ## Params
+/// - [before]: input graph.
+/// - [after]: output graph.
+/// - [steps]: certificate steps in order.
+///
+/// ## Returns
+/// `#hcOk(#proved)` or `#hcErr(error)`.
+verify_hash_chain(before: ZirGraph, after: ZirGraph, steps: [HashChainStep]) -> HashChainRes {
+  match zir_graph_validate(before) {
+    #err(err) -> #hcErr(#invalidZir(err)),
+    #ok -> match zir_graph_validate(after) {
+      #err(err) -> #hcErr(#invalidZir(err)),
+      #ok -> {
+        start_addr = zir_graph_content_address(before);
+        end_addr = zir_graph_content_address(after);
+        // Walk the chain; `broken` holds the first step index whose `from` breaks continuity.
+        walk = loop index {
+          initial .cursor = start_addr;
+          initial .broken = -1;
+          while broken < 0 && index < steps.len;
+          st = steps[index] else #outOfBounds -> HashChainStep(from: cursor, to: cursor);
+          if digest_eq(st.from, cursor) {
+            cursor' = st.to;
+          } else {
+            broken' = index;
+          };
+        };
+        if walk.broken == 0 { #hcErr(#initialHashMismatch) } else if walk.broken > 0 {
+          #hcErr(#brokenChain(walk.broken))
+        } else if digest_eq(walk.cursor, end_addr) { #hcOk(#proved) } else { #hcErr(#finalHashMismatch) }
+      },
+    },
+  }
+}

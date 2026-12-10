@@ -1,0 +1,121 @@
+//! Typed rejection errors and policy context for Weld fusion verification.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/error.rs across all 31 variants of `FuseCheckError`, together
+//! with `FuseCheckContext` from `crates/zed-verify/src/fuse_check.rs` and the live `RcPlanError` from
+//! `zir.rc_model`. Defining `FuseCheckContext` here keeps the module graph strictly acyclic between
+//! `fuse_check.zed` and its core analysis submodules.
+
+import verify.cert.{BuilderKind, RewriteRule};
+
+import verify.cert_error.{CertError};
+
+import zir.error.{ZirError};
+
+import zir.rc_model.{RcPlanError};
+
+/// Policy context governing independent Weld builder fusion verification.
+///
+/// Mirrors `zed_verify::fuse_check::FuseCheckContext`. Strict mode (`false`) forbids IEEE float reassociation
+/// and `#canonicalTree`/`#parallel` float scan sequentialization.
+///
+/// ## Fields
+/// - [determinism_relaxed]: When `false`, enforces strict IEEE-754 determinism; when `true`, permits relaxed
+///   float reassociation in associative/commutative folds and scans.
+struct FuseCheckContext { determinism_relaxed: bool }
+
+/// Returns the normative strict verification context (`determinism_relaxed: false`).
+///
+/// ## Returns
+/// Strict [FuseCheckContext].
+fuse_check_context_strict() -> FuseCheckContext = FuseCheckContext(determinism_relaxed: false);
+
+/// Returns the default verification context, identical to [fuse_check_context_strict].
+///
+/// ## Returns
+/// Strict [FuseCheckContext].
+fuse_check_context_default() -> FuseCheckContext = FuseCheckContext(determinism_relaxed: false);
+
+/// Returns a verification context permitting relaxed IEEE-754 float determinism.
+///
+/// ## Returns
+/// Relaxed [FuseCheckContext] (`determinism_relaxed: true`).
+fuse_check_context_relaxed() -> FuseCheckContext = FuseCheckContext(determinism_relaxed: true);
+
+/// Typed rejection reasons of the independent Weld fusion and memory-plan verifier.
+///
+/// Mirrors all 31 variants of `zed_verify::fuse_check::FuseCheckError` with exact payload parity (`NodeId`,
+/// `ValueId`, `FuncId` encoded as dense zero-based `int` arena indices).
+///
+/// ## Variants
+/// - [#invalidZir]: Input or output ZIR module failed structural validation.
+/// - [#invalidCert]: Top-level certificate failed structural validation.
+/// - [#rcImbalance]: `(after, source)` Perceus RC balance failure (`false` = before).
+/// - [#forgedUniqueAlias]: `(value)` forged `AliasClass::Unique` without exclusive provenance.
+/// - [#beforeHashMismatch]: `alpha_hash_module(before) != step.before`.
+/// - [#afterHashMismatch]: `alpha_hash_module(after) != step.after`.
+/// - [#initialHashMismatch]: `alpha_hash_module(initial) != cert.initial_addr`.
+/// - [#finalHashMismatch]: `alpha_hash_module(final) != cert.final_addr`.
+/// - [#traceLengthMismatch]: `(expected, found)` trace snapshot length mismatch.
+/// - [#emptyFusionSet]: Producer or consumer set is empty.
+/// - [#unsortedNodeSet]: Producer, consumer, or matched node list is not strictly ascending.
+/// - [#overlappingFusionSets]: `(node)` appears in both producers and consumers.
+/// - [#nodeOutOfBounds]: `(node, count)` exceeds `before.nodes.len`.
+/// - [#matchedSetMismatch]: `step.matched != sorted_union(producers, consumers)`.
+/// - [#invalidFusedNode]: `(node, reason)` invalid fused `Theta` node in `after`.
+/// - [#builderMismatch]: `(declared, inferred)` certificate builder disagrees with graph.
+/// - [#impureBarrier]: `(node)` impure `PortCall` or non-`#pure` effect barrier.
+/// - [#strictFloatDeterminism]: `(node, reason)` strict IEEE-754 determinism violation.
+/// - [#nonAffineLayoutViolation]: `(node, reason)` non-affine Entry-10 XOR layout violation.
+/// - [#orderViolation]: `(producer, consumer)` reordering producer into ordered consumer.
+/// - [#topDownDiscardUnsupported]: `(node)` recursive `top_down: true` discard unsupported.
+/// - [#unsoundPrefixScan]: `(node, reason)` unsound `PrefixScan` flags, type, or monoid.
+/// - [#missingNotFoundHandler]: `(node)` `MapGet` in fused loop lacks `#notFound` catch.
+/// - [#keyValidityViolation]: `(node, reason)` logical collection key validity violation.
+/// - [#nonStructuralAccEscape]: `(node)` loop accumulator escapes its structural site.
+/// - [#escapingIntermediate]: `(value)` intermediate value escapes fused pipeline.
+/// - [#signatureMismatch]: `(func, reason)` outer function signature changed across fusion.
+/// - [#uninvolvedTampering]: `(func)` uninvolved function modified between before and after.
+/// - [#allocationInflation]: `(before_allocs, after_allocs)` allocation count inflated.
+/// - [#unsupportedJustification]: `(step, rule)` non-fusion justification in step.
+/// - [#replayMismatch]: `(step, reason)` independent replay diverged or rejected graph.
+type FuseCheckError = #invalidZir(ZirError)
+  | #invalidCert(CertError)
+  | #rcImbalance(bool, RcPlanError)
+  | #forgedUniqueAlias(int)
+  | #beforeHashMismatch
+  | #afterHashMismatch
+  | #initialHashMismatch
+  | #finalHashMismatch
+  | #traceLengthMismatch(int, int)
+  | #emptyFusionSet
+  | #unsortedNodeSet
+  | #overlappingFusionSets(int)
+  | #nodeOutOfBounds(int, int)
+  | #matchedSetMismatch
+  | #invalidFusedNode(int, Utf8String)
+  | #builderMismatch(BuilderKind, BuilderKind)
+  | #impureBarrier(int)
+  | #strictFloatDeterminism(int, Utf8String)
+  | #nonAffineLayoutViolation(int, Utf8String)
+  | #orderViolation(int, int)
+  | #topDownDiscardUnsupported(int)
+  | #unsoundPrefixScan(int, Utf8String)
+  | #missingNotFoundHandler(int)
+  | #keyValidityViolation(int, Utf8String)
+  | #nonStructuralAccEscape(int)
+  | #escapingIntermediate(int)
+  | #signatureMismatch(int, Utf8String)
+  | #uninvolvedTampering(int)
+  | #allocationInflation(int, int)
+  | #unsupportedJustification(int, RewriteRule)
+  | #replayMismatch(int, Utf8String);
+
+/// Convenience constructor for `#replayMismatch(step, reason)` matching `replay_err`.
+///
+/// ## Params
+/// - [step]: Zero-based rewrite step index.
+/// - [reason]: Diagnostic message explaining the rejection.
+///
+/// ## Returns
+/// `#replayMismatch(step, reason)`.
+replay_mismatch(step: int, reason: Utf8String) -> FuseCheckError = #replayMismatch(step, reason);

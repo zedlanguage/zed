@@ -1,0 +1,379 @@
+//! Cold-cache `--replay-only` dependency verifier and `O(1)` `ProofArtifactCache`.
+//!
+//! Mirrors: crates/zed-verify/src/proof_replay/verify.rs (`verify_proof_artifact_replay_only`,
+//! `ProofArtifactCache`).
+
+import verify.proof_replay.cache_key.{
+  empty_subject_binding,
+  empty_witness_block,
+  proof_cache_key_digest,
+  proof_cache_key_is_canonical,
+};
+
+import verify.proof_replay.codec.{proof_artifact_digest};
+
+import verify.proof_replay.context.{ReplayContext};
+
+import verify.proof_replay.dispatch.{replay_single_witness};
+
+import verify.proof_replay.pin.{verify_proof_pin};
+
+import verify.proof_replay.types.{
+  ProofCacheKey,
+  ProofSubjectBinding,
+  ReplayError,
+  ReplayReport,
+  VerifiedSubjectSummary,
+  WitnessBlock,
+  ZedProofArtifact,
+  witness_block_digest,
+};
+
+import verify.grade.{Grade, grade_min};
+
+import ds.id.{fill_ints, set_int};
+
+import hash.digest.{Digest, digest_cmp, digest_eq};
+
+/// Validates canonical witness ordering and BLAKE3 digests, indexing witnesses by hex digest.
+///
+/// ## Params
+/// - [witnesses]: Artifact witness table.
+///
+/// ## Returns
+/// `#ok(Map(Utf8String, int))` mapping hex witness digest to table index, or `#err`.
+local validate_and_index_witnesses(witnesses: [WitnessBlock]) -> #ok(Map(Utf8String, int))
+  | #err(ReplayError) {
+  res = loop i {
+    initial .index: Map(Utf8String, int) = Map();
+    initial .err: #some(ReplayError) | #none = #none;
+    while i < witnesses.len && err is #none;
+    block = witnesses[i] else #outOfBounds -> empty_witness_block();
+    order_err: #some(ReplayError) | #none = if i > 0 {
+      prev = (witnesses[i - 1] else #outOfBounds -> empty_witness_block()).witness_digest;
+      c = digest_cmp(block.witness_digest, prev);
+      if c == 0 { #some(#duplicateWitness(prev)) } else if c < 0 { #some(#unsortedWitnesses(i)) } else {
+        #none
+      }
+    } else { #none };
+    match order_err {
+      #some(e) -> {
+        err' = #some(e);
+      },
+      #none -> {
+        actual = witness_block_digest(block.kind, block.payload);
+        if !digest_eq(actual, block.witness_digest) {
+          err' = #some(#witnessDigestMismatch(block.witness_digest, actual));
+        } else {
+          index' = index.set(block.witness_digest.to_hex, i);
+        };
+      },
+    };
+  };
+  match res.err { #some(e) -> #err(e), #none -> #ok(res.index) }
+}
+
+/// Validates strict ascending subject ordering, kernel version, and canonical cache keys.
+///
+/// ## Params
+/// - [subjects]: Artifact subject bindings.
+/// - [expected_kernel_version]: Expected running proof kernel version.
+///
+/// ## Returns
+/// `#ok` or `#err(ReplayError)`.
+local validate_subjects(subjects: [ProofSubjectBinding], expected_kernel_version: int) -> #ok
+  | #err(ReplayError) = loop i {
+  initial res: #ok | #err(ReplayError) = #ok;
+  while i < subjects.len && res is #ok;
+  subj = subjects[i] else #outOfBounds -> empty_subject_binding();
+  ord_err: #ok | #err(ReplayError) = if i > 0 {
+    prev = (subjects[i - 1] else #outOfBounds -> empty_subject_binding()).subject_digest;
+    c = digest_cmp(subj.subject_digest, prev);
+    if c == 0 { #err(#duplicateSubject(prev)) } else if c < 0 { #err(#unsortedSubjects(i)) } else { #ok }
+  } else { #ok };
+  if !(ord_err is #ok) {
+    res' = ord_err;
+  } else if subj.cache_key.proof_kernel_version != expected_kernel_version {
+    res' = #err(#unsupportedKernelVersion(expected_kernel_version, subj.cache_key.proof_kernel_version));
+  } else if !proof_cache_key_is_canonical(subj.cache_key)
+    || !digest_eq(subj.cache_key.obligation_hash, subj.subject_digest) {
+    res' = #err(#nonCanonicalCacheKey(subj.subject_digest));
+  };
+  res
+};
+
+/// Binary-searches sorted [subjects] for [target] subject digest.
+///
+/// ## Params
+/// - [subjects]: Strictly ascending subject binding table.
+/// - [target]: Digest to locate.
+///
+/// ## Returns
+/// `true` iff [target] is present in [subjects].
+local subjects_contains_digest(subjects: [ProofSubjectBinding], target: Digest) -> bool = loop {
+  initial lo = 0;
+  initial hi = subjects.len;
+  initial found = false;
+  while lo < hi && !found;
+  mid = lo + (hi - lo) div 2;
+  cur = (subjects[mid] else #outOfBounds -> empty_subject_binding()).subject_digest;
+  c = digest_cmp(cur, target);
+  if c == 0 {
+    found' = true;
+  } else if c < 0 {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+  found
+};
+
+/// Verifies that every digest in [expected] appears in sorted [subjects].
+///
+/// ## Params
+/// - [subjects]: Strictly ascending subject binding table.
+/// - [expected]: Required subject digests from `ReplayContext`.
+///
+/// ## Returns
+/// `#ok` or `#err(#missingExpectedSubject(digest))`.
+local ensure_expected_subjects_present(subjects: [ProofSubjectBinding], expected: [Digest]) -> #ok
+  | #err(ReplayError) = loop i {
+  initial res: #ok | #err(ReplayError) = #ok;
+  while i < expected.len && res is #ok;
+  req = expected[i] else #outOfBounds -> Digest(bytes: []);
+  if !subjects_contains_digest(subjects, req) {
+    res' = #err(#missingExpectedSubject(req));
+  };
+  res
+};
+
+/// Replays every subject witness binding and tracks per-witness reference counts.
+///
+/// ## Params
+/// - [artifact]: Validated proof artifact.
+/// - [witness_index]: Map from witness hex digest to index in `artifact.witnesses`.
+/// - [ctx]: External `--replay-only` environment.
+///
+/// ## Returns
+/// `#ok(ReplayReport)` or `#err(ReplayError)`.
+local replay_all_subjects(
+  artifact: ZedProofArtifact,
+  witness_index: Map(Utf8String, int),
+  ctx: ReplayContext,
+) -> #ok(ReplayReport) | #err(ReplayError) {
+  run = loop i {
+    initial .ref_counts = fill_ints(artifact.witnesses.len, 0);
+    initial .verified: [VerifiedSubjectSummary] = [];
+    initial .overall: Grade = #proved;
+    initial .err: #some(ReplayError) | #none = #none;
+    while i < artifact.subjects.len && err is #none;
+    subj = artifact.subjects[i] else #outOfBounds -> empty_subject_binding();
+    match witness_index.get(subj.witness_digest.to_hex) {
+      #notFound -> {
+        err' = #some(#missingWitness(subj.subject_digest, subj.witness_digest));
+      },
+      wit_idx -> {
+        cur_rc = ref_counts[wit_idx] else #outOfBounds -> 0;
+        ref_counts' = set_int(ref_counts, wit_idx, cur_rc + 1);
+        block = artifact.witnesses[wit_idx] else #outOfBounds -> empty_witness_block();
+        match replay_single_witness(subj.subject_digest, block, ctx) {
+          #err(e) -> {
+            err' = #some(e);
+          },
+          #ok(grade) -> if grade is #assumed && !ctx.allow_assumed {
+            err' = #some(
+              #witnessVerifyFailed(
+                subj.subject_digest,
+                block.kind,
+                "Assumed grade rejected in --replay-only mode",
+              ),
+            );
+          } else {
+            overall' = grade_min(overall, grade);
+            summary = VerifiedSubjectSummary(
+              subject_digest: subj.subject_digest,
+              cache_key_digest: proof_cache_key_digest(subj.cache_key),
+              witness_digest: block.witness_digest,
+              kind: block.kind,
+              grade:,
+            );
+            verified' = verified.push(summary);
+          },
+        };
+      },
+    };
+  };
+  match run.err {
+    #some(e) -> #err(e),
+    #none -> {
+      // Reject unreferenced dead witness blocks and count shared witness reuse.
+      reuse = loop idx {
+        initial .reused = 0;
+        initial .uerr: #some(ReplayError) | #none = #none;
+        while idx < run.ref_counts.len && uerr is #none;
+        cnt = run.ref_counts[idx] else #outOfBounds -> 0;
+        if cnt == 0 {
+          w = artifact.witnesses[idx] else #outOfBounds -> empty_witness_block();
+          uerr' = #some(#unreferencedWitness(w.witness_digest));
+        } else {
+          reused' = reused + (cnt - 1);
+        };
+      };
+      match reuse.uerr {
+        #some(e) -> #err(e),
+        #none -> #ok(
+          ReplayReport(
+            grade: run.overall,
+            artifact_digest: proof_artifact_digest(artifact),
+            verified_subjects: run.verified,
+            verified_witnesses: artifact.witnesses.len,
+            reused_witness_blocks: reuse.reused,
+          ),
+        ),
+      }
+    },
+  }
+}
+
+/// Independently verifies [artifact] in strict cold-cache `--replay-only` mode.
+///
+/// ## Params
+/// - [artifact]: Proof artifact to verify.
+/// - [ctx]: External verification environment and optional pin/subject obligations.
+///
+/// ## Returns
+/// `#ok(ReplayReport)` or `#err(ReplayError)`.
+verify_proof_artifact_replay_only(artifact: ZedProofArtifact, ctx: ReplayContext) -> #ok(ReplayReport)
+  | #err(ReplayError) = if artifact.kernel_version != ctx.expected_kernel_version {
+  #err(#unsupportedKernelVersion(ctx.expected_kernel_version, artifact.kernel_version))
+} else {
+  pin_chk: #ok | #err(ReplayError) = match ctx.required_pin {
+    #none -> #ok,
+    #some(pin) -> match verify_proof_pin(artifact, pin) { #ok(_) -> #ok, #err(e) -> #err(e) },
+  };
+  match pin_chk {
+    #err(e) -> #err(e),
+    #ok -> match validate_and_index_witnesses(artifact.witnesses) {
+      #err(e) -> #err(e),
+      #ok(witness_index) -> match validate_subjects(artifact.subjects, ctx.expected_kernel_version) {
+        #err(e) -> #err(e),
+        #ok -> match ensure_expected_subjects_present(artifact.subjects, ctx.expected_subjects) {
+          #err(e) -> #err(e),
+          #ok -> replay_all_subjects(artifact, witness_index, ctx),
+        },
+      },
+    },
+  }
+};
+
+/// Verified `O(1)` lookup cache indexed by interface-pinned `ProofCacheKey` digest.
+///
+/// ## Fields
+/// - [artifact]: Verified `ZedProofArtifact`.
+/// - [by_cache_key]: Map from hex `ProofCacheKey` digest to subject index.
+/// - [by_witness]: Map from hex witness digest to witness index.
+struct ProofArtifactCache {
+  artifact: ZedProofArtifact,
+  by_cache_key: Map(Utf8String, int),
+  by_witness: Map(Utf8String, int),
+}
+
+/// Verifies [artifact] under `--replay-only` and constructs an `O(1)` [ProofArtifactCache].
+///
+/// ## Params
+/// - [artifact]: Candidate proof artifact.
+/// - [ctx]: External `--replay-only` verification context.
+///
+/// ## Returns
+/// `#ok((cache, report))` or `#err(ReplayError)`.
+proof_artifact_cache_from_verified(artifact: ZedProofArtifact, ctx: ReplayContext) -> #ok(
+  (ProofArtifactCache, ReplayReport),
+)
+  | #err(ReplayError) = match verify_proof_artifact_replay_only(artifact, ctx) {
+  #err(e) -> #err(e),
+  #ok(report) -> {
+    // Index subjects by cache-key digest while rejecting duplicate cache keys.
+    ck = loop idx {
+      initial .m: Map(Utf8String, int) = Map();
+      initial .err: #some(ReplayError) | #none = #none;
+      while idx < artifact.subjects.len && err is #none;
+      s = artifact.subjects[idx] else #outOfBounds -> empty_subject_binding();
+      k = proof_cache_key_digest(s.cache_key).to_hex;
+      if m.contains(k) {
+        err' = #some(#duplicateSubject(s.subject_digest));
+      } else {
+        m' = m.set(k, idx);
+      };
+    };
+    match ck.err {
+      #some(e) -> #err(e),
+      #none -> {
+        by_w = loop idx {
+          initial m: Map(Utf8String, int) = Map();
+          while idx < artifact.witnesses.len;
+          w = artifact.witnesses[idx] else #outOfBounds -> empty_witness_block();
+          m' = m.set(w.witness_digest.to_hex, idx);
+          m
+        };
+        cache = ProofArtifactCache(artifact:, by_cache_key: ck.m, by_witness: by_w);
+        #ok((cache, report))
+      },
+    }
+  },
+};
+
+/// Looks up a previously verified `(binding, witness)` in `O(1)` time by key digest.
+///
+/// ## Params
+/// - [cache]: Verified proof artifact cache.
+/// - [key_digest]: Precomputed `proof_cache_key_digest`.
+///
+/// ## Returns
+/// `#some((binding, witness))` or `#none`.
+proof_artifact_cache_lookup_by_key_digest(cache: ProofArtifactCache, key_digest: Digest) -> #some(
+  (ProofSubjectBinding, WitnessBlock),
+)
+  | #none = match cache.by_cache_key.get(key_digest.to_hex) {
+  #notFound -> #none,
+  subj_idx -> {
+    binding = cache.artifact.subjects[subj_idx] else #outOfBounds -> empty_subject_binding();
+    match cache.by_witness.get(binding.witness_digest.to_hex) {
+      #notFound -> #none,
+      wit_idx -> {
+        witness = cache.artifact.witnesses[wit_idx] else #outOfBounds -> empty_witness_block();
+        #some((binding, witness))
+      },
+    }
+  },
+};
+
+/// Looks up a previously verified `(binding, witness)` directly from [key].
+///
+/// ## Params
+/// - [cache]: Verified proof artifact cache.
+/// - [key]: Interface-pinned `ProofCacheKey`.
+///
+/// ## Returns
+/// `#some((binding, witness))` or `#none`.
+proof_artifact_cache_lookup_key(cache: ProofArtifactCache, key: ProofCacheKey) -> #some(
+  (ProofSubjectBinding, WitnessBlock),
+)
+  | #none = proof_artifact_cache_lookup_by_key_digest(cache, proof_cache_key_digest(key));
+
+/// Returns the number of cached verified subject bindings in [cache].
+///
+/// ## Params
+/// - [cache]: Verified proof artifact cache.
+///
+/// ## Returns
+/// Non-negative subject count.
+proof_artifact_cache_len(cache: ProofArtifactCache) -> int = cache.artifact.subjects.len;
+
+/// Returns `true` when [cache] contains zero verified subjects.
+///
+/// ## Params
+/// - [cache]: Verified proof artifact cache.
+///
+/// ## Returns
+/// `true` iff `cache.artifact.subjects.len == 0`.
+proof_artifact_cache_is_empty(cache: ProofArtifactCache) -> bool = cache.artifact.subjects.len == 0;

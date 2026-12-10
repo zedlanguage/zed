@@ -1,0 +1,413 @@
+//! Low-level counted-loop induction, invariance, source-read, and guard helpers.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/analyze_loop.rs 1-to-1 together with
+//! `verify.fuse_check.analyze_loop_uses` backing `analyze` and `roles`.
+
+import verify.fuse_check.analyze_loop_uses.{
+  acc_used_only_at_sites,
+  acc_used_only_structurally,
+  body_uses_idx_outside_skip,
+};
+
+import verify.fuse_check.analyze_types.{CountedLoop};
+
+import verify.fuse_check.error.{FuseCheckError};
+
+import verify.fuse_check.guards.{const_i64_val, resolve_region_param_alias};
+
+import verify.fuse_check.index.{
+  VerifyIndex,
+  idx_is_in_region_subtree,
+  idx_is_single_use,
+  idx_producer,
+  idx_use_count,
+};
+
+import verify.fuse_check.index_base.{node_ins, node_outs};
+
+import verify.fuse_check.zir_eq.{node_empty};
+
+import zir.arr.{get_int};
+
+import zir.ir.{Region, ValueDef, ZirModule};
+
+/// Sole `#theta` node discovered inside a guarded loop branch.
+///
+/// ## Fields
+/// - [theta_nid]: `#theta` `NodeId`.
+/// - [body]: `#theta` body `RegionId`.
+struct SoleTheta { theta_nid: int, body: int }
+
+/// Matched induction-variable step `i' = i + 1; cont = i' < len`.
+///
+/// ## Fields
+/// - [next_i_nid]: `#add` `NodeId` computing `i + 1`.
+/// - [one_nid]: Optional single-use body-local constant `1` `NodeId`.
+/// - [cont_nid]: `#lt` `NodeId` computing `next_i < len`.
+/// - [len_val]: Loop-bound length `ValueId`.
+struct InductionStep { next_i_nid: int, one_nid: #some(int) | #none, cont_nid: int, len_val: int }
+
+/// Matched single loop-invariant source collection read (`src[i]`).
+///
+/// ## Fields
+/// - [src]: Source collection `ValueId`.
+/// - [elem_get_nid]: `#arrayGet` or `#rangeGet` `NodeId`.
+/// - [elem_val]: Element output `ValueId`.
+/// - [is_range]: `true` for `#rangeGet`, `false` for `#arrayGet`.
+/// - [src_internal_uses]: Internal uses of [src] (`2`: `len` + `get`).
+struct SourceRead { src: int, elem_get_nid: int, elem_val: int, is_range: bool, src_internal_uses: int }
+
+/// Returns `true` iff [v] is defined strictly outside the region subtree rooted at [body].
+///
+/// Mirrors `analyze_loop::value_is_loop_invariant`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [body]: Loop body `RegionId`.
+/// - [v]: Candidate `ValueId`.
+///
+/// ## Returns
+/// `true` iff [v]'s defining region is not in [body]'s subtree.
+value_is_loop_invariant(m: ZirModule, idx: VerifyIndex, body: int, v: int) -> bool = if v < 0
+  || v >= m.values.len { false } else {
+  vdef = m.values[v] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  def_reg = match vdef.origin {
+    #regionParam(r, _) -> r,
+    #nodeOutput(nid, _) -> if nid >= 0 && nid < m.nodes.len {
+      nd = m.nodes[nid] else #outOfBounds -> node_empty();
+      nd.region
+    } else { -1 },
+  };
+  def_reg >= 0 && !idx_is_in_region_subtree(idx, body, def_reg)
+};
+
+/// Finds the unique `#theta` inside [reg], rejecting any non-`Return`/non-`Const` siblings.
+///
+/// Mirrors `analyze_loop::find_sole_theta_in_region`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [reg]: Candidate loop-branch [Region].
+///
+/// ## Returns
+/// `#some(SoleTheta)` if exactly one `#theta` (plus optional `#const`/`#return`) exists.
+find_sole_theta_in_region(m: ZirModule, reg: Region) -> #some(SoleTheta) | #none {
+  res = loop ni {
+    initial ok = true;
+    initial found_nid = -1;
+    initial found_body = -1;
+    while ni < reg.nodes.len && ok;
+    nid = get_int(reg.nodes, ni, -1);
+    if nid < 0 || nid >= m.nodes.len {
+      ok' = false;
+    } else {
+      nd = m.nodes[nid] else #outOfBounds -> node_empty();
+      match nd.kind {
+        #theta(body) -> if found_nid >= 0 {
+          ok' = false;
+        } else {
+          found_nid' = nid;
+          found_body' = body;
+        },
+        #returnNode -> {
+          // Explicit return nodes are permitted alongside the sole `#theta`.
+          ok' = true;
+        },
+        #constVal(_) -> {
+          // Initializer constants (`0`, etc.) are permitted alongside the sole `#theta`.
+          ok' = true;
+        },
+        _ -> {
+          ok' = false;
+        },
+      };
+    };
+    {
+      .ok = ok;
+      .nid = found_nid;
+      .body = found_body;
+    }
+  };
+  if res.ok && res.nid >= 0 { #some(SoleTheta(theta_nid: res.nid, body: res.body)) } else { #none }
+}
+
+/// Matches a `0 < len` or `len > 0` empty-collection guard node, returning `len`.
+///
+/// Mirrors `analyze_loop::match_len_positive_guard`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [cond_nid]: Guard comparison `NodeId`.
+///
+/// ## Returns
+/// `#some(len_val)` or `#none`.
+match_len_positive_guard(m: ZirModule, idx: VerifyIndex, cond_nid: int) -> #some(int) | #none {
+  ins = node_ins(m, cond_nid);
+  if ins.len != 2 || cond_nid < 0 || cond_nid >= m.nodes.len { #none } else {
+    i0 = get_int(ins, 0, -1);
+    i1 = get_int(ins, 1, -1);
+    nd = m.nodes[cond_nid] else #outOfBounds -> node_empty();
+    match nd.kind {
+      #prim(#lt) -> match const_i64_val(m, idx, i0) { #some(0) -> #some(i1), _ -> #none },
+      #prim(#gt) -> match const_i64_val(m, idx, i1) { #some(0) -> #some(i0), _ -> #none },
+      _ -> #none,
+    }
+  }
+}
+
+/// Extracts the constant `1` operand of an `idx_param + 1` or `1 + idx_param` `#add` node.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [body]: Loop body `RegionId`.
+/// - [reg]: Loop body [Region].
+/// - [idx_param]: Induction parameter `ValueId`.
+/// - [in0]: First `#add` operand.
+/// - [in1]: Second `#add` operand.
+///
+/// ## Returns
+/// `#some(one_val)` or `#none`.
+local match_plus_one_operand(
+  m: ZirModule,
+  idx: VerifyIndex,
+  body: int,
+  reg: Region,
+  idx_param: int,
+  in0: int,
+  in1: int,
+) -> #some(int) | #none {
+  a0 = resolve_region_param_alias(m, idx, body, reg, in0);
+  a1 = resolve_region_param_alias(m, idx, body, reg, in1);
+  c1 = match const_i64_val(m, idx, in1) { #some(1) -> true, _ -> false };
+  c0 = match const_i64_val(m, idx, in0) { #some(1) -> true, _ -> false };
+  if a0 == idx_param && c1 { #some(in1) } else if a1 == idx_param && c0 { #some(in0) } else { #none }
+}
+
+/// Matches a canonical counted-loop induction step `next_i = i + 1; cont = next_i < len`.
+///
+/// Mirrors `analyze_loop::match_induction_step`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [body]: Loop body `RegionId`.
+/// - [reg]: Loop body [Region].
+/// - [idx_param]: Induction parameter `ValueId` (`reg.params[0]`).
+///
+/// ## Returns
+/// `#some(InductionStep)` or `#none`.
+match_induction_step(m: ZirModule, idx: VerifyIndex, body: int, reg: Region, idx_param: int) -> #some(
+  InductionStep,
+)
+  | #none = if reg.results.len < 2 { #none } else {
+  cont_v = get_int(reg.results, 0, -1);
+  next_i_v = get_int(reg.results, 1, -1);
+  match idx_producer(idx, next_i_v) {
+    #none -> #none,
+    #some(next_i_nid) -> if next_i_nid < 0 || next_i_nid >= m.nodes.len { #none } else {
+      add_ins = node_ins(m, next_i_nid);
+      next_nd = m.nodes[next_i_nid] else #outOfBounds -> node_empty();
+      is_add = match next_nd.kind { #prim(#add) -> true, _ -> false };
+      if next_nd.region != body || !is_add || add_ins.len != 2 { #none } else {
+        match match_plus_one_operand(
+          m,
+          idx,
+          body,
+          reg,
+          idx_param,
+          get_int(add_ins, 0, -1),
+          get_int(add_ins, 1, -1),
+        ) {
+          #none -> #none,
+          #some(one_val) -> {
+            one_nid: #some(int) | #none = match idx_producer(idx, one_val) {
+              #none -> #none,
+              #some(n) -> if n >= 0 && n < m.nodes.len {
+                ond = m.nodes[n] else #outOfBounds -> node_empty();
+                if ond.region == body && idx_is_single_use(idx, one_val) { #some(n) } else { #none }
+              } else { #none },
+            };
+            match idx_producer(idx, cont_v) {
+              #none -> #none,
+              #some(cont_nid) -> if cont_nid < 0 || cont_nid >= m.nodes.len { #none } else {
+                c_nd = m.nodes[cont_nid] else #outOfBounds -> node_empty();
+                c_ins = node_ins(m, cont_nid);
+                is_lt = match c_nd.kind { #prim(#lt) -> true, _ -> false };
+                if c_nd.region != body || !is_lt || c_ins.len != 2 || get_int(c_ins, 0, -1) != next_i_v {
+                  #none
+                } else {
+                  #some(InductionStep(next_i_nid:, one_nid:, cont_nid:, len_val: get_int(c_ins, 1, -1)))
+                }
+              },
+            }
+          },
+        }
+      }
+    },
+  }
+};
+
+/// Matches a unique loop-invariant `#arrayGet` / `#rangeGet` reading `src[idx_param]`.
+///
+/// Mirrors `analyze_loop::match_source_read`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Built [VerifyIndex].
+/// - [body]: Loop body `RegionId`.
+/// - [reg]: Loop body [Region].
+/// - [idx_param]: Induction index parameter `ValueId`.
+/// - [len_val]: Loop-bound length `ValueId`.
+///
+/// ## Returns
+/// `#some(SourceRead)` or `#none`.
+match_source_read(
+  m: ZirModule,
+  idx: VerifyIndex,
+  body: int,
+  reg: Region,
+  idx_param: int,
+  len_val: int,
+) -> #some(SourceRead) | #none = if !value_is_loop_invariant(m, idx, body, len_val) { #none } else {
+  match idx_producer(idx, len_val) {
+    #none -> #none,
+    #some(len_nid) -> {
+      len_ins = node_ins(m, len_nid);
+      if len_ins.len != 1 || len_nid < 0 || len_nid >= m.nodes.len { #none } else {
+        lnd = m.nodes[len_nid] else #outOfBounds -> node_empty();
+        src = get_int(len_ins, 0, -1);
+        kind_tag = match lnd.kind { #prim(#arrayLen) -> 1, #prim(#rangeLen) -> 2, _ -> 0 };
+        if kind_tag == 0 || !value_is_loop_invariant(m, idx, body, src) { #none } else {
+          is_range = kind_tag == 2;
+          scan = loop ni {
+            initial ok = true;
+            initial gnid = -1;
+            initial eval = -1;
+            while ni < reg.nodes.len && ok;
+            nid = get_int(reg.nodes, ni, -1);
+            if nid >= 0 && nid < m.nodes.len {
+              nd = m.nodes[nid] else #outOfBounds -> node_empty();
+              matches_get = match nd.kind {
+                #prim(#arrayGet) -> !is_range,
+                #prim(#rangeGet) -> is_range,
+                _ -> false,
+              };
+              if matches_get {
+                ins = node_ins(m, nid);
+                outs = node_outs(m, nid);
+                if ins.len == 2
+                  && get_int(ins, 0, -1) == src
+                  && resolve_region_param_alias(m, idx, body, reg, get_int(ins, 1, -1)) == idx_param
+                  && outs.len > 0 {
+                  if gnid >= 0 {
+                    ok' = false;
+                  } else {
+                    gnid' = nid;
+                    eval' = get_int(outs, 0, -1);
+                  };
+                };
+              };
+            };
+            {
+              .ok = ok;
+              .gnid = gnid;
+              .eval = eval;
+            }
+          };
+          if scan.ok && scan.gnid >= 0 {
+            #some(
+              SourceRead(src:, elem_get_nid: scan.gnid, elem_val: scan.eval, is_range:, src_internal_uses: 2),
+            )
+          } else { #none }
+        }
+      }
+    },
+  }
+};
+
+/// Checks that `cl.len_val` and `cl.guard_val` have no live uses outside [cl].
+///
+/// Mirrors `analyze_loop::check_loop_len_guard_exclusive`.
+///
+/// ## Params
+/// - [idx]: Built [VerifyIndex].
+/// - [cl]: Analyzed [CountedLoop].
+///
+/// ## Returns
+/// `#ok` or `#err(#escapingIntermediate(val))`.
+check_loop_len_guard_exclusive(idx: VerifyIndex, cl: CountedLoop) -> #ok | #err(FuseCheckError) {
+  expected_len = if cl.is_guarded then 2 else 1;
+  if idx_use_count(idx, cl.len_val) != expected_len { #err(#escapingIntermediate(cl.len_val)) } else {
+    match cl.guard_val {
+      #none -> #ok,
+      #some(gv) -> if idx_use_count(idx, gv) != 1 { #err(#escapingIntermediate(gv)) } else { #ok },
+    }
+  }
+}
+
+/// Re-exported forwarder for [acc_used_only_structurally].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [root_body]: Loop body `RegionId`.
+/// - [acc_param]: Accumulator parameter `ValueId`.
+/// - [allowed_push]: Optional `#arrayPush` `NodeId`.
+/// - [allowed_skip_res_region]: Optional skip branch `RegionId`.
+/// - [allowed_theta_init]: Optional inner `#theta` `NodeId`.
+///
+/// ## Returns
+/// `true` iff structurally confined.
+loop_acc_used_only_structurally(
+  m: ZirModule,
+  root_body: int,
+  acc_param: int,
+  allowed_push: #some(int) | #none,
+  allowed_skip_res_region: #some(int) | #none,
+  allowed_theta_init: #some(int) | #none,
+) -> bool = acc_used_only_structurally(
+  m,
+  root_body,
+  acc_param,
+  allowed_push,
+  allowed_skip_res_region,
+  allowed_theta_init,
+);
+
+/// Re-exported forwarder for [acc_used_only_at_sites].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [root_body]: Loop body `RegionId`.
+/// - [acc_param]: Accumulator parameter `ValueId`.
+/// - [allowed_slot0_nodes]: Permitted slot-0 update/read `NodeId`s.
+/// - [allowed_else_forward]: Optional `#elseHandle` `NodeId`.
+///
+/// ## Returns
+/// `true` iff confined to allowed sites.
+loop_acc_used_only_at_sites(
+  m: ZirModule,
+  root_body: int,
+  acc_param: int,
+  allowed_slot0_nodes: [int],
+  allowed_else_forward: #some(int) | #none,
+) -> bool = acc_used_only_at_sites(m, root_body, acc_param, allowed_slot0_nodes, allowed_else_forward);
+
+/// Re-exported forwarder for [body_uses_idx_outside_skip].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [body]: Loop body `RegionId`.
+/// - [idx_param]: Induction parameter `ValueId`.
+/// - [skip_nodes]: Structural `NodeId`s to skip.
+///
+/// ## Returns
+/// `true` iff index is used outside [skip_nodes].
+loop_body_uses_idx_outside_skip(
+  m: ZirModule,
+  body: int,
+  idx_param: int,
+  skip_nodes: [int],
+) -> bool = body_uses_idx_outside_skip(m, body, idx_param, skip_nodes);

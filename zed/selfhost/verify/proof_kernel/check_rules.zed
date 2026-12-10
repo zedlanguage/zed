@@ -1,0 +1,471 @@
+//! Rule checkers for `#rewrite`, `#cases`, `#induction`, and `#use`.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/check_rules.rs identically across every error branch, capture
+//! check, exhaustiveness rule, and hypothesis scoping invariant.
+
+import verify.proof_kernel.check_state.{
+  CasesArmWork,
+  CheckState,
+  VerifyWork,
+  Work,
+  check_state_add_dep,
+  check_state_has_hyp,
+  check_state_lower_grade,
+  check_state_remove_nonneg_hyps,
+};
+
+import verify.proof_kernel.context.{law_context_get, max_case_arms};
+
+import verify.proof_kernel.error.{LawArityErr, ProofError, UnsatisfiedPremiseErr};
+
+import verify.proof_kernel.expr.{ProofExpr, expr_binary, expr_bool, expr_int, expr_var};
+
+import verify.proof_kernel.expr_ops.{expr_eq};
+
+import verify.proof_kernel.hash.{collect_free_vars};
+
+import verify.proof_kernel.linear_bind.{
+  ValSet,
+  hyps_justify_finite_atoms,
+  hyps_justify_int_range,
+  is_nonneg_guard,
+  val_set_contains,
+  val_set_empty,
+  val_set_insert,
+};
+
+import verify.proof_kernel.rewrite.{subst_expr};
+
+import verify.proof_kernel.rewrite_path.{rewrite_at_path};
+
+import verify.proof_kernel.term.{
+  AssumeTerm,
+  CaseArm,
+  CaseDomain,
+  LawId,
+  ProofPath,
+  ProofTerm,
+  RewriteDir,
+  SymExprBind,
+};
+
+import intern.interner.{SymId};
+
+/// Pair returned by rule checkers that update both [CheckState] and the [Work] stack.
+///
+/// ## Fields
+/// - [state]: Updated [CheckState].
+/// - [work]: Updated [Work] stack.
+struct RuleStateWork { state: CheckState, work: [Work] }
+
+/// Validates and builds the substitution map for `#rewrite`, rejecting duplicates or mismatches.
+///
+/// Mirrors `proof_kernel::check_rules::build_rewrite_bindings`.
+///
+/// ## Params
+/// - [rule_id]: Cited law identifier for error reporting.
+/// - [binders]: Declared binder list of the registered law.
+/// - [bindings]: Caller-supplied rewrite bindings.
+///
+/// ## Returns
+/// `#ok(Map(int, ProofExpr))` or `#err(#duplicateBinder | #rewriteBindingsMismatch)`.
+local build_rewrite_bindings(rule_id: LawId, binders: [SymId], bindings: [SymExprBind]) -> #ok(
+  Map(int, ProofExpr),
+)
+  | #err(ProofError) {
+  built = loop i {
+    initial m: Map(int, ProofExpr) = Map();
+    initial dup = -1;
+    while i < bindings.len && dup < 0;
+    b = bindings[i] else #outOfBounds -> SymExprBind(var: SymId(raw: 0), expr: expr_bool(false));
+    if m.contains(b.var.raw) {
+      dup' = b.var.raw;
+    } else {
+      m' = m.set(b.var.raw, b.expr);
+    };
+    {
+      .m = m;
+      .dup = dup;
+    }
+  };
+  if built.dup >= 0 { #err(#duplicateBinder(SymId(raw: built.dup))) } else if built.m.len != binders.len {
+    #err(#rewriteBindingsMismatch(rule_id))
+  } else {
+    all_present = loop i {
+      initial ok = true;
+      while i < binders.len && ok;
+      sym = binders[i] else #outOfBounds -> SymId(raw: -1);
+      if !built.m.contains(sym.raw) {
+        ok' = false;
+      };
+      ok
+    };
+    if all_present then #ok(built.m) else #err(#rewriteBindingsMismatch(rule_id))
+  }
+}
+
+/// Verifies every instantiated premise of [premises] is active in [st].
+///
+/// ## Params
+/// - [st]: Active [CheckState].
+/// - [rule_id]: Cited law identifier.
+/// - [premises]: Law premise templates.
+/// - [bind_map]: Binder instantiation map.
+///
+/// ## Returns
+/// `#ok` or `#err(ProofError)` (`#captureDetected` or `#unsatisfiedLawPremise`).
+local check_law_premises(
+  st: CheckState,
+  rule_id: LawId,
+  premises: [ProofExpr],
+  bind_map: Map(int, ProofExpr),
+) -> #ok | #err(ProofError) {
+  res = loop idx {
+    initial ok = true;
+    initial err: ProofError = #unsatisfiedLawPremise(UnsatisfiedPremiseErr(law_id: rule_id, index: 0));
+    while idx < premises.len && ok;
+    prem = premises[idx] else #outOfBounds -> expr_bool(false);
+    match subst_expr(prem, bind_map) {
+      #err(e) -> {
+        ok' = false;
+        err' = e;
+      },
+      #ok(inst_prem) -> if !check_state_has_hyp(st, inst_prem) {
+        ok' = false;
+        err' = #unsatisfiedLawPremise(UnsatisfiedPremiseErr(law_id: rule_id, index: idx));
+      },
+    };
+    {
+      .ok = ok;
+      .err = err;
+    }
+  };
+  if res.ok then #ok else #err(res.err)
+}
+
+/// Returns `true` when [expr] is `true`, an active hypothesis, or reflexive `a == a`.
+///
+/// ## Params
+/// - [expr]: Rewritten proposition.
+/// - [st]: Active [CheckState].
+///
+/// ## Returns
+/// `true` iff [expr] is immediately discharged.
+local is_discharged(expr: ProofExpr, st: CheckState) -> bool = if expr_eq(expr, expr_bool(true))
+  || check_state_has_hyp(st, expr) { true } else {
+  match expr { #binary(b) -> match b.op { #eq -> expr_eq(b.lhs, b.rhs), _ -> false }, _ -> false }
+};
+
+/// Verifies a `#rewrite` step against [goal] mirroring `check_rewrite`.
+///
+/// ## Params
+/// - [st]: Active [CheckState].
+/// - [goal]: Current goal proposition.
+/// - [rule_id]: Cited equality law identifier.
+/// - [direction]: Rewrite orientation (`lhs -> rhs` or `rhs -> lhs`).
+/// - [at]: Structural path to rewritten subexpression.
+/// - [bindings]: Binder instantiation pairs.
+///
+/// ## Returns
+/// `#ok(CheckState)` with updated `law_deps` and lowered `grade`, or `#err(ProofError)`.
+check_rewrite(
+  st: CheckState,
+  goal: ProofExpr,
+  rule_id: LawId,
+  direction: RewriteDir,
+  at: ProofPath,
+  bindings: [SymExprBind],
+) -> #ok(CheckState) | #err(ProofError) = match law_context_get(st.ctx, rule_id) {
+  #none -> #err(#unknownLaw(rule_id)),
+  #some(entry) -> match build_rewrite_bindings(rule_id, entry.binders, bindings) {
+    #err(e) -> #err(e),
+    #ok(bind_map) -> match check_law_premises(st, rule_id, entry.premises, bind_map) {
+      #err(e) -> #err(e),
+      #ok -> match entry.conclusion {
+        #binary(b) -> match b.op {
+          #eq -> match subst_expr(b.lhs, bind_map) {
+            #err(e) -> #err(e),
+            #ok(inst_lhs) -> match subst_expr(b.rhs, bind_map) {
+              #err(e) -> #err(e),
+              #ok(inst_rhs) -> {
+                pat = match direction { #leftToRight -> inst_lhs, #rightToLeft -> inst_rhs };
+                repl = match direction { #leftToRight -> inst_rhs, #rightToLeft -> inst_lhs };
+                match rewrite_at_path(goal, at, pat, repl) {
+                  #err(e) -> #err(e),
+                  #ok(rewritten) -> if !is_discharged(rewritten, st) { #err(#rewriteNotDischarged) } else {
+                    s1 = check_state_add_dep(st, rule_id);
+                    #ok(check_state_lower_grade(s1, entry.grade))
+                  },
+                }
+              },
+            },
+          },
+          _ -> #err(#rewriteLawNotEquality(rule_id)),
+        },
+        _ -> #err(#rewriteLawNotEquality(rule_id)),
+      },
+    },
+  },
+};
+
+/// Computes and justifies the exact finite set of expected values for a `#cases` domain.
+///
+/// Compares exact arbitrary-precision `span = hi - lo + 1` against `max_case_arms()` directly, avoiding any
+/// narrow-integer cast truncation hazard.
+///
+/// ## Params
+/// - [hyps]: Active scoped hypotheses.
+/// - [on]: Scrutinee expression.
+/// - [domain]: Case-split domain.
+///
+/// ## Returns
+/// `#ok(ValSet)` or `#err(#unjustifiedCaseDomain)`.
+local expected_case_values(hyps: [ProofExpr], on: ProofExpr, domain: CaseDomain) -> #ok(ValSet)
+  | #err(ProofError) = match domain {
+  #bool -> #ok(val_set_insert(val_set_insert(val_set_empty(), #bool(false)), #bool(true))),
+  #finiteAtoms(atoms) -> if atoms.len == 0 || atoms.len > max_case_arms() {
+    #err(#unjustifiedCaseDomain)
+  } else {
+    built = loop i {
+      initial seen: Map(int, bool) = Map();
+      initial vals = val_set_empty();
+      initial ok = true;
+      while i < atoms.len && ok;
+      a = atoms[i] else #outOfBounds -> SymId(raw: 0);
+      if seen.contains(a.raw) {
+        ok' = false;
+      } else {
+        seen' = seen.set(a.raw, true);
+        vals' = val_set_insert(vals, #atom(a));
+      };
+      {
+        .ok = ok;
+        .vals = vals;
+      }
+    };
+    if !built.ok || !hyps_justify_finite_atoms(hyps, on, atoms) { #err(#unjustifiedCaseDomain) } else {
+      #ok(built.vals)
+    }
+  },
+  #intRange(lo, hi) -> if lo > hi { #err(#unjustifiedCaseDomain) } else {
+    span = hi - lo + 1;
+    if span < 1 || span > max_case_arms() || !hyps_justify_int_range(hyps, on, lo, hi) {
+      #err(#unjustifiedCaseDomain)
+    } else {
+      vals = loop i {
+        initial s = val_set_empty();
+        while i < span;
+        s' = val_set_insert(s, #int(lo + i));
+        s
+      };
+      #ok(vals)
+    }
+  },
+};
+
+/// Verifies a `#cases` split exhaustiveness and schedules arm verification on [work].
+///
+/// Mirrors `proof_kernel::check_rules::check_cases`.
+///
+/// ## Params
+/// - [st]: Active [CheckState].
+/// - [goal]: Goal proposition verified in every arm.
+/// - [on]: Scrutinee expression.
+/// - [domain]: Finite case domain.
+/// - [arms]: Case arm list.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// `#ok([Work])` with `#casesArm` queued, or `#err(ProofError)`.
+check_cases(
+  st: CheckState,
+  goal: ProofExpr,
+  on: ProofExpr,
+  domain: CaseDomain,
+  arms: [CaseArm],
+  work: [Work],
+) -> #ok([Work]) | #err(ProofError) = match expected_case_values(st.hyps, on, domain) {
+  #err(e) -> #err(e),
+  #ok(expected_vals) -> if arms.len != expected_vals.count { #err(#nonExhaustiveCases) } else {
+    // Verify every arm covers a distinct member of `expected_vals`.
+    cover_ok = loop i {
+      initial covered = val_set_empty();
+      initial ok = true;
+      while i < arms.len && ok;
+      arm = arms[i] else #outOfBounds -> CaseArm(value: #bool(false), body: #assume(AssumeTerm(why: "")));
+      if !val_set_contains(expected_vals, arm.value) || val_set_contains(covered, arm.value) {
+        ok' = false;
+      } else {
+        covered' = val_set_insert(covered, arm.value);
+      };
+      ok
+    };
+    if !cover_ok { #err(#nonExhaustiveCases) } else {
+      is_bool = domain is #bool;
+      #ok(work.push(#casesArm(CasesArmWork(on:, is_bool:, goal:, arms:, idx: 0))))
+    }
+  },
+};
+
+/// Splits a leading `on >= 0 => body` guard off [goal] when present.
+///
+/// ## Params
+/// - [goal]: Target induction goal.
+/// - [on]: Induction variable symbol.
+///
+/// ## Returns
+/// `{ body, has_goal_guard, goal_guard }` describing whether [goal] carries a guard.
+local split_induction_guard(goal: ProofExpr, on: SymId) -> {
+  body: ProofExpr,
+  has_goal_guard: bool,
+  goal_guard: ProofExpr,
+} = match goal {
+  #binary(b) -> match b.op {
+    #implies -> if is_nonneg_guard(b.lhs, on) {
+      {
+        .body = b.rhs;
+        .has_goal_guard = true;
+        .goal_guard = b.lhs;
+      }
+    } else {
+      {
+        .body = goal;
+        .has_goal_guard = false;
+        .goal_guard = expr_bool(false);
+      }
+    },
+    _ -> {
+      .body = goal;
+      .has_goal_guard = false;
+      .goal_guard = expr_bool(false);
+    },
+  },
+  _ -> {
+    .body = goal;
+    .has_goal_guard = false;
+    .goal_guard = expr_bool(false);
+  },
+};
+
+/// Verifies `#induction` preconditions and schedules base and step subproofs on [work].
+///
+/// Mirrors `proof_kernel::check_rules::check_induction`: requires `on >= 0` (either as the goal's leading
+/// antecedent or an active hypothesis), forbids ambient hypotheses referencing `on`, hides ambient `on >= 0`
+/// guards during the base case, and restores them afterward.
+///
+/// ## Params
+/// - [st]: Active [CheckState].
+/// - [goal]: Target goal proposition.
+/// - [on]: Induction variable symbol.
+/// - [base_term]: Base-case proof at `on := 0`.
+/// - [step_term]: Inductive-step proof at `on := on + 1`.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// `#ok(RuleStateWork)` or `#err(ProofError)`.
+check_induction(
+  st: CheckState,
+  goal: ProofExpr,
+  on: SymId,
+  base_term: ProofTerm,
+  step_term: ProofTerm,
+  work: [Work],
+) -> #ok(RuleStateWork) | #err(ProofError) {
+  goal_split = split_induction_guard(goal, on);
+  // Scan ambient hypotheses: nonneg guards satisfy precondition, any other mention of `on` fails.
+  hyp_scan = loop i {
+    initial has_hyp_guard = false;
+    initial leaked = false;
+    while i < st.hyps.len && !leaked;
+    h = st.hyps[i] else #outOfBounds -> expr_bool(false);
+    if is_nonneg_guard(h, on) {
+      has_hyp_guard' = true;
+    } else {
+      fvs = collect_free_vars(h, Map());
+      if fvs.contains(on.raw) {
+        leaked' = true;
+      };
+    };
+    {
+      .has_hyp_guard = has_hyp_guard;
+      .leaked = leaked;
+    }
+  };
+  if hyp_scan.leaked || !goal_split.has_goal_guard && !hyp_scan.has_hyp_guard {
+    #err(#invalidInduction(on))
+  } else {
+    zero_bind: Map(int, ProofExpr) = Map().set(on.raw, expr_int(0));
+    match subst_expr(goal_split.body, zero_bind) {
+      #err(e) -> #err(e),
+      #ok(base_goal) -> {
+        succ_expr = expr_binary(#add, expr_var(on), expr_int(1));
+        succ_bind: Map(int, ProofExpr) = Map().set(on.raw, succ_expr);
+        match subst_expr(goal_split.body, succ_bind) {
+          #err(e) -> #err(e),
+          #ok(step_goal) -> {
+            hid = check_state_remove_nonneg_hyps(st, on);
+            guard_expr = if goal_split.has_goal_guard { goal_split.goal_guard } else {
+              expr_binary(#ge, expr_var(on), expr_int(0))
+            };
+            // LIFO push: base first, then step under [guard, ih], then restore.
+            w0 = if hid.hidden.len > 0 { work.push(#restoreHidden(hid.hidden)) } else { work };
+            w1 = w0.push(#popHyps(2)).push(#verify(VerifyWork(goal: step_goal, term: step_term)));
+            w2 = w1.push(#pushHyps([guard_expr, goal_split.body]));
+            w3 = w2.push(#verify(VerifyWork(goal: base_goal, term: base_term)));
+            #ok(RuleStateWork(state: hid.state, work: w3))
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Verifies a `#use` law instantiation against [goal] mirroring `check_use`.
+///
+/// Accepts either exact instantiation of `full_prop` or instantiation of `conclusion` with every peeled
+/// premise active in [st].
+///
+/// ## Params
+/// - [st]: Active [CheckState].
+/// - [goal]: Current goal proposition.
+/// - [rule_id]: Cited law identifier.
+/// - [args]: Indexed argument expressions matching law binders.
+///
+/// ## Returns
+/// `#ok(CheckState)` with recorded dependency and lowered grade, or `#err(ProofError)`.
+check_use(st: CheckState, goal: ProofExpr, rule_id: LawId, args: [ProofExpr]) -> #ok(CheckState)
+  | #err(ProofError) = match law_context_get(st.ctx, rule_id) {
+  #none -> #err(#unknownLaw(rule_id)),
+  #some(entry) -> if args.len != entry.binders.len {
+    #err(#lawArityMismatch(LawArityErr(law_id: rule_id, expected: entry.binders.len, found: args.len)))
+  } else {
+    bind_map = loop i {
+      initial m: Map(int, ProofExpr) = Map();
+      while i < args.len;
+      b = entry.binders[i] else #outOfBounds -> SymId(raw: 0);
+      a = args[i] else #outOfBounds -> expr_bool(false);
+      m' = m.set(b.raw, a);
+      m
+    };
+    match subst_expr(entry.full_prop, bind_map) {
+      #err(e) -> #err(e),
+      #ok(inst_full) -> if expr_eq(inst_full, goal) {
+        s1 = check_state_add_dep(st, rule_id);
+        #ok(check_state_lower_grade(s1, entry.grade))
+      } else {
+        match subst_expr(entry.conclusion, bind_map) {
+          #err(e) -> #err(e),
+          #ok(inst_conc) -> if !expr_eq(inst_conc, goal) { #err(#useGoalMismatch(rule_id)) } else {
+            match check_law_premises(st, rule_id, entry.premises, bind_map) {
+              #err(e) -> #err(e),
+              #ok -> {
+                s1 = check_state_add_dep(st, rule_id);
+                #ok(check_state_lower_grade(s1, entry.grade))
+              },
+            }
+          },
+        }
+      },
+    }
+  },
+};

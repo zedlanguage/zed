@@ -1,0 +1,389 @@
+//! Canonical deterministic binary codec and framed `Domain::Cert` BLAKE3 digest for [BilinearCert]
+//! (`KIND_BILINEAR_CERT = 8`).
+//!
+//! Mirrors: crates/zed-verify/src/bilinear/codec.rs 1-to-1. Header layout is `b"ZEDVCERT"`, little-endian
+//! `u16` format version (`1`), kind byte (`8`), followed by canonical minimal LEB128 varints and minimal
+//! signed little-endian exact integers with anti-OOM element count bounds and exact EOF verification.
+
+import verify.bilinear.types.{
+  BilinearCert,
+  BilinearDecodeRes,
+  FactorEntry,
+  TensorEntry,
+  factor_entry_default,
+  tensor_entry_default,
+};
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{
+  Reader,
+  Writer,
+  reader_count_min,
+  reader_finish,
+  reader_header,
+  reader_int,
+  reader_new,
+  reader_u32v,
+  writer_count,
+  writer_header,
+  writer_int,
+  writer_into_bytes,
+  writer_new,
+  writer_u32v,
+};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+/// Kind tag (`8`) of an encoded [BilinearCert] inside `b"ZEDVCERT"`.
+///
+/// Mirrors `crates/zed-verify/src/bilinear/codec.rs::KIND_BILINEAR_CERT`.
+///
+/// ## Returns
+/// Kind tag byte `8`.
+kind_bilinear_cert() -> int = 8;
+
+/// Framed `Domain::Cert` BLAKE3 domain-separation tag for [BilinearCert].
+///
+/// Mirrors `crates/zed-verify/src/bilinear/codec.rs::BILINEAR_CERT_HASH_TAG`.
+///
+/// ## Returns
+/// Exact domain tag string `"zed.verify.bilinear.cert.v1"`.
+bilinear_cert_hash_tag() -> Utf8String = "zed.verify.bilinear.cert.v1";
+
+/// Decoded target tensor array paired with the advanced [Reader].
+///
+/// ## Fields
+/// - [entries]: decoded [TensorEntry] array.
+/// - [reader]: reader advanced past the target section.
+local struct ReadTarget { entries: [TensorEntry], reader: Reader }
+
+/// Decoded factor matrix array paired with the advanced [Reader].
+///
+/// ## Fields
+/// - [entries]: decoded [FactorEntry] array.
+/// - [reader]: reader advanced past the factor section.
+local struct ReadFactor { entries: [FactorEntry], reader: Reader }
+
+/// Decoded header dimensions `(dim_a, dim_b, dim_c, rank_count, scale)` plus advanced [Reader].
+///
+/// ## Fields
+/// - [dim_a]: decoded left input dimension.
+/// - [dim_b]: decoded right input dimension.
+/// - [dim_c]: decoded output dimension.
+/// - [rank_count]: decoded rank count.
+/// - [scale]: decoded exact integer scale $D$.
+/// - [reader]: reader positioned at the target section.
+local struct ReadMeta { dim_a: int, dim_b: int, dim_c: int, rank_count: int, scale: int, reader: Reader }
+
+/// Result of decoding one [TensorEntry] or target array.
+local type ReadTargetRes = #ok(ReadTarget) | #err(CertError);
+
+/// Result of decoding one [FactorEntry] or factor array.
+local type ReadFactorRes = #ok(ReadFactor) | #err(CertError);
+
+/// Result of decoding certificate dimensions and scale.
+local type ReadMetaRes = #ok(ReadMeta) | #err(CertError);
+
+/// Decoded single [TensorEntry] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [entry]: decoded tensor entry.
+/// - [reader]: advanced reader.
+local struct ReadOneTarget { entry: TensorEntry, reader: Reader }
+
+/// Decoded single [FactorEntry] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [entry]: decoded factor entry.
+/// - [reader]: advanced reader.
+local struct ReadOneFactor { entry: FactorEntry, reader: Reader }
+
+/// Result of decoding one [TensorEntry].
+local type ReadOneTargetRes = #ok(ReadOneTarget) | #err(CertError);
+
+/// Result of decoding one [FactorEntry].
+local type ReadOneFactorRes = #ok(ReadOneFactor) | #err(CertError);
+
+/// Writes one sparse factor matrix (`u`, `v`, or `w`) onto [w].
+///
+/// Mirrors `crates/zed-verify/src/bilinear/codec.rs::write_factor`.
+///
+/// ## Params
+/// - [w]: canonical binary writer.
+/// - [entries]: sparse factor entries to serialize.
+///
+/// ## Returns
+/// Updated [Writer] with count and `(rank, index, value)` triples appended.
+local write_factor(w: Writer, entries: [FactorEntry]) -> Writer {
+  def_f: FactorEntry = factor_entry_default();
+  // Prefix the factor table with its varint element count.
+  w0 = writer_count(w, entries.len);
+  loop idx {
+    initial .cur = w0;
+    while idx < entries.len;
+    e: FactorEntry = entries[idx] else #outOfBounds -> def_f;
+    // Encode `(rank, index)` as minimal u32 varints and `value` as minimal signed LE.
+    c1 = writer_u32v(cur, e.rank);
+    c2 = writer_u32v(c1, e.index);
+    cur' = writer_int(c2, e.value);
+  }.cur
+}
+
+/// Writes the header-free canonical payload of [cert] onto [w].
+///
+/// Mirrors `crates/zed-verify/src/bilinear/codec.rs::write_payload`.
+///
+/// ## Params
+/// - [w]: canonical binary writer.
+/// - [cert]: bilinear certificate payload to serialize.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_payload(w: Writer, cert: BilinearCert) -> Writer {
+  def_t: TensorEntry = tensor_entry_default();
+  // Write dimensions, rank count, and exact integer scale first.
+  w1 = writer_u32v(w, cert.dim_a);
+  w2 = writer_u32v(w1, cert.dim_b);
+  w3 = writer_u32v(w2, cert.dim_c);
+  w4 = writer_u32v(w3, cert.rank_count);
+  w5 = writer_int(w4, cert.scale);
+  // Write the sparse target tensor entries `(i, j, k, value)`.
+  w6 = writer_count(w5, cert.target.len);
+  w7 = loop idx {
+    initial .cur = w6;
+    while idx < cert.target.len;
+    e: TensorEntry = cert.target[idx] else #outOfBounds -> def_t;
+    c1 = writer_u32v(cur, e.i);
+    c2 = writer_u32v(c1, e.j);
+    c3 = writer_u32v(c2, e.k);
+    cur' = writer_int(c3, e.value);
+  }.cur;
+  // Write U, V, and W sparse factor matrices in fixed canonical order.
+  w8 = write_factor(w7, cert.u);
+  w9 = write_factor(w8, cert.v);
+  write_factor(w9, cert.w)
+}
+
+/// Computes the canonical framed `Domain::Cert` BLAKE3-256 digest of [cert].
+///
+/// Mirrors `crates/zed-verify/src/bilinear/codec.rs::bilinear_cert_digest` bit-for-bit.
+///
+/// ## Params
+/// - [cert]: bilinear certificate to hash.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+bilinear_cert_digest(cert: BilinearCert) -> Digest {
+  // Serialize payload bytes identically to `encode_bilinear_cert` without the 11-byte header.
+  payload = writer_into_bytes(write_payload(writer_new(), cert));
+  hasher_new(#cert).write_str(bilinear_cert_hash_tag()).write_bytes(payload).finish
+}
+
+/// Encodes [cert] into its unique canonical binary byte string.
+///
+/// Mirrors `crates/zed-verify/src/bilinear/codec.rs::encode_bilinear_cert` bit-for-bit.
+///
+/// ## Params
+/// - [cert]: bilinear certificate to encode.
+///
+/// ## Returns
+/// Canonical encoded byte array starting with `ZEDVCERT`, LE `u16(1)`, kind `8`.
+encode_bilinear_cert(cert: BilinearCert) -> [int] {
+  w0 = writer_header(kind_bilinear_cert());
+  writer_into_bytes(write_payload(w0, cert))
+}
+
+/// Decodes one [TensorEntry] `(i, j, k, value)` from [r].
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok(ReadOneTarget)` or `#err(CertError)`.
+local read_one_target(r: Reader) -> ReadOneTargetRes = match reader_u32v(r) {
+  #err(e) -> #err(e),
+  #ok(ri) -> match reader_u32v(ri.reader) {
+    #err(e) -> #err(e),
+    #ok(rj) -> match reader_u32v(rj.reader) {
+      #err(e) -> #err(e),
+      #ok(rk) -> match reader_int(rk.reader) {
+        #err(e) -> #err(e),
+        #ok(rv) -> #ok(
+          ReadOneTarget(
+            entry: TensorEntry(i: ri.val, j: rj.val, k: rk.val, value: rv.val),
+            reader: rv.reader,
+          ),
+        ),
+      },
+    },
+  },
+};
+
+/// Decodes the anti-OOM-bounded target tensor entry list from [r] (`min_elem_bytes = 4`).
+///
+/// Mirrors `crates/zed-verify/src/bilinear/codec.rs::read_target`.
+///
+/// ## Params
+/// - [r]: active binary reader positioned at the target count.
+///
+/// ## Returns
+/// `#ok(ReadTarget)` or `#err(CertError)`.
+local read_target(r: Reader) -> ReadTargetRes = match reader_count_min(r, 4) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    // Each TensorEntry consumes at least 4 bytes (`i`, `j`, `k`, and length-prefixed `value`).
+    st = loop idx {
+      initial .cur = cnt.reader;
+      initial .out: [TensorEntry] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while idx < cnt.val && match err { #ok -> true, #err(_) -> false };
+      match read_one_target(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(one) -> {
+          out' = out.push(one.entry);
+          cur' = one.reader;
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadTarget(entries: st.out, reader: st.cur)) }
+  },
+};
+
+/// Decodes one [FactorEntry] `(rank, index, value)` from [r].
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok(ReadOneFactor)` or `#err(CertError)`.
+local read_one_factor(r: Reader) -> ReadOneFactorRes = match reader_u32v(r) {
+  #err(e) -> #err(e),
+  #ok(rr) -> match reader_u32v(rr.reader) {
+    #err(e) -> #err(e),
+    #ok(rx) -> match reader_int(rx.reader) {
+      #err(e) -> #err(e),
+      #ok(rv) -> #ok(
+        ReadOneFactor(entry: FactorEntry(rank: rr.val, index: rx.val, value: rv.val), reader: rv.reader),
+      ),
+    },
+  },
+};
+
+/// Decodes one anti-OOM-bounded factor matrix list from [r] (`min_elem_bytes = 3`).
+///
+/// Mirrors `crates/zed-verify/src/bilinear/codec.rs::read_factor`.
+///
+/// ## Params
+/// - [r]: active binary reader positioned at the factor count.
+///
+/// ## Returns
+/// `#ok(ReadFactor)` or `#err(CertError)`.
+local read_factor(r: Reader) -> ReadFactorRes = match reader_count_min(r, 3) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    // Each FactorEntry consumes at least 3 bytes (`rank`, `index`, and length-prefixed `value`).
+    st = loop idx {
+      initial .cur = cnt.reader;
+      initial .out: [FactorEntry] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while idx < cnt.val && match err { #ok -> true, #err(_) -> false };
+      match read_one_factor(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(one) -> {
+          out' = out.push(one.entry);
+          cur' = one.reader;
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadFactor(entries: st.out, reader: st.cur)) }
+  },
+};
+
+/// Decodes the 5 leading scalar fields `(dim_a, dim_b, dim_c, rank_count, scale)` from [r].
+///
+/// ## Params
+/// - [r]: active binary reader positioned right after the 11-byte certificate header.
+///
+/// ## Returns
+/// `#ok(ReadMeta)` or `#err(CertError)`.
+local read_meta(r: Reader) -> ReadMetaRes = match reader_u32v(r) {
+  #err(e) -> #err(e),
+  #ok(ra) -> match reader_u32v(ra.reader) {
+    #err(e) -> #err(e),
+    #ok(rb) -> match reader_u32v(rb.reader) {
+      #err(e) -> #err(e),
+      #ok(rc) -> match reader_u32v(rc.reader) {
+        #err(e) -> #err(e),
+        #ok(rr) -> match reader_int(rr.reader) {
+          #err(e) -> #err(e),
+          #ok(rs) -> #ok(
+            ReadMeta(
+              dim_a: ra.val,
+              dim_b: rb.val,
+              dim_c: rc.val,
+              rank_count: rr.val,
+              scale: rs.val,
+              reader: rs.reader,
+            ),
+          ),
+        },
+      },
+    },
+  },
+};
+
+/// Decodes a canonical [BilinearCert] byte array with full anti-OOM bounds and EOF checking.
+///
+/// Rejects bad magic, unsupported version, wrong kind (`!= 8`), truncation, non-canonical varint or integer
+/// encodings, declared counts exceeding remaining bytes, and trailing bytes. Mirrors
+/// `crates/zed-verify/src/bilinear/codec.rs::decode_bilinear_cert` 1-to-1.
+///
+/// ## Params
+/// - [bytes]: encoded byte array (`0..=255`).
+///
+/// ## Returns
+/// `#ok(BilinearCert)` or `#err(CertError)`.
+decode_bilinear_cert(bytes: [int]) -> BilinearDecodeRes = match reader_header(
+  reader_new(bytes),
+  kind_bilinear_cert(),
+) {
+  #err(e) -> #err(e),
+  #ok(r0) -> match read_meta(r0) {
+    #err(e) -> #err(e),
+    #ok(m) -> match read_target(m.reader) {
+      #err(e) -> #err(e),
+      #ok(rt) -> match read_factor(rt.reader) {
+        #err(e) -> #err(e),
+        #ok(ru) -> match read_factor(ru.reader) {
+          #err(e) -> #err(e),
+          #ok(rv) -> match read_factor(rv.reader) {
+            #err(e) -> #err(e),
+            #ok(rw) -> match reader_finish(rw.reader) {
+              #err(e) -> #err(e),
+              #ok -> #ok(
+                BilinearCert(
+                  dim_a: m.dim_a,
+                  dim_b: m.dim_b,
+                  dim_c: m.dim_c,
+                  rank_count: m.rank_count,
+                  scale: m.scale,
+                  target: rt.entries,
+                  u: ru.entries,
+                  v: rv.entries,
+                  w: rw.entries,
+                ),
+              ),
+            },
+          },
+        },
+      },
+    },
+  },
+};

@@ -1,0 +1,312 @@
+//! Carrier-sort union-find unifying compound `Opaque` nodes and variable slots prior to bottom-up term fact
+//! derivation for `verify.egraph_verify`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/uf.rs (`SortUnionFind`).
+
+import verify.egraph_verify.error.{EGraphVerifyError};
+
+import verify.egraph_verify.term.{CertSort, OptCertSort, cert_sort_is_float, cert_sort_is_numeric};
+
+import verify.egraph_verify.uf.{get_sort, iota, parent_find_compress, set_sort, sort_err, unify_sorts};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.arr.{get_bool, get_int};
+
+/// Carrier-sort union-find unifying compound `Opaque` nodes and variable slots prior to bottom-up fact
+/// derivation.
+///
+/// ## Fields
+/// - [parent]: parent link per slot.
+/// - [rank]: union-by-rank depth bound per root.
+/// - [sort]: unified carrier sort per root.
+/// - [must_be_numeric]: `true` when component requires a numeric sort.
+/// - [must_be_float]: `true` when component requires a float sort.
+struct SortUnionFind {
+  parent: [int],
+  rank: [int],
+  sort: [CertSort],
+  must_be_numeric: [bool],
+  must_be_float: [bool],
+}
+
+/// Result of pushing a slot onto [SortUnionFind].
+///
+/// ## Fields
+/// - [slot]: newly allocated slot index.
+/// - [suf]: updated [SortUnionFind].
+struct SufPushRes { slot: int, suf: SortUnionFind }
+
+/// Result of path-compressing `find` on [SortUnionFind].
+///
+/// ## Fields
+/// - [root]: canonical representative index.
+/// - [suf]: updated [SortUnionFind].
+struct SufFindRes { root: int, suf: SortUnionFind }
+
+/// Result of resolving a finalized sort on [SortUnionFind].
+///
+/// ## Fields
+/// - [sort]: resolved [CertSort].
+/// - [suf]: updated [SortUnionFind].
+struct SufResolveRes { sort: CertSort, suf: SortUnionFind }
+
+/// Result of fallible sort constraint / union on [SortUnionFind].
+type SufRes = #ok(SortUnionFind) | #err(EGraphVerifyError);
+
+/// Initializes a [SortUnionFind] with [n] unconstrained `#csOpaque` slots.
+///
+/// ## Params
+/// - [n]: number of initial term slots.
+///
+/// ## Returns
+/// Fresh [SortUnionFind].
+sort_uf_new(n: int) -> SortUnionFind {
+  sorts = loop i {
+    initial .out: [CertSort] = [];
+    while i < n;
+    out' = out.push(#csOpaque);
+  }.out;
+  SortUnionFind(
+    parent: iota(n),
+    rank: fill_ints(n, 0),
+    sort: sorts,
+    must_be_numeric: fill_bools(n, false),
+    must_be_float: fill_bools(n, false),
+  )
+}
+
+/// Appends one new variable slot initialized with [sort] to [suf].
+///
+/// ## Params
+/// - [suf]: sort union-find.
+/// - [sort]: initial sort constraint for the slot.
+///
+/// ## Returns
+/// [SufPushRes] with allocated index and updated union-find.
+sort_uf_push_slot(suf: SortUnionFind, sort: CertSort) -> SufPushRes {
+  idx = suf.parent.len;
+  next_suf = SortUnionFind(
+    parent: suf.parent.push(idx),
+    rank: suf.rank.push(0),
+    sort: suf.sort.push(sort),
+    must_be_numeric: suf.must_be_numeric.push(false),
+    must_be_float: suf.must_be_float.push(false),
+  );
+  SufPushRes(slot: idx, suf: next_suf)
+}
+
+/// Path-compressing `find` on [SortUnionFind].
+///
+/// ## Params
+/// - [suf]: sort union-find.
+/// - [x]: slot index.
+///
+/// ## Returns
+/// [SufFindRes] with root and updated state.
+local sort_uf_find(suf: SortUnionFind, x: int) -> SufFindRes {
+  fc = parent_find_compress(suf.parent, x);
+  SufFindRes(
+    root: fc.root,
+    suf: SortUnionFind(
+      parent: fc.parent,
+      rank: suf.rank,
+      sort: suf.sort,
+      must_be_numeric: suf.must_be_numeric,
+      must_be_float: suf.must_be_float,
+    ),
+  )
+}
+
+/// Validates and writes unified sort and numeric/float flags onto [root].
+///
+/// ## Params
+/// - [suf]: sort union-find.
+/// - [root]: root slot index.
+/// - [merged]: candidate unified sort.
+/// - [num]: requires numeric sort flag.
+/// - [flt]: requires float sort flag.
+/// - [lhs]: left term handle for diagnostics.
+/// - [rhs]: right term handle for diagnostics.
+///
+/// ## Returns
+/// `#ok(updated_suf)` or `#err(#egSortMismatch(...))`.
+local sort_uf_apply_root(
+  suf: SortUnionFind,
+  root: int,
+  merged: OptCertSort,
+  num: bool,
+  flt: bool,
+  lhs: int,
+  rhs: int,
+) -> SufRes = match merged {
+  #none -> #err(sort_err(lhs, rhs)),
+  #some(s) -> {
+    is_opq = match s { #csOpaque -> true, _ -> false };
+    ok = is_opq || (!flt || cert_sort_is_float(s)) && (!num || cert_sort_is_numeric(s));
+    if !ok { #err(sort_err(lhs, rhs)) } else {
+      #ok(
+        SortUnionFind(
+          parent: suf.parent,
+          rank: suf.rank,
+          sort: set_sort(suf.sort, root, s),
+          must_be_numeric: set_bool(suf.must_be_numeric, root, num),
+          must_be_float: set_bool(suf.must_be_float, root, flt),
+        ),
+      )
+    }
+  },
+};
+
+/// Constrains slot [x]'s equivalence class with [req] sort and `(num, flt)` flags.
+///
+/// ## Params
+/// - [suf]: sort union-find.
+/// - [x]: target slot index.
+/// - [req]: required [CertSort].
+/// - [num]: requires numeric carrier.
+/// - [flt]: requires float carrier.
+/// - [lhs]: left term handle for diagnostics.
+/// - [rhs]: right term handle for diagnostics.
+///
+/// ## Returns
+/// `#ok(updated_suf)` or `#err(EGraphVerifyError)`.
+sort_uf_set_class(
+  suf: SortUnionFind,
+  x: int,
+  req: CertSort,
+  num: bool,
+  flt: bool,
+  lhs: int,
+  rhs: int,
+) -> SufRes {
+  fr = sort_uf_find(suf, x);
+  r = fr.root;
+  u1 = fr.suf;
+  n2 = get_bool(u1.must_be_numeric, r, false) || num;
+  f2 = get_bool(u1.must_be_float, r, false) || flt;
+  sort_uf_apply_root(u1, r, unify_sorts(get_sort(u1.sort, r), req), n2, f2, lhs, rhs)
+}
+
+/// Constrains slot [x] to exact sort [req].
+///
+/// ## Params
+/// - [suf]: sort union-find.
+/// - [x]: target slot index.
+/// - [req]: required [CertSort].
+/// - [me]: enclosing term handle.
+/// - [peer]: peer term handle.
+///
+/// ## Returns
+/// `#ok(updated_suf)` or `#err(EGraphVerifyError)`.
+sort_uf_set_exact(
+  suf: SortUnionFind,
+  x: int,
+  req: CertSort,
+  me: int,
+  peer: int,
+) -> SufRes = sort_uf_set_class(suf, x, req, false, false, me, peer);
+
+/// Constrains [idx] and every child handle in [args] to exact sort [req].
+///
+/// ## Params
+/// - [suf]: sort union-find.
+/// - [idx]: parent slot index.
+/// - [args]: child term handles.
+/// - [req]: required [CertSort].
+/// - [me]: parent term handle.
+///
+/// ## Returns
+/// `#ok(updated_suf)` or `#err(EGraphVerifyError)`.
+sort_uf_set_exact_all(
+  suf: SortUnionFind,
+  idx: int,
+  args: [int],
+  req: CertSort,
+  me: int,
+) -> SufRes = match sort_uf_set_exact(suf, idx, req, me, me) {
+  #err(e) -> #err(e),
+  #ok(u0) -> {
+    st = loop i {
+      initial .cur = u0;
+      initial .err: #ok | #err(EGraphVerifyError) = #ok;
+      while i < args.len && match err { #ok -> true, _ -> false };
+      c = get_int(args, i, 0);
+      match sort_uf_set_exact(cur, c, req, me, c) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(unext) -> {
+          cur' = unext;
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(st.cur) }
+  },
+};
+
+/// Unifies sort slots [a] and [b], propagating numeric and float flags.
+///
+/// ## Params
+/// - [suf]: sort union-find.
+/// - [a]: first slot index.
+/// - [b]: second slot index.
+/// - [me]: enclosing term handle.
+/// - [peer]: peer term handle.
+///
+/// ## Returns
+/// `#ok(updated_suf)` or `#err(EGraphVerifyError)`.
+sort_uf_union(suf: SortUnionFind, a: int, b: int, me: int, peer: int) -> SufRes {
+  fa = sort_uf_find(suf, a);
+  fb = sort_uf_find(fa.suf, b);
+  ra = fa.root;
+  rb = fb.root;
+  u1 = fb.suf;
+  if ra == rb { #ok(u1) } else {
+    num = get_bool(u1.must_be_numeric, ra, false) || get_bool(u1.must_be_numeric, rb, false);
+    flt = get_bool(u1.must_be_float, ra, false) || get_bool(u1.must_be_float, rb, false);
+    r_ra = get_int(u1.rank, ra, 0);
+    r_rb = get_int(u1.rank, rb, 0);
+    keep = if r_ra < r_rb then rb else ra;
+    drop = if r_ra < r_rb then ra else rb;
+    next_rank = if r_ra == r_rb then set_int(u1.rank, ra, r_ra + 1) else u1.rank;
+    u2 = SortUnionFind(
+      parent: u1.parent,
+      rank: next_rank,
+      sort: u1.sort,
+      must_be_numeric: u1.must_be_numeric,
+      must_be_float: u1.must_be_float,
+    );
+    merged = unify_sorts(get_sort(u2.sort, ra), get_sort(u2.sort, rb));
+    match sort_uf_apply_root(u2, keep, merged, num, flt, me, peer) {
+      #err(e) -> #err(e),
+      #ok(u3) -> #ok(
+        SortUnionFind(
+          parent: set_int(u3.parent, drop, keep),
+          rank: u3.rank,
+          sort: u3.sort,
+          must_be_numeric: u3.must_be_numeric,
+          must_be_float: u3.must_be_float,
+        ),
+      ),
+    }
+  }
+}
+
+/// Resolves the finalized [CertSort] for slot [x] (defaulting `#csOpaque` with `must_be_float` to `#csF64`).
+///
+/// ## Params
+/// - [suf]: sort union-find.
+/// - [x]: slot index.
+///
+/// ## Returns
+/// [SufResolveRes] with resolved sort and path-compressed union-find.
+sort_uf_resolve(suf: SortUnionFind, x: int) -> SufResolveRes {
+  fr = sort_uf_find(suf, x);
+  s = get_sort(fr.suf.sort, fr.root);
+  out = match s {
+    #csOpaque -> if get_bool(fr.suf.must_be_float, fr.root, false) then #csF64 else #csOpaque,
+    _ -> s,
+  };
+  SufResolveRes(sort: out, suf: fr.suf)
+}

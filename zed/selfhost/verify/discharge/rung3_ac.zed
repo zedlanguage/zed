@@ -1,0 +1,273 @@
+//! Strictly iterative AC canonicalization and certificate hashing for Rung 3 (`design/04-06 §3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung3.rs (`canonicalize_ac`, `push_ac_visit`, `is_merged_true`,
+//! `rung3_cert`) 1-to-1.
+
+import hash.digest.{Digest, digest_cmp};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{SymId};
+
+import verify.discharge.expr_eq.{proof_expr_eq};
+
+import verify.discharge.expr_ops.{default_proof_expr, pe_binary, pe_call, pe_if, pe_unary};
+
+import verify.proof_kernel.expr.{BinOp, ProofExpr, UnOp};
+
+import verify.proof_kernel.hash.{expr_digest};
+
+/// Payload for call reconstruction on the iterative AC stack.
+///
+/// ## Fields
+/// - [func]: function [SymId].
+/// - [arity]: number of arguments to slice off output stack.
+local struct AcCallRebuild { func: SymId, arity: int }
+
+/// Stack step for strictly iterative [canonicalize_ac].
+///
+/// ## Variants
+/// - [#acVisit(ProofExpr)]: expand node onto stack.
+/// - [#acRebuildUnary(UnOp)]: pop 1 operand and rebuild unary node.
+/// - [#acRebuildBinary(BinOp)]: pop rhs/lhs, sort commutative operands by digest, and rebuild.
+/// - [#acRebuildCall(AcCallRebuild)]: collect trailing args and rebuild call.
+/// - [#acRebuildTuple(int)]: collect trailing elements and rebuild tuple.
+/// - [#acRebuildIf]: pop else/then/cond and rebuild conditional.
+local type AcStep = #acVisit(ProofExpr)
+  | #acRebuildUnary(UnOp)
+  | #acRebuildBinary(BinOp)
+  | #acRebuildCall(AcCallRebuild)
+  | #acRebuildTuple(int)
+  | #acRebuildIf;
+
+/// Mutable state for [canonicalize_ac].
+///
+/// ## Fields
+/// - [stk]: active AC traversal stack.
+/// - [out]: rebuilt expression operand stack.
+local struct AcState { stk: [AcStep], out: [ProofExpr] }
+
+/// Pops the final [ProofExpr] from [stk], returning the prefix slice.
+///
+/// ## Params
+/// - [stk]: expression stack.
+///
+/// ## Returns
+/// Remaining prefix slice.
+local pop_expr(stk: [ProofExpr]) -> [ProofExpr] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    loop i {
+      initial .out: [ProofExpr] = [];
+      while i < n - 1;
+      el: ProofExpr = stk[i] else #outOfBounds -> default_proof_expr();
+      out' = out.push(el);
+    }.out
+  }
+}
+
+/// Splits the trailing [count] expressions off [stk] into `.prefix` and `.tail`.
+///
+/// ## Params
+/// - [stk]: expression stack.
+/// - [count]: number of trailing elements to split off.
+///
+/// ## Returns
+/// Dot-exposed `.prefix` and `.tail` slices.
+local split_expr_tail(stk: [ProofExpr], count: int) {
+  start = if stk.len > count then stk.len - count else 0;
+  .prefix = loop i {
+    initial .out: [ProofExpr] = [];
+    while i < start;
+    el: ProofExpr = stk[i] else #outOfBounds -> default_proof_expr();
+    out' = out.push(el);
+  }.out;
+  .tail = loop i {
+    initial .out: [ProofExpr] = [];
+    while start + i < stk.len;
+    el: ProofExpr = stk[start + i] else #outOfBounds -> default_proof_expr();
+    out' = out.push(el);
+  }.out;
+}
+
+/// Pops the final [AcStep] from [stk], returning the prefix slice.
+///
+/// ## Params
+/// - [stk]: AC step stack.
+///
+/// ## Returns
+/// Remaining prefix slice.
+local pop_ac_step(stk: [AcStep]) -> [AcStep] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    def_s: AcStep = #acRebuildIf;
+    loop i {
+      initial .out: [AcStep] = [];
+      while i < n - 1;
+      el: AcStep = stk[i] else #outOfBounds -> def_s;
+      out' = out.push(el);
+    }.out
+  }
+}
+
+/// Expands one `#acVisit(node)` onto [rest] and [out].
+///
+/// ## Params
+/// - [node]: expression node to canonicalize.
+/// - [rest]: remaining AC step stack.
+/// - [out]: output expression stack.
+///
+/// ## Returns
+/// Updated [AcState].
+local step_ac_visit(node: ProofExpr, rest: [AcStep], out: [ProofExpr]) -> AcState = match node {
+  #unary(u) -> AcState(stk: rest.push(#acRebuildUnary(u.op)).push(#acVisit(u.arg)), out:),
+  #binary(b) -> AcState(
+    stk: rest.push(#acRebuildBinary(b.op)).push(#acVisit(b.rhs)).push(#acVisit(b.lhs)),
+    out:,
+  ),
+  #call(c) -> {
+    s0 = rest.push(#acRebuildCall(AcCallRebuild(func: c.func, arity: c.args.len)));
+    s1 = loop i {
+      initial .s = s0;
+      while i < c.args.len;
+      arg: ProofExpr = c.args[c.args.len - 1 - i] else #outOfBounds -> default_proof_expr();
+      s' = s.push(#acVisit(arg));
+    }.s;
+    AcState(stk: s1, out:)
+  },
+  #tuple(es) -> {
+    s0 = rest.push(#acRebuildTuple(es.len));
+    s1 = loop i {
+      initial .s = s0;
+      while i < es.len;
+      el: ProofExpr = es[es.len - 1 - i] else #outOfBounds -> default_proof_expr();
+      s' = s.push(#acVisit(el));
+    }.s;
+    AcState(stk: s1, out:)
+  },
+  #ifExpr(c) -> AcState(
+    stk: rest
+      .push(#acRebuildIf)
+      .push(#acVisit(c.else_branch))
+      .push(#acVisit(c.then_branch))
+      .push(#acVisit(c.cond)),
+    out:,
+  ),
+  _ -> AcState(stk: rest, out: out.push(node)),
+};
+
+/// Returns `true` when binary operator [op] is commutative for AC canonical sorting.
+///
+/// ## Params
+/// - [op]: binary operator.
+///
+/// ## Returns
+/// `true` for `Add`, `Mul`, `And`, `Or`, `Eq`, and `Ne`.
+local is_comm_op(op: BinOp) -> bool = match op {
+  #add -> true,
+  #mul -> true,
+  #and -> true,
+  #or -> true,
+  #eq -> true,
+  #ne -> true,
+  _ -> false,
+};
+
+/// Executes one non-visit rebuild step of [canonicalize_ac].
+///
+/// ## Params
+/// - [step]: rebuild step popped from stack.
+/// - [rest]: remaining AC step stack.
+/// - [out]: output expression stack.
+///
+/// ## Returns
+/// Updated [AcState].
+local step_ac_rebuild(step: AcStep, rest: [AcStep], out: [ProofExpr]) -> AcState = match step {
+  #acRebuildUnary(op) -> if out.len == 0 { AcState(stk: rest, out:) } else {
+    a: ProofExpr = out[out.len - 1] else #outOfBounds -> default_proof_expr();
+    AcState(stk: rest, out: pop_expr(out).push(pe_unary(op, a)))
+  },
+  #acRebuildBinary(op) -> if out.len < 2 { AcState(stk: rest, out:) } else {
+    r: ProofExpr = out[out.len - 1] else #outOfBounds -> default_proof_expr();
+    o1 = pop_expr(out);
+    l: ProofExpr = o1[o1.len - 1] else #outOfBounds -> default_proof_expr();
+    o2 = pop_expr(o1);
+    // Order commutative operands strictly by canonical BLAKE3 `expr_digest`.
+    built = if is_comm_op(op) && digest_cmp(expr_digest(r), expr_digest(l)) < 0 { pe_binary(op, r, l) } else {
+      pe_binary(op, l, r)
+    };
+    AcState(stk: rest, out: o2.push(built))
+  },
+  #acRebuildCall(cr) -> {
+    sp = split_expr_tail(out, cr.arity);
+    AcState(stk: rest, out: sp.prefix.push(pe_call(cr.func, sp.tail)))
+  },
+  #acRebuildTuple(n) -> {
+    sp = split_expr_tail(out, n);
+    AcState(stk: rest, out: sp.prefix.push(#tuple(sp.tail)))
+  },
+  #acRebuildIf -> if out.len < 3 { AcState(stk: rest, out:) } else {
+    eb: ProofExpr = out[out.len - 1] else #outOfBounds -> default_proof_expr();
+    o1 = pop_expr(out);
+    tb: ProofExpr = o1[o1.len - 1] else #outOfBounds -> default_proof_expr();
+    o2 = pop_expr(o1);
+    cond: ProofExpr = o2[o2.len - 1] else #outOfBounds -> default_proof_expr();
+    o3 = pop_expr(o2);
+    AcState(stk: rest, out: o3.push(pe_if(cond, tb, eb)))
+  },
+  _ -> AcState(stk: rest, out:),
+};
+
+/// Strictly iterative canonical AC operand ordering (`Add`/`Mul`/`And`/`Or`/`Eq`/`Ne`).
+///
+/// Mirrors `rung3.rs::canonicalize_ac` 1-to-1.
+///
+/// ## Params
+/// - [root]: expression tree to canonicalize.
+///
+/// ## Returns
+/// AC-canonicalized [ProofExpr].
+canonicalize_ac(root: ProofExpr) -> ProofExpr {
+  def_s: AcStep = #acRebuildIf;
+  fin = loop {
+    initial .st: AcState = AcState(stk: [#acVisit(root)], out: []);
+    while st.stk.len > 0;
+    step: AcStep = st.stk[st.stk.len - 1] else #outOfBounds -> def_s;
+    rest = pop_ac_step(st.stk);
+    st' = match step {
+      #acVisit(node) -> step_ac_visit(node, rest, st.out),
+      _ -> step_ac_rebuild(step, rest, st.out),
+    };
+  }.st;
+  if fin.out.len == 0 then root else fin.out[fin.out.len - 1] else #outOfBounds -> root
+}
+
+/// Returns `true` iff [expr] normalized to literal `true` or syntactic reflexivity `x == x`.
+///
+/// Mirrors `rung3.rs::is_merged_true` 1-to-1.
+///
+/// ## Params
+/// - [expr]: normalized goal expression.
+///
+/// ## Returns
+/// `true` iff [expr] is merged to truth.
+is_merged_true(expr: ProofExpr) -> bool = match expr {
+  #val(v) -> match v { #bool(b) -> b, _ -> false },
+  #binary(b) -> match b.op { #eq -> proof_expr_eq(b.lhs, b.rhs), _ -> false },
+  _ -> false,
+};
+
+/// Computes the canonical `Domain::Cert` BLAKE3 certificate digest for a Rung 3 proof.
+///
+/// Mirrors `rung3.rs::rung3_cert` bit-for-bit.
+///
+/// ## Params
+/// - [orig]: original goal expression.
+/// - [norm]: normalized goal expression.
+///
+/// ## Returns
+/// 32-byte BLAKE3 [Digest].
+rung3_cert(orig: ProofExpr, norm: ProofExpr) -> Digest = hasher_new(#cert)
+  .write_str("zed.verify.discharge.rung3.v1")
+  .write_digest(expr_digest(orig))
+  .write_digest(expr_digest(norm)).finish;

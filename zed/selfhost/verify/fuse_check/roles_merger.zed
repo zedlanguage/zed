@@ -1,0 +1,289 @@
+//! Dict/GroupMerger and VecMerger matchers for the builder role classifier.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/roles.rs
+//!
+//! Part of the 1-to-1 port of `crates/zed-verify/src/fuse_check/roles.rs`.
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import verify.fuse_check.analyze_loop_uses.{acc_used_only_at_sites};
+
+import verify.fuse_check.error.{FuseCheckError};
+
+import verify.fuse_check.guards.{resolve_region_param_alias};
+
+import verify.fuse_check.index.{VerifyIndex};
+
+import verify.fuse_check.index_base.{node_ins};
+
+import verify.fuse_check.roles_base.{init_has_unique_alias, kind_is_prim, produced_by_push, producer_kind};
+
+import verify.fuse_check.zir_eq.{node_empty, region_empty, zir_else_arms_or_empty};
+
+import zir.ir.{Node, Region, ZirModule};
+
+import zir.ir_ops.{ElseArm, IdSpan};
+
+/// Matches a Dict/GroupMerger: `#mapSet(acc, k, v)` with a `#notFound`-guarded `#mapGet` on `acc`.
+///
+/// Mirrors `roles::match_map_merger_role`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [interner]: Symbol [StringInterner].
+/// - [outer_node]: Outer theta `NodeId`.
+/// - [body]: Loop body `RegionId`.
+/// - [reg]: Loop body [Region].
+/// - [pn]: `(set NodeId, Node)`.
+/// - [acc_param]: Accumulator parameter `ValueId`.
+///
+/// ## Returns
+/// `#ok(#some((is_group, else NodeId, get NodeId)))`, `#ok(#none)`, or `#err(FuseCheckError)`.
+match_map_merger_role(
+  m: ZirModule,
+  idx: VerifyIndex,
+  interner: StringInterner,
+  outer_node: int,
+  body: int,
+  reg: Region,
+  pn: (int, Node),
+  acc_param: int,
+) -> #ok(#some((bool, int, int)) | #none) | #err(FuseCheckError) {
+  (set_nid, snode) = pn;
+  set_ins = node_ins(m, set_nid);
+  s0 = set_ins[0] else #outOfBounds -> -1;
+  s2 = set_ins[2] else #outOfBounds -> -1;
+  if !kind_is_prim(snode.kind, #mapSet) || set_ins.len != 3 { #ok(#none) } else if resolve_region_param_alias(
+    m,
+    idx,
+    body,
+    reg,
+    s0,
+  )
+    != acc_param { #ok(#none) } else {
+    match find_guarded_map_get(m, idx, interner, reg, acc_param) {
+      #err(e) -> #err(e),
+      #ok(#none) -> #ok(#none),
+      #ok(#some(eg)) -> {
+        (else_nid, get_nid) = eg;
+        // The accumulator may only be touched by the set, the get, and the forwarding else-handle.
+        if !acc_used_only_at_sites(m, body, acc_param, [set_nid, get_nid], #some(else_nid)) {
+          #err(#nonStructuralAccEscape(outer_node))
+        } else { #ok(#some((produced_by_push(m, idx, s2), else_nid, get_nid))) }
+      },
+    }
+  }
+}
+
+/// Returns the first position of [v] in [xs].
+///
+/// ## Params
+/// - [xs]: Searched list.
+/// - [v]: Searched value.
+///
+/// ## Returns
+/// `#some(index)` or `#none`.
+local position_of(xs: [int], v: int) -> #some(int) | #none = loop i {
+  initial found: #some(int) | #none = #none;
+  while i < xs.len && found is #none;
+  x = xs[i] else #outOfBounds -> -1;
+  if x == v {
+    found' = #some(i);
+  };
+  found
+};
+
+/// Finds the first `#mapGet` on the accumulator (or its forwarded parameter) inside an else body.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [eb]: Else body `RegionId`.
+/// - [eb_reg]: Else body [Region].
+/// - [acc_param]: Accumulator parameter `ValueId`.
+/// - [forwarded]: Else-body parameter receiving the accumulator, if any.
+///
+/// ## Returns
+/// `#some(get NodeId)` or `#none`.
+local find_map_get_in(
+  m: ZirModule,
+  idx: VerifyIndex,
+  eb: int,
+  eb_reg: Region,
+  acc_param: int,
+  forwarded: #some(int) | #none,
+) -> #some(int) | #none = loop j {
+  initial found: #some(int) | #none = #none;
+  while j < eb_reg.nodes.len && found is #none;
+  enid = eb_reg.nodes[j] else #outOfBounds -> -1;
+  en = m.nodes[enid] else #outOfBounds -> node_empty();
+  ins = node_ins(m, enid);
+  in0 = ins[0] else #outOfBounds -> -1;
+  if enid >= 0 && enid < m.nodes.len && kind_is_prim(en.kind, #mapGet) && ins.len == 2 {
+    m_arg = resolve_region_param_alias(m, idx, eb, eb_reg, in0);
+    fwd_hit = match forwarded { #some(f) -> m_arg == f, #none -> false };
+    if m_arg == acc_param || fwd_hit {
+      found' = #some(enid);
+    };
+  };
+  found
+};
+
+/// Tests whether an else-handle catches `#notFound` (via a default arm or a named arm).
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [interner]: Symbol [StringInterner].
+/// - [arms]: Else-arm span.
+/// - [default_arm]: Optional default arm region.
+///
+/// ## Returns
+/// `true` iff `#notFound` is handled.
+local catches_not_found(
+  m: ZirModule,
+  interner: StringInterner,
+  arms: IdSpan,
+  default_arm: #some(int) | #none,
+) -> bool {
+  arm_list = zir_else_arms_or_empty(m, arms);
+  named = loop k {
+    initial hit = false;
+    while k < arm_list.len && !hit;
+    arm = arm_list[k] else #outOfBounds -> ElseArm(atom: SymId(raw: -1), handler: -1);
+    hit' = interner_resolve_or_empty(interner, arm.atom) == "notFound";
+    hit
+  };
+  has_default = match default_arm { #some(_d) -> true, #none -> false };
+  has_default || named
+}
+
+/// Scans [reg] for an `#elseHandle` whose body performs `#mapGet` on the accumulator.
+///
+/// Mirrors `roles::find_guarded_map_get`: the first such handle must catch `#notFound`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [interner]: Symbol [StringInterner].
+/// - [reg]: Loop body [Region].
+/// - [acc_param]: Accumulator parameter `ValueId`.
+///
+/// ## Returns
+/// `#ok(#some((else NodeId, get NodeId)))`, `#ok(#none)`, or `#err(#missingNotFoundHandler)`.
+local find_guarded_map_get(
+  m: ZirModule,
+  idx: VerifyIndex,
+  interner: StringInterner,
+  reg: Region,
+  acc_param: int,
+) -> #ok(#some((int, int)) | #none) | #err(FuseCheckError) = loop i {
+  initial res: #ok(#some((int, int)) | #none) | #err(FuseCheckError) = #ok(#none);
+  initial done = false;
+  while i < reg.nodes.len && !done;
+  nid = reg.nodes[i] else #outOfBounds -> -1;
+  nd = m.nodes[nid] else #outOfBounds -> node_empty();
+  match nd.kind {
+    #elseHandle(eb, arms, default_arm) -> if nid >= 0 && nid < m.nodes.len && eb >= 0 && eb < m.regions.len {
+      eb_reg = m.regions[eb] else #outOfBounds -> region_empty();
+      // The else body may receive the accumulator through one of its parameters.
+      forwarded = match position_of(node_ins(m, nid), acc_param) {
+        #some(pos) -> if pos < eb_reg.params.len { #some(eb_reg.params[pos] else #outOfBounds -> -1) } else {
+          #none
+        },
+        #none -> #none,
+      };
+      match find_map_get_in(m, idx, eb, eb_reg, acc_param, forwarded) {
+        #some(get_nid) -> {
+          done' = true;
+          res' = if catches_not_found(m, interner, arms, default_arm) { #ok(#some((nid, get_nid))) } else {
+            #err(#missingNotFoundHandler(nid))
+          };
+        },
+        #none -> {
+          done' = false;
+        },
+      };
+    },
+    _ -> {
+      done' = false;
+    },
+  };
+  res
+};
+
+/// Matches a VecMerger: `#arraySet`/`#mapSet` updating the accumulator in place.
+///
+/// Mirrors `roles::match_vec_merger_role`; uniqueness requires an exclusive initial value that is a fresh
+/// collection or carries `AliasClass::Unique`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [outer_node]: Outer theta `NodeId`.
+/// - [body]: Loop body `RegionId`.
+/// - [reg]: Loop body [Region].
+/// - [pn]: `(update NodeId, Node)`.
+/// - [acc]: `(acc_param, acc_init, exclusive_init)`.
+///
+/// ## Returns
+/// `#ok(#some((preserves_unique, special nodes)))`, `#ok(#none)`, or `#err(FuseCheckError)`.
+match_vec_merger_role(
+  m: ZirModule,
+  idx: VerifyIndex,
+  outer_node: int,
+  body: int,
+  reg: Region,
+  pn: (int, Node),
+  acc: (int, int, bool),
+) -> #ok(#some((bool, [int])) | #none) | #err(FuseCheckError) {
+  (upd_nid, unode) = pn;
+  (acc_param, acc_init, exclusive_init) = acc;
+  upd_ins = node_ins(m, upd_nid);
+  u0 = upd_ins[0] else #outOfBounds -> -1;
+  if upd_ins.len != 3 || resolve_region_param_alias(m, idx, body, reg, u0) != acc_param { #ok(#none) } else {
+    fresh_coll = match producer_kind(m, idx, acc_init) {
+      #some(pk) -> {
+        (_p, k) = pk;
+        kind_is_prim(k, #arrayMake) || kind_is_prim(k, #mapMake)
+      },
+      #none -> false,
+    };
+    unique = exclusive_init && (fresh_coll || init_has_unique_alias(m, acc_init));
+    special: #some([int]) | #none = match unode.kind {
+      #prim(#arraySet) -> #some(collect_acc_array_gets(m, reg, acc_param, [upd_nid])),
+      #prim(#mapSet) -> #some([upd_nid]),
+      _ -> #none,
+    };
+    match special {
+      #none -> #ok(#none),
+      #some(sp) -> if !acc_used_only_at_sites(m, body, acc_param, sp, #none) {
+        #err(#nonStructuralAccEscape(outer_node))
+      } else { #ok(#some((unique, sp))) },
+    }
+  }
+}
+
+/// Appends every `#arrayGet` in [reg] whose first input is [acc_param] to [acc].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [reg]: Loop body [Region].
+/// - [acc_param]: Accumulator parameter `ValueId`.
+/// - [acc]: Special node list so far.
+///
+/// ## Returns
+/// [acc] extended in region order.
+local collect_acc_array_gets(m: ZirModule, reg: Region, acc_param: int, acc: [int]) -> [int] = loop i {
+  initial out = acc;
+  while i < reg.nodes.len;
+  nid = reg.nodes[i] else #outOfBounds -> -1;
+  nd = m.nodes[nid] else #outOfBounds -> node_empty();
+  ins = node_ins(m, nid);
+  first = ins[0] else #outOfBounds -> -1;
+  // `first` is -1 for a zero-input node, which never equals a real `ValueId`.
+  if nid >= 0 && nid < m.nodes.len && kind_is_prim(nd.kind, #arrayGet) && ins.len > 0 && first == acc_param {
+    out' = out.push(nid);
+  };
+  out
+};

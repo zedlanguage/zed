@@ -1,0 +1,226 @@
+//! Structural certificate-to-`key_fn` body binding for `ContainerFuseSubKind::ReindexMapFold`.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_reindex_bind.rs
+
+import hash.digest.{digest_eq};
+
+import intern.interner.{StringInterner};
+
+import verify.fuse_check.zir_eq.{node_empty, region_empty};
+
+import verify.rec_fuse_check_emit.{node_inputs_or_empty};
+
+import verify.rec_fuse_check_precond_prim.{value_def_empty};
+
+import verify.rec_fuse_check_reindex_swizzle.{verify_bit_swizzle_body};
+
+import zir.arr.{get_int};
+
+import zir.hash.{alpha_hash_cert};
+
+import zir.ir.{ZirModule, zir_const_val};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.remap.{ZirInjectivityCert};
+
+import zir.remap_validate.{zir_cert_verify_structure};
+
+/// Symbolic affine expression `a * k + b`.
+local struct AffinePair { a: int, b: int }
+
+/// Optional [AffinePair].
+local type OptAffine = #none | #some(AffinePair);
+
+/// DFS stack frame for iterative post-order evaluation of symbolic affine expressions.
+local struct AffineFrame { vid: ValueId, ready: bool }
+
+/// Evaluates one affine node (`Const(Int)`, `Neg`, `Add`, `Sub`, constant-factor `Mul`).
+local eval_affine_node(
+  m: ZirModule,
+  kind: NodeKind,
+  ins: [ValueId],
+  memo: Map(ValueId, AffinePair),
+) -> OptAffine {
+  def_p = AffinePair(a: 0, b: 0);
+  match kind {
+    #constVal(cid) -> match zir_const_val(m, cid) {
+      #some(#int(c)) -> #some(AffinePair(a: 0, b: c)),
+      _ -> #none,
+    },
+    #prim(#neg) -> if ins.len == 1 && memo.contains(get_int(ins, 0, -1)) {
+      p = memo.get(get_int(ins, 0, -1)) else #notFound -> def_p;
+      #some(AffinePair(a: -p.a, b: -p.b))
+    } else { #none },
+    #prim(#add) -> if ins.len == 2
+      && memo.contains(get_int(ins, 0, -1))
+      && memo.contains(get_int(ins, 1, -1)) {
+      p1 = memo.get(get_int(ins, 0, -1)) else #notFound -> def_p;
+      p2 = memo.get(get_int(ins, 1, -1)) else #notFound -> def_p;
+      #some(AffinePair(a: p1.a + p2.a, b: p1.b + p2.b))
+    } else { #none },
+    #prim(#sub) -> if ins.len == 2
+      && memo.contains(get_int(ins, 0, -1))
+      && memo.contains(get_int(ins, 1, -1)) {
+      p1 = memo.get(get_int(ins, 0, -1)) else #notFound -> def_p;
+      p2 = memo.get(get_int(ins, 1, -1)) else #notFound -> def_p;
+      #some(AffinePair(a: p1.a - p2.a, b: p1.b - p2.b))
+    } else { #none },
+    #prim(#mul) -> if ins.len == 2
+      && memo.contains(get_int(ins, 0, -1))
+      && memo.contains(get_int(ins, 1, -1)) {
+      p1 = memo.get(get_int(ins, 0, -1)) else #notFound -> def_p;
+      p2 = memo.get(get_int(ins, 1, -1)) else #notFound -> def_p;
+      if p1.a == 0 { #some(AffinePair(a: p1.b * p2.a, b: p1.b * p2.b)) } else if p2.a == 0 {
+        #some(AffinePair(a: p1.a * p2.b, b: p1.b * p2.b))
+      } else { #none }
+    } else { #none },
+    _ -> #none,
+  }
+}
+
+/// Iteratively evaluates [root] in [body] as `a * k_param + b`.
+local eval_symbolic_affine(m: ZirModule, body: RegionId, k_param: ValueId, root: ValueId) -> OptAffine {
+  empty_stk: [AffineFrame] = [];
+  def_f = AffineFrame(vid: -1, ready: false);
+  def_p = AffinePair(a: 0, b: 0);
+  res = loop {
+    initial .memo: Map(ValueId, AffinePair) = Map();
+    initial stk: [AffineFrame] = [AffineFrame(vid: root, ready: false)];
+    initial .ok = true;
+    while stk.len > 0 && ok;
+    (rest, frame) = stk.pop() else #empty -> (empty_stk, def_f);
+    vid = frame.vid;
+    if memo.contains(vid) {
+      stk' = rest;
+    } else if vid == k_param {
+      memo' = memo.set(vid, AffinePair(a: 1, b: 0));
+      stk' = rest;
+    } else {
+      vd = m.values[vid] else #outOfBounds -> value_def_empty();
+      if vd.region != body {
+        ok' = false;
+      } else {
+        match vd.origin {
+          #nodeOutput(nid, 0) -> {
+            kind = (m.nodes[nid] else #outOfBounds -> node_empty()).kind;
+            ins = node_inputs_or_empty(m, nid);
+            if !frame.ready {
+              stk' = loop ii {
+                initial .s = rest.push(AffineFrame(vid:, ready: true));
+                while ii < ins.len;
+                iv = get_int(ins, ii, -1);
+                if !memo.contains(iv) {
+                  s' = s.push(AffineFrame(vid: iv, ready: false));
+                };
+              }.s;
+            } else {
+              match eval_affine_node(m, kind, ins, memo) {
+                #some(pair) -> {
+                  memo' = memo.set(vid, pair);
+                  stk' = rest;
+                },
+                #none -> {
+                  ok' = false;
+                },
+              };
+            };
+          },
+          _ -> {
+            ok' = false;
+          },
+        };
+      };
+    };
+  };
+  if !res.ok || !res.memo.contains(root) { #none } else { #some(res.memo.get(root) else #notFound -> def_p) }
+}
+
+/// Verifies that [res_val] in [body] constructs `TupleMake(TupleGet(order[i])(k_param)...)`.
+local verify_tuple_permutation(
+  m: ZirModule,
+  body: RegionId,
+  k_param: ValueId,
+  res_val: ValueId,
+  order: [int],
+) -> bool {
+  vd = m.values[res_val] else #outOfBounds -> value_def_empty();
+  match vd.origin {
+    #nodeOutput(nid, 0) -> {
+      is_tmake = match (m.nodes[nid] else #outOfBounds -> node_empty()).kind {
+        #prim(#tupleMake) -> true,
+        _ -> false,
+      };
+      if vd.region != body || !is_tmake { false } else {
+        ins = node_inputs_or_empty(m, nid);
+        if ins.len != order.len { false } else {
+          loop i {
+            initial .ok = true;
+            while i < ins.len && ok;
+            iv = get_int(ins, i, -1);
+            slot = get_int(order, i, -1);
+            ivd = m.values[iv] else #outOfBounds -> value_def_empty();
+            ok' = ivd.region == body
+              && match ivd.origin {
+                #nodeOutput(gn, 0) -> {
+                  is_get = match (m.nodes[gn] else #outOfBounds -> node_empty()).kind {
+                    #prim(#tupleGet(s)) -> s == slot,
+                    _ -> false,
+                  };
+                  gins = node_inputs_or_empty(m, gn);
+                  is_get && gins.len == 1 && get_int(gins, 0, -1) == k_param
+                },
+                _ -> false,
+              };
+          }.ok
+        }
+      }
+    },
+    _ -> false,
+  }
+}
+
+/// Verifies [cert] integrity (`zir_cert_verify_structure` + canonical BLAKE3 digest) AND structurally proves
+/// that [kf_body] computes the exact bijection declared by `cert.detail`.
+///
+/// Mirrors `rec_fuse_check_reindex_bind::verify_reindex_cert_and_key_fn`.
+verify_reindex_cert_and_key_fn(
+  m: ZirModule,
+  kf_node: NodeId,
+  kf_body: RegionId,
+  param_count: int,
+  cert: ZirInjectivityCert,
+  interner: StringInterner,
+) -> bool {
+  if !zir_cert_verify_structure(cert) || !digest_eq(cert.digest, alpha_hash_cert(cert, interner)) {
+    false
+  } else if node_inputs_or_empty(m, kf_node).len != 0 { false } else {
+    reg = m.regions[kf_body] else #outOfBounds -> region_empty();
+    if reg.params.len != param_count || reg.results.len != 1 || reg.params.len == 0 { false } else {
+      k_param = get_int(reg.params, 0, -1);
+      res_val = get_int(reg.results, 0, -1);
+      match cert.detail {
+        #identity -> res_val == k_param,
+        #monotonePower(exp) -> exp == 1 && res_val == k_param,
+        #monotoneIntAffine(slope, offset) -> slope != 0
+          && match eval_symbolic_affine(m, kf_body, k_param, res_val) {
+            #some(p) -> p.a == slope && p.b == offset,
+            #none -> false,
+          },
+        #permutation(order) -> verify_tuple_permutation(m, kf_body, k_param, res_val, order),
+        #bitSwizzle(bs) -> verify_bit_swizzle_body(
+          m,
+          kf_body,
+          k_param,
+          res_val,
+          bs.width_bits,
+          bs.basis_masks,
+          bs.outer_affine,
+        ),
+        _ -> false,
+      }
+    }
+  }
+}

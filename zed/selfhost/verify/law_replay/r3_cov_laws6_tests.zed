@@ -1,0 +1,255 @@
+//! Unit tests covering `law_replay.{group_a2, group_b1, group_b2}` with BFS compact `NodeId`s and deferred
+//! impure child-region emission invalidating enclosing `#gamma` purity.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/r3_cov_laws6_tests.rs
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{StringInterner, interner_intern, interner_new};
+
+import span.types.{span_synthetic};
+
+import verify.cert.{LawJust, RewriteStep};
+
+import verify.law_replay.error.{law_replay_context_strict};
+
+import verify.law_replay.incremental.{apply_law_step, incremental_new};
+
+import verify.law_replay.incremental_commit.{commit_batch};
+
+import verify.law_replay.index_batch.{replay_batch_new};
+
+import verify.law_replay.index_emit.{replay_batch_emit_node};
+
+import verify.law_replay.keypath.{emit_site_before};
+
+import verify.law_replay.r3_cov_laws_helpers.{
+  bit_if,
+  f_arr_int,
+  f_bool,
+  f_fn,
+  f_int,
+  f_map_int,
+  f_set_int,
+  f_unit,
+  f_unk,
+  push_discard_remap,
+  push_reindex_remap,
+  tb_apply,
+  tb_const,
+  tb_entry,
+  tb_finish,
+  tb_func,
+  tb_gamma,
+  tb_int,
+  tb_lambda,
+  tb_new,
+  tb_prim,
+  tb_region,
+  tb_results,
+  try_replay_one_err,
+};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+/// Fixture holding the `v6_ab` module and node IDs for groups A2, B1, and B2 replay checks.
+struct GroupABFixture {
+  m: ZirModule,
+  interner: StringInterner,
+  ok: bool,
+  da: int,
+  d_nl: int,
+  d_id: int,
+  su_n: int,
+  d_su: int,
+  ps_su: int,
+  sc_nf: int,
+  sc_3: int,
+  sc_ex: int,
+  sc_uk: int,
+  sc_mp: int,
+  ps_p: int,
+  rn_ok: int,
+  ps_ok: int,
+  ps_badf: int,
+  rn_no: int,
+  ps_no: int,
+}
+
+/// Builds the `v6_ab` module exercising `group_a2`, `group_b1`, and `group_b2` side-condition paths.
+local build_group_ab_fixture() -> GroupABFixture {
+  (interner, fn_sym) = interner_intern(interner_new(), "v6_ab");
+  ps_f = [f_arr_int(), f_map_int(), f_set_int(), f_int(), f_unk()];
+  (t1, fid, rid, ps) = tb_func(tb_new(), fn_sym, ps_f, true);
+  t2 = tb_entry(t1, fid);
+  p0 = get_int(ps, 0, 0);
+  p1 = get_int(ps, 1, 0);
+  p2 = get_int(ps, 2, 0);
+  p3 = get_int(ps, 3, 0);
+  p4 = get_int(ps, 4, 0);
+  (t3, _, c0) = tb_int(t2, rid, 0);
+  (t4, _, c1) = tb_int(t3, rid, 1);
+  (t5, _, sent) = tb_const(t4, rid, #unit, f_unit());
+  (t6, _, fl_sum) = tb_int(t5, rid, bitOr(shl(1, 5), 16));
+  (t7, _, fl_exc) = tb_int(t6, rid, bitOr(2, 16));
+  (t8, lr_t, _) = tb_region(t7, #lambda, [f_int()]);
+  (t9, _, ct) = tb_const(t8, lr_t, #bool(true), f_bool());
+  t10 = tb_results(t9, lr_t, [ct]);
+  (t11, _, ptrue) = tb_lambda(t10, rid, lr_t, 1, 1, [], f_fn([#int], [#bool]));
+  (t12, lr_id, lp_id) = tb_region(t11, #lambda, [f_int()]);
+  t13 = tb_results(t12, lr_id, [get_int(lp_id, 0, 0)]);
+  (t14, _, pid) = tb_lambda(t13, rid, lr_id, 1, 1, [], f_fn([#int], [#int]));
+  (t15, da, _) = tb_prim(t14, rid, #discard, [p0, ptrue], f_arr_int());
+  (t16, d_nl, _) = tb_prim(t15, rid, #discard, [p1, p3], f_map_int());
+  (t17, d_id, _) = tb_prim(t16, rid, #discard, [p1, pid], f_map_int());
+  (t18, su_n, su_v) = tb_prim(t17, rid, #setUnion, [p2, p2], f_set_int());
+  (t19, _, _) = tb_prim(t18, rid, #setLen, [su_v], f_int());
+  (t20, d_su, _) = tb_prim(t19, rid, #discard, [su_v, ptrue], f_set_int());
+  (t21, ps_su, _) = tb_prim(t20, rid, #prefixScan, [su_v, fl_sum, sent, c0], f_int());
+  (t22, _, s_arr) = tb_prim(t21, rid, #arrayMake, [c1], f_arr_int());
+  (t23, _, s_unk) = tb_prim(t22, rid, #arrayMake, [p4], edge_fact_typed(#array(#unknown)));
+  (t24, sc_nf, _) = tb_prim(t23, rid, #prefixScan, [s_arr, p3, sent, c0], f_int());
+  (t25, sc_3, _) = tb_prim(t24, rid, #prefixScan, [s_arr, fl_sum, sent], f_int());
+  (t26, sc_ex, _) = tb_prim(t25, rid, #prefixScan, [s_arr, fl_exc, sent, c0], f_int());
+  (t27, sc_uk, _) = tb_prim(t26, rid, #prefixScan, [s_unk, fl_sum, sent, c0], f_int());
+  (t28, sc_mp, _) = tb_prim(t27, rid, #prefixScan, [s_arr, fl_sum, sent, c0], f_map_int());
+  (t29, ps_p, _) = tb_prim(t28, rid, #prefixScan, [p0, fl_sum, sent, c0], f_int());
+  (t30, rn_ok, rv_ok) = tb_prim(t29, rid, #reindex, [p0, pid, pid], f_arr_int());
+  (t31, _, _) = tb_prim(t30, rid, #arrayLen, [rv_ok], f_int());
+  (t32, ps_ok, _) = tb_prim(t31, rid, #prefixScan, [rv_ok, fl_sum, sent, c0], f_int());
+  (t33, ps_badf, _) = tb_prim(t32, rid, #prefixScan, [rv_ok, p3, sent, c0], f_int());
+  (t34, rn_no, rv_no) = tb_prim(t33, rid, #reindex, [p0, pid], f_arr_int());
+  (t35, ps_no, _) = tb_prim(t34, rid, #prefixScan, [rv_no, fl_sum, sent, c0], f_int());
+  t36 = tb_results(t35, rid, [c0]);
+  m0 = push_discard_remap(push_discard_remap(tb_finish(t36), da), d_nl);
+  m1 = push_discard_remap(push_discard_remap(m0, d_id), d_su);
+  m = push_reindex_remap(m1, rn_ok, true, #none);
+  GroupABFixture(
+    m:,
+    interner:,
+    ok: t36.ok,
+    da:,
+    d_nl:,
+    d_id:,
+    su_n:,
+    d_su:,
+    ps_su:,
+    sc_nf:,
+    sc_3:,
+    sc_ex:,
+    sc_uk:,
+    sc_mp:,
+    ps_p:,
+    rn_ok:,
+    ps_ok:,
+    ps_badf:,
+    rn_no:,
+    ps_no:,
+  )
+}
+
+/// Verifies all 6 `group_a2` law replay cases using BFS compact node IDs.
+test_group_a2_bfs_compact_replay() -> bool {
+  fx = build_group_ab_fixture();
+  ctx = law_replay_context_strict();
+  fx.ok
+    && try_replay_one_err(fx.m, fx.interner, ctx, #discardIdentityFusion, [fx.da])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #discardIdentityFusion, [fx.d_nl])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #discardIdentityFusion, [fx.d_id])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #discardReindexCommutation, [fx.rn_no, fx.da])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #reindexFusion, [fx.rn_no, fx.da])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #disjointUnionDistribution, [fx.su_n, fx.d_su])
+}
+
+/// Verifies all 6 `group_b1` law replay cases using BFS compact node IDs.
+test_group_b1_bfs_compact_replay() -> bool {
+  fx = build_group_ab_fixture();
+  ctx = law_replay_context_strict();
+  fx.ok
+    && try_replay_one_err(fx.m, fx.interner, ctx, #singletonFold, [fx.sc_nf])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #singletonFold, [fx.sc_3])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #singletonFold, [fx.sc_ex])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #singletonFold, [fx.sc_uk])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #singletonFold, [fx.sc_mp])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #foldDisjointUnion, [fx.su_n, fx.ps_su])
+}
+
+/// Verifies all 4 `group_b2` (`#mapReduceFusion`) law replay cases using BFS compact node IDs.
+test_group_b2_bfs_compact_replay() -> bool {
+  fx = build_group_ab_fixture();
+  ctx = law_replay_context_strict();
+  fx.ok
+    && try_replay_one_err(fx.m, fx.interner, ctx, #mapReduceFusion, [fx.ps_p])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #mapReduceFusion, [fx.rn_no, fx.ps_no])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #mapReduceFusion, [fx.rn_ok, fx.ps_badf])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #mapReduceFusion, [fx.rn_ok, fx.ps_ok])
+}
+
+/// Verifies a deferred impure child emit flips `region_pure_total[b0]` and `node_pure[gamma_n]` to false.
+test_deferred_child_impure_emit_flips_enclosing_gamma_pure_false() -> bool {
+  (it1, id_sym) = interner_intern(interner_new(), "id");
+  (interner, main_sym) = interner_intern(it1, "main");
+  (t1, id_f, id_r, id_p) = tb_func(tb_new(), id_sym, [f_int()], false);
+  t2 = tb_results(t1, id_r, [get_int(id_p, 0, 0)]);
+  (t3, fid, root, ps) = tb_func(t2, main_sym, [f_bool(), f_int()], true);
+  t4 = tb_entry(t3, fid);
+  (t5, _, call_out) = tb_apply(t4, root, #direct(id_f), [get_int(ps, 1, 0)], [f_int()]);
+  (t6, b0, _) = tb_region(t5, #gammaBranch, []);
+  (t7, b1, _) = tb_region(t6, #gammaBranch, []);
+  (t8, gamma_n, _) = tb_gamma(t7, root, get_int(ps, 0, 0), [], [b0, b1], [f_int()]);
+  (t9, _, c0) = tb_int(t8, b0, 2);
+  (t10, c1_n, c1) = tb_int(t9, b0, 3);
+  t11 = tb_results(t10, b0, [c1]);
+  (t12, _, r1) = tb_int(t11, b1, 5);
+  t13 = tb_results(t12, b1, [r1]);
+  t14 = tb_results(t13, root, call_out);
+  before = tb_finish(t14);
+  match alpha_hash_module(before, interner) {
+    #err(_) -> false,
+    h -> {
+      st0 = incremental_new(before, h, interner);
+      init_pure = get_bool(st0.idx.purity.node_pure, gamma_n, false);
+      b_init = replay_batch_new(st0.module, [c1_n], [c1_n], [0]);
+      em = replay_batch_emit_node(
+        b_init,
+        st0.module,
+        emit_site_before(b0, c1_n, span_synthetic()),
+        #prim(#pow),
+        [c0, c0],
+        [f_int()],
+      );
+      match commit_batch(st0 with { module = em.module }, em.batch, #deadPruning, 0, interner) {
+        #err(_) -> false,
+        #ok(st1) -> {
+          flags_ok = st1.tier3_commits == 0
+            && st1.digest_deferred
+            && !get_bool(st1.idx.purity.region_pure_total, b0, true)
+            && !get_bool(st1.idx.purity.node_pure, gamma_n, true);
+          prune = RewriteStep(
+            before: digest_zero(),
+            after: digest_zero(),
+            matched: [gamma_n],
+            justification: #justLaw(LawJust(law_id: #deadPruning, side: #none)),
+          );
+          prune_err = match apply_law_step(st1, prune, 1, interner, law_replay_context_strict()) {
+            #err(_) -> true,
+            #ok(_) -> false,
+          };
+          t14.ok && init_pure && flags_ok && prune_err
+        },
+      }
+    },
+  }
+}
+
+/// Runs all 4 `r3_cov_laws6_tests` cases and returns a 4-bit pass mask (`15` when all pass).
+run_r3_cov_laws6_tests() -> int = bit_if(0, test_group_a2_bfs_compact_replay())
+  + bit_if(1, test_group_b1_bfs_compact_replay())
+  + bit_if(2, test_group_b2_bfs_compact_replay())
+  + bit_if(3, test_deferred_child_impure_emit_flips_enclosing_gamma_pure_false());

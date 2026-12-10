@@ -1,0 +1,329 @@
+//! Input request, binder domain, induction schema, decision-list, and refusal type definitions for the
+//! spec-fixed nine-rung discharge engine (`design/04-06 §3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/types.rs 1-to-1; companion domain predicates and constructors
+//! live in `verify.discharge.types_ops`.
+
+import hash.digest.{Digest};
+
+import intern.interner.{SymId};
+
+import verify.discharge.lattice.{ObligationCategory, WaiverRecord};
+
+import verify.proof_kernel.context.{LawContext};
+
+import verify.proof_kernel.expr.{ProofExpr, ProofVal};
+
+import verify.proof_kernel.term.{LawId, ProofTerm};
+
+import verify.tactics.types.{OmegaWorkBudget};
+
+/// Returns the framed `Domain::Cert` BLAKE3 tag for obligation content addresses.
+///
+/// Mirrors `OBLIGATION_HASH_TAG`.
+///
+/// ## Returns
+/// `"zed.verify.discharge.obligation.v1"`.
+obligation_hash_tag() -> Utf8String = "zed.verify.discharge.obligation.v1";
+
+/// Spec-fixed nine rungs of the deterministic discharge ladder (`design/04-06 §3`).
+///
+/// ## Variants
+/// - [#rung1]: exhaustive evaluation & parametric naturality index instance.
+/// - [#rung2]: tractable domain reasoning, sparse poly, bilinear, Stirling, normal forms, Omega.
+/// - [#rung3]: weakly term-acyclic rewrite & AC normalization.
+/// - [#rung4]: structural, Park fixpoint, Hoare loop `@invariant`, and functional induction.
+/// - [#rung5]: ordered decision-list $O(n \log n)$ bypass & non-explosive conditional split.
+/// - [#rung6]: explicit-bound bounded model checking.
+/// - [#rung7]: BLAKE3-seeded deterministic property testing with $O(n \log n)$ halving shrinker.
+/// - [#rung8]: checked `Proof` certificate & LCF kernel validation (always validated if present).
+/// - [#rung9]: orthogonal `@assume` waiver recording.
+type RungId = #rung1 | #rung2 | #rung3 | #rung4 | #rung5 | #rung6 | #rung7 | #rung8 | #rung9;
+
+/// Optional interned [SymId] encoded as a tagged union without mixing bare `#none` and heap values.
+///
+/// ## Variants
+/// - [#symNone]: no symbol bound.
+/// - [#symSome(SymId)]: bound interned symbol identifier.
+type OptSym = #symNone | #symSome(SymId);
+
+/// Optional explicit symbol bindings for recognized prelude algebraic operators (`pow`, `min`, `max`),
+/// preventing uninterpreted 2-argument `#call` symbols from ever being misclassified as algebraic operators.
+///
+/// ## Fields
+/// - [pow_sym]: optional symbol identifying exact integer power `pow(base, exp)`.
+/// - [min_sym]: optional symbol identifying lattice minimum `min(a, b)`.
+/// - [max_sym]: optional symbol identifying lattice maximum `max(a, b)`.
+struct OperatorSyms { pow_sym: OptSym, min_sym: OptSym, max_sym: OptSym }
+
+/// Inclusive integer range payload for `#bdIntRange`.
+///
+/// ## Fields
+/// - [lo]: inclusive lower bound.
+/// - [hi]: inclusive upper bound.
+struct IntRangeBounds { lo: int, hi: int }
+
+/// Fixed non-struct parametric shape payload for `#bdParametricShape`.
+///
+/// ## Fields
+/// - [type_var]: prenex type variable [SymId].
+/// - [arity]: number of `T` slots in the fixed shape.
+struct ParametricShapeSpec { type_var: SymId, arity: int }
+
+/// Domain declared for an obligation binder.
+///
+/// ## Variants
+/// - [#bdBool]: boolean domain `{false, true}`.
+/// - [#bdFiniteAtoms([SymId])]: finite set of interned atom symbols.
+/// - [#bdFiniteVals([ProofVal])]: explicit finite set of ground [ProofVal]s.
+/// - [#bdIntRange(IntRangeBounds)]: finite inclusive integer range `lo..=hi`.
+/// - [#bdInt]: unbounded exact integers $\mathbb{Z}$.
+/// - [#bdParametricShape(ParametricShapeSpec)]: fixed shape eligible for Rung 1 naturality.
+/// - [#bdTuple([BinderDomain])]: finite tuple product of binder domains.
+type BinderDomain = #bdBool
+  | #bdFiniteAtoms([SymId])
+  | #bdFiniteVals([ProofVal])
+  | #bdIntRange(IntRangeBounds)
+  | #bdInt
+  | #bdParametricShape(ParametricShapeSpec)
+  | #bdTuple([BinderDomain]);
+
+/// Optional inclusive `(lo, hi)` explicit BMC bound for [ObligationBinder].
+///
+/// ## Variants
+/// - [#bmcNone]: no source-written BMC bound.
+/// - [#bmcSome(IntRangeBounds)]: explicit source-written finite inclusive bound.
+type OptBmcBound = #bmcNone | #bmcSome(IntRangeBounds);
+
+/// Universally quantified binder on an obligation.
+///
+/// ## Fields
+/// - [var]: binder [SymId].
+/// - [domain]: declared [BinderDomain].
+/// - [explicit_bmc_bound]: explicit finite bound written in source for Rung 6 BMC.
+struct ObligationBinder { var: SymId, domain: BinderDomain, explicit_bmc_bound: OptBmcBound }
+
+/// Equational rewrite rule candidate for Rung 3 weak term-acyclicity saturation.
+///
+/// ## Fields
+/// - [id]: registered [LawId].
+/// - [binders]: universally quantified pattern variable [SymId]s.
+/// - [lhs]: left-hand pattern expression.
+/// - [rhs]: right-hand replacement expression.
+struct RewriteLawSpec { id: LawId, binders: [SymId], lhs: ProofExpr, rhs: ProofExpr }
+
+/// Payload for structural induction on a recursive binder.
+///
+/// ## Fields
+/// - [var]: inducted binder [SymId].
+/// - [base_val]: base value substituted for [var].
+/// - [step_expr]: step expression substituted for [var] with `ih` available.
+struct StructuralHint { var: SymId, base_val: ProofVal, step_expr: ProofExpr }
+
+/// Payload for Park fixpoint induction on a monotone `fix` loop.
+///
+/// ## Fields
+/// - [state_var]: loop state [SymId].
+/// - [reach]: uninterpreted reachability predicate [SymId] (`reach(state_var)` premise required).
+/// - [bottom]: least element expression.
+/// - [step_expr]: monotone step expression in terms of [state_var].
+struct ParkFixpointHint { state_var: SymId, reach: SymId, bottom: ProofExpr, step_expr: ProofExpr }
+
+/// Payload for Hoare loop `@invariant(p)` induction on `while` or `until` loops.
+///
+/// ## Fields
+/// - [state_var]: loop state [SymId].
+/// - [reach]: uninterpreted reachability predicate [SymId] (`reach(state_var)` premise required).
+/// - [init_expr]: loop initializer expression.
+/// - [guard]: loop guard expression (`while guard` or `until guard`).
+/// - [step_expr]: loop step update expression.
+/// - [is_until]: `false` for `while`, `true` for `until`.
+struct HoareLoopHint {
+  state_var: SymId,
+  reach: SymId,
+  init_expr: ProofExpr,
+  guard: ProofExpr,
+  step_expr: ProofExpr,
+  is_until: bool,
+}
+
+/// Payload for functional induction along a descending recursive call.
+///
+/// ## Fields
+/// - [var]: inducted argument [SymId].
+/// - [base_cond]: guard defining the base branch.
+/// - [rec_arg]: descending recursive call argument expression providing `ih`.
+struct FunctionalHint { var: SymId, base_cond: ProofExpr, rec_arg: ProofExpr }
+
+/// Structural, Park fixpoint, Hoare loop, or functional induction schema for Rung 4.
+///
+/// ## Variants
+/// - [#ihStructural(StructuralHint)]: structural induction on an integer successor schema.
+/// - [#ihParkFixpoint(ParkFixpointHint)]: Park fixpoint induction on a `fix` loop.
+/// - [#ihHoareLoop(HoareLoopHint)]: Hoare loop `@invariant` induction.
+/// - [#ihFunctional(FunctionalHint)]: well-founded functional induction.
+type InductionHint = #ihStructural(StructuralHint)
+  | #ihParkFixpoint(ParkFixpointHint)
+  | #ihHoareLoop(HoareLoopHint)
+  | #ihFunctional(FunctionalHint);
+
+/// Single ordered clause in a Rung 5 selection decision list.
+///
+/// ## Fields
+/// - [key_rank]: canonical priority key rank (lower rank wins selection).
+/// - [outcome]: outcome tag [SymId] selected when this clause wins.
+struct DecisionClause { key_rank: int, outcome: SymId }
+
+/// Algebraic operator property decided in $O(n \log n)$ on ordered decision lists.
+///
+/// ## Variants
+/// - [#dlcAssociative]: associativity `op(op(a, b), c) == op(a, op(b, c))`.
+/// - [#dlcCommutative]: commutativity `op(a, b) == op(b, a)` (symmetric tie-breaking).
+/// - [#dlcIdempotent]: idempotence `op(a, a) == a`.
+/// - [#dlcIdentity(int)]: identity element with explicit `identity_rank`.
+type DecisionListClaim = #dlcAssociative | #dlcCommutative | #dlcIdempotent | #dlcIdentity(int);
+
+/// Ordered decision-list specification eligible for Rung 5 $O(n \log n)$ bypass.
+///
+/// ## Fields
+/// - [op]: selection operator [SymId] matched against the obligation goal shape.
+/// - [clauses]: ordered selection clauses.
+/// - [claim]: claimed algebraic property [DecisionListClaim].
+struct DecisionListSpec { op: SymId, clauses: [DecisionClause], claim: DecisionListClaim }
+
+/// Payload for `#rcExpansionWorkExceeded`.
+///
+/// ## Fields
+/// - [predicted_work]: predicted deterministic expansion work units.
+/// - [limit]: configured deterministic bound $W$.
+struct ExpansionWorkInfo { predicted_work: int, limit: int }
+
+/// Deterministic structural refusal category (`design/04-06 §3`).
+///
+/// ## Variants
+/// - [#rcExpansionWorkExceeded(ExpansionWorkInfo)]: Rung 2 cost ceiling $W$ exceeded.
+/// - [#rcNonlinearDiophantine]: Rung 2 undecidable nonlinear Diophantine boundary.
+/// - [#rcCyclicRewriteSystem]: Rung 3 rewrite rules failed static weak term-acyclicity.
+/// - [#rcSplitBothHalvesOpen(Digest)]: Rung 5 split halted with both halves open.
+/// - [#rcNoExplicitBmcBound]: Rung 6 skipped without explicit finite bounds.
+/// - [#rcStaleOrInvalidProof]: Rung 8 `ProofTerm` failed kernel validation.
+type RefusalClass = #rcExpansionWorkExceeded(ExpansionWorkInfo)
+  | #rcNonlinearDiophantine
+  | #rcCyclicRewriteSystem
+  | #rcSplitBothHalvesOpen(Digest)
+  | #rcNoExplicitBmcBound
+  | #rcStaleOrInvalidProof;
+
+/// Structured deterministic refusal emitted when a tractable boundary is hit.
+///
+/// ## Fields
+/// - [rung]: [RungId] issuing the refusal.
+/// - [refusal_class]: deterministic [RefusalClass].
+/// - [detail]: plain-English explanation naming the exceeded boundary.
+struct StructuralRefusal { rung: RungId, refusal_class: RefusalClass, detail: Utf8String }
+
+/// Single `(var, val)` binder assignment inside a [CounterexampleWitness].
+///
+/// ## Fields
+/// - [var]: binder [SymId].
+/// - [val]: assigned [ProofVal].
+struct SymValBinding { var: SymId, val: ProofVal }
+
+/// Concrete counterexample witness refuting an obligation.
+///
+/// ## Fields
+/// - [rung]: [RungId] that discovered the refutation.
+/// - [bindings]: concrete binder assignment falsifying the proposition.
+/// - [shrink_steps]: number of $O(n \log n)$ shrink steps applied (`0` if direct).
+/// - [detail]: human-readable description of the counterexample.
+struct CounterexampleWitness {
+  rung: RungId,
+  bindings: [SymValBinding],
+  shrink_steps: int,
+  detail: Utf8String,
+}
+
+/// Deterministic, zero-wall-clock configuration for `discharge_obligation`.
+///
+/// ## Fields
+/// - [omega_budget]: deterministic bounds for certificate-producing integer elimination at Rung 2.
+/// - [max_eval_points]: maximum finite-domain evaluation points for Rung 1 / Rung 6.
+/// - [expansion_work_bound]: deterministic anti-blowup work ceiling $W$ for Rung 2.
+/// - [prop_test_cases]: deterministic BLAKE3-seeded cases for Rung 7 property testing.
+/// - [max_rewrite_steps]: maximum saturation iterations for Rung 3 rewrites.
+/// - [max_split_depth]: maximum linear one-sided split depth for Rung 5.
+/// - [op_syms]: explicit symbols identifying recognized `pow`/`min`/`max` operators.
+struct DischargeConfig {
+  omega_budget: OmegaWorkBudget,
+  max_eval_points: int,
+  expansion_work_bound: int,
+  prop_test_cases: int,
+  max_rewrite_steps: int,
+  max_split_depth: int,
+  op_syms: OperatorSyms,
+}
+
+/// Optional [InductionHint] for [DischargeRequest].
+///
+/// ## Variants
+/// - [#ihNone]: no induction hint supplied.
+/// - [#ihSome(InductionHint)]: supplied Rung 4 induction hint.
+type OptInductionHint = #ihNone | #ihSome(InductionHint);
+
+/// Optional [DecisionListSpec] for [DischargeRequest].
+///
+/// ## Variants
+/// - [#dlNone]: no decision-list specification supplied.
+/// - [#dlSome(DecisionListSpec)]: supplied Rung 5 decision-list spec.
+type OptDecisionListSpec = #dlNone | #dlSome(DecisionListSpec);
+
+/// Optional [ProofTerm] for [DischargeRequest] and `DischargeVerdict`.
+///
+/// ## Variants
+/// - [#ptNone]: no proof term supplied or synthesized.
+/// - [#ptSome(ProofTerm)]: explicit proof term.
+type OptProofTerm = #ptNone | #ptSome(ProofTerm);
+
+/// Optional [LawContext] for Rung 8 and Rung 2 Omega validation in [DischargeRequest].
+///
+/// ## Variants
+/// - [#lcNone]: default empty law context.
+/// - [#lcSome(LawContext)]: explicit sealed law context.
+type OptLawContext = #lcNone | #lcSome(LawContext);
+
+/// Optional [WaiverRecord] for Rung 9 in [DischargeRequest] and `DischargeVerdict`.
+///
+/// ## Variants
+/// - [#wrNone]: no waiver attached.
+/// - [#wrSome(WaiverRecord)]: orthogonal `@assume` waiver.
+type OptWaiverRecord = #wrNone | #wrSome(WaiverRecord);
+
+/// Full input request submitted to the nine-rung discharge engine.
+///
+/// ## Fields
+/// - [name]: human-readable obligation name (e.g. `addComm`).
+/// - [category]: policy [ObligationCategory] for §2.2 tier evaluation.
+/// - [binders]: quantified binders in declaration order.
+/// - [premises]: active premises assumed to hold (`premises => goal`).
+/// - [goal]: target boolean proposition.
+/// - [parametric_naturality_safe]: whether parametric binders satisfy Rung 1 naturality.
+/// - [rewrite_laws]: already-proved equational rewrite rules eligible for Rung 3.
+/// - [induction_hint]: optional Rung 4 induction schema.
+/// - [decision_list]: optional Rung 5 ordered decision-list specification.
+/// - [rung8_proof]: optional written or pinned Rung 8 [ProofTerm] (always validated if present).
+/// - [law_ctx]: optional sealed [LawContext] for Rung 8 / Omega validation.
+/// - [waiver]: optional orthogonal `@assume` waiver for Rung 9.
+struct DischargeRequest {
+  name: Utf8String,
+  category: ObligationCategory,
+  binders: [ObligationBinder],
+  premises: [ProofExpr],
+  goal: ProofExpr,
+  parametric_naturality_safe: bool,
+  rewrite_laws: [RewriteLawSpec],
+  induction_hint: OptInductionHint,
+  decision_list: OptDecisionListSpec,
+  rung8_proof: OptProofTerm,
+  law_ctx: OptLawContext,
+  waiver: OptWaiverRecord,
+}

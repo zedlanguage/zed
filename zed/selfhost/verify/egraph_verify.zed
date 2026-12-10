@@ -1,0 +1,123 @@
+//! Independent tiny-TCB e-graph union-explanation certificate schema, canonical binary codec, step-by-step
+//! equational rewrite replayer, `@cryptosafe`/IEEE float/`Wipe` safety verifier, and `TraceOrderCert`
+//! exact-version and trace-acyclicity preservation checker (`R7-02a/egraph-cert`).
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify.rs
+//!
+//! Submodules under `verify.egraph_verify.*` expose all schema, policy, codec, replay, analysis, custom-rule,
+//! and trace-preservation types directly (`term`, `term_ops`, `types`, `policy`, `error`, `codec`,
+//! `cert_build`, `decode_node`, `decode`, `uf`, `sort_uf`, `eval_ac`, `eval`, `rules_match`, `custom_rules`,
+//! `rules`, `analysis_sorts`, `analysis`, `replay`, `flat_ac`, `trace_bind_facts`, `trace_bind_prim`,
+//! `trace_bind_lower`, `trace_bind_util`, `trace_bind`, and `trace_preserve`).
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import verify.egraph_verify.cert_build.{egraph_cert_new};
+
+import verify.egraph_verify.codec.{compute_egraph_cert_digest, compute_term_dag_digest, encode_egraph_cert};
+
+import verify.egraph_verify.decode.{DecodeEGraphRes, decode_egraph_cert};
+
+import verify.egraph_verify.policy.{VerifyPolicy, verify_policy_strict_default};
+
+import verify.egraph_verify.replay.{VerifyEGraphRes, verify_egraph_cert};
+
+import verify.egraph_verify.term.{
+  CertNode,
+  egraph_cert_hash_tag,
+  egraph_term_hash_tag,
+  kind_egraph_cert,
+  max_cert_arity,
+  max_cert_chain_len,
+  max_cert_preserved_versions,
+  max_cert_steps,
+  max_cert_terms,
+  self_equal_step,
+};
+
+import verify.egraph_verify.trace_preserve.{VerifyEGraphTraceRes, verify_egraph_cert_with_trace_order};
+
+import verify.egraph_verify.types.{CertStep, EGraphCert};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import zir.ir.{ZirModule};
+
+/// Returns the binary certificate kind discriminant (`12`) for `EGraphCert`.
+egraph_kind_tag() -> int = kind_egraph_cert();
+
+/// Returns the framed BLAKE3 domain tag for whole `EGraphCert` canonical digests.
+egraph_cert_tag() -> Utf8String = egraph_cert_hash_tag();
+
+/// Returns the framed BLAKE3 domain tag for canonical certificate term DAG digests.
+egraph_term_tag() -> Utf8String = egraph_term_hash_tag();
+
+/// Returns the sentinel congruence step index (`u32::MAX`) indicating identical child handles.
+egraph_self_equal_step() -> int = self_equal_step();
+
+/// Returns the anti-OOM hard cap (`250_000`) on terms inside one `EGraphCert`.
+egraph_max_terms() -> int = max_cert_terms();
+
+/// Returns the anti-OOM hard cap (`500_000`) on proof steps inside one `EGraphCert`.
+egraph_max_steps() -> int = max_cert_steps();
+
+/// Returns the anti-OOM hard cap (`4_096`) on operand arity of a single `AcMulti` or `Op` term.
+egraph_max_arity() -> int = max_cert_arity();
+
+/// Returns the anti-OOM hard cap (`65_536`) on congruence child proofs or transitivity chains.
+egraph_max_chain_len() -> int = max_cert_chain_len();
+
+/// Returns the anti-OOM hard cap (`250_000`) on preserved ZIR version-rank witness entries.
+egraph_max_preserved_versions() -> int = max_cert_preserved_versions();
+
+/// Constructs a sealed [EGraphCert] with strict default exact law flags.
+egraph_new_cert(
+  terms: [CertNode],
+  initial_root: int,
+  final_root: int,
+  steps: [CertStep],
+) -> EGraphCert = egraph_cert_new(terms, initial_root, final_root, steps);
+
+/// Constructs the strict default [VerifyPolicy] (`EXACT_DEFAULT`, no float approx).
+egraph_strict_policy() -> VerifyPolicy = verify_policy_strict_default();
+
+/// Computes the canonical framed `#cert` BLAKE3-256 digest of [cert].
+egraph_compute_cert_digest(cert: EGraphCert) -> Digest = compute_egraph_cert_digest(cert);
+
+/// Computes the canonical BLAKE3-256 term DAG digest rooted at [root] inside [terms].
+egraph_compute_term_dag_digest(terms: [CertNode], root: int) -> #none
+  | #some(Digest) = compute_term_dag_digest(terms, root);
+
+/// Encodes [cert] into its unique canonical binary representation.
+egraph_encode_cert(cert: EGraphCert) -> [int] = encode_egraph_cert(cert);
+
+/// Decodes a canonical [EGraphCert] from [bytes] with fail-closed validation.
+egraph_decode_cert(bytes: [int]) -> DecodeEGraphRes = decode_egraph_cert(bytes);
+
+/// Independently verifies [cert] under [policy] in strictly iterative $O(|\text{cert}|)$ time.
+egraph_verify_cert(cert: EGraphCert, policy: VerifyPolicy) -> VerifyEGraphRes = verify_egraph_cert(
+  cert,
+  policy,
+);
+
+/// Independently verifies [cert], pre-/post-rewrite `TraceOrderCert`s, exact `VersionRank` preservation, and
+/// structural ZIR module binding.
+egraph_verify_cert_with_trace_order(
+  cert: EGraphCert,
+  policy: VerifyPolicy,
+  before_module: ZirModule,
+  before_trace: TraceOrderCert,
+  after_module: ZirModule,
+  after_trace: TraceOrderCert,
+  interner: StringInterner,
+) -> VerifyEGraphTraceRes = verify_egraph_cert_with_trace_order(
+  cert,
+  policy,
+  before_module,
+  before_trace,
+  after_module,
+  after_trace,
+  interner,
+);

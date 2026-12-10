@@ -1,0 +1,433 @@
+//! Live ZIR fallback constructors, numeric predicates, and structural isomorphism comparators.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/audit_iso.rs (`facts_iso`, `keypaths_iso`, `check_node` remap
+//! and target equality) and `crates/zed-verify/src/fuse_check/index.rs` fallback constructors against the
+//! live `zir.*` arenas and `num.*` numeric types.
+
+import ds.id.{ints_eq};
+
+import hash.digest.{digest_eq};
+
+import intern.interner.{SymId};
+
+import num.float.{CanonF64, canon_f64_to_bits};
+
+import num.float32.{CanonF32, canon_f32_to_bits};
+
+import num.int.{I64_MAX, I64_MIN};
+
+import span.types.{span_eq, span_synthetic};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.facts.{
+  AliasClass,
+  Congruence,
+  CostHint,
+  DomainSummary,
+  EdgeFact,
+  FactAddress,
+  IntInterval,
+  OptCongruence,
+  OptDomainSummary,
+  OptFactAddress,
+  OptInt,
+  OptInterval,
+  Purity,
+};
+
+import zir.ir.{FuncDef, Node, Region, RegionKind, ZirModule, zir_else_arms};
+
+import zir.ir_ops.{ApplyTarget, ElseArm, IdSpan, PortOp, id_span_empty};
+
+import zir.keypath.{LineageTransform, OriginDescriptor, ValueKeyPath, keypath_root, origin_synthetic};
+
+import zir.remap.{EmptyLevelPolicy, NodeRemapInfo, RemapMoveKind, ZirClassesMode, ZirRemapOp};
+
+/// Returns an empty [Region] sentinel for unreachable bounds-checked fallbacks.
+///
+/// ## Returns
+/// Empty `#function` [Region].
+region_empty() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Returns an empty [Node] sentinel for unreachable bounds-checked fallbacks.
+///
+/// ## Returns
+/// Sentinel `#returnNode` [Node] with `region: -1`.
+node_empty() -> Node = Node(region: -1, kind: #returnNode, inputs: id_span_empty(), outputs: id_span_empty());
+
+/// Returns an empty [FuncDef] sentinel for unreachable bounds-checked fallbacks.
+///
+/// ## Returns
+/// Sentinel [FuncDef] with `body: -1`.
+func_def_empty() -> FuncDef = FuncDef(
+  name: SymId(raw: -1),
+  body: -1,
+  exported: false,
+  span: span_synthetic(),
+);
+
+/// Returns an empty [ValueKeyPath] sentinel for unreachable bounds-checked fallbacks.
+///
+/// ## Returns
+/// Sentinel [ValueKeyPath] with `value: -1`.
+value_keypath_empty() -> ValueKeyPath = ValueKeyPath(
+  value: -1,
+  source: #none,
+  transform: #root,
+  keypath: keypath_root(),
+  origin: origin_synthetic(),
+);
+
+/// Returns the [ElseArm] slice for [span] in [m], or `[]` when out of bounds.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [span]: Pool [IdSpan] inside `m.else_arm_pool`.
+///
+/// ## Returns
+/// Ordered [ElseArm] array.
+zir_else_arms_or_empty(m: ZirModule, span: IdSpan) -> [ElseArm] = match zir_else_arms(m, span) {
+  #some(xs) -> xs,
+  #none -> [],
+};
+
+/// Returns `true` iff [n] fits in a signed 64-bit integer (`[I64_MIN, I64_MAX]`).
+///
+/// ## Params
+/// - [n]: Exact integer.
+///
+/// ## Returns
+/// `true` iff `I64_MIN <= n <= I64_MAX`.
+int_fits_i64(n: int) -> bool = n >= I64_MIN && n <= I64_MAX;
+
+/// Returns `true` iff [x] is canonical `+1.0f64` (`0x3ff0_0000_0000_0000`).
+///
+/// ## Params
+/// - [x]: Canonical binary64 value.
+///
+/// ## Returns
+/// `true` iff `canon_f64_to_bits(x) == 4607182418800017408`.
+canon_f64_is_one(x: CanonF64) -> bool = canon_f64_to_bits(x) == 4607182418800017408;
+
+/// Returns `true` iff [x] is canonical `+1.0f32` (`0x3f80_0000`).
+///
+/// ## Params
+/// - [x]: Canonical binary32 value.
+///
+/// ## Returns
+/// `true` iff `canon_f32_to_bits(x) == 1065353216`.
+canon_f32_is_one(x: CanonF32) -> bool = canon_f32_to_bits(x) == 1065353216;
+
+/// Tests exact equality of two [OptInt] interval endpoints.
+///
+/// ## Params
+/// - [a]: Left endpoint.
+/// - [b]: Right endpoint.
+///
+/// ## Returns
+/// `true` iff equal.
+local opt_int_eq(a: OptInt, b: OptInt) -> bool = match a {
+  #none -> b is #none,
+  #some(x) -> match b { #some(y) -> x == y, #none -> false },
+};
+
+/// Tests exact equality of two [OptInterval] values.
+///
+/// ## Params
+/// - [a]: Left optional interval.
+/// - [b]: Right optional interval.
+///
+/// ## Returns
+/// `true` iff equal.
+local opt_interval_eq(a: OptInterval, b: OptInterval) -> bool = match a {
+  #none -> b is #none,
+  ia -> match b { #none -> false, ib -> opt_int_eq(ia.lo, ib.lo) && opt_int_eq(ia.hi, ib.hi) },
+};
+
+/// Tests exact equality of two [OptCongruence] values.
+///
+/// ## Params
+/// - [a]: Left optional congruence.
+/// - [b]: Right optional congruence.
+///
+/// ## Returns
+/// `true` iff equal.
+local opt_congruence_eq(a: OptCongruence, b: OptCongruence) -> bool = match a {
+  #none -> b is #none,
+  ca -> match b { #none -> false, cb -> ca.rem == cb.rem && ca.modulus == cb.modulus },
+};
+
+/// Tests exact equality of two [OptDomainSummary] records.
+///
+/// ## Params
+/// - [a]: Left optional domain summary.
+/// - [b]: Right optional domain summary.
+///
+/// ## Returns
+/// `true` iff structurally equal.
+local opt_domain_summary_eq(a: OptDomainSummary, b: OptDomainSummary) -> bool = match a {
+  #none -> b is #none,
+  da -> match b {
+    #none -> false,
+    db -> {
+      fs_ok = match da.finite_set {
+        #none -> db.finite_set is #none,
+        #some(fa) -> match db.finite_set { #some(fb) -> ints_eq(fa, fb), #none -> false },
+      };
+      da.is_bottom == db.is_bottom
+        && opt_interval_eq(da.interval, db.interval)
+        && opt_congruence_eq(da.congruence, db.congruence)
+        && fs_ok
+    },
+  },
+};
+
+/// Tests exact equality of two [OptFactAddress] attachments.
+///
+/// ## Params
+/// - [a]: Left optional fact address.
+/// - [b]: Right optional fact address.
+///
+/// ## Returns
+/// `true` iff both absent or both carry equal BLAKE3 digests.
+local opt_fact_addr_eq(a: OptFactAddress, b: OptFactAddress) -> bool = match a {
+  #none -> b is #none,
+  fa -> match b { #none -> false, fb -> digest_eq(fa.digest, fb.digest) },
+};
+
+/// Tests exact equality of two [Purity] tags.
+///
+/// ## Params
+/// - [a]: Left purity.
+/// - [b]: Right purity.
+///
+/// ## Returns
+/// `true` iff equal.
+local purity_eq(a: Purity, b: Purity) -> bool = match a {
+  #pure -> b is #pure,
+  #readOnly -> b is #readOnly,
+  #impure -> b is #impure,
+};
+
+/// Tests exact equality of two [CostHint] annotations.
+///
+/// ## Params
+/// - [a]: Left cost hint.
+/// - [b]: Right cost hint.
+///
+/// ## Returns
+/// `true` iff equal.
+local cost_hint_eq(a: CostHint, b: CostHint) -> bool = match a {
+  #unknown -> b is #unknown,
+  #constant(x) -> match b { #constant(y) -> x == y, _ -> false },
+  #linear -> b is #linear,
+  #linearLog -> b is #linearLog,
+  #bounded(w1, m1) -> match b { #bounded(w2, m2) -> w1 == w2 && m1 == m2, _ -> false },
+  #workSpan(a1, a2, a3, a4, a5) -> match b {
+    #workSpan(b1, b2, b3, b4, b5) -> a1 == b1 && a2 == b2 && a3 == b3 && a4 == b4 && a5 == b5,
+    _ -> false,
+  },
+};
+
+/// Tests isomorphism of two [AliasClass] values under region map [rmap].
+///
+/// ## Params
+/// - [a]: Left alias class.
+/// - [b]: Right alias class.
+/// - [rmap]: Region mapping from `before` region IDs to `after` region IDs.
+///
+/// ## Returns
+/// `true` iff alias classes are isomorphic under [rmap].
+local alias_class_iso(a: AliasClass, b: AliasClass, rmap: Map(int, int)) -> bool = match a {
+  #unknown -> b is #unknown,
+  #unique -> b is #unique,
+  #shared -> b is #shared,
+  #borrowed -> b is #borrowed,
+  #region(br) -> match b {
+    #region(ar) -> match rmap.get(br) { #notFound -> false, mapped -> mapped == ar },
+    _ -> false,
+  },
+};
+
+/// Tests isomorphism of two [EdgeFact] records under region map [rmap].
+///
+/// ## Params
+/// - [bf]: Left edge fact.
+/// - [af]: Right edge fact.
+/// - [rmap]: Region mapping from `before` region IDs to `after` region IDs.
+///
+/// ## Returns
+/// `true` iff alias, type, purity, domain, cost, and `fact_addr` all agree.
+edge_fact_iso(bf: EdgeFact, af: EdgeFact, rmap: Map(int, int)) -> bool = alias_class_iso(
+  bf.alias,
+  af.alias,
+  rmap,
+)
+  && zir_type_eq(bf.ty, af.ty)
+  && purity_eq(bf.purity, af.purity)
+  && opt_domain_summary_eq(bf.domain, af.domain)
+  && cost_hint_eq(bf.cost, af.cost)
+  && opt_fact_addr_eq(bf.fact_addr, af.fact_addr);
+
+/// Tests exact equality of two [RegionKind] tags.
+///
+/// ## Params
+/// - [a]: Left region kind.
+/// - [b]: Right region kind.
+///
+/// ## Returns
+/// `true` iff equal.
+region_kind_eq(a: RegionKind, b: RegionKind) -> bool = match a {
+  #function -> b is #function,
+  #lambda -> b is #lambda,
+  #gammaBranch -> b is #gammaBranch,
+  #parBoolBranch -> b is #parBoolBranch,
+  #parForkBranch -> b is #parForkBranch,
+  #dagChunk -> b is #dagChunk,
+  #thetaBody -> b is #thetaBody,
+  #elseBody -> b is #elseBody,
+  #elseHandler -> b is #elseHandler,
+};
+
+/// Tests exact equality of two [LineageTransform] values.
+///
+/// ## Params
+/// - [a]: Left lineage transform.
+/// - [b]: Right lineage transform.
+///
+/// ## Returns
+/// `true` iff equal.
+lineage_transform_eq(a: LineageTransform, b: LineageTransform) -> bool = match a {
+  #root -> b is #root,
+  #preserve -> b is #preserve,
+  #widen -> b is #widen,
+  #repack(pa) -> match b { #repack(pb) -> ints_eq(pa, pb), _ -> false },
+  #truncate(ka) -> match b { #truncate(kb) -> ka == kb, _ -> false },
+  #genStep -> b is #genStep,
+};
+
+/// Tests exact equality of two [OriginDescriptor] values.
+///
+/// ## Params
+/// - [a]: Left origin descriptor.
+/// - [b]: Right origin descriptor.
+///
+/// ## Returns
+/// `true` iff label and source span match.
+origin_descriptor_eq(a: OriginDescriptor, b: OriginDescriptor) -> bool {
+  lbl_ok = match a.label {
+    #none -> b.label is #none,
+    #some(sa) -> match b.label { #some(sb) -> sa.raw == sb.raw, #none -> false },
+  };
+  lbl_ok && span_eq(a.span, b.span)
+}
+
+/// Tests exact equality of two [ApplyTarget] values.
+///
+/// ## Params
+/// - [a]: Left target.
+/// - [b]: Right target.
+///
+/// ## Returns
+/// `true` iff equal.
+apply_target_eq(a: ApplyTarget, b: ApplyTarget) -> bool = match a {
+  #direct(x) -> match b { #direct(y) -> x == y, _ -> false },
+  #indirect -> b is #indirect,
+};
+
+/// Tests exact equality of two [PortOp] values.
+///
+/// ## Params
+/// - [a]: Left port op.
+/// - [b]: Right port op.
+///
+/// ## Returns
+/// `true` iff equal.
+port_op_eq(a: PortOp, b: PortOp) -> bool = match a {
+  #read -> b is #read,
+  #push -> b is #push,
+  #sync -> b is #sync,
+};
+
+/// Tests exact equality of two [RemapMoveKind] tags.
+///
+/// ## Params
+/// - [a]: Left move kind.
+/// - [b]: Right move kind.
+///
+/// ## Returns
+/// `true` iff equal.
+local remap_move_kind_eq(a: RemapMoveKind, b: RemapMoveKind) -> bool = match a {
+  #repack -> b is #repack,
+  #widen -> b is #widen,
+  #truncate(x) -> match b { #truncate(y) -> x == y, _ -> false },
+};
+
+/// Tests exact equality of two [ZirClassesMode] tags.
+///
+/// ## Params
+/// - [a]: Left mode.
+/// - [b]: Right mode.
+///
+/// ## Returns
+/// `true` iff equal.
+local classes_mode_eq(a: ZirClassesMode, b: ZirClassesMode) -> bool = match a {
+  #pairSeq -> b is #pairSeq,
+  #pairSet -> b is #pairSet,
+  #linkMap -> b is #linkMap,
+  #adjMap -> b is #adjMap,
+};
+
+/// Tests exact equality of two [ZirRemapOp] tags.
+///
+/// ## Params
+/// - [a]: Left remap op.
+/// - [b]: Right remap op.
+///
+/// ## Returns
+/// `true` iff equal.
+local remap_op_eq(a: ZirRemapOp, b: ZirRemapOp) -> bool = match a {
+  #reindex(m1) -> match b {
+    #reindex(m2) -> remap_move_kind_eq(m1.move_kind, m2.move_kind) && m1.has_val_fn == m2.has_val_fn,
+    _ -> false,
+  },
+  #group -> b is #group,
+  #discard(t1) -> match b { #discard(t2) -> t1 == t2, _ -> false },
+  #inverse -> b is #inverse,
+  #image -> b is #image,
+  #classes(m1) -> match b { #classes(m2) -> classes_mode_eq(m1, m2), _ -> false },
+};
+
+/// Tests exact equality of two [EmptyLevelPolicy] tags.
+///
+/// ## Params
+/// - [a]: Left policy.
+/// - [b]: Right policy.
+///
+/// ## Returns
+/// `true` iff equal.
+local empty_policy_eq(a: EmptyLevelPolicy, b: EmptyLevelPolicy) -> bool = match a {
+  #preserveEmpty -> b is #preserveEmpty,
+  #dropExplicit -> b is #dropExplicit,
+};
+
+/// Tests isomorphism of two [NodeRemapInfo] records, matching `audit_iso.rs::check_node`.
+///
+/// ## Params
+/// - [a]: Left remap record.
+/// - [b]: Right remap record.
+///
+/// ## Returns
+/// `true` iff op, lineage, empty-level policy, `may_collide`, and optional cert digest all match.
+node_remap_iso(a: NodeRemapInfo, b: NodeRemapInfo) -> bool {
+  cert_ok = match a.cert {
+    #none -> b.cert is #none,
+    #some(ca) -> match b.cert { #none -> false, #some(cb) -> digest_eq(ca.digest, cb.digest) },
+  };
+  remap_op_eq(a.op, b.op)
+    && lineage_transform_eq(a.lineage, b.lineage)
+    && empty_policy_eq(a.empty_level_policy, b.empty_level_policy)
+    && a.may_collide == b.may_collide
+    && cert_ok
+}

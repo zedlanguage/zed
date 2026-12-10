@@ -1,0 +1,335 @@
+//! Tier-2 value- and region-bound [DisjointWriteWitness] grounding checks for `verify.trace_order`.
+//!
+//! Mirrors: crates/zed-verify/src/trace_order_disjoint.rs
+
+import ds.id.{ints_eq};
+
+import verify.termination.{OptIntVal};
+
+import verify.termination_error.{IntMap, int_map_get, int_map_insert, int_map_new};
+
+import verify.termination_zir_arith.{zir_empty_node, zir_empty_value_def, zir_inputs_or_empty};
+
+import verify.trace_order_error.{ToIdDetailErr, ToValIdDetailErr, TraceCheckRes, TraceOrderError};
+
+import verify.trace_order_types.{DisjointWriteWitness};
+
+import zir.arr.{get_int, sort_ints};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Per-region extracted constant keyed-write entry.
+///
+/// ## Fields
+/// - [ok]: `true` when all keyed writes in the region had unique constant `u64` keys.
+/// - [keys]: sorted constant write keys when [ok] is `true`.
+/// - [err_detail]: rejection detail string when [ok] is `false`.
+struct RegionWriteEntry { ok: bool, keys: [int], err_detail: Utf8String }
+
+/// Module-wide keyed-write index mapping `RegionId -> RegionWriteEntry`.
+///
+/// ## Fields
+/// - [reg_to_slot]: `IntMap` from `RegionId` to slot index in [entries].
+/// - [entries]: per-region write-key entries.
+struct RegionWriteKeys { reg_to_slot: IntMap, entries: [RegionWriteEntry] }
+
+/// Indexed map of validated [DisjointWriteWitness] records keyed by `witness_id`.
+///
+/// ## Fields
+/// - [id_to_idx]: `IntMap` from `witness_id` to index in [witnesses].
+/// - [witnesses]: validated witness array.
+struct DisjointIndex { id_to_idx: IntMap, witnesses: [DisjointWriteWitness] }
+
+/// Maximum unsigned 64-bit integer (`2^64 - 1`).
+local u64_max() -> int = 18446744073709551615;
+
+/// Returns `true` iff [op] is a keyed collection write primitive.
+local is_keyed_write_prim(op: PrimOp) -> bool = match op {
+  #arraySet -> true,
+  #mapSet -> true,
+  #mapRemove -> true,
+  #setInsert -> true,
+  #setRemove -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [op] is `#writeHoleSlot`.
+local is_write_hole_slot(op: PrimOp) -> bool = match op { #writeHoleSlot -> true, _ -> false };
+
+/// Resolves SSA value [vid] to a constant `u64` integer if produced by `#constVal(#int(v))`.
+local resolve_const_u64(module: ZirModule, vid: int) -> OptIntVal {
+  def_vd = zir_empty_value_def();
+  def_nd = zir_empty_node();
+  def_cv: ConstVal = #unit;
+  if vid < 0 || vid >= module.values.len { OptIntVal(has: false, val: 0) } else {
+    vd = module.values[vid] else #outOfBounds -> def_vd;
+    match vd.origin {
+      #nodeOutput(nid, _) -> if nid < 0 || nid >= module.nodes.len { OptIntVal(has: false, val: 0) } else {
+        nd = module.nodes[nid] else #outOfBounds -> def_nd;
+        match nd.kind {
+          #constVal(cid) -> if cid < 0 || cid >= module.consts.len { OptIntVal(has: false, val: 0) } else {
+            cv: ConstVal = module.consts[cid] else #outOfBounds -> def_cv;
+            match cv {
+              #int(v) -> if v >= 0 && v <= u64_max() { OptIntVal(has: true, val: v) } else {
+                OptIntVal(has: false, val: 0)
+              },
+              _ -> OptIntVal(has: false, val: 0),
+            }
+          },
+          _ -> OptIntVal(has: false, val: 0),
+        }
+      },
+      _ -> OptIntVal(has: false, val: 0),
+    }
+  }
+}
+
+/// Linear `RC=1` update of [RegionWriteEntry] at [idx].
+local set_rw_entry(xs: [RegionWriteEntry], idx: int, val: RegionWriteEntry) -> [RegionWriteEntry] {
+  empty: [RegionWriteEntry] = [];
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> empty } else { xs }
+}
+
+/// Accumulator mapping region ids to keyed-write entries via `(rmap, entries)`.
+local struct RwMapAcc { rmap: IntMap, entries: [RegionWriteEntry] }
+
+/// Absorbs one keyed write node's optional constant key [kopt] into [acc].
+local absorb_keyed_write(acc: RwMapAcc, reg: int, kopt: OptIntVal) -> RwMapAcc {
+  def_e = RegionWriteEntry(ok: true, keys: [], err_detail: "");
+  slot = int_map_get(acc.rmap, reg) else #notFound -> -1;
+  if slot >= 0 {
+    cur = acc.entries[slot] else #outOfBounds -> def_e;
+    if cur.ok {
+      upd = if kopt.has {
+        grown: [int] = cur.keys;
+        RegionWriteEntry(ok: true, keys: grown.push(kopt.val), err_detail: "")
+      } else { RegionWriteEntry(ok: false, keys: [], err_detail: "non-constant write key") };
+      RwMapAcc(rmap: acc.rmap, entries: set_rw_entry(acc.entries, slot, upd))
+    } else { acc }
+  } else {
+    init_e = if kopt.has { RegionWriteEntry(ok: true, keys: [kopt.val], err_detail: "") } else {
+      RegionWriteEntry(ok: false, keys: [], err_detail: "non-constant write key")
+    };
+    RwMapAcc(rmap: int_map_insert(acc.rmap, reg, acc.entries.len), entries: acc.entries.push(init_e))
+  }
+}
+
+/// Builds the module-wide keyed-write index in a single $O(|\text{nodes}|)$ pass.
+///
+/// Mirrors `crates/zed-verify/src/trace_order_disjoint.rs::index_region_keyed_writes`.
+///
+/// ## Params
+/// - [module]: target ZIR module.
+///
+/// ## Returns
+/// Populated [RegionWriteKeys].
+index_region_keyed_writes(module: ZirModule) -> RegionWriteKeys {
+  def_nd = zir_empty_node();
+  def_e = RegionWriteEntry(ok: true, keys: [], err_detail: "");
+  st = loop nid {
+    initial .acc: RwMapAcc = RwMapAcc(rmap: int_map_new(), entries: []);
+    while nid < module.nodes.len;
+    nd = module.nodes[nid] else #outOfBounds -> def_nd;
+    acc' = match nd.kind {
+      #prim(op) -> if is_write_hole_slot(op) {
+        bad: RegionWriteEntry = RegionWriteEntry(ok: false, keys: [], err_detail: "unsupported keyed write");
+        slot = int_map_get(acc.rmap, nd.region) else #notFound -> -1;
+        if slot >= 0 { RwMapAcc(rmap: acc.rmap, entries: set_rw_entry(acc.entries, slot, bad)) } else {
+          RwMapAcc(rmap: int_map_insert(acc.rmap, nd.region, acc.entries.len), entries: acc.entries.push(bad))
+        }
+      } else if is_keyed_write_prim(op) {
+        ins = zir_inputs_or_empty(module, nid);
+        kopt = if ins.len >= 2 { resolve_const_u64(module, get_int(ins, 1, -1)) } else {
+          OptIntVal(has: false, val: 0)
+        };
+        absorb_keyed_write(acc, nd.region, kopt)
+      } else { acc },
+      _ -> acc,
+    };
+  }.acc;
+  // Sort each region's extracted keys and reject duplicates.
+  final_entries = loop i {
+    initial .out: [RegionWriteEntry] = [];
+    while i < st.entries.len;
+    e = st.entries[i] else #outOfBounds -> def_e;
+    if !e.ok {
+      out' = out.push(e);
+    } else {
+      sk = sort_ints(e.keys);
+      dup = loop k {
+        initial .hit = false;
+        while k + 1 < sk.len && !hit;
+        if get_int(sk, k, 0) == get_int(sk, k + 1, 1) {
+          hit' = true;
+        };
+      }.hit;
+      out' = if dup {
+        out.push(
+          RegionWriteEntry(ok: false, keys: [], err_detail: "write keys in region are not pairwise distinct"),
+        )
+      } else { out.push(RegionWriteEntry(ok: true, keys: sk, err_detail: "")) };
+    };
+  }.out;
+  RegionWriteKeys(reg_to_slot: st.rmap, entries: final_entries)
+}
+
+/// Validates and indexes [DisjointWriteWitness] records by unique `witness_id`.
+///
+/// Mirrors `crates/zed-verify/src/trace_order_disjoint.rs::verify_and_index_disjoint`.
+///
+/// ## Params
+/// - [module]: target ZIR module.
+/// - [witnesses]: certificate disjoint-write witness list.
+///
+/// ## Returns
+/// `#ok(DisjointIndex)` or `#err(TraceOrderError)`.
+verify_and_index_disjoint(module: ZirModule, witnesses: [DisjointWriteWitness]) -> #ok(DisjointIndex)
+  | #err(TraceOrderError) {
+  def_w = DisjointWriteWitness(witness_id: 0, target_value: 0, region: 0, partition_keys: []);
+  def_vd = zir_empty_value_def();
+  st = loop i {
+    initial .imap = int_map_new();
+    initial .err: TraceCheckRes = #ok;
+    while i < witnesses.len && match err { #ok -> true, _ -> false };
+    w = witnesses[i] else #outOfBounds -> def_w;
+    prev = int_map_get(imap, w.witness_id) else #notFound -> -1;
+    if prev >= 0 {
+      err' = #err(#toDuplicateDisjointWitness(w.witness_id));
+    } else if w.partition_keys.len < 2 {
+      err' = #err(
+        #toInvalidDisjointWitness(
+          ToIdDetailErr(
+            id: w.witness_id,
+            detail: "disjoint write witness requires at least 2 partition keys",
+          ),
+        ),
+      );
+    } else {
+      ascending = loop k {
+        initial .ok = true;
+        while k + 1 < w.partition_keys.len && ok;
+        if get_int(w.partition_keys, k, 0) >= get_int(w.partition_keys, k + 1, 0) {
+          ok' = false;
+        };
+      }.ok;
+      if !ascending {
+        err' = #err(
+          #toInvalidDisjointWitness(
+            ToIdDetailErr(
+              id: w.witness_id,
+              detail: "disjoint write partition_keys must be strictly ascending and distinct",
+            ),
+          ),
+        );
+      } else if w.target_value < 0 || w.target_value >= module.values.len {
+        err' = #err(
+          #toInvalidDisjointWitness(
+            ToIdDetailErr(id: w.witness_id, detail: "disjoint write witness target_value out of bounds"),
+          ),
+        );
+      } else {
+        vd = module.values[w.target_value] else #outOfBounds -> def_vd;
+        if vd.region != w.region {
+          err' = #err(
+            #toInvalidDisjointWitness(
+              ToIdDetailErr(
+                id: w.witness_id,
+                detail: "disjoint write witness region disagrees with target_value region",
+              ),
+            ),
+          );
+        } else {
+          imap' = int_map_insert(imap, w.witness_id, i);
+        };
+      };
+    };
+  };
+  match st.err { #err(e) -> #err(e), #ok -> #ok(DisjointIndex(id_to_idx: st.imap, witnesses:)) }
+}
+
+/// Tests whether [value] originates directly from a keyed collection write primitive.
+local is_keyed_write_value(module: ZirModule, value: int) -> bool {
+  def_vd = zir_empty_value_def();
+  def_nd = zir_empty_node();
+  if value < 0 || value >= module.values.len { false } else {
+    vd = module.values[value] else #outOfBounds -> def_vd;
+    match vd.origin {
+      #nodeOutput(nid, _) -> if nid < 0 || nid >= module.nodes.len { false } else {
+        nd = module.nodes[nid] else #outOfBounds -> def_nd;
+        match nd.kind { #prim(op) -> is_keyed_write_prim(op), _ -> false }
+      },
+      _ -> false,
+    }
+  }
+}
+
+/// Validates that [value] matches `witness.target_value`, originates directly from a keyed collection write
+/// primitive, and that the region's actual keyed writes match `witness.partition_keys`.
+///
+/// Mirrors `crates/zed-verify/src/trace_order_disjoint.rs::verify_disjoint_write_grounding`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [value]: annotated SSA value id.
+/// - [witness]: referenced [DisjointWriteWitness].
+/// - [rwk]: pre-indexed [RegionWriteKeys].
+///
+/// ## Returns
+/// `#ok` or `#err(#toUngroundedDisjointWrite(...))`.
+verify_disjoint_write_grounding(
+  module: ZirModule,
+  value: int,
+  witness: DisjointWriteWitness,
+  rwk: RegionWriteKeys,
+) -> TraceCheckRes {
+  if witness.target_value != value {
+    #err(
+      #toUngroundedDisjointWrite(
+        ToValIdDetailErr(
+          value:,
+          id: witness.witness_id,
+          detail: "witness target_value does not match annotated SSA value",
+        ),
+      ),
+    )
+  } else {
+    slot = int_map_get(rwk.reg_to_slot, witness.region) else #notFound -> -1;
+    if slot < 0 {
+      #err(
+        #toUngroundedDisjointWrite(
+          ToValIdDetailErr(value:, id: witness.witness_id, detail: "region has no keyed writes"),
+        ),
+      )
+    } else if !is_keyed_write_value(module, value) {
+      #err(
+        #toUngroundedDisjointWrite(
+          ToValIdDetailErr(
+            value:,
+            id: witness.witness_id,
+            detail: "value does not originate from a keyed collection write primitive",
+          ),
+        ),
+      )
+    } else {
+      def_e = RegionWriteEntry(ok: false, keys: [], err_detail: "");
+      e = rwk.entries[slot] else #outOfBounds -> def_e;
+      if !e.ok {
+        #err(
+          #toUngroundedDisjointWrite(ToValIdDetailErr(value:, id: witness.witness_id, detail: e.err_detail)),
+        )
+      } else if !ints_eq(e.keys, witness.partition_keys) {
+        #err(
+          #toUngroundedDisjointWrite(
+            ToValIdDetailErr(
+              value:,
+              id: witness.witness_id,
+              detail: "partition_keys do not equal the region's write keys",
+            ),
+          ),
+        )
+      } else { #ok }
+    }
+  }
+}

@@ -1,0 +1,356 @@
+//! Group D2 law replay (Laws 22-23): outer-join-safe `PredicatePushdown` and fail-closed
+//! `PortCommutationBarrier`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_d2.rs
+//!
+//! Implements Law 22 (`replay_predicate_pushdown`) directly and delegates Law 23
+//! (`replay_port_commutation_barrier`) to `group_d2_port` so every file stays well below 500 LOC.
+
+import span.types.{Span};
+
+import verify.law_replay.clone.{clone_region_tree, is_key_only_binary_pred};
+
+import verify.law_replay.error.{LawReplayContext};
+
+import verify.law_replay.group_d2_port.{replay_port_commutation_barrier_impl};
+
+import verify.law_replay.group_util.{arity_is, fact_at, kind_is_prim, node_opt, region_opt};
+
+import verify.law_replay.guards.{is_bool_selector_lambda};
+
+import verify.law_replay.guards_core.{const_i64, decode_join3_flags, lambda_arity, policy_drop, policy_keep};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_can_fire_pair,
+  replay_batch_downgrade_unique,
+  replay_batch_mark_covered_pair,
+  replay_batch_mark_dead,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{
+  ReplayIndex,
+  replay_index_is_single_use,
+  replay_index_producer,
+  replay_index_remap_of,
+};
+
+import verify.law_replay.index_emit.{
+  EmitValOut,
+  collect_prim_nodes,
+  node_span,
+  replay_batch_emit_lambda,
+  replay_batch_emit_prim,
+};
+
+import verify.law_replay.keypath.{EmitSite, emit_site_before, node_inputs_arr, node_outputs_arr};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Matched operands of one Law 22 `discard(join3(L, R, inner), p)` site mirroring `PushdownMatch`.
+struct PushdownMatch {
+  d_info: NodeRemapInfo,
+  n_join: int,
+  d_in: [int],
+  j_in: [int],
+  out_v: int,
+  left_semi: bool,
+  sp_d: Span,
+  sp_j: Span,
+}
+
+/// Result carrying synthesized left/right predicate `ValueId`s and updated state.
+struct PredPairOut { st: BatchModOut, pl: int, pr: int }
+
+/// Law 22 (`PredicatePushdown`): `discard(join3(L, R, inner), p)` pushed to both inner-join inputs.
+///
+/// Strictly refuses pushdown across outer `#keep` joins, `#assertEmpty`, or handlers. Mirrors
+/// `group_d2::replay_predicate_pushdown`.
+replay_predicate_pushdown(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  cands = collect_prim_nodes(m, b, #discard);
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < cands.len;
+    cand = cands[i] else #outOfBounds -> (-1, -1);
+    (rid, n_disc) = cand;
+    st' = if replay_batch_can_fire_one(st.batch, n_disc) then try_pushdown_one(st, idx, rid, n_disc) else st;
+    st
+  }
+}
+
+/// Law 23 (`PortCommutationBarrier`): Canonicalizes adjacent independent `PortCall` pairs only when permitted
+/// by explicit context policy and linear witness.
+///
+/// Mirrors `group_d2::replay_port_commutation_barrier`, delegating to `group_d2_port`.
+replay_port_commutation_barrier(
+  m: ZirModule,
+  idx: ReplayIndex,
+  ctx: LawReplayContext,
+  b: ReplayBatch,
+) -> BatchModOut = replay_port_commutation_barrier_impl(m, idx, ctx, b);
+
+/// Synthesizes or reuses the left and right side predicates for a matched Law 22 pushdown.
+local prepare_pushdown_preds(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  site_d: EmitSite,
+  pm: PushdownMatch,
+  l_ty: ZirType,
+) -> #some(PredPairOut) | #none {
+  pred_in = pm.d_in[1] else #outOfBounds -> -1;
+  if pm.left_semi {
+    p_res = replay_batch_resolve(st.batch, pred_in);
+    #some(PredPairOut(st:, pl: p_res, pr: p_res))
+  } else {
+    r_in_fact = fact_at(st.module, pm.j_in[1] else #outOfBounds -> -1);
+    match synth_key_only_pred(st, idx, site_d, pred_in, l_ty) {
+      #none -> #none,
+      #some(pl_out) -> {
+        st1 = BatchModOut(batch: pl_out.batch, module: pl_out.module);
+        match synth_key_only_pred(st1, idx, site_d, pred_in, r_in_fact.ty) {
+          #none -> #none,
+          #some(pr_out) -> #some(
+            PredPairOut(
+              st: BatchModOut(batch: pr_out.batch, module: pr_out.module),
+              pl: pl_out.vid,
+              pr: pr_out.vid,
+            ),
+          ),
+        }
+      },
+    }
+  }
+}
+
+/// Attempts Law 22 pushdown on one matched `Discard` node [n_disc].
+///
+/// Mirrors `group_d2::try_pushdown_one`.
+local try_pushdown_one(st: BatchModOut, idx: ReplayIndex, rid: int, n_disc: int) -> BatchModOut {
+  match match_pushdown(st.module, idx, st.batch, rid, n_disc) {
+    #none -> st,
+    #some(pm) -> {
+      site_d = emit_site_before(rid, n_disc, pm.sp_d);
+      j0 = pm.j_in[0] else #outOfBounds -> -1;
+      j1 = pm.j_in[1] else #outOfBounds -> -1;
+      j2 = pm.j_in[2] else #outOfBounds -> -1;
+      l_fact = discard_side_fact(fact_at(st.module, j0));
+      match prepare_pushdown_preds(st, idx, site_d, pm, l_fact.ty) {
+        #none -> st,
+        #some(preds) -> {
+          dl = replay_batch_emit_prim(
+            preds.st.batch,
+            preds.st.module,
+            site_d,
+            #discard,
+            [replay_batch_resolve(preds.st.batch, j0), preds.pl],
+            l_fact,
+          );
+          m1 = dl.module with { remaps = dl.module.remaps.push(pm.d_info with { node = dl.nid }) };
+          rhs_step = if pm.left_semi {
+            {
+              .b = dl.batch;
+              .m = m1;
+              .val = replay_batch_resolve(dl.batch, j1);
+            }
+          } else {
+            r_fact = discard_side_fact(fact_at(m1, j1));
+            dr = replay_batch_emit_prim(
+              dl.batch,
+              m1,
+              site_d,
+              #discard,
+              [replay_batch_resolve(dl.batch, j1), preds.pr],
+              r_fact,
+            );
+            m2 = dr.module with { remaps = dr.module.remaps.push(pm.d_info with { node = dr.nid }) };
+            {
+              .b = dr.batch;
+              .m = m2;
+              .val = dr.vid;
+            }
+          };
+          out_fact = fact_at(rhs_step.m, pm.out_v);
+          new_j = replay_batch_emit_prim(
+            rhs_step.b,
+            rhs_step.m,
+            emit_site_before(rid, n_disc, pm.sp_j),
+            #join3,
+            [dl.vid, rhs_step.val, replay_batch_resolve(rhs_step.b, j2)],
+            out_fact,
+          );
+          b1 = replay_batch_mark_dead(replay_batch_substitute(new_j.batch, pm.out_v, new_j.vid), n_disc);
+          d0 = pm.d_in[0] else #outOfBounds -> -1;
+          b2 = if replay_index_is_single_use(idx, d0) then replay_batch_mark_dead(b1, pm.n_join) else b1;
+          BatchModOut(batch: replay_batch_mark_covered_pair(b2, n_disc, pm.n_join), module: new_j.module)
+        },
+      }
+    },
+  }
+}
+
+/// Adjusts a join input's [EdgeFact] for the output of a pushed-down `Discard`.
+///
+/// Mirrors `group_d2::discard_side_fact`.
+local discard_side_fact(fact: EdgeFact) -> EdgeFact {
+  ty1: ZirType = match fact.ty { #array(v) -> #map(#int, v), #range(v) -> #map(#int, v), _ -> fact.ty };
+  alias1 = if fact.alias is #unique then #shared else fact.alias;
+  fact with { ty = ty1, alias = alias1 }
+}
+
+/// Updates `xs[slot]` linearly when in bounds.
+local set_edge_fact_slot(xs: [EdgeFact], slot: int, val: EdgeFact) -> [EdgeFact] = if slot >= 0
+  && slot < xs.len { xs.set(slot, val) else #outOfBounds -> [] } else { xs };
+
+/// Clones a key-only binary predicate lambda specialized to one join operand type [side_ty].
+///
+/// Mirrors `group_d2::synth_key_only_pred`.
+local synth_key_only_pred(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  site: EmitSite,
+  pred_val: int,
+  side_ty: ZirType,
+) -> #some(EmitValOut) | #none {
+  m = st.module;
+  match replay_index_producer(idx, pred_val) {
+    #none -> #none,
+    #some(p_nid) -> match (node_opt(m, p_nid), zir_node_inputs(m, p_nid)) {
+      (#some(p_node), #some(raw_caps)) -> match p_node.kind {
+        #lambda(body, _, _) -> synth_key_only_pred_body(st, idx, site, body, raw_caps, side_ty),
+        _ -> #none,
+      },
+      _ -> #none,
+    },
+  }
+}
+
+/// Finishes [synth_key_only_pred] once the lambda body and capture operands are extracted.
+local synth_key_only_pred_body(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  site: EmitSite,
+  body: int,
+  raw_caps: [int],
+  side_ty: ZirType,
+) -> #some(EmitValOut) | #none {
+  cap_st = loop i {
+    initial cur_b = st.batch;
+    initial cur_m = st.module;
+    initial caps: [int] = [];
+    while i < raw_caps.len;
+    c = replay_batch_resolve(cur_b, raw_caps[i] else #outOfBounds -> -1);
+    dg = replay_batch_downgrade_unique(cur_b, cur_m, c);
+    cur_b' = dg.batch;
+    cur_m' = dg.module;
+    caps' = caps.push(c);
+    {
+      .b = cur_b;
+      .m = cur_m;
+      .caps = caps;
+    }
+  };
+  (side_k, side_v) = match side_ty {
+    #map(k, v) -> (k, v),
+    #array(v) -> (#int, v),
+    #range(v) -> (#int, v),
+    #set(k) -> (k, #unit),
+    _ -> (#unknown, #unknown),
+  };
+  empty_outer: Map(int, int) = Map();
+  cl = clone_region_tree(cap_st.b, cap_st.m, idx, body, #lambda, empty_outer);
+  match region_opt(cl.module, cl.rid) {
+    #none -> #none,
+    #some(reg) -> if reg.params.len == 0 { #none } else {
+      p0 = reg.params[0] else #outOfBounds -> -1;
+      k_ty = match zir_edge_fact(cl.module, p0) {
+        #none -> side_k,
+        #some(f) -> if f.ty is #unknown then side_k else f.ty,
+      };
+      ef1 = if reg.params.len >= 2 {
+        v_param = reg.params[1] else #outOfBounds -> -1;
+        set_edge_fact_slot(cl.module.edge_facts, v_param, edge_fact_typed(side_v))
+      } else { cl.module.edge_facts };
+      // Downgrade any `#unique` alias on newly cloned capture parameters (`params[2..]`).
+      ef2 = loop {
+        initial j = 2;
+        initial facts = ef1;
+        while j < reg.params.len;
+        cap_p = reg.params[j] else #outOfBounds -> -1;
+        if cap_p >= 0 && cap_p < facts.len {
+          cur_ef = facts[cap_p] else #outOfBounds -> edge_fact_unknown();
+          if cur_ef.alias is #unique {
+            facts' = set_edge_fact_slot(facts, cap_p, cur_ef with { alias = #shared });
+          };
+        };
+        j' = j + 1;
+        facts
+      };
+      m_upd = cl.module with { edge_facts = ef2 };
+      #some(replay_batch_emit_lambda(cl.batch, m_upd, site, cl.rid, cap_st.caps, [k_ty, side_v], [#bool]))
+    },
+  }
+}
+
+/// Checks all Law 22 side conditions for `discard(join3(L, R, flags), p)`.
+///
+/// Mirrors `group_d2::match_pushdown`.
+local match_pushdown(m: ZirModule, idx: ReplayIndex, b: ReplayBatch, rid: int, n_disc: int) -> #some(
+  PushdownMatch,
+)
+  | #none {
+  d_in = node_inputs_arr(m, n_disc);
+  d_out = node_outputs_arr(m, n_disc);
+  d0 = d_in[0] else #outOfBounds -> -1;
+  d1 = d_in[1] else #outOfBounds -> -1;
+  if d_in.len != 2 || d_out.len != 1 || !is_bool_selector_lambda(m, idx, d1) { #none } else {
+    match (replay_index_remap_of(idx, m, n_disc), replay_index_producer(idx, d0)) {
+      (#some(d_info), #some(n_join)) -> match zir_node_inputs(m, n_join) {
+        #none -> #none,
+        #some(j_in) -> if j_in.len != 3 { #none } else {
+          match const_i64(m, idx, j_in[2] else #outOfBounds -> -1) {
+            #none -> #none,
+            #some(raw) -> {
+              f = decode_join3_flags(raw);
+              pred_ok = if f.left_semi {
+                arity_is(lambda_arity(m, idx, d1), 1, 1) || arity_is(lambda_arity(m, idx, d1), 2, 1)
+              } else { is_key_only_binary_pred(m, idx, d1) };
+              join_ok = match node_opt(m, n_join) {
+                #none -> false,
+                #some(jn) -> jn.region == rid && kind_is_prim(jn.kind, #join3),
+              };
+              ok = !d_info.may_collide
+                && replay_batch_can_fire_pair(b, n_disc, n_join)
+                && join_ok
+                && f.lp == policy_drop()
+                && f.rp == policy_drop()
+                && f.bp == policy_keep()
+                && !f.has_handlers
+                && pred_ok;
+              if ok then #some(
+                PushdownMatch(
+                  d_info:,
+                  n_join:,
+                  d_in:,
+                  j_in:,
+                  out_v: d_out[0] else #outOfBounds -> -1,
+                  left_semi: f.left_semi,
+                  sp_d: node_span(m, n_disc),
+                  sp_j: node_span(m, n_join),
+                ),
+              ) else #none
+            },
+          }
+        },
+      },
+      _ -> #none,
+    }
+  }
+}

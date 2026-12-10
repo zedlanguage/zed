@@ -1,0 +1,343 @@
+//! Certificate table validation and per-node carrier-sort constraint helpers for
+//! `verify.egraph_verify.analysis`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/analysis.rs (`is_ieee_op_tag`, `validate_tables`,
+//! `constrain_node_sorts`, `constrain_binary_sort`, `constrain_ac_sort`, `constrain_bound_op`).
+
+import verify.codec_int.{arr_is_strictly_ascending};
+
+import verify.egraph_verify.error.{EGraphVerifyError};
+
+import verify.egraph_verify.policy.{BoundSorts, VerifyPolicy, bound_sorts_get_op};
+
+import verify.egraph_verify.sort_uf.{
+  SortUnionFind,
+  SufRes,
+  sort_uf_push_slot,
+  sort_uf_set_class,
+  sort_uf_set_exact,
+  sort_uf_set_exact_all,
+  sort_uf_union,
+};
+
+import verify.egraph_verify.term.{CertAcOp, CertBinOp, CertNode, cert_sort_tag};
+
+import verify.egraph_verify.types.{EGraphCert, VarSortEntry};
+
+import verify.egraph_verify.uf.{get_sort, sort_err, unify_sorts};
+
+import zir.arr.{get_int};
+
+/// Validated secret-variable map and `(var_id -> sort)` table.
+///
+/// ## Fields
+/// - [secret_vars]: combined certificate + policy secret variable membership map.
+/// - [var_sorts]: merged `(var_id, CertSort)` constraints.
+struct ValidTables { secret_vars: int ->? bool, var_sorts: [VarSortEntry] }
+
+/// Result of [validate_tables].
+type ValidTablesRes = #ok(ValidTables) | #err(EGraphVerifyError);
+
+/// Result of constraining one node, threading updated [SortUnionFind] and `var_slots` map.
+///
+/// ## Fields
+/// - [suf]: updated carrier-sort union-find.
+/// - [var_slots]: updated variable-to-slot map.
+struct ConstrainOut { suf: SortUnionFind, var_slots: int ->? int }
+
+/// Result for [constrain_node_sorts].
+type ConstrainRes = #ok(ConstrainOut) | #err(EGraphVerifyError);
+
+/// Returns `true` iff [tag] is an IEEE-754 operator tag (`0x1001..=0x1006`).
+is_ieee_op_tag(tag: int) -> bool = tag >= 4097 && tag <= 4102;
+
+/// Unifies every merged `var_sorts` entry against `bound.param_sorts` (post-`d68fcacad` invariant).
+local apply_bound_param_sorts(entries: [VarSortEntry], bound: BoundSorts) -> #ok([VarSortEntry])
+  | #err(EGraphVerifyError) {
+  def_vs = VarSortEntry(var_id: 0, sort: #csOpaque);
+  st = loop i {
+    initial .out = entries;
+    initial .err: #ok | #err(EGraphVerifyError) = #ok;
+    while i < entries.len && match err { #ok -> true, _ -> false };
+    cur = entries[i] else #outOfBounds -> def_vs;
+    if cur.var_id >= 0 && cur.var_id < bound.param_sorts.len {
+      req = get_sort(bound.param_sorts, cur.var_id);
+      match unify_sorts(cur.sort, req) {
+        #none -> {
+          err' = #err(sort_err(0, 0));
+        },
+        #some(_) -> if cert_sort_tag(req) != 6 {
+          out' = out.set(i, VarSortEntry(var_id: cur.var_id, sort: req)) else #outOfBounds -> [];
+        },
+      };
+    };
+  };
+  match st.err { #err(e) -> #err(e), #ok -> #ok(st.out) }
+}
+
+/// Checks that `cert.var_sorts` has strictly ascending `var_id` keys, merges policy requirements, and
+/// reconciles every entry against `bound.param_sorts`.
+local merge_policy_tables(cert: EGraphCert, policy: VerifyPolicy, bound: BoundSorts) -> ValidTablesRes {
+  def_vs = VarSortEntry(var_id: 0, sort: #csOpaque);
+  vs_ok = loop i {
+    initial .ok = true;
+    while i + 1 < cert.var_sorts.len && ok;
+    a = cert.var_sorts[i] else #outOfBounds -> def_vs;
+    b = cert.var_sorts[i + 1] else #outOfBounds -> def_vs;
+    if a.var_id >= b.var_id {
+      ok' = false;
+    };
+  }.ok;
+  if !vs_ok { #err(#egNonCanonicalVarSortTable) } else {
+    sec0 = loop i {
+      initial .m: int ->? bool = Map();
+      while i < cert.secret_vars.len;
+      m' = m.set(get_int(cert.secret_vars, i, 0), true);
+    }.m;
+    sec = loop i {
+      initial .m = sec0;
+      while i < policy.required_secret_vars.len;
+      m' = m.set(get_int(policy.required_secret_vars, i, 0), true);
+    }.m;
+    ix0 = loop i {
+      initial .m: int ->? int = Map();
+      while i < cert.var_sorts.len;
+      e = cert.var_sorts[i] else #outOfBounds -> def_vs;
+      m' = m.set(e.var_id, i);
+    }.m;
+    mst = loop i {
+      initial .out = cert.var_sorts;
+      initial .ix = ix0;
+      initial .err: #ok | #err(EGraphVerifyError) = #ok;
+      while i < policy.required_var_sorts.len && match err { #ok -> true, _ -> false };
+      req = policy.required_var_sorts[i] else #outOfBounds -> def_vs;
+      pos = ix.get(req.var_id) else #notFound -> -1;
+      if pos >= 0 {
+        prev = out[pos] else #outOfBounds -> def_vs;
+        match unify_sorts(prev.sort, req.sort) {
+          #none -> {
+            err' = #err(sort_err(0, 0));
+          },
+          #some(_) -> if cert_sort_tag(req.sort) != 6 {
+            out' = out.set(pos, req) else #outOfBounds -> [];
+          },
+        };
+      } else if cert_sort_tag(req.sort) != 6 {
+        ix' = ix.set(req.var_id, out.len);
+        out' = out.push(req);
+      };
+    };
+    match mst.err {
+      #err(e) -> #err(e),
+      #ok -> match apply_bound_param_sorts(mst.out, bound) {
+        #err(e) -> #err(e),
+        #ok(final_vs) -> #ok(ValidTables(secret_vars: sec, var_sorts: final_vs)),
+      },
+    }
+  }
+}
+
+/// Validates certificate tables (`secret_vars`, `secret_roots`, `var_sorts`) and merges policy-mandated
+/// secrets and carrier sorts against [bound].
+validate_tables(cert: EGraphCert, policy: VerifyPolicy, bound: BoundSorts) -> ValidTablesRes {
+  if cert.terms.len == 0 { #err(#egInvalidTermId(cert.initial_root, 0)) } else if !arr_is_strictly_ascending(
+    cert.secret_vars,
+  ) { #err(#egNonCanonicalSecretTable("secret_vars")) } else if !arr_is_strictly_ascending(
+    cert.secret_roots,
+  ) { #err(#egNonCanonicalSecretTable("secret_roots")) } else {
+    sr_err = loop i {
+      initial .err: #ok | #err(EGraphVerifyError) = #ok;
+      while i < cert.secret_roots.len && match err { #ok -> true, _ -> false };
+      sr = get_int(cert.secret_roots, i, 0);
+      if sr < 0 || sr >= cert.terms.len {
+        err' = #err(#egInvalidTermId(sr, cert.terms.len));
+      };
+    }.err;
+    match sr_err { #err(e) -> #err(e), #ok -> merge_policy_tables(cert, policy, bound) }
+  }
+}
+
+/// Constrains binary node [idx] with operator [op] and children `(a, b)`.
+local constrain_binary_sort(
+  idx: int,
+  op: CertBinOp,
+  a: int,
+  b: int,
+  suf: SortUnionFind,
+) -> SufRes = match op {
+  #cbMod -> sort_uf_set_exact_all(suf, idx, [a, b], #csInt, idx),
+  #cbPow -> sort_uf_set_exact_all(suf, idx, [a, b], #csInt, idx),
+  #cbShl -> sort_uf_set_exact_all(suf, idx, [a, b], #csInt, idx),
+  #cbShr -> sort_uf_set_exact_all(suf, idx, [a, b], #csInt, idx),
+  #cbSub -> match sort_uf_set_class(suf, idx, #csOpaque, true, false, idx, a) {
+    #err(e) -> #err(e),
+    #ok(u1) -> match sort_uf_union(u1, idx, a, idx, a) {
+      #err(e) -> #err(e),
+      #ok(u2) -> sort_uf_union(u2, idx, b, idx, b),
+    },
+  },
+  #cbDiv -> match sort_uf_set_class(suf, idx, #csOpaque, true, false, idx, a) {
+    #err(e) -> #err(e),
+    #ok(u1) -> match sort_uf_union(u1, idx, a, idx, a) {
+      #err(e) -> #err(e),
+      #ok(u2) -> sort_uf_union(u2, idx, b, idx, b),
+    },
+  },
+  #cbEq -> match sort_uf_set_exact(suf, idx, #csBool, idx, idx) {
+    #err(e) -> #err(e),
+    #ok(u1) -> sort_uf_union(u1, a, b, idx, b),
+  },
+  #cbNe -> match sort_uf_set_exact(suf, idx, #csBool, idx, idx) {
+    #err(e) -> #err(e),
+    #ok(u1) -> sort_uf_union(u1, a, b, idx, b),
+  },
+  _ -> match sort_uf_set_exact(suf, idx, #csBool, idx, idx) {
+    #err(e) -> #err(e),
+    #ok(u1) -> match sort_uf_set_class(u1, a, #csOpaque, true, false, idx, a) {
+      #err(e) -> #err(e),
+      #ok(u2) -> sort_uf_union(u2, a, b, idx, b),
+    },
+  },
+};
+
+/// Unifies [idx] with every handle in [args].
+local union_all_args(suf: SortUnionFind, idx: int, args: [int]) -> SufRes {
+  st = loop i {
+    initial .cur = suf;
+    initial .err: #ok | #err(EGraphVerifyError) = #ok;
+    while i < args.len && match err { #ok -> true, _ -> false };
+    c = get_int(args, i, 0);
+    match sort_uf_union(cur, idx, c, idx, c) {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      #ok(unext) -> {
+        cur' = unext;
+      },
+    };
+  };
+  match st.err { #err(e) -> #err(e), #ok -> #ok(st.cur) }
+}
+
+/// Constrains AC node [idx] with operator [op] and children [args].
+local constrain_ac_sort(idx: int, op: CertAcOp, args: [int], suf: SortUnionFind) -> SufRes = match op {
+  #caBitAnd -> sort_uf_set_exact_all(suf, idx, args, #csInt, idx),
+  #caBitOr -> sort_uf_set_exact_all(suf, idx, args, #csInt, idx),
+  #caBitXor -> sort_uf_set_exact_all(suf, idx, args, #csInt, idx),
+  #caAnd -> sort_uf_set_exact_all(suf, idx, args, #csBool, idx),
+  #caOr -> sort_uf_set_exact_all(suf, idx, args, #csBool, idx),
+  #caSetUnion -> union_all_args(suf, idx, args),
+  #caSetInter -> union_all_args(suf, idx, args),
+  _ -> {
+    first = get_int(args, 0, idx);
+    match sort_uf_set_class(suf, idx, #csOpaque, true, false, idx, first) {
+      #err(e) -> #err(e),
+      #ok(u1) -> union_all_args(u1, idx, args),
+    }
+  },
+};
+
+/// Constrains caller-bound custom operator `Op { tag, args }` against [bound].
+local constrain_bound_op(
+  idx: int,
+  tag: int,
+  args: [int],
+  bound: BoundSorts,
+  suf: SortUnionFind,
+) -> SufRes = match bound_sorts_get_op(bound, tag) {
+  #none -> #ok(suf),
+  #some(sig) -> if args.len != sig.arg_sorts.len { #err(#egMalformedTermArena(idx)) } else {
+    match sort_uf_set_exact(suf, idx, sig.ret_sort, idx, idx) {
+      #err(e) -> #err(e),
+      #ok(u0) -> {
+        st = loop i {
+          initial .cur = u0;
+          initial .err: #ok | #err(EGraphVerifyError) = #ok;
+          while i < args.len && match err { #ok -> true, _ -> false };
+          c = get_int(args, i, 0);
+          asort = get_sort(sig.arg_sorts, i);
+          match sort_uf_set_exact(cur, c, asort, idx, c) {
+            #err(e) -> {
+              err' = #err(e);
+            },
+            #ok(unext) -> {
+              cur' = unext;
+            },
+          };
+        };
+        match st.err { #err(e) -> #err(e), #ok -> #ok(st.cur) }
+      },
+    }
+  },
+};
+
+/// Wraps a [SufRes] into [ConstrainRes] preserving [var_slots].
+local wrap_suf_res(res: SufRes, var_slots: int ->? int) -> ConstrainRes = match res {
+  #err(e) -> #err(e),
+  #ok(suf) -> #ok(ConstrainOut(suf:, var_slots:)),
+};
+
+/// Constrains carrier sorts for one [CertNode] at [idx].
+constrain_node_sorts(
+  idx: int,
+  node: CertNode,
+  bound: BoundSorts,
+  suf: SortUnionFind,
+  var_slots: int ->? int,
+) -> ConstrainRes = match node {
+  #cnConstInt(_) -> wrap_suf_res(sort_uf_set_exact(suf, idx, #csInt, idx, idx), var_slots),
+  #cnConstRat(_) -> wrap_suf_res(sort_uf_set_exact(suf, idx, #csRat, idx, idx), var_slots),
+  #cnConstF64(_) -> wrap_suf_res(sort_uf_set_exact(suf, idx, #csF64, idx, idx), var_slots),
+  #cnConstF32(_) -> wrap_suf_res(sort_uf_set_exact(suf, idx, #csF32, idx, idx), var_slots),
+  #cnConstBool(_) -> wrap_suf_res(sort_uf_set_exact(suf, idx, #csBool, idx, idx), var_slots),
+  #cnVar(v) -> {
+    got = var_slots.get(v) else #notFound -> -1;
+    if got >= 0 { wrap_suf_res(sort_uf_union(suf, idx, got, idx, idx), var_slots) } else {
+      init_s = if v >= 0 && v < bound.param_sorts.len then get_sort(bound.param_sorts, v) else #csOpaque;
+      pr = sort_uf_push_slot(suf, init_s);
+      vs2 = var_slots.set(v, pr.slot);
+      wrap_suf_res(sort_uf_union(pr.suf, idx, pr.slot, idx, idx), vs2)
+    }
+  },
+  #cnUnary(u) -> {
+    res = match u.op {
+      #cuNot -> sort_uf_set_exact_all(suf, idx, [u.arg], #csBool, idx),
+      #cuBitNot -> sort_uf_set_exact_all(suf, idx, [u.arg], #csInt, idx),
+      #cuNeg -> match sort_uf_set_class(suf, idx, #csOpaque, true, false, idx, u.arg) {
+        #err(e) -> #err(e),
+        #ok(u1) -> sort_uf_union(u1, idx, u.arg, idx, u.arg),
+      },
+      #cuAbs -> match sort_uf_set_class(suf, idx, #csOpaque, true, false, idx, u.arg) {
+        #err(e) -> #err(e),
+        #ok(u1) -> sort_uf_union(u1, idx, u.arg, idx, u.arg),
+      },
+      #cuWipe -> sort_uf_union(suf, idx, u.arg, idx, u.arg),
+      _ -> match sort_uf_set_class(suf, idx, #csOpaque, false, true, idx, u.arg) {
+        #err(e) -> #err(e),
+        #ok(u1) -> sort_uf_union(u1, idx, u.arg, idx, u.arg),
+      },
+    };
+    wrap_suf_res(res, var_slots)
+  },
+  #cnBinary(b) -> wrap_suf_res(constrain_binary_sort(idx, b.op, b.lhs, b.rhs, suf), var_slots),
+  #cnAcMulti(a) -> wrap_suf_res(constrain_ac_sort(idx, a.op, a.args, suf), var_slots),
+  #cnCtSelect(s) -> {
+    r = match sort_uf_set_exact(suf, s.cond, #csBool, idx, s.cond) {
+      #err(e) -> #err(e),
+      #ok(u1) -> match sort_uf_union(u1, idx, s.then_val, idx, s.then_val) {
+        #err(e) -> #err(e),
+        #ok(u2) -> sort_uf_union(u2, idx, s.else_val, idx, s.else_val),
+      },
+    };
+    wrap_suf_res(r, var_slots)
+  },
+  #cnOp(o) -> {
+    res = if is_ieee_op_tag(o.tag) {
+      match sort_uf_set_class(suf, idx, #csOpaque, false, true, idx, idx) {
+        #err(e) -> #err(e),
+        #ok(u1) -> union_all_args(u1, idx, o.args),
+      }
+    } else { constrain_bound_op(idx, o.tag, o.args, bound, suf) };
+    wrap_suf_res(res, var_slots)
+  },
+};

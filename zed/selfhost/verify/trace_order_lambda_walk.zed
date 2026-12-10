@@ -1,0 +1,239 @@
+//! Module-wide lambda discovery and closure-provenance walk for `verify.trace_order_scc`.
+//!
+//! Mirrors: crates/zed-verify/src/trace_order_scc.rs
+
+import verify.termination_error.{IntMap, int_map_get, int_map_insert, int_map_new};
+
+import verify.termination_zir_arith.{
+  zir_empty_func,
+  zir_empty_node,
+  zir_empty_region,
+  zir_inputs_or_empty,
+  zir_outputs_or_empty,
+};
+
+import verify.trace_order_scc_rank.{ChildRegionOff, child_regions_with_offsets};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+/// Metadata for one discovered `#lambda` vertex in the call graph.
+struct LambdaMeta { body: int, owner: int, param_count: int }
+
+/// Worklist item `(region_id, owner_func_id)` for [run_lambda_walk].
+local struct WalkItem { rid: int, owner: int }
+
+/// Collected static lambda/closure provenance state across a [ZirModule].
+struct LambdaWalk {
+  func_count: int,
+  metas: [LambdaMeta],
+  val_to_lambda: IntMap,
+  val_to_call_param: IntMap,
+  invoked_call_params: IntMap,
+}
+
+/// Output of visiting one RVSDG node during [run_lambda_walk].
+local struct WalkNodeOut { lw: LambdaWalk, work: [WalkItem] }
+
+/// Returns the slice of closure operand `ValueId`s for higher-order primitive [op].
+///
+/// ## Params
+/// - [op]: ZIR primitive operation.
+/// - [inputs]: node input value IDs.
+///
+/// ## Returns
+/// Slice of closure operand value IDs.
+higher_order_closure_args(op: PrimOp, inputs: [int]) -> [int] = match op {
+  #reindex -> if inputs.len > 1 then slice_ints(inputs, 1, inputs.len) else [],
+  #group -> if inputs.len >= 2 then slice_ints(inputs, 1, 2) else [],
+  #discard -> if inputs.len >= 2 then slice_ints(inputs, 1, 2) else [],
+  #seqChunkBy -> if inputs.len >= 2 then slice_ints(inputs, 1, 2) else [],
+  #prefixScan -> if inputs.len >= 3 then slice_ints(inputs, 2, 3) else [],
+  #seqSort -> if inputs.len >= 3 then slice_ints(inputs, 2, 3) else [],
+  #seqSliceByKey -> if inputs.len >= 5 then slice_ints(inputs, 4, 5) else [],
+  #join3 -> if inputs.len > 3 then slice_ints(inputs, 3, inputs.len) else [],
+  _ -> [],
+};
+
+/// Copies lambda and call-parameter provenance from [src] to [dst].
+local copy_walk_maps(lw: LambdaWalk, src: int, dst: int) -> LambdaWalk {
+  lv = int_map_get(lw.val_to_lambda, src) else #notFound -> -1;
+  vtl = if lv >= 0 then int_map_insert(lw.val_to_lambda, dst, lv) else lw.val_to_lambda;
+  cp = int_map_get(lw.val_to_call_param, src) else #notFound -> -1;
+  vtcp = if cp >= 0 then int_map_insert(lw.val_to_call_param, dst, cp) else lw.val_to_call_param;
+  lw with { val_to_lambda = vtl, val_to_call_param = vtcp }
+}
+
+/// Propagates provenance into child region [rid]'s forwarded parameters.
+local fwd_walk_region(
+  module: ZirModule,
+  lw: LambdaWalk,
+  rid: int,
+  ins: [int],
+  off: int,
+  inv_theta: bool,
+) -> LambdaWalk {
+  if rid < 0 || rid >= module.regions.len { lw } else {
+    reg: Region = module.regions[rid] else #outOfBounds -> zir_empty_region();
+    loop j {
+      initial .cur = lw;
+      while j < ins.len && off + j < reg.params.len;
+      inp = get_int(ins, j, 0);
+      param = get_int(reg.params, off + j, 0);
+      do_copy = !inv_theta || 1 + j < reg.results.len && get_int(reg.results, 1 + j, -1) == param;
+      if do_copy {
+        cur' = copy_walk_maps(cur, inp, param);
+      };
+    }.cur
+  }
+}
+
+/// Registers a discovered `#lambda` node and queues its body region.
+local visit_walk_lambda(
+  module: ZirModule,
+  lw: LambdaWalk,
+  work: [WalkItem],
+  ins: [int],
+  outs: [int],
+  body: int,
+  param_count: int,
+  owner: int,
+) -> WalkNodeOut {
+  vertex = lw.func_count + lw.metas.len;
+  metas2 = lw.metas.push(LambdaMeta(body:, owner:, param_count:));
+  vtl2 = if outs.len > 0 { int_map_insert(lw.val_to_lambda, get_int(outs, 0, 0), vertex) } else {
+    lw.val_to_lambda
+  };
+  vtcp2 = if body >= 0 && body < module.regions.len {
+    lreg: Region = module.regions[body] else #outOfBounds -> zir_empty_region();
+    loop i {
+      initial .m = lw.val_to_call_param;
+      while i < param_count && i < lreg.params.len;
+      p = get_int(lreg.params, i, 0);
+      m' = int_map_insert(m, p, p);
+    }.m
+  } else { lw.val_to_call_param };
+  lw1 = lw with { metas = metas2, val_to_lambda = vtl2, val_to_call_param = vtcp2 };
+  lw2 = fwd_walk_region(module, lw1, body, ins, param_count, false);
+  WalkNodeOut(lw: lw2, work: work.push(WalkItem(rid: body, owner:)))
+}
+
+/// Processes one RVSDG node during [run_lambda_walk].
+local visit_walk_node(
+  module: ZirModule,
+  lw: LambdaWalk,
+  work: [WalkItem],
+  nid: int,
+  rid: int,
+  kind: NodeKind,
+  owner: int,
+) -> WalkNodeOut {
+  ins = zir_inputs_or_empty(module, nid);
+  outs = zir_outputs_or_empty(module, nid);
+  def_c = ChildRegionOff(rid: 0, off: 0, inv_theta: false);
+  match kind {
+    #lambda(body, param_count, _) -> visit_walk_lambda(module, lw, work, ins, outs, body, param_count, owner),
+    #loadParam(idx) -> {
+      lw2 = if rid >= 0 && rid < module.regions.len && outs.len > 0 {
+        reg: Region = module.regions[rid] else #outOfBounds -> zir_empty_region();
+        if idx >= 0 && idx < reg.params.len {
+          copy_walk_maps(lw, get_int(reg.params, idx, 0), get_int(outs, 0, 0))
+        } else { lw }
+      } else { lw };
+      WalkNodeOut(lw: lw2, work:)
+    },
+    #apply(tgt) -> match tgt {
+      #indirect -> {
+        inv2 = if ins.len > 0 {
+          cp = int_map_get(lw.val_to_call_param, get_int(ins, 0, 0)) else #notFound -> -1;
+          if cp >= 0 then int_map_insert(lw.invoked_call_params, cp, 1) else lw.invoked_call_params
+        } else { lw.invoked_call_params };
+        WalkNodeOut(lw: lw with { invoked_call_params = inv2 }, work:)
+      },
+      #direct(_) -> WalkNodeOut(lw:, work:),
+    },
+    #prim(op) -> {
+      cargs = higher_order_closure_args(op, ins);
+      inv2 = loop i {
+        initial .m = lw.invoked_call_params;
+        while i < cargs.len;
+        cp = int_map_get(lw.val_to_call_param, get_int(cargs, i, 0)) else #notFound -> -1;
+        if cp >= 0 {
+          m' = int_map_insert(m, cp, 1);
+        };
+      }.m;
+      WalkNodeOut(lw: lw with { invoked_call_params = inv2 }, work:)
+    },
+    _ -> {
+      kids = child_regions_with_offsets(module, kind);
+      if kids.len == 0 { WalkNodeOut(lw:, work:) } else {
+        fwd = match kind { #gamma(_) -> if ins.len > 1 then slice_ints(ins, 1, ins.len) else [], _ -> ins };
+        st = loop i {
+          initial .cur = lw;
+          initial .wk = work;
+          while i < kids.len;
+          c = kids[i] else #outOfBounds -> def_c;
+          cur' = fwd_walk_region(module, cur, c.rid, fwd, c.off, c.inv_theta);
+          wk' = wk.push(WalkItem(rid: c.rid, owner:));
+        };
+        WalkNodeOut(lw: st.cur, work: st.wk)
+      }
+    },
+  }
+}
+
+/// Runs the module-wide lambda discovery and closure-provenance walk.
+///
+/// ## Params
+/// - [module]: target ZIR module.
+///
+/// ## Returns
+/// Populated [LambdaWalk].
+run_lambda_walk(module: ZirModule) -> LambdaWalk {
+  def_fn = zir_empty_func();
+  def_reg = zir_empty_region();
+  def_nd = zir_empty_node();
+  def_wi = WalkItem(rid: 0, owner: 0);
+  init_lw = LambdaWalk(
+    func_count: module.funcs.len,
+    metas: [],
+    val_to_lambda: int_map_new(),
+    val_to_call_param: int_map_new(),
+    invoked_call_params: int_map_new(),
+  );
+  loop fid {
+    initial .lw = init_lw;
+    while fid < module.funcs.len;
+    fn_ = module.funcs[fid] else #outOfBounds -> def_fn;
+    lw' = loop {
+      initial .cur = lw;
+      initial work: [WalkItem] = [WalkItem(rid: fn_.body, owner: fid)];
+      while work.len > 0;
+      top = work.len - 1;
+      wi = work[top] else #outOfBounds -> def_wi;
+      w0 = work.slice(0, top);
+      if wi.rid >= 0 && wi.rid < module.regions.len {
+        reg: Region = module.regions[wi.rid] else #outOfBounds -> def_reg;
+        inner = loop i {
+          initial .c2 = cur;
+          initial .w2 = w0;
+          while i < reg.nodes.len;
+          nid = get_int(reg.nodes, i, 0);
+          if nid >= 0 && nid < module.nodes.len {
+            nd = module.nodes[nid] else #outOfBounds -> def_nd;
+            vo = visit_walk_node(module, c2, w2, nid, wi.rid, nd.kind, wi.owner);
+            c2' = vo.lw;
+            w2' = vo.work;
+          };
+        };
+        cur' = inner.c2;
+        work' = inner.w2;
+      } else {
+        work' = w0;
+      };
+    }.cur;
+  }.lw
+}

@@ -1,0 +1,353 @@
+//! BKN07 lexicographic ranking evidence selection, structural validation, single-domain tracking, cross-edge
+//! floor consistency, and Farkas replay helpers for `verify.termination_lex`.
+//!
+//! Mirrors the evidence and validation helpers of `crates/zed-verify/src/termination_lex.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-verify/src/termination_lex.rs
+
+import verify.termination.{
+  OptIntVal,
+  LexLevelSpec,
+  TermCallEdge,
+  TermSizeEdge,
+  TerminationSccCert,
+  numeric_witness_lower_bound,
+  term_call_edge_numeric_witness_for,
+  termination_member_default,
+};
+
+import verify.termination_error.{TerminationVerifyError};
+
+import verify.termination_linear.{verify_numeric_edge_witness};
+
+import verify.termination_linear_goals.{TermUnitRes};
+
+/// Classified size-change evidence on one `(src_param -> dst_param)` parameter pair.
+///
+/// Mirrors `crates/zed-verify/src/termination_lex.rs::EdgeEvidence`.
+///
+/// ## Variants
+/// - [#weakStructural]: weak (`<=`) structural subterm edge.
+/// - [#weakNumeric]: weak (`<=`) numeric edge (backed by any numeric Farkas witness).
+/// - [#strictStructural]: strict (`<`) structural subterm edge (highest priority).
+/// - [#strictNumericDiff]: strict (`<`) linear numeric difference edge.
+/// - [#strictNumericDiv(int)]: strict (`<`) constant-factor division edge with divisor `d`.
+type EdgeEvidence = #weakStructural
+  | #weakNumeric
+  | #strictStructural
+  | #strictNumericDiff
+  | #strictNumericDiv(int);
+
+/// Optional [EdgeEvidence] wrapper avoiding bare `#none` mixed with union values.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: classified evidence when [has] is `true`.
+struct OptEdgeEvidence { has: bool, val: EdgeEvidence }
+
+/// Parameter pair `(src, dst)` paired with its strongest [EdgeEvidence].
+///
+/// ## Fields
+/// - [src]: caller parameter index.
+/// - [dst]: callee parameter index.
+/// - [ev]: selected evidence kind.
+struct SlotEvidence { src: int, dst: int, ev: EdgeEvidence }
+
+/// Compatible `(first, second)` pair of [SlotEvidence] for `#swapSum` ranking.
+///
+/// ## Fields
+/// - [first]: first parameter transition.
+/// - [second]: second parameter transition (same domain as [first]).
+struct SlotPair { first: SlotEvidence, second: SlotEvidence }
+
+/// Optional [SlotPair] wrapper.
+///
+/// ## Fields
+/// - [has]: `true` when [pair] is present.
+/// - [pair]: compatible evidence pair when [has] is `true`.
+struct OptSlotPair { has: bool, pair: SlotPair }
+
+/// Per-level domain tracker enforcing all active edges on one level share either the structural or numeric
+/// well-founded domain.
+///
+/// ## Fields
+/// - [has]: `true` once the first active edge establishes the level domain.
+/// - [is_structural]: `true` for structural domain, `false` for numeric domain.
+struct LevelDomainState { has: bool, is_structural: bool }
+
+/// Result type for [check_level_domain].
+type CheckDomainRes = #ok(LevelDomainState) | #err(TerminationVerifyError);
+
+/// Result type for [verify_edge_evidence], threading the level's shared numeric floor.
+type CheckFloorRes = #ok(OptIntVal) | #err(TerminationVerifyError);
+
+/// Returns `true` iff [ev] represents a strict (`<`) decrease.
+///
+/// ## Params
+/// - [ev]: edge evidence classification.
+///
+/// ## Returns
+/// `true` for `#strictStructural`, `#strictNumericDiff`, or `#strictNumericDiv`.
+edge_evidence_is_strict(ev: EdgeEvidence) -> bool = match ev {
+  #weakStructural -> false,
+  #weakNumeric -> false,
+  #strictStructural -> true,
+  #strictNumericDiff -> true,
+  #strictNumericDiv(_) -> true,
+};
+
+/// Returns `true` iff [ev] belongs to the structural subterm domain.
+///
+/// ## Params
+/// - [ev]: edge evidence classification.
+///
+/// ## Returns
+/// `true` for `#weakStructural` or `#strictStructural`.
+edge_evidence_is_structural(ev: EdgeEvidence) -> bool = match ev {
+  #weakStructural -> true,
+  #strictStructural -> true,
+  #weakNumeric -> false,
+  #strictNumericDiff -> false,
+  #strictNumericDiv(_) -> false,
+};
+
+/// Returns `true` iff [a] and [b] belong to the same well-founded domain.
+///
+/// ## Params
+/// - [a]: first edge evidence.
+/// - [b]: second edge evidence.
+///
+/// ## Returns
+/// `true` when both are structural or both are numeric.
+edge_evidence_domain_matches(a: EdgeEvidence, b: EdgeEvidence) -> bool = edge_evidence_is_structural(a)
+  == edge_evidence_is_structural(b);
+
+/// Validates the structural well-formedness of one [LexLevelSpec] against [scc].
+///
+/// Mirrors `crates/zed-verify/src/termination_lex.rs::validate_lex_level`.
+///
+/// ## Params
+/// - [scc]: SCC certificate supplying member count and parameter arities.
+/// - [level_idx]: zero-based ranking level index.
+/// - [level]: ranking level specification to validate.
+///
+/// ## Returns
+/// `#ok` or `#err(TerminationVerifyError)`.
+validate_lex_level(
+  scc: TerminationSccCert,
+  level_idx: int,
+  level: LexLevelSpec,
+) -> TermUnitRes = match level {
+  #paramTuple(slots) -> if slots.len != scc.members.len {
+    #err(#lexLevelArityMismatch(level_idx, scc.members.len, slots.len))
+  } else {
+    // Check every populated member slot lies strictly within `0..<member.param_count`.
+    st = loop m_idx {
+      initial .err: TermUnitRes = #ok;
+      while m_idx < slots.len && match err { #ok -> true, #err(_) -> false };
+      opt_s = slots[m_idx] else #outOfBounds -> OptIntVal(has: false, val: 0);
+      if opt_s.has {
+        m = scc.members[m_idx] else #outOfBounds -> termination_member_default();
+        if opt_s.val < 0 || opt_s.val >= m.param_count {
+          err' = #err(#invalidParamIndex(m_idx, opt_s.val, m.param_count));
+        };
+      };
+    };
+    st.err
+  },
+  #swapSum(sw) -> if sw.member_idx < 0 || sw.member_idx >= scc.members.len {
+    #err(#invalidMemberIndex(0, sw.member_idx, sw.member_idx))
+  } else {
+    m = scc.members[sw.member_idx] else #outOfBounds -> termination_member_default();
+    arity = m.param_count;
+    if sw.param_a == sw.param_b
+      || sw.param_a < 0
+      || sw.param_a >= arity
+      || sw.param_b < 0
+      || sw.param_b >= arity { #err(#invalidSwapSum(level_idx, sw.param_a, sw.param_b)) } else { #ok }
+  },
+};
+
+/// Checks that [is_structural] matches the domain established on level [level_idx].
+///
+/// Mirrors `crates/zed-verify/src/termination_lex.rs::check_level_domain`.
+///
+/// ## Params
+/// - [level_idx]: active ranking level index.
+/// - [edge_idx]: active call-edge index.
+/// - [is_structural]: `true` if the edge uses structural descent, `false` if numeric.
+/// - [dom]: current level domain tracker.
+///
+/// ## Returns
+/// `#ok(updated_dom)` or `#err(#lexDomainMismatch)`.
+check_level_domain(
+  level_idx: int,
+  edge_idx: int,
+  is_structural: bool,
+  dom: LevelDomainState,
+) -> CheckDomainRes {
+  if !dom.has { #ok(LevelDomainState(has: true, is_structural:)) } else if dom.is_structural
+    == is_structural { #ok(dom) } else { #err(#lexDomainMismatch(level_idx, edge_idx)) }
+}
+
+/// Classifies one [TermSizeEdge] into its [EdgeEvidence] category.
+///
+/// ## Params
+/// - [e]: parameter size-change edge.
+///
+/// ## Returns
+/// Classified [EdgeEvidence].
+local classify_size_edge(e: TermSizeEdge) -> EdgeEvidence = match e.rel {
+  #weak -> match e.origin {
+    #structuralSubterm -> #weakStructural,
+    #numericDiff -> #weakNumeric,
+    #numericDiv(_) -> #weakNumeric,
+  },
+  #strict -> match e.origin {
+    #structuralSubterm -> #strictStructural,
+    #numericDiff -> #strictNumericDiff,
+    #numericDiv(d) -> #strictNumericDiv(d),
+  },
+};
+
+/// Selects the strongest [EdgeEvidence] matching `(src -> dst)` in [edges].
+///
+/// Priority matches Rust `best_edge_evidence`: `#strictStructural` returns immediately; otherwise any strict
+/// evidence replaces weak evidence while preserving first-seen order.
+///
+/// ## Params
+/// - [edges]: size-change edges on one call site.
+/// - [src]: caller parameter index.
+/// - [dst]: callee parameter index.
+///
+/// ## Returns
+/// [OptEdgeEvidence] with the best matching evidence, or `has: false`.
+best_edge_evidence(edges: [TermSizeEdge], src: int, dst: int) -> OptEdgeEvidence {
+  def_se = TermSizeEdge(src_param: 0, dst_param: 0, rel: #weak, origin: #structuralSubterm);
+  st = loop i {
+    initial .has = false;
+    initial .best: EdgeEvidence = #weakStructural;
+    initial done = false;
+    while i < edges.len && !done;
+    e = edges[i] else #outOfBounds -> def_se;
+    if e.src_param == src && e.dst_param == dst {
+      cand = classify_size_edge(e);
+      is_ss = match cand { #strictStructural -> true, _ -> false };
+      if is_ss {
+        // `#strictStructural` short-circuits immediately, matching Rust.
+        has' = true;
+        best' = #strictStructural;
+        done' = true;
+      } else if !has || edge_evidence_is_strict(cand) && !edge_evidence_is_strict(best) {
+        has' = true;
+        best' = cand;
+      };
+    };
+  };
+  OptEdgeEvidence(has: st.has, val: st.best)
+}
+
+/// Returns a domain-compatible `(first, second)` pair of [SlotEvidence] when both parameter transitions exist
+/// in [edges] and share the same well-founded domain.
+///
+/// Mirrors `crates/zed-verify/src/termination_lex.rs::compatible_pair`.
+///
+/// ## Params
+/// - [edges]: size-change edges at one call site.
+/// - [s0]: first source parameter.
+/// - [d0]: first destination parameter.
+/// - [s1]: second source parameter.
+/// - [d1]: second destination parameter.
+///
+/// ## Returns
+/// [OptSlotPair] when both edges exist and agree in domain, else `has: false`.
+compatible_pair(edges: [TermSizeEdge], s0: int, d0: int, s1: int, d1: int) -> OptSlotPair {
+  def_se = SlotEvidence(src: 0, dst: 0, ev: #weakStructural);
+  def_pair = SlotPair(first: def_se, second: def_se);
+  o0 = best_edge_evidence(edges, s0, d0);
+  o1 = best_edge_evidence(edges, s1, d1);
+  if o0.has && o1.has && edge_evidence_domain_matches(o0.val, o1.val) {
+    OptSlotPair(
+      has: true,
+      pair: SlotPair(
+        first: SlotEvidence(src: s0, dst: d0, ev: o0.val),
+        second: SlotEvidence(src: s1, dst: d1, ev: o1.val),
+      ),
+    )
+  } else { OptSlotPair(has: false, pair: def_pair) }
+}
+
+/// Chooses between the stay pair and swap pair on a `#swapSum` ranking level.
+///
+/// Prefers [stay] when both exist and [stay] has at least one strict edge; otherwise prefers [swap] when
+/// available, matching Rust `select_best_pair`.
+///
+/// ## Params
+/// - [stay]: evidence for `(a -> a, b -> b)`.
+/// - [swap]: evidence for `(a -> b, b -> a)`.
+///
+/// ## Returns
+/// Selected [OptSlotPair], or `has: false` if neither exists.
+select_best_pair(stay: OptSlotPair, swap: OptSlotPair) -> OptSlotPair {
+  if stay.has && swap.has {
+    stay_strict = edge_evidence_is_strict(stay.pair.first.ev) || edge_evidence_is_strict(stay.pair.second.ev);
+    if stay_strict then stay else swap
+  } else if stay.has { stay } else { swap }
+}
+
+/// Verifies numeric Farkas witness matching, cross-edge floor consistency, and `verify_numeric_edge_witness`
+/// replay for one `(src_param -> dst_param)` slot.
+///
+/// Structural evidence succeeds immediately without modifying [level_floor]. Mirrors
+/// `crates/zed-verify/src/termination_lex.rs::verify_edge_evidence`.
+///
+/// ## Params
+/// - [level_idx]: active lexicographic level index.
+/// - [edge_idx]: active call-edge index.
+/// - [edge]: call edge owning `numeric_witnesses`.
+/// - [src_param]: caller parameter index.
+/// - [dst_param]: callee parameter index.
+/// - [ev]: selected [EdgeEvidence].
+/// - [level_floor]: shared numeric floor tracked across this level.
+///
+/// ## Returns
+/// `#ok(updated_level_floor)` or `#err(TerminationVerifyError)`.
+verify_edge_evidence(
+  level_idx: int,
+  edge_idx: int,
+  edge: TermCallEdge,
+  src_param: int,
+  dst_param: int,
+  ev: EdgeEvidence,
+  level_floor: OptIntVal,
+) -> CheckFloorRes {
+  if edge_evidence_is_structural(ev) { #ok(level_floor) } else {
+    opt_w = term_call_edge_numeric_witness_for(edge, src_param, dst_param);
+    if !opt_w.has { #err(#missingNumericWitness(edge_idx)) } else {
+      // Confirm the slot's numeric witness variant matches the edge evidence origin.
+      w = opt_w.val;
+      kind_ok = match ev {
+        #weakNumeric -> true,
+        #strictNumericDiff -> match w {
+          #linearDecrease(_) -> true,
+          #constantHalving(_) -> false,
+          #weakNonIncrease(_) -> false,
+        },
+        #strictNumericDiv(d) -> match w {
+          #constantHalving(h) -> h.divisor == d,
+          #linearDecrease(_) -> false,
+          #weakNonIncrease(_) -> false,
+        },
+        #weakStructural -> false,
+        #strictStructural -> false,
+      };
+      if !kind_ok { #err(#missingNumericWitness(edge_idx)) } else {
+        lb = numeric_witness_lower_bound(w);
+        if level_floor.has && level_floor.val != lb { #err(#lexFloorMismatch(level_idx, edge_idx)) } else {
+          next_floor = OptIntVal(has: true, val: lb);
+          match verify_numeric_edge_witness(#some(lb), w) { #err(e) -> #err(e), #ok -> #ok(next_floor) }
+        }
+      }
+    }
+  }
+}

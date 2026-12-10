@@ -1,0 +1,333 @@
+//! SCC-level matching of termination proof witnesses against extracted ZIR `Theta` loops.
+//!
+//! Mirrors part of `crates/zed-verify/src/termination_zir_theta_check.rs` (`verify_proof_thetas`,
+//! `find_unused_theta`, `verify_bounded_loops_match`, `theta_matches_loop_witness`,
+//! `theta_matches_numeric_variant`). The per-loop counter, fixpoint and premise checks live in
+//! `verify.termination_zir_theta_check`.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_theta_check.rs
+
+import ds.id.{fill_bools, set_bool};
+
+import zir.arr.{get_bool};
+
+import verify.termination.{LinearObligationWitness, LoopWitnessKind, NumericEdgeWitness, TerminationSccCert};
+
+import verify.termination_linear_goals.{TermUnitRes};
+
+import verify.termination_zir_ineq_ext.{project_slot_guards, push_slot_arg_ineqs};
+
+import verify.termination_zir_theta_check.{
+  cont_path_default,
+  premises_grounded,
+  theta_default,
+  theta_matches_finite_fix,
+  theta_matches_finite_for,
+};
+
+import verify.termination_zir_theta_maps.{slot_updates_get, slot_var_get};
+
+import verify.termination_zir_theta_types.{
+  SlotUpdateEntry,
+  ThetaContPath,
+  ThetaSlot,
+  ZirThetaInfo,
+  theta_slot_contains,
+};
+
+import verify.termination_zir_walk_types.{ZirMemberFacts, zir_member_facts_empty};
+
+/// Returns the candidate slots for numeric-variant matching: the slots updated on the first continuation
+/// path, then every parameter slot not already listed.
+///
+/// ## Params
+/// - [th]: extracted `Theta` summary with at least one continuation path.
+///
+/// ## Returns
+/// Candidate [ThetaSlot] list without duplicates.
+local numeric_cand_slots(th: ZirThetaInfo) -> [ThetaSlot] {
+  first = th.cont_paths[0] else #outOfBounds -> cont_path_default();
+  def_e = SlotUpdateEntry(slot: #tsParam(-1), update: #tsuUnknown);
+  from_updates = loop i {
+    initial .acc: [ThetaSlot] = [];
+    while i < first.slot_updates.len;
+    e = first.slot_updates[i] else #outOfBounds -> def_e;
+    acc' = acc.push(e.slot);
+  }.acc;
+  loop j {
+    initial .acc = from_updates;
+    while j < th.param_count;
+    if !theta_slot_contains(acc, #tsParam(j)) {
+      acc' = acc.push(#tsParam(j));
+    };
+  }.acc
+}
+
+/// Returns `true` when [path] grounds the floor and step witnesses for [slot].
+///
+/// ## Params
+/// - [path]: continuation path.
+/// - [slot]: candidate variant slot.
+/// - [floor_w]: floor Farkas witness.
+/// - [step_w]: decrease Farkas witness.
+///
+/// ## Returns
+/// `true` iff the slot has a variable, its floor premises are grounded, its update is an expression, and the
+/// step premises are grounded with the update relation.
+local path_grounds_variant(
+  path: ThetaContPath,
+  slot: ThetaSlot,
+  floor_w: LinearObligationWitness,
+  step_w: LinearObligationWitness,
+) -> bool {
+  ov = slot_var_get(path.slot_var, slot);
+  if !ov.has { false } else {
+    allowed = project_slot_guards(path.cont_guards, ov.val);
+    ou = slot_updates_get(path.slot_updates, slot);
+    // The step witness may also cite the update relation `next = f(slot)`.
+    premises_grounded(floor_w, allowed)
+      && ou.has
+      && match ou.val {
+        #tsuExpr(upd) -> premises_grounded(step_w, push_slot_arg_ineqs(ov.val, upd, allowed)),
+        #tsuInvariant -> false,
+        #tsuUnknown -> false,
+        #tsuDeterministicOverwrite(_) -> false,
+        #tsuMonotoneJoin(_) -> false,
+      }
+  }
+}
+
+/// Returns `true` when [th] decreases some slot as certified by [witness].
+///
+/// Mirrors `termination_zir_theta_check.rs::theta_matches_numeric_variant`.
+///
+/// ## Params
+/// - [th]: extracted `Theta` summary.
+/// - [witness]: numeric edge witness of the loop.
+///
+/// ## Returns
+/// `true` iff some candidate slot is grounded on every continuation path.
+local theta_matches_numeric_variant(th: ZirThetaInfo, witness: NumericEdgeWitness) -> bool {
+  def_p = cont_path_default();
+  // Weak non-increase cannot prove a loop ends; strict witnesses give the floor and step.
+  ws = match witness {
+    #linearDecrease(w) -> {
+      .ok = true;
+      .floor = w.floor;
+      .step = w.decrease;
+    },
+    #constantHalving(w) -> {
+      .ok = true;
+      .floor = w.floor;
+      .step = w.decrease;
+    },
+    #weakNonIncrease(w) -> {
+      .ok = false;
+      .floor = w.floor;
+      .step = w.non_increase;
+    },
+  };
+  if th.path_overflow { false } else if th.cont_paths.len == 0 { true } else if !ws.ok { false } else {
+    slots = numeric_cand_slots(th);
+    loop s {
+      initial .found = false;
+      while s < slots.len && !found;
+      slot: ThetaSlot = slots[s] else #outOfBounds -> #tsParam(-1);
+      all_ok = loop k {
+        initial .ok = true;
+        while k < th.cont_paths.len && ok;
+        path = th.cont_paths[k] else #outOfBounds -> def_p;
+        if !path_grounds_variant(path, slot, ws.floor, ws.step) {
+          ok' = false;
+        };
+      }.ok;
+      if all_ok {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// Returns `true` when loop [th] satisfies loop witness [lw].
+///
+/// Mirrors `termination_zir_theta_check.rs::theta_matches_loop_witness`.
+///
+/// ## Params
+/// - [th]: extracted `Theta` summary.
+/// - [lw]: loop witness.
+/// - [has_open_range]: `true` when the SCC contains an open range.
+///
+/// ## Returns
+/// `true` iff the loop matches the witness kind.
+local theta_matches_loop_witness(th: ZirThetaInfo, lw: LoopWitnessKind, has_open_range: bool) -> bool {
+  if th.path_overflow { false } else {
+    match lw {
+      #finiteFor(finite) -> finite && theta_matches_finite_for(th, has_open_range),
+      #numericVariant(nv) -> theta_matches_numeric_variant(th, nv.witness),
+      #finiteFix(_) -> theta_matches_finite_fix(th),
+    }
+  }
+}
+
+/// Returns the first unused loop in [thetas] matching [lw], or `-1`.
+///
+/// Mirrors `termination_zir_theta_check.rs::find_unused_theta`.
+///
+/// ## Params
+/// - [thetas]: all SCC loops.
+/// - [used]: flags of loops already matched.
+/// - [lw]: loop witness.
+/// - [has_open_range]: `true` when the SCC contains an open range.
+///
+/// ## Returns
+/// Loop index or `-1` when none matches.
+local find_unused_theta(
+  thetas: [ZirThetaInfo],
+  used: [bool],
+  lw: LoopWitnessKind,
+  has_open_range: bool,
+) -> int {
+  def_th = theta_default();
+  loop i {
+    initial .idx = -1;
+    while i < thetas.len && idx < 0;
+    th = thetas[i] else #outOfBounds -> def_th;
+    if !get_bool(used, i, true) && theta_matches_loop_witness(th, lw, has_open_range) {
+      idx' = i;
+    };
+  }.idx
+}
+
+/// Matches every loop witness to a distinct ZIR loop or synthesized Euler-tour call.
+///
+/// Mirrors `termination_zir_theta_check.rs::verify_bounded_loops_match`. `FiniteFor` witnesses are matched
+/// last, so stronger witnesses claim their loops first.
+///
+/// ## Params
+/// - [loops]: certificate loop witnesses.
+/// - [thetas]: all SCC loops.
+/// - [euler_calls]: count of verified Euler-tour driver calls.
+/// - [has_open_range]: `true` when the SCC contains an open range.
+///
+/// ## Returns
+/// `#ok` or `#err(#zirBindingMismatch(..))`.
+local verify_bounded_loops_match(
+  loops: [LoopWitnessKind],
+  thetas: [ZirThetaInfo],
+  euler_calls: int,
+  has_open_range: bool,
+) -> TermUnitRes {
+  not_grounded = #err(#zirBindingMismatch("BoundedLoop witness not grounded by ZIR Theta progress"));
+  if loops.len != thetas.len + euler_calls {
+    #err(#zirBindingMismatch("BoundedLoop witness count disagrees with ZIR Theta loop count"))
+  } else {
+    first = loop i {
+      initial .used = fill_bools(thetas.len, false);
+      initial .deferred = 0;
+      initial .bad = false;
+      while i < loops.len && !bad;
+      lw: LoopWitnessKind = loops[i] else #outOfBounds -> #finiteFor(false);
+      is_for = match lw { #finiteFor(_) -> true, #numericVariant(_) -> false, #finiteFix(_) -> false };
+      if is_for {
+        if has_open_range {
+          bad' = true;
+        } else {
+          deferred' = deferred + 1;
+        };
+      } else {
+        idx = find_unused_theta(thetas, used, lw, has_open_range);
+        if idx < 0 {
+          bad' = true;
+        } else {
+          used' = set_bool(used, idx, true);
+        };
+      };
+    };
+    if first.bad { not_grounded } else {
+      // Deferred `FiniteFor` witnesses take a counted loop, else an Euler-tour call.
+      second = loop d {
+        initial .used = first.used;
+        initial .rem_euler = euler_calls;
+        initial .bad = false;
+        while d < first.deferred && !bad;
+        idx = find_unused_theta(thetas, used, #finiteFor(true), false);
+        if idx >= 0 {
+          used' = set_bool(used, idx, true);
+        } else if rem_euler > 0 {
+          rem_euler' = rem_euler - 1;
+        } else {
+          bad' = true;
+        };
+      };
+      if second.bad then not_grounded else #ok
+    }
+  }
+}
+
+/// Verifies that every ZIR `Theta` loop across the SCC satisfies the proof obligation claimed by
+/// `scc.proof_witness`.
+///
+/// Mirrors `termination_zir_theta_check.rs::verify_proof_thetas`.
+///
+/// ## Params
+/// - [scc]: SCC certificate.
+/// - [facts]: extracted member facts.
+/// - [euler_call_count]: count of verified Euler-tour driver calls.
+///
+/// ## Returns
+/// `#ok` or `#err(#zirBindingMismatch(..))`.
+verify_proof_thetas(scc: TerminationSccCert, facts: [ZirMemberFacts], euler_call_count: int) -> TermUnitRes {
+  def_f = zir_member_facts_empty();
+  def_th = theta_default();
+  agg = loop u {
+    initial .thetas: [ZirThetaInfo] = [];
+    initial .combinators = 0;
+    initial .open_range = false;
+    while u < facts.len;
+    f = facts[u] else #outOfBounds -> def_f;
+    thetas' = loop k {
+      initial .acc = thetas;
+      while k < f.thetas.len;
+      th = f.thetas[k] else #outOfBounds -> def_th;
+      acc' = acc.push(th);
+    }.acc;
+    combinators' = if f.has_combinator_op then combinators + 1 else combinators;
+    open_range' = open_range || f.has_open_range;
+  };
+  no_loops = if agg.thetas.len == 0 { #ok } else {
+    #err(#zirBindingMismatch("non-loop proof witness disagrees with ZIR Theta loop"))
+  };
+  match scc.proof_witness {
+    #acyclic -> no_loops,
+    #structuralDescent(_) -> no_loops,
+    #numericDescent(_) -> no_loops,
+    #lexicographicRank(_) -> no_loops,
+    #explicitMeasure(_) -> no_loops,
+    #boundedLoop(loops) -> verify_bounded_loops_match(loops, agg.thetas, 0, agg.open_range),
+    #recursiveWithLoops(r) -> verify_bounded_loops_match(
+      r.embedded_loops,
+      agg.thetas,
+      euler_call_count,
+      agg.open_range,
+    ),
+    #finiteCombinator(_) -> {
+      empty_scc = agg.combinators == 0 && euler_call_count == 0 && agg.thetas.len == 0;
+      if agg.open_range || empty_scc {
+        #err(#zirBindingMismatch("FiniteCombinator disagrees with ZIR ops or open range"))
+      } else {
+        all_for = loop k {
+          initial .ok = true;
+          while k < agg.thetas.len && ok;
+          th = agg.thetas[k] else #outOfBounds -> def_th;
+          if !theta_matches_finite_for(th, false) {
+            ok' = false;
+          };
+        }.ok;
+        if all_for { #ok } else {
+          #err(#zirBindingMismatch("FiniteCombinator ZIR Theta loop lacks grounded finite bound"))
+        }
+      }
+    },
+    #fuelBounded(_) -> #ok,
+  }
+}

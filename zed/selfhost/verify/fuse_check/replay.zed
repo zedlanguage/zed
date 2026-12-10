@@ -1,0 +1,165 @@
+//! Independent `O(V + E)` builder fusion replay orchestrator.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/replay.rs
+//!
+//! Mirrors `replay_fusion_step` and `is_horizontal_step` from `crates/zed-verify/src/fuse_check/replay.rs`.
+//! `ReplayedFusion`, `finish_replay`, and `verify_stage_properties` live in `replay_base`.
+
+import intern.interner.{StringInterner};
+
+import verify.cert.{FusionCert};
+
+import verify.fuse_check.analyze.{analyze_cert_node};
+
+import verify.fuse_check.analyze_types.{AnalyzedNode};
+
+import verify.fuse_check.error.{FuseCheckContext, FuseCheckError};
+
+import verify.fuse_check.index.{VerifyIndex, idx_producer, verify_index_build};
+
+import verify.fuse_check.replay_base.{ReplayedFusion};
+
+import verify.fuse_check.replay_horiz.{replay_horizontal};
+
+import verify.fuse_check.replay_vert.{replay_vertical};
+
+import zir.arr.{get_int, sort_ints};
+
+import zir.ir.{ZirModule};
+
+/// Independently classifies and replays [fusion] against [before], enforcing every fusion soundness guard.
+///
+/// Mirrors `replay::replay_fusion_step`: producers are analyzed first, then consumers, stopping at the first
+/// analysis error; the step is then replayed horizontally or vertically.
+///
+/// ## Params
+/// - [before]: Pre-fusion [ZirModule].
+/// - [fusion]: Certified [FusionCert].
+/// - [interner]: Symbol [StringInterner] of [before].
+/// - [ctx]: [FuseCheckContext] carrying the type environment.
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok(ReplayedFusion)` or `#err(FuseCheckError)`.
+replay_fusion_step(
+  before: ZirModule,
+  fusion: FusionCert,
+  interner: StringInterner,
+  ctx: FuseCheckContext,
+  step_idx: int,
+) -> #ok(ReplayedFusion) | #err(FuseCheckError) {
+  idx = verify_index_build(before);
+  // Producers are analyzed before consumers, matching the Rust `?` order.
+  match analyze_all(before, idx, interner, ctx, fusion.producers, step_idx) {
+    #err(e) -> #err(e),
+    #ok(prod_map) -> match analyze_all(before, idx, interner, ctx, fusion.consumers, step_idx) {
+      #err(e) -> #err(e),
+      #ok(cons_map) -> if is_horizontal_step(idx, prod_map, cons_map) {
+        replay_horizontal(before, idx, fusion.builder, prod_map, cons_map, step_idx)
+      } else { replay_vertical(before, idx, fusion, ctx, prod_map, cons_map, step_idx) },
+    },
+  }
+}
+
+/// Analyzes every certificate node in [nids] into a map keyed by `NodeId`.
+///
+/// A repeated `NodeId` overwrites its earlier entry, as `FxHashMap::insert` does.
+///
+/// ## Params
+/// - [before]: Pre-fusion [ZirModule].
+/// - [idx]: [VerifyIndex] of [before].
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: [FuseCheckContext].
+/// - [nids]: Certificate `NodeId`s in certificate order.
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok(map)` or the first `#err(FuseCheckError)`.
+local analyze_all(
+  before: ZirModule,
+  idx: VerifyIndex,
+  interner: StringInterner,
+  ctx: FuseCheckContext,
+  nids: [int],
+  step_idx: int,
+) -> #ok(Map(int, AnalyzedNode)) | #err(FuseCheckError) = loop i {
+  initial r: #ok(Map(int, AnalyzedNode)) | #err(FuseCheckError) = #ok(Map());
+  while i < nids.len && r is #ok;
+  nid = get_int(nids, i, -1);
+  r' = match r {
+    #err(e) -> #err(e),
+    #ok(mp) -> match analyze_cert_node(before, idx, interner, ctx, nid, step_idx) {
+      #err(e) -> #err(e),
+      #ok(a) -> #ok(mp.set(nid, a)),
+    },
+  };
+  r
+};
+
+/// `true` iff the step is a horizontal fusion of sibling loops over a shared source.
+///
+/// Mirrors `replay::is_horizontal_step`: every analyzed node must be a counted loop, and no consumer may read
+/// a source produced by one of the certificate producers.
+///
+/// ## Params
+/// - [idx]: [VerifyIndex] of the pre-fusion module.
+/// - [prod_map]: Analyzed producers.
+/// - [cons_map]: Analyzed consumers.
+///
+/// ## Returns
+/// `true` for a horizontal step.
+local is_horizontal_step(
+  idx: VerifyIndex,
+  prod_map: Map(int, AnalyzedNode),
+  cons_map: Map(int, AnalyzedNode),
+) -> bool {
+  all_loops = all_loop_nodes(prod_map) && all_loop_nodes(cons_map);
+  // A consumer fed by a certificate producer makes the step vertical.
+  keys = sort_ints(cons_map.keys());
+  fed = loop i {
+    initial hit = false;
+    while i < keys.len && !hit;
+    a = cons_map.get(get_int(keys, i, -1)) else #notFound -> #none;
+    hit' = match a {
+      #loopNode(cl) -> match idx_producer(idx, cl.src) {
+        #some(p) -> prod_map_has(prod_map, p),
+        #none -> false,
+      },
+      #highNode(_) -> false,
+      #none -> false,
+    };
+    hit
+  };
+  all_loops && !fed
+}
+
+/// `true` iff [m] contains an entry for [nid].
+///
+/// ## Params
+/// - [m]: Analyzed node map.
+/// - [nid]: `NodeId` key.
+///
+/// ## Returns
+/// Key membership.
+local prod_map_has(m: Map(int, AnalyzedNode), nid: int) -> bool {
+  a = m.get(nid) else #notFound -> #none;
+  match a { #loopNode(_) -> true, #highNode(_) -> true, #none -> false }
+}
+
+/// `true` iff every value of [m] is a `#loopNode`.
+///
+/// ## Params
+/// - [m]: Analyzed node map.
+///
+/// ## Returns
+/// `true` when all entries are counted loops (vacuously for an empty map).
+local all_loop_nodes(m: Map(int, AnalyzedNode)) -> bool {
+  keys = m.keys();
+  loop i {
+    initial ok = true;
+    while i < keys.len && ok;
+    a = m.get(get_int(keys, i, -1)) else #notFound -> #none;
+    ok' = a is #loopNode;
+    ok
+  }
+}

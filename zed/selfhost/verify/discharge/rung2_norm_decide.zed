@@ -1,0 +1,384 @@
+//! Rung 2 normal-form deciders: exact GF(2) algebraic normal form for boolean propositions and canonical
+//! lattice normal forms for bound `min`/`max` with `+`.
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung2_norm.rs (`try_bool_anf`, `try_lattice_normal_form`,
+//! `lattice_terms`) 1-to-1. Structural helpers and the certificate digest live in
+//! `verify.discharge.rung2_norm`.
+
+import intern.interner.{SymId, sym_id};
+
+import verify.discharge.expr_util.{ProvedOutcome, RungOutcome, combine_premises_goal};
+
+import verify.discharge.poly_core.{SparsePoly, poly_add, poly_cmp};
+
+import verify.discharge.poly_norm.{normalize_poly};
+
+import verify.discharge.rung2_norm.{rung2_norm_cert};
+
+import verify.discharge.rung2_poly.{AnfPoly, expr_to_gf2_anf};
+
+import verify.discharge.types.{CounterexampleWitness, ObligationBinder, OperatorSyms, OptSym, SymValBinding};
+
+import verify.proof_kernel.expr.{ProofExpr, expr_bool};
+
+import zir.arr.{get_int};
+
+/// Optional [RungOutcome] returned by a Rung 2 decider that may not apply.
+///
+/// ## Variants
+/// - [#oroNone]: the decider does not apply; try the next one.
+/// - [#oroSome(RungOutcome)]: the decider produced a final outcome.
+type OptRungOutcome = #oroNone | #oroSome(RungOutcome);
+
+/// Fixed polynomial normalization limit used by [lattice_terms] (Rust literal `1024`).
+///
+/// ## Returns
+/// The constant `1024`.
+local lattice_poly_limit() -> int = 1024;
+
+/// Wraps a Rung 2 normal-form proof as a `#roProved` outcome without a witness.
+///
+/// ## Params
+/// - [tag]: decider tag hashed into the certificate.
+/// - [premises]: premises the proof used.
+/// - [goal]: proved goal.
+///
+/// ## Returns
+/// `#roProved` with grade `#ogProved(rung2_norm_cert(tag, premises, goal))`.
+local proved_norm(tag: Utf8String, premises: [ProofExpr], goal: ProofExpr) -> RungOutcome = #roProved(
+  ProvedOutcome(grade: #ogProved(rung2_norm_cert(tag, premises, goal)), witness: #ptNone),
+);
+
+/// Returns `true` when every binder ranges over `#bdBool`.
+///
+/// ## Params
+/// - [binders]: obligation binders.
+///
+/// ## Returns
+/// `true` for an all-boolean binder list (vacuously for an empty one).
+local all_bool_binders(binders: [ObligationBinder]) -> bool = loop i {
+  initial .ok = true;
+  while ok && i < binders.len;
+  ok' = match binders[i]
+    else #outOfBounds -> ObligationBinder(var: sym_id(0), domain: #bdInt, explicit_bmc_bound: #bmcNone) {
+    b -> match b.domain { #bdBool -> true, _ -> false },
+  };
+}.ok;
+
+/// Evaluates the GF(2) ANF [anf] at the assignment encoded by [mask].
+///
+/// A monomial `mon` is true exactly when every variable bit it contains is set in [mask], so the proposition
+/// value is the parity of the satisfied monomials.
+///
+/// ## Params
+/// - [anf]: ANF as a sorted list of monomial bit masks.
+/// - [mask]: assignment bit mask (bit `i` is binder `i`).
+///
+/// ## Returns
+/// The proposition value under [mask].
+local anf_eval(anf: AnfPoly, mask: int) -> bool = loop j {
+  initial .parity = false;
+  while j < anf.masks.len;
+  mon = get_int(anf.masks, j, 0);
+  if bitAnd(mask, mon) == mon {
+    parity' = !parity;
+  };
+}.parity;
+
+/// Builds the boolean counterexample bindings encoded by [mask].
+///
+/// ## Params
+/// - [vars]: ordered boolean binder [SymId]s.
+/// - [mask]: falsifying assignment bit mask.
+///
+/// ## Returns
+/// One [SymValBinding] per binder, in binder order.
+local mask_bindings(vars: [SymId], mask: int) -> [SymValBinding] = loop i {
+  initial .out: [SymValBinding] = [];
+  while i < vars.len;
+  bit = bitAnd(shr(mask, i), 1) == 1;
+  v = vars[i] else #outOfBounds -> sym_id(0);
+  out' = out.push(SymValBinding(var: v, val: #bool(bit)));
+}.out;
+
+/// Decides boolean tautologies and refutations via exact GF(2) ANF.
+///
+/// Applies only to 1..=10 binders that are all `#bdBool`. A proposition whose ANF is the constant `1` is
+/// proved; otherwise the first assignment in increasing mask order that evaluates to `false` is returned as a
+/// counterexample. Mirrors `try_bool_anf`.
+///
+/// ## Params
+/// - [binders]: obligation binders.
+/// - [premises]: premise expressions.
+/// - [goal]: goal expression.
+///
+/// ## Returns
+/// `#oroSome(#roProved | #roRefuted)`, or `#oroNone` when the decider does not apply.
+try_bool_anf(binders: [ObligationBinder], premises: [ProofExpr], goal: ProofExpr) -> OptRungOutcome {
+  if binders.len == 0 || binders.len > 10 || !all_bool_binders(binders) { #oroNone } else {
+    def_b = ObligationBinder(var: sym_id(0), domain: #bdBool, explicit_bmc_bound: #bmcNone);
+    vars = loop i {
+      initial .out: [SymId] = [];
+      while i < binders.len;
+      b = binders[i] else #outOfBounds -> def_b;
+      out' = out.push(b.var);
+    }.out;
+    match expr_to_gf2_anf(combine_premises_goal(premises, goal), vars) {
+      #anfNone -> #oroNone,
+      #anfSome(anf) -> if anf.masks.len == 1 && get_int(anf.masks, 0, -1) == 0 {
+        // The ANF is the constant `1`: a tautology.
+        #oroSome(proved_norm("bool_gf2_anf", premises, goal))
+      } else {
+        // Scan assignments `0 .. 2^n` for the first falsifying one.
+        limit = shl(1, vars.len);
+        bad = loop {
+          initial .m = 0;
+          while m < limit && anf_eval(anf, m);
+          m' = m + 1;
+        }.m;
+        if bad < limit {
+          #oroSome(
+            #roRefuted(
+              CounterexampleWitness(
+                rung: #rung2,
+                bindings: mask_bindings(vars, bad),
+                shrink_steps: 0,
+                detail: "GF(2) ANF normal form falsified boolean proposition",
+              ),
+            ),
+          )
+        } else { #oroNone }
+      },
+    }
+  }
+}
+
+/// Inserts [p] into the [poly_cmp]-sorted set [set] unless an equal polynomial is present.
+///
+/// ## Params
+/// - [set]: sorted, duplicate-free polynomial list.
+/// - [p]: polynomial to insert.
+///
+/// ## Returns
+/// The updated sorted set.
+local poly_set_insert(set: [SparsePoly], p: SparsePoly) -> [SparsePoly] {
+  pos = loop {
+    initial .k = 0;
+    while k < set.len && poly_cmp(set[k] else #outOfBounds -> p, p) < 0;
+    k' = k + 1;
+  }.k;
+  at = set[pos] else #outOfBounds -> p;
+  if pos < set.len && poly_cmp(at, p) == 0 then set else set.slice(0, pos).push(p) ++ set.slice(pos, set.len)
+}
+
+/// Lattice operator kind and leaf-term set produced by [lattice_terms].
+///
+/// ## Fields
+/// - [kind]: the single `min` or `max` symbol used, or `#symNone` if none was seen.
+/// - [terms]: sorted set of shifted leaf polynomials.
+local struct LatticeTerms { kind: OptSym, terms: [SparsePoly] }
+
+/// Optional [LatticeTerms]; `#ltNone` when the expression is not a lattice normal form.
+///
+/// ## Variants
+/// - [#ltNone]: mixed operators, non-polynomial leaves, or no lattice operator.
+/// - [#ltSome(LatticeTerms)]: canonical lattice terms.
+local type OptLatticeTerms = #ltNone | #ltSome(LatticeTerms);
+
+/// One pending `(node, shift)` frame of [lattice_terms].
+///
+/// ## Fields
+/// - [node]: subexpression still to visit.
+/// - [shift]: polynomial offset added by enclosing `+` nodes.
+local struct LatFrame { node: ProofExpr, shift: SparsePoly }
+
+/// Loop state of [lattice_terms].
+///
+/// ## Fields
+/// - [stk]: pending frames (top at the end).
+/// - [kind]: lattice operator seen so far.
+/// - [terms]: sorted leaf polynomial set.
+/// - [ok]: `false` once the expression left the lattice fragment.
+local struct LatState { stk: [LatFrame], kind: OptSym, terms: [SparsePoly], ok: bool }
+
+/// Returns `true` when [func] is the bound `min` or `max` symbol.
+///
+/// ## Params
+/// - [func]: called symbol.
+/// - [ops]: bound operator symbols.
+///
+/// ## Returns
+/// `true` for a bound lattice operator.
+local is_lattice_sym(func: SymId, ops: OperatorSyms) -> bool = match ops.min_sym {
+  #symSome(s) -> s.raw == func.raw,
+  #symNone -> false,
+}
+  || match ops.max_sym { #symSome(s) -> s.raw == func.raw, #symNone -> false };
+
+/// Handles an additive `lhs + rhs` frame in [lattice_terms].
+///
+/// If [lhs] normalizes to a polynomial it joins the shift and [rhs] is visited; otherwise [rhs] must
+/// normalize and [lhs] is visited.
+///
+/// ## Params
+/// - [st]: current loop state with the frame removed.
+/// - [lhs]: left operand.
+/// - [rhs]: right operand.
+/// - [shift]: inherited polynomial offset.
+///
+/// ## Returns
+/// Updated [LatState]; `ok` is `false` when neither side normalizes or addition overflows.
+local step_lat_add(st: LatState, lhs: ProofExpr, rhs: ProofExpr, shift: SparsePoly) -> LatState {
+  lim = lattice_poly_limit();
+  fail = LatState(stk: st.stk, kind: st.kind, terms: st.terms, ok: false);
+  match normalize_poly(lhs, lim) {
+    #spSome(p) -> match poly_add(shift, p, lim) {
+      #spSome(s) -> st with { stk = st.stk.push(LatFrame(node: rhs, shift: s)) },
+      #spNone -> fail,
+    },
+    #spNone -> match normalize_poly(rhs, lim) {
+      #spSome(p) -> match poly_add(shift, p, lim) {
+        #spSome(s) -> st with { stk = st.stk.push(LatFrame(node: lhs, shift: s)) },
+        #spNone -> fail,
+      },
+      #spNone -> fail,
+    },
+  }
+}
+
+/// Handles a leaf frame in [lattice_terms]: the shifted leaf polynomial joins the set.
+///
+/// ## Params
+/// - [st]: current loop state with the frame removed.
+/// - [node]: leaf expression.
+/// - [shift]: inherited polynomial offset.
+///
+/// ## Returns
+/// Updated [LatState]; `ok` is `false` when the leaf is not polynomial.
+local step_lat_leaf(st: LatState, node: ProofExpr, shift: SparsePoly) -> LatState {
+  lim = lattice_poly_limit();
+  fail = LatState(stk: st.stk, kind: st.kind, terms: st.terms, ok: false);
+  match normalize_poly(node, lim) {
+    #spSome(p) -> match poly_add(shift, p, lim) {
+      #spSome(s) -> st with { terms = poly_set_insert(st.terms, s) },
+      #spNone -> fail,
+    },
+    #spNone -> fail,
+  }
+}
+
+/// Handles a two-argument `min`/`max` call frame in [lattice_terms].
+///
+/// ## Params
+/// - [st]: current loop state with the frame removed.
+/// - [func]: the lattice operator symbol.
+/// - [args]: its two arguments.
+/// - [shift]: inherited polynomial offset.
+///
+/// ## Returns
+/// Updated [LatState]; `ok` is `false` when [func] differs from the operator seen earlier.
+local step_lat_call(st: LatState, func: SymId, args: [ProofExpr], shift: SparsePoly) -> LatState {
+  same = match st.kind { #symSome(k) -> k.raw == func.raw, #symNone -> true };
+  if same {
+    a0 = args[0] else #outOfBounds -> expr_bool(false);
+    a1 = args[1] else #outOfBounds -> expr_bool(false);
+    // Push `args[0]` then `args[1]`, so `args[1]` is visited first as in Rust.
+    LatState(
+      stk: st.stk.push(LatFrame(node: a0, shift:)).push(LatFrame(node: a1, shift:)),
+      kind: #symSome(func),
+      terms: st.terms,
+      ok: true,
+    )
+  } else { st with { ok = false } }
+}
+
+/// Computes the lattice operator kind and shifted leaf set of [root].
+///
+/// Mirrors `rung2_norm.rs::lattice_terms` 1-to-1 with an explicit frame stack.
+///
+/// ## Params
+/// - [root]: one side of the equality goal.
+/// - [ops]: bound operator symbols.
+///
+/// ## Returns
+/// `#ltSome` with a non-empty kind, or `#ltNone`.
+local lattice_terms(root: ProofExpr, ops: OperatorSyms) -> OptLatticeTerms {
+  def_f = LatFrame(node: root, shift: SparsePoly(terms: []));
+  fin = loop {
+    initial .st = LatState(stk: [def_f], kind: #symNone, terms: [], ok: true);
+    while st.ok && st.stk.len > 0;
+    top = st.stk[st.stk.len - 1] else #outOfBounds -> def_f;
+    popped = st with { stk = st.stk.slice(0, st.stk.len - 1) };
+    st' = match top.node {
+      #call(c) -> if is_lattice_sym(c.func, ops) && c.args.len == 2 {
+        step_lat_call(popped, c.func, c.args, top.shift)
+      } else { step_lat_leaf(popped, top.node, top.shift) },
+      #binary(b) -> match b.op {
+        #add -> step_lat_add(popped, b.lhs, b.rhs, top.shift),
+        _ -> step_lat_leaf(popped, top.node, top.shift),
+      },
+      _ -> step_lat_leaf(popped, top.node, top.shift),
+    };
+  }.st;
+  // A lattice normal form needs at least one `min`/`max` node (`kind?` in Rust).
+  match fin.kind {
+    #symSome(_) -> if fin.ok then #ltSome(LatticeTerms(kind: fin.kind, terms: fin.terms)) else #ltNone,
+    #symNone -> #ltNone,
+  }
+}
+
+/// Compares two [LatticeTerms] for equal operator kind and equal leaf sets.
+///
+/// ## Params
+/// - [a]: left-side terms.
+/// - [b]: right-side terms.
+///
+/// ## Returns
+/// `true` when both kinds and both sorted leaf sets agree.
+local lattice_terms_eq(a: LatticeTerms, b: LatticeTerms) -> bool {
+  same_kind = match a.kind {
+    #symSome(x) -> match b.kind { #symSome(y) -> x.raw == y.raw, #symNone -> false },
+    #symNone -> match b.kind { #symSome(_) -> false, #symNone -> true },
+  };
+  same_kind
+    && a.terms.len == b.terms.len
+    && loop i {
+      initial .same = true;
+      while same && i < a.terms.len;
+      x = a.terms[i] else #outOfBounds -> SparsePoly(terms: []);
+      y = b.terms[i] else #outOfBounds -> SparsePoly(terms: []);
+      same' = poly_cmp(x, y) == 0;
+    }.same
+}
+
+/// Decides canonical lattice normal forms for explicitly bound `min`/`max` with `+`.
+///
+/// Mirrors `rung2_norm.rs::try_lattice_normal_form` 1-to-1.
+///
+/// ## Params
+/// - [goal]: effective Rung 2 goal.
+/// - [ops]: bound operator symbols.
+///
+/// ## Returns
+/// `#oroSome(#roProved)` when both sides share one lattice normal form, else `#oroNone`.
+try_lattice_normal_form(goal: ProofExpr, ops: OperatorSyms) -> OptRungOutcome {
+  no_min = match ops.min_sym { #symNone -> true, #symSome(_) -> false };
+  no_max = match ops.max_sym { #symNone -> true, #symSome(_) -> false };
+  if no_min && no_max { #oroNone } else {
+    match goal {
+      #binary(b) -> match b.op {
+        #eq -> match lattice_terms(b.lhs, ops) {
+          #ltSome(lt) -> match lattice_terms(b.rhs, ops) {
+            #ltSome(rt) -> if lattice_terms_eq(lt, rt) {
+              #oroSome(proved_norm("lattice_normal_form", [], goal))
+            } else { #oroNone },
+            #ltNone -> #oroNone,
+          },
+          #ltNone -> #oroNone,
+        },
+        _ -> #oroNone,
+      },
+      _ -> #oroNone,
+    }
+  }
+}

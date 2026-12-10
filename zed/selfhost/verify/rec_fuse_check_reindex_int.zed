@@ -1,0 +1,316 @@
+//! Runtime `Map(_, Int)` value and initial-accumulator totality verifier for
+//! `ContainerFuseSubKind::ReindexMapFold`.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_reindex_int.rs
+
+import verify.fuse_check.zir_eq.{node_empty, region_empty};
+
+import verify.rec_fuse_check_emit.{collect_kind_children, node_inputs_or_empty};
+
+import verify.rec_fuse_check_precond_prim.{type_contains_state, value_def_empty};
+
+import zir.arr.{OptInt, get_int};
+
+import zir.ir.{ZirModule, zir_const_val, zir_edge_fact, zir_region_pool_slice};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Lazily initialized child-region-to-owner-node map for a caller region.
+local type OptOwnerMap = #none | #some(Map(RegionId, NodeId));
+
+/// Lazily builds the child-region -> enclosing-node map rooted at [caller_region].
+local ensure_owners(m: ZirModule, caller_region: RegionId, slot: OptOwnerMap) -> Map(RegionId, NodeId) {
+  match slot {
+    #some(om) -> om,
+    #none -> {
+      empty_stk: [RegionId] = [];
+      loop {
+        initial .owners: Map(RegionId, NodeId) = Map();
+        initial stk: [RegionId] = [caller_region];
+        while stk.len > 0;
+        (rest, rid) = stk.pop() else #empty -> (empty_stk, -1);
+        reg = m.regions[rid] else #outOfBounds -> region_empty();
+        step = loop ni {
+          initial .om = owners;
+          initial .st = rest;
+          while ni < reg.nodes.len;
+          nid = get_int(reg.nodes, ni, -1);
+          kids = collect_kind_children(m, (m.nodes[nid] else #outOfBounds -> node_empty()).kind);
+          inner = loop ki {
+            initial .o2 = om;
+            initial .s2 = st;
+            while ki < kids.len;
+            c = get_int(kids, ki, -1);
+            o2' = o2.set(c, nid);
+            s2' = s2.push(c);
+          };
+          om' = inner.o2;
+          st' = inner.s2;
+        };
+        owners' = step.om;
+        stk' = step.st;
+      }.owners
+    },
+  }
+}
+
+/// Pushes the predecessor values of region parameter `(region, index)` onto [work].
+local push_param_predecessors(
+  m: ZirModule,
+  caller_region: RegionId,
+  region: RegionId,
+  index: int,
+  owners: OptOwnerMap,
+  work: [ValueId],
+) -> (OptOwnerMap, [ValueId], bool) {
+  reg = m.regions[region] else #outOfBounds -> region_empty();
+  match reg.kind {
+    #function -> (owners, work, true),
+    #thetaBody -> {
+      om = ensure_owners(m, caller_region, owners);
+      o1 = #some(om);
+      if !om.contains(region) { (o1, work, false) } else {
+        owner = om.get(region) else #notFound -> -1;
+        ins = node_inputs_or_empty(m, owner);
+        if index < 0 || index >= ins.len || 1 + index >= reg.results.len { (o1, work, false) } else {
+          w1 = work.push(get_int(ins, index, -1)).push(get_int(reg.results, 1 + index, -1));
+          (o1, w1, true)
+        }
+      }
+    },
+    #gammaBranch -> {
+      om = ensure_owners(m, caller_region, owners);
+      o1 = #some(om);
+      if !om.contains(region) { (o1, work, false) } else {
+        owner = om.get(region) else #notFound -> -1;
+        ins = node_inputs_or_empty(m, owner);
+        if index < 0 || 1 + index >= ins.len { (o1, work, false) } else {
+          (o1, work.push(get_int(ins, 1 + index, -1)), true)
+        }
+      }
+    },
+    _ -> (owners, work, false),
+  }
+}
+
+/// Returns `true` iff [kind] is a total pure integer primitive whose output is guaranteed non-atom `Int`.
+local is_total_int_prim(kind: NodeKind) -> bool = match kind {
+  #prim(#add) -> true,
+  #prim(#sub) -> true,
+  #prim(#mul) -> true,
+  #prim(#neg) -> true,
+  #prim(#abs) -> true,
+  #prim(#bitAnd) -> true,
+  #prim(#bitOr) -> true,
+  #prim(#bitXor) -> true,
+  #prim(#bitNot) -> true,
+  _ -> false,
+};
+
+/// Verifies that [root] is a non-atom total-pure `Int` value across SSA/loop dataflow.
+local verify_val_pure_int(m: ZirModule, caller_region: RegionId, root: ValueId, owners_in: OptOwnerMap) -> (
+  OptOwnerMap,
+  bool,
+) {
+  empty_vs: [ValueId] = [];
+  res = loop {
+    initial visited: Set(ValueId) = Set();
+    initial work: [ValueId] = [root];
+    initial .owners = owners_in;
+    initial .ok = true;
+    while work.len > 0 && ok;
+    (rest, val) = work.pop() else #empty -> (empty_vs, -1);
+    if visited.contains(val) {
+      work' = rest;
+    } else {
+      visited' = visited.insert(val);
+      is_int = match zir_edge_fact(m, val) {
+        #some(ef) -> match ef.ty { #int -> true, _ -> false },
+        #none -> false,
+      };
+      if !is_int {
+        ok' = false;
+      } else {
+        vd = m.values[val] else #outOfBounds -> value_def_empty();
+        match vd.origin {
+          #regionParam(region, index) -> {
+            (o1, w1, p_ok) = push_param_predecessors(m, caller_region, region, index, owners, rest);
+            owners' = o1;
+            work' = w1;
+            ok' = p_ok;
+          },
+          #nodeOutput(node, index) -> {
+            ins = node_inputs_or_empty(m, node);
+            kind = (m.nodes[node] else #outOfBounds -> node_empty()).kind;
+            match kind {
+              #constVal(cid) -> {
+                ok' = match zir_const_val(m, cid) { #some(#int(_)) -> true, _ -> false };
+                work' = rest;
+              },
+              #theta(body) -> {
+                breg = m.regions[body] else #outOfBounds -> region_empty();
+                if index < 0 || index >= ins.len || 1 + index >= breg.results.len {
+                  ok' = false;
+                } else {
+                  work' = rest.push(get_int(ins, index, -1)).push(get_int(breg.results, 1 + index, -1));
+                };
+              },
+              _ -> if is_total_int_prim(kind) {
+                work' = loop ii {
+                  initial .w = rest;
+                  while ii < ins.len;
+                  w' = w.push(get_int(ins, ii, -1));
+                }.w;
+              } else {
+                ok' = false;
+              },
+            };
+          },
+        };
+      };
+    };
+  };
+  (res.owners, res.ok)
+}
+
+/// Checks whether a `Reindex` node preserves map values (`has_val_fn == false`).
+local reindex_preserves_vals(m: ZirModule, node: NodeId, remap_index: [OptInt]) -> bool {
+  match remap_index[node] else #outOfBounds -> #none {
+    #none -> false,
+    #some(idx) -> match m.remaps[idx] {
+      #outOfBounds -> false,
+      info -> match info.op { #reindex(rm) -> !rm.has_val_fn, _ -> false },
+    },
+  }
+}
+
+/// Steps one map-producing node [node] in [verify_map_values_pure_int].
+local step_map_node(
+  m: ZirModule,
+  caller_region: RegionId,
+  node: NodeId,
+  index: int,
+  remap_index: [OptInt],
+  owners: OptOwnerMap,
+  work: [ValueId],
+) -> (OptOwnerMap, [ValueId], bool) {
+  ins = node_inputs_or_empty(m, node);
+  match (m.nodes[node] else #outOfBounds -> node_empty()).kind {
+    #prim(#mapMake) -> if ins.len mod 2 != 0 { (owners, work, false) } else {
+      chk = loop {
+        initial i = 0;
+        initial .o = owners;
+        initial .ok = true;
+        while i < ins.len && ok;
+        (o1, v_ok) = verify_val_pure_int(m, caller_region, get_int(ins, i + 1, -1), o);
+        o' = o1;
+        ok' = v_ok;
+        i' = i + 2;
+      };
+      (chk.o, work, chk.ok)
+    },
+    #prim(#mapSet) -> if ins.len == 3 {
+      (o1, v_ok) = verify_val_pure_int(m, caller_region, get_int(ins, 2, -1), owners);
+      (o1, work.push(get_int(ins, 0, -1)), v_ok)
+    } else { (owners, work, false) },
+    #prim(#mapRemove) -> if ins.len == 2 { (owners, work.push(get_int(ins, 0, -1)), true) } else {
+      (owners, work, false)
+    },
+    #prim(#reindex) -> if ins.len > 0 && reindex_preserves_vals(m, node, remap_index) {
+      (owners, work.push(get_int(ins, 0, -1)), true)
+    } else { (owners, work, false) },
+    #theta(body) -> {
+      breg = m.regions[body] else #outOfBounds -> region_empty();
+      if index < 0 || index >= ins.len || 1 + index >= breg.results.len { (owners, work, false) } else {
+        w1 = work.push(get_int(ins, index, -1)).push(get_int(breg.results, 1 + index, -1));
+        (owners, w1, true)
+      }
+    },
+    #gamma(branches) -> {
+      brs = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> [] };
+      if brs.len == 0 { (owners, work, false) } else {
+        pushed = loop bi {
+          initial .w = work;
+          initial .ok = true;
+          while bi < brs.len && ok;
+          breg = m.regions[get_int(brs, bi, -1)] else #outOfBounds -> region_empty();
+          if index < 0 || index >= breg.results.len {
+            ok' = false;
+          } else {
+            w' = w.push(get_int(breg.results, index, -1));
+          };
+        };
+        (owners, pushed.w, pushed.ok)
+      }
+    },
+    _ -> (owners, work, false),
+  }
+}
+
+/// Verifies that [root_map] contains only non-atom total-pure `Int` values.
+local verify_map_values_pure_int(
+  m: ZirModule,
+  caller_region: RegionId,
+  root_map: ValueId,
+  remap_index: [OptInt],
+  owners_in: OptOwnerMap,
+) -> (OptOwnerMap, bool) {
+  empty_vs: [ValueId] = [];
+  res = loop {
+    initial visited: Set(ValueId) = Set();
+    initial work: [ValueId] = [root_map];
+    initial .owners = owners_in;
+    initial .ok = true;
+    while work.len > 0 && ok;
+    (rest, val) = work.pop() else #empty -> (empty_vs, -1);
+    if visited.contains(val) {
+      work' = rest;
+    } else {
+      visited' = visited.insert(val);
+      map_ok = match zir_edge_fact(m, val) {
+        #some(ef) -> match ef.ty { #map(kt, #int) -> !type_contains_state(kt), _ -> false },
+        #none -> false,
+      };
+      if !map_ok {
+        ok' = false;
+      } else {
+        vd = m.values[val] else #outOfBounds -> value_def_empty();
+        match vd.origin {
+          #regionParam(region, index) -> {
+            (o1, w1, p_ok) = push_param_predecessors(m, caller_region, region, index, owners, rest);
+            owners' = o1;
+            work' = w1;
+            ok' = p_ok;
+          },
+          #nodeOutput(node, index) -> {
+            (o1, w1, s_ok) = step_map_node(m, caller_region, node, index, remap_index, owners, rest);
+            owners' = o1;
+            work' = w1;
+            ok' = s_ok;
+          },
+        };
+      };
+    };
+  };
+  (res.owners, res.ok)
+}
+
+/// Verifies that [src_map_val] contains ONLY non-atom total-pure `Int` values and that [init_acc] is a
+/// non-atom total-pure `Int`.
+///
+/// Mirrors `rec_fuse_check_reindex_int::verify_reindex_map_and_init_pure_int`.
+verify_reindex_map_and_init_pure_int(
+  m: ZirModule,
+  caller_region: RegionId,
+  src_map_val: ValueId,
+  init_acc: ValueId,
+  remap_index: [OptInt],
+) -> bool {
+  (o1, map_ok) = verify_map_values_pure_int(m, caller_region, src_map_val, remap_index, #none);
+  if !map_ok { false } else {
+    (_o2, init_ok) = verify_val_pure_int(m, caller_region, init_acc, o1);
+    init_ok
+  }
+}

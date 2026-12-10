@@ -1,0 +1,148 @@
+//! Deterministic display formatting of sealed [ProofError] rejections for Rung 8 discharge diagnostics.
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung6_9.rs (`run_rung8` error-to-string conversion via
+//! `ProofError::Display` from `crates/zed-verify/src/proof_kernel/error.rs`).
+
+import verify.discharge.expr_ops.{int_to_dec_str};
+
+import verify.farkas.{FarkasError};
+
+import verify.grade.{Grade};
+
+import verify.linear.{RowDefect};
+
+import verify.proof_kernel.error.{ProofError};
+
+/// Formats a [RowDefect] matching Rust `Debug` output used by `FarkasError`.
+///
+/// ## Params
+/// - [d]: structural defect in a linear inequality row.
+///
+/// ## Returns
+/// Deterministic description string.
+local row_defect_display(d: RowDefect) -> Utf8String = match d {
+  #unsortedOrDuplicateVar(pos) -> "UnsortedOrDuplicateVar { position: " ++ int_to_dec_str(pos) ++ " }",
+  #zeroCoefficient(pos) -> "ZeroCoefficient { position: " ++ int_to_dec_str(pos) ++ " }",
+  #varOutOfRange(var) -> "VarOutOfRange { var: " ++ int_to_dec_str(var) ++ " }",
+};
+
+/// Formats a [FarkasError] matching Rust `FarkasError::Display`.
+///
+/// ## Params
+/// - [fe]: linear certificate replay failure.
+///
+/// ## Returns
+/// Deterministic error message.
+local farkas_error_display(fe: FarkasError) -> Utf8String = match fe {
+  #emptyCertificate -> "empty linear certificate",
+  #malformedPremise(i, d) -> "malformed premise " ++ int_to_dec_str(i) ++ ": " ++ row_defect_display(d),
+  #malformedGoal(d) -> "malformed goal: " ++ row_defect_display(d),
+  #premiseOutOfRange(s, p) -> "step " ++ int_to_dec_str(s) ++ " cites missing premise " ++ int_to_dec_str(p),
+  #stepRefOutOfRange(s, r) -> "step "
+    ++ int_to_dec_str(s)
+    ++ " references non-earlier step "
+    ++ int_to_dec_str(r),
+  #nonPositiveWeight(s) -> "step " ++ int_to_dec_str(s) ++ " uses a non-positive weight",
+  #nonPositiveDivisor(s) -> "step " ++ int_to_dec_str(s) ++ " uses a non-positive divisor",
+  #missingGoal(s) -> "step " ++ int_to_dec_str(s) ++ " cites a missing goal",
+  #nonIntegerGoal(s, v) -> "step "
+    ++ int_to_dec_str(s)
+    ++ " negates a goal over rational variable "
+    ++ int_to_dec_str(v),
+  #cutOnRationalVar(s, v) -> "step "
+    ++ int_to_dec_str(s)
+    ++ " tightens over rational variable "
+    ++ int_to_dec_str(v),
+  #cutNotDivisible(s, v) -> "step "
+    ++ int_to_dec_str(s)
+    ++ " tightens non-divisible coefficient of variable "
+    ++ int_to_dec_str(v),
+  #notContradiction -> "final row is not a contradiction 0 <= b with b < 0",
+};
+
+/// Formats a [Grade] matching Rust `Debug` output used in `ProofError`.
+///
+/// ## Params
+/// - [g]: evidence grade.
+///
+/// ## Returns
+/// Canonical Rust variant name.
+local grade_display(g: Grade) -> Utf8String = match g {
+  #assumed -> "Assumed",
+  #checked -> "Checked",
+  #proved -> "Proved",
+  #axiom -> "Axiom",
+};
+
+/// Formats a sealed [ProofError] into its canonical diagnostic string for Rung 8 (`ProofError::Display`).
+///
+/// ## Params
+/// - [err]: rejection reason returned by `proof_kernel_verify`.
+///
+/// ## Returns
+/// Deterministic error string matching `crates/zed-verify/src/proof_kernel/error.rs`.
+proof_error_display(err: ProofError) -> Utf8String = match err {
+  #duplicateBinder(sym) -> "duplicate binder symbol SymId(" ++ int_to_dec_str(sym.raw) ++ ")",
+  #unknownLaw(l) -> "unknown law LawId(" ++ int_to_dec_str(l.raw) ++ ")",
+  #emptyEvalDomain(sym) -> "empty finite domain in #eval for SymId(" ++ int_to_dec_str(sym.raw) ++ ")",
+  #evalDomainTooLarge(info) -> "#eval domain cardinality "
+    ++ int_to_dec_str(info.points)
+    ++ " exceeds ceiling "
+    ++ int_to_dec_str(info.limit),
+  #unboundEvalVar(sym) -> "#eval references unbound variable SymId(" ++ int_to_dec_str(sym.raw) ++ ")",
+  #unjustifiedEvalDomain(sym) -> "#eval finite domain for SymId("
+    ++ int_to_dec_str(sym.raw)
+    ++ ") is not justified by active hypotheses",
+  #evalCounterexample(_) -> "#eval refuted by concrete counterexample",
+  #evalFailed(reason) -> "#eval failed closed: " ++ reason,
+  #domainInvalidVarMap -> "#domain linear variable map is invalid",
+  #domainUnboundPremise(i) -> "#domain premise "
+    ++ int_to_dec_str(i)
+    ++ " is not justified by any active hypothesis",
+  #domainGoalMismatch -> "#domain linear goal does not match current goal",
+  #farkas(fe) -> "#domain linear replay failed: " ++ farkas_error_display(fe),
+  #rewriteLawNotEquality(l) -> "#rewrite law LawId("
+    ++ int_to_dec_str(l.raw)
+    ++ ") conclusion is not an equality",
+  #rewriteBindingsMismatch(l) -> "#rewrite bindings do not match law LawId("
+    ++ int_to_dec_str(l.raw)
+    ++ ") binders",
+  #invalidRewritePath -> "#rewrite path is invalid for current goal",
+  #rewritePatternMismatch -> "#rewrite target subexpression does not match rule pattern",
+  #rewriteNotDischarged -> "#rewrite result is not discharged by reflexivity or active hypotheses",
+  #captureDetected(sym) -> "binder capture detected for variable SymId(" ++ int_to_dec_str(sym.raw) ++ ")",
+  #invalidChainStructure -> "#chain structure invalid (must have >= 1 step and claims == steps + 1)",
+  #chainGoalMismatch -> "#chain endpoints do not match current goal",
+  #unjustifiedCaseDomain -> "#cases domain is invalid or unjustified by active hypotheses",
+  #nonExhaustiveCases -> "#cases arms are not an exact exhaustive cover of the case domain",
+  #invalidInduction(on) -> "#induction precondition or variable-freshness check failed for SymId("
+    ++ int_to_dec_str(on.raw)
+    ++ ")",
+  #lawArityMismatch(info) -> "#use arity mismatch for law LawId("
+    ++ int_to_dec_str(info.law_id.raw)
+    ++ "): expected "
+    ++ int_to_dec_str(info.expected)
+    ++ ", got "
+    ++ int_to_dec_str(info.found),
+  #unsatisfiedLawPremise(info) -> "law LawId("
+    ++ int_to_dec_str(info.law_id.raw)
+    ++ ") premise "
+    ++ int_to_dec_str(info.index)
+    ++ " is not present in active hypotheses",
+  #useGoalMismatch(l) -> "#use instantiated law LawId("
+    ++ int_to_dec_str(l.raw)
+    ++ ") does not match current goal",
+  #impliesGoalMismatch -> "#implies goal does not match assumed antecedent",
+  #reflectSoundnessNotProved(info) -> "#reflect soundness law LawId("
+    ++ int_to_dec_str(info.law_id.raw)
+    ++ ") has grade "
+    ++ grade_display(info.grade)
+    ++ ", requiring >= Proved",
+  #reflectNotBound(l) -> "#reflect soundness law LawId("
+    ++ int_to_dec_str(l.raw)
+    ++ ") has no bound reflection procedure",
+  #reflectDigestMismatch(_) -> "#reflect formula digest mismatch",
+  #reflectFormulaGoalMismatch -> "#reflect formula does not match current goal",
+  #reflectDecisionFalse -> "#reflect decision procedure did not establish truth",
+  #emptyAssumeReason -> "#assume requires a non-empty reason string",
+};

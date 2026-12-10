@@ -1,0 +1,396 @@
+//! Canonical deterministic binary encoder and framed BLAKE3 digests for [EGraphCert] in
+//! `verify.egraph_verify`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/codec.rs bit-for-bit (encoding and term-DAG digest halves).
+
+import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import verify.codec.{
+  Writer,
+  cert_magic,
+  cert_wire_version,
+  writer_count,
+  writer_digest,
+  writer_int,
+  writer_into_bytes,
+  writer_new,
+  writer_raw,
+  writer_tag,
+  writer_u32v,
+  writer_uvarint,
+};
+
+import verify.codec_int.{rat_den_zed, rat_num_zed, u16_to_le_bytes, u32_to_le_bytes, u64_to_le_bytes};
+
+import verify.egraph_verify.term.{
+  CertNode,
+  cert_ac_tag,
+  cert_bin_tag,
+  cert_sort_tag,
+  cert_unary_tag,
+  egraph_cert_hash_tag,
+  egraph_term_hash_tag,
+  kind_egraph_cert,
+};
+
+import verify.egraph_verify.term_ops.{cert_node_children};
+
+import verify.egraph_verify.types.{
+  CertStep,
+  EGraphCert,
+  TraceOrderPreservationWitness,
+  VarSortEntry,
+  VersionPreservationEntry,
+  safety_tag,
+};
+
+import zir.arr.{get_int};
+
+import zir.ddg_rank.{VersionRank};
+
+/// Merges two sorted [Digest] slices by ascending byte order.
+local merge_digests(left: [Digest], right: [Digest]) -> [Digest] {
+  z = digest_zero();
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [Digest] = [];
+    while i < left.len || j < right.len;
+    if i >= left.len {
+      out' = out.push(right[j] else #outOfBounds -> z);
+      j' = j + 1;
+    } else if j >= right.len {
+      out' = out.push(left[i] else #outOfBounds -> z);
+      i' = i + 1;
+    } else {
+      a = left[i] else #outOfBounds -> z;
+      b = right[j] else #outOfBounds -> z;
+      if digest_cmp(a, b) <= 0 {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
+    };
+  }.out
+}
+
+/// Bottom-up iterative merge sort on [Digest]s in ascending byte order.
+local sort_digests(xs: [Digest]) -> [Digest] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial width = 1;
+      initial .cur = xs;
+      while width < n;
+      next_cur = loop {
+        initial pos = 0;
+        initial .out: [Digest] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        merged = merge_digests(cur.slice(pos, mid), cur.slice(mid, end));
+        out' = loop k {
+          initial .acc = out;
+          while k < merged.len;
+          acc' = acc.push(merged[k] else #outOfBounds -> digest_zero());
+        }.acc;
+        pos' = end;
+      }.out;
+      cur' = next_cur;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Hashes a scalar or variable [CertNode] into [h].
+///
+/// ## Params
+/// - [h]: active `#cert` [Hasher].
+/// - [node]: node to hash.
+///
+/// ## Returns
+/// `#some(updated_hasher)` for scalar/var nodes, `#none` for compound nodes.
+hash_scalar_node(h: Hasher, node: CertNode) -> #none | #some(Hasher) = match node {
+  #cnConstInt(v) -> {
+    w = writer_int(writer_new(), v);
+    #some(h.write_u8(1).write_bytes(writer_into_bytes(w)))
+  },
+  #cnConstRat(r) -> {
+    w = writer_int(writer_int(writer_new(), rat_num_zed(r)), rat_den_zed(r));
+    #some(h.write_u8(2).write_bytes(writer_into_bytes(w)))
+  },
+  #cnConstF64(bits) -> #some(h.write_u8(3).write_u64(bits)),
+  #cnConstF32(bits) -> #some(h.write_u8(4).write_u32(bits)),
+  #cnConstBool(b) -> #some(h.write_u8(5).write_bool(b)),
+  #cnVar(v) -> #some(h.write_u8(6).write_u32(v)),
+  _ -> #none,
+};
+
+/// Hashes a compound [CertNode] into [h] using already-computed child [digests].
+///
+/// ## Params
+/// - [h]: active `#cert` [Hasher].
+/// - [node]: compound term node.
+/// - [digests]: previously computed digests for indices `< idx`.
+///
+/// ## Returns
+/// Updated [Hasher].
+hash_compound_node(h: Hasher, node: CertNode, digests: [Digest]) -> Hasher {
+  z = digest_zero();
+  match node {
+    #cnUnary(u) -> h
+      .write_u8(7)
+      .write_u8(cert_unary_tag(u.op))
+      .write_digest(digests[u.arg] else #outOfBounds -> z),
+    #cnBinary(b) -> h
+      .write_u8(8)
+      .write_u8(cert_bin_tag(b.op))
+      .write_digest(digests[b.lhs] else #outOfBounds -> z)
+      .write_digest(digests[b.rhs] else #outOfBounds -> z),
+    #cnAcMulti(a) -> {
+      h1 = h.write_u8(9).write_u8(cert_ac_tag(a.op)).write_u64(a.args.len);
+      child_ds = loop i {
+        initial .out: [Digest] = [];
+        while i < a.args.len;
+        ci = get_int(a.args, i, 0);
+        out' = out.push(digests[ci] else #outOfBounds -> z);
+      }.out;
+      sorted = sort_digests(child_ds);
+      loop i {
+        initial .cur = h1;
+        while i < sorted.len;
+        cur' = cur.write_digest(sorted[i] else #outOfBounds -> z);
+      }.cur
+    },
+    #cnCtSelect(s) -> h
+      .write_u8(10)
+      .write_digest(digests[s.cond] else #outOfBounds -> z)
+      .write_digest(digests[s.then_val] else #outOfBounds -> z)
+      .write_digest(digests[s.else_val] else #outOfBounds -> z),
+    #cnOp(o) -> {
+      h1 = h.write_u8(11).write_u32(o.tag).write_u64(o.args.len);
+      loop i {
+        initial .cur = h1;
+        while i < o.args.len;
+        ci = get_int(o.args, i, 0);
+        cur' = cur.write_digest(digests[ci] else #outOfBounds -> z);
+      }.cur
+    },
+    _ -> h,
+  }
+}
+
+/// Computes alpha- and sharing-canonical framed BLAKE3-256 digests for every node in [terms] in a single
+/// strictly iterative $O(|\text{terms}|)$ bottom-up pass.
+///
+/// ## Params
+/// - [terms]: post-ordered term arena.
+///
+/// ## Returns
+/// `#some(digests)` or `#none` when post-order acyclicity is violated.
+compute_all_term_dag_digests(terms: [CertNode]) -> #none | #some([Digest]) {
+  def_nd: CertNode = #cnConstBool(false);
+  st = loop idx {
+    initial .digests: [Digest] = [];
+    initial .ok = true;
+    while idx < terms.len && ok;
+    node: CertNode = terms[idx] else #outOfBounds -> def_nd;
+    cs = cert_node_children(node);
+    valid = loop k {
+      initial .v = true;
+      while k < cs.len && v;
+      c = get_int(cs, k, idx);
+      if c < 0 || c >= idx {
+        v' = false;
+      };
+    }.v;
+    if !valid {
+      ok' = false;
+    } else {
+      h0 = hasher_new(#cert).write_str(egraph_term_hash_tag());
+      h1 = match hash_scalar_node(h0, node) {
+        #some(hs) -> hs,
+        #none -> hash_compound_node(h0, node, digests),
+      };
+      digests' = digests.push(h1.finish);
+    };
+  };
+  if st.ok then #some(st.digests) else #none
+}
+
+/// Computes an alpha- and sharing-canonical framed BLAKE3-256 digest of the term DAG rooted at [root] inside
+/// [terms] in strictly iterative $O(|\text{terms}|)$ time.
+///
+/// ## Params
+/// - [terms]: post-ordered term arena.
+/// - [root]: root term index.
+///
+/// ## Returns
+/// `#some(digest)` or `#none` when out-of-bounds or cyclic.
+compute_term_dag_digest(terms: [CertNode], root: int) -> #none | #some(Digest) {
+  if root < 0 || root >= terms.len { #none } else {
+    match compute_all_term_dag_digests(terms) {
+      #none -> #none,
+      #some(ds) -> #some(ds[root] else #outOfBounds -> digest_zero()),
+    }
+  }
+}
+
+/// Encodes one [CertNode] onto [w].
+local write_node(w: Writer, node: CertNode) -> Writer = match node {
+  #cnConstInt(v) -> writer_int(writer_tag(w, 1), v),
+  #cnConstRat(r) -> writer_int(writer_int(writer_tag(w, 2), rat_num_zed(r)), rat_den_zed(r)),
+  #cnConstF64(bits) -> writer_raw(writer_tag(w, 3), u64_to_le_bytes(bits)),
+  #cnConstF32(bits) -> writer_raw(writer_tag(w, 4), u32_to_le_bytes(bits)),
+  #cnConstBool(b) -> writer_tag(writer_tag(w, 5), if b then 1 else 0),
+  #cnVar(v) -> writer_u32v(writer_tag(w, 6), v),
+  #cnUnary(u) -> writer_u32v(writer_tag(writer_tag(w, 7), cert_unary_tag(u.op)), u.arg),
+  #cnBinary(b) -> writer_u32v(writer_u32v(writer_tag(writer_tag(w, 8), cert_bin_tag(b.op)), b.lhs), b.rhs),
+  #cnAcMulti(a) -> {
+    w1 = writer_count(writer_tag(writer_tag(w, 9), cert_ac_tag(a.op)), a.args.len);
+    loop i {
+      initial .cur = w1;
+      while i < a.args.len;
+      cur' = writer_u32v(cur, get_int(a.args, i, 0));
+    }.cur
+  },
+  #cnCtSelect(s) -> writer_u32v(writer_u32v(writer_u32v(writer_tag(w, 10), s.cond), s.then_val), s.else_val),
+  #cnOp(o) -> {
+    w1 = writer_count(writer_u32v(writer_tag(w, 11), o.tag), o.args.len);
+    loop i {
+      initial .cur = w1;
+      while i < o.args.len;
+      cur' = writer_u32v(cur, get_int(o.args, i, 0));
+    }.cur
+  },
+};
+
+/// Encodes one [CertStep] onto [w].
+local write_step(w: Writer, step: CertStep) -> Writer {
+  w0 = writer_u32v(writer_u32v(w, step.lhs), step.rhs);
+  match step.justification {
+    #cjReflexivity -> writer_tag(w0, 0),
+    #cjRule(r) -> writer_tag(
+      writer_tag(writer_u32v(writer_tag(w0, 1), r.rule_id), if r.forward then 1 else 0),
+      safety_tag(r.safety),
+    ),
+    #cjConstantFold(cf) -> writer_tag(
+      writer_tag(writer_tag(w0, 2), if cf.forward then 1 else 0),
+      safety_tag(cf.safety),
+    ),
+    #cjAcCanonicalize(fwd) -> writer_tag(writer_tag(w0, 3), if fwd then 1 else 0),
+    #cjCongruence(cps) -> {
+      w1 = writer_count(writer_tag(w0, 4), cps.len);
+      loop i {
+        initial .cur = w1;
+        while i < cps.len;
+        cur' = writer_u32v(cur, get_int(cps, i, 0));
+      }.cur
+    },
+    #cjChain(sids) -> {
+      w1 = writer_count(writer_tag(w0, 5), sids.len);
+      loop i {
+        initial .cur = w1;
+        while i < sids.len;
+        cur' = writer_u32v(cur, get_int(sids, i, 0));
+      }.cur
+    },
+  }
+}
+
+/// Encodes a [TraceOrderPreservationWitness] onto [w].
+local write_trace_witness(w: Writer, tw: TraceOrderPreservationWitness) -> Writer {
+  w1 = writer_digest(w, tw.before_module_alpha_hash);
+  w2 = writer_digest(w1, tw.before_trace_cert_digest);
+  w3 = writer_digest(w2, tw.after_module_alpha_hash);
+  w4 = writer_digest(w3, tw.after_trace_cert_digest);
+  w5 = writer_count(w4, tw.preserved_versions.len);
+  def_e = VersionPreservationEntry(
+    after_value: 0,
+    before_value: 0,
+    expected_rank: VersionRank(epoch: 0, step: 0),
+  );
+  loop i {
+    initial .cur = w5;
+    while i < tw.preserved_versions.len;
+    e = tw.preserved_versions[i] else #outOfBounds -> def_e;
+    c1 = writer_u32v(writer_u32v(cur, e.after_value), e.before_value);
+    cur' = writer_uvarint(writer_uvarint(c1, e.expected_rank.epoch), e.expected_rank.step);
+  }.cur
+}
+
+/// Encodes the body of [cert] (everything except header magic/version/kind and trailing digest).
+local write_cert_body(w: Writer, cert: EGraphCert) -> Writer {
+  def_nd: CertNode = #cnConstBool(false);
+  def_step = CertStep(lhs: 0, rhs: 0, justification: #cjReflexivity);
+  def_vs = VarSortEntry(var_id: 0, sort: #csOpaque);
+  w1 = loop i {
+    initial .cur = writer_count(w, cert.terms.len);
+    while i < cert.terms.len;
+    nd: CertNode = cert.terms[i] else #outOfBounds -> def_nd;
+    cur' = write_node(cur, nd);
+  }.cur;
+  w2 = writer_u32v(writer_u32v(w1, cert.initial_root), cert.final_root);
+  w3 = loop i {
+    initial .cur = writer_count(w2, cert.secret_vars.len);
+    while i < cert.secret_vars.len;
+    cur' = writer_u32v(cur, get_int(cert.secret_vars, i, 0));
+  }.cur;
+  w4 = loop i {
+    initial .cur = writer_count(w3, cert.secret_roots.len);
+    while i < cert.secret_roots.len;
+    cur' = writer_u32v(cur, get_int(cert.secret_roots, i, 0));
+  }.cur;
+  w5 = loop i {
+    initial .cur = writer_count(writer_tag(w4, cert.active_flags.bits), cert.steps.len);
+    while i < cert.steps.len;
+    st = cert.steps[i] else #outOfBounds -> def_step;
+    cur' = write_step(cur, st);
+  }.cur;
+  w6 = match cert.trace_preservation {
+    #none -> writer_tag(w5, 0),
+    #some(tw) -> write_trace_witness(writer_tag(w5, 1), tw),
+  };
+  loop i {
+    initial .cur = writer_count(w6, cert.var_sorts.len);
+    while i < cert.var_sorts.len;
+    e = cert.var_sorts[i] else #outOfBounds -> def_vs;
+    cur' = writer_tag(writer_u32v(cur, e.var_id), cert_sort_tag(e.sort));
+  }.cur
+}
+
+/// Computes the canonical framed `#cert` BLAKE3-256 digest of [cert] (excluding `cert.cert_digest`).
+///
+/// ## Params
+/// - [cert]: certificate to hash.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+compute_egraph_cert_digest(cert: EGraphCert) -> Digest {
+  body = writer_into_bytes(write_cert_body(writer_new(), cert));
+  hasher_new(#cert).write_str(egraph_cert_hash_tag()).write_bytes(body).finish
+}
+
+/// Returns `true` iff `cert.cert_digest` equals [compute_egraph_cert_digest] of [cert].
+verify_egraph_cert_digest(cert: EGraphCert) -> bool = digest_eq(
+  cert.cert_digest,
+  compute_egraph_cert_digest(cert),
+);
+
+/// Seals [cert] with its freshly computed canonical `cert_digest`.
+egraph_cert_with_computed_digest(cert: EGraphCert) -> EGraphCert = cert with {
+  cert_digest = compute_egraph_cert_digest(cert),
+};
+
+/// Encodes [cert] into its canonical deterministic binary wire representation.
+encode_egraph_cert(cert: EGraphCert) -> [int] {
+  w0 = writer_raw(writer_new(), cert_magic());
+  w1 = writer_raw(w0, u16_to_le_bytes(cert_wire_version()));
+  w2 = writer_tag(w1, kind_egraph_cert());
+  w3 = write_cert_body(w2, cert);
+  writer_into_bytes(writer_digest(w3, cert.cert_digest))
+}

@@ -1,0 +1,325 @@
+//! Exact outward-rounded rational elementary function enclosures for `sqrt`, `exp`, and `log` over
+//! [RatInterval].
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor/elem.rs (`sqrt`/`exp`/`log` half) 1-to-1. Every enclosure uses
+//! proved truncation remainder bounds, dynamic power-of-two normalization, and outward dyadic rounding so
+//! $lo \le f(x) \le hi$ holds over the real numbers in $O(1)$ per point.
+
+import verify.fptaylor.format.{rat_div_or_zero, rat_inv_pow2, rat_pow2};
+
+import verify.fptaylor.interval_base.{
+  RatInterval,
+  rat_iv_add,
+  rat_iv_from_i64,
+  rat_iv_mul,
+  round_down_if_wide,
+  round_up_if_wide,
+};
+
+import verify.fptaylor.model.{DomainViolErr, FpTaylorError};
+
+import num.rat.{Rat, rat_abs, rat_add, rat_is_negative, rat_is_positive, rat_mul, rat_one, rat_sub, rat_zero};
+
+import verify.codec_int.{
+  int_abs,
+  int_bit_len,
+  int_div_ceil,
+  int_div_floor,
+  rat_ceil_zed,
+  rat_cmp_int,
+  rat_den_zed,
+  rat_floor_zed,
+  rat_from_zed,
+  rat_new_zed,
+  rat_num_zed,
+  safe_shl,
+};
+
+/// Maximum binary half-exponent for dynamic `sqrt` normalization ($2^{-2048} \dots 2^{2048}$).
+///
+/// ## Returns
+/// Half-exponent cap `1024`.
+local max_sqrt_half_exp() -> int = 1024;
+
+/// Maximum binary shift for `log` normalization ($2^{-16384} \dots 2^{16384}$).
+///
+/// ## Returns
+/// Exponent cap `16384`.
+local max_log_exp() -> int = 16384;
+
+/// Normalized `sqrt` decomposition $r = r_{\text{norm}} \cdot 2^{2q}$ with $r_{\text{norm}} \in [1/2, 4)$.
+///
+/// ## Fields
+/// - [r_norm]: normalized argument in $[1/2, 4)$.
+/// - [q]: integer half-exponent such that $r = r_{\text{norm}} \cdot 2^{2q}$.
+struct NormSqrt { r_norm: Rat, q: int }
+
+/// Optional normalized `sqrt` decomposition.
+///
+/// ## Variants
+/// - [#none]: magnitude exceeded $2^{\pm 2048}$.
+/// - [#some(NormSqrt)]: valid normalized pair.
+type OptNormSqrt = #none | #some(NormSqrt);
+
+/// Fallible rational result returned by `sqrt` endpoint helpers.
+///
+/// ## Variants
+/// - [#ok(Rat)]: proved rational bound.
+/// - [#err(FpTaylorError)]: domain violation error.
+type RatRes = #ok(Rat) | #err(FpTaylorError);
+
+/// Fallible rational interval result returned by elementary enclosures.
+///
+/// ## Variants
+/// - [#ok(RatInterval)]: proved rational enclosure.
+/// - [#err(FpTaylorError)]: domain or division-by-zero error.
+type RatIvRes = #ok(RatInterval) | #err(FpTaylorError);
+
+/// Exact integer square root $\lfloor \sqrt{n} \rfloor$ for $n \ge 0$ via iterative Newton's method.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/elem.rs::int_isqrt`.
+///
+/// ## Params
+/// - [n]: integer operand (`<= 0` returns `0`).
+///
+/// ## Returns
+/// Exact floor integer square root $\lfloor \sqrt{n} \rfloor$.
+int_isqrt(n: int) -> int {
+  if n <= 0 { 0 } else {
+    // Seed Newton iteration at `2^ceil(bits/2) >= ceil(sqrt(n))` for monotone descent.
+    bits = int_bit_len(n);
+    half_raw = int_div_ceil(bits, 2) else #divByZero -> 0;
+    half = if half_raw > 65535 then 65535 else half_raw;
+    loop {
+      initial .x = safe_shl(1, half);
+      initial done = false;
+      while !done;
+      q = int_div_floor(n, x) else #divByZero -> 0;
+      next = int_div_floor(x + q, 2) else #divByZero -> 0;
+      if next >= x {
+        done' = true;
+      } else {
+        x' = next;
+      };
+    }.x
+  }
+}
+
+/// Normalizes positive [r] as $r = r_{\text{norm}} \cdot 2^{2q}$ with $r_{\text{norm}} \in [1/2, 4)$.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/elem.rs::normalize_sqrt_arg`.
+///
+/// ## Params
+/// - [r]: strictly positive rational argument.
+///
+/// ## Returns
+/// `#some(NormSqrt)` when $|q| \le 1024$, otherwise `#none`.
+normalize_sqrt_arg(r: Rat) -> OptNormSqrt {
+  mag = int_bit_len(rat_num_zed(r)) - int_bit_len(rat_den_zed(r));
+  // Floor-divide by 2 (identical to `div_euclid(2)`) so `mag - 2*q in {0, 1}`.
+  q = int_div_floor(mag, 2) else #divByZero -> 0;
+  if int_abs(q) > max_sqrt_half_exp() { #none } else {
+    shift2 = int_abs(q) * 2;
+    r_norm = if q >= 0 { rat_mul(r, rat_inv_pow2(shift2)) } else { rat_mul(r, rat_pow2(shift2)) };
+    #some(NormSqrt(r_norm:, q:))
+  }
+}
+
+/// Rescales [v] by $2^q$ for signed integer exponent [q].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/elem.rs::rescale_pow2`.
+///
+/// ## Params
+/// - [v]: rational value to scale.
+/// - [q]: signed binary exponent.
+///
+/// ## Returns
+/// Exact product $v \cdot 2^q$.
+rescale_pow2(v: Rat, q: int) -> Rat {
+  sh = int_abs(q);
+  if q >= 0 then rat_mul(v, rat_pow2(sh)) else rat_mul(v, rat_inv_pow2(sh))
+}
+
+/// Sound lower bound on $\sqrt{r}$ for $r \ge 0$ ($> 0$ for all $r \in [2^{-2048}, 2^{2048}]$).
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/elem.rs::rat_sqrt_lo`.
+///
+/// ## Params
+/// - [r]: non-negative rational endpoint.
+/// - [node]: owning DAG node id for error diagnostics.
+/// - [iv]: parent interval reported on domain violation.
+///
+/// ## Returns
+/// `#ok(lo)` with $lo \le \sqrt{r}$, or `#err(#domainViolation)` when out of normalization range.
+rat_sqrt_lo(r: Rat, node: int, iv: RatInterval) -> RatRes {
+  if !rat_is_positive(r) { #ok(rat_zero()) } else {
+    match normalize_sqrt_arg(r) {
+      #none -> #err(#domainViolation(DomainViolErr(op: "sqrt", node:, interval: iv))),
+      #some(norm) -> {
+        // Scale `r_norm` by `2^(2*48)` and take floor integer square root.
+        k = 48;
+        scaled = rat_floor_zed(rat_mul(norm.r_norm, rat_pow2(k * 2)));
+        s = int_isqrt(scaled);
+        base = rat_new_zed(s, safe_shl(1, k)) else #divByZero -> rat_zero();
+        #ok(rescale_pow2(base, norm.q))
+      },
+    }
+  }
+}
+
+/// Sound upper bound on $\sqrt{r}$ for $r \ge 0$.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/elem.rs::rat_sqrt_hi`.
+///
+/// ## Params
+/// - [r]: non-negative rational endpoint.
+/// - [node]: owning DAG node id for error diagnostics.
+/// - [iv]: parent interval reported on domain violation.
+///
+/// ## Returns
+/// `#ok(hi)` with $hi \ge \sqrt{r}$, or `#err(#domainViolation)` when out of normalization range.
+rat_sqrt_hi(r: Rat, node: int, iv: RatInterval) -> RatRes {
+  if !rat_is_positive(r) { #ok(rat_zero()) } else {
+    match normalize_sqrt_arg(r) {
+      #none -> #err(#domainViolation(DomainViolErr(op: "sqrt", node:, interval: iv))),
+      #some(norm) -> {
+        // Scale `r_norm` by `2^(2*48)`, take ceiling, and bump root when `s^2 < scaled`.
+        k = 48;
+        scaled = rat_ceil_zed(rat_mul(norm.r_norm, rat_pow2(k * 2)));
+        s0 = int_isqrt(scaled);
+        s = if s0 * s0 < scaled then s0 + 1 else s0;
+        base = rat_new_zed(s, safe_shl(1, k)) else #divByZero -> rat_zero();
+        #ok(rescale_pow2(base, norm.q))
+      },
+    }
+  }
+}
+
+/// Proved rational enclosure of $\exp(r)$ via argument halving and degree-12 Taylor polynomial.
+///
+/// Halves $r$ until $|t| \le 1/2$, encloses $\exp(t)$ with remainder $|R_{13}(t)| \le 2 |t|^{13} / 13!$,
+/// clamps the lower bound at $0$, and squares back in outward-rounded interval arithmetic. Mirrors
+/// `crates/zed-verify/src/fptaylor/elem.rs::exp_point`.
+///
+/// ## Params
+/// - [r]: exact rational exponent.
+///
+/// ## Returns
+/// Proved [RatInterval] enclosing $\exp(r)$.
+exp_point(r: Rat) -> RatInterval {
+  half = rat_inv_pow2(1);
+  // Halve `t` until `|t| <= 1/2` so `exp(t) < exp(1/2) < 2`.
+  red = loop {
+    initial .t = r;
+    initial .halvings = 0;
+    while rat_cmp_int(rat_abs(t), half) > 0;
+    t' = rat_mul(t, half);
+    halvings' = halvings + 1;
+  };
+  // Accumulate degree-12 Taylor partial sum `sum_{k=0}^{12} t^k / k!`.
+  ser = loop {
+    initial k = 1;
+    initial .sum = rat_one();
+    initial .term = rat_one();
+    while k <= 12;
+    k_rat = rat_from_zed(k);
+    next_t = rat_div_or_zero(rat_mul(term, red.t), k_rat);
+    term' = next_t;
+    sum' = rat_add(sum, next_t);
+    k' = k + 1;
+  };
+  // Bound Lagrange remainder: `|R_13(t)| <= 2 * |t|^13 / 13!`.
+  abs_t = rat_abs(red.t);
+  next_term = rat_div_or_zero(rat_mul(rat_abs(ser.term), abs_t), rat_from_zed(13));
+  rem = rat_mul(next_term, rat_from_zed(2));
+  lo0 = round_down_if_wide(rat_sub(ser.sum, rem));
+  lo = if rat_is_negative(lo0) then rat_zero() else lo0;
+  hi = round_up_if_wide(rat_add(ser.sum, rem));
+  // Square the interval `halvings` times to reconstruct `exp(r)`.
+  loop i {
+    initial .iv = RatInterval(lo:, hi:);
+    while i < red.halvings;
+    iv' = rat_iv_mul(iv, iv);
+  }.iv
+}
+
+/// Proved enclosure of $\ln(u) = 2 \operatorname{atanh}((u - 1) / (u + 1))$ for $u \in [3/4, 2]$.
+///
+/// Uses 14 odd terms ($j = 0 \dots 13$) and bounds the geometric tail by $2 |z|^{29} / (29 (1 - z^2))$.
+/// Mirrors `crates/zed-verify/src/fptaylor/elem.rs::log_near_one`.
+///
+/// ## Params
+/// - [u]: normalized rational in $[3/4, 2]$.
+///
+/// ## Returns
+/// Outward-rounded [RatInterval] enclosing $\ln(u)$.
+log_near_one(u: Rat) -> RatInterval {
+  one = rat_one();
+  z = rat_div_or_zero(rat_sub(u, one), rat_add(u, one));
+  z2 = rat_mul(z, z);
+  // Accumulate `sum_{j=0}^{13} z^(2j+1) / (2j+1)`.
+  ser = loop j {
+    initial .sum = rat_zero();
+    initial .pow = z;
+    while j < 14;
+    denom = rat_from_zed(2 * j + 1);
+    term = rat_div_or_zero(pow, denom);
+    sum' = rat_add(sum, term);
+    pow' = rat_mul(pow, z2);
+  };
+  // Since `|z| <= 1/3`, `1 - z^2 >= 8/9`, so tail `<= 2 * |z^29| / (29 * (1 - z^2))`.
+  two = rat_from_zed(2);
+  one_minus_z2 = rat_sub(one, z2);
+  rem_den = rat_mul(rat_from_zed(29), one_minus_z2);
+  rem = rat_div_or_zero(rat_mul(two, rat_abs(ser.pow)), rem_den);
+  center = rat_mul(two, ser.sum);
+  RatInterval(lo: round_down_if_wide(rat_sub(center, rem)), hi: round_up_if_wide(rat_add(center, rem)))
+}
+
+/// Proved rational enclosure of $\ln(r)$ for $r > 0$ via exact $r = 2^k \cdot m$ with $m \in [3/4, 3/2]$.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/elem.rs::log_point`.
+///
+/// ## Params
+/// - [r]: strictly positive rational argument.
+/// - [node]: owning DAG node id for error diagnostics.
+/// - [iv]: parent interval reported on domain violation.
+///
+/// ## Returns
+/// `#ok(RatInterval)` enclosing $\ln(r)$, or `#err(#domainViolation)` when $|\text{exp}| > 16384$.
+log_point(r: Rat, node: int, iv: RatInterval) -> RatIvRes {
+  if !rat_is_positive(r) { #err(#domainViolation(DomainViolErr(op: "log", node:, interval: iv))) } else {
+    raw_k = int_bit_len(rat_num_zed(r)) - int_bit_len(rat_den_zed(r));
+    if int_abs(raw_k) > max_log_exp() {
+      #err(#domainViolation(DomainViolErr(op: "log", node:, interval: iv)))
+    } else {
+      s = int_abs(raw_k);
+      m0 = if raw_k >= 0 then rat_mul(r, rat_inv_pow2(s)) else rat_mul(r, rat_pow2(s));
+      three_quarters = rat_new_zed(3, 4) else #divByZero -> rat_zero();
+      three_halves = rat_new_zed(3, 2) else #divByZero -> rat_zero();
+      two = rat_from_zed(2);
+      half = rat_inv_pow2(1);
+      // Adjust `(m, k)` into `[3/4, 3/2]` using exact shifts by 2.
+      st1 = loop {
+        initial .m = m0;
+        initial .k = raw_k;
+        while rat_cmp_int(m, three_halves) > 0;
+        m' = rat_mul(m, half);
+        k' = k + 1;
+      };
+      st2 = loop {
+        initial .m = st1.m;
+        initial .k = st1.k;
+        while rat_cmp_int(m, three_quarters) < 0;
+        m' = rat_mul(m, two);
+        k' = k - 1;
+      };
+      ln_m = log_near_one(st2.m);
+      if st2.k == 0 { #ok(ln_m) } else {
+        ln2 = log_near_one(two);
+        k_iv = rat_iv_from_i64(st2.k);
+        #ok(rat_iv_add(ln_m, rat_iv_mul(k_iv, ln2)))
+      }
+    }
+  }
+}

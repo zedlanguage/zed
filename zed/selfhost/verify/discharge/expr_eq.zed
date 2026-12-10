@@ -1,0 +1,68 @@
+//! Strictly iterative structural equality and slice membership helpers over [ProofVal] and [ProofExpr].
+//!
+//! Mirrors: crates/zed-verify/src/discharge/expr_util.rs (structural equality helpers), delegating directly
+//! to live `verify.proof_kernel.expr_ops.{val_eq, expr_eq}` with zero duplicated traversal logic.
+
+import verify.discharge.expr_ops.{default_proof_expr, default_proof_val};
+
+import verify.proof_kernel.expr.{ProofExpr, ProofVal};
+
+import verify.proof_kernel.expr_ops.{expr_eq, val_eq};
+
+/// Strictly iterative structural equality over [ProofVal] trees in $O(|a| + |b|)$ time.
+///
+/// ## Params
+/// - [a]: left ground value.
+/// - [b]: right ground value.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are structurally identical.
+proof_val_eq(a: ProofVal, b: ProofVal) -> bool = val_eq(a, b);
+
+/// Strictly iterative structural equality over [ProofExpr] trees in $O(|a| + |b|)$ time.
+///
+/// ## Params
+/// - [a]: left expression tree.
+/// - [b]: right expression tree.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are structurally identical.
+proof_expr_eq(a: ProofExpr, b: ProofExpr) -> bool = expr_eq(a, b);
+
+/// Checks whether [target] equals any element of expression array [exprs].
+///
+/// ## Params
+/// - [exprs]: expression slice to scan.
+/// - [target]: target expression to search for.
+///
+/// ## Returns
+/// `true` iff some element of [exprs] equals [target] under [proof_expr_eq].
+expr_list_contains(exprs: [ProofExpr], target: ProofExpr) -> bool {
+  loop i {
+    initial .found = false;
+    while i < exprs.len && !found;
+    el: ProofExpr = exprs[i] else #outOfBounds -> default_proof_expr();
+    if proof_expr_eq(el, target) {
+      found' = true;
+    };
+  }.found
+}
+
+/// Checks whether [target] equals any element of value array [vals].
+///
+/// ## Params
+/// - [vals]: ground value slice to scan.
+/// - [target]: target value to search for.
+///
+/// ## Returns
+/// `true` iff some element of [vals] equals [target] under [proof_val_eq].
+val_list_contains(vals: [ProofVal], target: ProofVal) -> bool {
+  loop i {
+    initial .found = false;
+    while i < vals.len && !found;
+    el: ProofVal = vals[i] else #outOfBounds -> default_proof_val();
+    if proof_val_eq(el, target) {
+      found' = true;
+    };
+  }.found
+}

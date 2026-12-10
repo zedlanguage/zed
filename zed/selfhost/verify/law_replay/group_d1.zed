@@ -1,0 +1,430 @@
+//! Group D1 law replay (Laws 19-20): `EmptySingletonFam` and `DiscardFamFusion`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_d1.rs
+//!
+//! Implements Law 19 (`replay_empty_singleton_fam`) directly and delegates Law 20
+//! (`replay_discard_fam_fusion`) to `group_d1_discard` so every module stays well below 500 LOC.
+
+import verify.law_replay.error.{LawReplayContext};
+
+import verify.law_replay.group_d1_discard.{replay_discard_fam_fusion_impl};
+
+import verify.law_replay.group_util.{node_is_prim, node_opt};
+
+import verify.law_replay.guards.{value_non_atom_pure};
+
+import verify.law_replay.guards_core.{const_i64, static_failure_atom};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_mark_covered,
+  replay_batch_mark_dead,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of, replay_index_producer};
+
+import verify.law_replay.index_emit.{collect_prim_nodes, node_span, replay_batch_emit_const};
+
+import verify.law_replay.keypath.{
+  EmitSite,
+  const_val_eq,
+  emit_site_before,
+  node_inputs_arr,
+  node_outputs_arr,
+};
+
+import verify.law_replay.monoid.{static_empty_collection};
+
+import verify.law_replay.prim_eq.{prim_op_eq};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs};
+
+import zir.ir_ops.{PrimOp};
+
+/// Replacement value paired with updated module and batch state.
+///
+/// ## Fields
+/// - [st]: Updated [BatchModOut].
+/// - [vid]: Replacement `ValueId`.
+struct SmallFamOut { st: BatchModOut, vid: int }
+
+/// Law 19 (`EmptySingletonFam`): Empty and singleton family length, lookup, and union/concat identity
+/// simplifications.
+///
+/// Mirrors `group_d1::replay_empty_singleton_fam`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [ctx]: Active [LawReplayContext] supplying optional `#notFound` atom.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_empty_singleton_fam(
+  m: ZirModule,
+  idx: ReplayIndex,
+  ctx: LawReplayContext,
+  b: ReplayBatch,
+) -> BatchModOut {
+  ops: [PrimOp] = [#arrayLen, #mapLen, #setLen, #arrayConcat, #seqConcat, #setUnion, #mapGet, #arrayGet];
+  loop oi {
+    initial st = BatchModOut(batch: b, module: m);
+    while oi < ops.len;
+    op = ops[oi] else #outOfBounds -> #arrayLen;
+    cands = collect_prim_nodes(st.module, st.batch, op);
+    st' = loop ci {
+      initial cur = st;
+      while ci < cands.len;
+      cand = cands[ci] else #outOfBounds -> (-1, -1);
+      (rid, nid) = cand;
+      cur' = if replay_batch_can_fire_one(cur.batch, nid) {
+        try_empty_singleton_one(cur, idx, ctx, rid, nid, op)
+      } else { cur };
+      cur
+    };
+    st
+  }
+}
+
+/// Law 20 (`DiscardFamFusion`): `discard(fam(D, g), p) == fam({k in D | p(k)}, g)`.
+///
+/// Mirrors `group_d1::replay_discard_fam_fusion`, delegating to `group_d1_discard`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_discard_fam_fusion(
+  m: ZirModule,
+  idx: ReplayIndex,
+  b: ReplayBatch,
+) -> BatchModOut = replay_discard_fam_fusion_impl(m, idx, b);
+
+/// Attempts Law 19 simplification on one matched node [nid] carrying primitive [op].
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [ctx]: Active [LawReplayContext].
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Matched `NodeId`.
+/// - [op]: Primitive opcode of [nid].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local try_empty_singleton_one(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  ctx: LawReplayContext,
+  rid: int,
+  nid: int,
+  op: PrimOp,
+) -> BatchModOut {
+  inputs = node_inputs_arr(st.module, nid);
+  outputs = node_outputs_arr(st.module, nid);
+  if outputs.len != 1 { st } else {
+    site = emit_site_before(rid, nid, node_span(st.module, nid));
+    match simplify_empty_singleton(st, idx, ctx, site, op, inputs) {
+      #none -> st,
+      #some(repl) -> {
+        out0 = outputs[0] else #outOfBounds -> -1;
+        b1 = replay_batch_mark_dead(replay_batch_substitute(repl.st.batch, out0, repl.vid), nid);
+        BatchModOut(batch: replay_batch_mark_covered(b1, nid), module: repl.st.module)
+      },
+    }
+  }
+}
+
+/// Dispatches Law 19 simplification for [op] and its operand list [inputs].
+///
+/// Mirrors `group_d1::simplify_empty_singleton`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [ctx]: Active [LawReplayContext].
+/// - [site]: Emission [EmitSite].
+/// - [op]: Primitive opcode.
+/// - [inputs]: Node input `ValueId` array.
+///
+/// ## Returns
+/// `#some(SmallFamOut)` or `#none`.
+local simplify_empty_singleton(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  ctx: LawReplayContext,
+  site: EmitSite,
+  op: PrimOp,
+  inputs: [int],
+) -> #some(SmallFamOut) | #none = match op {
+  #arrayLen -> if inputs.len == 1 {
+    simplify_small_len(st, idx, site, op, inputs[0] else #outOfBounds -> -1)
+  } else { #none },
+  #mapLen -> if inputs.len == 1 {
+    simplify_small_len(st, idx, site, op, inputs[0] else #outOfBounds -> -1)
+  } else { #none },
+  #setLen -> if inputs.len == 1 {
+    simplify_small_len(st, idx, site, op, inputs[0] else #outOfBounds -> -1)
+  } else { #none },
+  #arrayConcat -> simplify_binary_wrapper(st, idx, op, inputs),
+  #seqConcat -> simplify_binary_wrapper(st, idx, op, inputs),
+  #setUnion -> simplify_binary_wrapper(st, idx, op, inputs),
+  #mapGet -> if inputs.len == 2 {
+    in0 = inputs[0] else #outOfBounds -> -1;
+    in1 = inputs[1] else #outOfBounds -> -1;
+    simplify_small_map_get(st, idx, ctx, site, in0, in1)
+  } else { #none },
+  #arrayGet -> if inputs.len == 2 {
+    in0 = inputs[0] else #outOfBounds -> -1;
+    in1 = inputs[1] else #outOfBounds -> -1;
+    simplify_singleton_array_get(st, idx, in0, in1)
+  } else { #none },
+  _ -> #none,
+};
+
+/// Wraps [simplify_empty_binary_coll] after validating binary operand arity.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [op]: Binary collection primitive (`#arrayConcat`, `#seqConcat`, or `#setUnion`).
+/// - [inputs]: Operand list.
+///
+/// ## Returns
+/// `#some(SmallFamOut)` or `#none`.
+local simplify_binary_wrapper(st: BatchModOut, idx: ReplayIndex, op: PrimOp, inputs: [int]) -> #some(
+  SmallFamOut,
+)
+  | #none = if inputs.len != 2 { #none } else {
+  lhs = inputs[0] else #outOfBounds -> -1;
+  rhs = inputs[1] else #outOfBounds -> -1;
+  match simplify_empty_binary_coll(st.module, idx, st.batch, op, lhs, rhs) {
+    #none -> #none,
+    #some(vid) -> #some(SmallFamOut(st:, vid:)),
+  }
+};
+
+/// Simplifies `[x][0]` to `x` for a singleton literal `ArrayMake`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [arr_val]: Array operand `ValueId`.
+/// - [idx_val]: Index operand `ValueId`.
+///
+/// ## Returns
+/// `#some(SmallFamOut)` or `#none`.
+local simplify_singleton_array_get(st: BatchModOut, idx: ReplayIndex, arr_val: int, idx_val: int) -> #some(
+  SmallFamOut,
+)
+  | #none = match replay_index_producer(idx, arr_val) {
+  #none -> #none,
+  #some(prod) -> if !node_is_prim(st.module, prod, #arrayMake) { #none } else {
+    match zir_node_inputs(st.module, prod) {
+      #none -> #none,
+      #some(elems) -> {
+        is_zero = match const_i64(st.module, idx, idx_val) { #some(v) -> v == 0, #none -> false };
+        if elems.len == 1 && is_zero {
+          e0 = elems[0] else #outOfBounds -> -1;
+          #some(SmallFamOut(st:, vid: replay_batch_resolve(st.batch, e0)))
+        } else { #none }
+      },
+    }
+  },
+};
+
+/// Checks whether surviving operand [vid] is non-atom and typed appropriately for binary op [op].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [op]: Binary collection primitive.
+/// - [vid]: Surviving operand `ValueId`.
+///
+/// ## Returns
+/// `true` when [vid] can safely replace the binary expression.
+local surviving_coll_ok(m: ZirModule, idx: ReplayIndex, op: PrimOp, vid: int) -> bool = static_failure_atom(
+  m,
+  idx,
+  vid,
+) is #none
+  && match zir_edge_fact(m, vid) {
+    #none -> false,
+    #some(f) -> if op is #arrayConcat || op is #seqConcat {
+      match f.ty { #array(_) -> true, _ -> false }
+    } else { match f.ty { #set(_) -> true, _ -> false } },
+  };
+
+/// Tests whether [vid] is a statically empty collection constructed by [expected].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [vid]: Candidate collection `ValueId`.
+/// - [expected]: Expected constructor [PrimOp].
+///
+/// ## Returns
+/// `true` on an exact empty constructor match.
+local is_empty_of(
+  m: ZirModule,
+  idx: ReplayIndex,
+  vid: int,
+  expected: PrimOp,
+) -> bool = match static_empty_collection(m, idx, vid) {
+  #none -> false,
+  #some(op) -> prim_op_eq(op, expected),
+};
+
+/// Simplifies `empty ++ x == x` and `x ++ empty == x` for arrays, sequences, and sets.
+///
+/// Mirrors `group_d1::simplify_empty_binary_coll`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [b]: Active [ReplayBatch].
+/// - [op]: Binary collection primitive.
+/// - [lhs]: Left operand `ValueId`.
+/// - [rhs]: Right operand `ValueId`.
+///
+/// ## Returns
+/// `#some(resolved_vid)` or `#none`.
+local simplify_empty_binary_coll(
+  m: ZirModule,
+  idx: ReplayIndex,
+  b: ReplayBatch,
+  op: PrimOp,
+  lhs: int,
+  rhs: int,
+) -> #some(int) | #none {
+  expected: PrimOp = match op { #arrayConcat -> #arrayMake, #seqConcat -> #seqMake, _ -> #setMake };
+  if is_empty_of(m, idx, lhs, expected) && surviving_coll_ok(m, idx, op, rhs) {
+    #some(replay_batch_resolve(b, rhs))
+  } else if is_empty_of(m, idx, rhs, expected) && surviving_coll_ok(m, idx, op, lhs) {
+    #some(replay_batch_resolve(b, lhs))
+  } else { #none }
+}
+
+/// Simplifies `len` of an empty or singleton literal `ArrayMake`, `SetMake`, or `MapMake`.
+///
+/// Mirrors `group_d1::simplify_small_len`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [site]: Emission [EmitSite].
+/// - [op]: Length primitive opcode.
+/// - [coll]: Collection operand `ValueId`.
+///
+/// ## Returns
+/// `#some(SmallFamOut)` or `#none`.
+local simplify_small_len(st: BatchModOut, idx: ReplayIndex, site: EmitSite, op: PrimOp, coll: int) -> #some(
+  SmallFamOut,
+)
+  | #none {
+  m = st.module;
+  match replay_index_producer(idx, coll) {
+    #none -> #none,
+    #some(prod) -> match (node_opt(m, prod), zir_node_inputs(m, prod)) {
+      (#some(p_node), #some(p_in)) -> {
+        count = match (op, p_node.kind) {
+          (#arrayLen, #prim(#arrayMake)) -> if p_in.len <= 1 then p_in.len else -1,
+          (#setLen, #prim(#setMake)) -> if p_in.len <= 1 then p_in.len else -1,
+          (#mapLen, #prim(#mapMake)) -> if p_in.len <= 2 && p_in.len mod 2 == 0 then p_in.len div 2 else -1,
+          _ -> -1,
+        };
+        if count < 0 { #none } else {
+          pure_ok = loop i {
+            initial ok = true;
+            while i < p_in.len && ok;
+            ok' = value_non_atom_pure(m, idx, p_in[i] else #outOfBounds -> -1);
+            ok
+          };
+          if !pure_ok { #none } else {
+            em = replay_batch_emit_const(st.batch, m, site, #int(count), edge_fact_typed(#int));
+            #some(SmallFamOut(st: BatchModOut(batch: em.batch, module: em.module), vid: em.vid))
+          }
+        }
+      },
+      _ -> #none,
+    },
+  }
+}
+
+/// Simplifies `MapGet` on an empty or singleton literal `MapMake`.
+///
+/// Mirrors `group_d1::simplify_small_map_get`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [ctx]: Active [LawReplayContext] providing `#notFound`.
+/// - [site]: Emission [EmitSite].
+/// - [map_val]: Map operand `ValueId`.
+/// - [key]: Lookup key `ValueId`.
+///
+/// ## Returns
+/// `#some(SmallFamOut)` or `#none`.
+local simplify_small_map_get(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  ctx: LawReplayContext,
+  site: EmitSite,
+  map_val: int,
+  key: int,
+) -> #some(SmallFamOut) | #none {
+  m = st.module;
+  match replay_index_producer(idx, map_val) {
+    #none -> #none,
+    #some(prod) -> if !node_is_prim(m, prod, #mapMake) { #none } else {
+      match zir_node_inputs(m, prod) {
+        #none -> #none,
+        #some(pairs) -> if pairs.len == 0 {
+          match ctx.not_found_atom {
+            #none -> #none,
+            #some(sym) -> if value_non_atom_pure(m, idx, key) {
+              em = replay_batch_emit_const(st.batch, m, site, #atom(sym), edge_fact_typed(#atomSym(sym)));
+              #some(SmallFamOut(st: BatchModOut(batch: em.batch, module: em.module), vid: em.vid))
+            } else { #none },
+          }
+        } else if pairs.len == 2 {
+          p0 = pairs[0] else #outOfBounds -> -1;
+          p1 = pairs[1] else #outOfBounds -> -1;
+          if value_non_atom_pure(m, idx, key)
+            && value_non_atom_pure(m, idx, p0)
+            && same_key_value(m, idx, p0, key) {
+            #some(SmallFamOut(st:, vid: replay_batch_resolve(st.batch, p1)))
+          } else { #none }
+        } else { #none },
+      }
+    },
+  }
+}
+
+/// Returns `true` iff [a] and [b] are the same SSA value or identical constant literals.
+///
+/// Mirrors `group_d1::same_key_value`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Pre-step [ReplayIndex].
+/// - [a]: Left key `ValueId`.
+/// - [b]: Right key `ValueId`.
+///
+/// ## Returns
+/// `true` when statically equal.
+local same_key_value(m: ZirModule, idx: ReplayIndex, a: int, b: int) -> bool = a == b
+  || match (replay_index_const_of(idx, m, a), replay_index_const_of(idx, m, b)) {
+    (#some(ca), #some(cb)) -> const_val_eq(ca, cb),
+    _ -> false,
+  };

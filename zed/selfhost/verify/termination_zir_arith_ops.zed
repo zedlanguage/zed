@@ -1,0 +1,230 @@
+//! Exact `i64` interval arithmetic evaluator and unconditional heap-allocation classifier for `@preallocated`
+//! ZIR-bound verification (`design/05-01`).
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_arith.rs
+
+import verify.codec_int.{int_abs, int_max, int_min, safe_shl, safe_shr};
+
+import verify.termination_zir_arith.{
+  I64Bound,
+  OptI64Bound,
+  ValI64BoundEntry,
+  i64_bounds_get,
+  i64_max_val,
+  i64_min_val,
+  int_fits_i64,
+};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.ir_ops.{PrimOp};
+
+/// Merges two parameter-dependency arrays [a] and [b] without duplicates.
+local merge_param_deps(a: [int], b: [int]) -> [int] {
+  loop i {
+    initial .out = a;
+    while i < b.len;
+    p = get_int(b, i, 0);
+    if !contains_int(out, p) {
+      out' = out.push(p);
+    };
+  }.out
+}
+
+/// Wraps `(lo, hi)` into [OptI64Bound] iff both endpoints fit in signed 64-bit `i64`.
+local fit_i64_bound(lo: int, hi: int, deps: [int]) -> OptI64Bound {
+  def_b = I64Bound(lo: 0, hi: 0, param_deps: []);
+  if int_fits_i64(lo) && int_fits_i64(hi) {
+    OptI64Bound(has: true, val: I64Bound(lo:, hi:, param_deps: deps))
+  } else { OptI64Bound(has: false, val: def_b) }
+}
+
+/// Evaluates bounded exact integer exponentiation interval for `Pow` (`0 <= b0 <= b1 <= 62`).
+local eval_pow_i64(a0: int, a1: int, b0: int, b1: int, deps: [int]) -> OptI64Bound {
+  def_b = I64Bound(lo: 0, hi: 0, param_deps: []);
+  if b0 >= 0 && b1 <= 62 {
+    mag = int_max(int_abs(a0), int_abs(a1));
+    lim = i64_max_val() + 1;
+    pw = loop i {
+      initial .acc = 1;
+      initial .over = false;
+      while i < b1 && !over;
+      nxt = acc * mag;
+      if nxt > lim {
+        over' = true;
+      } else {
+        acc' = nxt;
+      };
+    };
+    if pw.over { OptI64Bound(has: false, val: def_b) } else {
+      top = pw.acc;
+      lo = if a0 < 0 && b1 >= 1 then -top else 0;
+      fit_i64_bound(lo, int_max(top, 1), deps)
+    }
+  } else { OptI64Bound(has: false, val: def_b) }
+}
+
+/// Evaluates an exact `i64` result interval for binary exact-integer [op] on intervals `[a0..=a1]` and
+/// `[b0..=b1]`, checking `i64` fit without trusting output `EdgeFact`s.
+local eval_binary_i64(op: PrimOp, a0: int, a1: int, b0: int, b1: int, deps: [int]) -> OptI64Bound {
+  def_b = I64Bound(lo: 0, hi: 0, param_deps: []);
+  match op {
+    #add -> fit_i64_bound(a0 + b0, a1 + b1, deps),
+    #sub -> fit_i64_bound(a0 - b1, a1 - b0, deps),
+    #mul -> {
+      p1 = a0 * b0;
+      p2 = a0 * b1;
+      p3 = a1 * b0;
+      p4 = a1 * b1;
+      lo = int_min(int_min(p1, p2), int_min(p3, p4));
+      hi = int_max(int_max(p1, p2), int_max(p3, p4));
+      fit_i64_bound(lo, hi, deps)
+    },
+    #div -> if b0 >= 1 { fit_i64_bound(int_min(a0, 0), int_max(a1, 0), deps) } else if b1 <= -1 {
+      fit_i64_bound(int_min(-a1, 0), int_max(-a0, 0), deps)
+    } else { OptI64Bound(has: false, val: def_b) },
+    #mod -> if b0 >= 1 {
+      m = b1 - 1;
+      fit_i64_bound(-m, m, deps)
+    } else if b1 <= -1 {
+      m = -b0 - 1;
+      fit_i64_bound(-m, m, deps)
+    } else { OptI64Bound(has: false, val: def_b) },
+    #shl -> if b0 >= 0 && b1 <= 62 {
+      lo = int_min(safe_shl(a0, b0), safe_shl(a0, b1));
+      hi = int_max(safe_shl(a1, b0), safe_shl(a1, b1));
+      fit_i64_bound(lo, hi, deps)
+    } else { OptI64Bound(has: false, val: def_b) },
+    #shr -> if b0 >= 0 {
+      s0 = int_min(b0, 63);
+      s1 = int_min(b1, 63);
+      lo = int_min(safe_shr(a0, s0), safe_shr(a0, s1));
+      hi = int_max(safe_shr(a1, s0), safe_shr(a1, s1));
+      OptI64Bound(has: true, val: I64Bound(lo:, hi:, param_deps: deps))
+    } else { OptI64Bound(has: false, val: def_b) },
+    #bitAnd -> OptI64Bound(has: true, val: I64Bound(lo: i64_min_val(), hi: i64_max_val(), param_deps: deps)),
+    #bitOr -> OptI64Bound(has: true, val: I64Bound(lo: i64_min_val(), hi: i64_max_val(), param_deps: deps)),
+    #bitXor -> OptI64Bound(has: true, val: I64Bound(lo: i64_min_val(), hi: i64_max_val(), param_deps: deps)),
+    _ -> eval_pow_i64(a0, a1, b0, b1, deps),
+  }
+}
+
+/// Evaluates an exact `i64` result interval for `op(inputs)` strictly from the inputs' proved `i64` intervals
+/// in [bounds].
+///
+/// ## Params
+/// - [op]: exact arithmetic or bitwise primitive op.
+/// - [inputs]: operand SSA value ids.
+/// - [bounds]: tracked value-to-`I64Bound` entries.
+///
+/// ## Returns
+/// [OptI64Bound] containing the proved output interval, or `has: false`.
+eval_exact_i64_arith(op: PrimOp, inputs: [int], bounds: [ValI64BoundEntry]) -> OptI64Bound {
+  def_b = I64Bound(lo: 0, hi: 0, param_deps: []);
+  if inputs.len == 0 { OptI64Bound(has: false, val: def_b) } else {
+    oa = i64_bounds_get(bounds, get_int(inputs, 0, -1));
+    if !oa.has { OptI64Bound(has: false, val: def_b) } else {
+      a = oa.val;
+      match op {
+        #neg -> fit_i64_bound(-a.hi, -a.lo, a.param_deps),
+        #bitNot -> OptI64Bound(
+          has: true,
+          val: I64Bound(lo: -a.hi - 1, hi: -a.lo - 1, param_deps: a.param_deps),
+        ),
+        #abs -> {
+          hi = int_max(int_abs(a.lo), int_abs(a.hi));
+          lo = if a.lo >= 0 then a.lo else if a.hi <= 0 then -a.hi else 0;
+          fit_i64_bound(lo, hi, a.param_deps)
+        },
+        _ -> if inputs.len < 2 { OptI64Bound(has: false, val: def_b) } else {
+          ob = i64_bounds_get(bounds, get_int(inputs, 1, -1));
+          if !ob.has { OptI64Bound(has: false, val: def_b) } else {
+            deps = merge_param_deps(a.param_deps, ob.val.param_deps);
+            eval_binary_i64(op, a.lo, a.hi, ob.val.lo, ob.val.hi, deps)
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Classifies unconditional heap-allocating aggregate, collection, and bytes primitive ops.
+local prim_allocates_collection(op: PrimOp) -> bool = match op {
+  #boxAllocZeroed -> true,
+  #arrayMake -> true,
+  #arrayPush -> true,
+  #arrayPop -> true,
+  #arraySet -> true,
+  #arraySlice -> true,
+  #arrayConcat -> true,
+  #recordMake -> true,
+  #recordWith(_) -> true,
+  #atomWrap(_) -> true,
+  #mapMake -> true,
+  #mapSet -> true,
+  #mapRemove -> true,
+  #mapKeys -> true,
+  #mapValues -> true,
+  #mapInverse -> true,
+  #mapImage -> true,
+  #setMake -> true,
+  #setInsert -> true,
+  #setRemove -> true,
+  #setUnion -> true,
+  #setInter -> true,
+  #setDiff -> true,
+  #bytesMake -> true,
+  #bytesSlice -> true,
+  #bytesConcat -> true,
+  _ -> false,
+};
+
+/// Classifies unconditional heap-allocating string, cast, range, morphism, sequence, and join primitive ops.
+local prim_allocates_str_or_seq(op: PrimOp) -> bool = match op {
+  #strFromCodepoint -> true,
+  #strCharAt -> true,
+  #strSlice -> true,
+  #strBytes -> true,
+  #strFromBytes -> true,
+  #castToInt -> true,
+  #castToStr -> true,
+  #castF32ToStr -> true,
+  #strCodepoints -> true,
+  #strSplit -> true,
+  #strLower -> true,
+  #strUpper -> true,
+  #strTrim -> true,
+  #rangeMake(_) -> true,
+  #rangeMakeOpen -> true,
+  #rangeSlice -> true,
+  #reindex -> true,
+  #group -> true,
+  #discard -> true,
+  #classes -> true,
+  #seqMake -> true,
+  #seqConcat -> true,
+  #seqSlice -> true,
+  #seqSliceByKey -> true,
+  #seqSort -> true,
+  #seqChunkBy -> true,
+  #seqOrderedValues -> true,
+  #prefixScan -> true,
+  #join3 -> true,
+  #joinDiff -> true,
+  #joinNWay -> true,
+  _ -> false,
+};
+
+/// Classifies unconditional heap-allocating ZIR primitive ops (including Value-Hole TRMC `#boxAllocZeroed`
+/// and all string, cast, collection, sequence, and join constructors across all 109 live `PrimOp` variants).
+///
+/// ## Params
+/// - [op]: primitive ZIR op.
+/// - [arity]: number of input operands.
+///
+/// ## Returns
+/// `true` iff [op] allocates heap memory unconditionally.
+prim_allocates_heap(op: PrimOp, arity: int) -> bool = match op {
+  #tupleMake -> arity > 0,
+  _ -> prim_allocates_collection(op) || prim_allocates_str_or_seq(op),
+};

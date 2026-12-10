@@ -1,0 +1,358 @@
+//! RVSDG node/region emitters and matched-node query helpers for `ReplayBatch`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/index.rs
+//!
+//! Implements `emit_node`, `emit_const`, `emit_prim`, `emit_apply_indirect`, `create_region`, `emit_lambda`,
+//! `collect_prim_nodes`, `collect_theta_nodes`, `node_span`, and `set_region_results`.
+
+import span.types.{Span};
+
+import verify.law_replay.index_batch.{ReplayBatch};
+
+import verify.law_replay.keypath.{EmitSite, empty_span};
+
+import verify.law_replay.prim_eq.{prim_op_eq};
+
+import zir.arr.{concat_ints};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Node, Region, RegionKind, ValueDef, ZirModule};
+
+import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp};
+
+/// Result returned when emitting a multi-output RVSDG node via [replay_batch_emit_node].
+///
+/// ## Fields
+/// - [batch]: Updated [ReplayBatch].
+/// - [module]: Updated [ZirModule].
+/// - [nid]: Newly allocated `NodeId`.
+/// - [outs]: Newly allocated output `ValueId` list.
+struct EmitNodeOut { batch: ReplayBatch, module: ZirModule, nid: int, outs: [int] }
+
+/// Result returned when emitting a single-output RVSDG node (`const`, `prim`, `apply`, `lambda`).
+///
+/// ## Fields
+/// - [batch]: Updated [ReplayBatch].
+/// - [module]: Updated [ZirModule].
+/// - [nid]: Newly allocated `NodeId`.
+/// - [vid]: Single newly allocated output `ValueId`.
+struct EmitValOut { batch: ReplayBatch, module: ZirModule, nid: int, vid: int }
+
+/// Result returned when allocating a fresh region via [replay_batch_create_region].
+///
+/// ## Fields
+/// - [batch]: Updated [ReplayBatch].
+/// - [module]: Updated [ZirModule].
+/// - [rid]: Newly allocated `RegionId`.
+/// - [params]: Parameter `ValueId` list created for [rid].
+struct CreateRegionOut { batch: ReplayBatch, module: ZirModule, rid: int, params: [int] }
+
+/// Updates `xs[idx]` linearly at `RC=1` without retaining an alias on `#outOfBounds`.
+///
+/// ## Params
+/// - [xs]: Owned [Region] array.
+/// - [idx]: Target slot index.
+/// - [val]: Replacement [Region].
+///
+/// ## Returns
+/// Updated [Region] array.
+set_region_slot(xs: [Region], idx: int, val: Region) -> [Region] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Emits a new RVSDG node at [site] with [kind], [inputs], and output [out_facts].
+///
+/// Mirrors `ReplayBatch::emit_node`.
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [m]: Active [ZirModule].
+/// - [site]: Target region, optional anchor, and source span.
+/// - [kind]: RVSDG [NodeKind].
+/// - [inputs]: Input `ValueId` slice.
+/// - [out_facts]: Output [EdgeFact] slice.
+///
+/// ## Returns
+/// [EmitNodeOut] with updated batch, module, `NodeId`, and output `ValueId`s.
+replay_batch_emit_node(
+  b: ReplayBatch,
+  m: ZirModule,
+  site: EmitSite,
+  kind: NodeKind,
+  inputs: [int],
+  out_facts: [EdgeFact],
+) -> EmitNodeOut {
+  in_start = m.value_pool.len;
+  vp1 = concat_ints(m.value_pool, inputs);
+  in_span = IdSpan(start: in_start, len: inputs.len);
+  nid = m.nodes.len;
+  out_start = vp1.len;
+  // Allocate one ValueDef + EdgeFact + value_pool slot per output edge.
+  ost = loop i {
+    initial vals = m.values;
+    initial facts = m.edge_facts;
+    initial vp = vp1;
+    initial outs: [int] = [];
+    while i < out_facts.len;
+    ef = out_facts[i] else #outOfBounds -> edge_fact_unknown();
+    vid = vals.len;
+    vals' = vals.push(ValueDef(region: site.region, origin: #nodeOutput(nid, i), name: #none));
+    facts' = facts.push(ef);
+    vp' = vp.push(vid);
+    outs' = outs.push(vid);
+    {
+      .vals = vals;
+      .facts = facts;
+      .vp = vp;
+      .outs = outs;
+    }
+  };
+  out_span = IdSpan(start: out_start, len: ost.outs.len);
+  new_node = Node(region: site.region, kind:, inputs: in_span, outputs: out_span);
+  // Queue anchored insertion or append directly to the region node array.
+  place = match site.anchor {
+    #some(anc) -> {
+      .regs = m.regions;
+      .ins = b.insert_before.push((site.region, anc, nid));
+    },
+    #none -> {
+      regs1 = if site.region >= 0 && site.region < m.regions.len {
+        reg = m.regions[site.region] else #outOfBounds -> default_region();
+        set_region_slot(m.regions, site.region, reg with { nodes = reg.nodes.push(nid) })
+      } else { m.regions };
+      {
+        .regs = regs1;
+        .ins = b.insert_before;
+      }
+    },
+  };
+  next_m = m with {
+    regions = place.regs,
+    nodes = m.nodes.push(new_node),
+    node_spans = m.node_spans.push(site.span),
+    values = ost.vals,
+    edge_facts = ost.facts,
+    value_pool = ost.vp,
+  };
+  next_b = b with { insert_before = place.ins, emitted_nodes = b.emitted_nodes.push(nid) };
+  EmitNodeOut(batch: next_b, module: next_m, nid:, outs: ost.outs)
+}
+
+/// Emits a constant literal node `#const(val)` at [site] with [fact].
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [m]: Active [ZirModule].
+/// - [site]: Target [EmitSite].
+/// - [val]: Constant literal [ConstVal].
+/// - [fact]: Output [EdgeFact].
+///
+/// ## Returns
+/// [EmitValOut] carrying updated state, `NodeId`, and output `ValueId`.
+replay_batch_emit_const(
+  b: ReplayBatch,
+  m: ZirModule,
+  site: EmitSite,
+  val: ConstVal,
+  fact: EdgeFact,
+) -> EmitValOut {
+  cid = m.consts.len;
+  m1 = m with { consts = m.consts.push(val) };
+  em = replay_batch_emit_node(b, m1, site, #constVal(cid), [], [fact]);
+  vid = em.outs[0] else #outOfBounds -> -1;
+  EmitValOut(batch: em.batch, module: em.module, nid: em.nid, vid:)
+}
+
+/// Emits a single-output primitive operation node `#prim(op)` at [site].
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [m]: Active [ZirModule].
+/// - [site]: Target [EmitSite].
+/// - [op]: Primitive [PrimOp].
+/// - [inputs]: Input `ValueId` slice.
+/// - [fact]: Output [EdgeFact].
+///
+/// ## Returns
+/// [EmitValOut] carrying updated state, `NodeId`, and output `ValueId`.
+replay_batch_emit_prim(
+  b: ReplayBatch,
+  m: ZirModule,
+  site: EmitSite,
+  op: PrimOp,
+  inputs: [int],
+  fact: EdgeFact,
+) -> EmitValOut {
+  em = replay_batch_emit_node(b, m, site, #prim(op), inputs, [fact]);
+  vid = em.outs[0] else #outOfBounds -> -1;
+  EmitValOut(batch: em.batch, module: em.module, nid: em.nid, vid:)
+}
+
+/// Emits an indirect closure application node `#apply(#indirect)` at [site].
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [m]: Active [ZirModule].
+/// - [site]: Target [EmitSite].
+/// - [callee_and_args]: Input slice `[callee, arg0, ...]`.
+/// - [out_fact]: Output [EdgeFact].
+///
+/// ## Returns
+/// [EmitValOut] carrying updated state, `NodeId`, and output `ValueId`.
+replay_batch_emit_apply_indirect(
+  b: ReplayBatch,
+  m: ZirModule,
+  site: EmitSite,
+  callee_and_args: [int],
+  out_fact: EdgeFact,
+) -> EmitValOut {
+  em = replay_batch_emit_node(b, m, site, #apply(#indirect), callee_and_args, [out_fact]);
+  vid = em.outs[0] else #outOfBounds -> -1;
+  EmitValOut(batch: em.batch, module: em.module, nid: em.nid, vid:)
+}
+
+/// Allocates a fresh empty RVSDG region of [kind] with parameters carrying [param_facts].
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [m]: Active [ZirModule].
+/// - [kind]: Structural [RegionKind].
+/// - [param_facts]: Parameter [EdgeFact] slice.
+///
+/// ## Returns
+/// [CreateRegionOut] carrying updated state, `RegionId`, and parameter `ValueId`s.
+replay_batch_create_region(
+  b: ReplayBatch,
+  m: ZirModule,
+  kind: RegionKind,
+  param_facts: [EdgeFact],
+) -> CreateRegionOut {
+  rid = m.regions.len;
+  pst = loop i {
+    initial vals = m.values;
+    initial facts = m.edge_facts;
+    initial params: [int] = [];
+    while i < param_facts.len;
+    ef = param_facts[i] else #outOfBounds -> edge_fact_unknown();
+    vid = vals.len;
+    vals' = vals.push(ValueDef(region: rid, origin: #regionParam(rid, i), name: #none));
+    facts' = facts.push(ef);
+    params' = params.push(vid);
+    {
+      .vals = vals;
+      .facts = facts;
+      .params = params;
+    }
+  };
+  reg = Region(kind:, params: pst.params, nodes: [], results: []);
+  next_m = m with { regions = m.regions.push(reg), values = pst.vals, edge_facts = pst.facts };
+  next_b = b with { created_regions = b.created_regions.push(rid) };
+  CreateRegionOut(batch: next_b, module: next_m, rid:, params: pst.params)
+}
+
+/// Emits a `#lambda` closure node referencing [body] with [captures] and signature.
+///
+/// ## Params
+/// - [b]: Active [ReplayBatch].
+/// - [m]: Active [ZirModule].
+/// - [site]: Target [EmitSite].
+/// - [body]: Lambda body `RegionId`.
+/// - [captures]: Captured environment `ValueId` slice.
+/// - [param_tys]: Parameter types.
+/// - [result_tys]: Result types.
+///
+/// ## Returns
+/// [EmitValOut] carrying updated state, `NodeId`, and closure `ValueId`.
+replay_batch_emit_lambda(
+  b: ReplayBatch,
+  m: ZirModule,
+  site: EmitSite,
+  body: int,
+  captures: [int],
+  param_tys: [ZirType],
+  result_tys: [ZirType],
+) -> EmitValOut {
+  fact = edge_fact_typed(#func(param_tys, result_tys));
+  kind = #lambda(body, param_tys.len, result_tys.len);
+  em = replay_batch_emit_node(b, m, site, kind, captures, [fact]);
+  vid = em.outs[0] else #outOfBounds -> -1;
+  EmitValOut(batch: em.batch, module: em.module, nid: em.nid, vid:)
+}
+
+/// Returns the source [Span] attached to node [nid], or [empty_span] when absent.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Attached [Span] or synthetic zero-width span.
+node_span(m: ZirModule, nid: int) -> Span = if nid >= 0 && nid < m.node_spans.len {
+  m.node_spans[nid] else #outOfBounds -> empty_span()
+} else { empty_span() };
+
+/// Replaces `m.regions[rid].results` with [results] in place when [rid] is in bounds.
+///
+/// ## Params
+/// - [m]: Active [ZirModule].
+/// - [rid]: Target `RegionId`.
+/// - [results]: New exit `ValueId` list.
+///
+/// ## Returns
+/// Updated [ZirModule].
+set_region_results(m: ZirModule, rid: int, results: [int]) -> ZirModule = if rid >= 0 && rid < m.regions.len {
+  reg = m.regions[rid] else #outOfBounds -> default_region();
+  m with { regions = set_region_slot(m.regions, rid, reg with { results = results }) }
+} else { m };
+
+/// Collects all matched `#prim(op)` nodes from [b] as `(region_id, nid)` pairs.
+///
+/// Mirrors `index.rs::collect_prim_nodes`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [b]: Active [ReplayBatch].
+/// - [op]: Target [PrimOp] to filter on.
+///
+/// ## Returns
+/// Array of `(region_id, nid)` pairs matching [op].
+collect_prim_nodes(m: ZirModule, b: ReplayBatch, op: PrimOp) -> [(int, int)] = loop i {
+  initial out: [(int, int)] = [];
+  while i < b.matched_nodes.len;
+  nid = b.matched_nodes[i] else #outOfBounds -> -1;
+  if nid >= 0 && nid < m.nodes.len {
+    n = m.nodes[nid] else #outOfBounds -> default_node();
+    hit = match n.kind { #prim(p) -> prim_op_eq(p, op), _ -> false };
+    if hit {
+      out' = out.push((n.region, nid));
+    };
+  };
+  out
+};
+
+/// Collects all matched `#theta` nodes from [b] as `(enclosing_rid, nid, body_rid)` triples.
+///
+/// Mirrors `index.rs::collect_theta_nodes`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Array of `(enclosing_rid, nid, body_rid)` triples.
+collect_theta_nodes(m: ZirModule, b: ReplayBatch) -> [(int, int, int)] = loop i {
+  initial out: [(int, int, int)] = [];
+  while i < b.matched_nodes.len;
+  nid = b.matched_nodes[i] else #outOfBounds -> -1;
+  if nid >= 0 && nid < m.nodes.len {
+    n = m.nodes[nid] else #outOfBounds -> default_node();
+    body = match n.kind { #theta(b_rid) -> b_rid, _ -> -1 };
+    if body >= 0 {
+      out' = out.push((n.region, nid, body));
+    };
+  };
+  out
+};

@@ -1,0 +1,54 @@
+//! Strictly iterative `ZirType` failure-atom reachability predicate.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/guards.rs (`type_admits_atom`) using an explicit worklist over
+//! live `ZirType` `#union`, `#unknown`, `#atomAny`, and `#atomSym` arms.
+
+import zir.facts.{ZirType};
+
+/// Iteratively returns `true` iff [ty] may carry a runtime failure atom (`#unknown`, `#atomAny`, or
+/// `#atomSym`).
+///
+/// Mirrors `guards::type_admits_atom` using an explicit worklist over `#union` arms.
+///
+/// ## Params
+/// - [ty]: Candidate [ZirType].
+///
+/// ## Returns
+/// `true` iff `#unknown`, `#atomAny`, or `#atomSym(_)` is reachable at top level or inside nested `#union`.
+type_admits_atom(ty: ZirType) -> bool = loop {
+  initial stack: [ZirType] = [ty];
+  initial admits = false;
+  while stack.len > 0 && !admits;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, cur) -> match cur {
+      #unknown -> {
+        stack' = rest;
+        admits' = true;
+      },
+      #atomAny -> {
+        stack' = rest;
+        admits' = true;
+      },
+      #atomSym(_) -> {
+        stack' = rest;
+        admits' = true;
+      },
+      #union(arms) -> {
+        stack' = loop i {
+          initial st = rest;
+          while i < arms.len;
+          arm = arms[i] else #outOfBounds -> #unknown;
+          st' = st.push(arm);
+          st
+        };
+      },
+      _ -> {
+        stack' = rest;
+      },
+    },
+  };
+  admits
+};

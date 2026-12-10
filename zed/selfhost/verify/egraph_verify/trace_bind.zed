@@ -1,0 +1,426 @@
+//! Structural binding between `(before_module, after_module)` ZIR functions and
+//! `(cert.initial_root, cert.final_root)` inside `verify_egraph_cert_with_trace_order`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/trace_bind.rs 1-to-1, including module metadata checks,
+//! `(raw, flat)` AC digest matching, `@cryptosafe` function binding, and `(param_sorts, root_sort, is_cs)`
+//! bound-verification caching.
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import intern.interner.{sym_id};
+
+import num.error.{int_dec_str};
+
+import span.types.{span_synthetic};
+
+import verify.codec_int.{arr_eq_int};
+
+import verify.egraph_verify.error.{EGraphVerifyError, EGraphVerifyReport};
+
+import verify.egraph_verify.eval.{StepCheckRes};
+
+import verify.egraph_verify.flat_ac.{compute_all_flat_ac_digests};
+
+import verify.egraph_verify.policy.{BoundOpSig, BoundSorts, VerifyPolicy};
+
+import verify.egraph_verify.replay.{VerifyEGraphRes};
+
+import verify.egraph_verify.term.{CertNode, CertSort, OptCertSort, cert_sort_eq, cert_sort_tag};
+
+import verify.egraph_verify.trace_bind_facts.{edge_fact_sound_after};
+
+import verify.egraph_verify.trace_bind_lower.{LoweredFuncDag, lower_region_to_cert_dag, tag_apply_base};
+
+import verify.egraph_verify.trace_bind_util.{
+  bind_err,
+  check_after_refined_facts,
+  check_var_sorts_against_params,
+  reverify_cert_bound,
+  validate_direct_apply_sorts,
+};
+
+import verify.egraph_verify.types.{EGraphCert};
+
+import verify.egraph_verify.uf.{get_sort};
+
+import zir.arr.{get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.intrinsics_tiers.{CpuTierSpec, IntrinsicTag, TierVariantEntry};
+
+import zir.ir.{FuncDef, Region, ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+/// Pair of raw and `O(N)` AC-flattened digests for one certificate endpoint.
+local struct DigestPair { raw: Digest, flat: Digest }
+
+/// Paired `(fid, before, after)` lowered function DAGs.
+local struct LoweredPair { fid: FuncId, before: LoweredFuncDag, after: LoweredFuncDag }
+
+/// Paired lowered function list and module-wide direct-call signature map.
+local struct ModulePairOut { lowered: [LoweredPair], op_sigs: int ->? BoundOpSig }
+
+/// Cached outcome of `reverify_cert_bound` keyed by `(param_sorts, root_sort, is_cs)`.
+local type CachedBound = #none | #some(EGraphVerifyReport);
+
+/// Returns a sentinel empty [LoweredPair] for out-of-bounds array defaults.
+local empty_lowered_pair() -> LoweredPair {
+  ed = LoweredFuncDag(
+    raw_terms: [],
+    raw_sorts: [],
+    raw_digests: [],
+    flat_digests: [],
+    typed_digests: [],
+    refined_nodes: [],
+    raw_root: 0,
+    param_sorts: [],
+    result_sort: #csOpaque,
+  );
+  LoweredPair(fid: -1, before: ed, after: ed)
+}
+
+/// Checks structural equality of two optional entry `FuncId`s.
+local opt_entry_eq(a: #none | #some(FuncId), b: #none | #some(FuncId)) -> bool = match a {
+  #none -> match b { #none -> true, #some(_) -> false },
+  #some(x) -> match b { #none -> false, #some(y) -> x == y },
+};
+
+/// Checks structural equality of two `[IntrinsicTag]` tables.
+local intrinsics_eq(a: [IntrinsicTag], b: [IntrinsicTag]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < a.len && eq;
+      eq' = match a[i] {
+        #outOfBounds -> false,
+        ia -> match b[i] { #outOfBounds -> false, ib -> ia.func == ib.func && ia.id == ib.id },
+      };
+    }.eq
+  }
+}
+
+/// Checks structural equality of two `[CpuTierSpec]` tables.
+local cpu_tiers_eq(a: [CpuTierSpec], b: [CpuTierSpec]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < a.len && eq;
+      eq' = match a[i] {
+        #outOfBounds -> false,
+        ta -> match b[i] {
+          #outOfBounds -> false,
+          tb -> ta.name == tb.name
+            && ta.arch == tb.arch
+            && ta.req_mask == tb.req_mask
+            && ta.vector_width_bits == tb.vector_width_bits
+            && ta.ct_dit_active == tb.ct_dit_active,
+        },
+      };
+    }.eq
+  }
+}
+
+/// Checks structural equality of two `[TierVariantEntry]` tables.
+local tier_variants_eq(a: [TierVariantEntry], b: [TierVariantEntry]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < a.len && eq;
+      eq' = match a[i] {
+        #outOfBounds -> false,
+        va -> match b[i] {
+          #outOfBounds -> false,
+          vb -> va.base_func == vb.base_func
+            && va.tier_idx == vb.tier_idx
+            && va.variant_func == vb.variant_func,
+        },
+      };
+    }.eq
+  }
+}
+
+/// Checks that module-level function counts, entry, and metadata tables match exactly.
+local module_metadata_eq(bm: ZirModule, am: ZirModule) -> bool = bm.funcs.len == am.funcs.len
+  && opt_entry_eq(bm.entry, am.entry)
+  && arr_eq_int(bm.cryptosafe_funcs, am.cryptosafe_funcs)
+  && intrinsics_eq(bm.intrinsics, am.intrinsics)
+  && cpu_tiers_eq(bm.cpu_tiers, am.cpu_tiers)
+  && tier_variants_eq(bm.tier_variants, am.tier_variants);
+
+/// Tests whether node [idx] of [dag] matches [target] under raw or `O(N)` AC-flattened digests.
+local dag_node_matches(dag: LoweredFuncDag, idx: int, target: DigestPair) -> bool {
+  z = digest_zero();
+  digest_eq(dag.raw_digests[idx] else #outOfBounds -> z, target.raw)
+    || digest_eq(dag.flat_digests[idx] else #outOfBounds -> z, target.flat)
+}
+
+/// Checks whether `(bf, af)` binds `(init_d, fin_d)` directly at root or inside identical direct-call `Apply`
+/// frame arguments.
+local check_apply_frame_match(
+  bf: LoweredFuncDag,
+  af: LoweredFuncDag,
+  init_d: DigestPair,
+  fin_d: DigestPair,
+) -> OptCertSort {
+  root_ok = dag_node_matches(bf, bf.raw_root, init_d) && dag_node_matches(af, af.raw_root, fin_d)
+    || dag_node_matches(bf, bf.raw_root, fin_d) && dag_node_matches(af, af.raw_root, init_d);
+  if root_ok { #some(bf.result_sort) } else {
+    def_nd: CertNode = #cnConstBool(false);
+    bn: CertNode = bf.raw_terms[bf.raw_root] else #outOfBounds -> def_nd;
+    an: CertNode = af.raw_terms[af.raw_root] else #outOfBounds -> def_nd;
+    match bn {
+      #cnOp(bo) -> match an {
+        #cnOp(ao) -> if bo.tag < tag_apply_base() || bo.tag != ao.tag || bo.args.len != ao.args.len {
+          #none
+        } else {
+          z = digest_zero();
+          st = loop i {
+            initial .ms: OptCertSort = #none;
+            initial .ok = true;
+            while i < bo.args.len && ok;
+            bi = get_int(bo.args, i, 0);
+            ai = get_int(ao.args, i, 0);
+            bt = bf.typed_digests[bi] else #outOfBounds -> z;
+            at = af.typed_digests[ai] else #outOfBounds -> z;
+            if !digest_eq(bt, at) {
+              ep_ok = dag_node_matches(bf, bi, init_d) && dag_node_matches(af, ai, fin_d)
+                || dag_node_matches(bf, bi, fin_d) && dag_node_matches(af, ai, init_d);
+              bs = get_sort(bf.raw_sorts, bi);
+              as_ = get_sort(af.raw_sorts, ai);
+              ms_ok = match ms { #none -> true, #some(prev) -> cert_sort_eq(prev, bs) };
+              if ep_ok && cert_sort_eq(bs, as_) && ms_ok {
+                ms' = #some(bs);
+              } else {
+                ok' = false;
+              };
+            };
+          };
+          if st.ok then st.ms else #none
+        },
+        _ -> #none,
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Checks boundary edge-fact soundness across parallel `(b_ids, a_ids)` value vectors.
+local val_list_facts_sound(bm: ZirModule, am: ZirModule, b_ids: [int], a_ids: [int]) -> bool {
+  if b_ids.len != a_ids.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < b_ids.len && ok;
+      bv = get_int(b_ids, i, -1);
+      av = get_int(a_ids, i, -1);
+      hb = bv >= 0 && bv < bm.edge_facts.len;
+      ha = av >= 0 && av < am.edge_facts.len;
+      bf = if hb then (bm.edge_facts[bv] else #outOfBounds -> edge_fact_unknown()) else edge_fact_unknown();
+      af = if ha then (am.edge_facts[av] else #outOfBounds -> edge_fact_unknown()) else edge_fact_unknown();
+      if !edge_fact_sound_after(hb, bf, ha, af) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Lowers every function pair in `(before_module, after_module)` and collects direct-call op signatures.
+local lower_module_pair(before_module: ZirModule, after_module: ZirModule) -> #ok(ModulePairOut)
+  | #err(EGraphVerifyError) {
+  def_fn = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+  def_reg = Region(kind: #function, params: [], nodes: [], results: []);
+  st = loop fid {
+    initial .lowered: [LoweredPair] = [];
+    initial .op_sigs: int ->? BoundOpSig = Map();
+    initial .err: StepCheckRes = #ok;
+    while fid < before_module.funcs.len && match err { #ok -> true, _ -> false };
+    bf = before_module.funcs[fid] else #outOfBounds -> def_fn;
+    af = after_module.funcs[fid] else #outOfBounds -> def_fn;
+    if bf.name.raw != af.name.raw || bf.exported != af.exported {
+      err' = #err(bind_err("function name or export visibility changed"));
+    } else if bf.body < 0
+      || bf.body >= before_module.regions.len
+      || af.body < 0
+      || af.body >= after_module.regions.len {
+      err' = #err(bind_err("missing function body region"));
+    } else {
+      breg = before_module.regions[bf.body] else #outOfBounds -> def_reg;
+      areg = after_module.regions[af.body] else #outOfBounds -> def_reg;
+      if !val_list_facts_sound(before_module, after_module, breg.params, areg.params)
+        || !val_list_facts_sound(before_module, after_module, breg.results, areg.results) {
+        err' = #err(bind_err("function parameter or result sorts or edge facts changed"));
+      } else {
+        match lower_region_to_cert_dag(before_module, breg) {
+          #none -> {
+            err' = #err(bind_err("function body cannot lower to pure CertNode DAG"));
+          },
+          #some(bdag) -> match lower_region_to_cert_dag(after_module, areg) {
+            #none -> {
+              err' = #err(bind_err("function body cannot lower to pure CertNode DAG"));
+            },
+            #some(adag) -> {
+              tag = tag_apply_base() + fid;
+              if tag <= 4294967295 {
+                op_sigs' = op_sigs.set(
+                  tag,
+                  BoundOpSig(tag:, arg_sorts: bdag.param_sorts, ret_sort: bdag.result_sort),
+                );
+              };
+              lowered' = lowered.push(LoweredPair(fid:, before: bdag, after: adag));
+            },
+          },
+        };
+      };
+    };
+  };
+  match st.err { #err(e) -> #err(e), #ok -> #ok(ModulePairOut(lowered: st.lowered, op_sigs: st.op_sigs)) }
+}
+
+/// Encodes `(param_sorts, root_sort, is_cs)` as a canonical collision-free string key for `bound_cache`.
+local bound_cache_key(param_sorts: [CertSort], root_sort: CertSort, is_cs: bool) -> Utf8String {
+  prefix = loop i {
+    initial .acc = "";
+    while i < param_sorts.len;
+    acc' = acc ++ int_dec_str(cert_sort_tag(get_sort(param_sorts, i))) ++ ",";
+  }.acc;
+  prefix ++ "|" ++ int_dec_str(cert_sort_tag(root_sort)) ++ "|" ++ (if is_cs then "1" else "0")
+}
+
+/// Validates direct-call op signatures and refined edge-fact provenance across [lowered].
+local verify_all_calls_and_facts(lowered: [LoweredPair], bound: BoundSorts) -> StepCheckRes {
+  def_pair = empty_lowered_pair();
+  tb = tag_apply_base();
+  loop i {
+    initial .err: StepCheckRes = #ok;
+    while i < lowered.len && match err { #ok -> true, _ -> false };
+    pair = lowered[i] else #outOfBounds -> def_pair;
+    r1 = validate_direct_apply_sorts(pair.before.raw_terms, pair.before.raw_sorts, tb, bound);
+    r2: StepCheckRes = match r1 {
+      #err(er) -> #err(er),
+      #ok -> match validate_direct_apply_sorts(pair.after.raw_terms, pair.after.raw_sorts, tb, bound) {
+        #err(er) -> #err(er),
+        #ok -> check_after_refined_facts(
+          pair.before.typed_digests,
+          pair.before.refined_nodes,
+          pair.after.typed_digests,
+          pair.after.refined_nodes,
+        ),
+      },
+    };
+    err' = r2;
+  }.err
+}
+
+/// Matches every lowered function pair against `(init_d, fin_d)` with `(param_sorts, root_sort, is_cs)`
+/// caching.
+local bind_lowered_functions(
+  cert: EGraphCert,
+  policy: VerifyPolicy,
+  mp: ModulePairOut,
+  init_d: DigestPair,
+  fin_d: DigestPair,
+  cs_set: int ->? bool,
+) -> VerifyEGraphRes {
+  z = digest_zero();
+  def_pair = empty_lowered_pair();
+  st1 = loop i {
+    initial .matched: CachedBound = #none;
+    initial .cache: Utf8String ->? CachedBound = Map();
+    initial .err: StepCheckRes = #ok;
+    while i < mp.lowered.len && match err { #ok -> true, _ -> false };
+    pair = mp.lowered[i] else #outOfBounds -> def_pair;
+    bd = pair.before;
+    ad = pair.after;
+    same = digest_eq(
+      bd.typed_digests[bd.raw_root] else #outOfBounds -> z,
+      ad.typed_digests[ad.raw_root] else #outOfBounds -> z,
+    );
+    match check_apply_frame_match(bd, ad, init_d, fin_d) {
+      #none -> if !same {
+        err' = #err(bind_err("rewritten function mismatches cert endpoints"));
+      },
+      #some(rsort) -> {
+        is_cs = cs_set.contains(pair.fid);
+        ckey = bound_cache_key(bd.param_sorts, rsort, is_cs);
+        (m_next, c_next, e_next) = match cache.get(ckey) {
+          #some(rep) -> (#some(rep), cache, err),
+          #none -> if same { (matched, cache, err) } else {
+            bres: VerifyEGraphRes = if check_var_sorts_against_params(cert, bd.param_sorts) {
+              reverify_cert_bound(cert, policy, bd.param_sorts, mp.op_sigs, rsort, is_cs)
+            } else { #err(bind_err("cert var_sorts disagrees with function params")) };
+            match bres {
+              #ok(rep) -> (#some(rep), cache.set(ckey, #some(rep)), err),
+              #err(e) -> (matched, cache, #err(e)),
+            }
+          },
+          #notFound -> {
+            bres: VerifyEGraphRes = if check_var_sorts_against_params(cert, bd.param_sorts) {
+              reverify_cert_bound(cert, policy, bd.param_sorts, mp.op_sigs, rsort, is_cs)
+            } else { #err(bind_err("cert var_sorts disagrees with function params")) };
+            match bres {
+              #ok(rep) -> (#some(rep), cache.set(ckey, #some(rep)), err),
+              #err(e) -> if same { (matched, cache.set(ckey, #none), err) } else {
+                (matched, cache, #err(e))
+              },
+            }
+          },
+        };
+        matched' = m_next;
+        cache' = c_next;
+        err' = e_next;
+      },
+    };
+  };
+  match st1.err {
+    #err(e) -> #err(e),
+    #ok -> {
+      bs_all = BoundSorts(op_sigs: mp.op_sigs, root_sort: #none, param_sorts: [], cryptosafe_param_count: 0);
+      match verify_all_calls_and_facts(mp.lowered, bs_all) {
+        #err(e) -> #err(e),
+        #ok -> match st1.matched {
+          #some(rep) -> #ok(rep),
+          #none -> #err(bind_err("no function binds cert endpoints")),
+        },
+      }
+    },
+  }
+}
+
+/// Structurally binds `(before_module, after_module)` to `(cert.initial_root, cert.final_root)`, failing
+/// closed if any changed function is not justified by the verified [EGraphCert] endpoints.
+verify_module_cert_binding(
+  cert: EGraphCert,
+  policy: VerifyPolicy,
+  egraph: EGraphVerifyReport,
+  before_module: ZirModule,
+  after_module: ZirModule,
+) -> VerifyEGraphRes {
+  if !module_metadata_eq(before_module, after_module) {
+    #err(bind_err("modules differ in functions, entry, or metadata"))
+  } else {
+    match compute_all_flat_ac_digests(cert.terms) {
+      #none -> #err(bind_err("malformed cert term arena")),
+      #some(cert_flat) -> match lower_module_pair(before_module, after_module) {
+        #err(e) -> #err(e),
+        #ok(mp) -> {
+          z = digest_zero();
+          init_d = DigestPair(
+            raw: egraph.initial_term_digest,
+            flat: cert_flat[cert.initial_root] else #outOfBounds -> z,
+          );
+          fin_d = DigestPair(
+            raw: egraph.final_term_digest,
+            flat: cert_flat[cert.final_root] else #outOfBounds -> z,
+          );
+          cs_set = loop i {
+            initial .m: int ->? bool = Map();
+            while i < before_module.cryptosafe_funcs.len;
+            m' = m.set(get_int(before_module.cryptosafe_funcs, i, -1), true);
+          }.m;
+          bind_lowered_functions(cert, policy, mp, init_d, fin_d, cs_set)
+        },
+      },
+    }
+  }
+}

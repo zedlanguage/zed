@@ -1,0 +1,90 @@
+//! Public policy, error taxonomy, and report types for `verify.par_fork_verify` (`R7-02b`).
+//!
+//! Mirrors: crates/zed-verify/src/par_fork_verify.rs (`ParForkVerifyPolicy`, `ParForkVerifyError`,
+//! `ParForkVerifyReport`).
+
+import zir.error.{ZirError};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.rc_model.{RcPlanError};
+
+import zir.share_error.{ShareError};
+
+/// Independent caller-supplied `@cryptosafe` / `#secret` verification policy enforced even when untrusted
+/// attached `ParForkPlan.cryptosafe` is `false`.
+///
+/// ## Fields
+/// - [cryptosafe_funcs]: functions statically marked `@cryptosafe`.
+/// - [cryptosafe_regions]: regions statically inside `@cryptosafe` scope.
+/// - [secret_values]: values statically tainted `#secret`.
+struct ParForkVerifyPolicy {
+  cryptosafe_funcs: [FuncId],
+  cryptosafe_regions: [RegionId],
+  secret_values: [ValueId],
+}
+
+/// Returns the default empty [ParForkVerifyPolicy].
+par_fork_verify_policy_default() -> ParForkVerifyPolicy = ParForkVerifyPolicy(
+  cryptosafe_funcs: [],
+  cryptosafe_regions: [],
+  secret_values: [],
+);
+
+/// Typed failure returned by `verify_par_fork_module` and `verify_par_fork_module_with_policy`.
+///
+/// ## Variants
+/// - [#invalidZir(ZirError)]: structural, arity, or attached-plan validation failed in `zir`.
+/// - [#invalidSharePlan(ShareError)]: static `SharePlan` analysis or verification failed.
+/// - [#invalidRcPlan(RcPlanError)]: Perceus RC planning or balance verification failed.
+/// - [#planLinkage(NodeId, Utf8String)]: a `ParFork` node is missing a plan, OOB, or has duplicates.
+/// - [#cryptosafeViolation(NodeId, Utf8String)]: `@cryptosafe` invariant violated.
+/// - [#speculativeArmViolation(NodeId, RegionId, NodeId, Utf8String)]: speculative/cancellable arm violation.
+/// - [#dagOrderViolation(int, Utf8String)]: `DagSchedule` violates acyclicity, reduction, rank, or HEFT.
+type ParForkVerifyError = #invalidZir(ZirError)
+  | #invalidSharePlan(ShareError)
+  | #invalidRcPlan(RcPlanError)
+  | #planLinkage(NodeId, Utf8String)
+  | #cryptosafeViolation(NodeId, Utf8String)
+  | #speculativeArmViolation(NodeId, RegionId, NodeId, Utf8String)
+  | #dagOrderViolation(int, Utf8String);
+
+/// Summary metrics emitted when `verify_par_fork_module` certifies a module.
+///
+/// ## Fields
+/// - [par_fork_count]: total `#parFork` nodes certified.
+/// - [dag_schedule_count]: total `#dagSchedule` nodes certified.
+/// - [inline_fork_count]: `#parFork` + `#dagSchedule` nodes executing strictly `#inline`.
+/// - [parallel_fork_count]: `#parFork` + `#dagSchedule` nodes admitted for parallel execution.
+/// - [speculative_select_count]: `#speculativeSelect` nodes certified.
+/// - [dag_chunks_verified]: total DAG chunks certified across all `#dagSchedule` nodes.
+/// - [dag_edges_verified]: total transitive-reduced inter-chunk edges certified.
+/// - [share_promotions]: total `PromoteSite` entries certified by `verify_share_plan`.
+/// - [rc_ops_verified]: total Perceus RC ops certified by `verify_rc_balance`.
+struct ParForkVerifyReport {
+  par_fork_count: int,
+  dag_schedule_count: int,
+  inline_fork_count: int,
+  parallel_fork_count: int,
+  speculative_select_count: int,
+  dag_chunks_verified: int,
+  dag_edges_verified: int,
+  share_promotions: int,
+  rc_ops_verified: int,
+}
+
+/// Returns a zero-initialized [ParForkVerifyReport].
+par_fork_verify_report_default() -> ParForkVerifyReport = ParForkVerifyReport(
+  par_fork_count: 0,
+  dag_schedule_count: 0,
+  inline_fork_count: 0,
+  parallel_fork_count: 0,
+  speculative_select_count: 0,
+  dag_chunks_verified: 0,
+  dag_edges_verified: 0,
+  share_promotions: 0,
+  rc_ops_verified: 0,
+);
+
+/// Result type returned by `verify_par_fork_module` and `verify_par_fork_module_with_policy`.
+type ParForkVerifyRes = #ok(ParForkVerifyReport) | #err(ParForkVerifyError);

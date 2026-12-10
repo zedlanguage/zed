@@ -1,0 +1,329 @@
+//! Primitive termination certificate decoders: strict RFC 3629 UTF-8 string decoding, canonical boolean
+//! flags, signed 64-bit exact integers, and optional unsigned varint wrappers.
+//!
+//! Mirrors the primitive reader helpers of `crates/zed-verify/src/termination_decode.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-verify/src/termination_decode.rs
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{
+  ReadInt,
+  ReadIntRes,
+  Reader,
+  reader_byte,
+  reader_count_min,
+  reader_int,
+  reader_offset,
+  reader_take,
+  reader_u32v,
+  reader_uvarint,
+};
+
+import zir.arr.{get_int};
+
+import verify.termination.{OptIntVal};
+
+import verify.termination_zir_arith.{int_fits_i64};
+
+/// Decoded boolean value paired with the advanced [Reader].
+///
+/// ## Fields
+/// - [val]: decoded boolean (`0 -> false`, `1 -> true`).
+/// - [reader]: advanced reader state.
+struct ReadTermBool { val: bool, reader: Reader }
+
+/// Result type for [read_bool].
+type ReadTermBoolRes = #ok(ReadTermBool) | #err(CertError);
+
+/// Decoded UTF-8 string paired with the advanced [Reader].
+///
+/// ## Fields
+/// - [text]: validated UTF-8 string.
+/// - [reader]: advanced reader state.
+struct ReadTermStr { text: Utf8String, reader: Reader }
+
+/// Result type for [read_str].
+type ReadTermStrRes = #ok(ReadTermStr) | #err(CertError);
+
+/// Decoded optional integer paired with the advanced [Reader].
+///
+/// ## Fields
+/// - [opt]: optional integer value (`has: false` for tag `0`, `has: true` for tag `1`).
+/// - [reader]: advanced reader state.
+struct ReadOptIntVal { opt: OptIntVal, reader: Reader }
+
+/// Result type for [read_opt_uvarint] and [read_opt_u32v].
+type ReadOptIntValRes = #ok(ReadOptIntVal) | #err(CertError);
+
+/// Single-codepoint decode step outcome used inside [decode_utf8_bytes].
+///
+/// ## Fields
+/// - [ok]: `true` when the sequence starting at the current offset is valid RFC 3629 UTF-8.
+/// - [cp]: decoded Unicode scalar value when [ok] is `true`.
+/// - [next_pos]: byte offset immediately following the decoded sequence.
+local struct Utf8Step { ok: bool, cp: int, next_pos: int }
+
+/// Outcome of validating and decoding a byte slice as strict RFC 3629 UTF-8.
+///
+/// ## Variants
+/// - [#ok(Utf8String)]: valid UTF-8 string.
+/// - [#invalid]: malformed, overlong, surrogate, truncated, or out-of-range byte sequence.
+local type DecodeUtf8Res = #ok(Utf8String) | #invalid;
+
+/// Returns `true` iff [b] is a valid UTF-8 continuation byte (`0x80..=0xBF`).
+///
+/// ## Params
+/// - [b]: unsigned byte value.
+///
+/// ## Returns
+/// `true` when `128 <= b <= 191`.
+local is_utf8_cont(b: int) -> bool = b >= 128 && b <= 191;
+
+/// Converts a high Unicode scalar value in `U+E000..=U+10FFFF` (`57344..=1114111`) to a single-codepoint
+/// `Utf8String`.
+///
+/// Isolated in its own helper so the type checker narrows [cp] to `int[57344..=1114111]`.
+///
+/// ## Params
+/// - [cp]: candidate Unicode scalar value.
+///
+/// ## Returns
+/// One-codepoint string when in `57344..=1114111`, otherwise `""`.
+local cp_high_to_str(cp: int) -> Utf8String {
+  if cp >= 57344 && cp <= 1114111 { from_codepoint(cp) } else { "" }
+}
+
+/// Converts any valid Unicode scalar value (`0..=55295` or `57344..=1114111`) to a single-codepoint
+/// `Utf8String`.
+///
+/// ## Params
+/// - [cp]: validated non-surrogate Unicode scalar value.
+///
+/// ## Returns
+/// Single-codepoint UTF-8 string.
+local cp_to_str(cp: int) -> Utf8String {
+  if cp >= 0 && cp <= 55295 { from_codepoint(cp) } else { cp_high_to_str(cp) }
+}
+
+/// Decodes a 2-byte UTF-8 sequence starting at [pos] (`b0` in `0xC2..=0xDF`).
+///
+/// ## Params
+/// - [bytes]: input byte array.
+/// - [pos]: index of [b0].
+/// - [b0]: validated leading byte in `194..=223`.
+///
+/// ## Returns
+/// [Utf8Step] with decoded scalar in `U+0080..=U+07FF`, or `ok: false`.
+local step_utf8_2(bytes: [int], pos: int, b0: int) -> Utf8Step {
+  if pos + 1 >= bytes.len { Utf8Step(ok: false, cp: 0, next_pos: pos) } else {
+    b1 = get_int(bytes, pos + 1, -1);
+    if is_utf8_cont(b1) {
+      cp = shl(bitAnd(b0, 31), 6) + bitAnd(b1, 63);
+      Utf8Step(ok: true, cp:, next_pos: pos + 2)
+    } else { Utf8Step(ok: false, cp: 0, next_pos: pos) }
+  }
+}
+
+/// Decodes a 3-byte UTF-8 sequence starting at [pos] (`b0` in `0xE0..=0xEF`), rejecting overlong
+/// `0xE0 0x80..0x9F` and UTF-16 surrogates `0xED 0xA0..0xBF`.
+///
+/// ## Params
+/// - [bytes]: input byte array.
+/// - [pos]: index of [b0].
+/// - [b0]: validated leading byte in `224..=239`.
+///
+/// ## Returns
+/// [Utf8Step] with decoded non-surrogate scalar in `U+0800..=U+FFFF`, or `ok: false`.
+local step_utf8_3(bytes: [int], pos: int, b0: int) -> Utf8Step {
+  if pos + 2 >= bytes.len { Utf8Step(ok: false, cp: 0, next_pos: pos) } else {
+    b1 = get_int(bytes, pos + 1, -1);
+    b2 = get_int(bytes, pos + 2, -1);
+    // Enforce RFC 3629 first-continuation range for `0xE0` (overlong) and `0xED` (surrogates).
+    b1_ok = if b0 == 224 { b1 >= 160 && b1 <= 191 } else if b0 == 237 { b1 >= 128 && b1 <= 159 } else {
+      is_utf8_cont(b1)
+    };
+    if b1_ok && is_utf8_cont(b2) {
+      cp = shl(bitAnd(b0, 15), 12) + shl(bitAnd(b1, 63), 6) + bitAnd(b2, 63);
+      Utf8Step(ok: true, cp:, next_pos: pos + 3)
+    } else { Utf8Step(ok: false, cp: 0, next_pos: pos) }
+  }
+}
+
+/// Decodes a 4-byte UTF-8 sequence starting at [pos] (`b0` in `0xF0..=0xF4`), rejecting overlong
+/// `0xF0 0x80..0x8F` and codepoints `> U+10FFFF` (`0xF4 0x90..0xBF`).
+///
+/// ## Params
+/// - [bytes]: input byte array.
+/// - [pos]: index of [b0].
+/// - [b0]: validated leading byte in `240..=244`.
+///
+/// ## Returns
+/// [Utf8Step] with decoded scalar in `U+10000..=U+10FFFF`, or `ok: false`.
+local step_utf8_4(bytes: [int], pos: int, b0: int) -> Utf8Step {
+  if pos + 3 >= bytes.len { Utf8Step(ok: false, cp: 0, next_pos: pos) } else {
+    b1 = get_int(bytes, pos + 1, -1);
+    b2 = get_int(bytes, pos + 2, -1);
+    b3 = get_int(bytes, pos + 3, -1);
+    // Enforce RFC 3629 first-continuation bounds for `0xF0` (>= U+10000) and `0xF4` (<= U+10FFFF).
+    b1_ok = if b0 == 240 { b1 >= 144 && b1 <= 191 } else if b0 == 244 { b1 >= 128 && b1 <= 143 } else {
+      is_utf8_cont(b1)
+    };
+    if b1_ok && is_utf8_cont(b2) && is_utf8_cont(b3) {
+      cp = shl(bitAnd(b0, 7), 18) + shl(bitAnd(b1, 63), 12) + shl(bitAnd(b2, 63), 6) + bitAnd(b3, 63);
+      Utf8Step(ok: true, cp:, next_pos: pos + 4)
+    } else { Utf8Step(ok: false, cp: 0, next_pos: pos) }
+  }
+}
+
+/// Validates and decodes [bytes] strictly per RFC 3629 UTF-8.
+///
+/// ## Params
+/// - [bytes]: raw byte buffer (`0..=255`).
+///
+/// ## Returns
+/// `#ok(text)` when valid UTF-8, or `#invalid` on any malformed sequence.
+local decode_utf8_bytes(bytes: [int]) -> DecodeUtf8Res {
+  st = loop {
+    initial pos = 0;
+    initial .out: Utf8String = "";
+    initial .ok = true;
+    while pos < bytes.len && ok;
+    b0 = get_int(bytes, pos, -1);
+    if b0 >= 0 && b0 <= 127 {
+      // Single-byte ASCII scalar `U+0000..=U+007F`.
+      out' = out ++ cp_to_str(b0);
+      pos' = pos + 1;
+    } else if b0 >= 194 && b0 <= 223 {
+      s = step_utf8_2(bytes, pos, b0);
+      if s.ok {
+        out' = out ++ cp_to_str(s.cp);
+        pos' = s.next_pos;
+      } else {
+        ok' = false;
+      };
+    } else if b0 >= 224 && b0 <= 239 {
+      s = step_utf8_3(bytes, pos, b0);
+      if s.ok {
+        out' = out ++ cp_to_str(s.cp);
+        pos' = s.next_pos;
+      } else {
+        ok' = false;
+      };
+    } else if b0 >= 240 && b0 <= 244 {
+      s = step_utf8_4(bytes, pos, b0);
+      if s.ok {
+        out' = out ++ cp_to_str(s.cp);
+        pos' = s.next_pos;
+      } else {
+        ok' = false;
+      };
+    } else {
+      // Reject continuation bytes `0x80..0xBF`, overlong `0xC0..0xC1`, and `>= 0xF5`.
+      ok' = false;
+    };
+  };
+  if st.ok then #ok(st.out) else #invalid
+}
+
+/// Reads a canonical boolean byte (`0` or `1`) from [r], rejecting any other tag.
+///
+/// Mirrors `crates/zed-verify/src/termination_decode.rs::read_bool`.
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok(ReadTermBool)` or `#err(CertError)`.
+read_bool(r: Reader) -> ReadTermBoolRes {
+  offset = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(b) -> if b.val == 0 { #ok(ReadTermBool(val: false, reader: b.reader)) } else if b.val == 1 {
+      #ok(ReadTermBool(val: true, reader: b.reader))
+    } else { #err(#invalidTag(offset, b.val)) },
+  }
+}
+
+/// Reads a length-prefixed strict RFC 3629 UTF-8 string from [r].
+///
+/// Rejects invalid UTF-8 with `#invalidTag(offset, 255)` anchored at the string start offset, matching
+/// `crates/zed-verify/src/termination_decode.rs::read_str`.
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok(ReadTermStr)` or `#err(CertError)`.
+read_str(r: Reader) -> ReadTermStrRes {
+  offset = reader_offset(r);
+  match reader_count_min(r, 1) {
+    #err(e) -> #err(e),
+    #ok(cnt) -> match reader_take(cnt.reader, cnt.val) {
+      #err(e) -> #err(e),
+      #ok(tb) -> match decode_utf8_bytes(tb.bytes) {
+        #ok(text) -> #ok(ReadTermStr(text:, reader: tb.reader)),
+        #invalid -> #err(#invalidTag(offset, 255)),
+      },
+    },
+  }
+}
+
+/// Reads an exact integer from [r] and enforces that it fits in signed 64-bit range.
+///
+/// Mirrors `crates/zed-verify/src/termination_decode.rs::read_i64_int`.
+///
+/// ## Params
+/// - [r]: active binary reader.
+/// - [offset]: anchor byte offset reported on `#varintOutOfRange`.
+///
+/// ## Returns
+/// `#ok(ReadInt)` when `i64::MIN <= val <= i64::MAX`, else `#err(CertError)`.
+read_i64_int(r: Reader, offset: int) -> ReadIntRes = match reader_int(r) {
+  #err(e) -> #err(e),
+  #ok(ri) -> if int_fits_i64(ri.val) { #ok(ri) } else { #err(#varintOutOfRange(offset)) },
+};
+
+/// Reads an optional `u64` varint (`0 -> absent`, `1 + uvarint -> present`).
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok(ReadOptIntVal)` or `#err(CertError)`.
+read_opt_uvarint(r: Reader) -> ReadOptIntValRes {
+  offset = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> if tb.val == 0 {
+      #ok(ReadOptIntVal(opt: OptIntVal(has: false, val: 0), reader: tb.reader))
+    } else if tb.val == 1 {
+      match reader_uvarint(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(vr) -> #ok(ReadOptIntVal(opt: OptIntVal(has: true, val: vr.val), reader: vr.reader)),
+      }
+    } else { #err(#invalidTag(offset, tb.val)) },
+  }
+}
+
+/// Reads an optional `u32` varint (`0 -> absent`, `1 + u32v -> present`).
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok(ReadOptIntVal)` or `#err(CertError)`.
+read_opt_u32v(r: Reader) -> ReadOptIntValRes {
+  offset = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> if tb.val == 0 {
+      #ok(ReadOptIntVal(opt: OptIntVal(has: false, val: 0), reader: tb.reader))
+    } else if tb.val == 1 {
+      match reader_u32v(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(vr) -> #ok(ReadOptIntVal(opt: OptIntVal(has: true, val: vr.val), reader: vr.reader)),
+      }
+    } else { #err(#invalidTag(offset, tb.val)) },
+  }
+}

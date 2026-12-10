@@ -1,0 +1,411 @@
+//! Strictly iterative Weld stage-chain body emitter (zero native recursion).
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/emit_stages.rs 1-to-1. Each producer stage advances a
+//! [StageCursor]; filter and flatMap stages open frames that are closed in reverse order once the terminal
+//! step has produced the leaf accumulators. The stage, frame, and cursor types live in
+//! `verify.fuse_check.emit_stages_base` so that `verify.fuse_check.emit_stages_ext` can share them.
+
+import span.types.{Span};
+
+import verify.fuse_check.analyze_types.{CountedLoop, FilterMapShape};
+
+import verify.fuse_check.emit_core.{ValsOut, drop_first, emit_step_advance, emit_two_branch_gamma};
+
+import verify.fuse_check.emit_stages_base.{
+  FilterGammaFrame,
+  FlatMapFrame,
+  OpenFrame,
+  ProducerStage,
+  StageCursor,
+  StageOut,
+  open_filter_branches,
+};
+
+import verify.fuse_check.emit_stages_ext.{emit_flat_map_stage, emit_reindex_key};
+
+import verify.fuse_check.emit_terminal.{TerminalBuilder, emit_terminal_step};
+
+import verify.fuse_check.index.{VerifyIndex};
+
+import verify.fuse_check.index_base.{set_region_results};
+
+import verify.fuse_check.index_edits.{EditBatch, EmitValOut, edit_batch_emit_node, edit_batch_emit_prim};
+
+import verify.fuse_check.inliner.{
+  ValBind,
+  eval_lambda_in_region,
+  inline_region_filtered,
+  inline_region_filtered_with_map,
+  lookup_mapped,
+};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+/// Emits the fused body of a stage chain and returns the next-iteration accumulators of the outer region.
+///
+/// Mirrors `emit_stages::emit_pipeline_body`: stages are applied in order, the terminal step runs in the
+/// innermost region, and every open frame is closed from the innermost outward.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Active [EditBatch].
+/// - [idx]: Read-only [VerifyIndex].
+/// - [outer_body]: Fused outer `ThetaBody` region.
+/// - [init_idx]: Outer index `ValueId`.
+/// - [init_key]: Initial logical key `ValueId`.
+/// - [init_elem]: Initial element `ValueId`.
+/// - [init_accs]: Outer accumulator parameters.
+/// - [acc_facts]: Accumulator [EdgeFact]s.
+/// - [stages]: Producer stages in pipeline order.
+/// - [terminal]: Terminal consumer.
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [ValsOut] carrying the outer region's next accumulator values.
+emit_pipeline_body(
+  m: ZirModule,
+  batch: EditBatch,
+  idx: VerifyIndex,
+  outer_body: int,
+  init_idx: int,
+  init_key: int,
+  init_elem: int,
+  init_accs: [int],
+  acc_facts: [EdgeFact],
+  stages: [ProducerStage],
+  terminal: TerminalBuilder,
+  span: Span,
+) -> ValsOut {
+  cur0 = StageCursor(
+    region: outer_body,
+    idx: init_idx,
+    key: init_key,
+    elem: init_elem,
+    accs: init_accs,
+    frames: [],
+  );
+  // Each stage threads the module, batch, and cursor into the next.
+  st = loop i {
+    initial out = StageOut(module: m, batch:, cur: cur0);
+    while i < stages.len;
+    // `i < stages.len` holds, so the `#none` fallback leaves the cursor unchanged without firing.
+    s = stages[i] else #outOfBounds -> #none;
+    out' = match s {
+      #none -> out,
+      stg -> apply_stage(out.module, out.batch, idx, stg, acc_facts, out.cur, span),
+    };
+    out
+  };
+  c = st.cur;
+  leaf = emit_terminal_step(st.module, st.batch, idx, c.region, c.idx, c.key, c.elem, c.accs, terminal, span);
+  unwind_open_frames(leaf.module, leaf.batch, c.frames, leaf.vals, acc_facts, span)
+}
+
+/// Applies one producer stage to the cursor.
+///
+/// Mirrors `emit_stages::apply_stage`: a `HighReindex` stage rewrites the key (and the element when a value
+/// lambda is present) in place; the other stages delegate to their emitters.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Active [EditBatch].
+/// - [idx]: Read-only [VerifyIndex].
+/// - [stage]: [ProducerStage] to apply.
+/// - [acc_facts]: Accumulator [EdgeFact]s.
+/// - [cur]: Current [StageCursor].
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [StageOut] with the advanced cursor.
+local apply_stage(
+  m: ZirModule,
+  batch: EditBatch,
+  idx: VerifyIndex,
+  stage: ProducerStage,
+  acc_facts: [EdgeFact],
+  cur: StageCursor,
+  span: Span,
+) -> StageOut = match stage {
+  #thetaApp(cl) -> emit_theta_app_stage(m, batch, idx, cl, acc_facts, cur, span),
+  #highReindex(hr) -> {
+    k = emit_reindex_key(m, batch, idx, cur.region, cur.key, hr.key_fn, hr.info, hr.affine_stride_ok, span);
+    // The optional value lambda maps the element after the key is rewritten.
+    match hr.val_fn {
+      #some(vf) -> {
+        v = eval_lambda_in_region(
+          k.module,
+          k.batch,
+          idx,
+          cur.region,
+          vf,
+          [cur.elem],
+          edge_fact_unknown(),
+          span,
+        );
+        StageOut(module: v.module, batch: v.batch, cur: cur with { key = k.val, elem = v.val })
+      },
+      #none -> StageOut(module: k.module, batch: k.batch, cur: cur with { key = k.val }),
+    }
+  },
+  #highDiscard(hd) -> emit_high_discard_stage(m, batch, idx, hd.pred_fn, hd.pred_arity, cur, span),
+};
+
+/// Inlines one Theta appender stage into the cursor region.
+///
+/// Mirrors `emit_stages::emit_theta_app_stage`: only `#appender` roles are producer stages; any other role
+/// leaves the cursor unchanged.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Active [EditBatch].
+/// - [idx]: Read-only [VerifyIndex].
+/// - [cl]: Analyzed [CountedLoop].
+/// - [acc_facts]: Accumulator [EdgeFact]s.
+/// - [cur]: Current [StageCursor].
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [StageOut] with the advanced cursor.
+local emit_theta_app_stage(
+  m: ZirModule,
+  batch: EditBatch,
+  idx: VerifyIndex,
+  cl: CountedLoop,
+  acc_facts: [EdgeFact],
+  cur: StageCursor,
+  span: Span,
+) -> StageOut = match cl.role {
+  #appender(shape, _) -> match shape {
+    #map(push_node, yielded) -> {
+      // The push node is replaced by the next stage, so only the yielded value is queried.
+      skip = cl.skip_nodes.push(push_node);
+      binds = [ValBind(old_val: cl.elem_val, new_val: cur.elem)];
+      args = [cur.idx, get_int(cl.acc_params, 0, -1)];
+      r = inline_region_filtered(batch, m, idx, cl.theta_body, cur.region, args, binds, skip, [yielded]);
+      elem = get_int(r.values, 0, -1);
+      StageOut(module: r.module, batch: r.batch, cur: cur with { elem = elem, key = cur.idx })
+    },
+    #filterMap(fm) -> emit_filter_map_stage(m, batch, idx, cl, fm, cur, span),
+    #flatMap(fm) -> emit_flat_map_stage(m, batch, idx, cl, fm, acc_facts, cur, span),
+  },
+  _ -> StageOut(module: m, batch:, cur:),
+};
+
+/// Evaluates a high-level discard predicate and opens a filter Gamma frame.
+///
+/// Mirrors `emit_stages::emit_high_discard_stage`: a binary predicate receives `(key, elem)`, a unary one
+/// receives `elem`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Active [EditBatch].
+/// - [idx]: Read-only [VerifyIndex].
+/// - [pred_fn]: Predicate lambda `ValueId`.
+/// - [pred_arity]: Predicate arity.
+/// - [cur]: Current [StageCursor].
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [StageOut] whose cursor region is the keep branch.
+local emit_high_discard_stage(
+  m: ZirModule,
+  batch: EditBatch,
+  idx: VerifyIndex,
+  pred_fn: int,
+  pred_arity: int,
+  cur: StageCursor,
+  span: Span,
+) -> StageOut {
+  args = if pred_arity == 2 then [cur.key, cur.elem] else [cur.elem];
+  cond = eval_lambda_in_region(m, batch, idx, cur.region, pred_fn, args, edge_fact_typed(#bool), span);
+  br = open_filter_branches(cond.module, cond.batch, cur.accs);
+  frame = FilterGammaFrame(
+    parent_region: cur.region,
+    sel: cond.val,
+    skip_br: br.skip_br,
+    keep_br: br.keep_br,
+  );
+  next = cur with { frames = cur.frames.push(#filterGamma(frame)), region = br.keep_br };
+  StageOut(module: br.module, batch: br.batch, cur: next)
+}
+
+/// Inlines a filterMap appender body: predicate first, then the keep branch inside a new filter frame.
+///
+/// Mirrors `emit_stages::emit_filter_map_stage`; one value map is shared by both inlines so the keep branch
+/// sees the values computed before the predicate.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Active [EditBatch].
+/// - [idx]: Read-only [VerifyIndex].
+/// - [cl]: Analyzed [CountedLoop].
+/// - [shape]: Its [FilterMapShape].
+/// - [cur]: Current [StageCursor].
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [StageOut] whose cursor region is the keep branch and whose element is the yielded value.
+local emit_filter_map_stage(
+  m: ZirModule,
+  batch: EditBatch,
+  idx: VerifyIndex,
+  cl: CountedLoop,
+  shape: FilterMapShape,
+  cur: StageCursor,
+  span: Span,
+) -> StageOut {
+  skip = cl.skip_nodes.push(shape.gamma_node);
+  empty_map: Map(int, int) = Map();
+  binds = [ValBind(old_val: cl.elem_val, new_val: cur.elem)];
+  args = [cur.idx, get_int(cl.acc_params, 0, -1)];
+  r1 = inline_region_filtered_with_map(
+    batch,
+    m,
+    idx,
+    cl.theta_body,
+    cur.region,
+    args,
+    binds,
+    skip,
+    empty_map,
+  );
+  mapped_pred = lookup_mapped(r1.val_map, r1.batch, shape.pred);
+  // An inverted predicate selects the keep branch on `false`, so it is negated first.
+  sp = if shape.invert_pred {
+    edit_batch_emit_prim(
+      r1.batch,
+      r1.module,
+      cur.region,
+      #none,
+      #not,
+      [mapped_pred],
+      edge_fact_typed(#bool),
+      span,
+    )
+  } else { EmitValOut(module: r1.module, batch: r1.batch, nid: -1, val: mapped_pred) };
+  br = open_filter_branches(sp.module, sp.batch, cur.accs);
+  frame = FilterGammaFrame(parent_region: cur.region, sel: sp.val, skip_br: br.skip_br, keep_br: br.keep_br);
+  r2 = inline_region_filtered_with_map(
+    br.batch,
+    br.module,
+    idx,
+    shape.keep_branch,
+    br.keep_br,
+    [],
+    [],
+    [shape.push_node],
+    r1.val_map,
+  );
+  elem = lookup_mapped(r2.val_map, r2.batch, shape.yielded);
+  next = cur with { frames = cur.frames.push(#filterGamma(frame)), region = br.keep_br, elem = elem };
+  StageOut(module: r2.module, batch: r2.batch, cur: next)
+}
+
+/// Closes every open frame from the innermost outward.
+///
+/// Mirrors `emit_stages::unwind_open_frames`: each frame turns the current leaf accumulators into the outputs
+/// of the Gamma (or Gamma-wrapped Theta) it opened in its parent region.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Active [EditBatch].
+/// - [frames]: Open frames, outermost first.
+/// - [leaf_accs]: Accumulators produced by the terminal step.
+/// - [acc_facts]: Accumulator [EdgeFact]s.
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [ValsOut] carrying the outermost region's accumulator values.
+local unwind_open_frames(
+  m: ZirModule,
+  batch: EditBatch,
+  frames: [OpenFrame],
+  leaf_accs: [int],
+  acc_facts: [EdgeFact],
+  span: Span,
+) -> ValsOut = loop {
+  initial stack = frames;
+  initial out = ValsOut(module: m, batch:, vals: leaf_accs);
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, frame) -> {
+      stack' = rest;
+      out' = match frame {
+        #filterGamma(fg) -> {
+          mk = set_region_results(out.module, fg.keep_br, out.vals);
+          emit_two_branch_gamma(
+            mk,
+            out.batch,
+            fg.parent_region,
+            #none,
+            fg.sel,
+            fg.skip_br,
+            fg.keep_br,
+            acc_facts,
+            span,
+          )
+        },
+        #flatMapTheta(fl) -> unwind_flat_map_frame(out.module, out.batch, fl, out.vals, acc_facts, span),
+      };
+    },
+  };
+  out
+};
+
+/// Closes one flatMap frame: finishes the inner Theta body, emits the Theta, and wraps it in its guard Gamma.
+///
+/// Mirrors `emit_stages::unwind_flat_map_frame`. The inner body results are `[cont, next_j] ++ leaf_accs`;
+/// the Theta inputs are `[0] ++ outer_accs`; the loop branch returns the Theta outputs after the index.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Active [EditBatch].
+/// - [frame]: [FlatMapFrame] to close.
+/// - [leaf_accs]: Accumulators produced inside the inner body.
+/// - [acc_facts]: Accumulator [EdgeFact]s.
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [ValsOut] carrying the guard Gamma outputs in the parent region.
+local unwind_flat_map_frame(
+  m: ZirModule,
+  batch: EditBatch,
+  frame: FlatMapFrame,
+  leaf_accs: [int],
+  acc_facts: [EdgeFact],
+  span: Span,
+) -> ValsOut {
+  adv = emit_step_advance(m, batch, frame.inner_theta_body, frame.inner_idx_param, frame.inner_len, span);
+  // `first` is the next index and `second` the continue flag.
+  m_tb = set_region_results(adv.module, frame.inner_theta_body, [adv.second, adv.first] ++ leaf_accs);
+  t_in = [frame.inner_zero] ++ frame.outer_accs;
+  t_facts = [edge_fact_typed(#int)] ++ acc_facts;
+  th = edit_batch_emit_node(
+    adv.batch,
+    m_tb,
+    frame.loop_br,
+    #none,
+    #theta(frame.inner_theta_body),
+    t_in,
+    t_facts,
+    span,
+  );
+  m_lb = set_region_results(th.module, frame.loop_br, drop_first(th.outs));
+  emit_two_branch_gamma(
+    m_lb,
+    th.batch,
+    frame.parent_region,
+    #none,
+    frame.has_sub,
+    frame.skip_br,
+    frame.loop_br,
+    acc_facts,
+    span,
+  )
+}

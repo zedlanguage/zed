@@ -1,0 +1,178 @@
+//! Linear `RC=1` array and multiset slot helpers for `IncrementalReplayState`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/incremental.rs
+//!
+//! Shared zero-copy array allocation, update, and growth primitives over `[Digest]`, `[OptDigest]`,
+//! `[DigestMultiset]`, `[int]`, and `[bool]` backing `incremental_state_hash`, `incremental_state`,
+//! `incremental_edits`, and `incremental_commit`.
+
+import hash.digest.{Digest};
+
+import verify.law_replay.incremental_hash_types.{
+  DigestMultiset,
+  digest_multiset_empty,
+  digest_multiset_insert,
+  digest_multiset_remove,
+};
+
+/// Optional 32-byte digest stored in per-region, per-node, and per-value incremental hash caches.
+type OptDigest = #some(Digest) | #none;
+
+/// Maximum number of order-sensitive nodes per region permitted on the Tier-1 fast path (`16`).
+///
+/// Mirrors `incremental.rs::MAX_TIER1_EFFECTS`.
+///
+/// ## Returns
+/// Integer constant `16`.
+max_tier1_effects() -> int = 16;
+
+/// Allocates a length-[n] array filled with [d] in $O(n)$ time.
+///
+/// ## Params
+/// - [n]: Desired length.
+/// - [d]: Initial [Digest].
+///
+/// ## Returns
+/// Populated `[Digest]` array.
+fill_digests(n: int, d: Digest) -> [Digest] = loop i {
+  initial .out: [Digest] = [];
+  while i < n;
+  out' = out.push(d);
+}.out;
+
+/// Updates `xs[idx]` to [val] linearly at `RC=1` when in bounds.
+///
+/// ## Params
+/// - [xs]: Owned `[Digest]` array.
+/// - [idx]: Target slot index.
+/// - [val]: Replacement [Digest].
+///
+/// ## Returns
+/// Updated `[Digest]` array.
+set_digest_slot(xs: [Digest], idx: int, val: Digest) -> [Digest] = if idx >= 0 && idx < xs.len {
+  empty: [Digest] = [];
+  xs.set(idx, val) else #outOfBounds -> empty
+} else { xs };
+
+/// Allocates a length-[n] array of `#none` optional digests in $O(n)$ time.
+///
+/// ## Params
+/// - [n]: Desired length.
+///
+/// ## Returns
+/// Array of `max(n, 0)` `#none` entries.
+fill_opt_digests(n: int) -> [OptDigest] = loop i {
+  initial .out: [OptDigest] = [];
+  while i < n;
+  none_d: OptDigest = #none;
+  out' = out.push(none_d);
+}.out;
+
+/// Updates `xs[idx]` to [val] linearly at `RC=1` when in bounds.
+///
+/// ## Params
+/// - [xs]: Owned `[OptDigest]` array.
+/// - [idx]: Target slot index.
+/// - [val]: Replacement [OptDigest].
+///
+/// ## Returns
+/// Updated `[OptDigest]` array.
+set_opt_digest_slot(xs: [OptDigest], idx: int, val: OptDigest) -> [OptDigest] = if idx >= 0 && idx < xs.len {
+  empty: [OptDigest] = [];
+  xs.set(idx, val) else #outOfBounds -> empty
+} else { xs };
+
+/// Extends [xs] with `#none` entries until its length reaches at least [target_len].
+///
+/// ## Params
+/// - [xs]: Owned `[OptDigest]` array.
+/// - [target_len]: Desired minimum length.
+///
+/// ## Returns
+/// Grown `[OptDigest]` array.
+grow_opt_digests(xs: [OptDigest], target_len: int) -> [OptDigest] = loop {
+  initial .out = xs;
+  while out.len < target_len;
+  none_d: OptDigest = #none;
+  out' = out.push(none_d);
+}.out;
+
+/// Allocates a length-[n] array of empty [DigestMultiset] tables in $O(n)$ time.
+///
+/// ## Params
+/// - [n]: Desired length.
+///
+/// ## Returns
+/// Array of `max(n, 0)` empty [DigestMultiset] values.
+fill_digest_multisets(n: int) -> [DigestMultiset] = loop i {
+  initial .out: [DigestMultiset] = [];
+  while i < n;
+  out' = out.push(digest_multiset_empty());
+}.out;
+
+/// Updates `xs[idx]` to [val] linearly at `RC=1` when in bounds.
+///
+/// ## Params
+/// - [xs]: Owned `[DigestMultiset]` array.
+/// - [idx]: Target slot index.
+/// - [val]: Replacement [DigestMultiset].
+///
+/// ## Returns
+/// Updated `[DigestMultiset]` array.
+set_digest_multiset_slot(xs: [DigestMultiset], idx: int, val: DigestMultiset) -> [DigestMultiset] = if idx
+  >= 0
+  && idx < xs.len {
+  empty: [DigestMultiset] = [];
+  xs.set(idx, val) else #outOfBounds -> empty
+} else { xs };
+
+/// Inserts or removes one copy of [d] in `xs[rid]` linearly at `RC=1`.
+///
+/// ## Params
+/// - [xs]: Owned per-region unreached digest multiset table.
+/// - [rid]: Target `RegionId`.
+/// - [insert]: `true` to insert [d], `false` to remove one copy of [d].
+/// - [d]: Node [Digest] to update.
+///
+/// ## Returns
+/// Updated `[DigestMultiset]` array.
+update_region_unreached(xs: [DigestMultiset], rid: int, insert: bool, d: Digest) -> [DigestMultiset] = if rid
+  >= 0
+  && rid < xs.len {
+  empty: [DigestMultiset] = [];
+  cur = xs[rid] else #outOfBounds -> digest_multiset_empty();
+  // Detach slot `rid` first so `cur` drops to `RC=1` before multiset update.
+  x0: [DigestMultiset] = xs.set(rid, digest_multiset_empty()) else #outOfBounds -> empty;
+  next = if insert then digest_multiset_insert(cur, d) else digest_multiset_remove(cur, d);
+  x0.set(rid, next) else #outOfBounds -> empty
+} else { xs };
+
+/// Extends an `[int]` array with [val] until its length reaches at least [target_len].
+///
+/// ## Params
+/// - [xs]: Owned integer array.
+/// - [target_len]: Desired minimum length.
+/// - [val]: Padding integer.
+///
+/// ## Returns
+/// Grown `[int]` array.
+grow_int_vec(xs: [int], target_len: int, val: int) -> [int] = loop {
+  initial .out = xs;
+  while out.len < target_len;
+  out' = out.push(val);
+}.out;
+
+/// Extends a `[bool]` array with [val] until its length reaches at least [target_len].
+///
+/// ## Params
+/// - [xs]: Owned boolean array.
+/// - [target_len]: Desired minimum length.
+/// - [val]: Padding boolean.
+///
+/// ## Returns
+/// Grown `[bool]` array.
+grow_bool_vec(xs: [bool], target_len: int, val: bool) -> [bool] = loop {
+  initial .out = xs;
+  while out.len < target_len;
+  out' = out.push(val);
+}.out;

@@ -1,0 +1,140 @@
+//! Keypath remapping pass for single-function $O(|F_{fid}|)$ module extraction.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/incremental_extract.rs
+//!
+//! Supporting submodule of `verify.law_replay.incremental_extract` implementing `copy_keypath` and
+//! `populate_extracted_keypaths`.
+
+import verify.law_replay.incremental_extract_ops.{ExtractedRegionEntry, extracted_entry_empty};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_keypath_of};
+
+import verify.law_replay.keypath.{node_outputs_arr};
+
+import zir.hash.util.{default_region};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{KeyPath, KeyStep, ValueKeyPath};
+
+/// Remaps a single [ValueKeyPath] attached to [old_vid] into extracted value coordinates.
+///
+/// Mirrors `incremental_extract.rs::copy_keypath`.
+///
+/// ## Params
+/// - [idx]: Source [ReplayIndex] carrying keypath provenance.
+/// - [old_vid]: Source `ValueId`.
+/// - [value_map]: Old-to-new `ValueId` map.
+/// - [acc]: Accumulated extracted [ValueKeyPath] list.
+///
+/// ## Returns
+/// Updated [ValueKeyPath] list.
+local copy_keypath(
+  idx: ReplayIndex,
+  old_vid: int,
+  value_map: Map(int, int),
+  acc: [ValueKeyPath],
+) -> [ValueKeyPath] = match replay_index_keypath_of(idx, old_vid) {
+  #none -> acc,
+  #some(kp) -> {
+    new_val = value_map.get(kp.value) else #notFound -> -1;
+    if new_val < 0 { acc } else {
+      src_st = match kp.source {
+        #none -> {
+          .ok = true;
+          .src = #none;
+        },
+        #some(s) -> {
+          ns = value_map.get(s) else #notFound -> -1;
+          {
+            .ok = ns >= 0;
+            .src = if ns >= 0 then #some(ns) else #none;
+          }
+        },
+      };
+      if !src_st.ok { acc } else {
+        steps_st = loop i {
+          initial out: [KeyStep] = [];
+          initial ok = true;
+          while i < kp.keypath.steps.len && ok;
+          st = kp.keypath.steps[i] else #outOfBounds -> #rank(0);
+          match st {
+            #dynamicKey(v) -> {
+              nv = value_map.get(v) else #notFound -> -1;
+              if nv < 0 {
+                ok' = false;
+              } else {
+                out' = out.push(#dynamicKey(nv));
+              };
+            },
+            other -> {
+              out' = out.push(other);
+            },
+          };
+          {
+            .out = out;
+            .ok = ok;
+          }
+        };
+        if steps_st.ok {
+          acc.push(
+            ValueKeyPath(
+              value: new_val,
+              source: src_st.src,
+              transform: kp.transform,
+              keypath: KeyPath(steps: steps_st.out),
+              origin: kp.origin,
+            ),
+          )
+        } else { acc }
+      }
+    }
+  },
+};
+
+/// Remaps all [ValueKeyPath] entries belonging to extracted values in [order].
+///
+/// Mirrors `incremental_extract.rs::populate_extracted_keypaths`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [idx]: Source [ReplayIndex] carrying `keypaths`.
+/// - [order]: BFS [ExtractedRegionEntry] list.
+/// - [value_map]: Old-to-new `ValueId` map.
+///
+/// ## Returns
+/// Extracted [ValueKeyPath] list.
+populate_extracted_keypaths(
+  m: ZirModule,
+  idx: ReplayIndex,
+  order: [ExtractedRegionEntry],
+  value_map: Map(int, int),
+) -> [ValueKeyPath] = if idx.keypaths.len == 0 { [] } else {
+  loop i {
+    initial acc: [ValueKeyPath] = [];
+    while i < order.len;
+    ent = order[i] else #outOfBounds -> extracted_entry_empty();
+    a1 = if ent.old_rid >= 0 && ent.old_rid < m.regions.len {
+      old_reg = m.regions[ent.old_rid] else #outOfBounds -> default_region();
+      loop pi {
+        initial kps = acc;
+        while pi < old_reg.params.len;
+        kps' = copy_keypath(idx, old_reg.params[pi] else #outOfBounds -> -1, value_map, kps);
+        kps
+      }
+    } else { acc };
+    acc' = loop j {
+      initial kps = a1;
+      while j < ent.live_nodes.len;
+      outs = node_outputs_arr(m, ent.live_nodes[j] else #outOfBounds -> -1);
+      kps' = loop oi {
+        initial inner = kps;
+        while oi < outs.len;
+        inner' = copy_keypath(idx, outs[oi] else #outOfBounds -> -1, value_map, inner);
+        inner
+      };
+      kps
+    };
+    acc
+  }
+};

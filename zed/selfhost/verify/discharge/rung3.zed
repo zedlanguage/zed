@@ -1,0 +1,76 @@
+//! Rung 3: Strictly iterative weakly term-acyclic rewrite saturation with canonical AC operand sorting
+//! (`design/04-06 §3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung3.rs (`run_rung3`) 1-to-1, composing
+//! `verify.discharge.rung3_acyclic`, `verify.discharge.rung3_ac`, `verify.discharge.rung3_rewrite`, and
+//! residual forwarding to `verify.discharge.rung2`.
+
+import verify.discharge.expr_eq.{proof_expr_eq};
+
+import verify.discharge.expr_util.{ProvedOutcome, RungOutcome};
+
+import verify.discharge.rung2.{run_rung2};
+
+import verify.discharge.rung3_ac.{canonicalize_ac, is_merged_true, rung3_cert};
+
+import verify.discharge.rung3_acyclic.{is_weakly_term_acyclic};
+
+import verify.discharge.rung3_rewrite.{apply_one_rewrite_iter};
+
+import verify.discharge.types.{DischargeConfig, ObligationBinder, RewriteLawSpec, StructuralRefusal};
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+/// Executes Rung 3: verifies static weak term-acyclicity over [rewrite_laws], then runs bounded iterative
+/// rewrite normalization + AC operand sorting.
+///
+/// Mirrors `rung3.rs::run_rung3` 1-to-1.
+///
+/// ## Params
+/// - [binders]: obligation binders.
+/// - [premises]: active premise expressions.
+/// - [goal]: target proposition expression.
+/// - [rewrite_laws]: candidate equational rewrite rules.
+/// - [config]: discharge configuration supplying `max_rewrite_steps`.
+///
+/// ## Returns
+/// `#roProved`, `#roRefused(#rcCyclicRewriteSystem)`, Rung 2 residual outcome, or `#roOpen`.
+run_rung3(
+  binders: [ObligationBinder],
+  premises: [ProofExpr],
+  goal: ProofExpr,
+  rewrite_laws: [RewriteLawSpec],
+  config: DischargeConfig,
+) -> RungOutcome {
+  if rewrite_laws.len == 0 { #roOpen } else if !is_weakly_term_acyclic(rewrite_laws) {
+    #roRefused(
+      StructuralRefusal(
+        rung: #rung3,
+        refusal_class: #rcCyclicRewriteSystem,
+        detail: "rewrite rule set failed static weak term-acyclicity check",
+      ),
+    )
+  } else {
+    // Normalize iteratively up to `max_rewrite_steps`, AC-sorting after each rewrite step.
+    st = loop step {
+      initial .cur: ProofExpr = canonicalize_ac(goal);
+      initial .done = false;
+      while !done && step < config.max_rewrite_steps;
+      match apply_one_rewrite_iter(cur, rewrite_laws) {
+        #peSome(next) -> {
+          norm = canonicalize_ac(next);
+          cur' = norm;
+          if is_merged_true(norm) {
+            done' = true;
+          };
+        },
+        #peNone -> {
+          done' = true;
+        },
+      };
+    };
+    if is_merged_true(st.cur) {
+      #roProved(ProvedOutcome(grade: #ogProved(rung3_cert(goal, st.cur)), witness: #ptNone))
+    } else if !proof_expr_eq(st.cur, goal) { run_rung2(binders, premises, st.cur, config) } else { #roOpen }
+  }
+}

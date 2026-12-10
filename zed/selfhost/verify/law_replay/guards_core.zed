@@ -1,0 +1,357 @@
+//! Leaf purity-independent guards: `Join3` packed flags, certificate composition, iterative IEEE-754 and
+//! failure-atom type scans, and lambda metadata queries.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/guards.rs
+//!
+//! Supporting submodule of `verify.law_replay.guards` implementing the core leaf analyzers.
+
+import hash.digest.{Digest, digest_zero};
+
+import intern.interner.{StringInterner, SymId};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of, replay_index_producer};
+
+import zir.bytes.{int_fits_i64};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.remap.{NodeRemapInfo, ZirEdgeInvertibility, ZirInjectivityCert, zir_injectivity_catalog_version};
+
+import zir.remap_hash.{hash_cert_canonical};
+
+/// Decoded `Join3` packed flags matching `zed-check` / `zed-codegen`.
+///
+/// ## Fields
+/// - [lp]: Left-only policy (`0` drop, `1` keep, `2` assert-empty).
+/// - [bp]: Both-present policy (`0` drop, `1` keep, `2` assert-empty).
+/// - [rp]: Right-only policy (`0` drop, `1` keep, `2` assert-empty).
+/// - [la]: Left arity encoding.
+/// - [ra]: Right arity encoding.
+/// - [has_handlers]: `true` when custom handler closures are attached.
+/// - [left_semi]: `true` for left-semi join mode.
+struct Join3Flags { lp: int, bp: int, rp: int, la: int, ra: int, has_handlers: bool, left_semi: bool }
+
+/// `Join3` region policy constant: drop unmatched entries (`0`).
+///
+/// ## Returns
+/// Policy code `0`.
+policy_drop() -> int = 0;
+
+/// `Join3` region policy constant: keep unmatched entries (`1`).
+///
+/// ## Returns
+/// Policy code `1`.
+policy_keep() -> int = 1;
+
+/// `Join3` region policy constant: assert empty region (`2`).
+///
+/// ## Returns
+/// Policy code `2`.
+policy_assert_empty() -> int = 2;
+
+/// Decodes `Join3` packed flags from a constant integer [raw].
+///
+/// ## Params
+/// - [raw]: Packed `i64` join flags word.
+///
+/// ## Returns
+/// Decoded [Join3Flags].
+decode_join3_flags(raw: int) -> Join3Flags = Join3Flags(
+  lp: bitAnd(raw, 3),
+  bp: bitAnd(shr(raw, 2), 3),
+  rp: bitAnd(shr(raw, 4), 3),
+  la: bitAnd(shr(raw, 6), 3),
+  ra: bitAnd(shr(raw, 8), 3),
+  has_handlers: bitAnd(raw, 1024) != 0,
+  left_semi: bitAnd(raw, 2048) != 0,
+);
+
+/// Extracts an exact signed 64-bit integer constant from [vid], or `#none`.
+///
+/// Mirrors `monoid.rs::const_i64`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [vid]: Candidate `ValueId`.
+///
+/// ## Returns
+/// `#some(n)` when [vid] is `#const(#int(n))` fitting in `i64`, otherwise `#none`.
+const_i64(m: ZirModule, idx: ReplayIndex, vid: int) -> #some(int) | #none = match replay_index_const_of(
+  idx,
+  m,
+  vid,
+) {
+  #some(#int(n)) -> if int_fits_i64(n) then #some(n) else #none,
+  _ -> #none,
+};
+
+/// Computes the canonical `Domain::Cert` BLAKE3-256 digest of [cert].
+///
+/// Mirrors `zed_zir::alpha_hash_cert` (`remap_hash.rs::hash_cert_canonical`) over live
+/// `zir.remap.ZirInjectivityCert`.
+///
+/// ## Params
+/// - [cert]: Injectivity certificate.
+/// - [interner]: Symbol interner resolving `#tagged` and `#uniqueField` symbols to text.
+///
+/// ## Returns
+/// Canonical 32-byte BLAKE3-256 [Digest].
+alpha_hash_cert(cert: ZirInjectivityCert, interner: StringInterner) -> Digest = hash_cert_canonical(
+  cert,
+  interner,
+);
+
+/// Combines two [ZirEdgeInvertibility] tiers for sequential composition $r_2 \circ r_1$.
+///
+/// ## Params
+/// - [a]: First edge invertibility tier.
+/// - [b]: Second edge invertibility tier.
+///
+/// ## Returns
+/// Composed [ZirEdgeInvertibility].
+local compose_invertibility(
+  a: ZirEdgeInvertibility,
+  b: ZirEdgeInvertibility,
+) -> ZirEdgeInvertibility = match (a, b) {
+  (#bijective, #bijective) -> #bijective,
+  // Any mix of bijective and injective tiers stays injective.
+  (#bijective, #injective) -> #injective,
+  (#injective, #bijective) -> #injective,
+  (#injective, #injective) -> #injective,
+  _ -> #backlinked,
+};
+
+/// Composes two verified [ZirInjectivityCert] witnesses for $r_2 \circ r_1$.
+///
+/// Mirrors `guards.rs::compose_certs`: two `#monotoneIntAffine` details compose to one Entry-5 affine map;
+/// any other pair keeps the outer entry and detail and nests both inputs as sub-witnesses. The canonical
+/// BLAKE3 digest is recomputed via [alpha_hash_cert].
+///
+/// ## Params
+/// - [c1]: Optional first certificate ($r_1$).
+/// - [c2]: Optional second certificate ($r_2$).
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#some(ZirInjectivityCert)` when both inputs are present, otherwise `#none`.
+compose_certs(
+  c1: #some(ZirInjectivityCert) | #none,
+  c2: #some(ZirInjectivityCert) | #none,
+  interner: StringInterner,
+) -> #some(ZirInjectivityCert) | #none = match (c1, c2) {
+  (#some(a), #some(b)) -> {
+    // Two integer affine maps fold into one Entry-5 affine map; anything else nests both inputs.
+    comp = match (a.detail, b.detail) {
+      (#monotoneIntAffine(s1, o1), #monotoneIntAffine(s2, o2)) -> (
+        #strictMonotone,
+        #monotoneIntAffine(s2 * s1, s2 * o1 + o2),
+        [],
+      ),
+      _ -> (b.entry, b.detail, [a, b]),
+    };
+    (entry, detail, subs) = comp;
+    raw = ZirInjectivityCert(
+      catalog_version: zir_injectivity_catalog_version(),
+      entry:,
+      invertibility: compose_invertibility(a.invertibility, b.invertibility),
+      requires_collision_atom: a.requires_collision_atom || b.requires_collision_atom,
+      digest: digest_zero(),
+      detail:,
+      sub_witnesses: subs,
+    );
+    #some(raw with { digest = alpha_hash_cert(raw, interner) })
+  },
+  _ -> #none,
+};
+
+/// Pushes all [ZirType] elements of [elems] onto [stack].
+///
+/// ## Params
+/// - [stack]: Active worklist stack.
+/// - [elems]: Child types to append.
+///
+/// ## Returns
+/// Extended worklist stack.
+local push_types(stack: [ZirType], elems: [ZirType]) -> [ZirType] = loop i {
+  initial s = stack;
+  while i < elems.len;
+  s' = s.push(elems[i] else #outOfBounds -> #unit);
+  s
+};
+
+/// Iteratively returns `true` iff [ty] contains or is an IEEE float (`#f64`/`#f32`).
+///
+/// ## Params
+/// - [ty]: Candidate [ZirType].
+///
+/// ## Returns
+/// `true` iff any reachable component type is `#f64` or `#f32`.
+is_float_type(ty: ZirType) -> bool = loop {
+  initial stack = [ty];
+  initial found = false;
+  while stack.len > 0 && !found;
+  match stack.pop() {
+    #empty -> {
+      stack' = [];
+    },
+    (rest, cur) -> match cur {
+      #f64 -> {
+        found' = true;
+        stack' = rest;
+      },
+      #f32 -> {
+        found' = true;
+        stack' = rest;
+      },
+      #array(inner) -> {
+        stack' = rest.push(inner);
+      },
+      #set(inner) -> {
+        stack' = rest.push(inner);
+      },
+      #range(inner) -> {
+        stack' = rest.push(inner);
+      },
+      #map(k, v) -> {
+        stack' = rest.push(k).push(v);
+      },
+      #tuple(elems) -> {
+        stack' = push_types(rest, elems);
+      },
+      #union(elems) -> {
+        stack' = push_types(rest, elems);
+      },
+      #record(fields) -> {
+        stack' = loop i {
+          initial s = rest;
+          while i < fields.len;
+          rf = fields[i] else #outOfBounds -> ZirRecordField(field: SymId(raw: 0), ty: #unit);
+          s' = s.push(rf.ty);
+          s
+        };
+      },
+      _ -> {
+        stack' = rest;
+      },
+    },
+  };
+  found
+};
+
+/// Iteratively returns `true` iff [ty] may hold a bare or payloaded failure atom.
+///
+/// ## Params
+/// - [ty]: Candidate [ZirType].
+///
+/// ## Returns
+/// `true` iff [ty] is `#unknown`, `#atom(_)`, or a `#union` admitting one.
+type_admits_atom(ty: ZirType) -> bool = loop {
+  initial stack = [ty];
+  initial found = false;
+  while stack.len > 0 && !found;
+  match stack.pop() {
+    #empty -> {
+      stack' = [];
+    },
+    (rest, cur) -> match cur {
+      #unknown -> {
+        found' = true;
+        stack' = rest;
+      },
+      #atomAny -> {
+        found' = true;
+        stack' = rest;
+      },
+      #atomSym(_) -> {
+        found' = true;
+        stack' = rest;
+      },
+      #union(arms) -> {
+        stack' = push_types(rest, arms);
+      },
+      _ -> {
+        stack' = rest;
+      },
+    },
+  };
+  found
+};
+
+/// Returns the static atom [SymId] if [vid] is produced by `#const(#atom)` or `#atomWrap`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(SymId)` or `#none`.
+static_failure_atom(m: ZirModule, idx: ReplayIndex, vid: int) -> #some(SymId)
+  | #none = match replay_index_producer(idx, vid) {
+  #none -> #none,
+  #some(prod) -> if prod < 0 || prod >= m.nodes.len { #none } else {
+    n = m.nodes[prod] else #outOfBounds -> default_node();
+    match n.kind {
+      #constVal(cid) -> if cid >= 0 && cid < m.consts.len {
+        match m.consts[cid] else #outOfBounds -> #unit { #atom(sym) -> #some(sym), _ -> #none }
+      } else { #none },
+      #prim(#atomWrap(sym)) -> #some(sym),
+      _ -> #none,
+    }
+  },
+};
+
+/// Returns the body `RegionId` when [val] is produced by a `#lambda` node.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [val]: Candidate closure `ValueId`.
+///
+/// ## Returns
+/// `#some(body_rid)` or `#none`.
+lambda_body_of(m: ZirModule, idx: ReplayIndex, val: int) -> #some(int) | #none = match replay_index_producer(
+  idx,
+  val,
+) {
+  #none -> #none,
+  #some(prod) -> if prod < 0 || prod >= m.nodes.len { #none } else {
+    n = m.nodes[prod] else #outOfBounds -> default_node();
+    match n.kind { #lambda(body, _, _) -> #some(body), _ -> #none }
+  },
+};
+
+/// Returns `(param_count, result_count)` when [val] is produced by a `#lambda` node.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [val]: Candidate closure `ValueId`.
+///
+/// ## Returns
+/// `#some((param_count, result_count))` or `#none`.
+lambda_arity(m: ZirModule, idx: ReplayIndex, val: int) -> #some((int, int))
+  | #none = match replay_index_producer(idx, val) {
+  #none -> #none,
+  #some(prod) -> if prod < 0 || prod >= m.nodes.len { #none } else {
+    n = m.nodes[prod] else #outOfBounds -> default_node();
+    match n.kind { #lambda(_, pc, rc) -> #some((pc, rc)), _ -> #none }
+  },
+};
+
+/// Returns `true` iff [info] carries an explicit `#identity` injectivity certificate.
+///
+/// ## Params
+/// - [info]: Node remap metadata.
+///
+/// ## Returns
+/// `true` iff `info.cert` is `#some(c)` with `c.detail` equal to `#identity`.
+cert_is_identity(info: NodeRemapInfo) -> bool = match info.cert {
+  #some(c) -> c.detail is #identity,
+  #none -> false,
+};

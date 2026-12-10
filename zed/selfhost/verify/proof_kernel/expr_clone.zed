@@ -1,0 +1,241 @@
+//! Strictly iterative deep cloning for [ProofVal] and [ProofExpr].
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/expr_ops.rs (iterative `Clone`) using explicit worklist stacks
+//! so arbitrarily deep untrusted ASTs never overflow the call stack.
+
+import verify.proof_kernel.expr.{
+  BinOp,
+  CallExpr,
+  ProofExpr,
+  ProofVal,
+  UnOp,
+  expr_binary,
+  expr_bool,
+  expr_if,
+  expr_let,
+  expr_unary,
+};
+
+import intern.interner.{SymId};
+
+/// Worklist task for strictly iterative deep cloning of a [ProofVal].
+///
+/// ## Variants
+/// - [#visit]: Inspect node and push children or leaf clone.
+/// - [#buildTuple]: Pop `n` cloned elements and assemble `#tuple`.
+type ValCloneTask = #visit(ProofVal) | #buildTuple(int);
+
+/// Strictly iterative deep clone of [val] mirroring `Clone for ProofVal`.
+///
+/// ## Params
+/// - [val]: Source value tree.
+///
+/// ## Returns
+/// Structurally identical [ProofVal] constructed without native recursion.
+val_clone(val: ProofVal) -> ProofVal {
+  res = loop {
+    initial tasks: [ValCloneTask] = [#visit(val)];
+    initial out: [ProofVal] = [];
+    while tasks.len > 0;
+    match tasks.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, task) -> match task {
+        #visit(v) -> match v {
+          #bool(b) -> {
+            tasks' = rest;
+            out' = out.push(#bool(b));
+          },
+          #int(n) -> {
+            tasks' = rest;
+            out' = out.push(#int(n));
+          },
+          #atom(a) -> {
+            tasks' = rest;
+            out' = out.push(#atom(a));
+          },
+          #tuple(xs) -> {
+            // Push children in reverse so left-to-right order is preserved on `out`.
+            next_tasks = loop idx {
+              initial acc = rest.push(#buildTuple(xs.len));
+              while idx < xs.len;
+              rev = xs.len - 1 - idx;
+              elem = xs[rev] else #outOfBounds -> #bool(false);
+              acc' = acc.push(#visit(elem));
+              acc
+            };
+            tasks' = next_tasks;
+          },
+        },
+        #buildTuple(len) -> {
+          start = max(0, out.len - len);
+          elems = out.slice(start, out.len);
+          tasks' = rest;
+          out' = out.slice(0, start).push(#tuple(elems));
+        },
+      },
+    };
+    out
+  };
+  match res.pop() { #empty -> #bool(false), (_rest, v) -> v }
+}
+
+/// Worklist task for strictly iterative deep cloning of a [ProofExpr].
+///
+/// ## Variants
+/// - [#visit]: Inspect node and queue children.
+/// - [#buildUnary]: Pop 1 arg and assemble `#unary`.
+/// - [#buildBinary]: Pop rhs, lhs and assemble `#binary`.
+/// - [#buildIf]: Pop else, then, cond and assemble `#ifExpr`.
+/// - [#buildTuple]: Pop `n` elements and assemble `#tuple`.
+/// - [#buildCall]: Pop `n` args and assemble `#call`.
+/// - [#buildLet]: Pop body, value and assemble `#letExpr`.
+type ExprCloneTask = #visit(ProofExpr)
+  | #buildUnary(UnOp)
+  | #buildBinary(BinOp)
+  | #buildIf
+  | #buildTuple(int)
+  | #buildCall(SymId, int)
+  | #buildLet(SymId);
+
+/// State pair threaded through one step of iterative [expr_clone].
+///
+/// ## Fields
+/// - [tasks]: Remaining clone worklist stack.
+/// - [out]: Rebuilt expression stack.
+struct ExprCloneState { tasks: [ExprCloneTask], out: [ProofExpr] }
+
+/// Pushes child visit tasks in reverse order onto [tasks].
+///
+/// ## Params
+/// - [elems]: Child expressions to schedule left-to-right.
+/// - [tasks]: Active clone task stack.
+///
+/// ## Returns
+/// Updated task stack with children pushed in reverse order.
+local push_rev_expr_visits(elems: [ProofExpr], tasks: [ExprCloneTask]) -> [ExprCloneTask] = loop i {
+  initial acc = tasks;
+  while i < elems.len;
+  rev = elems.len - 1 - i;
+  e = elems[rev] else #outOfBounds -> expr_bool(false);
+  acc' = acc.push(#visit(e));
+  acc
+};
+
+/// Expands one `#visit` task during iterative [expr_clone].
+///
+/// ## Params
+/// - [node]: Expression node being cloned.
+/// - [tasks]: Remaining worklist.
+/// - [out]: Output expression stack.
+///
+/// ## Returns
+/// Updated [ExprCloneState].
+local step_visit_clone(
+  node: ProofExpr,
+  tasks: [ExprCloneTask],
+  out: [ProofExpr],
+) -> ExprCloneState = match node {
+  #val(v) -> ExprCloneState(tasks:, out: out.push(#val(val_clone(v)))),
+  #var(sym) -> ExprCloneState(tasks:, out: out.push(#var(sym))),
+  #unary(u) -> ExprCloneState(tasks: tasks.push(#buildUnary(u.op)).push(#visit(u.arg)), out:),
+  #binary(b) -> {
+    t1 = tasks.push(#buildBinary(b.op)).push(#visit(b.rhs)).push(#visit(b.lhs));
+    ExprCloneState(tasks: t1, out:)
+  },
+  #ifExpr(i) -> {
+    t1 = tasks.push(#buildIf).push(#visit(i.else_branch)).push(#visit(i.then_branch));
+    ExprCloneState(tasks: t1.push(#visit(i.cond)), out:)
+  },
+  #tuple(xs) -> {
+    t1 = push_rev_expr_visits(xs, tasks.push(#buildTuple(xs.len)));
+    ExprCloneState(tasks: t1, out:)
+  },
+  #call(c) -> {
+    t1 = push_rev_expr_visits(c.args, tasks.push(#buildCall(c.func, c.args.len)));
+    ExprCloneState(tasks: t1, out:)
+  },
+  #letExpr(l) -> {
+    t1 = tasks.push(#buildLet(l.name)).push(#visit(l.body)).push(#visit(l.value));
+    ExprCloneState(tasks: t1, out:)
+  },
+};
+
+/// Pops one expression from [out], falling back to `false` on empty stack.
+///
+/// ## Params
+/// - [out]: Expression stack.
+///
+/// ## Returns
+/// Pair of remaining stack and top expression.
+local pop_expr_pair(out: [ProofExpr]) -> ([ProofExpr], ProofExpr) = match out.pop() {
+  #empty -> ([], expr_bool(false)),
+  (rest, top) -> (rest, top),
+};
+
+/// Strictly iterative deep clone of [expr] mirroring `Clone for ProofExpr`.
+///
+/// ## Params
+/// - [expr]: Source expression tree.
+///
+/// ## Returns
+/// Structurally identical [ProofExpr] constructed without native recursion.
+expr_clone(expr: ProofExpr) -> ProofExpr {
+  final_out = loop {
+    initial tasks: [ExprCloneTask] = [#visit(expr)];
+    initial out: [ProofExpr] = [];
+    while tasks.len > 0;
+    match tasks.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, task) -> match task {
+        #visit(node) -> {
+          st = step_visit_clone(node, rest, out);
+          tasks' = st.tasks;
+          out' = st.out;
+        },
+        #buildUnary(op) -> {
+          (o1, arg) = pop_expr_pair(out);
+          tasks' = rest;
+          out' = o1.push(expr_unary(op, arg));
+        },
+        #buildBinary(op) -> {
+          (o1, rhs) = pop_expr_pair(out);
+          (o2, lhs) = pop_expr_pair(o1);
+          tasks' = rest;
+          out' = o2.push(expr_binary(op, lhs, rhs));
+        },
+        #buildIf -> {
+          (o1, else_b) = pop_expr_pair(out);
+          (o2, then_b) = pop_expr_pair(o1);
+          (o3, cond) = pop_expr_pair(o2);
+          tasks' = rest;
+          out' = o3.push(expr_if(cond, then_b, else_b));
+        },
+        #buildTuple(len) -> {
+          start = max(0, out.len - len);
+          elems = out.slice(start, out.len);
+          tasks' = rest;
+          out' = out.slice(0, start).push(#tuple(elems));
+        },
+        #buildCall(func, len) -> {
+          start = max(0, out.len - len);
+          args = out.slice(start, out.len);
+          tasks' = rest;
+          out' = out.slice(0, start).push(#call(CallExpr(func:, args:)));
+        },
+        #buildLet(name) -> {
+          (o1, body) = pop_expr_pair(out);
+          (o2, val) = pop_expr_pair(o1);
+          tasks' = rest;
+          out' = o2.push(expr_let(name, val, body));
+        },
+      },
+    };
+    out
+  };
+  (_r, top) = pop_expr_pair(final_out);
+  top
+}

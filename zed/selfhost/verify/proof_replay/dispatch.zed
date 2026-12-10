@@ -1,0 +1,235 @@
+//! Per-kind independent witness replayer dispatch for `--replay-only` verification.
+//!
+//! Mirrors: crates/zed-verify/src/proof_replay/dispatch.rs across all eight tiny-TCB `zed-verify` certificate
+//! kinds (`ProofKernel`, `LinearCert`, `BilinearCert`, `FpTaylorCert`, `CostCert`, `TraceOrderCert`,
+//! `TerminationCert`, `CombinedOptCert`).
+
+import hash.digest.{Digest, digest_eq};
+
+import verify.bilinear.{verify_bilinear_cert};
+
+import verify.bilinear.codec.{bilinear_cert_digest, decode_bilinear_cert};
+
+import verify.cert.{verify_linear_witness};
+
+import verify.cert_codec.{decode_linear_witness, decode_verify_cert};
+
+import verify.cert_codec_enc.{linear_witness_digest, verify_cert_digest};
+
+import verify.cert_replay.{combined_context_strict, verify_combined_cert};
+
+import verify.cost_cert.codec.{decode_cost_cert};
+
+import verify.cost_cert.codec_enc.{cost_cert_digest};
+
+import verify.cost_cert.verify.{verify_cost_cert_with_subject};
+
+import verify.fptaylor.cert.{compute_dag_digest, decode_fptaylor_cert, verify_fptaylor_cert};
+
+import verify.grade.{Grade};
+
+import verify.proof_kernel.check.{proof_kernel_verify};
+
+import verify.proof_kernel.codec.{decode_proof_term};
+
+import verify.proof_kernel.context.{theorem_grade};
+
+import verify.proof_kernel.hash.{expr_digest};
+
+import verify.proof_replay.context.{ReplayContext};
+
+import verify.proof_replay.types.{ReplayError, WitnessBlock, WitnessKind};
+
+import verify.termination_check.{verify_termination_cert};
+
+import verify.termination_decode.{decode_termination_cert};
+
+import verify.termination_zir.{verify_termination_cert_against_zir};
+
+import verify.trace_order.{verify_trace_order_cert};
+
+import verify.trace_order_codec.{decode_trace_order_cert};
+
+/// Constructs a `#subjectMismatch` replay error for [subject] and [kind].
+local subject_mismatch(
+  subject: Digest,
+  kind: WitnessKind,
+  detail: Utf8String,
+) -> ReplayError = #subjectMismatch(subject, kind, detail);
+
+/// Constructs a `#witnessDecode` replay error for [block].
+local decode_err(block: WitnessBlock, detail: Utf8String) -> ReplayError = #witnessDecode(
+  block.witness_digest,
+  block.kind,
+  detail,
+);
+
+/// Constructs a `#witnessVerifyFailed` replay error for [subject] and [kind].
+local verify_err(
+  subject: Digest,
+  kind: WitnessKind,
+  detail: Utf8String,
+) -> ReplayError = #witnessVerifyFailed(subject, kind, detail);
+
+/// Replays a `ProofKernel` witness block against the external goal and sealed `LawContext`.
+local replay_proof_kernel(subject: Digest, block: WitnessBlock, ctx: ReplayContext) -> #ok(Grade)
+  | #err(ReplayError) = match ctx.proof_kernel_inputs.get(subject.to_hex) {
+  #notFound -> #err(#missingReplayContext(subject, #proofKernel)),
+  input -> if !digest_eq(expr_digest(input.goal), subject) {
+    #err(subject_mismatch(subject, #proofKernel, "goal expression digest disagrees with subject_digest"))
+  } else {
+    match decode_proof_term(block.payload) {
+      #err(_) -> #err(decode_err(block, "proof term decode failed")),
+      #ok(term) -> match proof_kernel_verify(input.ctx, input.goal, term) {
+        #ok(thm) -> #ok(theorem_grade(thm)),
+        #err(_) -> #err(verify_err(subject, block.kind, "proof kernel verification failed")),
+      },
+    }
+  },
+};
+
+/// Replays a self-contained `LinearCert` (`LinearWitness`) witness block.
+local replay_linear_cert(subject: Digest, block: WitnessBlock) -> #ok(Grade)
+  | #err(ReplayError) = match decode_linear_witness(block.payload) {
+  #err(_) -> #err(decode_err(block, "linear witness decode failed")),
+  #ok(witness) -> if !digest_eq(linear_witness_digest(witness), subject) {
+    #err(subject_mismatch(subject, #linearCert, "linear_witness_digest disagrees with subject_digest"))
+  } else {
+    match verify_linear_witness(witness) {
+      #ok(_) -> #ok(#proved),
+      #err(_) -> #err(verify_err(subject, block.kind, "linear witness verification failed")),
+    }
+  },
+};
+
+/// Replays a self-contained `BilinearCert` witness block via exact integer contraction.
+local replay_bilinear_cert(subject: Digest, block: WitnessBlock) -> #ok(Grade)
+  | #err(ReplayError) = match decode_bilinear_cert(block.payload) {
+  #err(_) -> #err(decode_err(block, "bilinear cert decode failed")),
+  #ok(cert) -> if !digest_eq(bilinear_cert_digest(cert), subject) {
+    #err(subject_mismatch(subject, #bilinearCert, "bilinear_cert_digest disagrees with subject_digest"))
+  } else {
+    match verify_bilinear_cert(cert) {
+      #ok(rep) -> #ok(rep.grade),
+      #err(_) -> #err(verify_err(subject, block.kind, "bilinear cert verification failed")),
+    }
+  },
+};
+
+/// Replays an `FpTaylorCert` witness block against the external `FpTaylorDag`.
+local replay_fptaylor_cert(subject: Digest, block: WitnessBlock, ctx: ReplayContext) -> #ok(Grade)
+  | #err(ReplayError) = match ctx.fptaylor_dags.get(subject.to_hex) {
+  #notFound -> #err(#missingReplayContext(subject, #fpTaylorCert)),
+  dag -> if !digest_eq(compute_dag_digest(dag), subject) {
+    #err(subject_mismatch(subject, #fpTaylorCert, "FpTaylorDag digest disagrees with subject_digest"))
+  } else {
+    match decode_fptaylor_cert(block.payload) {
+      #err(_) -> #err(decode_err(block, "fptaylor cert decode failed")),
+      #ok(cert) -> match verify_fptaylor_cert(dag, cert) {
+        #ok(g) -> #ok(g),
+        #err(_) -> #err(verify_err(subject, block.kind, "fptaylor cert verification failed")),
+      },
+    }
+  },
+};
+
+/// Replays a `CostCert` witness block against the trusted expected certificate digest.
+local replay_cost_cert(subject: Digest, block: WitnessBlock, ctx: ReplayContext) -> #ok(Grade)
+  | #err(ReplayError) = match ctx.cost_cert_inputs.get(subject.to_hex) {
+  #notFound -> #err(#missingReplayContext(subject, #costCert)),
+  expected_cert_digest -> match decode_cost_cert(block.payload) {
+    #err(_) -> #err(decode_err(block, "cost cert decode failed")),
+    #ok(cert) -> if !digest_eq(cert.subject_digest, subject) {
+      #err(subject_mismatch(subject, #costCert, "CostCert.subject_digest disagrees with subject_digest"))
+    } else if !digest_eq(cost_cert_digest(cert), expected_cert_digest) {
+      #err(subject_mismatch(subject, #costCert, "cost_cert_digest disagrees with trusted replay context"))
+    } else {
+      match verify_cost_cert_with_subject(cert, subject) {
+        #ok(rep) -> #ok(rep.grade),
+        #err(_) -> #err(verify_err(subject, block.kind, "cost cert verification failed")),
+      }
+    },
+  },
+};
+
+/// Replays a `TraceOrderCert` witness block against the external ZIR module.
+local replay_trace_order_cert(subject: Digest, block: WitnessBlock, ctx: ReplayContext) -> #ok(Grade)
+  | #err(ReplayError) = match ctx.trace_order_inputs.get(subject.to_hex) {
+  #notFound -> #err(#missingReplayContext(subject, #traceOrderCert)),
+  input -> match decode_trace_order_cert(block.payload) {
+    #err(_) -> #err(decode_err(block, "trace order cert decode failed")),
+    #ok(cert) -> if !digest_eq(cert.module_alpha_hash, subject) {
+      #err(
+        subject_mismatch(
+          subject,
+          #traceOrderCert,
+          "TraceOrderCert.module_alpha_hash disagrees with subject_digest",
+        ),
+      )
+    } else {
+      match verify_trace_order_cert(input.module, cert, input.interner) {
+        #ok(rep) -> #ok(rep.grade),
+        #err(_) -> #err(verify_err(subject, block.kind, "trace order cert verification failed")),
+      }
+    },
+  },
+};
+
+/// Replays a `TerminationCert` witness block via trusted digest or live ZIR module.
+local replay_termination_cert(subject: Digest, block: WitnessBlock, ctx: ReplayContext) -> #ok(Grade)
+  | #err(ReplayError) = match ctx.termination_cert_inputs.get(subject.to_hex) {
+  #notFound -> #err(#missingReplayContext(subject, #terminationCert)),
+  input -> match decode_termination_cert(block.payload) {
+    #err(_) -> #err(decode_err(block, "termination cert decode failed")),
+    #ok(cert) -> match input {
+      #trustedDigest(expected_digest) -> if !digest_eq(cert.digest, expected_digest) {
+        #err(
+          subject_mismatch(
+            subject,
+            #terminationCert,
+            "TerminationCert.digest disagrees with trusted replay context",
+          ),
+        )
+      } else {
+        match verify_termination_cert(cert) {
+          #ok(rep) -> #ok(rep.grade),
+          #err(_) -> #err(verify_err(subject, block.kind, "termination cert verification failed")),
+        }
+      },
+      #zirModule(module, interner) -> match verify_termination_cert_against_zir(cert, module, interner) {
+        #ok(rep) -> #ok(rep.grade),
+        #err(_) -> #err(verify_err(subject, block.kind, "termination ZIR verification failed")),
+      },
+    },
+  },
+};
+
+/// Replays a `CombinedOptCert` (`VerifyCert`) witness block against before/after ZIR.
+local replay_combined_opt_cert(subject: Digest, block: WitnessBlock, ctx: ReplayContext) -> #ok(Grade)
+  | #err(ReplayError) = match ctx.combined_opt_inputs.get(subject.to_hex) {
+  #notFound -> #err(#missingReplayContext(subject, #combinedOptCert)),
+  input -> match decode_verify_cert(block.payload) {
+    #err(_) -> #err(decode_err(block, "verify cert decode failed")),
+    #ok(cert) -> if !digest_eq(verify_cert_digest(cert), subject) {
+      #err(subject_mismatch(subject, #combinedOptCert, "verify_cert_digest disagrees with subject_digest"))
+    } else {
+      match verify_combined_cert(input.before, input.after, cert, input.interner, combined_context_strict()) {
+        #ok(rep) -> #ok(rep.grade),
+        #err(_) -> #err(verify_err(subject, block.kind, "combined optimization cert verification failed")),
+      }
+    },
+  },
+};
+
+/// Dispatches [block] to its independent tiny-TCB replayer based on `block.kind`.
+replay_single_witness(subject: Digest, block: WitnessBlock, ctx: ReplayContext) -> #ok(Grade)
+  | #err(ReplayError) = match block.kind {
+  #proofKernel -> replay_proof_kernel(subject, block, ctx),
+  #linearCert -> replay_linear_cert(subject, block),
+  #bilinearCert -> replay_bilinear_cert(subject, block),
+  #fpTaylorCert -> replay_fptaylor_cert(subject, block, ctx),
+  #costCert -> replay_cost_cert(subject, block, ctx),
+  #traceOrderCert -> replay_trace_order_cert(subject, block, ctx),
+  #terminationCert -> replay_termination_cert(subject, block, ctx),
+  #combinedOptCert -> replay_combined_opt_cert(subject, block, ctx),
+};

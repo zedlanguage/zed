@@ -1,0 +1,412 @@
+//! Self-contained versioned certificate IR for ZIR rewrite chains, Weld builder fusion, the 28-law algebraic
+//! catalog, and linear domain facts.
+//!
+//! Mirrors: crates/zed-verify/src/cert.rs (plus standalone `verify_linear_witness` and `check_fusion_cert`
+//! helpers from `crates/zed-verify/src/cert_validate.rs`). Producers translate their internal witnesses into
+//! these plain value types, which `verify` decodes, validates, and replays independently.
+
+import hash.digest.{Digest};
+
+import verify.cert_error.{CertError};
+
+import verify.codec_int.{arr_is_strictly_ascending};
+
+import verify.farkas.{VerifyFarkasResult, verify_farkas};
+
+import verify.linear.{FarkasCert, LinearProblem, farkas_cert_default, linear_problem_default};
+
+import zir.arr.{get_int};
+
+/// Current binary certificate format version (`1`).
+///
+/// ## Returns
+/// Format version integer `1`.
+cert_format_version() -> int = 1;
+
+/// The normative 28-law algebraic rewrite catalog (numbered `1..=28`).
+///
+/// ## Variants
+/// - [#identityReindex]: Law 1, identity reindex.
+/// - [#reindexFusion]: Law 2, reindex fusion.
+/// - [#famReindexFusion]: Law 3, fam-reindex fusion.
+/// - [#discardIdentityFusion]: Law 4, discard identity and fusion.
+/// - [#discardReindexCommutation]: Law 5, discard-reindex commutation.
+/// - [#disjointUnionDistribution]: Law 6, disjoint union distribution.
+/// - [#emptyFold]: Law 7, empty fold.
+/// - [#singletonFold]: Law 8, singleton fold.
+/// - [#foldDisjointUnion]: Law 9, fold over disjoint union.
+/// - [#mapReduceFusion]: Law 10, map-reduce fusion.
+/// - [#deadPruning]: Law 11, demand-honest dead pruning.
+/// - [#fixUnfolding]: Law 12, fix unfolding.
+/// - [#fixFusion]: Law 13, fix fusion (rolling).
+/// - [#genUnfoldingPeel]: Law 14, gen unfolding and boundary peeling.
+/// - [#genKeyOnlySplit]: Law 15, gen key-only split.
+/// - [#failureBubbling]: Law 16, failure strictness and bubbling.
+/// - [#elseRecovery]: Law 17, explicit `else` recovery.
+/// - [#conditionalCommuting]: Law 18, conditional commuting conversion.
+/// - [#emptySingletonFam]: Law 19, empty / singleton fam.
+/// - [#discardFamFusion]: Law 20, discard-fam fusion.
+/// - [#joinEquivalence]: Law 21, join algebraic equivalence.
+/// - [#predicatePushdown]: Law 22, predicate pushdown.
+/// - [#portCommutationBarrier]: Law 23, port commutation barrier.
+/// - [#lookupThroughFam]: Law 24, lookup through fam / reindex / discard.
+/// - [#lookupThroughGroup]: Law 25, lookup through reduce-by-key.
+/// - [#orderPreservingReindex]: Law 26, order-preserving reindex.
+/// - [#rankPassBijection]: Law 27, rank-pass bijection and sort stability.
+/// - [#orderReversalDualFold]: Law 28, order reversal and dual fold.
+type AlgebraLawId = #identityReindex
+  | #reindexFusion
+  | #famReindexFusion
+  | #discardIdentityFusion
+  | #discardReindexCommutation
+  | #disjointUnionDistribution
+  | #emptyFold
+  | #singletonFold
+  | #foldDisjointUnion
+  | #mapReduceFusion
+  | #deadPruning
+  | #fixUnfolding
+  | #fixFusion
+  | #genUnfoldingPeel
+  | #genKeyOnlySplit
+  | #failureBubbling
+  | #elseRecovery
+  | #conditionalCommuting
+  | #emptySingletonFam
+  | #discardFamFusion
+  | #joinEquivalence
+  | #predicatePushdown
+  | #portCommutationBarrier
+  | #lookupThroughFam
+  | #lookupThroughGroup
+  | #orderPreservingReindex
+  | #rankPassBijection
+  | #orderReversalDualFold;
+
+/// Optional [AlgebraLawId] lookup result.
+type OptAlgebraLawId = #none | #some(AlgebraLawId);
+
+/// Domain-fact rewrite justified by a linear contradiction certificate.
+///
+/// ## Variants
+/// - [#boundsCheck]: bounds-check elision (`#outOfBounds` unreachable).
+/// - [#overflowCheck]: fixed-width overflow-check elision.
+/// - [#divByZeroCheck]: division-by-zero check elision (`#divByZero` unreachable).
+/// - [#congruenceElision]: congruence-based (alignment / parity) elision.
+type DomainFactKind = #boundsCheck | #overflowCheck | #divByZeroCheck | #congruenceElision;
+
+/// Weld fused builder kind.
+///
+/// ## Variants
+/// - [#appender]: segmented `Appender(T)` for `map` / `filter` / `flatMap`.
+/// - [#merger]: `Merger(T, op)` accumulator for folds.
+/// - [#dictMerger]: `DictMerger(K, V, op)` for reduce-by-key.
+/// - [#groupMerger]: `GroupMerger(K, V)` for grouping.
+/// - [#vecMerger]: `VecMerger(T, op)` for indexed scatter / histograms.
+type BuilderKind = #appender | #merger | #dictMerger | #groupMerger | #vecMerger;
+
+/// Compact rewrite rule identifier of one certificate step.
+///
+/// ## Variants
+/// - [#ruleLaw(AlgebraLawId)]: instance of an algebraic catalog law.
+/// - [#ruleDomainFact(DomainFactKind)]: domain-fact elision backed by a linear witness.
+/// - [#ruleFusion(BuilderKind)]: Weld loop / builder fusion.
+type RewriteRule = #ruleLaw(AlgebraLawId) | #ruleDomainFact(DomainFactKind) | #ruleFusion(BuilderKind);
+
+/// Self-contained linear witness: the cited constraint store plus its 3-opcode certificate.
+///
+/// ## Fields
+/// - [problem]: cited constraint store (variable domains, premises, optional goal).
+/// - [cert]: 3-opcode contradiction certificate replayed against [problem].
+struct LinearWitness { problem: LinearProblem, cert: FarkasCert }
+
+/// Optional [LinearWitness].
+type OptLinearWitness = #none | #some(LinearWitness);
+
+/// Weld builder fusion witness collapsing pre-fusion producer/consumer sets into [fused].
+///
+/// ## Fields
+/// - [builder]: fused builder kind.
+/// - [producers]: strictly ascending producer node ids of the `before` graph.
+/// - [consumers]: strictly ascending consumer node ids of the `before` graph.
+/// - [fused]: fused builder loop node id of the `after` graph.
+struct FusionCert { builder: BuilderKind, producers: [int], consumers: [int], fused: int }
+
+/// Justification payload for a catalog law with zero or one linear side witness.
+///
+/// ## Fields
+/// - [law_id]: applied catalog law.
+/// - [side]: optional linear side-condition witness.
+struct LawJust { law_id: AlgebraLawId, side: OptLinearWitness }
+
+/// Justification payload for a catalog law with two or more canonical linear witnesses.
+///
+/// ## Fields
+/// - [law_id]: applied catalog law.
+/// - [sides]: strictly ascending distinct linear witnesses ordered by witness digest.
+struct LawMultiJust { law_id: AlgebraLawId, sides: [LinearWitness] }
+
+/// Justification payload for a domain-fact elision step.
+///
+/// ## Fields
+/// - [kind]: elided check kind.
+/// - [witness]: mandatory linear contradiction witness.
+struct DomainFactJust { kind: DomainFactKind, witness: LinearWitness }
+
+/// Justification of one rewrite step (rule and witness kinds always agree).
+///
+/// ## Variants
+/// - [#justLaw(LawJust)]: catalog law with optional single side witness.
+/// - [#justLawMulti(LawMultiJust)]: catalog law with `>= 2` canonical side witnesses.
+/// - [#justDomainFact(DomainFactJust)]: domain-fact elision with mandatory linear witness.
+/// - [#justFusion(FusionCert)]: Weld builder fusion witness.
+type StepJustification = #justLaw(LawJust)
+  | #justLawMulti(LawMultiJust)
+  | #justDomainFact(DomainFactJust)
+  | #justFusion(FusionCert);
+
+/// Extracted `(law_id, witnesses)` pair returned by [step_justification_law_parts].
+///
+/// ## Fields
+/// - [law_id]: applied catalog law.
+/// - [sides]: all embedded linear witnesses (`0`, `1`, or `>= 2`).
+struct LawParts { law_id: AlgebraLawId, sides: [LinearWitness] }
+
+/// Optional [LawParts].
+type OptLawParts = #none | #some(LawParts);
+
+/// One atomic `(rule, witness, before, after)` rewrite transition.
+///
+/// ## Fields
+/// - [before]: content address of the graph before this step.
+/// - [after]: content address of the graph after this step.
+/// - [matched]: strictly ascending matched node ids of the `before` graph.
+/// - [justification]: rule and witness justification.
+struct RewriteStep { before: Digest, after: Digest, matched: [int], justification: StepJustification }
+
+/// Complete rewrite certificate chaining [initial_addr] to [final_addr].
+///
+/// ## Fields
+/// - [initial_addr]: content address of the input module.
+/// - [final_addr]: content address of the optimized module.
+/// - [steps]: contiguous ordered rewrite steps.
+struct VerifyCert { initial_addr: Digest, final_addr: Digest, steps: [RewriteStep] }
+
+/// Returns the default empty [LinearWitness].
+///
+/// ## Returns
+/// Empty [LinearWitness].
+linear_witness_default() -> LinearWitness = LinearWitness(
+  problem: linear_problem_default(),
+  cert: farkas_cert_default(),
+);
+
+/// Returns all 28 algebraic catalog laws in ascending law-number order (`1..=28`).
+///
+/// Mirrors `AlgebraLawId::ALL`.
+///
+/// ## Returns
+/// Array of all 28 [AlgebraLawId] variants.
+algebra_law_all() -> [AlgebraLawId] = [
+  #identityReindex,
+  #reindexFusion,
+  #famReindexFusion,
+  #discardIdentityFusion,
+  #discardReindexCommutation,
+  #disjointUnionDistribution,
+  #emptyFold,
+  #singletonFold,
+  #foldDisjointUnion,
+  #mapReduceFusion,
+  #deadPruning,
+  #fixUnfolding,
+  #fixFusion,
+  #genUnfoldingPeel,
+  #genKeyOnlySplit,
+  #failureBubbling,
+  #elseRecovery,
+  #conditionalCommuting,
+  #emptySingletonFam,
+  #discardFamFusion,
+  #joinEquivalence,
+  #predicatePushdown,
+  #portCommutationBarrier,
+  #lookupThroughFam,
+  #lookupThroughGroup,
+  #orderPreservingReindex,
+  #rankPassBijection,
+  #orderReversalDualFold,
+];
+
+/// Returns the normative law number (`1..=28`) of [law_id].
+///
+/// Mirrors `AlgebraLawId::number`.
+///
+/// ## Params
+/// - [law_id]: catalog law identifier.
+///
+/// ## Returns
+/// Integer in `1..=28`.
+algebra_law_number(law_id: AlgebraLawId) -> int = match law_id {
+  #identityReindex -> 1,
+  #reindexFusion -> 2,
+  #famReindexFusion -> 3,
+  #discardIdentityFusion -> 4,
+  #discardReindexCommutation -> 5,
+  #disjointUnionDistribution -> 6,
+  #emptyFold -> 7,
+  #singletonFold -> 8,
+  #foldDisjointUnion -> 9,
+  #mapReduceFusion -> 10,
+  #deadPruning -> 11,
+  #fixUnfolding -> 12,
+  #fixFusion -> 13,
+  #genUnfoldingPeel -> 14,
+  #genKeyOnlySplit -> 15,
+  #failureBubbling -> 16,
+  #elseRecovery -> 17,
+  #conditionalCommuting -> 18,
+  #emptySingletonFam -> 19,
+  #discardFamFusion -> 20,
+  #joinEquivalence -> 21,
+  #predicatePushdown -> 22,
+  #portCommutationBarrier -> 23,
+  #lookupThroughFam -> 24,
+  #lookupThroughGroup -> 25,
+  #orderPreservingReindex -> 26,
+  #rankPassBijection -> 27,
+  #orderReversalDualFold -> 28,
+};
+
+/// Looks up an [AlgebraLawId] by its normative number (`1..=28`) via direct table index.
+///
+/// Mirrors `AlgebraLawId::from_number`.
+///
+/// ## Params
+/// - [number]: candidate law number.
+///
+/// ## Returns
+/// `#some(law)` when `1 <= number <= 28`, otherwise `#none`.
+algebra_law_from_number(number: int) -> OptAlgebraLawId {
+  if number < 1 || number > 28 { #none } else {
+    tbl = algebra_law_all();
+    def_law: AlgebraLawId = #identityReindex;
+    law_id: AlgebraLawId = tbl[number - 1] else #outOfBounds -> def_law;
+    #some(law_id)
+  }
+}
+
+/// Returns the compact [RewriteRule] identifier of [just].
+///
+/// Mirrors `StepJustification::rule`.
+///
+/// ## Params
+/// - [just]: step justification.
+///
+/// ## Returns
+/// Corresponding [RewriteRule].
+step_justification_rule(just: StepJustification) -> RewriteRule = match just {
+  #justLaw(j) -> #ruleLaw(j.law_id),
+  #justLawMulti(j) -> #ruleLaw(j.law_id),
+  #justDomainFact(j) -> #ruleDomainFact(j.kind),
+  #justFusion(f) -> #ruleFusion(f.builder),
+};
+
+/// Returns the law identifier and embedded linear side witnesses for law justifications.
+///
+/// Mirrors `StepJustification::law_parts`.
+///
+/// ## Params
+/// - [just]: step justification.
+///
+/// ## Returns
+/// `#some(LawParts)` for `#justLaw` / `#justLawMulti`, or `#none` otherwise.
+step_justification_law_parts(just: StepJustification) -> OptLawParts = match just {
+  #justLaw(j) -> {
+    sides: [LinearWitness] = match j.side { #none -> [], #some(w) -> [w] };
+    #some(LawParts(law_id: j.law_id, sides:))
+  },
+  #justLawMulti(j) -> #some(LawParts(law_id: j.law_id, sides: j.sides)),
+  #justDomainFact(_) -> #none,
+  #justFusion(_) -> #none,
+};
+
+/// Returns all embedded [LinearWitness] entries carried by [just].
+///
+/// Mirrors `StepJustification::linear_witnesses`.
+///
+/// ## Params
+/// - [just]: step justification.
+///
+/// ## Returns
+/// Array of embedded linear witnesses.
+step_justification_linear_witnesses(just: StepJustification) -> [LinearWitness] = match just {
+  #justLaw(j) -> match j.side { #none -> [], #some(w) -> [w] },
+  #justLawMulti(j) -> j.sides,
+  #justDomainFact(j) -> [j.witness],
+  #justFusion(_) -> [],
+};
+
+/// Returns the first embedded [LinearWitness] of [just], if any.
+///
+/// Mirrors `StepJustification::linear_witness`.
+///
+/// ## Params
+/// - [just]: step justification.
+///
+/// ## Returns
+/// `#some(first)` or `#none`.
+step_justification_linear_witness(just: StepJustification) -> OptLinearWitness {
+  ws = step_justification_linear_witnesses(just);
+  if ws.len == 0 { #none } else { #some(ws[0] else #outOfBounds -> linear_witness_default()) }
+}
+
+/// Replays a standalone [LinearWitness] against its embedded constraint store.
+///
+/// Mirrors `crates/zed-verify/src/cert_validate.rs::verify_linear_witness`.
+///
+/// ## Params
+/// - [witness]: standalone linear witness.
+///
+/// ## Returns
+/// `#ok(FarkasConclusion)` or `#err(FarkasError)`.
+verify_linear_witness(witness: LinearWitness) -> VerifyFarkasResult = verify_farkas(
+  witness.problem,
+  witness.cert,
+);
+
+/// Structurally validates a [FusionCert] at step [step]: non-empty, strictly ascending, and disjoint sets.
+///
+/// Uses an `O(|producers| + |consumers|)` two-pointer merge to detect any shared node id. Mirrors
+/// `crates/zed-verify/src/cert_validate.rs::check_fusion`.
+///
+/// ## Params
+/// - [step]: zero-based rewrite step index.
+/// - [fusion]: Weld fusion witness.
+///
+/// ## Returns
+/// `#ok` or `#err(CertError)`.
+check_fusion_cert(step: int, fusion: FusionCert) -> #ok | #err(CertError) {
+  if fusion.producers.len == 0 || fusion.consumers.len == 0 {
+    #err(#emptyFusionSet(step))
+  } else if !arr_is_strictly_ascending(fusion.producers) || !arr_is_strictly_ascending(fusion.consumers) {
+    #err(#unsortedFusionSet(step))
+  } else {
+    // Linear merge over two strictly ascending sets detects any shared node id.
+    loop {
+      initial i = 0;
+      initial j = 0;
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < fusion.producers.len && j < fusion.consumers.len && match err { #ok -> true, _ -> false };
+      p = get_int(fusion.producers, i, 0);
+      c = get_int(fusion.consumers, j, 0);
+      if p == c {
+        err' = #err(#overlappingFusionSets(step, p));
+      } else if p < c {
+        i' = i + 1;
+      } else {
+        j' = j + 1;
+      };
+    }.err
+  }
+}

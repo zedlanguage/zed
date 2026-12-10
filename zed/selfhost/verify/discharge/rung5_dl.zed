@@ -1,0 +1,416 @@
+//! Ordered decision-list $O(n \log n)$ algebraic property decider for Rung 5 (`design/04-06 §3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung5.rs (`decide_ordered_decision_list`,
+//! `decision_list_cert_digest`, `goal_matches_claim`, `as_bin_op_call`, `match_identity_eq`, `as_eq`) 1-to-1.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{SymId, sym_id};
+
+import verify.discharge.expr_eq.{proof_expr_eq};
+
+import verify.discharge.expr_ops.{default_proof_expr};
+
+import verify.discharge.expr_util.{ProvedOutcome, RungOutcome};
+
+import verify.discharge.types.{DecisionClause, DecisionListClaim, DecisionListSpec};
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+import verify.proof_kernel.hash.{expr_digest};
+
+/// Optional pair of operands `(a, b)` extracted from a binary call or equality.
+///
+/// ## Variants
+/// - [#opNone]: expression did not match expected binary shape.
+/// - [#opSome(ProofExpr, ProofExpr)]: matched left and right subexpressions.
+local type OptExprPair = #opNone | #opSome(ProofExpr, ProofExpr);
+
+/// Optional identity-law match `(identity_elem, var_sym)` from [match_identity_eq].
+///
+/// ## Variants
+/// - [#idNone]: expression did not match `op(e, v) == v` or `op(v, e) == v`.
+/// - [#idSome(ProofExpr, SymId)]: matched identity constant expression and variable [SymId].
+local type OptIdentMatch = #idNone | #idSome(ProofExpr, SymId);
+
+/// Compares two [DecisionClause] values by `(key_rank, outcome)` ascending.
+///
+/// ## Params
+/// - [a]: first clause.
+/// - [b]: second clause.
+///
+/// ## Returns
+/// `true` iff `a <= b` under `(key_rank, outcome)`.
+local clause_le(a: DecisionClause, b: DecisionClause) -> bool = a.key_rank < b.key_rank
+  || a.key_rank == b.key_rank && a.outcome.raw <= b.outcome.raw;
+
+/// Copies slice `[start..end)` of [arr] clamped to array bounds.
+///
+/// ## Params
+/// - [arr]: source clause array.
+/// - [start]: inclusive start offset.
+/// - [end]: exclusive end offset.
+///
+/// ## Returns
+/// Sub-array slice.
+local slice_clauses(arr: [DecisionClause], start: int, end: int) -> [DecisionClause] {
+  def_c = DecisionClause(key_rank: 0, outcome: sym_id(0));
+  lo = if start < 0 then 0 else if start > arr.len then arr.len else start;
+  hi = if end < lo then lo else if end > arr.len then arr.len else end;
+  loop i {
+    initial .out: [DecisionClause] = [];
+    while i < hi - lo;
+    c = arr[lo + i] else #outOfBounds -> def_c;
+    out' = out.push(c);
+  }.out
+}
+
+/// Appends every clause of [right] onto [left].
+///
+/// ## Params
+/// - [left]: prefix array.
+/// - [right]: suffix array.
+///
+/// ## Returns
+/// Concatenated clause array.
+local concat_clauses(left: [DecisionClause], right: [DecisionClause]) -> [DecisionClause] {
+  def_c = DecisionClause(key_rank: 0, outcome: sym_id(0));
+  loop i {
+    initial .out = left;
+    while i < right.len;
+    c = right[i] else #outOfBounds -> def_c;
+    out' = out.push(c);
+  }.out
+}
+
+/// Merges two ascending clause slices [left] and [right] in $O(|left| + |right|)$.
+///
+/// ## Params
+/// - [left]: first sorted clause slice.
+/// - [right]: second sorted clause slice.
+///
+/// ## Returns
+/// Merged sorted clause slice.
+local merge_clauses(left: [DecisionClause], right: [DecisionClause]) -> [DecisionClause] {
+  def_c = DecisionClause(key_rank: 0, outcome: sym_id(0));
+  loop {
+    initial li = 0;
+    initial ri = 0;
+    initial .out: [DecisionClause] = [];
+    while li < left.len || ri < right.len;
+    if li >= left.len {
+      out' = out.push(right[ri] else #outOfBounds -> def_c);
+      ri' = ri + 1;
+    } else if ri >= right.len {
+      out' = out.push(left[li] else #outOfBounds -> def_c);
+      li' = li + 1;
+    } else {
+      lc = left[li] else #outOfBounds -> def_c;
+      rc = right[ri] else #outOfBounds -> def_c;
+      if clause_le(lc, rc) {
+        out' = out.push(lc);
+        li' = li + 1;
+      } else {
+        out' = out.push(rc);
+        ri' = ri + 1;
+      };
+    };
+  }.out
+}
+
+/// Sorts [clauses] in $O(n \log n)$ via bottom-up iterative merge sort by `(key_rank, outcome)`.
+///
+/// ## Params
+/// - [clauses]: unsorted selection clauses.
+///
+/// ## Returns
+/// Clauses sorted ascending by `(key_rank, outcome)`.
+local sort_clauses(clauses: [DecisionClause]) -> [DecisionClause] {
+  n = clauses.len;
+  if n <= 1 { clauses } else {
+    loop {
+      initial width = 1;
+      initial .cur = clauses;
+      while width < n;
+      next_arr = loop {
+        initial pos = 0;
+        initial .acc: [DecisionClause] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + 2 * width < n then pos + 2 * width else n;
+        merged = merge_clauses(slice_clauses(cur, pos, mid), slice_clauses(cur, mid, end));
+        acc' = concat_clauses(acc, merged);
+        pos' = pos + 2 * width;
+      }.acc;
+      cur' = next_arr;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Computes the canonical `Domain::Cert` BLAKE3 digest for a Rung 5 decision-list proof.
+///
+/// Mirrors `rung5.rs::decision_list_cert_digest` bit-for-bit.
+///
+/// ## Params
+/// - [op]: selection operator [SymId].
+/// - [claim]: algebraic claim verified.
+/// - [sorted]: clauses sorted by `(key_rank, outcome)`.
+/// - [goal]: goal expression matched.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+local decision_list_cert_digest(
+  op: SymId,
+  claim: DecisionListClaim,
+  sorted: [DecisionClause],
+  goal: ProofExpr,
+) -> Digest {
+  def_c = DecisionClause(key_rank: 0, outcome: sym_id(0));
+  h0 = hasher_new(#cert).write_str("zed.verify.discharge.rung5_decision_list.v2").write_u32(op.raw);
+  h1 = match claim {
+    #dlcAssociative -> h0.write_u8(0),
+    #dlcCommutative -> h0.write_u8(1),
+    #dlcIdempotent -> h0.write_u8(2),
+    #dlcIdentity(rank) -> h0.write_u8(3).write_u64(rank),
+  };
+  h2 = h1.write_u64(sorted.len);
+  h3 = loop i {
+    initial .hc = h2;
+    while i < sorted.len;
+    c = sorted[i] else #outOfBounds -> def_c;
+    hc' = hc.write_u64(c.key_rank).write_u32(c.outcome.raw);
+  }.hc;
+  h3.write_digest(expr_digest(goal)).finish
+}
+
+/// Extracts `(arg0, arg1)` when [expr] is `op(arg0, arg1)`.
+///
+/// ## Params
+/// - [expr]: candidate call expression.
+/// - [op]: expected operator [SymId].
+///
+/// ## Returns
+/// `#opSome(arg0, arg1)` or `#opNone`.
+local as_bin_op_call(expr: ProofExpr, op: SymId) -> OptExprPair = match expr {
+  #call(c) -> if c.func.raw == op.raw && c.args.len == 2 {
+    a0: ProofExpr = c.args[0] else #outOfBounds -> default_proof_expr();
+    a1: ProofExpr = c.args[1] else #outOfBounds -> default_proof_expr();
+    #opSome(a0, a1)
+  } else { #opNone },
+  _ -> #opNone,
+};
+
+/// Extracts `(lhs, rhs)` when [expr] is `#eq(lhs, rhs)`.
+///
+/// ## Params
+/// - [expr]: candidate equality expression.
+///
+/// ## Returns
+/// `#opSome(lhs, rhs)` or `#opNone`.
+local as_eq(expr: ProofExpr) -> OptExprPair = match expr {
+  #binary(b) -> match b.op { #eq -> #opSome(b.lhs, b.rhs), _ -> #opNone },
+  _ -> #opNone,
+};
+
+/// Checks if [expr] is `op(e, v) == v` or `op(v, e) == v` with ground value `e`.
+///
+/// ## Params
+/// - [expr]: candidate identity equality.
+/// - [op]: operator [SymId].
+///
+/// ## Returns
+/// `#idSome(e, v)` on match, else `#idNone`.
+local match_identity_eq(expr: ProofExpr, op: SymId) -> OptIdentMatch = match as_eq(expr) {
+  #opNone -> #idNone,
+  #opSome(lhs, rhs) -> match rhs {
+    #var(rv) -> match as_bin_op_call(lhs, op) {
+      #opNone -> #idNone,
+      #opSome(a, b) -> {
+        a_is_val = match a { #val(_) -> true, _ -> false };
+        b_is_val = match b { #val(_) -> true, _ -> false };
+        b_is_rv = match b { #var(bv) -> bv.raw == rv.raw, _ -> false };
+        a_is_rv = match a { #var(av) -> av.raw == rv.raw, _ -> false };
+        if b_is_rv && a_is_val { #idSome(a, rv) } else if a_is_rv && b_is_val { #idSome(b, rv) } else {
+          #idNone
+        }
+      },
+    },
+    _ -> #idNone,
+  },
+};
+
+/// Checks whether `(ab, c, a, bc)` matches `op(a, b), c, a, op(b, c)` with 3 distinct vars.
+///
+/// ## Params
+/// - [op]: operator [SymId].
+/// - [ab]: candidate `op(a, b)`.
+/// - [c]: candidate `c`.
+/// - [a]: candidate `a`.
+/// - [bc]: candidate `op(b, c)`.
+///
+/// ## Returns
+/// `true` iff all three variable symbols match and are pairwise distinct.
+local check_assoc_orientation(
+  op: SymId,
+  ab: ProofExpr,
+  c: ProofExpr,
+  a: ProofExpr,
+  bc: ProofExpr,
+) -> bool = match as_bin_op_call(ab, op) {
+  #opSome(ea1, eb1) -> match as_bin_op_call(bc, op) {
+    #opSome(eb2, ec2) -> match ea1 {
+      #var(a1) -> match eb1 {
+        #var(b1) -> match eb2 {
+          #var(b2) -> match ec2 {
+            #var(c2) -> match a {
+              #var(a2) -> match c {
+                #var(c1) -> a1.raw == a2.raw
+                  && b1.raw == b2.raw
+                  && c1.raw == c2.raw
+                  && a1.raw != b1.raw
+                  && b1.raw != c1.raw
+                  && a1.raw != c1.raw,
+                _ -> false,
+              },
+              _ -> false,
+            },
+            _ -> false,
+          },
+          _ -> false,
+        },
+        _ -> false,
+      },
+      _ -> false,
+    },
+    #opNone -> false,
+  },
+  #opNone -> false,
+};
+
+/// Checks whether `(call, v)` matches `op(a, a) == a`.
+///
+/// ## Params
+/// - [op]: operator [SymId].
+/// - [call]: candidate `op(a, a)`.
+/// - [v]: candidate `a`.
+///
+/// ## Returns
+/// `true` iff all three variable occurrences name the same symbol.
+local is_idem_orientation(op: SymId, call: ProofExpr, v: ProofExpr) -> bool = match as_bin_op_call(call, op) {
+  #opSome(ea, eb) -> match ea {
+    #var(a) -> match eb {
+      #var(b) -> match v { #var(c) -> a.raw == b.raw && b.raw == c.raw, _ -> false },
+      _ -> false,
+    },
+    _ -> false,
+  },
+  #opNone -> false,
+};
+
+/// Verifies that [goal] syntactically matches the algebraic law claimed by [claim] on [op].
+///
+/// Mirrors `rung5.rs::goal_matches_claim` 1-to-1.
+///
+/// ## Params
+/// - [goal]: obligation goal expression.
+/// - [op]: selection operator [SymId].
+/// - [claim]: claimed decision-list algebraic property.
+///
+/// ## Returns
+/// `true` iff [goal] has the exact claimed syntactic shape.
+local goal_matches_claim(goal: ProofExpr, op: SymId, claim: DecisionListClaim) -> bool = match claim {
+  #dlcAssociative -> match as_eq(goal) {
+    #opNone -> false,
+    #opSome(lhs, rhs) -> match as_bin_op_call(lhs, op) {
+      #opNone -> false,
+      #opSome(l0, l1) -> match as_bin_op_call(rhs, op) {
+        #opNone -> false,
+        #opSome(r0, r1) -> check_assoc_orientation(op, l0, l1, r0, r1)
+          || check_assoc_orientation(op, r0, r1, l0, l1),
+      },
+    },
+  },
+  #dlcCommutative -> match as_eq(goal) {
+    #opNone -> false,
+    #opSome(lhs, rhs) -> match as_bin_op_call(lhs, op) {
+      #opNone -> false,
+      #opSome(ea1, eb1) -> match as_bin_op_call(rhs, op) {
+        #opNone -> false,
+        #opSome(eb2, ea2) -> match ea1 {
+          #var(a1) -> match eb1 {
+            #var(b1) -> match eb2 {
+              #var(b2) -> match ea2 {
+                #var(a2) -> a1.raw == a2.raw && b1.raw == b2.raw && a1.raw != b1.raw,
+                _ -> false,
+              },
+              _ -> false,
+            },
+            _ -> false,
+          },
+          _ -> false,
+        },
+      },
+    },
+  },
+  #dlcIdempotent -> match as_eq(goal) {
+    #opNone -> false,
+    #opSome(lhs, rhs) -> is_idem_orientation(op, lhs, rhs) || is_idem_orientation(op, rhs, lhs),
+  },
+  #dlcIdentity(_) -> match goal {
+    #binary(b) -> match b.op {
+      #and -> match match_identity_eq(b.lhs, op) {
+        #idSome(e1, v1) -> match match_identity_eq(b.rhs, op) {
+          #idSome(e2, v2) -> proof_expr_eq(e1, e2) && v1.raw == v2.raw,
+          #idNone -> false,
+        },
+        #idNone -> false,
+      },
+      _ -> match match_identity_eq(goal, op) { #idSome(_, _) -> true, #idNone -> false },
+    },
+    _ -> match match_identity_eq(goal, op) { #idSome(_, _) -> true, #idNone -> false },
+  },
+};
+
+/// Decides associativity, commutativity, idempotence, and identity on an ordered decision list in
+/// $O(n \log n)$ by sorting clauses by `(key_rank, outcome)`.
+///
+/// Mirrors `rung5.rs::decide_ordered_decision_list` 1-to-1.
+///
+/// ## Params
+/// - [dl]: ordered decision-list specification.
+/// - [goal]: obligation goal expression.
+///
+/// ## Returns
+/// `#roProved` when the claimed law holds, otherwise `#roOpen`.
+decide_ordered_decision_list(dl: DecisionListSpec, goal: ProofExpr) -> RungOutcome {
+  if !goal_matches_claim(goal, dl.op, dl.claim) { #roOpen } else {
+    sorted = sort_clauses(dl.clauses);
+    def_c = DecisionClause(key_rank: 0, outcome: sym_id(0));
+    // Scan adjacent pairs for equal-rank conflicting outcomes (violates commutativity).
+    has_tie_conflict = loop i {
+      initial .conflict = false;
+      while !conflict && i + 1 < sorted.len;
+      c0 = sorted[i] else #outOfBounds -> def_c;
+      c1 = sorted[i + 1] else #outOfBounds -> def_c;
+      if c0.key_rank == c1.key_rank && c0.outcome.raw != c1.outcome.raw {
+        conflict' = true;
+      };
+    }.conflict;
+    ok = match dl.claim {
+      #dlcAssociative -> true,
+      #dlcIdempotent -> true,
+      #dlcCommutative -> !has_tie_conflict,
+      #dlcIdentity(identity_rank) -> if sorted.len == 0 { false } else {
+        last = sorted[sorted.len - 1] else #outOfBounds -> def_c;
+        last.key_rank < identity_rank
+      },
+    };
+    if ok {
+      cert = decision_list_cert_digest(dl.op, dl.claim, sorted, goal);
+      #roProved(ProvedOutcome(grade: #ogProved(cert), witness: #ptNone))
+    } else { #roOpen }
+  }
+}

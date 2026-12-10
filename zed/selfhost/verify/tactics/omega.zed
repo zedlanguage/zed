@@ -1,0 +1,93 @@
+//! Top-level certificate-producing Omega/Presburger linear integer arithmetic tactic.
+//!
+//! Mirrors: crates/zed-verify/src/tactics/omega.rs (public entrypoints) and `retry_eliminating_around_stuck`
+//! in `crates/zed-verify/src/tactics/omega_witness.rs`.
+
+import verify.linear.{LinearIneq, LinearProblem, VarDomain};
+
+import verify.tactics.omega_heap.{negate_int_ineq_row};
+
+import verify.tactics.omega_prune.{run_ingest_and_elim};
+
+import verify.tactics.omega_state.{solver_state_new};
+
+import verify.tactics.omega_witness.{bounded_gray_box_search, extract_witness_or_resolve_gray};
+
+import verify.tactics.types.{OmegaVerdict, OmegaWorkBudget};
+
+/// Retries elimination by deferring [stuck_var] to the end to expose GCD cuts.
+///
+/// ## Params
+/// - [problem]: Target linear integer problem.
+/// - [budget]: Deterministic work budget.
+/// - [stuck_var]: Variable where initial back-substitution encountered an integer gap.
+///
+/// ## Returns
+/// Self-checked [OmegaVerdict] (`#proved`, `#counterexample`, or `#refused`).
+retry_eliminating_around_stuck(
+  problem: LinearProblem,
+  budget: OmegaWorkBudget,
+  stuck_var: int,
+) -> OmegaVerdict {
+  s0 = solver_state_new(problem, budget);
+  (s1, early) = run_ingest_and_elim(s0, #some(stuck_var));
+  match early {
+    #some(verdict) -> verdict,
+    #none -> match extract_witness_or_resolve_gray(s1) {
+      #ok(env) -> #counterexample(env),
+      #err(_) -> match bounded_gray_box_search(s1) {
+        #some(env) -> #counterexample(env),
+        #none -> #refused(#unresolvedIntegerShadow),
+      },
+    },
+  }
+}
+
+/// Runs the self-checking Omega/Presburger linear integer tactic over [problem].
+///
+/// ## Params
+/// - [problem]: Linear inequalities and optional integer goal to decide.
+/// - [budget]: Deterministic zero-wall-clock resource limits.
+///
+/// ## Returns
+/// `#proved(cert, conclusion, steps_used)`, `#counterexample(env)`, or `#refused(...)`.
+prove_presburger_linear(problem: LinearProblem, budget: OmegaWorkBudget) -> OmegaVerdict {
+  s0 = solver_state_new(problem, budget);
+  (s1, early) = run_ingest_and_elim(s0, #none);
+  match early {
+    #some(verdict) -> verdict,
+    #none -> match extract_witness_or_resolve_gray(s1) {
+      #ok(env) -> #counterexample(env),
+      #err(stuck_opt) -> match stuck_opt {
+        #some(stuck_var) -> retry_eliminating_around_stuck(problem, budget, stuck_var),
+        #none -> #refused(#unresolvedIntegerShadow),
+      },
+    },
+  }
+}
+
+/// Convenience wrapper deciding unsatisfiability of [premises] over [domains].
+///
+/// ## Params
+/// - [premises]: Premise inequalities `a·x <= b`.
+/// - [domains]: Per-variable domain declarations (`#intDom` or `#ratDom`).
+/// - [budget]: Deterministic zero-wall-clock resource limits.
+///
+/// ## Returns
+/// Self-checked [OmegaVerdict] for `LinearProblem(domains:, premises:, goal: #none)`.
+prove_omega_contradiction(
+  premises: [LinearIneq],
+  domains: [VarDomain],
+  budget: OmegaWorkBudget,
+) -> OmegaVerdict = prove_presburger_linear(LinearProblem(domains:, premises:, goal: #none), budget);
+
+/// Negates an integer inequality `a·x <= b` to `-a·x <= -b - 1` (`a·x >= b + 1`).
+///
+/// Mirrors `pub(super) fn negate_int_ineq` in `crates/zed-verify/src/tactics/omega.rs`.
+///
+/// ## Params
+/// - [goal]: Integer linear inequality to strictly negate.
+///
+/// ## Returns
+/// Strictly negated [LinearIneq].
+negate_int_ineq(goal: LinearIneq) -> LinearIneq = negate_int_ineq_row(goal);

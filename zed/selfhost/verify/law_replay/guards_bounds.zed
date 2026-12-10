@@ -1,0 +1,315 @@
+//! Sound nonzero-integer witness derivation and all 10 Law-16 bubbling boundaries.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/guards.rs
+//!
+//! Supporting submodule of `verify.law_replay.guards` implementing `proved_nonzero_int`,
+//! `is_hard_bubbling_boundary`, and `apply_param_admits_atom`.
+
+import verify.law_replay.guards_core.{const_i64, lambda_body_of, type_admits_atom};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_producer};
+
+import verify.law_replay.keypath.{node_inputs_arr};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.hash.util.{default_func_def, default_node, default_region};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{ApplyTarget, PrimOp};
+
+/// Computes exact sound length of a literal collection value [coll], or `#none`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [coll]: Collection `ValueId`.
+///
+/// ## Returns
+/// `#some(len)` or `#none`.
+local sound_coll_len(m: ZirModule, idx: ReplayIndex, coll: int) -> #some(int)
+  | #none = match replay_index_producer(idx, coll) {
+  #none -> #none,
+  #some(prod) -> {
+    n = m.nodes[prod] else #outOfBounds -> default_node();
+    ins = node_inputs_arr(m, prod);
+    match n.kind {
+      #prim(#arrayMake) -> #some(ins.len),
+      #prim(#seqMake) -> #some(ins.len),
+      #prim(#rangeMake(inc)) -> if ins.len == 2 {
+        match const_i64(m, idx, ins[0] else #outOfBounds -> -1) {
+          #none -> #none,
+          #some(lo) -> match const_i64(m, idx, ins[1] else #outOfBounds -> -1) {
+            #none -> #none,
+            #some(hi) -> {
+              hi_excl = if inc then hi + 1 else hi;
+              #some(max(0, hi_excl - lo))
+            },
+          },
+        }
+      } else { #none },
+      _ -> #none,
+    }
+  },
+};
+
+/// Derives sound `(lo, hi)` bounds for literal `ArrayLen`/`RangeLen`/`MapLen`/`SetLen`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [op]: Length primitive opcode.
+/// - [coll]: Collection operand `ValueId`.
+///
+/// ## Returns
+/// `#some((lo, hi))` or `#none`.
+local sound_literal_len_bounds(m: ZirModule, idx: ReplayIndex, op: PrimOp, coll: int) -> #some((int, int))
+  | #none = match replay_index_producer(idx, coll) {
+  #none -> #none,
+  #some(prod) -> {
+    n = m.nodes[prod] else #outOfBounds -> default_node();
+    ins = node_inputs_arr(m, prod);
+    match op {
+      #arrayLen -> match n.kind {
+        #prim(#arrayMake) -> #some((ins.len, ins.len)),
+        #prim(#seqMake) -> #some((ins.len, ins.len)),
+        _ -> #none,
+      },
+      #rangeLen -> match n.kind {
+        #prim(#rangeMake(_)) -> match sound_coll_len(m, idx, coll) {
+          #some(len) -> #some((len, len)),
+          #none -> #none,
+        },
+        _ -> #none,
+      },
+      #mapLen -> match n.kind {
+        #prim(#mapMake) -> if ins.len mod 2 == 0 {
+          pairs = ins.len div 2;
+          lo = if pairs == 0 then 0 else 1;
+          #some((lo, pairs))
+        } else { #none },
+        _ -> #none,
+      },
+      #setLen -> match n.kind {
+        #prim(#setMake) -> {
+          lo = if ins.len == 0 then 0 else 1;
+          #some((lo, ins.len))
+        },
+        _ -> #none,
+      },
+      _ -> #none,
+    }
+  },
+};
+
+/// Attempts direct nonzero-integer derivation from literal constants or literal collection lengths.
+///
+/// Returns `#some(ans)` when [vid] is directly decided (never falling back to forged `EdgeFact`), or `#none`
+/// when interval bounds on `edge_facts[vid]` may still be consulted.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [vid]: Candidate integer `ValueId`.
+///
+/// ## Returns
+/// `#some(#some(witness) | #none)` if decided directly, or `#none` to fall through.
+local direct_nonzero_int(m: ZirModule, idx: ReplayIndex, vid: int) -> #some(#some(int) | #none)
+  | #none = match replay_index_producer(idx, vid) {
+  #none -> #none,
+  #some(prod) -> {
+    n = m.nodes[prod] else #outOfBounds -> default_node();
+    match n.kind {
+      #constVal(cid) -> match m.consts[cid] else #outOfBounds -> #unit {
+        #int(v) -> #some(if v != 0 then #some(v) else #none),
+        _ -> #some(#none),
+      },
+      #prim(op) -> {
+        is_len = op is #arrayLen || op is #rangeLen || op is #mapLen || op is #setLen;
+        ins = node_inputs_arr(m, prod);
+        if is_len && ins.len >= 1 {
+          match sound_literal_len_bounds(m, idx, op, ins[0] else #outOfBounds -> -1) {
+            #some(pair) -> {
+              (lo, hi) = pair;
+              witness: #some(int) | #none = if lo > 0 { #some(lo) } else if hi < 0 { #some(hi) } else {
+                #none
+              };
+              #some(witness)
+            },
+            #none -> #none,
+          }
+        } else { #none }
+      },
+      _ -> #none,
+    }
+  },
+};
+
+/// Extracts a sound nonzero witness from `m.edge_facts[vid].domain.interval`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [vid]: Candidate integer `ValueId`.
+///
+/// ## Returns
+/// `#some(witness)` (`lo > 0` or `hi < 0`) or `#none`.
+local interval_nonzero_int(m: ZirModule, vid: int) -> #some(int) | #none = if vid < 0
+  || vid >= m.edge_facts.len { #none } else {
+  ef = m.edge_facts[vid] else #outOfBounds -> edge_fact_unknown();
+  if !(ef.ty is #int) { #none } else {
+    match ef.domain {
+      #none -> #none,
+      dom -> if dom.is_bottom { #none } else {
+        match dom.interval {
+          #none -> #none,
+          iv -> {
+            inverted = match iv.lo {
+              #none -> false,
+              #some(l) -> match iv.hi { #none -> false, #some(h) -> l > h },
+            };
+            if inverted { #none } else {
+              match iv.lo {
+                #some(l) -> if l > 0 { #some(l) } else {
+                  match iv.hi { #some(h) -> if h < 0 then #some(h) else #none, #none -> #none }
+                },
+                #none -> match iv.hi { #some(h) -> if h < 0 then #some(h) else #none, #none -> #none },
+              }
+            }
+          },
+        }
+      },
+    }
+  }
+};
+
+/// Returns a sound nonzero integer witness when [vid] is proved nonzero.
+///
+/// Mirrors `guards.rs::proved_nonzero_int` (`domain_fact_problems.rs::proved_nonzero_int_value`), checking
+/// literal constants and literal collection lengths directly before consulting `ZirType::Int` interval
+/// bounds.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [vid]: Candidate integer `ValueId`.
+///
+/// ## Returns
+/// `#some(witness)` (`witness != 0`) or `#none`.
+proved_nonzero_int(m: ZirModule, idx: ReplayIndex, vid: int) -> #some(int) | #none = match direct_nonzero_int(
+  m,
+  idx,
+  vid,
+) {
+  #some(ans) -> ans,
+  #none -> interval_nonzero_int(m, vid),
+};
+
+/// Checks whether parameter [slot] of region [rid] admits failure atoms (fail-closed `true`).
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [rid]: Target `RegionId`.
+/// - [slot]: Zero-based parameter index.
+///
+/// ## Returns
+/// `true` iff out-of-bounds or parameter type admits atoms.
+local region_param_admits_atom(m: ZirModule, rid: int, slot: int) -> bool = if rid < 0
+  || rid >= m.regions.len { true } else {
+  reg = m.regions[rid] else #outOfBounds -> default_region();
+  if slot < 0 || slot >= reg.params.len { true } else {
+    p = reg.params[slot] else #outOfBounds -> -1;
+    if p < 0 || p >= m.edge_facts.len { true } else {
+      ef = m.edge_facts[p] else #outOfBounds -> edge_fact_unknown();
+      type_admits_atom(ef.ty)
+    }
+  }
+};
+
+/// Checks whether the [input_idx]-th operand of an `#apply` node may accept an atom.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [nid]: Apply `NodeId`.
+/// - [target]: Direct or indirect [ApplyTarget].
+/// - [input_idx]: Operand index on [nid].
+///
+/// ## Returns
+/// `true` (conservative fail-closed) if the parameter admits atoms or cannot be inspected.
+local apply_param_admits_atom(
+  m: ZirModule,
+  idx: ReplayIndex,
+  nid: int,
+  target: ApplyTarget,
+  input_idx: int,
+) -> bool = match target {
+  #direct(fid) -> if fid < 0 || fid >= m.funcs.len { true } else {
+    f = m.funcs[fid] else #outOfBounds -> default_func_def();
+    region_param_admits_atom(m, f.body, input_idx)
+  },
+  #indirect -> if input_idx == 0 { false } else {
+    arg_idx = input_idx - 1;
+    ins = node_inputs_arr(m, nid);
+    if ins.len == 0 { true } else {
+      callee = ins[0] else #outOfBounds -> -1;
+      match lambda_body_of(m, idx, callee) {
+        #some(body) -> region_param_admits_atom(m, body, arg_idx),
+        #none -> if callee < 0 || callee >= m.edge_facts.len { true } else {
+          ef = m.edge_facts[callee] else #outOfBounds -> edge_fact_unknown();
+          match ef.ty {
+            #func(ps, _) -> if arg_idx < 0 || arg_idx >= ps.len { true } else {
+              type_admits_atom(ps[arg_idx] else #outOfBounds -> #unknown)
+            },
+            _ -> true,
+          }
+        },
+      }
+    }
+  },
+};
+
+/// Enforces all 10 hard failure-bubbling boundaries of `design/03-02 §2.6` (Law 16).
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [nid]: Consumer `NodeId`.
+/// - [input_idx]: Input slot receiving the failure atom.
+///
+/// ## Returns
+/// `true` iff failure bubbling MUST stop at `(nid, input_idx)`.
+is_hard_bubbling_boundary(m: ZirModule, idx: ReplayIndex, nid: int, input_idx: int) -> bool = if nid < 0
+  || nid >= m.nodes.len { true } else {
+  n = m.nodes[nid] else #outOfBounds -> default_node();
+  match n.kind {
+    #apply(target) -> apply_param_admits_atom(m, idx, nid, target, input_idx),
+    #prim(op) -> match op {
+      #atomIs(_) -> true,
+      #isAnyAtom -> true,
+      #atomTag -> true,
+      #atomPayload -> true,
+      #atomWrap(_) -> true,
+      #eq -> true,
+      #ne -> true,
+      #tupleMake -> true,
+      #recordMake -> true,
+      #recordWith(_) -> true,
+      #arrayMake -> true,
+      #arrayPush -> true,
+      #arraySet -> true,
+      #mapMake -> true,
+      #mapSet -> true,
+      #setMake -> true,
+      #setInsert -> true,
+      #seqMake -> true,
+      #bytesMake -> true,
+      #rangeMake(_) -> true,
+      #rangeMakeOpen -> true,
+      #and -> true,
+      #or -> true,
+      _ -> false,
+    },
+    _ -> true,
+  }
+};

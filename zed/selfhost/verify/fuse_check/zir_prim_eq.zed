@@ -1,0 +1,216 @@
+//! Canonical `O(1)` equality for all 108 live `PrimOp` variants.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/audit_iso.rs (`kinds_iso` `PrimOp` equality arm). Splits the 108
+//! `PrimOp` variants across two tag-encoding helpers so every function stays strictly under 80 LOC.
+
+import zir.intrinsics.{IntrinsicId, intrinsic_to_u16};
+
+import zir.ir_ops.{PrimOp};
+
+/// Upper half of [PrimOp] (key tags `49..=107`), the variants [prim_op_key] delegates to [prim_op_key_hi].
+type PrimOpHi = #mapValues
+  | #setMake
+  | #setInsert
+  | #setRemove
+  | #setContains
+  | #setLen
+  | #setUnion
+  | #setInter
+  | #setDiff
+  | #bytesMake
+  | #bytesLen
+  | #bytesGet
+  | #bytesSlice
+  | #bytesConcat
+  | #rangeMake(bool)
+  | #rangeMakeOpen
+  | #rangeLen
+  | #rangeGet
+  | #rangeContains
+  | #rangeSlice
+  | #reindex
+  | #group
+  | #discard
+  | #mapInverse
+  | #mapImage
+  | #classes
+  | #seqMake
+  | #seqConcat
+  | #seqSlice
+  | #seqSliceByKey
+  | #seqSort
+  | #seqChunkBy
+  | #seqRangeSummary
+  | #seqOrderedValues
+  | #prefixScan
+  | #join3
+  | #joinDiff
+  | #joinNWay
+  | #boxAllocZeroed
+  | #writeHoleSlot
+  | #targetHasIntrinsic(IntrinsicId)
+  | #strFromCodepoint
+  | #strCharAt
+  | #strSlice
+  | #strByteAt
+  | #strLen
+  | #strByteLen
+  | #strBytes
+  | #strFromBytes
+  | #castToInt
+  | #castToF64
+  | #castToF32
+  | #castToStr
+  | #castF32ToStr
+  | #strCodepoints
+  | #strSplit
+  | #strLower
+  | #strUpper
+  | #strTrim;
+
+/// Encodes `(tag, payload)` for all 108 [PrimOp] variants for `O(1)` equality testing.
+///
+/// Tags `0..=48` are assigned here; the remaining variants narrow to [PrimOpHi] and are keyed by
+/// [prim_op_key_hi].
+///
+/// ## Params
+/// - [op]: Primitive operation.
+///
+/// ## Returns
+/// Canonical `(tag, payload)` pair.
+local prim_op_key(op: PrimOp) -> (int, int) = match op {
+  #add -> (0, 0),
+  #sub -> (1, 0),
+  #mul -> (2, 0),
+  #div -> (3, 0),
+  #mod -> (4, 0),
+  #neg -> (5, 0),
+  #abs -> (6, 0),
+  #pow -> (7, 0),
+  #eq -> (8, 0),
+  #ne -> (9, 0),
+  #lt -> (10, 0),
+  #le -> (11, 0),
+  #gt -> (12, 0),
+  #ge -> (13, 0),
+  #and -> (14, 0),
+  #or -> (15, 0),
+  #not -> (16, 0),
+  #xor -> (17, 0),
+  #bitAnd -> (18, 0),
+  #bitOr -> (19, 0),
+  #bitXor -> (20, 0),
+  #bitNot -> (21, 0),
+  #shl -> (22, 0),
+  #shr -> (23, 0),
+  #tupleMake -> (24, 0),
+  #tupleGet(i) -> (25, i),
+  #arrayMake -> (26, 0),
+  #arrayGet -> (27, 0),
+  #arrayLen -> (28, 0),
+  #arraySlice -> (29, 0),
+  #atomWrap(s) -> (30, s.raw),
+  #atomTag -> (31, 0),
+  #atomPayload -> (32, 0),
+  #atomIs(s) -> (33, s.raw),
+  #isAnyAtom -> (34, 0),
+  #recordMake -> (35, 0),
+  #recordGet(s) -> (36, s.raw),
+  #recordWith(s) -> (37, s.raw),
+  #arrayPush -> (38, 0),
+  #arrayPop -> (39, 0),
+  #arraySet -> (40, 0),
+  #arrayConcat -> (41, 0),
+  #mapMake -> (42, 0),
+  #mapGet -> (43, 0),
+  #mapSet -> (44, 0),
+  #mapRemove -> (45, 0),
+  #mapLen -> (46, 0),
+  #mapContains -> (47, 0),
+  #mapKeys -> (48, 0),
+  // Every remaining variant narrows to `PrimOpHi`.
+  hi -> prim_op_key_hi(hi),
+};
+
+/// Encodes `(tag, payload)` for the [PrimOpHi] variants (tags `49..=107`).
+///
+/// ## Params
+/// - [op]: Upper-half primitive operation.
+///
+/// ## Returns
+/// Canonical `(tag, payload)` pair.
+local prim_op_key_hi(op: PrimOpHi) -> (int, int) = match op {
+  #mapValues -> (49, 0),
+  #setMake -> (50, 0),
+  #setInsert -> (51, 0),
+  #setRemove -> (52, 0),
+  #setContains -> (53, 0),
+  #setLen -> (54, 0),
+  #setUnion -> (55, 0),
+  #setInter -> (56, 0),
+  #setDiff -> (57, 0),
+  #bytesMake -> (58, 0),
+  #bytesLen -> (59, 0),
+  #bytesGet -> (60, 0),
+  #bytesSlice -> (61, 0),
+  #bytesConcat -> (62, 0),
+  #rangeMake(inc) -> (63, if inc then 1 else 0),
+  #rangeMakeOpen -> (64, 0),
+  #rangeLen -> (65, 0),
+  #rangeGet -> (66, 0),
+  #rangeContains -> (67, 0),
+  #rangeSlice -> (68, 0),
+  #reindex -> (69, 0),
+  #group -> (70, 0),
+  #discard -> (71, 0),
+  #mapInverse -> (72, 0),
+  #mapImage -> (73, 0),
+  #classes -> (74, 0),
+  #seqMake -> (75, 0),
+  #seqConcat -> (76, 0),
+  #seqSlice -> (77, 0),
+  #seqSliceByKey -> (78, 0),
+  #seqSort -> (79, 0),
+  #seqChunkBy -> (80, 0),
+  #seqRangeSummary -> (81, 0),
+  #seqOrderedValues -> (82, 0),
+  #prefixScan -> (83, 0),
+  #join3 -> (84, 0),
+  #joinDiff -> (85, 0),
+  #joinNWay -> (86, 0),
+  #boxAllocZeroed -> (87, 0),
+  #writeHoleSlot -> (88, 0),
+  #targetHasIntrinsic(id) -> (89, intrinsic_to_u16(id)),
+  #strFromCodepoint -> (90, 0),
+  #strCharAt -> (91, 0),
+  #strSlice -> (92, 0),
+  #strByteAt -> (93, 0),
+  #strLen -> (94, 0),
+  #strByteLen -> (95, 0),
+  #strBytes -> (96, 0),
+  #strFromBytes -> (97, 0),
+  #castToInt -> (98, 0),
+  #castToF64 -> (99, 0),
+  #castToF32 -> (100, 0),
+  #castToStr -> (101, 0),
+  #castF32ToStr -> (102, 0),
+  #strCodepoints -> (103, 0),
+  #strSplit -> (104, 0),
+  #strLower -> (105, 0),
+  #strUpper -> (106, 0),
+  #strTrim -> (107, 0),
+};
+
+/// Tests exact equality of two [PrimOp] values across all 108 live variants.
+///
+/// ## Params
+/// - [a]: Left primitive op.
+/// - [b]: Right primitive op.
+///
+/// ## Returns
+/// `true` iff opcode and payload match.
+zir_prim_eq(a: PrimOp, b: PrimOp) -> bool {
+  (ta, pa) = prim_op_key(a);
+  (tb, pb) = prim_op_key(b);
+  ta == tb && pa == pb
+}

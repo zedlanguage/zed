@@ -1,0 +1,492 @@
+//! Unit tests covering `fuse_check.{guards, unique_alias}` and
+//! `law_replay.{guards, monoid, incremental, incremental_hash}`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/r3_cov_laws5_tests.rs
+
+import ds.id.{set_int};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+
+import span.types.{span_synthetic};
+
+import verify.fuse_check.guards.{check_region_fuse_safe, first_impure_node, is_node_directly_impure};
+
+import verify.fuse_check.index.{verify_index_build};
+
+import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
+
+import verify.law_replay.error.{law_replay_context_strict, law_replay_context_with_port_policy};
+
+import verify.law_replay.guards.{
+  guard_lambda_arity,
+  guard_lambda_body_of,
+  guard_proved_nonzero_int,
+  region_cannot_fail,
+};
+
+import verify.law_replay.incremental.{incremental_new, incremental_sync_dirty_regions};
+
+import verify.law_replay.incremental_commit.{commit_batch};
+
+import verify.law_replay.incremental_hash.{hash_node_and_outputs};
+
+import verify.law_replay.incremental_hash_region.{finalize_region_digest};
+
+import verify.law_replay.incremental_hash_types.{digest_multiset_empty};
+
+import verify.law_replay.incremental_state.{IncrementalReplayState};
+
+import verify.law_replay.index.{replay_index_build};
+
+import verify.law_replay.index_batch.{replay_batch_mark_dead, replay_batch_new, replay_batch_substitute};
+
+import verify.law_replay.index_emit.{replay_batch_emit_node, replay_batch_emit_prim};
+
+import verify.law_replay.keypath.{emit_site_before};
+
+import verify.law_replay.monoid.{check_port_commutation};
+
+import verify.law_replay.r3_cov_laws_helpers.{
+  bit_if,
+  f_arr_int,
+  f_bool,
+  f_fn,
+  f_int,
+  f_int_interval,
+  f_state,
+  f_unique,
+  opt_int_eq,
+  set_edge_fact_at,
+  set_region_at,
+  tb_const,
+  tb_entry,
+  tb_finish,
+  tb_func,
+  tb_gamma,
+  tb_int,
+  tb_lambda,
+  tb_load_param,
+  tb_new,
+  tb_port,
+  tb_prim,
+  tb_region,
+  tb_results,
+  tb_return,
+  tb_theta,
+};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.facts.{DomainSummary, edge_fact_typed, edge_fact_unknown, edge_fact_with_domain};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.hash.util.{default_func_def, default_node, default_region};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{
+  keypath_from_steps,
+  keypath_root,
+  origin_synthetic,
+  value_keypath_derived,
+  value_keypath_root,
+};
+
+/// Fixture holding the two-function guards/port module and key handles for laws5 tests.
+struct Guards5Fixture {
+  m: ZirModule,
+  ok: bool,
+  port_sym: SymId,
+  fld: SymId,
+  r0: int,
+  r1: int,
+  p0_1: int,
+  p0_2: int,
+  p1: [int],
+  al_p: int,
+  c0: int,
+  cb: int,
+  c5: int,
+  c6: int,
+  al_1: int,
+  al_0: int,
+  pc1: int,
+  pc2: int,
+  pc_rd: int,
+  pc_tup: int,
+  n_other: int,
+}
+
+/// Builds the two-function module exercising fuse-safe checks, nonzero intervals, and port commutation.
+local build_guards5_fixture() -> Guards5Fixture {
+  (it1, f0) = interner_intern(interner_new(), "v5_f0");
+  (it2, f1) = interner_intern(it1, "v5_f1");
+  (it3, port_sym) = interner_intern(it2, "p");
+  (_it4, fld) = interner_intern(it3, "a");
+  st_f = f_state(port_sym);
+  (t1, id0, r0, p0) = tb_func(tb_new(), f0, [st_f, f_arr_int(), f_arr_int()], true);
+  t2 = tb_entry(t1, id0);
+  (t3, _, lp0) = tb_load_param(t2, r0, 1, f_arr_int());
+  (t4, _, al_p) = tb_prim(t3, r0, #arrayLen, [lp0], f_int());
+  (t5, _, tup0) = tb_prim(t4, r0, #tupleMake, [], edge_fact_typed(#tuple([])));
+  (t6, _, c0) = tb_int(t5, r0, 0);
+  (t7, _, cb) = tb_const(t6, r0, #bool(true), f_bool());
+  (t8, _, c5) = tb_int(t7, r0, 5);
+  (t9, _, c6) = tb_int(t8, r0, 6);
+  (t10, _, arr1) = tb_prim(t9, r0, #arrayMake, [c5], f_arr_int());
+  (t11, _, arr0) = tb_prim(t10, r0, #arrayMake, [], f_arr_int());
+  (t12, _, al_1) = tb_prim(t11, r0, #arrayLen, [arr1], f_int());
+  (t13, _, al_0) = tb_prim(t12, r0, #arrayLen, [arr0], f_int());
+  (t14, pc1, po1) = tb_port(t13, r0, port_sym, #sync, [get_int(p0, 0, 0), c5], [st_f, f_int()]);
+  (t15, pc2, po2) = tb_port(t14, r0, port_sym, #sync, [get_int(po1, 0, 0), c6], [st_f, f_int()]);
+  (t16, pc_rd, po3) = tb_port(t15, r0, port_sym, #read, [get_int(po2, 0, 0)], [f_int(), st_f]);
+  (t17, pc_tup, po4) = tb_port(t16, r0, port_sym, #sync, [get_int(po3, 1, 0), tup0], [st_f, f_int()]);
+  t18 = tb_results(t17, r0, [get_int(po4, 0, 0), get_int(po4, 1, 0)]);
+  dom_empty = DomainSummary(interval: #none, congruence: #none, finite_set: #none, is_bottom: false);
+  p1_facts = [
+    f_int(),
+    edge_fact_with_domain(f_int(), dom_empty),
+    f_int_interval(#some(1), #some(5)),
+    f_int_interval(#some(-5), #some(-1)),
+    f_int_interval(#some(-1), #some(5)),
+  ];
+  (t19, _, r1, p1) = tb_func(t18, f1, p1_facts, true);
+  (t20, n_other, v_other) = tb_prim(t19, r1, #neg, [get_int(p1, 0, 0)], f_int());
+  t21 = tb_results(t20, r1, [v_other]);
+  Guards5Fixture(
+    m: tb_finish(t21),
+    ok: t21.ok,
+    port_sym:,
+    fld:,
+    r0:,
+    r1:,
+    p0_1: get_int(p0, 1, 0),
+    p0_2: get_int(p0, 2, 0),
+    p1:,
+    al_p:,
+    c0:,
+    cb:,
+    c5:,
+    c6:,
+    al_1:,
+    al_0:,
+    pc1:,
+    pc2:,
+    pc_rd:,
+    pc_tup:,
+    n_other:,
+  )
+}
+
+/// Verifies fuse-safety checks, impurity queries, and `proved_nonzero_int` interval/literal verdicts.
+test_fuse_safe_guards_and_nonzero_intervals() -> bool {
+  fx = build_guards5_fixture();
+  vidx = verify_index_build(fx.m);
+  f_ok = opt_int_eq(first_impure_node(fx.m, fx.pc1), fx.pc1)
+    && is_node_directly_impure(fx.m, 9999)
+    && !is_node_directly_impure(fx.m, fx.n_other)
+    && match check_region_fuse_safe(fx.m, vidx, fx.r1, [], [], #some(fx.r1), 0) { #ok -> true, _ -> false }
+    && match check_region_fuse_safe(fx.m, vidx, fx.r1, [], [], #none, 0) { #ok -> true, _ -> false }
+    && match check_region_fuse_safe(fx.m, vidx, 99, [9999], [], #none, 0) { #err(_) -> true, _ -> false }
+    && match check_region_fuse_safe(fx.m, vidx, fx.r0, [fx.n_other], [], #none, 0) {
+      #err(_) -> true,
+      _ -> false,
+    };
+  ridx = replay_index_build(fx.m);
+  g_ok = !region_cannot_fail(fx.m, ridx, fx.r0)
+    && guard_lambda_body_of(fx.m, ridx, 999) is #none
+    && guard_lambda_arity(fx.m, ridx, 999) is #none
+    && guard_proved_nonzero_int(fx.m, ridx, fx.al_p) is #none
+    && opt_int_eq(guard_proved_nonzero_int(fx.m, ridx, fx.c5), 5)
+    && guard_proved_nonzero_int(fx.m, ridx, fx.c0) is #none
+    && guard_proved_nonzero_int(fx.m, ridx, fx.cb) is #none
+    && opt_int_eq(guard_proved_nonzero_int(fx.m, ridx, fx.al_1), 1)
+    && guard_proved_nonzero_int(fx.m, ridx, fx.al_0) is #none
+    && guard_proved_nonzero_int(fx.m, ridx, get_int(fx.p1, 0, 0)) is #none
+    && guard_proved_nonzero_int(fx.m, ridx, get_int(fx.p1, 1, 0)) is #none
+    && opt_int_eq(guard_proved_nonzero_int(fx.m, ridx, get_int(fx.p1, 2, 0)), 1)
+    && opt_int_eq(guard_proved_nonzero_int(fx.m, ridx, get_int(fx.p1, 3, 0)), -1)
+    && guard_proved_nonzero_int(fx.m, ridx, get_int(fx.p1, 4, 0)) is #none;
+  reg1 = fx.m.regions[fx.r1] else #outOfBounds -> default_region();
+  m_oob = set_region_at(fx.m, fx.r1, reg1 with { nodes = reg1.nodes.push(9999) });
+  oob_err = match check_region_fuse_safe(m_oob, vidx, fx.r1, [fx.n_other], [], #none, 0) {
+    #err(_) -> true,
+    _ -> false,
+  };
+  fx.ok && f_ok && g_ok && oob_err
+}
+
+/// Verifies `#distinctKeys` and `#keypath` negative port-commutation verdicts.
+test_port_commutation_distinct_and_keypath_rejections() -> bool {
+  fx = build_guards5_fixture();
+  ridx0 = replay_index_build(fx.m);
+  ctx_d = law_replay_context_with_port_policy(law_replay_context_strict(), fx.port_sym, #distinctKeys);
+  psym = fx.port_sym;
+  c1 = check_port_commutation(fx.m, ridx0, ctx_d, fx.pc_rd, psym, fx.pc_tup, psym, false) is #none;
+  c2 = check_port_commutation(fx.m, ridx0, ctx_d, fx.pc_tup, psym, fx.pc1, psym, false) is #none;
+  ctx_k = law_replay_context_with_port_policy(law_replay_context_strict(), fx.port_sym, #keypath);
+  kp1 = value_keypath_derived(fx.c5, fx.p0_1, #preserve, keypath_from_steps([#rank(0)]), origin_synthetic());
+  m1 = fx.m with { keypaths = fx.m.keypaths.push(kp1) };
+  ridx1 = replay_index_build(m1);
+  c3 = check_port_commutation(m1, ridx1, ctx_k, fx.pc1, fx.port_sym, fx.pc2, fx.port_sym, false) is #none;
+  st_f = keypath_from_steps([#field(fx.fld)]);
+  kp2 = value_keypath_derived(fx.c6, fx.p0_2, #preserve, st_f, origin_synthetic());
+  m2 = m1 with { keypaths = m1.keypaths.push(kp2) };
+  ridx2 = replay_index_build(m2);
+  c4 = check_port_commutation(m2, ridx2, ctx_k, fx.pc1, fx.port_sym, fx.pc2, fx.port_sym, false) is #none;
+  kp2_same = kp2 with { source = #some(fx.p0_1) };
+  m3 = m2 with { keypaths = m2.keypaths.set(1, kp2_same) else #outOfBounds -> [] };
+  ridx3 = replay_index_build(m3);
+  c5 = check_port_commutation(m3, ridx3, ctx_k, fx.pc1, fx.port_sym, fx.pc2, fx.port_sym, false) is #none;
+  fx.ok && c1 && c2 && c3 && c4 && c5
+}
+
+/// Verifies `find_multi_use_unique_values` with duplicated gamma branches, duplicate funcs, and OOB branch.
+test_unique_conflicts_dup_gamma_and_oob_region() -> bool {
+  (_it, f0) = interner_intern(interner_new(), "v5_f0");
+  uniq_arr = f_unique(f_arr_int());
+  (t1, id0, r0, p0) = tb_func(tb_new(), f0, [f_bool()], true);
+  t2 = tb_entry(t1, id0);
+  (t3, _, c0) = tb_int(t2, r0, 0);
+  (t4, _, u_kp) = tb_prim(t3, r0, #arrayMake, [c0], uniq_arr);
+  (t5, _, u_th) = tb_prim(t4, r0, #arrayMake, [c0], uniq_arr);
+  (t6, tb, tp) = tb_region(t5, #thetaBody, [f_int()]);
+  tp0 = get_int(tp, 0, 0);
+  (t7, _, _) = tb_prim(t6, tb, #arrayPush, [u_th, tp0], f_arr_int());
+  (t8, _, _) = tb_prim(t7, tb, #arrayPush, [u_th, tp0], f_arr_int());
+  (t9, _, fls) = tb_const(t8, tb, #bool(false), f_bool());
+  t10 = tb_results(t9, tb, [fls, tp0]);
+  (t11, _, th) = tb_theta(t10, r0, tb, [c0], [f_int()]);
+  (t12, gb0, _) = tb_region(t11, #gammaBranch, []);
+  t13 = tb_results(t12, gb0, [c0]);
+  (t14, gb1, _) = tb_region(t13, #gammaBranch, []);
+  t15 = tb_results(t14, gb1, [c0]);
+  (t16, gn, _) = tb_gamma(t15, r0, get_int(p0, 0, 0), [], [gb0, gb1], [f_int()]);
+  t17 = tb_results(t16, r0, [get_int(th, 0, 0)]);
+  m0 = tb_finish(t17);
+  st_d = keypath_from_steps([#dynamicKey(u_kp)]);
+  kp = value_keypath_derived(c0, u_kp, #preserve, st_d, origin_synthetic());
+  m1 = m0 with { keypaths = m0.keypaths.push(kp) };
+  g_nd = m1.nodes[gn] else #outOfBounds -> default_node();
+  b_start = match g_nd.kind { #gamma(brs) -> brs.start, _ -> -1 };
+  rp1 = if b_start >= 0 then set_int(m1.region_pool, b_start + 1, gb0) else m1.region_pool;
+  dup_fn = m1.funcs[id0] else #outOfBounds -> default_func_def();
+  m2 = m1 with { region_pool = rp1, funcs = m1.funcs.push(dup_fn) };
+  bad1 = find_multi_use_unique_values(m2);
+  rp2 = if b_start >= 0 then set_int(m2.region_pool, b_start, 99) else m2.region_pool;
+  m3 = m2 with { region_pool = rp2 };
+  bad2 = find_multi_use_unique_values(m3);
+  t17.ok && contains_int(bad1, u_kp) && contains_int(bad1, u_th) && contains_int(bad2, u_kp)
+}
+
+/// Fills an optional-digest array of length [n] with `#some(digest_zero())`.
+local fill_zero_opt_digests(n: int) -> [#some(Digest) | #none] = loop i {
+  initial .acc: [#some(Digest) | #none] = [];
+  while i < n;
+  acc' = acc.push(#some(digest_zero()));
+}.acc;
+
+/// Runs the 5-step incremental commit sequence on `m0` (child dead, return subst/dead/emit, gamma dead).
+local run_five_inc_commits(
+  st0: IncrementalReplayState,
+  interner: StringInterner,
+  r0: int,
+  gb_dead: int,
+  n_ret: int,
+  n_gam: int,
+  g_out0: int,
+  c2: int,
+) -> bool {
+  b0 = replay_batch_mark_dead(replay_batch_new(st0.module, [gb_dead], [gb_dead], [0]), gb_dead);
+  match commit_batch(st0, b0, #deadPruning, 0, interner) {
+    #err(_) -> false,
+    #ok(st1) -> {
+      b1 = replay_batch_substitute(replay_batch_new(st1.module, [n_ret], [n_ret], [0]), g_out0, c2);
+      match commit_batch(st1, b1, #deadPruning, 1, interner) {
+        #err(_) -> false,
+        #ok(st2) -> {
+          b2 = replay_batch_mark_dead(replay_batch_new(st2.module, [n_ret], [n_ret], [0]), n_ret);
+          match commit_batch(st2, b2, #deadPruning, 2, interner) {
+            #err(_) -> false,
+            #ok(st3) -> {
+              b3_0 = replay_batch_new(st3.module, [n_gam], [n_gam], [0]);
+              em = replay_batch_emit_node(
+                b3_0,
+                st3.module,
+                emit_site_before(r0, n_gam, span_synthetic()),
+                #returnNode,
+                [c2],
+                [],
+              );
+              match commit_batch(st3 with { module = em.module }, em.batch, #deadPruning, 3, interner) {
+                #err(_) -> false,
+                #ok(st4) -> {
+                  b4 = replay_batch_mark_dead(replay_batch_new(st4.module, [n_gam], [n_gam], [0]), n_gam);
+                  match commit_batch(st4, b4, #deadPruning, 4, interner) { #ok(_) -> true, #err(_) -> false }
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Verifies incremental return/child-region commits and Tier-1 hash fail-closed guards on keypaths/regions.
+test_incremental_return_child_region_and_hash_guards() -> bool {
+  (it1, f0) = interner_intern(interner_new(), "inc5_f0");
+  (interner, f1) = interner_intern(it1, "inc5_f1");
+  (t1, fid0, r0, p0) = tb_func(tb_new(), f0, [f_unique(f_arr_int()), f_bool()], true);
+  t2 = tb_entry(t1, fid0);
+  (t3, _, c2) = tb_int(t2, r0, 2);
+  (t4, gb0, gp0) = tb_region(t3, #gammaBranch, [f_int()]);
+  (t5, gb_dead, _) = tb_int(t4, gb0, 9);
+  t6 = tb_results(t5, gb0, [get_int(gp0, 0, 0)]);
+  (t7, gb1, gp1) = tb_region(t6, #gammaBranch, [f_int()]);
+  t8 = tb_results(t7, gb1, [get_int(gp1, 0, 0)]);
+  (t9, n_gam, g_out) = tb_gamma(t8, r0, get_int(p0, 1, 0), [c2], [gb0, gb1], [f_int()]);
+  g_out0 = get_int(g_out, 0, 0);
+  (t10, n_ret) = tb_return(t9, r0, [g_out0]);
+  t11 = tb_results(t10, r0, [g_out0]);
+  (t12, _, r1, p1) = tb_func(t11, f1, [f_int()], false);
+  t13 = tb_results(t12, r1, [get_int(p1, 0, 0)]);
+  m0 = tb_finish(t13);
+  match alpha_hash_module(m0, interner) {
+    #err(_) -> false,
+    h0 -> {
+      seq_ok = run_five_inc_commits(
+        incremental_new(m0, h0, interner),
+        interner,
+        r0,
+        gb_dead,
+        n_ret,
+        n_gam,
+        g_out0,
+        c2,
+      );
+      st_xr = incremental_new(m0, h0, interner);
+      bx0 = replay_batch_new(st_xr.module, [gb_dead], [gb_dead], [0]);
+      em_x = replay_batch_emit_prim(
+        bx0,
+        st_xr.module,
+        emit_site_before(gb0, gb_dead, span_synthetic()),
+        #arrayLen,
+        [get_int(p0, 0, 0)],
+        f_int(),
+      );
+      xr_ok = match commit_batch(st_xr with { module = em_x.module }, em_x.batch, #deadPruning, 0, interner) {
+        #ok(_) -> true,
+        #err(_) -> false,
+      };
+      kp = value_keypath_root(c2, keypath_root(), origin_synthetic());
+      mk = m0 with { keypaths = m0.keypaths.push(kp) };
+      idx_kp = replay_index_build(mk);
+      vds = fill_zero_opt_digests(mk.values.len);
+      rds = fill_zero_opt_digests(mk.regions.len);
+      h_none = hash_node_and_outputs(mk, idx_kp, 0, vds, rds, interner) is #none;
+      ef0 = mk.edge_facts[0] else #outOfBounds -> edge_fact_unknown();
+      mk2 = set_edge_fact_at(mk, 0, ef0 with { alias = #region(r0) });
+      f_none = finalize_region_digest(mk2, r0, vds, [], [], digest_multiset_empty(), interner) is #none;
+      t13.ok && seq_ok && xr_ok && h_none && f_none
+    },
+  }
+}
+
+/// Runs one cross-region child-lambda substitution case (`Shared -> 0-use Unique` forces Tier-3 downgrade).
+local run_child_subst_case(use_as_result: bool, with_kp: bool) -> bool {
+  (it1, f0) = interner_intern(interner_new(), "f2b_0");
+  (interner, f1) = interner_intern(it1, "f2b_1");
+  (t1, fid0, r0, p0) = tb_func(tb_new(), f0, [f_arr_int(), f_unique(f_arr_int())], true);
+  t2 = tb_entry(t1, fid0);
+  p0_0 = get_int(p0, 0, 0);
+  p0_1 = get_int(p0, 1, 0);
+  (t3, lr, _) = tb_region(t2, #lambda, []);
+  (t4, ret_ty) = if use_as_result { (tb_results(t3, lr, [p0_0]), #array(#int)) } else {
+    (t3a, _, len_v) = tb_prim(t3, lr, #arrayLen, [p0_0], f_int());
+    (tb_results(t3a, lr, [len_v]), #int)
+  };
+  (t5, n_lam, lam_v) = tb_lambda(t4, r0, lr, 0, 1, [], f_fn([], [ret_ty]));
+  t6 = tb_results(t5, r0, [lam_v]);
+  (t7, _, r1, p1) = tb_func(t6, f1, [f_int()], false);
+  t8 = tb_results(t7, r1, [get_int(p1, 0, 0)]);
+  m0 = tb_finish(t8);
+  m = if with_kp {
+    m0 with { keypaths = m0.keypaths.push(value_keypath_root(lam_v, keypath_root(), origin_synthetic())) }
+  } else { m0 };
+  match alpha_hash_module(m, interner) {
+    #err(_) -> false,
+    h -> {
+      st = incremental_new(m, h, interner);
+      b0 = replay_batch_substitute(replay_batch_new(st.module, [n_lam], [n_lam], [0]), p0_0, p0_1);
+      match commit_batch(st, b0, #deadPruning, 0, interner) {
+        #err(_) -> false,
+        #ok(st1) -> match alpha_hash_module(st1.module, interner) {
+          #err(_) -> false,
+          actual -> t8.ok
+            && find_multi_use_unique_values(st1.module).len == 0
+            && digest_eq(st1.current_digest, actual),
+        },
+      }
+    },
+  }
+}
+
+/// Runs one same-region single-use `Shared -> 0-use Unique` substitution case staying in Tier-1.
+local run_same_region_subst_case(mode: int) -> bool {
+  (interner, f0) = interner_intern(interner_new(), "f2b_0");
+  (t1, fid0, r0, p0) = tb_func(tb_new(), f0, [f_arr_int(), f_unique(f_arr_int())], true);
+  t2 = tb_entry(t1, fid0);
+  p0_0 = get_int(p0, 0, 0);
+  p0_1 = get_int(p0, 1, 0);
+  (t3, n_anchor, anchor_out) = if mode == 1 {
+    (ta, cn, _) = tb_int(t2, r0, 1);
+    (ta, cn, p0_0)
+  } else if mode == 2 {
+    (ta, ln, _) = tb_prim(t2, r0, #arrayLen, [p0_0], f_int());
+    (tb, _, cv) = tb_int(ta, r0, 1);
+    (tb, ln, cv)
+  } else { tb_prim(t2, r0, #arrayLen, [p0_0], f_int()) };
+  t4 = tb_results(t3, r0, [anchor_out]);
+  m = tb_finish(t4);
+  match alpha_hash_module(m, interner) {
+    #err(_) -> false,
+    h -> {
+      st = incremental_new(m, h, interner);
+      b0 = replay_batch_new(st.module, [n_anchor], [n_anchor], [0]);
+      b1 = if mode == 2 then replay_batch_mark_dead(b0, n_anchor) else b0;
+      b2 = replay_batch_substitute(b1, p0_0, p0_1);
+      match commit_batch(st, b2, #deadPruning, 0, interner) {
+        #err(_) -> false,
+        #ok(st1) -> {
+          st2 = incremental_sync_dirty_regions(st1);
+          match alpha_hash_module(st2.module, interner) {
+            #err(_) -> false,
+            actual -> t4.ok && digest_eq(st2.current_digest, actual),
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Verifies substituting a `#unique` value into a child lambda forces Tier-3 downgrade with zero conflicts.
+test_subst_unique_into_child_lambda_tier3() -> bool = run_child_subst_case(false, false)
+  && run_child_subst_case(true, false)
+  && run_child_subst_case(false, true);
+
+/// Verifies same-region single-use `Shared -> Unique` substitutions preserve exact hashes across all 3 modes.
+test_subst_unique_same_region_tier1() -> bool = run_same_region_subst_case(0)
+  && run_same_region_subst_case(1)
+  && run_same_region_subst_case(2);
+
+/// Runs all 6 `r3_cov_laws5_tests` cases and returns a 6-bit pass mask (`63` when all pass).
+run_r3_cov_laws5_tests() -> int = bit_if(0, test_fuse_safe_guards_and_nonzero_intervals())
+  + bit_if(1, test_port_commutation_distinct_and_keypath_rejections())
+  + bit_if(2, test_unique_conflicts_dup_gamma_and_oob_region())
+  + bit_if(3, test_incremental_return_child_region_and_hash_guards())
+  + bit_if(4, test_subst_unique_into_child_lambda_tier3())
+  + bit_if(5, test_subst_unique_same_region_tier1());

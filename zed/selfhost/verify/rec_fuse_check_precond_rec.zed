@@ -1,0 +1,316 @@
+//! Independent precondition verifier for `#recDeforest`.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_precond_rec.rs
+
+import intern.interner.{SymId};
+
+import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty};
+
+import verify.rec_fuse_check_emit.{node_inputs_or_empty, node_outputs_or_empty, topo_nodes};
+
+import verify.rec_fuse_check_precond.{
+  DeforestPlan,
+  FoldConsumerInfo,
+  PrecondCtx,
+  TrmcListFuncInfo,
+  classify_region_effect,
+  region_has_metadata,
+};
+
+import verify.rec_fuse_check_precond_pair.{
+  PrecondUnitRes,
+  check_caller_pair_order_pos,
+  gamma_branches_or_empty,
+  index_of_int,
+  is_strictly_forced_in_region,
+  region_has_self_call,
+  verify_direct_call_pair,
+};
+
+import verify.rec_fuse_check_precond_prim.{EffectKind};
+
+import verify.rec_fuse_check_precond_trmc.{verify_trmc_list_func};
+
+import verify.rec_fuse_check_precond_trmc_match.{
+  extract_cons_unpack,
+  match_nil_gamma_dispatch,
+  nil_dispatch_body_ok,
+};
+
+import verify.rec_fuse_check_types.{RecFuseCheckError, RecFuseWitness, err_fail, err_impure, err_witness};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Result of verifying a `#recDeforest` plan.
+type DeforestPlanRes = #ok(DeforestPlan) | #err(RecFuseCheckError);
+
+/// Result of verifying a tail-recursive fold consumer function.
+local type FoldConsumerRes = #ok(FoldConsumerInfo) | #err(RecFuseCheckError);
+
+/// Matched fold-consumer function header `(gamma_node, br0, br1, list_param)`.
+local struct FoldHeaderHit { gamma_node: NodeId, br0: RegionId, br1: RegionId, list_param: ValueId }
+
+/// Matches the fold consumer's 2-parameter signature and terminal 2-branch `Gamma`.
+local match_fold_header(ctx: PrecondCtx, body: RegionId, list_slot: int) -> #none | #some(FoldHeaderHit) {
+  m = ctx.module;
+  reg = m.regions[body] else #outOfBounds -> region_empty();
+  order = topo_nodes(ctx.region_orders, body);
+  if order.len == 0 { #none } else {
+    gamma_node = get_int(order, order.len - 1, -1);
+    match (m.nodes[gamma_node] else #outOfBounds -> node_empty()).kind {
+      #gamma(branches) -> {
+        brs = gamma_branches_or_empty(m, branches);
+        g_outs = node_outputs_or_empty(m, gamma_node);
+        ok = reg.params.len == 2
+          && reg.results.len == 1
+          && !region_has_metadata(m, body, ctx.remap_index, ctx.keypath_regions)
+          && brs.len == 2
+          && g_outs.len == 1
+          && get_int(g_outs, 0, -1) == get_int(reg.results, 0, -2);
+        if ok {
+          #some(
+            FoldHeaderHit(
+              gamma_node:,
+              br0: get_int(brs, 0, -1),
+              br1: get_int(brs, 1, -1),
+              list_param: get_int(reg.params, list_slot, -1),
+            ),
+          )
+        } else { #none }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Matches the fold consumer's base and recursive branches plus terminal tail self-call.
+local match_fold_branches(
+  ctx: PrecondCtx,
+  fid: FuncId,
+  body: RegionId,
+  hdr: FoldHeaderHit,
+  is_eq: bool,
+  list_slot: int,
+  effect: EffectKind,
+) -> #none | #some(FoldConsumerInfo) {
+  m = ctx.module;
+  uc = ctx.use_counts;
+  base_br = if is_eq then hdr.br1 else hdr.br0;
+  rec_br = if is_eq then hdr.br0 else hdr.br1;
+  reg = m.regions[body] else #outOfBounds -> region_empty();
+  acc_slot = 1 - list_slot;
+  g_ins = node_inputs_or_empty(m, hdr.gamma_node);
+  if g_ins.len != 3 { #none } else {
+    g_fwds = slice_ints(g_ins, 1, 2);
+    list_p = get_int(reg.params, list_slot, -1);
+    acc_p = get_int(reg.params, acc_slot, -1);
+    if get_int(uc, list_p, 0) != 2 || get_int(uc, acc_p, 0) != 1 { #none } else {
+      lp = index_of_int(g_fwds, list_p);
+      ap = index_of_int(g_fwds, acc_p);
+      if lp < 0 || ap < 0 { #none } else {
+        base_reg = m.regions[base_br] else #outOfBounds -> region_empty();
+        rec_reg = m.regions[rec_br] else #outOfBounds -> region_empty();
+        rec_order = topo_nodes(ctx.region_orders, rec_br);
+        if rec_order.len == 0
+          || lp >= rec_reg.params.len
+          || ap >= rec_reg.params.len
+          || lp >= base_reg.params.len
+          || ap >= base_reg.params.len { #none } else {
+          xs_fwd = get_int(rec_reg.params, lp, -1);
+          tail_call = get_int(rec_order, rec_order.len - 1, -1);
+          match extract_cons_unpack(m, ctx.region_orders, rec_br, xs_fwd, tail_call) {
+            #none -> #none,
+            #some(cu) -> {
+              tc_ins = node_inputs_or_empty(m, tail_call);
+              tc_outs = node_outputs_or_empty(m, tail_call);
+              is_self = match (m.nodes[tail_call] else #outOfBounds -> node_empty()).kind {
+                #apply(#direct(c)) -> c == fid,
+                _ -> false,
+              };
+              ok = !region_has_self_call(m, fid, base_br)
+                && base_reg.results.len == 1
+                && get_int(uc, get_int(base_reg.params, lp, -1), 0) == 0
+                && is_self
+                && rec_reg.results.len == 1
+                && tc_outs.len == 1
+                && get_int(tc_outs, 0, -1) == get_int(rec_reg.results, 0, -2)
+                && tc_ins.len == 2
+                && get_int(tc_ins, list_slot, -1) == cu.tl_val
+                && get_int(uc, xs_fwd, 0) == 2
+                && get_int(uc, cu.tl_val, 0) == 1;
+              if ok {
+                #some(
+                  FoldConsumerInfo(
+                    body:,
+                    base_br:,
+                    rec_br:,
+                    acc_slot:,
+                    base_acc_param: get_int(base_reg.params, ap, -1),
+                    rec_acc_param: get_int(rec_reg.params, ap, -1),
+                    hd_node: cu.hd_node,
+                    hd_val: cu.hd_val,
+                    tl_node: cu.tl_node,
+                    tail_call:,
+                    effect:,
+                  ),
+                )
+              } else { #none }
+            },
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Verifies a tail-recursive list-folding consumer function [fid].
+///
+/// Mirrors `rec_fuse_check_precond_rec::verify_fold_consumer_func`.
+local verify_fold_consumer_func(
+  ctx: PrecondCtx,
+  fid: FuncId,
+  list_slot: int,
+  expected_nil: SymId,
+  step_index: int,
+) -> FoldConsumerRes {
+  m = ctx.module;
+  if fid < 0 || fid >= m.funcs.len {
+    #err(err_witness(step_index, "invalid fold consumer signature, metadata, or terminal Gamma"))
+  } else {
+    body = (m.funcs[fid] else #outOfBounds -> func_def_empty()).body;
+    match classify_region_effect(m, ctx.func_impure, body, #some(fid), []) {
+      #err(node) -> #err(err_impure(step_index, node)),
+      #ok(raw_eff) -> match match_fold_header(ctx, body, list_slot) {
+        #none -> #err(
+          err_witness(step_index, "invalid fold consumer signature, metadata, or terminal Gamma"),
+        ),
+        #some(hdr) -> match match_nil_gamma_dispatch(m, hdr.gamma_node, hdr.list_param, expected_nil) {
+          #none -> #err(err_fail(step_index, "consumer nil sentinel does not match producer base atom")),
+          #some(hit) -> if !nil_dispatch_body_ok(m, ctx.use_counts, body, hit.pred_node, hit.opt_nil) {
+            #err(
+              err_witness(
+                step_index,
+                "fold consumer body contains dropped pre-Gamma nodes or captured predicate",
+              ),
+            )
+          } else {
+            match match_fold_branches(ctx, fid, body, hdr, hit.is_eq, list_slot, raw_eff) {
+              #none -> #err(
+                err_witness(step_index, "invalid fold consumer Gamma branches or tail self-call"),
+              ),
+              #some(info) -> if raw_eff == #mayFailPure {
+                exempt: [NodeId] = match hit.opt_nil {
+                  #some(nc) -> [nc.node, info.hd_node, info.tl_node],
+                  #none -> [info.hd_node, info.tl_node],
+                };
+                ref_eff = match classify_region_effect(m, ctx.func_impure, body, #some(fid), exempt) {
+                  #ok(e) -> e,
+                  #err(_) -> raw_eff,
+                };
+                #ok(info with { effect = ref_eff })
+              } else { #ok(info) },
+            }
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Checks failure-atom ordering safety between deforested producer and fold consumer.
+local check_deforest_failure_safety(
+  ctx: PrecondCtx,
+  prod: TrmcListFuncInfo,
+  cons: FoldConsumerInfo,
+  step_index: int,
+) -> PrecondUnitRes {
+  if prod.effect == #mayFailPure && cons.effect == #mayFailPure {
+    #err(
+      err_fail(step_index, "both producer and consumer may fail; deforestation could reorder failure atoms"),
+    )
+  } else {
+    next_acc = get_int(node_inputs_or_empty(ctx.module, cons.tail_call), cons.acc_slot, -1);
+    if prod.effect != #totalPure
+      && !is_strictly_forced_in_region(ctx.module, ctx.region_orders, cons.rec_br, cons.hd_val, next_acc) {
+      #err(err_fail(step_index, "MayFailPure producer element must be strictly forced by consumer step"))
+    } else { #ok }
+  }
+}
+
+/// Verifies all soundness preconditions for `#witDeforest`.
+///
+/// Mirrors `rec_fuse_check_precond_rec::verify_deforest_precond`.
+verify_deforest_precond(
+  ctx: PrecondCtx,
+  witness: RecFuseWitness,
+  step_index: int,
+) -> DeforestPlanRes = match witness {
+  #witDeforest(w) -> if w.deforested_allocs != 1
+    || w.consumer_list_slot < 0
+    || w.consumer_list_slot > 1
+    || w.producer_func == w.consumer_func {
+    #err(
+      err_witness(
+        step_index,
+        "invalid RecDeforest slot/allocs/funcs (deforested_allocs must equal derived 1)",
+      ),
+    )
+  } else {
+    match verify_direct_call_pair(
+      ctx.module,
+      ctx.use_counts,
+      w.caller_func,
+      w.caller_region,
+      w.producer_func,
+      w.consumer_func,
+      w.producer_call,
+      w.consumer_call,
+      w.intermediate_value,
+      w.consumer_list_slot,
+      step_index,
+    ) {
+      #err(e) -> #err(e),
+      #ok -> match verify_trmc_list_func(ctx, w.producer_func, step_index) {
+        #err(e) -> #err(e),
+        #ok(prod) -> match verify_fold_consumer_func(
+          ctx,
+          w.consumer_func,
+          w.consumer_list_slot,
+          prod.nil_tag,
+          step_index,
+        ) {
+          #err(e) -> #err(e),
+          #ok(cons) -> match check_deforest_failure_safety(ctx, prod, cons, step_index) {
+            #err(e) -> #err(e),
+            #ok -> match check_caller_pair_order_pos(
+              ctx.module,
+              ctx.region_orders,
+              ctx.func_impure,
+              ctx.caller_order,
+              w.caller_region,
+              w.producer_call,
+              w.consumer_call,
+              prod.effect,
+              step_index,
+            ) {
+              #err(e) -> #err(e),
+              #ok -> #ok(
+                DeforestPlan(
+                  caller_func: w.caller_func,
+                  caller_region: w.caller_region,
+                  prod_call: w.producer_call,
+                  cons_call: w.consumer_call,
+                  prod:,
+                  cons:,
+                ),
+              ),
+            },
+          },
+        },
+      },
+    }
+  },
+  _ -> #err(err_witness(step_index, "expected RecDeforest witness")),
+};

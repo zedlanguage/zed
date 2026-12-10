@@ -1,0 +1,424 @@
+//! In-place RVSDG graph mutation, incremental def-use maintenance, and exact DAG reachability updates for
+//! `IncrementalReplayState`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/incremental_edits.rs
+//!
+//! Exports `apply_in_place_edits`, `refresh_tier1_purity`, `sync_all_dirty_regions`, plus static graph-table
+//! helpers from `verify.law_replay.incremental_edits_tables`.
+
+import ds.id.{set_bool, set_int};
+
+import hash.digest.{Digest};
+
+import verify.law_replay.btree_seq.{
+  fenwick_add,
+  region_node_tree_collect_region,
+  region_node_tree_insert_before,
+  region_node_tree_is_live,
+  region_node_tree_remove,
+};
+
+import verify.law_replay.incremental_edits_ops.{
+  grow_tables_for_emitted,
+  mark_region_nodes_mutated,
+  register_emitted_node,
+  rewrite_node_users,
+  rewrite_region_results,
+};
+
+import verify.law_replay.incremental_edits_tables.{
+  BfsRegionsOut,
+  UseAndCallTables,
+  build_bfs_regions,
+  build_use_and_call_tables,
+  has_child_regions,
+  in_region_producer,
+  remove_unreached,
+};
+
+import verify.law_replay.incremental_hash.{get_opt_digest};
+
+import verify.law_replay.incremental_hash_types.{DigestMultiset};
+
+import verify.law_replay.incremental_state.{IncrementalReplayState, incremental_state_sync_dirty_regions};
+
+import verify.law_replay.incremental_state_arr.{update_region_unreached};
+
+import verify.law_replay.index_batch.{ReplayBatch};
+
+import verify.law_replay.index_core.{replay_index_use_count};
+
+import verify.law_replay.index_emit.{set_region_slot};
+
+import verify.law_replay.keypath.{
+  default_remap_info,
+  node_inputs_arr,
+  node_outputs_arr,
+  purity_cache_update_node_purity,
+};
+
+import verify.law_replay.purity_classify.{node_pure_total_with_table};
+
+import zir.arr.{get_int};
+
+import zir.error.{ZirError};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{ZirModule};
+
+/// Result returned by [apply_in_place_edits] carrying updated replay state and dirty nodes.
+///
+/// ## Fields
+/// - [state]: Updated [IncrementalReplayState].
+/// - [dirty_nodes]: Newly emitted nodes and live users whose inputs changed.
+struct ApplyEditsOut { state: IncrementalReplayState, dirty_nodes: [int] }
+
+/// Internal result carrying updated state and touched non-function child regions.
+///
+/// ## Fields
+/// - [state]: Updated [IncrementalReplayState].
+/// - [touched_child]: Accumulated touched non-function child `RegionId`s.
+local struct ChildSyncOut { state: IncrementalReplayState, touched_child: [int] }
+
+/// Applies all `batch.insert_before` insertions into `st.node_tree` and `st.fenwick`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [batch]: Active [ReplayBatch].
+///
+/// ## Returns
+/// `#ok(ChildSyncOut)` or `#err(#nodeOutOfBounds(anchor, count))`.
+local apply_insert_before(st: IncrementalReplayState, batch: ReplayBatch) -> #ok(ChildSyncOut)
+  | #err(ZirError) {
+  done = loop i {
+    initial .cur = st;
+    initial .touched: [int] = [];
+    initial .bad_anchor = -1;
+    while i < batch.insert_before.len && bad_anchor < 0;
+    (rid, anchor, new_nid) = batch.insert_before[i] else #outOfBounds -> (-1, -1, -1);
+    ins = region_node_tree_insert_before(cur.node_tree, rid, anchor, new_nid);
+    if !ins.ok {
+      bad_anchor' = anchor;
+    } else {
+      bfs_pos = get_int(cur.region_bfs_pos, rid, -1);
+      fw1 = if bfs_pos >= 0 then fenwick_add(cur.fenwick, bfs_pos, 1) else cur.fenwick;
+      mk = mark_region_nodes_mutated(cur with { node_tree = ins.tree, fenwick = fw1 }, rid, touched);
+      cur' = mk.state;
+      touched' = mk.touched_child;
+    };
+  };
+  if done.bad_anchor >= 0 { #err(#nodeOutOfBounds(done.bad_anchor, done.cur.module.nodes.len)) } else {
+    #ok(ChildSyncOut(state: done.cur, touched_child: done.touched))
+  }
+}
+
+/// Applies all flattened substitutions in `batch.subst_order` across node users and region results.
+///
+/// Mirrors `IncrementalReplayState::apply_substitutions`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [batch]: Active [ReplayBatch] with flattened `subst`.
+/// - [track_reach]: `true` during Tier-1 commits.
+/// - [dirty0]: Initial dirty node list.
+///
+/// ## Returns
+/// [ApplyEditsOut] carrying updated state and extended dirty node list.
+local apply_substitutions(
+  st: IncrementalReplayState,
+  batch: ReplayBatch,
+  track_reach: bool,
+  dirty0: [int],
+) -> ApplyEditsOut {
+  done = loop i {
+    initial .cur = st;
+    initial .dirty = dirty0;
+    while i < batch.subst_order.len;
+    (old_v, _) = batch.subst_order[i] else #outOfBounds -> (-1, -1);
+    new_v = batch.subst.get(old_v) else #notFound -> old_v;
+    if old_v != new_v {
+      rw = rewrite_node_users(cur, old_v, new_v, batch, track_reach, dirty);
+      cur' = rewrite_region_results(rw.state, old_v, new_v, track_reach);
+      dirty' = rw.dirty_nodes;
+    };
+  };
+  ApplyEditsOut(state: done.cur, dirty_nodes: done.dirty)
+}
+
+/// Removes one dead node [nid] from unreached multisets, use counts, purity cache, remap map, and node tree.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [nid]: Dead `NodeId` (already verified in bounds).
+/// - [track_reach]: `true` during Tier-1 commits.
+/// - [touched]: Accumulated touched child regions.
+///
+/// ## Returns
+/// [ChildSyncOut] carrying updated state and touched child regions.
+local remove_one_dead_node(
+  st: IncrementalReplayState,
+  nid: int,
+  track_reach: bool,
+  touched: [int],
+) -> ChildSyncOut {
+  node = st.module.nodes[nid] else #outOfBounds -> default_node();
+  unr1 = if track_reach && get_int(st.reach_count, nid, 0) == 0 {
+    match get_opt_digest(st.node_digests, nid) {
+      #none -> st.region_unreached,
+      #some(old_nd) -> update_region_unreached(st.region_unreached, node.region, false, old_nd),
+    }
+  } else { st.region_unreached };
+  uc1 = if !(node.kind is #returnNode) {
+    uc0 = match node.kind {
+      #loadParam(pidx) -> if node.region >= 0 && node.region < st.module.regions.len {
+        reg = st.module.regions[node.region] else #outOfBounds -> default_region();
+        if pidx >= 0 && pidx < reg.params.len {
+          pv = get_int(reg.params, pidx, -1);
+          set_int(st.idx.use_counts, pv, max(0, get_int(st.idx.use_counts, pv, 0) - 1))
+        } else { st.idx.use_counts }
+      } else { st.idx.use_counts },
+      _ -> st.idx.use_counts,
+    };
+    ins = node_inputs_arr(st.module, nid);
+    loop j {
+      initial .uc = uc0;
+      while j < ins.len;
+      inp = get_int(ins, j, -1);
+      uc' = set_int(uc, inp, max(0, get_int(uc, inp, 0) - 1));
+    }.uc
+  } else { st.idx.use_counts };
+  pur1 = purity_cache_update_node_purity(st.idx.purity, node.region, nid, true);
+  rem = region_node_tree_remove(st.node_tree, node.region, nid);
+  fw1 = if rem.ok {
+    bfs_pos = get_int(st.region_bfs_pos, node.region, -1);
+    if bfs_pos >= 0 then fenwick_add(st.fenwick, bfs_pos, -1) else st.fenwick
+  } else { st.fenwick };
+  st1 = st with {
+    idx = st.idx with {
+      use_counts = uc1,
+      purity = pur1,
+      remap_by_node = set_int(st.idx.remap_by_node, nid, -1),
+    },
+    node_tree = rem.tree,
+    fenwick = fw1,
+    region_unreached = unr1,
+  };
+  mk = mark_region_nodes_mutated(st1, node.region, touched);
+  ChildSyncOut(state: mk.state, touched_child: mk.touched_child)
+}
+
+/// Removes all dead nodes in `batch.dead_order` and verifies no removed output still has live uses.
+///
+/// Mirrors `IncrementalReplayState::remove_dead_nodes`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [batch]: Active [ReplayBatch].
+/// - [track_reach]: `true` during Tier-1 commits.
+/// - [touched0]: Initial touched child regions.
+///
+/// ## Returns
+/// `#ok(ChildSyncOut)` or `#err(#scopeViolation(...))`.
+local remove_dead_nodes(
+  st: IncrementalReplayState,
+  batch: ReplayBatch,
+  track_reach: bool,
+  touched0: [int],
+) -> #ok(ChildSyncOut) | #err(ZirError) {
+  done = loop i {
+    initial .cur = st;
+    initial .touched = touched0;
+    initial .removed: [(int, int)] = [];
+    while i < batch.dead_order.len;
+    nid = get_int(batch.dead_order, i, -1);
+    if nid >= 0 && nid < cur.module.nodes.len {
+      rid = (cur.module.nodes[nid] else #outOfBounds -> default_node()).region;
+      step = remove_one_dead_node(cur, nid, track_reach, touched);
+      cur' = step.state;
+      touched' = step.touched_child;
+      removed' = removed.push((nid, rid));
+    };
+  };
+  // Reject deletion if any output of a removed node still has active uses.
+  bad = loop i {
+    initial .err_val = -1;
+    initial .err_reg = -1;
+    while i < done.removed.len && err_val < 0;
+    (nid, r) = done.removed[i] else #outOfBounds -> (-1, -1);
+    outs = node_outputs_arr(done.cur.module, nid);
+    chk = loop j {
+      initial .ev = -1;
+      while j < outs.len && ev < 0;
+      ov = get_int(outs, j, -1);
+      if replay_index_use_count(done.cur.idx, ov) > 0 {
+        ev' = ov;
+      };
+    }.ev;
+    if chk >= 0 {
+      err_val' = chk;
+      err_reg' = r;
+    };
+  };
+  if bad.err_val >= 0 { #err(#scopeViolation(bad.err_val, bad.err_reg, bad.err_reg, #none)) } else {
+    #ok(ChildSyncOut(state: done.cur, touched_child: done.touched))
+  }
+}
+
+/// Applies all insertions, emitted-node registrations, remap updates, substitutions, and dead-node removals.
+///
+/// Mirrors `IncrementalReplayState::apply_in_place_edits`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [batch]: Active [ReplayBatch] with flattened `subst`.
+/// - [track_reach]: `true` on Tier-1 commits to maintain exact intra-region DAG reachability.
+///
+/// ## Returns
+/// `#ok(ApplyEditsOut)` or `#err(ZirError)`.
+apply_in_place_edits(st: IncrementalReplayState, batch: ReplayBatch, track_reach: bool) -> #ok(ApplyEditsOut)
+  | #err(ZirError) {
+  st0 = grow_tables_for_emitted(st);
+  match apply_insert_before(st0, batch) {
+    #err(e) -> #err(e),
+    #ok(ins_out) -> {
+      em = loop i {
+        initial .cur = ins_out.state;
+        initial .dirty: [int] = [];
+        while i < batch.emitted_nodes.len;
+        nid = get_int(batch.emitted_nodes, i, -1);
+        cur' = register_emitted_node(cur, nid, batch);
+        dirty' = dirty.push(nid);
+      };
+      // Register any newly appended remap descriptors.
+      rm_tbl = loop r_idx {
+        initial .tbl = em.cur.idx.remap_by_node;
+        while batch.orig_remaps_len + r_idx < em.cur.module.remaps.len;
+        idx_pos = batch.orig_remaps_len + r_idx;
+        info = em.cur.module.remaps[idx_pos] else #outOfBounds -> default_remap_info();
+        tbl' = set_int(tbl, info.node, idx_pos);
+      }.tbl;
+      st_rm = em.cur with { idx = em.cur.idx with { remap_by_node = rm_tbl } };
+      sub_out = apply_substitutions(st_rm, batch, track_reach, em.dirty);
+      match remove_dead_nodes(sub_out.state, batch, track_reach, ins_out.touched_child) {
+        #err(e) -> #err(e),
+        #ok(rm_out) -> {
+          // Immediately flush touched non-function child regions back into `module.regions`.
+          fin = loop i {
+            initial .regs = rm_out.state.module.regions;
+            initial .dirty_r = rm_out.state.region_nodes_dirty;
+            while i < rm_out.touched_child.len;
+            rid = get_int(rm_out.touched_child, i, -1);
+            nodes = region_node_tree_collect_region(rm_out.state.node_tree, rid);
+            if rid >= 0 && rid < regs.len {
+              reg = regs[rid] else #outOfBounds -> default_region();
+              regs' = set_region_slot(regs, rid, reg with { nodes = nodes });
+            };
+            dirty_r' = set_bool(dirty_r, rid, false);
+          };
+          st_fin = rm_out.state with {
+            module = rm_out.state.module with { regions = fin.regs },
+            region_nodes_dirty = fin.dirty_r,
+          };
+          #ok(ApplyEditsOut(state: st_fin, dirty_nodes: sub_out.dirty_nodes))
+        },
+      }
+    },
+  }
+}
+
+/// Refreshes cached node purity for every live node in [dirty_nodes] in $O(|\text{dirty}|)$ time.
+///
+/// Mirrors `IncrementalReplayState::refresh_tier1_purity`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [dirty_nodes]: Modified or emitted `NodeId`s.
+///
+/// ## Returns
+/// Updated [IncrementalReplayState].
+refresh_tier1_purity(st: IncrementalReplayState, dirty_nodes: [int]) -> IncrementalReplayState {
+  next_pur = loop i {
+    initial .pur = st.idx.purity;
+    while i < dirty_nodes.len;
+    nid = get_int(dirty_nodes, i, -1);
+    if region_node_tree_is_live(st.node_tree, nid) && nid >= 0 && nid < st.module.nodes.len {
+      node = st.module.nodes[nid] else #outOfBounds -> default_node();
+      ok = node_pure_total_with_table(st.module, st.idx, nid, pur.region_pure_total);
+      pur' = purity_cache_update_node_purity(pur, node.region, nid, ok);
+    };
+  }.pur;
+  st with { idx = st.idx with { purity = next_pur } }
+}
+
+/// Flushes every dirty region's live node list from `st.node_tree` back into `st.module.regions`.
+///
+/// Mirrors `IncrementalReplayState::sync_all_dirty_regions`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+///
+/// ## Returns
+/// Updated [IncrementalReplayState].
+sync_all_dirty_regions(
+  st: IncrementalReplayState,
+) -> IncrementalReplayState = incremental_state_sync_dirty_regions(st);
+
+/// Facade forwarding [build_bfs_regions] for callers importing `verify.law_replay.incremental_edits`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+///
+/// ## Returns
+/// [BfsRegionsOut] carrying BFS region tables.
+edits_build_bfs_regions(m: ZirModule) -> BfsRegionsOut = build_bfs_regions(m);
+
+/// Facade forwarding [build_use_and_call_tables] for callers importing `verify.law_replay.incremental_edits`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [bfs_regions]: Reachable `RegionId`s in BFS order.
+/// - [region_owner_func]: Owning `FuncId` per `RegionId`.
+///
+/// ## Returns
+/// Populated [UseAndCallTables].
+edits_build_use_and_call_tables(
+  m: ZirModule,
+  bfs_regions: [int],
+  region_owner_func: [int],
+) -> UseAndCallTables = build_use_and_call_tables(m, bfs_regions, region_owner_func);
+
+/// Facade forwarding [remove_unreached] for callers importing `verify.law_replay.incremental_edits`.
+///
+/// ## Params
+/// - [ms]: Current [DigestMultiset].
+/// - [d]: Node [Digest] to decrement/remove.
+///
+/// ## Returns
+/// Updated [DigestMultiset].
+edits_remove_unreached(ms: DigestMultiset, d: Digest) -> DigestMultiset = remove_unreached(ms, d);
+
+/// Facade forwarding [in_region_producer] for callers importing `verify.law_replay.incremental_edits`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [rid]: Target `RegionId`.
+/// - [vid]: Candidate `ValueId`.
+///
+/// ## Returns
+/// `#some(nid)` or `#none`.
+edits_in_region_producer(m: ZirModule, rid: int, vid: int) -> #some(int) | #none = in_region_producer(
+  m,
+  rid,
+  vid,
+);
+
+/// Facade forwarding [has_child_regions] for callers importing `verify.law_replay.incremental_edits`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// `true` iff [nid] owns child regions.
+edits_has_child_regions(m: ZirModule, nid: int) -> bool = has_child_regions(m, nid);

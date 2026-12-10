@@ -1,0 +1,356 @@
+//! Unit tests for `domain_fact` refutations/congruence edges, `incremental_hash` OOB, and init fallbacks.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/r3_cov_inc3_tests.rs
+
+import hash.digest.{Digest, digest_zero};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+
+import verify.cert.{LinearWitness};
+
+import verify.domain_fact.{DomainFactRes, sound_int_bounds, verify_domain_fact_step};
+
+import verify.domain_fact_problems.{
+  bounds_check_problem,
+  congruence_mod_problem,
+  law_nonzero_int_problem,
+  overflow_check_problem,
+};
+
+import verify.law_replay.incremental.{incremental_from_owned, incremental_new};
+
+import verify.law_replay.incremental_edits.{edits_in_region_producer, edits_remove_unreached};
+
+import verify.law_replay.incremental_hash.{hash_node_and_outputs};
+
+import verify.law_replay.incremental_hash_types.{digest_multiset_empty};
+
+import verify.law_replay.index.{replay_index_build};
+
+import verify.law_replay.r3_cov_inc_helpers.{
+  bit_if,
+  domain_step,
+  entails_farkas_cert,
+  f_bool,
+  f_int,
+  f_range_int,
+  hash_mod_ok,
+  make_id_cert,
+  mod_set_func_body,
+  mod_set_node_kind,
+  mod_set_val_pool,
+  sp,
+  tb_apply,
+  tb_const,
+  tb_entry,
+  tb_finish,
+  tb_func,
+  tb_new,
+  tb_port_call,
+  tb_prim,
+  tb_results,
+};
+
+import verify.linear.{Combine, FarkasCert, LinearIneq, LinearProblem, LinearTerm};
+
+import zir.arr.{get_int};
+
+import zir.facts.{Congruence, DomainSummary, domain_summary_default, edge_fact_typed, edge_fact_with_domain};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{ValueKeyPath, keypath_from_steps, origin_new};
+
+import zir.remap.{NodeRemapInfo, ZirReindexMeta};
+
+/// Built `df_cov` fixture holding the module and node/value handles.
+local struct DfCovFixture {
+  m: ZirModule,
+  ok: bool,
+  p1: int,
+  len_p: int,
+  len_b: int,
+  len_ie: int,
+  div_n: int,
+  add_c: int,
+  mod_c: int,
+  bad_mods: [int],
+  mod_oob: int,
+}
+
+/// Optional digest type alias for incremental hash checks.
+local type OptDig = #some(Digest) | #none;
+
+/// Returns `true` iff domain-fact verification result [r] is `#err(_)`.
+local df_is_err(r: DomainFactRes) -> bool = match r { #ok -> false, #err(_) -> true };
+
+/// Builds the `df_cov` module covering RangeLen, Div, Add, and Mod congruence cases.
+local build_df_cov_fixture(fn_sym: SymId) -> DfCovFixture {
+  no_iv = edge_fact_with_domain(f_int(), domain_summary_default());
+  cg_ok_d: DomainSummary = domain_summary_default() with { congruence = Congruence(rem: 1, modulus: 4) };
+  cg_bad_d: DomainSummary = domain_summary_default() with { congruence = Congruence(rem: 5, modulus: 4) };
+  cg_ok = edge_fact_with_domain(f_int(), cg_ok_d);
+  cg_bad = edge_fact_with_domain(f_int(), cg_bad_d);
+  (t1, fid, rid, ps) = tb_func(tb_new(), fn_sym, [f_int(), no_iv, cg_ok, cg_bad], true);
+  t2 = tb_entry(t1, fid);
+  p0 = get_int(ps, 0, 0);
+  p1 = get_int(ps, 1, 0);
+  p2 = get_int(ps, 2, 0);
+  p3 = get_int(ps, 3, 0);
+  (t3, _, c5) = tb_const(t2, rid, #int(5), f_int());
+  (t4, _, c4) = tb_const(t3, rid, #int(4), f_int());
+  (t5, _, ct) = tb_const(t4, rid, #bool(true), f_bool());
+  (t6, _, rng_p) = tb_prim(t5, rid, #rangeMake(false), [p0, c5], f_range_int());
+  (t7, _, rng_b) = tb_prim(t6, rid, #rangeMake(false), [ct, c5], f_range_int());
+  (t8, _, rng_ie) = tb_prim(t7, rid, #rangeMake(true), [c5, c4], f_range_int());
+  (t9, _, len_p) = tb_prim(t8, rid, #rangeLen, [rng_p], f_int());
+  (t10, _, len_b) = tb_prim(t9, rid, #rangeLen, [rng_b], f_int());
+  (t11, _, len_ie) = tb_prim(t10, rid, #rangeLen, [rng_ie], f_int());
+  (t12, div_n, dv) = tb_prim(t11, rid, #div, [p0, c5], f_int());
+  (t13, add_c, _) = tb_prim(t12, rid, #add, [c4, c5], f_int());
+  (t14, mod_c, _) = tb_prim(t13, rid, #mod, [c5, c4], f_int());
+  (t15, mod_b, _) = tb_prim(t14, rid, #mod, [ct, c4], f_int());
+  (t16, mod_nd, _) = tb_prim(t15, rid, #mod, [p0, c4], f_int());
+  (t17, mod_nc, _) = tb_prim(t16, rid, #mod, [p1, c4], f_int());
+  (t18, mod_okp, _) = tb_prim(t17, rid, #mod, [p2, c4], f_int());
+  (t19, mod_badp, _) = tb_prim(t18, rid, #mod, [p3, c4], f_int());
+  (t20, mod_oob, _) = tb_prim(t19, rid, #mod, [p0, c4], f_int());
+  t21 = tb_results(t20, rid, [dv]);
+  DfCovFixture(
+    m: tb_finish(t21),
+    ok: t21.ok,
+    p1:,
+    len_p:,
+    len_b:,
+    len_ie:,
+    div_n:,
+    add_c:,
+    mod_c:,
+    bad_mods: [mod_b, mod_nd, mod_nc, mod_okp, mod_badp, mod_oob],
+    mod_oob:,
+  )
+}
+
+/// Checks refutes-premises rejection and all six congruence failure cases on mutated [m_mut].
+local check_refutes_and_bad_mods(m_mut: ZirModule, h: Digest, div_n: int, bad_mods: [int]) -> bool {
+  refutes_lw = LinearWitness(
+    problem: LinearProblem(
+      domains: [#intDom],
+      premises: [
+        LinearIneq(terms: [LinearTerm(var: 0, coeff: 1)], bound: 0),
+        LinearIneq(terms: [LinearTerm(var: 0, coeff: -1)], bound: -1),
+      ],
+      goal: #none,
+    ),
+    cert: FarkasCert(
+      steps: [#premise(0), #premise(1), #combine(Combine(w1: 1, r1: 0, w2: 1, r2: 1, divisor: #none))],
+    ),
+  );
+  ref_err = df_is_err(
+    verify_domain_fact_step(
+      m_mut,
+      domain_step(h, h, [div_n], #divByZeroCheck, refutes_lw),
+      #divByZeroCheck,
+      refutes_lw,
+      0,
+    ),
+  );
+  row5 = LinearIneq(terms: [LinearTerm(var: 0, coeff: 1)], bound: 5);
+  entails_lw = LinearWitness(
+    problem: LinearProblem(domains: [#intDom], premises: [row5], goal: #some(row5)),
+    cert: entails_farkas_cert(),
+  );
+  mods_err = loop i {
+    initial .ok = true;
+    while i < bad_mods.len && ok;
+    nid = get_int(bad_mods, i, 0);
+    st = domain_step(h, h, [nid], #congruenceElision, entails_lw);
+    if !df_is_err(verify_domain_fact_step(m_mut, st, #congruenceElision, entails_lw, 0)) {
+      ok' = false;
+    };
+  }.ok;
+  ref_err && mods_err
+}
+
+/// Exercises `domain_fact` refutes-premises rejection, positive checks, and `sound_int_bounds` edges.
+cov_domain_fact_refutes_premises_and_sound_bounds_congruence_edges() -> bool {
+  (interner, fn_sym) = interner_intern(interner_new(), "df_cov");
+  fx = build_df_cov_fixture(fn_sym);
+  ie_zero = match sound_int_bounds(fx.m, fx.len_ie) {
+    #some(ib) -> match (ib.lo, ib.hi) { (#some(l), #some(h)) -> l == 0 && h == 0, _ -> false },
+    #none -> false,
+  };
+  bnds_ok = sound_int_bounds(fx.m, fx.len_p) is #none
+    && sound_int_bounds(fx.m, fx.len_b) is #none
+    && ie_zero
+    && sound_int_bounds(fx.m, fx.p1) is #none;
+  (h, h_ok) = hash_mod_ok(fx.m, interner);
+  ec = entails_farkas_cert();
+  div_ok_lw = LinearWitness(problem: bounds_check_problem(5, 5, 6), cert: ec);
+  chg_err = df_is_err(
+    verify_domain_fact_step(
+      fx.m,
+      domain_step(h, digest_zero(), [fx.div_n], #divByZeroCheck, div_ok_lw),
+      #divByZeroCheck,
+      div_ok_lw,
+      0,
+    ),
+  );
+  nz0_none = law_nonzero_int_problem(0) is #none;
+  nz_neg_some = match law_nonzero_int_problem(-5) { #some(_) -> true, #none -> false };
+  nz_ok = match law_nonzero_int_problem(5) {
+    #none -> false,
+    #some(prob) -> {
+      nz_lw = LinearWitness(problem: prob, cert: ec);
+      verify_domain_fact_step(
+        fx.m,
+        domain_step(h, h, [fx.div_n], #divByZeroCheck, nz_lw),
+        #divByZeroCheck,
+        nz_lw,
+        0,
+      ) is #ok
+    },
+  };
+  ov_lw = LinearWitness(problem: overflow_check_problem(9, 9, true), cert: ec);
+  ov_ok = verify_domain_fact_step(
+    fx.m,
+    domain_step(h, h, [fx.add_c], #overflowCheck, ov_lw),
+    #overflowCheck,
+    ov_lw,
+    0,
+  ) is #ok;
+  cg_lw = LinearWitness(problem: congruence_mod_problem(1, 4), cert: ec);
+  cg_ok = verify_domain_fact_step(
+    fx.m,
+    domain_step(h, h, [fx.mod_c], #congruenceElision, cg_lw),
+    #congruenceElision,
+    cg_lw,
+    0,
+  ) is #ok;
+  oob_start = (fx.m.nodes[fx.mod_oob] else #outOfBounds -> default_node()).inputs.start;
+  m_mut = mod_set_val_pool(fx.m, oob_start, 999);
+  fx.ok
+    && bnds_ok
+    && h_ok
+    && chg_err
+    && nz0_none
+    && nz_neg_some
+    && nz_ok
+    && ov_ok
+    && cg_ok
+    && check_refutes_and_bad_mods(m_mut, h, fx.div_n, fx.bad_mods)
+}
+
+/// Checks `PortCall` incremental init with valid/zero hashes, param KeyPath, >16 effects, and OOB body.
+local check_port_call_init_fallbacks(
+  interner: StringInterner,
+  f0: SymId,
+  port_sym: SymId,
+  fld: SymId,
+) -> bool {
+  st_ef = edge_fact_typed(#state(port_sym));
+  (a1, id2, r2, p2) = tb_func(tb_new(), f0, [st_ef], true);
+  a2 = tb_entry(a1, id2);
+  p2_0 = get_int(p2, 0, 0);
+  (a3, _, c1) = tb_const(a2, r2, #int(1), f_int());
+  (a4, _, po) = tb_port_call(a3, r2, port_sym, #sync, [p2_0, c1], [st_ef, f_int()]);
+  a5 = tb_results(a4, r2, [get_int(po, 0, 0), get_int(po, 1, 0)]);
+  m2 = tb_finish(a5);
+  (h2, h2_ok) = hash_mod_ok(m2, interner);
+  st2_a = incremental_new(m2, h2, interner);
+  st2_b = incremental_new(m2, digest_zero(), interner);
+  kp = ValueKeyPath(
+    value: p2_0,
+    source: #none,
+    transform: #root,
+    keypath: keypath_from_steps([#field(fld)]),
+    origin: origin_new(#none, sp()),
+  );
+  st2_c = incremental_new(m2 with { keypaths = m2.keypaths.push(kp) }, h2, interner);
+  (b1, id3, r3, p3) = tb_func(tb_new(), f0, [st_ef], true);
+  b2 = tb_entry(b1, id3);
+  (b3, _, c3) = tb_const(b2, r3, #int(1), f_int());
+  chained = loop i {
+    initial .t = b3;
+    initial .sv = get_int(p3, 0, 0);
+    while i < 18;
+    (tn, _, outs) = tb_port_call(t, r3, port_sym, #sync, [sv, c3], [st_ef, f_int()]);
+    t' = tn;
+    sv' = get_int(outs, 0, 0);
+  };
+  b4 = tb_results(chained.t, r3, [chained.sv]);
+  m3 = tb_finish(b4);
+  (h3, h3_ok) = hash_mod_ok(m3, interner);
+  st3_a = incremental_new(m3, h3, interner);
+  st3_b = incremental_new(mod_set_func_body(m3, id3, 99), h3, interner);
+  a5.ok
+    && b4.ok
+    && h2_ok
+    && h3_ok
+    && st2_a.module.funcs.len == 1
+    && !st2_b.all_func_digests_valid
+    && st2_c.module.keypaths.len == 1
+    && st3_a.module.funcs.len == 1
+    && !st3_b.all_func_digests_valid
+}
+
+/// Exercises Backlinked cert hashing, `ConstId(999)` OOB hashing, and incremental init error branches.
+cov_incremental_hash_const_oob_backlinked_and_init_errors() -> bool {
+  (i1, f0) = interner_intern(interner_new(), "ih_f0");
+  (i2, f1) = interner_intern(i1, "ih_f1");
+  (i3, port_sym) = interner_intern(i2, "p");
+  (interner, fld) = interner_intern(i3, "k");
+  st_ef = edge_fact_typed(#state(port_sym));
+  (t1, fid, rid, ps) = tb_func(tb_new(), f0, [f_int(), st_ef], true);
+  t2 = tb_entry(t1, fid);
+  (t3, cn, cv) = tb_const(t2, rid, #int(1), f_int());
+  (t4, rn, rv) = tb_prim(t3, rid, #reindex, [get_int(ps, 0, 0), cv], f_int());
+  (t5, _, pc) = tb_port_call(t4, rid, port_sym, #sync, [get_int(ps, 1, 0), cv], [st_ef, f_int()]);
+  t6 = tb_results(t5, rid, [get_int(pc, 0, 0), get_int(pc, 1, 0), rv]);
+  (t7, _, r1, p1) = tb_func(t6, f1, [f_int()], true);
+  (t8, _, bc) = tb_apply(t7, r1, #direct(99), [get_int(p1, 0, 0)], [f_int()]);
+  t9 = tb_results(t8, r1, [get_int(bc, 0, 0)]);
+  m0 = tb_finish(t9);
+  rm = NodeRemapInfo(
+    node: rn,
+    op: #reindex(ZirReindexMeta(move_kind: #repack, has_val_fn: false)),
+    cert: #some(make_id_cert(interner, #backlinked)),
+    lineage: #preserve,
+    empty_level_policy: #preserveEmpty,
+    may_collide: false,
+  );
+  m = m0 with { remaps = m0.remaps.push(rm) };
+  idx = replay_index_build(m);
+  z = digest_zero();
+  vd: [OptDig] = loop i {
+    initial .acc: [OptDig] = [];
+    while i < m.values.len;
+    acc' = acc.push(#some(z));
+  }.acc;
+  rd: [OptDig] = loop i {
+    initial .acc: [OptDig] = [];
+    while i < m.regions.len;
+    acc' = acc.push(#some(z));
+  }.acc;
+  rn_some = match hash_node_and_outputs(m, idx, rn, vd, rd, interner) { #some(_) -> true, #none -> false };
+  m_oob = mod_set_node_kind(m, cn, #constVal(999));
+  cn_none = hash_node_and_outputs(m_oob, idx, cn, vd, rd, interner) is #none;
+  st_own = incremental_from_owned(m_oob, z, interner, true);
+  un_empty = edits_remove_unreached(digest_multiset_empty(), z);
+  prod_none = edits_in_region_producer(m_oob, rid, 999) is #none;
+  t9.ok
+    && rn_some
+    && cn_none
+    && !st_own.all_func_digests_valid
+    && un_empty.entries.len == 0
+    && prod_none
+    && check_port_call_init_fallbacks(interner, f0, port_sym, fld)
+}
+
+/// Runs all `r3_cov_inc3_tests` cases and returns a 2-bit passing bitmask (`3` when all pass).
+run_r3_cov_inc3_tests() -> int = bitOr(
+  bit_if(cov_domain_fact_refutes_premises_and_sound_bounds_congruence_edges(), 0),
+  bit_if(cov_incremental_hash_const_oob_backlinked_and_init_errors(), 1),
+);

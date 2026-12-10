@@ -1,0 +1,288 @@
+//! Shared induction context, premise splitting, condition negation, lower-bound extraction, and certificate
+//! hashing helpers for Rung 4 and Rung 5 (`design/04-06 §3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung4_5.rs (`negate_cond`, `rung_cert`, `single_subst`,
+//! `split_premises`, `is_exact_successor`, `proves_all`, `is_int_binder`, `extract_lower_bound_from_base`)
+//! 1-to-1.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{SymId, sym_id};
+
+import verify.discharge.expr_eq.{proof_expr_eq};
+
+import verify.discharge.expr_ops.{
+  ExprEnv,
+  default_proof_expr,
+  expr_env_new,
+  expr_env_set,
+  pe_binary,
+  pe_int,
+  pe_unary,
+  pe_var,
+};
+
+import verify.discharge.expr_util.{collect_vars, subst_expr};
+
+import verify.discharge.rung2.{run_rung2};
+
+import verify.discharge.types.{DischargeConfig, ObligationBinder};
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+import verify.proof_kernel.hash.{expr_digest};
+
+import zir.arr.{contains_int};
+
+/// Validated `(base_premises, base_goal, step_premises, step_goal)` subgoals for Rung 4.
+///
+/// ## Fields
+/// - [base_premises]: premises active in the base-case subgoal.
+/// - [base_goal]: base-case goal proposition.
+/// - [step_premises]: premises active in the inductive-step subgoal (including IH).
+/// - [step_goal]: inductive-step goal proposition.
+struct IndSubgoals {
+  base_premises: [ProofExpr],
+  base_goal: ProofExpr,
+  step_premises: [ProofExpr],
+  step_goal: ProofExpr,
+}
+
+/// Optional [IndSubgoals] returned by `build_validated_induction_subgoals`.
+///
+/// ## Variants
+/// - [#isgNone]: induction schema failed fail-closed soundness validation.
+/// - [#isgSome(IndSubgoals)]: validated base and inductive-step subgoals.
+type OptIndSubgoals = #isgNone | #isgSome(IndSubgoals);
+
+/// Optional integer lower bound extracted from a functional induction base condition.
+///
+/// ## Variants
+/// - [#lbNone]: base condition did not establish an integer lower bound on `var`.
+/// - [#lbSome(int)]: extracted lower bound constant.
+type OptLowerBound = #lbNone | #lbSome(int);
+
+/// Context bundling the obligation inputs shared across Rung 4 subgoal builders.
+///
+/// ## Fields
+/// - [binders]: obligation binders.
+/// - [premises]: original premise expressions.
+/// - [goal]: original goal expression.
+/// - [config]: discharge configuration.
+struct IndCtx { binders: [ObligationBinder], premises: [ProofExpr], goal: ProofExpr, config: DischargeConfig }
+
+/// Builds a single-entry [ExprEnv] mapping [var] to [expr].
+///
+/// ## Params
+/// - [var]: variable [SymId].
+/// - [expr]: replacement expression.
+///
+/// ## Returns
+/// Single-entry [ExprEnv].
+single_subst(var: SymId, expr: ProofExpr) -> ExprEnv = expr_env_set(expr_env_new(), var, expr);
+
+/// Partitions [premises] into `.global` (independent of [ind_var]) and `.dep` (mentioning [ind_var]).
+///
+/// ## Params
+/// - [premises]: premise expressions.
+/// - [ind_var]: inducted variable [SymId].
+///
+/// ## Returns
+/// Dot-exposed `.global` and `.dep` premise lists.
+split_premises(premises: [ProofExpr], ind_var: SymId) {
+  st = loop i {
+    initial .global: [ProofExpr] = [];
+    initial .dep: [ProofExpr] = [];
+    while i < premises.len;
+    p: ProofExpr = premises[i] else #outOfBounds -> default_proof_expr();
+    if contains_int(collect_vars(p), ind_var.raw) {
+      dep' = dep.push(p);
+    } else {
+      global' = global.push(p);
+    };
+  };
+  .global = st.global;
+  .dep = st.dep;
+}
+
+/// Returns `true` iff [expr] is syntactically `var + 1` or `1 + var`.
+///
+/// Mirrors `rung4_5.rs::is_exact_successor` 1-to-1.
+///
+/// ## Params
+/// - [var]: inducted variable [SymId].
+/// - [expr]: candidate step expression.
+///
+/// ## Returns
+/// `true` iff [expr] is an exact +1 successor of [var].
+is_exact_successor(var: SymId, expr: ProofExpr) -> bool = match expr {
+  #binary(b) -> match b.op {
+    #add -> {
+      v = pe_var(var);
+      one = pe_int(1);
+      proof_expr_eq(b.lhs, v) && proof_expr_eq(b.rhs, one)
+        || proof_expr_eq(b.rhs, v) && proof_expr_eq(b.lhs, one)
+    },
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Logically negates [cond], flipping relational operators and simplifying double negation.
+///
+/// Mirrors `rung4_5.rs::negate_cond` 1-to-1.
+///
+/// ## Params
+/// - [cond]: boolean guard expression.
+///
+/// ## Returns
+/// Negated boolean [ProofExpr].
+negate_cond(cond: ProofExpr) -> ProofExpr = match cond {
+  #binary(b) -> match b.op {
+    #le -> pe_binary(#gt, b.lhs, b.rhs),
+    #lt -> pe_binary(#ge, b.lhs, b.rhs),
+    #ge -> pe_binary(#lt, b.lhs, b.rhs),
+    #gt -> pe_binary(#le, b.lhs, b.rhs),
+    #eq -> pe_binary(#ne, b.lhs, b.rhs),
+    #ne -> pe_binary(#eq, b.lhs, b.rhs),
+    _ -> pe_unary(#not, cond),
+  },
+  #unary(u) -> match u.op { #not -> u.arg, _ -> pe_unary(#not, cond) },
+  _ -> pe_unary(#not, cond),
+};
+
+/// Returns `true` iff Rung 2 proves [target] under [assumptions].
+///
+/// ## Params
+/// - [binders]: obligation binders.
+/// - [assumptions]: active assumption expressions.
+/// - [target]: target proposition.
+/// - [config]: discharge configuration.
+///
+/// ## Returns
+/// `true` iff `run_rung2` returns `#roProved`.
+rung2_proves(
+  binders: [ObligationBinder],
+  assumptions: [ProofExpr],
+  target: ProofExpr,
+  config: DischargeConfig,
+) -> bool = match run_rung2(binders, assumptions, target, config) { #roProved(_) -> true, _ -> false };
+
+/// Returns `true` iff Rung 2 proves every target in [targets] under [assumptions].
+///
+/// ## Params
+/// - [binders]: obligation binders.
+/// - [assumptions]: active assumption expressions.
+/// - [targets]: target propositions to verify.
+/// - [config]: discharge configuration.
+///
+/// ## Returns
+/// `true` iff all targets are proved by Rung 2.
+proves_all(
+  binders: [ObligationBinder],
+  assumptions: [ProofExpr],
+  targets: [ProofExpr],
+  config: DischargeConfig,
+) -> bool {
+  loop i {
+    initial .ok = true;
+    while ok && i < targets.len;
+    t: ProofExpr = targets[i] else #outOfBounds -> default_proof_expr();
+    if !rung2_proves(binders, assumptions, t, config) {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Returns `true` iff [binders] declares [var] over `#bdInt` or `#bdIntRange`.
+///
+/// ## Params
+/// - [binders]: obligation binders.
+/// - [var]: variable [SymId].
+///
+/// ## Returns
+/// `true` when [var] is an integer binder.
+is_int_binder(binders: [ObligationBinder], var: SymId) -> bool {
+  def_b = ObligationBinder(var: sym_id(0), domain: #bdBool, explicit_bmc_bound: #bmcNone);
+  loop i {
+    initial .found = false;
+    while !found && i < binders.len;
+    b = binders[i] else #outOfBounds -> def_b;
+    if b.var.raw == var.raw {
+      is_int = match b.domain { #bdInt -> true, #bdIntRange(_) -> true, _ -> false };
+      if is_int {
+        found' = true;
+      };
+    };
+  }.found
+}
+
+/// Applies [sub] to every expression in [exprs].
+///
+/// ## Params
+/// - [exprs]: expression list.
+/// - [sub]: substitution map.
+///
+/// ## Returns
+/// List of substituted expressions.
+subst_all(exprs: [ProofExpr], sub: ExprEnv) -> [ProofExpr] {
+  loop i {
+    initial .out: [ProofExpr] = [];
+    while i < exprs.len;
+    e: ProofExpr = exprs[i] else #outOfBounds -> default_proof_expr();
+    out' = out.push(subst_expr(e, sub));
+  }.out
+}
+
+/// Extracts an integer constant lower bound from a base guard (`var <= c`, `var < c`, `c >= var`, `c > var`).
+///
+/// Mirrors `rung4_5.rs::extract_lower_bound_from_base` 1-to-1.
+///
+/// ## Params
+/// - [var]: inducted variable [SymId].
+/// - [base_cond]: base-case guard expression.
+///
+/// ## Returns
+/// `#lbSome(c)` or `#lbNone`.
+extract_lower_bound_from_base(var: SymId, base_cond: ProofExpr) -> OptLowerBound = match base_cond {
+  #binary(b) -> {
+    is_le_lt = match b.op { #le -> true, #lt -> true, _ -> false };
+    is_ge_gt = match b.op { #ge -> true, #gt -> true, _ -> false };
+    if is_le_lt {
+      match b.lhs {
+        #var(v) -> if v.raw == var.raw {
+          match b.rhs { #val(pv) -> match pv { #int(c) -> #lbSome(c), _ -> #lbNone }, _ -> #lbNone }
+        } else { #lbNone },
+        _ -> #lbNone,
+      }
+    } else if is_ge_gt {
+      match b.rhs {
+        #var(v) -> if v.raw == var.raw {
+          match b.lhs { #val(pv) -> match pv { #int(c) -> #lbSome(c), _ -> #lbNone }, _ -> #lbNone }
+        } else { #lbNone },
+        _ -> #lbNone,
+      }
+    } else { #lbNone }
+  },
+  _ -> #lbNone,
+};
+
+/// Computes the canonical `Domain::Cert` BLAKE3 digest for Rung 4 and Rung 5 certificates.
+///
+/// Mirrors `rung4_5.rs::rung_cert` bit-for-bit (preserving the two distinct framed string writes
+/// `"zed.verify.discharge."` and [tag]).
+///
+/// ## Params
+/// - [tag]: certificate sub-tag (e.g. `"rung4_induction"`, `"rung5_split"`).
+/// - [a]: first witness expression.
+/// - [b]: second witness expression.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+rung_cert(tag: Utf8String, a: ProofExpr, b: ProofExpr) -> Digest = hasher_new(#cert)
+  .write_str("zed.verify.discharge.")
+  .write_str(tag)
+  .write_digest(expr_digest(a))
+  .write_digest(expr_digest(b)).finish;

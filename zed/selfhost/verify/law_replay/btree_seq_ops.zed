@@ -1,0 +1,293 @@
+//! Counted B-tree rebalancing, insertion, and deletion helpers for `RegionNodeTree`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/btree_seq.rs
+//!
+//! Implements `bump_ancestors`, `split_upward`, `unlink_empty`, `insert_before`, and `remove`.
+
+import verify.law_replay.btree_seq_types.{
+  RegionNodeTree,
+  TreeMutOut,
+  array_find_int,
+  array_insert_int,
+  array_remove_int,
+  bnode_alloc,
+  bnode_empty,
+  btree_max_branch,
+  btree_max_leaf,
+  btree_no_parent,
+  resize_ints,
+  set_bnode,
+  set_children_parent,
+  set_leaf_owners,
+  sum_ints,
+};
+
+import ds.id.{set_int};
+
+import zir.arr.{get_int};
+
+/// Propagates a subtree size delta [delta] upward from [start_child] to its region root.
+///
+/// ## Params
+/// - [t]: Current [RegionNodeTree].
+/// - [start_child]: Modified leaf or branch B-node index.
+/// - [delta]: Signed node-count adjustment (`+1` or `-1`).
+///
+/// ## Returns
+/// Updated [RegionNodeTree] with consistent branch subtree counts.
+local bump_ancestors(t: RegionNodeTree, start_child: int, delta: int) -> RegionNodeTree = loop {
+  initial cur_t = t;
+  initial child = start_child;
+  while get_int(cur_t.parent, child, btree_no_parent()) != btree_no_parent();
+  p = get_int(cur_t.parent, child, btree_no_parent());
+  p_node = cur_t.nodes[p] else #outOfBounds -> bnode_empty();
+  // Adjust the count slot corresponding to `child` inside branch `p`.
+  cur_t' = match p_node {
+    #branch(children, counts) -> {
+      pos = array_find_int(children, child);
+      if pos >= 0 {
+        next_cnt = get_int(counts, pos, 0) + delta;
+        next_counts = set_int(counts, pos, next_cnt);
+        cur_t with { nodes = set_bnode(cur_t.nodes, p, #branch(children, next_counts)) }
+      } else { cur_t }
+    },
+    #leaf(_) -> cur_t,
+  };
+  child' = p;
+  cur_t
+};
+
+/// Result of splitting one overfull leaf or branch B-node into left and right halves.
+///
+/// ## Fields
+/// - [tree]: Updated [RegionNodeTree] holding both halves and updated backpointers.
+/// - [left_cnt]: Total live elements remaining in the left half.
+/// - [right_id]: Newly allocated right-half B-node index.
+/// - [right_cnt]: Total live elements moved into the right half.
+struct SplitNodeOut { tree: RegionNodeTree, left_cnt: int, right_id: int, right_cnt: int }
+
+/// Splits the single overfull B-node [node_id] into two balanced halves.
+///
+/// ## Params
+/// - [t]: Current [RegionNodeTree].
+/// - [node_id]: Overfull leaf or branch B-node index.
+///
+/// ## Returns
+/// [SplitNodeOut] carrying the updated tree, right sibling ID, and half counts.
+local split_single_bnode(t: RegionNodeTree, node_id: int) -> SplitNodeOut {
+  cur = t.nodes[node_id] else #outOfBounds -> bnode_empty();
+  match cur {
+    #leaf(items) -> {
+      mid = items.len div 2;
+      left_items = items.slice(0, mid);
+      right_items = items.slice(mid, items.len);
+      lc = left_items.len;
+      rc = right_items.len;
+      t1 = t with { nodes = set_bnode(t.nodes, node_id, #leaf(left_items)) };
+      alloc = bnode_alloc(t1, #leaf(right_items));
+      // Re-point every moved NodeId in the right half to its new leaf owner.
+      owners = set_leaf_owners(alloc.tree.leaf_of_node, right_items, alloc.id);
+      SplitNodeOut(
+        tree: alloc.tree with { leaf_of_node = owners },
+        left_cnt: lc,
+        right_id: alloc.id,
+        right_cnt: rc,
+      )
+    },
+    #branch(children, counts) -> {
+      mid = children.len div 2;
+      l_children = children.slice(0, mid);
+      r_children = children.slice(mid, children.len);
+      l_counts = counts.slice(0, mid);
+      r_counts = counts.slice(mid, counts.len);
+      lc = sum_ints(l_counts);
+      rc = sum_ints(r_counts);
+      t1 = t with { nodes = set_bnode(t.nodes, node_id, #branch(l_children, l_counts)) };
+      alloc = bnode_alloc(t1, #branch(r_children, r_counts));
+      // Update parent links of all children migrated to the right branch.
+      ps = set_children_parent(alloc.tree.parent, r_children, alloc.id);
+      SplitNodeOut(tree: alloc.tree with { parent = ps }, left_cnt: lc, right_id: alloc.id, right_cnt: rc)
+    },
+  }
+}
+
+/// Splits an overfull B-node [start_node] and propagates splits upward to the root of [rid].
+///
+/// ## Params
+/// - [t]: Current [RegionNodeTree].
+/// - [rid]: Owning `RegionId`.
+/// - [start_node]: Overfull leaf B-node index.
+///
+/// ## Returns
+/// Rebalanced [RegionNodeTree] with all leaves `<= 64` and branches `<= 64`.
+local split_upward(t: RegionNodeTree, rid: int, start_node: int) -> RegionNodeTree = loop {
+  initial cur_t = t;
+  initial node_id = start_node;
+  initial running = true;
+  while running;
+  sp = split_single_bnode(cur_t, node_id);
+  p = get_int(sp.tree.parent, node_id, btree_no_parent());
+  if p == btree_no_parent() {
+    // Create a fresh root branch joining the split halves.
+    alloc = bnode_alloc(sp.tree, #branch([node_id, sp.right_id], [sp.left_cnt, sp.right_cnt]));
+    p1 = set_int(alloc.tree.parent, node_id, alloc.id);
+    p2 = set_int(p1, sp.right_id, alloc.id);
+    r1 = set_int(alloc.tree.roots, rid, alloc.id);
+    cur_t' = alloc.tree with { parent = p2, roots = r1 };
+    running' = false;
+  } else {
+    t_par = sp.tree with { parent = set_int(sp.tree.parent, sp.right_id, p) };
+    p_node = t_par.nodes[p] else #outOfBounds -> bnode_empty();
+    match p_node {
+      #branch(children, counts) -> {
+        pos = array_find_int(children, node_id);
+        if pos >= 0 {
+          c1 = set_int(counts, pos, sp.left_cnt);
+          next_ch = array_insert_int(children, pos + 1, sp.right_id);
+          next_cnt = array_insert_int(c1, pos + 1, sp.right_cnt);
+          cur_t' = t_par with { nodes = set_bnode(t_par.nodes, p, #branch(next_ch, next_cnt)) };
+          if next_ch.len > btree_max_branch() {
+            node_id' = p;
+          } else {
+            running' = false;
+          };
+        } else {
+          cur_t' = t_par;
+          running' = false;
+        };
+      },
+      #leaf(_) -> {
+        cur_t' = t_par;
+        running' = false;
+      },
+    };
+  };
+  cur_t
+};
+
+/// Unlinks an emptied leaf or branch B-node upward and collapses single-child roots.
+///
+/// ## Params
+/// - [t]: Current [RegionNodeTree].
+/// - [rid]: Owning `RegionId`.
+/// - [start_node]: Emptied B-node index.
+///
+/// ## Returns
+/// Updated [RegionNodeTree] with empty internal branches removed.
+local unlink_empty(t: RegionNodeTree, rid: int, start_node: int) -> RegionNodeTree = loop {
+  initial cur_t = t;
+  initial node_id = start_node;
+  initial running = true;
+  while running && get_int(cur_t.parent, node_id, btree_no_parent()) != btree_no_parent();
+  p = get_int(cur_t.parent, node_id, btree_no_parent());
+  t1 = cur_t with { parent = set_int(cur_t.parent, node_id, btree_no_parent()) };
+  p_node = t1.nodes[p] else #outOfBounds -> bnode_empty();
+  match p_node {
+    #branch(children, counts) -> {
+      pos = array_find_int(children, node_id);
+      next_ch = if pos >= 0 then array_remove_int(children, pos) else children;
+      next_cnt = if pos >= 0 then array_remove_int(counts, pos) else counts;
+      t2 = t1 with { nodes = set_bnode(t1.nodes, p, #branch(next_ch, next_cnt)) };
+      if next_ch.len == 0 {
+        cur_t' = t2;
+        node_id' = p;
+      } else if next_ch.len == 1 && get_int(t2.parent, p, btree_no_parent()) == btree_no_parent() {
+        // Collapse single-child root directly to its sole child.
+        only = next_ch[0] else #outOfBounds -> btree_no_parent();
+        p_upd = set_int(t2.parent, only, btree_no_parent());
+        r_upd = set_int(t2.roots, rid, only);
+        cur_t' = t2 with { parent = p_upd, roots = r_upd };
+        running' = false;
+      } else {
+        cur_t' = t2;
+        running' = false;
+      };
+    },
+    #leaf(_) -> {
+      cur_t' = t1;
+      running' = false;
+    },
+  };
+  cur_t
+};
+
+/// Inserts [new_nid] immediately before [anchor] inside region [rid] in $O(\log |R|)$ time.
+///
+/// ## Params
+/// - [t]: Current [RegionNodeTree].
+/// - [rid]: Owning `RegionId`.
+/// - [anchor]: Existing live anchor `NodeId`.
+/// - [new_nid]: Newly emitted `NodeId` to insert.
+///
+/// ## Returns
+/// [TreeMutOut] with `ok = true` on success, or `ok = false` if [rid]/[anchor] is invalid.
+tree_insert_before(t: RegionNodeTree, rid: int, anchor: int, new_nid: int) -> TreeMutOut {
+  leaf_id = get_int(t.leaf_of_node, anchor, btree_no_parent());
+  if rid < 0 || rid >= t.region_lens.len || leaf_id == btree_no_parent() {
+    TreeMutOut(tree: t, ok: false)
+  } else {
+    leaf_node = t.nodes[leaf_id] else #outOfBounds -> bnode_empty();
+    match leaf_node {
+      #leaf(items) -> {
+        pos = array_find_int(items, anchor);
+        if pos < 0 { TreeMutOut(tree: t, ok: false) } else {
+          next_items = array_insert_int(items, pos, new_nid);
+          needs_split = next_items.len > btree_max_leaf();
+          // Grow `leaf_of_node` if `new_nid` exceeds the current capacity.
+          owners0 = if t.leaf_of_node.len <= new_nid {
+            resize_ints(t.leaf_of_node, new_nid + 1, btree_no_parent())
+          } else { t.leaf_of_node };
+          owners1 = set_int(owners0, new_nid, leaf_id);
+          lens1 = set_int(t.region_lens, rid, get_int(t.region_lens, rid, 0) + 1);
+          t1 = t with {
+            nodes = set_bnode(t.nodes, leaf_id, #leaf(next_items)),
+            leaf_of_node = owners1,
+            region_lens = lens1,
+          };
+          t2 = bump_ancestors(t1, leaf_id, 1);
+          t3 = if needs_split then split_upward(t2, rid, leaf_id) else t2;
+          TreeMutOut(tree: t3, ok: true)
+        }
+      },
+      #branch(_, _) -> TreeMutOut(tree: t, ok: false),
+    }
+  }
+}
+
+/// Removes live node [nid] from region [rid] in $O(\log |R|)$ time.
+///
+/// ## Params
+/// - [t]: Current [RegionNodeTree].
+/// - [rid]: Owning `RegionId`.
+/// - [nid]: Live `NodeId` to delete.
+///
+/// ## Returns
+/// [TreeMutOut] with `ok = true` on success, or `ok = false` if [rid]/[nid] is invalid.
+tree_remove(t: RegionNodeTree, rid: int, nid: int) -> TreeMutOut {
+  leaf_id = get_int(t.leaf_of_node, nid, btree_no_parent());
+  if rid < 0 || rid >= t.region_lens.len || leaf_id == btree_no_parent() {
+    TreeMutOut(tree: t, ok: false)
+  } else {
+    leaf_node = t.nodes[leaf_id] else #outOfBounds -> bnode_empty();
+    match leaf_node {
+      #leaf(items) -> {
+        pos = array_find_int(items, nid);
+        if pos < 0 { TreeMutOut(tree: t, ok: false) } else {
+          next_items = array_remove_int(items, pos);
+          became_empty = next_items.len == 0;
+          owners1 = set_int(t.leaf_of_node, nid, btree_no_parent());
+          lens1 = set_int(t.region_lens, rid, get_int(t.region_lens, rid, 0) - 1);
+          t1 = t with {
+            nodes = set_bnode(t.nodes, leaf_id, #leaf(next_items)),
+            leaf_of_node = owners1,
+            region_lens = lens1,
+          };
+          t2 = bump_ancestors(t1, leaf_id, -1);
+          t3 = if became_empty then unlink_empty(t2, rid, leaf_id) else t2;
+          TreeMutOut(tree: t3, ok: true)
+        }
+      },
+      #branch(_, _) -> TreeMutOut(tree: t, ok: false),
+    }
+  }
+}

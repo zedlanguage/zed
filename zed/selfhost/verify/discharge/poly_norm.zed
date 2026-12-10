@@ -1,0 +1,184 @@
+//! Strictly iterative polynomial expression normalizer (`normalize_poly`) over [ProofExpr].
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung2_poly.rs (`normalize_poly`) 1-to-1 under a configurable
+//! deterministic monomial ceiling `limit`.
+
+import verify.discharge.poly_core.{
+  OptSparsePoly,
+  SparsePoly,
+  poly_add,
+  poly_const,
+  poly_mul,
+  poly_neg,
+  poly_sub,
+  poly_var,
+  poly_zero,
+};
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+/// Binary polynomial operation scheduled on the normalization worklist.
+///
+/// ## Variants
+/// - [#poAdd]: polynomial addition.
+/// - [#poSub]: polynomial subtraction.
+/// - [#poMul]: polynomial multiplication.
+local type PolyOp = #poAdd | #poSub | #poMul;
+
+/// Explicit stack step for strictly iterative [normalize_poly].
+///
+/// ## Variants
+/// - [#psVisit(ProofExpr)]: visit expression node.
+/// - [#psNeg]: negate top polynomial on stack.
+/// - [#psBin(PolyOp)]: combine top two polynomials with [PolyOp].
+local type PolyStep = #psVisit(ProofExpr) | #psNeg | #psBin(PolyOp);
+
+/// Mutable state threaded through one iteration of [normalize_poly].
+///
+/// ## Fields
+/// - [stk]: active normalization step stack.
+/// - [vals]: polynomial operand stack.
+/// - [ok]: `false` on unsupported node, overflow, or ceiling breach.
+local struct NormState { stk: [PolyStep], vals: [SparsePoly], ok: bool }
+
+/// Pops the top [PolyStep] from [stk], returning the prefix array.
+///
+/// ## Params
+/// - [stk]: normalization step stack.
+///
+/// ## Returns
+/// Remaining stack prefix.
+local pop_poly_step(stk: [PolyStep]) -> [PolyStep] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    def_s: PolyStep = #psNeg;
+    loop i {
+      initial .out: [PolyStep] = [];
+      while i < n - 1;
+      el: PolyStep = stk[i] else #outOfBounds -> def_s;
+      out' = out.push(el);
+    }.out
+  }
+}
+
+/// Pops the top [SparsePoly] from [stk], returning the prefix array.
+///
+/// ## Params
+/// - [stk]: polynomial operand stack.
+///
+/// ## Returns
+/// Remaining stack prefix.
+local pop_poly_val(stk: [SparsePoly]) -> [SparsePoly] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    def_p = poly_zero();
+    loop i {
+      initial .out: [SparsePoly] = [];
+      while i < n - 1;
+      el = stk[i] else #outOfBounds -> def_p;
+      out' = out.push(el);
+    }.out
+  }
+}
+
+/// Expands one `#psVisit(node)` step onto [rest] and [vals].
+///
+/// ## Params
+/// - [node]: expression node to visit.
+/// - [rest]: remaining step stack.
+/// - [vals]: polynomial operand stack.
+///
+/// ## Returns
+/// Updated [NormState].
+local step_norm_visit(node: ProofExpr, rest: [PolyStep], vals: [SparsePoly]) -> NormState = match node {
+  #val(v) -> match v {
+    #int(n) -> NormState(stk: rest, vals: vals.push(poly_const(n)), ok: true),
+    _ -> NormState(stk: rest, vals:, ok: false),
+  },
+  #var(s) -> NormState(stk: rest, vals: vals.push(poly_var(s.raw)), ok: true),
+  #unary(u) -> match u.op {
+    #neg -> NormState(stk: rest.push(#psNeg).push(#psVisit(u.arg)), vals:, ok: true),
+    _ -> NormState(stk: rest, vals:, ok: false),
+  },
+  #binary(b) -> match b.op {
+    #add -> NormState(
+      stk: rest.push(#psBin(#poAdd)).push(#psVisit(b.rhs)).push(#psVisit(b.lhs)),
+      vals:,
+      ok: true,
+    ),
+    #sub -> NormState(
+      stk: rest.push(#psBin(#poSub)).push(#psVisit(b.rhs)).push(#psVisit(b.lhs)),
+      vals:,
+      ok: true,
+    ),
+    #mul -> NormState(
+      stk: rest.push(#psBin(#poMul)).push(#psVisit(b.rhs)).push(#psVisit(b.lhs)),
+      vals:,
+      ok: true,
+    ),
+    _ -> NormState(stk: rest, vals:, ok: false),
+  },
+  _ -> NormState(stk: rest, vals:, ok: false),
+};
+
+/// Executes one `#psBin(op)` step against the top two polynomials on [vals].
+///
+/// ## Params
+/// - [op]: binary polynomial operator.
+/// - [rest]: remaining step stack.
+/// - [vals]: polynomial operand stack.
+/// - [limit]: maximum permitted distinct monomials.
+///
+/// ## Returns
+/// Updated [NormState].
+local step_norm_bin(op: PolyOp, rest: [PolyStep], vals: [SparsePoly], limit: int) -> NormState {
+  def_p = poly_zero();
+  if vals.len < 2 { NormState(stk: rest, vals:, ok: false) } else {
+    b = vals[vals.len - 1] else #outOfBounds -> def_p;
+    v1 = pop_poly_val(vals);
+    a = v1[v1.len - 1] else #outOfBounds -> def_p;
+    v2 = pop_poly_val(v1);
+    res = match op {
+      #poAdd -> poly_add(a, b, limit),
+      #poSub -> poly_sub(a, b, limit),
+      #poMul -> poly_mul(a, b, limit),
+    };
+    match res {
+      #spNone -> NormState(stk: rest, vals: v2, ok: false),
+      #spSome(p) -> NormState(stk: rest, vals: v2.push(p), ok: true),
+    }
+  }
+}
+
+/// Normalizes an integer polynomial [expr] strictly iteratively under monomial ceiling [limit].
+///
+/// Supports `#val(#int(_))`, `#var(_)`, unary `#neg`, and binary `#add`/`#sub`/`#mul`; returns `#spNone` on
+/// any other AST node or whenever distinct monomial count exceeds [limit].
+///
+/// ## Params
+/// - [expr]: expression tree to normalize.
+/// - [limit]: maximum permitted distinct monomials.
+///
+/// ## Returns
+/// `#spSome(poly)` on success, or `#spNone`.
+normalize_poly(expr: ProofExpr, limit: int) -> OptSparsePoly {
+  def_s: PolyStep = #psNeg;
+  def_p = poly_zero();
+  fin = loop {
+    initial .st = NormState(stk: [#psVisit(expr)], vals: [], ok: true);
+    while st.ok && st.stk.len > 0;
+    step: PolyStep = st.stk[st.stk.len - 1] else #outOfBounds -> def_s;
+    rest = pop_poly_step(st.stk);
+    st' = match step {
+      #psVisit(node) -> step_norm_visit(node, rest, st.vals),
+      #psNeg -> if st.vals.len == 0 { NormState(stk: rest, vals: st.vals, ok: false) } else {
+        a = st.vals[st.vals.len - 1] else #outOfBounds -> def_p;
+        NormState(stk: rest, vals: pop_poly_val(st.vals).push(poly_neg(a)), ok: true)
+      },
+      #psBin(op) -> step_norm_bin(op, rest, st.vals, limit),
+    };
+  }.st;
+  if !fin.ok || fin.vals.len == 0 { #spNone } else {
+    #spSome(fin.vals[fin.vals.len - 1] else #outOfBounds -> def_p)
+  }
+}

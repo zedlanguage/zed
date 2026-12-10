@@ -1,0 +1,454 @@
+//! Exact arbitrary-precision integer interval and literal-collection length derivation backing
+//! `verify.domain_fact_problems` and `verify.domain_fact`.
+//!
+//! Mirrors: crates/zed-verify/src/domain_fact_problems.rs (`producer_of`, `literal_int`, `sound_coll_len`,
+//! `sound_int_bounds`, `derived_arith_bounds`, `proved_nonzero_int_value`, `proved_positive_int_value`).
+//! Literal constants and literal collection constructors decide directly without trusting `EdgeFact`.
+
+import num.int.{I64_MAX, I64_MIN};
+
+import verify.codec_int.{int_abs, int_div_floor, int_max, int_min};
+
+import verify.linear.{LinearProblem};
+
+import zir.arr.{OptInt, get_int};
+
+import zir.bytes.{int_fits_i64};
+
+import zir.facts.{int_interval_is_inverted};
+
+import zir.ir.{Node, ValueDef, ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.ir_ops.{PrimOp, id_span_empty};
+
+/// Optional pair of inclusive lower and upper integer bounds `(lo, hi)`.
+///
+/// Mirrors Rust `(Option<Int>, Option<Int>)` returned by `sound_int_bounds`.
+///
+/// ## Fields
+/// - [lo]: optional inclusive lower bound.
+/// - [hi]: optional inclusive upper bound.
+struct IntBounds { lo: OptInt, hi: OptInt }
+
+/// Optional [IntBounds] result (`#none` when no sound integer bounds exist).
+///
+/// ## Variants
+/// - [#none]: value lacks sound integer bounds.
+/// - [#some(IntBounds)]: derived `(lo, hi)` integer bounds.
+type OptIntBounds = #none | #some(IntBounds);
+
+/// Closed finite integer interval `[lo, hi]` with both endpoints present.
+///
+/// Mirrors Rust `(Int, Int)` returned by `derived_arith_bounds`.
+///
+/// ## Fields
+/// - [lo]: inclusive lower bound.
+/// - [hi]: inclusive upper bound.
+struct ClosedIntBounds { lo: int, hi: int }
+
+/// Optional [ClosedIntBounds] result.
+///
+/// ## Variants
+/// - [#none]: finite bounds could not be derived soundly.
+/// - [#some(ClosedIntBounds)]: derived closed finite interval.
+type OptClosedIntBounds = #none | #some(ClosedIntBounds);
+
+/// Optional [LinearProblem] returned by canonical obligation builders.
+///
+/// ## Variants
+/// - [#none]: input values violate the builder's precondition.
+/// - [#some(LinearProblem)]: canonical derived linear constraint problem.
+type OptLinearProblem = #none | #some(LinearProblem);
+
+/// Returns signed 64-bit maximum `2^63 - 1` (`i64::MAX`).
+///
+/// ## Returns
+/// Exact integer `9223372036854775807`.
+i64_max() -> int = I64_MAX;
+
+/// Returns signed 64-bit minimum `-2^63` (`i64::MIN`).
+///
+/// ## Returns
+/// Exact integer `-9223372036854775808`.
+i64_min() -> int = I64_MIN;
+
+/// Returns `true` when [x] fits within signed 64-bit two's-complement bounds.
+///
+/// ## Params
+/// - [x]: arbitrary-precision integer to test.
+///
+/// ## Returns
+/// `true` iff `i64_min() <= x <= i64_max()`.
+fits_i64(x: int) -> bool = int_fits_i64(x);
+
+/// Returns a sentinel default [Node] for safe out-of-bounds fallback.
+///
+/// ## Returns
+/// Inert `#returnNode` node.
+local def_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Returns the input `ValueId` list of [nid] in [m], or `[]` if out of bounds.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [nid]: target node identifier.
+///
+/// ## Returns
+/// Input `ValueId` slice or empty array.
+local node_inputs_or_empty(m: ZirModule, nid: NodeId) -> [ValueId] = match zir_node_inputs(m, nid) {
+  #none -> [],
+  #some(ins) -> ins,
+};
+
+/// Returns the producing `NodeId` of SSA value [vid], or `#none` if [vid] is a region param.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::producer_of`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [vid]: SSA value identifier.
+///
+/// ## Returns
+/// `#some(node_id)` for node outputs, or `#none`.
+producer_of(m: ZirModule, vid: ValueId) -> OptInt {
+  if vid < 0 || vid >= m.values.len { #none } else {
+    def_vd = ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+    vd = m.values[vid] else #outOfBounds -> def_vd;
+    match vd.origin { #nodeOutput(nid, _) -> #some(nid), #regionParam(_, _) -> #none }
+  }
+}
+
+/// Returns the constant integer value of [vid] if produced directly by a `#constVal` node.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::literal_int`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [vid]: SSA value identifier.
+///
+/// ## Returns
+/// `#some(n)` for literal integers, or `#none`.
+literal_int(m: ZirModule, vid: ValueId) -> OptInt = match producer_of(m, vid) {
+  #none -> #none,
+  #some(prod) -> if prod < 0 || prod >= m.nodes.len { #none } else {
+    nd = m.nodes[prod] else #outOfBounds -> def_node();
+    match nd.kind {
+      #constVal(cid) -> match zir_const_val(m, cid) { #some(#int(n)) -> #some(n), _ -> #none },
+      _ -> #none,
+    }
+  },
+};
+
+/// Derives the statically proved collection length of [coll] from its literal constructor.
+///
+/// Supports `#arrayMake`, `#seqMake`, and literal-endpoint `#rangeMake(inclusive)` with `i64`-bounded
+/// endpoints. Mirrors `crates/zed-verify/src/domain_fact_problems.rs::sound_coll_len`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [coll]: collection SSA value identifier.
+///
+/// ## Returns
+/// `#some(len)` with exact collection length, or `#none`.
+sound_coll_len(m: ZirModule, coll: ValueId) -> OptInt = match producer_of(m, coll) {
+  #none -> #none,
+  #some(prod) -> if prod < 0 || prod >= m.nodes.len { #none } else {
+    nd = m.nodes[prod] else #outOfBounds -> def_node();
+    ins = node_inputs_or_empty(m, prod);
+    match nd.kind {
+      #prim(op) -> match op {
+        #arrayMake -> #some(ins.len),
+        #seqMake -> #some(ins.len),
+        #rangeMake(inclusive) -> if ins.len == 2 {
+          match literal_int(m, get_int(ins, 0, -1)) {
+            #none -> #none,
+            #some(lo) -> match literal_int(m, get_int(ins, 1, -1)) {
+              #none -> #none,
+              #some(hi) -> if fits_i64(lo) && fits_i64(hi) {
+                hi_excl = if inclusive then hi + 1 else hi;
+                diff = hi_excl - lo;
+                #some(if diff > 0 then diff else 0)
+              } else { #none },
+            },
+          }
+        } else { #none },
+        _ -> #none,
+      },
+      _ -> #none,
+    }
+  },
+};
+
+/// Derives sound length bounds for literal `#arrayLen`, `#rangeLen`, `#mapLen`, or `#setLen` calls.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::sound_literal_len_bounds`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [op]: length primitive op.
+/// - [coll]: collection SSA value operand.
+///
+/// ## Returns
+/// Derived [OptIntBounds], or `#none` when [coll] is not a matching literal constructor.
+local sound_literal_len_bounds(m: ZirModule, op: PrimOp, coll: ValueId) -> OptIntBounds = match producer_of(
+  m,
+  coll,
+) {
+  #none -> #none,
+  #some(prod) -> if prod < 0 || prod >= m.nodes.len { #none } else {
+    nd = m.nodes[prod] else #outOfBounds -> def_node();
+    ins = node_inputs_or_empty(m, prod);
+    match nd.kind {
+      #prim(cop) -> match op {
+        #arrayLen -> match cop {
+          #arrayMake -> #some(IntBounds(lo: #some(ins.len), hi: #some(ins.len))),
+          #seqMake -> #some(IntBounds(lo: #some(ins.len), hi: #some(ins.len))),
+          _ -> #none,
+        },
+        #rangeLen -> match cop {
+          #rangeMake(_) -> match sound_coll_len(m, coll) {
+            #none -> #none,
+            #some(n) -> #some(IntBounds(lo: #some(n), hi: #some(n))),
+          },
+          _ -> #none,
+        },
+        #mapLen -> match cop {
+          #mapMake -> if ins.len mod 2 == 0 {
+            pairs = ins.len div 2;
+            lo_v = if pairs == 0 then 0 else 1;
+            #some(IntBounds(lo: #some(lo_v), hi: #some(pairs)))
+          } else { #none },
+          _ -> #none,
+        },
+        #setLen -> match cop {
+          #setMake -> {
+            lo_v = if ins.len == 0 then 0 else 1;
+            #some(IntBounds(lo: #some(lo_v), hi: #some(ins.len)))
+          },
+          _ -> #none,
+        },
+        _ -> #none,
+      },
+      _ -> #none,
+    }
+  },
+};
+
+/// Returns `true` iff [op] is one of `#arrayLen`, `#rangeLen`, `#mapLen`, or `#setLen`.
+///
+/// ## Params
+/// - [op]: primitive operation.
+///
+/// ## Returns
+/// `true` iff [op] is a collection-length op.
+local is_len_prim(op: PrimOp) -> bool = match op {
+  #arrayLen -> true,
+  #rangeLen -> true,
+  #mapLen -> true,
+  #setLen -> true,
+  _ -> false,
+};
+
+/// Decision from inspecting a producer node for literal constant or literal-length bounds.
+///
+/// ## Variants
+/// - [#litFallback]: no literal decision; fall back to `EdgeFact`.
+/// - [#litDecided(OptIntBounds)]: authoritative literal decision (including `#none` for non-int const).
+local type LitBoundDecision = #litFallback | #litDecided(OptIntBounds);
+
+/// Inspects producer node [prod_id] for direct literal constant or literal-length bounds.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [prod_id]: valid node index in `m.nodes`.
+///
+/// ## Returns
+/// [LitBoundDecision] distinguishing authoritative literal decisions from fallback.
+local decide_literal_producer_bounds(m: ZirModule, prod_id: NodeId) -> LitBoundDecision {
+  nd = m.nodes[prod_id] else #outOfBounds -> def_node();
+  match nd.kind {
+    #constVal(cid) -> match zir_const_val(m, cid) {
+      #some(#int(n)) -> #litDecided(#some(IntBounds(lo: #some(n), hi: #some(n)))),
+      _ -> #litDecided(#none),
+    },
+    #prim(op) -> if is_len_prim(op) {
+      ins = node_inputs_or_empty(m, prod_id);
+      if ins.len > 0 {
+        match sound_literal_len_bounds(m, op, get_int(ins, 0, -1)) {
+          #some(b) -> #litDecided(#some(b)),
+          #none -> #litFallback,
+        }
+      } else { #litFallback }
+    } else { #litFallback },
+    _ -> #litFallback,
+  }
+}
+
+/// Derives sound `(lo, hi)` integer bounds for [vid] from literal constructors or edge facts.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::sound_int_bounds` 1-to-1.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [vid]: SSA value identifier.
+///
+/// ## Returns
+/// Sound [OptIntBounds], or `#none` when unavailable or inconsistent (`lo > hi`).
+dfp_sound_int_bounds(m: ZirModule, vid: ValueId) -> OptIntBounds {
+  lit_dec: LitBoundDecision = match producer_of(m, vid) {
+    #some(prod) -> if prod >= 0 && prod < m.nodes.len { decide_literal_producer_bounds(m, prod) } else {
+      #litFallback
+    },
+    #none -> #litFallback,
+  };
+  match lit_dec {
+    #litDecided(res) -> res,
+    #litFallback -> match zir_edge_fact(m, vid) {
+      #none -> #none,
+      #some(fact) -> {
+        is_int = match fact.ty { #int -> true, _ -> false };
+        if !is_int { #none } else {
+          match fact.domain {
+            #none -> #none,
+            dom -> if dom.is_bottom { #none } else {
+              match dom.interval {
+                #none -> #none,
+                iv -> if int_interval_is_inverted(iv) { #none } else {
+                  #some(IntBounds(lo: iv.lo, hi: iv.hi))
+                },
+              }
+            },
+          }
+        }
+      },
+    },
+  }
+}
+
+/// Derives closed finite `(lo, hi)` bounds for binary integer arithmetic [op] over `[a_lo, a_hi]` and
+/// `[b_lo, b_hi]`.
+///
+/// ## Params
+/// - [op]: binary primitive op (`#add`, `#sub`, `#mul`, `#div`, `#mod`).
+/// - [a_lo]: left operand lower bound.
+/// - [a_hi]: left operand upper bound.
+/// - [b_lo]: right operand lower bound.
+/// - [b_hi]: right operand upper bound.
+///
+/// ## Returns
+/// Derived [OptClosedIntBounds] for the operation output.
+local derive_binary_arith_bounds(
+  op: PrimOp,
+  a_lo: int,
+  a_hi: int,
+  b_lo: int,
+  b_hi: int,
+) -> OptClosedIntBounds = match op {
+  #add -> #some(ClosedIntBounds(lo: a_lo + b_lo, hi: a_hi + b_hi)),
+  #sub -> #some(ClosedIntBounds(lo: a_lo - b_hi, hi: a_hi - b_lo)),
+  #mul -> {
+    c0 = a_lo * b_lo;
+    c1 = a_lo * b_hi;
+    c2 = a_hi * b_lo;
+    c3 = a_hi * b_hi;
+    lo = int_min(int_min(c0, c1), int_min(c2, c3));
+    hi = int_max(int_max(c0, c1), int_max(c2, c3));
+    #some(ClosedIntBounds(lo:, hi:))
+  },
+  #mod -> if b_lo <= 0 && b_hi >= 0 { #none } else {
+    bound = int_max(int_abs(b_lo), int_abs(b_hi)) - 1;
+    #some(ClosedIntBounds(lo: -bound, hi: bound))
+  },
+  #div -> if b_lo <= 0 && b_hi >= 0 { #none } else {
+    min_abs_b = int_min(int_abs(b_lo), int_abs(b_hi));
+    neg_endpoint = min_abs_b - 1 - a_lo;
+    q_max = int_div_floor(int_max(a_hi, neg_endpoint), min_abs_b) else #divByZero -> 0;
+    #some(ClosedIntBounds(lo: -q_max, hi: q_max))
+  },
+  _ -> #none,
+};
+
+/// Derives exact arbitrary-precision result bounds for integer arithmetic [op] on [inputs].
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::derived_arith_bounds`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [op]: integer arithmetic primitive operation.
+/// - [inputs]: input `ValueId` array.
+///
+/// ## Returns
+/// Derived [OptClosedIntBounds] or `#none` when operand intervals are incomplete.
+derived_arith_bounds(m: ZirModule, op: PrimOp, inputs: [ValueId]) -> OptClosedIntBounds {
+  if inputs.len < 1 { #none } else {
+    match dfp_sound_int_bounds(m, get_int(inputs, 0, -1)) {
+      #none -> #none,
+      #some(a) -> match a.lo {
+        #none -> #none,
+        #some(a_lo) -> match a.hi {
+          #none -> #none,
+          #some(a_hi) -> match op {
+            #neg -> #some(ClosedIntBounds(lo: -a_hi, hi: -a_lo)),
+            #abs -> if a_lo >= 0 { #some(ClosedIntBounds(lo: a_lo, hi: a_hi)) } else if a_hi <= 0 {
+              #some(ClosedIntBounds(lo: -a_hi, hi: -a_lo))
+            } else { #some(ClosedIntBounds(lo: 0, hi: int_max(-a_lo, a_hi))) },
+            _ -> if inputs.len < 2 { #none } else {
+              match dfp_sound_int_bounds(m, get_int(inputs, 1, -1)) {
+                #none -> #none,
+                #some(b) -> match b.lo {
+                  #none -> #none,
+                  #some(b_lo) -> match b.hi {
+                    #none -> #none,
+                    #some(b_hi) -> derive_binary_arith_bounds(op, a_lo, a_hi, b_lo, b_hi),
+                  },
+                },
+              }
+            },
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Returns a sound nonzero integer witness when [vid] is statically proved nonzero.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::proved_nonzero_int_value`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [vid]: SSA value identifier.
+///
+/// ## Returns
+/// `#some(v)` holding a strictly positive or strictly negative witness, or `#none`.
+dfp_proved_nonzero_int_value(m: ZirModule, vid: ValueId) -> OptInt = match dfp_sound_int_bounds(m, vid) {
+  #none -> #none,
+  #some(b) -> match b.lo {
+    #some(l) -> if l > 0 { #some(l) } else {
+      match b.hi { #some(h) -> if h < 0 then #some(h) else #none, #none -> #none }
+    },
+    #none -> match b.hi { #some(h) -> if h < 0 then #some(h) else #none, #none -> #none },
+  },
+};
+
+/// Returns `true` iff [vid] is statically proved `>= 1`.
+///
+/// Mirrors `crates/zed-verify/src/domain_fact_problems.rs::proved_positive_int_value`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [vid]: SSA value identifier.
+///
+/// ## Returns
+/// `true` when [vid] has a sound lower bound `>= 1`.
+dfp_proved_positive_int_value(m: ZirModule, vid: ValueId) -> bool = match dfp_sound_int_bounds(m, vid) {
+  #none -> false,
+  #some(b) -> match b.lo { #some(l) -> l >= 1, #none -> false },
+};

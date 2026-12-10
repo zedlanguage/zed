@@ -1,0 +1,168 @@
+//! Structured rejection reasons for `verify_termination_cert` and ZIR-bound termination verification.
+//!
+//! Mirrors `crates/zed-verify/src/termination_error.rs` 1-to-1. Every rejection variant and payload field
+//! matches the Rust `TerminationVerifyError` enum so standalone and ZIR-bound verifiers report identical
+//! diagnostics.
+//!
+//! Mirrors: crates/zed-verify/src/termination_error.rs
+
+import ds.id.{set_int};
+
+import verify.cert_error.{CertError};
+
+import zir.arr.{get_int};
+
+import verify.farkas.{FarkasError};
+
+/// Rejection reasons returned by termination certificate verification.
+///
+/// Mirrors `crates/zed-verify/src/termination_error.rs::TerminationVerifyError` with all 39 variants
+/// preserved 1-to-1.
+///
+/// ## Variants
+/// - [#digestMismatch]: digest disagrees with canonical `Domain::Zir` BLAKE3 hash.
+/// - [#emptyScc(int)]: SCC `scc_id` contains zero members.
+/// - [#invalidMemberName(Utf8String)]: member has empty or duplicate name.
+/// - [#zeroFrameBytes(int)]: member `member_idx` reports zero static frame bytes.
+/// - [#invalidMemberIndex(int, int, int)]: `(edge_idx, caller, callee)` out of range.
+/// - [#invalidParamIndex(int, int, int)]: `(member_idx, param, arity)` out of range.
+/// - [#negativeMuCallNotTotal(int)]: member invokes a negative recursive `Mu` type.
+/// - [#indirectCallNotTotal(int)]: member performs an unproved indirect call.
+/// - [#unprovedExternalCallee(int, Utf8String)]: `(member_idx, callee)` unproved.
+/// - [#notAcyclic]: `Acyclic` proof claimed on a graph with a cycle or self-loop.
+/// - [#missingCallEdgesForRecursiveProof]: recursive proof has zero cyclic edges.
+/// - [#missingStrictStructuralEdge(int, int)]: `(edge_idx, param)` lacks strict subterm.
+/// - [#invalidNumericDivisor(int)]: numeric halving divisor `< 2`.
+/// - [#missingNumericWitness(int)]: `edge_idx` lacks matching Farkas numeric witness.
+/// - [#duplicateNumericWitness(int, int, int)]: `(edge_idx, src_param, dst_param)` duplicated.
+/// - [#numericGoalMismatch(Utf8String)]: linear obligation goal disagrees with requirement.
+/// - [#vacuousLinearPremise(Utf8String)]: linear witness uses contradictory or tautological premise.
+/// - [#linearReplayFailed(FarkasError)]: embedded Farkas certificate failed replay.
+/// - [#emptyCombinatorSites]: `FiniteCombinator` lists zero sites.
+/// - [#nonFiniteCombinator(int)]: combinator `site_idx` targets non-finite receiver.
+/// - [#nonTotalCombinatorBody(int)]: combinator `site_idx` body is not proved total.
+/// - [#emptyLoopObligations]: `BoundedLoop` lists zero loop witnesses.
+/// - [#nonFiniteForDomain(int)]: `FiniteFor` loop `loop_idx` domain is not finite.
+/// - [#shadowedOrUninitializedLoopVariant(int)]: `NumericVariant` loop `loop_idx` invalid.
+/// - [#nonFiniteFixHeight(int)]: `FiniteFix` loop `loop_idx` lacks positive height bound.
+/// - [#emptyLexLevels]: `LexicographicRank` lists zero ranking levels.
+/// - [#lexLevelArityMismatch(int, int, int)]: `(level_idx, expected, found)` slot count mismatch.
+/// - [#invalidSwapSum(int, int, int)]: `(level_idx, param_a, param_b)` invalid swap slots.
+/// - [#lexUnrankedEdge(int, int)]: `(level_idx, edge_idx)` active cyclic edge unranked.
+/// - [#lexDomainMismatch(int, int)]: `(level_idx, edge_idx)` mixes structural and numeric domains.
+/// - [#lexFloorMismatch(int, int)]: `(level_idx, edge_idx)` disagrees on numeric floor bound.
+/// - [#lexNoProgress(int)]: ranking level `level_idx` eliminates zero active cyclic edges.
+/// - [#lexCycleSurvives]: directed cycle survives after all ranking levels.
+/// - [#measureCountMismatch(int, int)]: `(expected, found)` member measure count mismatch.
+/// - [#malformedAffineMeasure(int, Utf8String)]: `(member_idx, detail)` malformed measure.
+/// - [#missingMeasureWitness(int)]: missing or duplicate measure witness for `edge_idx`.
+/// - [#zeroFuelBound]: `FuelBounded` specifies `fuel == 0`.
+/// - [#emptyExhaustAtom]: `FuelBounded` specifies an empty exhaustion atom name.
+/// - [#invalidRecursiveWithLoopsBase]: `RecursiveWithLoops` wraps a non-recursive base proof.
+/// - [#preallocatedHeapAlloc(int)]: `@preallocated` violated by heap allocation on `member_idx`.
+/// - [#preallocatedCombinatorAlloc(int)]: `@preallocated` violated by allocating combinator.
+/// - [#preallocatedNonTailCall(int)]: `@preallocated` violated by non-tail call `edge_idx`.
+/// - [#preallocatedUnboundedCallee(int, Utf8String)]: `(member_idx, callee)` lacks static bytes.
+/// - [#preallocatedIndirectCall(int)]: `@preallocated` violated by indirect call on `member_idx`.
+/// - [#preallocatedNegativeMuCall(int)]: `@preallocated` violated by negative `Mu` on `member_idx`.
+/// - [#staticBytesOverflow]: static stack byte sum overflowed `u64::MAX`.
+/// - [#staticBytesUnderclaimed(int, int)]: `(claimed, required)` claimed static bytes too low.
+/// - [#unclaimedStaticBytes(int)]: `claimed` static bytes supplied without `claim_preallocated`.
+/// - [#sccBindingMismatch(Utf8String)]: certificate payload mismatches target SCC metadata.
+/// - [#zirBindingMismatch(Utf8String)]: certificate disagrees with inspected ZIR module.
+/// - [#codec(CertError)]: binary certificate decode failure.
+type TerminationVerifyError = #digestMismatch
+  | #emptyScc(int)
+  | #invalidMemberName(Utf8String)
+  | #zeroFrameBytes(int)
+  | #invalidMemberIndex(int, int, int)
+  | #invalidParamIndex(int, int, int)
+  | #negativeMuCallNotTotal(int)
+  | #indirectCallNotTotal(int)
+  | #unprovedExternalCallee(int, Utf8String)
+  | #notAcyclic
+  | #missingCallEdgesForRecursiveProof
+  | #missingStrictStructuralEdge(int, int)
+  | #invalidNumericDivisor(int)
+  | #missingNumericWitness(int)
+  | #duplicateNumericWitness(int, int, int)
+  | #numericGoalMismatch(Utf8String)
+  | #vacuousLinearPremise(Utf8String)
+  | #linearReplayFailed(FarkasError)
+  | #emptyCombinatorSites
+  | #nonFiniteCombinator(int)
+  | #nonTotalCombinatorBody(int)
+  | #emptyLoopObligations
+  | #nonFiniteForDomain(int)
+  | #shadowedOrUninitializedLoopVariant(int)
+  | #nonFiniteFixHeight(int)
+  | #emptyLexLevels
+  | #lexLevelArityMismatch(int, int, int)
+  | #invalidSwapSum(int, int, int)
+  | #lexUnrankedEdge(int, int)
+  | #lexDomainMismatch(int, int)
+  | #lexFloorMismatch(int, int)
+  | #lexNoProgress(int)
+  | #lexCycleSurvives
+  | #measureCountMismatch(int, int)
+  | #malformedAffineMeasure(int, Utf8String)
+  | #missingMeasureWitness(int)
+  | #zeroFuelBound
+  | #emptyExhaustAtom
+  | #invalidRecursiveWithLoopsBase
+  | #preallocatedHeapAlloc(int)
+  | #preallocatedCombinatorAlloc(int)
+  | #preallocatedNonTailCall(int)
+  | #preallocatedUnboundedCallee(int, Utf8String)
+  | #preallocatedIndirectCall(int)
+  | #preallocatedNegativeMuCall(int)
+  | #staticBytesOverflow
+  | #staticBytesUnderclaimed(int, int)
+  | #unclaimedStaticBytes(int)
+  | #sccBindingMismatch(Utf8String)
+  | #zirBindingMismatch(Utf8String)
+  | #codec(CertError);
+
+/// Indexed insertion-order integer map with `O(1)` lookup and insertion backed by Zed's built-in `Map`.
+///
+/// ## Fields
+/// - [keys]: insertion-ordered unique integer keys.
+/// - [vals]: parallel values indexed by insertion slot.
+/// - [index]: hash map from key to dense slot index in [keys] and [vals].
+struct IntMap { keys: [int], vals: [int], index: int ->? int }
+
+/// Creates an empty [IntMap].
+///
+/// ## Returns
+/// Empty [IntMap].
+int_map_new() -> IntMap = IntMap(keys: [], vals: [], index: Map());
+
+/// Looks up [key] in [m] in `O(1)` time.
+///
+/// ## Params
+/// - [m]: target map.
+/// - [key]: lookup key.
+///
+/// ## Returns
+/// Associated integer value or `#notFound`.
+int_map_get(m: IntMap, key: int) -> int | #notFound = match m.index.get(key) {
+  #notFound -> #notFound,
+  pos -> get_int(m.vals, pos, 0),
+};
+
+/// Inserts or updates `(key, val)` in [m] in amortized `O(1)` time while preserving insertion order.
+///
+/// ## Params
+/// - [m]: target map.
+/// - [key]: integer key.
+/// - [val]: integer value to store.
+///
+/// ## Returns
+/// Updated [IntMap].
+int_map_insert(m: IntMap, key: int, val: int) -> IntMap = match m.index.get(key) {
+  #notFound -> {
+    pos = m.keys.len;
+    IntMap(keys: m.keys.push(key), vals: m.vals.push(val), index: m.index.set(key, pos))
+  },
+  pos -> IntMap(keys: m.keys, vals: set_int(m.vals, pos, val), index: m.index),
+};

@@ -1,0 +1,364 @@
+//! Core exact outward-rounded rational interval type ([RatInterval]), arithmetic operations, and
+//! bounded-precision outward dyadic tightening.
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor/interval.rs (core non-elementary half) 1-to-1, separated from
+//! elementary wrappers (`fptaylor.interval`) so `fptaylor.elem` and `fptaylor.elem_trig` can import
+//! [RatInterval] without dependency cycles.
+
+import verify.fptaylor.format.{rat_inv_pow2};
+
+import num.rat.{
+  Rat,
+  rat_abs,
+  rat_add,
+  rat_eq,
+  rat_is_negative,
+  rat_is_positive,
+  rat_mul,
+  rat_neg,
+  rat_one,
+  rat_sub,
+  rat_zero,
+};
+
+import verify.codec_int.{
+  int_bit_len,
+  int_div_floor,
+  rat_cmp_int,
+  rat_den_zed,
+  rat_from_zed,
+  rat_max,
+  rat_min,
+  rat_new_zed,
+  rat_num_zed,
+  safe_shl,
+};
+
+/// Maximum exact numerator bit-length before outward dyadic tightening fires (`64`).
+///
+/// ## Returns
+/// Bit-length threshold `64`.
+local max_rat_bits() -> int = 64;
+
+/// Mantissa precision bits preserved during outward dyadic tightening (`56`).
+///
+/// ## Returns
+/// Precision width `56`.
+local tighten_prec_bits() -> int = 56;
+
+/// Shift cap for subnormal/tiny dyadic denominators (`256`).
+///
+/// ## Returns
+/// Maximum negative dyadic shift `256`.
+local max_dyadic_shift() -> int = 256;
+
+/// Closed real interval $[lo, hi]$ with exact rational endpoints ($lo \le hi$).
+///
+/// ## Fields
+/// - [lo]: exact rational lower bound ($lo \le hi$).
+/// - [hi]: exact rational upper bound ($hi \ge lo$).
+///
+/// ## Invariants
+/// - `rat_cmp_int(lo, hi) <= 0`.
+struct RatInterval { lo: Rat, hi: Rat }
+
+/// Optional validated [RatInterval].
+///
+/// ## Variants
+/// - [#none]: endpoints violated `lo <= hi`.
+/// - [#some(RatInterval)]: valid closed interval.
+type OptRatInterval = #none | #some(RatInterval);
+
+/// Outward-rounds [r] toward $-\infty$ to a bounded-precision dyadic rational.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/interval.rs::round_down_dyadic`. Guarantees
+/// `round_down_dyadic(r) <= r` for every rational [r].
+///
+/// ## Params
+/// - [r]: exact rational to round downward.
+///
+/// ## Returns
+/// Dyadic rational lower bound $\le r$.
+local round_down_dyadic(r: Rat) -> Rat {
+  rn = rat_num_zed(r);
+  rd = rat_den_zed(r);
+  nb = int_bit_len(rn);
+  db = int_bit_len(rd);
+  mag_exp = nb - db;
+  // Choose target exponent `exp` so `|r| * 2^-exp ~ 2^(TIGHTEN_PREC_BITS - 1)`.
+  exp = mag_exp - tighten_prec_bits();
+  if exp >= 0 {
+    shift = if exp > 65535 then 65535 else exp;
+    scale = safe_shl(1, shift);
+    scaled_den = rd * scale;
+    q = int_div_floor(rn, scaled_den) else #divByZero -> 0;
+    rat_from_zed(q * scale)
+  } else if mag_exp < -max_dyadic_shift() {
+    // Magnitude satisfies `|r| < 2^{-256}`; clamp downward to `-2^{-256}` or `0`.
+    if rat_is_negative(r) then rat_neg(rat_inv_pow2(max_dyadic_shift())) else rat_zero()
+  } else {
+    neg_exp = -exp;
+    shift = if neg_exp > max_dyadic_shift() then max_dyadic_shift() else neg_exp;
+    scale = safe_shl(1, shift);
+    q = int_div_floor(rn * scale, rd) else #divByZero -> 0;
+    rat_new_zed(q, scale) else #divByZero -> rat_zero()
+  }
+}
+
+/// Outward-rounds [r] toward $-\infty$ to a bounded-precision dyadic rational iff wide.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/interval.rs::round_down_if_wide`.
+///
+/// ## Params
+/// - [r]: exact rational candidate.
+///
+/// ## Returns
+/// [r] unchanged when compact, otherwise a sound dyadic lower bound $\le r$.
+round_down_if_wide(r: Rat) -> Rat {
+  nb = int_bit_len(rat_num_zed(r));
+  db = int_bit_len(rat_den_zed(r));
+  if nb <= max_rat_bits() && db <= max_dyadic_shift() + max_rat_bits() { r } else { round_down_dyadic(r) }
+}
+
+/// Outward-rounds [r] toward $+\infty$ to a bounded-precision dyadic rational iff wide.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/interval.rs::round_up_if_wide`.
+///
+/// ## Params
+/// - [r]: exact rational candidate.
+///
+/// ## Returns
+/// [r] unchanged when compact, otherwise a sound dyadic upper bound $\ge r$.
+round_up_if_wide(r: Rat) -> Rat {
+  nb = int_bit_len(rat_num_zed(r));
+  db = int_bit_len(rat_den_zed(r));
+  if nb <= max_rat_bits() && db <= max_dyadic_shift() + max_rat_bits() { r } else {
+    rat_neg(round_down_dyadic(rat_neg(r)))
+  }
+}
+
+/// Constructs a validated closed interval `[lo, hi]`, returning `#none` if `lo > hi`.
+///
+/// Mirrors `RatInterval::new`.
+///
+/// ## Params
+/// - [lo]: candidate lower bound.
+/// - [hi]: candidate upper bound.
+///
+/// ## Returns
+/// `#some(RatInterval)` when `lo <= hi`, otherwise `#none`.
+rat_iv_new(lo: Rat, hi: Rat) -> OptRatInterval {
+  if rat_cmp_int(lo, hi) <= 0 then #some(RatInterval(lo:, hi:)) else #none
+}
+
+/// Constructs the exact degenerate point interval `[v, v]`.
+///
+/// Mirrors `RatInterval::point`.
+///
+/// ## Params
+/// - [v]: exact rational value.
+///
+/// ## Returns
+/// Point interval `[v, v]`.
+rat_iv_point(v: Rat) -> RatInterval = RatInterval(lo: v, hi: v);
+
+/// Constructs the exact point interval `[n, n]` from integer [n].
+///
+/// Mirrors `RatInterval::from_i64`.
+///
+/// ## Params
+/// - [n]: integer value.
+///
+/// ## Returns
+/// Point interval `[n, n]`.
+rat_iv_from_i64(n: int) -> RatInterval = rat_iv_point(rat_from_zed(n));
+
+/// Constructs a closed interval `[lo, hi]` from integer endpoints (`#none` if `lo > hi`).
+///
+/// Mirrors `RatInterval::from_i64_range`.
+///
+/// ## Params
+/// - [lo]: integer lower bound.
+/// - [hi]: integer upper bound.
+///
+/// ## Returns
+/// `#some(RatInterval)` when `lo <= hi`, otherwise `#none`.
+rat_iv_from_i64_range(lo: int, hi: int) -> OptRatInterval = rat_iv_new(rat_from_zed(lo), rat_from_zed(hi));
+
+/// Checks exact endpoint equality of two rational intervals [a] and [b].
+///
+/// ## Params
+/// - [a]: first interval.
+/// - [b]: second interval.
+///
+/// ## Returns
+/// `true` iff `a.lo == b.lo && a.hi == b.hi`.
+rat_iv_eq(a: RatInterval, b: RatInterval) -> bool = rat_eq(a.lo, b.lo) && rat_eq(a.hi, b.hi);
+
+/// Returns `true` iff $0 \in [lo, hi]$.
+///
+/// Mirrors `RatInterval::contains_zero`.
+///
+/// ## Params
+/// - [iv]: rational interval.
+///
+/// ## Returns
+/// `true` when `lo <= 0 && hi >= 0`.
+rat_iv_contains_zero(iv: RatInterval) -> bool = !rat_is_positive(iv.lo) && !rat_is_negative(iv.hi);
+
+/// Returns the maximum absolute magnitude $\max(|lo|, |hi|)$ over [iv].
+///
+/// Mirrors `RatInterval::max_abs`.
+///
+/// ## Params
+/// - [iv]: rational interval.
+///
+/// ## Returns
+/// Non-negative rational $\max(|lo|, |hi|)$.
+rat_iv_max_abs(iv: RatInterval) -> Rat = rat_max(rat_abs(iv.lo), rat_abs(iv.hi));
+
+/// Returns the minimum absolute magnitude $\min_{x \in iv} |x|$ (`0` when $0 \in iv$).
+///
+/// Mirrors `RatInterval::min_abs`.
+///
+/// ## Params
+/// - [iv]: rational interval.
+///
+/// ## Returns
+/// Non-negative rational minimum magnitude.
+rat_iv_min_abs(iv: RatInterval) -> Rat {
+  if rat_iv_contains_zero(iv) { rat_zero() } else if rat_is_positive(iv.lo) { iv.lo } else { rat_neg(iv.hi) }
+}
+
+/// Returns the exact midpoint $(lo + hi) / 2$ of [iv].
+///
+/// Mirrors `RatInterval::midpoint`.
+///
+/// ## Params
+/// - [iv]: rational interval.
+///
+/// ## Returns
+/// Exact midpoint rational.
+rat_iv_midpoint(iv: RatInterval) -> Rat = rat_mul(rat_add(iv.lo, iv.hi), rat_inv_pow2(1));
+
+/// Widens [iv] outward by non-negative radius [rad] to `[lo - rad, hi + rad]`.
+///
+/// Mirrors `RatInterval::inflate`.
+///
+/// ## Params
+/// - [iv]: base interval.
+/// - [rad]: non-negative radius.
+///
+/// ## Returns
+/// Outward-tightened widened interval.
+rat_iv_inflate(iv: RatInterval, rad: Rat) -> RatInterval = RatInterval(
+  lo: round_down_if_wide(rat_sub(iv.lo, rad)),
+  hi: round_up_if_wide(rat_add(iv.hi, rad)),
+);
+
+/// Negates [iv] to `[-hi, -lo]`.
+///
+/// Mirrors `RatInterval::neg`.
+///
+/// ## Params
+/// - [iv]: rational interval.
+///
+/// ## Returns
+/// Exact negated interval `[-hi, -lo]`.
+rat_iv_neg(iv: RatInterval) -> RatInterval = RatInterval(lo: rat_neg(iv.hi), hi: rat_neg(iv.lo));
+
+/// Returns the exact absolute-value image $\{|x| : x \in iv\}$.
+///
+/// Mirrors `RatInterval::abs`.
+///
+/// ## Params
+/// - [iv]: rational interval.
+///
+/// ## Returns
+/// Non-negative interval enclosing `|x|`.
+rat_iv_abs(iv: RatInterval) -> RatInterval {
+  if !rat_is_negative(iv.lo) { iv } else if !rat_is_positive(iv.hi) { rat_iv_neg(iv) } else {
+    RatInterval(lo: rat_zero(), hi: rat_iv_max_abs(iv))
+  }
+}
+
+/// Sound outward-tightened interval addition `a + b`.
+///
+/// Mirrors `RatInterval::add`.
+///
+/// ## Params
+/// - [a]: left interval.
+/// - [b]: right interval.
+///
+/// ## Returns
+/// Sound enclosure of `{x + y : x in a, y in b}`.
+rat_iv_add(a: RatInterval, b: RatInterval) -> RatInterval = RatInterval(
+  lo: round_down_if_wide(rat_add(a.lo, b.lo)),
+  hi: round_up_if_wide(rat_add(a.hi, b.hi)),
+);
+
+/// Sound outward-tightened interval subtraction `a - b`.
+///
+/// Mirrors `RatInterval::sub`.
+///
+/// ## Params
+/// - [a]: minuend interval.
+/// - [b]: subtrahend interval.
+///
+/// ## Returns
+/// Sound enclosure of `{x - y : x in a, y in b}`.
+rat_iv_sub(a: RatInterval, b: RatInterval) -> RatInterval = RatInterval(
+  lo: round_down_if_wide(rat_sub(a.lo, b.hi)),
+  hi: round_up_if_wide(rat_sub(a.hi, b.lo)),
+);
+
+/// Sound outward-tightened interval multiplication `a * b`.
+///
+/// Mirrors `RatInterval::mul`.
+///
+/// ## Params
+/// - [a]: left factor interval.
+/// - [b]: right factor interval.
+///
+/// ## Returns
+/// Sound enclosure of `{x * y : x in a, y in b}`.
+rat_iv_mul(a: RatInterval, b: RatInterval) -> RatInterval {
+  // Compute all four endpoint products and take their exact min and max.
+  p0 = rat_mul(a.lo, b.lo);
+  p1 = rat_mul(a.lo, b.hi);
+  p2 = rat_mul(a.hi, b.lo);
+  p3 = rat_mul(a.hi, b.hi);
+  lo = rat_min(rat_min(p0, p1), rat_min(p2, p3));
+  hi = rat_max(rat_max(p0, p1), rat_max(p2, p3));
+  RatInterval(lo: round_down_if_wide(lo), hi: round_up_if_wide(hi))
+}
+
+/// Sound fused multiply-add enclosure `a * b + c`.
+///
+/// Mirrors `RatInterval::fma`.
+///
+/// ## Params
+/// - [a]: first multiplicand interval.
+/// - [b]: second multiplicand interval.
+/// - [c]: addend interval.
+///
+/// ## Returns
+/// Sound enclosure of `a * b + c`.
+rat_iv_fma(a: RatInterval, b: RatInterval, c: RatInterval) -> RatInterval = rat_iv_add(rat_iv_mul(a, b), c);
+
+/// Intersects [iv] with the closed unit interval `[-1, 1]`.
+///
+/// Mirrors `RatInterval::clamp_unit`.
+///
+/// ## Params
+/// - [iv]: rational interval (typically a trigonometric enclosure).
+///
+/// ## Returns
+/// Clamped interval `[max(lo, -1), min(hi, 1)]`.
+rat_iv_clamp_unit(iv: RatInterval) -> RatInterval {
+  neg_one = rat_from_zed(-1);
+  one = rat_one();
+  lo = if rat_cmp_int(iv.lo, neg_one) < 0 then neg_one else iv.lo;
+  hi = if rat_cmp_int(iv.hi, one) > 0 then one else iv.hi;
+  RatInterval(lo:, hi:)
+}

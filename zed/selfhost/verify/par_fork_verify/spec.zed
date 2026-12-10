@@ -1,0 +1,337 @@
+//! Speculative-arm pure-total allowlist verifier and cancellable-arm external-effect verifier for
+//! `verify.par_fork_verify`.
+//!
+//! Mirrors: crates/zed-verify/src/par_fork_verify/spec.rs 1-to-1, including explicit region-cycle rejection
+//! (`#sfLeaveRegion` + `active`/`visited` bitsets) and `verify_cancellable_arms` for non-inline
+//! `CancelOnFalse`/`CancelOnTrue` nodes.
+
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_remove, bitset_with_capacity};
+
+import ds.id.{fill_ints, set_int};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import verify.codec_int.{safe_shl};
+
+import verify.par_fork_verify.crypto_taint.{push_child_regions};
+
+import verify.par_fork_verify.spec_primitives.{check_speculative_prim, spec_arm_err};
+
+import verify.par_fork_verify.types.{ParForkVerifyError};
+
+import zir.arr.{get_int};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+/// Explicit DFS traversal frame mirroring `spec.rs::SpecFrame`.
+///
+/// ## Variants
+/// - [#sfRegion(RegionId)]: enter region and verify every owned node.
+/// - [#sfLeaveRegion(RegionId)]: leave region, removing it from `active` and adding to `visited`.
+/// - [#sfEnterFunc(FuncId, NodeId)]: enter direct callee `(func_id, call_node_id)`.
+/// - [#sfLeaveFunc(FuncId)]: mark `func_id` completely verified (`color = 2`).
+type SpecFrame = #sfRegion(RegionId)
+  | #sfLeaveRegion(RegionId)
+  | #sfEnterFunc(FuncId, NodeId)
+  | #sfLeaveFunc(FuncId);
+
+/// Result of inspecting one inner node or region inside a speculative arm.
+local type SpecNodeStep = #snOk([SpecFrame]) | #snErr(ParForkVerifyError);
+
+/// Returns a fallback empty [Region].
+local def_region() -> Region = Region(kind: #parForkBranch, params: [], nodes: [], results: []);
+
+/// Returns a fallback empty [Node].
+local def_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Returns a fallback empty [FuncDef].
+local def_func() -> FuncDef = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+
+/// Pushes a slice of region ids as `#sfRegion` frames onto [stk].
+local push_region_frames(stk: [SpecFrame], rids: [RegionId]) -> [SpecFrame] = loop i {
+  initial .out = stk;
+  while i < rids.len;
+  out' = out.push(#sfRegion(get_int(rids, i, -1)));
+}.out;
+
+/// Pushes all nested child regions owned by [kind] onto [stk].
+local push_nested_spec_regions(m: ZirModule, kind: NodeKind, stk: [SpecFrame]) -> [SpecFrame] = match kind {
+  #gamma(branches) -> match zir_region_pool_slice(m, branches) {
+    #some(rs) -> push_region_frames(stk, rs),
+    #none -> stk,
+  },
+  #parBool(_, _, branches) -> match zir_region_pool_slice(m, branches) {
+    #some(rs) -> push_region_frames(stk, rs),
+    #none -> stk,
+  },
+  #parFork(_, _, _, branches) -> match zir_region_pool_slice(m, branches) {
+    #some(rs) -> push_region_frames(stk, rs),
+    #none -> stk,
+  },
+  #dagSchedule(_, chunks, _) -> match zir_region_pool_slice(m, chunks) {
+    #some(rs) -> push_region_frames(stk, rs),
+    #none -> stk,
+  },
+  #elseHandle(body, arms, default_arm) -> {
+    s1 = stk.push(#sfRegion(body));
+    ea_list: [ElseArm] = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> [] };
+    def_ea = ElseArm(atom: sym_id(0), handler: -1);
+    s2 = loop k {
+      initial .acc = s1;
+      while k < ea_list.len;
+      ea = ea_list[k] else #outOfBounds -> def_ea;
+      acc' = acc.push(#sfRegion(ea.handler));
+    }.acc;
+    match default_arm { #some(d) -> s2.push(#sfRegion(d)), #none -> s2 }
+  },
+  #lambda(body, _, _) -> stk.push(#sfRegion(body)),
+  _ -> stk,
+};
+
+/// Checks one inner RVSDG node inside a speculative arm and updates [stk].
+local check_speculative_inner_node(
+  m: ZirModule,
+  fork_nid: NodeId,
+  arm_br: RegionId,
+  inner_id: NodeId,
+  kind: NodeKind,
+  stk: [SpecFrame],
+) -> SpecNodeStep = match kind {
+  #portCall(_, op) -> {
+    msg = match op {
+      #read -> "order-dependent port read forbidden in speculative arm",
+      _ -> "unbuffered observable port write forbidden in speculative arm",
+    };
+    #snErr(spec_arm_err(fork_nid, arm_br, inner_id, msg))
+  },
+  #theta(_) -> #snErr(
+    spec_arm_err(fork_nid, arm_br, inner_id, "unbounded Theta loop forbidden in speculative arm"),
+  ),
+  #apply(#indirect) -> #snErr(
+    spec_arm_err(fork_nid, arm_br, inner_id, "indirect call forbidden in speculative arm"),
+  ),
+  #apply(#direct(fid)) -> #snOk(stk.push(#sfEnterFunc(fid, inner_id))),
+  #prim(op) -> match check_speculative_prim(m, fork_nid, arm_br, inner_id, op) {
+    #ok -> #snOk(stk),
+    #err(e) -> #snErr(e),
+  },
+  #gamma(_) -> #snOk(push_nested_spec_regions(m, kind, stk)),
+  #parBool(_, _, _) -> #snOk(push_nested_spec_regions(m, kind, stk)),
+  #parFork(_, _, _, _) -> #snOk(push_nested_spec_regions(m, kind, stk)),
+  #dagSchedule(_, _, _) -> #snOk(push_nested_spec_regions(m, kind, stk)),
+  #elseHandle(_, _, _) -> #snOk(push_nested_spec_regions(m, kind, stk)),
+  #lambda(_, _, _) -> #snOk(push_nested_spec_regions(m, kind, stk)),
+  #constVal(_) -> #snOk(stk),
+  #loadParam(_) -> #snOk(stk),
+  #returnNode -> #snOk(stk),
+};
+
+/// Scans all nodes owned by region [rid] inside a speculative arm.
+local scan_spec_region_nodes(
+  m: ZirModule,
+  nid: NodeId,
+  br_id: RegionId,
+  rid: RegionId,
+  stk: [SpecFrame],
+) -> SpecNodeStep {
+  if rid < 0 || rid >= m.regions.len { #snOk(stk) } else {
+    reg = m.regions[rid] else #outOfBounds -> def_region();
+    st = loop k {
+      initial .s_cur = stk;
+      initial .re: #ok | #err(ParForkVerifyError) = #ok;
+      while k < reg.nodes.len && match re { #ok -> true, #err(_) -> false };
+      inner_id = get_int(reg.nodes, k, -1);
+      if inner_id >= 0 && inner_id < m.nodes.len {
+        inner = m.nodes[inner_id] else #outOfBounds -> def_node();
+        match check_speculative_inner_node(m, nid, br_id, inner_id, inner.kind, s_cur) {
+          #snOk(ns) -> {
+            s_cur' = ns;
+          },
+          #snErr(e) -> {
+            re' = #err(e);
+          },
+        };
+      };
+    };
+    match st.re { #err(e) -> #snErr(e), #ok -> #snOk(st.s_cur) }
+  }
+}
+
+/// Runs iterative 3-color function & region cycle-detecting DFS over one speculative arm [br_id].
+local verify_single_spec_arm(m: ZirModule, nid: NodeId, br_id: RegionId) -> #ok | #err(ParForkVerifyError) {
+  empty_stk: [SpecFrame] = [];
+  def_f: SpecFrame = #sfRegion(-1);
+  loop {
+    initial stk: [SpecFrame] = [#sfRegion(br_id)];
+    initial colors = fill_ints(m.funcs.len, 0);
+    initial active = bitset_with_capacity(m.regions.len);
+    initial visited = bitset_with_capacity(m.regions.len);
+    initial .err: #ok | #err(ParForkVerifyError) = #ok;
+    while stk.len > 0 && match err { #ok -> true, #err(_) -> false };
+    (stk_pop, frame) = stk.pop() else #empty -> (empty_stk, def_f);
+    match frame {
+      #sfLeaveFunc(fid) -> {
+        colors' = set_int(colors, fid, 2);
+        stk' = stk_pop;
+      },
+      #sfEnterFunc(fid, call_nid) -> {
+        c = get_int(colors, fid, 0);
+        if c == 1 {
+          err' = #err(
+            spec_arm_err(nid, br_id, call_nid, "recursive call cycle forbidden in speculative arm"),
+          );
+          stk' = stk_pop;
+        } else if c == 2 {
+          stk' = stk_pop;
+        } else if fid < 0 || fid >= m.funcs.len {
+          err' = #err(spec_arm_err(nid, br_id, call_nid, "missing direct callee in speculative arm"));
+          stk' = stk_pop;
+        } else {
+          fdef = m.funcs[fid] else #outOfBounds -> def_func();
+          colors' = set_int(colors, fid, 1);
+          stk' = stk_pop.push(#sfLeaveFunc(fid)).push(#sfRegion(fdef.body));
+        };
+      },
+      #sfLeaveRegion(rid) -> {
+        active' = bitset_remove(active, rid)[0];
+        visited' = bitset_insert(visited, rid)[0];
+        stk' = stk_pop;
+      },
+      #sfRegion(rid) -> {
+        if bitset_contains(visited, rid) {
+          stk' = stk_pop;
+        } else if rid < 0 {
+          stk' = stk_pop;
+        } else {
+          (act1, inserted) = bitset_insert(active, rid);
+          if !inserted {
+            err' = #err(spec_arm_err(nid, br_id, nid, "region cycle in speculative arm"));
+            stk' = stk_pop;
+          } else {
+            active' = act1;
+            stk_leave = stk_pop.push(#sfLeaveRegion(rid));
+            match scan_spec_region_nodes(m, nid, br_id, rid, stk_leave) {
+              #snOk(ns) -> {
+                stk' = ns;
+              },
+              #snErr(e) -> {
+                err' = #err(e);
+                stk' = stk_pop;
+              },
+            };
+          };
+        };
+      },
+    };
+  }.err
+}
+
+/// Verifies every bit-selected speculative arm of a `#speculativeSelect` `ParFork` node.
+///
+/// ## Params
+/// - [m]: live ZIR module.
+/// - [nid]: `#speculativeSelect` node id.
+/// - [spec_arm_mask]: 32-bit mask selecting speculated arms (bit `arm_idx` for `branches[1 + arm_idx]`).
+/// - [branches]: span into `ZirModule.region_pool` (`branches[0]` is condition, `branches[1..]` arms).
+///
+/// ## Returns
+/// `#ok` or `#err(ParForkVerifyError)`.
+verify_speculative_arms(m: ZirModule, nid: NodeId, spec_arm_mask: int, branches: IdSpan) -> #ok
+  | #err(ParForkVerifyError) {
+  br_ids = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> [] };
+  loop arm_idx {
+    initial .err: #ok | #err(ParForkVerifyError) = #ok;
+    while arm_idx + 1 < br_ids.len && match err { #ok -> true, #err(_) -> false };
+    if arm_idx < 32 && bitAnd(spec_arm_mask, safe_shl(1, arm_idx)) != 0 {
+      br_id = get_int(br_ids, arm_idx + 1, -1);
+      err' = verify_single_spec_arm(m, nid, br_id);
+    };
+  }.err
+}
+
+/// Verifies that no cancellable branch of a non-inline `#cancelOnFalse`/`#cancelOnTrue` node performs
+/// external port effects or indirect calls (a cancelled operand may trap or loop, never perform I/O).
+///
+/// ## Params
+/// - [m]: live ZIR module.
+/// - [nid]: enclosing cancellable `ParFork` node id.
+/// - [branches]: branch `RegionId` slice.
+///
+/// ## Returns
+/// `#ok` or `#err(ParForkVerifyError)`.
+verify_cancellable_arms(m: ZirModule, nid: NodeId, branches: [RegionId]) -> #ok | #err(ParForkVerifyError) {
+  empty_stk: [int] = [];
+  loop bi {
+    initial visited = bitset_with_capacity(m.regions.len);
+    initial .err: #ok | #err(ParForkVerifyError) = #ok;
+    while bi < branches.len && match err { #ok -> true, #err(_) -> false };
+    branch = get_int(branches, bi, -1);
+    res = loop {
+      initial .vis = visited;
+      initial stk: [int] = [branch];
+      initial .e: #ok | #err(ParForkVerifyError) = #ok;
+      while stk.len > 0 && match e { #ok -> true, #err(_) -> false };
+      (stk_pop, rid) = stk.pop() else #empty -> (empty_stk, -1);
+      if rid < 0 {
+        stk' = stk_pop;
+      } else {
+        (vis1, inserted) = bitset_insert(vis, rid);
+        if !inserted {
+          stk' = stk_pop;
+        } else {
+          vis' = vis1;
+          if rid >= m.regions.len {
+            stk' = stk_pop;
+          } else {
+            reg = m.regions[rid] else #outOfBounds -> def_region();
+            step = loop k {
+              initial .s_cur = stk_pop;
+              initial .ne: #ok | #err(ParForkVerifyError) = #ok;
+              while k < reg.nodes.len && match ne { #ok -> true, #err(_) -> false };
+              inner = get_int(reg.nodes, k, -1);
+              if inner >= 0 && inner < m.nodes.len {
+                nd = m.nodes[inner] else #outOfBounds -> def_node();
+                match nd.kind {
+                  #portCall(_, _) -> {
+                    ne' = #err(
+                      spec_arm_err(nid, branch, inner, "external effect or indirect call in cancellable arm"),
+                    );
+                  },
+                  #apply(#indirect) -> {
+                    ne' = #err(
+                      spec_arm_err(nid, branch, inner, "external effect or indirect call in cancellable arm"),
+                    );
+                  },
+                  #apply(#direct(fid)) -> {
+                    if fid >= 0 && fid < m.funcs.len {
+                      f = m.funcs[fid] else #outOfBounds -> def_func();
+                      s_cur' = s_cur.push(f.body);
+                    };
+                  },
+                  kind -> {
+                    s_cur' = push_child_regions(m, kind, s_cur);
+                  },
+                };
+              };
+            };
+            e' = step.ne;
+            stk' = step.s_cur;
+          };
+        };
+      };
+    };
+    visited' = res.vis;
+    err' = res.e;
+  }.err
+}

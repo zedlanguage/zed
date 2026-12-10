@@ -1,0 +1,87 @@
+//! Strictly iterative exact ground evaluator over [ProofExpr] for `discharge`.
+//!
+//! Mirrors: crates/zed-verify/src/discharge/eval.rs (`eval_ground`, `eval_implication`) 1-to-1, delegating
+//! directly to live `verify.proof_kernel.eval.eval_expr` over `Map`-backed [ValEnv].
+
+import verify.discharge.expr_ops.{ValEnv, default_proof_expr};
+
+import verify.proof_kernel.eval.{eval_expr};
+
+import verify.proof_kernel.expr.{ProofExpr, ProofVal};
+
+/// Outcome of [eval_ground]: either a ground [ProofVal] or an error message.
+///
+/// ## Variants
+/// - [#evOk(ProofVal)]: evaluated ground value.
+/// - [#evErr(Utf8String)]: type mismatch, unbound variable, uninterpreted call, or div-by-zero.
+type EvalResult = #evOk(ProofVal) | #evErr(Utf8String);
+
+/// Outcome of [eval_implication]: either a boolean truth value or an error message.
+///
+/// ## Variants
+/// - [#impOk(bool)]: evaluated implication result (`true` if any premise is `false` or goal holds).
+/// - [#impErr(Utf8String)]: evaluation error in a premise or goal.
+type ImplicationResult = #impOk(bool) | #impErr(Utf8String);
+
+/// Strictly iterative exact ground evaluator over [expr] under [init_env].
+///
+/// Mirrors `eval_ground` 1-to-1 with short-circuiting boolean operators and lexically scoped `#letExpr`
+/// bindings via live `verify.proof_kernel.eval.eval_expr`.
+///
+/// ## Params
+/// - [expr]: expression to evaluate.
+/// - [init_env]: initial binder value environment.
+///
+/// ## Returns
+/// `#evOk(val)` on success or `#evErr(reason)` on error.
+eval_ground(expr: ProofExpr, init_env: ValEnv) -> EvalResult = match eval_expr(expr, init_env) {
+  #ok(v) -> #evOk(v),
+  #err(e) -> match e {
+    #unboundEvalVar(_) -> #evErr("unbound variable"),
+    #evalFailed(msg) -> #evErr(msg),
+    _ -> #evErr("evaluation error"),
+  },
+};
+
+/// Evaluates `premises => goal` under [env], short-circuiting to `true` on any false premise.
+///
+/// Mirrors `eval_implication` 1-to-1.
+///
+/// ## Params
+/// - [premises]: active premise expressions.
+/// - [goal]: target boolean expression.
+/// - [env]: binder value environment.
+///
+/// ## Returns
+/// `#impOk(true/false)` or `#impErr(reason)`.
+eval_implication(premises: [ProofExpr], goal: ProofExpr, env: ValEnv) -> ImplicationResult {
+  st = loop i {
+    initial .done = false;
+    initial .vacuous = false;
+    initial .err: Utf8String = "";
+    while i < premises.len && !done;
+    p: ProofExpr = premises[i] else #outOfBounds -> default_proof_expr();
+    match eval_ground(p, env) {
+      #evOk(v) -> match v {
+        #bool(b) -> if !b {
+          vacuous' = true;
+          done' = true;
+        },
+        _ -> {
+          err' = "premise did not evaluate to bool";
+          done' = true;
+        },
+      },
+      #evErr(msg) -> {
+        err' = msg;
+        done' = true;
+      },
+    };
+  };
+  if st.err != "" { #impErr(st.err) } else if st.vacuous { #impOk(true) } else {
+    match eval_ground(goal, env) {
+      #evOk(v) -> match v { #bool(b) -> #impOk(b), _ -> #impErr("goal did not evaluate to bool") },
+      #evErr(msg) -> #impErr(msg),
+    }
+  }
+}

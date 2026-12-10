@@ -1,0 +1,366 @@
+//! Edge-fact, outer-origin, and node-kind comparisons for the lock-step region isomorphism engine.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/audit_iso.rs
+//!
+//! Submodule of `verify.fuse_check.audit_iso` mirroring `facts_iso`, `outer_origin_compat`, `kinds_iso`, and
+//! `else_handles_iso` from `crates/zed-verify/src/fuse_check/audit_iso.rs`.
+
+import intern.interner.{SymId};
+
+import verify.fuse_check.index_base.{gamma_brs, node_ins};
+
+import verify.fuse_check.zir_eq.{
+  apply_target_eq,
+  edge_fact_iso,
+  node_empty,
+  port_op_eq,
+  zir_else_arms_or_empty,
+};
+
+import verify.fuse_check.zir_prim_eq.{zir_prim_eq};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ValueDef, ZirModule};
+
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind};
+
+import zir.keypath_ops.{const_val_eq};
+
+/// Mutable traversal state shared by the isomorphism checks.
+///
+/// ## Fields
+/// - [rmap]: Region map from `before` `RegionId` to `after` `RegionId`.
+/// - [vmap]: Value map for values defined inside the compared regions.
+/// - [outer_map]: Value map for free values defined outside the compared roots.
+/// - [outer_rev]: Reverse of [outer_map], keeping the outer mapping injective.
+/// - [queue_b]: FIFO queue of `before` regions still to compare.
+/// - [queue_a]: FIFO queue of `after` regions, parallel to [queue_b].
+struct IsoState {
+  rmap: Map(int, int),
+  vmap: Map(int, int),
+  outer_map: Map(int, int),
+  outer_rev: Map(int, int),
+  queue_b: [int],
+  queue_a: [int],
+}
+
+/// Result of a state-threading check.
+///
+/// ## Fields
+/// - [ok]: `false` as soon as any compared item differs.
+/// - [st]: Updated [IsoState] (meaningless when [ok] is `false`, since the whole check then fails).
+struct IsoStep { ok: bool, st: IsoState }
+
+/// Records the region pair `(br, ar)` in the region map and appends it to the FIFO queue.
+///
+/// ## Params
+/// - [st]: Current [IsoState].
+/// - [br]: `before` `RegionId`.
+/// - [ar]: `after` `RegionId`.
+///
+/// ## Returns
+/// Updated [IsoState].
+iso_enqueue(st: IsoState, br: int, ar: int) -> IsoState = st with {
+  rmap = st.rmap.set(br, ar),
+  queue_b = st.queue_b.push(br),
+  queue_a = st.queue_a.push(ar),
+};
+
+/// Returns the [EdgeFact] of [v] in [m], or `#none` when [v] has no fact (Rust `ZirModule::edge_fact`).
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [v]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(EdgeFact)` or `#none`.
+local edge_fact_opt(m: ZirModule, v: int) -> #some(EdgeFact) | #none = if v >= 0 && v < m.edge_facts.len {
+  #some(m.edge_facts[v] else #outOfBounds -> edge_fact_unknown())
+} else { #none };
+
+/// Compares the edge facts of `b`-value [bv] and `a`-value [av] under region map [rmap].
+///
+/// Mirrors `audit_iso.rs::facts_iso`: two missing facts match; one missing fact does not.
+///
+/// ## Params
+/// - [b]: `before` [ZirModule].
+/// - [a]: `after` [ZirModule].
+/// - [bv]: `before` `ValueId`.
+/// - [av]: `after` `ValueId`.
+/// - [rmap]: Current region map.
+///
+/// ## Returns
+/// `true` iff the facts are isomorphic.
+facts_iso(b: ZirModule, a: ZirModule, bv: int, av: int, rmap: Map(int, int)) -> bool = match edge_fact_opt(
+  b,
+  bv,
+) {
+  #none -> edge_fact_opt(a, av) is #none,
+  #some(bf) -> match edge_fact_opt(a, av) { #none -> false, #some(af) -> edge_fact_iso(bf, af, rmap) },
+};
+
+/// Returns the [ValueDef] origin of [v], or `#none` when [v] is out of range.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [v]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(ValueDef)` or `#none`.
+local value_opt(m: ZirModule, v: int) -> #some(ValueDef) | #none = if v >= 0 && v < m.values.len {
+  #some(m.values[v] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none))
+} else { #none };
+
+/// Returns the variant index of [k], standing in for `std::mem::discriminant`.
+///
+/// ## Params
+/// - [k]: Node opcode.
+///
+/// ## Returns
+/// Variant index `0..=12` in declaration order.
+local node_kind_tag(k: NodeKind) -> int = match k {
+  #constVal(_) -> 0,
+  #prim(_) -> 1,
+  #lambda(_, _, _) -> 2,
+  #apply(_) -> 3,
+  #gamma(_) -> 4,
+  #parBool(_, _, _) -> 5,
+  #parFork(_, _, _, _) -> 6,
+  #dagSchedule(_, _, _) -> 7,
+  #theta(_) -> 8,
+  #elseHandle(_, _, _) -> 9,
+  #portCall(_, _) -> 10,
+  #loadParam(_) -> 11,
+  #returnNode -> 12,
+};
+
+/// Compares the inputs of two equal-opcode `#prim` producers by region-parameter index.
+///
+/// Pairs where both inputs are region parameters must share the parameter index; all other pairs pass.
+///
+/// ## Params
+/// - [b]: `before` [ZirModule].
+/// - [a]: `after` [ZirModule].
+/// - [bn]: `before` producer `NodeId`.
+/// - [an]: `after` producer `NodeId`.
+///
+/// ## Returns
+/// `true` iff the input counts match and every parameter pair has equal indices.
+local prim_inputs_compat(b: ZirModule, a: ZirModule, bn: int, an: int) -> bool {
+  b_ins = node_ins(b, bn);
+  a_ins = node_ins(a, an);
+  if b_ins.len != a_ins.len { false } else {
+    loop i {
+      initial ok = true;
+      while i < b_ins.len && ok;
+      bo = value_opt(b, get_int(b_ins, i, -1));
+      ao = value_opt(a, get_int(a_ins, i, -1));
+      // Only a parameter-versus-parameter pair is constrained.
+      ok' = match bo {
+        #some(bd) -> match bd.origin {
+          #regionParam(_, x) -> match ao {
+            #some(ad) -> match ad.origin { #regionParam(_, y) -> x == y, #nodeOutput(_, _) -> true },
+            #none -> true,
+          },
+          #nodeOutput(_, _) -> true,
+        },
+        #none -> true,
+      };
+      ok
+    }
+  }
+}
+
+/// Compares two node outputs used as outer free values by their producer opcode.
+///
+/// ## Params
+/// - [b]: `before` [ZirModule].
+/// - [a]: `after` [ZirModule].
+/// - [bn]: `before` producer `NodeId`.
+/// - [an]: `after` producer `NodeId`.
+///
+/// ## Returns
+/// `true` iff both producers exist and are compatible.
+local outer_producer_compat(b: ZirModule, a: ZirModule, bn: int, an: int) -> bool = if bn < 0
+  || bn >= b.nodes.len
+  || an < 0
+  || an >= a.nodes.len { false } else {
+  bk = (b.nodes[bn] else #outOfBounds -> node_empty()).kind;
+  ak = (a.nodes[an] else #outOfBounds -> node_empty()).kind;
+  match bk {
+    // Two primitives must share the opcode and their parameter inputs.
+    #prim(bp) -> match ak {
+      #prim(ap) -> zir_prim_eq(bp, ap) && prim_inputs_compat(b, a, bn, an),
+      _ -> false,
+    },
+    _ -> node_kind_tag(bk) == node_kind_tag(ak),
+  }
+};
+
+/// `O(1)` shallow origin compatibility check for outer free-value references.
+///
+/// Mirrors `audit_iso.rs::outer_origin_compat`: it tells apart, for example, `param 0` from `param 1` and
+/// `ArrayLen(xs)` from `ArrayLen(ys)`.
+///
+/// ## Params
+/// - [b]: `before` [ZirModule].
+/// - [a]: `after` [ZirModule].
+/// - [bv]: `before` `ValueId`.
+/// - [av]: `after` `ValueId`.
+///
+/// ## Returns
+/// `true` iff the origins are compatible.
+outer_origin_compat(b: ZirModule, a: ZirModule, bv: int, av: int) -> bool = match value_opt(b, bv) {
+  #none -> false,
+  #some(bd) -> match value_opt(a, av) {
+    #none -> false,
+    #some(ad) -> match bd.origin {
+      #regionParam(_, bi) -> match ad.origin { #regionParam(_, ai) -> bi == ai, #nodeOutput(_, _) -> false },
+      #nodeOutput(bn, bi) -> match ad.origin {
+        #nodeOutput(an, ai) -> bi == ai && outer_producer_compat(b, a, bn, an),
+        #regionParam(_, _) -> false,
+      },
+    },
+  },
+};
+
+/// Compares two optional pooled constants, as `Option<&ConstVal>` equality.
+///
+/// ## Params
+/// - [b]: `before` [ZirModule].
+/// - [a]: `after` [ZirModule].
+/// - [bc]: `before` `ConstId`.
+/// - [ac]: `after` `ConstId`.
+///
+/// ## Returns
+/// `true` iff both are missing or both exist and are equal.
+local consts_eq(b: ZirModule, a: ZirModule, bc: int, ac: int) -> bool {
+  b_ok = bc >= 0 && bc < b.consts.len;
+  a_ok = ac >= 0 && ac < a.consts.len;
+  if !b_ok || !a_ok { b_ok == a_ok } else {
+    bv: ConstVal = b.consts[bc] else #outOfBounds -> #unit;
+    av: ConstVal = a.consts[ac] else #outOfBounds -> #unit;
+    const_val_eq(bv, av)
+  }
+}
+
+/// Pairs the body, arms, and default handler of two `#elseHandle` nodes and queues them.
+///
+/// Mirrors `audit_iso.rs::else_handles_iso`.
+///
+/// ## Params
+/// - [b]: `before` [ZirModule].
+/// - [a]: `after` [ZirModule].
+/// - [bh]: `before` `(body, arms, default_arm)`.
+/// - [ah]: `after` `(body, arms, default_arm)`.
+/// - [st]: Current [IsoState].
+///
+/// ## Returns
+/// [IsoStep] with `ok == false` on any arm-count, atom, or default-arm mismatch.
+local else_handles_iso(
+  b: ZirModule,
+  a: ZirModule,
+  bh: (int, IdSpan, #some(int) | #none),
+  ah: (int, IdSpan, #some(int) | #none),
+  st: IsoState,
+) -> IsoStep {
+  (bb, ba, bd) = bh;
+  (ab, aa, ad) = ah;
+  b_arms = zir_else_arms_or_empty(b, ba);
+  a_arms = zir_else_arms_or_empty(a, aa);
+  if b_arms.len != a_arms.len { IsoStep(ok: false, st:) } else {
+    st1 = iso_enqueue(st, bb, ab);
+    // Arms pair up in order and must handle the same atom.
+    arms = loop i {
+      initial ok = true;
+      initial cur = st1;
+      while i < b_arms.len && ok;
+      bx: ElseArm = b_arms[i] else #outOfBounds -> ElseArm(atom: SymId(raw: -1), handler: -1);
+      ax: ElseArm = a_arms[i] else #outOfBounds -> ElseArm(atom: SymId(raw: -1), handler: -1);
+      ok' = bx.atom.raw == ax.atom.raw;
+      cur' = if bx.atom.raw == ax.atom.raw then iso_enqueue(cur, bx.handler, ax.handler) else cur;
+      IsoStep(ok:, st: cur)
+    };
+    if !arms.ok { arms } else {
+      match bd {
+        #some(br) -> match ad {
+          #some(ar) -> IsoStep(ok: true, st: iso_enqueue(arms.st, br, ar)),
+          #none -> IsoStep(ok: false, st: arms.st),
+        },
+        #none -> IsoStep(ok: ad is #none, st: arms.st),
+      }
+    }
+  }
+}
+
+/// Compares two node opcodes and queues every paired child region.
+///
+/// Mirrors `audit_iso.rs::kinds_iso`; opcodes not listed there (`#parBool`, `#parFork`, `#dagSchedule`) never
+/// match.
+///
+/// ## Params
+/// - [b]: `before` [ZirModule].
+/// - [a]: `after` [ZirModule].
+/// - [bk]: `before` opcode.
+/// - [ak]: `after` opcode.
+/// - [st]: Current [IsoState].
+///
+/// ## Returns
+/// [IsoStep] with `ok == false` on any mismatch.
+kinds_iso(b: ZirModule, a: ZirModule, bk: NodeKind, ak: NodeKind, st: IsoState) -> IsoStep = match bk {
+  #constVal(bc) -> IsoStep(ok: match ak { #constVal(ac) -> consts_eq(b, a, bc, ac), _ -> false }, st:),
+  #prim(bp) -> IsoStep(ok: match ak { #prim(ap) -> zir_prim_eq(bp, ap), _ -> false }, st:),
+  #returnNode -> IsoStep(ok: ak is #returnNode, st:),
+  #loadParam(bi) -> IsoStep(ok: match ak { #loadParam(ai) -> bi == ai, _ -> false }, st:),
+  #apply(bt) -> IsoStep(ok: match ak { #apply(at) -> apply_target_eq(bt, at), _ -> false }, st:),
+  #portCall(bp, bo) -> IsoStep(
+    ok: match ak { #portCall(ap, ao) -> bp.raw == ap.raw && port_op_eq(bo, ao), _ -> false },
+    st:,
+  ),
+  // Lambdas must agree on arity before their bodies are paired.
+  #lambda(bb, bpc, brc) -> match ak {
+    #lambda(ab, apc, arc) -> if bpc != apc || brc != arc { IsoStep(ok: false, st:) } else {
+      IsoStep(ok: true, st: iso_enqueue(st, bb, ab))
+    },
+    _ -> IsoStep(ok: false, st:),
+  },
+  #theta(bb) -> match ak {
+    #theta(ab) -> IsoStep(ok: true, st: iso_enqueue(st, bb, ab)),
+    _ -> IsoStep(ok: false, st:),
+  },
+  #gamma(bbr) -> match ak {
+    #gamma(abr) -> gammas_iso(gamma_brs(b, bbr), gamma_brs(a, abr), st),
+    _ -> IsoStep(ok: false, st:),
+  },
+  #elseHandle(bb, ba, bd) -> match ak {
+    #elseHandle(ab, aa, ad) -> else_handles_iso(b, a, (bb, ba, bd), (ab, aa, ad), st),
+    _ -> IsoStep(ok: false, st:),
+  },
+  #parBool(_, _, _) -> IsoStep(ok: false, st:),
+  #parFork(_, _, _, _) -> IsoStep(ok: false, st:),
+  #dagSchedule(_, _, _) -> IsoStep(ok: false, st:),
+};
+
+/// Pairs the branch regions of two `#gamma` nodes in order and queues them.
+///
+/// ## Params
+/// - [b_brs]: `before` branch `RegionId`s.
+/// - [a_brs]: `after` branch `RegionId`s.
+/// - [st]: Current [IsoState].
+///
+/// ## Returns
+/// [IsoStep] with `ok == false` when the branch counts differ.
+local gammas_iso(b_brs: [int], a_brs: [int], st: IsoState) -> IsoStep = if b_brs.len != a_brs.len {
+  IsoStep(ok: false, st:)
+} else {
+  queued = loop i {
+    initial cur = st;
+    while i < b_brs.len;
+    cur' = iso_enqueue(cur, get_int(b_brs, i, -1), get_int(a_brs, i, -1));
+    cur
+  };
+  IsoStep(ok: true, st: queued)
+};

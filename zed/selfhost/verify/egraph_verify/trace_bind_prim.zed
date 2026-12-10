@@ -1,0 +1,146 @@
+//! Scalar constant and ZIR `PrimOp` lowering helpers for `verify.egraph_verify.trace_bind_lower`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/trace_bind.rs (`lower_const`, `lower_prim_to_cert`,
+//! `lower_int_prim_to_cert`).
+
+import verify.egraph_verify.term.{
+  CertAcNode,
+  CertBinaryNode,
+  CertNode,
+  CertOpNode,
+  CertSort,
+  CertUnaryNode,
+  cert_sort_eq,
+  cert_sort_is_float,
+  cert_sort_tag,
+};
+
+import zir.arr.{OptInt, get_int};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Lowers one scalar ZIR [ConstVal] matching [out_sort] to [CertNode].
+///
+/// ## Params
+/// - [cv]: live ZIR constant pool value.
+/// - [out_sort]: expected carrier sort.
+///
+/// ## Returns
+/// `#some(CertNode)` or `#none`.
+lower_const(cv: ConstVal, out_sort: CertSort) -> #none | #some(CertNode) = match cv {
+  #int(v) -> if cert_sort_tag(out_sort) == 1 then #some(#cnConstInt(v)) else #none,
+  #rat(r) -> if cert_sort_tag(out_sort) == 2 then #some(#cnConstRat(r)) else #none,
+  #f64(f) -> if cert_sort_tag(out_sort) == 3 then #some(#cnConstF64(f.bits)) else #none,
+  #f32(f) -> if cert_sort_tag(out_sort) == 4 then #some(#cnConstF32(f.bits)) else #none,
+  #bool(b) -> if cert_sort_tag(out_sort) == 5 then #some(#cnConstBool(b)) else #none,
+  _ -> #none,
+};
+
+/// Safely reads [CertSort] at [idx] in [xs], defaulting to `#csOpaque`.
+local sort_at(xs: [CertSort], idx: int) -> CertSort {
+  def_s: CertSort = #csOpaque;
+  xs[idx] else #outOfBounds -> def_s
+}
+
+/// Lowers an integer [PrimOp] with arguments [args] and optional RHS constant [rhs_c].
+local lower_int_prim(op: PrimOp, args: [int], out_sort: CertSort, rhs_c: OptInt) -> #none | #some(CertNode) {
+  a0 = get_int(args, 0, 0);
+  a1 = get_int(args, 1, 0);
+  shift_ok = match rhs_c { #some(n) -> n >= 0 && n <= 64, #none -> false };
+  out_t = cert_sort_tag(out_sort);
+  if out_t == 1 && args.len == 1 {
+    match op {
+      #neg -> #some(#cnUnary(CertUnaryNode(op: #cuNeg, arg: a0))),
+      #abs -> #some(#cnUnary(CertUnaryNode(op: #cuAbs, arg: a0))),
+      #bitNot -> #some(#cnUnary(CertUnaryNode(op: #cuBitNot, arg: a0))),
+      _ -> #none,
+    }
+  } else if out_t == 1 && args.len == 2 {
+    match op {
+      #add -> #some(#cnAcMulti(CertAcNode(op: #caAdd, args: [a0, a1]))),
+      #mul -> #some(#cnAcMulti(CertAcNode(op: #caMul, args: [a0, a1]))),
+      #bitAnd -> #some(#cnAcMulti(CertAcNode(op: #caBitAnd, args: [a0, a1]))),
+      #bitOr -> #some(#cnAcMulti(CertAcNode(op: #caBitOr, args: [a0, a1]))),
+      #bitXor -> #some(#cnAcMulti(CertAcNode(op: #caBitXor, args: [a0, a1]))),
+      #sub -> #some(#cnBinary(CertBinaryNode(op: #cbSub, lhs: a0, rhs: a1))),
+      #div -> match rhs_c {
+        #some(k) -> if k != 0 then #some(#cnBinary(CertBinaryNode(op: #cbDiv, lhs: a0, rhs: a1))) else #none,
+        #none -> #none,
+      },
+      #mod -> match rhs_c {
+        #some(k) -> if k > 0 then #some(#cnBinary(CertBinaryNode(op: #cbMod, lhs: a0, rhs: a1))) else #none,
+        #none -> #none,
+      },
+      #shr -> match rhs_c {
+        #some(k) -> if k >= 0 then #some(#cnBinary(CertBinaryNode(op: #cbShr, lhs: a0, rhs: a1))) else #none,
+        #none -> #none,
+      },
+      #shl -> if shift_ok then #some(#cnBinary(CertBinaryNode(op: #cbShl, lhs: a0, rhs: a1))) else #none,
+      #pow -> if shift_ok then #some(#cnBinary(CertBinaryNode(op: #cbPow, lhs: a0, rhs: a1))) else #none,
+      _ -> #none,
+    }
+  } else if out_t == 5 && args.len == 2 {
+    match op {
+      #eq -> #some(#cnBinary(CertBinaryNode(op: #cbEq, lhs: a0, rhs: a1))),
+      #ne -> #some(#cnBinary(CertBinaryNode(op: #cbNe, lhs: a0, rhs: a1))),
+      #lt -> #some(#cnBinary(CertBinaryNode(op: #cbLt, lhs: a0, rhs: a1))),
+      #le -> #some(#cnBinary(CertBinaryNode(op: #cbLe, lhs: a0, rhs: a1))),
+      #gt -> #some(#cnBinary(CertBinaryNode(op: #cbGt, lhs: a0, rhs: a1))),
+      #ge -> #some(#cnBinary(CertBinaryNode(op: #cbGe, lhs: a0, rhs: a1))),
+      _ -> #none,
+    }
+  } else { #none }
+}
+
+/// Lowers a ZIR [PrimOp] over float, boolean, or integer inputs to [CertNode].
+///
+/// ## Params
+/// - [op]: live ZIR primitive op.
+/// - [args]: lowered operand term handles.
+/// - [in_sorts]: operand carrier sorts.
+/// - [out_sort]: result carrier sort.
+/// - [rhs_c]: optional RHS integer constant.
+///
+/// ## Returns
+/// `#some(CertNode)` or `#none`.
+lower_prim_to_cert(op: PrimOp, args: [int], in_sorts: [CertSort], out_sort: CertSort, rhs_c: OptInt) -> #none
+  | #some(CertNode) {
+  if in_sorts.len == 0 { #none } else {
+    first = sort_at(in_sorts, 0);
+    all_eq = loop i {
+      initial .ok = true;
+      while i < in_sorts.len && ok;
+      if !cert_sort_eq(sort_at(in_sorts, i), first) {
+        ok' = false;
+      };
+    }.ok;
+    if !all_eq { #none } else if cert_sort_is_float(first) {
+      if !cert_sort_eq(out_sort, first) { #none } else {
+        tag = match op {
+          #add -> if args.len == 2 then 4097 else 0,
+          #sub -> if args.len == 2 then 4098 else 0,
+          #mul -> if args.len == 2 then 4099 else 0,
+          #div -> if args.len == 2 then 4100 else 0,
+          #neg -> if args.len == 1 then 4101 else 0,
+          #abs -> if args.len == 1 then 4102 else 0,
+          _ -> 0,
+        };
+        if tag == 0 then #none else #some(#cnOp(CertOpNode(tag:, args:)))
+      }
+    } else if cert_sort_tag(first) == 5 {
+      if cert_sort_tag(out_sort) != 5 { #none } else if args.len == 1 {
+        match op { #not -> #some(#cnUnary(CertUnaryNode(op: #cuNot, arg: get_int(args, 0, 0)))), _ -> #none }
+      } else if args.len == 2 {
+        a0 = get_int(args, 0, 0);
+        a1 = get_int(args, 1, 0);
+        match op {
+          #and -> #some(#cnAcMulti(CertAcNode(op: #caAnd, args: [a0, a1]))),
+          #or -> #some(#cnAcMulti(CertAcNode(op: #caOr, args: [a0, a1]))),
+          #eq -> #some(#cnBinary(CertBinaryNode(op: #cbEq, lhs: a0, rhs: a1))),
+          #ne -> #some(#cnBinary(CertBinaryNode(op: #cbNe, lhs: a0, rhs: a1))),
+          _ -> #none,
+        }
+      } else { #none }
+    } else if cert_sort_tag(first) == 1 { lower_int_prim(op, args, out_sort, rhs_c) } else { #none }
+  }
+}

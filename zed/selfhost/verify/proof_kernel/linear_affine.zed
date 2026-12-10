@@ -1,0 +1,314 @@
+//! Exact affine form arithmetic and iterative AST extraction for `#domain`.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/linear_bind.rs (`AffineForm`, `extract_affine`) over exact
+//! arbitrary-precision integers. Proposition-to-row conversion and bucketed row sets live in
+//! `verify.proof_kernel.linear_rows`.
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+import zir.arr.{sort_ints};
+
+import verify.linear.{LinearIneq, LinearTerm};
+
+/// Sparse exact affine form $\sum_v c_v x_v + constant$ mirroring `AffineForm`.
+///
+/// ## Fields
+/// - [coeffs]: Map from linear variable index `0..n` to exact nonzero integer coefficient.
+/// - [constant]: Exact integer constant term.
+struct AffineForm { coeffs: Map(int, int), constant: int }
+
+/// Constructs a pure constant [AffineForm].
+///
+/// ## Params
+/// - [c]: Exact integer constant.
+///
+/// ## Returns
+/// `AffineForm(coeffs: Map(), constant: c)`.
+affine_const(c: int) -> AffineForm = AffineForm(coeffs: Map(), constant: c);
+
+/// Constructs a unit variable [AffineForm] `1 * x[idx] + 0`.
+///
+/// ## Params
+/// - [idx]: Linear variable index.
+///
+/// ## Returns
+/// Single-term unit [AffineForm].
+affine_var(idx: int) -> AffineForm = AffineForm(coeffs: Map().set(idx, 1), constant: 0);
+
+/// Returns `true` when [a] has no variable terms.
+///
+/// ## Params
+/// - [a]: Candidate [AffineForm].
+///
+/// ## Returns
+/// `true` iff `a.coeffs.len == 0`.
+affine_is_const(a: AffineForm) -> bool = a.coeffs.len == 0;
+
+/// Negates every coefficient and the constant of [a].
+///
+/// ## Params
+/// - [a]: Input [AffineForm].
+///
+/// ## Returns
+/// `-a`.
+affine_neg(a: AffineForm) -> AffineForm {
+  ks = a.coeffs.keys;
+  neg_coeffs = loop i {
+    initial out: Map(int, int) = Map();
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> 0;
+    c = a.coeffs.get(k) else #notFound -> 0;
+    if c != 0 {
+      out' = out.set(k, -c);
+    };
+    out
+  };
+  AffineForm(coeffs: neg_coeffs, constant: -a.constant)
+}
+
+/// Multiplies [a] by exact scalar [factor], dropping any resulting zero terms.
+///
+/// ## Params
+/// - [a]: Input [AffineForm].
+/// - [factor]: Exact integer multiplier.
+///
+/// ## Returns
+/// `factor * a`.
+affine_scale(a: AffineForm, factor: int) -> AffineForm = if factor == 0 { affine_const(0) } else {
+  ks = a.coeffs.keys;
+  scaled = loop i {
+    initial out: Map(int, int) = Map();
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> 0;
+    c = a.coeffs.get(k) else #notFound -> 0;
+    prod = c * factor;
+    if prod != 0 {
+      out' = out.set(k, prod);
+    };
+    out
+  };
+  AffineForm(coeffs: scaled, constant: a.constant * factor)
+};
+
+/// Adds two [AffineForm] values, removing cancelled zero coefficients.
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// Exact sum `a + b`.
+affine_add(a: AffineForm, b: AffineForm) -> AffineForm {
+  ks = b.coeffs.keys;
+  merged = loop i {
+    initial out = a.coeffs;
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> 0;
+    c = b.coeffs.get(k) else #notFound -> 0;
+    prev = out.get(k) else #notFound -> 0;
+    next = prev + c;
+    if next == 0 {
+      out' = out.remove(k);
+    } else {
+      out' = out.set(k, next);
+    };
+    out
+  };
+  AffineForm(coeffs: merged, constant: a.constant + b.constant)
+}
+
+/// Subtracts [b] from [a] (`a + (-b)`).
+///
+/// ## Params
+/// - [a]: Minuend.
+/// - [b]: Subtrahend.
+///
+/// ## Returns
+/// Exact difference `a - b`.
+affine_sub(a: AffineForm, b: AffineForm) -> AffineForm = affine_add(a, affine_neg(b));
+
+/// Converts `a <= 0` into a canonical sparse [LinearIneq] $\sum c_v x_v \le -constant$.
+///
+/// ## Params
+/// - [a]: Affine form representing LHS of `a <= 0`.
+///
+/// ## Returns
+/// Canonical sorted sparse [LinearIneq].
+affine_into_le_zero(a: AffineForm) -> LinearIneq {
+  sorted_vars = sort_ints(a.coeffs.keys);
+  terms = loop i {
+    initial out: [LinearTerm] = [];
+    while i < sorted_vars.len;
+    v = sorted_vars[i] else #outOfBounds -> 0;
+    c = a.coeffs.get(v) else #notFound -> 0;
+    if c != 0 {
+      out' = out.push(LinearTerm(var: v, coeff: c));
+    };
+    out
+  };
+  LinearIneq(terms:, bound: -a.constant)
+}
+
+/// Converts strict integer inequality `a < 0` into canonical `a <= -1` (`bound = -constant - 1`).
+///
+/// ## Params
+/// - [a]: Affine form representing LHS of `a < 0`.
+///
+/// ## Returns
+/// Canonical sorted sparse [LinearIneq].
+affine_into_lt_zero(a: AffineForm) -> LinearIneq {
+  row = affine_into_le_zero(a);
+  LinearIneq(terms: row.terms, bound: row.bound - 1)
+}
+
+/// Binary operator kind supported inside an exact affine expression.
+///
+/// ## Variants
+/// - [#add]: Affine addition.
+/// - [#sub]: Affine subtraction.
+/// - [#mul]: Multiplication where at least one side is constant.
+type AffineBinOp = #add | #sub | #mul;
+
+/// Worklist task for strictly iterative [extract_affine].
+///
+/// ## Variants
+/// - [#visit]: Inspect one expression node.
+/// - [#neg]: Negate top affine form.
+/// - [#bin]: Combine top two affine forms via [AffineBinOp].
+type AffineTask = #visit(ProofExpr) | #neg | #bin(AffineBinOp);
+
+/// Step result returned by [visit_affine_node].
+///
+/// ## Fields
+/// - [ok]: `false` when `node` is nonlinear or unsupported.
+/// - [tasks]: Updated task worklist.
+/// - [vals]: Updated affine value stack.
+struct AffineVisitOut { ok: bool, tasks: [AffineTask], vals: [AffineForm] }
+
+/// Pops one [AffineForm] from [vals], falling back to constant zero.
+///
+/// ## Params
+/// - [vals]: Affine value stack.
+///
+/// ## Returns
+/// Pair of remaining stack and top [AffineForm].
+local pop_affine_pair(vals: [AffineForm]) -> ([AffineForm], AffineForm) = match vals.pop() {
+  #empty -> ([], affine_const(0)),
+  (rest, top) -> (rest, top),
+};
+
+/// Visits one [ProofExpr] node during [extract_affine].
+///
+/// ## Params
+/// - [node]: Expression node being extracted.
+/// - [var_to_idx]: Linear variable map `SymId.raw -> index`.
+/// - [tasks]: Remaining task worklist.
+/// - [vals]: Affine value stack.
+///
+/// ## Returns
+/// [AffineVisitOut] recording updated stacks and validity.
+local visit_affine_node(
+  node: ProofExpr,
+  var_to_idx: Map(int, int),
+  tasks: [AffineTask],
+  vals: [AffineForm],
+) -> AffineVisitOut = match node {
+  #val(v) -> match v {
+    #int(n) -> AffineVisitOut(ok: true, tasks:, vals: vals.push(affine_const(n))),
+    _ -> AffineVisitOut(ok: false, tasks:, vals:),
+  },
+  #var(sym) -> {
+    idx = var_to_idx.get(sym.raw) else #notFound -> -1;
+    if idx < 0 { AffineVisitOut(ok: false, tasks:, vals:) } else {
+      AffineVisitOut(ok: true, tasks:, vals: vals.push(affine_var(idx)))
+    }
+  },
+  #unary(u) -> match u.op {
+    #neg -> AffineVisitOut(ok: true, tasks: tasks.push(#neg).push(#visit(u.arg)), vals:),
+    _ -> AffineVisitOut(ok: false, tasks:, vals:),
+  },
+  #binary(b) -> match b.op {
+    #add -> AffineVisitOut(
+      ok: true,
+      tasks: tasks.push(#bin(#add)).push(#visit(b.rhs)).push(#visit(b.lhs)),
+      vals:,
+    ),
+    #sub -> AffineVisitOut(
+      ok: true,
+      tasks: tasks.push(#bin(#sub)).push(#visit(b.rhs)).push(#visit(b.lhs)),
+      vals:,
+    ),
+    #mul -> AffineVisitOut(
+      ok: true,
+      tasks: tasks.push(#bin(#mul)).push(#visit(b.rhs)).push(#visit(b.lhs)),
+      vals:,
+    ),
+    _ -> AffineVisitOut(ok: false, tasks:, vals:),
+  },
+  _ -> AffineVisitOut(ok: false, tasks:, vals:),
+};
+
+/// Strictly iterative extraction of an exact [AffineForm] from [expr] over [var_to_idx].
+///
+/// Returns `#none` on nonlinear products, division/modulo, unknown variables, or non-integer nodes.
+///
+/// ## Params
+/// - [expr]: Candidate affine integer expression.
+/// - [var_to_idx]: Map from `SymId.raw` to linear variable index.
+///
+/// ## Returns
+/// `#some(AffineForm)` when [expr] is affine in [var_to_idx], else `#none`.
+extract_affine(expr: ProofExpr, var_to_idx: Map(int, int)) -> #some(AffineForm) | #none {
+  res = loop {
+    initial tasks: [AffineTask] = [#visit(expr)];
+    initial vals: [AffineForm] = [];
+    initial ok = true;
+    while tasks.len > 0 && ok;
+    match tasks.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, task) -> match task {
+        #visit(node) -> {
+          st = visit_affine_node(node, var_to_idx, rest, vals);
+          ok' = st.ok;
+          tasks' = st.tasks;
+          vals' = st.vals;
+        },
+        #neg -> {
+          (v1, a) = pop_affine_pair(vals);
+          tasks' = rest;
+          vals' = v1.push(affine_neg(a));
+        },
+        #bin(op) -> {
+          (v1, b) = pop_affine_pair(vals);
+          (v2, a) = pop_affine_pair(v1);
+          tasks' = rest;
+          match op {
+            #add -> {
+              vals' = v2.push(affine_add(a, b));
+            },
+            #sub -> {
+              vals' = v2.push(affine_sub(a, b));
+            },
+            #mul -> if affine_is_const(a) {
+              vals' = v2.push(affine_scale(b, a.constant));
+            } else if affine_is_const(b) {
+              vals' = v2.push(affine_scale(a, b.constant));
+            } else {
+              ok' = false;
+            },
+          };
+        },
+      },
+    };
+    {
+      .ok = ok;
+      .vals = vals;
+    }
+  };
+  if !res.ok { #none } else {
+    (_r, top) = pop_affine_pair(res.vals);
+    #some(top)
+  }
+}

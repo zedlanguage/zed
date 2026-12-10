@@ -1,0 +1,316 @@
+//! Unit tests covering `law_replay.{group_d1, group_d2, group_d3, group_d4}` using BFS compact `NodeId`s.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/r3_cov_laws7_tests.rs
+
+import intern.interner.{StringInterner, interner_intern, interner_new};
+
+import num.int.{I64_MAX};
+
+import verify.law_replay.error.{law_replay_context_strict};
+
+import verify.law_replay.r3_cov_laws_helpers.{
+  TestBuild,
+  bit_if,
+  f_arr_int,
+  f_bool,
+  f_fn,
+  f_int,
+  f_map_int,
+  f_range_int,
+  f_set_int,
+  f_state,
+  f_unique,
+  f_unk,
+  push_discard_remap,
+  push_reindex_remap,
+  set_node_at,
+  tb_const,
+  tb_entry,
+  tb_finish,
+  tb_func,
+  tb_int,
+  tb_lambda,
+  tb_new,
+  tb_port,
+  tb_prim,
+  tb_region,
+  tb_results,
+  try_replay_one_err,
+};
+
+import zir.arr.{get_int};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{id_span_new};
+
+/// Fixture holding the `v7_d` module and node handles for groups D1 through D4 replay checks.
+struct GroupDFixture {
+  m: ZirModule,
+  interner: StringInterner,
+  ok: bool,
+  ac_ne: int,
+  mg_na: int,
+  d_a2k: int,
+  d_a2n: int,
+  d_a2t: int,
+  d_ap: int,
+  jn: int,
+  dj_ok: int,
+  dj_nl: int,
+  dj_1p: int,
+  dj_pa: int,
+  dj_nr: int,
+  pc0: int,
+  rg_hi: int,
+  rg_bl: int,
+  rg_bh: int,
+  mg_nc: int,
+  gb_a: int,
+  gbg_a: int,
+  gb_s: int,
+  gbg_s: int,
+  gb_u: int,
+  gbg_u: int,
+  r_nc: int,
+  ps_nm: int,
+  ps_nf: int,
+}
+
+/// Emits the three predicate lambdas (`pred2`, `pred1`, `pred_t`) into [rid].
+local emit_group_d_preds(t0: TestBuild, rid: int) -> (TestBuild, int, int, int) {
+  (t1, pr2, pp2) = tb_region(t0, #lambda, [f_int(), f_int()]);
+  (t2, _, cz2) = tb_int(t1, pr2, 0);
+  (t3, _, gt2) = tb_prim(t2, pr2, #gt, [get_int(pp2, 0, 0), cz2], f_bool());
+  t4 = tb_results(t3, pr2, [gt2]);
+  (t5, _, pred2) = tb_lambda(t4, rid, pr2, 2, 1, [], f_fn([#int, #int], [#bool]));
+  (t6, pr1, pp1) = tb_region(t5, #lambda, [f_int()]);
+  (t7, _, cz1) = tb_int(t6, pr1, 0);
+  (t8, _, gt1) = tb_prim(t7, pr1, #gt, [get_int(pp1, 0, 0), cz1], f_bool());
+  t9 = tb_results(t8, pr1, [gt1]);
+  (t10, _, pred1) = tb_lambda(t9, rid, pr1, 1, 1, [], f_fn([#int], [#bool]));
+  (t11, pr_t, _) = tb_region(t10, #lambda, [f_int()]);
+  (t12, _, cbt) = tb_const(t11, pr_t, #bool(true), f_bool());
+  t13 = tb_results(t12, pr_t, [cbt]);
+  (t14, _, pred_t) = tb_lambda(t13, rid, pr_t, 1, 1, [], f_fn([#int], [#bool]));
+  (t14, pred2, pred1, pred_t)
+}
+
+/// Attaches the 8 discard remaps and 1 uncertified reindex remap and zeroes `pc0.inputs.len`.
+local finalize_group_d_module(m0: ZirModule, pc0: int, disc_nodes: [int], r_nc: int) -> ZirModule {
+  pc_nd = m0.nodes[pc0] else #outOfBounds -> default_node();
+  m1 = set_node_at(m0, pc0, pc_nd with { inputs = id_span_new(pc_nd.inputs.start, 0) });
+  m2 = loop i {
+    initial .cur = m1;
+    while i < disc_nodes.len;
+    cur' = push_discard_remap(cur, get_int(disc_nodes, i, 0));
+  }.cur;
+  push_reindex_remap(m2, r_nc, false, #none)
+}
+
+/// Tail nodes emitted by [emit_group_d_tail] for `v7_d`.
+local struct GroupDTail {
+  t: TestBuild,
+  rg_hi: int,
+  rg_bl: int,
+  rg_bh: int,
+  mg_nc: int,
+  gb_a: int,
+  gbg_a: int,
+  gb_s: int,
+  gbg_s: int,
+  gb_u: int,
+  gbg_u: int,
+  r_nc: int,
+  ps_nm: int,
+  ps_nf: int,
+}
+
+/// Builds the `v7_d` ZIR module tail nodes (`rangeGet`, `mapGet`, `group`, `reindex`, `prefixScan`).
+local emit_group_d_tail(
+  t24: TestBuild,
+  rid: int,
+  p0: int,
+  p2: int,
+  p3: int,
+  p4: int,
+  c0: int,
+  c1: int,
+  c5: int,
+  c10: int,
+  cbig: int,
+  fl4: int,
+  pred1: int,
+  pred2: int,
+) -> GroupDTail {
+  (t25, _, r_05) = tb_prim(t24, rid, #rangeMake(false), [c0, c5], f_range_int());
+  (t26, _, r_bl) = tb_prim(t25, rid, #rangeMake(false), [cbig, c5], f_range_int());
+  (t27, _, r_bh) = tb_prim(t26, rid, #rangeMake(false), [c0, cbig], f_range_int());
+  (t28, rg_hi, _) = tb_prim(t27, rid, #rangeGet, [r_05, c10], f_int());
+  (t29, rg_bl, _) = tb_prim(t28, rid, #rangeGet, [r_bl, c0], f_int());
+  (t30, rg_bh, _) = tb_prim(t29, rid, #rangeGet, [r_bh, c0], f_int());
+  (t31, _, mm_nc) = tb_prim(t30, rid, #mapMake, [p4, c1], f_map_int());
+  (t32, mg_nc, _) = tb_prim(t31, rid, #mapGet, [mm_nc, c0], f_int());
+  (t33, gb_a, gbv_a) = tb_prim(t32, rid, #group, [p2, pred1], f_unk());
+  (t34, gbg_a, _) = tb_prim(t33, rid, #mapGet, [gbv_a, c0], f_unk());
+  (t35, gb_s, gbv_s) = tb_prim(t34, rid, #group, [p3, pred1], f_unk());
+  (t36, gbg_s, _) = tb_prim(t35, rid, #mapGet, [gbv_s, c0], f_unk());
+  (t37, gb_u, gbv_u) = tb_prim(t36, rid, #group, [p0, pred1], f_unk());
+  (t38, gbg_u, _) = tb_prim(t37, rid, #mapGet, [gbv_u, c0], f_unk());
+  (t39, r_nc, _) = tb_prim(t38, rid, #reindex, [p2, pred1], f_arr_int());
+  (t40, ps_nm, _) = tb_prim(t39, rid, #prefixScan, [p2, fl4, pred2, c0], f_int());
+  (t41, ps_nf, _) = tb_prim(t40, rid, #prefixScan, [p2, p4, pred2, c0], f_int());
+  t = tb_results(t41, rid, [c0]);
+  GroupDTail(
+    t:,
+    rg_hi:,
+    rg_bl:,
+    rg_bh:,
+    mg_nc:,
+    gb_a:,
+    gbg_a:,
+    gb_s:,
+    gbg_s:,
+    gb_u:,
+    gbg_u:,
+    r_nc:,
+    ps_nm:,
+    ps_nf:,
+  )
+}
+
+/// Builds the `v7_d` ZIR module exercising all 25 cases across `group_d1` through `group_d4`.
+local build_group_d_fixture() -> GroupDFixture {
+  (it1, fn_sym) = interner_intern(interner_new(), "v7_d");
+  (interner, port_sym) = interner_intern(it1, "p");
+  st_f = f_state(port_sym);
+  p_facts = [f_unk(), f_unique(f_map_int()), f_arr_int(), f_set_int(), f_int(), st_f];
+  (t1, fid, rid, ps) = tb_func(tb_new(), fn_sym, p_facts, true);
+  t2 = tb_entry(t1, fid);
+  p0 = get_int(ps, 0, 0);
+  p1 = get_int(ps, 1, 0);
+  p2 = get_int(ps, 2, 0);
+  p3 = get_int(ps, 3, 0);
+  p4 = get_int(ps, 4, 0);
+  p5 = get_int(ps, 5, 0);
+  (t3, _, c0) = tb_int(t2, rid, 0);
+  (t4, _, c1) = tb_int(t3, rid, 1);
+  (t5, _, c5) = tb_int(t4, rid, 5);
+  (t6, _, c10) = tb_int(t5, rid, 10);
+  (t7, _, cbig) = tb_int(t6, rid, I64_MAX + 10);
+  (t8, _, fl4) = tb_int(t7, rid, 4);
+  (t9, _, a2) = tb_prim(t8, rid, #arrayMake, [c0, c1], f_arr_int());
+  (t10, _, a_p) = tb_prim(t9, rid, #arrayMake, [p4], f_arr_int());
+  (t11, ac_ne, _) = tb_prim(t10, rid, #arrayConcat, [a2, a2], f_arr_int());
+  (t12, mg_na, _) = tb_prim(t11, rid, #mapGet, [a2, c0], f_int());
+  (t13, pred2, pred1, pred_t) = emit_group_d_preds(t12, rid);
+  (t14, d_a2k, _) = tb_prim(t13, rid, #discard, [a2, pred2], f_arr_int());
+  (t15, d_a2n, _) = tb_prim(t14, rid, #discard, [a2, p4], f_arr_int());
+  (t16, d_a2t, _) = tb_prim(t15, rid, #discard, [a2, pred_t], f_arr_int());
+  (t17, d_ap, _) = tb_prim(t16, rid, #discard, [a_p, pred1], f_arr_int());
+  j_ef = edge_fact_typed(#map(#int, #tuple([#unknown, #int])));
+  (t18, jn, jv) = tb_prim(t17, rid, #join3, [p0, p1, fl4], j_ef);
+  (t19, dj_ok, _) = tb_prim(t18, rid, #discard, [jv, pred2], j_ef);
+  (t20, dj_nl, _) = tb_prim(t19, rid, #discard, [jv, p4], j_ef);
+  (t21, dj_1p, _) = tb_prim(t20, rid, #discard, [jv, pred1], j_ef);
+  (t22, dj_pa, _) = tb_prim(t21, rid, #discard, [p1, pred2], f_map_int());
+  (t23, dj_nr, _) = tb_prim(t22, rid, #discard, [jv, pred2], j_ef);
+  (t24, pc0, _) = tb_port(t23, rid, port_sym, #read, [p5], [f_int(), st_f]);
+  tl = emit_group_d_tail(t24, rid, p0, p2, p3, p4, c0, c1, c5, c10, cbig, fl4, pred1, pred2);
+  discs = [d_a2k, d_a2n, d_a2t, d_ap, dj_ok, dj_nl, dj_1p, dj_pa];
+  m = finalize_group_d_module(tb_finish(tl.t), pc0, discs, tl.r_nc);
+  GroupDFixture(
+    m:,
+    interner:,
+    ok: tl.t.ok,
+    ac_ne:,
+    mg_na:,
+    d_a2k:,
+    d_a2n:,
+    d_a2t:,
+    d_ap:,
+    jn:,
+    dj_ok:,
+    dj_nl:,
+    dj_1p:,
+    dj_pa:,
+    dj_nr:,
+    pc0:,
+    rg_hi: tl.rg_hi,
+    rg_bl: tl.rg_bl,
+    rg_bh: tl.rg_bh,
+    mg_nc: tl.mg_nc,
+    gb_a: tl.gb_a,
+    gbg_a: tl.gbg_a,
+    gb_s: tl.gb_s,
+    gbg_s: tl.gbg_s,
+    gb_u: tl.gb_u,
+    gbg_u: tl.gbg_u,
+    r_nc: tl.r_nc,
+    ps_nm: tl.ps_nm,
+    ps_nf: tl.ps_nf,
+  )
+}
+
+/// Verifies all 6 `group_d1` (`EmptySingletonFam`, `DiscardFamFusion`) replay cases via BFS compact IDs.
+test_group_d1_bfs_compact_replay() -> bool {
+  fx = build_group_d_fixture();
+  ctx = law_replay_context_strict();
+  fx.ok
+    && try_replay_one_err(fx.m, fx.interner, ctx, #emptySingletonFam, [fx.ac_ne])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #emptySingletonFam, [fx.mg_na])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #discardFamFusion, [fx.d_a2k])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #discardFamFusion, [fx.d_a2n])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #discardFamFusion, [fx.d_a2t])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #discardFamFusion, [fx.d_ap])
+}
+
+/// Verifies all 7 `group_d2` (`PredicatePushdown`, `PortCommutationBarrier`) replay cases via BFS IDs.
+test_group_d2_bfs_compact_replay() -> bool {
+  fx = build_group_d_fixture();
+  ctx = law_replay_context_strict();
+  fx.ok
+    && try_replay_one_err(fx.m, fx.interner, ctx, #predicatePushdown, [fx.jn, fx.dj_ok])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #predicatePushdown, [fx.jn, fx.dj_nl])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #predicatePushdown, [fx.jn, fx.dj_1p])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #predicatePushdown, [fx.dj_pa])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #predicatePushdown, [fx.jn, fx.dj_nr])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #portCommutationBarrier, [fx.ac_ne, fx.mg_na])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #portCommutationBarrier, [fx.pc0, fx.pc0])
+}
+
+/// Verifies all 7 `group_d3` (`LookupThroughFam`, `LookupThroughGroup`) replay cases via BFS compact IDs.
+test_group_d3_bfs_compact_replay() -> bool {
+  fx = build_group_d_fixture();
+  ctx = law_replay_context_strict();
+  fx.ok
+    && try_replay_one_err(fx.m, fx.interner, ctx, #lookupThroughFam, [fx.rg_hi])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #lookupThroughFam, [fx.rg_bl])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #lookupThroughFam, [fx.rg_bh])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #lookupThroughFam, [fx.mg_nc])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #lookupThroughGroup, [fx.gb_a, fx.gbg_a])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #lookupThroughGroup, [fx.gb_s, fx.gbg_s])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #lookupThroughGroup, [fx.gb_u, fx.gbg_u])
+}
+
+/// Verifies all 5 `group_d4` (`OrderPreservingReindex`, `RankPassBijection`, `OrderReversalDualFold`) cases.
+test_group_d4_bfs_compact_replay() -> bool {
+  fx = build_group_d_fixture();
+  ctx = law_replay_context_strict();
+  fx.ok
+    && try_replay_one_err(fx.m, fx.interner, ctx, #orderPreservingReindex, [fx.r_nc])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #rankPassBijection, [fx.r_nc])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #orderReversalDualFold, [fx.ps_nm])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #orderReversalDualFold, [fx.ps_nf])
+    && try_replay_one_err(fx.m, fx.interner, ctx, #orderReversalDualFold, [fx.ac_ne])
+}
+
+/// Runs all 4 `r3_cov_laws7_tests` cases and returns a 4-bit pass mask (`15` when all pass).
+run_r3_cov_laws7_tests() -> int = bit_if(0, test_group_d1_bfs_compact_replay())
+  + bit_if(1, test_group_d2_bfs_compact_replay())
+  + bit_if(2, test_group_d3_bfs_compact_replay())
+  + bit_if(3, test_group_d4_bfs_compact_replay());

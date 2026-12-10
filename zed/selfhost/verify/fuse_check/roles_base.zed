@@ -1,0 +1,114 @@
+//! Producer-kind and alias predicates shared by the builder role classifier.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/roles.rs
+//!
+//! Part of the 1-to-1 port of `crates/zed-verify/src/fuse_check/roles.rs`.
+
+import verify.fuse_check.index.{VerifyIndex, idx_producer};
+
+import verify.fuse_check.index_base.{node_ins};
+
+import verify.fuse_check.zir_eq.{node_empty};
+
+import verify.fuse_check.zir_prim_eq.{zir_prim_eq};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+/// Tests whether [init]'s edge fact carries `AliasClass::Unique`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [init]: Initial accumulator `ValueId`.
+///
+/// ## Returns
+/// `true` iff the edge fact exists with alias `#unique`.
+init_has_unique_alias(m: ZirModule, init: int) -> bool {
+  // A missing edge fact falls back to `#unknown` alias, which is not unique.
+  f = m.edge_facts[init] else #outOfBounds -> edge_fact_unknown();
+  f.alias is #unique
+}
+
+/// Tests whether [k] is `#prim(p)`.
+///
+/// ## Params
+/// - [k]: Node kind.
+/// - [p]: Expected primitive op.
+///
+/// ## Returns
+/// `true` iff [k] is the primitive [p].
+kind_is_prim(k: NodeKind, p: PrimOp) -> bool = match k { #prim(q) -> zir_prim_eq(q, p), _ -> false };
+
+/// Returns the producer node of [v] with its kind, or `#none`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [v]: Queried `ValueId`.
+///
+/// ## Returns
+/// `#some((NodeId, NodeKind))` when the producer exists and is in bounds.
+producer_kind(m: ZirModule, idx: VerifyIndex, v: int) -> #some((int, NodeKind)) | #none = match idx_producer(
+  idx,
+  v,
+) {
+  #none -> #none,
+  #some(p) -> if p >= 0 && p < m.nodes.len {
+    pn = m.nodes[p] else #outOfBounds -> node_empty();
+    #some((p, pn.kind))
+  } else { #none },
+};
+
+/// Tests whether [v] is produced by a zero-input `#arrayMake`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [v]: Queried `ValueId`.
+///
+/// ## Returns
+/// `true` iff [v] is a fresh empty array.
+is_empty_array_make(m: ZirModule, idx: VerifyIndex, v: int) -> bool = match producer_kind(m, idx, v) {
+  #some(pk) -> {
+    (p, k) = pk;
+    kind_is_prim(k, #arrayMake) && node_ins(m, p).len == 0
+  },
+  #none -> false,
+};
+
+/// Tests whether [v] is produced by a zero-input `#mapMake`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [v]: Queried `ValueId`.
+///
+/// ## Returns
+/// `true` iff [v] is a fresh empty map.
+is_empty_map_make(m: ZirModule, idx: VerifyIndex, v: int) -> bool = match producer_kind(m, idx, v) {
+  #some(pk) -> {
+    (p, k) = pk;
+    kind_is_prim(k, #mapMake) && node_ins(m, p).len == 0
+  },
+  #none -> false,
+};
+
+/// Tests whether [v] is produced by a node whose kind satisfies `is_push`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [VerifyIndex].
+/// - [v]: Queried `ValueId`.
+///
+/// ## Returns
+/// `true` iff the producer is an `#arrayPush`.
+produced_by_push(m: ZirModule, idx: VerifyIndex, v: int) -> bool = match producer_kind(m, idx, v) {
+  #some(pk) -> {
+    (_p, k) = pk;
+    kind_is_prim(k, #arrayPush)
+  },
+  #none -> false,
+};

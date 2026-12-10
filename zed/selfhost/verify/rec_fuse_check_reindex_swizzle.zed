@@ -1,0 +1,293 @@
+//! Symbolic GF(2) bit-swizzle verifier for `ContainerFuseSubKind::ReindexMapFold`.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_reindex_bind.rs
+
+import ds.id.{fill_ints};
+
+import verify.codec_int.{arr_eq_int, safe_shl, safe_shr};
+
+import verify.fuse_check.zir_eq.{node_empty};
+
+import verify.rec_fuse_check_emit.{node_inputs_or_empty};
+
+import verify.rec_fuse_check_precond_prim.{value_def_empty};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule, zir_const_val, zir_edge_fact};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+import zir.remap.{OptOuterAffine};
+
+/// Symbolic GF(2) linear + high-bit state for bit-swizzle verification.
+///
+/// Mirrors `rec_fuse_check_reindex_bind::BitSwizzleSym`.
+local struct BitSwizzleSym { hi_k: bool, cols: [int], xor_const: int }
+
+/// Optional [BitSwizzleSym].
+local type OptSwizzle = #none | #some(BitSwizzleSym);
+
+/// DFS stack frame for iterative post-order evaluation of bit-swizzle expressions.
+local struct SwizzleFrame { vid: ValueId, ready: bool }
+
+/// Returns the `u64` maximum (`2^64 - 1`).
+local u64_max_val() -> int = safe_shl(1, 64) - 1;
+
+/// Returns the `i64` maximum (`2^63 - 1`), matching Rust `Int::as_small` non-negative bound.
+local i64_max_val() -> int = safe_shl(1, 63) - 1;
+
+/// Returns the `w`-bit unsigned mask `2^w - 1` (capped at 64 bits).
+local width_mask_u64(w: int) -> int = if w >= 64 then u64_max_val() else safe_shl(1, w) - 1;
+
+/// Returns the exact integer `2^w`.
+local two_pow_int(w: int) -> int = safe_shl(1, w);
+
+/// Returns a zero [BitSwizzleSym] of width [w].
+local swizzle_zero(w: int) -> BitSwizzleSym = BitSwizzleSym(hi_k: false, cols: fill_ints(w, 0), xor_const: 0);
+
+/// Returns the bitwise OR of [s]'s constant term and all column masks.
+local swizzle_support(s: BitSwizzleSym) -> int = loop i {
+  initial .acc = s.xor_const;
+  while i < s.cols.len;
+  acc' = bitOr(acc, get_int(s.cols, i, 0));
+}.acc;
+
+/// Returns `true` iff [s] depends on neither high bits nor any low input bit.
+local swizzle_is_const(s: BitSwizzleSym) -> bool = if s.hi_k { false } else {
+  loop i {
+    initial .ok = true;
+    while i < s.cols.len && ok;
+    ok' = get_int(s.cols, i, 0) == 0;
+  }.ok
+};
+
+/// Returns the identity [BitSwizzleSym] for parameter `k` at bit width [w].
+local swizzle_param_k(w: int) -> BitSwizzleSym {
+  cols = loop i {
+    initial .acc: [int] = [];
+    initial bit = 1;
+    while i < w;
+    acc' = acc.push(bit);
+    bit' = bit * 2;
+  }.acc;
+  BitSwizzleSym(hi_k: true, cols:, xor_const: 0)
+}
+
+/// Evaluates `BitAnd`, `BitXor`, or `BitOr` symbolically over [a] and [b].
+local eval_swizzle_bitwise(op: PrimOp, a: BitSwizzleSym, b: BitSwizzleSym, w: int) -> OptSwizzle {
+  match op {
+    #bitAnd -> if swizzle_is_const(a) || swizzle_is_const(b) {
+      other = if swizzle_is_const(a) then b else a;
+      mask = if swizzle_is_const(a) then a.xor_const else b.xor_const;
+      cols = loop i {
+        initial .acc: [int] = [];
+        while i < w;
+        acc' = acc.push(bitAnd(get_int(other.cols, i, 0), mask));
+      }.acc;
+      #some(BitSwizzleSym(hi_k: false, cols:, xor_const: bitAnd(other.xor_const, mask)))
+    } else { #none },
+    #bitXor -> {
+      cols = loop i {
+        initial .acc: [int] = [];
+        while i < w;
+        acc' = acc.push(bitXor(get_int(a.cols, i, 0), get_int(b.cols, i, 0)));
+      }.acc;
+      #some(BitSwizzleSym(hi_k: a.hi_k != b.hi_k, cols:, xor_const: bitXor(a.xor_const, b.xor_const)))
+    },
+    #bitOr -> if a.hi_k && b.hi_k || bitAnd(swizzle_support(a), swizzle_support(b)) != 0 { #none } else {
+      cols = loop i {
+        initial .acc: [int] = [];
+        while i < w;
+        acc' = acc.push(bitOr(get_int(a.cols, i, 0), get_int(b.cols, i, 0)));
+      }.acc;
+      #some(BitSwizzleSym(hi_k: a.hi_k || b.hi_k, cols:, xor_const: bitOr(a.xor_const, b.xor_const)))
+    },
+    _ -> #none,
+  }
+}
+
+/// Evaluates `Shr` or `Shl` symbolically over [lhs] and constant shift amount [sh].
+local eval_swizzle_shift(
+  op: PrimOp,
+  lhs: BitSwizzleSym,
+  sh: BitSwizzleSym,
+  w: int,
+  mask_w: int,
+) -> OptSwizzle {
+  if lhs.hi_k || !swizzle_is_const(sh) || sh.xor_const < 0 { #none } else {
+    s = sh.xor_const;
+    match op {
+      #shr -> if s < 64 {
+        cols = loop i {
+          initial .acc: [int] = [];
+          while i < w;
+          acc' = acc.push(safe_shr(get_int(lhs.cols, i, 0), s));
+        }.acc;
+        #some(BitSwizzleSym(hi_k: false, cols:, xor_const: safe_shr(lhs.xor_const, s)))
+      } else { #none },
+      #shl -> if s < w {
+        not_shifted = bitXor(u64_max_val(), safe_shr(mask_w, s));
+        if bitAnd(swizzle_support(lhs), not_shifted) != 0 { #none } else {
+          cols = loop i {
+            initial .acc: [int] = [];
+            while i < w;
+            acc' = acc.push(bitAnd(safe_shl(get_int(lhs.cols, i, 0), s), mask_w));
+          }.acc;
+          #some(BitSwizzleSym(hi_k: false, cols:, xor_const: bitAnd(safe_shl(lhs.xor_const, s), mask_w)))
+        }
+      } else { #none },
+      _ -> #none,
+    }
+  }
+}
+
+/// Evaluates one node [kind] in the symbolic bit-swizzle evaluator.
+local eval_swizzle_node(
+  m: ZirModule,
+  kind: NodeKind,
+  ins: [ValueId],
+  w: int,
+  mask_w: int,
+  memo: Map(ValueId, BitSwizzleSym),
+) -> OptSwizzle {
+  def_s = swizzle_zero(w);
+  match kind {
+    #constVal(cid) -> match zir_const_val(m, cid) {
+      #some(#int(c)) -> if c >= 0 && c <= i64_max_val() && c <= mask_w {
+        #some(BitSwizzleSym(hi_k: false, cols: fill_ints(w, 0), xor_const: c))
+      } else { #none },
+      _ -> #none,
+    },
+    #prim(op) -> if ins.len != 2 { #none } else {
+      v0 = get_int(ins, 0, -1);
+      v1 = get_int(ins, 1, -1);
+      if !memo.contains(v0) || !memo.contains(v1) { #none } else {
+        a = memo.get(v0) else #notFound -> def_s;
+        b = memo.get(v1) else #notFound -> def_s;
+        match op {
+          #bitAnd -> eval_swizzle_bitwise(op, a, b, w),
+          #bitXor -> eval_swizzle_bitwise(op, a, b, w),
+          #bitOr -> eval_swizzle_bitwise(op, a, b, w),
+          #shr -> eval_swizzle_shift(op, a, b, w, mask_w),
+          #shl -> eval_swizzle_shift(op, a, b, w, mask_w),
+          _ -> #none,
+        }
+      }
+    },
+    _ -> #none,
+  }
+}
+
+/// Iteratively evaluates [root] in [body] over parameter [k_param] in the symbolic GF(2) bit-swizzle domain.
+local eval_bit_swizzle_sym(
+  m: ZirModule,
+  body: RegionId,
+  k_param: ValueId,
+  root: ValueId,
+  w: int,
+  mask_w: int,
+) -> OptSwizzle {
+  empty_stk: [SwizzleFrame] = [];
+  def_f = SwizzleFrame(vid: -1, ready: false);
+  def_s = swizzle_zero(w);
+  res = loop {
+    initial .memo: Map(ValueId, BitSwizzleSym) = Map();
+    initial stk: [SwizzleFrame] = [SwizzleFrame(vid: root, ready: false)];
+    initial .ok = true;
+    while stk.len > 0 && ok;
+    (rest, frame) = stk.pop() else #empty -> (empty_stk, def_f);
+    vid = frame.vid;
+    if memo.contains(vid) {
+      stk' = rest;
+    } else if vid == k_param {
+      memo' = memo.set(vid, swizzle_param_k(w));
+      stk' = rest;
+    } else {
+      vd = m.values[vid] else #outOfBounds -> value_def_empty();
+      if vd.region != body {
+        ok' = false;
+      } else {
+        match vd.origin {
+          #nodeOutput(nid, 0) -> {
+            kind = (m.nodes[nid] else #outOfBounds -> node_empty()).kind;
+            ins = node_inputs_or_empty(m, nid);
+            if !frame.ready {
+              stk' = loop ii {
+                initial .s = rest.push(SwizzleFrame(vid:, ready: true));
+                while ii < ins.len;
+                iv = get_int(ins, ii, -1);
+                if !memo.contains(iv) {
+                  s' = s.push(SwizzleFrame(vid: iv, ready: false));
+                };
+              }.s;
+            } else {
+              match eval_swizzle_node(m, kind, ins, w, mask_w, memo) {
+                #some(sv) -> {
+                  memo' = memo.set(vid, sv);
+                  stk' = rest;
+                },
+                #none -> {
+                  ok' = false;
+                },
+              };
+            };
+          },
+          _ -> {
+            ok' = false;
+          },
+        };
+      };
+    };
+  };
+  if !res.ok || !res.memo.contains(root) { #none } else { #some(res.memo.get(root) else #notFound -> def_s) }
+}
+
+/// Returns `true` iff [vid]'s edge-fact domain proves `0 <= vid < 2^width_bits`.
+local domain_proves_range_0_to_pow2(
+  m: ZirModule,
+  vid: ValueId,
+  width_bits: int,
+) -> bool = match zir_edge_fact(m, vid) {
+  #none -> false,
+  #some(ef) -> match ef.domain {
+    #none -> false,
+    dom -> if dom.is_bottom { false } else {
+      match dom.interval {
+        #none -> false,
+        iv -> match iv.lo {
+          #none -> false,
+          #some(lo) -> match iv.hi { #none -> false, #some(hi) -> lo >= 0 && hi < two_pow_int(width_bits) },
+        },
+      }
+    },
+  },
+};
+
+/// Verifies that [body] computes the exact GF(2) bit-swizzle declared by `BitSwizzleDetail`.
+///
+/// Mirrors `rec_fuse_check_reindex_bind::verify_bit_swizzle_body`.
+verify_bit_swizzle_body(
+  m: ZirModule,
+  body: RegionId,
+  k_param: ValueId,
+  res_val: ValueId,
+  width_bits: int,
+  basis_masks: [int],
+  outer_affine: OptOuterAffine,
+) -> bool {
+  if width_bits <= 0 || width_bits > 64 || basis_masks.len != width_bits { false } else {
+    mask_w = width_mask_u64(width_bits);
+    match eval_bit_swizzle_sym(m, body, k_param, res_val, width_bits, mask_w) {
+      #none -> false,
+      #some(res) -> if res.xor_const != 0 || !arr_eq_int(res.cols, basis_masks) { false } else {
+        match outer_affine {
+          #some(stride, offset) -> res.hi_k && stride == two_pow_int(width_bits) && offset == 0,
+          #none -> domain_proves_range_0_to_pow2(m, k_param, width_bits),
+        }
+      },
+    }
+  }
+}

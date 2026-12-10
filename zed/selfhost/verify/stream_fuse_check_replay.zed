@@ -1,0 +1,354 @@
+//! Independent `O(V + E)` soundness verifier and deterministic 4-phase replayer for [StreamFuseCert].
+//!
+//! Mirrors: crates/zed-verify/src/stream_fuse_check_replay.rs
+//!
+//! Independently validates `before` and `after`, checks certificate and rolling step-chain BLAKE3 digests,
+//! enforces monotonic phase order (`ShareArrangement -> OneSidedJoin -> ElideDistinct -> PushPullFuse`),
+//! replays all 4 phases directly from `before`, and requires the replayed plan digest to match `after`
+//! bit-for-bit.
+
+import ds.id.{fill_ints, set_int};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import verify.stream_fuse_check_codec.{compute_stream_fuse_cert_digest, compute_stream_fuse_step_digest};
+
+import verify.stream_fuse_check_distinct.{replay_phase_elide_distinct};
+
+import verify.stream_fuse_check_fuse.{replay_phase_push_pull};
+
+import verify.stream_fuse_check_onesided.{replay_phase_one_sided};
+
+import verify.stream_fuse_check_types.{
+  ReplayPlanRes,
+  StreamFuseAuditReport,
+  StreamFuseCert,
+  StreamFuseCheckError,
+  StreamFuseStep,
+  VerifyStreamFuseRes,
+  compact_with_redirects,
+  key_extractor_eq,
+  order_tag_eq,
+  stream_effect_eq,
+  stream_fuse_step_default,
+  stream_fuse_step_kind_phase_order,
+  stream_stage_default,
+};
+
+import zir.arr.{get_int};
+
+import zir.stream_ir.{StageArrangementInfo, StreamPlan, StreamStage};
+
+import zir.stream_ir_hash.{compute_arrangement_key, compute_stage_alpha_digests, compute_stream_plan_digest};
+
+import zir.stream_ir_ops.{stream_effect_is_impure};
+
+import zir.stream_ir_validate.{validate_stream_plan};
+
+/// Optional extracted `Arrangement` payload returned by [extract_arrangement_info].
+local type OptArrStage = #none | #some(StageArrangementInfo);
+
+/// Verified `(dup_idx, canonical_stage_id)` pair for one Phase-1 CSE step.
+///
+/// ## Fields
+/// - [dup_i]: index of the duplicate `Arrangement` eliminated by CSE.
+/// - [canon]: earlier canonical `Arrangement` stage id reused by all consumers.
+local struct CseTarget { dup_i: int, canon: int }
+
+/// Result of [verify_cse_step].
+local type VerifyCseRes = #ok(CseTarget) | #err(StreamFuseCheckError);
+
+/// Result of [verify_step_chain_and_phases].
+local type ChainCheckRes = #ok | #err(StreamFuseCheckError);
+
+/// Verifies monotonic phase ordering (`0..=3`) and the rolling BLAKE3 step transcript chain.
+///
+/// ## Params
+/// - [before_digest]: canonical digest of the unoptimized input plan.
+/// - [cert]: certificate under verification.
+///
+/// ## Returns
+/// `#ok`, `#err(#outOfOrderPhase(idx))`, or `#err(#brokenStepChain(idx))`.
+local verify_step_chain_and_phases(before_digest: Digest, cert: StreamFuseCert) -> ChainCheckRes {
+  def_step = stream_fuse_step_default();
+  st = loop idx {
+    initial .running = before_digest;
+    initial prev_phase = 0;
+    initial .err: ChainCheckRes = #ok;
+    while idx < cert.steps.len && match err { #ok -> true, _ -> false };
+    step = cert.steps[idx] else #outOfBounds -> def_step;
+    phase = stream_fuse_step_kind_phase_order(step.kind);
+    if phase < prev_phase {
+      err' = #err(#outOfOrderPhase(idx));
+    } else if !digest_eq(step.before_chain_digest, running) {
+      err' = #err(#brokenStepChain(idx));
+    } else {
+      expected_after = compute_stream_fuse_step_digest(running, step.kind);
+      if !digest_eq(step.after_chain_digest, expected_after) {
+        err' = #err(#brokenStepChain(idx));
+      } else {
+        prev_phase' = phase;
+        running' = expected_after;
+      };
+    };
+  };
+  match st.err {
+    #err(e) -> #err(e),
+    #ok -> if !digest_eq(cert.final_chain_digest, st.running) {
+      #err(#brokenStepChain(cert.steps.len))
+    } else { #ok },
+  }
+}
+
+/// Returns the exclusive end index of the contiguous slice of [steps] starting at [start] belonging to replay
+/// phase [phase].
+///
+/// ## Params
+/// - [steps]: certificate step array.
+/// - [start]: inclusive start index.
+/// - [phase]: target phase ordinal (`0..=3`).
+///
+/// ## Returns
+/// First index `>= start` whose phase differs from [phase] (or `steps.len`).
+local phase_slice_end(steps: [StreamFuseStep], start: int, phase: int) -> int {
+  def_step = stream_fuse_step_default();
+  loop {
+    initial .end = start;
+    while end < steps.len
+      && stream_fuse_step_kind_phase_order((steps[end] else #outOfBounds -> def_step).kind) == phase;
+    end' = end + 1;
+  }.end
+}
+
+/// Extracts [StageArrangementInfo] fields when [stage] is a `#arrangement` node.
+///
+/// ## Params
+/// - [stage]: stream stage to inspect.
+///
+/// ## Returns
+/// `#some(StageArrangementInfo)` or `#none`.
+local extract_arrangement_info(stage: StreamStage) -> OptArrStage = match stage.kind {
+  #arrangement(a) -> #some(a),
+  _ -> #none,
+};
+
+/// Verifies a single Phase-1 `ShareArrangement` CSE step against [plan] and [alpha_digests].
+///
+/// ## Params
+/// - [plan]: Phase-1 input plan.
+/// - [alpha_digests]: independently computed alpha-invariant stage digests.
+/// - [redirect]: current redirect table (`-1` = not yet redirected).
+/// - [step]: candidate certificate step.
+/// - [step_idx]: zero-based global step index for diagnostics.
+///
+/// ## Returns
+/// `#ok(CseTarget)` or `#err(StreamFuseCheckError)`.
+local verify_cse_step(
+  plan: StreamPlan,
+  alpha_digests: [Digest],
+  redirect: [int],
+  step: StreamFuseStep,
+  step_idx: int,
+) -> VerifyCseRes {
+  n = plan.stages.len;
+  def_s = stream_stage_default();
+  dz = digest_zero();
+  match step.kind {
+    #shareArrangement(sa) -> {
+      dup_i = sa.duplicate_stage;
+      can_i = sa.canonical_stage;
+      if dup_i < 0
+        || dup_i >= n
+        || can_i < 0
+        || can_i >= n
+        || can_i >= dup_i
+        || get_int(redirect, dup_i, -1) >= 0
+        || get_int(redirect, can_i, -1) >= 0 {
+        #err(#invalidArrangementShare(step_idx, "invalid arrangement ids or duplicate/chained redirect"))
+      } else {
+        dup_s = plan.stages[dup_i] else #outOfBounds -> def_s;
+        can_s = plan.stages[can_i] else #outOfBounds -> def_s;
+        match extract_arrangement_info(dup_s) {
+          #none -> #err(
+            #invalidArrangementShare(step_idx, "both stages in ShareArrangement must be Arrangement nodes"),
+          ),
+          #some(da) -> match extract_arrangement_info(can_s) {
+            #none -> #err(
+              #invalidArrangementShare(step_idx, "both stages in ShareArrangement must be Arrangement nodes"),
+            ),
+            #some(ca) -> {
+              hdr_ok = !stream_effect_is_impure(dup_s.effect)
+                && !stream_effect_is_impure(can_s.effect)
+                && stream_effect_eq(dup_s.effect, can_s.effect)
+                && dup_s.region_id == sa.region_id
+                && can_s.region_id == sa.region_id
+                && da.scope == sa.scope
+                && ca.scope == sa.scope
+                && order_tag_eq(da.order, sa.order)
+                && order_tag_eq(ca.order, sa.order)
+                && key_extractor_eq(da.key_extractor, ca.key_extractor);
+              if !hdr_ok {
+                #err(
+                  #invalidArrangementShare(
+                    step_idx,
+                    "arrangement effect, region, wave scope, order tag, or key extractor mismatch",
+                  ),
+                )
+              } else {
+                dup_in_d = alpha_digests[da.input] else #outOfBounds -> dz;
+                can_in_d = alpha_digests[ca.input] else #outOfBounds -> dz;
+                expected_key = compute_arrangement_key(
+                  sa.region_id,
+                  sa.scope,
+                  sa.order,
+                  dup_s.effect,
+                  da.key_extractor,
+                  dup_in_d,
+                );
+                if !digest_eq(dup_in_d, can_in_d) || !digest_eq(expected_key, sa.arrangement_key) {
+                  #err(#invalidArrangementShare(step_idx, "arrangement α-invariant key mismatch"))
+                } else { #ok(CseTarget(dup_i:, canon: can_i)) }
+              }
+            },
+          },
+        }
+      }
+    },
+    _ -> #err(#outOfOrderPhase(step_idx)),
+  }
+}
+
+/// Replays Phase-1 `ShareArrangement` steps `steps[start_idx..end_idx]` over [plan].
+///
+/// ## Params
+/// - [plan]: plan entering Phase 1.
+/// - [steps]: full certificate step array.
+/// - [start_idx]: inclusive start index of Phase-1 slice.
+/// - [end_idx]: exclusive end index of Phase-1 slice.
+///
+/// ## Returns
+/// `#ok(compacted_plan)` or `#err(StreamFuseCheckError)`.
+local replay_phase_cse(
+  plan: StreamPlan,
+  steps: [StreamFuseStep],
+  start_idx: int,
+  end_idx: int,
+) -> ReplayPlanRes {
+  alpha_digests = compute_stage_alpha_digests(plan);
+  def_step = stream_fuse_step_default();
+  res = loop offset {
+    initial .redirect = fill_ints(plan.stages.len, -1);
+    initial .err: #ok | #err(StreamFuseCheckError) = #ok;
+    while start_idx + offset < end_idx && match err { #ok -> true, _ -> false };
+    step_idx = start_idx + offset;
+    step = steps[step_idx] else #outOfBounds -> def_step;
+    match verify_cse_step(plan, alpha_digests, redirect, step, step_idx) {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      #ok(t) -> {
+        redirect' = set_int(redirect, t.dup_i, t.canon);
+      },
+    };
+  };
+  match res.err { #err(e) -> #err(e), #ok -> #ok(compact_with_redirects(plan, res.redirect)) }
+}
+
+/// Executes Phases 1 through 4 in monotonic order over [before] and checks the final replayed digest against
+/// [after_digest].
+///
+/// ## Params
+/// - [before]: validated input stream plan.
+/// - [after_digest]: canonical digest of the validated output plan.
+/// - [cert]: digest- and chain-verified stream fusion certificate.
+///
+/// ## Returns
+/// `#ok(StreamFuseAuditReport)` with `#proved` or `#err(StreamFuseCheckError)`.
+local replay_all_phases(
+  before: StreamPlan,
+  after_digest: Digest,
+  cert: StreamFuseCert,
+) -> VerifyStreamFuseRes {
+  cse_end = phase_slice_end(cert.steps, 0, 0);
+  r1: ReplayPlanRes = if cse_end > 0 { replay_phase_cse(before, cert.steps, 0, cse_end) } else {
+    #ok(before)
+  };
+  match r1 {
+    #err(e) -> #err(e),
+    #ok(p1) -> {
+      join_end = phase_slice_end(cert.steps, cse_end, 1);
+      r2: ReplayPlanRes = if join_end > cse_end {
+        replay_phase_one_sided(p1, cert.steps, cse_end, join_end)
+      } else { #ok(p1) };
+      match r2 {
+        #err(e) -> #err(e),
+        #ok(p2) -> {
+          dist_end = phase_slice_end(cert.steps, join_end, 2);
+          r3: ReplayPlanRes = if dist_end > join_end {
+            replay_phase_elide_distinct(p2, cert.steps, join_end, dist_end)
+          } else { #ok(p2) };
+          match r3 {
+            #err(e) -> #err(e),
+            #ok(p3) -> {
+              fuse_end = phase_slice_end(cert.steps, dist_end, 3);
+              r4: ReplayPlanRes = if fuse_end > dist_end {
+                replay_phase_push_pull(p3, cert.steps, dist_end, fuse_end)
+              } else { #ok(p3) };
+              match r4 {
+                #err(e) -> #err(e),
+                #ok(p4) -> if !digest_eq(compute_stream_plan_digest(p4), after_digest) {
+                  #err(#replayDigestMismatch)
+                } else {
+                  #ok(
+                    StreamFuseAuditReport(
+                      grade: #proved,
+                      arrangements_shared: cse_end,
+                      one_sided_joins: join_end - cse_end,
+                      distincts_elided: dist_end - join_end,
+                      chains_fused: fuse_end - dist_end,
+                    ),
+                  )
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Independently verifies [cert] connecting [before] to [after] in `O(V + E + |steps|)`.
+///
+/// ## Params
+/// - [before]: unoptimized input [StreamPlan].
+/// - [after]: optimized output [StreamPlan].
+/// - [cert]: content-addressed [StreamFuseCert] witnessing the transformation.
+///
+/// ## Returns
+/// `#ok(StreamFuseAuditReport)` with `#proved` on success, or `#err(StreamFuseCheckError)` on any structural
+/// invalidity, digest/chain tampering, phase violation, unsound optimization step, or replay digest mismatch.
+verify_stream_fuse_cert(
+  before: StreamPlan,
+  after: StreamPlan,
+  cert: StreamFuseCert,
+) -> VerifyStreamFuseRes = match validate_stream_plan(before) {
+  #err(e) -> #err(#invalidPlan(e)),
+  #ok -> match validate_stream_plan(after) {
+    #err(e) -> #err(#invalidPlan(e)),
+    #ok -> if !digest_eq(compute_stream_fuse_cert_digest(cert), cert.cert_digest) {
+      #err(#certDigestMismatch)
+    } else {
+      before_digest = compute_stream_plan_digest(before);
+      if !digest_eq(cert.before_digest, before_digest) { #err(#beforeDigestMismatch) } else {
+        after_digest = compute_stream_plan_digest(after);
+        if !digest_eq(cert.after_digest, after_digest) { #err(#afterDigestMismatch) } else {
+          match verify_step_chain_and_phases(before_digest, cert) {
+            #err(e) -> #err(e),
+            #ok -> replay_all_phases(before, after_digest, cert),
+          }
+        }
+      }
+    },
+  },
+};

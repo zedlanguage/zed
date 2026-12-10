@@ -1,0 +1,214 @@
+//! Certificate-producing Omega/Presburger tactics and checked-in `BilinearCert` catalog facade.
+//!
+//! Mirrors: crates/zed-verify/src/tactics.rs, re-exporting all Omega/Presburger solver entrypoints, sealed
+//! `ProofKernel` bridge, and checked-in 5-scheme bilinear catalog.
+
+import verify.proof_kernel.context.{LawContext};
+
+import verify.proof_kernel.error.{ProofError};
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+import verify.proof_replay.types.{ZedProofArtifact};
+
+import verify.bilinear.types.{BilinearCert, BilinearError, BilinearReport};
+
+import intern.interner.{SymId};
+
+import verify.linear.{LinearIneq, LinearProblem, VarDomain};
+
+import verify.tactics.bilinear_catalog.{
+  all_bilinear_catalog_certs,
+  bilinear_catalog_cert,
+  bilinear_catalog_package,
+  build_bilinear_catalog_proof_artifact,
+  eval_bilinear_cert_exact,
+  verify_bilinear_catalog,
+};
+
+import verify.tactics.bilinear_catalog_data.{
+  de_groote_quat_8mul_cert,
+  gauss_complex_3mul_cert,
+  karatsuba_2limb_cert,
+  strassen_winograd_2x2_cert,
+  toom_cook_3way_cert,
+};
+
+import verify.tactics.kernel_bridge.{KernelOmegaOutcome, prove_presburger_with_kernel};
+
+import verify.tactics.omega.{prove_omega_contradiction, prove_presburger_linear};
+
+import verify.tactics.omega_prune.{verify_integer_assignment};
+
+import verify.tactics.types.{
+  BilinearCatalogError,
+  BilinearCatalogKind,
+  OmegaVerdict,
+  OmegaWorkBudget,
+  omega_work_budget_default,
+  omega_work_budget_strict,
+};
+
+/// Returns the default `OmegaWorkBudget`.
+///
+/// ## Returns
+/// Default work budget.
+tactics_default_budget() -> OmegaWorkBudget = omega_work_budget_default();
+
+/// Constructs a strict `OmegaWorkBudget`.
+///
+/// ## Params
+/// - [max_steps]: Maximum step count.
+/// - [max_rows]: Maximum row count.
+/// - [max_coeff_bits]: Maximum coefficient bit width.
+///
+/// ## Returns
+/// Strict work budget.
+tactics_strict_budget(
+  max_steps: int,
+  max_rows: int,
+  max_coeff_bits: int,
+) -> OmegaWorkBudget = omega_work_budget_strict(max_steps, max_rows, max_coeff_bits);
+
+/// Decides a linear integer problem with self-checked `FarkasCert` or counterexample.
+///
+/// ## Params
+/// - [problem]: Target linear problem.
+/// - [budget]: Deterministic work budget.
+///
+/// ## Returns
+/// Self-checked `OmegaVerdict`.
+tactics_prove_presburger(
+  problem: LinearProblem,
+  budget: OmegaWorkBudget,
+) -> OmegaVerdict = prove_presburger_linear(problem, budget);
+
+/// Decides unsatisfiability of integer/mixed linear premises.
+///
+/// ## Params
+/// - [premises]: Premise inequalities.
+/// - [domains]: Variable domains.
+/// - [budget]: Deterministic work budget.
+///
+/// ## Returns
+/// Self-checked `OmegaVerdict`.
+tactics_prove_contradiction(
+  premises: [LinearIneq],
+  domains: [VarDomain],
+  budget: OmegaWorkBudget,
+) -> OmegaVerdict = prove_omega_contradiction(premises, domains, budget);
+
+/// Verifies an exact integer counterexample assignment against [problem].
+///
+/// ## Params
+/// - [problem]: Target linear problem.
+/// - [env]: Candidate integer assignment.
+///
+/// ## Returns
+/// `true` iff [env] satisfies all premises and violates `problem.goal` when present.
+tactics_verify_assignment(problem: LinearProblem, env: [int]) -> bool = verify_integer_assignment(
+  problem,
+  env,
+);
+
+/// Proves `hyps => goal` via Omega/Presburger and seals a kernel `Theorem`.
+///
+/// ## Params
+/// - [ctx]: Sealed `LawContext`.
+/// - [var_map]: Distinct variable symbol mapping.
+/// - [hyps]: Hypothesis propositions.
+/// - [goal]: Target linear inequality proposition.
+/// - [budget]: Deterministic work budget.
+///
+/// ## Returns
+/// `#ok(KernelOmegaOutcome)` or `#err(ProofError)`.
+tactics_prove_with_kernel(
+  ctx: LawContext,
+  var_map: [SymId],
+  hyps: [ProofExpr],
+  goal: ProofExpr,
+  budget: OmegaWorkBudget,
+) -> #ok(KernelOmegaOutcome) | #err(ProofError) = prove_presburger_with_kernel(
+  ctx,
+  var_map,
+  hyps,
+  goal,
+  budget,
+);
+
+/// Returns `"zed.bilinear_catalog"`.
+///
+/// ## Returns
+/// Canonical pin package identifier.
+tactics_bilinear_package() -> Utf8String = bilinear_catalog_package();
+
+/// Returns the checked-in Gauss 3-mul complex certificate.
+///
+/// ## Returns
+/// `BilinearCert`.
+tactics_gauss_cert() -> BilinearCert = gauss_complex_3mul_cert();
+
+/// Returns the checked-in de Groote 8-mul quaternion certificate.
+///
+/// ## Returns
+/// `BilinearCert`.
+tactics_de_groote_cert() -> BilinearCert = de_groote_quat_8mul_cert();
+
+/// Returns the checked-in Karatsuba 2-limb certificate.
+///
+/// ## Returns
+/// `BilinearCert`.
+tactics_karatsuba_cert() -> BilinearCert = karatsuba_2limb_cert();
+
+/// Returns the checked-in Toom-Cook 3-way certificate.
+///
+/// ## Returns
+/// `BilinearCert`.
+tactics_toom3_cert() -> BilinearCert = toom_cook_3way_cert();
+
+/// Returns the checked-in Strassen-Winograd 2x2 certificate.
+///
+/// ## Returns
+/// `BilinearCert`.
+tactics_strassen_cert() -> BilinearCert = strassen_winograd_2x2_cert();
+
+/// Looks up the checked-in catalog certificate for [kind].
+///
+/// ## Params
+/// - [kind]: Catalog scheme kind.
+///
+/// ## Returns
+/// `BilinearCert`.
+tactics_catalog_cert(kind: BilinearCatalogKind) -> BilinearCert = bilinear_catalog_cert(kind);
+
+/// Returns all five checked-in catalog `(kind, cert)` pairs.
+///
+/// ## Returns
+/// Canonical array of five catalog certificates.
+tactics_all_catalog_certs() -> [(BilinearCatalogKind, BilinearCert)] = all_bilinear_catalog_certs();
+
+/// Verifies all five checked-in catalog certificates via `verify_bilinear_cert`.
+///
+/// ## Returns
+/// `#ok([(BilinearCatalogKind, BilinearReport)])` or `#err(BilinearError)`.
+tactics_verify_catalog() -> #ok([(BilinearCatalogKind, BilinearReport)])
+  | #err(BilinearError) = verify_bilinear_catalog();
+
+/// Verifies [cert] and evaluates exact integer bilinear contraction on [a] and [b].
+///
+/// ## Params
+/// - [cert]: Bilinear certificate.
+/// - [a]: Left operand vector.
+/// - [b]: Right operand vector.
+///
+/// ## Returns
+/// `#ok([int])` or `#err(BilinearCatalogError)`.
+tactics_eval_bilinear(cert: BilinearCert, a: [int], b: [int]) -> #ok([int])
+  | #err(BilinearCatalogError) = eval_bilinear_cert_exact(cert, a, b);
+
+/// Packages all five catalog certificates into a cold-cache verified `ZedProofArtifact` and pin.
+///
+/// ## Returns
+/// `#ok((ZedProofArtifact, Utf8String))` or `#err(BilinearCatalogError)`.
+tactics_build_catalog_artifact() -> #ok((ZedProofArtifact, Utf8String))
+  | #err(BilinearCatalogError) = build_bilinear_catalog_proof_artifact();

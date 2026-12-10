@@ -1,0 +1,298 @@
+//! Iterative carrier-sort, totality, IEEE float-taint, finite-float, and `Wipe`-barrier analysis for
+//! `verify.egraph_verify`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/analysis.rs 1-to-1 in strictly
+//! $O(|\text{terms}| \cdot \alpha(|\text{terms}|))$ time.
+
+import ds.id.{fill_bools, set_bool};
+
+import num.rat.{rat_is_zero};
+
+import verify.egraph_verify.analysis_sorts.{
+  ValidTables,
+  constrain_node_sorts,
+  is_ieee_op_tag,
+  validate_tables,
+};
+
+import verify.egraph_verify.error.{EGraphVerifyError};
+
+import verify.egraph_verify.policy.{BoundSorts, VerifyPolicy};
+
+import verify.egraph_verify.sort_uf.{
+  SortUnionFind,
+  SufRes,
+  sort_uf_new,
+  sort_uf_push_slot,
+  sort_uf_resolve,
+  sort_uf_set_exact,
+};
+
+import verify.egraph_verify.term.{
+  CertNode,
+  CertSort,
+  SecretTaint,
+  TotalityFact,
+  cert_sort_is_float,
+  max_cert_arity,
+  secret_taint_join,
+  totality_join,
+};
+
+import verify.egraph_verify.term_ops.{cert_node_children, f32_bits_is_finite, f64_bits_is_finite};
+
+import verify.egraph_verify.types.{EGraphCert, VarSortEntry};
+
+import verify.egraph_verify.uf.{TermAnalysis, get_secret, get_sort, set_secret};
+
+import zir.arr.{get_bool, get_int};
+
+/// Result of [analyze_and_validate_terms].
+type AnalysisRes = #ok(TermAnalysis) | #err(EGraphVerifyError);
+
+/// Per-node intrinsic float, non-finite, and wipe flags prior to child aggregation.
+local struct NodeBaseFlags { flt: bool, nonfin: bool, wipe: bool }
+
+/// Computes [TotalityFact] for one [CertNode] given joined child totality [child_tot].
+local node_totality(
+  terms: [CertNode],
+  node: CertNode,
+  child_tot: TotalityFact,
+  is_float: bool,
+) -> TotalityFact = match child_tot {
+  #tfMayFault -> #tfMayFault,
+  #tfTotal -> {
+    def_nd: CertNode = #cnConstBool(false);
+    match node {
+      #cnBinary(b) -> {
+        rhs: CertNode = terms[b.rhs] else #outOfBounds -> def_nd;
+        match b.op {
+          #cbDiv -> if is_float { #tfTotal } else {
+            match rhs {
+              #cnConstInt(k) -> if k != 0 then #tfTotal else #tfMayFault,
+              #cnConstRat(r) -> if !rat_is_zero(r) then #tfTotal else #tfMayFault,
+              _ -> #tfMayFault,
+            }
+          },
+          #cbMod -> match rhs { #cnConstInt(k) -> if k > 0 then #tfTotal else #tfMayFault, _ -> #tfMayFault },
+          #cbShr -> match rhs {
+            #cnConstInt(k) -> if k >= 0 then #tfTotal else #tfMayFault,
+            _ -> #tfMayFault,
+          },
+          #cbShl -> match rhs {
+            #cnConstInt(k) -> if k >= 0 && k <= 64 then #tfTotal else #tfMayFault,
+            _ -> #tfMayFault,
+          },
+          #cbPow -> match rhs {
+            #cnConstInt(k) -> if k >= 0 && k <= 64 then #tfTotal else #tfMayFault,
+            _ -> #tfMayFault,
+          },
+          _ -> #tfTotal,
+        }
+      },
+      #cnOp(o) -> if is_ieee_op_tag(o.tag) then #tfTotal else #tfMayFault,
+      _ -> #tfTotal,
+    }
+  },
+};
+
+/// Computes intrinsic float, non-finite, and `Wipe` flags for [node] of sort [s_idx].
+local node_base_flags(node: CertNode, s_idx: CertSort) -> NodeBaseFlags {
+  flt = cert_sort_is_float(s_idx)
+    || match node {
+      #cnConstF64(_) -> true,
+      #cnConstF32(_) -> true,
+      #cnUnary(u) -> match u.op {
+        #cuExp -> true,
+        #cuLog -> true,
+        #cuSin -> true,
+        #cuCos -> true,
+        _ -> false,
+      },
+      #cnOp(o) -> is_ieee_op_tag(o.tag),
+      _ -> false,
+    };
+  nonfin = match node {
+    #cnConstF64(bits) -> !f64_bits_is_finite(bits),
+    #cnConstF32(bits) -> !f32_bits_is_finite(bits),
+    #cnUnary(u) -> match u.op { #cuExp -> true, #cuLog -> true, _ -> false },
+    #cnOp(o) -> o.tag == 4100,
+    _ -> false,
+  };
+  wipe = match node { #cnUnary(u) -> match u.op { #cuWipe -> true, _ -> false }, _ -> false };
+  NodeBaseFlags(flt:, nonfin:, wipe:)
+}
+
+/// Seeds the initial secret-taint array from `cert.secret_roots`.
+local seed_secret_roots(n: int, secret_roots: [int]) -> [SecretTaint] {
+  base = loop i {
+    initial .out: [SecretTaint] = [];
+    while i < n;
+    out' = out.push(#stPublic);
+  }.out;
+  loop i {
+    initial .s = base;
+    while i < secret_roots.len;
+    sr = get_int(secret_roots, i, 0);
+    s' = set_secret(s, sr, #stSecret);
+  }.s
+}
+
+/// Derives per-term secret taint, fault totality, float taint, finite-float, and `Wipe` facts.
+local derive_term_facts(
+  cert: EGraphCert,
+  secret_vars: int ->? bool,
+  cryptosafe_param_count: int,
+  sort: [CertSort],
+) -> TermAnalysis {
+  n = cert.terms.len;
+  def_nd: CertNode = #cnConstBool(false);
+  def_tot: TotalityFact = #tfTotal;
+  st = loop idx {
+    initial .sec = seed_secret_roots(n, cert.secret_roots);
+    initial .tot: [TotalityFact] = [];
+    initial .flt = fill_bools(n, false);
+    initial .nonfin = fill_bools(n, false);
+    initial .wipe = fill_bools(n, false);
+    while idx < n;
+    node: CertNode = cert.terms[idx] else #outOfBounds -> def_nd;
+    s_idx = get_sort(sort, idx);
+    base_sec = match node {
+      #cnVar(v) -> if secret_vars.contains(v) || v >= 0 && v < cryptosafe_param_count { #stSecret } else {
+        get_secret(sec, idx)
+      },
+      _ -> get_secret(sec, idx),
+    };
+    bf = node_base_flags(node, s_idx);
+    cs = cert_node_children(node);
+    agg = loop k {
+      initial .cs_sec = base_sec;
+      initial .cs_tot: TotalityFact = #tfTotal;
+      initial .cs_flt = bf.flt;
+      initial .cs_nf = bf.nonfin;
+      initial .cs_wipe = bf.wipe;
+      while k < cs.len;
+      ci = get_int(cs, k, 0);
+      ct: TotalityFact = tot[ci] else #outOfBounds -> def_tot;
+      cs_sec' = secret_taint_join(cs_sec, get_secret(sec, ci));
+      cs_tot' = totality_join(cs_tot, ct);
+      cs_flt' = cs_flt || get_bool(flt, ci, false);
+      cs_nf' = cs_nf || get_bool(nonfin, ci, false);
+      cs_wipe' = cs_wipe || get_bool(wipe, ci, false);
+    };
+    is_div = match node { #cnBinary(b) -> match b.op { #cbDiv -> true, _ -> false }, _ -> false };
+    sec' = set_secret(sec, idx, agg.cs_sec);
+    tot' = tot.push(node_totality(cert.terms, node, agg.cs_tot, cert_sort_is_float(s_idx)));
+    flt' = set_bool(flt, idx, agg.cs_flt);
+    nonfin' = set_bool(nonfin, idx, agg.cs_nf || agg.cs_flt && is_div);
+    wipe' = set_bool(wipe, idx, agg.cs_wipe);
+  };
+  TermAnalysis(
+    sort:,
+    totality: st.tot,
+    secret: st.sec,
+    float_tainted: st.flt,
+    may_be_nan_or_inf: st.nonfin,
+    has_wipe: st.wipe,
+  )
+}
+
+/// Runs Pass 1 over `cert.terms`: post-order acyclicity, arity caps, and sort unification.
+local run_sort_unification_pass(cert: EGraphCert, vt: ValidTables, bound: BoundSorts) -> SufRes {
+  n = cert.terms.len;
+  def_vs = VarSortEntry(var_id: 0, sort: #csOpaque);
+  def_nd: CertNode = #cnConstBool(false);
+  seed = loop i {
+    initial .suf = sort_uf_new(n);
+    initial .vs: int ->? int = Map();
+    while i < vt.var_sorts.len;
+    entry = vt.var_sorts[i] else #outOfBounds -> def_vs;
+    pr = sort_uf_push_slot(suf, entry.sort);
+    suf' = pr.suf;
+    vs' = vs.set(entry.var_id, pr.slot);
+  };
+  p1 = loop idx {
+    initial .suf = seed.suf;
+    initial .vs = seed.vs;
+    initial .err: #ok | #err(EGraphVerifyError) = #ok;
+    while idx < n && match err { #ok -> true, _ -> false };
+    node: CertNode = cert.terms[idx] else #outOfBounds -> def_nd;
+    arity_bad = match node {
+      #cnAcMulti(a) -> a.args.len == 0 || a.args.len > max_cert_arity(),
+      #cnOp(o) -> o.args.len > max_cert_arity(),
+      _ -> false,
+    };
+    cs = cert_node_children(node);
+    child_bad = loop k {
+      initial .bad = arity_bad;
+      while k < cs.len && !bad;
+      c = get_int(cs, k, idx);
+      if c < 0 || c >= idx {
+        bad' = true;
+      };
+    }.bad;
+    if child_bad {
+      err' = #err(#egMalformedTermArena(idx));
+    } else {
+      match constrain_node_sorts(idx, node, bound, suf, vs) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(co) -> {
+          suf' = co.suf;
+          vs' = co.var_slots;
+        },
+      };
+    };
+  };
+  match p1.err { #err(e) -> #err(e), #ok -> #ok(p1.suf) }
+}
+
+/// Applies optional caller-bound root sort constraint to `initial_root` and `final_root`.
+local apply_root_sort_bound(
+  cert: EGraphCert,
+  bound: BoundSorts,
+  suf: SortUnionFind,
+) -> SufRes = match bound.root_sort {
+  #none -> #ok(suf),
+  #some(req_root) -> {
+    n = cert.terms.len;
+    u1 = if cert.initial_root >= 0 && cert.initial_root < n {
+      sort_uf_set_exact(suf, cert.initial_root, req_root, cert.initial_root, cert.initial_root)
+    } else { #ok(suf) };
+    match u1 {
+      #err(e) -> #err(e),
+      #ok(ux) -> if cert.final_root >= 0 && cert.final_root < n {
+        sort_uf_set_exact(ux, cert.final_root, req_root, cert.final_root, cert.final_root)
+      } else { #ok(ux) },
+    }
+  },
+};
+
+/// Validates term arena post-ordering, arities, carrier sort consistency, fault totality, `@cryptosafe`
+/// secret taint, IEEE float taint, finite-float safety, and `Wipe` barriers.
+analyze_and_validate_terms(
+  cert: EGraphCert,
+  policy: VerifyPolicy,
+  bound: BoundSorts,
+) -> AnalysisRes = match validate_tables(cert, policy, bound) {
+  #err(e) -> #err(e),
+  #ok(vt) -> match run_sort_unification_pass(cert, vt, bound) {
+    #err(e) -> #err(e),
+    #ok(suf1) -> match apply_root_sort_bound(cert, bound, suf1) {
+      #err(e) -> #err(e),
+      #ok(uf_fin) -> {
+        n = cert.terms.len;
+        resolved = loop idx {
+          initial .cur = uf_fin;
+          initial .sorts: [CertSort] = [];
+          while idx < n;
+          rr = sort_uf_resolve(cur, idx);
+          cur' = rr.suf;
+          sorts' = sorts.push(rr.sort);
+        }.sorts;
+        #ok(derive_term_facts(cert, vt.secret_vars, bound.cryptosafe_param_count, resolved))
+      },
+    },
+  },
+};

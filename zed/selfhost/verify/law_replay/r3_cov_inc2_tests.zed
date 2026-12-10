@@ -1,0 +1,435 @@
+//! Unit tests for `incremental`, `incremental_commit`, and `incremental_edits` tiers and fallbacks.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/r3_cov_inc2_tests.rs
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+
+import verify.cert.{FusionCert, LawJust, RewriteStep, VerifyCert};
+
+import verify.domain_fact.{DomainFactRes};
+
+import verify.law_replay.{replay_law_cert};
+
+import verify.law_replay.error.{LawReplayError, law_replay_context_strict};
+
+import verify.law_replay.incremental.{
+  apply_law_step,
+  incremental_finish,
+  incremental_materialize_compacted,
+  incremental_new,
+  incremental_verify_domain_fact,
+};
+
+import verify.law_replay.incremental_commit.{commit_batch, map_invalid_zir_ok};
+
+import verify.law_replay.incremental_state.{IncrementalReplayState};
+
+import verify.law_replay.index_batch.{replay_batch_mark_dead, replay_batch_new, replay_batch_substitute};
+
+import verify.law_replay.index_emit.{replay_batch_emit_const, replay_batch_emit_prim};
+
+import verify.law_replay.keypath.{emit_site_before};
+
+import verify.law_replay.r3_cov_inc_helpers.{
+  bad_linear_witness,
+  bit_if,
+  domain_step,
+  f_bool,
+  f_int,
+  f_map_int,
+  hash_mod_ok,
+  sp,
+  tb_apply,
+  tb_const,
+  tb_entry,
+  tb_finish,
+  tb_func,
+  tb_gamma,
+  tb_lambda,
+  tb_new,
+  tb_par_bool,
+  tb_prim,
+  tb_region,
+  tb_results,
+};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{ValueKeyPath, keypath_from_steps, origin_new};
+
+/// Built 2-function module fixture for `r3_cov_inc2_tests`.
+local struct Inc2Fixture {
+  m: ZirModule,
+  ok: bool,
+  r0: int,
+  p0_1: int,
+  c0_n: int,
+  c0: int,
+  c1: int,
+  unr_n: int,
+  unr_v: int,
+  unr_use: int,
+  live_n: int,
+  live_v: int,
+  bt_dead: int,
+  gn: int,
+  g0: int,
+  f1_c: int,
+}
+
+/// Returns `true` iff replay state result is `#ok(_)`.
+local st_is_ok(r: #ok(IncrementalReplayState) | #err(LawReplayError)) -> bool = match r {
+  #ok(_) -> true,
+  #err(_) -> false,
+};
+
+/// Returns `true` iff replay state result is `#err(_)`.
+local st_is_err(r: #ok(IncrementalReplayState) | #err(LawReplayError)) -> bool = match r {
+  #ok(_) -> false,
+  #err(_) -> true,
+};
+
+/// Returns `true` iff domain-fact result is `#err(_)`.
+local df_is_err(r: DomainFactRes) -> bool = match r { #ok -> false, #err(_) -> true };
+
+/// Builds a `#deadPruning` law [RewriteStep].
+local dead_step(before: Digest, after: Digest, matched: [int]) -> RewriteStep = RewriteStep(
+  before:,
+  after:,
+  matched:,
+  justification: #justLaw(LawJust(law_id: #deadPruning, side: #none)),
+);
+
+/// Exercises direct-call Tier-3 fallback, >70 impure effects, wrong expected hash, and param KeyPath.
+local check_inc2_part1(interner: StringInterner, f0: SymId, f1: SymId, fld: SymId) -> bool {
+  (t1, d0, dr0, dp0) = tb_func(tb_new(), f0, [f_int()], true);
+  t2 = tb_entry(t1, d0);
+  p0 = get_int(dp0, 0, 0);
+  (t3, _, cv) = tb_const(t2, dr0, #int(1), f_int());
+  imp = f_int() with { purity = #impure };
+  t_imp = loop i {
+    initial .t = t3;
+    while i < 70;
+    (tn, _, _) = tb_prim(t, dr0, #add, [p0, cv], imp);
+    t' = tn;
+  }.t;
+  (t4, av_n, av) = tb_prim(t_imp, dr0, #add, [p0, cv], f_int());
+  t5 = tb_results(t4, dr0, [av]);
+  (t6, _, dr1, dp1) = tb_func(t5, f1, [f_int()], true);
+  (t7, _, call_v) = tb_apply(t6, dr1, #direct(d0), [get_int(dp1, 0, 0)], [f_int()]);
+  t8 = tb_results(t7, dr1, [get_int(call_v, 0, 0)]);
+  md = tb_finish(t8);
+  (hd, hd_ok) = hash_mod_ok(md, interner);
+  st_bad = incremental_new(md, digest_zero(), interner);
+  oob_err = st_is_err(
+    apply_law_step(
+      st_bad,
+      dead_step(digest_zero(), digest_zero(), [500]),
+      0,
+      interner,
+      law_replay_context_strict(),
+    ),
+  );
+  st_c0 = incremental_new(md, hd, interner);
+  b_c0 = replay_batch_new(st_c0.module, [av_n], [av_n], [0]);
+  em = replay_batch_emit_const(b_c0, st_c0.module, emit_site_before(dr0, av_n, sp()), #int(0), f_int());
+  call_ok = st_is_ok(commit_batch(st_c0 with { module = em.module }, em.batch, #deadPruning, 0, interner));
+  kp = ValueKeyPath(
+    value: p0,
+    source: #none,
+    transform: #root,
+    keypath: keypath_from_steps([#field(fld)]),
+    origin: origin_new(#none, sp()),
+  );
+  md_kp = md with { keypaths = md.keypaths.push(kp) };
+  (h_kp, hkp_ok) = hash_mod_ok(md_kp, interner);
+  st_kp = incremental_new(md_kp, h_kp, interner);
+  bad_lw = bad_linear_witness();
+  ds_oob = domain_step(h_kp, h_kp, [999], #boundsCheck, bad_lw);
+  kp_err = df_is_err(incremental_verify_domain_fact(st_kp, ds_oob, #boundsCheck, bad_lw, 0));
+  mat = incremental_materialize_compacted(st_kp);
+  t8.ok && hd_ok && hkp_ok && oob_err && call_ok && kp_err && mat.module.funcs.len == 2
+}
+
+/// Builds the 2-function Tier-1-eligible module with live, unreached, impure, Unique, and GammaBranch nodes.
+local build_inc2_fixture(f0: SymId, f1: SymId) -> Inc2Fixture {
+  uniq_f = f_map_int() with { alias = #unique };
+  (t1, fid0, r0, p0) = tb_func(tb_new(), f0, [f_bool(), uniq_f], true);
+  t2 = tb_entry(t1, fid0);
+  p0_0 = get_int(p0, 0, 0);
+  p0_1 = get_int(p0, 1, 0);
+  (t3, c0_n, c0) = tb_const(t2, r0, #int(0), f_int());
+  (t4, _, c1) = tb_const(t3, r0, #int(1), f_int());
+  (t5, unr_n, unr_v) = tb_prim(t4, r0, #add, [c0, c1], f_int());
+  (t6, unr_use, _) = tb_prim(t5, r0, #add, [unr_v, c1], f_int());
+  (t7, live_n, live_v) = tb_prim(t6, r0, #add, [c0, c1], f_int());
+  (t8, _, _) = tb_prim(t7, r0, #add, [c0, c1], f_int() with { purity = #impure });
+  (t9, bf, bp0) = tb_region(t8, #gammaBranch, [f_map_int()]);
+  t10 = tb_results(t9, bf, [get_int(bp0, 0, 0)]);
+  (t11, bt, bp1) = tb_region(t10, #gammaBranch, [f_map_int()]);
+  (t12, bt_dead, _) = tb_const(t11, bt, #int(0), f_int());
+  t13 = tb_results(t12, bt, [get_int(bp1, 0, 0)]);
+  (t14, gn, g) = tb_gamma(t13, r0, p0_0, [p0_1], [bf, bt], [f_map_int()]);
+  g0 = get_int(g, 0, 0);
+  t15 = tb_results(t14, r0, [live_v, g0]);
+  (t16, _, r1, p1) = tb_func(t15, f1, [f_int()], true);
+  (t17, f1_c, _) = tb_const(t16, r1, #int(0), f_int());
+  t18 = tb_results(t17, r1, [get_int(p1, 0, 0)]);
+  Inc2Fixture(
+    m: tb_finish(t18),
+    ok: t18.ok,
+    r0:,
+    p0_1:,
+    c0_n:,
+    c0:,
+    c1:,
+    unr_n:,
+    unr_v:,
+    unr_use:,
+    live_n:,
+    live_v:,
+    bt_dead:,
+    gn:,
+    g0:,
+    f1_c:,
+  )
+}
+
+/// Checks direct `apply_law_step` and `verify_domain_fact` error branches on [m0].
+local check_inc2_error_steps(m0: ZirModule, h0: Digest, interner: StringInterner) -> bool {
+  st = incremental_new(m0, h0, interner);
+  ctx = law_replay_context_strict();
+  bad_lw = bad_linear_witness();
+  fus_step = RewriteStep(
+    before: h0,
+    after: h0,
+    matched: [0],
+    justification: #justFusion(FusionCert(builder: #merger, producers: [0], consumers: [], fused: 0)),
+  );
+  side_step = RewriteStep(
+    before: h0,
+    after: h0,
+    matched: [0],
+    justification: #justLaw(LawJust(law_id: #deadPruning, side: #some(bad_lw))),
+  );
+  law_steps = [dead_step(h0, h0, [2, 1]), dead_step(h0, h0, [999]), fus_step, side_step];
+  laws_err = loop i {
+    initial .ok = true;
+    while i < law_steps.len && ok;
+    step = law_steps[i] else #outOfBounds -> fus_step;
+    if !st_is_err(apply_law_step(st, step, 0, interner, ctx)) {
+      ok' = false;
+    };
+  }.ok;
+  df1 = domain_step(h0, h0, [2, 1], #boundsCheck, bad_lw);
+  df2 = domain_step(h0, h0, [999], #boundsCheck, bad_lw);
+  laws_err
+    && df_is_err(incremental_verify_domain_fact(st, df1, #boundsCheck, bad_lw, 0))
+    && df_is_err(incremental_verify_domain_fact(st, df2, #boundsCheck, bad_lw, 0))
+}
+
+/// Verifies all four `init_func_tier1` disqualification cases set `func_tier1_ok[0] == false`.
+local check_inc2_tier1_fallbacks(f0: SymId, interner: StringInterner) -> bool = loop kind {
+  initial .ok = true;
+  while kind < 4 && ok;
+  (t1, id2, rf2, pf2) = tb_func(tb_new(), f0, [f_int()], true);
+  t2 = tb_entry(t1, id2);
+  p0 = get_int(pf2, 0, 0);
+  (t3, _, z0) = tb_const(t2, rf2, #int(0), f_int());
+  (t4, _, z1) = tb_const(t3, rf2, #int(1), f_int());
+  fn0_ef = edge_fact_typed(#func([], [#int]));
+  uf = f_map_int() with { alias = #unique };
+  t_end = if kind == 0 {
+    (a1, lr, _) = tb_region(t4, #lambda, []);
+    (a2, _, lv) = tb_prim(a1, lr, #add, [z0, z1], f_int());
+    a3 = tb_results(a2, lr, [lv]);
+    (a4, _, _) = tb_lambda(a3, rf2, lr, 0, 1, [], fn0_ef);
+    tb_results(a4, rf2, [p0])
+  } else if kind == 1 {
+    (a1, lr, _) = tb_region(t4, #lambda, []);
+    a2 = tb_results(a1, lr, [z0]);
+    (a3, _, _) = tb_lambda(a2, rf2, lr, 0, 1, [], fn0_ef);
+    tb_results(a3, rf2, [p0])
+  } else if kind == 2 {
+    (a1, _, mv) = tb_prim(t4, rf2, #mapMake, [], uf);
+    (a2, _, l1) = tb_prim(a1, rf2, #mapLen, [mv], f_int());
+    (a3, _, l2) = tb_prim(a2, rf2, #mapLen, [mv], f_int());
+    (a4, _, s) = tb_prim(a3, rf2, #add, [l1, l2], f_int());
+    tb_results(a4, rf2, [s])
+  } else {
+    (a1, lr, lp) = tb_region(t4, #lambda, [uf]);
+    lp0 = get_int(lp, 0, 0);
+    (a2, _, l1) = tb_prim(a1, lr, #mapLen, [lp0], f_int());
+    (a3, _, l2) = tb_prim(a2, lr, #mapLen, [lp0], f_int());
+    (a4, _, s) = tb_prim(a3, lr, #add, [l1, l2], f_int());
+    a5 = tb_results(a4, lr, [s]);
+    fn_m = edge_fact_typed(#func([#map(#int, #int)], [#int]));
+    (a6, _, _) = tb_lambda(a5, rf2, lr, 1, 1, [], fn_m);
+    tb_results(a6, rf2, [p0])
+  };
+  mf2 = tb_finish(t_end);
+  (hf2, h_ok) = hash_mod_ok(mf2, interner);
+  stf2 = incremental_new(mf2, hf2, interner);
+  if !t_end.ok || !h_ok || get_bool(stf2.func_tier1_ok, 0, true) {
+    ok' = false;
+  };
+}.ok;
+
+/// Exercises Tier-1, bad-anchor, borrowed-Unique, dead-use, Tier-2 Gamma, dead Gamma, and Tier-3 commits.
+local check_inc2_commits(fx: Inc2Fixture, h0: Digest, interner: StringInterner) -> bool {
+  st1 = incremental_new(fx.m, h0, interner);
+  b1_0 = replay_batch_new(st1.module, [fx.unr_n, fx.live_n], [fx.unr_n, fx.live_n], [0, 1]);
+  site1 = emit_site_before(fx.r0, fx.live_n, sp());
+  em1 = replay_batch_emit_prim(b1_0, st1.module, site1, #add, [fx.c1, fx.c0], f_int());
+  b1 = replay_batch_mark_dead(
+    replay_batch_mark_dead(
+      replay_batch_substitute(replay_batch_substitute(em1.batch, fx.unr_v, fx.c0), fx.live_v, em1.vid),
+      fx.unr_n,
+    ),
+    fx.live_n,
+  );
+  ok_t1 = st_is_ok(commit_batch(st1 with { module = em1.module }, b1, #deadPruning, 0, interner));
+  st_bi = incremental_new(fx.m, h0, interner);
+  em_bi = replay_batch_emit_const(
+    replay_batch_new(st_bi.module, [fx.unr_use], [fx.unr_use], [0]),
+    st_bi.module,
+    emit_site_before(fx.r0, 999, sp()),
+    #int(0),
+    f_int(),
+  );
+  st_bi1 = st_bi with { module = em_bi.module };
+  err_bi = st_is_err(commit_batch(st_bi1, em_bi.batch, #deadPruning, 0, interner));
+  st_u = incremental_new(fx.m, h0, interner);
+  em_u = replay_batch_emit_prim(
+    replay_batch_new(st_u.module, [fx.unr_use], [fx.unr_use], [0]),
+    st_u.module,
+    emit_site_before(fx.r0, fx.unr_use, sp()),
+    #mapLen,
+    [fx.p0_1],
+    f_int(),
+  );
+  ok_u = match commit_batch(st_u with { module = em_u.module }, em_u.batch, #deadPruning, 0, interner) {
+    #err(_) -> false,
+    #ok(stu1) -> {
+      mat = incremental_materialize_compacted(stu1);
+      (hm, hm_ok) = hash_mod_ok(mat.module, interner);
+      hm_ok && digest_eq(stu1.current_digest, hm)
+    },
+  };
+  st_d = incremental_new(fx.m, h0, interner);
+  b_d = replay_batch_mark_dead(replay_batch_new(st_d.module, [fx.c0_n], [fx.c0_n], [0]), fx.c0_n);
+  err_d = st_is_err(commit_batch(st_d, b_d, #deadPruning, 0, interner));
+  st_bt = incremental_new(fx.m, h0, interner);
+  b_bt = replay_batch_mark_dead(replay_batch_new(st_bt.module, [fx.bt_dead], [fx.bt_dead], [0]), fx.bt_dead);
+  ok_bt = st_is_ok(commit_batch(st_bt, b_bt, #deadPruning, 0, interner));
+  st_g = incremental_new(fx.m, h0, interner);
+  b_g = replay_batch_mark_dead(
+    replay_batch_substitute(replay_batch_new(st_g.module, [fx.gn], [fx.gn], [0]), fx.g0, fx.p0_1),
+    fx.gn,
+  );
+  ok_g = st_is_ok(commit_batch(st_g, b_g, #deadPruning, 0, interner));
+  st_3 = incremental_new(fx.m, h0, interner);
+  b_3 = replay_batch_mark_dead(
+    replay_batch_mark_dead(
+      replay_batch_new(st_3.module, [fx.unr_use, fx.f1_c], [fx.unr_use, fx.f1_c], [0, 1]),
+      fx.unr_use,
+    ),
+    fx.f1_c,
+  );
+  ok_3 = st_is_ok(commit_batch(st_3, b_3, #deadPruning, 0, interner));
+  cert_e = VerifyCert(initial_addr: h0, final_addr: h0, steps: []);
+  ok_empty = match replay_law_cert(fx.m, fx.m, cert_e, interner, law_replay_context_strict()) {
+    #ok(_) -> true,
+    #err(_) -> false,
+  };
+  ok_t1 && err_bi && ok_u && err_d && ok_bt && ok_g && ok_3 && ok_empty
+}
+
+/// Exercises incremental initialization fallbacks and all three commit tiers.
+cov_incremental_init_fallbacks_and_all_three_commit_tiers() -> bool {
+  map_err = match map_invalid_zir_ok(#err(#funcOutOfBounds(0, 0)), 0) { #ok -> false, #err(_) -> true };
+  (i1, f0) = interner_intern(interner_new(), "inc_f0");
+  (i2, f1) = interner_intern(i1, "inc_f1");
+  (interner, fld) = interner_intern(i2, "fld");
+  fx = build_inc2_fixture(f0, f1);
+  (h0, h0_ok) = hash_mod_ok(fx.m, interner);
+  map_err
+    && fx.ok
+    && h0_ok
+    && check_inc2_part1(interner, f0, f1, fld)
+    && check_inc2_error_steps(fx.m, h0, interner)
+    && check_inc2_tier1_fallbacks(f0, interner)
+    && check_inc2_commits(fx, h0, interner)
+}
+
+/// Runs one deferred-tier dead-pruning check for either `#parBool` or `#direct` call.
+local check_deferred_case(use_parbool: bool) -> bool {
+  (i1, s_pb) = interner_intern(interner_new(), "pb");
+  (i2, s_id) = interner_intern(i1, "id");
+  (interner, s_main) = interner_intern(i2, "main");
+  (t0, root, out) = if use_parbool {
+    (a1, fid, r, _) = tb_func(tb_new(), s_pb, [], true);
+    a2 = tb_entry(a1, fid);
+    (a3, b0, _) = tb_region(a2, #parBoolBranch, []);
+    (a4, b1, _) = tb_region(a3, #parBoolBranch, []);
+    (a5, _, pv) = tb_par_bool(a4, r, #and, false, [], [b0, b1], f_bool());
+    (a6, _, tv0) = tb_const(a5, b0, #bool(true), f_bool());
+    a7 = tb_results(a6, b0, [tv0]);
+    (a8, _, tv1) = tb_const(a7, b1, #bool(false), f_bool());
+    (tb_results(a8, b1, [tv1]), r, pv)
+  } else {
+    (a1, id_f, id_r, id_p) = tb_func(tb_new(), s_id, [f_int()], false);
+    a2 = tb_results(a1, id_r, [get_int(id_p, 0, 0)]);
+    (a3, fid, r, ps) = tb_func(a2, s_main, [f_int()], true);
+    a4 = tb_entry(a3, fid);
+    (a5, _, cv) = tb_apply(a4, r, #direct(id_f), [get_int(ps, 0, 0)], [f_int()]);
+    (a5, r, get_int(cv, 0, 0))
+  };
+  (t1, d0, _) = tb_const(t0, root, #int(2), f_int());
+  (t2, d1, _) = tb_const(t1, root, #int(3), f_int());
+  (t3, d2, _) = tb_const(t2, root, #int(4), f_int());
+  t4 = tb_results(t3, root, [out]);
+  before = tb_finish(t4);
+  (hb, hb_ok) = hash_mod_ok(before, interner);
+  dead_rev = [d2, d1, d0];
+  ctx = law_replay_context_strict();
+  ran = loop i {
+    initial .st = incremental_new(before, hb, interner);
+    initial .ok = t4.ok && hb_ok;
+    while i < 3 && ok;
+    raw_id = get_int(dead_rev, i, 0);
+    cid = if i > 0 && use_parbool then raw_id - 2 else raw_id;
+    match apply_law_step(st, dead_step(digest_zero(), digest_zero(), [cid]), i, interner, ctx) {
+      #err(_) -> {
+        ok' = false;
+      },
+      #ok(st1) -> {
+        st' = st1;
+      },
+    };
+  };
+  def_ok = ran.ok && ran.st.tier3_commits == 0 && ran.st.digest_deferred;
+  mat = incremental_materialize_compacted(ran.st);
+  (exp, exp_ok) = hash_mod_ok(mat.module, interner);
+  fin_ok = match incremental_finish(mat.state, exp, 3, interner) {
+    #err(_) -> false,
+    #ok(st_fin) -> !st_fin.digest_deferred,
+  };
+  def_ok && exp_ok && fin_ok
+}
+
+/// Verifies deferred-digest commits avoid Tier-3 compaction on direct calls and `#parBool`.
+deferred_tier_direct_call_and_parbool_zero_tier3_commits() -> bool = check_deferred_case(false)
+  && check_deferred_case(true);
+
+/// Runs all `r3_cov_inc2_tests` cases and returns a 2-bit passing bitmask (`3` when all pass).
+run_r3_cov_inc2_tests() -> int = bitOr(
+  bit_if(cov_incremental_init_fallbacks_and_all_three_commit_tiers(), 0),
+  bit_if(deferred_tier_direct_call_and_parbool_zero_tier3_commits(), 1),
+);

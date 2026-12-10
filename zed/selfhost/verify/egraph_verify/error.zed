@@ -1,0 +1,78 @@
+//! Verification report and fail-closed error types for `verify.egraph_verify`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/error.rs 1-to-1.
+
+import hash.digest.{Digest};
+
+import verify.cert_error.{CertError};
+
+import verify.grade.{Grade};
+
+import verify.trace_order_error.{TraceOrderError};
+
+/// Verification report returned by `verify_egraph_cert`.
+struct EGraphVerifyReport {
+  grade: Grade,
+  cert_digest: Digest,
+  initial_term_digest: Digest,
+  final_term_digest: Digest,
+  verified_steps: int,
+  root_is_secret: bool,
+  root_has_wipe: bool,
+  root_is_float: bool,
+}
+
+/// Combined verification report returned by `verify_egraph_cert_with_trace_order`.
+struct EGraphTraceVerifyReport {
+  grade: Grade,
+  egraph: EGraphVerifyReport,
+  before_trace_digest: Digest,
+  after_trace_digest: Digest,
+  preserved_version_count: int,
+}
+
+/// Limit-exceeded error payload.
+struct LimitErr { field: Utf8String, count: int, limit: int }
+
+/// Endpoint-mismatch error payload.
+struct EndpointErr { expected_lhs: int, expected_rhs: int, got_lhs: int, got_rhs: int }
+
+/// Step-level pair error payload `(step, lhs, rhs)`.
+struct StepPairErr { step: int, lhs: int, rhs: int }
+
+/// Rule-mismatch error payload `(step, rule_id, lhs, rhs)`.
+struct RuleMismatchErr { step: int, rule_id: int, lhs: int, rhs: int }
+
+/// Fail-closed errors returned during `EGraphCert` decoding, replay, or trace checking.
+///
+/// Mirrors `crates/zed-verify/src/egraph_verify/error.rs::EGraphVerifyError` 1-to-1 across all 30 variants.
+type EGraphVerifyError = #egCodec(CertError)
+  | #egNonCanonicalRat(int)
+  | #egNonCanonicalFloat(int)
+  | #egDigestMismatch
+  | #egLimitExceeded(LimitErr)
+  | #egUnauthorizedLawFlags(int, int)
+  | #egInvalidTermId(int, int)
+  | #egMalformedTermArena(int)
+  | #egNonCanonicalSecretTable(Utf8String)
+  | #egEndpointMismatch(EndpointErr)
+  | #egUnknownRule(int, int)
+  | #egRuleMismatch(RuleMismatchErr)
+  | #egInvalidReflexivity(StepPairErr)
+  | #egInvalidConstantFold(StepPairErr)
+  | #egInvalidAcCanonicalize(StepPairErr)
+  | #egInvalidCongruence(StepPairErr)
+  | #egInvalidChain(StepPairErr)
+  | #egSecretViolation(StepPairErr)
+  | #egWipeElisionViolation(StepPairErr)
+  | #egFloatTaintViolation(StepPairErr)
+  | #egMissingTraceWitness
+  | #egTraceOrderFailed(Utf8String, TraceOrderError)
+  | #egTraceDigestMismatch(Utf8String)
+  | #egInvalidPreservedVersions(int)
+  | #egVersionRankMismatch(int, int)
+  | #egNonCanonicalVarSortTable
+  | #egSortMismatch(StepPairErr)
+  | #egTotalityViolation(StepPairErr)
+  | #egNonFiniteFloatViolation(StepPairErr)
+  | #egModuleBindingMismatch(Utf8String);

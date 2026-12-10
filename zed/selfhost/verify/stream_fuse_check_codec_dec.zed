@@ -1,0 +1,343 @@
+//! Bounded canonical binary decoder for [StreamFuseCert] (`KIND_STREAM_FUSE_CERT = 5`).
+//!
+//! Mirrors: crates/zed-verify/src/stream_fuse_check_codec.rs
+//!
+//! Enforces strict anti-OOM bounds (`MIN_STEP_ENCODED_BYTES = 67`, `MAX_STREAM_FUSE_STEPS = 65536`,
+//! `MAX_FUSED_CHAIN_STEPS = 4096`), exact tag validation, `u16` scope range checking, and zero trailing
+//! bytes.
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{
+  Reader,
+  reader_byte,
+  reader_count_min,
+  reader_digest,
+  reader_finish,
+  reader_header,
+  reader_new,
+  reader_offset,
+  reader_u32v,
+  reader_uvarint,
+};
+
+import verify.stream_fuse_check_codec.{
+  read_stream_bool,
+  read_stream_opt_stage,
+  read_stream_opt_witness,
+  read_stream_order_tag,
+};
+
+import verify.stream_fuse_check_types.{
+  ElideDistinctStep,
+  OneSidedJoinStep,
+  PushPullFuseStep,
+  ShareArrangementStep,
+  StreamFuseCert,
+  StreamFuseStep,
+  StreamFuseStepKind,
+  kind_stream_fuse_cert,
+  max_fused_chain_steps,
+  max_stream_fuse_steps,
+};
+
+/// Result of [decode_stream_fuse_cert].
+///
+/// ## Variants
+/// - [#ok(StreamFuseCert)]: canonically decoded certificate.
+/// - [#err(CertError)]: structural, tag, range, bound, or EOF decoding failure.
+type DecodeStreamFuseCertRes = #ok(StreamFuseCert) | #err(CertError);
+
+/// Decoded [StreamFuseStepKind] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [kind]: decoded step witness payload.
+/// - [reader]: advanced reader.
+local struct ReadStepKind { kind: StreamFuseStepKind, reader: Reader }
+
+/// Result of [read_step_kind].
+local type ReadStepKindRes = #ok(ReadStepKind) | #err(CertError);
+
+/// Decoded [StreamFuseStep] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [step]: decoded chained step.
+/// - [reader]: advanced reader.
+local struct ReadFuseStep { step: StreamFuseStep, reader: Reader }
+
+/// Result of [read_step].
+local type ReadFuseStepRes = #ok(ReadFuseStep) | #err(CertError);
+
+/// Minimum encoded byte size of one [StreamFuseStep] (`2` digests + kind tag + `2` varints).
+///
+/// ## Returns
+/// Integer constant `67`.
+local min_step_encoded_bytes() -> int = 67;
+
+/// Decodes a `#shareArrangement` payload after tag byte `0`.
+///
+/// ## Params
+/// - [r]: reader positioned at `duplicate_stage`.
+///
+/// ## Returns
+/// `#ok(ReadStepKind)` or `#err(CertError)`.
+local read_share_arrangement(r: Reader) -> ReadStepKindRes = match reader_u32v(r) {
+  #err(e) -> #err(e),
+  #ok(dup) -> match reader_u32v(dup.reader) {
+    #err(e) -> #err(e),
+    #ok(can) -> match reader_digest(can.reader) {
+      #err(e) -> #err(e),
+      #ok(ak) -> match reader_u32v(ak.reader) {
+        #err(e) -> #err(e),
+        #ok(reg) -> {
+          scope_off = reader_offset(reg.reader);
+          match reader_uvarint(reg.reader) {
+            #err(e) -> #err(e),
+            #ok(sc) -> if sc.val > 65535 { #err(#varintOutOfRange(scope_off)) } else {
+              match read_stream_order_tag(sc.reader) {
+                #err(e) -> #err(e),
+                #ok(ord) -> #ok(
+                  ReadStepKind(
+                    kind: #shareArrangement(
+                      ShareArrangementStep(
+                        duplicate_stage: dup.val,
+                        canonical_stage: can.val,
+                        arrangement_key: ak.digest,
+                        region_id: reg.val,
+                        scope: sc.val,
+                        order: ord.order,
+                      ),
+                    ),
+                    reader: ord.reader,
+                  ),
+                ),
+              }
+            },
+          }
+        },
+      },
+    },
+  },
+};
+
+/// Decodes a `#oneSidedJoin` payload after tag byte `1`.
+///
+/// ## Params
+/// - [r]: reader positioned at `join_stage`.
+///
+/// ## Returns
+/// `#ok(ReadStepKind)` or `#err(CertError)`.
+local read_one_sided_join(r: Reader) -> ReadStepKindRes = match reader_u32v(r) {
+  #err(e) -> #err(e),
+  #ok(js) -> match read_stream_bool(js.reader) {
+    #err(e) -> #err(e),
+    #ok(semi) -> match reader_u32v(semi.reader) {
+      #err(e) -> #err(e),
+      #ok(eph) -> match reader_u32v(eph.reader) {
+        #err(e) -> #err(e),
+        #ok(idx_arr) -> match read_stream_opt_stage(idx_arr.reader) {
+          #err(e) -> #err(e),
+          #ok(elim) -> #ok(
+            ReadStepKind(
+              kind: #oneSidedJoin(
+                OneSidedJoinStep(
+                  join_stage: js.val,
+                  is_semijoin: semi.val,
+                  ephemeral_stream: eph.val,
+                  indexed_arrangement: idx_arr.val,
+                  eliminated_arrangement: elim.stage,
+                ),
+              ),
+              reader: elim.reader,
+            ),
+          ),
+        },
+      },
+    },
+  },
+};
+
+/// Decodes a `#elideDistinct` payload after tag byte `2`.
+///
+/// ## Params
+/// - [r]: reader positioned at `distinct_stage`.
+///
+/// ## Returns
+/// `#ok(ReadStepKind)` or `#err(CertError)`.
+local read_elide_distinct(r: Reader) -> ReadStepKindRes = match reader_u32v(r) {
+  #err(e) -> #err(e),
+  #ok(ds) -> match reader_u32v(ds.reader) {
+    #err(e) -> #err(e),
+    #ok(up) -> match read_stream_opt_stage(up.reader) {
+      #err(e) -> #err(e),
+      #ok(ws) -> match read_stream_opt_witness(ws.reader) {
+        #err(e) -> #err(e),
+        #ok(wit) -> #ok(
+          ReadStepKind(
+            kind: #elideDistinct(
+              ElideDistinctStep(
+                distinct_stage: ds.val,
+                upstream_stage: up.val,
+                witness_stage: ws.stage,
+                witness: wit.witness,
+              ),
+            ),
+            reader: wit.reader,
+          ),
+        ),
+      },
+    },
+  },
+};
+
+/// Decodes a `#pushPullFuse` payload after tag byte `3`, enforcing `MAX_FUSED_CHAIN_STEPS`.
+///
+/// ## Params
+/// - [r]: reader positioned at `stage_ids` length varint.
+///
+/// ## Returns
+/// `#ok(ReadStepKind)` or `#err(CertError)`.
+local read_push_pull_fuse(r: Reader) -> ReadStepKindRes {
+  count_off = reader_offset(r);
+  match reader_count_min(r, 1) {
+    #err(e) -> #err(e),
+    #ok(cnt) -> if cnt.val > max_fused_chain_steps() { #err(#lengthExceedsInput(count_off, cnt.val)) } else {
+      st = loop i {
+        initial .cur = cnt.reader;
+        initial .ids: [int] = [];
+        initial .err: #ok | #err(CertError) = #ok;
+        while i < cnt.val && match err { #ok -> true, _ -> false };
+        match reader_u32v(cur) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(sr) -> {
+            cur' = sr.reader;
+            ids' = ids.push(sr.val);
+          },
+        };
+      };
+      match st.err {
+        #err(e) -> #err(e),
+        #ok -> match read_stream_bool(st.cur) {
+          #err(e) -> #err(e),
+          #ok(htf) -> #ok(
+            ReadStepKind(
+              kind: #pushPullFuse(PushPullFuseStep(stage_ids: st.ids, has_terminal_fold: htf.val)),
+              reader: htf.reader,
+            ),
+          ),
+        },
+      }
+    },
+  }
+}
+
+/// Decodes one [StreamFuseStepKind] discriminant and payload from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadStepKind)` or `#err(CertError)`.
+local read_step_kind(r: Reader) -> ReadStepKindRes {
+  tag_off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> if tb.val == 0 { read_share_arrangement(tb.reader) } else if tb.val == 1 {
+      read_one_sided_join(tb.reader)
+    } else if tb.val == 2 { read_elide_distinct(tb.reader) } else if tb.val == 3 {
+      read_push_pull_fuse(tb.reader)
+    } else { #err(#invalidTag(tag_off, tb.val)) },
+  }
+}
+
+/// Decodes one [StreamFuseStep] (`kind`, `before_chain_digest`, `after_chain_digest`) from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadFuseStep)` or `#err(CertError)`.
+local read_step(r: Reader) -> ReadFuseStepRes = match read_step_kind(r) {
+  #err(e) -> #err(e),
+  #ok(kr) -> match reader_digest(kr.reader) {
+    #err(e) -> #err(e),
+    #ok(bd) -> match reader_digest(bd.reader) {
+      #err(e) -> #err(e),
+      #ok(ad) -> #ok(
+        ReadFuseStep(
+          step: StreamFuseStep(kind: kr.kind, before_chain_digest: bd.digest, after_chain_digest: ad.digest),
+          reader: ad.reader,
+        ),
+      ),
+    },
+  },
+};
+
+/// Decodes a canonical [StreamFuseCert] byte array with strict anti-OOM bounds.
+///
+/// ## Params
+/// - [bytes]: encoded byte buffer (`0..=255`).
+///
+/// ## Returns
+/// `#ok(StreamFuseCert)` or `#err(CertError)` on malformed, truncated, non-canonical, oversized, or
+/// trailing-byte input.
+decode_stream_fuse_cert(bytes: [int]) -> DecodeStreamFuseCertRes = match reader_header(
+  reader_new(bytes),
+  kind_stream_fuse_cert(),
+) {
+  #err(e) -> #err(e),
+  #ok(r1) -> match reader_digest(r1) {
+    #err(e) -> #err(e),
+    #ok(bd) -> match reader_digest(bd.reader) {
+      #err(e) -> #err(e),
+      #ok(ad) -> match reader_digest(ad.reader) {
+        #err(e) -> #err(e),
+        #ok(fd) -> {
+          count_off = reader_offset(fd.reader);
+          match reader_count_min(fd.reader, min_step_encoded_bytes()) {
+            #err(e) -> #err(e),
+            #ok(cnt) -> if cnt.val > max_stream_fuse_steps() {
+              #err(#lengthExceedsInput(count_off, cnt.val))
+            } else {
+              st = loop i {
+                initial .cur = cnt.reader;
+                initial .steps: [StreamFuseStep] = [];
+                initial .err: #ok | #err(CertError) = #ok;
+                while i < cnt.val && match err { #ok -> true, _ -> false };
+                match read_step(cur) {
+                  #err(e) -> {
+                    err' = #err(e);
+                  },
+                  #ok(sr) -> {
+                    cur' = sr.reader;
+                    steps' = steps.push(sr.step);
+                  },
+                };
+              };
+              match st.err {
+                #err(e) -> #err(e),
+                #ok -> match reader_digest(st.cur) {
+                  #err(e) -> #err(e),
+                  #ok(cd) -> match reader_finish(cd.reader) {
+                    #err(e) -> #err(e),
+                    #ok -> #ok(
+                      StreamFuseCert(
+                        before_digest: bd.digest,
+                        after_digest: ad.digest,
+                        final_chain_digest: fd.digest,
+                        steps: st.steps,
+                        cert_digest: cd.digest,
+                      ),
+                    ),
+                  },
+                },
+              }
+            },
+          }
+        },
+      },
+    },
+  },
+};

@@ -1,0 +1,356 @@
+//! Whole-module `O(V + E)` summary for horizontal fusion barrier and dominance replay.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/replay_horiz.rs
+//!
+//! Mirrors `HorizFrame`, `HorizDfs`, `ModuleHorizSummary`, `find_root_regions`, `record_use`, and
+//! `dfs_region_tree` from `crates/zed-verify/src/fuse_check/replay_horiz.rs`. Optional `NodeId`s are stored
+//! as `-1`, and the Rust `usize::MAX` "no position" sentinel is [no_pos].
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import num.int.{I64_MAX};
+
+import verify.fuse_check.guards.{is_node_directly_impure};
+
+import verify.fuse_check.index_base.{collect_child_regions, node_ins};
+
+import verify.fuse_check.zir_eq.{region_empty};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir.{ZirModule};
+
+/// Explicit DFS work item mirroring `replay_horiz::HorizFrame`.
+///
+/// ## Variants
+/// - [#enterRegion]: `(rid)` enter a region once.
+/// - [#stepRegion]: `(rid, pos)` visit the node at `pos`, or finish the region when `pos` is past the end.
+/// - [#exitNode]: `(rid, nid, child_start, child_len)` fold child-region impurity into a nested node.
+type HorizFrame = #enterRegion(int) | #stepRegion(int, int) | #exitNode(int, int, int, int);
+
+/// DFS state mirroring `replay_horiz::HorizDfs` (the scratch child list is a local value here).
+///
+/// ## Fields
+/// - [visited]: Per-region visit flag.
+/// - [active_pos]: Per-region position of the node being visited, or [no_pos].
+/// - [earliest_use]: Per-value earliest use position in its defining region, or [no_pos].
+/// - [node_impure]: Per-node first impure barrier `NodeId` (self or nested), or `-1`.
+/// - [region_impure]: Per-region first impure barrier `NodeId`, or `-1`.
+/// - [child_pool]: Child-region stack shared by pending [#exitNode] frames.
+/// - [stack]: Pending [HorizFrame]s.
+struct HorizDfs {
+  visited: [bool],
+  active_pos: [int],
+  earliest_use: [int],
+  node_impure: [int],
+  region_impure: [int],
+  child_pool: [int],
+  stack: [HorizFrame],
+}
+
+/// Module summary mirroring `replay_horiz::ModuleHorizSummary`.
+///
+/// ## Fields
+/// - [earliest_use]: Per-value earliest use position, or [no_pos].
+/// - [node_impure]: Per-node first impure barrier `NodeId`, or `-1`.
+/// - [barrier_prefixes]: Per-region prefix count of impure nodes (valid where [has_prefix] holds).
+/// - [has_prefix]: Per-region flag marking a built prefix.
+struct ModuleHorizSummary {
+  earliest_use: [int],
+  node_impure: [int],
+  barrier_prefixes: [[int]],
+  has_prefix: [bool],
+}
+
+/// "No position" sentinel standing in for Rust `usize::MAX`; it exceeds every real position.
+///
+/// ## Returns
+/// `9223372036854775807`.
+no_pos() -> int = I64_MAX;
+
+/// Builds the module summary with one DFS over every root region tree.
+///
+/// Mirrors `ModuleHorizSummary::build`.
+///
+/// ## Params
+/// - [m]: Pre-fusion [ZirModule].
+///
+/// ## Returns
+/// [ModuleHorizSummary] with no barrier prefixes built yet.
+horiz_summary_build(m: ZirModule) -> ModuleHorizSummary {
+  nr = m.regions.len;
+  d0 = HorizDfs(
+    visited: fill_bools(nr, false),
+    active_pos: fill_ints(nr, no_pos()),
+    earliest_use: fill_ints(m.values.len, no_pos()),
+    node_impure: fill_ints(m.nodes.len, -1),
+    region_impure: fill_ints(nr, -1),
+    child_pool: [],
+    stack: [],
+  );
+  roots = find_root_regions(m, nr);
+  d = loop i {
+    initial st = d0;
+    while i < roots.len;
+    st' = dfs_region_tree(m, get_int(roots, i, -1), st);
+    st
+  };
+  empty_prefixes: [[int]] = [];
+  ModuleHorizSummary(
+    earliest_use: d.earliest_use,
+    node_impure: d.node_impure,
+    barrier_prefixes: loop i {
+      initial ps = empty_prefixes;
+      while i < nr;
+      ps' = ps.push([]);
+      ps
+    },
+    has_prefix: fill_bools(nr, false),
+  )
+}
+
+/// Builds the impure-node prefix count of region [rid] once.
+///
+/// Mirrors `ModuleHorizSummary::ensure_prefix`: `prefix[k]` counts impure nodes among the first `k` nodes.
+///
+/// ## Params
+/// - [s]: Current summary.
+/// - [m]: Pre-fusion [ZirModule].
+/// - [rid]: `RegionId`.
+///
+/// ## Returns
+/// Summary with the prefix of [rid] built.
+horiz_ensure_prefix(s: ModuleHorizSummary, m: ZirModule, rid: int) -> ModuleHorizSummary = if rid < 0
+  || rid >= s.has_prefix.len
+  || get_bool(s.has_prefix, rid, true) { s } else {
+  nodes = (m.regions[rid] else #outOfBounds -> region_empty()).nodes;
+  prefix = loop i {
+    initial out = [0];
+    initial running = 0;
+    while i < nodes.len;
+    // A node counts as a barrier when it or anything nested inside it is impure.
+    nxt = if get_int(s.node_impure, get_int(nodes, i, -1), -1) >= 0 then running + 1 else running;
+    running' = nxt;
+    out' = out.push(nxt);
+    out
+  };
+  s with {
+    barrier_prefixes = s.barrier_prefixes.set(rid, prefix) else #outOfBounds -> [],
+    has_prefix = set_bool(s.has_prefix, rid, true),
+  }
+};
+
+/// Returns the first impure barrier strictly between positions [pos_a] and [pos_b] of region [rid].
+///
+/// Mirrors `ModuleHorizSummary::first_barrier_between`: the prefix sum answers "no barrier" in `O(1)`; the
+/// node scan runs only to report the exact barrier.
+///
+/// ## Params
+/// - [s]: Summary with the prefix of [rid] built.
+/// - [m]: Pre-fusion [ZirModule].
+/// - [rid]: `RegionId`.
+/// - [pos_a]: First position.
+/// - [pos_b]: Second position.
+///
+/// ## Returns
+/// Barrier `NodeId`, or `-1` when none.
+horiz_first_barrier_between(
+  s: ModuleHorizSummary,
+  m: ZirModule,
+  rid: int,
+  pos_a: int,
+  pos_b: int,
+) -> int = if !get_bool(s.has_prefix, rid, false) { -1 } else {
+  prefix = s.barrier_prefixes[rid] else #outOfBounds -> [];
+  lo = if pos_a <= pos_b then pos_a else pos_b;
+  hi = if pos_a <= pos_b then pos_b else pos_a;
+  if get_int(prefix, lo + 1, 0) == get_int(prefix, hi, 0) { -1 } else {
+    nodes = (m.regions[rid] else #outOfBounds -> region_empty()).nodes;
+    // `nodes.get(lo + 1..hi)` is empty unless the range is in bounds.
+    if lo + 1 > hi || hi > nodes.len { -1 } else {
+      loop i {
+        initial found = -1;
+        while lo + 1 + i < hi && found < 0;
+        found' = get_int(s.node_impure, get_int(nodes, lo + 1 + i, -1), -1);
+        found
+      }
+    }
+  }
+};
+
+/// Earliest use position of [vid], or [no_pos] when unused or out of range.
+///
+/// ## Params
+/// - [s]: Module summary.
+/// - [vid]: `ValueId`.
+///
+/// ## Returns
+/// Earliest use position.
+horiz_earliest_use(s: ModuleHorizSummary, vid: int) -> int = get_int(s.earliest_use, vid, no_pos());
+
+/// Returns every region that is not a child region of any node, in ascending order.
+///
+/// ## Params
+/// - [m]: Pre-fusion [ZirModule].
+/// - [nr]: Region count.
+///
+/// ## Returns
+/// Root `RegionId`s.
+local find_root_regions(m: ZirModule, nr: int) -> [int] {
+  has_parent = loop nid {
+    initial hp = fill_bools(nr, false);
+    while nid < m.nodes.len;
+    children = collect_child_regions(m, nid);
+    hp' = loop j {
+      initial h = hp;
+      while j < children.len;
+      h' = set_bool(h, get_int(children, j, -1), true);
+      h
+    };
+    hp
+  };
+  loop i {
+    initial out = [];
+    while i < nr;
+    out' = if get_bool(has_parent, i, true) then out else out.push(i);
+    out
+  }
+}
+
+/// Lowers the earliest-use slot of [iv] to the active position of its defining region.
+///
+/// ## Params
+/// - [m]: Pre-fusion [ZirModule].
+/// - [active_pos]: Per-region active position.
+/// - [earliest_use]: Per-value earliest use.
+/// - [iv]: Used `ValueId`.
+///
+/// ## Returns
+/// Updated earliest-use table.
+local record_use(m: ZirModule, active_pos: [int], earliest_use: [int], iv: int) -> [int] = if iv < 0
+  || iv >= m.values.len { earliest_use } else {
+  vr = match m.values[iv] else #outOfBounds -> #none { #none -> -1, vd -> vd.region };
+  p = get_int(active_pos, vr, no_pos());
+  if p < get_int(earliest_use, iv, no_pos()) then set_int(earliest_use, iv, p) else earliest_use
+};
+
+/// Runs the explicit-stack DFS from region [root].
+///
+/// Mirrors `replay_horiz::dfs_region_tree`.
+///
+/// ## Params
+/// - [m]: Pre-fusion [ZirModule].
+/// - [root]: Root `RegionId`.
+/// - [dfs]: Current [HorizDfs].
+///
+/// ## Returns
+/// Updated [HorizDfs] with an empty stack.
+local dfs_region_tree(m: ZirModule, root: int, dfs: HorizDfs) -> HorizDfs = loop {
+  initial st = dfs with { stack = dfs.stack.push(#enterRegion(root)) };
+  match st.stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, fr) -> {
+      st' = dfs_frame(m, st with { stack = rest }, fr);
+    },
+  };
+  st
+};
+
+/// Processes one [HorizFrame].
+///
+/// ## Params
+/// - [m]: Pre-fusion [ZirModule].
+/// - [d]: Current [HorizDfs] with [fr] already popped.
+/// - [fr]: Frame to process.
+///
+/// ## Returns
+/// Updated [HorizDfs].
+local dfs_frame(m: ZirModule, d: HorizDfs, fr: HorizFrame) -> HorizDfs = match fr {
+  #enterRegion(rid) -> if get_bool(d.visited, rid, true) { d } else {
+    d with { visited = set_bool(d.visited, rid, true), stack = d.stack.push(#stepRegion(rid, 0)) }
+  },
+  #stepRegion(rid, pos) -> match m.regions[rid] else #outOfBounds -> #none {
+    #none -> d,
+    reg -> if pos < reg.nodes.len { dfs_step_node(m, d, rid, pos, get_int(reg.nodes, pos, -1)) } else {
+      // Region results are used after every node of the region.
+      d1 = d with { active_pos = set_int(d.active_pos, rid, no_pos()) };
+      eu = loop i {
+        initial e = d1.earliest_use;
+        while i < reg.results.len;
+        e' = record_use(m, d1.active_pos, e, get_int(reg.results, i, -1));
+        e
+      };
+      d1 with { earliest_use = eu }
+    },
+  },
+  #exitNode(rid, nid, child_start, child_len) -> {
+    // The first impure child region (in child order) blames its barrier on the nested node.
+    child_impure = loop i {
+      initial ci = -1;
+      while i < child_len && ci < 0;
+      ci' = get_int(d.region_impure, get_int(d.child_pool, child_start + i, -1), -1);
+      ci
+    };
+    own = get_int(d.node_impure, nid, -1);
+    impure = if own >= 0 then own else child_impure;
+    ri = if get_int(d.region_impure, rid, 0) < 0 then set_int(
+      d.region_impure,
+      rid,
+      impure,
+    ) else d.region_impure;
+    d with {
+      child_pool = d.child_pool.slice(0, child_start),
+      node_impure = set_int(d.node_impure, nid, impure),
+      region_impure = ri,
+    }
+  },
+};
+
+/// Visits node [nid] at position [pos] of region [rid].
+///
+/// ## Params
+/// - [m]: Pre-fusion [ZirModule].
+/// - [d]: Current [HorizDfs].
+/// - [rid]: Enclosing `RegionId`.
+/// - [pos]: Position of [nid].
+/// - [nid]: Visited `NodeId`.
+///
+/// ## Returns
+/// Updated [HorizDfs] with follow-up frames pushed.
+local dfs_step_node(m: ZirModule, d: HorizDfs, rid: int, pos: int, nid: int) -> HorizDfs {
+  ap = set_int(d.active_pos, rid, pos);
+  ins = node_ins(m, nid);
+  eu = loop i {
+    initial e = d.earliest_use;
+    while i < ins.len;
+    e' = record_use(m, ap, e, get_int(ins, i, -1));
+    e
+  };
+  direct = if is_node_directly_impure(m, nid) then nid else -1;
+  d1 = d with {
+    active_pos = ap,
+    earliest_use = eu,
+    node_impure = set_int(d.node_impure, nid, direct),
+    stack = d.stack.push(#stepRegion(rid, pos + 1)),
+  };
+  children = collect_child_regions(m, nid);
+  if children.len == 0 {
+    // A leaf node sets the region barrier only when none is recorded yet.
+    if get_int(d1.region_impure, rid, 0) < 0 {
+      d1 with { region_impure = set_int(d1.region_impure, rid, direct) }
+    } else { d1 }
+  } else {
+    child_start = d1.child_pool.len;
+    st1 = d1.stack.push(#exitNode(rid, nid, child_start, children.len));
+    // Children are pushed in reverse so the first child is entered first.
+    st2 = loop j {
+      initial s = st1;
+      while j < children.len;
+      s' = s.push(#enterRegion(get_int(children, children.len - 1 - j, -1)));
+      s
+    };
+    d1 with { child_pool = d1.child_pool ++ children, stack = st2 }
+  }
+}

@@ -1,0 +1,118 @@
+//! Termination zir theta branches. Mirrors `crates/zed-verify/src/termination_zir_theta.rs`. Expands a
+//! tail-matched `Gamma` node `ginfo` by pushing child frames onto `work`.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_theta.rs
+
+import zir.arr.{get_int};
+
+import verify.termination_zir_arith.{zir_empty_region};
+
+import zir.ir.{Region, ZirModule};
+
+import verify.termination_zir_theta_leaf.{apply_pred_assumption};
+
+import verify.termination_zir_theta_maps.{bool_preds_get};
+
+import verify.termination_zir_theta_step.{add_unique_int, copy_val_state, theta_frame_with_locals};
+
+import verify.termination_zir_theta_types.{ThetaFrame};
+
+/// Metadata mapping one `Gamma` output `ValueId` back to its originating `Gamma` node.
+///
+/// ## Fields
+/// - [vid]: output SSA value identifier produced by the `Gamma`.
+/// - [nid]: originating `Gamma` `NodeId`.
+/// - [out_idx]: zero-based output position on that `Gamma`.
+/// - [pred]: selector predicate SSA value id (`inputs[0]`).
+/// - [fwd]: forwarded input SSA value ids (`inputs[1..]`).
+/// - [brs]: branch `RegionId`s sliced from `ZirModule.region_pool`.
+struct GammaOutEntry { vid: int, nid: int, out_idx: int, pred: int, fwd: [int], brs: [int] }
+
+/// Binds forwarded inputs [fwd] onto entry parameters of branch region [br] inside [frame].
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [frame]: parent `Theta` frame cloned for branch [br].
+/// - [br]: target branch `RegionId`.
+/// - [fwd]: forwarded input `ValueId`s from the enclosing `Gamma`.
+///
+/// ## Returns
+/// Child [ThetaFrame] positioned at [br] with forwarded parameter states copied.
+local bind_gamma_branch_params(module: ZirModule, frame: ThetaFrame, br: int, fwd: [int]) -> ThetaFrame {
+  child0 = ThetaFrame(
+    region: br,
+    guards: frame.guards,
+    fix_stops: frame.fix_stops,
+    models: frame.models,
+    slot_origin: frame.slot_origin,
+    slot_var: frame.slot_var,
+    next_var: frame.next_var,
+    arr_writes: frame.arr_writes,
+    arr_base: frame.arr_base,
+    monotone_vals: frame.monotone_vals,
+    bool_preds: frame.bool_preds,
+    val_alias: frame.val_alias,
+    local_vals: frame.local_vals,
+    outer_inv_vars: frame.outer_inv_vars,
+  );
+  if br >= 0 && br < module.regions.len {
+    def_reg = zir_empty_region();
+    br_reg = module.regions[br] else #outOfBounds -> def_reg;
+    loop p_idx {
+      initial .ch = child0;
+      while p_idx < br_reg.params.len;
+      p_vid = get_int(br_reg.params, p_idx, -1);
+      ch1 = theta_frame_with_locals(ch, add_unique_int(ch.local_vals, p_vid));
+      ch' = if p_idx < fwd.len { copy_val_state(ch1, get_int(fwd, p_idx, -1), p_vid) } else { ch1 };
+    }.ch
+  } else { child0 }
+}
+
+/// Expands a tail-matched `Gamma` node [ginfo] by pushing child frames onto [work].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_theta.rs::expand_theta_gamma`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [frame]: current `Theta` frame at the `Gamma` node.
+/// - [ginfo]: matched `Gamma` metadata.
+/// - [work]: active worklist stack.
+///
+/// ## Returns
+/// Extended worklist stack with all branch child frames pushed.
+expand_theta_gamma(
+  module: ZirModule,
+  frame: ThetaFrame,
+  ginfo: GammaOutEntry,
+  work: [ThetaFrame],
+) -> [ThetaFrame] {
+  pred = bool_preds_get(frame.bool_preds, ginfo.pred);
+  is_binary = ginfo.brs.len == 2;
+  loop idx {
+    initial .w = work;
+    while idx < ginfo.brs.len;
+    br = get_int(ginfo.brs, idx, -1);
+    child = bind_gamma_branch_params(module, frame, br, ginfo.fwd);
+    // For binary `Gamma`, branch `0` assumes `!pred` and branch `1` assumes `pred`.
+    final_child = if is_binary {
+      ap = apply_pred_assumption(pred, idx == 1, child.guards, child.fix_stops);
+      ThetaFrame(
+        region: child.region,
+        guards: ap.guards,
+        fix_stops: ap.fix_stops,
+        models: child.models,
+        slot_origin: child.slot_origin,
+        slot_var: child.slot_var,
+        next_var: child.next_var,
+        arr_writes: child.arr_writes,
+        arr_base: child.arr_base,
+        monotone_vals: child.monotone_vals,
+        bool_preds: child.bool_preds,
+        val_alias: child.val_alias,
+        local_vals: child.local_vals,
+        outer_inv_vars: child.outer_inv_vars,
+      )
+    } else { child };
+    w' = w.push(final_child);
+  }.w
+}

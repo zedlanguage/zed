@@ -1,0 +1,247 @@
+//! Strictly iterative RVSDG ZIR fact extractor for ZIR-bound termination verification
+//! (`design/05-02 §4.1-§4.4`).
+//!
+//! Mirrors `crates/zed-verify/src/termination_zir_walk.rs` (`extract_member_facts`, `visit_node`,
+//! `record_tail_return`, `visit_const`), delegating primitive, `Apply`, `Gamma`, and branch-guard helpers to
+//! `verify.termination_zir_walk_ext`.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_walk.rs
+
+import verify.linear.{LinearIneq};
+
+import verify.termination_error.{IntMap, int_map_insert};
+
+import zir.arr.{contains_int, get_int};
+
+import verify.termination.{OptIntVal};
+
+import verify.termination_zir_arith.{
+  extract_edge_fact_interval,
+  i64_bounds_insert,
+  param_edge_fact_i64_bound,
+  zir_empty_region,
+};
+
+import zir.ir.{Region, ZirModule};
+
+import verify.termination_zir_ineq.{
+  affine_arena_materialize_arg,
+  affine_arena_new,
+  val_models_get,
+  val_models_insert,
+};
+
+import verify.termination_zir_ineq_ext.{VarTarget};
+
+import verify.termination_zir_walk_state.{RegionFrame, ZirWalkState};
+
+import verify.termination_zir_walk_ext.{push_region, region_frame_default};
+
+import verify.termination_zir_walk_types.{ReturnExprVal, ReturnVal, ZirMemberFacts, zir_member_facts_empty};
+
+import verify.termination_zir_walk_nodes.{visit_node};
+
+/// Pops the last [RegionFrame] from the walker worklist (`LIFO`).
+///
+/// ## Params
+/// - [work]: active worklist stack.
+///
+/// ## Returns
+/// Prefix array of length `max(0, work.len - 1)`.
+local pop_region_frame(work: [RegionFrame]) -> [RegionFrame] {
+  n = work.len;
+  if n <= 1 { [] } else {
+    def_rf = region_frame_default();
+    loop i {
+      initial .out: [RegionFrame] = [];
+      while i < n - 1;
+      out' = out.push(work[i] else #outOfBounds -> def_rf);
+    }.out
+  }
+}
+
+/// Records the tail return-value abstraction for SSA value [tv] in `state.facts.return_vals`.
+///
+/// Mirrors `ZirWalkState::record_tail_return`.
+///
+/// ## Params
+/// - [state]: active walker state.
+/// - [tv]: tail result SSA value id.
+/// - [guards]: linear path guards holding at the return.
+/// - [neq_guards]: disequality guards holding at the return.
+///
+/// ## Returns
+/// Updated [ZirWalkState].
+local record_tail_return(
+  state: ZirWalkState,
+  tv: int,
+  guards: [LinearIneq],
+  neq_guards: [VarTarget],
+) -> ZirWalkState {
+  om = val_models_get(state.models, tv);
+  rv: ReturnVal = if om.has {
+    match om.val {
+      #vmCallResult(callee) -> #rvIntraCall(callee),
+      other -> #rvExpr(
+        ReturnExprVal(
+          arg: affine_arena_materialize_arg(state.arena, other),
+          explicit_guards: guards,
+          raw_neq_guards: neq_guards,
+        ),
+      ),
+    }
+  } else { #rvUnknown };
+  f = state.facts;
+  facts = ZirMemberFacts(
+    intra_calls: f.intra_calls,
+    ext_callees: f.ext_callees,
+    ext_calls: f.ext_calls,
+    has_indirect_call: f.has_indirect_call,
+    has_heap_alloc: f.has_heap_alloc,
+    has_bigint_arith_alloc: f.has_bigint_arith_alloc,
+    i64_arith_param_deps: f.i64_arith_param_deps,
+    has_combinator_op: f.has_combinator_op,
+    has_open_range: f.has_open_range,
+    thetas: f.thetas,
+    param_cand_lo: f.param_cand_lo,
+    param_cand_hi: f.param_cand_hi,
+    ret_cand_lo: f.ret_cand_lo,
+    return_vals: f.return_vals.push(rv),
+  );
+  ZirWalkState(
+    arena: state.arena,
+    models: state.models,
+    int_bounds: state.int_bounds,
+    gamma_outputs: state.gamma_outputs,
+    facts:,
+    work: state.work,
+  )
+}
+
+/// Seeds [state] from the root function region [body]: parameter models, `EdgeFact` candidate intervals,
+/// `i64` parameter bounds, and root return lower bound.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [body]: function body `RegionId`.
+/// - [state]: fresh initial walker state.
+///
+/// ## Returns
+/// Seeded [ZirWalkState].
+local seed_root_region(module: ZirModule, body: int, state: ZirWalkState) -> ZirWalkState {
+  if body < 0 || body >= module.regions.len { state } else {
+    def_reg = zir_empty_region();
+    root = module.regions[body] else #outOfBounds -> def_reg;
+    f = state.facts;
+    // Register every formal parameter's model, candidate bounds, and `i64` interval.
+    st = loop idx {
+      initial .models = state.models;
+      initial .ibs = state.int_bounds;
+      initial .cand_lo = f.param_cand_lo;
+      initial .cand_hi = f.param_cand_hi;
+      while idx < root.params.len;
+      vid = get_int(root.params, idx, -1);
+      models' = val_models_insert(models, vid, #vmParam(idx));
+      bp = extract_edge_fact_interval(module, vid);
+      if bp.lo.has {
+        cand_lo' = int_map_insert(cand_lo, idx, bp.lo.val);
+      };
+      if bp.hi.has {
+        cand_hi' = int_map_insert(cand_hi, idx, bp.hi.val);
+      };
+      oib = param_edge_fact_i64_bound(module, vid, idx);
+      if oib.has {
+        ibs' = i64_bounds_insert(ibs, vid, oib.val);
+      };
+    };
+    ret_cand_lo = if root.results.len > 0 {
+      extract_edge_fact_interval(module, get_int(root.results, 0, -1)).lo
+    } else { f.ret_cand_lo };
+    facts = ZirMemberFacts(
+      intra_calls: f.intra_calls,
+      ext_callees: f.ext_callees,
+      ext_calls: f.ext_calls,
+      has_indirect_call: f.has_indirect_call,
+      has_heap_alloc: f.has_heap_alloc,
+      has_bigint_arith_alloc: f.has_bigint_arith_alloc,
+      i64_arith_param_deps: f.i64_arith_param_deps,
+      has_combinator_op: f.has_combinator_op,
+      has_open_range: f.has_open_range,
+      thetas: f.thetas,
+      param_cand_lo: st.cand_lo,
+      param_cand_hi: st.cand_hi,
+      ret_cand_lo:,
+      return_vals: f.return_vals,
+    );
+    ZirWalkState(
+      arena: state.arena,
+      models: st.models,
+      int_bounds: st.ibs,
+      gamma_outputs: state.gamma_outputs,
+      facts:,
+      work: state.work,
+    )
+  }
+}
+
+/// Strictly iteratively extracts all call-site, allocation, combinator, loop, and return-value facts for one
+/// SCC member body [body].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_walk.rs::extract_member_facts`.
+///
+/// ## Params
+/// - [module]: ZIR module containing the member body.
+/// - [body]: function body `RegionId`.
+/// - [func_to_member]: map from SCC `FuncId` to zero-based member index.
+///
+/// ## Returns
+/// Complete [ZirMemberFacts] summary for the member.
+extract_member_facts(module: ZirModule, body: int, func_to_member: IntMap) -> ZirMemberFacts {
+  empty_st = ZirWalkState(
+    arena: affine_arena_new(),
+    models: [],
+    int_bounds: [],
+    gamma_outputs: [],
+    facts: zir_member_facts_empty(),
+    work: [],
+  );
+  seeded = seed_root_region(module, body, empty_st);
+  init_st = push_region(seeded, body, true, [], []);
+  def_rf = region_frame_default();
+  def_reg = zir_empty_region();
+  // Explore all reachable child regions iteratively using an explicit LIFO stack.
+  final_st = loop {
+    initial .st = init_st;
+    while st.work.len > 0;
+    frame = st.work[st.work.len - 1] else #outOfBounds -> def_rf;
+    rest_work = pop_region_frame(st.work);
+    st0 = ZirWalkState(
+      arena: st.arena,
+      models: st.models,
+      int_bounds: st.int_bounds,
+      gamma_outputs: st.gamma_outputs,
+      facts: st.facts,
+      work: rest_work,
+    );
+    if frame.region >= 0 && frame.region < module.regions.len {
+      reg = module.regions[frame.region] else #outOfBounds -> def_reg;
+      tail_val = if frame.in_tail && reg.results.len == 1 {
+        OptIntVal(has: true, val: get_int(reg.results, 0, -1))
+      } else { OptIntVal(has: false, val: 0) };
+      // Visit every node in the region in topological order.
+      st1 = loop ni {
+        initial .cur = st0;
+        while ni < reg.nodes.len;
+        nid = get_int(reg.nodes, ni, -1);
+        cur' = visit_node(module, func_to_member, cur, nid, tail_val, frame.guards, frame.neq_guards);
+      }.cur;
+      // Record non-`Gamma` tail return value abstractions for return-bound propagation.
+      st' = if tail_val.has && !contains_int(st1.gamma_outputs, tail_val.val) {
+        record_tail_return(st1, tail_val.val, frame.guards, frame.neq_guards)
+      } else { st1 };
+    } else {
+      st' = st0;
+    };
+  }.st;
+  final_st.facts
+}

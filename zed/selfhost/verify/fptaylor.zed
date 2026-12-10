@@ -1,0 +1,448 @@
+//! Tiny-TCB first-order symbolic Taylor roundoff and fixed-point quantization error-bound verifier
+//! (`R6-03/fptaylor-bounds`, `design/04-05 §4.3, §5`).
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor.rs 1-to-1. Top-level facade re-exporting all public types,
+//! constants, interval operations, symbolic Taylor verifiers, certificate codecs/replayers, and fixed-point
+//! synthesis APIs.
+
+import verify.fptaylor.cert;
+
+import verify.fptaylor.cert_dec;
+
+import verify.fptaylor.cert_enc;
+
+import verify.fptaylor.fixed;
+
+import verify.fptaylor.fixed_base;
+
+import verify.fptaylor.format;
+
+import verify.fptaylor.interval;
+
+import verify.fptaylor.model;
+
+import verify.fptaylor.taylor;
+
+import verify.fptaylor.taylor_check;
+
+import hash.digest.{Digest};
+
+import num.rat.{Rat};
+
+/// Re-export of [format.OptInt].
+type OptInt = format.OptInt;
+
+/// Re-export of [format.FixedFormat].
+type FixedFormat = format.FixedFormat;
+
+/// Re-export of [format.FpFormat].
+type FpFormat = format.FpFormat;
+
+/// Re-export of [format.IntContainer].
+type IntContainer = format.IntContainer;
+
+/// Re-export of [format.OptIntContainer].
+type OptIntContainer = format.OptIntContainer;
+
+/// Re-export of [interval.RatInterval].
+type RatInterval = interval.RatInterval;
+
+/// Re-export of [interval.OptRatInterval].
+type OptRatInterval = interval.OptRatInterval;
+
+/// Re-export of [model.OptRat].
+type OptRat = model.OptRat;
+
+/// Re-export of [model.FpInputOp].
+type FpInputOp = model.FpInputOp;
+
+/// Re-export of [model.FpBinOp].
+type FpBinOp = model.FpBinOp;
+
+/// Re-export of [model.FpFmaOp].
+type FpFmaOp = model.FpFmaOp;
+
+/// Re-export of [model.FpOp].
+type FpOp = model.FpOp;
+
+/// Re-export of [model.FpNode].
+type FpNode = model.FpNode;
+
+/// Re-export of [model.FpTaylorDag].
+type FpTaylorDag = model.FpTaylorDag;
+
+/// Re-export of [model.DagPushRes].
+type DagPushRes = model.DagPushRes;
+
+/// Re-export of [model.BothBudget].
+type BothBudget = model.BothBudget;
+
+/// Re-export of [model.ErrorBudget].
+type ErrorBudget = model.ErrorBudget;
+
+/// Re-export of [model.WitnessEntry].
+type WitnessEntry = model.WitnessEntry;
+
+/// Re-export of [model.WitnessPoint].
+type WitnessPoint = model.WitnessPoint;
+
+/// Re-export of [model.FpTaylorError].
+type FpTaylorError = model.FpTaylorError;
+
+/// Re-export of [taylor_check.FpTaylorReport].
+type FpTaylorReport = taylor_check.FpTaylorReport;
+
+/// Re-export of [taylor.FpTaylorReportRes].
+type FpTaylorReportRes = taylor.FpTaylorReportRes;
+
+/// Re-export of [cert_enc.InputDomainEntry].
+type InputDomainEntry = cert_enc.InputDomainEntry;
+
+/// Re-export of [cert_enc.FpTaylorCert].
+type FpTaylorCert = cert_enc.FpTaylorCert;
+
+/// Re-export of [cert_dec.DecodeFpTaylorCertRes].
+type DecodeFpTaylorCertRes = cert_dec.DecodeFpTaylorCertRes;
+
+/// Re-export of [cert.CertifyRes].
+type CertifyRes = cert.CertifyRes;
+
+/// Re-export of [cert.VerifyCertRes].
+type VerifyCertRes = cert.VerifyCertRes;
+
+/// Re-export of [fixed.OptFixedFormat].
+type OptFixedFormat = fixed.OptFixedFormat;
+
+/// Re-export of [fixed.FixedNodeSpec].
+type FixedNodeSpec = fixed.FixedNodeSpec;
+
+/// Re-export of [fixed.FixedVerifyReport].
+type FixedVerifyReport = fixed.FixedVerifyReport;
+
+/// Re-export of [fixed.FixedSynthesisPlan].
+type FixedSynthesisPlan = fixed.FixedSynthesisPlan;
+
+/// Re-export of [fixed.FixedVerifyRes].
+type FixedVerifyRes = fixed.FixedVerifyRes;
+
+/// Re-export of [fixed.FixedSynthRes].
+type FixedSynthRes = fixed.FixedSynthRes;
+
+/// Re-export of [cert_enc.kind_fptaylor_cert] (`9`).
+///
+/// ## Returns
+/// Certificate kind tag `9`.
+kind_fptaylor_cert() -> int = cert_enc.kind_fptaylor_cert();
+
+/// Re-export of [cert_enc.fptaylor_cert_hash_tag].
+///
+/// ## Returns
+/// `"zed.verify.fptaylor.cert.v1"`.
+fptaylor_cert_hash_tag() -> Utf8String = cert_enc.fptaylor_cert_hash_tag();
+
+/// Re-export of [format.fixed_format_signed].
+///
+/// ## Params
+/// - [int_bits]: signed integer bits $m \ge 1$.
+/// - [frac_bits]: fractional bits $n \ge 0$.
+///
+/// ## Returns
+/// Signed [FixedFormat].
+fixed_format_signed(int_bits: int, frac_bits: int) -> FixedFormat = format.fixed_format_signed(
+  int_bits,
+  frac_bits,
+);
+
+/// Re-export of [format.fixed_format_unsigned].
+///
+/// ## Params
+/// - [int_bits]: unsigned integer bits $m \ge 0$.
+/// - [frac_bits]: fractional bits $n \ge 0$.
+///
+/// ## Returns
+/// Unsigned [FixedFormat].
+fixed_format_unsigned(int_bits: int, frac_bits: int) -> FixedFormat = format.fixed_format_unsigned(
+  int_bits,
+  frac_bits,
+);
+
+/// Re-export of [format.fixed_format_total_bits].
+///
+/// ## Params
+/// - [fmt]: fixed-point format.
+///
+/// ## Returns
+/// Saturating sum `int_bits + frac_bits`.
+fixed_format_total_bits(fmt: FixedFormat) -> int = format.fixed_format_total_bits(fmt);
+
+/// Re-export of [format.fixed_format_is_valid].
+///
+/// ## Params
+/// - [fmt]: fixed-point format.
+///
+/// ## Returns
+/// `true` iff [fmt] has valid bit widths in `1..=128`.
+fixed_format_is_valid(fmt: FixedFormat) -> bool = format.fixed_format_is_valid(fmt);
+
+/// Re-export of [format.fp_format_unit_roundoff_neg_exp2].
+///
+/// ## Params
+/// - [fmt]: rounding format.
+///
+/// ## Returns
+/// Negative exponent $k$ for $u = 2^{-k}$, or `#none`.
+fp_format_unit_roundoff_neg_exp2(fmt: FpFormat) -> OptInt = format.fp_format_unit_roundoff_neg_exp2(fmt);
+
+/// Re-export of [format.fp_format_abs_error_neg_exp2].
+///
+/// ## Params
+/// - [fmt]: rounding format.
+///
+/// ## Returns
+/// Negative exponent $k$ for $\eta = 2^{-k}$, or `#none`.
+fp_format_abs_error_neg_exp2(fmt: FpFormat) -> OptInt = format.fp_format_abs_error_neg_exp2(fmt);
+
+/// Re-export of [format.fp_format_unit_roundoff].
+///
+/// ## Params
+/// - [fmt]: rounding format.
+///
+/// ## Returns
+/// Exact unit roundoff $u$.
+fp_format_unit_roundoff(fmt: FpFormat) -> Rat = format.fp_format_unit_roundoff(fmt);
+
+/// Re-export of [format.fp_format_abs_floor].
+///
+/// ## Params
+/// - [fmt]: rounding format.
+///
+/// ## Returns
+/// Exact underflow/quantization floor $\eta$.
+fp_format_abs_floor(fmt: FpFormat) -> Rat = format.fp_format_abs_floor(fmt);
+
+/// Re-export of [format.rat_inv_pow2].
+///
+/// ## Params
+/// - [shift]: non-negative shift.
+///
+/// ## Returns
+/// Exact rational $2^{-\text{shift}}$.
+rat_inv_pow2(shift: int) -> Rat = format.rat_inv_pow2(shift);
+
+/// Re-export of [format.rat_pow2].
+///
+/// ## Params
+/// - [shift]: non-negative shift.
+///
+/// ## Returns
+/// Exact rational $2^{\text{shift}}$.
+rat_pow2(shift: int) -> Rat = format.rat_pow2(shift);
+
+/// Re-export of [format.is_exact_const_in_format].
+///
+/// ## Params
+/// - [c]: rational constant.
+/// - [fmt]: rounding format.
+///
+/// ## Returns
+/// `true` iff [c] incurs zero rounding error in [fmt].
+is_exact_const_in_format(c: Rat, fmt: FpFormat) -> bool = format.is_exact_const_in_format(c, fmt);
+
+/// Re-export of [format.int_container_bits].
+///
+/// ## Params
+/// - [c]: integer container tag.
+///
+/// ## Returns
+/// Container width (`16`, `32`, `64`, or `128`).
+int_container_bits(c: IntContainer) -> int = format.int_container_bits(c);
+
+/// Re-export of [format.fixed_container_bits].
+///
+/// ## Params
+/// - [fmt]: fixed-point format.
+///
+/// ## Returns
+/// Minimal [OptIntContainer] holding [fmt].
+fixed_container_bits(fmt: FixedFormat) -> OptIntContainer = format.fixed_container_bits(fmt);
+
+/// Re-export of [fixed_base.fixed_range].
+///
+/// ## Params
+/// - [fmt]: fixed-point format.
+///
+/// ## Returns
+/// Representable rational range or `#none`.
+fixed_range(fmt: FixedFormat) -> OptRatInterval = fixed_base.fixed_range(fmt);
+
+/// Re-export of [fixed_base.required_int_bits].
+///
+/// ## Params
+/// - [iv]: value interval.
+/// - [frac_bits]: fractional bit count.
+/// - [signed]: signedness flag.
+///
+/// ## Returns
+/// Minimum required integer bits or `#none`.
+required_int_bits(iv: RatInterval, frac_bits: int, signed: bool) -> OptInt = fixed_base.required_int_bits(
+  iv,
+  frac_bits,
+  signed,
+);
+
+/// Re-export of [model.fp_node_new].
+///
+/// ## Params
+/// - [op]: node operation.
+/// - [fmt]: rounding format.
+///
+/// ## Returns
+/// Initialized [FpNode].
+fp_node_new(op: FpOp, fmt: FpFormat) -> FpNode = model.fp_node_new(op, fmt);
+
+/// Re-export of [model.fp_node_with_extra_rel].
+///
+/// ## Params
+/// - [node]: target node.
+/// - [rel]: non-negative relative error bound.
+///
+/// ## Returns
+/// Updated [FpNode].
+fp_node_with_extra_rel(node: FpNode, rel: Rat) -> FpNode = model.fp_node_with_extra_rel(node, rel);
+
+/// Re-export of [model.fp_node_with_extra_abs].
+///
+/// ## Params
+/// - [node]: target node.
+/// - [abs_err]: non-negative absolute error bound.
+///
+/// ## Returns
+/// Updated [FpNode].
+fp_node_with_extra_abs(node: FpNode, abs_err: Rat) -> FpNode = model.fp_node_with_extra_abs(node, abs_err);
+
+/// Re-export of [model.fp_node_is_rounding_free].
+///
+/// ## Params
+/// - [node]: DAG node.
+///
+/// ## Returns
+/// `true` iff format rounding error is zero.
+fp_node_is_rounding_free(node: FpNode) -> bool = model.fp_node_is_rounding_free(node);
+
+/// Re-export of [model.fp_taylor_dag_new].
+///
+/// ## Returns
+/// Empty [FpTaylorDag].
+fp_taylor_dag_new() -> FpTaylorDag = model.fp_taylor_dag_new();
+
+/// Re-export of [model.fp_taylor_dag_push].
+///
+/// ## Params
+/// - [dag]: current DAG.
+/// - [node]: node to append.
+///
+/// ## Returns
+/// Updated DAG and assigned node id.
+fp_taylor_dag_push(dag: FpTaylorDag, node: FpNode) -> DagPushRes = model.fp_taylor_dag_push(dag, node);
+
+/// Re-export of [taylor.verify_fptaylor_dag].
+///
+/// ## Params
+/// - [dag]: expression DAG.
+/// - [budget]: requested error budget.
+///
+/// ## Returns
+/// `#ok(FpTaylorReport)` or `#err(FpTaylorError)`.
+verify_fptaylor_dag(dag: FpTaylorDag, budget: ErrorBudget) -> FpTaylorReportRes = taylor.verify_fptaylor_dag(
+  dag,
+  budget,
+);
+
+/// Re-export of [cert_enc.compute_dag_digest].
+///
+/// ## Params
+/// - [dag]: expression DAG.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+dag_digest(dag: FpTaylorDag) -> Digest = cert_enc.compute_dag_digest(dag);
+
+/// Re-export of [cert_enc.fptaylor_cert_digest].
+///
+/// ## Params
+/// - [cert_val]: certificate to hash.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+fptaylor_cert_digest(cert_val: FpTaylorCert) -> Digest = cert_enc.fptaylor_cert_digest(cert_val);
+
+/// Re-export of [cert_enc.encode_fptaylor_cert].
+///
+/// ## Params
+/// - [cert_val]: certificate to encode.
+///
+/// ## Returns
+/// Canonical binary certificate bytes.
+encode_fptaylor_cert(cert_val: FpTaylorCert) -> [int] = cert_enc.encode_fptaylor_cert(cert_val);
+
+/// Re-export of [cert_dec.decode_fptaylor_cert].
+///
+/// ## Params
+/// - [bytes]: encoded byte buffer.
+///
+/// ## Returns
+/// `#ok(FpTaylorCert)` or `#err(CertError)`.
+decode_fptaylor_cert(bytes: [int]) -> DecodeFpTaylorCertRes = cert_dec.decode_fptaylor_cert(bytes);
+
+/// Re-export of [cert.certify_fptaylor].
+///
+/// ## Params
+/// - [dag]: expression DAG.
+/// - [budget]: requested error budget.
+///
+/// ## Returns
+/// `#ok(FpTaylorCert)` or `#err(FpTaylorError)`.
+certify_fptaylor(dag: FpTaylorDag, budget: ErrorBudget) -> CertifyRes = cert.certify_fptaylor(dag, budget);
+
+/// Re-export of [cert.verify_fptaylor_cert].
+///
+/// ## Params
+/// - [dag]: expression DAG.
+/// - [cert_val]: certificate to replay and verify.
+///
+/// ## Returns
+/// `#ok(#proved)` or `#err(FpTaylorError)`.
+verify_fptaylor_cert(dag: FpTaylorDag, cert_val: FpTaylorCert) -> VerifyCertRes = cert.verify_fptaylor_cert(
+  dag,
+  cert_val,
+);
+
+/// Re-export of [fixed.verify_fixed_dag].
+///
+/// ## Params
+/// - [dag]: expression DAG.
+/// - [fmt]: declared fixed-point format.
+/// - [abs_err]: requested absolute error ceiling.
+///
+/// ## Returns
+/// `#ok(FixedVerifyReport)` or `#err(FpTaylorError)`.
+verify_fixed_dag(dag: FpTaylorDag, fmt: FixedFormat, abs_err: Rat) -> FixedVerifyRes = fixed.verify_fixed_dag(
+  dag,
+  fmt,
+  abs_err,
+);
+
+/// Re-export of [fixed.synthesize_fixed_plan].
+///
+/// ## Params
+/// - [dag]: expression DAG.
+/// - [abs_err]: requested absolute error ceiling.
+/// - [signed]: signedness flag.
+///
+/// ## Returns
+/// `#ok(FixedSynthesisPlan)` or `#err(FpTaylorError)`.
+synthesize_fixed_plan(
+  dag: FpTaylorDag,
+  abs_err: Rat,
+  signed: bool,
+) -> FixedSynthRes = fixed.synthesize_fixed_plan(dag, abs_err, signed);

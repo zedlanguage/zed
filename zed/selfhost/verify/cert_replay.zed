@@ -1,0 +1,469 @@
+//! Unified mixed-step certificate replay verifier for `Law` + `Fusion` + `DomainFact` chains emitted by
+//! `zed-opt::optimize_module`.
+//!
+//! Mirrors: crates/zed-verify/src/cert_replay.rs
+//!
+//! Strictly TCB-isolated: depends only on live Layer 0/1 primitives and internal `verify.law_replay`,
+//! `verify.fuse_check`, `verify.domain_fact`, `verify.cert*`, and `verify.grade` verifiers.
+
+import hash.digest.{Digest, digest_eq};
+
+import intern.interner.{StringInterner};
+
+import verify.cert.{FusionCert, RewriteStep, VerifyCert};
+
+import verify.cert_replay_error.{
+  CombinedAuditReport,
+  CombinedAuditRes,
+  CombinedReplayContext,
+  CombinedReplayError,
+  combined_replay_context_default,
+  combined_replay_context_relaxed,
+  combined_replay_context_strict,
+  combined_replay_context_with_fuse,
+  combined_replay_context_with_law,
+  lift_domain_fact_error,
+};
+
+import verify.cert_replay_trace.{
+  AccStepRes,
+  CombinedStepAcc,
+  acc_active_module,
+  combined_acc_new,
+  default_rewrite_step,
+  validate_and_hash_mod,
+  verify_combined_trace_impl,
+};
+
+import verify.cert_validate.{validate_verify_cert};
+
+import verify.domain_fact.{verify_domain_fact_step};
+
+import verify.fuse_check.{
+  check_rc_balance_only,
+  check_signatures_only,
+  replay_single_fusion_intermediate,
+  verify_single_fusion_final,
+};
+
+import verify.fuse_check.error.{FuseCheckContext};
+
+import verify.law_replay.error.{LawReplayContext};
+
+import verify.law_replay.incremental.{
+  apply_law_step,
+  incremental_finish,
+  incremental_finish_and_materialize,
+  incremental_new,
+  incremental_verify_domain_fact,
+};
+
+import verify.law_replay.incremental_state.{IncrementalReplayState};
+
+import zir.ir.{ZirModule};
+
+/// Pre-fusion materialized [ZirModule] paired with the updated [CombinedStepAcc].
+///
+/// ## Fields
+/// - [state_before]: Dense compacted pre-fusion [ZirModule].
+/// - [acc]: Updated [CombinedStepAcc] with `inc` cleared and `current` materialized.
+local struct MatForFusion { state_before: ZirModule, acc: CombinedStepAcc }
+
+/// Ensures [acc] carries an active [IncrementalReplayState] anchored at `current` or [before].
+///
+/// Mirrors `CombinedStepAcc::ensure_incremental`.
+///
+/// ## Params
+/// - [acc]: Active [CombinedStepAcc].
+/// - [before]: Initial module before step 0.
+/// - [step_before_hash]: Expected pre-step module [Digest].
+/// - [interner]: Symbol [StringInterner].
+///
+/// ## Returns
+/// Active [IncrementalReplayState].
+local ensure_incremental(
+  acc: CombinedStepAcc,
+  before: ZirModule,
+  step_before_hash: Digest,
+  interner: StringInterner,
+) -> IncrementalReplayState = match acc.inc {
+  #some(st) -> st,
+  #none -> incremental_new(acc_active_module(acc, before), step_before_hash, interner),
+};
+
+/// Finalizes any active incremental law run before a fusion boundary and returns the pre-fusion module.
+///
+/// Mirrors `CombinedStepAcc::materialize_for_fusion`.
+///
+/// ## Params
+/// - [acc]: Active [CombinedStepAcc].
+/// - [before]: Initial module before step 0.
+/// - [expected_before]: `step.before` digest of the fusion step.
+/// - [step_idx]: Zero-based fusion step index.
+/// - [interner]: Symbol [StringInterner].
+///
+/// ## Returns
+/// `#ok(MatForFusion)` or `#err(#lawStep(max(0, step_idx - 1), source))`.
+local materialize_for_fusion(
+  acc: CombinedStepAcc,
+  before: ZirModule,
+  expected_before: Digest,
+  step_idx: int,
+  interner: StringInterner,
+) -> #ok(MatForFusion) | #err(CombinedReplayError) = match acc.inc {
+  #none -> #ok(MatForFusion(state_before: acc_active_module(acc, before), acc:)),
+  #some(st) -> match incremental_finish_and_materialize(st, expected_before, step_idx, interner) {
+    #err(src) -> #err(#lawStep(max(0, step_idx - 1), src)),
+    #ok(mat) -> {
+      next_acc = acc with { current = #some(mat.module), inc = #none };
+      #ok(MatForFusion(state_before: mat.module, acc: next_acc))
+    },
+  },
+};
+
+/// Advances [acc] through one algebraic `#justLaw` or `#justLawMulti` step.
+///
+/// ## Params
+/// - [before]: Initial module before step 0.
+/// - [step]: Algebraic law [RewriteStep].
+/// - [step_idx]: Zero-based step index.
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: Policy [CombinedReplayContext].
+/// - [acc]: Active [CombinedStepAcc].
+///
+/// ## Returns
+/// `#ok(updated_acc)` or `#err(#lawStep(step_idx, source))`.
+local replay_combined_law(
+  before: ZirModule,
+  step: RewriteStep,
+  step_idx: int,
+  interner: StringInterner,
+  ctx: CombinedReplayContext,
+  acc: CombinedStepAcc,
+) -> AccStepRes {
+  inc0 = ensure_incremental(acc, before, step.before, interner);
+  match apply_law_step(inc0, step, step_idx, interner, ctx.law_ctx) {
+    #err(src) -> #err(#lawStep(step_idx, src)),
+    #ok(inc1) -> #ok(acc with { law_steps = acc.law_steps + 1, inc = #some(inc1), cur_rc_audited = false }),
+  }
+}
+
+/// Advances [acc] through one `#justFusion` step (final or intermediate).
+///
+/// ## Params
+/// - [before]: Initial module before step 0.
+/// - [after]: Final target module.
+/// - [after_hash]: Validated α-invariant [Digest] of [after].
+/// - [step]: Fusion [RewriteStep].
+/// - [fusion]: Embedded [FusionCert].
+/// - [step_idx]: Zero-based step index.
+/// - [is_last]: `true` when [step_idx] is the final certificate step.
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: Policy [CombinedReplayContext].
+/// - [acc]: Active [CombinedStepAcc].
+///
+/// ## Returns
+/// `#ok(updated_acc)` or `#err(CombinedReplayError)`.
+local replay_combined_fusion(
+  before: ZirModule,
+  after: ZirModule,
+  after_hash: Digest,
+  step: RewriteStep,
+  fusion: FusionCert,
+  step_idx: int,
+  is_last: bool,
+  interner: StringInterner,
+  ctx: CombinedReplayContext,
+  acc: CombinedStepAcc,
+) -> AccStepRes = match materialize_for_fusion(acc, before, step.before, step_idx, interner) {
+  #err(e) -> #err(e),
+  #ok(mf) -> {
+    check_before_rc = !mf.acc.cur_rc_audited;
+    if is_last {
+      match verify_single_fusion_final(
+        mf.state_before,
+        after,
+        after_hash,
+        step,
+        fusion,
+        step_idx,
+        interner,
+        ctx.fuse_ctx,
+        check_before_rc,
+      ) {
+        #err(src) -> #err(#fusionStep(step_idx, src)),
+        #ok(rep) -> #ok(
+          mf.acc with { fusion_reports = mf.acc.fusion_reports.push(rep), cur_rc_audited = true },
+        ),
+      }
+    } else {
+      match replay_single_fusion_intermediate(
+        mf.state_before,
+        step,
+        fusion,
+        step_idx,
+        interner,
+        ctx.fuse_ctx,
+        check_before_rc,
+      ) {
+        #err(src) -> #err(#fusionStep(step_idx, src)),
+        #ok(pair) -> {
+          (next_mod, rep) = pair;
+          #ok(
+            mf.acc with {
+              fusion_reports = mf.acc.fusion_reports.push(rep),
+              current = #some(next_mod),
+              cur_rc_audited = true,
+            },
+          )
+        },
+      }
+    }
+  },
+};
+
+/// Dispatches one mixed certificate step (`Law`, `DomainFact`, or `Fusion`) updating [acc].
+///
+/// Mirrors `crates/zed-verify/src/cert_replay.rs::replay_combined_step`.
+///
+/// ## Params
+/// - [before]: Initial module before step 0.
+/// - [after]: Final target module.
+/// - [after_hash]: Validated α-invariant [Digest] of [after].
+/// - [step]: Certificate [RewriteStep].
+/// - [step_idx]: Zero-based step index.
+/// - [is_last]: `true` when [step_idx] is the last step in `cert.steps`.
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: Policy [CombinedReplayContext].
+/// - [acc]: Active [CombinedStepAcc].
+///
+/// ## Returns
+/// `#ok(updated_acc)` or `#err(CombinedReplayError)`.
+local replay_combined_step(
+  before: ZirModule,
+  after: ZirModule,
+  after_hash: Digest,
+  step: RewriteStep,
+  step_idx: int,
+  is_last: bool,
+  interner: StringInterner,
+  ctx: CombinedReplayContext,
+  acc: CombinedStepAcc,
+) -> AccStepRes = match step.justification {
+  #justLaw(_) -> replay_combined_law(before, step, step_idx, interner, ctx, acc),
+  #justLawMulti(_) -> replay_combined_law(before, step, step_idx, interner, ctx, acc),
+  #justDomainFact(df) -> {
+    res = match acc.inc {
+      #some(st) -> incremental_verify_domain_fact(st, step, df.kind, df.witness, step_idx),
+      #none -> verify_domain_fact_step(acc_active_module(acc, before), step, df.kind, df.witness, step_idx),
+    };
+    match res {
+      #err(e) -> #err(lift_domain_fact_error(e)),
+      #ok -> #ok(acc with { domain_fact_steps = acc.domain_fact_steps + 1, cur_rc_audited = false }),
+    }
+  },
+  #justFusion(fusion) -> replay_combined_fusion(
+    before,
+    after,
+    after_hash,
+    step,
+    fusion,
+    step_idx,
+    is_last,
+    interner,
+    ctx,
+    acc,
+  ),
+};
+
+/// Replays all steps of a non-empty [VerifyCert] and finalizes incremental law + endpoint RC audits.
+///
+/// ## Params
+/// - [before]: Validated initial [ZirModule].
+/// - [after]: Validated final [ZirModule].
+/// - [after_hash]: Validated α-invariant [Digest] of [after].
+/// - [cert]: Validated [VerifyCert] with `cert.steps.len >= 1`.
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: Policy [CombinedReplayContext].
+///
+/// ## Returns
+/// `#ok(CombinedAuditReport)` or `#err(CombinedReplayError)`.
+local replay_nonempty_combined(
+  before: ZirModule,
+  after: ZirModule,
+  after_hash: Digest,
+  cert: VerifyCert,
+  interner: StringInterner,
+  ctx: CombinedReplayContext,
+) -> CombinedAuditRes {
+  last_idx = cert.steps.len - 1;
+  walk = loop step_idx {
+    initial .acc = combined_acc_new();
+    initial .err: #none | #some(CombinedReplayError) = #none;
+    while step_idx < cert.steps.len && err is #none;
+    step = cert.steps[step_idx] else #outOfBounds -> default_rewrite_step();
+    match replay_combined_step(
+      before,
+      after,
+      after_hash,
+      step,
+      step_idx,
+      step_idx == last_idx,
+      interner,
+      ctx,
+      acc,
+    ) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #ok(next_acc) -> {
+        acc' = next_acc;
+      },
+    };
+  };
+  match walk.err {
+    #some(e) -> #err(e),
+    #none -> {
+      fin_err: #ok | #err(CombinedReplayError) = match walk.acc.inc {
+        #none -> #ok,
+        #some(st) -> match incremental_finish(st, cert.final_addr, cert.steps.len, interner) {
+          #ok(_) -> #ok,
+          #err(src) -> #err(#lawStep(last_idx, src)),
+        },
+      };
+      match fin_err {
+        #err(e) -> #err(e),
+        #ok -> {
+          rc_err: #ok | #err(CombinedReplayError) = if !walk.acc.cur_rc_audited {
+            match check_rc_balance_only(after, true) { #ok -> #ok, #err(src) -> #err(#rcOrSignature(src)) }
+          } else { #ok };
+          match rc_err {
+            #err(e) -> #err(e),
+            #ok -> #ok(
+              CombinedAuditReport(
+                grade: #proved,
+                law_steps: walk.acc.law_steps,
+                fusion_reports: walk.acc.fusion_reports,
+                domain_fact_steps: walk.acc.domain_fact_steps,
+              ),
+            ),
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Independently validates and replays a mixed `Law` + `Fusion` + `DomainFact` [VerifyCert] directly from
+/// [before] to [after] without requiring intermediate module snapshots.
+///
+/// Mirrors `crates/zed-verify/src/cert_replay.rs::verify_combined_cert` 1-to-1.
+///
+/// ## Params
+/// - [before]: Initial [ZirModule].
+/// - [after]: Final [ZirModule].
+/// - [cert]: Mixed rewrite [VerifyCert].
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: Policy [CombinedReplayContext].
+///
+/// ## Returns
+/// `#ok(CombinedAuditReport)` or the first typed [CombinedReplayError].
+verify_combined_cert(
+  before: ZirModule,
+  after: ZirModule,
+  cert: VerifyCert,
+  interner: StringInterner,
+  ctx: CombinedReplayContext,
+) -> CombinedAuditRes = match validate_verify_cert(cert) {
+  #err(ce) -> #err(#invalidCert(ce)),
+  #ok -> match validate_and_hash_mod(before, interner) {
+    #err(ze) -> #err(#invalidBeforeZir(ze)),
+    #ok(before_hash) -> match validate_and_hash_mod(after, interner) {
+      #err(ze) -> #err(#invalidAfterZir(ze)),
+      #ok(after_hash) -> if !digest_eq(before_hash, cert.initial_addr) {
+        #err(#initialHashMismatch)
+      } else if !digest_eq(after_hash, cert.final_addr) { #err(#finalHashMismatch) } else {
+        match check_rc_balance_only(before, false) {
+          #err(fe) -> #err(#rcOrSignature(fe)),
+          #ok -> if cert.steps.len == 0 {
+            match check_signatures_only(before, after) {
+              #err(fe) -> #err(#rcOrSignature(fe)),
+              #ok -> match check_rc_balance_only(after, true) {
+                #err(fe) -> #err(#rcOrSignature(fe)),
+                #ok -> #ok(
+                  CombinedAuditReport(grade: #proved, law_steps: 0, fusion_reports: [], domain_fact_steps: 0),
+                ),
+              },
+            }
+          } else { replay_nonempty_combined(before, after, after_hash, cert, interner, ctx) },
+        }
+      },
+    },
+  },
+};
+
+/// Independently validates and replays a mixed `Law` + `Fusion` + `DomainFact` [VerifyCert] against explicit
+/// post-step module snapshots [states_after].
+///
+/// Mirrors `crates/zed-verify/src/cert_replay.rs::verify_combined_trace` 1-to-1.
+///
+/// ## Params
+/// - [init_mod]: Initial [ZirModule] before step 0.
+/// - [states_after]: Ordered post-step snapshots (`len == cert.steps.len`).
+/// - [cert]: Mixed rewrite [VerifyCert].
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: Policy [CombinedReplayContext].
+///
+/// ## Returns
+/// `#ok(CombinedAuditReport)` or the first typed [CombinedReplayError].
+verify_combined_trace(
+  init_mod: ZirModule,
+  states_after: [ZirModule],
+  cert: VerifyCert,
+  interner: StringInterner,
+  ctx: CombinedReplayContext,
+) -> CombinedAuditRes = verify_combined_trace_impl(init_mod, states_after, cert, interner, ctx);
+
+/// Re-exports [combined_replay_context_strict] (`CombinedReplayContext::strict`).
+///
+/// ## Returns
+/// Strict fail-closed [CombinedReplayContext].
+combined_context_strict() -> CombinedReplayContext = combined_replay_context_strict();
+
+/// Re-exports [combined_replay_context_default] (`CombinedReplayContext::default`).
+///
+/// ## Returns
+/// Strict fail-closed [CombinedReplayContext].
+combined_context_default() -> CombinedReplayContext = combined_replay_context_default();
+
+/// Re-exports [combined_replay_context_relaxed] (`CombinedReplayContext::relaxed`).
+///
+/// ## Returns
+/// Relaxed [CombinedReplayContext].
+combined_context_relaxed() -> CombinedReplayContext = combined_replay_context_relaxed();
+
+/// Re-exports [combined_replay_context_with_law] (`CombinedReplayContext::with_law`).
+///
+/// ## Params
+/// - [ctx]: Existing [CombinedReplayContext].
+/// - [law_ctx]: Replacement [LawReplayContext].
+///
+/// ## Returns
+/// Updated [CombinedReplayContext].
+combined_context_with_law(
+  ctx: CombinedReplayContext,
+  law_ctx: LawReplayContext,
+) -> CombinedReplayContext = combined_replay_context_with_law(ctx, law_ctx);
+
+/// Re-exports [combined_replay_context_with_fuse] (`CombinedReplayContext::with_fuse`).
+///
+/// ## Params
+/// - [ctx]: Existing [CombinedReplayContext].
+/// - [fuse_ctx]: Replacement [FuseCheckContext].
+///
+/// ## Returns
+/// Updated [CombinedReplayContext].
+combined_context_with_fuse(
+  ctx: CombinedReplayContext,
+  fuse_ctx: FuseCheckContext,
+) -> CombinedReplayContext = combined_replay_context_with_fuse(ctx, fuse_ctx);

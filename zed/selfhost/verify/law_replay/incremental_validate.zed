@@ -1,0 +1,396 @@
+//! Local `O(log n)` arity and dominance validators for Tier-1 incremental certificate replay commits and
+//! incremental `DomainFact` verification.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/incremental_validate.rs
+//!
+//! Exports all Tier-1/deferred local validators, `verify_domain_fact_inc`, and `translate_matched_inc`,
+//! backed by `verify.law_replay.incremental_validate_ops`.
+
+import ds.id.{u32_max};
+
+import num.int.{I64_MAX};
+
+import verify.cert.{DomainFactKind, LinearWitness, RewriteStep};
+
+import verify.codec_int.{arr_is_strictly_ascending};
+
+import verify.domain_fact.{DomainFactRes, verify_domain_fact_nodes};
+
+import verify.law_replay.btree_seq.{
+  Fenwick,
+  fenwick_find,
+  fenwick_total,
+  region_node_tree_is_live,
+  region_node_tree_nth,
+  region_node_tree_rank_of,
+};
+
+import verify.law_replay.btree_seq_types.{RegionNodeTree};
+
+import verify.law_replay.error.{LawReplayError};
+
+import verify.law_replay.incremental_validate_ops.{
+  MatchedSortEntry,
+  default_sort_entry,
+  opt_zir_err_none,
+  sort_matched_entries,
+  validate_def_dominates_node_core,
+  validate_def_dominates_result_core,
+  validate_deferred_subst_results,
+  validate_emitted_node_core,
+  validate_tier1_dirty_users,
+};
+
+import verify.law_replay.keypath.{node_inputs_arr};
+
+import zir.arr.{get_int};
+
+import zir.error.{ZirError};
+
+import zir.hash.util.{default_node, default_region, default_value_def};
+
+import zir.ir.{ZirModule};
+
+/// Translated matched node list pairing compact IDs, physical `NodeId`s, and per-region ranks.
+///
+/// Mirrors `incremental_validate.rs::MatchedTranslation`.
+///
+/// ## Fields
+/// - [compact]: Compact (or raw on step 0) node IDs in `(region, rank, id)` order.
+/// - [nodes]: Corresponding physical `NodeId`s.
+/// - [ranks]: Corresponding zero-based region ranks.
+struct MatchedTranslation { compact: [int], nodes: [int], ranks: [int] }
+
+/// Validates arity and dominance of a newly emitted `#constVal` / `#prim` node in $O(\log n)$ time.
+///
+/// Mirrors `incremental_validate.rs::validate_emitted_node_local`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [node_tree]: Active [RegionNodeTree].
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Newly emitted `NodeId`.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+validate_emitted_node_local(m: ZirModule, node_tree: RegionNodeTree, rid: int, nid: int) -> #ok
+  | #err(ZirError) = validate_emitted_node_core(m, node_tree, rid, nid);
+
+/// Validates that [vid] is live and dominates [use_node] in [use_rid] in $O(\log n)$ time.
+///
+/// Mirrors `incremental_validate.rs::validate_def_dominates_node`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [node_tree]: Active [RegionNodeTree].
+/// - [use_rid]: Enclosing `RegionId` of [use_node].
+/// - [use_node]: Consuming `NodeId`.
+/// - [vid]: Referenced input `ValueId`.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+validate_def_dominates_node(
+  m: ZirModule,
+  node_tree: RegionNodeTree,
+  use_rid: int,
+  use_node: int,
+  vid: int,
+) -> #ok | #err(ZirError) = validate_def_dominates_node_core(m, node_tree, use_rid, use_node, vid);
+
+/// Validates that [vid] is live in [rid] for a `reg.results` entry in $O(1)$ time.
+///
+/// Mirrors `incremental_validate.rs::validate_def_dominates_result`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [node_tree]: Active [RegionNodeTree].
+/// - [rid]: Target `RegionId`.
+/// - [vid]: Result `ValueId`.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+validate_def_dominates_result(m: ZirModule, node_tree: RegionNodeTree, rid: int, vid: int) -> #ok
+  | #err(ZirError) = validate_def_dominates_result_core(m, node_tree, rid, vid);
+
+/// Validates all emitted nodes, dirty users, and touched region results for Tier 1.
+///
+/// Mirrors `incremental_validate.rs::validate_tier1_edits_inc`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [node_tree]: Active [RegionNodeTree].
+/// - [emitted]: Newly emitted `NodeId`s.
+/// - [dirty_nodes]: Nodes touched by emission or substitution.
+/// - [emitted_set]: Membership set of [emitted].
+/// - [touched_rids]: Regions touched by the step.
+///
+/// ## Returns
+/// `#ok` or first `#err(ZirError)`.
+validate_tier1_edits_inc(
+  m: ZirModule,
+  node_tree: RegionNodeTree,
+  emitted: [int],
+  dirty_nodes: [int],
+  emitted_set: Map(int, bool),
+  touched_rids: [int],
+) -> #ok | #err(ZirError) {
+  emit_err = loop i {
+    initial .err: #none | #some(ZirError) = #none;
+    while i < emitted.len && opt_zir_err_none(err);
+    nid = get_int(emitted, i, -1);
+    rid = if nid >= 0 && nid < m.nodes.len {
+      (m.nodes[nid] else #outOfBounds -> default_node()).region
+    } else { 0 };
+    err' = match validate_emitted_node_core(m, node_tree, rid, nid) { #ok -> #none, #err(e) -> #some(e) };
+  }.err;
+  match emit_err {
+    #some(e) -> #err(e),
+    #none -> match validate_tier1_dirty_users(m, node_tree, dirty_nodes, emitted_set) {
+      #err(e) -> #err(e),
+      #ok -> {
+        res_err = loop i {
+          initial .err: #none | #some(ZirError) = #none;
+          while i < touched_rids.len && opt_zir_err_none(err);
+          rid = get_int(touched_rids, i, -1);
+          if rid >= 0 && rid < m.regions.len {
+            reg = m.regions[rid] else #outOfBounds -> default_region();
+            err' = loop j {
+              initial .e_r: #none | #some(ZirError) = #none;
+              while j < reg.results.len && opt_zir_err_none(e_r);
+              rv = get_int(reg.results, j, -1);
+              e_r' = match validate_def_dominates_result_core(m, node_tree, rid, rv) {
+                #ok -> #none,
+                #err(e) -> #some(e),
+              };
+            }.e_r;
+          };
+        }.err;
+        match res_err { #none -> #ok, #some(e) -> #err(e) }
+      },
+    },
+  }
+}
+
+/// Validates value bounds and same-region dominance after a deferred-digest commit.
+///
+/// Mirrors `incremental_validate.rs::validate_deferred_edits_inc`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [node_tree]: Active [RegionNodeTree].
+/// - [dirty_nodes]: Nodes whose inputs were modified.
+/// - [subst_order]: Ordered `(old_v, new_v)` substitution pairs.
+///
+/// ## Returns
+/// `#ok` or first `#err(ZirError)`.
+validate_deferred_edits_inc(
+  m: ZirModule,
+  node_tree: RegionNodeTree,
+  dirty_nodes: [int],
+  subst_order: [(int, int)],
+) -> #ok | #err(ZirError) = match validate_deferred_subst_results(m, node_tree, subst_order) {
+  #err(e) -> #err(e),
+  #ok -> {
+    vcount = m.values.len;
+    first_err = loop i {
+      initial .err: #none | #some(ZirError) = #none;
+      while i < dirty_nodes.len && opt_zir_err_none(err);
+      c = get_int(dirty_nodes, i, -1);
+      if region_node_tree_is_live(node_tree, c) {
+        rid = if c >= 0 && c < m.nodes.len { (m.nodes[c] else #outOfBounds -> default_node()).region } else {
+          0
+        };
+        ins = node_inputs_arr(m, c);
+        err' = loop j {
+          initial .e_in: #none | #some(ZirError) = #none;
+          while j < ins.len && opt_zir_err_none(e_in);
+          inp = get_int(ins, j, -1);
+          if inp < 0 || inp >= vcount {
+            e_in' = #some(#valueOutOfBounds(inp, vcount));
+          } else {
+            vdef = m.values[inp] else #outOfBounds -> default_value_def();
+            if vdef.region == rid {
+              e_in' = match validate_def_dominates_node_core(m, node_tree, rid, c, inp) {
+                #ok -> #none,
+                #err(e) -> #some(e),
+              };
+            };
+          };
+        }.e_in;
+      };
+    }.err;
+    match first_err { #none -> #ok, #some(e) -> #err(e) }
+  },
+};
+
+/// Verifies a `#justDomainFact` step against incremental replay state in $O(|\text{matched}| \log n)$ time.
+///
+/// Mirrors `incremental_validate.rs::verify_domain_fact_inc`.
+///
+/// ## Params
+/// - [m]: Active [ZirModule].
+/// - [use_raw_ids]: `true` on step 0 (raw physical IDs), `false` for compact Fenwick IDs.
+/// - [fenwick]: Active [Fenwick] prefix tree.
+/// - [bfs_regions]: Reachable `RegionId`s in BFS order.
+/// - [node_tree]: Active [RegionNodeTree].
+/// - [step]: Certificate [RewriteStep].
+/// - [kind]: Declared [DomainFactKind].
+/// - [witness]: Embedded [LinearWitness].
+/// - [step_idx]: Zero-based step index.
+///
+/// ## Returns
+/// [DomainFactRes] (`#ok` or `#err(DomainFactError)`).
+verify_domain_fact_inc(
+  m: ZirModule,
+  use_raw_ids: bool,
+  fenwick: Fenwick,
+  bfs_regions: [int],
+  node_tree: RegionNodeTree,
+  step: RewriteStep,
+  kind: DomainFactKind,
+  witness: LinearWitness,
+  step_idx: int,
+) -> DomainFactRes = if step.matched.len == 0 {
+  #err(#invalidDomainFactMatched(step_idx, "domain-fact step has an empty matched node set"))
+} else if !arr_is_strictly_ascending(step.matched) {
+  #err(#invalidDomainFactMatched(step_idx, "domain-fact matched node ids must be strictly ascending"))
+} else {
+  tr = loop i {
+    initial .nodes: [int] = [];
+    initial .oob = false;
+    while i < step.matched.len && !oob;
+    id = get_int(step.matched, i, -1);
+    if use_raw_ids {
+      if id < 0 || id >= m.nodes.len {
+        oob' = true;
+      } else {
+        nodes' = nodes.push(id);
+      };
+    } else {
+      match fenwick_find(fenwick, id) {
+        #none -> {
+          oob' = true;
+        },
+        #some(bo) -> {
+          (b, o) = bo;
+          rid = get_int(bfs_regions, b, -1);
+          match region_node_tree_nth(node_tree, rid, o) {
+            #none -> {
+              oob' = true;
+            },
+            #some(phys) -> {
+              nodes' = nodes.push(phys);
+            },
+          };
+        },
+      };
+    };
+  };
+  if tr.oob {
+    #err(#invalidDomainFactMatched(step_idx, "domain-fact matched node id is out of bounds"))
+  } else { verify_domain_fact_nodes(m, step, tr.nodes, kind, witness, step_idx) }
+};
+
+/// Translates raw step-0 matched node IDs into `(region, rank, id)` sorted [MatchedTranslation].
+///
+/// ## Params
+/// - [m]: Active [ZirModule].
+/// - [node_tree]: Active [RegionNodeTree].
+/// - [matched]: Strictly ascending raw `NodeId`s.
+/// - [step_idx]: Zero-based step index.
+///
+/// ## Returns
+/// `#ok(MatchedTranslation)` or `#err(#matchedNodeOutOfBounds(...))`.
+local translate_raw_matched(m: ZirModule, node_tree: RegionNodeTree, matched: [int], step_idx: int) -> #ok(
+  MatchedTranslation,
+)
+  | #err(LawReplayError) {
+  node_count = m.nodes.len;
+  built = loop i {
+    initial .entries: [MatchedSortEntry] = [];
+    initial .bad_id = -1;
+    while i < matched.len && bad_id < 0;
+    id = get_int(matched, i, -1);
+    if id < 0 || id >= node_count {
+      bad_id' = id;
+    } else {
+      rid_key = (m.nodes[id] else #outOfBounds -> default_node()).region;
+      rank = match region_node_tree_rank_of(node_tree, id) { #some(r) -> r, #none -> I64_MAX };
+      rk = if rid_key >= 0 then rid_key else u32_max();
+      entries' = entries.push(MatchedSortEntry(rid_key: rk, rank:, id:));
+    };
+  };
+  if built.bad_id >= 0 { #err(#matchedNodeOutOfBounds(step_idx, built.bad_id, node_count)) } else {
+    sorted = sort_matched_entries(built.entries);
+    unpacked = loop i {
+      initial .compact: [int] = [];
+      initial .nodes: [int] = [];
+      initial .ranks: [int] = [];
+      while i < sorted.len;
+      e = sorted[i] else #outOfBounds -> default_sort_entry();
+      compact' = compact.push(e.id);
+      nodes' = nodes.push(e.id);
+      ranks' = ranks.push(e.rank);
+    };
+    #ok(MatchedTranslation(compact: unpacked.compact, nodes: unpacked.nodes, ranks: unpacked.ranks))
+  }
+}
+
+/// Translates compact (or raw on step 0) matched node IDs into physical IDs and per-region ranks.
+///
+/// Mirrors `incremental_validate.rs::translate_matched_inc`.
+///
+/// ## Params
+/// - [m]: Active [ZirModule].
+/// - [use_raw_ids]: `true` on step 0, `false` after the first incremental step.
+/// - [fenwick]: Active [Fenwick] prefix tree.
+/// - [bfs_regions]: Reachable `RegionId`s in BFS order.
+/// - [node_tree]: Active [RegionNodeTree].
+/// - [matched]: Step's matched compact/raw node IDs.
+/// - [step_idx]: Zero-based step index.
+///
+/// ## Returns
+/// `#ok(MatchedTranslation)` or `#err(LawReplayError)`.
+translate_matched_inc(
+  m: ZirModule,
+  use_raw_ids: bool,
+  fenwick: Fenwick,
+  bfs_regions: [int],
+  node_tree: RegionNodeTree,
+  matched: [int],
+  step_idx: int,
+) -> #ok(MatchedTranslation) | #err(LawReplayError) = if matched.len == 0 {
+  #err(#emptyMatchedNodes(step_idx))
+} else if !arr_is_strictly_ascending(matched) { #err(#unsortedMatchedNodes(step_idx)) } else if use_raw_ids {
+  translate_raw_matched(m, node_tree, matched, step_idx)
+} else {
+  node_count = fenwick_total(fenwick);
+  tr = loop i {
+    initial .nodes: [int] = [];
+    initial .ranks: [int] = [];
+    initial .bad_id = -1;
+    while i < matched.len && bad_id < 0;
+    compact = get_int(matched, i, -1);
+    match fenwick_find(fenwick, compact) {
+      #none -> {
+        bad_id' = compact;
+      },
+      #some(bo) -> {
+        (b, o) = bo;
+        rid = get_int(bfs_regions, b, -1);
+        match region_node_tree_nth(node_tree, rid, o) {
+          #none -> {
+            bad_id' = compact;
+          },
+          #some(phys) -> {
+            nodes' = nodes.push(phys);
+            ranks' = ranks.push(o);
+          },
+        };
+      },
+    };
+  };
+  if tr.bad_id >= 0 { #err(#matchedNodeOutOfBounds(step_idx, tr.bad_id, node_count)) } else {
+    #ok(MatchedTranslation(compact: matched, nodes: tr.nodes, ranks: tr.ranks))
+  }
+};

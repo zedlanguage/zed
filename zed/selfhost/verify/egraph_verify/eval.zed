@@ -1,0 +1,428 @@
+//! Independent tiny-TCB `ConstantFold` and `AcCanonicalize` step verifiers for `verify.egraph_verify`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/eval.rs 1-to-1, delegating AC multiset/identity/idempotence
+//! helpers to `verify.egraph_verify.eval_ac`.
+
+import verify.egraph_verify.error.{EGraphVerifyError, StepPairErr};
+
+import verify.egraph_verify.eval_ac.{
+  ac_idempotent_reduction_ok,
+  ac_identity_reduction_ok,
+  collect_ac_leaves,
+  is_exact_binary_float_swap,
+  same_multiset,
+};
+
+import verify.egraph_verify.term.{CertAcOp, CertNode, TotalityFact, secret_taint_is_secret};
+
+import verify.egraph_verify.term_ops.{cert_node_eq};
+
+import verify.egraph_verify.types.{
+  CertLawFlags,
+  CertRewriteSafety,
+  flag_approx_or_reals_bit,
+  flag_exact_boolean_bitwise_bit,
+  flag_exact_integer_bit,
+  law_flags_contains,
+  safety_max,
+};
+
+import verify.egraph_verify.uf.{
+  EClassUnionFind,
+  TermAnalysis,
+  ec_uf_class_float,
+  ec_uf_term_or_children_secret,
+  get_secret,
+  get_sort,
+  unify_sorts,
+};
+
+import verify.codec_int.{int_abs};
+
+import zir.arr.{get_bool, get_int};
+
+/// Shared read-only verification context passed to atomic step checkers.
+///
+/// ## Fields
+/// - [terms]: post-ordered term arena.
+/// - [ta]: finalized term analysis.
+/// - [uf]: current monotone e-class union-find.
+/// - [flags]: active certificate law flags.
+struct StepVerifyCtx { terms: [CertNode], ta: TermAnalysis, uf: EClassUnionFind, flags: CertLawFlags }
+
+/// Result of atomic step verification.
+type StepCheckRes = #ok | #err(EGraphVerifyError);
+
+/// Result of exact constant folding or AC annihilation.
+///
+/// ## Fields
+/// - [node]: derived constant [CertNode].
+/// - [safety]: derived `@cryptosafe` safety class.
+local struct FoldDerived { node: CertNode, safety: CertRewriteSafety }
+
+/// Fallible result for constant folding.
+local type FoldRes = #ok(FoldDerived) | #err(EGraphVerifyError);
+
+/// Checks `@cryptosafe` secret isolation and `Wipe` barrier preservation for [safety].
+///
+/// Mirrors `crates/zed-verify/src/egraph_verify/eval.rs::check_step_safety`.
+///
+/// ## Params
+/// - [ctx]: verification context.
+/// - [step_idx]: current step index.
+/// - [lhs]: left term handle.
+/// - [rhs]: right term handle.
+/// - [safety]: effective `@cryptosafe` safety class.
+///
+/// ## Returns
+/// `#ok` or `#err(EGraphVerifyError)`.
+check_step_safety(
+  ctx: StepVerifyCtx,
+  step_idx: int,
+  lhs: int,
+  rhs: int,
+  safety: CertRewriteSafety,
+) -> StepCheckRes {
+  either_secret = secret_taint_is_secret(get_secret(ctx.ta.secret, lhs))
+    || secret_taint_is_secret(get_secret(ctx.ta.secret, rhs))
+    || ec_uf_term_or_children_secret(ctx.uf, ctx.terms, lhs)
+    || ec_uf_term_or_children_secret(ctx.uf, ctx.terms, rhs);
+  either_wipe = get_bool(ctx.ta.has_wipe, lhs, false) || get_bool(ctx.ta.has_wipe, rhs, false);
+  match safety {
+    #crsSecretSafe -> #ok,
+    #crsPublicOnly -> if either_secret {
+      #err(#egSecretViolation(StepPairErr(step: step_idx, lhs:, rhs:)))
+    } else { #ok },
+    #crsEliminatesWipe -> if either_secret || either_wipe {
+      #err(#egWipeElisionViolation(StepPairErr(step: step_idx, lhs:, rhs:)))
+    } else { #ok },
+  }
+}
+
+/// Evaluates `AcMulti(Mul, args)` constant folding or `PublicOnly` zero annihilation.
+///
+/// ## Params
+/// - [ctx]: verification context.
+/// - [step_idx]: step index.
+/// - [lhs]: left term handle.
+/// - [rhs]: right term handle.
+/// - [args]: operand handles.
+/// - [all_total]: `true` when every operand is statically total.
+///
+/// ## Returns
+/// `#ok(FoldDerived)` or `#err(EGraphVerifyError)`.
+local eval_ac_mul(
+  ctx: StepVerifyCtx,
+  step_idx: int,
+  lhs: int,
+  rhs: int,
+  args: [int],
+  all_total: bool,
+) -> FoldRes {
+  def_nd: CertNode = #cnConstBool(false);
+  st = loop i {
+    initial .acc = 1;
+    initial .all_const = true;
+    initial .has_zero = false;
+    while i < args.len;
+    a = get_int(args, i, 0);
+    nd: CertNode = ctx.terms[a] else #outOfBounds -> def_nd;
+    match nd {
+      #cnConstInt(v) -> {
+        if v == 0 {
+          has_zero' = true;
+        };
+        acc' = acc * v;
+      },
+      _ -> {
+        all_const' = false;
+      },
+    };
+  };
+  if st.all_const { #ok(FoldDerived(node: #cnConstInt(st.acc), safety: #crsSecretSafe)) } else if st.has_zero
+    && law_flags_contains(ctx.flags, flag_exact_integer_bit()) {
+    if !all_total { #err(#egTotalityViolation(StepPairErr(step: step_idx, lhs:, rhs:))) } else {
+      ls_ok = match unify_sorts(get_sort(ctx.ta.sort, lhs), #csInt) { #some(_) -> true, #none -> false };
+      rs_ok = match unify_sorts(get_sort(ctx.ta.sort, rhs), #csInt) { #some(_) -> true, #none -> false };
+      if !ls_ok || !rs_ok { #err(#egSortMismatch(StepPairErr(step: step_idx, lhs:, rhs:))) } else {
+        #ok(FoldDerived(node: #cnConstInt(0), safety: #crsPublicOnly))
+      }
+    }
+  } else { #err(#egInvalidConstantFold(StepPairErr(step: step_idx, lhs:, rhs:))) }
+}
+
+/// Evaluates `AcMulti(And | Or, args)` constant folding or `PublicOnly` boolean annihilation.
+///
+/// ## Params
+/// - [ctx]: verification context.
+/// - [step_idx]: step index.
+/// - [lhs]: left term handle.
+/// - [rhs]: right term handle.
+/// - [op]: `#caAnd` or `#caOr`.
+/// - [args]: operand handles.
+/// - [all_total]: `true` when every operand is statically total.
+///
+/// ## Returns
+/// `#ok(FoldDerived)` or `#err(EGraphVerifyError)`.
+local eval_ac_bool(
+  ctx: StepVerifyCtx,
+  step_idx: int,
+  lhs: int,
+  rhs: int,
+  op: CertAcOp,
+  args: [int],
+  all_total: bool,
+) -> FoldRes {
+  def_nd: CertNode = #cnConstInt(0);
+  is_and = match op { #caAnd -> true, _ -> false };
+  ann = !is_and;
+  st = loop i {
+    initial .acc = is_and;
+    initial .all_const = true;
+    initial .has_ann = false;
+    while i < args.len;
+    a = get_int(args, i, 0);
+    nd: CertNode = ctx.terms[a] else #outOfBounds -> def_nd;
+    match nd {
+      #cnConstBool(b) -> {
+        if b == ann {
+          has_ann' = true;
+        };
+        acc' = if is_and then acc && b else acc || b;
+      },
+      _ -> {
+        all_const' = false;
+      },
+    };
+  };
+  if st.all_const { #ok(FoldDerived(node: #cnConstBool(st.acc), safety: #crsSecretSafe)) } else if st.has_ann
+    && law_flags_contains(ctx.flags, flag_exact_boolean_bitwise_bit()) {
+    if !all_total { #err(#egTotalityViolation(StepPairErr(step: step_idx, lhs:, rhs:))) } else {
+      #ok(FoldDerived(node: #cnConstBool(ann), safety: #crsPublicOnly))
+    }
+  } else { #err(#egInvalidConstantFold(StepPairErr(step: step_idx, lhs:, rhs:))) }
+}
+
+/// Evaluates exact AC constant fold (`Add`, `Mul`, `And`, `Or`) or annihilation.
+///
+/// ## Params
+/// - [ctx]: verification context.
+/// - [step_idx]: step index.
+/// - [lhs]: left term handle.
+/// - [rhs]: right term handle.
+/// - [op]: AC operator.
+/// - [args]: operand handles.
+///
+/// ## Returns
+/// `#ok(FoldDerived)` or `#err(EGraphVerifyError)`.
+local eval_ac_fold(
+  ctx: StepVerifyCtx,
+  step_idx: int,
+  lhs: int,
+  rhs: int,
+  op: CertAcOp,
+  args: [int],
+) -> FoldRes {
+  def_tot: TotalityFact = #tfMayFault;
+  def_nd: CertNode = #cnConstBool(false);
+  all_total = loop i {
+    initial .ok = true;
+    while i < args.len && ok;
+    a = get_int(args, i, 0);
+    tf: TotalityFact = ctx.ta.totality[a] else #outOfBounds -> def_tot;
+    is_t = match tf { #tfTotal -> true, #tfMayFault -> false };
+    if !is_t {
+      ok' = false;
+    };
+  }.ok;
+  match op {
+    #caAdd -> {
+      st = loop i {
+        initial .acc = 0;
+        initial .ok = true;
+        while i < args.len && ok;
+        a = get_int(args, i, 0);
+        nd: CertNode = ctx.terms[a] else #outOfBounds -> def_nd;
+        match nd {
+          #cnConstInt(v) -> {
+            acc' = acc + v;
+          },
+          _ -> {
+            ok' = false;
+          },
+        };
+      };
+      if st.ok { #ok(FoldDerived(node: #cnConstInt(st.acc), safety: #crsSecretSafe)) } else {
+        #err(#egInvalidConstantFold(StepPairErr(step: step_idx, lhs:, rhs:)))
+      }
+    },
+    #caMul -> eval_ac_mul(ctx, step_idx, lhs, rhs, args, all_total),
+    #caAnd -> eval_ac_bool(ctx, step_idx, lhs, rhs, op, args, all_total),
+    #caOr -> eval_ac_bool(ctx, step_idx, lhs, rhs, op, args, all_total),
+    _ -> #err(#egInvalidConstantFold(StepPairErr(step: step_idx, lhs:, rhs:))),
+  }
+}
+
+/// Evaluates exact unary, binary, or AC constant fold on [src].
+///
+/// ## Params
+/// - [ctx]: verification context.
+/// - [step_idx]: step index.
+/// - [lhs]: left term handle.
+/// - [rhs]: right term handle.
+/// - [src]: source term being folded.
+///
+/// ## Returns
+/// `#ok(FoldDerived)` or `#err(EGraphVerifyError)`.
+local eval_exact_fold_or_annihilate(
+  ctx: StepVerifyCtx,
+  step_idx: int,
+  lhs: int,
+  rhs: int,
+  src: int,
+) -> FoldRes {
+  def_nd: CertNode = #cnConstBool(false);
+  sn: CertNode = ctx.terms[src] else #outOfBounds -> def_nd;
+  inv = #err(#egInvalidConstantFold(StepPairErr(step: step_idx, lhs:, rhs:)));
+  match sn {
+    #cnUnary(u) -> {
+      an: CertNode = ctx.terms[u.arg] else #outOfBounds -> def_nd;
+      match u.op {
+        #cuNeg -> match an {
+          #cnConstInt(v) -> #ok(FoldDerived(node: #cnConstInt(-v), safety: #crsSecretSafe)),
+          _ -> inv,
+        },
+        #cuAbs -> match an {
+          #cnConstInt(v) -> #ok(FoldDerived(node: #cnConstInt(int_abs(v)), safety: #crsSecretSafe)),
+          _ -> inv,
+        },
+        #cuNot -> match an {
+          #cnConstBool(b) -> #ok(FoldDerived(node: #cnConstBool(!b), safety: #crsSecretSafe)),
+          _ -> inv,
+        },
+        _ -> inv,
+      }
+    },
+    #cnBinary(b) -> match b.op {
+      #cbSub -> {
+        an: CertNode = ctx.terms[b.lhs] else #outOfBounds -> def_nd;
+        bn: CertNode = ctx.terms[b.rhs] else #outOfBounds -> def_nd;
+        match an {
+          #cnConstInt(va) -> match bn {
+            #cnConstInt(vb) -> #ok(FoldDerived(node: #cnConstInt(va - vb), safety: #crsSecretSafe)),
+            _ -> inv,
+          },
+          _ -> inv,
+        }
+      },
+      _ -> inv,
+    },
+    #cnAcMulti(ac) -> if ac.args.len > 0 { eval_ac_fold(ctx, step_idx, lhs, rhs, ac.op, ac.args) } else {
+      inv
+    },
+    _ -> inv,
+  }
+}
+
+/// Independently verifies one `#cjConstantFold` proof step.
+///
+/// Mirrors `crates/zed-verify/src/egraph_verify/eval.rs::verify_constant_fold_step`.
+///
+/// ## Params
+/// - [ctx]: verification context.
+/// - [step_idx]: step index.
+/// - [lhs]: left term handle.
+/// - [rhs]: right term handle.
+/// - [forward]: `true` when `lhs -> rhs`.
+/// - [claimed_safety]: claimed `@cryptosafe` safety class.
+///
+/// ## Returns
+/// `#ok` or `#err(EGraphVerifyError)`.
+verify_constant_fold_step(
+  ctx: StepVerifyCtx,
+  step_idx: int,
+  lhs: int,
+  rhs: int,
+  forward: bool,
+  claimed_safety: CertRewriteSafety,
+) -> StepCheckRes {
+  src = if forward then lhs else rhs;
+  dst = if forward then rhs else lhs;
+  if get_bool(ctx.ta.float_tainted, src, false)
+    || get_bool(ctx.ta.float_tainted, dst, false)
+    || ec_uf_class_float(ctx.uf, src)
+    || ec_uf_class_float(ctx.uf, dst) {
+    #err(#egFloatTaintViolation(StepPairErr(step: step_idx, lhs:, rhs:)))
+  } else if get_bool(ctx.ta.has_wipe, src, false) || get_bool(ctx.ta.has_wipe, dst, false) {
+    #err(#egWipeElisionViolation(StepPairErr(step: step_idx, lhs:, rhs:)))
+  } else {
+    match eval_exact_fold_or_annihilate(ctx, step_idx, lhs, rhs, src) {
+      #err(e) -> #err(e),
+      #ok(fd) -> {
+        def_nd: CertNode = #cnConstBool(false);
+        dn: CertNode = ctx.terms[dst] else #outOfBounds -> def_nd;
+        if !cert_node_eq(dn, fd.node) {
+          #err(#egInvalidConstantFold(StepPairErr(step: step_idx, lhs:, rhs:)))
+        } else {
+          eff = safety_max(claimed_safety, fd.safety);
+          check_step_safety(ctx, step_idx, lhs, rhs, eff)
+        }
+      },
+    }
+  }
+}
+
+/// Independently verifies one `#cjAcCanonicalize` proof step.
+///
+/// Mirrors `crates/zed-verify/src/egraph_verify/eval.rs::verify_ac_canonicalize_step`.
+///
+/// ## Params
+/// - [ctx]: verification context.
+/// - [step_idx]: step index.
+/// - [lhs]: left term handle.
+/// - [rhs]: right term handle.
+/// - [forward]: `true` when `lhs` reduces to `rhs`.
+///
+/// ## Returns
+/// `#ok` or `#err(EGraphVerifyError)`.
+verify_ac_canonicalize_step(
+  ctx: StepVerifyCtx,
+  step_idx: int,
+  lhs: int,
+  rhs: int,
+  forward: bool,
+) -> StepCheckRes {
+  src = if forward then lhs else rhs;
+  dst = if forward then rhs else lhs;
+  if get_bool(ctx.ta.has_wipe, src, false) != get_bool(ctx.ta.has_wipe, dst, false) {
+    #err(#egWipeElisionViolation(StepPairErr(step: step_idx, lhs:, rhs:)))
+  } else {
+    either_flt = get_bool(ctx.ta.float_tainted, src, false)
+      || get_bool(ctx.ta.float_tainted, dst, false)
+      || ec_uf_class_float(ctx.uf, src)
+      || ec_uf_class_float(ctx.uf, dst);
+    if either_flt && !law_flags_contains(ctx.flags, flag_approx_or_reals_bit()) {
+      if is_exact_binary_float_swap(ctx.terms, src, dst) { #ok } else {
+        #err(#egFloatTaintViolation(StepPairErr(step: step_idx, lhs:, rhs:)))
+      }
+    } else {
+      def_nd: CertNode = #cnConstBool(false);
+      sn: CertNode = ctx.terms[src] else #outOfBounds -> def_nd;
+      match sn {
+        #cnAcMulti(ac) -> match collect_ac_leaves(ctx.terms, src, ac.op) {
+          #err(e) -> #err(e),
+          #ok(sl) -> match collect_ac_leaves(ctx.terms, dst, ac.op) {
+            #err(e) -> #err(e),
+            #ok(dl) -> if same_multiset(sl, dl) { #ok } else if either_flt {
+              #err(#egFloatTaintViolation(StepPairErr(step: step_idx, lhs:, rhs:)))
+            } else if ac_identity_reduction_ok(ctx.terms, ctx.ta, ctx.flags, ac.op, sl, dl)
+              || ac_idempotent_reduction_ok(ctx.flags, ac.op, sl, dl) { #ok } else {
+              #err(#egInvalidAcCanonicalize(StepPairErr(step: step_idx, lhs:, rhs:)))
+            },
+          },
+        },
+        _ -> #err(#egInvalidAcCanonicalize(StepPairErr(step: step_idx, lhs:, rhs:))),
+      }
+    }
+  }
+}

@@ -1,0 +1,402 @@
+//! Self-contained exact monoid classification, linear side-condition problem builders, and Law-23
+//! port-commutation policy checks for independent law replay.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/monoid.rs
+//!
+//! Pairs `verify.law_replay.monoid_types` and `verify.law_replay.monoid_port` with collection, scan-monoid,
+//! and identity analyzers.
+
+import intern.interner.{SymId};
+
+import verify.law_replay.error.{LawReplayContext, PortCommutePolicy};
+
+import verify.law_replay.guards_core.{const_i64};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_const_of, replay_index_producer};
+
+import verify.law_replay.keypath.{node_inputs_arr};
+
+import verify.law_replay.monoid_port.{
+  build_distinct_ints_problem,
+  build_in_half_open_range_problem,
+  build_nonzero_int_problem,
+  extract_port_const_int_key,
+  verify_port_commutation,
+};
+
+import verify.law_replay.monoid_types.{
+  Carrier,
+  IdentityKind,
+  MonoidKind,
+  ScanMonoid,
+  carrier_eq,
+  carrier_of,
+  classify_monoid,
+  const_matches_identity,
+  monoid_kind_of,
+};
+
+import verify.linear.{LinearProblem};
+
+import zir.bytes.{int_fits_i64};
+
+import zir.facts.{ZirType};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// Extracts an exact `i64` constant from [vid], delegating to `guards_core.const_i64`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [vid]: Candidate `ValueId`.
+///
+/// ## Returns
+/// `#some(n)` or `#none`.
+monoid_const_i64(m: ZirModule, idx: ReplayIndex, vid: int) -> #some(int) | #none = const_i64(m, idx, vid);
+
+/// Iteratively returns `true` iff [ty] is or admits a collection type (`Array`/`Map`/`Set`/`Range`).
+///
+/// Mirrors `monoid.rs::is_collection_type`.
+///
+/// ## Params
+/// - [ty]: Candidate [ZirType].
+///
+/// ## Returns
+/// `true` iff any reachable union arm is `#array`, `#map`, `#set`, or `#range`.
+is_collection_type(ty: ZirType) -> bool = loop {
+  initial stack = [ty];
+  initial found = false;
+  while stack.len > 0 && !found;
+  match stack.pop() {
+    #empty -> {
+      stack' = [];
+    },
+    (rest, cur) -> match cur {
+      #array(_) -> {
+        found' = true;
+        stack' = rest;
+      },
+      #map(_, _) -> {
+        found' = true;
+        stack' = rest;
+      },
+      #set(_) -> {
+        found' = true;
+        stack' = rest;
+      },
+      #range(_) -> {
+        found' = true;
+        stack' = rest;
+      },
+      #union(arms) -> {
+        stack' = loop i {
+          initial s = rest;
+          while i < arms.len;
+          s' = s.push(arms[i] else #outOfBounds -> #unit);
+          s
+        };
+      },
+      _ -> {
+        stack' = rest;
+      },
+    },
+  };
+  found
+};
+
+/// Checks whether `#rangeMake(inc)` with `[lo_v, hi_v]` defines an empty `i64` range.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [inc]: `true` for inclusive range, `false` for exclusive.
+/// - [lo_v]: Lower-bound operand `ValueId`.
+/// - [hi_v]: Upper-bound operand `ValueId`.
+///
+/// ## Returns
+/// `true` iff both bounds are `i64` integer constants and the resulting range is empty.
+local is_empty_const_range(
+  m: ZirModule,
+  idx: ReplayIndex,
+  inc: bool,
+  lo_v: int,
+  hi_v: int,
+) -> bool = match replay_index_const_of(idx, m, lo_v) {
+  #some(#int(lo)) -> match replay_index_const_of(idx, m, hi_v) {
+    #some(#int(hi)) -> if int_fits_i64(lo) && int_fits_i64(hi) { if inc then lo > hi else lo >= hi } else {
+      false
+    },
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Recognizes statically empty literal collection constructors (`[]`, `{}`, `Set()`, empty ranges).
+///
+/// Mirrors `monoid.rs::static_empty_collection`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [vid]: Candidate collection `ValueId`.
+///
+/// ## Returns
+/// `#some(op)` when [vid] is statically empty, otherwise `#none`.
+static_empty_collection(m: ZirModule, idx: ReplayIndex, vid: int) -> #some(PrimOp)
+  | #none = match replay_index_producer(idx, vid) {
+  #none -> #none,
+  #some(prod) -> if prod < 0 || prod >= m.nodes.len { #none } else {
+    n = m.nodes[prod] else #outOfBounds -> default_node();
+    ins = node_inputs_arr(m, prod);
+    match n.kind {
+      #prim(op) -> match op {
+        #arrayMake -> if ins.len == 0 then #some(op) else #none,
+        #seqMake -> if ins.len == 0 then #some(op) else #none,
+        #mapMake -> if ins.len == 0 then #some(op) else #none,
+        #setMake -> if ins.len == 0 then #some(op) else #none,
+        #rangeMake(inc) -> if ins.len == 2 {
+          lo_v = ins[0] else #outOfBounds -> -1;
+          hi_v = ins[1] else #outOfBounds -> -1;
+          if is_empty_const_range(m, idx, inc, lo_v, hi_v) then #some(op) else #none
+        } else { #none },
+        _ -> #none,
+      },
+      _ -> #none,
+    }
+  },
+};
+
+/// Recognizes statically singleton array/sequence constructors (`[elem]`, `Seq([elem])`).
+///
+/// Mirrors `monoid.rs::static_singleton_collection`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [vid]: Candidate collection `ValueId`.
+///
+/// ## Returns
+/// `#some((op, elem_vid))` or `#none`.
+static_singleton_collection(m: ZirModule, idx: ReplayIndex, vid: int) -> #some((PrimOp, int))
+  | #none = match replay_index_producer(idx, vid) {
+  #none -> #none,
+  #some(prod) -> if prod < 0 || prod >= m.nodes.len { #none } else {
+    n = m.nodes[prod] else #outOfBounds -> default_node();
+    ins = node_inputs_arr(m, prod);
+    match n.kind {
+      #prim(op) -> if (op is #arrayMake || op is #seqMake) && ins.len == 1 {
+        #some((op, ins[0] else #outOfBounds -> -1))
+      } else { #none },
+      _ -> #none,
+    }
+  },
+};
+
+/// Classifies a primitive opcode [op] with output type [out_ty] into a [ScanMonoid].
+///
+/// ## Params
+/// - [op]: Primitive operation.
+/// - [out_ty]: Static output [ZirType].
+///
+/// ## Returns
+/// `#some((ScanMonoid, PrimOp))` or `#none`.
+classify_prim_monoid(op: PrimOp, out_ty: ZirType) -> #some((ScanMonoid, PrimOp))
+  | #none = match monoid_kind_of(op) {
+  #none -> #none,
+  #some(mk) -> match carrier_of(out_ty) { #none -> #none, #some(c) -> classify_monoid(mk, c) },
+};
+
+/// Recognizes a binary closure $\lambda (a, b).\; \mathrm{prim}(a, b)$ and returns its [PrimOp].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [val]: Candidate closure `ValueId`.
+///
+/// ## Returns
+/// `#some(PrimOp)` or `#none`.
+local binary_lambda_prim(m: ZirModule, idx: ReplayIndex, val: int) -> #some(PrimOp)
+  | #none = match replay_index_producer(idx, val) {
+  #none -> #none,
+  #some(prod) -> {
+    n = m.nodes[prod] else #outOfBounds -> default_node();
+    match n.kind {
+      #lambda(body, _, _) -> if body < 0 || body >= m.regions.len { #none } else {
+        reg = m.regions[body] else #outOfBounds -> default_region();
+        if reg.params.len != 2 || reg.results.len != 1 { #none } else {
+          r0 = reg.results[0] else #outOfBounds -> -1;
+          match replay_index_producer(idx, r0) {
+            #none -> #none,
+            #some(rp) -> {
+              rn = m.nodes[rp] else #outOfBounds -> default_node();
+              ins = node_inputs_arr(m, rp);
+              p0 = reg.params[0] else #outOfBounds -> -1;
+              p1 = reg.params[1] else #outOfBounds -> -1;
+              match rn.kind {
+                #prim(op) -> if ins.len == 2
+                  && (ins[0] else #outOfBounds -> -2) == p0
+                  && (ins[1] else #outOfBounds -> -2) == p1 { #some(op) } else { #none },
+                _ -> #none,
+              }
+            },
+          }
+        }
+      },
+      _ -> #none,
+    }
+  },
+};
+
+/// Classifies a `PrefixScan` step function and packed [flags] against [out_ty].
+///
+/// Mirrors `monoid.rs::classify_scan_monoid`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [step_fn]: Step closure `ValueId`.
+/// - [flags]: Packed `PrefixScan` flags word (`(flags >> 5) & 0x1F` encodes builtin monoid tag).
+/// - [out_ty]: Static scan carrier [ZirType].
+///
+/// ## Returns
+/// `#some((ScanMonoid, PrimOp))` or `#none`.
+classify_scan_monoid(m: ZirModule, idx: ReplayIndex, step_fn: int, flags: int, out_ty: ZirType) -> #some(
+  (ScanMonoid, PrimOp),
+)
+  | #none = match carrier_of(out_ty) {
+  #none -> #none,
+  #some(out_carrier) -> {
+    tag = bitAnd(shr(flags, 5), 31);
+    resolved: #some((MonoidKind, Carrier)) | #none = if tag == 1 { #some((#add, #int)) } else if tag == 2 {
+      #some((#mul, #int))
+    } else if tag == 5 { #some((#bitAnd, #int)) } else if tag == 6 { #some((#bitOr, #int)) } else if tag
+      == 7 { #some((#bitXor, #int)) } else if tag == 8 { #some((#and, #bool)) } else if tag == 9 {
+      #some((#or, #bool))
+    } else {
+      match binary_lambda_prim(m, idx, step_fn) {
+        #none -> #none,
+        #some(op) -> match monoid_kind_of(op) { #none -> #none, #some(mk) -> #some((mk, out_carrier)) },
+      }
+    };
+    match resolved {
+      #none -> #none,
+      #some(pair) -> {
+        (op, carrier) = pair;
+        if !carrier_eq(carrier, out_carrier) then #none else classify_monoid(op, carrier)
+      },
+    }
+  },
+};
+
+/// Returns `true` iff [init_vid] produces the exact identity value [id_kind].
+///
+/// Mirrors `monoid.rs::init_is_identity`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [init_vid]: Candidate identity `ValueId`.
+/// - [id_kind]: Required [IdentityKind].
+///
+/// ## Returns
+/// `true` iff [init_vid] statically constructs [id_kind].
+init_is_identity(
+  m: ZirModule,
+  idx: ReplayIndex,
+  init_vid: int,
+  id_kind: IdentityKind,
+) -> bool = match replay_index_producer(idx, init_vid) {
+  #none -> false,
+  #some(prod) -> if prod < 0 || prod >= m.nodes.len { false } else {
+    n = m.nodes[prod] else #outOfBounds -> default_node();
+    match n.kind {
+      #constVal(cid) -> if cid >= 0 && cid < m.consts.len {
+        const_matches_identity(m.consts[cid] else #outOfBounds -> #unit, id_kind)
+      } else { false },
+      #prim(#arrayMake) -> id_kind is #emptyArray && n.inputs.len == 0,
+      _ -> false,
+    }
+  },
+};
+
+/// Builds the canonical [LinearProblem] asserting `val != 0`.
+///
+/// ## Params
+/// - [val]: Exact arbitrary-precision integer.
+///
+/// ## Returns
+/// `#some(LinearProblem)` when `val != 0`, or `#none`.
+nonzero_int_problem(val: int) -> #some(LinearProblem) | #none = build_nonzero_int_problem(val);
+
+/// Builds the canonical [LinearProblem] asserting `k1 != k2`.
+///
+/// ## Params
+/// - [k1]: First integer key.
+/// - [k2]: Second integer key.
+///
+/// ## Returns
+/// `#some(LinearProblem)` when `k1 != k2`, or `#none`.
+distinct_ints_problem(k1: int, k2: int) -> #some(LinearProblem) | #none = build_distinct_ints_problem(k1, k2);
+
+/// Builds the canonical [LinearProblem] asserting `lo <= k < hi`.
+///
+/// ## Params
+/// - [k]: Integer index.
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Exclusive upper bound.
+///
+/// ## Returns
+/// `#some(LinearProblem)` when `lo <= k < hi`, or `#none`.
+in_half_open_range_problem(k: int, lo: int, hi: int) -> #some(LinearProblem)
+  | #none = build_in_half_open_range_problem(k, lo, hi);
+
+/// Extracts an integer constant key from the payload of `#portCall` [nid].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [nid]: `PortCall` `NodeId`.
+///
+/// ## Returns
+/// `#some(key_int)` or `#none`.
+port_const_int_key(m: ZirModule, idx: ReplayIndex, nid: int) -> #some(int)
+  | #none = extract_port_const_int_key(m, idx, nid);
+
+/// Independently verifies whether two `PortCall` nodes may commute under Law 23.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: Active [ReplayIndex].
+/// - [ctx]: Active [LawReplayContext].
+/// - [n1]: First `PortCall` `NodeId`.
+/// - [p1]: Interned port symbol of [n1].
+/// - [n2]: Second `PortCall` `NodeId`.
+/// - [p2]: Interned port symbol of [n2].
+/// - [in_theta]: `true` when both calls reside inside a `Theta` loop body.
+///
+/// ## Returns
+/// `#some((PortCommutePolicy, optional LinearProblem))` when authorized, or `#none`.
+check_port_commutation(
+  m: ZirModule,
+  idx: ReplayIndex,
+  ctx: LawReplayContext,
+  n1: int,
+  p1: SymId,
+  n2: int,
+  p2: SymId,
+  in_theta: bool,
+) -> #some((PortCommutePolicy, #some(LinearProblem) | #none)) | #none = verify_port_commutation(
+  m,
+  idx,
+  ctx,
+  n1,
+  p1,
+  n2,
+  p2,
+  in_theta,
+);

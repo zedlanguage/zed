@@ -1,0 +1,311 @@
+//! Shared call-pair wiring, topological ordering, strictness-forcing, and self-call helpers for
+//! `rec_fuse_check_precond_{rec,trmc,stream,reindex}`.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_precond_rec.rs
+
+import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty};
+
+import verify.rec_fuse_check_emit.{
+  collect_kind_children,
+  node_inputs_or_empty,
+  node_outputs_or_empty,
+  topo_nodes,
+};
+
+import verify.rec_fuse_check_precond.{
+  OptCallerOrder,
+  PrecondCtx,
+  TrmcListFuncInfo,
+  TrmcStage2Info,
+  classify_node_subtree_effect,
+};
+
+import verify.rec_fuse_check_precond_prim.{EffectKind};
+
+import verify.rec_fuse_check_types.{RecFuseCheckError, StepValueErr, err_fail, err_impure, err_witness};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, PrimOp};
+
+/// Empty result type for precondition guard checks.
+type PrecondUnitRes = #ok | #err(RecFuseCheckError);
+
+/// Returns the branch regions of a `Gamma` span, or `[]` if out of bounds.
+gamma_branches_or_empty(m: ZirModule, branches: IdSpan) -> [RegionId] = match zir_region_pool_slice(
+  m,
+  branches,
+) {
+  #some(bs) -> bs,
+  #none -> [],
+};
+
+/// Returns the first index of [target] in [xs], or `-1` when absent.
+index_of_int(xs: [int], target: int) -> int {
+  loop i {
+    initial .pos = -1;
+    while i < xs.len && pos < 0;
+    if get_int(xs, i, target - 1) == target {
+      pos' = i;
+    };
+  }.pos
+}
+
+/// Checks topological ordering and intervening-node totality between [first_call] and [second_call] using an
+/// optional `O(1)` [caller_order] index or linear fallback.
+///
+/// Mirrors `rec_fuse_check_precond_rec::check_caller_pair_order_pos`.
+check_caller_pair_order_pos(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  func_impure: [bool],
+  caller_order: OptCallerOrder,
+  caller_region: RegionId,
+  first_call: NodeId,
+  second_call: NodeId,
+  first_effect: EffectKind,
+  step_index: int,
+) -> PrecondUnitRes {
+  order = topo_nodes(region_orders, caller_region);
+  (i1, i2) = match caller_order {
+    #some(co) -> if co.pos.contains(first_call) && co.pos.contains(second_call) {
+      (co.pos.get(first_call) else #notFound -> -1, co.pos.get(second_call) else #notFound -> -1)
+    } else { (-1, -1) },
+    #none -> (index_of_int(order, first_call), index_of_int(order, second_call)),
+  };
+  if i1 < 0 || i2 < 0 || i1 >= i2 {
+    #err(
+      err_witness(
+        step_index,
+        "producer and consumer nodes must appear in topological order in caller_region",
+      ),
+    )
+  } else if first_effect == #totalPure || i1 + 1 == i2 { #ok } else {
+    fast_ok = match caller_order {
+      #some(co) -> get_int(co.non_total_prefix, i2, -1) == get_int(co.non_total_prefix, i1 + 1, -2),
+      #none -> false,
+    };
+    if fast_ok { #ok } else {
+      loop {
+        initial idx = i1 + 1;
+        initial .res: PrecondUnitRes = #ok;
+        while idx < i2 && res is #ok;
+        mid_nid = get_int(order, idx, -1);
+        res' = match classify_node_subtree_effect(m, func_impure, mid_nid, #none, []) {
+          #err(node) -> #err(err_impure(step_index, node)),
+          #ok(#totalPure) -> #ok,
+          #ok(_) -> #err(
+            err_fail(step_index, "may-fail node between producer and consumer forbids reordering"),
+          ),
+        };
+        idx' = idx + 1;
+      }.res
+    }
+  }
+}
+
+/// Checks caller pair order without a precomputed `CallerOrder` index.
+///
+/// Mirrors `rec_fuse_check_precond_rec::check_caller_pair_order`.
+check_caller_pair_order(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  func_impure: [bool],
+  caller_region: RegionId,
+  first_call: NodeId,
+  second_call: NodeId,
+  first_effect: EffectKind,
+  step_index: int,
+) -> PrecondUnitRes = check_caller_pair_order_pos(
+  m,
+  region_orders,
+  func_impure,
+  #none,
+  caller_region,
+  first_call,
+  second_call,
+  first_effect,
+  step_index,
+);
+
+/// Returns `true` iff [root] or any descendant contains a direct self-call to [fid].
+///
+/// Mirrors `rec_fuse_check_precond_rec::region_has_self_call`.
+region_has_self_call(m: ZirModule, fid: FuncId, root: RegionId) -> bool {
+  empty_stk: [RegionId] = [];
+  loop {
+    initial stk: [RegionId] = [root];
+    initial .found = false;
+    while stk.len > 0 && !found;
+    (rest, rid) = stk.pop() else #empty -> (empty_stk, -1);
+    reg = m.regions[rid] else #outOfBounds -> region_empty();
+    step = loop ni {
+      initial .f = false;
+      initial .st = rest;
+      while ni < reg.nodes.len && !f;
+      nid = get_int(reg.nodes, ni, -1);
+      kind = (m.nodes[nid] else #outOfBounds -> node_empty()).kind;
+      is_self = match kind { #apply(#direct(c)) -> c == fid, _ -> false };
+      if is_self {
+        f' = true;
+      } else {
+        kids = collect_kind_children(m, kind);
+        st' = loop ki {
+          initial .acc = st;
+          while ki < kids.len;
+          acc' = acc.push(get_int(kids, ki, -1));
+        }.acc;
+      };
+    };
+    found' = step.f;
+    stk' = step.st;
+  }.found
+}
+
+/// Returns `true` iff [op] strictly propagates failure atoms from input slot [input_idx].
+local prim_strictly_bubbles_operand(op: PrimOp, input_idx: int) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #div -> true,
+  #mod -> true,
+  #neg -> true,
+  #abs -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #not -> true,
+  #xor -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #bitNot -> true,
+  #shl -> true,
+  #shr -> true,
+  #pow -> true,
+  #tupleGet(_) -> true,
+  #arrayGet -> true,
+  #arrayLen -> true,
+  #arrayPush -> input_idx == 0,
+  _ -> false,
+};
+
+/// Returns `true` iff [src_val] is unconditionally forced in strict atom-bubbling operand position reaching
+/// [target_val] within [region].
+///
+/// Mirrors `rec_fuse_check_precond_rec::is_strictly_forced_in_region`.
+is_strictly_forced_in_region(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  region: RegionId,
+  src_val: ValueId,
+  target_val: ValueId,
+) -> bool {
+  if src_val == target_val { true } else {
+    order = topo_nodes(region_orders, region);
+    forced_end = loop ni {
+      initial .forced: Set(ValueId) = Set().insert(src_val);
+      while ni < order.len;
+      nid = get_int(order, ni, -1);
+      forced' = match (m.nodes[nid] else #outOfBounds -> node_empty()).kind {
+        #prim(op) -> {
+          ins = node_inputs_or_empty(m, nid);
+          bubbles = loop ii {
+            initial .hit = false;
+            while ii < ins.len && !hit;
+            v = get_int(ins, ii, -1);
+            if forced.contains(v) && prim_strictly_bubbles_operand(op, ii) {
+              hit' = true;
+            };
+          }.hit;
+          if bubbles {
+            outs = node_outputs_or_empty(m, nid);
+            loop oi {
+              initial .f = forced;
+              while oi < outs.len;
+              f' = f.insert(get_int(outs, oi, -1));
+            }.f
+          } else { forced }
+        },
+        _ -> forced,
+      };
+    }.forced;
+    forced_end.contains(target_val)
+  }
+}
+
+/// Verifies direct call pair handles, single-use intermediate value, and caller ownership.
+///
+/// Mirrors `rec_fuse_check_precond_rec::verify_direct_call_pair`.
+verify_direct_call_pair(
+  m: ZirModule,
+  use_counts: [int],
+  caller_func: FuncId,
+  caller_region: RegionId,
+  first_func: FuncId,
+  second_func: FuncId,
+  first_call: NodeId,
+  second_call: NodeId,
+  mid_val: ValueId,
+  second_slot: int,
+  step_index: int,
+) -> PrecondUnitRes {
+  caller_ok = caller_func >= 0
+    && caller_func < m.funcs.len
+    && (m.funcs[caller_func] else #outOfBounds -> func_def_empty()).body == caller_region;
+  nodes_ok = first_call >= 0
+    && first_call < m.nodes.len
+    && second_call >= 0
+    && second_call < m.nodes.len
+    && {
+      n1 = m.nodes[first_call] else #outOfBounds -> node_empty();
+      n2 = m.nodes[second_call] else #outOfBounds -> node_empty();
+      k1 = match n1.kind { #apply(#direct(f)) -> f == first_func, _ -> false };
+      k2 = match n2.kind { #apply(#direct(f)) -> f == second_func, _ -> false };
+      n1.region == caller_region && n2.region == caller_region && k1 && k2
+    };
+  o1 = node_outputs_or_empty(m, first_call);
+  i2 = node_inputs_or_empty(m, second_call);
+  wire_ok = o1.len == 1
+    && get_int(o1, 0, -1) == mid_val
+    && second_slot >= 0
+    && second_slot < i2.len
+    && get_int(i2, second_slot, -1) == mid_val;
+  if !caller_ok || !nodes_ok || !wire_ok {
+    #err(err_witness(step_index, "invalid call pair region, target, or intermediate wiring"))
+  } else if mid_val < 0 || mid_val >= use_counts.len || get_int(use_counts, mid_val, 0) != 1 {
+    #err(#intermediateEscapes(StepValueErr(step_index:, value: mid_val)))
+  } else { #ok }
+}
+
+/// Checks failure-order preservation between two chained TRMC stages.
+///
+/// Mirrors `rec_fuse_check_precond_rec::check_trmc_stage_failure_safety`.
+check_trmc_stage_failure_safety(
+  ctx: PrecondCtx,
+  stage1: TrmcListFuncInfo,
+  stage2: TrmcStage2Info,
+  step_index: int,
+) -> PrecondUnitRes {
+  if stage1.effect == #mayFailPure && stage2.trmc.effect == #mayFailPure {
+    #err(err_fail(step_index, "both TRMC stages may fail; stage fusion could reorder failure atoms"))
+  } else {
+    ctor_ins = node_inputs_or_empty(ctx.module, stage2.trmc.ctor_node);
+    st2_new_hd = get_int(ctor_ins, 0, -1);
+    if stage1.effect != #totalPure
+      && !is_strictly_forced_in_region(
+        ctx.module,
+        ctx.region_orders,
+        stage2.trmc.rec_br,
+        stage2.hd_val,
+        st2_new_hd,
+      ) {
+      #err(err_fail(step_index, "MayFailPure stage1 element must be strictly forced by stage2 head"))
+    } else { #ok }
+  }
+}

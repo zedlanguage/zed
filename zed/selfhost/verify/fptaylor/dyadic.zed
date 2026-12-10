@@ -1,0 +1,263 @@
+//! Directed outward-rounded binary dyadic arithmetic (`add`, `sub`, `mul`, `div`) and exact outward
+//! `Rat <-> Dyadic` conversions with sticky overflow propagation.
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor/dyadic.rs (arithmetic and conversion methods) 1-to-1.
+
+import verify.fptaylor.dyadic_base.{
+  Dyadic,
+  dyadic_is_overflow,
+  dyadic_is_zero,
+  dyadic_mant_bits,
+  dyadic_max_rat_neg_exp,
+  dyadic_max_safe_exp,
+  dyadic_neg,
+  dyadic_norm_hi,
+  dyadic_norm_lo,
+  dyadic_overflow,
+  dyadic_zero,
+  int_ashr,
+  int_shl_signed,
+};
+
+import verify.fptaylor.format.{rat_inv_pow2};
+
+import num.rat.{Rat, rat_is_negative, rat_is_zero, rat_neg, rat_zero};
+
+import verify.codec_int.{
+  int_bit_len,
+  int_div_floor,
+  rat_den_zed,
+  rat_from_zed,
+  rat_new_zed,
+  rat_num_zed,
+  safe_shl,
+};
+
+/// Adds [lhs] and [rhs] rounded downward toward $-\infty$, propagating sticky overflow.
+///
+/// Mirrors `Dyadic::add_lo` bit-for-bit.
+///
+/// ## Params
+/// - [lhs]: left addend.
+/// - [rhs]: right addend.
+///
+/// ## Returns
+/// Dyadic lower bound $\le lhs + rhs$, or `dyadic_overflow()`.
+dyadic_add_lo(lhs: Dyadic, rhs: Dyadic) -> Dyadic {
+  if dyadic_is_overflow(lhs) || dyadic_is_overflow(rhs) { dyadic_overflow() } else if dyadic_is_zero(lhs) {
+    rhs
+  } else if dyadic_is_zero(rhs) { lhs } else {
+    // Order `(a, b)` so `a.exp >= b.exp`.
+    a = if lhs.exp >= rhs.exp then lhs else rhs;
+    b = if lhs.exp >= rhs.exp then rhs else lhs;
+    shift = a.exp - b.exp;
+    if shift <= 64 {
+      sum = int_shl_signed(a.mant, shift) + b.mant;
+      dyadic_norm_lo(sum, b.exp)
+    } else if b.mant > 0 {
+      // Positive `b` strictly increases `a`, so `a` is already a sound lower bound.
+      a
+    } else {
+      // Negative tiny `b` satisfies `-2^(a.exp - 1) < b < 0`, so `(2*a.mant - 1) * 2^(a.exp - 1) < a + b`.
+      dyadic_norm_lo(a.mant * 2 - 1, a.exp - 1)
+    }
+  }
+}
+
+/// Adds [lhs] and [rhs] rounded upward toward $+\infty$, propagating sticky overflow.
+///
+/// Mirrors `Dyadic::add_hi`.
+///
+/// ## Params
+/// - [lhs]: left addend.
+/// - [rhs]: right addend.
+///
+/// ## Returns
+/// Dyadic upper bound $\ge lhs + rhs$, or `dyadic_overflow()`.
+dyadic_add_hi(lhs: Dyadic, rhs: Dyadic) -> Dyadic = dyadic_neg(
+  dyadic_add_lo(dyadic_neg(lhs), dyadic_neg(rhs)),
+);
+
+/// Subtracts [rhs] from [lhs] rounded downward toward $-\infty$.
+///
+/// Mirrors `Dyadic::sub_lo`.
+///
+/// ## Params
+/// - [lhs]: minuend.
+/// - [rhs]: subtrahend.
+///
+/// ## Returns
+/// Dyadic lower bound $\le lhs - rhs$, or `dyadic_overflow()`.
+dyadic_sub_lo(lhs: Dyadic, rhs: Dyadic) -> Dyadic = dyadic_add_lo(lhs, dyadic_neg(rhs));
+
+/// Subtracts [rhs] from [lhs] rounded upward toward $+\infty$.
+///
+/// Mirrors `Dyadic::sub_hi`.
+///
+/// ## Params
+/// - [lhs]: minuend.
+/// - [rhs]: subtrahend.
+///
+/// ## Returns
+/// Dyadic upper bound $\ge lhs - rhs$, or `dyadic_overflow()`.
+dyadic_sub_hi(lhs: Dyadic, rhs: Dyadic) -> Dyadic = dyadic_add_hi(lhs, dyadic_neg(rhs));
+
+/// Multiplies [lhs] and [rhs] rounded downward toward $-\infty$.
+///
+/// Mirrors `Dyadic::mul_lo`.
+///
+/// ## Params
+/// - [lhs]: left factor.
+/// - [rhs]: right factor.
+///
+/// ## Returns
+/// Dyadic lower bound $\le lhs \cdot rhs$, or `dyadic_overflow()`.
+dyadic_mul_lo(lhs: Dyadic, rhs: Dyadic) -> Dyadic {
+  if dyadic_is_overflow(lhs) || dyadic_is_overflow(rhs) { dyadic_overflow() } else if dyadic_is_zero(lhs)
+    || dyadic_is_zero(rhs) { dyadic_zero() } else { dyadic_norm_lo(lhs.mant * rhs.mant, lhs.exp + rhs.exp) }
+}
+
+/// Multiplies [lhs] and [rhs] rounded upward toward $+\infty$.
+///
+/// Mirrors `Dyadic::mul_hi`.
+///
+/// ## Params
+/// - [lhs]: left factor.
+/// - [rhs]: right factor.
+///
+/// ## Returns
+/// Dyadic upper bound $\ge lhs \cdot rhs$, or `dyadic_overflow()`.
+dyadic_mul_hi(lhs: Dyadic, rhs: Dyadic) -> Dyadic {
+  if dyadic_is_overflow(lhs) || dyadic_is_overflow(rhs) { dyadic_overflow() } else if dyadic_is_zero(lhs)
+    || dyadic_is_zero(rhs) { dyadic_zero() } else { dyadic_norm_hi(lhs.mant * rhs.mant, lhs.exp + rhs.exp) }
+}
+
+/// Divides [lhs] by [rhs] rounded downward toward $-\infty$, returning sticky overflow on zero divisor.
+///
+/// Normalizes the divisor positive and shifts the numerator up to 110 bits before floor division so the
+/// quotient always preserves at least 53 significant bits. Mirrors `Dyadic::div_lo` bit-for-bit.
+///
+/// ## Params
+/// - [lhs]: dividend.
+/// - [rhs]: divisor.
+///
+/// ## Returns
+/// Dyadic lower bound $\le lhs / rhs$, or `dyadic_overflow()`.
+dyadic_div_lo(lhs: Dyadic, rhs: Dyadic) -> Dyadic {
+  if dyadic_is_overflow(lhs) || dyadic_is_overflow(rhs) || dyadic_is_zero(rhs) {
+    dyadic_overflow()
+  } else if dyadic_is_zero(lhs) { dyadic_zero() } else {
+    // Ensure positive denominator so floor division equals Euclidean division.
+    a = if rhs.mant < 0 then dyadic_neg(lhs) else lhs;
+    b = if rhs.mant < 0 then dyadic_neg(rhs) else rhs;
+    abits = int_bit_len(a.mant);
+    sh = if 110 > abits then 110 - abits else 0;
+    num = int_shl_signed(a.mant, sh);
+    q = int_div_floor(num, b.mant) else #divByZero -> 0;
+    dyadic_norm_lo(q, a.exp - b.exp - sh)
+  }
+}
+
+/// Divides [lhs] by [rhs] rounded upward toward $+\infty$.
+///
+/// Mirrors `Dyadic::div_hi`.
+///
+/// ## Params
+/// - [lhs]: dividend.
+/// - [rhs]: divisor.
+///
+/// ## Returns
+/// Dyadic upper bound $\ge lhs / rhs$, or `dyadic_overflow()`.
+dyadic_div_hi(lhs: Dyadic, rhs: Dyadic) -> Dyadic = dyadic_neg(dyadic_div_lo(dyadic_neg(lhs), rhs));
+
+/// Converts exact rational [r] to a [Dyadic] rounded downward toward $-\infty$.
+///
+/// Mirrors `Dyadic::from_rat_lo` bit-for-bit including the `i128` range check and underflow clamping at
+/// $-2^{-16384}$.
+///
+/// ## Params
+/// - [r]: exact rational input.
+///
+/// ## Returns
+/// Dyadic lower bound $\le r$, or `dyadic_overflow()`.
+dyadic_from_rat_lo(r: Rat) -> Dyadic {
+  if rat_is_zero(r) { dyadic_zero() } else {
+    rn = rat_num_zed(r);
+    rd = rat_den_zed(r);
+    nb = int_bit_len(rn);
+    db = int_bit_len(rd);
+    mag_exp = nb - db;
+    max_e = dyadic_max_safe_exp();
+    if mag_exp > max_e { dyadic_overflow() } else if mag_exp - dyadic_mant_bits() < 0 && mag_exp < -max_e {
+      // Underflow below `2^{-16384}` clamps downward to `-2^{-16384}` or `0`.
+      if rat_is_negative(r) then Dyadic(mant: -1, exp: -max_e) else dyadic_zero()
+    } else {
+      exp = mag_exp - dyadic_mant_bits();
+      q = if exp >= 0 {
+        scaled_den = rd * safe_shl(1, exp);
+        int_div_floor(rn, scaled_den) else #divByZero -> 0
+      } else {
+        neg_exp = -exp;
+        sh = if neg_exp > max_e then max_e else neg_exp;
+        int_div_floor(rn * safe_shl(1, sh), rd) else #divByZero -> 0
+      };
+      e = if exp >= 0 { exp } else {
+        neg_exp = -exp;
+        -(if neg_exp > max_e then max_e else neg_exp)
+      };
+      // Mirror Rust `q.to_i128()` overflow guard faithfully.
+      i128_lim = safe_shl(1, 127);
+      if q < -i128_lim || q > i128_lim - 1 { dyadic_overflow() } else { dyadic_norm_lo(q, e) }
+    }
+  }
+}
+
+/// Converts exact rational [r] to a [Dyadic] rounded upward toward $+\infty$.
+///
+/// Mirrors `Dyadic::from_rat_hi`.
+///
+/// ## Params
+/// - [r]: exact rational input.
+///
+/// ## Returns
+/// Dyadic upper bound $\ge r$, or `dyadic_overflow()`.
+dyadic_from_rat_hi(r: Rat) -> Dyadic = dyadic_neg(dyadic_from_rat_lo(rat_neg(r)));
+
+/// Converts [d] to an exact [Rat] rounded downward toward $-\infty$.
+///
+/// Caps exported negative denominator exponents at `2048` using exact arithmetic right shift (`int_ashr`) so
+/// negative values round strictly downward. Mirrors `Dyadic::to_rat_lo` bit-for-bit.
+///
+/// ## Params
+/// - [d]: dyadic value to export.
+///
+/// ## Returns
+/// Exact [Rat] lower bound $\le d$.
+dyadic_to_rat_lo(d: Dyadic) -> Rat {
+  if dyadic_is_zero(d) { rat_zero() } else if d.exp >= 0 {
+    sh = if d.exp > dyadic_max_safe_exp() then dyadic_max_safe_exp() else d.exp;
+    rat_from_zed(d.mant * safe_shl(1, sh))
+  } else {
+    ne = -d.exp;
+    cap = dyadic_max_rat_neg_exp();
+    if ne <= cap { rat_new_zed(d.mant, safe_shl(1, ne)) else #divByZero -> rat_zero() } else {
+      sh = ne - cap;
+      if sh >= 64 { if d.mant < 0 then rat_neg(rat_inv_pow2(cap)) else rat_zero() } else {
+        // Match Rust signed `self.mant >> sh` (floor toward `-inf`).
+        q = int_ashr(d.mant, sh);
+        rat_new_zed(q, safe_shl(1, cap)) else #divByZero -> rat_zero()
+      }
+    }
+  }
+}
+
+/// Converts [d] to an exact [Rat] rounded upward toward $+\infty$.
+///
+/// Mirrors `Dyadic::to_rat_hi`.
+///
+/// ## Params
+/// - [d]: dyadic value to export.
+///
+/// ## Returns
+/// Exact [Rat] upper bound $\ge d$.
+dyadic_to_rat_hi(d: Dyadic) -> Rat = rat_neg(dyadic_to_rat_lo(dyadic_neg(d)));

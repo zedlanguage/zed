@@ -1,0 +1,332 @@
+//! Group D3 Law 25 replay: `LookupThroughGroup`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_d3.rs
+//!
+//! Replays `group(f, g)[k] == empty-guarded discard(f, x -> g(x) == k)` when `group` is single-use and
+//! `#notFound` is configured in [LawReplayContext]. Law 24 (`LookupThroughFam`) lives in `group_d3`.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import verify.law_replay.error.{LawReplayContext};
+
+import verify.law_replay.group_util.{arity_is, fact_at, kind_is_prim, node_opt};
+
+import verify.law_replay.guards.{is_pure_total_lambda_val, value_non_atom_pure};
+
+import verify.law_replay.guards_core.{lambda_arity, type_admits_atom};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_can_fire_pair,
+  replay_batch_mark_covered_pair,
+  replay_batch_mark_dead,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{
+  ReplayIndex,
+  replay_index_is_single_use,
+  replay_index_producer,
+  replay_index_remap_of,
+};
+
+import verify.law_replay.index_emit.{
+  EmitValOut,
+  collect_prim_nodes,
+  node_span,
+  replay_batch_create_region,
+  replay_batch_emit_apply_indirect,
+  replay_batch_emit_const,
+  replay_batch_emit_lambda,
+  replay_batch_emit_node,
+  replay_batch_emit_prim,
+  set_region_results,
+};
+
+import verify.law_replay.keypath.{
+  EmitSite,
+  emit_site_append,
+  emit_site_before,
+  node_inputs_arr,
+  node_outputs_arr,
+};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.facts_repr.{edge_fact_value_repr};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Law 25 (`LookupThroughGroup`): `group(f, g)[k] == empty-guarded discard(f, x -> g(x) == k)`.
+///
+/// Mirrors `group_d3::replay_lookup_through_group`.
+replay_lookup_through_group_impl(
+  m: ZirModule,
+  idx: ReplayIndex,
+  ctx: LawReplayContext,
+  b: ReplayBatch,
+) -> BatchModOut {
+  cands = collect_prim_nodes(m, b, #mapGet);
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < cands.len;
+    cand = cands[i] else #outOfBounds -> (-1, -1);
+    (rid, nid) = cand;
+    st' = if replay_batch_can_fire_one(st.batch, nid) { try_lookup_group_one(st, idx, ctx, rid, nid) } else {
+      st
+    };
+    st
+  }
+}
+
+/// Attempts Law 25 rewriting on one matched `MapGet` node [nid].
+///
+/// Mirrors `group_d3::try_lookup_group_one`.
+local try_lookup_group_one(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  ctx: LawReplayContext,
+  rid: int,
+  nid: int,
+) -> BatchModOut {
+  m = st.module;
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  in0 = inputs[0] else #outOfBounds -> -1;
+  in1 = inputs[1] else #outOfBounds -> -1;
+  out0 = outputs[0] else #outOfBounds -> -1;
+  match ctx.not_found_atom {
+    #none -> st,
+    #some(nf_sym) -> {
+      grp_opt = if inputs.len == 2 && outputs.len == 1 && replay_index_is_single_use(idx, in0) {
+        replay_index_producer(idx, in0)
+      } else { #none };
+      match grp_opt {
+        #none -> st,
+        #some(grp_nid) -> {
+          g_in = node_inputs_arr(m, grp_nid);
+          out_fact = fact_at(m, out0);
+          g0 = g_in[0] else #outOfBounds -> -1;
+          g1 = g_in[1] else #outOfBounds -> -1;
+          bucket_opt = if g_in.len == 2 then group_source_bucket_type(zir_edge_fact(m, g0)) else #none;
+          match bucket_opt {
+            #none -> st,
+            #some(src_bucket_ty) -> {
+              grp_ok = match node_opt(m, grp_nid) {
+                #none -> false,
+                #some(gn) -> gn.region == rid && kind_is_prim(gn.kind, #group),
+              };
+              may_collide = match replay_index_remap_of(idx, m, grp_nid) {
+                #some(info) -> info.may_collide,
+                #none -> false,
+              };
+              eligible = replay_batch_can_fire_pair(st.batch, nid, grp_nid)
+                && grp_ok
+                && !may_collide
+                && is_pure_total_lambda_val(m, idx, g1)
+                && arity_is(lambda_arity(m, idx, g1), 1, 1)
+                && value_non_atom_pure(m, idx, in1);
+              if !eligible { st } else {
+                emit_lookup_group_rewrite(
+                  st,
+                  rid,
+                  nid,
+                  grp_nid,
+                  g0,
+                  g1,
+                  in1,
+                  out0,
+                  out_fact,
+                  src_bucket_ty,
+                  nf_sym,
+                )
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Emits the equality predicate, `Discard`, remap metadata, and empty-guarded `Gamma` for Law 25.
+local emit_lookup_group_rewrite(
+  st: BatchModOut,
+  rid: int,
+  nid: int,
+  grp_nid: int,
+  g0: int,
+  g1: int,
+  key_v: int,
+  out0: int,
+  out_fact: EdgeFact,
+  src_bucket_ty: ZirType,
+  nf_sym: SymId,
+) -> BatchModOut {
+  disc_fact = group_bucket_fact(out_fact, src_bucket_ty);
+  site = emit_site_before(rid, nid, node_span(st.module, nid));
+  pred_lam = emit_group_eq_pred(st, site, g1, key_v, node_span(st.module, grp_nid));
+  d_em = replay_batch_emit_prim(
+    pred_lam.batch,
+    pred_lam.module,
+    site,
+    #discard,
+    [replay_batch_resolve(pred_lam.batch, g0), pred_lam.vid],
+    disc_fact,
+  );
+  remap_entry = NodeRemapInfo(
+    node: d_em.nid,
+    op: #discard(false),
+    cert: #none,
+    lineage: #preserve,
+    empty_level_policy: #preserveEmpty,
+    may_collide: false,
+  );
+  m1 = d_em.module with { remaps = d_em.module.remaps.push(remap_entry) };
+  guarded = emit_empty_guarded_discard(
+    BatchModOut(batch: d_em.batch, module: m1),
+    site,
+    d_em.vid,
+    out_fact,
+    nf_sym,
+  );
+  b1 = replay_batch_substitute(guarded.batch, out0, guarded.vid);
+  b2 = replay_batch_mark_dead(replay_batch_mark_dead(b1, nid), grp_nid);
+  BatchModOut(batch: replay_batch_mark_covered_pair(b2, nid, grp_nid), module: guarded.module)
+}
+
+/// Emits the `MapLen(d_val) == 0` empty-bucket guard returning `#notFound` when empty or [d_val] otherwise.
+///
+/// Mirrors `group_d3::emit_empty_guarded_discard`.
+local emit_empty_guarded_discard(
+  st: BatchModOut,
+  site: EmitSite,
+  d_val: int,
+  out_fact: EdgeFact,
+  nf_sym: SymId,
+) -> EmitValOut {
+  int_f = edge_fact_typed(#int);
+  d_len = replay_batch_emit_prim(st.batch, st.module, site, #mapLen, [d_val], int_f);
+  zero = replay_batch_emit_const(d_len.batch, d_len.module, site, #int(0), int_f);
+  is_empty = replay_batch_emit_prim(
+    zero.batch,
+    zero.module,
+    site,
+    #eq,
+    [d_len.vid, zero.vid],
+    edge_fact_typed(#bool),
+  );
+  false_br = replay_batch_create_region(is_empty.batch, is_empty.module, #gammaBranch, []);
+  m1 = set_region_results(false_br.module, false_br.rid, [d_val]);
+  true_br = replay_batch_create_region(false_br.batch, m1, #gammaBranch, []);
+  nf_val = replay_batch_emit_const(
+    true_br.batch,
+    true_br.module,
+    emit_site_append(true_br.rid, site.span),
+    #atom(nf_sym),
+    edge_fact_typed(#atomSym(nf_sym)),
+  );
+  m2 = set_region_results(nf_val.module, true_br.rid, [nf_val.vid]);
+  br_start = m2.region_pool.len;
+  m3 = m2 with { region_pool = m2.region_pool.push(false_br.rid).push(true_br.rid) };
+  gamma_fact = if edge_fact_value_repr(out_fact) is #mixed then out_fact else edge_fact_unknown();
+  g = replay_batch_emit_node(
+    nf_val.batch,
+    m3,
+    site,
+    #gamma(IdSpan(start: br_start, len: 2)),
+    [is_empty.vid],
+    [gamma_fact],
+  );
+  vid = g.outs[0] else #outOfBounds -> -1;
+  EmitValOut(batch: g.batch, module: g.module, nid: g.nid, vid:)
+}
+
+/// Computes the bucket map type produced by grouping a source collection with [src_fact].
+///
+/// Mirrors `group_d3::group_source_bucket_type`.
+local group_source_bucket_type(src_fact: #some(EdgeFact) | #none) -> #some(ZirType) | #none = match src_fact {
+  #none -> #none,
+  #some(f) -> match f.ty {
+    #map(k, v) -> #some(#map(k, v)),
+    #array(v) -> #some(#map(#int, v)),
+    #range(v) -> #some(#map(#int, v)),
+    _ -> #none,
+  },
+};
+
+/// Returns the sole non-atom arm when [ty] is a `#union` containing exactly one non-atom arm.
+local single_non_atom_union_arm(ty: ZirType) -> #some(ZirType) | #none = match ty {
+  #union(arms) -> {
+    non_atoms = loop i {
+      initial acc: [ZirType] = [];
+      while i < arms.len;
+      arm = arms[i] else #outOfBounds -> #unknown;
+      if !type_admits_atom(arm) {
+        acc' = acc.push(arm);
+      };
+      acc
+    };
+    if non_atoms.len == 1 then #some(non_atoms[0] else #outOfBounds -> #unknown) else #none
+  },
+  _ -> #none,
+};
+
+/// Derives the non-atom bucket [EdgeFact] for the Law 25 `Discard` output.
+///
+/// Mirrors `group_d3::group_bucket_fact`.
+local group_bucket_fact(
+  out_fact: EdgeFact,
+  src_bucket_ty: ZirType,
+) -> EdgeFact = match single_non_atom_union_arm(out_fact.ty) {
+  #some(arm_ty) -> edge_fact_typed(arm_ty),
+  #none -> if !type_admits_atom(out_fact.ty) {
+    if out_fact.alias is #unique then out_fact with { alias = #shared } else out_fact
+  } else { edge_fact_typed(src_bucket_ty) },
+};
+
+/// Emits the unary closure `x -> g(x) == k` capturing the group key function [g_val] and lookup key [k_val].
+///
+/// Mirrors `group_d3::emit_group_eq_pred`.
+local emit_group_eq_pred(
+  st: BatchModOut,
+  site: EmitSite,
+  g_val: int,
+  k_val: int,
+  sp_grp: Span,
+) -> EmitValOut {
+  g_cap = replay_batch_resolve(st.batch, g_val);
+  k_cap = replay_batch_resolve(st.batch, k_val);
+  g_fact = fact_at(st.module, g_cap);
+  k_fact = fact_at(st.module, k_cap);
+  cr = replay_batch_create_region(st.batch, st.module, #lambda, [edge_fact_unknown(), g_fact, k_fact]);
+  p0 = cr.params[0] else #outOfBounds -> -1;
+  p1 = cr.params[1] else #outOfBounds -> -1;
+  p2 = cr.params[2] else #outOfBounds -> -1;
+  gk = replay_batch_emit_apply_indirect(
+    cr.batch,
+    cr.module,
+    emit_site_append(cr.rid, sp_grp),
+    [p1, p0],
+    edge_fact_unknown(),
+  );
+  eq = replay_batch_emit_prim(
+    gk.batch,
+    gk.module,
+    emit_site_append(cr.rid, site.span),
+    #eq,
+    [gk.vid, p2],
+    edge_fact_typed(#bool),
+  );
+  m1 = set_region_results(eq.module, cr.rid, [eq.vid]);
+  replay_batch_emit_lambda(eq.batch, m1, site, cr.rid, [g_cap, k_cap], [#unknown], [#bool])
+}

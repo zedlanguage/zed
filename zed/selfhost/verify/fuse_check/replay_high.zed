@@ -1,0 +1,494 @@
+//! High-ZIR consumer vertical fusion replay (`PrefixScan`, `Group`, `Reindex`, `Discard`) backing
+//! `replay_vert`.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/replay_high.rs. The [VerticalChain] record lives in
+//! `replay_base` because `replay_vert` imports [emit_vertical_high], so a chain record defined there would
+//! form an import cycle.
+
+import span.types.{Span};
+
+import verify.fuse_check.analyze_types.{HighNode};
+
+import verify.fuse_check.emit_core.{
+  SourceIter,
+  emit_guarded_theta,
+  emit_source_elem,
+  emit_source_setup,
+  source_kind_of,
+};
+
+import verify.fuse_check.emit_stages.{emit_pipeline_body};
+
+import verify.fuse_check.emit_stages_base.{HighDiscardStage, HighReindexStage};
+
+import verify.fuse_check.emit_terminal.{GroupTerminalSpec, ScanTerminalSpec, TerminalBuilder};
+
+import verify.fuse_check.error.{FuseCheckError, replay_mismatch};
+
+import verify.fuse_check.guards_algebra.{
+  layout_flags_merge,
+  reindex_is_strictly_order_preserving,
+  remap_layout_flags,
+};
+
+import verify.fuse_check.index.{VerifyIndex, index_node_span};
+
+import verify.fuse_check.index_edits.{
+  EditBatch,
+  edit_batch_emit_prim,
+  edit_batch_mark_dead,
+  edit_batch_resolve,
+  edit_batch_substitute,
+};
+
+import verify.fuse_check.replay_base.{VertEmitOut, VerticalChain, mark_all_dead, slot_unique_flags};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Prepared High-ZIR consumer state mirroring the Rust `PreparedHigh` tuple.
+///
+/// ## Fields
+/// - [module]: Updated [ZirModule].
+/// - [batch]: Updated [EditBatch].
+/// - [chain]: Updated [VerticalChain].
+/// - [init_accs]: Initial accumulator `ValueId`s.
+/// - [acc_facts]: Accumulator [EdgeFact]s.
+/// - [terminal]: [TerminalBuilder] closing the fused body.
+/// - [out_slot]: Index of the fused output replacing the consumer result.
+/// - [u_pres]: `true` when unique container reuse is preserved.
+struct PreparedHigh {
+  module: ZirModule,
+  batch: EditBatch,
+  chain: VerticalChain,
+  init_accs: [int],
+  acc_facts: [EdgeFact],
+  terminal: TerminalBuilder,
+  out_slot: int,
+  u_pres: bool,
+}
+
+/// Replays fusion of a vertical chain into one High-ZIR consumer.
+///
+/// Mirrors `replay_high::emit_vertical_high`: the consumer is prepared first (its init containers are spliced
+/// before the consumer node), then the root source is hoisted and the guarded `Theta` emitted.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [VerifyIndex] of the pre-fusion module.
+/// - [hn]: High-ZIR consumer [HighNode].
+/// - [chain]: Verified [VerticalChain] feeding [hn].
+/// - [batch]: Active [EditBatch].
+/// - [step_idx]: Certificate step index for error reporting.
+///
+/// ## Returns
+/// `#ok(VertEmitOut)`, or `#err(FuseCheckError)` when the consumer cannot be fused.
+emit_vertical_high(
+  m: ZirModule,
+  idx: VerifyIndex,
+  hn: HighNode,
+  chain: VerticalChain,
+  batch: EditBatch,
+  step_idx: int,
+) -> #ok(VertEmitOut) | #err(FuseCheckError) {
+  // The root source must be an iterable collection.
+  root_ok = source_kind_of(m, edit_batch_resolve(batch, chain.root_src)) is #some;
+  if !root_ok {
+    return #err(replay_mismatch(step_idx, "unsupported root source for High-ZIR consumer"));
+  };
+  span = index_node_span(m, hn.node);
+  match prepare_high_consumer(m, batch, hn, chain, span, step_idx) {
+    #err(e) -> #err(e),
+    #ok(prep) -> {
+      setup = emit_source_setup(prep.module, prep.batch, hn.region, hn.node, prep.chain.root_src, span);
+      match setup.iter {
+        #none -> #err(replay_mismatch(step_idx, "cannot emit source setup for High-ZIR consumer")),
+        #some(it) -> #ok(emit_high_theta(setup.module, setup.batch, idx, hn, prep, it, span)),
+      }
+    },
+  }
+}
+
+/// Emits the guarded fused `Theta` of a prepared High-ZIR consumer and retires the replaced nodes.
+///
+/// Second half of `replay_high::emit_vertical_high`.
+///
+/// ## Params
+/// - [m]: Module after source setup.
+/// - [batch]: Batch after source setup.
+/// - [idx]: [VerifyIndex] of the pre-fusion module.
+/// - [hn]: High-ZIR consumer [HighNode].
+/// - [prep]: [PreparedHigh] consumer state.
+/// - [it]: Hoisted [SourceIter].
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [VertEmitOut] of the fused `Theta`.
+local emit_high_theta(
+  m: ZirModule,
+  batch: EditBatch,
+  idx: VerifyIndex,
+  hn: HighNode,
+  prep: PreparedHigh,
+  it: SourceIter,
+  span: Span,
+) -> VertEmitOut {
+  slot_unique = slot_unique_flags(prep.acc_facts);
+  stages = prep.chain.stages;
+  acc_facts = prep.acc_facts;
+  terminal = prep.terminal;
+  // The body closure reads the current element, then threads it through every stage and the terminal.
+  g = emit_guarded_theta(
+    m,
+    batch,
+    hn.region,
+    hn.node,
+    it,
+    prep.init_accs,
+    acc_facts,
+    span,
+    (mm, b, body, idx_param, acc_params) -> {
+      e = emit_source_elem(mm, b, body, it, idx_param, span);
+      emit_pipeline_body(
+        e.module,
+        e.batch,
+        idx,
+        body,
+        idx_param,
+        e.first,
+        e.second,
+        acc_params,
+        acc_facts,
+        stages,
+        terminal,
+        span,
+      )
+    },
+  );
+  // The consumer result is replaced by the selected fused output.
+  fused_out = get_int(g.outs, prep.out_slot, -1);
+  b1 = edit_batch_substitute(g.batch, hn.out_val, fused_out);
+  b2 = mark_all_dead(edit_batch_mark_dead(b1, hn.node), prep.chain.producer_nodes);
+  VertEmitOut(
+    module: g.module,
+    batch: b2,
+    theta_nid: g.theta_nid,
+    slot_unique:,
+    u_pres: prep.u_pres,
+    chain: prep.chain,
+  )
+}
+
+/// Dispatches High-ZIR consumer preparation on the consumer operator.
+///
+/// Mirrors `replay_high::prepare_high_consumer`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [batch]: Active [EditBatch].
+/// - [hn]: High-ZIR consumer [HighNode].
+/// - [chain]: Verified [VerticalChain].
+/// - [span]: Source [Span].
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok(PreparedHigh)` or `#err(FuseCheckError)`.
+local prepare_high_consumer(
+  m: ZirModule,
+  batch: EditBatch,
+  hn: HighNode,
+  chain: VerticalChain,
+  span: Span,
+  step_idx: int,
+) -> #ok(PreparedHigh) | #err(FuseCheckError) {
+  // The reordering producer blamed in an order violation defaults to the first producer.
+  reord_node = match chain.first_reordering { #some(n) -> n, #none -> get_int(chain.producer_nodes, 0, -1) };
+  match hn.op {
+    #prefixScan(_, step_fn, init, exclusive) -> if !chain.order_preserving {
+      #err(#orderViolation(reord_node, hn.node))
+    } else { #ok(prepare_high_scan(m, batch, hn, chain, step_fn, init, exclusive, span)) },
+    #group(_, key_fn, key_arity) -> if !chain.order_preserving {
+      #err(#orderViolation(reord_node, hn.node))
+    } else if !chain.key_valid {
+      #err(#keyValidityViolation(hn.node, "Group consumer requires valid logical keys for inner bucket maps"))
+    } else { prepare_high_group(m, batch, hn, chain, key_fn, key_arity, span, step_idx) },
+    #reindex(src, key_fn, val_fn, info) -> prepare_high_reindex(
+      m,
+      batch,
+      hn,
+      chain,
+      src,
+      key_fn,
+      val_fn,
+      info,
+      span,
+    ),
+    #discard(_, pred_fn, pred_arity) -> prepare_high_discard(m, batch, hn, chain, pred_fn, pred_arity, span),
+  }
+}
+
+/// Pushes the final `HighReindex` stage and prepares its appender terminal.
+///
+/// Mirrors `replay_high::prepare_high_reindex`; unlike a reindex producer, the consumer does not record
+/// itself as the first reordering node.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [batch]: Active [EditBatch].
+/// - [hn]: Reindex consumer [HighNode].
+/// - [chain]: Verified [VerticalChain].
+/// - [src]: Reindex source `ValueId`.
+/// - [key_fn]: Key lambda `ValueId`.
+/// - [val_fn]: Optional value lambda `ValueId`.
+/// - [info]: Remap annotation of the consumer.
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// `#ok(PreparedHigh)` or `#err(FuseCheckError)`.
+local prepare_high_reindex(
+  m: ZirModule,
+  batch: EditBatch,
+  hn: HighNode,
+  chain: VerticalChain,
+  src: int,
+  key_fn: int,
+  val_fn: #some(int) | #none,
+  info: NodeRemapInfo,
+  span: Span,
+) -> #ok(PreparedHigh) | #err(FuseCheckError) {
+  if !chain.key_valid {
+    return #err(#keyValidityViolation(hn.node, "Reindex consumer requires valid logical keys"));
+  };
+  flags = remap_layout_flags(info);
+  // A reordering reindex consumer clears order preservation without naming itself the first reorderer.
+  ord = chain.order_preserving && reindex_is_strictly_order_preserving(m, src, info);
+  stage = HighReindexStage(
+    node: hn.node,
+    key_fn:,
+    val_fn:,
+    info:,
+    affine_stride_ok: flags.linear_stride_eligible,
+    is_array_out: hn.out_fact.ty is #array,
+  );
+  ch = chain with {
+    layout = layout_flags_merge(chain.layout, flags),
+    order_preserving = ord,
+    stages = chain.stages.push(#highReindex(stage)),
+  };
+  // An array output is only sound for a dense identity remap over index-preserving stages.
+  allow_array_out = ch.index_preserving && reindex_is_dense_identity(info);
+  prepare_high_appender(m, batch, hn, ch, ch.order_preserving, true, allow_array_out, span)
+}
+
+/// Pushes the final `HighDiscard` stage and prepares its appender terminal.
+///
+/// Mirrors `replay_high::prepare_high_discard`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [batch]: Active [EditBatch].
+/// - [hn]: Discard consumer [HighNode].
+/// - [chain]: Verified [VerticalChain].
+/// - [pred_fn]: Predicate lambda `ValueId`.
+/// - [pred_arity]: Predicate arity.
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// `#ok(PreparedHigh)` or `#err(FuseCheckError)`.
+local prepare_high_discard(
+  m: ZirModule,
+  batch: EditBatch,
+  hn: HighNode,
+  chain: VerticalChain,
+  pred_fn: int,
+  pred_arity: int,
+  span: Span,
+) -> #ok(PreparedHigh) | #err(FuseCheckError) {
+  if pred_arity == 2 && !chain.key_valid {
+    return #err(#keyValidityViolation(hn.node, "2-arg Discard consumer requires valid logical keys"));
+  };
+  stage = HighDiscardStage(node: hn.node, pred_fn:, pred_arity:, is_array_out: hn.out_fact.ty is #array);
+  ch = chain with { stages = chain.stages.push(#highDiscard(stage)) };
+  prepare_high_appender(m, batch, hn, ch, ch.order_preserving, ch.key_valid, false, span)
+}
+
+/// Prepares a `PrefixScan` consumer: a scalar accumulator plus a fresh unique output array.
+///
+/// Mirrors `replay_high::prepare_high_scan`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [batch]: Active [EditBatch].
+/// - [hn]: Scan consumer [HighNode].
+/// - [chain]: Verified [VerticalChain].
+/// - [step_fn]: Scan step lambda `ValueId`.
+/// - [init]: Initial accumulator `ValueId`.
+/// - [exclusive]: `true` for an exclusive scan.
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [PreparedHigh] with output slot `1`.
+local prepare_high_scan(
+  m: ZirModule,
+  batch: EditBatch,
+  hn: HighNode,
+  chain: VerticalChain,
+  step_fn: int,
+  init: int,
+  exclusive: bool,
+  span: Span,
+) -> PreparedHigh {
+  // A missing init fact falls back to the default fact, like `unwrap_or_default`.
+  acc_fact = if init >= 0 && init < m.edge_facts.len {
+    m.edge_facts[init] else #outOfBounds -> edge_fact_unknown()
+  } else { edge_fact_unknown() };
+  arr_fact = hn.out_fact with { alias = #unique };
+  r = edit_batch_emit_prim(batch, m, hn.region, #some(hn.node), #arrayMake, [], arr_fact, span);
+  spec = ScanTerminalSpec(step_fn:, exclusive:, acc_fact:, arr_fact:);
+  PreparedHigh(
+    module: r.module,
+    batch: r.batch,
+    chain:,
+    init_accs: [init, r.val],
+    acc_facts: [acc_fact, arr_fact],
+    terminal: #prefixScan(spec),
+    out_slot: 1,
+    u_pres: true,
+  )
+}
+
+/// Prepares a `Group` consumer: one fresh unique nested output map.
+///
+/// Mirrors `replay_high::prepare_high_group`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [batch]: Active [EditBatch].
+/// - [hn]: Group consumer [HighNode].
+/// - [chain]: Verified [VerticalChain].
+/// - [key_fn]: Group key lambda `ValueId`.
+/// - [key_arity]: Key lambda arity.
+/// - [span]: Source [Span].
+/// - [step_idx]: Certificate step index.
+///
+/// ## Returns
+/// `#ok(PreparedHigh)` with output slot `0`, or `#err` for a non-nested-map output type.
+local prepare_high_group(
+  m: ZirModule,
+  batch: EditBatch,
+  hn: HighNode,
+  chain: VerticalChain,
+  key_fn: int,
+  key_arity: int,
+  span: Span,
+  step_idx: int,
+) -> #ok(PreparedHigh) | #err(FuseCheckError) = match hn.out_fact.ty {
+  #map(k, v) -> if !(v is #map) {
+    #err(replay_mismatch(step_idx, "Group consumer must produce nested Map(K2, Map(K1, V)) output"))
+  } else {
+    map_fact = hn.out_fact with { alias = #unique };
+    r = edit_batch_emit_prim(batch, m, hn.region, #some(hn.node), #mapMake, [], map_fact, span);
+    spec = GroupTerminalSpec(
+      key_fn:,
+      key_arity:,
+      key_fact: edge_fact_typed(k),
+      bucket_fact: edge_fact_typed(v),
+      map_fact:,
+    );
+    #ok(
+      PreparedHigh(
+        module: r.module,
+        batch: r.batch,
+        chain:,
+        init_accs: [r.val],
+        acc_facts: [map_fact],
+        terminal: #highGroup(spec),
+        out_slot: 0,
+        u_pres: true,
+      ),
+    )
+  },
+  _ -> #err(replay_mismatch(step_idx, "Group consumer must produce Map output")),
+};
+
+/// Prepares an appender terminal writing either a map or an array.
+///
+/// Mirrors `replay_high::prepare_high_appender`: a map output needs valid keys; an array output needs an
+/// order-preserving chain and permission from the caller.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [batch]: Active [EditBatch].
+/// - [hn]: Consumer [HighNode].
+/// - [chain]: Verified [VerticalChain].
+/// - [order_preserving]: `true` when the chain keeps element order.
+/// - [key_valid]: `true` when logical keys are valid.
+/// - [allow_array_out]: `true` when an array output is permitted.
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// `#ok(PreparedHigh)` with output slot `0`, or `#err` on an incompatible output type.
+local prepare_high_appender(
+  m: ZirModule,
+  batch: EditBatch,
+  hn: HighNode,
+  chain: VerticalChain,
+  order_preserving: bool,
+  key_valid: bool,
+  allow_array_out: bool,
+  span: Span,
+) -> #ok(PreparedHigh) | #err(FuseCheckError) {
+  // 1 = map output, 0 = array output, -1 = order violation, -2 = key validity violation.
+  mode = match hn.out_fact.ty {
+    #map(_, _) -> if key_valid then 1 else -2,
+    #array(_) -> if allow_array_out && order_preserving then 0 else if !order_preserving then -1 else -2,
+    _ -> -2,
+  };
+  if mode == -1 {
+    return #err(#orderViolation(hn.node, hn.node));
+  };
+  if mode == -2 {
+    return #err(
+      #keyValidityViolation(hn.node, "High-ZIR consumer output type incompatible with logical key validity"),
+    );
+  };
+  is_map_out = mode == 1;
+  out_fact = hn.out_fact with { alias = #unique };
+  init_op = if is_map_out then #mapMake else #arrayMake;
+  r = edit_batch_emit_prim(batch, m, hn.region, #some(hn.node), init_op, [], out_fact, span);
+  #ok(
+    PreparedHigh(
+      module: r.module,
+      batch: r.batch,
+      chain:,
+      init_accs: [r.val],
+      acc_facts: [out_fact],
+      terminal: #highAppender(is_map_out, out_fact),
+      out_slot: 0,
+      u_pres: true,
+    ),
+  )
+}
+
+/// `true` iff the certificate detail of [info] is the identity or the affine map `k -> 1 * k + 0`.
+///
+/// Mirrors `replay_high::reindex_is_dense_identity`.
+///
+/// ## Params
+/// - [info]: Remap annotation.
+///
+/// ## Returns
+/// `true` for a dense identity remap.
+local reindex_is_dense_identity(info: NodeRemapInfo) -> bool = match info.cert {
+  #some(c) -> match c.detail {
+    #identity -> true,
+    #monotoneIntAffine(slope, offset) -> slope == 1 && offset == 0,
+    _ -> false,
+  },
+  #none -> false,
+};

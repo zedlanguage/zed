@@ -1,0 +1,371 @@
+//! Proof-witness matching for extracted ZIR `Theta` loops (`design/03-04`).
+//!
+//! Mirrors part of `crates/zed-verify/src/termination_zir_theta_check.rs` (`compute_global_inv_params`,
+//! `guard_bounds_counter`, `theta_matches_finite_for`, `deps_invariant`, `slot_is_invariant`,
+//! `theta_matches_finite_fix`, `premises_grounded`). The path-leaf half of that file lives in
+//! `verify.termination_zir_theta_leaf`; numeric-variant matching and the SCC-level entry
+//! `verify_proof_thetas` live in `verify.termination_zir_theta_proof`.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_theta_check.rs
+
+import verify.linear.{FarkasStep, LinearIneq, LinearTerm, linear_ineq_default};
+
+import ds.id.{fill_bools, set_bool};
+
+import zir.arr.{contains_int, get_bool, get_int};
+
+import verify.termination.{LinearObligationWitness, LoopWitnessKind, NumericEdgeWitness, TerminationSccCert};
+
+import verify.termination_error.{TerminationVerifyError};
+
+import verify.termination_linear_goals.{TermUnitRes};
+
+import verify.termination_zir_edges.{ineq_pool_entails};
+
+import verify.termination_zir_ineq.{CoeffEntry};
+
+import verify.termination_zir_ineq_ext.{project_slot_guards, push_slot_arg_ineqs};
+
+import verify.termination_zir_theta_maps.{slot_updates_get, slot_var_get};
+
+import verify.termination_zir_theta_types.{
+  JoinDep,
+  SlotUpdateEntry,
+  ThetaContPath,
+  ThetaSlot,
+  ZirThetaInfo,
+  theta_slot_contains,
+};
+
+import verify.termination_zir_walk_types.{ZirMemberFacts, zir_member_facts_empty};
+
+/// Returns an empty continuation path used as an indexing fallback.
+///
+/// ## Returns
+/// [ThetaContPath] with no guards, updates or invariants.
+cont_path_default() -> ThetaContPath = ThetaContPath(
+  cont_guards: [],
+  cont_fix_stops: [],
+  slot_updates: [],
+  slot_var: [],
+  inv_params: [],
+  preserved_arr_params: [],
+  outer_inv_vars: [],
+);
+
+/// Returns an empty `Theta` summary used as an indexing fallback.
+///
+/// ## Returns
+/// [ZirThetaInfo] with no parameters and no paths.
+theta_default() -> ZirThetaInfo = ZirThetaInfo(param_count: 0, path_overflow: false, cont_paths: []);
+
+/// Returns loop parameters left unchanged on every continuation path of [th].
+///
+/// Mirrors `termination_zir_theta_check.rs::compute_global_inv_params`.
+///
+/// ## Params
+/// - [th]: extracted `Theta` summary.
+///
+/// ## Returns
+/// Ascending parameter indices invariant on all paths.
+local compute_global_inv_params(th: ZirThetaInfo) -> [int] {
+  def_p = cont_path_default();
+  loop j {
+    initial .inv: [int] = [];
+    while j < th.param_count;
+    all_inv = loop k {
+      initial .ok = true;
+      while k < th.cont_paths.len && ok;
+      p = th.cont_paths[k] else #outOfBounds -> def_p;
+      if !contains_int(p.inv_params, j) {
+        ok' = false;
+      };
+    }.ok;
+    if all_inv {
+      inv' = inv.push(j);
+    };
+  }.inv
+}
+
+/// Returns `true` when guard [g] bounds [counter] in the direction it moves.
+///
+/// Mirrors `termination_zir_theta_check.rs::guard_bounds_counter`.
+///
+/// ## Params
+/// - [g]: continuation guard.
+/// - [counter]: counter variable index.
+/// - [increasing]: `true` when the counter increases each iteration.
+/// - [global_inv]: loop-invariant parameters.
+/// - [outer_inv]: loop-invariant outer variables.
+///
+/// ## Returns
+/// `true` iff [g] is `±counter <= c` or `±counter + k*inv <= c` with the matching sign.
+local guard_bounds_counter(
+  g: LinearIneq,
+  counter: int,
+  increasing: bool,
+  global_inv: [int],
+  outer_inv: [int],
+) -> bool {
+  def_t = LinearTerm(var: -1, coeff: 0);
+  a = g.terms[0] else #outOfBounds -> def_t;
+  b = g.terms[1] else #outOfBounds -> def_t;
+  // A counter term must carry a coefficient whose sign matches the direction of motion.
+  a_ctr = a.var == counter && a.coeff > 0 == increasing;
+  b_ctr = b.var == counter && b.coeff > 0 == increasing;
+  a_inv = contains_int(global_inv, a.var) || contains_int(outer_inv, a.var);
+  b_inv = contains_int(global_inv, b.var) || contains_int(outer_inv, b.var);
+  if g.terms.len == 1 { a_ctr } else if g.terms.len == 2 { a_ctr && b_inv || b_ctr && a_inv } else { false }
+}
+
+/// Returns `true` when every cited Farkas premise of [witness] appears in [allowed].
+///
+/// Mirrors `termination_zir_theta_check.rs::premises_grounded`.
+///
+/// ## Params
+/// - [witness]: Farkas obligation witness.
+/// - [allowed]: available inequalities.
+///
+/// ## Returns
+/// `true` iff every premise step cites a row entailed by [allowed].
+premises_grounded(witness: LinearObligationWitness, allowed: [LinearIneq]) -> bool {
+  def_p = linear_ineq_default();
+  loop i {
+    initial .ok = true;
+    while i < witness.cert.steps.len && ok;
+    step: FarkasStep = witness.cert.steps[i] else #outOfBounds -> #negatedGoal;
+    step_ok = match step {
+      #premise(id) -> {
+        p = witness.problem.premises[id] else #outOfBounds -> def_p;
+        id >= 0 && id < witness.problem.premises.len && ineq_pool_entails(allowed, p)
+      },
+      #negatedGoal -> true,
+      #combine(_) -> true,
+    };
+    if !step_ok {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Returns `true` when continuation [path] moves [counter] by a nonzero constant in the given direction and
+/// bounds it by a guard.
+///
+/// ## Params
+/// - [path]: continuation path.
+/// - [counter]: candidate counter parameter.
+/// - [increasing]: direction to test.
+/// - [global_inv]: loop-invariant parameters.
+///
+/// ## Returns
+/// `true` iff [path] is a bounded counter step for [counter].
+local path_counts(path: ThetaContPath, counter: int, increasing: bool, global_inv: [int]) -> bool {
+  def_c = CoeffEntry(var: -1, coeff: 0);
+  def_g = linear_ineq_default();
+  ou = slot_updates_get(path.slot_updates, #tsParam(counter));
+  // The update must be exactly `counter + delta` with `delta != 0` of the tested sign.
+  step_ok = ou.has
+    && match ou.val {
+      #tsuExpr(fa) -> match fa {
+        #faAffine(ma) -> {
+          c0 = ma.coeffs[0] else #outOfBounds -> def_c;
+          ma.coeffs.len == 1
+            && c0.var == counter
+            && c0.coeff == 1
+            && ma.constant != 0
+            && ma.constant > 0 == increasing
+        },
+        #faDivParam(_) -> false,
+        #faParam(_) -> false,
+        #faSubtermOf(_) -> false,
+        #faCallResult(_) -> false,
+      },
+      #tsuInvariant -> false,
+      #tsuUnknown -> false,
+      #tsuDeterministicOverwrite(_) -> false,
+      #tsuMonotoneJoin(_) -> false,
+    };
+  step_ok
+    && loop k {
+      initial .found = false;
+      while k < path.cont_guards.len && !found;
+      g = path.cont_guards[k] else #outOfBounds -> def_g;
+      if guard_bounds_counter(g, counter, increasing, global_inv, path.outer_inv_vars) {
+        found' = true;
+      };
+    }.found
+}
+
+/// Returns `true` when [th] is a counted loop with a grounded finite bound.
+///
+/// Mirrors `termination_zir_theta_check.rs::theta_matches_finite_for`.
+///
+/// ## Params
+/// - [th]: extracted `Theta` summary.
+/// - [has_open_range]: `true` when the SCC contains an open range.
+///
+/// ## Returns
+/// `true` iff some parameter is a bounded counter on every continuation path.
+theta_matches_finite_for(th: ZirThetaInfo, has_open_range: bool) -> bool {
+  def_p = cont_path_default();
+  if th.path_overflow || has_open_range { false } else if th.cont_paths.len == 0 { true } else {
+    global_inv = compute_global_inv_params(th);
+    // Try each counter in both directions: increasing first, as in Rust.
+    loop t {
+      initial .found = false;
+      while t < th.param_count * 2 && !found;
+      counter = t div 2;
+      increasing = t mod 2 == 0;
+      all_ok = loop k {
+        initial .ok = true;
+        while k < th.cont_paths.len && ok;
+        path = th.cont_paths[k] else #outOfBounds -> def_p;
+        if !path_counts(path, counter, increasing, global_inv) {
+          ok' = false;
+        };
+      }.ok;
+      if all_ok {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// Returns `true` when every join dependency in [deps] is loop-invariant.
+///
+/// Mirrors `termination_zir_theta_check.rs::deps_invariant`.
+///
+/// ## Params
+/// - [deps]: classified join dependencies.
+/// - [global_inv]: loop-invariant parameters.
+///
+/// ## Returns
+/// `true` iff no dependency is non-invariant.
+local deps_invariant(deps: [JoinDep], global_inv: [int]) -> bool {
+  loop i {
+    initial .ok = true;
+    while i < deps.len && ok;
+    d: JoinDep = deps[i] else #outOfBounds -> #jdNonInvariant;
+    d_ok = match d {
+      #jdOuterOrConst -> true,
+      #jdParam(p) -> contains_int(global_inv, p),
+      #jdNonInvariant -> false,
+    };
+    if !d_ok {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Returns `true` when [slot] is unchanged along [path].
+///
+/// Mirrors `termination_zir_theta_check.rs::slot_is_invariant`.
+///
+/// ## Params
+/// - [path]: continuation path.
+/// - [slot]: carried slot.
+///
+/// ## Returns
+/// `true` iff the slot update is invariant, or absent for a preserved array slot.
+local slot_is_invariant(path: ThetaContPath, slot: ThetaSlot) -> bool {
+  ou = slot_updates_get(path.slot_updates, slot);
+  if ou.has {
+    match ou.val {
+      #tsuInvariant -> true,
+      #tsuUnknown -> false,
+      #tsuExpr(_) -> false,
+      #tsuDeterministicOverwrite(_) -> false,
+      #tsuMonotoneJoin(_) -> false,
+    }
+  } else {
+    match slot {
+      #tsArraySlot(param, _) -> contains_int(path.preserved_arr_params, param),
+      #tsParam(_) -> false,
+    }
+  }
+}
+
+/// Classifies the update of [slot] on [path] for finite-fixpoint matching.
+///
+/// ## Params
+/// - [path]: continuation path.
+/// - [slot]: carried slot.
+/// - [global_inv]: loop-invariant parameters.
+///
+/// ## Returns
+/// `1` for an invariant-dependency monotone join, `2` for an invariant-dependency deterministic overwrite,
+/// `0` otherwise.
+local fix_update_kind(path: ThetaContPath, slot: ThetaSlot, global_inv: [int]) -> int {
+  ou = slot_updates_get(path.slot_updates, slot);
+  if !ou.has { 0 } else {
+    match ou.val {
+      #tsuMonotoneJoin(deps) -> if deps_invariant(deps, global_inv) then 1 else 0,
+      #tsuDeterministicOverwrite(deps) -> if deps_invariant(deps, global_inv) then 2 else 0,
+      #tsuInvariant -> 0,
+      #tsuUnknown -> 0,
+      #tsuExpr(_) -> 0,
+    }
+  }
+}
+
+/// Returns `true` when stop slot [slot] of path [idx] proves finite-fixpoint progress.
+///
+/// ## Params
+/// - [th]: extracted `Theta` summary.
+/// - [idx]: index of the path that names [slot] as a stop slot.
+/// - [slot]: candidate stop slot.
+/// - [global_inv]: loop-invariant parameters.
+///
+/// ## Returns
+/// `true` iff every other path keeps the slot invariant or also joins it monotonically.
+local fix_stop_ok(th: ZirThetaInfo, idx: int, slot: ThetaSlot, global_inv: [int]) -> bool {
+  def_p = cont_path_default();
+  path = th.cont_paths[idx] else #outOfBounds -> def_p;
+  kind = fix_update_kind(path, slot, global_inv);
+  if kind == 0 { false } else {
+    loop j {
+      initial .ok = true;
+      while j < th.cont_paths.len && ok;
+      other = th.cont_paths[j] else #outOfBounds -> def_p;
+      // A join tolerates other joins; an overwrite needs every other path invariant.
+      fine = if kind == 1 {
+        slot_is_invariant(other, slot) || fix_update_kind(other, slot, global_inv) == 1
+      } else { j == idx || slot_is_invariant(other, slot) };
+      if !fine {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Returns `true` when [th] reaches a finite fixpoint on every continuation path.
+///
+/// Mirrors `termination_zir_theta_check.rs::theta_matches_finite_fix`.
+///
+/// ## Params
+/// - [th]: extracted `Theta` summary.
+///
+/// ## Returns
+/// `true` iff each path has a stop slot whose updates are monotone over invariant inputs.
+theta_matches_finite_fix(th: ZirThetaInfo) -> bool {
+  def_p = cont_path_default();
+  if th.path_overflow { false } else if th.cont_paths.len == 0 { true } else {
+    global_inv = compute_global_inv_params(th);
+    loop idx {
+      initial .ok = true;
+      while idx < th.cont_paths.len && ok;
+      path = th.cont_paths[idx] else #outOfBounds -> def_p;
+      any_stop = loop s {
+        initial .found = false;
+        while s < path.cont_fix_stops.len && !found;
+        slot: ThetaSlot = path.cont_fix_stops[s] else #outOfBounds -> #tsParam(-1);
+        if fix_stop_ok(th, idx, slot, global_inv) {
+          found' = true;
+        };
+      }.found;
+      if !any_stop {
+        ok' = false;
+      };
+    }.ok
+  }
+}

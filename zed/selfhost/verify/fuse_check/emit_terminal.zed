@@ -1,0 +1,240 @@
+//! Terminal consumer builder emitters (`ThetaLoop`, `PrefixScan`, `HighGroup`, `HighAppender`) backing
+//! `verify.fuse_check.emit_stages`.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/emit_terminal.rs 1-to-1.
+
+import span.types.{Span};
+
+import verify.fuse_check.analyze_types.{CountedLoop};
+
+import verify.fuse_check.emit_core.{ValsOut};
+
+import verify.fuse_check.index.{VerifyIndex};
+
+import verify.fuse_check.index_base.{set_region_results};
+
+import verify.fuse_check.index_edits.{
+  EditBatch,
+  edit_batch_create_region,
+  edit_batch_emit_node,
+  edit_batch_emit_prim,
+};
+
+import verify.fuse_check.inliner.{ValBind, eval_lambda_in_region, inline_region_filtered};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{IdSpan};
+
+/// Prefix-scan terminal payload mirroring `emit_terminal::ScanTerminalSpec`.
+///
+/// ## Fields
+/// - [step_fn]: Scan step lambda `ValueId`.
+/// - [exclusive]: `true` for an exclusive scan (push before step).
+/// - [acc_fact]: [EdgeFact] of the running accumulator.
+/// - [arr_fact]: [EdgeFact] of the output array.
+struct ScanTerminalSpec { step_fn: int, exclusive: bool, acc_fact: EdgeFact, arr_fact: EdgeFact }
+
+/// Group-by terminal payload mirroring `emit_terminal::GroupTerminalSpec`.
+///
+/// ## Fields
+/// - [key_fn]: Grouping key lambda `ValueId`.
+/// - [key_arity]: Key lambda arity (`1` or `2`).
+/// - [key_fact]: [EdgeFact] of the group key.
+/// - [bucket_fact]: [EdgeFact] of one bucket map.
+/// - [map_fact]: [EdgeFact] of the outer map of buckets.
+struct GroupTerminalSpec {
+  key_fn: int,
+  key_arity: int,
+  key_fact: EdgeFact,
+  bucket_fact: EdgeFact,
+  map_fact: EdgeFact,
+}
+
+/// Terminal consumer of a fused pipeline mirroring `emit_terminal::TerminalBuilder`.
+///
+/// ## Variants
+/// - [#thetaLoop]: Consumer Theta loop whose body is inlined.
+/// - [#prefixScan]: Prefix-scan builder.
+/// - [#highGroup]: Group-by builder.
+/// - [#highAppender]: `(is_map_out, out_fact)` plain appender into an array or map.
+type TerminalBuilder = #thetaLoop(CountedLoop)
+  | #prefixScan(ScanTerminalSpec)
+  | #highGroup(GroupTerminalSpec)
+  | #highAppender(bool, EdgeFact);
+
+/// Emits one terminal-consumer iteration step and returns the next accumulators.
+///
+/// Mirrors `emit_terminal::emit_terminal_step`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Active [EditBatch].
+/// - [idx]: Read-only [VerifyIndex] of the pre-replay module.
+/// - [region]: Fused loop body `RegionId`.
+/// - [cur_idx]: Current induction index `ValueId`.
+/// - [cur_key]: Current logical key `ValueId`.
+/// - [cur_elem]: Current element `ValueId`.
+/// - [cur_accs]: Current accumulator `ValueId`s.
+/// - [terminal]: [TerminalBuilder] to emit.
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [ValsOut] carrying the next-iteration accumulator values.
+emit_terminal_step(
+  m: ZirModule,
+  batch: EditBatch,
+  idx: VerifyIndex,
+  region: int,
+  cur_idx: int,
+  cur_key: int,
+  cur_elem: int,
+  cur_accs: [int],
+  terminal: TerminalBuilder,
+  span: Span,
+) -> ValsOut {
+  acc0 = get_int(cur_accs, 0, -1);
+  match terminal {
+    #thetaLoop(cl) -> {
+      // The consumer body sees the index first, then each accumulator, with its element rebound.
+      binds = [ValBind(old_val: cl.elem_val, new_val: cur_elem)];
+      r = inline_region_filtered(
+        batch,
+        m,
+        idx,
+        cl.theta_body,
+        region,
+        [cur_idx] ++ cur_accs,
+        binds,
+        cl.skip_nodes,
+        cl.acc_nexts,
+      );
+      ValsOut(module: r.module, batch: r.batch, vals: r.values)
+    },
+    #prefixScan(spec) -> emit_scan_terminal(m, batch, idx, region, cur_elem, cur_accs, spec, span),
+    #highGroup(spec) -> emit_group_terminal(m, batch, idx, region, cur_key, cur_elem, acc0, spec, span),
+    #highAppender(is_map_out, out_fact) -> {
+      // Map outputs insert `(key, elem)`; array outputs push the element.
+      r = if is_map_out {
+        edit_batch_emit_prim(batch, m, region, #none, #mapSet, [acc0, cur_key, cur_elem], out_fact, span)
+      } else { edit_batch_emit_prim(batch, m, region, #none, #arrayPush, [acc0, cur_elem], out_fact, span) };
+      ValsOut(module: r.module, batch: r.batch, vals: [r.val])
+    },
+  }
+}
+
+/// Emits one inclusive or exclusive prefix-scan step.
+///
+/// Mirrors `emit_terminal::emit_scan_terminal`.
+local emit_scan_terminal(
+  m: ZirModule,
+  batch: EditBatch,
+  idx: VerifyIndex,
+  region: int,
+  cur_elem: int,
+  cur_accs: [int],
+  spec: ScanTerminalSpec,
+  span: Span,
+) -> ValsOut {
+  acc = get_int(cur_accs, 0, -1);
+  arr = get_int(cur_accs, 1, -1);
+  if spec.exclusive {
+    // Exclusive: push the running value first, then advance it.
+    p = edit_batch_emit_prim(batch, m, region, #none, #arrayPush, [arr, acc], spec.arr_fact, span);
+    a = eval_lambda_in_region(
+      p.module,
+      p.batch,
+      idx,
+      region,
+      spec.step_fn,
+      [acc, cur_elem],
+      spec.acc_fact,
+      span,
+    );
+    ValsOut(module: a.module, batch: a.batch, vals: [a.val, p.val])
+  } else {
+    // Inclusive: advance the running value first, then push it.
+    a = eval_lambda_in_region(m, batch, idx, region, spec.step_fn, [acc, cur_elem], spec.acc_fact, span);
+    p = edit_batch_emit_prim(a.batch, a.module, region, #none, #arrayPush, [arr, a.val], spec.arr_fact, span);
+    ValsOut(module: p.module, batch: p.batch, vals: [a.val, p.val])
+  }
+}
+
+/// Emits one group-by bucket update `map[gk] = bucket.set(key, elem)`.
+///
+/// Mirrors `emit_terminal::emit_group_terminal`.
+local emit_group_terminal(
+  m: ZirModule,
+  batch: EditBatch,
+  idx: VerifyIndex,
+  region: int,
+  cur_key: int,
+  cur_elem: int,
+  cur_map: int,
+  spec: GroupTerminalSpec,
+  span: Span,
+) -> ValsOut {
+  // A 2-arg key lambda also sees the logical key.
+  args = if spec.key_arity == 2 { [cur_key, cur_elem] } else { [cur_elem] };
+  gk = eval_lambda_in_region(m, batch, idx, region, spec.key_fn, args, spec.key_fact, span);
+  bucket = emit_lookup_or_empty_bucket(gk.module, gk.batch, region, cur_map, gk.val, spec.bucket_fact, span);
+  nb = edit_batch_emit_prim(
+    bucket.batch,
+    bucket.module,
+    region,
+    #none,
+    #mapSet,
+    [get_int(bucket.vals, 0, -1), cur_key, cur_elem],
+    spec.bucket_fact,
+    span,
+  );
+  nm = edit_batch_emit_prim(
+    nb.batch,
+    nb.module,
+    region,
+    #none,
+    #mapSet,
+    [cur_map, gk.val, nb.val],
+    spec.map_fact,
+    span,
+  );
+  ValsOut(module: nm.module, batch: nm.batch, vals: [nm.val])
+}
+
+/// Emits `cur_map.get(gk)` with a `MapMake()` fallback arm as an `ElseHandle` node.
+///
+/// Mirrors `emit_terminal::emit_lookup_or_empty_bucket`; the single bucket value is `vals[0]`.
+local emit_lookup_or_empty_bucket(
+  m: ZirModule,
+  batch: EditBatch,
+  region: int,
+  cur_map: int,
+  gk: int,
+  bucket_fact: EdgeFact,
+  span: Span,
+) -> ValsOut {
+  // Body region: the fallible `MapGet`.
+  eb = edit_batch_create_region(batch, m, #elseBody, []);
+  got = edit_batch_emit_prim(
+    eb.batch,
+    eb.module,
+    eb.rid,
+    #none,
+    #mapGet,
+    [cur_map, gk],
+    edge_fact_unknown(),
+    span,
+  );
+  m_eb = set_region_results(got.module, eb.rid, [got.val]);
+  // Default handler region: a fresh empty bucket.
+  dh = edit_batch_create_region(got.batch, m_eb, #elseHandler, [edge_fact_unknown()]);
+  emp = edit_batch_emit_prim(dh.batch, dh.module, dh.rid, #none, #mapMake, [], bucket_fact, span);
+  m_dh = set_region_results(emp.module, dh.rid, [emp.val]);
+  kind = #elseHandle(eb.rid, IdSpan(start: 0, len: 0), #some(dh.rid));
+  r = edit_batch_emit_node(emp.batch, m_dh, region, #none, kind, [], [bucket_fact], span);
+  ValsOut(module: r.module, batch: r.batch, vals: [get_int(r.outs, 0, -1)])
+}

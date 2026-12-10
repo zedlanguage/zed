@@ -1,0 +1,192 @@
+//! Rung 5: ordered decision-list $O(n \log n)$ bypass and non-explosive conditional splitting
+//! (`design/04-06 §3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung5.rs (`run_rung5`) 1-to-1, composing
+//! `verify.discharge.rung5_dl`, `verify.discharge.rung5_split`, `verify.discharge.rung4_util`, and
+//! `verify.discharge.rung4_5`.
+
+import verify.discharge.expr_util.{ProvedOutcome, RungOutcome};
+
+import verify.discharge.rung4_5.{discharge_subgoal};
+
+import verify.discharge.rung4_util.{negate_cond, rung_cert};
+
+import verify.discharge.rung5_dl.{decide_ordered_decision_list};
+
+import verify.discharge.rung5_split.{IfSplitRes, split_earliest_if_iter};
+
+import verify.discharge.types.{
+  CounterexampleWitness,
+  DischargeConfig,
+  ObligationBinder,
+  OptDecisionListSpec,
+  RewriteLawSpec,
+  StructuralRefusal,
+};
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+import verify.proof_kernel.hash.{expr_digest};
+
+/// Result of one iteration of the Rung 5 linear conditional-split loop.
+///
+/// ## Fields
+/// - [done]: `true` when splitting terminated (proved, refuted, refused, or no `If` left).
+/// - [outcome]: terminal [RungOutcome] once [done] is `true`.
+/// - [next_premises]: premises carried into the remaining open half.
+/// - [next_goal]: goal expression of the remaining open half.
+local struct SplitIterRes {
+  done: bool,
+  outcome: RungOutcome,
+  next_premises: [ProofExpr],
+  next_goal: ProofExpr,
+}
+
+/// Retags a subgoal counterexample witness [ce] to report `#rung5`.
+///
+/// ## Params
+/// - [ce]: counterexample found on a split branch.
+///
+/// ## Returns
+/// `#roRefuted` with `rung = #rung5`.
+local retag_rung5(ce: CounterexampleWitness) -> RungOutcome = #roRefuted(
+  CounterexampleWitness(
+    rung: #rung5,
+    bindings: ce.bindings,
+    shrink_steps: ce.shrink_steps,
+    detail: ce.detail,
+  ),
+);
+
+/// Combines non-refuted branch outcomes `(then_out, else_out)` without exponential branching.
+///
+/// ## Params
+/// - [orig_goal]: top-level goal expression for certificate hashing.
+/// - [sp]: split result `(cond, then_goal, else_goal)`.
+/// - [then_prems]: premises augmented with `cond`.
+/// - [else_prems]: premises augmented with `!cond`.
+/// - [then_out]: outcome of the `then` branch.
+/// - [else_out]: outcome of the `else` branch.
+///
+/// ## Returns
+/// [SplitIterRes] advancing along the single open half or halting immediately.
+local combine_split_outcomes(
+  orig_goal: ProofExpr,
+  sp: IfSplitRes,
+  then_prems: [ProofExpr],
+  else_prems: [ProofExpr],
+  then_out: RungOutcome,
+  else_out: RungOutcome,
+) -> SplitIterRes {
+  then_proved = match then_out { #roProved(_) -> true, _ -> false };
+  else_proved = match else_out { #roProved(_) -> true, _ -> false };
+  if then_proved && else_proved {
+    cert = rung_cert("rung5_split", orig_goal, sp.cond);
+    SplitIterRes(
+      done: true,
+      outcome: #roProved(ProvedOutcome(grade: #ogProved(cert), witness: #ptNone)),
+      next_premises: then_prems,
+      next_goal: sp.then_goal,
+    )
+  } else if then_proved {
+    // Only `else` remains open: advance linearly without exponential branching.
+    SplitIterRes(done: false, outcome: #roOpen, next_premises: else_prems, next_goal: sp.else_goal)
+  } else if else_proved {
+    // Only `then` remains open: advance linearly without exponential branching.
+    SplitIterRes(done: false, outcome: #roOpen, next_premises: then_prems, next_goal: sp.then_goal)
+  } else {
+    msg = "conditional split left both branches open; halted without exponential branching";
+    refusal = StructuralRefusal(
+      rung: #rung5,
+      refusal_class: #rcSplitBothHalvesOpen(expr_digest(sp.cond)),
+      detail: msg,
+    );
+    SplitIterRes(done: true, outcome: #roRefused(refusal), next_premises: then_prems, next_goal: sp.then_goal)
+  }
+}
+
+/// Executes one non-explosive split iteration over `(cur_premises, cur_goal)`.
+///
+/// ## Params
+/// - [binders]: obligation binders.
+/// - [orig_goal]: original top-level goal expression.
+/// - [cur_premises]: active accumulated premises.
+/// - [cur_goal]: current remaining goal expression.
+/// - [rewrite_laws]: rewrite laws forwarded to subgoal discharge.
+/// - [config]: discharge configuration.
+///
+/// ## Returns
+/// [SplitIterRes] indicating continuation or termination.
+local step_conditional_split(
+  binders: [ObligationBinder],
+  orig_goal: ProofExpr,
+  cur_premises: [ProofExpr],
+  cur_goal: ProofExpr,
+  rewrite_laws: [RewriteLawSpec],
+  config: DischargeConfig,
+) -> SplitIterRes = match split_earliest_if_iter(cur_goal) {
+  #isNone -> SplitIterRes(done: true, outcome: #roOpen, next_premises: cur_premises, next_goal: cur_goal),
+  #isSome(sp) -> {
+    then_prems = cur_premises.push(sp.cond);
+    else_prems = cur_premises.push(negate_cond(sp.cond));
+    then_out = discharge_subgoal(binders, then_prems, sp.then_goal, rewrite_laws, config);
+    match then_out {
+      #roRefuted(ce) -> SplitIterRes(
+        done: true,
+        outcome: retag_rung5(ce),
+        next_premises: cur_premises,
+        next_goal: cur_goal,
+      ),
+      _ -> {
+        else_out = discharge_subgoal(binders, else_prems, sp.else_goal, rewrite_laws, config);
+        match else_out {
+          #roRefuted(ce) -> SplitIterRes(
+            done: true,
+            outcome: retag_rung5(ce),
+            next_premises: cur_premises,
+            next_goal: cur_goal,
+          ),
+          _ -> combine_split_outcomes(orig_goal, sp, then_prems, else_prems, then_out, else_out),
+        }
+      },
+    }
+  },
+};
+
+/// Executes Rung 5: ordered decision-list $O(n \log n)$ bypass and non-explosive conditional splitting
+/// (halting immediately if BOTH halves remain open).
+///
+/// Mirrors `rung5.rs::run_rung5` 1-to-1.
+///
+/// ## Params
+/// - [binders]: obligation binders.
+/// - [premises]: active premise expressions.
+/// - [goal]: target proposition expression.
+/// - [decision_list]: optional ordered decision-list spec.
+/// - [rewrite_laws]: rewrite rules forwarded to split subgoals.
+/// - [config]: discharge configuration supplying `max_split_depth`.
+///
+/// ## Returns
+/// [RungOutcome] from Rung 5.
+run_rung5(
+  binders: [ObligationBinder],
+  premises: [ProofExpr],
+  goal: ProofExpr,
+  decision_list: OptDecisionListSpec,
+  rewrite_laws: [RewriteLawSpec],
+  config: DischargeConfig,
+) -> RungOutcome = match decision_list {
+  #dlSome(dl) -> decide_ordered_decision_list(dl, goal),
+  #dlNone -> loop depth {
+    initial cur_premises: [ProofExpr] = premises;
+    initial cur_goal: ProofExpr = goal;
+    initial done = false;
+    initial .outcome: RungOutcome = #roOpen;
+    while !done && depth < config.max_split_depth;
+    step = step_conditional_split(binders, goal, cur_premises, cur_goal, rewrite_laws, config);
+    done' = step.done;
+    outcome' = step.outcome;
+    cur_premises' = step.next_premises;
+    cur_goal' = step.next_goal;
+  }.outcome,
+};

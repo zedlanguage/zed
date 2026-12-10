@@ -1,0 +1,243 @@
+//! Fail-closed induction subgoal builders for Structural, ParkFixpoint, HoareLoop, and Functional schemas in
+//! Rung 4 (`design/04-06 §3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/rung4_5.rs (`build_structural_subgoals`, `build_reach_subgoals`,
+//! `build_functional_subgoals`, `build_validated_induction_subgoals`) 1-to-1.
+
+import intern.interner.{SymId, sym_id};
+
+import verify.discharge.expr_eq.{expr_list_contains, proof_expr_eq};
+
+import verify.discharge.expr_ops.{default_proof_expr, pe_binary, pe_call, pe_int, pe_var};
+
+import verify.discharge.expr_util.{collect_vars, combine_premises_goal, subst_expr};
+
+import verify.discharge.rung4_util.{
+  IndCtx,
+  IndSubgoals,
+  OptIndSubgoals,
+  extract_lower_bound_from_base,
+  is_exact_successor,
+  is_int_binder,
+  negate_cond,
+  proves_all,
+  rung2_proves,
+  single_subst,
+  split_premises,
+  subst_all,
+};
+
+import verify.discharge.types.{InductionHint, ObligationBinder};
+
+import verify.proof_kernel.expr.{ProofExpr, ProofVal};
+
+import zir.arr.{contains_int};
+
+/// Optional guard expression passed into [build_reach_subgoals].
+///
+/// ## Variants
+/// - [#sgNone]: no step guard (`ParkFixpoint`).
+/// - [#sgSome(ProofExpr)]: loop continuation guard (`HoareLoop`).
+local type OptStepGuard = #sgNone | #sgSome(ProofExpr);
+
+/// Validates and constructs base/step subgoals for `#ihStructural`.
+///
+/// Mirrors `rung4_5.rs::build_structural_subgoals` 1-to-1.
+///
+/// ## Params
+/// - [ctx]: induction context.
+/// - [var]: inducted integer variable.
+/// - [base_val]: integer base value.
+/// - [step_expr]: exact `+1` successor expression.
+///
+/// ## Returns
+/// `#isgSome(IndSubgoals)` when sound, else `#isgNone`.
+local build_structural_subgoals(
+  ctx: IndCtx,
+  var: SymId,
+  base_val: ProofVal,
+  step_expr: ProofExpr,
+) -> OptIndSubgoals = match base_val {
+  #int(b0) -> if !is_int_binder(ctx.binders, var) || !is_exact_successor(var, step_expr) { #isgNone } else {
+    lower_expr = pe_binary(#ge, pe_var(var), pe_int(b0));
+    def_b = ObligationBinder(var: sym_id(0), domain: #bdBool, explicit_bmc_bound: #bmcNone);
+    range_ok = loop i {
+      initial .ok = false;
+      while !ok && i < ctx.binders.len;
+      b = ctx.binders[i] else #outOfBounds -> def_b;
+      if b.var.raw == var.raw {
+        match b.domain {
+          #bdIntRange(r) -> if r.lo >= b0 {
+            ok' = true;
+          },
+          _ -> {
+            ok' = false;
+          },
+        };
+      };
+    }.ok;
+    domain_ok = range_ok || rung2_proves(ctx.binders, ctx.premises, lower_expr, ctx.config);
+    if !domain_ok { #isgNone } else {
+      parts = split_premises(ctx.premises, var);
+      sb = single_subst(var, #val(base_val));
+      ss = single_subst(var, step_expr);
+      sp0 = parts.global.push(lower_expr);
+      sp1 = loop i {
+        initial .acc = sp0;
+        while i < parts.dep.len;
+        p: ProofExpr = parts.dep[i] else #outOfBounds -> default_proof_expr();
+        acc' = acc.push(subst_expr(p, ss));
+      }.acc;
+      ih = if parts.dep.len == 0 || proves_all(ctx.binders, sp1, parts.dep, ctx.config) { ctx.goal } else {
+        combine_premises_goal(parts.dep, ctx.goal)
+      };
+      #isgSome(
+        IndSubgoals(
+          base_premises: subst_all(ctx.premises, sb),
+          base_goal: subst_expr(ctx.goal, sb),
+          step_premises: sp1.push(ih),
+          step_goal: subst_expr(ctx.goal, ss),
+        ),
+      )
+    }
+  },
+  _ -> #isgNone,
+};
+
+/// Validates and constructs base/step subgoals for `#ihParkFixpoint` and `#ihHoareLoop`.
+///
+/// Mirrors `rung4_5.rs::build_reach_subgoals` 1-to-1, requiring explicit `reach(state_var)`.
+///
+/// ## Params
+/// - [ctx]: induction context.
+/// - [state_var]: loop state variable.
+/// - [reach]: reachability predicate symbol.
+/// - [init_expr]: initializer or bottom expression (must not mention [state_var]).
+/// - [step_expr]: state transition expression.
+/// - [step_guard]: optional continuation guard (`#sgSome` for `HoareLoop`).
+///
+/// ## Returns
+/// `#isgSome(IndSubgoals)` when sound, else `#isgNone`.
+local build_reach_subgoals(
+  ctx: IndCtx,
+  state_var: SymId,
+  reach: SymId,
+  init_expr: ProofExpr,
+  step_expr: ProofExpr,
+  step_guard: OptStepGuard,
+) -> OptIndSubgoals {
+  reach_prem = pe_call(reach, [pe_var(state_var)]);
+  if !expr_list_contains(ctx.premises, reach_prem) || contains_int(collect_vars(init_expr), state_var.raw) {
+    #isgNone
+  } else {
+    parts = split_premises(ctx.premises, state_var);
+    other_dep = loop i {
+      initial .out: [ProofExpr] = [];
+      while i < parts.dep.len;
+      p: ProofExpr = parts.dep[i] else #outOfBounds -> default_proof_expr();
+      if !proof_expr_eq(p, reach_prem) {
+        out' = out.push(p);
+      };
+    }.out;
+    sb = single_subst(state_var, init_expr);
+    ss = single_subst(state_var, step_expr);
+    sp0 = parts.global.push(reach_prem);
+    sp1 = match step_guard { #sgSome(g) -> sp0.push(g), #sgNone -> sp0 };
+    sp2 = loop i {
+      initial .acc = sp1;
+      while i < other_dep.len;
+      p: ProofExpr = other_dep[i] else #outOfBounds -> default_proof_expr();
+      acc' = acc.push(subst_expr(p, ss));
+    }.acc;
+    ih = if other_dep.len == 0 || proves_all(ctx.binders, sp2, other_dep, ctx.config) { ctx.goal } else {
+      combine_premises_goal(other_dep, ctx.goal)
+    };
+    #isgSome(
+      IndSubgoals(
+        base_premises: subst_all(ctx.premises, sb),
+        base_goal: subst_expr(ctx.goal, sb),
+        step_premises: sp2.push(ih),
+        step_goal: subst_expr(ctx.goal, ss),
+      ),
+    )
+  }
+}
+
+/// Validates and constructs base/step subgoals for well-founded `#ihFunctional` induction.
+///
+/// Mirrors `rung4_5.rs::build_functional_subgoals` 1-to-1.
+///
+/// ## Params
+/// - [ctx]: induction context.
+/// - [var]: inducted integer variable.
+/// - [base_cond]: base-case guard expression mentioning [var].
+/// - [rec_arg]: strictly descending recursive argument expression.
+///
+/// ## Returns
+/// `#isgSome(IndSubgoals)` when well-foundedness checks pass, else `#isgNone`.
+local build_functional_subgoals(
+  ctx: IndCtx,
+  var: SymId,
+  base_cond: ProofExpr,
+  rec_arg: ProofExpr,
+) -> OptIndSubgoals {
+  if !is_int_binder(ctx.binders, var) || !contains_int(collect_vars(base_cond), var.raw) { #isgNone } else {
+    not_base = negate_cond(base_cond);
+    strict_dec = pe_binary(#lt, rec_arg, pe_var(var));
+    wf_assump = ctx.premises.push(not_base);
+    if !rung2_proves(ctx.binders, wf_assump, strict_dec, ctx.config) { #isgNone } else {
+      bounded_below = match extract_lower_bound_from_base(var, base_cond) {
+        #lbNone -> false,
+        #lbSome(lb) -> rung2_proves(
+          ctx.binders,
+          wf_assump,
+          pe_binary(#ge, pe_var(var), pe_int(lb)),
+          ctx.config,
+        ),
+      };
+      if !bounded_below { #isgNone } else {
+        parts = split_premises(ctx.premises, var);
+        sr = single_subst(var, rec_arg);
+        dep_rec = subst_all(parts.dep, sr);
+        sp0 = loop i {
+          initial .acc = parts.global;
+          while i < parts.dep.len;
+          p: ProofExpr = parts.dep[i] else #outOfBounds -> default_proof_expr();
+          acc' = acc.push(p);
+        }.acc;
+        sp1 = sp0.push(not_base);
+        ih = if dep_rec.len == 0 || proves_all(ctx.binders, sp1, dep_rec, ctx.config) {
+          subst_expr(ctx.goal, sr)
+        } else { subst_expr(combine_premises_goal(parts.dep, ctx.goal), sr) };
+        #isgSome(
+          IndSubgoals(
+            base_premises: ctx.premises.push(base_cond),
+            base_goal: ctx.goal,
+            step_premises: sp1.push(ih),
+            step_goal: ctx.goal,
+          ),
+        )
+      }
+    }
+  }
+}
+
+/// Dispatches [hint] to its fail-closed induction subgoal builder.
+///
+/// Mirrors `rung4_5.rs::build_validated_induction_subgoals` 1-to-1.
+///
+/// ## Params
+/// - [ctx]: induction context.
+/// - [hint]: supplied Rung 4 induction hint.
+///
+/// ## Returns
+/// `#isgSome(IndSubgoals)` on valid schema, else `#isgNone`.
+build_validated_induction_subgoals(ctx: IndCtx, hint: InductionHint) -> OptIndSubgoals = match hint {
+  #ihStructural(s) -> build_structural_subgoals(ctx, s.var, s.base_val, s.step_expr),
+  #ihParkFixpoint(p) -> build_reach_subgoals(ctx, p.state_var, p.reach, p.bottom, p.step_expr, #sgNone),
+  #ihHoareLoop(h) -> {
+    g = if h.is_until then negate_cond(h.guard) else h.guard;
+    build_reach_subgoals(ctx, h.state_var, h.reach, h.init_expr, h.step_expr, #sgSome(g))
+  },
+  #ihFunctional(f) -> build_functional_subgoals(ctx, f.var, f.base_cond, f.rec_arg),
+};

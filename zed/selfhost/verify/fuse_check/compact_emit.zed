@@ -1,0 +1,282 @@
+//! Second-pass arena allocation and node materialization for RVSDG compaction.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/compact.rs
+//!
+//! Submodule of `verify.fuse_check.compact` mirroring skeleton arena allocation and
+//! `materialize_regions_and_nodes` from `crates/zed-verify/src/fuse_check/compact.rs`.
+
+import intern.interner.{SymId};
+
+import verify.fuse_check.compact_remap.{CompactMaps, compact_map_reg_id, remap_edge_fact, remap_node_kind};
+
+import verify.fuse_check.index_base.{empty_span, node_ins, node_outs};
+
+import verify.fuse_check.index_edits.{EditBatch};
+
+import verify.fuse_check.zir_eq.{node_empty, region_empty};
+
+import zir.arr.{concat_ints, get_int};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule};
+
+import zir.ir_ops.{IdSpan};
+
+/// Accumulator for materializing nodes inside a single region.
+///
+/// ## Fields
+/// - [out]: Output [ZirModule] being populated.
+/// - [new_nodes]: Newly assigned `NodeId`s for this region.
+struct RegMatState { out: ZirModule, new_nodes: [int] }
+
+/// Accumulator for allocating pre-allocated parameter or output values into `out`.
+///
+/// ## Fields
+/// - [vals]: Extended `out.values`.
+/// - [facts]: Extended `out.edge_facts`.
+/// - [ids]: Newly allocated `ValueId`s.
+struct SkeletonVals { vals: [ValueDef], facts: [EdgeFact], ids: [int] }
+
+/// Resolves [v] through flattened `batch.subst` and `maps.value_map`.
+///
+/// ## Params
+/// - [batch]: Flattened [EditBatch].
+/// - [maps]: Computed [CompactMaps].
+/// - [v]: Old `ValueId`.
+///
+/// ## Returns
+/// Compacted `ValueId` (or resolved fallback if unmapped).
+local map_val_id(batch: EditBatch, maps: CompactMaps, v: int) -> int {
+  sub = get_int(batch.subst, v, -1);
+  resolved = if sub >= 0 then sub else v;
+  mapped = get_int(maps.value_map, resolved, -1);
+  if mapped >= 0 then mapped else resolved
+}
+
+/// Extracts the optional debug name of value [vid] in [m].
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(SymId)` or `#none`.
+local value_name_of(m: ZirModule, vid: int) -> #some(SymId) | #none = if vid >= 0 && vid < m.values.len {
+  vd = m.values[vid] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  vd.name
+} else { #none };
+
+/// Reads and remaps the [EdgeFact] of [vid] in [m] through `maps.region_map`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [maps]: Computed [CompactMaps].
+/// - [vid]: Old `ValueId`.
+///
+/// ## Returns
+/// Remapped [EdgeFact].
+local remapped_fact_of(m: ZirModule, maps: CompactMaps, vid: int) -> EdgeFact {
+  raw_f = if vid >= 0 && vid < m.edge_facts.len {
+    m.edge_facts[vid] else #outOfBounds -> edge_fact_unknown()
+  } else { edge_fact_unknown() };
+  remap_edge_fact(raw_f, maps.region_map)
+}
+
+/// Pre-allocates dense regions, parameter values, and node-output values in [out0].
+///
+/// Allocates skeleton value/region arenas so dense IDs match Pass 1.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [maps]: Computed [CompactMaps].
+/// - [out0]: Initial output [ZirModule] with `entry`, `consts`, and `funcs` set.
+///
+/// ## Returns
+/// Output [ZirModule] with pre-sized `regions`, `values`, and `edge_facts`.
+allocate_skeleton_arenas(m: ZirModule, maps: CompactMaps, out0: ZirModule) -> ZirModule = loop ri {
+  initial out = out0;
+  while ri < maps.reachable_regions.len;
+  old_rid = get_int(maps.reachable_regions, ri, -1);
+  if old_rid >= 0 && old_rid < m.regions.len {
+    old_reg = m.regions[old_rid] else #outOfBounds -> region_empty();
+    new_rid = compact_map_reg_id(maps, old_rid);
+    empty_ids: [int] = [];
+    p_alloc = loop pi {
+      initial vs = out.values;
+      initial fs = out.edge_facts;
+      initial ids = empty_ids;
+      while pi < old_reg.params.len;
+      old_p = get_int(old_reg.params, pi, -1);
+      new_v = vs.len;
+      vs' = vs.push(
+        ValueDef(region: new_rid, origin: #regionParam(new_rid, pi), name: value_name_of(m, old_p)),
+      );
+      fs' = fs.push(remapped_fact_of(m, maps, old_p));
+      ids' = ids.push(new_v);
+      SkeletonVals(vals: vs, facts: fs, ids:)
+    };
+    regs1 = out.regions.push(Region(kind: old_reg.kind, params: p_alloc.ids, nodes: [], results: []));
+    o_alloc = loop ni {
+      initial vs = p_alloc.vals;
+      initial fs = p_alloc.facts;
+      while ni < old_reg.nodes.len;
+      old_nid = get_int(old_reg.nodes, ni, -1);
+      new_nid = get_int(maps.node_map, old_nid, -1);
+      if new_nid >= 0 {
+        outs = node_outs(m, old_nid);
+        step = loop oi {
+          initial ovs = vs;
+          initial ofs = fs;
+          while oi < outs.len;
+          old_v = get_int(outs, oi, -1);
+          ovs' = ovs.push(
+            ValueDef(region: new_rid, origin: #nodeOutput(new_nid, oi), name: value_name_of(m, old_v)),
+          );
+          ofs' = ofs.push(remapped_fact_of(m, maps, old_v));
+          SkeletonVals(vals: ovs, facts: ofs, ids: empty_ids)
+        };
+        vs' = step.vals;
+        fs' = step.facts;
+      };
+      SkeletonVals(vals: vs, facts: fs, ids: empty_ids)
+    };
+    out' = out with { regions = regs1, values = o_alloc.vals, edge_facts = o_alloc.facts };
+  };
+  out
+};
+
+/// Appends one materialized live node [old_nid] into [st] inside destination region [new_rid].
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [batch]: Flattened [EditBatch].
+/// - [maps]: Computed [CompactMaps].
+/// - [old_nid]: Surviving source `NodeId`.
+/// - [new_rid]: Destination `RegionId`.
+/// - [new_results]: Remapped region exit results (used when remapping `#return`).
+/// - [st]: Current [RegMatState].
+///
+/// ## Returns
+/// Updated [RegMatState].
+local materialize_one_node(
+  m: ZirModule,
+  batch: EditBatch,
+  maps: CompactMaps,
+  old_nid: int,
+  new_rid: int,
+  new_results: [int],
+  st: RegMatState,
+) -> RegMatState {
+  old_node = m.nodes[old_nid] else #outOfBounds -> node_empty();
+  rk = remap_node_kind(m, old_node.kind, maps, st.out);
+  in_start = rk.out.value_pool.len;
+  vp_in = if rk.kind is #returnNode { concat_ints(rk.out.value_pool, new_results) } else {
+    old_ins = node_ins(m, old_nid);
+    loop k {
+      initial vp = rk.out.value_pool;
+      while k < old_ins.len;
+      vp' = vp.push(map_val_id(batch, maps, get_int(old_ins, k, -1)));
+      vp
+    }
+  };
+  in_len = vp_in.len - in_start;
+  out_start = vp_in.len;
+  old_outs = node_outs(m, old_nid);
+  vp_out = loop k {
+    initial vp = vp_in;
+    while k < old_outs.len;
+    ov = get_int(old_outs, k, -1);
+    mv = get_int(maps.value_map, ov, -1);
+    vp' = vp.push(if mv >= 0 then mv else ov);
+    vp
+  };
+  out_len = vp_out.len - out_start;
+  new_nid = rk.out.nodes.len;
+  sp = if old_nid < m.node_spans.len { m.node_spans[old_nid] else #outOfBounds -> empty_span() } else {
+    empty_span()
+  };
+  new_node = Node(
+    region: new_rid,
+    kind: rk.kind,
+    inputs: IdSpan(start: in_start, len: in_len),
+    outputs: IdSpan(start: out_start, len: out_len),
+  );
+  out1 = rk.out with {
+    nodes = rk.out.nodes.push(new_node),
+    node_spans = rk.out.node_spans.push(sp),
+    value_pool = vp_out,
+  };
+  RegMatState(out: out1, new_nodes: st.new_nodes.push(new_nid))
+}
+
+/// Materializes all live nodes and results for one reachable region [old_rid].
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [batch]: Flattened [EditBatch].
+/// - [maps]: Computed [CompactMaps].
+/// - [old_rid]: Source `RegionId`.
+/// - [out0]: Output [ZirModule].
+///
+/// ## Returns
+/// Updated output [ZirModule].
+local materialize_one_region(
+  m: ZirModule,
+  batch: EditBatch,
+  maps: CompactMaps,
+  old_rid: int,
+  out0: ZirModule,
+) -> ZirModule {
+  old_reg = m.regions[old_rid] else #outOfBounds -> region_empty();
+  new_rid = compact_map_reg_id(maps, old_rid);
+  new_results = loop ri {
+    initial acc: [int] = [];
+    while ri < old_reg.results.len;
+    acc' = acc.push(map_val_id(batch, maps, get_int(old_reg.results, ri, -1)));
+    acc
+  };
+  empty_nodes: [int] = [];
+  mat = loop ni {
+    initial st = RegMatState(out: out0, new_nodes: empty_nodes);
+    while ni < old_reg.nodes.len;
+    old_nid = get_int(old_reg.nodes, ni, -1);
+    if get_int(maps.node_map, old_nid, -1) >= 0 && old_nid >= 0 && old_nid < m.nodes.len {
+      st' = materialize_one_node(m, batch, maps, old_nid, new_rid, new_results, st);
+    };
+    st
+  };
+  if new_rid >= 0 && new_rid < mat.out.regions.len {
+    nreg = mat.out.regions[new_rid] else #outOfBounds -> region_empty();
+    upd = Region(kind: nreg.kind, params: nreg.params, nodes: mat.new_nodes, results: new_results);
+    regs1 = mat.out.regions.set(new_rid, upd) else #outOfBounds -> [];
+    mat.out with { regions = regs1 }
+  } else { mat.out }
+}
+
+/// Materializes all reachable regions and live nodes into [out0].
+///
+/// Mirrors `compact::materialize_regions_and_nodes`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [batch]: Flattened [EditBatch].
+/// - [maps]: Computed [CompactMaps].
+/// - [out0]: Output [ZirModule] with pre-allocated dense arenas.
+///
+/// ## Returns
+/// Materialized [ZirModule].
+materialize_regions_and_nodes(
+  m: ZirModule,
+  batch: EditBatch,
+  maps: CompactMaps,
+  out0: ZirModule,
+) -> ZirModule = loop ri {
+  initial out = out0;
+  while ri < maps.reachable_regions.len;
+  old_rid = get_int(maps.reachable_regions, ri, -1);
+  if old_rid >= 0 && old_rid < m.regions.len {
+    out' = materialize_one_region(m, batch, maps, old_rid, out);
+  };
+  out
+};

@@ -1,0 +1,327 @@
+//! DDG rank-table checks for the trace-order certificate verifier.
+//!
+//! Mirrors: crates/zed-verify/src/trace_order_verify.rs
+
+import ds.id.{fill_bools, set_bool};
+
+import verify.termination.{TerminationCert};
+
+import verify.termination_error.{IntMap, int_map_get, int_map_insert, int_map_new};
+
+import verify.trace_order_disjoint.{DisjointIndex, RegionWriteKeys, verify_disjoint_write_grounding};
+
+import verify.trace_order_error.{ToValCount, ToValPair, ToVerReadErr, TraceCheckRes, TraceOrderError};
+
+import verify.trace_order_scc_rank.{RankMap, rank_map_get, verify_operand_rank_order};
+
+import verify.trace_order_tier3.{
+  GenLagIndex,
+  HyperplaneIndex,
+  WaveDelayIndex,
+  verify_gen_lag_bound,
+  verify_hyperplane_grounding,
+  verify_wave_delay_bound,
+};
+
+import verify.trace_order_types.{GenLagWitness, WaveDelayWitness, check_version_rank_order};
+
+import zir.arr.{get_bool};
+
+import zir.ddg_rank.{ValueDdgRank, VersionRank};
+
+import zir.ir.{ZirModule};
+
+/// Verified witness and certificate indices shared by every DDG rank check.
+///
+/// ## Fields
+/// - [disjoint]: Tier-2 disjoint-write witnesses by `witness_id`.
+/// - [hyperplanes]: Tier-3 hyperplane witnesses by `schedule_id`.
+/// - [gen_lags]: Tier-3 generation-lag witnesses by target value.
+/// - [wave_delays]: Tier-3 wave-delay witnesses by target value.
+/// - [term_sccs]: embedded termination certificates by `scc_id`.
+/// - [region_write_keys]: constant keyed writes per region.
+struct CertIndices {
+  disjoint: DisjointIndex,
+  hyperplanes: HyperplaneIndex,
+  gen_lags: GenLagIndex,
+  wave_delays: WaveDelayIndex,
+  term_sccs: IntMap,
+  region_write_keys: RegionWriteKeys,
+}
+
+/// Verified annotation counts per DDG tier.
+///
+/// ## Fields
+/// - [t1]: Tier-1 count.
+/// - [t2]: Tier-2 count.
+/// - [t3]: Tier-3 count.
+struct TierCounts { t1: int, t2: int, t3: int }
+
+/// One Tier-3 recursive-call annotation awaiting call-graph grounding.
+///
+/// ## Fields
+/// - [value]: annotated SSA value.
+/// - [scc_id]: cited termination SCC.
+struct RecCallRef { value: int, scc_id: int }
+
+/// Output of [verify_module_ddg_ranks].
+///
+/// ## Fields
+/// - [counts]: per-tier counts.
+/// - [rec_calls]: Tier-3 recursive-call annotations in scan order.
+struct RankScan { counts: TierCounts, rec_calls: [RecCallRef] }
+
+/// Result of [verify_module_ddg_ranks].
+type RankScanRes = #ok(RankScan) | #err(TraceOrderError);
+
+/// Returns `true` iff [r] is `#ok`.
+///
+/// ## Params
+/// - [r]: unit result.
+///
+/// ## Returns
+/// `true` on `#ok`.
+trace_res_ok(r: TraceCheckRes) -> bool = match r { #ok -> true, #err(_) -> false };
+
+/// Indexes embedded termination certificates by `scc_id`, rejecting duplicates.
+///
+/// ## Params
+/// - [certs]: embedded termination certificates.
+///
+/// ## Returns
+/// `#ok(IntMap scc_id -> index)` or `#err(#toDuplicateTerminationCert(scc_id))`.
+index_termination_certs(certs: [TerminationCert]) -> #ok(IntMap) | #err(TraceOrderError) {
+  st = loop i {
+    initial .m = int_map_new();
+    initial .dup = -1;
+    initial found = false;
+    while i < certs.len && !found;
+    match certs[i] {
+      #outOfBounds -> {
+        found' = true;
+      },
+      tc -> {
+        sid = tc.scc.scc_id;
+        prev = int_map_get(m, sid) else #notFound -> -1;
+        if prev >= 0 {
+          dup' = sid;
+          found' = true;
+        } else {
+          m' = int_map_insert(m, sid, i);
+        };
+      },
+    };
+  };
+  if st.dup >= 0 then #err(#toDuplicateTerminationCert(st.dup)) else #ok(st.m)
+}
+
+/// `true` iff [value] is defined in a branch region or produced by a branch node.
+local is_branch_grounded(module: ZirModule, value: int) -> bool = match module.values[value] {
+  #outOfBounds -> false,
+  def -> {
+    in_branch_region = match module.regions[def.region] {
+      #outOfBounds -> false,
+      reg -> match reg.kind { #gammaBranch -> true, #elseBody -> true, #elseHandler -> true, _ -> false },
+    };
+    from_branch_node = match def.origin {
+      #regionParam(_, _) -> false,
+      #nodeOutput(node, _) -> match module.nodes[node] {
+        #outOfBounds -> false,
+        nd -> match nd.kind { #gamma(_) -> true, #elseHandle(_, _, _) -> true, _ -> false },
+      },
+    };
+    in_branch_region || from_branch_node
+  },
+};
+
+/// Checks a Tier-2 versioned read against its ranked source.
+local verify_versioned_read(
+  entry: ValueDdgRank,
+  src: #none | #some(VersionRank),
+  ver_epoch: int,
+) -> TraceCheckRes {
+  value = entry.value;
+  if ver_epoch > entry.version_rank.epoch {
+    #err(#toFutureVersionedRead(ToVerReadErr(value:, ver_epoch:, other_epoch: entry.version_rank.epoch)))
+  } else {
+    match src {
+      #none -> #err(#toVersionedReadWithoutRankedSource(value)),
+      #some(sr) -> if sr.epoch != ver_epoch {
+        #err(#toVersionedReadSourceEpochMismatch(ToVerReadErr(value:, ver_epoch:, other_epoch: sr.epoch)))
+      } else { #ok },
+    }
+  }
+}
+
+/// Checks one rank entry's tier justification and returns its tier (1, 2 or 3).
+local verify_rank_entry(
+  module: ZirModule,
+  entry: ValueDdgRank,
+  src: #none | #some(VersionRank),
+  ix: CertIndices,
+) -> #ok(int) | #err(TraceOrderError) {
+  value = entry.value;
+  match entry.edge_rank {
+    #tier1Static -> #ok(1),
+    #tier2BranchInduced -> if is_branch_grounded(module, value) { #ok(2) } else {
+      #err(#toUngroundedBranchInduced(value))
+    },
+    #tier2VersionedRead(ver_epoch) -> match verify_versioned_read(entry, src, ver_epoch) {
+      #err(e) -> #err(e),
+      #ok -> #ok(2),
+    },
+    #tier2DisjointWrite(wid) -> {
+      slot = int_map_get(ix.disjoint.id_to_idx, wid) else #notFound -> -1;
+      match ix.disjoint.witnesses[slot] {
+        #outOfBounds -> #err(#toMissingDisjointWitness(value, wid)),
+        w -> match verify_disjoint_write_grounding(module, value, w, ix.region_write_keys) {
+          #err(e) -> #err(e),
+          #ok -> #ok(2),
+        },
+      }
+    },
+    #tier3GenLag(min_lag, max_window) -> {
+      slot = int_map_get(ix.gen_lags.val_to_idx, value) else #notFound -> -1;
+      def_w = GenLagWitness(target_value: 0, theta_node: 0, plan: #gprFramePlan(0), var_slot: 0);
+      w = ix.gen_lags.witnesses[slot] else #outOfBounds -> def_w;
+      match verify_gen_lag_bound(module, value, min_lag, max_window, slot >= 0, w) {
+        #err(e) -> #err(e),
+        #ok -> #ok(3),
+      }
+    },
+    #tier3Hyperplane(sid) -> {
+      slot = int_map_get(ix.hyperplanes.id_to_idx, sid) else #notFound -> -1;
+      match ix.hyperplanes.witnesses[slot] {
+        #outOfBounds -> #err(#toMissingHyperplaneWitness(value, sid)),
+        w -> match verify_hyperplane_grounding(module, value, w) { #err(e) -> #err(e), #ok -> #ok(3) },
+      }
+    },
+    #tier3RecCall(sid) -> {
+      slot = int_map_get(ix.term_sccs, sid) else #notFound -> -1;
+      if slot < 0 then #err(#toMissingTerminationCert(value, sid)) else #ok(3)
+    },
+    #tier3WaveDelay(delta_scope, min_delay) -> {
+      slot = int_map_get(ix.wave_delays.val_to_idx, value) else #notFound -> -1;
+      def_w = WaveDelayWitness(target_value: 0, plan_index: 0, stage_id: 0);
+      w = ix.wave_delays.witnesses[slot] else #outOfBounds -> def_w;
+      match verify_wave_delay_bound(module, value, delta_scope, min_delay, slot >= 0, w) {
+        #err(e) -> #err(e),
+        #ok -> #ok(3),
+      }
+    },
+  }
+}
+
+/// First pass over `module.ddg_ranks`: bounds, uniqueness and self-reference checks.
+local index_ddg_ranks(module: ZirModule) -> #ok(RankMap) | #err(TraceOrderError) {
+  count = module.values.len;
+  st = loop i {
+    initial .seen = fill_bools(count, false);
+    initial .rm: RankMap = RankMap(val_to_slot: int_map_new(), ranks: []);
+    initial .err: TraceCheckRes = #ok;
+    while i < module.ddg_ranks.len && trace_res_ok(err);
+    match module.ddg_ranks[i] {
+      #outOfBounds -> {
+        err' = #err(#toEmptyDdgRanks(module.nodes.len));
+      },
+      e -> {
+        v = e.value;
+        src_err: TraceCheckRes = match e.source {
+          #none -> #ok,
+          #some(src) -> if src < 0 || src >= count {
+            #err(#toOutOfBoundsValue(ToValCount(value: src, count:)))
+          } else if src == v { #err(#toSelfReferentialRank(v)) } else { #ok },
+        };
+        if v < 0 || v >= count {
+          err' = #err(#toOutOfBoundsValue(ToValCount(value: v, count:)));
+        } else if get_bool(seen, v, false) {
+          err' = #err(#toDuplicateValueRank(v));
+        } else {
+          match src_err {
+            #err(se) -> {
+              err' = #err(se);
+            },
+            #ok -> {
+              seen' = set_bool(seen, v, true);
+              rm' = RankMap(
+                val_to_slot: int_map_insert(rm.val_to_slot, v, rm.ranks.len),
+                ranks: rm.ranks.push(e.version_rank),
+              );
+            },
+          };
+        };
+      },
+    };
+  };
+  match st.err { #err(e) -> #err(e), #ok -> #ok(st.rm) }
+}
+
+/// Resolves the ranked source of [e] and checks strict rank precedence.
+local resolve_source_rank(rm: RankMap, e: ValueDdgRank) -> #ok(#none | #some(VersionRank))
+  | #err(TraceOrderError) = match e.source {
+  #none -> #ok(#none),
+  #some(src) -> match rank_map_get(rm, src) {
+    #some(sr) -> if check_version_rank_order(sr, e.version_rank) { #ok(#some(sr)) } else {
+      #err(#toNonIncreasingVersionRank(ToValPair(value: e.value, other: src)))
+    },
+    #none -> match e.edge_rank {
+      #tier2VersionedRead(_) -> #err(#toVersionedReadWithoutRankedSource(e.value)),
+      _ -> #err(#toUnrankedSource(ToValPair(value: e.value, other: src))),
+    },
+  },
+};
+
+/// Verifies every DDG rank annotation in [module], counting tiers and collecting recursive calls.
+///
+/// ## Params
+/// - [module]: target ZIR module.
+/// - [ix]: verified indices.
+///
+/// ## Returns
+/// `#ok(RankScan)` or the first error.
+verify_module_ddg_ranks(module: ZirModule, ix: CertIndices) -> RankScanRes {
+  if module.ddg_ranks.len == 0 && module.nodes.len > 0 { #err(#toEmptyDdgRanks(module.nodes.len)) } else {
+    match index_ddg_ranks(module) {
+      #err(e) -> #err(e),
+      #ok(rm) -> {
+        st = loop i {
+          initial .counts: TierCounts = TierCounts(t1: 0, t2: 0, t3: 0);
+          initial .rec: [RecCallRef] = [];
+          initial .err: TraceCheckRes = #ok;
+          while i < module.ddg_ranks.len && trace_res_ok(err);
+          match module.ddg_ranks[i] {
+            #outOfBounds -> {
+              err' = #err(#toEmptyDdgRanks(module.nodes.len));
+            },
+            e -> match resolve_source_rank(rm, e) {
+              #err(x) -> {
+                err' = #err(x);
+              },
+              #ok(src) -> match verify_rank_entry(module, e, src, ix) {
+                #err(x) -> {
+                  err' = #err(x);
+                },
+                #ok(tier) -> {
+                  counts' = if tier == 1 { counts with { t1 = counts.t1 + 1 } } else if tier == 2 {
+                    counts with { t2 = counts.t2 + 1 }
+                  } else { counts with { t3 = counts.t3 + 1 } };
+                  rec' = match e.edge_rank {
+                    #tier3RecCall(sid) -> rec.push(RecCallRef(value: e.value, scc_id: sid)),
+                    _ -> rec,
+                  };
+                },
+              },
+            },
+          };
+        };
+        match st.err {
+          #err(e) -> #err(e),
+          #ok -> match verify_operand_rank_order(module, rm) {
+            #err(e) -> #err(e),
+            #ok -> #ok(RankScan(counts: st.counts, rec_calls: st.rec)),
+          },
+        }
+      },
+    }
+  }
+}

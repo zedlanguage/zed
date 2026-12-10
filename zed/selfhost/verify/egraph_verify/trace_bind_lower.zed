@@ -1,0 +1,335 @@
+//! Pure-expression ZIR region lowering to certificate term DAGs for `verify.egraph_verify.trace_bind`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/trace_bind.rs (`lower_region_node`,
+//! `lower_region_to_cert_dag`, dead non-constant rejection, and `O(N)` flattened AC digests).
+
+import ds.id.{fill_bools, set_bool};
+
+import hash.digest.{Digest};
+
+import verify.egraph_verify.codec.{compute_all_term_dag_digests};
+
+import verify.egraph_verify.flat_ac.{compute_all_flat_ac_digests};
+
+import verify.egraph_verify.term.{CertNode, CertOpNode, CertSort, OptCertSort};
+
+import verify.egraph_verify.term_ops.{cert_node_children};
+
+import verify.egraph_verify.trace_bind_prim.{lower_const, lower_prim_to_cert};
+
+import verify.egraph_verify.trace_bind_util.{compute_typed_term_digests};
+
+import zir.arr.{OptInt, get_bool, get_int};
+
+import zir.facts.{ZirType, edge_fact_unknown};
+
+import zir.ir.{Node, Region, ZirModule, zir_const_val, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{IdSpan, PrimOp};
+
+/// Direct-call custom operator tag base (`0x7000_0000`).
+tag_apply_base() -> int = 1879048192;
+
+/// Lowered pure-expression term DAG representation of one ZIR function body.
+///
+/// ## Fields
+/// - [raw_terms]: unflattened lowered term arena.
+/// - [raw_sorts]: per-node carrier sorts.
+/// - [raw_digests]: raw term DAG digests.
+/// - [flat_digests]: `O(N)` 512-bit modular AC-flattened term DAG digests.
+/// - [typed_digests]: sort- and edge-fact-bound digests.
+/// - [refined_nodes]: node indices carrying refined edge facts.
+/// - [raw_root]: root term index.
+/// - [param_sorts]: function parameter carrier sorts.
+/// - [result_sort]: function result carrier sort.
+struct LoweredFuncDag {
+  raw_terms: [CertNode],
+  raw_sorts: [CertSort],
+  raw_digests: [Digest],
+  flat_digests: [Digest],
+  typed_digests: [Digest],
+  refined_nodes: [int],
+  raw_root: int,
+  param_sorts: [CertSort],
+  result_sort: CertSort,
+}
+
+/// Value lowering map entry storing `(raw_id, sort)`.
+local struct ValSlot { raw_id: int, sort: CertSort }
+
+/// Result of lowering one ZIR node into `(raw_node, const_int)`.
+local struct LoweredNode { raw_node: CertNode, const_int: OptInt }
+
+/// Intermediate lowering accumulator shared between parameter seeding and node lowering.
+local struct LowerAccum {
+  rt: [CertNode],
+  rs: [CertSort],
+  rv: [int],
+  vidx: int ->? int,
+  vslots: [ValSlot],
+  psorts: [CertSort],
+  ok: bool,
+}
+
+/// Maps live scalar [ZirType] to [CertSort].
+local zir_type_to_cert_sort(ty: ZirType) -> OptCertSort = match ty {
+  #int -> #some(#csInt),
+  #rat -> #some(#csRat),
+  #f64 -> #some(#csF64),
+  #f32 -> #some(#csF32),
+  #bool -> #some(#csBool),
+  _ -> #none,
+};
+
+/// Returns the carrier sort of pure value [vid] in [module], or `#none`.
+local checked_val_sort(module: ZirModule, vid: int) -> OptCertSort {
+  if vid < 0 || vid >= module.edge_facts.len { #none } else {
+    fact = module.edge_facts[vid] else #outOfBounds -> edge_fact_unknown();
+    match fact.purity { #pure -> zir_type_to_cert_sort(fact.ty), _ -> #none }
+  }
+}
+
+/// Lowers one `#prim` node into [LoweredNode].
+local lower_prim_node(
+  module: ZirModule,
+  nid: int,
+  op: PrimOp,
+  out_sort: CertSort,
+  val_idx: int ->? int,
+  val_slots: [ValSlot],
+  const_ints: int ->? int,
+) -> #none | #some(LoweredNode) = match zir_node_inputs(module, nid) {
+  #none -> #none,
+  #some(ins) -> {
+    def_vs = ValSlot(raw_id: 0, sort: #csOpaque);
+    st = loop i {
+      initial .ra: [int] = [];
+      initial .isorts: [CertSort] = [];
+      initial .ok = true;
+      while i < ins.len && ok;
+      iv = get_int(ins, i, -1);
+      pos = val_idx.get(iv) else #notFound -> -1;
+      if pos < 0 {
+        ok' = false;
+      } else {
+        vs = val_slots[pos] else #outOfBounds -> def_vs;
+        ra' = ra.push(vs.raw_id);
+        isorts' = isorts.push(vs.sort);
+      };
+    };
+    if !st.ok { #none } else {
+      rhs_c: OptInt = if ins.len >= 2 {
+        iv1 = get_int(ins, 1, -1);
+        match const_ints.get(iv1) { #notFound -> #none, cv -> #some(cv) }
+      } else { #none };
+      match lower_prim_to_cert(op, st.ra, st.isorts, out_sort, rhs_c) {
+        #none -> #none,
+        #some(rn) -> #some(LoweredNode(raw_node: rn, const_int: #none)),
+      }
+    }
+  },
+};
+
+/// Lowers one RVSDG node [nid] into [LoweredNode].
+local lower_region_node(
+  module: ZirModule,
+  nid: int,
+  out_sort: CertSort,
+  val_idx: int ->? int,
+  val_slots: [ValSlot],
+  const_ints: int ->? int,
+) -> #none | #some(LoweredNode) {
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  def_vs = ValSlot(raw_id: 0, sort: #csOpaque);
+  if nid < 0 || nid >= module.nodes.len { #none } else {
+    node = module.nodes[nid] else #outOfBounds -> def_nd;
+    match node.kind {
+      #constVal(cid) -> match zir_const_val(module, cid) {
+        #none -> #none,
+        #some(cv) -> {
+          ci: OptInt = match cv { #int(v) -> #some(v), _ -> #none };
+          match lower_const(cv, out_sort) {
+            #none -> #none,
+            #some(cn) -> #some(LoweredNode(raw_node: cn, const_int: ci)),
+          }
+        },
+      },
+      #prim(op) -> lower_prim_node(module, nid, op, out_sort, val_idx, val_slots, const_ints),
+      #apply(#direct(callee)) -> match zir_node_inputs(module, nid) {
+        #none -> #none,
+        #some(ins) -> {
+          st = loop i {
+            initial .ra: [int] = [];
+            initial .ok = true;
+            while i < ins.len && ok;
+            iv = get_int(ins, i, -1);
+            pos = val_idx.get(iv) else #notFound -> -1;
+            if pos < 0 {
+              ok' = false;
+            } else {
+              vs = val_slots[pos] else #outOfBounds -> def_vs;
+              ra' = ra.push(vs.raw_id);
+            };
+          };
+          tag = tag_apply_base() + callee;
+          if !st.ok || callee < 0 || tag > 4294967295 { #none } else {
+            #some(LoweredNode(raw_node: #cnOp(CertOpNode(tag:, args: st.ra)), const_int: #none))
+          }
+        },
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Seeds region parameter slots into a fresh [LowerAccum].
+local seed_region_params(module: ZirModule, region: Region) -> LowerAccum {
+  st = loop i {
+    initial .rt: [CertNode] = [];
+    initial .rs: [CertSort] = [];
+    initial .rv: [int] = [];
+    initial .vidx: int ->? int = Map();
+    initial .vslots: [ValSlot] = [];
+    initial .psorts: [CertSort] = [];
+    initial .ok = true;
+    while i < region.params.len && ok;
+    pvid = get_int(region.params, i, -1);
+    match checked_val_sort(module, pvid) {
+      #none -> {
+        ok' = false;
+      },
+      #some(sort) -> {
+        rid = rt.len;
+        rt' = rt.push(#cnVar(i));
+        rs' = rs.push(sort);
+        rv' = rv.push(pvid);
+        vidx' = vidx.set(pvid, vslots.len);
+        vslots' = vslots.push(ValSlot(raw_id: rid, sort:));
+        psorts' = psorts.push(sort);
+      },
+    };
+  };
+  LowerAccum(rt: st.rt, rs: st.rs, rv: st.rv, vidx: st.vidx, vslots: st.vslots, psorts: st.psorts, ok: st.ok)
+}
+
+/// Returns `true` iff every non-literal lowered node at index `>= param_count` is reachable from `raw_root`.
+local all_non_const_nodes_live(terms: [CertNode], raw_root: int, param_count: int) -> bool {
+  n = terms.len;
+  def_nd: CertNode = #cnConstBool(false);
+  live = loop {
+    initial idx = n - 1;
+    initial .lv = set_bool(fill_bools(n, false), raw_root, true);
+    while idx >= 0;
+    if get_bool(lv, idx, false) {
+      nd: CertNode = terms[idx] else #outOfBounds -> def_nd;
+      cs = cert_node_children(nd);
+      lv' = loop k {
+        initial .l = lv;
+        while k < cs.len;
+        l' = set_bool(l, get_int(cs, k, 0), true);
+      }.l;
+    };
+    idx' = idx - 1;
+  }.lv;
+  loop i {
+    initial .ok = true;
+    while param_count + i < n && ok;
+    idx = param_count + i;
+    if !get_bool(live, idx, false) {
+      nd: CertNode = terms[idx] else #outOfBounds -> def_nd;
+      is_const = match nd {
+        #cnConstInt(_) -> true,
+        #cnConstRat(_) -> true,
+        #cnConstF64(_) -> true,
+        #cnConstF32(_) -> true,
+        #cnConstBool(_) -> true,
+        _ -> false,
+      };
+      if !is_const {
+        ok' = false;
+      };
+    };
+  }.ok
+}
+
+/// Lowers a single-result pure function [region] inside [module] into a [LoweredFuncDag].
+lower_region_to_cert_dag(module: ZirModule, region: Region) -> #none | #some(LoweredFuncDag) {
+  if region.results.len != 1 { #none } else {
+    p_st = seed_region_params(module, region);
+    if !p_st.ok { #none } else {
+      n_st = loop i {
+        initial .rt = p_st.rt;
+        initial .rs = p_st.rs;
+        initial .rv = p_st.rv;
+        initial .vidx = p_st.vidx;
+        initial .vslots = p_st.vslots;
+        initial .cints: int ->? int = Map();
+        initial .ok = true;
+        while i < region.nodes.len && ok;
+        nid = get_int(region.nodes, i, -1);
+        outs = match zir_node_outputs(module, nid) { #some(xs) -> xs, #none -> [] };
+        if outs.len != 1 {
+          ok' = false;
+        } else {
+          ovid = get_int(outs, 0, -1);
+          match checked_val_sort(module, ovid) {
+            #none -> {
+              ok' = false;
+            },
+            #some(osort) -> match lower_region_node(module, nid, osort, vidx, vslots, cints) {
+              #none -> {
+                ok' = false;
+              },
+              #some(lp) -> {
+                rid = rt.len;
+                rt' = rt.push(lp.raw_node);
+                rs' = rs.push(osort);
+                rv' = rv.push(ovid);
+                vidx' = vidx.set(ovid, vslots.len);
+                vslots' = vslots.push(ValSlot(raw_id: rid, sort: osort));
+                cints' = match lp.const_int { #some(cv) -> cints.set(ovid, cv), #none -> cints };
+              },
+            },
+          };
+        };
+      };
+      if !n_st.ok { #none } else {
+        rvid = get_int(region.results, 0, -1);
+        rpos = n_st.vidx.get(rvid) else #notFound -> -1;
+        if rpos < 0 { #none } else {
+          def_vs = ValSlot(raw_id: 0, sort: #csOpaque);
+          rslot = n_st.vslots[rpos] else #outOfBounds -> def_vs;
+          if !all_non_const_nodes_live(n_st.rt, rslot.raw_id, p_st.psorts.len) { #none } else {
+            match compute_all_term_dag_digests(n_st.rt) {
+              #none -> #none,
+              #some(rd) -> match compute_all_flat_ac_digests(n_st.rt) {
+                #none -> #none,
+                #some(fd) -> {
+                  td = compute_typed_term_digests(n_st.rt, rd, n_st.rs, n_st.rv, module);
+                  #some(
+                    LoweredFuncDag(
+                      raw_terms: n_st.rt,
+                      raw_sorts: n_st.rs,
+                      raw_digests: rd,
+                      flat_digests: fd,
+                      typed_digests: td.typed,
+                      refined_nodes: td.refined,
+                      raw_root: rslot.raw_id,
+                      param_sorts: p_st.psorts,
+                      result_sort: rslot.sort,
+                    ),
+                  )
+                },
+              },
+            }
+          }
+        }
+      }
+    }
+  }
+}

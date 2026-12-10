@@ -1,0 +1,120 @@
+//! Typed rejection reasons of the sealed LCF proof kernel.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/error.rs across all 27 variants of `ProofError` with exact
+//! payload parity.
+
+import verify.proof_kernel.term.{LawId, SymValBind};
+
+import verify.grade.{Grade};
+
+import intern.interner.{SymId};
+
+import verify.farkas.{FarkasError};
+
+import hash.digest.{Digest};
+
+/// Payload of `#evalDomainTooLarge` when Cartesian domain cardinality exceeds `limit`.
+///
+/// ## Fields
+/// - [points]: Requested point count (saturated at `2^64 - 1`).
+/// - [limit]: Applied ceiling (`<= 65_536`).
+struct EvalTooLargeErr { points: int, limit: int }
+
+/// Payload of `#lawArityMismatch` when `#use` supplies the wrong argument count.
+///
+/// ## Fields
+/// - [law_id]: Cited law identifier.
+/// - [expected]: Declared binder count.
+/// - [found]: Supplied argument count.
+struct LawArityErr { law_id: LawId, expected: int, found: int }
+
+/// Payload of `#unsatisfiedLawPremise` when a required law premise is absent from hypotheses.
+///
+/// ## Fields
+/// - [law_id]: Cited law identifier.
+/// - [index]: Zero-based missing premise index.
+struct UnsatisfiedPremiseErr { law_id: LawId, index: int }
+
+/// Payload of `#reflectSoundnessNotProved` when a `#reflect` soundness law has grade `< #proved`.
+///
+/// ## Fields
+/// - [law_id]: Soundness law identifier.
+/// - [grade]: Actual grade of [law_id].
+struct ReflectGradeErr { law_id: LawId, grade: Grade }
+
+/// Payload of `#reflectDigestMismatch` when declared `formula_digest != expr_digest(formula)`.
+///
+/// ## Fields
+/// - [expected]: Declared digest inside the proof term.
+/// - [actual]: Computed canonical digest of `formula`.
+struct ReflectDigestErr { expected: Digest, actual: Digest }
+
+/// Rejection reasons of the sealed LCF proof kernel mirroring `ProofError`.
+///
+/// ## Variants
+/// - [#duplicateBinder]: Law binder list or binding map repeated symbol `var`.
+/// - [#unknownLaw]: Cited [LawId] is not registered in the `LawContext`.
+/// - [#emptyEvalDomain]: `#eval` received an empty finite domain (`lo > hi` or empty list).
+/// - [#evalDomainTooLarge]: `#eval` Cartesian product exceeds the configured ceiling.
+/// - [#unboundEvalVar]: `#eval` goal or hypothesis mentions free variable absent from `domains`.
+/// - [#unjustifiedEvalDomain]: `#eval` domain lacks active hypothesis justification.
+/// - [#evalCounterexample]: `#eval` encountered a concrete assignment falsifying the goal.
+/// - [#evalFailed]: `#eval` failed closed (division by zero, type mismatch, or call).
+/// - [#domainInvalidVarMap]: `#domain` variable map length, domain kind, or uniqueness failed.
+/// - [#domainUnboundPremise]: `#domain` premise `index` is not justified by active hypotheses.
+/// - [#domainGoalMismatch]: `#domain` linear goal row does not match current goal proposition.
+/// - [#farkas]: Underlying 3-opcode Farkas / Gomory-Chvatal replay failed.
+/// - [#rewriteLawNotEquality]: `#rewrite` cited a law whose conclusion is not `lhs == rhs`.
+/// - [#rewriteBindingsMismatch]: `#rewrite` bindings do not match law binders.
+/// - [#invalidRewritePath]: `#rewrite` path does not address a valid subexpression.
+/// - [#rewritePatternMismatch]: `#rewrite` target subexpression does not match rule pattern.
+/// - [#rewriteNotDischarged]: `#rewrite` result is neither reflexive, `true`, nor an active hyp.
+/// - [#captureDetected]: Substitution or rewrite would capture a locally bound variable.
+/// - [#invalidChainStructure]: `#chain` has zero steps or `claims.len != steps.len + 1`.
+/// - [#chainGoalMismatch]: `#chain` endpoints or operator do not match current goal.
+/// - [#unjustifiedCaseDomain]: `#cases` domain is empty, oversized, or lacks hyp justification.
+/// - [#nonExhaustiveCases]: `#cases` arms fail to form an exact duplicate-free cover.
+/// - [#invalidInduction]: `#induction` lacks `on >= 0` or leaks `on` into an ambient hypothesis.
+/// - [#lawArityMismatch]: `#use` argument count differs from law binder count.
+/// - [#unsatisfiedLawPremise]: Law premise required by `#use` or `#rewrite` is missing.
+/// - [#useGoalMismatch]: Instantiated law proposition does not match current goal.
+/// - [#impliesGoalMismatch]: `#implies` goal is not `assume => rhs`.
+/// - [#reflectSoundnessNotProved]: `#reflect` soundness law has grade `< #proved`.
+/// - [#reflectNotBound]: `#reflect` soundness law has no bound reflection procedure.
+/// - [#reflectDigestMismatch]: `#reflect` declared `formula_digest != expr_digest(formula)`.
+/// - [#reflectFormulaGoalMismatch]: `#reflect` formula does not match current goal.
+/// - [#reflectDecisionFalse]: `#reflect` decision procedure returned `false`.
+/// - [#emptyAssumeReason]: `#assume` reason string is empty or whitespace-only.
+type ProofError = #duplicateBinder(SymId)
+  | #unknownLaw(LawId)
+  | #emptyEvalDomain(SymId)
+  | #evalDomainTooLarge(EvalTooLargeErr)
+  | #unboundEvalVar(SymId)
+  | #unjustifiedEvalDomain(SymId)
+  | #evalCounterexample([SymValBind])
+  | #evalFailed(Utf8String)
+  | #domainInvalidVarMap
+  | #domainUnboundPremise(int)
+  | #domainGoalMismatch
+  | #farkas(FarkasError)
+  | #rewriteLawNotEquality(LawId)
+  | #rewriteBindingsMismatch(LawId)
+  | #invalidRewritePath
+  | #rewritePatternMismatch
+  | #rewriteNotDischarged
+  | #captureDetected(SymId)
+  | #invalidChainStructure
+  | #chainGoalMismatch
+  | #unjustifiedCaseDomain
+  | #nonExhaustiveCases
+  | #invalidInduction(SymId)
+  | #lawArityMismatch(LawArityErr)
+  | #unsatisfiedLawPremise(UnsatisfiedPremiseErr)
+  | #useGoalMismatch(LawId)
+  | #impliesGoalMismatch
+  | #reflectSoundnessNotProved(ReflectGradeErr)
+  | #reflectNotBound(LawId)
+  | #reflectDigestMismatch(ReflectDigestErr)
+  | #reflectFormulaGoalMismatch
+  | #reflectDecisionFalse
+  | #emptyAssumeReason;

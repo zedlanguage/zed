@@ -1,0 +1,487 @@
+//! Strictly `O(V + E)` uninvolved-function framing and canonical fused-`Theta` identity audits backed by
+//! `verify.fuse_check.audit_iso`.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/audit_hash.rs 1-to-1. Uninvolved functions are audited by
+//! lock-step isomorphism (including inline `ValueKeyPath` checks) with an α-hash fallback on node reordering.
+//! Fused-`Theta` identity always requires canonical `alpha_hash_region` equality, computed at most `O(1)`
+//! times per step.
+
+import ds.id.{fill_ints, set_int};
+
+import hash.digest.{Digest, digest_eq};
+
+import intern.interner.{StringInterner};
+
+import verify.fuse_check.audit_iso.{regions_isomorphic};
+
+import verify.fuse_check.error.{FuseCheckError};
+
+import verify.fuse_check.index_base.{collect_child_regions, remap_info_empty};
+
+import verify.fuse_check.replay_base.{ReplayedFusion};
+
+import verify.fuse_check.zir_eq.{func_def_empty, node_empty, region_empty, value_keypath_empty};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.hash.{alpha_hash_funcs, alpha_hash_region};
+
+import zir.ir.{ZirModule};
+
+/// Function digests of the `before` and `after` modules, computed together at most once.
+///
+/// ## Fields
+/// - [before]: Digests of `before`, indexed by `FuncId`.
+/// - [after]: Digests of `after`, indexed by `FuncId`.
+struct FuncDigests { before: int ->? Digest, after: int ->? Digest }
+
+/// Verifies every function untouched by the fusion is preserved identically in [after].
+///
+/// Mirrors `audit_hash::check_uninvolved_funcs_linear`: an isomorphism check runs first, and the α-hash
+/// digests of both modules are computed once, on the first non-isomorphic function.
+///
+/// ## Params
+/// - [before]: Module before the step.
+/// - [after]: Module after the step.
+/// - [touched]: Per-`FuncId` flag marking functions involved in the fusion.
+/// - [interner]: Symbol [StringInterner].
+///
+/// ## Returns
+/// `#ok`, `#err(#uninvolvedTampering(func))`, or `#err(#invalidZir)` from hashing.
+check_uninvolved_funcs_linear(
+  before: ZirModule,
+  after: ZirModule,
+  touched: [bool],
+  interner: StringInterner,
+) -> #ok | #err(FuseCheckError) {
+  b_remaps = index_remaps(before);
+  a_remaps = index_remaps(after);
+  b_kps = index_keypaths(before);
+  a_kps = index_keypaths(after);
+  loop fid {
+    initial res: #ok | #err(FuseCheckError) = #ok;
+    initial digests: #some(FuncDigests) | #none = #none;
+    while fid < before.funcs.len && res is #ok;
+    // Touched functions are audited by the fused-Theta identity check instead.
+    if !get_bool(touched, fid, false)
+      && !func_isomorphic(before, after, fid, b_remaps, a_remaps, b_kps, a_kps) {
+      dg = match digests { #some(d) -> #ok(d), #none -> func_digests(before, after, interner) };
+      match dg {
+        #err(e) -> {
+          res' = #err(e);
+        },
+        #ok(d) -> {
+          digests' = #some(d);
+          if !digest_at_eq(d.before, d.after, fid) {
+            res' = #err(#uninvolvedTampering(fid));
+          };
+        },
+      };
+    };
+    res
+  }
+}
+
+/// Reports whether function [fid] has the same export flag and an isomorphic body in both modules.
+///
+/// ## Params
+/// - [before]: Module before the step.
+/// - [after]: Module after the step.
+/// - [fid]: `FuncId` to compare.
+/// - [b_remaps]: Remap index of [before].
+/// - [a_remaps]: Remap index of [after].
+/// - [b_kps]: Keypath index of [before].
+/// - [a_kps]: Keypath index of [after].
+///
+/// ## Returns
+/// `false` when [fid] is missing from [after] (Rust `after.funcs.get(fid).is_some_and(..)`).
+local func_isomorphic(
+  before: ZirModule,
+  after: ZirModule,
+  fid: int,
+  b_remaps: [int],
+  a_remaps: [int],
+  b_kps: [int],
+  a_kps: [int],
+) -> bool = if fid < 0 || fid >= before.funcs.len || fid >= after.funcs.len { false } else {
+  bf = before.funcs[fid] else #outOfBounds -> func_def_empty();
+  af = after.funcs[fid] else #outOfBounds -> func_def_empty();
+  bf.exported == af.exported
+    && regions_isomorphic(before, after, bf.body, af.body, b_remaps, a_remaps, b_kps, a_kps, false)
+};
+
+/// Computes the function digests of both modules.
+///
+/// ## Params
+/// - [before]: Module before the step.
+/// - [after]: Module after the step.
+/// - [interner]: Symbol [StringInterner].
+///
+/// ## Returns
+/// `#ok(FuncDigests)` or `#err(#invalidZir)`.
+local func_digests(before: ZirModule, after: ZirModule, interner: StringInterner) -> #ok(FuncDigests)
+  | #err(FuseCheckError) = match alpha_hash_funcs(before, interner) {
+  #err(e) -> #err(#invalidZir(e)),
+  bd -> match alpha_hash_funcs(after, interner) {
+    #err(e) -> #err(#invalidZir(e)),
+    ad -> #ok(FuncDigests(before: bd, after: ad)),
+  },
+};
+
+/// Compares the digests at [i] of two lists, treating two missing entries as equal (Rust `Option` equality).
+///
+/// ## Params
+/// - [a]: First digest list.
+/// - [b]: Second digest list.
+/// - [i]: Index to compare.
+///
+/// ## Returns
+/// `true` when both entries are missing or both are present and equal.
+local digest_at_eq(a: int ->? Digest, b: int ->? Digest, i: int) -> bool = match a.get(i) {
+  #notFound -> match b.get(i) { #notFound -> true, _ -> false },
+  da -> match b.get(i) { #notFound -> false, db -> digest_eq(da, db) },
+};
+
+/// Returns the body region of a `Theta` node.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [nid]: `NodeId`.
+///
+/// ## Returns
+/// `#some(body)` for a `Theta`, else `#none`.
+theta_body(m: ZirModule, nid: int) -> #some(int) | #none = if nid < 0 || nid >= m.nodes.len { #none } else {
+  n = m.nodes[nid] else #outOfBounds -> node_empty();
+  match n.kind { #theta(body) -> #some(body), _ -> #none }
+};
+
+/// Returns `true` when [xs] contains [x].
+///
+/// ## Params
+/// - [xs]: Values to scan.
+/// - [x]: Value to find.
+///
+/// ## Returns
+/// `true` on a match.
+local contains_int(xs: [int], x: int) -> bool = loop i {
+  initial found = false;
+  while i < xs.len && !found;
+  found' = get_int(xs, i, -1) == x;
+  found
+};
+
+/// Verifies [declared_fused] identifies a synthesized outer fused `Theta` with exact canonical outer
+/// bindings.
+///
+/// Mirrors `audit_hash::check_fused_theta_identity_linear`. The fast path needs an exact `NodeId` match and
+/// equal `alpha_hash_region` digests. Otherwise the first isomorphic replayed `Theta` (or the only one) is
+/// hash-compared; when none matches, the step is rejected only if the whole-module hashes agree.
+///
+/// ## Params
+/// - [after]: Module after the step.
+/// - [after_body]: Body region of the declared fused `Theta` in [after].
+/// - [declared_fused]: Declared fused `NodeId`.
+/// - [touched]: Per-`FuncId` involvement flags.
+/// - [replayed]: Independent [ReplayedFusion].
+/// - [replayed_hash]: Whole-module digest of the replay.
+/// - [after_hash]: Whole-module digest of [after].
+/// - [interner]: Symbol [StringInterner].
+///
+/// ## Returns
+/// `#ok`, `#err(#invalidFusedNode)`, or `#err(#invalidZir)`.
+check_fused_theta_identity_linear(
+  after: ZirModule,
+  after_body: int,
+  declared_fused: int,
+  touched: [bool],
+  replayed: ReplayedFusion,
+  replayed_hash: Digest,
+  after_hash: Digest,
+  interner: StringInterner,
+) -> #ok | #err(FuseCheckError) = match alpha_hash_region(after, after_body, interner) {
+  #err(e) -> #err(#invalidZir(e)),
+  after_reg_hash -> match fast_path_matches(replayed, declared_fused, after_reg_hash, interner) {
+    #err(e) -> #err(e),
+    #ok(true) -> #ok,
+    #ok(false) -> {
+      a_remaps = index_remaps(after);
+      r_remaps = index_remaps(replayed.module);
+      cand = candidate_body(after, after_body, replayed, a_remaps, r_remaps);
+      matched = match cand {
+        #none -> #ok(false),
+        #some(rep_body) -> match alpha_hash_region(replayed.module, rep_body, interner) {
+          #err(e) -> #err(#invalidZir(e)),
+          d -> #ok(digest_eq(d, after_reg_hash)),
+        },
+      };
+      match matched {
+        #err(e) -> #err(e),
+        #ok(true) -> check_renumbered_fused_theta(
+          after,
+          after_body,
+          declared_fused,
+          touched,
+          a_remaps,
+          replayed.fused_thetas.len,
+        ),
+        // A mismatch is only a rejection when the whole-module hashes claim the two are equal.
+        #ok(false) -> if digest_eq(replayed_hash, after_hash) {
+          #err(
+            #invalidFusedNode(declared_fused, "fused node does not match any synthesized outer fused Theta"),
+          )
+        } else { #ok },
+      }
+    },
+  },
+};
+
+/// Fast path of [check_fused_theta_identity_linear]: exact `NodeId` match plus equal region digests.
+///
+/// ## Params
+/// - [replayed]: Independent [ReplayedFusion].
+/// - [declared_fused]: Declared fused `NodeId`.
+/// - [after_reg_hash]: Digest of the declared body in `after`.
+/// - [interner]: Symbol [StringInterner].
+///
+/// ## Returns
+/// `#ok(true)` when the fast path accepts, `#ok(false)` otherwise, or `#err(#invalidZir)`.
+local fast_path_matches(
+  replayed: ReplayedFusion,
+  declared_fused: int,
+  after_reg_hash: Digest,
+  interner: StringInterner,
+) -> #ok(bool) | #err(FuseCheckError) = if !contains_int(replayed.fused_thetas, declared_fused) {
+  #ok(false)
+} else {
+  match theta_body(replayed.module, declared_fused) {
+    #none -> #ok(false),
+    #some(body) -> match alpha_hash_region(replayed.module, body, interner) {
+      #err(e) -> #err(#invalidZir(e)),
+      d -> #ok(digest_eq(d, after_reg_hash)),
+    },
+  }
+};
+
+/// Picks the replayed fused `Theta` body that is isomorphic to [after_body], or the only fused body.
+///
+/// ## Params
+/// - [after]: Module after the step.
+/// - [after_body]: Declared fused body in [after].
+/// - [replayed]: Independent [ReplayedFusion].
+/// - [a_remaps]: Remap index of [after].
+/// - [r_remaps]: Remap index of the replayed module.
+///
+/// ## Returns
+/// `#some(body)` or `#none`.
+local candidate_body(
+  after: ZirModule,
+  after_body: int,
+  replayed: ReplayedFusion,
+  a_remaps: [int],
+  r_remaps: [int],
+) -> #some(int) | #none {
+  // Keypaths are not compared for fused bodies, matching the Rust empty keypath index.
+  empty_kps: [int] = [];
+  found = loop i {
+    initial out: #some(int) | #none = #none;
+    while i < replayed.fused_thetas.len && out is #none;
+    tn = get_int(replayed.fused_thetas, i, -1);
+    out' = match theta_body(replayed.module, tn) {
+      #none -> #none,
+      #some(body) -> if regions_isomorphic(
+        after,
+        replayed.module,
+        after_body,
+        body,
+        a_remaps,
+        r_remaps,
+        empty_kps,
+        empty_kps,
+        true,
+      ) { #some(body) } else { #none },
+    };
+    out
+  };
+  match found {
+    #some(b) -> #some(b),
+    #none -> if replayed.fused_thetas.len == 1 {
+      theta_body(replayed.module, get_int(replayed.fused_thetas, 0, -1))
+    } else { #none },
+  }
+}
+
+/// Checks that a renumbered fused `Theta` belongs to a touched function and is not an unrelated duplicate.
+///
+/// Mirrors `audit_hash::check_renumbered_fused_theta`: at most [expected_count] touched `Theta`s may have a
+/// body isomorphic to [after_body].
+///
+/// ## Params
+/// - [after]: Module after the step.
+/// - [after_body]: Declared fused body in [after].
+/// - [declared_fused]: Declared fused `NodeId`.
+/// - [touched]: Per-`FuncId` involvement flags.
+/// - [a_remaps]: Remap index of [after].
+/// - [expected_count]: Number of replayed fused `Theta`s.
+///
+/// ## Returns
+/// `#ok` or `#err(#invalidFusedNode)`.
+local check_renumbered_fused_theta(
+  after: ZirModule,
+  after_body: int,
+  declared_fused: int,
+  touched: [bool],
+  a_remaps: [int],
+  expected_count: int,
+) -> #ok | #err(FuseCheckError) {
+  reg_func = map_regions_to_funcs(after);
+  if !node_touched(after, reg_func, touched, declared_fused) {
+    #err(#invalidFusedNode(declared_fused, "fused node belongs to an uninvolved function"))
+  } else {
+    empty_kps: [int] = [];
+    // Count touched Thetas whose body is isomorphic to the declared fused body.
+    same_body_count = loop nid {
+      initial out = 0;
+      while nid < after.nodes.len;
+      n = after.nodes[nid] else #outOfBounds -> node_empty();
+      hit = node_touched(after, reg_func, touched, nid)
+        && match n.kind {
+          #theta(body) -> regions_isomorphic(
+            after,
+            after,
+            after_body,
+            body,
+            a_remaps,
+            a_remaps,
+            empty_kps,
+            empty_kps,
+            true,
+          ),
+          _ -> false,
+        };
+      out' = if hit then out + 1 else out;
+      out
+    };
+    if same_body_count > expected_count {
+      #err(
+        #invalidFusedNode(declared_fused, "fused node ID points to an unrelated Theta with identical body"),
+      )
+    } else { #ok }
+  }
+}
+
+/// Reports whether node [nid] lies in a touched function.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [reg_func]: `RegionId -> FuncId` map (`-1` when unowned).
+/// - [touched]: Per-`FuncId` involvement flags.
+/// - [nid]: `NodeId`.
+///
+/// ## Returns
+/// `false` for an out-of-range node or an unowned region.
+local node_touched(m: ZirModule, reg_func: [int], touched: [bool], nid: int) -> bool = if nid < 0
+  || nid >= m.nodes.len { false } else {
+  n = m.nodes[nid] else #outOfBounds -> node_empty();
+  fid = get_int(reg_func, n.region, -1);
+  fid >= 0 && get_bool(touched, fid, false)
+};
+
+/// Propagates each function's root `FuncId` top-down across all nested child regions in one BFS pass.
+///
+/// Mirrors `audit_hash::map_regions_to_funcs` in `O(R + V)`.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+///
+/// ## Returns
+/// `RegionId -> FuncId` map, `-1` for regions reached from no function.
+map_regions_to_funcs(m: ZirModule) -> [int] {
+  seeded = loop fid {
+    initial st: RegionBfs = RegionBfs(owner: fill_ints(m.regions.len, -1), q_rid: [], q_fid: []);
+    while fid < m.funcs.len;
+    f = m.funcs[fid] else #outOfBounds -> func_def_empty();
+    st' = RegionBfs(
+      owner: set_int(st.owner, f.body, fid),
+      q_rid: st.q_rid.push(f.body),
+      q_fid: st.q_fid.push(fid),
+    );
+    st
+  };
+  done = loop head {
+    initial st = seeded;
+    while head < st.q_rid.len;
+    rid = get_int(st.q_rid, head, -1);
+    fid = get_int(st.q_fid, head, -1);
+    // Each node's child regions inherit the owner of the region the node sits in.
+    reg = if rid >= 0 && rid < m.regions.len then (m.regions[rid]
+      else #outOfBounds -> region_empty()) else region_empty();
+    st' = claim_children(m, reg.nodes, fid, st);
+    st
+  };
+  done.owner
+}
+
+/// Work state of the region-ownership BFS in [map_regions_to_funcs].
+///
+/// ## Fields
+/// - [owner]: `RegionId -> FuncId` map (`-1` while unclaimed).
+/// - [q_rid]: Queued `RegionId`s.
+/// - [q_fid]: Owning `FuncId` per queued region.
+struct RegionBfs { owner: [int], q_rid: [int], q_fid: [int] }
+
+/// Claims every unclaimed child region of [nodes] for [fid] and queues it.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+/// - [nodes]: `NodeId`s of the region being visited.
+/// - [fid]: Owner of the visited region.
+/// - [st]: Current [RegionBfs].
+///
+/// ## Returns
+/// Updated [RegionBfs].
+local claim_children(m: ZirModule, nodes: [int], fid: int, st: RegionBfs) -> RegionBfs = loop ni {
+  initial out = st;
+  while ni < nodes.len;
+  kids = collect_child_regions(m, get_int(nodes, ni, -1));
+  out' = loop ci {
+    initial acc = out;
+    while ci < kids.len;
+    cr = get_int(kids, ci, -1);
+    // A region claimed earlier keeps its first owner (Rust `slot.is_none()`).
+    acc' = if cr >= 0 && get_int(acc.owner, cr, 0) == -1 {
+      RegionBfs(owner: set_int(acc.owner, cr, fid), q_rid: acc.q_rid.push(cr), q_fid: acc.q_fid.push(fid))
+    } else { acc };
+    acc
+  };
+  out
+};
+
+/// Builds the `NodeId -> remap index` table of [m] (`-1` when a node has no remap).
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+///
+/// ## Returns
+/// Table of length `m.nodes.len`; a later remap of the same node overwrites an earlier one.
+local index_remaps(m: ZirModule) -> [int] = loop i {
+  initial out = fill_ints(m.nodes.len, -1);
+  while i < m.remaps.len;
+  node = (m.remaps[i] else #outOfBounds -> remap_info_empty()).node;
+  out' = set_int(out, node, i);
+  out
+};
+
+/// Builds the `ValueId -> keypath index` table of [m] (`-1` when a value has no keypath).
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+///
+/// ## Returns
+/// Table of length `m.values.len`; a later keypath of the same value overwrites an earlier one.
+local index_keypaths(m: ZirModule) -> [int] = loop i {
+  initial out = fill_ints(m.values.len, -1);
+  while i < m.keypaths.len;
+  value = (m.keypaths[i] else #outOfBounds -> value_keypath_empty()).value;
+  out' = set_int(out, value, i);
+  out
+};

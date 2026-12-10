@@ -1,0 +1,284 @@
+//! Grounded 3-opcode Farkas witness builders plus legacy ungrounded helpers kept for API parity (and rejected
+//! fail-closed by `verify_termination_cert`).
+//!
+//! Mirrors `crates/zed-verify/src/termination_builders.rs` 1-to-1 with all 9 public builders and
+//! `direct_entailment_witness`.
+//!
+//! Mirrors: crates/zed-verify/src/termination_builders.rs
+
+import verify.linear.{
+  Combine,
+  FarkasCert,
+  FarkasStep,
+  LinearIneq,
+  LinearProblem,
+  LinearTerm,
+  VarDomain,
+  farkas_step_add_scaled,
+};
+
+import verify.termination.{
+  AffineMeasure,
+  ConstantHalvingWitness,
+  LinearDecreaseWitness,
+  LinearObligationWitness,
+  NumericEdgeWitness,
+  WeakNonIncreaseWitness,
+};
+
+import verify.termination_linear.{
+  build_measure_decrease_goal,
+  build_measure_floor_goal,
+  diff_goal_ineq,
+  floor_goal_ineq,
+};
+
+import verify.termination_zir_arith.{i64_min_val};
+
+/// Constructs an array of [n] `#intDom` variable domain entries (`n <= 0` yields `[]`).
+///
+/// ## Params
+/// - [n]: number of integer variables.
+///
+/// ## Returns
+/// Array of length `max(0, n)` filled with `#intDom`.
+local fill_int_domains(n: int) -> [VarDomain] {
+  lim = if n > 0 then n else 0;
+  loop i {
+    initial .out: [VarDomain] = [];
+    while i < lim;
+    out' = out.push(#intDom);
+  }.out
+}
+
+/// Computes `divisor.saturating_sub(1)` in signed 64-bit arithmetic, matching Rust.
+///
+/// ## Params
+/// - [divisor]: signed 64-bit integer divisor.
+///
+/// ## Returns
+/// `divisor - 1`, clamped at `i64::MIN`.
+local i64_sat_sub_one(divisor: int) -> int = if divisor <= i64_min_val() then i64_min_val() else divisor - 1;
+
+/// Builds a 3-step direct-entailment Farkas witness deriving [goal] from `premises[0]`.
+///
+/// Mirrors `crates/zed-verify/src/termination_builders.rs::direct_entailment_witness`.
+///
+/// ## Params
+/// - [domains]: variable domain declarations for the linear problem.
+/// - [premises]: premise inequalities (step 0 cites `premises[0]`).
+/// - [goal]: target inequality refuted by `#negatedGoal` and combined with premise `0`.
+///
+/// ## Returns
+/// [LinearObligationWitness] with steps `[#premise(0), #negatedGoal, add_scaled(1, 0, 1, 1)]`.
+direct_entailment_witness(
+  domains: [VarDomain],
+  premises: [LinearIneq],
+  goal: LinearIneq,
+) -> LinearObligationWitness {
+  problem = LinearProblem(domains:, premises:, goal: #some(goal));
+  // Combine premise 0 with the negated goal at unit weights `(1, 1)`.
+  cert = FarkasCert(steps: [#premise(0), #negatedGoal, farkas_step_add_scaled(1, 0, 1, 1)]);
+  LinearObligationWitness(problem:, cert:)
+}
+
+/// Builds a grounded 3-opcode Farkas witness for `x >= lower_bound` from a strictly stronger guard
+/// `x >= guard_lb` (`guard_lb > lower_bound`) and exact affine step equality `y = x - step` (`step >= 1`).
+///
+/// Mirrors `crates/zed-verify/src/termination_builders.rs::build_guarded_linear_decrease_witness`.
+///
+/// ## Params
+/// - [lower_bound]: claimed finite well-founded lower bound on `x`.
+/// - [guard_lb]: strictly stronger guard lower bound (`guard_lb > lower_bound`).
+/// - [step]: exact positive decrement (`step >= 1`).
+///
+/// ## Returns
+/// Grounded `#linearDecrease` [NumericEdgeWitness].
+build_guarded_linear_decrease_witness(lower_bound: int, guard_lb: int, step: int) -> NumericEdgeWitness {
+  floor = direct_entailment_witness([#intDom], [floor_goal_ineq(guard_lb)], floor_goal_ineq(lower_bound));
+  // Encode exact equality `y = x - step` as both `-x + y <= -step` and `x - y <= step`.
+  dec_hi = diff_goal_ineq(-step);
+  dec_lo = LinearIneq(terms: [LinearTerm(var: 0, coeff: 1), LinearTerm(var: 1, coeff: -1)], bound: step);
+  decrease = direct_entailment_witness([#intDom, #intDom], [dec_hi, dec_lo], diff_goal_ineq(-1));
+  #linearDecrease(LinearDecreaseWitness(lower_bound:, floor:, decrease:))
+}
+
+/// Builds a grounded 3-opcode Farkas witness for positive halving `x >= lower_bound >= 1` from guard
+/// `x >= guard_lb` (`guard_lb > lower_bound`) and Euclidean division bounds
+/// `divisor * y <= x <= divisor * y + (divisor - 1)`.
+///
+/// Mirrors `crates/zed-verify/src/termination_builders.rs::build_guarded_halving_witness`.
+///
+/// ## Params
+/// - [divisor]: constant integer divisor (`>= 2`).
+/// - [lower_bound]: verified positive lower bound (`>= 1`).
+/// - [guard_lb]: strictly stronger guard lower bound.
+///
+/// ## Returns
+/// Grounded `#constantHalving` [NumericEdgeWitness].
+build_guarded_halving_witness(divisor: int, lower_bound: int, guard_lb: int) -> NumericEdgeWitness {
+  floor = direct_entailment_witness([#intDom], [floor_goal_ineq(guard_lb)], floor_goal_ineq(lower_bound));
+  // Euclidean quotient lower/upper bounds: `-x + d*y <= 0` and `x - d*y <= d - 1`.
+  dec_goal = LinearIneq(terms: [LinearTerm(var: 0, coeff: -1), LinearTerm(var: 1, coeff: divisor)], bound: 0);
+  dec_rem = LinearIneq(
+    terms: [LinearTerm(var: 0, coeff: 1), LinearTerm(var: 1, coeff: -divisor)],
+    bound: i64_sat_sub_one(divisor),
+  );
+  decrease = direct_entailment_witness([#intDom, #intDom], [dec_goal, dec_rem], dec_goal);
+  #constantHalving(ConstantHalvingWitness(divisor:, lower_bound:, floor:, decrease:))
+}
+
+/// Builds a grounded Gomory-Chvatal `#linearDecrease` witness for halving `y = x div d` (`d >= 2`) under
+/// guard `x >= 1`, deriving `-x + y <= -1` from `(d - 1) * (-x <= -1) + (-x + d * y <= 0)` tightened by
+/// `/ d`.
+///
+/// Mirrors `crates/zed-verify/src/termination_builders.rs::build_halving_as_linear_decrease_witness`.
+///
+/// ## Params
+/// - [divisor]: halving divisor (clamped below at `2`).
+/// - [lower_bound]: finite integer floor bound.
+///
+/// ## Returns
+/// Grounded `#linearDecrease` [NumericEdgeWitness] using a Gomory-Chvatal cut.
+build_halving_as_linear_decrease_witness(divisor: int, lower_bound: int) -> NumericEdgeWitness {
+  guard_lb = lower_bound + 1;
+  floor = direct_entailment_witness([#intDom], [floor_goal_ineq(guard_lb)], floor_goal_ineq(lower_bound));
+  // Clamp divisor to at least 2 so `w1 = d - 1 >= 1` is strictly positive.
+  d_int = if divisor > 2 then divisor else 2;
+  w1 = d_int - 1;
+  p_guard = floor_goal_ineq(1);
+  p_div = LinearIneq(terms: [LinearTerm(var: 0, coeff: -1), LinearTerm(var: 1, coeff: d_int)], bound: 0);
+  dec_problem = LinearProblem(
+    domains: [#intDom, #intDom],
+    premises: [p_guard, p_div],
+    goal: #some(diff_goal_ineq(-1)),
+  );
+  // Step 2 computes `((d - 1) * (-x <= -1) + (-x + d*y <= 0)) / d` -> `-x + y <= -1`.
+  cut_step: FarkasStep = #combine(Combine(w1:, r1: 0, w2: 1, r2: 1, divisor: #some(d_int)));
+  dec_cert = FarkasCert(
+    steps: [#premise(0), #premise(1), cut_step, #negatedGoal, farkas_step_add_scaled(1, 2, 1, 3)],
+  );
+  #linearDecrease(
+    LinearDecreaseWitness(
+      lower_bound:,
+      floor:,
+      decrease: LinearObligationWitness(problem: dec_problem, cert: dec_cert),
+    ),
+  )
+}
+
+/// Builds a grounded 3-opcode Farkas witness for weak numeric preservation `x >= lower_bound` (from guard
+/// `x >= guard_lb`) and `y = x - delta` (`delta >= 0`).
+///
+/// Mirrors `crates/zed-verify/src/termination_builders.rs::build_weak_non_increase_witness`.
+///
+/// ## Params
+/// - [lower_bound]: claimed finite well-founded lower bound on `x`.
+/// - [guard_lb]: strictly stronger guard lower bound.
+/// - [delta]: non-negative offset `x - y = delta`.
+///
+/// ## Returns
+/// Grounded `#weakNonIncrease` [NumericEdgeWitness].
+build_weak_non_increase_witness(lower_bound: int, guard_lb: int, delta: int) -> NumericEdgeWitness {
+  floor = direct_entailment_witness([#intDom], [floor_goal_ineq(guard_lb)], floor_goal_ineq(lower_bound));
+  // Encode exact equality `y = x - delta` as `-x + y <= -delta` and `x - y <= delta`.
+  ni_hi = diff_goal_ineq(-delta);
+  ni_lo = LinearIneq(terms: [LinearTerm(var: 0, coeff: 1), LinearTerm(var: 1, coeff: -1)], bound: delta);
+  non_increase = direct_entailment_witness([#intDom, #intDom], [ni_hi, ni_lo], diff_goal_ineq(0));
+  #weakNonIncrease(WeakNonIncreaseWitness(lower_bound:, floor:, non_increase:))
+}
+
+/// Legacy ungrounded linear-decrease helper supplying the goal itself as sole premise (rejected fail-closed
+/// by `verify_termination_cert`).
+///
+/// Mirrors `crates/zed-verify/src/termination_builders.rs::build_linear_decrease_witness`.
+///
+/// ## Params
+/// - [lower_bound]: claimed floor bound.
+/// - [step]: step offset.
+///
+/// ## Returns
+/// Ungrounded `#linearDecrease` [NumericEdgeWitness].
+build_linear_decrease_witness(lower_bound: int, step: int) -> NumericEdgeWitness {
+  fg = floor_goal_ineq(lower_bound);
+  floor = direct_entailment_witness([#intDom], [fg], fg);
+  decrease = direct_entailment_witness([#intDom, #intDom], [diff_goal_ineq(-step)], diff_goal_ineq(-1));
+  #linearDecrease(LinearDecreaseWitness(lower_bound:, floor:, decrease:))
+}
+
+/// Legacy ungrounded halving helper with default floor `1` (rejected fail-closed by
+/// `verify_termination_cert`).
+///
+/// Mirrors `crates/zed-verify/src/termination_builders.rs::build_constant_halving_witness`.
+///
+/// ## Params
+/// - [divisor]: constant integer divisor.
+///
+/// ## Returns
+/// Ungrounded `#constantHalving` [NumericEdgeWitness] with `lower_bound == 1`.
+build_constant_halving_witness(
+  divisor: int,
+) -> NumericEdgeWitness = build_constant_halving_witness_with_floor(divisor, 1);
+
+/// Legacy ungrounded halving helper with explicit [lower_bound] (rejected fail-closed by
+/// `verify_termination_cert`).
+///
+/// Mirrors `crates/zed-verify/src/termination_builders.rs::build_constant_halving_witness_with_floor`.
+///
+/// ## Params
+/// - [divisor]: constant integer divisor.
+/// - [lower_bound]: claimed floor bound.
+///
+/// ## Returns
+/// Ungrounded `#constantHalving` [NumericEdgeWitness].
+build_constant_halving_witness_with_floor(divisor: int, lower_bound: int) -> NumericEdgeWitness {
+  fg = floor_goal_ineq(lower_bound);
+  floor = direct_entailment_witness([#intDom], [fg], fg);
+  dg = LinearIneq(terms: [LinearTerm(var: 0, coeff: -1), LinearTerm(var: 1, coeff: divisor)], bound: 0);
+  decrease = direct_entailment_witness([#intDom, #intDom], [dg], dg);
+  #constantHalving(ConstantHalvingWitness(divisor:, lower_bound:, floor:, decrease:))
+}
+
+/// Legacy ungrounded measure-floor helper supplying `-M(x) <= 0` as its sole premise (rejected fail-closed by
+/// `verify_termination_cert`).
+///
+/// Mirrors `crates/zed-verify/src/termination_builders.rs::build_measure_floor_witness`.
+///
+/// ## Params
+/// - [measure]: caller affine measure.
+/// - [param_count]: caller parameter count.
+///
+/// ## Returns
+/// Ungrounded [LinearObligationWitness] for `-M(x) <= 0`.
+build_measure_floor_witness(measure: AffineMeasure, param_count: int) -> LinearObligationWitness {
+  goal = build_measure_floor_goal(measure);
+  direct_entailment_witness(fill_int_domains(param_count), [goal], goal)
+}
+
+/// Legacy ungrounded measure-decrease helper supplying `M_callee(y) - M_caller(x) <= -1` as its sole premise
+/// (rejected fail-closed by `verify_termination_cert`).
+///
+/// Mirrors `crates/zed-verify/src/termination_builders.rs::build_measure_decrease_witness`.
+///
+/// ## Params
+/// - [caller_m]: caller affine measure.
+/// - [caller_params]: caller parameter count.
+/// - [callee_m]: callee affine measure.
+/// - [callee_params]: callee parameter count.
+///
+/// ## Returns
+/// Ungrounded [LinearObligationWitness] for `M_callee(y) - M_caller(x) <= -1`.
+build_measure_decrease_witness(
+  caller_m: AffineMeasure,
+  caller_params: int,
+  callee_m: AffineMeasure,
+  callee_params: int,
+) -> LinearObligationWitness {
+  // On `u32` parameter-index overflow fall back to constant `0 <= -1`, matching Rust.
+  goal = match build_measure_decrease_goal(caller_m, caller_params, 0, callee_m) {
+    #ok(g) -> g,
+    #err(_) -> LinearIneq(terms: [], bound: -1),
+  };
+  total_vars = caller_params + callee_params;
+  direct_entailment_witness(fill_int_domains(total_vars), [goal], goal)
+}

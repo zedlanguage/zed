@@ -1,0 +1,343 @@
+//! Sparse Fourier-Motzkin + Gomory-Chvatal solver state for Omega/Presburger.
+//!
+//! Mirrors: crates/zed-verify/src/tactics/omega.rs (`SolverState` storage, row registration, Gomory-Chvatal
+//! tightening, and deactivation).
+
+import ds.id.{fill_bools, fill_ints, set_int};
+
+import verify.codec_int.{int_bit_len};
+
+import verify.linear.{
+  FarkasStep,
+  LinearIneq,
+  LinearProblem,
+  LinearTerm,
+  VarDomain,
+  farkas_step_gomory_cut,
+  ineq_const,
+  linear_ineq_is_contradiction,
+};
+
+import verify.tactics.omega_heap.{HeapEntry, divide_floor_row, heap_push, row_coeff_gcd, terms_map_key};
+
+import verify.tactics.types.{OmegaRefusal, OmegaWorkBudget};
+
+/// Active or deactivated inequality tracked alongside its derivation step index.
+///
+/// ## Fields
+/// - [ineq]: Canonical linear inequality `a·x <= b`.
+/// - [step_id]: Index of the producing `FarkasStep` in `SolverState.steps`.
+/// - [alive]: `true` while the row participates in future eliminations.
+struct TrackedRow { ineq: LinearIneq, step_id: int, alive: bool }
+
+/// Returns a sentinel [TrackedRow] for bounds-safe array indexing fallbacks.
+///
+/// ## Returns
+/// Empty inactive [TrackedRow].
+tracked_row_empty() -> TrackedRow = TrackedRow(ineq: ineq_const(0), step_id: 0, alive: false);
+
+/// Mutable-via-threading Omega/Presburger elimination state.
+///
+/// ## Fields
+/// - [problem]: Target `LinearProblem` being decided.
+/// - [budget]: Deterministic step, row, bit-width, and box-search limits.
+/// - [steps]: Derivation DAG of 3-opcode `FarkasStep`s emitted so far.
+/// - [rows]: Tracked active and deactivated inequalities.
+/// - [pos_rows]: Per-variable list of row indices with positive coefficient.
+/// - [neg_rows]: Per-variable list of row indices with negative coefficient.
+/// - [pos_deg]: Per-variable count of currently alive positive rows.
+/// - [neg_deg]: Per-variable count of currently alive negative rows.
+/// - [elim_order]: Variables eliminated so far in exact elimination order.
+/// - [eliminated]: Per-variable flag marking completed elimination.
+/// - [seen_best]: Tightest known RHS bound keyed by canonical sorted terms.
+/// - [heap]: Lazy binary min-heap over `(pos_deg * neg_deg, var)`.
+struct SolverState {
+  problem: LinearProblem,
+  budget: OmegaWorkBudget,
+  steps: [FarkasStep],
+  rows: [TrackedRow],
+  pos_rows: [[int]],
+  neg_rows: [[int]],
+  pos_deg: [int],
+  neg_deg: [int],
+  elim_order: [int],
+  eliminated: [bool],
+  seen_best: Map(Utf8String, int),
+  heap: [HeapEntry],
+}
+
+/// Builds an array of [n] empty integer arrays.
+///
+/// ## Params
+/// - [n]: Length of the outer array.
+///
+/// ## Returns
+/// Array of [n] empty `[int]` lists.
+local fill_int_lists(n: int) -> [[int]] = loop i {
+  initial out: [[int]] = [];
+  while i < n;
+  empty: [int] = [];
+  out' = out.push(empty);
+  out
+};
+
+/// Updates element [idx] of an `[[int]]` array at `RC=1`.
+///
+/// ## Params
+/// - [xs]: Outer array of integer lists.
+/// - [idx]: Element index to replace.
+/// - [val]: Replacement inner list.
+///
+/// ## Returns
+/// Updated outer array.
+local set_int_list(xs: [[int]], idx: int, val: [int]) -> [[int]] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Updates element [idx] of a `[TrackedRow]` array at `RC=1`.
+///
+/// ## Params
+/// - [xs]: Array of tracked rows.
+/// - [idx]: Row index to replace.
+/// - [val]: Replacement row.
+///
+/// ## Returns
+/// Updated row array.
+local set_tracked_row(xs: [TrackedRow], idx: int, val: TrackedRow) -> [TrackedRow] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Constructs an initial [SolverState] for [problem] under [budget].
+///
+/// ## Params
+/// - [problem]: Target linear problem.
+/// - [budget]: Deterministic work budget.
+///
+/// ## Returns
+/// Empty initialized [SolverState].
+solver_state_new(problem: LinearProblem, budget: OmegaWorkBudget) -> SolverState {
+  n = problem.domains.len;
+  SolverState(
+    problem:,
+    budget:,
+    steps: [],
+    rows: [],
+    pos_rows: fill_int_lists(n),
+    neg_rows: fill_int_lists(n),
+    pos_deg: fill_ints(n, 0),
+    neg_deg: fill_ints(n, 0),
+    elim_order: [],
+    eliminated: fill_bools(n, false),
+    seen_best: Map(),
+    heap: [],
+  )
+}
+
+/// Appends [step] to [state], enforcing `budget.max_steps`.
+///
+/// ## Params
+/// - [state]: Current solver state.
+/// - [step]: Derivation step to append.
+///
+/// ## Returns
+/// `#ok((next_state, step_id))` or `#err(#budgetExceeded("steps"))`.
+state_push_step(state: SolverState, step: FarkasStep) -> #ok((SolverState, int))
+  | #err(OmegaRefusal) = if state.steps.len >= state.budget.max_steps {
+  #err(#budgetExceeded("steps"))
+} else {
+  sid = state.steps.len;
+  next_steps = state.steps.push(step);
+  #ok((state with { steps = next_steps }, sid))
+};
+
+/// Checks whether every coefficient and RHS of [row] fits within `max_coeff_bits`.
+///
+/// ## Params
+/// - [row]: Candidate linear inequality.
+/// - [max_bits]: Maximum permitted exact bit length.
+///
+/// ## Returns
+/// `true` iff bound and all term coefficients have `bit_len <= max_bits`.
+local row_bits_ok(row: LinearIneq, max_bits: int) -> bool = if int_bit_len(row.bound) > max_bits {
+  false
+} else {
+  loop i {
+    initial ok = true;
+    while i < row.terms.len && ok;
+    t = row.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+    if int_bit_len(t.coeff) > max_bits {
+      ok' = false;
+    };
+    ok
+  }
+};
+
+/// Checks whether every variable mentioned in [row] has `VarDomain::Int`.
+///
+/// ## Params
+/// - [domains]: Variable domain table.
+/// - [row]: Candidate linear inequality.
+///
+/// ## Returns
+/// `true` iff all variables in [row] are integer-valued.
+local all_vars_int(domains: [VarDomain], row: LinearIneq) -> bool = loop i {
+  initial ok = true;
+  while i < row.terms.len && ok;
+  t = row.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+  dom = domains[t.var] else #outOfBounds -> #ratDom;
+  if !(dom is #intDom) {
+    ok' = false;
+  };
+  ok
+};
+
+/// Indexes [ineq] into per-variable adjacency lists and lazy min-heap.
+///
+/// ## Params
+/// - [state]: Solver state before registering the row.
+/// - [ineq]: Normalized non-empty inequality.
+/// - [step_id]: Derivation step index of [ineq].
+/// - [key]: Canonical term key for `seen_best`.
+///
+/// ## Returns
+/// Updated [SolverState] containing the registered row.
+local register_tracked_row(
+  state: SolverState,
+  ineq: LinearIneq,
+  step_id: int,
+  key: Utf8String,
+) -> SolverState {
+  row_idx = state.rows.len;
+  seen2 = state.seen_best.set(key, ineq.bound);
+  // Attach row_idx to each mentioned variable's positive or negative adjacency list.
+  upd = loop i {
+    initial .pr = state.pos_rows;
+    initial .nr = state.neg_rows;
+    initial .pd = state.pos_deg;
+    initial .nd = state.neg_deg;
+    initial .hp = state.heap;
+    while i < ineq.terms.len;
+    t = ineq.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+    v = t.var;
+    if t.coeff > 0 {
+      empty_b: [int] = [];
+      b = pr[v] else #outOfBounds -> empty_b;
+      pr' = set_int_list(pr, v, b.push(row_idx));
+      cur_pd = pd[v] else #outOfBounds -> 0;
+      pd' = set_int(pd, v, cur_pd + 1);
+      elim = state.eliminated[v] else #outOfBounds -> true;
+      if !elim {
+        cur_nd = nd[v] else #outOfBounds -> 0;
+        hp' = heap_push(hp, HeapEntry(score: (cur_pd + 1) * cur_nd, var: v));
+      };
+    } else {
+      empty_b: [int] = [];
+      b = nr[v] else #outOfBounds -> empty_b;
+      nr' = set_int_list(nr, v, b.push(row_idx));
+      cur_nd = nd[v] else #outOfBounds -> 0;
+      nd' = set_int(nd, v, cur_nd + 1);
+      elim = state.eliminated[v] else #outOfBounds -> true;
+      if !elim {
+        cur_pd = pd[v] else #outOfBounds -> 0;
+        hp' = heap_push(hp, HeapEntry(score: cur_pd * (cur_nd + 1), var: v));
+      };
+    };
+  };
+  rows2 = state.rows.push(TrackedRow(ineq:, step_id:, alive: true));
+  state with {
+    rows = rows2,
+    pos_rows = upd.pr,
+    neg_rows = upd.nr,
+    pos_deg = upd.pd,
+    neg_deg = upd.nd,
+    seen_best = seen2,
+    heap = upd.hp,
+  }
+}
+
+/// Applies Gomory-Chvatal GCD tightening when applicable and registers [ineq].
+///
+/// ## Params
+/// - [state]: Current solver state.
+/// - [ineq]: Newly produced inequality.
+/// - [step_id]: Step index witnessing [ineq].
+///
+/// ## Returns
+/// `#ok((next_state, #some(contra_step) | #none))` or `#err(OmegaRefusal)`.
+state_add_row(state: SolverState, ineq: LinearIneq, step_id: int) -> #ok((SolverState, #some(int) | #none))
+  | #err(OmegaRefusal) = if !row_bits_ok(ineq, state.budget.max_coeff_bits) {
+  #err(#budgetExceeded("coeff_bits"))
+} else if linear_ineq_is_contradiction(ineq) { #ok((state, #some(step_id))) } else if ineq.terms.len == 0 {
+  #ok((state, #none))
+} else {
+  // Apply immediate Gomory-Chvatal GCD cut whenever all variables are integer and gcd > 1.
+  cut_res: #ok((SolverState, LinearIneq, int)) | #err(OmegaRefusal) = if all_vars_int(
+    state.problem.domains,
+    ineq,
+  ) {
+    match row_coeff_gcd(ineq) {
+      #some(g) -> if g > 1 {
+        match state_push_step(state, farkas_step_gomory_cut(step_id, g)) {
+          #err(e) -> #err(e),
+          #ok(p) -> {
+            (s2, cut_sid) = p;
+            #ok((s2, divide_floor_row(ineq, g), cut_sid))
+          },
+        }
+      } else { #ok((state, ineq, step_id)) },
+      #none -> #ok((state, ineq, step_id)),
+    }
+  } else { #ok((state, ineq, step_id)) };
+  match cut_res {
+    #err(e) -> #err(e),
+    #ok(triple) -> {
+      (s2, row2, sid2) = triple;
+      key = terms_map_key(row2.terms);
+      subsumed = match s2.seen_best.get(key) { #notFound -> false, prev -> prev <= row2.bound };
+      if subsumed { #ok((s2, #none)) } else if s2.rows.len >= s2.budget.max_rows {
+        #err(#budgetExceeded("rows"))
+      } else { #ok((register_tracked_row(s2, row2, sid2, key), #none)) }
+    },
+  }
+};
+
+/// Marks [row_idx] inactive and decrements degrees of its variables in the heap.
+///
+/// ## Params
+/// - [state]: Current solver state.
+/// - [row_idx]: Index in `state.rows` to deactivate.
+///
+/// ## Returns
+/// Updated [SolverState].
+state_deactivate_row(state: SolverState, row_idx: int) -> SolverState {
+  row = state.rows[row_idx] else #outOfBounds -> tracked_row_empty();
+  rows2 = set_tracked_row(state.rows, row_idx, row with { alive = false });
+  terms = row.ineq.terms;
+  upd = loop i {
+    initial .pd = state.pos_deg;
+    initial .nd = state.neg_deg;
+    initial .hp = state.heap;
+    while i < terms.len;
+    t = terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+    v = t.var;
+    if t.coeff > 0 {
+      cur_pd = pd[v] else #outOfBounds -> 0;
+      next_pd = max(0, cur_pd - 1);
+      pd' = set_int(pd, v, next_pd);
+      elim = state.eliminated[v] else #outOfBounds -> true;
+      if !elim {
+        cur_nd = nd[v] else #outOfBounds -> 0;
+        hp' = heap_push(hp, HeapEntry(score: next_pd * cur_nd, var: v));
+      };
+    } else {
+      cur_nd = nd[v] else #outOfBounds -> 0;
+      next_nd = max(0, cur_nd - 1);
+      nd' = set_int(nd, v, next_nd);
+      elim = state.eliminated[v] else #outOfBounds -> true;
+      if !elim {
+        cur_pd = pd[v] else #outOfBounds -> 0;
+        hp' = heap_push(hp, HeapEntry(score: cur_pd * next_nd, var: v));
+      };
+    };
+  };
+  state with { rows = rows2, pos_deg = upd.pd, neg_deg = upd.nd, heap = upd.hp }
+}

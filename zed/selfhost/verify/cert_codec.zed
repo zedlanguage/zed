@@ -1,0 +1,209 @@
+//! Lossless deterministic binary codec and canonical BLAKE3 digests for [VerifyCert] and standalone
+//! [LinearWitness] certificates.
+//!
+//! Mirrors: crates/zed-verify/src/cert_codec.rs 1-to-1. Layout: `b"ZEDVCERT"`, little-endian `u16` format
+//! version (`1`), `u8` kind tag, then the tagged payload with exact EOF checking.
+
+import hash.digest.{Digest};
+
+import verify.cert.{AlgebraLawId, BuilderKind, DomainFactKind, LinearWitness, StepJustification, VerifyCert};
+
+import verify.cert_codec_enc.{
+  builder_tag,
+  cert_magic,
+  domain_tag,
+  encode_linear_witness,
+  encode_verify_cert,
+  fact_tag,
+  kind_linear_witness,
+  kind_verify_cert,
+  linear_witness_digest,
+  step_justification_law_with_sides,
+  verify_cert_digest,
+  write_cert_header,
+  write_linear,
+};
+
+import verify.cert_decode.{read_verify_cert};
+
+import verify.cert_decode_linear.{read_linear_witness};
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{Reader, Writer, reader_finish, reader_header, reader_new};
+
+import verify.linear.{VarDomain};
+
+/// Result of [read_cert_header]: either the advanced [Reader] or a [CertError].
+type ReadHeaderRes = #ok(Reader) | #err(CertError);
+
+/// Result of [decode_verify_cert].
+type DecodeVerifyCertRes = #ok(VerifyCert) | #err(CertError);
+
+/// Result of [decode_linear_witness].
+type DecodeLinearWitnessRes = #ok(LinearWitness) | #err(CertError);
+
+/// Validates the 11-byte certificate header (`ZEDVCERT`, LE `u16` version `1`, [expected] kind).
+///
+/// Mirrors `crates/zed-verify/src/cert_codec.rs::read_header`.
+///
+/// ## Params
+/// - [r]: active reader at byte `0`.
+/// - [expected]: expected top-level certificate kind tag.
+///
+/// ## Returns
+/// `#ok(reader_after_header)` or `#err(CertError)`.
+read_cert_header(r: Reader, expected: int) -> ReadHeaderRes = reader_header(r, expected);
+
+/// Decodes a canonical [VerifyCert] byte array, rejecting malformed or trailing bytes.
+///
+/// Mirrors `crates/zed-verify/src/cert_codec.rs::decode_verify_cert`.
+///
+/// ## Params
+/// - [bytes]: encoded byte buffer.
+///
+/// ## Returns
+/// `#ok(cert)` or `#err(CertError)`.
+decode_verify_cert(bytes: [int]) -> DecodeVerifyCertRes = match read_cert_header(
+  reader_new(bytes),
+  kind_verify_cert(),
+) {
+  #err(e) -> #err(e),
+  #ok(r1) -> match read_verify_cert(r1) {
+    #err(e) -> #err(e),
+    #ok(res) -> match reader_finish(res.reader) { #err(e) -> #err(e), #ok -> #ok(res.cert) },
+  },
+};
+
+/// Decodes a canonical standalone [LinearWitness] byte array, rejecting trailing bytes.
+///
+/// Mirrors `crates/zed-verify/src/cert_codec.rs::decode_linear_witness`.
+///
+/// ## Params
+/// - [bytes]: encoded byte buffer.
+///
+/// ## Returns
+/// `#ok(witness)` or `#err(CertError)`.
+decode_linear_witness(bytes: [int]) -> DecodeLinearWitnessRes = match read_cert_header(
+  reader_new(bytes),
+  kind_linear_witness(),
+) {
+  #err(e) -> #err(e),
+  #ok(r1) -> match read_linear_witness(r1) {
+    #err(e) -> #err(e),
+    #ok(res) -> match reader_finish(res.reader) { #err(e) -> #err(e), #ok -> #ok(res.witness) },
+  },
+};
+
+/// Re-exports `cert_magic` from `cert_codec_enc`.
+///
+/// ## Returns
+/// 8-byte ASCII magic `[90, 69, 68, 86, 67, 69, 82, 84]`.
+codec_cert_magic() -> [int] = cert_magic();
+
+/// Re-exports `kind_verify_cert` (`1`).
+///
+/// ## Returns
+/// Kind tag `1`.
+codec_kind_verify_cert() -> int = kind_verify_cert();
+
+/// Re-exports `kind_linear_witness` (`2`).
+///
+/// ## Returns
+/// Kind tag `2`.
+codec_kind_linear_witness() -> int = kind_linear_witness();
+
+/// Re-exports `write_cert_header`.
+///
+/// ## Params
+/// - [kind]: certificate kind tag.
+///
+/// ## Returns
+/// Header-seeded [Writer].
+codec_write_header(kind: int) -> Writer = write_cert_header(kind);
+
+/// Re-exports `domain_tag`.
+///
+/// ## Params
+/// - [domain]: variable domain.
+///
+/// ## Returns
+/// Byte tag (`0` or `1`).
+codec_domain_tag(domain: VarDomain) -> int = domain_tag(domain);
+
+/// Re-exports `fact_tag`.
+///
+/// ## Params
+/// - [kind]: domain-fact elision kind.
+///
+/// ## Returns
+/// Byte tag (`0..=3`).
+codec_fact_tag(kind: DomainFactKind) -> int = fact_tag(kind);
+
+/// Re-exports `builder_tag`.
+///
+/// ## Params
+/// - [kind]: Weld builder kind.
+///
+/// ## Returns
+/// Byte tag (`0..=4`).
+codec_builder_tag(kind: BuilderKind) -> int = builder_tag(kind);
+
+/// Re-exports `write_linear`.
+///
+/// ## Params
+/// - [w]: writer state.
+/// - [witness]: linear witness.
+///
+/// ## Returns
+/// Updated [Writer].
+codec_write_linear(w: Writer, witness: LinearWitness) -> Writer = write_linear(w, witness);
+
+/// Re-exports `encode_verify_cert`.
+///
+/// ## Params
+/// - [cert]: rewrite certificate.
+///
+/// ## Returns
+/// Canonical encoded bytes.
+codec_encode_verify_cert(cert: VerifyCert) -> [int] = encode_verify_cert(cert);
+
+/// Re-exports `verify_cert_digest`.
+///
+/// ## Params
+/// - [cert]: rewrite certificate.
+///
+/// ## Returns
+/// Canonical `Domain::Cert` digest.
+codec_verify_cert_digest(cert: VerifyCert) -> Digest = verify_cert_digest(cert);
+
+/// Re-exports `encode_linear_witness`.
+///
+/// ## Params
+/// - [witness]: linear witness.
+///
+/// ## Returns
+/// Canonical encoded bytes.
+codec_encode_linear_witness(witness: LinearWitness) -> [int] = encode_linear_witness(witness);
+
+/// Re-exports `linear_witness_digest`.
+///
+/// ## Params
+/// - [witness]: linear witness.
+///
+/// ## Returns
+/// Canonical `Domain::Cert` digest.
+codec_linear_witness_digest(witness: LinearWitness) -> Digest = linear_witness_digest(witness);
+
+/// Re-exports `step_justification_law_with_sides`.
+///
+/// ## Params
+/// - [law_id]: catalog law.
+/// - [sides]: raw linear witnesses.
+///
+/// ## Returns
+/// Canonical [StepJustification].
+codec_law_with_sides(
+  law_id: AlgebraLawId,
+  sides: [LinearWitness],
+) -> StepJustification = step_justification_law_with_sides(law_id, sides);

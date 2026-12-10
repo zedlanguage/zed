@@ -1,0 +1,405 @@
+//! Rounding format descriptors, exact power-of-two rational helpers, exact constant representability checks,
+//! and hardware integer container sizing for `verify.fptaylor`.
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor.rs (format/constant definitions) and
+//! `crates/zed-verify/src/fptaylor/fixed.rs` (container sizing) 1-to-1, separated into a leaf module so the
+//! `fptaylor` dependency graph is strictly acyclic.
+
+import num.rat.{Rat, rat_div, rat_is_zero, rat_zero};
+
+import verify.codec_int.{int_abs, int_bit_len, rat_den_zed, rat_from_zed, rat_new_zed, rat_num_zed, safe_shl};
+
+/// Optional integer result used for format exponents and bit-width derivations.
+///
+/// ## Variants
+/// - [#none]: absent value.
+/// - [#some(int)]: present integer value.
+type OptInt = #none | #some(int);
+
+/// Fixed-point binary Q-format specification (`Fixed(m, n)` or `UFixed(m, n)`).
+///
+/// ## Fields
+/// - [int_bits]: integer bit width $m$ (includes sign bit when `signed == true`, so $m \ge 1$).
+/// - [frac_bits]: fractional bit width $n$ (scale $2^{-n}$, half-ULP error $\le 2^{-(n+1)}$).
+/// - [signed]: `true` for signed `Fixed(m, n)`, `false` for unsigned `UFixed(m, n)`.
+struct FixedFormat { int_bits: int, frac_bits: int, signed: bool }
+
+/// Rounding format and error model for operations in an `FpTaylorDag`.
+///
+/// ## Variants
+/// - [#fmtExact]: exact real/rational arithmetic (zero rounding error).
+/// - [#fmtF16]: IEEE 754 binary16 ($u = 2^{-11}$, subnormal $\eta = 2^{-25}$).
+/// - [#fmtBf16]: bfloat16 ($u = 2^{-8}$, subnormal $\eta = 2^{-134}$).
+/// - [#fmtF32]: IEEE 754 binary32 ($u = 2^{-24}$, subnormal $\eta = 2^{-150}$).
+/// - [#fmtF64]: IEEE 754 binary64 ($u = 2^{-53}$, subnormal $\eta = 2^{-1075}$).
+/// - [#fmtFixed(FixedFormat)]: fixed-point `Fixed(m, n)` or `UFixed(m, n)`.
+type FpFormat = #fmtExact | #fmtF16 | #fmtBf16 | #fmtF32 | #fmtF64 | #fmtFixed(FixedFormat);
+
+/// Hardware integer accumulator container selected by fixed-point verification or synthesis.
+///
+/// ## Variants
+/// - [#contI16]: 16-bit integer container (`i16` / `u16`).
+/// - [#contI32]: 32-bit integer container (`i32` / `u32`).
+/// - [#contI64]: 64-bit integer container (`i64` / `u64`).
+/// - [#contI128]: 128-bit integer container (`i128` / `u128`).
+type IntContainer = #contI16 | #contI32 | #contI64 | #contI128;
+
+/// Optional [IntContainer] result.
+///
+/// ## Variants
+/// - [#none]: bit width is zero or exceeds 128 bits.
+/// - [#some(IntContainer)]: smallest fitting hardware integer container.
+type OptIntContainer = #none | #some(IntContainer);
+
+/// Saturating `u16` addition (`min(a + b, 65535)`), mirroring Rust `u16::saturating_add`.
+///
+/// ## Params
+/// - [a]: first non-negative 16-bit integer.
+/// - [b]: second non-negative 16-bit integer.
+///
+/// ## Returns
+/// Sum clamped above at `65535`.
+u16_sat_add(a: int, b: int) -> int {
+  s = a + b;
+  if s > 65535 then 65535 else s
+}
+
+/// Constructs a signed `Fixed(int_bits, frac_bits)` descriptor.
+///
+/// Mirrors `FixedFormat::signed`.
+///
+/// ## Params
+/// - [int_bits]: signed integer bit width $m \ge 1$.
+/// - [frac_bits]: fractional bit width $n \ge 0$.
+///
+/// ## Returns
+/// Signed [FixedFormat].
+fixed_format_signed(int_bits: int, frac_bits: int) -> FixedFormat = FixedFormat(
+  int_bits:,
+  frac_bits:,
+  signed: true,
+);
+
+/// Constructs an unsigned `UFixed(int_bits, frac_bits)` descriptor.
+///
+/// Mirrors `FixedFormat::unsigned`.
+///
+/// ## Params
+/// - [int_bits]: unsigned integer bit width $m \ge 0$.
+/// - [frac_bits]: fractional bit width $n \ge 0$.
+///
+/// ## Returns
+/// Unsigned [FixedFormat].
+fixed_format_unsigned(int_bits: int, frac_bits: int) -> FixedFormat = FixedFormat(
+  int_bits:,
+  frac_bits:,
+  signed: false,
+);
+
+/// Returns total bit width $m + n$ clamped to `u16::MAX` (`65535`).
+///
+/// Mirrors `FixedFormat::total_bits`.
+///
+/// ## Params
+/// - [fmt]: fixed-point format descriptor.
+///
+/// ## Returns
+/// Saturating sum `int_bits + frac_bits`.
+fixed_format_total_bits(fmt: FixedFormat) -> int = u16_sat_add(fmt.int_bits, fmt.frac_bits);
+
+/// Returns `true` when [fmt] has valid bit widths ($m \ge 1$ if signed, $m + n \in [1, 128]$).
+///
+/// Mirrors `FixedFormat::is_valid`.
+///
+/// ## Params
+/// - [fmt]: fixed-point format descriptor.
+///
+/// ## Returns
+/// `true` iff [fmt] represents a valid non-empty container up to 128 bits.
+fixed_format_is_valid(fmt: FixedFormat) -> bool {
+  // Reject negative widths defensively in addition to the 1..=128 total-width bound.
+  tot = fmt.int_bits + fmt.frac_bits;
+  fmt.int_bits >= 0 && fmt.frac_bits >= 0 && (!fmt.signed || fmt.int_bits >= 1) && tot >= 1 && tot <= 128
+}
+
+/// Checks exact structural equality of two [FixedFormat] values [a] and [b].
+///
+/// ## Params
+/// - [a]: first fixed-point format.
+/// - [b]: second fixed-point format.
+///
+/// ## Returns
+/// `true` iff `int_bits`, `frac_bits`, and `signed` all match.
+fixed_format_eq(a: FixedFormat, b: FixedFormat) -> bool = a.int_bits == b.int_bits
+  && a.frac_bits == b.frac_bits
+  && a.signed == b.signed;
+
+/// Checks exact structural equality of two [FpFormat] values [a] and [b].
+///
+/// ## Params
+/// - [a]: first rounding format.
+/// - [b]: second rounding format.
+///
+/// ## Returns
+/// `true` iff [a] and [b] represent the exact same format.
+fp_format_eq(a: FpFormat, b: FpFormat) -> bool = match a {
+  #fmtExact -> match b { #fmtExact -> true, _ -> false },
+  #fmtF16 -> match b { #fmtF16 -> true, _ -> false },
+  #fmtBf16 -> match b { #fmtBf16 -> true, _ -> false },
+  #fmtF32 -> match b { #fmtF32 -> true, _ -> false },
+  #fmtF64 -> match b { #fmtF64 -> true, _ -> false },
+  #fmtFixed(fa) -> match b { #fmtFixed(fb) -> fixed_format_eq(fa, fb), _ -> false },
+};
+
+/// Returns the negative power-of-two exponent $k$ for unit roundoff $u = 2^{-k}$, or `#none` for exact and
+/// fixed-point formats with zero relative roundoff.
+///
+/// Mirrors `FpFormat::unit_roundoff_neg_exp2`.
+///
+/// ## Params
+/// - [fmt]: rounding format.
+///
+/// ## Returns
+/// `#some(k)` for IEEE/bfloat formats, or `#none` for `#fmtExact` / `#fmtFixed`.
+fp_format_unit_roundoff_neg_exp2(fmt: FpFormat) -> OptInt = match fmt {
+  #fmtF16 -> #some(11),
+  #fmtBf16 -> #some(8),
+  #fmtF32 -> #some(24),
+  #fmtF64 -> #some(53),
+  #fmtExact -> #none,
+  #fmtFixed(_) -> #none,
+};
+
+/// Returns the negative power-of-two exponent $k$ for absolute underflow/quantization floor $\eta = 2^{-k}$,
+/// or `#none` for `#fmtExact`.
+///
+/// Mirrors `FpFormat::abs_error_neg_exp2`.
+///
+/// ## Params
+/// - [fmt]: rounding format.
+///
+/// ## Returns
+/// `#some(k)` for rounded formats, or `#none` for `#fmtExact`.
+fp_format_abs_error_neg_exp2(fmt: FpFormat) -> OptInt = match fmt {
+  #fmtExact -> #none,
+  #fmtF16 -> #some(25),
+  #fmtBf16 -> #some(134),
+  #fmtF32 -> #some(150),
+  #fmtF64 -> #some(1075),
+  #fmtFixed(f) -> #some(u16_sat_add(f.frac_bits, 1)),
+};
+
+/// Computes the exact rational power $2^{-\text{shift}}$.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor.rs::rat_inv_pow2`.
+///
+/// ## Params
+/// - [shift]: non-negative binary shift exponent.
+///
+/// ## Returns
+/// Exact reduced rational $1 / 2^{\text{shift}}$.
+rat_inv_pow2(shift: int) -> Rat {
+  den = safe_shl(1, shift);
+  rat_new_zed(1, den) else #divByZero -> rat_zero()
+}
+
+/// Exact rational division returning `0` on any [num.error.NumError] (used only after nonzero guards).
+///
+/// ## Params
+/// - [a]: dividend rational.
+/// - [b]: nonzero divisor rational.
+///
+/// ## Returns
+/// Quotient `a / b`, or `0` if [b] is zero.
+rat_div_or_zero(a: Rat, b: Rat) -> Rat = match rat_div(a, b) {
+  #divByZero -> rat_zero(),
+  #nonPositiveModulus -> rat_zero(),
+  #negativeExponent -> rat_zero(),
+  #negativeRoot -> rat_zero(),
+  #nonPositiveDegree -> rat_zero(),
+  #exponentOverflow(_) -> rat_zero(),
+  #modulusOverflow(_) -> rat_zero(),
+  #invalidFloat -> rat_zero(),
+  q -> q,
+};
+
+/// Computes the exact rational power $2^{\text{shift}}$.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor.rs::rat_pow2`.
+///
+/// ## Params
+/// - [shift]: non-negative binary shift exponent.
+///
+/// ## Returns
+/// Exact rational $2^{\text{shift}} / 1$.
+rat_pow2(shift: int) -> Rat = rat_from_zed(safe_shl(1, shift));
+
+/// Returns exact rational unit roundoff $u$ (`0` for exact and fixed-point formats).
+///
+/// Mirrors `FpFormat::unit_roundoff`.
+///
+/// ## Params
+/// - [fmt]: rounding format.
+///
+/// ## Returns
+/// Exact rational unit roundoff $u$.
+fp_format_unit_roundoff(fmt: FpFormat) -> Rat = match fp_format_unit_roundoff_neg_exp2(fmt) {
+  #none -> rat_zero(),
+  #some(k) -> rat_inv_pow2(k),
+};
+
+/// Returns exact rational absolute underflow/quantization floor $\eta$.
+///
+/// Mirrors `FpFormat::abs_floor`.
+///
+/// ## Params
+/// - [fmt]: rounding format.
+///
+/// ## Returns
+/// Exact rational absolute error floor $\eta$.
+fp_format_abs_floor(fmt: FpFormat) -> Rat = match fp_format_abs_error_neg_exp2(fmt) {
+  #none -> rat_zero(),
+  #some(k) -> rat_inv_pow2(k),
+};
+
+/// Counts trailing zero bits in a positive exact integer [n] (`0` for `n <= 0`).
+///
+/// Mirrors `crates/zed-verify/src/fptaylor.rs::int_trailing_zeros`.
+///
+/// ## Params
+/// - [n]: non-negative integer.
+///
+/// ## Returns
+/// Largest $t \ge 0$ such that $2^t \mid n$ (for $n > 0$), else `0`.
+local int_trailing_zeros(n: int) -> int {
+  // Shift right by one bit while `cur` remains positive and even.
+  loop {
+    initial cur = n;
+    initial .tz = 0;
+    while cur > 0 && bitAnd(cur, 1) == 0;
+    cur' = shr(cur, 1);
+    tz' = tz + 1;
+  }.tz
+}
+
+/// Checks whether reduced dyadic rational $\text{num} / 2^k$ is exactly representable in an IEEE-754 binary
+/// float with precision [prec] and exponent range `[e_min, e_max]`.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor.rs::is_exact_binary_float`.
+///
+/// ## Params
+/// - [num]: nonzero rational numerator.
+/// - [k]: denominator power-of-two exponent ($k \ge 0$).
+/// - [prec]: significand bit width (including implicit leading 1).
+/// - [e_min]: minimum normal unbiased exponent.
+/// - [e_max]: maximum normal unbiased exponent.
+///
+/// ## Returns
+/// `true` iff the dyadic rational fits with zero rounding in normal or subnormal form.
+local is_exact_binary_float(num: int, k: int, prec: int, e_min: int, e_max: int) -> bool {
+  abs_n = int_abs(num);
+  nb = int_bit_len(abs_n);
+  if nb > 2048 { false } else {
+    // Compute unbiased exponent `e = floor(log2(|num / 2^k|))`.
+    e = nb - 1 - k;
+    if e > e_max { false } else {
+      tz = int_trailing_zeros(abs_n);
+      sig_bits = if nb > tz then nb - tz else 0;
+      if e >= e_min {
+        // Normal float: significant mantissa span must not exceed `prec` bits.
+        sig_bits <= prec
+      } else {
+        // Subnormal float: least significant 1-bit must sit at or above `2^{-min_sub_k}`.
+        min_sub_k = prec - 1 - e_min;
+        k - tz <= min_sub_k
+      }
+    }
+  }
+}
+
+/// Returns `true` iff rational [c] is represented with zero rounding error in [fmt].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor.rs::is_exact_const_in_format`.
+///
+/// ## Params
+/// - [c]: canonical rational constant.
+/// - [fmt]: target rounding format.
+///
+/// ## Returns
+/// `true` when [c] lies on the exact representable grid of [fmt].
+is_exact_const_in_format(c: Rat, fmt: FpFormat) -> bool {
+  is_exact_fmt = match fmt { #fmtExact -> true, _ -> false };
+  if rat_is_zero(c) || is_exact_fmt { true } else {
+    // Every nonzero binary float or fixed-point value has denominator `2^k`.
+    cden = rat_den_zed(c);
+    db = int_bit_len(cden);
+    if db > 2049 { false } else {
+      k = db - 1;
+      if cden != safe_shl(1, k) { false } else {
+        cnum = rat_num_zed(c);
+        match fmt {
+          #fmtFixed(f) -> fixed_format_is_valid(f) && k <= f.frac_bits,
+          #fmtF16 -> is_exact_binary_float(cnum, k, 11, -14, 15),
+          #fmtBf16 -> is_exact_binary_float(cnum, k, 8, -126, 127),
+          #fmtF32 -> is_exact_binary_float(cnum, k, 24, -126, 127),
+          #fmtF64 -> is_exact_binary_float(cnum, k, 53, -1022, 1023),
+          #fmtExact -> true,
+        }
+      }
+    }
+  }
+}
+
+/// Returns the hardware bit width (`16`, `32`, `64`, or `128`) of [c].
+///
+/// Mirrors `IntContainer::bits`.
+///
+/// ## Params
+/// - [c]: integer container tag.
+///
+/// ## Returns
+/// Bit width in `{16, 32, 64, 128}`.
+int_container_bits(c: IntContainer) -> int = match c {
+  #contI16 -> 16,
+  #contI32 -> 32,
+  #contI64 -> 64,
+  #contI128 -> 128,
+};
+
+/// Checks exact equality of two [IntContainer] tags [a] and [b].
+///
+/// ## Params
+/// - [a]: first container tag.
+/// - [b]: second container tag.
+///
+/// ## Returns
+/// `true` iff both tags denote the same bit width.
+int_container_eq(a: IntContainer, b: IntContainer) -> bool = int_container_bits(a) == int_container_bits(b);
+
+/// Selects the minimal hardware integer container holding [bits] bits (`1..=128`).
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/fixed.rs::container_for_bits`.
+///
+/// ## Params
+/// - [bits]: required bit width.
+///
+/// ## Returns
+/// `#some(container)` when `1 <= bits <= 128`, otherwise `#none`.
+container_for_bits(bits: int) -> OptIntContainer {
+  if bits <= 0 || bits > 128 { #none } else if bits <= 16 { #some(#contI16) } else if bits <= 32 {
+    #some(#contI32)
+  } else if bits <= 64 { #some(#contI64) } else { #some(#contI128) }
+}
+
+/// Selects the minimal integer container (`16`/`32`/`64`/`128`) holding valid [fmt].
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/fixed.rs::fixed_container_bits`.
+///
+/// ## Params
+/// - [fmt]: fixed-point format descriptor.
+///
+/// ## Returns
+/// `#some(container)` when [fmt] is valid, otherwise `#none`.
+fixed_container_bits(fmt: FixedFormat) -> OptIntContainer {
+  if !fixed_format_is_valid(fmt) { #none } else { container_for_bits(fixed_format_total_bits(fmt)) }
+}

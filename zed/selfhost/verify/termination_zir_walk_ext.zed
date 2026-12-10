@@ -1,0 +1,339 @@
+//! Primitive, `Apply`, and `Gamma` transfer helpers for the iterative RVSDG ZIR fact extractor
+//! (`design/05-02 §4.1-§4.4`).
+//!
+//! Mirrors `push_region`, `record_prim`, `record_apply`, `schedule_gamma`, and `extract_branch_guards` from
+//! `crates/zed-verify/src/termination_zir_walk.rs`.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_walk.rs
+
+import verify.linear.{LinearIneq};
+
+import verify.termination_error.{IntMap, int_map_get};
+
+import zir.arr.{contains_int, get_int};
+
+import verify.termination.{OptIntVal};
+
+import verify.termination_zir_arith.{
+  i64_bounds_get,
+  i64_bounds_insert,
+  is_exact_arith_op,
+  is_non_alloc_scalar_arith,
+  zir_empty_region,
+  zir_regions_or_empty,
+};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{ApplyTarget, IdSpan, PrimOp};
+
+import verify.termination_zir_arith_ops.{eval_exact_i64_arith, prim_allocates_heap};
+
+import verify.termination_zir_ineq.{
+  AffineArena,
+  OptFlatArg,
+  ValModelEntry,
+  affine_arena_materialize_arg,
+  val_models_get,
+  val_models_insert,
+};
+
+import verify.termination_zir_ineq_eval.{eval_prim_model};
+
+import verify.termination_zir_ineq_ext.{VarTarget};
+
+import verify.termination_zir_walk_types.{ZirCallSite, ZirExtCallSite, ZirMemberFacts};
+
+import verify.termination_zir_walk_state.{
+  RegionFrame,
+  ZirWalkState,
+  branch_guards_none,
+  extract_branch_guards,
+};
+
+/// Returns a default [RegionFrame] for safe array indexing fallbacks.
+///
+/// ## Returns
+/// Default non-tail [RegionFrame] targeting region `0`.
+region_frame_default() -> RegionFrame = RegionFrame(region: 0, in_tail: false, guards: [], neq_guards: []);
+
+/// Appends [v] to [xs] when not already present.
+///
+/// ## Params
+/// - [xs]: deduplicated integer list.
+/// - [v]: integer value to insert.
+///
+/// ## Returns
+/// Updated array containing [v].
+walk_add_unique(xs: [int], v: int) -> [int] = if contains_int(xs, v) then xs else xs.push(v);
+
+/// Pushes a region [region] onto `state.work` with the supplied tail flag and path guards.
+///
+/// Mirrors `ZirWalkState::push_region`.
+///
+/// ## Params
+/// - [state]: active walker state.
+/// - [region]: target `RegionId`.
+/// - [in_tail]: `true` when [region] sits in tail position.
+/// - [guards]: linear path guards.
+/// - [neq_guards]: disequality path guards.
+///
+/// ## Returns
+/// Updated [ZirWalkState].
+push_region(
+  state: ZirWalkState,
+  region: int,
+  in_tail: bool,
+  guards: [LinearIneq],
+  neq_guards: [VarTarget],
+) -> ZirWalkState = ZirWalkState(
+  arena: state.arena,
+  models: state.models,
+  int_bounds: state.int_bounds,
+  gamma_outputs: state.gamma_outputs,
+  facts: state.facts,
+  work: state.work.push(RegionFrame(region:, in_tail:, guards:, neq_guards:)),
+);
+
+/// Processes a `NodeKind::Prim` node: allocation classification, exact `i64` arithmetic propagation,
+/// combinator/open-range flags, and symbolic value-model update.
+///
+/// Mirrors `ZirWalkState::record_prim`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [state]: active walker state.
+/// - [op]: primitive ZIR op.
+/// - [inputs]: operand SSA value ids.
+/// - [outputs]: output SSA value ids.
+///
+/// ## Returns
+/// Updated [ZirWalkState].
+record_prim(
+  module: ZirModule,
+  state: ZirWalkState,
+  op: PrimOp,
+  inputs: [int],
+  outputs: [int],
+) -> ZirWalkState {
+  f = state.facts;
+  has_heap_alloc = f.has_heap_alloc || prim_allocates_heap(op, inputs.len);
+  // Check exact-integer arithmetic ops for statically proved `i64` non-allocation.
+  need_i64 = is_exact_arith_op(op) && !is_non_alloc_scalar_arith(module, op, inputs);
+  arith = if need_i64 {
+    oib = eval_exact_i64_arith(op, inputs, state.int_bounds);
+    if oib.has {
+      .deps = loop i {
+        initial .d = f.i64_arith_param_deps;
+        while i < oib.val.param_deps.len;
+        d' = walk_add_unique(d, get_int(oib.val.param_deps, i, 0));
+      }.d;
+      .ib = if outputs.len > 0 {
+        i64_bounds_insert(state.int_bounds, get_int(outputs, 0, -1), oib.val)
+      } else { state.int_bounds };
+      .bigint = f.has_bigint_arith_alloc;
+    } else {
+      .deps = f.i64_arith_param_deps;
+      .ib = state.int_bounds;
+      .bigint = true;
+    }
+  } else {
+    .deps = f.i64_arith_param_deps;
+    .ib = state.int_bounds;
+    .bigint = f.has_bigint_arith_alloc;
+  };
+  is_comb = match op {
+    #reindex -> true,
+    #group -> true,
+    #discard -> true,
+    #classes -> true,
+    #prefixScan -> true,
+    #join3 -> true,
+    #joinNWay -> true,
+    _ -> false,
+  };
+  is_open_range = match op { #rangeMakeOpen -> true, _ -> false };
+  facts = f with {
+    has_heap_alloc = has_heap_alloc,
+    has_bigint_arith_alloc = arith.bigint,
+    i64_arith_param_deps = arith.deps,
+    has_combinator_op = f.has_combinator_op || is_comb,
+    has_open_range = f.has_open_range || is_open_range,
+  };
+  // Propagate symbolic affine/div/subterm value model to the first output.
+  if outputs.len > 0 {
+    em = eval_prim_model(op, inputs, state.models, state.arena);
+    models = if em.model.has { val_models_insert(state.models, get_int(outputs, 0, -1), em.model.val) } else {
+      state.models
+    };
+    state with { arena = em.arena, models = models, int_bounds = arith.ib, facts = facts }
+  } else { state with { int_bounds = arith.ib, facts = facts } }
+}
+
+/// Materializes call argument SSA value ids [inputs] into `[OptFlatArg]`.
+///
+/// ## Params
+/// - [inputs]: call argument SSA value ids.
+/// - [models]: active value-model table.
+/// - [arena]: active affine expression arena.
+///
+/// ## Returns
+/// Aligned `[OptFlatArg]` array.
+local materialize_call_args(inputs: [int], models: [ValModelEntry], arena: AffineArena) -> [OptFlatArg] {
+  loop i {
+    initial .out: [OptFlatArg] = [];
+    while i < inputs.len;
+    om = val_models_get(models, get_int(inputs, i, -1));
+    oa = if om.has { OptFlatArg(has: true, val: affine_arena_materialize_arg(arena, om.val)) } else {
+      OptFlatArg(has: false, val: #faParam(0))
+    };
+    out' = out.push(oa);
+  }.out
+}
+
+/// Processes a `NodeKind::Apply` node, recording intra-SCC, external, or indirect call sites.
+///
+/// Mirrors `ZirWalkState::record_apply`.
+///
+/// ## Params
+/// - [func_to_member]: map from SCC `FuncId` to member index.
+/// - [state]: active walker state.
+/// - [target]: direct or indirect call target.
+/// - [inputs]: argument SSA value ids.
+/// - [outputs]: output SSA value ids.
+/// - [tail_val]: optional tail result SSA value id of the enclosing region.
+/// - [guards]: linear path guards.
+/// - [neq_guards]: disequality path guards.
+///
+/// ## Returns
+/// Updated [ZirWalkState].
+record_apply(
+  func_to_member: IntMap,
+  state: ZirWalkState,
+  target: ApplyTarget,
+  inputs: [int],
+  outputs: [int],
+  tail_val: OptIntVal,
+  guards: [LinearIneq],
+  neq_guards: [VarTarget],
+) -> ZirWalkState {
+  f = state.facts;
+  match target {
+    #indirect -> state with { facts = f with { has_indirect_call = true } },
+    #direct(callee_fid) -> {
+      callee = int_map_get(func_to_member, callee_fid) else #notFound -> -1;
+      args = materialize_call_args(inputs, state.models, state.arena);
+      if callee >= 0 {
+        is_tail_call = tail_val.has && outputs.len > 0 && get_int(outputs, 0, -1) == tail_val.val;
+        models = if outputs.len > 0 {
+          val_models_insert(state.models, get_int(outputs, 0, -1), #vmCallResult(callee))
+        } else { state.models };
+        site = ZirCallSite(
+          callee:,
+          is_tail_call:,
+          explicit_guards: guards,
+          raw_neq_guards: neq_guards,
+          guards: [],
+          args:,
+        );
+        state with { models = models, facts = f with { intra_calls = f.intra_calls.push(site) } }
+      } else {
+        ext_site = ZirExtCallSite(
+          callee: callee_fid,
+          explicit_guards: guards,
+          raw_neq_guards: neq_guards,
+          args:,
+        );
+        facts = f with {
+          ext_callees = walk_add_unique(f.ext_callees, callee_fid),
+          ext_calls = f.ext_calls.push(ext_site),
+        };
+        state with { facts = facts }
+      }
+    },
+  }
+}
+
+/// Schedules all branches of a `NodeKind::Gamma` onto `state.work`, forwarding input models/`i64` bounds into
+/// branch parameters and attaching binary branch guards.
+///
+/// Mirrors `ZirWalkState::schedule_gamma`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [state]: active walker state.
+/// - [branches]: span into `ZirModule.region_pool`.
+/// - [inputs]: `Gamma` inputs `[selector, fwd_0, ...]`.
+/// - [outputs]: `Gamma` outputs.
+/// - [tail_val]: optional tail result SSA value id of the enclosing region.
+/// - [guards]: active linear path guards.
+/// - [neq_guards]: active disequality guards.
+///
+/// ## Returns
+/// Updated [ZirWalkState].
+schedule_gamma(
+  module: ZirModule,
+  state: ZirWalkState,
+  branches: IdSpan,
+  inputs: [int],
+  outputs: [int],
+  tail_val: OptIntVal,
+  guards: [LinearIneq],
+  neq_guards: [VarTarget],
+) -> ZirWalkState {
+  brs = zir_regions_or_empty(module, branches);
+  br_tail = tail_val.has && outputs.len > 0 && get_int(outputs, 0, -1) == tail_val.val;
+  bg = if brs.len == 2 && inputs.len > 0 {
+    extract_branch_guards(module, state, get_int(inputs, 0, -1))
+  } else { branch_guards_none() };
+  def_reg = zir_empty_region();
+  st = loop idx {
+    initial .models = state.models;
+    initial .ibs = state.int_bounds;
+    initial .work = state.work;
+    while idx < brs.len;
+    br = get_int(brs, idx, -1);
+    // Propagate forwarded models and `i64` bounds onto `br`'s entry parameters.
+    fwd = if br >= 0 && br < module.regions.len {
+      br_reg = module.regions[br] else #outOfBounds -> def_reg;
+      r = loop p_idx {
+        initial .ms = models;
+        initial .bs = ibs;
+        while p_idx < br_reg.params.len;
+        if 1 + p_idx < inputs.len {
+          p_vid = get_int(br_reg.params, p_idx, -1);
+          fwd_v = get_int(inputs, 1 + p_idx, -1);
+          om = val_models_get(ms, fwd_v);
+          if om.has {
+            ms' = val_models_insert(ms, p_vid, om.val);
+          };
+          oib = i64_bounds_get(bs, fwd_v);
+          if oib.has {
+            bs' = i64_bounds_insert(bs, p_vid, oib.val);
+          };
+        };
+      };
+      .ms = r.ms;
+      .bs = r.bs;
+    } else {
+      .ms = models;
+      .bs = ibs;
+    };
+    g = if idx == 0 { match bg.false_g { #some(fg) -> guards.push(fg), #none -> guards } } else if idx == 1 {
+      match bg.true_g { #some(tg) -> guards.push(tg), #none -> guards }
+    } else { guards };
+    ng = if idx == 0 && bg.false_neq.has { neq_guards.push(bg.false_neq.val) } else if idx == 1
+      && bg.true_neq.has { neq_guards.push(bg.true_neq.val) } else { neq_guards };
+    models' = fwd.ms;
+    ibs' = fwd.bs;
+    work' = work.push(RegionFrame(region: br, in_tail: br_tail, guards: g, neq_guards: ng));
+  };
+  ZirWalkState(
+    arena: state.arena,
+    models: st.models,
+    int_bounds: st.ibs,
+    gamma_outputs: state.gamma_outputs,
+    facts: state.facts,
+    work: st.work,
+  )
+}

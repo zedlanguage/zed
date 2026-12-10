@@ -1,0 +1,418 @@
+//! Normative Obligation Grade Lattice, orthogonal waiver records, and monotonic three-tier build policy
+//! (`design/04-06 §2.1–§2.2`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/lattice.rs 1-to-1. All comparisons, rank projections, and
+//! tier-policy lookups run in $O(1)$ time with zero heap allocation and enforce strict monotonicity across
+//! `BuildTier::Default <= Strict <= Total`.
+
+import verify.grade.{Grade};
+
+import hash.digest.{Digest, digest_eq};
+
+import span.types.{Span};
+
+/// Payload of `#ogObligated`, recording deterministic property-testing evidence.
+///
+/// ## Fields
+/// - [test_id]: canonical test-suite [Digest] derived from the obligation digest.
+/// - [case_count]: number of deterministic cases evaluated.
+struct ObligatedGrade { test_id: Digest, case_count: int }
+
+/// Payload of `#ogBounded`, recording explicit-bound BMC evidence.
+///
+/// ## Fields
+/// - [bound_digest]: canonical [Digest] of the explicit bound instance.
+/// - [checked_points]: number of points verified inside the explicit bound.
+struct BoundedGrade { bound_digest: Digest, checked_points: int }
+
+/// Payload of `#ogCheckedExhaustive`, recording complete finite-domain evidence.
+///
+/// ## Fields
+/// - [domain_digest]: canonical [Digest] of the enumerated domain or parametric shape.
+/// - [checked_points]: total exhaustive points verified.
+struct CheckedExhaustiveGrade { domain_digest: Digest, checked_points: int }
+
+/// Normative compiler obligation grade lattice (`design/04-06 §2.1`).
+///
+/// Ordered strictly as: $\text{Axiom} > (\text{CheckedExhaustive} \parallel \text{Proved}) > \text{Bounded}$
+/// $> \text{Obligated} > \text{Unknown}$.
+///
+/// ## Variants
+/// - [#ogUnknown]: no positive evidence has been collected yet.
+/// - [#ogObligated(ObligatedGrade)]: deterministic property testing passed (below proof grade).
+/// - [#ogBounded(BoundedGrade)]: explicit-bound BMC passed (below proof grade).
+/// - [#ogCheckedExhaustive(CheckedExhaustiveGrade)]: exhaustive finite-domain check passed.
+/// - [#ogProved(Digest)]: mechanically proved over an unbounded domain with certificate digest.
+/// - [#ogAxiom]: primitive kernel axiom.
+type ObligationGrade = #ogUnknown
+  | #ogObligated(ObligatedGrade)
+  | #ogBounded(BoundedGrade)
+  | #ogCheckedExhaustive(CheckedExhaustiveGrade)
+  | #ogProved(Digest)
+  | #ogAxiom;
+
+/// Three-way partial-order comparison outcome for [obligation_grade_partial_cmp].
+///
+/// ## Variants
+/// - [#ordNone]: incomparable peers at the same lattice rank with distinct evidence.
+/// - [#ordLess]: left operand is strictly weaker than right operand.
+/// - [#ordEqual]: both operands are structurally identical.
+/// - [#ordGreater]: left operand is strictly stronger than right operand.
+type OrdOpt = #ordNone | #ordLess | #ordEqual | #ordGreater;
+
+/// Source of an orthogonal written waiver (`design/04-06 §2.1 & §2.2`).
+///
+/// ## Variants
+/// - [#wkAssume]: written `@assume(...)` or `#assume(...)` waiver.
+/// - [#wkCheckOff]: written `check: #off` bypass.
+/// - [#wkFair]: written `@fair` liveness fairness waiver.
+/// - [#wkForeignUngranted]: unchecked foreign assertion not granted in `zed.manifest`.
+/// - [#wkForeignGranted]: foreign assertion explicitly granted in `zed.manifest`.
+type WaiverKind = #wkAssume | #wkCheckOff | #wkFair | #wkForeignUngranted | #wkForeignGranted;
+
+/// Orthogonal waiver recorded beside an obligation's achieved [ObligationGrade].
+///
+/// Refutation at any rung always overrides waivers and rejects the build.
+///
+/// ## Fields
+/// - [site]: source [Span] introducing the waiver.
+/// - [kind]: waiver classification [WaiverKind].
+/// - [reason]: non-empty human justification.
+struct WaiverRecord { site: Span, kind: WaiverKind, reason: Utf8String }
+
+/// Monotonic three build tiers of Zed (`design/04-06 §2.2`).
+///
+/// Each tier enforces every requirement of the preceding tier plus its own:
+/// `#btDefault < #btStrict < #btTotal`.
+///
+/// ## Variants
+/// - [#btDefault]: standard `zedc build`.
+/// - [#btStrict]: strict `zedc build --strict`.
+/// - [#btTotal]: total `zedc build --total` (static schedule by default).
+type BuildTier = #btDefault | #btStrict | #btTotal;
+
+/// Complete build policy combining [BuildTier] with orthogonal `preallocated`.
+///
+/// ## Fields
+/// - [tier]: active monotonic [BuildTier].
+/// - [preallocated]: orthogonal constant-peak-memory requirement.
+struct BuildPolicy { tier: BuildTier, preallocated: bool }
+
+/// Diagnostic enforcement action prescribed by the §2.2 tier policy table.
+///
+/// Ordered monotonically: `#taSilent < #taNote < #taWarn < #taReject`.
+///
+/// ## Variants
+/// - [#taSilent]: no diagnostic emitted.
+/// - [#taNote]: informational note emitted.
+/// - [#taWarn]: advisory warning emitted.
+/// - [#taReject]: build rejected with compile error.
+type TierAction = #taSilent | #taNote | #taWarn | #taReject;
+
+/// Normative rows of the §2.2 build-tier obligation policy table.
+///
+/// ## Variants
+/// - [#ocSoundnessOrSafety]: soundness or safety obligation (`law`, `@invariant`, `@ensure`).
+/// - [#ocRefuted]: refuted obligation or refuted carrier property.
+/// - [#ocHole]: value hole or proof hole (`?`).
+/// - [#ocUnprovenBugSite]: unproven `#bug` site not eliminated by checking.
+/// - [#ocWrittenTrust]: written trust (`@assume`, `check: #off`, `@fair`, ungranted foreign).
+/// - [#ocGrantedForeignAssertion]: foreign assertion explicitly granted in `zed.manifest`.
+/// - [#ocLibzedOsLayer]: `libzed` OS layer declarations.
+/// - [#ocNonIsolatedForeign]: non-isolated foreign library.
+/// - [#ocUnprovedMemoryBound]: value without proved memory bound in terms of inputs.
+/// - [#ocEquivalentWithoutInputs]: `@equivalent` switch below proof grade without `inputs:`.
+/// - [#ocUnprovedTermination]: code not proved to terminate (or unbounded `#block` wait).
+/// - [#ocPreallocatedMemoryBound]: orthogonal `preallocated` constant peak memory check.
+type ObligationCategory = #ocSoundnessOrSafety
+  | #ocRefuted
+  | #ocHole
+  | #ocUnprovenBugSite
+  | #ocWrittenTrust
+  | #ocGrantedForeignAssertion
+  | #ocLibzedOsLayer
+  | #ocNonIsolatedForeign
+  | #ocUnprovedMemoryBound
+  | #ocEquivalentWithoutInputs
+  | #ocUnprovedTermination
+  | #ocPreallocatedMemoryBound;
+
+/// Returns `true` iff [g] is proof grade (`#ogAxiom`, `#ogCheckedExhaustive`, or `#ogProved`).
+///
+/// Mirrors `ObligationGrade::is_proof_grade`. Only proof-grade obligations license semantic rewrites, check
+/// eliminations, or optimization transformations.
+///
+/// ## Params
+/// - [g]: obligation grade to inspect.
+///
+/// ## Returns
+/// `true` iff [g] reaches proof grade.
+obligation_grade_is_proof(g: ObligationGrade) -> bool = match g {
+  #ogAxiom -> true,
+  #ogCheckedExhaustive(_) -> true,
+  #ogProved(_) -> true,
+  _ -> false,
+};
+
+/// Returns the coarse lattice rank (`0..=4`) of [g].
+///
+/// `#ogCheckedExhaustive` and `#ogProved` share rank `3` as incomparable proof-grade peers. Mirrors
+/// `ObligationGrade::lattice_rank`.
+///
+/// ## Params
+/// - [g]: obligation grade to rank.
+///
+/// ## Returns
+/// Rank integer in `0..=4`.
+obligation_grade_rank(g: ObligationGrade) -> int = match g {
+  #ogUnknown -> 0,
+  #ogObligated(_) -> 1,
+  #ogBounded(_) -> 2,
+  #ogCheckedExhaustive(_) -> 3,
+  #ogProved(_) -> 3,
+  #ogAxiom -> 4,
+};
+
+/// Checks exact structural equality of two [ObligationGrade] values [a] and [b].
+///
+/// ## Params
+/// - [a]: first obligation grade.
+/// - [b]: second obligation grade.
+///
+/// ## Returns
+/// `true` iff [a] and [b] have the same variant and identical payload fields.
+obligation_grade_eq(a: ObligationGrade, b: ObligationGrade) -> bool = match a {
+  #ogUnknown -> match b { #ogUnknown -> true, _ -> false },
+  #ogObligated(oa) -> match b {
+    #ogObligated(ob) -> digest_eq(oa.test_id, ob.test_id) && oa.case_count == ob.case_count,
+    _ -> false,
+  },
+  #ogBounded(ba) -> match b {
+    #ogBounded(bb) -> digest_eq(ba.bound_digest, bb.bound_digest) && ba.checked_points == bb.checked_points,
+    _ -> false,
+  },
+  #ogCheckedExhaustive(ca) -> match b {
+    #ogCheckedExhaustive(cb) -> digest_eq(ca.domain_digest, cb.domain_digest)
+      && ca.checked_points == cb.checked_points,
+    _ -> false,
+  },
+  #ogProved(da) -> match b { #ogProved(db) -> digest_eq(da, db), _ -> false },
+  #ogAxiom -> match b { #ogAxiom -> true, _ -> false },
+};
+
+/// Partial-order comparison on the exact obligation grade lattice.
+///
+/// Mirrors `ObligationGrade::partial_cmp_lattice`. Returns `#ordNone` for incomparable peers sharing rank `3`
+/// with distinct evidence.
+///
+/// ## Params
+/// - [a]: left obligation grade.
+/// - [b]: right obligation grade.
+///
+/// ## Returns
+/// Exact [OrdOpt] comparison result.
+obligation_grade_partial_cmp(a: ObligationGrade, b: ObligationGrade) -> OrdOpt {
+  if obligation_grade_eq(a, b) { #ordEqual } else {
+    // Compare coarse lattice ranks; distinct values at equal rank are incomparable.
+    ra = obligation_grade_rank(a);
+    rb = obligation_grade_rank(b);
+    if ra < rb then #ordLess else if ra > rb then #ordGreater else #ordNone
+  }
+}
+
+/// Maps [g] down to the coarse kernel [Grade] summary.
+///
+/// Mirrors `ObligationGrade::to_kernel_grade`.
+///
+/// ## Params
+/// - [g]: obligation grade to project.
+///
+/// ## Returns
+/// Corresponding kernel [Grade].
+obligation_grade_to_kernel(g: ObligationGrade) -> Grade = match g {
+  #ogAxiom -> #axiom,
+  #ogCheckedExhaustive(_) -> #proved,
+  #ogProved(_) -> #proved,
+  #ogBounded(_) -> #checked,
+  #ogObligated(_) -> #checked,
+  #ogUnknown -> #assumed,
+};
+
+/// Returns the canonical short diagnostic label for [g].
+///
+/// Mirrors `ObligationGrade::label`.
+///
+/// ## Params
+/// - [g]: obligation grade.
+///
+/// ## Returns
+/// Canonical ASCII label string.
+obligation_grade_label(g: ObligationGrade) -> Utf8String = match g {
+  #ogUnknown -> "Unknown",
+  #ogObligated(_) -> "Obligated",
+  #ogBounded(_) -> "Bounded",
+  #ogCheckedExhaustive(_) -> "CheckedExhaustive",
+  #ogProved(_) -> "Proved",
+  #ogAxiom -> "Axiom",
+};
+
+/// Checks exact equality of two [WaiverKind] variants [a] and [b].
+///
+/// ## Params
+/// - [a]: first waiver kind.
+/// - [b]: second waiver kind.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are the same variant.
+waiver_kind_eq(a: WaiverKind, b: WaiverKind) -> bool = match a {
+  #wkAssume -> match b { #wkAssume -> true, _ -> false },
+  #wkCheckOff -> match b { #wkCheckOff -> true, _ -> false },
+  #wkFair -> match b { #wkFair -> true, _ -> false },
+  #wkForeignUngranted -> match b { #wkForeignUngranted -> true, _ -> false },
+  #wkForeignGranted -> match b { #wkForeignGranted -> true, _ -> false },
+};
+
+/// Constructs a new [WaiverRecord].
+///
+/// Mirrors `WaiverRecord::new`.
+///
+/// ## Params
+/// - [site]: source span introducing the waiver.
+/// - [kind]: waiver classification.
+/// - [reason]: human justification string.
+///
+/// ## Returns
+/// Populated [WaiverRecord].
+waiver_record_new(site: Span, kind: WaiverKind, reason: Utf8String) -> WaiverRecord = WaiverRecord(
+  site:,
+  kind:,
+  reason:,
+);
+
+/// Returns the monotonic integer rank (`0..=2`) of [tier].
+///
+/// ## Params
+/// - [tier]: build tier.
+///
+/// ## Returns
+/// `0` for `#btDefault`, `1` for `#btStrict`, `2` for `#btTotal`.
+build_tier_rank(tier: BuildTier) -> int = match tier { #btDefault -> 0, #btStrict -> 1, #btTotal -> 2 };
+
+/// Returns the canonical CLI flag string for [tier].
+///
+/// Mirrors `BuildTier::as_str`.
+///
+/// ## Params
+/// - [tier]: build tier.
+///
+/// ## Returns
+/// `"build"`, `"build --strict"`, or `"build --total"`.
+build_tier_as_str(tier: BuildTier) -> Utf8String = match tier {
+  #btDefault -> "build",
+  #btStrict -> "build --strict",
+  #btTotal -> "build --total",
+};
+
+/// Returns the standard `zedc build` policy (`BuildPolicy::DEFAULT`).
+///
+/// ## Returns
+/// Default [BuildPolicy] with `preallocated = false`.
+build_policy_default() -> BuildPolicy = BuildPolicy(tier: #btDefault, preallocated: false);
+
+/// Returns the strict `zedc build --strict` policy (`BuildPolicy::STRICT`).
+///
+/// ## Returns
+/// Strict [BuildPolicy] with `preallocated = false`.
+build_policy_strict() -> BuildPolicy = BuildPolicy(tier: #btStrict, preallocated: false);
+
+/// Returns the total `zedc build --total` policy (`BuildPolicy::TOTAL`).
+///
+/// ## Returns
+/// Total [BuildPolicy] with `preallocated = false`.
+build_policy_total() -> BuildPolicy = BuildPolicy(tier: #btTotal, preallocated: false);
+
+/// Returns a copy of [policy] with its orthogonal [preallocated] flag updated.
+///
+/// Mirrors `BuildPolicy::with_preallocated`.
+///
+/// ## Params
+/// - [policy]: base build policy.
+/// - [preallocated]: desired constant-peak-memory flag.
+///
+/// ## Returns
+/// Updated [BuildPolicy].
+build_policy_with_preallocated(policy: BuildPolicy, preallocated: bool) -> BuildPolicy = BuildPolicy(
+  tier: policy.tier,
+  preallocated:,
+);
+
+/// Returns the monotonic severity rank (`0..=3`) of [action].
+///
+/// ## Params
+/// - [action]: tier action.
+///
+/// ## Returns
+/// `0` for `#taSilent`, `1` for `#taNote`, `2` for `#taWarn`, `3` for `#taReject`.
+tier_action_rank(action: TierAction) -> int = match action {
+  #taSilent -> 0,
+  #taNote -> 1,
+  #taWarn -> 2,
+  #taReject -> 3,
+};
+
+/// Returns `true` iff [action] rejects the build (`#taReject`).
+///
+/// Mirrors `TierAction::is_reject`.
+///
+/// ## Params
+/// - [action]: tier action to inspect.
+///
+/// ## Returns
+/// `true` iff `action` is `#taReject`.
+tier_action_is_reject(action: TierAction) -> bool = match action { #taReject -> true, _ -> false };
+
+/// Evaluates the exact normative §2.2 build-tier policy table.
+///
+/// Mirrors `evaluate_tier_policy` 1-to-1 and guarantees monotonicity across
+/// `#btDefault <= #btStrict <= #btTotal`.
+///
+/// ## Params
+/// - [policy]: active build policy.
+/// - [category]: obligation policy category.
+/// - [is_proof_grade]: whether the obligation achieved proof grade.
+///
+/// ## Returns
+/// Prescribed [TierAction].
+evaluate_tier_policy(
+  policy: BuildPolicy,
+  category: ObligationCategory,
+  is_proof_grade: bool,
+) -> TierAction = match category {
+  #ocRefuted -> #taReject,
+  #ocHole -> #taReject,
+  #ocLibzedOsLayer -> #taSilent,
+  #ocGrantedForeignAssertion -> #taNote,
+  #ocSoundnessOrSafety -> if is_proof_grade then #taSilent else #taReject,
+  #ocPreallocatedMemoryBound -> if policy.preallocated && !is_proof_grade then #taReject else #taSilent,
+  #ocWrittenTrust -> match policy.tier {
+    // Written trust is never silenced solely by proof grade here; tier governs action.
+    #btDefault -> #taWarn,
+    #btStrict -> #taReject,
+    #btTotal -> #taReject,
+  },
+  #ocUnprovenBugSite -> if is_proof_grade { #taSilent } else {
+    match policy.tier { #btDefault -> #taWarn, #btStrict -> #taReject, #btTotal -> #taReject }
+  },
+  #ocNonIsolatedForeign -> if is_proof_grade { #taSilent } else {
+    match policy.tier { #btDefault -> #taWarn, #btStrict -> #taReject, #btTotal -> #taReject }
+  },
+  #ocUnprovedMemoryBound -> if is_proof_grade { #taSilent } else {
+    match policy.tier { #btDefault -> #taWarn, #btStrict -> #taReject, #btTotal -> #taReject }
+  },
+  #ocEquivalentWithoutInputs -> if is_proof_grade { #taSilent } else {
+    match policy.tier { #btDefault -> #taWarn, #btStrict -> #taReject, #btTotal -> #taReject }
+  },
+  #ocUnprovedTermination -> if is_proof_grade { #taSilent } else {
+    match policy.tier { #btDefault -> #taWarn, #btStrict -> #taWarn, #btTotal -> #taReject }
+  },
+};

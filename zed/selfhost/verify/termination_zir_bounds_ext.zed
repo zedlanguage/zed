@@ -1,0 +1,482 @@
+//! External call-site parameter bound checking, external callee cross-checking, and proof-used bound
+//! collection backing cross-SCC termination soundness.
+//!
+//! Mirrors lines 1-231 of `crates/zed-verify/src/termination_zir_bounds_ext.rs` (`verify_member_ext_callees`,
+//! `verify_external_callee_against_context`, `check_ext_call_bounds`, `site_satisfies_reqs`,
+//! `collect_member_required_bounds`), with whole-module uncertified caller scanning in
+//! `verify.termination_zir_bounds_uncert`.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_bounds_ext.rs
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import verify.termination_error.{IntMap, TerminationVerifyError, int_map_new};
+
+import zir.arr.{get_int};
+
+import verify.termination.{ExternalCalleeObligation, OptIntVal, TerminationMemberSpec};
+
+import verify.termination_zir_arith.{zir_empty_func};
+
+import zir.ir.{FuncDef, ZirModule};
+
+import verify.termination_zir_bounds_eval.{
+  MemberParamBound,
+  ResolvedSccBounds,
+  caller_param_bounds,
+  eval_arg_lb,
+  eval_arg_ub,
+};
+
+import verify.termination_zir_callees.{
+  NameSlotEntry,
+  OptVerifiedCalleeContext,
+  ParamBoundReq,
+  VerifiedCalleeContext,
+  name_slot_lookup,
+  verified_callee_ctx_lookup,
+  verified_callee_ctx_lookup_bounds,
+};
+
+import verify.termination_zir_euler.{is_verified_euler_driver};
+
+import verify.termination_zir_ineq.{OptFlatArg};
+
+import verify.termination_zir_walk_types.{ZirExtCallSite, ZirMemberFacts, zir_ext_call_site_default};
+
+/// Optional integer list wrapper avoiding bare `#none` mixed with heap arrays.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: integer array when [has] is `true`.
+struct OptIntList { has: bool, val: [int] }
+
+/// Successful output of [verify_member_ext_callees].
+///
+/// ## Fields
+/// - [euler_calls]: count of verified synthesized Euler-tour driver calls skipped.
+/// - [used_bounds]: `true` iff any external call relied on caller parameter `EdgeFact` bounds.
+struct VerifyExtCalleesOut { euler_calls: int, used_bounds: bool }
+
+/// Result type for [verify_member_ext_callees].
+type VerifyExtCalleesRes = #ok(VerifyExtCalleesOut) | #err(TerminationVerifyError);
+
+/// Result of [check_ext_call_bounds].
+///
+/// ## Fields
+/// - [satisfied]: `true` iff all callee parameter bounds hold at the call site.
+/// - [used_caller_bounds]: `true` iff discharging required caller `EdgeFact` bounds.
+struct CheckExtCallRes { satisfied: bool, used_caller_bounds: bool }
+
+/// One `(fid, name)` entry for verified non-Euler external callees on a member.
+///
+/// ## Fields
+/// - [fid]: external callee `FuncId`.
+/// - [name]: resolved UTF-8 function name.
+local struct ExtFidName { fid: int, name: Utf8String }
+
+/// Optional resolved name lookup result from [ExtFidName] list.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: resolved name when [has] is `true`.
+local struct OptStr { has: bool, val: Utf8String }
+
+/// Looks up [fid] in [entries] (`FuncId -> name`).
+///
+/// ## Params
+/// - [entries]: recorded non-Euler external callees.
+/// - [fid]: ZIR `FuncId`.
+///
+/// ## Returns
+/// [OptStr] with resolved name, or `has: false`.
+local ext_name_lookup(entries: [ExtFidName], fid: int) -> OptStr {
+  def_e = ExtFidName(fid: -1, name: "");
+  st = loop i {
+    initial .found = false;
+    initial .val = "";
+    while i < entries.len && !found;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.fid == fid {
+      found' = true;
+      val' = e.name;
+    };
+  };
+  OptStr(has: st.found, val: st.val)
+}
+
+/// Checks one certificate [ExternalCalleeObligation] against [ctx].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds_ext.rs::verify_external_callee_against_context`.
+///
+/// ## Params
+/// - [ext_fid]: external callee `FuncId`.
+/// - [ext_name]: external callee name.
+/// - [ext_ob]: certificate obligation entry.
+/// - [ctx]: cross-SCC verified callee table.
+///
+/// ## Returns
+/// `#ok` or `#err(#zirBindingMismatch(...))`.
+local verify_external_callee_against_context(
+  ext_fid: int,
+  ext_name: Utf8String,
+  ext_ob: ExternalCalleeObligation,
+  ctx: VerifiedCalleeContext,
+) -> #ok | #err(TerminationVerifyError) {
+  actual = verified_callee_ctx_lookup(ctx, ext_fid, ext_name);
+  if !actual.has {
+    #err(#zirBindingMismatch("external callee lacks verified certificate in callee context"))
+  } else if ext_ob.is_proved_total && !actual.val.is_proved_total {
+    #err(#zirBindingMismatch("certificate claims external callee is total, but callee is unproved"))
+  } else if ext_ob.static_bytes.has
+    && !(actual.val.static_bytes.has && ext_ob.static_bytes.val >= actual.val.static_bytes.val) {
+    #err(#zirBindingMismatch("certificate external callee static_bytes disagrees with verified callee"))
+  } else { #ok }
+}
+
+/// Collects all [ExternalCalleeObligation] entries matching [ext_name] from [declared].
+///
+/// ## Params
+/// - [declared]: certificate external callee declarations.
+/// - [ext_name]: target callee name.
+///
+/// ## Returns
+/// Matching obligations (empty if omitted by the certificate).
+local matching_declared_exts(
+  declared: [ExternalCalleeObligation],
+  ext_name: Utf8String,
+) -> [ExternalCalleeObligation] {
+  def_ob = ExternalCalleeObligation(
+    name: "",
+    is_proved_total: false,
+    static_bytes: OptIntVal(has: false, val: 0),
+  );
+  loop i {
+    initial .out: [ExternalCalleeObligation] = [];
+    while i < declared.len;
+    ob = declared[i] else #outOfBounds -> def_ob;
+    if ob.name == ext_name {
+      out' = out.push(ob);
+    };
+  }.out
+}
+
+/// Checks whether external call [site] satisfies all [reqs] under candidate bounds
+/// `(cand_lo, cand_hi, cand_ret_lo)`.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds_ext.rs::site_satisfies_reqs`.
+///
+/// ## Params
+/// - [caller_idx]: caller member index (`0` for uncertified callers).
+/// - [site]: external call site.
+/// - [reqs]: required callee parameter bounds.
+/// - [cand_lo]: available `(member, param) -> lo` bounds.
+/// - [cand_hi]: available `(member, param) -> hi` bounds.
+/// - [cand_ret_lo]: available return lower bounds.
+///
+/// ## Returns
+/// `true` iff every [ParamBoundReq] in [reqs] is proved at [site].
+site_satisfies_reqs(
+  caller_idx: int,
+  site: ZirExtCallSite,
+  reqs: [ParamBoundReq],
+  cand_lo: [MemberParamBound],
+  cand_hi: [MemberParamBound],
+  cand_ret_lo: IntMap,
+) -> bool {
+  def_req = ParamBoundReq(param: 0, lo: OptIntVal(has: false, val: 0), hi: OptIntVal(has: false, val: 0));
+  def_arg = OptFlatArg(has: false, val: #faParam(0));
+  pb = caller_param_bounds(caller_idx, site.explicit_guards, site.raw_neq_guards, cand_lo, cand_hi);
+  loop i {
+    initial .ok = true;
+    while i < reqs.len && ok;
+    req = reqs[i] else #outOfBounds -> def_req;
+    if req.param < 0 || req.param >= site.args.len {
+      ok' = false;
+    } else {
+      oa = site.args[req.param] else #outOfBounds -> def_arg;
+      if !oa.has {
+        ok' = false;
+      } else {
+        lo_ok = if req.lo.has {
+          v = eval_arg_lb(oa.val, pb.lbs, pb.ubs, cand_ret_lo);
+          v.has && v.val >= req.lo.val
+        } else { true };
+        hi_ok = if req.hi.has {
+          v = eval_arg_ub(oa.val, pb.lbs, pb.ubs);
+          v.has && v.val <= req.hi.val
+        } else { true };
+        if !lo_ok || !hi_ok {
+          ok' = false;
+        };
+      };
+    };
+  }.ok
+}
+
+/// Checks that external call [site] satisfies all proof-used callee bounds [reqs], reporting whether caller
+/// `EdgeFact` bounds were required to discharge them.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds_ext.rs::check_ext_call_bounds`.
+///
+/// ## Params
+/// - [caller_idx]: caller member index.
+/// - [site]: external call site.
+/// - [reqs]: required callee parameter bounds.
+/// - [bounds]: surviving SCC bounds of the caller.
+///
+/// ## Returns
+/// [CheckExtCallRes] carrying satisfaction flag and caller-bound usage flag.
+check_ext_call_bounds(
+  caller_idx: int,
+  site: ZirExtCallSite,
+  reqs: [ParamBoundReq],
+  bounds: ResolvedSccBounds,
+) -> CheckExtCallRes {
+  if reqs.len == 0 {
+    CheckExtCallRes(satisfied: true, used_caller_bounds: false)
+  } else if site_satisfies_reqs(caller_idx, site, reqs, [], [], int_map_new()) {
+    CheckExtCallRes(satisfied: true, used_caller_bounds: false)
+  } else if site_satisfies_reqs(caller_idx, site, reqs, bounds.cand_lo, bounds.cand_hi, bounds.cand_ret_lo) {
+    CheckExtCallRes(satisfied: true, used_caller_bounds: true)
+  } else { CheckExtCallRes(satisfied: false, used_caller_bounds: false) }
+}
+
+/// Checks one external callee `FuncId` [ext_fid] against certificate declarations and [callees].
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [interner]: string interner.
+/// - [by_name]: module function-name index.
+/// - [m]: member certificate specification.
+/// - [ext_fid]: external callee `FuncId`.
+/// - [reject_ambiguous_ext_names]: `true` when name-bound checking forbids duplicate names.
+/// - [callees]: optional verified callee context.
+/// - [ext_names]: accumulated `(fid, name)` list.
+///
+/// ## Returns
+/// `#ok(updated_ext_names)` or `#err(TerminationVerifyError)`.
+local check_one_ext_callee(
+  module: ZirModule,
+  interner: StringInterner,
+  by_name: [NameSlotEntry],
+  m: TerminationMemberSpec,
+  ext_fid: int,
+  reject_ambiguous_ext_names: bool,
+  callees: OptVerifiedCalleeContext,
+  ext_names: [ExtFidName],
+) -> #ok([ExtFidName]) | #err(TerminationVerifyError) {
+  def_func = zir_empty_func();
+  if ext_fid < 0 || ext_fid >= module.funcs.len {
+    #err(#zirBindingMismatch("ZIR external callee has unresolved symbol name"))
+  } else {
+    fn_def = module.funcs[ext_fid] else #outOfBounds -> def_func;
+    resolved = interner_resolve(interner, fn_def.name);
+    match resolved {
+      #none -> #err(#zirBindingMismatch("ZIR external callee has unresolved symbol name")),
+      ext_name -> {
+        is_dup = if reject_ambiguous_ext_names {
+          ns = name_slot_lookup(by_name, ext_name);
+          ns.has && match ns.val { #nsDuplicate -> true, _ -> false }
+        } else { false };
+        if is_dup { #err(#zirBindingMismatch("ZIR external callee name is duplicated in module")) } else {
+          obs = matching_declared_exts(m.external_callees, ext_name);
+          if obs.len == 0 {
+            #err(#zirBindingMismatch("ZIR invokes external callee omitted by certificate"))
+          } else {
+            def_ob = ExternalCalleeObligation(
+              name: "",
+              is_proved_total: false,
+              static_bytes: OptIntVal(has: false, val: 0),
+            );
+            ctx_err = if callees.has {
+              loop j {
+                initial .err: #ok | #err(TerminationVerifyError) = #ok;
+                while j < obs.len && match err { #ok -> true, _ -> false };
+                ob = obs[j] else #outOfBounds -> def_ob;
+                err' = verify_external_callee_against_context(ext_fid, ext_name, ob, callees.val);
+              }.err
+            } else { #ok };
+            match ctx_err {
+              #err(e) -> #err(e),
+              #ok -> #ok(ext_names.push(ExtFidName(fid: ext_fid, name: ext_name))),
+            }
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Checks external callees, verified callee facts, and external call-site parameter bounds for one SCC member
+/// [u].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds_ext.rs::verify_member_ext_callees`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [interner]: string interner.
+/// - [by_name]: module function-name index.
+/// - [u]: zero-based member index.
+/// - [claim_preallocated]: `true` when SCC claims `@preallocated`.
+/// - [allows_euler]: `true` when SCC proof permits synthesized Euler drivers.
+/// - [m]: member specification from the certificate.
+/// - [f]: extracted ZIR facts for member [u].
+/// - [bounds]: surviving inductive SCC bounds.
+/// - [reject_ambiguous_ext_names]: `true` when duplicate module names must fail closed.
+/// - [callees]: optional verified callee context.
+/// - [known_user_funcs]: optional user-defined `FuncId` set for Euler-driver recognition.
+///
+/// ## Returns
+/// `#ok(VerifyExtCalleesOut)` or `#err(TerminationVerifyError)`.
+verify_member_ext_callees(
+  module: ZirModule,
+  interner: StringInterner,
+  by_name: [NameSlotEntry],
+  u: int,
+  claim_preallocated: bool,
+  allows_euler: bool,
+  m: TerminationMemberSpec,
+  f: ZirMemberFacts,
+  bounds: ResolvedSccBounds,
+  reject_ambiguous_ext_names: bool,
+  callees: OptVerifiedCalleeContext,
+  known_user_funcs: OptIntList,
+) -> VerifyExtCalleesRes {
+  st = loop i {
+    initial .euler_calls = 0;
+    initial .ext_names: [ExtFidName] = [];
+    initial .err: #ok | #err(TerminationVerifyError) = #ok;
+    while i < f.ext_callees.len && match err { #ok -> true, _ -> false };
+    ext_fid = get_int(f.ext_callees, i, -1);
+    is_euler = !claim_preallocated
+      && allows_euler
+      && known_user_funcs.has
+      && is_verified_euler_driver(module, ext_fid, interner, known_user_funcs.val);
+    if is_euler {
+      euler_calls' = euler_calls + 1;
+    } else {
+      match check_one_ext_callee(
+        module,
+        interner,
+        by_name,
+        m,
+        ext_fid,
+        reject_ambiguous_ext_names,
+        callees,
+        ext_names,
+      ) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(nxt) -> {
+          ext_names' = nxt;
+        },
+      };
+    };
+  };
+  match st.err {
+    #err(e) -> #err(e),
+    #ok -> if !callees.has {
+      #ok(VerifyExtCalleesOut(euler_calls: st.euler_calls, used_bounds: false))
+    } else {
+      def_s = zir_ext_call_site_default();
+      bst = loop i {
+        initial .used_b = false;
+        initial .err: #ok | #err(TerminationVerifyError) = #ok;
+        while i < f.ext_calls.len && match err { #ok -> true, _ -> false };
+        site = f.ext_calls[i] else #outOfBounds -> def_s;
+        oname = ext_name_lookup(st.ext_names, site.callee);
+        if oname.has {
+          reqs = verified_callee_ctx_lookup_bounds(callees.val, site.callee, oname.val);
+          chk = check_ext_call_bounds(u, site, reqs, bounds);
+          if !chk.satisfied {
+            err' = #err(
+              #zirBindingMismatch("external call argument does not satisfy callee's proved parameter bounds"),
+            );
+          } else if chk.used_caller_bounds {
+            used_b' = true;
+          };
+        };
+      };
+      match bst.err {
+        #err(e) -> #err(e),
+        #ok -> #ok(VerifyExtCalleesOut(euler_calls: st.euler_calls, used_bounds: bst.used_b)),
+      }
+    },
+  }
+}
+
+/// Inserts or merges a lower/upper bound for [param] into sorted [reqs] ascending by `param`.
+///
+/// ## Params
+/// - [reqs]: existing sorted [ParamBoundReq] list.
+/// - [param]: zero-based parameter index.
+/// - [is_lo]: `true` to set `lo`, `false` to set `hi`.
+/// - [val]: exact integer bound value.
+///
+/// ## Returns
+/// Updated sorted [ParamBoundReq] list.
+insert_param_bound_req(reqs: [ParamBoundReq], param: int, is_lo: bool, val: int) -> [ParamBoundReq] {
+  none_iv = OptIntVal(has: false, val: 0);
+  def_r = ParamBoundReq(param: 0, lo: none_iv, hi: none_iv);
+  fresh = if is_lo { ParamBoundReq(param:, lo: OptIntVal(has: true, val:), hi: none_iv) } else {
+    ParamBoundReq(param:, lo: none_iv, hi: OptIntVal(has: true, val:))
+  };
+  st = loop i {
+    initial .out: [ParamBoundReq] = [];
+    initial .done = false;
+    while i < reqs.len;
+    cur = reqs[i] else #outOfBounds -> def_r;
+    if !done && cur.param == param {
+      merged = if is_lo { ParamBoundReq(param:, lo: OptIntVal(has: true, val:), hi: cur.hi) } else {
+        ParamBoundReq(param:, lo: cur.lo, hi: OptIntVal(has: true, val:))
+      };
+      out' = out.push(merged);
+      done' = true;
+    } else if !done && param < cur.param {
+      out' = out.push(fresh).push(cur);
+      done' = true;
+    } else {
+      out' = out.push(cur);
+    };
+  };
+  if st.done then st.out else st.out.push(fresh)
+}
+
+/// Collects the surviving parameter bounds relied upon by member [u]'s SCC proof.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_bounds_ext.rs::collect_member_required_bounds`.
+///
+/// ## Params
+/// - [u]: zero-based member index.
+/// - [used_proof_bounds]: `true` iff the SCC proof relied on parameter `EdgeFact` bounds.
+/// - [bounds]: surviving SCC bounds.
+///
+/// ## Returns
+/// Sorted [ParamBoundReq] array (empty when `!used_proof_bounds`).
+collect_member_required_bounds(
+  u: int,
+  used_proof_bounds: bool,
+  bounds: ResolvedSccBounds,
+) -> [ParamBoundReq] {
+  if !used_proof_bounds { [] } else {
+    def_b = MemberParamBound(member: -1, param: -1, bound: 0);
+    r1 = loop i {
+      initial .acc: [ParamBoundReq] = [];
+      while i < bounds.cand_lo.len;
+      e = bounds.cand_lo[i] else #outOfBounds -> def_b;
+      if e.member == u {
+        acc' = insert_param_bound_req(acc, e.param, true, e.bound);
+      };
+    }.acc;
+    loop i {
+      initial .acc = r1;
+      while i < bounds.cand_hi.len;
+      e = bounds.cand_hi[i] else #outOfBounds -> def_b;
+      if e.member == u {
+        acc' = insert_param_bound_req(acc, e.param, false, e.bound);
+      };
+    }.acc
+  }
+}

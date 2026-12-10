@@ -1,0 +1,98 @@
+//! Canonical `zed.pins` `proof <blake3> <pkg>` pin formatting, parsing, and verification.
+//!
+//! Mirrors: crates/zed-verify/src/proof_replay/text_codec.rs (pin formatting, parsing, and verification).
+
+import hash.digest.{Digest, digest_eq};
+
+import verify.proof_replay.codec.{proof_artifact_digest};
+
+import verify.proof_replay.text_util.{parse_lower_digest, split_by_byte};
+
+import verify.proof_replay.types.{ProofPinLine, ReplayError, ZedProofArtifact, max_pin_package_bytes};
+
+/// Validates a package identifier for `zed.pins` (`1..=256` printable non-whitespace ASCII).
+///
+/// ## Params
+/// - [pkg]: Candidate package identifier string.
+///
+/// ## Returns
+/// `#ok` or `#err(#invalidPinFormat(...))`.
+local validate_package_name(pkg: Utf8String) -> #ok | #err(ReplayError) {
+  msg = "package name must be 1..=256 printable non-whitespace ASCII bytes";
+  if pkg.byte_len == 0 || pkg.byte_len > max_pin_package_bytes() { #err(#invalidPinFormat(msg)) } else {
+    // Every byte must lie in the printable non-whitespace ASCII range `0x21..=0x7E`.
+    ok = loop i {
+      initial valid = true;
+      while i < pkg.byte_len && valid;
+      b = pkg.byte_at(i) else #outOfBounds -> 0;
+      if b < 33 || b > 126 {
+        valid' = false;
+      };
+      valid
+    };
+    if ok then #ok else #err(#invalidPinFormat(msg))
+  }
+}
+
+/// Formats a canonical `zed.pins` line: `proof <64-lowercase-hex> <pkg>`.
+///
+/// ## Params
+/// - [digest]: Artifact BLAKE3 digest.
+/// - [package]: Pinned package identifier.
+///
+/// ## Returns
+/// `#ok(Utf8String)` or `#err(ReplayError)`.
+format_proof_pin(digest: Digest, package: Utf8String) -> #ok(Utf8String)
+  | #err(ReplayError) = match validate_package_name(package) {
+  #err(e) -> #err(e),
+  #ok -> #ok("proof " ++ digest.to_hex ++ " " ++ package),
+};
+
+/// Parses a single `zed.pins` `proof <64-lowercase-hex> <pkg>` line strictly.
+///
+/// ## Params
+/// - [line]: Raw pin line (optional trailing `\n` stripped).
+///
+/// ## Returns
+/// `#ok(ProofPinLine)` or `#err(ReplayError)`.
+parse_proof_pin(line: Utf8String) -> #ok(ProofPinLine) | #err(ReplayError) {
+  // Strip at most one trailing LF without masking spaces or CR.
+  n = line.byte_len;
+  trimmed = if n > 0 && (line.byte_at(n - 1) else #outOfBounds -> 0) == 10 { line.slice(0, n - 1) } else {
+    line
+  };
+  parts = split_by_byte(trimmed, 32);
+  if parts.len != 3 || (parts[0] else #outOfBounds -> "") != "proof" {
+    #err(#invalidPinFormat("expected `proof <64-lowercase-hex> <pkg>`"))
+  } else {
+    dig_s = parts[1] else #outOfBounds -> "";
+    pkg = parts[2] else #outOfBounds -> "";
+    match parse_lower_digest(dig_s) {
+      #none -> #err(#invalidPinFormat("pin digest must be 64 lowercase hex characters")),
+      #some(digest) -> match validate_package_name(pkg) {
+        #err(e) -> #err(e),
+        #ok -> #ok(ProofPinLine(digest:, package: pkg)),
+      },
+    }
+  }
+}
+
+/// Verifies that [artifact]'s canonical BLAKE3 digest matches [pin_line].
+///
+/// ## Params
+/// - [artifact]: Proof artifact.
+/// - [pin_line]: `zed.pins` `proof <blake3> <pkg>` line.
+///
+/// ## Returns
+/// `#ok(ProofPinLine)` or `#err(ReplayError)`.
+verify_proof_pin(artifact: ZedProofArtifact, pin_line: Utf8String) -> #ok(ProofPinLine)
+  | #err(ReplayError) = match parse_proof_pin(pin_line) {
+  #err(e) -> #err(e),
+  #ok(parsed) -> {
+    // Recompute canonical artifact digest and require exact match.
+    actual = proof_artifact_digest(artifact);
+    if digest_eq(actual, parsed.digest) { #ok(parsed) } else {
+      #err(#pinMismatch(parsed.package, parsed.digest, actual))
+    }
+  },
+};

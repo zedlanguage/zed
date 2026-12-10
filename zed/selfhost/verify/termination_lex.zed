@@ -1,0 +1,363 @@
+//! Acyclicity, Tarjan SCC cycle filtering, and polynomial BKN07 lexicographic ranking verification
+//! (`#paramTuple` and `#swapSum`) with mandatory single-domain enforcement, cross-edge floor consistency, and
+//! Farkas replay on both strict and weak numeric edges.
+//!
+//! Mirrors `crates/zed-verify/src/termination_lex.rs` 1-to-1 using iterative `tarjan_scc` from live
+//! `ds.graph` and `ds.scc`.
+//!
+//! Mirrors: crates/zed-verify/src/termination_lex.rs
+
+import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{fill_bools, node_id, set_bool};
+
+import ds.scc.{tarjan_scc};
+
+import zir.arr.{get_bool, get_int};
+
+import verify.termination.{OptIntVal, LexLevelSpec, TermCallEdge, TerminationSccCert, term_call_edge_default};
+
+import verify.termination_error.{TerminationVerifyError};
+
+import verify.termination_lex_evidence.{
+  LevelDomainState,
+  best_edge_evidence,
+  check_level_domain,
+  compatible_pair,
+  edge_evidence_is_strict,
+  edge_evidence_is_structural,
+  select_best_pair,
+  validate_lex_level,
+  verify_edge_evidence,
+};
+
+import verify.termination_linear_goals.{TermUnitRes};
+
+/// Dense boolean mask and cardinality of call-edge indices eliminated at one level.
+///
+/// ## Fields
+/// - [flags]: boolean mask of length `call_edges.len` (`true` = eliminated).
+/// - [count]: total number of eliminated edges (`0` triggers `#lexNoProgress`).
+local struct ElimSet { flags: [bool], count: int }
+
+/// Result type for per-level ranking checks.
+local type ElimRes = #ok(ElimSet) | #err(TerminationVerifyError);
+
+/// Builds the dense identity index list `[0, 1, ..., n - 1]`.
+///
+/// ## Params
+/// - [n]: number of call edges.
+///
+/// ## Returns
+/// Index array `0..<n`.
+local build_index_range(n: int) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i);
+  }.out
+}
+
+/// Retains strictly those call-edge indices in [active] lying inside a directed cycle (an SCC of size `>= 2`
+/// or a self-loop) via iterative `tarjan_scc`.
+///
+/// Mirrors `crates/zed-verify/src/termination_lex.rs::filter_cyclic_edges`.
+///
+/// ## Params
+/// - [node_count]: number of vertices (`scc.members.len`).
+/// - [call_edges]: full intra-SCC call edge list.
+/// - [active]: active subset of call-edge indices to filter.
+///
+/// ## Returns
+/// Subset of [active] participating in at least one directed cycle.
+filter_cyclic_edges(node_count: int, call_edges: [TermCallEdge], active: [int]) -> [int] {
+  if active.len == 0 { [] } else {
+    // Phase 1: build directed graph over active edges and record direct self-loops.
+    built = loop i {
+      initial .g = digraph_builder_with_nodes(node_count);
+      initial .self_loop = fill_bools(node_count, false);
+      while i < active.len;
+      idx = get_int(active, i, 0);
+      e = call_edges[idx] else #outOfBounds -> term_call_edge_default();
+      if e.caller == e.callee {
+        self_loop' = set_bool(self_loop, e.caller, true);
+      };
+      g' = digraph_builder_add_edge(g, node_id(e.caller), node_id(e.callee));
+    };
+    // Phase 2: compute SCCs via iterative Tarjan and record per-component sizes.
+    scc_res = tarjan_scc(digraph_builder_build(built.g));
+    comp_sizes = loop cid {
+      initial .cs: [int] = [];
+      while cid < scc_res.components.len;
+      comp = scc_res.components[cid] else #outOfBounds -> [];
+      cs' = cs.push(comp.len);
+    }.cs;
+    // Phase 3: retain active edges whose endpoints share a cyclic SCC or self-loop.
+    loop i {
+      initial .out: [int] = [];
+      while i < active.len;
+      idx = get_int(active, i, 0);
+      e = call_edges[idx] else #outOfBounds -> term_call_edge_default();
+      cu = get_int(scc_res.component_of, e.caller, -1);
+      cv = get_int(scc_res.component_of, e.callee, -2);
+      in_cycle = cu >= 0
+        && cu == cv
+        && (get_int(comp_sizes, cu, 0) > 1 || get_bool(built.self_loop, e.caller, false));
+      if in_cycle {
+        out' = out.push(idx);
+      };
+    }.out
+  }
+}
+
+/// Verifies that `scc.call_edges` contains zero directed cycles and zero self-loops.
+///
+/// Mirrors `crates/zed-verify/src/termination_lex.rs::verify_acyclic`.
+///
+/// ## Params
+/// - [scc]: SCC certificate to check for acyclicity.
+///
+/// ## Returns
+/// `#ok` when acyclic, or `#err(#notAcyclic)`.
+verify_acyclic(scc: TerminationSccCert) -> TermUnitRes {
+  active = build_index_range(scc.call_edges.len);
+  cyclic = filter_cyclic_edges(scc.members.len, scc.call_edges, active);
+  if cyclic.len > 0 then #err(#notAcyclic) else #ok
+}
+
+/// Verifies one `#paramTuple` ranking level across all currently active cyclic edges.
+///
+/// Mirrors `crates/zed-verify/src/termination_lex.rs::verify_param_tuple_level`.
+///
+/// ## Params
+/// - [scc]: SCC certificate.
+/// - [level_idx]: zero-based ranking level index.
+/// - [slots]: per-member optional parameter index assignments.
+/// - [active]: active cyclic call-edge indices.
+///
+/// ## Returns
+/// `#ok(ElimSet)` listing strictly decreasing edges, or `#err(TerminationVerifyError)`.
+local verify_param_tuple_level(
+  scc: TerminationSccCert,
+  level_idx: int,
+  slots: [OptIntVal],
+  active: [int],
+) -> ElimRes {
+  def_opt = OptIntVal(has: false, val: 0);
+  st = loop i {
+    initial .flags = fill_bools(scc.call_edges.len, false);
+    initial .count = 0;
+    initial dom = LevelDomainState(has: false, is_structural: false);
+    initial flr = OptIntVal(has: false, val: 0);
+    initial .err: TermUnitRes = #ok;
+    while i < active.len && match err { #ok -> true, #err(_) -> false };
+    edge_idx = get_int(active, i, 0);
+    edge = scc.call_edges[edge_idx] else #outOfBounds -> term_call_edge_default();
+    src_opt = slots[edge.caller] else #outOfBounds -> def_opt;
+    dst_opt = slots[edge.callee] else #outOfBounds -> def_opt;
+    if !src_opt.has || !dst_opt.has {
+      err' = #err(#lexUnrankedEdge(level_idx, edge_idx));
+    } else {
+      ev_opt = best_edge_evidence(edge.edges, src_opt.val, dst_opt.val);
+      if !ev_opt.has {
+        err' = #err(#lexUnrankedEdge(level_idx, edge_idx));
+      } else {
+        ev = ev_opt.val;
+        match check_level_domain(level_idx, edge_idx, edge_evidence_is_structural(ev), dom) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(next_dom) -> {
+            dom' = next_dom;
+            match verify_edge_evidence(level_idx, edge_idx, edge, src_opt.val, dst_opt.val, ev, flr) {
+              #err(e) -> {
+                err' = #err(e);
+              },
+              #ok(next_flr) -> {
+                flr' = next_flr;
+                if edge_evidence_is_strict(ev) && !get_bool(flags, edge_idx, false) {
+                  flags' = set_bool(flags, edge_idx, true);
+                  count' = count + 1;
+                };
+              },
+            };
+          },
+        };
+      };
+    };
+  };
+  match st.err { #err(e) -> #err(e), #ok -> #ok(ElimSet(flags: st.flags, count: st.count)) }
+}
+
+/// Verifies one `#swapSum` ranking level across all currently active cyclic edges.
+///
+/// Mirrors `crates/zed-verify/src/termination_lex.rs::verify_swap_sum_level`.
+///
+/// ## Params
+/// - [scc]: SCC certificate.
+/// - [level_idx]: zero-based ranking level index.
+/// - [member_idx]: target single-function SCC member index.
+/// - [param_a]: first swapped parameter index.
+/// - [param_b]: second swapped parameter index.
+/// - [active]: active cyclic call-edge indices.
+///
+/// ## Returns
+/// `#ok(ElimSet)` listing strictly decreasing edges, or `#err(TerminationVerifyError)`.
+local verify_swap_sum_level(
+  scc: TerminationSccCert,
+  level_idx: int,
+  member_idx: int,
+  param_a: int,
+  param_b: int,
+  active: [int],
+) -> ElimRes {
+  st = loop i {
+    initial .flags = fill_bools(scc.call_edges.len, false);
+    initial .count = 0;
+    initial dom = LevelDomainState(has: false, is_structural: false);
+    initial flr = OptIntVal(has: false, val: 0);
+    initial .err: TermUnitRes = #ok;
+    while i < active.len && match err { #ok -> true, #err(_) -> false };
+    edge_idx = get_int(active, i, 0);
+    edge = scc.call_edges[edge_idx] else #outOfBounds -> term_call_edge_default();
+    if edge.caller != member_idx || edge.callee != member_idx {
+      err' = #err(#lexUnrankedEdge(level_idx, edge_idx));
+    } else {
+      stay = compatible_pair(edge.edges, param_a, param_a, param_b, param_b);
+      swap = compatible_pair(edge.edges, param_a, param_b, param_b, param_a);
+      best = select_best_pair(stay, swap);
+      if !best.has {
+        err' = #err(#lexUnrankedEdge(level_idx, edge_idx));
+      } else {
+        p0 = best.pair.first;
+        p1 = best.pair.second;
+        match check_level_domain(level_idx, edge_idx, edge_evidence_is_structural(p0.ev), dom) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(next_dom) -> {
+            dom' = next_dom;
+            match verify_edge_evidence(level_idx, edge_idx, edge, p0.src, p0.dst, p0.ev, flr) {
+              #err(e) -> {
+                err' = #err(e);
+              },
+              #ok(flr1) -> match verify_edge_evidence(
+                level_idx,
+                edge_idx,
+                edge,
+                p1.src,
+                p1.dst,
+                p1.ev,
+                flr1,
+              ) {
+                #err(e) -> {
+                  err' = #err(e);
+                },
+                #ok(flr2) -> {
+                  flr' = flr2;
+                  strict = edge_evidence_is_strict(p0.ev) || edge_evidence_is_strict(p1.ev);
+                  if strict && !get_bool(flags, edge_idx, false) {
+                    flags' = set_bool(flags, edge_idx, true);
+                    count' = count + 1;
+                  };
+                },
+              },
+            };
+          },
+        };
+      };
+    };
+  };
+  match st.err { #err(e) -> #err(e), #ok -> #ok(ElimSet(flags: st.flags, count: st.count)) }
+}
+
+/// Removes call-edge indices marked in [elim] from [active].
+///
+/// ## Params
+/// - [active]: active call-edge index list.
+/// - [elim]: eliminated boolean mask from one ranking level.
+///
+/// ## Returns
+/// Surviving call-edge indices.
+local retain_uneliminated(active: [int], elim: ElimSet) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < active.len;
+    idx = get_int(active, i, 0);
+    if !get_bool(elim.flags, idx, false) {
+      out' = out.push(idx);
+    };
+  }.out
+}
+
+/// Verifies that [levels] are structurally well-formed and eliminate every directed cycle in `scc.call_edges`
+/// (rejecting acyclic call graphs).
+///
+/// Mirrors `crates/zed-verify/src/termination_lex.rs::verify_lexicographic_rank`.
+///
+/// ## Params
+/// - [scc]: SCC certificate to verify.
+/// - [levels]: ordered BKN07 lexicographic ranking levels.
+///
+/// ## Returns
+/// `#ok` when all cycles are eliminated, or `#err(TerminationVerifyError)`.
+verify_lexicographic_rank(scc: TerminationSccCert, levels: [LexLevelSpec]) -> TermUnitRes {
+  if scc.call_edges.len == 0 { #err(#missingCallEdgesForRecursiveProof) } else if levels.len == 0 {
+    #err(#emptyLexLevels)
+  } else {
+    // Phase 1: structurally validate every level up front (even levels after cycle clear).
+    def_lvl: LexLevelSpec = #paramTuple([]);
+    val_err = loop level_idx {
+      initial .err: TermUnitRes = #ok;
+      while level_idx < levels.len && match err { #ok -> true, #err(_) -> false };
+      lvl: LexLevelSpec = levels[level_idx] else #outOfBounds -> def_lvl;
+      err' = validate_lex_level(scc, level_idx, lvl);
+    }.err;
+    match val_err {
+      #err(e) -> #err(e),
+      #ok -> {
+        // Phase 2: restrict to cyclic edges; reject acyclic call graphs for recursive proof.
+        init_active = filter_cyclic_edges(
+          scc.members.len,
+          scc.call_edges,
+          build_index_range(scc.call_edges.len),
+        );
+        if init_active.len == 0 { #err(#missingCallEdgesForRecursiveProof) } else {
+          // Phase 3: iteratively eliminate strictly decreasing edges and refilter cycles.
+          st = loop level_idx {
+            initial .active = init_active;
+            initial .err: TermUnitRes = #ok;
+            while level_idx < levels.len && active.len > 0 && match err { #ok -> true, #err(_) -> false };
+            lvl: LexLevelSpec = levels[level_idx] else #outOfBounds -> def_lvl;
+            res = match lvl {
+              #paramTuple(slots) -> verify_param_tuple_level(scc, level_idx, slots, active),
+              #swapSum(sw) -> verify_swap_sum_level(
+                scc,
+                level_idx,
+                sw.member_idx,
+                sw.param_a,
+                sw.param_b,
+                active,
+              ),
+            };
+            match res {
+              #err(e) -> {
+                err' = #err(e);
+              },
+              #ok(elim) -> if elim.count == 0 {
+                err' = #err(#lexNoProgress(level_idx));
+              } else {
+                rem = retain_uneliminated(active, elim);
+                active' = filter_cyclic_edges(scc.members.len, scc.call_edges, rem);
+              },
+            };
+          };
+          match st.err {
+            #err(e) -> #err(e),
+            #ok -> if st.active.len > 0 then #err(#lexCycleSurvives) else #ok,
+          }
+        }
+      },
+    }
+  }
+}

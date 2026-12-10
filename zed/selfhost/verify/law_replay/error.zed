@@ -1,0 +1,200 @@
+//! Public context, port-commutation policy, and typed error definitions for independent 28-law structural
+//! replay.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/error.rs
+//!
+//! Preserves every policy variant, fail-closed context builder, and all 17 typed [LawReplayError] rejection
+//! variants 1-to-1.
+
+import intern.interner.{SymId};
+
+import verify.cert.{AlgebraLawId, RewriteRule};
+
+import verify.cert_error.{CertError};
+
+import verify.farkas.{FarkasError};
+
+import zir.error.{ZirError};
+
+/// Default maximum `Theta` body node count eligible for Law 12 unfolding.
+///
+/// Mirrors `DEFAULT_MAX_UNFOLD_NODES` (`16`).
+///
+/// ## Returns
+/// Default unfolding node budget (`16`).
+default_max_unfold_nodes() -> int = 16;
+
+/// Declared commutativity policy for a named port under Law 23 (`#portCommutationBarrier`).
+///
+/// Defaults fail-closed to `[#none]`: port operations never commute unless explicitly authorized inside
+/// [LawReplayContext].
+///
+/// ## Variants
+/// - [#none]: Operations on this port never commute (fail-closed default).
+/// - [#all]: All independent operations on this port commute freely.
+/// - [#interchangeable]: Independent operations commute outside `Theta` loops and are never CSEd.
+/// - [#distinctKeys]: Operations commute only with a proved distinct-key Farkas witness.
+/// - [#keypath]: Operations commute only on statically disjoint keypaths.
+type PortCommutePolicy = #none | #all | #interchangeable | #distinctKeys | #keypath;
+
+/// Maps [policy] to a stable discriminant integer (`0..=4`) for equality and diagnostics.
+///
+/// ## Params
+/// - [policy]: Port commutativity policy.
+///
+/// ## Returns
+/// Discriminant in `0..=4`.
+port_policy_tag(policy: PortCommutePolicy) -> int = match policy {
+  #none -> 0,
+  #all -> 1,
+  #interchangeable -> 2,
+  #distinctKeys -> 3,
+  #keypath -> 4,
+};
+
+/// Tests structural equality between two [PortCommutePolicy] values.
+///
+/// ## Params
+/// - [a]: Left policy.
+/// - [b]: Right policy.
+///
+/// ## Returns
+/// `true` iff both policies denote the same variant.
+port_policy_eq(a: PortCommutePolicy, b: PortCommutePolicy) -> bool = port_policy_tag(a) == port_policy_tag(b);
+
+/// Policy and environment context supplied to the independent law replayer.
+///
+/// Mirrors `LawReplayContext` with explicit per-port permissions keyed by `SymId.raw`.
+///
+/// ## Fields
+/// - [determinism_relaxed]: When `false` (strict default), IEEE-754 float reassociation is forbidden.
+/// - [port_commutativity]: Per-port commutativity map keyed by `SymId.raw` (absent defaults to `#none`).
+/// - [not_found_atom]: Optional interned `#notFound` atom required for Law 19 empty `MapGet` rewrites.
+/// - [max_unfold_nodes]: Maximum `Theta` body node count accepted for Law 12 one-step unfolding.
+struct LawReplayContext {
+  determinism_relaxed: bool,
+  port_commutativity: Map(int, PortCommutePolicy),
+  not_found_atom: #some(SymId) | #none,
+  max_unfold_nodes: int,
+}
+
+/// Constructs the fail-closed strict verification context.
+///
+/// Enforces bit-identical determinism, zero permitted port commutations, no implicit `#notFound` atom, and
+/// `max_unfold_nodes = 16`.
+///
+/// ## Returns
+/// Strict default [LawReplayContext].
+law_replay_context_strict() -> LawReplayContext = LawReplayContext(
+  determinism_relaxed: false,
+  port_commutativity: Map(),
+  not_found_atom: #none,
+  max_unfold_nodes: default_max_unfold_nodes(),
+);
+
+/// Returns an updated [LawReplayContext] authorizing [policy] for [port_sym].
+///
+/// ## Params
+/// - [ctx]: Existing replay context.
+/// - [port_sym]: Interned port symbol.
+/// - [policy]: Authorized [PortCommutePolicy].
+///
+/// ## Returns
+/// Updated [LawReplayContext] with `port_sym.raw -> policy` recorded.
+law_replay_context_with_port_policy(
+  ctx: LawReplayContext,
+  port_sym: SymId,
+  policy: PortCommutePolicy,
+) -> LawReplayContext = ctx with { port_commutativity = ctx.port_commutativity.set(port_sym.raw, policy) };
+
+/// Returns an updated [LawReplayContext] setting the interned `#notFound` atom.
+///
+/// ## Params
+/// - [ctx]: Existing replay context.
+/// - [atom]: Interned `#notFound` symbol for Law 19 empty map lookups.
+///
+/// ## Returns
+/// Updated [LawReplayContext] with `not_found_atom = #some(atom)`.
+law_replay_context_with_not_found_atom(ctx: LawReplayContext, atom: SymId) -> LawReplayContext = ctx with {
+  not_found_atom = #some(atom),
+};
+
+/// Returns an updated [LawReplayContext] toggling IEEE-754 float reassociation permission.
+///
+/// ## Params
+/// - [ctx]: Existing replay context.
+/// - [relaxed]: `true` to permit relaxed float reassociation, `false` for strict determinism.
+///
+/// ## Returns
+/// Updated [LawReplayContext].
+law_replay_context_with_determinism_relaxed(
+  ctx: LawReplayContext,
+  relaxed: bool,
+) -> LawReplayContext = ctx with { determinism_relaxed = relaxed };
+
+/// Returns an updated [LawReplayContext] setting the Law 12 `Theta` unfolding node cap.
+///
+/// ## Params
+/// - [ctx]: Existing replay context.
+/// - [max_nodes]: Maximum body node count permitted for one-step unfolding.
+///
+/// ## Returns
+/// Updated [LawReplayContext].
+law_replay_context_with_max_unfold_nodes(
+  ctx: LawReplayContext,
+  max_nodes: int,
+) -> LawReplayContext = ctx with { max_unfold_nodes = max_nodes };
+
+/// Looks up the authorized [PortCommutePolicy] for [port_sym], failing closed to `#none`.
+///
+/// ## Params
+/// - [ctx]: Active replay context.
+/// - [port_sym]: Interned port symbol to query.
+///
+/// ## Returns
+/// Authorized [PortCommutePolicy], or `[#none]` when [port_sym] is absent.
+law_replay_context_port_policy(ctx: LawReplayContext, port_sym: SymId) -> PortCommutePolicy {
+  // An absent port fails closed to `#none`.
+  policy = ctx.port_commutativity.get(port_sym.raw) else #notFound -> #none;
+  policy
+}
+
+/// Rejection reasons of the independent 28-law structural replay verifier.
+///
+/// Mirrors all 17 variants of `zed_verify::law_replay::LawReplayError`.
+///
+/// ## Variants
+/// - [#invalidBeforeZir]: `(source)` input `before` module failed ZIR validation.
+/// - [#invalidAfterZir]: `(source)` output `after` module failed ZIR validation.
+/// - [#invalidReplayedZir]: `(step, source)` replayed module at `step` failed ZIR validation.
+/// - [#invalidCert]: `(source)` certificate failed structural validation or hash chaining.
+/// - [#beforeHashMismatch]: `(step)` `before` module digest disagrees with certificate step.
+/// - [#afterHashMismatch]: `(step)` `after` module digest disagrees with certificate step.
+/// - [#traceLengthMismatch]: `(expected, found)` trace snapshot count disagrees with step count.
+/// - [#unsupportedJustification]: `(step, rule)` non-law justification supplied to law replayer.
+/// - [#emptyMatchedNodes]: `(step)` step declares an empty matched node list.
+/// - [#unsortedMatchedNodes]: `(step)` matched node IDs are not strictly ascending.
+/// - [#matchedNodeOutOfBounds]: `(step, node, node_count)` matched node ID outside live range.
+/// - [#sideConditionFailed]: `(step, law_id, node)` matched node failed law side conditions.
+/// - [#invalidLinearWitness]: `(step, source)` embedded Farkas witness failed replay.
+/// - [#missingLinearWitness]: `(step, law_id)` required Farkas witness was omitted.
+/// - [#linearWitnessMismatch]: `(step, law_id)` witness does not match required obligation.
+/// - [#replayHashMismatch]: `(step, law_id)` replayed digest disagrees with `step.after`.
+/// - [#forgedUniqueAlias]: `(step, value)` output retains conflicting multi-use `#unique` alias.
+type LawReplayError = #invalidBeforeZir(ZirError)
+  | #invalidAfterZir(ZirError)
+  | #invalidReplayedZir(int, ZirError)
+  | #invalidCert(CertError)
+  | #beforeHashMismatch(int)
+  | #afterHashMismatch(int)
+  | #traceLengthMismatch(int, int)
+  | #unsupportedJustification(int, RewriteRule)
+  | #emptyMatchedNodes(int)
+  | #unsortedMatchedNodes(int)
+  | #matchedNodeOutOfBounds(int, int, int)
+  | #sideConditionFailed(int, AlgebraLawId, int)
+  | #invalidLinearWitness(int, FarkasError)
+  | #missingLinearWitness(int, AlgebraLawId)
+  | #linearWitnessMismatch(int, AlgebraLawId)
+  | #replayHashMismatch(int, AlgebraLawId)
+  | #forgedUniqueAlias(int, int);

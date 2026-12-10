@@ -1,0 +1,414 @@
+//! Canonical two-phase Value-Hole TRMC stage-fusion emitter for independent TCB replay of `#trmcStageFuse`.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_emit_rec.rs
+
+import span.types.{span_synthetic};
+
+import verify.fuse_check.zir_eq.{region_empty};
+
+import verify.rec_fuse_check_builder.{
+  VerifyCloneScratch,
+  VerifyEmitter,
+  emitter_create_region,
+  emitter_emit_const,
+  emitter_emit_gamma,
+  emitter_emit_prim,
+  emitter_emit_theta,
+  emitter_map_val,
+  emitter_set_region_results,
+  scratch_set_n,
+  scratch_set_v,
+};
+
+import verify.rec_fuse_check_emit.{
+  clone_node_iterative,
+  edge_fact_or_default,
+  map_vals_list,
+  node_inputs_or_empty,
+  node_outputs_or_empty,
+  topo_nodes,
+};
+
+import verify.rec_fuse_check_precond.{TrmcStagePlan};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Header values built for Phase 1 of Value-Hole TRMC stage fusion.
+local struct TrmcStageHeader {
+  k: int,
+  extra_m: int,
+  inits: [ValueId],
+  theta_facts: [EdgeFact],
+  stage1_params: [ValueId],
+}
+
+/// Appends every element of [src] onto [dst].
+local append_ints(dst: [int], src: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = acc.push(get_int(src, i, 0));
+}.acc;
+
+/// Appends [ParamSpec] entries for [facts] onto [dst].
+local append_fact_specs(dst: [ParamSpec], facts: [EdgeFact]) -> [ParamSpec] = loop i {
+  initial .acc = dst;
+  while i < facts.len;
+  acc' = acc.push(param_spec_new(facts[i] else #outOfBounds -> edge_fact_unknown()));
+}.acc;
+
+/// Maps each `ValueId` in [vals] to a `ParamSpec` carrying its [EdgeFact] from [m].
+local specs_from_vals(m: ZirModule, vals: [ValueId]) -> [ParamSpec] = loop i {
+  initial .acc: [ParamSpec] = [];
+  while i < vals.len;
+  acc' = acc.push(param_spec_new(edge_fact_or_default(m, get_int(vals, i, -1))));
+}.acc;
+
+/// Builds Phase-1 initial values (`stage1_ins`, `stage2_extra_ins`, `[]`, `()`) and `Theta` edge facts.
+local build_trmc_stage_header(
+  m: ZirModule,
+  em: VerifyEmitter,
+  dst_r: RegionId,
+  plan: TrmcStagePlan,
+  frames_fact: EdgeFact,
+  sc: VerifyCloneScratch,
+) -> (VerifyEmitter, TrmcStageHeader) {
+  sp = span_synthetic();
+  st1_ins = node_inputs_or_empty(m, plan.stage1_call);
+  st2_ins = node_inputs_or_empty(m, plan.stage2_call);
+  k = st1_ins.len;
+  extra_m = if st2_ins.len > 0 then st2_ins.len - 1 else 0;
+  base_fact = edge_fact_typed(#unknown);
+  (e1, _fn, init_frames) = emitter_emit_prim(em, dst_r, #arrayMake, [], frames_fact, sp);
+  (e2, _bn, init_base) = emitter_emit_const(e1, dst_r, #unit, base_fact, sp);
+  st2_tail = if st2_ins.len > 1 then slice_ints(st2_ins, 1, extra_m) else [];
+  (e3, mapped1) = map_vals_list(e2, sc.vmap, st1_ins);
+  (e4, mapped2) = map_vals_list(e3, sc.vmap, st2_tail);
+  inits = append_ints(mapped1, mapped2).push(init_frames).push(init_base);
+  stage1_params = (m.regions[plan.stage1.body] else #outOfBounds -> region_empty()).params;
+  stage2_params = (m.regions[plan.stage2.trmc.body] else #outOfBounds -> region_empty()).params;
+  stage2_tail = if stage2_params.len > 1 then slice_ints(stage2_params, 1, stage2_params.len - 1) else [];
+  all_ps = append_ints(stage1_params, stage2_tail);
+  theta_facts = loop i {
+    initial .acc: [EdgeFact] = [];
+    while i < all_ps.len;
+    acc' = acc.push(edge_fact_or_default(m, get_int(all_ps, i, -1)));
+  }.acc
+    .push(frames_fact)
+    .push(base_fact);
+  (e4, TrmcStageHeader(k:, extra_m:, inits:, theta_facts:, stage1_params:))
+}
+
+/// Emits the fused TRMC Phase-1 base branch.
+local emit_trmc_stage_base_br(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  em: VerifyEmitter,
+  g_specs: [ParamSpec],
+  fwd_len: int,
+  k: int,
+  extra_m: int,
+  plan: TrmcStagePlan,
+  sc: VerifyCloneScratch,
+) -> (VerifyEmitter, RegionId, VerifyCloneScratch) {
+  sp = span_synthetic();
+  (e1, nb, bp) = emitter_create_region(em, #gammaBranch, g_specs);
+  ex_ps = plan.stage2.base_extra_params;
+  bind_m = if ex_ps.len < extra_m then ex_ps.len else extra_m;
+  sc1 = loop i {
+    initial .cs = sc;
+    while i < bind_m;
+    cs' = scratch_set_v(cs, get_int(ex_ps, i, -1), get_int(bp, fwd_len + k + i, 0));
+  }.cs;
+  b_nodes = topo_nodes(region_orders, plan.stage2.trmc.base_br);
+  cloned = loop i {
+    initial .ce = e1;
+    initial .cs = sc1;
+    while i < b_nodes.len;
+    (e2, sc2) = clone_node_iterative(m, region_orders, ce, nb, get_int(b_nodes, i, -1), cs);
+    ce' = e2;
+    cs' = sc2;
+  };
+  base_reg = m.regions[plan.stage2.trmc.base_br] else #outOfBounds -> region_empty();
+  (e3, base_res) = emitter_map_val(cloned.ce, cloned.cs.vmap, get_int(base_reg.results, 0, 0));
+  (e4, _cn, cont_f) = emitter_emit_const(e3, nb, #bool(false), edge_fact_typed(#bool), sp);
+  b_res = append_ints([cont_f], slice_ints(bp, fwd_len, k + extra_m))
+    .push(get_int(bp, fwd_len + k + extra_m, 0))
+    .push(base_res);
+  e5 = emitter_set_region_results(e4, nb, b_res);
+  (e5, nb, cloned.cs)
+}
+
+/// Clones stage-2 recursive branch nodes excluding unpacked head/tail/self-call/ctor nodes.
+local clone_stage2_rec_nodes(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  em: VerifyEmitter,
+  nr: RegionId,
+  plan: TrmcStagePlan,
+  sc: VerifyCloneScratch,
+) -> (VerifyEmitter, VerifyCloneScratch) {
+  r2_nodes = topo_nodes(region_orders, plan.stage2.trmc.rec_br);
+  res = loop i {
+    initial .ce = em;
+    initial .cs = sc;
+    while i < r2_nodes.len;
+    nid = get_int(r2_nodes, i, -1);
+    if nid != plan.stage2.hd_node
+      && nid != plan.stage2.tl_node
+      && nid != plan.stage2.trmc.call_node
+      && nid != plan.stage2.trmc.ctor_node {
+      (e1, sc1) = clone_node_iterative(m, region_orders, ce, nr, nid, cs);
+      ce' = e1;
+      cs' = sc1;
+    };
+  };
+  (res.ce, res.cs)
+}
+
+/// Emits the fused TRMC Phase-1 recursive branch pushing each transformed element into `frames`.
+local emit_trmc_stage_rec_br(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  em: VerifyEmitter,
+  g_specs: [ParamSpec],
+  frames_fact: EdgeFact,
+  fwd_len: int,
+  k: int,
+  extra_m: int,
+  plan: TrmcStagePlan,
+  sc: VerifyCloneScratch,
+) -> (VerifyEmitter, RegionId, VerifyCloneScratch) {
+  sp = span_synthetic();
+  (e1, nr, rp) = emitter_create_region(em, #gammaBranch, g_specs);
+  orig_r1 = m.regions[plan.stage1.rec_br] else #outOfBounds -> region_empty();
+  p1_len = if orig_r1.params.len < fwd_len then orig_r1.params.len else fwd_len;
+  sc1 = loop i {
+    initial .cs = sc;
+    while i < p1_len;
+    cs' = scratch_set_v(cs, get_int(orig_r1.params, i, -1), get_int(rp, i, 0));
+  }.cs;
+  r1_nodes = topo_nodes(region_orders, plan.stage1.rec_br);
+  after1 = loop i {
+    initial .ce = e1;
+    initial .cs = sc1;
+    while i < r1_nodes.len;
+    nid = get_int(r1_nodes, i, -1);
+    if nid != plan.stage1.call_node && nid != plan.stage1.ctor_node {
+      (e2, sc2) = clone_node_iterative(m, region_orders, ce, nr, nid, cs);
+      ce' = e2;
+      cs' = sc2;
+    };
+  };
+  (e3, elem1) = emitter_map_val(
+    after1.ce,
+    after1.cs.vmap,
+    get_int(node_inputs_or_empty(m, plan.stage1.ctor_node), 0, -1),
+  );
+  (e4, next_st1) = map_vals_list(e3, after1.cs.vmap, node_inputs_or_empty(m, plan.stage1.call_node));
+  sc2 = scratch_set_v(after1.cs, plan.stage2.hd_val, elem1);
+  ex_ps = plan.stage2.rec_extra_params;
+  bind_m = if ex_ps.len < extra_m then ex_ps.len else extra_m;
+  sc3 = loop i {
+    initial .cs = sc2;
+    while i < bind_m;
+    cs' = scratch_set_v(cs, get_int(ex_ps, i, -1), get_int(rp, fwd_len + k + i, 0));
+  }.cs;
+  (e5, sc4) = clone_stage2_rec_nodes(m, region_orders, e4, nr, plan, sc3);
+  (e6, elem2) = emitter_map_val(
+    e5,
+    sc4.vmap,
+    get_int(node_inputs_or_empty(m, plan.stage2.trmc.ctor_node), 0, -1),
+  );
+  (e7, _pn, next_frames) = emitter_emit_prim(
+    e6,
+    nr,
+    #arrayPush,
+    [get_int(rp, fwd_len + k + extra_m, 0), elem2],
+    frames_fact,
+    sp,
+  );
+  (e8, _cn, cont_t) = emitter_emit_const(e7, nr, #bool(true), edge_fact_typed(#bool), sp);
+  r_res = append_ints(append_ints([cont_t], next_st1), slice_ints(rp, fwd_len + k, extra_m))
+    .push(next_frames)
+    .push(get_int(rp, fwd_len + k + extra_m + 1, 0));
+  e9 = emitter_set_region_results(e8, nr, r_res);
+  (e9, nr, sc4)
+}
+
+/// Emits the composed stage1->stage2 `Gamma` inside Phase-1 `ThetaBody`.
+local emit_trmc_stage_gamma(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  em: VerifyEmitter,
+  tb1: RegionId,
+  tp1: [ValueId],
+  theta_facts: [EdgeFact],
+  frames_fact: EdgeFact,
+  k: int,
+  extra_m: int,
+  plan: TrmcStagePlan,
+  sc: VerifyCloneScratch,
+) -> (VerifyEmitter, [ValueId], VerifyCloneScratch) {
+  g1_ins = node_inputs_or_empty(m, plan.stage1.gamma_node);
+  (e1, mapped_pred) = emitter_map_val(em, sc.vmap, get_int(g1_ins, 0, -1));
+  g1_tail = if g1_ins.len > 1 then slice_ints(g1_ins, 1, g1_ins.len - 1) else [];
+  (e2, mapped_fwds) = map_vals_list(e1, sc.vmap, g1_tail);
+  fwd_len = mapped_fwds.len;
+  g_fwds = append_ints(mapped_fwds, tp1);
+  g_specs = append_fact_specs(specs_from_vals(m, g1_tail), theta_facts);
+  g_facts = loop i {
+    initial .acc: [EdgeFact] = [edge_fact_typed(#bool)];
+    while i < theta_facts.len;
+    acc' = acc.push(theta_facts[i] else #outOfBounds -> edge_fact_unknown());
+  }.acc;
+  (e3, base_r, sc1) = emit_trmc_stage_base_br(m, region_orders, e2, g_specs, fwd_len, k, extra_m, plan, sc);
+  (e4, rec_r, sc2) = emit_trmc_stage_rec_br(
+    m,
+    region_orders,
+    e3,
+    g_specs,
+    frames_fact,
+    fwd_len,
+    k,
+    extra_m,
+    plan,
+    sc1,
+  );
+  built_brs = if plan.stage1.base_bi == 0 then [base_r, rec_r] else [rec_r, base_r];
+  (e5, _gn, g_outs) = emitter_emit_gamma(e4, tb1, mapped_pred, g_fwds, built_brs, g_facts, span_synthetic());
+  (e5, g_outs, sc2)
+}
+
+/// Emits Phase 2: reverse-fills the final cons-list from `final_frames` onto `final_base`.
+local emit_trmc_phase2_list(
+  em: VerifyEmitter,
+  dst_r: RegionId,
+  final_frames: ValueId,
+  final_base: ValueId,
+  ret_fact: EdgeFact,
+) -> (VerifyEmitter, ValueId) {
+  sp = span_synthetic();
+  f_int = edge_fact_typed(#int);
+  f_bool = edge_fact_typed(#bool);
+  frames_fact = edge_fact_typed(#array(#unknown));
+  base_fact = edge_fact_typed(#unknown);
+  (e1, _ln, flen) = emitter_emit_prim(em, dst_r, #arrayLen, [final_frames], f_int, sp);
+  (e2, _zn, zero) = emitter_emit_const(e1, dst_r, #int(0), f_int, sp);
+  (e3, _hn, has_frames) = emitter_emit_prim(e2, dst_r, #gt, [flen, zero], f_bool, sp);
+  br_specs = [param_spec_new(frames_fact), param_spec_new(base_fact), param_spec_new(f_int)];
+  (e4, empty_br, ep) = emitter_create_region(e3, #gammaBranch, br_specs);
+  e5 = emitter_set_region_results(e4, empty_br, [get_int(ep, 1, 0)]);
+  (e6, fill_br, fp) = emitter_create_region(e5, #gammaBranch, br_specs);
+  (e7, _o1, one_f) = emitter_emit_const(e6, fill_br, #int(1), f_int, sp);
+  (e8, _s1, start_idx) = emitter_emit_prim(e7, fill_br, #sub, [get_int(fp, 2, 0), one_f], f_int, sp);
+  (e9, tb2, tp2) = emitter_create_region(e8, #thetaBody, [param_spec_new(f_int), param_spec_new(base_fact)]);
+  (e10, _eg, elem) = emitter_emit_prim(
+    e9,
+    tb2,
+    #arrayGet,
+    [get_int(fp, 0, 0), get_int(tp2, 0, 0)],
+    base_fact,
+    sp,
+  );
+  (e11, _cm, cell) = emitter_emit_prim(e10, tb2, #tupleMake, [elem, get_int(tp2, 1, 0)], ret_fact, sp);
+  (e12, _o2, one_t) = emitter_emit_const(e11, tb2, #int(1), f_int, sp);
+  (e13, _ni, next_idx) = emitter_emit_prim(e12, tb2, #sub, [get_int(tp2, 0, 0), one_t], f_int, sp);
+  (e14, _zt, z_t) = emitter_emit_const(e13, tb2, #int(0), f_int, sp);
+  (e15, _c2, cont2) = emitter_emit_prim(e14, tb2, #ge, [next_idx, z_t], f_bool, sp);
+  e16 = emitter_set_region_results(e15, tb2, [cont2, next_idx, cell]);
+  (e17, _t2, t2_outs) = emitter_emit_theta(
+    e16,
+    fill_br,
+    tb2,
+    [start_idx, get_int(fp, 1, 0)],
+    [f_int, base_fact],
+    sp,
+  );
+  e18 = emitter_set_region_results(e17, fill_br, [get_int(t2_outs, 1, 0)]);
+  (e19, _gn, g_outs) = emitter_emit_gamma(
+    e18,
+    dst_r,
+    has_frames,
+    [final_frames, final_base, flen],
+    [empty_br, fill_br],
+    [ret_fact],
+    sp,
+  );
+  (e19, get_int(g_outs, 0, 0))
+}
+
+/// Emits the fused two-phase Value-Hole TRMC `Theta` loop replacing `(stage1_call, stage2_call)`.
+///
+/// Mirrors `rec_fuse_check_emit_rec::emit_fused_trmc_stage`.
+emit_fused_trmc_stage(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  em: VerifyEmitter,
+  dst_r: RegionId,
+  plan: TrmcStagePlan,
+  sc: VerifyCloneScratch,
+) -> (VerifyEmitter, NodeId, VerifyCloneScratch) {
+  sp = span_synthetic();
+  frames_fact = edge_fact_typed(#array(#unknown));
+  (e1, hdr) = build_trmc_stage_header(m, em, dst_r, plan, frames_fact, sc);
+  theta_specs = append_fact_specs([], hdr.theta_facts);
+  (e2, tb1, tp1) = emitter_create_region(e1, #thetaBody, theta_specs);
+  bind_k = if hdr.stage1_params.len < hdr.k then hdr.stage1_params.len else hdr.k;
+  sc1 = loop i {
+    initial .cs = sc;
+    while i < bind_k;
+    cs' = scratch_set_v(cs, get_int(hdr.stage1_params, i, -1), get_int(tp1, i, 0));
+  }.cs;
+  b_nodes = topo_nodes(region_orders, plan.stage1.body);
+  pre = loop i {
+    initial .ce = e2;
+    initial .cs = sc1;
+    initial .stop = false;
+    while i < b_nodes.len && !stop;
+    nid = get_int(b_nodes, i, -1);
+    if nid == plan.stage1.gamma_node {
+      stop' = true;
+    } else {
+      (e3, sc2) = clone_node_iterative(m, region_orders, ce, tb1, nid, cs);
+      ce' = e3;
+      cs' = sc2;
+    };
+  };
+  (e4, g_outs, sc3) = emit_trmc_stage_gamma(
+    m,
+    region_orders,
+    pre.ce,
+    tb1,
+    tp1,
+    hdr.theta_facts,
+    frames_fact,
+    hdr.k,
+    hdr.extra_m,
+    plan,
+    pre.cs,
+  );
+  e5 = emitter_set_region_results(e4, tb1, g_outs);
+  (e6, theta1_nid, theta1_outs) = emitter_emit_theta(e5, dst_r, tb1, hdr.inits, hdr.theta_facts, sp);
+  st2_outs = node_outputs_or_empty(m, plan.stage2_call);
+  ret_fact = if st2_outs.len > 0 { edge_fact_or_default(m, get_int(st2_outs, 0, -1)) } else {
+    edge_fact_unknown()
+  };
+  (e7, final_out) = emit_trmc_phase2_list(
+    e6,
+    dst_r,
+    get_int(theta1_outs, hdr.k + hdr.extra_m, 0),
+    get_int(theta1_outs, hdr.k + hdr.extra_m + 1, 0),
+    ret_fact,
+  );
+  sc4 = if st2_outs.len > 0 then scratch_set_v(sc3, get_int(st2_outs, 0, -1), final_out) else sc3;
+  sc5 = scratch_set_n(sc4, plan.stage2_call, theta1_nid);
+  (e7, theta1_nid, sc5)
+}

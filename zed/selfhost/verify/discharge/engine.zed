@@ -1,0 +1,367 @@
+//! Top-level spec-fixed nine-rung obligation discharge orchestrator and `ZedProofArtifact` witness hook
+//! (`design/04-06 §3 & §4.3`).
+//!
+//! Mirrors: crates/zed-verify/src/discharge/engine.rs 1-to-1. Enforces every normative ladder invariant:
+//! - Any refutation at rungs 1–7 halts rungs 1–7 immediately with a concrete witness.
+//! - Proof grade halts rungs 1–7 immediately.
+//! - Rung 2 falls back to Omega/Presburger via `prove_presburger_with_kernel` on all-integer binders.
+//! - A written or pinned Rung 8 `ProofTerm` is ALWAYS validated via `run_rung8` even when an earlier rung
+//!   already achieved proof grade (preventing stale proofs).
+//! - Witness artifacts are packaged for both verified Rung 2 Omega witnesses and verified Rung 8 proofs.
+//! - Rung 9 records orthogonal `@assume` waivers beside the highest achieved grade, flagging
+//!   `unneeded_waiver = true` on already-proved obligations and NEVER excusing any refutation.
+
+import hash.digest.{Digest};
+
+import intern.interner.{SymId, sym_id};
+
+import verify.discharge.expr_util.{ProvedOutcome, RungOutcome, combine_premises_goal};
+
+import verify.discharge.lattice.{obligation_grade_is_proof, obligation_grade_rank};
+
+import verify.discharge.rung1.{run_rung1};
+
+import verify.discharge.rung2.{run_rung2};
+
+import verify.discharge.rung3.{run_rung3};
+
+import verify.discharge.rung4_5.{run_rung4};
+
+import verify.discharge.rung5.{run_rung5};
+
+import verify.discharge.rung6_9.{run_rung6, run_rung7, run_rung8};
+
+import verify.discharge.types.{
+  CounterexampleWitness,
+  DischargeConfig,
+  DischargeRequest,
+  ObligationBinder,
+  RungId,
+  SymValBinding,
+};
+
+import verify.discharge.verdict.{
+  DischargeVerdict,
+  OptZedProofArtifact,
+  compute_obligation_digest,
+  verdict_is_proved,
+  verdict_is_refuted,
+  verdict_rung8_failed,
+};
+
+import verify.grade.{grade_rank};
+
+import verify.proof_kernel.codec.{encode_proof_term};
+
+import verify.proof_kernel.context.{law_context_new, theorem_digest};
+
+import verify.proof_kernel.hash.{expr_digest};
+
+import verify.proof_replay.cache_key.{proof_artifact_build, proof_cache_key_new};
+
+import verify.proof_replay.types.{ReplayError, proof_kernel_version, witness_block_new};
+
+import verify.tactics.kernel_bridge.{prove_presburger_with_kernel};
+
+import zir.arr.{get_int};
+
+/// Result of [build_witness_artifact].
+///
+/// ## Variants
+/// - [#bwaOk(OptZedProofArtifact)]: sealed artifact for Rung 2 Omega or Rung 8, or `#zpaNone`.
+/// - [#bwaErr(ReplayError)]: artifact validation error.
+type BuildArtifactRes = #bwaOk(OptZedProofArtifact) | #bwaErr(ReplayError);
+
+/// Runs the Omega/Presburger linear integer decision fallback at Rung 2 (`run_omega`).
+///
+/// Invokes `prove_presburger_with_kernel` when every binder has unbounded `#bdInt` domain, sealing the kernel
+/// theorem and attaching its `ProofTerm` witness on proof or emitting a Rung 2 counterexample on refutation.
+///
+/// ## Params
+/// - [req]: discharge request.
+/// - [config]: discharge configuration supplying `omega_budget`.
+///
+/// ## Returns
+/// `#roProved`, `#roRefuted`, or `#roOpen`.
+local run_omega(req: DischargeRequest, config: DischargeConfig) -> RungOutcome {
+  def_b = ObligationBinder(var: sym_id(0), domain: #bdBool, explicit_bmc_bound: #bmcNone);
+  all_int = loop i {
+    initial .ok = true;
+    while ok && i < req.binders.len;
+    b = req.binders[i] else #outOfBounds -> def_b;
+    ok' = b.domain is #bdInt;
+  }.ok;
+  if req.binders.len == 0 || !all_int { #roOpen } else {
+    vars = loop i {
+      initial .out: [SymId] = [];
+      while i < req.binders.len;
+      b = req.binders[i] else #outOfBounds -> def_b;
+      out' = out.push(b.var);
+    }.out;
+    ctx = match req.law_ctx { #lcSome(c) -> c, #lcNone -> law_context_new() };
+    match prove_presburger_with_kernel(ctx, vars, req.premises, req.goal, config.omega_budget) {
+      #ok(outcome) -> match outcome {
+        #proved(theorem, proof_term, _) -> #roProved(
+          ProvedOutcome(grade: #ogProved(theorem_digest(theorem)), witness: #ptSome(proof_term)),
+        ),
+        #counterexample(assignment) -> {
+          lim = if vars.len < assignment.len then vars.len else assignment.len;
+          bindings = loop i {
+            initial .out: [SymValBinding] = [];
+            while i < lim;
+            v = vars[i] else #outOfBounds -> sym_id(0);
+            n = get_int(assignment, i, 0);
+            out' = out.push(SymValBinding(var: v, val: #int(n)));
+          }.out;
+          #roRefuted(
+            CounterexampleWitness(
+              rung: #rung2,
+              bindings:,
+              shrink_steps: 0,
+              detail: "integer assignment refutes the linear obligation",
+            ),
+          )
+        },
+        #refused(_) -> #roOpen,
+      },
+      #err(_) -> #roOpen,
+    }
+  }
+}
+
+/// Dispatches one of the first seven ladder rungs (`idx` in `0..=6`) over [req].
+///
+/// ## Params
+/// - [idx]: zero-based ladder index (`0 -> #rung1`, ..., `6 -> #rung7`).
+/// - [req]: discharge request.
+/// - [config]: discharge configuration.
+/// - [obligation_digest]: precomputed obligation content digest.
+///
+/// ## Returns
+/// Dot-exposed `.rung` identifier and `.outcome` from that rung.
+local invoke_rung_step(idx: int, req: DischargeRequest, config: DischargeConfig, obligation_digest: Digest) {
+  if idx == 0 {
+    .rung = #rung1;
+    .outcome = run_rung1(req.binders, req.premises, req.goal, req.parametric_naturality_safe, config);
+  } else if idx == 1 {
+    .rung = #rung2;
+    r2 = run_rung2(req.binders, req.premises, req.goal, config);
+    .outcome = if r2 is #roOpen then run_omega(req, config) else r2;
+  } else if idx == 2 {
+    .rung = #rung3;
+    .outcome = run_rung3(req.binders, req.premises, req.goal, req.rewrite_laws, config);
+  } else if idx == 3 {
+    .rung = #rung4;
+    .outcome = run_rung4(req.binders, req.premises, req.goal, req.induction_hint, req.rewrite_laws, config);
+  } else if idx == 4 {
+    .rung = #rung5;
+    .outcome = run_rung5(req.binders, req.premises, req.goal, req.decision_list, req.rewrite_laws, config);
+  } else if idx == 5 {
+    .rung = #rung6;
+    .outcome = run_rung6(req.binders, req.premises, req.goal, req.parametric_naturality_safe, config);
+  } else {
+    .rung = #rung7;
+    .outcome = run_rung7(
+      obligation_digest,
+      req.binders,
+      req.premises,
+      req.goal,
+      req.parametric_naturality_safe,
+      config,
+    );
+  }
+}
+
+/// Applies a `#roProved` outcome onto [v], upgrading grade/rung if strictly higher rank.
+///
+/// ## Params
+/// - [v]: verdict prior to this rung.
+/// - [rung]: rung identifier that produced the outcome.
+/// - [rungs_next]: updated `rungs_attempted` list.
+/// - [po]: proved outcome payload.
+///
+/// ## Returns
+/// Dot-exposed `.verdict` and `.halted` flag.
+local apply_proved_outcome(v: DischargeVerdict, rung: RungId, rungs_next: [RungId], po: ProvedOutcome) {
+  stronger = obligation_grade_rank(po.grade) > obligation_grade_rank(v.grade);
+  next_grade = if stronger then po.grade else v.grade;
+  next_rung = if stronger then #ridSome(rung) else v.achieved_rung;
+  next_wt = match po.witness { #ptSome(_) -> po.witness, #ptNone -> v.witness_term };
+  .verdict = v with {
+    grade = next_grade,
+    achieved_rung = next_rung,
+    rungs_attempted = rungs_next,
+    witness_term = next_wt,
+  };
+  .halted = obligation_grade_is_proof(next_grade);
+}
+
+/// Applies one rung [outcome] onto [v], returning updated `.verdict` and `.halted` flag.
+///
+/// ## Params
+/// - [v]: verdict prior to this rung.
+/// - [rung]: rung identifier just executed.
+/// - [outcome]: outcome returned by [rung].
+///
+/// ## Returns
+/// Dot-exposed `.verdict` and `.halted` flag.
+local apply_rung_outcome(v: DischargeVerdict, rung: RungId, outcome: RungOutcome) {
+  rungs_next = v.rungs_attempted.push(rung);
+  // Every arm records the rung as attempted; only proofs and refutations can halt the ladder.
+  match outcome {
+    #roProved(po) -> {
+      p = apply_proved_outcome(v, rung, rungs_next, po);
+      .verdict = p.verdict;
+      .halted = p.halted;
+    },
+    #roRefuted(ce) -> {
+      .verdict = v with { rungs_attempted = rungs_next, refutation = #ceSome(ce) };
+      .halted = true;
+    },
+    #roRefused(refusal) -> {
+      .verdict = v with { rungs_attempted = rungs_next, refusal = #srSome(refusal) };
+      .halted = false;
+    },
+    #roOpen -> {
+      .verdict = v with { rungs_attempted = rungs_next };
+      .halted = false;
+    },
+  }
+}
+
+/// Executes rungs 1 through 7 sequentially, halting on proof grade or refutation.
+///
+/// Mirrors `engine.rs::run_rungs_1_to_7` 1-to-1.
+///
+/// ## Params
+/// - [req]: discharge request.
+/// - [config]: discharge configuration.
+/// - [init_verdict]: freshly initialized verdict with `obligation_digest`.
+///
+/// ## Returns
+/// Updated [DischargeVerdict] after rungs 1..7 complete or halt.
+local run_rungs_1_to_7(
+  req: DischargeRequest,
+  config: DischargeConfig,
+  init_verdict: DischargeVerdict,
+) -> DischargeVerdict {
+  loop idx {
+    initial .v: DischargeVerdict = init_verdict;
+    initial halted = false;
+    while !halted && idx < 7;
+    step = invoke_rung_step(idx, req, config, v.obligation_digest);
+    next = apply_rung_outcome(v, step.rung, step.outcome);
+    v' = next.verdict;
+    halted' = next.halted;
+  }.v
+}
+
+/// Packages a verified Omega (Rung 2) or written kernel (Rung 8) witness for replay (`design/04-06 §4.3`).
+///
+/// Mirrors `engine.rs::build_witness_artifact` 1-to-1.
+///
+/// ## Params
+/// - [verdict]: completed or post-Rung-8 discharge verdict.
+/// - [req]: originating discharge request.
+///
+/// ## Returns
+/// `#bwaOk(#zpaSome(artifact))`, `#bwaOk(#zpaNone)`, or `#bwaErr(error)`.
+build_witness_artifact(verdict: DischargeVerdict, req: DischargeRequest) -> BuildArtifactRes {
+  r8_ok = match verdict.rung8_verified { #r8Ok(_) -> true, _ -> false };
+  r2_ok = match verdict.achieved_rung { #ridSome(r) -> r is #rung2, #ridNone -> false };
+  if !verdict_is_proved(verdict) || !(r8_ok || r2_ok) { #bwaOk(#zpaNone) } else {
+    match verdict.witness_term {
+      #ptNone -> #bwaOk(#zpaNone),
+      #ptSome(term) -> {
+        full_goal = combine_premises_goal(req.premises, req.goal);
+        subject_digest = expr_digest(full_goal);
+        kver = proof_kernel_version();
+        cache_key = proof_cache_key_new(subject_digest, kver, [], []);
+        block = witness_block_new(#proofKernel, encode_proof_term(term));
+        match proof_artifact_build(kver, [(subject_digest, cache_key, block)]) {
+          #ok(artifact) -> #bwaOk(#zpaSome(artifact)),
+          #err(err) -> #bwaErr(err),
+        }
+      },
+    }
+  }
+}
+
+/// Applies mandatory Rung 8 validation when `req.rung8_proof` is present.
+///
+/// ## Params
+/// - [req]: discharge request.
+/// - [v]: verdict after rungs 1..7.
+///
+/// ## Returns
+/// Updated [DischargeVerdict].
+local apply_rung8(req: DischargeRequest, v: DischargeVerdict) -> DischargeVerdict = match req.rung8_proof {
+  #ptNone -> v,
+  #ptSome(proof_term) -> {
+    rungs_next = v.rungs_attempted.push(#rung8);
+    match run_rung8(req.premises, req.goal, proof_term, req.law_ctx) {
+      #r8vOk(kgrade, thm_digest) -> {
+        promote = grade_rank(kgrade) >= grade_rank(#proved) && !obligation_grade_is_proof(v.grade);
+        next_grade = if promote { match kgrade { #axiom -> #ogAxiom, _ -> #ogProved(thm_digest) } } else {
+          v.grade
+        };
+        next_rung = if promote then #ridSome(#rung8) else v.achieved_rung;
+        v with {
+          grade = next_grade,
+          achieved_rung = next_rung,
+          rungs_attempted = rungs_next,
+          rung8_verified = #r8Ok(thm_digest),
+          witness_term = #ptSome(proof_term),
+        }
+      },
+      #r8vErr(err) -> v with { rungs_attempted = rungs_next, rung8_verified = #r8Err(err) },
+    }
+  },
+};
+
+/// Runs the spec-fixed, deterministic, zero-wall-clock nine-rung discharge ladder over [req].
+///
+/// Mirrors `engine.rs::discharge_obligation` 1-to-1.
+///
+/// ## Params
+/// - [req]: full discharge request.
+/// - [config]: deterministic work/step configuration.
+///
+/// ## Returns
+/// Complete [DischargeVerdict].
+discharge_obligation(req: DischargeRequest, config: DischargeConfig) -> DischargeVerdict {
+  obligation_digest = compute_obligation_digest(req.binders, req.premises, req.goal);
+  init_v = DischargeVerdict(
+    obligation_digest:,
+    grade: #ogUnknown,
+    achieved_rung: #ridNone,
+    rungs_attempted: [],
+    refutation: #ceNone,
+    refusal: #srNone,
+    rung8_verified: #r8None,
+    waiver: #wrNone,
+    unneeded_waiver: false,
+    witness_term: #ptNone,
+    witness_artifact: #zpaNone,
+  );
+  after_r7 = run_rungs_1_to_7(req, config, init_v);
+  after_r8 = apply_rung8(req, after_r7);
+  after_art = match build_witness_artifact(after_r8, req) {
+    #bwaOk(opt_art) -> after_r8 with { witness_artifact = opt_art },
+    #bwaErr(_) -> after_r8,
+  };
+  // Rung 9: record orthogonal `@assume` waiver; flag unneeded if already proved, never excuse refutation.
+  match req.waiver {
+    #wrNone -> after_art,
+    #wrSome(w) -> {
+      unneeded = !verdict_is_refuted(after_art)
+        && !verdict_rung8_failed(after_art)
+        && obligation_grade_is_proof(after_art.grade);
+      after_art with {
+        rungs_attempted = after_art.rungs_attempted.push(#rung9),
+        waiver = #wrSome(w),
+        unneeded_waiver = unneeded,
+      }
+    },
+  }
+}

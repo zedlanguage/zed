@@ -1,0 +1,402 @@
+//! Linear `EditBatch` arena emitters and substitution/deletion tracking.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/index.rs
+//!
+//! Mirrors the mutation half of `crates/zed-verify/src/fuse_check/index.rs` (`EditBatch`, `emit_node`,
+//! `emit_const`, `emit_prim`, `create_region`) using linear `RC=1` array updates and typed output records.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import span.types.{Span};
+
+import verify.fuse_check.zir_eq.{region_empty};
+
+import zir.arr.{concat_ints, get_bool, get_int};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{Node, Region, RegionKind, ValueDef, ZirModule};
+
+import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp};
+
+/// Pending insertion record `(region, anchor, helper)` for `EditBatch.insert_before`.
+///
+/// ## Fields
+/// - [region]: Enclosing `RegionId` containing [anchor].
+/// - [anchor]: Existing `NodeId` before which [helper] is spliced.
+/// - [helper]: Newly emitted `NodeId` to splice prior to [anchor].
+struct InsertBefore { region: int, anchor: int, helper: int }
+
+/// Accumulated arena edits applied during one fusion replay step mirroring `EditBatch`.
+///
+/// Uses `-1` in [subst] to represent an unsubstituted value (`None` in Rust).
+///
+/// ## Fields
+/// - [subst]: Dense `ValueId -> replacement ValueId` (`-1` when none).
+/// - [dead_nodes]: Dense `NodeId -> bool` deletion flags.
+/// - [insert_before]: Pending ordered [InsertBefore] splices.
+struct EditBatch { subst: [int], dead_nodes: [bool], insert_before: [InsertBefore] }
+
+/// Return record of [edit_batch_emit_node].
+///
+/// ## Fields
+/// - [module]: Updated [ZirModule].
+/// - [batch]: Updated [EditBatch].
+/// - [nid]: Allocated `NodeId`.
+/// - [outs]: Allocated output `ValueId` list.
+struct EmitNodeOut { module: ZirModule, batch: EditBatch, nid: int, outs: [int] }
+
+/// Return record of [edit_batch_emit_const] and [edit_batch_emit_prim].
+///
+/// ## Fields
+/// - [module]: Updated [ZirModule].
+/// - [batch]: Updated [EditBatch].
+/// - [nid]: Allocated `NodeId`.
+/// - [val]: Allocated single output `ValueId`.
+struct EmitValOut { module: ZirModule, batch: EditBatch, nid: int, val: int }
+
+/// Return record of [edit_batch_create_region].
+///
+/// ## Fields
+/// - [module]: Updated [ZirModule].
+/// - [batch]: Updated [EditBatch].
+/// - [rid]: Allocated `RegionId`.
+/// - [params]: Allocated parameter `ValueId` list.
+struct CreateRegionOut { module: ZirModule, batch: EditBatch, rid: int, params: [int] }
+
+/// Internal accumulator for node-output value allocation inside [edit_batch_emit_node].
+///
+/// ## Fields
+/// - [vals]: Extended `m.values` arena.
+/// - [facts]: Extended `m.edge_facts` arena.
+/// - [vp]: Extended `m.value_pool` arena.
+/// - [outs]: Newly allocated output `ValueId`s.
+struct OutputAlloc { vals: [ValueDef], facts: [EdgeFact], vp: [int], outs: [int] }
+
+/// Internal attachment state after placing a newly emitted node into its region or splice queue.
+///
+/// ## Fields
+/// - [regs]: Updated `m.regions` arena.
+/// - [ins_b]: Updated `batch.insert_before` queue.
+struct AttachResult { regs: [Region], ins_b: [InsertBefore] }
+
+/// Internal accumulator for region-parameter allocation inside [edit_batch_create_region].
+///
+/// ## Fields
+/// - [vals]: Extended `m.values` arena.
+/// - [facts]: Extended `m.edge_facts` arena.
+/// - [params]: Newly allocated parameter `ValueId`s.
+struct ParamAlloc { vals: [ValueDef], facts: [EdgeFact], params: [int] }
+
+/// Initializes an empty [EditBatch] sized to [m]'s current value and node arenas.
+///
+/// ## Params
+/// - [m]: Source [ZirModule].
+///
+/// ## Returns
+/// Fresh [EditBatch] with no substitutions, dead nodes, or insertions.
+edit_batch_new(m: ZirModule) -> EditBatch = EditBatch(
+  subst: fill_ints(m.values.len, -1),
+  dead_nodes: fill_bools(m.nodes.len, false),
+  insert_before: [],
+);
+
+/// Returns `true` when node [nid] has been marked dead in [batch].
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `true` iff `batch.dead_nodes[nid]` is `true`.
+edit_batch_is_dead(batch: EditBatch, nid: int) -> bool = get_bool(batch.dead_nodes, nid, false);
+
+/// Marks node [nid] dead inside [batch].
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Updated [EditBatch].
+edit_batch_mark_dead(batch: EditBatch, nid: int) -> EditBatch = EditBatch(
+  subst: batch.subst,
+  dead_nodes: set_bool(batch.dead_nodes, nid, true),
+  insert_before: batch.insert_before,
+);
+
+/// Records a value substitution `old_vid -> new_vid` in [batch] when `old_vid != new_vid`.
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [old_vid]: Replaced `ValueId`.
+/// - [new_vid]: Replacement `ValueId`.
+///
+/// ## Returns
+/// Updated [EditBatch].
+edit_batch_substitute(batch: EditBatch, old_vid: int, new_vid: int) -> EditBatch = if old_vid != new_vid
+  && old_vid >= 0
+  && old_vid < batch.subst.len {
+  EditBatch(
+    subst: set_int(batch.subst, old_vid, new_vid),
+    dead_nodes: batch.dead_nodes,
+    insert_before: batch.insert_before,
+  )
+} else { batch };
+
+/// Follows substitution chains in [batch] from [vid] to a root value with cycle guard.
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [vid]: Starting `ValueId`.
+///
+/// ## Returns
+/// Root substituted `ValueId`.
+edit_batch_resolve(batch: EditBatch, vid: int) -> int = loop {
+  initial cur = vid;
+  initial hops = 0;
+  initial done = false;
+  while !done;
+  nxt = get_int(batch.subst, cur, -1);
+  if nxt < 0 || nxt == cur || hops > batch.subst.len {
+    done' = true;
+  } else {
+    cur' = nxt;
+    hops' = hops + 1;
+  };
+  cur
+};
+
+/// Extends [xs] with [fill_val] until its length reaches at least [target_len].
+///
+/// ## Params
+/// - [xs]: Source integer array.
+/// - [target_len]: Desired minimum length.
+/// - [fill_val]: Value appended for new slots.
+///
+/// ## Returns
+/// Extended integer array.
+local grow_ints(xs: [int], target_len: int, fill_val: int) -> [int] = loop {
+  initial out = xs;
+  while out.len < target_len;
+  out' = out.push(fill_val);
+  out
+};
+
+/// Extends [xs] with [fill_val] until its length reaches at least [target_len].
+///
+/// ## Params
+/// - [xs]: Source boolean array.
+/// - [target_len]: Desired minimum length.
+/// - [fill_val]: Flag appended for new slots.
+///
+/// ## Returns
+/// Extended boolean array.
+local grow_bools(xs: [bool], target_len: int, fill_val: bool) -> [bool] = loop {
+  initial out = xs;
+  while out.len < target_len;
+  out' = out.push(fill_val);
+  out
+};
+
+/// Allocates output values and edge facts for node [nid] inside [region].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [vpool]: Value pool already containing the node's input slice.
+/// - [region]: Owning `RegionId`.
+/// - [nid]: Assigned `NodeId`.
+/// - [out_facts]: Requested output [EdgeFact] list.
+///
+/// ## Returns
+/// [OutputAlloc] carrying extended arenas and new output `ValueId`s.
+local alloc_node_outputs(
+  m: ZirModule,
+  vpool: [int],
+  region: int,
+  nid: int,
+  out_facts: [EdgeFact],
+) -> OutputAlloc = loop i {
+  initial vals = m.values;
+  initial facts = m.edge_facts;
+  initial vp = vpool;
+  initial outs: [int] = [];
+  while i < out_facts.len;
+  vid = vals.len;
+  f = out_facts[i] else #outOfBounds -> edge_fact_unknown();
+  vals' = vals.push(ValueDef(region:, origin: #nodeOutput(nid, i), name: #none));
+  facts' = facts.push(f);
+  vp' = vp.push(vid);
+  outs' = outs.push(vid);
+  OutputAlloc(vals:, facts:, vp:, outs:)
+};
+
+/// Places newly emitted [nid] either into `insert_before` (anchored) or `regions[region]`.
+///
+/// ## Params
+/// - [regs]: Current `m.regions` arena.
+/// - [ins_b]: Current `batch.insert_before` queue.
+/// - [region]: Owning `RegionId`.
+/// - [anchor]: Optional anchor `NodeId`.
+/// - [nid]: Newly allocated `NodeId`.
+///
+/// ## Returns
+/// [AttachResult] with updated regions and splice queue.
+local attach_emitted_node(
+  regs: [Region],
+  ins_b: [InsertBefore],
+  region: int,
+  anchor: #some(int) | #none,
+  nid: int,
+) -> AttachResult = match anchor {
+  #some(anc) -> AttachResult(regs:, ins_b: ins_b.push(InsertBefore(region:, anchor: anc, helper: nid))),
+  #none -> if region >= 0 && region < regs.len {
+    reg = regs[region] else #outOfBounds -> region_empty();
+    upd = Region(kind: reg.kind, params: reg.params, nodes: reg.nodes.push(nid), results: reg.results);
+    AttachResult(regs: regs.set(region, upd) else #outOfBounds -> [], ins_b:)
+  } else { AttachResult(regs:, ins_b:) },
+};
+
+/// Appends a new node and its output values to [m], scheduling insertion via [batch].
+///
+/// Mirrors `EditBatch::emit_node`.
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [m]: Owning [ZirModule].
+/// - [region]: Owning `RegionId`.
+/// - [anchor]: Optional anchor `NodeId` to insert before.
+/// - [kind]: New node [NodeKind].
+/// - [inputs]: Input `ValueId` list.
+/// - [out_facts]: Output [EdgeFact] list.
+/// - [span]: Source [Span] attached to the node.
+///
+/// ## Returns
+/// [EmitNodeOut] carrying updated module, batch, new `NodeId`, and output `ValueId`s.
+edit_batch_emit_node(
+  batch: EditBatch,
+  m: ZirModule,
+  region: int,
+  anchor: #some(int) | #none,
+  kind: NodeKind,
+  inputs: [int],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> EmitNodeOut {
+  in_start = m.value_pool.len;
+  vpool1 = concat_ints(m.value_pool, inputs);
+  in_span = IdSpan(start: in_start, len: inputs.len);
+  nid = m.nodes.len;
+  out_start = vpool1.len;
+  out_state = alloc_node_outputs(m, vpool1, region, nid, out_facts);
+  out_span = IdSpan(start: out_start, len: out_state.outs.len);
+  nodes1 = m.nodes.push(Node(region:, kind:, inputs: in_span, outputs: out_span));
+  spans1 = m.node_spans.push(span);
+  dead1 = grow_bools(batch.dead_nodes, nid + 1, false);
+  subst1 = grow_ints(batch.subst, out_state.vals.len, -1);
+  att = attach_emitted_node(m.regions, batch.insert_before, region, anchor, nid);
+  m1 = m with {
+    regions = att.regs,
+    nodes = nodes1,
+    node_spans = spans1,
+    values = out_state.vals,
+    edge_facts = out_state.facts,
+    value_pool = out_state.vp,
+  };
+  b1 = EditBatch(subst: subst1, dead_nodes: dead1, insert_before: att.ins_b);
+  EmitNodeOut(module: m1, batch: b1, nid:, outs: out_state.outs)
+}
+
+/// Emits a pooled constant literal node inside [region] mirroring `EditBatch::emit_const`.
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [m]: Owning [ZirModule].
+/// - [region]: Owning `RegionId`.
+/// - [anchor]: Optional anchor `NodeId`.
+/// - [val]: Constant literal payload [ConstVal].
+/// - [fact]: Output [EdgeFact].
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [EmitValOut] with the emitted `NodeId` and single output `ValueId`.
+edit_batch_emit_const(
+  batch: EditBatch,
+  m: ZirModule,
+  region: int,
+  anchor: #some(int) | #none,
+  val: ConstVal,
+  fact: EdgeFact,
+  span: Span,
+) -> EmitValOut {
+  cid = m.consts.len;
+  m_c = m with { consts = m.consts.push(val) };
+  res = edit_batch_emit_node(batch, m_c, region, anchor, #constVal(cid), [], [fact], span);
+  EmitValOut(module: res.module, batch: res.batch, nid: res.nid, val: get_int(res.outs, 0, -1))
+}
+
+/// Emits a single-output primitive operation node mirroring `EditBatch::emit_prim`.
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [m]: Owning [ZirModule].
+/// - [region]: Owning `RegionId`.
+/// - [anchor]: Optional anchor `NodeId`.
+/// - [op]: Primitive opcode [PrimOp].
+/// - [inputs]: Input `ValueId` list.
+/// - [fact]: Single output [EdgeFact].
+/// - [span]: Source [Span].
+///
+/// ## Returns
+/// [EmitValOut] with the emitted `NodeId` and single output `ValueId`.
+edit_batch_emit_prim(
+  batch: EditBatch,
+  m: ZirModule,
+  region: int,
+  anchor: #some(int) | #none,
+  op: PrimOp,
+  inputs: [int],
+  fact: EdgeFact,
+  span: Span,
+) -> EmitValOut {
+  res = edit_batch_emit_node(batch, m, region, anchor, #prim(op), inputs, [fact], span);
+  EmitValOut(module: res.module, batch: res.batch, nid: res.nid, val: get_int(res.outs, 0, -1))
+}
+
+/// Allocates a new empty [Region] with parameter values matching [param_facts].
+///
+/// Mirrors `EditBatch::create_region`.
+///
+/// ## Params
+/// - [batch]: Active [EditBatch].
+/// - [m]: Owning [ZirModule].
+/// - [kind]: Structural [RegionKind].
+/// - [param_facts]: Per-parameter [EdgeFact] list.
+///
+/// ## Returns
+/// [CreateRegionOut] carrying updated module, batch, new `RegionId`, and param `ValueId`s.
+edit_batch_create_region(
+  batch: EditBatch,
+  m: ZirModule,
+  kind: RegionKind,
+  param_facts: [EdgeFact],
+) -> CreateRegionOut {
+  rid = m.regions.len;
+  p_state = loop i {
+    initial vals = m.values;
+    initial facts = m.edge_facts;
+    initial params: [int] = [];
+    while i < param_facts.len;
+    vid = vals.len;
+    f = param_facts[i] else #outOfBounds -> edge_fact_unknown();
+    vals' = vals.push(ValueDef(region: rid, origin: #regionParam(rid, i), name: #none));
+    facts' = facts.push(f);
+    params' = params.push(vid);
+    ParamAlloc(vals:, facts:, params:)
+  };
+  regs1 = m.regions.push(Region(kind:, params: p_state.params, nodes: [], results: []));
+  subst1 = grow_ints(batch.subst, p_state.vals.len, -1);
+  m1 = m with { regions = regs1, values = p_state.vals, edge_facts = p_state.facts };
+  b1 = EditBatch(subst: subst1, dead_nodes: batch.dead_nodes, insert_before: batch.insert_before);
+  CreateRegionOut(module: m1, batch: b1, rid:, params: p_state.params)
+}

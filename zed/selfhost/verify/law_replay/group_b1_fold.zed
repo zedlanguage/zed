@@ -1,0 +1,485 @@
+//! Group B1 law replay, Law 9: `FoldDisjointUnion`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_b1.rs
+//!
+//! Each candidate must be a Gamma/Theta fold over a concatenation with a verified monoid. Strict determinism
+//! preserves float order.
+
+import verify.law_replay.error.{LawReplayContext};
+
+import verify.law_replay.group_b1_scan.{is_concrete_non_atom_type};
+
+import verify.law_replay.group_util.{
+  fact_at,
+  node_is_prim,
+  node_opt,
+  out0,
+  prim_inputs,
+  prim_inputs_are,
+  region_opt,
+};
+
+import verify.law_replay.guards.{is_pure_total_node};
+
+import verify.law_replay.guards_core.{const_i64, is_float_type};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_can_fire_pair,
+  replay_batch_downgrade_unique,
+  replay_batch_mark_covered_pair,
+  replay_batch_mark_dead,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{ReplayIndex, replay_index_producer};
+
+import verify.law_replay.index_emit.{
+  EmitValOut,
+  node_span,
+  replay_batch_create_region,
+  replay_batch_emit_const,
+  replay_batch_emit_node,
+  replay_batch_emit_prim,
+  set_region_results,
+};
+
+import verify.law_replay.keypath.{
+  EmitSite,
+  emit_site_append,
+  emit_site_before,
+  node_inputs_arr,
+  node_outputs_arr,
+  region_slice_arr,
+};
+
+import verify.law_replay.monoid.{classify_prim_monoid, init_is_identity};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{IdSpan, PrimOp};
+
+import zir.validate_ports.type_check.{zir_type_eq};
+
+/// Law 9 (`FoldDisjointUnion`): `fold(A ++ B, op, z) == fold(A, op, z) op fold(B, op, z)`.
+///
+/// Mirrors `group_b1::replay_fold_disjoint_union`. Candidates are the matched `Gamma` nodes in batch order.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [ctx]: [LawReplayContext] carrying the float determinism policy.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_fold_disjoint_union(
+  m: ZirModule,
+  idx: ReplayIndex,
+  ctx: LawReplayContext,
+  b: ReplayBatch,
+) -> BatchModOut {
+  // Snapshot `(region, node, branches)` for every matched `Gamma` before any rewrite.
+  gammas = loop k {
+    initial acc: [(int, int, IdSpan)] = [];
+    while k < b.matched_nodes.len;
+    nid = b.matched_nodes[k] else #outOfBounds -> -1;
+    acc' = match node_opt(m, nid) {
+      #some(n) -> match n.kind { #gamma(branches) -> acc.push((n.region, nid, branches)), _ -> acc },
+      #none -> acc,
+    };
+    acc
+  };
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < gammas.len;
+    g = gammas[i] else #outOfBounds -> (-1, -1, IdSpan(start: 0, len: 0));
+    (rid, nid, branches) = g;
+    st' = if replay_batch_can_fire_one(st.batch, nid) then try_fold_disjoint_one(
+      st,
+      idx,
+      ctx,
+      rid,
+      nid,
+      branches,
+    ) else st;
+    st
+  }
+}
+
+/// Matched operands of one Law 9 site (the Rust `(out_fact, comb_prim, u_nid)` tuple).
+///
+/// ## Fields
+/// - [out_fact]: [EdgeFact] of the fold result.
+/// - [comb_prim]: Canonical monoid [PrimOp].
+/// - [u_nid]: `ArrayConcat` producer of the fold source.
+struct FoldMatch { out_fact: EdgeFact, comb_prim: PrimOp, u_nid: int }
+
+/// Splits one matched `Gamma`+`Theta` fold over the two halves of its `ArrayConcat` source.
+///
+/// Mirrors `group_b1::try_fold_disjoint_one`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [ctx]: [LawReplayContext].
+/// - [rid]: Region of [nid].
+/// - [nid]: Candidate `Gamma` node.
+/// - [branches]: Branch span of [nid].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local try_fold_disjoint_one(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  ctx: LawReplayContext,
+  rid: int,
+  nid: int,
+  branches: IdSpan,
+) -> BatchModOut {
+  m = st.module;
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  match match_gamma_theta_fold(m, idx, ctx, branches, inputs, outputs) {
+    #none -> st,
+    #some(fm) -> {
+      u_in = node_inputs_arr(m, fm.u_nid);
+      ok = u_in.len == 2
+        && replay_batch_can_fire_pair(st.batch, nid, fm.u_nid)
+        && is_pure_total_node(m, idx, fm.u_nid);
+      if ok then split_fold(st, rid, nid, inputs, outputs, fm, u_in) else st
+    },
+  }
+}
+
+/// Emits the two half folds and their combination for one matched Law 9 site.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [rid]: Region of [nid].
+/// - [nid]: `Gamma` node.
+/// - [inputs]: Inputs `(cond, src, z)` of [nid].
+/// - [outputs]: Outputs of [nid].
+/// - [fm]: Matched [FoldMatch].
+/// - [u_in]: `ArrayConcat` inputs `[A, B]`.
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local split_fold(
+  st: BatchModOut,
+  rid: int,
+  nid: int,
+  inputs: [int],
+  outputs: [int],
+  fm: FoldMatch,
+  u_in: [int],
+) -> BatchModOut {
+  site = emit_site_before(rid, nid, node_span(st.module, nid));
+  z_v = replay_batch_resolve(st.batch, inputs[2] else #outOfBounds -> -1);
+  ua = replay_batch_resolve(st.batch, u_in[0] else #outOfBounds -> -1);
+  ub = replay_batch_resolve(st.batch, u_in[1] else #outOfBounds -> -1);
+  // `z`, `A` and `B` each gain a second use, so all three lose `#unique`.
+  d1 = replay_batch_downgrade_unique(st.batch, st.module, z_v);
+  d2 = replay_batch_downgrade_unique(d1.batch, d1.module, ua);
+  d3 = replay_batch_downgrade_unique(d2.batch, d2.module, ub);
+  arr_fact = edge_fact_typed(#array(fm.out_fact.ty));
+  res_fact = edge_fact_typed(fm.out_fact.ty);
+  fa = emit_gamma_theta_fold(d3, site, ua, z_v, fm.comb_prim, arr_fact, res_fact);
+  fb = emit_gamma_theta_fold(
+    BatchModOut(batch: fa.batch, module: fa.module),
+    site,
+    ub,
+    z_v,
+    fm.comb_prim,
+    arr_fact,
+    res_fact,
+  );
+  comb = replay_batch_emit_prim(fb.batch, fb.module, site, fm.comb_prim, [fa.vid, fb.vid], fm.out_fact);
+  out_v = outputs[0] else #outOfBounds -> -1;
+  b1 = replay_batch_mark_dead(replay_batch_substitute(comb.batch, out_v, comb.vid), nid);
+  BatchModOut(batch: replay_batch_mark_covered_pair(b1, nid, fm.u_nid), module: comb.module)
+}
+
+/// Matches a canonical `Gamma`+`Theta` array fold whose source is an `ArrayConcat` and whose step is an
+/// admissible monoid with the init value as its identity.
+///
+/// Mirrors `group_b1::match_gamma_theta_fold`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [ctx]: [LawReplayContext].
+/// - [branches]: Branch span of the `Gamma` node.
+/// - [inputs]: `Gamma` inputs `(cond, src, z)`.
+/// - [outputs]: `Gamma` outputs.
+///
+/// ## Returns
+/// `#some(FoldMatch)` or `#none`.
+local match_gamma_theta_fold(
+  m: ZirModule,
+  idx: ReplayIndex,
+  ctx: LawReplayContext,
+  branches: IdSpan,
+  inputs: [int],
+  outputs: [int],
+) -> #some(FoldMatch) | #none {
+  cond = inputs[0] else #outOfBounds -> -1;
+  src = inputs[1] else #outOfBounds -> -1;
+  brs = region_slice_arr(m, branches);
+  out_fact = fact_at(m, outputs[0] else #outOfBounds -> -1);
+  // Strict mode refuses float splits early; `fold_monoid_ok` below repeats the policy exactly.
+  head = inputs.len == 3
+    && outputs.len == 1
+    && brs.len == 2
+    && is_concrete_non_atom_type(out_fact.ty)
+    && !(!ctx.determinism_relaxed && is_float_type(out_fact.ty));
+  src_ok = head && match fact_at(m, src).ty { #array(inner) -> zir_type_eq(inner, out_fact.ty), _ -> false };
+  u_opt = if src_ok then replay_index_producer(idx, src) else #none;
+  match u_opt {
+    #none -> #none,
+    #some(u_nid) -> if !node_is_prim(m, u_nid, #arrayConcat) || !is_nonempty_array_cond(m, idx, cond, src) {
+      #none
+    } else {
+      br0 = brs[0] else #outOfBounds -> -1;
+      br1 = brs[1] else #outOfBounds -> -1;
+      match match_fold_branches(m, idx, br0, br1) {
+        #none -> #none,
+        #some(step) -> fold_monoid_ok(m, idx, ctx, out_fact, step, inputs[2] else #outOfBounds -> -1, u_nid),
+      }
+    },
+  }
+}
+
+/// Classifies the fold step as a monoid and applies the exactness and float policy.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [ctx]: [LawReplayContext].
+/// - [out_fact]: [EdgeFact] of the fold result.
+/// - [step]: Fold step [PrimOp].
+/// - [z]: Init `ValueId`.
+/// - [u_nid]: `ArrayConcat` producer.
+///
+/// ## Returns
+/// `#some(FoldMatch)` or `#none`.
+local fold_monoid_ok(
+  m: ZirModule,
+  idx: ReplayIndex,
+  ctx: LawReplayContext,
+  out_fact: EdgeFact,
+  step: PrimOp,
+  z: int,
+  u_nid: int,
+) -> #some(FoldMatch) | #none = match classify_prim_monoid(step, out_fact.ty) {
+  #none -> #none,
+  #some((spec, prim)) -> {
+    exact_ok = !is_float_type(out_fact.ty) && spec.props.associative && spec.props.exact;
+    // Relaxed mode admits float `Add`/`Mul` reassociation only.
+    float_carrier = match spec.carrier { #f64 -> true, #f32 -> true, _ -> false };
+    add_or_mul = match spec.op { #add -> true, #mul -> true, _ -> false };
+    relaxed_float_ok = ctx.determinism_relaxed && float_carrier && add_or_mul;
+    ok = (exact_ok || relaxed_float_ok) && init_is_identity(m, idx, z, spec.identity);
+    if ok then #some(FoldMatch(out_fact:, comb_prim: prim, u_nid:)) else #none
+  },
+};
+
+/// Returns `true` iff [cond] is `0 < ArrayLen(src)`.
+///
+/// Mirrors `group_b1::is_nonempty_array_cond`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [cond]: `Gamma` selector `ValueId`.
+/// - [src]: Fold source `ValueId`.
+///
+/// ## Returns
+/// `true` on a match.
+local is_nonempty_array_cond(
+  m: ZirModule,
+  idx: ReplayIndex,
+  cond: int,
+  src: int,
+) -> bool = match replay_index_producer(idx, cond) {
+  #none -> false,
+  #some(n) -> match prim_inputs(m, n, #lt) {
+    #none -> false,
+    #some(ins) -> if ins.len != 2 { false } else {
+      c0 = ins[0] else #outOfBounds -> -1;
+      len_v = ins[1] else #outOfBounds -> -1;
+      zero = match const_i64(m, idx, c0) { #some(v) -> v == 0, #none -> false };
+      zero
+        && match replay_index_producer(idx, len_v) {
+          #some(ln) -> prim_inputs_are(m, ln, #arrayLen, [src]),
+          #none -> false,
+        }
+    },
+  },
+};
+
+/// Matches the two `Gamma` branches of a canonical array fold and returns the step [PrimOp].
+///
+/// The empty branch must return its init parameter directly. The loop branch must be
+/// `len = ArrayLen(s); zero = 0; Theta(zero, z)` returning the `Theta` accumulator.
+///
+/// Mirrors `group_b1::match_fold_branches`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [br_empty]: Empty-source branch `RegionId`.
+/// - [br_loop]: Loop branch `RegionId`.
+///
+/// ## Returns
+/// `#some(step)` or `#none`.
+local match_fold_branches(m: ZirModule, idx: ReplayIndex, br_empty: int, br_loop: int) -> #some(PrimOp)
+  | #none = match (region_opt(m, br_empty), region_opt(m, br_loop)) {
+  (#some(r0), #some(r1)) -> {
+    r0_p1 = r0.params[1] else #outOfBounds -> -1;
+    shape = r0.params.len == 2
+      && r0.nodes.len == 0
+      && r0.results == [r0_p1]
+      && r1.params.len == 2
+      && r1.nodes.len == 3
+      && r1.results.len == 1;
+    pl_s = r1.params[0] else #outOfBounds -> -1;
+    pl_z = r1.params[1] else #outOfBounds -> -1;
+    n_len = r1.nodes[0] else #outOfBounds -> -1;
+    n_zero = r1.nodes[1] else #outOfBounds -> -1;
+    n_th = r1.nodes[2] else #outOfBounds -> -1;
+    res0 = r1.results[0] else #outOfBounds -> -1;
+    if !shape || !prim_inputs_are(m, n_len, #arrayLen, [pl_s]) { #none } else {
+      l_len = out0(m, n_len);
+      l_0 = out0(m, n_zero);
+      th_out1 = node_outputs_arr(m, n_th)[1] else #outOfBounds -> -1;
+      zero = match const_i64(m, idx, l_0) { #some(v) -> v == 0, #none -> false };
+      // The loop starts at index 0 with the init value and returns its accumulator output.
+      wired = zero && node_inputs_arr(m, n_th) == [l_0, pl_z] && th_out1 == res0 && th_out1 >= 0;
+      match node_opt(m, n_th) {
+        #some(nt) -> match nt.kind {
+          #theta(body) -> if wired then match_fold_theta_body(m, idx, body, pl_s, l_len) else #none,
+          _ -> #none,
+        },
+        #none -> #none,
+      }
+    }
+  },
+  _ -> #none,
+};
+
+/// Matches the canonical fold `Theta` body
+/// `elem = ArrayGet(s, i); acc1 = step(acc, elem); one = 1; i1 = Add(i, one); cont = Lt(i1, len)`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [body]: `Theta` body `RegionId`.
+/// - [pl_s]: Loop-branch source parameter.
+/// - [l_len]: Loop-branch length value.
+///
+/// ## Returns
+/// `#some(step)` or `#none`.
+local match_fold_theta_body(m: ZirModule, idx: ReplayIndex, body: int, pl_s: int, l_len: int) -> #some(PrimOp)
+  | #none = match region_opt(m, body) {
+  #none -> #none,
+  #some(tb) -> if tb.params.len != 2 || tb.nodes.len != 5 || tb.results.len != 3 { #none } else {
+    ti = tb.params[0] else #outOfBounds -> -1;
+    tacc = tb.params[1] else #outOfBounds -> -1;
+    ns0 = tb.nodes[0] else #outOfBounds -> -1;
+    ns1 = tb.nodes[1] else #outOfBounds -> -1;
+    ns2 = tb.nodes[2] else #outOfBounds -> -1;
+    ns3 = tb.nodes[3] else #outOfBounds -> -1;
+    ns4 = tb.nodes[4] else #outOfBounds -> -1;
+    step_kind = match node_opt(m, ns1) { #some(n) -> #some(n.kind), #none -> #none };
+    if !prim_inputs_are(m, ns0, #arrayGet, [pl_s, ti]) { #none } else {
+      match step_kind {
+        #some(#prim(comb_prim)) -> {
+          elem = out0(m, ns0);
+          acc1 = out0(m, ns1);
+          one = out0(m, ns2);
+          i1 = out0(m, ns3);
+          cont = out0(m, ns4);
+          is_one = match const_i64(m, idx, one) { #some(v) -> v == 1, #none -> false };
+          // Step, increment and continuation must be wired exactly as the canonical lowering emits them.
+          ok = node_inputs_arr(m, ns1) == [tacc, elem]
+            && is_one
+            && prim_inputs_are(m, ns3, #add, [ti, one])
+            && prim_inputs_are(m, ns4, #lt, [i1, l_len])
+            && tb.results == [cont, i1, acc1];
+          if ok then #some(comb_prim) else #none
+        },
+        _ -> #none,
+      }
+    }
+  },
+};
+
+/// Emits one canonical `Gamma`+`Theta` array fold of [arr] with init [z_v] and step [comb_prim]. Mirrors
+/// `group_b1::emit_gamma_theta_fold`.
+local emit_gamma_theta_fold(
+  st: BatchModOut,
+  site: EmitSite,
+  arr: int,
+  z_v: int,
+  comb_prim: PrimOp,
+  arr_fact: EdgeFact,
+  res_fact: EdgeFact,
+) -> EmitValOut {
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  // Selector `0 < ArrayLen(arr)` in the outer region.
+  e_len = replay_batch_emit_prim(st.batch, st.module, site, #arrayLen, [arr], int_f);
+  e_c0 = replay_batch_emit_const(e_len.batch, e_len.module, site, #int(0), int_f);
+  e_cond = replay_batch_emit_prim(e_c0.batch, e_c0.module, site, #lt, [e_c0.vid, e_len.vid], bool_f);
+  // Empty branch: return the init parameter unchanged.
+  br_e = replay_batch_create_region(e_cond.batch, e_cond.module, #gammaBranch, [arr_fact, res_fact]);
+  pe1 = br_e.params[1] else #outOfBounds -> -1;
+  m1 = set_region_results(br_e.module, br_e.rid, [pe1]);
+  lb = emit_fold_loop_branch(BatchModOut(batch: br_e.batch, module: m1), site, comb_prim, arr_fact, res_fact);
+  // Register both branches in the region pool, then emit the `Gamma` itself.
+  br_start = lb.module.region_pool.len;
+  m2 = lb.module with { region_pool = lb.module.region_pool ++ [br_e.rid, lb.nid] };
+  branches = IdSpan(start: br_start, len: 2);
+  g = replay_batch_emit_node(lb.batch, m2, site, #gamma(branches), [e_cond.vid, arr, z_v], [res_fact]);
+  vid = g.outs[0] else #outOfBounds -> -1;
+  EmitValOut(batch: g.batch, module: g.module, nid: g.nid, vid:)
+}
+
+/// Emits the loop branch of a canonical fold: `len = ArrayLen(s); zero = 0; Theta(zero, z)`.
+local emit_fold_loop_branch(
+  st: BatchModOut,
+  site: EmitSite,
+  comb_prim: PrimOp,
+  arr_fact: EdgeFact,
+  res_fact: EdgeFact,
+) -> EmitValOut {
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  br = replay_batch_create_region(st.batch, st.module, #gammaBranch, [arr_fact, res_fact]);
+  pl0 = br.params[0] else #outOfBounds -> -1;
+  pl1 = br.params[1] else #outOfBounds -> -1;
+  s_loop = emit_site_append(br.rid, site.span);
+  l_len = replay_batch_emit_prim(br.batch, br.module, s_loop, #arrayLen, [pl0], int_f);
+  l_0 = replay_batch_emit_const(l_len.batch, l_len.module, s_loop, #int(0), int_f);
+  tb = replay_batch_create_region(l_0.batch, l_0.module, #thetaBody, [int_f, res_fact]);
+  tp0 = tb.params[0] else #outOfBounds -> -1;
+  tp1 = tb.params[1] else #outOfBounds -> -1;
+  s_body = emit_site_append(tb.rid, site.span);
+  // The body reads the loop branch's source parameter directly, as in Rust.
+  elem = replay_batch_emit_prim(tb.batch, tb.module, s_body, #arrayGet, [pl0, tp0], res_fact);
+  acc1 = replay_batch_emit_prim(elem.batch, elem.module, s_body, comb_prim, [tp1, elem.vid], res_fact);
+  c1 = replay_batch_emit_const(acc1.batch, acc1.module, s_body, #int(1), int_f);
+  i1 = replay_batch_emit_prim(c1.batch, c1.module, s_body, #add, [tp0, c1.vid], int_f);
+  cont = replay_batch_emit_prim(i1.batch, i1.module, s_body, #lt, [i1.vid, l_len.vid], bool_f);
+  m1 = set_region_results(cont.module, tb.rid, [cont.vid, i1.vid, acc1.vid]);
+  th = replay_batch_emit_node(cont.batch, m1, s_loop, #theta(tb.rid), [l_0.vid, pl1], [int_f, res_fact]);
+  th1 = th.outs[1] else #outOfBounds -> -1;
+  m2 = set_region_results(th.module, br.rid, [th1]);
+  EmitValOut(batch: th.batch, module: m2, nid: br.rid, vid: -1)
+}

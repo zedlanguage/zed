@@ -1,0 +1,494 @@
+//! Tiny-TCB symbolic cost, critical-path depth, and memory-contract certificate verifier facade.
+//!
+//! Mirrors: crates/zed-verify/src/cost_cert.rs 1-to-1. Re-exports the complete symbolic cost algebra,
+//! multi-variable dominance relations, canonical binary codec (`KIND_COST_CERT = 10`), BLAKE3 digest, and
+//! independent fail-closed verifier.
+
+import verify.cost_cert.algebra.{
+  cost_expr_add,
+  cost_expr_max_join,
+  cost_expr_min_join,
+  cost_expr_mul,
+  cost_monomial_mul,
+};
+
+import verify.cost_cert.codec.{DecodeCostCertRes, decode_cost_cert};
+
+import verify.cost_cert.codec_enc.{cost_cert_digest, cost_cert_hash_tag, encode_cost_cert, kind_cost_cert};
+
+import verify.cost_cert.dominance.{
+  check_claim_dominates_zero_alloc,
+  cost_at_most_dominates,
+  cost_big_o_dominates,
+  cost_little_o_dominates,
+};
+
+import verify.cost_cert.dominance_mono.{monomial_big_o_dominates, monomial_little_o_dominates};
+
+import verify.cost_cert.expr.{
+  CostExpr,
+  CostTerm,
+  OptU64,
+  cost_expr_constant,
+  cost_expr_constant_floor_u64,
+  cost_expr_eval_const_u64,
+  cost_expr_exceeds_n_log_n,
+  cost_expr_from_terms,
+  cost_expr_is_super_constant,
+  cost_expr_is_unbounded,
+  cost_expr_is_zero,
+  cost_expr_log_var,
+  cost_expr_validate_canonical,
+  cost_expr_var,
+  cost_expr_zero,
+};
+
+import verify.cost_cert.expr_mono.{
+  CostMonomial,
+  OptCostMonomial,
+  cost_monomial_cmp,
+  cost_monomial_exp_var,
+  cost_monomial_exceeds_n_log_n,
+  cost_monomial_is_const,
+  cost_monomial_log_var,
+  cost_monomial_max_exp_power,
+  cost_monomial_one,
+  cost_monomial_total_log_degree,
+  cost_monomial_total_poly_degree,
+  cost_monomial_validate,
+  cost_monomial_var,
+};
+
+import verify.cost_cert.expr_var.{
+  SizeVar,
+  ValidateRes,
+  max_cost_terms,
+  max_exp_base_bits,
+  max_exp_power,
+  max_log_exp,
+  max_mono_factors,
+  max_poly_exp,
+};
+
+import verify.cost_cert.types.{
+  CostBoundsSummary,
+  CostCert,
+  CostClaimKind,
+  cost_bounds_summary_to_zir_cost_hint,
+  max_reason_bytes,
+  memory_contract_default,
+};
+
+import verify.cost_cert.verify.{VerifyCostCertRes, verify_cost_cert, verify_cost_cert_with_subject};
+
+import hash.digest.{Digest};
+
+import zir.facts.{CostHint};
+
+/// Re-exports `max_reason_bytes` (`512`).
+///
+/// ## Returns
+/// Maximum UTF-8 byte length of a super-linearithmic reason (`512`).
+cost_max_reason_bytes() -> int = max_reason_bytes();
+
+/// Re-exports `max_cost_terms` (`256`).
+///
+/// ## Returns
+/// Maximum monomial term cap (`256`).
+cost_max_terms() -> int = max_cost_terms();
+
+/// Re-exports `max_mono_factors` (`32`).
+///
+/// ## Returns
+/// Maximum factor count per monomial list (`32`).
+cost_max_mono_factors() -> int = max_mono_factors();
+
+/// Re-exports `max_poly_exp` (`64`).
+///
+/// ## Returns
+/// Maximum polynomial exponent cap (`64`).
+cost_max_poly_exp() -> int = max_poly_exp();
+
+/// Re-exports `max_log_exp` (`32`).
+///
+/// ## Returns
+/// Maximum logarithm exponent cap (`32`).
+cost_max_log_exp() -> int = max_log_exp();
+
+/// Re-exports `max_exp_power` (`8`).
+///
+/// ## Returns
+/// Maximum exponential degree cap (`8`).
+cost_max_exp_power() -> int = max_exp_power();
+
+/// Re-exports `max_exp_base_bits` (`128`).
+///
+/// ## Returns
+/// Maximum exponential base bit-length cap (`128`).
+cost_max_exp_base_bits() -> int = max_exp_base_bits();
+
+/// Re-exports `kind_cost_cert` (`10`).
+///
+/// ## Returns
+/// Wire certificate kind tag `10`.
+cost_kind_cert() -> int = kind_cost_cert();
+
+/// Re-exports `cost_cert_hash_tag` (`"zed.verify.cost.cert.v1"`).
+///
+/// ## Returns
+/// Domain-separation tag string.
+cost_hash_tag() -> Utf8String = cost_cert_hash_tag();
+
+/// Re-exports `cost_bounds_summary_to_zir_cost_hint`.
+///
+/// ## Params
+/// - [summary]: derived cost bounds summary.
+///
+/// ## Returns
+/// Projected `#workSpan` [CostHint].
+cost_summary_to_zir_hint(summary: CostBoundsSummary) -> CostHint = cost_bounds_summary_to_zir_cost_hint(
+  summary,
+);
+
+/// Re-exports `memory_contract_default`.
+///
+/// ## Returns
+/// Empty default memory contract.
+cost_default_memory_contract() = memory_contract_default();
+
+/// Re-exports `cost_cert_digest`.
+///
+/// ## Params
+/// - [cert]: cost certificate.
+///
+/// ## Returns
+/// Canonical 32-byte BLAKE3 [Digest].
+cost_digest(cert: CostCert) -> Digest = cost_cert_digest(cert);
+
+/// Re-exports `encode_cost_cert`.
+///
+/// ## Params
+/// - [cert]: cost certificate.
+///
+/// ## Returns
+/// Canonical encoded bytes.
+cost_encode(cert: CostCert) -> [int] = encode_cost_cert(cert);
+
+/// Re-exports `decode_cost_cert`.
+///
+/// ## Params
+/// - [bytes]: encoded byte buffer.
+///
+/// ## Returns
+/// `#ok(CostCert)` or `#err(CertError)`.
+cost_decode(bytes: [int]) -> DecodeCostCertRes = decode_cost_cert(bytes);
+
+/// Re-exports `verify_cost_cert`.
+///
+/// ## Params
+/// - [cert]: cost certificate.
+///
+/// ## Returns
+/// `#ok(CostVerifyReport)` or `#err(CostCertError)`.
+cost_verify(cert: CostCert) -> VerifyCostCertRes = verify_cost_cert(cert);
+
+/// Re-exports `verify_cost_cert_with_subject`.
+///
+/// ## Params
+/// - [cert]: cost certificate.
+/// - [expected_subject]: expected subject digest.
+///
+/// ## Returns
+/// `#ok(CostVerifyReport)` or `#err(CostCertError)`.
+cost_verify_with_subject(
+  cert: CostCert,
+  expected_subject: Digest,
+) -> VerifyCostCertRes = verify_cost_cert_with_subject(cert, expected_subject);
+
+/// Re-exports `cost_expr_add`.
+///
+/// ## Params
+/// - [a]: left addend.
+/// - [b]: right addend.
+///
+/// ## Returns
+/// Canonical sum $a + b$.
+cost_add(a: CostExpr, b: CostExpr) -> CostExpr = cost_expr_add(a, b);
+
+/// Re-exports `cost_expr_mul`.
+///
+/// ## Params
+/// - [a]: left factor.
+/// - [b]: right factor.
+///
+/// ## Returns
+/// Canonical product $a \cdot b$.
+cost_mul(a: CostExpr, b: CostExpr) -> CostExpr = cost_expr_mul(a, b);
+
+/// Re-exports `cost_expr_max_join`.
+///
+/// ## Params
+/// - [a]: first bound.
+/// - [b]: second bound.
+///
+/// ## Returns
+/// Pointwise upper-bound join.
+cost_max_join(a: CostExpr, b: CostExpr) -> CostExpr = cost_expr_max_join(a, b);
+
+/// Re-exports `cost_expr_min_join`.
+///
+/// ## Params
+/// - [a]: first bound.
+/// - [b]: second bound.
+///
+/// ## Returns
+/// Pointwise lower-bound meet.
+cost_min_join(a: CostExpr, b: CostExpr) -> CostExpr = cost_expr_min_join(a, b);
+
+/// Re-exports `cost_monomial_mul`.
+///
+/// ## Params
+/// - [a]: left monomial.
+/// - [b]: right monomial.
+///
+/// ## Returns
+/// `#some(product)` or `#none`.
+cost_mono_mul(a: CostMonomial, b: CostMonomial) -> OptCostMonomial = cost_monomial_mul(a, b);
+
+/// Re-exports core expression builders and inspectors so facade consumers can build and validate expressions
+/// directly through `verify.cost_cert`.
+///
+/// ## Params
+/// - [raw]: raw terms to canonicalize.
+///
+/// ## Returns
+/// Canonical [CostExpr].
+cost_from_terms(raw: [CostTerm]) -> CostExpr = cost_expr_from_terms(raw);
+
+/// Re-exports `cost_expr_zero`.
+///
+/// ## Returns
+/// Zero cost expression.
+cost_zero() -> CostExpr = cost_expr_zero();
+
+/// Re-exports `cost_expr_constant`.
+///
+/// ## Params
+/// - [c]: non-negative integer constant.
+///
+/// ## Returns
+/// Constant cost expression.
+cost_const(c: int) -> CostExpr = cost_expr_constant(c);
+
+/// Re-exports `cost_expr_var`.
+///
+/// ## Params
+/// - [v]: symbolic size variable.
+///
+/// ## Returns
+/// Linear variable cost expression.
+cost_var(v: SizeVar) -> CostExpr = cost_expr_var(v);
+
+/// Re-exports `cost_expr_log_var`.
+///
+/// ## Params
+/// - [v]: symbolic size variable.
+///
+/// ## Returns
+/// Base-2 logarithm cost expression.
+cost_log_var(v: SizeVar) -> CostExpr = cost_expr_log_var(v);
+
+/// Re-exports `cost_expr_validate_canonical`.
+///
+/// ## Params
+/// - [expr]: cost expression to validate.
+///
+/// ## Returns
+/// `#ok` or `#err(detail)`.
+cost_validate_expr(expr: CostExpr) -> ValidateRes = cost_expr_validate_canonical(expr);
+
+/// Re-exports `cost_expr_eval_const_u64`.
+///
+/// ## Params
+/// - [expr]: cost expression.
+///
+/// ## Returns
+/// `#some(u64_ceil)` or `#none`.
+cost_eval_const_u64(expr: CostExpr) -> OptU64 = cost_expr_eval_const_u64(expr);
+
+/// Re-exports `cost_expr_constant_floor_u64`.
+///
+/// ## Params
+/// - [expr]: cost expression.
+///
+/// ## Returns
+/// Floor `u64` of the constant term, or `0`.
+cost_constant_floor_u64(expr: CostExpr) -> int = cost_expr_constant_floor_u64(expr);
+
+/// Re-exports `cost_expr_is_unbounded`.
+///
+/// ## Params
+/// - [expr]: cost expression.
+///
+/// ## Returns
+/// `true` iff `#unbounded`.
+cost_is_unbounded(expr: CostExpr) -> bool = cost_expr_is_unbounded(expr);
+
+/// Re-exports `cost_expr_is_zero`.
+///
+/// ## Params
+/// - [expr]: cost expression.
+///
+/// ## Returns
+/// `true` iff `0`.
+cost_is_zero(expr: CostExpr) -> bool = cost_expr_is_zero(expr);
+
+/// Re-exports `cost_expr_is_super_constant`.
+///
+/// ## Params
+/// - [expr]: cost expression.
+///
+/// ## Returns
+/// `true` iff super-constant.
+cost_is_super_constant(expr: CostExpr) -> bool = cost_expr_is_super_constant(expr);
+
+/// Re-exports `cost_expr_exceeds_n_log_n`.
+///
+/// ## Params
+/// - [expr]: cost expression.
+///
+/// ## Returns
+/// `true` iff exceeds $O(n \log n)$.
+cost_exceeds_n_log_n(expr: CostExpr) -> bool = cost_expr_exceeds_n_log_n(expr);
+
+/// Re-exports `cost_monomial_one`.
+///
+/// ## Returns
+/// Constant monomial `1`.
+cost_mono_one() -> CostMonomial = cost_monomial_one();
+
+/// Re-exports `cost_monomial_var`.
+///
+/// ## Params
+/// - [v]: size variable.
+///
+/// ## Returns
+/// Monomial $v$.
+cost_mono_var(v: SizeVar) -> CostMonomial = cost_monomial_var(v);
+
+/// Re-exports `cost_monomial_log_var`.
+///
+/// ## Params
+/// - [v]: size variable.
+///
+/// ## Returns
+/// Monomial $\log_2(v)$.
+cost_mono_log_var(v: SizeVar) -> CostMonomial = cost_monomial_log_var(v);
+
+/// Re-exports `cost_monomial_exp_var`.
+///
+/// ## Params
+/// - [var]: size variable.
+/// - [base]: exact integer base.
+/// - [var_power]: positive degree.
+///
+/// ## Returns
+/// `#some(monomial)` or `#none`.
+cost_mono_exp_var(var: SizeVar, base: int, var_power: int) -> OptCostMonomial = cost_monomial_exp_var(
+  var,
+  base,
+  var_power,
+);
+
+/// Re-exports `cost_monomial_validate`.
+///
+/// ## Params
+/// - [m]: monomial.
+///
+/// ## Returns
+/// `#ok` or `#err(detail)`.
+cost_mono_validate(m: CostMonomial) -> ValidateRes = cost_monomial_validate(m);
+
+/// Re-exports `cost_monomial_cmp`.
+///
+/// ## Params
+/// - [a]: first monomial.
+/// - [b]: second monomial.
+///
+/// ## Returns
+/// Hardy order comparison `-1`, `0`, or `1`.
+cost_mono_cmp(a: CostMonomial, b: CostMonomial) -> int = cost_monomial_cmp(a, b);
+
+/// Re-exports `cost_monomial_is_const`, `total_poly_degree`, `total_log_degree`, `max_exp_power`, and
+/// `exceeds_n_log_n` via `cost_mono_is_const`.
+///
+/// ## Params
+/// - [m]: monomial.
+///
+/// ## Returns
+/// `true` iff [m] is `1`.
+cost_mono_is_const(m: CostMonomial) -> bool = cost_monomial_is_const(m);
+
+/// Re-exports `cost_monomial_total_poly_degree`.
+///
+/// ## Params
+/// - [m]: monomial.
+///
+/// ## Returns
+/// Sum of polynomial exponents.
+cost_mono_total_poly_degree(m: CostMonomial) -> int = cost_monomial_total_poly_degree(m);
+
+/// Re-exports `cost_monomial_total_log_degree`.
+///
+/// ## Params
+/// - [m]: monomial.
+///
+/// ## Returns
+/// Sum of logarithm exponents.
+cost_mono_total_log_degree(m: CostMonomial) -> int = cost_monomial_total_log_degree(m);
+
+/// Re-exports `cost_monomial_max_exp_power`.
+///
+/// ## Params
+/// - [m]: monomial.
+///
+/// ## Returns
+/// Maximum exponential degree, or `0`.
+cost_mono_max_exp_power(m: CostMonomial) -> int = cost_monomial_max_exp_power(m);
+
+/// Re-exports `cost_monomial_exceeds_n_log_n`.
+///
+/// ## Params
+/// - [m]: monomial.
+///
+/// ## Returns
+/// `true` iff [m] exceeds $O(n \log n)$.
+cost_mono_exceeds_n_log_n(m: CostMonomial) -> bool = cost_monomial_exceeds_n_log_n(m);
+
+/// Re-exports `monomial_big_o_dominates` (`derived = O(target)`).
+cost_mono_big_o(target: CostMonomial, derived: CostMonomial) -> bool = monomial_big_o_dominates(
+  target,
+  derived,
+);
+
+/// Re-exports `monomial_little_o_dominates` (`derived = o(target)`).
+cost_mono_little_o(target: CostMonomial, derived: CostMonomial) -> bool = monomial_little_o_dominates(
+  target,
+  derived,
+);
+
+/// Re-exports `cost_big_o_dominates` (`derived = O(target)`).
+cost_big_o(target: CostExpr, derived: CostExpr) -> bool = cost_big_o_dominates(target, derived);
+
+/// Re-exports `cost_little_o_dominates` (`derived = o(target)`).
+cost_little_o(target: CostExpr, derived: CostExpr) -> bool = cost_little_o_dominates(target, derived);
+
+/// Re-exports `cost_at_most_dominates` (`target - derived >= 0` on all $v \ge 0$).
+cost_at_most(target: CostExpr, derived: CostExpr) -> bool = cost_at_most_dominates(target, derived);
+
+/// Re-exports `check_claim_dominates_zero_alloc`.
+cost_check_claim(
+  bound: CostExpr,
+  kind: CostClaimKind,
+  derived: CostExpr,
+) -> bool = check_claim_dominates_zero_alloc(bound, kind, derived);

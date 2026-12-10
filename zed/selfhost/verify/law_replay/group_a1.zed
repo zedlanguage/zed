@@ -1,0 +1,389 @@
+//! Group A1 law replay (Laws 1-3): `IdentityReindex`, `ReindexFusion` and `FamReindexFusion`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_a1.rs
+//!
+//! Law 3 lives in `group_a1_fam` to keep both files under 500 lines. Every replay function threads the module
+//! and [ReplayBatch] through a [BatchModOut] record instead of Rust `&mut` borrows.
+
+import verify.law_replay.group_util.{fact_at, kind_is_prim, node_opt};
+
+import verify.law_replay.guards.{is_identity_lambda, is_pure_total_lambda_val};
+
+import verify.law_replay.guards_core.{cert_is_identity, compose_certs};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_can_fire_pair,
+  replay_batch_mark_covered,
+  replay_batch_mark_covered_pair,
+  replay_batch_mark_dead,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{
+  ReplayIndex,
+  replay_index_is_single_use,
+  replay_index_producer,
+  replay_index_remap_of,
+};
+
+import verify.law_replay.index_emit.{
+  EmitValOut,
+  collect_prim_nodes,
+  node_span,
+  replay_batch_create_region,
+  replay_batch_emit_apply_indirect,
+  replay_batch_emit_lambda,
+  replay_batch_emit_prim,
+  set_region_results,
+};
+
+import intern.interner.{StringInterner};
+
+import verify.law_replay.keypath.{
+  EmitSite,
+  emit_site_append,
+  emit_site_before,
+  node_inputs_arr,
+  node_outputs_arr,
+};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.remap.{NodeRemapInfo, ZirInjectivityCert};
+
+/// Law 1 (`IdentityReindex`): `reindex(f, id) == f`.
+///
+/// Mirrors `group_a1::replay_identity_reindex`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_identity_reindex(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  // The candidate list is a snapshot taken before any rewrite, as in Rust.
+  cands = collect_prim_nodes(m, b, #reindex);
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < cands.len;
+    cand = cands[i] else #outOfBounds -> (-1, -1);
+    (_, nid) = cand;
+    st' = if replay_batch_can_fire_one(st.batch, nid) then identity_reindex_one(st, idx, nid) else st;
+    st
+  }
+}
+
+/// Rewrites one `Reindex` node whose key function is the identity.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [nid]: Candidate `Reindex` node.
+///
+/// ## Returns
+/// Updated [BatchModOut]; unchanged when the node does not match.
+local identity_reindex_one(st: BatchModOut, idx: ReplayIndex, nid: int) -> BatchModOut {
+  inputs = node_inputs_arr(st.module, nid);
+  outputs = node_outputs_arr(st.module, nid);
+  in0 = inputs[0] else #outOfBounds -> -1;
+  in1 = inputs[1] else #outOfBounds -> -1;
+  out0 = outputs[0] else #outOfBounds -> -1;
+  // The key function must be an identity lambda, or the attached certificate must be the identity.
+  ok = match replay_index_remap_of(idx, st.module, nid) {
+    #none -> false,
+    #some(info) -> is_plain_reindex(info)
+      && inputs.len == 2
+      && outputs.len == 1
+      && (is_identity_lambda(st.module, idx, in1) || cert_is_identity(info)),
+  };
+  if !ok { st } else {
+    // Forward the output to the (resolved) source and retire the node.
+    repl = replay_batch_resolve(st.batch, in0);
+    b1 = replay_batch_substitute(st.batch, out0, repl);
+    b2 = replay_batch_mark_dead(b1, nid);
+    st with { batch = replay_batch_mark_covered(b2, nid) }
+  }
+}
+
+/// Law 2 (`ReindexFusion`): `reindex(reindex(f, r1), r2) == reindex(f, r2 . r1)`.
+///
+/// Mirrors `group_a1::replay_reindex_fusion`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [interner]: Symbol [StringInterner] used to hash composed certificates.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_reindex_fusion(
+  m: ZirModule,
+  idx: ReplayIndex,
+  interner: StringInterner,
+  b: ReplayBatch,
+) -> BatchModOut {
+  cands = collect_prim_nodes(m, b, #reindex);
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < cands.len;
+    cand = cands[i] else #outOfBounds -> (-1, -1);
+    (rid, n2) = cand;
+    // Only an outer `Reindex` fed by a fusable inner `Reindex` with a composable certificate fires.
+    st' = if !replay_batch_can_fire_one(st.batch, n2) { st } else {
+      match match_reindex_chain(st.module, idx, rid, n2, st.batch) {
+        #none -> st,
+        #some(ch) -> match compose_certs(ch.info1.cert, ch.info2.cert, interner) {
+          #none -> st,
+          #some(cert) -> emit_reindex_fusion(st, idx, rid, n2, ch, cert),
+        },
+      }
+    };
+    st
+  }
+}
+
+/// Emits the fused `Reindex` of one matched chain and retires the outer (and single-use inner) node.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [rid]: Region holding both nodes.
+/// - [n2]: Outer `Reindex` node.
+/// - [ch]: Matched [ReindexChain].
+/// - [cert]: Composed [ZirInjectivityCert].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local emit_reindex_fusion(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  rid: int,
+  n2: int,
+  ch: ReindexChain,
+  cert: ZirInjectivityCert,
+) -> BatchModOut {
+  site = emit_site_before(rid, n2, node_span(st.module, n2));
+  // The fused key function is the closed-over composition `x -> r2(r1(x))`.
+  comp = emit_composed_unary_lambda(st.module, st.batch, site, ch.r1, ch.r2);
+  f_res = replay_batch_resolve(comp.batch, ch.f_val);
+  fused = replay_batch_emit_prim(comp.batch, comp.module, site, #reindex, [f_res, comp.vid], ch.out_fact);
+  // The fused node inherits the outer remap metadata with the composed certificate.
+  info = ch.info2 with { node = fused.nid, cert = #some(cert), may_collide = false };
+  m2 = fused.module with { remaps = fused.module.remaps.push(info) };
+  b1 = replay_batch_substitute(fused.batch, ch.out_v, fused.vid);
+  b2 = replay_batch_mark_dead(b1, n2);
+  // The inner node dies only when the outer node was its single use.
+  b3 = if replay_index_is_single_use(idx, ch.inner_val) then replay_batch_mark_dead(b2, ch.n1) else b2;
+  BatchModOut(batch: replay_batch_mark_covered_pair(b3, n2, ch.n1), module: m2)
+}
+
+/// Matched operands of one Law 2 site mirroring `group_a1::ReindexChain`.
+///
+/// ## Fields
+/// - [n1]: Inner `Reindex` node.
+/// - [inner_val]: Output of [n1] consumed by the outer node.
+/// - [f_val]: Source operand of [n1].
+/// - [r1]: Inner key function.
+/// - [r2]: Outer key function.
+/// - [info1]: Remap metadata of [n1].
+/// - [info2]: Remap metadata of the outer node.
+/// - [out_fact]: [EdgeFact] of the outer output.
+/// - [out_v]: Outer output `ValueId`.
+struct ReindexChain {
+  n1: int,
+  inner_val: int,
+  f_val: int,
+  r1: int,
+  r2: int,
+  info1: NodeRemapInfo,
+  info2: NodeRemapInfo,
+  out_fact: EdgeFact,
+  out_v: int,
+}
+
+/// Returns `true` iff [info] is a collision-free `Reindex` without a value function.
+///
+/// Mirrors `group_a1::is_plain_reindex`.
+///
+/// ## Params
+/// - [info]: Remap metadata.
+///
+/// ## Returns
+/// `true` for a plain key-only reindex.
+is_plain_reindex(info: NodeRemapInfo) -> bool = !info.may_collide
+  && match info.op { #reindex(rm) -> !rm.has_val_fn, _ -> false };
+
+/// Matches the outer half of a Law 2 chain and delegates the inner half to [match_reindex_inner].
+///
+/// Mirrors `group_a1::match_reindex_chain`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [rid]: Region of [n2].
+/// - [n2]: Candidate outer `Reindex` node.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// `#some(ReindexChain)` or `#none`.
+local match_reindex_chain(m: ZirModule, idx: ReplayIndex, rid: int, n2: int, b: ReplayBatch) -> #some(
+  ReindexChain,
+)
+  | #none = match replay_index_remap_of(idx, m, n2) {
+  #none -> #none,
+  #some(info2) -> {
+    in2 = node_inputs_arr(m, n2);
+    out2 = node_outputs_arr(m, n2);
+    in2_0 = in2[0] else #outOfBounds -> -1;
+    head_ok = is_plain_reindex(info2) && in2.len == 2 && out2.len == 1;
+    prod = if head_ok then replay_index_producer(idx, in2_0) else #none;
+    match prod { #none -> #none, #some(n1) -> match_reindex_inner(m, idx, rid, n2, b, info2, n1) }
+  },
+};
+
+/// Matches the inner `Reindex` [n1] of a Law 2 chain whose outer node is [n2].
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [rid]: Region of [n2].
+/// - [n2]: Outer `Reindex` node.
+/// - [b]: Active [ReplayBatch].
+/// - [info2]: Remap metadata of [n2].
+/// - [n1]: Producer of the outer source operand.
+///
+/// ## Returns
+/// `#some(ReindexChain)` or `#none`.
+local match_reindex_inner(
+  m: ZirModule,
+  idx: ReplayIndex,
+  rid: int,
+  n2: int,
+  b: ReplayBatch,
+  info2: NodeRemapInfo,
+  n1: int,
+) -> #some(ReindexChain) | #none = match (replay_index_remap_of(idx, m, n1), node_opt(m, n1)) {
+  (#some(info1), #some(node1)) -> {
+    in1 = node_inputs_arr(m, n1);
+    in2 = node_inputs_arr(m, n2);
+    out2 = node_outputs_arr(m, n2);
+    in1_0 = in1[0] else #outOfBounds -> -1;
+    in1_1 = in1[1] else #outOfBounds -> -1;
+    in2_0 = in2[0] else #outOfBounds -> -1;
+    in2_1 = in2[1] else #outOfBounds -> -1;
+    out2_0 = out2[0] else #outOfBounds -> -1;
+    // Both nodes must fire, share a region, be plain reindexes, and carry pure-total key functions.
+    ok = replay_batch_can_fire_pair(b, n2, n1)
+      && node1.region == rid
+      && kind_is_prim(node1.kind, #reindex)
+      && is_plain_reindex(info1)
+      && in1.len == 2
+      && is_pure_total_lambda_val(m, idx, in1_1)
+      && is_pure_total_lambda_val(m, idx, in2_1);
+    if ok then #some(
+      ReindexChain(
+        n1:,
+        inner_val: in2_0,
+        f_val: in1_0,
+        r1: in1_1,
+        r2: in2_1,
+        info1:,
+        info2:,
+        out_fact: fact_at(m, out2_0),
+        out_v: out2_0,
+      ),
+    ) else #none
+  },
+  _ -> #none,
+};
+
+/// Emits the closed-over composition `x -> second_fn(first_fn(x))`.
+///
+/// Mirrors `group_a1::emit_composed_unary_lambda`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [b]: Active [ReplayBatch].
+/// - [site]: Emission [EmitSite] for the lambda node.
+/// - [first_fn]: Inner function value.
+/// - [second_fn]: Outer function value.
+///
+/// ## Returns
+/// [EmitValOut] holding the composed lambda.
+emit_composed_unary_lambda(
+  m: ZirModule,
+  b: ReplayBatch,
+  site: EmitSite,
+  first_fn: int,
+  second_fn: int,
+) -> EmitValOut {
+  f1 = replay_batch_resolve(b, first_fn);
+  f2 = replay_batch_resolve(b, second_fn);
+  // Body parameters: the argument `x`, then the two captured functions.
+  cr = replay_batch_create_region(b, m, #lambda, [edge_fact_unknown(), fact_at(m, f1), fact_at(m, f2)]);
+  p0 = cr.params[0] else #outOfBounds -> -1;
+  p1 = cr.params[1] else #outOfBounds -> -1;
+  p2 = cr.params[2] else #outOfBounds -> -1;
+  body_site = emit_site_append(cr.rid, site.span);
+  mid = replay_batch_emit_apply_indirect(cr.batch, cr.module, body_site, [p1, p0], edge_fact_unknown());
+  res = replay_batch_emit_apply_indirect(
+    mid.batch,
+    mid.module,
+    body_site,
+    [p2, mid.vid],
+    edge_fact_unknown(),
+  );
+  m2 = set_region_results(res.module, cr.rid, [res.vid]);
+  replay_batch_emit_lambda(res.batch, m2, site, cr.rid, [f1, f2], [#unknown], [#unknown])
+}
+
+/// Emits the key-only predicate `(k, v) -> pred_fn(key_fn(k), v)`.
+///
+/// Mirrors `group_a1::emit_composed_key_only_pred`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [b]: Active [ReplayBatch].
+/// - [site]: Emission [EmitSite] for the lambda node.
+/// - [key_fn]: Key function value.
+/// - [pred_fn]: Binary predicate value.
+///
+/// ## Returns
+/// [EmitValOut] holding the composed predicate lambda.
+emit_composed_key_only_pred(
+  m: ZirModule,
+  b: ReplayBatch,
+  site: EmitSite,
+  key_fn: int,
+  pred_fn: int,
+) -> EmitValOut {
+  k_cap = replay_batch_resolve(b, key_fn);
+  p_cap = replay_batch_resolve(b, pred_fn);
+  // Body parameters: key, value, then the two captured functions.
+  facts = [edge_fact_unknown(), edge_fact_unknown(), fact_at(m, k_cap), fact_at(m, p_cap)];
+  cr = replay_batch_create_region(b, m, #lambda, facts);
+  p0 = cr.params[0] else #outOfBounds -> -1;
+  p1 = cr.params[1] else #outOfBounds -> -1;
+  p2 = cr.params[2] else #outOfBounds -> -1;
+  p3 = cr.params[3] else #outOfBounds -> -1;
+  body_site = emit_site_append(cr.rid, site.span);
+  rk = replay_batch_emit_apply_indirect(cr.batch, cr.module, body_site, [p2, p0], edge_fact_unknown());
+  res = replay_batch_emit_apply_indirect(
+    rk.batch,
+    rk.module,
+    body_site,
+    [p3, rk.vid, p1],
+    edge_fact_typed(#bool),
+  );
+  m2 = set_region_results(res.module, cr.rid, [res.vid]);
+  replay_batch_emit_lambda(res.batch, m2, site, cr.rid, [k_cap, p_cap], [#unknown, #unknown], [#bool])
+}

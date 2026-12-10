@@ -1,0 +1,333 @@
+//! Independent incremental `O(|patch| + log F)` TCB structural replay driver (with single-pass
+//! `O(|caller| + log F)` same-caller batching) for `verify.rec_fuse_check`.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_replay.rs
+
+import ds.id.{fill_ints, set_int};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import verify.fuse_check.zir_eq.{func_def_empty, region_empty};
+
+import verify.rec_fuse_check_builder.{
+  VerifyCloneScratch,
+  emitter_begin_function,
+  emitter_new,
+  emitter_set_region_results,
+  scratch_clear,
+  scratch_new,
+  scratch_set_r,
+};
+
+import verify.rec_fuse_check_codec.{default_rec_fuse_step};
+
+import verify.rec_fuse_check_emit.{
+  bind_vmap_pairs,
+  clone_node_iterative,
+  map_vals_list,
+  param_specs_for_vals,
+  topo_nodes,
+};
+
+import verify.rec_fuse_check_emit_meta.{check_single_func_signature, finalize_func_patch};
+
+import verify.rec_fuse_check_hash.{
+  RecFuseModuleHasher,
+  rec_fuse_module_hasher_new,
+  rec_fuse_module_hasher_update_func,
+};
+
+import verify.rec_fuse_check_precond.{OptCallerOrder, PrecondCtx, compute_func_impure_mask};
+
+import verify.rec_fuse_check_replay_sites.{SiteEntry, build_caller_order, emit_site, verify_batch_plans};
+
+import verify.rec_fuse_check_splice.{
+  FuncNodeFenwick,
+  compute_func_node_counts,
+  compute_metadata_indices,
+  compute_module_region_orders,
+  compute_value_use_counts,
+  fenwick_new,
+  fenwick_prefix_sum,
+  fenwick_set,
+  splice_func_patch,
+};
+
+import verify.rec_fuse_check_splice_append.{SpliceIndexState};
+
+import verify.rec_fuse_check_types.{RecFuseCheckError, RecFuseStep, err_witness, rec_fuse_witness_caller};
+
+import zir.arr.{OptInt, get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+/// Persistent incremental replay state executing `k` steps in `O((V + E) log F)` total time.
+///
+/// Mirrors `rec_fuse_check_replay::VerifyReplayState`.
+struct VerifyReplayState {
+  current: ZirModule,
+  region_orders: [[NodeId]],
+  use_counts: [int],
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+  keypath_regions: [bool],
+  func_impure: [bool],
+  fenwick: FuncNodeFenwick,
+  hasher: RecFuseModuleHasher,
+  scratch: VerifyCloneScratch,
+}
+
+/// Output of [rewrite_caller_batch_patch].
+local struct BatchPatchOut { patch: ZirModule, emitted: [NodeId], scratch: VerifyCloneScratch }
+
+/// Result of [verify_replay_state_new].
+type ReplayStateRes = #ok(VerifyReplayState) | #err(RecFuseCheckError);
+
+/// Result of [verify_replay_batch].
+type ReplayBatchRes = #ok((VerifyReplayState, Digest)) | #err(RecFuseCheckError);
+
+/// Initializes replay indices, Fenwick tree, and incremental α-hasher in `O(V + E)` once.
+///
+/// Mirrors `VerifyReplayState::new`.
+verify_replay_state_new(
+  before: ZirModule,
+  before_digest: Digest,
+  interner: StringInterner,
+) -> ReplayStateRes = match compute_module_region_orders(before) {
+  #err(e) -> #err(#invalidZir(e)),
+  #ok(region_orders) -> {
+    use_counts = compute_value_use_counts(before);
+    meta = compute_metadata_indices(before);
+    func_impure = compute_func_impure_mask(before);
+    fenwick = fenwick_new(compute_func_node_counts(before));
+    match rec_fuse_module_hasher_new(
+      before,
+      region_orders,
+      meta.remap_index,
+      meta.keypath_index,
+      before_digest,
+      interner,
+    ) {
+      #err(e) -> #err(#invalidZir(e)),
+      #ok(hasher) -> #ok(
+        VerifyReplayState(
+          current: before,
+          region_orders:,
+          use_counts:,
+          remap_index: meta.remap_index,
+          keypath_index: meta.keypath_index,
+          keypath_regions: meta.keypath_regions,
+          func_impure:,
+          fenwick:,
+          hasher:,
+          scratch: scratch_new(),
+        ),
+      ),
+    }
+  },
+};
+
+/// Rebuilds [caller_func] with all batched [sites] applied in a single `O(|caller|)` pass.
+///
+/// Mirrors `rec_fuse_check_replay::rewrite_caller_batch_patch`.
+local rewrite_caller_batch_patch(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+  caller_func: FuncId,
+  caller_region: RegionId,
+  sites: [SiteEntry],
+  skip_nodes: Set(NodeId),
+  replace_map: Map(NodeId, int),
+  dropped_remaps: [NodeId],
+  scratch: VerifyCloneScratch,
+) -> #ok(BatchPatchOut) | #err(RecFuseCheckError) {
+  sc0 = scratch_clear(scratch);
+  func = m.funcs[caller_func] else #outOfBounds -> func_def_empty();
+  orig_reg = m.regions[caller_region] else #outOfBounds -> region_empty();
+  specs = param_specs_for_vals(m, orig_reg.params);
+  (e1, _fid, new_body, new_params) = emitter_begin_function(
+    emitter_new(),
+    func.name,
+    specs,
+    func.exported,
+    func.span,
+  );
+  sc1 = bind_vmap_pairs(scratch_set_r(sc0, caller_region, new_body), orig_reg.params, new_params);
+  order = topo_nodes(region_orders, caller_region);
+  walk = loop i {
+    initial .ce = e1;
+    initial .cs = sc1;
+    initial .emitted = fill_ints(sites.len, 0);
+    while i < order.len;
+    nid = get_int(order, i, -1);
+    if !skip_nodes.contains(nid) {
+      if replace_map.contains(nid) {
+        j = replace_map.get(nid) else #notFound -> 0;
+        (e2, sc2, em2) = match sites[j] {
+          #outOfBounds -> (ce, cs, emitted),
+          site -> {
+            (ea, enid, sca) = emit_site(m, region_orders, ce, new_body, site.kind, cs);
+            (ea, sca, set_int(emitted, j, enid))
+          },
+        };
+        ce' = e2;
+        cs' = sc2;
+        emitted' = em2;
+      } else {
+        (e2, sc2) = clone_node_iterative(m, region_orders, ce, new_body, nid, cs);
+        ce' = e2;
+        cs' = sc2;
+      };
+    };
+  };
+  (e3, mapped_res) = map_vals_list(walk.ce, walk.cs.vmap, orig_reg.results);
+  e4 = emitter_set_region_results(e3, new_body, mapped_res);
+  match finalize_func_patch(m, caller_region, e4, walk.cs, remap_index, keypath_index, dropped_remaps) {
+    #err(e) -> #err(#invalidZir(e)),
+    #ok(patch) -> #ok(BatchPatchOut(patch:, emitted: walk.emitted, scratch: walk.cs)),
+  }
+}
+
+/// Checks every site's replayed global compacted `NodeId` against its witness `expected_handle`.
+local check_emitted_handles(base: int, sites: [SiteEntry], emitted_locals: [NodeId], start_idx: int) -> #ok
+  | #err(RecFuseCheckError) {
+  err_res = loop j {
+    initial .err_v: #none | #some(RecFuseCheckError) = #none;
+    while j < sites.len && err_v is #none;
+    err_v' = match sites[j] {
+      #outOfBounds -> err_v,
+      site -> {
+        actual = base + get_int(emitted_locals, j, 0);
+        if actual != site.expected_handle { #some(err_witness(start_idx + j, site.mismatch_reason)) } else {
+          err_v
+        }
+      },
+    };
+  }.err_v;
+  match err_res { #some(e) -> #err(e), #none -> #ok }
+}
+
+/// Verifies handles and signatures, splices [po] into [st], and incrementally updates the module digest.
+local splice_and_rehash_batch(
+  st: VerifyReplayState,
+  caller_func: FuncId,
+  caller_region: RegionId,
+  sites: [SiteEntry],
+  po: BatchPatchOut,
+  start_idx: int,
+  interner: StringInterner,
+) -> ReplayBatchRes {
+  base = fenwick_prefix_sum(st.fenwick, caller_func);
+  match check_emitted_handles(base, sites, po.emitted, start_idx) {
+    #err(e) -> #err(e),
+    #ok -> match check_single_func_signature(st.current, caller_region, po.patch, caller_func, start_idx) {
+      #err(e) -> #err(e),
+      #ok -> {
+        sidx = SpliceIndexState(
+          region_orders: st.region_orders,
+          use_counts: st.use_counts,
+          remap_index: st.remap_index,
+          keypath_index: st.keypath_index,
+          keypath_regions: st.keypath_regions,
+        );
+        match splice_func_patch(st.current, caller_func, caller_region, po.patch, sidx) {
+          #err(e) -> #err(#invalidZir(e)),
+          #ok(sp_out) -> {
+            fw1 = fenwick_set(st.fenwick, caller_func, sp_out.new_nodes);
+            match rec_fuse_module_hasher_update_func(
+              st.hasher,
+              sp_out.module,
+              sp_out.idx.region_orders,
+              sp_out.idx.remap_index,
+              sp_out.idx.keypath_index,
+              caller_func,
+              interner,
+            ) {
+              #err(e) -> #err(#invalidZir(e)),
+              #ok((h1, next_digest)) -> {
+                st1 = VerifyReplayState(
+                  current: sp_out.module,
+                  region_orders: sp_out.idx.region_orders,
+                  use_counts: sp_out.idx.use_counts,
+                  remap_index: sp_out.idx.remap_index,
+                  keypath_index: sp_out.idx.keypath_index,
+                  keypath_regions: sp_out.idx.keypath_regions,
+                  func_impure: st.func_impure,
+                  fenwick: fw1,
+                  hasher: h1,
+                  scratch: po.scratch,
+                );
+                #ok((st1, next_digest))
+              },
+            }
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Independently verifies preconditions and replays a non-empty same-caller [batch] in ONE `O(|caller|)`
+/// rewrite/splice and ONE `O(|caller| + log F)` incremental α-hash update.
+///
+/// Mirrors `VerifyReplayState::replay_batch`.
+verify_replay_batch(
+  st: VerifyReplayState,
+  batch: [RecFuseStep],
+  start_idx: int,
+  interner: StringInterner,
+) -> ReplayBatchRes {
+  first = batch[0] else #outOfBounds -> default_rec_fuse_step();
+  batch_region = rec_fuse_witness_caller(first.witness).caller_region;
+  caller_order: OptCallerOrder = if batch.len > 1
+    && batch_region >= 0
+    && batch_region < st.region_orders.len {
+    #some(build_caller_order(st.current, st.region_orders, st.func_impure, batch_region))
+  } else { #none };
+  ctx = PrecondCtx(
+    module: st.current,
+    region_orders: st.region_orders,
+    use_counts: st.use_counts,
+    remap_index: st.remap_index,
+    keypath_regions: st.keypath_regions,
+    func_impure: st.func_impure,
+    interner:,
+    caller_order:,
+  );
+  match verify_batch_plans(ctx, batch, start_idx) {
+    #err(e) -> #err(e),
+    #ok(bp) -> match bp.sites[0] {
+      #outOfBounds -> #err(err_witness(start_idx, "empty replay batch")),
+      s0 -> match rewrite_caller_batch_patch(
+        st.current,
+        st.region_orders,
+        st.remap_index,
+        st.keypath_index,
+        s0.caller_func,
+        s0.caller_region,
+        bp.sites,
+        bp.skip_nodes,
+        bp.replace_map,
+        bp.dropped_remaps,
+        st.scratch,
+      ) {
+        #err(e) -> #err(e),
+        #ok(po) -> splice_and_rehash_batch(
+          st,
+          s0.caller_func,
+          s0.caller_region,
+          bp.sites,
+          po,
+          start_idx,
+          interner,
+        ),
+      },
+    },
+  }
+}

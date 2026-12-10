@@ -1,0 +1,233 @@
+//! Shared canonical `0..len` `ArrayGet` fold-`Theta` extraction and integer guard matchers shared by
+//! `rec_fuse_check_precond_stream` and `rec_fuse_check_precond_reindex`.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_precond_stream.rs
+
+import verify.fuse_check.zir_eq.{node_empty, region_empty};
+
+import verify.rec_fuse_check_emit.{node_inputs_or_empty, node_outputs_or_empty, topo_nodes};
+
+import verify.rec_fuse_check_precond_prim.{OptNodeId, value_def_empty};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule, zir_const_val};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Extracted canonical `0..len` `ArrayGet` fold `Theta` structure.
+///
+/// Mirrors `rec_fuse_check_precond_stream::ExtractedFoldTheta`.
+struct ExtractedFoldTheta {
+  theta_node: NodeId,
+  body: RegionId,
+  get_node: NodeId,
+  elem_val: ValueId,
+  acc_param: ValueId,
+  next_acc: ValueId,
+  step_skip: [NodeId],
+}
+
+/// Matches a constant integer node with value equal to [expected].
+///
+/// Mirrors `rec_fuse_check_precond_stream::const_int_node`.
+const_int_node(m: ZirModule, v: ValueId, expected: int) -> OptNodeId {
+  vd = m.values[v] else #outOfBounds -> value_def_empty();
+  match vd.origin {
+    #nodeOutput(nid, 0) -> match (m.nodes[nid] else #outOfBounds -> node_empty()).kind {
+      #constVal(cid) -> match zir_const_val(m, cid) {
+        #some(#int(n)) -> if n == expected then #some(nid) else #none,
+        _ -> #none,
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  }
+}
+
+/// Matches a guard node testing `len_val > 0` or `0 < len_val`.
+///
+/// Mirrors `rec_fuse_check_precond_stream::match_gt_zero_node`.
+match_gt_zero_node(m: ZirModule, pred_val: ValueId, len_val: ValueId) -> OptNodeId {
+  vd = m.values[pred_val] else #outOfBounds -> value_def_empty();
+  match vd.origin {
+    #nodeOutput(nid, 0) -> {
+      ins = node_inputs_or_empty(m, nid);
+      if ins.len != 2 { #none } else {
+        i0 = get_int(ins, 0, -1);
+        i1 = get_int(ins, 1, -1);
+        ok = match (m.nodes[nid] else #outOfBounds -> node_empty()).kind {
+          #prim(#gt) -> i0 == len_val && match const_int_node(m, i1, 0) { #some(_) -> true, #none -> false },
+          #prim(#lt) -> match const_int_node(m, i0, 0) { #some(_) -> true, #none -> false } && i1 == len_val,
+          _ -> false,
+        };
+        if ok then #some(nid) else #none
+      }
+    },
+    _ -> #none,
+  }
+}
+
+/// Matches the canonical `idx + 1 < len` fold loop counter and returns `[one_node, next_idx_n, cont_n]`.
+///
+/// Mirrors `rec_fuse_check_precond_reindex::match_fold_loop_counter`.
+match_fold_loop_counter(
+  m: ZirModule,
+  body: RegionId,
+  use_counts: [int],
+  idx_p: ValueId,
+  len_p: ValueId,
+  cont_v: ValueId,
+  next_idx_v: ValueId,
+) -> #none | #some([NodeId]) {
+  nvd = m.values[next_idx_v] else #outOfBounds -> value_def_empty();
+  match nvd.origin {
+    #nodeOutput(next_idx_n, 0) -> {
+      nnd = m.nodes[next_idx_n] else #outOfBounds -> node_empty();
+      add_ins = node_inputs_or_empty(m, next_idx_n);
+      is_add = match nnd.kind { #prim(#add) -> true, _ -> false };
+      if nnd.region != body || !is_add || add_ins.len != 2 || get_int(add_ins, 0, -1) != idx_p {
+        #none
+      } else {
+        one_val = get_int(add_ins, 1, -1);
+        match const_int_node(m, one_val, 1) {
+          #none -> #none,
+          #some(one_node) -> {
+            cvd = m.values[cont_v] else #outOfBounds -> value_def_empty();
+            match cvd.origin {
+              #nodeOutput(cont_n, 0) -> {
+                cnd = m.nodes[cont_n] else #outOfBounds -> node_empty();
+                cins = node_inputs_or_empty(m, cont_n);
+                is_lt = match cnd.kind { #prim(#lt) -> true, _ -> false };
+                ok = (m.nodes[one_node] else #outOfBounds -> node_empty()).region == body
+                  && cnd.region == body
+                  && is_lt
+                  && cins.len == 2
+                  && get_int(cins, 0, -1) == next_idx_v
+                  && get_int(cins, 1, -1) == len_p
+                  && get_int(use_counts, one_val, 0) == 1
+                  && get_int(use_counts, next_idx_v, 0) == 2
+                  && get_int(use_counts, cont_v, 0) == 1;
+                if ok then #some([one_node, next_idx_n, cont_n]) else #none
+              },
+              _ -> #none,
+            }
+          },
+        }
+      }
+    },
+    _ -> #none,
+  }
+}
+
+/// Scans [body] for a unique `ArrayGet(arr_p, idx_p)` node and returns `(get_node, elem_val)`.
+local find_unique_array_get(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  body: RegionId,
+  arr_p: ValueId,
+  idx_p: ValueId,
+) -> #none | #some((NodeId, ValueId)) {
+  order = topo_nodes(region_orders, body);
+  scan = loop i {
+    initial .gn = -1;
+    initial .ev = -1;
+    initial .dup = false;
+    while i < order.len && !dup;
+    nid = get_int(order, i, -1);
+    is_get = match (m.nodes[nid] else #outOfBounds -> node_empty()).kind {
+      #prim(#arrayGet) -> true,
+      _ -> false,
+    };
+    ins = node_inputs_or_empty(m, nid);
+    if is_get && ins.len == 2 && get_int(ins, 0, -1) == arr_p && get_int(ins, 1, -1) == idx_p {
+      outs = node_outputs_or_empty(m, nid);
+      if gn >= 0 || outs.len == 0 {
+        dup' = true;
+      } else {
+        gn' = nid;
+        ev' = get_int(outs, 0, -1);
+      };
+    };
+  };
+  if scan.dup || scan.gn < 0 then #none else #some((scan.gn, scan.ev))
+}
+
+/// Extracts a canonical index `0..len` `ArrayGet` fold `Theta` from [run_br].
+///
+/// Mirrors `rec_fuse_check_precond_stream::extract_array_fold_theta`.
+extract_array_fold_theta(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  run_br: RegionId,
+  use_counts: [int],
+) -> #none | #some(ExtractedFoldTheta) {
+  rreg = m.regions[run_br] else #outOfBounds -> region_empty();
+  order = topo_nodes(region_orders, run_br);
+  if order.len == 0 { #none } else {
+    theta_node = get_int(order, order.len - 1, -1);
+    match (m.nodes[theta_node] else #outOfBounds -> node_empty()).kind {
+      #theta(body) -> {
+        tins = node_inputs_or_empty(m, theta_node);
+        touts = node_outputs_or_empty(m, theta_node);
+        breg = m.regions[body] else #outOfBounds -> region_empty();
+        if tins.len != 2
+          || touts.len != 2
+          || rreg.params.len != 3
+          || rreg.results.len != 1
+          || rreg.nodes.len != 2
+          || breg.params.len != 2
+          || breg.results.len != 3 { #none } else {
+          match const_int_node(m, get_int(tins, 0, -1), 0) {
+            #none -> #none,
+            #some(zero_n) -> {
+              shape_ok = (m.nodes[zero_n] else #outOfBounds -> node_empty()).region == run_br
+                && get_int(use_counts, get_int(tins, 0, -1), 0) == 1
+                && get_int(tins, 1, -1) == get_int(rreg.params, 2, -2)
+                && get_int(use_counts, get_int(rreg.params, 2, -1), 0) == 1
+                && get_int(use_counts, get_int(touts, 0, -1), 0) == 0
+                && get_int(touts, 1, -1) == get_int(rreg.results, 0, -2)
+                && get_int(use_counts, get_int(touts, 1, -1), 0) == 1;
+              if !shape_ok { #none } else {
+                idx_p = get_int(breg.params, 0, -1);
+                acc_p = get_int(breg.params, 1, -1);
+                arr_p = get_int(rreg.params, 0, -1);
+                len_p = get_int(rreg.params, 1, -1);
+                match match_fold_loop_counter(
+                  m,
+                  body,
+                  use_counts,
+                  idx_p,
+                  len_p,
+                  get_int(breg.results, 0, -1),
+                  get_int(breg.results, 1, -1),
+                ) {
+                  #none -> #none,
+                  #some(step_skip) -> match find_unique_array_get(m, region_orders, body, arr_p, idx_p) {
+                    #none -> #none,
+                    #some((gn, elem_val)) -> if get_int(use_counts, idx_p, 0) == 2
+                      && get_int(use_counts, arr_p, 0) == 1
+                      && get_int(use_counts, len_p, 0) == 1 {
+                      #some(
+                        ExtractedFoldTheta(
+                          theta_node:,
+                          body:,
+                          get_node: gn,
+                          elem_val:,
+                          acc_param: acc_p,
+                          next_acc: get_int(breg.results, 2, -1),
+                          step_skip:,
+                        ),
+                      )
+                    } else { #none },
+                  },
+                }
+              }
+            },
+          }
+        }
+      },
+      _ -> #none,
+    }
+  }
+}

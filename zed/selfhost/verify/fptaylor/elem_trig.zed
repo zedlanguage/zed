@@ -1,0 +1,161 @@
+//! Exact outward-rounded rational trigonometric enclosures ($\pi$, $\sin$, $\cos$) over [RatInterval] via
+//! Machin's formula, range reduction modulo $2\pi$, and alternating Taylor polynomials with quadratic
+//! remainder guards.
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor/elem.rs (trigonometric half) 1-to-1.
+
+import verify.fptaylor.format.{rat_div_or_zero, rat_inv_pow2};
+
+import verify.fptaylor.interval_base.{
+  RatInterval,
+  rat_iv_add,
+  rat_iv_clamp_unit,
+  rat_iv_from_i64,
+  rat_iv_inflate,
+  rat_iv_midpoint,
+  rat_iv_mul,
+  rat_iv_neg,
+  rat_iv_point,
+  rat_iv_sub,
+  round_down_if_wide,
+  round_up_if_wide,
+};
+
+import num.rat.{Rat, rat_abs, rat_add, rat_mul, rat_neg, rat_one, rat_sub, rat_zero};
+
+import verify.codec_int.{rat_cmp_int, rat_floor_zed, rat_from_zed, rat_new_zed};
+
+/// Pair of proved rational enclosures for $(\sin(t), \cos(t))$ at a reduced point $t$.
+///
+/// ## Fields
+/// - [sin_iv]: sound interval enclosure of $\sin(t)$ clamped to $[-1, 1]$.
+/// - [cos_iv]: sound interval enclosure of $\cos(t)$ clamped to $[-1, 1]$.
+struct SinCosPair { sin_iv: RatInterval, cos_iv: RatInterval }
+
+/// Computes a proved rational enclosure of $\arctan(1/d)$ using [terms] alternating series terms.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/elem.rs::atan_recip_int`.
+///
+/// ## Params
+/// - [d]: positive integer reciprocal denominator ($d \ge 2$).
+/// - [terms]: number of alternating series terms to accumulate.
+///
+/// ## Returns
+/// Outward-rounded [RatInterval] enclosing $\arctan(1/d)$.
+atan_recip_int(d: int, terms: int) -> RatInterval {
+  inv_d = rat_new_zed(1, d) else #divByZero -> rat_zero();
+  inv_d2 = rat_mul(inv_d, inv_d);
+  // Accumulate alternating Gregory-Leibniz series for `atan(1/d)`.
+  ser = loop k {
+    initial .sum = rat_zero();
+    initial .pow = inv_d;
+    while k < terms;
+    term = rat_div_or_zero(pow, rat_from_zed(2 * k + 1));
+    sum' = if bitAnd(k, 1) == 0 then rat_add(sum, term) else rat_sub(sum, term);
+    pow' = rat_mul(pow, inv_d2);
+  };
+  // Alternating series remainder is bounded by the first omitted term.
+  rem = rat_div_or_zero(ser.pow, rat_from_zed(2 * terms + 1));
+  RatInterval(lo: round_down_if_wide(rat_sub(ser.sum, rem)), hi: round_up_if_wide(rat_add(ser.sum, rem)))
+}
+
+/// Computes a sound enclosure of $\pi$ via Machin's formula $16 \arctan(1/5) - 4 \arctan(1/239)$.
+///
+/// Mirrors `crates/zed-verify/src/fptaylor/elem.rs::pi_interval`.
+///
+/// ## Returns
+/// Tight outward-rounded [RatInterval] enclosing $\pi$.
+pi_interval() -> RatInterval {
+  a = atan_recip_int(5, 14);
+  b = atan_recip_int(239, 6);
+  rat_iv_sub(rat_iv_mul(rat_iv_from_i64(16), a), rat_iv_mul(rat_iv_from_i64(4), b))
+}
+
+/// Computes alternating Taylor enclosures of $(\sin(t), \cos(t))$ for $|t| \le 4$.
+///
+/// Uses 12 terms ($k = 0 \dots 11$) so the first omitted terms satisfy the Leibniz monotonicity condition for
+/// all $|t| \le 4$, and clamps both enclosures to $[-1, 1]$. Mirrors
+/// `crates/zed-verify/src/fptaylor/elem.rs::sin_cos_small_point`.
+///
+/// ## Params
+/// - [t]: reduced rational angle with $|t| \le 4$.
+///
+/// ## Returns
+/// [SinCosPair] enclosing $(\sin(t), \cos(t))$.
+sin_cos_small_point(t: Rat) -> SinCosPair {
+  t2 = rat_mul(t, t);
+  // Accumulate 12 alternating terms of both sin and cos simultaneously.
+  ser = loop k {
+    initial .sin_sum = rat_zero();
+    initial .cos_sum = rat_zero();
+    initial .sin_term = t;
+    initial .cos_term = rat_one();
+    while k < 12;
+    if bitAnd(k, 1) == 0 {
+      sin_sum' = rat_add(sin_sum, sin_term);
+      cos_sum' = rat_add(cos_sum, cos_term);
+    } else {
+      sin_sum' = rat_sub(sin_sum, sin_term);
+      cos_sum' = rat_sub(cos_sum, cos_term);
+    };
+    s_den = rat_from_zed((2 * k + 2) * (2 * k + 3));
+    c_den = rat_from_zed((2 * k + 1) * (2 * k + 2));
+    sin_term' = rat_div_or_zero(rat_mul(sin_term, t2), s_den);
+    cos_term' = rat_div_or_zero(rat_mul(cos_term, t2), c_den);
+  };
+  s_rem = rat_abs(ser.sin_term);
+  c_rem = rat_abs(ser.cos_term);
+  s_iv = rat_iv_clamp_unit(
+    RatInterval(
+      lo: round_down_if_wide(rat_sub(ser.sin_sum, s_rem)),
+      hi: round_up_if_wide(rat_add(ser.sin_sum, s_rem)),
+    ),
+  );
+  c_iv = rat_iv_clamp_unit(
+    RatInterval(
+      lo: round_down_if_wide(rat_sub(ser.cos_sum, c_rem)),
+      hi: round_up_if_wide(rat_add(ser.cos_sum, c_rem)),
+    ),
+  );
+  SinCosPair(sin_iv: s_iv, cos_iv: c_iv)
+}
+
+/// Computes a sound interval enclosure of $\sin(iv)$ (`is_sin == true`) or $\cos(iv)$ clamped within
+/// $[-1, 1]$.
+///
+/// Reduces the interval midpoint modulo $2\pi$ in interval arithmetic, falls back to $[-1, 1]$ for wide
+/// intervals or large reduced radii, and otherwise applies a first-order Taylor expansion around the reduced
+/// midpoint plus quadratic remainder $\frac{1}{2} r^2$. Mirrors
+/// `crates/zed-verify/src/fptaylor/elem.rs::trig_interval`.
+///
+/// ## Params
+/// - [iv]: rational angle interval.
+/// - [is_sin]: `true` for $\sin$, `false` for $\cos$.
+///
+/// ## Returns
+/// Proved [RatInterval] enclosing the trigonometric image within $[-1, 1]$.
+trig_interval(iv: RatInterval, is_sin: bool) -> RatInterval {
+  unit = RatInterval(lo: rat_from_zed(-1), hi: rat_one());
+  half_w = rat_mul(rat_sub(iv.hi, iv.lo), rat_inv_pow2(1));
+  two = rat_from_zed(2);
+  if rat_cmp_int(half_w, two) >= 0 { unit } else {
+    // Reduce midpoint modulo `2 * pi` with interval enclosure of `2 * pi`.
+    mid = rat_iv_midpoint(iv);
+    two_pi = rat_iv_mul(pi_interval(), rat_iv_from_i64(2));
+    k_quot = rat_div_or_zero(mid, rat_iv_midpoint(two_pi));
+    k = rat_floor_zed(rat_add(k_quot, rat_inv_pow2(1)));
+    red = rat_iv_sub(rat_iv_point(mid), rat_iv_mul(rat_iv_point(rat_from_zed(k)), two_pi));
+    red_mid = rat_iv_midpoint(red);
+    red_half_w = rat_mul(rat_sub(red.hi, red.lo), rat_inv_pow2(1));
+    total_r = rat_add(half_w, red_half_w);
+    if rat_cmp_int(total_r, two) >= 0 || rat_cmp_int(rat_abs(red_mid), rat_from_zed(4)) > 0 { unit } else {
+      // Combine point evaluation at `red_mid`, linear slope term, and `0.5 * total_r^2` remainder.
+      sc = sin_cos_small_point(red_mid);
+      val_mid = if is_sin then sc.sin_iv else sc.cos_iv;
+      deriv_mid = if is_sin then sc.cos_iv else rat_iv_neg(sc.sin_iv);
+      delta = RatInterval(lo: rat_neg(total_r), hi: total_r);
+      quad_rem = rat_mul(rat_mul(total_r, total_r), rat_inv_pow2(1));
+      rat_iv_clamp_unit(rat_iv_inflate(rat_iv_add(val_mid, rat_iv_mul(deriv_mid, delta)), quad_rem))
+    }
+  }
+}

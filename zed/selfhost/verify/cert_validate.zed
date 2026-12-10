@@ -1,0 +1,195 @@
+//! Structural validation and linear-witness replay for [VerifyCert].
+//!
+//! Mirrors: crates/zed-verify/src/cert_validate.rs 1-to-1: validates contiguous hash chaining, strictly
+//! ascending matched/fusion node sets, disjoint producer and consumer sets, canonical multi-side law digests,
+//! and embedded linear witnesses.
+
+import hash.digest.{digest_cmp, digest_eq, digest_zero};
+
+import verify.cert.{
+  LawJust,
+  LinearWitness,
+  RewriteStep,
+  VerifyCert,
+  check_fusion_cert,
+  linear_witness_default,
+  step_justification_linear_witnesses,
+};
+
+import verify.cert_codec_enc.{linear_witness_digest};
+
+import verify.cert_error.{CertError};
+
+import verify.codec_int.{arr_is_strictly_ascending};
+
+import verify.farkas.{VerifyFarkasResult, check_farkas_structure, verify_farkas};
+
+/// Result of [validate_verify_cert].
+type ValidateCertRes = #ok | #err(CertError);
+
+/// Result of [replay_linear_witnesses]: count of replayed witnesses or first [CertError].
+type ReplayLinearRes = #ok(int) | #err(CertError);
+
+/// Checks that [sides] has at least 2 entries in strictly ascending [linear_witness_digest] order.
+///
+/// ## Params
+/// - [sides]: multi-side linear witness list.
+///
+/// ## Returns
+/// `true` iff canonical.
+local is_canonical_law_sides(sides: [LinearWitness]) -> bool {
+  if sides.len < 2 { false } else {
+    loop i {
+      initial .ok = true;
+      while i + 1 < sides.len && ok;
+      w0 = sides[i] else #outOfBounds -> linear_witness_default();
+      w1 = sides[i + 1] else #outOfBounds -> linear_witness_default();
+      if digest_cmp(linear_witness_digest(w0), linear_witness_digest(w1)) >= 0 {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Validates all embedded linear witness structures for step [step_idx].
+///
+/// ## Params
+/// - [step_idx]: zero-based rewrite step index.
+/// - [witnesses]: linear witnesses attached to the step.
+///
+/// ## Returns
+/// `#ok` or `#err(#linear(step_idx, source))`.
+local check_step_linears(step_idx: int, witnesses: [LinearWitness]) -> ValidateCertRes {
+  loop i {
+    initial .err: ValidateCertRes = #ok;
+    while i < witnesses.len && match err { #ok -> true, _ -> false };
+    lw = witnesses[i] else #outOfBounds -> linear_witness_default();
+    match check_farkas_structure(lw.problem, lw.cert) {
+      #ok(_) -> {
+        // Structure valid; continue to next witness.
+        err' = #ok;
+      },
+      #err(src) -> {
+        err' = #err(#linear(step_idx, src));
+      },
+    };
+  }.err
+}
+
+/// Structurally validates [cert] in `O(|cert|)`: contiguous hash chaining, strictly ascending matched and
+/// fusion node sets, disjoint fusion sides, and valid linear witness structures.
+///
+/// Mirrors `crates/zed-verify/src/cert_validate.rs::validate_verify_cert`.
+///
+/// ## Params
+/// - [cert]: rewrite certificate to validate.
+///
+/// ## Returns
+/// `#ok` when structurally valid, or the first [CertError] encountered.
+validate_verify_cert(cert: VerifyCert) -> ValidateCertRes {
+  def_step = RewriteStep(
+    before: digest_zero(),
+    after: digest_zero(),
+    matched: [],
+    justification: #justLaw(LawJust(law_id: #identityReindex, side: #none)),
+  );
+  st = loop idx {
+    initial .cursor = cert.initial_addr;
+    initial .err: ValidateCertRes = #ok;
+    while idx < cert.steps.len && match err { #ok -> true, _ -> false };
+    step = cert.steps[idx] else #outOfBounds -> def_step;
+    if !digest_eq(step.before, cursor) {
+      err' = if idx == 0 then #err(#initialHashMismatch) else #err(#brokenChain(idx));
+    } else if !arr_is_strictly_ascending(step.matched) {
+      err' = #err(#unsortedMatchedNodes(idx));
+    } else {
+      cursor' = step.after;
+      multi_bad = match step.justification {
+        #justLawMulti(jm) -> !is_canonical_law_sides(jm.sides),
+        _ -> false,
+      };
+      if multi_bad {
+        err' = #err(#nonCanonicalLawSides(idx));
+      } else {
+        lin_res = check_step_linears(idx, step_justification_linear_witnesses(step.justification));
+        match lin_res {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok -> match step.justification {
+            #justFusion(f) -> {
+              err' = check_fusion_cert(idx, f);
+            },
+            _ -> {
+              err' = #ok;
+            },
+          },
+        };
+      };
+    };
+  };
+  match st.err {
+    #err(e) -> #err(e),
+    #ok -> if digest_eq(st.cursor, cert.final_addr) then #ok else #err(#finalHashMismatch),
+  }
+}
+
+/// Replays a standalone [LinearWitness] against its embedded constraint store.
+///
+/// Mirrors `crates/zed-verify/src/cert_validate.rs::verify_linear_witness`.
+///
+/// ## Params
+/// - [witness]: standalone linear witness.
+///
+/// ## Returns
+/// `#ok(FarkasConclusion)` or `#err(FarkasError)`.
+verify_linear_witness(witness: LinearWitness) -> VerifyFarkasResult = verify_farkas(
+  witness.problem,
+  witness.cert,
+);
+
+/// Structurally validates [cert], then independently replays every embedded linear witness, returning the
+/// total number of replayed witnesses.
+///
+/// Mirrors `crates/zed-verify/src/cert_validate.rs::replay_linear_witnesses`.
+///
+/// ## Params
+/// - [cert]: rewrite certificate to validate and replay.
+///
+/// ## Returns
+/// `#ok(replayed_count)` or the first [CertError].
+replay_linear_witnesses(cert: VerifyCert) -> ReplayLinearRes = match validate_verify_cert(cert) {
+  #err(e) -> #err(e),
+  #ok -> {
+    def_step = RewriteStep(
+      before: digest_zero(),
+      after: digest_zero(),
+      matched: [],
+      justification: #justLaw(LawJust(law_id: #identityReindex, side: #none)),
+    );
+    st = loop idx {
+      initial .replayed = 0;
+      initial .err: ValidateCertRes = #ok;
+      while idx < cert.steps.len && match err { #ok -> true, _ -> false };
+      step = cert.steps[idx] else #outOfBounds -> def_step;
+      ws = step_justification_linear_witnesses(step.justification);
+      inner = loop j {
+        initial .cnt = replayed;
+        initial .ierr: ValidateCertRes = #ok;
+        while j < ws.len && match ierr { #ok -> true, _ -> false };
+        lw = ws[j] else #outOfBounds -> linear_witness_default();
+        match verify_linear_witness(lw) {
+          #ok(_) -> {
+            cnt' = cnt + 1;
+          },
+          #err(src) -> {
+            ierr' = #err(#linear(idx, src));
+          },
+        };
+      };
+      replayed' = inner.cnt;
+      err' = inner.ierr;
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(st.replayed) }
+  },
+};

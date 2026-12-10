@@ -1,0 +1,363 @@
+//! Iterative Euler-tour enter and exit helper verifiers (`crates/zed-zir/src/rec/{emit,lower,exit}.rs`).
+//!
+//! Mirrors `verify_euler_enter_fn`, `walk_euler_enter`, and `is_verified_euler_exit` in
+//! `crates/zed-verify/src/termination_zir_euler.rs`.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_euler.rs
+
+import zir.arr.{contains_int, get_int, slice_ints};
+
+import verify.termination_zir_arith.{zir_empty_func, zir_empty_node, zir_empty_region, zir_regions_or_empty};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule};
+
+import zir.ir_ops.{IdSpan};
+
+import verify.termination_zir_euler_env.{
+  EnterEnv,
+  EnterFrame,
+  GammaBranchItem,
+  PendingGamma,
+  enter_env_empty,
+  euler_set_insert_int,
+  pending_gamma_none,
+  step_enter_node,
+};
+
+/// Pops the last [GammaBranchItem] from [xs].
+///
+/// ## Params
+/// - [xs]: remaining branch stack.
+///
+/// ## Returns
+/// Prefix array without its last item.
+local pop_gamma_branch(xs: [GammaBranchItem]) -> [GammaBranchItem] {
+  n = xs.len;
+  if n <= 1 { [] } else {
+    def_g = GammaBranchItem(rid: -1, env: enter_env_empty());
+    loop i {
+      initial .out: [GammaBranchItem] = [];
+      while i < n - 1;
+      out' = out.push(xs[i] else #outOfBounds -> def_g);
+    }.out
+  }
+}
+
+/// Pops the last [EnterFrame] from [stk].
+///
+/// ## Params
+/// - [stk]: DFS frame stack.
+///
+/// ## Returns
+/// Prefix array without its top frame.
+local pop_enter_frame(stk: [EnterFrame]) -> [EnterFrame] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    def_f = EnterFrame(rid: -1, node_idx: 0, env: enter_env_empty(), pending_gamma: pending_gamma_none());
+    loop i {
+      initial .out: [EnterFrame] = [];
+      while i < n - 1;
+      out' = out.push(stk[i] else #outOfBounds -> def_f);
+    }.out
+  }
+}
+
+/// Replaces element [idx] of [stk] with [frame] using an `RC=1` update.
+///
+/// ## Params
+/// - [stk]: frame stack.
+/// - [idx]: zero-based index.
+/// - [frame]: replacement [EnterFrame].
+///
+/// ## Returns
+/// Updated [EnterFrame] stack.
+local set_enter_frame(stk: [EnterFrame], idx: int, frame: EnterFrame) -> [EnterFrame] {
+  if idx >= 0 && idx < stk.len { stk.set(idx, frame) else #outOfBounds -> [] } else { stk }
+}
+
+/// Advances one pending-gamma step on the top frame of [stk].
+///
+/// ## Params
+/// - [stk]: active frame stack.
+/// - [top_idx]: index of top frame.
+/// - [top]: current top [EnterFrame] with `top.pending_gamma.has == true`.
+/// - [visited]: already-visited region ids.
+///
+/// ## Returns
+/// Dot-exposed `.stk`, `.visited`, `.aborted`.
+local advance_pending_gamma(stk: [EnterFrame], top_idx: int, top: EnterFrame, visited: [int]) {
+  def_g = GammaBranchItem(rid: -1, env: enter_env_empty());
+  pg = top.pending_gamma;
+  if pg.remaining.len > 0 {
+    br_item = pg.remaining[pg.remaining.len - 1] else #outOfBounds -> def_g;
+    if contains_int(visited, br_item.rid) {
+      .stk = stk;
+      .visited = visited;
+      .aborted = true;
+    } else {
+      next_pg = PendingGamma(
+        has: true,
+        out_v: pg.out_v,
+        remaining: pop_gamma_branch(pg.remaining),
+        all_ok: pg.all_ok,
+      );
+      upd_top = EnterFrame(rid: top.rid, node_idx: top.node_idx, env: top.env, pending_gamma: next_pg);
+      s1 = set_enter_frame(stk, top_idx, upd_top);
+      .stk = s1.push(
+        EnterFrame(rid: br_item.rid, node_idx: 0, env: br_item.env, pending_gamma: pending_gamma_none()),
+      );
+      .visited = visited.push(br_item.rid);
+      .aborted = false;
+    }
+  } else {
+    next_env = if pg.out_v.has && pg.all_ok {
+      EnterEnv(
+        work_chain: euler_set_insert_int(top.env.work_chain, pg.out_v.val),
+        node_vals: top.env.node_vals,
+        subterm_vals: top.env.subterm_vals,
+        int_consts: top.env.int_consts,
+        valid_frames: top.env.valid_frames,
+      )
+    } else { top.env };
+    upd_top = EnterFrame(
+      rid: top.rid,
+      node_idx: top.node_idx,
+      env: next_env,
+      pending_gamma: pending_gamma_none(),
+    );
+    .stk = set_enter_frame(stk, top_idx, upd_top);
+    .visited = visited;
+    .aborted = false;
+  }
+}
+
+/// Propagates completed region verification result [res_ok] back to parent frame.
+///
+/// ## Params
+/// - [popped]: stack with finished frame removed.
+/// - [res_ok]: whether the finished region returned a valid `work_chain` value.
+///
+/// ## Returns
+/// Dot-exposed `.stk`, `.final_ok`, `.has_final`.
+local finish_enter_frame(popped: [EnterFrame], res_ok: bool) {
+  def_f = EnterFrame(rid: -1, node_idx: 0, env: enter_env_empty(), pending_gamma: pending_gamma_none());
+  if popped.len > 0 {
+    pidx = popped.len - 1;
+    parent = popped[pidx] else #outOfBounds -> def_f;
+    if parent.pending_gamma.has {
+      ppg = parent.pending_gamma;
+      next_ppg = PendingGamma(
+        has: true,
+        out_v: ppg.out_v,
+        remaining: ppg.remaining,
+        all_ok: ppg.all_ok && res_ok,
+      );
+      upd_p = EnterFrame(
+        rid: parent.rid,
+        node_idx: parent.node_idx,
+        env: parent.env,
+        pending_gamma: next_ppg,
+      );
+      .stk = set_enter_frame(popped, pidx, upd_p);
+      .final_ok = false;
+      .has_final = false;
+    } else {
+      .stk = popped;
+      .final_ok = false;
+      .has_final = false;
+    }
+  } else {
+    .stk = popped;
+    .final_ok = res_ok;
+    .has_final = true;
+  }
+}
+
+/// Iteratively verifies that every branch of Euler-enter helper [body] returns a `work_chain` derived from
+/// [work_p] pushing only valid exit or strict-subterm frames.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_euler.rs::walk_euler_enter`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [body]: enter helper root `RegionId`.
+/// - [work_p]: worklist parameter SSA value id.
+/// - [node_p]: node parameter SSA value id.
+///
+/// ## Returns
+/// `true` iff every control-flow path satisfies the Euler-enter invariant.
+local walk_euler_enter(module: ZirModule, body: int, work_p: int, node_p: int) -> bool {
+  def_reg = zir_empty_region();
+  def_f = EnterFrame(rid: -1, node_idx: 0, env: enter_env_empty(), pending_gamma: pending_gamma_none());
+  init_env = EnterEnv(
+    work_chain: [work_p],
+    node_vals: [node_p],
+    subterm_vals: [],
+    int_consts: [],
+    valid_frames: [],
+  );
+  st = loop {
+    initial visited = [body];
+    initial stk = [EnterFrame(rid: body, node_idx: 0, env: init_env, pending_gamma: pending_gamma_none())];
+    initial .final_ok = false;
+    initial .aborted = false;
+    while stk.len > 0 && !aborted;
+    top_idx = stk.len - 1;
+    top = stk[top_idx] else #outOfBounds -> def_f;
+    if top.pending_gamma.has {
+      ag = advance_pending_gamma(stk, top_idx, top, visited);
+      stk' = ag.stk;
+      visited' = ag.visited;
+      aborted' = ag.aborted;
+    } else if top.rid < 0 || top.rid >= module.regions.len {
+      aborted' = true;
+    } else {
+      reg = module.regions[top.rid] else #outOfBounds -> def_reg;
+      if top.node_idx < reg.nodes.len {
+        nid = get_int(reg.nodes, top.node_idx, -1);
+        adv = EnterFrame(
+          rid: top.rid,
+          node_idx: top.node_idx + 1,
+          env: top.env,
+          pending_gamma: top.pending_gamma,
+        );
+        res = step_enter_node(module, reg, nid, adv);
+        if !res.ok {
+          aborted' = true;
+        } else {
+          stk' = set_enter_frame(stk, top_idx, res.frame);
+        };
+      } else {
+        res_ok = reg.results.len == 1 && contains_int(top.env.work_chain, get_int(reg.results, 0, -1));
+        fin = finish_enter_frame(pop_enter_frame(stk), res_ok);
+        stk' = fin.stk;
+        if fin.has_final {
+          final_ok' = fin.final_ok;
+        };
+      };
+    };
+  };
+  !st.aborted && st.final_ok
+}
+
+/// Verifies that [fid] is a non-exported synthesized Euler-tour enter helper.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_euler.rs::verify_euler_enter_fn`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [fid]: candidate enter helper `FuncId`.
+/// - [known_user_funcs]: user-defined `FuncId` set (synthesized helpers must not be in it).
+///
+/// ## Returns
+/// `true` iff [fid] satisfies all Euler-enter structural invariants.
+verify_euler_enter_fn(module: ZirModule, fid: int, known_user_funcs: [int]) -> bool {
+  def_func = zir_empty_func();
+  def_reg = zir_empty_region();
+  if fid < 0 || fid >= module.funcs.len || contains_int(known_user_funcs, fid) { false } else {
+    func = module.funcs[fid] else #outOfBounds -> def_func;
+    if func.exported || func.body < 0 || func.body >= module.regions.len { false } else {
+      root = module.regions[func.body] else #outOfBounds -> def_reg;
+      root.params.len >= 2
+        && root.results.len == 1
+        && walk_euler_enter(module, func.body, get_int(root.params, 0, -1), get_int(root.params, 1, -1))
+    }
+  }
+}
+
+/// Scans one region [reg] during [is_verified_euler_exit], pushing child `Gamma` regions.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [reg]: region to check.
+/// - [rest]: remaining DFS region stack.
+///
+/// ## Returns
+/// Dot-exposed `.s` (updated stack) and `.n_ok` (`false` if forbidden node encountered).
+local scan_euler_exit_region(module: ZirModule, reg: Region, rest: [int]) {
+  def_nd = zir_empty_node();
+  st = loop ni {
+    initial .s = rest;
+    initial .n_ok = true;
+    while ni < reg.nodes.len && n_ok;
+    nid = get_int(reg.nodes, ni, -1);
+    if nid >= 0 && nid < module.nodes.len {
+      nd = module.nodes[nid] else #outOfBounds -> def_nd;
+      match nd.kind {
+        #gamma(branches) -> {
+          brs = zir_regions_or_empty(module, branches);
+          s' = loop bi {
+            initial .acc = s;
+            while bi < brs.len;
+            acc' = acc.push(get_int(brs, bi, -1));
+          }.acc;
+        },
+        #apply(tgt) -> match tgt {
+          #indirect -> {
+            n_ok' = true;
+          },
+          #direct(_) -> {
+            n_ok' = false;
+          },
+        },
+        #theta(_) -> {
+          n_ok' = false;
+        },
+        #lambda(_, _, _) -> {
+          n_ok' = false;
+        },
+        #elseHandle(_, _, _) -> {
+          n_ok' = false;
+        },
+        _ -> {
+          n_ok' = true;
+        },
+      };
+    };
+  };
+  .s = st.s;
+  .n_ok = st.n_ok;
+}
+
+/// Verifies that [fid] is a non-exported acyclic Euler-tour exit helper (allowing only `Gamma` branches and
+/// indirect callback `Apply`, rejecting loops/direct calls).
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_euler.rs::is_verified_euler_exit`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [fid]: candidate exit helper `FuncId`.
+/// - [known_user_funcs]: user-defined `FuncId` set.
+///
+/// ## Returns
+/// `true` iff [fid] satisfies all Euler-exit structural invariants.
+is_verified_euler_exit(module: ZirModule, fid: int, known_user_funcs: [int]) -> bool {
+  def_func = zir_empty_func();
+  def_reg = zir_empty_region();
+  if fid < 0 || fid >= module.funcs.len || contains_int(known_user_funcs, fid) { false } else {
+    func = module.funcs[fid] else #outOfBounds -> def_func;
+    if func.exported { false } else {
+      loop {
+        initial stk = [func.body];
+        initial visited: [int] = [];
+        initial .ok = true;
+        while stk.len > 0 && ok;
+        rid = get_int(stk, stk.len - 1, -1);
+        rest = slice_ints(stk, 0, stk.len - 1);
+        if contains_int(visited, rid) {
+          ok' = false;
+        } else {
+          visited' = visited.push(rid);
+          if rid >= 0 && rid < module.regions.len {
+            reg = module.regions[rid] else #outOfBounds -> def_reg;
+            ns = scan_euler_exit_region(module, reg, rest);
+            ok' = ns.n_ok;
+            stk' = ns.s;
+          } else {
+            stk' = rest;
+          };
+        };
+      }.ok
+    }
+  }
+}

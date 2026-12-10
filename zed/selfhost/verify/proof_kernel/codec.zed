@@ -1,0 +1,251 @@
+//! Strictly iterative canonical binary encoder, decoder, and BLAKE3 digest for [ProofTerm].
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/codec.rs bit-for-bit (`KIND_PROOF_TERM = 7`,
+//! `PROOF_TERM_HASH_TAG = "zed.verify.proof_kernel.term.v1"`) with full anti-OOM decoding and zero native
+//! recursion on proof depth.
+
+import verify.proof_kernel.codec_write.{
+  EncodeItem,
+  WriteStep,
+  write_case_domain,
+  write_eval_node,
+  write_expr_iter,
+  write_expr_node,
+  write_farkas_cert,
+  write_linear_problem,
+  write_rewrite_node,
+  write_syms,
+  write_val_node,
+};
+
+import verify.proof_kernel.decode.{read_proof_term};
+
+import verify.proof_kernel.expr.{ProofExpr, expr_bool};
+
+import verify.proof_kernel.term.{AssumeTerm, CaseArm, CaseDomain, ChainKind, ProofTerm};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{
+  Writer,
+  reader_finish,
+  reader_header,
+  reader_new,
+  writer_count,
+  writer_digest,
+  writer_header,
+  writer_new,
+  writer_raw,
+  writer_tag,
+  writer_u32v,
+};
+
+import zir.bytes.{str_to_byte_list};
+
+/// Kind tag of an encoded [ProofTerm] inside `b"ZEDVCERT"` (`KIND_PROOF_TERM = 7`).
+///
+/// ## Returns
+/// `7`.
+kind_proof_term() -> int = 7;
+
+/// Framed `Domain::Cert` BLAKE3 tag for [proof_term_digest] mirroring `PROOF_TERM_HASH_TAG`.
+///
+/// ## Returns
+/// `"zed.verify.proof_kernel.term.v1"`.
+proof_term_hash_tag() -> Utf8String = "zed.verify.proof_kernel.term.v1";
+
+/// Encodes a `#chain` term header and pushes child step terms in reverse onto [stack].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [kind]: Chain transitivity relation.
+/// - [claims]: Intermediate claim expressions.
+/// - [steps]: Per-step subproof terms.
+/// - [stack]: Active encoder worklist.
+///
+/// ## Returns
+/// Updated [WriteStep].
+local write_chain_node(
+  w: Writer,
+  kind: ChainKind,
+  claims: [ProofExpr],
+  steps: [ProofTerm],
+  stack: [EncodeItem],
+) -> WriteStep {
+  ktag = match kind { #equality -> 0, #implication -> 1 };
+  w_claims = loop i {
+    initial cur = writer_count(writer_tag(writer_tag(w, 3), ktag), claims.len);
+    while i < claims.len;
+    c = claims[i] else #outOfBounds -> expr_bool(false);
+    cur' = write_expr_iter(cur, c);
+    cur
+  };
+  w_out = writer_count(w_claims, steps.len);
+  next_stack = loop i {
+    initial acc = stack;
+    while i < steps.len;
+    rev = steps.len - 1 - i;
+    s = steps[rev] else #outOfBounds -> #assume(AssumeTerm(why: ""));
+    acc' = acc.push(#term(s));
+    acc
+  };
+  WriteStep(writer: w_out, stack: next_stack)
+}
+
+/// Encodes a `#cases` term header and pushes arm `(value, proof)` items in reverse onto [stack].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [on]: Scrutinee expression.
+/// - [domain]: Case-split domain.
+/// - [arms]: Case arm list.
+/// - [stack]: Active encoder worklist.
+///
+/// ## Returns
+/// Updated [WriteStep].
+local write_cases_node(
+  w: Writer,
+  on: ProofExpr,
+  domain: CaseDomain,
+  arms: [CaseArm],
+  stack: [EncodeItem],
+) -> WriteStep {
+  w_out = writer_count(write_case_domain(write_expr_iter(writer_tag(w, 4), on), domain), arms.len);
+  next_stack = loop i {
+    initial acc = stack;
+    while i < arms.len;
+    rev = arms.len - 1 - i;
+    arm = arms[rev] else #outOfBounds -> CaseArm(value: #bool(false), body: #assume(AssumeTerm(why: "")));
+    // Push body before value so LIFO emits `value` followed by `body` for each arm.
+    acc' = acc.push(#term(arm.body)).push(#val(arm.value));
+    acc
+  };
+  WriteStep(writer: w_out, stack: next_stack)
+}
+
+/// Encodes one [ProofTerm] node into [w] and pushes child items onto [stack].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [term]: Proof term node to encode.
+/// - [stack]: Active encoder worklist.
+///
+/// ## Returns
+/// Updated [WriteStep].
+local write_term_node(w: Writer, term: ProofTerm, stack: [EncodeItem]) -> WriteStep = match term {
+  #eval(e) -> WriteStep(writer: write_eval_node(w, e.domains, e.max_points), stack:),
+  #domain(d) -> {
+    w1 = write_syms(writer_tag(w, 1), d.var_map);
+    w2 = write_farkas_cert(write_linear_problem(w1, d.problem), d.cert);
+    WriteStep(writer: w2, stack:)
+  },
+  #rewrite(r) -> WriteStep(writer: write_rewrite_node(w, r.rule, r.direction, r.at, r.bindings), stack:),
+  #chain(ch) -> write_chain_node(w, ch.kind, ch.claims, ch.steps, stack),
+  #cases(cs) -> write_cases_node(w, cs.on, cs.domain, cs.arms, stack),
+  #induction(ind) -> WriteStep(
+    writer: writer_u32v(writer_tag(w, 5), ind.on.raw),
+    stack: stack.push(#term(ind.step)).push(#term(ind.base)),
+  ),
+  #use(u) -> {
+    w_out = loop i {
+      initial cur = writer_count(writer_u32v(writer_tag(w, 6), u.rule.raw), u.args.len);
+      while i < u.args.len;
+      a = u.args[i] else #outOfBounds -> expr_bool(false);
+      cur' = write_expr_iter(cur, a);
+      cur
+    };
+    WriteStep(writer: w_out, stack:)
+  },
+  #implies(imp) -> WriteStep(
+    writer: write_expr_iter(writer_tag(w, 7), imp.assume),
+    stack: stack.push(#term(imp.then_proof)),
+  ),
+  #reflect(rf) -> WriteStep(
+    writer: writer_digest(writer_u32v(writer_tag(w, 8), rf.sound.raw), rf.formula_digest),
+    stack: stack.push(#expr(rf.formula)),
+  ),
+  #assume(a) -> {
+    raw = str_to_byte_list(a.why);
+    WriteStep(writer: writer_raw(writer_count(writer_tag(w, 9), raw.len), raw), stack:)
+  },
+};
+
+/// Encodes [root] strictly iteratively into [w] without header framing.
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [root]: Root [ProofTerm].
+///
+/// ## Returns
+/// Updated [Writer].
+local write_proof_term(w: Writer, root: ProofTerm) -> Writer = loop {
+  initial cur = w;
+  initial stack: [EncodeItem] = [#term(root)];
+  while stack.len > 0;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, item) -> {
+      step = match item {
+        #term(t) -> write_term_node(cur, t, rest),
+        #expr(e) -> write_expr_node(cur, e, rest),
+        #val(v) -> write_val_node(cur, v, rest),
+      };
+      cur' = step.writer;
+      stack' = step.stack;
+    },
+  };
+  cur
+};
+
+/// Computes the canonical framed `Domain::Cert` BLAKE3-256 digest of [term].
+///
+/// Mirrors `zed_verify::proof_kernel::proof_term_digest` bit-for-bit (hashes the raw headerless term payload
+/// under [proof_term_hash_tag]).
+///
+/// ## Params
+/// - [term]: Target [ProofTerm].
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+proof_term_digest(term: ProofTerm) -> Digest {
+  payload = write_proof_term(writer_new(), term).buf;
+  hasher_new(#cert).write_str(proof_term_hash_tag()).write_bytes(payload).finish
+}
+
+/// Encodes [term] into its unique canonical `b"ZEDVCERT"` binary byte array iteratively.
+///
+/// Mirrors `zed_verify::proof_kernel::encode_proof_term` bit-for-bit.
+///
+/// ## Params
+/// - [term]: [ProofTerm] to serialize.
+///
+/// ## Returns
+/// Canonical byte array (`0..=255` per element) beginning with `b"ZEDVCERT"`.
+encode_proof_term(term: ProofTerm) -> [int] = write_proof_term(writer_header(kind_proof_term()), term).buf;
+
+/// Decodes a canonical `b"ZEDVCERT"` [ProofTerm] byte array strictly iteratively.
+///
+/// Mirrors `zed_verify::proof_kernel::decode_proof_term` bit-for-bit with full header, anti-OOM length,
+/// canonical varint/integer, UTF-8, and trailing-byte validation.
+///
+/// ## Params
+/// - [bytes]: Raw encoded certificate bytes (`0..=255`).
+///
+/// ## Returns
+/// `#ok(ProofTerm)` on valid canonical encoding, or `#err(CertError)`.
+decode_proof_term(bytes: [int]) -> #ok(ProofTerm) | #err(CertError) = match reader_header(
+  reader_new(bytes),
+  kind_proof_term(),
+) {
+  #err(e) -> #err(e),
+  #ok(r0) -> match read_proof_term(r0) {
+    #err(e) -> #err(e),
+    #ok(rt) -> match reader_finish(rt.reader) { #err(e) -> #err(e), #ok -> #ok(rt.term) },
+  },
+};

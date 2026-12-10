@@ -1,0 +1,328 @@
+//! Bounded canonical decoders for [VerifyCert], rewrite steps, justifications, and fusion witnesses.
+//!
+//! Mirrors: crates/zed-verify/src/cert_decode.rs (verify-cert decoding half; linear-witness decoding lives in
+//! `verify.cert_decode_linear` to keep every module strictly under 500 LOC).
+
+import hash.digest.{digest_cmp, digest_zero};
+
+import verify.cert.{
+  BuilderKind,
+  DomainFactJust,
+  DomainFactKind,
+  FusionCert,
+  LawJust,
+  LawMultiJust,
+  LinearWitness,
+  OptLinearWitness,
+  RewriteStep,
+  StepJustification,
+  VerifyCert,
+  algebra_law_from_number,
+};
+
+import verify.cert_codec_enc.{linear_witness_digest};
+
+import verify.cert_decode_linear.{ReadLinearWitnessRes, read_flag, read_ids, read_linear_witness};
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{Reader, reader_byte, reader_count_min, reader_digest, reader_offset, reader_u32v};
+
+/// Decoded [FusionCert] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [fusion]: decoded fusion witness.
+/// - [reader]: advanced reader.
+local struct ReadFusion { fusion: FusionCert, reader: Reader }
+
+/// Result for [FusionCert] decoding.
+local type ReadFusionRes = #ok(ReadFusion) | #err(CertError);
+
+/// Decoded [StepJustification] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [just]: decoded justification.
+/// - [reader]: advanced reader.
+local struct ReadJust { just: StepJustification, reader: Reader }
+
+/// Result for [StepJustification] decoding.
+local type ReadJustRes = #ok(ReadJust) | #err(CertError);
+
+/// Decoded [RewriteStep] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [step]: decoded rewrite step.
+/// - [reader]: advanced reader.
+local struct ReadStep { step: RewriteStep, reader: Reader }
+
+/// Result for [RewriteStep] decoding.
+local type ReadStepRes = #ok(ReadStep) | #err(CertError);
+
+/// Decoded [VerifyCert] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [cert]: decoded rewrite certificate.
+/// - [reader]: advanced reader.
+struct ReadVerifyCert { cert: VerifyCert, reader: Reader }
+
+/// Result for [read_verify_cert].
+type ReadVerifyCertRes = #ok(ReadVerifyCert) | #err(CertError);
+
+/// Re-exports `read_linear_witness` from `cert_decode_linear`.
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadLinearWitness)` or `#err(CertError)`.
+decode_linear_witness_body(r: Reader) -> ReadLinearWitnessRes = read_linear_witness(r);
+
+/// Decodes a [FusionCert] (`BuilderKind`, producers, consumers, fused node id) from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadFusion)` or `#err(CertError)`.
+local read_fusion(r: Reader) -> ReadFusionRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> {
+      b_opt: #none | #some(BuilderKind) = match tb.val {
+        0 -> #some(#appender),
+        1 -> #some(#merger),
+        2 -> #some(#dictMerger),
+        3 -> #some(#groupMerger),
+        4 -> #some(#vecMerger),
+        _ -> #none,
+      };
+      match b_opt {
+        #none -> #err(#invalidTag(off, tb.val)),
+        #some(builder) -> match read_ids(tb.reader) {
+          #err(e) -> #err(e),
+          #ok(prods) -> match read_ids(prods.reader) {
+            #err(e) -> #err(e),
+            #ok(cons) -> match reader_u32v(cons.reader) {
+              #err(e) -> #err(e),
+              #ok(fr) -> #ok(
+                ReadFusion(
+                  fusion: FusionCert(builder:, producers: prods.ids, consumers: cons.ids, fused: fr.val),
+                  reader: fr.reader,
+                ),
+              ),
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Decodes a `#justLawMulti` payload (tag `3`), enforcing `count >= 2` and strictly ascending witness
+/// digests.
+///
+/// ## Params
+/// - [r]: reader positioned at the law-number byte.
+/// - [step_idx]: zero-based rewrite step index.
+///
+/// ## Returns
+/// `#ok(ReadJust)` or `#err(CertError)`.
+local read_law_multi(r: Reader, step_idx: int) -> ReadJustRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(lb) -> match algebra_law_from_number(lb.val) {
+      #none -> #err(#invalidTag(off, lb.val)),
+      #some(law_id) -> match reader_count_min(lb.reader, 4) {
+        #err(e) -> #err(e),
+        #ok(cnt) -> if cnt.val < 2 { #err(#nonCanonicalLawSides(step_idx)) } else {
+          st = loop i {
+            initial .cur = cnt.reader;
+            initial .sides: [LinearWitness] = [];
+            initial has_prev = false;
+            initial prev_d = digest_zero();
+            initial .err: #ok | #err(CertError) = #ok;
+            while i < cnt.val && match err { #ok -> true, _ -> false };
+            match read_linear_witness(cur) {
+              #err(e) -> {
+                err' = #err(e);
+              },
+              #ok(wr) -> {
+                d = linear_witness_digest(wr.witness);
+                if has_prev && digest_cmp(prev_d, d) >= 0 {
+                  err' = #err(#nonCanonicalLawSides(step_idx));
+                } else {
+                  cur' = wr.reader;
+                  sides' = sides.push(wr.witness);
+                  has_prev' = true;
+                  prev_d' = d;
+                };
+              },
+            };
+          };
+          match st.err {
+            #err(e) -> #err(e),
+            #ok -> #ok(ReadJust(just: #justLawMulti(LawMultiJust(law_id:, sides: st.sides)), reader: st.cur)),
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Decodes a single-side `#justLaw` justification (tag `0`).
+///
+/// ## Params
+/// - [r]: reader positioned at the law-number byte.
+///
+/// ## Returns
+/// `#ok(ReadJust)` or `#err(CertError)`.
+local read_law_single(r: Reader) -> ReadJustRes {
+  loff = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(lb) -> match algebra_law_from_number(lb.val) {
+      #none -> #err(#invalidTag(loff, lb.val)),
+      #some(law_id) -> match read_flag(lb.reader) {
+        #err(e) -> #err(e),
+        #ok(fl) -> if fl.flag {
+          match read_linear_witness(fl.reader) {
+            #err(e) -> #err(e),
+            #ok(wr) -> {
+              side: OptLinearWitness = #some(wr.witness);
+              #ok(ReadJust(just: #justLaw(LawJust(law_id:, side:)), reader: wr.reader))
+            },
+          }
+        } else { #ok(ReadJust(just: #justLaw(LawJust(law_id:, side: #none)), reader: fl.reader)) },
+      },
+    },
+  }
+}
+
+/// Decodes a `#justDomainFact` justification (tag `1`).
+///
+/// ## Params
+/// - [r]: reader positioned at the domain-fact kind byte.
+///
+/// ## Returns
+/// `#ok(ReadJust)` or `#err(CertError)`.
+local read_domain_fact_just(r: Reader) -> ReadJustRes {
+  foff = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(fb) -> {
+      k_opt: #none | #some(DomainFactKind) = match fb.val {
+        0 -> #some(#boundsCheck),
+        1 -> #some(#overflowCheck),
+        2 -> #some(#divByZeroCheck),
+        3 -> #some(#congruenceElision),
+        _ -> #none,
+      };
+      match k_opt {
+        #none -> #err(#invalidTag(foff, fb.val)),
+        #some(kind) -> match read_linear_witness(fb.reader) {
+          #err(e) -> #err(e),
+          #ok(wr) -> #ok(
+            ReadJust(just: #justDomainFact(DomainFactJust(kind:, witness: wr.witness)), reader: wr.reader),
+          ),
+        },
+      }
+    },
+  }
+}
+
+/// Decodes one [StepJustification] at [step_idx].
+///
+/// ## Params
+/// - [r]: active reader.
+/// - [step_idx]: zero-based rewrite step index.
+///
+/// ## Returns
+/// `#ok(ReadJust)` or `#err(CertError)`.
+local read_justification(r: Reader, step_idx: int) -> ReadJustRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(tb) -> if tb.val == 0 { read_law_single(tb.reader) } else if tb.val == 1 {
+      read_domain_fact_just(tb.reader)
+    } else if tb.val == 2 {
+      match read_fusion(tb.reader) {
+        #err(e) -> #err(e),
+        #ok(fr) -> #ok(ReadJust(just: #justFusion(fr.fusion), reader: fr.reader)),
+      }
+    } else if tb.val == 3 { read_law_multi(tb.reader, step_idx) } else { #err(#invalidTag(off, tb.val)) },
+  }
+}
+
+/// Decodes one [RewriteStep] at [step_idx].
+///
+/// ## Params
+/// - [r]: active reader.
+/// - [step_idx]: zero-based step index.
+///
+/// ## Returns
+/// `#ok(ReadStep)` or `#err(CertError)`.
+local read_step(r: Reader, step_idx: int) -> ReadStepRes = match reader_digest(r) {
+  #err(e) -> #err(e),
+  #ok(b) -> match reader_digest(b.reader) {
+    #err(e) -> #err(e),
+    #ok(a) -> match read_ids(a.reader) {
+      #err(e) -> #err(e),
+      #ok(m) -> match read_justification(m.reader, step_idx) {
+        #err(e) -> #err(e),
+        #ok(jr) -> #ok(
+          ReadStep(
+            step: RewriteStep(before: b.digest, after: a.digest, matched: m.ids, justification: jr.just),
+            reader: jr.reader,
+          ),
+        ),
+      },
+    },
+  },
+};
+
+/// Decodes a [VerifyCert] body from [r] (after header validation).
+///
+/// Mirrors `crates/zed-verify/src/cert_decode.rs::read_verify_cert`.
+///
+/// ## Params
+/// - [r]: active reader positioned after the 11-byte header.
+///
+/// ## Returns
+/// `#ok(ReadVerifyCert)` or `#err(CertError)`.
+read_verify_cert(r: Reader) -> ReadVerifyCertRes = match reader_digest(r) {
+  #err(e) -> #err(e),
+  #ok(init_r) -> match reader_digest(init_r.reader) {
+    #err(e) -> #err(e),
+    #ok(fin_r) -> match reader_count_min(fin_r.reader, 66) {
+      #err(e) -> #err(e),
+      #ok(cnt) -> {
+        st = loop idx {
+          initial .cur = cnt.reader;
+          initial .steps: [RewriteStep] = [];
+          initial .err: #ok | #err(CertError) = #ok;
+          while idx < cnt.val && match err { #ok -> true, _ -> false };
+          match read_step(cur, idx) {
+            #err(e) -> {
+              err' = #err(e);
+            },
+            #ok(sr) -> {
+              cur' = sr.reader;
+              steps' = steps.push(sr.step);
+            },
+          };
+        };
+        match st.err {
+          #err(e) -> #err(e),
+          #ok -> #ok(
+            ReadVerifyCert(
+              cert: VerifyCert(initial_addr: init_r.digest, final_addr: fin_r.digest, steps: st.steps),
+              reader: st.cur,
+            ),
+          ),
+        }
+      },
+    },
+  },
+};

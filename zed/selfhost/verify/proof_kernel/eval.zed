@@ -1,0 +1,322 @@
+//! Strictly iterative exact expression evaluator for `#eval`.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/eval.rs (expression evaluation worklist) with short-circuiting
+//! boolean operators (`#and`, `#or`, `#implies`), scoped `#letExpr` shadow undo, and fail-closed rejection of
+//! uninterpreted calls and type mismatches. Pure unary and strict binary operator semantics live in
+//! `verify.proof_kernel.eval_ops`.
+
+import verify.proof_kernel.error.{ProofError};
+
+import verify.proof_kernel.eval_ops.{StrictBinOp, apply_binary, apply_unary, eval_err, to_strict_binop};
+
+import verify.proof_kernel.expr.{BinOp, ProofExpr, ProofVal, UnOp, expr_bool};
+
+import intern.interner.{SymId};
+
+/// Worklist task for strictly iterative [eval_expr].
+///
+/// ## Variants
+/// - [#eval]: Evaluate expression node.
+/// - [#applyUnary]: Pop 1 value and apply [UnOp].
+/// - [#afterBinLhs]: Inspect evaluated LHS, short-circuiting `#and`/`#or`/`#implies`.
+/// - [#checkBool]: Assert top evaluated RHS value is `#bool`.
+/// - [#applyBinary]: Pop RHS and LHS and apply [StrictBinOp].
+/// - [#afterIfCond]: Inspect boolean condition and schedule selected branch.
+/// - [#buildTuple]: Pop `n` values into `#tuple`.
+/// - [#bindLet]: Bind evaluated initializer into `env`, saving prior shadow binding.
+/// - [#unbindLet]: Restore prior binding from shadow undo stack.
+type EvalTask = #eval(ProofExpr)
+  | #applyUnary(UnOp)
+  | #afterBinLhs(BinOp, ProofExpr)
+  | #checkBool
+  | #applyBinary(StrictBinOp)
+  | #afterIfCond(ProofExpr, ProofExpr)
+  | #buildTuple(int)
+  | #bindLet(SymId, ProofExpr)
+  | #unbindLet;
+
+/// Saved environment entry restored when leaving a `#letExpr` body.
+///
+/// ## Fields
+/// - [sym_raw]: Bound variable `SymId.raw`.
+/// - [has_prev]: `true` when [sym_raw] previously had a binding in `env`.
+/// - [prev]: Prior bound value (ignored when `!has_prev`).
+struct ShadowUndo { sym_raw: int, has_prev: bool, prev: ProofVal }
+
+/// Helper state returned by [dispatch_eval] and [handle_bin_lhs].
+///
+/// ## Fields
+/// - [tasks]: Updated evaluation worklist.
+/// - [vals]: Updated value stack.
+struct EvalStepOut { tasks: [EvalTask], vals: [ProofVal] }
+
+/// Result of executing one non-env evaluation task (`#eval`..`#buildTuple`).
+///
+/// ## Fields
+/// - [ok]: `false` on evaluation error.
+/// - [err]: Failure diagnostic when `!ok`.
+/// - [tasks]: Updated worklist stack.
+/// - [vals]: Updated value stack.
+struct EvalStepState { ok: bool, err: ProofError, tasks: [EvalTask], vals: [ProofVal] }
+
+/// Pops one [ProofVal] from [vals], falling back to `#bool(false)` on empty stack.
+///
+/// ## Params
+/// - [vals]: Active value stack.
+///
+/// ## Returns
+/// Pair of remaining stack and top value.
+local pop_eval_val(vals: [ProofVal]) -> ([ProofVal], ProofVal) = match vals.pop() {
+  #empty -> ([], #bool(false)),
+  (rest, top) -> (rest, top),
+};
+
+/// Pushes child `#eval` tasks in reverse order onto [tasks].
+///
+/// ## Params
+/// - [elems]: Tuple element expressions.
+/// - [tasks]: Active evaluation worklist.
+///
+/// ## Returns
+/// Extended worklist stack.
+local push_rev_evals(elems: [ProofExpr], tasks: [EvalTask]) -> [EvalTask] = loop i {
+  initial acc = tasks;
+  while i < elems.len;
+  rev = elems.len - 1 - i;
+  e = elems[rev] else #outOfBounds -> expr_bool(false);
+  acc' = acc.push(#eval(e));
+  acc
+};
+
+/// Dispatches one expression node during [eval_expr] mirroring `dispatch_eval`.
+///
+/// ## Params
+/// - [node]: Expression node to evaluate.
+/// - [env]: Active variable environment (`SymId.raw -> ProofVal`).
+/// - [tasks]: Remaining evaluation worklist.
+/// - [vals]: Active value stack.
+///
+/// ## Returns
+/// `#ok(EvalStepOut)` or `#err(ProofError)`.
+local dispatch_eval(node: ProofExpr, env: Map(int, ProofVal), tasks: [EvalTask], vals: [ProofVal]) -> #ok(
+  EvalStepOut,
+)
+  | #err(ProofError) = match node {
+  #val(v) -> #ok(EvalStepOut(tasks:, vals: vals.push(v))),
+  #var(sym) -> if env.contains(sym.raw) {
+    v = env.get(sym.raw) else #notFound -> #bool(false);
+    #ok(EvalStepOut(tasks:, vals: vals.push(v)))
+  } else { #err(#unboundEvalVar(sym)) },
+  #unary(u) -> #ok(EvalStepOut(tasks: tasks.push(#applyUnary(u.op)).push(#eval(u.arg)), vals:)),
+  #binary(b) -> #ok(EvalStepOut(tasks: tasks.push(#afterBinLhs(b.op, b.rhs)).push(#eval(b.lhs)), vals:)),
+  #ifExpr(i) -> #ok(
+    EvalStepOut(tasks: tasks.push(#afterIfCond(i.then_branch, i.else_branch)).push(#eval(i.cond)), vals:),
+  ),
+  #tuple(elems) -> #ok(EvalStepOut(tasks: push_rev_evals(elems, tasks.push(#buildTuple(elems.len))), vals:)),
+  #call(_) -> #err(eval_err("cannot evaluate uninterpreted function call")),
+  #letExpr(l) -> #ok(EvalStepOut(tasks: tasks.push(#bindLet(l.name, l.body)).push(#eval(l.value)), vals:)),
+};
+
+/// Handles an evaluated binary LHS, short-circuiting `#and`, `#or`, and `#implies`.
+///
+/// Mirrors `proof_kernel::eval::handle_bin_lhs`.
+///
+/// ## Params
+/// - [op]: Binary operator.
+/// - [rhs]: Unevaluated RHS expression.
+/// - [tasks]: Remaining evaluation worklist.
+/// - [vals]: Value stack holding the evaluated LHS at top.
+///
+/// ## Returns
+/// `#ok(EvalStepOut)` or `#err(ProofError)`.
+local handle_bin_lhs(op: BinOp, rhs: ProofExpr, tasks: [EvalTask], vals: [ProofVal]) -> #ok(EvalStepOut)
+  | #err(ProofError) = match op {
+  #and -> {
+    (v1, top) = pop_eval_val(vals);
+    match top {
+      #bool(b) -> if !b { #ok(EvalStepOut(tasks:, vals: v1.push(#bool(false)))) } else {
+        #ok(EvalStepOut(tasks: tasks.push(#checkBool).push(#eval(rhs)), vals: v1))
+      },
+      _ -> #err(eval_err("logical and requires boolean operands")),
+    }
+  },
+  #or -> {
+    (v1, top) = pop_eval_val(vals);
+    match top {
+      #bool(b) -> if b { #ok(EvalStepOut(tasks:, vals: v1.push(#bool(true)))) } else {
+        #ok(EvalStepOut(tasks: tasks.push(#checkBool).push(#eval(rhs)), vals: v1))
+      },
+      _ -> #err(eval_err("logical or requires boolean operands")),
+    }
+  },
+  #implies -> {
+    (v1, top) = pop_eval_val(vals);
+    match top {
+      #bool(b) -> if !b { #ok(EvalStepOut(tasks:, vals: v1.push(#bool(true)))) } else {
+        #ok(EvalStepOut(tasks: tasks.push(#checkBool).push(#eval(rhs)), vals: v1))
+      },
+      _ -> #err(eval_err("implication requires boolean operands")),
+    }
+  },
+  other -> {
+    strict = to_strict_binop(other);
+    #ok(EvalStepOut(tasks: tasks.push(#applyBinary(strict)).push(#eval(rhs)), vals:))
+  },
+};
+
+/// Pops one [ShadowUndo] entry and restores the prior variable binding in [env].
+///
+/// ## Params
+/// - [undo]: Shadow undo stack.
+/// - [env]: Active variable environment.
+///
+/// ## Returns
+/// Updated `{ undo, env }` pair.
+local pop_shadow_undo(undo: [ShadowUndo], env: Map(int, ProofVal)) -> {
+  undo: [ShadowUndo],
+  env: Map(int, ProofVal),
+} = match undo.pop() {
+  #empty -> {
+    .undo = [];
+    .env = env;
+  },
+  (u_rest, entry) -> {
+    next_env = if entry.has_prev { env.set(entry.sym_raw, entry.prev) } else { env.remove(entry.sym_raw) };
+    {
+      .undo = u_rest;
+      .env = next_env;
+    }
+  },
+};
+
+/// Executes one non-let worklist task during [eval_expr].
+///
+/// ## Params
+/// - [task]: Active [EvalTask] (other than `#bindLet` / `#unbindLet`).
+/// - [env]: Active variable environment.
+/// - [rest]: Remaining worklist stack.
+/// - [vals]: Active value stack.
+///
+/// ## Returns
+/// [EvalStepState] with updated stacks or failure diagnostic.
+local step_eval_non_let(
+  task: EvalTask,
+  env: Map(int, ProofVal),
+  rest: [EvalTask],
+  vals: [ProofVal],
+) -> EvalStepState {
+  dummy = eval_err("internal evaluation error");
+  match task {
+    #eval(node) -> match dispatch_eval(node, env, rest, vals) {
+      #err(e) -> EvalStepState(ok: false, err: e, tasks: rest, vals:),
+      #ok(st) -> EvalStepState(ok: true, err: dummy, tasks: st.tasks, vals: st.vals),
+    },
+    #applyUnary(op) -> {
+      (v1, arg) = pop_eval_val(vals);
+      match apply_unary(op, arg) {
+        #err(e) -> EvalStepState(ok: false, err: e, tasks: rest, vals: v1),
+        #ok(res_v) -> EvalStepState(ok: true, err: dummy, tasks: rest, vals: v1.push(res_v)),
+      }
+    },
+    #afterBinLhs(op, rhs) -> match handle_bin_lhs(op, rhs, rest, vals) {
+      #err(e) -> EvalStepState(ok: false, err: e, tasks: rest, vals:),
+      #ok(st) -> EvalStepState(ok: true, err: dummy, tasks: st.tasks, vals: st.vals),
+    },
+    #checkBool -> {
+      (v1, top) = pop_eval_val(vals);
+      match top {
+        #bool(b) -> EvalStepState(ok: true, err: dummy, tasks: rest, vals: v1.push(#bool(b))),
+        _ -> EvalStepState(ok: false, err: eval_err("expected boolean operand"), tasks: rest, vals: v1),
+      }
+    },
+    #applyBinary(op) -> {
+      (v1, rhs) = pop_eval_val(vals);
+      (v2, lhs) = pop_eval_val(v1);
+      match apply_binary(op, lhs, rhs) {
+        #err(e) -> EvalStepState(ok: false, err: e, tasks: rest, vals: v2),
+        #ok(res_v) -> EvalStepState(ok: true, err: dummy, tasks: rest, vals: v2.push(res_v)),
+      }
+    },
+    #afterIfCond(then_b, else_b) -> {
+      (v1, top) = pop_eval_val(vals);
+      match top {
+        #bool(cond) -> EvalStepState(
+          ok: true,
+          err: dummy,
+          tasks: rest.push(#eval(if cond then then_b else else_b)),
+          vals: v1,
+        ),
+        _ -> EvalStepState(
+          ok: false,
+          err: eval_err("if condition must evaluate to bool"),
+          tasks: rest,
+          vals: v1,
+        ),
+      }
+    },
+    #buildTuple(len) -> {
+      start = max(0, vals.len - len);
+      elems = vals.slice(start, vals.len);
+      EvalStepState(ok: true, err: dummy, tasks: rest, vals: vals.slice(0, start).push(#tuple(elems)))
+    },
+    _ -> EvalStepState(ok: true, err: dummy, tasks: rest, vals:),
+  }
+}
+
+/// Evaluates [expr] strictly iteratively under [initial_env] mirroring `eval_expr`.
+///
+/// ## Params
+/// - [expr]: Expression tree to evaluate.
+/// - [initial_env]: Environment mapping `SymId.raw` to ground [ProofVal].
+///
+/// ## Returns
+/// `#ok(ProofVal)` or `#err(ProofError)` on unbound variable, type mismatch, call, or div-by-zero.
+eval_expr(expr: ProofExpr, initial_env: Map(int, ProofVal)) -> #ok(ProofVal) | #err(ProofError) {
+  res = loop {
+    initial env = initial_env;
+    initial undo: [ShadowUndo] = [];
+    initial tasks: [EvalTask] = [#eval(expr)];
+    initial vals: [ProofVal] = [];
+    initial ok = true;
+    initial err: ProofError = eval_err("internal evaluation error");
+    while tasks.len > 0 && ok;
+    match tasks.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, task) -> match task {
+        #bindLet(sym, body) -> {
+          (v1, bound_val) = pop_eval_val(vals);
+          has_prev = env.contains(sym.raw);
+          prev = if has_prev { env.get(sym.raw) else #notFound -> #bool(false) } else { #bool(false) };
+          env' = env.set(sym.raw, bound_val);
+          undo' = undo.push(ShadowUndo(sym_raw: sym.raw, has_prev:, prev:));
+          tasks' = rest.push(#unbindLet).push(#eval(body));
+          vals' = v1;
+        },
+        #unbindLet -> {
+          tasks' = rest;
+          restored = pop_shadow_undo(undo, env);
+          undo' = restored.undo;
+          env' = restored.env;
+        },
+        other -> {
+          st = step_eval_non_let(other, env, rest, vals);
+          ok' = st.ok;
+          err' = st.err;
+          tasks' = st.tasks;
+          vals' = st.vals;
+        },
+      },
+    };
+    {
+      .ok = ok;
+      .err = err;
+      .vals = vals;
+    }
+  };
+  if !res.ok { #err(res.err) } else {
+    (_r, top) = pop_eval_val(res.vals);
+    #ok(top)
+  }
+}

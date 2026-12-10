@@ -1,0 +1,324 @@
+//! Speculative-arm pure-total `PrimOp` allowlist and sound guard-independent divisor/type checks for
+//! `verify.par_fork_verify.spec`.
+//!
+//! Mirrors: crates/zed-verify/src/par_fork_verify/spec.rs (`spec_arm_err`, `is_pure_total_spec_prim`,
+//! `check_speculative_prim`) and `crates/zed-verify/src/domain_fact_problems.rs` (`sound_int_bounds`,
+//! `proved_nonzero_int_value`, `proved_positive_int_value`).
+
+import intern.interner.{SymId};
+
+import verify.par_fork_verify.types.{ParForkVerifyError};
+
+import zir.arr.{get_int};
+
+import zir.facts.{OptInt, ZirRecordField, int_interval_is_inverted};
+
+import zir.ir.{Node, ValueDef, ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, PrimOp};
+
+/// Optional pair of optional integer interval bounds `(lo, hi)`.
+local type SoundBounds = #none | #some((OptInt, OptInt));
+
+/// Constructs a `#speculativeArmViolation` error.
+///
+/// ## Params
+/// - [node]: enclosing `SpeculativeSelect` or cancellable `ParFork` node id.
+/// - [branch]: offending branch `RegionId`.
+/// - [inner]: offending inner `NodeId`.
+/// - [reason]: human-readable cause.
+///
+/// ## Returns
+/// Typed [ParForkVerifyError].
+spec_arm_err(
+  node: NodeId,
+  branch: RegionId,
+  inner: NodeId,
+  reason: Utf8String,
+) -> ParForkVerifyError = #speculativeArmViolation(node, branch, inner, reason);
+
+/// Returns `true` iff [x] fits in a signed 64-bit integer (`i64::MIN..=i64::MAX`).
+local fits_i64(x: int) -> bool = x >= -9223372036854775808 && x <= 9223372036854775807;
+
+/// Returns the producing `NodeId` of value [vid], or `#none` for a region parameter or OOB id.
+local producer_of(m: ZirModule, vid: ValueId) -> #none | #some(NodeId) {
+  if vid < 0 || vid >= m.values.len { #none } else {
+    vdef = m.values[vid] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+    match vdef.origin { #nodeOutput(node, _) -> #some(node), #regionParam(_, _) -> #none }
+  }
+}
+
+/// Returns the exact integer constant produced by [vid], or `#none`.
+local literal_int(m: ZirModule, vid: ValueId) -> OptInt = match producer_of(m, vid) {
+  #none -> #none,
+  #some(prod) -> if prod < 0 || prod >= m.nodes.len { #none } else {
+    nd = m.nodes[prod]
+      else #outOfBounds -> Node(
+        region: 0,
+        kind: #returnNode,
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 0, len: 0),
+      );
+    match nd.kind {
+      #constVal(cid) -> match zir_const_val(m, cid) { #some(#int(n)) -> #some(n), _ -> #none },
+      _ -> #none,
+    }
+  },
+};
+
+/// Returns the statically proved length of literal collection [coll], or `#none`.
+local sound_coll_len(m: ZirModule, coll: ValueId) -> OptInt = match producer_of(m, coll) {
+  #none -> #none,
+  #some(prod) -> if prod < 0 || prod >= m.nodes.len { #none } else {
+    nd = m.nodes[prod]
+      else #outOfBounds -> Node(
+        region: 0,
+        kind: #returnNode,
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 0, len: 0),
+      );
+    ins = match zir_node_inputs(m, prod) { #some(xs) -> xs, #none -> [] };
+    match nd.kind {
+      #prim(#arrayMake) -> #some(ins.len),
+      #prim(#seqMake) -> #some(ins.len),
+      #prim(#rangeMake(inclusive)) -> if ins.len != 2 { #none } else {
+        match (literal_int(m, get_int(ins, 0, -1)), literal_int(m, get_int(ins, 1, -1))) {
+          (#some(lo), #some(hi)) -> if fits_i64(lo) && fits_i64(hi) {
+            hi_excl = if inclusive then hi + 1 else hi;
+            diff = hi_excl - lo;
+            #some(if diff > 0 then diff else 0)
+          } else { #none },
+          _ -> #none,
+        }
+      },
+      _ -> #none,
+    }
+  },
+};
+
+/// Derives sound `(lo, hi)` bounds for literal `ArrayLen`/`RangeLen`/`MapLen`/`SetLen` on [coll].
+local sound_literal_len_bounds(m: ZirModule, op: PrimOp, coll: ValueId) -> SoundBounds = match producer_of(
+  m,
+  coll,
+) {
+  #none -> #none,
+  #some(prod) -> if prod < 0 || prod >= m.nodes.len { #none } else {
+    nd = m.nodes[prod]
+      else #outOfBounds -> Node(
+        region: 0,
+        kind: #returnNode,
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 0, len: 0),
+      );
+    ins = match zir_node_inputs(m, prod) { #some(xs) -> xs, #none -> [] };
+    match (op, nd.kind) {
+      (#arrayLen, #prim(#arrayMake)) -> #some((#some(ins.len), #some(ins.len))),
+      (#arrayLen, #prim(#seqMake)) -> #some((#some(ins.len), #some(ins.len))),
+      (#rangeLen, #prim(#rangeMake(_))) -> match sound_coll_len(m, coll) {
+        #some(n) -> #some((#some(n), #some(n))),
+        #none -> #none,
+      },
+      (#mapLen, #prim(#mapMake)) -> if ins.len mod 2 == 0 {
+        pairs = ins.len div 2;
+        lo = if pairs == 0 then 0 else 1;
+        #some((#some(lo), #some(pairs)))
+      } else { #none },
+      (#setLen, #prim(#setMake)) -> {
+        lo = if ins.len == 0 then 0 else 1;
+        #some((#some(lo), #some(ins.len)))
+      },
+      _ -> #none,
+    }
+  },
+};
+
+/// Derives sound `(lo, hi)` bounds from [vid]'s attached `EdgeFact` when not decided directly by a literal.
+local edge_fact_int_bounds(m: ZirModule, vid: ValueId) -> SoundBounds = match zir_edge_fact(m, vid) {
+  #none -> #none,
+  #some(fact) -> if match fact.ty { #int -> false, _ -> true } { #none } else {
+    match fact.domain {
+      #none -> #none,
+      dom -> if dom.is_bottom { #none } else {
+        match dom.interval {
+          #none -> #none,
+          iv -> if int_interval_is_inverted(iv) { #none } else { #some((iv.lo, iv.hi)) },
+        }
+      },
+    }
+  },
+};
+
+/// Derives sound `(lo, hi)` integer bounds for [vid] without trusting `EdgeFact` over literal constants or
+/// literal collection lengths.
+local sound_int_bounds(m: ZirModule, vid: ValueId) -> SoundBounds = match producer_of(m, vid) {
+  #some(prod) -> if prod >= 0 && prod < m.nodes.len {
+    nd = m.nodes[prod]
+      else #outOfBounds -> Node(
+        region: 0,
+        kind: #returnNode,
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 0, len: 0),
+      );
+    match nd.kind {
+      #constVal(cid) -> match zir_const_val(m, cid) {
+        #some(#int(n)) -> #some((#some(n), #some(n))),
+        _ -> #none,
+      },
+      #prim(op) -> match op {
+        (#arrayLen | #rangeLen | #mapLen | #setLen) -> {
+          ins = match zir_node_inputs(m, prod) { #some(xs) -> xs, #none -> [] };
+          if ins.len > 0 {
+            match sound_literal_len_bounds(m, op, get_int(ins, 0, -1)) {
+              #some(b) -> #some(b),
+              #none -> edge_fact_int_bounds(m, vid),
+            }
+          } else { edge_fact_int_bounds(m, vid) }
+        },
+        _ -> edge_fact_int_bounds(m, vid),
+      },
+      _ -> edge_fact_int_bounds(m, vid),
+    }
+  } else { edge_fact_int_bounds(m, vid) },
+  #none -> edge_fact_int_bounds(m, vid),
+};
+
+/// Returns `true` iff [vid] is statically proved non-zero.
+local proved_nonzero_int_value(m: ZirModule, vid: ValueId) -> bool = match sound_int_bounds(m, vid) {
+  #none -> false,
+  #some((lo, hi)) -> match lo { #some(l) -> l > 0, #none -> false }
+    || match hi { #some(h) -> h < 0, #none -> false },
+};
+
+/// Returns `true` iff [vid] is statically proved `>= 1`.
+local proved_positive_int_value(m: ZirModule, vid: ValueId) -> bool = match sound_int_bounds(m, vid) {
+  #none -> false,
+  #some((lo, _)) -> match lo { #some(l) -> l >= 1, #none -> false },
+};
+
+/// Returns `true` iff [op] lies in the fail-closed pure-total speculative allowlist (including all 9 Wave-2C
+/// cast and string primitives).
+///
+/// ## Params
+/// - [op]: live `zir.ir_ops.PrimOp`.
+///
+/// ## Returns
+/// `true` when [op] is unconditionally pure and total.
+is_pure_total_spec_prim(op: PrimOp) -> bool = match op {
+  (#add | #sub | #mul | #neg | #abs) -> true,
+  (#eq | #ne | #lt | #le | #gt | #ge) -> true,
+  (#and | #or | #not | #xor) -> true,
+  (#bitAnd | #bitOr | #bitXor | #bitNot) -> true,
+  (#tupleMake | #arrayMake | #arrayLen | #arrayPush | #arrayConcat) -> true,
+  #atomWrap(_) -> true,
+  #atomIs(_) -> true,
+  #isAnyAtom -> true,
+  #recordMake -> true,
+  (#mapMake | #mapSet | #mapRemove | #mapLen | #mapContains | #mapKeys | #mapValues | #mapImage) -> true,
+  (#setMake | #setInsert | #setRemove | #setContains | #setLen | #setUnion | #setInter | #setDiff) -> true,
+  (#bytesMake | #bytesLen | #bytesConcat) -> true,
+  (#strLen | #strByteLen | #strBytes | #strSlice) -> true,
+  (#castToF64 | #castToF32 | #castToStr | #castF32ToStr) -> true,
+  (#strCodepoints | #strSplit | #strLower | #strUpper | #strTrim) -> true,
+  #rangeMake(_) -> true,
+  (#rangeMakeOpen | #rangeLen | #rangeContains) -> true,
+  (#seqMake | #seqConcat | #seqOrderedValues) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff value [v] in [m] has static `#record` type containing [field].
+local has_proved_record_field(m: ZirModule, v: ValueId, field: SymId) -> bool = match zir_edge_fact(m, v) {
+  #none -> false,
+  #some(fact) -> match fact.ty {
+    #record(fs) -> loop k {
+      initial .found = false;
+      while k < fs.len && !found;
+      found' = match fs[k] { #outOfBounds -> false, rf -> rf.field.raw == field.raw };
+    }.found,
+    _ -> false,
+  },
+};
+
+/// Verifies a `PrimOp` node inside a speculative arm against the fail-closed allowlist.
+///
+/// ## Params
+/// - [m]: live ZIR module.
+/// - [fork_nid]: enclosing `SpeculativeSelect` node id.
+/// - [arm_br]: speculative arm `RegionId`.
+/// - [inner_id]: inner `PrimOp` node id.
+/// - [op]: primitive operator.
+///
+/// ## Returns
+/// `#ok` or `#err(ParForkVerifyError)`.
+check_speculative_prim(m: ZirModule, fork_nid: NodeId, arm_br: RegionId, inner_id: NodeId, op: PrimOp) -> #ok
+  | #err(ParForkVerifyError) {
+  if is_pure_total_spec_prim(op) { #ok } else {
+    inps = match zir_node_inputs(m, inner_id) { #some(xs) -> xs, #none -> [] };
+    match op {
+      #div -> {
+        safe = inps.len > 1 && proved_nonzero_int_value(m, get_int(inps, 1, -1));
+        if safe then #ok else #err(
+          spec_arm_err(
+            fork_nid,
+            arm_br,
+            inner_id,
+            "partial Div requires guard-independent non-zero divisor proof",
+          ),
+        )
+      },
+      #mod -> {
+        safe = inps.len > 1 && proved_positive_int_value(m, get_int(inps, 1, -1));
+        if safe then #ok else #err(
+          spec_arm_err(
+            fork_nid,
+            arm_br,
+            inner_id,
+            "partial Mod requires guard-independent strictly positive divisor proof",
+          ),
+        )
+      },
+      #tupleGet(idx) -> {
+        safe = inps.len > 0
+          && match zir_edge_fact(m, get_int(inps, 0, -1)) {
+            #some(f) -> match f.ty { #tuple(es) -> idx >= 0 && idx < es.len, _ -> false },
+            #none -> false,
+          };
+        if safe then #ok else #err(
+          spec_arm_err(
+            fork_nid,
+            arm_br,
+            inner_id,
+            "TupleGet requires statically proved in-bounds tuple type",
+          ),
+        )
+      },
+      #recordGet(field) -> {
+        safe = inps.len > 0 && has_proved_record_field(m, get_int(inps, 0, -1), field);
+        if safe then #ok else #err(
+          spec_arm_err(fork_nid, arm_br, inner_id, "record access requires statically proved field presence"),
+        )
+      },
+      #recordWith(field) -> {
+        safe = inps.len > 0 && has_proved_record_field(m, get_int(inps, 0, -1), field);
+        if safe then #ok else #err(
+          spec_arm_err(fork_nid, arm_br, inner_id, "record access requires statically proved field presence"),
+        )
+      },
+      (#boxAllocZeroed | #writeHoleSlot) -> #err(
+        spec_arm_err(fork_nid, arm_br, inner_id, "mutating hole primitive forbidden in speculative arm"),
+      ),
+      (#reindex | #group | #discard | #seqSliceByKey | #seqSort | #seqChunkBy | #prefixScan | #join3) -> #err(
+        spec_arm_err(
+          fork_nid,
+          arm_br,
+          inner_id,
+          "higher-order callback primitive forbidden in speculative arm",
+        ),
+      ),
+      _ -> #err(
+        spec_arm_err(fork_nid, arm_br, inner_id, "unchecked partial primitive forbidden in speculative arm"),
+      ),
+    }
+  }
+}

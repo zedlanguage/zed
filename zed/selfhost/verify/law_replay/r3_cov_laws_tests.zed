@@ -1,0 +1,317 @@
+//! Unit tests for `group_b1_scan`, `guards`, `purity_cache`, unique-alias pruning, and Laws 22 & 25.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/r3_cov_laws_tests.rs
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+
+import num.float.{canon_f64_new};
+
+import verify.cert.{LawJust, RewriteStep, VerifyCert};
+
+import verify.fuse_check.index.{verify_index_build};
+
+import verify.fuse_check.purity_cache.{verify_purity_cache_build, verify_purity_cache_empty};
+
+import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
+
+import verify.grade.{Grade};
+
+import verify.law_replay.{replay_law_cert};
+
+import verify.law_replay.error.{
+  LawReplayError,
+  law_replay_context_strict,
+  law_replay_context_with_not_found_atom,
+};
+
+import verify.law_replay.group_b1_scan.{StepSimplify, simplify_step, singleton_step_fact};
+
+import verify.law_replay.guards.{is_pure_total_node, value_non_atom_pure};
+
+import verify.law_replay.guards_bounds.{proved_nonzero_int};
+
+import verify.law_replay.index.{replay_index_build};
+
+import verify.law_replay.index_batch.{BatchModOut, replay_batch_new};
+
+import verify.law_replay.keypath.{emit_site_before};
+
+import verify.law_replay.r3_cov_inc_helpers.{
+  bit_if,
+  f_arr_f64,
+  f_arr_int,
+  f_bool,
+  f_f64,
+  f_int,
+  f_map_int,
+  f_range_int,
+  f_unit,
+  fuse_nonzero,
+  fuse_positive,
+  fuse_pure_node,
+  hash_mod_ok,
+  sp,
+  tb_const,
+  tb_entry,
+  tb_finish,
+  tb_func,
+  tb_gamma,
+  tb_lambda,
+  tb_load_param,
+  tb_new,
+  tb_prim,
+  tb_region,
+  tb_results,
+};
+
+import zir.arr.{get_int};
+
+import zir.facts.{
+  EdgeFact,
+  ZirType,
+  domain_summary_bottom,
+  domain_summary_from_interval,
+  edge_fact_typed,
+  edge_fact_with_domain,
+  int_interval_closed,
+};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Parameters of one fast-scan simplification probe case.
+local struct ScanCase { code: int, kind: int, has_init: bool, exclusive: bool }
+
+/// Returns `true` iff an optional edge fact is `#some(_)`.
+local ef_is_some(o: #some(EdgeFact) | #none) -> bool = match o { #some(_) -> true, #none -> false };
+
+/// Returns `true` iff an optional integer is `#some(_)`.
+local opt_is_some(o: #some(int) | #none) -> bool = match o { #some(_) -> true, #none -> false };
+
+/// Returns `true` iff a replay result is `#err(_)`.
+local replay_is_err(r: #ok(Grade) | #err(LawReplayError)) -> bool = match r {
+  #ok(_) -> false,
+  #err(_) -> true,
+};
+
+/// Executes one `simplify_step` case for [c] on function symbol [fn_sym].
+local run_fast_scan_case(fn_sym: SymId, c: ScanCase) -> bool {
+  (t1, fid, rid, _) = tb_func(tb_new(), fn_sym, [], true);
+  t2 = tb_entry(t1, fid);
+  (t3, elem, init, out_f, step_f, ty) = if c.kind == 1 {
+    (a1, _, e) = tb_const(t2, rid, #f64(canon_f64_new(2.0)), f_f64());
+    (a2, _, iv) = tb_const(a1, rid, #f64(canon_f64_new(3.0)), f_f64());
+    (a2, e, iv, f_arr_f64(), f_f64(), #f64)
+  } else if c.kind == 2 {
+    (a1, _, e) = tb_const(t2, rid, #bool(true), f_bool());
+    (a2, _, iv) = tb_const(a1, rid, #bool(false), f_bool());
+    (a2, e, iv, edge_fact_typed(#array(#bool)), f_bool(), #bool)
+  } else {
+    (a1, _, e) = tb_const(t2, rid, #int(2), f_int());
+    (a2, _, iv) = tb_const(a1, rid, #int(3), f_int());
+    (a2, e, iv, f_arr_int(), f_int(), #int)
+  };
+  (t4, _, sent) = tb_const(t3, rid, #unit, f_unit());
+  flags = bitOr(bitOr(shl(c.code, 5), if c.has_init then 16 else 0), if c.exclusive then 1 else 0);
+  (t5, _, fl) = tb_const(t4, rid, #int(flags), f_int());
+  (t6, _, arr) = tb_prim(t5, rid, #arrayMake, [elem], out_f);
+  args = if c.has_init then [arr, fl, sent, init] else [arr, fl, sent];
+  (t7, ps_n, ps_v) = tb_prim(t6, rid, #prefixScan, args, out_f);
+  t8 = tb_results(t7, rid, [ps_v]);
+  m = tb_finish(t8);
+  idx = replay_index_build(m);
+  batch = replay_batch_new(m, [ps_n], [ps_n], [0]);
+  init_opt: #some(int) | #none = if c.has_init then #some(init) else #none;
+  s = StepSimplify(
+    step_fn: sent,
+    flags:,
+    init_opt:,
+    elem:,
+    elem_ty: ty,
+    out_fact: step_f,
+    forbid_float: c.kind == 1,
+  );
+  got = simplify_step(BatchModOut(batch:, module: m), idx, emit_site_before(rid, ps_n, sp()), s);
+  got_some = match got { #some(_) -> true, #none -> false };
+  t8.ok && got_some == (c.code != 15)
+}
+
+/// Exercises `singleton_step_fact` edge cases and all 12 fast-op `simplify_step` configurations.
+cov_verify_group_b1_scan_all_fast_ops_and_edge_facts() -> bool {
+  (_, fn_sym) = interner_intern(interner_new(), "b1_scan");
+  sf_ok = singleton_step_fact(f_arr_int(), edge_fact_typed(#atomAny)) is #none
+    && ef_is_some(singleton_step_fact(edge_fact_typed(#array(#unknown)), f_int()))
+    && ef_is_some(singleton_step_fact(f_arr_f64(), f_int()))
+    && singleton_step_fact(f_map_int(), f_int()) is #none
+    && singleton_step_fact(f_int(), f_int()) is #none
+    && singleton_step_fact(edge_fact_typed(#unknown), f_int()) is #none;
+  cases = [
+    ScanCase(code: 1, kind: 0, has_init: false, exclusive: false),
+    ScanCase(code: 1, kind: 0, has_init: true, exclusive: true),
+    ScanCase(code: 2, kind: 0, has_init: true, exclusive: false),
+    ScanCase(code: 5, kind: 0, has_init: true, exclusive: false),
+    ScanCase(code: 6, kind: 0, has_init: true, exclusive: false),
+    ScanCase(code: 7, kind: 0, has_init: true, exclusive: false),
+    ScanCase(code: 8, kind: 2, has_init: true, exclusive: false),
+    ScanCase(code: 9, kind: 2, has_init: true, exclusive: false),
+    ScanCase(code: 10, kind: 2, has_init: true, exclusive: false),
+    ScanCase(code: 11, kind: 1, has_init: false, exclusive: false),
+    ScanCase(code: 12, kind: 1, has_init: true, exclusive: false),
+    ScanCase(code: 15, kind: 0, has_init: true, exclusive: false),
+  ];
+  ops_ok = loop i {
+    initial .ok = true;
+    while i < cases.len && ok;
+    c = cases[i] else #outOfBounds -> ScanCase(code: 15, kind: 0, has_init: false, exclusive: false);
+    if !run_fast_scan_case(fn_sym, c) {
+      ok' = false;
+    };
+  }.ok;
+  sf_ok && ops_ok
+}
+
+/// Exercises `law_replay` and `fuse_check` purity, nonzero/positive guards, and unique-alias detection.
+cov_verify_guards_purity_cache_and_unique_prune_edges() -> bool {
+  (_, fn_sym) = interner_intern(interner_new(), "g_edges");
+  neg_iv = edge_fact_with_domain(f_int(), domain_summary_from_interval(int_interval_closed(-8, -2)));
+  bot_iv = edge_fact_with_domain(f_int(), domain_summary_bottom());
+  uniq_arr = f_arr_int() with { alias = #unique };
+  (t1, fid, rid, ps) = tb_func(tb_new(), fn_sym, [f_bool(), neg_iv, bot_iv], true);
+  t2 = tb_entry(t1, fid);
+  p0 = get_int(ps, 0, 0);
+  p1 = get_int(ps, 1, 0);
+  p2 = get_int(ps, 2, 0);
+  (t3, _, c0) = tb_const(t2, rid, #int(0), f_int());
+  (t4, _, c5) = tb_const(t3, rid, #int(5), f_int());
+  (t5, _, arr1) = tb_prim(t4, rid, #arrayMake, [c5], uniq_arr);
+  (t6, _, arr0) = tb_prim(t5, rid, #arrayMake, [], f_arr_int());
+  (t7, _, alen1) = tb_prim(t6, rid, #arrayLen, [arr1], f_int());
+  (t8, _, alen0) = tb_prim(t7, rid, #arrayLen, [arr0], f_int());
+  (t9, _, rng_pos) = tb_prim(t8, rid, #rangeMake(true), [c0, c5], f_range_int());
+  (t10, _, rng_empty) = tb_prim(t9, rid, #rangeMake(false), [c5, c0], f_range_int());
+  (t11, _, rlen_pos) = tb_prim(t10, rid, #rangeLen, [rng_pos], f_int());
+  (t12, _, rlen_empty) = tb_prim(t11, rid, #rangeLen, [rng_empty], f_int());
+  (t13, lp_n, _) = tb_load_param(t12, rid, 0, f_bool());
+  (t14, bf, _) = tb_region(t13, #gammaBranch, []);
+  (t15, _, b0) = tb_prim(t14, bf, #arrayPush, [arr1, c0], f_arr_int());
+  t16 = tb_results(t15, bf, [b0]);
+  (t17, bt, _) = tb_region(t16, #gammaBranch, []);
+  (t18, _, b1) = tb_prim(t17, bt, #arrayPush, [arr1, c5], f_arr_int());
+  t19 = tb_results(t18, bt, [b1]);
+  (t20, gn, g) = tb_gamma(t19, rid, p0, [], [bf, bt], [f_arr_int()]);
+  t21 = tb_results(t20, rid, [get_int(g, 0, 0)]);
+  m = tb_finish(t21);
+  ridx = replay_index_build(m);
+  rlen_six = match proved_nonzero_int(m, ridx, rlen_pos) { #some(v) -> v == 6, #none -> false };
+  replay_ok = opt_is_some(proved_nonzero_int(m, ridx, p1))
+    && proved_nonzero_int(m, ridx, p2) is #none
+    && opt_is_some(proved_nonzero_int(m, ridx, alen1))
+    && proved_nonzero_int(m, ridx, alen0) is #none
+    && rlen_six
+    && proved_nonzero_int(m, ridx, rlen_empty) is #none
+    && is_pure_total_node(m, ridx, lp_n)
+    && value_non_atom_pure(m, ridx, alen1);
+  vidx = verify_index_build(m);
+  pe = verify_purity_cache_empty();
+  pb = verify_purity_cache_build(m, vidx.core);
+  fuse_ok = pe.region_pure_total.len == 0
+    && pb.region_pure_total.len == m.regions.len
+    && fuse_pure_node(m, vidx, gn)
+    && fuse_nonzero(m, vidx, p1)
+    && !fuse_nonzero(m, vidx, p2)
+    && fuse_nonzero(m, vidx, alen1)
+    && !fuse_nonzero(m, vidx, alen0)
+    && fuse_positive(m, vidx, alen1)
+    && !fuse_positive(m, vidx, alen0)
+    && !fuse_positive(m, vidx, p1)
+    && find_multi_use_unique_values(m).len >= 0;
+  t21.ok && replay_ok && fuse_ok
+}
+
+/// Exercises Law 22 (`PredicatePushdown`) with `Array(Int)` + `Range(Int)` inputs.
+local check_law22_array_range(interner: StringInterner, f: SymId, nf: SymId) -> bool {
+  (t1, fid, rid, ps) = tb_func(tb_new(), f, [f_arr_int(), f_range_int()], true);
+  t2 = tb_entry(t1, fid);
+  (t3, _, fl) = tb_const(t2, rid, #int(4), f_int());
+  pair_ty: ZirType = #tuple([#int, #int]);
+  j_ty: ZirType = #map(#int, pair_ty);
+  (t4, jn, j) = tb_prim(t3, rid, #join3, [get_int(ps, 0, 0), get_int(ps, 1, 0), fl], edge_fact_typed(j_ty));
+  (t5, pr, pp) = tb_region(t4, #lambda, [f_int(), edge_fact_typed(pair_ty)]);
+  (t6, _, c0) = tb_const(t5, pr, #int(0), f_int());
+  (t7, _, gt) = tb_prim(t6, pr, #gt, [get_int(pp, 0, 0), c0], f_bool());
+  t8 = tb_results(t7, pr, [gt]);
+  pred_ef = edge_fact_typed(#func([#int, pair_ty], [#bool]));
+  (t9, _, pred) = tb_lambda(t8, rid, pr, 2, 1, [], pred_ef);
+  (t10, dn, disc) = tb_prim(t9, rid, #discard, [j, pred], edge_fact_typed(j_ty));
+  t11 = tb_results(t10, rid, [disc]);
+  m0 = tb_finish(t11);
+  rm = NodeRemapInfo(
+    node: dn,
+    op: #discard(false),
+    cert: #none,
+    lineage: #preserve,
+    empty_level_policy: #preserveEmpty,
+    may_collide: false,
+  );
+  m = m0 with { remaps = m0.remaps.push(rm) };
+  (hb, hb_ok) = hash_mod_ok(m, interner);
+  step = RewriteStep(
+    before: hb,
+    after: hb,
+    matched: [jn, dn],
+    justification: #justLaw(LawJust(law_id: #predicatePushdown, side: #none)),
+  );
+  cert = VerifyCert(initial_addr: hb, final_addr: hb, steps: [step]);
+  ctx = law_replay_context_with_not_found_atom(law_replay_context_strict(), nf);
+  t11.ok && hb_ok && replay_is_err(replay_law_cert(m, m, cert, interner, ctx))
+}
+
+/// Exercises Law 25 (`LookupThroughGroup`) with `Union([Set(Int), Atom(notFound)])` buckets.
+local check_law25_set_union(interner: StringInterner, f: SymId, nf: SymId) -> bool {
+  set_int_ef = edge_fact_typed(#set(#int));
+  (t1, f2, r2, p2) = tb_func(tb_new(), f, [set_int_ef, f_int()], true);
+  t2 = tb_entry(t1, f2);
+  (t3, gr, gp) = tb_region(t2, #lambda, [f_int()]);
+  t4 = tb_results(t3, gr, [get_int(gp, 0, 0)]);
+  (t5, _, gfn) = tb_lambda(t4, r2, gr, 1, 1, [], edge_fact_typed(#func([#int], [#int])));
+  grp_ef = edge_fact_typed(#map(#int, #set(#int)));
+  (t6, gn, gv) = tb_prim(t5, r2, #group, [get_int(p2, 0, 0), gfn], grp_ef);
+  out_u = edge_fact_typed(#union([#set(#int), #atomSym(nf)]));
+  (t7, getn, getv) = tb_prim(t6, r2, #mapGet, [gv, get_int(p2, 1, 0)], out_u);
+  t8 = tb_results(t7, r2, [getv]);
+  m0 = tb_finish(t8);
+  rm = NodeRemapInfo(
+    node: gn,
+    op: #group,
+    cert: #none,
+    lineage: #widen,
+    empty_level_policy: #preserveEmpty,
+    may_collide: false,
+  );
+  m = m0 with { remaps = m0.remaps.push(rm) };
+  (hb2, hb2_ok) = hash_mod_ok(m, interner);
+  step = RewriteStep(
+    before: hb2,
+    after: hb2,
+    matched: [gn, getn],
+    justification: #justLaw(LawJust(law_id: #lookupThroughGroup, side: #none)),
+  );
+  cert = VerifyCert(initial_addr: hb2, final_addr: hb2, steps: [step]);
+  ctx = law_replay_context_with_not_found_atom(law_replay_context_strict(), nf);
+  t8.ok && hb2_ok && replay_is_err(replay_law_cert(m, m, cert, interner, ctx))
+}
+
+/// Exercises Law 22 array/range predicate pushdown and Law 25 set-union group lookup paths.
+cov_verify_law22_array_side_and_law25_set_union_buckets() -> bool {
+  (i1, f) = interner_intern(interner_new(), "l22_25");
+  (interner, nf) = interner_intern(i1, "notFound");
+  check_law22_array_range(interner, f, nf) && check_law25_set_union(interner, f, nf)
+}
+
+/// Runs all `r3_cov_laws_tests` cases and returns a 3-bit passing bitmask (`7` when all pass).
+run_r3_cov_laws_tests() -> int = bitOr(
+  bitOr(
+    bit_if(cov_verify_group_b1_scan_all_fast_ops_and_edge_facts(), 0),
+    bit_if(cov_verify_guards_purity_cache_and_unique_prune_edges(), 1),
+  ),
+  bit_if(cov_verify_law22_array_side_and_law25_set_union_buckets(), 2),
+);

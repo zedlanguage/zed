@@ -1,0 +1,366 @@
+//! Live use-count BFS and cascading decrement helpers backing `verify.fuse_check.prune`.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/prune.rs
+//!
+//! Submodule of `verify.fuse_check.prune` mirroring `index_insertions_by_region`, `compute_live_use_counts`,
+//! `seed_dead_node_inputs`, and `decrement_node_uses` from `crates/zed-verify/src/fuse_check/prune.rs`
+//! strictly in `O(V + E)` time.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import verify.fuse_check.index_base.{collect_child_regions, node_ins};
+
+import verify.fuse_check.index_edits.{EditBatch, InsertBefore, edit_batch_is_dead, edit_batch_resolve};
+
+import verify.fuse_check.zir_eq.{func_def_empty, region_empty, value_keypath_empty};
+
+import zir.arr.{concat_ints, get_bool, get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{ValueKeyPath, key_step_dynamic_value};
+
+/// Live value use-count and reachable region-mask pair returned by [compute_live_use_counts].
+///
+/// ## Fields
+/// - [live_uses]: Dense `ValueId -> live use count`.
+/// - [live_regions]: Dense `RegionId -> reachable bool`.
+struct LiveUseTables { live_uses: [int], live_regions: [bool] }
+
+/// BFS region-visit queue state used by [compute_live_use_counts].
+///
+/// ## Fields
+/// - [visited]: Dense `RegionId -> enqueued bool`.
+/// - [queue]: Ordered reachable `RegionId` queue.
+struct RegionQueue { visited: [bool], queue: [int] }
+
+/// State threaded while decrementing uses of a newly killed node and its child regions.
+///
+/// ## Fields
+/// - [live_regions]: Dense `RegionId -> live bool`.
+/// - [live_uses]: Dense `ValueId -> live use count`.
+/// - [worklist]: Newly zero-use `ValueId`s pending orphan checks.
+struct DecState { live_regions: [bool], live_uses: [int], worklist: [int] }
+
+/// Indexes pending [InsertBefore] helper nodes by their owning `RegionId`.
+///
+/// ## Params
+/// - [insertions]: Pending [InsertBefore] list from `EditBatch`.
+///
+/// ## Returns
+/// Map from `RegionId` to its appended helper `NodeId`s.
+index_insertions_by_region(insertions: [InsertBefore]) -> Map(int, [int]) = loop i {
+  initial by_reg: Map(int, [int]) = Map();
+  while i < insertions.len;
+  ins = insertions[i] else #outOfBounds -> InsertBefore(region: -1, anchor: -1, helper: -1);
+  if ins.region >= 0 {
+    prev: [int] = by_reg.get(ins.region) else #notFound -> [];
+    by_reg' = by_reg.set(ins.region, prev.push(ins.helper));
+  };
+  by_reg
+};
+
+/// Enqueues [rid] into [rq] if in bounds and not previously visited.
+///
+/// ## Params
+/// - [rid]: Candidate `RegionId`.
+/// - [rq]: Current [RegionQueue].
+///
+/// ## Returns
+/// Updated [RegionQueue].
+local enqueue_region(rid: int, rq: RegionQueue) -> RegionQueue = if rid >= 0
+  && rid < rq.visited.len
+  && !get_bool(rq.visited, rid, true) {
+  RegionQueue(visited: set_bool(rq.visited, rid, true), queue: rq.queue.push(rid))
+} else { rq };
+
+/// Increments `live_uses[v]` by `1` when [v] is in bounds.
+///
+/// ## Params
+/// - [live_uses]: Dense use-count array.
+/// - [v]: Resolved `ValueId`.
+///
+/// ## Returns
+/// Updated use-count array.
+local bump_use(live_uses: [int], v: int) -> [int] = if v >= 0 && v < live_uses.len then set_int(
+  live_uses,
+  v,
+  get_int(live_uses, v, 0) + 1,
+) else live_uses;
+
+/// Decrements `live_uses[v]` by `1` and pushes [v] to `worklist` if its count hits `0`.
+///
+/// ## Params
+/// - [st]: Current [DecState].
+/// - [v]: Resolved `ValueId`.
+///
+/// ## Returns
+/// Updated [DecState].
+local dec_use(st: DecState, v: int) -> DecState = if v >= 0 && v < st.live_uses.len {
+  cur = get_int(st.live_uses, v, 0);
+  if cur > 0 {
+    nxt = cur - 1;
+    lu1 = set_int(st.live_uses, v, nxt);
+    wl1 = if nxt == 0 then st.worklist.push(v) else st.worklist;
+    DecState(live_regions: st.live_regions, live_uses: lu1, worklist: wl1)
+  } else { st }
+} else { st };
+
+/// Adds one live use for each keypath value, source, and dynamic key in `m.keypaths`.
+///
+/// Mirrors the `module.keypaths` loop at the end of `prune::compute_live_use_counts`; every value is resolved
+/// through [batch] first.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Current [EditBatch].
+/// - [live_uses]: Dense use-count array after the region BFS.
+///
+/// ## Returns
+/// Updated use-count array.
+local bump_keypath_uses(m: ZirModule, batch: EditBatch, live_uses: [int]) -> [int] = loop i {
+  initial lu = live_uses;
+  while i < m.keypaths.len;
+  kp: ValueKeyPath = m.keypaths[i] else #outOfBounds -> value_keypath_empty();
+  // The annotated value and its optional source each count once.
+  lu1 = bump_use(lu, edit_batch_resolve(batch, kp.value));
+  lu2 = match kp.source { #some(src) -> bump_use(lu1, edit_batch_resolve(batch, src)), #none -> lu1 };
+  // Every dynamic key step counts once more.
+  lu' = loop k {
+    initial cur = lu2;
+    while k < kp.keypath.steps.len;
+    step = kp.keypath.steps[k] else #outOfBounds -> #rank(0);
+    cur' = match key_step_dynamic_value(step) {
+      #some(dv) -> bump_use(cur, edit_batch_resolve(batch, dv)),
+      #none -> cur,
+    };
+    cur
+  };
+  lu
+};
+
+/// Computes live use counts and reachable-region flags over all live functions and helpers.
+///
+/// Mirrors `prune::compute_live_use_counts` via iterative BFS.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Current [EditBatch].
+/// - [by_region]: Helper nodes indexed by `RegionId`.
+///
+/// ## Returns
+/// Populated [LiveUseTables].
+compute_live_use_counts(m: ZirModule, batch: EditBatch, by_region: Map(int, [int])) -> LiveUseTables {
+  empty_q: [int] = [];
+  seeded = loop fid {
+    initial rq = RegionQueue(visited: fill_bools(m.regions.len, false), queue: empty_q);
+    while fid < m.funcs.len;
+    fn_def = m.funcs[fid] else #outOfBounds -> func_def_empty();
+    rq' = enqueue_region(fn_def.body, rq);
+    rq
+  };
+  tables = loop {
+    initial head = 0;
+    initial lu = fill_ints(m.values.len, 0);
+    initial rq = seeded;
+    while head < rq.queue.len;
+    rid = get_int(rq.queue, head, -1);
+    head' = head + 1;
+    if rid >= 0 && rid < m.regions.len {
+      reg = m.regions[rid] else #outOfBounds -> region_empty();
+      lu_res = loop ri {
+        initial cur = lu;
+        while ri < reg.results.len;
+        cur' = bump_use(cur, edit_batch_resolve(batch, get_int(reg.results, ri, -1)));
+        cur
+      };
+      extras: [int] = by_region.get(rid) else #notFound -> [];
+      all_nodes = concat_ints(reg.nodes, extras);
+      step = loop ni {
+        initial cur_lu = lu_res;
+        initial cur_rq = rq;
+        while ni < all_nodes.len;
+        nid = get_int(all_nodes, ni, -1);
+        if !edit_batch_is_dead(batch, nid) {
+          ins = node_ins(m, nid);
+          cur_lu' = loop k {
+            initial u = cur_lu;
+            while k < ins.len;
+            u' = bump_use(u, edit_batch_resolve(batch, get_int(ins, k, -1)));
+            u
+          };
+          kids = collect_child_regions(m, nid);
+          cur_rq' = loop ci {
+            initial q = cur_rq;
+            while ci < kids.len;
+            q' = enqueue_region(get_int(kids, ci, -1), q);
+            q
+          };
+        };
+        {
+          .lu = cur_lu;
+          .rq = cur_rq;
+        }
+      };
+      lu' = step.lu;
+      rq' = step.rq;
+    };
+    LiveUseTables(live_uses: lu, live_regions: rq.visited)
+  };
+  // Keypath values, sources, and dynamic keys stay live, as in the Rust keypath loop.
+  tables with { live_uses = bump_keypath_uses(m, batch, tables.live_uses) }
+}
+
+/// Seeds the orphan worklist with all inputs of already-dead nodes and their child regions.
+///
+/// Mirrors `prune::seed_dead_node_inputs`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Current [EditBatch].
+///
+/// ## Returns
+/// Initial candidate orphaned `ValueId` worklist.
+seed_dead_node_inputs(m: ZirModule, batch: EditBatch) -> [int] {
+  init_pair = loop nid {
+    initial wl: [int] = [];
+    initial dead_regs: [int] = [];
+    while nid < m.nodes.len;
+    if edit_batch_is_dead(batch, nid) {
+      ins = node_ins(m, nid);
+      wl' = loop k {
+        initial cur = wl;
+        while k < ins.len;
+        cur' = cur.push(edit_batch_resolve(batch, get_int(ins, k, -1)));
+        cur
+      };
+      dead_regs' = concat_ints(dead_regs, collect_child_regions(m, nid));
+    };
+    {
+      .wl = wl;
+      .dead_regs = dead_regs;
+    }
+  };
+  loop {
+    initial wl = init_pair.wl;
+    initial regs = init_pair.dead_regs;
+    while regs.len > 0;
+    match regs.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, rid) -> if rid >= 0 && rid < m.regions.len {
+        reg = m.regions[rid] else #outOfBounds -> region_empty();
+        wl_res = loop ri {
+          initial cur = wl;
+          while ri < reg.results.len;
+          cur' = cur.push(edit_batch_resolve(batch, get_int(reg.results, ri, -1)));
+          cur
+        };
+        walk = loop ni {
+          initial cur_wl = wl_res;
+          initial cur_r = rest;
+          while ni < reg.nodes.len;
+          cnid = get_int(reg.nodes, ni, -1);
+          ins = node_ins(m, cnid);
+          cur_wl' = loop k {
+            initial w = cur_wl;
+            while k < ins.len;
+            w' = w.push(edit_batch_resolve(batch, get_int(ins, k, -1)));
+            w
+          };
+          cur_r' = concat_ints(cur_r, collect_child_regions(m, cnid));
+          {
+            .wl = cur_wl;
+            .regs = cur_r;
+          }
+        };
+        wl' = walk.wl;
+        regs' = walk.regs;
+      } else {
+        regs' = rest;
+      },
+    };
+    wl
+  }
+}
+
+/// Decrements live uses for all inputs of killed node [nid] and its live child regions.
+///
+/// Mirrors `prune::decrement_node_uses`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [batch]: Current [EditBatch].
+/// - [nid]: Newly killed `NodeId`.
+/// - [by_region]: Helper nodes indexed by `RegionId`.
+/// - [st0]: Current [DecState].
+///
+/// ## Returns
+/// Updated [DecState].
+decrement_node_uses(
+  m: ZirModule,
+  batch: EditBatch,
+  nid: int,
+  by_region: Map(int, [int]),
+  st0: DecState,
+) -> DecState {
+  ins0 = node_ins(m, nid);
+  st1 = loop k {
+    initial cur = st0;
+    while k < ins0.len;
+    cur' = dec_use(cur, edit_batch_resolve(batch, get_int(ins0, k, -1)));
+    cur
+  };
+  loop {
+    initial st = st1;
+    initial regs = collect_child_regions(m, nid);
+    while regs.len > 0;
+    match regs.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, rid) -> if rid >= 0 && rid < m.regions.len && get_bool(st.live_regions, rid, false) {
+        reg = m.regions[rid] else #outOfBounds -> region_empty();
+        st_mark = DecState(
+          live_regions: set_bool(st.live_regions, rid, false),
+          live_uses: st.live_uses,
+          worklist: st.worklist,
+        );
+        st_res = loop ri {
+          initial cur = st_mark;
+          while ri < reg.results.len;
+          cur' = dec_use(cur, edit_batch_resolve(batch, get_int(reg.results, ri, -1)));
+          cur
+        };
+        extras: [int] = by_region.get(rid) else #notFound -> [];
+        all_nodes = concat_ints(reg.nodes, extras);
+        walk = loop ni {
+          initial cur_st = st_res;
+          initial cur_r = rest;
+          while ni < all_nodes.len;
+          cnid = get_int(all_nodes, ni, -1);
+          if !edit_batch_is_dead(batch, cnid) {
+            ins = node_ins(m, cnid);
+            cur_st' = loop k {
+              initial cs = cur_st;
+              while k < ins.len;
+              cs' = dec_use(cs, edit_batch_resolve(batch, get_int(ins, k, -1)));
+              cs
+            };
+            cur_r' = concat_ints(cur_r, collect_child_regions(m, cnid));
+          };
+          {
+            .st = cur_st;
+            .regs = cur_r;
+          }
+        };
+        st' = walk.st;
+        regs' = walk.regs;
+      } else {
+        regs' = rest;
+      },
+    };
+    st
+  }
+}

@@ -1,0 +1,392 @@
+//! Canonical deterministic binary encoder, primitive field decoders, and framed `Domain::Zir` BLAKE3 digests
+//! for [StreamFuseCert] (`KIND_STREAM_FUSE_CERT = 5`).
+//!
+//! Mirrors: crates/zed-verify/src/stream_fuse_check_codec.rs
+//!
+//! Covers encoding, rolling step/certificate digests, and primitive field readers bit-for-bit; top-level
+//! certificate decoding lives in `verify.stream_fuse_check_codec_dec`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{
+  Reader,
+  Writer,
+  reader_byte,
+  reader_digest,
+  reader_offset,
+  reader_u32v,
+  reader_uvarint,
+  writer_count,
+  writer_digest,
+  writer_header,
+  writer_into_bytes,
+  writer_new,
+  writer_tag,
+  writer_u32v,
+  writer_uvarint,
+};
+
+import verify.stream_fuse_check_types.{
+  OptStageId,
+  StreamFuseCert,
+  StreamFuseStepKind,
+  kind_stream_fuse_cert,
+  stream_fuse_cert_hash_tag,
+  stream_fuse_step_default,
+  stream_fuse_step_hash_tag,
+  zir_invertibility_tag,
+  zir_proof_grade_tag,
+};
+
+import zir.arr.{get_int};
+
+import zir.remap.{
+  ZirEdgeInvertibility,
+  ZirProofGrade,
+  zir_catalog_entry_from_number,
+  zir_catalog_entry_number,
+};
+
+import zir.stream_ir.{OptStreamWitness, OrderTag, StreamInjectivityWitness};
+
+/// Decoded boolean paired with advanced [Reader].
+///
+/// ## Fields
+/// - [val]: decoded boolean (`0` = `false`, `1` = `true`).
+/// - [reader]: advanced reader.
+struct ReadBool { val: bool, reader: Reader }
+
+/// Result of [read_stream_bool].
+type ReadBoolRes = #ok(ReadBool) | #err(CertError);
+
+/// Decoded [OrderTag] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [order]: decoded order tag.
+/// - [reader]: advanced reader.
+struct ReadOrder { order: OrderTag, reader: Reader }
+
+/// Result of [read_stream_order_tag].
+type ReadOrderRes = #ok(ReadOrder) | #err(CertError);
+
+/// Decoded [OptStageId] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [stage]: decoded optional stage id.
+/// - [reader]: advanced reader.
+struct ReadOptStage { stage: OptStageId, reader: Reader }
+
+/// Result of [read_stream_opt_stage].
+type ReadOptStageRes = #ok(ReadOptStage) | #err(CertError);
+
+/// Decoded [OptStreamWitness] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [witness]: decoded optional injectivity witness.
+/// - [reader]: advanced reader.
+struct ReadOptWitness { witness: OptStreamWitness, reader: Reader }
+
+/// Result of [read_stream_opt_witness].
+type ReadOptWitnessRes = #ok(ReadOptWitness) | #err(CertError);
+
+/// Encodes [order] onto [w] matching `stream_fuse_check_codec::write_order_tag`.
+///
+/// ## Params
+/// - [w]: canonical binary writer.
+/// - [order]: ordering / comparator tag.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_order_tag(w: Writer, order: OrderTag) -> Writer = match order {
+  #lex -> writer_tag(w, 0),
+  #wave -> writer_tag(w, 1),
+  #arrival -> writer_tag(w, 2),
+  #customComparator(fp) -> writer_uvarint(writer_tag(w, 3), fp),
+};
+
+/// Encodes optional stage identifier [stage] onto [w].
+///
+/// ## Params
+/// - [w]: canonical binary writer.
+/// - [stage]: optional stage id.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_opt_stage(w: Writer, stage: OptStageId) -> Writer = match stage {
+  #none -> writer_tag(w, 0),
+  #some(id) -> writer_u32v(writer_tag(w, 1), id),
+};
+
+/// Encodes optional [witness] onto [w] matching `stream_fuse_check_codec::write_opt_witness`.
+///
+/// ## Params
+/// - [w]: canonical binary writer.
+/// - [witness]: optional injectivity witness summary.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_opt_witness(w: Writer, witness: OptStreamWitness) -> Writer = match witness {
+  #none -> writer_tag(w, 0),
+  #some(wit) -> {
+    w1 = writer_tag(w, 1);
+    w2 = writer_tag(w1, zir_catalog_entry_number(wit.catalog_entry));
+    w3 = writer_tag(w2, zir_invertibility_tag(wit.invertibility));
+    w4 = writer_tag(w3, zir_proof_grade_tag(wit.grade));
+    w5 = writer_tag(w4, if wit.requires_collision_atom then 1 else 0);
+    writer_digest(w5, wit.cert_digest)
+  },
+};
+
+/// Encodes one [StreamFuseStepKind] onto [w] matching `stream_fuse_check_codec::write_step_kind`.
+///
+/// ## Params
+/// - [w]: canonical binary writer.
+/// - [kind]: step witness payload.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_step_kind(w: Writer, kind: StreamFuseStepKind) -> Writer = match kind {
+  #shareArrangement(s) -> {
+    w1 = writer_u32v(writer_u32v(writer_tag(w, 0), s.duplicate_stage), s.canonical_stage);
+    w2 = writer_u32v(writer_digest(w1, s.arrangement_key), s.region_id);
+    write_order_tag(writer_uvarint(w2, s.scope), s.order)
+  },
+  #oneSidedJoin(s) -> {
+    w1 = writer_tag(writer_u32v(writer_tag(w, 1), s.join_stage), if s.is_semijoin then 1 else 0);
+    w2 = writer_u32v(writer_u32v(w1, s.ephemeral_stream), s.indexed_arrangement);
+    write_opt_stage(w2, s.eliminated_arrangement)
+  },
+  #elideDistinct(s) -> {
+    w1 = writer_u32v(writer_u32v(writer_tag(w, 2), s.distinct_stage), s.upstream_stage);
+    write_opt_witness(write_opt_stage(w1, s.witness_stage), s.witness)
+  },
+  #pushPullFuse(s) -> {
+    w1 = writer_count(writer_tag(w, 3), s.stage_ids.len);
+    w2 = loop i {
+      initial .cur = w1;
+      while i < s.stage_ids.len;
+      cur' = writer_u32v(cur, get_int(s.stage_ids, i, 0));
+    }.cur;
+    writer_tag(w2, if s.has_terminal_fold then 1 else 0)
+  },
+};
+
+/// Encodes `(before_digest, after_digest, final_chain_digest, steps)` of [cert] onto [w].
+///
+/// ## Params
+/// - [w]: canonical binary writer.
+/// - [cert]: stream fusion certificate.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_cert_body(w: Writer, cert: StreamFuseCert) -> Writer {
+  def_step = stream_fuse_step_default();
+  w1 = writer_digest(
+    writer_digest(writer_digest(w, cert.before_digest), cert.after_digest),
+    cert.final_chain_digest,
+  );
+  w2 = writer_count(w1, cert.steps.len);
+  loop i {
+    initial .cur = w2;
+    while i < cert.steps.len;
+    step = cert.steps[i] else #outOfBounds -> def_step;
+    cur' = writer_digest(
+      writer_digest(write_step_kind(cur, step.kind), step.before_chain_digest),
+      step.after_chain_digest,
+    );
+  }.cur
+}
+
+/// Computes the canonical rolling transcript digest for one stream fusion step.
+///
+/// ## Params
+/// - [before_chain_digest]: running digest immediately before this step.
+/// - [kind]: typed step transformation witness.
+///
+/// ## Returns
+/// Framed `Domain::Zir` BLAKE3-256 [Digest] committing `(before_chain_digest, kind)`.
+compute_stream_fuse_step_digest(before_chain_digest: Digest, kind: StreamFuseStepKind) -> Digest {
+  payload = writer_into_bytes(write_step_kind(writer_digest(writer_new(), before_chain_digest), kind));
+  hasher_new(#zir).write_str(stream_fuse_step_hash_tag()).write_bytes(payload).finish
+}
+
+/// Computes the canonical framed `Domain::Zir` BLAKE3-256 digest committing
+/// `(before_digest, after_digest, final_chain_digest, steps)` of [cert].
+///
+/// ## Params
+/// - [cert]: stream fusion certificate.
+///
+/// ## Returns
+/// Canonical 32-byte certificate [Digest].
+compute_stream_fuse_cert_digest(cert: StreamFuseCert) -> Digest {
+  payload = writer_into_bytes(write_cert_body(writer_new(), cert));
+  hasher_new(#zir).write_str(stream_fuse_cert_hash_tag()).write_bytes(payload).finish
+}
+
+/// Encodes [cert] into its unique canonical binary byte array (`b"ZEDVCERT"` + v1 + kind `5`).
+///
+/// ## Params
+/// - [cert]: stream fusion certificate to encode.
+///
+/// ## Returns
+/// Canonical encoded byte array (`0..=255`).
+encode_stream_fuse_cert(cert: StreamFuseCert) -> [int] {
+  w0 = writer_header(kind_stream_fuse_cert());
+  writer_into_bytes(writer_digest(write_cert_body(w0, cert), cert.cert_digest))
+}
+
+/// Decodes a canonical boolean byte (`0` or `1`) from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadBool)` or `#err(CertError)`.
+read_stream_bool(r: Reader) -> ReadBoolRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(rb) -> if rb.val == 0 { #ok(ReadBool(val: false, reader: rb.reader)) } else if rb.val == 1 {
+      #ok(ReadBool(val: true, reader: rb.reader))
+    } else { #err(#invalidTag(off, rb.val)) },
+  }
+}
+
+/// Decodes an [OrderTag] (`0..=3`) from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadOrder)` or `#err(CertError)`.
+read_stream_order_tag(r: Reader) -> ReadOrderRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(rb) -> if rb.val == 0 { #ok(ReadOrder(order: #lex, reader: rb.reader)) } else if rb.val == 1 {
+      #ok(ReadOrder(order: #wave, reader: rb.reader))
+    } else if rb.val == 2 { #ok(ReadOrder(order: #arrival, reader: rb.reader)) } else if rb.val == 3 {
+      match reader_uvarint(rb.reader) {
+        #err(e) -> #err(e),
+        #ok(fp) -> #ok(ReadOrder(order: #customComparator(fp.val), reader: fp.reader)),
+      }
+    } else { #err(#invalidTag(off, rb.val)) },
+  }
+}
+
+/// Decodes an optional stage identifier (`0` = `#none`, `1` + `u32v` = `#some`) from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadOptStage)` or `#err(CertError)`.
+read_stream_opt_stage(r: Reader) -> ReadOptStageRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(rb) -> if rb.val == 0 { #ok(ReadOptStage(stage: #none, reader: rb.reader)) } else if rb.val == 1 {
+      match reader_u32v(rb.reader) {
+        #err(e) -> #err(e),
+        #ok(sr) -> #ok(ReadOptStage(stage: #some(sr.val), reader: sr.reader)),
+      }
+    } else { #err(#invalidTag(off, rb.val)) },
+  }
+}
+
+/// Decodes a [ZirEdgeInvertibility] tag byte (`0..=3`), returning `#none` if out of range.
+local decode_invertibility(tag: int) -> #none | #some(ZirEdgeInvertibility) = match tag {
+  0 -> #some(#bijective),
+  1 -> #some(#injective),
+  2 -> #some(#finitelyInvertible),
+  3 -> #some(#backlinked),
+  _ -> #none,
+};
+
+/// Decodes a [ZirProofGrade] tag byte (`0..=6`), returning `#none` if out of range.
+local decode_proof_grade(tag: int) -> #none | #some(ZirProofGrade) = match tag {
+  0 -> #some(#axiom),
+  1 -> #some(#checkedExhaustive),
+  2 -> #some(#proved),
+  3 -> #some(#bounded),
+  4 -> #some(#obligated),
+  5 -> #some(#assumed),
+  6 -> #some(#unknown),
+  _ -> #none,
+};
+
+/// Decodes the body of a present [StreamInjectivityWitness] after tag `1`.
+///
+/// ## Params
+/// - [r]: reader positioned at the catalog-entry byte.
+///
+/// ## Returns
+/// `#ok(ReadOptWitness)` wrapping `#some(witness)` or `#err(CertError)`.
+local read_witness_body(r: Reader) -> ReadOptWitnessRes {
+  entry_off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(eb) -> match zir_catalog_entry_from_number(eb.val) {
+      #none -> #err(#invalidTag(entry_off, eb.val)),
+      #some(catalog_entry) -> {
+        inv_off = reader_offset(eb.reader);
+        match reader_byte(eb.reader) {
+          #err(e) -> #err(e),
+          #ok(ib) -> match decode_invertibility(ib.val) {
+            #none -> #err(#invalidTag(inv_off, ib.val)),
+            #some(invertibility) -> {
+              grade_off = reader_offset(ib.reader);
+              match reader_byte(ib.reader) {
+                #err(e) -> #err(e),
+                #ok(gb) -> match decode_proof_grade(gb.val) {
+                  #none -> #err(#invalidTag(grade_off, gb.val)),
+                  #some(grade) -> match read_stream_bool(gb.reader) {
+                    #err(e) -> #err(e),
+                    #ok(cb) -> match reader_digest(cb.reader) {
+                      #err(e) -> #err(e),
+                      #ok(dr) -> #ok(
+                        ReadOptWitness(
+                          witness: #some(
+                            StreamInjectivityWitness(
+                              catalog_entry:,
+                              invertibility:,
+                              grade:,
+                              requires_collision_atom: cb.val,
+                              cert_digest: dr.digest,
+                            ),
+                          ),
+                          reader: dr.reader,
+                        ),
+                      ),
+                    },
+                  },
+                },
+              }
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Decodes an optional [StreamInjectivityWitness] (`0` = `#none`, `1` + body = `#some`) from [r].
+///
+/// ## Params
+/// - [r]: active reader.
+///
+/// ## Returns
+/// `#ok(ReadOptWitness)` or `#err(CertError)`.
+read_stream_opt_witness(r: Reader) -> ReadOptWitnessRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(rb) -> if rb.val == 0 { #ok(ReadOptWitness(witness: #none, reader: rb.reader)) } else if rb.val == 1 {
+      read_witness_body(rb.reader)
+    } else { #err(#invalidTag(off, rb.val)) },
+  }
+}

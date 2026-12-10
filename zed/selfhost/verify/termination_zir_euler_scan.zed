@@ -1,0 +1,314 @@
+//! Node scanning and pop/predicate structural checks for the main `Theta` loop of compiler-synthesized
+//! Euler-tour `.fold`/`.map` drivers.
+//!
+//! Split from `verify.termination_zir_euler` so every Euler module stays `<= 500` LOC.
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_euler.rs
+
+import verify.termination_error.{IntMap, int_map_get, int_map_insert, int_map_new};
+
+import zir.arr.{contains_int, get_int};
+
+import verify.termination_zir_arith.{
+  zir_empty_node,
+  zir_inputs_or_empty,
+  zir_outputs_or_empty,
+  zir_regions_or_empty,
+};
+
+import zir.ir.{Node, ZirModule};
+
+import zir.ir_ops.{ConstVal, IdSpan, PrimOp};
+
+/// Tracked `(idx, src)` entry for `TupleGet(idx)` outputs in the Euler `Theta` loop.
+///
+/// ## Fields
+/// - [out_v]: output SSA value id.
+/// - [idx]: tuple field index.
+/// - [src_v]: source tuple SSA value id.
+struct TupleGetEntry { out_v: int, idx: int, src_v: int }
+
+/// Tracked `(lhs, rhs)` binary operand pair keyed by output SSA value id.
+///
+/// ## Fields
+/// - [out_v]: output SSA value id.
+/// - [lhs]: left operand SSA value id.
+/// - [rhs]: right operand SSA value id.
+struct BinInputsEntry { out_v: int, lhs: int, rhs: int }
+
+/// Optional [TupleGetEntry] lookup result.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: tuple-get entry when [has] is `true`.
+struct OptTupleGet { has: bool, val: TupleGetEntry }
+
+/// Optional [BinInputsEntry] lookup result.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: binary-input entry when [has] is `true`.
+struct OptBinInputs { has: bool, val: BinInputsEntry }
+
+/// Captured phase-dispatch `Gamma` node inside the Euler-tour `Theta` body.
+///
+/// ## Fields
+/// - [has]: `true` once the unique dispatch `Gamma` has been seen.
+/// - [pred]: dispatch predicate SSA value (`phase != 0`).
+/// - [fwd0]: forwarded worklist remainder (`ins[1]`).
+/// - [fwd2]: forwarded node value (`ins[3]`).
+/// - [br_enter]: enter branch `RegionId` (`brs[0]`).
+/// - [br_exit]: exit branch `RegionId` (`brs[1]`).
+/// - [next_work]: updated worklist SSA value (`outs[0]`).
+struct EulerDispatch {
+  has: bool,
+  pred: int,
+  fwd0: int,
+  fwd2: int,
+  br_enter: int,
+  br_exit: int,
+  next_work: int,
+}
+
+/// Accumulated node scan state over an Euler-tour `Theta` body region.
+///
+/// ## Fields
+/// - [zero_vals]: SSA values holding integer constant `0`.
+/// - [array_pops]: `out_v -> popped_array_v` map for `ArrayPop` (`39`).
+/// - [tuple_gets]: `TupleGet` (`25`) records.
+/// - [ne_inputs]: `Ne` (`9`) operand pairs.
+/// - [array_lens]: `out_v -> array_v` map for `ArrayLen` (`28`).
+/// - [gt_inputs]: `Gt` (`12`) operand pairs.
+/// - [dispatch]: unique captured phase-dispatch `Gamma`.
+struct EulerThetaScan {
+  zero_vals: [int],
+  array_pops: IntMap,
+  tuple_gets: [TupleGetEntry],
+  ne_inputs: [BinInputsEntry],
+  array_lens: IntMap,
+  gt_inputs: [BinInputsEntry],
+  dispatch: EulerDispatch,
+}
+
+/// Result of [scan_euler_theta_node].
+///
+/// ## Fields
+/// - [ok]: `true` when node obeys Euler `Theta` constraints.
+/// - [scan]: updated [EulerThetaScan].
+struct ScanNodeRes { ok: bool, scan: EulerThetaScan }
+
+/// Creates an empty [EulerThetaScan].
+///
+/// ## Returns
+/// Initialized empty scan state.
+euler_scan_empty() -> EulerThetaScan = EulerThetaScan(
+  zero_vals: [],
+  array_pops: int_map_new(),
+  tuple_gets: [],
+  ne_inputs: [],
+  array_lens: int_map_new(),
+  gt_inputs: [],
+  dispatch: EulerDispatch(has: false, pred: -1, fwd0: -1, fwd2: -1, br_enter: -1, br_exit: -1, next_work: -1),
+);
+
+/// Looks up [out_v] in [entries] (`TupleGet` table).
+///
+/// ## Params
+/// - [entries]: tuple-get entries.
+/// - [out_v]: SSA value id.
+///
+/// ## Returns
+/// [OptTupleGet] with matching record, or `has: false`.
+tuple_get_lookup(entries: [TupleGetEntry], out_v: int) -> OptTupleGet {
+  def_e = TupleGetEntry(out_v: -1, idx: -1, src_v: -1);
+  st = loop i {
+    initial .found = false;
+    initial .val = def_e;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.out_v == out_v {
+      found' = true;
+      val' = e;
+    };
+  };
+  OptTupleGet(has: st.found, val: st.val)
+}
+
+/// Looks up [out_v] in [entries] (`Ne` or `Gt` operand table).
+///
+/// ## Params
+/// - [entries]: binary-input entries.
+/// - [out_v]: SSA value id.
+///
+/// ## Returns
+/// [OptBinInputs] with matching operands, or `has: false`.
+bin_inputs_lookup(entries: [BinInputsEntry], out_v: int) -> OptBinInputs {
+  def_e = BinInputsEntry(out_v: -1, lhs: -1, rhs: -1);
+  st = loop i {
+    initial .found = false;
+    initial .val = def_e;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_e;
+    if e.out_v == out_v {
+      found' = true;
+      val' = e;
+    };
+  };
+  OptBinInputs(has: st.found, val: st.val)
+}
+
+/// Returns `true` iff [v] is `TupleGet(0, frame)` in [scan].
+///
+/// ## Params
+/// - [scan]: completed Euler `Theta` scan.
+/// - [v]: candidate phase SSA value id.
+/// - [frame]: popped frame tuple SSA value id.
+///
+/// ## Returns
+/// `true` when [v] extracts field `0` of [frame].
+local is_phase_of(scan: EulerThetaScan, v: int, frame: int) -> bool {
+  ot = tuple_get_lookup(scan.tuple_gets, v);
+  ot.has && ot.val.idx == 0 && ot.val.src_v == frame
+}
+
+/// Verifies the `ArrayPop`, tuple unpacking, and `phase != 0` dispatch predicate.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_euler.rs::verify_euler_pop_and_pred`.
+///
+/// ## Params
+/// - [scan]: completed Euler `Theta` scan.
+/// - [work_p]: worklist loop parameter `reg.params[0]`.
+/// - [disp]: captured phase-dispatch `Gamma`.
+///
+/// ## Returns
+/// `true` iff worklist pop and phase predicate match the synthesized Euler layout.
+verify_euler_pop_and_pred(scan: EulerThetaScan, work_p: int, disp: EulerDispatch) -> bool {
+  ot0 = tuple_get_lookup(scan.tuple_gets, disp.fwd0);
+  ot2 = tuple_get_lookup(scan.tuple_gets, disp.fwd2);
+  one = bin_inputs_lookup(scan.ne_inputs, disp.pred);
+  if !ot0.has || ot0.val.idx != 0 || !ot2.has || ot2.val.idx != 2 || !one.has { false } else {
+    popped = ot0.val.src_v;
+    frame = ot2.val.src_v;
+    pop_src = int_map_get(scan.array_pops, popped) else #notFound -> -1;
+    ofr = tuple_get_lookup(scan.tuple_gets, frame);
+    pred_ok = is_phase_of(scan, one.val.lhs, frame) && contains_int(scan.zero_vals, one.val.rhs)
+      || is_phase_of(scan, one.val.rhs, frame) && contains_int(scan.zero_vals, one.val.lhs);
+    pop_src == work_p && ofr.has && ofr.val.idx == 1 && ofr.val.src_v == popped && pred_ok
+  }
+}
+
+/// Records Euler `Theta` binary comparison op facts (`Ne=9`, `Gt=12`) into [scan].
+///
+/// ## Params
+/// - [op]: primitive operation (`#arrayPop`, `#tupleGet`, `#ne`, `#arrayLen`, `#gt`).
+/// - [ins]: operand SSA value ids.
+/// - [has_o]: whether the node produces a primary output value.
+/// - [o0]: primary output SSA value id.
+/// - [scan]: current scan state.
+///
+/// ## Returns
+/// [ScanNodeRes] with updated scan state.
+local scan_euler_prim(op: PrimOp, ins: [int], has_o: bool, o0: int, scan: EulerThetaScan) -> ScanNodeRes {
+  if !has_o { ScanNodeRes(ok: true, scan:) } else {
+    match op {
+      #arrayPop -> if ins.len == 1 {
+        ap = int_map_insert(scan.array_pops, o0, get_int(ins, 0, -1));
+        ScanNodeRes(ok: true, scan: scan with { array_pops = ap })
+      } else { ScanNodeRes(ok: true, scan:) },
+      #tupleGet(idx) -> if ins.len == 1 {
+        entry = TupleGetEntry(out_v: o0, idx:, src_v: get_int(ins, 0, -1));
+        ScanNodeRes(ok: true, scan: scan with { tuple_gets = scan.tuple_gets.push(entry) })
+      } else { ScanNodeRes(ok: true, scan:) },
+      #arrayLen -> if ins.len == 1 {
+        al = int_map_insert(scan.array_lens, o0, get_int(ins, 0, -1));
+        ScanNodeRes(ok: true, scan: scan with { array_lens = al })
+      } else { ScanNodeRes(ok: true, scan:) },
+      #ne -> if ins.len == 2 {
+        entry = BinInputsEntry(out_v: o0, lhs: get_int(ins, 0, -1), rhs: get_int(ins, 1, -1));
+        ScanNodeRes(ok: true, scan: scan with { ne_inputs = scan.ne_inputs.push(entry) })
+      } else { ScanNodeRes(ok: true, scan:) },
+      #gt -> if ins.len == 2 {
+        entry = BinInputsEntry(out_v: o0, lhs: get_int(ins, 0, -1), rhs: get_int(ins, 1, -1));
+        ScanNodeRes(ok: true, scan: scan with { gt_inputs = scan.gt_inputs.push(entry) })
+      } else { ScanNodeRes(ok: true, scan:) },
+      _ -> ScanNodeRes(ok: true, scan:),
+    }
+  }
+}
+
+/// Scans one node [nid] of an Euler-tour `Theta` body region into [scan].
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_euler.rs::scan_euler_theta_node`.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [nid]: node id inside the `Theta` body.
+/// - [scan]: accumulated scan state.
+///
+/// ## Returns
+/// [ScanNodeRes] carrying updated scan state and validity flag.
+scan_euler_theta_node(module: ZirModule, nid: int, scan: EulerThetaScan) -> ScanNodeRes {
+  if nid < 0 || nid >= module.nodes.len { ScanNodeRes(ok: false, scan:) } else {
+    def_nd = zir_empty_node();
+    nd = module.nodes[nid] else #outOfBounds -> def_nd;
+    ins = zir_inputs_or_empty(module, nid);
+    outs = zir_outputs_or_empty(module, nid);
+    has_o = outs.len > 0;
+    o0 = get_int(outs, 0, -1);
+    match nd.kind {
+      #constVal(cid) -> if has_o && cid >= 0 && cid < module.consts.len {
+        def_cv: ConstVal = #unit;
+        cv: ConstVal = module.consts[cid] else #outOfBounds -> def_cv;
+        is_zero = match cv { #int(n) -> n == 0, _ -> false };
+        if is_zero && !contains_int(scan.zero_vals, o0) {
+          ScanNodeRes(
+            ok: true,
+            scan: EulerThetaScan(
+              zero_vals: scan.zero_vals.push(o0),
+              array_pops: scan.array_pops,
+              tuple_gets: scan.tuple_gets,
+              ne_inputs: scan.ne_inputs,
+              array_lens: scan.array_lens,
+              gt_inputs: scan.gt_inputs,
+              dispatch: scan.dispatch,
+            ),
+          )
+        } else { ScanNodeRes(ok: true, scan:) }
+      } else { ScanNodeRes(ok: true, scan:) },
+      #prim(op) -> scan_euler_prim(op, ins, has_o, o0, scan),
+      #gamma(branches) -> if !has_o { ScanNodeRes(ok: true, scan:) } else {
+        brs = zir_regions_or_empty(module, branches);
+        if scan.dispatch.has || brs.len != 2 || outs.len != 2 || ins.len < 4 {
+          ScanNodeRes(ok: false, scan:)
+        } else {
+          disp = EulerDispatch(
+            has: true,
+            pred: get_int(ins, 0, -1),
+            fwd0: get_int(ins, 1, -1),
+            fwd2: get_int(ins, 3, -1),
+            br_enter: get_int(brs, 0, -1),
+            br_exit: get_int(brs, 1, -1),
+            next_work: o0,
+          );
+          ScanNodeRes(
+            ok: true,
+            scan: EulerThetaScan(
+              zero_vals: scan.zero_vals,
+              array_pops: scan.array_pops,
+              tuple_gets: scan.tuple_gets,
+              ne_inputs: scan.ne_inputs,
+              array_lens: scan.array_lens,
+              gt_inputs: scan.gt_inputs,
+              dispatch: disp,
+            ),
+          )
+        }
+      },
+      #theta(_) -> ScanNodeRes(ok: false, scan:),
+      #apply(_) -> ScanNodeRes(ok: false, scan:),
+      #lambda(_, _, _) -> ScanNodeRes(ok: false, scan:),
+      #elseHandle(_, _, _) -> ScanNodeRes(ok: false, scan:),
+      _ -> ScanNodeRes(ok: true, scan:),
+    }
+  }
+}

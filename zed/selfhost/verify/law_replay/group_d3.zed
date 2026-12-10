@@ -1,0 +1,372 @@
+//! Group D3 law replay (Laws 24-25): `LookupThroughFam` and `LookupThroughGroup`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_d3.rs
+//!
+//! Implements Law 24 (`replay_lookup_through_fam`) directly and delegates Law 25
+//! (`replay_lookup_through_group`) to `group_d3_group` so every file stays well below 500 LOC.
+
+import verify.law_replay.error.{LawReplayContext};
+
+import verify.law_replay.group_d3_group.{replay_lookup_through_group_impl};
+
+import verify.law_replay.group_util.{fact_at, node_opt, region_opt};
+
+import verify.law_replay.guards.{is_identity_lambda, is_pure_total_lambda_val, value_non_atom_pure};
+
+import verify.law_replay.guards_core.{lambda_body_of, type_admits_atom};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_mark_covered,
+  replay_batch_mark_dead,
+  replay_batch_require_linear,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{
+  ReplayIndex,
+  replay_index_const_of,
+  replay_index_producer,
+  replay_index_remap_of,
+};
+
+import verify.law_replay.index_emit.{
+  collect_prim_nodes,
+  node_span,
+  replay_batch_create_region,
+  replay_batch_emit_apply_indirect,
+  replay_batch_emit_const,
+  replay_batch_emit_node,
+  replay_batch_emit_prim,
+  set_region_results,
+};
+
+import verify.law_replay.keypath.{
+  EmitSite,
+  const_val_eq,
+  emit_site_append,
+  emit_site_before,
+  node_inputs_arr,
+  node_outputs_arr,
+};
+
+import verify.law_replay.monoid.{in_half_open_range_problem};
+
+import verify.linear.{LinearProblem};
+
+import zir.bytes.{int_fits_i64};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs};
+
+import zir.ir_ops.{IdSpan, PrimOp};
+
+/// Resolved lookup replacement paired with optional Farkas bounds witness obligation.
+struct FamLookupOut { st: BatchModOut, vid: int, req_prob: #some(LinearProblem) | #none }
+
+/// Law 24 (`LookupThroughFam`): `fam(D, g)[k] == g(k)` when `k in D` (requiring Farkas bounds witnesses for
+/// `RangeGet` and `ArrayGet`).
+///
+/// Mirrors `group_d3::replay_lookup_through_fam`.
+replay_lookup_through_fam(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  ops: [PrimOp] = [#rangeGet, #arrayGet, #mapGet];
+  loop oi {
+    initial st = BatchModOut(batch: b, module: m);
+    while oi < ops.len;
+    op = ops[oi] else #outOfBounds -> #rangeGet;
+    cands = collect_prim_nodes(st.module, st.batch, op);
+    st' = loop ci {
+      initial cur = st;
+      while ci < cands.len;
+      cand = cands[ci] else #outOfBounds -> (-1, -1);
+      (rid, nid) = cand;
+      cur' = if replay_batch_can_fire_one(cur.batch, nid) {
+        try_lookup_fam_one(cur, idx, rid, nid, op)
+      } else { cur };
+      cur
+    };
+    st
+  }
+}
+
+/// Law 25 (`LookupThroughGroup`): `group(f, g)[k] == empty-guarded discard(f, x -> g(x) == k)`.
+///
+/// Mirrors `group_d3::replay_lookup_through_group`, delegating to `group_d3_group`.
+replay_lookup_through_group(
+  m: ZirModule,
+  idx: ReplayIndex,
+  ctx: LawReplayContext,
+  b: ReplayBatch,
+) -> BatchModOut = replay_lookup_through_group_impl(m, idx, ctx, b);
+
+/// Attempts Law 24 resolution on one matched lookup node [nid] with primitive [op].
+local try_lookup_fam_one(st: BatchModOut, idx: ReplayIndex, rid: int, nid: int, op: PrimOp) -> BatchModOut {
+  m = st.module;
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  if inputs.len != 2 || outputs.len != 1 { st } else {
+    in0 = inputs[0] else #outOfBounds -> -1;
+    in1 = inputs[1] else #outOfBounds -> -1;
+    out0 = outputs[0] else #outOfBounds -> -1;
+    out_fact = fact_at(m, out0);
+    site = emit_site_before(rid, nid, node_span(m, nid));
+    match resolve_fam_lookup(st, idx, site, op, in0, in1, out_fact) {
+      #none -> st,
+      #some(res) -> {
+        b1 = replay_batch_mark_dead(replay_batch_substitute(res.st.batch, out0, res.vid), nid);
+        b2 = match res.req_prob { #some(prob) -> replay_batch_require_linear(b1, prob), #none -> b1 };
+        BatchModOut(batch: replay_batch_mark_covered(b2, nid), module: res.st.module)
+      },
+    }
+  }
+}
+
+/// Dispatches Law 24 resolution by `(lookup_op, producer_kind)`.
+///
+/// Mirrors `group_d3::resolve_fam_lookup`.
+local resolve_fam_lookup(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  site: EmitSite,
+  op: PrimOp,
+  fam: int,
+  key: int,
+  out_fact: EdgeFact,
+) -> #some(FamLookupOut) | #none = match replay_index_producer(idx, fam) {
+  #none -> #none,
+  #some(prod) -> match node_opt(st.module, prod) {
+    #none -> #none,
+    #some(p_node) -> match (op, p_node.kind) {
+      (#rangeGet, #prim(#rangeMake(inclusive))) -> lookup_range_make(st, idx, site, prod, key, inclusive),
+      (#arrayGet, #prim(#arrayMake)) -> lookup_array_make(st, idx, prod, key),
+      (#mapGet, #prim(#mapMake)) -> lookup_map_make(st, idx, prod, key),
+      (#mapGet, #lambda(_, _, _)) -> lookup_lambda_fam(st, idx, site, fam, key, out_fact),
+      (#mapGet, #prim(#reindex)) -> lookup_reindex_val(st, idx, site, prod, key, out_fact),
+      _ -> #none,
+    },
+  },
+};
+
+/// Resolves `MapGet` through a pure-total `#lambda` family by emitting indirect application.
+local lookup_lambda_fam(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  site: EmitSite,
+  fam: int,
+  key: int,
+  out_fact: EdgeFact,
+) -> #some(FamLookupOut) | #none = if is_pure_total_lambda_val(st.module, idx, fam)
+  && value_non_atom_pure(st.module, idx, key) {
+  em = replay_batch_emit_apply_indirect(
+    st.batch,
+    st.module,
+    site,
+    [replay_batch_resolve(st.batch, fam), replay_batch_resolve(st.batch, key)],
+    out_fact,
+  );
+  #some(FamLookupOut(st: BatchModOut(batch: em.batch, module: em.module), vid: em.vid, req_prob: #none))
+} else { #none };
+
+/// Resolves `RangeGet(RangeMake(lo, hi, inclusive), k)` to `lo + k` with a Farkas bounds obligation.
+///
+/// Mirrors `group_d3::lookup_range_make`.
+local lookup_range_make(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  site: EmitSite,
+  prod: int,
+  key: int,
+  inclusive: bool,
+) -> #some(FamLookupOut) | #none {
+  m = st.module;
+  match zir_node_inputs(m, prod) {
+    #none -> #none,
+    #some(r_in) -> if r_in.len != 2 { #none } else {
+      c_lo = replay_index_const_of(idx, m, r_in[0] else #outOfBounds -> -1);
+      c_hi = replay_index_const_of(idx, m, r_in[1] else #outOfBounds -> -1);
+      c_k = replay_index_const_of(idx, m, key);
+      match (c_lo, c_hi, c_k) {
+        (#some(#int(lo)), #some(#int(hi)), #some(#int(k))) -> {
+          hi_excl = if inclusive then hi + 1 else hi;
+          len = hi_excl - lo;
+          if !int_fits_i64(lo) || !int_fits_i64(hi) || len <= 0 { #none } else {
+            match in_half_open_range_problem(k, 0, len) {
+              #none -> #none,
+              #some(prob) -> {
+                em = replay_batch_emit_const(st.batch, m, site, #int(lo + k), edge_fact_typed(#int));
+                #some(
+                  FamLookupOut(
+                    st: BatchModOut(batch: em.batch, module: em.module),
+                    vid: em.vid,
+                    req_prob: #some(prob),
+                  ),
+                )
+              },
+            }
+          }
+        },
+        _ -> #none,
+      }
+    },
+  }
+}
+
+/// Resolves `ArrayGet(ArrayMake(e0, ..), k)` to `e_k` with a Farkas bounds obligation.
+///
+/// Mirrors `group_d3::lookup_array_make`.
+local lookup_array_make(st: BatchModOut, idx: ReplayIndex, prod: int, key: int) -> #some(FamLookupOut)
+  | #none {
+  m = st.module;
+  match (zir_node_inputs(m, prod), replay_index_const_of(idx, m, key)) {
+    (#some(elems), #some(#int(k))) -> match in_half_open_range_problem(k, 0, elems.len) {
+      #none -> #none,
+      #some(prob) -> if k < 0 || !int_fits_i64(k) || k >= elems.len { #none } else {
+        others_pure = loop i {
+          initial ok = true;
+          while i < elems.len && ok;
+          if i != k {
+            ok' = value_non_atom_pure(m, idx, elems[i] else #outOfBounds -> -1);
+          };
+          ok
+        };
+        if !others_pure { #none } else {
+          ek = elems[k] else #outOfBounds -> -1;
+          #some(FamLookupOut(st:, vid: replay_batch_resolve(st.batch, ek), req_prob: #some(prob)))
+        }
+      },
+    },
+    _ -> #none,
+  }
+}
+
+/// Resolves `MapGet(MapMake(k0, v0, ...), key)` for a statically unique constant key match.
+///
+/// Mirrors `group_d3::lookup_map_make`.
+local lookup_map_make(st: BatchModOut, idx: ReplayIndex, prod: int, key: int) -> #some(FamLookupOut) | #none {
+  m = st.module;
+  match (zir_node_inputs(m, prod), replay_index_const_of(idx, m, key)) {
+    (#some(pairs), #some(k_const)) -> if pairs.len mod 2 != 0
+      || pairs.len < 4
+      || !value_non_atom_pure(m, idx, key) { #none } else {
+      res = loop {
+        initial j = 0;
+        initial ok = true;
+        initial matched = -1;
+        while j + 1 < pairs.len && ok;
+        k_vid = pairs[j] else #outOfBounds -> -1;
+        v_vid = pairs[j + 1] else #outOfBounds -> -1;
+        match replay_index_const_of(idx, m, k_vid) {
+          #none -> {
+            ok' = false;
+          },
+          #some(pk) -> if const_val_eq(pk, k_const) {
+            if matched >= 0 {
+              ok' = false;
+            } else {
+              matched' = v_vid;
+            };
+          } else if !value_non_atom_pure(m, idx, v_vid) {
+            ok' = false;
+          },
+        };
+        j' = j + 2;
+        {
+          .ok = ok;
+          .matched = matched;
+        }
+      };
+      if res.ok && res.matched >= 0 {
+        #some(FamLookupOut(st:, vid: replay_batch_resolve(st.batch, res.matched), req_prob: #none))
+      } else { #none }
+    },
+    _ -> #none,
+  }
+}
+
+/// Checks whether value-mapper closure [vf] is pure-total, unary, and rejects atom inputs.
+local is_strict_val_fn(m: ZirModule, idx: ReplayIndex, vf: int) -> bool = is_pure_total_lambda_val(m, idx, vf)
+  && match lambda_body_of(m, idx, vf) {
+    #none -> false,
+    #some(b) -> match region_opt(m, b) {
+      #none -> false,
+      #some(reg) -> if reg.params.len != 1 || reg.results.len != 1 { false } else {
+        p0 = reg.params[0] else #outOfBounds -> -1;
+        match zir_edge_fact(m, p0) { #none -> false, #some(f) -> !type_admits_atom(f.ty) }
+      },
+    },
+  };
+
+/// Resolves `MapGet(Reindex(src, id, val_fn), key)` into an atom-guarded application of `val_fn`.
+///
+/// Mirrors `group_d3::lookup_reindex_val`.
+local lookup_reindex_val(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  site: EmitSite,
+  prod: int,
+  key: int,
+  out_fact: EdgeFact,
+) -> #some(FamLookupOut) | #none {
+  m = st.module;
+  match (replay_index_remap_of(idx, m, prod), zir_node_inputs(m, prod)) {
+    (#some(info), #some(r_in)) -> if r_in.len != 3 || info.may_collide { #none } else {
+      src = r_in[0] else #outOfBounds -> -1;
+      k_fn = r_in[1] else #outOfBounds -> -1;
+      v_fn = r_in[2] else #outOfBounds -> -1;
+      src_ok = match zir_edge_fact(m, src) {
+        #some(f) -> match f.ty { #map(_, v) -> !type_admits_atom(v), _ -> false },
+        #none -> false,
+      };
+      ok = src_ok
+        && is_identity_lambda(m, idx, k_fn)
+        && is_strict_val_fn(m, idx, v_fn)
+        && value_non_atom_pure(m, idx, key);
+      if !ok { #none } else {
+        raw_get = replay_batch_emit_prim(
+          st.batch,
+          m,
+          site,
+          #mapGet,
+          [replay_batch_resolve(st.batch, src), replay_batch_resolve(st.batch, key)],
+          edge_fact_unknown(),
+        );
+        is_atom = replay_batch_emit_prim(
+          raw_get.batch,
+          raw_get.module,
+          site,
+          #isAnyAtom,
+          [raw_get.vid],
+          edge_fact_typed(#bool),
+        );
+        false_br = replay_batch_create_region(is_atom.batch, is_atom.module, #gammaBranch, []);
+        applied = replay_batch_emit_apply_indirect(
+          false_br.batch,
+          false_br.module,
+          emit_site_append(false_br.rid, site.span),
+          [replay_batch_resolve(false_br.batch, v_fn), raw_get.vid],
+          out_fact,
+        );
+        m1 = set_region_results(applied.module, false_br.rid, [applied.vid]);
+        true_br = replay_batch_create_region(applied.batch, m1, #gammaBranch, []);
+        m2 = set_region_results(true_br.module, true_br.rid, [raw_get.vid]);
+        br_start = m2.region_pool.len;
+        m3 = m2 with { region_pool = m2.region_pool.push(false_br.rid).push(true_br.rid) };
+        g = replay_batch_emit_node(
+          true_br.batch,
+          m3,
+          site,
+          #gamma(IdSpan(start: br_start, len: 2)),
+          [is_atom.vid],
+          [out_fact],
+        );
+        g0 = g.outs[0] else #outOfBounds -> -1;
+        #some(FamLookupOut(st: BatchModOut(batch: g.batch, module: g.module), vid: g0, req_prob: #none))
+      }
+    },
+    _ -> #none,
+  }
+}

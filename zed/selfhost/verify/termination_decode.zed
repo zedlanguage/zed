@@ -1,0 +1,317 @@
+//! Bounds-checked canonical binary decoder for [TerminationCert].
+//!
+//! Mirrors `crates/zed-verify/src/termination_decode.rs` 1-to-1 with full header checks (`ZEDVCERT`, version
+//! `1`, kind `3`), anti-OOM `count_min` bounds, exact `allow_wrapper` enforcement on `#recursiveWithLoops`,
+//! strict RFC 3629 UTF-8 decoding, and trailing-byte rejection.
+//!
+//! Mirrors: crates/zed-verify/src/termination_decode.rs
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{
+  Reader,
+  reader_count_min,
+  reader_digest,
+  reader_finish,
+  reader_header,
+  reader_new,
+  reader_u32v,
+  reader_uvarint,
+};
+
+import verify.termination.{
+  ExternalCalleeObligation,
+  TermCallEdge,
+  TerminationCert,
+  TerminationMemberSpec,
+  TerminationSccCert,
+};
+
+import verify.termination_codec.{kind_termination_cert};
+
+import verify.termination_decode_proof.{read_proof};
+
+import verify.termination_decode_utf8.{read_bool, read_opt_uvarint, read_str};
+
+import verify.termination_decode_edges.{read_call_edge};
+
+/// Decoded [TerminationCert] paired with the advanced [Reader].
+///
+/// ## Fields
+/// - [cert]: decoded termination certificate.
+/// - [reader]: advanced reader positioned right after the 32-byte digest.
+struct ReadTermCert { cert: TerminationCert, reader: Reader }
+
+/// Result type for [read_termination_cert_body].
+type ReadTermCertRes = #ok(ReadTermCert) | #err(CertError);
+
+/// Result type for [decode_termination_cert].
+type DecodeTermCertRes = #ok(TerminationCert) | #err(CertError);
+
+/// Decoded [TerminationSccCert] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [scc]: decoded SCC certificate payload.
+/// - [reader]: advanced reader state.
+local struct ReadScc { scc: TerminationSccCert, reader: Reader }
+
+/// Result type for [read_scc].
+local type ReadSccRes = #ok(ReadScc) | #err(CertError);
+
+/// Decoded [TerminationMemberSpec] paired with advanced [Reader].
+///
+/// ## Fields
+/// - [member]: decoded member spec.
+/// - [reader]: advanced reader state.
+local struct ReadMember { member: TerminationMemberSpec, reader: Reader }
+
+/// Result type for [read_member].
+local type ReadMemberRes = #ok(ReadMember) | #err(CertError);
+
+/// Decodes a canonical [TerminationCert] binary payload with full header, anti-OOM bounds, UTF-8, and
+/// trailing-byte validation.
+///
+/// Mirrors `crates/zed-verify/src/termination_decode.rs::decode_termination_cert`.
+///
+/// ## Params
+/// - [bytes]: encoded byte array (`0..=255`).
+///
+/// ## Returns
+/// `#ok(cert)` or `#err(CertError)`.
+decode_termination_cert(bytes: [int]) -> DecodeTermCertRes = match reader_header(
+  reader_new(bytes),
+  kind_termination_cert(),
+) {
+  #err(e) -> #err(e),
+  #ok(r1) -> match read_termination_cert_body(r1) {
+    #err(e) -> #err(e),
+    #ok(res) -> match reader_finish(res.reader) { #err(e) -> #err(e), #ok -> #ok(res.cert) },
+  },
+};
+
+/// Decodes the body of a [TerminationCert] (`scc` followed by 32-byte `digest`) from [r].
+///
+/// Mirrors `crates/zed-verify/src/termination_decode.rs::read_termination_cert_body`.
+///
+/// ## Params
+/// - [r]: reader positioned right after the 11-byte certificate header.
+///
+/// ## Returns
+/// `#ok(ReadTermCert)` or `#err(CertError)`.
+read_termination_cert_body(r: Reader) -> ReadTermCertRes = match read_scc(r) {
+  #err(e) -> #err(e),
+  #ok(sr) -> match reader_digest(sr.reader) {
+    #err(e) -> #err(e),
+    #ok(dr) -> #ok(ReadTermCert(cert: TerminationCert(scc: sr.scc, digest: dr.digest), reader: dr.reader)),
+  },
+};
+
+/// Decodes one [TerminationSccCert] from [r] (`members` min 7, `call_edges` min 4).
+///
+/// Mirrors `crates/zed-verify/src/termination_decode.rs::read_scc`.
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok(ReadScc)` or `#err(CertError)`.
+local read_scc(r: Reader) -> ReadSccRes = match reader_u32v(r) {
+  #err(e) -> #err(e),
+  #ok(sid) -> match reader_count_min(sid.reader, 7) {
+    #err(e) -> #err(e),
+    #ok(mcnt) -> {
+      // Phase 1: decode all SCC member specifications (`min_bytes = 7`).
+      mst = loop i {
+        initial .cur = mcnt.reader;
+        initial .members: [TerminationMemberSpec] = [];
+        initial .err: #ok | #err(CertError) = #ok;
+        while i < mcnt.val && match err { #ok -> true, #err(_) -> false };
+        match read_member(cur) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(mr) -> {
+            cur' = mr.reader;
+            members' = members.push(mr.member);
+          },
+        };
+      };
+      match mst.err { #err(e) -> #err(e), #ok -> read_scc_tail(mst.cur, sid.val, mst.members) }
+    },
+  },
+};
+
+/// Decodes call edges (`count_min(4)`), proof witness, and memory claims for [read_scc].
+///
+/// ## Params
+/// - [r]: reader positioned at the `call_edges` count.
+/// - [scc_id]: already decoded SCC identifier.
+/// - [members]: already decoded SCC members.
+///
+/// ## Returns
+/// `#ok(ReadScc)` or `#err(CertError)`.
+local read_scc_tail(
+  r: Reader,
+  scc_id: int,
+  members: [TerminationMemberSpec],
+) -> ReadSccRes = match reader_count_min(r, 4) {
+  #err(e) -> #err(e),
+  #ok(ecnt) -> {
+    // Phase 2: decode intra-SCC call edges, proof witness, and `@preallocated` claims.
+    est = loop i {
+      initial .cur = ecnt.reader;
+      initial .edges: [TermCallEdge] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < ecnt.val && match err { #ok -> true, #err(_) -> false };
+      match read_call_edge(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(er) -> {
+          cur' = er.reader;
+          edges' = edges.push(er.edge);
+        },
+      };
+    };
+    match est.err {
+      #err(e) -> #err(e),
+      #ok -> match read_proof(est.cur, true) {
+        #err(e) -> #err(e),
+        #ok(pr) -> match read_bool(pr.reader) {
+          #err(e) -> #err(e),
+          #ok(cp) -> match read_opt_uvarint(cp.reader) {
+            #err(e) -> #err(e),
+            #ok(csb) -> #ok(
+              ReadScc(
+                scc: TerminationSccCert(
+                  scc_id:,
+                  members:,
+                  call_edges: est.edges,
+                  proof_witness: pr.witness,
+                  claim_preallocated: cp.val,
+                  claimed_static_bytes: csb.opt,
+                ),
+                reader: csb.reader,
+              ),
+            ),
+          },
+        },
+      },
+    }
+  },
+};
+
+/// Decodes one [TerminationMemberSpec] (`external_callees` min 3).
+///
+/// Mirrors `crates/zed-verify/src/termination_decode.rs::read_member`.
+///
+/// ## Params
+/// - [r]: active binary reader.
+///
+/// ## Returns
+/// `#ok(ReadMember)` or `#err(CertError)`.
+local read_member(r: Reader) -> ReadMemberRes = match read_str(r) {
+  #err(e) -> #err(e),
+  #ok(nm) -> match reader_u32v(nm.reader) {
+    #err(e) -> #err(e),
+    #ok(pc) -> match reader_uvarint(pc.reader) {
+      #err(e) -> #err(e),
+      #ok(ofb) -> match read_bool(ofb.reader) {
+        #err(e) -> #err(e),
+        #ok(ha) -> match read_bool(ha.reader) {
+          #err(e) -> #err(e),
+          #ok(ca) -> match read_bool(ca.reader) {
+            #err(e) -> #err(e),
+            #ok(nmc) -> match read_bool(nmc.reader) {
+              #err(e) -> #err(e),
+              #ok(ic) -> read_member_externals(
+                ic.reader,
+                nm.text,
+                pc.val,
+                ofb.val,
+                ha.val,
+                ca.val,
+                nmc.val,
+                ic.val,
+              ),
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Decodes `external_callees` (`count_min(3)`) and completes a [TerminationMemberSpec].
+///
+/// ## Params
+/// - [r]: reader positioned at the `external_callees` count.
+/// - [name]: decoded member name.
+/// - [param_count]: decoded formal parameter arity.
+/// - [own_frame_bytes]: decoded local static frame bytes.
+/// - [has_heap_alloc]: heap allocation flag.
+/// - [has_combinator_alloc]: allocating combinator flag.
+/// - [has_negative_mu_call]: negative `Mu` call flag.
+/// - [has_indirect_call]: indirect call flag.
+///
+/// ## Returns
+/// `#ok(ReadMember)` or `#err(CertError)`.
+local read_member_externals(
+  r: Reader,
+  name: Utf8String,
+  param_count: int,
+  own_frame_bytes: int,
+  has_heap_alloc: bool,
+  has_combinator_alloc: bool,
+  has_negative_mu_call: bool,
+  has_indirect_call: bool,
+) -> ReadMemberRes = match reader_count_min(r, 3) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .exts: [ExternalCalleeObligation] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < cnt.val && match err { #ok -> true, #err(_) -> false };
+      match read_str(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(enm) -> match read_bool(enm.reader) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(tot) -> match read_opt_uvarint(tot.reader) {
+            #err(e) -> {
+              err' = #err(e);
+            },
+            #ok(sb) -> {
+              cur' = sb.reader;
+              exts' = exts.push(
+                ExternalCalleeObligation(name: enm.text, is_proved_total: tot.val, static_bytes: sb.opt),
+              );
+            },
+          },
+        },
+      };
+    };
+    match st.err {
+      #err(e) -> #err(e),
+      #ok -> #ok(
+        ReadMember(
+          member: TerminationMemberSpec(
+            name:,
+            param_count:,
+            own_frame_bytes:,
+            has_heap_alloc:,
+            has_combinator_alloc:,
+            has_negative_mu_call:,
+            has_indirect_call:,
+            external_callees: st.exts,
+          ),
+          reader: st.cur,
+        ),
+      ),
+    }
+  },
+};

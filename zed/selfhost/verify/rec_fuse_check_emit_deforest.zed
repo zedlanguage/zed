@@ -1,0 +1,245 @@
+//! Canonical RVSDG `Theta` deforestation emitter for independent TCB replay of `#recDeforest`.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_emit_deforest.rs
+
+import span.types.{span_synthetic};
+
+import verify.fuse_check.zir_eq.{region_empty};
+
+import verify.rec_fuse_check_builder.{
+  VerifyCloneScratch,
+  VerifyEmitter,
+  emitter_create_region,
+  emitter_emit_const,
+  emitter_emit_gamma,
+  emitter_emit_theta,
+  emitter_map_val,
+  emitter_set_region_results,
+  scratch_set_n,
+  scratch_set_v,
+};
+
+import verify.rec_fuse_check_emit.{
+  clone_node_iterative,
+  edge_fact_or_default,
+  map_vals_list,
+  node_inputs_or_empty,
+  node_outputs_or_empty,
+  topo_nodes,
+};
+
+import verify.rec_fuse_check_precond.{DeforestPlan};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Maps each `ValueId` in [vals] to a `ParamSpec` carrying its [EdgeFact] from [m].
+local specs_from_vals(m: ZirModule, vals: [ValueId]) -> [ParamSpec] = loop i {
+  initial .acc: [ParamSpec] = [];
+  while i < vals.len;
+  acc' = acc.push(param_spec_new(edge_fact_or_default(m, get_int(vals, i, -1))));
+}.acc;
+
+/// Appends every element of [src] onto [dst].
+local append_ints(dst: [int], src: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = acc.push(get_int(src, i, 0));
+}.acc;
+
+/// Appends every [ParamSpec] derived from [facts] onto [dst].
+local append_fact_specs(dst: [ParamSpec], facts: [EdgeFact]) -> [ParamSpec] = loop i {
+  initial .acc = dst;
+  while i < facts.len;
+  acc' = acc.push(param_spec_new(facts[i] else #outOfBounds -> edge_fact_unknown()));
+}.acc;
+
+/// Emits the deforested base branch returning `(false, prod_params..., base_res)`.
+local emit_deforest_base_br(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  em: VerifyEmitter,
+  g_specs: [ParamSpec],
+  fwd_len: int,
+  k: int,
+  plan: DeforestPlan,
+  sc: VerifyCloneScratch,
+) -> (VerifyEmitter, RegionId, VerifyCloneScratch) {
+  sp = span_synthetic();
+  (e1, nb, bp) = emitter_create_region(em, #gammaBranch, g_specs);
+  sc1 = scratch_set_v(sc, plan.cons.base_acc_param, get_int(bp, fwd_len + k, 0));
+  base_nodes = topo_nodes(region_orders, plan.cons.base_br);
+  cloned = loop i {
+    initial .ce = e1;
+    initial .cs = sc1;
+    while i < base_nodes.len;
+    (e2, sc2) = clone_node_iterative(m, region_orders, ce, nb, get_int(base_nodes, i, -1), cs);
+    ce' = e2;
+    cs' = sc2;
+  };
+  base_reg = m.regions[plan.cons.base_br] else #outOfBounds -> region_empty();
+  base_res_old = get_int(base_reg.results, 0, 0);
+  (e3, base_res) = emitter_map_val(cloned.ce, cloned.cs.vmap, base_res_old);
+  (e4, _cn, cont_f) = emitter_emit_const(e3, nb, #bool(false), edge_fact_typed(#bool), sp);
+  b_res = append_ints([cont_f], slice_ints(bp, fwd_len, k)).push(base_res);
+  e5 = emitter_set_region_results(e4, nb, b_res);
+  (e5, nb, cloned.cs)
+}
+
+/// Emits the deforested recursive step branch computing `(true, next_prod_args..., next_acc)`.
+local emit_deforest_rec_br(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  em: VerifyEmitter,
+  g_specs: [ParamSpec],
+  fwd_len: int,
+  k: int,
+  plan: DeforestPlan,
+  sc: VerifyCloneScratch,
+) -> (VerifyEmitter, RegionId, VerifyCloneScratch) {
+  sp = span_synthetic();
+  (e1, nr, rp) = emitter_create_region(em, #gammaBranch, g_specs);
+  orig_pr = m.regions[plan.prod.rec_br] else #outOfBounds -> region_empty();
+  p_len = if orig_pr.params.len < fwd_len then orig_pr.params.len else fwd_len;
+  sc1 = loop i {
+    initial .cs = sc;
+    while i < p_len;
+    cs' = scratch_set_v(cs, get_int(orig_pr.params, i, -1), get_int(rp, i, 0));
+  }.cs;
+  p_nodes = topo_nodes(region_orders, plan.prod.rec_br);
+  after_p = loop i {
+    initial .ce = e1;
+    initial .cs = sc1;
+    while i < p_nodes.len;
+    nid = get_int(p_nodes, i, -1);
+    if nid != plan.prod.call_node && nid != plan.prod.ctor_node {
+      (e2, sc2) = clone_node_iterative(m, region_orders, ce, nr, nid, cs);
+      ce' = e2;
+      cs' = sc2;
+    };
+  };
+  ctor_in0 = get_int(node_inputs_or_empty(m, plan.prod.ctor_node), 0, -1);
+  (e3, elem) = emitter_map_val(after_p.ce, after_p.cs.vmap, ctor_in0);
+  (e4, next_prod_args) = map_vals_list(e3, after_p.cs.vmap, node_inputs_or_empty(m, plan.prod.call_node));
+  sc2 = scratch_set_v(
+    scratch_set_v(after_p.cs, plan.cons.hd_val, elem),
+    plan.cons.rec_acc_param,
+    get_int(rp, fwd_len + k, 0),
+  );
+  c_nodes = topo_nodes(region_orders, plan.cons.rec_br);
+  after_c = loop i {
+    initial .ce = e4;
+    initial .cs = sc2;
+    while i < c_nodes.len;
+    nid = get_int(c_nodes, i, -1);
+    if nid != plan.cons.hd_node && nid != plan.cons.tl_node && nid != plan.cons.tail_call {
+      (e5, sc3) = clone_node_iterative(m, region_orders, ce, nr, nid, cs);
+      ce' = e5;
+      cs' = sc3;
+    };
+  };
+  tc_acc_old = get_int(node_inputs_or_empty(m, plan.cons.tail_call), plan.cons.acc_slot, -1);
+  (e6, next_acc) = emitter_map_val(after_c.ce, after_c.cs.vmap, tc_acc_old);
+  (e7, _cn, cont_t) = emitter_emit_const(e6, nr, #bool(true), edge_fact_typed(#bool), sp);
+  r_res = append_ints([cont_t], next_prod_args).push(next_acc);
+  e8 = emitter_set_region_results(e7, nr, r_res);
+  (e8, nr, after_c.cs)
+}
+
+/// Emits the merged producer-consumer `Gamma` inside the deforested `ThetaBody`.
+local emit_deforest_gamma(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  em: VerifyEmitter,
+  tb: RegionId,
+  tp: [ValueId],
+  theta_facts: [EdgeFact],
+  plan: DeforestPlan,
+  sc: VerifyCloneScratch,
+) -> (VerifyEmitter, [ValueId], VerifyCloneScratch) {
+  k = tp.len - 1;
+  pg_ins = node_inputs_or_empty(m, plan.prod.gamma_node);
+  (e1, mapped_pred) = emitter_map_val(em, sc.vmap, get_int(pg_ins, 0, -1));
+  pg_tail = if pg_ins.len > 1 then slice_ints(pg_ins, 1, pg_ins.len - 1) else [];
+  (e2, mapped_fwds) = map_vals_list(e1, sc.vmap, pg_tail);
+  fwd_len = mapped_fwds.len;
+  g_fwds = append_ints(mapped_fwds, tp);
+  g_specs = append_fact_specs(specs_from_vals(m, pg_tail), theta_facts);
+  g_facts = loop i {
+    initial .acc: [EdgeFact] = [edge_fact_typed(#bool)];
+    while i < theta_facts.len;
+    acc' = acc.push(theta_facts[i] else #outOfBounds -> edge_fact_unknown());
+  }.acc;
+  (e3, base_r, sc1) = emit_deforest_base_br(m, region_orders, e2, g_specs, fwd_len, k, plan, sc);
+  (e4, rec_r, sc2) = emit_deforest_rec_br(m, region_orders, e3, g_specs, fwd_len, k, plan, sc1);
+  built_brs = if plan.prod.base_bi == 0 then [base_r, rec_r] else [rec_r, base_r];
+  (e5, _gn, g_outs) = emitter_emit_gamma(e4, tb, mapped_pred, g_fwds, built_brs, g_facts, span_synthetic());
+  (e5, g_outs, sc2)
+}
+
+/// Emits the single `O(1)`-stack deforested `Theta` loop replacing `(prod_call, cons_call)`.
+///
+/// Mirrors `rec_fuse_check_emit_deforest::emit_deforested_theta`.
+emit_deforested_theta(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  em: VerifyEmitter,
+  dst_r: RegionId,
+  plan: DeforestPlan,
+  sc: VerifyCloneScratch,
+) -> (VerifyEmitter, NodeId, VerifyCloneScratch) {
+  sp = span_synthetic();
+  prod_ins = node_inputs_or_empty(m, plan.prod_call);
+  cons_ins = node_inputs_or_empty(m, plan.cons_call);
+  (e1, init_acc) = emitter_map_val(em, sc.vmap, get_int(cons_ins, plan.cons.acc_slot, -1));
+  k = prod_ins.len;
+  (e2, prod_inits) = map_vals_list(e1, sc.vmap, prod_ins);
+  inits = prod_inits.push(init_acc);
+  orig_prod_params = (m.regions[plan.prod.body] else #outOfBounds -> region_empty()).params;
+  cons_params = (m.regions[plan.cons.body] else #outOfBounds -> region_empty()).params;
+  acc_fact = edge_fact_or_default(m, get_int(cons_params, plan.cons.acc_slot, -1));
+  theta_facts = loop i {
+    initial .acc: [EdgeFact] = [];
+    while i < orig_prod_params.len;
+    acc' = acc.push(edge_fact_or_default(m, get_int(orig_prod_params, i, -1)));
+  }.acc.push(acc_fact);
+  theta_specs = append_fact_specs([], theta_facts);
+  (e3, tb, tp) = emitter_create_region(e2, #thetaBody, theta_specs);
+  bind_len = if orig_prod_params.len < k then orig_prod_params.len else k;
+  sc1 = loop i {
+    initial .cs = sc;
+    while i < bind_len;
+    cs' = scratch_set_v(cs, get_int(orig_prod_params, i, -1), get_int(tp, i, 0));
+  }.cs;
+  b_nodes = topo_nodes(region_orders, plan.prod.body);
+  hdr = loop i {
+    initial .ce = e3;
+    initial .cs = sc1;
+    initial .stop = false;
+    while i < b_nodes.len && !stop;
+    nid = get_int(b_nodes, i, -1);
+    if nid == plan.prod.gamma_node {
+      stop' = true;
+    } else {
+      (e4, sc2) = clone_node_iterative(m, region_orders, ce, tb, nid, cs);
+      ce' = e4;
+      cs' = sc2;
+    };
+  };
+  (e5, g_outs, sc3) = emit_deforest_gamma(m, region_orders, hdr.ce, tb, tp, theta_facts, plan, hdr.cs);
+  e6 = emitter_set_region_results(e5, tb, g_outs);
+  (e7, theta_nid, theta_outs) = emitter_emit_theta(e6, dst_r, tb, inits, theta_facts, sp);
+  cons_outs = node_outputs_or_empty(m, plan.cons_call);
+  sc4 = if cons_outs.len > 0 {
+    scratch_set_v(sc3, get_int(cons_outs, 0, -1), get_int(theta_outs, k, 0))
+  } else { sc3 };
+  sc5 = scratch_set_n(sc4, plan.cons_call, theta_nid);
+  (e7, theta_nid, sc5)
+}

@@ -1,0 +1,128 @@
+//! Pure unary and strict binary operator semantics for the `#eval` evaluator.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/eval.rs (`IntBinOp`, `StrictBinOp`, `apply_unary`,
+//! `apply_int_binary`, `apply_binary`) with exact arbitrary-precision Euclidean quotient and remainder
+//! (`0 <= r < |b|` for every nonzero `b`).
+
+import verify.proof_kernel.error.{ProofError};
+
+import verify.proof_kernel.expr.{BinOp, ProofVal, UnOp};
+
+import verify.proof_kernel.expr_ops.{val_eq};
+
+/// Strict integer binary operator sub-taxonomy mirroring `eval::IntBinOp`.
+///
+/// ## Variants
+/// - [#add]: Integer addition.
+/// - [#sub]: Integer subtraction.
+/// - [#mul]: Integer multiplication.
+/// - [#divEuclid]: Euclidean quotient (`b != 0`).
+/// - [#modEuclid]: Euclidean remainder in `0..|b|` (`b != 0`).
+/// - [#lt]: Integer strict less-than.
+/// - [#le]: Integer less-than-or-equal.
+/// - [#gt]: Integer strict greater-than.
+/// - [#ge]: Integer greater-than-or-equal.
+type IntBinOp = #add | #sub | #mul | #divEuclid | #modEuclid | #lt | #le | #gt | #ge;
+
+/// Non-short-circuiting binary operator evaluated after both operands mirroring `StrictBinOp`.
+///
+/// ## Variants
+/// - [#eq]: Structural value equality.
+/// - [#ne]: Structural value inequality.
+/// - [#intOp]: Exact integer operator.
+type StrictBinOp = #eq | #ne | #intOp(IntBinOp);
+
+/// Constructs a `#evalFailed` [ProofError] with deterministic diagnostic [reason].
+///
+/// ## Params
+/// - [reason]: Deterministic error string matching `eval.rs`.
+///
+/// ## Returns
+/// `#evalFailed(reason)`.
+eval_err(reason: Utf8String) -> ProofError = #evalFailed(reason);
+
+/// Classifies a non-short-circuiting [BinOp] into its [StrictBinOp] counterpart.
+///
+/// ## Params
+/// - [op]: Binary operator (caller already handled `#and`, `#or`, `#implies`).
+///
+/// ## Returns
+/// Matching [StrictBinOp].
+to_strict_binop(op: BinOp) -> StrictBinOp = match op {
+  #add -> #intOp(#add),
+  #sub -> #intOp(#sub),
+  #mul -> #intOp(#mul),
+  #divEuclid -> #intOp(#divEuclid),
+  #modEuclid -> #intOp(#modEuclid),
+  #eq -> #eq,
+  #ne -> #ne,
+  #lt -> #intOp(#lt),
+  #le -> #intOp(#le),
+  #gt -> #intOp(#gt),
+  #ge -> #intOp(#ge),
+  _ -> #eq,
+};
+
+/// Applies unary operator [op] to ground value [arg] mirroring `apply_unary`.
+///
+/// ## Params
+/// - [op]: Unary operator.
+/// - [arg]: Operand value.
+///
+/// ## Returns
+/// `#ok(ProofVal)` or `#err(#evalFailed(...))` on type mismatch.
+apply_unary(op: UnOp, arg: ProofVal) -> #ok(ProofVal) | #err(ProofError) = match op {
+  #neg -> match arg { #int(n) -> #ok(#int(-n)), _ -> #err(eval_err("unary operator type mismatch")) },
+  #abs -> match arg { #int(n) -> #ok(#int(abs(n))), _ -> #err(eval_err("unary operator type mismatch")) },
+  #not -> match arg { #bool(b) -> #ok(#bool(!b)), _ -> #err(eval_err("unary operator type mismatch")) },
+};
+
+/// Applies exact integer binary operator [op] to [lhs] and [rhs] mirroring `apply_int_binary`.
+///
+/// Uses Euclidean quotient `a div b` and exact Euclidean remainder `a - (a div b) * b` so both positive and
+/// negative divisors match `zed_num::Int::div_euclid` and `rem_euclid`.
+///
+/// ## Params
+/// - [op]: Integer binary operator.
+/// - [lhs]: Left operand value.
+/// - [rhs]: Right operand value.
+///
+/// ## Returns
+/// `#ok(ProofVal)` or `#err(#evalFailed(...))`.
+local apply_int_binary(op: IntBinOp, lhs: ProofVal, rhs: ProofVal) -> #ok(ProofVal)
+  | #err(ProofError) = match lhs {
+  #int(a) -> match rhs {
+    #int(b) -> match op {
+      #add -> #ok(#int(a + b)),
+      #sub -> #ok(#int(a - b)),
+      #mul -> #ok(#int(a * b)),
+      #divEuclid -> if b == 0 { #err(eval_err("division by zero")) } else { #ok(#int(a div b)) },
+      #modEuclid -> if b == 0 { #err(eval_err("modulo by zero")) } else {
+        // Euclidean remainder satisfies `a = q * b + r` with `0 <= r < |b|` for all b != 0.
+        q = a div b;
+        #ok(#int(a - q * b))
+      },
+      #lt -> #ok(#bool(a < b)),
+      #le -> #ok(#bool(a <= b)),
+      #gt -> #ok(#bool(a > b)),
+      #ge -> #ok(#bool(a >= b)),
+    },
+    _ -> #err(eval_err("integer operator type mismatch")),
+  },
+  _ -> #err(eval_err("integer operator type mismatch")),
+};
+
+/// Applies strict binary operator [op] to [lhs] and [rhs] mirroring `apply_binary`.
+///
+/// ## Params
+/// - [op]: Strict binary operator.
+/// - [lhs]: Left operand value.
+/// - [rhs]: Right operand value.
+///
+/// ## Returns
+/// `#ok(ProofVal)` or `#err(ProofError)`.
+apply_binary(op: StrictBinOp, lhs: ProofVal, rhs: ProofVal) -> #ok(ProofVal) | #err(ProofError) = match op {
+  #eq -> #ok(#bool(val_eq(lhs, rhs))),
+  #ne -> #ok(#bool(!val_eq(lhs, rhs))),
+  #intOp(iop) -> apply_int_binary(iop, lhs, rhs),
+};

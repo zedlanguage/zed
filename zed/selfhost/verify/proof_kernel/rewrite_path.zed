@@ -1,0 +1,251 @@
+//! Strictly iterative structural path-targeted rewriting via an explicit zipper stack.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/rewrite.rs (`rewrite_at_path`), descending along a
+//! [ProofPath], enforcing enclosing `#letExpr` capture freedom before pattern equality, and rebuilding the
+//! root expression without native recursion.
+
+import verify.proof_kernel.error.{ProofError};
+
+import verify.proof_kernel.expr.{
+  BinOp,
+  CallExpr,
+  ProofExpr,
+  UnOp,
+  expr_binary,
+  expr_bool,
+  expr_if,
+  expr_let,
+  expr_unary,
+};
+
+import verify.proof_kernel.expr_ops.{expr_eq};
+
+import verify.proof_kernel.hash.{collect_free_vars};
+
+import verify.proof_kernel.term.{PathStep, ProofPath};
+
+import intern.interner.{SymId};
+
+/// Zipper frame recording the surrounding context of one path descent step for rebuilding.
+///
+/// ## Variants
+/// - [#unary]: Parent `#unary` operator.
+/// - [#binLhs]: Parent `#binary` operator and untouched `rhs`.
+/// - [#binRhs]: Parent `#binary` operator and untouched `lhs`.
+/// - [#ifCond]: Parent `#ifExpr` untouched `then_branch` and `else_branch`.
+/// - [#ifThen]: Parent `#ifExpr` untouched `cond` and `else_branch`.
+/// - [#ifElse]: Parent `#ifExpr` untouched `cond` and `then_branch`.
+/// - [#tupleElem]: Parent `#tuple` elements and replaced element index.
+/// - [#callArg]: Parent `#call` function, arguments, and replaced argument index.
+/// - [#letVal]: Parent `#letExpr` binder and untouched `body`.
+/// - [#letBody]: Parent `#letExpr` binder and untouched `value`.
+type ZipFrame = #unary(UnOp)
+  | #binLhs(BinOp, ProofExpr)
+  | #binRhs(BinOp, ProofExpr)
+  | #ifCond(ProofExpr, ProofExpr)
+  | #ifThen(ProofExpr, ProofExpr)
+  | #ifElse(ProofExpr, ProofExpr)
+  | #tupleElem([ProofExpr], int)
+  | #callArg(SymId, [ProofExpr], int)
+  | #letVal(SymId, ProofExpr)
+  | #letBody(SymId, ProofExpr);
+
+/// Result of descending one [PathStep] into an expression node.
+///
+/// ## Fields
+/// - [child]: Selected child subexpression.
+/// - [frame]: Zipper frame to rebuild the parent.
+/// - [bound_above]: Updated enclosing `#letExpr` binder set.
+struct DescendOut { child: ProofExpr, frame: ZipFrame, bound_above: Map(int, bool) }
+
+/// Descends one [PathStep] into [node], recording any enclosing `#letExpr` binder.
+///
+/// ## Params
+/// - [node]: Current expression node.
+/// - [step]: Structural navigation step.
+/// - [bound_above]: Enclosing `#letExpr` binder set (`SymId.raw -> true`).
+///
+/// ## Returns
+/// `#ok(DescendOut)` or `#err(#invalidRewritePath)`.
+local descend_step(node: ProofExpr, step: PathStep, bound_above: Map(int, bool)) -> #ok(DescendOut)
+  | #err(ProofError) = match step {
+  #unaryArg -> match node {
+    #unary(u) -> #ok(DescendOut(child: u.arg, frame: #unary(u.op), bound_above:)),
+    _ -> #err(#invalidRewritePath),
+  },
+  #binaryLhs -> match node {
+    #binary(b) -> #ok(DescendOut(child: b.lhs, frame: #binLhs(b.op, b.rhs), bound_above:)),
+    _ -> #err(#invalidRewritePath),
+  },
+  #binaryRhs -> match node {
+    #binary(b) -> #ok(DescendOut(child: b.rhs, frame: #binRhs(b.op, b.lhs), bound_above:)),
+    _ -> #err(#invalidRewritePath),
+  },
+  #ifCond -> match node {
+    #ifExpr(i) -> #ok(DescendOut(child: i.cond, frame: #ifCond(i.then_branch, i.else_branch), bound_above:)),
+    _ -> #err(#invalidRewritePath),
+  },
+  #ifThen -> match node {
+    #ifExpr(i) -> #ok(DescendOut(child: i.then_branch, frame: #ifThen(i.cond, i.else_branch), bound_above:)),
+    _ -> #err(#invalidRewritePath),
+  },
+  #ifElse -> match node {
+    #ifExpr(i) -> #ok(DescendOut(child: i.else_branch, frame: #ifElse(i.cond, i.then_branch), bound_above:)),
+    _ -> #err(#invalidRewritePath),
+  },
+  #tupleElem(idx) -> match node {
+    #tuple(elems) -> if idx >= 0 && idx < elems.len {
+      c = elems[idx] else #outOfBounds -> expr_bool(false);
+      #ok(DescendOut(child: c, frame: #tupleElem(elems, idx), bound_above:))
+    } else { #err(#invalidRewritePath) },
+    _ -> #err(#invalidRewritePath),
+  },
+  #callArg(idx) -> match node {
+    #call(c) -> if idx >= 0 && idx < c.args.len {
+      arg = c.args[idx] else #outOfBounds -> expr_bool(false);
+      #ok(DescendOut(child: arg, frame: #callArg(c.func, c.args, idx), bound_above:))
+    } else { #err(#invalidRewritePath) },
+    _ -> #err(#invalidRewritePath),
+  },
+  #letValue -> match node {
+    #letExpr(l) -> #ok(DescendOut(child: l.value, frame: #letVal(l.name, l.body), bound_above:)),
+    _ -> #err(#invalidRewritePath),
+  },
+  #letBody -> match node {
+    #letExpr(l) -> #ok(
+      DescendOut(
+        child: l.body,
+        frame: #letBody(l.name, l.value),
+        bound_above: bound_above.set(l.name.raw, true),
+      ),
+    ),
+    _ -> #err(#invalidRewritePath),
+  },
+};
+
+/// Rebuilds the root expression from [replacement] by unwinding [zipper] bottom-up.
+///
+/// ## Params
+/// - [replacement]: New subexpression placed at the target path.
+/// - [zipper]: Stack of parent frames captured during descent.
+///
+/// ## Returns
+/// Reconstructed root [ProofExpr].
+local unwind_zipper(replacement: ProofExpr, zipper: [ZipFrame]) -> ProofExpr = loop {
+  initial cur = replacement;
+  initial stack = zipper;
+  while stack.len > 0;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, frame) -> {
+      stack' = rest;
+      cur' = match frame {
+        #unary(op) -> expr_unary(op, cur),
+        #binLhs(op, rhs) -> expr_binary(op, cur, rhs),
+        #binRhs(op, lhs) -> expr_binary(op, lhs, cur),
+        #ifCond(then_b, else_b) -> expr_if(cur, then_b, else_b),
+        #ifThen(cond, else_b) -> expr_if(cond, cur, else_b),
+        #ifElse(cond, then_b) -> expr_if(cond, then_b, cur),
+        #tupleElem(elems, idx) -> {
+          updated = if idx >= 0 && idx < elems.len { elems.set(idx, cur) else #outOfBounds -> [] } else {
+            elems
+          };
+          #tuple(updated)
+        },
+        #callArg(func, args, idx) -> {
+          updated = if idx >= 0 && idx < args.len { args.set(idx, cur) else #outOfBounds -> [] } else {
+            args
+          };
+          #call(CallExpr(func:, args: updated))
+        },
+        #letVal(name, body) -> expr_let(name, cur, body),
+        #letBody(name, val) -> expr_let(name, val, cur),
+      };
+    },
+  };
+  cur
+};
+
+/// Finds the smallest captured free variable of [expected] or [replacement] in [bound_above].
+///
+/// ## Params
+/// - [expected]: Expected matched pattern expression.
+/// - [replacement]: Replacement expression.
+/// - [bound_above]: Set of `#letExpr` binders enclosing the rewrite site.
+///
+/// ## Returns
+/// Smallest captured `SymId.raw`, or `-1` when capture-free.
+local find_path_capture(
+  expected: ProofExpr,
+  replacement: ProofExpr,
+  bound_above: Map(int, bool),
+) -> int = if bound_above.len == 0 { -1 } else {
+  fvs = collect_free_vars(replacement, collect_free_vars(expected, Map()));
+  ks = fvs.keys;
+  loop i {
+    initial min_id = -1;
+    while i < ks.len;
+    raw = ks[i] else #outOfBounds -> -1;
+    if raw >= 0 && bound_above.contains(raw) {
+      if min_id < 0 || raw < min_id {
+        min_id' = raw;
+      };
+    };
+    min_id
+  }
+};
+
+/// Replaces the exact subexpression at [path] inside [root] when it equals [expected].
+///
+/// Mirrors `proof_kernel::rewrite::rewrite_at_path`: enforces path validity first, capture-freedom against
+/// enclosing `#letExpr` binders second, and exact pattern match third.
+///
+/// ## Params
+/// - [root]: Root proposition expression.
+/// - [path]: Structural path to target subexpression.
+/// - [expected]: Instantiated left/right pattern expected at [path].
+/// - [replacement]: Replacement expression to splice at [path].
+///
+/// ## Returns
+/// `#ok(ProofExpr)` with the rewritten root, or `#err(ProofError)`.
+rewrite_at_path(root: ProofExpr, path: ProofPath, expected: ProofExpr, replacement: ProofExpr) -> #ok(
+  ProofExpr,
+)
+  | #err(ProofError) {
+  walk = loop i {
+    initial cur = root;
+    initial zipper: [ZipFrame] = [];
+    initial bound_above: Map(int, bool) = Map();
+    initial ok = true;
+    initial err: ProofError = #invalidRewritePath;
+    while i < path.steps.len && ok;
+    step = path.steps[i] else #outOfBounds -> #unaryArg;
+    match descend_step(cur, step, bound_above) {
+      #err(e) -> {
+        ok' = false;
+        err' = e;
+      },
+      #ok(d) -> {
+        cur' = d.child;
+        zipper' = zipper.push(d.frame);
+        bound_above' = d.bound_above;
+      },
+    };
+    {
+      .ok = ok;
+      .err = err;
+      .cur = cur;
+      .zipper = zipper;
+      .bound_above = bound_above;
+    }
+  };
+  if !walk.ok { #err(walk.err) } else {
+    // Check capture against enclosing Let binders BEFORE pattern equality, matching Rust.
+    cap = find_path_capture(expected, replacement, walk.bound_above);
+    if cap >= 0 { #err(#captureDetected(SymId(raw: cap))) } else if !expr_eq(walk.cur, expected) {
+      #err(#rewritePatternMismatch)
+    } else { #ok(unwind_zipper(replacement, walk.zipper)) }
+  }
+}

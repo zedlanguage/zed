@@ -1,0 +1,280 @@
+//! Strictly iterative structural equality for [ProofVal] and [ProofExpr].
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/expr_ops.rs (iterative `PartialEq`) using explicit worklist
+//! stacks so arbitrarily deep untrusted ASTs never overflow the native call stack. Iterative deep cloning
+//! lives in `verify.proof_kernel.expr_clone`.
+
+import verify.proof_kernel.expr.{ProofExpr, ProofVal, binop_eq, expr_bool, unop_eq};
+
+/// Pair of [ProofVal] trees queued for iterative structural equality comparison.
+///
+/// ## Fields
+/// - [left]: Left value node.
+/// - [right]: Right value node.
+struct ValPair { left: ProofVal, right: ProofVal }
+
+/// Strictly iterative structural equality for [ProofVal] mirroring `PartialEq for ProofVal`.
+///
+/// ## Params
+/// - [a]: Left value tree.
+/// - [b]: Right value tree.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are structurally identical.
+val_eq(a: ProofVal, b: ProofVal) -> bool = loop {
+  initial stack: [ValPair] = [ValPair(left: a, right: b)];
+  initial eq = true;
+  while stack.len > 0 && eq;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, pair) -> match pair.left {
+      #bool(x) -> match pair.right {
+        #bool(y) -> {
+          stack' = rest;
+          if x != y {
+            eq' = false;
+          };
+        },
+        _ -> {
+          stack' = rest;
+          eq' = false;
+        },
+      },
+      #int(x) -> match pair.right {
+        #int(y) -> {
+          stack' = rest;
+          if x != y {
+            eq' = false;
+          };
+        },
+        _ -> {
+          stack' = rest;
+          eq' = false;
+        },
+      },
+      #atom(x) -> match pair.right {
+        #atom(y) -> {
+          stack' = rest;
+          if x.raw != y.raw {
+            eq' = false;
+          };
+        },
+        _ -> {
+          stack' = rest;
+          eq' = false;
+        },
+      },
+      #tuple(xs) -> match pair.right {
+        #tuple(ys) -> if xs.len != ys.len {
+          stack' = rest;
+          eq' = false;
+        } else {
+          next_stack = loop i {
+            initial acc = rest;
+            while i < xs.len;
+            vx = xs[i] else #outOfBounds -> #bool(false);
+            vy = ys[i] else #outOfBounds -> #bool(false);
+            acc' = acc.push(ValPair(left: vx, right: vy));
+            acc
+          };
+          stack' = next_stack;
+        },
+        _ -> {
+          stack' = rest;
+          eq' = false;
+        },
+      },
+    },
+  };
+  eq
+};
+
+/// Checks elementwise equality of two [ProofVal] slices.
+///
+/// ## Params
+/// - [xs]: Left slice.
+/// - [ys]: Right slice.
+///
+/// ## Returns
+/// `true` iff lengths match and every position satisfies [val_eq].
+val_list_eq(xs: [ProofVal], ys: [ProofVal]) -> bool = if xs.len != ys.len { false } else {
+  loop i {
+    initial ok = true;
+    while i < xs.len && ok;
+    vx = xs[i] else #outOfBounds -> #bool(false);
+    vy = ys[i] else #outOfBounds -> #bool(false);
+    if !val_eq(vx, vy) {
+      ok' = false;
+    };
+    ok
+  }
+};
+
+/// Pair of [ProofExpr] trees queued for iterative structural equality comparison.
+///
+/// ## Fields
+/// - [left]: Left expression node.
+/// - [right]: Right expression node.
+struct ExprPair { left: ProofExpr, right: ProofExpr }
+
+/// Worklist step result returned by single-node expression equality dispatch.
+///
+/// ## Fields
+/// - [ok]: `false` when the two nodes immediately differ.
+/// - [stack]: Updated comparison worklist stack.
+struct ExprEqStep { ok: bool, stack: [ExprPair] }
+
+/// Pushes pairwise elements of two equal-length expression slices onto [stack].
+///
+/// ## Params
+/// - [xs]: Left expressions.
+/// - [ys]: Right expressions.
+/// - [stack]: Active comparison worklist.
+///
+/// ## Returns
+/// [ExprEqStep] with `ok: false` if lengths differ, else queued child pairs.
+local push_expr_pairs(xs: [ProofExpr], ys: [ProofExpr], stack: [ExprPair]) -> ExprEqStep = if xs.len
+  != ys.len { ExprEqStep(ok: false, stack:) } else {
+  next = loop i {
+    initial acc = stack;
+    while i < xs.len;
+    ex = xs[i] else #outOfBounds -> expr_bool(false);
+    ey = ys[i] else #outOfBounds -> expr_bool(false);
+    acc' = acc.push(ExprPair(left: ex, right: ey));
+    acc
+  };
+  ExprEqStep(ok: true, stack: next)
+};
+
+/// Compares leaf, unary, and binary [ProofExpr] nodes, returning `#none` for compound kinds.
+///
+/// ## Params
+/// - [a]: Left expression.
+/// - [b]: Right expression.
+/// - [stack]: Active comparison worklist.
+///
+/// ## Returns
+/// `#some(ExprEqStep)` when handled, or `#none` to fall through to [expr_compound_eq].
+local expr_simple_eq(a: ProofExpr, b: ProofExpr, stack: [ExprPair]) -> #some(ExprEqStep) | #none = match a {
+  #val(x) -> match b {
+    #val(y) -> #some(ExprEqStep(ok: val_eq(x, y), stack:)),
+    _ -> #some(ExprEqStep(ok: false, stack:)),
+  },
+  #var(x) -> match b {
+    #var(y) -> #some(ExprEqStep(ok: x.raw == y.raw, stack:)),
+    _ -> #some(ExprEqStep(ok: false, stack:)),
+  },
+  #unary(u1) -> match b {
+    #unary(u2) -> if !unop_eq(u1.op, u2.op) { #some(ExprEqStep(ok: false, stack:)) } else {
+      #some(ExprEqStep(ok: true, stack: stack.push(ExprPair(left: u1.arg, right: u2.arg))))
+    },
+    _ -> #some(ExprEqStep(ok: false, stack:)),
+  },
+  #binary(b1) -> match b {
+    #binary(b2) -> if !binop_eq(b1.op, b2.op) { #some(ExprEqStep(ok: false, stack:)) } else {
+      s1 = stack.push(ExprPair(left: b1.lhs, right: b2.lhs));
+      s2 = s1.push(ExprPair(left: b1.rhs, right: b2.rhs));
+      #some(ExprEqStep(ok: true, stack: s2))
+    },
+    _ -> #some(ExprEqStep(ok: false, stack:)),
+  },
+  _ -> #none,
+};
+
+/// Compares compound [ProofExpr] nodes (`#ifExpr`, `#tuple`, `#call`, `#letExpr`).
+///
+/// ## Params
+/// - [a]: Left expression.
+/// - [b]: Right expression.
+/// - [stack]: Active comparison worklist.
+///
+/// ## Returns
+/// [ExprEqStep] with updated comparison stack and match status.
+local expr_compound_eq(a: ProofExpr, b: ProofExpr, stack: [ExprPair]) -> ExprEqStep = match a {
+  #ifExpr(i1) -> match b {
+    #ifExpr(i2) -> {
+      s1 = stack.push(ExprPair(left: i1.cond, right: i2.cond));
+      s2 = s1.push(ExprPair(left: i1.then_branch, right: i2.then_branch));
+      s3 = s2.push(ExprPair(left: i1.else_branch, right: i2.else_branch));
+      ExprEqStep(ok: true, stack: s3)
+    },
+    _ -> ExprEqStep(ok: false, stack:),
+  },
+  #tuple(xs) -> match b { #tuple(ys) -> push_expr_pairs(xs, ys, stack), _ -> ExprEqStep(ok: false, stack:) },
+  #call(c1) -> match b {
+    #call(c2) -> if c1.func.raw != c2.func.raw { ExprEqStep(ok: false, stack:) } else {
+      push_expr_pairs(c1.args, c2.args, stack)
+    },
+    _ -> ExprEqStep(ok: false, stack:),
+  },
+  #letExpr(l1) -> match b {
+    #letExpr(l2) -> if l1.name.raw != l2.name.raw { ExprEqStep(ok: false, stack:) } else {
+      s1 = stack.push(ExprPair(left: l1.value, right: l2.value));
+      s2 = s1.push(ExprPair(left: l1.body, right: l2.body));
+      ExprEqStep(ok: true, stack: s2)
+    },
+    _ -> ExprEqStep(ok: false, stack:),
+  },
+  _ -> ExprEqStep(ok: false, stack:),
+};
+
+/// Strictly iterative structural equality for [ProofExpr] mirroring `PartialEq for ProofExpr`.
+///
+/// ## Params
+/// - [a]: Left expression tree.
+/// - [b]: Right expression tree.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are structurally identical at every node.
+expr_eq(a: ProofExpr, b: ProofExpr) -> bool = loop {
+  initial stack: [ExprPair] = [ExprPair(left: a, right: b)];
+  initial eq = true;
+  while stack.len > 0 && eq;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, pair) -> {
+      step = match expr_simple_eq(pair.left, pair.right, rest) {
+        #some(s) -> s,
+        #none -> expr_compound_eq(pair.left, pair.right, rest),
+      };
+      stack' = step.stack;
+      eq' = step.ok;
+    },
+  };
+  eq
+};
+
+/// Alias of [expr_eq] avoiding name collisions when importing `expr.expr_eq` alongside `expr_ops`.
+///
+/// ## Params
+/// - [a]: Left expression tree.
+/// - [b]: Right expression tree.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are structurally identical.
+proof_expr_eq(a: ProofExpr, b: ProofExpr) -> bool = expr_eq(a, b);
+
+/// Checks elementwise equality of two [ProofExpr] slices.
+///
+/// ## Params
+/// - [xs]: Left expression slice.
+/// - [ys]: Right expression slice.
+///
+/// ## Returns
+/// `true` iff lengths match and every position satisfies [expr_eq].
+expr_list_eq(xs: [ProofExpr], ys: [ProofExpr]) -> bool = if xs.len != ys.len { false } else {
+  loop i {
+    initial ok = true;
+    while i < xs.len && ok;
+    ex = xs[i] else #outOfBounds -> expr_bool(false);
+    ey = ys[i] else #outOfBounds -> expr_bool(false);
+    if !expr_eq(ex, ey) {
+      ok' = false;
+    };
+    ok
+  }
+};

@@ -1,0 +1,295 @@
+//! Unified `FuncId U Lambda` Tarjan call-graph SCC completeness verification for `verify.trace_order`.
+//!
+//! Mirrors: crates/zed-verify/src/trace_order_scc.rs
+
+import ds.graph.{DiGraphBuilder, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{NodeId, fill_bools, node_id, set_bool};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{sym_id};
+
+import verify.termination_error.{int_map_get};
+
+import verify.termination_zir_arith.{
+  zir_else_arms_or_empty,
+  zir_empty_func,
+  zir_empty_node,
+  zir_empty_region,
+  zir_empty_value_def,
+  zir_inputs_or_empty,
+  zir_regions_or_empty,
+};
+
+import verify.trace_order_error.{TraceOrderError};
+
+import verify.trace_order_lambda_walk.{LambdaMeta, LambdaWalk, higher_order_closure_args, run_lambda_walk};
+
+import zir.arr.{contains_int, get_bool, get_int};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{ElseArm, NodeKind};
+
+/// Result of scanning the unified `FuncId U Lambda` module call graph.
+///
+/// ## Fields
+/// - [has_unresolved_indirect]: `true` when any indirect or higher-order closure call failed to resolve
+///   statically to a `NodeKind::Lambda`.
+struct SccCompleteness { has_unresolved_indirect: bool }
+
+/// One verified SCC member list `(scc_id, member_func_ids)`.
+///
+/// ## Fields
+/// - [scc_id]: SCC identifier.
+/// - [members]: verified `FuncId`s covered by that `TerminationCert`.
+struct VerifiedSccMembers { scc_id: int, members: [int] }
+
+/// Result of [verify_recursive_scc_completeness].
+type SccCompleteRes = #ok(SccCompleteness) | #err(TraceOrderError);
+
+/// Mutable call-graph builder state across functions and lambdas.
+local struct CallGraphScan { gb: DiGraphBuilder, has_self_edge: [bool], has_unresolved_indirect: bool }
+
+/// Returns `true` iff [vid] originates from a `#constVal` node.
+local is_const_value(module: ZirModule, vid: int) -> bool {
+  if vid < 0 || vid >= module.values.len { false } else {
+    vd = module.values[vid] else #outOfBounds -> zir_empty_value_def();
+    match vd.origin {
+      #nodeOutput(nid, _) -> if nid < 0 || nid >= module.nodes.len { false } else {
+        nd = module.nodes[nid] else #outOfBounds -> zir_empty_node();
+        match nd.kind { #constVal(_) -> true, _ -> false }
+      },
+      _ -> false,
+    }
+  }
+}
+
+/// Adds directed call edge `src -> dst` to [scan], recording self-edges.
+local scan_add_call(scan: CallGraphScan, src: int, dst: int) -> CallGraphScan {
+  gb2 = digraph_builder_add_edge(scan.gb, node_id(src), node_id(dst));
+  se2 = if dst == src then set_bool(scan.has_self_edge, src, true) else scan.has_self_edge;
+  CallGraphScan(gb: gb2, has_self_edge: se2, has_unresolved_indirect: scan.has_unresolved_indirect)
+}
+
+/// Scans an indirect `Apply` node at [nid] from caller vertex [src].
+local scan_indirect_apply(
+  module: ZirModule,
+  lw: LambdaWalk,
+  scan: CallGraphScan,
+  src: int,
+  nid: int,
+) -> CallGraphScan {
+  ins = zir_inputs_or_empty(module, nid);
+  lam_v = if ins.len > 0 { int_map_get(lw.val_to_lambda, get_int(ins, 0, 0)) else #notFound -> -1 } else {
+    -1
+  };
+  if lam_v < 0 { scan with { has_unresolved_indirect = true } } else {
+    s1 = scan_add_call(scan, src, lam_v);
+    def_m = LambdaMeta(body: 0, owner: 0, param_count: 0);
+    meta = lw.metas[lam_v - lw.func_count] else #outOfBounds -> def_m;
+    if meta.body < 0 || meta.body >= module.regions.len { s1 } else {
+      lreg: Region = module.regions[meta.body] else #outOfBounds -> zir_empty_region();
+      loop j {
+        initial .cur = s1;
+        while j < meta.param_count && 1 + j < ins.len && j < lreg.params.len;
+        arg_v = get_int(ins, 1 + j, 0);
+        arg_lam = int_map_get(lw.val_to_lambda, arg_v) else #notFound -> -1;
+        p = get_int(lreg.params, j, 0);
+        p_inv = (int_map_get(lw.invoked_call_params, p) else #notFound -> -1) >= 0;
+        if arg_lam == lam_v && p_inv {
+          cur' = scan_add_call(cur, lam_v, lam_v);
+        };
+      }.cur
+    }
+  }
+}
+
+/// Emits call-graph edges contributed by one RVSDG node [nid] of kind [kind].
+local scan_node_calls(
+  module: ZirModule,
+  lw: LambdaWalk,
+  s: CallGraphScan,
+  src: int,
+  nid: int,
+  kind: NodeKind,
+) -> CallGraphScan = match kind {
+  #apply(tgt) -> match tgt {
+    #direct(c) -> if c >= 0 && c < lw.func_count then scan_add_call(s, src, c) else s,
+    #indirect -> scan_indirect_apply(module, lw, s, src, nid),
+  },
+  #prim(op) -> {
+    cargs = higher_order_closure_args(op, zir_inputs_or_empty(module, nid));
+    loop k {
+      initial .sc2 = s;
+      while k < cargs.len;
+      fv = get_int(cargs, k, 0);
+      if !is_const_value(module, fv) {
+        lv = int_map_get(lw.val_to_lambda, fv) else #notFound -> -1;
+        sc2' = if lv >= 0 { scan_add_call(sc2, src, lv) } else {
+          sc2 with { has_unresolved_indirect = true }
+        };
+      };
+    }.sc2
+  },
+  _ -> s,
+};
+
+/// Queues non-lambda nested regions owned by node kind [kind] onto [w].
+local push_node_child_regions(module: ZirModule, w: [int], kind: NodeKind) -> [int] {
+  def_arm = ElseArm(atom: sym_id(0), handler: 0);
+  match kind {
+    #gamma(sp) -> {
+      brs = zir_regions_or_empty(module, sp);
+      loop k {
+        initial .wk = w;
+        while k < brs.len;
+        wk' = wk.push(get_int(brs, k, 0));
+      }.wk
+    },
+    #theta(body) -> w.push(body),
+    #elseHandle(body, arms_sp, default_arm) -> {
+      arms = zir_else_arms_or_empty(module, arms_sp);
+      w1 = loop k {
+        initial .wk = w.push(body);
+        while k < arms.len;
+        arm = arms[k] else #outOfBounds -> def_arm;
+        wk' = wk.push(arm.handler);
+      }.wk;
+      match default_arm { #some(d) -> w1.push(d), #none -> w1 }
+    },
+    _ -> w,
+  }
+}
+
+/// Scans region [root] (and nested non-lambda regions) to emit call edges from vertex [src].
+local scan_call_region(
+  module: ZirModule,
+  lw: LambdaWalk,
+  scan0: CallGraphScan,
+  src: int,
+  root: int,
+) -> CallGraphScan {
+  def_reg = zir_empty_region();
+  def_nd = zir_empty_node();
+  loop {
+    initial .sc = scan0;
+    initial work: [int] = [root];
+    while work.len > 0;
+    top = work.len - 1;
+    rid = get_int(work, top, -1);
+    w0 = work.slice(0, top);
+    if rid >= 0 && rid < module.regions.len {
+      reg: Region = module.regions[rid] else #outOfBounds -> def_reg;
+      inner = loop i {
+        initial .s = sc;
+        initial .w = w0;
+        while i < reg.nodes.len;
+        nid = get_int(reg.nodes, i, 0);
+        if nid >= 0 && nid < module.nodes.len {
+          nd = module.nodes[nid] else #outOfBounds -> def_nd;
+          s' = scan_node_calls(module, lw, s, src, nid, nd.kind);
+          w' = push_node_child_regions(module, w, nd.kind);
+        };
+      };
+      sc' = inner.s;
+      work' = inner.w;
+    } else {
+      work' = w0;
+    };
+  }.sc
+}
+
+/// Checks whether a recursive call-graph component [comp] is completely covered by some single verified SCC
+/// in [scc_list].
+local comp_is_covered(comp: [NodeId], func_count: int, scc_list: [VerifiedSccMembers]) -> bool {
+  all_funcs = loop i {
+    initial .ok = true;
+    while i < comp.len && ok;
+    v = (comp[i] else #outOfBounds -> node_id(func_count)).raw;
+    if v >= func_count {
+      ok' = false;
+    };
+  }.ok;
+  if !all_funcs { false } else {
+    def_sm = VerifiedSccMembers(scc_id: 0, members: []);
+    loop si {
+      initial .hit = false;
+      while si < scc_list.len && !hit;
+      sm = scc_list[si] else #outOfBounds -> def_sm;
+      covers = loop ci {
+        initial .ok = true;
+        while ci < comp.len && ok;
+        v = (comp[ci] else #outOfBounds -> node_id(-1)).raw;
+        if !contains_int(sm.members, v) {
+          ok' = false;
+        };
+      }.ok;
+      if covers {
+        hit' = true;
+      };
+    }.hit
+  }
+}
+
+/// Scans every function and `#lambda` body in $O(V + E)$, builds the unified `FuncId U Lambda` call graph,
+/// rejects uncertified recursive SCCs, and reports unresolved indirect calls.
+///
+/// Mirrors `crates/zed-verify/src/trace_order_scc.rs::verify_recursive_scc_completeness`.
+///
+/// ## Params
+/// - [module]: target ZIR module.
+/// - [scc_list]: verified SCC member tables from embedded `TerminationCert`s.
+///
+/// ## Returns
+/// `#ok(SccCompleteness)` or `#err(#toUncertifiedRecursiveScc(rep_func))`.
+verify_recursive_scc_completeness(module: ZirModule, scc_list: [VerifiedSccMembers]) -> SccCompleteRes {
+  fc = module.funcs.len;
+  if fc == 0 { #ok(SccCompleteness(has_unresolved_indirect: false)) } else {
+    lw = run_lambda_walk(module);
+    total = fc + lw.metas.len;
+    def_fn = zir_empty_func();
+    def_m = LambdaMeta(body: 0, owner: 0, param_count: 0);
+    s0 = CallGraphScan(
+      gb: digraph_builder_with_nodes(total),
+      has_self_edge: fill_bools(total, false),
+      has_unresolved_indirect: false,
+    );
+    s1 = loop fid {
+      initial .cur = s0;
+      while fid < fc;
+      fn_ = module.funcs[fid] else #outOfBounds -> def_fn;
+      cur' = scan_call_region(module, lw, cur, fid, fn_.body);
+    }.cur;
+    s2 = loop li {
+      initial .cur = s1;
+      while li < lw.metas.len;
+      m = lw.metas[li] else #outOfBounds -> def_m;
+      cur' = scan_call_region(module, lw, cur, fc + li, m.body);
+    }.cur;
+    comps = tarjan_scc(digraph_builder_build(s2.gb)).components;
+    empty_c: [NodeId] = [];
+    chk = loop ci {
+      initial .bad_rep = -1;
+      while ci < comps.len && bad_rep < 0;
+      comp: [NodeId] = comps[ci] else #outOfBounds -> empty_c;
+      v0 = (comp[0] else #outOfBounds -> node_id(0)).raw;
+      is_rec = comp.len > 1 || comp.len == 1 && get_bool(s2.has_self_edge, v0, false);
+      if is_rec && !comp_is_covered(comp, fc, scc_list) {
+        rep = loop k {
+          initial .r = -1;
+          while k < comp.len && r < 0;
+          v = (comp[k] else #outOfBounds -> node_id(fc)).raw;
+          if v < fc {
+            r' = v;
+          };
+        }.r;
+        bad_rep' = if rep >= 0 { rep } else { (lw.metas[v0 - fc] else #outOfBounds -> def_m).owner };
+      };
+    }.bad_rep;
+    if chk >= 0 { #err(#toUncertifiedRecursiveScc(chk)) } else {
+      #ok(SccCompleteness(has_unresolved_indirect: s2.has_unresolved_indirect))
+    }
+  }
+}

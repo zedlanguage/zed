@@ -1,0 +1,213 @@
+//! Forged `#unique` alias audits of fused `Theta` slots and function results.
+//!
+//! Mirrors: crates/zed-verify/src/fuse_check/audit.rs
+//!
+//! Mirrors `check_forged_unique_aliases` and `check_theta_slot_aliases` from
+//! `crates/zed-verify/src/fuse_check/audit.rs`.
+
+import ds.id.{fill_ints, set_int};
+
+import verify.fuse_check.error.{FuseCheckError};
+
+import verify.fuse_check.index_base.{gamma_brs, node_outs};
+
+import verify.fuse_check.replay_base.{ReplayedFusion, ThetaSlots};
+
+import verify.fuse_check.zir_eq.{node_empty, region_empty};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir.{ZirModule};
+
+/// Rejects `#unique` aliases in [after] that the independent replay does not justify.
+///
+/// Mirrors `audit::check_forged_unique_aliases`: the declared fused `Theta` is checked against its own
+/// replayed slot flags (or the first entry when the declared node is not a replayed `Theta`), every other
+/// replayed `Theta` against its flags, and every function result against the replayed function result.
+///
+/// ## Params
+/// - [after]: Module after the step.
+/// - [replayed]: Independent [ReplayedFusion].
+/// - [fused_nid]: Declared fused `NodeId`.
+/// - [after_body]: Body `RegionId` of the fused `Theta` in [after].
+///
+/// ## Returns
+/// `#ok` or `#err(#forgedUniqueAlias(value))`.
+check_forged_unique_aliases(
+  after: ZirModule,
+  replayed: ReplayedFusion,
+  fused_nid: int,
+  after_body: int,
+) -> #ok | #err(FuseCheckError) {
+  branch_gamma = build_branch_gamma(after);
+  exp = replayed.expected_slot_unique;
+  // Entry for the declared node, falling back to the first entry.
+  pick = loop i {
+    initial found = -1;
+    while i < exp.len && found < 0;
+    e = exp[i] else #outOfBounds -> ThetaSlots(node: -1, slots: []);
+    found' = if e.node == fused_nid then i else -1;
+    found
+  };
+  pi = if pick >= 0 then pick else 0;
+  r0 = if exp.len > 0 {
+    e = exp[pi] else #outOfBounds -> ThetaSlots(node: -1, slots: []);
+    check_theta_slot_aliases(after, fused_nid, after_body, e.slots, branch_gamma)
+  } else { #ok };
+  if r0 is #err {
+    return r0;
+  };
+  r1 = loop i {
+    initial r: #ok | #err(FuseCheckError) = #ok;
+    while i < exp.len && r is #ok;
+    e = exp[i] else #outOfBounds -> ThetaSlots(node: -1, slots: []);
+    nd = if e.node >= 0 && e.node != fused_nid then (after.nodes[e.node]
+      else #outOfBounds -> node_empty()) else node_empty();
+    r' = match nd.kind {
+      #theta(body) -> check_theta_slot_aliases(after, e.node, body, e.slots, branch_gamma),
+      _ -> #ok,
+    };
+    r
+  };
+  if r1 is #err {
+    return r1;
+  };
+  loop fid {
+    initial r: #ok | #err(FuseCheckError) = #ok;
+    while fid < after.funcs.len && r is #ok;
+    r' = check_func_results(after, replayed.module, fid);
+    r
+  }
+}
+
+/// Maps each `Gamma` branch `RegionId` to its owning `Gamma` `NodeId` (`-1` when none).
+///
+/// ## Params
+/// - [after]: Module to index.
+///
+/// ## Returns
+/// Dense branch-to-`Gamma` table.
+local build_branch_gamma(after: ZirModule) -> [int] = loop nid {
+  initial bg = fill_ints(after.regions.len, -1);
+  while nid < after.nodes.len;
+  nd = after.nodes[nid] else #outOfBounds -> node_empty();
+  brs = match nd.kind { #gamma(branches) -> gamma_brs(after, branches), _ -> [] };
+  bg' = loop k {
+    initial t = bg;
+    while k < brs.len;
+    t' = set_int(t, get_int(brs, k, -1), nid);
+    t
+  };
+  bg
+};
+
+/// Rejects a result of function [fid] that is `#unique` in [after] but not in [replayed].
+///
+/// Functions or bodies missing on either side are skipped, as the Rust `continue` arms do.
+///
+/// ## Params
+/// - [after]: Module after the step.
+/// - [replayed]: Replayed module.
+/// - [fid]: `FuncId`.
+///
+/// ## Returns
+/// `#ok` or `#err(#forgedUniqueAlias(value))`.
+local check_func_results(after: ZirModule, replayed: ZirModule, fid: int) -> #ok | #err(FuseCheckError) {
+  af = after.funcs[fid] else #outOfBounds -> #none;
+  rf = replayed.funcs[fid] else #outOfBounds -> #none;
+  match af {
+    #none -> #ok,
+    a -> match rf {
+      #none -> #ok,
+      r -> if a.body < 0 || a.body >= after.regions.len || r.body < 0 || r.body >= replayed.regions.len {
+        #ok
+      } else {
+        ar = after.regions[a.body] else #outOfBounds -> region_empty();
+        rr = replayed.regions[r.body] else #outOfBounds -> region_empty();
+        loop i {
+          initial res: #ok | #err(FuseCheckError) = #ok;
+          while i < ar.results.len && i < rr.results.len && res is #ok;
+          av = get_int(ar.results, i, -1);
+          rv = get_int(rr.results, i, -1);
+          res' = if is_unique(after, av) && !is_unique(replayed, rv) { #err(#forgedUniqueAlias(av)) } else {
+            #ok
+          };
+          res
+        }
+      },
+    },
+  }
+}
+
+/// Checks the slot aliases of one fused `Theta` against the allowed slot flags.
+///
+/// Mirrors `audit::check_theta_slot_aliases`: body parameters and node outputs skip the induction slot;
+/// outputs of the enclosing `Gamma` (when the loop sits in a branch) are checked unshifted.
+///
+/// ## Params
+/// - [after]: Module after the step.
+/// - [fused_nid]: `Theta` `NodeId`.
+/// - [after_body]: Its body `RegionId`.
+/// - [allowed_slots]: Per-accumulator-slot `#unique` allowance.
+/// - [branch_gamma]: Branch-to-`Gamma` table.
+///
+/// ## Returns
+/// `#ok` or `#err(#forgedUniqueAlias(value))`.
+local check_theta_slot_aliases(
+  after: ZirModule,
+  fused_nid: int,
+  after_body: int,
+  allowed_slots: [bool],
+  branch_gamma: [int],
+) -> #ok | #err(FuseCheckError) {
+  params = if after_body >= 0 && after_body < after.regions.len {
+    reg = after.regions[after_body] else #outOfBounds -> region_empty();
+    reg.params
+  } else { [] };
+  r1 = check_vals(after, params, 1, allowed_slots);
+  if r1 is #err {
+    return r1;
+  };
+  r2 = check_vals(after, node_outs(after, fused_nid), 1, allowed_slots);
+  if r2 is #err {
+    return r2;
+  };
+  if fused_nid < 0 || fused_nid >= after.nodes.len {
+    return #ok;
+  };
+  nd = after.nodes[fused_nid] else #outOfBounds -> node_empty();
+  gamma_nid = get_int(branch_gamma, nd.region, -1);
+  if gamma_nid >= 0 { check_vals(after, node_outs(after, gamma_nid), 0, allowed_slots) } else { #ok }
+}
+
+/// Rejects a value of `vals[skip..]` that is `#unique` where its zipped slot flag disallows it.
+///
+/// ## Params
+/// - [m]: Owning module.
+/// - [vals]: Candidate `ValueId`s.
+/// - [skip]: Leading values to skip.
+/// - [allowed]: Per-slot allowance, zipped with `vals[skip..]`.
+///
+/// ## Returns
+/// `#ok` or `#err(#forgedUniqueAlias(value))`.
+local check_vals(m: ZirModule, vals: [int], skip: int, allowed: [bool]) -> #ok
+  | #err(FuseCheckError) = loop i {
+  initial r: #ok | #err(FuseCheckError) = #ok;
+  while skip + i < vals.len && i < allowed.len && r is #ok;
+  vid = get_int(vals, skip + i, -1);
+  r' = if !get_bool(allowed, i, true) && is_unique(m, vid) { #err(#forgedUniqueAlias(vid)) } else { #ok };
+  r
+};
+
+/// `true` iff [vid] has an edge fact whose alias class is `#unique`.
+///
+/// ## Params
+/// - [m]: Owning module.
+/// - [vid]: `ValueId`.
+///
+/// ## Returns
+/// `#unique` membership.
+local is_unique(m: ZirModule, vid: int) -> bool {
+  f = if vid >= 0 then (m.edge_facts[vid] else #outOfBounds -> #none) else #none;
+  match f { #none -> false, x -> x.alias is #unique }
+}

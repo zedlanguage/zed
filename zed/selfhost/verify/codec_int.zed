@@ -1,0 +1,331 @@
+//! Low-level exact-integer, signed little-endian two's-complement, array comparison, live [Rat] conversion,
+//! and iterative-stack [Hasher] framing utilities shared across the verification crate.
+//!
+//! Mirrors: crates/zed-verify/src/codec.rs (signed-LE minimal encoding/decoding, byte framing, and exact
+//! arithmetic helpers backed by live `hash.hasher`, `num.rat`, `zir.arr`, and `zir.bytes` with zero shadow
+//! types).
+
+import hash.hasher.{Hasher};
+
+import num.error.{Ord};
+
+import num.int.{int_from_zed, int_to_zed};
+
+import num.rat.{Rat, rat_ceil, rat_cmp, rat_den, rat_floor, rat_from_int, rat_new, rat_num, rat_zero};
+
+import zir.arr.{get_int};
+
+import zir.bytes.{int_to_le_bytes};
+
+/// Result of exact Euclidean division returning `(quot, rem)` with `0 <= rem < |divisor|`.
+///
+/// ## Fields
+/// - [quot]: Euclidean quotient.
+/// - [rem]: Non-negative remainder.
+struct DivRem { quot: int, rem: int }
+
+/// Returns the absolute value `|x|` of [x].
+int_abs(x: int) -> int = if x < 0 then -x else x;
+
+/// Returns `-1`, `0`, or `1` according to the sign of [x].
+int_sign(x: int) -> int = if x < 0 then -1 else if x > 0 then 1 else 0;
+
+/// Returns `-1`, `0`, or `1` comparing [a] against [b].
+int_cmp(a: int, b: int) -> int = if a < b then -1 else if a > b then 1 else 0;
+
+/// Returns the smaller of [a] and [b].
+int_min(a: int, b: int) -> int = if a < b then a else b;
+
+/// Returns the larger of [a] and [b].
+int_max(a: int, b: int) -> int = if a > b then a else b;
+
+/// Exact mathematical floor division $\lfloor a / b \rfloor$ for any nonzero [b].
+int_div_floor(a: int, b: int) -> int | #divByZero {
+  if b == 0 { #divByZero } else {
+    num = if b < 0 then -a else a;
+    den = if b < 0 then -b else b;
+    num div den else #divByZero -> #divByZero
+  }
+}
+
+/// Exact mathematical ceiling division $\lceil a / b \rceil$ for any nonzero [b].
+int_div_ceil(a: int, b: int) -> int | #divByZero {
+  if b == 0 { #divByZero } else {
+    q = int_div_floor(-a, b) else #divByZero -> #divByZero;
+    -q
+  }
+}
+
+/// Exact Euclidean division returning `(q, r)` with `a = q * b + r` and `0 <= r < |b|`.
+int_div_rem_euclid(a: int, b: int) -> DivRem | #divByZero {
+  if b == 0 { #divByZero } else {
+    abs_b = int_abs(b);
+    q_pos = a div abs_b else #divByZero -> 0;
+    rem = a - q_pos * abs_b;
+    quot = if b < 0 then -q_pos else q_pos;
+    DivRem(quot:, rem:)
+  }
+}
+
+/// Exact non-negative greatest common divisor (`gcd(0, 0) == 0`).
+int_gcd(a: int, b: int) -> int {
+  loop {
+    initial .x = int_abs(a);
+    initial y = int_abs(b);
+    while y != 0;
+    r = x mod y else #divByZero -> 0;
+    x' = y;
+    y' = r;
+  }.x
+}
+
+/// Exact non-negative least common multiple (`0` whenever either argument is `0`).
+int_lcm(a: int, b: int) -> int {
+  if a == 0 || b == 0 { 0 } else {
+    g = int_gcd(a, b);
+    q = int_abs(a) div g else #divByZero -> 0;
+    q * int_abs(b)
+  }
+}
+
+/// Computes `base^exp` for non-negative integer [exp] by iterative binary squaring.
+int_pow(base: int, exp: int) -> int {
+  if exp <= 0 { 1 } else {
+    loop {
+      initial .acc = 1;
+      initial cur = base;
+      initial e = exp;
+      while e > 0;
+      if bitAnd(e, 1) != 0 {
+        acc' = acc * cur;
+      };
+      cur' = cur * cur;
+      e' = shr(e, 1);
+    }.acc
+  }
+}
+
+/// Returns the bit length of `|x|` (`0` for `x == 0`, else $\lfloor \log_2 |x| \rfloor + 1$).
+int_bit_len(x: int) -> int {
+  mag = int_abs(x);
+  if mag == 0 { 0 } else {
+    loop {
+      initial v = mag;
+      initial .bits = 0;
+      while v > 0;
+      v' = shr(v, 1);
+      bits' = bits + 1;
+    }.bits
+  }
+}
+
+/// Shifts [x] left by non-negative [bits] using repeated 60-bit chunks to stay total for arbitrary widths.
+safe_shl(x: int, bits: int) -> int {
+  if bits <= 0 || x == 0 { x } else {
+    loop {
+      initial .acc = x;
+      initial rem = bits;
+      while rem > 0;
+      step = if rem > 60 then 60 else if rem < 0 then 0 else rem;
+      acc' = shl(acc, step);
+      rem' = rem - step;
+    }.acc
+  }
+}
+
+/// Shifts non-negative [x] right by non-negative [bits] using repeated 60-bit chunks.
+safe_shr(x: int, bits: int) -> int {
+  if bits <= 0 || x == 0 { x } else {
+    loop {
+      initial .acc = x;
+      initial rem = bits;
+      while rem > 0 && acc != 0;
+      step = if rem > 60 then 60 else if rem < 0 then 0 else rem;
+      acc' = shr(acc, step);
+      rem' = rem - step;
+    }.acc
+  }
+}
+
+/// Returns `true` when the top byte of a little-endian signed two's-complement slice is redundant.
+int_is_redundant_top(bytes: [int]) -> bool {
+  n = bytes.len;
+  if n == 0 { false } else if n == 1 { get_int(bytes, 0, -1) == 0 } else {
+    below = get_int(bytes, n - 2, 0);
+    top = get_int(bytes, n - 1, 0);
+    below_neg = bitAnd(below, 128) != 0;
+    top == 0 && !below_neg || top == 255 && below_neg
+  }
+}
+
+/// Encodes [value] as a minimal little-endian two's-complement byte array (`0 -> []`).
+int_to_signed_le_minimal(value: int) -> [int] {
+  if value == 0 { [] } else {
+    loop {
+      initial rem = value;
+      initial .out: [int] = [];
+      initial done = false;
+      while !done;
+      b = bitAnd(rem, 255);
+      next_rem = (rem - b) div 256;
+      sign_bit = bitAnd(b, 128) != 0;
+      out' = out.push(b);
+      rem' = next_rem;
+      if next_rem == 0 && !sign_bit || next_rem == -1 && sign_bit {
+        done' = true;
+      };
+    }.out
+  }
+}
+
+/// Decodes a little-endian signed two's-complement byte array (`[] -> 0`).
+int_from_signed_le(bytes: [int]) -> int {
+  n = bytes.len;
+  if n == 0 { 0 } else {
+    mag = loop i {
+      initial .acc = 0;
+      while i < n;
+      b = bitAnd(get_int(bytes, i, 0), 255);
+      acc' = acc + safe_shl(b, i * 8);
+    }.acc;
+    top = bitAnd(get_int(bytes, n - 1, 0), 255);
+    if bitAnd(top, 128) != 0 then mag - safe_shl(1, n * 8) else mag
+  }
+}
+
+/// Checks element-wise equality of two `[int]` arrays.
+arr_eq_int(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < a.len && eq;
+      if get_int(a, i, 0) != get_int(b, i, 0) {
+        eq' = false;
+      };
+    }.eq
+  }
+}
+
+/// Lexicographically compares two `[int]` arrays, returning `-1`, `0`, or `1`.
+arr_cmp_int(a: [int], b: [int]) -> int {
+  lim = int_min(a.len, b.len);
+  diff = loop i {
+    initial .cmp = 0;
+    while i < lim && cmp == 0;
+    va = get_int(a, i, 0);
+    vb = get_int(b, i, 0);
+    if va < vb {
+      cmp' = -1;
+    } else if va > vb {
+      cmp' = 1;
+    };
+  }.cmp;
+  if diff != 0 then diff else int_cmp(a.len, b.len)
+}
+
+/// Returns `true` iff [xs] is strictly ascending (`xs[i] < xs[i + 1]` for all `i`).
+arr_is_strictly_ascending(xs: [int]) -> bool {
+  loop i {
+    initial .ok = true;
+    while i + 1 < xs.len && ok;
+    if get_int(xs, i, 0) >= get_int(xs, i + 1, 0) {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Lexicographically compares two UTF-8 strings by raw byte values (`-1`, `0`, or `1`).
+str_cmp(a: Utf8String, b: Utf8String) -> int {
+  lim = int_min(a.byte_len, b.byte_len);
+  diff = loop i {
+    initial .cmp = 0;
+    while i < lim && cmp == 0;
+    ba = a.byte_at(i) else #outOfBounds -> 0;
+    bb = b.byte_at(i) else #outOfBounds -> 0;
+    if ba < bb {
+      cmp' = -1;
+    } else if ba > bb {
+      cmp' = 1;
+    };
+  }.cmp;
+  if diff != 0 then diff else int_cmp(a.byte_len, b.byte_len)
+}
+
+/// Encodes an unsigned 16-bit integer as 2 little-endian bytes.
+u16_to_le_bytes(v: int) -> [int] = int_to_le_bytes(v, 2);
+
+/// Encodes an unsigned 32-bit integer as 4 little-endian bytes.
+u32_to_le_bytes(v: int) -> [int] = int_to_le_bytes(v, 4);
+
+/// Encodes an unsigned 64-bit integer as 8 little-endian bytes.
+u64_to_le_bytes(v: int) -> [int] = int_to_le_bytes(v, 8);
+
+/// Appends [width] little-endian bytes of [val] onto [buf].
+push_le_bytes(buf: [int], val: int, width: int) -> [int] {
+  loop i {
+    initial .out = buf;
+    initial cur = val;
+    while i < width;
+    out' = out.push(bitAnd(cur, 255));
+    cur' = shr(cur, 8);
+  }.out
+}
+
+/// Begins a length-framed slice header (`KIND_SLICE = 0x0c` + 8-byte LE [len]) on a live [Hasher].
+hasher_begin_slice(h: Hasher, len: int) -> Hasher = Hasher(
+  inner: h.inner.update(push_le_bytes([12], len, 8)),
+);
+
+/// Writes an `Option::None` frame marker (`KIND_OPTION = 0x0d, 0`) onto a live [Hasher].
+hasher_write_option_none(h: Hasher) -> Hasher = Hasher(inner: h.inner.update([13, 0]));
+
+/// Writes an `Option::Some` opening marker (`KIND_OPTION = 0x0d, 1`) onto a live [Hasher].
+hasher_begin_option_some(h: Hasher) -> Hasher = Hasher(inner: h.inner.update([13, 1]));
+
+/// Writes an enum variant opening marker (`KIND_VARIANT = 0x0e`, [tag]) onto a live [Hasher].
+hasher_begin_variant(h: Hasher, tag: int) -> Hasher = Hasher(inner: h.inner.update([14, bitAnd(tag, 255)]));
+
+/// Writes the closing frame marker (`KIND_END = 0x0f`) onto a live [Hasher].
+hasher_write_end(h: Hasher) -> Hasher = Hasher(inner: h.inner.update([15]));
+
+/// Converts a live [Ord] value to `-1`, `0`, or `1`.
+ord_to_int(o: Ord) -> int = match o { #lt -> -1, #eq -> 0, #gt -> 1 };
+
+/// Constructs a live [Rat] from native Zed integer [n] (`n / 1`).
+rat_from_zed(n: int) -> Rat = rat_from_int(int_from_zed(n));
+
+/// Constructs a live reduced [Rat] from native Zed integers `(num, den)`, or `#divByZero`.
+rat_new_zed(num: int, den: int) -> Rat | #divByZero {
+  if den == 0 { #divByZero } else {
+    rat_new(int_from_zed(num), int_from_zed(den))
+      else (#divByZero
+      | #nonPositiveModulus
+      | #negativeExponent
+      | #negativeRoot
+      | #nonPositiveDegree
+      | #exponentOverflow
+      | #modulusOverflow
+      | #invalidFloat) -> rat_zero()
+  }
+}
+
+/// Returns the canonical numerator of live [Rat] [r] as a native Zed `int`.
+rat_num_zed(r: Rat) -> int = int_to_zed(rat_num(r));
+
+/// Returns the strictly positive canonical denominator of live [Rat] [r] as a native Zed `int`.
+rat_den_zed(r: Rat) -> int = int_to_zed(rat_den(r));
+
+/// Compares two live [Rat] values returning `-1`, `0`, or `1`.
+rat_cmp_int(a: Rat, b: Rat) -> int = ord_to_int(rat_cmp(a, b));
+
+/// Returns the smaller of two live [Rat] values.
+rat_min(a: Rat, b: Rat) -> Rat = if rat_cmp_int(a, b) <= 0 then a else b;
+
+/// Returns the larger of two live [Rat] values.
+rat_max(a: Rat, b: Rat) -> Rat = if rat_cmp_int(a, b) >= 0 then a else b;
+
+/// Returns $\lfloor r \rfloor$ as a native Zed `int`.
+rat_floor_zed(r: Rat) -> int = int_to_zed(rat_floor(r));
+
+/// Returns $\lceil r \rceil$ as a native Zed `int`.
+rat_ceil_zed(r: Rat) -> int = int_to_zed(rat_ceil(r));

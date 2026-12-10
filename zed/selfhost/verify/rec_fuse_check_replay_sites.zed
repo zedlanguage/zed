@@ -1,0 +1,305 @@
+//! Batch site verification, caller-order prefix indexing, and per-site dispatch emitter for
+//! `verify.rec_fuse_check_replay`.
+//!
+//! Mirrors: crates/zed-verify/src/rec_fuse_check_replay.rs
+
+import verify.rec_fuse_check_builder.{
+  VerifyCloneScratch,
+  VerifyEmitter,
+  emitter_emit_prim,
+  emitter_map_val,
+  scratch_set_n,
+  scratch_set_v,
+};
+
+import verify.rec_fuse_check_codec.{default_rec_fuse_step};
+
+import verify.rec_fuse_check_emit.{
+  edge_fact_or_default,
+  node_outputs_or_empty,
+  node_span_or_synth,
+  topo_nodes,
+};
+
+import verify.rec_fuse_check_emit_deforest.{emit_deforested_theta};
+
+import verify.rec_fuse_check_emit_rec.{emit_fused_trmc_stage};
+
+import verify.rec_fuse_check_emit_stream.{emit_fused_stream_theta};
+
+import verify.rec_fuse_check_precond.{
+  CallerOrder,
+  DeforestPlan,
+  PrecondCtx,
+  TrmcStagePlan,
+  classify_node_subtree_effect,
+};
+
+import verify.rec_fuse_check_precond_prim.{OptNodeId};
+
+import verify.rec_fuse_check_precond_rec.{verify_deforest_precond};
+
+import verify.rec_fuse_check_precond_reindex.{ReindexMapPlan, verify_reindex_map_precond};
+
+import verify.rec_fuse_check_precond_stream.{ThetaStreamPlan, verify_theta_stream_precond};
+
+import verify.rec_fuse_check_precond_trmc.{verify_trmc_stage_precond};
+
+import verify.rec_fuse_check_types.{
+  ContainerFuseSubKind,
+  RecFuseCheckError,
+  RecFuseStep,
+  RecFuseWitness,
+  err_witness,
+  rec_fuse_kind_eq,
+  rec_fuse_witness_kind,
+};
+
+import zir.arr.{get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+/// Verified rewrite plan payload for one site in a same-caller batch.
+///
+/// Mirrors `rec_fuse_check_replay::SiteKind`.
+type SiteKind = #siteDeforest(DeforestPlan)
+  | #siteTrmcStage(TrmcStagePlan)
+  | #siteThetaStream(ThetaStreamPlan)
+  | #siteReindexMap(ReindexMapPlan);
+
+/// One verified rewrite site inside a same-caller batch.
+///
+/// Mirrors `rec_fuse_check_replay::SiteEntry`.
+struct SiteEntry {
+  caller_func: FuncId,
+  caller_region: RegionId,
+  kind: SiteKind,
+  replace_node: NodeId,
+  expected_handle: NodeId,
+  mismatch_reason: Utf8String,
+}
+
+/// Verified plans and node-replacement tables for a non-empty same-caller batch.
+struct BatchPlans {
+  sites: [SiteEntry],
+  skip_nodes: Set(NodeId),
+  replace_map: Map(NodeId, int),
+  dropped_remaps: [NodeId],
+}
+
+/// Verified result of one rewrite site plus its skipped nodes and optional dropped remap.
+local struct OneSiteOut { entry: SiteEntry, skip_nodes: [NodeId], drop_remap: OptNodeId }
+
+/// Precomputes the `O(1)` node-position map and non-`TotalPure` prefix-sum index for [caller_region].
+///
+/// Mirrors `rec_fuse_check_replay::build_caller_order`.
+build_caller_order(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  func_impure: [bool],
+  caller_region: RegionId,
+) -> CallerOrder {
+  order = topo_nodes(region_orders, caller_region);
+  built = loop i {
+    initial .pos: Map(NodeId, int) = Map();
+    initial .prefix: [int] = [0];
+    initial non_total = 0;
+    while i < order.len;
+    nid = get_int(order, i, -1);
+    pos' = pos.set(nid, i);
+    is_tot = match classify_node_subtree_effect(m, func_impure, nid, #none, []) {
+      #ok(#totalPure) -> true,
+      _ -> false,
+    };
+    nt1 = if is_tot then non_total else non_total + 1;
+    non_total' = nt1;
+    prefix' = prefix.push(nt1);
+  };
+  CallerOrder(pos: built.pos, non_total_prefix: built.prefix)
+}
+
+/// Verifies one container fusion site (`#thetaStreamToFold` or `#reindexMapFold`).
+local verify_container_site(
+  ctx: PrecondCtx,
+  witness: RecFuseWitness,
+  sub_kind: ContainerFuseSubKind,
+  fused_node: NodeId,
+  step_index: int,
+) -> #ok(OneSiteOut) | #err(RecFuseCheckError) = match sub_kind {
+  #thetaStreamToFold -> match verify_theta_stream_precond(ctx, witness, step_index) {
+    #err(e) -> #err(e),
+    #ok(plan) -> #ok(
+      OneSiteOut(
+        entry: SiteEntry(
+          caller_func: plan.caller_func,
+          caller_region: plan.caller_region,
+          replace_node: plan.cons_gamma,
+          kind: #siteThetaStream(plan),
+          expected_handle: fused_node,
+          mismatch_reason: "witness fused_node does not match replayed node handle",
+        ),
+        skip_nodes: [plan.arr_init_node, plan.prod_theta, plan.len_node, plan.guard_cmp_node],
+        drop_remap: #none,
+      ),
+    ),
+  },
+  #reindexMapFold -> match verify_reindex_map_precond(ctx, witness, step_index) {
+    #err(e) -> #err(e),
+    #ok(plan) -> {
+      skips: [NodeId] = match plan.drop_key_fn_node {
+        #some(kf) -> [plan.reindex_node, kf],
+        #none -> [plan.reindex_node],
+      };
+      #ok(
+        OneSiteOut(
+          entry: SiteEntry(
+            caller_func: plan.caller_func,
+            caller_region: plan.caller_region,
+            replace_node: plan.map_vals_node,
+            kind: #siteReindexMap(plan),
+            expected_handle: fused_node,
+            mismatch_reason: "witness fused_node does not match replayed node handle",
+          ),
+          skip_nodes: skips,
+          drop_remap: #some(plan.reindex_node),
+        ),
+      )
+    },
+  },
+};
+
+/// Verifies one step's witness and returns its [SiteEntry], skipped nodes, and dropped remap.
+local verify_one_site(ctx: PrecondCtx, witness: RecFuseWitness, step_index: int) -> #ok(OneSiteOut)
+  | #err(RecFuseCheckError) = match witness {
+  #witDeforest(w) -> match verify_deforest_precond(ctx, witness, step_index) {
+    #err(e) -> #err(e),
+    #ok(plan) -> #ok(
+      OneSiteOut(
+        entry: SiteEntry(
+          caller_func: plan.caller_func,
+          caller_region: plan.caller_region,
+          replace_node: plan.cons_call,
+          kind: #siteDeforest(plan),
+          expected_handle: w.fused_theta,
+          mismatch_reason: "witness fused_theta does not match replayed Theta handle",
+        ),
+        skip_nodes: [plan.prod_call],
+        drop_remap: #none,
+      ),
+    ),
+  },
+  #witTrmcStage(w) -> match verify_trmc_stage_precond(ctx, witness, step_index) {
+    #err(e) -> #err(e),
+    #ok(plan) -> #ok(
+      OneSiteOut(
+        entry: SiteEntry(
+          caller_func: plan.caller_func,
+          caller_region: plan.caller_region,
+          replace_node: plan.stage2_call,
+          kind: #siteTrmcStage(plan),
+          expected_handle: w.fused_theta,
+          mismatch_reason: "witness fused_theta does not match replayed TRMC Theta handle",
+        ),
+        skip_nodes: [plan.stage1_call],
+        drop_remap: #none,
+      ),
+    ),
+  },
+  #witContainer(w) -> verify_container_site(ctx, witness, w.sub_kind, w.fused_node, step_index),
+};
+
+/// Verifies all sites in same-caller [batch] and rejects any overlapping skip/replace nodes.
+///
+/// Mirrors `rec_fuse_check_replay::verify_batch_plans`.
+verify_batch_plans(ctx: PrecondCtx, batch: [RecFuseStep], start_idx: int) -> #ok(BatchPlans)
+  | #err(RecFuseCheckError) {
+  def_s = default_rec_fuse_step();
+  res = loop j {
+    initial .sites: [SiteEntry] = [];
+    initial .skip_nodes: Set(NodeId) = Set();
+    initial .replace_map: Map(NodeId, int) = Map();
+    initial .dropped_remaps: [NodeId] = [];
+    initial .err_v: #none | #some(RecFuseCheckError) = #none;
+    while j < batch.len && err_v is #none;
+    step_index = start_idx + j;
+    step = batch[j] else #outOfBounds -> def_s;
+    if !rec_fuse_kind_eq(step.kind, rec_fuse_witness_kind(step.witness)) {
+      err_v' = #some(err_witness(step_index, "RecFuseStep.kind disagrees with RecFuseWitness variant"));
+    } else {
+      match verify_one_site(ctx, step.witness, step_index) {
+        #err(e) -> {
+          err_v' = #some(e);
+        },
+        #ok(one) -> {
+          add_sk = loop si {
+            initial .sk = skip_nodes;
+            initial .ok = true;
+            while si < one.skip_nodes.len && ok;
+            sn = get_int(one.skip_nodes, si, -1);
+            if sk.contains(sn) || replace_map.contains(sn) {
+              ok' = false;
+            } else {
+              sk' = sk.insert(sn);
+            };
+          };
+          rn = one.entry.replace_node;
+          if !add_sk.ok || add_sk.sk.contains(rn) || replace_map.contains(rn) {
+            err_v' = #some(err_witness(step_index, "overlapping rewrite nodes within same-caller batch"));
+          } else {
+            skip_nodes' = add_sk.sk;
+            replace_map' = replace_map.set(rn, j);
+            dropped_remaps' = match one.drop_remap {
+              #some(dr) -> dropped_remaps.push(dr),
+              #none -> dropped_remaps,
+            };
+            sites' = sites.push(one.entry);
+          };
+        },
+      };
+    };
+  };
+  match res.err_v {
+    #some(e) -> #err(e),
+    #none -> #ok(
+      BatchPlans(
+        sites: res.sites,
+        skip_nodes: res.skip_nodes,
+        replace_map: res.replace_map,
+        dropped_remaps: res.dropped_remaps,
+      ),
+    ),
+  }
+}
+
+/// Emits the replayed RVSDG replacement for one verified [SiteKind] into [dst_r].
+///
+/// Mirrors `rec_fuse_check_replay::emit_site`.
+emit_site(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  em: VerifyEmitter,
+  dst_r: RegionId,
+  kind: SiteKind,
+  sc: VerifyCloneScratch,
+) -> (VerifyEmitter, NodeId, VerifyCloneScratch) = match kind {
+  #siteDeforest(plan) -> emit_deforested_theta(m, region_orders, em, dst_r, plan, sc),
+  #siteTrmcStage(plan) -> emit_fused_trmc_stage(m, region_orders, em, dst_r, plan, sc),
+  #siteThetaStream(plan) -> emit_fused_stream_theta(m, region_orders, em, dst_r, plan, sc),
+  #siteReindexMap(plan) -> {
+    nid = plan.map_vals_node;
+    (e1, src_mapped) = emitter_map_val(em, sc.vmap, plan.src_map_val);
+    outs = node_outputs_or_empty(m, nid);
+    has_out = outs.len > 0;
+    orig_out = get_int(outs, 0, -1);
+    out_fact = if has_out then edge_fact_or_default(m, orig_out) else edge_fact_unknown();
+    sp = node_span_or_synth(m, nid);
+    (e2, nn, nv) = emitter_emit_prim(e1, dst_r, #mapValues, [src_mapped], out_fact, sp);
+    sc1 = scratch_set_n(sc, nid, nn);
+    sc2 = if has_out then scratch_set_v(sc1, orig_out, nv) else sc1;
+    (e2, nn, sc2)
+  },
+};

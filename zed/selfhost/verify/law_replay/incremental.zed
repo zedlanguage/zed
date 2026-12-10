@@ -1,0 +1,311 @@
+//! Persistent `O((n + s) log n)` incremental algebraic law certificate replay facade and step driver.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/incremental.rs
+//!
+//! Combines `verify.law_replay.incremental_state`, `incremental_validate`, `incremental_commit`, and
+//! `dispatch` to expose `apply_law_step`, `apply_step`, `verify_law_cert_incremental`, and the complete
+//! `IncrementalReplayState` lifecycle API in a strictly acyclic module DAG.
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import intern.interner.{StringInterner};
+
+import verify.cert.{
+  DomainFactKind,
+  LawJust,
+  LinearWitness,
+  RewriteStep,
+  VerifyCert,
+  step_justification_law_parts,
+  step_justification_rule,
+};
+
+import verify.domain_fact.{DomainFactRes};
+
+import verify.grade.{Grade};
+
+import verify.law_replay.dispatch.{check_linear_obligations, dispatch_law};
+
+import verify.law_replay.error.{LawReplayContext, LawReplayError};
+
+import verify.law_replay.incremental_commit.{commit_batch};
+
+import verify.law_replay.incremental_state.{
+  IncrementalReplayState,
+  MaterializeOut,
+  incremental_state_finish,
+  incremental_state_finish_and_materialize,
+  incremental_state_from_owned,
+  incremental_state_materialize_compacted,
+  incremental_state_new,
+  incremental_state_sync_dirty_regions,
+  incremental_state_verify_domain_fact,
+};
+
+import verify.law_replay.incremental_validate.{translate_matched_inc};
+
+import verify.law_replay.index_batch.{replay_batch_first_uncovered, replay_batch_new};
+
+import zir.ir.{ZirModule};
+
+/// Builds the initial $O(V + E)$ persistent replay state from a validated [before] module.
+///
+/// Mirrors `IncrementalReplayState::new`.
+///
+/// ## Params
+/// - [before]: Validated pre-replay [ZirModule].
+/// - [before_hash]: Validated α-invariant [Digest] of [before].
+/// - [interner]: Symbol [StringInterner].
+///
+/// ## Returns
+/// Initialized [IncrementalReplayState] with `use_raw_ids = true`.
+incremental_new(
+  before: ZirModule,
+  before_hash: Digest,
+  interner: StringInterner,
+) -> IncrementalReplayState = incremental_state_new(before, before_hash, interner);
+
+/// Builds persistent [IncrementalReplayState] from an owned [ZirModule] and its validated digest.
+///
+/// Mirrors `IncrementalReplayState::from_owned`.
+///
+/// ## Params
+/// - [m]: Validated [ZirModule].
+/// - [before_hash]: Validated α-invariant [Digest] of [m].
+/// - [interner]: Symbol [StringInterner].
+/// - [use_raw_ids]: `true` for initial step-0 raw IDs, `false` after compaction rebuilds.
+///
+/// ## Returns
+/// Initialized [IncrementalReplayState].
+incremental_from_owned(
+  m: ZirModule,
+  before_hash: Digest,
+  interner: StringInterner,
+  use_raw_ids: bool,
+) -> IncrementalReplayState = incremental_state_from_owned(m, before_hash, interner, use_raw_ids);
+
+/// Flushes every dirty region's ordered live node list from `st.node_tree` back into `st.module.regions`.
+///
+/// Mirrors `IncrementalReplayState::sync_all_dirty_regions`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+///
+/// ## Returns
+/// Updated [IncrementalReplayState] with all dirty region flags cleared.
+incremental_sync_dirty_regions(
+  st: IncrementalReplayState,
+) -> IncrementalReplayState = incremental_state_sync_dirty_regions(st);
+
+/// Materializes a dense compacted [ZirModule] after flushing dirty regions.
+///
+/// Mirrors `IncrementalReplayState::materialize_compacted`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+///
+/// ## Returns
+/// [MaterializeOut] carrying synced state and dense compacted module.
+incremental_materialize_compacted(
+  st: IncrementalReplayState,
+) -> MaterializeOut = incremental_state_materialize_compacted(st);
+
+/// Finalizes any deferred digest and returns both updated state and dense compacted module.
+///
+/// Mirrors `IncrementalReplayState::finish_and_materialize`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [expected]: Expected final α-invariant module [Digest].
+/// - [n_steps]: Total certificate step count.
+/// - [interner]: Symbol [StringInterner].
+///
+/// ## Returns
+/// `#ok(MaterializeOut)` or `#err(LawReplayError)`.
+incremental_finish_and_materialize(
+  st: IncrementalReplayState,
+  expected: Digest,
+  n_steps: int,
+  interner: StringInterner,
+) -> #ok(MaterializeOut) | #err(LawReplayError) = incremental_state_finish_and_materialize(
+  st,
+  expected,
+  n_steps,
+  interner,
+);
+
+/// Finalizes deferred-digest replay by compacting once, validating, and verifying [expected].
+///
+/// Mirrors `IncrementalReplayState::finish`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [expected]: Expected final α-invariant module [Digest].
+/// - [n_steps]: Total certificate step count.
+/// - [interner]: Symbol [StringInterner].
+///
+/// ## Returns
+/// `#ok(IncrementalReplayState)` or `#err(LawReplayError)`.
+incremental_finish(
+  st: IncrementalReplayState,
+  expected: Digest,
+  n_steps: int,
+  interner: StringInterner,
+) -> #ok(IncrementalReplayState) | #err(LawReplayError) = incremental_state_finish(
+  st,
+  expected,
+  n_steps,
+  interner,
+);
+
+/// Verifies a `#justDomainFact` step against [st] in $O(|\text{matched}| \log n)$ time.
+///
+/// Mirrors `IncrementalReplayState::verify_domain_fact`.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [step]: Certificate [RewriteStep].
+/// - [kind]: Declared [DomainFactKind].
+/// - [witness]: Embedded [LinearWitness].
+/// - [step_idx]: Zero-based step index.
+///
+/// ## Returns
+/// [DomainFactRes] (`#ok` or `#err(DomainFactError)`).
+incremental_verify_domain_fact(
+  st: IncrementalReplayState,
+  step: RewriteStep,
+  kind: DomainFactKind,
+  witness: LinearWitness,
+  step_idx: int,
+) -> DomainFactRes = incremental_state_verify_domain_fact(st, step, kind, witness, step_idx);
+
+/// Replays one `#justLaw` or `#justLawMulti` step incrementally in-place over [st].
+///
+/// Mirrors `IncrementalReplayState::apply_law_step` 1-to-1: translates matched IDs through `Fenwick` +
+/// `RegionNodeTree`, dispatches the matched law, verifies full coverage and Farkas witnesses, commits via
+/// Tier-1/2/deferred/3, and checks the post-step digest when not deferred.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [step]: Certificate [RewriteStep].
+/// - [step_idx]: Zero-based step index.
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: Policy [LawReplayContext].
+///
+/// ## Returns
+/// `#ok(updated_state)` or `#err(LawReplayError)`.
+apply_law_step(
+  st: IncrementalReplayState,
+  step: RewriteStep,
+  step_idx: int,
+  interner: StringInterner,
+  ctx: LawReplayContext,
+) -> #ok(IncrementalReplayState) | #err(LawReplayError) = match step_justification_law_parts(
+  step.justification,
+) {
+  #none -> #err(#unsupportedJustification(step_idx, step_justification_rule(step.justification))),
+  #some(parts) -> match translate_matched_inc(
+    st.module,
+    st.use_raw_ids,
+    st.fenwick,
+    st.bfs_regions,
+    st.node_tree,
+    step.matched,
+    step_idx,
+  ) {
+    #err(e) -> #err(e),
+    #ok(tr) -> {
+      batch0 = replay_batch_new(st.module, tr.compact, tr.nodes, tr.ranks);
+      dispatched = dispatch_law(parts.law_id, st.module, st.idx, interner, ctx, batch0);
+      match replay_batch_first_uncovered(dispatched.batch) {
+        #some(uncovered) -> #err(#sideConditionFailed(step_idx, parts.law_id, uncovered)),
+        #none -> match check_linear_obligations(step_idx, parts.law_id, parts.sides, dispatched.batch) {
+          #err(e) -> #err(e),
+          #ok -> {
+            st_mod = st with { module = dispatched.module };
+            match commit_batch(st_mod, dispatched.batch, parts.law_id, step_idx, interner) {
+              #err(e) -> #err(e),
+              #ok(st_committed) -> {
+                st_next = st_committed with { use_raw_ids = false };
+                if !st_next.digest_deferred && !digest_eq(st_next.current_digest, step.after) {
+                  #err(#replayHashMismatch(step_idx, parts.law_id))
+                } else { #ok(st_next) }
+              },
+            }
+          },
+        },
+      }
+    },
+  },
+};
+
+/// Alias forwarding to [apply_law_step] for single-step incremental replay callers.
+///
+/// ## Params
+/// - [st]: Active [IncrementalReplayState].
+/// - [step]: Certificate [RewriteStep].
+/// - [step_idx]: Zero-based step index.
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: Policy [LawReplayContext].
+///
+/// ## Returns
+/// `#ok(updated_state)` or `#err(LawReplayError)`.
+apply_step(
+  st: IncrementalReplayState,
+  step: RewriteStep,
+  step_idx: int,
+  interner: StringInterner,
+  ctx: LawReplayContext,
+) -> #ok(IncrementalReplayState) | #err(LawReplayError) = apply_law_step(st, step, step_idx, interner, ctx);
+
+/// Replays all steps of a validated algebraic [VerifyCert] incrementally from [before] and verifies final
+/// convergence to `cert.final_addr`.
+///
+/// ## Params
+/// - [before]: Validated initial [ZirModule].
+/// - [before_hash]: Validated α-invariant [Digest] of [before].
+/// - [cert]: Structurally validated [VerifyCert].
+/// - [interner]: Symbol [StringInterner].
+/// - [ctx]: Policy [LawReplayContext].
+///
+/// ## Returns
+/// `#ok(#proved)` or the first typed [LawReplayError].
+verify_law_cert_incremental(
+  before: ZirModule,
+  before_hash: Digest,
+  cert: VerifyCert,
+  interner: StringInterner,
+  ctx: LawReplayContext,
+) -> #ok(Grade) | #err(LawReplayError) {
+  if cert.steps.len == 0 {
+    if digest_eq(before_hash, cert.final_addr) { #ok(#proved) } else { #err(#afterHashMismatch(0)) }
+  } else {
+    def_step = RewriteStep(
+      before: digest_zero(),
+      after: digest_zero(),
+      matched: [],
+      justification: #justLaw(LawJust(law_id: #identityReindex, side: #none)),
+    );
+    walk = loop idx {
+      initial .st = incremental_state_new(before, before_hash, interner);
+      initial .err: #none | #some(LawReplayError) = #none;
+      while idx < cert.steps.len && err is #none;
+      step = cert.steps[idx] else #outOfBounds -> def_step;
+      match apply_law_step(st, step, idx, interner, ctx) {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        #ok(next_st) -> {
+          st' = next_st;
+        },
+      };
+    };
+    match walk.err {
+      #some(e) -> #err(e),
+      #none -> match incremental_state_finish(walk.st, cert.final_addr, cert.steps.len, interner) {
+        #err(e) -> #err(e),
+        #ok(_) -> #ok(#proved),
+      },
+    }
+  }
+}

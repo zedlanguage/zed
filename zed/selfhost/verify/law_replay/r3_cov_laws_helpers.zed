@@ -1,0 +1,440 @@
+//! Shared ZIR module builders, remap helpers, and BFS compact-ID replay drivers for the `law_replay`
+//! unit-test modules (`r3_cov_laws2_tests` through `r3_cov_laws7_tests`).
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/r3_cov_laws6_tests.rs
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{span_synthetic};
+
+import verify.cert.{AlgebraLawId, LawJust, RewriteStep, VerifyCert};
+
+import verify.law_replay.{replay_law_cert};
+
+import verify.law_replay.error.{LawReplayContext};
+
+import verify.law_replay.purity_cache.{purity_child_regions};
+
+import zir.arr.{contains_int, get_int, sort_ints};
+
+import zir.builder.{
+  ModuleBuilder,
+  ParamSpec,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_lambda,
+  builder_emit_load_param,
+  builder_emit_port_call,
+  builder_emit_prim,
+  builder_emit_return,
+  builder_emit_theta,
+};
+
+import zir.facts.{
+  DomainSummary,
+  EdgeFact,
+  IntInterval,
+  ZirType,
+  edge_fact_typed,
+  edge_fact_with_alias,
+  edge_fact_with_domain,
+};
+
+import zir.hash.{alpha_hash_cert, alpha_hash_module};
+
+import zir.hash.util.{default_func_def, default_region};
+
+import zir.ir.{Node, Region, RegionKind, ZirModule};
+
+import zir.ir_ops.{ApplyTarget, ConstVal, ElseArm, OptRegionId, PortOp, PrimOp};
+
+import zir.remap.{
+  NodeRemapInfo,
+  OptInjectivityCert,
+  ZirInjectivityCert,
+  ZirReindexMeta,
+  zir_injectivity_catalog_version,
+};
+
+/// Builder state pairing a [ModuleBuilder] with a sticky success flag.
+struct TestBuild { b: ModuleBuilder, ok: bool }
+
+/// Creates a fresh [TestBuild] with an empty [ModuleBuilder] and `ok = true`.
+tb_new() -> TestBuild = TestBuild(b: builder_new(), ok: true);
+
+/// Returns `EdgeFact::typed(#int)`.
+f_int() -> EdgeFact = edge_fact_typed(#int);
+
+/// Returns `EdgeFact::typed(#f64)`.
+f_f64() -> EdgeFact = edge_fact_typed(#f64);
+
+/// Returns `EdgeFact::typed(#bool)`.
+f_bool() -> EdgeFact = edge_fact_typed(#bool);
+
+/// Returns `EdgeFact::typed(#unit)`.
+f_unit() -> EdgeFact = edge_fact_typed(#unit);
+
+/// Returns `EdgeFact::typed(#unknown)`.
+f_unk() -> EdgeFact = edge_fact_typed(#unknown);
+
+/// Returns `EdgeFact::typed(#array(#int))`.
+f_arr_int() -> EdgeFact = edge_fact_typed(#array(#int));
+
+/// Returns `EdgeFact::typed(#array(#f64))`.
+f_arr_f64() -> EdgeFact = edge_fact_typed(#array(#f64));
+
+/// Returns `EdgeFact::typed(#set(#int))`.
+f_set_int() -> EdgeFact = edge_fact_typed(#set(#int));
+
+/// Returns `EdgeFact::typed(#map(#int, #int))`.
+f_map_int() -> EdgeFact = edge_fact_typed(#map(#int, #int));
+
+/// Returns `EdgeFact::typed(#range(#int))`.
+f_range_int() -> EdgeFact = edge_fact_typed(#range(#int));
+
+/// Returns `EdgeFact::typed(#state(port))`.
+f_state(port: SymId) -> EdgeFact = edge_fact_typed(#state(port));
+
+/// Returns `EdgeFact::typed(#func(params, results))`.
+f_fn(params: [ZirType], results: [ZirType]) -> EdgeFact = edge_fact_typed(#func(params, results));
+
+/// Returns [ef] with `alias` set to `#unique`.
+f_unique(ef: EdgeFact) -> EdgeFact = edge_fact_with_alias(ef, #unique);
+
+/// Returns an integer [EdgeFact] refined by closed or half-open interval `[lo..=hi]`.
+f_int_interval(lo: #none | #some(int), hi: #none | #some(int)) -> EdgeFact = edge_fact_with_domain(
+  f_int(),
+  DomainSummary(interval: IntInterval(lo:, hi:), congruence: #none, finite_set: #none, is_bottom: false),
+);
+
+/// Maps an array of [EdgeFact]s into unnamed [ParamSpec] entries.
+local specs_from_facts(facts: [EdgeFact]) -> [ParamSpec] = loop i {
+  initial .acc: [ParamSpec] = [];
+  while i < facts.len;
+  acc' = acc.push(param_spec_new(facts[i] else #outOfBounds -> f_unk()));
+}.acc;
+
+/// Begins a top-level function on [t] with parameter edge facts [facts].
+tb_func(t: TestBuild, name: SymId, facts: [EdgeFact], exported: bool) -> (
+  TestBuild,
+  int,
+  int,
+  [int],
+) = match builder_begin_function(t.b, name, specs_from_facts(facts), exported, span_synthetic()) {
+  #err(_) -> (t with { ok = false }, 0, 0, []),
+  (b1, fid, rid, ps) -> (t with { b = b1 }, fid, rid, ps),
+};
+
+/// Sets the designated entry function [fid] on [t].
+tb_entry(t: TestBuild, fid: int) -> TestBuild = t with { b = builder_set_entry(t.b, fid) };
+
+/// Creates a nested RVSDG region of [kind] with parameter edge facts [facts].
+tb_region(t: TestBuild, kind: RegionKind, facts: [EdgeFact]) -> (
+  TestBuild,
+  int,
+  [int],
+) = match builder_create_region(t.b, kind, specs_from_facts(facts)) {
+  #err(_) -> (t with { ok = false }, 0, []),
+  (b1, rid, ps) -> (t with { b = b1 }, rid, ps),
+};
+
+/// Sets the exit result values [vs] of [rid] on [t].
+tb_results(t: TestBuild, rid: int, vs: [int]) -> TestBuild = match builder_set_region_results(t.b, rid, vs) {
+  #err(_) -> t with { ok = false },
+  b1 -> t with { b = b1 },
+};
+
+/// Emits a constant node with value [cv] and edge fact [ef] into [rid].
+tb_const(t: TestBuild, rid: int, cv: ConstVal, ef: EdgeFact) -> (
+  TestBuild,
+  int,
+  int,
+) = match builder_emit_const(t.b, rid, cv, ef, span_synthetic()) {
+  #err(_) -> (t with { ok = false }, 0, 0),
+  (b1, nid, vid) -> (t with { b = b1 }, nid, vid),
+};
+
+/// Emits an integer constant [n] with [f_int] into [rid].
+tb_int(t: TestBuild, rid: int, n: int) -> (TestBuild, int, int) = tb_const(t, rid, #int(n), f_int());
+
+/// Emits a single-output primitive node [op] into [rid].
+tb_prim(t: TestBuild, rid: int, op: PrimOp, ins: [int], ef: EdgeFact) -> (
+  TestBuild,
+  int,
+  int,
+) = match builder_emit_prim(t.b, rid, op, ins, ef, span_synthetic()) {
+  #err(_) -> (t with { ok = false }, 0, 0),
+  (b1, nid, vid) -> (t with { b = b1 }, nid, vid),
+};
+
+/// Emits a `#lambda` node owning [body] with [caps] captures into [rid].
+tb_lambda(t: TestBuild, rid: int, body: int, pc: int, rc: int, caps: [int], ef: EdgeFact) -> (
+  TestBuild,
+  int,
+  int,
+) = match builder_emit_lambda(t.b, rid, body, pc, rc, caps, ef, span_synthetic()) {
+  #err(_) -> (t with { ok = false }, 0, 0),
+  (b1, nid, vid) -> (t with { b = b1 }, nid, vid),
+};
+
+/// Emits an `#apply` node into [rid].
+tb_apply(t: TestBuild, rid: int, target: ApplyTarget, ins: [int], outs: [EdgeFact]) -> (
+  TestBuild,
+  int,
+  [int],
+) = match builder_emit_apply(t.b, rid, target, ins, outs, span_synthetic()) {
+  #err(_) -> (t with { ok = false }, 0, []),
+  (b1, nid, vs) -> (t with { b = b1 }, nid, vs),
+};
+
+/// Emits a `#gamma` branch node into [rid].
+tb_gamma(t: TestBuild, rid: int, pred: int, fwd: [int], brs: [int], outs: [EdgeFact]) -> (
+  TestBuild,
+  int,
+  [int],
+) = match builder_emit_gamma(t.b, rid, pred, fwd, brs, outs, span_synthetic()) {
+  #err(_) -> (t with { ok = false }, 0, []),
+  (b1, nid, vs) -> (t with { b = b1 }, nid, vs),
+};
+
+/// Emits a `#theta` loop node into [rid].
+tb_theta(t: TestBuild, rid: int, body: int, carried: [int], outs: [EdgeFact]) -> (
+  TestBuild,
+  int,
+  [int],
+) = match builder_emit_theta(t.b, rid, body, carried, outs, span_synthetic()) {
+  #err(_) -> (t with { ok = false }, 0, []),
+  (b1, nid, vs) -> (t with { b = b1 }, nid, vs),
+};
+
+/// Emits an `#elseHandle` node into [rid].
+tb_else(
+  t: TestBuild,
+  rid: int,
+  body: int,
+  arms: [ElseArm],
+  def_arm: OptRegionId,
+  ins: [int],
+  outs: [EdgeFact],
+) -> (TestBuild, int, [int]) = match builder_emit_else_handle(
+  t.b,
+  rid,
+  body,
+  arms,
+  def_arm,
+  ins,
+  outs,
+  span_synthetic(),
+) {
+  #err(_) -> (t with { ok = false }, 0, []),
+  (b1, nid, vs) -> (t with { b = b1 }, nid, vs),
+};
+
+/// Emits a `#portCall` node into [rid].
+tb_port(t: TestBuild, rid: int, port: SymId, op: PortOp, ins: [int], outs: [EdgeFact]) -> (
+  TestBuild,
+  int,
+  [int],
+) = match builder_emit_port_call(t.b, rid, port, op, ins, outs, span_synthetic()) {
+  #err(_) -> (t with { ok = false }, 0, []),
+  (b1, nid, vs) -> (t with { b = b1 }, nid, vs),
+};
+
+/// Emits a `#loadParam(idx)` node into [rid].
+tb_load_param(t: TestBuild, rid: int, idx: int, ef: EdgeFact) -> (
+  TestBuild,
+  int,
+  int,
+) = match builder_emit_load_param(t.b, rid, idx, ef, span_synthetic()) {
+  #err(_) -> (t with { ok = false }, 0, 0),
+  (b1, nid, vid) -> (t with { b = b1 }, nid, vid),
+};
+
+/// Emits an explicit `#returnNode` forwarding [vals] into [rid].
+tb_return(t: TestBuild, rid: int, vals: [int]) -> (TestBuild, int) = match builder_emit_return(
+  t.b,
+  rid,
+  vals,
+  span_synthetic(),
+) {
+  #err(_) -> (t with { ok = false }, 0),
+  (b1, nid) -> (t with { b = b1 }, nid),
+};
+
+/// Finalizes [t] into its constructed [ZirModule].
+tb_finish(t: TestBuild) -> ZirModule = builder_finish(t.b);
+
+/// Appends a bottom-up `#discard(false)` [NodeRemapInfo] entry for [nid] to [m].
+push_discard_remap(m: ZirModule, nid: int) -> ZirModule = m with {
+  remaps = m.remaps.push(
+    NodeRemapInfo(
+      node: nid,
+      op: #discard(false),
+      cert: #none,
+      lineage: #preserve,
+      empty_level_policy: #preserveEmpty,
+      may_collide: false,
+    ),
+  ),
+};
+
+/// Appends a `#repack` `#reindex` [NodeRemapInfo] entry for [nid] to [m].
+push_reindex_remap(m: ZirModule, nid: int, has_val_fn: bool, cert: OptInjectivityCert) -> ZirModule = m with {
+  remaps = m.remaps.push(
+    NodeRemapInfo(
+      node: nid,
+      op: #reindex(ZirReindexMeta(move_kind: #repack, has_val_fn:)),
+      cert:,
+      lineage: #preserve,
+      empty_level_policy: #preserveEmpty,
+      may_collide: false,
+    ),
+  ),
+};
+
+/// Builds a bijective `#identity` [ZirInjectivityCert], optionally populated with its canonical digest.
+identity_cert(interner: StringInterner, hashed: bool) -> ZirInjectivityCert {
+  raw = ZirInjectivityCert(
+    catalog_version: zir_injectivity_catalog_version(),
+    entry: #identity,
+    invertibility: #bijective,
+    requires_collision_atom: false,
+    digest: digest_zero(),
+    detail: #identity,
+    sub_witnesses: [],
+  );
+  if hashed then raw with { digest = alpha_hash_cert(raw, interner) } else raw
+}
+
+/// Replaces `m.nodes[nid]` with [nd] when [nid] is in bounds.
+set_node_at(m: ZirModule, nid: int, nd: Node) -> ZirModule = if nid >= 0 && nid < m.nodes.len {
+  m with { nodes = m.nodes.set(nid, nd) else #outOfBounds -> [] }
+} else { m };
+
+/// Replaces `m.regions[rid]` with [reg] when [rid] is in bounds.
+set_region_at(m: ZirModule, rid: int, reg: Region) -> ZirModule = if rid >= 0 && rid < m.regions.len {
+  m with { regions = m.regions.set(rid, reg) else #outOfBounds -> [] }
+} else { m };
+
+/// Replaces `m.edge_facts[vid]` with [ef] when [vid] is in bounds.
+set_edge_fact_at(m: ZirModule, vid: int, ef: EdgeFact) -> ZirModule = if vid >= 0 && vid < m.edge_facts.len {
+  m with { edge_facts = m.edge_facts.set(vid, ef) else #outOfBounds -> [] }
+} else { m };
+
+/// Computes BFS region order from all top-level function bodies in [m].
+local collect_bfs_order(m: ZirModule) -> [int] {
+  seed = loop i {
+    initial .acc: [int] = [];
+    while i < m.funcs.len;
+    fd = m.funcs[i] else #outOfBounds -> default_func_def();
+    acc' = acc.push(fd.body);
+  }.acc;
+  loop {
+    initial .bfs = seed;
+    initial head = 0;
+    while head < bfs.len;
+    r = get_int(bfs, head, -1);
+    head' = head + 1;
+    if r >= 0 && r < m.regions.len {
+      reg = m.regions[r] else #outOfBounds -> default_region();
+      bfs' = loop ni {
+        initial .cur = bfs;
+        while ni < reg.nodes.len;
+        nid = get_int(reg.nodes, ni, -1);
+        kids = purity_child_regions(m, nid);
+        cur' = loop ki {
+          initial .q = cur;
+          while ki < kids.len;
+          c = get_int(kids, ki, -1);
+          if !contains_int(q, c) {
+            q' = q.push(c);
+          };
+        }.q;
+      }.cur;
+    };
+  }.bfs
+}
+
+/// Translates raw physical node IDs [raw] to sorted BFS compact node indices over [m].
+bfs_compact_ids(m: ZirModule, raw: [int]) -> [int] {
+  bfs = collect_bfs_order(m);
+  id_map = loop ri {
+    initial .tbl: Map(int, int) = Map();
+    initial .next = 0;
+    while ri < bfs.len;
+    r = get_int(bfs, ri, -1);
+    if r >= 0 && r < m.regions.len {
+      reg = m.regions[r] else #outOfBounds -> default_region();
+      upd = loop ni {
+        initial .t = tbl;
+        initial .nx = next;
+        while ni < reg.nodes.len;
+        nid = get_int(reg.nodes, ni, -1);
+        t' = t.set(nid, nx);
+        nx' = nx + 1;
+      };
+      tbl' = upd.t;
+      next' = upd.nx;
+    };
+  }.tbl;
+  mapped = loop i {
+    initial .out: [int] = [];
+    while i < raw.len;
+    nid = get_int(raw, i, -1);
+    cid = id_map.get(nid) else #notFound -> -1;
+    if cid >= 0 {
+      out' = out.push(cid);
+    };
+  }.out;
+  sort_ints(mapped)
+}
+
+/// Replays a single self-loop step `(law, matched)` on [m] and returns `true` iff replay rejects it.
+replay_one_err(
+  m: ZirModule,
+  interner: StringInterner,
+  ctx: LawReplayContext,
+  law_id: AlgebraLawId,
+  matched: [int],
+) -> bool = match alpha_hash_module(m, interner) {
+  #err(_) -> false,
+  h -> {
+    step = RewriteStep(
+      before: h,
+      after: h,
+      matched: sort_ints(matched),
+      justification: #justLaw(LawJust(law_id:, side: #none)),
+    );
+    cert = VerifyCert(initial_addr: h, final_addr: h, steps: [step]);
+    match replay_law_cert(m, m, cert, interner, ctx) { #err(_) -> true, #ok(_) -> false }
+  },
+};
+
+/// Replays a single self-loop step `(law, bfs_compact_ids(m, raw_matched))` and checks rejection.
+try_replay_one_err(
+  m: ZirModule,
+  interner: StringInterner,
+  ctx: LawReplayContext,
+  law_id: AlgebraLawId,
+  raw_matched: [int],
+) -> bool = replay_one_err(m, interner, ctx, law_id, bfs_compact_ids(m, raw_matched));
+
+/// Returns `true` iff [opt] equals `#some(want)`.
+opt_int_eq(opt: #some(int) | #none, want: int) -> bool = match opt { #some(v) -> v == want, #none -> false };
+
+/// Returns `1 << bit` when [cond] holds, otherwise `0`, for building test-runner bitmasks.
+bit_if(bit: int[0..], cond: bool) -> int = if cond then shl(1, bit) else 0;

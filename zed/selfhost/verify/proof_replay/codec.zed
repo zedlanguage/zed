@@ -1,0 +1,380 @@
+//! Canonical binary codec and framed BLAKE3 digests for `ZedProofArtifact`.
+//!
+//! Mirrors: crates/zed-verify/src/proof_replay/codec.rs (`KIND_PROOF_ARTIFACT = 11`) with anti-OOM count caps
+//! and exact trailing-byte rejection.
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{
+  Reader,
+  Writer,
+  reader_byte,
+  reader_digest,
+  reader_finish,
+  reader_header,
+  reader_new,
+  reader_take,
+  reader_u32v,
+  reader_uvarint,
+  writer_count,
+  writer_digest,
+  writer_header,
+  writer_new,
+  writer_raw,
+  writer_tag,
+  writer_u32v,
+};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import verify.proof_replay.cache_key.{empty_subject_binding, empty_witness_block};
+
+import verify.proof_replay.types.{
+  ProofCacheKey,
+  ProofSubjectBinding,
+  WitnessBlock,
+  ZedProofArtifact,
+  kind_proof_artifact,
+  max_key_digests,
+  max_proof_subjects,
+  max_proof_witnesses,
+  max_witness_payload_bytes,
+  proof_artifact_hash_tag,
+  witness_kind_from_tag,
+  witness_kind_to_tag,
+};
+
+/// Writes a length-prefixed list of 32-byte digests onto [w].
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [ds]: Digest list.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_digest_list(w: Writer, ds: [Digest]) -> Writer = loop i {
+  initial cur = writer_count(w, ds.len);
+  while i < ds.len;
+  d = ds[i] else #outOfBounds -> digest_zero();
+  cur' = writer_digest(cur, d);
+  cur
+};
+
+/// Encodes the canonical payload of [artifact] onto [w] (without `b"ZEDVCERT"` header).
+///
+/// ## Params
+/// - [w]: Active [Writer].
+/// - [artifact]: Proof artifact.
+///
+/// ## Returns
+/// Updated [Writer].
+local write_artifact_payload(w: Writer, artifact: ZedProofArtifact) -> Writer {
+  w0 = writer_count(writer_u32v(w, artifact.kernel_version), artifact.subjects.len);
+  w1 = loop i {
+    initial cur = w0;
+    while i < artifact.subjects.len;
+    s = artifact.subjects[i] else #outOfBounds -> empty_subject_binding();
+    c0 = writer_u32v(
+      writer_digest(writer_digest(cur, s.subject_digest), s.cache_key.obligation_hash),
+      s.cache_key.proof_kernel_version,
+    );
+    c1 = write_digest_list(c0, s.cache_key.decides_digests);
+    c2 = write_digest_list(c1, s.cache_key.interface_digests);
+    cur' = writer_digest(c2, s.witness_digest);
+    cur
+  };
+  loop i {
+    initial cur = writer_count(w1, artifact.witnesses.len);
+    while i < artifact.witnesses.len;
+    blk = artifact.witnesses[i] else #outOfBounds -> empty_witness_block();
+    c0 = writer_tag(writer_digest(cur, blk.witness_digest), witness_kind_to_tag(blk.kind));
+    cur' = writer_raw(writer_count(c0, blk.payload.len), blk.payload);
+    cur
+  }
+}
+
+/// Computes the canonical framed `Domain::Cert` BLAKE3-256 digest of [artifact].
+///
+/// ## Params
+/// - [artifact]: Proof artifact.
+///
+/// ## Returns
+/// 32-byte [Digest] matching `zed_verify::proof_artifact_digest`.
+proof_artifact_digest(artifact: ZedProofArtifact) -> Digest {
+  payload = write_artifact_payload(writer_new(), artifact).buf;
+  hasher_new(#cert).write_str(proof_artifact_hash_tag()).write_bytes(payload).finish
+}
+
+/// Encodes [artifact] into its canonical deterministic `b"ZEDVCERT"` binary byte string.
+///
+/// ## Params
+/// - [artifact]: Proof artifact.
+///
+/// ## Returns
+/// Canonical binary byte array.
+encode_proof_artifact(artifact: ZedProofArtifact) -> [int] = write_artifact_payload(
+  writer_header(kind_proof_artifact()),
+  artifact,
+).buf;
+
+/// Reads an anti-OOM bounded count capped by both remaining bytes and [max_items].
+///
+/// ## Params
+/// - [r]: Active [Reader].
+/// - [min_elem_bytes]: Minimum encoded size of one element (`>= 1`).
+/// - [max_items]: Hard spec ceiling on item count.
+/// - [total_len]: Total input buffer byte length.
+///
+/// ## Returns
+/// `#ok((Reader, int))` or `#err(CertError)`.
+local read_bounded_count(r: Reader, min_elem_bytes: int, max_items: int, total_len: int) -> #ok((Reader, int))
+  | #err(CertError) {
+  off = r.pos;
+  match reader_uvarint(r) {
+    #err(e) -> #err(e),
+    #ok(ri) -> {
+      rem = max(0, total_len - ri.reader.pos);
+      unit = max(1, min_elem_bytes);
+      max_fit = min(rem div unit, max_items);
+      if ri.val > max_fit { #err(#lengthExceedsInput(off, ri.val)) } else { #ok((ri.reader, ri.val)) }
+    },
+  }
+}
+
+/// Reads a bounded digest list (at most `MAX_KEY_DIGESTS` entries) from [r].
+///
+/// ## Params
+/// - [r]: Active [Reader].
+/// - [total_len]: Total input byte length.
+///
+/// ## Returns
+/// `#ok((Reader, [Digest]))` or `#err(CertError)`.
+local read_digest_list(r: Reader, total_len: int) -> #ok((Reader, [Digest]))
+  | #err(CertError) = match read_bounded_count(r, 32, max_key_digests(), total_len) {
+  #err(e) -> #err(e),
+  #ok(pair) -> {
+    (r0, cnt) = pair;
+    st = loop i {
+      initial cur = r0;
+      initial out: [Digest] = [];
+      initial ok = true;
+      initial err: CertError = #badMagic;
+      while i < cnt && ok;
+      match reader_digest(cur) {
+        #err(e) -> {
+          ok' = false;
+          err' = e;
+        },
+        #ok(rd) -> {
+          cur' = rd.reader;
+          out' = out.push(rd.digest);
+        },
+      };
+      {
+        .cur = cur;
+        .out = out;
+        .ok = ok;
+        .err = err;
+      }
+    };
+    if st.ok then #ok((st.cur, st.out)) else #err(st.err)
+  },
+};
+
+/// Decodes one [ProofSubjectBinding] from [r].
+///
+/// ## Params
+/// - [r]: Active [Reader].
+/// - [total_len]: Total input byte length.
+///
+/// ## Returns
+/// `#ok((Reader, ProofSubjectBinding))` or `#err(CertError)`.
+local read_one_subject(r: Reader, total_len: int) -> #ok((Reader, ProofSubjectBinding))
+  | #err(CertError) = match reader_digest(r) {
+  #err(e) -> #err(e),
+  #ok(rs) -> match reader_digest(rs.reader) {
+    #err(e) -> #err(e),
+    #ok(ro) -> match reader_u32v(ro.reader) {
+      #err(e) -> #err(e),
+      #ok(rkv) -> match read_digest_list(rkv.reader, total_len) {
+        #err(e) -> #err(e),
+        #ok(dp) -> {
+          (r1, decs) = dp;
+          match read_digest_list(r1, total_len) {
+            #err(e) -> #err(e),
+            #ok(ip) -> {
+              (r2, ifs) = ip;
+              match reader_digest(r2) {
+                #err(e) -> #err(e),
+                #ok(rw) -> #ok(
+                  (
+                    rw.reader,
+                    ProofSubjectBinding(
+                      subject_digest: rs.digest,
+                      cache_key: ProofCacheKey(
+                        obligation_hash: ro.digest,
+                        proof_kernel_version: rkv.val,
+                        decides_digests: decs,
+                        interface_digests: ifs,
+                      ),
+                      witness_digest: rw.digest,
+                    ),
+                  ),
+                ),
+              }
+            },
+          }
+        },
+      },
+    },
+  },
+};
+
+/// Reads the subject binding table from [r] with anti-OOM minimum-element bound `99`.
+///
+/// ## Params
+/// - [r]: Active [Reader].
+/// - [total_len]: Total input byte length.
+///
+/// ## Returns
+/// `#ok((Reader, [ProofSubjectBinding]))` or `#err(CertError)`.
+local read_subjects(r: Reader, total_len: int) -> #ok((Reader, [ProofSubjectBinding]))
+  | #err(CertError) = match read_bounded_count(r, 99, max_proof_subjects(), total_len) {
+  #err(e) -> #err(e),
+  #ok(pair) -> {
+    (r0, cnt) = pair;
+    st = loop i {
+      initial cur = r0;
+      initial out: [ProofSubjectBinding] = [];
+      initial ok = true;
+      initial err: CertError = #badMagic;
+      while i < cnt && ok;
+      match read_one_subject(cur, total_len) {
+        #err(e) -> {
+          ok' = false;
+          err' = e;
+        },
+        #ok(sp) -> {
+          (next_r, sb) = sp;
+          cur' = next_r;
+          out' = out.push(sb);
+        },
+      };
+      {
+        .cur = cur;
+        .out = out;
+        .ok = ok;
+        .err = err;
+      }
+    };
+    if st.ok then #ok((st.cur, st.out)) else #err(st.err)
+  },
+};
+
+/// Decodes one [WitnessBlock] from [r].
+///
+/// ## Params
+/// - [r]: Active [Reader].
+/// - [total_len]: Total input byte length.
+///
+/// ## Returns
+/// `#ok((Reader, WitnessBlock))` or `#err(CertError)`.
+local read_one_witness(r: Reader, total_len: int) -> #ok((Reader, WitnessBlock))
+  | #err(CertError) = match reader_digest(r) {
+  #err(e) -> #err(e),
+  #ok(rd) -> {
+    kind_off = rd.reader.pos;
+    match reader_byte(rd.reader) {
+      #err(e) -> #err(e),
+      #ok(rk) -> match witness_kind_from_tag(rk.val) {
+        #none -> #err(#invalidTag(kind_off, rk.val)),
+        #some(kind) -> match read_bounded_count(rk.reader, 1, max_witness_payload_bytes(), total_len) {
+          #err(e) -> #err(e),
+          #ok(lp) -> {
+            (r1, plen) = lp;
+            match reader_take(r1, plen) {
+              #err(e) -> #err(e),
+              #ok(rb) -> #ok((rb.reader, WitnessBlock(witness_digest: rd.digest, kind:, payload: rb.bytes))),
+            }
+          },
+        },
+      },
+    }
+  },
+};
+
+/// Reads the witness block pool from [r] with anti-OOM minimum-element bound `34`.
+///
+/// ## Params
+/// - [r]: Active [Reader].
+/// - [total_len]: Total input byte length.
+///
+/// ## Returns
+/// `#ok((Reader, [WitnessBlock]))` or `#err(CertError)`.
+local read_witnesses(r: Reader, total_len: int) -> #ok((Reader, [WitnessBlock]))
+  | #err(CertError) = match read_bounded_count(r, 34, max_proof_witnesses(), total_len) {
+  #err(e) -> #err(e),
+  #ok(pair) -> {
+    (r0, cnt) = pair;
+    st = loop i {
+      initial cur = r0;
+      initial out: [WitnessBlock] = [];
+      initial ok = true;
+      initial err: CertError = #badMagic;
+      while i < cnt && ok;
+      match read_one_witness(cur, total_len) {
+        #err(e) -> {
+          ok' = false;
+          err' = e;
+        },
+        #ok(wp) -> {
+          (next_r, blk) = wp;
+          cur' = next_r;
+          out' = out.push(blk);
+        },
+      };
+      {
+        .cur = cur;
+        .out = out;
+        .ok = ok;
+        .err = err;
+      }
+    };
+    if st.ok then #ok((st.cur, st.out)) else #err(st.err)
+  },
+};
+
+/// Decodes a canonical binary [ZedProofArtifact] with anti-OOM caps and trailing-byte checks.
+///
+/// ## Params
+/// - [bytes]: Raw encoded `b"ZEDVCERT"` byte buffer.
+///
+/// ## Returns
+/// `#ok(ZedProofArtifact)` or `#err(CertError)`.
+decode_proof_artifact(bytes: [int]) -> #ok(ZedProofArtifact) | #err(CertError) {
+  total_len = bytes.len;
+  match reader_header(reader_new(bytes), kind_proof_artifact()) {
+    #err(e) -> #err(e),
+    #ok(r0) -> match reader_u32v(r0) {
+      #err(e) -> #err(e),
+      #ok(rkv) -> match read_subjects(rkv.reader, total_len) {
+        #err(e) -> #err(e),
+        #ok(sp) -> {
+          (r1, subjects) = sp;
+          match read_witnesses(r1, total_len) {
+            #err(e) -> #err(e),
+            #ok(wp) -> {
+              (r2, witnesses) = wp;
+              match reader_finish(r2) {
+                #err(e) -> #err(e),
+                #ok -> #ok(ZedProofArtifact(kernel_version: rkv.val, subjects:, witnesses:)),
+              }
+            },
+          }
+        },
+      },
+    },
+  }
+}

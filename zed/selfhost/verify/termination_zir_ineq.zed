@@ -1,0 +1,445 @@
+//! `O(n)` lazy affine DAG arena, sparse coefficient maps, and value-model lookup tables for ZIR-bound
+//! termination verification.
+//!
+//! Mirrors the data structures and DAG materialization in `crates/zed-verify/src/termination_zir_ineq.rs`
+//! (with `eval_prim_model` in `verify.termination_zir_ineq_eval` and inequality projections in
+//! `verify.termination_zir_ineq_ext`).
+//!
+//! Mirrors: crates/zed-verify/src/termination_zir_ineq.rs
+
+import ds.bitset.{bitset_contains, bitset_insert, bitset_with_capacity};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.arr.{get_int, slice_ints};
+
+import verify.termination.{OptIntVal};
+
+/// One nonzero `(var, coeff)` entry in a sparse affine coefficient map.
+///
+/// ## Fields
+/// - [var]: parameter or slot variable index.
+/// - [coeff]: nonzero exact integer coefficient.
+struct CoeffEntry { var: int, coeff: int }
+
+/// Materialized affine expression $\sum_i c_i \cdot x[\text{var}_i] + \text{constant}$.
+///
+/// ## Fields
+/// - [coeffs]: sparse nonzero variable-to-coefficient entries.
+/// - [constant]: exact integer constant offset.
+struct MatAffine { coeffs: [CoeffEntry], constant: int }
+
+/// Optional [MatAffine] wrapper avoiding bare `#none` mixed with heap values.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: materialized affine form when [has] is `true`.
+struct OptMatAffine { has: bool, val: MatAffine }
+
+/// Node inside a per-member lazy affine DAG arena (`O(1)` per `Add`/`Sub`).
+///
+/// ## Variants
+/// - [#aeParam(int)]: parameter variable `x[param]`.
+/// - [#aeConst(int)]: exact integer constant.
+/// - [#aeAdd(int, int)]: sum of two arena node indices.
+/// - [#aeSub(int, int)]: difference of two arena node indices.
+type AffineExpr = #aeParam(int) | #aeConst(int) | #aeAdd(int, int) | #aeSub(int, int);
+
+/// Arena storing affine DAG expressions without eager map cloning (`O(1)` push).
+///
+/// ## Fields
+/// - [nodes]: flat pool of [AffineExpr] nodes indexed by non-negative id.
+struct AffineArena { nodes: [AffineExpr] }
+
+/// Result of pushing a node into an [AffineArena].
+///
+/// ## Fields
+/// - [arena]: updated arena.
+/// - [id]: newly allocated expression node index.
+struct ArenaPushRes { arena: AffineArena, id: int }
+
+/// Payload for `#vmDivParam` and `#faDivParam`.
+///
+/// ## Fields
+/// - [param]: source parameter index.
+/// - [divisor]: constant positive integer divisor (`>= 2`).
+struct DivParamInfo { param: int, divisor: int }
+
+/// Compact value model tracked during the linear ZIR region walk.
+///
+/// ## Variants
+/// - [#vmAffine(int)]: lazy DAG root id inside [AffineArena].
+/// - [#vmDivParam(DivParamInfo)]: integer division `param div divisor`.
+/// - [#vmParam(int)]: direct parameter reference.
+/// - [#vmSubtermOf(int)]: proper structural subterm extracted from `param`.
+/// - [#vmCallResult(int)]: return value of intra-SCC call to `callee` member index.
+type ValModel = #vmAffine(int)
+  | #vmDivParam(DivParamInfo)
+  | #vmParam(int)
+  | #vmSubtermOf(int)
+  | #vmCallResult(int);
+
+/// Optional [ValModel] wrapper avoiding bare `#none` mixed with heap values.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: tracked [ValModel] when [has] is `true`.
+struct OptValModel { has: bool, val: ValModel }
+
+/// One `(vid, model)` entry in a deterministic `ValueId -> ValModel` table.
+///
+/// ## Fields
+/// - [vid]: SSA value identifier.
+/// - [model]: tracked [ValModel].
+struct ValModelEntry { vid: int, model: ValModel }
+
+/// Materialized argument or return model attached to ZIR call sites and `Theta` updates.
+///
+/// ## Variants
+/// - [#faAffine(MatAffine)]: materialized sparse affine form.
+/// - [#faDivParam(DivParamInfo)]: integer division `param div divisor`.
+/// - [#faParam(int)]: direct parameter reference.
+/// - [#faSubtermOf(int)]: proper structural subterm of `param`.
+/// - [#faCallResult(int)]: intra-SCC call result from `callee`.
+type FlatArg = #faAffine(MatAffine)
+  | #faDivParam(DivParamInfo)
+  | #faParam(int)
+  | #faSubtermOf(int)
+  | #faCallResult(int);
+
+/// Optional [FlatArg] wrapper avoiding bare `#none` mixed with heap values.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: materialized [FlatArg] when [has] is `true`.
+struct OptFlatArg { has: bool, val: FlatArg }
+
+/// Creates an empty [AffineArena].
+///
+/// ## Returns
+/// Fresh empty arena.
+affine_arena_new() -> AffineArena = AffineArena(nodes: []);
+
+/// Pushes a constant integer expression into [arena].
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [value]: exact integer constant.
+///
+/// ## Returns
+/// Updated arena and new node id.
+affine_arena_push_const(arena: AffineArena, value: int) -> ArenaPushRes {
+  id = arena.nodes.len;
+  ArenaPushRes(arena: AffineArena(nodes: arena.nodes.push(#aeConst(value))), id:)
+}
+
+/// Pushes a parameter reference expression into [arena].
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [param]: zero-based parameter index.
+///
+/// ## Returns
+/// Updated arena and new node id.
+affine_arena_push_param(arena: AffineArena, param: int) -> ArenaPushRes {
+  id = arena.nodes.len;
+  ArenaPushRes(arena: AffineArena(nodes: arena.nodes.push(#aeParam(param))), id:)
+}
+
+/// Pushes an addition expression `lhs + rhs` into [arena].
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [lhs]: left child expression id.
+/// - [rhs]: right child expression id.
+///
+/// ## Returns
+/// Updated arena and new node id.
+affine_arena_push_add(arena: AffineArena, lhs: int, rhs: int) -> ArenaPushRes {
+  id = arena.nodes.len;
+  ArenaPushRes(arena: AffineArena(nodes: arena.nodes.push(#aeAdd(lhs, rhs))), id:)
+}
+
+/// Pushes a subtraction expression `lhs - rhs` into [arena].
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [lhs]: left child expression id.
+/// - [rhs]: right child expression id.
+///
+/// ## Returns
+/// Updated arena and new node id.
+affine_arena_push_sub(arena: AffineArena, lhs: int, rhs: int) -> ArenaPushRes {
+  id = arena.nodes.len;
+  ArenaPushRes(arena: AffineArena(nodes: arena.nodes.push(#aeSub(lhs, rhs))), id:)
+}
+
+/// Returns the constant integer value when [model] is a direct `#aeConst` in [arena].
+///
+/// Mirrors `AffineArena::as_const_int`.
+///
+/// ## Params
+/// - [arena]: affine DAG arena.
+/// - [model]: value model to inspect.
+///
+/// ## Returns
+/// [OptIntVal] carrying the constant value, or `has: false`.
+affine_arena_as_const_int(arena: AffineArena, model: ValModel) -> OptIntVal {
+  none_iv = OptIntVal(has: false, val: 0);
+  match model {
+    #vmAffine(id) -> if id >= 0 && id < arena.nodes.len {
+      def_e: AffineExpr = #aeConst(0);
+      expr: AffineExpr = arena.nodes[id] else #outOfBounds -> def_e;
+      match expr { #aeConst(c) -> OptIntVal(has: true, val: c), _ -> none_iv }
+    } else { none_iv },
+    _ -> none_iv,
+  }
+}
+
+/// Looks up [var] in sparse coefficient array [map].
+///
+/// ## Params
+/// - [map]: sparse nonzero coefficient entries.
+/// - [var]: variable index.
+///
+/// ## Returns
+/// [OptIntVal] with stored coefficient, or `has: false`.
+coeff_map_get(map: [CoeffEntry], var: int) -> OptIntVal {
+  def_c = CoeffEntry(var: -1, coeff: 0);
+  st = loop i {
+    initial .found = false;
+    initial .val = 0;
+    while i < map.len && !found;
+    e = map[i] else #outOfBounds -> def_c;
+    if e.var == var {
+      found' = true;
+      val' = e.coeff;
+    };
+  };
+  OptIntVal(has: st.found, val: st.val)
+}
+
+/// Adds [delta] to [var] in [map], removing the entry if the sum becomes zero.
+///
+/// Mirrors `crates/zed-verify/src/termination_zir_ineq.rs::add_coeff`.
+///
+/// ## Params
+/// - [map]: sparse nonzero coefficient entries.
+/// - [var]: variable index.
+/// - [delta]: exact integer delta to add.
+///
+/// ## Returns
+/// Updated sparse coefficient map with zero terms eliminated.
+coeff_map_add(map: [CoeffEntry], var: int, delta: int) -> [CoeffEntry] {
+  if delta == 0 { map } else {
+    def_c = CoeffEntry(var: -1, coeff: 0);
+    st = loop i {
+      initial .out: [CoeffEntry] = [];
+      initial .seen = false;
+      while i < map.len;
+      e = map[i] else #outOfBounds -> def_c;
+      if e.var == var {
+        seen' = true;
+        nxt = e.coeff + delta;
+        if nxt != 0 {
+          out' = out.push(CoeffEntry(var:, coeff: nxt));
+        };
+      } else {
+        out' = out.push(e);
+      };
+    };
+    if st.seen then st.out else st.out.push(CoeffEntry(var:, coeff: delta))
+  }
+}
+
+/// Looks up [vid] in a `ValueId -> ValModel` table [models].
+///
+/// ## Params
+/// - [models]: tracked value-model entries.
+/// - [vid]: SSA value id.
+///
+/// ## Returns
+/// [OptValModel] carrying the latest entry for [vid], or `has: false`.
+val_models_get(models: [ValModelEntry], vid: int) -> OptValModel {
+  def_m: ValModel = #vmParam(0);
+  def_e = ValModelEntry(vid: -1, model: def_m);
+  st = loop i {
+    initial .found = false;
+    initial .val: ValModel = def_m;
+    while i < models.len;
+    e = models[i] else #outOfBounds -> def_e;
+    if e.vid == vid {
+      found' = true;
+      val' = e.model;
+    };
+  };
+  OptValModel(has: st.found, val: st.val)
+}
+
+/// Inserts or updates `(vid, model)` in [models].
+///
+/// ## Params
+/// - [models]: existing entry array.
+/// - [vid]: SSA value id.
+/// - [model]: new [ValModel].
+///
+/// ## Returns
+/// Updated entry array.
+val_models_insert(models: [ValModelEntry], vid: int, model: ValModel) -> [ValModelEntry] {
+  def_m: ValModel = #vmParam(0);
+  def_e = ValModelEntry(vid: -1, model: def_m);
+  pos = loop i {
+    initial .idx = -1;
+    while i < models.len && idx < 0;
+    e = models[i] else #outOfBounds -> def_e;
+    if e.vid == vid {
+      idx' = i;
+    };
+  }.idx;
+  entry = ValModelEntry(vid:, model:);
+  if pos >= 0 && pos < models.len { models.set(pos, entry) else #outOfBounds -> [] } else {
+    models.push(entry)
+  }
+}
+
+/// Computes iterative postorder traversal of reachable DAG nodes starting at [root].
+///
+/// ## Params
+/// - [arena]: affine expression arena.
+/// - [root]: root node index.
+///
+/// ## Returns
+/// Postorder node-id list reachable from [root].
+local dag_postorder(arena: AffineArena, root: int) -> [int] {
+  n = arena.nodes.len;
+  def_e: AffineExpr = #aeConst(0);
+  loop {
+    initial seen = bitset_with_capacity(n);
+    initial .post: [int] = [];
+    initial stk_id = [root];
+    initial stk_exp = [0];
+    while stk_id.len > 0;
+    top = stk_id.len - 1;
+    id = get_int(stk_id, top, 0);
+    exp = get_int(stk_exp, top, 0);
+    pop_id = slice_ints(stk_id, 0, top);
+    pop_exp = slice_ints(stk_exp, 0, top);
+    if exp != 0 {
+      post' = post.push(id);
+      stk_id' = pop_id;
+      stk_exp' = pop_exp;
+    } else if id < 0 || id >= n || bitset_contains(seen, id) {
+      stk_id' = pop_id;
+      stk_exp' = pop_exp;
+    } else {
+      (seen_next, _) = bitset_insert(seen, id);
+      seen' = seen_next;
+      expr: AffineExpr = arena.nodes[id] else #outOfBounds -> def_e;
+      p1_id = pop_id.push(id);
+      p1_exp = pop_exp.push(1);
+      match expr {
+        #aeAdd(a, b) -> {
+          stk_id' = p1_id.push(b).push(a);
+          stk_exp' = p1_exp.push(0).push(0);
+        },
+        #aeSub(a, b) -> {
+          stk_id' = p1_id.push(b).push(a);
+          stk_exp' = p1_exp.push(0).push(0);
+        },
+        _ -> {
+          stk_id' = p1_id;
+          stk_exp' = p1_exp;
+        },
+      };
+    };
+  }.post
+}
+
+/// Materializes arena root [root] into sparse `(coeffs, constant)` in $O(|\text{DAG}|)$.
+///
+/// Mirrors `AffineArena::materialize_dag`.
+///
+/// ## Params
+/// - [arena]: affine expression arena.
+/// - [root]: root node index.
+///
+/// ## Returns
+/// Exact materialized [MatAffine].
+affine_arena_materialize_dag(arena: AffineArena, root: int) -> MatAffine {
+  n = arena.nodes.len;
+  post = dag_postorder(arena, root);
+  def_e: AffineExpr = #aeConst(0);
+  // Propagate linear weights backward in reverse postorder from `root` (weight `1`).
+  init_mults = set_int(fill_ints(n, 0), root, 1);
+  st = loop k {
+    initial mults = init_mults;
+    initial .coeffs: [CoeffEntry] = [];
+    initial .const_sum = 0;
+    while k < post.len;
+    id = get_int(post, post.len - 1 - k, 0);
+    w = get_int(mults, id, 0);
+    if w != 0 && id >= 0 && id < n {
+      m0 = set_int(mults, id, 0);
+      expr: AffineExpr = arena.nodes[id] else #outOfBounds -> def_e;
+      match expr {
+        #aeParam(p) -> {
+          mults' = m0;
+          coeffs' = coeff_map_add(coeffs, p, w);
+        },
+        #aeConst(c) -> {
+          mults' = m0;
+          const_sum' = const_sum + w * c;
+        },
+        #aeAdd(a, b) -> {
+          m1 = set_int(m0, a, get_int(m0, a, 0) + w);
+          mults' = set_int(m1, b, get_int(m1, b, 0) + w);
+        },
+        #aeSub(a, b) -> {
+          m1 = set_int(m0, a, get_int(m0, a, 0) + w);
+          mults' = set_int(m1, b, get_int(m1, b, 0) - w);
+        },
+      };
+    };
+  };
+  MatAffine(coeffs: st.coeffs, constant: st.const_sum)
+}
+
+/// Materializes [model] into sparse `(coeffs, constant)` when affine or parameter.
+///
+/// Mirrors `AffineArena::materialize`.
+///
+/// ## Params
+/// - [arena]: affine expression arena.
+/// - [model]: value model.
+///
+/// ## Returns
+/// [OptMatAffine] with materialized form, or `has: false`.
+affine_arena_materialize(arena: AffineArena, model: ValModel) -> OptMatAffine {
+  def_ma = MatAffine(coeffs: [], constant: 0);
+  match model {
+    #vmParam(p) -> OptMatAffine(
+      has: true,
+      val: MatAffine(coeffs: [CoeffEntry(var: p, coeff: 1)], constant: 0),
+    ),
+    #vmAffine(root) -> OptMatAffine(has: true, val: affine_arena_materialize_dag(arena, root)),
+    _ -> OptMatAffine(has: false, val: def_ma),
+  }
+}
+
+/// Converts a lazy [ValModel] into a materialized [FlatArg].
+///
+/// Mirrors `AffineArena::materialize_arg`.
+///
+/// ## Params
+/// - [arena]: affine expression arena.
+/// - [model]: value model.
+///
+/// ## Returns
+/// Materialized [FlatArg].
+affine_arena_materialize_arg(arena: AffineArena, model: ValModel) -> FlatArg = match model {
+  #vmParam(p) -> #faParam(p),
+  #vmSubtermOf(p) -> #faSubtermOf(p),
+  #vmDivParam(d) -> #faDivParam(d),
+  #vmCallResult(c) -> #faCallResult(c),
+  #vmAffine(root) -> #faAffine(affine_arena_materialize_dag(arena, root)),
+};

@@ -1,0 +1,471 @@
+//! Group A2 law replay, Laws 5-6: `DiscardReindexCommutation` and `DisjointUnionDistribution`.
+//!
+//! Mirrors: crates/zed-verify/src/law_replay/group_a2.rs
+//!
+//! Implements `replay_discard_reindex_commutation`, `CommuteMatch`, `try_commute_discard_reindex`,
+//! `match_discard_reindex`, `replay_disjoint_union_distribution`, `try_distribute_over_union`, and
+//! `match_union_dist`. Law 4 lives in `group_a2`.
+
+import verify.law_replay.clone.{is_key_only_binary_pred};
+
+import verify.law_replay.group_a1.{emit_composed_key_only_pred, emit_composed_unary_lambda};
+
+import verify.law_replay.group_util.{arity_is, fact_at, node_is_prim, node_opt, node_region};
+
+import verify.law_replay.guards.{
+  is_bool_selector_lambda,
+  is_pure_total_lambda_val,
+  is_pure_total_node,
+  region_cannot_fail,
+};
+
+import verify.law_replay.guards_core.{lambda_arity, lambda_body_of};
+
+import verify.law_replay.index_batch.{
+  BatchModOut,
+  ReplayBatch,
+  replay_batch_can_fire_one,
+  replay_batch_can_fire_pair,
+  replay_batch_downgrade_unique,
+  replay_batch_mark_covered_pair,
+  replay_batch_mark_dead,
+  replay_batch_resolve,
+  replay_batch_substitute,
+};
+
+import verify.law_replay.index_core.{
+  ReplayIndex,
+  replay_index_is_single_use,
+  replay_index_producer,
+  replay_index_remap_of,
+};
+
+import verify.law_replay.index_emit.{collect_prim_nodes, node_span, replay_batch_emit_prim};
+
+import span.types.{Span};
+
+import verify.law_replay.keypath.{emit_site_before, node_inputs_arr, node_outputs_arr};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Law 5 (`DiscardReindexCommutation`): `discard(reindex(f, r, v), p) == reindex(discard(f, p . r), r, v)`.
+///
+/// Mirrors `group_a2::replay_discard_reindex_commutation`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_discard_reindex_commutation(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  cands = collect_prim_nodes(m, b, #discard);
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < cands.len;
+    cand = cands[i] else #outOfBounds -> (-1, -1);
+    (rid, n_disc) = cand;
+    st' = if !replay_batch_can_fire_one(st.batch, n_disc) { st } else {
+      match match_discard_reindex(st.module, idx, st.batch, rid, n_disc) {
+        #none -> st,
+        #some(cm) -> try_commute_discard_reindex(st, idx, rid, n_disc, cm),
+      }
+    };
+    st
+  }
+}
+
+/// Law 6 (`DisjointUnionDistribution`): `op(A ++ B) == op(A) ++ op(B)` for linear `Reindex` and `Discard`
+/// over `ArrayConcat`, `SeqConcat` and `SetUnion`.
+///
+/// Mirrors `group_a2::replay_disjoint_union_distribution`.
+///
+/// ## Params
+/// - [m]: Module being rewritten.
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+replay_disjoint_union_distribution(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut {
+  // Reindex candidates come first, then Discard candidates, as in Rust.
+  cands = collect_prim_nodes(m, b, #reindex) ++ collect_prim_nodes(m, b, #discard);
+  loop i {
+    initial st = BatchModOut(batch: b, module: m);
+    while i < cands.len;
+    cand = cands[i] else #outOfBounds -> (-1, -1);
+    (rid, nid) = cand;
+    st' = if replay_batch_can_fire_one(st.batch, nid) then try_distribute_over_union(
+      st,
+      idx,
+      rid,
+      nid,
+    ) else st;
+    st
+  }
+}
+
+/// Matched operands of one Law 5 site mirroring `group_a2::CommuteMatch`.
+///
+/// ## Fields
+/// - [n_reidx]: Inner `Reindex` node.
+/// - [d_in]: Inputs of the `Discard` node.
+/// - [d_out]: Output of the `Discard` node.
+/// - [r_in]: Inputs of [n_reidx].
+/// - [d_info]: Remap metadata of the `Discard` node.
+/// - [r_info]: Remap metadata of [n_reidx].
+/// - [key_only_2]: `true` when the predicate is a binary key-only predicate.
+/// - [sp_d]: Span of the `Discard` node.
+/// - [sp_r]: Span of [n_reidx].
+struct CommuteMatch {
+  n_reidx: int,
+  d_in: [int],
+  d_out: int,
+  r_in: [int],
+  d_info: NodeRemapInfo,
+  r_info: NodeRemapInfo,
+  key_only_2: bool,
+  sp_d: Span,
+  sp_r: Span,
+}
+
+/// Emits `reindex(discard(f, p . r), r, v)` for one matched Law 5 site.
+///
+/// Mirrors `group_a2::try_commute_discard_reindex` after its match.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [rid]: Region of [n_disc].
+/// - [n_disc]: `Discard` node.
+/// - [cm]: Matched [CommuteMatch].
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local try_commute_discard_reindex(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  rid: int,
+  n_disc: int,
+  cm: CommuteMatch,
+) -> BatchModOut {
+  r_in0 = cm.r_in[0] else #outOfBounds -> -1;
+  r_in1 = cm.r_in[1] else #outOfBounds -> -1;
+  d_in0 = cm.d_in[0] else #outOfBounds -> -1;
+  d_in1 = cm.d_in[1] else #outOfBounds -> -1;
+  has_vfn = cm.r_in.len > 2;
+  v_fn = cm.r_in[2] else #outOfBounds -> -1;
+  f_val = replay_batch_resolve(st.batch, r_in0);
+  site_d = emit_site_before(rid, n_disc, cm.sp_d);
+  // The new predicate reads keys through `r` (key-only) or values through `v` (value-only).
+  pred = if cm.key_only_2 {
+    e = emit_composed_key_only_pred(st.module, st.batch, site_d, r_in1, d_in1);
+    (BatchModOut(batch: e.batch, module: e.module), e.vid)
+  } else if has_vfn {
+    e = emit_composed_unary_lambda(st.module, st.batch, site_d, v_fn, d_in1);
+    (BatchModOut(batch: e.batch, module: e.module), e.vid)
+  } else { (st, replay_batch_resolve(st.batch, d_in1)) };
+  (s1, new_pred) = pred;
+  nd = replay_batch_emit_prim(
+    s1.batch,
+    s1.module,
+    site_d,
+    #discard,
+    [f_val, new_pred],
+    fact_at(s1.module, f_val),
+  );
+  m1 = nd.module with { remaps = nd.module.remaps.push(cm.d_info with { node = nd.nid }) };
+  extra: [int] = if has_vfn then [replay_batch_resolve(nd.batch, v_fn)] else [];
+  new_r_in = [nd.vid, replay_batch_resolve(nd.batch, r_in1)] ++ extra;
+  site_r = emit_site_before(rid, n_disc, cm.sp_r);
+  nr = replay_batch_emit_prim(nd.batch, m1, site_r, #reindex, new_r_in, fact_at(m1, cm.d_out));
+  m2 = nr.module with { remaps = nr.module.remaps.push(cm.r_info with { node = nr.nid }) };
+  b1 = replay_batch_mark_dead(replay_batch_substitute(nr.batch, cm.d_out, nr.vid), n_disc);
+  // The inner `Reindex` dies only when the `Discard` was its single use.
+  b2 = if replay_index_is_single_use(idx, d_in0) then replay_batch_mark_dead(b1, cm.n_reidx) else b1;
+  BatchModOut(batch: replay_batch_mark_covered_pair(b2, n_disc, cm.n_reidx), module: m2)
+}
+
+/// Matches the `Discard` half of a Law 5 site and delegates the `Reindex` half to [match_commute_tail].
+///
+/// Mirrors `group_a2::match_discard_reindex`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+/// - [rid]: Region of [n_disc].
+/// - [n_disc]: Candidate `Discard` node.
+///
+/// ## Returns
+/// `#some(CommuteMatch)` or `#none`.
+local match_discard_reindex(m: ZirModule, idx: ReplayIndex, b: ReplayBatch, rid: int, n_disc: int) -> #some(
+  CommuteMatch,
+)
+  | #none {
+  d_in = node_inputs_arr(m, n_disc);
+  d_out = node_outputs_arr(m, n_disc);
+  d_in0 = d_in[0] else #outOfBounds -> -1;
+  d_in1 = d_in[1] else #outOfBounds -> -1;
+  if d_in.len != 2 || d_out.len != 1 || !is_bool_selector_lambda(m, idx, d_in1) { #none } else {
+    match replay_index_producer(idx, d_in0) {
+      #none -> #none,
+      #some(n_reidx) -> match (
+        replay_index_remap_of(idx, m, n_reidx),
+        replay_index_remap_of(idx, m, n_disc),
+      ) {
+        (#some(r_info), #some(d_info)) -> match_commute_tail(
+          m,
+          idx,
+          b,
+          rid,
+          n_disc,
+          d_in,
+          d_out,
+          n_reidx,
+          r_info,
+          d_info,
+        ),
+        _ -> #none,
+      },
+    }
+  }
+}
+
+/// Checks the `Reindex` half of a Law 5 site.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+/// - [rid]: Region of [n_disc].
+/// - [n_disc]: `Discard` node.
+/// - [d_in]: `Discard` inputs.
+/// - [d_out]: `Discard` outputs.
+/// - [n_reidx]: Producer of the `Discard` source.
+/// - [r_info]: Remap metadata of [n_reidx].
+/// - [d_info]: Remap metadata of [n_disc].
+///
+/// ## Returns
+/// `#some(CommuteMatch)` or `#none`.
+local match_commute_tail(
+  m: ZirModule,
+  idx: ReplayIndex,
+  b: ReplayBatch,
+  rid: int,
+  n_disc: int,
+  d_in: [int],
+  d_out: [int],
+  n_reidx: int,
+  r_info: NodeRemapInfo,
+  d_info: NodeRemapInfo,
+) -> #some(CommuteMatch) | #none {
+  r_in = node_inputs_arr(m, n_reidx);
+  d_in1 = d_in[1] else #outOfBounds -> -1;
+  pred_arity = lambda_arity(m, idx, d_in1);
+  key_only_2 = arity_is(pred_arity, 2, 1) && is_key_only_binary_pred(m, idx, d_in1);
+  val_only_1 = arity_is(pred_arity, 1, 1);
+  vf = r_in[2] else #outOfBounds -> -1;
+  // An optional value function must be a unary lambda whose body cannot fail.
+  val_fn_safe = r_in.len <= 2
+    || arity_is(lambda_arity(m, idx, vf), 1, 1)
+      && match lambda_body_of(m, idx, vf) { #some(bd) -> region_cannot_fail(m, idx, bd), #none -> false };
+  r_in1 = r_in[1] else #outOfBounds -> -1;
+  eligible = replay_batch_can_fire_pair(b, n_disc, n_reidx)
+    && node_region(m, n_reidx) == rid
+    && node_is_prim(m, n_reidx, #reindex)
+    && !r_info.may_collide
+    && !d_info.may_collide
+    && r_in.len >= 2
+    && (key_only_2 || val_only_1)
+    && is_pure_total_lambda_val(m, idx, r_in1)
+    && arity_is(lambda_arity(m, idx, r_in1), 1, 1)
+    && val_fn_safe;
+  d_out0 = d_out[0] else #outOfBounds -> -1;
+  if eligible then #some(
+    CommuteMatch(
+      n_reidx:,
+      d_in:,
+      d_out: d_out0,
+      r_in:,
+      d_info:,
+      r_info:,
+      key_only_2:,
+      sp_d: node_span(m, n_disc),
+      sp_r: node_span(m, n_reidx),
+    ),
+  ) else #none
+}
+
+/// Matched operands of one Law 6 site (the Rust `(op, info, u_nid, u_op)` tuple).
+///
+/// ## Fields
+/// - [op]: Distributed primitive (`Reindex` or `Discard`).
+/// - [info]: Remap metadata of the distributed node.
+/// - [u_nid]: Union producer node.
+/// - [u_op]: Union primitive.
+struct UnionDistMatch { op: PrimOp, info: NodeRemapInfo, u_nid: int, u_op: PrimOp }
+
+/// Distributes one matched `op` over the two halves of its union source.
+///
+/// Mirrors `group_a2::try_distribute_over_union`.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [rid]: Region of [nid].
+/// - [nid]: Candidate node.
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local try_distribute_over_union(st: BatchModOut, idx: ReplayIndex, rid: int, nid: int) -> BatchModOut {
+  inputs = node_inputs_arr(st.module, nid);
+  outputs = node_outputs_arr(st.module, nid);
+  match match_union_dist(st.module, idx, st.batch, rid, nid, inputs, outputs) {
+    #none -> st,
+    #some(ud) -> {
+      u_in = node_inputs_arr(st.module, ud.u_nid);
+      if u_in.len != 2 then st else emit_union_dist(st, idx, rid, nid, inputs, outputs, ud, u_in)
+    },
+  }
+}
+
+/// Emits `op(A) ++ op(B)` for one matched Law 6 site.
+///
+/// ## Params
+/// - [st]: Current [BatchModOut].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [rid]: Region of [nid].
+/// - [nid]: Distributed node.
+/// - [inputs]: Inputs of [nid].
+/// - [outputs]: Outputs of [nid].
+/// - [ud]: Matched [UnionDistMatch].
+/// - [u_in]: Union inputs `[A, B]`.
+///
+/// ## Returns
+/// Updated [BatchModOut].
+local emit_union_dist(
+  st: BatchModOut,
+  idx: ReplayIndex,
+  rid: int,
+  nid: int,
+  inputs: [int],
+  outputs: [int],
+  ud: UnionDistMatch,
+  u_in: [int],
+) -> BatchModOut {
+  out0 = outputs[0] else #outOfBounds -> -1;
+  in0 = inputs[0] else #outOfBounds -> -1;
+  ua = u_in[0] else #outOfBounds -> -1;
+  ub = u_in[1] else #outOfBounds -> -1;
+  out_fact = fact_at(st.module, out0);
+  a0 = replay_batch_resolve(st.batch, ua);
+  b0 = replay_batch_resolve(st.batch, ub);
+  // Function operands are shared by both halves, so each loses `#unique`.
+  fns = loop j {
+    initial cur = st;
+    initial args: [int] = [];
+    while j + 1 < inputs.len;
+    fn_v = inputs[j + 1] else #outOfBounds -> -1;
+    rv = replay_batch_resolve(cur.batch, fn_v);
+    cur' = replay_batch_downgrade_unique(cur.batch, cur.module, rv);
+    args' = args.push(rv);
+    (cur, args)
+  };
+  (s1, args) = fns;
+  // A shared union source also loses `#unique` on both halves.
+  s2 = if replay_index_is_single_use(idx, in0) { s1 } else {
+    d = replay_batch_downgrade_unique(s1.batch, s1.module, a0);
+    replay_batch_downgrade_unique(d.batch, d.module, b0)
+  };
+  site_n = emit_site_before(rid, nid, node_span(s2.module, nid));
+  site_u = emit_site_before(rid, nid, node_span(s2.module, ud.u_nid));
+  na = replay_batch_emit_prim(s2.batch, s2.module, site_n, ud.op, [a0] ++ args, out_fact);
+  nb = replay_batch_emit_prim(na.batch, na.module, site_n, ud.op, [b0] ++ args, out_fact);
+  m1 = nb.module with {
+    remaps = nb.module.remaps.push(ud.info with { node = na.nid }).push(ud.info with { node = nb.nid }),
+  };
+  merged = replay_batch_emit_prim(nb.batch, m1, site_u, ud.u_op, [na.vid, nb.vid], out_fact);
+  b1 = replay_batch_mark_dead(replay_batch_substitute(merged.batch, out0, merged.vid), nid);
+  b2 = if replay_index_is_single_use(idx, in0) then replay_batch_mark_dead(b1, ud.u_nid) else b1;
+  BatchModOut(batch: replay_batch_mark_covered_pair(b2, nid, ud.u_nid), module: merged.module)
+}
+
+/// Returns `true` iff [op] is a disjoint-union constructor (`ArrayConcat`, `SeqConcat`, `SetUnion`).
+///
+/// ## Params
+/// - [op]: Candidate [PrimOp].
+///
+/// ## Returns
+/// `true` for a union constructor.
+local is_union_op(op: PrimOp) -> bool = match op {
+  #arrayConcat -> true,
+  #seqConcat -> true,
+  #setUnion -> true,
+  _ -> false,
+};
+
+/// Matches one Law 6 site: a linear pure `op` whose source is a pure union in the same region.
+///
+/// Mirrors `group_a2::match_union_dist`.
+///
+/// ## Params
+/// - [m]: Owning [ZirModule].
+/// - [idx]: [ReplayIndex] of the pre-step module.
+/// - [b]: Active [ReplayBatch].
+/// - [rid]: Region of [nid].
+/// - [nid]: Candidate node.
+/// - [inputs]: Inputs of [nid].
+/// - [outputs]: Outputs of [nid].
+///
+/// ## Returns
+/// `#some(UnionDistMatch)` or `#none`.
+local match_union_dist(
+  m: ZirModule,
+  idx: ReplayIndex,
+  b: ReplayBatch,
+  rid: int,
+  nid: int,
+  inputs: [int],
+  outputs: [int],
+) -> #some(UnionDistMatch) | #none = match (node_opt(m, nid), replay_index_remap_of(idx, m, nid)) {
+  (#some(n), #some(info)) -> match n.kind {
+    #prim(op) -> {
+      in0 = inputs[0] else #outOfBounds -> -1;
+      // Every function operand must be a pure-total lambda (checked only after the cheap tests).
+      head = inputs.len >= 2
+        && outputs.len == 1
+        && !info.may_collide
+        && loop j {
+          initial ok = true;
+          while ok && j + 1 < inputs.len;
+          f = inputs[j + 1] else #outOfBounds -> -1;
+          ok' = is_pure_total_lambda_val(m, idx, f);
+          ok
+        };
+      prod = if head then replay_index_producer(idx, in0) else #none;
+      match prod {
+        #none -> #none,
+        #some(u_nid) -> match node_opt(m, u_nid) {
+          #some(un) -> match un.kind {
+            #prim(u_op) -> if is_union_op(u_op)
+              && replay_batch_can_fire_pair(b, nid, u_nid)
+              && un.region == rid
+              && is_pure_total_node(m, idx, u_nid) then #some(
+              UnionDistMatch(op:, info:, u_nid:, u_op:),
+            ) else #none,
+            _ -> #none,
+          },
+          #none -> #none,
+        },
+      }
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};

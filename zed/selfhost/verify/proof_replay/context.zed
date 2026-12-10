@@ -1,0 +1,278 @@
+//! Cold-cache `--replay-only` verification context and external subject inputs.
+//!
+//! Mirrors: crates/zed-verify/src/proof_replay/verify.rs (`ReplayContext` and external subject inputs).
+
+import verify.proof_kernel.context.{LawContext};
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+import intern.interner.{StringInterner};
+
+import hash.digest.{Digest};
+
+import verify.fptaylor.model.{FpTaylorDag};
+
+import zir.ir.{ZirModule};
+
+import verify.proof_replay.types.{proof_kernel_version};
+
+/// External goal and sealed law registry required to replay a `ProofKernel` entry.
+///
+/// ## Fields
+/// - [ctx]: Sealed `LawContext` (axioms and previously verified theorems).
+/// - [goal]: Target proposition checked by `proof_kernel_verify`.
+struct ProofKernelReplayInput { ctx: LawContext, goal: ProofExpr }
+
+/// External ZIR module and interner required to replay a `TraceOrderCert` entry.
+///
+/// ## Fields
+/// - [module]: Target `ZirModule` whose alpha-hash must equal `cert.module_alpha_hash`.
+/// - [interner]: Symbol interner matching [module].
+struct TraceOrderReplayInput { module: ZirModule, interner: StringInterner }
+
+/// External before/after ZIR modules and policy required to replay a `CombinedOptCert`.
+///
+/// ## Fields
+/// - [before]: Pre-optimization `ZirModule`.
+/// - [after]: Post-optimization `ZirModule`.
+/// - [interner]: Symbol interner matching [before] and [after].
+/// - [allow_assumed]: Whether `#assumed` steps are permitted during combined replay.
+struct CombinedOptReplayInput {
+  before: ZirModule,
+  after: ZirModule,
+  interner: StringInterner,
+  allow_assumed: bool,
+}
+
+/// External trusted binding required to replay a `TerminationCert` entry.
+///
+/// ## Variants
+/// - `#trustedDigest(Digest)`: Caller-supplied trusted `term_cert_digest(&cert)`.
+/// - `#zirModule(ZirModule, StringInterner)`: Live ZIR module verified against `cert`.
+type TerminationReplayInput = #trustedDigest(Digest) | #zirModule(ZirModule, StringInterner);
+
+/// Cold-cache `--replay-only` verification environment supplying external bindings.
+///
+/// ## Fields
+/// - [expected_kernel_version]: Expected running proof kernel version.
+/// - [expected_subjects]: Subject digests that must be present and verified.
+/// - [required_pin]: Optional `zed.pins` `proof <blake3> <pkg>` line.
+/// - [allow_assumed]: Whether `#assumed` grades are accepted (`false`: fail closed).
+/// - [proof_kernel_inputs]: Map from subject hex digest to [ProofKernelReplayInput].
+/// - [fptaylor_dags]: Map from subject hex digest to `FpTaylorDag`.
+/// - [cost_cert_inputs]: Map from subject hex digest to expected `cost_cert_digest`.
+/// - [trace_order_inputs]: Map from subject hex digest to [TraceOrderReplayInput].
+/// - [termination_cert_inputs]: Map from subject hex digest to [TerminationReplayInput].
+/// - [combined_opt_inputs]: Map from subject hex digest to [CombinedOptReplayInput].
+struct ReplayContext {
+  expected_kernel_version: int,
+  expected_subjects: [Digest],
+  required_pin: #some(Utf8String) | #none,
+  allow_assumed: bool,
+  proof_kernel_inputs: Map(Utf8String, ProofKernelReplayInput),
+  fptaylor_dags: Map(Utf8String, FpTaylorDag),
+  cost_cert_inputs: Map(Utf8String, Digest),
+  trace_order_inputs: Map(Utf8String, TraceOrderReplayInput),
+  termination_cert_inputs: Map(Utf8String, TerminationReplayInput),
+  combined_opt_inputs: Map(Utf8String, CombinedOptReplayInput),
+}
+
+/// Creates a strict fail-closed `--replay-only` [ReplayContext].
+///
+/// ## Returns
+/// Default [ReplayContext] with `allow_assumed = false` and empty input maps.
+replay_context_new() -> ReplayContext = ReplayContext(
+  expected_kernel_version: proof_kernel_version(),
+  expected_subjects: [],
+  required_pin: #none,
+  allow_assumed: false,
+  proof_kernel_inputs: Map(),
+  fptaylor_dags: Map(),
+  cost_cert_inputs: Map(),
+  trace_order_inputs: Map(),
+  termination_cert_inputs: Map(),
+  combined_opt_inputs: Map(),
+);
+
+/// Requires [subject_digest] to be present and verified in the artifact.
+///
+/// ## Params
+/// - [ctx]: Existing replay context.
+/// - [subject_digest]: Required subject BLAKE3 digest.
+///
+/// ## Returns
+/// Updated [ReplayContext].
+replay_context_with_expected_subject(ctx: ReplayContext, subject_digest: Digest) -> ReplayContext = ctx with {
+  expected_subjects = ctx.expected_subjects.push(subject_digest),
+};
+
+/// Requires the artifact to match a `zed.pins` `proof <blake3> <pkg>` pin line.
+///
+/// ## Params
+/// - [ctx]: Existing replay context.
+/// - [pin_line]: Canonical pin line.
+///
+/// ## Returns
+/// Updated [ReplayContext].
+replay_context_with_required_pin(ctx: ReplayContext, pin_line: Utf8String) -> ReplayContext = ctx with {
+  required_pin = #some(pin_line),
+};
+
+/// Registers a [ProofKernelReplayInput] for [subject_digest].
+///
+/// ## Params
+/// - [ctx]: Existing replay context.
+/// - [subject_digest]: Target subject digest.
+/// - [input]: External sealed `LawContext` and goal proposition.
+///
+/// ## Returns
+/// Updated [ReplayContext].
+replay_context_with_proof_kernel_input(
+  ctx: ReplayContext,
+  subject_digest: Digest,
+  input: ProofKernelReplayInput,
+) -> ReplayContext = ctx with {
+  proof_kernel_inputs = ctx.proof_kernel_inputs.set(subject_digest.to_hex, input),
+};
+
+/// Registers an `FpTaylorDag` for [subject_digest].
+///
+/// ## Params
+/// - [ctx]: Existing replay context.
+/// - [subject_digest]: Target subject digest.
+/// - [dag]: External `FpTaylorDag`.
+///
+/// ## Returns
+/// Updated [ReplayContext].
+replay_context_with_fptaylor_dag(
+  ctx: ReplayContext,
+  subject_digest: Digest,
+  dag: FpTaylorDag,
+) -> ReplayContext = ctx with { fptaylor_dags = ctx.fptaylor_dags.set(subject_digest.to_hex, dag) };
+
+/// Registers a [TraceOrderReplayInput] for [subject_digest].
+///
+/// ## Params
+/// - [ctx]: Existing replay context.
+/// - [subject_digest]: Target subject digest.
+/// - [input]: External `ZirModule` and `StringInterner`.
+///
+/// ## Returns
+/// Updated [ReplayContext].
+replay_context_with_trace_order_input(
+  ctx: ReplayContext,
+  subject_digest: Digest,
+  input: TraceOrderReplayInput,
+) -> ReplayContext = ctx with {
+  trace_order_inputs = ctx.trace_order_inputs.set(subject_digest.to_hex, input),
+};
+
+/// Registers a [CombinedOptReplayInput] for [subject_digest].
+///
+/// ## Params
+/// - [ctx]: Existing replay context.
+/// - [subject_digest]: Target subject digest.
+/// - [input]: External before/after ZIR modules and policy.
+///
+/// ## Returns
+/// Updated [ReplayContext].
+replay_context_with_combined_opt_input(
+  ctx: ReplayContext,
+  subject_digest: Digest,
+  input: CombinedOptReplayInput,
+) -> ReplayContext = ctx with {
+  combined_opt_inputs = ctx.combined_opt_inputs.set(subject_digest.to_hex, input),
+};
+
+/// Registers a trusted `(subject_digest, expected_cert_digest)` pair for `CostCert` replay.
+///
+/// ## Params
+/// - [ctx]: Existing replay context.
+/// - [subject_digest]: Target subject digest.
+/// - [expected_cert_digest]: Expected canonical `cost_cert_digest`.
+///
+/// ## Returns
+/// Updated [ReplayContext].
+replay_context_with_cost_cert_input(
+  ctx: ReplayContext,
+  subject_digest: Digest,
+  expected_cert_digest: Digest,
+) -> ReplayContext = ctx with {
+  cost_cert_inputs = ctx.cost_cert_inputs.set(subject_digest.to_hex, expected_cert_digest),
+};
+
+/// Registers a slice of trusted `(subject_digest, expected_cert_digest)` `CostCert` pairs.
+///
+/// ## Params
+/// - [ctx]: Existing replay context.
+/// - [inputs]: Array of `(subject, expected_cert_digest)` pairs.
+///
+/// ## Returns
+/// Updated [ReplayContext].
+replay_context_with_cost_cert_inputs(ctx: ReplayContext, inputs: [(Digest, Digest)]) -> ReplayContext {
+  m2 = loop i {
+    initial m = ctx.cost_cert_inputs;
+    while i < inputs.len;
+    (subj, exp) = inputs[i] else #outOfBounds -> (Digest(bytes: []), Digest(bytes: []));
+    m' = m.set(subj.to_hex, exp);
+    m
+  };
+  ctx with { cost_cert_inputs = m2 }
+}
+
+/// Registers a trusted [TerminationReplayInput] for [subject_digest].
+///
+/// ## Params
+/// - [ctx]: Existing replay context.
+/// - [subject_digest]: Target subject digest.
+/// - [input]: Trusted digest or live ZIR module binding.
+///
+/// ## Returns
+/// Updated [ReplayContext].
+replay_context_with_termination_cert_input(
+  ctx: ReplayContext,
+  subject_digest: Digest,
+  input: TerminationReplayInput,
+) -> ReplayContext = ctx with {
+  termination_cert_inputs = ctx.termination_cert_inputs.set(subject_digest.to_hex, input),
+};
+
+/// Registers a slice of trusted `(subject_digest, expected_term_cert_digest)` pairs.
+///
+/// ## Params
+/// - [ctx]: Existing replay context.
+/// - [inputs]: Array of `(subject, expected_term_cert_digest)` pairs.
+///
+/// ## Returns
+/// Updated [ReplayContext].
+replay_context_with_termination_cert_inputs(ctx: ReplayContext, inputs: [(Digest, Digest)]) -> ReplayContext {
+  m2 = loop i {
+    initial m = ctx.termination_cert_inputs;
+    while i < inputs.len;
+    (subj, exp) = inputs[i] else #outOfBounds -> (Digest(bytes: []), Digest(bytes: []));
+    m' = m.set(subj.to_hex, #trustedDigest(exp));
+    m
+  };
+  ctx with { termination_cert_inputs = m2 }
+}
+
+/// Registers a live `ZirModule` and `StringInterner` for ZIR-bound `TerminationCert` replay.
+///
+/// ## Params
+/// - [ctx]: Existing replay context.
+/// - [subject_digest]: Target subject digest.
+/// - [module]: Target ZIR module.
+/// - [interner]: Symbol interner matching [module].
+///
+/// ## Returns
+/// Updated [ReplayContext].
+replay_context_with_termination_zir_input(
+  ctx: ReplayContext,
+  subject_digest: Digest,
+  module: ZirModule,
+  interner: StringInterner,
+) -> ReplayContext = replay_context_with_termination_cert_input(
+  ctx,
+  subject_digest,
+  #zirModule(module, interner),
+);

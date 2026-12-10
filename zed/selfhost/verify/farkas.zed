@@ -1,0 +1,298 @@
+//! Independent `O(|cert|)` replay of 3-opcode Farkas / Gomory-Chvatal linear contradiction certificates over
+//! exact integers.
+//!
+//! Mirrors: crates/zed-verify/src/farkas.rs 1-to-1. Every replayed row is satisfied by every assignment
+//! satisfying all premises (and, once `#negatedGoal` is cited, violating the goal), with integer variables
+//! taking integer values. A final row `0 <= b` with `b < 0` proves unsatisfiability.
+
+import ds.id.{fill_ints, set_int};
+
+import verify.codec_int.{int_div_floor};
+
+import verify.linear.{
+  Combine,
+  FarkasCert,
+  FarkasStep,
+  LinearIneq,
+  LinearProblem,
+  LinearTerm,
+  OptLinearIneq,
+  RowDefect,
+  VarDomain,
+  check_row,
+  linear_ineq_is_contradiction,
+  weighted_sum,
+};
+
+import zir.arr.{get_int};
+
+/// Conclusion established by an accepted linear certificate.
+///
+/// ## Variants
+/// - [#infeasible]: the premises alone admit no satisfying assignment.
+/// - [#entailsGoal]: the premises entail the goal (its integer negation was refuted).
+type FarkasConclusion = #infeasible | #entailsGoal;
+
+/// Rejection reasons of the linear certificate replayer.
+///
+/// ## Variants
+/// - [#emptyCertificate]: certificate contains no steps.
+/// - [#malformedPremise(int, RowDefect)]: premise at index failed canonical row check.
+/// - [#malformedGoal(RowDefect)]: goal row failed canonical row check.
+/// - [#premiseOutOfRange(int, int)]: `(step, premise)` cites a missing premise.
+/// - [#stepRefOutOfRange(int, int)]: `(step, reference)` points to a non-earlier step.
+/// - [#nonPositiveWeight(int)]: step uses a zero or negative weight.
+/// - [#nonPositiveDivisor(int)]: step uses a zero or negative tightening divisor.
+/// - [#missingGoal(int)]: step cites `#negatedGoal` with no declared goal.
+/// - [#nonIntegerGoal(int, int)]: `(step, var)` negates a goal over a rational variable.
+/// - [#cutOnRationalVar(int, int)]: `(step, var)` tightens over a rational variable.
+/// - [#cutNotDivisible(int, int)]: `(step, var)` tightens a non-divisible coefficient.
+/// - [#notContradiction]: final row is not `0 <= b` with `b < 0`.
+type FarkasError = #emptyCertificate
+  | #malformedPremise(int, RowDefect)
+  | #malformedGoal(RowDefect)
+  | #premiseOutOfRange(int, int)
+  | #stepRefOutOfRange(int, int)
+  | #nonPositiveWeight(int)
+  | #nonPositiveDivisor(int)
+  | #missingGoal(int)
+  | #nonIntegerGoal(int, int)
+  | #cutOnRationalVar(int, int)
+  | #cutNotDivisible(int, int)
+  | #notContradiction;
+
+/// Internal row storage slot for replay: premises stay zero-copy, derived rows live until their last consumer
+/// finishes.
+local type Slot = #slotPremise(int) | #slotOwned(LinearIneq) | #slotReleased;
+
+/// Result of [check_farkas_structure]: either reference counts per step or a [FarkasError].
+type StructureResult = #ok([int]) | #err(FarkasError);
+
+/// Result of [verify_farkas]: either a [FarkasConclusion] or a [FarkasError].
+type VerifyFarkasResult = #ok(FarkasConclusion) | #err(FarkasError);
+
+/// Internal row result carrying either a derived [LinearIneq] or a [FarkasError].
+local type RowRes = #ok(LinearIneq) | #err(FarkasError);
+
+/// Looks up the [VarDomain] of [var] in [problem], defaulting to `#ratDom` if out of range.
+local domain_of(problem: LinearProblem, var: int) -> VarDomain {
+  if var >= 0 && var < problem.domains.len { problem.domains[var] else #outOfBounds -> #ratDom } else {
+    #ratDom
+  }
+}
+
+/// Validates all premise rows and the optional goal row of [problem].
+local check_problem_rows(problem: LinearProblem) -> #ok | #err(FarkasError) {
+  var_count = problem.domains.len;
+  prem_err = loop i {
+    initial .res: #ok | #err(FarkasError) = #ok;
+    while i < problem.premises.len && match res { #ok -> true, _ -> false };
+    row = problem.premises[i] else #outOfBounds -> LinearIneq(terms: [], bound: 0);
+    chk = check_row(row, var_count);
+    is_bad = match chk { #ok -> false, _ -> true };
+    if is_bad {
+      res' = match chk { #ok -> #ok, d -> #err(#malformedPremise(i, d)) };
+    };
+  }.res;
+  match prem_err {
+    #err(e) -> #err(e),
+    #ok -> match problem.goal {
+      #none -> #ok,
+      #some(g) -> match check_row(g, var_count) { #ok -> #ok, d -> #err(#malformedGoal(d)) },
+    },
+  }
+}
+
+/// Validates canonical premise/goal rows and every backward reference of [cert], returning the number of
+/// later references to each step.
+check_farkas_structure(problem: LinearProblem, cert: FarkasCert) -> StructureResult {
+  match check_problem_rows(problem) {
+    #err(e) -> #err(e),
+    #ok -> if cert.steps.len == 0 { #err(#emptyCertificate) } else {
+      has_goal = match problem.goal { #none -> false, #some(_) -> true };
+      st = loop step {
+        initial .uses = fill_ints(cert.steps.len, 0);
+        initial .err: #ok | #err(FarkasError) = #ok;
+        while step < cert.steps.len && match err { #ok -> true, _ -> false };
+        def_step: FarkasStep = #negatedGoal;
+        op: FarkasStep = cert.steps[step] else #outOfBounds -> def_step;
+        match op {
+          #premise(p) -> if p < 0 || p >= problem.premises.len {
+            err' = #err(#premiseOutOfRange(step, p));
+          },
+          #negatedGoal -> if !has_goal {
+            err' = #err(#missingGoal(step));
+          },
+          #combine(c) -> {
+            div_bad = match c.divisor { #none -> false, #some(d) -> d <= 0 };
+            if c.w1 <= 0 || c.w2 <= 0 {
+              err' = #err(#nonPositiveWeight(step));
+            } else if div_bad {
+              err' = #err(#nonPositiveDivisor(step));
+            } else if c.r1 < 0 || c.r1 >= step {
+              err' = #err(#stepRefOutOfRange(step, c.r1));
+            } else if c.r2 < 0 || c.r2 >= step {
+              err' = #err(#stepRefOutOfRange(step, c.r2));
+            } else {
+              u1 = set_int(uses, c.r1, get_int(uses, c.r1, 0) + 1);
+              uses' = set_int(u1, c.r2, get_int(u1, c.r2, 0) + 1);
+            };
+          },
+        };
+      };
+      match st.err { #err(e) -> #err(e), #ok -> #ok(st.uses) }
+    },
+  }
+}
+
+/// Resolves [slot] to its inequality, returning `#none` if released or out of range.
+local slot_row(slot: Slot, problem: LinearProblem) -> OptLinearIneq = match slot {
+  #slotPremise(id) -> if id >= 0 && id < problem.premises.len {
+    #some(problem.premises[id] else #outOfBounds -> LinearIneq(terms: [], bound: 0))
+  } else { #none },
+  #slotOwned(row) -> #some(row),
+  #slotReleased -> #none,
+};
+
+/// Updates [slots] at [idx] using an `RC=1` linear update.
+local set_slot(slots: [Slot], idx: int, val: Slot) -> [Slot] {
+  if idx >= 0 && idx < slots.len { slots.set(idx, val) else #outOfBounds -> [] } else { slots }
+}
+
+/// Decrements the reference count of [reference] and releases its slot after its last use.
+local release_slot(slots: [Slot], uses: [int], reference: int, last: int) {
+  cur = get_int(uses, reference, 0);
+  rem = if cur > 0 then cur - 1 else 0;
+  .uses = set_int(uses, reference, rem);
+  .slots = if rem == 0 && reference != last { set_slot(slots, reference, #slotReleased) } else { slots };
+}
+
+/// Computes the exact integer negation `-a * x <= -b - 1` of the problem's goal.
+local negate_goal(step: int, problem: LinearProblem) -> RowRes = match problem.goal {
+  #none -> #err(#missingGoal(step)),
+  #some(goal) -> {
+    st = loop i {
+      initial .terms: [LinearTerm] = [];
+      initial .err: #ok | #err(FarkasError) = #ok;
+      while i < goal.terms.len && match err { #ok -> true, _ -> false };
+      t = goal.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+      match domain_of(problem, t.var) {
+        #intDom -> {
+          terms' = terms.push(LinearTerm(var: t.var, coeff: -t.coeff));
+        },
+        #ratDom -> {
+          err' = #err(#nonIntegerGoal(step, t.var));
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(LinearIneq(terms: st.terms, bound: -(goal.bound + 1))) }
+  },
+};
+
+/// Applies Gomory-Chvatal divide-and-floor tightening of [row] by positive integer [d].
+local tighten_row(step: int, row: LinearIneq, d: int, problem: LinearProblem) -> RowRes {
+  if d <= 0 { #err(#nonPositiveDivisor(step)) } else {
+    st = loop i {
+      initial .terms: [LinearTerm] = [];
+      initial .err: #ok | #err(FarkasError) = #ok;
+      while i < row.terms.len && match err { #ok -> true, _ -> false };
+      t = row.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+      match domain_of(problem, t.var) {
+        #ratDom -> {
+          err' = #err(#cutOnRationalVar(step, t.var));
+        },
+        #intDom -> {
+          q = int_div_floor(t.coeff, d) else #divByZero -> 0;
+          if q * d != t.coeff {
+            err' = #err(#cutNotDivisible(step, t.var));
+          } else {
+            terms' = terms.push(LinearTerm(var: t.var, coeff: q));
+          };
+        },
+      };
+    };
+    match st.err {
+      #err(e) -> #err(e),
+      #ok -> {
+        bound = int_div_floor(row.bound, d) else #divByZero -> 0;
+        #ok(LinearIneq(terms: st.terms, bound:))
+      },
+    }
+  }
+}
+
+/// Replays one `#combine` step against [slots] and [problem].
+local combine_rows(step: int, c: Combine, problem: LinearProblem, slots: [Slot]) -> RowRes {
+  sa = slots[c.r1] else #outOfBounds -> #slotReleased;
+  sb = slots[c.r2] else #outOfBounds -> #slotReleased;
+  match slot_row(sa, problem) {
+    #none -> #err(#stepRefOutOfRange(step, c.r1)),
+    #some(a) -> match slot_row(sb, problem) {
+      #none -> #err(#stepRefOutOfRange(step, c.r2)),
+      #some(b) -> {
+        sum = weighted_sum(c.w1, a, c.w2, b);
+        match c.divisor { #none -> #ok(sum), #some(d) -> tighten_row(step, sum, d, problem) }
+      },
+    },
+  }
+}
+
+/// Independently replays [cert] against [problem] in $O(\sum |\text{row}|)$.
+verify_farkas(problem: LinearProblem, cert: FarkasCert) -> VerifyFarkasResult {
+  match check_farkas_structure(problem, cert) {
+    #err(e) -> #err(e),
+    #ok(init_uses) -> {
+      last = cert.steps.len - 1;
+      st = loop step {
+        initial .uses = init_uses;
+        initial .slots: [Slot] = [];
+        initial .cited_goal = false;
+        initial .err: #ok | #err(FarkasError) = #ok;
+        while step < cert.steps.len && match err { #ok -> true, _ -> false };
+        def_step: FarkasStep = #negatedGoal;
+        op: FarkasStep = cert.steps[step] else #outOfBounds -> def_step;
+        keep = get_int(uses, step, 0) > 0 || step == last;
+        match op {
+          #premise(id) -> {
+            slots' = slots.push(if keep then #slotPremise(id) else #slotReleased);
+          },
+          #negatedGoal -> {
+            cited_goal' = true;
+            match negate_goal(step, problem) {
+              #err(e) -> {
+                err' = #err(e);
+              },
+              #ok(row) -> {
+                slots' = slots.push(if keep then #slotOwned(row) else #slotReleased);
+              },
+            };
+          },
+          #combine(c) -> match combine_rows(step, c, problem, slots) {
+            #err(e) -> {
+              err' = #err(e);
+            },
+            #ok(row) -> {
+              r1 = release_slot(slots, uses, c.r1, last);
+              r2 = release_slot(r1.slots, r1.uses, c.r2, last);
+              uses' = r2.uses;
+              slots' = r2.slots.push(if keep then #slotOwned(row) else #slotReleased);
+            },
+          },
+        };
+      };
+      match st.err {
+        #err(e) -> #err(e),
+        #ok -> {
+          final_slot = st.slots[last] else #outOfBounds -> #slotReleased;
+          ok_contra = match slot_row(final_slot, problem) {
+            #some(r) -> linear_ineq_is_contradiction(r),
+            #none -> false,
+          };
+          if !ok_contra { #err(#notContradiction) } else if st.cited_goal { #ok(#entailsGoal) } else {
+            #ok(#infeasible)
+          }
+        },
+      }
+    },
+  }
+}

@@ -1,0 +1,257 @@
+//! Strictly iterative finite-domain materialization and mixed-radix odometer advancement over [BinderDomain]
+//! and [ProofVal].
+//!
+//! Mirrors: crates/zed-verify/src/discharge/expr_util.rs (`materialize_finite_domain`,
+//! `materialize_tuple_domain`) and `crates/zed-verify/src/discharge/rung1.rs` (`advance_odometer`) 1-to-1.
+
+import ds.id.{fill_ints, set_int};
+
+import intern.interner.{sym_id};
+
+import verify.discharge.expr_ops.{default_proof_val};
+
+import verify.discharge.types.{BinderDomain};
+
+import verify.discharge.types_ops.{binder_domain_finite_cardinality};
+
+import verify.proof_kernel.expr.{ProofVal};
+
+import zir.arr.{get_int};
+
+/// Result of [materialize_finite_domain], threading `next_index` for parametric shapes.
+///
+/// ## Fields
+/// - [ok]: `true` when materialization succeeded within `limit`.
+/// - [vals]: materialized ground values (empty when `ok == false` or empty domain).
+/// - [next_index]: updated fresh parametric slot index counter.
+struct MatDomainRes { ok: bool, vals: [ProofVal], next_index: int }
+
+/// Result of [advance_odometer] over mixed-radix domain indices.
+///
+/// ## Fields
+/// - [advanced]: `true` when odometer advanced to a new point; `false` on wrap-around.
+/// - [indices]: updated mixed-radix index vector.
+struct OdometerRes { advanced: bool, indices: [int] }
+
+/// Stack step for strictly iterative [materialize_finite_domain].
+///
+/// ## Variants
+/// - [#mdEmit(BinderDomain)]: materialize leaf domain or expand tuple product.
+/// - [#mdCombineTuple(int)]: take Cartesian product of trailing `n` materialized lists.
+local type MatStep = #mdEmit(BinderDomain) | #mdCombineTuple(int);
+
+/// Mutable state threaded through one iteration of [materialize_finite_domain].
+///
+/// ## Fields
+/// - [stk]: active materialization step stack.
+/// - [lists]: stack of materialized value lists.
+/// - [ni]: next fresh slot integer for `#bdParametricShape`.
+/// - [ok]: `false` if an unbounded domain is encountered.
+local struct MatState { stk: [MatStep], lists: [[ProofVal]], ni: int, ok: bool }
+
+/// Advances mixed-radix odometer [indices] against [domains], returning updated indices.
+///
+/// Mirrors `rung1.rs::advance_odometer` 1-to-1 in $O(k)$ worst-case / $O(1)$ amortized time.
+///
+/// ## Params
+/// - [indices]: current per-slot indices into [domains].
+/// - [domains]: materialized value lists per slot.
+///
+/// ## Returns
+/// [OdometerRes] with `advanced = false` once the last tuple wraps around.
+advance_odometer(indices: [int], domains: [[ProofVal]]) -> OdometerRes {
+  st = loop {
+    initial pos = indices.len;
+    initial .idx = indices;
+    initial .adv = false;
+    while pos > 0 && !adv;
+    p = pos - 1;
+    empty_vs: [ProofVal] = [];
+    dom_p: [ProofVal] = domains[p] else #outOfBounds -> empty_vs;
+    next_v = get_int(idx, p, 0) + 1;
+    if next_v < dom_p.len {
+      idx' = set_int(idx, p, next_v);
+      adv' = true;
+    } else {
+      idx' = set_int(idx, p, 0);
+      pos' = p;
+    };
+  };
+  OdometerRes(advanced: st.adv, indices: st.idx)
+}
+
+/// Forms the Cartesian tuple product of materialized domain component lists [parts].
+///
+/// Mirrors `materialize_tuple_domain`'s odometer loop 1-to-1.
+///
+/// ## Params
+/// - [parts]: materialized ground value list for each tuple element.
+///
+/// ## Returns
+/// Array of `#tuple` ground values (empty if any part is empty).
+local cartesian_tuple_parts(parts: [[ProofVal]]) -> [ProofVal] {
+  any_empty = loop i {
+    initial .em = false;
+    while i < parts.len && !em;
+    empty_vs: [ProofVal] = [];
+    part: [ProofVal] = parts[i] else #outOfBounds -> empty_vs;
+    if part.len == 0 {
+      em' = true;
+    };
+  }.em;
+  if any_empty { [] } else if parts.len == 0 { [#tuple([])] } else {
+    loop {
+      initial idx = fill_ints(parts.len, 0);
+      initial done = false;
+      initial .out: [ProofVal] = [];
+      while !done;
+      // Materialize one tuple at the current odometer position.
+      tup = loop j {
+        initial .es: [ProofVal] = [];
+        while j < parts.len;
+        empty_vs: [ProofVal] = [];
+        part: [ProofVal] = parts[j] else #outOfBounds -> empty_vs;
+        v: ProofVal = part[get_int(idx, j, 0)] else #outOfBounds -> default_proof_val();
+        es' = es.push(v);
+      }.es;
+      out' = out.push(#tuple(tup));
+      nxt = advance_odometer(idx, parts);
+      idx' = nxt.indices;
+      if !nxt.advanced {
+        done' = true;
+      };
+    }.out
+  }
+}
+
+/// Pops the final [MatStep] from [stk], returning the remaining prefix.
+///
+/// ## Params
+/// - [stk]: materialization step stack.
+///
+/// ## Returns
+/// Remaining stack prefix.
+local pop_mat_step(stk: [MatStep]) -> [MatStep] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    def_s: MatStep = #mdCombineTuple(0);
+    loop i {
+      initial .out: [MatStep] = [];
+      while i < n - 1;
+      el: MatStep = stk[i] else #outOfBounds -> def_s;
+      out' = out.push(el);
+    }.out
+  }
+}
+
+/// Materializes one leaf or tuple-expansion `#mdEmit(d)` step onto [st].
+///
+/// ## Params
+/// - [d]: domain node to materialize.
+/// - [rest]: remaining step stack.
+/// - [st]: current materialization state.
+///
+/// ## Returns
+/// Updated [MatState].
+local step_mat_emit(d: BinderDomain, rest: [MatStep], st: MatState) -> MatState = match d {
+  #bdBool -> MatState(stk: rest, lists: st.lists.push([#bool(false), #bool(true)]), ni: st.ni, ok: true),
+  #bdFiniteAtoms(atoms) -> {
+    vs = loop i {
+      initial .acc: [ProofVal] = [];
+      while i < atoms.len;
+      a = atoms[i] else #outOfBounds -> sym_id(0);
+      acc' = acc.push(#atom(a));
+    }.acc;
+    MatState(stk: rest, lists: st.lists.push(vs), ni: st.ni, ok: true)
+  },
+  #bdFiniteVals(vals) -> MatState(stk: rest, lists: st.lists.push(vals), ni: st.ni, ok: true),
+  #bdIntRange(bounds) -> {
+    vs = loop {
+      initial cur = bounds.lo;
+      initial .acc: [ProofVal] = [];
+      while cur <= bounds.hi;
+      acc' = acc.push(#int(cur));
+      cur' = cur + 1;
+    }.acc;
+    MatState(stk: rest, lists: st.lists.push(vs), ni: st.ni, ok: true)
+  },
+  #bdParametricShape(ps) -> {
+    // Allocate `arity` consecutive slot integers matching Rust `next_index`.
+    slots = loop i {
+      initial .acc: [ProofVal] = [];
+      while i < ps.arity;
+      acc' = acc.push(#int(st.ni + i));
+    }.acc;
+    MatState(stk: rest, lists: st.lists.push([#tuple(slots)]), ni: st.ni + ps.arity, ok: true)
+  },
+  #bdTuple(elems) -> {
+    s0 = rest.push(#mdCombineTuple(elems.len));
+    s1 = loop i {
+      initial .s = s0;
+      while i < elems.len;
+      ed: BinderDomain = elems[elems.len - 1 - i] else #outOfBounds -> #bdInt;
+      s' = s.push(#mdEmit(ed));
+    }.s;
+    MatState(stk: s1, lists: st.lists, ni: st.ni, ok: true)
+  },
+  #bdInt -> MatState(stk: rest, lists: st.lists, ni: st.ni, ok: false),
+};
+
+/// Combines trailing [n] materialized lists on [lists] via [cartesian_tuple_parts].
+///
+/// ## Params
+/// - [n]: tuple arity.
+/// - [lists]: stack of materialized value lists.
+///
+/// ## Returns
+/// Updated stack with trailing [n] lists replaced by their Cartesian product.
+local step_mat_combine(n: int, lists: [[ProofVal]]) -> [[ProofVal]] {
+  start = if lists.len > n then lists.len - n else 0;
+  empty_vs: [ProofVal] = [];
+  prefix = loop i {
+    initial .p: [[ProofVal]] = [];
+    while i < start;
+    el: [ProofVal] = lists[i] else #outOfBounds -> empty_vs;
+    p' = p.push(el);
+  }.p;
+  parts = loop i {
+    initial .p: [[ProofVal]] = [];
+    while start + i < lists.len;
+    el: [ProofVal] = lists[start + i] else #outOfBounds -> empty_vs;
+    p' = p.push(el);
+  }.p;
+  prefix.push(cartesian_tuple_parts(parts))
+}
+
+/// Materializes all values of finite domain [dom] up to [limit], threading [next_index].
+///
+/// Mirrors `materialize_finite_domain` and `materialize_tuple_domain` strictly iteratively.
+///
+/// ## Params
+/// - [dom]: binder domain to enumerate.
+/// - [limit]: maximum permitted cardinality.
+/// - [next_index]: fresh slot counter for `#bdParametricShape`.
+///
+/// ## Returns
+/// [MatDomainRes] with `ok = false` if [dom] is unbounded or exceeds [limit].
+materialize_finite_domain(dom: BinderDomain, limit: int, next_index: int) -> MatDomainRes {
+  card_ok = match binder_domain_finite_cardinality(dom) { #cardSome(c) -> c <= limit, #cardNone -> false };
+  if !card_ok { MatDomainRes(ok: false, vals: [], next_index:) } else {
+    def_s: MatStep = #mdCombineTuple(0);
+    fin = loop {
+      initial .st: MatState = MatState(stk: [#mdEmit(dom)], lists: [], ni: next_index, ok: true);
+      while st.ok && st.stk.len > 0;
+      step: MatStep = st.stk[st.stk.len - 1] else #outOfBounds -> def_s;
+      rest = pop_mat_step(st.stk);
+      st' = match step {
+        #mdEmit(d) -> step_mat_emit(d, rest, st),
+        #mdCombineTuple(n) -> MatState(stk: rest, lists: step_mat_combine(n, st.lists), ni: st.ni, ok: true),
+      };
+    }.st;
+    if !fin.ok || fin.lists.len == 0 { MatDomainRes(ok: false, vals: [], next_index: fin.ni) } else {
+      empty_vs: [ProofVal] = [];
+      vs: [ProofVal] = fin.lists[fin.lists.len - 1] else #outOfBounds -> empty_vs;
+      MatDomainRes(ok: true, vals: vs, next_index: fin.ni)
+    }
+  }
+}
