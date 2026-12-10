@@ -1,5 +1,6 @@
 //! Compose interactive and file-oriented commands with the common target dispatcher.
 #![forbid(unsafe_code)]
+use crate::bench_cmd::{BenchArgs, TestBenchOptions, cmd_bench};
 use crate::info_and_test::{CacheOptions, PropertyOptions};
 use crate::{Cli, Command, ToolingCommand, command_wants_json, normalize_top_level_format_args};
 use anyhow::Result;
@@ -16,8 +17,13 @@ fn execute(json: &mut bool) -> Result<String> {
         .subcommand(super::ReplArgs::augment_args(
             clap::Command::new("repl").about("Evaluate an incremental JIT session"),
         ))
+        .subcommand(BenchArgs::augment_args(clap::Command::new("bench").about(
+            "Run 1x -> 8x hardware-PMU and heap-allocation scaling verdicts",
+        )))
         .mut_subcommand("test", |c| {
-            PropertyOptions::augment_args(CacheOptions::augment_args(c))
+            TestBenchOptions::augment_args(PropertyOptions::augment_args(
+                CacheOptions::augment_args(c),
+            ))
         })
         .mut_subcommand("doc", CacheOptions::augment_args);
     let matches = command.get_matches_from(normalize_top_level_format_args(std::env::args_os()));
@@ -25,6 +31,11 @@ fn execute(json: &mut bool) -> Result<String> {
         let opts: super::ReplArgs = parsed(args);
         *json = opts.json;
         return super::run(opts);
+    }
+    if let Some(args) = matches.subcommand_matches("bench") {
+        let opts: BenchArgs = parsed(args);
+        *json = opts.json;
+        return cmd_bench(opts);
     }
     let cli = parsed::<Cli>(&matches);
     *json = command_wants_json(&cli.command);
@@ -37,7 +48,8 @@ fn execute(json: &mut bool) -> Result<String> {
             Command::Test(args) => {
                 let cache = parsed::<CacheOptions>(m);
                 let props = parsed::<PropertyOptions>(m);
-                return crate::info_and_test::test_with_options(args, cache, props);
+                let bench = parsed::<TestBenchOptions>(m);
+                return crate::info_and_test::test_with_bench_options(args, cache, props, bench);
             }
             Command::Tooling(ToolingCommand::Doc(args)) => {
                 let cache = parsed::<CacheOptions>(m);

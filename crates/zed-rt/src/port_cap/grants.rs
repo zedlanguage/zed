@@ -254,6 +254,47 @@ impl HostPattern {
             _ => None,
         }
     }
+
+    /// Encodes this validated host or CIDR pattern into a canonical ASCII descriptor
+    /// for standalone AOT grant tables (`v4:<ip>/<len>`, `v6:<ip>/<len>`, `h:<host>`).
+    #[must_use]
+    pub fn encode_str(&self) -> String {
+        match &self.0 {
+            HostPatternKind::Ipv4Cidr {
+                network,
+                prefix_len,
+            } => format!("v4:{}/{prefix_len}", Ipv4Addr::from(*network)),
+            HostPatternKind::Ipv6Cidr {
+                network,
+                prefix_len,
+            } => format!("v6:{}/{prefix_len}", Ipv6Addr::from(*network)),
+            HostPatternKind::ExactHost(host) => format!("h:{host}"),
+        }
+    }
+
+    /// Decodes a canonical host/CIDR descriptor produced by [`Self::encode_str`],
+    /// rejecting malformed addresses, out-of-range prefix lengths, and invalid hostnames.
+    pub fn parse_str(raw: &str) -> Result<Self, PortError> {
+        let invalid = || PortError::InvalidPath {
+            path: raw.to_owned(),
+        };
+        if let Some(rest) = raw.strip_prefix("v4:") {
+            let (addr_s, len_s) = rest.split_once('/').ok_or_else(invalid)?;
+            let addr: Ipv4Addr = addr_s.parse().map_err(|_| invalid())?;
+            let len: u8 = len_s.parse().map_err(|_| invalid())?;
+            return Self::ipv4_cidr(addr, len);
+        }
+        if let Some(rest) = raw.strip_prefix("v6:") {
+            let (addr_s, len_s) = rest.split_once('/').ok_or_else(invalid)?;
+            let addr: Ipv6Addr = addr_s.parse().map_err(|_| invalid())?;
+            let len: u8 = len_s.parse().map_err(|_| invalid())?;
+            return Self::ipv6_cidr(addr, len);
+        }
+        if let Some(host) = raw.strip_prefix("h:") {
+            return Self::exact_host(host);
+        }
+        Err(invalid())
+    }
 }
 
 /// Capability grant authorizing network connect or listen/bind endpoints.

@@ -241,6 +241,28 @@ pub(crate) fn remap_jit_overrides(
     (remapped_fuel, remapped_share)
 }
 
+/// Remaps [`crate::ssa_vec_backends::BackendKernelBundle::polymorphic_funcs`]
+/// through `shake_remap` when defensive tree-shaking compacted `FuncId`s,
+/// avoiding cloning when no polymorphic handles need remapping.
+#[must_use]
+pub(crate) fn remap_backend_bundle_opt(
+    shake_remap: Option<&[Option<FuncId>]>,
+    backends: Option<&crate::ssa_vec_backends::BackendKernelBundle>,
+) -> Option<crate::ssa_vec_backends::BackendKernelBundle> {
+    let remap = shake_remap?;
+    let bundle = backends?;
+    if bundle.polymorphic_funcs.is_empty() {
+        return None;
+    }
+    let mut out = bundle.clone();
+    out.polymorphic_funcs = bundle
+        .polymorphic_funcs
+        .iter()
+        .filter_map(|fid| remap.get(fid.index()).copied().flatten())
+        .collect();
+    Some(out)
+}
+
 /// Prepared module plus optional fuel-widened ZIR and remapped overrides shared
 /// between Cranelift JIT and AOT lowering.
 pub(crate) struct PreparedCodegen<'a> {

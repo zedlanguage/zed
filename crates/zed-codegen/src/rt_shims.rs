@@ -1,11 +1,12 @@
 //! Thin C-ABI runtime shims for tuples, arrays, slicing, and length queries
 //! over [`zed_rt::RtContext`].
 
-use zed_num::Int;
 use zed_rt::{ObjTag, RtContext, RtError, Word, builtin_atom};
 
-use crate::abi_map::{AtomTable, INTERNAL_BYTES_TAG, INTERNAL_MULTI_PAYLOAD_TAG, INTERNAL_RAT_TAG};
-use crate::rt_arith::int_to_word_with_atom;
+use crate::abi_map::{
+    AtomTable, INTERNAL_BYTES_TAG, INTERNAL_MULTI_PAYLOAD_TAG, INTERNAL_RAT_TAG,
+    INTERNAL_RESOURCE_TAG,
+};
 use crate::rt_coll::{clamp_slice_words, or_rt_err, propagate_borrowed_atoms};
 
 pub(crate) fn or_atom(res: Result<Word, RtError>, fallback: u32) -> Word {
@@ -81,6 +82,14 @@ static DEFAULT_ATOMS: AtomTable = AtomTable {
     fuel_exhausted: 32,
     bad_encoding: 33,
     not_finite: builtin_atom::NOT_FINITE,
+    ok: builtin_atom::OK,
+    full: builtin_atom::FULL,
+    breaker_open: builtin_atom::BREAKER_OPEN,
+    contract_mismatch: builtin_atom::CONTRACT_MISMATCH,
+    rate_limited: builtin_atom::RATE_LIMITED,
+    log_port: u32::MAX,
+    pmu_unavailable: builtin_atom::PMU_UNAVAILABLE,
+    pmu_multiplexed: builtin_atom::PMU_MULTIPLEXED,
 };
 
 #[expect(
@@ -115,6 +124,7 @@ pub unsafe fn user_atom_id_of(ctx: &RtContext, word: Word) -> Option<u32> {
         && id != INTERNAL_RAT_TAG
         && id != INTERNAL_BYTES_TAG
         && id != INTERNAL_MULTI_PAYLOAD_TAG
+        && id != INTERNAL_RESOURCE_TAG
     {
         return Some(id);
     }
@@ -461,33 +471,4 @@ pub(crate) unsafe extern "C" fn zed_jit_array_slice_owned(
     }
 }
 
-/// Returns the cardinality/length of any finite collection, string, bytes, or range.
-#[expect(
-    unsafe_code,
-    reason = "C-ABI JIT shim for polymorphic collection/string length"
-)]
-pub(crate) unsafe extern "C" fn zed_jit_len(
-    ctx: *mut RtContext,
-    atoms: *const AtomTable,
-    w_tag: u64,
-    w_payload: u64,
-) -> Word {
-    // SAFETY: JIT caller provides valid `ctx`, `atoms`, and live `word` in `ctx.heap`.
-    unsafe {
-        let word = Word::from_raw_parts(w_tag, w_payload);
-        let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        };
-        if user_atom_id_of(c, word).is_some() {
-            let _ = c.heap.inc_rc(word);
-            return word;
-        }
-        let Ok(hdr) = c.heap.header(word) else {
-            return Word::atom(at.type_mismatch);
-        };
-        match crate::rt_coll::word_len_u128(c, hdr.tag, hdr.len, word) {
-            Some(n) => int_to_word_with_atom(c, &Int::from(n), at.alloc_failed),
-            None => Word::atom(at.type_mismatch),
-        }
-    }
-}
+pub(crate) use crate::rt_atoms_hole::zed_jit_len;

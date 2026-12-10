@@ -88,7 +88,7 @@ fn note_facet(name: Option<&str>, used: &mut FacetUse) {
     match name {
         Some("units" | "assumedUnits") => used.units = true,
         Some("taint" | "secret") => used.taint = true,
-        Some("order" | "nonblocking") => used.order = true,
+        Some("order" | "nonblocking" | "pure" | "cryptosafe" | "port") => used.order = true,
         Some("inexact" | "precision") => used.precision = true,
         Some("approx") => used.approx = true,
         Some("layout") => used.layout = true,
@@ -101,6 +101,10 @@ fn note_name(name: Option<&str>, used: &mut FacetUse) {
     match name {
         Some("Fixed" | "UFixed" | "Quant") => used.quant = true,
         Some("quat4" | "oct8") => used.algebras = true,
+        Some(
+            "pmu_open" | "pmu_start" | "pmu_stop_read" | "pmu_close" | "heap_alloc_bytes"
+            | "heap_live_objects",
+        ) => used.order = true,
         Some(n) if ALGEBRA_TYPES.contains(&n) => used.algebras = true,
         _ => {}
     }

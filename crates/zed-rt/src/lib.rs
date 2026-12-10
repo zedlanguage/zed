@@ -23,11 +23,29 @@
 pub mod abi;
 pub mod abi_codecs;
 pub mod abi_collections;
+pub mod abi_dbsp;
+pub mod abi_dbsp_fix;
+pub mod abi_dbsp_ops;
+pub mod abi_dbsp_state;
+pub mod abi_dbsp_wave;
+pub mod abi_dbsp_word;
 pub mod abi_fuel;
 pub mod abi_maps;
+pub mod abi_memo;
+mod abi_memo_par;
 pub mod abi_objects;
 pub mod abi_par_fold;
 pub mod abi_ports;
+pub mod abi_ports_ext;
+pub mod abi_ports_net;
+pub mod abi_ports_resilience;
+pub mod abi_ports_store;
+pub mod abi_reactive;
+pub mod abi_reactive_port;
+pub mod abi_resource;
+mod abi_resource_table;
+pub mod abi_rpc_split;
+pub mod abi_rpc_transport;
 pub mod abi_str;
 pub mod abi_tls;
 pub mod bytes;
@@ -57,6 +75,9 @@ mod dbsp_window;
 pub mod ffi_arena;
 pub mod ffi_handle;
 pub mod ffi_isolate;
+pub mod ffi_runtime;
+pub mod ffi_runtime_desc;
+pub mod ffi_runtime_dl;
 pub mod frame_ring;
 mod frame_ring_ops;
 pub mod fuel;
@@ -122,17 +143,22 @@ pub mod pmap;
 mod pmap_balance;
 mod pmap_ops;
 mod pmap_remove;
+pub mod pmu_abi;
+pub mod pmu_port;
 mod port_cap;
 pub mod port_fs;
+mod port_host_ext;
 mod port_io_reason;
 pub mod port_log;
 pub mod port_mock;
 pub mod port_net;
+mod port_net_mock;
 pub mod port_policy;
 mod port_policy_retry;
 mod port_policy_ring;
 mod port_policy_route;
 pub mod port_proc;
+mod port_std;
 pub mod port_types;
 pub mod ports;
 pub mod pset;
@@ -145,6 +171,8 @@ pub mod record;
 pub mod replay;
 mod replay_codec;
 mod replay_err;
+mod replay_ext;
+mod replay_ext_rec;
 mod replay_record;
 pub mod resource;
 pub mod retained_port;
@@ -152,6 +180,7 @@ pub mod rope;
 mod rope_balance;
 mod rope_ops;
 mod rope_text;
+pub mod rt_state_ext;
 pub mod seq;
 mod seq_bounds;
 mod seq_chunk;
@@ -183,6 +212,15 @@ mod zset_float_forest;
 mod zset_ops;
 mod zset_trace;
 
+pub use abi_resource::{
+    INTERNAL_RESOURCE_TAG, RESOURCE_HEADER_FLAG, RtResourceStats, RtResourceTable,
+};
+pub use abi_rpc_split::{
+    RT_RPC_CHECKSUM_BYTES, RT_RPC_FRAME_DOMAIN, RT_RPC_HEADER_BYTES, RT_RPC_KIND_ERROR,
+    RT_RPC_KIND_REQUEST, RT_RPC_KIND_RESPONSE, RT_RPC_MAGIC, RT_RPC_MAX_PAYLOAD_BYTES,
+    RT_RPC_VERSION, RtRpcClient, RtRpcError, RtRpcFrame, RtRpcLoopbackServer, RtRpcPipeClient,
+    RtRpcTcpClient, rt_decode_rpc_frame, rt_encode_rpc_frame, rt_rpc_frame_checksum,
+};
 pub use cancel_group::{
     CancelGroup, CancelToken, ParBoolLaneResult, ParBoolOutcome, RtParBoolOp, TaskPriority,
     eval_par_bool_parallel, eval_par_bool_serial, eval_par_bool_with_group,
@@ -240,6 +278,12 @@ pub use dbsp::{
     TumblingWindow, WaveScheduler, WaveStamp, WindowEventOutcome, ZDelay, ZDifferentiator,
     ZIntegrator,
 };
+pub use ffi_runtime::{
+    FfiRuntimeState, ZED_ISOLATE_WORKER_ARG, dispatch_ffi_isolate_payload,
+    run_ffi_isolate_child_worker,
+};
+pub use ffi_runtime_desc::{DecodedFfiDesc, candidate_library_paths, decode_ffi_desc};
+pub use ffi_runtime_dl::ExportInvokeArg;
 pub use frame_ring::{FrameBank, FrameRetention, FrameRing, FrameRingError};
 pub use fuel::{FuelScope, FuelScopeStack, INLINE_FUEL_DEPTH};
 pub use heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap, RtStats};
@@ -268,7 +312,8 @@ pub use limits::{LimitError, LimitTracker, MainLimits};
 pub use memo::{
     ArenaPolicy, ConcurrentHit, ConcurrentInsertOutcome, ConcurrentMemoArena, CutoffResult,
     FactAddr, FactDomain, FactHasher, KeyCoordinate, MemoArena, MemoCallInput, MemoContextId,
-    MemoEntryMeta, MemoError, MemoLimits, MemoStats, PromotedWord, canonical_f64_key_bits,
+    MemoEntryMeta, MemoError, MemoLimits, MemoScopeStack, MemoStats, PromotedWord,
+    canonical_f64_key_bits,
 };
 pub use owned::{OwnedWord, ReleaseError, WordRef};
 pub use pam::{
@@ -303,6 +348,10 @@ pub use patch::{
     patch_pam_tree, patch_pam_tree_budgeted, patch_pam_tree_by_budgeted, patch_pmap_owned,
     patch_pvec_owned, splice_pvec_owned,
 };
+pub use pmu_port::{
+    MAX_OPEN_PMU_HANDLES, PmuError, PmuReading, PmuRegistry, ScriptedPmuPlan, ScriptedPmuStep,
+    map_linux_read_error, validate_pmu_reading,
+};
 pub use port_mock::{
     FaultScript, FaultTarget, FsDirEvent, LogEvent, MockFault, MockFs, MockFsNode, MockNet,
     MockPortHost, MockProc, MockStore, NetEvent, PolicyEvent, ProcEvent, RandomEvent,
@@ -322,8 +371,8 @@ pub use port_types::{
     ResourceConsumeContract, ResourceContractError, StreamDescriptor, retry_on_eintr,
 };
 pub use ports::{
-    ClockReading, DurableWrite, MemoryPortHost, PortCaps, PortError, RtPortHost, StdPortHost,
-    normalize_port_path,
+    ClockReading, DurableWrite, MemoryPortHost, PortCaps, PortError, RtPortHost, ScalarStdPortHost,
+    StdPortHost, normalize_port_path,
 };
 pub use range::RangeIter;
 pub use record::RecordField;
@@ -405,3 +454,10 @@ impl Scheduler for SerialScheduler {
         (fa(), fb())
     }
 }
+
+#[cfg(test)]
+extern crate self as zed_rt;
+
+#[cfg(test)]
+#[path = "../tests/cov_unit/mod.rs"]
+mod wave1b_cov_unit;

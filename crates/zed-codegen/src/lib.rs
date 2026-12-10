@@ -39,14 +39,15 @@ pub mod mlir;
 pub mod obj_emit;
 mod obj_emit_main;
 pub mod opt_summary;
-/// Native Cranelift JIT/AOT lowering and `R7-00` policy bridge for `ParFork` and `DagSchedule` (`R7-02b/par-fork-plan`).
 pub mod par_fork;
+pub mod pmu_ops;
 mod proof_fold;
 pub mod proof_opts;
 mod proof_taint;
-/// Native Cranelift CPU SIMD lowering for `i1`, `t1_58`/`i2`/`i4`, `i8`, and `Fixed(m, n)`.
+/// Native Cranelift CPU SIMD lowering for `i1` XNOR-popcnt, `t1_58`/`i2`/`i4` dynamic shuffle LUTs, `i8` VNNI/SDOT, and `Fixed(m, n)`.
 pub mod quant_simd;
 pub mod rt_archive;
+mod rt_archive_abi;
 mod rt_archive_src;
 pub mod rt_arith;
 pub mod rt_atoms;
@@ -101,25 +102,36 @@ pub mod simd;
 mod ssa_coll;
 pub mod ssa_ctrl;
 mod ssa_ctrl_branch;
+pub mod ssa_dbsp;
 mod ssa_entry;
 pub mod ssa_lower;
 mod ssa_lower_ext;
 mod ssa_lower_frame;
 mod ssa_lower_fuel;
+pub mod ssa_memo;
 mod ssa_par_fold;
+pub mod ssa_par_fork;
 mod ssa_ports;
 pub mod ssa_prim;
+pub mod ssa_reactive;
+pub mod ssa_resource;
 mod ssa_restitute;
 mod ssa_restitute_ops;
+pub mod ssa_rpc_split;
 pub mod ssa_share;
+pub mod ssa_vec_backends;
 mod str_ops;
 pub mod strategy;
 pub mod tail_call;
 mod tail_lower;
 pub mod wasm;
+#[cfg(test)]
+mod wave1b_cov_tests;
 
-use std::path::Path;
-
+pub use abi_map::{AtomTable, SsaVal, ValRepr};
+pub use code_inspect::{
+    EmitKind, FuncCodegenInfo, InspectConfig, inspect_function_codegen, inspect_module_codegen,
+};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MachMemFlags, TrapCode, Value, types};
 use cranelift_codegen::isa::OwnedTargetIsa;
@@ -127,17 +139,12 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use thiserror::Error;
-use zed_intern::SymId;
-use zed_zir::{FuncId, RcPlanError, ZirGraph, ZirOp};
-
-pub use abi_map::{AtomTable, SsaVal, ValRepr};
-pub use code_inspect::{
-    EmitKind, FuncCodegenInfo, InspectConfig, inspect_function_codegen, inspect_module_codegen,
-};
 pub use dwarf5::{DecodedLineEntry, DwarfSummary, inspect_dwarf5_lines};
 pub use jit::{JitConfig, JitModule};
-pub use lld_link::{LinkConfig, LinkedBinary, link_executable, link_executable_with_cache};
+pub use lld_link::{
+    LinkConfig, LinkedBinary, link_executable, link_executable_with_cache,
+    link_executable_with_native_libs,
+};
 pub use loop_gen::{
     BodyBinOp, BodyInst, BodyUnOp, CompiledLoopKernel, LOOP_BODY_HASH_TAG, LOOP_GEN_HASH_TAG,
     LoopBodyKind, LoopBodyProgram, LoopDependenceSpec, LoopExecPlan, LoopGenError, LoopGenPlan,
@@ -157,14 +164,16 @@ pub use match_gen::{
 pub use obj_emit::{
     AotConfig, AotObject, AotOutputMode, COMPILER_SYMBOL_DENYLIST, ElfSectionSummary,
     ExitReclaimPolicy, check_standalone_elf, decode_port_caps, emit_module_object,
-    emit_module_object_with_exit_reclaim, emit_module_object_with_fuel,
-    emit_module_object_with_fuel_and_exit_reclaim, emit_module_object_with_share_roots,
-    encode_port_caps, find_disallowed_symbols, inspect_elf_summary, list_elf_symbols,
+    emit_module_object_with_backends, emit_module_object_with_exit_reclaim,
+    emit_module_object_with_fuel, emit_module_object_with_fuel_and_exit_reclaim,
+    emit_module_object_with_share_roots, encode_port_caps, find_disallowed_symbols,
+    inspect_elf_summary, list_elf_symbols,
 };
 pub use opt_summary::{FuncOptSummary, summarize_func_opt_stats};
 pub use par_fork::{
     ParForkTargetDecision, validate_module_par_fork_policy, validate_speculative_select_for_target,
 };
+pub use pmu_ops::PmuRtSymbols;
 pub use proof_opts::{ConstScalar, ModuleOptPlan, NodeOptInfo, OptStats, analyze_module_opts};
 pub use rt_archive::{
     RuntimeArchive, RuntimeArchiveCache, RuntimeArchiveConfig, archive_cache_key,
@@ -172,8 +181,15 @@ pub use rt_archive::{
 };
 pub use rt_archive_src::ARCHIVE_RT_MODULES;
 pub use ssa_lower_fuel::{FuelLimits, FuelSccPlan};
+pub use ssa_par_fork::ParForkAuditSummary;
 pub use ssa_share::{analyze_and_verify_share_plan, derive_share_roots};
+use std::path::Path;
+
+pub use ssa_vec_backends::{BackendKernelBundle, VecBackendSummary, X86IsaTier};
 pub use tail_call::{FuncTailPlan, analyze_func_tail_calls};
+use thiserror::Error;
+use zed_intern::SymId;
+use zed_zir::{FuncId, RcPlanError, ZirGraph, ZirOp};
 
 /// Code generation or linking error.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -288,27 +304,21 @@ impl LinkerKind {
 pub(crate) fn target_err(err: impl std::fmt::Display) -> CodegenError {
     CodegenError::Target(err.to_string())
 }
-
 pub(crate) fn backend_err(err: impl std::fmt::Display) -> CodegenError {
     CodegenError::Backend(err.to_string())
 }
-
 pub(crate) fn io_err(err: impl std::fmt::Display) -> CodegenError {
     CodegenError::Io(err.to_string())
 }
-
 pub(crate) fn dwarf_err(err: impl std::fmt::Display) -> CodegenError {
     CodegenError::Dwarf(err.to_string())
 }
-
 pub(crate) fn link_err(err: impl std::fmt::Display) -> CodegenError {
     CodegenError::Link(err.to_string())
 }
-
 pub(crate) fn host_isa(opt: OptLevel) -> Result<OwnedTargetIsa, CodegenError> {
     intrinsics::build_native_host_isa(opt, false)
 }
-
 pub(crate) fn host_isa_pic(opt: OptLevel) -> Result<OwnedTargetIsa, CodegenError> {
     intrinsics::build_native_host_isa(opt, true)
 }
@@ -473,7 +483,8 @@ pub(crate) fn invoke_simd_jit_6(
         unsafe_code,
         reason = "Cranelift JIT returns a finalized function pointer"
     )]
-    // SAFETY: `kernel` owns the live `JITModule` matching `init_simd_sig`/`init_quant_sig`.
+    // SAFETY: `kernel` owns a live `JITModule` lowered via `init_simd_sig` / `init_quant_sig`
+    // with validated op variant, slice lengths, and non-aliasing caller buffers.
     unsafe {
         let entry: extern "C" fn(*const u8, *const u8, *mut u8, *mut u8, i64, i64) -> i64 =
             std::mem::transmute(kernel.entry_ptr());

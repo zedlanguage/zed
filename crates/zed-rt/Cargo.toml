@@ -11,6 +11,9 @@ publish.workspace = true
 blake3.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+perf-event2.workspace = true
+
 [dev-dependencies]
 zed-benchkit.workspace = true
 

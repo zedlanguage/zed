@@ -114,6 +114,8 @@ pub struct RtStats {
     pub total_reuses: u64,
     /// Peak `live_bytes` observed during this heap's lifetime.
     pub peak_live_bytes: u64,
+    /// Cumulative bytes allocated over this heap's lifetime (monotonic).
+    pub total_alloc_bytes: u64,
 }
 
 /// Precise reference-counted heap with zero-allocation intrusive drop and Perceus reuse.
@@ -126,6 +128,7 @@ pub struct RtHeap {
     pub(crate) atomic_freed_bytes: AtomicU64,
     pub(crate) retire: RetireQueue,
     pub(crate) retire_quantum: usize,
+    pub(crate) resources: Option<Box<crate::abi_resource::RtResourceTable>>,
     _not_send_sync: PhantomData<*mut RcHeader>,
 }
 
@@ -140,6 +143,7 @@ impl RtHeap {
             total_frees: 0,
             total_reuses: 0,
             peak_live_bytes: 0,
+            total_alloc_bytes: 0,
         };
         Self {
             heap_id: 0,
@@ -149,6 +153,7 @@ impl RtHeap {
             atomic_freed_bytes: AtomicU64::new(0),
             retire: RetireQueue::new(),
             retire_quantum: 0,
+            resources: None,
             _not_send_sync: PhantomData,
         }
     }
@@ -190,6 +195,12 @@ impl RtHeap {
         self.stats
             .live_objects
             .saturating_sub(self.atomic_freed_objects.load(Ordering::Acquire))
+    }
+
+    /// Returns cumulative heap bytes allocated on this heap since creation.
+    #[must_use]
+    pub const fn total_alloc_bytes(&self) -> u64 {
+        self.stats.total_alloc_bytes
     }
 
     pub(crate) fn record_atomic_free(&self, bytes: u64) {
@@ -264,6 +275,7 @@ impl RtHeap {
         let size_u64 = bytes as u64;
         let cur_live = self.budget_check_with_retire_relief(bytes)?;
         self.stats.live_bytes = self.stats.live_bytes.saturating_add(size_u64);
+        self.stats.total_alloc_bytes = self.stats.total_alloc_bytes.saturating_add(size_u64);
         let new_live = cur_live.saturating_add(size_u64);
         if new_live > self.stats.peak_live_bytes {
             self.stats.peak_live_bytes = new_live;
@@ -399,6 +411,7 @@ impl RtHeap {
         self.stats.live_objects = self.stats.live_objects.saturating_add(1);
         self.stats.live_bytes = self.stats.live_bytes.saturating_add(size_u64);
         self.stats.total_allocs = self.stats.total_allocs.saturating_add(1);
+        self.stats.total_alloc_bytes = self.stats.total_alloc_bytes.saturating_add(size_u64);
         let new_live = cur_live.saturating_add(size_u64);
         if new_live > self.stats.peak_live_bytes {
             self.stats.peak_live_bytes = new_live;
@@ -424,6 +437,7 @@ impl RtHeap {
             let (can_reuse, old_tag) = unsafe {
                 let r = old_ptr.as_ref();
                 let same = r.refcount.load(Ordering::Relaxed) == 1
+                    && r.flags == 0
                     && object_layout(r.tag, r.cap).ok() == Some(target_layout);
                 (same, r.tag)
             };

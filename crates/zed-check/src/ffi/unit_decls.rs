@@ -3,14 +3,114 @@
 
 #![forbid(unsafe_code)]
 
-use zed_syntax::ast::{Annot, Decl, DeclId, Param, Type as AstType};
+use std::collections::VecDeque;
+
+use zed_hash::{FastHashMap, FastHashSet};
+use zed_intern::SymId;
+use zed_span::Span;
+use zed_syntax::ast::{Annot, Decl, DeclId, Param, StructField, Type as AstType};
 
 use super::model::FfiViolation;
+use super::represent::align_up_checked;
 use super::unit::UnitAuditState;
+use super::unit_fields::collect_struct_deps;
 use super::unit_helpers::{
-    AstLayoutCtx, ast_type_c_layout, ast_type_has_atom, ast_type_has_secret_iter,
-    ast_type_is_ptr_or_handle, extract_bool_named_arg, extract_string_arg,
+    AstLayoutCtx, ParsedStructAnnots, ast_type_c_layout, ast_type_has_atom,
+    ast_type_has_secret_iter, ast_type_is_ptr_or_handle, extract_string_arg,
 };
+use super::wire::extract_bool_named_arg;
+
+pub(super) fn populate_export_plain_structs(st: &mut UnitAuditState<'_>, top_decls: &[DeclId]) {
+    st.export_struct_metrics = st.struct_metrics.clone();
+    let mut plain: Vec<(SymId, &[StructField], Span)> = Vec::new();
+    for &raw_id in top_decls {
+        let mut cur = raw_id;
+        while let Some(Decl::Annotated { decl, .. }) = st.ast.decl(cur) {
+            cur = *decl;
+        }
+        if let Some(Decl::Struct { name, fields, .. }) = st.ast.decl(cur)
+            && !st.export_struct_metrics.contains_key(name)
+            && !st.opaque_structs.contains(name)
+            && !fields.is_empty()
+        {
+            let sp = st.ast.decl_span(cur).unwrap_or_else(Span::synthetic);
+            plain.push((*name, fields, sp));
+        }
+    }
+    if plain.is_empty() {
+        return;
+    }
+    let idx_of: FastHashMap<SymId, usize> = plain
+        .iter()
+        .enumerate()
+        .map(|(i, (n, ..))| (*n, i))
+        .collect();
+    let empty_annots = ParsedStructAnnots {
+        is_foreign: false,
+        pack: None,
+        min_align: None,
+        erased_fields: FastHashSet::default(),
+        has_layout_hint: false,
+        has_wire_layout: false,
+    };
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); plain.len()];
+    let mut in_deg: Vec<usize> = vec![0; plain.len()];
+    for (idx, (_, fields, _)) in plain.iter().enumerate() {
+        let deps = collect_struct_deps(st.ast, fields, &empty_annots, &idx_of);
+        in_deg[idx] = deps.len();
+        for dep in deps {
+            dependents[dep].push(idx);
+        }
+    }
+    let mut ready: VecDeque<usize> = in_deg
+        .iter()
+        .enumerate()
+        .filter(|&(_, &d)| d == 0)
+        .map(|(i, _)| i)
+        .collect();
+    while let Some(idx) = ready.pop_front() {
+        let (name, fields, sp) = plain[idx];
+        if let Some(metrics) = try_solve_plain_c_struct(st, fields, sp) {
+            st.export_struct_metrics.insert(name, metrics);
+        }
+        for &next in &dependents[idx] {
+            in_deg[next] = in_deg[next].saturating_sub(1);
+            if in_deg[next] == 0 {
+                ready.push_back(next);
+            }
+        }
+    }
+}
+
+fn try_solve_plain_c_struct(
+    st: &UnitAuditState<'_>,
+    fields: &[StructField],
+    span: Span,
+) -> Option<(u64, u64)> {
+    let layout_ctx = AstLayoutCtx {
+        ast: st.ast,
+        target: st.target,
+        struct_layouts: &st.export_struct_metrics,
+        opaque_structs: &st.opaque_structs,
+        interner: st.interner,
+        allow_lost_atom: false,
+        allow_isolate_atoms: false,
+        allow_arena_mode: false,
+    };
+    let mut offset = 0u64;
+    let mut max_align = 1u64;
+    for f in fields {
+        let StructField::Typed { ty, .. } = f else {
+            return None;
+        };
+        let (fsz, falign) = ast_type_c_layout(&layout_ctx, *ty, "struct field", span).ok()?;
+        let eff_align = falign.max(1);
+        offset = align_up_checked(offset, eff_align)?.checked_add(fsz)?;
+        max_align = max_align.max(eff_align);
+    }
+    let total = align_up_checked(offset, max_align)?;
+    Some((total, max_align))
+}
 
 pub(super) fn audit_foreign_decl(
     st: &mut UnitAuditState<'_>,
@@ -64,6 +164,8 @@ pub(super) fn audit_foreign_decl(
         opaque_structs: &st.opaque_structs,
         interner: st.interner,
         allow_lost_atom: true,
+        allow_isolate_atoms: is_isolated,
+        allow_arena_mode: false,
     };
     let rspan = st.ast.type_span(*ret).unwrap_or(annot.span);
     if touches_handle && !ast_type_has_atom(st.ast, *ret, st.interner, "lost") {
@@ -97,6 +199,8 @@ fn audit_foreign_params(
         opaque_structs: &st.opaque_structs,
         interner: st.interner,
         allow_lost_atom: false,
+        allow_isolate_atoms: false,
+        allow_arena_mode: false,
     };
     let mut touches_handle = false;
     for (idx, p) in params.iter().enumerate() {
@@ -144,8 +248,9 @@ pub(super) fn audit_export_decl(
         return;
     };
     let fn_name = st.interner.resolve(*name).unwrap_or("export_fn");
+    let is_arena = extract_bool_named_arg(st.ast, &annot.args, "arena", st.interner) == Some(true);
     let before = st.violations.len();
-    audit_export_params(st, fn_name, params);
+    audit_export_params(st, fn_name, params, is_arena);
 
     if let Some(rt) = ret_ty {
         let rspan = st.ast.type_span(*rt).unwrap_or(annot.span);
@@ -161,13 +266,15 @@ pub(super) fn audit_export_decl(
         let layout_ctx = AstLayoutCtx {
             ast: st.ast,
             target: st.target,
-            struct_layouts: &st.struct_metrics,
+            struct_layouts: &st.export_struct_metrics,
             opaque_structs: &st.opaque_structs,
             interner: st.interner,
             allow_lost_atom: false,
+            allow_isolate_atoms: false,
+            allow_arena_mode: is_arena,
         };
         let rctx = format!("return type of `@export(\"c\")` `{fn_name}`");
-        if ast_has_mixed_failure_atom(st.ast, *rt) {
+        if !is_arena && ast_has_mixed_failure_atom(st.ast, *rt) {
             st.violations.push(FfiViolation::UnrepresentableType {
                 span: rspan,
                 context: rctx,
@@ -210,14 +317,21 @@ fn ast_has_mixed_failure_atom(
     has_atom && has_non_atom
 }
 
-fn audit_export_params(st: &mut UnitAuditState<'_>, fn_name: &str, params: &[Param]) {
+fn audit_export_params(
+    st: &mut UnitAuditState<'_>,
+    fn_name: &str,
+    params: &[Param],
+    is_arena: bool,
+) {
     let layout_ctx = AstLayoutCtx {
         ast: st.ast,
         target: st.target,
-        struct_layouts: &st.struct_metrics,
+        struct_layouts: &st.export_struct_metrics,
         opaque_structs: &st.opaque_structs,
         interner: st.interner,
         allow_lost_atom: false,
+        allow_isolate_atoms: false,
+        allow_arena_mode: is_arena,
     };
     for p in params {
         let pname = st.interner.resolve(p.name).unwrap_or("param");

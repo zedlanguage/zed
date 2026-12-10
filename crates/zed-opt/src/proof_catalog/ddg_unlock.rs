@@ -18,39 +18,15 @@ use zed_verify::{
     DisjointWriteWitness, HyperplaneWitness, TraceOrderCert, verify_trace_order_cert,
 };
 use zed_zir::{
-    DdgEdgeRank, FrameAccessKind, FrameBoundsProof, NodeId, NodeKind, Purity, RegionKind, ValueId,
-    ValueOrigin, ZirModule, alpha_hash_module, validate_module,
+    DdgEdgeRank, FrameAccessKind, FrameBoundsProof, NodeId, Purity, ValueId, ValueOrigin,
+    ZirModule, alpha_hash_module, validate_module,
 };
 
 pub use super::ddg_unlock_types::{
     BoundedLookbackUnlock, DDG_UNLOCK_DIGEST_DOMAIN, DdgUnlockError, DdgUnlockReport,
     HyperplaneWavefrontUnlock,
 };
-
-fn is_theta_grounded_value(module: &ZirModule, value: ValueId) -> bool {
-    let Some(vdef) = module.values.get(value) else {
-        return false;
-    };
-    let ValueOrigin::NodeOutput { node, .. } = vdef.origin else {
-        return false;
-    };
-    let Some(n) = module.nodes.get(node) else {
-        return false;
-    };
-    if matches!(
-        n.kind,
-        NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return
-    ) {
-        return false;
-    }
-    if matches!(n.kind, NodeKind::Theta { .. }) {
-        return true;
-    }
-    module
-        .regions
-        .get(vdef.region)
-        .is_some_and(|reg| reg.kind == RegionKind::ThetaBody)
-}
+use super::ddg_unlock_types::{is_branch_grounded, is_theta_grounded_value};
 
 fn verify_hyperplane_witness(
     module: &ZirModule,
@@ -293,11 +269,15 @@ fn classify_ddg_ranks(
             .edge_fact(r.value)
             .is_none_or(|f| f.purity != Purity::Impure);
         let rank_ok = match r.edge_rank {
-            DdgEdgeRank::Tier1Static => true,
+            DdgEdgeRank::Tier1Static | DdgEdgeRank::Tier2VersionedRead { .. } => true,
+            DdgEdgeRank::Tier2BranchInduced => is_branch_grounded(module, r.value),
             DdgEdgeRank::Tier2DisjointWrite { witness_id } => grounded_disjoint
                 .get(&witness_id)
                 .is_some_and(|&v| v == r.value),
-            _ => false,
+            DdgEdgeRank::Tier3GenLag { .. }
+            | DdgEdgeRank::Tier3Hyperplane { .. }
+            | DdgEdgeRank::Tier3RecCall { .. }
+            | DdgEdgeRank::Tier3WaveDelay { .. } => false,
         };
         if pure_ok && rank_ok {
             out.vectorizable_values.push(r.value);

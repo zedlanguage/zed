@@ -1140,6 +1140,7 @@ name = "zed-rt"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "perf-event2",
  "thiserror",
  "zed-benchkit",
 ]

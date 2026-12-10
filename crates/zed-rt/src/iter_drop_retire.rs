@@ -393,6 +393,9 @@ impl RetireQueue {
         let bytes = layout.size() as u64;
         match extract_child_source(ptr, tag) {
             ChildSource::Inline { words, len } => {
+                if tag == crate::heap::ObjTag::AtomPayload {
+                    heap.finalize_dead_resource_ptr(ptr);
+                }
                 dealloc_dead_node(ptr, layout);
                 heap.record_direct_free(bytes);
                 stats.freed_objects += 1;

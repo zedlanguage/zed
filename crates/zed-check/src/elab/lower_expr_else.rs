@@ -18,7 +18,6 @@ use self::shared::{
     launch_shared_tag_thunk, tag_is_statically_payloadless,
 };
 use crate::elab::ElabError;
-use crate::elab::lower_expr_call::collect_pat_atoms;
 use crate::elab::lower_expr_pat::emit_pat_predicate;
 use crate::elab::lower_expr_pat_bind::bind_pat_value;
 use crate::elab::lower_expr_step::{
@@ -74,7 +73,9 @@ fn enter_else(
     let body_mark = ctx.mark_scope();
     let base_ty = ctx.typed.expr_type(base).unwrap_or(ctx.typed.arena.any);
     let (body_rid, _) = ctx.create_region(RegionKind::ElseBody, &[]);
-    ctx.cur_region = body_rid;
+    if !crate::elab::lower_ports::expr_contains_port_op(ctx.ast, base, ctx.interner) {
+        ctx.cur_region = body_rid;
+    }
     let st = ElseBuildState {
         parent,
         body_rid,
@@ -473,4 +474,8 @@ fn launch_match_arm_branch(
     work.push(LowerStep::StepMatch(st));
     work.push(LowerStep::EnterExpr(arm.body));
     Ok(())
+}
+
+fn collect_pat_atoms(seen: &mut BTreeSet<SymId>, tags: &[SymId]) -> Vec<SymId> {
+    tags.iter().copied().filter(|t| seen.insert(*t)).collect()
 }

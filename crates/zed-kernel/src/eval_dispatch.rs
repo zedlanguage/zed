@@ -9,6 +9,7 @@ use crate::eval::{EvalBreak, EvalOutcome, EvalSession, FrameResult, StepTarget, 
 use crate::eval_frames::Frame;
 use crate::family::is_contiguous_int_interval;
 use crate::fix_tx::{fix_pending_atom, value_contains_fix_pending};
+use crate::port::{PureRegionCtx, PureRegionKind};
 use crate::prim::eval_prim_scalar;
 use crate::term::{ParBoolOp, Prim, Term, TermId};
 use crate::value::Value;
@@ -22,6 +23,34 @@ fn parse_seq_index(idx_val: &Value, prim: Prim) -> Result<Option<usize>, KernelE
 }
 
 impl EvalSession<'_, '_> {
+    pub(crate) fn push_pure_ctx(
+        &mut self,
+        kind: PureRegionKind,
+        keypath: Vec<Value>,
+        is_abs: bool,
+    ) {
+        self.pure_stack.push(PureRegionCtx { kind, keypath });
+        self.pure_stack_is_abs.push(is_abs);
+    }
+
+    pub(crate) fn pop_pure_ctx(&mut self) {
+        self.pure_stack.pop();
+        self.pure_stack_is_abs.pop();
+    }
+
+    pub(crate) fn current_keypath(&self) -> Vec<Value> {
+        let start = self
+            .pure_stack_is_abs
+            .iter()
+            .rposition(|&is_abs| is_abs)
+            .unwrap_or(0);
+        let mut out = Vec::new();
+        for ctx in &self.pure_stack[start..] {
+            out.extend(ctx.keypath.iter().cloned());
+        }
+        out
+    }
+
     pub(crate) fn step_eval_control(
         &mut self,
         tid: TermId,

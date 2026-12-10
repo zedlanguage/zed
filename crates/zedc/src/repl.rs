@@ -10,7 +10,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use zed_driver::DEFAULT_STACK_LIMIT;
 
 #[derive(Args)]
-pub(super) struct ReplArgs {
+pub(crate) struct ReplArgs {
     /// Suppress terminal prompts.
     #[arg(long)]
     batch: bool,
@@ -23,6 +23,17 @@ pub(super) struct ReplArgs {
     /// Maximum recursion depth.
     #[arg(long, default_value_t = DEFAULT_STACK_LIMIT)]
     stack_limit: u32,
+}
+
+impl ReplArgs {
+    pub(crate) const fn scripted(dot_assign: bool, json: bool, stack_limit: u32) -> Self {
+        Self {
+            batch: true,
+            json,
+            dot_assign,
+            stack_limit,
+        }
+    }
 }
 
 fn run(args: ReplArgs) -> Result<String> {
@@ -46,16 +57,24 @@ pub(crate) fn run_io(
 ) -> Result<String> {
     let mut session =
         session::Session::new(crate::syntax_mode_flag(args.dot_assign), args.stack_limit);
+    let mut multi = crate::repl_cmd::MultiLineBuffer::new();
     let mut lines = reader.lines();
     loop {
         if prompt {
-            write!(err, "zed> ")?;
+            write!(err, "{}", if multi.is_pending() { "... " } else { "zed> " })?;
             err.flush()?;
         }
-        let Some(line) = lines.next().transpose()? else {
-            break;
+        let next_chunk = match lines.next().transpose()? {
+            Some(raw) => match multi.push_line(&raw) {
+                crate::repl_cmd::MultiLineStatus::Incomplete => continue,
+                crate::repl_cmd::MultiLineStatus::Complete(s) => s,
+            },
+            None => match multi.flush_eof() {
+                Some(s) => s,
+                None => break,
+            },
         };
-        let line = line.trim();
+        let line = next_chunk.trim();
         if matches!(line, ":q" | ":quit") {
             break;
         }

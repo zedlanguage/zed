@@ -93,6 +93,7 @@ pub struct DropTelemetry {
 trait DropBackend {
     fn dec_to_dead(&mut self, ptr: NonNull<RcHeader>) -> Result<Option<(ObjTag, Layout)>, RtError>;
     fn record_free(&mut self, bytes: u64);
+    fn on_resource_dead(&self, ptr: NonNull<RcHeader>);
 }
 
 struct MutDropBackend<'a>(&'a mut RtHeap);
@@ -107,6 +108,11 @@ impl DropBackend for MutDropBackend<'_> {
     fn record_free(&mut self, bytes: u64) {
         self.0.record_direct_free(bytes);
     }
+
+    #[inline]
+    fn on_resource_dead(&self, ptr: NonNull<RcHeader>) {
+        self.0.finalize_dead_resource_ptr(ptr);
+    }
 }
 
 struct AtomicDropBackend<'a>(&'a RtHeap);
@@ -120,6 +126,11 @@ impl DropBackend for AtomicDropBackend<'_> {
     #[inline]
     fn record_free(&mut self, bytes: u64) {
         self.0.record_atomic_free(bytes);
+    }
+
+    #[inline]
+    fn on_resource_dead(&self, ptr: NonNull<RcHeader>) {
+        self.0.finalize_dead_resource_ptr(ptr);
     }
 }
 
@@ -236,6 +247,9 @@ fn drop_frame<B: DropBackend>(
         let bytes = layout.size() as u64;
         let step_res = match extract_child_source(ptr, kind) {
             ChildSource::Inline { words, len } => {
+                if kind == ObjTag::AtomPayload {
+                    backend.on_resource_dead(ptr);
+                }
                 dealloc_dead_node(ptr, layout);
                 backend.record_free(bytes);
                 telemetry.freed_objects += 1;
@@ -305,6 +319,9 @@ fn drain_local_dead_links<B: DropBackend>(
         let cap = RtHeap::header_cap_raw(dead_ptr);
         if let Ok(layout) = object_layout(kind, cap) {
             let bytes = layout.size() as u64;
+            if kind == ObjTag::AtomPayload {
+                backend.on_resource_dead(dead_ptr);
+            }
             dealloc_dead_node(dead_ptr, layout);
             backend.record_free(bytes);
             telemetry.freed_objects += 1;

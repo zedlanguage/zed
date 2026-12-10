@@ -21,6 +21,7 @@ pub(crate) use crate::agent_query_render::{
     enclosing_decl_name, expr_matches_port_sem, expr_name, pat_name, push_target_matches,
     sort_hits, type_name,
 };
+use crate::agent_query_sem::try_query_semantic_source;
 use crate::agent_query_ws::query_workspace_file;
 use crate::pipeline::{CompileConfig, compile_source};
 use crate::workspace_fs::{discover_package_root, source_has_imports};
@@ -54,6 +55,9 @@ pub fn query_source(
     source: &str,
     mode: &QueryMode,
 ) -> Result<QueryOutput, DriverError> {
+    if let Some(res) = try_query_semantic_source(file_name, source, mode) {
+        return res;
+    }
     let unit = compile_source(file_name, source, CompileConfig::default())?;
     let Some(sf) = unit.sources.get(unit.file_id) else {
         return Err(DriverError::Runtime("missing source file entry".to_owned()));
@@ -132,6 +136,9 @@ fn run_query_mode(
             None,
             collect_port_hits(ctx, port),
         )),
+        QueryMode::TypeSig { .. } | QueryMode::ByHash(_) | QueryMode::Duplicates => Err(
+            DriverError::Runtime("semantic query handled earlier".to_owned()),
+        ),
     }
 }
 

@@ -7,13 +7,19 @@
 use std::error::Error;
 
 use zed_hash::Digest;
+use zed_intern::Interner;
+use zed_num::Int;
+use zed_span::Span;
 use zed_verify::{
-    Grade, StreamFuseCert, StreamFuseCheckError, StreamFuseStep, StreamFuseStepKind,
-    compute_stream_fuse_cert_digest, compute_stream_fuse_step_digest, verify_stream_fuse_cert,
+    AlgebraLawId, CombinedReplayContext, Grade, LawReplayContext, RewriteStep, StepJustification,
+    StreamFuseCert, StreamFuseCheckError, StreamFuseStep, StreamFuseStepKind, VerifyCert,
+    compute_stream_fuse_cert_digest, compute_stream_fuse_step_digest, replay_law_cert,
+    replay_law_step, verify_combined_cert, verify_stream_fuse_cert,
 };
 use zed_zir::{
-    KeyExtractorOp, OrderTag, StreamEffect, StreamMapOp, StreamPlan, StreamStage, StreamStageId,
-    StreamStageKind, WaveScopeDepth, ZirEdgeInvertibility, compute_stream_plan_digest,
+    ConstVal, EdgeFact, KeyExtractorOp, ModuleBuilder, OrderTag, StreamEffect, StreamMapOp,
+    StreamPlan, StreamStage, StreamStageId, StreamStageKind, WaveScopeDepth, ZirEdgeInvertibility,
+    ZirType, alpha_hash_module, compute_stream_plan_digest,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -394,5 +400,168 @@ fn f16_verify_scoped_cyclic_cert_and_reject_unsound_elisions() -> TestResult {
         verify_stream_fuse_cert(&distinct_cycles, &forged_after, &forged_share),
         Err(StreamFuseCheckError::InvalidArrangementShare { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn law_replay_and_combined_cert_preserve_stream_plans_and_reject_tampering() -> TestResult {
+    let mut interner = Interner::new();
+    let main_sym = interner.intern("main");
+    let sp = Span::synthetic();
+    let plan = StreamPlan {
+        stages: vec![
+            mk(
+                0,
+                0,
+                StreamStageKind::Source {
+                    source_id: 0,
+                    initially_distinct: false,
+                },
+            ),
+            mk(
+                1,
+                0,
+                StreamStageKind::Map {
+                    input: StreamStageId(0),
+                    op: StreamMapOp::AddConst(5),
+                    invertibility: ZirEdgeInvertibility::Bijective,
+                    witness: None,
+                },
+            ),
+            mk(
+                2,
+                0,
+                StreamStageKind::Distinct {
+                    input: StreamStageId(1),
+                },
+            ),
+        ],
+        outputs: vec![StreamStageId(2)],
+    };
+
+    let mut b_before = ModuleBuilder::new();
+    let (f0, r0, _) = b_before.begin_function(main_sym, &[], true, sp)?;
+    let (dead_nid, _) = b_before.emit_const(
+        r0,
+        ConstVal::Int(Int::from(42)),
+        EdgeFact::typed(ZirType::Int),
+        sp,
+    )?;
+    let (_, live_v) = b_before.emit_const(
+        r0,
+        ConstVal::Int(Int::from(7)),
+        EdgeFact::typed(ZirType::Int),
+        sp,
+    )?;
+    b_before.set_region_results(r0, &[live_v])?;
+    b_before.set_entry(f0);
+    let mut before = b_before.finish();
+    before.stream_plans.push(plan.clone());
+
+    let mut b_after = ModuleBuilder::new();
+    let (f1, r1, _) = b_after.begin_function(main_sym, &[], true, sp)?;
+    let (_, live_v1) = b_after.emit_const(
+        r1,
+        ConstVal::Int(Int::from(7)),
+        EdgeFact::typed(ZirType::Int),
+        sp,
+    )?;
+    b_after.set_region_results(r1, &[live_v1])?;
+    b_after.set_entry(f1);
+    let mut after = b_after.finish();
+    after.stream_plans.push(plan);
+
+    let before_h = alpha_hash_module(&before, &interner)?;
+    let after_h = alpha_hash_module(&after, &interner)?;
+    let step = RewriteStep {
+        before: before_h,
+        after: after_h,
+        matched: vec![dead_nid.0],
+        justification: StepJustification::Law {
+            law: AlgebraLawId::DeadPruning,
+            side: None,
+        },
+    };
+    let cert = VerifyCert {
+        initial: before_h,
+        final_addr: after_h,
+        steps: vec![step.clone()],
+    };
+
+    assert_eq!(
+        replay_law_step(
+            &before,
+            &after,
+            &step,
+            &interner,
+            &LawReplayContext::strict()
+        )?,
+        Grade::Proved
+    );
+    assert_eq!(
+        replay_law_cert(
+            &before,
+            &after,
+            &cert,
+            &interner,
+            &LawReplayContext::strict()
+        )?,
+        Grade::Proved
+    );
+    let audit = verify_combined_cert(
+        &before,
+        &after,
+        &cert,
+        &interner,
+        &CombinedReplayContext::strict(),
+    )?;
+    assert_eq!(audit.grade, Grade::Proved);
+    assert_eq!(audit.law_steps, 1);
+
+    // Negative control: silently dropping/altering `after.stream_plans` MUST fail closed
+    // even when `step.after` and `cert.final_addr` are forged to match the tampered module.
+    let mut tampered = after;
+    tampered.stream_plans.clear();
+    let tampered_h = alpha_hash_module(&tampered, &interner)?;
+    assert_ne!(tampered_h, after_h);
+    let forged_step = RewriteStep {
+        after: tampered_h,
+        ..step
+    };
+    let forged_cert = VerifyCert {
+        initial: before_h,
+        final_addr: tampered_h,
+        steps: vec![forged_step.clone()],
+    };
+    assert!(
+        replay_law_step(
+            &before,
+            &tampered,
+            &forged_step,
+            &interner,
+            &LawReplayContext::strict(),
+        )
+        .is_err()
+    );
+    assert!(
+        replay_law_cert(
+            &before,
+            &tampered,
+            &forged_cert,
+            &interner,
+            &LawReplayContext::strict(),
+        )
+        .is_err()
+    );
+    assert!(
+        verify_combined_cert(
+            &before,
+            &tampered,
+            &forged_cert,
+            &interner,
+            &CombinedReplayContext::strict(),
+        )
+        .is_err()
+    );
     Ok(())
 }

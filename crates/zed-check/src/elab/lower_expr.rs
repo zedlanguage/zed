@@ -110,6 +110,7 @@ fn run_step(
         LowerStep::Coll(cs) => crate::elab::lower_expr_coll::run_coll_step(ctx, cs, vals),
         LowerStep::Remap(rs) => run_remap_step(ctx, *rs, vals),
         LowerStep::R3(r3) => run_r3_step(ctx, *r3, vals),
+        LowerStep::Stream(st) => crate::elab::lower_stream::run_stream_step(ctx, *st, vals),
         LowerStep::Reduce(st) => run_zir_reduce(ctx, *st, vals),
         LowerStep::FinishStringInterp(st) => finish_zir_string_interp(ctx, st, vals),
         LowerStep::DiscardGuard(dg) => run_discard_guard_step(ctx, *dg, work, vals),

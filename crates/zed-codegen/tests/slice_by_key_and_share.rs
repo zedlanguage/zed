@@ -706,6 +706,7 @@ fn share_plan_clif_specialization_jit_and_aot_linkage() -> TestRes {
         emit_main: true,
         stack_limit: 256,
         port_caps: PortCaps::default(),
+        main_limits: zed_rt::MainLimits::unbounded(),
         output_mode: AotOutputMode::PrintResult,
         comp_dir: ".".into(),
         module_name: "r3_share_aot".into(),

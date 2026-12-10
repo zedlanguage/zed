@@ -22,30 +22,41 @@ pub mod agent_handles;
 pub mod agent_json;
 pub mod agent_mem;
 pub mod agent_query;
+mod agent_query_ast_hash;
 mod agent_query_render;
+pub mod agent_query_sem;
 mod agent_query_ws;
 pub mod agent_size;
 mod agent_size_chains;
 pub mod agent_targets;
 pub mod agent_view;
 mod codec_eval;
+mod dbsp_eval;
 pub mod ddg_emit;
 mod ddg_emit_rec;
 pub mod diag_bridge;
 pub mod dirty_cone;
 pub mod doc_site;
 pub mod format_tree;
+pub mod incremental_session;
+mod incremental_session_graph;
 pub mod interleave_rt;
 pub mod intrinsics_driver;
+mod kernel_port_bridge;
+pub mod live_debug;
 pub mod live_eval;
 pub mod live_patch;
 pub mod llvm_oracle;
+pub mod lsp_session;
+pub mod manifest_caps;
 pub mod middle_end;
 pub mod oracle;
 pub mod oracle_cli;
 pub mod oracle_opt;
 mod oracle_port;
 pub mod pin_ops;
+pub mod pin_ops_diamond;
+mod pin_ops_diamond_model;
 pub mod pin_workflow;
 pub mod pipeline;
 pub mod port_replay;
@@ -55,6 +66,7 @@ pub mod proof_discharge;
 pub mod remarks;
 mod replay_host;
 pub mod rpc_split;
+pub mod rpc_split_wire;
 pub mod rt_compile_jit;
 pub mod skills;
 pub mod test_runner;
@@ -64,6 +76,8 @@ mod unit_link_shims;
 mod unit_link_ufcs;
 pub mod value_codec;
 mod value_codec_typed;
+pub mod watch_probe;
+mod watch_probe_purity;
 mod workspace_atomic;
 pub mod workspace_diags;
 pub mod workspace_ext;
@@ -106,6 +120,10 @@ pub use agent_mem::{
     mem_report_source, project_module_rc_plan, render_mem_report,
 };
 pub use agent_query::{QueryHit, QueryMode, QueryOutput, query_file, query_source, render_query};
+pub use agent_query_sem::{
+    DeclAlphaHash, DuplicateGroup, compute_unit_alpha_hashes, find_alpha_duplicate_groups,
+    find_zir_duplicate_groups,
+};
 pub use agent_size::{
     SizeItem, SizeReport, render_size_report, size_elf_bytes, size_path, size_source,
 };
@@ -143,6 +161,10 @@ pub use format_tree::{
     FormatFileOutcome, FormatFileStatus, FormatTreeReport, discover_zed_files, format_path,
     format_path_with, format_source_verified,
 };
+pub use incremental_session::{
+    CutoffGranularity, IncrementalSessionConfig, IncrementalUnitInput, IncrementalWaveSummary,
+    IncrementalWorkspaceSession, UnitCheckSnapshot, verify_certified_zir_cone,
+};
 pub use interleave_rt::{
     DOM_DRIVER_PARALLEL_WS_V1, HeartbeatConeRunner, InterleavedDirtyBridge, ParallelCompiledUnit,
     ParallelWorkspaceReport, compile_units_interleaved_parallel,
@@ -152,6 +174,12 @@ pub use intrinsics_driver::{
     build_aot_with_cpu_tiers_and_config, compile_source_with_cpu_tiers,
     inspect_file_with_cpu_tiers, inspect_source_with_cpu_tiers, parse_cpu_tiers_flag,
     verify_multi_tier_differential,
+};
+pub use live_debug::{
+    DebugCheckpoint, FloatClass, LiveDebugConfig, LiveDebugError, LiveDebugSession,
+    LiveDebugTimeline, NanOriginConfig, NanOriginReport, NanStageOrigin, ReplayContinueMode,
+    ReplayContinueReport, inspect_nan_origin_source, inspect_nan_origin_unit,
+    nan_origin_fast_bypass,
 };
 pub use live_eval::{
     EpochPin, EvalCap, ExecutionTier, FnSlotId, LiveCodeTable, LiveEvalError, LiveFnHandle,
@@ -166,6 +194,20 @@ pub use llvm_oracle::{
     build_module_farkas_witness, build_self_proof_bundle, compile_and_run_mlir_module,
     mlir_surface_to_canonical, verify_farkas_witness, verify_llvm_differential_and_self_proof,
     verify_tier_parity,
+};
+pub use lsp_session::{
+    EditCutoffKind, FastDevLinkResult, InlayFact, InlayFactKind, LiveFunctionPatchReport,
+    LspEditReport, LspHoverInfo, LspLiveStatus, LspLocation, LspSessionConfig, LspSessionError,
+    LspWorkspaceSession, PatchableUnitImage, PrelinkedHostImage, SEMANTIC_TOKEN_TYPES,
+    SemanticTokenEntry, UnitPatchResult, WatchProbeResult, WatchProbeStatus,
+};
+pub use manifest_caps::{
+    RuntimePolicy, build_mock_port_host, default_cli_caps, derive_manifest_runtime_policy,
+    derive_workspace_runtime_policy,
+};
+pub use middle_end::reactive_pass::{
+    ReactivePassOutput, ReactivePassStats, render_reactive_explain_table,
+    run_reactive_middle_end_pass,
 };
 pub use middle_end::reuse_fuse_pass::{ReuseFuseOutcome, ReuseFuseStats};
 pub use middle_end::{
@@ -183,7 +225,10 @@ pub use oracle_cli::{
 };
 pub use oracle_port::verify_port_replay_with_host;
 pub use pin_ops::{
-    PinReport, collect_package_byte_entries, compute_package_bytes_digest, splice_inline_hash_pins,
+    DepPurity, DiamondDepSpec, DiamondPinError, DiamondPinIndex, DiamondPinResolution,
+    HASH_QUALIFIER_LEN, HashScopedPinKey, PinReport, ResolvedDiamondPin,
+    collect_package_byte_entries, compute_package_bytes_digest, emit_canonical_diamond_pins,
+    parse_and_validate_diamond_pins, resolve_diamond_pins, splice_inline_hash_pins,
 };
 pub use pin_workflow::pin_workspace;
 pub use pipeline::{
@@ -246,6 +291,10 @@ pub use value_codec::{
     format_word_canonical, format_word_surface, kernel_to_word, values_bit_identical,
     word_to_kernel,
 };
+pub use watch_probe::{
+    PromotedTestRow, WatchProbeBatchReport, WatchProbeCache, WatchProbeError, WatchProbeOutcome,
+    WatchProbeSite, evaluate_watch_probes, extract_watch_probes, promote_probe_to_test_row,
+};
 pub use workspace_diags::{
     grant_violation_to_doc, import_cycle_to_doc, manifest_error_to_doc, missing_manifest_doc,
     missing_unit_file_doc, pin_mismatch_to_doc, pin_parse_error_to_doc,
@@ -267,8 +316,8 @@ pub use zed_resolve::{
     build_embedded_prelude_interface,
 };
 pub use zed_rt::{
-    DEFAULT_STACK_LIMIT, ExitReclaimError, ExitReclaimPolicy, ExitReclaimReport, OwnedWord,
-    PortCaps, ReleaseError, ReplayLog, StdPortHost, WordRef,
+    DEFAULT_STACK_LIMIT, ExitReclaimError, ExitReclaimPolicy, ExitReclaimReport, MainLimits,
+    MockPortHost, OwnedWord, PortCaps, ReleaseError, ReplayLog, StdPortHost, WordRef,
 };
 pub use zed_syntax::SyntaxMode;
 
@@ -407,70 +456,8 @@ pub fn optimize_verify_and_run_i64(
 }
 
 #[cfg(test)]
-mod tests {
-    use zed_zir::{NodeId, ZirNode, ZirOp, ZirRegion};
-
-    use super::*;
-
-    #[test]
-    fn driver_checks_source_and_runs_verified_jit_pipeline() {
-        let summary = check_source("x = 20 + 22;\n").unwrap();
-        assert_eq!(summary.token_count, 6);
-        assert!(summary.diagnostics.is_empty());
-
-        let graph = ZirGraph {
-            regions: vec![ZirRegion {
-                nodes: vec![
-                    ZirNode {
-                        op: ZirOp::ConstI64(20),
-                        inputs: vec![],
-                    },
-                    ZirNode {
-                        op: ZirOp::ConstI64(22),
-                        inputs: vec![],
-                    },
-                    ZirNode {
-                        op: ZirOp::AddI64,
-                        inputs: vec![NodeId(0), NodeId(1)],
-                    },
-                ],
-                result: Some(NodeId(2)),
-            }],
-        };
-        let run = optimize_verify_and_run_i64(&graph, OptLevel::Fast).unwrap();
-        assert_eq!(run.grade, Grade::Proved);
-        assert_eq!(run.result, 42);
-
-        // Cover lex failure in `check_source`, invalid graph, and leak/error helpers.
-        assert!(matches!(
-            check_source("x = @;\n"),
-            Err(DriverError::Syntax(_))
-        ));
-        let bad_graph = ZirGraph { regions: vec![] };
-        assert!(optimize_verify_and_run_i64(&bad_graph, OptLevel::Fast).is_err());
-        let bad_op_graph = ZirGraph {
-            regions: vec![ZirRegion {
-                nodes: vec![ZirNode {
-                    op: ZirOp::MakeTuple,
-                    inputs: vec![],
-                }],
-                result: Some(NodeId(0)),
-            }],
-        };
-        assert!(optimize_verify_and_run_i64(&bad_op_graph, OptLevel::Fast).is_err());
-
-        let mut rt = zed_rt::RtContext::default();
-        assert_eq!(check_zero_leaks(&rt), Ok(0));
-        let w = rt.heap.alloc_rope_str_owned("probe").unwrap();
-        assert_eq!(
-            check_zero_leaks(&rt),
-            Err(DriverError::HeapLeak { live_objects: 1 })
-        );
-        rt.heap.release(w).unwrap();
-        assert!(matches!(rt_err("r"), DriverError::Runtime(_)));
-        assert!(matches!(io_err("i"), DriverError::Io(_)));
-    }
-}
+#[path = "lib_smoke_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "coverage_unit_tests.rs"]

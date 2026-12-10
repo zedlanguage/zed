@@ -9,14 +9,16 @@ use zed_codegen::{AotObject, FuelLimits, FuelSccPlan, JitConfig, JitModule};
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_kernel::{
-    BuiltinAtoms, EvalConfig, EvalSession, FuncFuelEntry, FuncFuelTable, MemoryPorts, Prim, Term,
+    BuiltinAtoms, EvalConfig, EvalSession, FuncFuelEntry, FuncFuelTable, FuncMemoTable, Prim, Term,
     TermArena, TermId, Value,
 };
 use zed_resolve::DefId;
+use zed_rt::{MainLimits, PortCaps};
 use zed_stage::PublishedEndingVerdict;
 use zed_zir::{FuncId, ModuleRcPlan, ZirModule};
 
 use crate::DriverError;
+use crate::kernel_port_bridge::KernelRtPortBridge;
 use crate::oracle::tree_shake_bridge::{compile_jit_shaken, emit_aot_shaken};
 use crate::pipeline::{BuildConfig, CompiledUnit};
 
@@ -87,18 +89,26 @@ pub(crate) fn emit_aot_for_unit(
 }
 
 /// Evaluates `unit`'s `main()` in `zed-kernel` with full per-function/SCC
-/// `@fuel(n)` runtime budget enforcement matching native JIT and AOT step-for-step.
-pub(crate) fn eval_kernel_main_with_fuel(unit: &mut CompiledUnit) -> Result<Value, DriverError> {
-    let (main_sym, elab) = unit
-        .interner
-        .get("main")
-        .zip(unit.staged.elaborated.as_ref())
-        .ok_or(DriverError::MissingEntry)?;
+/// `@fuel(n)` budgets, capability ports, `Store`/`StoreTxn`, resilience policies,
+/// and `MainLimits` matching native JIT and AOT step-for-step.
+pub(crate) fn eval_kernel_main_with_policy(
+    unit: &mut CompiledUnit,
+    caps: &PortCaps,
+    limits: MainLimits,
+) -> Result<Value, DriverError> {
+    let main_sym = unit.interner.get("main").ok_or(DriverError::MissingEntry)?;
     let func_fuel = extract_kernel_func_fuel(unit);
-    if func_fuel.is_empty() {
+    let mut ports = KernelRtPortBridge::new(caps.clone(), limits, unit.atoms, &mut unit.interner);
+    let elab = unit
+        .staged
+        .elaborated
+        .as_ref()
+        .ok_or(DriverError::MissingEntry)?;
+    let func_memo = extract_kernel_func_memo(unit);
+    if func_fuel.is_empty() && func_memo.is_empty() {
         return elab
             .kernel
-            .eval_call(main_sym, &[], &mut unit.interner)
+            .eval_call_with_ports(main_sym, &[], &mut ports, &mut unit.interner)
             .map_err(DriverError::from);
     }
     let fn_sym = elab
@@ -120,11 +130,7 @@ pub(crate) fn eval_kernel_main_with_fuel(unit: &mut CompiledUnit) -> Result<Valu
             body,
         });
     }
-    let (mut ports, atoms) = (
-        MemoryPorts::new(),
-        BuiltinAtoms::from_interner(&mut unit.interner),
-    );
-    zed_check::elab::KernelOracle::register_stdio_outputs(&mut ports, &mut unit.interner);
+    let atoms = BuiltinAtoms::from_interner(&mut unit.interner);
     EvalSession::new(
         &arena,
         BTreeMap::new(),
@@ -133,8 +139,37 @@ pub(crate) fn eval_kernel_main_with_fuel(unit: &mut CompiledUnit) -> Result<Valu
         EvalConfig::default(),
     )
     .with_func_fuel(func_fuel)
+    .with_func_memo(func_memo)
     .eval(body)
     .map_err(DriverError::from)
+}
+
+fn extract_kernel_func_memo(unit: &CompiledUnit) -> FuncMemoTable {
+    let mut table = FuncMemoTable::new();
+    let Some(elab) = unit.elaborated() else {
+        return table;
+    };
+    if elab.module.memoized_funcs.is_empty() {
+        return table;
+    }
+    let memo_set: FastHashSet<FuncId> = elab.module.memoized_funcs.iter().copied().collect();
+    let preamble_map: FastHashMap<SymId, TermId> = elab.kernel.preamble.iter().copied().collect();
+    let fn_sym_by_def: FastHashMap<DefId, SymId> = elab
+        .kernel
+        .functions
+        .iter()
+        .map(|&(_, d, s)| (d, s))
+        .collect();
+    for (def_id, &fid) in elab.func_ids.iter() {
+        if memo_set.contains(&fid)
+            && let Some(sym) = fn_sym_by_def.get(&def_id)
+            && let Some(&val_tid) = preamble_map.get(sym)
+            && let Some(body_tid) = extract_fn_body_term(&elab.kernel.arena, &preamble_map, val_tid)
+        {
+            table.fn_bodies.insert(body_tid, fid.0);
+        }
+    }
+    table
 }
 
 fn extract_kernel_func_fuel(unit: &CompiledUnit) -> FuncFuelTable {
@@ -404,66 +439,5 @@ fn push_term_children(term: &Term, stack: &mut Vec<TermId>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use zed_num::Int;
-
-    #[test]
-    fn fuel_bridge_term_extractors_and_reindex_edges() {
-        let mut arena = TermArena::new();
-        let sym = SymId(1);
-        let lit = arena.alloc(Term::Lit(Value::Int(Int::from(0))));
-        let var = arena.alloc(Term::Var(sym));
-        let lam_lit = arena.alloc(Term::Lambda {
-            params: vec![sym],
-            body: lit,
-        });
-        let tup_lit = arena.alloc(Term::Tuple(vec![lit]));
-        let lam_tup = arena.alloc(Term::Lambda {
-            params: vec![sym],
-            body: tup_lit,
-        });
-        let mk_let = |a: &mut TermArena, v| {
-            a.alloc(Term::Let {
-                name: sym,
-                value: v,
-                body: lit,
-            })
-        };
-        let (let_bad_pack, let_bad_tup, let_bad_lam) = (
-            mk_let(&mut arena, lit),
-            mk_let(&mut arena, lam_lit),
-            mk_let(&mut arena, lam_tup),
-        );
-        let (mut pre, mut stack, mut tbl) =
-            (FastHashMap::default(), Vec::new(), FuncFuelTable::new());
-        assert!(extract_fn_body_term(&arena, &pre, lit).is_none());
-        assert!(extract_z_combinator_body(&arena, lit).is_none());
-        assert!(extract_z_combinator_body(&arena, lam_lit).is_none());
-        assert!(extract_scc_tuple_member_body(&arena, &pre, lit, var).is_none());
-        for bad_scc in [lit, let_bad_pack, let_bad_tup, let_bad_lam] {
-            pre.insert(sym, bad_scc);
-            assert!(extract_scc_tuple_member_body(&arena, &pre, var, lit).is_none());
-        }
-        let reindex = Term::Reindex {
-            source: lit,
-            key_var: sym,
-            val_var: Some(sym),
-            new_key: var,
-            new_val: Some(lam_lit),
-            witness: zed_kernel::ReindexWitness::Identity,
-        };
-        push_term_children(&reindex, &mut stack);
-        assert_eq!(stack, vec![lit, var, lam_lit]);
-        let gen_tid = arena.alloc(Term::Gen {
-            state_var: sym,
-            step_var: None,
-            init: lit,
-            step: var,
-            guard: lam_lit,
-            guard_pos: zed_kernel::GuardPos::Before,
-        });
-        collect_nested_loop_step_bodies(&arena, gen_tid, 3, &mut tbl);
-        assert_eq!(tbl.gen_terms.get(&var), Some(&3));
-    }
-}
+#[path = "fuel_bridge_tests.rs"]
+mod tests;

@@ -5,7 +5,7 @@
 use zed_domains::Interval;
 use zed_intern::{Interner, SymId};
 use zed_num::Int;
-use zed_resolve::{DefId, DefKind, PreludeConfig, ResolvedUnit};
+use zed_resolve::{DefId, DefKind, PreludeConfig, Resolution, ResolvedUnit};
 use zed_span::Span;
 use zed_types::{TypeArena, TypeId};
 
@@ -69,6 +69,8 @@ pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConf
         "Range",
         "Vec",
         "Seq",
+        "Stream",
+        "ZSet",
         "NaN",
         "IntervalSet",
         "Fixed",
@@ -103,13 +105,43 @@ pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConf
         "shr",
         "Facet",
         "flat",
-    ] {
+        "pmu_open",
+        "pmu_start",
+        "pmu_stop_read",
+        "pmu_close",
+        "heap_alloc_bytes",
+        "heap_live_objects",
+    ]
+    .into_iter()
+    .chain(crate::stream_ops::STREAM_PRELUDE_FUNCS.iter().copied())
+    {
+        prelude.funcs.push(interner.intern(name));
+    }
+    for &name in crate::prelude_seed_ports::PORT_PRELUDE_FUNCS {
         prelude.funcs.push(interner.intern(name));
     }
     prelude
 }
 
 pub(crate) fn index_resolved_defs(env: &mut TypeEnv, resolved: &ResolvedUnit, interner: &Interner) {
+    let mut used = vec![false; resolved.defs.len()];
+    for (_, res) in resolved.expr_resolutions() {
+        match *res {
+            Resolution::Single(d) => {
+                if let Some(slot) = used.get_mut(d.0 as usize) {
+                    *slot = true;
+                }
+            }
+            Resolution::Overload(os) | Resolution::Ufcs { candidates: os, .. } => {
+                for d in resolved.overload_candidates(os) {
+                    if let Some(slot) = used.get_mut(d.0 as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+            Resolution::UnitQual(_) | Resolution::Error => {}
+        }
+    }
     for (id, info) in resolved.defs.iter_enumerated() {
         let _ = env.def_names.insert(id, info.name);
         if matches!(info.kind, DefKind::Param | DefKind::Local | DefKind::Value) {
@@ -117,27 +149,41 @@ pub(crate) fn index_resolved_defs(env: &mut TypeEnv, resolved: &ResolvedUnit, in
         } else if matches!(info.kind, DefKind::Prelude { is_func: true })
             && let Some(n) = interner.resolve(info.name)
         {
-            seed_prelude_func(env, id, info.name, n, info.span);
+            let referenced = used.get(id.0 as usize).copied().unwrap_or(false);
+            seed_prelude_func(env, interner, id, info.name, n, info.span, referenced);
         }
     }
 }
 
 pub(crate) fn seed_prelude_func(
     env: &mut TypeEnv,
+    interner: &Interner,
     def_id: DefId,
     sym: SymId,
     name: &str,
     span: Span,
+    referenced: bool,
 ) {
     let a = &mut env.arena;
     let (int_ty, f64_ty, f32_ty, str_ty, any_ty, unit_ty) =
         (a.int_ty, a.f64_ty, a.f32_ty, a.str_ty, a.any, a.unit);
     let non_neg_int = a.int_interval(Interval::at_least(Int::zero()));
+    let pos_int = a.int_interval(Interval::at_least(Int::from(1)));
     let low_scalar = a.int_interval(Interval::from_i64(0, 0xD7FF));
     let high_scalar = a.int_interval(Interval::from_i64(0xE000, 0x10_FFFF));
     let unicode_scalar_ty = a.union([low_scalar, high_scalar]);
     let str_or_bad_enc = a.union([str_ty, env.bad_encoding_ty]);
     let int_or_not_finite = a.union([int_ty, env.not_finite_ty]);
+    let pmu_unavail_ty = interner
+        .get("pmuUnavailable")
+        .map_or(a.any_atom, |s| a.atom(s));
+    let pmu_mux_ty = interner
+        .get("pmuMultiplexed")
+        .map_or(a.any_atom, |s| a.atom(s));
+    let pmu_handle_res = a.union([pos_int, pmu_unavail_ty]);
+    let pmu_unit_res = a.union([unit_ty, pmu_unavail_ty]);
+    let pmu_read_res = a.union([non_neg_int, pmu_unavail_ty, pmu_mux_ty]);
+    let heap_stat_res = a.union([non_neg_int, pmu_unavail_ty]);
     let num_ty = a.union([int_ty, a.rat_ty, f64_ty, f32_ty]);
     let str_cast_arg = a.union([int_ty, a.rat_ty, f64_ty, f32_ty, a.bool_ty, str_ty]);
     let (arr_any, set_any, map_any, rng_any) = (
@@ -171,7 +217,19 @@ pub(crate) fn seed_prelude_func(
         "from_codepoint" => (vec![unicode_scalar_ty], str_ty),
         "codec_apply" => (vec![int_ty, int_ty, any_ty], any_ty),
         "str_from_bytes" => (vec![a.bytes_ty], str_or_bad_enc),
-        _ => return,
+        "pmu_open" => (vec![], pmu_handle_res),
+        "pmu_start" | "pmu_close" => (vec![int_ty], pmu_unit_res),
+        "pmu_stop_read" => (vec![int_ty], pmu_read_res),
+        "heap_alloc_bytes" | "heap_live_objects" => (vec![], heap_stat_res),
+        _ => {
+            if !referenced {
+                return;
+            }
+            match crate::prelude_seed_ports::seed_port_prelude_sig(env, interner, name) {
+                Some(sig) => sig,
+                None => return,
+            }
+        }
     };
     let fn_ty = env.arena.func(param_tys.iter().copied(), ret_ty);
     let params: Vec<ParamSig> = param_tys
@@ -202,6 +260,7 @@ pub(crate) fn seed_prelude_func(
 pub(crate) struct EnvBuiltins {
     pub(crate) arena: TypeArena,
     pub(crate) remaps: crate::remap::RemapTable,
+    pub(crate) streams: crate::stream_ops::StreamTable,
     pub(crate) gen_plans: crate::GenTable,
     pub(crate) interval_set_ty: TypeId,
     pub(crate) main_args_ty: TypeId,
@@ -224,16 +283,26 @@ pub(crate) fn init_env_builtins(interner: &mut Interner) -> EnvBuiltins {
         (s, arena.atom(s))
     });
     let errs_sym = interner.intern("errs");
-    for tag in ["exact", "ieee", "approx", "quantized"] {
+    for tag in [
+        "exact",
+        "ieee",
+        "approx",
+        "quantized",
+        "pmuUnavailable",
+        "pmuMultiplexed",
+    ] {
         let _ = interner.intern(tag);
     }
+    crate::prelude_seed_ports::intern_port_builtins(interner);
     let interval_set_ty = crate::interval_set::make_interval_set_type(&mut arena, interner);
     let main_args_ty = make_main_args_type(&mut arena, interner);
     let remaps = crate::remap::RemapTable::new(&mut arena, interner);
+    let streams = crate::stream_ops::StreamTable::new(&mut arena, interner);
     let gen_plans = crate::GenTable::new(&mut arena, interner);
     EnvBuiltins {
         arena,
         remaps,
+        streams,
         gen_plans,
         interval_set_ty,
         main_args_ty,

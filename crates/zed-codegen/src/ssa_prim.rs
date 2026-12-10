@@ -75,7 +75,12 @@ pub fn prim_opcode(op: PrimOp) -> Result<u32, CodegenError> {
         P::StrFromCodepoint | P::StrCharAt | P::StrSlice | P::StrByteAt | P::StrLen => None,
         P::StrByteLen | P::StrBytes | P::StrFromBytes | P::StrCodepoints | P::StrSplit => None,
         P::StrLower | P::StrUpper | P::StrTrim | P::CastToInt | P::CastToF64 => None,
-        P::CastToF32 | P::CastToStr | P::CastF32ToStr | P::CodecApply | P::ParFold => None,
+        P::CastToF32
+        | P::CastToStr
+        | P::CastF32ToStr
+        | P::CodecApply
+        | P::ParFold
+        | P::DbspApply => None,
     };
     code.ok_or_else(|| {
         CodegenError::Backend(format!(
@@ -219,6 +224,7 @@ pub fn emit_prim<M: Module>(
             .or_else(|| try_emit_r3_join_prim(fl, nid, op, inputs, out_repr))
             .or_else(|| try_emit_str_prim(fl, op, inputs, out_repr))
             .or_else(|| try_emit_par_fold(fl, op, inputs, out_repr))
+            .or_else(|| crate::ssa_dbsp::try_emit_dbsp_prim(fl, op, inputs, out_repr))
         {
             Some(res) => res,
             None => emit_scalar_or_boxed_prim(fl, nid, op, inputs, out_repr, opt)?,
@@ -422,6 +428,18 @@ fn try_fast_i64_binop<M: Module>(
     }
 }
 
+fn float_cmp_cc(op: PrimOp) -> Option<FloatCC> {
+    Some(match op {
+        PrimOp::Eq => FloatCC::Equal,
+        PrimOp::Ne => FloatCC::NotEqual,
+        PrimOp::Lt => FloatCC::LessThan,
+        PrimOp::Le => FloatCC::LessThanOrEqual,
+        PrimOp::Gt => FloatCC::GreaterThan,
+        PrimOp::Ge => FloatCC::GreaterThanOrEqual,
+        _ => return None,
+    })
+}
+
 fn try_fast_f32_binop<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
@@ -438,16 +456,7 @@ fn try_fast_f32_binop<M: Module>(
     if let Some(raw) = arith {
         return Some(SsaVal::F32(canonicalize_f32_ssa(&mut fl.builder, raw)));
     }
-    let cc = match op {
-        PrimOp::Eq => FloatCC::Equal,
-        PrimOp::Ne => FloatCC::NotEqual,
-        PrimOp::Lt => FloatCC::LessThan,
-        PrimOp::Le => FloatCC::LessThanOrEqual,
-        PrimOp::Gt => FloatCC::GreaterThan,
-        PrimOp::Ge => FloatCC::GreaterThanOrEqual,
-        _ => return None,
-    };
-    Some(SsaVal::Bool(fl.builder.ins().fcmp(cc, a, b)))
+    Some(SsaVal::Bool(fl.builder.ins().fcmp(float_cmp_cc(op)?, a, b)))
 }
 
 fn try_fast_f64_binop<M: Module>(
@@ -461,18 +470,7 @@ fn try_fast_f64_binop<M: Module>(
         PrimOp::Sub => fl.builder.ins().fsub(a, b),
         PrimOp::Mul => fl.builder.ins().fmul(a, b),
         PrimOp::Div => fl.builder.ins().fdiv(a, b),
-        _ => {
-            let cc = match op {
-                PrimOp::Eq => FloatCC::Equal,
-                PrimOp::Ne => FloatCC::NotEqual,
-                PrimOp::Lt => FloatCC::LessThan,
-                PrimOp::Le => FloatCC::LessThanOrEqual,
-                PrimOp::Gt => FloatCC::GreaterThan,
-                PrimOp::Ge => FloatCC::GreaterThanOrEqual,
-                _ => return None,
-            };
-            return Some(SsaVal::Bool(fl.builder.ins().fcmp(cc, a, b)));
-        }
+        _ => return Some(SsaVal::Bool(fl.builder.ins().fcmp(float_cmp_cc(op)?, a, b))),
     };
     Some(SsaVal::F64(canonicalize_f64_ssa(&mut fl.builder, raw)))
 }

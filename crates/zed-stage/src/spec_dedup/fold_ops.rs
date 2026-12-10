@@ -121,7 +121,18 @@ impl CandidateFolder<'_> {
         match kind {
             NodeKind::Const(cid) => {
                 if let Some(cval) = self.src.const_val(cid).cloned() {
-                    self.record_lazy_const(old_outs[0], cval, rw.dst_region, span);
+                    if let Some(impure_fact) = out_facts
+                        .first()
+                        .filter(|f| f.purity == zed_zir::Purity::Impure)
+                    {
+                        let res =
+                            self.builder
+                                .emit_const(rw.dst_region, cval, impure_fact.clone(), span);
+                        let (new_nid, new_out) = self.latch_zir(res, (NodeId(0), ValueId(0)));
+                        self.record_node_outs(nid, new_nid, old_outs, &[new_out]);
+                    } else {
+                        self.record_lazy_const(old_outs[0], cval, rw.dst_region, span);
+                    }
                 } else {
                     self.latch_zir(
                         Err::<(), _>(ZirError::ConstOutOfBounds {

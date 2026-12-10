@@ -40,6 +40,8 @@ pub struct ProductionStaging {
     pub queried_residual: Option<crate::ResidualZir>,
     /// Compile-time residual views in declaration order.
     pub residual_views: Vec<CallableResidualView>,
+    /// Sealed post-`mix` `@decides` reflection and `ProofKernel` `#chain` summary (`None` on clean units).
+    pub decides: Option<Box<crate::decides_wire::DecidesWireSummary>>,
 }
 
 pub(super) fn specialize(
@@ -145,6 +147,7 @@ pub(crate) fn finish(
     if !unit.staging.residual_views.is_empty() {
         unit.staging.queried_residual = unit.residual.clone();
     }
+    crate::decides_wire::run_unit_decides(&mut unit, interner, limits);
     Ok(unit)
 }
 
@@ -190,8 +193,11 @@ fn mix_can_rebuild(module: &ZirModule) -> bool {
         && !module.has_par_fork_plans()
         && module.intrinsics.is_empty()
         && module.cryptosafe_funcs.is_empty()
+        && module.memoized_funcs.is_empty()
         && module.cpu_tiers.is_empty()
         && module.tier_variants.is_empty()
+        && module.foreign_imports.is_empty()
+        && module.c_exports.is_empty()
 }
 
 fn mix_error(error: MixError) -> StageError {

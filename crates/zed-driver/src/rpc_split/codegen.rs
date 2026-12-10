@@ -230,7 +230,7 @@ fn render_server_dispatch_zed(
         );
         let _ = writeln!(
             out,
-            "{disp_fn}(peer: Utf8String, cap: Utf8String, nonce: int, last_nonce: int, payload: Utf8String) -> Utf8String = if peer != \"{rhex}\" {{ \"#rpcSchemaMismatch\" }} else if cap != \"{safe_rcap}\" {{ \"#rpcCapabilityDenied\" }} else if nonce <= 0 || nonce <= last_nonce {{ \"#rpcReplayDetected\" }} else {{ local clean = {san_fn}(payload); if clean == \"#rpcUntrustedPayload\" {{ \"#rpcUntrustedPayload\" }} else {{ {handler_fn}(clean) }} }};"
+            "{disp_fn}(peer: Utf8String, cap: Utf8String, nonce: int, last_nonce: int, payload: Utf8String) -> Utf8String = if peer != \"{rhex}\" {{ \"#rpcSchemaMismatch\" }} else if cap != \"{safe_rcap}\" {{ \"#rpcCapabilityDenied\" }} else if nonce <= 0 || nonce <= last_nonce {{ \"#rpcReplayDetected\" }} else {{ match {san_fn}(payload) {{ \"#rpcUntrustedPayload\" -> \"#rpcUntrustedPayload\", clean -> {handler_fn}(clean) }} }};"
         );
     }
     let _ = write!(

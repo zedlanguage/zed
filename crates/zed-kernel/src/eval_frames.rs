@@ -82,6 +82,10 @@ pub(crate) enum Frame {
     },
     RestoreEnv(BTreeMap<SymId, Value>),
     FuelBoundary(FuelBoundary),
+    MemoStore {
+        fn_id: u32,
+        key_digest: zed_hash::Digest,
+    },
     ExitLoopScope {
         step_body: TermId,
     },
@@ -220,6 +224,10 @@ pub(crate) enum Frame {
     PortPushVal {
         port: SymId,
         key: Option<Value>,
+    },
+    PortSyncArgs {
+        port: SymId,
+        op: u32,
     },
 }
 

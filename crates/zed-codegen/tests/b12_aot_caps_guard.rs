@@ -66,6 +66,13 @@ fn aot_preserves_extended_grants_and_rejects_invalid_descriptors() -> TestRes {
             env_vars: BTreeSet::from(["HOME".to_owned()]),
             ..stdio_caps()
         },
+        PortCaps::deny_all()
+            .allow_net_connect(zed_rt::port_net::NetGrant::loopback_v4(
+                zed_rt::port_net::PortRange::any(),
+            ))
+            .allow_net_listen(zed_rt::port_net::NetGrant::loopback_v6(
+                zed_rt::port_net::PortRange::ephemeral(),
+            )),
     ];
     for caps in accepted {
         assert!(
@@ -95,8 +102,12 @@ fn aot_preserves_extended_grants_and_rejects_invalid_descriptors() -> TestRes {
             executable: "/bin/x".into(),
             allowed_env: BTreeSet::from(["ENV\0TAIL".into()]),
         }),
-        PortCaps::deny_all().allow_net_connect(zed_rt::port_net::NetGrant::loopback_v4(
-            zed_rt::port_net::PortRange::any(),
+        PortCaps::deny_all().allow_net_connect(zed_rt::port_net::NetGrant::new(
+            zed_rt::port_net::HostPattern::loopback_v4(),
+            zed_rt::port_net::PortRange {
+                start: 9000,
+                end: 8000,
+            },
         )),
     ] {
         let res = emit_with_caps(&elab, &sources, &interner, atoms, caps);
@@ -127,13 +138,46 @@ fn archive_exports_the_complete_port_abi() -> TestRes {
         .collect();
     for name in [
         "zed_rt_port_stdin_read_line",
+        "zed_rt_port_stdin_read_bytes",
         "zed_rt_port_stdout_write",
         "zed_rt_port_stderr_write",
         "zed_rt_port_file_read",
         "zed_rt_port_file_write",
+        "zed_rt_port_file_exists",
+        "zed_rt_port_file_list",
         "zed_rt_port_clock_now",
         "zed_rt_port_clock_wall_ns",
         "zed_rt_port_clock_monotonic_ns",
+        "zed_rt_port_log_write",
+        "zed_rt_port_proc_run",
+        "zed_rt_port_net_tcp_listen",
+        "zed_rt_port_net_tcp_connect",
+        "zed_rt_port_net_tcp_accept",
+        "zed_rt_port_net_tcp_send",
+        "zed_rt_port_net_tcp_recv",
+        "zed_rt_port_net_local_addr",
+        "zed_rt_port_net_udp_bind",
+        "zed_rt_port_net_udp_send_to",
+        "zed_rt_port_net_udp_recv_from",
+        "zed_rt_port_net_close",
+        "zed_rt_port_store_new",
+        "zed_rt_port_store_begin",
+        "zed_rt_port_store_get",
+        "zed_rt_port_store_put",
+        "zed_rt_port_store_delete",
+        "zed_rt_port_store_commit",
+        "zed_rt_port_store_rollback",
+        "zed_rt_port_store_gen",
+        "zed_rt_port_policy_timeout",
+        "zed_rt_port_policy_retry",
+        "zed_rt_port_policy_hedge",
+        "zed_rt_port_policy_breaker_new",
+        "zed_rt_port_policy_breaker_call",
+        "zed_rt_port_policy_rate_new",
+        "zed_rt_port_policy_rate_allow",
+        "zed_rt_port_policy_bound_new",
+        "zed_rt_port_policy_bound_push",
+        "zed_rt_port_policy_bound_pop",
         "zed_rt_check_limits",
         "zed_rt_ctx_new_with_limits",
     ] {

@@ -36,10 +36,12 @@ pub enum RemarkFilter {
     Reuse,
     /// Emit tail-call lowering and contification remarks (`R_OPT_TAILCALL`, `R_OPT_CONTIFY`).
     TailCall,
+    /// Emit reactive staging, soft-reactive hoisting, and retained-port remarks (`R_OPT_REACTIVE_*`).
+    Reactive,
 }
 
 impl RemarkFilter {
-    /// Parses a CLI `--remarks=<none|all|opt|reuse|tailcall>` flag value.
+    /// Parses a CLI `--remarks=<none|all|opt|reuse|tailcall|reactive>` flag value.
     pub fn parse(raw: &str) -> Result<Self, DriverError> {
         match raw {
             "none" => Ok(Self::None),
@@ -47,8 +49,9 @@ impl RemarkFilter {
             "opt" => Ok(Self::Opt),
             "reuse" => Ok(Self::Reuse),
             "tailcall" => Ok(Self::TailCall),
+            "reactive" => Ok(Self::Reactive),
             other => Err(DriverError::Runtime(format!(
-                "invalid --remarks value `{other}`: expected one of none, all, opt, reuse, tailcall"
+                "invalid --remarks value `{other}`: expected one of none, all, opt, reuse, tailcall, reactive"
             ))),
         }
     }
@@ -62,6 +65,7 @@ impl RemarkFilter {
             Self::Opt => "opt",
             Self::Reuse => "reuse",
             Self::TailCall => "tailcall",
+            Self::Reactive => "reactive",
         }
     }
 
@@ -81,6 +85,10 @@ impl RemarkFilter {
 
     const fn allows_bounds(self) -> bool {
         matches!(self, Self::All | Self::Opt)
+    }
+
+    const fn allows_reactive(self) -> bool {
+        matches!(self, Self::All | Self::Opt | Self::Reactive)
     }
 }
 
@@ -192,6 +200,18 @@ pub fn collect_unit_opt_remarks(
     }
     let mod_span = funcs.first().map_or_else(Span::synthetic, |f| f.span);
     append_middle_end_remarks(&mut bag, unit.middle_end, mod_span, opt_level, filter);
+    if filter.allows_reactive()
+        && let Some(me) = unit.middle_end
+        && me.reactive.has_remarks()
+    {
+        bag.extend_docs(
+            crate::middle_end::reactive_pass::reactive_stats_to_diag_docs(
+                mod_span,
+                me.reactive,
+                "balanced",
+            ),
+        );
+    }
     Ok(bag.into_sorted())
 }
 

@@ -249,6 +249,10 @@ pub(crate) fn stage_archive_crate(
     fs::write(stage.join("Cargo.toml"), cargo_toml)?;
     fs::write(stage.join("src/lib.rs"), lib_rs)?;
     fs::copy(ws_root.join("Cargo.lock"), stage.join("Cargo.lock"))?;
+    let toolchain = ws_root.join("rust-toolchain.toml");
+    if toolchain.is_file() {
+        fs::copy(toolchain, stage.join("rust-toolchain.toml"))?;
+    }
     Ok(())
 }
 

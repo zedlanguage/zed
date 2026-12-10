@@ -146,6 +146,7 @@ pub(crate) enum KStep {
     Coll(KCollStep),
     Remap(Box<KRemapStep>),
     R3(Box<KR3Step>),
+    Stream(Box<crate::elab::lower_stream::KStreamStep>),
     Reduce(Box<crate::elab::kernel_bridge_reduce::KReduceStep>),
     FinishStringInterp(crate::elab::lower_interp::KInterpStep),
 }
@@ -360,6 +361,10 @@ pub(crate) fn emit_kprelude(
     }
     if let Some(tid) = emit_kprelude_bit_op(ctx, text, args, span) {
         return Ok(tid);
+    }
+    if let Some(res) = crate::elab::lower_ports::try_emit_kernel_port_prelude(ctx, text, args, span)
+    {
+        return res;
     }
     match (text, args) {
         ("abs", [x]) => Ok(kprim(ctx, Prim::Abs, vec![*x], span)),

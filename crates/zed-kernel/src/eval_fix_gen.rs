@@ -108,6 +108,12 @@ impl EvalSession<'_, '_> {
                 }
                 break_to_frame_result(self.apply_port_push_val(port, key, val))
             }
+            Frame::PortSyncArgs { port, op } => {
+                if val.is_atom() {
+                    return Ok(FrameResult::Next(StepTarget::Apply(val)));
+                }
+                break_to_frame_result(self.apply_port_sync_args(port, op, val))
+            }
             _ => Err(KernelError::NotYetRunnable("frame")),
         }
     }
@@ -208,6 +214,23 @@ impl EvalSession<'_, '_> {
         };
         let ack = self.ports.push(port, key, val, &kp, self.atoms)?;
         Ok(FrameResult::Next(StepTarget::Apply(ack)))
+    }
+
+    fn apply_port_sync_args(
+        &mut self,
+        port: SymId,
+        op: u32,
+        args_val: Value,
+    ) -> Result<FrameResult, EvalBreak> {
+        let kp = self.materialize_current_keypath()?;
+        let mat = self.materialize_if_lazy(args_val)?;
+        let args: &[Value] = match &mat {
+            Value::Unit => &[],
+            Value::Tuple(vs) => vs.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        let res = self.ports.sync(port, op, args, &kp, self.atoms)?;
+        Ok(FrameResult::Next(StepTarget::Apply(res)))
     }
 
     fn apply_fix_aux(
@@ -339,6 +362,11 @@ impl EvalSession<'_, '_> {
                     frames.push(Frame::PortPushVal { port, key: None });
                     Ok(StepTarget::Eval(value))
                 }
+            }
+            PortOp::Sync { port, op, args } => {
+                check_port_in_pure_regions(&self.pure_stack, port, false, self.ports)?;
+                frames.push(Frame::PortSyncArgs { port, op });
+                Ok(StepTarget::Eval(args))
             }
         }
     }

@@ -317,6 +317,7 @@ fn prim_pure_total_with_table(
         | P::StrCharAt
         | P::StrByteAt
         | P::CodecApply
+        | P::DbspApply
         | P::StrFromBytes
         | P::CastToInt => false,
         P::StrLen

@@ -7,22 +7,25 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
-use zed_codegen::c_abi::{
-    AbiStandard, CAbiTarget, CFieldDef, CPrim, CTypeArena, CTypeId, LayoutAttr,
-};
+use zed_codegen::c_abi::{AbiStandard, CTypeArena};
 use zed_codegen::ffi_export::{
-    ExportFnSpec, ExportKind, ExportModuleSpec, ExportParam, ExportParamContract, ExportReturnMode,
-    emit_abi_dump_json, emit_c_header, plan_c_exports,
+    CLibraryConfig, ExportModuleSpec, build_c_library, emit_abi_dump_json, emit_c_header,
+    plan_c_exports,
 };
-use zed_driver::{PackageConfig, SyntaxMode, compile_workspace_file};
-use zed_hash::FxHashMap;
-use zed_syntax::ast::{AstArena, Decl, StructField, Type, TypeId};
+use zed_codegen::{OptLevel as CodegenOptLevel, RuntimeArchiveConfig};
+use zed_driver::{
+    CompiledUnit, JsonWriter, OptLevel, PackageConfig, SyntaxMode, compile_workspace_file,
+};
+use zed_syntax::ast::AstArena;
 mod artifact;
 mod bundle;
+pub(crate) mod c_spec;
+mod c_spec_types;
 mod cost;
 mod egraph_cert;
 mod goals;
 mod numeric;
+use c_spec::{build_export_spec_checked, host_c_abi_target, parse_abi_standard, parse_target_abi};
 pub(crate) use egraph_cert::verify_proof_artifact_compat as verify_proof_artifact;
 use egraph_cert::{inspect_proof_with_egraph, update_proof_with_egraph, verify_proof_with_egraph};
 
@@ -53,6 +56,12 @@ pub(crate) enum AbiAction {
         /// Parse using `SyntaxMode::DotAssign`.
         #[arg(long)]
         dot_assign: bool,
+        /// Target C psABI profile (`sysv-amd64`, `aarch64-aapcs64`, `win64`, `wasm32`, `rv32im`, `cortex-m`).
+        #[arg(long)]
+        target_abi: Option<String>,
+        /// Target header language standard (`c11` or `cpp11`).
+        #[arg(long)]
+        std: Option<String>,
     },
 }
 
@@ -120,8 +129,18 @@ pub(crate) fn cmd_abi(args: AbiArgs) -> Result<String> {
         prefix,
         header,
         dot_assign,
+        target_abi,
+        std,
         ..
     } = args.action;
+    let target = match target_abi {
+        Some(raw) => parse_target_abi(&raw)?,
+        None => host_c_abi_target(),
+    };
+    let standard = match std {
+        Some(raw) => parse_abi_standard(&raw)?,
+        None => AbiStandard::C11,
+    };
     let mode = if dot_assign {
         SyntaxMode::DotAssign
     } else {
@@ -137,13 +156,16 @@ pub(crate) fn cmd_abi(args: AbiArgs) -> Result<String> {
     let unit = ws.require_compiled()?;
     let c_prefix = prefix.unwrap_or_else(|| sanitize_c_prefix(&file));
     let mut arena = CTypeArena::new();
-    let spec = build_export_spec(
+    let spec = build_export_spec_checked(
         &mut arena,
         &unit.staged.parsed.arena,
         &unit.staged.parsed.top_decls,
         &unit.interner,
         &c_prefix,
-    );
+        target,
+        standard,
+        false,
+    )?;
     let (cache, manifest) = plan_c_exports(&arena, &spec).context("C ABI planning failed")?;
     if header {
         return emit_c_header(&arena, &cache, &manifest).context("C header emission failed");
@@ -151,7 +173,7 @@ pub(crate) fn cmd_abi(args: AbiArgs) -> Result<String> {
     emit_abi_dump_json(&arena, &cache, &manifest).context("ABI JSON emission failed")
 }
 
-fn sanitize_c_prefix(file: &Path) -> String {
+pub(crate) fn sanitize_c_prefix(file: &Path) -> String {
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("zed");
     let mut out = String::new();
     for ch in stem.chars() {
@@ -174,151 +196,93 @@ pub(crate) fn build_export_spec(
     top_decls: &[zed_syntax::ast::DeclId],
     interner: &zed_intern::Interner,
     prefix: &str,
-) -> ExportModuleSpec {
-    let mut exported_types = Vec::new();
-    let mut functions = Vec::new();
-    let mut struct_map: FxHashMap<String, CTypeId> = FxHashMap::default();
-
-    for &raw in top_decls {
-        let id = unwrap_decl(ast, raw);
-        if let Some(Decl::Struct {
-            name,
-            fields,
-            local: false,
-            ..
-        }) = ast.decl(id)
-        {
-            let sname = interner.resolve_or_empty(*name).to_owned();
-            let c_fields: Vec<CFieldDef> = fields
-                .iter()
-                .filter_map(|f| match f {
-                    StructField::Typed { name, ty, .. } => {
-                        let fname = interner.resolve_or_empty(*name).to_owned();
-                        let fty = lower_surface_to_c(arena, ast, *ty, interner, &struct_map);
-                        Some(CFieldDef::new(fname, fty))
-                    }
-                    _ => None,
-                })
-                .collect();
-            let tid = arena.c_struct(sname.clone(), c_fields, LayoutAttr::default());
-            struct_map.insert(sname, tid);
-            exported_types.push(tid);
-        }
-    }
-    for &raw in top_decls {
-        let id = unwrap_decl(ast, raw);
-        if let Some(spec) = build_exported_fn_spec(arena, ast, id, interner, prefix, &struct_map) {
-            functions.push(spec);
-        }
-    }
-    ExportModuleSpec {
-        prefix: prefix.to_owned(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        target: CAbiTarget::SysVAmd64,
-        standard: AbiStandard::C11,
-        exported_types,
-        functions,
-    }
+) -> Result<ExportModuleSpec> {
+    build_export_spec_checked(
+        arena,
+        ast,
+        top_decls,
+        interner,
+        prefix,
+        host_c_abi_target(),
+        AbiStandard::C11,
+        false,
+    )
 }
 
-fn build_exported_fn_spec(
-    arena: &mut CTypeArena,
-    ast: &AstArena,
-    id: zed_syntax::ast::DeclId,
-    interner: &zed_intern::Interner,
-    prefix: &str,
-    struct_map: &FxHashMap<String, CTypeId>,
-) -> Option<ExportFnSpec> {
-    let Some(Decl::Function {
-        name,
-        params,
-        ret_ty,
-        local: false,
-        ..
-    }) = ast.decl(id)
-    else {
-        return None;
+/// Builds a native linkable C library (`.so`/`.a`) + `<prefix>.h` + `<prefix>.abi.json`
+/// for `zedc build --c-library` (`R7-03a/dag-export`).
+pub(crate) fn cmd_build_c_library(
+    unit: &CompiledUnit,
+    args: &crate::commands::BuildArgs<'_>,
+    json: bool,
+) -> Result<String> {
+    let prefix = sanitize_c_prefix(args.file);
+    let mut arena = CTypeArena::new();
+    let spec = build_export_spec_checked(
+        &mut arena,
+        &unit.staged.parsed.arena,
+        &unit.staged.parsed.top_decls,
+        &unit.interner,
+        &prefix,
+        host_c_abi_target(),
+        AbiStandard::C11,
+        true,
+    )?;
+    let residual = unit
+        .residual()
+        .context("missing residual ZIR for `--c-library` build")?;
+    let opt = if args.debug { OptLevel::Fast } else { args.opt };
+    let clcfg = CLibraryConfig {
+        output_path: args.output.to_path_buf(),
+        strip: if args.debug { false } else { args.strip },
+        opt_level: match opt {
+            OptLevel::Fast => CodegenOptLevel::Fast,
+            OptLevel::Speed => CodegenOptLevel::Speed,
+        },
+        enable_proof_opts: if args.debug {
+            false
+        } else {
+            args.enable_proof_opts
+        },
+        atoms: unit.atoms,
+        archive: RuntimeArchiveConfig::default(),
     };
-    let fname = interner.resolve_or_empty(*name).to_owned();
-    if fname == "main" || fname.starts_with("__") {
-        return None;
-    }
-    let c_params = params
-        .iter()
-        .map(|p| {
-            let pname = interner.resolve_or_empty(p.name).to_owned();
-            let pty = match p.ty {
-                Some(t) => lower_surface_to_c(arena, ast, t, interner, struct_map),
-                None => arena.prim(CPrim::I64),
-            };
-            let mut ep = ExportParam::plain(pname, pty);
-            if p.default.is_some() {
-                ep = ep.with_default();
-            }
-            if matches!(p.ty.and_then(|t| ast.ty(t)), Some(Type::Name(path)) if path.last().and_then(|s| interner.resolve(*s)) == Some("Utf8String"))
-            {
-                ep = ep.with_contract(ExportParamContract::LentUtf8String);
-            }
-            ep
-        })
-        .collect();
-    let ret_c_ty = match ret_ty {
-        Some(t) => lower_surface_to_c(arena, ast, *t, interner, struct_map),
-        None => arena.prim(CPrim::Void),
-    };
-    Some(ExportFnSpec {
-        c_symbol: format!("{prefix}_{fname}"),
-        zed_name: fname,
-        kind: ExportKind::C,
-        params: c_params,
-        ret_c_ty,
-        ret_mode: ExportReturnMode::DirectValue,
-        monomorph_args: Vec::new(),
-        failure_atoms: Vec::new(),
-    })
-}
-
-fn unwrap_decl(ast: &AstArena, mut id: zed_syntax::ast::DeclId) -> zed_syntax::ast::DeclId {
-    while let Some(Decl::Annotated { decl, .. }) = ast.decl(id) {
-        id = *decl;
-    }
-    id
-}
-
-fn lower_surface_to_c(
-    arena: &mut CTypeArena,
-    ast: &AstArena,
-    tid: TypeId,
-    interner: &zed_intern::Interner,
-    structs: &FxHashMap<String, CTypeId>,
-) -> CTypeId {
-    match ast.ty(tid) {
-        Some(Type::Name(path)) => {
-            let name = path.last().map_or("", |s| interner.resolve_or_empty(*s));
-            if let Some(&sid) = structs.get(name) {
-                return sid;
-            }
-            match name {
-                "bool" => arena.prim(CPrim::Bool),
-                "i8" => arena.prim(CPrim::I8),
-                "u8" => arena.prim(CPrim::U8),
-                "i16" => arena.prim(CPrim::I16),
-                "u16" => arena.prim(CPrim::U16),
-                "i32" => arena.prim(CPrim::I32),
-                "u32" => arena.prim(CPrim::U32),
-                "u64" => arena.prim(CPrim::U64),
-                "f32" => arena.prim(CPrim::F32),
-                "f64" => arena.prim(CPrim::F64),
-                "Utf8String" => {
-                    let u8_ty = arena.prim(CPrim::U8);
-                    arena.ptr(u8_ty, true, false)
-                }
-                _ => arena.prim(CPrim::I64),
-            }
+    let art = build_c_library(
+        &residual.residual_module,
+        &residual.residual_rc_plan,
+        &spec,
+        &arena,
+        Some(&unit.interner),
+        &clcfg,
+    )?;
+    if json {
+        let mut w = JsonWriter::with_capacity(512);
+        w.begin_obj();
+        w.field_str("schema", "zedc.c_library.v1");
+        w.field_str("target", "c-library");
+        w.field_str("library", &art.library_path.to_string_lossy());
+        w.field_str("header", &art.header_path.to_string_lossy());
+        w.field_str("abi_json", &art.abi_json_path.to_string_lossy());
+        w.field_str("abi_hash", &art.abi_hash.to_hex());
+        w.field_u64("size_bytes", art.size_bytes);
+        w.field_bool("is_static", art.is_static);
+        w.begin_field_arr("exported_symbols");
+        for sym in &art.exported_symbols {
+            w.str_val(sym);
         }
-        Some(Type::Tuple(items)) if items.is_empty() => arena.prim(CPrim::Void),
-        _ => arena.prim(CPrim::I64),
+        w.end_arr();
+        w.end_obj();
+        return Ok(w.finish());
     }
+    Ok(format!(
+        "built c-library {} ({} bytes, static={}, header={}, abi_json={}, exports={})",
+        art.library_path.display(),
+        art.size_bytes,
+        art.is_static,
+        art.header_path.display(),
+        art.abi_json_path.display(),
+        art.exported_symbols.len(),
+    ))
 }
 
 /// Executes `zedc proof update|check|inspect`.

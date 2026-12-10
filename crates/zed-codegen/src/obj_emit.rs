@@ -4,19 +4,21 @@
 //! PIC ELF `.o` objects with `.rodata` constant pools, an optional C `main` entry
 //! shim invoking `zed_aot_run`, and DWARF5 line-program debug sections.
 
-use cranelift_module::{DataDescription, Linkage, Module, default_libcall_names};
+use cranelift_module::default_libcall_names;
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use object::{Object, ObjectSection, ObjectSymbol, SectionKind};
 use zed_intern::Interner;
 pub use zed_rt::ExitReclaimPolicy;
-use zed_rt::PortCaps;
+use zed_rt::{MainLimits, PortCaps};
 use zed_span::SourceMap;
 use zed_zir::{ModuleRcPlan, ShareRoots, ShareStats, ZirModule};
 
 use crate::abi_map::{AtomTable, declare_rt_symbols};
+use crate::dwarf5::DwarfSummary;
 use crate::dwarf5::frame::UnwindObjectModule;
-use crate::dwarf5::{DwarfSummary, emit_dwarf5_sections_with_cfi};
-use crate::obj_emit_main::{build_aot_cli_spec, emit_main_shim};
+use crate::obj_emit_main::{
+    build_aot_cli_spec, define_atoms_rodata, emit_dwarf_if_enabled, emit_main_shim,
+};
 use crate::proof_opts::{OptStats, analyze_module_opts};
 use crate::ssa_lower::{LowerOpts, lower_module_inner};
 use crate::ssa_lower_fuel::FuelLimits;
@@ -52,6 +54,8 @@ pub struct AotConfig {
     pub stack_limit: u32,
     /// Capability grants attached to `StdPortHost` inside the executable.
     pub port_caps: PortCaps,
+    /// Deterministic resource limits (`MainLimits`) embedded into the executable.
+    pub main_limits: MainLimits,
     /// Output/exit-code protocol for the generated `main` entrypoint.
     pub output_mode: AotOutputMode,
     /// DWARF5 compilation directory (`DW_AT_comp_dir`).
@@ -70,6 +74,7 @@ impl Default for AotConfig {
             emit_main: true,
             stack_limit: 1024,
             port_caps: PortCaps::default(),
+            main_limits: MainLimits::unbounded(),
             output_mode: AotOutputMode::PrintResult,
             comp_dir: ".".to_owned(),
             module_name: "zed_unit".to_owned(),
@@ -108,6 +113,9 @@ pub const fn encode_port_caps(caps: &PortCaps) -> i32 {
     }
     if caps.log {
         bits |= 1 << 4;
+    }
+    if caps.pmu {
+        bits |= 1 << 5;
     }
     bits
 }
@@ -268,16 +276,8 @@ pub fn emit_module_object(
     names: Option<&Interner>,
     config: &AotConfig,
 ) -> Result<AotObject, CodegenError> {
-    emit_module_object_inner(
-        module,
-        rc_plan,
-        sources,
-        names,
-        config,
-        None,
-        None,
-        ExitReclaimPolicy::FullTeardownVerify,
-    )
+    let ov = AotEmitOverrides::default();
+    emit_module_object_inner(module, rc_plan, sources, names, config, ov).map(|(obj, _)| obj)
 }
 
 /// Emits a relocatable ELF `.o` object with explicit [`ShareRoots`].
@@ -289,16 +289,11 @@ pub fn emit_module_object_with_share_roots(
     config: &AotConfig,
     share_roots: &ShareRoots,
 ) -> Result<AotObject, CodegenError> {
-    emit_module_object_inner(
-        module,
-        rc_plan,
-        sources,
-        names,
-        config,
-        Some(share_roots),
-        None,
-        ExitReclaimPolicy::FullTeardownVerify,
-    )
+    let ov = AotEmitOverrides {
+        share_roots: Some(share_roots),
+        ..AotEmitOverrides::default()
+    };
+    emit_module_object_inner(module, rc_plan, sources, names, config, ov).map(|(obj, _)| obj)
 }
 
 /// Emits a relocatable ELF `.o` object with per-function runtime `@fuel(n)` budgets
@@ -311,16 +306,30 @@ pub fn emit_module_object_with_fuel(
     config: &AotConfig,
     fuel_limits: &FuelLimits,
 ) -> Result<AotObject, CodegenError> {
-    emit_module_object_inner(
-        module,
-        rc_plan,
-        sources,
-        names,
-        config,
-        None,
-        Some(fuel_limits),
-        ExitReclaimPolicy::FullTeardownVerify,
-    )
+    let ov = AotEmitOverrides {
+        fuel_limits: Some(fuel_limits),
+        ..AotEmitOverrides::default()
+    };
+    emit_module_object_inner(module, rc_plan, sources, names, config, ov).map(|(obj, _)| obj)
+}
+
+/// Emits a relocatable PIC ELF `.o` object alongside an ISA-gated
+/// [`crate::ssa_vec_backends::BackendKernelBundle`] (`simd`, `quant_simd`,
+/// `approx_math`, `abi_dual`, `ssa_par_fork`), returning the object and its
+/// verified [`crate::ssa_vec_backends::VecBackendSummary`].
+pub fn emit_module_object_with_backends(
+    module: &ZirModule,
+    rc_plan: &ModuleRcPlan,
+    sources: Option<&SourceMap>,
+    names: Option<&Interner>,
+    config: &AotConfig,
+    backends: &crate::ssa_vec_backends::BackendKernelBundle,
+) -> Result<(AotObject, crate::ssa_vec_backends::VecBackendSummary), CodegenError> {
+    let ov = AotEmitOverrides {
+        backends: Some(backends),
+        ..AotEmitOverrides::default()
+    };
+    emit_module_object_inner(module, rc_plan, sources, names, config, ov)
 }
 
 /// Emits a relocatable ELF `.o` object with an explicit standalone AOT normal-exit
@@ -333,16 +342,11 @@ pub fn emit_module_object_with_exit_reclaim(
     config: &AotConfig,
     exit_reclaim: ExitReclaimPolicy,
 ) -> Result<AotObject, CodegenError> {
-    emit_module_object_inner(
-        module,
-        rc_plan,
-        sources,
-        names,
-        config,
-        None,
-        None,
-        exit_reclaim,
-    )
+    let ov = AotEmitOverrides {
+        exit_reclaim: Some(exit_reclaim),
+        ..AotEmitOverrides::default()
+    };
+    emit_module_object_inner(module, rc_plan, sources, names, config, ov).map(|(obj, _)| obj)
 }
 
 /// Emits a relocatable ELF `.o` object with both `@fuel(n)` budgets and an explicit
@@ -356,52 +360,90 @@ pub fn emit_module_object_with_fuel_and_exit_reclaim(
     fuel_limits: &FuelLimits,
     exit_reclaim: ExitReclaimPolicy,
 ) -> Result<AotObject, CodegenError> {
-    emit_module_object_inner(
-        module,
-        rc_plan,
-        sources,
-        names,
-        config,
-        None,
-        Some(fuel_limits),
-        exit_reclaim,
-    )
+    let ov = AotEmitOverrides {
+        fuel_limits: Some(fuel_limits),
+        exit_reclaim: Some(exit_reclaim),
+        ..AotEmitOverrides::default()
+    };
+    emit_module_object_inner(module, rc_plan, sources, names, config, ov).map(|(obj, _)| obj)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal AOT object emitter threads ZIR, RC plan, debug sources/names, AotConfig, optional share/fuel overrides, and ExitReclaimPolicy"
-)]
+#[derive(Clone, Copy, Default)]
+struct AotEmitOverrides<'a> {
+    share_roots: Option<&'a ShareRoots>,
+    fuel_limits: Option<&'a FuelLimits>,
+    backends: Option<&'a crate::ssa_vec_backends::BackendKernelBundle>,
+    exit_reclaim: Option<ExitReclaimPolicy>,
+}
+
+fn emit_main_shim_if_requested(
+    zir: &ZirModule,
+    rc: &ModuleRcPlan,
+    names: Option<&Interner>,
+    config: &AotConfig,
+    exit_reclaim: ExitReclaimPolicy,
+    obj_mod: &mut UnwindObjectModule,
+    lowered: &mut crate::ssa_lower::LoweredModule,
+) -> Result<(), CodegenError> {
+    if !config.emit_main {
+        return Ok(());
+    }
+    let entry_meta = zir
+        .entry
+        .and_then(|fid| lowered.funcs.get(fid).copied())
+        .ok_or(CodegenError::MissingEntry)?;
+    let cli_spec = build_aot_cli_spec(zir, rc, entry_meta.zir_id, names);
+    if let Some(main_dbg) = emit_main_shim(
+        obj_mod,
+        entry_meta.wrapper_id,
+        entry_meta.span,
+        cli_spec,
+        config,
+        exit_reclaim,
+        !zir.foreign_imports.is_empty(),
+    )? {
+        lowered.debug_funcs.push(main_dbg);
+    }
+    Ok(())
+}
+
 fn emit_module_object_inner(
     module: &ZirModule,
     rc_plan: &ModuleRcPlan,
     sources: Option<&SourceMap>,
     names: Option<&Interner>,
     config: &AotConfig,
-    share_roots: Option<&ShareRoots>,
-    fuel_limits: Option<&FuelLimits>,
-    exit_reclaim: ExitReclaimPolicy,
-) -> Result<AotObject, CodegenError> {
+    ov: AotEmitOverrides<'_>,
+) -> Result<(AotObject, crate::ssa_vec_backends::VecBackendSummary), CodegenError> {
     let fe = config.atoms.fuel_exhausted;
-    let prep = prepare_module_with_overrides(module, rc_plan, share_roots, fuel_limits, fe)?;
+    let prep = prepare_module_with_overrides(module, rc_plan, ov.share_roots, ov.fuel_limits, fe)?;
     let (zir, rc) = (prep.zir(), prep.rc());
     let mut opt_plan = analyze_module_opts(zir, rc, config.enable_proof_opts);
 
-    let isa = crate::intrinsics::isa_for_module(config.opt_level, true, zir, true)?;
+    let isa = crate::ssa_vec_backends::isa_for_module_with_backends(
+        config.opt_level,
+        true,
+        zir,
+        ov.backends,
+    )?;
     let mut builder = ObjectBuilder::new(isa, config.module_name.clone(), default_libcall_names())?;
     builder.per_function_section(true);
     let mut obj_mod = UnwindObjectModule::new(ObjectModule::new(builder), config.emit_dwarf);
     let rt = declare_rt_symbols(&mut obj_mod)?;
-
     let atoms_did = define_atoms_rodata(&mut obj_mod, config.atoms)?;
 
+    let remapped_b = crate::tail_call::tree_shake_cg::remap_backend_bundle_opt(
+        prep.prepared.shake_remap(),
+        ov.backends,
+    );
     let lower_opts = LowerOpts {
         atoms_data: Some(atoms_did),
         names,
         record_debug: config.emit_dwarf,
-        share_roots: prep.share(share_roots),
+        share_roots: prep.share(ov.share_roots),
         strict_share: true,
-        fuel_limits: prep.fuel(fuel_limits),
+        fuel_limits: prep.fuel(ov.fuel_limits),
+        backends: remapped_b.as_ref().or(ov.backends),
         ..LowerOpts::default()
     };
     let (mut lowered, _, _) = lower_module_inner(
@@ -415,24 +457,18 @@ fn emit_module_object_inner(
     )?;
     opt_plan.stats.contified_lambdas = prep.prepared.contify_stats().lambdas_contified;
     opt_plan.stats.tail_calls_lowered = lowered.tail_calls_lowered;
-
-    if config.emit_main {
-        let entry_meta = zir
-            .entry
-            .and_then(|fid| lowered.funcs.get(fid).copied())
-            .ok_or(CodegenError::MissingEntry)?;
-        let cli_spec = build_aot_cli_spec(zir, rc, entry_meta.zir_id, names);
-        if let Some(main_dbg) = emit_main_shim(
-            &mut obj_mod,
-            entry_meta.wrapper_id,
-            entry_meta.span,
-            cli_spec,
-            config,
-            exit_reclaim,
-        )? {
-            lowered.debug_funcs.push(main_dbg);
-        }
-    }
+    let exit_reclaim = ov
+        .exit_reclaim
+        .unwrap_or(ExitReclaimPolicy::FullTeardownVerify);
+    emit_main_shim_if_requested(
+        zir,
+        rc,
+        names,
+        config,
+        exit_reclaim,
+        &mut obj_mod,
+        &mut lowered,
+    )?;
 
     let (mut product, cie, unwinds) = obj_mod.finish();
     let debug_summary = emit_dwarf_if_enabled(
@@ -443,49 +479,14 @@ fn emit_module_object_inner(
         cie,
         &unwinds,
     )?;
-
     let bytes = product.emit().map_err(backend_err)?;
-    Ok(AotObject {
-        bytes,
-        opt_stats: opt_plan.stats,
-        debug_summary,
-        share_stats: lowered.share_stats,
-    })
-}
-
-fn emit_dwarf_if_enabled(
-    product: &mut cranelift_object::ObjectProduct,
-    debug_funcs: &[crate::ssa_lower::FuncDebugInfo],
-    sources: Option<&SourceMap>,
-    config: &AotConfig,
-    cie: Option<gimli::write::CommonInformationEntry>,
-    unwinds: &zed_hash::FastHashMap<
-        cranelift_module::FuncId,
-        cranelift_codegen::isa::unwind::systemv::UnwindInfo,
-    >,
-) -> Result<DwarfSummary, CodegenError> {
-    if !config.emit_dwarf {
-        return Ok(DwarfSummary::default());
-    }
-    emit_dwarf5_sections_with_cfi(
-        product,
-        debug_funcs,
-        sources,
-        &config.comp_dir,
-        &config.module_name,
-        cie,
-        unwinds,
-    )
-}
-
-fn define_atoms_rodata<M: Module>(
-    obj_mod: &mut M,
-    atoms: AtomTable,
-) -> Result<cranelift_module::DataId, CodegenError> {
-    let atoms_did = obj_mod.declare_data("zed_atoms_table", Linkage::Local, false, false)?;
-    let mut atoms_desc = DataDescription::new();
-    atoms_desc.set_align(std::mem::align_of::<AtomTable>() as u64);
-    atoms_desc.define(atoms.to_le_bytes().to_vec().into_boxed_slice());
-    obj_mod.define_data(atoms_did, &atoms_desc)?;
-    Ok(atoms_did)
+    Ok((
+        AotObject {
+            bytes,
+            opt_stats: opt_plan.stats,
+            debug_summary,
+            share_stats: lowered.share_stats,
+        },
+        lowered.vec_backends,
+    ))
 }

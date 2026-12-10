@@ -204,18 +204,24 @@ pub(crate) fn check_spec_decl(
         Decl::Interface { members, .. } => {
             let mark = env.begin_tx();
             for member in members {
-                if let InterfaceMember::Field {
-                    name: fname,
-                    ty,
-                    span,
-                } = member
-                    && let Some(fdef) = env.binder_def(*fname, *span)
+                if let InterfaceMember::Field { name, ty, span } = member
+                    && let Some(fdef) = env.binder_def(*name, *span)
                 {
                     let fty = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
                     env.set_def_type(fdef, fty);
-                    env.bind_scope_sym(*fname, fdef);
+                    env.bind_scope_sym(*name, fdef);
                 }
             }
+            for (fname, fty_ast, mspan) in inputs.ast.interface_imported_field_bindings(members) {
+                if let Some(fdef) = env.binder_def(fname, mspan) {
+                    let fty =
+                        lower_type(env, inputs.ast, inputs.resolved, inputs.interner, fty_ast);
+                    env.set_def_type(fdef, fty);
+                    env.bind_scope_sym(fname, fdef);
+                }
+            }
+            let prev_iface = env.blocks.in_interface_law;
+            env.blocks.in_interface_law = true;
             for member in members {
                 if let InterfaceMember::Law {
                     name,
@@ -227,6 +233,7 @@ pub(crate) fn check_spec_decl(
                     check_law_body(env, inputs, *name, params, *body, None, *span);
                 }
             }
+            env.blocks.in_interface_law = prev_iface;
             env.rollback_branch_narrowings(mark);
         }
         Decl::Law {

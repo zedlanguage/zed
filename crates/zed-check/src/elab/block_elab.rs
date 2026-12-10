@@ -37,7 +37,7 @@ use zed_syntax::ast::{AstArena, Expr, ExprId};
 use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
 use crate::block_check::BlockForm;
-use crate::effects::{is_builtin_or_unresolved_callee, is_builtin_write_sink_name};
+use crate::effects::{is_builtin_or_unresolved_callee, is_builtin_void_sink_name};
 use crate::elab::block_plan::{
     BlockEnding, BlockPlan, BlockStmtSlice, BranchSpec, expr_has_loose_atoms, plan_block,
 };
@@ -163,7 +163,7 @@ fn is_prelude_def(resolved: &ResolvedUnit, def_id: DefId) -> bool {
 fn is_builtin_void_sink_method(interner: &Interner, method: SymId) -> bool {
     interner
         .resolve(method)
-        .is_some_and(|m| is_builtin_write_sink_name(m) || matches!(m, "send" | "emit"))
+        .is_some_and(|m| is_builtin_void_sink_name(m) || matches!(m, "send" | "emit"))
 }
 
 fn is_builtin_void_sink_call(
@@ -178,7 +178,7 @@ fn is_builtin_void_sink_call(
     is_builtin_or_unresolved_callee(resolved, callee)
         && interner
             .resolve(*sym)
-            .is_some_and(|n| is_builtin_write_sink_name(n) || n == "emit")
+            .is_some_and(|n| is_builtin_void_sink_name(n) || n == "emit")
 }
 
 /// Emits a Form 2 `PrimOp::RecordMake` in canonical sorted field order from

@@ -2,11 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+use zed_diag::DiagDoc;
 use zed_domains::ScalarDomain;
 use zed_resolve::DefId;
 use zed_syntax::ast::ExprId;
 use zed_types::TypeId;
 
+use crate::atom_bubble::AtomBubblePolicy;
 use crate::effects::DeadBranchReason;
 use crate::ops_num::type_to_scalar_domain;
 use crate::tx::{TxMark, TxTables, UndoEntry};
@@ -136,5 +138,23 @@ impl TypeEnv {
                 prev: Some(prev),
             });
         }
+    }
+
+    /// Pushes a structured diagnostic into the bag.
+    pub fn push_diag(&mut self, diag: DiagDoc) {
+        self.diags.push(diag);
+    }
+
+    pub(crate) fn set_call_arg_bubbles(&mut self, call_id: ExprId, bubbles: Vec<AtomBubblePolicy>) {
+        if bubbles.iter().any(|b| !b.is_none()) {
+            self.call_arg_bubbles.insert(call_id, bubbles);
+        } else {
+            self.call_arg_bubbles.remove(&call_id);
+        }
+    }
+
+    /// Sets the active enclosing callable `DefId` for staged return-refinement checking.
+    pub fn set_active_fn_def(&mut self, def: Option<DefId>) {
+        self.active_fn_def = def;
     }
 }

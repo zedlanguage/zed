@@ -1,7 +1,5 @@
 //! Call, overload, UFCS, prelude, and pattern-binding helpers for [`ZirLowerer`].
 
-use std::collections::BTreeSet;
-
 use zed_intern::SymId;
 use zed_resolve::{DefId, DefKind};
 use zed_span::Span;
@@ -12,14 +10,13 @@ use zed_zir::{
 };
 
 use crate::atom_bubble::{AtomBubblePolicy, prelude_arg_flags};
+use crate::elab::block_elab::stdio_push::{emit_if_gamma_with_ports, inherit_parent_port_states};
 use crate::elab::lower_call_args::{enter_zir_two_phase_call, raw_arg_sources};
-use crate::elab::lower_cast::{
-    PreludeCastKind, classify_prelude_cast, emit_zir_prelude_cast, reject_if_ambient_stdio,
-    resolve_arg_source_type,
-};
+use crate::elab::lower_cast::{classify_prelude_cast, resolve_arg_source_type};
 use crate::elab::lower_expr_record::{emit_atom_bubble_pred, enter_struct_ctor};
 use crate::elab::lower_expr_step::{CallFinishKind, LowerStep, ZirLowerer, drain_vals, pop_val};
 use crate::elab::lower_intrinsic::try_enter_target_has_intrinsic_zir;
+use crate::elab::lower_ports::emit_prelude_call;
 use crate::elab::{ArgSource, ElabError};
 use crate::infer_step::PunSite;
 
@@ -355,11 +352,14 @@ pub(crate) fn emit_guarded_call(
             guaranteed_err = Some(val);
             break;
         }
+        let parent = ctx.cur_region;
         let is_bad = emit_atom_bubble_pred(ctx, val, policy, span);
         let (ok_br, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
         let (err_br, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+        inherit_parent_port_states(ctx, parent, ok_br);
+        inherit_parent_port_states(ctx, parent, err_br);
         ctx.set_region_results(err_br, &[val]);
-        frames.push((ctx.cur_region, is_bad, ok_br, err_br));
+        frames.push((parent, is_bad, ok_br, err_br));
         ctx.cur_region = ok_br;
     }
     let mut inner = match guaranteed_err {
@@ -374,71 +374,10 @@ pub(crate) fn emit_guarded_call(
     while let Some((parent, is_bad, ok_br, err_br)) = frames.pop() {
         ctx.set_region_results(ok_br, &[inner]);
         ctx.cur_region = parent;
-        inner = ctx.emit_gamma(parent, is_bad, &[], &[ok_br, err_br], gamma_fact, span);
+        inner = emit_if_gamma_with_ports(ctx, parent, is_bad, ok_br, err_br, gamma_fact, span);
     }
     ctx.cur_region = saved;
     Ok(inner)
-}
-
-fn emit_prelude_call(
-    ctx: &mut ZirLowerer<'_>,
-    name: SymId,
-    arg_is_str: bool,
-    cast_kind: Option<PreludeCastKind>,
-    args: &[ValueId],
-    ret_fact: EdgeFact,
-    span: Span,
-) -> Result<ValueId, ElabError> {
-    let text = ctx.interner.resolve(name).unwrap_or("");
-    reject_if_ambient_stdio(text, span)?;
-    if let (Some(kind), [x]) = (cast_kind, args) {
-        return Ok(emit_zir_prelude_cast(ctx, kind, *x, ret_fact, span));
-    }
-    match (text, args) {
-        ("abs", [x]) => Ok(ctx.emit_prim(ctx.cur_region, PrimOp::Abs, &[*x], ret_fact, span)),
-        ("codec_apply", [_, _, _]) => {
-            Ok(ctx.emit_prim(ctx.cur_region, PrimOp::CodecApply, args, ret_fact, span))
-        }
-        ("from_codepoint" | "str_from_bytes", [x]) => {
-            let op = if text == "from_codepoint" {
-                PrimOp::StrFromCodepoint
-            } else {
-                PrimOp::StrFromBytes
-            };
-            Ok(ctx.emit_prim(ctx.cur_region, op, &[*x], ret_fact, span))
-        }
-        ("bitXor" | "bitAnd" | "bitOr" | "shl" | "shr", [a, b]) => {
-            let op = match text {
-                "bitXor" => PrimOp::BitXor,
-                "bitAnd" => PrimOp::BitAnd,
-                "bitOr" => PrimOp::BitOr,
-                "shl" => PrimOp::Shl,
-                _ => PrimOp::Shr,
-            };
-            Ok(ctx.emit_prim(ctx.cur_region, op, &[*a, *b], ret_fact, span))
-        }
-        ("len", [x]) if arg_is_str => {
-            Ok(ctx.emit_prim(ctx.cur_region, PrimOp::StrLen, &[*x], ret_fact, span))
-        }
-        ("min" | "max", [a, b]) => {
-            let op = if text == "min" {
-                PrimOp::Lt
-            } else {
-                PrimOp::Gt
-            };
-            let r = ctx.cur_region;
-            let pred = ctx.emit_prim(r, op, &[*a, *b], EdgeFact::typed(ZirType::Bool), span);
-            let (br_f, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-            ctx.set_region_results(br_f, &[*b]);
-            let (br_t, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-            ctx.set_region_results(br_t, &[*a]);
-            Ok(ctx.emit_gamma(r, pred, &[], &[br_f, br_t], &ret_fact, span))
-        }
-        _ => Err(ElabError::UnsupportedExpr {
-            kind: "unsupported prelude function",
-            span,
-        }),
-    }
 }
 
 pub(crate) fn eta_wrap_func(
@@ -492,8 +431,4 @@ pub(crate) fn bind_targets(
             ctx.bind_local(def_id, Some(sym), elem);
         }
     }
-}
-
-pub(crate) fn collect_pat_atoms(seen: &mut BTreeSet<SymId>, tags: &[SymId]) -> Vec<SymId> {
-    tags.iter().copied().filter(|t| seen.insert(*t)).collect()
 }

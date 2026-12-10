@@ -1,9 +1,11 @@
 //! C-ABI runtime shims for failure-atom payloads, closure allocations, batch drops,
 //! and raw `Bytes` constants over [`zed_rt::RtContext`].
 
-use zed_rt::{RtContext, RtError, Word, builtin_atom, tag};
+use zed_rt::{RtContext, RtError, Word, builtin_atom};
 
-use crate::abi_map::{AtomTable, INTERNAL_BYTES_TAG, INTERNAL_MULTI_PAYLOAD_TAG, INTERNAL_RAT_TAG};
+pub(crate) use crate::rt_atoms_hole::zed_jit_translate_port_word;
+
+use crate::abi_map::{AtomTable, INTERNAL_MULTI_PAYLOAD_TAG, INTERNAL_RESOURCE_TAG};
 use crate::rt_shims::{
     atoms_ref, ctx_mut, ctx_ref, or_atom, release_items, slice_from_raw, user_atom_id_of,
 };
@@ -161,12 +163,7 @@ pub(crate) unsafe extern "C" fn zed_jit_atom_payload_owned(
             return Word::atom(builtin_atom::TYPE_MISMATCH);
         };
         match c.heap.atom_payload_parts(word) {
-            Ok((id, payload))
-                if !matches!(
-                    id,
-                    INTERNAL_RAT_TAG | INTERNAL_BYTES_TAG | INTERNAL_MULTI_PAYLOAD_TAG
-                ) =>
-            {
+            Ok((id, payload)) if id < INTERNAL_RESOURCE_TAG => {
                 let target = match c.heap.atom_payload_parts(payload) {
                     Ok((INTERNAL_MULTI_PAYLOAD_TAG, inner)) => inner,
                     _ => payload,
@@ -177,39 +174,6 @@ pub(crate) unsafe extern "C" fn zed_jit_atom_payload_owned(
             _ => Word::atom(at.type_mismatch),
         }
     }
-}
-
-/// Translates `zed_rt::builtin_atom::*` IDs returned by `zed_rt_port_*` into `atoms`.
-#[expect(unsafe_code, reason = "C-ABI port builtin-atom translator")]
-pub(crate) unsafe extern "C" fn zed_jit_translate_port_word(
-    atoms: *const AtomTable,
-    w_tag: u64,
-    w_payload: u64,
-) -> Word {
-    if w_tag != tag::ATOM {
-        // SAFETY: Forwarding non-atom C-ABI Word returned by `zed_rt_port_*`.
-        return unsafe { Word::from_raw_parts(w_tag, w_payload) };
-    }
-    // SAFETY: Caller passes a valid aligned `*const AtomTable` (or null -> DEFAULT_ATOMS).
-    let at = unsafe { atoms_ref(atoms) };
-    let mapped = match w_payload as u32 {
-        builtin_atom::DIV_BY_ZERO => at.div_by_zero,
-        builtin_atom::INT_OVERFLOW => at.int_overflow,
-        builtin_atom::OUT_OF_BOUNDS => at.out_of_bounds,
-        builtin_atom::NOT_FOUND => at.not_found,
-        builtin_atom::STACK_OVERFLOW => at.stack_overflow,
-        builtin_atom::TYPE_MISMATCH => at.type_mismatch,
-        builtin_atom::ALLOC_FAILED => at.alloc_failed,
-        builtin_atom::INVALID_UTF8 => at.invalid_utf8,
-        builtin_atom::ARITY_MISMATCH => at.arity_mismatch,
-        builtin_atom::TIMEOUT => at.timeout,
-        builtin_atom::PERMISSION_DENIED => at.permission_denied,
-        builtin_atom::IO_ERROR => at.io_error,
-        builtin_atom::REPLAY_MISMATCH => at.replay_mismatch,
-        builtin_atom::INVALID_LIMIT => at.invalid_limit,
-        other => other,
-    };
-    Word::atom(mapped)
 }
 
 /// Returns `1` iff `word` is a bare or payload atom carrying `atom_id`, else `0`.

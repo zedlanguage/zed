@@ -38,7 +38,18 @@ impl MixEngine<'_> {
         match kind {
             NodeKind::Const(cid) => {
                 if let Some(cval) = self.src.const_val(cid).cloned() {
-                    self.record_const_val(old_outs[0], cval);
+                    if let Some(impure_fact) =
+                        out_facts.first().filter(|f| f.purity == Purity::Impure)
+                    {
+                        let _ = self.budget.charge_mem(NODE_ARENA_BYTES);
+                        let res =
+                            self.builder
+                                .emit_const(rw.dst_region, cval, impure_fact.clone(), span);
+                        let (_, new_out) = self.latch_zir(res, (NodeId(0), ValueId(0)));
+                        self.bind_node_outs(old_outs, &[new_out]);
+                    } else {
+                        self.record_const_val(old_outs[0], cval);
+                    }
                 } else {
                     self.latch_zir(
                         Err::<(), _>(ZirError::ConstOutOfBounds {

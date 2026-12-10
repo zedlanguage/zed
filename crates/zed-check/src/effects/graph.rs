@@ -419,3 +419,17 @@ fn propagate_sccs(
         pruned_writes,
     }
 }
+
+/// Runs standalone `O(|AST| + V + E)` external-effect inference on a parsed and
+/// resolved unit (reused by both `check_unit` and unit scaling benchmarks).
+#[must_use]
+pub fn analyze_unit_effects(
+    ast: &AstArena,
+    top_decls: &[DeclId],
+    resolved: &ResolvedUnit,
+    interner: &mut Interner,
+) -> crate::effects::EffectTable {
+    let mut env = TypeEnv::new(resolved, interner);
+    crate::effects::infer_unit_effects(&mut env, ast, top_decls, resolved, interner);
+    env.effects
+}

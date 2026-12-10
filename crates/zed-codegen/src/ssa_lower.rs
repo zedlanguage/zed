@@ -34,6 +34,7 @@ use crate::ssa_lower_fuel::ledger::FuelRcLedger;
 use crate::ssa_prim::{emit_const, emit_const_scalar, emit_prim};
 use crate::ssa_restitute::{declare_restitute_funcs, define_restitute_funcs, emit_region_refills};
 use crate::ssa_share::{ShareLowerIndex, emit_node_promotions, emit_region_exit_promotions};
+use crate::ssa_vec_backends::{finalize_vec_backends, prepare_vec_backends};
 use crate::tail_lower::{RegionOutcome, TailLoopState, define_top_function, lower_tail_node};
 
 /// Output handles returned by [`lower_module`] and [`lower_module_aot`].
@@ -59,6 +60,8 @@ pub struct LoweredModule {
     pub share_plan: SharePlan,
     /// Summary counters for `share_plan`.
     pub share_stats: ShareStats,
+    /// Summary counters for wired `R7-02b` SIMD/quant/approx/abi_dual/ParFork backends.
+    pub vec_backends: crate::ssa_vec_backends::VecBackendSummary,
 }
 
 /// Module-wide lowering state shared across top-level functions and lambdas.
@@ -119,7 +122,6 @@ impl<M: Module> LowerModuleCtx<'_, M> {
     pub(crate) fn take_val_map(&mut self) -> FuncValMap {
         std::mem::take(&mut self.val_map_scratch)
     }
-
     pub(crate) fn return_val_map(&mut self, mut map: FuncValMap) {
         map.clear();
         self.val_map_scratch = map;
@@ -145,24 +147,20 @@ pub struct FuncLowerCtx<'a, 'b, M: Module> {
 }
 
 impl<M: Module> FuncLowerCtx<'_, '_, M> {
-    /// Looks up the SSA register(s) bound to `vid` (all values are pre-verified
-    /// in topological order by `verify_rc_balance`).
+    /// Looks up the SSA register(s) bound to `vid` (pre-verified in topological order).
     #[must_use]
     pub fn val(&self, vid: ValueId) -> SsaVal {
         self.val_map.get(vid).copied().unwrap_or(SsaVal::Unit)
     }
-
     /// Resolves a slice of [`ValueId`]s into their native SSA register values.
     #[must_use]
     pub fn vals(&self, vids: &[ValueId]) -> Vec<SsaVal> {
         vids.iter().map(|&v| self.val(v)).collect()
     }
-
     /// Binds `vid` to native SSA register(s) `val`.
     pub fn set_val(&mut self, vid: ValueId, val: SsaVal) {
         self.val_map.insert(vid, val);
     }
-
     /// Emits the [`AtomTable`] pointer (`symbol_value` in AOT, `iconst` in JIT).
     pub fn atoms_ptr_val(&mut self) -> Value {
         if let Some(did) = self.mctx.atoms_data {
@@ -172,7 +170,6 @@ impl<M: Module> FuncLowerCtx<'_, '_, M> {
             self.builder.ins().iconst(types::I64, self.mctx.atoms_ptr)
         }
     }
-
     /// Interns static read-only `bytes`, returning `(ptr: I64, len: I64)`.
     pub fn intern_blob_val(&mut self, bytes: &[u8]) -> Result<(Value, Value), CodegenError> {
         intern_blob_in_func(self, bytes)
@@ -253,16 +250,16 @@ pub(crate) fn lower_module_inner<M: Module>(
 ) -> Result<LowerInnerOut, CodegenError> {
     let share = ShareLowerIndex::build(zir, opts.share_roots, opts.strict_share)?;
     let rest_funcs = declare_restitute_funcs(zir, rc, opt, clif)?;
-    let ext = LowerExtState::build(zir, rc, opt, &rest_funcs, opts.fuel_limits, clif)?;
+    let mut ext = LowerExtState::build(zir, rc, opt, &rest_funcs, opts.fuel_limits, clif)?;
     let funcs = declare_top_funcs(zir, opt, &rest_funcs, &ext.tail_borrow, clif)?;
+    let vec_prep = prepare_vec_backends(zir, clif, opts.backends, &mut ext)?;
     let (lambda_list, lambdas) = declare_lambdas(zir, clif)?;
     let par_bool = declare_par_bool_thunks(zir, opt, clif)?;
     let has_lambdas = !lambda_list.is_empty();
-    let target = ApplyTarget::Indirect;
-    let has_indirect_apply = zir
-        .nodes
-        .iter_enumerated()
-        .any(|(_, n)| n.kind == NodeKind::Apply { target });
+    let ind = NodeKind::Apply {
+        target: ApplyTarget::Indirect,
+    };
+    let has_indirect_apply = zir.nodes.iter_enumerated().any(|(_, n)| n.kind == ind);
     let mut mctx = Box::new(LowerModuleCtx {
         zir,
         rc,
@@ -303,6 +300,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         define_lambda_function(&mut mctx, lmeta, &mut fb_ctx)?;
     }
     define_par_bool_thunks(&mut mctx, &mut fb_ctx)?;
+    let vec_backends = finalize_vec_backends(zir, mctx.clif, opts.backends, vec_prep)?;
     let (dump, inspect) = (mctx.clif_dump.unwrap_or_default(), mctx.inspect_capture);
     let (share_plan, share_stats) = mctx.share.into_plan_and_stats();
     let lowered = LoweredModule {
@@ -316,6 +314,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         has_indirect_apply,
         share_plan,
         share_stats,
+        vec_backends,
     };
     Ok((lowered, dump, inspect))
 }
@@ -425,14 +424,12 @@ fn lower_node<M: Module>(
         let (v, want) = (fl.val(alias), first_out_repr(fl, &outputs));
         vec![convert_repr(&mut fl.builder, v, want)]
     } else if let Some(scalar) = opt.const_fold {
-        let want = first_out_repr(fl, &outputs);
-        vec![emit_const_scalar(fl, scalar, want)]
+        vec![emit_const_scalar(fl, scalar, first_out_repr(fl, &outputs))]
     } else {
         lower_node_kind(fl, rid, nid, kind, &inputs, &outputs, opt)?
     };
     for (&ovid, val) in outputs.iter().zip(out_vals) {
-        let want = fl.mctx.opt.repr(ovid);
-        let conv = convert_repr(&mut fl.builder, val, want);
+        let conv = convert_repr(&mut fl.builder, val, fl.mctx.opt.repr(ovid));
         fl.set_val(ovid, conv);
     }
     emit_rc_ops(fl, rid, &nops.post, None);
@@ -486,7 +483,7 @@ fn lower_node_kind<M: Module>(
             branches,
         } => emit_par_bool(fl, nid, op, full_scan, branches, inputs, outputs),
         NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
-            crate::par_fork::emit_par_fork_or_dag(fl, nid, kind, inputs, outputs)
+            crate::ssa_par_fork::emit_guarded_par_fork_or_dag(fl, nid, kind, inputs, outputs)
         }
         NodeKind::PortCall { port, op } => emit_port_call(fl, port, op, inputs, outputs),
         NodeKind::LoadParam { index } => {

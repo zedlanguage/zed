@@ -305,7 +305,7 @@ fn seed_value_facts(
         if !forced_boxed.get(vid.index()).copied().unwrap_or(false)
             && let Some(dom) = module
                 .edge_fact(vid)
-                .filter(|f| f.ty == ZirType::Int)
+                .filter(|f| f.purity == Purity::Pure && f.ty == ZirType::Int)
                 .and_then(|f| f.domain.as_ref())
         {
             b = domain_i128_bounds(dom);
@@ -360,7 +360,12 @@ fn analyze_region(st: &mut RegionOptState<'_>, rid: RegionId) {
 
         match node.kind {
             NodeKind::Const(cid) => {
-                if let (Some(cv), Some(&out)) = (st.module.const_val(cid), outputs.first()) {
+                if let (Some(cv), Some(&out)) = (st.module.const_val(cid), outputs.first())
+                    && st
+                        .module
+                        .edge_fact(out)
+                        .is_none_or(|f| f.purity == Purity::Pure)
+                {
                     record_const_val(cv, out, &mut st.known_consts, &mut st.known_bounds);
                 }
             }
@@ -440,11 +445,8 @@ fn analyze_prim_node(
         st.known_array_len.insert(out, Some(inputs.len()));
         return;
     }
-    let any_tainted = st.forced_boxed.get(out.index()).copied().unwrap_or(false)
-        || inputs
-            .iter()
-            .any(|&v| st.forced_boxed.get(v.index()).copied().unwrap_or(false));
-    if any_tainted {
+    let is_tainted = |v: ValueId| st.forced_boxed.get(v.index()).copied().unwrap_or(false);
+    if is_tainted(out) || inputs.iter().any(|&v| is_tainted(v)) {
         return;
     }
     if op == PrimOp::ArrayGet

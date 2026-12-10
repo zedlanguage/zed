@@ -893,6 +893,7 @@ fn verify_four_way(
         emit_main: true,
         stack_limit: 1024,
         port_caps: PortCaps::default(),
+        main_limits: zed_rt::MainLimits::unbounded(),
         output_mode: AotOutputMode::PrintResult,
         comp_dir: "/zed/src".to_owned(),
         module_name: format!("r6_ad_v_{tag}"),

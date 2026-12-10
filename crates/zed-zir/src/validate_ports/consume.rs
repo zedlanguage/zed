@@ -359,6 +359,13 @@ fn check_node(
                 violations,
             );
         }
+        NodeKind::PortCall {
+            op: crate::ir::PortOp::Sync,
+            ..
+        } => {
+            super::consume_graph::check_port_sync_consume(ctx, rid, nid, ins, consumed, violations)
+        }
+        NodeKind::Prim(crate::ir::PrimOp::AtomIs(_) | crate::ir::PrimOp::IsAnyAtom) => {}
         NodeKind::Prim(_) | NodeKind::PortCall { .. } => {
             for &v in ins {
                 if let Some(s) = ctx.spec_of(v) {

@@ -144,7 +144,13 @@ fn collect_node_tag_edges(
         }
         kind @ (NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. }) => {
             let fwd = crate::par_fork_io::par_node_fwd_inputs(kind, ins);
-            for &br in m.gamma_branches(branches).unwrap_or(&[]) {
+            let brs = m.gamma_branches(branches).unwrap_or(&[]);
+            let active = if crate::port_ops::atom_bubble_guarded_val(m, nid, brs).is_some() {
+                &brs[..1]
+            } else {
+                brs
+            };
+            for &br in active {
                 add_tag_edges(m, br, fwd, outs, (0, 0, false, None), hubs, adj);
             }
         }
@@ -419,5 +425,58 @@ pub(super) fn check_exit_returns(
         } else {
             returned.insert(cv);
         }
+    }
+}
+
+/// Validates linear `mustConsume` operands on `NodeKind::PortCall { op: PortOp::Sync }`:
+/// authorizes `storeCommit`/`storeRollback` as consumers and `storeGet`/`storePut`/`storeDelete`
+/// as pre-consumption borrows on slot `3`, rejecting all other uses as `PackedIntoPrimitive`.
+pub(super) fn check_port_sync_consume(
+    ctx: &ReadCtx<'_>,
+    rid: RegionId,
+    nid: NodeId,
+    ins: &[ValueId],
+    consumed: &mut FastHashSet<ValueId>,
+    violations: &mut Vec<ConsumeViolation>,
+) {
+    let sync_op = crate::port_ops::port_sync_op_code(ctx.m, ins);
+    for (arg_idx, &v) in ins.iter().enumerate() {
+        let Some(s) = ctx.spec_of(v) else {
+            continue;
+        };
+        if arg_idx == 3 && sync_op.is_some_and(crate::port_ops::is_store_txn_consumer) {
+            if !consumed.insert(canon_val(ctx.m, v)) {
+                ctx.record(
+                    violations,
+                    s,
+                    ConsumeViolationKind::DoubleConsumed,
+                    rid,
+                    nid,
+                    v,
+                );
+            }
+            continue;
+        }
+        if arg_idx == 3 && sync_op.is_some_and(crate::port_ops::is_store_txn_borrower) {
+            if consumed.contains(&canon_val(ctx.m, v)) {
+                ctx.record(
+                    violations,
+                    s,
+                    ConsumeViolationKind::DoubleConsumed,
+                    rid,
+                    nid,
+                    v,
+                );
+            }
+            continue;
+        }
+        ctx.record(
+            violations,
+            s,
+            ConsumeViolationKind::PackedIntoPrimitive,
+            rid,
+            nid,
+            v,
+        );
     }
 }

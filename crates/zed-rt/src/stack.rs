@@ -3,6 +3,7 @@
 //! Native Zed code passes an explicit `*mut RtContext` to runtime entrypoints
 //! rather than touching hidden global or thread-local mutable state.
 
+use std::any::Any;
 use std::fmt;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -12,7 +13,10 @@ use crate::fuel::FuelScopeStack;
 use crate::heap::RtHeap;
 use crate::heartbeat::{HeartbeatConfig, HeartbeatError, HeartbeatScheduler};
 use crate::limits::{LimitTracker, MainLimits};
+use crate::memo::MemoScopeStack;
+use crate::pmu_port::{PmuError, PmuReading, PmuRegistry};
 use crate::ports::RtPortHost;
+use crate::rt_state_ext::{RtPolicyTable, RtStoreTable};
 use crate::word::{Word, builtin_atom};
 
 static NEVER_CANCELLED_FLAG: AtomicBool = AtomicBool::new(false);
@@ -120,8 +124,17 @@ pub struct RtContext {
     pub limits: LimitTracker,
     /// Active `@fuel(n)` SCC scope stack for re-entrant closure/callback calls.
     pub fuel: FuelScopeStack,
+    /// Per-context capability-gated hardware PMU handle registry (zero global state).
+    pub pmu: PmuRegistry,
+    /// Scoped `@memoizationArena` stack for compiled `@memoized` functions.
+    pub memo: MemoScopeStack,
     cancel_token: Option<CancelToken>,
     ports: Option<Box<dyn RtPortHost>>,
+    stores: Option<Box<dyn Any>>,
+    policies: Option<Box<dyn Any>>,
+    ffi: Option<Box<dyn Any>>,
+    dbsp: Option<Box<dyn Any>>,
+    rpc_client: Option<Box<dyn crate::abi_rpc_split::RtRpcClient>>,
     started: Instant,
     par_fold_workers: Option<u32>,
     pub(crate) par_fold_sched: Option<(usize, HeartbeatScheduler)>,
@@ -139,9 +152,11 @@ impl fmt::Debug for RtContext {
             .field("heap", &self.heap)
             .field("stack", &self.stack)
             .field("limits", &self.limits)
+            .field("pmu", &self.pmu)
             .field("has_cancel_token", &self.cancel_token.is_some())
             .field("has_ports", &self.ports.is_some())
             .field("par_fold_workers", &self.par_fold_workers)
+            .field("has_ffi", &self.ffi.is_some())
             .finish()
     }
 }
@@ -157,8 +172,15 @@ impl RtContext {
             stack: StackGuard::new(stack_limit),
             limits,
             fuel: FuelScopeStack::new(),
+            pmu: PmuRegistry::new(),
+            memo: MemoScopeStack::new(),
             cancel_token: None,
             ports: None,
+            stores: None,
+            policies: None,
+            ffi: None,
+            dbsp: None,
+            rpc_client: None,
             started: Instant::now(),
             par_fold_workers: None,
             par_fold_sched: None,
@@ -179,8 +201,15 @@ impl RtContext {
             stack: StackGuard::new(stack_limit),
             limits,
             fuel: FuelScopeStack::new(),
+            pmu: PmuRegistry::new(),
+            memo: MemoScopeStack::new(),
             cancel_token: None,
             ports: None,
+            stores: None,
+            policies: None,
+            ffi: None,
+            dbsp: None,
+            rpc_client: None,
             started: Instant::now(),
             par_fold_workers: None,
             par_fold_sched: None,
@@ -202,8 +231,15 @@ impl RtContext {
             stack: StackGuard::new(stack_limit),
             limits,
             fuel: FuelScopeStack::new(),
+            pmu: PmuRegistry::new(),
+            memo: MemoScopeStack::new(),
             cancel_token: None,
             ports: None,
+            stores: None,
+            policies: None,
+            ffi: None,
+            dbsp: None,
+            rpc_client: None,
             started: Instant::now(),
             par_fold_workers: None,
             par_fold_sched: None,
@@ -238,6 +274,18 @@ impl RtContext {
                 Ok(&slot.insert((workers, sched)).1)
             }
         }
+    }
+
+    /// Lazily initializes and mutably borrows the per-context DBSP handle table.
+    pub(crate) fn dbsp_mut(&mut self) -> &mut crate::abi_dbsp_ops::DbspRegistry {
+        lazy_ext_mut(&mut self.dbsp, crate::abi_dbsp_ops::DbspRegistry::new)
+    }
+
+    /// Borrows the per-context DBSP handle table if any DBSP handle was allocated.
+    #[inline]
+    #[must_use]
+    pub(crate) fn dbsp_ref(&self) -> Option<&crate::abi_dbsp_ops::DbspRegistry> {
+        self.dbsp.as_deref().and_then(<dyn Any>::downcast_ref)
     }
 
     /// Returns the active cooperative [`CancelToken`] attached to this context, if any.
@@ -307,6 +355,16 @@ impl RtContext {
         self.ports.as_deref_mut()
     }
 
+    /// Returns a mutable reference to the lazily initialized transactional store table.
+    pub fn stores_mut(&mut self) -> &mut RtStoreTable {
+        lazy_ext_mut(&mut self.stores, RtStoreTable::default)
+    }
+
+    /// Returns a mutable reference to the lazily initialized port resilience policy table.
+    pub fn policies_mut(&mut self) -> &mut RtPolicyTable {
+        lazy_ext_mut(&mut self.policies, RtPolicyTable::default)
+    }
+
     /// Detaches and returns the attached port host, if any, carrying over its elapsed
     /// wall-clock budget into the fallback monotonic clock.
     ///
@@ -319,6 +377,34 @@ impl RtContext {
         Some(old)
     }
 
+    /// Borrowed view of lazily initialized FFI runtime state, if any FFI calls ran.
+    #[must_use]
+    pub fn ffi(&self) -> Option<&crate::ffi_runtime::FfiRuntimeState> {
+        self.ffi.as_deref().and_then(<dyn Any>::downcast_ref)
+    }
+
+    /// Lazily initializes and returns mutable access to per-context FFI runtime state.
+    pub fn ffi_mut(&mut self) -> &mut crate::ffi_runtime::FfiRuntimeState {
+        lazy_ext_mut(&mut self.ffi, crate::ffi_runtime::FfiRuntimeState::new)
+    }
+
+    /// Attaches an explicit auto-split RPC client transport (loopback TCP or pipe).
+    pub fn set_rpc_client(&mut self, client: Box<dyn crate::abi_rpc_split::RtRpcClient>) {
+        self.rpc_client = Some(client);
+    }
+
+    /// Exclusive view of the attached auto-split RPC client transport, if any.
+    #[must_use]
+    pub fn rpc_client_mut(
+        &mut self,
+    ) -> Option<&mut (dyn crate::abi_rpc_split::RtRpcClient + 'static)> {
+        self.rpc_client.as_deref_mut()
+    }
+
+    /// Detaches and returns the attached auto-split RPC client transport, if any.
+    pub fn take_rpc_client(&mut self) -> Option<Box<dyn crate::abi_rpc_split::RtRpcClient>> {
+        self.rpc_client.take()
+    }
     /// Advances step tracking by `delta_steps` and checks all configured [`MainLimits`].
     pub fn check_limits(&mut self, delta_steps: u64) -> Result<(), Word> {
         let now_ns = Some(match &self.ports {
@@ -332,4 +418,69 @@ impl RtContext {
             self.stack.depth(),
         )
     }
+
+    /// Returns `true` iff this context's attached port host explicitly grants `PortCaps::pmu`.
+    #[inline]
+    #[must_use]
+    pub fn has_pmu_cap(&self) -> bool {
+        self.ports.as_ref().is_some_and(|h| h.caps().pmu)
+    }
+
+    /// Opens a capability-gated hardware PMU instruction counter on this context.
+    pub fn pmu_open(&mut self) -> Result<i64, PmuError> {
+        if !self.has_pmu_cap() {
+            return Err(PmuError::Unavailable);
+        }
+        self.pmu.open()
+    }
+
+    /// Resets and enables PMU counter `handle` after verifying `PortCaps::pmu`.
+    pub fn pmu_start(&mut self, handle: i64) -> Result<(), PmuError> {
+        if !self.has_pmu_cap() {
+            return Err(PmuError::Unavailable);
+        }
+        self.pmu.start(handle)
+    }
+
+    /// Disables and reads validated `(count, time_enabled, time_running)` from `handle`.
+    pub fn pmu_stop_read(&mut self, handle: i64) -> Result<PmuReading, PmuError> {
+        if !self.has_pmu_cap() {
+            return Err(PmuError::Unavailable);
+        }
+        self.pmu.stop_read(handle)
+    }
+
+    /// Closes PMU counter `handle` idempotently after verifying `PortCaps::pmu`.
+    pub fn pmu_close(&mut self, handle: i64) -> Result<(), PmuError> {
+        if !self.has_pmu_cap() {
+            return Err(PmuError::Unavailable);
+        }
+        self.pmu.close(handle)
+    }
+
+    /// Returns cumulative allocated heap bytes after verifying `PortCaps::pmu`.
+    pub fn heap_alloc_bytes(&self) -> Result<u64, PmuError> {
+        if !self.has_pmu_cap() {
+            return Err(PmuError::Unavailable);
+        }
+        Ok(self.heap.total_alloc_bytes())
+    }
+
+    /// Returns live RC heap object count after verifying `PortCaps::pmu`.
+    pub fn heap_live_objects(&self) -> Result<u64, PmuError> {
+        if !self.has_pmu_cap() {
+            return Err(PmuError::Unavailable);
+        }
+        Ok(self.heap.live_objects())
+    }
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "each private RtContext extension slot is initialized exclusively with its matching concrete type T"
+)]
+fn lazy_ext_mut<T: 'static>(slot: &mut Option<Box<dyn Any>>, init: fn() -> T) -> &mut T {
+    slot.get_or_insert_with(|| Box::new(init()))
+        .downcast_mut::<T>()
+        .expect("type-erased RtContext extension slot matches its accessor type")
 }

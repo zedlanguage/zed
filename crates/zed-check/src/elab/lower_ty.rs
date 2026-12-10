@@ -5,10 +5,16 @@
 use zed_domains::{Bound, IntDomain, Interval};
 use zed_hash::FastHashSet;
 use zed_intern::SymId;
-use zed_num::Int;
-use zed_types::{TypeArena, TypeId, TypeNode};
-use zed_zir::{Congruence as ZirCongruence, DomainSummary, EdgeFact, IntInterval, ZirType};
+use zed_num::{CanonF32, CanonF64, Int};
+use zed_span::Span;
+use zed_types::{FloatKind, TypeArena, TypeId, TypeNode};
+use zed_zir::{
+    Congruence as ZirCongruence, ConstVal, DomainSummary, EdgeFact, IntInterval, ValueId, ZirType,
+};
 
+use crate::elab::ElabError;
+use crate::elab::lower_expr_step::ZirLowerer;
+use crate::lit::{parse_float_lexeme, parse_int_lexeme};
 pub use crate::lit::{parse_rat_lit, unescape_string_lit};
 
 /// Translates a semantic [`TypeId`] into an explicit [`EdgeFact`] carrying both
@@ -192,6 +198,75 @@ fn is_atom_or_never(arena: &TypeArena, ty: TypeId) -> bool {
             TypeNode::Never | TypeNode::Atom(_) | TypeNode::AnyAtom | TypeNode::AtomPayload { .. }
         )
     )
+}
+
+pub(crate) fn emit_int_lit(
+    ctx: &mut ZirLowerer<'_>,
+    sym: SymId,
+    fact: EdgeFact,
+    span: Span,
+    vals: &mut Vec<ValueId>,
+) -> Result<(), ElabError> {
+    let raw = ctx.interner.resolve(sym).unwrap_or("");
+    let n = parse_int_lexeme(raw, false).ok_or(ElabError::InvalidLiteral { kind: "int", span })?;
+    vals.push(ctx.emit_const(ctx.cur_region, ConstVal::Int(n), fact, span));
+    Ok(())
+}
+
+pub(crate) fn emit_rat_lit(
+    ctx: &mut ZirLowerer<'_>,
+    sym: SymId,
+    fact: EdgeFact,
+    span: Span,
+    vals: &mut Vec<ValueId>,
+) -> Result<(), ElabError> {
+    let raw = ctx.interner.resolve(sym).unwrap_or("");
+    let r = parse_rat_lit(raw).ok_or(ElabError::InvalidLiteral { kind: "rat", span })?;
+    vals.push(ctx.emit_const(ctx.cur_region, ConstVal::Rat(r), fact, span));
+    Ok(())
+}
+
+pub(crate) fn emit_float_lit(
+    ctx: &mut ZirLowerer<'_>,
+    sym: SymId,
+    fact: EdgeFact,
+    span: Span,
+    vals: &mut Vec<ValueId>,
+) -> Result<(), ElabError> {
+    let raw = ctx.interner.resolve(sym).unwrap_or("");
+    let err = ElabError::InvalidLiteral {
+        kind: "float",
+        span,
+    };
+    let (val, kind) = parse_float_lexeme(raw, false).ok_or(err)?;
+    let c = match kind {
+        FloatKind::F64 => ConstVal::F64(CanonF64::new(val)),
+        _ => ConstVal::F32(CanonF32::new(val as f32)),
+    };
+    vals.push(ctx.emit_const(ctx.cur_region, c, fact, span));
+    Ok(())
+}
+
+pub(crate) fn emit_str_lit(
+    ctx: &mut ZirLowerer<'_>,
+    sym: SymId,
+    fact: EdgeFact,
+    span: Span,
+    vals: &mut Vec<ValueId>,
+) -> Result<(), ElabError> {
+    let raw = ctx.interner.resolve(sym).unwrap_or("");
+    let err = ElabError::InvalidLiteral {
+        kind: "string",
+        span,
+    };
+    let text = unescape_string_lit(raw).ok_or(err)?;
+    let c = if fact.ty == ZirType::Bytes {
+        ConstVal::Bytes(text.into_bytes())
+    } else {
+        ConstVal::Str(text)
+    };
+    vals.push(ctx.emit_const(ctx.cur_region, c, fact, span));
+    Ok(())
 }
 
 #[cfg(test)]

@@ -6,12 +6,28 @@ use cranelift_jit::JITBuilder;
 use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
 use zed_rt::abi;
 
+#[path = "port_rt_symbols.rs"]
+pub mod port_rt_symbols;
+
+use self::port_rt_symbols::{PortRtSymbols, declare_port_rt_symbols, register_port_rt_symbols};
 use crate::CodegenError;
 use crate::abi_map::make_sig;
 use crate::coll_ops::{CollRtSymbols, declare_coll_rt_symbols, register_coll_rt_symbols};
 use crate::join_ops::{JoinRtSymbols, declare_join_rt_symbols, register_join_rt_symbols};
+use crate::pmu_ops::{PmuRtSymbols, declare_pmu_rt_symbols, register_pmu_rt_symbols};
+use crate::ssa_dbsp::{DbspRtSymbols, declare_dbsp_rt_symbols, register_dbsp_rt_symbols};
+use crate::ssa_memo::{MemoRtSymbols, declare_memo_rt_symbols, register_memo_rt_symbols};
 use crate::ssa_par_fold::{
     ParFoldRtSymbols, declare_par_fold_rt_symbols, register_par_fold_rt_symbols,
+};
+use crate::ssa_reactive::{
+    ReactiveRtSymbols, declare_reactive_rt_symbols, register_reactive_rt_symbols,
+};
+use crate::ssa_resource::{
+    ResourceRtSymbols, declare_resource_rt_symbols, register_resource_rt_symbols,
+};
+use crate::ssa_rpc_split::{
+    RpcSplitRtSymbols, declare_rpc_split_rt_symbols, register_rpc_split_rt_symbols,
 };
 use crate::str_ops::{StrRtSymbols, declare_str_rt_symbols, register_str_rt_symbols};
 use crate::{rt_arith, rt_atoms, rt_atoms_hole, rt_restitute, rt_shims};
@@ -155,6 +171,20 @@ pub struct RtSymbols {
     pub str_ops: StrRtSymbols,
     /// `R3-04` bit-identical parallel reduction runtime symbols.
     pub par_fold: ParFoldRtSymbols,
+    /// `R5-01a` full capability port, store, and resilience runtime symbols.
+    pub ports: PortRtSymbols,
+    /// `R8-00` hardware PMU & heap telemetry runtime symbols.
+    pub pmu: PmuRtSymbols,
+    /// `R9-01c` reactive LUT, bounded memo checkpoint, and retained-port runtime symbols.
+    pub reactive: ReactiveRtSymbols,
+    /// `R5-02a` / `R5-03` DBSP Z-set, delay, window, wave, and nested-fix runtime symbols.
+    pub dbsp: DbspRtSymbols,
+    /// `R5-02b` `@memoized` / `@memoizationArena` runtime symbols.
+    pub memo: MemoRtSymbols,
+    /// `R7-03b/rpc-split` wire framing and loopback/pipe RPC runtime symbols.
+    pub rpc_split: RpcSplitRtSymbols,
+    /// `R9-02c/perceus-resources-idemp` Perceus resource lifecycle runtime symbols.
+    pub resource: ResourceRtSymbols,
 }
 
 const I64: Type = types::I64;
@@ -162,7 +192,6 @@ const I32: Type = types::I32;
 const I16: Type = types::I16;
 const I8: Type = types::I8;
 const WORD: &[Type] = &[I64, I64];
-
 const CODEC_ARGS: &[Type] = &[I64, I32, I32, I32, I64, I64, I64, I64, I64, I64];
 const I64_6: &[Type] = &[I64, I64, I64, I64, I64, I64];
 const I64_8: &[Type] = &[I64, I64, I64, I64, I64, I64, I64, I64];
@@ -180,10 +209,6 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_rt_str_concat", &[I64, I64, I64, I64, I64], WORD),
     ("zed_rt_closure_fn_ptr", &[I64, I64, I64], &[I64]),
     ("zed_rt_closure_capture", &[I64, I64, I64, I64], WORD),
-    ("zed_rt_port_stdout_write", &[I64, I64, I64], WORD),
-    ("zed_rt_port_stderr_write", &[I64, I64, I64], WORD),
-    ("zed_rt_port_stdin_read_line", &[I64], WORD),
-    ("zed_rt_port_clock_monotonic_ns", &[I64], WORD),
     ("zed_jit_tuple_new_owned", &[I64, I64, I64, I64], WORD),
     ("zed_jit_tuple_reuse_owned", I64_6, WORD),
     ("zed_jit_tuple_get_owned", &[I64, I64, I64, I64, I64], WORD),
@@ -231,11 +256,7 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_jit_i64_div_euclid", &[I64, I64], &[I64]),
     ("zed_jit_i64_rem_pos", &[I64, I64], &[I64]),
     ("zed_jit_record_make_owned", &[I64, I64, I64, I64], WORD),
-    (
-        "zed_jit_record_make_reuse_owned",
-        &[I64, I64, I64, I64, I64, I64],
-        WORD,
-    ),
+    ("zed_jit_record_make_reuse_owned", I64_6, WORD),
     ("zed_jit_record_get_owned", &[I64, I64, I64, I64, I32], WORD),
     (
         "zed_jit_record_with_owned",
@@ -253,11 +274,7 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
         &[I64, I64, I64, I32, I64, I64],
         &[],
     ),
-    (
-        "zed_jit_tuple_refill_owned",
-        &[I64, I64, I64, I64, I64, I64],
-        &[],
-    ),
+    ("zed_jit_tuple_refill_owned", I64_6, &[]),
     (
         "zed_jit_pvec_set_restitute",
         &[I64, I64, I64, I64, I64, I64, I64, I64, I64],
@@ -269,11 +286,7 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
         WORD,
     ),
     ("zed_jit_translate_port_word", &[I64, I64, I64], WORD),
-    (
-        "zed_jit_write_hole_slot_owned",
-        &[I64, I64, I64, I64, I64, I64, I64, I64],
-        WORD,
-    ),
+    ("zed_jit_write_hole_slot_owned", I64_8, WORD),
     ("zed_rt_par_bool_run", &[I64, I8, I64, I64, I64, I64], WORD),
     (
         "zed_rt_par_bool_combine_full_scan",
@@ -281,7 +294,7 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
         WORD,
     ),
     ("zed_rt_ctx_is_cancelled", &[I64], &[I8]),
-    ("zed_rt_par_fork_all", &[I64; 6], WORD),
+    ("zed_rt_par_fork_all", I64_6, WORD),
     (
         "zed_rt_par_fork_spec_select",
         &[I64, I64, I64, I32, I8, I64, I64],
@@ -289,11 +302,7 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ),
     ("zed_rt_dag_schedule_run", I64_6, WORD),
     ("zed_rt_cpu_features_mask", &[], &[I64]),
-    ("zed_rt_port_file_read", &[I64; 3], WORD),
-    ("zed_rt_port_file_write", &[I64; 5], WORD),
-    ("zed_rt_port_clock_now", &[I64], WORD),
     ("zed_rt_codec_apply", CODEC_ARGS, WORD),
-    ("zed_rt_port_clock_wall_ns", &[I64], WORD),
     ("zed_rt_check_limits", &[I64; 2], WORD),
     ("zed_rt_ctx_new_with_limits", &[I64, I64, I64, I32], &[I64]),
     ("zed_rt_tls_match_hostname", &[I64; 5], WORD),
@@ -304,13 +313,18 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
 /// Registers every `zed_rt_*` and `zed_jit_*` symbol into `builder` for Cranelift JIT.
 pub fn register_rt_symbols(builder: &mut JITBuilder) {
     register_core_rt_symbols(builder);
-    register_jit_coll_symbols(builder);
-    register_jit_restitute_symbols(builder);
-    register_jit_atom_arith_symbols(builder);
+    register_port_rt_symbols(builder);
+    register_jit_helper_symbols(builder);
     register_coll_rt_symbols(builder);
     register_join_rt_symbols(builder);
     register_str_rt_symbols(builder);
     register_par_fold_rt_symbols(builder);
+    register_pmu_rt_symbols(builder);
+    register_reactive_rt_symbols(builder);
+    register_dbsp_rt_symbols(builder);
+    register_memo_rt_symbols(builder);
+    register_rpc_split_rt_symbols(builder);
+    register_resource_rt_symbols(builder);
 }
 
 macro_rules! reg_syms {
@@ -334,15 +348,7 @@ fn register_core_rt_symbols(builder: &mut JITBuilder) {
         zed_rt_str_concat,
         zed_rt_closure_fn_ptr,
         zed_rt_closure_capture,
-        zed_rt_port_stdout_write,
-        zed_rt_port_stderr_write,
-        zed_rt_port_stdin_read_line,
-        zed_rt_port_clock_monotonic_ns,
-        zed_rt_port_file_read,
-        zed_rt_port_file_write,
         zed_rt_codec_apply,
-        zed_rt_port_clock_now,
-        zed_rt_port_clock_wall_ns,
         zed_rt_check_limits,
         zed_rt_ctx_new_with_limits,
         zed_rt_par_bool_run,
@@ -356,7 +362,7 @@ fn register_core_rt_symbols(builder: &mut JITBuilder) {
     ]);
 }
 
-fn register_jit_coll_symbols(builder: &mut JITBuilder) {
+fn register_jit_helper_symbols(builder: &mut JITBuilder) {
     reg_syms!(builder, rt_shims => [
         zed_jit_tuple_new_owned,
         zed_jit_tuple_reuse_owned,
@@ -377,22 +383,6 @@ fn register_jit_coll_symbols(builder: &mut JITBuilder) {
         zed_jit_record_make_reuse_owned,
         zed_jit_record_get_owned,
         zed_jit_record_with_owned,
-    ]);
-}
-
-fn register_jit_restitute_symbols(builder: &mut JITBuilder) {
-    reg_syms!(builder, rt_restitute => [
-        zed_jit_record_take_owned,
-        zed_jit_tuple_take_owned,
-        zed_jit_record_refill_owned,
-        zed_jit_tuple_refill_owned,
-        zed_jit_pvec_set_restitute,
-        zed_jit_pvec_pop_restitute,
-    ]);
-}
-
-fn register_jit_atom_arith_symbols(builder: &mut JITBuilder) {
-    reg_syms!(builder, rt_atoms => [
         zed_jit_atom_is,
         zed_jit_user_atom_id,
         zed_jit_closure_new_owned,
@@ -401,6 +391,14 @@ fn register_jit_atom_arith_symbols(builder: &mut JITBuilder) {
         zed_jit_const_bytes,
         zed_jit_const_str,
         zed_jit_translate_port_word,
+    ]);
+    reg_syms!(builder, rt_restitute => [
+        zed_jit_record_take_owned,
+        zed_jit_tuple_take_owned,
+        zed_jit_record_refill_owned,
+        zed_jit_tuple_refill_owned,
+        zed_jit_pvec_set_restitute,
+        zed_jit_pvec_pop_restitute,
     ]);
     reg_syms!(builder, rt_atoms_hole => [zed_jit_write_hole_slot_owned]);
     reg_syms!(builder, rt_arith => [
@@ -420,6 +418,7 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         let sig = make_sig(module, params, rets);
         ids.push(module.declare_function(name, Linkage::Import, &sig)?);
     }
+    let ports = declare_port_rt_symbols(module)?;
     Ok(RtSymbols {
         inc_rc: ids[0],
         dec_rc: ids[1],
@@ -434,60 +433,67 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         str_concat: ids[10],
         closure_fn_ptr: ids[11],
         closure_capture: ids[12],
-        port_stdout: ids[13],
-        port_stderr: ids[14],
-        port_stdin: ids[15],
-        port_clock: ids[16],
-        port_clock_now: ids[64],
-        codec_apply: ids[65],
-        tuple_new: ids[17],
-        tuple_reuse: ids[18],
-        tuple_get: ids[19],
-        array_new: ids[20],
-        array_reuse: ids[21],
-        array_get: ids[22],
-        array_get_unchecked: ids[23],
-        array_slice: ids[24],
-        len: ids[25],
-        atom_wrap: ids[26],
-        atom_wrap_reuse: ids[27],
-        atom_tag: ids[28],
-        atom_payload: ids[29],
-        atom_is: ids[30],
-        user_atom_id: ids[31],
-        closure_new: ids[32],
-        closure_reuse: ids[33],
-        drop_words: ids[34],
-        const_bigint: ids[35],
-        const_rat: ids[36],
-        const_bytes: ids[37],
-        const_str: ids[38],
-        prim_unary: ids[39],
-        prim_binary: ids[40],
-        i64_div_euclid: ids[41],
-        i64_rem_pos: ids[42],
-        record_make: ids[43],
-        record_make_reuse: ids[44],
-        record_get: ids[45],
-        record_with: ids[46],
-        record_take: ids[47],
-        tuple_take: ids[48],
-        record_refill: ids[49],
-        tuple_refill: ids[50],
-        pvec_set_restitute: ids[51],
-        pvec_pop_restitute: ids[52],
-        translate_port_word: ids[53],
-        write_hole_slot: ids[54],
-        par_bool_run: ids[55],
-        par_bool_combine_full_scan: ids[56],
-        ctx_is_cancelled: ids[57],
-        par_fork_all: ids[58],
-        par_fork_spec_select: ids[59],
-        dag_schedule_run: ids[60],
-        cpu_features_mask: ids[61],
+        port_stdout: ports.stdout_write,
+        port_stderr: ports.stderr_write,
+        port_stdin: ports.stdin_read_line,
+        port_clock: ports.clock_monotonic_ns,
+        port_clock_now: ports.clock_now,
+        codec_apply: ids[58],
+        tuple_new: ids[13],
+        tuple_reuse: ids[14],
+        tuple_get: ids[15],
+        array_new: ids[16],
+        array_reuse: ids[17],
+        array_get: ids[18],
+        array_get_unchecked: ids[19],
+        array_slice: ids[20],
+        len: ids[21],
+        atom_wrap: ids[22],
+        atom_wrap_reuse: ids[23],
+        atom_tag: ids[24],
+        atom_payload: ids[25],
+        atom_is: ids[26],
+        user_atom_id: ids[27],
+        closure_new: ids[28],
+        closure_reuse: ids[29],
+        drop_words: ids[30],
+        const_bigint: ids[31],
+        const_rat: ids[32],
+        const_bytes: ids[33],
+        const_str: ids[34],
+        prim_unary: ids[35],
+        prim_binary: ids[36],
+        i64_div_euclid: ids[37],
+        i64_rem_pos: ids[38],
+        record_make: ids[39],
+        record_make_reuse: ids[40],
+        record_get: ids[41],
+        record_with: ids[42],
+        record_take: ids[43],
+        tuple_take: ids[44],
+        record_refill: ids[45],
+        tuple_refill: ids[46],
+        pvec_set_restitute: ids[47],
+        pvec_pop_restitute: ids[48],
+        translate_port_word: ids[49],
+        write_hole_slot: ids[50],
+        par_bool_run: ids[51],
+        par_bool_combine_full_scan: ids[52],
+        ctx_is_cancelled: ids[53],
+        par_fork_all: ids[54],
+        par_fork_spec_select: ids[55],
+        dag_schedule_run: ids[56],
+        cpu_features_mask: ids[57],
         coll: declare_coll_rt_symbols(module)?,
         join: declare_join_rt_symbols(module)?,
         str_ops: declare_str_rt_symbols(module)?,
         par_fold: declare_par_fold_rt_symbols(module)?,
+        ports,
+        pmu: declare_pmu_rt_symbols(module)?,
+        reactive: declare_reactive_rt_symbols(module)?,
+        dbsp: declare_dbsp_rt_symbols(module)?,
+        memo: declare_memo_rt_symbols(module)?,
+        rpc_split: declare_rpc_split_rt_symbols(module)?,
+        resource: declare_resource_rt_symbols(module)?,
     })
 }

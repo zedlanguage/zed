@@ -16,10 +16,17 @@ use zed_resolve::{
 use zed_span::{BytePos, FileId, SourceMap, Span};
 use zed_syntax::ast::{AstArena, DeclId};
 
+use crate::pin_ops_diamond::verify_hash_scoped_lockfile_entries;
 use crate::pin_workflow::{check_missing_strict_entries, record_missing_lockfile_pins};
 use crate::workspace_diags::{pin_mismatch_to_doc, pin_parse_error_to_doc};
 use crate::workspace_fs::apply_non_overlapping_edits;
 use crate::{DriverError, io_err};
+
+pub use crate::pin_ops_diamond::{
+    DepPurity, DiamondDepSpec, DiamondPinError, DiamondPinIndex, DiamondPinResolution,
+    HASH_QUALIFIER_LEN, HashScopedPinKey, ResolvedDiamondPin, emit_canonical_diamond_pins,
+    parse_and_validate_diamond_pins, resolve_diamond_pins,
+};
 
 /// Summary produced by [`crate::pin_workspace`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,6 +272,13 @@ fn verify_lockfile_if_present(
         .map_err(io_err)?;
     match PinFile::parse(pins_fid, &text) {
         Ok(pf) => {
+            verify_hash_scoped_lockfile_entries(
+                &pf,
+                dep_byte_hashes,
+                tampered_deps,
+                mismatches,
+                diags,
+            );
             verify_pin_file_entries(
                 &pf,
                 hash_by_unit,

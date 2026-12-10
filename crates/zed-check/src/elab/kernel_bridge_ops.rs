@@ -47,6 +47,9 @@ pub(crate) fn lower_compound_kexpr(
     if let Some(plan) = ctx.typed.scan_plan(eid).cloned() {
         return enter_kr3_scan(ctx, eid, plan, expr, span, work);
     }
+    if let Some(plan) = ctx.typed.streams.get(eid) {
+        return crate::elab::lower_stream::enter_kstream_op(plan, expr, span, work);
+    }
     if let Some(cop) = ctx.typed.coll_op(eid) {
         return enter_kcoll_op(ctx, eid, cop, expr, span, work);
     }
@@ -358,6 +361,7 @@ pub(crate) fn run_k_ctrl_step(
         KStep::Coll(cs) => run_kcoll_step(ctx, cs, vals),
         KStep::Remap(rs) => run_kremap_step(ctx, *rs, vals),
         KStep::R3(r3) => run_kr3_step(ctx, *r3, vals),
+        KStep::Stream(st) => crate::elab::lower_stream::run_kstream_step(ctx, *st, vals),
         KStep::Reduce(st) => crate::elab::kernel_bridge_reduce::run_kernel_reduce(ctx, *st, vals),
         KStep::FinishStringInterp(st) => {
             crate::elab::lower_interp::finish_kernel_string_interp(ctx, st, vals)

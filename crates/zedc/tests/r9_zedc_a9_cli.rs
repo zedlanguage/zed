@@ -106,14 +106,39 @@ main() -> int = dbl(21);\n",
     let dbg_run = Command::new(&dbg_bin).output()?;
     assert_eq!(String::from_utf8(dbg_run.stdout)?.trim(), "int:42");
 
-    // C2: `--c-library` routes to c-library target validation.
+    // C2: `--c-library` fails closed when module has no `@export("c")`, and builds real `.so` + `.h` + `.abi.json` when present.
     let b_clib = Command::new(zedc)
         .args(["build", "--c-library", "--json", "-o"])
-        .arg(tmp.0.join("clib_out"))
+        .arg(tmp.0.join("clib_out.so"))
         .arg(&app)
         .output()?;
     assert!(!b_clib.status.success());
     assert!(String::from_utf8(b_clib.stderr)?.contains("c-library"));
+
+    let capi = tmp.0.join("capi.zed");
+    fs::write(
+        &capi,
+        "@export(\"c\")\nadd_i64(a: i32, b: i32) -> i64 = a + b;\nmain() -> int = 0;\n",
+    )?;
+    let capi_so = tmp.0.join("libcapi.so");
+    let b_clib_ok = Command::new(zedc)
+        .args(["build", "--c-library", "--json", "-o"])
+        .arg(&capi_so)
+        .arg(&capi)
+        .output()?;
+    assert!(
+        b_clib_ok.status.success(),
+        "c-library build failed: {}",
+        String::from_utf8_lossy(&b_clib_ok.stderr)
+    );
+    let b_clib_json = String::from_utf8(b_clib_ok.stdout)?;
+    assert!(
+        b_clib_json.contains("\"schema\":\"zedc.c_library.v1\"")
+            && b_clib_json.contains("capi_add_i64")
+            && capi_so.is_file()
+            && tmp.0.join("capi.h").is_file()
+            && tmp.0.join("capi.abi.json").is_file()
+    );
 
     // 4. `test --only`, `--skip`, `--mutate`, `proof update|check|inspect`, `test --replay-only`.
     let t_filt = Command::new(zedc)
@@ -163,11 +188,25 @@ main() -> int = dbl(21);\n",
     );
 
     let abi_out = Command::new(zedc)
-        .args(["abi", "dump", "--json"])
-        .arg(&app)
+        .args([
+            "abi",
+            "dump",
+            "--json",
+            "--target-abi",
+            "sysv-amd64",
+            "--std",
+            "c11",
+        ])
+        .arg(&capi)
         .output()?;
     assert!(abi_out.status.success());
     assert!(String::from_utf8(abi_out.stdout)?.contains("\"abi_hash\""));
+
+    let abi_bad = Command::new(zedc)
+        .args(["abi", "dump", "--json"])
+        .arg(&app)
+        .output()?;
+    assert!(!abi_bad.status.success());
 
     let cov_out = Command::new(zedc)
         .args(["cover", "--json"])

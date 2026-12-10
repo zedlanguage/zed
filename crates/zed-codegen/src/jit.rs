@@ -19,8 +19,8 @@ use crate::ssa_lower::{LowerOpts, lower_module_inner};
 use crate::ssa_lower_fuel::{FuelLimits, widen_zir_for_fuel};
 use crate::tail_call::prepare_module_for_codegen_opts;
 use crate::tail_call::tree_shake_cg::{
-    ParamExpectation, build_param_expectations, invert_func_remap, remap_jit_overrides,
-    share_roots_has_raw_ids,
+    ParamExpectation, build_param_expectations, invert_func_remap, remap_backend_bundle_opt,
+    remap_jit_overrides, share_roots_has_raw_ids,
 };
 use crate::{CodegenError, OptLevel};
 
@@ -63,6 +63,7 @@ pub struct JitModule {
     stats: OptStats,
     share_plan: SharePlan,
     share_stats: ShareStats,
+    pub(crate) vec_backends: crate::ssa_vec_backends::VecBackendSummary,
     _atoms: Box<AtomTable>,
     _blobs: ConstBlobPool,
 }
@@ -75,7 +76,7 @@ impl JitModule {
         rc_plan: &ModuleRcPlan,
         config: JitConfig,
     ) -> Result<Self, CodegenError> {
-        Self::compile_inner(module, rc_plan, config, None, None)
+        Self::compile_inner(module, rc_plan, config, None, None, None)
     }
 
     /// Compiles `module` with explicit [`ShareRoots`] overriding auto-derived parallel roots.
@@ -85,7 +86,7 @@ impl JitModule {
         config: JitConfig,
         share_roots: &ShareRoots,
     ) -> Result<Self, CodegenError> {
-        Self::compile_inner(module, rc_plan, config, Some(share_roots), None)
+        Self::compile_inner(module, rc_plan, config, Some(share_roots), None, None)
     }
 
     /// Compiles `module` with per-function runtime `@fuel(n)` budgets lowered into
@@ -96,24 +97,28 @@ impl JitModule {
         config: JitConfig,
         fuel_limits: &FuelLimits,
     ) -> Result<Self, CodegenError> {
-        Self::compile_inner(module, rc_plan, config, None, Some(fuel_limits))
+        Self::compile_inner(module, rc_plan, config, None, Some(fuel_limits), None)
     }
 
-    fn compile_inner(
+    pub(crate) fn compile_inner(
         module: &ZirModule,
         rc_plan: &ModuleRcPlan,
         config: JitConfig,
         share_roots: Option<&ShareRoots>,
         fuel_limits: Option<&FuelLimits>,
+        backends: Option<&crate::ssa_vec_backends::BackendKernelBundle>,
     ) -> Result<Self, CodegenError> {
-        let mut prep = prepare_jit_inputs(module, rc_plan, config, share_roots, fuel_limits)?;
+        let mut prep =
+            prepare_jit_inputs(module, rc_plan, config, share_roots, fuel_limits, backends)?;
         let eff_share = prep.remapped_share.as_ref().or(share_roots);
         let eff_fuel = prep.remapped_fuel.as_ref().or(fuel_limits);
+        let remapped_b = remap_backend_bundle_opt(prep.prepared.shake_remap(), backends);
         let opts = LowerOpts {
             atoms_ptr: (&raw const *prep.boxed_atoms) as usize as i64,
             share_roots: eff_share,
             strict_share: true,
             fuel_limits: eff_fuel,
+            backends: remapped_b.as_ref().or(backends),
             ..LowerOpts::default()
         };
         let zir = prep
@@ -141,31 +146,26 @@ impl JitModule {
     pub const fn opt_stats(&self) -> OptStats {
         self.stats
     }
-
     /// Returns the count of non-escaping lambdas lowered as zero-alloc stack `FrameCallable`s.
     #[must_use]
     pub const fn frame_callables_lowered(&self) -> usize {
         self.frame_callables_lowered
     }
-
     /// Returns the count of scalar `Theta` loop bodies lowered via `loop_gen` fast path.
     #[must_use]
     pub const fn loop_gen_thetas_lowered(&self) -> usize {
         self.loop_gen_thetas_lowered
     }
-
     /// Returns the verified [`SharePlan`] lowered during compilation.
     #[must_use]
     pub const fn share_plan(&self) -> &SharePlan {
         &self.share_plan
     }
-
     /// Returns summary counters for [`Self::share_plan`].
     #[must_use]
     pub const fn share_stats(&self) -> ShareStats {
         self.share_stats
     }
-
     /// Resolves a unique top-level function's [`FuncId`] by its interned [`SymId`].
     /// Returns `None` if the name is absent or ambiguous across multiple overloads.
     #[must_use]
@@ -330,10 +330,7 @@ impl JitModule {
             }
         }
 
-        let ctx_ptr: *mut RtContext = &raw mut *ctx;
-        let args_ptr: *const Word = args.as_ptr();
-        let args_len = args.len();
-
+        let (ctx_ptr, args_ptr, args_len) = (&raw mut *ctx, args.as_ptr(), args.len());
         // SAFETY: `code_ptr` was produced by `self.jit.get_finalized_function` for
         // a wrapper compiled with `entry_wrapper_sig` (`(*mut RtContext, *const Word, usize) -> Word`);
         // `self.jit`, `self._atoms`, and `self._blobs` remain alive until after the call returns,
@@ -348,8 +345,9 @@ impl JitModule {
         unsafe {
             if self.has_lambdas && contains_closure(ctx, result) {
                 let _ = ctx.heap.dec_rc(result);
-                let msg = "closure value cannot escape JitModule lifetime".to_owned();
-                return Err(CodegenError::Runtime(msg));
+                return Err(CodegenError::Runtime(
+                    "closure value cannot escape JitModule lifetime".to_owned(),
+                ));
             }
         }
         Ok(result)
@@ -413,6 +411,7 @@ fn prepare_jit_inputs<'a>(
     config: JitConfig,
     share_roots: Option<&ShareRoots>,
     fuel_limits: Option<&FuelLimits>,
+    backends: Option<&crate::ssa_vec_backends::BackendKernelBundle>,
 ) -> Result<Box<JitPrep<'a>>, CodegenError> {
     let allow_shake = !share_roots.is_some_and(share_roots_has_raw_ids);
     let prepared = prepare_module_for_codegen_opts(module, rc_plan, allow_shake)?;
@@ -424,9 +423,11 @@ fn prepare_jit_inputs<'a>(
         .map(|f| widen_zir_for_fuel(prepared.zir(), f, config.atoms.fuel_exhausted));
     let zir = widened_zir.as_ref().unwrap_or_else(|| prepared.zir());
     let opt_plan = analyze_module_opts(zir, prepared.rc(), config.enable_proof_opts);
-    let isa = crate::intrinsics::isa_for_module(config.opt_level, false, zir, true)?;
+    let opt = config.opt_level;
+    let isa = crate::ssa_vec_backends::isa_for_module_with_backends(opt, false, zir, backends)?;
     let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
     register_rt_symbols(&mut builder);
+    crate::ffi_call::lower_ssa::register_ffi_rt_symbols(&mut builder);
     let mut jit = Box::new(JITModule::new(builder));
     let rt = declare_rt_symbols(&mut *jit)?;
     Ok(Box::new(JitPrep {
@@ -458,9 +459,11 @@ fn finalize_jit_module(
     let ext_id = |fid: FuncId| inv.as_ref().map_or(fid, |v| v[fid.0 as usize]);
     let entry = zir.entry.map(ext_id);
     let n = zir.funcs.len();
-    let mut wrappers = DenseMap::with_capacity(n);
-    let mut param_modes = DenseMap::with_capacity(n);
-    let mut param_specs = DenseMap::with_capacity(n);
+    let (mut wrappers, mut param_modes, mut param_specs) = (
+        DenseMap::with_capacity(n),
+        DenseMap::with_capacity(n),
+        DenseMap::with_capacity(n),
+    );
     let mut names: FastHashMap<SymId, Option<FuncId>> = FastHashMap::default();
     for (fid, &meta) in lowered.funcs.iter() {
         let ext = ext_id(fid);
@@ -489,6 +492,7 @@ fn finalize_jit_module(
         stats: prep.opt_plan.stats,
         share_plan: lowered.share_plan,
         share_stats: lowered.share_stats,
+        vec_backends: lowered.vec_backends,
         _atoms: prep.boxed_atoms,
         _blobs: lowered.blobs,
     }

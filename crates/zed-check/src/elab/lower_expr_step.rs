@@ -5,17 +5,14 @@ use std::collections::BTreeSet;
 use zed_ds::DenseMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
-use zed_num::{CanonF32, CanonF64};
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{
     AstArena, BinOp, BindTarget, ElseArm as AstElseArm, ExprId, MatchArm as AstMatchArm, Param,
     PatId, StmtId, UnaryOp,
 };
-use zed_types::FloatKind;
 use zed_zir::{
-    ConstVal, EdgeFact, ElseArm as ZirElseArm, FuncId, ModuleBuilder, RegionId, ValueId, ZirModule,
-    ZirType,
+    EdgeFact, ElseArm as ZirElseArm, FuncId, ModuleBuilder, RegionId, ValueId, ZirModule,
 };
 
 use crate::elab::block_elab::TypeFactCache;
@@ -25,10 +22,9 @@ use crate::elab::lower_expr_record::RecordStep;
 use crate::elab::lower_local_decl::LocalFuncStep;
 use crate::elab::lower_r3_ops::R3Step;
 use crate::elab::lower_remap::RemapStep;
-use crate::elab::lower_ty::{parse_rat_lit, unescape_string_lit};
+pub(crate) use crate::elab::lower_ty::{emit_float_lit, emit_int_lit, emit_rat_lit, emit_str_lit};
 use crate::elab::{ArgSource, CaptureScratch, ElabError, build_binder_index};
 use crate::env::TypedUnit;
-use crate::lit::{parse_float_lexeme, parse_int_lexeme};
 
 pub(crate) struct FuncMeta {
     pub(crate) func_id: FuncId,
@@ -271,6 +267,7 @@ pub(crate) enum LowerStep {
     Coll(CollStep),
     Remap(Box<RemapStep>),
     R3(Box<R3Step>),
+    Stream(Box<crate::elab::lower_stream::StreamStep>),
     FinishStringInterp(crate::elab::lower_interp::ZirInterpStep),
     DiscardGuard(Box<crate::elab::lower_discard::DiscardGuardStep>),
     FinishMustConsume(SymId, Span),
@@ -302,6 +299,7 @@ pub(crate) struct ZirLowerer<'a> {
     pub(crate) overload_alias_defs: FastHashSet<DefId>,
     pub(crate) must_consume_seeds: Vec<(ValueId, SymId)>,
     pub(crate) port_states: FastHashMap<(RegionId, SymId), ValueId>,
+    pub(crate) stream_plans: crate::elab::lower_stream::StreamPlanCollector,
     pub(crate) ty_cache: TypeFactCache,
     pub(crate) first_err: Option<ElabError>,
 }
@@ -338,13 +336,16 @@ impl<'a> ZirLowerer<'a> {
             overload_alias_defs: FastHashSet::default(),
             must_consume_seeds: Vec::new(),
             port_states: FastHashMap::default(),
+            stream_plans: crate::elab::lower_stream::StreamPlanCollector::default(),
             ty_cache: TypeFactCache::new(),
             first_err: None,
         }
     }
 
     pub(crate) fn finish(self) -> (ZirModule, DenseMap<DefId, FuncId>) {
-        (self.builder.finish(), self.func_ids)
+        let mut module = self.builder.finish();
+        self.stream_plans.flush_into(&mut module);
+        (module, self.func_ids)
     }
 
     pub(crate) fn expr_fact(&mut self, eid: ExprId) -> EdgeFact {
@@ -365,22 +366,8 @@ impl<'a> ZirLowerer<'a> {
     }
 
     pub(crate) fn rollback_scope(&mut self, mark: ScopeMark) {
-        while self.def_undo.len() > mark.def_undo_len {
-            if let Some((def_id, prev)) = self.def_undo.pop() {
-                let _ = match prev {
-                    Some(v) => self.def_values.insert(def_id, v),
-                    None => self.def_values.remove(&def_id),
-                };
-            }
-        }
-        while self.sym_undo.len() > mark.sym_undo_len {
-            if let Some((sym, prev)) = self.sym_undo.pop() {
-                let _ = match prev {
-                    Some(d) => self.scope_syms.insert(sym, d),
-                    None => self.scope_syms.remove(&sym),
-                };
-            }
-        }
+        rollback_map(&mut self.def_values, &mut self.def_undo, mark.def_undo_len);
+        rollback_map(&mut self.scope_syms, &mut self.sym_undo, mark.sym_undo_len);
     }
 
     pub(crate) fn bind_local(&mut self, def_id: DefId, sym: Option<SymId>, val: ValueId) {
@@ -389,6 +376,20 @@ impl<'a> ZirLowerer<'a> {
         if let Some(s) = sym {
             let prev_s = self.scope_syms.insert(s, def_id);
             self.sym_undo.push((s, prev_s));
+        }
+    }
+}
+
+fn rollback_map<K: Eq + std::hash::Hash, V>(
+    map: &mut FastHashMap<K, V>,
+    undo: &mut Vec<(K, Option<V>)>,
+    target: usize,
+) {
+    for (k, prev) in undo.drain(target..).rev() {
+        if let Some(v) = prev {
+            map.insert(k, v);
+        } else {
+            map.remove(&k);
         }
     }
 }
@@ -402,81 +403,12 @@ pub(crate) fn drain_vals(vals: &mut Vec<ValueId>, count: usize) -> Vec<ValueId> 
     vals.drain(start..).collect()
 }
 
-pub(crate) fn emit_int_lit(
-    ctx: &mut ZirLowerer<'_>,
-    sym: SymId,
-    fact: EdgeFact,
-    span: Span,
-    vals: &mut Vec<ValueId>,
-) -> Result<(), ElabError> {
-    let raw = ctx.interner.resolve(sym).unwrap_or("");
-    let n = parse_int_lexeme(raw, false).ok_or(ElabError::InvalidLiteral { kind: "int", span })?;
-    let v = ctx.emit_const(ctx.cur_region, ConstVal::Int(n), fact, span);
-    vals.push(v);
-    Ok(())
-}
-
-pub(crate) fn emit_rat_lit(
-    ctx: &mut ZirLowerer<'_>,
-    sym: SymId,
-    fact: EdgeFact,
-    span: Span,
-    vals: &mut Vec<ValueId>,
-) -> Result<(), ElabError> {
-    let raw = ctx.interner.resolve(sym).unwrap_or("");
-    let r = parse_rat_lit(raw).ok_or(ElabError::InvalidLiteral { kind: "rat", span })?;
-    let v = ctx.emit_const(ctx.cur_region, ConstVal::Rat(r), fact, span);
-    vals.push(v);
-    Ok(())
-}
-
-pub(crate) fn emit_float_lit(
-    ctx: &mut ZirLowerer<'_>,
-    sym: SymId,
-    fact: EdgeFact,
-    span: Span,
-    vals: &mut Vec<ValueId>,
-) -> Result<(), ElabError> {
-    let raw = ctx.interner.resolve(sym).unwrap_or("");
-    let err = |kind| ElabError::InvalidLiteral { kind, span };
-    let (val, kind) = parse_float_lexeme(raw, false).ok_or_else(|| err("float"))?;
-    let c = match kind {
-        FloatKind::F64 => ConstVal::F64(CanonF64::new(val)),
-        FloatKind::F32 | FloatKind::F16 | FloatKind::Bf16 => {
-            ConstVal::F32(CanonF32::new(val as f32))
-        }
-    };
-    vals.push(ctx.emit_const(ctx.cur_region, c, fact, span));
-    Ok(())
-}
-
-pub(crate) fn emit_str_lit(
-    ctx: &mut ZirLowerer<'_>,
-    sym: SymId,
-    fact: EdgeFact,
-    span: Span,
-    vals: &mut Vec<ValueId>,
-) -> Result<(), ElabError> {
-    let raw = ctx.interner.resolve(sym).unwrap_or("");
-    let text = unescape_string_lit(raw).ok_or(ElabError::InvalidLiteral {
-        kind: "string",
-        span,
-    })?;
-    let c = if fact.ty == ZirType::Bytes {
-        ConstVal::Bytes(text.into_bytes())
-    } else {
-        ConstVal::Str(text)
-    };
-    vals.push(ctx.emit_const(ctx.cur_region, c, fact, span));
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::check_module_source;
     use zed_span::FileId;
-    use zed_zir::RegionKind;
+    use zed_zir::{RegionKind, ZirType};
 
     #[test]
     fn literal_emitters_and_scope_rollback_cover_bytes_and_invalid_lits() {

@@ -35,6 +35,12 @@ pub(crate) fn query_workspace_file(
     mode: &QueryMode,
 ) -> Result<QueryOutput, DriverError> {
     let label = path.display().to_string();
+    if matches!(
+        mode,
+        QueryMode::TypeSig { .. } | QueryMode::ByHash(_) | QueryMode::Duplicates
+    ) {
+        return crate::agent_query::query_source(&label, source, mode);
+    }
     let (ws, span_map) = compile_workspace_file_mapped(path, PackageConfig::default())?;
     let (Some(loaded), Some(unit), Some(map)) = (
         ws.workspace.as_ref(),
@@ -89,6 +95,9 @@ pub(crate) fn query_workspace_file(
             None,
             collect_ws_port_hits(&wctx, port),
         ),
+        QueryMode::TypeSig { .. } | QueryMode::ByHash(_) | QueryMode::Duplicates => {
+            return crate::agent_query::query_source(&label, source, mode);
+        }
     };
     Ok(QueryOutput {
         file: label,

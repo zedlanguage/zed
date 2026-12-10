@@ -27,6 +27,8 @@ pub mod idempotent;
 pub mod idempotent_ast;
 pub mod idempotent_ops;
 pub mod idempotent_plan;
+pub mod idempotent_wire;
+mod memoized;
 mod par_bool_diag;
 mod params;
 mod port_policy;
@@ -49,17 +51,21 @@ pub use self::cryptosafe::{
 };
 pub use self::dead_branch::{DeadBranchEntry, DeadBranchReason, DeadBranchTable};
 pub use self::facts::{EffectFact, FactSummary};
+pub use self::graph::analyze_unit_effects;
 pub use self::idempotent::{
     IdempotencyReason, IdempotentWriteSummary, WriteIdempotency, compose_effect_sequence,
 };
 pub use self::idempotent_ast::analyze_unit_idempotent_writes;
+pub use self::memoized::{E_MEMOIZED_CRYPTOSAFE, E_MEMOIZED_IMPURE, decl_has_memoized_annot};
 
 pub(crate) use self::dead_branch::{
     expr_type_contradicts_pol, is_else_arm_dead, record_pruned_if_branch,
     record_pruned_if_else_branch,
 };
 pub(crate) use self::demand_cone::check_unit_demand_cones;
-pub(crate) use self::direct::{is_builtin_or_unresolved_callee, is_builtin_write_sink_name};
+pub(crate) use self::direct::{
+    is_builtin_or_unresolved_callee, is_builtin_void_sink_name, is_builtin_write_sink_name,
+};
 pub(crate) use self::par_bool_diag::finish_par_bool;
 pub(crate) use self::walk::{push_non_block_children, push_stmt_body_exprs};
 
@@ -71,15 +77,12 @@ pub(crate) fn infer_unit_effects(
     interner: &Interner,
 ) {
     graph::infer_unit_effects(env, ast, top_decls, resolved, interner);
-    env.effects.def_idempotency = idempotent_ast::analyze_unit_idempotent_writes(
-        ast,
-        top_decls,
-        resolved,
-        &env.effects,
-        interner,
-    );
+    let idemp = analyze_unit_idempotent_writes(ast, top_decls, resolved, &env.effects, interner);
+    env.effects.def_idempotency = idemp;
+    idempotent_wire::check_unit_idempotent_contracts(env, ast, top_decls, resolved, interner);
     cryptosafe::check_cryptosafe_int_width(env, ast, top_decls, resolved, interner);
     cryptosafe::check_cryptosafe_secret_leaks(env, ast, top_decls, resolved, interner);
+    memoized::check_memoized_decls(env, ast, top_decls, resolved, interner);
 }
 
 static PURE_IDEMPOTENT_SUMMARY: IdempotentWriteSummary = IdempotentWriteSummary::pure();
@@ -471,30 +474,14 @@ impl TypedUnit {
     pub fn def_idempotent_write(&self, def: DefId) -> bool {
         self.effects.def_idempotent_write(def)
     }
-
     /// Returns the inferred [`IdempotentWriteSummary`] for `def` in `O(1)`.
     #[must_use]
     pub fn def_idempotency_summary(&self, def: DefId) -> &IdempotentWriteSummary {
         self.effects.def_idempotency_summary(def)
     }
-
     /// Returns the unit-wide [`DeadBranchTable`] (`design/05-02 §2.5`).
     #[must_use]
     pub fn dead_branches(&self) -> &DeadBranchTable {
         self.effects.dead_branches()
     }
-}
-
-/// Runs standalone `O(|AST| + V + E)` external-effect inference on a parsed and
-/// resolved unit (reused by both `check_unit` and unit scaling benchmarks).
-#[must_use]
-pub fn analyze_unit_effects(
-    ast: &AstArena,
-    top_decls: &[DeclId],
-    resolved: &ResolvedUnit,
-    interner: &mut Interner,
-) -> EffectTable {
-    let mut env = TypeEnv::new(resolved, interner);
-    infer_unit_effects(&mut env, ast, top_decls, resolved, interner);
-    env.effects
 }

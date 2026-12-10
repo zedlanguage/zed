@@ -107,6 +107,7 @@ pub fn elaborate_unit_checked_with_roots(
     validate_module(&module)?;
     let mut mc_decls = collect_unit_must_consume_decls(ast, top_decls, interner);
     mc_decls.extend_from_slice(extra_must_consume);
+    append_builtin_store_txn_must_consume(&mut mc_decls, &mc_seeds, interner);
     verify_module_must_consume(&mut module, &mc_decls, &mc_seeds)?;
     let rc_plan = plan_module_rc(&module)?;
     apply_alias_facts(&mut module, &rc_plan);
@@ -119,6 +120,35 @@ pub fn elaborate_unit_checked_with_roots(
         kernel,
         func_ids,
     })
+}
+
+fn append_builtin_store_txn_must_consume(
+    mc_decls: &mut Vec<MustConsumeDecl>,
+    mc_seeds: &[(ValueId, SymId)],
+    interner: &Interner,
+) {
+    let Some(tag) = interner.get("StoreTxn") else {
+        return;
+    };
+    if !mc_seeds.iter().any(|&(_, t)| t == tag) || mc_decls.iter().any(|d| d.resource_tag == tag) {
+        return;
+    }
+    let mut consumers = Vec::with_capacity(2);
+    if let Some(c) = interner.get("storeCommit") {
+        consumers.push(c);
+    }
+    if let Some(r) = interner.get("storeRollback") {
+        consumers.push(r);
+    }
+    mc_decls.push(MustConsumeDecl {
+        resource_tag: tag,
+        consumers,
+        else_msg:
+            "StoreTxn must be explicitly consumed by `storeCommit` or `storeRollback` before scope exit"
+                .to_owned(),
+        on_abort: interner.get("storeRollback"),
+        decl_span: zed_span::Span::synthetic(),
+    });
 }
 
 fn verify_module_must_consume(

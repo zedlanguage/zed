@@ -145,6 +145,7 @@ fn assert_aot_jit_kernel_parity(
             emit_main: true,
             stack_limit,
             port_caps: PortCaps::default(),
+            main_limits: zed_rt::MainLimits::unbounded(),
             output_mode: AotOutputMode::PrintResult,
             comp_dir: "/workspace".to_owned(),
             module_name: tag.to_owned(),

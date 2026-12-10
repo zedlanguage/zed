@@ -197,6 +197,7 @@ fn collect_generator_children(term: &Term, out: &mut Vec<TermId>) {
             }
             out.push(*value);
         }
+        Term::Port(PortOp::Sync { args, .. }) => out.push(*args),
         _ => {}
     }
 }

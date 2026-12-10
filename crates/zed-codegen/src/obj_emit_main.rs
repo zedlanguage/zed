@@ -12,11 +12,13 @@ use zed_span::Span;
 use zed_zir::{FuncId, ModuleRcPlan, OwnershipMode, ZirModule};
 
 use crate::CodegenError;
-use crate::abi_map::{aot_run_sig, make_sig};
+use crate::abi_map::{AtomTable, aot_run_sig, make_sig};
+use crate::dwarf5::{DwarfSummary, emit_dwarf5_sections_with_cfi};
 use crate::obj_emit::{AotConfig, decode_port_caps, encode_port_caps};
 use crate::rt_cli::{AotCliSpec, encode_output_mode_and_reclaim};
 use crate::ssa_entry::extract_compiled_debug;
 use crate::ssa_lower::FuncDebugInfo;
+use zed_span::SourceMap;
 
 /// Builds an [`AotCliSpec`] when `entry_fid` takes `1` parameter (`main(m: MainArgs)`),
 /// or `None` for 0-argument `main()` (and other arities).
@@ -47,7 +49,10 @@ pub(crate) fn build_aot_cli_spec(
     })
 }
 
-fn encode_grant_table(caps: &zed_rt::PortCaps) -> Result<Vec<u8>, CodegenError> {
+fn encode_grant_table(
+    caps: &zed_rt::PortCaps,
+    limits: &zed_rt::MainLimits,
+) -> Result<Vec<u8>, CodegenError> {
     let mut bytes = Vec::new();
     for (tag, names) in [
         (b'r', &caps.read_paths),
@@ -67,8 +72,44 @@ fn encode_grant_table(caps: &zed_rt::PortCaps) -> Result<Vec<u8>, CodegenError> 
         }
         bytes.push(0);
     }
+    for (tag, grants) in [(b'c', &caps.net_connect), (b'l', &caps.net_listen)] {
+        for grant in grants {
+            zed_rt::port_net::PortRange::new(grant.ports.start, grant.ports.end)
+                .map_err(|_| CodegenError::UnencodableCaps)?;
+            bytes.push(tag);
+            append_grant_string(&mut bytes, &grant.host.encode_str())?;
+            bytes.extend_from_slice(&grant.ports.start.to_le_bytes());
+            bytes.extend_from_slice(&grant.ports.end.to_le_bytes());
+        }
+    }
+    let norm_limits = zed_rt::MainLimits {
+        max_steps: limits.max_steps,
+        max_wall_ns: limits.max_wall_ns,
+        max_heap_bytes: limits.max_heap_bytes,
+        max_stack_depth: None,
+    };
+    if norm_limits.max_steps.is_some()
+        || norm_limits.max_wall_ns.is_some()
+        || norm_limits.max_heap_bytes.is_some()
+    {
+        if norm_limits.max_steps == Some(u64::MAX)
+            || norm_limits.max_wall_ns == Some(u64::MAX)
+            || norm_limits.max_heap_bytes == Some(usize::MAX)
+        {
+            return Err(CodegenError::UnencodableCaps);
+        }
+        bytes.push(b'M');
+        bytes.extend_from_slice(&norm_limits.max_steps.unwrap_or(u64::MAX).to_le_bytes());
+        bytes.extend_from_slice(&norm_limits.max_wall_ns.unwrap_or(u64::MAX).to_le_bytes());
+        let heap = norm_limits.max_heap_bytes.map_or(u64::MAX, |v| v as u64);
+        bytes.extend_from_slice(&heap.to_le_bytes());
+    }
     let base = decode_port_caps(encode_port_caps(caps));
-    if crate::rt_cli::decode_grant_table(base, &bytes).as_ref() != Some(caps) {
+    let Some((decoded_caps, decoded_limits)) = crate::rt_cli::decode_grant_table(base, &bytes)
+    else {
+        return Err(CodegenError::UnencodableCaps);
+    };
+    if &decoded_caps != caps || decoded_limits != norm_limits {
         return Err(CodegenError::UnencodableCaps);
     }
     Ok(bytes)
@@ -92,8 +133,9 @@ pub(crate) fn emit_main_shim<M: Module>(
     cli_spec: Option<AotCliSpec>,
     config: &AotConfig,
     exit_reclaim: ExitReclaimPolicy,
+    has_foreign_imports: bool,
 ) -> Result<Option<FuncDebugInfo>, CodegenError> {
-    let grants = encode_grant_table(&config.port_caps)?;
+    let grants = encode_grant_table(&config.port_caps, &config.main_limits)?;
     let spec_did = if cli_spec.is_some() || !grants.is_empty() {
         let mut spec = cli_spec.unwrap_or(AotCliSpec {
             entry_arity: 0,
@@ -118,8 +160,8 @@ pub(crate) fn emit_main_shim<M: Module>(
         None
     };
     let run_sig = aot_run_sig(obj_mod);
-    // Keep the extended grant decoder out of executables with only scalar grants.
-    let runner = if grants.is_empty() {
+    // Keep extended grant decoding, full StdPortHost, and FFI isolate worker out of scalar binaries.
+    let runner = if grants.is_empty() && !config.port_caps.log && !has_foreign_imports {
         "zed_aot_run_scalar"
     } else {
         "zed_aot_run"
@@ -187,9 +229,11 @@ fn build_main_shim_ir<M: Module>(
     let wrap_ref = obj_mod.declare_func_in_func(entry_wrapper, builder.func);
     let run_ref = obj_mod.declare_func_in_func(run_id, builder.func);
     let entry_addr = builder.ins().func_addr(types::I64, wrap_ref);
-    let stack_v = builder
-        .ins()
-        .iconst(types::I32, i64::from(config.stack_limit));
+    let eff_stack = config
+        .main_limits
+        .max_stack_depth
+        .unwrap_or(config.stack_limit);
+    let stack_v = builder.ins().iconst(types::I32, i64::from(eff_stack));
     let caps_v = builder
         .ins()
         .iconst(types::I32, i64::from(encode_port_caps(&config.port_caps)));
@@ -211,4 +255,41 @@ fn build_main_shim_ir<M: Module>(
     let code = builder.inst_results(call)[0];
     builder.ins().return_(&[code]);
     builder.finalize(target_cfg);
+}
+
+pub(crate) fn emit_dwarf_if_enabled(
+    product: &mut cranelift_object::ObjectProduct,
+    debug_funcs: &[FuncDebugInfo],
+    sources: Option<&SourceMap>,
+    config: &AotConfig,
+    cie: Option<gimli::write::CommonInformationEntry>,
+    unwinds: &zed_hash::FastHashMap<
+        cranelift_module::FuncId,
+        cranelift_codegen::isa::unwind::systemv::UnwindInfo,
+    >,
+) -> Result<DwarfSummary, CodegenError> {
+    if !config.emit_dwarf {
+        return Ok(DwarfSummary::default());
+    }
+    emit_dwarf5_sections_with_cfi(
+        product,
+        debug_funcs,
+        sources,
+        &config.comp_dir,
+        &config.module_name,
+        cie,
+        unwinds,
+    )
+}
+
+pub(crate) fn define_atoms_rodata<M: Module>(
+    obj_mod: &mut M,
+    atoms: AtomTable,
+) -> Result<cranelift_module::DataId, CodegenError> {
+    let atoms_did = obj_mod.declare_data("zed_atoms_table", Linkage::Local, false, false)?;
+    let mut atoms_desc = DataDescription::new();
+    atoms_desc.set_align(std::mem::align_of::<AtomTable>() as u64);
+    atoms_desc.define(atoms.to_le_bytes().to_vec().into_boxed_slice());
+    obj_mod.define_data(atoms_did, &atoms_desc)?;
+    Ok(atoms_did)
 }

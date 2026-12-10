@@ -96,29 +96,31 @@ impl WalkCtx<'_> {
                 push_law_scope(params, *body, None, *lspan, work);
             }
         }
+        for (fname, _, mspan) in self
+            .arena
+            .interface_imported_field_bindings(members)
+            .into_iter()
+            .rev()
+        {
+            work.push(Work::BindLocal {
+                target: BindTarget::Name(fname),
+                span: mspan,
+                must_read: false,
+            });
+        }
         for member in members.iter().rev() {
             match member {
-                InterfaceMember::Field {
-                    name: fname,
-                    ty,
-                    span: fspan,
-                } => {
+                InterfaceMember::Field { name, ty, span } => {
                     work.push(Work::BindLocal {
-                        target: BindTarget::Name(*fname),
-                        span: *fspan,
+                        target: BindTarget::Name(*name),
+                        span: *span,
                         must_read: false,
                     });
                     work.push(Work::Type(*ty));
                 }
-                InterfaceMember::Import {
-                    path,
-                    args,
-                    span: mspan,
-                } => {
-                    for arg in args.iter().rev() {
-                        work.push(Work::Type(arg.ty));
-                    }
-                    let _ = self.resolve_type_path(path, *mspan);
+                InterfaceMember::Import { path, args, span } => {
+                    args.iter().rev().for_each(|a| work.push(Work::Type(a.ty)));
+                    let _ = self.resolve_type_path(path, *span);
                 }
                 InterfaceMember::Law { .. } => {}
             }

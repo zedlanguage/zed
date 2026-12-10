@@ -46,6 +46,8 @@ pub(super) struct CapNodeMeta {
     pub(super) extra_exprs: Vec<ExprId>,
     pub(super) is_value_bind: bool,
     pub(super) declared_nonblocking: bool,
+    pub(super) declared_pure: bool,
+    pub(super) declared_cryptosafe: bool,
     pub(super) declared_ret_order: OrderLevelFacet,
     pub(super) direct_nb: NonblockingStatus,
     pub(super) direct_caps: Vec<(Capability, Span)>,
@@ -129,7 +131,8 @@ pub fn analyze_unit_order_cap_with_config(
     );
 
     let nb_violations = b.check_nonblocking_contracts(&graph, &summaries);
-    let cap_violations = b.check_capability_policy(&graph, &summaries);
+    let mut cap_violations = b.check_capability_policy(&graph, &summaries);
+    cap_violations.extend(b.check_pmu_forbidden_scopes(&graph, &summaries));
 
     let mut diags = DiagBag::new();
     for d in extra_diags {

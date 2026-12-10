@@ -1,24 +1,22 @@
 //! Multi-unit `check`/`run`/`build` and `pin` subcommand handlers for `zedc` (`R2-03`, `R9-04c`).
 
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use zed_driver::{
-    BuildConfig, CompileConfig, CompiledUnit, DiagFormat, MiddleEndLevel, OptLevel, OracleConfig,
-    PackageConfig, RemarkFilter, RepairSafety, RunConfig, StdPortHost, SyntaxMode, build_aot,
-    compile_source_with_cpu_tiers, compile_workspace_file, entry_arity, fix_plan_workspace,
-    format_word_surface, kernel_to_word, parse_cpu_tiers_flag, parse_max_safety, pin_workspace,
-    render_target_blocker, render_unit_opt_remarks, render_workspace_diagnostics_with_remarks,
-    run_jit_recorded, run_jit_with_cli_args, validate_target_request,
+    BuildConfig, CompileConfig, CompiledUnit, DiagFormat, MiddleEndLevel, NanOriginConfig,
+    OptLevel, OracleConfig, PackageConfig, RemarkFilter, RepairSafety, RuntimePolicy, SyntaxMode,
+    build_aot, compile_source_with_cpu_tiers, compile_workspace_file, default_cli_caps,
+    entry_arity, fix_plan_workspace, format_word_surface, inspect_nan_origin_unit, kernel_to_word,
+    parse_cpu_tiers_flag, parse_max_safety, pin_workspace, render_target_blocker,
+    render_unit_opt_remarks, render_workspace_diagnostics_with_remarks, validate_target_request,
     verify_cli_differential_with_mode, verify_differential_with_mode,
 };
 use zed_rt::RtContext;
 
-use crate::commands::{
-    BuildArgs, CliExitCode, RunArgs, default_cli_caps, read_source, write_bytes,
-};
+use crate::commands::{BuildArgs, RunArgs, read_source};
+use crate::port_cli::{resolve_build_policy, resolve_run_policy, run_with_port_mode};
 
 /// Runs `zedc pin <path> [--check] [--repin]`.
 pub(crate) fn cmd_pin(path: &Path, check: bool, repin: bool) -> Result<String> {
@@ -77,6 +75,7 @@ pub(crate) struct CheckOpts<'a> {
     pub(crate) remarks: Option<&'a str>,
     pub(crate) deny_warnings: bool,
     pub(crate) syntax_mode: SyntaxMode,
+    pub(crate) incremental: bool,
 }
 
 /// Runs `zedc check <file> ...` with multi-unit discovery, grant checking, and pin verification.
@@ -136,6 +135,12 @@ pub(crate) fn cmd_check_pkg(opts: &CheckOpts<'_>) -> Result<String> {
             opts.file.display()
         )
     };
+    let summary = if opts.incremental {
+        let inc = crate::incremental_cmd::run_incremental_check(opts.file, cfg, &ws)?;
+        format!("{summary} [{inc}]")
+    } else {
+        summary
+    };
     if rendered.is_empty() {
         Ok(summary)
     } else {
@@ -157,9 +162,10 @@ pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<Strin
         let unit = ws.compiled.as_mut().context("missing compiled entry")?;
         return run_interp_mode(args, unit);
     }
+    let policy = resolve_run_policy(&ws, args.stack_limit, &args.port);
     let unit = ws.require_compiled()?;
     if args.diff_interp {
-        return run_diff_interp_mode(args, unit, &source);
+        return run_diff_interp_mode(args, unit, &source, &policy);
     }
     if remark_filter.is_enabled() {
         let remarks = render_unit_opt_remarks(
@@ -171,44 +177,9 @@ pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<Strin
         )?;
         eprint!("{remarks}{}", middle_end_line(unit, remark_filter));
     }
-    let caps = default_cli_caps();
-    let run_cfg = RunConfig {
-        stack_limit: args.stack_limit,
-        port_caps: caps.clone(),
-        opt_level: args.opt,
-        enable_proof_opts: args.enable_proof_opts,
-        use_residual: true,
-    };
-    if let Some(log_path) = args.replay_record {
-        let (out, log) = run_jit_recorded(unit, &run_cfg, StdPortHost::new(caps))?;
-        write_bytes(log_path, &log.encode())?;
-        return Ok(out.surface);
-    }
-    let arg0 = args.file.to_string_lossy().into_owned();
-    let mut cli_refs: Vec<&str> = Vec::with_capacity(1 + args.cli_args.len());
-    cli_refs.push(&arg0);
-    for a in args.cli_args {
-        cli_refs.push(a.as_str());
-    }
-    let out = run_jit_with_cli_args(
-        unit,
-        &run_cfg,
-        &cli_refs,
-        Some(Box::new(StdPortHost::new(caps))),
-    )?;
-    if args.debug_nan_origin {
-        report_nan_origin(args.file, &out.run.surface);
-    }
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    if out.cli_entry && out.exit_code != 0 {
-        return Err(CliExitCode((out.exit_code & 0xff) as u8).into());
-    }
-    if out.suppress_return_print {
-        Ok(String::new())
-    } else {
-        Ok(out.run.surface)
-    }
+    run_with_port_mode(unit, args, &policy, |surf| {
+        report_nan_origin(args.file, unit, surf);
+    })
 }
 
 fn run_workspace(
@@ -258,7 +229,7 @@ fn run_interp_mode(args: &RunArgs<'_>, unit: &mut zed_driver::CompiledUnit) -> R
     let surface = format_word_surface(&rt, wref, &unit.interner);
     let _ = rt.heap.release(word);
     if args.debug_nan_origin {
-        report_nan_origin(args.file, &surface);
+        report_nan_origin(args.file, unit, &surface);
     }
     Ok(surface)
 }
@@ -267,13 +238,18 @@ fn run_diff_interp_mode(
     args: &RunArgs<'_>,
     unit: &zed_driver::CompiledUnit,
     source: &str,
+    policy: &RuntimePolicy,
 ) -> Result<String> {
     let ocfg = OracleConfig {
-        stack_limit: args.stack_limit,
+        stack_limit: policy
+            .main_limits
+            .max_stack_depth
+            .unwrap_or(args.stack_limit),
         opt_level: args.opt,
         enable_proof_opts: args.enable_proof_opts,
         strip_aot: true,
-        port_caps: default_cli_caps(),
+        port_caps: policy.port_caps.clone(),
+        main_limits: policy.main_limits,
         ..OracleConfig::default()
     };
     if entry_arity(unit, true) == Some(1) {
@@ -297,7 +273,7 @@ fn run_diff_interp_mode(
     }
     let rep = verify_differential_with_mode("zedc_diff_interp", source, &ocfg, args.syntax_mode)?;
     if args.debug_nan_origin {
-        report_nan_origin(args.file, &rep.kernel_canonical);
+        report_nan_origin(args.file, unit, &rep.kernel_canonical);
     }
     Ok(format!(
         "diff-interp OK: {} (4-way parity verified, aot_bytes={})",
@@ -305,17 +281,16 @@ fn run_diff_interp_mode(
     ))
 }
 
-fn report_nan_origin(file: &Path, value: &str) {
+fn report_nan_origin(file: &Path, unit: &CompiledUnit, value: &str) {
+    let label = file.display().to_string();
+    if let Ok(rep) = inspect_nan_origin_unit(unit, NanOriginConfig::enabled()) {
+        eprintln!("{}", rep.render_plain(&label));
+        return;
+    }
     if value.contains("NaN") {
-        eprintln!(
-            "nan-origin[debug]: detected NaN in `{}` (value={value})",
-            file.display()
-        );
+        eprintln!("nan-origin[debug]: detected NaN in `{label}` (value={value})");
     } else {
-        eprintln!(
-            "nan-origin[debug]: clean finite result in `{}` (0 NaN stages)",
-            file.display()
-        );
+        eprintln!("nan-origin[debug]: clean finite result in `{label}` (0 NaN stages)");
     }
 }
 
@@ -338,7 +313,7 @@ pub(crate) fn cmd_build_pkg(
             bail!("{}", render_target_blocker(&blocker, json));
         }
     }
-    let bcfg = make_build_config(args);
+    let mut bcfg = make_build_config(args);
     let deny_warns = args.deny_warnings || args.strict;
     let diag_fmt = if json {
         DiagFormat::Json
@@ -346,6 +321,9 @@ pub(crate) fn cmd_build_pkg(
         DiagFormat::Plain
     };
     let (built, remarks) = if let Some(tier_spec) = args.cpu_tiers {
+        if eff_target == Some("c-library") {
+            bail!("conflicting flags: `--cpu-tiers` cannot be combined with `--c-library`");
+        }
         build_cpu_tiers_pkg(args, tier_spec, &bcfg, remark_filter, deny_warns, diag_fmt)?
     } else {
         let cfg = PackageConfig {
@@ -361,8 +339,23 @@ pub(crate) fn cmd_build_pkg(
         if deny_warns && ws.diagnostics.warning_count() > 0 {
             bail!("{}", ws.render_diagnostics(diag_fmt));
         }
+        let policy = resolve_build_policy(&ws, args.stack_limit);
+        bcfg.port_caps = policy.port_caps;
+        bcfg.main_limits = policy.main_limits;
+        bcfg.stack_limit = policy
+            .main_limits
+            .max_stack_depth
+            .unwrap_or(args.stack_limit);
         let unit = ws.require_compiled()?;
         let remarks = build_remarks(unit, bcfg.opt_level, bcfg.enable_proof_opts, remark_filter)?;
+        if eff_target == Some("c-library") {
+            let out = crate::abi_and_proof::cmd_build_c_library(unit, args, json)?;
+            return if remarks.is_empty() || json {
+                Ok(out)
+            } else {
+                Ok(format!("{}\n{out}", remarks.trim_end_matches('\n')))
+            };
+        }
         (build_aot(unit, &bcfg)?, remarks)
     };
     let summary = format!(
@@ -382,17 +375,9 @@ pub(crate) fn cmd_build_pkg(
 fn make_build_config(args: &BuildArgs<'_>) -> BuildConfig {
     let mut bcfg = BuildConfig::new(args.output);
     bcfg.strip = if args.debug { false } else { args.strip };
-    bcfg.emit_dwarf = if args.debug || args.debug_info {
-        true
-    } else {
-        args.emit_dwarf
-    };
+    bcfg.emit_dwarf = args.debug || args.debug_info || args.emit_dwarf;
     bcfg.opt_level = if args.debug { OptLevel::Fast } else { args.opt };
-    bcfg.enable_proof_opts = if args.debug {
-        false
-    } else {
-        args.enable_proof_opts
-    };
+    bcfg.enable_proof_opts = !args.debug && args.enable_proof_opts;
     bcfg.stack_limit = args.stack_limit;
     bcfg.port_caps = default_cli_caps();
     bcfg.output_mode = args.output_mode;
@@ -441,7 +426,9 @@ fn build_remarks(
 /// Renders the middle-end counter line shown with `--remarks=all|opt`.
 fn middle_end_line(unit: &CompiledUnit, filter: RemarkFilter) -> String {
     match (filter, unit.middle_end) {
-        (RemarkFilter::All | RemarkFilter::Opt, Some(report)) => format!("{report}\n"),
+        (RemarkFilter::All | RemarkFilter::Opt | RemarkFilter::Reactive, Some(report)) => {
+            format!("{report}\n")
+        }
         _ => String::new(),
     }
 }

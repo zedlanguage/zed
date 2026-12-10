@@ -1,0 +1,150 @@
+//! Safe binary `ZFFI` descriptor decoder and library candidate path resolver
+//! shared by direct and isolated `@foreign` runtime dispatch (`R7-03a/foreign-call`).
+
+#![forbid(unsafe_code)]
+
+/// Decoded binary FFI call descriptor emitted into `.rodata` by `zed-codegen`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedFfiDesc {
+    /// `true` when `@foreign(..., isolate: true)`.
+    pub isolated: bool,
+    /// `true` when return registers a linear `mustConsume` handle.
+    pub ret_must_consume: bool,
+    /// Return `ZirFfiPrim` wire tag (`0..=17`).
+    pub ret_prim: u8,
+    /// Interned `#lost` atom ID (`u32::MAX` if absent).
+    pub lost_atom: u32,
+    /// Interned `#signal` atom ID (`u32::MAX` if absent).
+    pub signal_atom: u32,
+    /// Interned `#exit` atom ID (`u32::MAX` if absent).
+    pub exit_atom: u32,
+    /// Interned `#none` atom ID (`u32::MAX` if absent).
+    pub none_atom: u32,
+    /// Parameter wire tags (`0..=17`).
+    pub param_prims: Vec<u8>,
+    /// Per-parameter `with consumes()` linear consumption flags.
+    pub param_consumes: Vec<bool>,
+    /// Target native library name or path.
+    pub library: String,
+    /// Target native C symbol name.
+    pub symbol: String,
+    /// Optional C release/abort finalizer symbol name.
+    pub release_symbol: Option<String>,
+}
+
+/// Parses a binary `ZFFI` call descriptor emitted by `zed-codegen`.
+#[must_use]
+pub fn decode_ffi_desc(bytes: &[u8]) -> Option<DecodedFfiDesc> {
+    if bytes.len() < 24 || &bytes[0..4] != b"ZFFI" {
+        return None;
+    }
+    let flags = bytes[4];
+    let ret_prim = bytes[5];
+    let arity = usize::from(bytes[6]);
+    let lost_atom = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let signal_atom = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+    let exit_atom = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+    let none_atom = u32::from_le_bytes(bytes[20..24].try_into().ok()?);
+    let mut pos = 24usize;
+    if bytes.len() < pos + arity * 2 {
+        return None;
+    }
+    let param_prims = bytes[pos..pos + arity].to_vec();
+    pos += arity;
+    let param_consumes = bytes[pos..pos + arity].iter().map(|&b| b != 0).collect();
+    pos += arity;
+    let library = read_u16_str(bytes, &mut pos)?;
+    let symbol = read_u16_str(bytes, &mut pos)?;
+    let rel = read_u16_str(bytes, &mut pos)?;
+    Some(DecodedFfiDesc {
+        isolated: (flags & 1) != 0,
+        ret_must_consume: (flags & 2) != 0,
+        ret_prim,
+        lost_atom,
+        signal_atom,
+        exit_atom,
+        none_atom,
+        param_prims,
+        param_consumes,
+        library,
+        symbol,
+        release_symbol: (!rel.is_empty()).then_some(rel),
+    })
+}
+
+fn read_u16_str(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    if bytes.len() < *pos + 2 {
+        return None;
+    }
+    let len = usize::from(u16::from_le_bytes([bytes[*pos], bytes[*pos + 1]]));
+    *pos += 2;
+    if bytes.len() < *pos + len {
+        return None;
+    }
+    let s = std::str::from_utf8(&bytes[*pos..*pos + len])
+        .ok()?
+        .to_owned();
+    *pos += len;
+    Some(s)
+}
+
+/// Resolves candidate shared-library file paths for a logical `@foreign` library token.
+#[must_use]
+pub fn candidate_library_paths(library: &str) -> Vec<String> {
+    let extra = std::env::var("ZED_FFI_LIB_PATH").ok();
+    candidate_library_paths_with(library, extra.as_deref())
+}
+
+/// Resolves candidate shared-library file paths using an optional colon-delimited search path.
+#[doc(hidden)]
+#[must_use]
+pub fn candidate_library_paths_with(library: &str, extra_dirs: Option<&str>) -> Vec<String> {
+    if library.contains('/') {
+        return vec![library.to_owned()];
+    }
+    let mut out = Vec::new();
+    match library {
+        "c" | "libc" => out.push("libc.so.6".to_owned()),
+        "m" | "libm" => out.push("libm.so.6".to_owned()),
+        other => {
+            let mut names = vec![other.to_owned()];
+            if !other.ends_with(".so") && !other.contains(".so.") {
+                if !other.starts_with("lib") {
+                    names.push(format!("lib{other}.so"));
+                }
+                names.push(format!("{other}.so"));
+            }
+            if let Some(extra) = extra_dirs {
+                for dir in extra.split(':').filter(|d| !d.is_empty()) {
+                    for n in &names {
+                        out.push(format!("{dir}/{n}"));
+                    }
+                }
+            }
+            out.extend(names);
+        }
+    }
+    out
+}
+
+/// Derives a safe path-free identifier token for `IsolateConfig::library`.
+#[must_use]
+pub(crate) fn logical_library_token(library: &str) -> String {
+    let base = std::path::Path::new(library)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(library);
+    let mut tok = String::with_capacity(base.len());
+    for ch in base.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '+') {
+            tok.push(ch);
+        } else {
+            tok.push('_');
+        }
+    }
+    if tok.is_empty() || tok == "." || tok.contains("..") {
+        "foreign_lib".to_owned()
+    } else {
+        tok
+    }
+}

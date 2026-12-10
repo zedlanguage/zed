@@ -404,7 +404,9 @@ pub(crate) fn define_top_function<M: Module>(
     meta: FuncMeta,
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), CodegenError> {
-    if crate::intrinsics_emit::try_define_tier_dispatcher(mctx, meta, fb_ctx)? {
+    if crate::intrinsics_emit::try_define_tier_dispatcher(mctx, meta, fb_ctx)?
+        || crate::ffi_call::lower_ssa::try_define_foreign_stub(mctx, meta, fb_ctx)?
+    {
         return Ok(());
     }
     let param_vids: Vec<ValueId> = mctx

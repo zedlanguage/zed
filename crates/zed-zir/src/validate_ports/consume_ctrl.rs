@@ -123,6 +123,7 @@ pub(super) fn check_gamma(
     violations: &mut Vec<ConsumeViolation>,
 ) {
     let brs = ctx.m.gamma_branches(branches).unwrap_or(&[]);
+    let bubble_guard = crate::port_ops::atom_bubble_guarded_val(ctx.m, site.nid, brs);
     let mut br_consumed: Vec<FastHashSet<ValueId>> = Vec::with_capacity(brs.len());
     let mut br_returned: Vec<FastHashSet<ValueId>> = Vec::with_capacity(brs.len());
     for &br in brs {
@@ -131,15 +132,23 @@ pub(super) fn check_gamma(
         br_consumed.push(cset);
         br_returned.push(rset);
     }
+    if let Some(guarded) = bubble_guard {
+        br_returned[1].remove(&guarded);
+        if br_consumed[0].contains(&guarded) {
+            br_consumed[1].insert(guarded);
+        }
+    }
     let mut all_moved = merge_gamma_branch_sets(ctx, site, br_consumed, violations);
     let union_returned = merge_gamma_branch_sets(ctx, site, br_returned, violations);
     if let Some(&first_br) = brs.first() {
         let first_slots = &summaries[first_br.index()].ret_slot_specs;
         let first_vals = &ctx.m.regions.as_slice()[first_br.index()].results;
-        for &br in &brs[1..] {
-            let slots = &summaries[br.index()].ret_slot_specs;
-            let vals = &ctx.m.regions.as_slice()[br.index()].results;
-            check_slot_agreement(ctx, site, first_slots, slots, first_vals, vals, violations);
+        if bubble_guard.is_none() {
+            for &br in &brs[1..] {
+                let slots = &summaries[br.index()].ret_slot_specs;
+                let vals = &ctx.m.regions.as_slice()[br.index()].results;
+                check_slot_agreement(ctx, site, first_slots, slots, first_vals, vals, violations);
+            }
         }
         let outs = ctx.m.node_outputs(site.nid).unwrap_or(&[]);
         let fb = fwd.first().copied().unwrap_or(ValueId(0));

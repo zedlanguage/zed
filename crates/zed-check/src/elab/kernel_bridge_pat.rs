@@ -361,6 +361,7 @@ fn lower_kpatterns(
                 payload,
             }])
         }
+        Pat::Tuple(items) if items.is_empty() => Ok(vec![KPattern::Lit(Value::Unit)]),
         Pat::Tuple(items) => Ok(vec![KPattern::Tuple(lower_kpat_list(ctx, items, span)?)]),
         _ => Err(ElabError::UnsupportedExpr {
             kind: "unsupported match pattern",

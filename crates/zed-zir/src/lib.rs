@@ -43,6 +43,8 @@ mod ddg_validate;
 pub mod error;
 /// Explicit edge facts ([`EdgeFact`], [`ZirType`], [`DomainSummary`], [`AliasClass`], [`Purity`], [`CostHint`]).
 pub mod facts;
+/// Side-table metadata for `@foreign` native/isolated imports and `@export("c")` exports (`R7-03a`).
+pub mod ffi_meta;
 /// ZIR frame-window planning, validation, α-invariant hashing, binary codec, lowering, and parity evaluation (`R4-01b/frame-ring`).
 pub mod frames;
 mod frames_codec;
@@ -104,6 +106,8 @@ mod patch_lower_rank;
 mod patch_lower_seq;
 mod patch_lower_seq_loops;
 mod patch_validate;
+/// Canonical `PortOp::Sync` sub-operation codes for capability ports, `StoreTxn`, and resilience policies.
+pub mod port_ops;
 /// Human-readable pretty-printer, summary formatter, and round-trip parser facade.
 pub mod pretty;
 mod prim_meta;
@@ -224,6 +228,7 @@ pub use facts::{
     AliasClass, Congruence, CostHint, DomainSummary, EdgeFact, FactAddress, IntInterval, Purity,
     ValueRepr, ZirType,
 };
+pub use ffi_meta::{ZirCExport, ZirFfiPrim, ZirForeignImport};
 pub use frames::{
     FRAME_CODEC_MAGIC, FRAME_CODEC_VERSION, FRAME_LOWER_HASH_TAG, FRAME_PLAN_HASH_TAG,
     FrameAccessKind, FrameAccessSite, FrameBoundsProof, FrameEvalInput, FrameEvalResult,

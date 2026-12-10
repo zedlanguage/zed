@@ -15,6 +15,7 @@ use zed_driver::{
 };
 
 use crate::cover_and_ports::{CoverArgs, PortsArgs, cmd_cover, cmd_ports};
+use crate::mcp_patch_rpc::{McpPatchSession, handle_mcp_patch_apply};
 
 /// CLI arguments for `zedc mcp`.
 #[derive(Debug, Args)]
@@ -77,6 +78,7 @@ pub(crate) fn serve_mcp_io(
 ) -> Result<usize> {
     let mut handled = 0usize;
     let mut line = String::new();
+    let mut patch_session = McpPatchSession::new();
     loop {
         line.clear();
         let n = reader.read_line(&mut line)?;
@@ -87,7 +89,7 @@ pub(crate) fn serve_mcp_io(
         if trimmed.is_empty() {
             continue;
         }
-        let resp = handle_mcp_request(trimmed);
+        let resp = handle_mcp_request(trimmed, &mut patch_session);
         writeln!(writer, "{resp}")?;
         writer.flush()?;
         handled += 1;
@@ -111,7 +113,7 @@ fn write_rpc_id(w: &mut JsonWriter, id: &JsonRpcId) {
     }
 }
 
-fn handle_mcp_request(req: &str) -> String {
+fn handle_mcp_request(req: &str, patch_session: &mut McpPatchSession) -> String {
     let id = extract_json_id(req);
     let method = extract_json_str(req, "method").unwrap_or_default();
     match method.as_str() {
@@ -135,7 +137,7 @@ fn handle_mcp_request(req: &str) -> String {
             write_rpc_id(&mut w, &id);
             w.begin_field_obj("result");
             w.begin_field_arr("tools");
-            for name in ["dev", "explain", "skills", "ports", "cover"] {
+            for name in ["dev", "explain", "skills", "ports", "cover", "patch_apply"] {
                 w.str_val(name);
             }
             w.end_arr();
@@ -143,12 +145,12 @@ fn handle_mcp_request(req: &str) -> String {
             w.end_obj();
             w.finish()
         }
-        "tools/call" => dispatch_mcp_tool(&id, req),
+        "tools/call" => dispatch_mcp_tool(&id, req, patch_session),
         _ => json_rpc_error(&id, -32601, "method not found"),
     }
 }
 
-fn dispatch_mcp_tool(id: &JsonRpcId, req: &str) -> String {
+fn dispatch_mcp_tool(id: &JsonRpcId, req: &str, patch_session: &mut McpPatchSession) -> String {
     let tool = extract_json_str(req, "name").unwrap_or_default();
     let res: Result<String> = match tool.as_str() {
         "explain" => {
@@ -185,6 +187,7 @@ fn dispatch_mcp_tool(id: &JsonRpcId, req: &str) -> String {
             }),
             None => Err(anyhow::anyhow!("missing `file` argument")),
         },
+        "patch_apply" => handle_mcp_patch_apply(req, patch_session),
         _ => Err(anyhow::anyhow!("unknown MCP tool `{tool}`")),
     };
     match res {

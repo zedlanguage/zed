@@ -173,8 +173,10 @@ pub(crate) fn build_candidate_module(
     if let Some(err) = folder.first_err {
         return Err(err);
     }
+    let mut module = folder.builder.finish();
+    module.stream_plans = src.stream_plans.clone();
     Ok(CandidateOutput {
-        module: folder.builder.finish(),
+        module,
         base_count: src.funcs.len(),
         base_cand_fids: folder.base_cand_fids,
         clone_cand_fids: folder.clone_cand_fids,
@@ -199,12 +201,26 @@ impl CandidateFolder<'_> {
                 self.builder.record_cryptosafe(cfid);
             }
         }
+        self.builder.copy_ffi_metadata_from(self.src, |fid| {
+            self.base_cand_fids.get(fid.index()).copied()
+        });
+        let memo_fids: zed_hash::FastHashSet<FuncId> =
+            self.src.memoized_funcs.iter().copied().collect();
+        for &fid in &self.src.memoized_funcs {
+            if let Some(&cfid) = self.base_cand_fids.get(fid.index()) {
+                self.builder.record_memoized(cfid);
+            }
+        }
         for (ci, outcome) in self.input.spec.specs.iter().enumerate() {
             if let Some(cfid) = self.clone_cand_fids[ci]
                 && let Some(&base_fid) = self.input.func_ids.get(outcome.def)
-                && crypto_fids.contains(&base_fid)
             {
-                self.builder.record_cryptosafe(cfid);
+                if crypto_fids.contains(&base_fid) {
+                    self.builder.record_cryptosafe(cfid);
+                }
+                if memo_fids.contains(&base_fid) {
+                    self.builder.record_memoized(cfid);
+                }
             }
         }
     }

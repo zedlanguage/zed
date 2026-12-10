@@ -127,6 +127,9 @@ fn enter_op_or_coll_expr(
     if let Some(plan) = ctx.typed.scan_plan(eid).cloned() {
         return enter_r3_scan(ctx, eid, plan, expr, fact, span, work);
     }
+    if let Some(plan) = ctx.typed.streams.get(eid) {
+        return crate::elab::lower_stream::enter_stream_op(ctx, plan, expr, fact, span, work);
+    }
     if let Some(cop) = ctx.typed.coll_op(eid) {
         return enter_coll_op(ctx, eid, cop, expr, fact, span, work);
     }
@@ -466,15 +469,8 @@ pub(crate) fn exec_stmt(
             ctx.non_tail_depth += 1;
         }
         Stmt::Push { target, value: e } => {
-            push_zir_push_stmt(
-                ctx,
-                Some(&target),
-                ctx.ast.stmt_ack_target(sid),
-                e,
-                span,
-                work,
-                vals,
-            );
+            let ack = ctx.ast.stmt_ack_target(sid);
+            push_zir_push_stmt(ctx, Some(&target), ack, e, span, work, vals);
         }
         Stmt::Emit { target, value: e } => {
             push_zir_push_stmt(ctx, target.as_ref(), None, e, span, work, vals);

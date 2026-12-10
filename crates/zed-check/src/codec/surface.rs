@@ -73,7 +73,7 @@ fn constructor(
             (s, a.array(row), Lossless)
         }
         "gzip" | "bzip2" | "xz" => (b, b, Lossless),
-        "tar" | "zipArchive" => {
+        "tar" | "zipArchive" | "rar" | "rarArchive" | "rarCompressed" => {
             let entry = a.tuple([s, i, b]);
             (b, a.array(entry), Lossless)
         }

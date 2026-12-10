@@ -113,29 +113,25 @@ pub enum ParBoolOp {
 }
 
 /// Join / cancellation semantics for [`Term::ParFork`].
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ParForkJoinMode {
     /// Evaluate every branch and return a tuple of results in branch order.
-    All,
+    All = 0,
     /// Conjunction short-circuit on `false` (or failure atom).
-    CancelOnFalse,
+    CancelOnFalse = 1,
     /// Disjunction short-circuit on `true` (or failure atom).
-    CancelOnTrue,
+    CancelOnTrue = 2,
     /// Evaluate `branches[0]` (condition), then select arm `branches[1 + idx]`
     /// while suppressing non-taken arm failures.
-    SpeculativeSelect,
+    SpeculativeSelect = 3,
 }
 
 impl ParForkJoinMode {
     /// Returns the canonical hash tag byte.
     #[must_use]
     pub const fn to_tag(self) -> u8 {
-        match self {
-            Self::All => 0,
-            Self::CancelOnFalse => 1,
-            Self::CancelOnTrue => 2,
-            Self::SpeculativeSelect => 3,
-        }
+        self as u8
     }
 }
 
@@ -171,6 +167,15 @@ pub enum PortOp {
         key: Option<TermId>,
         /// Value term to push.
         value: TermId,
+    },
+    /// Synchronous port/store/policy call `(port, op, args_tuple) -> Value`.
+    Sync {
+        /// Interned port domain symbol (`fs`, `net`, `proc`, `log`, `store`, `policy`, `clock`, `stdin`).
+        port: SymId,
+        /// Canonical `PortOp::Sync` sub-operation code (`zed_zir::port_ops::OP_*`).
+        op: u32,
+        /// Tuple term (or `Unit` for 0-arg calls) holding evaluated call arguments.
+        args: TermId,
     },
 }
 
@@ -436,15 +441,16 @@ pub enum Term {
 
 /// Host-supplied pure implementation of a configured codec instruction.
 pub type CodecEvaluator = fn(i64, i64, Value, crate::BuiltinAtoms) -> Value;
+/// Host-supplied pure implementation of a DBSP stream/Z-set operation.
+pub type DbspEvaluator = fn(i64, Value, Value, Value, crate::BuiltinAtoms) -> Value;
 
 /// Flat owning arena of kernel terms with parallel source spans.
-///
-/// Storing spans in a parallel `Vec<Span>` indexed by [`TermId`] eliminates
-/// heap-pointer side tables and keeps every term handle a 4-byte `Copy` ID.
 #[derive(Clone, Debug, Default)]
 pub struct TermArena {
-    /// Pure codec evaluator installed by the host that owns the runtime implementations.
+    /// Pure codec evaluator installed by the host.
     pub codec_eval: Option<CodecEvaluator>,
+    /// Pure DBSP evaluator installed by the host.
+    pub dbsp_eval: Option<DbspEvaluator>,
     terms: Vec<Term>,
     spans: Vec<Span>,
 }
@@ -455,16 +461,15 @@ impl TermArena {
     pub const fn new() -> Self {
         Self {
             codec_eval: None,
+            dbsp_eval: None,
             terms: Vec::new(),
             spans: Vec::new(),
         }
     }
-
     /// Allocates `term` with a synthetic span and returns its [`TermId`].
     pub fn alloc(&mut self, term: Term) -> TermId {
         self.alloc_spanned(term, Span::synthetic())
     }
-
     /// Allocates `term` with an explicit source `span` and returns its [`TermId`].
     pub fn alloc_spanned(&mut self, term: Term, span: Span) -> TermId {
         let id = TermId(u32::try_from(self.terms.len()).unwrap_or(u32::MAX));
@@ -472,25 +477,21 @@ impl TermArena {
         self.spans.push(span);
         id
     }
-
     /// Borrows the term at `id`.
     #[must_use]
     pub fn get(&self, id: TermId) -> Option<&Term> {
         self.terms.get(id.0 as usize)
     }
-
     /// Returns the source [`Span`] associated with `id`.
     #[must_use]
     pub fn span(&self, id: TermId) -> Option<Span> {
         self.spans.get(id.0 as usize).copied()
     }
-
     /// Returns the number of allocated terms.
     #[must_use]
     pub fn len(&self) -> usize {
         self.terms.len()
     }
-
     /// Returns `true` when the arena is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {

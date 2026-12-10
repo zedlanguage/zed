@@ -8,6 +8,9 @@
 
 #![forbid(unsafe_code)]
 
+mod c_lib_bridge;
+/// End-to-end `@export("c")` `.so`/`.a` + `.h` + `.abi.json` native library builder.
+pub mod c_lib_build;
 mod emit_helpers;
 /// Self-contained ISO C11 entry-trampoline and canonical helper emitter.
 pub mod emit_wrapper;
@@ -21,6 +24,7 @@ mod plan_wrapper;
 pub mod spec;
 pub(crate) mod spec_validate;
 
+pub use c_lib_build::{CLibraryArtifact, CLibraryConfig, build_c_library};
 pub use emit_wrapper::emit_c_wrappers;
 pub use header::{emit_abi_dump_json, emit_c_header};
 pub use plan::{

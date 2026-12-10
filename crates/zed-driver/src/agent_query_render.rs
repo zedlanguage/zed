@@ -24,6 +24,19 @@ pub enum QueryMode {
     UsesPort(String),
     /// Declaration metadata and source slice matching structural handle `#a3f1`.
     Handle(String),
+    /// Type-directed search (`F <: Q`) with optional purity and no-writes filters.
+    TypeSig {
+        /// Surface type signature query `Q` (e.g. `int -> int`).
+        sig: String,
+        /// Require `!reads_external && !writes_external`.
+        pure_only: bool,
+        /// Require `!writes_external`.
+        no_writes: bool,
+    },
+    /// Lookup declarations matching an α-invariant ZIR/AST BLAKE3 hex prefix.
+    ByHash(String),
+    /// Detect α-invariant structurally equivalent duplicate declarations in `O(N log N)`.
+    Duplicates,
 }
 
 /// Single structural match returned by [`crate::query_source`].

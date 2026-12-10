@@ -441,6 +441,13 @@ fn enter_term_hash_gen_io(
                         work.push(TermWork::Enter(k));
                     }
                 }
+                PortOp::Sync { port, op, args } => {
+                    h.write_tag(3);
+                    hash_sym(&mut h, port, interner);
+                    h.write_u64(u64::from(op));
+                    finish_term(tid, h, 1, entry_depth, work);
+                    work.push(TermWork::Enter(args));
+                }
             }
         }
         Term::ParBool { .. } | Term::ParFork { .. } | Term::DagSchedule { .. } => {
@@ -459,11 +466,9 @@ pub(crate) fn finish_term_pub(
 ) {
     finish_term(tid, h, child_count, entry_depth, work);
 }
-
 pub(crate) fn hash_sym_pub(h: &mut Hasher, sym: zed_intern::SymId, interner: Option<&Interner>) {
     hash_sym(h, sym, interner);
 }
-
 fn finish_term(
     tid: TermId,
     h: Hasher,
@@ -478,7 +483,6 @@ fn finish_term(
         entry_depth,
     });
 }
-
 fn hash_witness(h: &mut Hasher, w: ReindexWitness, interner: Option<&Interner>) {
     match w {
         ReindexWitness::Identity => h.write_tag(0),
@@ -489,7 +493,6 @@ fn hash_witness(h: &mut Hasher, w: ReindexWitness, interner: Option<&Interner>) 
         }
     }
 }
-
 fn hash_prim(h: &mut Hasher, prim: crate::term::Prim) {
     h.write_str(&format!("{prim:?}"));
 }

@@ -145,6 +145,7 @@ impl ResidualRewriter<'_> {
         nid: NodeId,
         cid: ConstId,
         old_outs: &[ValueId],
+        out_facts: &[EdgeFact],
         span: Span,
     ) {
         let Some(cval) = self.src.const_val(cid).cloned() else {
@@ -155,6 +156,17 @@ impl ResidualRewriter<'_> {
             self.latch(Err::<(), _>(err), ());
             return;
         };
+        if let Some(impure_fact) = out_facts
+            .first()
+            .filter(|f| f.purity == zed_zir::Purity::Impure)
+        {
+            let res = self
+                .builder
+                .emit_const(dst_region, cval, impure_fact.clone(), span);
+            let (new_nid, new_out) = self.latch(res, (NodeId(0), ValueId(0)));
+            self.record_node_outs(nid, new_nid, old_outs, &[new_out]);
+            return;
+        }
         let fact = const_to_edge_fact(&cval);
         let res = self.builder.emit_const(dst_region, cval, fact, span);
         let (new_nid, new_out) = self.latch(res, (NodeId(0), ValueId(0)));
@@ -326,6 +338,13 @@ impl ResidualRewriter<'_> {
         for &fid in &self.src.cryptosafe_funcs {
             if let Some(&new_fid) = self.func_map.get(fid.index()) {
                 self.builder.record_cryptosafe(new_fid);
+            }
+        }
+        self.builder
+            .copy_ffi_metadata_from(self.src, |fid| self.func_map.get(fid.index()).copied());
+        for &fid in &self.src.memoized_funcs {
+            if let Some(&new_fid) = self.func_map.get(fid.index()) {
+                self.builder.record_memoized(new_fid);
             }
         }
         for info in &self.src.remaps {

@@ -67,6 +67,8 @@ pub struct FnSig {
 pub struct TypedUnit {
     /// Checked source facts retained for certificate generation and replay.
     pub contracts: crate::contracts::ContractEvidence,
+    /// Checked algebraic `@theory`/`@model`/`#chain`/`@decides` summary (`None` on clean units).
+    pub theories: Option<Box<crate::theories_wire::TheoriesWireSummary>>,
     /// Interned semantic type arena.
     pub arena: TypeArena,
     /// Synthesized/checked expression types keyed by `ExprId.0`.
@@ -93,6 +95,7 @@ pub struct TypedUnit {
     pub(crate) orders: OrderTable,
     pub(crate) scans: ScanTable,
     pub(crate) joins: JoinTable,
+    pub(crate) streams: crate::stream_ops::StreamTable,
     pub(crate) gen_plans: GenTable,
     pub(crate) rec_summary: RecUnitSummary,
     pub(crate) rec_fold: RecFoldTable,
@@ -165,13 +168,11 @@ impl TypedUnit {
     pub fn expr_type(&self, expr: ExprId) -> Option<TypeId> {
         self.expr_types.get(expr.0).copied()
     }
-
     /// Returns the semantic [`TypeId`] assigned to `def`, if any.
     #[must_use]
     pub fn def_type(&self, def: DefId) -> Option<TypeId> {
         self.def_types.get(def).copied()
     }
-
     /// Returns the uniquely selected callable [`DefId`] for call/UFCS expression `expr`.
     #[must_use]
     pub fn selected_call(&self, expr: ExprId) -> Option<DefId> {
@@ -229,6 +230,7 @@ pub struct TypeEnv {
     pub(crate) orders: OrderTable,
     pub(crate) scans: ScanTable,
     pub(crate) joins: JoinTable,
+    pub(crate) streams: crate::stream_ops::StreamTable,
     pub(crate) gen_plans: GenTable,
     pub(crate) rec: RecUnitSummary,
     pub(crate) rec_fold: RecFoldTable,
@@ -348,6 +350,7 @@ impl TypeEnv {
             orders: OrderTable::new(),
             scans: ScanTable::new(),
             joins: JoinTable::new(interner),
+            streams: b.streams,
             gen_plans: b.gen_plans,
             rec: RecUnitSummary::default(),
             rec_fold: RecFoldTable::default(),
@@ -441,19 +444,6 @@ impl TypeEnv {
         })
     }
 
-    /// Pushes a structured diagnostic into the bag.
-    pub fn push_diag(&mut self, diag: DiagDoc) {
-        self.diags.push(diag);
-    }
-
-    pub(crate) fn set_call_arg_bubbles(&mut self, call_id: ExprId, bubbles: Vec<AtomBubblePolicy>) {
-        if bubbles.iter().any(|b| !b.is_none()) {
-            self.call_arg_bubbles.insert(call_id, bubbles);
-        } else {
-            self.call_arg_bubbles.remove(&call_id);
-        }
-    }
-
     /// Consumes this session and returns the immutable [`TypedUnit`].
     #[must_use]
     pub fn into_typed_unit(self) -> TypedUnit {
@@ -461,6 +451,7 @@ impl TypeEnv {
         self.diags.into_iter().for_each(|d| diags.push(d));
         TypedUnit {
             contracts: Default::default(),
+            theories: None,
             arena: self.arena,
             expr_types: self.expr_types,
             def_types: self.def_types,
@@ -481,6 +472,7 @@ impl TypeEnv {
             orders: self.orders,
             scans: self.scans,
             joins: self.joins,
+            streams: self.streams,
             gen_plans: self.gen_plans,
             rec_summary: self.rec,
             rec_fold: self.rec_fold,
@@ -490,10 +482,5 @@ impl TypeEnv {
             blocks: self.blocks,
             diags,
         }
-    }
-
-    /// Sets the active enclosing callable `DefId` for staged return-refinement checking.
-    pub fn set_active_fn_def(&mut self, def: Option<DefId>) {
-        self.active_fn_def = def;
     }
 }

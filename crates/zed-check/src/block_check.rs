@@ -276,6 +276,7 @@ pub struct BlockTable {
     pub(crate) diverging_exprs: FastHashSet<ExprId>,
     pub(crate) dot_unbound_reported: FastHashSet<ExprId>,
     pub(crate) record_destructs: FastHashMap<Span, Vec<SymId>>,
+    pub(crate) in_interface_law: bool,
 }
 
 impl BlockTable {

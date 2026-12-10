@@ -33,9 +33,10 @@ enum LowerStep {
     FinishRecord(Vec<SymId>),
     FinishAtomApply(SymId, usize),
     FinishArray,
+    FinishPtr,
     FinishSizedArray(AstTypeId),
     FinishSet(Span),
-    FinishMap(Span),
+    FinishMap(Span, bool),
     FinishRangeType,
     FinishTuple(usize),
     FinishNot,
@@ -192,8 +193,7 @@ fn step_lower(ctx: &mut LowerCtx<'_>, step: LowerStep) {
                 [only] => *only,
                 _ => ctx.env.arena.tuple(args),
             };
-            let ty = ctx.env.arena.atom_payload(tag, payload);
-            ctx.out.push(ty);
+            ctx.out.push(ctx.env.arena.atom_payload(tag, payload));
         }
         LowerStep::FinishRange(low, kind, high, span) => {
             let base = ctx.out.pop().unwrap_or(ctx.env.arena.never);
@@ -214,10 +214,14 @@ fn step_lower(ctx: &mut LowerCtx<'_>, step: LowerStep) {
 fn step_lower_combinator(ctx: &mut LowerCtx<'_>, step: LowerStep) {
     let nev = ctx.env.arena.never;
     let ty = match step {
-        LowerStep::FinishArray | LowerStep::FinishRangeType | LowerStep::FinishNot => {
+        LowerStep::FinishArray
+        | LowerStep::FinishPtr
+        | LowerStep::FinishRangeType
+        | LowerStep::FinishNot => {
             let elem = ctx.out.pop().unwrap_or(nev);
             match step {
                 LowerStep::FinishArray => ctx.env.arena.array(elem),
+                LowerStep::FinishPtr => crate::ffi::wire::lower_ffi_ptr_type(&mut ctx.env.arena),
                 LowerStep::FinishRangeType => ctx.env.arena.range(elem),
                 _ => ctx.env.arena.neg(elem),
             }
@@ -231,10 +235,9 @@ fn step_lower_combinator(ctx: &mut LowerCtx<'_>, step: LowerStep) {
             check_annotation_key_type(ctx.env, ctx.interner, elem, span);
             ctx.env.arena.set(elem)
         }
-        LowerStep::FinishMap(span) => {
+        LowerStep::FinishMap(span, is_zset) => {
             let (val, key) = (ctx.out.pop().unwrap_or(nev), ctx.out.pop().unwrap_or(nev));
-            check_annotation_key_type(ctx.env, ctx.interner, key, span);
-            ctx.env.arena.map(key, val)
+            crate::stream_ops::lower_zset_or_map(ctx.env, ctx.interner, key, val, is_zset, span)
         }
         LowerStep::FinishAnd(tid, children, span) => {
             let start = ctx.out.len().saturating_sub(children.len());
@@ -292,22 +295,21 @@ fn enter_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId) {
                 .then(|| ctx.interner.resolve(path[0]))
                 .flatten();
             match (head, args.as_slice()) {
-                (Some(kind @ ("Set" | "Range" | "Vec")), [a0]) => {
+                (Some(kind @ ("Set" | "Range" | "Vec" | "Ptr" | "Stream")), [a0]) => {
                     ctx.env.resolved_builtin_spans.insert(span);
                     let finish = match kind {
                         "Set" => LowerStep::FinishSet(span),
                         "Range" => LowerStep::FinishRangeType,
+                        "Ptr" => LowerStep::FinishPtr,
                         _ => LowerStep::FinishArray,
                     };
                     ctx.work.extend([finish, LowerStep::Enter(a0.ty)]);
                 }
-                (Some("Map"), [k, v]) => {
+                (Some(kind @ ("Map" | "ZSet")), [k, v]) => {
                     ctx.env.resolved_builtin_spans.insert(span);
-                    ctx.work.extend([
-                        LowerStep::FinishMap(span),
-                        LowerStep::Enter(v.ty),
-                        LowerStep::Enter(k.ty),
-                    ]);
+                    let step = LowerStep::FinishMap(span, kind == "ZSet");
+                    ctx.work
+                        .extend([step, LowerStep::Enter(v.ty), LowerStep::Enter(k.ty)]);
                 }
                 (Some(q @ ("Fixed" | "UFixed" | "Quant")), _) => {
                     ctx.env.resolved_builtin_spans.insert(span);
@@ -333,21 +335,18 @@ fn enter_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId) {
         }
         AstType::LitBool(b) => ctx.out.push(ctx.env.arena.bool_lit(*b)),
         AstType::LitInt { neg, text } => {
-            let ty = ctx
+            let raw = ctx
                 .interner
                 .resolve(*text)
-                .and_then(|s| parse_int_lexeme(s, *neg))
-                .map_or(ctx.env.arena.int_ty, |v| ctx.env.arena.int_singleton(v));
-            ctx.out.push(ty);
+                .and_then(|s| parse_int_lexeme(s, *neg));
+            ctx.out
+                .push(raw.map_or(ctx.env.arena.int_ty, |v| ctx.env.arena.int_singleton(v)));
         }
         AstType::LitRat { .. } => ctx.out.push(ctx.env.arena.rat_ty),
         AstType::LitFloat { neg, text } => {
-            let ty = ctx
-                .interner
-                .resolve(*text)
-                .and_then(|s| parse_float_singleton(&mut ctx.env.arena, s, *neg))
-                .unwrap_or(ctx.env.arena.f64_ty);
-            ctx.out.push(ty);
+            let raw = ctx.interner.resolve(*text);
+            let ty = raw.and_then(|s| parse_float_singleton(&mut ctx.env.arena, s, *neg));
+            ctx.out.push(ty.unwrap_or(ctx.env.arena.f64_ty));
         }
         AstType::LitString(_) => ctx.out.push(ctx.env.arena.str_ty),
         AstType::Error => ctx.out.push(ctx.env.arena.never),
@@ -426,13 +425,8 @@ fn enter_compound_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, ty: &AstType,
 }
 
 fn is_user_type_def(resolved: &ResolvedUnit, tid: AstTypeId) -> bool {
-    matches!(
-        resolved.type_resolution(tid),
-        Some(Resolution::Single(def_id))
-            if resolved
-                .def(*def_id)
-                .is_some_and(|d| !matches!(d.kind, DefKind::Prelude { .. }))
-    )
+    matches!(resolved.type_resolution(tid), Some(Resolution::Single(d))
+        if resolved.def(*d).is_some_and(|x| !matches!(x.kind, DefKind::Prelude { .. })))
 }
 
 fn lower_named_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, path: &[SymId], span: Span) {
@@ -452,9 +446,14 @@ fn lower_named_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, path: &[SymId], span
             return;
         }
         if let Some(&cached) = ctx.env.lowered_aliases.get(def_id) {
-            let alias_ast = ctx.env.type_aliases.get(def_id).copied();
-            let ty = propagate_alias_refinement(ctx.env, *def_id, (alias_ast, tid), cached, span);
-            ctx.out.push(ty);
+            let alias = ctx.env.type_aliases.get(def_id).copied();
+            ctx.out.push(propagate_alias_refinement(
+                ctx.env,
+                *def_id,
+                (alias, tid),
+                cached,
+                span,
+            ));
             return;
         }
         if let Some(&alias_ast) = ctx.env.type_aliases.get(def_id) {
@@ -471,16 +470,15 @@ fn lower_named_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, path: &[SymId], span
             return fail_unknown_type(ctx, span, "cyclic struct type definition");
         }
     }
-    if path.len() == 1
-        && let Some(name) = ctx.interner.resolve(path[0])
-        && let Some(prim) = lower_builtin_type_name(&mut ctx.env.arena, name).or_else(|| {
-            let user_def = is_user_type_def(ctx.resolved, tid);
-            crate::prelude_seed::lower_prelude_named_type(ctx.env, name, user_def, span)
-        })
+    if let [sym] = path
+        && let Some(name) = ctx.interner.resolve(*sym)
+        && let Some(prim) = crate::ffi::wire::lower_builtin_or_ffi_named_type(
+            ctx.env,
+            name,
+            is_user_type_def(ctx.resolved, tid),
+            span,
+        )
     {
-        if matches!(name, "NaN" | "String" | "Utf8String") {
-            ctx.env.resolved_builtin_spans.insert(span);
-        }
         ctx.out.push(prim);
         return;
     }

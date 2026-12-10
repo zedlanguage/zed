@@ -1,0 +1,266 @@
+//! Unit tests for `manifest_caps`: capability grant translation, `MainLimits`
+//! option parsing, workspace policy fallback (`package_root = None`), and
+//! `MockPortHost` fixture spec parsing & error paths.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use zed_diag::DiagBag;
+use zed_hash::Digest;
+use zed_intern::Interner;
+use zed_resolve::{Capability, GrantEntry, PackageManifest, UnitGraph, UnitId};
+use zed_rt::{PortCaps, RtPortHost};
+use zed_span::{FileId, SourceMap, Span};
+use zed_syntax::parse_module;
+
+use super::{
+    apply_capability_grant, apply_mock_spec_line, build_mock_port_host, default_cli_caps,
+    derive_manifest_runtime_policy, derive_workspace_runtime_policy, parse_manifest_limits,
+};
+use crate::unit_link::CompiledWorkspace;
+use crate::workspace_loader::{LoadedUnit, LoadedWorkspace};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn apply_capability_grant_and_manifest_limits_cover_all_branches() {
+    let mut caps = PortCaps::deny_all();
+    let missing_root = Path::new("/nonexistent_zed_manifest_root_cov_check");
+    let empty_root = Path::new("");
+
+    caps = apply_capability_grant(caps, &Capability::Named("stdio".to_owned()), missing_root);
+    assert!(caps.stdin && caps.stdout && caps.stderr);
+
+    let mut caps_main = PortCaps::deny_all();
+    caps_main = apply_capability_grant(
+        caps_main,
+        &Capability::Port("MainArgs".to_owned()),
+        missing_root,
+    );
+    assert!(caps_main.stdin && caps_main.stdout && caps_main.stderr);
+
+    caps_main = apply_capability_grant(
+        caps_main,
+        &Capability::Port("Clock".to_owned()),
+        missing_root,
+    );
+    assert!(caps_main.clock);
+
+    caps_main = apply_capability_grant(
+        caps_main,
+        &Capability::Named("log".to_owned()),
+        missing_root,
+    );
+    assert!(caps_main.log);
+
+    let mut caps_log_port = PortCaps::deny_all();
+    caps_log_port = apply_capability_grant(
+        caps_log_port,
+        &Capability::Port("Log".to_owned()),
+        missing_root,
+    );
+    assert!(caps_log_port.log);
+
+    // Files on nonexistent path hits canonicalize fallback closure; empty path hits allow_read/write Err branches.
+    caps_main = apply_capability_grant(
+        caps_main,
+        &Capability::Port("Files".to_owned()),
+        missing_root,
+    );
+    assert!(!caps_main.read_paths.is_empty());
+    assert!(!caps_main.write_paths.is_empty());
+    let empty_files = apply_capability_grant(
+        PortCaps::deny_all(),
+        &Capability::Port("Files".to_owned()),
+        empty_root,
+    );
+    assert!(empty_files.read_paths.is_empty());
+
+    caps_main = apply_capability_grant(
+        caps_main,
+        &Capability::Port("Socket".to_owned()),
+        missing_root,
+    );
+    assert!(!caps_main.net_connect.is_empty() && !caps_main.net_listen.is_empty());
+
+    caps_main = apply_capability_grant(
+        caps_main,
+        &Capability::Port("Process".to_owned()),
+        missing_root,
+    );
+    assert!(!caps_main.proc_spawn.is_empty());
+
+    caps_main = apply_capability_grant(
+        caps_main,
+        &Capability::Named("env".to_owned()),
+        missing_root,
+    );
+    assert!(!caps_main.env_vars.is_empty());
+
+    // Unknown capability is safely ignored.
+    let unchanged = apply_capability_grant(
+        PortCaps::deny_all(),
+        &Capability::Foreign("c".to_owned()),
+        missing_root,
+    );
+    assert_eq!(unchanged, PortCaps::deny_all());
+
+    // parse_manifest_limits covers all 4 limit keys + invalid/ignored options.
+    let limits = parse_manifest_limits(&[
+        "max_steps_1234".to_owned(),
+        "max_wall_ms_50".to_owned(),
+        "max_heap_bytes_65536".to_owned(),
+        "max_stack_depth_128".to_owned(),
+        "max_steps_notanumber".to_owned(),
+        "unrelated_option".to_owned(),
+    ]);
+    assert_eq!(limits.max_steps, Some(1234));
+    assert_eq!(limits.max_wall_ns, Some(50_000_000));
+    assert_eq!(limits.max_heap_bytes, Some(65_536));
+    assert_eq!(limits.max_stack_depth, Some(128));
+}
+
+#[test]
+fn derive_manifest_and_workspace_policies_cover_fallback_root() {
+    let mut granted_caps = BTreeSet::new();
+    granted_caps.insert(Capability::Named("stdio".to_owned()));
+    granted_caps.insert(Capability::Port("Clock".to_owned()));
+    granted_caps.insert(Capability::Port("Log".to_owned()));
+    granted_caps.insert(Capability::Named("env".to_owned()));
+
+    let mut manifest = PackageManifest::default();
+    manifest.grants.push(GrantEntry {
+        target: vec!["app".to_owned()],
+        capabilities: granted_caps,
+        span: Span::synthetic(),
+    });
+    manifest.options.push("max_steps_500".to_owned());
+
+    let pol = derive_manifest_runtime_policy(&manifest, &[vec!["app".to_owned()]], Path::new("."));
+    assert!(pol.from_manifest);
+    assert!(pol.port_caps.clock && pol.port_caps.log && pol.port_caps.stdin);
+    assert_eq!(pol.main_limits.max_steps, Some(500));
+
+    // Workspace with manifest, 1 unit, and package_root == None triggers both map closure and fallback root.
+    let mut u_interner = Interner::new();
+    let sample_unit = LoadedUnit {
+        id: UnitId(0),
+        path: vec!["app".to_owned()],
+        dotted: "app".to_owned(),
+        disk_path: PathBuf::from("app.zed"),
+        file_id: FileId(0),
+        source: String::new(),
+        parsed: parse_module(FileId(0), "", &mut u_interner),
+        package_root: PathBuf::from("."),
+        is_dependency: false,
+        is_prelude: false,
+        export_address: Digest::ZERO,
+    };
+    let loaded = LoadedWorkspace {
+        package_root: None,
+        manifest: Some(manifest),
+        manifest_file_id: None,
+        manifest_source: None,
+        sources: SourceMap::new(),
+        interner: u_interner,
+        entry_unit: UnitId(0),
+        units: vec![sample_unit],
+        dep_roots: BTreeMap::new(),
+        dep_manifests: BTreeMap::new(),
+        graph: UnitGraph::default(),
+        resolved: None,
+        compile_order: Vec::new(),
+        pin_mismatches: Vec::new(),
+        diagnostics: DiagBag::new(),
+    };
+    let ws_with_manifest = CompiledWorkspace {
+        workspace: Some(loaded),
+        linked_source: None,
+        compiled: None,
+        diagnostics: DiagBag::new(),
+    };
+    let ws_pol = derive_workspace_runtime_policy(&ws_with_manifest);
+    assert!(ws_pol.from_manifest);
+    assert_eq!(ws_pol.main_limits.max_steps, Some(500));
+
+    // Single-file fallback workspace without manifest.
+    let ws_none = CompiledWorkspace {
+        workspace: None,
+        linked_source: None,
+        compiled: None,
+        diagnostics: DiagBag::new(),
+    };
+    let cli_pol = derive_workspace_runtime_policy(&ws_none);
+    assert!(!cli_pol.from_manifest);
+    assert_eq!(cli_pol.port_caps, default_cli_caps());
+}
+
+#[test]
+fn build_mock_port_host_and_spec_lines_cover_all_ok_and_error_paths() {
+    // Default host with no spec file.
+    let caps = default_cli_caps()
+        .allow_read("/tmp")
+        .expect("allow_read")
+        .allow_write("/tmp")
+        .expect("allow_write");
+    let mut host = build_mock_port_host(caps.clone(), None).expect("default mock host");
+    assert_eq!(
+        host.stdin_read_line().expect("stdin"),
+        Some("mock-line-1".to_owned())
+    );
+
+    // Missing spec file triggers io_err.
+    assert!(
+        build_mock_port_host(
+            caps.clone(),
+            Some(Path::new("/nonexistent_mock_spec_file.txt"))
+        )
+        .is_err()
+    );
+
+    // Valid spec file with comments, blank lines, stdin, clock, file, proc (exit 0, exit 7, invalid exit 999).
+    let tmp_path = std::env::temp_dir().join(format!(
+        "zed_mock_spec_cov_{}_{}.txt",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let spec_text = concat!(
+        "\n",
+        "# comment line\n",
+        "stdin=first\\nsecond\\n\n",
+        "clock=1000,2000,10\n",
+        "file:/tmp/sample.txt=hello\\nworld\n",
+        "proc:/bin/echo|hi,there=0|ok_out\\n|ok_err\\n\n",
+        "proc:/bin/false=7|out|err\n",
+        "proc:/bin/badcode|arg1=999||fallback_exit\n",
+    );
+    fs::write(&tmp_path, spec_text).expect("write spec");
+    let mut configured = build_mock_port_host(caps.clone(), Some(&tmp_path)).expect("load spec");
+    let _ = fs::remove_file(&tmp_path);
+
+    assert_eq!(
+        configured.stdin_read_line().expect("line"),
+        Some("first".to_owned())
+    );
+    let clk = configured.clock_now().expect("clock");
+    assert_eq!(clk.wall_ns, 1000);
+    assert_eq!(
+        configured.file_read("/tmp/sample.txt").expect("read file"),
+        b"hello\nworld"
+    );
+
+    // All error branches in apply_mock_spec_line.
+    let mk = || build_mock_port_host(caps.clone(), None).expect("host");
+    assert!(apply_mock_spec_line(mk(), "no_equals_sign").is_err());
+    assert!(apply_mock_spec_line(mk(), "clock=1,2").is_err());
+    assert!(apply_mock_spec_line(mk(), "clock=bad,2,3").is_err());
+    assert!(apply_mock_spec_line(mk(), "clock=1,bad,3").is_err());
+    assert!(apply_mock_spec_line(mk(), "clock=1,2,bad").is_err());
+    assert!(apply_mock_spec_line(mk(), "file:=empty_path").is_err());
+    assert!(apply_mock_spec_line(mk(), "proc:/bin/echo=not_an_int|out|err").is_err());
+    assert!(apply_mock_spec_line(mk(), "unknown_key=val").is_err());
+}

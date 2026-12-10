@@ -293,8 +293,10 @@ fn push_direct_call_steps(
 
 fn resolve_builtin_coll_ctor(inputs: &CheckInputs<'_>, callee: ExprId) -> Option<SymId> {
     let (sym, name) = unshadowed_builtin_callee(inputs, callee)?;
-    (crate::coll_ops::is_builtin_coll_ctor_name(name) || crate::join::is_builtin_join_fn_name(name))
-        .then_some(sym)
+    (crate::coll_ops::is_builtin_coll_ctor_name(name)
+        || crate::join::is_builtin_join_fn_name(name)
+        || crate::stream_ops::is_builtin_stream_fn_name(name))
+    .then_some(sym)
 }
 
 fn resolve_builtin_remap_fn<'a>(

@@ -60,6 +60,9 @@ pub(crate) fn try_check_builtin_method(
     if let Some(ty) = crate::join::try_check_join_method(env, inputs, site, args) {
         return Some(ty);
     }
+    if let Some(ty) = crate::stream_ops::try_check_stream_method(env, inputs, site, args) {
+        return Some(ty);
+    }
     crate::coll_methods::try_check_coll_method(
         env,
         inputs.ast,
@@ -124,6 +127,11 @@ pub(crate) fn try_check_builtin_callee(
         ));
     }
     if let Some(ty) = crate::join::try_check_join_callee(env, inputs, site, cname, cspan, args) {
+        return Some(ty);
+    }
+    if let Some(ty) =
+        crate::stream_ops::try_check_stream_callee(env, inputs, site, cname, cspan, args)
+    {
         return Some(ty);
     }
     if crate::remap::is_builtin_remap_fn_name(cname) {

@@ -8,8 +8,8 @@ use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use zed_driver::{
     AotOutputMode, DiagFormat, FormatFileStatus, JsonWriter, MiddleEndLevel, OptLevel,
-    PackageConfig, PortCaps, ReplayLog, RunConfig, SyntaxMode, compile_workspace_file, format_path,
-    replay_jit,
+    PackageConfig, ReplayLog, RunConfig, SyntaxMode, compile_workspace_file,
+    derive_workspace_runtime_policy, format_path, replay_jit,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -157,6 +157,7 @@ pub(crate) struct RunArgs<'a> {
     pub(crate) file: &'a Path,
     pub(crate) stack_limit: u32,
     pub(crate) replay_record: Option<&'a Path>,
+    pub(crate) port: crate::port_cli::RunPortArgs,
     pub(crate) opt: OptLevel,
     pub(crate) middle_end: MiddleEndLevel,
     pub(crate) enable_proof_opts: bool,
@@ -204,16 +205,6 @@ pub(crate) fn write_bytes(path: &Path, data: &[u8]) -> Result<()> {
     fs::write(path, data).with_context(|| format!("failed to write `{}`", path.display()))
 }
 
-pub(crate) fn default_cli_caps() -> PortCaps {
-    PortCaps {
-        stdin: true,
-        stdout: true,
-        stderr: true,
-        clock: true,
-        ..PortCaps::default()
-    }
-}
-
 pub(crate) fn cmd_fmt(path: &Path, check: bool) -> Result<String> {
     let is_dir = fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
     let report = format_path(path, check)?;
@@ -238,16 +229,29 @@ pub(crate) fn cmd_fmt(path: &Path, check: bool) -> Result<String> {
     Ok(summary)
 }
 
-pub(crate) fn cmd_replay(file: &Path, log_path: &Path, stack_limit: u32) -> Result<String> {
+pub(crate) fn cmd_replay(
+    file: &Path,
+    log_path: &Path,
+    stack_limit: u32,
+    syntax_mode: SyntaxMode,
+) -> Result<String> {
     let raw = fs::read(log_path)
         .with_context(|| format!("failed to read replay log `{}`", log_path.display()))?;
     let log = ReplayLog::decode(&raw)
         .with_context(|| format!("invalid replay log `{}`", log_path.display()))?;
-    let ws = compile_workspace_file(file, PackageConfig::default())?;
+    let ws = compile_workspace_file(
+        file,
+        PackageConfig {
+            syntax_mode,
+            ..PackageConfig::default()
+        },
+    )?;
+    let policy = derive_workspace_runtime_policy(&ws);
     let unit = ws.require_compiled()?;
     let cfg = RunConfig {
-        stack_limit,
-        port_caps: default_cli_caps(),
+        stack_limit: policy.main_limits.max_stack_depth.unwrap_or(stack_limit),
+        port_caps: policy.port_caps,
+        main_limits: policy.main_limits,
         ..RunConfig::default()
     };
     let out = replay_jit(unit, log, &cfg)?;
@@ -292,6 +296,7 @@ pub(crate) fn command_wants_json(command: &crate::Command) -> bool {
             ToolingCommand::Cover(a) => a.json,
             ToolingCommand::Ports(a) => a.json,
             ToolingCommand::Info(a) => a.json,
+            ToolingCommand::LiveDebug(a) => a.json,
             ToolingCommand::Mcp(_) | ToolingCommand::Lsp(_) | ToolingCommand::Kernel(_) => false,
         },
         Command::Run { .. }
@@ -389,6 +394,7 @@ pub(super) fn run_wasm(args: &RunArgs<'_>, verify_pins: bool) -> Result<String> 
         !args.interp
             && !args.diff_interp
             && args.replay_record.is_none()
+            && !args.port.has_any()
             && args.remarks.is_none()
             && !args.debug_nan_origin
             && args.enable_proof_opts
@@ -410,107 +416,5 @@ pub(super) fn run_wasm(args: &RunArgs<'_>, verify_pins: bool) -> Result<String> 
 }
 
 #[cfg(test)]
-mod format_cli_tests {
-    use std::ffi::OsString;
-    use std::fs;
-    use std::path::PathBuf;
-
-    use clap::Parser;
-
-    use crate::{Cli, CliDiagFormat, Command, normalize_top_level_format_args};
-
-    use super::cmd_fmt;
-
-    fn parse_cli(args: &[&str]) -> anyhow::Result<Cli> {
-        let normalized = normalize_top_level_format_args(args.iter().map(OsString::from));
-        Ok(Cli::try_parse_from(normalized)?)
-    }
-
-    #[test]
-    fn top_level_format_flag_normalizes_all_permutations_without_check_conflict() {
-        let p1 = parse_cli(&["zedc", "--format", "src"]).unwrap();
-        assert!(matches!(
-            p1.command,
-            Command::Fmt { ref file, check: false } if file == &PathBuf::from("src")
-        ));
-
-        let p2 = parse_cli(&["zedc", "--format=src/a.zed"]).unwrap();
-        assert!(matches!(
-            p2.command,
-            Command::Fmt { ref file, check: false } if file == &PathBuf::from("src/a.zed")
-        ));
-
-        let p3 = parse_cli(&["zedc", "--format", "--check", "src"]).unwrap();
-        assert!(matches!(
-            p3.command,
-            Command::Fmt { ref file, check: true } if file == &PathBuf::from("src")
-        ));
-
-        let p4 = parse_cli(&["zedc", "--format", "src", "--check"]).unwrap();
-        assert!(matches!(
-            p4.command,
-            Command::Fmt { ref file, check: true } if file == &PathBuf::from("src")
-        ));
-
-        let p5 = parse_cli(&["zedc", "--check", "--format", "src"]).unwrap();
-        assert!(matches!(
-            p5.command,
-            Command::Fmt { ref file, check: true } if file == &PathBuf::from("src")
-        ));
-
-        let p6 = parse_cli(&["zedc", "--check", "--format=src"]).unwrap();
-        assert!(matches!(
-            p6.command,
-            Command::Fmt { ref file, check: true } if file == &PathBuf::from("src")
-        ));
-
-        let p7 = parse_cli(&["zedc", "check", "app.zed", "--format", "json"]).unwrap();
-        assert!(matches!(
-            p7.command,
-            Command::Check {
-                format: CliDiagFormat::Json,
-                ..
-            }
-        ));
-
-        assert!(parse_cli(&["zedc"]).is_err());
-        assert!(parse_cli(&["zedc", "--format"]).is_err());
-    }
-
-    #[test]
-    fn cmd_fmt_handles_directory_tree_and_per_file_failure_isolation() {
-        let dir = std::env::temp_dir().join(format!("zedc-cmd-fmt-tree-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        assert!(cmd_fmt(&dir.join("missing.zed"), false).is_err());
-
-        let good = dir.join("good.zed");
-        let broken = dir.join("broken.zed");
-        fs::write(&good, "f(x:int)->int = x+1;\n").unwrap();
-        fs::write(&broken, "bad(x = ;\n").unwrap();
-
-        assert!(cmd_fmt(&broken, false).is_err());
-        assert_eq!(fs::read_to_string(&broken).unwrap(), "bad(x = ;\n");
-
-        let chk_err = cmd_fmt(&dir, true).unwrap_err().to_string();
-        assert!(chk_err.contains("1 need formatting, 1 failed"));
-        assert_eq!(fs::read_to_string(&good).unwrap(), "f(x:int)->int = x+1;\n");
-
-        let fmt_err = cmd_fmt(&dir, false).unwrap_err().to_string();
-        assert!(fmt_err.contains("1 formatted, 0 unchanged, 1 failed"));
-        assert_eq!(
-            fs::read_to_string(&good).unwrap(),
-            "f(x: int) -> int = x + 1;\n"
-        );
-        assert_eq!(fs::read_to_string(&broken).unwrap(), "bad(x = ;\n");
-
-        fs::remove_file(&broken).unwrap();
-        let ok_fmt = cmd_fmt(&dir, false).unwrap();
-        assert!(ok_fmt.contains("0 formatted, 1 unchanged, 0 failed"));
-        let ok_chk = cmd_fmt(&dir, true).unwrap();
-        assert!(ok_chk.contains("1 formatted, 0 need formatting, 0 failed"));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+#[path = "commands_fmt_tests.rs"]
+mod format_cli_tests;

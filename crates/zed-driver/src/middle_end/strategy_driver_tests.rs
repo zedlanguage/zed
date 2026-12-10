@@ -155,7 +155,7 @@ fn proof_unlocks_classify_niche_unions_ddg_ranks_and_negative_controls() {
 
 #[test]
 fn enrich_ddg_unlocks_handles_parbool_and_uncertified_rec_while_rejecting_forgeries() {
-    // 1. ParBool (`&&&`) compiles cleanly under Release while failing closed on DDG unlocks (`0`).
+    // 1. ParBool (`&&&`) compiles cleanly under Release and earns grounded Tier2BranchInduced DDG unlocks.
     let pb_src = "par_check(a: bool, b: bool) -> bool = a &&& b;\n\
                   main() -> bool = par_check(true, true);\n";
     let pb_unit =
@@ -163,7 +163,7 @@ fn enrich_ddg_unlocks_handles_parbool_and_uncertified_rec_while_rejecting_forger
     assert!(!pb_unit.has_errors());
     let pb_rep = pb_unit.middle_end.unwrap();
     assert!(pb_rep.applied);
-    assert_eq!(pb_rep.ddg_vectorizable, 0);
+    assert!(pb_rep.ddg_vectorizable > 0);
 
     // 2. Uncertified general recursion compiles cleanly with `ddg_vectorizable == 0`,
     //    while tampering its `TraceOrderCert` digest STILL fails closed with `Err`.

@@ -71,6 +71,8 @@ pub enum Prim {
     StrFromBytes,
     /// Apply a signed codec layer instruction to a configured operand.
     CodecApply,
+    /// Apply a DBSP Z-set/stream/window/delay/wave/nested-fix operator `(op, a, b, c)`.
+    DbspApply,
 
     /// Numeric cast `int(x) -> int | #notFinite` (truncates finite floats/rats toward zero).
     CastToInt,
@@ -287,6 +289,7 @@ impl Prim {
                 | Self::StrByteLen
                 | Self::StrBytes
                 | Self::CodecApply
+                | Self::DbspApply
                 | Self::StrFromBytes
                 | Self::CastToInt
                 | Self::CastToF64

@@ -412,12 +412,20 @@ fn remap_metadata(module: &ZirModule, batch: &EditBatch, maps: &CompactMaps, out
             });
         }
     }
+    out.stream_plans = module.stream_plans.clone();
+    out.memoized_funcs = module.memoized_funcs.clone();
+    out.foreign_imports = module.foreign_imports.clone();
+    out.c_exports = module.c_exports.clone();
 }
 
 #[cfg(test)]
 mod tests {
-    use super::flatten_substitutions;
-    use zed_zir::ValueId;
+    use super::{compact_module_with_node_map, flatten_substitutions};
+    use crate::fuse_check::index::EditBatch;
+    use zed_zir::{
+        OrderTag, StreamEffect, StreamPlan, StreamStage, StreamStageId, StreamStageKind, ValueId,
+        WaveScopeDepth, ZirModule,
+    };
 
     #[test]
     fn flatten_substitutions_compresses_chains_joins_and_self_loops_in_linear_time() {
@@ -436,5 +444,28 @@ mod tests {
         assert_eq!(subst[3], None);
         assert_eq!(subst[4], Some(ValueId(4)));
         assert_eq!(subst[5], Some(ValueId(3)));
+    }
+
+    #[test]
+    fn compact_module_preserves_attached_stream_plans() {
+        let mut m = ZirModule::new();
+        m.stream_plans.push(StreamPlan {
+            stages: vec![StreamStage {
+                id: StreamStageId(0),
+                region_id: 0,
+                scope: WaveScopeDepth(0),
+                order: OrderTag::Lex,
+                effect: StreamEffect::Pure,
+                kind: StreamStageKind::Source {
+                    source_id: 0,
+                    initially_distinct: true,
+                },
+            }],
+            outputs: vec![StreamStageId(0)],
+        });
+        let expected = m.stream_plans.clone();
+        let mut batch = EditBatch::new(&m);
+        let (out, _) = compact_module_with_node_map(&mut m, &mut batch);
+        assert_eq!(out.stream_plans, expected);
     }
 }

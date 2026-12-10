@@ -164,6 +164,9 @@ pub(crate) fn check_eq_finiteness(
     span: Span,
 ) {
     for ty in [lhs, rhs] {
+        if env.blocks.in_interface_law && matches!(env.arena.get(ty), Some(TypeNode::Any)) {
+            continue;
+        }
         if !is_finite_collection(&env.arena, ty) {
             let diag = non_finite_op_diag(&env.arena, interner, span, op.as_str(), ty);
             push_constrained_diag(env, interner, diag);

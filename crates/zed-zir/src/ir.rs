@@ -284,10 +284,16 @@ pub struct ZirModule {
     pub intrinsics: Vec<IntrinsicTag>,
     /// Optional `@cryptosafe` function tags enforced during intrinsic lowering (`R9-04b`).
     pub cryptosafe_funcs: Vec<FuncId>,
+    /// Optional `@memoized` pure function tags lowered via `MemoArena` (`R5-02b`).
+    pub memoized_funcs: Vec<FuncId>,
     /// Optional requested `--cpu-tiers` specifications for multi-target builds (`R9-04b`).
     pub cpu_tiers: Vec<CpuTierSpec>,
     /// Optional multi-target per-tier specialized variant dispatch entries (`R9-04b`).
     pub tier_variants: Vec<TierVariantEntry>,
+    /// Optional `@foreign` native/isolated FFI import descriptors (`R7-03a`).
+    pub foreign_imports: Vec<crate::ffi_meta::ZirForeignImport>,
+    /// Optional `@export("c")` C-ABI export descriptors (`R7-03a`).
+    pub c_exports: Vec<crate::ffi_meta::ZirCExport>,
 }
 
 impl ZirModule {
@@ -318,8 +324,11 @@ impl ZirModule {
             dag_schedules: Vec::new(),
             intrinsics: Vec::new(),
             cryptosafe_funcs: Vec::new(),
+            memoized_funcs: Vec::new(),
             cpu_tiers: Vec::new(),
             tier_variants: Vec::new(),
+            foreign_imports: Vec::new(),
+            c_exports: Vec::new(),
         }
     }
 
@@ -439,5 +448,47 @@ impl ZirModule {
     #[must_use]
     pub fn is_cryptosafe_func(&self, func: FuncId) -> bool {
         self.cryptosafe_funcs.contains(&func)
+    }
+
+    /// Returns `true` iff `func` is tagged `@memoized`.
+    #[must_use]
+    pub fn is_memoized_func(&self, func: FuncId) -> bool {
+        self.memoized_funcs.contains(&func)
+    }
+}
+
+impl crate::builder::ModuleBuilder {
+    /// Marks top-level function `func` as `@memoized` for content-addressed `MemoArena` lowering.
+    pub fn record_memoized(&mut self, func: FuncId) {
+        let funcs = &mut self.module_mut().memoized_funcs;
+        if !funcs.contains(&func) {
+            funcs.push(func);
+        }
+    }
+}
+
+pub(crate) fn mix_memoized_digest(base: zed_hash::Digest, funcs: &[FuncId]) -> zed_hash::Digest {
+    if funcs.is_empty() {
+        return base;
+    }
+    let mut h = zed_hash::Hasher::new(zed_hash::Domain::Zir);
+    h.write_tag(0xA8);
+    h.write_digest(base);
+    h.write_u64(funcs.len() as u64);
+    for &fid in funcs {
+        h.write_u32(fid.0);
+    }
+    h.finish()
+}
+
+pub(crate) fn remap_func_id_list(
+    src: &[FuncId],
+    func_remap: &[Option<FuncId>],
+    dst: &mut Vec<FuncId>,
+) {
+    for &fid in src {
+        if let Some(new_fid) = func_remap.get(fid.index()).copied().flatten() {
+            dst.push(new_fid);
+        }
     }
 }

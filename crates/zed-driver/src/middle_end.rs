@@ -15,8 +15,14 @@
 
 mod egraph_newton;
 pub mod egraph_pass;
+mod guard;
+pub mod reactive_pass;
+pub mod reactive_remarks;
 pub mod reuse_fuse_pass;
 pub mod strategy_driver;
+pub mod stream_fuse_pass;
+/// Vectorization, `intrinsic_vec`, `BilinearCert`, `ParFork`, and placement middle-end pass (`R7-02b` + `R9-04b`).
+pub mod vector_par_pass;
 
 pub use egraph_pass::{
     EGraphCertEntry, EGraphPassConfig, EGraphPassOutput, check_egraph_cert,
@@ -28,16 +34,18 @@ pub use strategy_driver::{
     select_strategy_mode, validate_cryptosafe_fast_path, validate_strategy_for_mode,
 };
 
+use guard::optimize_and_check;
+pub use guard::unsupported_table;
 use zed_intern::Interner;
 use zed_opt::strategy::OptStrategyMode;
 use zed_opt::{
     Determinism, OptError, PipelineOptConfig, PipelineOptResult, apply_fold_plans, optimize_module,
 };
 use zed_stage::{StageLimits, StagedUnit};
-use zed_zir::{AliasClass, ModuleRcPlan, ZirModule, validate_module};
+use zed_zir::{ModuleRcPlan, ZirModule, validate_module};
 
 use crate::DriverError;
-use crate::oracle_opt::{check_r3_opt_audit, plan_and_verify_opt_rc};
+use crate::oracle_opt::plan_and_verify_opt_rc;
 
 /// Configuration for [`crate::compile_source`].
 #[derive(Clone, Copy, Debug)]
@@ -123,10 +131,28 @@ pub struct MiddleEndReport {
     pub niche_unboxed: usize,
     /// Values certified eligible for alias-free affine vectorization via `DdgEdgeRank`.
     pub ddg_vectorizable: usize,
+    /// Certified vectorized `Theta` loops and SLP packs (`zed_opt::vectorize`).
+    pub vectorized_loops: usize,
+    /// Tier-aware `zed_opt::intrinsic_vec` rewrites and vectorized tier-wrapper plans.
+    pub intrinsic_vec_rewrites: usize,
+    /// Certified `BilinearCert` lowerings verified by `zed-verify` (`zed_opt::bilinear_lower`).
+    pub bilinear_lowerings: usize,
+    /// Admitted `ParFork` parallel lanes and coarsened `DagSchedule` chunks (`zed_opt::par_fork_plan`).
+    pub par_fork_chunks: usize,
+    /// Verified antichain multicore CPU / GPU placement decisions (`zed_opt::placement`).
+    pub placement_decisions: usize,
     /// Node count of the residual module before optimization.
     pub nodes_before: usize,
     /// Node count of the residual module after optimization.
     pub nodes_after: usize,
+    /// `R9-01c` reactive staging, soft-reactive hoisting, and retained-port counters.
+    pub reactive: reactive_pass::ReactivePassStats,
+    /// `R5-02a/stream-fuse` stream plans optimized in Release mode.
+    pub stream_plans_fused: usize,
+    /// `StreamFuseCert`s independently verified to `Grade::Proved`.
+    pub stream_fuse_certs_verified: usize,
+    /// Intermediate stream stages eliminated by `stream_fuse`.
+    pub stream_stages_eliminated: usize,
 }
 
 impl MiddleEndReport {
@@ -144,7 +170,9 @@ impl std::fmt::Display for MiddleEndReport {
             "middle-end: level={:?} applied={} law_rewrites={} fusions={} deforested={} \
              cert_steps={} fold_plans={} egraph_funcs={} egraph_merges={} \
              reuse_tokens_paired={} trmc_lowered={} rec_fusions_verified={} \
-             proof_unlocks={} niche_unboxed={} ddg_vec={} strategy=",
+             proof_unlocks={} niche_unboxed={} ddg_vec={} \
+             vectorized_loops={} intrinsic_vec_rewrites={} bilinear_lowerings={} \
+             par_fork_chunks={} placement_decisions={} strategy=",
             self.level,
             self.applied,
             self.law_rewrites,
@@ -160,39 +188,31 @@ impl std::fmt::Display for MiddleEndReport {
             self.proof_unlocks,
             self.niche_unboxed,
             self.ddg_vectorizable,
+            self.vectorized_loops,
+            self.intrinsic_vec_rewrites,
+            self.bilinear_lowerings,
+            self.par_fork_chunks,
+            self.placement_decisions,
         )?;
         for byte in &self.strategy_digest[..8] {
             write!(f, "{byte:02x}")?;
         }
-        write!(f, " nodes={}->{}", self.nodes_before, self.nodes_after)?;
+        write!(
+            f,
+            " nodes={}->{} reactive_hot={} reactive_hoisted={} reactive_luts={} reactive_memos={} retained_ports={}",
+            self.nodes_before,
+            self.nodes_after,
+            self.reactive.hot_path_nodes,
+            self.reactive.hoisted_nodes,
+            self.reactive.static_luts,
+            self.reactive.memo_checkpoints,
+            self.reactive.retained_ports_admitted,
+        )?;
         match self.skipped {
             Some(reason) => write!(f, " skipped={reason}"),
             None => Ok(()),
         }
     }
-}
-
-/// Returns the name of the first module table that compaction does not carry
-/// across, or `None` when the module is safe to optimize.
-#[must_use]
-pub fn unsupported_table(m: &ZirModule) -> Option<&'static str> {
-    let tables = [
-        (m.ddg_ranks.is_empty(), "ddg_ranks"),
-        (m.theta_plans.is_empty(), "theta_plans"),
-        (m.frame_plans.is_empty(), "frame_plans"),
-        (m.patch_plans.is_empty(), "patch_plans"),
-        (m.splice_plans.is_empty(), "splice_plans"),
-        (m.stream_plans.is_empty(), "stream_plans"),
-        (m.dag_schedules.is_empty(), "dag_schedules"),
-        (m.intrinsics.is_empty(), "intrinsics"),
-        (m.cryptosafe_funcs.is_empty(), "cryptosafe_funcs"),
-        (m.cpu_tiers.is_empty(), "cpu_tiers"),
-        (m.tier_variants.is_empty(), "tier_variants"),
-    ];
-    tables
-        .iter()
-        .find(|(empty, _)| !empty)
-        .map(|&(_, name)| name)
 }
 
 /// Optimized residual module paired with its re-planned, balanced refcount plan.
@@ -429,6 +449,26 @@ fn optimize_residual_inner(
         if let Some((rf_mod, rf_rc)) = rf.replaced {
             (opt, rc) = (rf_mod, rf_rc);
         }
+        let reactive_out = reactive_pass::run_reactive_middle_end_pass(
+            &opt,
+            interner,
+            None,
+            zed_stage::reactive::ReactivityProfile::balanced(),
+            zed_rt::retained_port::PortRetentionProfile::balanced(),
+            &[],
+        )?;
+        report.reactive = reactive_out.stats;
+        if let Some((hoisted_mod, hoisted_rc)) = reactive_out.rewritten {
+            opt = hoisted_mod;
+            rc = hoisted_rc;
+        }
+        let sf = stream_fuse_pass::run_stream_fuse_pass(&mut opt)?;
+        report.stream_plans_fused = sf.plans_optimized;
+        report.stream_fuse_certs_verified = sf.certs_verified;
+        report.stream_stages_eliminated = sf.stages_eliminated;
+        if vector_par_pass::run_vector_par_passes(&mut opt, interner, &mut report)? {
+            rc = plan_and_verify_opt_rc(&mut opt)?;
+        }
     }
     let unlocks = compute_module_proof_unlocks(&opt, None, &schedule)?;
     report.strategy_digest = unlocks.strategy_digest;
@@ -443,41 +483,6 @@ fn optimize_residual_inner(
         report,
         egraph_certs,
     })
-}
-
-fn optimize_and_check(
-    before: &ZirModule,
-    interner: &Interner,
-    cfg: &PipelineOptConfig,
-    optimizer: Optimizer,
-    report: &mut MiddleEndReport,
-) -> Result<OptimizedModule, DriverError> {
-    let before = &untrusted_unique(before);
-    validate_module(before).map_err(OptError::from)?;
-    let out = optimizer(before, interner, cfg)?;
-    report.law_rewrites = out.law_stats.rewrites_applied;
-    report.fusions = out.fuse_stats.fusions_applied;
-    report.deforested = out.fuse_stats.deforested_intermediates;
-    report.cert_steps = out.cert.steps.len();
-    let mut opt = out.module;
-    validate_module(&opt).map_err(OptError::from)?;
-    check_r3_opt_audit(before, &opt, &out.cert, interner, true)?;
-    let rc = plan_and_verify_opt_rc(&mut opt)?;
-    Ok((opt, rc))
-}
-
-/// Copy of `module` with every input `AliasClass::Unique` edge fact reset to
-/// `Unknown`. The refcount planner never trusts input `Unique` either; the
-/// re-planning step writes back `Unique` only where it proves exclusive
-/// ownership, so laws gated on `Unique` never act on an unproved claim.
-fn untrusted_unique(module: &ZirModule) -> ZirModule {
-    let mut out = module.clone();
-    for fact in &mut out.edge_facts {
-        if fact.alias == AliasClass::Unique {
-            fact.alias = AliasClass::Unknown;
-        }
-    }
-    out
 }
 
 #[cfg(test)]

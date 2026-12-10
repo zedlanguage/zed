@@ -70,11 +70,59 @@ pub mod cpu_feat {
     pub const RV_ZKT: u64 = 1 << 23;
     /// Active hardware Data-Independent Timing contract (DOIT/DIT/`Zkt`).
     pub const DIT_DOIT: u64 = 1 << 24;
+    /// x86-64 SSSE3 (`pshufb`).
+    pub const SSSE3: u64 = 1 << 25;
+    /// x86-64 AVX-512 Byte and Word.
+    pub const AVX512BW: u64 = 1 << 26;
+    /// x86-64 AVX-512 Conflict Detection.
+    pub const AVX512CD: u64 = 1 << 27;
+    /// x86-64 AVX-512 Doubleword and Quadword.
+    pub const AVX512DQ: u64 = 1 << 28;
+    /// x86-64 AVX-512 Vector Length Extensions.
+    pub const AVX512VL: u64 = 1 << 29;
+    /// x86-64 AVX-512 VBMI (`vpermb`).
+    pub const AVX512VBMI: u64 = 1 << 30;
+    /// x86-64 AVX-512 VBMI2.
+    pub const AVX512VBMI2: u64 = 1 << 31;
+    /// x86-64 AVX-512 BITALG.
+    pub const AVX512BITALG: u64 = 1 << 32;
+    /// x86-64 AVX-512 VPOPCNTDQ.
+    pub const AVX512VPOPCNTDQ: u64 = 1 << 33;
+    /// x86-64 AVX-512 VNNI (`vpdpbusd`).
+    pub const AVX512VNNI: u64 = 1 << 34;
+    /// x86-64 AVX-512 IFMA.
+    pub const AVX512IFMA: u64 = 1 << 35;
+    /// x86-64 GFNI.
+    pub const GFNI: u64 = 1 << 36;
+    /// x86-64 VAES.
+    pub const VAES: u64 = 1 << 37;
+    /// x86-64 VPCLMULQDQ.
+    pub const VPCLMULQDQ: u64 = 1 << 38;
 
+    /// Composite mask for x86-64-v2+ (SSE2..SSE4.2 + POPCNT + PCLMULQDQ + AES).
+    pub const X86_V2_PLUS: u64 = SSE2 | SSSE3 | SSE41 | SSE42 | POPCNT | PCLMULQDQ | AES;
     /// Composite mask for x86-64-v3.
     pub const X86_V3: u64 = SSE2 | SSE41 | SSE42 | POPCNT | LZCNT | BMI1 | BMI2 | AVX | AVX2 | FMA;
+    /// Composite mask for x86-64-v3+ (v3 + SSSE3 + PCLMULQDQ + AES, without SHA-NI).
+    pub const X86_V3_PLUS: u64 = X86_V3 | SSSE3 | PCLMULQDQ | AES;
     /// Composite mask for x86-64-v4.
     pub const X86_V4: u64 = X86_V3 | AVX512F | AES | SHA | PCLMULQDQ;
+    /// Composite mask for x86-64-v4+ (Ice Lake / Zen 4 / Zen 5).
+    pub const X86_V4_PLUS: u64 = X86_V3_PLUS
+        | AVX512F
+        | AVX512BW
+        | AVX512CD
+        | AVX512DQ
+        | AVX512VL
+        | AVX512VBMI
+        | AVX512VBMI2
+        | AVX512BITALG
+        | AVX512VPOPCNTDQ
+        | AVX512VNNI
+        | AVX512IFMA
+        | GFNI
+        | VAES
+        | VPCLMULQDQ;
     /// Composite mask for x86-64 crypto tier (v3 + AES-NI + SHA + PCLMULQDQ).
     pub const X86_CRYPTO: u64 = X86_V3 | AES | SHA | PCLMULQDQ;
     /// Composite mask for AArch64 crypto tier.
@@ -115,13 +163,11 @@ fn encode_feature_flags(flags: &[(bool, u64)]) -> u64 {
     mask
 }
 
-/// Probes native host ISA capability bits strictly by hardware feature flags
-/// (never CPU vendor strings).
-#[must_use]
-pub fn detect_native_host_features() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    let mask = encode_feature_flags(&[
+#[cfg(target_arch = "x86_64")]
+fn detect_x86_64_features() -> u64 {
+    encode_feature_flags(&[
         (std::is_x86_feature_detected!("sse2"), cpu_feat::SSE2),
+        (std::is_x86_feature_detected!("ssse3"), cpu_feat::SSSE3),
         (std::is_x86_feature_detected!("sse4.1"), cpu_feat::SSE41),
         (std::is_x86_feature_detected!("sse4.2"), cpu_feat::SSE42),
         (std::is_x86_feature_detected!("popcnt"), cpu_feat::POPCNT),
@@ -135,15 +181,64 @@ pub fn detect_native_host_features() -> u64 {
         (std::is_x86_feature_detected!("avx2"), cpu_feat::AVX2),
         (std::is_x86_feature_detected!("fma"), cpu_feat::FMA),
         (std::is_x86_feature_detected!("avx512f"), cpu_feat::AVX512F),
+        (
+            std::is_x86_feature_detected!("avx512bw"),
+            cpu_feat::AVX512BW,
+        ),
+        (
+            std::is_x86_feature_detected!("avx512cd"),
+            cpu_feat::AVX512CD,
+        ),
+        (
+            std::is_x86_feature_detected!("avx512dq"),
+            cpu_feat::AVX512DQ,
+        ),
+        (
+            std::is_x86_feature_detected!("avx512vl"),
+            cpu_feat::AVX512VL,
+        ),
+        (
+            std::is_x86_feature_detected!("avx512vbmi"),
+            cpu_feat::AVX512VBMI,
+        ),
+        (
+            std::is_x86_feature_detected!("avx512vbmi2"),
+            cpu_feat::AVX512VBMI2,
+        ),
+        (
+            std::is_x86_feature_detected!("avx512bitalg"),
+            cpu_feat::AVX512BITALG,
+        ),
+        (
+            std::is_x86_feature_detected!("avx512vpopcntdq"),
+            cpu_feat::AVX512VPOPCNTDQ,
+        ),
+        (
+            std::is_x86_feature_detected!("avx512vnni"),
+            cpu_feat::AVX512VNNI,
+        ),
+        (
+            std::is_x86_feature_detected!("avx512ifma"),
+            cpu_feat::AVX512IFMA,
+        ),
+        (std::is_x86_feature_detected!("gfni"), cpu_feat::GFNI),
+        (std::is_x86_feature_detected!("vaes"), cpu_feat::VAES),
+        (
+            std::is_x86_feature_detected!("vpclmulqdq"),
+            cpu_feat::VPCLMULQDQ,
+        ),
         (std::is_x86_feature_detected!("aes"), cpu_feat::AES),
         (std::is_x86_feature_detected!("sha"), cpu_feat::SHA),
         (
             std::is_x86_feature_detected!("pclmulqdq"),
             cpu_feat::PCLMULQDQ,
         ),
-    ]);
-    #[cfg(target_arch = "aarch64")]
-    let mask = encode_feature_flags(&[
+    ])
+}
+
+#[cfg(target_arch = "aarch64")]
+fn detect_aarch64_features() -> u64 {
+    encode_feature_flags(&[
         (
             std::arch::is_aarch64_feature_detected!("neon"),
             cpu_feat::NEON,
@@ -172,7 +267,17 @@ pub fn detect_native_host_features() -> u64 {
             std::arch::is_aarch64_feature_detected!("dit"),
             cpu_feat::DIT_DOIT,
         ),
-    ]);
+    ])
+}
+
+/// Probes native host ISA capability bits strictly by hardware feature flags
+/// (never CPU vendor strings).
+#[must_use]
+pub fn detect_native_host_features() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    let mask = detect_x86_64_features();
+    #[cfg(target_arch = "aarch64")]
+    let mask = detect_aarch64_features();
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let mask = 0u64;
     mask & !INIT_BIT

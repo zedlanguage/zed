@@ -165,11 +165,13 @@ pub fn check_nonblocking_port_policy(
     check_port_descriptor(port, in_nonblocking_fn, interner)
 }
 
-/// Extracted `@nonblocking` / `@stateless` / `@foreign` flags on a declaration.
+/// Extracted `@nonblocking` / `@stateless` / `@foreign` / `@pure` / `@cryptosafe` flags on a declaration.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct DeclNonblockingFlags {
     pub(super) declared_nonblocking: bool,
     pub(super) is_foreign: bool,
+    pub(super) declared_pure: bool,
+    pub(super) declared_cryptosafe: bool,
 }
 
 pub(super) fn extract_decl_nonblocking_flags(
@@ -181,6 +183,8 @@ pub(super) fn extract_decl_nonblocking_flags(
         match interner.resolve(a.name) {
             Some("nonblocking" | "stateless") => out.declared_nonblocking = true,
             Some("foreign") => out.is_foreign = true,
+            Some("pure") => out.declared_pure = true,
+            Some("cryptosafe") => out.declared_cryptosafe = true,
             _ => {}
         }
     }

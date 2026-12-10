@@ -7,6 +7,7 @@ use zed_intern::SymId;
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession, FrameResult, StepTarget};
 use crate::eval_frames::{Frame, FuelBoundary, tail_reaches_restore_env};
+use crate::eval_memo::MemoLookup;
 use crate::fix_tx::restore_env_binding;
 use crate::term::{Term, TermArena, TermId};
 use crate::value::Value;
@@ -183,6 +184,11 @@ impl EvalSession<'_, '_> {
                 got: args.len(),
             });
         }
+        let memo_store = match self.lookup_memo_call(closure.body, &args) {
+            MemoLookup::Hit(cached) => return Ok(FrameResult::Next(StepTarget::Apply(cached))),
+            MemoLookup::Miss { fn_id, key_digest } => Some(Frame::MemoStore { fn_id, key_digest }),
+            MemoLookup::NotMemoized | MemoLookup::Skip => None,
+        };
         let action = self.check_func_fuel_on_call(closure.body, frames);
         let boundary = match action {
             FuelCallAction::Exhausted(atom) => {
@@ -195,12 +201,15 @@ impl EvalSession<'_, '_> {
         for (param, arg) in closure.params.into_iter().zip(args) {
             callee_env.insert(param, arg);
         }
-        if boundary.is_none() && tail_reaches_restore_env(frames) {
+        if boundary.is_none() && memo_store.is_none() && tail_reaches_restore_env(frames) {
             while matches!(frames.last(), Some(Frame::RestoreBind { .. })) {
                 frames.pop();
             }
             self.env = callee_env;
         } else {
+            if let Some(ms) = memo_store {
+                frames.push(ms);
+            }
             if let Some(bf) = boundary {
                 frames.push(bf);
             }

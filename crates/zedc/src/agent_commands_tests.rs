@@ -106,6 +106,11 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         calls: None,
         uses_port: None,
         handle: None,
+        type_sig: None,
+        pure_only: false,
+        no_writes: false,
+        by_hash: None,
+        duplicates: false,
         json: false,
     }))?;
     assert!(refs_out.contains("expr_ref"));
@@ -115,6 +120,11 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         calls: Some("inc".to_owned()),
         uses_port: None,
         handle: None,
+        type_sig: None,
+        pure_only: false,
+        no_writes: false,
+        by_hash: None,
+        duplicates: false,
         json: true,
     }))?;
     assert!(calls_out.contains("incoming_call"));
@@ -125,6 +135,11 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
             calls: None,
             uses_port: Some("stdout".to_owned()),
             handle: None,
+            type_sig: None,
+            pure_only: false,
+            no_writes: false,
+            by_hash: None,
+            duplicates: false,
             json: false,
         }))
         .is_ok()
@@ -140,6 +155,11 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         calls: None,
         uses_port: None,
         handle: Some(handle_token),
+        type_sig: None,
+        pure_only: false,
+        no_writes: false,
+        by_hash: None,
+        duplicates: false,
         json: true,
     }))?;
     assert!(handle_out.contains("\"mode\":\"handle\""));
@@ -150,6 +170,11 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
             calls: None,
             uses_port: None,
             handle: None,
+            type_sig: None,
+            pure_only: false,
+            no_writes: false,
+            by_hash: None,
+            duplicates: false,
             json: false,
         }))
         .is_err()
@@ -287,6 +312,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         remarks: None,
         deny_warnings: false,
         dot_assign: false,
+        incremental: false,
     })?;
     assert!(plan.contains("local-control-or-fallback"));
     let default_plan = execute(Command::Check {
@@ -300,6 +326,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         remarks: None,
         deny_warnings: false,
         dot_assign: false,
+        incremental: false,
     })?;
     assert!(default_plan.contains("proof-waiver"));
 
@@ -432,6 +459,11 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
             calls: None,
             uses_port: None,
             handle: None,
+            type_sig: None,
+            pure_only: false,
+            no_writes: false,
+            by_hash: None,
+            duplicates: false,
             json: false,
         }))
         .is_err()
@@ -443,6 +475,11 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
             calls: None,
             uses_port: None,
             handle: Some("#zzzz".to_owned()),
+            type_sig: None,
+            pure_only: false,
+            no_writes: false,
+            by_hash: None,
+            duplicates: false,
             json: false,
         }))
         .is_err()

@@ -185,6 +185,7 @@ pub(crate) fn emit_aot_shaken(
         emit_main: true,
         stack_limit: config.stack_limit,
         port_caps: config.port_caps.clone(),
+        main_limits: config.main_limits,
         output_mode: config.output_mode,
         comp_dir: config.comp_dir.clone(),
         module_name,

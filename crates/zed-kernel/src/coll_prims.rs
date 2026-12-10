@@ -53,20 +53,8 @@ impl EvalSession<'_, '_> {
             | Prim::BytesGet
             | Prim::BytesSlice
             | Prim::BytesConcat => eval_bytes_prim(&mut self.families, prim, args, self.atoms),
-            Prim::CodecApply => {
-                let [op, param, v] = take_n::<3>(args, prim)?;
-                let eval = self
-                    .arena
-                    .codec_eval
-                    .ok_or(KernelError::TypeMismatch { prim })?;
-                let (Value::Int(op), Value::Int(param)) = (&op, &param) else {
-                    return Ok(EvalOutcome::Value(Value::atom(self.atoms.invalid)));
-                };
-                match op.to_i64().zip(param.to_i64()) {
-                    Some((o, p)) => Ok(eval(o, p, self.materialize_value(v)?, self.atoms)),
-                    None => Ok(Value::atom(self.atoms.invalid)),
-                }
-            }
+            Prim::CodecApply => self.eval_codec_apply_prim(args)?,
+            Prim::DbspApply => self.eval_dbsp_apply_prim(args)?,
             Prim::RangeGet => eval_range_get(args, self.atoms),
             Prim::RangeContains => eval_range_contains(args, self.atoms),
             Prim::RangeSlice => eval_range_slice(args, self.atoms),
@@ -99,6 +87,51 @@ impl EvalSession<'_, '_> {
             _ => return self.eval_map_set_prim(prim, args).map(EvalOutcome::Value),
         };
         pure_res.map(EvalOutcome::Value).map_err(EvalBreak::from)
+    }
+
+    fn eval_codec_apply_prim(
+        &mut self,
+        args: Vec<Value>,
+    ) -> Result<Result<Value, KernelError>, EvalBreak> {
+        let [op, param, v] = take_n::<3>(args, Prim::CodecApply)?;
+        let eval = self.arena.codec_eval.ok_or(KernelError::TypeMismatch {
+            prim: Prim::CodecApply,
+        })?;
+        let (Value::Int(op), Value::Int(param)) = (&op, &param) else {
+            return Ok(Ok(Value::atom(self.atoms.invalid)));
+        };
+        Ok(match op.to_i64().zip(param.to_i64()) {
+            Some((o, p)) => Ok(eval(o, p, self.materialize_value(v)?, self.atoms)),
+            None => Ok(Value::atom(self.atoms.invalid)),
+        })
+    }
+
+    fn eval_dbsp_apply_prim(
+        &mut self,
+        args: Vec<Value>,
+    ) -> Result<Result<Value, KernelError>, EvalBreak> {
+        let [op, a, b, c] = take_n::<4>(args, Prim::DbspApply)?;
+        let eval = self.arena.dbsp_eval.ok_or(KernelError::TypeMismatch {
+            prim: Prim::DbspApply,
+        })?;
+        for w in [&op, &a, &b, &c] {
+            if w.is_atom() {
+                return Ok(Ok(w.clone()));
+            }
+        }
+        let Value::Int(op_i) = &op else {
+            return Ok(Ok(Value::atom(self.atoms.invalid)));
+        };
+        Ok(match op_i.to_i64() {
+            Some(code) => Ok(eval(
+                code,
+                self.materialize_value(a)?,
+                self.materialize_value(b)?,
+                self.materialize_value(c)?,
+                self.atoms,
+            )),
+            None => Ok(Value::atom(self.atoms.invalid)),
+        })
     }
 
     fn materialize_checked(

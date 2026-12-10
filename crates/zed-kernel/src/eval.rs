@@ -15,6 +15,7 @@ use crate::eval_frames::{
     Frame, apply_match_arms, apply_range_start, range_end, seq_term_len_and_item, start_seq_term,
 };
 use crate::eval_fuel::FuncFuelState;
+use crate::eval_memo::FuncMemoState;
 use crate::family::FamilyArena;
 use crate::fix::FixSchedule;
 use crate::fix_tx::{
@@ -22,7 +23,7 @@ use crate::fix_tx::{
 };
 use crate::keypath::{KeyPath, OriginKind};
 use crate::lineage_hooks::ProvenanceTracker;
-use crate::port::{PortHost, PureRegionCtx, PureRegionKind};
+use crate::port::{PortHost, PureRegionCtx};
 use crate::term::{Prim, Term, TermArena, TermId};
 use crate::value::{Closure, FamilyId, Value};
 
@@ -75,6 +76,7 @@ pub struct EvalSession<'a, 'p> {
     pub(crate) intrinsic_fv_cache: FastHashMap<TermId, BTreeSet<SymId>>,
     pub(crate) provenance: Option<Box<ProvenanceTracker>>,
     pub(crate) func_fuel: Option<Box<FuncFuelState>>,
+    pub(crate) func_memo: Option<Box<FuncMemoState>>,
 }
 
 pub(crate) enum FoldOpEval {
@@ -123,6 +125,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             intrinsic_fv_cache: FastHashMap::default(),
             provenance: None,
             func_fuel: None,
+            func_memo: None,
         }
     }
 
@@ -191,34 +194,6 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             *rem -= 1;
         }
         Ok(())
-    }
-
-    pub(crate) fn push_pure_ctx(
-        &mut self,
-        kind: PureRegionKind,
-        keypath: Vec<Value>,
-        is_abs: bool,
-    ) {
-        self.pure_stack.push(PureRegionCtx { kind, keypath });
-        self.pure_stack_is_abs.push(is_abs);
-    }
-
-    pub(crate) fn pop_pure_ctx(&mut self) {
-        self.pure_stack.pop();
-        self.pure_stack_is_abs.pop();
-    }
-
-    pub(crate) fn current_keypath(&self) -> Vec<Value> {
-        let start = self
-            .pure_stack_is_abs
-            .iter()
-            .rposition(|&is_abs| is_abs)
-            .unwrap_or(0);
-        let mut out = Vec::new();
-        for ctx in &self.pure_stack[start..] {
-            out.extend(ctx.keypath.iter().cloned());
-        }
-        out
     }
 
     /// Core explicit iterative stack-machine loop (zero native recursion).

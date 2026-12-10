@@ -66,6 +66,9 @@ pub(crate) fn compute_pure_funcs(
     for &fid in extra_impure {
         mark_impure(fid.index(), &mut is_pure, &mut impure_q);
     }
+    for imp in &module.foreign_imports {
+        mark_impure(imp.func.index(), &mut is_pure, &mut impure_q);
+    }
 
     for (fid, func) in module.funcs.iter_enumerated() {
         let fidx = fid.index();

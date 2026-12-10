@@ -217,6 +217,12 @@ fn collect_spec_decl_obligations(
     let waiver = waiver_for(col.ast, col.interner, annots, "law");
     match col.ast.decl(inner_id) {
         Some(Decl::Interface { name, members, .. }) => {
+            let is_theory = annots
+                .iter()
+                .any(|a| col.interner.resolve(a.name) == Some("theory"));
+            if is_theory {
+                return;
+            }
             let iname = sym_str(col.interner, *name).to_owned();
             for member in members {
                 if let zed_syntax::ast::InterfaceMember::Law {
@@ -248,14 +254,19 @@ fn collect_spec_decl_obligations(
         }) => {
             let lname = sym_str(col.interner, *name).to_owned();
             let span = col.ast.decl_span(inner_id).unwrap_or_else(Span::synthetic);
-            col.process_prop(
-                format!("{lname}::law"),
-                SurfaceObligationKind::Law,
-                span,
-                *body,
-                params,
-                waiver,
-            );
+            let deferred_to_theories = proof.is_some_and(|p| {
+                crate::theories_wire::expr_has_chain_or_reflect(col.ast, p, col.interner)
+            });
+            if !deferred_to_theories {
+                col.process_prop(
+                    format!("{lname}::law"),
+                    SurfaceObligationKind::Law,
+                    span,
+                    *body,
+                    params,
+                    waiver,
+                );
+            }
             if let Some(p_expr) = proof {
                 let mut found = Vec::new();
                 col.collect_nested_expr(&lname, *p_expr, params, &mut found);

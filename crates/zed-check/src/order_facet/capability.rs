@@ -439,6 +439,8 @@ pub(super) fn builtin_ambient_capability(name: &str) -> Option<Capability> {
             Some(Capability::Named("stdio".to_owned()))
         }
         "getEnv" | "envVar" => Some(Capability::Named("env".to_owned())),
+        "pmu_open" | "pmu_start" | "pmu_stop_read" | "pmu_close" | "heap_alloc_bytes"
+        | "heap_live_objects" => Some(Capability::Port("Pmu".to_owned())),
         _ => None,
     }
 }

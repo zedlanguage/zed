@@ -12,7 +12,7 @@ use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_syntax::ast::{AstArena, BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, Stmt};
 
 use crate::effects::{
-    is_builtin_or_unresolved_callee, is_builtin_write_sink_name, push_non_block_children,
+    is_builtin_or_unresolved_callee, is_builtin_void_sink_name, push_non_block_children,
     push_stmt_body_exprs,
 };
 use crate::env::TypeEnv;
@@ -332,7 +332,7 @@ fn check_call_stmt_only_dep(
     }
     matches!(ast.expr(callee), Some(Expr::Name(s)) if interner
         .resolve(*s)
-        .is_some_and(|n| is_builtin_write_sink_name(n) || n == "emit"))
+        .is_some_and(|n| is_builtin_void_sink_name(n) || n == "emit"))
 }
 
 /// Strictly iterative Form-0 fallback for expressions not yet classified by
@@ -401,7 +401,7 @@ fn loop_has_exposed_outputs(ast: &AstArena, interner: &Interner, eid: ExprId) ->
 fn is_builtin_method_sink(interner: &Interner, method: SymId) -> bool {
     interner
         .resolve(method)
-        .is_some_and(|m| is_builtin_write_sink_name(m) || matches!(m, "send" | "emit"))
+        .is_some_and(|m| is_builtin_void_sink_name(m) || matches!(m, "send" | "emit"))
 }
 
 fn is_known_empty_method(
@@ -469,5 +469,5 @@ fn is_known_empty_call(
     is_builtin_or_unresolved_callee(resolved, callee)
         && matches!(ast.expr(callee), Some(Expr::Name(s)) if interner
             .resolve(*s)
-            .is_some_and(|n| is_builtin_write_sink_name(n) || n == "emit"))
+            .is_some_and(|n| is_builtin_void_sink_name(n) || n == "emit"))
 }

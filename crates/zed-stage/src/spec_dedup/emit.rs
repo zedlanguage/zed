@@ -70,6 +70,7 @@ pub(crate) fn emit_deduplicated_residual(
     }
 
     let mut final_mod = emitter.builder.finish();
+    final_mod.stream_plans = cand.module.stream_plans.clone();
     validate_module(&final_mod)?;
     let rc_plan = plan_and_verify_rc(&mut final_mod)?;
     for vid in zed_verify::find_multi_use_unique_values(&final_mod) {
@@ -402,6 +403,14 @@ impl CompactEmitter<'_> {
                 && seen_crypto.insert(new_fid)
             {
                 self.builder.record_cryptosafe(new_fid);
+            }
+        }
+        self.builder.copy_ffi_metadata_from(self.src, |fid| {
+            self.cand_to_final_fid.get(fid.index()).copied()
+        });
+        for &fid in &self.src.memoized_funcs {
+            if let Some(&new_fid) = self.cand_to_final_fid.get(fid.index()) {
+                self.builder.record_memoized(new_fid);
             }
         }
         for info in &self.src.remaps {

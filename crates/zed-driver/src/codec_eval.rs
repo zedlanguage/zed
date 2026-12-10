@@ -45,7 +45,7 @@ fn read(v: &Value, op: i64, depth: u8) -> Option<V<'_>> {
                 .iter()
                 .map(|v| read(v, op, depth + 1))
                 .collect::<Option<_>>()?;
-            if matches!(op, 34 | 35) && depth == 1
+            if matches!(op, 34 | 35 | 39 | 40) && depth == 1
                 || matches!(op.unsigned_abs(), 37 | 38) && depth == 0
             {
                 V::Tuple(vals)

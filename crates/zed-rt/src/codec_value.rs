@@ -4,6 +4,8 @@
 use crate::{codec_bin as bin, codec_text as text};
 use std::borrow::Cow;
 
+pub use crate::codec_value_archive::MAX_DECOMPRESSED_BYTES;
+
 /// Values crossing a codec layer. Bytes can borrow the native input buffer.
 #[derive(Debug, PartialEq)]
 pub enum CodecValue<'a> {
@@ -94,7 +96,7 @@ pub fn apply_codec(op: i64, param: i64, value: CodecValue<'_>) -> Output {
     match id {
         1..=17 => binary(id, op > 0, param, &value),
         18..=30 => crate::codec_value_text::apply(id, op > 0, param, &value),
-        31..=37 => crate::codec_value_archive::apply(id, op > 0, value),
+        31..=37 | 39 | 40 => crate::codec_value_archive::apply(id, op > 0, param, value),
         38 => crate::codec_value_offset::rebase(param, &value),
         _ => Err(CodecFailure::invalid("codec", "unknown layer")),
     }
@@ -247,8 +249,12 @@ pub fn valid_param(op: i64, param: i64) -> bool {
         26 => matches!(param, 0 | 1),
         18..=20 => matches!(param.unsigned_abs(), 1 | 2),
         25 => u32::try_from(param).ok().and_then(char::from_u32).is_some(),
-        1..=37 => param == 0,
-        38 => (1..=35).contains(&param),
+        1..=30 | 36..=37 => param == 0,
+        31..=35 | 39 | 40 => {
+            param == 0
+                || (op < 0 && u64::try_from(param).is_ok_and(|n| n <= MAX_DECOMPRESSED_BYTES))
+        }
+        38 => (1..=35).contains(&param) || matches!(param, 39 | 40),
         _ => false,
     }
 }

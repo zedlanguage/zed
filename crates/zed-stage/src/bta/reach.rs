@@ -216,7 +216,8 @@ fn compute_func_summaries(
     ];
     for (fid_idx, summary) in local.iter_mut().enumerate() {
         let fid = FuncId(u32::try_from(fid_idx).unwrap_or(u32::MAX));
-        summary.is_pure_static_callable &= !seeds.impure_funcs.contains(&fid);
+        summary.is_pure_static_callable &=
+            !seeds.impure_funcs.contains(&fid) && !module.is_foreign_import(fid);
         summary.introduces_secret |= seeds.cryptosafe_funcs.contains(&fid);
     }
     let mut cg = DiGraphBuilder::with_nodes(f_count);

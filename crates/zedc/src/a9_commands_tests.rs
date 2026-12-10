@@ -91,6 +91,7 @@ fn info_c_library_run_and_build_flags_cover_all_paths() {
         file: src.clone(),
         stack_limit: 64,
         replay_record: None,
+        port: Default::default(),
         opt: CliOptLevel::Fast,
         no_proof_opts: false,
         verify_pins: false,
@@ -109,6 +110,7 @@ fn info_c_library_run_and_build_flags_cover_all_paths() {
         file: src.clone(),
         stack_limit: 64,
         replay_record: None,
+        port: Default::default(),
         opt: CliOptLevel::Fast,
         no_proof_opts: false,
         verify_pins: false,
@@ -133,6 +135,7 @@ fn info_c_library_run_and_build_flags_cover_all_paths() {
         file: cli_src,
         stack_limit: 64,
         replay_record: None,
+        port: Default::default(),
         opt: CliOptLevel::Fast,
         no_proof_opts: false,
         verify_pins: false,
@@ -153,6 +156,7 @@ fn info_c_library_run_and_build_flags_cover_all_paths() {
         file: nan_src,
         stack_limit: 64,
         replay_record: None,
+        port: Default::default(),
         opt: CliOptLevel::Fast,
         no_proof_opts: false,
         verify_pins: false,
@@ -447,34 +451,49 @@ main() -> int = checked_call(1) + clamp_pos(3);\n",
     );
 
     // zedc abi dump (--json and --header)
+    let abi_src = dir.join("math_lib_c.zed");
+    fs::write(
+        &abi_src,
+        "struct Pt { x: f64, y: f64 }\n\
+@export(\"c\")\nclamp_pos(x: i64) -> i64 = if x < 0 { 0 } else { x };\n\
+@export(\"c\")\nsum_two(a: i32, b: i32 = 1) -> i64 = a + b;\n\
+main() -> int = 0;\n",
+    )
+    .unwrap();
     let abi_json = execute_tool(ToolingCommand::Abi(AbiArgs {
         action: AbiAction::Dump {
-            file: src.clone(),
-            prefix: None,
+            file: abi_src.clone(),
+            prefix: Some("math_lib".to_owned()),
             header: false,
             json: true,
             dot_assign: false,
+            target_abi: None,
+            std: None,
         },
     }))
     .unwrap();
     assert!(abi_json.contains("\"abi_hash\"") && abi_json.contains("math_lib_clamp_pos"));
     let abi_hdr = execute_tool(ToolingCommand::Abi(AbiArgs {
         action: AbiAction::Dump {
-            file: src.clone(),
+            file: abi_src.clone(),
             prefix: Some("9bad".to_owned()),
             header: true,
             json: false,
             dot_assign: false,
+            target_abi: None,
+            std: None,
         },
     }));
     assert!(abi_hdr.is_err());
     let abi_hdr_ok = execute_tool(ToolingCommand::Abi(AbiArgs {
         action: AbiAction::Dump {
-            file: src.clone(),
+            file: abi_src,
             prefix: Some("demo".to_owned()),
             header: true,
             json: false,
             dot_assign: false,
+            target_abi: Some("sysv-amd64".to_owned()),
+            std: Some("cpp11".to_owned()),
         },
     }))
     .unwrap();
@@ -803,4 +822,108 @@ type Num = int;\n",
     )));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c_spec_and_types_direct_coverage_and_fail_closed_edges() {
+    use zed_codegen::c_abi::{AbiStandard, CAbiTarget, CTypeArena};
+    use zed_intern::Interner;
+    use zed_span::FileId;
+    use zed_syntax::parse_module;
+
+    let parse_spec = |src: &str, only_ann: bool| {
+        let mut interner = Interner::new();
+        let parsed = parse_module(FileId(0), src, &mut interner);
+        assert!(
+            parsed.errors.is_empty(),
+            "parse errors: {:?}",
+            parsed.errors
+        );
+        let mut arena = CTypeArena::new();
+        crate::abi_and_proof::c_spec::build_export_spec_checked(
+            &mut arena,
+            &parsed.arena,
+            &parsed.top_decls,
+            &interner,
+            "cspec",
+            CAbiTarget::SysVAmd64,
+            AbiStandard::C11,
+            only_ann,
+        )
+    };
+
+    let ok_src = r#"
+@foreign
+struct EmptyOpaque {}
+
+struct Boxed {
+    arr: [u16; 4],
+    p: Ptr(u8) | #none,
+    flag: bool with nonNull(),
+}
+
+@export("c", arena: true)
+fn_atoms() -> (#ok | #err) | #retry = #ok;
+
+@export("c", arena: true)
+fn_slice(s: Utf8String) -> [i64] = [1];
+
+@export("c", arena: true)
+fn_map(s: Utf8String) -> Map(i64, i64) = {};
+
+@export("c", arena: true)
+fn_rec(s: Utf8String) -> { a: i64 } = { a = 1 };
+
+@export("c", arena: true)
+fn_scalar(x: i32) -> i32 | #bad = x;
+
+@export("c")
+fn_unit_ty(b: Boxed) -> Unit = ();
+
+@export("rust")
+ignored_rust(x: int) -> int = x;
+"#;
+    assert_eq!(
+        parse_spec(ok_src, true).map(|s| s.functions.len()).ok(),
+        Some(6)
+    );
+
+    let fail_cases = [
+        ("@export(\"c\") f(x) -> i32 = 0;", true),
+        ("@export(\"c\") f(x: i32) = x;", true),
+        ("@export(\"c\", arena: true) f() -> i32 | f64 = 1;", true),
+        ("f(x: i32) -> i32 = x;", true),
+        ("@foreign\n@align(\"bad\")\nstruct S { a: u8 }", false),
+        ("@foreign\n@packed(3)\nstruct S { a: u8 }", false),
+        ("@foreign\nstruct S { a: u8 with at(\"bad\") }", false),
+        ("@foreign\nstruct S { a: u8 with align(\"bad\") }", false),
+        ("@foreign\nstruct S { a: u32 with bits(\"bad\") }", false),
+        ("@export(\"c\") f(x: NoSuchType) -> i32 = 0;", true),
+        ("@export(\"c\") f(x: int) -> i32 = 0;", true),
+        ("@export(\"c\") f(x: Map(i32, i32)) -> i32 = 0;", true),
+        ("@export(\"c\") f(x: [u8]) -> i32 = 0;", true),
+        ("@export(\"c\") f(x: [u8; 2, 3]) -> i32 = 0;", true),
+        ("@export(\"c\") f(x: [u8; N]) -> i32 = 0;", true),
+        ("@export(\"c\") f(x: (i32) -> i32) -> i32 = 0;", true),
+        ("@export(\"c\") f(x: i32 | #none) -> i32 = 0;", true),
+        ("@export(\"c\") f(x: i32 | f64) -> i32 = 0;", true),
+        ("@export(\"c\") f(x: (i32 | f64) | #bad) -> i32 = 0;", true),
+        ("@export(\"c\") f(x: Ptr(NoSuchType)) -> i32 = 0;", true),
+        ("@export(\"c\") f(x: [NoSuchType; 4]) -> i32 = 0;", true),
+        ("@export(\"c\") f(x: NoSuchType | #none) -> i32 = 0;", true),
+        (
+            "@foreign\nstruct S { a: u8 with align(999999999999) }",
+            false,
+        ),
+        ("@foreign\nstruct S { a: u32 with bits(999) }", false),
+        ("@export() f(x: i32) -> i32 = 0;", true),
+        ("@export(123) f(x: i32) -> i32 = 0;", true),
+        ("struct A { b: B }\nstruct B { a: A }", false),
+    ];
+    for (src, only_ann) in fail_cases {
+        assert!(
+            parse_spec(src, only_ann).is_err(),
+            "expected failure for:\n{src}"
+        );
+    }
 }

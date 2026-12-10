@@ -121,8 +121,10 @@ pub(crate) fn rewrite_residual_module_with_impure(
     if let Some(err) = rw.first_err {
         return Err(err);
     }
+    let mut module = rw.builder.finish();
+    module.stream_plans = pre_spec.stream_plans.clone();
     Ok(RewriteOutput {
-        module: rw.builder.finish(),
+        module,
         side_table: rw.side_table,
         folded_values: rw.folded_values,
         pruned_branches: rw.pruned_branches,
@@ -384,7 +386,9 @@ impl ResidualRewriter<'_> {
         span: Span,
     ) {
         match kind {
-            NodeKind::Const(cid) => self.step_const(rw.dst_region, nid, cid, old_outs, span),
+            NodeKind::Const(cid) => {
+                self.step_const(rw.dst_region, nid, cid, old_outs, out_facts, span);
+            }
             NodeKind::LoadParam { index } => {
                 self.step_load_param(rw, nid, index, old_outs, out_facts, span);
             }

@@ -132,6 +132,7 @@ fn finalize_unit_effects(
     let (ast, decls) = (&parsed.arena, parsed.top_decls.as_slice());
     zed_check::contracts::check_contracts(typed, ast, decls, resolved, interner, source);
     check_top_level_indexed_defs_unit(typed, ast, decls, resolved, interner, source);
+    zed_check::ffi::wire::wire_check_unit_ffi(typed, ast, decls, interner);
     prune_resolved_builtin_method_errors(
         &parsed.arena,
         typed,
@@ -140,6 +141,7 @@ fn finalize_unit_effects(
         resolved,
     );
     zed_check::facet_wire::check_typed_unit_facets(typed, ast, decls, resolved, interner);
+    zed_check::theories_wire::check_unit_theories(typed, ast, decls, resolved, interner);
     let rec_effects = publish_rec_effects_from_typed(
         &parsed.arena,
         &parsed.top_decls,
@@ -478,19 +480,17 @@ impl InterleavedExecutor<'_> {
         let fn_ctx = fn_return_ctx(self.env, &self.inputs, decl);
         verify_fn_return(self.env, &self.inputs, decl, info.if_expr, joined, fn_ctx);
         if self.has_new_error(diag_before) {
-            CheckOutcome::Poisoned
-        } else {
-            self.mark_fn_checked(def);
-            CheckOutcome::SettledDynamic
+            return CheckOutcome::Poisoned;
         }
+        self.mark_fn_checked(def);
+        CheckOutcome::SettledDynamic
     }
 
     fn mark_fn_checked(&mut self, def: Option<DefId>) {
         if let Some(d) = def
             && let Some(entry) = self.all_pure_fns.funcs.get(&d).cloned()
         {
-            let is_zero_arg = entry.1.is_empty();
-            let body = entry.2;
+            let (is_zero_arg, body) = (entry.1.is_empty(), entry.2);
             self.active_pure_fns.funcs.insert(d, entry);
             if is_zero_arg && let PeEvalOutcome::Evaluated(val) = self.eval_cached(body) {
                 self.active_pure_fns.settled_zero_arg.insert(d, val);

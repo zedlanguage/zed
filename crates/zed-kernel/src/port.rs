@@ -110,6 +110,18 @@ pub trait PortHost {
     ) -> Result<Value, KernelError> {
         self.lookup(port, key, keypath, atoms)
     }
+
+    /// Executes a synchronous port/store/policy call `(port, op, args) -> Value`.
+    fn sync(
+        &mut self,
+        _port: SymId,
+        _op: u32,
+        _args: &[Value],
+        _keypath: &[Value],
+        atoms: BuiltinAtoms,
+    ) -> Result<Value, KernelError> {
+        Ok(Value::atom(atoms.io_error))
+    }
 }
 
 #[derive(Clone, Debug)]

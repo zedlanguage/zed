@@ -9,6 +9,8 @@ mod abi_and_proof;
 mod agent_commands;
 #[cfg(test)]
 mod agent_commands_tests;
+mod bench_cmd;
+mod bench_eval;
 mod commands;
 #[cfg(test)]
 mod commands_tests;
@@ -16,28 +18,30 @@ mod cover_and_ports;
 mod diff_commands;
 mod doc_commands;
 mod gpu_commands;
+mod incremental_cmd;
 mod info_and_test;
 mod inspect_commands;
+mod live_debug_commands;
 mod lsp_commands;
 mod lsp_json;
+mod lsp_session_rpc;
+pub mod mcp_patch_rpc;
 mod merge_driver;
 mod pkg_commands;
+mod port_cli;
 mod protocol_commands;
 mod repl;
+pub mod repl_cmd;
 mod rewrite_commands;
 #[cfg(test)]
 mod rewrite_commands_tests;
-
-use std::path::PathBuf;
-use std::process::ExitCode;
-
+#[cfg(test)]
+mod wave1b_cov_tests;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use zed_codegen::c_abi::CTypeArena;
+use std::path::PathBuf;
+use std::process::ExitCode;
 use zed_driver::{DEFAULT_STACK_LIMIT, MiddleEndLevel, SyntaxMode};
-use zed_intern::Interner;
-use zed_syntax::ast::{AstArena, DeclId};
-use zed_zir::ZirModule;
 
 use crate::abi_and_proof::{AbiArgs, ProofArgs, cmd_abi, cmd_proof};
 use crate::agent_commands::{
@@ -57,9 +61,11 @@ use crate::inspect_commands::{
     ExplainArgs, InspectArgs, MemArgs, SizeArgs, TargetsArgs, cmd_explain, cmd_inspect, cmd_mem,
     cmd_size, cmd_targets,
 };
+use crate::live_debug_commands::{LiveDebugArgs, cmd_live_debug};
 use crate::lsp_commands::{LspArgs, cmd_lsp};
 use crate::merge_driver::{MergeDriverArgs, cmd_merge_driver};
 use crate::pkg_commands::{CheckOpts, cmd_build_pkg, cmd_check_pkg, cmd_pin, cmd_run_pkg};
+use crate::port_cli::RunPortArgs;
 use crate::protocol_commands::{KernelArgs, McpArgs, cmd_kernel, cmd_mcp};
 use crate::rewrite_commands::{RewriteArgs, cmd_rewrite};
 
@@ -93,8 +99,10 @@ pub(crate) enum Command {
         file: PathBuf,
         #[arg(long, default_value_t = DEFAULT_STACK_LIMIT)]
         stack_limit: u32,
-        #[arg(long)]
+        #[arg(long, alias = "record-log")]
         replay_record: Option<PathBuf>,
+        #[command(flatten)]
+        port: RunPortArgs,
         #[arg(long, value_enum, default_value_t = CliOptLevel::Release)]
         opt: CliOptLevel,
         #[arg(long)]
@@ -139,6 +147,9 @@ pub(crate) enum Command {
         deny_warnings: bool,
         #[arg(long)]
         dot_assign: bool,
+        /// Verify workspace units through the `DirtyConeEngine` incremental session.
+        #[arg(long)]
+        incremental: bool,
     },
     /// Compute, write, or verify framed BLAKE3 `@hash` import pins and `zed.pins`.
     Pin {
@@ -156,12 +167,14 @@ pub(crate) enum Command {
     },
     /// Execute inline `test { ... }` tables (`--only`, `--skip`, `--replay-only`, `--mutate`).
     Test(TestArgs),
-    /// Deterministically replay a Zed file against a recorded `ZEDRLOG2` log.
+    /// Deterministically replay a Zed file against a recorded `ZEDRLOG3`/`ZEDRLOG2` log.
     Replay {
         file: PathBuf,
         log: PathBuf,
         #[arg(long, default_value_t = DEFAULT_STACK_LIMIT)]
         stack_limit: u32,
+        #[arg(long)]
+        dot_assign: bool,
     },
     /// Serve version-locked, ring-accurate embedded agent documentation.
     Skills(SkillsArgs),
@@ -256,6 +269,9 @@ pub(crate) enum ToolingCommand {
     Kernel(KernelArgs),
     /// Print compiler version, target triple, prelude BLAKE3 digest, and workspace configuration.
     Info(InfoArgs),
+    /// Time-travel `Replay`/`Continue` checkpoint resume and `--debug-nan-origin` inspector.
+    #[command(name = "live-debug")]
+    LiveDebug(LiveDebugArgs),
 }
 
 pub(crate) fn execute(command: Command) -> Result<String> {
@@ -269,7 +285,8 @@ pub(crate) fn execute(command: Command) -> Result<String> {
             file,
             log,
             stack_limit,
-        } => cmd_replay(&file, &log, stack_limit),
+            dot_assign,
+        } => cmd_replay(&file, &log, stack_limit, syntax_mode_flag(dot_assign)),
         Command::Skills(args) => cmd_skills(args),
         Command::View(args) => cmd_view(args),
         Command::Query(args) => cmd_query(args),
@@ -298,6 +315,7 @@ fn execute_tooling_command(command: ToolingCommand) -> Result<String> {
         ToolingCommand::Ports(args) => cmd_ports(args),
         ToolingCommand::Kernel(args) => cmd_kernel(args),
         ToolingCommand::Info(args) => cmd_info(args),
+        ToolingCommand::LiveDebug(args) => cmd_live_debug(args),
     }
 }
 
@@ -307,6 +325,7 @@ fn execute_pkg_command(command: Command, wasm: bool) -> Result<String> {
             file,
             stack_limit,
             replay_record,
+            port,
             opt,
             no_proof_opts,
             verify_pins,
@@ -322,6 +341,7 @@ fn execute_pkg_command(command: Command, wasm: bool) -> Result<String> {
                 file: &file,
                 stack_limit,
                 replay_record: replay_record.as_deref(),
+                port,
                 opt: opt.into(),
                 middle_end: opt.middle_end(),
                 enable_proof_opts: !no_proof_opts,
@@ -350,6 +370,7 @@ fn execute_pkg_command(command: Command, wasm: bool) -> Result<String> {
             remarks,
             deny_warnings,
             dot_assign,
+            incremental,
         } => cmd_check_pkg(&CheckOpts {
             file: &file,
             format: format.into(),
@@ -362,6 +383,7 @@ fn execute_pkg_command(command: Command, wasm: bool) -> Result<String> {
             remarks: remarks.as_deref(),
             deny_warnings,
             syntax_mode: syntax_mode_flag(dot_assign),
+            incremental,
         }),
         _ => Ok(String::new()),
     }
@@ -375,12 +397,10 @@ fn execute_build_command(b: BuildCliArgs) -> Result<String> {
     if target == Some("gpu") || gpu_commands::is_mlir(b.backend.as_deref()) {
         return gpu_commands::build(b);
     }
-    let middle_end = if b.opt == CliOptLevel::Off {
-        MiddleEndLevel::Off
-    } else if b.debug {
-        MiddleEndLevel::Debug
-    } else {
-        b.opt.middle_end()
+    let middle_end = match b.opt {
+        CliOptLevel::Off => MiddleEndLevel::Off,
+        _ if b.debug => MiddleEndLevel::Debug,
+        opt => opt.middle_end(),
     };
     let args = BuildArgs {
         file: &b.file,
@@ -444,65 +464,14 @@ pub fn run_cli() -> ExitCode {
     }
 }
 
-/// Scaling-harness entrypoint for `zedc doc` `@docHidden` attribute check (`O(1)`).
-#[must_use]
-pub fn bench_a9_has_doc_hidden(ast: &AstArena, id: DeclId, interner: &Interner) -> bool {
-    doc_commands::has_doc_hidden(ast, id, interner)
-}
-
-/// Scaling-harness entrypoint for `zedc ports` `O(|V| + |E|)` call-graph BFS.
-#[must_use]
-pub fn bench_a9_audit_zir_ports(module: &ZirModule, interner: &Interner) -> usize {
-    cover_and_ports::audit_zir_ports(module, interner).len()
-}
-
-/// Scaling-harness entrypoint for `zedc doc` public declaration + doc-comment indexing.
-#[must_use]
-pub fn bench_a9_collect_public_doc_items(
-    source: &str,
-    ast: &AstArena,
-    top_decls: &[DeclId],
-    interner: &Interner,
-) -> usize {
-    doc_commands::collect_public_doc_items(source, ast, top_decls, interner).len()
-}
-
-/// Scaling-harness entrypoint for `zedc abi dump` C export specification construction.
-#[must_use]
-pub fn bench_a9_build_export_spec(
-    arena: &mut CTypeArena,
-    ast: &AstArena,
-    top_decls: &[DeclId],
-    interner: &Interner,
-    prefix: &str,
-) -> usize {
-    abi_and_proof::build_export_spec(arena, ast, top_decls, interner, prefix)
-        .functions
-        .len()
-}
-
-/// Scaling-harness entrypoint for `zedc merge-driver` 3-way structural merge.
-#[must_use]
-pub fn bench_a9_merge_three_way(base: &str, ours: &str, theirs: &str, mode: SyntaxMode) -> usize {
-    merge_driver::merge_three_way_sources(base, ours, theirs, mode)
-        .map_or(0, |res| res.merged_decls)
-}
-
-pub use lsp_commands::LspServer;
-
-/// Scaling-harness entrypoint for zero-allocation non-comment LSP reflow rejection (`O(1)`).
-#[must_use]
-pub fn bench_lsp_non_comment_reflow_check(
-    source: &str,
-    line: usize,
-    utf16_char: usize,
-    max_width: usize,
-) -> bool {
-    lsp_commands::reflow_comment_for_lsp(source, line, utf16_char, max_width).is_some()
-}
 #[doc(hidden)]
 pub use cover_and_ports::bench_cover_probes;
 #[doc(hidden)]
 pub use info_and_test::verdict::{bench_verdict_index, bench_verdict_lookup};
+pub use lsp_commands::LspServer;
+pub use port_cli::{
+    bench_a9_audit_zir_ports, bench_a9_build_export_spec, bench_a9_collect_public_doc_items,
+    bench_a9_has_doc_hidden, bench_a9_merge_three_way, bench_lsp_non_comment_reflow_check,
+};
 #[doc(hidden)]
 pub use repl::bench_repl_session;

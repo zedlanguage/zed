@@ -13,6 +13,8 @@
 pub mod elf_note;
 /// Fail-closed error types for `@foreign` lowering, sealing, locking, and variants.
 pub mod error;
+/// Native Cranelift JIT/AOT SSA lowering for `@foreign` direct and isolated call stubs.
+pub mod lower_ssa;
 /// Cryptographic native-bundle lockfile parser and iterative `DT_NEEDED` closure auditor.
 pub mod native_lock;
 /// `@foreign` import call-lowering plans and FP/handle marshaling schedules atop `c_abi`.

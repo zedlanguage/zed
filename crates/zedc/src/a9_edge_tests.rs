@@ -43,8 +43,9 @@ fn abi_proof_cover_and_ports_edge_paths() {
     fs::write(
         &cfile,
         "struct Pt { x: f64, y: f32 }\n\
+@export(\"c\")\n\
 all_prims(a: i8, b: u8, c: i16, d: u16, e: u32, f: u64, g: f32, p: Pt) -> i64 = 1;\n\
-untyped_and_void(x) = ();\n\
+@export(\"c\")\n\
 explicit_unit() -> () = ();\n\
 main() -> int = 0;\n",
     )
@@ -56,10 +57,28 @@ main() -> int = 0;\n",
             header: true,
             json: false,
             dot_assign: true,
+            target_abi: None,
+            std: Some("c11".to_owned()),
         },
     }))
     .unwrap();
     assert!(abi_hdr.contains("zed_9_capi_all_prims"));
+    let bad_abi = dir.join("bad_abi.zed");
+    fs::write(&bad_abi, "bad_fn(x: int) -> int = x;\n").unwrap();
+    assert!(
+        exec_tool(ToolingCommand::Abi(AbiArgs {
+            action: AbiAction::Dump {
+                file: bad_abi,
+                prefix: None,
+                header: false,
+                json: true,
+                dot_assign: false,
+                target_abi: Some("sysv-amd64".to_owned()),
+                std: None,
+            },
+        }))
+        .is_err()
+    );
 
     // 2. Proof update with dot_assign + error paths (compile error + missing proof artifact).
     let p_dot = exec_tool(ToolingCommand::Proof(ProofArgs {
@@ -202,6 +221,7 @@ exported_fn(x: int) -> int = { local f = (y: int) -> y + 1; f(fail_p(branch_a(x)
         file: cov_src.clone(),
         stack_limit: 64,
         replay_record: None,
+        port: Default::default(),
         opt: CliOptLevel::Fast,
         no_proof_opts: false,
         verify_pins: false,
@@ -220,6 +240,7 @@ exported_fn(x: int) -> int = { local f = (y: int) -> y + 1; f(fail_p(branch_a(x)
             file: lib_no_main.clone(),
             stack_limit: 64,
             replay_record: None,
+            port: Default::default(),
             opt: CliOptLevel::Fast,
             no_proof_opts: false,
             verify_pins: false,
@@ -239,6 +260,7 @@ exported_fn(x: int) -> int = { local f = (y: int) -> y + 1; f(fail_p(branch_a(x)
             file: lib_no_main.clone(),
             stack_limit: 64,
             replay_record: Some(dir.join("never_written.log")),
+            port: Default::default(),
             opt: CliOptLevel::Fast,
             no_proof_opts: false,
             verify_pins: false,
@@ -257,6 +279,7 @@ exported_fn(x: int) -> int = { local f = (y: int) -> y + 1; f(fail_p(branch_a(x)
             file: lib_no_main.clone(),
             stack_limit: 64,
             replay_record: None,
+            port: Default::default(),
             opt: CliOptLevel::Fast,
             no_proof_opts: false,
             verify_pins: false,
@@ -276,6 +299,7 @@ exported_fn(x: int) -> int = { local f = (y: int) -> y + 1; f(fail_p(branch_a(x)
             file: lib_no_main,
             stack_limit: 64,
             replay_record: None,
+            port: Default::default(),
             opt: CliOptLevel::Fast,
             no_proof_opts: false,
             verify_pins: false,
@@ -294,6 +318,7 @@ exported_fn(x: int) -> int = { local f = (y: int) -> y + 1; f(fail_p(branch_a(x)
             file: missing_f.clone(),
             stack_limit: 64,
             replay_record: None,
+            port: Default::default(),
             opt: CliOptLevel::Fast,
             no_proof_opts: false,
             verify_pins: false,
@@ -319,6 +344,7 @@ exported_fn(x: int) -> int = { local f = (y: int) -> y + 1; f(fail_p(branch_a(x)
             remarks: None,
             deny_warnings: false,
             dot_assign: false,
+            incremental: false,
         })
         .is_err()
     );
@@ -332,6 +358,7 @@ exported_fn(x: int) -> int = { local f = (y: int) -> y + 1; f(fail_p(branch_a(x)
         file: cli_app,
         stack_limit: 64,
         replay_record: None,
+        port: Default::default(),
         opt: CliOptLevel::Fast,
         no_proof_opts: false,
         verify_pins: false,
@@ -397,6 +424,7 @@ exported_fn(x: int) -> int = { local f = (y: int) -> y + 1; f(fail_p(branch_a(x)
             file: cfile.clone(),
             stack_limit: 64,
             replay_record: Some(dir.clone()),
+            port: Default::default(),
             opt: CliOptLevel::Fast,
             no_proof_opts: false,
             verify_pins: false,
@@ -449,6 +477,7 @@ exported_fn(x: int) -> int = { local f = (y: int) -> y + 1; f(fail_p(branch_a(x)
             remarks: None,
             deny_warnings: false,
             dot_assign: false,
+            incremental: false,
         })
         .is_err()
     );
@@ -458,6 +487,7 @@ exported_fn(x: int) -> int = { local f = (y: int) -> y + 1; f(fail_p(branch_a(x)
                 file: bad_type_f.clone(),
                 stack_limit: 64,
                 replay_record: None,
+                port: Default::default(),
                 opt: CliOptLevel::Fast,
                 no_proof_opts: false,
                 verify_pins: false,
@@ -784,6 +814,7 @@ fn round2_regressions_interp_diags_dot_assign_proof_merge_json_id_and_bench_hook
         file: type_err_f,
         stack_limit: 64,
         replay_record: None,
+        port: Default::default(),
         opt: CliOptLevel::Fast,
         no_proof_opts: false,
         verify_pins: false,

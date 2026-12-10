@@ -23,9 +23,7 @@ use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx, lower_region_outcome};
 #[cfg(test)]
 pub(crate) use crate::ssa_lower_ext::resolve_mach_srcloc;
-pub(crate) use crate::ssa_lower_ext::{
-    extract_compiled_debug, finish_top_frame_and_fuel, intern_blob_in_func,
-};
+pub(crate) use crate::ssa_lower_ext::{extract_compiled_debug, finish_top_frame_and_fuel};
 use crate::ssa_restitute::{emit_guarded_drop, emit_unconditional_dec_rc};
 use crate::tail_call::tail_borrow::TailBorrowPlan;
 use crate::tail_lower::tail_return_call::{emit_tail_borrow_mask_prologue_drops, func_tail_sig};
@@ -116,6 +114,7 @@ pub(crate) fn finish_top_func_body<M: Module>(
                 .declare_func_in_func(fl.mctx.rt.stack_leave, fl.builder.func);
             fl.builder.ins().call(leave, &[fl.ctx_val]);
         }
+        crate::ssa_memo::emit_memo_epilogue(&mut fl, &results, result_reprs);
         let mut ret_raw = Vec::new();
         for (idx, &repr) in result_reprs.iter().enumerate() {
             let v = results.get(idx).copied().unwrap_or(SsaVal::Unit);
@@ -444,8 +443,10 @@ pub(crate) fn define_entry_wrapper<M: Module>(
             call_args.push(builder.ins().iconst(types::I64, 0));
         }
         let target_ref = mctx.clif.declare_func_in_func(meta.clif_id, builder.func);
+        crate::ssa_memo::emit_memo_scope_enter(mctx, &mut builder, ctx_val);
         let call = builder.ins().call(target_ref, &call_args);
         let raw_res = builder.inst_results(call).to_vec();
+        crate::ssa_memo::emit_memo_scope_exit(mctx, &mut builder, ctx_val);
         let (rt, rp) = if let Some(&first_r) = ret_reprs.first() {
             let mut pos = 0;
             box_to_word(
@@ -462,4 +463,28 @@ pub(crate) fn define_entry_wrapper<M: Module>(
     mctx.clif.define_function(meta.wrapper_id, &mut ctx)?;
     mctx.clif.clear_context(&mut ctx);
     Ok(())
+}
+
+pub(crate) fn intern_blob_in_func<M: Module>(
+    fl: &mut crate::ssa_lower::FuncLowerCtx<'_, '_, M>,
+    bytes: &[u8],
+) -> Result<(cranelift_codegen::ir::Value, cranelift_codegen::ir::Value), CodegenError> {
+    if bytes.is_empty() {
+        let z = fl.builder.ins().iconst(types::I64, 0);
+        return Ok((z, z));
+    }
+    if fl.mctx.atoms_data.is_some() {
+        let did = fl.mctx.clif.declare_anonymous_data(false, false)?;
+        let mut desc = cranelift_module::DataDescription::new();
+        desc.define(bytes.to_vec().into_boxed_slice());
+        fl.mctx.clif.define_data(did, &desc)?;
+        let gv = fl.mctx.clif.declare_data_in_func(did, fl.builder.func);
+        let pv = fl.builder.ins().symbol_value(types::I64, gv);
+        let lv = fl.builder.ins().iconst(types::I64, bytes.len() as i64);
+        return Ok((pv, lv));
+    }
+    let (ptr, len) = fl.mctx.blobs.intern_bytes(bytes);
+    let pv = fl.builder.ins().iconst(types::I64, ptr);
+    let lv = fl.builder.ins().iconst(types::I64, len);
+    Ok((pv, lv))
 }

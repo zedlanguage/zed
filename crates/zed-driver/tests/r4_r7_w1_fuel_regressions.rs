@@ -921,6 +921,7 @@ fn eval_native_option_y_port_logs() -> Result<(PushTriple, PushTriple, PushTripl
         emit_main: true,
         stack_limit: zed_rt::DEFAULT_STACK_LIMIT,
         port_caps: caps,
+        main_limits: zed_rt::MainLimits::unbounded(),
         output_mode: AotOutputMode::PrintResult,
         comp_dir: String::new(),
         module_name: "option_y_port".to_owned(),

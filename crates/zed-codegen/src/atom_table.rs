@@ -80,6 +80,22 @@ pub struct AtomTable {
     pub bad_encoding: u32,
     /// Interned ID for `#notFinite`.
     pub not_finite: u32,
+    /// Interned ID for `#ok`.
+    pub ok: u32,
+    /// Interned ID for `#full`.
+    pub full: u32,
+    /// Interned ID for `#breakerOpen`.
+    pub breaker_open: u32,
+    /// Interned ID for `#contractMismatch`.
+    pub contract_mismatch: u32,
+    /// Interned ID for `#rateLimited`.
+    pub rate_limited: u32,
+    /// Interned ID for `#log`.
+    pub log_port: u32,
+    /// Interned ID for `#pmuUnavailable`.
+    pub pmu_unavailable: u32,
+    /// Interned ID for `#pmuMultiplexed`.
+    pub pmu_multiplexed: u32,
 }
 
 impl Default for AtomTable {
@@ -119,6 +135,14 @@ impl Default for AtomTable {
             fuel_exhausted: 32,
             bad_encoding: 33,
             not_finite: builtin_atom::NOT_FINITE,
+            ok: builtin_atom::OK,
+            full: builtin_atom::FULL,
+            breaker_open: builtin_atom::BREAKER_OPEN,
+            contract_mismatch: builtin_atom::CONTRACT_MISMATCH,
+            rate_limited: builtin_atom::RATE_LIMITED,
+            log_port: u32::MAX,
+            pmu_unavailable: builtin_atom::PMU_UNAVAILABLE,
+            pmu_multiplexed: builtin_atom::PMU_MULTIPLEXED,
         }
     }
 }
@@ -163,13 +187,21 @@ impl AtomTable {
             fuel_exhausted: interner.intern("fuelExhausted").0,
             bad_encoding: interner.intern("badEncoding").0,
             not_finite: interner.intern("notFinite").0,
+            ok: interner.intern("ok").0,
+            full: interner.intern("full").0,
+            breaker_open: interner.intern("breakerOpen").0,
+            contract_mismatch: interner.intern("contractMismatch").0,
+            rate_limited: interner.intern("rateLimited").0,
+            log_port: interner.intern("log").0,
+            pmu_unavailable: interner.intern("pmuUnavailable").0,
+            pmu_multiplexed: interner.intern("pmuMultiplexed").0,
         }
     }
 
-    /// Serializes this `#[repr(C)]` table into its exact 136-byte little-endian layout
+    /// Serializes this `#[repr(C)]` table into its exact 168-byte little-endian layout
     /// for embedding inside AOT `.rodata` sections.
     #[must_use]
-    pub fn to_le_bytes(&self) -> [u8; 136] {
+    pub fn to_le_bytes(&self) -> [u8; 168] {
         let fields = [
             self.div_by_zero,
             self.int_overflow,
@@ -205,8 +237,16 @@ impl AtomTable {
             self.fuel_exhausted,
             self.bad_encoding,
             self.not_finite,
+            self.ok,
+            self.full,
+            self.breaker_open,
+            self.contract_mismatch,
+            self.rate_limited,
+            self.log_port,
+            self.pmu_unavailable,
+            self.pmu_multiplexed,
         ];
-        let mut out = [0u8; 136];
+        let mut out = [0u8; 168];
         for (idx, f) in fields.iter().enumerate() {
             let off = idx * 4;
             out[off..off + 4].copy_from_slice(&f.to_le_bytes());

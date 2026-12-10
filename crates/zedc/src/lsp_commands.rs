@@ -8,7 +8,7 @@ use std::io::{self, BufRead, Write};
 
 use anyhow::Result;
 use clap::Args;
-use zed_driver::JsonWriter;
+use zed_driver::{LivePatchCap, LspSessionConfig, LspWorkspaceSession, PortCaps};
 use zed_hash::FastHashMap;
 use zed_span::FileId;
 use zed_syntax::{
@@ -19,6 +19,11 @@ use crate::commands::CliExitCode;
 use crate::lsp_json::{
     JsonVal, RpcId, full_doc_end_position, line_span_at, lsp_pos_to_byte_offset, parse_json,
     read_lsp_frame, scalar_col_to_utf16_col, utf16_col_to_scalar_col, write_lsp_frame,
+};
+use crate::lsp_session_rpc::{
+    begin_rpc_response, dispatch_session_request, extract_position, json_rpc_error,
+    json_rpc_null_result, write_live_evolve_experimental, write_semantic_capabilities,
+    write_text_edit,
 };
 
 /// CLI arguments for `zedc lsp`.
@@ -33,6 +38,9 @@ pub(crate) struct LspArgs {
     /// Exit cleanly after processing a single framed JSON-RPC message.
     #[arg(long)]
     pub(crate) once: bool,
+    /// Authorize W^X single-function live patching (`zed/livePatch`).
+    #[arg(long)]
+    pub(crate) live_patch: bool,
 }
 
 /// Computed LSP `TextEdit` and post-reflow UTF-16 cursor position.
@@ -56,7 +64,14 @@ pub(crate) fn cmd_lsp(args: LspArgs) -> Result<String> {
     } else {
         SyntaxMode::Legacy
     };
-    let clean_exit = serve_lsp_io(&mut reader, &mut writer, args.max_width, mode, args.once)?;
+    let clean_exit = serve_lsp_io(
+        &mut reader,
+        &mut writer,
+        args.max_width,
+        mode,
+        args.once,
+        args.live_patch,
+    )?;
     if !clean_exit {
         return Err(CliExitCode(1).into());
     }
@@ -66,6 +81,7 @@ pub(crate) fn cmd_lsp(args: LspArgs) -> Result<String> {
 /// Stateful LSP session handling framed JSON-RPC 2.0 requests and notifications.
 pub struct LspServer {
     docs: FastHashMap<String, String>,
+    session: LspWorkspaceSession,
     default_max_width: usize,
     syntax_mode: SyntaxMode,
     shutdown_requested: bool,
@@ -76,13 +92,36 @@ impl LspServer {
     /// Creates a new LSP session with the given default comment width and syntax mode.
     #[must_use]
     pub fn new(default_max_width: usize, syntax_mode: SyntaxMode) -> Self {
+        let cfg = LspSessionConfig {
+            syntax_mode,
+            ..LspSessionConfig::default()
+        };
         Self {
             docs: FastHashMap::default(),
+            session: LspWorkspaceSession::new(cfg),
             default_max_width: default_max_width.max(20),
             syntax_mode,
             shutdown_requested: false,
             exited: false,
         }
+    }
+
+    /// Enables live W^X single-function hot-patching (`zed/livePatch`) on this LSP server.
+    pub fn enable_live_patch(&mut self) {
+        let pcap = zed_driver::live_patch::LivePatchCap::new(PortCaps::deny_all(), true);
+        let ecap = LivePatchCap::new(1, "zedc-lsp");
+        self.session.enable_live_patch(pcap, ecap);
+    }
+
+    /// Borrows the underlying incremental [`LspWorkspaceSession`].
+    #[must_use]
+    pub const fn session(&self) -> &LspWorkspaceSession {
+        &self.session
+    }
+
+    /// Mutably borrows the underlying incremental [`LspWorkspaceSession`].
+    pub fn session_mut(&mut self) -> &mut LspWorkspaceSession {
+        &mut self.session
     }
 
     /// Processes a single JSON-RPC 2.0 payload, returning an optional JSON response
@@ -106,6 +145,11 @@ impl LspServer {
         if method == "shutdown" {
             self.shutdown_requested = true;
             return Some(json_rpc_null_result(&req_id));
+        }
+        if let Some(resp) =
+            dispatch_session_request(&mut self.session, &self.docs, &req_id, method, params)
+        {
+            return Some(resp);
         }
         Some(self.dispatch_readonly_request(&req_id, method, params))
     }
@@ -150,6 +194,7 @@ impl LspServer {
                     .and_then(JsonVal::as_str)
                 {
                     self.docs.remove(uri);
+                    let _ = self.session.close_unit(uri);
                 }
             }
             _ => {}
@@ -210,6 +255,7 @@ impl LspServer {
         w.begin_field_obj("capabilities");
         w.field_usize("textDocumentSync", 1);
         w.field_bool("documentFormattingProvider", true);
+        write_semantic_capabilities(&mut w);
         w.begin_field_obj("documentOnTypeFormattingProvider");
         w.field_str("firstTriggerCharacter", " ");
         w.begin_field_arr("moreTriggerCharacter");
@@ -223,6 +269,7 @@ impl LspServer {
         w.field_str("method", "zed/reflowComment");
         w.field_usize("defaultMaxWidth", self.default_max_width);
         w.end_obj();
+        write_live_evolve_experimental(&mut w);
         w.end_obj();
         w.end_obj();
         w.begin_field_obj("serverInfo");
@@ -413,8 +460,12 @@ pub(crate) fn serve_lsp_io(
     max_width: usize,
     mode: SyntaxMode,
     once: bool,
+    enable_live_patch: bool,
 ) -> Result<bool> {
     let mut server = LspServer::new(max_width, mode);
+    if enable_live_patch {
+        server.enable_live_patch();
+    }
     loop {
         let payload = match read_lsp_frame(reader) {
             Ok(Some(body)) => body,
@@ -435,57 +486,4 @@ pub(crate) fn serve_lsp_io(
             return Ok(true);
         }
     }
-}
-
-fn extract_position(val: Option<&JsonVal>) -> Option<(usize, usize)> {
-    let pos = val?;
-    let line = pos.get("line")?.as_usize()?;
-    let ch = pos.get("character")?.as_usize()?;
-    Some((line, ch))
-}
-
-fn begin_rpc_response(cap: usize, id: &RpcId) -> JsonWriter {
-    let mut w = JsonWriter::with_capacity(cap);
-    w.begin_obj();
-    w.field_str("jsonrpc", "2.0");
-    match id {
-        RpcId::Null => w.field_raw("id", "null"),
-        RpcId::Num(n) => w.field_raw("id", n),
-        RpcId::Str(s) => w.field_str("id", s),
-    }
-    w
-}
-
-fn write_text_edit(w: &mut JsonWriter, range: (usize, usize, usize), new_text: &str) {
-    let (start_line, end_line, end_char) = range;
-    w.begin_obj();
-    w.begin_field_obj("range");
-    w.begin_field_obj("start");
-    w.field_usize("line", start_line);
-    w.field_usize("character", 0);
-    w.end_obj();
-    w.begin_field_obj("end");
-    w.field_usize("line", end_line);
-    w.field_usize("character", end_char);
-    w.end_obj();
-    w.end_obj();
-    w.field_str("newText", new_text);
-    w.end_obj();
-}
-
-fn json_rpc_null_result(id: &RpcId) -> String {
-    let mut w = begin_rpc_response(64, id);
-    w.field_raw("result", "null");
-    w.end_obj();
-    w.finish()
-}
-
-fn json_rpc_error(id: &RpcId, code: i32, msg: &str) -> String {
-    let mut w = begin_rpc_response(msg.len() + 96, id);
-    w.begin_field_obj("error");
-    w.field_raw("code", &code.to_string());
-    w.field_str("message", msg);
-    w.end_obj();
-    w.end_obj();
-    w.finish()
 }

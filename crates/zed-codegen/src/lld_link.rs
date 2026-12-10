@@ -78,7 +78,7 @@ pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), CodegenError> {
 /// at `config.output_path`.
 pub fn link_executable(obj: &AotObject, config: &LinkConfig) -> Result<LinkedBinary, CodegenError> {
     let archive = ensure_runtime_archive(&config.archive)?;
-    link_with_archive(obj, config, &archive)
+    link_with_archive(obj, config, &archive, &[])
 }
 
 /// Links `obj` using an explicit caller-owned [`RuntimeArchiveCache`] to avoid
@@ -89,15 +89,54 @@ pub fn link_executable_with_cache(
     cache: &mut RuntimeArchiveCache,
 ) -> Result<LinkedBinary, CodegenError> {
     let archive = cache.ensure(&config.archive)?;
-    link_with_archive(obj, config, &archive)
+    link_with_archive(obj, config, &archive, &[])
 }
 
+/// Links `obj` together with explicit native `.a`/`.so` libraries under the
+/// Sealed Object Boundary policy (zero host `-rpath`/`DT_RUNPATH` leaks).
+pub fn link_executable_with_native_libs(
+    obj: &AotObject,
+    config: &LinkConfig,
+    native_libs: &[PathBuf],
+) -> Result<LinkedBinary, CodegenError> {
+    for lib in native_libs {
+        let raw = lib.to_string_lossy();
+        if raw.is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(link_err(format!("invalid native library path `{raw}`")));
+        }
+    }
+    let archive = ensure_runtime_archive(&config.archive)?;
+    let linked = link_with_archive(obj, config, &archive, native_libs)?;
+    let elf_bytes = fs::read(&linked.path).map_err(io_err)?;
+    let rpaths = match crate::ffi_call::extract_elf_rpaths(&elf_bytes) {
+        Ok(v) => v,
+        Err(e) => return Err(link_err(format!("failed auditing linked ELF rpaths: {e}"))),
+    };
+    if !rpaths.is_empty() {
+        return Err(link_err(format!(
+            "linked executable leaked host DT_RPATH/DT_RUNPATH entries: {}",
+            rpaths.join(", ")
+        )));
+    }
+    Ok(linked)
+}
+
+#[cfg(test)]
 pub(crate) fn build_link_args(
     config: &LinkConfig,
     tmp_obj: &Path,
     archive_path: &Path,
 ) -> Vec<OsString> {
-    let mut args: Vec<OsString> = Vec::with_capacity(12);
+    build_link_args_with_libs(config, tmp_obj, archive_path, &[])
+}
+
+fn build_link_args_with_libs(
+    config: &LinkConfig,
+    tmp_obj: &Path,
+    archive_path: &Path,
+    native_libs: &[PathBuf],
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::with_capacity(12 + native_libs.len());
     if config.linker == LinkerKind::Lld {
         args.push(OsString::from("-fuse-ld=lld"));
         args.push(OsString::from("-Wl,--icf=safe"));
@@ -109,6 +148,9 @@ pub(crate) fn build_link_args(
     }
     args.push(safe_cc_path(tmp_obj).into_os_string());
     args.push(safe_cc_path(archive_path).into_os_string());
+    for lib in native_libs {
+        args.push(safe_cc_path(lib).into_os_string());
+    }
     for flag in ["-lpthread", "-ldl", "-lm", "-o"] {
         args.push(OsString::from(flag));
     }
@@ -120,12 +162,18 @@ fn link_with_archive(
     obj: &AotObject,
     config: &LinkConfig,
     archive: &crate::rt_archive::RuntimeArchive,
+    native_libs: &[PathBuf],
 ) -> Result<LinkedBinary, CodegenError> {
     ensure_parent_dir(&config.output_path)?;
     let tmp_obj = create_temp_object(&config.output_path, &obj.bytes)?;
 
     let mut cmd = Command::new("cc");
-    cmd.args(build_link_args(config, &tmp_obj.0, &archive.archive_path));
+    cmd.args(build_link_args_with_libs(
+        config,
+        &tmp_obj.0,
+        &archive.archive_path,
+        native_libs,
+    ));
 
     let out = cmd.output().map_err(link_err)?;
     if !out.status.success() {

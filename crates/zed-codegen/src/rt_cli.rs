@@ -9,7 +9,7 @@ use std::ffi::CStr;
 use std::io::Write as _;
 
 use zed_rt::{
-    ExitReclaimError, ExitReclaimPolicy, ExitReclaimReport, OwnedWord, PortCaps,
+    ExitReclaimError, ExitReclaimPolicy, ExitReclaimReport, MainLimits, OwnedWord, PortCaps,
     ResourceFinalizerRegistry, RtContext, StdPortHost, Word,
 };
 
@@ -286,22 +286,27 @@ pub(crate) fn scalar_port_caps(bits: i32) -> PortCaps {
         stderr: bits & 4 != 0,
         clock: bits & 8 != 0,
         log: bits & 16 != 0,
+        pmu: bits & 32 != 0,
         ..PortCaps::default()
     }
 }
 
-/// Restores file, environment, and executable grants from tagged NUL-terminated strings.
-/// Each executable record is followed by its environment names and an empty terminator.
-pub(crate) fn decode_grant_table(mut caps: PortCaps, mut bytes: &[u8]) -> Option<PortCaps> {
+/// Restores file, environment, executable, network, and `MainLimits` grants from
+/// tagged records emitted by `obj_emit_main::encode_grant_table`.
+pub(crate) fn decode_grant_table(
+    mut caps: PortCaps,
+    mut bytes: &[u8],
+) -> Option<(PortCaps, MainLimits)> {
+    let mut limits = MainLimits::unbounded();
     while let Some((&tag, tail)) = bytes.split_first() {
         bytes = tail;
-        let value = next_grant_string(&mut bytes)?;
-        caps = match tag {
-            b'r' => caps.allow_read(value).ok()?,
-            b'w' => caps.allow_write(value).ok()?,
-            b'e' => caps.allow_env(value).ok()?,
+        match tag {
+            b'r' => caps = caps.allow_read(next_grant_string(&mut bytes)?).ok()?,
+            b'w' => caps = caps.allow_write(next_grant_string(&mut bytes)?).ok()?,
+            b'e' => caps = caps.allow_env(next_grant_string(&mut bytes)?).ok()?,
             b'p' => {
-                let mut grant = zed_rt::port_proc::ProcGrant::new(value).ok()?;
+                let exe = next_grant_string(&mut bytes)?;
+                let mut grant = zed_rt::port_proc::ProcGrant::new(exe).ok()?;
                 loop {
                     let name = next_grant_string(&mut bytes)?;
                     if name.is_empty() {
@@ -309,12 +314,50 @@ pub(crate) fn decode_grant_table(mut caps: PortCaps, mut bytes: &[u8]) -> Option
                     }
                     grant = grant.allow_env(name).ok()?;
                 }
-                caps.allow_proc_spawn(grant)
+                caps = caps.allow_proc_spawn(grant);
+            }
+            b'c' | b'l' => {
+                let host_s = next_grant_string(&mut bytes)?;
+                let host = zed_rt::port_net::HostPattern::parse_str(host_s).ok()?;
+                let start = next_le_u16(&mut bytes)?;
+                let end = next_le_u16(&mut bytes)?;
+                let range = zed_rt::port_net::PortRange::new(start, end).ok()?;
+                let grant = zed_rt::port_net::NetGrant::new(host, range);
+                caps = if tag == b'c' {
+                    caps.allow_net_connect(grant)
+                } else {
+                    caps.allow_net_listen(grant)
+                };
+            }
+            b'M' => {
+                let steps = next_le_u64(&mut bytes)?;
+                let wall = next_le_u64(&mut bytes)?;
+                let heap = next_le_u64(&mut bytes)?;
+                limits.max_steps = (steps != u64::MAX).then_some(steps);
+                limits.max_wall_ns = (wall != u64::MAX).then_some(wall);
+                limits.max_heap_bytes = if heap == u64::MAX {
+                    None
+                } else {
+                    Some(usize::try_from(heap).ok()?)
+                };
             }
             _ => return None,
-        };
+        }
     }
-    Some(caps)
+    Some((caps, limits))
+}
+
+fn next_le_u16(bytes: &mut &[u8]) -> Option<u16> {
+    let (head, rest) = bytes.split_at_checked(2)?;
+    *bytes = rest;
+    Some(u16::from_le_bytes([head[0], head[1]]))
+}
+
+fn next_le_u64(bytes: &mut &[u8]) -> Option<u64> {
+    let (head, rest) = bytes.split_at_checked(8)?;
+    *bytes = rest;
+    let arr: [u8; 8] = head.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
 }
 
 fn next_grant_string<'a>(bytes: &mut &'a [u8]) -> Option<&'a str> {
@@ -344,7 +387,16 @@ pub unsafe fn run_aot_entry(
     argc: i32,
     argv: *const *const u8,
 ) -> i32 {
+    if argc >= 2 {
+        // SAFETY: Caller guarantees POSIX `argc`/`argv` validity when `argc >= 2`.
+        if let Ok(raw_args) = (unsafe { collect_c_argv(argc, argv) })
+            && raw_args.get(1).copied() == Some(zed_rt::ZED_ISOLATE_WORKER_ARG.as_bytes())
+        {
+            return zed_rt::run_ffi_isolate_child_worker();
+        }
+    }
     let mut caps = scalar_port_caps(caps_bits);
+    let mut limits = MainLimits::unbounded();
     // SAFETY: Caller supplies either null or a live descriptor.
     let spec = unsafe { cli_spec.as_ref() };
     if let Some(spec) = spec
@@ -354,31 +406,46 @@ pub unsafe fn run_aot_entry(
         let bytes = unsafe {
             std::slice::from_raw_parts(cli_spec.add(1).cast::<u8>(), spec.reserved as usize)
         };
-        let Some(decoded) = decode_grant_table(caps, bytes) else {
+        let Some((decoded_caps, decoded_limits)) = decode_grant_table(caps, bytes) else {
             return 2;
         };
-        caps = decoded;
+        caps = decoded_caps;
+        limits = decoded_limits;
     }
+    let eff_limits = MainLimits {
+        max_stack_depth: Some(limits.max_stack_depth.unwrap_or(stack_limit)),
+        ..limits
+    };
     // SAFETY: The entry and argv satisfy this function's caller contract.
-    unsafe { run_aot_with_caps(entry, stack_limit, caps, output_mode, spec, argc, argv) }
+    unsafe {
+        run_aot_with_host(
+            entry,
+            Box::new(StdPortHost::new(caps)),
+            eff_limits,
+            output_mode,
+            spec,
+            argc,
+            argv,
+        )
+    }
 }
 
-/// Runs the compiled entry with the grants decoded by its archive entry point.
+/// Runs the compiled entry with the host and limits decoded by its archive entry point.
 ///
 /// # Safety
 /// `entry` must be a live compiled wrapper for the arity in `spec`, and any
 /// non-null `argv` must identify `argc` valid C strings when `argc > 0`.
 #[expect(unsafe_code, reason = "invocation of a compiled AOT entry with C argv")]
-pub(crate) unsafe fn run_aot_with_caps(
+pub(crate) unsafe fn run_aot_with_host(
     entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
-    stack_limit: u32,
-    caps: PortCaps,
+    host: Box<dyn zed_rt::RtPortHost>,
+    limits: MainLimits,
     output_mode: i32,
     spec: Option<&AotCliSpec>,
     argc: i32,
     argv: *const *const u8,
 ) -> i32 {
-    let mut ctx = RtContext::new(stack_limit).with_ports(Box::new(StdPortHost::new(caps)));
+    let mut ctx = RtContext::with_main_limits(limits).with_ports(host);
     match spec {
         Some(s) if s.entry_arity == 1 => {
             // SAFETY: Caller guarantees POSIX `argc`/`argv` validity.
@@ -414,46 +481,5 @@ pub(crate) unsafe fn run_aot_with_caps(
 mod tests;
 
 #[cfg(test)]
-mod grant_table_tests {
-    use super::{decode_grant_table, scalar_port_caps};
-    use zed_rt::PortCaps;
-    use zed_rt::port_proc::ProcGrant;
-
-    #[test]
-    fn decodes_exact_grants_and_rejects_malformed_tables() {
-        let base = scalar_port_caps(17);
-        let full = base
-            .clone()
-            .allow_read("data")
-            .unwrap()
-            .allow_write("cache")
-            .unwrap()
-            .allow_env("LANG")
-            .unwrap()
-            .allow_proc_spawn(
-                ProcGrant::new("/bin/tool")
-                    .unwrap()
-                    .allow_env("TZ")
-                    .unwrap(),
-            );
-        assert_eq!(
-            decode_grant_table(base, b"rdata\0wcache\0eLANG\0p/bin/tool\0TZ\0\0"),
-            Some(full)
-        );
-        for bytes in [
-            &b"xname\0"[..],
-            b"r../private\0",
-            b"w../private\0",
-            b"eBAD=KEY\0",
-            b"p/bin/a\0BAD=KEY\0\0",
-            b"prelative\0\0",
-            b"p/bin/a\0",
-            b"r\xff\0",
-            b"runterminated",
-            b"rdata\0z",
-            b"eOK\0p/bin/tool\0TZ\0",
-        ] {
-            assert_eq!(decode_grant_table(PortCaps::deny_all(), bytes), None);
-        }
-    }
-}
+#[path = "rt_cli_grant_tests.rs"]
+mod grant_table_tests;

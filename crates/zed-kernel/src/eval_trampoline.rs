@@ -92,6 +92,10 @@ impl EvalSession<'_, '_> {
                 self.pop_pure_ctx();
                 Ok(FrameResult::Next(StepTarget::Apply(val)))
             }
+            Frame::MemoStore { fn_id, key_digest } => {
+                self.store_memo_result(fn_id, key_digest, &val);
+                Ok(FrameResult::Next(StepTarget::Apply(val)))
+            }
             Frame::RefineWait(orig) => self.step_refine_wait(orig, val),
             Frame::CursorPred(st) => break_to_frame_result(self.step_cursor_pred(*st, val, frames)),
             Frame::GroupStep(st) => break_to_frame_result(self.step_group_entry(*st, val, frames)),

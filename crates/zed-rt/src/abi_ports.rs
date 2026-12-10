@@ -181,7 +181,7 @@ pub unsafe extern "C" fn zed_rt_port_file_write(
         .map_or_else(|atom| atom, |()| Word::unit())
 }
 
-fn call_host<T>(
+pub(crate) fn call_host<T>(
     ctx: &mut RtContext,
     call: impl FnOnce(&mut dyn RtPortHost) -> Result<T, PortError>,
 ) -> Result<T, Word> {
@@ -209,7 +209,7 @@ fn read_clock(ctx: &mut RtContext) -> Result<ClockReading, Word> {
 
 // Charge one step and check the current limits before host I/O or rope materialization.
 // A missing grant takes precedence over exhausted limits for well-typed operands.
-fn admit_port(
+pub(crate) fn admit_port(
     ctx: &mut RtContext,
     operands: &[Word],
     granted: impl FnOnce(&PortCaps) -> bool,
@@ -230,7 +230,10 @@ fn saturating_len(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
 }
 
-fn budgeted_rope_string(c: &RtContext, word: Word) -> Result<String, crate::heap::RtError> {
+pub(crate) fn budgeted_rope_string(
+    c: &RtContext,
+    word: Word,
+) -> Result<String, crate::heap::RtError> {
     let len = saturating_len(c.heap.rope_byte_len_inner(word)?);
     c.heap.check_budget(len)?;
     c.heap.rope_to_string_inner(word)

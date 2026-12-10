@@ -102,7 +102,7 @@ pub(crate) fn evaluate(
     anyhow::bail!("{}", zed_diag::render_plain(&diag, &unit.sources))
 }
 
-fn is_runtime_failure(a: &zed_codegen::AtomTable, id: u32) -> bool {
+pub(crate) fn is_runtime_failure(a: &zed_codegen::AtomTable, id: u32) -> bool {
     [
         a.div_by_zero,
         a.int_overflow,
@@ -127,6 +127,8 @@ fn is_runtime_failure(a: &zed_codegen::AtomTable, id: u32) -> bool {
         a.fuel_exhausted,
         a.bad_encoding,
         a.not_finite,
+        a.pmu_unavailable,
+        a.pmu_multiplexed,
     ]
     .contains(&id)
 }

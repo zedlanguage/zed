@@ -17,10 +17,10 @@ use super::port_policy::{
     DirectEffectDetail, PortCommuteFacet, is_clock_name, is_keypath_builtin_write_name,
 };
 
-/// Canonical built-in void external write-sink names shared by external-effect
-/// inference (`effects::direct`) and Form 0 statement-only classification
-/// (`block_check::{analyze, prepass}`).
-pub(crate) fn is_builtin_write_sink_name(name: &str) -> bool {
+/// Canonical built-in void statement-only external write-sink names used by
+/// Form 0 block classification (`block_check::{sinks, prepass}`, `elab::block_elab`).
+/// Excludes value-returning Phase-2 port operations (`writeFile`, `storeCommit`, `storeRollback`).
+pub(crate) fn is_builtin_void_sink_name(name: &str) -> bool {
     matches!(
         name,
         "print"
@@ -30,19 +30,33 @@ pub(crate) fn is_builtin_write_sink_name(name: &str) -> bool {
             | "write"
             | "flush"
             | "close"
-            | "writeFile"
             | "deleteFile"
             | "removeFile"
             | "mkdir"
             | "rmdir"
             | "renameFile"
             | "storeWrite"
-            | "storeDelete"
-            | "storeCommit"
-            | "storeRollback"
             | "commit"
             | "rollback"
     )
+}
+
+/// Canonical built-in external write-sink names shared by external-effect
+/// inference (`effects::direct`) and `@erased` impurity checks.
+pub(crate) fn is_builtin_write_sink_name(name: &str) -> bool {
+    is_builtin_void_sink_name(name)
+        || matches!(
+            name,
+            "writeFile"
+                | "storeDelete"
+                | "storeCommit"
+                | "storeRollback"
+                | "storePut"
+                | "logWrite"
+                | "netTcpSend"
+                | "netUdpSendTo"
+                | "netClose"
+        )
 }
 
 /// Classifies an AST type annotation as either an external port struct
@@ -76,6 +90,7 @@ fn is_external_port_struct_name(name: &str) -> bool {
             | "Random"
             | "Store"
             | "Http"
+            | "Pmu"
     )
 }
 
@@ -161,9 +176,19 @@ pub(super) fn builtin_call_effect_detail(name: &str) -> DirectEffectDetail {
         "randomBytes" | "rand" | "random" | "envVar" | "getEnv" => {
             DirectEffectDetail::READS_ORDER_INDEP
         }
-        "now" | "wallTime" | "systemZone" | "clock" | "monoTime" | "instant" | "readFile"
-        | "readDir" | "storeRead" | "storeGet" => DirectEffectDetail::READS_ORDER_DEP,
-        "spawn" | "run" | "connect" | "listen" => DirectEffectDetail::READ_WRITE,
+        "now" | "wallTime" | "clockNow" | "systemZone" | "clock" | "monoTime" | "instant"
+        | "readFile" | "fileExists" | "readDir" | "readLine" | "readStdinBytes" | "storeRead"
+        | "storeGet" | "storeGen" | "heap_alloc_bytes" | "heap_live_objects" => {
+            DirectEffectDetail::READS_ORDER_DEP
+        }
+        "spawn" | "run" | "runProc" | "connect" | "listen" | "netTcpListen" | "netTcpConnect"
+        | "netTcpAccept" | "netTcpRecv" | "netLocalAddr" | "netUdpBind" | "netUdpRecvFrom"
+        | "storeNew" | "storeNewGen" | "storeBegin" | "policyTimeout" | "policyRetry"
+        | "policyHedge" | "policyBreakerNew" | "policyBreakerCall" | "policyRateNew"
+        | "policyRateAllow" | "policyBoundNew" | "policyBoundPush" | "policyBoundPop"
+        | "pmu_open" | "pmu_start" | "pmu_stop_read" | "pmu_close" => {
+            DirectEffectDetail::READ_WRITE
+        }
         _ => DirectEffectDetail::PURE,
     }
 }

@@ -74,6 +74,7 @@ fn step_eager_push_term(
                 work.push((*k, false, cap_idx));
             }
         }
+        Term::Port(PortOp::Sync { .. }) => return true,
         Term::Lambda { body, .. } if call_pos => work.push((*body, false, cap_idx)),
         Term::Lambda { .. } => {}
         Term::Var(sym) if call_pos => {

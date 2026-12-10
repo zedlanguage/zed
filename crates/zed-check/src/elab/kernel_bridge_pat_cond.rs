@@ -51,6 +51,7 @@ pub(crate) fn scalar_pat_kvalue(ctx: &KernelLowerer<'_>, pat: &Pat) -> Option<Va
                 .unwrap_or_default();
             Some(Value::Str(s))
         }
+        Pat::Tuple(items) if items.is_empty() => Some(Value::Unit),
         _ => None,
     }
 }

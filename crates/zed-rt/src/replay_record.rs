@@ -4,7 +4,7 @@ use crate::port_policy::PolicyClock;
 use crate::ports::{ClockReading, PortCaps, PortError, RtPortHost};
 use crate::replay_codec::{
     FsDirEvent, LogEvent, NetEvent, PolicyEvent, ProcEvent, RandomEvent, ReplayEvent, ReplayLog,
-    ReplayWaveStamp, StoreEvent,
+    ReplayNetOp, ReplayWaveStamp, StoreEvent,
 };
 use crate::replay_err::{encode_port_error_event, encode_write_error_event};
 
@@ -274,5 +274,139 @@ impl<H: RtPortHost> RtPortHost for RecordingHost<H> {
 
     fn monotonic_ns_unchecked(&self) -> u64 {
         self.inner.monotonic_ns_unchecked()
+    }
+
+    fn stdin_read_bytes_bounded(&mut self, max_bytes: usize) -> Result<Vec<u8>, PortError> {
+        let res = self.inner.stdin_read_bytes_bounded(max_bytes);
+        crate::replay_ext::record_stdin_bytes(&mut self.log, res)
+    }
+
+    fn file_exists(&mut self, path: &str) -> Result<bool, PortError> {
+        let norm = match self.inner.caps().check_read_path(path) {
+            Ok(n) => n,
+            Err(err) => {
+                return crate::replay_ext::record_file_exists(
+                    &mut self.log,
+                    path.to_owned(),
+                    Err(err),
+                );
+            }
+        };
+        let res = self.inner.file_exists(&norm);
+        crate::replay_ext::record_file_exists(&mut self.log, norm, res)
+    }
+
+    fn file_list(&mut self, path: &str) -> Result<Vec<String>, PortError> {
+        let norm = match self.inner.caps().check_read_path(path) {
+            Ok(n) => n,
+            Err(err) => {
+                return crate::replay_ext::record_file_list(
+                    &mut self.log,
+                    path.to_owned(),
+                    Err(err),
+                );
+            }
+        };
+        let res = self.inner.file_list(&norm);
+        crate::replay_ext::record_file_list(&mut self.log, norm, res)
+    }
+
+    fn log_write(&mut self, message: &str) -> Result<(), PortError> {
+        let res = self.inner.log_write(message);
+        crate::replay_ext::record_log_write(&mut self.log, message, res)
+    }
+
+    fn net_tcp_listen(&mut self, addr: &str) -> Result<u64, PortError> {
+        let res = self.inner.net_tcp_listen(addr);
+        crate::replay_ext::record_net_u64(&mut self.log, ReplayNetOp::TcpListen, addr, res)
+    }
+
+    fn net_tcp_connect(&mut self, addr: &str) -> Result<u64, PortError> {
+        let res = self.inner.net_tcp_connect(addr);
+        crate::replay_ext::record_net_u64(&mut self.log, ReplayNetOp::TcpConnect, addr, res)
+    }
+
+    fn net_tcp_accept(&mut self, listener: u64) -> Result<u64, PortError> {
+        let tag = format!("accept:{listener}");
+        let res = self.inner.net_tcp_accept(listener);
+        crate::replay_ext::record_net_u64(&mut self.log, ReplayNetOp::TcpListen, &tag, res)
+    }
+
+    fn net_tcp_send(&mut self, handle: u64, bytes: &[u8]) -> Result<usize, PortError> {
+        let tag = format!("send:{handle}");
+        let res = self.inner.net_tcp_send(handle, bytes);
+        crate::replay_ext::record_net_send(&mut self.log, ReplayNetOp::TcpSend, &tag, bytes, res)
+    }
+
+    fn net_tcp_recv(&mut self, handle: u64, max_bytes: usize) -> Result<Vec<u8>, PortError> {
+        let tag = format!("recv:{handle}");
+        let res = self.inner.net_tcp_recv(handle, max_bytes);
+        crate::replay_ext::record_net_bytes(&mut self.log, ReplayNetOp::TcpRecv, &tag, res)
+    }
+
+    fn net_local_addr(&mut self, handle: u64) -> Result<String, PortError> {
+        let tag = format!("local:{handle}");
+        let res = self.inner.net_local_addr(handle);
+        crate::replay_ext::record_net_bytes(
+            &mut self.log,
+            ReplayNetOp::TcpListen,
+            &tag,
+            res.map(String::into_bytes),
+        )
+        .and_then(|b| {
+            String::from_utf8(b).map_err(|e| PortError::Io {
+                op: "net.local_addr",
+                detail: e.to_string(),
+            })
+        })
+    }
+
+    fn net_udp_bind(&mut self, addr: &str) -> Result<u64, PortError> {
+        let res = self.inner.net_udp_bind(addr);
+        crate::replay_ext::record_net_u64(&mut self.log, ReplayNetOp::UdpRecv, addr, res)
+    }
+
+    fn net_udp_send_to(
+        &mut self,
+        handle: u64,
+        addr: &str,
+        bytes: &[u8],
+    ) -> Result<usize, PortError> {
+        let tag = format!("udp_send:{handle}:{addr}");
+        let res = self.inner.net_udp_send_to(handle, addr, bytes);
+        crate::replay_ext::record_net_send(&mut self.log, ReplayNetOp::UdpSend, &tag, bytes, res)
+    }
+
+    fn net_udp_recv_from(
+        &mut self,
+        handle: u64,
+        max_bytes: usize,
+    ) -> Result<(String, Vec<u8>), PortError> {
+        let tag = format!("udp_recv:{handle}");
+        let res = self.inner.net_udp_recv_from(handle, max_bytes);
+        crate::replay_ext::record_net_udp_recv(&mut self.log, &tag, res)
+    }
+
+    fn net_close(&mut self, handle: u64) -> Result<(), PortError> {
+        let tag = format!("close:{handle}");
+        let res = self.inner.net_close(handle);
+        crate::replay_ext::record_net_u64(
+            &mut self.log,
+            ReplayNetOp::TcpConnect,
+            &tag,
+            res.map(|()| 0),
+        )
+        .map(|_| ())
+    }
+
+    fn proc_run(
+        &mut self,
+        exe: &str,
+        args: &[String],
+        max_output_bytes: Option<usize>,
+    ) -> Result<(i32, Vec<u8>, Vec<u8>), PortError> {
+        let norm = self.inner.caps().check_proc_spawn(exe, &[])?;
+        let res = self.inner.proc_run(&norm, args, max_output_bytes);
+        crate::replay_ext::record_proc_run(&mut self.log, &norm, args, res)
     }
 }

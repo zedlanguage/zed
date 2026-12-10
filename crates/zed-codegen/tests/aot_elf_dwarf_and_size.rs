@@ -82,6 +82,7 @@ fn stripped_lld_binary_under_1mb_and_unstripped_has_zero_compiler_symbols_and_va
         emit_main: true,
         stack_limit: 1024,
         port_caps: PortCaps::default(),
+        main_limits: zed_rt::MainLimits::unbounded(),
         output_mode: AotOutputMode::PrintResult,
         comp_dir: "/zed/src".to_owned(),
         module_name: "prog".to_owned(),

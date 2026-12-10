@@ -56,11 +56,59 @@ pub mod cpu_feat {
     pub const RV_ZKT: u64 = 1 << 23;
     /// Active hardware Data-Independent Timing contract (Intel DOIT / Arm DIT / RISC-V `Zkt`).
     pub const DIT_DOIT: u64 = 1 << 24;
+    /// x86-64 SSSE3 (`pshufb` 16-byte shuffle LUT).
+    pub const SSSE3: u64 = 1 << 25;
+    /// x86-64 AVX-512 Byte and Word Instructions.
+    pub const AVX512BW: u64 = 1 << 26;
+    /// x86-64 AVX-512 Conflict Detection.
+    pub const AVX512CD: u64 = 1 << 27;
+    /// x86-64 AVX-512 Doubleword and Quadword.
+    pub const AVX512DQ: u64 = 1 << 28;
+    /// x86-64 AVX-512 Vector Length Extensions (128/256-bit EVEX).
+    pub const AVX512VL: u64 = 1 << 29;
+    /// x86-64 AVX-512 Vector Byte Manipulation (`vpermb` for quantized LUTs).
+    pub const AVX512VBMI: u64 = 1 << 30;
+    /// x86-64 AVX-512 Vector Byte Manipulation 2 (`vpcompressb`/`vpexpandb`).
+    pub const AVX512VBMI2: u64 = 1 << 31;
+    /// x86-64 AVX-512 Bit Algorithms.
+    pub const AVX512BITALG: u64 = 1 << 32;
+    /// x86-64 AVX-512 Vector Popcount (`i1` XNOR-popcnt).
+    pub const AVX512VPOPCNTDQ: u64 = 1 << 33;
+    /// x86-64 AVX-512 VNNI (`vpdpbusd` int8 dot product).
+    pub const AVX512VNNI: u64 = 1 << 34;
+    /// x86-64 AVX-512 Integer FMA.
+    pub const AVX512IFMA: u64 = 1 << 35;
+    /// x86-64 Galois Field New Instructions (`vgf2p8affineqb`).
+    pub const GFNI: u64 = 1 << 36;
+    /// x86-64 Vector AES.
+    pub const VAES: u64 = 1 << 37;
+    /// x86-64 Vector Carry-Less Multiply.
+    pub const VPCLMULQDQ: u64 = 1 << 38;
 
+    /// Composite mask for x86-64-v2+ (Westmere+: SSE2..SSE4.2 + POPCNT + PCLMULQDQ + AES).
+    pub const X86_V2_PLUS: u64 = SSE2 | SSSE3 | SSE41 | SSE42 | POPCNT | PCLMULQDQ | AES;
     /// Composite mask for x86-64-v3 (AVX2 + FMA3 + BMI1/BMI2 + POPCNT + LZCNT + SSE4.1/4.2).
     pub const X86_V3: u64 = SSE2 | SSE41 | SSE42 | POPCNT | LZCNT | BMI1 | BMI2 | AVX | AVX2 | FMA;
+    /// Composite mask for x86-64-v3+ (Haswell+/Zen+: v3 + SSSE3 + PCLMULQDQ + AES, without SHA-NI).
+    pub const X86_V3_PLUS: u64 = X86_V3 | SSSE3 | PCLMULQDQ | AES;
     /// Composite mask for x86-64-v4 (v3 + AVX-512F + AES-NI + SHA + PCLMULQDQ).
     pub const X86_V4: u64 = X86_V3 | AVX512F | AES | SHA | PCLMULQDQ;
+    /// Composite mask for x86-64-v4+ (Ice Lake / Zen 4 / Zen 5: full 512-bit SIMD without Skylake-X downclock).
+    pub const X86_V4_PLUS: u64 = X86_V3_PLUS
+        | AVX512F
+        | AVX512BW
+        | AVX512CD
+        | AVX512DQ
+        | AVX512VL
+        | AVX512VBMI
+        | AVX512VBMI2
+        | AVX512BITALG
+        | AVX512VPOPCNTDQ
+        | AVX512VNNI
+        | AVX512IFMA
+        | GFNI
+        | VAES
+        | VPCLMULQDQ;
     /// Composite mask for x86-64 crypto tier (v3 + AES-NI + SHA + PCLMULQDQ, no AVX-512).
     pub const X86_CRYPTO: u64 = X86_V3 | AES | SHA | PCLMULQDQ;
     /// Composite mask for AArch64 crypto tier (NEON + CRC32 + AES + SHA2 + PMULL + DOTPROD).

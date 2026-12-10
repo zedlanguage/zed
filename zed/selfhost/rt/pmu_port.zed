@@ -1,0 +1,303 @@
+//! Mirrors: crates/zed-rt/src/pmu_port.rs, crates/zed-rt/src/pmu_abi.rs
+//!
+//! Pure-Zed capability-gated hardware PMU and heap-allocation telemetry wrapper
+//! plus exact integer-ratio `1x -> 8x` scaling verdict evaluator (`R8-00/pmu-port`).
+//!
+//! Mirrors the runtime's fail-closed contract:
+//! - Hardware PMU capability (`PortCaps::pmu`) is never granted to `@pure` or
+//!   `@cryptosafe` scopes (`pmu_cap_allowed` returns `false` fail-closed).
+//! - Any kernel-multiplexed reading (`time_running == 0 || time_running != time_enabled`)
+//!   is rejected with `#pmuMultiplexed`.
+//! - Scaling verdicts compare `n` vs `8 * n` using exact integer cross-multiplication
+//!   against the normative thresholds: `<= 9.0x` preferred, `< 10.5x` hard cap,
+//!   `<= 1.5x` for `O(1)` (`#expectZero`), and `<= 2.0x` for `O(log n)`.
+
+/// Failure atoms raised by the capability-gated PMU and heap telemetry port.
+///
+/// ## Variants
+/// - [#pmuUnavailable]: Capability denied, `@pure`/`@cryptosafe` scope, invalid handle, or OS denial.
+/// - [#pmuMultiplexed]: Kernel timeshared the hardware counter (`time_running != time_enabled`).
+type PmuError = #pmuUnavailable | #pmuMultiplexed;
+
+/// Asymptotic scaling class enforced over a `1x -> 8x` input-size step.
+///
+/// ## Variants
+/// - [#o1]: Constant-time fast path (`<= 1.5x` work ceiling).
+/// - [#ologn]: Logarithmic path (`<= 2.0x` work ceiling).
+/// - [#linear]: Linear `O(n)` workload (`<= 9.0x` preferred, `< 10.5x` hard ceiling).
+/// - [#nlogn]: Quasilinear `O(n log n)` workload (`<= 9.0x` preferred, `< 10.5x` hard ceiling).
+type ScalingClass = #o1 | #ologn | #linear | #nlogn;
+
+/// Heap-allocation expectation over a measured `1x -> 8x` benchmark pair.
+///
+/// ## Variants
+/// - [#expectZero]: Both `n` and `8 * n` must allocate exactly `0` heap bytes.
+/// - [#mustAllocate]: Both `n` and `8 * n` must allocate `> 0` bytes within scaling limits.
+/// - [#anyBytes]: Zero or non-zero allocations allowed; non-zero must stay `< 10.5x`.
+type BytesPolicy = #expectZero | #mustAllocate | #anyBytes;
+
+/// Outcome of evaluating a `1x -> 8x` hardware-PMU and heap-allocation scaling run.
+///
+/// ## Variants
+/// - [#passPreferred]: Both work and bytes met the preferred threshold (`<= 9.0x` / `<= 1.5x` / `<= 2.0x`).
+/// - [#passHardCap]: Passed `< 10.5x` hard cap on linear/`O(n log n)` while exceeding `9.0x`.
+/// - [#failWorkRegression]: Retired-instruction ratio exceeded the class ceiling.
+/// - [#failBytesRegression]: Heap-byte ratio reached or exceeded `10.5x` (or `0 -> >0`).
+/// - [#failUnexpectedAlloc]: Non-zero allocation occurred under `#expectZero`.
+/// - [#failZeroAlloc]: Zero allocation occurred under `#mustAllocate`.
+/// - [#failZeroWork]: Small or large work measurement was `0`.
+/// - [#failPmuUnavailable]: Capability denied or hardware counter unavailable.
+/// - [#failPmuMultiplexed]: Hardware counter was kernel-multiplexed.
+type BenchVerdict = #passPreferred
+  | #passHardCap
+  | #failWorkRegression
+  | #failBytesRegression
+  | #failUnexpectedAlloc
+  | #failZeroAlloc
+  | #failZeroWork
+  | #failPmuUnavailable
+  | #failPmuMultiplexed;
+
+/// Raw sample captured from `PERF_TYPE_HARDWARE / PERF_COUNT_HW_INSTRUCTIONS`.
+///
+/// ## Fields
+/// - [count]: Retired user-space instruction count (`exclude_kernel = 1`).
+/// - [time_enabled]: Kernel time counter was enabled in nanoseconds.
+/// - [time_running]: Kernel time counter was scheduled on hardware in nanoseconds.
+struct PmuSample {
+  count: int[0..],
+  time_enabled: int[0..],
+  time_running: int[0..],
+}
+
+/// Paired `n` vs `8 * n` work and heap-allocation measurements.
+///
+/// ## Fields
+/// - [small_work]: Validated retired instructions at input size `n`.
+/// - [large_work]: Validated retired instructions at input size `8 * n`.
+/// - [small_bytes]: Cumulative heap bytes allocated at input size `n`.
+/// - [large_bytes]: Cumulative heap bytes allocated at input size `8 * n`.
+struct ScalingInput {
+  small_work: int[0..],
+  large_work: int[0..],
+  small_bytes: int[0..],
+  large_bytes: int[0..],
+}
+
+/// Checks whether PMU and heap telemetry access is permitted in the active scope.
+///
+/// Always denies access inside `@pure` and `@cryptosafe` code even when the outer
+/// host holds a PMU capability grant.
+///
+/// ## Params
+/// - [has_pmu_cap]: Whether `PortCaps::pmu` is granted by the host.
+/// - [in_pure_scope]: Whether the caller resides inside `@pure`.
+/// - [in_cryptosafe_scope]: Whether the caller resides inside `@cryptosafe`.
+///
+/// ## Returns
+/// `true` iff `has_pmu_cap` is granted and neither `@pure` nor `@cryptosafe` is active.
+pmu_cap_allowed(has_pmu_cap: bool, in_pure_scope: bool, in_cryptosafe_scope: bool) -> bool =
+  has_pmu_cap && !in_pure_scope && !in_cryptosafe_scope;
+
+/// Validates a raw hardware PMU sample against kernel multiplexing.
+///
+/// ## Params
+/// - [sample]: Raw `(count, time_enabled, time_running)` kernel sample.
+///
+/// ## Returns
+/// Exact `sample.count` when `time_running > 0 && time_running == time_enabled`,
+/// or `#pmuMultiplexed` fail-closed.
+pmu_validate_sample(sample: PmuSample) -> int[0..] | #pmuMultiplexed = if sample.time_running == 0
+  || sample.time_running != sample.time_enabled {
+  #pmuMultiplexed
+} else {
+  sample.count
+};
+
+/// Computes non-negative heap byte delta across a measured region (`after - before`).
+///
+/// ## Params
+/// - [before_bytes]: Cumulative allocated heap bytes before the region.
+/// - [after_bytes]: Cumulative allocated heap bytes after the region.
+///
+/// ## Returns
+/// Allocated bytes during the region, clamped at `0`.
+pmu_delta_bytes(before_bytes: int[0..], after_bytes: int[0..]) -> int[0..] {
+  delta = after_bytes - before_bytes;
+  if delta >= 0 then delta else 0
+}
+
+/// Checks whether a measured region left zero leaked RC heap objects.
+///
+/// ## Params
+/// - [live_before]: `heap_live_objects()` before the region.
+/// - [live_after]: `heap_live_objects()` after releasing outputs.
+///
+/// ## Returns
+/// `true` iff `live_after == live_before`.
+pmu_check_leak_free(live_before: int[0..], live_after: int[0..]) -> bool =
+  live_after == live_before;
+
+/// Checks heap-byte scaling policy over `(small_bytes, large_bytes)`.
+local check_bytes_policy(
+  small_bytes: int[0..],
+  large_bytes: int[0..],
+  policy: BytesPolicy,
+) -> #ok | #abovePreferred | #failUnexpectedAlloc | #failZeroAlloc | #failBytesRegression =
+  match policy {
+    #expectZero -> if small_bytes != 0 || large_bytes != 0 {
+      #failUnexpectedAlloc
+    } else {
+      #ok
+    },
+    #mustAllocate -> if small_bytes == 0 || large_bytes == 0 {
+      #failZeroAlloc
+    } else if large_bytes * 10 >= small_bytes * 105 {
+      #failBytesRegression
+    } else if large_bytes * 10 > small_bytes * 90 {
+      #abovePreferred
+    } else {
+      #ok
+    },
+    #anyBytes -> if small_bytes == 0 && large_bytes == 0 {
+      #ok
+    } else if small_bytes == 0 || large_bytes * 10 >= small_bytes * 105 {
+      #failBytesRegression
+    } else if large_bytes * 10 > small_bytes * 90 {
+      #abovePreferred
+    } else {
+      #ok
+    },
+  };
+
+/// Evaluates a `1x -> 8x` hardware-PMU and heap-allocation scaling verdict using
+/// exact integer cross-multiplication (zero floating-point rounding drift).
+///
+/// ## Params
+/// - [inp]: Measured `(small_work, large_work, small_bytes, large_bytes)`.
+/// - [cls]: Target complexity class (`#o1`, `#ologn`, `#linear`, `#nlogn`).
+/// - [bytes_policy]: Allocation expectation (`#expectZero`, `#mustAllocate`, `#anyBytes`).
+///
+/// ## Returns
+/// Normative [BenchVerdict] failing closed on any regression or policy violation.
+pmu_eval_scaling(inp: ScalingInput, cls: ScalingClass, bytes_policy: BytesPolicy) -> BenchVerdict {
+  sw = inp.small_work;
+  lw = inp.large_work;
+  if sw == 0 || lw == 0 {
+    #failZeroWork
+  } else {
+    b_res = check_bytes_policy(inp.small_bytes, inp.large_bytes, bytes_policy);
+    match b_res {
+      #failUnexpectedAlloc -> #failUnexpectedAlloc,
+      #failZeroAlloc -> #failZeroAlloc,
+      #failBytesRegression -> #failBytesRegression,
+      #abovePreferred -> match cls {
+        #o1 -> if lw * 10 <= sw * 15 { #passPreferred } else { #failWorkRegression },
+        #ologn -> if lw * 10 <= sw * 20 { #passPreferred } else { #failWorkRegression },
+        #linear -> if lw * 10 < sw * 105 { #passHardCap } else { #failWorkRegression },
+        #nlogn -> if lw * 10 < sw * 105 { #passHardCap } else { #failWorkRegression },
+      },
+      #ok -> match cls {
+        #o1 -> if lw * 10 <= sw * 15 { #passPreferred } else { #failWorkRegression },
+        #ologn -> if lw * 10 <= sw * 20 { #passPreferred } else { #failWorkRegression },
+        #linear -> if lw * 10 <= sw * 90 {
+          #passPreferred
+        } else if lw * 10 < sw * 105 {
+          #passHardCap
+        } else {
+          #failWorkRegression
+        },
+        #nlogn -> if lw * 10 <= sw * 90 {
+          #passPreferred
+        } else if lw * 10 < sw * 105 {
+          #passHardCap
+        } else {
+          #failWorkRegression
+        },
+      },
+    }
+  }
+}
+
+/// Maps any [BenchVerdict] to a deterministic status code (`0` = pass, `> 0` = fail).
+///
+/// ## Params
+/// - [v]: Evaluated [BenchVerdict].
+///
+/// ## Returns
+/// `0` on `#passPreferred` or `#passHardCap`, distinct positive failure codes otherwise.
+pmu_verdict_code(v: BenchVerdict) -> int[0..=7] = match v {
+  #passPreferred -> 0,
+  #passHardCap -> 0,
+  #failWorkRegression -> 1,
+  #failBytesRegression -> 2,
+  #failUnexpectedAlloc -> 3,
+  #failZeroAlloc -> 4,
+  #failZeroWork -> 5,
+  #failPmuUnavailable -> 6,
+  #failPmuMultiplexed -> 7,
+};
+
+/// Deterministic self-check exercising capability gating, multiplexing rejection,
+/// leak checks, and every `1x -> 8x` scaling verdict boundary for 4-way differential parity.
+///
+/// ## Returns
+/// `true` iff every normative PMU invariant holds.
+pmu_self_check() -> bool {
+  // Capability policy: granted only when host grants PMU and neither `@pure` nor `@cryptosafe`.
+  cap_ok = pmu_cap_allowed(true, false, false)
+    && !pmu_cap_allowed(false, false, false)
+    && !pmu_cap_allowed(true, true, false)
+    && !pmu_cap_allowed(true, false, true);
+  // Sample validation: exact unmultiplexed passes; zero or partial running fails closed.
+  s_good = match pmu_validate_sample(PmuSample(count: 1000, time_enabled: 500, time_running: 500)) {
+    #pmuMultiplexed -> 0,
+    n -> n,
+  };
+  s_mux = match pmu_validate_sample(PmuSample(count: 1000, time_enabled: 500, time_running: 499)) {
+    #pmuMultiplexed -> 1,
+    _ -> 0,
+  };
+  s_zero = match pmu_validate_sample(PmuSample(count: 1000, time_enabled: 500, time_running: 0)) {
+    #pmuMultiplexed -> 1,
+    _ -> 0,
+  };
+  // Scaling verdicts: O(1) ExpectZero, O(log n), linear preferred, quadratic & 1-byte fail closed.
+  v_o1 = pmu_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 1050, small_bytes: 0, large_bytes: 0),
+    #o1,
+    #expectZero,
+  );
+  v_log = pmu_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 1800, small_bytes: 0, large_bytes: 0),
+    #ologn,
+    #expectZero,
+  );
+  v_lin = pmu_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 8200, small_bytes: 256, large_bytes: 2048),
+    #linear,
+    #mustAllocate,
+  );
+  v_quad = pmu_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 64000, small_bytes: 0, large_bytes: 0),
+    #linear,
+    #expectZero,
+  );
+  v_leak_byte = pmu_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 1),
+    #o1,
+    #expectZero,
+  );
+  cap_ok
+    && s_good == 1000
+    && s_mux == 1
+    && s_zero == 1
+    && pmu_delta_bytes(100, 356) == 256
+    && pmu_check_leak_free(0, 0)
+    && !pmu_check_leak_free(0, 1)
+    && pmu_verdict_code(v_o1) == 0
+    && pmu_verdict_code(v_log) == 0
+    && pmu_verdict_code(v_lin) == 0
+    && pmu_verdict_code(v_quad) == 1
+    && pmu_verdict_code(v_leak_byte) == 3
+}

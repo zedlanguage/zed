@@ -16,7 +16,7 @@ use super::FFI_STRUCT_HASH_DOMAIN;
 use super::model::{FfiTargetAbi, FfiViolation};
 use super::represent::align_up_checked;
 use super::struct_layout::StructLayoutCursor;
-use super::unit_decls::{audit_export_decl, audit_foreign_decl};
+use super::unit_decls::{audit_export_decl, audit_foreign_decl, populate_export_plain_structs};
 use super::unit_fields::{
     AstPlaceMeta, AstStructAccum, ast_bitfield_max_bits, collect_struct_deps,
     parse_field_layout_facets, place_ast_field_with_facets,
@@ -116,6 +116,7 @@ pub(super) struct UnitAuditState<'a> {
     pub(super) verified_exports: Vec<SymId>,
     pub(super) violations: Vec<FfiViolation>,
     pub(super) struct_metrics: FastHashMap<SymId, (u64, u64)>,
+    pub(super) export_struct_metrics: FastHashMap<SymId, (u64, u64)>,
     pub(super) opaque_structs: FastHashSet<SymId>,
     pub(super) erased_lookup: FastHashSet<(SymId, SymId)>,
 }
@@ -138,6 +139,7 @@ pub fn check_unit_ffi(
         verified_exports: Vec::new(),
         violations: Vec::new(),
         struct_metrics: FastHashMap::default(),
+        export_struct_metrics: FastHashMap::default(),
         opaque_structs: FastHashSet::default(),
         erased_lookup: FastHashSet::default(),
     };
@@ -158,6 +160,7 @@ pub fn check_unit_ffi(
         }
     }
     audit_foreign_structs_topo(&mut st, &foreign_structs);
+    populate_export_plain_structs(&mut st, top_decls);
 
     for &did in top_decls {
         let (annots, inner_id) = unwrap_decl_annots(ast, did);
@@ -322,6 +325,8 @@ fn audit_ast_struct_field(
         opaque_structs: &st.opaque_structs,
         interner: st.interner,
         allow_lost_atom: false,
+        allow_isolate_atoms: false,
+        allow_arena_mode: false,
     };
     let ftxt = st.interner.resolve(*fname).unwrap_or("field");
     let ctx = format!("field `{sname}.{ftxt}`");

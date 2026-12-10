@@ -174,23 +174,6 @@ pub(super) fn ast_type_has_atom(
     false
 }
 
-pub(super) fn extract_bool_named_arg(
-    ast: &AstArena,
-    args: &[CallArg],
-    label: &str,
-    interner: &Interner,
-) -> Option<bool> {
-    for arg in args {
-        if arg.label.and_then(|s| interner.resolve(s)) == Some(label)
-            && let Some(eid) = arg.value
-            && let Some(Expr::Bool(b)) = ast.expr(eid)
-        {
-            return Some(*b);
-        }
-    }
-    None
-}
-
 pub(super) fn ast_type_is_ptr_or_handle(
     ast: &AstArena,
     tid: AstTypeId,
@@ -226,6 +209,8 @@ pub(super) struct AstLayoutCtx<'a> {
     pub(super) opaque_structs: &'a FastHashSet<SymId>,
     pub(super) interner: &'a Interner,
     pub(super) allow_lost_atom: bool,
+    pub(super) allow_isolate_atoms: bool,
+    pub(super) allow_arena_mode: bool,
 }
 
 /// Strictly iterative post-order AST surface type C-ABI `(size, align)` evaluator.
@@ -315,6 +300,9 @@ fn eval_ast_type_node(
                 .unwrap_or("");
             match head {
                 "Ptr" => Ok((ctx.target.ptr_size(), ctx.target.ptr_align())),
+                "Map" | "Set" if ctx.allow_arena_mode => {
+                    Ok((ctx.target.ptr_size() * 2, ctx.target.ptr_align()))
+                }
                 "Map" | "Set" | "Range" => Err(unrep_ast(
                     span,
                     context,
@@ -331,6 +319,9 @@ fn eval_ast_type_node(
         }
         AstType::Array(elem) => {
             let Some(len) = extract_fixed_array_len(ctx.ast, tid, ctx.interner) else {
+                if ctx.allow_arena_mode {
+                    return Ok((ctx.target.ptr_size() * 2, ctx.target.ptr_align()));
+                }
                 return Err(unrep_ast(
                     span,
                     context,
@@ -348,6 +339,9 @@ fn eval_ast_type_node(
             Ok((total, e_al))
         }
         AstType::Tuple(xs) if xs.is_empty() => Ok((0, 1)),
+        AstType::Tuple(_) | AstType::Record(_) if ctx.allow_arena_mode => {
+            Ok((ctx.target.ptr_size() * 2, ctx.target.ptr_align()))
+        }
         AstType::Atom(_) => Ok((4, 4)),
         AstType::Or(arms) => eval_ast_or_type(ctx, is_root, arms, memo, context, span),
         AstType::Arrow { .. } => Err(unrep_ast(
@@ -398,9 +392,14 @@ fn eval_ast_or_type(
     }
     let payload_id = non_atoms[0];
     let allow_lost = ctx.allow_lost_atom && is_root;
+    let allow_iso = ctx.allow_isolate_atoms && is_root;
     let remaining_atoms: Vec<&str> = atom_names
         .into_iter()
-        .filter(|&a| !(allow_lost && a == "lost"))
+        .filter(|&a| {
+            !(allow_lost && a == "lost")
+                && !(allow_iso && matches!(a, "signal" | "exit"))
+                && !(ctx.allow_arena_mode && is_root)
+        })
         .collect();
     if remaining_atoms.is_empty()
         && let Some(&pair) = memo.get(&payload_id)
@@ -471,6 +470,9 @@ fn eval_ast_name_type(
             "arbitrary-precision `rat` is not C ABI representable",
             Some("f64"),
         )),
+        "Utf8String" | "Bytes" if ctx.allow_arena_mode => {
+            Ok((ctx.target.ptr_size() * 2, ctx.target.ptr_align()))
+        }
         "Utf8String" | "Bytes" => Err(unrep_ast(
             span,
             context,

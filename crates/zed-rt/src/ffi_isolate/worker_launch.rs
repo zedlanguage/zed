@@ -37,11 +37,13 @@ pub(super) fn build_launcher_command(
             Some(mfd),
             LauncherMode::MemfdExecveat,
         ),
-        None => (
-            try_io("isolate.current_exe", std::env::current_exe())?,
-            None,
-            LauncherMode::SelfExeFallback,
-        ),
+        None => {
+            let exe = match std::env::var_os("ZED_FFI_ISOLATE_WORKER_EXE") {
+                Some(v) if !v.is_empty() => PathBuf::from(v),
+                _ => try_io("isolate.current_exe", std::env::current_exe())?,
+            };
+            (exe, None, LauncherMode::SelfExeFallback)
+        }
     };
     let mut cmd = Command::new(&exe_path);
     cmd.env_clear();

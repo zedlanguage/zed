@@ -23,6 +23,7 @@ use zed_driver::{
 use zed_syntax::ast::{BinOp, Expr, ExprId};
 
 use crate::abi_and_proof::verify_proof_artifact;
+use crate::bench_cmd::{BenchArgs, TestBenchOptions, cmd_bench};
 use crate::commands::read_source;
 
 /// CLI arguments for `zedc info`.
@@ -132,13 +133,19 @@ pub(crate) fn cmd_info(args: InfoArgs) -> Result<String> {
 
 /// Executes `zedc test` with optional `--only`, `--skip`, `--replay-only`, and `--mutate`.
 pub(crate) fn cmd_test_ext(args: TestArgs) -> Result<String> {
-    test_with_options(args, Default::default(), Default::default())
+    test_with_bench_options(
+        args,
+        Default::default(),
+        Default::default(),
+        TestBenchOptions::default(),
+    )
 }
 
-pub(crate) fn test_with_options(
+pub(crate) fn test_with_bench_options(
     args: TestArgs,
     cache: CacheOptions,
     properties: PropertyOptions,
+    bench: TestBenchOptions,
 ) -> Result<String> {
     if args.replay_only {
         let proof_path = default_proof_path(&args.file);
@@ -152,7 +159,28 @@ pub(crate) fn test_with_options(
     if args.mutate {
         return run_mutation_report(&args.file, &filtered, &cfg, args.json);
     }
-    render_test_report(&filtered, args.json, hits)
+    let test_out = render_test_report(&filtered, args.json, hits)?;
+    if !bench.bench {
+        return Ok(test_out);
+    }
+    let bench_out = cmd_bench(BenchArgs {
+        file: args.file,
+        require_pmu: bench.require_pmu,
+        size: bench.bench_size,
+        runs: bench.bench_runs,
+        stack_limit: args.stack_limit,
+        only: args.only,
+        skip: args.skip,
+        json: args.json,
+        dot_assign: args.dot_assign,
+    })?;
+    if args.json {
+        Ok(format!(
+            r#"{{"schema":"zedc.test_bench.v1","test":{test_out},"bench":{bench_out}}}"#
+        ))
+    } else {
+        Ok(format!("{test_out}\n{bench_out}"))
+    }
 }
 
 pub(crate) fn default_proof_path(file: &Path) -> PathBuf {

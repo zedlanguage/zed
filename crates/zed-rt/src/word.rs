@@ -101,6 +101,14 @@ pub mod builtin_atom {
     pub const IO_OTHER: u32 = 35;
     /// Non-finite IEEE float (`NaN` or `±Inf`) passed to `int(x)` (`#notFinite`).
     pub const NOT_FINITE: u32 = 36;
+    /// Empty stream or queue (`#empty`).
+    pub const EMPTY: u32 = 37;
+    /// Token-bucket rate limiter rejected the call (`#rateLimited`).
+    pub const RATE_LIMITED: u32 = 38;
+    /// Hardware PMU counter unavailable, denied by capability, or invalid handle (`#pmuUnavailable`).
+    pub const PMU_UNAVAILABLE: u32 = 39;
+    /// Hardware PMU counter was kernel-multiplexed (`time_running == 0 || time_running != time_enabled`, `#pmuMultiplexed`).
+    pub const PMU_MULTIPLEXED: u32 = 40;
 }
 
 /// C-ABI 16-byte tagged value word passed between generated native code and `zed-rt`.

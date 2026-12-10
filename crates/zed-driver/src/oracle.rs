@@ -16,7 +16,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_codegen::{AotOutputMode, FuncCodegenInfo, InspectConfig, OptLevel};
-use zed_rt::{DEFAULT_STACK_LIMIT, PortCaps, RtContext};
+use zed_rt::{DEFAULT_STACK_LIMIT, MainLimits, PortCaps, RtContext};
 use zed_syntax::SyntaxMode;
 use zed_types::{TypeArena, TypeId, TypeNode};
 
@@ -98,6 +98,8 @@ pub struct OracleConfig {
     pub strip_aot: bool,
     /// Port capabilities granted to JIT and AOT runs.
     pub port_caps: PortCaps,
+    /// Deterministic resource limits (`MainLimits`) enforced across kernel, JIT, and AOT.
+    pub main_limits: MainLimits,
     /// Middle-end optimization level the oracle compiles at (`Release` by default).
     pub middle_end: MiddleEndLevel,
 }
@@ -110,6 +112,7 @@ impl Default for OracleConfig {
             enable_proof_opts: true,
             strip_aot: true,
             port_caps: PortCaps::default(),
+            main_limits: MainLimits::unbounded(),
             middle_end: MiddleEndLevel::Release,
         }
     }
@@ -183,7 +186,13 @@ pub(crate) fn verify_unit(
     }
     let max_check = unit.metrics().max_check_executions;
     let kernel_val = check_kernel
-        .then(|| eval_kernel_value(&mut unit))
+        .then(|| {
+            fuel_bridge::eval_kernel_main_with_policy(
+                &mut unit,
+                &config.port_caps,
+                config.main_limits,
+            )
+        })
         .transpose()?;
     let native = run_native_tiers(tag, &unit, config, check_kernel)?;
     verify_oracle_invariants(
@@ -291,7 +300,7 @@ struct NativeTierResults {
 }
 
 pub(crate) fn eval_kernel_value(unit: &mut CompiledUnit) -> Result<zed_kernel::Value, DriverError> {
-    fuel_bridge::eval_kernel_main_with_fuel(unit)
+    fuel_bridge::eval_kernel_main_with_policy(unit, &PortCaps::default(), MainLimits::unbounded())
 }
 
 pub(crate) fn extract_main_return_type(unit: &CompiledUnit) -> Option<TypeId> {
@@ -330,6 +339,7 @@ fn run_native_tiers(
     let pre_cfg = RunConfig {
         stack_limit: config.stack_limit,
         port_caps: config.port_caps.clone(),
+        main_limits: config.main_limits,
         opt_level: config.opt_level,
         enable_proof_opts: config.enable_proof_opts,
         use_residual: false,
@@ -348,6 +358,7 @@ fn run_native_tiers(
         enable_proof_opts: config.enable_proof_opts,
         stack_limit: config.stack_limit,
         port_caps: config.port_caps.clone(),
+        main_limits: config.main_limits,
         output_mode: AotOutputMode::PrintResult,
         ..BuildConfig::new(&exe_path)
     };
@@ -456,23 +467,15 @@ mod tests {
             normalize_any_canon("set:{int:1,int:2}"),
             "map:{int:1=>int:1,int:2=>int:2}"
         );
-        assert_eq!(
-            verify_kernel_wire_parity(
-                9,
-                "atom:9(map:{atom:1=>atom:1})",
-                "atom:9(set:{atom:1})",
-                false
-            )
-            .ok()
-            .as_deref(),
-            Some("atom:9(set:{atom:1})")
+        let got_set = verify_kernel_wire_parity(
+            9,
+            "atom:9(map:{atom:1=>atom:1})",
+            "atom:9(set:{atom:1})",
+            false,
         );
-        assert_eq!(
-            verify_kernel_wire_parity(9, "tuple:(int:1)", "array:[int:1]", false)
-                .ok()
-                .as_deref(),
-            Some("array:[int:1]")
-        );
+        assert_eq!(got_set.ok().as_deref(), Some("atom:9(set:{atom:1})"));
+        let got_arr = verify_kernel_wire_parity(9, "tuple:(int:1)", "array:[int:1]", false);
+        assert_eq!(got_arr.ok().as_deref(), Some("array:[int:1]"));
         assert!(verify_kernel_wire_parity(9, "tuple:(int:1)", "array:[int:1]", true).is_err());
         assert_eq!(decode_utf8_trimmed(b"ok\n".to_vec()), Ok("ok".to_owned()));
         assert!(decode_utf8_trimmed(vec![0xFF]).is_err());

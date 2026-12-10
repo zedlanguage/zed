@@ -12,7 +12,9 @@ use zed_hash::FastHashSet;
 use zed_num::{Int, Rat};
 use zed_rt::{ObjTag, OwnedWord, RtContext, RtError, Word, WordRef, builtin_atom, tag};
 
-use crate::abi_map::{INTERNAL_BYTES_TAG, INTERNAL_MULTI_PAYLOAD_TAG, INTERNAL_RAT_TAG};
+use crate::abi_map::{
+    INTERNAL_BYTES_TAG, INTERNAL_MULTI_PAYLOAD_TAG, INTERNAL_RAT_TAG, INTERNAL_RESOURCE_TAG,
+};
 use crate::rt_cmp;
 
 /// Converts a [`zed_num::Int`] into an owned runtime handle (inline `i64` or RC `BigInt`),
@@ -122,6 +124,7 @@ pub fn user_atom_id_of_ref(ctx: &RtContext, word: WordRef<'_>) -> Option<u32> {
         && id != INTERNAL_RAT_TAG
         && id != INTERNAL_BYTES_TAG
         && id != INTERNAL_MULTI_PAYLOAD_TAG
+        && id != INTERNAL_RESOURCE_TAG
     {
         return Some(id);
     }

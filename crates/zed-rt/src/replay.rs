@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 pub use crate::port_mock::replay_v3::StoreReplayResult;
-use crate::ports::{ClockReading, PortCaps, PortError, RtPortHost, normalize_port_path};
+use crate::ports::{PortCaps, PortError, normalize_port_path};
 pub use crate::replay_codec::{
     FsDirEvent, LogEvent, NetEvent, PORT_ERR_BUDGET_EXCEEDED, PORT_ERR_INVALID_PATH, PORT_ERR_IO,
     PORT_ERR_NOT_FOUND, PORT_ERR_PERMISSION_DENIED, PORT_ERR_REPLAY_MISMATCH, PolicyEvent,
@@ -212,7 +212,7 @@ impl ReplayHost {
         Ok((idx, &self.log.events[idx]))
     }
 
-    fn match_nonwrite_error(
+    pub(crate) fn match_nonwrite_error(
         ev: &ReplayEvent,
         expected_op: &'static str,
         expected_target: Option<&str>,
@@ -257,7 +257,7 @@ impl ReplayHost {
         }
     }
 
-    fn match_write_error(
+    pub(crate) fn match_write_error(
         ev: &ReplayEvent,
         expected_op: &'static str,
         expected_target: &str,
@@ -299,7 +299,11 @@ impl ReplayHost {
         }
     }
 
-    fn replay_stream_write(&mut self, is_stdout: bool, bytes: &[u8]) -> Result<(), PortError> {
+    pub(crate) fn replay_stream_write(
+        &mut self,
+        is_stdout: bool,
+        bytes: &[u8],
+    ) -> Result<(), PortError> {
         let op = if is_stdout {
             self.caps.check_stdout()?;
             "stdout.write"
@@ -333,135 +337,8 @@ impl ReplayHost {
         let detail = format!("{op} diverged from recorded {ev:?}");
         Err(self.latch_mismatch(idx, detail))
     }
-}
 
-impl RtPortHost for ReplayHost {
-    fn caps(&self) -> &PortCaps {
-        &self.caps
-    }
-
-    fn stdin_read_line(&mut self) -> Result<Option<String>, PortError> {
-        self.stdin_read_line_bounded(None)
-    }
-
-    fn stdin_read_line_bounded(
-        &mut self,
-        max_bytes: Option<usize>,
-    ) -> Result<Option<String>, PortError> {
-        self.caps.check_stdin()?;
-        let (idx, ev) = self.peek_event("stdin.read_line")?;
-        if let ReplayEvent::StdinRead { line } = ev {
-            if let (Some(limit), Some(text)) = (max_bytes, line.as_ref())
-                && text.len() > limit
-            {
-                let bytes = text.len();
-                self.cursor += 1;
-                return Err(PortError::BudgetExceeded { bytes, limit });
-            }
-            let out = line.clone();
-            self.cursor += 1;
-            return Ok(out);
-        }
-        if let Some(err) = Self::match_nonwrite_error(ev, "stdin.read_line", None) {
-            self.cursor += 1;
-            return Err(err);
-        }
-        let detail = format!("expected StdinRead, found {ev:?}");
-        Err(self.latch_mismatch(idx, detail))
-    }
-
-    fn stdout_write(&mut self, bytes: &[u8]) -> Result<(), PortError> {
-        self.replay_stream_write(true, bytes)
-    }
-
-    fn stderr_write(&mut self, bytes: &[u8]) -> Result<(), PortError> {
-        self.replay_stream_write(false, bytes)
-    }
-
-    fn file_read(&mut self, path: &str) -> Result<Vec<u8>, PortError> {
-        self.file_read_bounded(path, None)
-    }
-
-    fn file_read_bounded(
-        &mut self,
-        path: &str,
-        max_bytes: Option<usize>,
-    ) -> Result<Vec<u8>, PortError> {
-        let norm = self.caps.check_read_path(path)?;
-        let (idx, ev) = self.peek_event("fs.read")?;
-        if let ReplayEvent::FileRead {
-            path: recorded_path,
-            content,
-        } = ev
-            && recorded_path == &norm
-        {
-            return match content {
-                Some(data) => {
-                    if let Some(limit) = max_bytes
-                        && data.len() > limit
-                    {
-                        let bytes = data.len();
-                        self.cursor += 1;
-                        return Err(PortError::BudgetExceeded { bytes, limit });
-                    }
-                    let out = data.clone();
-                    self.cursor += 1;
-                    Ok(out)
-                }
-                None => {
-                    self.cursor += 1;
-                    Err(PortError::NotFound { path: norm })
-                }
-            };
-        }
-        if let Some(err) = Self::match_nonwrite_error(ev, "fs.read", Some(&norm)) {
-            self.cursor += 1;
-            return Err(err);
-        }
-        let detail = format!("fs.read(`{norm}`) diverged from recorded {ev:?}");
-        Err(self.latch_mismatch(idx, detail))
-    }
-
-    fn file_write(&mut self, path: &str, bytes: &[u8]) -> Result<(), PortError> {
-        let norm = self.caps.check_write_path(path)?;
-        let (idx, ev) = self.peek_event("fs.write")?;
-        if let ReplayEvent::FileWrite {
-            path: recorded_path,
-            bytes: recorded_bytes,
-        } = ev
-            && recorded_path == &norm
-            && recorded_bytes.as_slice() == bytes
-        {
-            self.cursor += 1;
-            self.files.insert(norm, bytes.to_vec());
-            return Ok(());
-        }
-        if let Some(err) = Self::match_write_error(ev, "fs.write", &norm, bytes) {
-            self.cursor += 1;
-            return Err(err);
-        }
-        let detail = format!("fs.write(`{norm}`) diverged from recorded {ev:?}");
-        Err(self.latch_mismatch(idx, detail))
-    }
-
-    fn clock_now(&mut self) -> Result<ClockReading, PortError> {
-        self.caps.check_clock()?;
-        let (idx, ev) = self.peek_event("clock.now")?;
-        if let ReplayEvent::ClockNow(reading) = ev {
-            let reading = *reading;
-            self.cursor += 1;
-            self.last_monotonic_ns = reading.monotonic_ns;
-            return Ok(reading);
-        }
-        if let Some(err) = Self::match_nonwrite_error(ev, "clock.now", None) {
-            self.cursor += 1;
-            return Err(err);
-        }
-        let detail = format!("expected ClockNow, found {ev:?}");
-        Err(self.latch_mismatch(idx, detail))
-    }
-
-    fn monotonic_ns_unchecked(&self) -> u64 {
-        self.last_monotonic_ns
+    pub(crate) fn insert_replayed_file(&mut self, norm: String, bytes: Vec<u8>) {
+        self.files.insert(norm, bytes);
     }
 }

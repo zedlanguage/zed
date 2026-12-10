@@ -38,7 +38,7 @@ pub fn lower_unit_to_kernel(
     interner: &Interner,
 ) -> Result<KernelOracle, ElabError> {
     let mut ctx = KernelLowerer::new(ast, resolved, typed, interner);
-    ctx.collect_decls(top_decls);
+    crate::elab::lower_ffi::collect_kernel_decls_and_ffi(&mut ctx, top_decls);
     order_gen_callees_first(&mut ctx);
     emit_items_in_scc_order(&mut ctx)?;
     let entry = ctx.build_entry(top_decls)?;
@@ -166,7 +166,7 @@ impl<'a> KernelLowerer<'a> {
         syms
     }
 
-    fn collect_decls(&mut self, top_decls: &[DeclId]) {
+    pub(crate) fn collect_decls(&mut self, top_decls: &[DeclId]) {
         for &raw_id in top_decls {
             let decl_id = unwrap_annotated(self.ast, raw_id);
             let Some(decl) = self.ast.decl(decl_id) else {

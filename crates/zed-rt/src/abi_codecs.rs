@@ -9,10 +9,14 @@ use crate::abi::ctx_mut;
 use crate::codec_value::{CodecFailure, CodecValue, apply_codec};
 use crate::{ObjTag, RtContext, RtError, RtHeap, Word, builtin_atom};
 
-/// Lowest reserved internal `ObjTag::AtomPayload` tag (`INTERNAL_MULTI_PAYLOAD_TAG`).
+/// Lowest reserved internal `ObjTag::AtomPayload` tag (`INTERNAL_RESOURCE_TAG`).
 /// Tags `>= RESERVED_INTERNAL_ATOM_MIN` encode internal runtime carriers (`Rat`,
-/// legacy `Bytes`, multi-arg payload markers), never user failure atoms.
-const RESERVED_INTERNAL_ATOM_MIN: u32 = u32::MAX - 3;
+/// legacy `Bytes`, multi-arg payload markers, `IntervalSet`, `PerceusResource`),
+/// never user failure atoms.
+const RESERVED_INTERNAL_ATOM_MIN: u32 = u32::MAX - 5;
+
+/// Reserved multi-argument atom payload marker (`INTERNAL_MULTI_PAYLOAD_TAG`).
+const INTERNAL_MULTI_PAYLOAD_TAG: u32 = u32::MAX - 3;
 
 /// Applies a signed codec instruction. All input words are borrowed. The
 /// result owns one reference, including on error-atom propagation.
@@ -160,7 +164,7 @@ fn write_error(heap: &mut RtHeap, tag: u32, error: CodecFailure) -> Result<Word,
         true,
     )?;
     // Multi-argument atom payload marker (`INTERNAL_MULTI_PAYLOAD_TAG`).
-    let marker = heap.alloc_atom_payload_inner(RESERVED_INTERNAL_ATOM_MIN, tuple);
+    let marker = heap.alloc_atom_payload_inner(INTERNAL_MULTI_PAYLOAD_TAG, tuple);
     let _ = heap.dec_rc_inner(tuple);
     let marker = marker?;
     let out = heap.alloc_atom_payload_inner(tag, marker);

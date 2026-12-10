@@ -458,12 +458,10 @@ pub(crate) fn emit_write_hole_slot<M: Module>(
         (inputs.len() == 3).then(|| (inputs[0], inputs[1], inputs[2])),
         "WriteHoleSlot expected 3 inputs",
     )?;
-    let cell_v = fl.val(cell_vid);
-    let idx_v = fl.val(idx_vid);
-    let val_v = fl.val(val_vid);
-    let (ht, hp) = box_to_word(&mut fl.builder, cell_v);
-    let (it, ip) = box_to_word(&mut fl.builder, idx_v);
-    let (vt, vp) = box_to_word(&mut fl.builder, val_v);
+    let (cv, iv, vv) = (fl.val(cell_vid), fl.val(idx_vid), fl.val(val_vid));
+    let (ht, hp) = box_to_word(&mut fl.builder, cv);
+    let (it, ip) = box_to_word(&mut fl.builder, iv);
+    let (vt, vp) = box_to_word(&mut fl.builder, vv);
     let atoms_ptr = fl.atoms_ptr_val();
     let callee = fl
         .mctx
@@ -491,6 +489,7 @@ pub(crate) struct LowerOpts<'a> {
     pub(crate) strict_share: bool,
     pub(crate) inspect: Option<crate::code_inspect::InspectCapture>,
     pub(crate) fuel_limits: Option<&'a FuelLimits>,
+    pub(crate) backends: Option<&'a crate::ssa_vec_backends::BackendKernelBundle>,
 }
 
 pub(crate) type LowerInnerOut = (

@@ -238,6 +238,9 @@ fn analyze_tail_calls_inner(
     caller_fid: Option<FuncId>,
     body_rid: RegionId,
 ) -> FuncTailPlan {
+    if caller_fid.is_some_and(|fid| zir.is_memoized_func(fid)) {
+        return FuncTailPlan::default();
+    }
     let Some(body_reg) = zir.regions.get(body_rid) else {
         return FuncTailPlan::default();
     };

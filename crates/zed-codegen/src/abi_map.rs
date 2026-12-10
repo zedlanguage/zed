@@ -30,6 +30,9 @@ pub const INTERNAL_MULTI_PAYLOAD_TAG: u32 = u32::MAX - 3;
 /// to dispatch canonical `ObjTag::IntervalSet` allocation without adding C-ABI symbols.
 pub const INTERNAL_INTERVAL_SET_TAG: u32 = u32::MAX - 4;
 
+/// Reserved internal [`zed_rt::ObjTag::AtomPayload`] tag for Perceus-managed resource boxes.
+pub const INTERNAL_RESOURCE_TAG: u32 = u32::MAX - 5;
+
 /// Bit flag ORed into C-ABI primitive opcodes when arithmetic must round in IEEE-754 `f32`.
 pub const F32_OP_FLAG: u32 = 1 << 8;
 
@@ -412,5 +415,5 @@ pub(crate) fn unpack_block_results(
 const _: () = {
     assert!(std::mem::size_of::<Word>() == 16);
     assert!(std::mem::align_of::<Word>() == 8);
-    assert!(std::mem::size_of::<AtomTable>() == 136);
+    assert!(std::mem::size_of::<AtomTable>() == 168);
 };

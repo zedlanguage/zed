@@ -449,11 +449,12 @@ main() -> int = {
     }
     assert!(validate_target_request("cpu", Some("cranelift")).is_ok());
     assert!(validate_target_request("gpu", None).is_ok());
+    assert!(validate_target_request("c-library", Some("cranelift")).is_ok());
     use TargetBlockerStage as S;
     for (tgt, be, expected) in [
         ("cpu", Some("pure-zed"), S::BackendSelection),
         ("mcu", None, S::Buildability),
-        ("c-library", Some("cranelift"), S::Buildability),
+        ("hdl", None, S::Buildability),
         ("quantum", None, S::TargetSelection),
         ("cpu", Some("unknown-be"), S::BackendSelection),
     ] {

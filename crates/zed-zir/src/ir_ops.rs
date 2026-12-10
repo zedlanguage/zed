@@ -291,6 +291,8 @@ pub enum PrimOp {
     /// Bit-identical parallel canonical-tree / compensated / exact reduction
     /// `(coll, flags_const) -> scalar_or_atom` (`R3-04/par-fold`).
     ParFold,
+    /// Apply a DBSP Z-set/stream/window/delay/wave/nested-fix operator `(op, a, b, c)`.
+    DbspApply,
 }
 
 impl PrimOp {
@@ -347,6 +349,7 @@ impl PrimOp {
             | Self::JoinDiff
             | Self::CodecApply
             | Self::WriteHoleSlot => PrimArity::Exact(3),
+            Self::DbspApply => PrimArity::Exact(4),
             Self::TupleMake
             | Self::ArrayMake
             | Self::RecordMake

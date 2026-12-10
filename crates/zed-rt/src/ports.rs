@@ -1,24 +1,25 @@
-//! Capability-based R1 runtime port hosts (`RtPortHost`, `MemoryPortHost`, `StdPortHost`).
+//! Capability-based runtime port hosts ([`RtPortHost`], [`MemoryPortHost`], [`StdPortHost`]).
 //!
 //! All port operations require explicit grants in [`PortCaps`]. Ungranted calls fail
 //! deterministically with [`PortError::PermissionDenied`] (`#permissionDenied`).
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
-use std::io::{BufRead, Read, Write};
-use std::path::PathBuf;
-#[cfg(not(target_os = "linux"))]
-use std::time::Instant;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "linux")]
-use crate::port_cap::read_linux_boottime_ns;
+use crate::port_cap::strip_crlf;
 pub use crate::port_cap::{ClockReading, DurableWrite, PortCaps, PortError, normalize_port_path};
-use crate::port_cap::{
-    drain_to_newline, grants_contain_canonical, map_os_io, pre_canonicalize_grants,
-    resolve_write_target, strip_crlf, write_all_to_dyn, write_durable_to_dyn,
-};
+use crate::port_host_ext::{MockNetTable, mem_file_exists, mem_file_list, mem_stdin_read_bytes};
+pub use crate::port_std::{ScalarStdPortHost, StdPortHost};
 
-/// Capability-checked R1 runtime port host interface (`stdio`, `fs`, `clock`).
+fn denied(capability: &'static str, target: &str) -> PortError {
+    PortError::PermissionDenied {
+        capability,
+        target: target.to_owned(),
+    }
+}
+
+/// Capability-checked runtime port host interface (`stdio`, `fs`, `clock`, `log`, `net`, `proc`).
 pub trait RtPortHost {
     /// Returns the active capability set.
     fn caps(&self) -> &PortCaps;
@@ -26,13 +27,17 @@ pub trait RtPortHost {
     /// Reads one line from `stdin` (without trailing `\n` or `\r\n`), or `None` at EOF.
     fn stdin_read_line(&mut self) -> Result<Option<String>, PortError>;
 
-    /// Reads one line from `stdin` rejecting inputs larger than `max_bytes` before
-    /// allocating an unbounded host buffer.
+    /// Reads one line from `stdin` rejecting inputs larger than `max_bytes` before allocation.
     fn stdin_read_line_bounded(
         &mut self,
         _max_bytes: Option<usize>,
     ) -> Result<Option<String>, PortError> {
         self.stdin_read_line()
+    }
+
+    /// Reads up to `max_bytes` raw bytes from `stdin`.
+    fn stdin_read_bytes_bounded(&mut self, _max_bytes: usize) -> Result<Vec<u8>, PortError> {
+        Err(denied("stdin", "stdin"))
     }
 
     /// Appends raw bytes to `stdout`.
@@ -56,12 +61,98 @@ pub trait RtPortHost {
     /// Writes `bytes` to `path` (creating or replacing it).
     fn file_write(&mut self, path: &str, bytes: &[u8]) -> Result<(), PortError>;
 
+    /// Checks whether `path` exists inside granted read paths.
+    fn file_exists(&mut self, path: &str) -> Result<bool, PortError> {
+        Err(denied("fs.read", path))
+    }
+
+    /// Lists immediate directory entries at `path` in sorted UTF-8 byte order.
+    fn file_list(&mut self, path: &str) -> Result<Vec<String>, PortError> {
+        Err(denied("fs.read", path))
+    }
+
     /// Reads wall-clock and monotonic timestamps.
     fn clock_now(&mut self) -> Result<ClockReading, PortError>;
 
     /// Returns monotonic elapsed nanoseconds for internal [`crate::MainLimits`]
     /// wall-clock enforcement without exposing user-visible clock reads.
     fn monotonic_ns_unchecked(&self) -> u64;
+
+    /// Writes one structured log line via the `log` capability.
+    fn log_write(&mut self, _message: &str) -> Result<(), PortError> {
+        Err(denied("log", "log"))
+    }
+
+    /// Binds a TCP listener at `addr`, returning a host handle ID.
+    fn net_tcp_listen(&mut self, addr: &str) -> Result<u64, PortError> {
+        Err(denied("net.listen", addr))
+    }
+
+    /// Connects a TCP stream to `addr`, returning a host handle ID.
+    fn net_tcp_connect(&mut self, addr: &str) -> Result<u64, PortError> {
+        Err(denied("net.connect", addr))
+    }
+
+    /// Accepts one inbound TCP stream from `listener`, returning its handle ID.
+    fn net_tcp_accept(&mut self, _listener: u64) -> Result<u64, PortError> {
+        Err(denied("net.listen", "accept"))
+    }
+
+    /// Sends `bytes` on TCP stream `handle`, returning bytes written.
+    fn net_tcp_send(&mut self, _handle: u64, _bytes: &[u8]) -> Result<usize, PortError> {
+        Err(denied("net.connect", "send"))
+    }
+
+    /// Receives up to `max_bytes` on TCP stream `handle`.
+    fn net_tcp_recv(&mut self, _handle: u64, _max_bytes: usize) -> Result<Vec<u8>, PortError> {
+        Err(denied("net.connect", "recv"))
+    }
+
+    /// Returns the bound `ip:port` local address string of socket `handle`.
+    fn net_local_addr(&mut self, _handle: u64) -> Result<String, PortError> {
+        Err(denied("net.listen", "local_addr"))
+    }
+
+    /// Binds a UDP socket at `addr`, returning a host handle ID.
+    fn net_udp_bind(&mut self, addr: &str) -> Result<u64, PortError> {
+        Err(denied("net.listen", addr))
+    }
+
+    /// Sends one UDP datagram from `handle` to `addr`, returning bytes sent.
+    fn net_udp_send_to(
+        &mut self,
+        _handle: u64,
+        addr: &str,
+        _bytes: &[u8],
+    ) -> Result<usize, PortError> {
+        Err(denied("net.connect", addr))
+    }
+
+    /// Receives one UDP datagram up to `max_bytes`, returning `(peer_addr, payload)`.
+    fn net_udp_recv_from(
+        &mut self,
+        _handle: u64,
+        _max_bytes: usize,
+    ) -> Result<(String, Vec<u8>), PortError> {
+        Err(denied("net.listen", "udp_recv"))
+    }
+
+    /// Closes a previously allocated TCP/UDP socket handle.
+    fn net_close(&mut self, handle: u64) -> Result<(), PortError> {
+        Err(PortError::NotFound {
+            path: format!("net#{handle}"),
+        })
+    }
+
+    /// Runs a direct child process without shell interpolation, returning `(exit_code, stdout, stderr)`.
+    fn proc_run(
+        &mut self,
+        exe: &str,
+        _args: &[String],
+        _max_output_bytes: Option<usize>,
+    ) -> Result<(i32, Vec<u8>, Vec<u8>), PortError> {
+        Err(denied("proc.spawn", exe))
+    }
 }
 
 /// 100% deterministic in-memory virtual host for tests, staging, and replay verification.
@@ -75,11 +166,23 @@ pub struct MemoryPortHost {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     files: BTreeMap<String, Vec<u8>>,
+    logs: Vec<String>,
     wall_ns: u64,
     monotonic_ns: u64,
     clock_step_ns: u64,
     clock_ticked: bool,
+    net: MemoryNetWrap,
 }
+
+#[derive(Clone, Debug, Default)]
+struct MemoryNetWrap(MockNetTable);
+
+impl PartialEq for MemoryNetWrap {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+impl Eq for MemoryNetWrap {}
 
 impl MemoryPortHost {
     /// Creates an empty in-memory host enforcing `caps`.
@@ -92,10 +195,12 @@ impl MemoryPortHost {
             stdout: Vec::new(),
             stderr: Vec::new(),
             files: BTreeMap::new(),
+            logs: Vec::new(),
             wall_ns: 0,
             monotonic_ns: 0,
             clock_step_ns: 0,
             clock_ticked: false,
+            net: MemoryNetWrap::default(),
         }
     }
 
@@ -157,6 +262,12 @@ impl MemoryPortHost {
         std::str::from_utf8(&self.stderr)
     }
 
+    /// Captured structured log lines.
+    #[must_use]
+    pub fn log_lines(&self) -> &[String] {
+        &self.logs
+    }
+
     /// Inspects a virtual file without mutating host state.
     #[must_use]
     pub fn file_bytes(&self, path: &str) -> Option<&[u8]> {
@@ -187,8 +298,6 @@ impl RtPortHost for MemoryPortHost {
             Some(idx) => (&rest[..=idx], idx + 1),
             None => (rest, rest.len()),
         };
-        // Consume the entire line through `\n`/EOF before budget or UTF-8 validation
-        // so subsequent reads always start cleanly on the next line.
         self.stdin_pos += advance;
         if let Some(limit) = max_bytes
             && line_bytes.len() > limit
@@ -203,6 +312,10 @@ impl RtPortHost for MemoryPortHost {
             detail: err.to_string(),
         })?;
         Ok(Some(strip_crlf(text).to_owned()))
+    }
+
+    fn stdin_read_bytes_bounded(&mut self, max_bytes: usize) -> Result<Vec<u8>, PortError> {
+        mem_stdin_read_bytes(&self.caps, &self.stdin, &mut self.stdin_pos, max_bytes)
     }
 
     fn stdout_write(&mut self, bytes: &[u8]) -> Result<(), PortError> {
@@ -247,6 +360,14 @@ impl RtPortHost for MemoryPortHost {
         Ok(())
     }
 
+    fn file_exists(&mut self, path: &str) -> Result<bool, PortError> {
+        mem_file_exists(&self.caps, &self.files, path)
+    }
+
+    fn file_list(&mut self, path: &str) -> Result<Vec<String>, PortError> {
+        mem_file_list(&self.caps, &self.files, path)
+    }
+
     fn clock_now(&mut self) -> Result<ClockReading, PortError> {
         self.caps.check_clock()?;
         if self.clock_ticked {
@@ -263,232 +384,59 @@ impl RtPortHost for MemoryPortHost {
     fn monotonic_ns_unchecked(&self) -> u64 {
         self.monotonic_ns
     }
-}
 
-/// Real operating-system port host enforcing [`PortCaps`] over `std::io`, `std::fs`, and clocks.
-///
-/// # Threat Model (`S5-15`)
-/// Path grants are validated by canonicalizing target paths against pre-canonicalized
-/// grant roots before opening files. This defends against lexical traversal (`..`) and
-/// static symlink escapes, but assumes local directories are not raced concurrently by
-/// an adversarial filesystem mutator between canonicalization and `open` (TOCTOU).
-#[derive(Clone, Debug)]
-pub struct StdPortHost {
-    caps: PortCaps,
-    canon_read_grants: Vec<PathBuf>,
-    canon_write_grants: Vec<PathBuf>,
-    #[cfg(target_os = "linux")]
-    started_boot_ns: u64,
-    #[cfg(not(target_os = "linux"))]
-    started: Instant,
-}
-
-impl StdPortHost {
-    /// Creates an OS-backed host enforcing `caps` (pre-canonicalizing granted path roots).
-    #[must_use]
-    pub fn new(caps: PortCaps) -> Self {
-        let canon_read_grants = pre_canonicalize_grants(&caps.read_paths);
-        let canon_write_grants = pre_canonicalize_grants(&caps.write_paths);
-        Self {
-            caps,
-            canon_read_grants,
-            canon_write_grants,
-            #[cfg(target_os = "linux")]
-            started_boot_ns: read_linux_boottime_ns().unwrap_or(0),
-            #[cfg(not(target_os = "linux"))]
-            started: Instant::now(),
-        }
+    fn log_write(&mut self, message: &str) -> Result<(), PortError> {
+        self.caps.check_log()?;
+        self.logs.push(message.to_owned());
+        Ok(())
     }
 
-    /// Reads one line from any [`BufRead`] stream, stripping trailing `\n` or `\r\n`.
-    pub fn read_line_from(reader: &mut impl BufRead) -> Result<Option<String>, PortError> {
-        Self::read_line_from_bounded(reader, None)
+    fn net_tcp_listen(&mut self, addr: &str) -> Result<u64, PortError> {
+        self.net.0.tcp_listen(&self.caps, addr)
     }
 
-    /// Reads one line from any [`BufRead`] stream bounded to `max_bytes` before allocation.
-    ///
-    /// When a line exceeds `max_bytes`, drains the remainder through `\n` (or EOF)
-    /// using zero-allocation buffer consumption so subsequent reads start cleanly on
-    /// the next line, matching [`MemoryPortHost`].
-    pub fn read_line_from_bounded(
-        reader: &mut impl BufRead,
-        max_bytes: Option<usize>,
-    ) -> Result<Option<String>, PortError> {
-        read_line_from_bounded_dyn(reader, max_bytes)
+    fn net_tcp_connect(&mut self, addr: &str) -> Result<u64, PortError> {
+        self.net.0.tcp_connect(&self.caps, addr)
     }
 
-    /// Writes `bytes` to any [`Write`] sink, mapping OS errors into [`PortError`].
-    pub fn write_all_to(
-        writer: &mut impl Write,
-        op: &'static str,
-        target: &str,
-        bytes: &[u8],
-    ) -> Result<(), PortError> {
-        write_all_to_dyn(writer, op, target, bytes)
+    fn net_tcp_accept(&mut self, listener: u64) -> Result<u64, PortError> {
+        self.net.0.tcp_accept(listener)
     }
 
-    /// Writes `bytes` durably to `sink` (`write_all`, `flush`, and `sync_durable`),
-    /// mapping any OS error into [`PortError::Io`] (`op = "fs.write"`).
-    pub fn write_durable_to(
-        sink: &mut impl DurableWrite,
-        target: &str,
-        bytes: &[u8],
-    ) -> Result<(), PortError> {
-        write_durable_to_dyn(sink, target, bytes)
+    fn net_tcp_send(&mut self, handle: u64, bytes: &[u8]) -> Result<usize, PortError> {
+        self.net.0.tcp_send(handle, bytes)
     }
 
-    /// Reads all bytes from any [`Read`] source, rejecting streams exceeding `max_bytes`.
-    pub fn read_bounded_from(
-        reader: &mut impl Read,
-        path: &str,
-        max_bytes: Option<usize>,
-    ) -> Result<Vec<u8>, PortError> {
-        read_bounded_from_dyn(reader, path, max_bytes)
-    }
-}
-
-impl RtPortHost for StdPortHost {
-    fn caps(&self) -> &PortCaps {
-        &self.caps
+    fn net_tcp_recv(&mut self, handle: u64, max_bytes: usize) -> Result<Vec<u8>, PortError> {
+        self.net.0.tcp_recv(handle, max_bytes)
     }
 
-    fn stdin_read_line(&mut self) -> Result<Option<String>, PortError> {
-        self.stdin_read_line_bounded(None)
+    fn net_local_addr(&mut self, handle: u64) -> Result<String, PortError> {
+        self.net.0.local_addr(handle)
     }
 
-    fn stdin_read_line_bounded(
+    fn net_udp_bind(&mut self, addr: &str) -> Result<u64, PortError> {
+        self.net.0.udp_bind(&self.caps, addr)
+    }
+
+    fn net_udp_send_to(
         &mut self,
-        max_bytes: Option<usize>,
-    ) -> Result<Option<String>, PortError> {
-        self.caps.check_stdin()?;
-        read_line_from_bounded_dyn(&mut std::io::stdin().lock(), max_bytes)
+        handle: u64,
+        addr: &str,
+        bytes: &[u8],
+    ) -> Result<usize, PortError> {
+        self.net.0.udp_send_to(&self.caps, handle, addr, bytes)
     }
 
-    fn stdout_write(&mut self, bytes: &[u8]) -> Result<(), PortError> {
-        self.caps.check_stdout()?;
-        write_all_to_dyn(&mut std::io::stdout(), "stdout.write", "stdout", bytes)
-    }
-
-    fn stderr_write(&mut self, bytes: &[u8]) -> Result<(), PortError> {
-        self.caps.check_stderr()?;
-        write_all_to_dyn(&mut std::io::stderr(), "stderr.write", "stderr", bytes)
-    }
-
-    fn file_read(&mut self, path: &str) -> Result<Vec<u8>, PortError> {
-        self.file_read_bounded(path, None)
-    }
-
-    fn file_read_bounded(
+    fn net_udp_recv_from(
         &mut self,
-        path: &str,
-        max_bytes: Option<usize>,
-    ) -> Result<Vec<u8>, PortError> {
-        let norm = self.caps.check_read_path(path)?;
-        let canon =
-            std::fs::canonicalize(&norm).map_err(|err| map_os_io("fs.read", &norm, &err))?;
-        if !grants_contain_canonical(&self.canon_read_grants, &canon) {
-            return Err(PortError::PermissionDenied {
-                capability: "fs.read",
-                target: norm,
-            });
-        }
-        let mut file =
-            std::fs::File::open(&canon).map_err(|err| map_os_io("fs.read", &norm, &err))?;
-        if let Some(limit) = max_bytes
-            && let Ok(meta) = file.metadata()
-            && meta.len() > limit as u64
-        {
-            return Err(PortError::BudgetExceeded {
-                bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
-                limit,
-            });
-        }
-        Self::read_bounded_from(&mut file, &norm, max_bytes)
+        handle: u64,
+        max_bytes: usize,
+    ) -> Result<(String, Vec<u8>), PortError> {
+        self.net.0.udp_recv_from(handle, max_bytes)
     }
 
-    fn file_write(&mut self, path: &str, bytes: &[u8]) -> Result<(), PortError> {
-        let norm = self.caps.check_write_path(path)?;
-        let target = resolve_write_target(&norm, &self.canon_write_grants)?;
-        let mut file =
-            std::fs::File::create(&target).map_err(|err| map_os_io("fs.write", &norm, &err))?;
-        write_durable_to_dyn(&mut file, &norm, bytes)
+    fn net_close(&mut self, handle: u64) -> Result<(), PortError> {
+        self.net.0.close(handle)
     }
-
-    fn clock_now(&mut self) -> Result<ClockReading, PortError> {
-        self.caps.check_clock()?;
-        let wall = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-        Ok(ClockReading {
-            wall_ns: wall,
-            monotonic_ns: self.monotonic_ns_unchecked(),
-        })
-    }
-
-    fn monotonic_ns_unchecked(&self) -> u64 {
-        #[cfg(target_os = "linux")]
-        {
-            read_linux_boottime_ns()
-                .unwrap_or(self.started_boot_ns)
-                .saturating_sub(self.started_boot_ns)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX)
-        }
-    }
-}
-
-fn read_line_from_bounded_dyn(
-    reader: &mut dyn BufRead,
-    max_bytes: Option<usize>,
-) -> Result<Option<String>, PortError> {
-    let mut raw = Vec::new();
-    let read_res = match max_bytes {
-        Some(limit) => reader
-            .take(limit.saturating_add(1) as u64)
-            .read_until(b'\n', &mut raw),
-        None => reader.read_until(b'\n', &mut raw),
-    };
-    let n = read_res.map_err(|err| map_os_io("stdin.read_line", "stdin", &err))?;
-    if let Some(limit) = max_bytes
-        && n > limit
-    {
-        if !raw.ends_with(b"\n") {
-            drain_to_newline(reader).map_err(|err| map_os_io("stdin.read_line", "stdin", &err))?;
-        }
-        return Err(PortError::BudgetExceeded { bytes: n, limit });
-    }
-    if n == 0 {
-        return Ok(None);
-    }
-    let text = String::from_utf8(raw).map_err(|err| PortError::Io {
-        op: "stdin.read_line",
-        detail: err.to_string(),
-    })?;
-    Ok(Some(strip_crlf(&text).to_owned()))
-}
-
-fn read_bounded_from_dyn(
-    reader: &mut dyn Read,
-    path: &str,
-    max_bytes: Option<usize>,
-) -> Result<Vec<u8>, PortError> {
-    let mut buf = Vec::new();
-    let read_res = match max_bytes {
-        Some(limit) => reader
-            .take((limit as u64).saturating_add(1))
-            .read_to_end(&mut buf),
-        None => reader.read_to_end(&mut buf),
-    };
-    read_res.map_err(|err| map_os_io("fs.read", path, &err))?;
-    if let Some(limit) = max_bytes
-        && buf.len() > limit
-    {
-        return Err(PortError::BudgetExceeded {
-            bytes: buf.len(),
-            limit,
-        });
-    }
-    Ok(buf)
 }

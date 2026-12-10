@@ -49,6 +49,7 @@ mod lower_expr_pat_pred;
 mod lower_expr_record;
 pub(crate) mod lower_expr_step;
 mod lower_expr_with;
+mod lower_ffi;
 pub mod lower_gen;
 mod lower_gen_body;
 mod lower_gen_branch;
@@ -61,13 +62,16 @@ mod lower_gen_parse;
 pub mod lower_gen_plan;
 mod lower_gen_tree;
 mod lower_interp;
-mod lower_intrinsic;
+pub(crate) mod lower_intrinsic;
 mod lower_local_decl;
 mod lower_par_bool;
+pub(crate) mod lower_ports;
 mod lower_r3_finish;
 mod lower_r3_ops;
 mod lower_reduce;
 pub mod lower_remap;
+pub mod lower_stream;
+mod lower_stream_plan;
 pub mod lower_ty;
 pub(crate) mod lower_unit_rw;
 mod pat_ty;
@@ -190,13 +194,15 @@ pub struct KernelOracle {
 }
 
 impl KernelOracle {
-    /// Registers `"stdout"` and `"stderr"` non-commuting output ports on `ports`
+    /// Registers `"stdout"`, `"stderr"`, and `"log"` output ports on `ports`
     /// so `Term::Port(PortOp::Push)` statements execute cleanly in `zed-kernel`.
     pub fn register_stdio_outputs(ports: &mut MemoryPorts, interner: &mut Interner) {
         let stdout = interner.intern("stdout");
         let stderr = interner.intern("stderr");
+        let log = interner.intern("log");
         ports.add_output(stdout, Commutes::None, None);
         ports.add_output(stderr, Commutes::None, None);
+        ports.add_log(log);
     }
 
     /// Evaluates the module entry term (if present) using [`zed_kernel::eval_with_ports`].
@@ -231,13 +237,13 @@ impl KernelOracle {
         self.eval_call_with_ports(func_name, args, &mut ports, interner)
     }
 
-    /// Evaluates a named top-level function against caller-supplied [`MemoryPorts`]
-    /// so callers can inspect committed `stdout` / `stderr` entries for parity.
-    pub fn eval_call_with_ports(
+    /// Evaluates a named top-level function against caller-supplied [`zed_kernel::PortHost`]
+    /// so callers can inspect committed `stdout` / `stderr` entries or bridge runtime ports.
+    pub fn eval_call_with_ports<P: zed_kernel::PortHost>(
         &self,
         func_name: SymId,
         args: &[Value],
-        ports: &mut MemoryPorts,
+        ports: &mut P,
         interner: &mut Interner,
     ) -> Result<Value, KernelError> {
         let Some(&(_, _, fn_sym)) = self.functions.iter().find(|&&(n, _, _)| n == func_name) else {
@@ -262,11 +268,11 @@ impl KernelOracle {
         self.eval_call_sym_with_ports(fn_sym, args, &mut ports, interner)
     }
 
-    fn eval_call_sym_with_ports(
+    fn eval_call_sym_with_ports<P: zed_kernel::PortHost>(
         &self,
         fn_sym: SymId,
         args: &[Value],
-        ports: &mut MemoryPorts,
+        ports: &mut P,
         interner: &mut Interner,
     ) -> Result<Value, KernelError> {
         let mut arena = self.arena.clone();

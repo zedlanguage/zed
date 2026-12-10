@@ -26,6 +26,8 @@ pub(crate) fn rewrite_module(
     if let Some(err) = rw.first_err {
         return Err(err);
     }
+    rw.builder
+        .copy_ffi_metadata_from(module, |fid| rw.func_map.get(fid.index()).copied());
     Ok(rw.builder.finish())
 }
 
@@ -186,6 +188,9 @@ impl<'a> Rewriter<'a> {
         }
         if let Some(entry) = src.entry {
             builder.set_entry(func_map[entry.index()]);
+        }
+        for &fid in &src.memoized_funcs {
+            builder.record_memoized(func_map[fid.index()]);
         }
 
         Ok(Self {

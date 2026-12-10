@@ -8,14 +8,15 @@ use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::process::Command;
-use std::sync::mpsc;
 
-use zed_check::elab::KernelOracle;
 use zed_codegen::{AotOutputMode, JitConfig};
 use zed_intern::Interner;
-use zed_kernel::{MemoryPorts, Value};
-use zed_rt::{ClockReading, MemoryPortHost, OwnedWord, PortCaps, PortError, RtContext, RtPortHost};
+use zed_kernel::Value;
+use zed_rt::{MainLimits, OwnedWord, PortCaps, RtContext, RtPortHost, StdPortHost};
 use zed_syntax::SyntaxMode;
+
+use crate::kernel_port_bridge::KernelRtPortBridge;
+use crate::replay_host::CapturingPortHost;
 
 use crate::oracle::fuel_bridge::{compile_jit_for_unit, emit_aot_for_unit};
 use crate::oracle::{MAX_STANDALONE_AOT_BYTES, OracleConfig, TempDirGuard, assert_parity};
@@ -202,10 +203,17 @@ pub fn run_jit_with_cli_args(
         },
         config.use_residual,
     )?;
-    let mut rt = RtContext::new(config.stack_limit);
-    if let Some(h) = host {
-        rt.set_ports(h);
-    }
+    let eff_limits = MainLimits {
+        max_stack_depth: Some(
+            config
+                .main_limits
+                .max_stack_depth
+                .unwrap_or(config.stack_limit),
+        ),
+        ..config.main_limits
+    };
+    let mut rt = RtContext::with_main_limits(eff_limits);
+    rt.set_ports(host.unwrap_or_else(|| Box::new(StdPortHost::new(config.port_caps.clone()))));
     let cli_entry = arity == 1;
     let word = if cli_entry {
         let main_args = alloc_jit_main_args(&mut rt, &unit.interner, cli_args)?;
@@ -249,83 +257,16 @@ fn classify_cli_exit(rt: &RtContext, wref: zed_rt::WordRef<'_>, cli_entry: bool)
     }
 }
 
-type StdioBytes = (Vec<u8>, Vec<u8>);
-
-struct CapturingPortHost {
-    inner: MemoryPortHost,
-    tx: mpsc::Sender<StdioBytes>,
-}
-
-impl CapturingPortHost {
-    fn new(caps: PortCaps) -> (Self, mpsc::Receiver<StdioBytes>) {
-        let (tx, rx) = mpsc::channel();
-        (
-            Self {
-                inner: MemoryPortHost::new(caps),
-                tx,
-            },
-            rx,
-        )
-    }
-}
-
-impl Drop for CapturingPortHost {
-    fn drop(&mut self) {
-        let _ = self.tx.send((
-            self.inner.stdout_bytes().to_vec(),
-            self.inner.stderr_bytes().to_vec(),
-        ));
-    }
-}
-
-impl RtPortHost for CapturingPortHost {
-    fn caps(&self) -> &PortCaps {
-        self.inner.caps()
-    }
-    fn stdin_read_line(&mut self) -> Result<Option<String>, PortError> {
-        self.inner.stdin_read_line()
-    }
-    fn stdin_read_line_bounded(
-        &mut self,
-        max_bytes: Option<usize>,
-    ) -> Result<Option<String>, PortError> {
-        self.inner.stdin_read_line_bounded(max_bytes)
-    }
-    fn stdout_write(&mut self, bytes: &[u8]) -> Result<(), PortError> {
-        self.inner.stdout_write(bytes)
-    }
-    fn stderr_write(&mut self, bytes: &[u8]) -> Result<(), PortError> {
-        self.inner.stderr_write(bytes)
-    }
-    fn file_read(&mut self, path: &str) -> Result<Vec<u8>, PortError> {
-        self.inner.file_read(path)
-    }
-    fn file_read_bounded(
-        &mut self,
-        path: &str,
-        max_bytes: Option<usize>,
-    ) -> Result<Vec<u8>, PortError> {
-        self.inner.file_read_bounded(path, max_bytes)
-    }
-    fn file_write(&mut self, path: &str, bytes: &[u8]) -> Result<(), PortError> {
-        self.inner.file_write(path, bytes)
-    }
-    fn clock_now(&mut self) -> Result<ClockReading, PortError> {
-        self.inner.clock_now()
-    }
-    fn monotonic_ns_unchecked(&self) -> u64 {
-        self.inner.monotonic_ns_unchecked()
-    }
-}
-
 fn eval_kernel_cli(
     unit: &mut CompiledUnit,
     cli_args: &[&str],
+    config: &OracleConfig,
 ) -> Result<(Vec<u8>, Vec<u8>, i32), DriverError> {
     let main_sym = unit.interner.get("main").ok_or(DriverError::MissingEntry)?;
     let main_args = build_kernel_main_args(&mut unit.interner, cli_args);
-    let mut ports = MemoryPorts::new();
-    KernelOracle::register_stdio_outputs(&mut ports, &mut unit.interner);
+    let caps = stdio_caps(&config.port_caps);
+    let mut ports =
+        KernelRtPortBridge::new(caps, config.main_limits, unit.atoms, &mut unit.interner);
     let elab = unit
         .staged
         .elaborated
@@ -336,8 +277,8 @@ fn eval_kernel_cli(
             .eval_call_with_ports(main_sym, &[main_args], &mut ports, &mut unit.interner)?;
     let stdout_sym = unit.interner.intern("stdout");
     let stderr_sym = unit.interner.intern("stderr");
-    let k_stdout = collect_port_bytes(&ports, stdout_sym);
-    let k_stderr = collect_port_bytes(&ports, stderr_sym);
+    let k_stdout = ports.collect_output_bytes(stdout_sym);
+    let k_stderr = ports.collect_output_bytes(stderr_sym);
     let code = match val {
         Value::Unit => 0,
         Value::Int(ref n) => n.to_i64().unwrap_or(0) as i32,
@@ -345,16 +286,6 @@ fn eval_kernel_cli(
         _ => 0,
     };
     Ok((k_stdout, k_stderr, code))
-}
-
-fn collect_port_bytes(ports: &MemoryPorts, sym: zed_intern::SymId) -> Vec<u8> {
-    let mut out = Vec::new();
-    for entry in ports.output_entries(sym) {
-        if let Value::Str(ref s) = entry.value {
-            out.extend_from_slice(s.as_bytes());
-        }
-    }
-    out
 }
 
 fn run_jit_captured(
@@ -368,6 +299,7 @@ fn run_jit_captured(
     let run_cfg = RunConfig {
         stack_limit: config.stack_limit,
         port_caps: caps,
+        main_limits: config.main_limits,
         opt_level: config.opt_level,
         enable_proof_opts: config.enable_proof_opts,
         use_residual,
@@ -407,7 +339,7 @@ pub fn verify_cli_differential_with_mode(
         });
     }
     let max_check = unit.metrics().max_check_executions;
-    let (k_out, k_err, k_code) = eval_kernel_cli(&mut unit, cli_args)?;
+    let (k_out, k_err, k_code) = eval_kernel_cli(&mut unit, cli_args, config)?;
     let (pre_out, pre_err, pre_code) = run_jit_captured(&unit, cli_args, config, false)?;
     let (post_out, post_err, post_code) = run_jit_captured(&unit, cli_args, config, true)?;
 
@@ -421,6 +353,7 @@ pub fn verify_cli_differential_with_mode(
     bcfg.enable_proof_opts = config.enable_proof_opts;
     bcfg.stack_limit = config.stack_limit;
     bcfg.port_caps = caps;
+    bcfg.main_limits = config.main_limits;
     bcfg.output_mode = AotOutputMode::PrintResult;
     let (res_mod, res_rc) = select_unit_zir(&unit, true)?;
     let obj = emit_aot_for_unit(&unit, res_mod, res_rc, &bcfg)?;

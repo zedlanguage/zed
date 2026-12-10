@@ -1,6 +1,7 @@
 //! Generated `Cargo.toml` and `src/lib.rs` templates for the standalone AOT
 //! runtime static archive (`libzed_aot_rt.a`).
 
+use crate::rt_archive_abi::ARCHIVE_ABI_PREFIX;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -55,7 +56,7 @@ zed-rt = {{ path = {:?} }}
 
 [profile.release]
 opt-level = "z"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 
@@ -82,56 +83,6 @@ pub(crate) fn render_archive_lib_rs(ws_root: &Path) -> String {
     out.push_str(ARCHIVE_SHIMS_SUFFIX);
     out
 }
-
-const ARCHIVE_ABI_PREFIX: &str = r#"//! Generated standalone AOT runtime archive crate (zero compiler/kernel deps).
-
-pub mod abi_map {
-    pub const INTERNAL_RAT_TAG: u32 = u32::MAX - 1;
-    pub const INTERNAL_BYTES_TAG: u32 = u32::MAX - 2;
-    pub const INTERNAL_MULTI_PAYLOAD_TAG: u32 = u32::MAX - 3;
-    pub const INTERNAL_INTERVAL_SET_TAG: u32 = u32::MAX - 4;
-    pub const F32_OP_FLAG: u32 = 1 << 8;
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct AtomTable {
-        pub div_by_zero: u32,
-        pub int_overflow: u32,
-        pub out_of_bounds: u32,
-        pub invalid: u32,
-        pub stack_overflow: u32,
-        pub type_mismatch: u32,
-        pub arity_mismatch: u32,
-        pub alloc_failed: u32,
-        pub errs: u32,
-        pub stderr_port: u32,
-        pub not_found: u32,
-        pub empty: u32,
-        pub invalid_utf8: u32,
-        pub timeout: u32,
-        pub permission_denied: u32,
-        pub io_error: u32,
-        pub replay_mismatch: u32,
-        pub invalid_limit: u32,
-        pub stdout_port: u32,
-        pub stdin_port: u32,
-        pub stdio_port: u32,
-        pub clock_port: u32,
-        pub assert_empty: u32,
-        pub none: u32,
-        pub left: u32,
-        pub right: u32,
-        pub removed: u32,
-        pub changed: u32,
-        pub added: u32,
-        pub collision: u32,
-        pub boundary: u32,
-        pub fuel_exhausted: u32,
-        pub bad_encoding: u32,
-        pub not_finite: u32,
-    }
-}
-"#;
 
 const ARCHIVE_SHIMS_SUFFIX: &str = r#"
 use zed_rt::{RtContext, Word, abi};
@@ -183,8 +134,8 @@ pub extern "C" fn zed_aot_rt_anchor(idx: usize) -> usize {
         39 => abi::zed_rt_port_clock_now as *const () as usize,
         40 => abi::zed_rt_port_clock_wall_ns as *const () as usize,
         41 => abi::zed_rt_check_limits as *const () as usize,
-        43 => abi::zed_rt_codec_apply as *const () as usize,
         42 => abi::zed_rt_ctx_new_with_limits as *const () as usize,
+        43 => abi::zed_rt_codec_apply as *const () as usize,
         44 => abi::zed_rt_par_fold_set_workers as *const () as usize,
         45 => abi::zed_rt_par_fold_f64_canonical as *const () as usize,
         46 => abi::zed_rt_par_fold_f64_compensated as *const () as usize,
@@ -198,6 +149,132 @@ pub extern "C" fn zed_aot_rt_anchor(idx: usize) -> usize {
         54 => abi::zed_rt_tls_match_hostname as *const () as usize,
         55 => abi::zed_rt_tls_verify_chain as *const () as usize,
         56 => abi::zed_rt_tls_seal_record as *const () as usize,
+        57 => abi::zed_rt_port_stdin_read_bytes as *const () as usize,
+        58 => abi::zed_rt_port_file_exists as *const () as usize,
+        59 => abi::zed_rt_port_file_list as *const () as usize,
+        60 => abi::zed_rt_port_log_write as *const () as usize,
+        61 => abi::zed_rt_port_proc_run as *const () as usize,
+        62 => abi::zed_rt_port_net_tcp_listen as *const () as usize,
+        63 => abi::zed_rt_port_net_tcp_connect as *const () as usize,
+        64 => abi::zed_rt_port_net_tcp_accept as *const () as usize,
+        65 => abi::zed_rt_port_net_tcp_send as *const () as usize,
+        66 => abi::zed_rt_port_net_tcp_recv as *const () as usize,
+        67 => abi::zed_rt_port_net_local_addr as *const () as usize,
+        68 => abi::zed_rt_port_net_udp_bind as *const () as usize,
+        69 => abi::zed_rt_port_net_udp_send_to as *const () as usize,
+        70 => abi::zed_rt_port_net_udp_recv_from as *const () as usize,
+        71 => abi::zed_rt_port_net_close as *const () as usize,
+        72 => abi::zed_rt_port_store_new as *const () as usize,
+        73 => abi::zed_rt_port_store_begin as *const () as usize,
+        74 => abi::zed_rt_port_store_get as *const () as usize,
+        75 => abi::zed_rt_port_store_put as *const () as usize,
+        76 => abi::zed_rt_port_store_delete as *const () as usize,
+        77 => abi::zed_rt_port_store_commit as *const () as usize,
+        78 => abi::zed_rt_port_store_rollback as *const () as usize,
+        79 => abi::zed_rt_port_store_gen as *const () as usize,
+        80 => abi::zed_rt_port_policy_timeout as *const () as usize,
+        81 => abi::zed_rt_port_policy_retry as *const () as usize,
+        82 => abi::zed_rt_port_policy_hedge as *const () as usize,
+        83 => abi::zed_rt_port_policy_breaker_new as *const () as usize,
+        84 => abi::zed_rt_port_policy_breaker_call as *const () as usize,
+        85 => abi::zed_rt_port_policy_rate_new as *const () as usize,
+        86 => abi::zed_rt_port_policy_rate_allow as *const () as usize,
+        87 => abi::zed_rt_port_policy_bound_new as *const () as usize,
+        88 => abi::zed_rt_port_policy_bound_push as *const () as usize,
+        89 => abi::zed_rt_port_policy_bound_pop as *const () as usize,
+        90 => abi::zed_rt_pmu_open as *const () as usize,
+        91 => abi::zed_rt_pmu_start as *const () as usize,
+        92 => abi::zed_rt_pmu_stop_read as *const () as usize,
+        93 => abi::zed_rt_pmu_close as *const () as usize,
+        94 => abi::zed_rt_heap_alloc_bytes as *const () as usize,
+        95 => abi::zed_rt_heap_live_objects as *const () as usize,
+        96 => abi::zed_rt_ffi_call_direct as *const () as usize,
+        97 => abi::zed_rt_ffi_call_isolated as *const () as usize,
+        98 => abi::zed_rt_export_invoke as *const () as usize,
+        99 => abi::zed_rt_reactive_lut_index as *const () as usize,
+        100 => abi::zed_rt_reactive_memo_new as *const () as usize,
+        101 => abi::zed_rt_reactive_memo_free as *const () as usize,
+        102 => abi::zed_rt_reactive_memo_lookup as *const () as usize,
+        103 => abi::zed_rt_reactive_memo_store as *const () as usize,
+        104 => abi::zed_rt_retained_port_new as *const () as usize,
+        105 => abi::zed_rt_retained_port_retain as *const () as usize,
+        106 => abi::zed_rt_retained_port_wave as *const () as usize,
+        107 => abi::zed_rt_retained_port_submit_imm as *const () as usize,
+        108 => abi::zed_rt_retained_port_release as *const () as usize,
+        109 => abi::zed_rt_retained_port_live_handles as *const () as usize,
+        110 => abi::zed_rt_retained_port_free as *const () as usize,
+        111..=146 => zed_aot_rt_anchor_dbsp(idx - 67),
+        147..=160 => zed_aot_rt_anchor_memo(idx - 103),
+        161 => abi::zed_rt_rpc_frame_encode as *const () as usize,
+        162 => abi::zed_rt_rpc_frame_decode as *const () as usize,
+        163 => abi::zed_rt_rpc_call as *const () as usize,
+        164 => abi::zed_rt_resource_acquire as *const () as usize,
+        165 => abi::zed_rt_resource_close as *const () as usize,
+        166 => abi::zed_rt_resource_on_error as *const () as usize,
+        167 => abi::zed_rt_resource_is_closed as *const () as usize,
+        168 => abi::zed_rt_resource_stats as *const () as usize,
+        _ => 0,
+    }
+}
+
+fn zed_aot_rt_anchor_memo(idx: usize) -> usize {
+    match idx {
+        44 => abi::zed_rt_memo_scope_enter as *const () as usize,
+        45 => abi::zed_rt_memo_scope_exit as *const () as usize,
+        46 => abi::zed_rt_memo_ctx_lookup as *const () as usize,
+        47 => abi::zed_rt_memo_ctx_insert as *const () as usize,
+        48 => abi::zed_rt_memo_arena_new as *const () as usize,
+        49 => abi::zed_rt_memo_arena_free as *const () as usize,
+        50 => abi::zed_rt_memo_lookup as *const () as usize,
+        51 => abi::zed_rt_memo_insert as *const () as usize,
+        52 => abi::zed_rt_memo_cutoff_update as *const () as usize,
+        53 => abi::zed_rt_memo_arena_stats as *const () as usize,
+        54 => abi::zed_rt_concurrent_memo_new as *const () as usize,
+        55 => abi::zed_rt_concurrent_memo_free as *const () as usize,
+        56 => abi::zed_rt_concurrent_memo_lookup as *const () as usize,
+        57 => abi::zed_rt_concurrent_memo_insert as *const () as usize,
+        _ => 0,
+    }
+}
+
+fn zed_aot_rt_anchor_dbsp(idx: usize) -> usize {
+    match idx {
+        44 => abi::zed_rt_dbsp_apply as *const () as usize,
+        45 => abi::zed_rt_dbsp_live_handles as *const () as usize,
+        46 => abi::zed_rt_dbsp_handle_free as *const () as usize,
+        47 => abi::zed_rt_zset_new as *const () as usize,
+        48 => abi::zed_rt_zset_insert as *const () as usize,
+        49 => abi::zed_rt_zset_insert_batch as *const () as usize,
+        50 => abi::zed_rt_zset_add as *const () as usize,
+        51 => abi::zed_rt_zset_negate as *const () as usize,
+        52 => abi::zed_rt_zset_filter as *const () as usize,
+        53 => abi::zed_rt_zset_map as *const () as usize,
+        54 => abi::zed_rt_zset_join as *const () as usize,
+        55 => abi::zed_rt_zset_distinct as *const () as usize,
+        56 => abi::zed_rt_zset_count as *const () as usize,
+        57 => abi::zed_rt_zset_len as *const () as usize,
+        58 => abi::zed_rt_zset_weight_of as *const () as usize,
+        59 => abi::zed_rt_dbsp_delay_new as *const () as usize,
+        60 => abi::zed_rt_dbsp_delay_step as *const () as usize,
+        61 => abi::zed_rt_dbsp_integrator_new as *const () as usize,
+        62 => abi::zed_rt_dbsp_integrator_step as *const () as usize,
+        63 => abi::zed_rt_dbsp_integrator_len as *const () as usize,
+        64 => abi::zed_rt_dbsp_integrator_weight_of as *const () as usize,
+        65 => abi::zed_rt_dbsp_differentiator_new as *const () as usize,
+        66 => abi::zed_rt_dbsp_differentiator_step as *const () as usize,
+        67 => abi::zed_rt_dbsp_window_new as *const () as usize,
+        68 => abi::zed_rt_dbsp_window_push as *const () as usize,
+        69 => abi::zed_rt_dbsp_window_active as *const () as usize,
+        70 => abi::zed_rt_dbsp_sliding_window_new as *const () as usize,
+        71 => abi::zed_rt_dbsp_sliding_window_push as *const () as usize,
+        72 => abi::zed_rt_dbsp_wave_new as *const () as usize,
+        73 => abi::zed_rt_dbsp_wave_enter_scope as *const () as usize,
+        74 => abi::zed_rt_dbsp_wave_leave_scope as *const () as usize,
+        75 => abi::zed_rt_dbsp_wave_advance as *const () as usize,
+        76 => abi::zed_rt_dbsp_wave_depth as *const () as usize,
+        77 => abi::zed_rt_dbsp_wave_validate_graph as *const () as usize,
+        78 => abi::zed_rt_dbsp_fix_new as *const () as usize,
+        79 => abi::zed_rt_dbsp_fix_step_reach as *const () as usize,
         _ => 0,
     }
 }
@@ -353,7 +430,21 @@ pub unsafe extern "C" fn zed_aot_run_scalar(
         return 2;
     }
     let caps = rt_cli::scalar_port_caps(caps_bits);
+    let limits = zed_rt::MainLimits {
+        max_stack_depth: Some(stack_limit),
+        ..zed_rt::MainLimits::unbounded()
+    };
     // SAFETY: Generated main supplies the matching entry wrapper and valid C argv.
-    unsafe { rt_cli::run_aot_with_caps(entry, stack_limit, caps, output_mode, spec, argc, argv) }
+    unsafe {
+        rt_cli::run_aot_with_host(
+            entry,
+            Box::new(zed_rt::ScalarStdPortHost::new(caps)),
+            limits,
+            output_mode,
+            spec,
+            argc,
+            argv,
+        )
+    }
 }
 "#;

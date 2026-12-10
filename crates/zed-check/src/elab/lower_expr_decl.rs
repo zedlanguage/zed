@@ -119,6 +119,9 @@ fn register_top_fn_or_method(
         fid,
         Some(body),
     );
+    if crate::effects::decl_has_memoized_annot(ctx.ast, ctx.interner, raw_id).is_some() {
+        ctx.builder.record_memoized(fid);
+    }
     Ok(Some(fid))
 }
 

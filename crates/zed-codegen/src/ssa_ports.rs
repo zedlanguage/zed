@@ -1,9 +1,13 @@
 //! RVSDG `NodeKind::PortCall` lowering with target-port validation and
 //! `zed-rt` builtin-atom translation into the module's [`crate::AtomTable`].
 
+#[path = "ssa_ports_ext.rs"]
+mod ext;
+
 use cranelift_codegen::ir::{InstBuilder, Value};
 use cranelift_module::Module;
 use zed_intern::SymId;
+use zed_zir::port_ops::port_sync_op_code;
 use zed_zir::{PortOp, ValueId};
 
 use crate::CodegenError;
@@ -11,7 +15,7 @@ use crate::abi_map::{SsaVal, ValRepr, box_to_word, unbox_from_word};
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_share::emit_port_promotions;
 
-fn translate_port_word<M: Module>(
+pub(crate) fn translate_port_word<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     wt: Value,
     wp: Value,
@@ -66,6 +70,8 @@ pub fn emit_port_call<M: Module>(
         PortOp::Push => {
             let sym = if port.0 == at.stderr_port {
                 fl.mctx.rt.port_stderr
+            } else if at.log_port != u32::MAX && port.0 == at.log_port {
+                fl.mctx.rt.ports.log_write
             } else if at.stdout_port == u32::MAX
                 || port.0 == at.stdout_port
                 || port.0 == at.stdio_port
@@ -94,6 +100,9 @@ pub fn emit_port_call<M: Module>(
             Ok(vec![SsaVal::Unit])
         }
         PortOp::Sync => {
+            if let Some(op) = port_sync_op_code(fl.mctx.zir, inputs) {
+                return ext::emit_port_sync_op(fl, op, inputs, outputs);
+            }
             if at.clock_port != u32::MAX
                 && port.0 != at.clock_port
                 && port.0 != at.stdio_port
@@ -149,7 +158,7 @@ fn emit_port_sync<M: Module>(
     out
 }
 
-fn emit_port_word_dec<M: Module>(
+pub(crate) fn emit_port_word_dec<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     inputs: &[ValueId],
     outputs: &[ValueId],

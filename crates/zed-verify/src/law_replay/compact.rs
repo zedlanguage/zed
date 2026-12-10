@@ -453,6 +453,10 @@ fn remap_metadata(
             });
         }
     }
+    out.stream_plans = module.stream_plans.clone();
+    out.memoized_funcs = module.memoized_funcs.clone();
+    out.foreign_imports = module.foreign_imports.clone();
+    out.c_exports = module.c_exports.clone();
 }
 
 #[cfg(test)]

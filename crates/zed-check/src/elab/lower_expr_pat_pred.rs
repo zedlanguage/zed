@@ -112,6 +112,7 @@ pub(crate) fn scalar_pat_const(ctx: &ZirLowerer<'_>, pat: &Pat) -> Option<(Const
                 .unwrap_or_default();
             Some((ConstVal::Str(s), ZirType::Str))
         }
+        Pat::Tuple(items) if items.is_empty() => Some((ConstVal::Unit, ZirType::Unit)),
         _ => None,
     }
 }

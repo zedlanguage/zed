@@ -304,14 +304,22 @@ fn is_branch_grounded(module: &ZirModule, value: ValueId) -> bool {
         let in_branch_region = module.regions.get(def.region).is_some_and(|reg| {
             matches!(
                 reg.kind,
-                RegionKind::GammaBranch | RegionKind::ElseBody | RegionKind::ElseHandler
+                RegionKind::GammaBranch
+                    | RegionKind::ParBoolBranch
+                    | RegionKind::ElseBody
+                    | RegionKind::ElseHandler
             )
         });
         let from_branch_node = matches!(
             def.origin,
             ValueOrigin::NodeOutput { node, .. }
                 if module.nodes.get(node).is_some_and(|n| {
-                    matches!(n.kind, NodeKind::Gamma { .. } | NodeKind::ElseHandle { .. })
+                    matches!(
+                        n.kind,
+                        NodeKind::Gamma { .. }
+                            | NodeKind::ParBool { .. }
+                            | NodeKind::ElseHandle { .. }
+                    )
                 })
         );
         in_branch_region || from_branch_node

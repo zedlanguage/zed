@@ -141,7 +141,7 @@ pub const SEVEN_TARGETS: &[TargetSpec] = &[
         id: "c-library",
         atom: "#c_library",
         default_backend: "cranelift",
-        lifecycle: "planned",
+        lifecycle: "release",
         required_mode: Some("--c-library"),
         ports: TargetPortMatrix {
             stdio: "Host Callback",
@@ -347,7 +347,7 @@ fn check_host_tools(
     bspec: &BackendSpec,
     tc: &ToolchainReadiness,
 ) -> Result<(), TargetBlocker> {
-    let missing = if spec.id == "cpu" && !tc.cc {
+    let missing = if (spec.id == "cpu" || spec.id == "c-library") && !tc.cc {
         Some("native C linker driver (`cc`) not found on PATH")
     } else if spec.id == "cpu" && bspec.id == "mlir-llvm" && !tc.mlir_opt {
         Some("mlir-opt not found on PATH")

@@ -235,6 +235,7 @@ pub(super) const fn is_fallible_kind(kind: NodeKind) -> bool {
                 | PrimOp::StrCharAt
                 | PrimOp::StrByteAt
                 | PrimOp::CodecApply
+                | PrimOp::DbspApply
                 | PrimOp::StrFromBytes
                 | PrimOp::CastToInt
                 | PrimOp::RangeGet

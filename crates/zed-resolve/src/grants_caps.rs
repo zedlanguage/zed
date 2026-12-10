@@ -131,6 +131,7 @@ pub(crate) fn port_member_capability(name: &str) -> Option<Capability> {
         "stdout" | "stderr" | "stdin" => Some(Capability::Named("stdio".to_owned())),
         "files" | "fs" => Some(Capability::Port("Files".to_owned())),
         "socket" | "net" => Some(Capability::Port("Socket".to_owned())),
+        "pmu" => Some(Capability::Port("Pmu".to_owned())),
         _ => None,
     }
 }
@@ -148,18 +149,23 @@ pub(crate) fn facet_port_capability(facet: &str) -> Option<Capability> {
 #[must_use]
 pub fn builtin_call_capability(name: &str) -> Option<Capability> {
     match name {
-        "print" | "println" | "eprint" | "eprintln" | "readLine" => {
+        "print" | "println" | "eprint" | "eprintln" | "readLine" | "readStdinBytes" => {
             Some(Capability::Named("stdio".to_owned()))
         }
         "readFile" | "writeFile" | "openFile" | "deleteFile" | "removeFile" | "mkdir" | "rmdir"
-        | "readDir" => Some(Capability::Port("Files".to_owned())),
-        "now" | "wallTime" | "monotonicNow" | "systemZone" | "sleep" | "clock" => {
+        | "readDir" | "fileExists" => Some(Capability::Port("Files".to_owned())),
+        "now" | "wallTime" | "clockNow" | "monotonicNow" | "systemZone" | "sleep" | "clock" => {
             Some(Capability::Port("Clock".to_owned()))
         }
         "randomBytes" => Some(Capability::Port("Random".to_owned())),
-        "connect" | "listen" => Some(Capability::Port("Socket".to_owned())),
-        "spawn" | "run" | "osSpawn" => Some(Capability::Port("Process".to_owned())),
+        "connect" | "listen" | "netTcpListen" | "netTcpConnect" | "netTcpAccept" | "netTcpSend"
+        | "netTcpRecv" | "netLocalAddr" | "netUdpBind" | "netUdpSendTo" | "netUdpRecvFrom"
+        | "netClose" => Some(Capability::Port("Socket".to_owned())),
+        "spawn" | "run" | "osSpawn" | "runProc" => Some(Capability::Port("Process".to_owned())),
+        "logWrite" => Some(Capability::Named("log".to_owned())),
         "getEnv" | "envVar" => Some(Capability::Named("env".to_owned())),
+        "pmu_open" | "pmu_start" | "pmu_stop_read" | "pmu_close" | "heap_alloc_bytes"
+        | "heap_live_objects" => Some(Capability::Port("Pmu".to_owned())),
         _ => None,
     }
 }

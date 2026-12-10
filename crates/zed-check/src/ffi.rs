@@ -26,6 +26,10 @@ pub mod unit;
 mod unit_decls;
 mod unit_fields;
 mod unit_helpers;
+/// Production type-checker and `zed-stage` FFI wiring hooks.
+pub mod wire;
+mod wire_handles;
+mod wire_handles_flow;
 
 pub use handles::{
     FfiFinalizerSpec, FfiHandleContract, HandleFlowOp, verify_ffi_handle_contract,

@@ -18,6 +18,62 @@ pub enum GpuTarget {
     /// A validated Vulkan SPIR-V compute module.
     Spirv,
 }
+
+/// Verified placement metadata bridged from `zed_opt::placement::PlacementPlan`
+/// into CUDA/SPIR-V GPU lowering (`R7-02b/place-solver`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuPlacementMetadata {
+    /// Number of DDG-ranked values placed on GPU kernels (`DeviceAssignment::GpuKernel`).
+    pub gpu_offloaded_values: usize,
+    /// Maximum parallel antichain width across placed levels.
+    pub max_antichain_width: usize,
+    /// Estimated heterogeneous CPU+GPU makespan in microseconds.
+    pub estimated_makespan_us: u64,
+    /// Verified Tier-3 hyperplane wavefront schedule IDs assigned to GPU kernels.
+    pub wavefront_schedule_ids: Vec<u32>,
+    /// Canonical BLAKE3 digest of the verified `PlacementPlan`.
+    pub plan_digest: [u8; 32],
+}
+
+/// Lowers `z` to CUDA or SPIR-V after enforcing verified [`GpuPlacementMetadata`]
+/// constraints (fail-closed `@cryptosafe` CPU-pinning check) and attaches
+/// placement macros to the emitted device source.
+pub fn lower_gpu_with_placement(
+    z: &ZirModule,
+    names: &Interner,
+    atoms: AtomTable,
+    target: GpuTarget,
+    debug: bool,
+    placement: &GpuPlacementMetadata,
+    verify: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<String, MlirLowerError> {
+    if !z.cryptosafe_funcs.is_empty() && placement.gpu_offloaded_values > 0 {
+        return Err(MlirLowerError::Invalid(
+            "cryptosafe module forbids GPU kernel offload in placement metadata",
+        ));
+    }
+    let body = lower_gpu(z, names, atoms, target, debug, verify)?;
+    let mut header = String::new();
+    let _ = writeln!(
+        header,
+        "// zed-gpu-placement: offloaded={} width={} makespan_us={} wavefronts={}",
+        placement.gpu_offloaded_values,
+        placement.max_antichain_width,
+        placement.estimated_makespan_us,
+        placement.wavefront_schedule_ids.len(),
+    );
+    if target == GpuTarget::Spirv
+        && let Some(pos) = body.find('\n')
+    {
+        let mut out = String::with_capacity(body.len() + header.len());
+        out.push_str(&body[..=pos]);
+        out.push_str(&header);
+        out.push_str(&body[pos + 1..]);
+        return Ok(out);
+    }
+    header.push_str(&body);
+    Ok(header)
+}
 /// Lower a scheduled module after admission of the two-limb polynomial multiplication scheme.
 /// The caller supplies the certificate verifier so the bootstrap code generator does not
 /// depend on the proof engine. Any rejection stops emission before external tools run.

@@ -257,6 +257,9 @@ fn seed_root_funcs(
                     enqueue_func(fid, module.funcs.len(), reach, func_queue)?;
                 }
             }
+            for exp in &module.c_exports {
+                enqueue_func(exp.func, module.funcs.len(), reach, func_queue)?;
+            }
         }
         TreeShakeRoots::Explicit(explicit_roots) => {
             for &fid in explicit_roots {

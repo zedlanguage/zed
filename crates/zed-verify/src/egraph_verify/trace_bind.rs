@@ -426,9 +426,12 @@ pub(crate) fn verify_module_cert_binding(
     if before_module.funcs.len() != after_module.funcs.len()
         || before_module.entry != after_module.entry
         || before_module.cryptosafe_funcs != after_module.cryptosafe_funcs
+        || before_module.memoized_funcs != after_module.memoized_funcs
         || before_module.intrinsics != after_module.intrinsics
         || before_module.cpu_tiers != after_module.cpu_tiers
         || before_module.tier_variants != after_module.tier_variants
+        || before_module.foreign_imports != after_module.foreign_imports
+        || before_module.c_exports != after_module.c_exports
     {
         return Err(bind_err("modules differ in functions, entry, or metadata"));
     }

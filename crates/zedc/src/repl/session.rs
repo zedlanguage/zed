@@ -37,6 +37,8 @@ impl Reply {
 
 struct Query {
     unit: CompiledUnit,
+    expr: String,
+    key: Digest,
     name: SymId,
     span: zed_span::Span,
     ty: String,
@@ -53,6 +55,7 @@ pub(super) struct Session {
     dependencies: Vec<CompileNodeId>,
     keys: FastHashMap<Digest, CompileNodeId>,
     queries: FastHashMap<CompileNodeId, Query>,
+    futamura: crate::repl_cmd::FutamuraState,
 }
 
 fn key(prefix: &str, mode: SyntaxMode) -> Digest {
@@ -74,21 +77,41 @@ impl Session {
             dependencies: Vec::new(),
             keys: Default::default(),
             queries: Default::default(),
+            futamura: crate::repl_cmd::FutamuraState::new(limit),
         }
     }
 
     pub fn submit(&mut self, line: &str) -> Result<Reply> {
         match line {
             ":help" => Ok(Reply::new(
-                ":type EXPR, :load FILE, :vars, :defs, :reset, :quit (:q)",
+                ":type EXPR, :ir EXPR, :stats, :mode [auto|interp|jit], :parity EXPR, :load FILE, :vars, :defs, :reset, :quit (:q)",
             )),
             ":reset" => {
+                self.futamura.reset();
                 *self = Self::new(self.mode, self.limit);
                 Ok(Reply::new("reset"))
             }
+            ":stats" => Ok(Reply::new(
+                self.futamura
+                    .format_stats(self.defs.len(), self.queries.len()),
+            )),
+            ":mode" => Ok(Reply::new(self.futamura.mode().as_str())),
             ":vars" | ":defs" => Ok(Reply::new(
                 self.defs.values().cloned().collect::<Vec<_>>().join("\n"),
             )),
+            _ if line.starts_with(":mode ") => {
+                let next = crate::repl_cmd::FutamuraMode::parse(&line[6..])?;
+                self.futamura.set_mode(next);
+                Ok(Reply::new(next.as_str()))
+            }
+            _ if line.starts_with(":ir ") => self
+                .futamura
+                .inspect_ir(&self.source, line[4..].trim(), self.mode)
+                .map(Reply::new),
+            _ if line.starts_with(":parity ") => self
+                .futamura
+                .check_four_mode_parity(&self.source, line[8..].trim(), self.mode)
+                .map(Reply::new),
             _ if line.starts_with(":load ") => {
                 self.define(&std::fs::read_to_string(line[6..].trim())?, true)
             }
@@ -202,6 +225,7 @@ impl Session {
             return;
         }
         self.revision = revision;
+        self.futamura.clear_revision_slots();
         self.queries.clear();
         self.keys.clear();
         self.dag = CompileDag::new();
@@ -254,6 +278,8 @@ impl Session {
                 node,
                 Query {
                     unit,
+                    expr: expr.to_owned(),
+                    key: digest,
                     name,
                     span,
                     ty,
@@ -267,18 +293,27 @@ impl Session {
     }
 
     fn evaluate(&mut self, node: CompileNodeId, type_only: bool, cached: bool) -> Result<Reply> {
-        let q = self
-            .queries
-            .get_mut(&node)
-            .context("missing compiled query")?;
+        let Self {
+            mode,
+            limit,
+            source,
+            queries,
+            futamura,
+            ..
+        } = self;
+        let q = queries.get_mut(&node).context("missing compiled query")?;
         let text = if type_only {
             q.ty.clone()
+        } else if let Some(live_val) =
+            futamura.try_eval_query(q.key, &q.unit, source, &q.expr, *mode)?
+        {
+            live_val
         } else {
             let jit = match &mut q.jit {
                 Some(jit) => jit,
                 slot => slot.insert(native::compile(&q.unit)?),
             };
-            native::evaluate(jit, &q.unit, q.name, self.limit, q.span)?
+            native::evaluate(jit, &q.unit, q.name, *limit, q.span)?
         };
         Ok(Reply { text, cached })
     }
@@ -337,6 +372,9 @@ fn evaluate_binding(source: &str, name: &str, mode: SyntaxMode, limit: u32) -> R
 /// A warmed session for measuring repeated JIT evaluation against a fixed revision.
 pub fn bench_repl_session() -> anyhow::Result<impl FnMut() -> anyhow::Result<String>> {
     let mut session = Session::new(SyntaxMode::Legacy, 64);
+    session
+        .futamura
+        .set_mode(crate::repl_cmd::FutamuraMode::Jit);
     session.submit("x = 10;")?;
     session.submit("x + 1")?;
     Ok(move || session.submit("x + 1").map(|reply| reply.text))

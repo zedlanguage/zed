@@ -5,17 +5,18 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use zed_diag::DiagDoc;
 use zed_ds::DiGraph;
 use zed_resolve::Capability;
 use zed_span::Span;
 
-use super::OrderCapSummary;
 use super::analyze::{
     CapNodeKey, CapNodeMeta, OrderCapBuilder, build_reverse_adj, reverse_bfs_witness,
     trace_next_hop_chain,
 };
 use super::capability::{CapabilityViolation, make_capability_violation};
 use super::nonblocking::{NonblockingViolation, make_nonblocking_violation};
+use super::{E_CAPABILITY_DENIED, OrderCapSummary};
 
 impl OrderCapBuilder<'_> {
     pub(super) fn check_nonblocking_contracts(
@@ -105,6 +106,71 @@ impl OrderCapBuilder<'_> {
             }
         }
         out
+    }
+
+    /// Rejects any `@pure` or `@cryptosafe` declaration that directly or transitively
+    /// reaches `port(Pmu)` (`R8-00/pmu-port`: PMU telemetry is never granted to
+    /// `@pure` or `@cryptosafe` code).
+    pub(super) fn check_pmu_forbidden_scopes(
+        &self,
+        graph: &DiGraph,
+        summaries: &[OrderCapSummary],
+    ) -> Vec<CapabilityViolation> {
+        let pmu_cap = Capability::Port("Pmu".to_owned());
+        let callers: Vec<usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(nid, meta)| {
+                (meta.declared_pure || meta.declared_cryptosafe)
+                    && summaries[*nid].capabilities.has_capability(&pmu_cap)
+            })
+            .map(|(nid, _)| nid)
+            .collect();
+        if callers.is_empty() {
+            return Vec::new();
+        }
+        let n = self.nodes.len();
+        let rev = build_reverse_adj(graph, n);
+        let mut sources = Vec::new();
+        for (k, sites) in self.direct_cap_sites.iter().enumerate() {
+            if let Some((_, sp)) = sites.iter().find(|(c, _)| *c == pmu_cap) {
+                sources.push((k, *sp));
+            }
+        }
+        let mut bfs = StampedBfsScratch::new(n);
+        bfs.run_reverse(&rev, &sources);
+        callers
+            .into_iter()
+            .map(|nid| {
+                let meta = &self.nodes[nid];
+                let scope = if meta.declared_cryptosafe {
+                    "@cryptosafe"
+                } else {
+                    "@pure"
+                };
+                let chain = bfs.trace_chain(nid, &self.nodes);
+                let site_span = bfs.span_of(nid).unwrap_or(meta.span);
+                let chain_txt = chain.join(" -> ");
+                let diag = DiagDoc::error(
+                    E_CAPABILITY_DENIED,
+                    site_span,
+                    format!(
+                        "capability `port(Pmu)` is forbidden inside `{scope}` declaration `{}` along live call path `{chain_txt}`",
+                        meta.name
+                    ),
+                )
+                .with_note("remove PMU/heap telemetry from `@pure` and `@cryptosafe` scopes");
+                CapabilityViolation {
+                    decl_name: meta.name.clone(),
+                    capability: pmu_cap.clone(),
+                    call_chain: chain,
+                    span: site_span,
+                    suggested_grant_line: String::new(),
+                    diag,
+                }
+            })
+            .collect()
     }
 
     fn index_denied_cap_sources(&self) -> BTreeMap<Capability, Vec<(usize, Span)>> {

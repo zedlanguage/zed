@@ -13,12 +13,33 @@ pub use crate::abi_collections::{
     zed_rt_range_get, zed_rt_range_len, zed_rt_range_len_word, zed_rt_range_new, zed_rt_range_open,
     zed_rt_range_slice, zed_rt_word_cmp,
 };
+pub use crate::abi_dbsp::{
+    zed_rt_dbsp_apply, zed_rt_dbsp_delay_new, zed_rt_dbsp_delay_step,
+    zed_rt_dbsp_differentiator_new, zed_rt_dbsp_differentiator_step, zed_rt_dbsp_fix_new,
+    zed_rt_dbsp_fix_step_reach, zed_rt_dbsp_handle_free, zed_rt_dbsp_integrator_len,
+    zed_rt_dbsp_integrator_new, zed_rt_dbsp_integrator_step, zed_rt_dbsp_integrator_weight_of,
+    zed_rt_dbsp_live_handles, zed_rt_dbsp_sliding_window_new, zed_rt_dbsp_sliding_window_push,
+    zed_rt_dbsp_wave_advance, zed_rt_dbsp_wave_depth, zed_rt_dbsp_wave_enter_scope,
+    zed_rt_dbsp_wave_leave_scope, zed_rt_dbsp_wave_new, zed_rt_dbsp_wave_validate_graph,
+    zed_rt_dbsp_window_active, zed_rt_dbsp_window_new, zed_rt_dbsp_window_push, zed_rt_zset_add,
+    zed_rt_zset_count, zed_rt_zset_distinct, zed_rt_zset_filter, zed_rt_zset_insert,
+    zed_rt_zset_insert_batch, zed_rt_zset_join, zed_rt_zset_len, zed_rt_zset_map,
+    zed_rt_zset_negate, zed_rt_zset_new, zed_rt_zset_weight_of,
+};
 pub use crate::abi_fuel::{zed_rt_cpu_features_mask, zed_rt_fuel_enter, zed_rt_fuel_exit};
 pub use crate::abi_maps::{
     zed_rt_pmap_contains, zed_rt_pmap_diff, zed_rt_pmap_empty, zed_rt_pmap_get, zed_rt_pmap_insert,
     zed_rt_pmap_intersect, zed_rt_pmap_len, zed_rt_pmap_remove, zed_rt_pmap_union,
     zed_rt_pset_contains, zed_rt_pset_diff, zed_rt_pset_empty, zed_rt_pset_insert,
     zed_rt_pset_intersect, zed_rt_pset_len, zed_rt_pset_remove, zed_rt_pset_union,
+};
+pub use crate::abi_memo::{
+    MEMO_CUTOFF_ERROR, MEMO_CUTOFF_UNCHANGED, MEMO_CUTOFF_UPDATED, MEMO_STATUS_HIT,
+    MEMO_STATUS_MISS, MEMO_STATUS_SKIP, zed_rt_concurrent_memo_free, zed_rt_concurrent_memo_insert,
+    zed_rt_concurrent_memo_lookup, zed_rt_concurrent_memo_new, zed_rt_memo_arena_free,
+    zed_rt_memo_arena_new, zed_rt_memo_arena_stats, zed_rt_memo_ctx_insert, zed_rt_memo_ctx_lookup,
+    zed_rt_memo_cutoff_update, zed_rt_memo_insert, zed_rt_memo_lookup, zed_rt_memo_scope_enter,
+    zed_rt_memo_scope_exit,
 };
 pub use crate::abi_objects::{
     zed_rt_array_get, zed_rt_array_len, zed_rt_array_new, zed_rt_array_set_reuse,
@@ -39,6 +60,39 @@ pub use crate::abi_ports::{
     zed_rt_port_file_write, zed_rt_port_stderr_write, zed_rt_port_stdin_read_line,
     zed_rt_port_stdout_write,
 };
+pub use crate::abi_ports_ext::{
+    zed_rt_port_file_exists, zed_rt_port_file_list, zed_rt_port_log_write, zed_rt_port_proc_run,
+    zed_rt_port_stdin_read_bytes,
+};
+pub use crate::abi_ports_net::{
+    zed_rt_port_net_close, zed_rt_port_net_local_addr, zed_rt_port_net_tcp_accept,
+    zed_rt_port_net_tcp_connect, zed_rt_port_net_tcp_listen, zed_rt_port_net_tcp_recv,
+    zed_rt_port_net_tcp_send, zed_rt_port_net_udp_bind, zed_rt_port_net_udp_recv_from,
+    zed_rt_port_net_udp_send_to,
+};
+pub use crate::abi_ports_resilience::{
+    zed_rt_port_policy_bound_new, zed_rt_port_policy_bound_pop, zed_rt_port_policy_bound_push,
+    zed_rt_port_policy_breaker_call, zed_rt_port_policy_breaker_new, zed_rt_port_policy_hedge,
+    zed_rt_port_policy_rate_allow, zed_rt_port_policy_rate_new, zed_rt_port_policy_retry,
+    zed_rt_port_policy_timeout,
+};
+pub use crate::abi_ports_store::{
+    zed_rt_port_store_begin, zed_rt_port_store_commit, zed_rt_port_store_delete,
+    zed_rt_port_store_gen, zed_rt_port_store_get, zed_rt_port_store_new, zed_rt_port_store_put,
+    zed_rt_port_store_rollback,
+};
+pub use crate::abi_reactive::{
+    REACTIVE_FLAG_SECRET, REACTIVE_FLAG_UNTRUSTED, RtReactiveMemo, RtRetainedPortPool,
+    zed_rt_reactive_lut_index, zed_rt_reactive_memo_free, zed_rt_reactive_memo_lookup,
+    zed_rt_reactive_memo_new, zed_rt_reactive_memo_store, zed_rt_retained_port_free,
+    zed_rt_retained_port_live_handles, zed_rt_retained_port_new, zed_rt_retained_port_release,
+    zed_rt_retained_port_retain, zed_rt_retained_port_submit_imm, zed_rt_retained_port_wave,
+};
+pub use crate::abi_resource::{
+    zed_rt_resource_acquire, zed_rt_resource_close, zed_rt_resource_is_closed,
+    zed_rt_resource_on_error, zed_rt_resource_stats,
+};
+pub use crate::abi_rpc_split::{zed_rt_rpc_call, zed_rt_rpc_frame_decode, zed_rt_rpc_frame_encode};
 pub use crate::abi_str::{
     zed_rt_str_char_at, zed_rt_str_codepoints, zed_rt_str_from_bytes, zed_rt_str_from_codepoint,
     zed_rt_str_lower, zed_rt_str_slice, zed_rt_str_split_sep, zed_rt_str_to_bytes, zed_rt_str_trim,
@@ -53,6 +107,13 @@ pub use crate::cancel_group_abi::{
 };
 pub use crate::dag_exec_abi::{zed_rt_par_fork_all, zed_rt_par_fork_spec_select};
 pub use crate::dag_exec_abi_dag::{DagChunkFn, RtDagScheduleDesc, zed_rt_dag_schedule_run};
+pub use crate::ffi_runtime_dl::{
+    ExportInvokeArg, zed_rt_export_invoke, zed_rt_ffi_call_direct, zed_rt_ffi_call_isolated,
+};
+pub use crate::pmu_abi::{
+    zed_rt_heap_alloc_bytes, zed_rt_heap_live_objects, zed_rt_pmu_close, zed_rt_pmu_open,
+    zed_rt_pmu_start, zed_rt_pmu_stop_read,
+};
 
 pub(crate) fn error_atom(err: &RtError) -> Word {
     let id = match err {
@@ -382,83 +443,6 @@ pub unsafe extern "C" fn zed_rt_str_concat(ctx: *mut RtContext, left: Word, righ
     }
 }
 
-/// Returns the byte length of a rope as non-negative `i64`, or `-1` on error.
-///
-/// # Safety
-/// `ctx` must be null or a valid live [`RtContext`] pointer.
-#[expect(unsafe_code, reason = "C-ABI rope byte length query")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn zed_rt_str_byte_len(ctx: *const RtContext, word: Word) -> i64 {
-    // SAFETY: Forwarded to `ctx_ref` with caller's context precondition.
-    let Some(c) = (unsafe { ctx_ref(ctx) }) else {
-        return -1;
-    };
-    c.heap
-        .rope_byte_len_inner(word)
-        .ok()
-        .and_then(|n| i64::try_from(n).ok())
-        .unwrap_or(-1)
-}
-
-/// Returns the Unicode scalar (`char`) length of a rope as non-negative `i64`, or `-1` on error.
-///
-/// # Safety
-/// `ctx` must be null or a valid live [`RtContext`] pointer.
-#[expect(unsafe_code, reason = "C-ABI rope char length query")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn zed_rt_str_char_len(ctx: *const RtContext, word: Word) -> i64 {
-    // SAFETY: Forwarded to `ctx_ref` with caller's context precondition.
-    let Some(c) = (unsafe { ctx_ref(ctx) }) else {
-        return -1;
-    };
-    c.heap
-        .rope_char_len_inner(word)
-        .ok()
-        .and_then(|n| i64::try_from(n).ok())
-        .unwrap_or(-1)
-}
-
-/// Returns byte `idx` of a rope in `0..=255`, or `-1` if out of bounds or invalid.
-///
-/// # Safety
-/// `ctx` must be null or a valid live [`RtContext`] pointer.
-#[expect(unsafe_code, reason = "C-ABI rope byte indexing entrypoint")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn zed_rt_str_byte_at(ctx: *const RtContext, word: Word, idx: usize) -> i32 {
-    // SAFETY: Forwarded to `ctx_ref` with caller's context precondition.
-    let Some(c) = (unsafe { ctx_ref(ctx) }) else {
-        return -1;
-    };
-    c.heap
-        .rope_byte_at_inner(word, idx as u64)
-        .map_or(-1, i32::from)
-}
-
-/// Splits a rope at `byte_idx`, returning a 2-tuple `(left, right)` or error atom.
-///
-/// # Safety
-/// `ctx` must be null or exclusively borrowed; `word` must be a live word from `ctx`.
-#[expect(unsafe_code, reason = "C-ABI rope split entrypoint")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn zed_rt_str_split(
-    ctx: *mut RtContext,
-    word: Word,
-    byte_idx: usize,
-) -> Word {
-    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
-    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    match c.heap.rope_split_byte_inner(word, byte_idx as u64) {
-        Ok((left, right)) => {
-            let tup = c.heap.alloc_tuple_inner(&[left, right]);
-            let _ = c.heap.dec_rc_inner(left);
-            let _ = c.heap.dec_rc_inner(right);
-            match tup {
-                Ok(w) => w,
-                Err(ref err) => error_atom(err),
-            }
-        }
-        Err(ref err) => error_atom(err),
-    }
-}
+pub use crate::abi_str::{
+    zed_rt_str_byte_at, zed_rt_str_byte_len, zed_rt_str_char_len, zed_rt_str_split,
+};

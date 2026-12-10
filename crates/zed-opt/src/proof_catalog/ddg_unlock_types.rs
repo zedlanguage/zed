@@ -5,7 +5,7 @@
 
 use thiserror::Error;
 use zed_hash::Digest;
-use zed_zir::ValueId;
+use zed_zir::{NodeKind, RegionKind, ValueId, ValueOrigin, ZirModule};
 
 /// Canonical BLAKE3 domain tag for [`DdgUnlockReport::report_digest`].
 pub const DDG_UNLOCK_DIGEST_DOMAIN: &str = "zed.opt.ddg_unlock_report.v1";
@@ -150,4 +150,62 @@ pub struct DdgUnlockReport {
     pub runtime_guarded_lookbacks: usize,
     /// Canonical framed BLAKE3 digest over all certified unlocks.
     pub report_digest: [u8; 32],
+}
+
+/// Returns `true` iff `value` is structurally grounded inside a structured
+/// RVSDG branch region (`GammaBranch`, `ElseBody`, `ElseHandler`,
+/// `ParBoolBranch`) or directly produced by a structured branch node
+/// (`Gamma`, `ElseHandle`, `ParBool`).
+pub(super) fn is_branch_grounded(module: &ZirModule, value: ValueId) -> bool {
+    module.values.get(value).is_some_and(|def| {
+        let in_branch_region = module.regions.get(def.region).is_some_and(|reg| {
+            matches!(
+                reg.kind,
+                RegionKind::GammaBranch
+                    | RegionKind::ElseBody
+                    | RegionKind::ElseHandler
+                    | RegionKind::ParBoolBranch
+            )
+        });
+        let from_branch_node = matches!(
+            def.origin,
+            ValueOrigin::NodeOutput { node, .. }
+                if module.nodes.get(node).is_some_and(|n| {
+                    matches!(
+                        n.kind,
+                        NodeKind::Gamma { .. }
+                            | NodeKind::ElseHandle { .. }
+                            | NodeKind::ParBool { .. }
+                    )
+                })
+        );
+        in_branch_region || from_branch_node
+    })
+}
+
+/// Returns `true` iff `value` is produced by a `Theta` node or an active
+/// non-trivial node inside a `RegionKind::ThetaBody`.
+pub(super) fn is_theta_grounded_value(module: &ZirModule, value: ValueId) -> bool {
+    let Some(vdef) = module.values.get(value) else {
+        return false;
+    };
+    let ValueOrigin::NodeOutput { node, .. } = vdef.origin else {
+        return false;
+    };
+    let Some(n) = module.nodes.get(node) else {
+        return false;
+    };
+    if matches!(
+        n.kind,
+        NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return
+    ) {
+        return false;
+    }
+    if matches!(n.kind, NodeKind::Theta { .. }) {
+        return true;
+    }
+    module
+        .regions
+        .get(vdef.region)
+        .is_some_and(|reg| reg.kind == RegionKind::ThetaBody)
 }

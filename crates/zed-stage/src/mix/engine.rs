@@ -195,6 +195,9 @@ pub(crate) fn run_mix_pass(
     stats.work_used = engine.budget.work_used;
     stats.mem_used = engine.budget.mem_used;
     stats.residualized_on_limit = engine.budget.limit_hit;
+    engine
+        .builder
+        .copy_ffi_metadata_from(src, |fid| engine.base_fids.get(fid.0 as usize).copied());
     Ok(MixRunRaw {
         module: engine.builder.finish(),
         side_table: engine.side_table,

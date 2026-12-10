@@ -14,7 +14,10 @@ use zed_codegen::{
 use zed_diag::DiagBag;
 use zed_intern::Interner;
 use zed_kernel::BuiltinAtoms;
-use zed_rt::{DEFAULT_STACK_LIMIT, ExitReclaimPolicy, PortCaps, ReplayLog, RtContext, RtPortHost};
+use zed_rt::{
+    DEFAULT_STACK_LIMIT, ExitReclaimPolicy, MainLimits, PortCaps, ReplayLog, RtContext, RtPortHost,
+    StdPortHost,
+};
 use zed_span::{FileId, SourceMap};
 use zed_stage::{
     ResidualZir, ScheduleMetrics, StagedUnit, compile_unit_interleaved_with_mode_and_hook,
@@ -26,7 +29,7 @@ use zed_zir::{ModuleRcPlan, ZirModule};
 use crate::diag_bridge::{DiagFormat, collect_unit_diagnostics, render_diagnostics};
 use crate::oracle::fuel_bridge::{compile_jit_for_unit, emit_aot_for_unit};
 use crate::prelude::{PreparedPreludeSource, prepare_source_with_mode};
-use crate::replay_host::{DroppingRecorder, DroppingReplayer};
+use crate::replay_host::{DroppingRecorder, DroppingReplayer, finish_replay};
 use crate::value_codec::{format_word_canonical, format_word_surface, word_to_kernel};
 use crate::{DriverError, check_zero_leaks, io_err, rt_err};
 
@@ -187,6 +190,8 @@ pub struct RunConfig {
     pub stack_limit: u32,
     /// Capability grants attached to runtime port hosts.
     pub port_caps: PortCaps,
+    /// Deterministic resource limits (`MainLimits`) enforced during JIT execution.
+    pub main_limits: MainLimits,
     /// Cranelift backend optimization level (`Fast` or `Speed`).
     pub opt_level: OptLevel,
     /// Enables proof-driven lowering optimizations in `zed-codegen`.
@@ -200,6 +205,7 @@ impl Default for RunConfig {
         Self {
             stack_limit: DEFAULT_STACK_LIMIT,
             port_caps: PortCaps::default(),
+            main_limits: MainLimits::unbounded(),
             opt_level: OptLevel::Fast,
             enable_proof_opts: true,
             use_residual: true,
@@ -280,10 +286,15 @@ fn run_zir_jit_inner(
         },
         config.use_residual,
     )?;
-    let mut rt = RtContext::new(config.stack_limit);
-    if let Some(h) = host {
-        rt.set_ports(h);
-    }
+    let depth = config
+        .main_limits
+        .max_stack_depth
+        .unwrap_or(config.stack_limit);
+    let mut rt = RtContext::with_main_limits(MainLimits {
+        max_stack_depth: Some(depth),
+        ..config.main_limits
+    });
+    rt.set_ports(host.unwrap_or_else(|| Box::new(StdPortHost::new(config.port_caps.clone()))));
     let word = jit.call_entry_owned(&mut rt)?;
     let wref = word.as_ref(&rt.heap).map_err(rt_err)?;
     let canonical = format_word_canonical(&rt, wref);
@@ -325,14 +336,14 @@ pub fn run_zir_recorded<H: RtPortHost + 'static>(
     config: &RunConfig,
     host: H,
 ) -> Result<(RunOutput, ReplayLog), DriverError> {
-    let (recorder, rx) = DroppingRecorder::new(host);
+    let (rec, rx) = DroppingRecorder::new(host);
     let out = run_zir_jit(
         module,
         rc_plan,
         atoms,
         interner,
         config,
-        Some(Box::new(recorder)),
+        Some(Box::new(rec)),
     )?;
     Ok((out, rx.recv().map_err(rt_err)?))
 }
@@ -370,32 +381,16 @@ pub fn replay_zir(
     log: ReplayLog,
     config: &RunConfig,
 ) -> Result<ReplayOutput, DriverError> {
-    let (replayer, rx) = DroppingReplayer::new(config.port_caps.clone(), log);
+    let (rep, rx) = DroppingReplayer::new(config.port_caps.clone(), log);
     let run = run_zir_jit(
         module,
         rc_plan,
         atoms,
         interner,
         config,
-        Some(Box::new(replayer)),
+        Some(Box::new(rep)),
     )?;
     finish_replay(run, rx)
-}
-
-fn finish_replay(
-    run: RunOutput,
-    rx: std::sync::mpsc::Receiver<crate::replay_host::ReplayVerdict>,
-) -> Result<ReplayOutput, DriverError> {
-    let verdict = rx.recv().map_err(rt_err)?;
-    if let Some(err) = verdict.error {
-        return Err(DriverError::Port(err));
-    }
-    Ok(ReplayOutput {
-        run,
-        stdout: verdict.stdout,
-        stderr: verdict.stderr,
-        events_verified: verdict.events_consumed,
-    })
 }
 
 /// Configuration for standalone native ELF AOT builds via [`build_aot`].
@@ -415,6 +410,8 @@ pub struct BuildConfig {
     pub stack_limit: u32,
     /// Runtime port capabilities baked into the executable.
     pub port_caps: PortCaps,
+    /// Deterministic resource limits baked into the executable grant table.
+    pub main_limits: MainLimits,
     /// Output/exit-code protocol for the generated C `main` shim.
     pub output_mode: AotOutputMode,
     /// Normal-exit heap reclamation policy (`FullTeardownVerify` vs `ExitNoFreePure`).
@@ -439,6 +436,7 @@ impl BuildConfig {
             enable_proof_opts: true,
             stack_limit: DEFAULT_STACK_LIMIT,
             port_caps: PortCaps::default(),
+            main_limits: MainLimits::unbounded(),
             output_mode: AotOutputMode::PrintResult,
             exit_reclaim: ExitReclaimPolicy::FullTeardownVerify,
             comp_dir: ".".to_owned(),

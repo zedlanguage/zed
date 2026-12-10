@@ -56,6 +56,13 @@ impl PortCaps {
         self
     }
 
+    /// Sets hardware PMU & heap telemetry capability (never granted to `@pure` or `@cryptosafe`).
+    #[must_use]
+    pub fn with_pmu(mut self, allow: bool) -> Self {
+        self.pmu = allow;
+        self
+    }
+
     /// Grants access to environment variable `name` (default-deny).
     pub fn allow_env(mut self, name: &str) -> Result<Self, PortError> {
         self.env_vars.insert(validate_env_name(name)?);
@@ -86,6 +93,11 @@ impl PortCaps {
     /// Validates structured `log` permission.
     pub fn check_log(&self) -> Result<(), PortError> {
         check_flag(self.log, "log")
+    }
+
+    /// Validates hardware PMU & heap telemetry permission.
+    pub fn check_pmu(&self) -> Result<(), PortError> {
+        check_flag(self.pmu, "pmu")
     }
 
     /// Validates environment variable read permission for `name`.
@@ -201,6 +213,7 @@ impl PortCaps {
                 .cloned()
                 .collect(),
             log: self.log && other.log,
+            pmu: self.pmu && other.pmu,
         }
     }
 }

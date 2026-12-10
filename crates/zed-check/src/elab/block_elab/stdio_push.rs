@@ -24,7 +24,9 @@ use crate::elab::lower_expr_step::{ZirLowerer, pop_val};
 use crate::elab::unwrap_annotated;
 use crate::env::TypedUnit;
 
-const STDIO_PORT_NAMES: [&str; 2] = ["stderr", "stdout"];
+const PORT_STATE_NAMES: [&str; 10] = [
+    "stderr", "stdout", "stdin", "clock", "fs", "net", "proc", "log", "store", "policy",
+];
 
 /// Seeds `child` (`GammaBranch`) with any active stdio `ZirType::State(port)`
 /// tokens already held by `parent` so pushes inside conditional branches thread
@@ -34,7 +36,7 @@ pub(crate) fn inherit_parent_port_states(
     parent: RegionId,
     child: RegionId,
 ) {
-    for name in STDIO_PORT_NAMES {
+    for name in PORT_STATE_NAMES {
         if let Some(sym) = ctx.interner.get(name)
             && let Some(&tok) = ctx.port_states.get(&(parent, sym))
         {
@@ -56,7 +58,7 @@ pub(crate) fn emit_if_gamma_with_ports(
     span: Span,
 ) -> ValueId {
     let mut threaded: Vec<(SymId, ValueId, ValueId)> = Vec::new();
-    for name in STDIO_PORT_NAMES {
+    for name in PORT_STATE_NAMES {
         let Some(sym) = ctx.interner.get(name) else {
             continue;
         };
@@ -131,7 +133,12 @@ pub fn stdio_push_port_sym(interner: &Interner, target: &PushTarget) -> Option<S
     } else {
         return None;
     };
-    matches!(interner.resolve(sym), Some("stdout" | "stderr")).then_some(sym)
+    let qualified = target.port.is_some() || target.path.len() >= 2;
+    match interner.resolve(sym) {
+        Some("stdout" | "stderr") => Some(sym),
+        Some("log") if qualified => Some(sym),
+        _ => None,
+    }
 }
 
 /// Returns `Some((port, qualified))` when `target` is an unkeyed stdio push
@@ -304,6 +311,15 @@ pub(crate) fn collect_stdio_push_ports(
             if skip_fns.remove(&eid) || matches!(ast.expr(eid), Some(Expr::Lambda { .. })) {
                 return false;
             }
+            if let Some(Expr::Call { callee, .. }) = ast.expr(eid)
+                && let Some(Expr::Name(sym)) = ast.expr(*callee)
+                && let Some(dom) = interner
+                    .resolve(*sym)
+                    .and_then(crate::elab::lower_ports::port_prelude_domain)
+                && let Some(psym) = interner.get(dom)
+            {
+                seen.insert(psym);
+            }
             if let Some(Expr::Block { stmts, .. }) = ast.expr(eid) {
                 for &sid in stmts {
                     match ast.stmt(sid) {
@@ -349,7 +365,7 @@ pub(crate) fn collect_stdio_push_ports(
     if seen.is_empty() {
         return Vec::new();
     }
-    STDIO_PORT_NAMES
+    PORT_STATE_NAMES
         .iter()
         .filter_map(|name| interner.get(name).filter(|s| seen.contains(s)))
         .collect()
@@ -368,21 +384,42 @@ pub(crate) fn ensure_zir_port_state(
         return tok;
     }
     let unit = ctx.emit_const(region, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), span);
-    let empty = ctx.emit_const(
-        region,
-        ConstVal::Str(String::new()),
-        EdgeFact::typed(ZirType::Str),
-        span,
-    );
     let out_fact = EdgeFact::typed(ZirType::State(port));
-    let res = ctx.builder.emit_port_call(
-        region,
-        port,
-        ZirPortOp::Push,
-        &[unit, empty],
-        &[out_fact],
-        span,
+    let is_push_domain = matches!(
+        ctx.interner.resolve(port),
+        Some("stdout" | "stderr" | "log")
     );
+    let res = if is_push_domain {
+        let empty = ctx.emit_const(
+            region,
+            ConstVal::Str(String::new()),
+            EdgeFact::typed(ZirType::Str),
+            span,
+        );
+        ctx.builder.emit_port_call(
+            region,
+            port,
+            ZirPortOp::Push,
+            &[unit, empty],
+            &[out_fact],
+            span,
+        )
+    } else {
+        let seed_op = ctx.emit_const(
+            region,
+            ConstVal::Int(zed_num::Int::zero()),
+            EdgeFact::typed(ZirType::Int),
+            span,
+        );
+        ctx.builder.emit_port_call(
+            region,
+            port,
+            ZirPortOp::Sync,
+            &[unit, seed_op],
+            &[out_fact, EdgeFact::typed(ZirType::Unit)],
+            span,
+        )
+    };
     let (_, outs) = ctx.try_zir(res, (NodeId(0), Vec::new()));
     let tok = outs.first().copied().unwrap_or(ValueId(0));
     ctx.port_states.insert((region, port), tok);

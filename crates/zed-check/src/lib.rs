@@ -89,6 +89,7 @@ pub mod ports;
 mod ports_consume;
 mod prelude_refine;
 mod prelude_seed;
+mod prelude_seed_ports;
 pub mod quant;
 pub mod rec;
 pub mod rec_fold;
@@ -103,10 +104,13 @@ mod remap_topdown;
 pub mod repairs;
 pub mod scan;
 pub mod store_schema;
+mod stream_ops;
+mod stream_ops_types;
 mod struct_import;
 pub mod taint;
 pub mod tensor;
 pub mod theories;
+pub mod theories_wire;
 pub mod tx;
 pub mod ty_lower;
 pub mod ufcs;
@@ -114,6 +118,10 @@ mod ufcs_buckets;
 mod ufcs_coherence;
 pub mod unit_check;
 mod unit_rewrite;
+#[cfg(test)]
+mod wave1b_cov_final_tests;
+#[cfg(test)]
+mod wave1b_cov_tests;
 pub mod where_refine;
 pub mod witness;
 
@@ -189,6 +197,9 @@ pub use effects::idempotent_ops::{
 pub use effects::idempotent_plan::{
     CoalescePlan, CoalesceStep, FrameWriteRecord, LivePatchTierDecision, RewindRejectReason,
     can_promote_idempotent_rewind, plan_adjacent_write_coalescing,
+};
+pub use effects::idempotent_wire::{
+    E_IDEMPOTENT_WRITE_CONTRACT, E_RESOURCE_MISSING_CLOSE, E_RESOURCE_NON_IDEMPOTENT_CLOSE,
 };
 pub use effects::{EffectTable, ExternalEffects, analyze_unit_effects};
 pub use elab::{

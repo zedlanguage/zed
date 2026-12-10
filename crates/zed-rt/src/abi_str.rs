@@ -6,7 +6,7 @@
     reason = "C-ABI string primitive entrypoints over RtContext"
 )]
 
-use crate::abi::{ctx_mut, error_atom};
+use crate::abi::{ctx_mut, ctx_ref, error_atom};
 use crate::heap::{RtError, RtHeap};
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom};
@@ -232,6 +232,83 @@ pub unsafe extern "C" fn zed_rt_str_trim(ctx: *mut RtContext, word: Word) -> Wor
     };
     match c.heap.rope_trim_inner(word) {
         Ok(w) => w,
+        Err(ref err) => error_atom(err),
+    }
+}
+
+/// Returns the byte length of a rope as non-negative `i64`, or `-1` on error.
+///
+/// # Safety
+/// `ctx` must be null or a valid live [`RtContext`] pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_str_byte_len(ctx: *const RtContext, word: Word) -> i64 {
+    // SAFETY: Forwarded to `ctx_ref` with caller's context precondition.
+    let Some(c) = (unsafe { ctx_ref(ctx) }) else {
+        return -1;
+    };
+    c.heap
+        .rope_byte_len_inner(word)
+        .ok()
+        .and_then(|n| i64::try_from(n).ok())
+        .unwrap_or(-1)
+}
+
+/// Returns the Unicode scalar (`char`) length of a rope as non-negative `i64`, or `-1` on error.
+///
+/// # Safety
+/// `ctx` must be null or a valid live [`RtContext`] pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_str_char_len(ctx: *const RtContext, word: Word) -> i64 {
+    // SAFETY: Forwarded to `ctx_ref` with caller's context precondition.
+    let Some(c) = (unsafe { ctx_ref(ctx) }) else {
+        return -1;
+    };
+    c.heap
+        .rope_char_len_inner(word)
+        .ok()
+        .and_then(|n| i64::try_from(n).ok())
+        .unwrap_or(-1)
+}
+
+/// Returns byte `idx` of a rope in `0..=255`, or `-1` if out of bounds or invalid.
+///
+/// # Safety
+/// `ctx` must be null or a valid live [`RtContext`] pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_str_byte_at(ctx: *const RtContext, word: Word, idx: usize) -> i32 {
+    // SAFETY: Forwarded to `ctx_ref` with caller's context precondition.
+    let Some(c) = (unsafe { ctx_ref(ctx) }) else {
+        return -1;
+    };
+    c.heap
+        .rope_byte_at_inner(word, idx as u64)
+        .map_or(-1, i32::from)
+}
+
+/// Splits a rope at `byte_idx`, returning a 2-tuple `(left, right)` or error atom.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed; `word` must be a live word from `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_str_split(
+    ctx: *mut RtContext,
+    word: Word,
+    byte_idx: usize,
+) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.rope_split_byte_inner(word, byte_idx as u64) {
+        Ok((left, right)) => {
+            let tup = c.heap.alloc_tuple_inner(&[left, right]);
+            let _ = c.heap.dec_rc_inner(left);
+            let _ = c.heap.dec_rc_inner(right);
+            match tup {
+                Ok(w) => w,
+                Err(ref err) => error_atom(err),
+            }
+        }
         Err(ref err) => error_atom(err),
     }
 }

@@ -109,6 +109,7 @@ pub fn run_r3_opt_differential_oracle(
     let pre_opt_cfg = RunConfig {
         stack_limit: config.oracle.stack_limit,
         port_caps: config.oracle.port_caps.clone(),
+        main_limits: config.oracle.main_limits,
         opt_level: config.oracle.opt_level,
         enable_proof_opts: config.oracle.enable_proof_opts,
         use_residual: true,

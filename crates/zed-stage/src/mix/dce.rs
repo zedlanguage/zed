@@ -139,6 +139,7 @@ pub(crate) fn rebuild_live_module_with_rewrites(
     if let Some(err) = c.first_err {
         return Err(err);
     }
+    c.builder.copy_ffi_metadata_from(src, Some);
     Ok(c.builder.finish())
 }
 

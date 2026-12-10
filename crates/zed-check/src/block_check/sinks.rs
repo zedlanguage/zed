@@ -7,14 +7,14 @@ use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
 use zed_syntax::ast::{Expr, ExprId};
 
-use crate::effects::{is_builtin_or_unresolved_callee, is_builtin_write_sink_name};
+use crate::effects::{is_builtin_or_unresolved_callee, is_builtin_void_sink_name};
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
 
 pub(super) fn is_builtin_void_sink_method(interner: &Interner, method: SymId) -> bool {
     interner
         .resolve(method)
-        .is_some_and(|m| is_builtin_write_sink_name(m) || matches!(m, "send" | "emit"))
+        .is_some_and(|m| is_builtin_void_sink_name(m) || matches!(m, "send" | "emit"))
 }
 
 pub(super) fn is_prelude_def(resolved: &ResolvedUnit, def_id: DefId) -> bool {
@@ -32,7 +32,7 @@ pub(super) fn is_builtin_void_sink_call(inputs: &CheckInputs<'_>, callee: ExprId
         && inputs
             .interner
             .resolve(*sym)
-            .is_some_and(|n| is_builtin_write_sink_name(n) || n == "emit")
+            .is_some_and(|n| is_builtin_void_sink_name(n) || n == "emit")
 }
 
 pub(super) fn is_statement_only_expr(env: &TypeEnv, inputs: &CheckInputs<'_>, eid: ExprId) -> bool {

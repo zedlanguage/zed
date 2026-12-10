@@ -1,0 +1,294 @@
+//! ZIR side-table metadata for `@foreign` native/isolated imports and
+//! `@export("c")` exports (`R7-03a/foreign-call`, `R7-03a/dag-export`,
+//! `R7-03a/proc-isolate`, `design/05-06 §§3-9`).
+
+#![forbid(unsafe_code)]
+
+use zed_ds::Id;
+use zed_hash::{Digest, Domain, Hasher};
+
+use crate::builder::ModuleBuilder;
+use crate::error::ZirError;
+use crate::ir::{FuncId, ZirModule};
+
+/// C ABI scalar/pointer marshaling tag stored on [`ZirForeignImport`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum ZirFfiPrim {
+    /// C `void` (`()` return).
+    Void = 0,
+    /// C11 `_Bool`.
+    Bool = 1,
+    /// `int8_t`.
+    I8 = 2,
+    /// `uint8_t`.
+    U8 = 3,
+    /// `int16_t`.
+    I16 = 4,
+    /// `uint16_t`.
+    U16 = 5,
+    /// `int32_t` or `Fd`.
+    I32 = 6,
+    /// `uint32_t`.
+    U32 = 7,
+    /// `int64_t`.
+    I64 = 8,
+    /// `uint64_t`.
+    U64 = 9,
+    /// `intptr_t` / `isize`.
+    ISize = 10,
+    /// `size_t` / `usize`.
+    USize = 11,
+    /// IEEE 754 binary32 (`float`).
+    F32 = 12,
+    /// IEEE 754 binary64 (`double`).
+    F64 = 13,
+    /// Non-null raw pointer `Ptr(T)`.
+    Ptr = 14,
+    /// Nullable raw pointer `Ptr(T) | #none`.
+    NullablePtr = 15,
+    /// Opaque linear/managed handle `Ptr(Opaque)`.
+    Handle = 16,
+    /// Nullable opaque handle `Ptr(Opaque) | #none`.
+    NullableHandle = 17,
+}
+
+impl ZirFfiPrim {
+    /// Stable integer discriminant for binary encoding and BLAKE3 digests.
+    #[inline]
+    #[must_use]
+    pub const fn tag(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a wire tag into [`ZirFfiPrim`].
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Void),
+            1 => Some(Self::Bool),
+            2 => Some(Self::I8),
+            3 => Some(Self::U8),
+            4 => Some(Self::I16),
+            5 => Some(Self::U16),
+            6 => Some(Self::I32),
+            7 => Some(Self::U32),
+            8 => Some(Self::I64),
+            9 => Some(Self::U64),
+            10 => Some(Self::ISize),
+            11 => Some(Self::USize),
+            12 => Some(Self::F32),
+            13 => Some(Self::F64),
+            14 => Some(Self::Ptr),
+            15 => Some(Self::NullablePtr),
+            16 => Some(Self::Handle),
+            17 => Some(Self::NullableHandle),
+            _ => None,
+        }
+    }
+}
+
+/// Side-table record describing one `@foreign("lib", "sym", ...)` function stub.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ZirForeignImport {
+    /// Top-level stub function handle in [`ZirModule::funcs`].
+    pub func: FuncId,
+    /// Target native library name or path (e.g. `"m"`, `"/path/to/libdemo.so"`).
+    pub library: String,
+    /// Target C symbol name (e.g. `"sin"`, `"counter_new"`).
+    pub symbol: String,
+    /// `true` when `@foreign(..., isolate: true)` routes calls through a sandboxed child worker.
+    pub isolated: bool,
+    /// `true` when `@foreign(..., commutes: #all)` marks calls free of cross-call ordering deps.
+    pub commutes_all: bool,
+    /// Ordered C ABI parameter marshaling kinds.
+    pub params: Vec<ZirFfiPrim>,
+    /// Per-parameter `with consumes()` linear-handle consumption markers (same length as `params`).
+    pub param_consumes: Vec<bool>,
+    /// Return value C ABI marshaling kind.
+    pub ret: ZirFfiPrim,
+    /// `true` when the return value registers a linear `mustConsume` handle in `FfiHandleRegistry`.
+    pub ret_must_consume: bool,
+    /// Optional C finalizer symbol attached via `with release(fn)` / `with onAbort(fn)`.
+    pub release_symbol: Option<String>,
+    /// Interned `SymId` for `#lost` (`u32::MAX` when absent).
+    pub lost_atom: u32,
+    /// Interned `SymId` for `#signal` (`u32::MAX` when absent).
+    pub signal_atom: u32,
+    /// Interned `SymId` for `#exit` (`u32::MAX` when absent).
+    pub exit_atom: u32,
+    /// Interned `SymId` for `#none` (`u32::MAX` when absent).
+    pub none_atom: u32,
+}
+
+/// Side-table record describing one `@export("c", ...)` function in [`ZirModule`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ZirCExport {
+    /// Exported Zed function handle in [`ZirModule::funcs`].
+    pub func: FuncId,
+    /// Exported C symbol name (may be empty if default `<prefix>_<zed_name>` applies).
+    pub c_symbol: String,
+    /// Original Zed function name.
+    pub zed_name: String,
+    /// `true` when `@export("c", arena: true)` enables DAG-arena / lent-string marshaling.
+    pub arena_mode: bool,
+}
+
+impl ModuleBuilder {
+    /// Records one `@foreign` import side-table entry on the module under construction.
+    pub fn record_foreign_import(&mut self, imp: ZirForeignImport) {
+        self.module_mut().foreign_imports.push(imp);
+    }
+
+    /// Records one `@export("c")` side-table entry on the module under construction.
+    pub fn record_c_export(&mut self, exp: ZirCExport) {
+        self.module_mut().c_exports.push(exp);
+    }
+
+    /// Copies and remaps all FFI import and C export side-table entries from `src`.
+    pub fn copy_ffi_metadata_from(
+        &mut self,
+        src: &ZirModule,
+        mut map_fid: impl FnMut(FuncId) -> Option<FuncId>,
+    ) {
+        self.copy_ffi_metadata_dyn(src, &mut map_fid);
+    }
+
+    fn copy_ffi_metadata_dyn(
+        &mut self,
+        src: &ZirModule,
+        map_fid: &mut dyn FnMut(FuncId) -> Option<FuncId>,
+    ) {
+        let mut seen_imp = zed_hash::FastHashSet::default();
+        for imp in &src.foreign_imports {
+            if let Some(new_fid) = map_fid(imp.func)
+                && seen_imp.insert(new_fid)
+            {
+                let mut cloned = imp.clone();
+                cloned.func = new_fid;
+                self.record_foreign_import(cloned);
+            }
+        }
+        let mut seen_exp = zed_hash::FastHashSet::default();
+        for exp in &src.c_exports {
+            if let Some(new_fid) = map_fid(exp.func)
+                && seen_exp.insert(new_fid)
+            {
+                let mut cloned = exp.clone();
+                cloned.func = new_fid;
+                self.record_c_export(cloned);
+            }
+        }
+    }
+}
+
+impl ZirModule {
+    /// Returns the `@foreign` import descriptor for `fid`, if any.
+    #[must_use]
+    pub fn foreign_import_of(&self, fid: FuncId) -> Option<&ZirForeignImport> {
+        self.foreign_imports.iter().find(|imp| imp.func == fid)
+    }
+
+    /// Returns `true` iff `fid` is a `@foreign` import stub.
+    #[must_use]
+    pub fn is_foreign_import(&self, fid: FuncId) -> bool {
+        self.foreign_import_of(fid).is_some()
+    }
+
+    /// Returns the `@export("c")` descriptor for `fid`, if any.
+    #[must_use]
+    pub fn c_export_of(&self, fid: FuncId) -> Option<&ZirCExport> {
+        self.c_exports.iter().find(|exp| exp.func == fid)
+    }
+}
+
+/// Validates all [`ZirForeignImport`] and [`ZirCExport`] side-table entries.
+pub(crate) fn validate_ffi_metadata(module: &ZirModule) -> Result<(), ZirError> {
+    let fcount = module.funcs.len();
+    for imp in &module.foreign_imports {
+        if imp.func.index() >= fcount {
+            return Err(ZirError::FuncOutOfBounds {
+                func: imp.func,
+                count: fcount,
+            });
+        }
+    }
+    for exp in &module.c_exports {
+        if exp.func.index() >= fcount {
+            return Err(ZirError::FuncOutOfBounds {
+                func: exp.func,
+                count: fcount,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Mixes FFI import and C export side-tables into `base` (returns `base`
+/// unchanged when both tables are empty so pure modules keep identical digests).
+#[must_use]
+pub(crate) fn mix_ffi_digest(base: Digest, module: &ZirModule) -> Digest {
+    if module.foreign_imports.is_empty() && module.c_exports.is_empty() {
+        return base;
+    }
+    let mut h = Hasher::new(Domain::Zir);
+    h.write_tag(0xA8);
+    h.write_digest(base);
+    h.write_u64(module.foreign_imports.len() as u64);
+    for imp in &module.foreign_imports {
+        h.write_u32(imp.func.0);
+        h.write_str(&imp.library);
+        h.write_str(&imp.symbol);
+        h.write_bool(imp.isolated);
+        h.write_bool(imp.commutes_all);
+        h.write_u64(imp.params.len() as u64);
+        for &p in &imp.params {
+            h.write_tag(p.tag());
+        }
+        h.write_u64(imp.param_consumes.len() as u64);
+        for &c in &imp.param_consumes {
+            h.write_bool(c);
+        }
+        h.write_tag(imp.ret.tag());
+        h.write_bool(imp.ret_must_consume);
+        h.write_bool(imp.release_symbol.is_some());
+        if let Some(rel) = &imp.release_symbol {
+            h.write_str(rel);
+        }
+        h.write_u32(imp.lost_atom);
+        h.write_u32(imp.signal_atom);
+        h.write_u32(imp.exit_atom);
+        h.write_u32(imp.none_atom);
+    }
+    h.write_u64(module.c_exports.len() as u64);
+    for exp in &module.c_exports {
+        h.write_u32(exp.func.0);
+        h.write_str(&exp.c_symbol);
+        h.write_str(&exp.zed_name);
+        h.write_bool(exp.arena_mode);
+    }
+    h.finish()
+}
+
+/// Compacts and remaps FFI import and C export side-tables across
+/// [`crate::tree_shake_module`].
+pub(crate) fn remap_ffi_metadata(
+    module: &ZirModule,
+    func_remap: &[Option<FuncId>],
+    shaken: &mut ZirModule,
+) {
+    for imp in &module.foreign_imports {
+        if let Some(func) = func_remap.get(imp.func.index()).copied().flatten() {
+            let mut cloned = imp.clone();
+            cloned.func = func;
+            shaken.foreign_imports.push(cloned);
+        }
+    }
+    for exp in &module.c_exports {
+        if let Some(func) = func_remap.get(exp.func.index()).copied().flatten() {
+            let mut cloned = exp.clone();
+            cloned.func = func;
+            shaken.c_exports.push(cloned);
+        }
+    }
+}

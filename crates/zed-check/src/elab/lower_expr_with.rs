@@ -200,6 +200,7 @@ pub(crate) fn lower_unit_to_zir_with_seeds_and_roots(
     let live_filter = (!reach.kept_all_fallback).then_some(&reach.live_defs);
     let mut ctx = ZirLowerer::new(ast, resolved, typed, interner);
     register_top_decls_filtered(&mut ctx, top_decls, live_filter)?;
+    crate::elab::lower_ffi::register_ffi_decls_and_exports(&mut ctx, top_decls, live_filter)?;
     lower_registered_decls_filtered(&mut ctx, top_decls, live_filter)?;
     ctx.take_err()?;
     let seeds = std::mem::take(&mut ctx.must_consume_seeds);
@@ -286,6 +287,13 @@ pub(crate) fn finish_must_consume(
         inner_fact,
         span,
     );
+    if ctx
+        .must_consume_seeds
+        .last()
+        .is_some_and(|&(v, _)| v == inner)
+    {
+        let _ = ctx.must_consume_seeds.pop();
+    }
     ctx.must_consume_seeds.push((tagged, tag));
     vals.push(tagged);
     Ok(())

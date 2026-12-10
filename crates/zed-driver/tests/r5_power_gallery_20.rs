@@ -18,6 +18,7 @@ use zed_check::gen_check::retention::RetentionWindow;
 use zed_check::{check_module_source, elaborate_unit_checked};
 use zed_driver::{
     CompileConfig, ConeEdgeSpec, ConeNodeId, ConeNodeSpec, DirtyConeEngine, DirtyConeGraph,
+    IncrementalSessionConfig, IncrementalUnitInput, IncrementalWorkspaceSession,
     MAX_STANDALONE_AOT_BYTES, NodeMode, OracleConfig, PackageConfig, ReplayBoundaryMode, WaveBatch,
     WaveScriptStep, compile_source, format_source, load_workspace_from_file, record_waves,
     replay_waves, verify_compiled_trace_order, verify_differential,
@@ -656,5 +657,217 @@ main() -> Vec(int) = {
     assert!(p20.errors.is_empty() && r20.errors.is_empty() && !t20.has_errors());
     let u20 = elaborate_unit_checked(&p20.arena, &p20.top_decls, &r20, &t20, &i20)?;
     validate_module(&u20.module)?;
+    Ok(())
+}
+
+#[test]
+fn gallery_compiled_zed_and_parallel_g05_parity() -> TestRes {
+    // G01 (compiled `.zed`) — Deterministic float reduction 4-way parity.
+    let g01_zed = r#"
+main() -> f64 = {
+    local xs = [0.25, 0.5, 1.25, 2.0, 4.0];
+    local run = loop t {
+        initial acc = 0.0;
+        while t < xs.len;
+        acc' = acc + (xs[t] else #outOfBounds -> 0.0);
+    };
+    run.acc
+};
+"#;
+    let want_g01 = format!("f64:0x{:016x}", 8.0_f64.to_bits());
+    let _ = assert_4way("g01_zed_float_sum", g01_zed, &want_g01)?;
+
+    // G03 (compiled `.zed` `@memoized`) — Top-down memoized Levenshtein edit distance on integer-coded strings!
+    // "kitten" = [107, 105, 116, 116, 101, 110], "sitting" = [115, 105, 116, 116, 105, 110, 103] -> distance 3.
+    let g03_zed = r#"
+min2(a: int, b: int) -> int = if a < b { a } else { b };
+min3(a: int, b: int, c: int) -> int = min2(a, min2(b, c));
+char_a(i: int) -> int = match i { 0 -> 107, 1 -> 105, 2 -> 116, 3 -> 116, 4 -> 101, _ -> 110 };
+char_b(j: int) -> int = match j { 0 -> 115, 1 -> 105, 2 -> 116, 3 -> 116, 4 -> 105, 5 -> 110, _ -> 103 };
+@memoized
+@fuel(200)
+edit_dist(i: int, j: int) -> int | #fuelExhausted =
+    if i == 0 {
+        j
+    } else if j == 0 {
+        i
+    } else if char_a(i - 1) == char_b(j - 1) {
+        edit_dist(i - 1, j - 1)
+    } else {
+        1 + min3(
+            edit_dist(i - 1, j) else #fuelExhausted -> 999,
+            edit_dist(i, j - 1) else #fuelExhausted -> 999,
+            edit_dist(i - 1, j - 1) else #fuelExhausted -> 999,
+        )
+    };
+main() -> int = edit_dist(6, 7) else #fuelExhausted -> -1;
+"#;
+    let _ = assert_4way("g03_zed_memo_edit_dist", g03_zed, "int:3")?;
+
+    // G04 (compiled `.zed`) — Finite-state CSV quote transition scan 4-way parity.
+    // Input ASCII bytes for `a,"b,c",d,"e"`: quote = 34.
+    let g04_zed = r#"
+main() -> Vec(int) = {
+    local bs = [97, 44, 34, 98, 44, 99, 34, 44, 100, 44, 34, 101, 34];
+    local run = loop t {
+        initial state = 0;
+        initial commas_outside = 0;
+        while t < bs.len;
+        ch = bs[t] else #outOfBounds -> 0;
+        next_st = if ch == 34 { 1 - state } else { state };
+        state' = next_st;
+        commas_outside' = commas_outside + (if next_st == 0 && ch == 44 { 1 } else { 0 });
+    };
+    [run.state, run.commas_outside]
+};
+"#;
+    let _ = assert_4way("g04_zed_fsm_csv_scan", g04_zed, "array:[int:0,int:3]")?;
+
+    // G05 (parallel `HeartbeatScheduler` 1/2/4/8 workers + compiled `.zed` `&&&`/`|||` short-circuit):
+    // Deterministic earliest lower-key prime hit across candidate window `100..228`.
+    let is_prime_rs = |n: u64| -> bool {
+        if n < 2 {
+            return false;
+        }
+        let mut d = 2u64;
+        while d * d <= n {
+            if n.is_multiple_of(d) {
+                return false;
+            }
+            d += 1;
+        }
+        true
+    };
+    let mut g05_ref: Option<u64> = None;
+    for workers in [1usize, 2, 4, 8] {
+        let sched = HeartbeatScheduler::new(HeartbeatConfig::deterministic(workers, 1))?;
+        let mut hits = vec![0u64; 128];
+        sched.scope(|ctx| {
+            let indexed: Vec<usize> = (0..128).collect();
+            let mut pairs: Vec<(usize, u64)> = indexed.into_iter().map(|i| (i, 0u64)).collect();
+            ctx.par_for_each_mut(&mut pairs, &|(idx, slot)| {
+                let cand = 100u64 + (*idx as u64);
+                *slot = if is_prime_rs(cand) { cand } else { 0 };
+            });
+            for (idx, v) in pairs {
+                hits[idx] = v;
+            }
+        });
+        sched.shutdown();
+        let first_hit = hits.into_iter().find(|&v| v > 0).ok_or("no prime found")?;
+        if let Some(prev) = g05_ref {
+            assert_eq!(first_hit, prev, "G05 parallel prime drifted at {workers}w");
+        } else {
+            g05_ref = Some(first_hit);
+        }
+    }
+    assert_eq!(g05_ref, Some(101));
+
+    let g05_par_zed = r#"
+@total
+no_div(n: int, d: int) -> bool =
+    if d < 2 { true } else if (n mod d) == 0 { false } else { no_div(n, d - 1) };
+@total
+is_prime(n: int) -> bool = if n < 2 { false } else { no_div(n, n - 1) };
+main() -> int =
+    if (is_prime(100) ||| is_prime(101)) &&& is_prime(103) { 101 } else { 0 };
+"#;
+    let _ = assert_4way("g05_zed_par_bool_prime", g05_par_zed, "int:101")?;
+
+    // G07 (compiled `.zed`) — 3-step sliding time-travel window recurrence 4-way parity.
+    let g07_zed = r#"
+main() -> Vec(int) = {
+    local run = loop t {
+        initial cur = 10;
+        initial prev1 = 0;
+        initial prev2 = 0;
+        while t < 3;
+        prev2' = prev1;
+        prev1' = cur;
+        cur' = cur + 10;
+    };
+    [run.cur, run.prev1, run.prev2]
+};
+"#;
+    let _ = assert_4way(
+        "g07_zed_time_travel_window",
+        g07_zed,
+        "array:[int:40,int:30,int:20]",
+    )?;
+
+    // G08 (compiled `.zed` `@memoized` + `IncrementalWorkspaceSession`) — Spreadsheet DAG parity.
+    let g08_zed = r#"
+@memoized
+@fuel(20)
+cell(id: int) -> int | #fuelExhausted = match id {
+    0 -> 5,
+    1 -> (cell(0) else #fuelExhausted -> 0) * 3,
+    2 -> (cell(1) else #fuelExhausted -> 0) + (cell(0) else #fuelExhausted -> 0) * 2,
+    _ -> (cell(2) else #fuelExhausted -> 0) + (cell(1) else #fuelExhausted -> 0),
+};
+main() -> Vec(int) = [
+    cell(0) else #fuelExhausted -> -1,
+    cell(1) else #fuelExhausted -> -1,
+    cell(2) else #fuelExhausted -> -1,
+    cell(3) else #fuelExhausted -> -1,
+];
+"#;
+    let _ = assert_4way(
+        "g08_zed_memo_spreadsheet",
+        g08_zed,
+        "array:[int:5,int:15,int:25,int:40]",
+    )?;
+    let (mut inc_sess, w1) = IncrementalWorkspaceSession::from_units(
+        vec![
+            IncrementalUnitInput {
+                name: "sheet.inputs".to_owned(),
+                source: "a0() -> int = 5;\n".to_owned(),
+                deps: vec![],
+            },
+            IncrementalUnitInput {
+                name: "sheet.derived".to_owned(),
+                source: "b0(x: int) -> int = x * 3;\n".to_owned(),
+                deps: vec!["sheet.inputs".to_owned()],
+            },
+        ],
+        IncrementalSessionConfig::default(),
+    )?;
+    assert_eq!(w1.evaluated_units, vec!["sheet.inputs", "sheet.derived"]);
+    let w_cut =
+        inc_sess.apply_edits(&[("sheet.inputs", "// unchanged export\na0() -> int = 5;\n")])?;
+    assert_eq!(w_cut.evaluated_units, vec!["sheet.inputs"]);
+    assert_eq!(w_cut.cutoff_units, vec!["sheet.inputs"]);
+    let _ = inc_sess.close()?;
+
+    // G10 (compiled `.zed`) — Kinetic energy `m * v * v / 2` 4-way parity (`3 * 2.5 * 2.5 / 2 = 9.375`).
+    let g10_zed = r#"
+kinetic_energy(m: f64, v: f64) -> f64 = (m * v * v) / 2.0;
+main() -> f64 = kinetic_energy(3.0, 2.5);
+"#;
+    let want_g10 = format!("f64:0x{:016x}", 9.375_f64.to_bits());
+    let _ = assert_4way("g10_zed_kinetic_energy", g10_zed, &want_g10)?;
+
+    // G19 (compiled `.zed`) — Kadane non-associative recurrence lifted to `(sum, pref, suff, best)` monoid!
+    let g19_zed = r#"
+max2(a: int, b: int) -> int = if a > b { a } else { b };
+main() -> int = {
+    local xs = [-2, 1, -3, 4, -1, 2, 1, -5, 4];
+    local run = loop t {
+        initial sum = 0;
+        initial pref = 0;
+        initial suff = 0;
+        initial best = 0;
+        while t < xs.len;
+        x = xs[t] else #outOfBounds -> 0;
+        px = max2(x, 0);
+        sum' = sum + x;
+        pref' = max2(pref, sum + px);
+        suff' = max2(px, x + suff);
+        best' = max2(max2(best, px), suff + px);
+    };
+    run.best
+};
+"#;
+    let _ = assert_4way("g19_zed_kadane_monoid", g19_zed, "int:6")?;
     Ok(())
 }

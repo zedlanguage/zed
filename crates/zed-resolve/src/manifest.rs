@@ -104,6 +104,7 @@ impl Capability {
                 "proc" => Self::Port("Process".to_owned()),
                 "net" => Self::Port("Socket".to_owned()),
                 "fs" => Self::Port("Files".to_owned()),
+                "pmu" | "bench" => Self::Port("Pmu".to_owned()),
                 _ => self.clone(),
             },
             _ => self.clone(),

@@ -427,6 +427,7 @@ fn build_main_args_oom_rolls_back_with_zero_leaks() {
             Some(none_names),
             &crate::AotConfig::default(),
             ExitReclaimPolicy::FullTeardownVerify,
+            false,
         )
         .is_err()
     );
@@ -447,6 +448,7 @@ fn build_main_args_oom_rolls_back_with_zero_leaks() {
             None,
             &crate::AotConfig::default(),
             ExitReclaimPolicy::ExitNoFreePure,
+            true,
         )
         .is_err()
     );

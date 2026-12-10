@@ -13,6 +13,7 @@ mod dag_build;
 mod dag_build_if;
 mod dag_cycle;
 pub mod decides;
+pub mod decides_wire;
 mod eval_cache;
 mod eval_memo;
 mod eval_ops;

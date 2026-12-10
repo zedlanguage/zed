@@ -72,17 +72,32 @@ pub(crate) struct QueryArgs {
     /// Path to the canonical `.zed` file.
     pub(crate) file: PathBuf,
     /// Find all definition and resolved reference sites for symbol `name`.
-    #[arg(long, conflicts_with_all = ["calls", "uses_port", "handle"])]
+    #[arg(long, conflicts_with_all = ["calls", "uses_port", "handle", "type_sig", "by_hash", "duplicates"])]
     pub(crate) refs: Option<String>,
     /// Find all incoming callers and outgoing callees for function/method `name`.
-    #[arg(long, conflicts_with_all = ["refs", "uses_port", "handle"])]
+    #[arg(long, conflicts_with_all = ["refs", "uses_port", "handle", "type_sig", "by_hash", "duplicates"])]
     pub(crate) calls: Option<String>,
     /// Find all push/reference sites interacting with port `port`.
-    #[arg(long, conflicts_with_all = ["refs", "calls", "handle"])]
+    #[arg(long, conflicts_with_all = ["refs", "calls", "handle", "type_sig", "by_hash", "duplicates"])]
     pub(crate) uses_port: Option<String>,
     /// Resolve a shortest-unique-prefix structural handle (`#a3f1`).
-    #[arg(long, conflicts_with_all = ["refs", "calls", "uses_port"])]
+    #[arg(long, conflicts_with_all = ["refs", "calls", "uses_port", "type_sig", "by_hash", "duplicates"])]
     pub(crate) handle: Option<String>,
+    /// Search declarations whose type is a subtype of `SIG` (`F <: Q`).
+    #[arg(long = "type", value_name = "SIG", conflicts_with_all = ["refs", "calls", "uses_port", "handle", "by_hash", "duplicates"])]
+    pub(crate) type_sig: Option<String>,
+    /// Restrict `--type` matches to pure declarations (`!readsExternal && !writesExternal`).
+    #[arg(long = "pure", requires = "type_sig")]
+    pub(crate) pure_only: bool,
+    /// Restrict `--type` matches to declarations without external writes (`!writesExternal`).
+    #[arg(long = "no-writes", requires = "type_sig")]
+    pub(crate) no_writes: bool,
+    /// Lookup declarations matching an α-invariant ZIR/AST BLAKE3 hex prefix.
+    #[arg(long = "by-hash", value_name = "HEX", conflicts_with_all = ["refs", "calls", "uses_port", "handle", "type_sig", "duplicates"])]
+    pub(crate) by_hash: Option<String>,
+    /// Detect α-invariant structurally duplicate declarations (`O(N log N)`).
+    #[arg(long, conflicts_with_all = ["refs", "calls", "uses_port", "handle", "type_sig", "by_hash"])]
+    pub(crate) duplicates: bool,
     /// Emit deterministic JSON instead of concise plain text.
     #[arg(long)]
     pub(crate) json: bool,
@@ -179,8 +194,20 @@ pub(crate) fn cmd_query(args: QueryArgs) -> Result<String> {
         QueryMode::UsesPort(p)
     } else if let Some(h) = args.handle {
         QueryMode::Handle(h)
+    } else if let Some(sig) = args.type_sig {
+        QueryMode::TypeSig {
+            sig,
+            pure_only: args.pure_only,
+            no_writes: args.no_writes,
+        }
+    } else if let Some(hex) = args.by_hash {
+        QueryMode::ByHash(hex)
+    } else if args.duplicates {
+        QueryMode::Duplicates
     } else {
-        bail!("specify one of --refs <name>, --calls <name>, --uses-port <port>, or --handle <id>");
+        bail!(
+            "specify one of --refs, --calls, --uses-port, --handle, --type, --by-hash, or --duplicates"
+        );
     };
     let out = query_file(&args.file, &mode)?;
     Ok(render_query(&out, args.json))

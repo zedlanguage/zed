@@ -425,15 +425,16 @@ fn apply_x86_64_mask_flags(
     mask: u64,
 ) -> Result<(), CodegenError> {
     let has = |bit: u64| (mask & bit) == bit;
-    let sse41 = has(cpu_feat::SSE41);
+    let ssse3 = has(cpu_feat::SSSE3) || has(cpu_feat::SSE41);
+    let sse41 = ssse3 && has(cpu_feat::SSE41);
     let sse42 = sse41 && has(cpu_feat::SSE42);
     let avx = sse42 && has(cpu_feat::AVX);
     let avx2 = avx && has(cpu_feat::AVX2);
     let fma = avx && has(cpu_feat::FMA);
     let avx512f = avx2 && has(cpu_feat::AVX512F);
-    let flags: [(&str, bool); 12] = [
-        ("has_sse3", sse41),
-        ("has_ssse3", sse41),
+    let flags: [(&str, bool); 17] = [
+        ("has_sse3", ssse3),
+        ("has_ssse3", ssse3),
         ("has_sse41", sse41),
         ("has_sse42", sse42),
         ("has_popcnt", has(cpu_feat::POPCNT)),
@@ -444,6 +445,11 @@ fn apply_x86_64_mask_flags(
         ("has_avx2", avx2),
         ("has_fma", fma),
         ("has_avx512f", avx512f),
+        ("has_avx512dq", avx512f && has(cpu_feat::AVX512DQ)),
+        ("has_avx512vl", avx512f && has(cpu_feat::AVX512VL)),
+        ("has_avx512vbmi", avx512f && has(cpu_feat::AVX512VBMI)),
+        ("has_avx512bitalg", avx512f && has(cpu_feat::AVX512BITALG)),
+        ("has_avx512vnni", avx512f && has(cpu_feat::AVX512VNNI)),
     ];
     for (name, enabled) in flags {
         isa_b

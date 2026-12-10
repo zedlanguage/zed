@@ -31,24 +31,24 @@ use crate::stage_guard::emit_blocked_check_diag;
 use crate::unit_env_prune::build_pruned_ast_for_elab;
 use crate::{StageError, StageLimits};
 
-/// Registers top-level structs, type aliases, function/method headers, signatures,
-/// annotated bindings, and UFCS candidates into `env` without checking bodies (Pass 1).
+/// Registers top-level structs, type aliases, headers, signatures, bindings, and UFCS.
 pub(crate) fn seed_unit_headers(env: &mut TypeEnv, inputs: &CheckInputs<'_>, top_decls: &[DeclId]) {
     seed_const_bind_defs(env, inputs.ast, top_decls, inputs.resolved, inputs.interner);
-    for &raw_id in top_decls {
-        register_struct_decl(env, inputs, raw_id);
-    }
+    top_decls
+        .iter()
+        .for_each(|&d| register_struct_decl(env, inputs, d));
     lower_all_structs(env, inputs, top_decls);
     for &raw_id in top_decls {
-        seed_single_decl_header(env, inputs, unwrap_decl_id(inputs.ast, raw_id));
+        let id = unwrap_decl_id(inputs.ast, raw_id);
+        if !zed_check::ffi::wire::try_register_foreign_decl(env, inputs, raw_id, id) {
+            seed_single_decl_header(env, inputs, id);
+        }
     }
     index_ufcs_candidates(env);
     zed_check::block_check::seed_staged_empty_callables(env, inputs, top_decls);
 }
 
-/// Validates uniform four-form branch rules on a DAG-split `Expr::If` join node,
-/// assigns `joined` onto `if_expr` + `wrapper_blocks`, and propagates [`zed_check::BlockForm`]
-/// + diverging status to enclosing wrapper blocks.
+/// Finalizes uniform four-form branch rules and shapes on a DAG-split `Expr::If` join node.
 pub(crate) fn finalize_staged_if_join_blocks(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,

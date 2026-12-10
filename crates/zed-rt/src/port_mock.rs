@@ -12,6 +12,7 @@ pub(crate) mod codec_v3;
 pub(crate) mod codec_v3_io;
 pub mod fault;
 pub mod fs_double;
+mod host_impl;
 pub mod net_proc_double;
 pub mod replay_v3;
 pub mod wire;
@@ -29,8 +30,9 @@ pub use wire::{
     ReplayWaveStamp, StoreEvent,
 };
 
-use crate::port_cap::{ClockReading, PortCaps, PortError};
+use crate::port_cap::{ClockReading, PortCaps};
 use crate::port_fs::{DirEdit, DirEntry, FsError};
+use crate::port_host_ext::MockNetTable;
 use crate::port_log::{LogClock, LogError, LogKeypath, LogMode, SeededRandom, StructuredLogger};
 use crate::port_net::NetError;
 use crate::port_policy::{
@@ -39,9 +41,8 @@ use crate::port_policy::{
 };
 use crate::port_proc::{ProcError, RunOutput, SpawnSpec};
 use crate::port_types::{CommitStrength, PortAck};
-use crate::ports::RtPortHost;
 
-/// Unified deterministic in-memory port host implementing both [`RtPortHost`] and
+/// Unified deterministic in-memory port host implementing both [`crate::RtPortHost`] and
 /// [`PolicyClock`] across all R1 and R5 capability ports.
 #[derive(Clone, Debug)]
 pub struct MockPortHost {
@@ -54,6 +55,7 @@ pub struct MockPortHost {
     clock_ticked: bool,
     fs: MockFs,
     net: MockNet,
+    net_table: MockNetTable,
     proc: MockProc,
     logger: StructuredLogger,
     random_seed: [u8; 32],
@@ -86,6 +88,7 @@ impl MockPortHost {
             clock_ticked: false,
             fs: MockFs::new(),
             net: MockNet::new(),
+            net_table: MockNetTable::default(),
             proc: MockProc::new(),
             logger,
             random_seed: [0u8; 32],
@@ -397,93 +400,5 @@ impl PolicyClock for MockPortHost {
     fn advance_ns(&mut self, delta_ns: u64) {
         self.clock.advance_ns(delta_ns);
         self.logger.clock_mut().advance(delta_ns);
-    }
-}
-
-impl RtPortHost for MockPortHost {
-    fn caps(&self) -> &PortCaps {
-        &self.caps
-    }
-
-    fn stdin_read_line(&mut self) -> Result<Option<String>, PortError> {
-        self.stdin_read_line_bounded(None)
-    }
-
-    fn stdin_read_line_bounded(
-        &mut self,
-        max_bytes: Option<usize>,
-    ) -> Result<Option<String>, PortError> {
-        self.caps.check_stdin()?;
-        if let Some(fault) = self.faults.next_fault(FaultTarget::Stdin) {
-            return Err(fault.to_port_error("stdin.read_line", ""));
-        }
-        if let Some(limit) = max_bytes
-            && let Some(front) = self.stdin_lines.front()
-            && front.len() > limit
-        {
-            let bytes = front.len();
-            let _ = self.stdin_lines.pop_front();
-            return Err(PortError::BudgetExceeded { bytes, limit });
-        }
-        Ok(self.stdin_lines.pop_front())
-    }
-
-    fn stdout_write(&mut self, bytes: &[u8]) -> Result<(), PortError> {
-        self.caps.check_stdout()?;
-        if let Some(fault) = self.faults.next_fault(FaultTarget::Stdout) {
-            return Err(fault.to_port_error("stdout.write", ""));
-        }
-        self.stdout.extend_from_slice(bytes);
-        Ok(())
-    }
-
-    fn stderr_write(&mut self, bytes: &[u8]) -> Result<(), PortError> {
-        self.caps.check_stderr()?;
-        if let Some(fault) = self.faults.next_fault(FaultTarget::Stderr) {
-            return Err(fault.to_port_error("stderr.write", ""));
-        }
-        self.stderr.extend_from_slice(bytes);
-        Ok(())
-    }
-
-    fn file_read(&mut self, path: &str) -> Result<Vec<u8>, PortError> {
-        self.file_read_bounded(path, None)
-    }
-
-    fn file_read_bounded(
-        &mut self,
-        path: &str,
-        max_bytes: Option<usize>,
-    ) -> Result<Vec<u8>, PortError> {
-        let norm = self.caps.check_read_path(path)?;
-        if let Some(fault) = self.faults.next_fault(FaultTarget::FsRead) {
-            return Err(fault.to_port_error("fs.read", &norm));
-        }
-        self.fs.read_file(&self.caps, &norm, max_bytes)
-    }
-
-    fn file_write(&mut self, path: &str, bytes: &[u8]) -> Result<(), PortError> {
-        let norm = self.caps.check_write_path(path)?;
-        if let Some(fault) = self.faults.next_fault(FaultTarget::FsWrite) {
-            return Err(fault.to_port_error("fs.write", &norm));
-        }
-        self.fs.write_file(&self.caps, &norm, bytes)
-    }
-
-    fn clock_now(&mut self) -> Result<ClockReading, PortError> {
-        self.caps.check_clock()?;
-        if let Some(fault) = self.faults.next_fault(FaultTarget::Clock) {
-            return Err(fault.to_port_error("clock.now", ""));
-        }
-        if self.clock_ticked {
-            self.advance_ns(self.clock_step_ns);
-        } else {
-            self.clock_ticked = true;
-        }
-        Ok(self.clock.reading())
-    }
-
-    fn monotonic_ns_unchecked(&self) -> u64 {
-        self.clock.now_monotonic_ns()
     }
 }

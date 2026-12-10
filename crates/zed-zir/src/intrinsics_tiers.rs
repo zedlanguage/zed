@@ -100,51 +100,21 @@ impl CpuTierSpec {
     /// Resolves one named tier slug for `arch`.
     pub fn from_name(name: &str, arch: TargetArch) -> Result<Self, String> {
         let t = name.trim();
+        let mk = |mask, width| Ok(Self::new_tier(t, arch, mask, width, true));
         match (arch, t) {
             (_, "baseline") => Ok(Self::baseline(arch)),
-            (TargetArch::X86_64, "v3") => {
-                Ok(Self::new_tier("v3", arch, cpu_feat::X86_V3, 256, true))
-            }
-            (TargetArch::X86_64, "crypto") => Ok(Self::new_tier(
-                "crypto",
-                arch,
-                cpu_feat::X86_CRYPTO,
-                256,
-                true,
-            )),
-            (TargetArch::X86_64, "v4") => {
-                Ok(Self::new_tier("v4", arch, cpu_feat::X86_V4, 512, true))
-            }
-            (TargetArch::Aarch64, "crypto") => Ok(Self::new_tier(
-                "crypto",
-                arch,
-                cpu_feat::AARCH64_CRYPTO,
-                128,
-                true,
-            )),
+            (TargetArch::X86_64, "v2+") => mk(cpu_feat::X86_V2_PLUS, 128),
+            (TargetArch::X86_64, "v3") => mk(cpu_feat::X86_V3, 256),
+            (TargetArch::X86_64, "v3+") => mk(cpu_feat::X86_V3_PLUS, 256),
+            (TargetArch::X86_64, "crypto") => mk(cpu_feat::X86_CRYPTO, 256),
+            (TargetArch::X86_64, "v4") => mk(cpu_feat::X86_V4, 512),
+            (TargetArch::X86_64, "v4+") => mk(cpu_feat::X86_V4_PLUS, 512),
+            (TargetArch::Aarch64, "crypto") => mk(cpu_feat::AARCH64_CRYPTO, 128),
             (TargetArch::ArmSoftfp, "softfp") => Ok(Self::baseline(arch)),
-            (TargetArch::ArmSoftfp, "vfpv4-neon") => Ok(Self::new_tier(
-                "vfpv4-neon",
-                arch,
-                cpu_feat::ARM_VFPV4_NEON,
-                128,
-                true,
-            )),
-            (TargetArch::Wasm32, "simd128") => Ok(Self::new_tier(
-                "simd128",
-                arch,
-                cpu_feat::WASM_SIMD128,
-                128,
-                true,
-            )),
+            (TargetArch::ArmSoftfp, "vfpv4-neon") => mk(cpu_feat::ARM_VFPV4_NEON, 128),
+            (TargetArch::Wasm32, "simd128") => mk(cpu_feat::WASM_SIMD128, 128),
             (TargetArch::Riscv64, "rv64imac") => Ok(Self::baseline(arch)),
-            (TargetArch::Riscv64, "rv64gc_zbb_zkt") => Ok(Self::new_tier(
-                "rv64gc_zbb_zkt",
-                arch,
-                cpu_feat::RV64GC_ZBB_ZKT,
-                64,
-                true,
-            )),
+            (TargetArch::Riscv64, "rv64gc_zbb_zkt") => mk(cpu_feat::RV64GC_ZBB_ZKT, 64),
             _ => Err(format!("unknown CPU tier `{t}` for {arch:?}")),
         }
     }
@@ -404,7 +374,7 @@ pub(crate) fn validate_intrinsics_metadata(module: &ZirModule) -> Result<(), Zir
     for tag in &module.intrinsics {
         check_fid(tag.func)?;
     }
-    for &fid in &module.cryptosafe_funcs {
+    for &fid in module.cryptosafe_funcs.iter().chain(&module.memoized_funcs) {
         check_fid(fid)?;
     }
     for tv in &module.tier_variants {
@@ -414,43 +384,43 @@ pub(crate) fn validate_intrinsics_metadata(module: &ZirModule) -> Result<(), Zir
     Ok(())
 }
 
-/// Mixes intrinsic, `@cryptosafe`, and multi-tier side-tables into the module digest
-/// (returns `base` unchanged when all four tables are empty).
+/// Mixes intrinsic, `@cryptosafe`, `@memoized`, and multi-tier side-tables into the module digest
+/// (returns `base` unchanged when all five tables are empty).
 #[must_use]
-pub(crate) fn mix_intrinsics_digest(base: Digest, module: &ZirModule) -> Digest {
-    if module.intrinsics.is_empty()
+pub(crate) fn mix_intrinsics_digest(mut base: Digest, module: &ZirModule) -> Digest {
+    if !(module.intrinsics.is_empty()
         && module.cryptosafe_funcs.is_empty()
         && module.cpu_tiers.is_empty()
-        && module.tier_variants.is_empty()
+        && module.tier_variants.is_empty())
     {
-        return base;
+        let mut h = Hasher::new(Domain::Zir);
+        h.write_tag(0xA7);
+        h.write_digest(base);
+        h.write_u64(module.intrinsics.len() as u64);
+        for tag in &module.intrinsics {
+            h.write_u32(tag.func.0);
+            h.write_u32(u32::from(tag.id.to_u16()));
+        }
+        h.write_u64(module.cryptosafe_funcs.len() as u64);
+        for &fid in &module.cryptosafe_funcs {
+            h.write_u32(fid.0);
+        }
+        h.write_u64(module.cpu_tiers.len() as u64);
+        for tier in &module.cpu_tiers {
+            h.write_str(&tier.name);
+            h.write_u64(tier.req_mask);
+            h.write_u32(u32::from(tier.vector_width_bits));
+            h.write_bool(tier.ct_dit_active);
+        }
+        h.write_u64(module.tier_variants.len() as u64);
+        for tv in &module.tier_variants {
+            h.write_u32(tv.base_func.0);
+            h.write_u32(u32::from(tv.tier_idx));
+            h.write_u32(tv.variant_func.0);
+        }
+        base = h.finish();
     }
-    let mut h = Hasher::new(Domain::Zir);
-    h.write_tag(0xA7);
-    h.write_digest(base);
-    h.write_u64(module.intrinsics.len() as u64);
-    for tag in &module.intrinsics {
-        h.write_u32(tag.func.0);
-        h.write_u32(u32::from(tag.id.to_u16()));
-    }
-    h.write_u64(module.cryptosafe_funcs.len() as u64);
-    for &fid in &module.cryptosafe_funcs {
-        h.write_u32(fid.0);
-    }
-    h.write_u64(module.cpu_tiers.len() as u64);
-    for tier in &module.cpu_tiers {
-        h.write_str(&tier.name);
-        h.write_u64(tier.req_mask);
-        h.write_u32(u32::from(tier.vector_width_bits));
-        h.write_bool(tier.ct_dit_active);
-    }
-    h.write_u64(module.tier_variants.len() as u64);
-    for tv in &module.tier_variants {
-        h.write_u32(tv.base_func.0);
-        h.write_u32(u32::from(tv.tier_idx));
-        h.write_u32(tv.variant_func.0);
-    }
-    h.finish()
+    crate::ir::mix_memoized_digest(base, &module.memoized_funcs)
 }
 
 /// Compacts and remaps intrinsic, `@cryptosafe`, and multi-tier dispatch side-tables
@@ -465,11 +435,16 @@ pub(crate) fn remap_intrinsics_metadata(
             shaken.intrinsics.push(IntrinsicTag { func, id: tag.id });
         }
     }
-    for &fid in &module.cryptosafe_funcs {
-        if let Some(new_fid) = func_remap.get(fid.index()).copied().flatten() {
-            shaken.cryptosafe_funcs.push(new_fid);
-        }
-    }
+    crate::ir::remap_func_id_list(
+        &module.cryptosafe_funcs,
+        func_remap,
+        &mut shaken.cryptosafe_funcs,
+    );
+    crate::ir::remap_func_id_list(
+        &module.memoized_funcs,
+        func_remap,
+        &mut shaken.memoized_funcs,
+    );
     shaken.cpu_tiers = module.cpu_tiers.clone();
     for tv in &module.tier_variants {
         if let (Some(base_func), Some(variant_func)) = (

@@ -18,6 +18,7 @@ fn check_cmd(file: PathBuf, format: CliDiagFormat, verify_pins: bool) -> Command
         remarks: None,
         deny_warnings: false,
         dot_assign: false,
+        incremental: false,
     }
 }
 
@@ -64,6 +65,7 @@ fn run_cmd(
         file,
         stack_limit: 64,
         replay_record,
+        port: Default::default(),
         opt,
         no_proof_opts,
         verify_pins,
@@ -159,6 +161,7 @@ fn all_commands_execute_happy_and_error_paths() {
         file: src.clone(),
         log,
         stack_limit: 64,
+        dot_assign: false,
     })
     .unwrap();
     assert!(rep.contains("0 events verified"));
@@ -256,7 +259,8 @@ fn all_commands_execute_happy_and_error_paths() {
         execute(Command::Replay {
             file: missing.clone(),
             log: dir.join("sub/r.zedrlog"),
-            stack_limit: 64
+            stack_limit: 64,
+            dot_assign: false,
         })
         .is_err()
     );
@@ -264,7 +268,8 @@ fn all_commands_execute_happy_and_error_paths() {
         execute(Command::Replay {
             file: src.clone(),
             log: missing,
-            stack_limit: 64
+            stack_limit: 64,
+            dot_assign: false,
         })
         .is_err()
     );
@@ -305,7 +310,8 @@ fn all_commands_execute_happy_and_error_paths() {
         execute(Command::Replay {
             file: dir.join("bad.zed"),
             log: dir.join("sub/r.zedrlog"),
-            stack_limit: 64
+            stack_limit: 64,
+            dot_assign: false,
         })
         .is_err()
     );
@@ -324,7 +330,8 @@ fn all_commands_execute_happy_and_error_paths() {
         execute(Command::Replay {
             file: src.clone(),
             log: bad_log,
-            stack_limit: 64
+            stack_limit: 64,
+            dot_assign: false,
         })
         .is_err()
     );
@@ -538,6 +545,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         remarks: Some("all".to_owned()),
         deny_warnings: true,
         dot_assign: false,
+        incremental: false,
     })?;
     assert!(chk.contains("remark[R_OPT_TAILCALL]:"));
 
@@ -554,6 +562,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             remarks: None,
             deny_warnings: true,
             dot_assign: false,
+            incremental: false,
         })
         .is_err()
     );
@@ -569,6 +578,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             remarks: Some("bogus".to_owned()),
             deny_warnings: false,
             dot_assign: false,
+            incremental: false,
         })
         .is_err()
     );
@@ -578,6 +588,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         file: tail_file.clone(),
         stack_limit: 64,
         replay_record: None,
+        port: Default::default(),
         opt: CliOptLevel::Speed,
         no_proof_opts: false,
         verify_pins: false,
@@ -595,6 +606,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             file: tail_file.clone(),
             stack_limit: 64,
             replay_record: None,
+            port: Default::default(),
             opt: CliOptLevel::Speed,
             no_proof_opts: false,
             verify_pins: false,
@@ -613,6 +625,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             file: tail_file.clone(),
             stack_limit: 64,
             replay_record: None,
+            port: Default::default(),
             opt: CliOptLevel::Fast,
             no_proof_opts: false,
             verify_pins: false,
@@ -631,6 +644,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             file: warn_file.clone(),
             stack_limit: 64,
             replay_record: None,
+            port: Default::default(),
             opt: CliOptLevel::Fast,
             no_proof_opts: false,
             verify_pins: false,

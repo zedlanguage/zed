@@ -92,10 +92,13 @@ pub fn check_unit_with_config(
     }
     let mut typed = env.into_typed_unit();
     crate::facet_wire::check_typed_unit_facets(&mut typed, ast, top_decls, resolved, interner);
+    crate::ffi::wire::wire_check_unit_ffi(&mut typed, ast, top_decls, interner);
+    crate::theories_wire::check_unit_theories(&mut typed, ast, top_decls, resolved, interner);
     typed
 }
 
 fn collect_decl_signature(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_id: DeclId) {
+    let raw_id = decl_id;
     while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(decl_id) {
         decl_id = *decl;
     }
@@ -154,7 +157,9 @@ fn collect_decl_signature(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_
             }
         }
         Decl::Signature { ty, .. } | Decl::Bind { ty: Some(ty), .. } => {
-            if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
+            if let Some(def_id) = inputs.resolved.decl_def(decl_id)
+                && !crate::ffi::wire::try_register_foreign_sig(env, inputs, raw_id, decl_id, def_id)
+            {
                 let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
                 env.set_def_type(def_id, lowered);
                 crate::arrow_names::sites::record_def_ast_shape(env, def_id, *ty);

@@ -3,7 +3,7 @@
 
 use cranelift_codegen::ir::{Block, InstBuilder, MaybeRelSourceLoc, SourceLoc, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{DataDescription, FuncId as ClifFuncId, Module};
+use cranelift_module::{FuncId as ClifFuncId, Module};
 use zed_hash::FastHashMap;
 use zed_span::Span;
 use zed_zir::{FuncId, ModuleRcPlan, NodeId, RegionId, RegionKind, ValueId, ZirModule};
@@ -45,6 +45,8 @@ pub(crate) struct LowerExtState {
     pub(crate) active_fuel: Option<ActiveFuelCtx>,
     pub(crate) active_func_id: Option<FuncId>,
     pub(crate) tail_borrow: TailBorrowPlan,
+    pub(crate) active_memo: Option<crate::ssa_memo::FuncMemoState>,
+    pub(crate) par_fork_policy: crate::ssa_par_fork::ParForkPolicyState,
 }
 
 impl LowerExtState {
@@ -59,27 +61,26 @@ impl LowerExtState {
         let tail_borrow = TailBorrowPlan::build(zir, rc);
         let fuel_scc = FuelSccPlan::build(zir, &fuel_limits.cloned().unwrap_or_default());
         let fuel_limits = fuel_scc.effective.clone();
+        let fl = &fuel_limits;
+        let fueled_workers = declare_fueled_workers(zir, opt, fl, &tail_borrow, clif)?;
+        let fueled_rest_workers = declare_fueled_rest_workers(zir, opt, rest_funcs, fl, clif)?;
         Ok(Self {
             frame_index: FrameLowerIndex::build(zir, rc, opt, &fuel_scc, &tail_borrow),
             active_frame_slots: FuncFrameSlots::default(),
-            fueled_workers: declare_fueled_workers(zir, opt, &fuel_limits, &tail_borrow, clif)?,
-            fueled_rest_workers: declare_fueled_rest_workers(
-                zir,
-                opt,
-                rest_funcs,
-                &fuel_limits,
-                clif,
-            )?,
+            fueled_workers,
+            fueled_rest_workers,
             fuel_limits,
             fuel_scc,
             active_fuel: None,
             active_func_id: None,
             tail_borrow,
+            active_memo: None,
+            par_fork_policy: Default::default(),
         })
     }
 
     pub(crate) fn clear_func(&mut self) {
-        (self.active_fuel, self.active_func_id) = (None, None);
+        (self.active_fuel, self.active_func_id, self.active_memo) = (None, None, None);
         self.active_frame_slots.clear();
     }
 
@@ -320,7 +321,6 @@ fn unpack_top_params<M: Module>(
     });
     Ok((val_map, tail_borrow_mask, pos))
 }
-
 #[expect(
     clippy::too_many_arguments,
     reason = "top-level function IR lowering threads module context, metadata, plans, and builder"
@@ -356,6 +356,15 @@ pub(crate) fn build_top_func_ir<M: Module>(
         &raw_params,
         pos,
         &mut builder,
+    );
+    mctx.ext.active_memo = crate::ssa_memo::emit_memo_prologue(
+        mctx,
+        &mut builder,
+        ctx_val,
+        meta,
+        param_vids,
+        &val_map,
+        result_reprs,
     );
     if needs_stack_guard {
         let guard_mask = tail_borrow_mask.map_or(PrologueGuardMask::None, |m| {
@@ -470,28 +479,4 @@ pub(crate) fn extract_compiled_debug(
         code_size,
         line_locs,
     })
-}
-
-pub(crate) fn intern_blob_in_func<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    bytes: &[u8],
-) -> Result<(Value, Value), CodegenError> {
-    if bytes.is_empty() {
-        let z = fl.builder.ins().iconst(types::I64, 0);
-        return Ok((z, z));
-    }
-    if fl.mctx.atoms_data.is_some() {
-        let did = fl.mctx.clif.declare_anonymous_data(false, false)?;
-        let mut desc = DataDescription::new();
-        desc.define(bytes.to_vec().into_boxed_slice());
-        fl.mctx.clif.define_data(did, &desc)?;
-        let gv = fl.mctx.clif.declare_data_in_func(did, fl.builder.func);
-        let pv = fl.builder.ins().symbol_value(types::I64, gv);
-        let lv = fl.builder.ins().iconst(types::I64, bytes.len() as i64);
-        return Ok((pv, lv));
-    }
-    let (ptr, len) = fl.mctx.blobs.intern_bytes(bytes);
-    let pv = fl.builder.ins().iconst(types::I64, ptr);
-    let lv = fl.builder.ins().iconst(types::I64, len);
-    Ok((pv, lv))
 }

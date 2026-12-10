@@ -5,13 +5,24 @@ use crate::codec_archive::*;
 use crate::codec_value::{CodecFailure, CodecValue as V, Output};
 use crate::vfs::{AccessHint, VfsMount, VfsMountContext, VfsSlice, normalize_entry_path};
 
+/// Default anti-zip-bomb ceiling for decompressed stream and container archive output (`64 MiB`).
+pub const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+
 impl From<ArchiveError> for CodecFailure {
     fn from(err: ArchiveError) -> Self {
         let (at, layer) = match &err {
             ArchiveError::CorruptData { at, layer, .. } | ArchiveError::Truncated { at, layer } => {
                 (*at, *layer)
             }
-            _ => (0, "archive"),
+            ArchiveError::CorruptChecksum { layer, .. }
+            | ArchiveError::OutputLimitExceeded { layer, .. }
+            | ArchiveError::EntryCountExceeded { layer, .. }
+            | ArchiveError::CompressionRatioExceeded { layer, .. }
+            | ArchiveError::EncryptedArchive { layer }
+            | ArchiveError::UnsupportedMethod { layer, .. } => (0, *layer),
+            ArchiveError::UnsafeArchivePath { .. } | ArchiveError::EntryNotFound { .. } => {
+                (0, "archive")
+            }
         };
         Self {
             at,
@@ -21,41 +32,73 @@ impl From<ArchiveError> for CodecFailure {
     }
 }
 
-pub(crate) fn apply(id: u64, encode: bool, value: V<'_>) -> Output {
-    let limits = ArchiveLimits::default();
-    if id <= 33 {
-        let data = value.bytes()?;
-        let bytes = match (id, encode) {
-            (31, true) => gzip_encode(data),
-            (31, false) => gzip_decode(data, &limits)?,
-            (32, true) => bzip2_encode(data),
-            (32, false) => bzip2_decode(data, &limits)?,
-            (_, true) => xz_encode(data),
-            (_, false) => xz_decode(data, &limits)?,
-        };
-        return Ok(V::Bytes(bytes.into()));
+fn build_archive_limits(encode: bool, param: i64) -> Result<ArchiveLimits, CodecFailure> {
+    let mut limits = ArchiveLimits {
+        max_uncompressed_bytes: MAX_DECOMPRESSED_BYTES,
+        ..ArchiveLimits::default()
+    };
+    if !encode && param > 0 {
+        let bound = u64::try_from(param)
+            .map_err(|_| CodecFailure::invalid("archive", "invalid max decompressed byte limit"))?;
+        if bound > MAX_DECOMPRESSED_BYTES {
+            return Err(CodecFailure::invalid(
+                "archive",
+                "max decompressed byte limit exceeds MAX_DECOMPRESSED_BYTES",
+            ));
+        }
+        limits.max_uncompressed_bytes = bound;
     }
-    if id >= 36 {
-        return vfs(id, value, limits.max_uncompressed_bytes);
+    Ok(limits)
+}
+
+pub(crate) fn apply(id: u64, encode: bool, param: i64, value: V<'_>) -> Output {
+    let limits = build_archive_limits(encode, param)?;
+    match id {
+        31..=33 => apply_stream(id, encode, &limits, value),
+        36 | 37 => vfs(id, value, limits.max_uncompressed_bytes),
+        34 | 35 | 39 | 40 => apply_container(id, encode, &limits, value),
+        _ => Err(CodecFailure::invalid("archive", "unknown archive layer")),
     }
+}
+
+fn apply_stream(id: u64, encode: bool, limits: &ArchiveLimits, value: V<'_>) -> Output {
+    let data = value.bytes()?;
+    let (layer, res) = match (id, encode) {
+        (31, true) => ("gzip", Ok(gzip_encode(data))),
+        (31, false) => ("gzip", gzip_decode(data, limits)),
+        (32, true) => ("bzip2", Ok(bzip2_encode(data))),
+        (32, false) => ("bzip2", bzip2_decode(data, limits)),
+        (_, true) => ("xz", Ok(xz_encode(data))),
+        (_, false) => ("xz", xz_decode(data, limits)),
+    };
+    let bytes = res.map_err(|err| {
+        let mut fail = CodecFailure::from(err);
+        fail.layer = layer;
+        fail
+    })?;
+    Ok(V::Bytes(bytes.into()))
+}
+
+fn apply_container(id: u64, encode: bool, limits: &ArchiveLimits, value: V<'_>) -> Output {
     if encode {
         let entries = value
             .items()?
             .iter()
             .map(read_entry)
             .collect::<Result<Vec<_>, _>>()?;
-        let bytes = if id == 34 {
-            tar_encode(&entries)?
-        } else {
-            zip_encode(&entries, ZipMethod::Stored)?
+        let bytes = match id {
+            34 => tar_encode(&entries)?,
+            35 => zip_encode(&entries, ZipMethod::Stored)?,
+            39 => rar5_encode(&entries, RarMethod::Stored)?,
+            _ => rar5_encode(&entries, RarMethod::LzssHuffman)?,
         };
         return Ok(V::Bytes(bytes.into()));
     }
     let data = value.bytes()?;
-    let entries = if id == 34 {
-        tar_decode_raw(data, &limits)?
-    } else {
-        zip_decode(data, &limits)?
+    let entries = match id {
+        34 => tar_decode_raw(data, limits)?,
+        35 => zip_decode(data, limits)?,
+        _ => rar_decode(data, limits)?,
     };
     Ok(V::List(
         entries
@@ -75,9 +118,10 @@ fn read_entry(value: &V<'_>) -> Result<ArchiveEntry, CodecFailure> {
     if let V::Tuple(tuple) = value
         && let [V::Text(path), V::Int(kind), V::Bytes(data)] = tuple.as_slice()
     {
+        let norm = normalize_archive_path(path)?;
         return match kind {
-            0 => Ok(ArchiveEntry::file(path, data.to_vec())),
-            1 if data.is_empty() => Ok(ArchiveEntry::dir(path)),
+            0 => Ok(ArchiveEntry::file(norm, data.to_vec())),
+            1 if data.is_empty() => Ok(ArchiveEntry::dir(norm)),
             _ => Err(CodecFailure::invalid(
                 "archive",
                 "invalid entry kind or directory payload",

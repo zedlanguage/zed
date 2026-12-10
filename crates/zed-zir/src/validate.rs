@@ -113,6 +113,7 @@ fn check_tables_and_facts(module: &ZirModule) -> Result<(), ZirError> {
     check_remap_table(module)?;
     let rank_by_val = check_ddg_ranks(module)?;
     crate::intrinsics_tiers::validate_intrinsics_metadata(module)?;
+    crate::ffi_meta::validate_ffi_metadata(module)?;
     check_attached_plans(module, &rank_by_val)
 }
 

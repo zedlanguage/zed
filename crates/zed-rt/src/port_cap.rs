@@ -170,6 +170,8 @@ pub struct PortCaps {
     pub env_vars: BTreeSet<String>,
     /// Grants structured `log` writes (default-deny).
     pub log: bool,
+    /// Grants hardware PMU counter & heap allocation telemetry (default-deny; never granted to `@pure`/`@cryptosafe`).
+    pub pmu: bool,
 }
 
 impl PortCaps {

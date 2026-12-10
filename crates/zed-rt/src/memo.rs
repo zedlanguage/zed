@@ -28,6 +28,7 @@ mod concurrent_table;
 #[cfg(test)]
 mod concurrent_tests;
 mod hasher;
+mod scope;
 mod word_hash;
 
 use std::fmt;
@@ -43,6 +44,7 @@ pub use self::arena::MemoArena;
 pub use self::concurrent::ConcurrentMemoArena;
 pub use self::concurrent_table::{ConcurrentHit, ConcurrentInsertOutcome};
 pub use self::hasher::{FactDomain, FactHasher, canonical_f64_key_bits};
+pub use self::scope::MemoScopeStack;
 
 /// 256-bit domain-separated BLAKE3 content address (`FactAddress = (static_node_addr, keypath)`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]

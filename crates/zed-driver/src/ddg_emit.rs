@@ -105,6 +105,7 @@ pub(crate) fn attach_compiled_ddg_certs(
     }
     let pre_cert = if let Some(elab) = staged.elaborated.as_mut() {
         elab.kernel.arena.codec_eval = Some(crate::codec_eval::apply);
+        elab.kernel.arena.dbsp_eval = Some(crate::dbsp_eval::apply);
         let cert = emit_module_ddg_ranks_with_effects(
             &mut elab.module,
             Some(&staged.rec_effects),

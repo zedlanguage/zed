@@ -4,10 +4,12 @@
 //! Zero compiler or kernel dependencies so this module compiles directly into
 //! both Cranelift JIT and the standalone `< 1 MB` `libzed_aot_rt.a` archive.
 
-use zed_rt::{ObjTag, PVecRootBody, RcHeader, RtContext, Word, builtin_atom};
+use zed_num::Int;
+use zed_rt::{ObjTag, PVecRootBody, RcHeader, RtContext, Word, builtin_atom, tag};
 
 use crate::abi_map::AtomTable;
-use crate::rt_shims::{atoms_ref, ctx_mut};
+use crate::rt_arith::int_to_word_with_atom;
+use crate::rt_shims::{atoms_ref, ctx_mut, user_atom_id_of};
 
 enum HoleErr {
     TypeMismatch,
@@ -224,6 +226,82 @@ fn check_unique_pvec_node(c: &RtContext, node: Word, slot: usize) -> Result<(), 
         return Err(HoleErr::OutOfBounds);
     }
     Ok(())
+}
+
+/// Translates `zed_rt::builtin_atom::*` IDs returned by `zed_rt_port_*` into `atoms`.
+#[expect(unsafe_code, reason = "C-ABI port builtin-atom translator")]
+pub(crate) unsafe extern "C" fn zed_jit_translate_port_word(
+    atoms: *const AtomTable,
+    w_tag: u64,
+    w_payload: u64,
+) -> Word {
+    if w_tag != tag::ATOM {
+        // SAFETY: Forwarding non-atom C-ABI Word returned by `zed_rt_port_*`.
+        return unsafe { Word::from_raw_parts(w_tag, w_payload) };
+    }
+    // SAFETY: Caller passes a valid aligned `*const AtomTable` (or null -> DEFAULT_ATOMS).
+    let at = unsafe { atoms_ref(atoms) };
+    let mapped = match w_payload as u32 {
+        builtin_atom::DIV_BY_ZERO => at.div_by_zero,
+        builtin_atom::INT_OVERFLOW => at.int_overflow,
+        builtin_atom::OUT_OF_BOUNDS => at.out_of_bounds,
+        builtin_atom::NOT_FOUND => at.not_found,
+        builtin_atom::STACK_OVERFLOW => at.stack_overflow,
+        builtin_atom::TYPE_MISMATCH => at.type_mismatch,
+        builtin_atom::ALLOC_FAILED => at.alloc_failed,
+        builtin_atom::INVALID_UTF8 => at.invalid_utf8,
+        builtin_atom::ARITY_MISMATCH => at.arity_mismatch,
+        builtin_atom::TIMEOUT => at.timeout,
+        builtin_atom::PERMISSION_DENIED => at.permission_denied,
+        builtin_atom::IO_ERROR | builtin_atom::IO_NOT_A_FILE..=builtin_atom::IO_OTHER => {
+            at.io_error
+        }
+        builtin_atom::REPLAY_MISMATCH => at.replay_mismatch,
+        builtin_atom::INVALID_LIMIT => at.invalid_limit,
+        builtin_atom::OK => at.ok,
+        builtin_atom::FULL => at.full,
+        builtin_atom::BREAKER_OPEN => at.breaker_open,
+        builtin_atom::CONTRACT_MISMATCH => at.contract_mismatch,
+        builtin_atom::COLLISION => at.collision,
+        builtin_atom::NOT_FINITE => at.not_finite,
+        builtin_atom::EMPTY => at.empty,
+        builtin_atom::RATE_LIMITED => at.rate_limited,
+        builtin_atom::PMU_UNAVAILABLE => at.pmu_unavailable,
+        builtin_atom::PMU_MULTIPLEXED => at.pmu_multiplexed,
+        other => other,
+    };
+    Word::atom(mapped)
+}
+
+/// Returns the cardinality/length of any finite collection, string, bytes, or range.
+#[expect(
+    unsafe_code,
+    reason = "C-ABI JIT shim for polymorphic collection/string length"
+)]
+pub(crate) unsafe extern "C" fn zed_jit_len(
+    ctx: *mut RtContext,
+    atoms: *const AtomTable,
+    w_tag: u64,
+    w_payload: u64,
+) -> Word {
+    // SAFETY: JIT caller provides valid `ctx`, `atoms`, and live `word` in `ctx.heap`.
+    unsafe {
+        let word = Word::from_raw_parts(w_tag, w_payload);
+        let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
+            return Word::atom(builtin_atom::TYPE_MISMATCH);
+        };
+        if user_atom_id_of(c, word).is_some() {
+            let _ = c.heap.inc_rc(word);
+            return word;
+        }
+        let Ok(hdr) = c.heap.header(word) else {
+            return Word::atom(at.type_mismatch);
+        };
+        match crate::rt_coll::word_len_u128(c, hdr.tag, hdr.len, word) {
+            Some(n) => int_to_word_with_atom(c, &Int::from(n), at.alloc_failed),
+            None => Word::atom(at.type_mismatch),
+        }
+    }
 }
 
 #[cfg(test)]
