@@ -1,0 +1,297 @@
+//! Proof-witness translation (catalog entries 1–6, explicit `@measure(e)`, and `@fuel(n)`) from checker
+//! verdicts and AST-extracted linear facts into grounded `verify.termination` witnesses.
+//!
+//! Mirrors: crates/zed-stage/src/rec_effects_proof.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{ExprId};
+
+import verify.termination.{
+  AffineMeasure,
+  CombinatorSiteWitness,
+  ExplicitMeasureProof,
+  FuelBoundedProof,
+  LexLevelSpec,
+  LoopWitnessKind,
+  MeasureCallWitness,
+  NumericDescentProof,
+  NumericVariantWitness,
+  OptIntVal,
+  SwapSumSpec,
+  TermCallEdge,
+  TerminationProofWitness,
+};
+
+import zir.arr.{get_int};
+
+import stage.p2_core.arr.{pack_u32_pair};
+
+import stage.p2_core.check_types.{DefTerminationVerdict, IterationOrder, LexRankLevel, LexRankSlot};
+
+import stage.rec_effects_affine.{extract_affine_measure};
+
+import stage.rec_effects_ast.{DeclCertInfo};
+
+import stage.rec_effects_witness.{
+  CallSiteFacts,
+  build_loop_numeric_witness,
+  build_measure_witnesses_for_call,
+};
+
+/// Shared read-only inputs for translating an SCC's proof witness.
+///
+/// Mirrors `ProofBuildCtx`.
+struct ProofBuildCtx {
+  ast: AstArena,
+  decl_info: Map(int, DeclCertInfo),
+  fix_orders: Map(int, IterationOrder),
+  interner: StringInterner,
+  call_facts: Map(int, CallSiteFacts),
+  edge_exprs: [ExprId],
+  slot_floors: Map(int, int),
+}
+
+/// Builds bounded loop witnesses (`#finiteFix`, `#numericVariant`, `#finiteFor`) across SCC [members].
+local build_bounded_loop_witness(ctx: ProofBuildCtx, members: [DefId]) -> TerminationProofWitness | #none {
+  res = loop i {
+    initial .loops: [LoopWitnessKind] = [];
+    initial .ok = true;
+    while i < members.len && ok;
+    def_id = members[i] else #outOfBounds -> DefId(raw: -1);
+    (loops', ok') = match ctx.decl_info.get(def_id.raw) {
+      #notFound -> (loops, ok),
+      info -> {
+        l_step = loop j {
+          initial .ls = loops;
+          initial .lok = true;
+          while j < info.loops.len && lok;
+          match info.loops[j] {
+            #outOfBounds -> {
+              lok' = false;
+            },
+            lsite -> match ctx.fix_orders.get(lsite.expr) {
+              #fix(#lattice) -> {
+                ls' = ls.push(#finiteFix(#invariantJoin(1)));
+              },
+              #fix(#definedness) -> {
+                ls' = ls.push(#finiteFix(#finiteDomain(1)));
+              },
+              _ -> match build_loop_numeric_witness(lsite.var_info) {
+                #none -> {
+                  lok' = false;
+                },
+                (floor_bound, witness) -> {
+                  ls' = ls.push(
+                    #numericVariant(
+                      NumericVariantWitness(initialized: true, not_shadowed: true, floor_bound:, witness:),
+                    ),
+                  );
+                },
+              },
+            },
+          };
+        };
+        if !l_step.lok { (loops, false) } else {
+          l2 = loop j {
+            initial .ls = l_step.ls;
+            while j < info.fors.len;
+            ls' = ls.push(#finiteFor(true));
+          }.ls;
+          (l2, ok)
+        }
+      },
+    };
+  };
+  if res.ok && res.loops.len > 0 then #boundedLoop(res.loops) else #none
+}
+
+/// Translates checker [LexRankLevel]s into `verify.termination.LexLevelSpec` levels.
+local build_lex_witness(
+  member_count: int,
+  levels: [LexRankLevel],
+  local_idx: Map(int, int),
+) -> TerminationProofWitness {
+  def_slot = LexRankSlot(def_id: DefId(raw: -1), param_index: 0, param_name: SymId(raw: 0));
+  out = loop i {
+    initial .ls: [LexLevelSpec] = [];
+    while i < levels.len;
+    ls' = match levels[i] {
+      #outOfBounds -> ls,
+      lvl -> {
+        s0 = lvl.def_params[0] else #outOfBounds -> def_slot;
+        s1 = lvl.def_params[1] else #outOfBounds -> def_slot;
+        if lvl.def_params.len == 2 && s0.def_id.raw == s1.def_id.raw {
+          match local_idx.get(s0.def_id.raw) {
+            #notFound -> ls,
+            m_idx -> ls.push(
+              #swapSum(SwapSumSpec(member_idx: m_idx, param_a: s0.param_index, param_b: s1.param_index)),
+            ),
+          }
+        } else {
+          init_slots = loop _k {
+            initial .sl: [OptIntVal] = [];
+            while _k < member_count;
+            sl' = sl.push(OptIntVal(has: false, val: 0));
+          }.sl;
+          slots = loop j {
+            initial .sl = init_slots;
+            while j < lvl.def_params.len;
+            sl' = match lvl.def_params[j] {
+              #outOfBounds -> sl,
+              slot -> match local_idx.get(slot.def_id.raw) {
+                #notFound -> sl,
+                mi -> if mi >= 0 && mi < sl.len {
+                  sl.set(mi, OptIntVal(has: true, val: slot.param_index)) else #outOfBounds -> []
+                } else { sl },
+              },
+            };
+          }.sl;
+          ls.push(#paramTuple(slots))
+        }
+      },
+    };
+  }.ls;
+  #lexicographicRank(out)
+}
+
+/// Builds grounded explicit `@measure(e)` witness across all intra-SCC call edges.
+local build_explicit_measure_witness(
+  ctx: ProofBuildCtx,
+  members: [DefId],
+  verdicts: [DefTerminationVerdict],
+  call_edges: [TermCallEdge],
+) -> TerminationProofWitness | #none {
+  extracted = loop i {
+    initial .ms: [AffineMeasure] = [];
+    initial .pcs: [int] = [];
+    while i < members.len;
+    def_id = members[i] else #outOfBounds -> DefId(raw: -1);
+    (ms', pcs') = match verdicts[i] {
+      #outOfBounds -> (ms, pcs),
+      v -> match v.ending {
+        #alwaysEnds(#explicitMeasure(me)) -> match ctx.decl_info.get(def_id.raw) {
+          #notFound -> (ms, pcs),
+          info -> match extract_affine_measure(ctx.ast, ctx.interner, me, info.param_names, info.is_method) {
+            #none -> (ms, pcs),
+            aff -> (ms.push(aff), pcs.push(info.param_names.len)),
+          },
+        },
+        _ -> (ms, pcs),
+      },
+    };
+  };
+  if extracted.ms.len != members.len { #none } else {
+    w_res = loop ei {
+      initial .ws: [MeasureCallWitness] = [];
+      initial .ok = true;
+      while ei < call_edges.len && ok;
+      match call_edges[ei] {
+        #outOfBounds -> {
+          ok' = false;
+        },
+        edge -> {
+          ce = get_int(ctx.edge_exprs, ei, -1);
+          match ctx.call_facts.get(ce) {
+            #notFound -> {
+              ok' = false;
+            },
+            facts -> {
+              def_am = AffineMeasure(terms: [], constant: 0);
+              cm = extracted.ms[edge.caller] else #outOfBounds -> def_am;
+              tm = extracted.ms[edge.callee] else #outOfBounds -> def_am;
+              cp = get_int(extracted.pcs, edge.caller, 0);
+              tp = get_int(extracted.pcs, edge.callee, 0);
+              match build_measure_witnesses_for_call(facts, cm, cp, tm, tp) {
+                #none -> {
+                  ok' = false;
+                },
+                (floor, decrease) -> {
+                  ws' = ws.push(MeasureCallWitness(call_edge_idx: ei, floor:, decrease:));
+                },
+              };
+            },
+          };
+        },
+      };
+    };
+    if !w_res.ok { #none } else {
+      #explicitMeasure(ExplicitMeasureProof(member_measures: extracted.ms, call_witnesses: w_res.ws))
+    }
+  }
+}
+
+/// Builds the [TerminationProofWitness] for one SCC, failing closed (`#none`) whenever any member is
+/// `#unproved` or lacks grounded proof evidence.
+///
+/// Mirrors `crates/zed-stage/src/rec_effects_proof.rs::build_proof_witness`.
+build_proof_witness(
+  ctx: ProofBuildCtx,
+  members: [DefId],
+  verdicts: [DefTerminationVerdict],
+  call_edges: [TermCallEdge],
+  local_idx: Map(int, int),
+) -> TerminationProofWitness | #none {
+  if verdicts.len == 0 { #none } else {
+    has_unp = loop i {
+      initial .bad = false;
+      while i < verdicts.len && !bad;
+      is_u = match verdicts[i] {
+        #outOfBounds -> true,
+        v -> match v.ending { #unproved(_) -> true, _ -> false },
+      };
+      if is_u {
+        bad' = true;
+      };
+    }.bad;
+    if has_unp { #none } else {
+      match verdicts[0] {
+        #outOfBounds -> #none,
+        v0 -> match v0.ending {
+          #fuelBounded(fuel, ex_atom) -> {
+            all_match = loop i {
+              initial .ok = true;
+              while i < verdicts.len && ok;
+              same = match verdicts[i] {
+                #outOfBounds -> false,
+                v -> match v.ending { #fuelBounded(f, a) -> f == fuel && a.raw == ex_atom.raw, _ -> false },
+              };
+              if !same {
+                ok' = false;
+              };
+            }.ok;
+            if !all_match { #none } else {
+              aname = match interner_resolve(ctx.interner, ex_atom) { #none -> "fuelExhausted", s -> s };
+              #fuelBounded(FuelBoundedProof(fuel:, exhaust_atom: aname))
+            }
+          },
+          #alwaysEnds(kind) -> match kind {
+            #acyclic -> #acyclic,
+            #structuralDescent(pi, _) -> #structuralDescent(pi),
+            #numericDescent(pi, _, lb) -> {
+              fl = ctx.slot_floors.get(pack_u32_pair(0, pi)) else #notFound -> lb;
+              #numericDescent(NumericDescentProof(member_param: pi, lower_bound: fl))
+            },
+            #finiteCombinator(cnt) -> {
+              n = if cnt > 1 then cnt else 1;
+              sites = loop _k {
+                initial .out: [CombinatorSiteWitness] = [];
+                while _k < n;
+                out' = out.push(CombinatorSiteWitness(is_finite_receiver: true, body_is_total: true));
+              }.out;
+              #finiteCombinator(sites)
+            },
+            #boundedLoop(_, _) -> build_bounded_loop_witness(ctx, members),
+            #lexicographic(lvls) -> build_lex_witness(members.len, lvls, local_idx),
+            #explicitMeasure(_) -> build_explicit_measure_witness(ctx, members, verdicts, call_edges),
+          },
+          #unproved(_) -> #none,
+        },
+      }
+    }
+  }
+}

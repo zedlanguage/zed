@@ -1,0 +1,114 @@
+//! Umbrella entry point for the pure-Zed self-hosting port of `crates/zed-stage` Part 2 (`dag_cycle`,
+//! `pe_barrier`, `interleave`, `fact_wave`, `eval_*`, `residual*`, `pipeline*`, `spec*`, `spec_dedup*`,
+//! `rec_effects*`, `intrinsics_stage*`, `decides*`).
+//!
+//! Kept strictly separate from `stage/lib.zed` (owned by Part 1) so Part 1 and Part 2 merge cleanly with zero
+//! conflicts and zero ambient host capabilities (`PortCaps = []`).
+
+import stage.dag_cycle.{extract_once_cycle_witnesses};
+
+import stage.decides.{decides_proc_hash_tag, decides_verdict_hash_tag};
+
+import stage.decides.bridge.{bridge_lower_theory_expr};
+
+import stage.decides.kernel_exec.{decides_kernel_term_tag};
+
+import stage.decides.norm_chain.{run_monoid_normalizer};
+
+import stage.decides.phase.{verify_decides_dag_ordering};
+
+import stage.decides.registry.{decides_registry_new};
+
+import stage.decides.runner.{run_decides_reflection};
+
+import stage.eval_cache.{pe_cache_new};
+
+import stage.eval_memo.{eval_cached_expr};
+
+import stage.eval_ops.{const_val_mem_bytes};
+
+import stage.eval_r1.{eval_r1_expr};
+
+import stage.eval_r1_table.{pure_fn_table_new};
+
+import stage.eval_r1_call.{classify_atom_param_fit};
+
+import stage.fact_wave.{dom_fact_wave_v1};
+
+import stage.fact_wave.cutoff.{fact_wave_cache_from_wave};
+
+import stage.fact_wave.solve.{run_fact_waves};
+
+import stage.interleave.{dom_interleave_dag_v1};
+
+import stage.interleave.cone_batch.{compute_schedule_digest};
+
+import stage.interleave.driver.{dom_interleave_unit_v1};
+
+import stage.interleave.residual_query.{query_callable_residual};
+
+import stage.interleave.waiter.{interleave_dag_scheduler_new};
+
+import stage.intrinsics_stage.{tier_lowers_intrinsic_natively};
+
+import stage.p2_core.dag_types.{compile_dag_new};
+
+import stage.p2_core.limits.{stage_limits_default};
+
+import stage.pe_barrier.{pe_barrier_scheduler_new};
+
+import stage.pipeline.{pipeline_empty_known, run_staged_pipeline};
+
+import stage.pipeline.queries.{runtime_declarations};
+
+import stage.pipeline.settle.{production_staging_default};
+
+import stage.pipeline_pe.{limit_err_from_reason};
+
+import stage.rec_effects.{publish_external_scc_cert_checked, publish_rec_effects_from_typed};
+
+import stage.rec_effects_affine.{extract_affine_measure};
+
+import stage.rec_effects_ast.{rec_word_bytes};
+
+import stage.rec_effects_guards.{extract_callable_call_facts};
+
+import stage.rec_effects_pub.zir_reverify.{rec_effects_table_empty};
+
+import stage.residual.{build_residual_zir};
+
+import stage.residual_nodes.{const_to_edge_fact};
+
+import stage.spec.{compute_spec_key, default_k_spec};
+
+import stage.spec.solve.{specialize_unit};
+
+import stage.spec_dedup.{compute_canonical_spec_hash, dom_spec_residual};
+
+import stage.spec_dedup.rec_cert.{deduplicate_specializations};
+
+import stage.spec_dedup.rec_cert_proj.{project_termination_proof};
+
+/// Lightweight Part 2 readiness check verifying core Part 2 module constants and constructors.
+///
+/// ## Returns
+/// Sum of core Part 2 configuration invariants (`k_spec + word_bytes + tag lengths`).
+stage_part2_smoke() -> int {
+  _ = compile_dag_new();
+  _ = pe_cache_new();
+  _ = pure_fn_table_new();
+  _ = decides_registry_new();
+  _ = production_staging_default();
+  _ = pipeline_empty_known();
+  _ = rec_effects_table_empty();
+  _ = stage_limits_default();
+  default_k_spec()
+    + rec_word_bytes()
+    + dom_fact_wave_v1().byte_len
+    + dom_spec_residual().byte_len
+    + dom_interleave_dag_v1().byte_len
+    + dom_interleave_unit_v1().byte_len
+    + decides_proc_hash_tag().byte_len
+    + decides_verdict_hash_tag().byte_len
+    + decides_kernel_term_tag().byte_len
+}

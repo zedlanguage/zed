@@ -1,0 +1,457 @@
+//! Transitive call-site specialization engine: Level-1 `(DefId, SpecKey)` memoization, clone spawning, and
+//! `CompileDag` `PeSpecialize` wiring (`design/05-02 §2.10`).
+//!
+//! Mirrors: crates/zed-stage/src/spec/engine.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+
+import syntax.ast.ids.{DeclId};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.eval_r1_table.{PureFnTable};
+
+import stage.p2_core.ast_util.{StageResolvedView, unwrap_decl_id};
+
+import stage.p2_core.check_types.{external_effects_pure, fact_summary_empty};
+
+import stage.p2_core.dag_types.{
+  CompileDag,
+  CompileNodeId,
+  PeSpecializeNode,
+  compile_dag_add_edge,
+  compile_dag_add_node,
+};
+
+import stage.spec.{
+  LiveCalleePair,
+  SpecArg,
+  SpecConfig,
+  SpecFallbackReason,
+  SpecFallbackRecord,
+  SpecId,
+  SpecKey,
+  SpecOutcome,
+  compute_spec_key,
+  spec_arg_is_dynamic,
+  spec_dead_branches_new,
+  spec_key_map_str,
+  spec_mask_is_empty,
+  spec_mask_project,
+};
+
+import stage.spec.const_eval.{SpecBudget, spec_budget_new};
+
+import stage.spec.crypto.{scan_crypto_info};
+
+import stage.spec.engine_types.{
+  ActiveSpecFrame,
+  ResolvedCallEdge,
+  SpecEngineState,
+  check_active_stack,
+  check_caps_and_charge,
+};
+
+import stage.spec.eval.{EvalBodyOut, EvalEnv, eval_specialized_body};
+
+import stage.spec.eval_call.{LiveCallSite};
+
+import stage.spec.mask.{FnParamInfo, collect_unit_fns, compute_spec_masks};
+
+/// Worklist item for iterative specialization spawning.
+local type EngineWork = #popActive | #resolveCall(SpecId | #none, int, CompileNodeId | #none, LiveCallSite);
+
+/// Resolves or spawns a specialization clone for call `(callee_def, raw_args)`.
+local resolve_or_spawn_call(
+  st0: SpecEngineState,
+  callee_def: DefId,
+  raw_args: [SpecArg],
+  work0: [EngineWork],
+) -> (SpecEngineState, [EngineWork], SpecId) {
+  match st0.masks.get(callee_def.raw) {
+    #notFound -> (st0, work0, #base(callee_def)),
+    mask -> if spec_mask_is_empty(mask) { (st0, work0, #base(callee_def)) } else {
+      proj0 = spec_mask_project(mask, raw_args);
+      all_dyn = loop i {
+        initial .ok = true;
+        while i < proj0.len && ok;
+        if !spec_arg_is_dynamic(proj0[i] else #outOfBounds -> #dynamic) {
+          ok' = false;
+        };
+      }.ok;
+      if all_dyn { (st0, work0, #base(callee_def)) } else {
+        k0 = compute_spec_key(callee_def, proj0, st0.env.interner);
+        match st0.key_to_spec.get(spec_key_map_str(k0)) {
+          #notFound -> {
+            (st1, proj1, k1, widened, active_hit) = check_active_stack(st0, callee_def, proj0, k0);
+            match active_hit {
+              #none -> {
+                (st2, fb_opt) = check_caps_and_charge(st1, callee_def, proj1);
+                match fb_opt {
+                  #none -> spawn_clone(st2, callee_def, k1, proj1, widened, work0),
+                  reason -> (
+                    st2 with { fallbacks = st2.fallbacks.push(SpecFallbackRecord(def: callee_def, reason:)) },
+                    work0,
+                    #base(callee_def),
+                  ),
+                }
+              },
+              sid -> (st1, work0, sid),
+            }
+          },
+          existing -> (st0, work0, existing),
+        }
+      }
+    },
+  }
+}
+
+/// Records an aborted clone fallback after `eval_specialized_body` hits a resource limit.
+local record_limit_fallback_clone(
+  st0: SpecEngineState,
+  dag1: CompileDag,
+  b1: SpecBudget,
+  spec_id: SpecId,
+  callee_def: DefId,
+  key: SpecKey,
+  dag_node: CompileNodeId,
+  proj: [SpecArg],
+  widened: [int],
+  khex: Utf8String,
+  reason: SpecFallbackReason,
+) -> SpecEngineState {
+  empty_edges: [ResolvedCallEdge] = [];
+  st0 with {
+    dag = dag1,
+    budget = b1,
+    fallbacks = st0.fallbacks.push(SpecFallbackRecord(def: callee_def, reason:)),
+    key_to_spec = st0.key_to_spec.set(khex, #base(callee_def)),
+    specs = st0.specs.push(
+      SpecOutcome(
+        id: spec_id,
+        def: callee_def,
+        key:,
+        dag_node:,
+        projected_args: proj,
+        dead_branches: spec_dead_branches_new(),
+        live_callees: [],
+        effects: external_effects_pure(),
+        facts: fact_summary_empty(),
+        widened_params: widened,
+        knot_tied: false,
+      ),
+    ),
+    spec_sanitizers = st0.spec_sanitizers.push(false),
+    spec_call_edges = st0.spec_call_edges.push(empty_edges),
+  }
+}
+
+/// Commits a successful specialized body evaluation into [st0] and schedules its live callees.
+local commit_spawned_clone(
+  st0: SpecEngineState,
+  dag1: CompileDag,
+  b1: SpecBudget,
+  spec_id: SpecId,
+  callee_def: DefId,
+  key: SpecKey,
+  dag_node: CompileNodeId,
+  proj: [SpecArg],
+  widened: [int],
+  khex: Utf8String,
+  body_out: EvalBodyOut,
+  work0: [EngineWork],
+) -> (SpecEngineState, [EngineWork], SpecId) {
+  cnt_prev = st0.clone_counts.get(callee_def.raw) else #notFound -> 0;
+  empty_edges: [ResolvedCallEdge] = [];
+  outcome = SpecOutcome(
+    id: spec_id,
+    def: callee_def,
+    key:,
+    dag_node:,
+    projected_args: proj,
+    dead_branches: body_out.dead_branches,
+    live_callees: [],
+    effects: body_out.direct_effects,
+    facts: body_out.direct_facts,
+    widened_params: widened,
+    knot_tied: false,
+  );
+  st1 = st0 with {
+    dag = dag1,
+    budget = b1,
+    clone_counts = st0.clone_counts.set(callee_def.raw, cnt_prev + 1),
+    spec_nodes_spawned = st0.spec_nodes_spawned + 1,
+    key_to_spec = st0.key_to_spec.set(khex, spec_id),
+    specs = st0.specs.push(outcome),
+    spec_sanitizers = st0.spec_sanitizers.push(body_out.is_sanitizer),
+    spec_call_edges = st0.spec_call_edges.push(empty_edges),
+    active_stack = st0.active_stack.push(
+      ActiveSpecFrame(def: callee_def, key_hex: khex, args: proj, spec_id:),
+    ),
+  };
+  w1 = loop {
+    initial i = body_out.live_calls.len - 1;
+    initial .w = work0.push(#popActive);
+    while i >= 0;
+    w' = match body_out.live_calls[i] {
+      #outOfBounds -> w,
+      call -> w.push(#resolveCall(spec_id, -1, dag_node, call)),
+    };
+    i' = i - 1;
+  }.w;
+  (st1, w1, spec_id)
+}
+
+/// Spawns one `PeSpecialize` DAG node and evaluates its specialized body iteratively.
+local spawn_clone(
+  st0: SpecEngineState,
+  callee_def: DefId,
+  key: SpecKey,
+  proj: [SpecArg],
+  widened: [int],
+  work0: [EngineWork],
+) -> (SpecEngineState, [EngineWork], SpecId) {
+  match st0.env.fn_by_def.get(callee_def.raw) {
+    #notFound -> (st0, work0, #base(callee_def)),
+    fi -> {
+      def_fi = FnParamInfo(def: DefId(raw: 0), decl: 0, body: -1, param_defs: [], param_names: []);
+      info = st0.env.fns[fi] else #outOfBounds -> def_fi;
+      spec_id: SpecId = #clone(st0.specs.len);
+      sp = match arena_decl_span(st0.env.ast, info.decl) { #none -> span_synthetic(), s -> s };
+      (dag1, dag_node) = compile_dag_add_node(
+        st0.dag,
+        #peSpecialize(PeSpecializeNode(def: callee_def, spec_key: key.args_hash)),
+        "spec_clone",
+        sp,
+      );
+      khex = spec_key_map_str(key);
+      raw_decl = match st0.raw_decls.get(callee_def.raw) { #notFound -> #none, d -> d };
+      (b1, body_out) = eval_specialized_body(
+        st0.env,
+        raw_decl,
+        info,
+        proj,
+        info.body,
+        st0.env_consts,
+        st0.budget,
+      );
+      match body_out.limit_hit {
+        #none -> commit_spawned_clone(
+          st0,
+          dag1,
+          b1,
+          spec_id,
+          callee_def,
+          key,
+          dag_node,
+          proj,
+          widened,
+          khex,
+          body_out,
+          work0,
+        ),
+        reason -> (
+          record_limit_fallback_clone(
+            st0,
+            dag1,
+            b1,
+            spec_id,
+            callee_def,
+            key,
+            dag_node,
+            proj,
+            widened,
+            khex,
+            reason,
+          ),
+          work0,
+          #base(callee_def),
+        ),
+      }
+    },
+  }
+}
+
+/// Seeds initial top-level call sites into the worklist from [top_decls].
+local seed_top_level_work(st0: SpecEngineState, top_decls: [DeclId]) -> [EngineWork] = loop {
+  initial i = top_decls.len - 1;
+  initial .wk: [EngineWork] = [];
+  while i >= 0;
+  raw_id = top_decls[i] else #outOfBounds -> -1;
+  inner = unwrap_decl_id(st0.env.ast, raw_id);
+  root_e = match arena_decl(st0.env.ast, inner) {
+    #bind(b) -> b.value,
+    #expr(e) -> e,
+    #push(p) -> p.value,
+    _ -> -1,
+  };
+  if root_e >= 0 {
+    (_, bout) = eval_specialized_body(st0.env, raw_id, #none, [], root_e, st0.env_consts, st0.budget);
+    wk' = loop {
+      initial j = bout.live_calls.len - 1;
+      initial .w = wk;
+      while j >= 0;
+      w' = match bout.live_calls[j] {
+        #outOfBounds -> w,
+        call -> w.push(#resolveCall(#none, -1, #none, call)),
+      };
+      j' = j - 1;
+    }.w;
+  };
+  i' = i - 1;
+}.wk;
+
+/// Initializes and executes the specialization worklist over [top_decls], returning [SpecEngineState] ready
+/// for `stage.spec.solve`.
+run_spec_engine(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: StageResolvedView,
+  binders: Map(int, DefId),
+  known_consts: Map(int, ConstVal),
+  pure_fns: PureFnTable,
+  interner: StringInterner,
+  dag0: CompileDag,
+  config: SpecConfig,
+) -> SpecEngineState {
+  (fns, fn_by_def) = collect_unit_fns(ast, top_decls, resolved, binders);
+  masks = compute_spec_masks(ast, top_decls, resolved, binders);
+  crypto = scan_crypto_info(ast, top_decls, resolved, interner, binders);
+  raw_decls = loop i {
+    initial .m: Map(int, DeclId) = Map();
+    while i < top_decls.len;
+    rid = top_decls[i] else #outOfBounds -> -1;
+    inner = unwrap_decl_id(ast, rid);
+    m' = match resolved.decl_defs.get(inner) { #notFound -> m, d -> m.set(d.raw, rid) };
+  }.m;
+  empty_bd: [EvalBodyOut | #none] = loop _i {
+    initial .out: [EvalBodyOut | #none] = [];
+    while _i < fns.len;
+    out' = out.push(#none);
+  }.out;
+  empty_bl: [[ResolvedCallEdge]] = loop _i {
+    initial .out: [[ResolvedCallEdge]] = [];
+    while _i < fns.len;
+    e: [ResolvedCallEdge] = [];
+    out' = out.push(e);
+  }.out;
+  st0 = SpecEngineState(
+    env: EvalEnv(ast:, resolved:, pure_fns:, interner:, fns:, fn_by_def:, crypto:),
+    raw_decls:,
+    masks:,
+    dag: dag0,
+    config:,
+    budget: spec_budget_new(config.limits),
+    env_consts: known_consts,
+    specs: [],
+    spec_sanitizers: [],
+    spec_call_edges: [],
+    key_to_spec: Map(),
+    clone_counts: Map(),
+    callsite_targets: Map(),
+    base_direct: empty_bd,
+    base_live_callees: empty_bl,
+    active_stack: [],
+    fallbacks: [],
+    spec_nodes_spawned: 0,
+  );
+  drain_engine_worklist(st0, seed_top_level_work(st0, top_decls))
+}
+
+/// Drains the specialization worklist iteratively, wiring `DynamicDemand` edges into `st.dag`.
+local drain_engine_worklist(st0: SpecEngineState, wk0: [EngineWork]) -> SpecEngineState {
+  loop {
+    initial .st = st0;
+    initial wk = wk0;
+    while wk.len > 0;
+    match wk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, item) -> match item {
+        #popActive -> {
+          (as1, _) = st.active_stack.pop()
+            else #empty -> (
+              [],
+              ActiveSpecFrame(def: DefId(raw: 0), key_hex: "", args: [], spec_id: #clone(0)),
+            );
+          st' = st with { active_stack = as1 };
+          wk' = rest;
+        },
+        #resolveCall(caller_spec, caller_fn, caller_dag, call) -> {
+          (st1, wk1, target) = resolve_or_spawn_call(st, call.callee_def, call.args, rest);
+          edge = ResolvedCallEdge(
+            call_expr: call.call_expr,
+            target:,
+            unpruned: call.unpruned,
+            has_param_arg: call.has_param_arg,
+            has_opaque_cb_arg: call.has_opaque_cb_arg,
+            live_cb_effects: call.live_cb_effects,
+            live_cb_facts: call.live_cb_facts,
+          );
+          st2 = st1 with { callsite_targets = st1.callsite_targets.set(call.call_expr, target) };
+          st' = record_resolved_edge(st2, caller_spec, caller_fn, caller_dag, edge);
+          wk' = wk1;
+        },
+      },
+    };
+  }.st
+}
+
+/// Records resolved call edge on the owning clone or base function and wires `DynamicDemand` on `st.dag`.
+local record_resolved_edge(
+  st: SpecEngineState,
+  caller_spec: SpecId | #none,
+  caller_fn: int,
+  caller_dag: CompileNodeId | #none,
+  edge: ResolvedCallEdge,
+) -> SpecEngineState {
+  match caller_spec {
+    #clone(ci) -> {
+      specs1: [SpecOutcome] = match st.specs[ci] {
+        #outOfBounds -> st.specs,
+        sp -> st.specs.set(
+          ci,
+          sp with {
+            live_callees = sp.live_callees.push(
+              LiveCalleePair(call_expr: edge.call_expr, target: edge.target),
+            ),
+          },
+        )
+          else #outOfBounds -> [],
+      };
+      e_l: [ResolvedCallEdge] = [];
+      cedges = (st.spec_call_edges[ci] else #outOfBounds -> e_l).push(edge);
+      ce1 = if ci >= 0 && ci < st.spec_call_edges.len {
+        st.spec_call_edges.set(ci, cedges) else #outOfBounds -> []
+      } else { st.spec_call_edges };
+      dag1 = match caller_dag {
+        #none -> st.dag,
+        p_dag -> match edge.target {
+          #clone(ti) -> match specs1[ti] {
+            #outOfBounds -> st.dag,
+            t_sp -> if t_sp.dag_node.raw != p_dag.raw then compile_dag_add_edge(
+              st.dag,
+              t_sp.dag_node,
+              p_dag,
+              #dynamicDemand,
+            ) else st.dag,
+          },
+          _ -> st.dag,
+        },
+      };
+      st with { specs = specs1, spec_call_edges = ce1, dag = dag1 }
+    },
+    _ -> if caller_fn >= 0 && caller_fn < st.base_live_callees.len {
+      e_l: [ResolvedCallEdge] = [];
+      cur = (st.base_live_callees[caller_fn] else #outOfBounds -> e_l).push(edge);
+      st with { base_live_callees = st.base_live_callees.set(caller_fn, cur) else #outOfBounds -> [] }
+    } else { st },
+  }
+}

@@ -1,0 +1,221 @@
+//! PE binding evaluation, `GuardSelect` static dead-arm pruning, and specialization wiring helpers for the
+//! interleaved compilation pipeline (`design/05-02 §2.3–§2.5`).
+//!
+//! Mirrors: crates/zed-stage/src/pipeline_pe.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.eval_cache.{PeCache, PeEvalOutcome, ResidualReason};
+
+import stage.eval_memo.{eval_cached_expr};
+
+import stage.eval_r1_table.{PureFnTable};
+
+import stage.p2_core.ast_util.{StageResolvedView};
+
+import stage.p2_core.check_types.{KnownFacts};
+
+import stage.p2_core.dag_types.{CompileDag, CompileNodeId, CycleWitness};
+
+import stage.p2_core.limits.{StageError, StageLimits};
+
+import stage.pe_barrier.{PeOutcome, PePrunedArms};
+
+import stage.spec.{SpecConfig, SpecializedUnit, spec_config_default, specialized_unit_empty};
+
+import stage.spec.solve.{specialize_unit_with_config};
+
+/// Converts a resource-exhaustion [ResidualReason] into an explicit [StageError], or `#none` otherwise.
+///
+/// Mirrors `stage_guard::limit_err_from_reason`.
+limit_err_from_reason(reason: ResidualReason, limits: StageLimits) -> StageError | #none = match reason {
+  #workLimitExceeded -> #workLimitExceeded(limits.work_limit),
+  #memoryLimitExceeded -> #memoryLimitExceeded(limits.mem_limit_bytes),
+  _ -> #none,
+};
+
+/// Result of evaluating a top-level constant binding PE node in the interleaved pipeline.
+struct BindPeEvalResult {
+  known: KnownFacts,
+  cache: PeCache,
+  outcome: PeOutcome,
+  limit_err: StageError | #none,
+}
+
+/// Evaluates top-level binding declaration [decl] via content-addressed [cache0] and updates [known0].
+///
+/// Mirrors `InterleavedExecutor::eval_bind_pe`.
+eval_bind_pe_node(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  known0: KnownFacts,
+  active_pure_fns: PureFnTable,
+  limits: StageLimits,
+  cache0: PeCache,
+  decl: DeclId,
+  def_opt: DefId | #none,
+) -> BindPeEvalResult {
+  match arena_decl(ast, decl) {
+    #bind(b) -> {
+      (cache1, eval_out) = eval_cached_expr(
+        ast,
+        resolved,
+        interner,
+        known0,
+        active_pure_fns,
+        limits,
+        cache0,
+        b.value,
+      );
+      match eval_out {
+        #evaluated(val) -> {
+          ce1 = known0.const_exprs.set(b.value, val);
+          cd1 = match def_opt { #none -> known0.const_defs, d -> known0.const_defs.set(d.raw, val) };
+          BindPeEvalResult(
+            known: KnownFacts(const_defs: cd1, const_exprs: ce1),
+            cache: cache1,
+            outcome: #evaluated(val),
+            limit_err: #none,
+          )
+        },
+        #residualized(reason) -> BindPeEvalResult(
+          known: known0,
+          cache: cache1,
+          outcome: #residualized,
+          limit_err: limit_err_from_reason(reason, limits),
+        ),
+      }
+    },
+    _ -> BindPeEvalResult(known: known0, cache: cache0, outcome: #residualized, limit_err: #none),
+  }
+}
+
+/// Result of evaluating a `GuardSelect` PE node for an `if` expression.
+struct GuardPeEvalResult {
+  known: KnownFacts,
+  cache: PeCache,
+  outcome: PeOutcome,
+  pruned_dead_expr: ExprId | #none,
+  limit_err: StageError | #none,
+}
+
+/// Evaluates `if` guard condition [if_expr] at compile time, pruning the unreachable branch node before
+/// checking (`design/05-02 §2.5`).
+///
+/// Mirrors `InterleavedExecutor::try_eval_guard_const`.
+eval_guard_pe_node(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  known0: KnownFacts,
+  active_pure_fns: PureFnTable,
+  limits: StageLimits,
+  cache0: PeCache,
+  if_expr: ExprId,
+  then_node: CompileNodeId | #none,
+  else_node: CompileNodeId | #none,
+) -> GuardPeEvalResult {
+  match arena_expr(ast, if_expr) {
+    #if(ife) -> {
+      (cache1, eval_out) = eval_cached_expr(
+        ast,
+        resolved,
+        interner,
+        known0,
+        active_pure_fns,
+        limits,
+        cache0,
+        ife.cond,
+      );
+      match eval_out {
+        #evaluated(#bool(take_then)) -> {
+          k1 = known0 with { const_exprs = known0.const_exprs.set(ife.cond, #bool(take_then)) };
+          pruned_nodes = if take_then { match else_node { #none -> [], n -> [n] } } else {
+            match then_node { #none -> [], n -> [n] }
+          };
+          dead_e = if take_then then ife.else_branch else ife.then_branch;
+          GuardPeEvalResult(
+            known: k1,
+            cache: cache1,
+            outcome: #prunedArms(PePrunedArms(value: #bool(take_then), pruned: pruned_nodes)),
+            pruned_dead_expr: dead_e,
+            limit_err: #none,
+          )
+        },
+        #residualized(reason) -> match limit_err_from_reason(reason, limits) {
+          #none -> GuardPeEvalResult(
+            known: known0,
+            cache: cache1,
+            outcome: #residualized,
+            pruned_dead_expr: #none,
+            limit_err: #none,
+          ),
+          err -> GuardPeEvalResult(
+            known: known0,
+            cache: cache1,
+            outcome: #poisoned,
+            pruned_dead_expr: #none,
+            limit_err: err,
+          ),
+        },
+        _ -> GuardPeEvalResult(
+          known: known0,
+          cache: cache1,
+          outcome: #residualized,
+          pruned_dead_expr: #none,
+          limit_err: #none,
+        ),
+      }
+    },
+    _ -> GuardPeEvalResult(
+      known: known0,
+      cache: cache0,
+      outcome: #residualized,
+      pruned_dead_expr: #none,
+      limit_err: #none,
+    ),
+  }
+}
+
+/// Runs unit call-site specialization if zero Wait-SCC cycles were refused; otherwise records refused cycles
+/// fail-closed on [SpecializedUnit].
+///
+/// Mirrors `crates/zed-stage/src/pipeline_pe.rs::run_unit_specialization`.
+run_unit_specialization(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: StageResolvedView,
+  binders: Map(int, DefId),
+  known: KnownFacts,
+  pure_fns: PureFnTable,
+  interner: StringInterner,
+  dag: CompileDag,
+  refused_cycles: [CycleWitness],
+  limits: StageLimits,
+) -> (CompileDag, SpecializedUnit) {
+  if refused_cycles.len > 0 {
+    (dag, specialized_unit_empty() with { self_ref_cycles = refused_cycles })
+  } else {
+    cfg: SpecConfig = spec_config_default() with { limits = limits };
+    specialize_unit_with_config(
+      ast,
+      top_decls,
+      resolved,
+      binders,
+      known.const_defs,
+      pure_fns,
+      interner,
+      dag,
+      cfg,
+    )
+  }
+}

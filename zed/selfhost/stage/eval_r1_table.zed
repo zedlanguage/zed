@@ -1,0 +1,119 @@
+//! Pure function table ([PureFnTable]) and metered evaluation budget ([EvalBudget]) for `stage.eval_r1`.
+//!
+//! Mirrors: crates/zed-stage/src/eval_r1.rs (`PureFnTable`, `EvalBudget`).
+
+import intern.interner.{SymId};
+
+import num.int.{DEFAULT_POW_MAX_BITS};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import zir.facts.{Purity};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.eval_cache.{ResidualReason};
+
+import stage.p2_core.ast_util.{StageResolvedView, is_expr_syntactically_pure, unwrap_decl_id};
+
+import stage.p2_core.limits.{StageLimits};
+
+/// Pure function entry `(decl_id, param_names, body_expr)` stored in [PureFnTable].
+struct PureFnEntry { decl_id: DeclId, param_names: [SymId], body: ExprId }
+
+/// Pure function table indexed by `DefId.raw` for compile-time call unfolding.
+///
+/// Mirrors `PureFnTable`.
+struct PureFnTable {
+  funcs: Map(int, PureFnEntry),
+  purity: Map(int, Purity),
+  settled_zero_arg: Map(int, ConstVal),
+}
+
+/// Creates an empty [PureFnTable].
+pure_fn_table_new() -> PureFnTable = PureFnTable(funcs: Map(), purity: Map(), settled_zero_arg: Map());
+
+/// Registers a top-level callable declaration [decl_id] into [tbl] if its body is syntactically pure.
+///
+/// Mirrors `PureFnTable::register_decl`.
+pure_fn_table_register_decl(
+  tbl: PureFnTable,
+  ast: AstArena,
+  resolved: StageResolvedView,
+  decl_id: DeclId,
+) -> PureFnTable {
+  cur = unwrap_decl_id(ast, decl_id);
+  match resolved.decl_defs.get(cur) {
+    #notFound -> tbl,
+    def_id -> match arena_decl(ast, cur) {
+      #function(f) -> {
+        body_pure = is_expr_syntactically_pure(ast, f.body);
+        defs_pure = loop i {
+          initial .ok = body_pure;
+          while i < f.params.len && ok;
+          p_ok = match f.params[i] {
+            #outOfBounds -> true,
+            p -> match p.default { #none -> true, d -> is_expr_syntactically_pure(ast, d) },
+          };
+          if !p_ok {
+            ok' = false;
+          };
+        }.ok;
+        p_grade: Purity = if defs_pure then #pure else #impure;
+        pnames = loop i {
+          initial .out: [SymId] = [];
+          while i < f.params.len;
+          out' = match f.params[i] { #outOfBounds -> out, p -> out.push(p.name) };
+        }.out;
+        tbl with {
+          purity = tbl.purity.set(def_id.raw, p_grade),
+          funcs = if defs_pure then tbl.funcs.set(
+            def_id.raw,
+            PureFnEntry(decl_id: cur, param_names: pnames, body: f.body),
+          ) else tbl.funcs,
+        }
+      },
+      #method(_) -> tbl with { purity = tbl.purity.set(def_id.raw, #impure) },
+      _ -> tbl,
+    },
+  }
+}
+
+/// Metered evaluation budget enforcing `(StageLimits.work_limit, StageLimits.mem_limit_bytes)`.
+struct EvalBudget { steps_used: int, work_limit: int, mem_used: int, mem_limit: int }
+
+/// Creates a fresh [EvalBudget] from [limits].
+eval_budget_new(limits: StageLimits) -> EvalBudget = EvalBudget(
+  steps_used: 0,
+  work_limit: limits.work_limit,
+  mem_used: 0,
+  mem_limit: limits.mem_limit_bytes,
+);
+
+/// Charges one abstract evaluation step against [b].
+eval_budget_tick(b: EvalBudget) -> #ok(EvalBudget) | #err(ResidualReason) {
+  next = b.steps_used + 1;
+  if next > b.work_limit then #err(#workLimitExceeded) else #ok(b with { steps_used = next })
+}
+
+/// Charges [bytes] against [b].
+eval_budget_charge(b: EvalBudget, bytes: int) -> #ok(EvalBudget) | #err(ResidualReason) {
+  next = b.mem_used + bytes;
+  if next > b.mem_limit then #err(#memoryLimitExceeded) else #ok(b with { mem_used = next })
+}
+
+/// Releases [bytes] from [b].
+eval_budget_release(b: EvalBudget, bytes: int) -> EvalBudget {
+  rem = b.mem_used - bytes;
+  b with { mem_used = if rem < 0 then 0 else rem }
+}
+
+/// Computes remaining maximum exponent bit budget from [b].
+eval_budget_max_pow_bits(b: EvalBudget) -> int {
+  rem = b.mem_limit - b.mem_used;
+  payload = if rem > 16 then rem - 16 else 0;
+  bits = payload * 8;
+  if bits < DEFAULT_POW_MAX_BITS then bits else DEFAULT_POW_MAX_BITS
+}

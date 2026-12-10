@@ -1,0 +1,363 @@
+//! Metered, strictly iterative partial expression evaluator for call-site specialization (`StageLimits(W, M)`
+//! enforced deterministically).
+//!
+//! Mirrors: crates/zed-stage/src/spec/const_eval.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import num.int.{DEFAULT_POW_MAX_BITS};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.eval_ops.{apply_binary, apply_unary, const_val_mem_bytes, parse_int_const};
+
+import stage.eval_r1_table.{PureFnTable};
+
+import stage.p2_core.ast_util.{StageResolvedView, unescape_string_lit_str};
+
+import stage.p2_core.limits.{StageLimits};
+
+import stage.spec.{SpecFallbackReason};
+
+import stage.spec.mask.{FnParamInfo, match_arg_param_slot, resolve_direct_fn};
+
+/// Deterministic work and memory meter shared across a specialization pass.
+///
+/// Mirrors `SpecBudget`.
+struct SpecBudget { work_used: int, mem_used: int, limits: StageLimits }
+
+/// Creates a fresh [SpecBudget] bound to [limits].
+spec_budget_new(limits: StageLimits) -> SpecBudget = SpecBudget(work_used: 0, mem_used: 0, limits:);
+
+/// Charges [steps] against `b.limits.work_limit`.
+spec_budget_tick(b: SpecBudget, steps: int) -> #ok(SpecBudget) | #err(SpecFallbackReason) {
+  nw = b.work_used + steps;
+  if nw > b.limits.work_limit then #err(#workLimitExceeded) else #ok(b with { work_used = nw })
+}
+
+/// Charges [bytes] against `b.limits.mem_limit_bytes`.
+spec_budget_charge_bytes(b: SpecBudget, bytes: int) -> #ok(SpecBudget) | #err(SpecFallbackReason) {
+  nm = b.mem_used + bytes;
+  if nm > b.limits.mem_limit_bytes then #err(#memoryLimitExceeded) else #ok(b with { mem_used = nm })
+}
+
+/// Outcome of partially evaluating an expression under specialized bindings.
+///
+/// Mirrors `SpecEval`.
+type SpecEval = #constVal(ConstVal) | #dynamic | #limitExceeded(SpecFallbackReason);
+
+/// Explicit iterative step instruction for `eval_spec_expr`.
+local type SpecEvalStep = #enter(ExprId)
+  | #unary(UnaryOp)
+  | #binary(BinOp)
+  | #shortLhs(BinOp, ExprId)
+  | #ifCond(ExprId, ExprId | #none)
+  | #enterPureCall(int, [int])
+  | #popOverlay(int);
+
+/// Read-only context for `eval_spec_expr`.
+struct ConstEvalCtx {
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  pure_fns: PureFnTable,
+  fns: [FnParamInfo],
+  fn_by_def: Map(int, int),
+}
+
+/// Looks up [def_id] in overlay bindings first, then `env_consts`.
+local lookup_spec_const(
+  env_consts: Map(int, ConstVal),
+  overlay: [(DefId, ConstVal)],
+  def_id: DefId,
+) -> ConstVal | #none {
+  ov_hit = loop {
+    initial i = overlay.len - 1;
+    initial .found: ConstVal | #none = #none;
+    while i >= 0 && match found { #none -> true, _ -> false };
+    (d, v) = overlay[i] else #outOfBounds -> (DefId(raw: -1), #unit);
+    if d.raw == def_id.raw {
+      found' = v;
+    };
+    i' = i - 1;
+  }.found;
+  match ov_hit { #none -> match env_consts.get(def_id.raw) { #notFound -> #none, v -> v }, v -> v }
+}
+
+/// Evaluates [root] iteratively against `env_consts` and pure unit callees, strictly metered by [budget0].
+///
+/// Mirrors `crates/zed-stage/src/spec/const_eval.rs::eval_spec_expr`.
+eval_spec_expr(ctx: ConstEvalCtx, env_consts: Map(int, ConstVal), budget0: SpecBudget, root: ExprId) -> (
+  SpecBudget,
+  SpecEval,
+) {
+  res = loop {
+    initial .b = budget0;
+    initial work: [SpecEvalStep] = [#enter(root)];
+    initial .vals: [ConstVal] = [];
+    initial overlay: [(DefId, ConstVal)] = [];
+    initial .stop: SpecEval | #none = #none;
+    while work.len > 0 && match stop { #none -> true, _ -> false };
+    match spec_budget_tick(b, 1) {
+      #err(r) -> {
+        stop' = #limitExceeded(r);
+      },
+      #ok(b1) -> {
+        (w_rest, step) = work.pop() else #empty -> ([], #popOverlay(0));
+        match step_spec_eval(ctx, env_consts, step, w_rest, vals, overlay, b1) {
+          #cont(w2, v2, ov2, b2) -> {
+            work' = w2;
+            vals' = v2;
+            overlay' = ov2;
+            b' = b2;
+          },
+          #halt(ev, b2) -> {
+            b' = b2;
+            stop' = ev;
+          },
+        };
+      },
+    };
+  };
+  match res.stop {
+    #none -> match res.vals.pop() { #empty -> (res.b, #dynamic), (_, v) -> (res.b, #constVal(v)) },
+    ev -> (res.b, ev),
+  }
+}
+
+/// Result of executing one step in `eval_spec_expr`.
+local type StepOut = #cont([SpecEvalStep], [ConstVal], [(DefId, ConstVal)], SpecBudget)
+  | #halt(SpecEval, SpecBudget);
+
+/// Executes one [SpecEvalStep].
+local step_spec_eval(
+  ctx: ConstEvalCtx,
+  env_consts: Map(int, ConstVal),
+  step: SpecEvalStep,
+  work: [SpecEvalStep],
+  vals: [ConstVal],
+  overlay: [(DefId, ConstVal)],
+  b: SpecBudget,
+) -> StepOut {
+  match step {
+    #enter(eid) -> enter_spec_expr(ctx, env_consts, overlay, eid, work, vals, b),
+    #popOverlay(mark) -> {
+      ov1 = loop {
+        initial .o = overlay;
+        while o.len > mark;
+        (o_n, _) = o.pop() else #empty -> ([], (DefId(raw: -1), #unit));
+        o' = o_n;
+      }.o;
+      #cont(work, vals, ov1, b)
+    },
+    #enterPureCall(fi, slots) -> {
+      if vals.len < slots.len { #halt(#dynamic, b) } else {
+        popped = loop k {
+          initial .vs = vals;
+          initial .rev: [ConstVal] = [];
+          while k < slots.len;
+          (vs1, v) = vs.pop() else #empty -> ([], #unit);
+          vs' = vs1;
+          rev' = rev.push(v);
+        };
+        def_fi: FnParamInfo = FnParamInfo(
+          def: DefId(raw: 0),
+          decl: 0,
+          body: -1,
+          param_defs: [],
+          param_names: [],
+        );
+        info = ctx.fns[fi] else #outOfBounds -> def_fi;
+        mark = overlay.len;
+        ov1 = loop k {
+          initial .o = overlay;
+          while k < slots.len;
+          slot = slots[k] else #outOfBounds -> -1;
+          pd = info.param_defs[slot] else #outOfBounds -> -1;
+          v = popped.rev[slots.len - 1 - k] else #outOfBounds -> #unit;
+          o' = if pd >= 0 then o.push((DefId(raw: pd), v)) else o;
+        }.o;
+        #cont(work.push(#popOverlay(mark)).push(#enter(info.body)), popped.vs, ov1, b)
+      }
+    },
+    other -> apply_val_step(other, work, vals, overlay, b),
+  }
+}
+
+/// Applies unary, binary, short-circuit, or conditional step on top of [vals].
+local apply_val_step(
+  step: SpecEvalStep,
+  work: [SpecEvalStep],
+  vals: [ConstVal],
+  overlay: [(DefId, ConstVal)],
+  b: SpecBudget,
+) -> StepOut {
+  match vals.pop() {
+    #empty -> #halt(#dynamic, b),
+    (v_rest, top) -> match step {
+      #unary(op) -> match apply_unary(op, top) {
+        #err(_) -> #halt(#dynamic, b),
+        #ok(out) -> match spec_budget_charge_bytes(b, const_val_mem_bytes(out)) {
+          #err(r) -> #halt(#limitExceeded(r), b),
+          #ok(b1) -> #cont(work, v_rest.push(out), overlay, b1),
+        },
+      },
+      #binary(op) -> match v_rest.pop() {
+        #empty -> #halt(#dynamic, b),
+        (v_rest2, lhs) -> match apply_binary(op, lhs, top, DEFAULT_POW_MAX_BITS) {
+          #err(_) -> #halt(#dynamic, b),
+          #ok(out) -> match spec_budget_charge_bytes(b, const_val_mem_bytes(out)) {
+            #err(r) -> #halt(#limitExceeded(r), b),
+            #ok(b1) -> #cont(work, v_rest2.push(out), overlay, b1),
+          },
+        },
+      },
+      #shortLhs(op, rhs) -> match top {
+        #bool(bv) -> if op == #and && !bv { #cont(work, v_rest.push(#bool(false)), overlay, b) } else if op
+          == #or
+          && bv { #cont(work, v_rest.push(#bool(true)), overlay, b) } else {
+          #cont(work.push(#enter(rhs)), v_rest, overlay, b)
+        },
+        _ -> #halt(#dynamic, b),
+      },
+      #ifCond(tb, eb) -> match top {
+        #bool(bv) -> if bv { #cont(work.push(#enter(tb)), v_rest, overlay, b) } else {
+          match eb {
+            #none -> #cont(work, v_rest.push(#unit), overlay, b),
+            e -> #cont(work.push(#enter(e)), v_rest, overlay, b),
+          }
+        },
+        _ -> #halt(#dynamic, b),
+      },
+      _ -> #halt(#dynamic, b),
+    },
+  }
+}
+
+/// Enters AST expression [eid] for `eval_spec_expr`.
+local enter_spec_expr(
+  ctx: ConstEvalCtx,
+  env_consts: Map(int, ConstVal),
+  overlay: [(DefId, ConstVal)],
+  eid: ExprId,
+  work: [SpecEvalStep],
+  vals: [ConstVal],
+  b: SpecBudget,
+) -> StepOut {
+  match arena_expr(ctx.ast, eid) {
+    #bool(bv) -> #cont(work, vals.push(#bool(bv)), overlay, b),
+    #int(sym) -> match parse_int_const(ctx.interner, sym) {
+      #err(_) -> #halt(#dynamic, b),
+      #ok(v) -> #cont(work, vals.push(v), overlay, b),
+    },
+    #string(sym) -> match interner_resolve(ctx.interner, sym) {
+      #none -> #halt(#dynamic, b),
+      raw -> match unescape_string_lit_str(raw) {
+        #none -> #halt(#dynamic, b),
+        s -> {
+          v = #str(s);
+          match spec_budget_charge_bytes(b, const_val_mem_bytes(v)) {
+            #err(r) -> #halt(#limitExceeded(r), b),
+            #ok(b1) -> #cont(work, vals.push(v), overlay, b1),
+          }
+        },
+      },
+    },
+    #atom(sym) -> #cont(work, vals.push(#atom(sym)), overlay, b),
+    #name(_) -> match ctx.resolved.expr_defs.get(eid) {
+      #notFound -> #halt(#dynamic, b),
+      def_id -> match lookup_spec_const(env_consts, overlay, def_id) {
+        #none -> #halt(#dynamic, b),
+        v -> #cont(work, vals.push(v), overlay, b),
+      },
+    },
+    #unary(u) -> #cont(work.push(#unary(u.op)).push(#enter(u.operand)), vals, overlay, b),
+    #binary(bin) -> if bin.op == #and || bin.op == #or {
+      #cont(work.push(#shortLhs(bin.op, bin.rhs)).push(#enter(bin.lhs)), vals, overlay, b)
+    } else {
+      #cont(work.push(#binary(bin.op)).push(#enter(bin.rhs)).push(#enter(bin.lhs)), vals, overlay, b)
+    },
+    #if(ife) -> #cont(
+      work.push(#ifCond(ife.then_branch, ife.else_branch)).push(#enter(ife.cond)),
+      vals,
+      overlay,
+      b,
+    ),
+    #block(blk) -> if blk.stmts.len == 0 {
+      match blk.tail { #none -> #halt(#dynamic, b), t -> #cont(work.push(#enter(t)), vals, overlay, b) }
+    } else { #halt(#dynamic, b) },
+    #call(c) -> enter_pure_spec_call(ctx, eid, c.callee, c.args, work, vals, overlay, b),
+    _ -> #halt(#dynamic, b),
+  }
+}
+
+/// Pushes a pure user function call onto `work` when all arguments are static expressions.
+local enter_pure_spec_call(
+  ctx: ConstEvalCtx,
+  call_eid: ExprId,
+  callee: ExprId,
+  args: [CallArg],
+  work: [SpecEvalStep],
+  vals: [ConstVal],
+  overlay: [(DefId, ConstVal)],
+  b: SpecBudget,
+) -> StepOut {
+  match resolve_direct_fn(ctx.resolved, call_eid, callee) {
+    #none -> #halt(#dynamic, b),
+    cdef -> if !ctx.pure_fns.funcs.contains(cdef.raw) { #halt(#dynamic, b) } else {
+      match ctx.fn_by_def.get(cdef.raw) {
+        #notFound -> #halt(#dynamic, b),
+        fi -> {
+          def_fi = FnParamInfo(def: DefId(raw: 0), decl: 0, body: -1, param_defs: [], param_names: []);
+          info = ctx.fns[fi] else #outOfBounds -> def_fi;
+          if args.len != info.param_names.len { #halt(#dynamic, b) } else {
+            prep = loop pos {
+              initial .slots: [int] = [];
+              initial .aexprs: [ExprId] = [];
+              initial .ok = true;
+              while pos < args.len && ok;
+              match args[pos] {
+                #outOfBounds -> {
+                  ok' = false;
+                },
+                arg -> {
+                  sl = match_arg_param_slot(info, arg, pos);
+                  match arg.value {
+                    #none -> {
+                      ok' = false;
+                    },
+                    ae -> if sl < 0 {
+                      ok' = false;
+                    } else {
+                      slots' = slots.push(sl);
+                      aexprs' = aexprs.push(ae);
+                    },
+                  };
+                },
+              };
+            };
+            if !prep.ok { #halt(#dynamic, b) } else {
+              w1 = work.push(#enterPureCall(fi, prep.slots));
+              w2 = loop {
+                initial i = prep.aexprs.len - 1;
+                initial .w = w1;
+                while i >= 0;
+                w' = w.push(#enter(prep.aexprs[i] else #outOfBounds -> -1));
+                i' = i - 1;
+              }.w;
+              #cont(w2, vals, overlay, b)
+            }
+          }
+        },
+      }
+    },
+  }
+}

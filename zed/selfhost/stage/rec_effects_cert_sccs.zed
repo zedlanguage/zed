@@ -1,0 +1,413 @@
+//! Member spec assembly, per-slot floor inference, and intra-SCC `TermCallEdge` witness translation for
+//! `stage.rec_effects_cert` (`design/05-02 §4.1–§4.5`).
+//!
+//! Mirrors: crates/zed-stage/src/rec_effects_cert.rs (`infer_scc_slot_floors`, `build_member_specs`,
+//! `build_call_edges`, `translate_call_edge`, `compute_claimed_static_bytes`).
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.ids.{ExprId};
+
+import verify.termination.{
+  ExternalCalleeObligation,
+  OptIntVal,
+  SlotNumericWitness,
+  TermCallEdge,
+  TermEdgeOrigin,
+  TermSizeEdge,
+  TermSizeRel,
+  TerminationMemberSpec,
+};
+
+import stage.p2_core.arr.{pack_u32_pair};
+
+import stage.p2_core.check_types.{DefTerminationVerdict, SizeChangeGraph, TerminationTable};
+
+import stage.rec_effects_ast.{DeclCertInfo};
+
+import stage.rec_effects_witness.{CallSiteFacts, build_call_numeric_witness};
+
+/// Verified status of a previously checked external callee (`(is_proved_total, static_bytes)`).
+///
+/// Mirrors `VerifiedCalleeMap` value tuple.
+struct VerifiedCalleeSummary { is_proved_total: bool, static_bytes: OptIntVal }
+
+/// Accumulates halving slots and minimum guards from one [SizeChangeGraph] [g].
+local scan_one_graph_floor_evidence(
+  g: SizeChangeGraph,
+  caller: int,
+  callee: int,
+  cf_opt: CallSiteFacts | #none,
+  hlv0: Map(int, bool),
+  mg0: Map(int, int),
+  gk0: [int],
+) -> (Map(int, bool), Map(int, int), [int]) {
+  se_st = loop ei {
+    initial .h1 = hlv0;
+    initial .m1 = mg0;
+    initial .k1 = gk0;
+    while ei < g.edges.len;
+    (h1', m1', k1') = match g.edges[ei] {
+      #outOfBounds -> (h1, m1, k1),
+      se -> {
+        sk = pack_u32_pair(caller, se.src_param);
+        dk = pack_u32_pair(callee, se.dst_param);
+        h2 = match se.origin {
+          #numericDiv(d) -> if d >= 2 && se.rel == #strict then h1.set(sk, true).set(dk, true) else h1,
+          _ -> h1,
+        };
+        (m2, k2) = match cf_opt {
+          #none -> (m1, k1),
+          cf -> match cf.param_lbs.get(se.src_param) {
+            #notFound -> (m1, k1),
+            lb -> match m1.get(sk) {
+              #notFound -> (m1.set(sk, lb), k1.push(sk)),
+              cur -> (if lb < cur then m1.set(sk, lb) else m1, k1),
+            },
+          },
+        };
+        (h2, m2, k2)
+      },
+    };
+  };
+  (se_st.h1, se_st.m1, se_st.k1)
+}
+
+/// Collects `(halving_slots, min_guard)` and explicit numeric-descent floors across [verdicts].
+local scan_slot_floor_evidence(
+  verdicts: [DefTerminationVerdict],
+  local_idx: Map(int, int),
+  call_facts: Map(int, CallSiteFacts),
+) -> (Map(int, int), Map(int, bool), Map(int, int), [int]) {
+  res = loop vi {
+    initial .floors: Map(int, int) = Map();
+    initial .halving: Map(int, bool) = Map();
+    initial .min_g: Map(int, int) = Map();
+    initial .g_keys: [int] = [];
+    while vi < verdicts.len;
+    (floors', halving', min_g', g_keys') = match verdicts[vi] {
+      #outOfBounds -> (floors, halving, min_g, g_keys),
+      v -> {
+        fl0 = match v.ending {
+          #alwaysEnds(#numericDescent(pi, _, lb)) -> match local_idx.get(v.def_id.raw) {
+            #notFound -> floors,
+            u -> floors.set(pack_u32_pair(u, pi), lb),
+          },
+          _ -> floors,
+        };
+        g_step = loop gi {
+          initial .hlv = halving;
+          initial .mg = min_g;
+          initial .gk = g_keys;
+          while gi < v.size_change_graphs.len;
+          (hlv', mg', gk') = match v.size_change_graphs[gi] {
+            #outOfBounds -> (hlv, mg, gk),
+            g -> match local_idx.get(g.caller.raw) {
+              #notFound -> (hlv, mg, gk),
+              caller -> match local_idx.get(g.callee.raw) {
+                #notFound -> (hlv, mg, gk),
+                callee -> {
+                  cf_opt = match call_facts.get(g.call_expr) { #notFound -> #none, cf -> cf };
+                  scan_one_graph_floor_evidence(g, caller, callee, cf_opt, hlv, mg, gk)
+                },
+              },
+            },
+          };
+        };
+        (fl0, g_step.hlv, g_step.mg, g_step.gk)
+      },
+    };
+  };
+  (res.floors, res.halving, res.min_g, res.g_keys)
+}
+
+/// Computes a consistent floor lower bound for every `(member_idx, param)` slot across intra-SCC edges.
+///
+/// Mirrors `infer_scc_slot_floors`.
+infer_scc_slot_floors(
+  verdicts: [DefTerminationVerdict],
+  local_idx: Map(int, int),
+  call_facts: Map(int, CallSiteFacts),
+) -> Map(int, int) {
+  (floors0, halving, min_g, g_keys) = scan_slot_floor_evidence(verdicts, local_idx, call_facts);
+  loop i {
+    initial .fl = floors0;
+    while i < g_keys.len;
+    slot = g_keys[i] else #outOfBounds -> -1;
+    fl' = match min_g.get(slot) {
+      #notFound -> fl,
+      guard -> {
+        strict_fl = if halving.contains(slot) && guard >= 2 { 1 } else if guard >= 1 { 0 } else { guard - 1 };
+        match fl.get(slot) {
+          #notFound -> fl.set(slot, strict_fl),
+          cur -> if cur >= guard then fl.set(slot, strict_fl) else fl,
+        }
+      },
+    };
+  }.fl
+}
+
+/// Translates one [SizeChangeGraph] call edge into a verified [TermCallEdge] (strict witnesses first).
+///
+/// Mirrors `translate_call_edge`.
+translate_call_edge(
+  g: SizeChangeGraph,
+  caller: int,
+  callee: int,
+  cf_opt: CallSiteFacts | #none,
+  slot_floors: Map(int, int),
+) -> TermCallEdge {
+  w_res = loop pass {
+    initial .ws: [SlotNumericWitness] = [];
+    initial .seen: Map(int, bool) = Map();
+    while pass < 2;
+    want_strict = pass == 0;
+    step = loop i {
+      initial .w1 = ws;
+      initial .s1 = seen;
+      while i < g.edges.len;
+      (w1', s1') = match g.edges[i] {
+        #outOfBounds -> (w1, s1),
+        se -> {
+          is_str = se.rel == #strict;
+          is_num = match se.origin { #numericDiff -> true, #numericDiv(_) -> true, _ -> false };
+          if is_str == want_strict && is_num {
+            sk = pack_u32_pair(se.src_param, se.dst_param);
+            if !s1.contains(sk) {
+              s2 = s1.set(sk, true);
+              floor_lb = slot_floors.get(pack_u32_pair(caller, se.src_param)) else #notFound -> 0;
+              w2 = match cf_opt {
+                #none -> w1,
+                cf -> match build_call_numeric_witness(
+                  cf,
+                  se.src_param,
+                  se.dst_param,
+                  se.rel,
+                  se.origin,
+                  floor_lb,
+                ) {
+                  #none -> w1,
+                  witness -> w1.push(
+                    SlotNumericWitness(src_param: se.src_param, dst_param: se.dst_param, witness:),
+                  ),
+                },
+              };
+              (w2, s2)
+            } else { (w1, s1) }
+          } else { (w1, s1) }
+        },
+      };
+    };
+    ws' = step.w1;
+    seen' = step.s1;
+  };
+  edges = loop i {
+    initial .es: [TermSizeEdge] = [];
+    while i < g.edges.len;
+    es' = match g.edges[i] {
+      #outOfBounds -> es,
+      se -> match se.origin {
+        #explicitMeasure -> es,
+        org -> {
+          t_org: TermEdgeOrigin = match org {
+            #structuralSubterm -> #structuralSubterm,
+            #numericDiff -> #numericDiff,
+            #numericDiv(d) -> #numericDiv(d),
+          };
+          t_rel: TermSizeRel = if se.rel == #strict then #strict else #weak;
+          es.push(TermSizeEdge(src_param: se.src_param, dst_param: se.dst_param, rel: t_rel, origin: t_org))
+        },
+      },
+    };
+  }.es;
+  TermCallEdge(caller:, callee:, edges:, is_tail_call: g.is_tail_call, numeric_witnesses: w_res.ws)
+}
+
+/// Translates all intra-SCC call edges in [verdicts], returning `(call_edges, edge_exprs)`.
+///
+/// Mirrors `build_call_edges`.
+build_scc_call_edges(
+  verdicts: [DefTerminationVerdict],
+  local_idx: Map(int, int),
+  call_facts: Map(int, CallSiteFacts),
+  slot_floors: Map(int, int),
+) -> ([TermCallEdge], [ExprId]) {
+  res = loop vi {
+    initial .out: [TermCallEdge] = [];
+    initial .exprs: [ExprId] = [];
+    while vi < verdicts.len;
+    (out', exprs') = match verdicts[vi] {
+      #outOfBounds -> (out, exprs),
+      v -> {
+        step = loop gi {
+          initial .o1 = out;
+          initial .e1 = exprs;
+          while gi < v.size_change_graphs.len;
+          (o1', e1') = match v.size_change_graphs[gi] {
+            #outOfBounds -> (o1, e1),
+            g -> match local_idx.get(g.caller.raw) {
+              #notFound -> (o1, e1),
+              caller -> match local_idx.get(g.callee.raw) {
+                #notFound -> (o1, e1),
+                callee -> {
+                  cf_opt = match call_facts.get(g.call_expr) { #notFound -> #none, cf -> cf };
+                  (o1.push(translate_call_edge(g, caller, callee, cf_opt, slot_floors)), e1.push(g.call_expr))
+                },
+              },
+            },
+          };
+        };
+        (step.o1, step.e1)
+      },
+    };
+  };
+  (res.out, res.exprs)
+}
+
+/// Builds per-member [TerminationMemberSpec] list for SCC [members].
+///
+/// Mirrors `build_member_specs`.
+build_scc_member_specs(
+  table: TerminationTable,
+  decl_info: Map(int, DeclCertInfo),
+  interner: StringInterner,
+  verified_callees: Map(int, VerifiedCalleeSummary),
+  neg_defs: Map(int, bool),
+  members: [DefId],
+  verdicts: [DefTerminationVerdict],
+  scc_set: Map(int, bool),
+) -> [TerminationMemberSpec] = loop i {
+  initial .out: [TerminationMemberSpec] = [];
+  while i < members.len;
+  def_id = members[i] else #outOfBounds -> DefId(raw: -1);
+  out' = match verdicts[i] {
+    #outOfBounds -> out,
+    v -> {
+      raw_nm = match interner_resolve(interner, v.name) { #none -> "?", s -> if s.len == 0 then "?" else s };
+      info_opt = match decl_info.get(def_id.raw) { #notFound -> #none, inf -> inf };
+      param_count = match info_opt { #none -> 0, inf -> inf.param_names.len };
+      own_frame_bytes = match info_opt { #none -> 16, inf -> inf.own_frame_bytes };
+      has_indirect = match info_opt {
+        #none -> false,
+        inf -> inf.has_indirect_call
+          || loop j {
+            initial .hit = false;
+            while j < inf.callback_defs.len && !hit;
+            cd = inf.callback_defs[j] else #outOfBounds -> DefId(raw: -1);
+            if scc_set.contains(cd.raw) {
+              hit' = true;
+            };
+          }.hit,
+      };
+      has_heap = match info_opt { #none -> false, inf -> inf.has_heap_alloc } || has_indirect;
+      has_comb = match v.ending { #alwaysEnds(#finiteCombinator(_)) -> true, _ -> false };
+      ext_callees = match info_opt {
+        #none -> [],
+        inf -> loop j {
+          initial .es: [ExternalCalleeObligation] = [];
+          while j < inf.callees.len;
+          c = inf.callees[j] else #outOfBounds -> DefId(raw: -1);
+          es' = if scc_set.contains(c.raw) { es } else {
+            match table.verdicts.get(c.raw) {
+              #notFound -> es,
+              cv -> {
+                cname = match interner_resolve(interner, cv.name) { #none -> "?", s -> s };
+                sum = verified_callees.get(c.raw)
+                  else #notFound -> VerifiedCalleeSummary(
+                    is_proved_total: false,
+                    static_bytes: OptIntVal(has: false, val: 0),
+                  );
+                es.push(
+                  ExternalCalleeObligation(
+                    name: cname,
+                    is_proved_total: sum.is_proved_total,
+                    static_bytes: sum.static_bytes,
+                  ),
+                )
+              },
+            }
+          };
+        }.es,
+      };
+      out.push(
+        TerminationMemberSpec(
+          name: raw_nm,
+          param_count:,
+          own_frame_bytes:,
+          has_heap_alloc: has_heap,
+          has_combinator_alloc: has_comb,
+          has_negative_mu_call: neg_defs.contains(def_id.raw),
+          has_indirect_call: has_indirect,
+          external_callees: ext_callees,
+        ),
+      )
+    },
+  };
+}.out;
+
+/// Computes claimed `@preallocated` static stack bytes across SCC [member_specs] and [verdicts].
+///
+/// Mirrors `compute_claimed_static_bytes`.
+compute_claimed_static_bytes(
+  member_specs: [TerminationMemberSpec],
+  verdicts: [DefTerminationVerdict],
+) -> OptIntVal {
+  chk = loop i {
+    initial .acc = 0;
+    initial .ok = true;
+    while i < verdicts.len && ok;
+    match verdicts[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      v -> match v.memory {
+        #staticBytes(b) -> if b > acc {
+          acc' = b;
+        },
+        _ -> {
+          ok' = false;
+        },
+      },
+    };
+  };
+  st = loop i {
+    initial .max_f = 0;
+    initial .max_e = 0;
+    initial .ok = true;
+    while i < member_specs.len && ok;
+    match member_specs[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      m -> {
+        if m.own_frame_bytes > max_f {
+          max_f' = m.own_frame_bytes;
+        };
+        es = loop j {
+          initial .me = max_e;
+          initial .eok = true;
+          while j < m.external_callees.len && eok;
+          match m.external_callees[j] {
+            #outOfBounds -> {
+              eok' = false;
+            },
+            ext -> if !ext.static_bytes.has {
+              eok' = false;
+            } else if ext.static_bytes.val > me {
+              me' = ext.static_bytes.val;
+            },
+          };
+        };
+        max_e' = es.me;
+        ok' = es.eok;
+      },
+    };
+  };
+  if !st.ok { OptIntVal(has: false, val: 0) } else {
+    stage_req = st.max_f + st.max_e;
+    chk_v = if chk.ok then chk.acc else 0;
+    OptIntVal(has: true, val: if stage_req > chk_v then stage_req else chk_v)
+  }
+}

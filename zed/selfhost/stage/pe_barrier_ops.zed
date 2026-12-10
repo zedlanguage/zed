@@ -1,0 +1,413 @@
+//! Internal PE-barrier scheduler state transitions: queue admission, PE contamination clearing, node
+//! settling, dead-branch pruning, poisoning, and `#once`-cycle refusal for `stage.pe_barrier`.
+//!
+//! Mirrors: crates/zed-stage/src/pe_barrier.rs (internal `PeBarrierScheduler` transition helpers).
+
+import ds.id as dsid;
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.dag_cycle.{extract_once_cycle_witnesses};
+
+import stage.p2_core.arr.{HeapItem, min_heap_push_item};
+
+import stage.p2_core.dag_types.{
+  CompileDag,
+  CompileNodeId,
+  CycleWitness,
+  DagAnalysis,
+  DagEdge,
+  NodeStatus,
+  compile_dag_incoming,
+  compile_dag_outgoing,
+  node_status_is_settled,
+};
+
+/// Two-queue zero-duplication scheduler state over an immutable [CompileDag].
+///
+/// Mirrors `PeBarrierScheduler`.
+struct PeBarrierScheduler {
+  analysis: DagAnalysis,
+  status: [NodeStatus],
+  unresolved_deps: [int],
+  is_pe_node: [bool],
+  pe_dirty_preds: [int],
+  pruned_in_preds: [int],
+  poison_pending: [bool],
+  contam_propagated: [bool],
+  scc_solved: [bool],
+  ready_pe_q: [HeapItem],
+  ready_check_q: [HeapItem],
+  check_executions: [int],
+  pe_executions: [int],
+  refused_cycles: [CycleWitness],
+}
+
+/// Replaces slot [idx] in `[NodeStatus]` with `RC=1` in-place reuse.
+pe_set_status(xs: [NodeStatus], idx: int, val: NodeStatus) -> [NodeStatus] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Reads status slot [idx], defaulting to `#pending`.
+pe_get_status(xs: [NodeStatus], idx: int) -> NodeStatus {
+  if idx >= 0 && idx < xs.len { xs[idx] else #outOfBounds -> #pending } else { #pending }
+}
+
+/// Attempts to enqueue a purely iterable SCC when every member is pending, ready, and PE-clean.
+pe_maybe_enqueue_iterable_scc(sched: PeBarrierScheduler, scc_idx: int) -> PeBarrierScheduler {
+  if get_bool(sched.scc_solved, scc_idx, true) { sched } else {
+    empty_ms: [CompileNodeId] = [];
+    members = sched.analysis.iterable_sccs[scc_idx] else #outOfBounds -> empty_ms;
+    all_ready = loop k {
+      initial .ok = members.len > 0;
+      while k < members.len && ok;
+      mi = (members[k] else #outOfBounds -> CompileNodeId(raw: 0)).raw;
+      is_pend = match pe_get_status(sched.status, mi) { #pending -> true, _ -> false };
+      if !is_pend
+        || get_int(sched.unresolved_deps, mi, 1) != 0
+        || get_int(sched.pe_dirty_preds, mi, 1) != 0
+        || get_bool(sched.poison_pending, mi, false) {
+        ok' = false;
+      };
+    }.ok;
+    if !all_ready { sched } else {
+      anchor = (members[0] else #outOfBounds -> CompileNodeId(raw: 0)).raw;
+      st1 = loop k {
+        initial .st = sched.status;
+        while k < members.len;
+        mi = (members[k] else #outOfBounds -> CompileNodeId(raw: 0)).raw;
+        st' = pe_set_status(st, mi, #inReadyCheck);
+      }.st;
+      rank = get_int(sched.analysis.topo_rank, anchor, 0);
+      item = HeapItem(key0: rank, key1: anchor, key2: 0, node: anchor);
+      sched with { status = st1, ready_check_q = min_heap_push_item(sched.ready_check_q, item) }
+    }
+  }
+}
+
+/// Enqueues [id] into `ready_pe_q` or `ready_check_q` if all preconditions hold.
+pe_maybe_enqueue(sched: PeBarrierScheduler, id: CompileNodeId) -> PeBarrierScheduler {
+  i = id.raw;
+  is_pend = match pe_get_status(sched.status, i) { #pending -> true, _ -> false };
+  if !is_pend || get_int(sched.unresolved_deps, i, 1) != 0 || get_bool(sched.poison_pending, i, false) {
+    sched
+  } else {
+    scc_idx = get_int(sched.analysis.node_iterable_scc, i, -1);
+    if scc_idx >= 0 { pe_maybe_enqueue_iterable_scc(sched, scc_idx) } else {
+      rank = get_int(sched.analysis.topo_rank, i, 0);
+      item = HeapItem(key0: rank, key1: i, key2: 0, node: i);
+      if get_bool(sched.is_pe_node, i, false) {
+        sched with {
+          status = pe_set_status(sched.status, i, #inReadyPe),
+          ready_pe_q = min_heap_push_item(sched.ready_pe_q, item),
+        }
+      } else if get_int(sched.pe_dirty_preds, i, 1) == 0 {
+        sched with {
+          status = pe_set_status(sched.status, i, #inReadyCheck),
+          ready_check_q = min_heap_push_item(sched.ready_check_q, item),
+        }
+      } else { sched }
+    }
+  }
+}
+
+/// Returns `true` when every member of iterable SCC [scc_idx] has zero dirty PE preds and is non-PE.
+local iterable_scc_clean(sched: PeBarrierScheduler, scc_idx: int) -> bool {
+  empty_ms: [CompileNodeId] = [];
+  ms = sched.analysis.iterable_sccs[scc_idx] else #outOfBounds -> empty_ms;
+  loop k {
+    initial .clean = true;
+    while k < ms.len && clean;
+    mi = (ms[k] else #outOfBounds -> CompileNodeId(raw: 0)).raw;
+    if get_int(sched.pe_dirty_preds, mi, 0) != 0 || get_bool(sched.is_pe_node, mi, false) {
+      clean' = false;
+    };
+  }.clean
+}
+
+/// Decrements PE dirty counter on edge target [w] and updates BFS queue / deferred poison list.
+local clear_dirty_edge(sc: PeBarrierScheduler, w: CompileNodeId, q: [CompileNodeId], dp: [CompileNodeId]) -> (
+  PeBarrierScheduler,
+  [CompileNodeId],
+  [CompileNodeId],
+) {
+  wi = w.raw;
+  d_next = get_int(sc.pe_dirty_preds, wi, 0) - 1;
+  d_cl = if d_next < 0 then 0 else d_next;
+  sc2 = sc with { pe_dirty_preds = dsid.set_int(sc.pe_dirty_preds, wi, d_cl) };
+  w_scc = get_int(sc2.analysis.node_iterable_scc, wi, -1);
+  if w_scc >= 0 {
+    if !iterable_scc_clean(sc2, w_scc) { (sc2, q, dp) } else {
+      empty_ms: [CompileNodeId] = [];
+      ms = sc2.analysis.iterable_sccs[w_scc] else #outOfBounds -> empty_ms;
+      upd = loop j {
+        initial .q2 = q;
+        initial .dp2 = dp;
+        while j < ms.len;
+        m = ms[j] else #outOfBounds -> CompileNodeId(raw: 0);
+        mi = m.raw;
+        if get_bool(sc2.poison_pending, mi, false) && !node_status_is_settled(pe_get_status(sc2.status, mi)) {
+          dp2' = dp2.push(m);
+        } else if get_bool(sc2.contam_propagated, mi, false) {
+          q2' = q2.push(m);
+        };
+      };
+      (pe_maybe_enqueue_iterable_scc(sc2, w_scc), upd.q2, upd.dp2)
+    }
+  } else {
+    dp1 = if d_cl == 0
+      && get_bool(sc2.poison_pending, wi, false)
+      && !node_status_is_settled(pe_get_status(sc2.status, wi)) then dp.push(w) else dp;
+    q1 = if d_cl == 0
+      && !get_bool(sc2.poison_pending, wi, false)
+      && !get_bool(sc2.is_pe_node, wi, false)
+      && get_bool(sc2.contam_propagated, wi, false) then q.push(w) else q;
+    (pe_maybe_enqueue(sc2, w), q1, dp1)
+  }
+}
+
+/// Clears PE contamination forward from settled [root], returning `(updated_sched, deferred_poisons)`.
+local clear_pe_dirty_cone(
+  sched0: PeBarrierScheduler,
+  dag: CompileDag,
+  root: CompileNodeId,
+  deferred0: [CompileNodeId],
+) -> (PeBarrierScheduler, [CompileNodeId]) {
+  res = loop {
+    initial head = 0;
+    initial q: [CompileNodeId] = [root];
+    initial .s = sched0;
+    initial .def_p = deferred0;
+    while head < q.len;
+    u = q[head] else #outOfBounds -> CompileNodeId(raw: 0);
+    head' = head + 1;
+    ui = u.raw;
+    if get_bool(s.contam_propagated, ui, false) {
+      s1 = s with { contam_propagated = dsid.set_bool(s.contam_propagated, ui, false) };
+      u_scc = get_int(s1.analysis.node_iterable_scc, ui, -1);
+      outs = compile_dag_outgoing(dag, u);
+      step = loop k {
+        initial .sc = s1;
+        initial .q1 = q;
+        initial .dp1 = def_p;
+        while k < outs.len;
+        w = (outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep)).target;
+        w_scc = get_int(sc.analysis.node_iterable_scc, w.raw, -1);
+        if !(u_scc >= 0 && u_scc == w_scc) {
+          (sc_n, q_n, dp_n) = clear_dirty_edge(sc, w, q1, dp1);
+          sc' = sc_n;
+          q1' = q_n;
+          dp1' = dp_n;
+        };
+      };
+      s' = step.sc;
+      q' = step.q1;
+      def_p' = step.dp1;
+    };
+  };
+  (res.s, res.def_p)
+}
+
+/// Settles [id] to [next_status], clears PE contamination if propagated, and decrements outgoing deps.
+local settle_node_inner(
+  sched0: PeBarrierScheduler,
+  dag: CompileDag,
+  id: CompileNodeId,
+  next_status: NodeStatus,
+  deferred0: [CompileNodeId],
+) -> (PeBarrierScheduler, [CompileNodeId]) {
+  i = id.raw;
+  if node_status_is_settled(pe_get_status(sched0.status, i)) { (sched0, deferred0) } else {
+    s1 = sched0 with {
+      is_pe_node = dsid.set_bool(sched0.is_pe_node, i, false),
+      status = pe_set_status(sched0.status, i, next_status),
+    };
+    (s2, def1) = if get_bool(s1.contam_propagated, i, false) {
+      clear_pe_dirty_cone(s1, dag, id, deferred0)
+    } else { (s1, deferred0) };
+    my_scc = get_int(s2.analysis.node_iterable_scc, i, -1);
+    outs = compile_dag_outgoing(dag, id);
+    s3 = loop k {
+      initial .sc = s2;
+      while k < outs.len;
+      w = (outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep)).target;
+      wi = w.raw;
+      same_iter = my_scc >= 0 && my_scc == get_int(sc.analysis.node_iterable_scc, wi, -1);
+      cur_dep = get_int(sc.unresolved_deps, wi, 0);
+      sc1 = if !same_iter && cur_dep > 0 {
+        sc with { unresolved_deps = dsid.set_int(sc.unresolved_deps, wi, cur_dep - 1) }
+      } else { sc };
+      sc' = pe_maybe_enqueue(sc1, w);
+    }.sc;
+    (s3, def1)
+  }
+}
+
+/// Drains a BFS queue of nodes to poison while respecting active PE barriers via `poison_pending`.
+pe_drain_poison_queue(
+  sched0: PeBarrierScheduler,
+  dag: CompileDag,
+  roots: [CompileNodeId],
+) -> PeBarrierScheduler {
+  loop {
+    initial head = 0;
+    initial q = roots;
+    initial .s = sched0;
+    while head < q.len;
+    u = q[head] else #outOfBounds -> CompileNodeId(raw: 0);
+    head' = head + 1;
+    if !node_status_is_settled(pe_get_status(s.status, u.raw)) {
+      (s1, deferred) = settle_node_inner(s, dag, u, #poisoned, []);
+      q_def = q.concat(deferred);
+      outs = compile_dag_outgoing(dag, u);
+      step = loop k {
+        initial .sc = s1;
+        initial .qq = q_def;
+        while k < outs.len;
+        w = (outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep)).target;
+        wi = w.raw;
+        if !node_status_is_settled(pe_get_status(sc.status, wi)) {
+          if get_int(sc.pe_dirty_preds, wi, 0) > 0 {
+            sc' = sc with { poison_pending = dsid.set_bool(sc.poison_pending, wi, true) };
+          } else {
+            qq' = qq.push(w);
+          };
+        };
+      };
+      s' = step.sc;
+      q' = step.qq;
+    };
+  }.s
+}
+
+/// Settles [id] and drains any deferred poisons unlocked by clearing PE barriers.
+pe_settle_node(
+  sched: PeBarrierScheduler,
+  dag: CompileDag,
+  id: CompileNodeId,
+  next_status: NodeStatus,
+) -> PeBarrierScheduler {
+  (s1, deferred) = settle_node_inner(sched, dag, id, next_status, []);
+  if deferred.len == 0 then s1 else pe_drain_poison_queue(s1, dag, deferred)
+}
+
+/// Marks dead branch roots [roots] as `#pruned` and propagates pruning to wholly pruned join nodes.
+pe_prune_roots(sched0: PeBarrierScheduler, dag: CompileDag, roots: [CompileNodeId]) -> PeBarrierScheduler {
+  loop {
+    initial head = 0;
+    initial q = roots;
+    initial .s = sched0;
+    while head < q.len;
+    u = q[head] else #outOfBounds -> CompileNodeId(raw: 0);
+    head' = head + 1;
+    if !node_status_is_settled(pe_get_status(s.status, u.raw)) {
+      s1 = pe_settle_node(s, dag, u, #pruned);
+      outs = compile_dag_outgoing(dag, u);
+      step = loop k {
+        initial .sc = s1;
+        initial .qq = q;
+        while k < outs.len;
+        w = (outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep)).target;
+        wi = w.raw;
+        p_next = get_int(sc.pruned_in_preds, wi, 0) + 1;
+        sc' = sc with { pruned_in_preds = dsid.set_int(sc.pruned_in_preds, wi, p_next) };
+        if p_next == compile_dag_incoming(dag, w).len
+          && !node_status_is_settled(pe_get_status(sc.status, wi)) {
+          qq' = qq.push(w);
+        };
+      };
+      s' = step.sc;
+      q' = step.qq;
+    };
+  }.s
+}
+
+/// Promotes checker node [id] to PE in `O(out_deg)` time.
+pe_promote_check_to_pe(sched: PeBarrierScheduler, dag: CompileDag, id: CompileNodeId) -> PeBarrierScheduler {
+  i = id.raw;
+  s1 = sched with {
+    is_pe_node = dsid.set_bool(sched.is_pe_node, i, true),
+    status = pe_set_status(sched.status, i, #inReadyPe),
+  };
+  s2 = if !get_bool(s1.contam_propagated, i, false) {
+    outs = compile_dag_outgoing(dag, id);
+    dirty1 = loop k {
+      initial .dd = s1.pe_dirty_preds;
+      while k < outs.len;
+      wi = (outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep)).target.raw;
+      dd' = dsid.set_int(dd, wi, get_int(dd, wi, 0) + 1);
+    }.dd;
+    s1 with { contam_propagated = dsid.set_bool(s1.contam_propagated, i, true), pe_dirty_preds = dirty1 }
+  } else { s1 };
+  rank = get_int(s2.analysis.topo_rank, i, 0);
+  item = HeapItem(key0: rank, key1: i, key2: 0, node: i);
+  s2 with { ready_pe_q = min_heap_push_item(s2.ready_pe_q, item) }
+}
+
+/// Refuses waiting `#once` cycles deterministically; returns `(updated_sched, made_progress)`.
+pe_refuse_waiting_once_cycles(sched: PeBarrierScheduler, dag: CompileDag) -> (PeBarrierScheduler, bool) {
+  n = sched.status.len;
+  wait_res = loop i {
+    initial .ws: [bool] = [];
+    initial .any = false;
+    while i < n;
+    w = !node_status_is_settled(pe_get_status(sched.status, i));
+    ws' = ws.push(w);
+    if w {
+      any' = true;
+    };
+  };
+  if !wait_res.any { (sched, false) } else {
+    witnesses = extract_once_cycle_witnesses(dag, wait_res.ws);
+    if witnesses.len == 0 {
+      roots = loop i {
+        initial .rs: [CompileNodeId] = [];
+        while i < n;
+        if get_bool(wait_res.ws, i, false) {
+          rs' = rs.push(CompileNodeId(raw: i));
+        };
+      }.rs;
+      (pe_drain_poison_queue(sched, dag, roots), false)
+    } else {
+      s1 = loop k {
+        initial .sc = sched;
+        while k < witnesses.len;
+        w: CycleWitness = witnesses[k]
+          else #outOfBounds -> CycleWitness(once_node: CompileNodeId(raw: 0), cycle_nodes: []);
+        sc_ref = loop j {
+          initial .cur = sc;
+          while j < w.cycle_nodes.len;
+          m = w.cycle_nodes[j] else #outOfBounds -> CompileNodeId(raw: 0);
+          cur' = pe_settle_node(cur, dag, m, #refused);
+        }.cur;
+        p_roots = collect_cycle_poison_roots(sc_ref, dag, w.cycle_nodes);
+        sc_p = if p_roots.len == 0 then sc_ref else pe_drain_poison_queue(sc_ref, dag, p_roots);
+        sc' = sc_p with { refused_cycles = sc_p.refused_cycles.push(w) };
+      }.sc;
+      (s1, true)
+    }
+  }
+}
+
+/// Collects unsettled downstream successors of refused [cycle_nodes] for poisoning.
+local collect_cycle_poison_roots(
+  sc: PeBarrierScheduler,
+  dag: CompileDag,
+  cycle_nodes: [CompileNodeId],
+) -> [CompileNodeId] {
+  loop j {
+    initial .rs: [CompileNodeId] = [];
+    while j < cycle_nodes.len;
+    m = cycle_nodes[j] else #outOfBounds -> CompileNodeId(raw: 0);
+    outs = compile_dag_outgoing(dag, m);
+    rs' = loop t {
+      initial .acc = rs;
+      while t < outs.len;
+      e = outs[t] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep);
+      settled = node_status_is_settled(pe_get_status(sc.status, e.target.raw));
+      acc' = if !settled then acc.push(e.target) else acc;
+    }.acc;
+  }.rs
+}

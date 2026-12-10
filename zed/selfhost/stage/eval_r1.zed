@@ -1,0 +1,442 @@
+//! Pure R1 constant and checked-call partial evaluator (`r1-pe-eval`) strictly metered by [StageLimits]
+//! `(W, M)` with iterative work/value stacks and sound atom bubbling (`design/05-02 §3.2–§3.3`).
+//!
+//! Mirrors: crates/zed-stage/src/eval_r1.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.eval_cache.{PeEvalOutcome, ResidualReason};
+
+import stage.eval_ops.{
+  ScopeFrames,
+  apply_binary,
+  apply_unary,
+  const_val_mem_bytes,
+  eval_prelude_const,
+  match_call_args_partial,
+  parse_int_const,
+  scope_frames_bind_local,
+  scope_frames_lookup_local,
+  scope_frames_new,
+  scope_frames_pop_block,
+  scope_frames_pop_call,
+  scope_frames_push_block,
+  scope_frames_push_call,
+};
+
+import stage.eval_r1_call.{build_call_frame, decl_params, first_bubbled_atom_arg};
+
+import stage.eval_r1_table.{
+  EvalBudget,
+  PureFnEntry,
+  PureFnTable,
+  eval_budget_charge,
+  eval_budget_max_pow_bits,
+  eval_budget_new,
+  eval_budget_release,
+  eval_budget_tick,
+};
+
+import stage.p2_core.ast_util.{StageResolvedView, unescape_string_lit_str};
+
+import stage.p2_core.limits.{StageLimits};
+
+/// Explicit evaluation worklist instruction for iterative R1 partial evaluation.
+local type EvalStep = #enter(ExprId)
+  | #unary(UnaryOp)
+  | #binary(BinOp)
+  | #shortLhs(BinOp, ExprId)
+  | #ifCond(ExprId, ExprId | #none)
+  | #callFinish(ExprId, int)
+  | #popBlockScope
+  | #popCallFrame
+  | #bindLocal(SymId)
+  | #pushUnit
+  | #discard;
+
+/// Mutable evaluation machine state threaded strictly iteratively.
+local struct EvalMachine { scopes: ScopeFrames, work: [EvalStep], vals: [ConstVal], budget: EvalBudget }
+
+/// Pushes [val] onto `m.vals` while charging its exact byte footprint.
+local push_val(m: EvalMachine, val: ConstVal) -> #ok(EvalMachine) | #err(ResidualReason) {
+  match eval_budget_charge(m.budget, const_val_mem_bytes(val)) {
+    #err(e) -> #err(e),
+    #ok(b1) -> #ok(m with { vals = m.vals.push(val), budget = b1 }),
+  }
+}
+
+/// Pops the top value off `m.vals` and releases its byte footprint.
+local pop_val(m: EvalMachine) -> #ok((EvalMachine, ConstVal)) | #err(ResidualReason) {
+  match m.vals.pop() {
+    #empty -> #err(#runtimeFailure),
+    (rest, v) -> {
+      b1 = eval_budget_release(m.budget, const_val_mem_bytes(v));
+      #ok((m with { vals = rest, budget = b1 }, v))
+    },
+  }
+}
+
+/// Resolves a variable reference [eid] / [sym] from top-level `known_consts` or lexical `scopes`.
+local lookup_resolved_val(
+  resolved: StageResolvedView,
+  known_consts: Map(int, ConstVal),
+  eid: ExprId,
+  sym: SymId,
+  scopes: ScopeFrames,
+) -> #ok(ConstVal) | #err(ResidualReason) {
+  is_top_val = match resolved.expr_defs.get(eid) {
+    #notFound -> false,
+    def_id -> resolved.def_is_value.get(def_id.raw) else #notFound -> false,
+  };
+  if is_top_val {
+    def_id = resolved.expr_defs.get(eid) else #notFound -> DefId(raw: -1);
+    match known_consts.get(def_id.raw) { #notFound -> #err(#nonStaticOperand), v -> #ok(v) }
+  } else { match scope_frames_lookup_local(scopes, sym) { #none -> #err(#nonStaticOperand), v -> #ok(v) } }
+}
+
+/// Enters an AST expression node [eid] on [m].
+local enter_eval_expr(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  known_consts: Map(int, ConstVal),
+  eid: ExprId,
+  m: EvalMachine,
+) -> #ok(EvalMachine) | #err(ResidualReason) {
+  match arena_expr(ast, eid) {
+    #none -> #err(#runtimeFailure),
+    #int(sym) -> match parse_int_const(interner, sym) { #err(e) -> #err(e), #ok(v) -> push_val(m, v) },
+    #bool(b) -> push_val(m, #bool(b)),
+    #string(sym) -> match interner_resolve(interner, sym) {
+      #none -> #err(#runtimeFailure),
+      raw -> match unescape_string_lit_str(raw) { #none -> #err(#runtimeFailure), s -> push_val(m, #str(s)) },
+    },
+    #atom(sym) -> push_val(m, #atom(sym)),
+    #name(sym) -> match lookup_resolved_val(resolved, known_consts, eid, sym, m.scopes) {
+      #err(e) -> #err(e),
+      #ok(v) -> push_val(m, v),
+    },
+    #unary(u) -> #ok(m with { work = m.work.push(#unary(u.op)).push(#enter(u.operand)) }),
+    #binary(b) -> if b.op == #and || b.op == #or {
+      #ok(m with { work = m.work.push(#shortLhs(b.op, b.rhs)).push(#enter(b.lhs)) })
+    } else { #ok(m with { work = m.work.push(#binary(b.op)).push(#enter(b.rhs)).push(#enter(b.lhs)) }) },
+    #if(ife) -> #ok(
+      m with { work = m.work.push(#ifCond(ife.then_branch, ife.else_branch)).push(#enter(ife.cond)) },
+    ),
+    #call(c) -> {
+      w1 = m.work.push(#callFinish(eid, c.args.len));
+      st = loop {
+        initial i = c.args.len - 1;
+        initial .w = w1;
+        initial .ok = true;
+        while i >= 0 && ok;
+        match c.args[i] {
+          #outOfBounds -> {
+            ok' = false;
+          },
+          arg -> match arg.value {
+            #none -> {
+              ok' = false;
+            },
+            e -> {
+              w' = w.push(#enter(e));
+            },
+          },
+        };
+        i' = i - 1;
+      };
+      if !st.ok then #err(#nonStaticOperand) else #ok(m with { work = st.w })
+    },
+    #block(blk) -> enter_block_expr(ast, blk.stmts, blk.tail, m),
+    _ -> #err(#nonStaticOperand),
+  }
+}
+
+/// Enters a pure R1 block expression on [m].
+local enter_block_expr(ast: AstArena, stmts: [int], tail: ExprId | #none, m: EvalMachine) -> #ok(EvalMachine)
+  | #err(ResidualReason) {
+  w0 = m.work.push(#popBlockScope).push(match tail { #none -> #pushUnit, t -> #enter(t) });
+  st = loop {
+    initial i = stmts.len - 1;
+    initial .w = w0;
+    initial .ok = true;
+    while i >= 0 && ok;
+    sid = stmts[i] else #outOfBounds -> -1;
+    match arena_stmt(ast, sid) {
+      #bind(b) -> if b.targets.len == 1 {
+        match b.targets[0] {
+          #name(sym) -> {
+            w' = w.push(#bindLocal(sym)).push(#enter(b.value));
+          },
+          _ -> {
+            ok' = false;
+          },
+        };
+      } else {
+        ok' = false;
+      },
+      #expr(e) -> {
+        w' = w.push(#discard).push(#enter(e));
+      },
+      _ -> {
+        ok' = false;
+      },
+    };
+    i' = i - 1;
+  };
+  if !st.ok then #err(#nonStaticOperand) else #ok(
+    m with { scopes = scope_frames_push_block(m.scopes), work = st.w },
+  )
+}
+
+/// Finishes a pure R1 function call (`#callFinish(call_id, argc)`).
+local finish_eval_call(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  pure_fns: PureFnTable,
+  call_id: ExprId,
+  argc: int,
+  m0: EvalMachine,
+) -> #ok(EvalMachine) | #err(ResidualReason) {
+  popped = loop k {
+    initial .m = m0;
+    initial .rev: [ConstVal] = [];
+    initial .err: ResidualReason | #none = #none;
+    while k < argc && match err { #none -> true, _ -> false };
+    match pop_val(m) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok((m1, v)) -> {
+        m' = m1;
+        rev' = rev.push(v);
+      },
+    };
+  };
+  match popped.err {
+    #none -> {
+      args = loop {
+        initial i = popped.rev.len - 1;
+        initial .out: [ConstVal] = [];
+        while i >= 0;
+        out' = out.push(popped.rev[i] else #outOfBounds -> #unit);
+        i' = i - 1;
+      }.out;
+      match arena_expr(ast, call_id) {
+        #call(c) -> {
+          def_opt = match resolved.expr_defs.get(call_id) {
+            #notFound -> match resolved.expr_defs.get(c.callee) { #notFound -> #none, d -> d },
+            d -> d,
+          };
+          match def_opt {
+            #none -> #err(#nonStaticOperand),
+            def_id -> {
+              is_prel = resolved.def_is_prelude_fn.get(def_id.raw) else #notFound -> false;
+              if is_prel {
+                nm = match resolved.def_names.get(def_id.raw) {
+                  #notFound -> "",
+                  s -> match interner_resolve(interner, s) { #none -> "", t -> t },
+                };
+                match eval_prelude_const(nm, args) { #err(e) -> #err(e), #ok(res) -> push_val(popped.m, res) }
+              } else {
+                match pure_fns.funcs.get(def_id.raw) {
+                  #notFound -> #err(#impure),
+                  entry -> if args.len == 0 && entry.param_names.len == 0 {
+                    match pure_fns.settled_zero_arg.get(def_id.raw) {
+                      #notFound -> enter_user_call(ast, interner, entry, c.args, args, popped.m),
+                      zv -> push_val(popped.m, zv),
+                    }
+                  } else { enter_user_call(ast, interner, entry, c.args, args, popped.m) },
+                }
+              }
+            },
+          }
+        },
+        _ -> #err(#runtimeFailure),
+      }
+    },
+    e -> #err(e),
+  }
+}
+
+/// Binds call arguments, checks atom bubbling, and pushes a new call frame onto [m].
+local enter_user_call(
+  ast: AstArena,
+  interner: StringInterner,
+  entry: PureFnEntry,
+  ast_args: [CallArg],
+  args: [ConstVal],
+  m: EvalMachine,
+) -> #ok(EvalMachine) | #err(ResidualReason) {
+  match match_call_args_partial(entry.param_names, ast_args, args) {
+    #err(e) -> #err(e),
+    #ok(assigned) -> {
+      ast_params = decl_params(ast, entry.decl_id);
+      match first_bubbled_atom_arg(ast, interner, ast_params, assigned) {
+        #err(e) -> #err(e),
+        #ok(bub_opt) -> match bub_opt {
+          #none -> match build_call_frame(entry.param_names, ast_params, assigned) {
+            #err(e) -> #err(e),
+            #ok(cf) -> {
+              fbytes = loop i {
+                initial .tot = 0;
+                while i < entry.param_names.len;
+                pn = entry.param_names[i] else #outOfBounds -> SymId(raw: -1);
+                add_b = match cf.frame.get(pn.raw) { #notFound -> 0, v -> const_val_mem_bytes(v) };
+                tot' = tot + add_b;
+              }.tot;
+              match eval_budget_charge(m.budget, fbytes) {
+                #err(e) -> #err(e),
+                #ok(b1) -> {
+                  w1 = m.work.push(#popCallFrame).push(#enter(entry.body));
+                  w2 = loop {
+                    initial i = cf.missing_defaults.len - 1;
+                    initial .w = w1;
+                    while i >= 0;
+                    w' = match cf.missing_defaults[i] {
+                      #outOfBounds -> w,
+                      md -> w.push(#bindLocal(md.name)).push(#enter(md.default_expr)),
+                    };
+                    i' = i - 1;
+                  }.w;
+                  #ok(
+                    EvalMachine(
+                      scopes: scope_frames_push_call(m.scopes, cf.frame, fbytes),
+                      work: w2,
+                      vals: m.vals,
+                      budget: b1,
+                    ),
+                  )
+                },
+              }
+            },
+          },
+          bubbled -> push_val(m, bubbled),
+        },
+      }
+    },
+  }
+}
+
+/// Executes one worklist instruction [step] on [m1].
+local step_eval_work(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  known_consts: Map(int, ConstVal),
+  pure_fns: PureFnTable,
+  step: EvalStep,
+  m1: EvalMachine,
+) -> #ok(EvalMachine) | #err(ResidualReason) {
+  match step {
+    #enter(eid) -> enter_eval_expr(ast, resolved, interner, known_consts, eid, m1),
+    #unary(op) -> match pop_val(m1) {
+      #err(e) -> #err(e),
+      #ok((m2, v)) -> match apply_unary(op, v) { #err(e) -> #err(e), #ok(o) -> push_val(m2, o) },
+    },
+    #binary(op) -> match pop_val(m1) {
+      #err(e) -> #err(e),
+      #ok((m2, r)) -> match pop_val(m2) {
+        #err(e) -> #err(e),
+        #ok((m3, l)) -> match apply_binary(op, l, r, eval_budget_max_pow_bits(m3.budget)) {
+          #err(e) -> #err(e),
+          #ok(o) -> push_val(m3, o),
+        },
+      },
+    },
+    #shortLhs(op, rhs) -> match pop_val(m1) {
+      #err(e) -> #err(e),
+      #ok((m2, v)) -> match v {
+        #bool(b) -> if op == #and && !b || op == #or && b then push_val(m2, #bool(b)) else #ok(
+          m2 with { work = m2.work.push(#enter(rhs)) },
+        ),
+        _ -> #err(#runtimeFailure),
+      },
+    },
+    #ifCond(tb, eb) -> match pop_val(m1) {
+      #err(e) -> #err(e),
+      #ok((m2, v)) -> match v {
+        #bool(b) -> if b { #ok(m2 with { work = m2.work.push(#enter(tb)) }) } else {
+          match eb { #none -> push_val(m2, #unit), e -> #ok(m2 with { work = m2.work.push(#enter(e)) }) }
+        },
+        _ -> #err(#runtimeFailure),
+      },
+    },
+    #callFinish(cid, argc) -> finish_eval_call(ast, resolved, interner, pure_fns, cid, argc, m1),
+    #popBlockScope -> {
+      (sc1, freed) = scope_frames_pop_block(m1.scopes);
+      #ok(m1 with { scopes = sc1, budget = eval_budget_release(m1.budget, freed) })
+    },
+    #popCallFrame -> {
+      (sc1, freed) = scope_frames_pop_call(m1.scopes);
+      #ok(m1 with { scopes = sc1, budget = eval_budget_release(m1.budget, freed) })
+    },
+    #bindLocal(sym) -> match m1.vals.pop() {
+      #empty -> #err(#runtimeFailure),
+      (v_rest, val) -> {
+        nb = const_val_mem_bytes(val);
+        (sc1, freed) = scope_frames_bind_local(m1.scopes, sym, val, nb);
+        #ok(m1 with { scopes = sc1, vals = v_rest, budget = eval_budget_release(m1.budget, freed) })
+      },
+    },
+    #pushUnit -> push_val(m1, #unit),
+    #discard -> match pop_val(m1) { #err(e) -> #err(e), #ok((m2, _)) -> #ok(m2) },
+  }
+}
+
+/// Evaluates one pure R1 expression [root] iteratively under [limits] against [known_consts] and [pure_fns].
+///
+/// Mirrors `crates/zed-stage/src/eval_r1.rs::eval_r1_expr`.
+eval_r1_expr(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  root: ExprId,
+  known_consts: Map(int, ConstVal),
+  pure_fns: PureFnTable,
+  limits: StageLimits,
+) -> PeEvalOutcome {
+  m0 = EvalMachine(
+    scopes: scope_frames_new(),
+    work: [#enter(root)],
+    vals: [],
+    budget: eval_budget_new(limits),
+  );
+  res = loop {
+    initial .m = m0;
+    initial .err: ResidualReason | #none = #none;
+    while m.work.len > 0 && match err { #none -> true, _ -> false };
+    match eval_budget_tick(m.budget) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(b1) -> {
+        (w_rest, step) = m.work.pop() else #empty -> ([], #pushUnit);
+        m1 = m with { work = w_rest, budget = b1 };
+        match step_eval_work(ast, resolved, interner, known_consts, pure_fns, step, m1) {
+          #err(e) -> {
+            err' = e;
+          },
+          #ok(mn) -> {
+            m' = mn;
+          },
+        };
+      },
+    };
+  };
+  match res.err {
+    #none -> match pop_val(res.m) { #err(e) -> #residualized(e), #ok((_, val)) -> #evaluated(val) },
+    e -> #residualized(e),
+  }
+}

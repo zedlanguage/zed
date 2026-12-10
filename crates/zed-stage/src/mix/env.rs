@@ -17,7 +17,7 @@ use crate::memo::MixL1Key;
 use crate::mix::engine::{MixEngine, NODE_ARENA_BYTES, UndoEntry};
 use crate::mix::spec_call::ActiveSpecFrame;
 use crate::mix::{MixBudgetPolicy, MixError};
-use crate::residual::{StageTag, const_to_edge_fact};
+use crate::residual::{StageTag, folded_const_edge_fact};
 use crate::residual_topo::{param_specs_for, topo_order_region_nodes_with_deps};
 use crate::spec::SpecArg;
 
@@ -175,7 +175,7 @@ impl MixEngine<'_> {
         span: Span,
     ) -> ValueId {
         if let Some(cval) = self.get_const(vid).cloned() {
-            let fact = const_to_edge_fact(&cval);
+            let fact = folded_const_edge_fact(&cval, self.src.edge_fact(vid));
             let _ = self
                 .budget
                 .charge_mem(NODE_ARENA_BYTES.saturating_add(const_val_mem_bytes(&cval)));

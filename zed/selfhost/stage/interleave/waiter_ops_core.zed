@@ -1,0 +1,384 @@
+//! Core state, queue admission, reverse-cone PE promotion, and contamination clearing for
+//! `stage.interleave.waiter_ops` (`design/05-02 §2.4, §2.9`).
+//!
+//! Mirrors: crates/zed-stage/src/interleave/waiter_ops.rs (core state & contamination helpers).
+
+import ds.id as dsid;
+
+import zir.arr.{get_bool, get_int};
+
+import stage.interleave.{CanonicalNodeKey};
+
+import stage.p2_core.arr.{HeapItem, min_heap_push_item, pack_u32_pair_tag};
+
+import stage.p2_core.dag_types.{
+  CompileDag,
+  CompileNodeId,
+  CycleWitness,
+  DagAnalysis,
+  DagEdge,
+  NodeStatus,
+  compile_dag_incoming,
+  compile_dag_len,
+  compile_dag_node,
+  compile_dag_outgoing,
+  compile_node_kind_class,
+  edge_kind_tag,
+  node_status_is_settled,
+};
+
+import stage.p2_core.limits.{StageError, StageLimits};
+
+/// Parallel-ready zero-duplication [CompileDag] scheduler state with deterministic `DynamicDemand` waiters.
+struct InterleaveDagScheduler {
+  limits: StageLimits,
+  analysis: DagAnalysis,
+  keys: [CanonicalNodeKey],
+  status: [NodeStatus],
+  unresolved_deps: [int],
+  is_pe_node: [bool],
+  pe_dirty_preds: [int],
+  pruned_in_preds: [int],
+  poison_pending: [bool],
+  contam_propagated: [bool],
+  scc_solved: [bool],
+  is_once_node: [bool],
+  waiters: [[CompileNodeId]],
+  waiter_pairs: Map(int, bool),
+  edge_set: Map(int, bool),
+  edge_set_seeded: bool,
+  ready_pe_q: [HeapItem],
+  ready_once_q: [HeapItem],
+  ready_iter_q: [HeapItem],
+  ready_scc_q: [HeapItem],
+  check_executions: [int],
+  pe_executions: [int],
+  refused_cycles: [CycleWitness],
+  batches_run: int,
+  pe_batches_run: int,
+  check_batches_run: int,
+  max_parallel_batch_width: int,
+  iterable_sccs_solved: int,
+  dynamic_demands_added: int,
+  waiter_registrations: int,
+  waiter_wakeups: int,
+  promotions_to_pe: int,
+  work_steps: int,
+}
+
+/// Replaces status slot [idx] with `RC=1` in-place reuse.
+waiter_set_status(xs: [NodeStatus], idx: int, val: NodeStatus) -> [NodeStatus] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Reads status slot [idx], defaulting to `#pending`.
+waiter_get_status(xs: [NodeStatus], idx: int) -> NodeStatus {
+  if idx >= 0 && idx < xs.len { xs[idx] else #outOfBounds -> #pending } else { #pending }
+}
+
+/// Replaces waiter list slot [idx] with `RC=1` in-place reuse.
+waiter_set_list(xs: [[CompileNodeId]], idx: int, val: [CompileNodeId]) -> [[CompileNodeId]] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Charges [steps] against `sched.limits.work_limit`, returning `#err(#workLimitExceeded)` on overflow.
+waiter_tick(sched: InterleaveDagScheduler, steps: int) -> #ok(InterleaveDagScheduler) | #err(StageError) {
+  next_w = sched.work_steps + steps;
+  if next_w > sched.limits.work_limit { #err(#workLimitExceeded(sched.limits.work_limit)) } else {
+    #ok(sched with { work_steps = next_w })
+  }
+}
+
+/// Constructs a min-heap entry ordered by `(rank, unit_id, def_id, node_id)`.
+local make_key_heap_item(rank: int, key: CanonicalNodeKey) -> HeapItem = HeapItem(
+  key0: rank,
+  key1: key.unit_id,
+  key2: key.def_id,
+  node: key.node_id.raw,
+);
+
+/// Returns `true` iff [id] is an `#iterable` vertex in [dag].
+local is_iterable_node(sched: InterleaveDagScheduler, dag: CompileDag, id: CompileNodeId) -> bool {
+  if get_int(sched.analysis.node_iterable_scc, id.raw, -1) >= 0 { true } else {
+    match compile_dag_node(dag, id) { #none -> false, nd -> compile_node_kind_class(nd.kind) == #iterable }
+  }
+}
+
+/// Attempts to enqueue purely iterable SCC [scc_idx] into `ready_scc_q`.
+waiter_maybe_enqueue_scc(sched: InterleaveDagScheduler, scc_idx: int) -> InterleaveDagScheduler {
+  if get_bool(sched.scc_solved, scc_idx, true) { sched } else {
+    empty_ms: [CompileNodeId] = [];
+    members = sched.analysis.iterable_sccs[scc_idx] else #outOfBounds -> empty_ms;
+    all_ready = loop k {
+      initial .ok = members.len > 0;
+      while k < members.len && ok;
+      mi = (members[k] else #outOfBounds -> CompileNodeId(raw: 0)).raw;
+      is_p = match waiter_get_status(sched.status, mi) { #pending -> true, _ -> false };
+      if !is_p
+        || get_int(sched.unresolved_deps, mi, 1) != 0
+        || get_int(sched.pe_dirty_preds, mi, 1) != 0
+        || get_bool(sched.poison_pending, mi, false) {
+        ok' = false;
+      };
+    }.ok;
+    if !all_ready { sched } else {
+      anchor = (members[0] else #outOfBounds -> CompileNodeId(raw: 0)).raw;
+      st1 = loop k {
+        initial .st = sched.status;
+        while k < members.len;
+        mi = (members[k] else #outOfBounds -> CompileNodeId(raw: 0)).raw;
+        st' = waiter_set_status(st, mi, #inReadyCheck);
+      }.st;
+      rank = get_int(sched.analysis.topo_rank, anchor, 0);
+      item = HeapItem(key0: rank, key1: scc_idx, key2: 0, node: scc_idx);
+      sched with { status = st1, ready_scc_q = min_heap_push_item(sched.ready_scc_q, item) }
+    }
+  }
+}
+
+/// Enqueues [id] into `ready_pe_q`, `ready_once_q`, `ready_iter_q`, or `ready_scc_q` when ready.
+waiter_maybe_enqueue(sched: InterleaveDagScheduler, id: CompileNodeId) -> InterleaveDagScheduler {
+  i = id.raw;
+  is_p = match waiter_get_status(sched.status, i) { #pending -> true, _ -> false };
+  if !is_p || get_int(sched.unresolved_deps, i, 1) != 0 || get_bool(sched.poison_pending, i, false) {
+    sched
+  } else {
+    scc_idx = get_int(sched.analysis.node_iterable_scc, i, -1);
+    if scc_idx >= 0 { waiter_maybe_enqueue_scc(sched, scc_idx) } else {
+      def_k = CanonicalNodeKey(unit_id: 0, def_id: 0, node_id: id);
+      k = sched.keys[i] else #outOfBounds -> def_k;
+      rank = get_int(sched.analysis.topo_rank, i, 0);
+      entry = make_key_heap_item(rank, k);
+      if get_bool(sched.is_pe_node, i, false) {
+        sched with {
+          status = waiter_set_status(sched.status, i, #inReadyPe),
+          ready_pe_q = sched.ready_pe_q.push(entry),
+        }
+      } else if get_int(sched.pe_dirty_preds, i, 1) == 0 {
+        if get_bool(sched.is_once_node, i, true) {
+          sched with {
+            status = waiter_set_status(sched.status, i, #inReadyCheck),
+            ready_once_q = min_heap_push_item(sched.ready_once_q, entry),
+          }
+        } else {
+          sched with {
+            status = waiter_set_status(sched.status, i, #inReadyCheck),
+            ready_iter_q = min_heap_push_item(sched.ready_iter_q, entry),
+          }
+        }
+      } else { sched }
+    }
+  }
+}
+
+/// Propagates PE contamination forward from [start] in `O(V_cone + E_cone)` time.
+waiter_propagate_contam(
+  sched0: InterleaveDagScheduler,
+  dag: CompileDag,
+  start: CompileNodeId,
+) -> InterleaveDagScheduler {
+  loop {
+    initial head = 0;
+    initial q: [CompileNodeId] = [start];
+    initial .s = sched0;
+    while head < q.len;
+    u = q[head] else #outOfBounds -> CompileNodeId(raw: 0);
+    head' = head + 1;
+    ui = u.raw;
+    if !node_status_is_settled(waiter_get_status(s.status, ui)) && !get_bool(s.contam_propagated, ui, false) {
+      s1 = s with { contam_propagated = dsid.set_bool(s.contam_propagated, ui, true) };
+      u_scc = get_int(s1.analysis.node_iterable_scc, ui, -1);
+      outs = compile_dag_outgoing(dag, u);
+      step = loop k {
+        initial .sc = s1;
+        initial .qq = q;
+        while k < outs.len;
+        w = (outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep)).target;
+        wi = w.raw;
+        w_scc = get_int(sc.analysis.node_iterable_scc, wi, -1);
+        if !(u_scc >= 0 && u_scc == w_scc) {
+          d_next = get_int(sc.pe_dirty_preds, wi, 0) + 1;
+          is_rc = match waiter_get_status(sc.status, wi) { #inReadyCheck -> true, _ -> false };
+          st_next = if w_scc < 0 && is_rc then waiter_set_status(sc.status, wi, #pending) else sc.status;
+          sc1 = sc with { pe_dirty_preds = dsid.set_int(sc.pe_dirty_preds, wi, d_next), status = st_next };
+          sc' = sc1;
+          if !node_status_is_settled(waiter_get_status(sc1.status, wi))
+            && !get_bool(sc1.contam_propagated, wi, false) {
+            qq' = qq.push(w);
+          };
+        };
+      };
+      s' = step.sc;
+      q' = step.qq;
+    };
+  }.s
+}
+
+/// Promotes unsettled non-iterable reverse dependency cone of [root] into `ready_pe_q` (`design/05-02 §2.4`).
+waiter_promote_reverse_pe_cone(
+  sched0: InterleaveDagScheduler,
+  dag: CompileDag,
+  root: CompileNodeId,
+) -> InterleaveDagScheduler {
+  def_k = CanonicalNodeKey(unit_id: 0, def_id: 0, node_id: root);
+  loop {
+    initial head = 0;
+    initial q: [CompileNodeId] = [root];
+    initial .s = sched0;
+    while head < q.len;
+    u = q[head] else #outOfBounds -> CompileNodeId(raw: 0);
+    head' = head + 1;
+    ui = u.raw;
+    if !node_status_is_settled(waiter_get_status(s.status, ui))
+      && !get_bool(s.is_pe_node, ui, false)
+      && !is_iterable_node(s, dag, u) {
+      s1 = waiter_propagate_contam(
+        s with {
+          is_pe_node = dsid.set_bool(s.is_pe_node, ui, true),
+          promotions_to_pe = s.promotions_to_pe + 1,
+        },
+        dag,
+        u,
+      );
+      st_u = waiter_get_status(s1.status, ui);
+      can_enq = match st_u {
+        #inReadyCheck -> true,
+        #pending -> get_int(s1.unresolved_deps, ui, 1) == 0 && !get_bool(s1.poison_pending, ui, false),
+        _ -> false,
+      };
+      s2 = if can_enq {
+        k = s1.keys[ui] else #outOfBounds -> def_k;
+        rank = get_int(s1.analysis.topo_rank, ui, 0);
+        s1 with {
+          status = waiter_set_status(s1.status, ui, #inReadyPe),
+          ready_pe_q = s1.ready_pe_q.push(make_key_heap_item(rank, k)),
+        }
+      } else { s1 };
+      ins = compile_dag_incoming(dag, u);
+      q' = loop k {
+        initial .qq = q;
+        while k < ins.len;
+        pred = (ins[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep)).target;
+        pi = pred.raw;
+        if !node_status_is_settled(waiter_get_status(s2.status, pi))
+          && !get_bool(s2.is_pe_node, pi, false)
+          && !is_iterable_node(s2, dag, pred) {
+          qq' = qq.push(pred);
+        };
+      }.qq;
+      s' = s2;
+    };
+  }.s
+}
+
+/// Decrements PE dirty counter on target [w] and appends unblocked nodes or deferred poisons.
+local clear_dirty_target(
+  sc: InterleaveDagScheduler,
+  w: CompileNodeId,
+  qq: [CompileNodeId],
+  dp: [CompileNodeId],
+) -> (InterleaveDagScheduler, [CompileNodeId], [CompileNodeId]) {
+  wi = w.raw;
+  d_raw = get_int(sc.pe_dirty_preds, wi, 0) - 1;
+  d_next = if d_raw < 0 then 0 else d_raw;
+  sc2 = sc with { pe_dirty_preds = dsid.set_int(sc.pe_dirty_preds, wi, d_next) };
+  w_scc = get_int(sc2.analysis.node_iterable_scc, wi, -1);
+  if w_scc >= 0 {
+    empty_ms: [CompileNodeId] = [];
+    ms = sc2.analysis.iterable_sccs[w_scc] else #outOfBounds -> empty_ms;
+    clean = loop j {
+      initial .ok = true;
+      while j < ms.len && ok;
+      mi = (ms[j] else #outOfBounds -> CompileNodeId(raw: 0)).raw;
+      if get_int(sc2.pe_dirty_preds, mi, 0) != 0 || get_bool(sc2.is_pe_node, mi, false) {
+        ok' = false;
+      };
+    }.ok;
+    if !clean { (sc2, qq, dp) } else {
+      upd = loop j {
+        initial .q2 = qq;
+        initial .dp2 = dp;
+        while j < ms.len;
+        m = ms[j] else #outOfBounds -> CompileNodeId(raw: 0);
+        mi = m.raw;
+        if get_bool(sc2.poison_pending, mi, false)
+          && !node_status_is_settled(waiter_get_status(sc2.status, mi)) {
+          dp2' = dp2.push(m);
+        } else if get_bool(sc2.contam_propagated, mi, false) {
+          q2' = q2.push(m);
+        };
+      };
+      (waiter_maybe_enqueue_scc(sc2, w_scc), upd.q2, upd.dp2)
+    }
+  } else {
+    dp1 = if d_next == 0
+      && get_bool(sc2.poison_pending, wi, false)
+      && !node_status_is_settled(waiter_get_status(sc2.status, wi)) then dp.push(w) else dp;
+    q1 = if d_next == 0
+      && !get_bool(sc2.poison_pending, wi, false)
+      && !get_bool(sc2.is_pe_node, wi, false)
+      && get_bool(sc2.contam_propagated, wi, false) then qq.push(w) else qq;
+    (waiter_maybe_enqueue(sc2, w), q1, dp1)
+  }
+}
+
+/// Clears PE contamination forward from settled [root] and collects unblocked deferred poisons.
+waiter_clear_pe_dirty(
+  sched0: InterleaveDagScheduler,
+  dag: CompileDag,
+  root: CompileNodeId,
+  deferred0: [CompileNodeId],
+) -> (InterleaveDagScheduler, [CompileNodeId]) {
+  res = loop {
+    initial head = 0;
+    initial q: [CompileNodeId] = [root];
+    initial .s = sched0;
+    initial .def_p = deferred0;
+    while head < q.len;
+    u = q[head] else #outOfBounds -> CompileNodeId(raw: 0);
+    head' = head + 1;
+    ui = u.raw;
+    if get_bool(s.contam_propagated, ui, false) {
+      s1 = s with { contam_propagated = dsid.set_bool(s.contam_propagated, ui, false) };
+      u_scc = get_int(s1.analysis.node_iterable_scc, ui, -1);
+      outs = compile_dag_outgoing(dag, u);
+      step = loop k {
+        initial .sc = s1;
+        initial .qq = q;
+        initial .dp = def_p;
+        while k < outs.len;
+        w = (outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep)).target;
+        w_scc = get_int(sc.analysis.node_iterable_scc, w.raw, -1);
+        if !(u_scc >= 0 && u_scc == w_scc) {
+          (sc_n, q_n, dp_n) = clear_dirty_target(sc, w, qq, dp);
+          sc' = sc_n;
+          qq' = q_n;
+          dp' = dp_n;
+        };
+      };
+      s' = step.sc;
+      q' = step.qq;
+      def_p' = step.dp;
+    };
+  };
+  (res.s, res.def_p)
+}
+
+/// Lazily populates `sched.edge_set` with initial DAG edges on first `DynamicDemand`.
+waiter_ensure_edge_set_seeded(sched: InterleaveDagScheduler, dag: CompileDag) -> InterleaveDagScheduler {
+  if sched.edge_set_seeded { sched } else {
+    n = compile_dag_len(dag);
+    es = loop i {
+      initial .m = sched.edge_set;
+      while i < n;
+      outs = compile_dag_outgoing(dag, CompileNodeId(raw: i));
+      m' = loop k {
+        initial .cur = m;
+        while k < outs.len;
+        e = outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: 0), kind: #hardDep);
+        cur' = cur.set(pack_u32_pair_tag(i, e.target.raw, edge_kind_tag(e.kind)), true);
+      }.cur;
+    }.m;
+    sched with { edge_set = es, edge_set_seeded = true }
+  }
+}

@@ -1,0 +1,117 @@
+//! Intrinsic, `@cryptosafe`, remap, and keypath metadata transfer for [ResidualRewriter]
+//! (`stage.residual_rewrite`).
+//!
+//! Mirrors: crates/zed-stage/src/residual_rewrite.rs (`ResidualRewriter::copy_metadata`).
+
+import zir.arr.{get_int};
+
+import zir.builder.{
+  builder_attach_keypath,
+  builder_push_remap_unchecked,
+  builder_record_cryptosafe,
+  builder_record_intrinsic,
+};
+
+import zir.keypath.{KeyPath, KeyStep};
+
+import stage.residual_nodes.{ResidualRewriter, rw_latch_err};
+
+/// Copies keypath metadata from `rw0.src` into `rw0.builder`.
+local copy_rw_keypaths(rw0: ResidualRewriter) -> ResidualRewriter {
+  loop i {
+    initial .rw = rw0;
+    initial seen_kp: Map(int, bool) = Map();
+    while i < rw.src.keypaths.len;
+    (rw', seen_kp') = match rw.src.keypaths[i] {
+      #outOfBounds -> (rw, seen_kp),
+      kp -> {
+        nv = get_int(rw.val_map, kp.value, -1);
+        if nv >= 0 && !seen_kp.contains(nv) {
+          sk1 = seen_kp.set(nv, true);
+          (src_ok, new_src, new_tr) = match kp.source {
+            #none -> (true, #none, kp.transform),
+            #some(sv) -> {
+              ms = get_int(rw.val_map, sv, -1);
+              if ms < 0 then (false, #none, kp.transform) else if ms == nv then (true, #none, #root) else (
+                true,
+                #some(ms),
+                kp.transform,
+              )
+            },
+          };
+          step_res = loop j {
+            initial .ok = src_ok;
+            initial .steps: [KeyStep] = [];
+            while j < kp.keypath.steps.len && ok;
+            match kp.keypath.steps[j] {
+              #outOfBounds -> {
+                ok' = false;
+              },
+              #dynamicKey(dv) -> {
+                md = get_int(rw.val_map, dv, -1);
+                if md < 0 || md == nv {
+                  ok' = false;
+                } else {
+                  steps' = steps.push(#dynamicKey(md));
+                };
+              },
+              other -> {
+                steps' = steps.push(other);
+              },
+            };
+          };
+          rw1 = if step_res.ok {
+            cloned = kp with {
+              value = nv,
+              source = new_src,
+              transform = new_tr,
+              keypath = KeyPath(steps: step_res.steps),
+            };
+            match builder_attach_keypath(rw.builder, cloned) {
+              #err(e) -> rw_latch_err(rw, e),
+              bn -> rw with { builder = bn },
+            }
+          } else { rw };
+          (rw1, sk1)
+        } else { (rw, seen_kp) }
+      },
+    };
+  }.rw
+}
+
+/// Copies intrinsic, `@cryptosafe`, remap, and keypath metadata from `rw0.src` into `rw0.builder`.
+///
+/// Mirrors `ResidualRewriter::copy_metadata`.
+rw_copy_metadata(rw0: ResidualRewriter) -> ResidualRewriter {
+  b1 = loop i {
+    initial .b = rw0.builder;
+    while i < rw0.src.intrinsics.len;
+    b' = match rw0.src.intrinsics[i] {
+      #outOfBounds -> b,
+      tag -> builder_record_intrinsic(b, get_int(rw0.func_map, tag.func, tag.func), tag.id),
+    };
+  }.b;
+  b2 = loop i {
+    initial .b = b1;
+    while i < rw0.src.cryptosafe_funcs.len;
+    fid = get_int(rw0.src.cryptosafe_funcs, i, -1);
+    b' = if fid >= 0 then builder_record_cryptosafe(b, get_int(rw0.func_map, fid, fid)) else b;
+  }.b;
+  rw1 = loop i {
+    initial .rw = rw0 with { builder = b2 };
+    while i < rw.src.remaps.len;
+    rw' = match rw.src.remaps[i] {
+      #outOfBounds -> rw,
+      info -> {
+        nn = get_int(rw.node_map, info.node, -1);
+        if nn < 0 { rw } else {
+          match builder_push_remap_unchecked(rw.builder, info with { node = nn }) {
+            #err(e) -> rw_latch_err(rw, e),
+            bn -> rw with { builder = bn },
+          }
+        }
+      },
+    };
+  }.rw;
+  copy_rw_keypaths(rw1)
+}

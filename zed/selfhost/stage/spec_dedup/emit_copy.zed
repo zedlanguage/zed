@@ -1,0 +1,388 @@
+//! Structured region (`Gamma`, `Lambda`, `Theta`, `ElseHandle`, `ParBool`) copy helpers and state for
+//! `CompactEmitter` (`stage.spec_dedup`).
+//!
+//! Mirrors: crates/zed-stage/src/spec_dedup/emit_copy.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id as dsid;
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.builder.{ModuleBuilder, builder_create_region};
+
+import zir.builder_emit.{
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_lambda,
+  builder_emit_par_bool,
+  builder_emit_theta,
+};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{RegionKind, ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, ParBoolOp};
+
+import stage.residual_topo.{ModuleTopoDeps, param_specs_for, topo_order_region_nodes_with_deps};
+
+/// Active region copy frame on [CompactEmitter]'s iterative stack.
+struct CopyRegion {
+  src_rid: RegionId,
+  dst_rid: RegionId,
+  nodes: [NodeId],
+  cursor: int,
+  return_span: Span | #none,
+}
+
+/// Deferred structured-node completion payload for [CompactEmitter].
+type CopyFinish = #gamma(NodeId, RegionId, ValueId, [ValueId], [RegionId], [ValueId], [EdgeFact], Span)
+  | #lambda(NodeId, RegionId, RegionId, int, int, [ValueId], ValueId, EdgeFact, Span)
+  | #theta(NodeId, RegionId, RegionId, [ValueId], [ValueId], [EdgeFact], Span)
+  | #elseH(
+    NodeId,
+    RegionId,
+    RegionId,
+    [ElseArm],
+    #none | #some(RegionId),
+    [ValueId],
+    [ValueId],
+    [EdgeFact],
+    Span,
+  )
+  | #parBool(NodeId, RegionId, ParBoolOp, bool, [ValueId], [RegionId], ValueId, EdgeFact, Span);
+
+/// Explicit worklist item for [CompactEmitter].
+type CopyItem = #region(CopyRegion) | #finish(CopyFinish);
+
+/// Compact post-deduplication RVSDG module emitter state.
+struct CompactEmitter {
+  src: ZirModule,
+  cand_to_final_fid: [FuncId],
+  topo_deps: ModuleTopoDeps,
+  builder: ModuleBuilder,
+  val_map: [int],
+  node_map: [int],
+  stack: [CopyItem],
+  first_err: ZirError | #none,
+}
+
+/// Latches the first [ZirError] encountered on [em].
+em_latch_err(em: CompactEmitter, err: ZirError) -> CompactEmitter {
+  match em.first_err { #none -> em with { first_err = err }, _ -> em }
+}
+
+/// Records `old_nid -> new_nid` and output value mappings in [em].
+em_record_outs(
+  em: CompactEmitter,
+  old_nid: NodeId,
+  new_nid: NodeId,
+  old_outs: [ValueId],
+  new_outs: [ValueId],
+) -> CompactEmitter {
+  nm1 = dsid.set_int(em.node_map, old_nid, new_nid);
+  n = if old_outs.len < new_outs.len then old_outs.len else new_outs.len;
+  vm1 = loop i {
+    initial .vm = em.val_map;
+    while i < n;
+    vm' = dsid.set_int(vm, get_int(old_outs, i, -1), get_int(new_outs, i, 0));
+  }.vm;
+  em with { node_map = nm1, val_map = vm1 }
+}
+
+/// Maps source `ValueId` [old] into the emitted compact module.
+em_map_val(em: CompactEmitter, old: ValueId) -> (CompactEmitter, ValueId) {
+  mv = get_int(em.val_map, old, -1);
+  if mv >= 0 then (em, mv) else (em_latch_err(em, #valueOutOfBounds(old, em.src.values.len)), 0)
+}
+
+/// Maps a slice of source `ValueId`s [olds].
+em_map_vals(em0: CompactEmitter, olds: [ValueId]) -> (CompactEmitter, [ValueId]) {
+  res = loop i {
+    initial .em = em0;
+    initial .out: [ValueId] = [];
+    while i < olds.len;
+    (em1, mv) = em_map_val(em, get_int(olds, i, -1));
+    em' = em1;
+    out' = out.push(mv);
+  };
+  (res.em, res.out)
+}
+
+/// Allocates a copied child region mirroring [src_rid] and maps its parameters.
+local em_create_child_region(em: CompactEmitter, kind: RegionKind, src_rid: RegionId) -> (
+  CompactEmitter,
+  RegionId,
+) {
+  match em.src.regions[src_rid] {
+    #outOfBounds -> (em, 0),
+    old_reg -> {
+      specs = param_specs_for(em.src, old_reg.params);
+      match builder_create_region(em.builder, kind, specs) {
+        #err(e) -> (em_latch_err(em, e), 0),
+        (b1, new_rid, new_params) -> {
+          n = if old_reg.params.len < new_params.len then old_reg.params.len else new_params.len;
+          vm1 = loop i {
+            initial .vm = em.val_map;
+            while i < n;
+            vm' = dsid.set_int(vm, get_int(old_reg.params, i, -1), get_int(new_params, i, 0));
+          }.vm;
+          (em with { builder = b1, val_map = vm1 }, new_rid)
+        },
+      }
+    },
+  }
+}
+
+/// Pushes a [CopyRegion] work item onto `em.stack` for `(src_rid, dst_rid)`.
+em_push_region_copy(em: CompactEmitter, src_rid: RegionId, dst_rid: RegionId) -> CompactEmitter {
+  nodes = topo_order_region_nodes_with_deps(em.src, src_rid, em.topo_deps);
+  em with {
+    stack = em.stack.push(#region(CopyRegion(src_rid:, dst_rid:, nodes:, cursor: 0, return_span: #none))),
+  }
+}
+
+/// Finishes one deferred structured RVSDG node [fin].
+em_finish_structured(em: CompactEmitter, fin: CopyFinish) -> CompactEmitter {
+  match fin {
+    #gamma(nid, dst, pred, fwd, brs, outs, facts, sp) -> match builder_emit_gamma(
+      em.builder,
+      dst,
+      pred,
+      fwd,
+      brs,
+      facts,
+      sp,
+    ) {
+      #err(e) -> em_latch_err(em, e),
+      (b1, nn, no) -> em_record_outs(em with { builder = b1 }, nid, nn, outs, no),
+    },
+    #lambda(nid, dst, body, pc, rc, caps, out0, fact0, sp) -> match builder_emit_lambda(
+      em.builder,
+      dst,
+      body,
+      pc,
+      rc,
+      caps,
+      fact0,
+      sp,
+    ) {
+      #err(e) -> em_latch_err(em, e),
+      (b1, nn, ov) -> em_record_outs(em with { builder = b1 }, nid, nn, [out0], [ov]),
+    },
+    #theta(nid, dst, body, car, outs, facts, sp) -> match builder_emit_theta(
+      em.builder,
+      dst,
+      body,
+      car,
+      facts,
+      sp,
+    ) {
+      #err(e) -> em_latch_err(em, e),
+      (b1, nn, no) -> em_record_outs(em with { builder = b1 }, nid, nn, outs, no),
+    },
+    #elseH(nid, dst, body, arms, def_a, fwd, outs, facts, sp) -> match builder_emit_else_handle(
+      em.builder,
+      dst,
+      body,
+      arms,
+      def_a,
+      fwd,
+      facts,
+      sp,
+    ) {
+      #err(e) -> em_latch_err(em, e),
+      (b1, nn, no) -> em_record_outs(em with { builder = b1 }, nid, nn, outs, no),
+    },
+    #parBool(nid, dst, op, fs, fwd, brs, out0, fact0, sp) -> match builder_emit_par_bool(
+      em.builder,
+      dst,
+      op,
+      fs,
+      fwd,
+      brs,
+      fact0,
+      sp,
+    ) {
+      #err(e) -> em_latch_err(em, e),
+      (b1, nn, ov) -> em_record_outs(em with { builder = b1 }, nid, nn, [out0], [ov]),
+    },
+  }
+}
+
+/// Creates child branch regions for [br_ids], pushes [parent] + finish node onto `stack`, and schedules child
+/// region copies in reverse order.
+local em_push_multi_branch(
+  em0: CompactEmitter,
+  parent: CopyRegion,
+  br_kind: RegionKind,
+  br_ids: [RegionId],
+  make_fin: [RegionId] -> CopyFinish,
+) -> CompactEmitter {
+  built = loop i {
+    initial .e = em0;
+    initial .nbrs: [RegionId] = [];
+    while i < br_ids.len;
+    (ea, nr) = em_create_child_region(e, br_kind, get_int(br_ids, i, 0));
+    e' = ea;
+    nbrs' = nbrs.push(nr);
+  };
+  em1 = built.e with { stack = built.e.stack.push(#region(parent)).push(#finish(make_fin(built.nbrs))) };
+  loop {
+    initial i = br_ids.len - 1;
+    initial .e = em1;
+    while i >= 0;
+    e' = em_push_region_copy(e, get_int(br_ids, i, 0), get_int(built.nbrs, i, 0));
+    i' = i - 1;
+  }.e
+}
+
+/// Copies a `Gamma` node with mapped predicate, forwarded inputs, and child branch regions.
+local em_step_gamma(
+  em0: CompactEmitter,
+  parent: CopyRegion,
+  nid: NodeId,
+  bs: IdSpan,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> CompactEmitter {
+  br_ids = match zir_region_pool_slice(em0.src, bs) { #none -> [], #some(xs) -> xs };
+  (em1, new_pred) = em_map_val(em0, get_int(old_ins, 0, -1));
+  old_fwd = loop i {
+    initial .o: [ValueId] = [];
+    while i + 1 < old_ins.len;
+    o' = o.push(get_int(old_ins, i + 1, -1));
+  }.o;
+  (em2, new_fwd) = em_map_vals(em1, old_fwd);
+  em_push_multi_branch(
+    em2,
+    parent,
+    #gammaBranch,
+    br_ids,
+    nbrs -> #gamma(nid, parent.dst_rid, new_pred, new_fwd, nbrs, old_outs, out_facts, span),
+  )
+}
+
+/// Dispatches structured node copying (`Gamma`, `Lambda`, `Theta`, `ElseHandle`, `ParBool`).
+em_step_structured(
+  em0: CompactEmitter,
+  parent: CopyRegion,
+  nid: NodeId,
+  kind: NodeKind,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (CompactEmitter, bool) {
+  match kind {
+    #gamma(bs) -> (em_step_gamma(em0, parent, nid, bs, old_ins, old_outs, out_facts, span), true),
+    #lambda(body, pc, rc) -> {
+      (em1, new_caps) = em_map_vals(em0, old_ins);
+      (em2, nb) = em_create_child_region(em1, #lambda, body);
+      fin = #lambda(
+        nid,
+        parent.dst_rid,
+        nb,
+        pc,
+        rc,
+        new_caps,
+        get_int(old_outs, 0, 0),
+        out_facts[0] else #outOfBounds -> edge_fact_unknown(),
+        span,
+      );
+      em3 = em2 with { stack = em2.stack.push(#region(parent)).push(#finish(fin)) };
+      (em_push_region_copy(em3, body, nb), true)
+    },
+    #theta(body) -> {
+      (em1, new_car) = em_map_vals(em0, old_ins);
+      (em2, nb) = em_create_child_region(em1, #thetaBody, body);
+      fin = #theta(nid, parent.dst_rid, nb, new_car, old_outs, out_facts, span);
+      em3 = em2 with { stack = em2.stack.push(#region(parent)).push(#finish(fin)) };
+      (em_push_region_copy(em3, body, nb), true)
+    },
+    #elseHandle(body, arms, def_a) -> (
+      em_push_else_copy(em0, parent, nid, body, arms, def_a, old_ins, old_outs, out_facts, span),
+      true,
+    ),
+    #parBool(op, fs, bs) -> {
+      br_ids = match zir_region_pool_slice(em0.src, bs) { #none -> [], #some(xs) -> xs };
+      (em1, new_fwd) = em_map_vals(em0, old_ins);
+      (
+        em_push_multi_branch(
+          em1,
+          parent,
+          #parBoolBranch,
+          br_ids,
+          nbrs -> #parBool(
+            nid,
+            parent.dst_rid,
+            op,
+            fs,
+            new_fwd,
+            nbrs,
+            get_int(old_outs, 0, 0),
+            out_facts[0] else #outOfBounds -> edge_fact_unknown(),
+            span,
+          ),
+        ),
+        true,
+      )
+    },
+    _ -> (em0, false),
+  }
+}
+
+/// Pushes an `ElseHandle` copy onto [em0].
+local em_push_else_copy(
+  em0: CompactEmitter,
+  parent: CopyRegion,
+  nid: NodeId,
+  body: RegionId,
+  arms: IdSpan,
+  def_a: #none | #some(RegionId),
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> CompactEmitter {
+  (em1, new_fwd) = em_map_vals(em0, old_ins);
+  old_arms: [ElseArm] = match zir_else_arms(em1.src, arms) { #none -> [], #some(xs) -> xs };
+  (em2, new_body) = em_create_child_region(em1, #elseBody, body);
+  built = loop i {
+    initial .e = em2;
+    initial .narms: [ElseArm] = [];
+    initial .ch: [(RegionId, RegionId)] = [(body, new_body)];
+    while i < old_arms.len;
+    (e', narms', ch') = match old_arms[i] {
+      #outOfBounds -> (e, narms, ch),
+      arm -> {
+        (ea, nr) = em_create_child_region(e, #elseHandler, arm.handler);
+        (ea, narms.push(ElseArm(atom: arm.atom, handler: nr)), ch.push((arm.handler, nr)))
+      },
+    };
+  };
+  (em3, new_def, all_ch) = match def_a {
+    #none -> (built.e, #none, built.ch),
+    #some(dr) -> {
+      (ed, nr) = em_create_child_region(built.e, #elseHandler, dr);
+      (ed, #some(nr), built.ch.push((dr, nr)))
+    },
+  };
+  fin = #elseH(nid, parent.dst_rid, new_body, built.narms, new_def, new_fwd, old_outs, out_facts, span);
+  em4 = em3 with { stack = em3.stack.push(#region(parent)).push(#finish(fin)) };
+  loop {
+    initial i = all_ch.len - 1;
+    initial .e = em4;
+    while i >= 0;
+    (sr, dr) = all_ch[i] else #outOfBounds -> (0, 0);
+    e' = em_push_region_copy(e, sr, dr);
+    i' = i - 1;
+  }.e
+}

@@ -1,0 +1,271 @@
+//! Pure-Zed runtime probe exercising `dag_cycle`, `pe_barrier`, `interleave`, and `fact_wave` (barrier
+//! ordering, poisoning, cycle refusal, dynamic demand, guard pruning, `@sanitizer` taint clearing, and
+//! Adapton early cutoff).
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{SymId, interner_intern, interner_new};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import stage.dag_cycle.{extract_once_cycle_witnesses};
+
+import stage.fact_wave.{
+  FactWaveGuard,
+  FactWaveInput,
+  GuardArmSpec,
+  LiveSpecEdge,
+  SpecFactSeed,
+  fact_wave_report_get,
+};
+
+import stage.fact_wave.cutoff.{fact_wave_cache_apply_incremental, fact_wave_cache_from_wave};
+
+import stage.fact_wave.cutoff_cone.{fact_wave_cache_export_topology};
+
+import stage.fact_wave.solve.{run_fact_waves};
+
+import stage.interleave.{DynamicDemandReq};
+
+import stage.interleave.waiter.{interleave_dag_scheduler_new, interleave_dag_scheduler_run};
+
+import stage.p2_core.check_types.{ExternalEffects, FactSummary, fact_summary_empty};
+
+import stage.p2_core.dag_types.{
+  CheckDeclNode,
+  CompileDag,
+  CompileNodeId,
+  EvalPeNode,
+  compile_dag_add_edge,
+  compile_dag_add_node,
+  compile_dag_new,
+};
+
+import stage.p2_core.limits.{stage_limits_default};
+
+import stage.pe_barrier.{pe_barrier_run, pe_barrier_scheduler_new};
+
+import stage.spec_dedup.{CanonicalSpecHash};
+
+/// Builds a 3-node PE-barrier DAG (`EvalPe -> CheckDecl -> CheckDecl`) plus a 2-node `#once` cycle and
+/// returns deterministic scheduler/cycle observation ints.
+probe_pe_barrier_and_cycles() -> [int] {
+  sp = span_synthetic();
+  d0 = compile_dag_new();
+  (d1, n0) = compile_dag_add_node(
+    d0,
+    #evalPe(EvalPeNode(expr: 1, def: #some(DefId(raw: 1)), key_hash: digest_zero())),
+    "pe0",
+    sp,
+  );
+  (d2, n1) = compile_dag_add_node(
+    d1,
+    #checkDecl(CheckDeclNode(decl: 1, def: #some(DefId(raw: 1)))),
+    "c1",
+    sp,
+  );
+  (d3, n2) = compile_dag_add_node(
+    d2,
+    #checkDecl(CheckDeclNode(decl: 2, def: #some(DefId(raw: 2)))),
+    "c2",
+    sp,
+  );
+  d4 = compile_dag_add_edge(compile_dag_add_edge(d3, n0, n1, #peOutcome), n1, n2, #hardDep);
+  (_s1, m1) = pe_barrier_run(
+    pe_barrier_scheduler_new(d4),
+    d4,
+    (_dag, _id) -> #settledDynamic,
+    (_dag, _id) -> #evaluated(#bool(true)),
+    (_dag, _ms, _wto) -> true,
+  );
+  // Poisoned PE node must poison downstream hard-dep nodes without executing their checks.
+  (_s2, m2) = pe_barrier_run(
+    pe_barrier_scheduler_new(d4),
+    d4,
+    (_dag, _id) -> #settledDynamic,
+    (_dag, _id) -> #poisoned,
+    (_dag, _ms, _wto) -> true,
+  );
+  // Two-node `#once` cycle must be detected and refused deterministically.
+  c0 = compile_dag_new();
+  (c1, a) = compile_dag_add_node(
+    c0,
+    #checkDecl(CheckDeclNode(decl: 10, def: #some(DefId(raw: 10)))),
+    "a",
+    sp,
+  );
+  (c2, b) = compile_dag_add_node(
+    c1,
+    #checkDecl(CheckDeclNode(decl: 11, def: #some(DefId(raw: 11)))),
+    "b",
+    sp,
+  );
+  c3 = compile_dag_add_edge(compile_dag_add_edge(c2, a, b, #hardDep), b, a, #hardDep);
+  wits = extract_once_cycle_witnesses(c3, [true, true]);
+  (_s3, m3) = pe_barrier_run(
+    pe_barrier_scheduler_new(c3),
+    c3,
+    (_dag, _id) -> #settledDynamic,
+    (_dag, _id) -> #residualized,
+    (_dag, _ms, _wto) -> true,
+  );
+  [
+    m1.max_check_executions,
+    m1.poisoned_nodes,
+    m1.refused_cycles.len,
+    m2.poisoned_nodes,
+    wits.len,
+    m3.refused_cycles.len,
+  ]
+}
+
+/// Exercises `interleave_dag_scheduler_run` with `#settledConst`, `#yieldDynamicDemand`, and schedule
+/// digesting.
+probe_interleave_scheduler() -> [int] {
+  sp = span_synthetic();
+  d0 = compile_dag_new();
+  (d1, n0) = compile_dag_add_node(
+    d0,
+    #evalPe(EvalPeNode(expr: 2, def: #some(DefId(raw: 2)), key_hash: digest_zero())),
+    "pe_root",
+    sp,
+  );
+  (d2, n1) = compile_dag_add_node(
+    d1,
+    #checkDecl(CheckDeclNode(decl: 3, def: #some(DefId(raw: 3)))),
+    "chk",
+    sp,
+  );
+  (d3, n2) = compile_dag_add_node(
+    d2,
+    #checkDecl(CheckDeclNode(decl: 4, def: #some(DefId(raw: 4)))),
+    "extra",
+    sp,
+  );
+  d4 = compile_dag_add_edge(d3, n0, n1, #peOutcome);
+  sched0 = interleave_dag_scheduler_new(d4, [0, 0, 0], stage_limits_default());
+  res = interleave_dag_scheduler_run(
+    sched0,
+    d4,
+    (dag, item) -> if item.is_pe { #settledStatic(#bool(true)) } else if item.key.node_id.raw == n1.raw
+      && dag.edge_seen.len < 2 {
+      #yieldDynamicDemand(
+        [DynamicDemandReq(target: n2, edge_kind: #dynamicDemand, promote_target_to_pe: false)],
+      )
+    } else { #settledDynamic },
+    (_dag, _ms, _wto) -> true,
+  );
+  match res {
+    #err(_) -> [-1, -1, -1],
+    #ok((_, m)) -> [
+      m.base.check_executions.len,
+      m.base.max_check_executions,
+      if m.canonical_digest.bytes.len == 32 then 1 else 0,
+    ],
+  }
+}
+
+/// Builds a synthetic [SpecFactSeed] with explicit purity/taint/sanitizer/PE-barrier flags.
+local mk_seed(
+  def_raw: int,
+  writes_ext: bool,
+  taints: [SymId],
+  clears_taints: bool,
+  has_pe_barrier: bool,
+  tag_byte: int,
+) -> SpecFactSeed {
+  dig = digest_zero();
+  dig1 = dig with { bytes = dig.bytes.set(0, tag_byte) else #outOfBounds -> [] };
+  eff = ExternalEffects(reads_external: false, writes_external: writes_ext);
+  fs = FactSummary(
+    effects: eff,
+    reads_order_dependent_external: false,
+    writes_non_keypath_external: false,
+    taints:,
+    capability_grants: [],
+    facets: [],
+  );
+  SpecFactSeed(
+    id: #base(DefId(raw: def_raw)),
+    source_def: DefId(raw: def_raw),
+    canonical_hash: CanonicalSpecHash(digest: dig1),
+    local_fact_digest: dig1,
+    local_facts: fs,
+    merged_keys: [],
+    is_cryptosafe: false,
+    clears_taints:,
+    has_pe_barrier:,
+    span: span_synthetic(),
+  )
+}
+
+/// Exercises `run_fact_waves` (fast path, multi-wave guard pruning, `@sanitizer` taint clearing),
+/// `fact_wave_cache_apply_edits` Adapton early cutoff, and `fact_wave_cache_export_topology`.
+probe_fact_waves_and_cutoff() -> [int] {
+  (it1, user_taint) = interner_intern(interner_new(), "user");
+  limits = stage_limits_default();
+  // 1. Fast path (no edges, no guards, no PE barriers).
+  s_fast = mk_seed(1, false, [], false, false, 1);
+  r_fast = run_fact_waves(
+    FactWaveInput(seeds: [s_fast], live_edges: [], upstream_pruned_edges: 0, guards: []),
+    it1,
+    limits,
+  );
+  fast_ok = match r_fast { #err(_) -> 0, #ok(rep) -> if rep.zero_overhead_fast_path then 1 else 0 };
+  // 2. Multi-wave guard + `@sanitizer` taint boundary: src(10) has taint `user` -> san(11) clears taints ->
+  //    caller(12) calls san(11) + guard `#isPure`.
+  s10 = mk_seed(10, false, [user_taint], false, true, 10);
+  s11 = mk_seed(11, false, [], true, false, 11);
+  s12 = mk_seed(12, false, [], false, false, 12);
+  g0 = FactWaveGuard(
+    id: 0,
+    owner: #base(DefId(raw: 12)),
+    subject: #base(DefId(raw: 11)),
+    predicate: #isPure,
+    then_arm: GuardArmSpec(local_facts: fact_summary_empty(), callees: []),
+    else_arm: GuardArmSpec(
+      local_facts: FactSummary(
+        effects: ExternalEffects(reads_external: false, writes_external: true),
+        reads_order_dependent_external: false,
+        writes_non_keypath_external: false,
+        taints: [],
+        capability_grants: [],
+        facets: [],
+      ),
+      callees: [#base(DefId(raw: 10))],
+    ),
+    span: span_synthetic(),
+  );
+  inp = FactWaveInput(
+    seeds: [s10, s11, s12],
+    live_edges: [
+      LiveSpecEdge(caller: #base(DefId(raw: 11)), callee: #base(DefId(raw: 10))),
+      LiveSpecEdge(caller: #base(DefId(raw: 12)), callee: #base(DefId(raw: 11))),
+    ],
+    upstream_pruned_edges: 0,
+    guards: [g0],
+  );
+  match run_fact_waves(inp, it1, limits) {
+    #err(_) -> [fast_ok, -1, -1, -1, -1, -1],
+    #ok(rep) -> {
+      c12_taints = match fact_wave_report_get(rep, #base(DefId(raw: 12))) {
+        #none -> -1,
+        sf -> sf.facts.taints.len,
+      };
+      c12_writes = match fact_wave_report_get(rep, #base(DefId(raw: 12))) {
+        #none -> -1,
+        sf -> if sf.effects.writes_external then 1 else 0,
+      };
+      cache0 = fact_wave_cache_from_wave(inp, rep);
+      topo = fact_wave_cache_export_topology(cache0);
+      // Unchanged re-edit triggers seed early cutoff!
+      cut_ok = match fact_wave_cache_apply_incremental(cache0, [s10], false, [], it1, limits) {
+        #err(_) -> -1,
+        #ok((_, inc)) -> inc.seed_early_cutoffs,
+      };
+      [fast_ok, rep.waves_run, c12_taints, c12_writes, topo.nodes.len, cut_ok]
+    },
+  }
+}

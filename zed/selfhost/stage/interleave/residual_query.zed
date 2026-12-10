@@ -1,0 +1,333 @@
+//! Compile-time `f::residual` introspection wiring [ResidualZir] and [SpecDedupTable] into
+//! `read_callable_residual` while enforcing the normative `#hint` ceiling (`design/05-02 §2.7, §3.7`).
+//!
+//! Mirrors: crates/zed-stage/src/interleave/residual_query.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.model.{DiagDoc, diag_error};
+
+import hash.digest.{Digest, digest_zero};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule, zir_node_outputs};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import stage.p2_core.check_types.{
+  CallableOperand,
+  EvalStage,
+  IntrospectStage,
+  e_introspect_stage_violation,
+  read_callable_residual,
+};
+
+import stage.p2_core.limits.{BindingTime};
+
+import stage.residual.{ResidualZir};
+
+import stage.residual_topo.{StageTag, push_child_regions};
+
+import stage.spec.{SpecKey};
+
+import stage.spec_dedup.{
+  CanonicalSpecHash,
+  CanonicalSpecId,
+  SpecDedupTable,
+  spec_dedup_entry,
+  spec_dedup_lookup_key,
+};
+
+/// Fail-closed errors returned when querying or validating `f::residual`.
+///
+/// Mirrors `ResidualQueryError`.
+type ResidualQueryError = #introspect(DiagDoc)
+  | #missingResidualModule
+  | #missingResidualFunc(FuncId)
+  | #missingResidualRegion(RegionId)
+  | #unknownSpecKey(SpecKey)
+  | #hintCeilingEscape(int)
+  | #btaModuleMismatch(int, int);
+
+/// Immutable context binding [ResidualZir], optional [SpecDedupTable], and [StringInterner] for queries.
+struct ResidualQueryContext {
+  residual: ResidualZir,
+  has_spec_dedup: bool,
+  spec_dedup: SpecDedupTable,
+  interner: StringInterner,
+}
+
+/// Settled compile-time view returned by [query_callable_residual] for `f::residual`.
+///
+/// Mirrors `CallableResidualView`.
+struct CallableResidualView {
+  func_id: FuncId,
+  body: RegionId,
+  stage: IntrospectStage,
+  canonical_spec: CanonicalSpecId | #none,
+  canonical_hash: CanonicalSpecHash | #none,
+  pre_spec_hash: Digest,
+  residual_digest: Digest,
+  folded_nodes: int,
+  residual_nodes: int,
+  pruned_nodes: int,
+  cache_hit: bool,
+}
+
+/// Collects all regions transitively reachable inside [module] starting from [root].
+local collect_reachable_regions(module: ZirModule, root: RegionId) -> [RegionId] {
+  loop {
+    initial stk: [RegionId] = [root];
+    initial seen: Map(int, bool) = Map();
+    initial .out: [RegionId] = [];
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, rid) -> if seen.contains(rid) {
+        stk' = rest;
+      } else {
+        seen' = seen.set(rid, true);
+        match module.regions[rid] {
+          #outOfBounds -> {
+            stk' = rest;
+          },
+          reg -> {
+            out' = out.push(rid);
+            stk' = loop k {
+              initial .s = rest;
+              while k < reg.nodes.len;
+              nid = get_int(reg.nodes, k, -1);
+              s' = match module.nodes[nid] {
+                #outOfBounds -> s,
+                nd -> push_child_regions(module, nd.kind, s),
+              };
+            }.s;
+          },
+        };
+      },
+    };
+  }.out
+}
+
+/// Counts `(folded_nodes, residual_nodes, pruned_nodes)` reachable from [root] in [residual].
+count_region_stage_tags(residual: ResidualZir, root: RegionId) -> (int, int, int) {
+  module = residual.residual_module;
+  rids = collect_reachable_regions(module, root);
+  res = loop i {
+    initial .folded = 0;
+    initial .res_n = 0;
+    initial .pruned = 0;
+    while i < rids.len;
+    rid = get_int(rids, i, -1);
+    (folded', res_n', pruned') = match module.regions[rid] {
+      #outOfBounds -> (folded, res_n, pruned),
+      reg -> {
+        inner = loop k {
+          initial .f1 = folded;
+          initial .r1 = res_n;
+          initial .p1 = pruned;
+          while k < reg.nodes.len;
+          nid = get_int(reg.nodes, k, -1);
+          outs: [int] = match zir_node_outputs(module, nid) { #none -> [], #some(xs) -> xs };
+          sub = loop j {
+            initial .f2 = f1;
+            initial .r2 = r1;
+            initial .p2 = p1;
+            while j < outs.len;
+            vid = get_int(outs, j, -1);
+            (f2', r2', p2') = match residual.side_table.get(vid) {
+              #notFound -> (f2, r2, p2),
+              #staticConst(_) -> (f2 + 1, r2, p2),
+              #dynamic -> (f2, r2 + 1, p2),
+              #pruned -> (f2, r2, p2 + 1),
+            };
+          };
+          f1' = sub.f2;
+          r1' = sub.r2;
+          p1' = sub.p2;
+        };
+        (inner.f1, inner.r1, inner.p1)
+      },
+    };
+  };
+  (res.folded, res.res_n, res.pruned)
+}
+
+/// Checks BTA `#hint` ceiling against value binding-time flags `(value_bt, value_is_hint)` for [root].
+check_bta_hint_ceiling(
+  residual: ResidualZir,
+  root: RegionId,
+  value_bts: [BindingTime],
+  value_hints: [bool],
+) -> #ok | #err(ResidualQueryError) {
+  module = residual.residual_module;
+  if value_bts.len != module.values.len || value_hints.len != module.values.len {
+    #err(#btaModuleMismatch(value_bts.len, module.values.len))
+  } else {
+    rids = collect_reachable_regions(module, root);
+    escapes = loop i {
+      initial .cnt = 0;
+      while i < rids.len;
+      rid = get_int(rids, i, -1);
+      cnt' = match module.regions[rid] {
+        #outOfBounds -> cnt,
+        reg -> {
+          c1 = loop j {
+            initial .cc = cnt;
+            while j < reg.params.len;
+            vid = get_int(reg.params, j, -1);
+            is_h = value_hints[vid] else #outOfBounds -> false;
+            bt = value_bts[vid] else #outOfBounds -> #staticBt;
+            if is_h && bt == #dynamicBt {
+              cc' = cc + 1;
+            };
+          }.cc;
+          loop k {
+            initial .cc = c1;
+            while k < reg.nodes.len;
+            nid = get_int(reg.nodes, k, -1);
+            outs: [int] = match zir_node_outputs(module, nid) { #none -> [], #some(xs) -> xs };
+            cc' = loop j {
+              initial .c2 = cc;
+              while j < outs.len;
+              vid = get_int(outs, j, -1);
+              is_h = value_hints[vid] else #outOfBounds -> false;
+              bt = value_bts[vid] else #outOfBounds -> #staticBt;
+              if is_h && bt == #dynamicBt {
+                c2' = c2 + 1;
+              };
+            }.c2;
+          }.cc
+        },
+      };
+    }.cnt;
+    if escapes == 0 then #ok else #err(#hintCeilingEscape(escapes))
+  }
+}
+
+/// Resolves [operand] against `ctx.residual` into `(func_id, canonical_spec, canonical_hash)`.
+local resolve_operand_func(ctx: ResidualQueryContext, operand: CallableOperand, body: RegionId) -> #ok(
+  (FuncId, CanonicalSpecId | #none, CanonicalSpecHash | #none),
+)
+  | #err(ResidualQueryError) {
+  module = ctx.residual.residual_module;
+  fid_res = match operand {
+    #declaredFn(fid, _, _) -> if fid >= 0 && fid < module.funcs.len then #ok(fid) else #err(
+      #missingResidualFunc(fid),
+    ),
+    #zirRef(fid, _) -> if fid >= 0 && fid < module.funcs.len then #ok(fid) else #err(
+      #missingResidualFunc(fid),
+    ),
+    _ -> {
+      found = loop i {
+        initial .hit = 0;
+        initial done = false;
+        while i < module.funcs.len && !done;
+        is_b = match module.funcs[i] { #outOfBounds -> false, f -> f.body == body };
+        if is_b {
+          hit' = i;
+          done' = true;
+        };
+      }.hit;
+      #ok(found)
+    },
+  };
+  match fid_res {
+    #err(e) -> #err(e),
+    #ok(fid) -> if !ctx.has_spec_dedup { #ok((fid, #none, #none)) } else {
+      hit = loop i {
+        initial .cid: CanonicalSpecId | #none = #none;
+        initial .ch: CanonicalSpecHash | #none = #none;
+        while i < ctx.spec_dedup.shared_entries.len && match cid { #none -> true, _ -> false };
+        step: (CanonicalSpecId | #none, CanonicalSpecHash | #none) = match ctx.spec_dedup.shared_entries[i] {
+          #outOfBounds -> (cid, ch),
+          e -> match e.zir_func { #none -> (cid, ch), zf -> if zf == fid then (e.id, e.hash) else (cid, ch) },
+        };
+        (cid', ch') = step;
+      };
+      #ok((fid, hit.cid, hit.ch))
+    },
+  }
+}
+
+/// Evaluates `f::residual` against [ctx], enforcing declaration and `#hint`-ceiling rules
+/// (`design/05-02 §3.7`).
+///
+/// Mirrors `crates/zed-stage/src/interleave/residual_query.rs::query_callable_residual`.
+query_callable_residual(
+  ctx: ResidualQueryContext,
+  operand: CallableOperand,
+  spec_key: SpecKey | #none,
+  stage: EvalStage,
+  span: Span,
+) -> #ok(CallableResidualView) | #err(ResidualQueryError) {
+  match read_callable_residual(operand, stage, span) {
+    #err(diag) -> #err(#introspect(diag)),
+    #ok((body0, introspect_stage)) -> match resolve_operand_func(ctx, operand, body0) {
+      #err(e) -> #err(e),
+      #ok((fid0, cid0, ch0)) -> {
+        resolved = match spec_key {
+          #none -> #ok((fid0, body0, cid0, ch0)),
+          sk -> if !ctx.has_spec_dedup { #err(#unknownSpecKey(sk)) } else {
+            match spec_dedup_lookup_key(ctx.spec_dedup, sk) {
+              #none -> #err(#unknownSpecKey(sk)),
+              cid -> match spec_dedup_entry(ctx.spec_dedup, cid) {
+                #none -> #err(#unknownSpecKey(sk)),
+                ent -> {
+                  (fid1, body1) = match ent.zir_func {
+                    #none -> (fid0, body0),
+                    zf -> match ctx.residual.residual_module.funcs[zf] {
+                      #outOfBounds -> (zf, body0),
+                      fd -> (zf, fd.body),
+                    },
+                  };
+                  #ok((fid1, body1, ent.id, ent.hash))
+                },
+              },
+            }
+          },
+        };
+        match resolved {
+          #err(e) -> #err(e),
+          #ok((func_id, body, canonical_spec, canonical_hash)) -> if body < 0
+            || body >= ctx.residual.residual_module.regions.len { #err(#missingResidualRegion(body)) } else {
+            (folded_nodes, residual_nodes, pruned_nodes) = count_region_stage_tags(ctx.residual, body);
+            res_dig = match alpha_hash_module(ctx.residual.residual_module, ctx.interner) {
+              #err(_) -> digest_zero(),
+              d -> d,
+            };
+            #ok(
+              CallableResidualView(
+                func_id:,
+                body:,
+                stage: introspect_stage,
+                canonical_spec:,
+                canonical_hash:,
+                pre_spec_hash: ctx.residual.pre_spec_hash,
+                residual_digest: res_dig,
+                folded_nodes:,
+                residual_nodes:,
+                pruned_nodes:,
+                cache_hit: false,
+              ),
+            )
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Helper building an `E_INTROSPECT_STAGE_VIOLATION` diagnostic at [span].
+residual_stage_diag(span: Span, msg: Utf8String) -> DiagDoc = diag_error(
+  e_introspect_stage_violation(),
+  span,
+  msg,
+);

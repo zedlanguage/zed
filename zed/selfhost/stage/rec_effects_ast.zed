@@ -1,0 +1,285 @@
+//! Strictly iterative AST structural, allocation, indirect-call, loop, and callee metadata scanner feeding
+//! `stage.rec_effects` termination certificate synthesis (`design/05-02 §4.1–§4.4`).
+//!
+//! Mirrors: crates/zed-stage/src/rec_effects_ast.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import stage.p2_core.ast_util.{StageResolvedView, push_expr_children, unwrap_decl_id};
+
+import stage.rec_effects_ast_scan.{
+  LoopVarInfo,
+  analyze_loop_variant,
+  count_bind_targets,
+  count_pat_locals,
+  is_builtin_allocating_combinator,
+  is_builtin_allocating_method,
+};
+
+/// Static stack-frame word size in bytes (`16` bytes matching `zed-rt::Word` ABI).
+rec_word_bytes() -> int = 16;
+
+/// Loop site entry `(loop_expr, variant_info)` discovered inside a callable body.
+struct LoopSiteInfo { expr: ExprId, var_info: LoopVarInfo }
+
+/// Per-callable AST structural, allocation, indirect-call, loop, and callee summary used to synthesize an
+/// independent `TerminationCert` without trusting checker flags.
+///
+/// Mirrors `DeclCertInfo`.
+struct DeclCertInfo {
+  param_names: [SymId],
+  is_method: bool,
+  body: ExprId,
+  own_frame_bytes: int,
+  has_heap_alloc: bool,
+  has_indirect_call: bool,
+  callees: [DefId],
+  fn_refs: [DefId],
+  callback_defs: [DefId],
+  loops: [LoopSiteInfo],
+  fors: [ExprId],
+  expr_ids_seen: Map(int, bool),
+}
+
+/// Mutable scan state accumulated while walking one callable body.
+local struct BodyScanAcc {
+  callees: [DefId],
+  seen_c: Map(int, bool),
+  fn_refs: [DefId],
+  seen_f: Map(int, bool),
+  loops: [LoopSiteInfo],
+  fors: [ExprId],
+  seen_e: Map(int, bool),
+  locals: int,
+  heap: bool,
+  indirect: bool,
+}
+
+/// Records a known declared function [d] into `(callees, fn_refs)` on [acc].
+local acc_record_func_call(acc: BodyScanAcc, d: DefId) -> BodyScanAcc {
+  acc1 = if acc.seen_c.contains(d.raw) then acc else acc with {
+    seen_c = acc.seen_c.set(d.raw, true),
+    callees = acc.callees.push(d),
+  };
+  if acc1.seen_f.contains(d.raw) then acc1 else acc1 with {
+    seen_f = acc1.seen_f.set(d.raw, true),
+    fn_refs = acc1.fn_refs.push(d),
+  }
+}
+
+/// Handles a `#call(c)` expression during body scanning.
+local scan_call_expr(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  eid: ExprId,
+  callee: ExprId,
+  argc: int,
+  acc: BodyScanAcc,
+) -> BodyScanAcc {
+  def_opt = match resolved.expr_defs.get(eid) {
+    #notFound -> match resolved.expr_defs.get(callee) { #notFound -> #none, d -> d },
+    d -> d,
+  };
+  match def_opt {
+    #none -> match arena_expr(ast, callee) {
+      #atom(_) -> if argc > 0 then acc with { heap = true } else acc,
+      #name(sym) -> {
+        nm = match interner_resolve(interner, sym) { #none -> "", s -> s };
+        if nm == "List"
+          || nm == "Array"
+          || nm == "Set"
+          || nm == "Map"
+          || nm == "Vec"
+          || nm == "Bytes"
+          || nm == "Seq"
+          || is_builtin_allocating_combinator(nm) { acc with { heap = true } } else {
+          acc with { indirect = true, heap = true }
+        }
+      },
+      _ -> acc with { indirect = true, heap = true },
+    },
+    d -> if resolved.def_is_func.get(d.raw) else #notFound -> false {
+      acc_record_func_call(acc, d)
+    } else if resolved.def_is_prelude_fn.get(d.raw) else #notFound -> false {
+      nm = match resolved.def_names.get(d.raw) {
+        #notFound -> "",
+        s -> match interner_resolve(interner, s) { #none -> "", t -> t },
+      };
+      if is_builtin_allocating_combinator(nm) then acc with { heap = true } else acc
+    } else { acc with { indirect = true, heap = true } },
+  }
+}
+
+/// Steps one AST expression [eid] into [acc0].
+local scan_one_expr_node(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  eid: ExprId,
+  acc0: BodyScanAcc,
+) -> BodyScanAcc {
+  acc = acc0 with { seen_e = acc0.seen_e.set(eid, true) };
+  match arena_expr(ast, eid) {
+    #none -> acc,
+    #array(_) -> acc with { heap = true },
+    #record(_) -> acc with { heap = true },
+    #with(_) -> acc with { heap = true },
+    #string(_) -> acc with { heap = true },
+    #stringInterp(_) -> acc with { heap = true },
+    #range(_) -> acc with { heap = true },
+    #lambda(_) -> acc with { heap = true },
+    #display(d) -> match d { #empty -> acc, _ -> acc with { heap = true } },
+    #tuple(xs) -> if xs.len > 0 then acc with { heap = true } else acc,
+    #binary(b) -> if b.op == #concat then acc with { heap = true } else acc,
+    #for(_) -> acc with { heap = true, fors = acc.fors.push(eid) },
+    #loop(le) -> acc with {
+      loops = acc.loops.push(LoopSiteInfo(expr: eid, var_info: analyze_loop_variant(ast, interner, le.body))),
+    },
+    #match(m) -> {
+      added = loop j {
+        initial .c = 0;
+        while j < m.arms.len;
+        c' = c + match m.arms[j] { #outOfBounds -> 0, arm -> count_pat_locals(ast, arm.pat) };
+      }.c;
+      acc with { locals = acc.locals + added }
+    },
+    #block(blk) -> {
+      added = loop j {
+        initial .c = 0;
+        while j < blk.stmts.len;
+        sid = blk.stmts[j] else #outOfBounds -> -1;
+        c' = c
+          + match arena_stmt(ast, sid) {
+            #bind(b) -> count_bind_targets(b.targets),
+            #indexedDef(_) -> 1,
+            #decl(raw_d) -> match arena_decl(ast, unwrap_decl_id(ast, raw_d)) {
+              #bind(b) -> count_bind_targets(b.targets),
+              _ -> 0,
+            },
+            _ -> 0,
+          };
+      }.c;
+      acc with { locals = acc.locals + added }
+    },
+    #call(c) -> scan_call_expr(ast, resolved, interner, eid, c.callee, c.args.len, acc),
+    #methodCall(mc) -> {
+      nm = match interner_resolve(interner, mc.method) { #none -> "", s -> s };
+      acc1 = if is_builtin_allocating_method(nm) then acc with { heap = true } else acc;
+      match resolved.expr_defs.get(eid) {
+        #notFound -> acc1,
+        d -> if resolved.def_is_func.get(d.raw) else #notFound -> false {
+          acc_record_func_call(acc1, d)
+        } else { acc1 },
+      }
+    },
+    #name(_) -> match resolved.expr_defs.get(eid) {
+      #notFound -> acc,
+      d -> {
+        is_f = resolved.def_is_func.get(d.raw) else #notFound -> false;
+        if is_f && !acc.seen_f.contains(d.raw) then acc with {
+          seen_f = acc.seen_f.set(d.raw, true),
+          fn_refs = acc.fn_refs.push(d),
+        } else acc
+      },
+    },
+    _ -> acc,
+  }
+}
+
+/// Scans one callable body rooted at [body] iteratively in `O(|body|)` time.
+local scan_one_body(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  param_names: [SymId],
+  is_method: bool,
+  body: ExprId,
+) -> DeclCertInfo {
+  res = loop {
+    initial stk: [ExprId] = [body];
+    initial .acc = BodyScanAcc(
+      callees: [],
+      seen_c: Map(),
+      fn_refs: [],
+      seen_f: Map(),
+      loops: [],
+      fors: [],
+      seen_e: Map(),
+      locals: 0,
+      heap: false,
+      indirect: false,
+    );
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, eid) -> {
+        stk' = push_expr_children(ast, eid, rest);
+        acc' = scan_one_expr_node(ast, resolved, interner, eid, acc);
+      },
+    };
+  }.acc;
+  raw_frame = (param_names.len + res.locals + 1) * rec_word_bytes();
+  own_frame_bytes = if raw_frame < rec_word_bytes() then rec_word_bytes() else raw_frame;
+  DeclCertInfo(
+    param_names:,
+    is_method:,
+    body:,
+    own_frame_bytes:,
+    has_heap_alloc: res.heap,
+    has_indirect_call: res.indirect,
+    callees: res.callees,
+    fn_refs: res.fn_refs,
+    callback_defs: [],
+    loops: res.loops,
+    fors: res.fors,
+    expr_ids_seen: res.seen_e,
+  )
+}
+
+/// Scans all top-level callable declarations in [top_decls] iteratively in `O(|AST|)` time.
+///
+/// Mirrors `crates/zed-stage/src/rec_effects_ast.rs::scan_callable_decls`.
+scan_callable_decls(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: StageResolvedView,
+  interner: StringInterner,
+) -> Map(int, DeclCertInfo) {
+  loop i {
+    initial .out: Map(int, DeclCertInfo) = Map();
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    inner = unwrap_decl_id(ast, raw_id);
+    out' = match resolved.decl_defs.get(inner) {
+      #notFound -> out,
+      def_id -> match arena_decl(ast, inner) {
+        #function(f) -> {
+          pns = loop j {
+            initial .acc: [SymId] = [];
+            while j < f.params.len;
+            acc' = match f.params[j] { #outOfBounds -> acc, p -> acc.push(p.name) };
+          }.acc;
+          out.set(def_id.raw, scan_one_body(ast, resolved, interner, pns, false, f.body))
+        },
+        #method(m) -> {
+          pns = loop j {
+            initial .acc: [SymId] = [m.receiver];
+            while j < m.params.len;
+            acc' = match m.params[j] { #outOfBounds -> acc, p -> acc.push(p.name) };
+          }.acc;
+          out.set(def_id.raw, scan_one_body(ast, resolved, interner, pns, true, m.body))
+        },
+        _ -> out,
+      },
+    };
+  }.out
+}

@@ -1,0 +1,316 @@
+//! Strict post-`mix` phase ordering enforcement (`design/06-03 §144, §163`).
+//!
+//! Mirrors: crates/zed-stage/src/decides/phase.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+//! [MixQuiescenceProof] certifies that every upstream `mix` / `GuardSelect` node has settled before
+//! `@decides` reflection runs, and [verify_decides_dag_ordering] verifies global causal synchronization and
+//! cycle freedom across [CompileDag].
+
+import ds.bitset.{BitSet, bitset_count_ones, bitset_insert, bitset_union_with, bitset_with_capacity};
+
+import ds.graph.{
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+  digraph_successors,
+};
+
+import ds.id as dsid;
+
+import ds.scc.{tarjan_scc};
+
+import ds.topo.{topo_sort};
+
+import hash.digest.{Digest};
+
+import zir.arr.{get_bool, get_int};
+
+import stage.decides.{DecidesError};
+
+import stage.p2_core.dag_types.{
+  CompileDag,
+  CompileNodeId,
+  CycleWitness,
+  DagEdge,
+  NodeStatus,
+  compile_dag_len,
+  compile_dag_node,
+  compile_dag_outgoing,
+  compile_dag_to_digraph,
+  compile_node_kind_is_initial_pe,
+};
+
+/// Sealed proof token certifying that `mix` partial evaluation has reached quiescence and `@decides`
+/// reflection normalizers are permitted to execute (`design/06-03 §144, §163`).
+///
+/// Mirrors `MixQuiescenceProof`.
+struct MixQuiescenceProof { settled_pe_nodes: int, residual_digest: Digest | #none }
+
+/// Certifies post-`mix` quiescence directly from [dag], settled BTA digest [bta_digest], and [statuses].
+///
+/// Mirrors `MixQuiescenceProof::from_bta_and_dag`.
+mix_quiescence_from_bta_and_dag(dag: CompileDag, bta_digest: Digest, statuses: [NodeStatus]) -> #ok(
+  MixQuiescenceProof,
+)
+  | #err(DecidesError) {
+  n = compile_dag_len(dag);
+  if statuses.len != n {
+    #err(#mixNotQuiescent(n, "DAG status vector length does not match CompileDag node count"))
+  } else {
+    cnt = loop idx {
+      initial .pending = 0;
+      initial .settled = 0;
+      while idx < n;
+      nid = CompileNodeId(raw: idx);
+      is_pe = match compile_dag_node(dag, nid) {
+        #none -> false,
+        nd -> compile_node_kind_is_initial_pe(nd.kind),
+      };
+      if is_pe {
+        st = statuses[idx] else #outOfBounds -> #pending;
+        is_pend = match st {
+          #pending -> true,
+          #inReadyPe -> true,
+          #inReadyCheck -> true,
+          #refused -> true,
+          #poisoned -> true,
+          _ -> false,
+        };
+        if is_pend {
+          pending' = pending + 1;
+        } else {
+          settled' = settled + 1;
+        };
+      };
+    };
+    if cnt.pending > 0 {
+      #err(#mixNotQuiescent(cnt.pending, "upstream `mix` / `GuardSelect` nodes have not settled"))
+    } else { #ok(MixQuiescenceProof(settled_pe_nodes: cnt.settled, residual_digest: bta_digest)) }
+  }
+}
+
+/// Certifies post-`mix` quiescence from a completed unit summary `(refused_cycles_count, pe_count, digest)`.
+mix_quiescence_from_settled_unit(
+  refused_cycles_count: int,
+  settled_pe_nodes: int,
+  residual_digest: Digest | #none,
+) -> #ok(MixQuiescenceProof) | #err(DecidesError) {
+  if refused_cycles_count > 0 {
+    #err(
+      #mixNotQuiescent(
+        refused_cycles_count,
+        "interleaved `Check <-> mix` DAG contains refused Wait-SCC cycles",
+      ),
+    )
+  } else {
+    match residual_digest {
+      #none -> #err(#mixNotQuiescent(1, "residual ZIR is absent; `mix` partial evaluation did not settle")),
+      d -> #ok(MixQuiescenceProof(settled_pe_nodes:, residual_digest: d)),
+    }
+  }
+}
+
+/// Reconstructs path ending at [end_raw] from parent array [parent].
+local reconstruct_decides_path(end_raw: int, parent: [int]) -> [CompileNodeId] {
+  rev = loop {
+    initial .acc: [CompileNodeId] = [CompileNodeId(raw: end_raw)];
+    initial cur = end_raw;
+    initial done = false;
+    while !done;
+    p = get_int(parent, cur, -1);
+    if p < 0 {
+      done' = true;
+    } else {
+      acc' = acc.push(CompileNodeId(raw: p));
+      cur' = p;
+    };
+  }.acc;
+  loop {
+    initial i = rev.len - 1;
+    initial .out: [CompileNodeId] = [];
+    while i >= 0;
+    out' = out.push(rev[i] else #outOfBounds -> CompileNodeId(raw: 0));
+    i' = i - 1;
+  }.out
+}
+
+/// Verifies zero directed paths exist from any `@decides` node back into any `mix` node.
+local check_no_decides_to_mix_path(
+  dag: CompileDag,
+  is_mix: [bool],
+  decides_nodes: [CompileNodeId],
+  n: int,
+) -> #ok | #err(DecidesError) {
+  seeded = loop i {
+    initial .vis = dsid.fill_bools(n, false);
+    initial .q: [int] = [];
+    initial .err: DecidesError | #none = #none;
+    while i < decides_nodes.len && match err { #none -> true, _ -> false };
+    d = decides_nodes[i] else #outOfBounds -> CompileNodeId(raw: 0);
+    if get_bool(is_mix, d.raw, false) {
+      err' = #cycleWithMix(CycleWitness(once_node: d, cycle_nodes: [d]));
+    } else if !get_bool(vis, d.raw, false) {
+      vis' = dsid.set_bool(vis, d.raw, true);
+      q' = q.push(d.raw);
+    };
+  };
+  match seeded.err {
+    #none -> {
+      bfs = loop {
+        initial head = 0;
+        initial q = seeded.q;
+        initial vis = seeded.vis;
+        initial par = dsid.fill_ints(n, -1);
+        initial .err: DecidesError | #none = #none;
+        while head < q.len && match err { #none -> true, _ -> false };
+        u = get_int(q, head, 0);
+        head' = head + 1;
+        outs = compile_dag_outgoing(dag, CompileNodeId(raw: u));
+        step = loop k {
+          initial .q1 = q;
+          initial .v1 = vis;
+          initial .p1 = par;
+          initial .e1: DecidesError | #none = #none;
+          while k < outs.len && match e1 { #none -> true, _ -> false };
+          v = (outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep)).target;
+          if get_bool(is_mix, v.raw, false) {
+            path = reconstruct_decides_path(u, p1).push(v);
+            e1' = #cycleWithMix(CycleWitness(once_node: v, cycle_nodes: path));
+          } else if !get_bool(v1, v.raw, false) {
+            v1' = dsid.set_bool(v1, v.raw, true);
+            p1' = dsid.set_int(p1, v.raw, u);
+            q1' = q1.push(v.raw);
+          };
+        };
+        q' = step.q1;
+        vis' = step.v1;
+        par' = step.p1;
+        err' = step.e1;
+      };
+      match bfs.err { #none -> #ok, e -> #err(e) }
+    },
+    e -> #err(e),
+  }
+}
+
+/// Replaces bitset slot [idx] in `[BitSet]` with `RC=1` in-place reuse.
+local set_bs(xs: [BitSet], idx: int, val: BitSet) -> [BitSet] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Verifies every `@decides` node is causally downstream of EVERY unique `mix` node on [dag].
+local verify_global_mix_dominance(
+  dag: CompileDag,
+  unique_mix: [CompileNodeId],
+  decides_nodes: [CompileNodeId],
+) -> #ok | #err(DecidesError) {
+  n = compile_dag_len(dag);
+  scc = tarjan_scc(compile_dag_to_digraph(dag));
+  num_c = scc.components.len;
+  cond_b = loop idx {
+    initial .gb = digraph_builder_with_nodes(num_c);
+    while idx < n;
+    cu = get_int(scc.component_of, idx, 0);
+    outs = compile_dag_outgoing(dag, CompileNodeId(raw: idx));
+    gb' = loop k {
+      initial .cur = gb;
+      while k < outs.len;
+      v = (outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: 0), kind: #hardDep)).target;
+      cv = get_int(scc.component_of, v.raw, 0);
+      cur' = if cu != cv then digraph_builder_add_edge(cur, dsid.node_id(cu), dsid.node_id(cv)) else cur;
+    }.cur;
+  }.gb;
+  cond_g = digraph_builder_build(cond_b);
+  order: [dsid.NodeId] = match topo_sort(cond_g) { #ok(ord) -> ord, #cycle(_) -> [] };
+  m_count = unique_mix.len;
+  init_r = loop _i {
+    initial .out: [BitSet] = [];
+    while _i < num_c;
+    out' = out.push(bitset_with_capacity(m_count));
+  }.out;
+  reach0 = loop bit {
+    initial .rs = init_r;
+    while bit < m_count;
+    m = unique_mix[bit] else #outOfBounds -> CompileNodeId(raw: 0);
+    comp = get_int(scc.component_of, m.raw, 0);
+    bs0 = rs[comp] else #outOfBounds -> bitset_with_capacity(m_count);
+    (bs1, _) = bitset_insert(bs0, bit);
+    rs' = set_bs(rs, comp, bs1);
+  }.rs;
+  reach = loop oi {
+    initial .rs = reach0;
+    while oi < order.len;
+    cid = order[oi] else #outOfBounds -> dsid.node_id(0);
+    u_bs = rs[cid.raw] else #outOfBounds -> bitset_with_capacity(m_count);
+    succs = digraph_successors(cond_g, cid);
+    rs' = loop k {
+      initial .cur = rs;
+      while k < succs.len;
+      vi = (succs[k] else #outOfBounds -> dsid.node_id(0)).raw;
+      v_bs = cur[vi] else #outOfBounds -> bitset_with_capacity(m_count);
+      (merged, _) = bitset_union_with(v_bs, u_bs);
+      cur' = set_bs(cur, vi, merged);
+    }.cur;
+  }.rs;
+  err_opt = loop i {
+    initial .err: DecidesError | #none = #none;
+    while i < decides_nodes.len && match err { #none -> true, _ -> false };
+    d = decides_nodes[i] else #outOfBounds -> CompileNodeId(raw: 0);
+    comp = get_int(scc.component_of, d.raw, 0);
+    reached = bitset_count_ones(reach[comp] else #outOfBounds -> bitset_with_capacity(m_count));
+    if reached < m_count {
+      err' = #mixNotQuiescent(
+        m_count - reached,
+        "`@decides` node is missing causal synchronization from upstream `mix` node(s)",
+      );
+    };
+  }.err;
+  match err_opt { #none -> #ok, er -> #err(er) }
+}
+
+/// Verifies strictly iteratively that EVERY `@decides` node sits strictly AFTER EVERY upstream `mix` node on
+/// [dag] with zero out-of-bounds IDs and zero back-edges (`design/06-03 §144, §163`).
+///
+/// Mirrors `crates/zed-stage/src/decides/phase.rs::verify_decides_dag_ordering`.
+verify_decides_dag_ordering(
+  dag: CompileDag,
+  mix_nodes: [CompileNodeId],
+  decides_nodes: [CompileNodeId],
+) -> #ok | #err(DecidesError) {
+  n = compile_dag_len(dag);
+  oob_m = loop i {
+    initial .bad = false;
+    while i < mix_nodes.len && !bad;
+    m = mix_nodes[i] else #outOfBounds -> CompileNodeId(raw: -1);
+    if m.raw < 0 || m.raw >= n {
+      bad' = true;
+    };
+  }.bad;
+  if oob_m { #err(#mixNotQuiescent(1, "`mix` node is out of bounds for CompileDag")) } else {
+    oob_d = loop i {
+      initial .bad = false;
+      while i < decides_nodes.len && !bad;
+      d = decides_nodes[i] else #outOfBounds -> CompileNodeId(raw: -1);
+      if d.raw < 0 || d.raw >= n {
+        bad' = true;
+      };
+    }.bad;
+    if oob_d {
+      #err(#mixNotQuiescent(1, "`@decides` node is out of bounds for CompileDag"))
+    } else if mix_nodes.len == 0 || decides_nodes.len == 0 { #ok } else {
+      prep = loop i {
+        initial .is_m = dsid.fill_bools(n, false);
+        initial .uniq: [CompileNodeId] = [];
+        while i < mix_nodes.len;
+        m = mix_nodes[i] else #outOfBounds -> CompileNodeId(raw: 0);
+        if !get_bool(is_m, m.raw, false) {
+          is_m' = dsid.set_bool(is_m, m.raw, true);
+          uniq' = uniq.push(m);
+        };
+      };
+      match check_no_decides_to_mix_path(dag, prep.is_m, decides_nodes, n) {
+        #err(e) -> #err(e),
+        #ok -> verify_global_mix_dominance(dag, prep.uniq, decides_nodes),
+      }
+    }
+  }
+}

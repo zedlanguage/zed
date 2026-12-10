@@ -1,0 +1,200 @@
+//! Master probe and pinned `1x -> 8x` scaling workloads for `zed/selfhost/stage/` Part 2.
+//!
+//! Transitively reaches 100% of all Part 2 `.zed` modules and exposes clean setup/measure entry points for
+//! both 4-way differential verification (`r8_selfhost_port_stage_p2.rs`) and hardware-PMU scaling
+//! (`r8_selfhost_port_stage_p2_scaling.rs`).
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{StringInterner, interner_new};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import stage.fact_wave.{FactWaveInput, FactWaveReport, LiveSpecEdge, SpecFactSeed, fact_wave_report_get};
+
+import stage.fact_wave.solve.{run_fact_waves};
+
+import stage.p2_core.check_types.{ExternalEffects, FactSummary, fact_summary_empty};
+
+import stage.p2_core.dag_types.{
+  CheckDeclNode,
+  CompileDag,
+  CompileNodeId,
+  EvalPeNode,
+  compile_dag_add_edge,
+  compile_dag_add_node,
+  compile_dag_new,
+};
+
+import stage.p2_core.limits.{stage_limits_default};
+
+import stage.part2.{stage_part2_smoke};
+
+import stage.pe_barrier.{pe_barrier_run, pe_barrier_scheduler_new};
+
+import stage.spec_dedup.{CanonicalSpecHash, CanonicalSpecId};
+
+import stage.tests_p2.probe_barriers_interleave.{
+  probe_fact_waves_and_cutoff,
+  probe_interleave_scheduler,
+  probe_pe_barrier_and_cycles,
+};
+
+import stage.tests_p2.probe_eval_residual_spec.{probe_eval_ops_and_cache, probe_residual_and_spec};
+
+import stage.tests_p2.probe_rec_intr_decides.{probe_decides_and_pipeline, probe_rec_effects_and_intrinsics};
+
+/// Prime modulus shared with Rust checksum verification (`1_000_000_007`).
+local checksum_mod() -> int = 1000000007;
+
+/// Deterministically folds an observation vector [xs] into running checksum [acc0].
+probe_fold(acc0: int, xs: [int]) -> int = loop i {
+  initial .h = acc0;
+  while i < xs.len;
+  x = xs[i] else #outOfBounds -> 0;
+  xm = x mod checksum_mod() else #divByZero -> 0;
+  h' = (h * 31 + xm) mod checksum_mod() else #divByZero -> 0;
+}.h;
+
+/// Runs every Part 2 subsystem probe plus the umbrella `stage_part2_smoke` check.
+probe_stage_p2_all() -> [int] {
+  p0 = [stage_part2_smoke()];
+  p1 = probe_pe_barrier_and_cycles();
+  p2 = probe_interleave_scheduler();
+  p3 = probe_fact_waves_and_cutoff();
+  p4 = probe_eval_ops_and_cache();
+  p5 = probe_residual_and_spec();
+  p6 = probe_rec_effects_and_intrinsics();
+  p7 = probe_decides_and_pipeline();
+  p0.concat(p1).concat(p2).concat(p3).concat(p4).concat(p5).concat(p6).concat(p7)
+}
+
+/// Pre-built scaling fixture holding a chain [CompileDag] of length `n` constructed outside measurement.
+struct ScalingDagHandle { dag: CompileDag }
+
+/// Builds a linear `n`-node chain `EvalPe(0) -> CheckDecl(1) -> ... -> CheckDecl(n-1)` outside timing.
+make_scaling_chain_dag(n: int) -> ScalingDagHandle {
+  sp = span_synthetic();
+  built = loop i {
+    initial .d = compile_dag_new();
+    initial prev = -1;
+    while i < n;
+    kind = if i == 0 then #evalPe(
+      EvalPeNode(expr: 0, def: #some(DefId(raw: 0)), key_hash: digest_zero()),
+    ) else #checkDecl(CheckDeclNode(decl: i, def: #some(DefId(raw: i))));
+    (d1, nid) = compile_dag_add_node(d, kind, "n", sp);
+    d' = if prev < 0 then d1 else compile_dag_add_edge(
+      d1,
+      CompileNodeId(raw: prev),
+      nid,
+      if prev == 0 then #peOutcome else #hardDep,
+    );
+    prev' = nid.raw;
+  };
+  ScalingDagHandle(dag: built.d)
+}
+
+/// Linear `O(V + E)` allocating workload: executes `pe_barrier_run` across a pre-built chain DAG.
+pe_barrier_chain_linear(h: ScalingDagHandle) -> int {
+  (_, m) = pe_barrier_run(
+    pe_barrier_scheduler_new(h.dag),
+    h.dag,
+    (_d, _id) -> #settledDynamic,
+    (_d, _id) -> #evaluated(#bool(true)),
+    (_d, _ms, _wto) -> true,
+  );
+  m.check_executions.len
+}
+
+/// Pre-built scaling fixture holding a chain [FactWaveInput] and empty interner outside timing.
+struct ScalingWaveInputHandle { input: FactWaveInput, interner: StringInterner }
+
+/// Builds an `n`-node chain [FactWaveInput] (`n-1 -> n-2 -> ... -> 0`) outside timing.
+make_scaling_wave_input(n: int) -> ScalingWaveInputHandle {
+  sp = span_synthetic();
+  z = digest_zero();
+  built = loop i {
+    initial .seeds: [SpecFactSeed] = [];
+    initial .edges: [LiveSpecEdge] = [];
+    while i < n;
+    eff = ExternalEffects(reads_external: false, writes_external: i == 0);
+    fs = if i == 0 {
+      FactSummary(
+        effects: eff,
+        reads_order_dependent_external: false,
+        writes_non_keypath_external: false,
+        taints: [],
+        capability_grants: [],
+        facets: [],
+      )
+    } else { fact_summary_empty() };
+    s = SpecFactSeed(
+      id: #base(DefId(raw: i)),
+      source_def: DefId(raw: i),
+      canonical_hash: CanonicalSpecHash(digest: z),
+      local_fact_digest: z,
+      local_facts: fs,
+      merged_keys: [],
+      is_cryptosafe: false,
+      clears_taints: false,
+      has_pe_barrier: i == 0,
+      span: sp,
+    );
+    seeds' = seeds.push(s);
+    edges' = if i > 0 then edges.push(
+      LiveSpecEdge(caller: #base(DefId(raw: i)), callee: #base(DefId(raw: i - 1))),
+    ) else edges;
+  };
+  ScalingWaveInputHandle(
+    input: FactWaveInput(seeds: built.seeds, live_edges: built.edges, upstream_pruned_edges: 0, guards: []),
+    interner: interner_new(),
+  )
+}
+
+/// Linear `O(V + E)` allocating workload: solves quiescent fact waves across a pre-built `n`-node chain.
+fact_wave_chain_linear(h: ScalingWaveInputHandle) -> int {
+  match run_fact_waves(h.input, h.interner, stage_limits_default()) {
+    #err(_) -> -1,
+    #ok(rep) -> rep.settled.len,
+  }
+}
+
+/// Pre-built settled [FactWaveReport] handle for `O(1)` zero-allocation lookup probing.
+struct ScalingReportHandle { report: FactWaveReport, target_id: CanonicalSpecId }
+
+/// Solves a chain [FactWaveReport] of size `n` strictly outside measurement.
+make_scaling_settled_report(n: int) -> ScalingReportHandle {
+  h = make_scaling_wave_input(n);
+  rep: FactWaveReport = match run_fact_waves(h.input, h.interner, stage_limits_default()) {
+    #ok(r) -> r,
+    #err(_) -> FactWaveReport(
+      settled: [],
+      index_by_id: Map(),
+      waves_run: 0,
+      pe_barriers_drained: 0,
+      iterable_sccs_solved: 0,
+      nodes_propagated: 0,
+      pruned_edges_severed: 0,
+      guard_decisions: [],
+      zero_overhead_fast_path: false,
+      barrier_quiescence_verified: false,
+      wave_digest: digest_zero(),
+    ),
+  };
+  ScalingReportHandle(report: rep, target_id: #base(DefId(raw: n - 1)))
+}
+
+/// Constant `O(1)` zero-allocation lookup on a pre-built [FactWaveReport].
+fact_wave_lookup_o1(h: ScalingReportHandle) -> int = match fact_wave_report_get(h.report, h.target_id) {
+  #none -> 0,
+  sf -> if sf.effects.writes_external then 1 else 0,
+};
+
+/// Quadratic `O(n^2)` negative control calling linear barrier run `n` times to verify PMU enforcement.
+pe_barrier_chain_quadratic(h: ScalingDagHandle) -> int = loop i {
+  initial .acc = 0;
+  while i < h.dag.nodes.len;
+  acc' = acc + pe_barrier_chain_linear(h);
+}.acc;

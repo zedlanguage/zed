@@ -1,0 +1,237 @@
+//! Independent fail-closed verification and [CompileDag] `Effects(scc)` publication of recursive termination
+//! certificates, `@preallocated` static memory bounds, and Euler-tour `.fold`/`.map` plans
+//! (`design/05-02 §4.1–§4.5`).
+//!
+//! Mirrors: crates/zed-stage/src/rec_effects.rs 1-to-1 in pure `SyntaxMode::DotAssign`. Never trusts checker
+//! termination or static-memory flags blindly: every SCC [TerminationCert] is encoded, decoded, and
+//! independently replayed through `verify.termination_check.verify_termination_cert`.
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+import verify.termination.{TerminationCert};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import stage.p2_core.ast_util.{StageResolvedView};
+
+import stage.p2_core.check_types.{
+  DefTerminationVerdict,
+  IterationOrder,
+  RecFoldPlan,
+  RecMapPlan,
+  TerminationTable,
+  e_preallocated_unbounded,
+  e_total_unproved_termination,
+};
+
+import stage.p2_core.dag_types.{CompileDag};
+
+import stage.rec_effects_ast.{scan_callable_decls};
+
+import stage.rec_effects_cert.{CertBuildCtx, build_scc_termination_cert, group_verdicts_into_sccs};
+
+import stage.rec_effects_pub.{
+  ensure_scc_effects_node,
+  map_defs_to_existing_effects_nodes,
+  publish_euler_ops,
+  publish_state_new,
+  publish_state_publish_scc,
+};
+
+import stage.rec_effects_pub.zir_reverify.{
+  CompiledRecEffect,
+  RecEffectsTable,
+  reverify_sccs_against_zir_module,
+};
+
+/// Returns `true` iff [def] has an independently verified `#alwaysEnds` verdict in [tbl].
+rec_effects_is_verified_always_ends(tbl: RecEffectsTable, def: DefId) -> bool {
+  match tbl.defs.get(def.raw) {
+    #notFound -> false,
+    e -> match e.ending { #alwaysEnds(_, _) -> true, _ -> false },
+  }
+}
+
+/// Returns the independently verified `StaticBytes(b)` bound for [def] in [tbl], or `#none`.
+rec_effects_verified_static_bytes(tbl: RecEffectsTable, def: DefId) -> int | #none {
+  match tbl.defs.get(def.raw) { #notFound -> #none, e -> match e.memory { #staticBytes(b) -> b, _ -> #none } }
+}
+
+/// Returns the published [CompiledRecEffect] for [def], or `#none`.
+rec_effects_get(tbl: RecEffectsTable, def: DefId) -> CompiledRecEffect | #none {
+  match tbl.defs.get(def.raw) { #notFound -> #none, e -> e }
+}
+
+/// Translates termination verdicts and `.fold`/`.map` plans into self-contained [TerminationCert]s,
+/// independently verifies every SCC fail-closed via `verify`, and publishes verified effects onto [dag0].
+///
+/// Mirrors `crates/zed-stage/src/rec_effects.rs::publish_rec_effects_from_typed`.
+publish_rec_effects_from_typed(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: StageResolvedView,
+  table: TerminationTable,
+  fix_orders: Map(int, IterationOrder),
+  fold_plans: [RecFoldPlan],
+  map_plans: [RecMapPlan],
+  neg_defs: Map(int, bool),
+  interner: StringInterner,
+  dag0: CompileDag,
+) -> (CompileDag, RecEffectsTable) {
+  decl_info = scan_callable_decls(ast, top_decls, resolved, interner);
+  scc_groups = group_verdicts_into_sccs(table, decl_info);
+  existing = map_defs_to_existing_effects_nodes(dag0);
+  res = loop raw_idx {
+    initial .dag = dag0;
+    initial .st = publish_state_new();
+    while raw_idx < scc_groups.len;
+    empty_ds: [DefId] = [];
+    members = scc_groups[raw_idx] else #outOfBounds -> empty_ds;
+    span = if members.len > 0 {
+      d0 = members[0] else #outOfBounds -> DefId(raw: -1);
+      match table.verdicts.get(d0.raw) { #notFound -> span_synthetic(), v -> v.span }
+    } else { span_synthetic() };
+    (dag1, dag_node) = ensure_scc_effects_node(dag, raw_idx, members, existing, span);
+    dag' = dag1;
+    verdicts = loop k {
+      initial .vs: [DefTerminationVerdict] = [];
+      while k < members.len;
+      d = members[k] else #outOfBounds -> DefId(raw: -1);
+      vs' = match table.verdicts.get(d.raw) { #notFound -> vs, v -> vs.push(v) };
+    }.vs;
+    bctx = CertBuildCtx(
+      ast:,
+      table:,
+      decl_info:,
+      fix_orders:,
+      interner:,
+      verified_callees: st.verified_callees,
+      neg_defs:,
+    );
+    cert = build_scc_termination_cert(bctx, raw_idx, members);
+    st' = publish_state_publish_scc(st, raw_idx, dag_node, members, verdicts, cert, interner);
+  };
+  tbl_fin = publish_euler_ops(
+    fold_plans,
+    map_plans,
+    decl_info,
+    res.st.table.def_order,
+    res.st.def_to_scc,
+    res.st.table,
+  );
+  (res.dag, tbl_fin)
+}
+
+/// Fail-closed entry point for publishing an externally supplied (or tampered) [TerminationCert].
+///
+/// Mirrors `crates/zed-stage/src/rec_effects.rs::publish_external_scc_cert_checked`.
+publish_external_scc_cert_checked(
+  table0: RecEffectsTable,
+  dag0: CompileDag,
+  scc_id: int,
+  members: [DefId],
+  verdicts: [DefTerminationVerdict],
+  cert: TerminationCert,
+  interner: StringInterner | #none,
+) -> (CompileDag, RecEffectsTable) {
+  span = match verdicts[0] { #outOfBounds -> span_synthetic(), v -> v.span };
+  existing = map_defs_to_existing_effects_nodes(dag0);
+  (dag1, dag_node) = ensure_scc_effects_node(dag0, scc_id, members, existing, span);
+  st0 = publish_state_new() with { table = table0 };
+  st1 = publish_state_publish_scc(st0, scc_id, dag_node, members, verdicts, cert, interner);
+  (dag1, st1.table)
+}
+
+/// Emits fail-closed diagnostics for any `@total` or `@preallocated` callable whose certificate failed
+/// independent verification.
+///
+/// Mirrors `enforce_verified_rec_effects`.
+enforce_verified_rec_effects(
+  table: TerminationTable,
+  effects: RecEffectsTable,
+  interner: StringInterner,
+  defs: [DefId],
+) -> [DiagDoc] {
+  loop i {
+    initial .diags: [DiagDoc] = [];
+    while i < defs.len;
+    d = defs[i] else #outOfBounds -> DefId(raw: -1);
+    diags' = match rec_effects_get(effects, d) {
+      #none -> diags,
+      eff -> match table.verdicts.get(d.raw) {
+        #notFound -> diags,
+        v -> {
+          fn_name = match interner_resolve(interner, v.name) { #none -> "?", s -> s };
+          checker_proved = match v.ending { #unproved(_) -> false, _ -> true };
+          eff_unp = match eff.ending { #unproved(_, _) -> true, _ -> false };
+          d1 = if v.is_total_annotated && checker_proved && eff_unp {
+            diags.push(
+              diag_with_note(
+                diag_error(
+                  e_total_unproved_termination(),
+                  v.span,
+                  "`@total` function `" ++ fn_name ++ "` failed independent termination verification",
+                ),
+                "ensure every callee is proved `@total` and avoid uninstrumented indirect/negative calls",
+              ),
+            )
+          } else { diags };
+          had_static = match v.memory { #staticBytes(_) -> true, _ -> false };
+          has_ver_static = match rec_effects_verified_static_bytes(effects, d) { #none -> false, _ -> true };
+          if v.is_preallocated && had_static && !has_ver_static {
+            d1.push(
+              diag_with_note(
+                diag_error(
+                  e_preallocated_unbounded(),
+                  v.span,
+                  "`@preallocated` function `" ++ fn_name ++ "` failed independent static-memory check",
+                ),
+                "avoid heap allocations and non-tail recursion inside `@preallocated` functions",
+              ),
+            )
+          } else { d1 }
+        },
+      },
+    };
+  }.diags
+}
+
+/// Re-verifies every published SCC directly against elaborated [module] and emits diagnostics for any
+/// downgraded definitions.
+///
+/// Mirrors `crates/zed-stage/src/rec_effects.rs::reverify_rec_effects_against_zir`.
+reverify_rec_effects_against_zir(
+  effects0: RecEffectsTable,
+  module: ZirModule,
+  func_ids: Map(int, FuncId),
+  user_fids: [FuncId],
+  table: TerminationTable,
+  interner: StringInterner,
+) -> (RecEffectsTable, int, [DiagDoc]) {
+  (effects1, down_sccs, down_defs) = reverify_sccs_against_zir_module(
+    effects0,
+    module,
+    func_ids,
+    user_fids,
+    interner,
+  );
+  diags = if down_defs.len == 0 then [] else enforce_verified_rec_effects(
+    table,
+    effects1,
+    interner,
+    down_defs,
+  );
+  (effects1, down_sccs, diags)
+}

@@ -1,0 +1,271 @@
+//! Metered `kernel` execution helpers, `ReflectMeter`, expression byte estimation, and canonical kernel-term
+//! digesting for staged user-written `@decides` procedures (`design/04-06 §4.2`).
+//!
+//! Mirrors: crates/zed-stage/src/decides/kernel_exec.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
+
+import kernel.error.{opt_interner_some};
+
+import kernel.term.{TermArena, term_get};
+
+import kernel.term_hash.{term_node_digest_with_interner};
+
+import kernel.value_types.{TermId, ValArena};
+
+import verify.proof_kernel.expr.{BinOp, ProofExpr, UnOp};
+
+import stage.decides.{DecidesError};
+
+import stage.p2_core.limits.{StageLimits};
+
+/// Explicit `Domain::Cert` tag for canonical [TermArena] normalizer body digests.
+///
+/// Mirrors `DECIDES_KERNEL_TERM_TAG`.
+decides_kernel_term_tag() -> Utf8String = "zed.stage.decides.kernel_term.v1";
+
+/// Metered work + memory counter tracking every reflection/normalization step against [StageLimits].
+///
+/// Mirrors `ReflectMeter`.
+struct ReflectMeter { work_used: int, mem_used: int, limits: StageLimits }
+
+/// Creates a zeroed [ReflectMeter] bound to [limits].
+reflect_meter_new(limits: StageLimits) -> ReflectMeter = ReflectMeter(work_used: 0, mem_used: 0, limits:);
+
+/// Charges [steps] against `m.limits.work_limit`.
+reflect_meter_tick(m: ReflectMeter, steps: int) -> #ok(ReflectMeter) | #err(DecidesError) {
+  nw = m.work_used + steps;
+  if nw > m.limits.work_limit then #err(#workLimitExceeded(m.limits.work_limit, nw)) else #ok(
+    m with { work_used = nw },
+  )
+}
+
+/// Charges [bytes] against `m.limits.mem_limit_bytes`.
+reflect_meter_charge_bytes(m: ReflectMeter, bytes: int) -> #ok(ReflectMeter) | #err(DecidesError) {
+  nm = m.mem_used + bytes;
+  if nm > m.limits.mem_limit_bytes then #err(#memoryLimitExceeded(m.limits.mem_limit_bytes, nm)) else #ok(
+    m with { mem_used = nm },
+  )
+}
+
+/// Strictly iterative byte-footprint estimate for [ProofExpr] used in `StageLimits(W, M)`.
+///
+/// Mirrors `estimate_expr_bytes`.
+estimate_expr_bytes(expr: ProofExpr) -> int {
+  loop {
+    initial stk: [ProofExpr] = [expr];
+    initial .bytes = 0;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, node) -> {
+        b1 = bytes + 48;
+        match node {
+          #val(_) -> {
+            bytes' = b1;
+            stk' = rest;
+          },
+          #var(_) -> {
+            bytes' = b1;
+            stk' = rest;
+          },
+          #unary(u) -> {
+            bytes' = b1;
+            stk' = rest.push(u.arg);
+          },
+          #binary(b) -> {
+            bytes' = b1;
+            stk' = rest.push(b.rhs).push(b.lhs);
+          },
+          #ifExpr(ife) -> {
+            bytes' = b1;
+            stk' = rest.push(ife.else_branch).push(ife.then_branch).push(ife.cond);
+          },
+          #tuple(xs) -> {
+            bytes' = b1 + xs.len * 24;
+            stk' = rest.concat(xs);
+          },
+          #call(c) -> {
+            bytes' = b1 + c.args.len * 24;
+            stk' = rest.concat(c.args);
+          },
+          #letExpr(le) -> {
+            bytes' = b1;
+            stk' = rest.push(le.body).push(le.value);
+          },
+        };
+      },
+    };
+  }.bytes
+}
+
+/// Computes an alpha- and interning-order-invariant canonical BLAKE3 digest over `(va, ta, root, input_var)`.
+///
+/// Mirrors `crates/zed-stage/src/decides/kernel_exec.rs::compute_kernel_term_digest`.
+compute_kernel_term_digest(
+  va: ValArena,
+  ta: TermArena,
+  root: TermId,
+  input_var: SymId,
+  interner: StringInterner,
+) -> Digest | #none {
+  match term_get(ta, root) {
+    #none -> #none,
+    _ -> {
+      var_str = match interner_resolve(interner, input_var) { #none -> "", s -> s };
+      anchor = hasher_new(#cert).write_str(decides_kernel_term_tag()).write_str(var_str).finish;
+      term_node_digest_with_interner(va, ta, root, anchor, opt_interner_some(interner))
+    },
+  }
+}
+
+/// Pre-interned AST and operator tag symbols for encoding [ProofExpr] into kernel values.
+///
+/// Mirrors `EncodeTags`.
+struct EncodeTags {
+  val_tag: SymId,
+  var_tag: SymId,
+  un_tag: SymId,
+  bin_tag: SymId,
+  if_tag: SymId,
+  tup_tag: SymId,
+  call_tag: SymId,
+  let_tag: SymId,
+  un_neg: SymId,
+  un_not: SymId,
+  un_abs: SymId,
+  bin_add: SymId,
+  bin_sub: SymId,
+  bin_mul: SymId,
+  bin_div_euclid: SymId,
+  bin_mod_euclid: SymId,
+  bin_eq: SymId,
+  bin_ne: SymId,
+  bin_lt: SymId,
+  bin_le: SymId,
+  bin_gt: SymId,
+  bin_ge: SymId,
+  bin_and: SymId,
+  bin_or: SymId,
+  bin_implies: SymId,
+}
+
+/// Interns all canonical [EncodeTags] symbols in deterministic order.
+///
+/// Mirrors `EncodeTags::from_interner`.
+encode_tags_from_interner(it0: StringInterner) -> (StringInterner, EncodeTags) {
+  (it1, val_tag) = interner_intern(it0, "val");
+  (it2, var_tag) = interner_intern(it1, "var");
+  (it3, un_tag) = interner_intern(it2, "unary");
+  (it4, bin_tag) = interner_intern(it3, "binary");
+  (it5, if_tag) = interner_intern(it4, "if");
+  (it6, tup_tag) = interner_intern(it5, "tuple");
+  (it7, call_tag) = interner_intern(it6, "call");
+  (it8, let_tag) = interner_intern(it7, "let");
+  (it9, un_neg) = interner_intern(it8, "un_neg");
+  (it10, un_not) = interner_intern(it9, "un_not");
+  (it11, un_abs) = interner_intern(it10, "un_abs");
+  (it12, bin_add) = interner_intern(it11, "bin_add");
+  (it13, bin_sub) = interner_intern(it12, "bin_sub");
+  (it14, bin_mul) = interner_intern(it13, "bin_mul");
+  (it15, bin_div_euclid) = interner_intern(it14, "bin_div_euclid");
+  (it16, bin_mod_euclid) = interner_intern(it15, "bin_mod_euclid");
+  (it17, bin_eq) = interner_intern(it16, "bin_eq");
+  (it18, bin_ne) = interner_intern(it17, "bin_ne");
+  (it19, bin_lt) = interner_intern(it18, "bin_lt");
+  (it20, bin_le) = interner_intern(it19, "bin_le");
+  (it21, bin_gt) = interner_intern(it20, "bin_gt");
+  (it22, bin_ge) = interner_intern(it21, "bin_ge");
+  (it23, bin_and) = interner_intern(it22, "bin_and");
+  (it24, bin_or) = interner_intern(it23, "bin_or");
+  (it25, bin_implies) = interner_intern(it24, "bin_implies");
+  (
+    it25,
+    EncodeTags(
+      val_tag:,
+      var_tag:,
+      un_tag:,
+      bin_tag:,
+      if_tag:,
+      tup_tag:,
+      call_tag:,
+      let_tag:,
+      un_neg:,
+      un_not:,
+      un_abs:,
+      bin_add:,
+      bin_sub:,
+      bin_mul:,
+      bin_div_euclid:,
+      bin_mod_euclid:,
+      bin_eq:,
+      bin_ne:,
+      bin_lt:,
+      bin_le:,
+      bin_gt:,
+      bin_ge:,
+      bin_and:,
+      bin_or:,
+      bin_implies:,
+    ),
+  )
+}
+
+/// Maps [UnOp] to its pre-interned tag symbol in [tags].
+encode_tags_unop(tags: EncodeTags, op: UnOp) -> SymId = match op {
+  #neg -> tags.un_neg,
+  #not -> tags.un_not,
+  #abs -> tags.un_abs,
+};
+
+/// Maps [BinOp] to its pre-interned tag symbol in [tags].
+encode_tags_binop(tags: EncodeTags, op: BinOp) -> SymId = match op {
+  #add -> tags.bin_add,
+  #sub -> tags.bin_sub,
+  #mul -> tags.bin_mul,
+  #divEuclid -> tags.bin_div_euclid,
+  #modEuclid -> tags.bin_mod_euclid,
+  #eq -> tags.bin_eq,
+  #ne -> tags.bin_ne,
+  #lt -> tags.bin_lt,
+  #le -> tags.bin_le,
+  #gt -> tags.bin_gt,
+  #ge -> tags.bin_ge,
+  #and -> tags.bin_and,
+  #or -> tags.bin_or,
+  #implies -> tags.bin_implies,
+};
+
+/// Metered evaluation helper for staged user-written boolean kernel deciders returning `#ok(meter)` when the
+/// root term is a `#lit` boolean `true` or `#err(#normalizerRefuted)` otherwise.
+run_staged_kernel_decider(
+  name: Utf8String,
+  va: ValArena,
+  ta: TermArena,
+  root: TermId,
+  formula: ProofExpr,
+  meter0: ReflectMeter,
+) -> #ok(ReflectMeter) | #err(DecidesError) {
+  match reflect_meter_charge_bytes(meter0, estimate_expr_bytes(formula)) {
+    #err(e) -> #err(e),
+    #ok(m1) -> match reflect_meter_tick(m1, 1) {
+      #err(e) -> #err(e),
+      #ok(m2) -> match term_get(ta, root) {
+        #lit(vid) -> match va.nodes[vid.raw] {
+          #bool(true) -> #ok(m2),
+          #bool(false) -> #err(
+            #normalizerRefuted(name, "staged kernel `@decides` procedure returned `false`"),
+          ),
+          _ -> #err(#normalizerRefuted(name, "staged kernel `@decides` procedure did not return a `bool`")),
+        },
+        _ -> #err(#normalizerRefuted(name, "staged kernel evaluation failed closed")),
+      },
+    },
+  }
+}

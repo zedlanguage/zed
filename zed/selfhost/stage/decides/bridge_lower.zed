@@ -1,0 +1,279 @@
+//! Lossless strictly iterative lowering of `TheoryVal`, `TheoryExpr`, `TheoryPath`, and `TheoryRewriteDir`
+//! into `verify.proof_kernel` AST nodes for `stage.decides.bridge`.
+//!
+//! Mirrors: crates/zed-stage/src/decides/bridge.rs (`lower_theory_val`, `lower_theory_expr`,
+//! `lower_theory_path`, `lower_rewrite_dir`).
+
+import intern.interner.{SymId};
+
+import verify.proof_kernel.expr.{
+  BinOp,
+  ProofExpr,
+  ProofVal,
+  UnOp,
+  expr_binary,
+  expr_bool,
+  expr_call,
+  expr_if,
+  expr_let,
+  expr_unary,
+  expr_var,
+};
+
+import verify.proof_kernel.term.{PathStep, ProofPath, RewriteDir};
+
+import stage.p2_core.check_types.{
+  TheoryBinOp,
+  TheoryExpr,
+  TheoryPath,
+  TheoryRewriteDir,
+  TheoryUnOp,
+  TheoryVal,
+};
+
+/// Iterative task for lossless lowering of [TheoryVal] into [ProofVal].
+local type LowerValTask = #visitVal(TheoryVal) | #packTuple(int);
+
+/// Losslessly lowers a [TheoryVal] into a [ProofVal] strictly iteratively.
+///
+/// Mirrors `lower_theory_val`.
+lower_theory_val(val: TheoryVal) -> ProofVal {
+  out = loop {
+    initial tasks: [LowerValTask] = [#visitVal(val)];
+    initial .acc: [ProofVal] = [];
+    while tasks.len > 0;
+    match tasks.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, task) -> match task {
+        #visitVal(v) -> match v {
+          #bool(b) -> {
+            tasks' = rest;
+            acc' = acc.push(#bool(b));
+          },
+          #int(n) -> {
+            tasks' = rest;
+            acc' = acc.push(#int(n));
+          },
+          #atom(a) -> {
+            tasks' = rest;
+            acc' = acc.push(#atom(a));
+          },
+          #tuple(xs) -> {
+            tasks' = loop {
+              initial i = xs.len - 1;
+              initial .t = rest.push(#packTuple(xs.len));
+              while i >= 0;
+              t' = t.push(#visitVal(xs[i] else #outOfBounds -> #bool(false)));
+              i' = i - 1;
+            }.t;
+          },
+        },
+        #packTuple(len) -> {
+          popped = loop k {
+            initial .a = acc;
+            initial .rev: [ProofVal] = [];
+            while k < len;
+            (a1, item) = a.pop() else #empty -> ([], #bool(false));
+            a' = a1;
+            rev' = rev.push(item);
+          };
+          elems = loop {
+            initial i = popped.rev.len - 1;
+            initial .es: [ProofVal] = [];
+            while i >= 0;
+            es' = es.push(popped.rev[i] else #outOfBounds -> #bool(false));
+            i' = i - 1;
+          }.es;
+          tasks' = rest;
+          acc' = popped.a.push(#tuple(elems));
+        },
+      },
+    };
+  }.acc;
+  match out.pop() { #empty -> #bool(false), (_, v) -> v }
+}
+
+/// Lowers [TheoryUnOp] to `verify.proof_kernel.expr.UnOp`.
+lower_theory_unop(op: TheoryUnOp) -> UnOp = match op { #neg -> #neg, #not -> #not, #abs -> #abs };
+
+/// Lowers [TheoryBinOp] to `verify.proof_kernel.expr.BinOp`.
+lower_theory_binop(op: TheoryBinOp) -> BinOp = match op {
+  #add -> #add,
+  #sub -> #sub,
+  #mul -> #mul,
+  #divEuclid -> #divEuclid,
+  #modEuclid -> #modEuclid,
+  #eq -> #eq,
+  #ne -> #ne,
+  #lt -> #lt,
+  #le -> #le,
+  #gt -> #gt,
+  #ge -> #ge,
+  #and -> #and,
+  #or -> #or,
+  #implies -> #implies,
+};
+
+/// Iterative task for lossless lowering of [TheoryExpr] into [ProofExpr].
+local type LowerExprTask = #visitExpr(TheoryExpr)
+  | #buildUnary(UnOp)
+  | #buildBinary(BinOp)
+  | #buildIf
+  | #buildTuple(int)
+  | #buildCall(SymId, int)
+  | #buildLet(SymId);
+
+/// Pops the top [ProofExpr] from [acc], defaulting to `false`.
+local pop_pexpr(acc: [ProofExpr]) -> ([ProofExpr], ProofExpr) {
+  match acc.pop() { #empty -> ([], expr_bool(false)), (rest, e) -> (rest, e) }
+}
+
+/// Pops [len] expressions in original order from [acc0].
+local pop_pexpr_vec(acc0: [ProofExpr], len: int) -> ([ProofExpr], [ProofExpr]) {
+  popped = loop k {
+    initial .a = acc0;
+    initial .rev: [ProofExpr] = [];
+    while k < len;
+    (a1, e) = pop_pexpr(a);
+    a' = a1;
+    rev' = rev.push(e);
+  };
+  elems = loop {
+    initial i = popped.rev.len - 1;
+    initial .es: [ProofExpr] = [];
+    while i >= 0;
+    es' = es.push(popped.rev[i] else #outOfBounds -> expr_bool(false));
+    i' = i - 1;
+  }.es;
+  (popped.a, elems)
+}
+
+/// Visits one [TheoryExpr] node, pushing sub-tasks onto [rest] or leaf values onto [acc].
+local visit_theory_expr(node: TheoryExpr, rest: [LowerExprTask], acc: [ProofExpr]) -> (
+  [LowerExprTask],
+  [ProofExpr],
+) {
+  match node {
+    #val(v) -> (rest, acc.push(#val(lower_theory_val(v)))),
+    #var(s) -> (rest, acc.push(expr_var(s))),
+    #unary(op, arg) -> (rest.push(#buildUnary(lower_theory_unop(op))).push(#visitExpr(arg)), acc),
+    #binary(op, lhs, rhs) -> (
+      rest.push(#buildBinary(lower_theory_binop(op))).push(#visitExpr(rhs)).push(#visitExpr(lhs)),
+      acc,
+    ),
+    #ifExpr(c, tb, eb) -> (
+      rest.push(#buildIf).push(#visitExpr(eb)).push(#visitExpr(tb)).push(#visitExpr(c)),
+      acc,
+    ),
+    #tuple(xs) -> {
+      t1 = loop {
+        initial i = xs.len - 1;
+        initial .t = rest.push(#buildTuple(xs.len));
+        while i >= 0;
+        t' = t.push(#visitExpr(xs[i] else #outOfBounds -> #val(#bool(false))));
+        i' = i - 1;
+      }.t;
+      (t1, acc)
+    },
+    #call(fn_s, args) -> {
+      t1 = loop {
+        initial i = args.len - 1;
+        initial .t = rest.push(#buildCall(fn_s, args.len));
+        while i >= 0;
+        t' = t.push(#visitExpr(args[i] else #outOfBounds -> #val(#bool(false))));
+        i' = i - 1;
+      }.t;
+      (t1, acc)
+    },
+    #letExpr(nm, v, b) -> (rest.push(#buildLet(nm)).push(#visitExpr(b)).push(#visitExpr(v)), acc),
+  }
+}
+
+/// Losslessly lowers a [TheoryExpr] into a [ProofExpr] strictly iteratively.
+///
+/// Mirrors `lower_theory_expr`.
+lower_theory_expr(expr: TheoryExpr) -> ProofExpr {
+  out = loop {
+    initial tasks: [LowerExprTask] = [#visitExpr(expr)];
+    initial .acc: [ProofExpr] = [];
+    while tasks.len > 0;
+    match tasks.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, task) -> match task {
+        #visitExpr(node) -> {
+          (t1, a1) = visit_theory_expr(node, rest, acc);
+          tasks' = t1;
+          acc' = a1;
+        },
+        #buildUnary(op) -> {
+          (a1, arg) = pop_pexpr(acc);
+          tasks' = rest;
+          acc' = a1.push(expr_unary(op, arg));
+        },
+        #buildBinary(op) -> {
+          (a1, rhs) = pop_pexpr(acc);
+          (a2, lhs) = pop_pexpr(a1);
+          tasks' = rest;
+          acc' = a2.push(expr_binary(op, lhs, rhs));
+        },
+        #buildIf -> {
+          (a1, eb) = pop_pexpr(acc);
+          (a2, tb) = pop_pexpr(a1);
+          (a3, c) = pop_pexpr(a2);
+          tasks' = rest;
+          acc' = a3.push(expr_if(c, tb, eb));
+        },
+        #buildTuple(len) -> {
+          (a1, elems) = pop_pexpr_vec(acc, len);
+          tasks' = rest;
+          acc' = a1.push(#tuple(elems));
+        },
+        #buildCall(fn_s, len) -> {
+          (a1, args) = pop_pexpr_vec(acc, len);
+          tasks' = rest;
+          acc' = a1.push(expr_call(fn_s, args));
+        },
+        #buildLet(nm) -> {
+          (a1, body) = pop_pexpr(acc);
+          (a2, value) = pop_pexpr(a1);
+          tasks' = rest;
+          acc' = a2.push(expr_let(nm, value, body));
+        },
+      },
+    };
+  }.acc;
+  (_, fin) = pop_pexpr(out);
+  fin
+}
+
+/// Losslessly lowers [TheoryPath] into [ProofPath].
+lower_theory_path(path: TheoryPath) -> ProofPath {
+  steps = loop i {
+    initial .out: [PathStep] = [];
+    while i < path.steps.len;
+    out' = match path.steps[i] {
+      #outOfBounds -> out,
+      #unaryArg -> out.push(#unaryArg),
+      #binaryLhs -> out.push(#binaryLhs),
+      #binaryRhs -> out.push(#binaryRhs),
+      #ifCond -> out.push(#ifCond),
+      #ifThen -> out.push(#ifThen),
+      #ifElse -> out.push(#ifElse),
+      #tupleElem(k) -> out.push(#tupleElem(k)),
+      #callArg(k) -> out.push(#callArg(k)),
+      #letValue -> out.push(#letValue),
+      #letBody -> out.push(#letBody),
+    };
+  }.out;
+  ProofPath(steps:)
+}
+
+/// Losslessly lowers [TheoryRewriteDir] into [RewriteDir].
+lower_rewrite_dir(dir: TheoryRewriteDir) -> RewriteDir = match dir {
+  #leftToRight -> #leftToRight,
+  #rightToLeft -> #rightToLeft,
+};

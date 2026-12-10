@@ -1,0 +1,460 @@
+//! Fail-closed `verify` replay, SCC binding validation, [CompileDag] `Effects` wiring, and Euler-tour
+//! `.fold`/`.map` publication helpers for `stage.rec_effects` (`design/05-02 §4.1–§4.5`).
+//!
+//! Mirrors: crates/zed-stage/src/rec_effects_pub.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import verify.termination.{OptIntVal, TerminationCert, TerminationProofWitness, VerifiedTerminationReport};
+
+import verify.termination_check.{verify_termination_cert};
+
+import verify.termination_codec.{encode_termination_cert};
+
+import verify.termination_decode.{decode_termination_cert};
+
+import verify.termination_error.{TerminationVerifyError};
+
+import stage.p2_core.arr.{HeapItem, sort_heap_items};
+
+import stage.p2_core.check_types.{
+  CallBound,
+  DefTerminationVerdict,
+  MemoryVerdict,
+  RecFoldPlan,
+  RecMapPlan,
+  TerminationProofKind,
+};
+
+import stage.p2_core.dag_types.{
+  CompileDag,
+  CompileNodeId,
+  DagEdge,
+  compile_dag_add_node,
+  compile_dag_incoming,
+  compile_dag_len,
+  compile_dag_node,
+};
+
+import stage.rec_effects_ast.{DeclCertInfo};
+
+import stage.rec_effects_cert_sccs.{VerifiedCalleeSummary};
+
+import stage.rec_effects_pub.zir_reverify.{
+  CompiledRecEffect,
+  PublishedEndingVerdict,
+  PublishedEulerOp,
+  RecEffectsTable,
+  VerifiedSccEffects,
+  rec_effects_table_empty,
+};
+
+/// Mutable publication accumulator threading verified callee facts across SCCs.
+///
+/// Mirrors `PublishState`.
+struct PublishState {
+  table: RecEffectsTable,
+  verified_callees: Map(int, VerifiedCalleeSummary),
+  def_to_scc: Map(int, (int, CompileNodeId)),
+}
+
+/// Creates a fresh empty [PublishState].
+publish_state_new() -> PublishState = PublishState(
+  table: rec_effects_table_empty(),
+  verified_callees: Map(),
+  def_to_scc: Map(),
+);
+
+/// Canonical encode-decode-verify round trip returning `(encoded_bytes, report, error)`.
+local verify_cert_fail_closed(cert_opt: TerminationCert | #none) -> (
+  [int] | #none,
+  VerifiedTerminationReport | #none,
+  TerminationVerifyError | #none,
+) {
+  match cert_opt {
+    #none -> (#none, #none, #none),
+    c -> {
+      bytes = encode_termination_cert(c);
+      match decode_termination_cert(bytes) {
+        #err(ce) -> (#none, #none, #codec(ce)),
+        #ok(decoded) -> match verify_termination_cert(decoded) {
+          #err(ve) -> (#none, #none, ve),
+          #ok(rep) -> (bytes, rep, #none),
+        },
+      }
+    },
+  }
+}
+
+/// Checks whether checker [TerminationProofKind] matches verified [TerminationProofWitness].
+local proof_kind_matches_witness(
+  kind: TerminationProofKind,
+  witness: TerminationProofWitness,
+  member_count: int,
+) -> bool = match kind {
+  #acyclic -> match witness { #acyclic -> true, _ -> false },
+  #structuralDescent(pi, _) -> match witness { #structuralDescent(mp) -> pi == mp, _ -> false },
+  #numericDescent(pi, _, lb) -> match witness {
+    #numericDescent(nd) -> pi == nd.member_param && nd.lower_bound <= lb,
+    _ -> false,
+  },
+  #finiteCombinator(cnt) -> match witness {
+    #finiteCombinator(sites) -> sites.len == (if cnt > 1 then cnt else 1),
+    _ -> false,
+  },
+  #boundedLoop(lc, _) -> match witness {
+    #boundedLoop(loops) -> loops.len > 0 && loops.len >= lc,
+    _ -> false,
+  },
+  #lexicographic(lvls) -> match witness { #lexicographicRank(cl) -> cl.len == lvls.len, _ -> false },
+  #explicitMeasure(_) -> match witness {
+    #explicitMeasure(em) -> em.member_measures.len == member_count,
+    _ -> false,
+  },
+};
+
+/// Verifies that member `DefId`s and optional member names align with [cert].
+local check_scc_member_alignment(
+  members: [DefId],
+  verdicts: [DefTerminationVerdict],
+  cert: TerminationCert,
+  interner: StringInterner | #none,
+) -> TerminationVerifyError | #none = loop idx {
+  initial .err: TerminationVerifyError | #none = #none;
+  while idx < members.len && match err { #none -> true, _ -> false };
+  d = members[idx] else #outOfBounds -> DefId(raw: -1);
+  err' = match verdicts[idx] {
+    #outOfBounds -> #sccBindingMismatch("missing verdict"),
+    v -> if v.def_id.raw != d.raw {
+      #sccBindingMismatch("verdict DefId disagrees with target SCC member order")
+    } else {
+      match interner {
+        #none -> #none,
+        it -> match cert.scc.members[idx] {
+          #outOfBounds -> #sccBindingMismatch("missing cert member"),
+          cm -> if match interner_resolve(it, v.name) { #none -> false, s -> s == cm.name } { #none } else {
+            #sccBindingMismatch("certificate member name disagrees with target SCC member")
+          },
+        },
+      }
+    },
+  };
+}.err;
+
+/// Validates SCC metadata and binds verified [PublishedEndingVerdict]s for every member.
+local bind_verified_endings(
+  scc_id: int,
+  members: [DefId],
+  verdicts: [DefTerminationVerdict],
+  cert: TerminationCert,
+  rep: VerifiedTerminationReport,
+  interner: StringInterner | #none,
+) -> #ok([PublishedEndingVerdict]) | #err(TerminationVerifyError) {
+  if members.len != verdicts.len {
+    #err(#sccBindingMismatch("members and verdicts length mismatch"))
+  } else if rep.scc_id != scc_id {
+    #err(#sccBindingMismatch("certificate scc_id does not match target SCC"))
+  } else if rep.member_count != members.len || cert.scc.members.len != members.len {
+    #err(#sccBindingMismatch("certificate member_count does not match target SCC"))
+  } else {
+    match check_scc_member_alignment(members, verdicts, cert, interner) {
+      #none -> {
+        end_st = loop idx {
+          initial .out: [PublishedEndingVerdict] = [];
+          initial .err: TerminationVerifyError | #none = #none;
+          while idx < verdicts.len && match err { #none -> true, _ -> false };
+          match verdicts[idx] {
+            #outOfBounds -> {
+              err' = #sccBindingMismatch("missing verdict");
+            },
+            v -> match v.ending {
+              #alwaysEnds(pk) -> if rep.grade == #proved
+                && rep.verified_always_ends
+                && proof_kind_matches_witness(pk, cert.scc.proof_witness, members.len) {
+                out' = out.push(#alwaysEnds(pk, rep.digest));
+              } else {
+                err' = #sccBindingMismatch("verdict ending does not match verified certificate");
+              },
+              #fuelBounded(fuel, ex_a) -> match cert.scc.proof_witness {
+                #fuelBounded(fb) -> {
+                  atom_ok = match interner {
+                    #none -> true,
+                    it -> match interner_resolve(it, ex_a) { #none -> false, s -> s == fb.exhaust_atom },
+                  };
+                  if rep.grade == #checked && !rep.verified_always_ends && fuel == fb.fuel && atom_ok {
+                    out' = out.push(#fuelBounded(fb.fuel, ex_a, rep.digest));
+                  } else {
+                    err' = #sccBindingMismatch("fuel verdict does not match verified certificate");
+                  };
+                },
+                _ -> {
+                  err' = #sccBindingMismatch("verdict fuel does not match certificate proof");
+                },
+              },
+              #unproved(_) -> {
+                err' = #sccBindingMismatch("unproved verdict cannot bind to verified certificate");
+              },
+            },
+          };
+        };
+        match end_st.err { #none -> #ok(end_st.out), e -> #err(e) }
+      },
+      e -> #err(e),
+    }
+  }
+}
+
+/// Computes published [MemoryVerdict] conditioned on independent `verify` confirmation.
+local published_memory(raw: MemoryVerdict, rep: VerifiedTerminationReport) -> MemoryVerdict = match raw {
+  #staticBytes(_) -> if rep.verified_preallocated && rep.verified_static_bytes.has then #staticBytes(
+    rep.verified_static_bytes.val,
+  ) else #bounded,
+  other -> other,
+};
+
+/// Computes `(ending, call_bound, memory)` for member [idx] during SCC publication.
+local resolve_member_pub_fields(
+  v: DefTerminationVerdict,
+  idx: int,
+  bound_opt: #some([PublishedEndingVerdict]) | #none,
+  rep1: VerifiedTerminationReport | #none,
+  verr1: TerminationVerifyError | #none,
+) -> (PublishedEndingVerdict, CallBound, MemoryVerdict) = match bound_opt {
+  #some(ends) -> match rep1 {
+    #none -> (#unproved(#none, verr1), #unbounded, #unbounded),
+    r -> (
+      ends[idx] else #outOfBounds -> #unproved(#none, verr1),
+      v.call_bound,
+      published_memory(v.memory, r),
+    ),
+  },
+  #none -> {
+    rsn = match v.ending { #unproved(w) -> w, _ -> #none };
+    (#unproved(rsn, verr1), #unbounded, #unbounded)
+  },
+};
+
+/// Independently verifies [cert_opt] fail-closed and publishes SCC [scc_id] into [st0].
+///
+/// Mirrors `PublishState::publish_scc`.
+publish_state_publish_scc(
+  st0: PublishState,
+  scc_id: int,
+  dag_node: CompileNodeId,
+  members: [DefId],
+  verdicts: [DefTerminationVerdict],
+  cert_opt: TerminationCert | #none,
+  interner: StringInterner | #none,
+) -> PublishState {
+  (enc0, rep0, verr0) = verify_cert_fail_closed(cert_opt);
+  (enc1, rep1, verr1, bound_opt) = match cert_opt {
+    #none -> (enc0, rep0, verr0, #none),
+    c -> match rep0 {
+      #none -> (enc0, rep0, verr0, #none),
+      r -> match bind_verified_endings(scc_id, members, verdicts, c, r, interner) {
+        #ok(ends) -> (enc0, rep0, verr0, #some(ends)),
+        #err(e) -> (#none, #none, e, #none),
+      },
+    },
+  };
+  pub = loop idx {
+    initial .defs = st0.table.defs;
+    initial .ord = st0.table.def_order;
+    initial .vc = st0.verified_callees;
+    initial .d2s = st0.def_to_scc;
+    while idx < members.len;
+    def_id = members[idx] else #outOfBounds -> DefId(raw: -1);
+    (defs', ord', vc', d2s') = match verdicts[idx] {
+      #outOfBounds -> (defs, ord, vc, d2s),
+      v -> {
+        (ending, cb, mem) = resolve_member_pub_fields(v, idx, bound_opt, rep1, verr1);
+        proved_tot = match ending { #alwaysEnds(_, _) -> true, _ -> false };
+        sb = match mem {
+          #staticBytes(b) -> OptIntVal(has: true, val: b),
+          _ -> OptIntVal(has: false, val: 0),
+        };
+        vc1 = vc.set(def_id.raw, VerifiedCalleeSummary(is_proved_total: proved_tot, static_bytes: sb));
+        d2s1 = d2s.set(def_id.raw, (scc_id, dag_node));
+        cdig = match rep1 { #none -> #none, r -> r.digest };
+        cre = CompiledRecEffect(
+          def_id:,
+          name: v.name,
+          scc_id:,
+          dag_effects_node: dag_node,
+          ending:,
+          call_bound: cb,
+          memory: mem,
+          cert_digest: cdig,
+          verified_report: rep1,
+        );
+        (defs.set(def_id.raw, cre), ord.push(def_id), vc1, d2s1)
+      },
+    };
+  };
+  scc_rec = VerifiedSccEffects(
+    scc_id:,
+    dag_node:,
+    members:,
+    cert: cert_opt,
+    encoded_cert: enc1,
+    report: rep1,
+    verify_error: verr1,
+  );
+  PublishState(
+    table: st0.table with {
+      defs = pub.defs,
+      def_order = pub.ord,
+      effects_nodes = st0.table.effects_nodes.set(scc_id, dag_node),
+      sccs = st0.table.sccs.push(scc_rec),
+    },
+    verified_callees: pub.vc,
+    def_to_scc: pub.d2s,
+  )
+}
+
+/// Maps callable `DefId.raw` to existing `#effects` nodes in [dag].
+///
+/// Mirrors `map_defs_to_existing_effects_nodes`.
+map_defs_to_existing_effects_nodes(dag: CompileDag) -> Map(int, CompileNodeId) {
+  n = compile_dag_len(dag);
+  loop raw {
+    initial .out: Map(int, CompileNodeId) = Map();
+    while raw < n;
+    nid = CompileNodeId(raw:);
+    is_eff = match compile_dag_node(dag, nid) {
+      #none -> false,
+      nd -> match nd.kind { #effects(_) -> true, _ -> false },
+    };
+    if is_eff {
+      ins = compile_dag_incoming(dag, nid);
+      out' = loop k {
+        initial .m = out;
+        while k < ins.len;
+        e = ins[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep);
+        m' = if e.kind != #pePrecondition { m } else {
+          match compile_dag_node(dag, e.target) {
+            #none -> m,
+            pnd -> match pnd.kind {
+              #checkDecl(cd) -> match cd.def { #some(d) -> m.set(d.raw, nid), #none -> m },
+              #sig(d) -> m.set(d.raw, nid),
+              _ -> m,
+            },
+          }
+        };
+      }.m;
+    };
+  }.out
+}
+
+/// Reuses an existing `#effects` node for [members] or allocates a new one in [dag].
+ensure_scc_effects_node(
+  dag: CompileDag,
+  scc_id: int,
+  members: [DefId],
+  existing: Map(int, CompileNodeId),
+  span: Span,
+) -> (CompileDag, CompileNodeId) {
+  hit = loop i {
+    initial .found: CompileNodeId | #none = #none;
+    while i < members.len && match found { #none -> true, _ -> false };
+    d = members[i] else #outOfBounds -> DefId(raw: -1);
+    found' = match existing.get(d.raw) { #notFound -> #none, nid -> nid };
+  }.found;
+  match hit {
+    #none -> compile_dag_add_node(dag, #effects(scc_id), "rec_effects#scc", span),
+    nid -> (dag, nid),
+  }
+}
+
+/// Sorts published Euler-tour ops canonically by `(expr, insertion_index)`.
+local sort_euler_ops(all_ops: [PublishedEulerOp]) -> [PublishedEulerOp] {
+  hs = loop i {
+    initial .ks: [HeapItem] = [];
+    while i < all_ops.len;
+    ex = match all_ops[i] { #outOfBounds -> 0, op -> op.expr };
+    ks' = ks.push(HeapItem(key0: ex, key1: i, key2: 0, node: i));
+  }.ks;
+  sorted = sort_heap_items(hs);
+  loop i {
+    initial .out: [PublishedEulerOp] = [];
+    while i < sorted.len;
+    h = sorted[i] else #outOfBounds -> HeapItem(key0: 0, key1: 0, key2: 0, node: 0);
+    out' = match all_ops[h.node] { #outOfBounds -> out, op -> out.push(op) };
+  }.out
+}
+
+/// Publishes all checked recursive `.fold` and regular `.map` Euler-tour plans sorted by `ExprId`.
+///
+/// Mirrors `publish_euler_ops`.
+publish_euler_ops(
+  fold_plans: [RecFoldPlan],
+  map_plans: [RecMapPlan],
+  decl_info: Map(int, DeclCertInfo),
+  def_order: [DefId],
+  def_to_scc: Map(int, (int, CompileNodeId)),
+  table: RecEffectsTable,
+) -> RecEffectsTable {
+  expr_owner = loop i {
+    initial .eo: Map(int, (int, CompileNodeId)) = Map();
+    while i < def_order.len;
+    d = def_order[i] else #outOfBounds -> DefId(raw: -1);
+    eo' = match def_to_scc.get(d.raw) {
+      #notFound -> eo,
+      owner -> match decl_info.get(d.raw) { #notFound -> eo, info -> eo.set(info.body, owner) },
+    };
+  }.eo;
+  raw_ops = loop i {
+    initial .ops: [PublishedEulerOp] = [];
+    while i < fold_plans.len;
+    ops' = match fold_plans[i] {
+      #outOfBounds -> ops,
+      p -> {
+        (escc, enode) = match expr_owner.get(p.expr) { #notFound -> (#none, #none), (sc, nd) -> (sc, nd) };
+        ops.push(
+          PublishedEulerOp(
+            expr: p.expr,
+            enclosing_scc: escc,
+            dag_effects_node: enode,
+            kind: #recFold(
+              p.target_def,
+              p.scc_member_count,
+              p.parallel_independent_children,
+              p.fused_from_map,
+            ),
+            span: p.span,
+          ),
+        )
+      },
+    };
+  }.ops;
+  all_ops = loop i {
+    initial .ops = raw_ops;
+    while i < map_plans.len;
+    ops' = match map_plans[i] {
+      #outOfBounds -> ops,
+      p -> {
+        (escc, enode) = match expr_owner.get(p.expr) { #notFound -> (#none, #none), (sc, nd) -> (sc, nd) };
+        ops.push(
+          PublishedEulerOp(
+            expr: p.expr,
+            enclosing_scc: escc,
+            dag_effects_node: enode,
+            kind: #recMap(
+              p.target_def,
+              p.is_recursive,
+              p.identity_preserving,
+              p.composed_from_map,
+              p.map_fold_fusion_ready,
+            ),
+            span: p.span,
+          ),
+        )
+      },
+    };
+  }.ops;
+  table with { euler_ops = sort_euler_ops(all_ops) }
+}

@@ -1,0 +1,125 @@
+//! `ElseHandle` pure constant region evaluator and atom/non-atom splicing helpers for `CandidateFolder`.
+//!
+//! Mirrors: crates/zed-stage/src/spec_dedup/fold_else.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule, zir_const_val, zir_node_outputs};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, ElseArm};
+
+/// Deferred lazy constant recorded on a source `ValueId` until materialized by a residual consumer.
+///
+/// Mirrors `LazyConst`.
+struct LazyConst { val: ConstVal, dst_region: RegionId, span: Span, from_param: bool }
+
+/// Evaluates a simple pure `ElseBody` region consisting strictly of `Const`/`LoadParam` nodes against known
+/// [lazy_consts], returning the exact [ConstVal] or `#none` when dynamic.
+///
+/// Mirrors `crates/zed-stage/src/spec_dedup/fold_else.rs::eval_pure_else_region`.
+eval_pure_else_region(
+  src: ZirModule,
+  body: RegionId,
+  old_fwd: [ValueId],
+  lazy_consts: Map(int, LazyConst),
+) -> ConstVal | #none {
+  match src.regions[body] {
+    #outOfBounds -> #none,
+    reg -> if reg.results.len != 1 { #none } else {
+      res = get_int(reg.results, 0, -1);
+      walked = loop i {
+        initial .locals: Map(int, ConstVal) = Map();
+        initial .ok = true;
+        while i < reg.nodes.len && ok;
+        nid = get_int(reg.nodes, i, -1);
+        outs = match zir_node_outputs(src, nid) { #none -> [], #some(xs) -> xs };
+        if outs.len == 0 {
+          ok' = false;
+        } else {
+          out0 = get_int(outs, 0, -1);
+          match src.nodes[nid] {
+            #outOfBounds -> {
+              ok' = false;
+            },
+            nd -> match nd.kind {
+              #constVal(cid) -> match zir_const_val(src, cid) {
+                #none -> {
+                  ok' = false;
+                },
+                #some(cv) -> {
+                  locals' = locals.set(out0, cv);
+                },
+              },
+              #loadParam(idx) -> if idx >= 0 && idx < old_fwd.len {
+                src_v = get_int(old_fwd, idx, -1);
+                match lazy_consts.get(src_v) {
+                  #notFound -> {
+                    ok' = false;
+                  },
+                  lc -> {
+                    locals' = locals.set(out0, lc.val);
+                  },
+                };
+              } else {
+                ok' = false;
+              },
+              _ -> {
+                ok' = false;
+              },
+            },
+          };
+        };
+      };
+      if !walked.ok { #none } else {
+        match walked.locals.get(res) {
+          #notFound -> {
+            pos = loop j {
+              initial .hit = -1;
+              while j < reg.params.len && hit < 0;
+              if get_int(reg.params, j, -1) == res {
+                hit' = j;
+              };
+            }.hit;
+            if pos >= 0 && pos < old_fwd.len {
+              fv = get_int(old_fwd, pos, -1);
+              match lazy_consts.get(fv) { #notFound -> #none, lc -> lc.val }
+            } else { match lazy_consts.get(res) { #notFound -> #none, lc -> lc.val } }
+          },
+          v -> v,
+        }
+      }
+    },
+  }
+}
+
+/// Decision for splicing a constant atom value inside `(arms, default_arm)`.
+///
+/// Returns `#spliceHandler(handler_rid)` for a matching atom arm, `#spliceValue(cval)` for a non-atom
+/// constant, or `#keepDynamic` when unhandled.
+type PureElseDecision = #spliceHandler(RegionId) | #spliceValue(ConstVal) | #keepDynamic;
+
+/// Classifies how a constant-valued `ElseBody` [cval] splices against `(old_arms, default_arm)`.
+classify_pure_else_splice(
+  cval: ConstVal,
+  old_arms: [ElseArm],
+  default_arm: #none | #some(RegionId),
+) -> PureElseDecision = match cval {
+  #atom(sym) -> {
+    found = loop i {
+      initial .hit = -1;
+      while i < old_arms.len && hit < 0;
+      hit' = match old_arms[i] {
+        #outOfBounds -> hit,
+        arm -> if arm.atom.raw == sym.raw then arm.handler else hit,
+      };
+    }.hit;
+    if found >= 0 { #spliceHandler(found) } else {
+      match default_arm { #none -> #keepDynamic, #some(dr) -> #spliceHandler(dr) }
+    }
+  },
+  _ -> #spliceValue(cval),
+};

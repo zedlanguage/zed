@@ -22,7 +22,7 @@ use zed_zir::{
 use self::rewrite::{apply_rewrites_in_place, compute_live_after_rewrites};
 
 use crate::mix::dce::rebuild_live_module_with_rewrites;
-use crate::residual::const_to_edge_fact;
+use crate::residual::folded_const_edge_fact;
 
 /// Planned replacement for a ZIR node folded by [`fold_static_interval_sets`].
 #[derive(Clone, Debug)]
@@ -68,7 +68,12 @@ impl<'a> FoldState<'a> {
     }
 
     fn rewrite_const(&mut self, nid: NodeId, cv: ConstVal) {
-        let fact = const_to_edge_fact(&cv);
+        let orig = self
+            .module
+            .node_outputs(nid)
+            .and_then(|outs| outs.first().copied())
+            .and_then(|v| self.module.edge_fact(v));
+        let fact = folded_const_edge_fact(&cv, orig);
         self.rewrites
             .insert(nid, IntervalSetRewrite::Const(cv, Box::new(fact)));
     }

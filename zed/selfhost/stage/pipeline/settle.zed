@@ -1,0 +1,82 @@
+//! Publish specialized code and settled call-graph fact-wave summaries (`ProductionStaging`) for a checked
+//! compilation unit (`design/05-02 §2.10`).
+//!
+//! Mirrors: crates/zed-stage/src/pipeline/settle.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import zir.ir.{ZirModule, zir_has_attached_plans, zir_has_par_fork_plans};
+
+import stage.fact_wave.{FactWaveError, FactWaveReport};
+
+import stage.interleave.residual_query.{CallableResidualView};
+
+import stage.p2_core.limits.{StageError, stage_error_is_budget_limit};
+
+import stage.residual.{ResidualZir};
+
+/// Results of the production partial evaluator, fact waves, and residual queries for one unit.
+///
+/// Mirrors `ProductionStaging`.
+struct ProductionStaging {
+  parallel_link_units: int,
+  bta_analyzed: int,
+  mix_cache_hits: int,
+  mix_specializations: int,
+  mix_nodes_eliminated: int,
+  fact_waves_run: int,
+  facts: FactWaveReport | #none,
+  queried_residual: ResidualZir | #none,
+  residual_views: [CallableResidualView],
+}
+
+/// Creates a zeroed default [ProductionStaging] record.
+production_staging_default() -> ProductionStaging = ProductionStaging(
+  parallel_link_units: 0,
+  bta_analyzed: 0,
+  mix_cache_hits: 0,
+  mix_specializations: 0,
+  mix_nodes_eliminated: 0,
+  fact_waves_run: 0,
+  facts: #none,
+  queried_residual: #none,
+  residual_views: [],
+);
+
+/// Returns `true` iff [module] has zero pre-compaction metadata attachments blocking `mix` arena rebuild.
+///
+/// Mirrors `crates/zed-stage/src/pipeline/settle.rs::mix_can_rebuild`.
+mix_can_rebuild(module: ZirModule) -> bool = module.keypaths.len == 0
+  && module.remaps.len == 0
+  && module.ddg_ranks.len == 0
+  && !zir_has_attached_plans(module)
+  && !zir_has_par_fork_plans(module)
+  && module.intrinsics.len == 0
+  && module.cryptosafe_funcs.len == 0
+  && module.cpu_tiers.len == 0
+  && module.tier_variants.len == 0;
+
+/// Maps a [FactWaveError] into a [StageError], preserving explicit `(W, M)` budget exhaustion.
+///
+/// Mirrors `fact_wave_error`.
+map_fact_wave_error(err: FactWaveError) -> StageError = match err {
+  #stage(e) -> e,
+  #selfReferentialFactGuard(_, _) -> #specialization("self-referential fact guard cycle"),
+  #duplicateSeed(_) -> #specialization("duplicate canonical specialization seed"),
+  #unknownSpec(_) -> #specialization("unknown canonical specialization reference"),
+  #summaryDrift(_) -> #specialization("fact-wave summary drift"),
+};
+
+/// Returns `true` when [err] is an explicit `(W, M)` staging budget exhaustion that degrades cleanly to the
+/// pre-`mix` certified residual.
+is_settle_budget_limit(err: StageError) -> bool = stage_error_is_budget_limit(err);
+
+/// Attaches settled [FactWaveReport] and published [CallableResidualView]s onto [staging].
+settle_attach_facts_and_views(
+  staging: ProductionStaging,
+  facts_opt: FactWaveReport | #none,
+  views: [CallableResidualView],
+  residual_opt: ResidualZir | #none,
+) -> ProductionStaging {
+  waves = match facts_opt { #none -> staging.fact_waves_run, f -> f.waves_run };
+  q_res = if views.len > 0 then residual_opt else staging.queried_residual;
+  staging with { fact_waves_run = waves, facts = facts_opt, residual_views = views, queried_residual = q_res }
+}

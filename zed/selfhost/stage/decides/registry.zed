@@ -1,0 +1,344 @@
+//! Staged `@decides(Theory)` normalizer registry enforcing checker-stage extension rules and proof-grade
+//! soundness law verification (`decide(f).implies(eval(f, env))` at `Grade >= Proved`).
+//!
+//! Mirrors: crates/zed-stage/src/decides/registry.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import kernel.term.{TermArena};
+
+import kernel.value_types.{TermId, ValArena};
+
+import span.types.{Span};
+
+import verify.grade.{Grade, grade_ge};
+
+import verify.proof_kernel.context.{LawContext, law_context_get, law_context_reflect_proc};
+
+import verify.proof_kernel.expr.{expr_call, expr_var};
+
+import verify.proof_kernel.expr_ops.{expr_eq};
+
+import verify.proof_kernel.term.{LawId, ReflectProc};
+
+import stage.decides.{DecidesError, DecidesId, decides_proc_hash_tag};
+
+import stage.decides.kernel_exec.{EncodeTags, compute_kernel_term_digest, encode_tags_from_interner};
+
+import stage.p2_core.check_types.{CheckerStageProfile, check_extension_stage};
+
+/// Payload for `#monoidFlatten` in [DecidesNormalizerKind].
+struct MonoidFlattenKind {
+  op: SymId,
+  identity: SymId | #none,
+  assoc_law: LawId,
+  left_id_law: LawId | #none,
+  right_id_law: LawId | #none,
+  tautology_law: LawId | #none,
+}
+
+/// Payload for `#commMonoidSort` in [DecidesNormalizerKind].
+struct CommMonoidSortKind {
+  op: SymId,
+  identity: SymId | #none,
+  assoc_law: LawId,
+  comm_law: LawId,
+  left_id_law: LawId | #none,
+  right_id_law: LawId | #none,
+  tautology_law: LawId | #none,
+}
+
+/// Payload for `#stagedKernelTerm` in [DecidesNormalizerKind].
+struct StagedKernelTermKind {
+  val_arena: ValArena,
+  term_arena: TermArena,
+  root: TermId,
+  input_var: SymId,
+  body_digest: Digest,
+  tags: EncodeTags,
+}
+
+/// Execution strategy of a staged `@decides(Theory)` normalizer.
+///
+/// Mirrors `DecidesNormalizerKind`.
+type DecidesNormalizerKind = #kernelReflect(ReflectProc)
+  | #monoidFlatten(MonoidFlattenKind)
+  | #commMonoidSort(CommMonoidSortKind)
+  | #stagedKernelTerm(StagedKernelTermKind);
+
+/// Builds a `#stagedKernelTerm` pre-interning [EncodeTags] and computing the canonical structural BLAKE3
+/// digest of `(val_arena, term_arena, root, input_var)`.
+///
+/// Mirrors `DecidesNormalizerKind::staged_kernel_term`.
+decides_staged_kernel_term(
+  val_arena: ValArena,
+  term_arena: TermArena,
+  root: TermId,
+  input_var: SymId,
+  interner0: StringInterner,
+) -> (StringInterner, DecidesNormalizerKind) {
+  body_digest = match compute_kernel_term_digest(val_arena, term_arena, root, input_var, interner0) {
+    #none -> digest_zero(),
+    d -> d,
+  };
+  (it1, tags) = encode_tags_from_interner(interner0);
+  (
+    it1,
+    #stagedKernelTerm(StagedKernelTermKind(val_arena:, term_arena:, root:, input_var:, body_digest:, tags:)),
+  )
+}
+
+/// Exact soundness-law binding `decide(f).implies(eval(f, env))` required for every `@decides` normalizer.
+///
+/// Mirrors `SoundnessLawSpec`.
+struct SoundnessLawSpec {
+  law_id: LawId,
+  decide_sym: SymId,
+  eval_sym: SymId,
+  formula_var: SymId,
+  env_var: SymId,
+}
+
+/// Registration input for one staged `@decides(Theory)` normalizer.
+///
+/// Mirrors `DecidesSpec`.
+struct DecidesSpec {
+  name: SymId,
+  theory_interface_digest: Digest,
+  soundness: SoundnessLawSpec,
+  stage_profile: CheckerStageProfile,
+  kind: DecidesNormalizerKind,
+  span: Span,
+}
+
+/// Validated, immutable `@decides` normalizer record stored in [DecidesRegistry].
+///
+/// Mirrors `RegisteredDecides`.
+struct RegisteredDecides {
+  id: DecidesId,
+  name: SymId,
+  theory_interface_digest: Digest,
+  soundness: SoundnessLawSpec,
+  soundness_law_digest: Digest,
+  soundness_grade: Grade,
+  decides_digest: Digest,
+  kind: DecidesNormalizerKind,
+  span: Span,
+}
+
+/// Flat-arena registry of verified staged `@decides` normalizers.
+///
+/// Mirrors `DecidesRegistry`.
+struct DecidesRegistry {
+  procs: [RegisteredDecides],
+  by_name: Map(int, DecidesId),
+  by_theory: Map(Utf8String, [DecidesId]),
+}
+
+/// Creates an empty [DecidesRegistry].
+decides_registry_new() -> DecidesRegistry = DecidesRegistry(procs: [], by_name: Map(), by_theory: Map());
+
+/// Looks up a registered normalizer by [DecidesId] in `O(1)` time.
+decides_registry_get(reg: DecidesRegistry, id: DecidesId) -> RegisteredDecides | #none {
+  if id.raw >= 0 && id.raw < reg.procs.len then (reg.procs[id.raw] else #outOfBounds -> #none) else #none
+}
+
+/// Looks up a registered normalizer by name symbol in `O(1)` time.
+decides_registry_lookup_by_name(reg: DecidesRegistry, name: SymId) -> DecidesId | #none {
+  match reg.by_name.get(name.raw) { #notFound -> #none, id -> id }
+}
+
+/// Lists registered normalizers targeting [theory_digest] in `O(1)` time.
+decides_registry_for_theory(reg: DecidesRegistry, theory_digest: Digest) -> [DecidesId] {
+  empty_ds: [DecidesId] = [];
+  reg.by_theory.get(theory_digest.to_hex) else #notFound -> empty_ds
+}
+
+/// Checks whether [syms] contains [target].
+local syms_contains(syms: [SymId], target: SymId) -> bool {
+  loop i {
+    initial .hit = false;
+    while i < syms.len && !hit;
+    s = syms[i] else #outOfBounds -> SymId(raw: -1);
+    if s.raw == target.raw {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Re-verifies that `sound` in `law_ctx` has exact shape `decide(f).implies(eval(f, env))` with both `f` and
+/// `env` quantified AND proof-grade evidence, plus kind-specific kernel/term binding.
+///
+/// Mirrors `crates/zed-stage/src/decides/registry.rs::verify_soundness_law`.
+verify_soundness_law(
+  spec_name: SymId,
+  name: Utf8String,
+  sound: SoundnessLawSpec,
+  kind: DecidesNormalizerKind,
+  law_ctx: LawContext,
+  interner: StringInterner,
+) -> #ok((Grade, Digest)) | #err(DecidesError) {
+  match law_context_get(law_ctx, sound.law_id) {
+    #none -> #err(#soundnessLawInvalid(name, "soundness law is not registered in LawContext")),
+    #some(law_rec) -> {
+      grade_ok = match kind {
+        #kernelReflect(_) -> grade_ge(law_rec.grade, #proved),
+        _ -> law_rec.grade == #proved,
+      };
+      if !grade_ok {
+        #err(#soundnessLawInvalid(name, "soundness law grade insufficient (requires Grade::Proved)"))
+      } else if sound.formula_var.raw == sound.env_var.raw {
+        #err(#soundnessLawInvalid(name, "soundness law formula and env binders must be distinct"))
+      } else if !syms_contains(law_rec.binders, sound.formula_var)
+        || !syms_contains(law_rec.binders, sound.env_var) {
+        #err(#soundnessLawInvalid(name, "soundness law must universally quantify both formula and env"))
+      } else {
+        expected_lhs = expr_call(sound.decide_sym, [expr_var(sound.formula_var)]);
+        expected_rhs = expr_call(sound.eval_sym, [expr_var(sound.formula_var), expr_var(sound.env_var)]);
+        shape_ok = match law_rec.full_prop {
+          #binary(b) -> b.op == #implies && expr_eq(b.lhs, expected_lhs) && expr_eq(b.rhs, expected_rhs),
+          _ -> false,
+        };
+        if !shape_ok {
+          #err(
+            #soundnessLawInvalid(name, "soundness law must have exact shape decide(f).implies(eval(f, env))"),
+          )
+        } else {
+          match verify_kind_binding(spec_name, name, sound, kind, law_ctx, interner) {
+            #err(e) -> #err(e),
+            #ok -> #ok((law_rec.grade, law_rec.digest)),
+          }
+        }
+      }
+    },
+  }
+}
+
+/// Checks kind-specific binding (`ReflectProc` or canonical `StagedKernelTerm` digest).
+local verify_kind_binding(
+  spec_name: SymId,
+  name: Utf8String,
+  sound: SoundnessLawSpec,
+  kind: DecidesNormalizerKind,
+  law_ctx: LawContext,
+  interner: StringInterner,
+) -> #ok | #err(DecidesError) {
+  match kind {
+    #kernelReflect(proc) -> match law_context_reflect_proc(law_ctx, sound.law_id) {
+      #some(bound) -> if bound == proc then #ok else #err(
+        #soundnessLawInvalid(name, "soundness law is not bound to matching kernel ReflectProc"),
+      ),
+      #none -> #err(#soundnessLawInvalid(name, "soundness law has no bound kernel ReflectProc")),
+    },
+    #stagedKernelTerm(sk) -> if sound.decide_sym.raw != spec_name.raw {
+      #err(#soundnessLawInvalid(name, "StagedKernelTerm soundness decide symbol must match normalizer name"))
+    } else {
+      match compute_kernel_term_digest(sk.val_arena, sk.term_arena, sk.root, sk.input_var, interner) {
+        #none -> #err(#soundnessLawInvalid(name, "StagedKernelTerm root term out of bounds")),
+        d -> if digest_eq(d, sk.body_digest) then #ok else #err(
+          #soundnessLawInvalid(name, "StagedKernelTerm body_digest does not match canonical kernel term"),
+        ),
+      }
+    },
+    _ -> #ok,
+  }
+}
+
+/// Computes the canonical `Domain::Cert` BLAKE3 digest for a registered `@decides` procedure bit-for-bit
+/// identical to Rust `compute_decides_digest`.
+compute_decides_digest(
+  name: Utf8String,
+  theory_digest: Digest,
+  sound_digest: Digest,
+  kind: DecidesNormalizerKind,
+  interner: StringInterner,
+) -> Digest {
+  h0 = hasher_new(#cert)
+    .write_str(decides_proc_hash_tag())
+    .write_str(name)
+    .write_digest(theory_digest)
+    .write_digest(sound_digest);
+  hf = match kind {
+    #kernelReflect(#tautology) -> h0.write_tag(1),
+    #kernelReflect(#normalizedPolyEq) -> h0.write_tag(2),
+    #monoidFlatten(mf) -> {
+      op_s = match interner_resolve(interner, mf.op) { #none -> "_", s -> s };
+      id_s = match mf.identity {
+        #none -> "",
+        sym -> match interner_resolve(interner, sym) { #none -> "", s -> s },
+      };
+      h0.write_tag(3).write_str(op_s).write_str(id_s)
+    },
+    #commMonoidSort(cm) -> {
+      op_s = match interner_resolve(interner, cm.op) { #none -> "_", s -> s };
+      id_s = match cm.identity {
+        #none -> "",
+        sym -> match interner_resolve(interner, sym) { #none -> "", s -> s },
+      };
+      h0.write_tag(4).write_str(op_s).write_str(id_s)
+    },
+    #stagedKernelTerm(sk) -> h0.write_tag(5).write_digest(sk.body_digest),
+  };
+  hf.finish
+}
+
+/// Validates and registers a staged `@decides(Theory)` normalizer in [reg].
+///
+/// Mirrors `DecidesRegistry::register`.
+decides_registry_register(
+  reg: DecidesRegistry,
+  spec: DecidesSpec,
+  law_ctx: LawContext,
+  interner: StringInterner,
+) -> #ok((DecidesRegistry, DecidesId)) | #err(DecidesError) {
+  name_str = match interner_resolve(interner, spec.name) { #none -> "_", s -> s };
+  if reg.by_name.contains(spec.name.raw) { #err(#duplicateNormalizer(name_str)) } else {
+    match check_extension_stage(spec.stage_profile) {
+      #err(diags) -> {
+        headlines = loop i {
+          initial .out: [Utf8String] = [];
+          while i < diags.len;
+          out' = match diags[i] { #outOfBounds -> out, d -> out.push(d.headline) };
+        }.out;
+        #err(#stageProfileRejected(name_str, headlines))
+      },
+      #ok -> match verify_soundness_law(spec.name, name_str, spec.soundness, spec.kind, law_ctx, interner) {
+        #err(e) -> #err(e),
+        #ok((soundness_grade, soundness_law_digest)) -> {
+          id = DecidesId(raw: reg.procs.len);
+          decides_digest = compute_decides_digest(
+            name_str,
+            spec.theory_interface_digest,
+            soundness_law_digest,
+            spec.kind,
+            interner,
+          );
+          rec = RegisteredDecides(
+            id:,
+            name: spec.name,
+            theory_interface_digest: spec.theory_interface_digest,
+            soundness: spec.soundness,
+            soundness_law_digest:,
+            soundness_grade:,
+            decides_digest:,
+            kind: spec.kind,
+            span: spec.span,
+          );
+          thex = spec.theory_interface_digest.to_hex;
+          empty_ds: [DecidesId] = [];
+          tlist = (reg.by_theory.get(thex) else #notFound -> empty_ds).push(id);
+          reg1 = reg with {
+            procs = reg.procs.push(rec),
+            by_name = reg.by_name.set(spec.name.raw, id),
+            by_theory = reg.by_theory.set(thex, tlist),
+          };
+          #ok((reg1, id))
+        },
+      },
+    }
+  }
+}

@@ -1,0 +1,389 @@
+//! Base and specialized clone preregistration, dead-parameter projection, body lowering loops, and
+//! per-function metadata copying for [CandidateFolder].
+//!
+//! Mirrors: crates/zed-stage/src/spec_dedup/fold_driver.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.builder.{ParamSpec, builder_begin_function, builder_push_remap_unchecked, builder_set_entry};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import stage.eval_ops.{const_val_mem_bytes};
+
+import stage.p2_core.limits.{StageError};
+
+import stage.residual_fold_eval.{fold_cache_topo_vec};
+
+import stage.residual_topo.{param_specs_for};
+
+import stage.spec.{SpecArg};
+
+import stage.spec_dedup.fold_ops.{cf_drain_work_stack};
+
+import stage.spec_dedup.fold_regions_ops.{
+  CandidateFolder,
+  cf_begin_fn_stamp,
+  cf_get_val,
+  cf_latch_zir,
+  cf_record_lazy_const,
+  cf_set_val,
+  dedup_region_work_normal,
+};
+
+import stage.spec_dedup.meta.{DeclMeta, remap_and_attach_keypath};
+
+/// Pre-registers all base functions of `f.src` in `f.builder`.
+///
+/// Mirrors `CandidateFolder::preregister_base_funcs`.
+cf_preregister_base_funcs(f0: CandidateFolder) -> #ok(CandidateFolder) | #err(StageError) {
+  res = loop fid {
+    initial .f = f0;
+    initial .err: StageError | #none = #none;
+    while fid < f.src.funcs.len && match err { #none -> true, _ -> false };
+    step: (CandidateFolder, StageError | #none) = match f.src.funcs[fid] {
+      #outOfBounds -> (f, err),
+      func -> match f.src.regions[func.body] {
+        #outOfBounds -> (f, #invalidZir(#regionOutOfBounds(func.body, f.src.regions.len))),
+        body -> {
+          specs = param_specs_for(f.src, body.params);
+          match builder_begin_function(f.builder, func.name, specs, func.exported, func.span) {
+            #err(e) -> (f, #invalidZir(e)),
+            (b1, new_fid, new_body, _) -> (
+              f with {
+                builder = b1,
+                base_cand_fids = f.base_cand_fids.push(new_fid),
+                base_new_bodies = f.base_new_bodies.push(new_body),
+              },
+              err,
+            ),
+          }
+        },
+      },
+    };
+    (f', err') = step;
+  };
+  match res.err {
+    #none -> {
+      f1 = match res.f.src.entry {
+        #none -> res.f,
+        #some(ef) -> res.f with {
+          builder = builder_set_entry(res.f.builder, get_int(res.f.base_cand_fids, ef, ef)),
+        },
+      };
+      #ok(f1)
+    },
+    e -> #err(e),
+  }
+}
+
+/// Computes `(surviving_params, param_remap, param_specs)` eliminating constant non-secret parameters.
+local compute_clone_params(
+  f: CandidateFolder,
+  def: DefId,
+  projected: [SpecArg],
+  old_params: [ValueId],
+  decl_meta: DeclMeta,
+) -> ([int], [int], [ParamSpec]) {
+  empty_bs: [bool] = [];
+  sec_flags = decl_meta.secret_params.get(def.raw) else #notFound -> empty_bs;
+  arity_ok = old_params.len == projected.len;
+  res = loop idx {
+    initial .surv: [int] = [];
+    initial .remap: [int] = [];
+    initial .specs: [ParamSpec] = [];
+    while idx < old_params.len;
+    pvid = get_int(old_params, idx, -1);
+    fact = match zir_edge_fact(f.src, pvid) { #none -> edge_fact_unknown(), #some(ef) -> ef };
+    is_state = match fact.ty { #state(_) -> true, _ -> false };
+    is_sec = get_bool(sec_flags, idx, false);
+    can_subst = arity_ok
+      && !is_sec
+      && !is_state
+      && match projected[idx] else #outOfBounds -> #dynamic {
+        #constArg(val) -> const_val_mem_bytes(val) <= f.budget.limits.mem_limit_bytes,
+        _ -> false,
+      };
+    if can_subst {
+      remap' = remap.push(-1);
+    } else {
+      new_idx = surv.len;
+      surv' = surv.push(idx);
+      remap' = remap.push(new_idx);
+      nm = match f.src.values[pvid] { #outOfBounds -> #none, vd -> vd.name };
+      specs' = specs.push(ParamSpec(name: nm, fact:));
+    };
+  };
+  (res.surv, res.remap, res.specs)
+}
+
+/// Pre-registers all specialized clone functions into `f.builder`, skipping preserved/intrinsic clones.
+///
+/// Mirrors `CandidateFolder::preregister_clone_funcs`.
+cf_preregister_clone_funcs(f0: CandidateFolder, decl_meta: DeclMeta, preserve_base: [bool]) -> #ok(
+  CandidateFolder,
+)
+  | #err(StageError) {
+  intr_set = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < f0.src.intrinsics.len;
+    m' = match f0.src.intrinsics[i] { #outOfBounds -> m, t -> m.set(t.func, true) };
+  }.m;
+  res = loop ci {
+    initial .f = f0;
+    initial .err: StageError | #none = #none;
+    while ci < f.input.spec.specs.len && match err { #none -> true, _ -> false };
+    empty_is: [int] = [];
+    step: (CandidateFolder, StageError | #none) = match f.input.spec.specs[ci] {
+      #outOfBounds -> (f, err),
+      outcome -> {
+        pres = get_bool(preserve_base, ci, false);
+        base_fid = if pres { -1 } else {
+          fid = f.input.func_ids.get(outcome.def.raw) else #notFound -> -1;
+          if fid >= 0 && !intr_set.contains(fid) then fid else -1
+        };
+        if base_fid < 0 {
+          (
+            f with {
+              clone_cand_fids = f.clone_cand_fids.push(-1),
+              clone_new_bodies = f.clone_new_bodies.push(-1),
+              clone_surviving_params = f.clone_surviving_params.push(empty_is),
+              clone_param_remaps = f.clone_param_remaps.push(empty_is),
+              clone_base_arity = f.clone_base_arity.push(0),
+            },
+            err,
+          )
+        } else {
+          match f.src.funcs[base_fid] {
+            #outOfBounds -> (
+              f with {
+                clone_cand_fids = f.clone_cand_fids.push(-1),
+                clone_new_bodies = f.clone_new_bodies.push(-1),
+                clone_surviving_params = f.clone_surviving_params.push(empty_is),
+                clone_param_remaps = f.clone_param_remaps.push(empty_is),
+                clone_base_arity = f.clone_base_arity.push(0),
+              },
+              err,
+            ),
+            base_fn -> match f.src.regions[base_fn.body] {
+              #outOfBounds -> (f, #invalidZir(#regionOutOfBounds(base_fn.body, f.src.regions.len))),
+              body -> {
+                (surv, remap, specs) = compute_clone_params(
+                  f,
+                  outcome.def,
+                  outcome.projected_args,
+                  body.params,
+                  decl_meta,
+                );
+                match builder_begin_function(f.builder, base_fn.name, specs, false, base_fn.span) {
+                  #err(e) -> (f, #invalidZir(e)),
+                  (b1, nfid, nbody, _) -> (
+                    f with {
+                      builder = b1,
+                      clone_cand_fids = f.clone_cand_fids.push(nfid),
+                      clone_new_bodies = f.clone_new_bodies.push(nbody),
+                      clone_surviving_params = f.clone_surviving_params.push(surv),
+                      clone_param_remaps = f.clone_param_remaps.push(remap),
+                      clone_base_arity = f.clone_base_arity.push(body.params.len),
+                    },
+                    err,
+                  ),
+                }
+              },
+            },
+          }
+        }
+      },
+    };
+    (f', err') = step;
+  };
+  match res.err { #none -> #ok(res.f), e -> #err(e) }
+}
+
+/// Copies remap and keypath metadata touched during the most recently lowered function.
+local cf_copy_touched_metadata(f0: CandidateFolder) -> CandidateFolder {
+  f1 = loop i {
+    initial .f = f0;
+    while i < f.touched_remaps.len;
+    old_nid = get_int(f.touched_remaps, i, -1);
+    nn = if old_nid >= 0 && old_nid < f.node_stamp.len && get_int(f.node_stamp, old_nid, -1) == f.cur_stamp {
+      get_int(f.node_map, old_nid, -1)
+    } else { -1 };
+    f' = if nn < 0 { f } else {
+      match f.remaps_by_node.get(old_nid) {
+        #notFound -> f,
+        idx -> match f.src.remaps[idx] {
+          #outOfBounds -> f,
+          info -> match builder_push_remap_unchecked(f.builder, info with { node = nn }) {
+            #err(e) -> cf_latch_zir(f, e),
+            b1 -> f with { builder = b1 },
+          },
+        },
+      }
+    };
+  }.f;
+  empty_is: [int] = [];
+  loop i {
+    initial .f = f1;
+    initial seen: Map(int, bool) = Map();
+    while i < f.touched_keypaths.len;
+    rid = get_int(f.touched_keypaths, i, -1);
+    idxs = f.keypaths_by_region.get(rid) else #notFound -> empty_is;
+    step = loop j {
+      initial .fa = f;
+      initial .sn = seen;
+      while j < idxs.len;
+      idx = get_int(idxs, j, -1);
+      (fa', sn') = match fa.src.keypaths[idx] {
+        #outOfBounds -> (fa, sn),
+        kp -> match remap_and_attach_keypath(fa.builder, kp, sn, v -> cf_get_val(fa, v)) {
+          #err(e) -> (cf_latch_zir(fa, e), sn),
+          #ok((b1, sn1)) -> (fa with { builder = b1 }, sn1),
+        },
+      };
+    };
+    f' = step.fa;
+    seen' = step.sn;
+  }.f
+}
+
+/// Lowers all base functions into `f.builder`.
+///
+/// Mirrors `CandidateFolder::lower_base_funcs`.
+cf_lower_base_funcs(f0: CandidateFolder, protected_fids: Map(int, bool)) -> CandidateFolder {
+  loop fid {
+    initial .f = f0;
+    while fid < f.src.funcs.len && match f.first_err { #none -> true, _ -> false };
+    f' = match f.src.funcs[fid] {
+      #outOfBounds -> f,
+      func -> {
+        fa = cf_begin_fn_stamp(f) with {
+          active_caller_spec = #none,
+          has_param_remap = false,
+          active_param_remap = [],
+          suppress_callsite_rewrite = protected_fids.contains(fid),
+        };
+        nb = get_int(fa.base_new_bodies, fid, 0);
+        new_ps = match fa.builder.module.regions[nb] { #outOfBounds -> [], r -> r.params };
+        fb = match fa.src.regions[func.body] {
+          #outOfBounds -> fa,
+          old_reg -> {
+            n = if old_reg.params.len < new_ps.len then old_reg.params.len else new_ps.len;
+            loop k {
+              initial .cur = fa;
+              while k < n;
+              cur' = cf_set_val(cur, get_int(old_reg.params, k, -1), get_int(new_ps, k, 0));
+            }.cur
+          },
+        };
+        (fc1, nodes) = fold_cache_topo_vec(fb.fold_cache, fb.src, func.body);
+        tk1 = if fb.keypaths_by_region.contains(func.body) then fb.touched_keypaths.push(
+          func.body,
+        ) else fb.touched_keypaths;
+        fd = cf_drain_work_stack(
+          fb with {
+            fold_cache = fc1,
+            touched_keypaths = tk1,
+            stack = fb.stack.push(#region(dedup_region_work_normal(func.body, nb, nodes, true))),
+          },
+        );
+        cf_copy_touched_metadata(fd)
+      },
+    };
+  }.f
+}
+
+/// Lowers all preregistered specialized clone functions into `f.builder`.
+///
+/// Mirrors `CandidateFolder::lower_clone_funcs`.
+cf_lower_clone_funcs(f0: CandidateFolder) -> CandidateFolder {
+  loop ci {
+    initial .f = f0;
+    while ci < f.input.spec.specs.len && match f.first_err { #none -> true, _ -> false };
+    nb = get_int(f.clone_new_bodies, ci, -1);
+    if nb >= 0 {
+      f' = match f.input.spec.specs[ci] {
+        #outOfBounds -> f,
+        outcome -> {
+          bfid = f.input.func_ids.get(outcome.def.raw) else #notFound -> -1;
+          match f.src.funcs[bfid] {
+            #outOfBounds -> f,
+            base_fn -> lower_one_clone(
+              f,
+              ci,
+              nb,
+              outcome.projected_args,
+              outcome.dead_branches.root_count > 0,
+              base_fn.body,
+              base_fn.span,
+            ),
+          }
+        },
+      };
+    };
+  }.f
+}
+
+/// Lowers a single specialized clone [ci] with parameter projection and lazy constant seeding.
+local lower_one_clone(
+  f0: CandidateFolder,
+  ci: int,
+  new_body: RegionId,
+  projected: [SpecArg],
+  has_dead: bool,
+  old_body: RegionId,
+  span: Span,
+) -> CandidateFolder {
+  empty_is: [int] = [];
+  remap = f0.clone_param_remaps[ci] else #outOfBounds -> empty_is;
+  fa = cf_begin_fn_stamp(f0) with {
+    active_caller_spec = #clone(ci),
+    has_param_remap = true,
+    active_param_remap = remap,
+    suppress_callsite_rewrite = false,
+    active_clone_simplified = has_dead,
+  };
+  new_ps = match fa.builder.module.regions[new_body] { #outOfBounds -> [], r -> r.params };
+  fb = match fa.src.regions[old_body] {
+    #outOfBounds -> fa,
+    old_reg -> loop idx {
+      initial .cur = fa;
+      initial next_new = 0;
+      while idx < old_reg.params.len;
+      op = get_int(old_reg.params, idx, -1);
+      if get_int(remap, idx, -1) >= 0 {
+        np = get_int(new_ps, next_new, 0);
+        next_new' = next_new + 1;
+        c1 = cf_set_val(cur, op, np);
+        cur' = match projected[idx] else #outOfBounds -> #dynamic {
+          #closure(g) -> c1 with { closure_params = c1.closure_params.set(op, g) },
+          _ -> c1,
+        };
+      } else {
+        cur' = match projected[idx] else #outOfBounds -> #dynamic {
+          #constArg(val) -> cf_record_lazy_const(cur, op, val, new_body, span, true),
+          _ -> cur,
+        };
+      };
+    }.cur,
+  };
+  (fc1, nodes) = fold_cache_topo_vec(fb.fold_cache, fb.src, old_body);
+  fd = cf_drain_work_stack(
+    fb with {
+      fold_cache = fc1,
+      stack = fb.stack.push(#region(dedup_region_work_normal(old_body, new_body, nodes, true))),
+    },
+  );
+  fe = cf_copy_touched_metadata(fd);
+  if !fe.active_clone_simplified then fe with {
+    unsimplified_clones = fe.unsimplified_clones.push(ci),
+  } else fe
+}

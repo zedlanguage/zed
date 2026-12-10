@@ -1,0 +1,435 @@
+//! Structured region (`Gamma`, `Lambda`, `Theta`, `ElseHandle`, `ParBool`) lowering and static branch
+//! splicing for [CandidateFolder].
+//!
+//! Mirrors: crates/zed-stage/src/spec_dedup/fold_regions.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.builder_emit.{
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_lambda,
+  builder_emit_par_bool,
+  builder_emit_theta,
+};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, ParBoolOp};
+
+import stage.residual_fold_eval.{fold_cache_topo_vec};
+
+import stage.spec_dedup.fold_else.{classify_pure_else_splice, eval_pure_else_region};
+
+import stage.spec_dedup.fold_regions_ops.{
+  CandidateFolder,
+  DedupFinish,
+  DedupRegionWork,
+  DedupWorkItem,
+  cf_create_mapped_region,
+  cf_latch_zir,
+  cf_materialize_val,
+  cf_materialize_vals,
+  cf_record_lazy_const,
+  cf_record_outs,
+  cf_set_val,
+  dedup_region_work_normal,
+};
+
+/// Finishes one deferred structured RVSDG node [fin].
+cf_finish_structured(f: CandidateFolder, fin: DedupFinish) -> CandidateFolder {
+  match fin {
+    #gamma(nid, dst, pred, fwd, brs, outs, facts, sp) -> match builder_emit_gamma(
+      f.builder,
+      dst,
+      pred,
+      fwd,
+      brs,
+      facts,
+      sp,
+    ) {
+      #err(e) -> cf_latch_zir(f, e),
+      (b1, nn, no) -> cf_record_outs(f with { builder = b1 }, nid, nn, outs, no),
+    },
+    #lambda(nid, dst, body, pc, rc, caps, out0, fact0, sp) -> match builder_emit_lambda(
+      f.builder,
+      dst,
+      body,
+      pc,
+      rc,
+      caps,
+      fact0,
+      sp,
+    ) {
+      #err(e) -> cf_latch_zir(f, e),
+      (b1, nn, ov) -> cf_record_outs(f with { builder = b1 }, nid, nn, [out0], [ov]),
+    },
+    #theta(nid, dst, body, car, outs, facts, sp) -> match builder_emit_theta(
+      f.builder,
+      dst,
+      body,
+      car,
+      facts,
+      sp,
+    ) {
+      #err(e) -> cf_latch_zir(f, e),
+      (b1, nn, no) -> cf_record_outs(f with { builder = b1 }, nid, nn, outs, no),
+    },
+    #elseH(nid, dst, body, arms, def_a, fwd, outs, facts, sp) -> match builder_emit_else_handle(
+      f.builder,
+      dst,
+      body,
+      arms,
+      def_a,
+      fwd,
+      facts,
+      sp,
+    ) {
+      #err(e) -> cf_latch_zir(f, e),
+      (b1, nn, no) -> cf_record_outs(f with { builder = b1 }, nid, nn, outs, no),
+    },
+    #parBool(nid, dst, op, fs, fwd, brs, out0, fact0, sp) -> match builder_emit_par_bool(
+      f.builder,
+      dst,
+      op,
+      fs,
+      fwd,
+      brs,
+      fact0,
+      sp,
+    ) {
+      #err(e) -> cf_latch_zir(f, e),
+      (b1, nn, ov) -> cf_record_outs(f with { builder = b1 }, nid, nn, [out0], [ov]),
+    },
+  }
+}
+
+/// Splices region [taken_rid] inline into [parent] forwarding constant or materialized inputs.
+local splice_region_fwd(
+  f0: CandidateFolder,
+  parent: DedupRegionWork,
+  taken_rid: RegionId,
+  old_fwd: [ValueId],
+  old_outs: [ValueId],
+) -> CandidateFolder {
+  dst_r = parent.dst_region;
+  bound = match f0.src.regions[taken_rid] {
+    #outOfBounds -> (f0, []),
+    treg -> {
+      n = if treg.params.len < old_fwd.len then treg.params.len else old_fwd.len;
+      res = loop i {
+        initial .f = f0;
+        initial .sp: [ValueId] = [];
+        while i < n;
+        tp = get_int(treg.params, i, -1);
+        of = get_int(old_fwd, i, -1);
+        match f.lazy_consts.get(of) {
+          #notFound -> {
+            (f1, nf) = cf_materialize_val(f, of);
+            f' = cf_set_val(f1, tp, nf);
+            sp' = sp.push(nf);
+          },
+          lc -> {
+            f' = cf_record_lazy_const(f, tp, lc.val, dst_r, lc.span, lc.from_param);
+            sp' = sp.push(0);
+          },
+        };
+      };
+      (res.f, res.sp)
+    },
+  };
+  (f1, sp_params) = bound;
+  (fc1, nodes) = fold_cache_topo_vec(f1.fold_cache, f1.src, taken_rid);
+  spliced_w = DedupRegionWork(
+    src_region: taken_rid,
+    dst_region: dst_r,
+    nodes:,
+    cursor: 0,
+    is_fn_root: false,
+    spliced: true,
+    spliced_params: sp_params,
+    has_splice_outputs: true,
+    splice_outputs: old_outs,
+    return_span: #none,
+  );
+  f1 with { fold_cache = fc1, stack = f1.stack.push(#region(parent)).push(#region(spliced_w)) }
+}
+
+/// Lowers `#gamma(branches)` with static binary branch splicing on constant predicates.
+cf_step_gamma(
+  f0: CandidateFolder,
+  parent: DedupRegionWork,
+  nid: NodeId,
+  branches: IdSpan,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> CandidateFolder {
+  br_ids = match zir_region_pool_slice(f0.src, branches) { #none -> [], #some(xs) -> xs };
+  old_pred = get_int(old_ins, 0, -1);
+  old_fwd = loop i {
+    initial .out: [ValueId] = [];
+    while i + 1 < old_ins.len;
+    out' = out.push(get_int(old_ins, i + 1, -1));
+  }.out;
+  const_pred = match f0.lazy_consts.get(old_pred) {
+    #notFound -> #none,
+    lc -> match lc.val { #bool(b) -> #some((b, lc.from_param)), _ -> #none },
+  };
+  if br_ids.len == 2 && match const_pred { #some(_) -> true, #none -> false } {
+    (b, from_p) = match const_pred { #some(p) -> p, #none -> (false, false) };
+    taken_rid = get_int(br_ids, if b then 1 else 0, 0);
+    f1 = if from_p then f0 with { active_clone_simplified = true } else f0;
+    splice_region_fwd(f1, parent, taken_rid, old_fwd, old_outs)
+  } else {
+    (f1, new_pred) = cf_materialize_val(f0, old_pred);
+    (f2, new_fwd) = cf_materialize_vals(f1, old_fwd);
+    built = loop i {
+      initial .f = f2;
+      initial .nbrs: [RegionId] = [];
+      initial .frames: [DedupWorkItem] = [];
+      while i < br_ids.len;
+      br = get_int(br_ids, i, 0);
+      (fa, nb) = cf_create_mapped_region(f, #gammaBranch, br, old_fwd, true);
+      (fc1, nodes) = fold_cache_topo_vec(fa.fold_cache, fa.src, br);
+      f' = fa with { fold_cache = fc1 };
+      nbrs' = nbrs.push(nb);
+      frames' = frames.push(#region(dedup_region_work_normal(br, nb, nodes, false)));
+    };
+    fin = #gamma(nid, parent.dst_region, new_pred, new_fwd, built.nbrs, old_outs, out_facts, span);
+    s0 = built.f.stack.push(#region(parent)).push(#finish(fin));
+    s1 = loop {
+      initial i = built.frames.len - 1;
+      initial .st = s0;
+      while i >= 0;
+      st' = match built.frames[i] { #outOfBounds -> st, it -> st.push(it) };
+      i' = i - 1;
+    }.st;
+    built.f with { stack = s1 }
+  }
+}
+
+/// Lowers dynamic `#elseHandle` regions and schedules body/handler/default regions on `stack`.
+local cf_step_else_dynamic(
+  f0: CandidateFolder,
+  parent: DedupRegionWork,
+  nid: NodeId,
+  body: RegionId,
+  old_arms: [ElseArm],
+  def_arm: #none | #some(RegionId),
+  old_fwd: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> CandidateFolder {
+  (f1, new_fwd) = cf_materialize_vals(f0, old_fwd);
+  (f2, new_body) = cf_create_mapped_region(f1, #elseBody, body, old_fwd, true);
+  built = loop i {
+    initial .f = f2;
+    initial .narms: [ElseArm] = [];
+    initial .pairs: [(RegionId, RegionId)] = [(body, new_body)];
+    while i < old_arms.len;
+    (f', narms', pairs') = match old_arms[i] {
+      #outOfBounds -> (f, narms, pairs),
+      arm -> {
+        (fa, nr) = cf_create_mapped_region(f, #elseHandler, arm.handler, [], false);
+        (fa, narms.push(ElseArm(atom: arm.atom, handler: nr)), pairs.push((arm.handler, nr)))
+      },
+    };
+  };
+  (f3, new_def, all_pairs) = match def_arm {
+    #none -> (built.f, #none, built.pairs),
+    #some(dr) -> {
+      (fd, nr) = cf_create_mapped_region(built.f, #elseHandler, dr, [], false);
+      (fd, #some(nr), built.pairs.push((dr, nr)))
+    },
+  };
+  fin = #elseH(nid, parent.dst_region, new_body, built.narms, new_def, new_fwd, old_outs, out_facts, span);
+  pushed = loop {
+    initial i = all_pairs.len - 1;
+    initial .fc = f3.fold_cache;
+    initial .st = f3.stack.push(#region(parent)).push(#finish(fin));
+    while i >= 0;
+    (sr, dr) = all_pairs[i] else #outOfBounds -> (0, 0);
+    (fc1, nodes) = fold_cache_topo_vec(fc, f3.src, sr);
+    fc' = fc1;
+    st' = st.push(#region(dedup_region_work_normal(sr, dr, nodes, false)));
+    i' = i - 1;
+  };
+  f3 with { fold_cache = pushed.fc, stack = pushed.st }
+}
+
+/// Lowers `#elseHandle` with pure constant splicing when possible.
+cf_step_else_handle(
+  f0: CandidateFolder,
+  parent: DedupRegionWork,
+  nid: NodeId,
+  body: RegionId,
+  arms: IdSpan,
+  def_arm: #none | #some(RegionId),
+  old_fwd: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> CandidateFolder {
+  old_arms = match zir_else_arms(f0.src, arms) { #none -> [], #some(xs) -> xs };
+  spliced = if old_outs.len == 1 {
+    match eval_pure_else_region(f0.src, body, old_fwd, f0.lazy_consts) {
+      #none -> #none,
+      cv -> match classify_pure_else_splice(cv, old_arms, def_arm) {
+        #spliceValue(v) -> #some(
+          cf_record_lazy_const(
+            f0 with { active_clone_simplified = true, stack = f0.stack.push(#region(parent)) },
+            get_int(old_outs, 0, -1),
+            v,
+            parent.dst_region,
+            span,
+            true,
+          ),
+        ),
+        #spliceHandler(hrid) -> #some(
+          splice_region_fwd(f0 with { active_clone_simplified = true }, parent, hrid, old_fwd, old_outs),
+        ),
+        #keepDynamic -> #none,
+      },
+    }
+  } else { #none };
+  match spliced {
+    #some(fs) -> fs,
+    #none -> cf_step_else_dynamic(
+      f0,
+      parent,
+      nid,
+      body,
+      old_arms,
+      def_arm,
+      old_fwd,
+      old_outs,
+      out_facts,
+      span,
+    ),
+  }
+}
+
+/// Lowers `#parBool(op, full_scan, branches)` inside [parent].
+local cf_step_par_bool(
+  f0: CandidateFolder,
+  parent: DedupRegionWork,
+  nid: NodeId,
+  op: ParBoolOp,
+  fs: bool,
+  bs: IdSpan,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> CandidateFolder {
+  (f1, new_fwd) = cf_materialize_vals(f0, old_ins);
+  br_ids = match zir_region_pool_slice(f1.src, bs) { #none -> [], #some(xs) -> xs };
+  built = loop i {
+    initial .f = f1;
+    initial .nbrs: [RegionId] = [];
+    initial .frs: [DedupWorkItem] = [];
+    while i < br_ids.len;
+    br = get_int(br_ids, i, 0);
+    (fa, nb) = cf_create_mapped_region(f, #parBoolBranch, br, old_ins, true);
+    (fc1, nodes) = fold_cache_topo_vec(fa.fold_cache, fa.src, br);
+    f' = fa with { fold_cache = fc1 };
+    nbrs' = nbrs.push(nb);
+    frs' = frs.push(#region(dedup_region_work_normal(br, nb, nodes, false)));
+  };
+  fin = #parBool(
+    nid,
+    parent.dst_region,
+    op,
+    fs,
+    new_fwd,
+    built.nbrs,
+    get_int(old_outs, 0, 0),
+    out_facts[0] else #outOfBounds -> edge_fact_unknown(),
+    span,
+  );
+  s0 = built.f.stack.push(#region(parent)).push(#finish(fin));
+  s1 = loop {
+    initial i = built.frs.len - 1;
+    initial .st = s0;
+    while i >= 0;
+    st' = match built.frs[i] { #outOfBounds -> st, it -> st.push(it) };
+    i' = i - 1;
+  }.st;
+  built.f with { stack = s1 }
+}
+
+/// Dispatches structured RVSDG nodes (`Gamma`, `Lambda`, `Theta`, `ElseHandle`, `ParBool`).
+cf_step_structured(
+  f0: CandidateFolder,
+  parent: DedupRegionWork,
+  nid: NodeId,
+  kind: NodeKind,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (CandidateFolder, bool) {
+  match kind {
+    #gamma(bs) -> (cf_step_gamma(f0, parent, nid, bs, old_ins, old_outs, out_facts, span), true),
+    #elseHandle(body, arms, da) -> (
+      cf_step_else_handle(f0, parent, nid, body, arms, da, old_ins, old_outs, out_facts, span),
+      true,
+    ),
+    #lambda(body, pc, rc) -> {
+      (f1, new_caps) = cf_materialize_vals(f0, old_ins);
+      (f2, new_body) = cf_create_mapped_region(f1, #lambda, body, [], false);
+      (fc1, nodes) = fold_cache_topo_vec(f2.fold_cache, f2.src, body);
+      fin = #lambda(
+        nid,
+        parent.dst_region,
+        new_body,
+        pc,
+        rc,
+        new_caps,
+        get_int(old_outs, 0, 0),
+        out_facts[0] else #outOfBounds -> edge_fact_unknown(),
+        span,
+      );
+      (
+        f2 with {
+          fold_cache = fc1,
+          stack = f2.stack
+            .push(#region(parent))
+            .push(#finish(fin))
+            .push(#region(dedup_region_work_normal(body, new_body, nodes, false))),
+        },
+        true,
+      )
+    },
+    #theta(body) -> {
+      (f1, new_car) = cf_materialize_vals(f0, old_ins);
+      (f2, new_body) = cf_create_mapped_region(f1, #thetaBody, body, [], false);
+      (fc1, nodes) = fold_cache_topo_vec(f2.fold_cache, f2.src, body);
+      fin = #theta(nid, parent.dst_region, new_body, new_car, old_outs, out_facts, span);
+      (
+        f2 with {
+          fold_cache = fc1,
+          stack = f2.stack
+            .push(#region(parent))
+            .push(#finish(fin))
+            .push(#region(dedup_region_work_normal(body, new_body, nodes, false))),
+        },
+        true,
+      )
+    },
+    #parBool(op, fs, bs) -> (
+      cf_step_par_bool(f0, parent, nid, op, fs, bs, old_ins, old_outs, out_facts, span),
+      true,
+    ),
+    _ -> (f0, false),
+  }
+}

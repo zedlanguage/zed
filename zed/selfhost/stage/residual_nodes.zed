@@ -1,0 +1,468 @@
+//! Scalar/call node rewrite methods (`Const`, `LoadParam`, `Prim`, `Apply`), constant `EdgeFact` tightening
+//! (`const_to_edge_fact`), and metadata migration for [ResidualRewriter].
+//!
+//! Mirrors: crates/zed-stage/src/residual_nodes.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id as dsid;
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.builder.{ModuleBuilder};
+
+import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_load_param, builder_emit_prim};
+
+import zir.error.{ZirError};
+
+import zir.facts.{
+  EdgeFact,
+  domain_summary_from_interval,
+  edge_fact_typed,
+  edge_fact_unknown,
+  edge_fact_with_domain,
+  int_interval_closed,
+};
+
+import zir.facts_repr.{edge_fact_value_repr};
+
+import zir.interval_set.{is_interval_set_make_marker, is_interval_set_spec_bytes};
+
+import zir.ir.{ZirModule, zir_const_val};
+
+import zir.ir_ids.{ConstId, FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ApplyTarget, ConstVal, ElseArm, ParBoolOp, PrimOp};
+
+import stage.eval_ops.{eval_zir_prim_const};
+
+import stage.residual_fold.{fold_direct_pure_call};
+
+import stage.residual_fold_eval.{
+  FoldCache,
+  ResidualBudget,
+  residual_budget_can_fit,
+  residual_budget_charge_val,
+  residual_budget_max_pow_bits,
+  residual_budget_tick,
+};
+
+import stage.residual_topo.{StageTag};
+
+/// Reference to a known constant either in source `ZirModule.consts` or folded into `side_table`.
+type ConstRef = #srcConst(ConstId) | #sideTableConst(ValueId);
+
+/// Region traversal frame stored on [ResidualRewriter]'s explicit work stack.
+struct RegionWork {
+  src_region: RegionId,
+  dst_region: RegionId,
+  nodes: [NodeId],
+  cursor: int,
+  spliced: bool,
+  spliced_params: [ValueId],
+  has_splice_outputs: bool,
+  splice_outputs: [ValueId],
+  return_span: Span | #none,
+}
+
+/// Creates a normal (non-spliced) [RegionWork] frame.
+region_work_normal(src_region: RegionId, dst_region: RegionId, nodes: [NodeId]) -> RegionWork = RegionWork(
+  src_region:,
+  dst_region:,
+  nodes:,
+  cursor: 0,
+  spliced: false,
+  spliced_params: [],
+  has_splice_outputs: false,
+  splice_outputs: [],
+  return_span: #none,
+);
+
+/// Deferred completion payload for structured RVSDG regions.
+struct GammaFinish {
+  old_nid: NodeId,
+  dst_region: RegionId,
+  new_pred: ValueId,
+  new_fwd: [ValueId],
+  new_branches: [RegionId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+}
+
+/// Deferred completion payload for `#lambda`.
+struct LambdaFinish {
+  old_nid: NodeId,
+  dst_region: RegionId,
+  new_body: RegionId,
+  param_count: int,
+  result_count: int,
+  new_caps: [ValueId],
+  old_out: ValueId,
+  out_fact: EdgeFact,
+  span: Span,
+}
+
+/// Deferred completion payload for `#theta`.
+struct ThetaFinish {
+  old_nid: NodeId,
+  dst_region: RegionId,
+  new_body: RegionId,
+  new_carried: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+}
+
+/// Deferred completion payload for `#elseHandle`.
+struct ElseFinish {
+  old_nid: NodeId,
+  dst_region: RegionId,
+  new_body: RegionId,
+  new_arms: [ElseArm],
+  new_default: #none | #some(RegionId),
+  new_fwd: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+}
+
+/// Deferred completion payload for `#parBool`.
+struct ParBoolFinish {
+  old_nid: NodeId,
+  dst_region: RegionId,
+  op: ParBoolOp,
+  full_scan: bool,
+  new_fwd: [ValueId],
+  new_branches: [RegionId],
+  old_out: ValueId,
+  out_fact: EdgeFact,
+  span: Span,
+}
+
+/// Structured child-region completion variant.
+type StructuredFinish = #gammaFin(GammaFinish)
+  | #lambdaFin(LambdaFinish)
+  | #thetaFin(ThetaFinish)
+  | #elseFin(ElseFinish)
+  | #parBoolFin(ParBoolFinish);
+
+/// Work item on [ResidualRewriter]'s iterative stack.
+type WorkItem = #predicate(ValueId, bool | #none) | #region(RegionWork) | #finish(StructuredFinish);
+
+/// Iterative topological `ModuleBuilder` rewriter state for `ResidualZir`.
+struct ResidualRewriter {
+  src: ZirModule,
+  settled_fn_consts: Map(int, ConstVal),
+  interner: StringInterner,
+  func_is_pure: [bool],
+  fold_cache: FoldCache,
+  budget: ResidualBudget,
+  builder: ModuleBuilder,
+  func_map: [FuncId],
+  func_new_bodies: [RegionId],
+  val_map: [int],
+  node_map: [int],
+  branch_truth: Map(int, bool),
+  val_consts: Map(int, ConstRef),
+  side_table: Map(int, StageTag),
+  folded_values: int,
+  pruned_branches: int,
+  stack: [WorkItem],
+  first_err: ZirError | #none,
+}
+
+/// Builds a tight singleton [EdgeFact] (`#unboxedScalar` for scalars) from a compile-time [ConstVal].
+///
+/// Mirrors `crates/zed-stage/src/residual.rs::const_to_edge_fact`.
+const_to_edge_fact(val: ConstVal) -> EdgeFact = match val {
+  #unit -> edge_fact_typed(#unit),
+  #bool(_) -> edge_fact_typed(#bool),
+  #int(n) -> edge_fact_with_domain(
+    edge_fact_typed(#int),
+    domain_summary_from_interval(int_interval_closed(n, n)),
+  ),
+  #rat(_) -> edge_fact_typed(#rat),
+  #f64(_) -> edge_fact_typed(#f64),
+  #f32(_) -> edge_fact_typed(#f32),
+  #str(_) -> edge_fact_typed(#str),
+  #bytes(bs) -> if is_interval_set_spec_bytes(bs) || is_interval_set_make_marker(bs) then edge_fact_typed(
+    #unit,
+  ) else edge_fact_typed(#bytes),
+  #atom(sym) -> edge_fact_typed(#atomSym(sym)),
+};
+
+/// Returns `true` when [fact] qualifies for unboxed scalar representation (zero RC).
+///
+/// Mirrors `crates/zed-stage/src/residual.rs::is_unboxed_scalar_fact`.
+is_unboxed_scalar_fact(fact: EdgeFact) -> bool = fact.purity == #pure
+  && edge_fact_value_repr(fact) == #unboxedScalar;
+
+/// Latches the first [ZirError] encountered on [rw] without overwriting prior errors.
+rw_latch_err(rw: ResidualRewriter, err: ZirError) -> ResidualRewriter {
+  match rw.first_err { #none -> rw with { first_err = err }, _ -> rw }
+}
+
+/// Resolves [cref] to its underlying [ConstVal], or `#none`.
+rw_const_ref_val(rw: ResidualRewriter, cref: ConstRef) -> ConstVal | #none = match cref {
+  #srcConst(cid) -> match zir_const_val(rw.src, cid) { #none -> #none, #some(v) -> v },
+  #sideTableConst(vid) -> match rw.side_table.get(vid) {
+    #notFound -> #none,
+    #staticConst(v) -> v,
+    _ -> #none,
+  },
+};
+
+/// Looks up the known constant value for `ValueId` [vid] in [rw].
+rw_val_const(rw: ResidualRewriter, vid: ValueId) -> ConstVal | #none {
+  match rw.val_consts.get(vid) { #notFound -> #none, cref -> rw_const_ref_val(rw, cref) }
+}
+
+/// Records mapping `old_nid -> new_nid` and `old_outs[k] -> new_outs[k]` in [rw].
+rw_record_node_outs(
+  rw: ResidualRewriter,
+  old_nid: NodeId,
+  new_nid: NodeId,
+  old_outs: [ValueId],
+  new_outs: [ValueId],
+) -> ResidualRewriter {
+  nm1 = dsid.set_int(rw.node_map, old_nid, new_nid);
+  n = if old_outs.len < new_outs.len then old_outs.len else new_outs.len;
+  vm1 = loop i {
+    initial .vm = rw.val_map;
+    while i < n;
+    vm' = dsid.set_int(vm, get_int(old_outs, i, -1), get_int(new_outs, i, 0));
+  }.vm;
+  rw with { node_map = nm1, val_map = vm1 }
+}
+
+/// Maps source `ValueId` [old] into the rewritten module, latching `#valueOutOfBounds` if missing.
+rw_map_val(rw: ResidualRewriter, old: ValueId) -> (ResidualRewriter, ValueId) {
+  mapped = get_int(rw.val_map, old, -1);
+  if mapped >= 0 { (rw, mapped) } else { (rw_latch_err(rw, #valueOutOfBounds(old, rw.src.values.len)), 0) }
+}
+
+/// Maps a list of source `ValueId`s [olds] into the rewritten module.
+rw_map_vals(rw0: ResidualRewriter, olds: [ValueId]) -> (ResidualRewriter, [ValueId]) {
+  res = loop i {
+    initial .rw = rw0;
+    initial .out: [ValueId] = [];
+    while i < olds.len;
+    (rw1, mv) = rw_map_val(rw, get_int(olds, i, -1));
+    rw' = rw1;
+    out' = out.push(mv);
+  };
+  (res.rw, res.out)
+}
+
+/// Emits a folded constant value [cval] replacing node [nid] and updates `side_table`/`val_consts`.
+rw_emit_folded_const(
+  rw: ResidualRewriter,
+  dst_region: RegionId,
+  nid: NodeId,
+  old_outs: [ValueId],
+  cval: ConstVal,
+  span: Span,
+) -> ResidualRewriter {
+  fact = const_to_edge_fact(cval);
+  match builder_emit_const(rw.builder, dst_region, cval, fact, span) {
+    #err(e) -> rw_latch_err(rw, e),
+    (b1, new_nid, new_out) -> {
+      out0 = get_int(old_outs, 0, -1);
+      rw1 = rw_record_node_outs(rw with { builder = b1 }, nid, new_nid, old_outs, [new_out]);
+      rw1 with {
+        side_table = rw1.side_table.set(out0, #staticConst(cval)),
+        val_consts = rw1.val_consts.set(out0, #sideTableConst(out0)),
+        folded_values = rw1.folded_values + 1,
+      }
+    },
+  }
+}
+
+/// Rewrites `#constVal(cid)` node [nid].
+rw_step_const(
+  rw: ResidualRewriter,
+  dst_region: RegionId,
+  nid: NodeId,
+  cid: ConstId,
+  old_outs: [ValueId],
+  span: Span,
+) -> ResidualRewriter {
+  match zir_const_val(rw.src, cid) {
+    #none -> rw_latch_err(rw, #constOutOfBounds(cid, rw.src.consts.len)),
+    #some(cval) -> match builder_emit_const(rw.builder, dst_region, cval, const_to_edge_fact(cval), span) {
+      #err(e) -> rw_latch_err(rw, e),
+      (b1, new_nid, new_out) -> {
+        out0 = get_int(old_outs, 0, -1);
+        rw1 = rw_record_node_outs(rw with { builder = b1 }, nid, new_nid, old_outs, [new_out]);
+        if residual_budget_can_fit(rw1.budget, cval) {
+          rw1 with {
+            side_table = rw1.side_table.set(out0, #staticConst(cval)),
+            val_consts = rw1.val_consts.set(out0, #srcConst(cid)),
+          }
+        } else { rw1 }
+      },
+    },
+  }
+}
+
+/// Rewrites `#loadParam(index)` node [nid], handling spliced gamma regions seamlessly.
+rw_step_load_param(
+  rw: ResidualRewriter,
+  reg_w: RegionWork,
+  nid: NodeId,
+  index: int,
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> ResidualRewriter {
+  out0 = get_int(old_outs, 0, -1);
+  src_pvid = match rw.src.regions[reg_w.src_region] { #outOfBounds -> -1, r -> get_int(r.params, index, -1) };
+  rw1 = if reg_w.spliced {
+    sp = get_int(reg_w.spliced_params, index, 0);
+    rw with { val_map = dsid.set_int(rw.val_map, out0, sp) }
+  } else {
+    f0 = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+    match builder_emit_load_param(rw.builder, reg_w.dst_region, index, f0, span) {
+      #err(e) -> rw_latch_err(rw, e),
+      (b1, new_nid, new_out) -> rw_record_node_outs(
+        rw with { builder = b1 },
+        nid,
+        new_nid,
+        old_outs,
+        [new_out],
+      ),
+    }
+  };
+  if src_pvid >= 0 {
+    match rw1.val_consts.get(src_pvid) {
+      #notFound -> rw1,
+      cref -> rw1 with { val_consts = rw1.val_consts.set(out0, cref) },
+    }
+  } else { rw1 }
+}
+
+/// Rewrites `#prim(op)` node [nid], folding pure constant operations when within budget.
+rw_step_prim(
+  rw: ResidualRewriter,
+  dst_region: RegionId,
+  nid: NodeId,
+  op: PrimOp,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> ResidualRewriter {
+  all_c = old_outs.len > 0
+    && loop i {
+      initial .ok = true;
+      while i < old_ins.len && ok;
+      if !rw.val_consts.contains(get_int(old_ins, i, -1)) {
+        ok' = false;
+      };
+    }.ok;
+  (rw_t, folded_opt) = if all_c {
+    (b1, t_ok) = residual_budget_tick(rw.budget);
+    if !t_ok { (rw with { budget = b1 }, #none) } else {
+      c_opt = eval_zir_prim_const(op, old_ins, v -> rw_val_const(rw, v), residual_budget_max_pow_bits(b1));
+      match c_opt {
+        #none -> (rw with { budget = b1 }, #none),
+        cval -> {
+          (b2, fit) = residual_budget_charge_val(b1, cval);
+          if fit then (rw with { budget = b2 }, cval) else (rw with { budget = b2 }, #none)
+        },
+      }
+    }
+  } else { (rw, #none) };
+  match folded_opt {
+    #none -> {
+      (rw1, new_ins) = rw_map_vals(rw_t, old_ins);
+      f0 = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+      match builder_emit_prim(rw1.builder, dst_region, op, new_ins, f0, span) {
+        #err(e) -> rw_latch_err(rw1, e),
+        (b1, new_nid, new_out) -> rw_record_node_outs(
+          rw1 with { builder = b1 },
+          nid,
+          new_nid,
+          old_outs,
+          [new_out],
+        ),
+      }
+    },
+    cval -> rw_emit_folded_const(rw_t, dst_region, nid, old_outs, cval, span),
+  }
+}
+
+/// Rewrites `#apply(target)` node [nid], folding pure direct constant calls via `fold_direct_pure_call`.
+rw_step_apply(
+  rw: ResidualRewriter,
+  dst_region: RegionId,
+  nid: NodeId,
+  target: ApplyTarget,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> ResidualRewriter {
+  (rw_f, folded_opt) = match target {
+    #direct(old_fid) -> if old_outs.len == 1 && get_bool(rw.func_is_pure, old_fid, false) {
+      if old_ins.len == 0 && rw.settled_fn_consts.contains(old_fid) {
+        cv = rw.settled_fn_consts.get(old_fid) else #notFound -> #unit;
+        (b1, t_ok) = residual_budget_tick(rw.budget);
+        (b2, fit) = if t_ok then residual_budget_charge_val(b1, cv) else (b1, false);
+        if fit then (rw with { budget = b2 }, cv) else (rw with { budget = b2 }, #none)
+      } else {
+        arg_res = loop i {
+          initial .vals: [ConstVal] = [];
+          initial .ok = true;
+          while i < old_ins.len && ok;
+          match rw_val_const(rw, get_int(old_ins, i, -1)) {
+            #none -> {
+              ok' = false;
+            },
+            v -> {
+              vals' = vals.push(v);
+            },
+          };
+        };
+        if !arg_res.ok { (rw, #none) } else {
+          (fc1, b1, c_opt) = fold_direct_pure_call(
+            rw.src,
+            old_fid,
+            arg_res.vals,
+            rw.settled_fn_consts,
+            rw.func_is_pure,
+            rw.interner,
+            rw.fold_cache,
+            rw.budget,
+          );
+          match c_opt {
+            #none -> (rw with { fold_cache = fc1, budget = b1 }, #none),
+            cv -> {
+              (b2, fit) = residual_budget_charge_val(b1, cv);
+              rw1 = rw with { fold_cache = fc1, budget = b2 };
+              if fit then (rw1, cv) else (rw1, #none)
+            },
+          }
+        }
+      }
+    } else { (rw, #none) },
+    #indirect -> (rw, #none),
+  };
+  match folded_opt {
+    #none -> {
+      (rw1, new_ins) = rw_map_vals(rw_f, old_ins);
+      new_tgt: ApplyTarget = match target {
+        #direct(fid) -> #direct(get_int(rw1.func_map, fid, fid)),
+        #indirect -> #indirect,
+      };
+      match builder_emit_apply(rw1.builder, dst_region, new_tgt, new_ins, out_facts, span) {
+        #err(e) -> rw_latch_err(rw1, e),
+        (b1, new_nid, outs) -> rw_record_node_outs(rw1 with { builder = b1 }, nid, new_nid, old_outs, outs),
+      }
+    },
+    cv -> rw_emit_folded_const(rw_f, dst_region, nid, old_outs, cv, span),
+  }
+}

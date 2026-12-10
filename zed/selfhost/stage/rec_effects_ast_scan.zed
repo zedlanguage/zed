@@ -1,0 +1,341 @@
+//! Pattern local-binding counting, allocating builtin method/combinator classification, and strict
+//! loop-variant (`initial`/`while`/primed-update) extraction for `stage.rec_effects_ast`.
+//!
+//! Mirrors: crates/zed-stage/src/rec_effects_ast_scan.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr, arena_pat, arena_stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{ExprId, PatId, StmtId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import stage.p2_core.ast_util.{parse_int_sym};
+
+/// Extracted numeric loop variant metadata derived strictly from `initial`, `while`, and `v' = ...`.
+///
+/// Mirrors `LoopVarInfo`.
+struct LoopVarInfo { guard_lb: int | #none, linear_step: int | #none, halving_divisor: int | #none }
+
+/// Returns an empty [LoopVarInfo].
+loop_var_info_default() -> LoopVarInfo = LoopVarInfo(
+  guard_lb: #none,
+  linear_step: #none,
+  halving_divisor: #none,
+);
+
+/// Counts named binders inside [targets].
+count_bind_targets(targets: [BindTarget]) -> int = loop i {
+  initial .c = 0;
+  while i < targets.len;
+  is_n = match targets[i] { #outOfBounds -> false, #name(_) -> true, _ -> false };
+  if is_n {
+    c' = c + 1;
+  };
+}.c;
+
+/// Accumulates pattern field sub-patterns onto `(stk, cnt)`.
+local push_pat_fields(fields: [PatField], rest: [PatId], cnt0: int) -> ([PatId], int) {
+  step = loop j {
+    initial .s = rest;
+    initial .c = cnt0;
+    while j < fields.len;
+    (s', c') = match fields[j] {
+      #outOfBounds -> (s, c),
+      f -> match f.pat { #none -> (s, c + 1), p -> (s.push(p), c) },
+    };
+  };
+  (step.s, step.c)
+}
+
+/// Iteratively counts local pattern bindings introduced by [root].
+///
+/// Mirrors `count_pat_locals`.
+count_pat_locals(ast: AstArena, root: PatId) -> int {
+  loop {
+    initial stk: [PatId] = [root];
+    initial .cnt = 0;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, pid) -> match arena_pat(ast, pid) {
+        #name(_) -> {
+          cnt' = cnt + 1;
+          stk' = rest;
+        },
+        #tuple(xs) -> {
+          stk' = rest.concat(xs);
+        },
+        #list(lp) -> {
+          has_r = match lp.rest { #none -> false, _ -> true };
+          if has_r {
+            cnt' = cnt + 1;
+          };
+          stk' = rest.concat(lp.items);
+        },
+        #or(alts) -> {
+          stk' = if alts.len > 0 then rest.push(alts[0] else #outOfBounds -> -1) else rest;
+        },
+        #is(ip) -> {
+          has_b = match ip.binder { #none -> false, _ -> true };
+          if has_b {
+            cnt' = cnt + 1;
+          };
+          stk' = rest;
+        },
+        #record(fs) -> {
+          (s1, c1) = push_pat_fields(fs, rest, cnt);
+          stk' = s1;
+          cnt' = c1;
+        },
+        #ctor(cp) -> {
+          (s1, c1) = push_pat_fields(cp.fields, rest, cnt);
+          stk' = s1;
+          cnt' = c1;
+        },
+        #atom(ap) -> {
+          (s1, c1) = push_pat_fields(ap.fields, rest.concat(ap.ordered), cnt);
+          stk' = s1;
+          cnt' = c1;
+        },
+        _ -> {
+          stk' = rest;
+        },
+      },
+    };
+  }.cnt
+}
+
+/// Returns `true` iff [name] is a heap-allocating built-in collection combinator.
+is_builtin_allocating_combinator(name: Utf8String) -> bool = match name {
+  "join3" -> true,
+  "joinN" -> true,
+  "zipN" -> true,
+  "intervalJoin" -> true,
+  "rangeUnion" -> true,
+  "rangeIntersect" -> true,
+  "rangeDiff" -> true,
+  "diff" -> true,
+  "classes" -> true,
+  "reindex" -> true,
+  "discard" -> true,
+  "discardTopDown" -> true,
+  "map" -> true,
+  "filter" -> true,
+  "scan" -> true,
+  "join" -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [name] is a heap-allocating built-in method.
+is_builtin_allocating_method(name: Utf8String) -> bool = match name {
+  "map" -> true,
+  "filter" -> true,
+  "scan" -> true,
+  "join" -> true,
+  "push" -> true,
+  "pop" -> true,
+  "set" -> true,
+  "insert" -> true,
+  "remove" -> true,
+  "delete" -> true,
+  "patch" -> true,
+  "splice" -> true,
+  "concat" -> true,
+  "append" -> true,
+  "slice" -> true,
+  "sliceByKey" -> true,
+  "take" -> true,
+  "drop" -> true,
+  "reverse" -> true,
+  "sort" -> true,
+  "sortBy" -> true,
+  "sortByDesc" -> true,
+  "group" -> true,
+  "groupBy" -> true,
+  "chunkBy" -> true,
+  "flatMap" -> true,
+  "zip" -> true,
+  "unzip" -> true,
+  "keys" -> true,
+  "values" -> true,
+  "entries" -> true,
+  "orderedValues" -> true,
+  "toArray" -> true,
+  "toList" -> true,
+  "toSet" -> true,
+  "toMap" -> true,
+  "toSeq" -> true,
+  "toString" -> true,
+  "toBytes" -> true,
+  "split" -> true,
+  "chars" -> true,
+  "bytes" -> true,
+  "trim" -> true,
+  "replace" -> true,
+  "repeat" -> true,
+  "union" -> true,
+  "intersect" -> true,
+  "diff" -> true,
+  "symDiff" -> true,
+  "reindex" -> true,
+  "rekey" -> true,
+  "inverse" -> true,
+  "image" -> true,
+  "classes" -> true,
+  "discard" -> true,
+  "discardTopDown" -> true,
+  _ -> false,
+};
+
+/// Parses a signed integer literal expression (`42` or `-42`).
+local parse_int_lit_expr(ast: AstArena, interner: StringInterner, eid: ExprId) -> int | #none {
+  match arena_expr(ast, eid) {
+    #int(sym) -> parse_int_sym(interner, sym),
+    #unary(u) -> if u.op == #neg {
+      match parse_int_lit_expr(ast, interner, u.operand) { #none -> #none, n -> -n }
+    } else { #none },
+    _ -> #none,
+  }
+}
+
+/// Checks whether expression [eid] is a bare `#name` spelling [base].
+local is_named_expr(ast: AstArena, interner: StringInterner, eid: ExprId, base: Utf8String) -> bool {
+  match arena_expr(ast, eid) {
+    #name(sym) -> match interner_resolve(interner, sym) { #none -> false, s -> s == base },
+    _ -> false,
+  }
+}
+
+/// Extracts `v' = v div d` (`d >= 2`) halving divisor, or `#none`.
+local match_self_div_update(ast: AstArena, interner: StringInterner, base: Utf8String, rhs: ExprId) -> int
+  | #none {
+  match arena_expr(ast, rhs) {
+    #binary(b) -> if (b.op == #div || b.op == #intDiv) && is_named_expr(ast, interner, b.lhs, base) {
+      match parse_int_lit_expr(ast, interner, b.rhs) { #none -> #none, d -> if d >= 2 then d else #none }
+    } else { #none },
+    _ -> #none,
+  }
+}
+
+/// Extracts `v' = v - step` (`step >= 1`) linear countdown step, or `#none`.
+local match_self_sub_update(ast: AstArena, interner: StringInterner, base: Utf8String, rhs: ExprId) -> int
+  | #none {
+  match arena_expr(ast, rhs) {
+    #binary(b) -> if b.op == #sub && is_named_expr(ast, interner, b.lhs, base) {
+      match parse_int_lit_expr(ast, interner, b.rhs) { #none -> #none, s -> if s > 0 then s else #none }
+    } else { #none },
+    _ -> #none,
+  }
+}
+
+/// Extracts the tight lower bound on [base] proven by `while` guard expressions [whiles].
+local extract_loop_while_lb(
+  ast: AstArena,
+  interner: StringInterner,
+  whiles: [ExprId],
+  base: Utf8String,
+) -> int | #none {
+  loop i {
+    initial .found: int | #none = #none;
+    while i < whiles.len && match found { #none -> true, _ -> false };
+    cond = whiles[i] else #outOfBounds -> -1;
+    found' = match arena_expr(ast, cond) {
+      #binary(b) -> if is_named_expr(ast, interner, b.lhs, base) {
+        match parse_int_lit_expr(ast, interner, b.rhs) {
+          #none -> #none,
+          c -> match b.op { #gt -> c + 1, #ge -> c, _ -> #none },
+        }
+      } else if is_named_expr(ast, interner, b.rhs, base) {
+        match parse_int_lit_expr(ast, interner, b.lhs) {
+          #none -> #none,
+          c -> match b.op { #lt -> c + 1, #le -> c, _ -> #none },
+        }
+      } else { #none },
+      _ -> #none,
+    };
+  }.found
+}
+
+/// Scans loop block statements into `(inits, whiles, updates)`.
+local scan_loop_block_stmts(ast: AstArena, interner: StringInterner, stmts: [StmtId]) -> (
+  Map(Utf8String, bool),
+  [ExprId],
+  [(Utf8String, ExprId)],
+) {
+  scan = loop i {
+    initial .inits: Map(Utf8String, bool) = Map();
+    initial .whiles: [ExprId] = [];
+    initial .updates: [(Utf8String, ExprId)] = [];
+    while i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> -1;
+    (inits', whiles', updates') = match arena_stmt(ast, sid) {
+      #initial(init) -> match init.target {
+        #typed(it) -> match interner_resolve(interner, it.name) {
+          #none -> (inits, whiles, updates),
+          nm -> (inits.set(nm, true), whiles, updates),
+        },
+        #names(syms) -> {
+          in1 = loop j {
+            initial .m = inits;
+            while j < syms.len;
+            m' = match syms[j] {
+              #outOfBounds -> m,
+              s -> match interner_resolve(interner, s) { #none -> m, nm -> m.set(nm, true) },
+            };
+          }.m;
+          (in1, whiles, updates)
+        },
+        _ -> (inits, whiles, updates),
+      },
+      #while(c) -> (inits, whiles.push(c), updates),
+      #bind(b) -> if b.targets.len == 1 {
+        match b.targets[0] {
+          #name(sym) -> match interner_resolve(interner, sym) {
+            #none -> (inits, whiles, updates),
+            raw -> if raw.byte_len > 1 && (raw.byte_at(raw.byte_len - 1) else #outOfBounds -> 0) == 39 {
+              base_nm = raw.slice(0, raw.len - 1);
+              (inits, whiles, updates.push((base_nm, b.value)))
+            } else { (inits, whiles, updates) },
+          },
+          _ -> (inits, whiles, updates),
+        }
+      } else { (inits, whiles, updates) },
+      _ -> (inits, whiles, updates),
+    };
+  };
+  (scan.inits, scan.whiles, scan.updates)
+}
+
+/// Extracts numeric variant metadata from a `loop { initial ...; while ...; v' = ... }` block [body].
+///
+/// Mirrors `crates/zed-stage/src/rec_effects_ast_scan.rs::analyze_loop_variant`.
+analyze_loop_variant(ast: AstArena, interner: StringInterner, body: ExprId) -> LoopVarInfo {
+  match arena_expr(ast, body) {
+    #block(blk) -> {
+      (inits, whiles, updates) = scan_loop_block_stmts(ast, interner, blk.stmts);
+      loop i {
+        initial .found = loop_var_info_default();
+        initial done = false;
+        while i < updates.len && !done;
+        (base_nm, rhs) = updates[i] else #outOfBounds -> ("", -1);
+        if inits.contains(base_nm) {
+          glb = extract_loop_while_lb(ast, interner, whiles, base_nm);
+          (found', done') = match match_self_div_update(ast, interner, base_nm, rhs) {
+            #none -> match match_self_sub_update(ast, interner, base_nm, rhs) {
+              #none -> (found, done),
+              step -> (LoopVarInfo(guard_lb: glb, linear_step: step, halving_divisor: #none), true),
+            },
+            d -> (LoopVarInfo(guard_lb: glb, linear_step: #none, halving_divisor: d), true),
+          };
+        };
+      }.found
+    },
+    _ -> loop_var_info_default(),
+  }
+}

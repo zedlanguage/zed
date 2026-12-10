@@ -1,0 +1,424 @@
+//! Compound RVSDG node child-region extraction, constant-boolean folding, and pool/side-table rebuilding
+//! helpers for `stage.intrinsics_stage.clone_fn` (`design/05-04 §5b.5`).
+//!
+//! Mirrors: crates/zed-stage/src/intrinsics_stage/clone_kind.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import zir.arr.{get_int};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{ConstId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind, PrimOp, id_span_new};
+
+import zir.keypath.{KeyPath, KeyStep};
+
+import zir.par_fork.{DagChunkMeta, DagSchedulePlan, ParForkPlan};
+
+import zir.bytes.{int_fits_u32};
+
+/// Pre-indexed `O(1)` lookup tables over a module's side-tables and cached boolean constants so cloning `N`
+/// tier-sensitive functions remains strictly `O(V + E)` rather than `O(N^2)`.
+///
+/// Mirrors `SideTableIndex`.
+struct SideTableIndex {
+  remap_by_node: Map(int, int),
+  par_fork_by_node: Map(int, int),
+  dag_by_node: Map(int, int),
+  kp_by_val: Map(int, int),
+  ddg_by_val: Map(int, int),
+  kp_seen: Map(int, bool),
+  ddg_seen: Map(int, bool),
+  false_const: int,
+  true_const: int,
+}
+
+/// Builds a [SideTableIndex] in one `O(V)` sweep over [module].
+///
+/// Indexes existing boolean constants (`false`, `true`) in [module].
+local find_bool_consts(module: ZirModule) -> (int, int) {
+  bc = loop cid {
+    initial .fc = -1;
+    initial .tc = -1;
+    while cid < module.consts.len;
+    (fc', tc') = match module.consts[cid] {
+      #outOfBounds -> (fc, tc),
+      #bool(b) -> if b { (fc, if tc < 0 then cid else tc) } else { (if fc < 0 then cid else fc, tc) },
+      _ -> (fc, tc),
+    };
+  };
+  (bc.fc, bc.tc)
+}
+
+/// Mirrors `SideTableIndex::build`.
+side_table_index_build(module: ZirModule) -> SideTableIndex {
+  rm = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < module.remaps.len;
+    m' = match module.remaps[i] {
+      #outOfBounds -> m,
+      r -> if m.contains(r.node) then m else m.set(r.node, i),
+    };
+  }.m;
+  pf = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < module.par_fork_plans.len;
+    m' = match module.par_fork_plans[i] {
+      #outOfBounds -> m,
+      p -> if m.contains(p.node) then m else m.set(p.node, i),
+    };
+  }.m;
+  dg = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < module.dag_schedules.len;
+    m' = match module.dag_schedules[i] {
+      #outOfBounds -> m,
+      d -> if m.contains(d.node) then m else m.set(d.node, i),
+    };
+  }.m;
+  kp_st = loop i {
+    initial .m: Map(int, int) = Map();
+    initial .s: Map(int, bool) = Map();
+    while i < module.keypaths.len;
+    (m', s') = match module.keypaths[i] {
+      #outOfBounds -> (m, s),
+      kp -> (if m.contains(kp.value) then m else m.set(kp.value, i), s.set(kp.value, true)),
+    };
+  };
+  ddg_st = loop i {
+    initial .m: Map(int, int) = Map();
+    initial .s: Map(int, bool) = Map();
+    while i < module.ddg_ranks.len;
+    (m', s') = match module.ddg_ranks[i] {
+      #outOfBounds -> (m, s),
+      r -> (if m.contains(r.value) then m else m.set(r.value, i), s.set(r.value, true)),
+    };
+  };
+  (fc, tc) = find_bool_consts(module);
+  SideTableIndex(
+    remap_by_node: rm,
+    par_fork_by_node: pf,
+    dag_by_node: dg,
+    kp_by_val: kp_st.m,
+    ddg_by_val: ddg_st.m,
+    kp_seen: kp_st.s,
+    ddg_seen: ddg_st.s,
+    false_const: fc,
+    true_const: tc,
+  )
+}
+
+/// Checks `u32` arena capacity for [len], returning `#err(#capacityOverflow(what))` on overflow.
+cap_u32(len: int, what: Utf8String) -> #ok(int) | #err(ZirError) = if int_fits_u32(len) then #ok(
+  len,
+) else #err(#capacityOverflow(what));
+
+/// Interns boolean constant [b] into `module.consts` using [idx], returning `(module, idx, ConstId)`.
+push_const_bool(module: ZirModule, idx: SideTableIndex, b: bool) -> #ok((ZirModule, SideTableIndex, ConstId))
+  | #err(ZirError) {
+  existing = if b then idx.true_const else idx.false_const;
+  if existing >= 0 { #ok((module, idx, existing)) } else {
+    match cap_u32(module.consts.len, "consts") {
+      #err(e) -> #err(e),
+      #ok(cid) -> {
+        m1 = module with { consts = module.consts.push(#bool(b)) };
+        idx1 = if b then idx with { true_const = cid } else idx with { false_const = cid };
+        #ok((m1, idx1, cid))
+      },
+    }
+  }
+}
+
+/// Returns `true` when SSA edge [v] in [module] is statically typed `#bool`.
+local is_bool_edge(module: ZirModule, v: ValueId) -> bool {
+  match zir_edge_fact(module, v) { #none -> false, #some(ef) -> match ef.ty { #bool -> true, _ -> false } }
+}
+
+/// Constant-folds boolean primitives (`!`, `&&`, `||`) over known constant booleans [cbools].
+///
+/// Mirrors `crates/zed-stage/src/intrinsics_stage/clone_kind.rs::eval_const_bool_prim`.
+eval_const_bool_prim(module: ZirModule, op: PrimOp, ins: [ValueId], cbools: Map(int, bool)) -> bool | #none {
+  match op {
+    #not -> if ins.len == 1 {
+      a = get_int(ins, 0, -1);
+      match cbools.get(a) { #notFound -> #none, b -> !b }
+    } else { #none },
+    #and -> if ins.len == 2 {
+      a = get_int(ins, 0, -1);
+      b = get_int(ins, 1, -1);
+      ca: bool | #none = match cbools.get(a) { #notFound -> #none, v -> v };
+      cb: bool | #none = match cbools.get(b) { #notFound -> #none, v -> v };
+      match ca {
+        #none -> match cb { #none -> #none, vb -> if !vb && is_bool_edge(module, a) then false else #none },
+        va -> match cb {
+          #none -> if !va && is_bool_edge(module, b) then false else #none,
+          vb -> if !va || !vb then false else true,
+        },
+      }
+    } else { #none },
+    #or -> if ins.len == 2 {
+      a = get_int(ins, 0, -1);
+      b = get_int(ins, 1, -1);
+      ca: bool | #none = match cbools.get(a) { #notFound -> #none, v -> v };
+      cb: bool | #none = match cbools.get(b) { #notFound -> #none, v -> v };
+      match ca {
+        #none -> match cb { #none -> #none, vb -> if vb && is_bool_edge(module, a) then true else #none },
+        va -> match cb {
+          #none -> if va && is_bool_edge(module, b) then true else #none,
+          vb -> if va || vb then true else false,
+        },
+      }
+    } else { #none },
+    _ -> #none,
+  }
+}
+
+/// Extracts all direct child regions owned by [kind] in [module].
+///
+/// Mirrors `child_regions_of`.
+child_regions_of(module: ZirModule, kind: NodeKind) -> [RegionId] {
+  match kind {
+    #gamma(sp) -> match zir_region_pool_slice(module, sp) { #none -> [], #some(xs) -> xs },
+    #parBool(_, _, sp) -> match zir_region_pool_slice(module, sp) { #none -> [], #some(xs) -> xs },
+    #parFork(_, _, _, sp) -> match zir_region_pool_slice(module, sp) { #none -> [], #some(xs) -> xs },
+    #dagSchedule(_, sp, _) -> match zir_region_pool_slice(module, sp) { #none -> [], #some(xs) -> xs },
+    #lambda(b, _, _) -> [b],
+    #theta(b) -> [b],
+    #elseHandle(b, arms_sp, def_a) -> {
+      arms: [ElseArm] = match zir_else_arms(module, arms_sp) { #none -> [], #some(xs) -> xs };
+      s1 = loop i {
+        initial .acc: [RegionId] = [b];
+        while i < arms.len;
+        acc' = match arms[i] { #outOfBounds -> acc, a -> acc.push(a.handler) };
+      }.acc;
+      match def_a { #none -> s1, #some(dr) -> s1.push(dr) }
+    },
+    _ -> [],
+  }
+}
+
+/// Appends [rs] to `module.region_pool` and returns `(updated_module, IdSpan)`.
+local push_region_pool(module: ZirModule, rs: [RegionId]) -> (ZirModule, IdSpan) {
+  start = module.region_pool.len;
+  rp1 = module.region_pool.concat(rs);
+  (module with { region_pool = rp1 }, id_span_new(start, rs.len))
+}
+
+/// Rebuilds a compound [NodeKind] pointing at newly cloned [children] regions.
+///
+/// Mirrors `rebuild_kind_with_children`.
+rebuild_kind_with_children(module: ZirModule, kind: NodeKind, children: [RegionId]) -> (ZirModule, NodeKind) {
+  match kind {
+    #gamma(_) -> {
+      (m1, sp) = push_region_pool(module, children);
+      (m1, #gamma(sp))
+    },
+    #parBool(op, fs, _) -> {
+      (m1, sp) = push_region_pool(module, children);
+      (m1, #parBool(op, fs, sp))
+    },
+    #parFork(jm, fm, sm, _) -> {
+      (m1, sp) = push_region_pool(module, children);
+      (m1, #parFork(jm, fm, sm, sp))
+    },
+    #dagSchedule(fm, _, si) -> {
+      (m1, sp) = push_region_pool(module, children);
+      (m1, #dagSchedule(fm, sp, si))
+    },
+    #lambda(_, pc, rc) -> (module, #lambda(get_int(children, 0, 0), pc, rc)),
+    #theta(_) -> (module, #theta(get_int(children, 0, 0))),
+    #elseHandle(_, arms_sp, def_a) -> {
+      old_arms: [ElseArm] = match zir_else_arms(module, arms_sp) { #none -> [], #some(xs) -> xs };
+      astart = module.else_arm_pool.len;
+      ap1 = loop i {
+        initial .ap = module.else_arm_pool;
+        while i < old_arms.len;
+        ap' = match old_arms[i] {
+          #outOfBounds -> ap,
+          a -> ap.push(ElseArm(atom: a.atom, handler: get_int(children, 1 + i, 0))),
+        };
+      }.ap;
+      aspan = id_span_new(astart, old_arms.len);
+      ndef = match def_a { #none -> #none, #some(_) -> #some(get_int(children, 1 + old_arms.len, 0)) };
+      (module with { else_arm_pool = ap1 }, #elseHandle(get_int(children, 0, 0), aspan, ndef))
+    },
+    other -> (module, other),
+  }
+}
+
+/// Clones one `DagSchedulePlan` entry for `(new_n, di)` onto [m2].
+local clone_one_dag_schedule(m2: ZirModule, new_n: NodeId, di: int, region_map: Map(int, RegionId)) -> #ok(
+  ZirModule,
+)
+  | #err(ZirError) {
+  match m2.dag_schedules[di] {
+    #outOfBounds -> #ok(m2),
+    plan -> match cap_u32(m2.dag_schedules.len, "dag_schedules") {
+      #err(e) -> #err(e),
+      #ok(new_idx) -> {
+        chunks = loop j {
+          initial .cs: [DagChunkMeta] = [];
+          while j < plan.chunks.len;
+          cs' = match plan.chunks[j] {
+            #outOfBounds -> cs,
+            ch -> cs.push(ch with { region = region_map.get(ch.region) else #notFound -> ch.region }),
+          };
+        }.cs;
+        ds1 = m2.dag_schedules.push(
+          DagSchedulePlan(
+            node: new_n,
+            fork_mode: plan.fork_mode,
+            chunks:,
+            edges: plan.edges,
+            output_sources: plan.output_sources,
+          ),
+        );
+        nodes1 = match m2.nodes[new_n] {
+          #outOfBounds -> m2.nodes,
+          nd -> match nd.kind {
+            #dagSchedule(fm, chs, _) -> m2.nodes.set(new_n, nd with { kind = #dagSchedule(fm, chs, new_idx) })
+              else #outOfBounds -> [],
+            _ -> m2.nodes,
+          },
+        };
+        #ok(m2 with { dag_schedules = ds1, nodes = nodes1 })
+      },
+    },
+  }
+}
+
+/// Clones node-keyed side tables (`remaps`, `par_fork_plans`, `dag_schedules`) for [cloned_nodes].
+local clone_node_side_tables(
+  module0: ZirModule,
+  idx0: SideTableIndex,
+  cloned_nodes: [(NodeId, NodeId)],
+  region_map: Map(int, RegionId),
+  val_map: Map(int, ValueId),
+) -> #ok(ZirModule) | #err(ZirError) {
+  n_res = loop i {
+    initial .m = module0;
+    initial .err: ZirError | #none = #none;
+    while i < cloned_nodes.len && match err { #none -> true, _ -> false };
+    (old_n, new_n) = cloned_nodes[i] else #outOfBounds -> (-1, -1);
+    m1 = match idx0.remap_by_node.get(old_n) {
+      #notFound -> m,
+      ri -> match m.remaps[ri] {
+        #outOfBounds -> m,
+        r -> m with { remaps = m.remaps.push(r with { node = new_n }) },
+      },
+    };
+    m2 = match idx0.par_fork_by_node.get(old_n) {
+      #notFound -> m1,
+      pi -> match m1.par_fork_plans[pi] {
+        #outOfBounds -> m1,
+        p -> {
+          ng = match p.guard { #none -> #none, #some(g) -> #some(val_map.get(g) else #notFound -> g) };
+          m1 with {
+            par_fork_plans = m1.par_fork_plans.push(
+              ParForkPlan(
+                node: new_n,
+                branch_quanta: p.branch_quanta,
+                guard: ng,
+                spec_mem_headroom_pct: p.spec_mem_headroom_pct,
+                cryptosafe: p.cryptosafe,
+              ),
+            ),
+          }
+        },
+      },
+    };
+    match idx0.dag_by_node.get(old_n) {
+      #notFound -> {
+        m' = m2;
+      },
+      di -> match clone_one_dag_schedule(m2, new_n, di, region_map) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(m3) -> {
+          m' = m3;
+        },
+      },
+    };
+  };
+  match n_res.err { #none -> #ok(n_res.m), e -> #err(e) }
+}
+
+/// Clones value-keyed side tables (`keypaths`, `ddg_ranks`) for [cloned_vals].
+local clone_val_side_tables(
+  module0: ZirModule,
+  idx0: SideTableIndex,
+  cloned_vals: [(ValueId, ValueId)],
+  val_map: Map(int, ValueId),
+) -> (ZirModule, SideTableIndex) {
+  v_res = loop i {
+    initial .m = module0;
+    initial .idx = idx0;
+    while i < cloned_vals.len;
+    (ov, nv) = cloned_vals[i] else #outOfBounds -> (-1, -1);
+    (m1, idx1) = match idx.kp_by_val.get(ov) {
+      #notFound -> (m, idx),
+      ki -> if idx.kp_seen.contains(nv) { (m, idx) } else {
+        match m.keypaths[ki] {
+          #outOfBounds -> (m, idx),
+          kp -> {
+            ns = match kp.source { #none -> #none, #some(s) -> #some(val_map.get(s) else #notFound -> s) };
+            steps = loop j {
+              initial .st: [KeyStep] = [];
+              while j < kp.keypath.steps.len;
+              st' = match kp.keypath.steps[j] {
+                #outOfBounds -> st,
+                #dynamicKey(d) -> st.push(#dynamicKey(val_map.get(d) else #notFound -> d)),
+                other -> st.push(other),
+              };
+            }.st;
+            (
+              m with {
+                keypaths = m.keypaths.push(kp with { value = nv, source = ns, keypath = KeyPath(steps:) }),
+              },
+              idx with { kp_seen = idx.kp_seen.set(nv, true) },
+            )
+          },
+        }
+      },
+    };
+    (m2, idx2) = match idx1.ddg_by_val.get(ov) {
+      #notFound -> (m1, idx1),
+      ri -> if idx1.ddg_seen.contains(nv) { (m1, idx1) } else {
+        match m1.ddg_ranks[ri] {
+          #outOfBounds -> (m1, idx1),
+          r -> {
+            ns = match r.source { #none -> #none, #some(s) -> #some(val_map.get(s) else #notFound -> s) };
+            (
+              m1 with { ddg_ranks = m1.ddg_ranks.push(r with { value = nv, source = ns }) },
+              idx1 with { ddg_seen = idx1.ddg_seen.set(nv, true) },
+            )
+          },
+        }
+      },
+    };
+    m' = m2;
+    idx' = idx2;
+  };
+  (v_res.m, v_res.idx)
+}
+
+/// Clones side-table entries (`remaps`, `par_fork_plans`, `dag_schedules`, `keypaths`, `ddg_ranks`) in
+/// `O(|cloned_nodes| + |cloned_vals|)` via pre-built [SideTableIndex].
+///
+/// Mirrors `clone_side_tables`.
+clone_side_tables(
+  module0: ZirModule,
+  idx0: SideTableIndex,
+  cloned_nodes: [(NodeId, NodeId)],
+  region_map: Map(int, RegionId),
+  cloned_vals: [(ValueId, ValueId)],
+  val_map: Map(int, ValueId),
+) -> #ok((ZirModule, SideTableIndex)) | #err(ZirError) {
+  match clone_node_side_tables(module0, idx0, cloned_nodes, region_map, val_map) {
+    #err(e) -> #err(e),
+    #ok(m_nodes) -> #ok(clone_val_side_tables(m_nodes, idx0, cloned_vals, val_map)),
+  }
+}

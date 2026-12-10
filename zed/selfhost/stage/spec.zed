@@ -1,0 +1,337 @@
+//! Core call-site polyvariant specialization data types, `SpecMask` relevance projection, and Level-1 BLAKE3
+//! `SpecKey` hashing (`design/05-02 §2.6, §2.10`).
+//!
+//! Mirrors: crates/zed-stage/src/spec.rs 1-to-1 in pure `SyntaxMode::DotAssign`. Kept strictly leaf (zero
+//! imports of `spec.*` submodules) so
+//! `spec.{mask_flow,mask,const_eval,crypto,eval_facts,eval_call,eval_ctrl,eval,engine,solve}` form an acyclic
+//! DAG.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.arr.{get_int, sort_dedup_ints};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.eval_cache.{hash_const_val};
+
+import stage.p2_core.ast_util.{push_expr_children};
+
+import stage.p2_core.check_types.{
+  DeadBranchEntry,
+  DeadBranchReason,
+  ExternalEffects,
+  FactSummary,
+  external_effects_pure,
+};
+
+import stage.p2_core.dag_types.{CompileNodeId, CycleWitness};
+
+import stage.p2_core.limits.{StageLimits, stage_limits_default};
+
+/// Default deterministic per-function specialization clone cap `K_spec` (`16`).
+default_k_spec() -> int = 16;
+
+/// Default recursive varying-argument unfolding depth `D_spec` before widening (`0`).
+default_d_spec() -> int = 0;
+
+/// Domain tag separating `SpecKey` hashes from expression/call value hashes (`0x5B`).
+dom_spec_key_tag() -> int = 0x5B;
+
+/// Identifier for either the canonical unspecialized base function or a specialized clone.
+///
+/// ## Variants
+/// - [#base]: Unspecialized canonical function (`DefId`).
+/// - [#clone]: Specialized clone indexed into `SpecializedUnit.specs`.
+type SpecId = #base(DefId) | #clone(int);
+
+/// Structural equality on [SpecId].
+spec_id_eq(a: SpecId, b: SpecId) -> bool = match a {
+  #base(da) -> match b { #base(db) -> da.raw == db.raw, _ -> false },
+  #clone(ia) -> match b { #clone(ib) -> ia == ib, _ -> false },
+};
+
+/// Static argument summary attached to a single call-site argument position (`design/05-02 §2.10(1)`).
+///
+/// ## Variants
+/// - [#constArg]: Exact compile-time constant [ConstVal].
+/// - [#refined]: Refined static domain/type/facet digest strictly sharper than signature.
+/// - [#closure]: Statically known callable/closure target [DefId].
+/// - [#dynamic]: No specialization information beyond declared signature.
+type SpecArg = #constArg(ConstVal) | #refined(Digest) | #closure(DefId) | #dynamic;
+
+/// Returns `true` when [arg] carries no static specialization info.
+spec_arg_is_dynamic(arg: SpecArg) -> bool = match arg { #dynamic -> true, _ -> false };
+
+/// Level-1 pre-specialization memoization key `(DefId, H(pi_f(args)))`.
+///
+/// ## Fields
+/// - [def]: Target function definition.
+/// - [args_hash]: Domain-separated BLAKE3 digest of `SpecMask`-projected arguments.
+struct SpecKey { def: DefId, args_hash: Digest }
+
+/// Returns a deterministic string lookup key for [key] (`def.raw` + hex digest).
+spec_key_map_str(key: SpecKey) -> Utf8String = key.args_hash.to_hex;
+
+/// Backward-demanded specialization relevance mask `SpecMask(f)` for a single function
+/// (`design/05-02 §2.10(1)`).
+///
+/// ## Fields
+/// - [params]: Sorted deduplicated relevant parameter indices (`0..<arity`).
+/// - [low_bits]: Inline bitmask for parameter indices `< 64` enabling `O(1)` checks.
+/// - [arity]: Total declared parameter count of the function.
+struct SpecMask { params: [int], low_bits: int, arity: int }
+
+/// Builds a canonical sorted [SpecMask] from raw relevant parameter indices.
+///
+/// Mirrors `SpecMask::from_indices`.
+///
+/// ## Params
+/// - [arity]: Total declared parameter count.
+/// - [raw_params]: Unsorted candidate relevant parameter indices.
+///
+/// ## Returns
+/// Canonical deduplicated [SpecMask].
+spec_mask_from_indices(arity: int, raw_params: [int]) -> SpecMask {
+  in_range = loop i {
+    initial .out: [int] = [];
+    while i < raw_params.len;
+    idx = get_int(raw_params, i, -1);
+    if idx >= 0 && idx < arity {
+      out' = out.push(idx);
+    };
+  }.out;
+  params = sort_dedup_ints(in_range);
+  low_bits = loop i {
+    initial .bits = 0;
+    while i < params.len;
+    idx = get_int(params, i, 64);
+    if idx >= 0 && idx < 64 {
+      bits' = bitOr(bits, shl(1, idx));
+    };
+  }.bits;
+  SpecMask(params:, low_bits:, arity:)
+}
+
+/// Returns `true` when [mask] has zero relevant parameters.
+spec_mask_is_empty(mask: SpecMask) -> bool = mask.params.len == 0;
+
+/// Returns `true` iff parameter [idx] belongs to [mask] in `O(1)` for `idx < 64`.
+spec_mask_is_relevant(mask: SpecMask, idx: int) -> bool {
+  if idx < 0 || idx >= mask.arity { false } else if idx < 64 {
+    bitAnd(mask.low_bits, shl(1, idx)) != 0
+  } else {
+    loop {
+      initial lo = 0;
+      initial hi = mask.params.len;
+      initial .found = false;
+      while lo < hi && !found;
+      mid = lo + (hi - lo) div 2;
+      cur = get_int(mask.params, mid, -1);
+      if cur == idx {
+        found' = true;
+      } else if cur < idx {
+        lo' = mid + 1;
+      } else {
+        hi' = mid;
+      };
+    }.found
+  }
+}
+
+/// Projects raw call-site arguments [args] onto [mask], replacing irrelevant positions with `#dynamic`.
+///
+/// Mirrors `SpecMask::project`.
+///
+/// ## Params
+/// - [mask]: Relevance mask for the callee.
+/// - [args]: Raw call-site `[SpecArg]` list.
+///
+/// ## Returns
+/// Projected `[SpecArg]` vector of length `mask.arity`.
+spec_mask_project(mask: SpecMask, args: [SpecArg]) -> [SpecArg] {
+  base = loop i {
+    initial .out: [SpecArg] = [];
+    while i < mask.arity;
+    out' = out.push(#dynamic);
+  }.out;
+  loop i {
+    initial .out = base;
+    while i < mask.params.len;
+    idx = get_int(mask.params, i, -1);
+    if idx >= 0 && idx < args.len && idx < out.len {
+      arg = args[idx] else #outOfBounds -> #dynamic;
+      out' = out.set(idx, arg) else #outOfBounds -> [];
+    };
+  }.out
+}
+
+/// Deterministic configuration governing call-site specialization budgets and caps.
+///
+/// ## Fields
+/// - [limits]: Explicit `(W, M)` partial-evaluation limits.
+/// - [k_spec]: Per-function specialization clone cap `K_spec`.
+/// - [d_spec]: Maximum varying-argument recursive unfolding depth `D_spec`.
+struct SpecConfig { limits: StageLimits, k_spec: int, d_spec: int }
+
+/// Returns the default [SpecConfig].
+spec_config_default() -> SpecConfig = SpecConfig(
+  limits: stage_limits_default(),
+  k_spec: default_k_spec(),
+  d_spec: default_d_spec(),
+);
+
+/// Reason why a specialization request fell back soundly to `#base`.
+type SpecFallbackReason = #cloneCapReached | #workLimitExceeded | #memoryLimitExceeded | #widenedToBase;
+
+/// Per-specialization dead-branch table storing pruned AST subtrees and their [DeadBranchReason]s.
+///
+/// ## Fields
+/// - [roots]: Map from dead branch root `ExprId` to [DeadBranchEntry].
+/// - [dead_exprs]: Map from every dead `ExprId` in pruned subtrees to [DeadBranchReason].
+/// - [root_count]: Number of distinct pruned branch roots.
+struct SpecDeadBranches {
+  roots: Map(int, DeadBranchEntry),
+  dead_exprs: Map(int, DeadBranchReason),
+  root_count: int,
+}
+
+/// Creates an empty [SpecDeadBranches] table.
+spec_dead_branches_new() -> SpecDeadBranches = SpecDeadBranches(
+  roots: Map(),
+  dead_exprs: Map(),
+  root_count: 0,
+);
+
+/// Marks [root] and all transitive child expressions in [ast] as dead under [reason].
+spec_dead_branches_mark_subtree(
+  tbl: SpecDeadBranches,
+  ast: AstArena,
+  root: ExprId,
+  reason: DeadBranchReason,
+  guard_expr: int,
+) -> SpecDeadBranches {
+  (roots1, cnt1) = if tbl.roots.contains(root) { (tbl.roots, tbl.root_count) } else {
+    (tbl.roots.set(root, DeadBranchEntry(branch: root, reason:, guard_expr:)), tbl.root_count + 1)
+  };
+  dead1 = loop {
+    initial stk: [ExprId] = [root];
+    initial .dm = tbl.dead_exprs;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, eid) -> if dm.contains(eid) {
+        stk' = rest;
+      } else {
+        dm' = dm.set(eid, reason);
+        stk' = push_expr_children(ast, eid, rest);
+      },
+    };
+  }.dm;
+  SpecDeadBranches(roots: roots1, dead_exprs: dead1, root_count: cnt1)
+}
+
+/// Returns `true` when [expr] lies inside a statically pruned branch.
+spec_dead_branches_is_dead(tbl: SpecDeadBranches, expr: ExprId) -> bool = tbl.dead_exprs.contains(expr);
+
+/// Live call edge `(call_expr, target)` recorded on [SpecOutcome].
+struct LiveCalleePair { call_expr: ExprId, target: SpecId }
+
+/// Fallback log record `(def, reason)` recorded on [SpecializedUnit].
+struct SpecFallbackRecord { def: DefId, reason: SpecFallbackReason }
+
+/// Settled result for one specialized clone `#clone(idx)`.
+struct SpecOutcome {
+  id: SpecId,
+  def: DefId,
+  key: SpecKey,
+  dag_node: CompileNodeId,
+  projected_args: [SpecArg],
+  dead_branches: SpecDeadBranches,
+  live_callees: [LiveCalleePair],
+  effects: ExternalEffects,
+  facts: FactSummary,
+  widened_params: [int],
+  knot_tied: bool,
+}
+
+/// Full call-site specialization state produced for one compilation unit.
+struct SpecializedUnit {
+  masks: Map(int, SpecMask),
+  specs: [SpecOutcome],
+  key_to_spec: Map(Utf8String, SpecId),
+  callsite_targets: Map(int, SpecId),
+  def_effects: Map(int, ExternalEffects),
+  def_facts: Map(int, FactSummary),
+  spec_nodes_spawned: int,
+  fallbacks: [SpecFallbackRecord],
+  self_ref_cycles: [CycleWitness],
+}
+
+/// Creates an empty [SpecializedUnit].
+specialized_unit_empty() -> SpecializedUnit = SpecializedUnit(
+  masks: Map(),
+  specs: [],
+  key_to_spec: Map(),
+  callsite_targets: Map(),
+  def_effects: Map(),
+  def_facts: Map(),
+  spec_nodes_spawned: 0,
+  fallbacks: [],
+  self_ref_cycles: [],
+);
+
+/// Zero-allocation `O(1)` Level-1 lookup by [SpecKey] hex string.
+specialized_unit_lookup_hex(u: SpecializedUnit, key_hex: Utf8String) -> SpecId | #none {
+  match u.key_to_spec.get(key_hex) { #notFound -> #none, sid -> sid }
+}
+
+/// Zero-allocation `O(1)` Level-1 lookup by [SpecKey].
+specialized_unit_lookup_spec(u: SpecializedUnit, key: SpecKey) -> SpecId | #none {
+  specialized_unit_lookup_hex(u, spec_key_map_str(key))
+}
+
+/// Returns specialized [ExternalEffects] for [id].
+specialized_unit_spec_effects(u: SpecializedUnit, id: SpecId) -> ExternalEffects = match id {
+  #clone(i) -> match u.specs[i] { #outOfBounds -> external_effects_pure(), s -> s.effects },
+  #base(d) -> u.def_effects.get(d.raw) else #notFound -> external_effects_pure(),
+};
+
+/// Computes the canonical Level-1 BLAKE3 [SpecKey] for `(def, projected_args)` bit-for-bit identical to Rust
+/// `zed_stage::compute_spec_key`.
+///
+/// Mirrors `compute_spec_key` (`Domain::Value`, `tag = 0x5B`).
+///
+/// ## Params
+/// - [def]: Target function definition.
+/// - [projected_args]: `SpecMask`-projected `[SpecArg]` list.
+/// - [interner]: String interner for canonical atom spellings.
+///
+/// ## Returns
+/// Canonical Level-1 [SpecKey].
+compute_spec_key(def: DefId, projected_args: [SpecArg], interner: StringInterner) -> SpecKey {
+  h0 = hasher_new(#value).write_tag(dom_spec_key_tag()).write_u32(def.raw).write_u64(projected_args.len);
+  hf = loop i {
+    initial .h = h0;
+    while i < projected_args.len;
+    arg = projected_args[i] else #outOfBounds -> #dynamic;
+    h' = match arg {
+      #dynamic -> h.write_tag(0),
+      #constArg(val) -> hash_const_val(h.write_tag(1), val, interner),
+      #refined(d) -> h.write_tag(2).write_bytes(d.as_bytes),
+      #closure(g) -> h.write_tag(3).write_u32(g.raw),
+    };
+  }.h;
+  SpecKey(def:, args_hash: hf.finish)
+}

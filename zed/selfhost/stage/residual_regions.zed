@@ -1,0 +1,486 @@
+//! Structured child-region (`Gamma`, `Lambda`, `Theta`, `ElseHandle`, `ParBool`) rewrite methods and
+//! completion handlers for [ResidualRewriter].
+//!
+//! Mirrors: crates/zed-stage/src/residual_regions.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id as dsid;
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.builder.{ModuleBuilder, builder_create_region};
+
+import zir.error.{ZirError};
+
+import zir.builder_emit.{
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_lambda,
+  builder_emit_par_bool,
+  builder_emit_theta,
+};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{RegionKind, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, ParBoolOp};
+
+import stage.residual_fold_eval.{fold_cache_topo_vec};
+
+import stage.residual_nodes.{
+  ElseFinish,
+  GammaFinish,
+  LambdaFinish,
+  ParBoolFinish,
+  RegionWork,
+  ResidualRewriter,
+  StructuredFinish,
+  ThetaFinish,
+  WorkItem,
+  region_work_normal,
+  rw_latch_err,
+  rw_map_val,
+  rw_map_vals,
+  rw_record_node_outs,
+  rw_val_const,
+};
+
+import stage.residual_topo.{mark_dead_region_subtree_pruned, param_specs_for};
+
+/// Updates path-sensitive branch-truth assumption for SSA value [value] on [rw].
+rw_scope_predicate(rw: ResidualRewriter, value: ValueId, truth: bool | #none) -> ResidualRewriter {
+  match truth {
+    #none -> rw with { branch_truth = rw.branch_truth.remove(value) },
+    b -> rw with { branch_truth = rw.branch_truth.set(value, b) },
+  }
+}
+
+/// Allocates a new region in `rw.builder` mirroring [src_rid] and binds its mapped parameters.
+rw_create_mapped_region(
+  rw: ResidualRewriter,
+  kind: RegionKind,
+  src_rid: RegionId,
+  fwd_consts: [ValueId],
+  propagate_fwd_consts: bool,
+) -> (ResidualRewriter, RegionId) {
+  match rw.src.regions[src_rid] {
+    #outOfBounds -> (rw_latch_err(rw, #regionOutOfBounds(src_rid, rw.src.regions.len)), 0),
+    old_reg -> {
+      specs = param_specs_for(rw.src, old_reg.params);
+      match builder_create_region(rw.builder, kind, specs) {
+        #err(e) -> (rw_latch_err(rw, e), 0),
+        (b1, new_rid, new_params) -> {
+          n = if old_reg.params.len < new_params.len then old_reg.params.len else new_params.len;
+          res = loop idx {
+            initial .vm = rw.val_map;
+            initial .vc = rw.val_consts;
+            while idx < n;
+            op = get_int(old_reg.params, idx, -1);
+            np = get_int(new_params, idx, 0);
+            vm' = dsid.set_int(vm, op, np);
+            if propagate_fwd_consts && idx < fwd_consts.len {
+              of = get_int(fwd_consts, idx, -1);
+              vc' = match vc.get(of) { #notFound -> vc, cref -> vc.set(op, cref) };
+            };
+          };
+          (rw with { builder = b1, val_map = res.vm, val_consts = res.vc }, new_rid)
+        },
+      }
+    },
+  }
+}
+
+/// Records outputs or latches builder error from a multi-output structured emit.
+local rw_finish_outs(
+  rw: ResidualRewriter,
+  old_nid: NodeId,
+  old_outs: [ValueId],
+  res: (ModuleBuilder, NodeId, [ValueId]) | #err(ZirError),
+) -> ResidualRewriter = match res {
+  #err(e) -> rw_latch_err(rw, e),
+  (b1, new_nid, outs) -> rw_record_node_outs(rw with { builder = b1 }, old_nid, new_nid, old_outs, outs),
+};
+
+/// Records single output or latches builder error from a single-output structured emit.
+local rw_finish_one(
+  rw: ResidualRewriter,
+  old_nid: NodeId,
+  old_out: ValueId,
+  res: (ModuleBuilder, NodeId, ValueId) | #err(ZirError),
+) -> ResidualRewriter = match res {
+  #err(e) -> rw_latch_err(rw, e),
+  (b1, new_nid, out_v) -> rw_record_node_outs(rw with { builder = b1 }, old_nid, new_nid, [old_out], [out_v]),
+};
+
+/// Completes a deferred structured RVSDG node [item] after its child regions have been rewritten.
+rw_finish_structured(rw: ResidualRewriter, item: StructuredFinish) -> ResidualRewriter = match item {
+  #gammaFin(g) -> rw_finish_outs(
+    rw,
+    g.old_nid,
+    g.old_outs,
+    builder_emit_gamma(rw.builder, g.dst_region, g.new_pred, g.new_fwd, g.new_branches, g.out_facts, g.span),
+  ),
+  #lambdaFin(l) -> rw_finish_one(
+    rw,
+    l.old_nid,
+    l.old_out,
+    builder_emit_lambda(
+      rw.builder,
+      l.dst_region,
+      l.new_body,
+      l.param_count,
+      l.result_count,
+      l.new_caps,
+      l.out_fact,
+      l.span,
+    ),
+  ),
+  #thetaFin(t) -> rw_finish_outs(
+    rw,
+    t.old_nid,
+    t.old_outs,
+    builder_emit_theta(rw.builder, t.dst_region, t.new_body, t.new_carried, t.out_facts, t.span),
+  ),
+  #elseFin(e) -> rw_finish_outs(
+    rw,
+    e.old_nid,
+    e.old_outs,
+    builder_emit_else_handle(
+      rw.builder,
+      e.dst_region,
+      e.new_body,
+      e.new_arms,
+      e.new_default,
+      e.new_fwd,
+      e.out_facts,
+      e.span,
+    ),
+  ),
+  #parBoolFin(p) -> rw_finish_one(
+    rw,
+    p.old_nid,
+    p.old_out,
+    builder_emit_par_bool(
+      rw.builder,
+      p.dst_region,
+      p.op,
+      p.full_scan,
+      p.new_fwd,
+      p.new_branches,
+      p.out_fact,
+      p.span,
+    ),
+  ),
+};
+
+/// Splices a statically known taken binary `Gamma` branch [taken_rid] into [parent] and marks [dead_rid]
+/// pruned.
+local splice_gamma_branch(
+  rw0: ResidualRewriter,
+  parent: RegionWork,
+  taken_rid: RegionId,
+  dead_rid: RegionId,
+  old_fwd: [ValueId],
+  new_fwd: [ValueId],
+  old_outs: [ValueId],
+) -> ResidualRewriter {
+  dst_region = parent.dst_region;
+  st1 = mark_dead_region_subtree_pruned(rw0.src, dead_rid, rw0.side_table);
+  (vm1, vc1) = match rw0.src.regions[taken_rid] {
+    #outOfBounds -> (rw0.val_map, rw0.val_consts),
+    t_reg -> {
+      n0 = if t_reg.params.len < new_fwd.len then t_reg.params.len else new_fwd.len;
+      n = if n0 < old_fwd.len then n0 else old_fwd.len;
+      res = loop i {
+        initial .vm = rw0.val_map;
+        initial .vc = rw0.val_consts;
+        while i < n;
+        tp = get_int(t_reg.params, i, -1);
+        nf = get_int(new_fwd, i, 0);
+        of = get_int(old_fwd, i, -1);
+        vm' = dsid.set_int(vm, tp, nf);
+        vc' = match vc.get(of) { #notFound -> vc, cref -> vc.set(tp, cref) };
+      };
+      (res.vm, res.vc)
+    },
+  };
+  (fc1, nodes) = fold_cache_topo_vec(rw0.fold_cache, rw0.src, taken_rid);
+  spliced_w = RegionWork(
+    src_region: taken_rid,
+    dst_region:,
+    nodes:,
+    cursor: 0,
+    spliced: true,
+    spliced_params: new_fwd,
+    has_splice_outputs: true,
+    splice_outputs: old_outs,
+    return_span: #none,
+  );
+  rw0 with {
+    side_table = st1,
+    val_map = vm1,
+    val_consts = vc1,
+    fold_cache = fc1,
+    pruned_branches = rw0.pruned_branches + 1,
+    stack = rw0.stack.push(#region(parent)).push(#region(spliced_w)),
+  }
+}
+
+/// Rewrites `#gamma(branches)`, splicing binary branches with constant or path-narrowed predicates.
+rw_step_gamma(
+  rw0: ResidualRewriter,
+  parent: RegionWork,
+  nid: NodeId,
+  branches: IdSpan,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> ResidualRewriter {
+  br_ids = match zir_region_pool_slice(rw0.src, branches) { #none -> [], #some(xs) -> xs };
+  old_pred = get_int(old_ins, 0, -1);
+  old_fwd = loop i {
+    initial .out: [ValueId] = [];
+    while i + 1 < old_ins.len;
+    out' = out.push(get_int(old_ins, i + 1, -1));
+  }.out;
+  (rw1, new_fwd) = rw_map_vals(rw0, old_fwd);
+  binary = br_ids.len == 2;
+  known: bool | #none = match rw_val_const(rw1, old_pred) {
+    #bool(b) -> b,
+    _ -> match rw1.branch_truth.get(old_pred) { #notFound -> #none, b -> b },
+  };
+  if binary && match known { #none -> false, _ -> true } {
+    b = match known { #none -> false, v -> v };
+    taken_rid = get_int(br_ids, if b then 1 else 0, 0);
+    dead_rid = get_int(br_ids, if b then 0 else 1, 0);
+    splice_gamma_branch(rw1, parent, taken_rid, dead_rid, old_fwd, new_fwd, old_outs)
+  } else {
+    (rw2, new_pred) = rw_map_val(rw1, old_pred);
+    built = loop idx {
+      initial .rw = rw2;
+      initial .nbrs: [RegionId] = [];
+      initial .frames: [WorkItem] = [];
+      while idx < br_ids.len;
+      br_rid = get_int(br_ids, idx, 0);
+      (rw_a, new_br) = rw_create_mapped_region(rw, #gammaBranch, br_rid, old_fwd, true);
+      (fc1, nodes) = fold_cache_topo_vec(rw_a.fold_cache, rw_a.src, br_rid);
+      rw' = rw_a with { fold_cache = fc1 };
+      nbrs' = nbrs.push(new_br);
+      f1: [WorkItem] = if binary then frames.push(#predicate(old_pred, idx == 1)) else frames;
+      f2: [WorkItem] = f1.push(#region(region_work_normal(br_rid, new_br, nodes)));
+      frames' = if binary then f2.push(#predicate(old_pred, #none)) else f2;
+    };
+    fin = #gammaFin(
+      GammaFinish(
+        old_nid: nid,
+        dst_region: parent.dst_region,
+        new_pred:,
+        new_fwd:,
+        new_branches: built.nbrs,
+        old_outs:,
+        out_facts:,
+        span:,
+      ),
+    );
+    s0 = built.rw.stack.push(#region(parent)).push(#finish(fin));
+    s1 = loop {
+      initial i = built.frames.len - 1;
+      initial .st = s0;
+      while i >= 0;
+      st' = match built.frames[i] { #outOfBounds -> st, it -> st.push(it) };
+      i' = i - 1;
+    }.st;
+    built.rw with { stack = s1 }
+  }
+}
+
+/// Rewrites `#lambda(body, param_count, result_count)`.
+rw_step_lambda(
+  rw0: ResidualRewriter,
+  parent: RegionWork,
+  nid: NodeId,
+  body: RegionId,
+  param_count: int,
+  result_count: int,
+  old_caps: [ValueId],
+  old_out: ValueId,
+  out_fact: EdgeFact,
+  span: Span,
+) -> ResidualRewriter {
+  (rw1, new_caps) = rw_map_vals(rw0, old_caps);
+  (rw2, new_body) = rw_create_mapped_region(rw1, #lambda, body, [], false);
+  (fc1, nodes) = fold_cache_topo_vec(rw2.fold_cache, rw2.src, body);
+  fin = #lambdaFin(
+    LambdaFinish(
+      old_nid: nid,
+      dst_region: parent.dst_region,
+      new_body:,
+      param_count:,
+      result_count:,
+      new_caps:,
+      old_out:,
+      out_fact:,
+      span:,
+    ),
+  );
+  rw2 with {
+    fold_cache = fc1,
+    stack = rw2.stack
+      .push(#region(parent))
+      .push(#finish(fin))
+      .push(#region(region_work_normal(body, new_body, nodes))),
+  }
+}
+
+/// Rewrites `#theta(body)`.
+rw_step_theta(
+  rw0: ResidualRewriter,
+  parent: RegionWork,
+  nid: NodeId,
+  body: RegionId,
+  old_carried: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> ResidualRewriter {
+  (rw1, new_carried) = rw_map_vals(rw0, old_carried);
+  (rw2, new_body) = rw_create_mapped_region(rw1, #thetaBody, body, [], false);
+  (fc1, nodes) = fold_cache_topo_vec(rw2.fold_cache, rw2.src, body);
+  fin = #thetaFin(
+    ThetaFinish(
+      old_nid: nid,
+      dst_region: parent.dst_region,
+      new_body:,
+      new_carried:,
+      old_outs:,
+      out_facts:,
+      span:,
+    ),
+  );
+  rw2 with {
+    fold_cache = fc1,
+    stack = rw2.stack
+      .push(#region(parent))
+      .push(#finish(fin))
+      .push(#region(region_work_normal(body, new_body, nodes))),
+  }
+}
+
+/// Rewrites `#elseHandle(body, arms, default_arm)`.
+rw_step_else_handle(
+  rw0: ResidualRewriter,
+  parent: RegionWork,
+  nid: NodeId,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: #none | #some(RegionId),
+  old_fwd: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> ResidualRewriter {
+  (rw1, new_fwd) = rw_map_vals(rw0, old_fwd);
+  old_arms: [ElseArm] = match zir_else_arms(rw1.src, arms) { #none -> [], #some(xs) -> xs };
+  (rw2, new_body) = rw_create_mapped_region(rw1, #elseBody, body, old_fwd, true);
+  built = loop i {
+    initial .rw = rw2;
+    initial .narms: [ElseArm] = [];
+    initial .pairs: [(RegionId, RegionId)] = [(body, new_body)];
+    while i < old_arms.len;
+    (rw', narms', pairs') = match old_arms[i] {
+      #outOfBounds -> (rw, narms, pairs),
+      arm -> {
+        (rw_n, nr) = rw_create_mapped_region(rw, #elseHandler, arm.handler, [], false);
+        (rw_n, narms.push(ElseArm(atom: arm.atom, handler: nr)), pairs.push((arm.handler, nr)))
+      },
+    };
+  };
+  (rw3, new_def, all_pairs) = match default_arm {
+    #none -> (built.rw, #none, built.pairs),
+    #some(def_rid) -> {
+      (rw_d, nr) = rw_create_mapped_region(built.rw, #elseHandler, def_rid, [], false);
+      (rw_d, #some(nr), built.pairs.push((def_rid, nr)))
+    },
+  };
+  fin = #elseFin(
+    ElseFinish(
+      old_nid: nid,
+      dst_region: parent.dst_region,
+      new_body:,
+      new_arms: built.narms,
+      new_default: new_def,
+      new_fwd:,
+      old_outs:,
+      out_facts:,
+      span:,
+    ),
+  );
+  pushed = loop {
+    initial i = all_pairs.len - 1;
+    initial .fc = rw3.fold_cache;
+    initial .st = rw3.stack.push(#region(parent)).push(#finish(fin));
+    while i >= 0;
+    (sr, dr) = all_pairs[i] else #outOfBounds -> (0, 0);
+    (fc1, nodes) = fold_cache_topo_vec(fc, rw3.src, sr);
+    fc' = fc1;
+    st' = st.push(#region(region_work_normal(sr, dr, nodes)));
+    i' = i - 1;
+  };
+  rw3 with { fold_cache = pushed.fc, stack = pushed.st }
+}
+
+/// Rewrites `#parBool(op, full_scan, branches)`.
+rw_step_par_bool(
+  rw0: ResidualRewriter,
+  parent: RegionWork,
+  nid: NodeId,
+  op: ParBoolOp,
+  full_scan: bool,
+  branches: IdSpan,
+  old_fwd: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> ResidualRewriter {
+  (rw1, new_fwd) = rw_map_vals(rw0, old_fwd);
+  br_ids = match zir_region_pool_slice(rw1.src, branches) { #none -> [], #some(xs) -> xs };
+  built = loop i {
+    initial .rw = rw1;
+    initial .nbrs: [RegionId] = [];
+    initial .frames: [WorkItem] = [];
+    while i < br_ids.len;
+    br = get_int(br_ids, i, 0);
+    (rw_a, nb) = rw_create_mapped_region(rw, #parBoolBranch, br, old_fwd, true);
+    (fc1, nodes) = fold_cache_topo_vec(rw_a.fold_cache, rw_a.src, br);
+    rw' = rw_a with { fold_cache = fc1 };
+    nbrs' = nbrs.push(nb);
+    frames' = frames.push(#region(region_work_normal(br, nb, nodes)));
+  };
+  fin = #parBoolFin(
+    ParBoolFinish(
+      old_nid: nid,
+      dst_region: parent.dst_region,
+      op:,
+      full_scan:,
+      new_fwd:,
+      new_branches: built.nbrs,
+      old_out: get_int(old_outs, 0, 0),
+      out_fact: out_facts[0] else #outOfBounds -> edge_fact_unknown(),
+      span:,
+    ),
+  );
+  s0 = built.rw.stack.push(#region(parent)).push(#finish(fin));
+  s1 = loop {
+    initial i = built.frames.len - 1;
+    initial .st = s0;
+    while i >= 0;
+    st' = match built.frames[i] { #outOfBounds -> st, it -> st.push(it) };
+    i' = i - 1;
+  }.st;
+  built.rw with { stack = s1 }
+}

@@ -1,0 +1,366 @@
+//! Strictly iterative AST dominating-guard and call-argument extractor feeding grounded Farkas witness
+//! synthesis in `stage.rec_effects` (`design/05-02 §4.2–§4.3`).
+//!
+//! Mirrors: crates/zed-stage/src/rec_effects_guards.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId};
+
+import verify.linear.{LinearIneq, LinearTerm};
+
+import verify.termination.{AffineMeasure, AffineTerm};
+
+import stage.p2_core.arr.{HeapItem, sort_heap_items};
+
+import stage.p2_core.ast_util.{push_expr_children};
+
+import stage.rec_effects_affine.{extract_affine_measure};
+
+import stage.rec_effects_ast.{DeclCertInfo};
+
+import stage.rec_effects_witness.{CallSiteFacts};
+
+/// Iterative DFS task for path-sensitive dominating guard extraction.
+local type GuardWalkOp = #expr(ExprId) | #enter(ExprId, [LinearIneq]) | #pop(int, [(int, int | #none)]);
+
+/// Subtracts affine measure [rhs] from [lhs].
+local sub_measures(lhs: AffineMeasure, rhs: AffineMeasure) -> AffineMeasure {
+  m0 = loop i {
+    initial .m: Map(int, int) = Map();
+    initial .ks: [int] = [];
+    while i < lhs.terms.len;
+    (m', ks') = match lhs.terms[i] { #outOfBounds -> (m, ks), t -> (m.set(t.var, t.coeff), ks.push(t.var)) };
+  };
+  m1 = loop i {
+    initial .m = m0.m;
+    initial .ks = m0.ks;
+    while i < rhs.terms.len;
+    (m', ks') = match rhs.terms[i] {
+      #outOfBounds -> (m, ks),
+      t -> {
+        had = m.contains(t.var);
+        nxt = (m.get(t.var) else #notFound -> 0) - t.coeff;
+        m_next = if nxt == 0 then m.remove(t.var) else m.set(t.var, nxt);
+        ks_next = if !had && nxt != 0 then ks.push(t.var) else ks;
+        (m_next, ks_next)
+      },
+    };
+  };
+  hs = loop i {
+    initial .out: [HeapItem] = [];
+    while i < m1.ks.len;
+    v = m1.ks[i] else #outOfBounds -> -1;
+    c = m1.m.get(v) else #notFound -> 0;
+    if v >= 0 && c != 0 {
+      out' = out.push(HeapItem(key0: v, key1: c, key2: 0, node: 0));
+    };
+  }.out;
+  sorted = sort_heap_items(hs);
+  terms = loop i {
+    initial .out: [AffineTerm] = [];
+    while i < sorted.len;
+    h = sorted[i] else #outOfBounds -> HeapItem(key0: 0, key1: 0, key2: 0, node: 0);
+    out' = out.push(AffineTerm(var: h.key0, coeff: h.key1));
+  }.out;
+  AffineMeasure(terms:, constant: lhs.constant - rhs.constant)
+}
+
+/// Converts affine measure `m <= bound` to canonical [LinearIneq].
+local measure_le(m: AffineMeasure, bound: int) -> LinearIneq {
+  ts = loop i {
+    initial .out: [LinearTerm] = [];
+    while i < m.terms.len;
+    out' = match m.terms[i] { #outOfBounds -> out, t -> out.push(LinearTerm(var: t.var, coeff: t.coeff)) };
+  }.out;
+  LinearIneq(terms: ts, bound:)
+}
+
+/// Converts affine measure `m >= min_val` to canonical `-m <= -min_val` [LinearIneq].
+local measure_ge(m: AffineMeasure, min_val: int) -> LinearIneq {
+  ts = loop i {
+    initial .out: [LinearTerm] = [];
+    while i < m.terms.len;
+    out' = match m.terms[i] { #outOfBounds -> out, t -> out.push(LinearTerm(var: t.var, coeff: -t.coeff)) };
+  }.out;
+  LinearIneq(terms: ts, bound: -min_val)
+}
+
+/// Translates comparison `lhs op rhs` into `(positive_guard, negated_guard)`.
+local cmp_to_guards(op: BinOp, lhs: AffineMeasure, rhs: AffineMeasure, param_lbs: Map(int, int)) -> (
+  LinearIneq | #none,
+  LinearIneq | #none,
+) {
+  diff = sub_measures(lhs, rhs);
+  match op {
+    #lt -> (measure_le(diff, -diff.constant - 1), measure_ge(diff, -diff.constant)),
+    #le -> (measure_le(diff, -diff.constant), measure_ge(diff, -diff.constant + 1)),
+    #gt -> (measure_ge(diff, -diff.constant + 1), measure_le(diff, -diff.constant)),
+    #ge -> (measure_ge(diff, -diff.constant), measure_le(diff, -diff.constant - 1)),
+    #eq -> {
+      neq_g = eq_neq_tighten(diff, param_lbs);
+      (#none, neq_g)
+    },
+    #ne -> {
+      neq_g = eq_neq_tighten(diff, param_lbs);
+      (neq_g, #none)
+    },
+    _ -> (#none, #none),
+  }
+}
+
+/// Tightens `x != lb` to `x >= lb + 1` when `x >= lb` already dominates.
+local eq_neq_tighten(diff: AffineMeasure, param_lbs: Map(int, int)) -> LinearIneq | #none {
+  if diff.terms.len != 1 { #none } else {
+    match diff.terms[0] {
+      #outOfBounds -> #none,
+      t -> {
+        tgt: int | #none = if t.coeff == 1 { -diff.constant } else if t.coeff == -1 { diff.constant } else {
+          #none
+        };
+        match tgt {
+          #none -> #none,
+          tv -> match param_lbs.get(t.var) {
+            #notFound -> #none,
+            lb -> if lb == tv then LinearIneq(
+              terms: [LinearTerm(var: t.var, coeff: -1)],
+              bound: -(lb + 1),
+            ) else #none,
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Extracts `(then_guards, else_guards)` from boolean guard expression [root] iteratively.
+local extract_cond_guards(
+  ast: AstArena,
+  interner: StringInterner,
+  root: ExprId,
+  info: DeclCertInfo,
+  param_lbs: Map(int, int),
+) -> ([LinearIneq], [LinearIneq]) {
+  res = loop {
+    initial wk: [(ExprId, bool, bool)] = [(root, false, false), (root, true, true)];
+    initial .then_g: [LinearIneq] = [];
+    initial .else_g: [LinearIneq] = [];
+    while wk.len > 0;
+    match wk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, (eid, to_then, must_hold)) -> match arena_expr(ast, eid) {
+        #unary(u) -> if u.op == #not {
+          wk' = rest.push((u.operand, to_then, !must_hold));
+        } else {
+          wk' = rest;
+        },
+        #binary(b) -> if b.op == #and && must_hold {
+          wk' = rest.push((b.lhs, to_then, true)).push((b.rhs, to_then, true));
+        } else if b.op == #or && !must_hold {
+          wk' = rest.push((b.lhs, to_then, false)).push((b.rhs, to_then, false));
+        } else {
+          wk' = rest;
+          la = extract_affine_measure(ast, interner, b.lhs, info.param_names, info.is_method);
+          ra = extract_affine_measure(ast, interner, b.rhs, info.param_names, info.is_method);
+          (then_g', else_g') = match la {
+            #none -> (then_g, else_g),
+            l -> match ra {
+              #none -> (then_g, else_g),
+              r -> {
+                (pos_g, neg_g) = cmp_to_guards(b.op, l, r, param_lbs);
+                chosen = if must_hold then pos_g else neg_g;
+                match chosen {
+                  #none -> (then_g, else_g),
+                  g -> if to_then then (then_g.push(g), else_g) else (then_g, else_g.push(g)),
+                }
+              },
+            },
+          };
+        },
+        _ -> {
+          wk' = rest;
+        },
+      },
+    };
+  };
+  (res.then_g, res.else_g)
+}
+
+/// Extracts constant-factor division `(src_param, divisor >= 2)` from argument [eid].
+local extract_div_arg(
+  ast: AstArena,
+  interner: StringInterner,
+  eid: ExprId,
+  param_names: [SymId],
+  is_method: bool,
+) -> (int, int) | #none {
+  match arena_expr(ast, eid) {
+    #binary(b) -> if b.op == #div || b.op == #intDiv {
+      match arena_expr(ast, b.lhs) {
+        #name(sym) -> {
+          src = loop j {
+            initial .hit = -1;
+            while j < param_names.len && hit < 0;
+            pn = param_names[j] else #outOfBounds -> SymId(raw: -1);
+            if pn.raw == sym.raw {
+              hit' = j;
+            };
+          }.hit;
+          if src < 0 { #none } else {
+            match extract_affine_measure(ast, interner, b.rhs, param_names, is_method) {
+              #none -> #none,
+              ra -> if ra.terms.len == 0 && ra.constant >= 2 then (src, ra.constant) else #none,
+            }
+          }
+        },
+        _ -> #none,
+      }
+    } else { #none },
+    _ -> #none,
+  }
+}
+
+/// Snapshots dominating guards, parameter lower bounds, and call-argument models at call site [eid].
+local snapshot_call_site(
+  ast: AstArena,
+  interner: StringInterner,
+  eid: ExprId,
+  info: DeclCertInfo,
+  guards: [LinearIneq],
+  param_lbs: Map(int, int),
+) -> CallSiteFacts {
+  arg_exprs: [ExprId] = match arena_expr(ast, eid) {
+    #call(c) -> loop i {
+      initial .out: [ExprId] = [];
+      while i < c.args.len;
+      out' = match c.args[i] { #outOfBounds -> out, a -> match a.value { #none -> out, v -> out.push(v) } };
+    }.out,
+    #methodCall(mc) -> loop i {
+      initial .out: [ExprId] = [mc.receiver];
+      while i < mc.args.len;
+      out' = match mc.args[i] { #outOfBounds -> out, a -> match a.value { #none -> out, v -> out.push(v) } };
+    }.out,
+    _ -> [],
+  };
+  affs = loop i {
+    initial .out: [AffineMeasure | #none] = [];
+    while i < arg_exprs.len;
+    ae = arg_exprs[i] else #outOfBounds -> -1;
+    out' = out.push(extract_affine_measure(ast, interner, ae, info.param_names, info.is_method));
+  }.out;
+  divs = loop i {
+    initial .out: [(int, int) | #none] = [];
+    while i < arg_exprs.len;
+    ae = arg_exprs[i] else #outOfBounds -> -1;
+    out' = out.push(extract_div_arg(ast, interner, ae, info.param_names, info.is_method));
+  }.out;
+  CallSiteFacts(guards:, param_lbs:, arg_affines: affs, arg_divs: divs)
+}
+
+/// Pushes dominating guards [add_g] onto `(guards, lbs)` and returns saved rollback pairs.
+local enter_branch_guards(guards0: [LinearIneq], lbs0: Map(int, int), add_g: [LinearIneq]) -> (
+  [LinearIneq],
+  Map(int, int),
+  [(int, int | #none)],
+) {
+  ent = loop i {
+    initial .gs = guards0;
+    initial .lm = lbs0;
+    initial .sv: [(int, int | #none)] = [];
+    while i < add_g.len;
+    (gs', lm', sv') = match add_g[i] {
+      #outOfBounds -> (gs, lm, sv),
+      g -> {
+        gs1 = gs.push(g);
+        if g.terms.len == 1 {
+          t = g.terms[0] else #outOfBounds -> LinearTerm(var: -1, coeff: 0);
+          if t.coeff == -1 {
+            lb = -g.bound;
+            prev: int | #none = match lm.get(t.var) { #notFound -> #none, v -> v };
+            better = match prev { #none -> true, old -> lb > old };
+            if better { (gs1, lm.set(t.var, lb), sv.push((t.var, prev))) } else { (gs1, lm, sv) }
+          } else { (gs1, lm, sv) }
+        } else { (gs1, lm, sv) }
+      },
+    };
+  };
+  (ent.gs, ent.lm, ent.sv)
+}
+
+/// Extracts dominating linear guards and call-argument affine/division models for every target call in
+/// `info.body` iteratively.
+///
+/// Mirrors `crates/zed-stage/src/rec_effects_guards.rs::extract_callable_call_facts`.
+extract_callable_call_facts(
+  ast: AstArena,
+  interner: StringInterner,
+  info: DeclCertInfo,
+  target_calls: Map(int, bool),
+  init_guards: [LinearIneq],
+  init_lbs: Map(int, int),
+) -> Map(int, CallSiteFacts) {
+  loop {
+    initial stk: [GuardWalkOp] = [#expr(info.body)];
+    initial guards = init_guards;
+    initial lbs = init_lbs;
+    initial .out: Map(int, CallSiteFacts) = Map();
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, op) -> match op {
+        #pop(glen, saved) -> {
+          guards' = loop {
+            initial .g = guards;
+            while g.len > glen;
+            (g1, _) = g.pop() else #empty -> ([], LinearIneq(terms: [], bound: 0));
+            g' = g1;
+          }.g;
+          lbs' = loop i {
+            initial .m = lbs;
+            while i < saved.len;
+            (v, prev) = saved[i] else #outOfBounds -> (-1, #none);
+            m' = match prev { #none -> m.remove(v), pv -> m.set(v, pv) };
+          }.m;
+          stk' = rest;
+        },
+        #enter(br, add_g) -> if add_g.len == 0 {
+          stk' = rest.push(#expr(br));
+        } else {
+          glen = guards.len;
+          (gs1, lm1, sv1) = enter_branch_guards(guards, lbs, add_g);
+          guards' = gs1;
+          lbs' = lm1;
+          stk' = rest.push(#pop(glen, sv1)).push(#expr(br));
+        },
+        #expr(eid) -> {
+          if target_calls.contains(eid) {
+            out' = out.set(eid, snapshot_call_site(ast, interner, eid, info, guards, lbs));
+          };
+          stk' = match arena_expr(ast, eid) {
+            #if(ife) -> {
+              (tg, eg) = extract_cond_guards(ast, interner, ife.cond, info, lbs);
+              s1 = match ife.else_branch { #none -> rest, eb -> rest.push(#enter(eb, eg)) };
+              s1.push(#enter(ife.then_branch, tg)).push(#expr(ife.cond))
+            },
+            _ -> {
+              kids = push_expr_children(ast, eid, []);
+              loop j {
+                initial .s = rest;
+                while j < kids.len;
+                s' = s.push(#expr(kids[j] else #outOfBounds -> -1));
+              }.s
+            },
+          };
+        },
+      },
+    };
+  }.out
+}

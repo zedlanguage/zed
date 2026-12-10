@@ -1,0 +1,339 @@
+//! Fact-wave budget, normalized wave types, guard evaluation, and self-referential Wait-SCC paradox witness
+//! construction for `stage.fact_wave.dag_wave` (`design/05-02 §2.10(5)`).
+//!
+//! Mirrors: crates/zed-stage/src/fact_wave/dag_wave.rs (`evaluate_pending_guards`, `find_paradox_path`,
+//! `build_once_cycle_witness`).
+
+import ds.id as dsid;
+
+import hash.digest.{digest_zero};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_bool, get_int};
+
+import stage.dag_cycle.{extract_once_cycle_witnesses};
+
+import stage.fact_wave.{
+  FactWaveError,
+  FactWaveGuard,
+  GuardArmSpec,
+  GuardDecisionRec,
+  SpecFactSeed,
+  fact_guard_pred_matches,
+};
+
+import stage.fact_wave.scc_linear.{GuardDepPair, analyze_pending_guards};
+
+import stage.p2_core.check_types.{FactSummary, fact_summary_empty};
+
+import stage.p2_core.dag_types.{
+  CompileNodeId,
+  CycleWitness,
+  GuardSelectNode,
+  compile_dag_add_edge,
+  compile_dag_add_node,
+  compile_dag_len,
+  compile_dag_new,
+};
+
+import stage.p2_core.limits.{StageLimits};
+
+import stage.spec_dedup.{CanonicalSpecHash};
+
+/// Resource budget tracker governing fact-wave execution under explicit [StageLimits].
+struct WaveBudget { limits: StageLimits, work: int, mem: int }
+
+/// Creates a zeroed [WaveBudget] bound to [limits].
+wave_budget_new(limits: StageLimits) -> WaveBudget = WaveBudget(limits:, work: 0, mem: 0);
+
+/// Charges [steps] against `budget.limits.work_limit`.
+wave_budget_tick(b: WaveBudget, steps: int) -> #ok(WaveBudget) | #err(FactWaveError) {
+  nw = b.work + steps;
+  if nw > b.limits.work_limit { #err(#stage(#workLimitExceeded(b.limits.work_limit))) } else {
+    #ok(b with { work = nw })
+  }
+}
+
+/// Charges [bytes] against `budget.limits.mem_limit_bytes`.
+wave_budget_charge_bytes(b: WaveBudget, bytes: int) -> #ok(WaveBudget) | #err(FactWaveError) {
+  nm = b.mem + bytes;
+  if nm > b.limits.mem_limit_bytes { #err(#stage(#memoryLimitExceeded(b.limits.mem_limit_bytes))) } else {
+    #ok(b with { mem = nm })
+  }
+}
+
+/// Indexed compile-time guard resolved to dense seed indices.
+struct IndexedGuard {
+  spec: FactWaveGuard,
+  owner: int,
+  subject: int,
+  then_callees: [int],
+  else_callees: [int],
+}
+
+/// Normalized fact-wave input indexed densely by canonical ascending `CanonicalSpecId` order.
+struct NormalizedWave {
+  seeds: [SpecFactSeed],
+  idx_by_id: Map(int, int),
+  base_callees: [[int]],
+  guards: [IndexedGuard],
+  has_pe_barriers: bool,
+}
+
+/// Fallback empty [SpecFactSeed] for safe array indexing.
+wave_seed_fallback() -> SpecFactSeed = SpecFactSeed(
+  id: #shared(0),
+  source_def: DefId(raw: 0),
+  canonical_hash: CanonicalSpecHash(digest: digest_zero()),
+  local_fact_digest: digest_zero(),
+  local_facts: fact_summary_empty(),
+  merged_keys: [],
+  is_cryptosafe: false,
+  clears_taints: false,
+  has_pe_barrier: false,
+  span: span_synthetic(),
+);
+
+/// Fallback empty [IndexedGuard] for safe array indexing.
+wave_guard_fallback() -> IndexedGuard {
+  empty_arm = GuardArmSpec(local_facts: fact_summary_empty(), callees: []);
+  IndexedGuard(
+    spec: FactWaveGuard(
+      id: 0,
+      owner: #shared(0),
+      subject: #shared(0),
+      predicate: #isPure,
+      then_arm: empty_arm,
+      else_arm: empty_arm,
+      span: span_synthetic(),
+    ),
+    owner: 0,
+    subject: 0,
+    then_callees: [],
+    else_callees: [],
+  )
+}
+
+/// Shortest path in `dep_adj` from [subject] to [owner] for self-referential paradox cycle witness.
+local find_paradox_path(dep_adj: [[int]], subject: int, owner: int) -> [int] {
+  if subject == owner { [owner] } else {
+    n = dep_adj.len;
+    bfs = loop {
+      initial head = 0;
+      initial q: [int] = [subject];
+      initial .par = dsid.fill_ints(n, -1);
+      initial vis = dsid.set_bool(dsid.fill_bools(n, false), subject, true);
+      initial .found = false;
+      while head < q.len && !found;
+      u = get_int(q, head, 0);
+      head' = head + 1;
+      empty_a: [int] = [];
+      adj = dep_adj[u] else #outOfBounds -> empty_a;
+      step = loop k {
+        initial .p1 = par;
+        initial .v1 = vis;
+        initial .q1 = q;
+        initial .hit = false;
+        while k < adj.len && !hit;
+        v = get_int(adj, k, -1);
+        if v >= 0 && v < n && !get_bool(v1, v, true) {
+          v1' = dsid.set_bool(v1, v, true);
+          p1' = dsid.set_int(p1, v, u);
+          if v == owner {
+            hit' = true;
+          } else {
+            q1' = q1.push(v);
+          };
+        };
+      };
+      par' = step.p1;
+      vis' = step.v1;
+      q' = step.q1;
+      if step.hit {
+        found' = true;
+      };
+    };
+    if !bfs.found { [subject, owner] } else {
+      rev = loop {
+        initial .acc: [int] = [owner];
+        initial cur = owner;
+        while cur != subject && cur >= 0;
+        p = get_int(bfs.par, cur, -1);
+        if p >= 0 {
+          acc' = acc.push(p);
+        };
+        cur' = p;
+      }.acc;
+      dsid.reverse_ints(rev)
+    }
+  }
+}
+
+/// Builds a deterministic Wait-SCC [CycleWitness] anchored at the `#guardSelect` node for a paradox guard.
+local build_once_cycle_witness(norm: NormalizedWave, guard: FactWaveGuard, call_path: [int]) -> CycleWitness {
+  g_kind = #guardSelect(
+    GuardSelectNode(decl: guard.id, if_expr: guard.id, then_node: #none, else_node: #none),
+  );
+  (d0, guard_node) = compile_dag_add_node(compile_dag_new(), g_kind, "fact_guard", guard.span);
+  built = loop i {
+    initial .dag = d0;
+    initial .snodes: [CompileNodeId] = [];
+    while i < call_path.len;
+    si = get_int(call_path, i, 0);
+    seed = norm.seeds[si] else #outOfBounds -> wave_seed_fallback();
+    (d1, nid) = compile_dag_add_node(dag, #effects(si), "facts", seed.span);
+    dag' = d1;
+    snodes' = snodes.push(nid);
+  };
+  dag_f = if built.snodes.len > 0 {
+    subj_n = built.snodes[0] else #outOfBounds -> guard_node;
+    owner_n = built.snodes[built.snodes.len - 1] else #outOfBounds -> guard_node;
+    d1 = compile_dag_add_edge(built.dag, subj_n, guard_node, #pePrecondition);
+    d2 = compile_dag_add_edge(d1, guard_node, owner_n, #peOutcome);
+    loop i {
+      initial .d = d2;
+      while i + 1 < built.snodes.len;
+      a = built.snodes[i] else #outOfBounds -> guard_node;
+      b = built.snodes[i + 1] else #outOfBounds -> guard_node;
+      d' = compile_dag_add_edge(d, b, a, #hardDep);
+    }.d
+  } else { built.dag };
+  waiting = dsid.fill_bools(compile_dag_len(dag_f), true);
+  ws = extract_once_cycle_witnesses(dag_f, waiting);
+  if ws.len > 0 {
+    ws[0] else #outOfBounds -> CycleWitness(once_node: guard_node, cycle_nodes: [guard_node, guard_node])
+  } else { CycleWitness(once_node: guard_node, cycle_nodes: [guard_node, guard_node]) }
+}
+
+/// Output of evaluating pending compile-time fact guards for the current wave.
+struct EvalGuardsOut {
+  guard_state: [int],
+  guard_decisions: [GuardDecisionRec],
+  pruned_edges_severed: int,
+  budget: WaveBudget,
+  any_changed: bool,
+}
+
+/// Decides all pending guards whose subject cone has no remaining pending guards.
+local apply_ready_guards(
+  norm: NormalizedWave,
+  facts: [FactSummary],
+  has_pending_in_cone: [bool],
+  guard_state0: [int],
+  guard_decisions0: [GuardDecisionRec],
+  pruned0: int,
+  budget0: WaveBudget,
+) -> #ok(EvalGuardsOut) | #err(FactWaveError) {
+  res = loop gi {
+    initial .gs = guard_state0;
+    initial .gd = guard_decisions0;
+    initial .pr = pruned0;
+    initial .b = budget0;
+    initial .changed = false;
+    initial .err: FactWaveError | #none = #none;
+    while gi < norm.guards.len && match err { #none -> true, _ -> false };
+    if get_int(gs, gi, -1) < 0 {
+      g = norm.guards[gi] else #outOfBounds -> wave_guard_fallback();
+      if !get_bool(has_pending_in_cone, g.subject, false) {
+        match wave_budget_tick(b, 1) {
+          #err(e) -> {
+            err' = e;
+          },
+          #ok(b1) -> {
+            b' = b1;
+            sf = facts[g.subject] else #outOfBounds -> fact_summary_empty();
+            dec = fact_guard_pred_matches(g.spec.predicate, sf);
+            gs' = dsid.set_int(gs, gi, if dec then 1 else 0);
+            gd' = gd.push(GuardDecisionRec(guard_id: g.spec.id, took_then: dec));
+            owner_seed = norm.seeds[g.owner] else #outOfBounds -> wave_seed_fallback();
+            if !owner_seed.is_cryptosafe {
+              dead_len = if dec then g.else_callees.len else g.then_callees.len;
+              pr' = pr + dead_len;
+            };
+            changed' = true;
+          },
+        };
+      };
+    };
+  };
+  match res.err {
+    #none -> #ok(
+      EvalGuardsOut(
+        guard_state: res.gs,
+        guard_decisions: res.gd,
+        pruned_edges_severed: res.pr,
+        budget: res.b,
+        any_changed: res.changed,
+      ),
+    ),
+    e -> #err(e),
+  }
+}
+
+/// Evaluates all ready pending guards (`guard_state[gi] == -1`: pending, `0`: false, `1`: true) and rejects
+/// self-referential paradox guards with an exact [CycleWitness].
+///
+/// Mirrors `evaluate_pending_guards`.
+evaluate_pending_guards(
+  norm: NormalizedWave,
+  callees: [[int]],
+  facts: [FactSummary],
+  guard_state0: [int],
+  guard_decisions0: [GuardDecisionRec],
+  pruned0: int,
+  budget0: WaveBudget,
+) -> #ok(EvalGuardsOut) | #err(FactWaveError) {
+  pending = loop gi {
+    initial .ps: [GuardDepPair] = [];
+    while gi < norm.guards.len;
+    if get_int(guard_state0, gi, -1) < 0 {
+      g = norm.guards[gi] else #outOfBounds -> wave_guard_fallback();
+      ps' = ps.push(GuardDepPair(owner: g.owner, subject: g.subject));
+    };
+  }.ps;
+  if pending.len == 0 {
+    #ok(
+      EvalGuardsOut(
+        guard_state: guard_state0,
+        guard_decisions: guard_decisions0,
+        pruned_edges_severed: pruned0,
+        budget: budget0,
+        any_changed: false,
+      ),
+    )
+  } else {
+    match wave_budget_tick(budget0, norm.seeds.len + pending.len) {
+      #err(e) -> #err(e),
+      #ok(b1) -> {
+        analysis = analyze_pending_guards(norm.seeds.len, callees, pending);
+        paradox = loop gi {
+          initial .bad: FactWaveError | #none = #none;
+          while gi < norm.guards.len && match bad { #none -> true, _ -> false };
+          if get_int(guard_state0, gi, -1) < 0 {
+            g = norm.guards[gi] else #outOfBounds -> wave_guard_fallback();
+            if get_int(analysis.scc_of, g.owner, -1) == get_int(analysis.scc_of, g.subject, -2) {
+              path = find_paradox_path(analysis.dep_adj, g.subject, g.owner);
+              witness = build_once_cycle_witness(norm, g.spec, path);
+              bad' = #selfReferentialFactGuard(g.spec.id, witness);
+            };
+          };
+        }.bad;
+        match paradox {
+          #none -> apply_ready_guards(
+            norm,
+            facts,
+            analysis.has_pending_in_cone,
+            guard_state0,
+            guard_decisions0,
+            pruned0,
+            b1,
+          ),
+          e -> #err(e),
+        }
+      },
+    }
+  }
+}

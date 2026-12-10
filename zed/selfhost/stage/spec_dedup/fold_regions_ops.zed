@@ -1,0 +1,308 @@
+//! Core [CandidateFolder] state, stamped mappings, lazy constant materialization, and mapped region creation
+//! helpers for `stage.spec_dedup.fold_regions`.
+//!
+//! Mirrors: crates/zed-stage/src/spec_dedup/fold.rs (state & materialization methods).
+
+import ds.id as dsid;
+
+import intern.interner.{StringInterner};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.builder.{ModuleBuilder, builder_create_region};
+
+import zir.builder_emit.{builder_emit_const};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{RegionKind, ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, ElseArm, ParBoolOp};
+
+import stage.eval_ops.{const_val_mem_bytes};
+
+import stage.p2_core.limits.{StageError};
+
+import stage.residual_fold_eval.{FoldCache};
+
+import stage.residual_nodes.{const_to_edge_fact};
+
+import stage.residual_topo.{param_specs_for};
+
+import stage.spec.{SpecId};
+
+import stage.spec_dedup.fold_else.{LazyConst};
+
+import stage.spec_dedup.meta.{
+  DedupBudget,
+  SpecDedupInput,
+  dedup_budget_charge_bytes,
+  dedup_budget_charge_step,
+  dedup_node_mem_bytes,
+};
+
+/// Active region frame inside [CandidateFolder].
+struct DedupRegionWork {
+  src_region: RegionId,
+  dst_region: RegionId,
+  nodes: [NodeId],
+  cursor: int,
+  is_fn_root: bool,
+  spliced: bool,
+  spliced_params: [ValueId],
+  has_splice_outputs: bool,
+  splice_outputs: [ValueId],
+  return_span: Span | #none,
+}
+
+/// Creates a normal non-spliced [DedupRegionWork].
+dedup_region_work_normal(
+  src_region: RegionId,
+  dst_region: RegionId,
+  nodes: [NodeId],
+  is_fn_root: bool,
+) -> DedupRegionWork = DedupRegionWork(
+  src_region:,
+  dst_region:,
+  nodes:,
+  cursor: 0,
+  is_fn_root:,
+  spliced: false,
+  spliced_params: [],
+  has_splice_outputs: false,
+  splice_outputs: [],
+  return_span: #none,
+);
+
+/// Completion payload for structured RVSDG nodes in [CandidateFolder].
+type DedupFinish = #gamma(NodeId, RegionId, ValueId, [ValueId], [RegionId], [ValueId], [EdgeFact], Span)
+  | #lambda(NodeId, RegionId, RegionId, int, int, [ValueId], ValueId, EdgeFact, Span)
+  | #theta(NodeId, RegionId, RegionId, [ValueId], [ValueId], [EdgeFact], Span)
+  | #elseH(
+    NodeId,
+    RegionId,
+    RegionId,
+    [ElseArm],
+    #none | #some(RegionId),
+    [ValueId],
+    [ValueId],
+    [EdgeFact],
+    Span,
+  )
+  | #parBool(NodeId, RegionId, ParBoolOp, bool, [ValueId], [RegionId], ValueId, EdgeFact, Span);
+
+/// Explicit worklist item on [CandidateFolder]'s iterative stack.
+type DedupWorkItem = #region(DedupRegionWork) | #finish(DedupFinish);
+
+/// Iterative `O(V + E)` candidate specialization folder state.
+struct CandidateFolder {
+  input: SpecDedupInput,
+  src: ZirModule,
+  interner: StringInterner,
+  func_is_pure: [bool],
+  fold_cache: FoldCache,
+  budget: DedupBudget,
+  builder: ModuleBuilder,
+  base_cand_fids: [FuncId],
+  base_new_bodies: [RegionId],
+  clone_cand_fids: [int],
+  clone_new_bodies: [int],
+  clone_surviving_params: [[int]],
+  clone_param_remaps: [[int]],
+  clone_base_arity: [int],
+  remaps_by_node: Map(int, int),
+  keypaths_by_region: Map(int, [int]),
+  val_stamp: [int],
+  val_map: [ValueId],
+  node_stamp: [int],
+  node_map: [NodeId],
+  cur_stamp: int,
+  lazy_consts: Map(int, LazyConst),
+  touched_consts: [ValueId],
+  closure_params: Map(int, DefId),
+  active_caller_spec: SpecId | #none,
+  has_param_remap: bool,
+  active_param_remap: [int],
+  suppress_callsite_rewrite: bool,
+  active_clone_simplified: bool,
+  unsimplified_clones: [int],
+  touched_remaps: [NodeId],
+  touched_keypaths: [RegionId],
+  stack: [DedupWorkItem],
+  first_err: StageError | #none,
+}
+
+/// Latches the first [ZirError] onto `f.first_err`.
+cf_latch_zir(f: CandidateFolder, err: ZirError) -> CandidateFolder {
+  match f.first_err { #none -> f with { first_err = #invalidZir(err) }, _ -> f }
+}
+
+/// Charges one node step + `extra_bytes` against `f.budget`.
+cf_charge_node(f: CandidateFolder, extra_bytes: int) -> (CandidateFolder, bool) {
+  match f.first_err {
+    #none -> match dedup_budget_charge_step(f.budget) {
+      #err(e) -> (f with { first_err = e }, false),
+      #ok(b1) -> match dedup_budget_charge_bytes(b1, dedup_node_mem_bytes() + extra_bytes) {
+        #err(e) -> (f with { budget = b1, first_err = e }, false),
+        #ok(b2) -> (f with { budget = b2 }, true),
+      },
+    },
+    _ -> (f, false),
+  }
+}
+
+/// Advances the per-function stamp and clears touched lazy constants and metadata lists.
+cf_begin_fn_stamp(f: CandidateFolder) -> CandidateFolder {
+  lc1 = loop i {
+    initial .m = f.lazy_consts;
+    while i < f.touched_consts.len;
+    m' = m.remove(get_int(f.touched_consts, i, -1));
+  }.m;
+  f with {
+    cur_stamp = f.cur_stamp + 1,
+    lazy_consts = lc1,
+    touched_consts = [],
+    closure_params = Map(),
+    touched_remaps = [],
+    touched_keypaths = [],
+  }
+}
+
+/// Binds `old -> new_v` under `f.cur_stamp`.
+cf_set_val(f: CandidateFolder, old: ValueId, new_v: ValueId) -> CandidateFolder {
+  if old >= 0 && old < f.val_stamp.len {
+    f with {
+      val_stamp = dsid.set_int(f.val_stamp, old, f.cur_stamp),
+      val_map = dsid.set_int(f.val_map, old, new_v),
+    }
+  } else { f }
+}
+
+/// Looks up stamped mapping of `old`, returning `-1` if absent.
+cf_get_val(f: CandidateFolder, old: ValueId) -> int {
+  if old >= 0 && old < f.val_stamp.len && get_int(f.val_stamp, old, -1) == f.cur_stamp {
+    get_int(f.val_map, old, -1)
+  } else { -1 }
+}
+
+/// Binds `old -> new_n` under `f.cur_stamp` and records touched remaps.
+cf_set_node(f: CandidateFolder, old: NodeId, new_n: NodeId) -> CandidateFolder {
+  if old >= 0 && old < f.node_stamp.len {
+    tr1 = if f.remaps_by_node.contains(old) then f.touched_remaps.push(old) else f.touched_remaps;
+    f with {
+      node_stamp = dsid.set_int(f.node_stamp, old, f.cur_stamp),
+      node_map = dsid.set_int(f.node_map, old, new_n),
+      touched_remaps = tr1,
+    }
+  } else { f }
+}
+
+/// Records `old_nid -> new_nid` and output value mappings.
+cf_record_outs(
+  f0: CandidateFolder,
+  old_nid: NodeId,
+  new_nid: NodeId,
+  old_outs: [ValueId],
+  new_outs: [ValueId],
+) -> CandidateFolder {
+  f1 = cf_set_node(f0, old_nid, new_nid);
+  n = if old_outs.len < new_outs.len then old_outs.len else new_outs.len;
+  loop i {
+    initial .f = f1;
+    while i < n;
+    f' = cf_set_val(f, get_int(old_outs, i, -1), get_int(new_outs, i, 0));
+  }.f
+}
+
+/// Records a lazy constant tagged with `from_param` on source value [old_vid].
+cf_record_lazy_const(
+  f: CandidateFolder,
+  old_vid: ValueId,
+  val: ConstVal,
+  dst_region: RegionId,
+  span: Span,
+  from_param: bool,
+) -> CandidateFolder {
+  tc1 = if f.lazy_consts.contains(old_vid) then f.touched_consts else f.touched_consts.push(old_vid);
+  f with {
+    lazy_consts = f.lazy_consts.set(old_vid, LazyConst(val:, dst_region:, span:, from_param:)),
+    touched_consts = tc1,
+  }
+}
+
+/// Materializes source value [old] (either already mapped or emitted lazily as a `#constVal`).
+cf_materialize_val(f: CandidateFolder, old: ValueId) -> (CandidateFolder, ValueId) {
+  existing = cf_get_val(f, old);
+  if existing >= 0 { (f, existing) } else {
+    match f.lazy_consts.get(old) {
+      #notFound -> (cf_latch_zir(f, #valueOutOfBounds(old, f.src.values.len)), 0),
+      lc -> {
+        (f1, ok) = cf_charge_node(f, const_val_mem_bytes(lc.val));
+        if !ok { (f1, 0) } else {
+          match builder_emit_const(f1.builder, lc.dst_region, lc.val, const_to_edge_fact(lc.val), lc.span) {
+            #err(e) -> (cf_latch_zir(f1, e), 0),
+            (b1, _nid, new_vid) -> (cf_set_val(f1 with { builder = b1 }, old, new_vid), new_vid),
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Materializes a slice of source values [olds].
+cf_materialize_vals(f0: CandidateFolder, olds: [ValueId]) -> (CandidateFolder, [ValueId]) {
+  res = loop i {
+    initial .f = f0;
+    initial .out: [ValueId] = [];
+    while i < olds.len;
+    (f1, mv) = cf_materialize_val(f, get_int(olds, i, -1));
+    f' = f1;
+    out' = out.push(mv);
+  };
+  (res.f, res.out)
+}
+
+/// Allocates a mapped child region in `f.builder` and propagates forwarded lazy constants.
+cf_create_mapped_region(
+  f0: CandidateFolder,
+  kind: RegionKind,
+  src_rid: RegionId,
+  fwd_consts: [ValueId],
+  prop_fwd: bool,
+) -> (CandidateFolder, RegionId) {
+  match f0.src.regions[src_rid] {
+    #outOfBounds -> (cf_latch_zir(f0, #regionOutOfBounds(src_rid, f0.src.regions.len)), 0),
+    old_reg -> {
+      specs = param_specs_for(f0.src, old_reg.params);
+      match builder_create_region(f0.builder, kind, specs) {
+        #err(e) -> (cf_latch_zir(f0, e), 0),
+        (b1, new_rid, new_params) -> {
+          n = if old_reg.params.len < new_params.len then old_reg.params.len else new_params.len;
+          f1 = loop idx {
+            initial .f = f0 with { builder = b1 };
+            while idx < n;
+            op = get_int(old_reg.params, idx, -1);
+            np = get_int(new_params, idx, 0);
+            fa = cf_set_val(f, op, np);
+            f' = if prop_fwd && idx < fwd_consts.len {
+              of = get_int(fwd_consts, idx, -1);
+              match fa.lazy_consts.get(of) {
+                #notFound -> fa,
+                lc -> cf_record_lazy_const(fa, op, lc.val, new_rid, lc.span, lc.from_param),
+              }
+            } else { fa };
+          }.f;
+          (f1, new_rid)
+        },
+      }
+    },
+  }
+}

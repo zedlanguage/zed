@@ -1,0 +1,180 @@
+//! Control-flow dead-branch pruning (`if`, `&&`/`||`, `match`, `else`) and push-statement effect helpers for
+//! specialized body evaluation (`design/05-02 §2.5, §2.10`).
+//!
+//! Mirrors: crates/zed-stage/src/spec/eval_ctrl.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.expr_ops.{BinOp, ElseArm, MatchArm};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.p2_core.check_types.{ExternalEffects, FactSummary, fact_summary_add_grant};
+
+import stage.spec.{SpecDeadBranches, spec_dead_branches_mark_subtree};
+
+import stage.spec.eval_facts.{PatMatch, is_primed_loop_push, match_pat_const, push_target_grant};
+
+/// Result of statically evaluating a control-flow split (`live_exprs` to visit + updated `dead_branches`).
+struct CtrlPruneOut { live_exprs: [ExprId], dead: SpecDeadBranches }
+
+/// Prunes unreachable arm of `if cond { then_branch } else { else_branch }` when [cond_val] is a known
+/// non-secret boolean constant (`design/05-02 §2.5`).
+///
+/// Mirrors `BodyWalker::step_if`.
+prune_if_branch(
+  ast: AstArena,
+  dead0: SpecDeadBranches,
+  cond: ExprId,
+  then_branch: ExprId,
+  else_branch: ExprId | #none,
+  is_secret: bool,
+  cond_val: ConstVal | #none,
+) -> CtrlPruneOut {
+  if !is_secret {
+    match cond_val {
+      #bool(b) -> if b {
+        d1 = match else_branch {
+          #none -> dead0,
+          eb -> spec_dead_branches_mark_subtree(dead0, ast, eb, #ifConditionPruned, cond),
+        };
+        CtrlPruneOut(live_exprs: [cond, then_branch], dead: d1)
+      } else {
+        d1 = spec_dead_branches_mark_subtree(dead0, ast, then_branch, #ifConditionPruned, cond);
+        live = match else_branch { #none -> [cond], eb -> [cond, eb] };
+        CtrlPruneOut(live_exprs: live, dead: d1)
+      },
+      _ -> {
+        live = match else_branch { #none -> [cond, then_branch], eb -> [cond, then_branch, eb] };
+        CtrlPruneOut(live_exprs: live, dead: dead0)
+      },
+    }
+  } else {
+    live = match else_branch { #none -> [cond, then_branch], eb -> [cond, then_branch, eb] };
+    CtrlPruneOut(live_exprs: live, dead: dead0)
+  }
+}
+
+/// Prunes the right-hand operand of `&&` or `||` when `lhs` statically short-circuits and is non-secret.
+///
+/// Mirrors `BodyWalker::step_short_circuit`.
+prune_short_circuit(
+  ast: AstArena,
+  dead0: SpecDeadBranches,
+  op: BinOp,
+  lhs: ExprId,
+  rhs: ExprId,
+  is_secret: bool,
+  lhs_val: ConstVal | #none,
+) -> CtrlPruneOut {
+  pruned = !is_secret && match lhs_val { #bool(b) -> op == #and && !b || op == #or && b, _ -> false };
+  if pruned {
+    d1 = spec_dead_branches_mark_subtree(dead0, ast, rhs, #shortCircuitPruned, lhs);
+    CtrlPruneOut(live_exprs: [lhs], dead: d1)
+  } else { CtrlPruneOut(live_exprs: [lhs, rhs], dead: dead0) }
+}
+
+/// Prunes unreachable arms of `match scrutinee { arms... }` when [scr_val] is a known non-secret constant.
+///
+/// Mirrors `BodyWalker::step_match`.
+prune_match_arms(
+  ast: AstArena,
+  interner: StringInterner,
+  dead0: SpecDeadBranches,
+  scrutinee: ExprId,
+  arms: [MatchArm],
+  is_secret: bool,
+  scr_val: ConstVal | #none,
+) -> CtrlPruneOut {
+  res = loop i {
+    initial .live: [ExprId] = [scrutinee];
+    initial .d = dead0;
+    initial covered = false;
+    while i < arms.len;
+    (live', d', covered') = match arms[i] {
+      #outOfBounds -> (live, d, covered),
+      arm -> if !is_secret && covered {
+        d1 = match arm.guard {
+          #none -> d,
+          g -> spec_dead_branches_mark_subtree(d, ast, g, #matchArmUnreachable, scrutinee),
+        };
+        (live, spec_dead_branches_mark_subtree(d1, ast, arm.body, #matchArmUnreachable, scrutinee), covered)
+      } else {
+        pat_hit: PatMatch = if is_secret then #unknown else match_pat_const(ast, interner, arm.pat, scr_val);
+        if pat_hit == #noMatch {
+          d1 = match arm.guard {
+            #none -> d,
+            g -> spec_dead_branches_mark_subtree(d, ast, g, #matchArmUnreachable, scrutinee),
+          };
+          (live, spec_dead_branches_mark_subtree(d1, ast, arm.body, #matchArmUnreachable, scrutinee), covered)
+        } else {
+          l1 = match arm.guard { #none -> live, g -> live.push(g) };
+          has_g = match arm.guard { #none -> false, _ -> true };
+          (l1.push(arm.body), d, if pat_hit == #matchHit && !has_g then true else covered)
+        }
+      },
+    };
+  };
+  CtrlPruneOut(live_exprs: res.live, dead: res.d)
+}
+
+/// Prunes disjoint or covered `else #atom -> handler` arms when [base_val] is a known non-secret constant.
+///
+/// Mirrors `BodyWalker::step_else`.
+prune_else_arms(
+  ast: AstArena,
+  interner: StringInterner,
+  dead0: SpecDeadBranches,
+  base: ExprId,
+  arms: [ElseArm],
+  is_secret: bool,
+  base_val: ConstVal | #none,
+) -> CtrlPruneOut {
+  is_atom_val = match base_val { #atom(_) -> true, _ -> false };
+  has_val = match base_val { #none -> false, _ -> true };
+  res = loop i {
+    initial .live: [ExprId] = [base];
+    initial .d = dead0;
+    initial handled = false;
+    while i < arms.len;
+    (live', d', handled') = match arms[i] {
+      #outOfBounds -> (live, d, handled),
+      arm -> {
+        arm_hit: PatMatch = if is_secret { #unknown } else {
+          match arm.pat { #none -> #matchHit, p -> match_pat_const(ast, interner, p, base_val) }
+        };
+        is_dead = !is_secret && (handled || (if is_atom_val then arm_hit == #noMatch else has_val));
+        if is_dead {
+          (live, spec_dead_branches_mark_subtree(d, ast, arm.body, #elseHandlerDisjoint, base), handled)
+        } else {
+          nh = if !is_secret && is_atom_val && arm_hit == #matchHit then true else handled;
+          (live.push(arm.body), d, nh)
+        }
+      },
+    };
+  };
+  CtrlPruneOut(live_exprs: res.live, dead: res.d)
+}
+
+/// Records external write effect and capability grant for a non-primed port push statement.
+///
+/// Mirrors `BodyWalker::record_push_stmt`.
+record_push_effects(
+  target: PushTarget,
+  interner: StringInterner,
+  eff0: ExternalEffects,
+  facts0: FactSummary,
+) -> (ExternalEffects, FactSummary) {
+  if is_primed_loop_push(target, interner) { (eff0, facts0) } else {
+    eff1 = eff0 with { writes_external = true };
+    f1 = facts0 with { effects = facts0.effects with { writes_external = true } };
+    f2 = match push_target_grant(target) { #none -> f1, g -> fact_summary_add_grant(f1, g) };
+    (eff1, f2)
+  }
+}

@@ -1,0 +1,439 @@
+//! Strictly iterative `O(|AST| + V + E)` backward `SpecMask` relevance projection (`design/05-02 §2.10(1)`).
+//!
+//! Mirrors: crates/zed-stage/src/spec/mask.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+import stage.p2_core.arr.{pack_u32_pair};
+
+import stage.p2_core.ast_util.{StageResolvedView, collect_expr_def_refs, push_expr_children, unwrap_decl_id};
+
+import stage.spec.{SpecMask, spec_mask_from_indices};
+
+import stage.spec.mask_flow.{
+  MaskFlowState,
+  mask_flow_record_pat,
+  mask_flow_record_stmt,
+  mask_flow_record_targets,
+  mask_flow_seed_expr,
+  mask_flow_state_new,
+};
+
+/// Parameter descriptor table for one user-defined callable in the unit.
+///
+/// Mirrors `FnParamInfo`.
+struct FnParamInfo { def: DefId, decl: DeclId, body: ExprId, param_defs: [int], param_names: [SymId] }
+
+/// Matches a call argument [arg] at ordered slot [pos_idx] to its formal parameter index in [info].
+///
+/// Mirrors `match_arg_param_slot`.
+match_arg_param_slot(info: FnParamInfo, arg: CallArg, pos_idx: int) -> int {
+  match arg.label {
+    #none -> if pos_idx >= 0 && pos_idx < info.param_names.len then pos_idx else -1,
+    lbl -> loop i {
+      initial .hit = -1;
+      while i < info.param_names.len && hit < 0;
+      pn = info.param_names[i] else #outOfBounds -> SymId(raw: -1);
+      if pn.raw == lbl.raw {
+        hit' = i;
+      };
+    }.hit,
+  }
+}
+
+/// Collects all top-level user callable declarations in [top_decls] into `(fns, fn_by_def)`.
+///
+/// Mirrors `collect_unit_fns`.
+collect_unit_fns(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: StageResolvedView,
+  binders: Map(int, DefId),
+) -> ([FnParamInfo], Map(int, int)) {
+  res = loop i {
+    initial .fns: [FnParamInfo] = [];
+    initial .by_def: Map(int, int) = Map();
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    inner = unwrap_decl_id(ast, raw_id);
+    (fns', by_def') = match resolved.decl_defs.get(inner) {
+      #notFound -> (fns, by_def),
+      def_id -> match arena_decl(ast, inner) {
+        #function(f) -> {
+          p_res = loop j {
+            initial .pds: [int] = [];
+            initial .pns: [SymId] = [];
+            while j < f.params.len;
+            (pds', pns') = match f.params[j] {
+              #outOfBounds -> (pds, pns),
+              p -> {
+                pd = match binders.get(p.name.raw) { #notFound -> -1, d -> d.raw };
+                (pds.push(pd), pns.push(p.name))
+              },
+            };
+          };
+          fi = FnParamInfo(
+            def: def_id,
+            decl: inner,
+            body: f.body,
+            param_defs: p_res.pds,
+            param_names: p_res.pns,
+          );
+          (fns.push(fi), by_def.set(def_id.raw, fns.len))
+        },
+        #method(m) -> {
+          p_res = loop j {
+            initial .pds: [int] = [-1];
+            initial .pns: [SymId] = [m.receiver];
+            while j < m.params.len;
+            (pds', pns') = match m.params[j] {
+              #outOfBounds -> (pds, pns),
+              p -> {
+                pd = match binders.get(p.name.raw) { #notFound -> -1, d -> d.raw };
+                (pds.push(pd), pns.push(p.name))
+              },
+            };
+          };
+          fi = FnParamInfo(
+            def: def_id,
+            decl: inner,
+            body: m.body,
+            param_defs: p_res.pds,
+            param_names: p_res.pns,
+          );
+          (fns.push(fi), by_def.set(def_id.raw, fns.len))
+        },
+        _ -> (fns, by_def),
+      },
+    };
+  };
+  (res.fns, res.by_def)
+}
+
+/// Resolves a direct callee `DefId` at [call_eid] or [callee_expr], or `#none`.
+resolve_direct_fn(resolved: StageResolvedView, call_eid: ExprId, callee_expr: ExprId) -> DefId | #none {
+  match resolved.expr_defs.get(call_eid) {
+    #notFound -> if callee_expr >= 0 {
+      match resolved.expr_defs.get(callee_expr) { #notFound -> #none, d -> d }
+    } else { #none },
+    d -> d,
+  }
+}
+
+/// Wires inter-procedural reverse call-argument flow edges into `call_rev`.
+local wire_call_args_rev(
+  call_rev: Map(int, [(int, DefId)]),
+  ast: AstArena,
+  resolved: StageResolvedView,
+  fi: int,
+  target_fi: int,
+  target_info: FnParamInfo,
+  args: [CallArg],
+  pos_offset: int,
+) -> Map(int, [(int, DefId)]) {
+  empty_pairs: [(int, DefId)] = [];
+  loop idx {
+    initial .cr = call_rev;
+    while idx < args.len;
+    cr' = match args[idx] {
+      #outOfBounds -> cr,
+      arg -> {
+        slot = match_arg_param_slot(target_info, arg, idx + pos_offset);
+        if slot < 0 { cr } else {
+          match arg.value {
+            #none -> cr,
+            v -> {
+              refs = collect_expr_def_refs(ast, resolved, v);
+              if refs.len == 0 { cr } else {
+                key = pack_u32_pair(target_fi, slot);
+                cur = cr.get(key) else #notFound -> empty_pairs;
+                next = loop j {
+                  initial .acc = cur;
+                  while j < refs.len;
+                  d = refs[j] else #outOfBounds -> DefId(raw: -1);
+                  acc' = if d.raw >= 0 then acc.push((fi, d)) else acc;
+                }.acc;
+                cr.set(key, next)
+              }
+            },
+          }
+        }
+      },
+    };
+  }.cr
+}
+
+/// Scans one function body [fi] to record direct demand seeds, local reverse flow, and inter-procedural
+/// edges.
+local scan_fn_for_mask(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  binders: Map(int, DefId),
+  fns: [FnParamInfo],
+  fn_by_def: Map(int, int),
+  fi: int,
+  flow0: MaskFlowState,
+  call_rev0: Map(int, [(int, DefId)]),
+) -> (MaskFlowState, Map(int, [(int, DefId)])) {
+  def_fi = FnParamInfo(def: DefId(raw: 0), decl: 0, body: -1, param_defs: [], param_names: []);
+  body = (fns[fi] else #outOfBounds -> def_fi).body;
+  res = loop {
+    initial stk: [ExprId] = if body >= 0 then [body] else [];
+    initial .fl = flow0;
+    initial .cr = call_rev0;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, eid) -> match arena_expr(ast, eid) {
+        #none -> {
+          stk' = rest;
+        },
+        expr -> {
+          (fl1, cr1) = record_expr_mask_demands(
+            ast,
+            resolved,
+            binders,
+            fns,
+            fn_by_def,
+            fi,
+            eid,
+            expr,
+            fl,
+            cr,
+          );
+          fl' = fl1;
+          cr' = cr1;
+          stk' = push_expr_children(ast, eid, rest);
+        },
+      },
+    };
+  };
+  (res.fl, res.cr)
+}
+
+/// Records block/for statement mask demands on [fl].
+local record_stmt_list_masks(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  binders: Map(int, DefId),
+  fi: int,
+  stmts: [StmtId],
+  fl: MaskFlowState,
+) -> MaskFlowState = loop i {
+  initial .cur = fl;
+  while i < stmts.len;
+  cur' = mask_flow_record_stmt(cur, ast, resolved, binders, fi, stmts[i] else #outOfBounds -> -1);
+}.cur;
+
+/// Records expression-level demand seeds and call-argument reverse flow edges for [eid].
+local record_expr_mask_demands(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  binders: Map(int, DefId),
+  fns: [FnParamInfo],
+  fn_by_def: Map(int, int),
+  fi: int,
+  eid: ExprId,
+  expr: Expr,
+  fl: MaskFlowState,
+  cr: Map(int, [(int, DefId)]),
+) -> (MaskFlowState, Map(int, [(int, DefId)])) {
+  def_fi = FnParamInfo(def: DefId(raw: 0), decl: 0, body: -1, param_defs: [], param_names: []);
+  match expr {
+    #if(ife) -> (mask_flow_seed_expr(fl, ast, resolved, fi, ife.cond), cr),
+    #match(m) -> {
+      f1 = mask_flow_seed_expr(fl, ast, resolved, fi, m.scrutinee);
+      f2 = loop i {
+        initial .cur = f1;
+        while i < m.arms.len;
+        cur' = match m.arms[i] {
+          #outOfBounds -> cur,
+          arm -> {
+            c1 = mask_flow_record_pat(cur, ast, resolved, fi, arm.pat, m.scrutinee);
+            match arm.guard { #none -> c1, g -> mask_flow_seed_expr(c1, ast, resolved, fi, g) }
+          },
+        };
+      }.cur;
+      (f2, cr)
+    },
+    #else(el) -> {
+      f1 = if el.arms.len > 0 then mask_flow_seed_expr(fl, ast, resolved, fi, el.expr) else fl;
+      f2 = loop i {
+        initial .cur = f1;
+        while i < el.arms.len;
+        cur' = match el.arms[i] {
+          #outOfBounds -> cur,
+          arm -> match arm.pat {
+            #none -> cur,
+            p -> mask_flow_record_pat(cur, ast, resolved, fi, p, el.expr),
+          },
+        };
+      }.cur;
+      (f2, cr)
+    },
+    #binary(b) -> if b.op == #and || b.op == #or then (
+      mask_flow_seed_expr(fl, ast, resolved, fi, b.lhs),
+      cr,
+    ) else (fl, cr),
+    #is(ix) -> (mask_flow_seed_expr(fl, ast, resolved, fi, ix.expr), cr),
+    #readFacet(rf) -> (mask_flow_seed_expr(fl, ast, resolved, fi, rf.receiver), cr),
+    #block(blk) -> (record_stmt_list_masks(ast, resolved, binders, fi, blk.stmts, fl), cr),
+    #for(fe) -> {
+      f1 = loop i {
+        initial .cur = fl;
+        while i < fe.gens.len;
+        cur' = match fe.gens[i] {
+          #outOfBounds -> cur,
+          g -> mask_flow_record_targets(cur, ast, resolved, binders, fi, g.binders, g.iter),
+        };
+      }.cur;
+      (match fe.guard { #none -> f1, g -> mask_flow_seed_expr(f1, ast, resolved, fi, g) }, cr)
+    },
+    #call(c) -> match resolve_direct_fn(resolved, eid, c.callee) {
+      #none -> (mask_flow_seed_expr(fl, ast, resolved, fi, c.callee), cr),
+      cdef -> match fn_by_def.get(cdef.raw) {
+        #notFound -> (fl, cr),
+        tfi -> {
+          tinfo = fns[tfi] else #outOfBounds -> def_fi;
+          (fl, wire_call_args_rev(cr, ast, resolved, fi, tfi, tinfo, c.args, 0))
+        },
+      },
+    },
+    _ -> (fl, cr),
+  }
+}
+
+/// Computes backward `SpecMask(f)` relevance projections for every user callable in [top_decls] in strictly
+/// iterative `O(|AST| + V + E)` time (`design/05-02 §2.10(1)`).
+///
+/// Mirrors `crates/zed-stage/src/spec/mask.rs::compute_spec_masks`.
+compute_spec_masks(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: StageResolvedView,
+  binders: Map(int, DefId),
+) -> Map(int, SpecMask) {
+  (fns, fn_by_def) = collect_unit_fns(ast, top_decls, resolved, binders);
+  def_fi: FnParamInfo = FnParamInfo(def: DefId(raw: 0), decl: 0, body: -1, param_defs: [], param_names: []);
+  param_index = loop fi {
+    initial .pm: Map(int, int) = Map();
+    while fi < fns.len;
+    info = fns[fi] else #outOfBounds -> def_fi;
+    pm' = loop pi {
+      initial .cur = pm;
+      while pi < info.param_defs.len;
+      pd = info.param_defs[pi] else #outOfBounds -> -1;
+      cur' = if pd >= 0 then cur.set(pack_u32_pair(fi, pd), pi) else cur;
+    }.cur;
+  }.pm;
+  scanned = loop fi {
+    initial .fl = mask_flow_state_new();
+    initial .cr: Map(int, [(int, DefId)]) = Map();
+    while fi < fns.len;
+    (fl1, cr1) = scan_fn_for_mask(ast, resolved, binders, fns, fn_by_def, fi, fl, cr);
+    fl' = fl1;
+    cr' = cr1;
+  };
+  solve_backward_masks(fns, param_index, scanned.fl, scanned.cr)
+}
+
+/// Enqueues unvisited `(fi, def)` pairs into `(wk, vis)`.
+local enqueue_mask_pairs(pairs: [(int, DefId)], wk0: [(int, DefId)], vis0: Map(int, bool)) -> (
+  [(int, DefId)],
+  Map(int, bool),
+) {
+  st = loop j {
+    initial .w = wk0;
+    initial .v = vis0;
+    while j < pairs.len;
+    (cfi, sd) = pairs[j] else #outOfBounds -> (-1, DefId(raw: -1));
+    ck = pack_u32_pair(cfi, sd.raw);
+    if cfi >= 0 && sd.raw >= 0 && !v.contains(ck) {
+      v' = v.set(ck, true);
+      w' = w.push((cfi, sd));
+    };
+  };
+  (st.w, st.v)
+}
+
+/// Backward worklist fixpoint solving exact `SpecMask(f)` across local and inter-procedural call edges.
+local solve_backward_masks(
+  fns: [FnParamInfo],
+  param_index: Map(int, int),
+  fl: MaskFlowState,
+  call_rev: Map(int, [(int, DefId)]),
+) -> Map(int, SpecMask) {
+  def_fi = FnParamInfo(def: DefId(raw: 0), decl: 0, body: -1, param_defs: [], param_names: []);
+  (wk0, vis0) = enqueue_mask_pairs(fl.seeds, [], Map());
+  empty_mp: [[int]] = loop _i {
+    initial .out: [[int]] = [];
+    while _i < fns.len;
+    e: [int] = [];
+    out' = out.push(e);
+  }.out;
+  empty_ds: [DefId] = [];
+  empty_ps: [(int, DefId)] = [];
+  fin = loop {
+    initial wk = wk0;
+    initial vis = vis0;
+    initial .mp = empty_mp;
+    initial pseen: Map(int, bool) = Map();
+    while wk.len > 0;
+    match wk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, (fi, def_id)) -> {
+        fk = pack_u32_pair(fi, def_id.raw);
+        srcs = fl.local_rev.get(fk) else #notFound -> empty_ds;
+        loc_pairs = loop j {
+          initial .ps: [(int, DefId)] = [];
+          while j < srcs.len;
+          ps' = ps.push((fi, srcs[j] else #outOfBounds -> DefId(raw: -1)));
+        }.ps;
+        (w1, v1) = enqueue_mask_pairs(loc_pairs, rest, vis);
+        match param_index.get(fk) {
+          #notFound -> {
+            wk' = w1;
+            vis' = v1;
+          },
+          pi -> {
+            pk = pack_u32_pair(fi, pi);
+            if pseen.contains(pk) {
+              wk' = w1;
+              vis' = v1;
+            } else {
+              pseen' = pseen.set(pk, true);
+              ea: [int] = [];
+              cur_p = (mp[fi] else #outOfBounds -> ea).push(pi);
+              mp' = if fi >= 0 && fi < mp.len then (mp.set(fi, cur_p) else #outOfBounds -> []) else mp;
+              (w2, v2) = enqueue_mask_pairs(call_rev.get(pk) else #notFound -> empty_ps, w1, v1);
+              wk' = w2;
+              vis' = v2;
+            };
+          },
+        };
+      },
+    };
+  };
+  loop fi {
+    initial .out: Map(int, SpecMask) = Map();
+    while fi < fns.len;
+    info = fns[fi] else #outOfBounds -> def_fi;
+    ea: [int] = [];
+    ps = fin.mp[fi] else #outOfBounds -> ea;
+    out' = out.set(info.def.raw, spec_mask_from_indices(info.param_names.len, ps));
+  }.out
+}

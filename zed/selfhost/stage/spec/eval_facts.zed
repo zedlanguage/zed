@@ -1,0 +1,365 @@
+//! Direct live-path effect/fact extraction, prelude external-effect catalog, pure HOF combinator
+//! classification, and constant pattern matching helpers for call-site specialization (`design/05-02 §2.10`).
+//!
+//! Mirrors: crates/zed-stage/src/spec/eval_facts.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.eval_ops.{apply_unary, const_surface_eq, parse_int_const};
+
+import stage.p2_core.check_types.{
+  ExternalEffects,
+  FactSummary,
+  external_effects_join,
+  external_effects_pure,
+  external_effects_reads,
+  external_effects_rw,
+  external_effects_writes,
+  fact_summary_add_facet,
+  fact_summary_add_grant,
+  fact_summary_add_taint,
+};
+
+import stage.spec.crypto.{annots_has};
+
+/// Three-way constant pattern match verdict for specialized `match`/`else` pruning.
+///
+/// Mirrors `PatMatch`.
+type PatMatch = #matchHit | #noMatch | #unknown;
+
+/// Returns `true` when [target] is a primed loop-generation state push (`x'[i] <- v;`) rather than an
+/// external output port push.
+///
+/// Mirrors `is_primed_loop_push`.
+is_primed_loop_push(target: PushTarget, interner: StringInterner) -> bool {
+  has_port = match target.port { #none -> false, _ -> true };
+  if has_port || target.path.len != 1 { false } else {
+    s = target.path[0] else #outOfBounds -> SymId(raw: -1);
+    match interner_resolve(interner, s) {
+      #none -> false,
+      name -> name.byte_len > 0 && (name.byte_at(name.byte_len - 1) else #outOfBounds -> 0) == 39,
+    }
+  }
+}
+
+/// Returns the capability-grant symbol for a non-primed external port push.
+///
+/// Mirrors `push_target_grant`.
+push_target_grant(target: PushTarget) -> SymId | #none {
+  match target.port {
+    #none -> if target.path.len > 0 { target.path[target.path.len - 1] else #outOfBounds -> #none } else {
+      #none
+    },
+    p -> p,
+  }
+}
+
+/// Canonical prelude/built-in external effects matching `zed-check::effects::direct::builtin_call_effects`.
+///
+/// Mirrors `builtin_call_effects`.
+builtin_call_effects(name: Utf8String) -> ExternalEffects = match name {
+  "print" -> external_effects_writes(),
+  "println" -> external_effects_writes(),
+  "eprint" -> external_effects_writes(),
+  "eprintln" -> external_effects_writes(),
+  "write" -> external_effects_writes(),
+  "flush" -> external_effects_writes(),
+  "close" -> external_effects_writes(),
+  "writeFile" -> external_effects_writes(),
+  "deleteFile" -> external_effects_writes(),
+  "removeFile" -> external_effects_writes(),
+  "mkdir" -> external_effects_writes(),
+  "rmdir" -> external_effects_writes(),
+  "renameFile" -> external_effects_writes(),
+  "storeWrite" -> external_effects_writes(),
+  "storeDelete" -> external_effects_writes(),
+  "storeCommit" -> external_effects_writes(),
+  "storeRollback" -> external_effects_writes(),
+  "commit" -> external_effects_writes(),
+  "rollback" -> external_effects_writes(),
+  "now" -> external_effects_reads(),
+  "wallTime" -> external_effects_reads(),
+  "systemZone" -> external_effects_reads(),
+  "rand" -> external_effects_reads(),
+  "random" -> external_effects_reads(),
+  "randomBytes" -> external_effects_reads(),
+  "clock" -> external_effects_reads(),
+  "readFile" -> external_effects_reads(),
+  "readDir" -> external_effects_reads(),
+  "envVar" -> external_effects_reads(),
+  "getEnv" -> external_effects_reads(),
+  "storeRead" -> external_effects_reads(),
+  "storeGet" -> external_effects_reads(),
+  "spawn" -> external_effects_rw(),
+  "run" -> external_effects_rw(),
+  "connect" -> external_effects_rw(),
+  "listen" -> external_effects_rw(),
+  _ -> external_effects_pure(),
+};
+
+/// Returns `true` iff [name] is a pure higher-order collection/combinator built-in.
+///
+/// Mirrors `is_pure_hof_combinator`.
+is_pure_hof_combinator(name: Utf8String) -> bool = match name {
+  "map" -> true,
+  "where" -> true,
+  "filter" -> true,
+  "fold" -> true,
+  "foldl" -> true,
+  "foldr" -> true,
+  "reduce" -> true,
+  "scan" -> true,
+  "flatMap" -> true,
+  "forEach" -> true,
+  "each" -> true,
+  "any" -> true,
+  "all" -> true,
+  "find" -> true,
+  "count" -> true,
+  "sortBy" -> true,
+  "groupBy" -> true,
+  "keyBy" -> true,
+  "rekey" -> true,
+  "remap" -> true,
+  "discard" -> true,
+  "discardTopDown" -> true,
+  "classes" -> true,
+  "zipWith" -> true,
+  _ -> false,
+};
+
+/// Extracts tag symbols from [args], falling back to [fallback] when no symbol argument is present.
+local extract_tag_syms(ast: AstArena, args: [CallArg], fallback: SymId) -> [SymId] {
+  found = loop i {
+    initial .out: [SymId] = [];
+    while i < args.len;
+    out' = match args[i] {
+      #outOfBounds -> out,
+      arg -> match arg.value {
+        #none -> out,
+        v -> match arena_expr(ast, v) {
+          #atom(s) -> out.push(s),
+          #name(s) -> out.push(s),
+          #string(s) -> out.push(s),
+          _ -> out,
+        },
+      },
+    };
+  }.out;
+  if found.len == 0 then [fallback] else found
+}
+
+/// Records a `with facet(args...)` clause into [facts0].
+///
+/// Mirrors `record_with_facet`.
+record_with_facet_summary(
+  ast: AstArena,
+  interner: StringInterner,
+  facet: SymId,
+  args: [CallArg],
+  facts0: FactSummary,
+) -> FactSummary {
+  f1 = fact_summary_add_facet(facts0, facet);
+  match interner_resolve(interner, facet) {
+    "taint" -> {
+      syms = extract_tag_syms(ast, args, facet);
+      loop i {
+        initial .f = f1;
+        while i < syms.len;
+        f' = fact_summary_add_taint(f, syms[i] else #outOfBounds -> facet);
+      }.f
+    },
+    "secret" -> fact_summary_add_taint(f1, facet),
+    "capability" -> {
+      syms = extract_tag_syms(ast, args, facet);
+      loop i {
+        initial .f = f1;
+        while i < syms.len;
+        f' = fact_summary_add_grant(f, syms[i] else #outOfBounds -> facet);
+      }.f
+    },
+    "grants" -> {
+      syms = extract_tag_syms(ast, args, facet);
+      loop i {
+        initial .f = f1;
+        while i < syms.len;
+        f' = fact_summary_add_grant(f, syms[i] else #outOfBounds -> facet);
+      }.f
+    },
+    "cap" -> {
+      syms = extract_tag_syms(ast, args, facet);
+      loop i {
+        initial .f = f1;
+        while i < syms.len;
+        f' = fact_summary_add_grant(f, syms[i] else #outOfBounds -> facet);
+      }.f
+    },
+    "store" -> fact_summary_add_grant(f1, facet),
+    "port" -> fact_summary_add_grant(f1, facet),
+    "foreign" -> fact_summary_add_grant(f1, facet),
+    "inStream" -> fact_summary_add_grant(f1, facet),
+    "outStream" -> fact_summary_add_grant(f1, facet),
+    "pull" -> fact_summary_add_grant(f1, facet),
+    _ -> f1,
+  }
+}
+
+/// Seeds declaration-level annotations (`@sanitizer`, `@foreign`, `@grants`, `@taint`, `@secret`) into
+/// `(direct_effects, direct_facts, is_sanitizer)`.
+///
+/// Mirrors `seed_decl_direct_facts`.
+seed_decl_direct_facts(
+  ast: AstArena,
+  interner: StringInterner,
+  raw_decl: DeclId,
+  eff0: ExternalEffects,
+  facts0: FactSummary,
+) -> (ExternalEffects, FactSummary, bool) {
+  res = loop {
+    initial cur = raw_decl;
+    initial .is_foreign = false;
+    initial .is_pure = false;
+    initial .is_san = false;
+    initial .fsym: SymId | #none = #none;
+    initial .fs = facts0;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(an) -> {
+        if annots_has(an.annots, interner, "sanitizer") {
+          is_san' = true;
+        };
+        step = loop i {
+          initial .fo = is_foreign;
+          initial .pu = is_pure;
+          initial .fsy = fsym;
+          initial .f1 = fs;
+          while i < an.annots.len;
+          s_res: (bool, bool, SymId | #none, FactSummary) = match an.annots[i] {
+            #outOfBounds -> (fo, pu, fsy, f1),
+            a -> match interner_resolve(interner, a.name) {
+              "foreign" -> (true, pu, a.name, f1),
+              "pure" -> (fo, true, fsy, f1),
+              _ -> (fo, pu, fsy, record_with_facet_summary(ast, interner, a.name, a.args, f1)),
+            },
+          };
+          (fo', pu', fsy', f1') = s_res;
+        };
+        is_foreign' = step.fo;
+        is_pure' = step.pu;
+        fsym' = step.fsy;
+        fs' = step.f1;
+        cur' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  if res.is_foreign && !res.is_pure {
+    eff1 = external_effects_join(eff0, external_effects_rw());
+    f1 = res.fs with { effects = external_effects_join(res.fs.effects, external_effects_rw()) };
+    f2 = match res.fsym { #none -> f1, s -> fact_summary_add_grant(f1, s) };
+    (eff1, f2, res.is_san)
+  } else { (eff0, res.fs, res.is_san) }
+}
+
+/// Matches an integer literal pattern `(text, neg)` against [val].
+local match_int_pat_const(
+  interner: StringInterner,
+  text: SymId,
+  neg: bool,
+  val: ConstVal | #none,
+) -> PatMatch = match val {
+  #none -> #unknown,
+  v -> match parse_int_const(interner, text) {
+    #err(_) -> #unknown,
+    #ok(pv0) -> match if neg then apply_unary(#neg, pv0) else #ok(pv0) {
+      #err(_) -> #unknown,
+      #ok(pv) -> if const_surface_eq(v, pv) then #matchHit else #noMatch,
+    },
+  },
+};
+
+/// Matches an atom literal pattern `(name, fields_len, ordered_len)` against [val].
+local match_atom_pat_const(
+  pa_name: SymId,
+  fields_len: int,
+  ordered_len: int,
+  val: ConstVal | #none,
+) -> PatMatch = match val {
+  #none -> #unknown,
+  #atom(tag) -> if tag.raw == pa_name.raw {
+    if fields_len == 0 && ordered_len == 0 then #matchHit else #unknown
+  } else { #noMatch },
+  _ -> #noMatch,
+};
+
+/// Iteratively matches constant value [val] against AST pattern [root_pat].
+///
+/// Mirrors `crates/zed-stage/src/spec/eval_facts.rs::match_pat_const`.
+match_pat_const(ast: AstArena, interner: StringInterner, root_pat: PatId, val: ConstVal | #none) -> PatMatch {
+  res = loop {
+    initial stk: [PatId] = [root_pat];
+    initial .hit = false;
+    initial .saw_unk = false;
+    while stk.len > 0 && !hit;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, pid) -> match arena_pat(ast, pid) {
+        #wild -> {
+          hit' = true;
+          stk' = [];
+        },
+        #name(_) -> {
+          hit' = true;
+          stk' = [];
+        },
+        #or(alts) -> {
+          stk' = rest.concat(alts);
+        },
+        #bool(b) -> {
+          stk' = rest;
+          (hit', saw_unk') = match val {
+            #none -> (hit, true),
+            #bool(vb) -> (if vb == b then true else hit, saw_unk),
+            _ -> (hit, saw_unk),
+          };
+        },
+        #int(pi) -> {
+          stk' = rest;
+          (hit', saw_unk') = match match_int_pat_const(interner, pi.text, pi.neg, val) {
+            #matchHit -> (true, saw_unk),
+            #unknown -> (hit, true),
+            #noMatch -> (hit, saw_unk),
+          };
+        },
+        #atom(pa) -> {
+          stk' = rest;
+          (hit', saw_unk') = match match_atom_pat_const(pa.name, pa.fields.len, pa.ordered.len, val) {
+            #matchHit -> (true, saw_unk),
+            #unknown -> (hit, true),
+            #noMatch -> (hit, saw_unk),
+          };
+        },
+        _ -> {
+          stk' = rest;
+          saw_unk' = true;
+        },
+      },
+    };
+  };
+  if res.hit then #matchHit else if res.saw_unk then #unknown else #noMatch
+}

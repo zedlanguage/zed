@@ -1,0 +1,150 @@
+//! Core types for multi-layer `Check <-> mix <-> Spec <-> FactWave` interleaved orchestration, disjoint ready
+//! `Once`-cone batching, and deterministic `DynamicDemand` waiters (`design/05-02 §2.1–§2.10`).
+//!
+//! Mirrors: crates/zed-stage/src/interleave.rs 1-to-1 in pure `SyntaxMode::DotAssign`. Kept free of child
+//! submodule imports so `interleave.{cone_batch,waiter_ops,waiter,residual_query,driver}` form a strict DAG.
+
+import hash.digest.{Digest};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.p2_core.dag_types.{CompileNodeId, EdgeKind};
+
+import stage.pe_barrier.{ScheduleMetrics};
+
+/// Domain-separation tag string for canonical [InterleaveScheduleMetrics] digests.
+///
+/// Mirrors `DOM_INTERLEAVE_DAG_V1`.
+///
+/// ## Returns
+/// `"zed.stage.interleave_dag.v1"`.
+dom_interleave_dag_v1() -> Utf8String = "zed.stage.interleave_dag.v1";
+
+/// Dynamic dependency request emitted when a `#once` node discovers an unscheduled upstream dependency.
+///
+/// Mirrors `DynamicDemandReq`.
+///
+/// ## Fields
+/// - [target]: Upstream fact node whose settlement is required before resuming.
+/// - [promote_target_to_pe]: When `true`, promotes [target] and its pure reverse cone to PE.
+/// - [edge_kind]: Directed edge classification added from `target -> requester`.
+struct DynamicDemandReq { target: CompileNodeId, promote_target_to_pe: bool, edge_kind: EdgeKind }
+
+/// Constructs a standard `#dynamicDemand` request without PE promotion.
+///
+/// Mirrors `DynamicDemandReq::demand`.
+///
+/// ## Params
+/// - [target]: Upstream fact node.
+///
+/// ## Returns
+/// [DynamicDemandReq] with `promote_target_to_pe = false`.
+dynamic_demand_req(target: CompileNodeId) -> DynamicDemandReq = DynamicDemandReq(
+  target:,
+  promote_target_to_pe: false,
+  edge_kind: #dynamicDemand,
+);
+
+/// Constructs a PE-promoting `#peOutcome` demand request.
+///
+/// Mirrors `DynamicDemandReq::demand_pe`.
+///
+/// ## Params
+/// - [target]: Upstream fact node to promote.
+///
+/// ## Returns
+/// [DynamicDemandReq] with `promote_target_to_pe = true`.
+dynamic_demand_pe(target: CompileNodeId) -> DynamicDemandReq = DynamicDemandReq(
+  target:,
+  promote_target_to_pe: true,
+  edge_kind: #peOutcome,
+);
+
+/// Payload for `#pruneArms` inside [InterleaveOutcome].
+///
+/// ## Fields
+/// - [guard_const]: Settled guard constant or `#none`.
+/// - [pruned]: Dead branch root node IDs to mark `#pruned`.
+struct InterleavePruneArms { guard_const: ConstVal | #none, pruned: [CompileNodeId] }
+
+/// Pure outcome produced by evaluating one ready `#once` node inside a disjoint frontier batch.
+///
+/// Mirrors `InterleaveOutcome`.
+///
+/// ## Variants
+/// - [#settledDynamic]: Settled with static types/domains only.
+/// - [#settledStatic]: Settled with a concrete compile-time constant.
+/// - [#residualized]: PE declined; types remain valid.
+/// - [#promoteToPe]: Promote this node into `ready_pe_q`.
+/// - [#pruneArms]: Guard decision pruned dead branch root(s).
+/// - [#yieldDynamicDemand]: Worker yields cleanly onto deterministic waiter lists.
+/// - [#poisoned]: Fatal failure poisoning the forward cone.
+type InterleaveOutcome = #settledDynamic
+  | #settledStatic(ConstVal)
+  | #residualized
+  | #promoteToPe
+  | #pruneArms(InterleavePruneArms)
+  | #yieldDynamicDemand([DynamicDemandReq])
+  | #poisoned;
+
+/// Canonical deterministic identity `(unit_id, def_id, node_id)` used to order ready batches and merge
+/// results identically across `1` and `N` workers (`design/05-02 §2.9(2)`).
+///
+/// Mirrors `CanonicalNodeKey`.
+///
+/// ## Fields
+/// - [unit_id]: Stable compilation-unit identifier (`0` for single-unit DAGs).
+/// - [def_id]: Stable definition/declaration discriminant within the unit.
+/// - [node_id]: Compact dense node handle inside `CompileDag`.
+struct CanonicalNodeKey { unit_id: int, def_id: int, node_id: CompileNodeId }
+
+/// One ready disjoint `#once` work item scheduled inside a batch.
+///
+/// Mirrors `ReadyConeItem`.
+///
+/// ## Fields
+/// - [key]: Canonical `(unit_id, def_id, node_id)` merge identity.
+/// - [rank]: Condensed topological rank at scheduling time.
+/// - [is_pe]: `true` when popped from `ready_pe_q`; `false` when from `ready_check_q`.
+struct ReadyConeItem { key: CanonicalNodeKey, rank: int, is_pe: bool }
+
+/// One frontier batch of mutually independent ready `#once` nodes sorted by [CanonicalNodeKey].
+///
+/// Mirrors `DisjointOnceBatch`.
+///
+/// ## Fields
+/// - [is_pe_batch]: `true` for a `ready_pe_q` batch; `false` for a PE-quiescent check batch.
+/// - [items]: Disjoint ready items in strict ascending [CanonicalNodeKey] order.
+struct DisjointOnceBatch { is_pe_batch: bool, items: [ReadyConeItem] }
+
+/// Telemetry and canonical commitment produced by `InterleaveDagScheduler`.
+///
+/// Mirrors `InterleaveScheduleMetrics`.
+///
+/// ## Fields
+/// - [base]: Core zero-duplication scheduler metrics (`max_check_executions <= 1`).
+/// - [batches_run]: Total disjoint `#once` batches executed.
+/// - [pe_batches_run]: Number of `ready_pe_q` batches executed.
+/// - [check_batches_run]: Number of PE-quiescent check batches executed.
+/// - [max_parallel_batch_width]: Maximum batch width observed.
+/// - [iterable_sccs_solved]: Purely `#iterable` SCCs solved via Bourdoncle WTO.
+/// - [dynamic_demands_added]: Number of `DynamicDemand` edges added monotonically.
+/// - [waiter_registrations]: Waiter registrations recorded.
+/// - [waiter_wakeups]: Waiter wakeups delivered upon settlement.
+/// - [promotions_to_pe]: Unsettled nodes promoted via reverse `Check -> PE` cones.
+/// - [work_steps]: Explicit work units charged against `StageLimits.work_limit`.
+/// - [canonical_digest]: Canonical BLAKE3 digest over settled node states and cycle witnesses.
+struct InterleaveScheduleMetrics {
+  base: ScheduleMetrics,
+  batches_run: int,
+  pe_batches_run: int,
+  check_batches_run: int,
+  max_parallel_batch_width: int,
+  iterable_sccs_solved: int,
+  dynamic_demands_added: int,
+  waiter_registrations: int,
+  waiter_wakeups: int,
+  promotions_to_pe: int,
+  work_steps: int,
+  canonical_digest: Digest,
+}

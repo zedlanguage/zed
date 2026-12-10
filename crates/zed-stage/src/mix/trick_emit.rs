@@ -17,7 +17,7 @@ use zed_zir::{
 use crate::bta::FiniteDomainTrick;
 use crate::mix::engine::{MixEngine, MixRegionWork, MixWorkItem, NODE_ARENA_BYTES};
 use crate::mix::structured::{StructuredFinish, static_gamma_branch_index};
-use crate::residual::const_to_edge_fact;
+use crate::residual::{const_to_edge_fact, folded_const_edge_fact};
 
 /// Consumer operation specialized inside each arm of a Jones's Trick dispatch.
 pub(crate) enum TrickTarget {
@@ -448,7 +448,7 @@ impl MixEngine<'_> {
             if !self.budget.limit_hit {
                 self.stats.folded_values += 1;
                 if set_region_results {
-                    let fact = const_to_edge_fact(&value);
+                    let fact = folded_const_edge_fact(&value, self.src.edge_fact(old_outs[0]));
                     let rc = self.builder.emit_const(arm_region, value, fact, span);
                     let (_, nv) = self.latch_zir(rc, (NodeId(0), ValueId(0)));
                     out_val = Some(nv);

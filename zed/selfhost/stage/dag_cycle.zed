@@ -1,0 +1,455 @@
+//! Linear-time shortest-cycle witness extraction for waiting `Once` SCCs and initial degree / PE-dirty
+//! propagation for [CompileDag].
+//!
+//! Mirrors: crates/zed-stage/src/dag_cycle.rs 1-to-1 in pure `SyntaxMode::DotAssign`. Uses `ds.graph`,
+//! `ds.scc.tarjan_scc`, and generational BFS scratch arrays so total work and space are strictly `O(V + E)`.
+
+import ds.graph.{
+  DiGraph,
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+  digraph_node_count,
+  digraph_successors,
+};
+
+import ds.id as dsid;
+
+import ds.scc.{tarjan_scc};
+
+import zir.arr.{get_bool, get_int};
+
+import stage.p2_core.arr.{HeapItem, sort_heap_items};
+
+import stage.p2_core.dag_types.{
+  CompileDag,
+  CompileNodeId,
+  CycleWitness,
+  DagAnalysis,
+  DagEdge,
+  compile_dag_incoming,
+  compile_dag_len,
+  compile_dag_node,
+  compile_dag_outgoing,
+  compile_node_kind_class,
+  compile_node_kind_is_initial_pe,
+};
+
+/// Generational BFS scratch workspace reused across waiting SCCs in `O(V + E)` total time.
+///
+/// ## Fields
+/// - [parent]: Parent vertex table (`-1` means no parent).
+/// - [visit_gen]: Generational visit epoch per local vertex.
+/// - [cur_gen]: Active BFS generation counter.
+local struct BfsScratch { parent: [int], visit_gen: [int], cur_gen: int }
+
+/// Result of extracting the waiting-only induced subgraph from a [CompileDag].
+local struct WaitingSubgraph { wait_nodes: [CompileNodeId], to_local: [int], graph: DiGraph }
+
+/// Constructs the induced subgraph of waiting vertices (`waiting[i] == true`) in `O(V + E)`.
+local build_waiting_subgraph(dag: CompileDag, waiting: [bool]) -> WaitingSubgraph {
+  n = compile_dag_len(dag);
+  mapped = loop i {
+    initial .wn: [CompileNodeId] = [];
+    initial .tl = dsid.fill_ints(n, -1);
+    while i < n;
+    if get_bool(waiting, i, false) {
+      loc = wn.len;
+      wn' = wn.push(CompileNodeId(raw: i));
+      tl' = dsid.set_int(tl, i, loc);
+    };
+  };
+  gb = loop u_loc {
+    initial .b = digraph_builder_with_nodes(mapped.wn.len);
+    while u_loc < mapped.wn.len;
+    u_glob = mapped.wn[u_loc] else #outOfBounds -> CompileNodeId(raw: 0);
+    outs = compile_dag_outgoing(dag, u_glob);
+    b' = loop k {
+      initial .cur = b;
+      while k < outs.len;
+      e = outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep);
+      v_loc = get_int(mapped.tl, e.target.raw, -1);
+      cur' = if v_loc >= 0 then digraph_builder_add_edge(
+        cur,
+        dsid.node_id(u_loc),
+        dsid.node_id(v_loc),
+      ) else cur;
+    }.cur;
+  }.b;
+  WaitingSubgraph(wait_nodes: mapped.wn, to_local: mapped.tl, graph: digraph_builder_build(gb))
+}
+
+/// Reconstructs the shortest cycle `[start, ..., end, start]` from parent pointers.
+local reconstruct_cycle(start: int, end: int, parent: [int], wait_nodes: [CompileNodeId]) -> [CompileNodeId] {
+  start_id = wait_nodes[start] else #outOfBounds -> CompileNodeId(raw: 0);
+  end_id = wait_nodes[end] else #outOfBounds -> CompileNodeId(raw: 0);
+  rev = loop {
+    initial .acc: [CompileNodeId] = [start_id, end_id];
+    initial cur = end;
+    initial done = false;
+    while !done;
+    p = get_int(parent, cur, -1);
+    if p < 0 {
+      done' = true;
+    } else {
+      acc' = acc.push(wait_nodes[p] else #outOfBounds -> CompileNodeId(raw: 0));
+      if p == start {
+        done' = true;
+      } else {
+        cur' = p;
+      };
+    };
+  }.acc;
+  loop {
+    initial i = rev.len - 1;
+    initial .out: [CompileNodeId] = [];
+    while i >= 0;
+    out' = out.push(rev[i] else #outOfBounds -> CompileNodeId(raw: 0));
+    i' = i - 1;
+  }.out
+}
+
+/// Runs generational BFS from [start] inside SCC [comp_id] to find the shortest cycle returning to [start].
+local shortest_cycle_bfs(
+  g: DiGraph,
+  start: int,
+  comp_id: int,
+  component_of: [int],
+  wait_nodes: [CompileNodeId],
+  scratch0: BfsScratch,
+) -> (BfsScratch, [CompileNodeId] | #none) {
+  epoch = scratch0.cur_gen + 1;
+  succ0 = digraph_successors(g, dsid.node_id(start));
+  seeded = loop k {
+    initial .vg = scratch0.visit_gen;
+    initial .par = scratch0.parent;
+    initial .q: [int] = [];
+    initial .self_hit = false;
+    while k < succ0.len && !self_hit;
+    s = (succ0[k] else #outOfBounds -> dsid.node_id(-1)).raw;
+    if get_int(component_of, s, -1) == comp_id {
+      if s == start {
+        self_hit' = true;
+      } else if get_int(vg, s, 0) != epoch {
+        vg' = dsid.set_int(vg, s, epoch);
+        par' = dsid.set_int(par, s, start);
+        q' = q.push(s);
+      };
+    };
+  };
+  if seeded.self_hit {
+    s_id = wait_nodes[start] else #outOfBounds -> CompileNodeId(raw: 0);
+    (BfsScratch(parent: seeded.par, visit_gen: seeded.vg, cur_gen: epoch), [s_id, s_id])
+  } else {
+    bfs = loop {
+      initial head = 0;
+      initial q = seeded.q;
+      initial .vg = seeded.vg;
+      initial .par = seeded.par;
+      initial .found_end = -1;
+      while head < q.len && found_end < 0;
+      u = get_int(q, head, 0);
+      head' = head + 1;
+      succs = digraph_successors(g, dsid.node_id(u));
+      step = loop k {
+        initial .vg1 = vg;
+        initial .par1 = par;
+        initial .q1 = q;
+        initial .end1 = -1;
+        while k < succs.len && end1 < 0;
+        v = (succs[k] else #outOfBounds -> dsid.node_id(-1)).raw;
+        if get_int(component_of, v, -1) == comp_id {
+          if v == start {
+            end1' = u;
+          } else if get_int(vg1, v, 0) != epoch {
+            vg1' = dsid.set_int(vg1, v, epoch);
+            par1' = dsid.set_int(par1, v, u);
+            q1' = q1.push(v);
+          };
+        };
+      };
+      vg' = step.vg1;
+      par' = step.par1;
+      q' = step.q1;
+      if step.end1 >= 0 {
+        found_end' = step.end1;
+      };
+    };
+    sc1 = BfsScratch(parent: bfs.par, visit_gen: bfs.vg, cur_gen: epoch);
+    if bfs.found_end >= 0 { (sc1, reconstruct_cycle(start, bfs.found_end, bfs.par, wait_nodes)) } else {
+      (sc1, #none)
+    }
+  }
+}
+
+/// Picks the canonically smallest `#once` (or PE-edge-bearing) local anchor inside waiting SCC [comp].
+local pick_scc_anchor(
+  dag: CompileDag,
+  comp: [dsid.NodeId],
+  comp_id: int,
+  component_of: [int],
+  wait_nodes: [CompileNodeId],
+  to_local: [int],
+) -> int {
+  once_min = loop k {
+    initial .best = -1;
+    while k < comp.len;
+    loc = (comp[k] else #outOfBounds -> dsid.node_id(0)).raw;
+    glob = wait_nodes[loc] else #outOfBounds -> CompileNodeId(raw: -1);
+    is_once = match compile_dag_node(dag, glob) {
+      #none -> false,
+      nd -> compile_node_kind_class(nd.kind) == #once,
+    };
+    if is_once && (best < 0 || loc < best) {
+      best' = loc;
+    };
+  }.best;
+  if once_min >= 0 { once_min } else {
+    loop k {
+      initial .best = -1;
+      while k < comp.len;
+      loc = (comp[k] else #outOfBounds -> dsid.node_id(0)).raw;
+      glob = wait_nodes[loc] else #outOfBounds -> CompileNodeId(raw: -1);
+      outs = compile_dag_outgoing(dag, glob);
+      has_pe = loop j {
+        initial .hit = false;
+        while j < outs.len && !hit;
+        e = outs[j] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep);
+        is_pe_k = e.kind == #pePrecondition || e.kind == #peOutcome;
+        v_loc = get_int(to_local, e.target.raw, -1);
+        if is_pe_k && v_loc >= 0 && get_int(component_of, v_loc, -1) == comp_id {
+          hit' = true;
+        };
+      }.hit;
+      if has_pe && (best < 0 || loc < best) {
+        best' = loc;
+      };
+    }.best
+  }
+}
+
+/// Returns `true` iff any vertex in [comp] has an incoming waiting edge from another SCC.
+local scc_has_external_waiting_pred(
+  dag: CompileDag,
+  comp: [dsid.NodeId],
+  comp_id: int,
+  component_of: [int],
+  wait_nodes: [CompileNodeId],
+  to_local: [int],
+) -> bool {
+  loop k {
+    initial .ext = false;
+    while k < comp.len && !ext;
+    loc = (comp[k] else #outOfBounds -> dsid.node_id(0)).raw;
+    glob = wait_nodes[loc] else #outOfBounds -> CompileNodeId(raw: -1);
+    ins = compile_dag_incoming(dag, glob);
+    hit = loop j {
+      initial .h = false;
+      while j < ins.len && !h;
+      e = ins[j] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep);
+      p_loc = get_int(to_local, e.target.raw, -1);
+      if p_loc >= 0 && get_int(component_of, p_loc, -1) != comp_id {
+        h' = true;
+      };
+    }.h;
+    if hit {
+      ext' = true;
+    };
+  }.ext
+}
+
+/// Isolates every bottom waiting SCC containing at least one `#once` node (or PE edge) via `tarjan_scc` and
+/// extracts a deterministic shortest-cycle BFS witness anchored at the smallest `#once` vertex.
+///
+/// Mirrors `crates/zed-stage/src/dag_cycle.rs::extract_once_cycle_witnesses`.
+///
+/// ## Params
+/// - [dag]: Fact-level compilation DAG.
+/// - [waiting]: Dense boolean flag array (`waiting[i] == true` iff node `i` is unsettled).
+///
+/// ## Returns
+/// Deterministically sorted `[CycleWitness]` ordered by ascending `once_node.raw`.
+extract_once_cycle_witnesses(dag: CompileDag, waiting: [bool]) -> [CycleWitness] {
+  sub = build_waiting_subgraph(dag, waiting);
+  if sub.wait_nodes.len == 0 { [] } else {
+    scc = tarjan_scc(sub.graph);
+    gn = digraph_node_count(sub.graph);
+    sc0 = BfsScratch(parent: dsid.fill_ints(gn, -1), visit_gen: dsid.fill_ints(gn, 0), cur_gen: 0);
+    st = loop ci {
+      initial .scratch = sc0;
+      initial .ws: [CycleWitness] = [];
+      while ci < scc.components.len;
+      empty_c: [dsid.NodeId] = [];
+      comp = scc.components[ci] else #outOfBounds -> empty_c;
+      if comp.len > 0 {
+        first_loc = (comp[0] else #outOfBounds -> dsid.node_id(0)).raw;
+        comp_id = get_int(scc.component_of, first_loc, -1);
+        no_wait = !scc_has_external_waiting_pred(
+          dag,
+          comp,
+          comp_id,
+          scc.component_of,
+          sub.wait_nodes,
+          sub.to_local,
+        );
+        if no_wait {
+          anchor = pick_scc_anchor(dag, comp, comp_id, scc.component_of, sub.wait_nodes, sub.to_local);
+          if anchor >= 0 {
+            (sc1, path_opt) = shortest_cycle_bfs(
+              sub.graph,
+              anchor,
+              comp_id,
+              scc.component_of,
+              sub.wait_nodes,
+              scratch,
+            );
+            scratch' = sc1;
+            has_p = match path_opt { #none -> false, _ -> true };
+            if has_p {
+              path = match path_opt { #none -> [], p -> p };
+              once_node = sub.wait_nodes[anchor] else #outOfBounds -> CompileNodeId(raw: 0);
+              ws' = ws.push(CycleWitness(once_node:, cycle_nodes: path));
+            };
+          };
+        };
+      };
+    };
+    sort_cycle_witnesses(st.ws)
+  }
+}
+
+/// Sorts [ws] in ascending `once_node.raw` order in `O(n log n)`.
+local sort_cycle_witnesses(ws: [CycleWitness]) -> [CycleWitness] {
+  if ws.len <= 1 { ws } else {
+    keys = loop i {
+      initial .ks: [HeapItem] = [];
+      while i < ws.len;
+      w = ws[i] else #outOfBounds -> CycleWitness(once_node: CompileNodeId(raw: 0), cycle_nodes: []);
+      ks' = ks.push(HeapItem(key0: w.once_node.raw, key1: i, key2: 0, node: i));
+    }.ks;
+    sorted = sort_heap_items(keys);
+    loop i {
+      initial .out: [CycleWitness] = [];
+      while i < sorted.len;
+      it = sorted[i] else #outOfBounds -> HeapItem(key0: 0, key1: 0, key2: 0, node: 0);
+      out' = out.push(
+        ws[it.node] else #outOfBounds -> CycleWitness(once_node: CompileNodeId(raw: 0), cycle_nodes: []),
+      );
+    }.out
+  }
+}
+
+/// Computes initial `(unresolved_deps, is_pe_node)` vectors for [dag] given [analysis] in `O(V + E)`.
+///
+/// Mirrors `crates/zed-stage/src/dag_cycle.rs::compute_initial_degrees`.
+///
+/// ## Params
+/// - [dag]: Compilation DAG.
+/// - [analysis]: Condensed SCC and rank analysis.
+///
+/// ## Returns
+/// Pair `(unresolved_deps, is_pe_node)`.
+compute_initial_degrees(dag: CompileDag, analysis: DagAnalysis) -> ([int], [bool]) {
+  n = compile_dag_len(dag);
+  res = loop i {
+    initial .unres = dsid.fill_ints(n, 0);
+    initial .is_pe = dsid.fill_bools(n, false);
+    while i < n;
+    id = CompileNodeId(raw: i);
+    pe_flag = match compile_dag_node(dag, id) {
+      #none -> false,
+      nd -> compile_node_kind_is_initial_pe(nd.kind),
+    };
+    is_pe' = dsid.set_bool(is_pe, i, pe_flag);
+    my_scc = get_int(analysis.node_iterable_scc, i, -1);
+    ins = compile_dag_incoming(dag, id);
+    deg = loop k {
+      initial .c = 0;
+      while k < ins.len;
+      e = ins[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep);
+      pred_scc = get_int(analysis.node_iterable_scc, e.target.raw, -1);
+      if !(my_scc >= 0 && my_scc == pred_scc) {
+        c' = c + 1;
+      };
+    }.c;
+    unres' = dsid.set_int(unres, i, deg);
+  };
+  (res.unres, res.is_pe)
+}
+
+/// Propagates initial `(pe_dirty_preds, contam_propagated)` forward in topological order in
+/// `O((V + E) log V)`.
+///
+/// Mirrors `crates/zed-stage/src/dag_cycle.rs::propagate_initial_pe_dirty`.
+///
+/// ## Params
+/// - [dag]: Compilation DAG.
+/// - [analysis]: Condensed topological ranks and iterable SCCs.
+/// - [is_pe]: Initial PE node flags.
+///
+/// ## Returns
+/// Pair `(pe_dirty_preds, contam_propagated)`.
+propagate_initial_pe_dirty(dag: CompileDag, analysis: DagAnalysis, is_pe: [bool]) -> ([int], [bool]) {
+  n = compile_dag_len(dag);
+  items = loop i {
+    initial .out: [HeapItem] = [];
+    while i < n;
+    out' = out.push(HeapItem(key0: get_int(analysis.topo_rank, i, 0), key1: i, key2: 0, node: i));
+  }.out;
+  order = sort_heap_items(items);
+  res = loop k {
+    initial .dirty = dsid.fill_ints(n, 0);
+    initial .contam = dsid.fill_bools(n, false);
+    initial scc_done = dsid.fill_bools(analysis.iterable_sccs.len, false);
+    while k < order.len;
+    u = (order[k] else #outOfBounds -> HeapItem(key0: 0, key1: 0, key2: 0, node: 0)).node;
+    si = get_int(analysis.node_iterable_scc, u, -1);
+    if si >= 0 {
+      if !get_bool(scc_done, si, true) {
+        scc_done' = dsid.set_bool(scc_done, si, true);
+        empty_ms: [CompileNodeId] = [];
+        ms = analysis.iterable_sccs[si] else #outOfBounds -> empty_ms;
+        any_d = loop j {
+          initial .hit = false;
+          while j < ms.len && !hit;
+          m = (ms[j] else #outOfBounds -> CompileNodeId(raw: 0)).raw;
+          if get_bool(is_pe, m, false) || get_int(dirty, m, 0) > 0 {
+            hit' = true;
+          };
+        }.hit;
+        if any_d {
+          upd = loop j {
+            initial .d1 = dirty;
+            initial .c1 = contam;
+            while j < ms.len;
+            m_id = ms[j] else #outOfBounds -> CompileNodeId(raw: 0);
+            c1' = dsid.set_bool(c1, m_id.raw, true);
+            outs = compile_dag_outgoing(dag, m_id);
+            d1' = loop t {
+              initial .dd = d1;
+              while t < outs.len;
+              e = outs[t] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep);
+              v = e.target.raw;
+              if get_int(analysis.node_iterable_scc, v, -1) != si {
+                dd' = dsid.set_int(dd, v, get_int(dd, v, 0) + 1);
+              };
+            }.dd;
+          };
+          dirty' = upd.d1;
+          contam' = upd.c1;
+        };
+      };
+    } else if get_bool(is_pe, u, false) || get_int(dirty, u, 0) > 0 {
+      contam' = dsid.set_bool(contam, u, true);
+      outs = compile_dag_outgoing(dag, CompileNodeId(raw: u));
+      dirty' = loop t {
+        initial .dd = dirty;
+        while t < outs.len;
+        e = outs[t] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep);
+        v = e.target.raw;
+        dd' = dsid.set_int(dd, v, get_int(dd, v, 0) + 1);
+      }.dd;
+    };
+  };
+  (res.dirty, res.contam)
+}

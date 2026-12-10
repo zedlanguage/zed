@@ -1,0 +1,465 @@
+//! Strictly iterative `O(V + E)` emission of the compact deduplicated [ResidualZir] module and
+//! [DeduplicatedSpecUnit] from a settled [DedupPlan].
+//!
+//! Mirrors: crates/zed-stage/src/spec_dedup/emit.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id as dsid;
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import zir.arr.{OptInt, get_int};
+
+import zir.builder.{
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_push_remap_unchecked,
+  builder_record_cryptosafe,
+  builder_record_intrinsic,
+  builder_set_entry,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_load_param,
+  builder_emit_port_call,
+  builder_emit_prim,
+  builder_emit_return,
+};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs, zir_node_span};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ApplyTarget, NodeKind};
+
+import zir.tree_shake.types.{TreeShakeStats};
+
+import zir.validate.{validate_module};
+
+import stage.p2_core.limits.{StageError};
+
+import stage.residual.{ResidualZir, plan_and_verify_rc};
+
+import stage.residual_topo.{module_topo_deps_build, param_specs_for};
+
+import stage.spec_dedup.{CanonicalSpecId, DeduplicatedSpecUnit, canonical_spec_id_key};
+
+import stage.spec_dedup.emit_copy.{
+  CompactEmitter,
+  CopyRegion,
+  em_finish_structured,
+  em_latch_err,
+  em_map_vals,
+  em_push_region_copy,
+  em_record_outs,
+  em_step_structured,
+};
+
+import stage.spec_dedup.fold.{CandidateOutput};
+
+import stage.spec_dedup.hash_plan.{DedupPlan};
+
+import stage.spec_dedup.meta.{SpecDedupInput, remap_and_attach_keypath};
+
+/// Constructs identity [TreeShakeStats] for an emitted deduplicated module.
+local identity_shake_stats(func_count: int) -> TreeShakeStats {
+  remap = loop fid {
+    initial .out: [OptInt] = [];
+    while fid < func_count;
+    out' = out.push(#some(fid));
+  }.out;
+  TreeShakeStats(
+    funcs_before: func_count,
+    funcs_after: func_count,
+    funcs_removed: 0,
+    regions_removed: 0,
+    nodes_removed: 0,
+    func_remap: remap,
+  )
+}
+
+/// Interns a collision-free name `<base>__spec_<attempt>` in [interner0].
+local intern_unique_spec_name(
+  interner0: StringInterner,
+  base_sym: SymId,
+  shared_idx: int,
+  used0: Map(int, bool),
+) -> (StringInterner, SymId, Map(int, bool)) {
+  base_name = match interner_resolve(interner0, base_sym) { #none -> "fn", s -> s };
+  res = loop {
+    initial .it = interner0;
+    initial .used = used0;
+    initial attempt = shared_idx;
+    initial .chosen = base_sym;
+    initial done = false;
+    while !done;
+    (it1, cand) = interner_intern(it, base_name ++ "__spec_" ++ dsid.int_to_str(attempt));
+    it' = it1;
+    if !used.contains(cand.raw) {
+      used' = used.set(cand.raw, true);
+      chosen' = cand;
+      done' = true;
+    } else {
+      attempt' = attempt + 1;
+    };
+  };
+  (res.it, res.chosen, res.used)
+}
+
+/// Finishes copying one region frame [cr] on [em0].
+local finish_copy_region(em0: CompactEmitter, cr: CopyRegion) -> CompactEmitter {
+  match em0.src.regions[cr.src_rid] {
+    #outOfBounds -> em0,
+    old_reg -> {
+      (em1, results) = em_map_vals(em0, old_reg.results);
+      match builder_set_region_results(em1.builder, cr.dst_rid, results) {
+        #err(e) -> em_latch_err(em1, e),
+        b1 -> match cr.return_span {
+          #none -> em1 with { builder = b1 },
+          ret_sp -> match builder_emit_return(b1, cr.dst_rid, results, ret_sp) {
+            #err(e) -> em_latch_err(em1 with { builder = b1 }, e),
+            (b2, _) -> em1 with { builder = b2 },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Copies one leaf RVSDG node inside [cr].
+local step_copy_leaf(
+  em0: CompactEmitter,
+  cr: CopyRegion,
+  nid: NodeId,
+  kind: NodeKind,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (CompactEmitter, CopyRegion) {
+  match kind {
+    #constVal(cid) -> match zir_const_val(em0.src, cid) {
+      #none -> (em0, cr),
+      #some(cv) -> {
+        f0 = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+        em1 = match builder_emit_const(em0.builder, cr.dst_rid, cv, f0, span) {
+          #err(e) -> em_latch_err(em0, e),
+          (b1, nn, no) -> em_record_outs(em0 with { builder = b1 }, nid, nn, old_outs, [no]),
+        };
+        (em1, cr)
+      },
+    },
+    #loadParam(idx) -> {
+      f0 = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+      em1 = match builder_emit_load_param(em0.builder, cr.dst_rid, idx, f0, span) {
+        #err(e) -> em_latch_err(em0, e),
+        (b1, nn, no) -> em_record_outs(em0 with { builder = b1 }, nid, nn, old_outs, [no]),
+      };
+      (em1, cr)
+    },
+    #returnNode -> (em0, cr with { return_span = span }),
+    #prim(op) -> {
+      (em1, new_ins) = em_map_vals(em0, old_ins);
+      f0 = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+      em2 = match builder_emit_prim(em1.builder, cr.dst_rid, op, new_ins, f0, span) {
+        #err(e) -> em_latch_err(em1, e),
+        (b1, nn, no) -> em_record_outs(em1 with { builder = b1 }, nid, nn, old_outs, [no]),
+      };
+      (em2, cr)
+    },
+    #apply(tgt) -> {
+      (em1, new_ins) = em_map_vals(em0, old_ins);
+      ntgt: ApplyTarget = match tgt {
+        #direct(fid) -> #direct(get_int(em1.cand_to_final_fid, fid, fid)),
+        #indirect -> #indirect,
+      };
+      em2 = match builder_emit_apply(em1.builder, cr.dst_rid, ntgt, new_ins, out_facts, span) {
+        #err(e) -> em_latch_err(em1, e),
+        (b1, nn, outs) -> em_record_outs(em1 with { builder = b1 }, nid, nn, old_outs, outs),
+      };
+      (em2, cr)
+    },
+    #portCall(port, op) -> {
+      (em1, new_ins) = em_map_vals(em0, old_ins);
+      em2 = match builder_emit_port_call(em1.builder, cr.dst_rid, port, op, new_ins, out_facts, span) {
+        #err(e) -> em_latch_err(em1, e),
+        (b1, nn, outs) -> em_record_outs(em1 with { builder = b1 }, nid, nn, old_outs, outs),
+      };
+      (em2, cr)
+    },
+    _ -> (em0, cr),
+  }
+}
+
+/// Drains `em.stack` iteratively until empty.
+local drain_copy_stack(em0: CompactEmitter) -> CompactEmitter {
+  loop {
+    initial .em = em0;
+    while em.stack.len > 0 && match em.first_err { #none -> true, _ -> false };
+    match em.stack.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, item) -> {
+        em_pop = em with { stack = rest };
+        em' = match item {
+          #finish(fin) -> em_finish_structured(em_pop, fin),
+          #region(cr) -> if cr.cursor < cr.nodes.len {
+            nid = get_int(cr.nodes, cr.cursor, -1);
+            cr1 = cr with { cursor = cr.cursor + 1 };
+            match em_pop.src.nodes[nid] {
+              #outOfBounds -> em_pop with { stack = em_pop.stack.push(#region(cr1)) },
+              nd -> {
+                sp = match zir_node_span(em_pop.src, nid) { #none -> span_synthetic(), #some(s) -> s };
+                ins = match zir_node_inputs(em_pop.src, nid) { #none -> [], #some(xs) -> xs };
+                outs = match zir_node_outputs(em_pop.src, nid) { #none -> [], #some(xs) -> xs };
+                facts = loop i {
+                  initial .fs: [EdgeFact] = [];
+                  while i < outs.len;
+                  v = get_int(outs, i, -1);
+                  fs' = fs.push(
+                    match zir_edge_fact(em_pop.src, v) { #none -> edge_fact_unknown(), #some(ef) -> ef },
+                  );
+                }.fs;
+                (em_s, handled) = em_step_structured(em_pop, cr1, nid, nd.kind, ins, outs, facts, sp);
+                if handled { em_s } else {
+                  (em_l, cr2) = step_copy_leaf(em_pop, cr1, nid, nd.kind, ins, outs, facts, sp);
+                  em_l with { stack = em_l.stack.push(#region(cr2)) }
+                }
+              },
+            }
+          } else { finish_copy_region(em_pop, cr) },
+        };
+      },
+    };
+  }.em
+}
+
+/// Copies intrinsic, `@cryptosafe`, remap, and keypath metadata onto [em0].
+local copy_emitter_metadata(em0: CompactEmitter) -> CompactEmitter {
+  b1 = loop i {
+    initial .b = em0.builder;
+    initial seen: Map(int, bool) = Map();
+    while i < em0.src.intrinsics.len;
+    (b', seen') = match em0.src.intrinsics[i] {
+      #outOfBounds -> (b, seen),
+      tag -> {
+        nf = get_int(em0.cand_to_final_fid, tag.func, -1);
+        if nf >= 0 && !seen.contains(nf) {
+          (builder_record_intrinsic(b, nf, tag.id), seen.set(nf, true))
+        } else { (b, seen) }
+      },
+    };
+  }.b;
+  b2 = loop i {
+    initial .b = b1;
+    initial seen: Map(int, bool) = Map();
+    while i < em0.src.cryptosafe_funcs.len;
+    fid = get_int(em0.src.cryptosafe_funcs, i, -1);
+    nf = get_int(em0.cand_to_final_fid, fid, -1);
+    if nf >= 0 && !seen.contains(nf) {
+      seen' = seen.set(nf, true);
+      b' = builder_record_cryptosafe(b, nf);
+    };
+  }.b;
+  em1 = loop i {
+    initial .em = em0 with { builder = b2 };
+    while i < em.src.remaps.len;
+    em' = match em.src.remaps[i] {
+      #outOfBounds -> em,
+      info -> {
+        nn = get_int(em.node_map, info.node, -1);
+        if nn < 0 { em } else {
+          match builder_push_remap_unchecked(em.builder, info with { node = nn }) {
+            #err(e) -> em_latch_err(em, e),
+            bn -> em with { builder = bn },
+          }
+        }
+      },
+    };
+  }.em;
+  loop i {
+    initial .em = em1;
+    initial seen: Map(int, bool) = Map();
+    while i < em.src.keypaths.len;
+    (em', seen') = match em.src.keypaths[i] {
+      #outOfBounds -> (em, seen),
+      kp -> match remap_and_attach_keypath(em.builder, kp, seen, v -> get_int(em.val_map, v, -1)) {
+        #err(e) -> (em_latch_err(em, e), seen),
+        #ok((bn, sn1)) -> (em with { builder = bn }, sn1),
+      },
+    };
+  }.em
+}
+
+/// Builds the finalized [DeduplicatedSpecUnit] summary from [plan].
+finalize_dedup_unit(input: SpecDedupInput, plan: DedupPlan) -> DeduplicatedSpecUnit {
+  c2f = loop i {
+    initial .m: Map(int, FuncId) = Map();
+    while i < plan.table.shared_entries.len;
+    m' = match plan.table.shared_entries[i] {
+      #outOfBounds -> m,
+      e -> match e.zir_func { #none -> m, fid -> m.set(canonical_spec_id_key(e.id), fid) },
+    };
+  }.m;
+  clones_before = input.spec.specs.len;
+  shared_after = plan.table.shared_entries.len;
+  dups = if clones_before > shared_after then clones_before - shared_after else 0;
+  DeduplicatedSpecUnit(
+    table: plan.table,
+    callsite_targets: Map(),
+    canonical_to_func: c2f,
+    clones_before:,
+    shared_after:,
+    duplicates_eliminated: dups,
+    dead_params_eliminated: plan.dead_params_eliminated,
+  )
+}
+
+/// Registers one source function [sfid] with name [name] and [exported] flag into [em], returning
+/// `(em1, kept_entry)`.
+local register_emitter_func(em: CompactEmitter, sfid: FuncId, name: SymId, exported: bool) -> (
+  CompactEmitter,
+  (FuncId, RegionId) | #none,
+) {
+  match em.src.funcs[sfid] {
+    #outOfBounds -> (em_latch_err(em, #funcOutOfBounds(sfid, em.src.funcs.len)), #none),
+    func -> match em.src.regions[func.body] {
+      #outOfBounds -> (em_latch_err(em, #regionOutOfBounds(func.body, em.src.regions.len)), #none),
+      reg -> {
+        specs = param_specs_for(em.src, reg.params);
+        match builder_begin_function(em.builder, name, specs, exported, func.span) {
+          #err(e) -> (em_latch_err(em, e), #none),
+          (b1, _nfid, nbody, nparams) -> {
+            n = if reg.params.len < nparams.len then reg.params.len else nparams.len;
+            vm1 = loop k {
+              initial .vm = em.val_map;
+              while k < n;
+              vm' = dsid.set_int(vm, get_int(reg.params, k, -1), get_int(nparams, k, 0));
+            }.vm;
+            (em with { builder = b1, val_map = vm1 }, (sfid, nbody))
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Validates and RC-plans the finalized emitted ZIR module into [ResidualZir].
+local finish_emitted_residual(
+  input: SpecDedupInput,
+  plan: DedupPlan,
+  em_fin: CompactEmitter,
+  it_out: StringInterner,
+) -> #ok((ResidualZir, DeduplicatedSpecUnit, StringInterner)) | #err(StageError) {
+  match em_fin.first_err {
+    #none -> {
+      final_mod0 = builder_finish(em_fin.builder);
+      match validate_module(final_mod0) {
+        #err(e) -> #err(#invalidZir(e)),
+        #ok -> match plan_and_verify_rc(final_mod0) {
+          #err(e) -> #err(#rcPlan(e)),
+          #ok((final_mod, rc_plan)) -> {
+            res = ResidualZir(
+              pre_spec_hash: input.base_residual.pre_spec_hash,
+              residual_module: final_mod,
+              residual_rc_plan: rc_plan,
+              side_table: input.base_residual.side_table,
+              folded_values: input.base_residual.folded_values,
+              pruned_branches: input.base_residual.pruned_branches,
+              tree_shake_stats: identity_shake_stats(final_mod.funcs.len),
+            );
+            #ok((res, finalize_dedup_unit(input, plan), it_out))
+          },
+        },
+      }
+    },
+    e -> #err(#invalidZir(e)),
+  }
+}
+
+/// Emits the compact deduplicated [ResidualZir] and [DeduplicatedSpecUnit] from [cand] and [plan].
+///
+/// Mirrors `crates/zed-stage/src/spec_dedup/emit.rs::emit_deduplicated_residual`.
+emit_deduplicated_residual(
+  input: SpecDedupInput,
+  cand: CandidateOutput,
+  plan: DedupPlan,
+  interner0: StringInterner,
+) -> #ok((ResidualZir, DeduplicatedSpecUnit, StringInterner)) | #err(StageError) {
+  if plan.shared_reps.len == 0 {
+    #ok((input.base_residual, finalize_dedup_unit(input, plan), interner0))
+  } else {
+    em0 = CompactEmitter(
+      src: cand.module,
+      cand_to_final_fid: plan.cand_to_final_fid,
+      topo_deps: module_topo_deps_build(cand.module),
+      builder: builder_new(),
+      val_map: dsid.fill_ints(cand.module.values.len, -1),
+      node_map: dsid.fill_ints(cand.module.nodes.len, -1),
+      stack: [],
+      first_err: #none,
+    );
+    reg_base = loop i {
+      initial .em = em0;
+      initial .used: Map(int, bool) = Map();
+      initial .kept: [(FuncId, RegionId)] = [];
+      while i < cand.base_count && match em.first_err { #none -> true, _ -> false };
+      match em.src.funcs[i] {
+        #outOfBounds -> {
+          em' = em_latch_err(em, #funcOutOfBounds(i, em.src.funcs.len));
+        },
+        func -> {
+          used' = used.set(func.name.raw, true);
+          (em1, k_opt) = register_emitter_func(em, i, func.name, func.exported);
+          em' = em1;
+          kept' = match k_opt { #none -> kept, k -> kept.push(k) };
+        },
+      };
+    };
+    em_entry = match reg_base.em.src.entry {
+      #none -> reg_base.em,
+      #some(ef) -> reg_base.em with {
+        builder = builder_set_entry(reg_base.em.builder, get_int(plan.cand_to_final_fid, ef, ef)),
+      },
+    };
+    reg_shared = loop s_idx {
+      initial .em = em_entry;
+      initial .it = interner0;
+      initial .used = reg_base.used;
+      initial .kept = reg_base.kept;
+      while s_idx < plan.shared_reps.len && match em.first_err { #none -> true, _ -> false };
+      rep_fid = get_int(plan.shared_reps, s_idx, -1);
+      match em.src.funcs[rep_fid] {
+        #outOfBounds -> {
+          em' = em_latch_err(em, #funcOutOfBounds(rep_fid, em.src.funcs.len));
+        },
+        func -> {
+          (it1, uname, used1) = intern_unique_spec_name(it, func.name, s_idx, used);
+          it' = it1;
+          used' = used1;
+          (em1, k_opt) = register_emitter_func(em, rep_fid, uname, false);
+          em' = em1;
+          kept' = match k_opt { #none -> kept, k -> kept.push(k) };
+        },
+      };
+    };
+    em_bodies = loop i {
+      initial .em = reg_shared.em;
+      while i < reg_shared.kept.len && match em.first_err { #none -> true, _ -> false };
+      (sfid, nbody) = reg_shared.kept[i] else #outOfBounds -> (-1, 0);
+      em' = match em.src.funcs[sfid] {
+        #outOfBounds -> em,
+        func -> drain_copy_stack(em_push_region_copy(em, func.body, nbody)),
+      };
+    }.em;
+    finish_emitted_residual(input, plan, copy_emitter_metadata(em_bodies), reg_shared.it)
+  }
+}

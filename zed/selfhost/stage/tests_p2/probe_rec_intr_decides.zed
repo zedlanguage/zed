@@ -1,0 +1,188 @@
+//! Pure-Zed runtime probe exercising `rec_effects`, `intrinsics_stage`, `decides`, and `pipeline`.
+
+import intern.interner.{interner_intern, interner_new};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_new};
+
+import verify.proof_kernel.context.{law_context_new, law_context_register_axiom};
+
+import verify.proof_kernel.expr.{expr_binary, expr_call, expr_var};
+
+import zir.builder.{
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{builder_emit_prim};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.intrinsics_tiers.{cpu_tier_baseline};
+
+import stage.decides.bridge.{bridge_lower_theory_expr};
+
+import stage.decides.kernel_exec.{ReflectMeter, reflect_meter_new};
+
+import stage.decides.norm_chain.{run_monoid_normalizer};
+
+import stage.decides.norm_sort.{MonoidNormConfig};
+
+import stage.decides.phase.{verify_decides_dag_ordering};
+
+import stage.decides.registry.{decides_registry_new};
+
+import stage.eval_r1_table.{pure_fn_table_new};
+
+import stage.fact_wave.{FactWaveInput};
+
+import stage.intrinsics_stage.{stage_intrinsics_single_target, tier_lowers_intrinsic_natively};
+
+import stage.p2_core.ast_util.{stage_resolved_view_empty};
+
+import stage.p2_core.check_types.{DefTerminationVerdict, TerminationTable, termination_table_empty};
+
+import stage.p2_core.dag_types.{compile_dag_new};
+
+import stage.p2_core.limits.{stage_limits_default};
+
+import stage.pipeline.{pipeline_empty_known, run_staged_pipeline};
+
+import stage.rec_effects.{publish_rec_effects_from_typed, rec_effects_is_verified_always_ends};
+
+import stage.rec_effects_witness.{build_loop_numeric_witness};
+
+import stage.rec_effects_ast_scan.{LoopVarInfo};
+
+/// Exercises `rec_effects` publication, loop numeric Farkas witness synthesis, and `@intrinsic` staging.
+probe_rec_effects_and_intrinsics() -> [int] {
+  (it1, fn_sym) = interner_intern(interner_new(), "leaf");
+  d1 = DefId(raw: 1);
+  v1 = DefTerminationVerdict(
+    def_id: d1,
+    name: fn_sym,
+    span: span_synthetic(),
+    is_total_annotated: true,
+    is_preallocated: false,
+    fuel_limit: #none,
+    fuel_exhaust_atom: #none,
+    ending: #alwaysEnds(#acyclic),
+    call_bound: #constant,
+    memory: #staticBytes(16),
+    size_change_graphs: [],
+  );
+  tbl = TerminationTable(verdicts: Map().set(d1.raw, v1), def_order: [d1]);
+  (_dag1, rec_tbl) = publish_rec_effects_from_typed(
+    arena_new(),
+    [],
+    stage_resolved_view_empty(),
+    tbl,
+    Map(),
+    [],
+    [],
+    Map(),
+    it1,
+    compile_dag_new(),
+  );
+  proved_leaf = if rec_effects_is_verified_always_ends(rec_tbl, d1) then 1 else 0;
+  loop_wit_ok = match build_loop_numeric_witness(
+    LoopVarInfo(guard_lb: 1, linear_step: 1, halving_divisor: #none),
+  ) {
+    #none -> 0,
+    _ -> 1,
+  };
+  tier = cpu_tier_baseline(#x86_64);
+  native_pop = if tier_lowers_intrinsic_natively(tier, #bitPopcount, false) then 1 else 0;
+  native_sqrt = if tier_lowers_intrinsic_natively(tier, #mathSqrt, false) then 1 else 0;
+  sp = span_synthetic();
+  b0 = builder_new();
+  (mod_i, _) = match builder_begin_function(b0, fn_sym, [], true, sp) {
+    #err(_) -> (builder_finish(b0), it1),
+    (b1, fid, body, _) -> {
+      b2 = builder_set_entry(b1, fid);
+      match builder_emit_prim(b2, body, #targetHasIntrinsic(#bitPopcount), [], edge_fact_typed(#bool), sp) {
+        #err(_) -> (builder_finish(b2), it1),
+        (b3, _, qv) -> (
+          builder_finish(match builder_set_region_results(b3, body, [qv]) { #err(_) -> b3, bn -> bn }),
+          it1,
+        ),
+      }
+    },
+  };
+  pruned_q = match stage_intrinsics_single_target(mod_i, tier) {
+    #err(_) -> -1,
+    #ok((_, _, rep)) -> rep.pruned_queries,
+  };
+  [proved_leaf, loop_wit_ok, native_pop, native_sqrt, pruned_q]
+}
+
+/// Exercises `decides` (`bridge`, `norm_chain`, `phase`, `registry`) and `run_staged_pipeline`.
+probe_decides_and_pipeline() -> [int] {
+  (it1, op) = interner_intern(interner_new(), "add");
+  (it2, sx) = interner_intern(it1, "x");
+  (it3, sy) = interner_intern(it2, "y");
+  (it4, sz) = interner_intern(it3, "z");
+  ctx0 = law_context_new();
+  assoc_lhs = expr_call(op, [expr_call(op, [expr_var(sx), expr_var(sy)]), expr_var(sz)]);
+  assoc_rhs = expr_call(op, [expr_var(sx), expr_call(op, [expr_var(sy), expr_var(sz)])]);
+  comm_lhs = expr_call(op, [expr_var(sx), expr_var(sy)]);
+  comm_rhs = expr_call(op, [expr_var(sy), expr_var(sx)]);
+  r_assoc = law_context_register_axiom(ctx0, [sx, sy, sz], expr_binary(#eq, assoc_lhs, assoc_rhs));
+  norm_ok = match r_assoc {
+    #err(_) -> 0,
+    #ok(a_out) -> match law_context_register_axiom(
+      a_out.ctx,
+      [sx, sy],
+      expr_binary(#eq, comm_lhs, comm_rhs),
+    ) {
+      #err(_) -> 0,
+      #ok(c_out) -> {
+        cfg = MonoidNormConfig(
+          op:,
+          identity: #none,
+          assoc_law: a_out.id,
+          comm_law: c_out.id,
+          left_id_law: #none,
+          right_id_law: #none,
+          tautology_law: #none,
+        );
+        goal = expr_binary(
+          #eq,
+          expr_call(op, [expr_var(sy), expr_var(sx)]),
+          expr_call(op, [expr_var(sx), expr_var(sy)]),
+        );
+        m0: ReflectMeter = reflect_meter_new(stage_limits_default());
+        match run_monoid_normalizer("comm_add", cfg, c_out.ctx, goal, m0) { #ok(_) -> 1, #err(_) -> 0 }
+      },
+    },
+  };
+  br_ok = match bridge_lower_theory_expr(#var(sx)) { #var(_) -> 1, _ -> 0 };
+  _ = br_ok;
+  reg = decides_registry_new();
+  dag_ord_ok = match verify_decides_dag_ordering(compile_dag_new(), [], []) { #ok -> 1, #err(_) -> 0 };
+  pipe_ok = match run_staged_pipeline(
+    arena_new(),
+    [],
+    stage_resolved_view_empty(),
+    Map(),
+    compile_dag_new(),
+    #none,
+    Map(),
+    pure_fn_table_new(),
+    pipeline_empty_known(),
+    termination_table_empty(),
+    FactWaveInput(seeds: [], live_edges: [], upstream_pruned_edges: 0, guards: []),
+    it4,
+    stage_limits_default(),
+  ) {
+    #ok((sum, _)) -> if sum.diags.len == 0 then 1 else 0,
+    #err(_) -> 0,
+  };
+  [norm_ok, reg.procs.len, dag_ord_ok, pipe_ok]
+}

@@ -1,0 +1,271 @@
+//! Stage-only surface `f::residual` query auditing, runtime escape checks, and compile-time view publication
+//! (`design/05-02 §2.7, §3.7`).
+//!
+//! Mirrors: crates/zed-stage/src/pipeline/queries.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve_or_empty};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import stage.interleave.residual_query.{CallableResidualView, ResidualQueryContext, query_callable_residual};
+
+import stage.p2_core.ast_util.{StageResolvedView, collect_expr_def_refs, push_expr_children};
+
+import stage.p2_core.check_types.{e_introspect_decl_required, e_introspect_stage_violation};
+
+import stage.residual.{ResidualZir};
+
+import stage.spec_dedup.{DeduplicatedSpecUnit, dedup_unit_zir_func};
+
+/// Checks whether declaration [decl] is a top-level `f::residual` query, returning `(read_expr, receiver)`.
+local query_decl(ast: AstArena, decl: DeclId, facet: SymId) -> (ExprId, ExprId) | #none {
+  val_opt: ExprId | #none = match arena_decl(ast, decl) {
+    #expr(v) -> v,
+    #bind(b) -> if b.targets.len == 1 && match b.ty { #none -> true, _ -> false } {
+      match b.targets[0] { #name(_) -> b.value, _ -> #none }
+    } else { #none },
+    _ -> #none,
+  };
+  match val_opt {
+    #none -> #none,
+    value -> match arena_expr(ast, value) {
+      #readFacet(rf) -> if rf.facet.raw == facet.raw then (value, rf.receiver) else #none,
+      _ -> #none,
+    },
+  }
+}
+
+/// Filters out compile-time-only top-level `f::residual` query declarations from [top_decls].
+///
+/// Mirrors `runtime_declarations`.
+runtime_declarations(ast: AstArena, top_decls: [DeclId], interner: StringInterner) -> [DeclId] {
+  match interner_get(interner, "residual") {
+    #none -> top_decls,
+    facet -> loop i {
+      initial .out: [DeclId] = [];
+      while i < top_decls.len;
+      d = top_decls[i] else #outOfBounds -> -1;
+      is_q = match query_decl(ast, d, facet) { #none -> false, _ -> true };
+      if !is_q {
+        out' = out.push(d);
+      };
+    }.out,
+  }
+}
+
+/// Resolves [receiver] to a top-level declared callable [DefId], or `#none`.
+local declared_func(resolved: StageResolvedView, receiver: ExprId) -> DefId | #none {
+  match resolved.expr_defs.get(receiver) {
+    #notFound -> #none,
+    d -> if resolved.def_is_func.get(d.raw) else #notFound -> false then d else #none,
+  }
+}
+
+/// Collects top-level `f::residual` query expression IDs and their owning binding `DefId`s.
+local collect_top_residual_queries(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: StageResolvedView,
+  facet: SymId,
+) -> (Map(int, bool), Map(int, bool)) {
+  res = loop i {
+    initial .qs: Map(int, bool) = Map();
+    initial .bs: Map(int, bool) = Map();
+    while i < top_decls.len;
+    d = top_decls[i] else #outOfBounds -> -1;
+    (qs', bs') = match query_decl(ast, d, facet) {
+      #none -> (qs, bs),
+      (read_e, _) -> (
+        qs.set(read_e, true),
+        match resolved.decl_defs.get(d) { #notFound -> bs, def_id -> bs.set(def_id.raw, true) },
+      ),
+    };
+  };
+  (res.qs, res.bs)
+}
+
+/// Collects all expression IDs inside dead pruned subtrees rooted at [dead].
+local collect_pruned_exprs(ast: AstArena, dead: [ExprId]) -> Map(int, bool) = loop {
+  initial stk = dead;
+  initial .p: Map(int, bool) = Map();
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, id) -> if p.contains(id) {
+      stk' = rest;
+    } else {
+      p' = p.set(id, true);
+      stk' = push_expr_children(ast, id, rest);
+    },
+  };
+}.p;
+
+/// Audits all live expressions in [ast] for invalid or runtime-escaping `::residual` reads, returning
+/// diagnostics for every `#hint` ceiling or declaration-restriction violation.
+///
+/// Mirrors `crates/zed-stage/src/pipeline/queries.rs::audit`.
+audit_residual_queries(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  dead: [ExprId],
+) -> [DiagDoc] {
+  match interner_get(interner, "residual") {
+    #none -> [],
+    facet -> {
+      (top_qs, top_bs) = collect_top_residual_queries(ast, top_decls, resolved, facet);
+      pruned = collect_pruned_exprs(ast, dead);
+      loop eid {
+        initial .diags: [DiagDoc] = [];
+        while eid < ast.exprs.len;
+        if !pruned.contains(eid) {
+          sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+          diags' = match arena_expr(ast, eid) {
+            #readFacet(rf) -> if rf.facet.raw == facet.raw {
+              match declared_func(resolved, rf.receiver) {
+                #none -> diags.push(
+                  diag_error(
+                    e_introspect_decl_required(),
+                    sp,
+                    "residual introspection requires a declared callable",
+                  ),
+                ),
+                _ -> if !top_qs.contains(eid) then diags.push(
+                  diag_error(
+                    e_introspect_stage_violation(),
+                    sp,
+                    "residual introspection requires a compile-time context",
+                  ),
+                ) else diags,
+              }
+            } else { diags },
+            _ -> {
+              refs = collect_expr_def_refs(ast, resolved, eid);
+              escapes = loop k {
+                initial .hit = false;
+                while k < refs.len && !hit;
+                d = refs[k] else #outOfBounds -> DefId(raw: -1);
+                if top_bs.contains(d.raw) {
+                  hit' = true;
+                };
+              }.hit;
+              if escapes then diags.push(
+                diag_error(
+                  e_introspect_stage_violation(),
+                  sp,
+                  "a residual graph cannot escape into a runtime expression",
+                ),
+              ) else diags
+            },
+          };
+        };
+      }.diags
+    },
+  }
+}
+
+/// Evaluates one validated top-level `f::residual` query for [def_id] at [sp].
+local publish_one_residual_query(
+  ctx: ResidualQueryContext,
+  residual: ResidualZir,
+  spec_dedup: DeduplicatedSpecUnit,
+  func_ids: Map(int, int),
+  protected: Map(int, bool),
+  interner: StringInterner,
+  def_id: DefId,
+  sp: Span,
+) -> #ok(CallableResidualView) | #err(DiagDoc) {
+  if protected.contains(def_id.raw) {
+    #err(
+      diag_error(
+        e_introspect_stage_violation(),
+        sp,
+        "residual introspection cannot expose a protected or unverified callable",
+      ),
+    )
+  } else {
+    fid_opt = match dedup_unit_zir_func(spec_dedup, #base(def_id)) {
+      #none -> match func_ids.get(def_id.raw) { #notFound -> #none, fid -> fid },
+      fid -> fid,
+    };
+    match fid_opt {
+      #none -> #err(diag_error(e_introspect_stage_violation(), sp, "queried callable has no residual body")),
+      fid -> match residual.residual_module.funcs[fid] {
+        #outOfBounds -> #err(
+          diag_error(e_introspect_stage_violation(), sp, "queried callable has no residual body"),
+        ),
+        fdef -> {
+          op = #declaredFn(fid, fdef.body, interner_resolve_or_empty(interner, fdef.name));
+          match query_callable_residual(ctx, op, #none, #compileTime, sp) {
+            #ok(v) -> #ok(v),
+            #err(_) -> #err(
+              diag_error(e_introspect_stage_violation(), sp, "residual query verification failed"),
+            ),
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Publishes validated compile-time [CallableResidualView]s for every top-level `f::residual` query, blocking
+/// protected (`@cryptosafe`/`#secret`/`#untrusted`) callables fail-closed.
+///
+/// Mirrors `crates/zed-stage/src/pipeline/queries.rs::publish`.
+publish_residual_queries(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: StageResolvedView,
+  residual: ResidualZir,
+  spec_dedup: DeduplicatedSpecUnit,
+  func_ids: Map(int, int),
+  protected: Map(int, bool),
+  interner: StringInterner,
+) -> ([CallableResidualView], [DiagDoc]) {
+  match interner_get(interner, "residual") {
+    #none -> ([], []),
+    facet -> {
+      ctx = ResidualQueryContext(residual:, has_spec_dedup: true, spec_dedup: spec_dedup.table, interner:);
+      res = loop i {
+        initial .views: [CallableResidualView] = [];
+        initial .diags: [DiagDoc] = [];
+        while i < top_decls.len;
+        d = top_decls[i] else #outOfBounds -> -1;
+        (views', diags') = match query_decl(ast, d, facet) {
+          #none -> (views, diags),
+          (read_e, recv) -> match declared_func(resolved, recv) {
+            #none -> (views, diags),
+            def_id -> {
+              sp = match arena_expr_span(ast, read_e) { #none -> span_synthetic(), s -> s };
+              match publish_one_residual_query(
+                ctx,
+                residual,
+                spec_dedup,
+                func_ids,
+                protected,
+                interner,
+                def_id,
+                sp,
+              ) {
+                #ok(v) -> (views.push(v), diags),
+                #err(diag) -> (views, diags.push(diag)),
+              }
+            },
+          },
+        };
+      };
+      (res.views, res.diags)
+    },
+  }
+}

@@ -1,0 +1,372 @@
+//! Fail-closed `@fuel(n)` preservation, recursive specialized SCC safety policy, and top-level
+//! `deduplicate_specializations` entry point (`design/05-02 §2.10(4)`).
+//!
+//! Mirrors: crates/zed-stage/src/spec_dedup/rec_cert.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id as dsid;
+
+import intern.interner.{StringInterner};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import zir.ir_ops.{ElseArm, NodeKind, PrimOp};
+
+import stage.p2_core.limits.{StageError, StageLimits};
+
+import stage.residual.{ResidualZir};
+
+import stage.spec_dedup.{DeduplicatedSpecUnit, deduplicated_spec_unit_empty};
+
+import stage.spec_dedup.emit_res.{emit_deduplicated_residual};
+
+import stage.spec_dedup.fold.{build_candidate_module};
+
+import stage.spec_dedup.hash.{compute_dedup_plan};
+
+import stage.spec_dedup.meta.{SpecDedupInput};
+
+/// Pre-lowering specialization safety policy computed from `@fuel(n)` verdicts.
+///
+/// Mirrors `RecCertPolicy`.
+struct RecCertPolicy {
+  preserve_base: [bool],
+  protected_base_fids: Map(int, bool),
+  fueled_defs: Map(int, int),
+}
+
+/// Returns `true` when [op] invokes a higher-order callback that may re-enter a fueled scope.
+local is_callback_prim(op: PrimOp) -> bool = match op {
+  #reindex -> true,
+  #group -> true,
+  #discard -> true,
+  #seqSliceByKey -> true,
+  #seqSort -> true,
+  #seqChunkBy -> true,
+  #prefixScan -> true,
+  #join3 -> true,
+  #joinDiff -> true,
+  #joinNWay -> true,
+  _ -> false,
+};
+
+/// Pushes child regions of [kind] in [module] onto [rstack].
+local push_rec_child_regions(module: ZirModule, kind: NodeKind, rstack: [RegionId]) -> [RegionId] {
+  match kind {
+    #gamma(sp) -> {
+      bs: [RegionId] = match zir_region_pool_slice(module, sp) { #none -> [], #some(xs) -> xs };
+      rstack.concat(bs)
+    },
+    #parBool(_, _, sp) -> {
+      bs: [RegionId] = match zir_region_pool_slice(module, sp) { #none -> [], #some(xs) -> xs };
+      rstack.concat(bs)
+    },
+    #lambda(b, _, _) -> rstack.push(b),
+    #theta(b) -> rstack.push(b),
+    #elseHandle(b, arms_sp, def_opt) -> {
+      arms: [ElseArm] = match zir_else_arms(module, arms_sp) { #none -> [], #some(xs) -> xs };
+      s1 = loop i {
+        initial .acc = rstack.push(b);
+        while i < arms.len;
+        acc' = match arms[i] { #outOfBounds -> acc, a -> acc.push(a.handler) };
+      }.acc;
+      match def_opt { #none -> s1, #some(dr) -> s1.push(dr) }
+    },
+    _ -> rstack,
+  }
+}
+
+/// Returns `true` iff region tree rooted at [root] contains a fuel-sensitive op (`Apply`, `Theta`, `Lambda`,
+/// or callback-taking primitive).
+///
+/// Mirrors `region_has_fuel_sensitive_op`.
+region_has_fuel_sensitive_op(module: ZirModule, root: RegionId) -> bool {
+  loop {
+    initial rstack: [RegionId] = [root];
+    initial .found = false;
+    while rstack.len > 0 && !found;
+    match rstack.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, rid) -> match module.regions[rid] {
+        #outOfBounds -> {
+          rstack' = rest;
+        },
+        reg -> {
+          step = loop k {
+            initial .rs = rest;
+            initial .hit = false;
+            while k < reg.nodes.len && !hit;
+            nid = get_int(reg.nodes, k, -1);
+            (rs', hit') = match module.nodes[nid] {
+              #outOfBounds -> (rs, hit),
+              nd -> match nd.kind {
+                #apply(_) -> (rs, true),
+                #theta(_) -> (rs, true),
+                #lambda(_, _, _) -> (rs, true),
+                #prim(op) -> (rs, if is_callback_prim(op) then true else hit),
+                other -> (push_rec_child_regions(module, other, rs), hit),
+              },
+            };
+          };
+          rstack' = step.rs;
+          if step.hit {
+            found' = true;
+          };
+        },
+      },
+    };
+  }.found
+}
+
+/// Computes the initial `@fuel(n)` specialization safety policy before Pass-1 candidate lowering
+/// (`O(V + E)`).
+///
+/// Mirrors `initial_rec_policy`.
+initial_rec_policy(input: SpecDedupInput) -> RecCertPolicy {
+  roots_st = loop i {
+    initial .prot: Map(int, bool) = Map();
+    initial .roots: [FuncId] = [];
+    while i < input.top_decls.len;
+    did = input.top_decls[i] else #outOfBounds -> -1;
+    (prot', roots') = match input.resolved.decl_defs.get(did) {
+      #notFound -> (prot, roots),
+      def_id -> if input.fuel_limits.contains(def_id.raw) {
+        match input.func_ids.get(def_id.raw) {
+          #notFound -> (prot, roots),
+          fid -> (prot.set(fid, true), roots.push(fid)),
+        }
+      } else { (prot, roots) },
+    };
+  };
+  (prot_map, has_ind) = propagate_fuel_protected_bases(input.pre_spec, roots_st.roots, roots_st.prot);
+  preserve = loop ci {
+    initial .pb = dsid.fill_bools(input.spec.specs.len, false);
+    while ci < input.spec.specs.len;
+    if has_ind {
+      is_f = match input.spec.specs[ci] {
+        #outOfBounds -> false,
+        oc -> input.fuel_limits.contains(oc.def.raw),
+      };
+      if is_f {
+        pb' = dsid.set_bool(pb, ci, true);
+      };
+    };
+  }.pb;
+  RecCertPolicy(preserve_base: preserve, protected_base_fids: prot_map, fueled_defs: input.fuel_limits)
+}
+
+/// Scans one function body [body] for direct callees and indirect/callback operations.
+local scan_func_fuel_reach(
+  module: ZirModule,
+  body: RegionId,
+  work0: [FuncId],
+  vis0: Map(int, bool),
+  prot0: Map(int, bool),
+  ind0: bool,
+) -> ([FuncId], Map(int, bool), Map(int, bool), bool) {
+  walked = loop {
+    initial rstack: [RegionId] = [body];
+    initial .w = work0;
+    initial .v = vis0;
+    initial .p = prot0;
+    initial .in_f = ind0;
+    while rstack.len > 0;
+    match rstack.pop() {
+      #empty -> {
+        break;
+      },
+      (r_rest, rid) -> match module.regions[rid] {
+        #outOfBounds -> {
+          rstack' = r_rest;
+        },
+        reg -> {
+          step = loop k {
+            initial .rs = r_rest;
+            initial .w1 = w;
+            initial .v1 = v;
+            initial .p1 = p;
+            initial .i1 = in_f;
+            while k < reg.nodes.len;
+            nid = get_int(reg.nodes, k, -1);
+            (rs', w1', v1', p1', i1') = match module.nodes[nid] {
+              #outOfBounds -> (rs, w1, v1, p1, i1),
+              nd -> match nd.kind {
+                #apply(#direct(dst)) -> {
+                  p2 = p1.set(dst, true);
+                  if !v1.contains(dst) { (rs, w1.push(dst), v1.set(dst, true), p2, i1) } else {
+                    (rs, w1, v1, p2, i1)
+                  }
+                },
+                #apply(#indirect) -> (rs, w1, v1, p1, true),
+                #prim(op) -> (rs, w1, v1, p1, if is_callback_prim(op) then true else i1),
+                other -> (push_rec_child_regions(module, other, rs), w1, v1, p1, i1),
+              },
+            };
+          };
+          rstack' = step.rs;
+          w' = step.w1;
+          v' = step.v1;
+          p' = step.p1;
+          in_f' = step.i1;
+        },
+      },
+    };
+  };
+  (walked.w, walked.v, walked.p, walked.in_f)
+}
+
+/// Transitively adds every direct callee reachable from [fuel_roots] into `protected_base_fids` in
+/// `O(V + E)`.
+local propagate_fuel_protected_bases(module: ZirModule, fuel_roots: [FuncId], prot0: Map(int, bool)) -> (
+  Map(int, bool),
+  bool,
+) {
+  vis0 = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < fuel_roots.len;
+    m' = m.set(get_int(fuel_roots, i, -1), true);
+  }.m;
+  res = loop {
+    initial work = fuel_roots;
+    initial vis = vis0;
+    initial .prot = prot0;
+    initial .ind = false;
+    while work.len > 0;
+    match work.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, fid) -> match module.funcs[fid] {
+        #outOfBounds -> {
+          work' = rest;
+        },
+        func -> {
+          (w1, v1, p1, i1) = scan_func_fuel_reach(module, func.body, rest, vis, prot, ind);
+          work' = w1;
+          vis' = v1;
+          prot' = p1;
+          ind' = i1;
+        },
+      },
+    };
+  };
+  (res.prot, res.ind)
+}
+
+/// Returns every lowered `@fuel(n)` clone whose folded candidate body still contains fuel-sensitive ops.
+///
+/// Mirrors `find_unsafe_fueled_clones`.
+find_unsafe_fueled_clones(
+  input: SpecDedupInput,
+  cand_mod: ZirModule,
+  clone_cand_fids: [int],
+  fueled_defs: Map(int, int),
+) -> [int] {
+  loop ci {
+    initial .out: [int] = [];
+    while ci < input.spec.specs.len;
+    is_bad = match input.spec.specs[ci] {
+      #outOfBounds -> false,
+      outcome -> if !fueled_defs.contains(outcome.def.raw) { false } else {
+        cfid = get_int(clone_cand_fids, ci, -1);
+        match cand_mod.funcs[cfid] {
+          #outOfBounds -> false,
+          f -> region_has_fuel_sensitive_op(cand_mod, f.body),
+        }
+      },
+    };
+    if is_bad {
+      out' = out.push(ci);
+    };
+  }.out
+}
+
+/// Marks clone indices [clones] in [preserve_base] as collapsed onto `Base(def)`.
+local collapse_policy_clones(preserve_base: [bool], clones: [int]) -> ([bool], bool) {
+  res = loop i {
+    initial .pb = preserve_base;
+    initial .prog = false;
+    while i < clones.len;
+    ci = get_int(clones, i, -1);
+    if ci >= 0 && ci < pb.len && !get_bool(pb, ci, true) {
+      pb' = dsid.set_bool(pb, ci, true);
+      prog' = true;
+    };
+  };
+  (res.pb, res.prog)
+}
+
+/// Performs Level-2 post-fold canonical deduplication in strictly `O(V + E)` time under explicit [limits].
+///
+/// Mirrors `crates/zed-stage/src/spec_dedup.rs::deduplicate_specializations`.
+deduplicate_specializations(input: SpecDedupInput, limits: StageLimits, interner0: StringInterner) -> #ok(
+  (ResidualZir, DeduplicatedSpecUnit, StringInterner),
+)
+  | #err(StageError) {
+  if input.spec.specs.len == 0 {
+    #ok((input.base_residual, deduplicated_spec_unit_empty(), interner0))
+  } else {
+    pol0 = initial_rec_policy(input);
+    loop {
+      initial pb = pol0.preserve_base;
+      initial attempt = 0;
+      initial .done = false;
+      initial .out: #ok((ResidualZir, DeduplicatedSpecUnit, StringInterner)) | #err(StageError) = #ok(
+        (input.base_residual, deduplicated_spec_unit_empty(), interner0),
+      );
+      while !done;
+      match build_candidate_module(input, limits, pb, pol0.protected_base_fids, interner0) {
+        #err(e) -> {
+          out' = #err(e);
+          done' = true;
+        },
+        #ok(cand) -> {
+          unsafe_f = find_unsafe_fueled_clones(input, cand.module, cand.clone_cand_fids, pol0.fueled_defs);
+          if unsafe_f.len > 0 {
+            (pb1, prog) = collapse_policy_clones(pb, cand.unsimplified_clones.concat(unsafe_f));
+            if !prog || attempt >= 16 {
+              out' = #ok((input.base_residual, deduplicated_spec_unit_empty(), interner0));
+              done' = true;
+            } else {
+              pb' = pb1;
+              attempt' = attempt + 1;
+            };
+          } else if cand.unsimplified_clones.len > 0 && attempt < 16 {
+            (pb1, prog) = collapse_policy_clones(pb, cand.unsimplified_clones);
+            if prog {
+              pb' = pb1;
+              attempt' = attempt + 1;
+            } else {
+              match compute_dedup_plan(input, cand, interner0) {
+                #err(e) -> {
+                  out' = #err(e);
+                  done' = true;
+                },
+                #ok(plan) -> {
+                  out' = emit_deduplicated_residual(input, cand, plan, interner0);
+                  done' = true;
+                },
+              };
+            };
+          } else {
+            match compute_dedup_plan(input, cand, interner0) {
+              #err(e) -> {
+                out' = #err(e);
+                done' = true;
+              },
+              #ok(plan) -> {
+                out' = emit_deduplicated_residual(input, cand, plan, interner0);
+                done' = true;
+              },
+            };
+          };
+        },
+      };
+    }.out
+  }
+}

@@ -1,0 +1,245 @@
+//! `O(V + E)` Tarjan SCC specialized effect & fact fixpoint solver and public `specialize_unit` entry point
+//! (`design/05-02 §2.10`).
+//!
+//! Mirrors: crates/zed-stage/src/spec/solve.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.graph.{
+  DiGraph,
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+  digraph_successors,
+};
+
+import ds.id as dsid;
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{StringInterner};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+import zir.arr.{get_bool};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.eval_r1_table.{PureFnTable};
+
+import stage.p2_core.ast_util.{StageResolvedView};
+
+import stage.p2_core.check_types.{
+  ExternalEffects,
+  FactSummary,
+  external_effects_join,
+  external_effects_pure,
+  fact_summary_empty,
+  fact_summary_join,
+};
+
+import stage.p2_core.dag_types.{CompileDag};
+
+import stage.spec.{SpecConfig, SpecId, SpecializedUnit, spec_config_default};
+
+import stage.spec.engine.{run_spec_engine};
+
+import stage.spec.engine_types.{ResolvedCallEdge, SpecEngineState};
+
+import stage.spec.mask.{FnParamInfo};
+
+/// Maps a [SpecId] target into the unified node index space `0..(fn_n + spec_n)`.
+local node_index_of(target: SpecId, fn_by_def: Map(int, int), fn_n: int) -> int {
+  match target { #base(d) -> fn_by_def.get(d.raw) else #notFound -> -1, #clone(ci) -> fn_n + ci }
+}
+
+/// Replaces slot [idx] in `[ExternalEffects]` with `RC=1` in-place reuse.
+local set_eff(xs: [ExternalEffects], idx: int, val: ExternalEffects) -> [ExternalEffects] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Replaces slot [idx] in `[FactSummary]` with `RC=1` in-place reuse.
+local set_fact(xs: [FactSummary], idx: int, val: FactSummary) -> [FactSummary] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Builds the initial specialized call graph `(effs, facts, sans, graph)` across base functions and clones.
+local build_spec_effect_graph(st: SpecEngineState) -> ([ExternalEffects], [FactSummary], [bool], DiGraph) {
+  fn_n = st.env.fns.len;
+  total = fn_n + st.specs.len;
+  seed = loop i {
+    initial .effs: [ExternalEffects] = [];
+    initial .facts: [FactSummary] = [];
+    initial .sans: [bool] = [];
+    initial .gb = digraph_builder_with_nodes(total);
+    while i < total;
+    (e0, f0, san0, es) = if i < fn_n {
+      (eb, fb, sb) = match st.base_direct[i] else #outOfBounds -> #none {
+        #none -> (external_effects_pure(), fact_summary_empty(), false),
+        b -> (b.direct_effects, b.direct_facts, b.is_sanitizer),
+      };
+      empty_e: [ResolvedCallEdge] = [];
+      (eb, fb, sb, st.base_live_callees[i] else #outOfBounds -> empty_e)
+    } else {
+      si = i - fn_n;
+      (es0, fs0) = match st.specs[si] {
+        #outOfBounds -> (external_effects_pure(), fact_summary_empty()),
+        sp -> (sp.effects, sp.facts),
+      };
+      empty_e: [ResolvedCallEdge] = [];
+      (es0, fs0, get_bool(st.spec_sanitizers, si, false), st.spec_call_edges[si] else #outOfBounds -> empty_e)
+    };
+    effs' = effs.push(e0);
+    facts' = facts.push(f0);
+    sans' = sans.push(san0);
+    gb' = loop k {
+      initial .b = gb;
+      while k < es.len;
+      b' = match es[k] {
+        #outOfBounds -> b,
+        ed -> {
+          dst = node_index_of(ed.target, st.env.fn_by_def, fn_n);
+          if dst >= 0 then digraph_builder_add_edge(b, dsid.node_id(i), dsid.node_id(dst)) else b
+        },
+      };
+    }.b;
+  };
+  (seed.effs, seed.facts, seed.sans, digraph_builder_build(seed.gb))
+}
+
+/// Propagates effects and facts across condensed Tarjan SCCs in `O(V + E)` time.
+local propagate_scc_effects(g: DiGraph, effs0: [ExternalEffects], facts0: [FactSummary], sans: [bool]) -> (
+  [ExternalEffects],
+  [FactSummary],
+) {
+  scc = tarjan_scc(g);
+  prop = loop ci {
+    initial .effs = effs0;
+    initial .facts = facts0;
+    while ci < scc.components.len;
+    empty_c: [dsid.NodeId] = [];
+    comp = scc.components[ci] else #outOfBounds -> empty_c;
+    merged = loop k {
+      initial .me = external_effects_pure();
+      initial .mf = fact_summary_empty();
+      while k < comp.len;
+      u = (comp[k] else #outOfBounds -> dsid.node_id(0)).raw;
+      e1 = external_effects_join(me, effs[u] else #outOfBounds -> external_effects_pure());
+      f1 = fact_summary_join(mf, facts[u] else #outOfBounds -> fact_summary_empty());
+      succs = digraph_successors(g, dsid.node_id(u));
+      sub = loop j {
+        initial .se = e1;
+        initial .sf = f1;
+        while j < succs.len;
+        v = (succs[j] else #outOfBounds -> dsid.node_id(0)).raw;
+        se' = external_effects_join(se, effs[v] else #outOfBounds -> external_effects_pure());
+        sf' = fact_summary_join(sf, facts[v] else #outOfBounds -> fact_summary_empty());
+      };
+      me' = sub.se;
+      mf' = sub.sf;
+    };
+    mf_fin = merged.mf with { effects = external_effects_join(merged.mf.effects, merged.me) };
+    upd = loop k {
+      initial .ee = effs;
+      initial .ff = facts;
+      while k < comp.len;
+      u = (comp[k] else #outOfBounds -> dsid.node_id(0)).raw;
+      ee' = set_eff(ee, u, merged.me);
+      uf = if get_bool(sans, u, false) then mf_fin with { taints = [] } else mf_fin;
+      ff' = set_fact(ff, u, uf);
+    };
+    effs' = upd.ee;
+    facts' = upd.ff;
+  };
+  (prop.effs, prop.facts)
+}
+
+/// Solves transitive external effects and unified facts over the specialized call graph in `O(V + E)` via
+/// Tarjan SCC condensation (`design/05-02 §2.10`).
+///
+/// Mirrors `SpecEngine::solve_specialized_effects`.
+solve_specialized_effects(st: SpecEngineState) -> (CompileDag, SpecializedUnit) {
+  fn_n = st.env.fns.len;
+  spec_n = st.specs.len;
+  (effs0, facts0, sans, g) = build_spec_effect_graph(st);
+  (effs_fin, facts_fin) = propagate_scc_effects(g, effs0, facts0, sans);
+  specs_fin = loop si {
+    initial .out = st.specs;
+    while si < spec_n;
+    out' = match out[si] {
+      #outOfBounds -> out,
+      sp -> {
+        ne = effs_fin[fn_n + si] else #outOfBounds -> external_effects_pure();
+        nf = facts_fin[fn_n + si] else #outOfBounds -> fact_summary_empty();
+        out.set(si, sp with { effects = ne, facts = nf }) else #outOfBounds -> []
+      },
+    };
+  }.out;
+  def_fi = FnParamInfo(def: DefId(raw: 0), decl: 0, body: -1, param_defs: [], param_names: []);
+  defs_out = loop fi {
+    initial .de: Map(int, ExternalEffects) = Map();
+    initial .df: Map(int, FactSummary) = Map();
+    while fi < fn_n;
+    d = (st.env.fns[fi] else #outOfBounds -> def_fi).def;
+    de' = de.set(d.raw, effs_fin[fi] else #outOfBounds -> external_effects_pure());
+    df' = df.set(d.raw, facts_fin[fi] else #outOfBounds -> fact_summary_empty());
+  };
+  (
+    st.dag,
+    SpecializedUnit(
+      masks: st.masks,
+      specs: specs_fin,
+      key_to_spec: st.key_to_spec,
+      callsite_targets: st.callsite_targets,
+      def_effects: defs_out.de,
+      def_facts: defs_out.df,
+      spec_nodes_spawned: st.spec_nodes_spawned,
+      fallbacks: st.fallbacks,
+      self_ref_cycles: [],
+    ),
+  )
+}
+
+/// Runs full call-site polyvariant specialization with explicit [SpecConfig].
+///
+/// Mirrors `crates/zed-stage/src/spec.rs::specialize_unit_with_config`.
+specialize_unit_with_config(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: StageResolvedView,
+  binders: Map(int, DefId),
+  known_consts: Map(int, ConstVal),
+  pure_fns: PureFnTable,
+  interner: StringInterner,
+  dag: CompileDag,
+  config: SpecConfig,
+) -> (CompileDag, SpecializedUnit) {
+  eng = run_spec_engine(ast, top_decls, resolved, binders, known_consts, pure_fns, interner, dag, config);
+  solve_specialized_effects(eng)
+}
+
+/// Runs call-site polyvariant specialization under [spec_config_default].
+///
+/// Mirrors `crates/zed-stage/src/spec.rs::specialize_unit`.
+specialize_unit(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: StageResolvedView,
+  binders: Map(int, DefId),
+  known_consts: Map(int, ConstVal),
+  pure_fns: PureFnTable,
+  interner: StringInterner,
+  dag: CompileDag,
+) -> (CompileDag, SpecializedUnit) = specialize_unit_with_config(
+  ast,
+  top_decls,
+  resolved,
+  binders,
+  known_consts,
+  pure_fns,
+  interner,
+  dag,
+  spec_config_default(),
+);

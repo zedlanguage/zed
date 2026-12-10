@@ -1,0 +1,160 @@
+//! Pass-1 candidate ZIR specialization module builder (`build_candidate_module`) for `stage.spec_dedup`.
+//!
+//! Mirrors: crates/zed-stage/src/spec_dedup/fold.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id as dsid;
+
+import intern.interner.{StringInterner};
+
+import zir.arr.{get_int};
+
+import zir.builder.{builder_finish, builder_new, builder_record_cryptosafe, builder_record_intrinsic};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import stage.p2_core.limits.{StageError, StageLimits};
+
+import stage.residual_fold_eval.{compute_pure_funcs, fold_cache_new};
+
+import stage.spec_dedup.fold_driver.{
+  cf_lower_base_funcs,
+  cf_lower_clone_funcs,
+  cf_preregister_base_funcs,
+  cf_preregister_clone_funcs,
+};
+
+import stage.spec_dedup.fold_regions_ops.{CandidateFolder};
+
+import stage.spec_dedup.meta.{DeclMeta, SpecDedupInput, dedup_budget_new, index_src_metadata, scan_decl_meta};
+
+/// Candidate specialized module produced by Pass 1 before α-invariant `CanonicalSpecHash` deduplication.
+///
+/// Mirrors `CandidateOutput`.
+struct CandidateOutput {
+  module: ZirModule,
+  base_count: int,
+  base_cand_fids: [FuncId],
+  clone_cand_fids: [int],
+  clone_surviving_params: [[int]],
+  clone_base_arity: [int],
+  unsimplified_clones: [int],
+  decl_meta: DeclMeta,
+}
+
+/// Propagates `@intrinsic` and `@cryptosafe` tags from source functions onto candidate functions.
+local propagate_tags(f0: CandidateFolder) -> CandidateFolder {
+  b1 = loop i {
+    initial .b = f0.builder;
+    while i < f0.src.intrinsics.len;
+    b' = match f0.src.intrinsics[i] {
+      #outOfBounds -> b,
+      tag -> builder_record_intrinsic(b, get_int(f0.base_cand_fids, tag.func, tag.func), tag.id),
+    };
+  }.b;
+  cs_set = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < f0.src.cryptosafe_funcs.len;
+    fid = get_int(f0.src.cryptosafe_funcs, i, -1);
+    m' = if fid >= 0 then m.set(fid, true) else m;
+  }.m;
+  b2 = loop i {
+    initial .b = b1;
+    while i < f0.src.cryptosafe_funcs.len;
+    fid = get_int(f0.src.cryptosafe_funcs, i, -1);
+    b' = if fid >= 0 then builder_record_cryptosafe(b, get_int(f0.base_cand_fids, fid, fid)) else b;
+  }.b;
+  b3 = loop ci {
+    initial .b = b2;
+    while ci < f0.input.spec.specs.len;
+    cfid = get_int(f0.clone_cand_fids, ci, -1);
+    b' = if cfid < 0 { b } else {
+      match f0.input.spec.specs[ci] {
+        #outOfBounds -> b,
+        outcome -> {
+          bfid = f0.input.func_ids.get(outcome.def.raw) else #notFound -> -1;
+          if bfid >= 0 && cs_set.contains(bfid) then builder_record_cryptosafe(b, cfid) else b
+        },
+      }
+    };
+  }.b;
+  f0 with { builder = b3 }
+}
+
+/// Builds the Pass-1 specialized candidate [ZirModule] under explicit [limits] and `preserve_base` policy.
+///
+/// Mirrors `crates/zed-stage/src/spec_dedup/fold.rs::build_candidate_module`.
+build_candidate_module(
+  input: SpecDedupInput,
+  limits: StageLimits,
+  preserve_base: [bool],
+  protected_base_fids: Map(int, bool),
+  interner: StringInterner,
+) -> #ok(CandidateOutput) | #err(StageError) {
+  src = input.pre_spec;
+  decl_meta = scan_decl_meta(input.ast, input.top_decls, input.resolved, interner);
+  (remaps_by_node, keypaths_by_region) = index_src_metadata(src);
+  f0 = CandidateFolder(
+    input:,
+    src:,
+    interner:,
+    func_is_pure: compute_pure_funcs(src, interner, input.extra_impure),
+    fold_cache: fold_cache_new(src),
+    budget: dedup_budget_new(limits),
+    builder: builder_new(),
+    base_cand_fids: [],
+    base_new_bodies: [],
+    clone_cand_fids: [],
+    clone_new_bodies: [],
+    clone_surviving_params: [],
+    clone_param_remaps: [],
+    clone_base_arity: [],
+    remaps_by_node:,
+    keypaths_by_region:,
+    val_stamp: dsid.fill_ints(src.values.len, 0),
+    val_map: dsid.fill_ints(src.values.len, 0),
+    node_stamp: dsid.fill_ints(src.nodes.len, 0),
+    node_map: dsid.fill_ints(src.nodes.len, 0),
+    cur_stamp: 0,
+    lazy_consts: Map(),
+    touched_consts: [],
+    closure_params: Map(),
+    active_caller_spec: #none,
+    has_param_remap: false,
+    active_param_remap: [],
+    suppress_callsite_rewrite: false,
+    active_clone_simplified: false,
+    unsimplified_clones: [],
+    touched_remaps: [],
+    touched_keypaths: [],
+    stack: [],
+    first_err: #none,
+  );
+  match cf_preregister_base_funcs(f0) {
+    #err(e) -> #err(e),
+    #ok(f1) -> match cf_preregister_clone_funcs(f1, decl_meta, preserve_base) {
+      #err(e) -> #err(e),
+      #ok(f2) -> {
+        f3 = cf_lower_base_funcs(f2, protected_base_fids);
+        f4 = cf_lower_clone_funcs(f3);
+        f5 = propagate_tags(f4);
+        match f5.first_err {
+          #none -> #ok(
+            CandidateOutput(
+              module: builder_finish(f5.builder),
+              base_count: src.funcs.len,
+              base_cand_fids: f5.base_cand_fids,
+              clone_cand_fids: f5.clone_cand_fids,
+              clone_surviving_params: f5.clone_surviving_params,
+              clone_base_arity: f5.clone_base_arity,
+              unsimplified_clones: f5.unsimplified_clones,
+              decl_meta:,
+            ),
+          ),
+          e -> #err(e),
+        }
+      },
+    },
+  }
+}

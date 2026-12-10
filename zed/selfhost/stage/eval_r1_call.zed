@@ -1,0 +1,262 @@
+//! Pure R1 call-argument atom-bubbling classification (`AtomParamFit`) and call-frame parameter binding
+//! helpers for `stage.eval_r1`.
+//!
+//! Mirrors: crates/zed-stage/src/eval_r1_call.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_decl, arena_ty};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.eval_cache.{ResidualReason};
+
+import stage.eval_ops.{OptConstVal};
+
+/// Sound 3-way classification of whether a parameter type accepts a bare atom `#tag`.
+///
+/// Mirrors `AtomParamFit`.
+///
+/// ## Variants
+/// - [#accept]: Parameter type provably accepts `#tag`.
+/// - [#bubble]: Parameter type provably rejects `#tag` (atom must bubble before entering callee).
+/// - [#unknown]: Requires full type resolution; fail closed to dynamic residualization.
+type AtomParamFit = #accept | #bubble | #unknown;
+
+/// Explicit iterative task stack item for `classify_atom_param_fit`.
+local type FitTask = #enter(TypeId) | #combineOr(int) | #combineAnd(int);
+
+/// Extracts the formal parameter list of callable declaration [decl_id].
+///
+/// Mirrors `decl_params`.
+decl_params(ast: AstArena, decl_id: DeclId) -> [Param] = match arena_decl(ast, decl_id) {
+  #function(f) -> f.params,
+  #method(m) -> m.params,
+  _ -> [],
+};
+
+/// Single AST type node step for iterative `classify_atom_param_fit`.
+local step_fit_type(
+  ast: AstArena,
+  interner: StringInterner,
+  tid: TypeId,
+  tag: SymId,
+  tasks: [FitTask],
+  results: [AtomParamFit],
+) -> ([FitTask], [AtomParamFit]) {
+  match arena_ty(ast, tid) {
+    #atom(sym) -> (tasks, results.push(if sym.raw == tag.raw then #accept else #bubble)),
+    #anyAtom -> (tasks, results.push(#accept)),
+    #name(path) -> if path.len == 1 {
+      sym = path[0] else #outOfBounds -> SymId(raw: -1);
+      fit: AtomParamFit = match interner_resolve(interner, sym) {
+        "any" -> #accept,
+        "int" -> #bubble,
+        "bool" -> #bubble,
+        "f64" -> #bubble,
+        "f32" -> #bubble,
+        "f16" -> #bubble,
+        "bf16" -> #bubble,
+        "rat" -> #bubble,
+        "Utf8String" -> #bubble,
+        "Bytes" -> #bubble,
+        "Unit" -> #bubble,
+        "never" -> #bubble,
+        _ -> #unknown,
+      };
+      (tasks, results.push(fit))
+    } else { (tasks, results.push(#unknown)) },
+    #atomApply(_) -> (tasks, results.push(#bubble)),
+    #litInt(_) -> (tasks, results.push(#bubble)),
+    #litRat(_) -> (tasks, results.push(#bubble)),
+    #litFloat(_) -> (tasks, results.push(#bubble)),
+    #litBool(_) -> (tasks, results.push(#bubble)),
+    #litString(_) -> (tasks, results.push(#bubble)),
+    #range(_) -> (tasks, results.push(#bubble)),
+    #array(_) -> (tasks, results.push(#bubble)),
+    #tuple(_) -> (tasks, results.push(#bubble)),
+    #record(_) -> (tasks, results.push(#bubble)),
+    #arrow(_) -> (tasks, results.push(#bubble)),
+    #or(xs) -> if xs.len == 0 { (tasks, results.push(#unknown)) } else {
+      t1 = tasks.push(#combineOr(xs.len));
+      t2 = loop {
+        initial i = xs.len - 1;
+        initial .acc = t1;
+        while i >= 0;
+        acc' = acc.push(#enter(xs[i] else #outOfBounds -> -1));
+        i' = i - 1;
+      }.acc;
+      (t2, results)
+    },
+    #and(xs) -> if xs.len == 0 { (tasks, results.push(#unknown)) } else {
+      t1 = tasks.push(#combineAnd(xs.len));
+      t2 = loop {
+        initial i = xs.len - 1;
+        initial .acc = t1;
+        while i >= 0;
+        acc' = acc.push(#enter(xs[i] else #outOfBounds -> -1));
+        i' = i - 1;
+      }.acc;
+      (t2, results)
+    },
+    _ -> (tasks, results.push(#unknown)),
+  }
+}
+
+/// Combines the top [count] results on [results] for a union (`is_or == true`) or intersection.
+local combine_fit_results(results: [AtomParamFit], count: int, is_or: bool) -> [AtomParamFit] {
+  res = loop k {
+    initial .rs = results;
+    initial .saw_acc = false;
+    initial .saw_bub = false;
+    initial .all_acc = true;
+    initial .all_bub = true;
+    while k < count;
+    (rs1, f) = rs.pop() else #empty -> (rs, #unknown);
+    rs' = rs1;
+    if f == #accept {
+      saw_acc' = true;
+    } else {
+      all_acc' = false;
+    };
+    if f == #bubble {
+      saw_bub' = true;
+    } else {
+      all_bub' = false;
+    };
+  };
+  merged: AtomParamFit = if is_or {
+    if res.saw_acc then #accept else if res.all_bub then #bubble else #unknown
+  } else { if res.saw_bub then #bubble else if res.all_acc then #accept else #unknown };
+  res.rs.push(merged)
+}
+
+/// Iteratively classifies whether optional parameter type [param_ty] accepts bare atom `#tag`, provably
+/// rejects it (`#bubble`), or requires full type resolution (`#unknown`).
+///
+/// Mirrors `crates/zed-stage/src/eval_r1_call.rs::classify_atom_param_fit`.
+///
+/// ## Params
+/// - [ast]: AST arena.
+/// - [interner]: String interner.
+/// - [param_ty]: Optional parameter type handle.
+/// - [tag]: Bare atom symbol.
+///
+/// ## Returns
+/// Exact [AtomParamFit] verdict.
+classify_atom_param_fit(
+  ast: AstArena,
+  interner: StringInterner,
+  param_ty: TypeId | #none,
+  tag: SymId,
+) -> AtomParamFit {
+  match param_ty {
+    #none -> #unknown,
+    root_ty -> {
+      fin = loop {
+        initial tasks: [FitTask] = [#enter(root_ty)];
+        initial .results: [AtomParamFit] = [];
+        while tasks.len > 0;
+        match tasks.pop() {
+          #empty -> {
+            break;
+          },
+          (rest, task) -> match task {
+            #enter(tid) -> {
+              (t2, r2) = step_fit_type(ast, interner, tid, tag, rest, results);
+              tasks' = t2;
+              results' = r2;
+            },
+            #combineOr(n) -> {
+              tasks' = rest;
+              results' = combine_fit_results(results, n, true);
+            },
+            #combineAnd(n) -> {
+              tasks' = rest;
+              results' = combine_fit_results(results, n, false);
+            },
+          },
+        };
+      }.results;
+      match fin.pop() { #empty -> #unknown, (_, f) -> f }
+    },
+  }
+}
+
+/// Checks whether any bare atom argument in [assigned] must bubble before calling a pure function.
+///
+/// Mirrors `first_bubbled_atom_arg`.
+first_bubbled_atom_arg(
+  ast: AstArena,
+  interner: StringInterner,
+  params: [Param],
+  assigned: [OptConstVal],
+) -> #ok(ConstVal | #none) | #err(ResidualReason) {
+  n = if params.len < assigned.len then params.len else assigned.len;
+  st = loop i {
+    initial .bubbled: ConstVal | #none = #none;
+    initial .err: ResidualReason | #none = #none;
+    while i < n && match bubbled { #none -> true, _ -> false } && match err { #none -> true, _ -> false };
+    slot = assigned[i] else #outOfBounds -> #none;
+    step: (ConstVal | #none, ResidualReason | #none) = match slot {
+      #some(#atom(tag)) -> match params[i] {
+        #outOfBounds -> (bubbled, #nonStaticOperand),
+        p -> match classify_atom_param_fit(ast, interner, p.ty, tag) {
+          #accept -> (bubbled, err),
+          #bubble -> (#atom(tag), err),
+          #unknown -> (bubbled, #nonStaticOperand),
+        },
+      },
+      _ -> (bubbled, err),
+    };
+    (bubbled', err') = step;
+  };
+  match st.err { #none -> #ok(st.bubbled), e -> #err(e) }
+}
+
+/// Missing default parameter entry `(param_name, default_expr)` to evaluate on call entry.
+struct MissingDefault { name: SymId, default_expr: ExprId }
+
+/// Constructed initial call frame and omitted default parameters.
+struct CallFrameInit { frame: Map(int, ConstVal), missing_defaults: [MissingDefault] }
+
+/// Builds a call frame mapping bound parameters and collecting omitted parameter default expressions.
+///
+/// Mirrors `build_call_frame`.
+build_call_frame(param_names: [SymId], ast_params: [Param], assigned: [OptConstVal]) -> #ok(CallFrameInit)
+  | #err(ResidualReason) {
+  n = if param_names.len < assigned.len then param_names.len else assigned.len;
+  st = loop idx {
+    initial .frame: Map(int, ConstVal) = Map();
+    initial .missing: [MissingDefault] = [];
+    initial .failed = false;
+    while idx < n && !failed;
+    pname = param_names[idx] else #outOfBounds -> SymId(raw: -1);
+    slot = assigned[idx] else #outOfBounds -> #none;
+    match slot {
+      #some(v) -> {
+        frame' = frame.set(pname.raw, v);
+      },
+      #none -> match ast_params[idx] {
+        #outOfBounds -> {
+          failed' = true;
+        },
+        param -> match param.default {
+          #none -> {
+            failed' = true;
+          },
+          def_e -> {
+            missing' = missing.push(MissingDefault(name: pname, default_expr: def_e));
+          },
+        },
+      },
+    };
+  };
+  if st.failed then #err(#nonStaticOperand) else #ok(
+    CallFrameInit(frame: st.frame, missing_defaults: st.missing),
+  )
+}

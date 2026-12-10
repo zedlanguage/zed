@@ -1,0 +1,255 @@
+//! Multi-layer `Check <-> mix <-> Spec <-> FactWave` quiescent driver, canonical unit & workspace digest
+//! commitments, and workspace unit DAG construction (`design/05-02 §2.1–§2.10, §3.7, §4.5`).
+//!
+//! Mirrors: crates/zed-stage/src/interleave/driver.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.model.{DiagDoc};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import span.types.{FileId, Span, span_synthetic};
+
+import stage.fact_wave.{FactWaveError};
+
+import stage.interleave.{InterleaveScheduleMetrics};
+
+import stage.interleave.residual_query.{CallableResidualView, ResidualQueryError};
+
+import stage.p2_core.arr.{HeapItem, sort_heap_items, utf8_bytes};
+
+import stage.p2_core.dag_types.{
+  CheckDeclNode,
+  CompileDag,
+  CompileNodeId,
+  CycleWitness,
+  compile_dag_add_edge,
+  compile_dag_add_node,
+  compile_dag_new,
+};
+
+import stage.p2_core.limits.{StageError, StageLimits, stage_limits_default};
+
+import stage.spec.{default_k_spec};
+
+/// Explicit domain-separation prefix for canonical interleaved unit digests
+/// (`"zed.stage.interleave_unit.v1"`).
+dom_interleave_unit_v1() -> Utf8String = "zed.stage.interleave_unit.v1";
+
+/// Explicit domain-separation prefix for canonical workspace digests (`"zed.stage.interleave_ws.v1"`).
+dom_interleave_ws_v1() -> Utf8String = "zed.stage.interleave_ws.v1";
+
+/// Default deterministic upper bound on quiescent multi-layer waves per unit (`64`).
+default_max_interleave_waves() -> int = 64;
+
+/// Deterministic configuration for multi-layer `Check <-> mix <-> Spec <-> FactWave` orchestration.
+///
+/// Mirrors `InterleaveConfig`.
+struct InterleaveConfig {
+  limits: StageLimits,
+  k_spec: int,
+  d_spec: int,
+  enforce_residual_hint_ceiling: bool,
+  max_waves: int,
+}
+
+/// Constructs the default [InterleaveConfig].
+interleave_config_default() -> InterleaveConfig = InterleaveConfig(
+  limits: stage_limits_default(),
+  k_spec: default_k_spec(),
+  d_spec: 8,
+  enforce_residual_hint_ceiling: true,
+  max_waves: default_max_interleave_waves(),
+);
+
+/// Updates `limits` on [cfg].
+interleave_config_with_limits(cfg: InterleaveConfig, limits: StageLimits) -> InterleaveConfig = cfg with {
+  limits = limits,
+};
+
+/// Sets explicit specialization caps `(k_spec, d_spec)` on [cfg].
+interleave_config_with_spec_caps(
+  cfg: InterleaveConfig,
+  k_spec: int,
+  d_spec: int,
+) -> InterleaveConfig = cfg with { k_spec = k_spec, d_spec = d_spec };
+
+/// Source unit descriptor entering workspace orchestration.
+///
+/// Mirrors `UnitSource`.
+struct UnitSource { unit_id: int, file_id: FileId, name: Utf8String, source: Utf8String }
+
+/// Directed prerequisite edge `(upstream_unit_id, downstream_unit_id)` between workspace units.
+struct UnitDepEdge { src_unit_id: int, dst_unit_id: int }
+
+/// Fail-closed errors returned by the multi-layer interleaved orchestrator.
+///
+/// Mirrors `InterleaveError`.
+type InterleaveError = #stage(StageError)
+  | #factWave(FactWaveError)
+  | #residualQuery(ResidualQueryError)
+  | #waitSccCycle([CycleWitness])
+  | #duplicateCheckExecution(int)
+  | #invalidWorkspace(Utf8String)
+  | #waveBudgetExceeded(int);
+
+/// Canonical commitment summary for one settled workspace unit.
+struct UnitCanonicalSummary { unit_id: int, canonical_digest: Digest }
+
+/// Sorts [units] in strict ascending `unit_id` order in `O(n log n)`.
+sort_unit_sources(units: [UnitSource]) -> [UnitSource] {
+  if units.len <= 1 { units } else {
+    def_u = UnitSource(unit_id: 0, file_id: FileId(raw: 0), name: "", source: "");
+    hs = loop i {
+      initial .out: [HeapItem] = [];
+      while i < units.len;
+      u = units[i] else #outOfBounds -> def_u;
+      out' = out.push(HeapItem(key0: u.unit_id, key1: i, key2: 0, node: i));
+    }.out;
+    sorted = sort_heap_items(hs);
+    loop i {
+      initial .out: [UnitSource] = [];
+      while i < sorted.len;
+      h = sorted[i] else #outOfBounds -> HeapItem(key0: 0, key1: 0, key2: 0, node: 0);
+      out' = out.push(units[h.node] else #outOfBounds -> def_u);
+    }.out
+  }
+}
+
+/// Builds the unit-level dependency [CompileDag] and parallel `unit_ids` vector for workspace orchestration.
+///
+/// Mirrors `crates/zed-stage/src/interleave/driver.rs::build_workspace_unit_dag`.
+///
+/// ## Params
+/// - [sorted_units]: Units sorted in ascending `unit_id` order.
+/// - [unit_deps]: Prerequisite edges `(src_unit_id, dst_unit_id)`.
+///
+/// ## Returns
+/// `#ok((dag, unit_ids))` or `#err(#invalidWorkspace)` on duplicate/unknown unit IDs.
+build_workspace_unit_dag(sorted_units: [UnitSource], unit_deps: [UnitDepEdge]) -> #ok((CompileDag, [int]))
+  | #err(InterleaveError) {
+  def_u = UnitSource(unit_id: 0, file_id: FileId(raw: 0), name: "", source: "");
+  added = loop idx {
+    initial .dag = compile_dag_new();
+    initial .id_to_node: Map(int, CompileNodeId) = Map();
+    initial .uids: [int] = [];
+    initial .err: InterleaveError | #none = #none;
+    while idx < sorted_units.len && match err { #none -> true, _ -> false };
+    u = sorted_units[idx] else #outOfBounds -> def_u;
+    if id_to_node.contains(u.unit_id) {
+      err' = #invalidWorkspace("duplicate unit_id");
+    } else {
+      (d1, nid) = compile_dag_add_node(
+        dag,
+        #checkDecl(CheckDeclNode(decl: idx, def: #none)),
+        "unit::" ++ u.name,
+        span_synthetic(),
+      );
+      dag' = d1;
+      id_to_node' = id_to_node.set(u.unit_id, nid);
+      uids' = uids.push(u.unit_id);
+    };
+  };
+  match added.err {
+    #none -> {
+      wired = loop i {
+        initial .dag = added.dag;
+        initial .err: InterleaveError | #none = #none;
+        while i < unit_deps.len && match err { #none -> true, _ -> false };
+        dep = unit_deps[i] else #outOfBounds -> UnitDepEdge(src_unit_id: -1, dst_unit_id: -1);
+        match added.id_to_node.get(dep.src_unit_id) {
+          #notFound -> {
+            err' = #invalidWorkspace("unknown dependency source unit_id");
+          },
+          src_n -> match added.id_to_node.get(dep.dst_unit_id) {
+            #notFound -> {
+              err' = #invalidWorkspace("unknown dependency target unit_id");
+            },
+            dst_n -> {
+              dag' = compile_dag_add_edge(dag, src_n, dst_n, #hardDep);
+            },
+          },
+        };
+      };
+      match wired.err { #none -> #ok((wired.dag, added.uids)), e -> #err(e) }
+    },
+    e -> #err(e),
+  }
+}
+
+/// Computes the canonical `Domain::Zir` BLAKE3 commitment over a settled unit's `PreSpecZir`, `ResidualZir`,
+/// `FactWaveReport`, `f::residual` views, and sorted residual diagnostics bit-for-bit identical to Rust
+/// `zed_stage::compute_unit_canonical_digest`.
+///
+/// Mirrors `compute_unit_canonical_digest`.
+compute_unit_canonical_digest(
+  unit_id: int,
+  pre_spec: Digest,
+  residual: Digest,
+  fact_wave: Digest,
+  views: [CallableResidualView],
+  diags: [DiagDoc],
+) -> Digest {
+  h0 = hasher_new(#zir)
+    .write_bytes(utf8_bytes(dom_interleave_unit_v1()))
+    .write_u32(unit_id)
+    .write_digest(pre_spec)
+    .write_digest(residual)
+    .write_digest(fact_wave)
+    .write_u64(views.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < views.len;
+    h' = match views[i] {
+      #outOfBounds -> h,
+      v -> h
+        .write_u32(v.func_id)
+        .write_u32(v.body)
+        .write_digest(v.residual_digest)
+        .write_u64(v.folded_nodes)
+        .write_u64(v.residual_nodes)
+        .write_u64(v.pruned_nodes),
+    };
+  }.h;
+  h2 = h1.write_u64(diags.len);
+  hf = loop i {
+    initial .h = h2;
+    while i < diags.len;
+    h' = match diags[i] {
+      #outOfBounds -> h,
+      d -> {
+        ha = h.write_bytes(utf8_bytes(d.code.raw)).write_bytes(utf8_bytes(d.headline));
+        match d.labels[0] {
+          #outOfBounds -> ha,
+          lbl -> ha.write_u32(lbl.span.start.raw).write_u32(lbl.span.end.raw),
+        }
+      },
+    };
+  }.h;
+  hf.finish
+}
+
+/// Computes the combined workspace BLAKE3 digest across sorted units and schedule commitment bit-for-bit
+/// identical to Rust `compute_workspace_digest`.
+compute_workspace_digest(units: [UnitCanonicalSummary], sched_digest: Digest) -> Digest {
+  h0 = hasher_new(#zir)
+    .write_bytes(utf8_bytes(dom_interleave_ws_v1()))
+    .write_digest(sched_digest)
+    .write_u64(units.len);
+  hf = loop i {
+    initial .h = h0;
+    while i < units.len;
+    h' = match units[i] { #outOfBounds -> h, u -> h.write_u32(u.unit_id).write_digest(u.canonical_digest) };
+  }.h;
+  hf.finish
+}
+
+/// Validates scheduler zero-duplication invariant (`max_check_executions <= 1`) and zero Wait-SCC cycles.
+verify_interleave_schedule_clean(metrics: InterleaveScheduleMetrics) -> #ok | #err(InterleaveError) {
+  if metrics.base.max_check_executions > 1 {
+    #err(#duplicateCheckExecution(metrics.base.max_check_executions))
+  } else if metrics.base.refused_cycles.len > 0 { #err(#waitSccCycle(metrics.base.refused_cycles)) } else {
+    #ok
+  }
+}

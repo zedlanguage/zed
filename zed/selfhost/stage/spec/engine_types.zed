@@ -1,0 +1,200 @@
+//! State types, active-stack knot-tying & widening (`D_spec`), and `K_spec`/`StageLimits` cap accounting for
+//! `stage.spec.engine` (`design/05-02 §2.10`).
+//!
+//! Mirrors: crates/zed-stage/src/spec/engine.rs (`ActiveSpecFrame`, `ResolvedCallEdge`, `SpecEngineState`,
+//! `check_caps_and_charge`, `check_active_stack`).
+
+import resolve.model.{DefId};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.eval_ops.{const_val_mem_bytes};
+
+import stage.p2_core.check_types.{ExternalEffects, FactSummary};
+
+import stage.p2_core.dag_types.{CompileDag};
+
+import stage.spec.{
+  SpecArg,
+  SpecConfig,
+  SpecFallbackReason,
+  SpecFallbackRecord,
+  SpecId,
+  SpecKey,
+  SpecMask,
+  SpecOutcome,
+  compute_spec_key,
+  spec_arg_is_dynamic,
+  spec_key_map_str,
+};
+
+import stage.spec.const_eval.{SpecBudget, spec_budget_charge_bytes, spec_budget_tick};
+
+import stage.spec.eval.{EvalBodyOut, EvalEnv};
+
+/// Active recursion stack frame enabling knot-tying and loop-invariant-preserving widening.
+struct ActiveSpecFrame { def: DefId, key_hex: Utf8String, args: [SpecArg], spec_id: SpecId }
+
+/// Resolved live call edge carried forward into SCC effect solving.
+struct ResolvedCallEdge {
+  call_expr: ExprId,
+  target: SpecId,
+  unpruned: bool,
+  has_param_arg: bool,
+  has_opaque_cb_arg: bool,
+  live_cb_effects: ExternalEffects,
+  live_cb_facts: FactSummary,
+}
+
+/// Mutable state of the call-site polyvariant specialization engine.
+struct SpecEngineState {
+  env: EvalEnv,
+  raw_decls: Map(int, DeclId),
+  masks: Map(int, SpecMask),
+  dag: CompileDag,
+  config: SpecConfig,
+  budget: SpecBudget,
+  env_consts: Map(int, ConstVal),
+  specs: [SpecOutcome],
+  spec_sanitizers: [bool],
+  spec_call_edges: [[ResolvedCallEdge]],
+  key_to_spec: Map(Utf8String, SpecId),
+  clone_counts: Map(int, int),
+  callsite_targets: Map(int, SpecId),
+  base_direct: [EvalBodyOut | #none],
+  base_live_callees: [[ResolvedCallEdge]],
+  active_stack: [ActiveSpecFrame],
+  fallbacks: [SpecFallbackRecord],
+  spec_nodes_spawned: int,
+}
+
+/// Checks `K_spec`, step budget, and memory budget before spawning a new clone.
+check_caps_and_charge(st: SpecEngineState, callee_def: DefId, proj: [SpecArg]) -> (
+  SpecEngineState,
+  SpecFallbackReason | #none,
+) {
+  cnt = st.clone_counts.get(callee_def.raw) else #notFound -> 0;
+  if cnt >= st.config.k_spec { (st, #cloneCapReached) } else {
+    match spec_budget_tick(st.budget, 1) {
+      #err(r) -> (st, r),
+      #ok(b1) -> {
+        bytes = loop i {
+          initial .acc = 64;
+          while i < proj.len;
+          add = match proj[i] {
+            #outOfBounds -> 4,
+            #constArg(v) -> {
+              mb = const_val_mem_bytes(v);
+              if mb > 16 then mb else 16
+            },
+            #refined(_) -> 32,
+            #closure(_) -> 8,
+            #dynamic -> 4,
+          };
+          acc' = acc + add;
+        }.acc;
+        match spec_budget_charge_bytes(b1, bytes) {
+          #err(r) -> (st with { budget = b1 }, r),
+          #ok(b2) -> (st with { budget = b2 }, #none),
+        }
+      },
+    }
+  }
+}
+
+/// Checks if two [SpecArg] values match structurally (conservative equality for widening).
+local spec_args_eq(a: SpecArg, b: SpecArg) -> bool = match a {
+  #dynamic -> match b { #dynamic -> true, _ -> false },
+  #closure(ga) -> match b { #closure(gb) -> ga.raw == gb.raw, _ -> false },
+  _ -> false,
+};
+
+/// Widens differing non-dynamic positions between [proj0] and nearest ancestor [anc_args].
+local widen_against_ancestor(
+  st: SpecEngineState,
+  callee_def: DefId,
+  proj0: [SpecArg],
+  key0: SpecKey,
+  anc_args: [SpecArg],
+) -> (SpecEngineState, [SpecArg], SpecKey, [int], SpecId | #none) {
+  wid = loop i {
+    initial .p = proj0;
+    initial .ws: [int] = [];
+    while i < p.len;
+    slot = p[i] else #outOfBounds -> #dynamic;
+    anc = anc_args[i] else #outOfBounds -> #dynamic;
+    if !spec_arg_is_dynamic(slot) && !spec_args_eq(slot, anc) {
+      p' = p.set(i, #dynamic) else #outOfBounds -> [];
+      ws' = ws.push(i);
+    };
+  };
+  all_dyn = loop i {
+    initial .ok = true;
+    while i < wid.p.len && ok;
+    if !spec_arg_is_dynamic(wid.p[i] else #outOfBounds -> #dynamic) {
+      ok' = false;
+    };
+  }.ok;
+  if all_dyn {
+    st1 = st with {
+      fallbacks = st.fallbacks.push(SpecFallbackRecord(def: callee_def, reason: #widenedToBase)),
+    };
+    (st1, wid.p, key0, wid.ws, #base(callee_def))
+  } else {
+    k1 = compute_spec_key(callee_def, wid.p, st.env.interner);
+    match st.key_to_spec.get(spec_key_map_str(k1)) {
+      #notFound -> (st, wid.p, k1, wid.ws, #none),
+      existing -> (st, wid.p, k1, wid.ws, existing),
+    }
+  }
+}
+
+/// Checks active stack for exact recursive knot-tying or loop-invariant-preserving widening (`D_spec`).
+check_active_stack(st: SpecEngineState, callee_def: DefId, proj0: [SpecArg], key0: SpecKey) -> (
+  SpecEngineState,
+  [SpecArg],
+  SpecKey,
+  [int],
+  SpecId | #none,
+) {
+  khex0 = spec_key_map_str(key0);
+  exact = loop {
+    initial i = st.active_stack.len - 1;
+    initial .hit: SpecId | #none = #none;
+    while i >= 0 && match hit { #none -> true, _ -> false };
+    hit' = match st.active_stack[i] {
+      #outOfBounds -> #none,
+      fr -> if fr.key_hex == khex0 then fr.spec_id else #none,
+    };
+    i' = i - 1;
+  }.hit;
+  match exact {
+    #none -> {
+      depth = loop i {
+        initial .c = 0;
+        while i < st.active_stack.len;
+        same = match st.active_stack[i] { #outOfBounds -> false, fr -> fr.def.raw == callee_def.raw };
+        if same {
+          c' = c + 1;
+        };
+      }.c;
+      if depth == 0 || depth <= st.config.d_spec { (st, proj0, key0, [], #none) } else {
+        anc_args = loop {
+          initial i = st.active_stack.len - 1;
+          initial .found: [SpecArg] = [];
+          initial done = false;
+          while i >= 0 && !done;
+          (found', done') = match st.active_stack[i] {
+            #outOfBounds -> (found, done),
+            fr -> if fr.def.raw == callee_def.raw then (fr.args, true) else (found, done),
+          };
+          i' = i - 1;
+        }.found;
+        widen_against_ancestor(st, callee_def, proj0, key0, anc_args)
+      }
+    },
+    sid -> (st, proj0, key0, [], sid),
+  }
+}

@@ -1,0 +1,361 @@
+//! Work-stack loop and leaf node (`Const`, `LoadParam`, `Prim`, `Apply`, `PortCall`, `Return`) lowering and
+//! folding methods for [CandidateFolder].
+//!
+//! Mirrors: crates/zed-stage/src/spec_dedup/fold_ops.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import span.types.{Span, span_synthetic};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.builder.{builder_set_region_results};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_load_param,
+  builder_emit_port_call,
+  builder_emit_prim,
+  builder_emit_return,
+};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs, zir_node_span};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ApplyTarget, ConstVal, NodeKind, PrimOp};
+
+import stage.eval_ops.{eval_zir_prim_const};
+
+import stage.residual_fold.{fold_direct_pure_call};
+
+import stage.residual_fold_eval.{residual_budget_can_fit, residual_budget_max_pow_bits, residual_budget_tick};
+
+import stage.spec_dedup.fold_regions.{cf_finish_structured, cf_step_structured};
+
+import stage.spec_dedup.fold_regions_ops.{
+  CandidateFolder,
+  DedupRegionWork,
+  cf_charge_node,
+  cf_get_val,
+  cf_latch_zir,
+  cf_materialize_val,
+  cf_materialize_vals,
+  cf_record_lazy_const,
+  cf_record_outs,
+  cf_set_val,
+};
+
+/// Returns `true` if any input value in [vids] came from a specialized constant parameter.
+local any_const_from_param(f: CandidateFolder, vids: [ValueId]) -> bool {
+  loop i {
+    initial .hit = false;
+    while i < vids.len && !hit;
+    v = get_int(vids, i, -1);
+    fp = match f.lazy_consts.get(v) { #notFound -> false, lc -> lc.from_param };
+    if fp {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Completes a region frame [rw], wiring spliced outputs or committing results + explicit return.
+local cf_finish_region(f0: CandidateFolder, rw: DedupRegionWork) -> CandidateFolder {
+  match f0.src.regions[rw.src_region] {
+    #outOfBounds -> f0,
+    old_reg -> if rw.spliced {
+      if !rw.has_splice_outputs { f0 } else {
+        sn = rw.splice_outputs.len;
+        on = old_reg.results.len;
+        n = if sn < on then sn else on;
+        loop i {
+          initial .f = f0;
+          while i < n;
+          old_out = get_int(rw.splice_outputs, i, -1);
+          taken_res = get_int(old_reg.results, i, -1);
+          mv = cf_get_val(f, taken_res);
+          f' = if mv >= 0 { cf_set_val(f, old_out, mv) } else {
+            match f.lazy_consts.get(taken_res) {
+              #notFound -> {
+                (f1, mat) = cf_materialize_val(f, taken_res);
+                cf_set_val(f1, old_out, mat)
+              },
+              lc -> cf_record_lazy_const(f, old_out, lc.val, rw.dst_region, lc.span, lc.from_param),
+            }
+          };
+        }.f
+      }
+    } else {
+      (f1, mapped_res) = cf_materialize_vals(f0, old_reg.results);
+      match builder_set_region_results(f1.builder, rw.dst_region, mapped_res) {
+        #err(e) -> cf_latch_zir(f1, e),
+        b1 -> match rw.return_span {
+          #none -> f1 with { builder = b1 },
+          ret_sp -> match builder_emit_return(b1, rw.dst_region, mapped_res, ret_sp) {
+            #err(e) -> cf_latch_zir(f1 with { builder = b1 }, e),
+            (b2, _) -> f1 with { builder = b2 },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Lowers `#loadParam(index)` with parameter remapping and lazy constant substitution.
+local cf_step_load_param(
+  f0: CandidateFolder,
+  rw: DedupRegionWork,
+  nid: NodeId,
+  index: int,
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> CandidateFolder {
+  out0 = get_int(old_outs, 0, -1);
+  src_pvid = match f0.src.regions[rw.src_region] { #outOfBounds -> -1, r -> get_int(r.params, index, -1) };
+  if rw.spliced {
+    match f0.lazy_consts.get(src_pvid) {
+      #notFound -> if index >= 0 && index < rw.spliced_params.len then cf_set_val(
+        f0,
+        out0,
+        get_int(rw.spliced_params, index, 0),
+      ) else f0,
+      lc -> cf_record_lazy_const(f0, out0, lc.val, rw.dst_region, lc.span, lc.from_param),
+    }
+  } else {
+    mapped_idx = if rw.is_fn_root && f0.has_param_remap then get_int(
+      f0.active_param_remap,
+      index,
+      -1,
+    ) else index;
+    if mapped_idx < 0 {
+      match f0.lazy_consts.get(src_pvid) {
+        #notFound -> f0,
+        lc -> cf_record_lazy_const(f0, out0, lc.val, rw.dst_region, lc.span, lc.from_param),
+      }
+    } else {
+      fact0 = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+      match builder_emit_load_param(f0.builder, rw.dst_region, mapped_idx, fact0, span) {
+        #err(e) -> cf_latch_zir(f0, e),
+        (b1, new_nid, new_out) -> {
+          f1 = cf_record_outs(f0 with { builder = b1 }, nid, new_nid, old_outs, [new_out]);
+          match f1.closure_params.get(src_pvid) {
+            #notFound -> f1,
+            g -> f1 with { closure_params = f1.closure_params.set(out0, g) },
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Lowers `#prim(op)` with constant folding into lazy constants when operands are static.
+local cf_step_prim(
+  f0: CandidateFolder,
+  dst_region: RegionId,
+  nid: NodeId,
+  op: PrimOp,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> CandidateFolder {
+  all_c = old_outs.len > 0
+    && loop i {
+      initial .ok = true;
+      while i < old_ins.len && ok;
+      if !f0.lazy_consts.contains(get_int(old_ins, i, -1)) {
+        ok' = false;
+      };
+    }.ok;
+  (f_t, folded) = if all_c {
+    (fb1, t_ok) = residual_budget_tick(f0.budget.fold_budget);
+    f1 = f0 with { budget = f0.budget with { fold_budget = fb1 } };
+    if !t_ok { (f1, #none) } else {
+      cv_opt = eval_zir_prim_const(
+        op,
+        old_ins,
+        v -> match f1.lazy_consts.get(v) { #notFound -> #none, lc -> lc.val },
+        residual_budget_max_pow_bits(fb1),
+      );
+      match cv_opt {
+        #none -> (f1, #none),
+        cv -> if residual_budget_can_fit(fb1, cv) then (f1, cv) else (f1, #none),
+      }
+    }
+  } else { (f0, #none) };
+  match folded {
+    #none -> {
+      (f1, new_ins) = cf_materialize_vals(f_t, old_ins);
+      (f2, ok_c) = cf_charge_node(f1, 0);
+      if !ok_c { f2 } else {
+        fact0 = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+        match builder_emit_prim(f2.builder, dst_region, op, new_ins, fact0, span) {
+          #err(e) -> cf_latch_zir(f2, e),
+          (b1, nn, no) -> cf_record_outs(f2 with { builder = b1 }, nid, nn, old_outs, [no]),
+        }
+      }
+    },
+    cv -> {
+      from_p = any_const_from_param(f_t, old_ins);
+      f1 = if from_p then f_t with { active_clone_simplified = true } else f_t;
+      cf_record_lazy_const(f1, get_int(old_outs, 0, -1), cv, dst_region, span, from_p)
+    },
+  }
+}
+
+/// Lowers `#apply(target)` with pure direct constant folding and closure devirtualization.
+local cf_step_apply(
+  f0: CandidateFolder,
+  dst_region: RegionId,
+  nid: NodeId,
+  target: ApplyTarget,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> CandidateFolder {
+  match target {
+    #direct(old_fid) -> {
+      (f_f, folded) = if old_outs.len == 1 && get_bool(f0.func_is_pure, old_fid, false) {
+        arg_res = loop i {
+          initial .vs: [ConstVal] = [];
+          initial .ok = true;
+          while i < old_ins.len && ok;
+          match f0.lazy_consts.get(get_int(old_ins, i, -1)) {
+            #notFound -> {
+              ok' = false;
+            },
+            lc -> {
+              vs' = vs.push(lc.val);
+            },
+          };
+        };
+        if !arg_res.ok { (f0, #none) } else {
+          (fc1, fb1, c_opt) = fold_direct_pure_call(
+            f0.src,
+            old_fid,
+            arg_res.vs,
+            f0.input.settled_fn_consts,
+            f0.func_is_pure,
+            f0.interner,
+            f0.fold_cache,
+            f0.budget.fold_budget,
+          );
+          (f0 with { fold_cache = fc1, budget = f0.budget with { fold_budget = fb1 } }, c_opt)
+        }
+      } else { (f0, #none) };
+      match folded {
+        #none -> {
+          (f1, new_ins) = cf_materialize_vals(f_f, old_ins);
+          (f2, ok_c) = cf_charge_node(f1, 0);
+          if !ok_c { f2 } else {
+            mapped_fid = get_int(f2.base_cand_fids, old_fid, old_fid);
+            match builder_emit_apply(f2.builder, dst_region, #direct(mapped_fid), new_ins, out_facts, span) {
+              #err(e) -> cf_latch_zir(f2, e),
+              (b1, nn, outs) -> cf_record_outs(f2 with { builder = b1 }, nid, nn, old_outs, outs),
+            }
+          }
+        },
+        cv -> {
+          from_p = any_const_from_param(f_f, old_ins);
+          f1 = if from_p then f_f with { active_clone_simplified = true } else f_f;
+          cf_record_lazy_const(f1, get_int(old_outs, 0, -1), cv, dst_region, span, from_p)
+        },
+      }
+    },
+    #indirect -> {
+      (f1, new_ins) = cf_materialize_vals(f0, old_ins);
+      (f2, ok_c) = cf_charge_node(f1, 0);
+      if !ok_c { f2 } else {
+        match builder_emit_apply(f2.builder, dst_region, #indirect, new_ins, out_facts, span) {
+          #err(e) -> cf_latch_zir(f2, e),
+          (b1, nn, outs) -> cf_record_outs(f2 with { builder = b1 }, nid, nn, old_outs, outs),
+        }
+      }
+    },
+  }
+}
+
+/// Steps one node [nid] inside region frame [rw].
+local cf_step_node(f0: CandidateFolder, rw: DedupRegionWork, nid: NodeId) -> CandidateFolder {
+  (f1, ok_c) = cf_charge_node(f0, 0);
+  if !ok_c { f1 } else {
+    match f1.src.nodes[nid] {
+      #outOfBounds -> cf_latch_zir(f1, #nodeOutOfBounds(nid, f1.src.nodes.len)),
+      nd -> {
+        span = match zir_node_span(f1.src, nid) { #none -> span_synthetic(), #some(s) -> s };
+        old_ins = match zir_node_inputs(f1.src, nid) { #none -> [], #some(xs) -> xs };
+        old_outs = match zir_node_outputs(f1.src, nid) { #none -> [], #some(xs) -> xs };
+        out_facts = loop i {
+          initial .fs: [EdgeFact] = [];
+          while i < old_outs.len;
+          v = get_int(old_outs, i, -1);
+          fs' = fs.push(match zir_edge_fact(f1.src, v) { #none -> edge_fact_unknown(), #some(ef) -> ef });
+        }.fs;
+        (f_s, handled) = cf_step_structured(f1, rw, nid, nd.kind, old_ins, old_outs, out_facts, span);
+        if handled { f_s } else {
+          (f_l, rw1) = cf_step_leaf(f1, rw, nid, nd.kind, old_ins, old_outs, out_facts, span);
+          f_l with { stack = f_l.stack.push(#region(rw1)) }
+        }
+      },
+    }
+  }
+}
+
+/// Lowers leaf RVSDG node kinds inside [rw].
+local cf_step_leaf(
+  f0: CandidateFolder,
+  rw: DedupRegionWork,
+  nid: NodeId,
+  kind: NodeKind,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (CandidateFolder, DedupRegionWork) {
+  match kind {
+    #constVal(cid) -> match zir_const_val(f0.src, cid) {
+      #none -> (cf_latch_zir(f0, #constOutOfBounds(cid, f0.src.consts.len)), rw),
+      #some(cv) -> (cf_record_lazy_const(f0, get_int(old_outs, 0, -1), cv, rw.dst_region, span, false), rw),
+    },
+    #loadParam(idx) -> (cf_step_load_param(f0, rw, nid, idx, old_outs, out_facts, span), rw),
+    #returnNode -> (f0, if !rw.spliced then rw with { return_span = span } else rw),
+    #prim(op) -> (cf_step_prim(f0, rw.dst_region, nid, op, old_ins, old_outs, out_facts, span), rw),
+    #apply(tgt) -> (cf_step_apply(f0, rw.dst_region, nid, tgt, old_ins, old_outs, out_facts, span), rw),
+    #portCall(port, op) -> {
+      (f1, new_ins) = cf_materialize_vals(f0, old_ins);
+      f2 = match builder_emit_port_call(f1.builder, rw.dst_region, port, op, new_ins, out_facts, span) {
+        #err(e) -> cf_latch_zir(f1, e),
+        (b1, nn, outs) -> cf_record_outs(f1 with { builder = b1 }, nid, nn, old_outs, outs),
+      };
+      (f2, rw)
+    },
+    _ -> (f0, rw),
+  }
+}
+
+/// Drains `f.stack` iteratively until empty or an error latches.
+///
+/// Mirrors `CandidateFolder::drain_work_stack`.
+cf_drain_work_stack(f0: CandidateFolder) -> CandidateFolder {
+  loop {
+    initial .f = f0;
+    while f.stack.len > 0 && match f.first_err { #none -> true, _ -> false };
+    match f.stack.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, item) -> {
+        f_pop = f with { stack = rest };
+        f' = match item {
+          #region(rw) -> if rw.cursor < rw.nodes.len {
+            nid = get_int(rw.nodes, rw.cursor, -1);
+            cf_step_node(f_pop, rw with { cursor = rw.cursor + 1 }, nid)
+          } else { cf_finish_region(f_pop, rw) },
+          #finish(fin) -> cf_finish_structured(f_pop, fin),
+        };
+      },
+    };
+  }.f
+}

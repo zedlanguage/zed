@@ -1,0 +1,250 @@
+//! SCC grouping and self-contained [TerminationCert] assembly from checker verdicts, AST metadata, extracted
+//! guards, and previously verified callees (`design/05-02 §4.1–§4.5`).
+//!
+//! Mirrors: crates/zed-stage/src/rec_effects_cert.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id as dsid;
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{StringInterner};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{ExprId};
+
+import verify.termination.{OptIntVal, TerminationCert, TerminationSccCert};
+
+import verify.termination_codec.{termination_cert_new};
+
+import stage.p2_core.arr.{HeapItem, sort_heap_items};
+
+import stage.p2_core.check_types.{DefTerminationVerdict, IterationOrder, TerminationTable};
+
+import stage.rec_effects_ast.{DeclCertInfo};
+
+import stage.rec_effects_cert_sccs.{
+  VerifiedCalleeSummary,
+  build_scc_call_edges,
+  build_scc_member_specs,
+  compute_claimed_static_bytes,
+  infer_scc_slot_floors,
+};
+
+import stage.rec_effects_guards.{extract_callable_call_facts};
+
+import stage.rec_effects_proof.{ProofBuildCtx, build_proof_witness};
+
+import stage.rec_effects_witness.{CallSiteFacts};
+
+/// Shared context for building SCC [TerminationCert] payloads.
+///
+/// Mirrors `CertBuildCtx`.
+struct CertBuildCtx {
+  ast: AstArena,
+  table: TerminationTable,
+  decl_info: Map(int, DeclCertInfo),
+  fix_orders: Map(int, IterationOrder),
+  interner: StringInterner,
+  verified_callees: Map(int, VerifiedCalleeSummary),
+  neg_defs: Map(int, bool),
+}
+
+/// Groups analyzed callable definitions in `table.def_order` into exact SCCs ordered callee-first (including
+/// direct calls and value-position callable refs `fn_refs`, `R4-R7-U1`).
+///
+/// Mirrors `crates/zed-stage/src/rec_effects_cert.rs::group_verdicts_into_sccs`.
+group_verdicts_into_sccs(table: TerminationTable, decl_info: Map(int, DeclCertInfo)) -> [[DefId]] {
+  n = table.def_order.len;
+  if n == 0 { [] } else {
+    def_to_pos = loop idx {
+      initial .m: Map(int, int) = Map();
+      while idx < n;
+      d = table.def_order[idx] else #outOfBounds -> DefId(raw: -1);
+      m' = m.set(d.raw, idx);
+    }.m;
+    gb = loop u {
+      initial .b = digraph_builder_with_nodes(n);
+      while u < n;
+      def_id = table.def_order[u] else #outOfBounds -> DefId(raw: -1);
+      b1 = match table.verdicts.get(def_id.raw) {
+        #notFound -> b,
+        v -> loop k {
+          initial .cur = b;
+          while k < v.size_change_graphs.len;
+          cur' = match v.size_change_graphs[k] {
+            #outOfBounds -> cur,
+            g -> match def_to_pos.get(g.callee.raw) {
+              #notFound -> cur,
+              vi -> digraph_builder_add_edge(cur, dsid.node_id(u), dsid.node_id(vi)),
+            },
+          };
+        }.cur,
+      };
+      b' = match decl_info.get(def_id.raw) {
+        #notFound -> b1,
+        info -> loop k {
+          initial .cur = b1;
+          while k < info.fn_refs.len;
+          t = info.fn_refs[k] else #outOfBounds -> DefId(raw: -1);
+          cur' = match def_to_pos.get(t.raw) {
+            #notFound -> cur,
+            vi -> digraph_builder_add_edge(cur, dsid.node_id(u), dsid.node_id(vi)),
+          };
+        }.cur,
+      };
+    }.b;
+    scc = tarjan_scc(digraph_builder_build(gb));
+    grouped = loop ci {
+      initial .ms: [[DefId]] = [];
+      initial .ks: [HeapItem] = [];
+      while ci < scc.components.len;
+      empty_c: [dsid.NodeId] = [];
+      comp = scc.components[ci] else #outOfBounds -> empty_c;
+      chs = loop j {
+        initial .hs: [HeapItem] = [];
+        while j < comp.len;
+        nid = (comp[j] else #outOfBounds -> dsid.node_id(0)).raw;
+        d = table.def_order[nid] else #outOfBounds -> DefId(raw: 0);
+        p = def_to_pos.get(d.raw) else #notFound -> 0;
+        hs' = hs.push(HeapItem(key0: p, key1: d.raw, key2: 0, node: 0));
+      }.hs;
+      s_chs = sort_heap_items(chs);
+      members = loop j {
+        initial .out: [DefId] = [];
+        while j < s_chs.len;
+        h = s_chs[j] else #outOfBounds -> HeapItem(key0: 0, key1: 0, key2: 0, node: 0);
+        out' = out.push(DefId(raw: h.key1));
+      }.out;
+      min_pos = match s_chs[0] { #outOfBounds -> 0, h -> h.key0 };
+      ms' = ms.push(members);
+      ks' = ks.push(HeapItem(key0: min_pos, key1: ci, key2: 0, node: ci));
+    };
+    sorted_g = sort_heap_items(grouped.ks);
+    loop i {
+      initial .out: [[DefId]] = [];
+      while i < sorted_g.len;
+      h = sorted_g[i] else #outOfBounds -> HeapItem(key0: 0, key1: 0, key2: 0, node: 0);
+      e_d: [DefId] = [];
+      out' = out.push(grouped.ms[h.node] else #outOfBounds -> e_d);
+    }.out
+  }
+}
+
+/// Extracts call-site guard facts across all intra-SCC calls of [members].
+local collect_scc_call_facts(
+  ctx: CertBuildCtx,
+  members: [DefId],
+  verdicts: [DefTerminationVerdict],
+  scc_set: Map(int, bool),
+) -> Map(int, CallSiteFacts) = loop i {
+  initial .all: Map(int, CallSiteFacts) = Map();
+  while i < members.len;
+  def_id = members[i] else #outOfBounds -> DefId(raw: -1);
+  all' = match verdicts[i] {
+    #outOfBounds -> all,
+    v -> {
+      t_res = loop k {
+        initial .t: Map(int, bool) = Map();
+        initial .ks: [ExprId] = [];
+        while k < v.size_change_graphs.len;
+        (t', ks') = match v.size_change_graphs[k] {
+          #outOfBounds -> (t, ks),
+          g -> if scc_set.contains(g.callee.raw) && !t.contains(g.call_expr) {
+            (t.set(g.call_expr, true), ks.push(g.call_expr))
+          } else { (t, ks) },
+        };
+      };
+      if t_res.ks.len == 0 { all } else {
+        match ctx.decl_info.get(def_id.raw) {
+          #notFound -> all,
+          info -> {
+            cmap = extract_callable_call_facts(ctx.ast, ctx.interner, info, t_res.t, [], Map());
+            loop j {
+              initial .m = all;
+              while j < t_res.ks.len;
+              ce = t_res.ks[j] else #outOfBounds -> -1;
+              m' = match cmap.get(ce) { #notFound -> m, cf -> m.set(ce, cf) };
+            }.m
+          },
+        }
+      }
+    },
+  };
+}.all;
+
+/// Synthesizes a self-contained [TerminationCert] for one SCC [members], returning `#none` when any member is
+/// `#unproved` or lacks grounded proof evidence (strictly fail-closed).
+///
+/// Mirrors `crates/zed-stage/src/rec_effects_cert.rs::build_scc_termination_cert`.
+build_scc_termination_cert(ctx: CertBuildCtx, scc_id: int, members: [DefId]) -> TerminationCert | #none {
+  verdicts = loop i {
+    initial .vs: [DefTerminationVerdict] = [];
+    while i < members.len;
+    d = members[i] else #outOfBounds -> DefId(raw: -1);
+    vs' = match ctx.table.verdicts.get(d.raw) { #notFound -> vs, v -> vs.push(v) };
+  }.vs;
+  if verdicts.len != members.len { #none } else {
+    idx_st = loop i {
+      initial .li: Map(int, int) = Map();
+      initial .ss: Map(int, bool) = Map();
+      while i < members.len;
+      d = members[i] else #outOfBounds -> DefId(raw: -1);
+      li' = li.set(d.raw, i);
+      ss' = ss.set(d.raw, true);
+    };
+    member_specs = build_scc_member_specs(
+      ctx.table,
+      ctx.decl_info,
+      ctx.interner,
+      ctx.verified_callees,
+      ctx.neg_defs,
+      members,
+      verdicts,
+      idx_st.ss,
+    );
+    call_facts = collect_scc_call_facts(ctx, members, verdicts, idx_st.ss);
+    slot_floors = infer_scc_slot_floors(verdicts, idx_st.li, call_facts);
+    (call_edges, edge_exprs) = build_scc_call_edges(verdicts, idx_st.li, call_facts, slot_floors);
+    pctx = ProofBuildCtx(
+      ast: ctx.ast,
+      decl_info: ctx.decl_info,
+      fix_orders: ctx.fix_orders,
+      interner: ctx.interner,
+      call_facts:,
+      edge_exprs:,
+      slot_floors:,
+    );
+    match build_proof_witness(pctx, members, verdicts, call_edges, idx_st.li) {
+      #none -> #none,
+      proof_witness -> {
+        claim_pre = loop i {
+          initial .hit = false;
+          while i < verdicts.len && !hit;
+          is_p = match verdicts[i] { #outOfBounds -> false, v -> v.is_preallocated };
+          if is_p {
+            hit' = true;
+          };
+        }.hit;
+        claimed_sb = if claim_pre then compute_claimed_static_bytes(member_specs, verdicts) else OptIntVal(
+          has: false,
+          val: 0,
+        );
+        termination_cert_new(
+          TerminationSccCert(
+            scc_id:,
+            members: member_specs,
+            call_edges:,
+            proof_witness:,
+            claim_preallocated: claim_pre,
+            claimed_static_bytes: claimed_sb,
+          ),
+        )
+      },
+    }
+  }
+}

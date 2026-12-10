@@ -1,0 +1,413 @@
+//! Iterative specialized body walker: prunes dead branches under bound static arguments (respecting
+//! `@cryptosafe`), extracts strictly live calls with `SpecArg` summaries, and accumulates direct live effects
+//! and facts (`design/05-02 §2.5, §2.10`).
+//!
+//! Mirrors: crates/zed-stage/src/spec/eval.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.eval_r1_table.{PureFnTable};
+
+import stage.p2_core.ast_util.{
+  StageResolvedView,
+  collect_expr_def_refs,
+  push_expr_children,
+  push_stmt_children,
+};
+
+import stage.p2_core.check_types.{
+  ExternalEffects,
+  FactSummary,
+  external_effects_join,
+  external_effects_pure,
+  fact_summary_empty,
+};
+
+import stage.spec.{
+  SpecArg,
+  SpecDeadBranches,
+  SpecFallbackReason,
+  spec_dead_branches_is_dead,
+  spec_dead_branches_new,
+};
+
+import stage.spec.const_eval.{ConstEvalCtx, SpecBudget, eval_spec_expr, spec_budget_tick};
+
+import stage.spec.crypto.{CryptoInfo, crypto_info_expr_is_secret};
+
+import stage.spec.eval_call.{
+  LiveCallSite,
+  build_call_spec_args,
+  classify_external_call,
+  classify_spec_arg,
+  make_live_call_site,
+};
+
+import stage.spec.eval_ctrl.{
+  prune_else_arms,
+  prune_if_branch,
+  prune_match_arms,
+  prune_short_circuit,
+  record_push_effects,
+};
+
+import stage.spec.eval_facts.{record_with_facet_summary, seed_decl_direct_facts};
+
+import stage.spec.mask.{FnParamInfo, resolve_direct_fn};
+
+/// Output of evaluating one specialized (or base) body along strictly live paths.
+///
+/// Mirrors `EvalBodyOut`.
+struct EvalBodyOut {
+  dead_branches: SpecDeadBranches,
+  live_calls: [LiveCallSite],
+  direct_effects: ExternalEffects,
+  direct_facts: FactSummary,
+  is_sanitizer: bool,
+  has_opaque_lambda: bool,
+  has_dynamic_indirect_call: bool,
+  escaped_unit_fns: [DefId],
+  limit_hit: SpecFallbackReason | #none,
+}
+
+/// Shared read-only environment passed to `eval_specialized_body`.
+struct EvalEnv {
+  ast: AstArena,
+  resolved: StageResolvedView,
+  pure_fns: PureFnTable,
+  interner: StringInterner,
+  fns: [FnParamInfo],
+  fn_by_def: Map(int, int),
+  crypto: CryptoInfo,
+}
+
+/// Iterative walker state threading scoped constant/closure bindings and live-path output.
+local struct BodyWalkState {
+  env_consts: Map(int, ConstVal),
+  env_closures: Map(int, DefId),
+  budget: SpecBudget,
+  out: EvalBodyOut,
+}
+
+/// Evaluates `eid` under current specialized bindings, updating `st.budget` and latching any budget hit.
+local walk_eval_const(env: EvalEnv, st: BodyWalkState, eid: ExprId) -> (BodyWalkState, ConstVal | #none) {
+  cctx = ConstEvalCtx(
+    ast: env.ast,
+    resolved: env.resolved,
+    interner: env.interner,
+    pure_fns: env.pure_fns,
+    fns: env.fns,
+    fn_by_def: env.fn_by_def,
+  );
+  (b1, ev) = eval_spec_expr(cctx, st.env_consts, st.budget, eid);
+  st1 = st with { budget = b1 };
+  match ev {
+    #constVal(v) -> (st1, v),
+    #dynamic -> (st1, #none),
+    #limitExceeded(r) -> (
+      match st1.out.limit_hit { #none -> st1 with { out = st1.out with { limit_hit = r } }, _ -> st1 },
+      #none,
+    ),
+  }
+}
+
+/// Evaluates [root_expr] along strictly live paths given optional bound parameters `projected_args`.
+///
+/// Mirrors `crates/zed-stage/src/spec/eval.rs::eval_specialized_body`.
+eval_specialized_body(
+  env: EvalEnv,
+  raw_decl: DeclId | #none,
+  fn_info: FnParamInfo | #none,
+  projected_args: [SpecArg],
+  root_expr: ExprId,
+  base_consts: Map(int, ConstVal),
+  budget0: SpecBudget,
+) -> (SpecBudget, EvalBodyOut) {
+  (eff0, facts0, is_san) = match raw_decl {
+    #none -> (external_effects_pure(), fact_summary_empty(), false),
+    rd -> seed_decl_direct_facts(env.ast, env.interner, rd, external_effects_pure(), fact_summary_empty()),
+  };
+  in_cs = match fn_info { #none -> false, fi -> env.crypto.cryptosafe_defs.contains(fi.def.raw) };
+  (bound_ec, bound_cl) = match fn_info {
+    #none -> (base_consts, Map()),
+    fi -> {
+      b_res = loop idx {
+        initial .ec = base_consts;
+        initial .cl: Map(int, DefId) = Map();
+        while idx < fi.param_defs.len;
+        pd = fi.param_defs[idx] else #outOfBounds -> -1;
+        if pd >= 0 && !env.crypto.secret_defs.contains(pd) {
+          arg = projected_args[idx] else #outOfBounds -> #dynamic;
+          (ec', cl') = match arg {
+            #constArg(v) -> (ec.set(pd, v), cl),
+            #closure(g) -> (ec, cl.set(pd, g)),
+            _ -> (ec, cl),
+          };
+        };
+      };
+      (b_res.ec, b_res.cl)
+    },
+  };
+  st0 = BodyWalkState(
+    env_consts: bound_ec,
+    env_closures: bound_cl,
+    budget: budget0,
+    out: EvalBodyOut(
+      dead_branches: spec_dead_branches_new(),
+      live_calls: [],
+      direct_effects: eff0,
+      direct_facts: facts0,
+      is_sanitizer: is_san,
+      has_opaque_lambda: false,
+      has_dynamic_indirect_call: false,
+      escaped_unit_fns: [],
+      limit_hit: #none,
+    ),
+  );
+  fin = run_walk_loop(env, st0, root_expr, in_cs);
+  out1 = if fin.out.is_sanitizer {
+    fin.out with { direct_facts = fin.out.direct_facts with { taints = [] } }
+  } else { fin.out };
+  (fin.budget, out1)
+}
+
+/// Iterative expression traversal loop over `(eid, in_cs)` pairs.
+local run_walk_loop(env: EvalEnv, st0: BodyWalkState, root_expr: ExprId, root_cs: bool) -> BodyWalkState {
+  loop {
+    initial stk: [(ExprId, bool)] = [(root_expr, root_cs)];
+    initial .st = st0;
+    while stk.len > 0 && match st.out.limit_hit { #none -> true, _ -> false };
+    match spec_budget_tick(st.budget, 1) {
+      #err(r) -> {
+        st' = st with { out = st.out with { limit_hit = r } };
+        stk' = [];
+      },
+      #ok(b1) -> {
+        (rest, item) = stk.pop() else #empty -> ([], (-1, false));
+        (eid, in_cs) = item;
+        st1 = st with { budget = b1 };
+        if spec_dead_branches_is_dead(st1.out.dead_branches, eid) {
+          st' = st1;
+          stk' = rest;
+        } else {
+          (st2, stk2) = step_walk_expr(env, st1, eid, in_cs, rest);
+          st' = st2;
+          stk' = stk2;
+        };
+      },
+    };
+  }.st
+}
+
+/// Steps one live expression [eid] inside `run_walk_loop`.
+local step_walk_expr(env: EvalEnv, st0: BodyWalkState, eid: ExprId, in_cs: bool, rest: [(ExprId, bool)]) -> (
+  BodyWalkState,
+  [(ExprId, bool)],
+) {
+  match arena_expr(env.ast, eid) {
+    #none -> (st0, rest),
+    #if(ife) -> {
+      is_sec = in_cs && crypto_info_expr_is_secret(env.crypto, env.ast, env.resolved, env.interner, ife.cond);
+      (st1, cv) = if is_sec then (st0, #none) else walk_eval_const(env, st0, ife.cond);
+      pr = prune_if_branch(
+        env.ast,
+        st1.out.dead_branches,
+        ife.cond,
+        ife.then_branch,
+        ife.else_branch,
+        is_sec,
+        cv,
+      );
+      st2 = st1 with { out = st1.out with { dead_branches = pr.dead } };
+      (st2, push_pairs_rev(rest, pr.live_exprs, in_cs))
+    },
+    #binary(b) -> if b.op == #and || b.op == #or {
+      is_sec = in_cs && crypto_info_expr_is_secret(env.crypto, env.ast, env.resolved, env.interner, b.lhs);
+      (st1, lv) = if is_sec then (st0, #none) else walk_eval_const(env, st0, b.lhs);
+      pr = prune_short_circuit(env.ast, st1.out.dead_branches, b.op, b.lhs, b.rhs, is_sec, lv);
+      st2 = st1 with { out = st1.out with { dead_branches = pr.dead } };
+      (st2, push_pairs_rev(rest, pr.live_exprs, in_cs))
+    } else { (st0, rest.push((b.rhs, in_cs)).push((b.lhs, in_cs))) },
+    #match(m) -> {
+      is_sec = in_cs
+        && crypto_info_expr_is_secret(env.crypto, env.ast, env.resolved, env.interner, m.scrutinee);
+      (st1, sv) = if is_sec then (st0, #none) else walk_eval_const(env, st0, m.scrutinee);
+      pr = prune_match_arms(env.ast, env.interner, st1.out.dead_branches, m.scrutinee, m.arms, is_sec, sv);
+      st2 = st1 with { out = st1.out with { dead_branches = pr.dead } };
+      (st2, push_pairs_rev(rest, pr.live_exprs, in_cs))
+    },
+    #else(el) -> {
+      is_sec = in_cs && crypto_info_expr_is_secret(env.crypto, env.ast, env.resolved, env.interner, el.expr);
+      (st1, bv) = if is_sec then (st0, #none) else walk_eval_const(env, st0, el.expr);
+      pr = prune_else_arms(env.ast, env.interner, st1.out.dead_branches, el.expr, el.arms, is_sec, bv);
+      st2 = st1 with { out = st1.out with { dead_branches = pr.dead } };
+      (st2, push_pairs_rev(rest, pr.live_exprs, in_cs))
+    },
+    #call(c) -> step_walk_call(env, st0, eid, c.callee, c.args, in_cs, rest),
+    #block(blk) -> step_walk_block(env, st0, blk.stmts, blk.tail, in_cs, rest),
+    #withFacet(wf) -> {
+      nf = record_with_facet_summary(env.ast, env.interner, wf.facet, wf.args, st0.out.direct_facts);
+      next_cs = in_cs
+        || match interner_resolve(env.interner, wf.facet) { #none -> false, s -> s == "cryptosafe" };
+      (st0 with { out = st0.out with { direct_facts = nf } }, rest.push((wf.base, next_cs)))
+    },
+    #lambda(lam) -> {
+      lrefs = collect_expr_def_refs(env.ast, env.resolved, lam.body);
+      esc = loop i {
+        initial .acc = st0.out.escaped_unit_fns;
+        while i < lrefs.len;
+        d = lrefs[i] else #outOfBounds -> DefId(raw: -1);
+        acc' = if env.fn_by_def.contains(d.raw) then acc.push(d) else acc;
+      }.acc;
+      (st0 with { out = st0.out with { has_opaque_lambda = true, escaped_unit_fns = esc } }, rest)
+    },
+    _ -> {
+      kids = push_expr_children(env.ast, eid, []);
+      (st0, push_pairs_rev(rest, kids, in_cs))
+    },
+  }
+}
+
+/// Pushes `(eid, in_cs)` pairs in reverse order so LIFO pops visit them forward.
+local push_pairs_rev(stk: [(ExprId, bool)], exprs: [ExprId], in_cs: bool) -> [(ExprId, bool)] {
+  loop {
+    initial i = exprs.len - 1;
+    initial .acc = stk;
+    while i >= 0;
+    acc' = acc.push((exprs[i] else #outOfBounds -> -1, in_cs));
+    i' = i - 1;
+  }.acc
+}
+
+/// Steps a block expression recording external push-statement effects along live paths.
+local step_walk_block(
+  env: EvalEnv,
+  st0: BodyWalkState,
+  stmts: [int],
+  tail: ExprId | #none,
+  in_cs: bool,
+  rest: [(ExprId, bool)],
+) -> (BodyWalkState, [(ExprId, bool)]) {
+  st1 = loop i {
+    initial .st = st0;
+    while i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> -1;
+    st' = match arena_stmt(env.ast, sid) {
+      #push(p) -> {
+        (e1, f1) = record_push_effects(p.target, env.interner, st.out.direct_effects, st.out.direct_facts);
+        st with { out = st.out with { direct_effects = e1, direct_facts = f1 } }
+      },
+      #emit(em) -> match em.target {
+        #none -> st,
+        tgt -> {
+          (e1, f1) = record_push_effects(tgt, env.interner, st.out.direct_effects, st.out.direct_facts);
+          st with { out = st.out with { direct_effects = e1, direct_facts = f1 } }
+        },
+      },
+      _ -> st,
+    };
+  }.st;
+  s0 = match tail { #none -> rest, t -> rest.push((t, in_cs)) };
+  s1 = loop {
+    initial i = stmts.len - 1;
+    initial .acc = s0;
+    while i >= 0;
+    sid = stmts[i] else #outOfBounds -> -1;
+    kids = push_stmt_children(env.ast, sid, []);
+    acc' = push_pairs_rev(acc, kids, in_cs);
+    i' = i - 1;
+  }.acc;
+  (st1, s1)
+}
+
+/// Records external/builtin call effects directly onto [st].
+local record_external_call_effects(
+  env: EvalEnv,
+  st: BodyWalkState,
+  call_eid: ExprId,
+  callee: ExprId,
+) -> BodyWalkState {
+  (ext_e, _, is_dyn) = classify_external_call(env.ast, env.resolved, env.interner, call_eid, callee);
+  st with {
+    out = st.out with {
+      direct_effects = external_effects_join(st.out.direct_effects, ext_e),
+      direct_facts = st.out.direct_facts with {
+        effects = external_effects_join(st.out.direct_facts.effects, ext_e),
+      },
+      has_dynamic_indirect_call = st.out.has_dynamic_indirect_call || is_dyn,
+    },
+  }
+}
+
+/// Steps a call expression recording live user calls or external/builtin effects.
+local step_walk_call(
+  env: EvalEnv,
+  st0: BodyWalkState,
+  call_eid: ExprId,
+  callee: ExprId,
+  args: [CallArg],
+  in_cs: bool,
+  rest: [(ExprId, bool)],
+) -> (BodyWalkState, [(ExprId, bool)]) {
+  resolved_def = match resolve_direct_fn(env.resolved, call_eid, callee) {
+    #none -> #none,
+    d -> match st0.env_closures.get(d.raw) { #notFound -> d, g -> g },
+  };
+  evaled = loop i {
+    initial .st = st0;
+    initial .sargs: [SpecArg] = [];
+    initial .aexprs: [ExprId] = [];
+    while i < args.len;
+    match args[i] {
+      #outOfBounds -> {
+        sargs' = sargs.push(#dynamic);
+      },
+      arg -> match arg.value {
+        #none -> {
+          sargs' = sargs.push(#dynamic);
+        },
+        ae -> {
+          (st1, cv) = walk_eval_const(env, st, ae);
+          st' = st1;
+          sargs' = sargs.push(
+            classify_spec_arg(
+              env.ast,
+              env.resolved,
+              env.interner,
+              env.crypto,
+              st1.env_closures,
+              env.fn_by_def,
+              cv,
+              ae,
+            ),
+          );
+          aexprs' = aexprs.push(ae);
+        },
+      },
+    };
+  };
+  st_fin = match resolved_def {
+    #none -> record_external_call_effects(env, evaled.st, call_eid, callee),
+    cdef -> match env.fn_by_def.get(cdef.raw) {
+      #notFound -> record_external_call_effects(env, evaled.st, call_eid, callee),
+      fi -> {
+        def_fi = FnParamInfo(def: DefId(raw: 0), decl: 0, body: -1, param_defs: [], param_names: []);
+        info = env.fns[fi] else #outOfBounds -> def_fi;
+        raw_args = build_call_spec_args(info, args, evaled.sargs, false, #dynamic);
+        site = make_live_call_site(call_eid, cdef, raw_args);
+        evaled.st with { out = evaled.st.out with { live_calls = evaled.st.out.live_calls.push(site) } }
+      },
+    },
+  };
+  (st_fin, push_pairs_rev(rest, evaled.aexprs, in_cs))
+}

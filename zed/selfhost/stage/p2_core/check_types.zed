@@ -1,0 +1,491 @@
+//! `zed-check` boundary data structures for `zed/selfhost/stage/` Part 2 (`ExternalEffects`, `FactSummary`,
+//! `DeadBranchReason`, `KnownFacts`, termination verdicts, theory/chain expressions, checker-stage extension
+//! profiles, and callable residual introspection operands).
+//!
+//! Imports `intern`, `span`, `hash`, `diag`, `resolve.model`, `syntax.ast.ids`, and `zir` directly with zero
+//! shadow copies.
+
+import diag.model.{DiagDoc, diag_error};
+
+import hash.digest.{Digest};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.p2_core.arr.{insert_sorted_sym, merge_sorted_syms, sorted_syms_contains};
+
+/// Monotone two-bit lattice of implicit external-effect facts (`design/03-06 §6.1`).
+///
+/// ## Fields
+/// - [reads_external]: `true` iff live code directly or transitively reads an external port.
+/// - [writes_external]: `true` iff live code directly or transitively writes external state.
+struct ExternalEffects { reads_external: bool, writes_external: bool }
+
+/// Structurally pure [ExternalEffects].
+external_effects_pure() -> ExternalEffects = ExternalEffects(reads_external: false, writes_external: false);
+
+/// External read-only [ExternalEffects].
+external_effects_reads() -> ExternalEffects = ExternalEffects(reads_external: true, writes_external: false);
+
+/// External write-only [ExternalEffects].
+external_effects_writes() -> ExternalEffects = ExternalEffects(reads_external: false, writes_external: true);
+
+/// External read-and-write [ExternalEffects].
+external_effects_rw() -> ExternalEffects = ExternalEffects(reads_external: true, writes_external: true);
+
+/// Lattice join of two [ExternalEffects] records.
+///
+/// ## Params
+/// - [a]: Left effect summary.
+/// - [b]: Right effect summary.
+///
+/// ## Returns
+/// Component-wise disjunction.
+external_effects_join(a: ExternalEffects, b: ExternalEffects) -> ExternalEffects = ExternalEffects(
+  reads_external: a.reads_external || b.reads_external,
+  writes_external: a.writes_external || b.writes_external,
+);
+
+/// Returns `true` iff [e] neither reads nor writes external state.
+///
+/// ## Params
+/// - [e]: Effect summary.
+///
+/// ## Returns
+/// `true` when pure.
+external_effects_is_pure(e: ExternalEffects) -> bool = !e.reads_external && !e.writes_external;
+
+/// Unified path-sensitive compiler fact summary propagated along live branches and SCCs
+/// (`design/05-02 §2.5`).
+///
+/// All symbol arrays are canonically sorted and deduplicated by `SymId.raw`.
+///
+/// ## Fields
+/// - [effects]: Compiler-inferred `readsExternal`/`writesExternal`.
+/// - [reads_order_dependent_external]: `true` iff live code reaches an order-dependent external read.
+/// - [writes_non_keypath_external]: `true` iff live code performs a non-keypath external write.
+/// - [taints]: Sorted deduplicated taint label symbols.
+/// - [capability_grants]: Sorted deduplicated capability-grant symbols.
+/// - [facets]: Sorted deduplicated attached facet symbols.
+struct FactSummary {
+  effects: ExternalEffects,
+  reads_order_dependent_external: bool,
+  writes_non_keypath_external: bool,
+  taints: [SymId],
+  capability_grants: [SymId],
+  facets: [SymId],
+}
+
+/// Returns an empty pure, untainted, grant-free, facet-free [FactSummary].
+fact_summary_empty() -> FactSummary = FactSummary(
+  effects: external_effects_pure(),
+  reads_order_dependent_external: false,
+  writes_non_keypath_external: false,
+  taints: [],
+  capability_grants: [],
+  facets: [],
+);
+
+/// Returns `true` when [f] carries zero effects, taints, grants, or facets.
+///
+/// ## Params
+/// - [f]: Fact summary.
+///
+/// ## Returns
+/// `true` when empty.
+fact_summary_is_empty(f: FactSummary) -> bool = external_effects_is_pure(f.effects)
+  && !f.reads_order_dependent_external
+  && !f.writes_non_keypath_external
+  && f.taints.len == 0
+  && f.capability_grants.len == 0
+  && f.facets.len == 0;
+
+/// Joins [other] into [base] while preserving sorted deduplicated symbol arrays.
+///
+/// ## Params
+/// - [base]: Left summary.
+/// - [other]: Right summary.
+///
+/// ## Returns
+/// Lattice join of [base] and [other].
+fact_summary_join(base: FactSummary, other: FactSummary) -> FactSummary = FactSummary(
+  effects: external_effects_join(base.effects, other.effects),
+  reads_order_dependent_external: base.reads_order_dependent_external || other.reads_order_dependent_external,
+  writes_non_keypath_external: base.writes_non_keypath_external || other.writes_non_keypath_external,
+  taints: merge_sorted_syms(base.taints, other.taints),
+  capability_grants: merge_sorted_syms(base.capability_grants, other.capability_grants),
+  facets: merge_sorted_syms(base.facets, other.facets),
+);
+
+/// Checks membership of [tag] in `f.taints` in `O(log n)` time with zero allocations.
+fact_summary_has_taint(f: FactSummary, tag: SymId) -> bool = sorted_syms_contains(f.taints, tag);
+
+/// Checks membership of [grant] in `f.capability_grants` in `O(log n)` time with zero allocations.
+fact_summary_has_grant(f: FactSummary, grant: SymId) -> bool = sorted_syms_contains(
+  f.capability_grants,
+  grant,
+);
+
+/// Checks membership of [facet] in `f.facets` in `O(log n)` time with zero allocations.
+fact_summary_has_facet(f: FactSummary, facet: SymId) -> bool = sorted_syms_contains(f.facets, facet);
+
+/// Inserts [sym] into `f.taints` in canonical sorted order.
+fact_summary_add_taint(f: FactSummary, sym: SymId) -> FactSummary = f with {
+  taints = insert_sorted_sym(f.taints, sym),
+};
+
+/// Inserts [sym] into `f.capability_grants` in canonical sorted order.
+fact_summary_add_grant(f: FactSummary, sym: SymId) -> FactSummary = f with {
+  capability_grants = insert_sorted_sym(f.capability_grants, sym),
+};
+
+/// Inserts [sym] into `f.facets` in canonical sorted order.
+fact_summary_add_facet(f: FactSummary, sym: SymId) -> FactSummary = f with {
+  facets = insert_sorted_sym(f.facets, sym),
+};
+
+/// Static reason why a branch, handler, or short-circuit operand was proved unreachable
+/// (`design/05-02 §2.5`).
+///
+/// ## Variants
+/// - [#ifConditionPruned]: `if`/`else` arm proved dead.
+/// - [#matchArmUnreachable]: `match` arm proved unreachable.
+/// - [#elseHandlerDisjoint]: `else` handler pattern disjoint from remaining failure atoms.
+/// - [#shortCircuitPruned]: Right operand of `&&`/`||` never evaluated.
+type DeadBranchReason = #ifConditionPruned
+  | #matchArmUnreachable
+  | #elseHandlerDisjoint
+  | #shortCircuitPruned;
+
+/// Recorded statically dead branch root and controlling guard expression.
+///
+/// ## Fields
+/// - [branch]: Root AST expression of the dead branch.
+/// - [reason]: Static pruning reason.
+/// - [guard_expr]: Optional controlling guard expression (`-1` when absent).
+struct DeadBranchEntry { branch: ExprId, reason: DeadBranchReason, guard_expr: int }
+
+/// Settled compile-time facts discovered across interleaved DAG layers.
+///
+/// ## Fields
+/// - [const_defs]: Settled top-level binding constants keyed by `DefId.raw`.
+/// - [const_exprs]: Settled constant expressions keyed by `ExprId`.
+struct KnownFacts { const_defs: Map(int, ConstVal), const_exprs: Map(int, ConstVal) }
+
+/// Creates an empty [KnownFacts] table.
+known_facts_new() -> KnownFacts = KnownFacts(const_defs: Map(), const_exprs: Map());
+
+/// Closed-form call/step bound recorded per definition (`design/05-02 §4.4`).
+type CallBound = #constant | #logarithmic | #linear | #nLogN | #polynomial(int) | #lexBound | #unbounded;
+
+/// Reason why the termination checker refused an unproved cycle.
+type CycleWitnessReason = #unrankedCycle | #negativeMu | #unboundedLoop | #indirectCall;
+
+/// Checker-level size-change relation (`Strict` vs `Weak`).
+type SizeRel = #strict | #weak;
+
+/// Checker-level descent origin for one parameter relation.
+type DescentOrigin = #structuralSubterm | #numericDiff | #numericDiv(int) | #explicitMeasure;
+
+/// One size-change edge `(src_param -> dst_param)` inside a [SizeChangeGraph].
+struct SizeChangeEdge { src_param: int, dst_param: int, rel: SizeRel, origin: DescentOrigin }
+
+/// Size-change call-site graph recorded by `zed-check`.
+struct SizeChangeGraph {
+  caller: DefId,
+  callee: DefId,
+  call_expr: ExprId,
+  edges: [SizeChangeEdge],
+  is_tail_call: bool,
+}
+
+/// One parameter slot in a BKN07 lexicographic ranking level.
+struct LexRankSlot { def_id: DefId, param_index: int, param_name: SymId }
+
+/// One level of a lexicographic ranking tuple.
+struct LexRankLevel { def_params: [LexRankSlot] }
+
+/// Closed 6-entry termination proof kind plus explicit `@measure`.
+type TerminationProofKind = #acyclic
+  | #structuralDescent(int, SymId)
+  | #numericDescent(int, SymId, int)
+  | #finiteCombinator(int)
+  | #boundedLoop(int, int)
+  | #lexicographic([LexRankLevel])
+  | #explicitMeasure(ExprId);
+
+/// Checker-level termination verdict before independent `verify` replay.
+type EndingVerdict = #alwaysEnds(TerminationProofKind)
+  | #fuelBounded(int, SymId)
+  | #unproved(CycleWitnessReason);
+
+/// Static memory bound verdict (`design/05-02 §4.4`).
+type MemoryVerdict = #staticBytes(int) | #linearIn(int) | #bounded | #unbounded;
+
+/// Per-definition termination and memory verdict from `zed-check`.
+struct DefTerminationVerdict {
+  def_id: DefId,
+  name: SymId,
+  span: Span,
+  is_total_annotated: bool,
+  is_preallocated: bool,
+  fuel_limit: int | #none,
+  fuel_exhaust_atom: SymId | #none,
+  ending: EndingVerdict,
+  call_bound: CallBound,
+  memory: MemoryVerdict,
+  size_change_graphs: [SizeChangeGraph],
+}
+
+/// Unit-wide termination verdict table.
+struct TerminationTable { verdicts: Map(int, DefTerminationVerdict), def_order: [DefId] }
+
+/// Returns an empty [TerminationTable].
+termination_table_empty() -> TerminationTable = TerminationTable(verdicts: Map(), def_order: []);
+
+/// Creates an empty [TerminationTable].
+termination_table_new() -> TerminationTable = TerminationTable(verdicts: Map(), def_order: []);
+
+/// Fixpoint domain kind for bounded loop classification.
+type FixDomainKind = #lattice | #definedness;
+
+/// Loop iteration order classification.
+type IterationOrder = #sequential | #fix(FixDomainKind);
+
+/// Checked recursive `.fold` Euler-tour plan.
+struct RecFoldPlan {
+  expr: ExprId,
+  target_def: DefId | #none,
+  scc_member_count: int,
+  parallel_independent_children: bool,
+  fused_from_map: ExprId | #none,
+  span: Span,
+}
+
+/// Checked regular `.map` Euler-tour plan.
+struct RecMapPlan {
+  expr: ExprId,
+  target_def: DefId,
+  is_recursive: bool,
+  identity_preserving: bool,
+  composed_from_map: ExprId | #none,
+  map_fold_fusion_ready: bool,
+  span: Span,
+}
+
+/// Checker-stage profile audited before registering a `@decides` normalizer (`design/04-04 §2.2`).
+///
+/// ## Fields
+/// - [name]: Extension normalizer name.
+/// - [is_algebraic_total]: `true` when verified `@total` without `@fuel`.
+/// - [uses_fuel]: `true` when `@fuel(n)` is used (disallowed).
+/// - [uses_ports]: `true` when external ports are accessed (disallowed).
+/// - [asserts_axiom]: `true` when trying to assert an unproved `#axiom` (disallowed).
+/// - [is_definite]: `true` when returning a definite `bool` verdict.
+/// - [span]: Declaration span.
+struct CheckerStageProfile {
+  name: Utf8String,
+  is_algebraic_total: bool,
+  uses_fuel: bool,
+  uses_ports: bool,
+  asserts_axiom: bool,
+  is_definite: bool,
+  span: Span,
+}
+
+/// Audits [profile] against Zed's checker-stage extension rules (`design/04-04 §2.2`).
+///
+/// ## Params
+/// - [profile]: Checker-stage extension profile.
+///
+/// ## Returns
+/// `#ok` when all rules hold, or `#err([DiagDoc])` listing every violation.
+check_extension_stage(profile: CheckerStageProfile) -> #ok | #err([DiagDoc]) {
+  d0: [DiagDoc] = [];
+  d1 = if !profile.is_algebraic_total then d0.push(
+    diag_error("E_STAGE_NOT_TOTAL", profile.span, "extension must be algebraically `@total`"),
+  ) else d0;
+  d2 = if profile.uses_fuel then d1.push(
+    diag_error("E_STAGE_USES_FUEL", profile.span, "extension cannot use `@fuel(n)`"),
+  ) else d1;
+  d3 = if profile.uses_ports then d2.push(
+    diag_error("E_STAGE_USES_PORTS", profile.span, "extension cannot access external ports"),
+  ) else d2;
+  d4 = if profile.asserts_axiom then d3.push(
+    diag_error("E_STAGE_ASSERTS_AXIOM", profile.span, "extension cannot assert `#axiom`"),
+  ) else d3;
+  d5 = if !profile.is_definite then d4.push(
+    diag_error("E_STAGE_INDEFINITE", profile.span, "extension must return a definite verdict"),
+  ) else d4;
+  if d5.len == 0 then #ok else #err(d5)
+}
+
+/// Evaluation stage distinguishing compile-time staging from dynamic runtime (`design/05-02 §3.7`).
+type EvalStage = #compileTime | #runtime;
+
+/// Introspection stage classification for `f::residual`.
+type IntrospectStage = #compileTimeOnly;
+
+/// Diagnostic code when `::residual` is applied to a non-declared callable.
+e_introspect_decl_required() -> Utf8String = "E_INTROSPECT_DECL_REQUIRED";
+
+/// Diagnostic code when a `#hint` / `::residual` query escapes the compile-time ceiling.
+e_introspect_stage_violation() -> Utf8String = "E_INTROSPECT_STAGE_VIOLATION";
+
+/// Diagnostic code when `@total` fails independent termination replay.
+e_total_unproved_termination() -> Utf8String = "E_TOTAL_UNPROVED_TERMINATION";
+
+/// Diagnostic code when `@preallocated` fails independent static-memory replay.
+e_preallocated_unbounded() -> Utf8String = "E_PREALLOCATED_UNBOUNDED";
+
+/// Callable operand supplied to `f::residual` introspection (`design/04-06 §8.1`).
+///
+/// ## Variants
+/// - [#declaredFn]: Top-level declared function `(func_id, body, name)`.
+/// - [#zirRef]: Direct ZIR reference `(func_id, body)`.
+/// - [#literalLambda]: Inline lambda literal `(body)`.
+/// - [#localFnValue]: Parameter or local callable variable `(var_name)` (rejected).
+type CallableOperand = #declaredFn(FuncId, RegionId, Utf8String)
+  | #zirRef(FuncId, RegionId)
+  | #literalLambda(RegionId)
+  | #localFnValue(Utf8String);
+
+/// Validates declaration restriction and `#hint` stage ceiling for `f::residual`.
+///
+/// ## Params
+/// - [operand]: Target callable operand.
+/// - [stage]: Evaluation stage (`#compileTime` required).
+/// - [span]: Read site span.
+///
+/// ## Returns
+/// `#ok((body, #compileTimeOnly))` or `#err(DiagDoc)`.
+read_callable_residual(operand: CallableOperand, stage: EvalStage, span: Span) -> #ok(
+  (RegionId, IntrospectStage),
+)
+  | #err(DiagDoc) {
+  if stage == #runtime {
+    #err(
+      diag_error(
+        e_introspect_stage_violation(),
+        span,
+        "`::residual` is restricted to compile-time stage (`#hint` ceiling)",
+      ),
+    )
+  } else {
+    match operand {
+      #declaredFn(_, body, _) -> #ok((body, #compileTimeOnly)),
+      #zirRef(_, body) -> #ok((body, #compileTimeOnly)),
+      #literalLambda(body) -> #ok((body, #compileTimeOnly)),
+      #localFnValue(vname) -> #err(
+        diag_error(
+          e_introspect_decl_required(),
+          span,
+          "`::residual` requires a declared callable, not local `" ++ vname ++ "`",
+        ),
+      ),
+    }
+  }
+}
+
+/// Value literal inside `zed-check::theories` (`TheoryVal`).
+type TheoryVal = #bool(bool) | #int(int) | #atom(SymId) | #tuple([TheoryVal]);
+
+/// Unary operator inside `zed-check::theories`.
+type TheoryUnOp = #neg | #not | #abs;
+
+/// Binary operator inside `zed-check::theories`.
+type TheoryBinOp = #add
+  | #sub
+  | #mul
+  | #divEuclid
+  | #modEuclid
+  | #eq
+  | #ne
+  | #lt
+  | #le
+  | #gt
+  | #ge
+  | #and
+  | #or
+  | #implies;
+
+/// Expression tree inside `zed-check::theories` (`TheoryExpr`).
+type TheoryExpr = #val(TheoryVal)
+  | #var(SymId)
+  | #unary(TheoryUnOp, TheoryExpr)
+  | #binary(TheoryBinOp, TheoryExpr, TheoryExpr)
+  | #ifExpr(TheoryExpr, TheoryExpr, TheoryExpr)
+  | #tuple([TheoryExpr])
+  | #call(SymId, [TheoryExpr])
+  | #letExpr(SymId, TheoryExpr, TheoryExpr);
+
+/// Structural navigation step inside `zed-check::theories` (`TheoryPathStep`).
+type TheoryPathStep = #unaryArg
+  | #binaryLhs
+  | #binaryRhs
+  | #ifCond
+  | #ifThen
+  | #ifElse
+  | #tupleElem(int)
+  | #callArg(int)
+  | #letValue
+  | #letBody;
+
+/// Rewrite path inside `zed-check::theories`.
+struct TheoryPath { steps: [TheoryPathStep] }
+
+/// Rewrite direction inside `zed-check::theories`.
+type TheoryRewriteDir = #leftToRight | #rightToLeft;
+
+/// Chain transitivity relation inside `zed-check::theories`.
+type ChainRelation = #eq | #implies | #le | #lt;
+
+/// Maps [ChainRelation] to its corresponding [TheoryBinOp].
+chain_relation_to_bin_op(rel: ChainRelation) -> TheoryBinOp = match rel {
+  #eq -> #eq,
+  #implies -> #implies,
+  #le -> #le,
+  #lt -> #lt,
+};
+
+/// Named variable binding `(sym, expr)` used by theory rewrite links.
+struct TheoryExprBind { sym: SymId, expr: TheoryExpr }
+
+/// Justification payload for `#lawRewrite` inside [ChainLinkKind].
+struct ChainLawRewrite {
+  law_name: SymId,
+  direction: TheoryRewriteDir,
+  at: TheoryPath,
+  rewrite_rhs: bool,
+  bindings: [TheoryExprBind],
+}
+
+/// Justification for a single step in a [ChainDerivation].
+type ChainLinkKind = #reflexivity
+  | #lawRewrite(ChainLawRewrite)
+  | #lawUse(SymId, [TheoryExpr])
+  | #reflectHint(SymId)
+  | #assume(Utf8String)
+  | #hypothesis
+  | #symmetryHyp;
+
+/// One step in a [ChainDerivation].
+struct ChainStep { relation: ChainRelation, justification: ChainLinkKind }
+
+/// Structured `#chain` derivation from `zed-check::theories`.
+struct ChainDerivation { hypotheses: [TheoryExpr], claims: [TheoryExpr], steps: [ChainStep] }
+
+/// One algebraic law declared inside an [ExpandedTheory].
+struct TheoryLaw { name: SymId, binders: [SymId], full_prop: TheoryExpr }
+
+/// Flattened theory interface ready for kernel law registration.
+struct ExpandedTheory { name: SymId, laws: [TheoryLaw], interface_digest: Digest }

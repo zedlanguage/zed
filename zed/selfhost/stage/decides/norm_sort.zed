@@ -1,0 +1,493 @@
+//! Commutative spine sorting via `assoc`/`comm` rewrites, structural path replacement, and contiguous
+//! `ProofTerm::Chain` witness assembly for `stage.decides.norm_chain`.
+//!
+//! Mirrors: crates/zed-stage/src/decides/norm_sort.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest, digest_cmp, digest_zero};
+
+import intern.interner.{SymId};
+
+import verify.proof_kernel.expr.{ProofExpr, expr_bool, expr_call};
+
+import verify.proof_kernel.hash.{expr_digest};
+
+import verify.proof_kernel.term.{
+  ChainTerm,
+  LawId,
+  PathStep,
+  ProofPath,
+  ProofTerm,
+  ReflectTerm,
+  RewriteDir,
+  RewriteTerm,
+  SymExprBind,
+};
+
+import stage.decides.{DecidesError};
+
+import stage.decides.kernel_exec.{
+  ReflectMeter,
+  estimate_expr_bytes,
+  reflect_meter_charge_bytes,
+  reflect_meter_tick,
+};
+
+/// Configuration for witness-producing monoid / commutative-monoid normalization.
+///
+/// Mirrors `MonoidNormConfig`.
+struct MonoidNormConfig {
+  op: SymId,
+  identity: SymId | #none,
+  assoc_law: LawId,
+  comm_law: LawId | #none,
+  left_id_law: LawId | #none,
+  right_id_law: LawId | #none,
+  tautology_law: LawId | #none,
+}
+
+/// Recorded single rewrite step emitted during normalization.
+///
+/// Mirrors `RewriteRecord`.
+struct RewriteRecord {
+  rule: LawId,
+  direction: RewriteDir,
+  sub_path: [PathStep],
+  bindings: [SymExprBind],
+  after: ProofExpr,
+}
+
+/// Replaces the subexpression of [root] at right-spine/call-arg path [path] with [replacement] iteratively.
+///
+/// Mirrors `replace_at`.
+replace_at(root: ProofExpr, path: [PathStep], replacement: ProofExpr) -> ProofExpr {
+  if path.len == 0 { replacement } else {
+    walk = loop i {
+      initial cur = root;
+      initial .frames: [(SymId, [ProofExpr], int)] = [];
+      initial .ok = true;
+      while i < path.len && ok;
+      match path[i] else #outOfBounds -> #unaryArg {
+        #callArg(arg_i) -> match cur {
+          #call(c) -> if arg_i >= 0 && arg_i < c.args.len {
+            frames' = frames.push((c.func, c.args, arg_i));
+            cur' = c.args[arg_i] else #outOfBounds -> expr_bool(false);
+          } else {
+            ok' = false;
+          },
+          _ -> {
+            ok' = false;
+          },
+        },
+        _ -> {
+          ok' = false;
+        },
+      };
+    };
+    if !walk.ok { root } else {
+      loop {
+        initial i = walk.frames.len - 1;
+        initial .acc = replacement;
+        while i >= 0;
+        empty_args: [ProofExpr] = [];
+        (fn_s, args, idx) = walk.frames[i] else #outOfBounds -> (SymId(raw: 0), empty_args, 0);
+        args1 = if idx >= 0 && idx < args.len then (args.set(idx, acc) else #outOfBounds -> []) else args;
+        acc' = expr_call(fn_s, args1);
+        i' = i - 1;
+      }.acc
+    }
+  }
+}
+
+/// Extracts leaves along a right-associated [op]-spine together with precomputed BLAKE3 keys.
+local extract_spine_leaves(root: ProofExpr, op: SymId) -> [(Digest, ProofExpr)] {
+  res = loop {
+    initial .cur = root;
+    initial .leaves: [(Digest, ProofExpr)] = [];
+    initial done = false;
+    while !done;
+    match cur {
+      #call(c) -> if c.func.raw == op.raw && c.args.len == 2 {
+        a0 = c.args[0] else #outOfBounds -> expr_bool(false);
+        a1 = c.args[1] else #outOfBounds -> expr_bool(false);
+        leaves' = leaves.push((expr_digest(a0), a0));
+        cur' = a1;
+      } else {
+        done' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  res.leaves.push((expr_digest(res.cur), res.cur))
+}
+
+/// Rebuilds a right-associated [op]-spine from `items[start..items.len]`.
+local rebuild_right_spine_from(op: SymId, items: [(Digest, ProofExpr)], start: int) -> ProofExpr {
+  last_idx = items.len - 1;
+  (_, last_e) = items[last_idx] else #outOfBounds -> (digest_zero(), expr_bool(false));
+  loop {
+    initial i = last_idx - 1;
+    initial .acc = last_e;
+    while i >= start;
+    (_, leaf) = items[i] else #outOfBounds -> (digest_zero(), expr_bool(false));
+    acc' = expr_call(op, [leaf, acc]);
+    i' = i - 1;
+  }.acc
+}
+
+/// Builds a path of [depth] `#callArg(1)` steps.
+local right_spine_path(depth: int) -> [PathStep] = loop _i {
+  initial .out: [PathStep] = [];
+  while _i < depth;
+  out' = out.push(#callArg(1));
+}.out;
+
+/// Emits the 3-step `assoc-comm-assoc` adjacent swap witness in a right-associated spine.
+local swap_adjacent_with_rest(
+  cur0: ProofExpr,
+  op: SymId,
+  assoc_law: LawId,
+  assoc_b: [SymId],
+  comm_law: LawId,
+  comm_b: [SymId],
+  path: [PathStep],
+  a: ProofExpr,
+  b: ProofExpr,
+  rest: ProofExpr,
+  steps0: [RewriteRecord],
+  meter0: ReflectMeter,
+) -> #ok((ProofExpr, [RewriteRecord], ReflectMeter)) | #err(DecidesError) {
+  b0 = assoc_b[0] else #outOfBounds -> SymId(raw: 0);
+  b1 = assoc_b[1] else #outOfBounds -> SymId(raw: 0);
+  b2 = assoc_b[2] else #outOfBounds -> SymId(raw: 0);
+  cb0 = comm_b[0] else #outOfBounds -> SymId(raw: 0);
+  cb1 = comm_b[1] else #outOfBounds -> SymId(raw: 0);
+  s1 = expr_call(op, [expr_call(op, [a, b]), rest]);
+  after1 = replace_at(cur0, path, s1);
+  match reflect_meter_tick(meter0, 1) {
+    #err(e) -> #err(e),
+    #ok(m1) -> match reflect_meter_charge_bytes(m1, estimate_expr_bytes(after1)) {
+      #err(e) -> #err(e),
+      #ok(m2) -> {
+        r1 = RewriteRecord(
+          rule: assoc_law,
+          direction: #rightToLeft,
+          sub_path: path,
+          bindings: [
+            SymExprBind(var: b0, expr: a),
+            SymExprBind(var: b1, expr: b),
+            SymExprBind(var: b2, expr: rest),
+          ],
+          after: after1,
+        );
+        left_path = path.push(#callArg(0));
+        after2 = replace_at(after1, left_path, expr_call(op, [b, a]));
+        match reflect_meter_tick(m2, 1) {
+          #err(e) -> #err(e),
+          #ok(m3) -> match reflect_meter_charge_bytes(m3, estimate_expr_bytes(after2)) {
+            #err(e) -> #err(e),
+            #ok(m4) -> {
+              r2 = RewriteRecord(
+                rule: comm_law,
+                direction: #leftToRight,
+                sub_path: left_path,
+                bindings: [SymExprBind(var: cb0, expr: a), SymExprBind(var: cb1, expr: b)],
+                after: after2,
+              );
+              s3 = expr_call(op, [b, expr_call(op, [a, rest])]);
+              after3 = replace_at(after2, path, s3);
+              match reflect_meter_tick(m4, 1) {
+                #err(e) -> #err(e),
+                #ok(m5) -> match reflect_meter_charge_bytes(m5, estimate_expr_bytes(after3)) {
+                  #err(e) -> #err(e),
+                  #ok(m6) -> {
+                    r3 = RewriteRecord(
+                      rule: assoc_law,
+                      direction: #leftToRight,
+                      sub_path: path,
+                      bindings: [
+                        SymExprBind(var: b0, expr: b),
+                        SymExprBind(var: b1, expr: a),
+                        SymExprBind(var: b2, expr: rest),
+                      ],
+                      after: after3,
+                    );
+                    #ok((after3, steps0.push(r1).push(r2).push(r3), m6))
+                  },
+                },
+              }
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Executes one adjacent swap step at spine index `j - 1` vs `j`.
+local swap_spine_at(
+  cur: ProofExpr,
+  items: [(Digest, ProofExpr)],
+  j: int,
+  op: SymId,
+  assoc_law: LawId,
+  assoc_b: [SymId],
+  comm_law: LawId,
+  comm_b: [SymId],
+  steps: [RewriteRecord],
+  m1: ReflectMeter,
+) -> #ok((ProofExpr, [RewriteRecord], ReflectMeter)) | #err(DecidesError) {
+  cb0 = comm_b[0] else #outOfBounds -> SymId(raw: 0);
+  cb1 = comm_b[1] else #outOfBounds -> SymId(raw: 0);
+  (_, a) = items[j - 1] else #outOfBounds -> (digest_zero(), expr_bool(false));
+  (_, b) = items[j] else #outOfBounds -> (digest_zero(), expr_bool(false));
+  path = right_spine_path(j - 1);
+  if j + 1 < items.len {
+    rest = rebuild_right_spine_from(op, items, j + 1);
+    swap_adjacent_with_rest(cur, op, assoc_law, assoc_b, comm_law, comm_b, path, a, b, rest, steps, m1)
+  } else {
+    after = replace_at(cur, path, expr_call(op, [b, a]));
+    match reflect_meter_tick(m1, 1) {
+      #err(e) -> #err(e),
+      #ok(m2) -> match reflect_meter_charge_bytes(m2, estimate_expr_bytes(after)) {
+        #err(e) -> #err(e),
+        #ok(m3) -> #ok(
+          (
+            after,
+            steps.push(
+              RewriteRecord(
+                rule: comm_law,
+                direction: #leftToRight,
+                sub_path: path,
+                bindings: [SymExprBind(var: cb0, expr: a), SymExprBind(var: cb1, expr: b)],
+                after:,
+              ),
+            ),
+            m3,
+          ),
+        ),
+      },
+    }
+  }
+}
+
+/// Sorts a right-associated commutative spine using precomputed leaf BLAKE3 keys and adjacent `assoc`/`comm`
+/// witness rewrites.
+///
+/// Mirrors `crates/zed-stage/src/decides/norm_sort.rs::sort_spine_with_swaps`.
+sort_spine_with_swaps(
+  cur0: ProofExpr,
+  op: SymId,
+  assoc_law: LawId,
+  assoc_b: [SymId],
+  comm_law: LawId,
+  comm_b: [SymId],
+  steps0: [RewriteRecord],
+  meter0: ReflectMeter,
+) -> #ok((ProofExpr, [RewriteRecord], ReflectMeter)) | #err(DecidesError) {
+  items0 = extract_spine_leaves(cur0, op);
+  if items0.len < 2 { #ok((cur0, steps0, meter0)) } else {
+    outer = loop {
+      initial i = 1;
+      initial .cur = cur0;
+      initial .items = items0;
+      initial .steps = steps0;
+      initial .m = meter0;
+      initial .err: DecidesError | #none = #none;
+      while i < items.len && match err { #none -> true, _ -> false };
+      inner = loop {
+        initial j = i;
+        initial .c = cur;
+        initial .its = items;
+        initial .st = steps;
+        initial .mm = m;
+        initial .ee: DecidesError | #none = #none;
+        initial done = false;
+        while j > 0 && !done && match ee { #none -> true, _ -> false };
+        (da, a) = its[j - 1] else #outOfBounds -> (digest_zero(), expr_bool(false));
+        (db, b) = its[j] else #outOfBounds -> (digest_zero(), expr_bool(false));
+        if digest_cmp(da, db) <= 0 {
+          done' = true;
+        } else {
+          match reflect_meter_tick(mm, 1) {
+            #err(e) -> {
+              ee' = e;
+            },
+            #ok(m1) -> match swap_spine_at(c, its, j, op, assoc_law, assoc_b, comm_law, comm_b, st, m1) {
+              #err(e) -> {
+                ee' = e;
+              },
+              #ok((c_n, st_n, m_n)) -> {
+                its1: [(Digest, ProofExpr)] = its.set(j - 1, (db, b)) else #outOfBounds -> [];
+                its2 = its1.set(j, (da, a)) else #outOfBounds -> [];
+                c' = c_n;
+                its' = its2;
+                st' = st_n;
+                mm' = m_n;
+                j' = j - 1;
+              },
+            },
+          };
+        };
+      };
+      cur' = inner.c;
+      items' = inner.its;
+      steps' = inner.st;
+      m' = inner.mm;
+      err' = inner.ee;
+      i' = i + 1;
+    };
+    match outer.err { #none -> #ok((outer.cur, outer.steps, outer.m)), e -> #err(e) }
+  }
+}
+
+/// Handles zero-step identity proof assembly via tautology reflection or `left_id` roundtrip.
+local assemble_zero_step_proof(
+  lhs: ProofExpr,
+  rhs: ProofExpr,
+  cfg: MonoidNormConfig,
+  lid_b: SymId | #none,
+  goal: ProofExpr,
+  meter0: ReflectMeter,
+) -> #ok((ProofTerm, ReflectMeter)) | #err(DecidesError) {
+  match cfg.tautology_law {
+    #none -> match cfg.identity {
+      #none -> #err(#chainConversion("zero-step identity requires left_id_law or tautology_law")),
+      id_sym -> match cfg.left_id_law {
+        #none -> #err(#chainConversion("zero-step identity requires left_id_law or tautology_law")),
+        lid_law -> match lid_b {
+          #none -> #err(#chainConversion("missing left_id_law binder")),
+          b -> {
+            lifted = expr_call(cfg.op, [expr_call(id_sym, []), lhs]);
+            s0: ProofTerm = #rewrite(
+              RewriteTerm(
+                rule: lid_law,
+                direction: #rightToLeft,
+                at: ProofPath(steps: [#binaryLhs]),
+                bindings: [SymExprBind(var: b, expr: lhs)],
+              ),
+            );
+            s1: ProofTerm = #rewrite(
+              RewriteTerm(
+                rule: lid_law,
+                direction: #leftToRight,
+                at: ProofPath(steps: [#binaryLhs]),
+                bindings: [SymExprBind(var: b, expr: rhs)],
+              ),
+            );
+            #ok((#chain(ChainTerm(kind: #equality, claims: [lhs, lifted, rhs], steps: [s0, s1])), meter0))
+          },
+        },
+      },
+    },
+    taut -> #ok(
+      (#reflect(ReflectTerm(sound: taut, formula: goal, formula_digest: expr_digest(goal))), meter0),
+    ),
+  }
+}
+
+/// Appends forward LHS rewrite records onto `(claims, steps)`.
+local append_lhs_chain_steps(lhs: ProofExpr, lhs_steps: [RewriteRecord], meter0: ReflectMeter) -> #ok(
+  ([ProofExpr], [ProofTerm], ReflectMeter),
+)
+  | #err(DecidesError) {
+  st = loop i {
+    initial .claims: [ProofExpr] = [lhs];
+    initial .steps: [ProofTerm] = [];
+    initial .m = meter0;
+    initial .err: DecidesError | #none = #none;
+    while i < lhs_steps.len && match err { #none -> true, _ -> false };
+    match reflect_meter_tick(m, 1) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(m1) -> {
+        m' = m1;
+        (steps', claims') = match lhs_steps[i] {
+          #outOfBounds -> (steps, claims),
+          rec -> (
+            steps.push(
+              #rewrite(
+                RewriteTerm(
+                  rule: rec.rule,
+                  direction: rec.direction,
+                  at: ProofPath(steps: [#binaryLhs].concat(rec.sub_path)),
+                  bindings: rec.bindings,
+                ),
+              ),
+            ),
+            claims.push(rec.after),
+          ),
+        };
+      },
+    };
+  };
+  match st.err { #none -> #ok((st.claims, st.steps, st.m)), e -> #err(e) }
+}
+
+/// Assembles a contiguous `ProofTerm::Chain` witness from LHS and RHS rewrite traces.
+///
+/// Mirrors `crates/zed-stage/src/decides/norm_sort.rs::assemble_chain_proof`.
+assemble_chain_proof(
+  lhs: ProofExpr,
+  rhs: ProofExpr,
+  lhs_steps: [RewriteRecord],
+  rhs_steps: [RewriteRecord],
+  cfg: MonoidNormConfig,
+  lid_b: SymId | #none,
+  goal: ProofExpr,
+  meter0: ReflectMeter,
+) -> #ok((ProofTerm, ReflectMeter)) | #err(DecidesError) {
+  if lhs_steps.len == 0 && rhs_steps.len == 0 {
+    assemble_zero_step_proof(lhs, rhs, cfg, lid_b, goal, meter0)
+  } else {
+    match append_lhs_chain_steps(lhs, lhs_steps, meter0) {
+      #err(e) -> #err(e),
+      #ok((l_claims, l_steps, m_mid)) -> {
+        r_st = loop {
+          initial j = rhs_steps.len - 1;
+          initial .claims = l_claims;
+          initial .steps = l_steps;
+          initial .m = m_mid;
+          initial .err: DecidesError | #none = #none;
+          while j >= 0 && match err { #none -> true, _ -> false };
+          match reflect_meter_tick(m, 1) {
+            #err(e) -> {
+              err' = e;
+            },
+            #ok(m1) -> {
+              m' = m1;
+              (steps', claims') = match rhs_steps[j] {
+                #outOfBounds -> (steps, claims),
+                rec -> {
+                  prev_rhs = if j == 0 { rhs } else {
+                    match rhs_steps[j - 1] { #outOfBounds -> rhs, pr -> pr.after }
+                  };
+                  (
+                    steps.push(
+                      #rewrite(
+                        RewriteTerm(
+                          rule: rec.rule,
+                          direction: rec.direction,
+                          at: ProofPath(steps: [#binaryRhs].concat(rec.sub_path)),
+                          bindings: rec.bindings,
+                        ),
+                      ),
+                    ),
+                    claims.push(prev_rhs),
+                  )
+                },
+              };
+            },
+          };
+          j' = j - 1;
+        };
+        match r_st.err {
+          #none -> #ok((#chain(ChainTerm(kind: #equality, claims: r_st.claims, steps: r_st.steps)), r_st.m)),
+          e -> #err(e),
+        }
+      },
+    }
+  }
+}

@@ -1,0 +1,355 @@
+//! Parallel-ready zero-duplication [CompileDag] scheduler entry points: initialization, disjoint frontier
+//! batch extraction, canonical commit, and quiescence execution loop (`design/05-02 §2.9`).
+//!
+//! Mirrors: crates/zed-stage/src/interleave/waiter.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id as dsid;
+
+import ds.wto.{WtoElem};
+
+import zir.arr.{get_bool, get_int};
+
+import stage.dag_cycle.{compute_initial_degrees, propagate_initial_pe_dirty};
+
+import stage.interleave.{
+  CanonicalNodeKey,
+  DisjointOnceBatch,
+  InterleaveOutcome,
+  InterleaveScheduleMetrics,
+  ReadyConeItem,
+};
+
+import stage.interleave.cone_batch.{build_canonical_keys, extract_disjoint_once_batch};
+
+import stage.interleave.waiter_ops.{
+  waiter_apply_dynamic_demand,
+  waiter_collect_metrics,
+  waiter_drain_poison,
+  waiter_handle_stalled_sccs,
+  waiter_prune_roots,
+  waiter_settle_node,
+  waiter_solve_iterable_members,
+};
+
+import stage.interleave.waiter_ops_core.{
+  InterleaveDagScheduler,
+  waiter_get_status,
+  waiter_maybe_enqueue,
+  waiter_promote_reverse_pe_cone,
+  waiter_tick,
+};
+
+import stage.p2_core.arr.{min_heap_pop_item};
+
+import stage.p2_core.dag_types.{
+  CompileDag,
+  CompileNodeId,
+  NodeStatus,
+  compile_dag_analyze,
+  compile_dag_len,
+  compile_dag_node,
+  compile_node_kind_class,
+  node_status_is_settled,
+};
+
+import stage.p2_core.limits.{StageError, StageLimits};
+
+/// Creates a length-[n] pending status array.
+local fill_pending_statuses(n: int) -> [NodeStatus] = loop _i {
+  initial .out: [NodeStatus] = [];
+  while _i < n;
+  out' = out.push(#pending);
+}.out;
+
+/// Creates a length-[n] array of empty waiter lists.
+local fill_empty_waiters(n: int) -> [[CompileNodeId]] = loop _i {
+  initial .out: [[CompileNodeId]] = [];
+  while _i < n;
+  empty_w: [CompileNodeId] = [];
+  out' = out.push(empty_w);
+}.out;
+
+/// Initializes an [InterleaveDagScheduler] over [dag] in `O((V + E) log V)` time.
+///
+/// Mirrors `InterleaveDagScheduler::new`.
+interleave_dag_scheduler_new(
+  dag: CompileDag,
+  unit_ids: [int],
+  limits: StageLimits,
+) -> InterleaveDagScheduler {
+  n = compile_dag_len(dag);
+  analysis = compile_dag_analyze(dag);
+  keys = build_canonical_keys(dag, unit_ids);
+  (unresolved_deps, is_pe_node) = compute_initial_degrees(dag, analysis);
+  (pe_dirty_preds, contam_propagated) = propagate_initial_pe_dirty(dag, analysis, is_pe_node);
+  is_once_node = loop i {
+    initial .out: [bool] = [];
+    while i < n;
+    is_o = match compile_dag_node(dag, CompileNodeId(raw: i)) {
+      #none -> true,
+      nd -> compile_node_kind_class(nd.kind) == #once,
+    };
+    out' = out.push(is_o);
+  }.out;
+  s0 = InterleaveDagScheduler(
+    limits:,
+    analysis:,
+    keys:,
+    status: fill_pending_statuses(n),
+    unresolved_deps:,
+    is_pe_node:,
+    pe_dirty_preds:,
+    pruned_in_preds: dsid.fill_ints(n, 0),
+    poison_pending: dsid.fill_bools(n, false),
+    contam_propagated:,
+    scc_solved: dsid.fill_bools(analysis.iterable_sccs.len, false),
+    is_once_node:,
+    waiters: fill_empty_waiters(n),
+    waiter_pairs: Map(),
+    edge_set: Map(),
+    edge_set_seeded: false,
+    ready_pe_q: [],
+    ready_once_q: [],
+    ready_iter_q: [],
+    ready_scc_q: [],
+    check_executions: dsid.fill_ints(n, 0),
+    pe_executions: dsid.fill_ints(n, 0),
+    refused_cycles: [],
+    batches_run: 0,
+    pe_batches_run: 0,
+    check_batches_run: 0,
+    max_parallel_batch_width: 0,
+    iterable_sccs_solved: 0,
+    dynamic_demands_added: 0,
+    waiter_registrations: 0,
+    waiter_wakeups: 0,
+    promotions_to_pe: 0,
+    work_steps: 0,
+  );
+  loop i {
+    initial .cur = s0;
+    while i < n;
+    cur' = waiter_maybe_enqueue(cur, CompileNodeId(raw: i));
+  }.cur
+}
+
+/// Extracts the next disjoint ready `#once` batch (strictly prioritizing `ready_pe_q`).
+///
+/// Mirrors `InterleaveDagScheduler::next_once_batch`.
+interleave_next_once_batch(sched: InterleaveDagScheduler) -> #ok(
+  (InterleaveDagScheduler, DisjointOnceBatch | #none),
+)
+  | #err(StageError) {
+  ext = extract_disjoint_once_batch(
+    sched.status,
+    sched.pe_dirty_preds,
+    sched.keys,
+    sched.ready_pe_q,
+    sched.ready_once_q,
+    sched.ready_iter_q,
+  );
+  s1 = sched with {
+    ready_pe_q = ext.ready_pe_q,
+    ready_once_q = ext.ready_once_q,
+    ready_iter_q = ext.ready_iter_q,
+  };
+  match ext.batch {
+    #none -> #ok((s1, #none)),
+    b -> match waiter_tick(s1, b.items.len) { #err(e) -> #err(e), #ok(s2) -> #ok((s2, b)) },
+  }
+}
+
+/// Applies one outcome [outcome] for ready batch item [item].
+local apply_item_outcome(
+  sched0: InterleaveDagScheduler,
+  dag0: CompileDag,
+  item: ReadyConeItem,
+  outcome: InterleaveOutcome,
+) -> #ok((InterleaveDagScheduler, CompileDag)) | #err(StageError) {
+  id = item.key.node_id;
+  i = id.raw;
+  st_i = waiter_get_status(sched0.status, i);
+  is_chk = match st_i { #inReadyCheck -> true, _ -> false };
+  if node_status_is_settled(st_i) || !item.is_pe && (get_bool(sched0.is_pe_node, i, false) || !is_chk) {
+    #ok((sched0, dag0))
+  } else {
+    match outcome {
+      #yieldDynamicDemand(demands) -> waiter_apply_dynamic_demand(sched0, dag0, id, demands),
+      other -> {
+        s1 = if item.is_pe {
+          sched0 with {
+            pe_executions = dsid.set_int(sched0.pe_executions, i, get_int(sched0.pe_executions, i, 0) + 1),
+          }
+        } else {
+          sched0 with {
+            check_executions = dsid.set_int(
+              sched0.check_executions,
+              i,
+              get_int(sched0.check_executions, i, 0) + 1,
+            ),
+          }
+        };
+        s2 = match other {
+          #settledDynamic -> waiter_settle_node(s1, dag0, id, #finalDynamic),
+          #settledStatic(v) -> waiter_settle_node(s1, dag0, id, #finalStatic(v)),
+          #residualized -> waiter_settle_node(s1, dag0, id, #residualized),
+          #promoteToPe -> if get_bool(s1.is_pe_node, i, false) then waiter_settle_node(
+            s1,
+            dag0,
+            id,
+            #residualized,
+          ) else waiter_promote_reverse_pe_cone(s1, dag0, id),
+          #pruneArms(pa) -> {
+            sp = waiter_prune_roots(s1, dag0, pa.pruned);
+            st_n = match pa.guard_const { #none -> #finalDynamic, v -> #finalStatic(v) };
+            waiter_settle_node(sp, dag0, id, st_n)
+          },
+          _ -> waiter_drain_poison(s1, dag0, [id]),
+        };
+        #ok((s2, dag0))
+      },
+    }
+  }
+}
+
+/// Commits a batch's outcomes strictly in ascending [CanonicalNodeKey] order.
+///
+/// Mirrors `InterleaveDagScheduler::commit_once_batch`.
+interleave_commit_once_batch(
+  sched0: InterleaveDagScheduler,
+  dag0: CompileDag,
+  batch: DisjointOnceBatch,
+  outcomes: [InterleaveOutcome],
+) -> #ok((InterleaveDagScheduler, CompileDag)) | #err(StageError) {
+  if outcomes.len != batch.items.len {
+    #err(#invalidZir(#arityMismatch(0, 0, batch.items.len, outcomes.len)))
+  } else {
+    cur_max = sched0.max_parallel_batch_width;
+    w_max = if batch.items.len > cur_max then batch.items.len else cur_max;
+    s1 = sched0 with {
+      batches_run = sched0.batches_run + 1,
+      pe_batches_run = sched0.pe_batches_run + (if batch.is_pe_batch then 1 else 0),
+      check_batches_run = sched0.check_batches_run + (if batch.is_pe_batch then 0 else 1),
+      max_parallel_batch_width = w_max,
+    };
+    def_it = ReadyConeItem(
+      key: CanonicalNodeKey(unit_id: 0, def_id: 0, node_id: CompileNodeId(raw: 0)),
+      rank: 0,
+      is_pe: false,
+    );
+    res = loop k {
+      initial .s = s1;
+      initial .d = dag0;
+      initial .err: StageError | #none = #none;
+      while k < batch.items.len && match err { #none -> true, _ -> false };
+      it = batch.items[k] else #outOfBounds -> def_it;
+      oc = outcomes[k] else #outOfBounds -> #poisoned;
+      match apply_item_outcome(s, d, it, oc) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok((sn, dn)) -> {
+          s' = sn;
+          d' = dn;
+        },
+      };
+    };
+    match res.err { #none -> #ok((res.s, res.d)), e -> #err(e) }
+  }
+}
+
+/// Advances one non-`#once` step (ready `#iterable` WTO SCC or Wait-SCC refusal).
+///
+/// Mirrors `InterleaveDagScheduler::step_non_once`.
+interleave_step_non_once(
+  sched: InterleaveDagScheduler,
+  dag: CompileDag,
+  on_scc: (CompileDag, [CompileNodeId], [WtoElem]) -> bool,
+) -> #ok((InterleaveDagScheduler, bool)) | #err(StageError) {
+  (sq1, top) = min_heap_pop_item(sched.ready_scc_q);
+  match top {
+    #none -> waiter_handle_stalled_sccs(sched, dag, on_scc),
+    item -> match waiter_tick(sched with { ready_scc_q = sq1 }, 1) {
+      #err(e) -> #err(e),
+      #ok(s1) -> {
+        scc_idx = item.node;
+        if get_bool(s1.scc_solved, scc_idx, true) { #ok((s1, true)) } else {
+          empty_ms: [CompileNodeId] = [];
+          ms = s1.analysis.iterable_sccs[scc_idx] else #outOfBounds -> empty_ms;
+          all_rc = loop k {
+            initial .ok = true;
+            while k < ms.len && ok;
+            mi = (ms[k] else #outOfBounds -> CompileNodeId(raw: 0)).raw;
+            is_r = match waiter_get_status(s1.status, mi) { #inReadyCheck -> true, _ -> false };
+            if !is_r {
+              ok' = false;
+            };
+          }.ok;
+          if !all_rc { #ok((s1, true)) } else {
+            s2 = s1 with { scc_solved = dsid.set_bool(s1.scc_solved, scc_idx, true) };
+            #ok((waiter_solve_iterable_members(s2, dag, ms, on_scc), true))
+          }
+        }
+      },
+    },
+  }
+}
+
+/// Runs [sched0] over [dag0] to global quiescence, returning `(final_dag, metrics)`.
+///
+/// Mirrors `InterleaveDagScheduler::run`.
+interleave_dag_scheduler_run(
+  sched0: InterleaveDagScheduler,
+  dag0: CompileDag,
+  eval_once: (CompileDag, ReadyConeItem) -> InterleaveOutcome,
+  on_scc: (CompileDag, [CompileNodeId], [WtoElem]) -> bool,
+) -> #ok((CompileDag, InterleaveScheduleMetrics)) | #err(StageError) {
+  res = loop {
+    initial .s = sched0;
+    initial .d = dag0;
+    initial done = false;
+    initial .err: StageError | #none = #none;
+    while !done && match err { #none -> true, _ -> false };
+    match interleave_next_once_batch(s) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok((s1, batch_opt)) -> match batch_opt {
+        #none -> match interleave_step_non_once(s1, d, on_scc) {
+          #err(e) -> {
+            err' = e;
+          },
+          #ok((s2, prog)) -> {
+            s' = s2;
+            if !prog {
+              done' = true;
+            };
+          },
+        },
+        batch -> {
+          def_it = ReadyConeItem(
+            key: CanonicalNodeKey(unit_id: 0, def_id: 0, node_id: CompileNodeId(raw: 0)),
+            rank: 0,
+            is_pe: false,
+          );
+          outcomes = loop k {
+            initial .out: [InterleaveOutcome] = [];
+            while k < batch.items.len;
+            it = batch.items[k] else #outOfBounds -> def_it;
+            out' = out.push(eval_once(d, it));
+          }.out;
+          match interleave_commit_once_batch(s1, d, batch, outcomes) {
+            #err(e) -> {
+              err' = e;
+            },
+            #ok((s2, d2)) -> {
+              s' = s2;
+              d' = d2;
+            },
+          };
+        },
+      },
+    };
+  };
+  match res.err { #none -> #ok((res.d, waiter_collect_metrics(res.s))), e -> #err(e) }
+}

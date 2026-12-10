@@ -655,3 +655,136 @@ fn jit_boundary_rejects_escaping_and_forged_closures_and_validates_args_with_rol
         Ok(())
     }
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "testing per-function closure-boundary flags via raw JitModule::call_func"
+)]
+fn per_function_closure_flags_propagate_transitively_and_skip_unrelated_funcs() -> TestRes {
+    let mut interner = Interner::new();
+    let atoms = AtomTable::from_interner(&mut interner);
+    let sp = Span::synthetic();
+    let unk = EdgeFact::unknown();
+    let mut b = ModuleBuilder::new();
+
+    // 1. Direct indirect-apply callee: `ind(f) = f(1)`.
+    let (fid_ind, rid_ind, p_ind) = b.begin_function(
+        interner.intern("ind_leaf"),
+        &[ParamSpec::new(unk.clone())],
+        true,
+        sp,
+    )?;
+    let (_, c1) = b.emit_const(rid_ind, ConstVal::Int(Int::from(1)), bounded_i64(1, 1), sp)?;
+    let (_, iout) = b.emit_apply(
+        rid_ind,
+        ApplyTarget::Indirect,
+        &[p_ind[0], c1],
+        std::slice::from_ref(&unk),
+        sp,
+    )?;
+    b.set_region_results(rid_ind, &[iout[0]])?;
+
+    // 2. Transitive indirect-apply caller: `wrap_ind(f) = ind_leaf(f)`.
+    let (fid_wrap_ind, rid_wi, p_wi) = b.begin_function(
+        interner.intern("wrap_ind"),
+        &[ParamSpec::new(unk.clone())],
+        true,
+        sp,
+    )?;
+    let (_, wout) = b.emit_apply(
+        rid_wi,
+        ApplyTarget::Direct(fid_ind),
+        &[p_wi[0]],
+        std::slice::from_ref(&unk),
+        sp,
+    )?;
+    b.set_region_results(rid_wi, &[wout[0]])?;
+
+    // 3. Callback prim caller: `cb_sort(xs, kf) = SeqSort(xs, kf)`.
+    let (fid_cb, rid_cb, p_cb) = b.begin_function(
+        interner.intern("cb_sort"),
+        &[ParamSpec::new(unk.clone()), ParamSpec::new(unk.clone())],
+        true,
+        sp,
+    )?;
+    let (_, sout) = b.emit_prim(
+        rid_cb,
+        PrimOp::SeqSort,
+        &[p_cb[0], p_cb[1]],
+        unk.clone(),
+        sp,
+    )?;
+    b.set_region_results(rid_cb, &[sout])?;
+
+    // 4. Transitive lambda creator: `mk_clo() -> |x| x`, `wrap_clo() -> mk_clo()`.
+    let (fid_mk, rid_mk, _) = b.begin_function(interner.intern("mk_clo"), &[], true, sp)?;
+    let (lb, lp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(unk.clone())])?;
+    b.set_region_results(lb, &[lp[0]])?;
+    let (_, clo) = b.emit_lambda(rid_mk, lb, 1, 1, &[], unk.clone(), sp)?;
+    b.set_region_results(rid_mk, &[clo])?;
+    let (fid_wrap_clo, rid_wc, _) = b.begin_function(interner.intern("wrap_clo"), &[], true, sp)?;
+    let (_, wclo) = b.emit_apply(
+        rid_wc,
+        ApplyTarget::Direct(fid_mk),
+        &[],
+        std::slice::from_ref(&unk),
+        sp,
+    )?;
+    b.set_region_results(rid_wc, &[wclo[0]])?;
+
+    // 5. Pure unrelated function in the same module: `pure_len(x) = 42`.
+    let (fid_pure, rid_pure, _p_pure) = b.begin_function(
+        interner.intern("pure_const"),
+        &[ParamSpec::new(unk)],
+        true,
+        sp,
+    )?;
+    let (_, c42) = b.emit_const(
+        rid_pure,
+        ConstVal::Int(Int::from(42)),
+        bounded_i64(42, 42),
+        sp,
+    )?;
+    b.set_region_results(rid_pure, &[c42])?;
+
+    let m = b.finish();
+    let rc = plan_module_rc(&m)?;
+    let jit = JitModule::compile(
+        &m,
+        &rc,
+        JitConfig {
+            atoms,
+            ..JitConfig::default()
+        },
+    )?;
+    let mut rt = RtContext::new(32);
+
+    // SAFETY: All heap words passed to `call_func` belong to `rt.heap` and are released below.
+    unsafe {
+        let forged = rt.heap.alloc_closure(0xDEAD_BEEF, 1, &[])?;
+        let seq = rt.heap.alloc_array(&[Word::int(2), Word::int(1)])?;
+        assert!(matches!(
+            jit.call_func(fid_ind, &mut rt, &[forged]),
+            Err(CodegenError::Runtime(msg)) if msg.contains("closure argument")
+        ));
+        assert!(matches!(
+            jit.call_func(fid_wrap_ind, &mut rt, &[forged]),
+            Err(CodegenError::Runtime(msg)) if msg.contains("closure argument")
+        ));
+        assert!(matches!(
+            jit.call_func(fid_cb, &mut rt, &[seq, forged]),
+            Err(CodegenError::Runtime(msg)) if msg.contains("closure argument")
+        ));
+        assert!(matches!(
+            jit.call_func(fid_wrap_clo, &mut rt, &[]),
+            Err(CodegenError::Runtime(msg)) if msg.contains("closure value cannot escape")
+        ));
+        // Unrelated pure function skips `contains_closure` completely (`O(1)` boundary).
+        assert_eq!(jit.call_func(fid_pure, &mut rt, &[forged])?, Word::int(42));
+        rt.heap.dec_rc(seq)?;
+        rt.heap.dec_rc(forged)?;
+        assert_eq!(rt.heap.live_objects(), 0);
+    }
+    Ok(())
+}

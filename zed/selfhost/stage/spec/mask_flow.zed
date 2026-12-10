@@ -1,0 +1,214 @@
+//! Intra-procedural statement, binder, and pattern reverse def-use recording for `SpecMask` relevance
+//! analysis (`design/05-02 §2.10(1)`).
+//!
+//! Mirrors: crates/zed-stage/src/spec/mask_flow.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr, arena_pat, arena_stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{ExprId, PatId, StmtId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import stage.p2_core.arr.{pack_u32_pair};
+
+import stage.p2_core.ast_util.{StageResolvedView, collect_expr_def_refs};
+
+/// Accumulated reverse local def-use edges and direct demand seeds for `MaskBuilder`.
+///
+/// ## Fields
+/// - [local_rev]: Map `pack_u32_pair(fn_idx, dst_def) -> [src_defs]`.
+/// - [seeds]: Direct control/facet/guard demand seeds `(fn_idx, def_id)`.
+struct MaskFlowState { local_rev: Map(int, [DefId]), seeds: [(int, DefId)] }
+
+/// Creates an empty [MaskFlowState].
+mask_flow_state_new() -> MaskFlowState = MaskFlowState(local_rev: Map(), seeds: []);
+
+/// Seeds all resolved definitions appearing inside expression [eid] for function [fi].
+mask_flow_seed_expr(
+  st: MaskFlowState,
+  ast: AstArena,
+  resolved: StageResolvedView,
+  fi: int,
+  eid: ExprId,
+) -> MaskFlowState {
+  refs = collect_expr_def_refs(ast, resolved, eid);
+  s1 = loop i {
+    initial .acc = st.seeds;
+    while i < refs.len;
+    d = refs[i] else #outOfBounds -> DefId(raw: -1);
+    if d.raw >= 0 {
+      acc' = acc.push((fi, d));
+    };
+  }.acc;
+  st with { seeds = s1 }
+}
+
+/// Appends reverse dependency edges `(fi, dst) <- refs` into [st].
+mask_flow_add_rev(st: MaskFlowState, fi: int, dst: DefId, refs: [DefId]) -> MaskFlowState {
+  if refs.len == 0 || dst.raw < 0 { st } else {
+    key = pack_u32_pair(fi, dst.raw);
+    empty_ds: [DefId] = [];
+    cur = st.local_rev.get(key) else #notFound -> empty_ds;
+    st with { local_rev = st.local_rev.set(key, cur.concat(refs)) }
+  }
+}
+
+/// Appends all sub-patterns from [fields] onto [ps0].
+local push_pat_field_subs(fields: [PatField], ps0: [PatId]) -> [PatId] = loop j {
+  initial .ps = ps0;
+  while j < fields.len;
+  ps' = match fields[j] { #outOfBounds -> ps, f -> match f.pat { #none -> ps, sub -> ps.push(sub) } };
+}.ps;
+
+/// Records reverse def-use edges from pattern binders inside [root_pat] to definitions referenced by
+/// [source].
+///
+/// Mirrors `MaskBuilder::record_pat_flow`.
+mask_flow_record_pat(
+  st0: MaskFlowState,
+  ast: AstArena,
+  resolved: StageResolvedView,
+  fi: int,
+  root_pat: PatId,
+  source: ExprId,
+) -> MaskFlowState {
+  refs = collect_expr_def_refs(ast, resolved, source);
+  if refs.len == 0 { st0 } else {
+    loop {
+      initial pstack: [PatId] = [root_pat];
+      initial .st = st0;
+      while pstack.len > 0;
+      match pstack.pop() {
+        #empty -> {
+          break;
+        },
+        (rest, pid) -> match arena_pat(ast, pid) {
+          #none -> {
+            pstack' = rest;
+          },
+          #name(_) -> {
+            pstack' = rest;
+            st' = match resolved.pat_defs.get(pid) {
+              #notFound -> st,
+              dst -> mask_flow_add_rev(st, fi, dst, refs),
+            };
+          },
+          #is(ip) -> {
+            pstack' = rest;
+            has_b = match ip.binder { #none -> false, _ -> true };
+            st' = if has_b {
+              match resolved.pat_defs.get(pid) {
+                #notFound -> st,
+                dst -> mask_flow_add_rev(st, fi, dst, refs),
+              }
+            } else { st };
+          },
+          #tuple(items) -> {
+            pstack' = rest.concat(items);
+          },
+          #or(items) -> {
+            pstack' = rest.concat(items);
+          },
+          #list(lp) -> {
+            pstack' = rest.concat(lp.items);
+          },
+          #record(fs) -> {
+            pstack' = push_pat_field_subs(fs, rest);
+          },
+          #ctor(cp) -> {
+            pstack' = push_pat_field_subs(cp.fields, rest);
+          },
+          #atom(ap) -> {
+            pstack' = push_pat_field_subs(ap.fields, rest.concat(ap.ordered));
+          },
+          _ -> {
+            pstack' = rest;
+          },
+        },
+      };
+    }.st
+  }
+}
+
+/// Records statement-level control seeds (`while`/`until`) and binder flows inside function [fi].
+///
+/// Mirrors `MaskBuilder::record_stmt_flow`.
+mask_flow_record_stmt(
+  st: MaskFlowState,
+  ast: AstArena,
+  resolved: StageResolvedView,
+  binders: Map(int, DefId),
+  fi: int,
+  sid: StmtId,
+) -> MaskFlowState {
+  match arena_stmt(ast, sid) {
+    #while(c) -> mask_flow_seed_expr(st, ast, resolved, fi, c),
+    #until(c) -> mask_flow_seed_expr(st, ast, resolved, fi, c),
+    #bind(b) -> mask_flow_record_targets(st, ast, resolved, binders, fi, b.targets, b.value),
+    #initial(init) -> {
+      refs = collect_expr_def_refs(ast, resolved, init.value);
+      match init.target {
+        #typed(it) -> match binders.get(it.name.raw) {
+          #notFound -> st,
+          dst -> mask_flow_add_rev(st, fi, dst, refs),
+        },
+        #indexed(ii) -> match binders.get(ii.name.raw) {
+          #notFound -> st,
+          dst -> mask_flow_add_rev(st, fi, dst, refs),
+        },
+        #names(syms) -> loop j {
+          initial .cur = st;
+          while j < syms.len;
+          s = syms[j] else #outOfBounds -> SymId(raw: -1);
+          cur' = match binders.get(s.raw) { #notFound -> cur, dst -> mask_flow_add_rev(cur, fi, dst, refs) };
+        }.cur,
+        _ -> st,
+      }
+    },
+    _ -> st,
+  }
+}
+
+/// Records reverse def-use edges from binding [targets] to [value] (with elementwise tuple slicing).
+///
+/// Mirrors `MaskBuilder::record_targets_flow`.
+mask_flow_record_targets(
+  st0: MaskFlowState,
+  ast: AstArena,
+  resolved: StageResolvedView,
+  binders: Map(int, DefId),
+  fi: int,
+  targets: [BindTarget],
+  value: ExprId,
+) -> MaskFlowState {
+  is_tup = targets.len > 1 && match arena_expr(ast, value) { #tuple(_) -> true, _ -> false };
+  tup_elems: [ExprId] = match arena_expr(ast, value) { #tuple(xs) -> xs, _ -> [] };
+  whole_refs: [DefId] = if is_tup then [] else collect_expr_def_refs(ast, resolved, value);
+  loop idx {
+    initial .st = st0;
+    while idx < targets.len;
+    st' = match targets[idx] {
+      #outOfBounds -> st,
+      #wild -> st,
+      #name(sym) -> match binders.get(sym.raw) {
+        #notFound -> st,
+        dst -> {
+          refs = if is_tup {
+            if idx < tup_elems.len then collect_expr_def_refs(
+              ast,
+              resolved,
+              tup_elems[idx] else #outOfBounds -> -1,
+            ) else []
+          } else { whole_refs };
+          mask_flow_add_rev(st, fi, dst, refs)
+        },
+      },
+    };
+  }.st
+}

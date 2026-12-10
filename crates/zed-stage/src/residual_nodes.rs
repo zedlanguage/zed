@@ -12,7 +12,7 @@ use zed_zir::{
 
 use crate::StageLimits;
 use crate::eval_ops::{const_val_mem_bytes, eval_zir_prim_const};
-use crate::residual::{StageTag, const_to_edge_fact};
+use crate::residual::{StageTag, folded_const_edge_fact};
 use crate::residual_fold::fold_direct_pure_call;
 use crate::residual_rewrite::{ConstRef, RegionWork, ResidualRewriter};
 
@@ -167,7 +167,7 @@ impl ResidualRewriter<'_> {
             self.record_node_outs(nid, new_nid, old_outs, &[new_out]);
             return;
         }
-        let fact = const_to_edge_fact(&cval);
+        let fact = folded_const_edge_fact(&cval, self.src.edge_fact(old_outs[0]));
         let res = self.builder.emit_const(dst_region, cval, fact, span);
         let (new_nid, new_out) = self.latch(res, (NodeId(0), ValueId(0)));
         self.record_node_outs(nid, new_nid, old_outs, &[new_out]);
@@ -320,7 +320,7 @@ impl ResidualRewriter<'_> {
         cval: ConstVal,
         span: Span,
     ) {
-        let fact = const_to_edge_fact(&cval);
+        let fact = folded_const_edge_fact(&cval, self.src.edge_fact(old_outs[0]));
         let res = self
             .builder
             .emit_const(dst_region, cval.clone(), fact, span);

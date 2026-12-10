@@ -1,0 +1,163 @@
+//! `PreSpecZir` vs [ResidualZir] construction, Perceus RC verification, and interprocedural tree shaking
+//! (`design/05-02 §2.7`).
+//!
+//! Mirrors: crates/zed-stage/src/residual.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.ir_ops.{ConstVal};
+
+import zir.rc_alias.{apply_alias_facts};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model.{ModuleRcPlan, RcPlanError};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.tree_shake.{tree_shake_with_rc, ts_roots_entry_and_exported, ts_roots_explicit};
+
+import zir.tree_shake.types.{TreeShakeRoots, TreeShakeStats};
+
+import zir.validate.{validate_module};
+
+import stage.p2_core.limits.{StageError, StageLimits, stage_limits_default};
+
+import stage.residual_fold_eval.{residual_budget_new};
+
+import stage.residual_rewrite.{rewrite_residual_module_with_impure};
+
+import stage.residual_topo.{StageTag};
+
+/// Specialized residual ZIR artifact paired with its immutable `PreSpecZir` BLAKE3 content hash, verified
+/// Perceus RC plan, staging side-table, and tree-shaking remap statistics.
+///
+/// Mirrors `ResidualZir`.
+struct ResidualZir {
+  pre_spec_hash: Digest,
+  residual_module: ZirModule,
+  residual_rc_plan: ModuleRcPlan,
+  side_table: Map(int, StageTag),
+  folded_values: int,
+  pruned_branches: int,
+  tree_shake_stats: TreeShakeStats,
+}
+
+/// Plans Perceus RC, applies alias facts, and independently verifies RC balance on [module].
+///
+/// Mirrors `plan_and_verify_rc`.
+plan_and_verify_rc(module: ZirModule) -> #ok((ZirModule, ModuleRcPlan)) | #err(RcPlanError) {
+  match plan_module_rc(module) {
+    #err(e) -> #err(e),
+    #ok(rc_plan) -> {
+      m1 = apply_alias_facts(module, rc_plan);
+      match verify_rc_balance(m1, rc_plan) { #err(e) -> #err(e), #ok -> #ok((m1, rc_plan)) }
+    },
+  }
+}
+
+/// Selects default tree-shake roots (`#entryAndExported`, or all functions if none exported).
+local default_shake_roots(m: ZirModule) -> TreeShakeRoots {
+  has_entry = match m.entry { #none -> false, #some(_) -> true };
+  has_exp = loop i {
+    initial .hit = has_entry;
+    while i < m.funcs.len && !hit;
+    is_e = match m.funcs[i] { #outOfBounds -> false, f -> f.exported };
+    if is_e {
+      hit' = true;
+    };
+  }.hit;
+  if has_exp { ts_roots_entry_and_exported() } else {
+    all_fids = loop i {
+      initial .out: [int] = [];
+      while i < m.funcs.len;
+      out' = out.push(i);
+    }.out;
+    ts_roots_explicit(all_fids)
+  }
+}
+
+/// Builds a specialized [ResidualZir] from validated `pre_spec` with explicit [extra_impure] and [limits].
+///
+/// Mirrors `build_residual_zir_with_limits_and_impure`.
+build_residual_zir_with_limits_and_impure(
+  pre_spec: ZirModule,
+  settled_fn_consts: Map(int, ConstVal),
+  extra_impure: [FuncId],
+  interner: StringInterner,
+  limits: StageLimits,
+) -> #ok(ResidualZir) | #err(StageError) {
+  match validate_module(pre_spec) {
+    #err(e) -> #err(#invalidZir(e)),
+    #ok -> match alpha_hash_module(pre_spec, interner) {
+      #err(e) -> #err(#invalidZir(e)),
+      pre_spec_hash -> {
+        budget = residual_budget_new(limits);
+        match rewrite_residual_module_with_impure(
+          pre_spec,
+          settled_fn_consts,
+          extra_impure,
+          interner,
+          budget,
+        ) {
+          #err(e) -> #err(#invalidZir(e)),
+          #ok(rewritten) -> {
+            roots = default_shake_roots(rewritten.module);
+            match tree_shake_with_rc(rewritten.module, roots) {
+              #err(e) -> #err(#invalidZir(e)),
+              #ok((shaken_mod, rc_plan, tree_shake_stats)) -> #ok(
+                ResidualZir(
+                  pre_spec_hash:,
+                  residual_module: shaken_mod,
+                  residual_rc_plan: rc_plan,
+                  side_table: rewritten.side_table,
+                  folded_values: rewritten.folded_values,
+                  pruned_branches: rewritten.pruned_branches,
+                  tree_shake_stats:,
+                ),
+              ),
+            }
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Builds a specialized [ResidualZir] under explicit [limits].
+///
+/// Mirrors `build_residual_zir_with_limits`.
+build_residual_zir_with_limits(
+  pre_spec: ZirModule,
+  settled_fn_consts: Map(int, ConstVal),
+  interner: StringInterner,
+  limits: StageLimits,
+) -> #ok(ResidualZir) | #err(StageError) = build_residual_zir_with_limits_and_impure(
+  pre_spec,
+  settled_fn_consts,
+  [],
+  interner,
+  limits,
+);
+
+/// Builds a specialized [ResidualZir] under default [StageLimits].
+///
+/// Mirrors `build_residual_zir`.
+build_residual_zir(
+  pre_spec: ZirModule,
+  settled_fn_consts: Map(int, ConstVal),
+  interner: StringInterner,
+) -> #ok(ResidualZir) | #err(StageError) = build_residual_zir_with_limits(
+  pre_spec,
+  settled_fn_consts,
+  interner,
+  stage_limits_default(),
+);

@@ -1,0 +1,445 @@
+//! Pure R1 scalar/prelude operations, IEEE 754 surface equality, `ConstVal` byte estimation, lexical scope
+//! frames, and labeled call argument binding.
+//!
+//! Mirrors: crates/zed-stage/src/eval_ops.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import num.float.{canon_f64_eq, canon_f64_get, canon_f64_new};
+
+import num.float32.{canon_f32_to_f64};
+
+import num.int.{DEFAULT_POW_MAX_BITS, int_bit_len, int_from_zed, int_to_zed};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
+
+import zir.arr.{get_int};
+
+import zir.bytes.{int_fits_i64};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+import stage.eval_cache.{PeEvalOutcome, ResidualReason};
+
+import stage.p2_core.ast_util.{parse_int_sym};
+
+/// Computes the bit-length payload byte size of exact integer [n] in `O(1)`.
+local int_payload_bytes(n: int) -> int {
+  bl = int_bit_len(int_from_zed(n));
+  bytes = (bl + 7) div 8 + (if n < 0 then 1 else 0);
+  if int_fits_i64(n) then bytes else 24 + bytes
+}
+
+/// Estimates heap/word footprint of [val] in bytes in `O(1)` time for `StageLimits.mem_limit_bytes`.
+///
+/// Mirrors `crates/zed-stage/src/eval_ops.rs::const_val_mem_bytes`.
+///
+/// ## Params
+/// - [val]: Compile-time [ConstVal].
+///
+/// ## Returns
+/// Deterministic byte estimate matching Rust `const_val_mem_bytes`.
+const_val_mem_bytes(val: ConstVal) -> int = match val {
+  #unit -> 16,
+  #bool(_) -> 16,
+  #f64(_) -> 16,
+  #f32(_) -> 16,
+  #atom(_) -> 16,
+  #int(n) -> 16 + int_payload_bytes(n),
+  #rat(r) -> 32 + int_payload_bytes(int_to_zed(r.num)) + int_payload_bytes(int_to_zed(r.den)),
+  #str(s) -> 24 + s.byte_len,
+  #bytes(b) -> 24 + b.len,
+};
+
+/// Lexically scoped call and block environment frames tracking exact live value bytes per frame.
+///
+/// Mirrors `ScopeFrames`.
+struct ScopeFrames { env_stack: [Map(int, ConstVal)], frame_bytes: [int], call_bases: [int] }
+
+/// Creates a fresh [ScopeFrames] with one empty root frame.
+scope_frames_new() -> ScopeFrames {
+  m0: Map(int, ConstVal) = Map();
+  ScopeFrames(env_stack: [m0], frame_bytes: [0], call_bases: [0])
+}
+
+/// Pushes an empty block scope onto [sf].
+scope_frames_push_block(sf: ScopeFrames) -> ScopeFrames {
+  m0: Map(int, ConstVal) = Map();
+  sf with { env_stack = sf.env_stack.push(m0), frame_bytes = sf.frame_bytes.push(0) }
+}
+
+/// Pops the active block scope from [sf], returning `(updated_sf, freed_bytes)`.
+scope_frames_pop_block(sf: ScopeFrames) -> (ScopeFrames, int) {
+  base = get_int(sf.call_bases, sf.call_bases.len - 1, 0);
+  if sf.env_stack.len <= base + 1 { (sf, 0) } else {
+    (es1, _) = sf.env_stack.pop() else #empty -> (sf.env_stack, Map());
+    (fb1, freed) = sf.frame_bytes.pop() else #empty -> (sf.frame_bytes, 0);
+    (sf with { env_stack = es1, frame_bytes = fb1 }, freed)
+  }
+}
+
+/// Pushes a new call frame [frame] with [bytes] footprint onto [sf].
+scope_frames_push_call(sf: ScopeFrames, frame: Map(int, ConstVal), bytes: int) -> ScopeFrames = sf with {
+  call_bases = sf.call_bases.push(sf.env_stack.len),
+  env_stack = sf.env_stack.push(frame),
+  frame_bytes = sf.frame_bytes.push(bytes),
+};
+
+/// Pops the active call frame (and all inner block scopes) from [sf], returning `(updated_sf, freed_bytes)`.
+scope_frames_pop_call(sf: ScopeFrames) -> (ScopeFrames, int) {
+  match sf.call_bases.pop() {
+    #empty -> (sf, 0),
+    (cb1, base) -> {
+      res = loop {
+        initial .es = sf.env_stack;
+        initial .fb = sf.frame_bytes;
+        initial .freed = 0;
+        while es.len > base;
+        (es_n, _) = es.pop() else #empty -> (es, Map());
+        (fb_n, b) = fb.pop() else #empty -> (fb, 0);
+        es' = es_n;
+        fb' = fb_n;
+        freed' = freed + b;
+      };
+      (ScopeFrames(env_stack: res.es, frame_bytes: res.fb, call_bases: cb1), res.freed)
+    },
+  }
+}
+
+/// Binds `sym = val` in the active lexical frame, returning `(updated_sf, freed_bytes)`.
+scope_frames_bind_local(sf: ScopeFrames, sym: SymId, val: ConstVal, new_bytes: int) -> (ScopeFrames, int) {
+  idx = sf.env_stack.len - 1;
+  if idx < 0 { (sf, new_bytes) } else {
+    empty_m: Map(int, ConstVal) = Map();
+    top = sf.env_stack[idx] else #outOfBounds -> empty_m;
+    old_bytes = match top.get(sym.raw) { #notFound -> 0, old -> const_val_mem_bytes(old) };
+    top1 = top.set(sym.raw, val);
+    cur_tot = get_int(sf.frame_bytes, idx, 0);
+    raw_tot = cur_tot - old_bytes;
+    next_tot = (if raw_tot < 0 then 0 else raw_tot) + new_bytes;
+    es1 = sf.env_stack.set(idx, top1) else #outOfBounds -> [];
+    fb1 = sf.frame_bytes.set(idx, next_tot) else #outOfBounds -> [];
+    (sf with { env_stack = es1, frame_bytes = fb1 }, old_bytes)
+  }
+}
+
+/// Looks up [sym] from the active call frame's lexical stack top-down.
+scope_frames_lookup_local(sf: ScopeFrames, sym: SymId) -> ConstVal | #none {
+  base = get_int(sf.call_bases, sf.call_bases.len - 1, 0);
+  loop {
+    initial idx = sf.env_stack.len - 1;
+    initial .found: ConstVal | #none = #none;
+    while idx >= base && match found { #none -> true, _ -> false };
+    empty_m: Map(int, ConstVal) = Map();
+    frame = sf.env_stack[idx] else #outOfBounds -> empty_m;
+    match frame.get(sym.raw) {
+      #notFound -> {
+        idx' = idx - 1;
+      },
+      v -> {
+        found' = v;
+        idx' = base - 1;
+      },
+    };
+  }.found
+}
+
+/// Optional [ConstVal] slot used for partial call argument binding.
+type OptConstVal = #none | #some(ConstVal);
+
+/// Maps ordered and labeled call arguments to formal parameter slots, leaving omitted parameters `#none`.
+///
+/// Mirrors `match_call_args_partial`.
+match_call_args_partial(param_names: [SymId], ast_args: [CallArg], arg_vals: [ConstVal]) -> #ok([OptConstVal])
+  | #err(ResidualReason) {
+  if ast_args.len != arg_vals.len { #err(#runtimeFailure) } else {
+    init = loop _i {
+      initial .out: [OptConstVal] = [];
+      while _i < param_names.len;
+      out' = out.push(#none);
+    }.out;
+    res = loop k {
+      initial .assigned = init;
+      initial next_pos = 0;
+      initial .failed = false;
+      while k < ast_args.len && !failed;
+      val = arg_vals[k] else #outOfBounds -> #unit;
+      slot = match ast_args[k] {
+        #outOfBounds -> -1,
+        arg -> match arg.label {
+          #none -> {
+            pos = loop {
+              initial .p = next_pos;
+              while p < assigned.len
+                && match assigned[p] else #outOfBounds -> #none { #none -> false, #some(_) -> true };
+              p' = p + 1;
+            }.p;
+            if pos >= assigned.len { -1 } else {
+              next_pos' = pos + 1;
+              pos
+            }
+          },
+          lbl -> loop j {
+            initial .hit = -1;
+            while j < param_names.len && hit < 0;
+            pn = param_names[j] else #outOfBounds -> SymId(raw: -1);
+            if pn.raw == lbl.raw {
+              hit' = j;
+            };
+          }.hit,
+        },
+      };
+      if slot < 0 || slot >= assigned.len {
+        failed' = true;
+      } else {
+        already = match assigned[slot] else #outOfBounds -> #none { #none -> false, #some(_) -> true };
+        if already {
+          failed' = true;
+        } else {
+          assigned' = assigned.set(slot, #some(val)) else #outOfBounds -> [];
+        };
+      };
+    };
+    if res.failed then #err(#runtimeFailure) else #ok(res.assigned)
+  }
+}
+
+/// IEEE 754 surface equality matching `zed-kernel` (`-0.0 == +0.0`, `NaN != NaN`).
+///
+/// Mirrors `const_surface_eq`.
+const_surface_eq(a: ConstVal, b: ConstVal) -> bool {
+  fa = match a { #f64(x) -> #some(canon_f64_get(x)), #f32(x) -> #some(canon_f32_to_f64(x)), _ -> #none };
+  fb = match b { #f64(x) -> #some(canon_f64_get(x)), #f32(x) -> #some(canon_f32_to_f64(x)), _ -> #none };
+  match fa {
+    #some(x) -> match fb { #some(y) -> x == y, #none -> false },
+    #none -> match fb {
+      #some(_) -> false,
+      #none -> match a {
+        #unit -> match b { #unit -> true, _ -> false },
+        #bool(x) -> match b { #bool(y) -> x == y, _ -> false },
+        #int(x) -> match b { #int(y) -> x == y, _ -> false },
+        #str(x) -> match b { #str(y) -> x == y, _ -> false },
+        #atom(x) -> match b { #atom(y) -> x.raw == y.raw, _ -> false },
+        #f64(x) -> match b { #f64(y) -> canon_f64_eq(x, y), _ -> false },
+        #bytes(x) -> match b {
+          #bytes(y) -> if x.len != y.len { false } else {
+            loop i {
+              initial .ok = true;
+              while i < x.len && ok;
+              if get_int(x, i, -1) != get_int(y, i, -2) {
+                ok' = false;
+              };
+            }.ok
+          },
+          _ -> false,
+        },
+        _ -> false,
+      },
+    },
+  }
+}
+
+/// Evaluates pure scalar prelude built-ins (`abs`, `min`, `max`, `len`, `Utf8String`).
+///
+/// Mirrors `eval_prelude_const`.
+eval_prelude_const(name: Utf8String, args: [ConstVal]) -> #ok(ConstVal) | #err(ResidualReason) {
+  if name == "abs" && args.len == 1 {
+    match args[0] else #outOfBounds -> #unit {
+      #int(a) -> #ok(#int(if a < 0 then -a else a)),
+      _ -> #err(#nonStaticOperand),
+    }
+  } else if name == "min" && args.len == 2 {
+    match args[0] else #outOfBounds -> #unit {
+      #int(a) -> match args[1] else #outOfBounds -> #unit {
+        #int(b) -> #ok(#int(if a <= b then a else b)),
+        _ -> #err(#nonStaticOperand),
+      },
+      _ -> #err(#nonStaticOperand),
+    }
+  } else if name == "max" && args.len == 2 {
+    match args[0] else #outOfBounds -> #unit {
+      #int(a) -> match args[1] else #outOfBounds -> #unit {
+        #int(b) -> #ok(#int(if a >= b then a else b)),
+        _ -> #err(#nonStaticOperand),
+      },
+      _ -> #err(#nonStaticOperand),
+    }
+  } else if name == "len" && args.len == 1 {
+    match args[0] else #outOfBounds -> #unit { #str(s) -> #ok(#int(s.len)), _ -> #err(#nonStaticOperand) }
+  } else if name == "Utf8String" && args.len == 1 {
+    match args[0] else #outOfBounds -> #unit { #str(s) -> #ok(#str(s)), _ -> #err(#nonStaticOperand) }
+  } else { #err(#nonStaticOperand) }
+}
+
+/// Parses an integer token [sym] via [interner] into `#int`.
+parse_int_const(interner: StringInterner, sym: SymId) -> #ok(ConstVal) | #err(ResidualReason) {
+  match parse_int_sym(interner, sym) { #none -> #err(#runtimeFailure), n -> #ok(#int(n)) }
+}
+
+/// Applies unary operator [op] to [val].
+///
+/// Mirrors `apply_unary`.
+apply_unary(op: UnaryOp, val: ConstVal) -> #ok(ConstVal) | #err(ResidualReason) = match op {
+  #neg -> match val {
+    #int(n) -> #ok(#int(-n)),
+    #f64(f) -> #ok(#f64(canon_f64_new(-canon_f64_get(f)))),
+    _ -> #err(#runtimeFailure),
+  },
+  #not -> match val { #bool(b) -> #ok(#bool(!b)), _ -> #err(#runtimeFailure) },
+};
+
+/// Metered iterative integer exponentiation `base ^ exp` bounded by `max_pow_bits`.
+local checked_int_pow(base: int, exp: int, max_pow_bits: int) -> #ok(int) | #err(ResidualReason) {
+  if exp < 0 { #err(#runtimeFailure) } else if exp == 0 { #ok(1) } else if base == 0 { #ok(0) } else if base
+    == 1 { #ok(1) } else if base == -1 { #ok(if exp mod 2 == 0 then 1 else -1) } else {
+    bits_base = int_bit_len(int_from_zed(if base < 0 then -base else base));
+    if bits_base * exp > max_pow_bits { #err(#memoryLimitExceeded) } else {
+      acc = loop {
+        initial .res = 1;
+        initial b = base;
+        initial e = exp;
+        while e > 0;
+        if bitAnd(e, 1) == 1 {
+          res' = res * b;
+        };
+        next_e = shr(e, 1);
+        e' = next_e;
+        if next_e > 0 {
+          b' = b * b;
+        };
+      }.res;
+      #ok(acc)
+    }
+  }
+}
+
+/// Applies binary operator [op] to integer operands `(a, b)`.
+local apply_binary_int(op: BinOp, a: int, b: int, max_pow_bits: int) -> #ok(ConstVal) | #err(ResidualReason) {
+  match op {
+    #add -> #ok(#int(a + b)),
+    #sub -> #ok(#int(a - b)),
+    #mul -> #ok(#int(a * b)),
+    #div -> match a div b { #divByZero -> #err(#runtimeFailure), q -> #ok(#int(q)) },
+    #intDiv -> match a div b { #divByZero -> #err(#runtimeFailure), q -> #ok(#int(q)) },
+    #mod -> if b <= 0 then #err(#runtimeFailure) else #ok(#int(a mod b)),
+    #pow -> match checked_int_pow(a, b, max_pow_bits) { #err(e) -> #err(e), #ok(p) -> #ok(#int(p)) },
+    #lt -> #ok(#bool(a < b)),
+    #le -> #ok(#bool(a <= b)),
+    #gt -> #ok(#bool(a > b)),
+    #ge -> #ok(#bool(a >= b)),
+    _ -> #err(#runtimeFailure),
+  }
+}
+
+/// Applies binary operator [op] to `(lhs, rhs)` matching Rust `eval_ops::apply_binary`.
+apply_binary(op: BinOp, lhs: ConstVal, rhs: ConstVal, max_pow_bits: int) -> #ok(ConstVal)
+  | #err(ResidualReason) {
+  match op {
+    #eq -> #ok(#bool(const_surface_eq(lhs, rhs))),
+    #ne -> #ok(#bool(!const_surface_eq(lhs, rhs))),
+    _ -> match lhs {
+      #int(a) -> match rhs {
+        #int(b) -> apply_binary_int(op, a, b, max_pow_bits),
+        _ -> #err(#runtimeFailure),
+      },
+      #f64(a) -> match rhs {
+        #f64(b) -> {
+          xa = canon_f64_get(a);
+          xb = canon_f64_get(b);
+          match op {
+            #add -> #ok(#f64(canon_f64_new(xa + xb))),
+            #sub -> #ok(#f64(canon_f64_new(xa - xb))),
+            #mul -> #ok(#f64(canon_f64_new(xa * xb))),
+            #div -> #ok(#f64(canon_f64_new(xa / xb))),
+            #lt -> #ok(#bool(xa < xb)),
+            #le -> #ok(#bool(xa <= xb)),
+            #gt -> #ok(#bool(xa > xb)),
+            #ge -> #ok(#bool(xa >= xb)),
+            _ -> #err(#runtimeFailure),
+          }
+        },
+        _ -> #err(#runtimeFailure),
+      },
+      #str(a) -> match rhs {
+        #str(b) -> match op {
+          #add -> #ok(#str(a ++ b)),
+          #concat -> #ok(#str(a ++ b)),
+          _ -> #err(#runtimeFailure),
+        },
+        _ -> #err(#runtimeFailure),
+      },
+      _ -> #err(#runtimeFailure),
+    },
+  }
+}
+
+/// Maps a scalar ZIR [PrimOp] to its surface [BinOp] counterpart, or `#none`.
+local prim_to_binop(op: PrimOp) -> BinOp | #none = match op {
+  #add -> #add,
+  #sub -> #sub,
+  #mul -> #mul,
+  #div -> #div,
+  #mod -> #mod,
+  #pow -> #pow,
+  #eq -> #eq,
+  #ne -> #ne,
+  #lt -> #lt,
+  #le -> #le,
+  #gt -> #gt,
+  #ge -> #ge,
+  _ -> #none,
+};
+
+/// Shared scalar ZIR [PrimOp] constant folder matching `eval_r1` semantics (`div_euclid`, `mod`, IEEE `==`,
+/// `pow`).
+///
+/// Mirrors `eval_zir_prim_const`.
+eval_zir_prim_const(
+  op: PrimOp,
+  ins: [ValueId],
+  lookup: ValueId -> ConstVal | #none,
+  max_pow_bits: int,
+) -> ConstVal | #none {
+  if ins.len == 1 {
+    a = ins[0] else #outOfBounds -> -1;
+    match lookup(a) {
+      #none -> #none,
+      va -> match op {
+        #neg -> match apply_unary(#neg, va) { #ok(v) -> v, #err(_) -> #none },
+        #not -> match apply_unary(#not, va) { #ok(v) -> v, #err(_) -> #none },
+        #abs -> match eval_prelude_const("abs", [va]) { #ok(v) -> v, #err(_) -> #none },
+        _ -> #none,
+      },
+    }
+  } else if ins.len == 2 {
+    va_opt = lookup(ins[0] else #outOfBounds -> -1);
+    vb_opt = lookup(ins[1] else #outOfBounds -> -1);
+    match va_opt {
+      #none -> #none,
+      va -> match vb_opt {
+        #none -> #none,
+        vb -> match op {
+          #and -> match va { #bool(x) -> match vb { #bool(y) -> #bool(x && y), _ -> #none }, _ -> #none },
+          #or -> match va { #bool(x) -> match vb { #bool(y) -> #bool(x || y), _ -> #none }, _ -> #none },
+          _ -> match prim_to_binop(op) {
+            #none -> #none,
+            bin -> match apply_binary(bin, va, vb, max_pow_bits) { #ok(v) -> v, #err(_) -> #none },
+          },
+        },
+      },
+    }
+  } else { #none }
+}
+
+/// Evaluates a simple pure constant expression outcome helper for metered checks.
+eval_ops_default_pow_bits() -> int = DEFAULT_POW_MAX_BITS;
+
+/// Wraps a [ConstVal] into a settled `#evaluated` [PeEvalOutcome].
+eval_outcome_ok(val: ConstVal) -> PeEvalOutcome = #evaluated(val);
+
+/// Resolves [sym] in [interner] returning empty string if missing.
+eval_ops_resolve_name(interner: StringInterner, sym: SymId) -> Utf8String {
+  match interner_resolve(interner, sym) { #none -> "", s -> s }
+}

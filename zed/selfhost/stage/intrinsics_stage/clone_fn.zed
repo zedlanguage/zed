@@ -1,0 +1,458 @@
+//! Strictly iterative `O(V + E)` RVSDG function cloner with stage-time `TargetHasIntrinsic` constant folding
+//! and dead-`Gamma` branch pruning (`design/05-04 §5b.5`).
+//!
+//! Mirrors: crates/zed-stage/src/intrinsics_stage/clone_fn.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import zir.arr.{get_int};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.intrinsics_tiers.{CpuTierSpec};
+
+import zir.intrinsics_tiers_mask.{cpu_tier_supports_intrinsic};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ValueDef,
+  ZirModule,
+  zir_const_val,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_node_span,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, NodeKind, id_span_new};
+
+import stage.intrinsics_stage.clone_kind.{
+  SideTableIndex,
+  cap_u32,
+  child_regions_of,
+  clone_side_tables,
+  eval_const_bool_prim,
+  push_const_bool,
+  rebuild_kind_with_children,
+};
+
+/// Staging-time pruning counters for one cloned/specialized function body.
+struct CloneSpecStats { pruned_queries: int, pruned_gammas: int }
+
+/// Iterative cloning context threading `ZirModule`, [SideTableIndex], and constant-bool tracking.
+local struct CloneCtx {
+  module: ZirModule,
+  side_idx: SideTableIndex,
+  tier: CpuTierSpec,
+  val_map: Map(int, ValueId),
+  cloned_vals: [(ValueId, ValueId)],
+  cloned_nodes: [(NodeId, NodeId)],
+  region_map: Map(int, RegionId),
+  cbools: Map(int, bool),
+  stats: CloneSpecStats,
+  first_err: ZirError | #none,
+}
+
+/// Iterative cloning worklist frame.
+local type CloneFrame = #step(RegionId, RegionId, [NodeId], int, bool, [ValueId])
+  | #finishCompound(NodeId, RegionId, NodeKind, [RegionId], [ValueId], [ValueId], Span);
+
+/// Latches the first [ZirError] on [ctx].
+local ctx_latch(ctx: CloneCtx, err: ZirError) -> CloneCtx {
+  match ctx.first_err { #none -> ctx with { first_err = err }, _ -> ctx }
+}
+
+/// Maps source `ValueId` [v] through `ctx.val_map`.
+local ctx_map_val(ctx: CloneCtx, v: ValueId) -> ValueId = ctx.val_map.get(v) else #notFound -> v;
+
+/// Allocates a cloned node with mapped inputs and freshly cloned output values in `ctx.module`.
+local ctx_emit_node(
+  ctx0: CloneCtx,
+  orig_nid: int,
+  dst_rid: RegionId,
+  kind: NodeKind,
+  mapped_ins: [ValueId],
+  orig_outs: [ValueId],
+  span: Span,
+) -> CloneCtx {
+  in_start = ctx0.module.value_pool.len;
+  vp1 = ctx0.module.value_pool.concat(mapped_ins);
+  in_span = id_span_new(in_start, mapped_ins.len);
+  out_start = vp1.len;
+  next_nid = ctx0.module.nodes.len;
+  outs_built = loop i {
+    initial .vals = ctx0.module.values;
+    initial .facts = ctx0.module.edge_facts;
+    initial .vp = vp1;
+    initial .vm = ctx0.val_map;
+    initial .cv = ctx0.cloned_vals;
+    while i < orig_outs.len;
+    orig_out = get_int(orig_outs, i, -1);
+    nm = match vals[orig_out] { #outOfBounds -> #none, vd -> vd.name };
+    ft = match zir_edge_fact(ctx0.module, orig_out) { #none -> edge_fact_unknown(), #some(ef) -> ef };
+    new_out = vals.len;
+    vals' = vals.push(ValueDef(region: dst_rid, origin: #nodeOutput(next_nid, i), name: nm));
+    facts' = facts.push(ft);
+    vp' = vp.push(new_out);
+    vm' = vm.set(orig_out, new_out);
+    cv' = cv.push((orig_out, new_out));
+  };
+  out_span = id_span_new(out_start, orig_outs.len);
+  nd = Node(region: dst_rid, kind:, inputs: in_span, outputs: out_span);
+  nodes1 = ctx0.module.nodes.push(nd);
+  spans1 = ctx0.module.node_spans.push(span);
+  regs1 = match ctx0.module.regions[dst_rid] {
+    #outOfBounds -> ctx0.module.regions,
+    r -> ctx0.module.regions.set(dst_rid, r with { nodes = r.nodes.push(next_nid) }) else #outOfBounds -> [],
+  };
+  cn1 = if orig_nid >= 0 then ctx0.cloned_nodes.push((orig_nid, next_nid)) else ctx0.cloned_nodes;
+  ctx0 with {
+    module = ctx0.module with {
+      values = outs_built.vals,
+      edge_facts = outs_built.facts,
+      value_pool = outs_built.vp,
+      nodes = nodes1,
+      node_spans = spans1,
+      regions = regs1,
+    },
+    val_map = outs_built.vm,
+    cloned_vals = outs_built.cv,
+    cloned_nodes = cn1,
+  }
+}
+
+/// Records constant boolean value [b] on all newly mapped outputs of [orig_outs].
+local ctx_record_cbools(ctx: CloneCtx, orig_outs: [ValueId], b: bool) -> CloneCtx {
+  cb1 = loop i {
+    initial .m = ctx.cbools;
+    while i < orig_outs.len;
+    oo = get_int(orig_outs, i, -1);
+    m' = match ctx.val_map.get(oo) { #notFound -> m, no -> m.set(no, b) };
+  }.m;
+  ctx with { cbools = cb1 }
+}
+
+/// Emits a folded boolean `#constVal` node replacing a pruned query or boolean op.
+local ctx_emit_const_bool(
+  ctx0: CloneCtx,
+  dst_rid: RegionId,
+  b: bool,
+  orig_outs: [ValueId],
+  span: Span,
+) -> CloneCtx {
+  match push_const_bool(ctx0.module, ctx0.side_idx, b) {
+    #err(e) -> ctx_latch(ctx0, e),
+    #ok((m1, idx1, cid)) -> {
+      ctx1 = ctx_emit_node(
+        ctx0 with { module = m1, side_idx = idx1 },
+        -1,
+        dst_rid,
+        #constVal(cid),
+        [],
+        orig_outs,
+        span,
+      );
+      ctx_record_cbools(ctx1, orig_outs, b)
+    },
+  }
+}
+
+/// Allocates a cloned region mirroring [src_rid] and returns `(ctx, dst_rid, frame)`.
+local spawn_region(ctx0: CloneCtx, src_rid: RegionId) -> (CloneCtx, RegionId, CloneFrame) {
+  src_reg = ctx0.module.regions[src_rid]
+    else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []);
+  dst_rid = ctx0.module.regions.len;
+  p_built = loop i {
+    initial .vals = ctx0.module.values;
+    initial .facts = ctx0.module.edge_facts;
+    initial .vm = ctx0.val_map;
+    initial .cv = ctx0.cloned_vals;
+    initial .nps: [ValueId] = [];
+    while i < src_reg.params.len;
+    op = get_int(src_reg.params, i, -1);
+    nm = match vals[op] { #outOfBounds -> #none, vd -> vd.name };
+    ft = match zir_edge_fact(ctx0.module, op) { #none -> edge_fact_unknown(), #some(ef) -> ef };
+    np = vals.len;
+    vals' = vals.push(ValueDef(region: dst_rid, origin: #regionParam(dst_rid, i), name: nm));
+    facts' = facts.push(ft);
+    vm' = vm.set(op, np);
+    cv' = cv.push((op, np));
+    nps' = nps.push(np);
+  };
+  new_reg = Region(kind: src_reg.kind, params: p_built.nps, nodes: [], results: []);
+  ctx1 = ctx0 with {
+    module = ctx0.module with {
+      regions = ctx0.module.regions.push(new_reg),
+      values = p_built.vals,
+      edge_facts = p_built.facts,
+    },
+    val_map = p_built.vm,
+    cloned_vals = p_built.cv,
+    region_map = ctx0.region_map.set(src_rid, dst_rid),
+  };
+  (ctx1, dst_rid, #step(src_rid, dst_rid, src_reg.nodes, 0, false, []))
+}
+
+/// Steps one node [nid] during iterative tier cloning, folding `TargetHasIntrinsic` and constant `Gamma`.
+local step_clone_node(ctx0: CloneCtx, dst_rid: RegionId, nid: NodeId, stack0: [CloneFrame]) -> (
+  CloneCtx,
+  [CloneFrame],
+) {
+  match ctx0.module.nodes[nid] {
+    #outOfBounds -> (ctx0, stack0),
+    nd -> {
+      sp = match zir_node_span(ctx0.module, nid) { #none -> span_synthetic(), #some(s) -> s };
+      orig_ins = match zir_node_inputs(ctx0.module, nid) { #none -> [], #some(xs) -> xs };
+      orig_outs = match zir_node_outputs(ctx0.module, nid) { #none -> [], #some(xs) -> xs };
+      mapped_ins = loop i {
+        initial .out: [ValueId] = [];
+        while i < orig_ins.len;
+        out' = out.push(ctx_map_val(ctx0, get_int(orig_ins, i, -1)));
+      }.out;
+      match nd.kind {
+        #prim(#targetHasIntrinsic(id)) -> {
+          b = cpu_tier_supports_intrinsic(ctx0.tier, id);
+          ctx1 = ctx_emit_const_bool(ctx0, dst_rid, b, orig_outs, sp);
+          (ctx1 with { stats = ctx1.stats with { pruned_queries = ctx1.stats.pruned_queries + 1 } }, stack0)
+        },
+        #prim(op) -> match eval_const_bool_prim(ctx0.module, op, mapped_ins, ctx0.cbools) {
+          #none -> (ctx_emit_node(ctx0, nid, dst_rid, nd.kind, mapped_ins, orig_outs, sp), stack0),
+          b -> (ctx_emit_const_bool(ctx0, dst_rid, b, orig_outs, sp), stack0),
+        },
+        #gamma(branches) -> {
+          brs = match zir_region_pool_slice(ctx0.module, branches) { #none -> [], #some(xs) -> xs };
+          pruned = if brs.len == 2 && mapped_ins.len >= 1 {
+            pred_v = get_int(mapped_ins, 0, -1);
+            match ctx0.cbools.get(pred_v) {
+              #notFound -> #none,
+              b -> {
+                live_rid = get_int(brs, if b then 1 else 0, 0);
+                match ctx0.module.regions[live_rid] {
+                  #outOfBounds -> #none,
+                  live_reg -> {
+                    vm1 = loop i {
+                      initial .vm = ctx0.val_map;
+                      while i < live_reg.params.len && i + 1 < mapped_ins.len;
+                      vm' = vm.set(get_int(live_reg.params, i, -1), get_int(mapped_ins, i + 1, 0));
+                    }.vm;
+                    c1 = ctx0 with {
+                      val_map = vm1,
+                      stats = ctx0.stats with { pruned_gammas = ctx0.stats.pruned_gammas + 1 },
+                    };
+                    #some((c1, stack0.push(#step(live_rid, dst_rid, live_reg.nodes, 0, true, orig_outs))))
+                  },
+                }
+              },
+            }
+          } else { #none };
+          match pruned {
+            #some(p) -> p,
+            #none -> spawn_compound_node(ctx0, nid, dst_rid, nd.kind, mapped_ins, orig_outs, sp, stack0),
+          }
+        },
+        other -> {
+          kids = child_regions_of(ctx0.module, other);
+          if kids.len > 0 {
+            spawn_compound_node(ctx0, nid, dst_rid, other, mapped_ins, orig_outs, sp, stack0)
+          } else {
+            ctx1 = ctx_emit_node(ctx0, nid, dst_rid, other, mapped_ins, orig_outs, sp);
+            ctx2 = match other {
+              #constVal(cid) -> match zir_const_val(ctx1.module, cid) {
+                #some(#bool(b)) -> ctx_record_cbools(ctx1, orig_outs, b),
+                _ -> ctx1,
+              },
+              _ -> ctx1,
+            };
+            (ctx2, stack0)
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Spawns cloned child regions for a compound RVSDG node and pushes completion onto [stack0].
+local spawn_compound_node(
+  ctx0: CloneCtx,
+  nid: NodeId,
+  dst_rid: RegionId,
+  kind: NodeKind,
+  mapped_ins: [ValueId],
+  orig_outs: [ValueId],
+  sp: Span,
+  stack0: [CloneFrame],
+) -> (CloneCtx, [CloneFrame]) {
+  children = child_regions_of(ctx0.module, kind);
+  built = loop i {
+    initial .c = ctx0;
+    initial .nch: [RegionId] = [];
+    initial .frs: [CloneFrame] = [];
+    while i < children.len;
+    (c1, nc, fr) = spawn_region(c, get_int(children, i, 0));
+    c' = c1;
+    nch' = nch.push(nc);
+    frs' = frs.push(fr);
+  };
+  s1 = stack0.push(#finishCompound(nid, dst_rid, kind, built.nch, mapped_ins, orig_outs, sp));
+  s2 = loop {
+    initial i = built.frs.len - 1;
+    initial .s = s1;
+    while i >= 0;
+    s' = match built.frs[i] { #outOfBounds -> s, fr -> s.push(fr) };
+    i' = i - 1;
+  }.s;
+  (built.c, s2)
+}
+
+/// Finalizes one finished region frame by mapping its source results into either inline gamma outputs or
+/// `dst_rid.results`.
+local finish_cloned_region(
+  ctx: CloneCtx,
+  src_rid: RegionId,
+  dst_rid: RegionId,
+  is_inline: bool,
+  g_outs: [ValueId],
+) -> CloneCtx {
+  src_res = match ctx.module.regions[src_rid] { #outOfBounds -> [], r -> r.results };
+  mapped = loop i {
+    initial .out: [ValueId] = [];
+    while i < src_res.len;
+    out' = out.push(ctx_map_val(ctx, get_int(src_res, i, -1)));
+  }.out;
+  if is_inline {
+    n = if g_outs.len < mapped.len then g_outs.len else mapped.len;
+    loop i {
+      initial .c = ctx;
+      while i < n;
+      go = get_int(g_outs, i, -1);
+      mv = get_int(mapped, i, 0);
+      c1 = c with { val_map = c.val_map.set(go, mv), cloned_vals = c.cloned_vals.push((go, mv)) };
+      c' = match c1.cbools.get(mv) { #notFound -> c1, cb -> c1 with { cbools = c1.cbools.set(go, cb) } };
+    }.c
+  } else {
+    regs1 = match ctx.module.regions[dst_rid] {
+      #outOfBounds -> ctx.module.regions,
+      r -> ctx.module.regions.set(dst_rid, r with { results = mapped }) else #outOfBounds -> [],
+    };
+    ctx with { module = ctx.module with { regions = regs1 } }
+  }
+}
+
+/// Clones region tree rooted at [body] specialized for [tier] in strictly iterative `O(V + E)` time.
+local clone_func_body(
+  module0: ZirModule,
+  side_idx0: SideTableIndex,
+  body: RegionId,
+  tier: CpuTierSpec,
+) -> #ok((ZirModule, SideTableIndex, RegionId, CloneSpecStats)) | #err(ZirError) {
+  ctx_init = CloneCtx(
+    module: module0,
+    side_idx: side_idx0,
+    tier:,
+    val_map: Map(),
+    cloned_vals: [],
+    cloned_nodes: [],
+    region_map: Map(),
+    cbools: Map(),
+    stats: CloneSpecStats(pruned_queries: 0, pruned_gammas: 0),
+    first_err: #none,
+  );
+  (ctx0, dst_root, root_fr) = spawn_region(ctx_init, body);
+  fin = loop {
+    initial .ctx = ctx0;
+    initial stk: [CloneFrame] = [root_fr];
+    while stk.len > 0 && match ctx.first_err { #none -> true, _ -> false };
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, fr) -> match fr {
+        #step(src_rid, dst_rid, nodes, idx, is_inline, g_outs) -> if idx >= nodes.len {
+          ctx' = finish_cloned_region(ctx, src_rid, dst_rid, is_inline, g_outs);
+          stk' = rest;
+        } else {
+          nid = get_int(nodes, idx, -1);
+          s_next = rest.push(#step(src_rid, dst_rid, nodes, idx + 1, is_inline, g_outs));
+          (ctx1, stk1) = step_clone_node(ctx, dst_rid, nid, s_next);
+          ctx' = ctx1;
+          stk' = stk1;
+        },
+        #finishCompound(onid, dst_rid, okind, nch, mins, oouts, sp) -> {
+          (m1, k1) = rebuild_kind_with_children(ctx.module, okind, nch);
+          ctx' = ctx_emit_node(ctx with { module = m1 }, onid, dst_rid, k1, mins, oouts, sp);
+          stk' = rest;
+        },
+      },
+    };
+  }.ctx;
+  match fin.first_err {
+    #none -> match clone_side_tables(
+      fin.module,
+      fin.side_idx,
+      fin.cloned_nodes,
+      fin.region_map,
+      fin.cloned_vals,
+      fin.val_map,
+    ) {
+      #err(e) -> #err(e),
+      #ok((m_fin, idx_fin)) -> #ok((m_fin, idx_fin, dst_root, fin.stats)),
+    },
+    e -> #err(e),
+  }
+}
+
+/// Clones function [base_fid] into a fresh tier-specialized variant [new_name] for [tier].
+///
+/// Mirrors `clone_func_for_tier`.
+clone_func_for_tier(
+  module0: ZirModule,
+  side_idx0: SideTableIndex,
+  base_fid: FuncId,
+  new_name: SymId,
+  exported: bool,
+  tier: CpuTierSpec,
+) -> #ok((ZirModule, SideTableIndex, FuncId, CloneSpecStats)) | #err(ZirError) {
+  match module0.funcs[base_fid] {
+    #outOfBounds -> #err(#funcOutOfBounds(base_fid, module0.funcs.len)),
+    base -> match clone_func_body(module0, side_idx0, base.body, tier) {
+      #err(e) -> #err(e),
+      #ok((m1, idx1, new_body, stats)) -> match cap_u32(m1.funcs.len, "funcs") {
+        #err(e) -> #err(e),
+        #ok(var_fid) -> {
+          fdef = FuncDef(name: new_name, body: new_body, exported:, span: base.span);
+          #ok((m1 with { funcs = m1.funcs.push(fdef) }, idx1, var_fid, stats))
+        },
+      },
+    },
+  }
+}
+
+/// Specializes function [fid]'s body in place for single-target [tier].
+///
+/// Mirrors `specialize_func_body_in_place`.
+specialize_func_body_in_place(
+  module0: ZirModule,
+  side_idx0: SideTableIndex,
+  fid: FuncId,
+  tier: CpuTierSpec,
+) -> #ok((ZirModule, SideTableIndex, CloneSpecStats)) | #err(ZirError) {
+  match module0.funcs[fid] {
+    #outOfBounds -> #err(#funcOutOfBounds(fid, module0.funcs.len)),
+    fdef -> match clone_func_body(module0, side_idx0, fdef.body, tier) {
+      #err(e) -> #err(e),
+      #ok((m1, idx1, new_body, stats)) -> {
+        fs1 = m1.funcs.set(fid, fdef with { body = new_body }) else #outOfBounds -> [];
+        #ok((m1 with { funcs = fs1 }, idx1, stats))
+      },
+    },
+  }
+}

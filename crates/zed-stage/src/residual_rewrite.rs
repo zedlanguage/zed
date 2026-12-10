@@ -14,7 +14,7 @@ use zed_zir::{
     ZirError, ZirModule,
 };
 
-use crate::residual::{StageTag, const_to_edge_fact};
+use crate::residual::{StageTag, folded_const_edge_fact};
 use crate::residual_fold::{FoldCache, ResidualBudget, compute_pure_funcs};
 use crate::residual_regions::StructuredFinish;
 use crate::residual_topo::{find_region_return_span, param_specs_for};
@@ -211,7 +211,7 @@ impl ResidualRewriter<'_> {
         }
         let cval = cval_ref.clone();
         let res_vid = old_reg.results[0];
-        let fact = const_to_edge_fact(&cval);
+        let fact = folded_const_edge_fact(&cval, self.src.edge_fact(res_vid));
         let res = self
             .builder
             .emit_const(new_body_rid, cval.clone(), fact, span);

@@ -1,0 +1,156 @@
+//! Call-site, UFCS/method, infix, and higher-order combinator argument specialization helpers
+//! (`design/05-02 §2.10`).
+//!
+//! Mirrors: crates/zed-stage/src/spec/eval_call.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.p2_core.ast_util.{StageResolvedView};
+
+import stage.p2_core.check_types.{ExternalEffects, FactSummary, external_effects_pure, fact_summary_empty};
+
+import stage.spec.{SpecArg};
+
+import stage.spec.crypto.{CryptoInfo, crypto_info_expr_is_secret};
+
+import stage.spec.eval_facts.{builtin_call_effects, is_pure_hof_combinator};
+
+import stage.spec.mask.{FnParamInfo, match_arg_param_slot, resolve_direct_fn};
+
+/// A single live (non-pruned) call site discovered inside a specialized body.
+///
+/// Mirrors `LiveCallSite`.
+struct LiveCallSite {
+  call_expr: ExprId,
+  callee_def: DefId,
+  args: [SpecArg],
+  unpruned: bool,
+  has_param_arg: bool,
+  has_opaque_cb_arg: bool,
+  live_cb_effects: ExternalEffects,
+  live_cb_facts: FactSummary,
+}
+
+/// Resolves a callable argument expression [eid] via `env_closures` or user function table `fn_by_def`.
+resolve_callable_arg(
+  resolved: StageResolvedView,
+  env_closures: Map(int, DefId),
+  fn_by_def: Map(int, int),
+  eid: ExprId,
+) -> DefId | #none {
+  match resolved.expr_defs.get(eid) {
+    #notFound -> #none,
+    d -> match env_closures.get(d.raw) {
+      #notFound -> if fn_by_def.contains(d.raw) then d else #none,
+      g -> g,
+    },
+  }
+}
+
+/// Evaluates call-site argument [eid] into a [SpecArg] (secret arguments always stay `#dynamic`).
+classify_spec_arg(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  crypto: CryptoInfo,
+  env_closures: Map(int, DefId),
+  fn_by_def: Map(int, int),
+  const_val: ConstVal | #none,
+  eid: ExprId,
+) -> SpecArg {
+  if crypto_info_expr_is_secret(crypto, ast, resolved, interner, eid) { #dynamic } else {
+    match const_val {
+      #none -> match resolve_callable_arg(resolved, env_closures, fn_by_def, eid) {
+        #none -> #dynamic,
+        g -> #closure(g),
+      },
+      cv -> #constArg(cv),
+    }
+  }
+}
+
+/// Builds the raw `[SpecArg]` vector for a call targeting function [info] given evaluated argument constants.
+///
+/// Mirrors `BodyWalker::build_call_spec_args`.
+build_call_spec_args(
+  info: FnParamInfo,
+  args: [CallArg],
+  evaled_args: [SpecArg],
+  has_receiver: bool,
+  recv_arg: SpecArg,
+) -> [SpecArg] {
+  base = loop _i {
+    initial .out: [SpecArg] = [];
+    while _i < info.param_names.len;
+    out' = out.push(#dynamic);
+  }.out;
+  pos_offset = if has_receiver then 1 else 0;
+  b1: [SpecArg] = if has_receiver && base.len > 0 { base.set(0, recv_arg) else #outOfBounds -> [] } else {
+    base
+  };
+  loop idx {
+    initial .out = b1;
+    while idx < args.len;
+    slot = match args[idx] { #outOfBounds -> -1, arg -> match_arg_param_slot(info, arg, idx + pos_offset) };
+    if slot >= 0 && slot < out.len {
+      sv = evaled_args[idx] else #outOfBounds -> #dynamic;
+      out' = out.set(slot, sv) else #outOfBounds -> [];
+    };
+  }.out
+}
+
+/// Classifies an external (non-user-function) call into `(direct_effects, is_hof, is_dynamic_indirect)`.
+classify_external_call(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  call_eid: ExprId,
+  callee: ExprId,
+) -> (ExternalEffects, bool, bool) {
+  match resolve_direct_fn(resolved, call_eid, callee) {
+    #none -> match arena_expr(ast, callee) {
+      #name(s) -> match interner_resolve(interner, s) {
+        #none -> (external_effects_pure(), false, true),
+        nm -> (builtin_call_effects(nm), is_pure_hof_combinator(nm), false),
+      },
+      _ -> (external_effects_pure(), false, true),
+    },
+    d -> {
+      is_prel = resolved.def_is_prelude_fn.get(d.raw) else #notFound -> false;
+      if is_prel {
+        nm = match resolved.def_names.get(d.raw) {
+          #notFound -> "",
+          s -> match interner_resolve(interner, s) { #none -> "", t -> t },
+        };
+        (builtin_call_effects(nm), is_pure_hof_combinator(nm), false)
+      } else { (external_effects_pure(), false, true) }
+    },
+  }
+}
+
+/// Constructs a default unpruned [LiveCallSite] for direct unit callee [callee_def].
+make_live_call_site(call_expr: ExprId, callee_def: DefId, args: [SpecArg]) -> LiveCallSite = LiveCallSite(
+  call_expr:,
+  callee_def:,
+  args:,
+  unpruned: true,
+  has_param_arg: false,
+  has_opaque_cb_arg: false,
+  live_cb_effects: external_effects_pure(),
+  live_cb_facts: fact_summary_empty(),
+);
+
+/// Resolves a method name [method] to whether it is a pure HOF combinator.
+method_is_pure_hof(interner: StringInterner, method: SymId) -> bool {
+  match interner_resolve(interner, method) { #none -> false, nm -> is_pure_hof_combinator(nm) }
+}

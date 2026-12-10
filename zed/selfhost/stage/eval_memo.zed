@@ -1,0 +1,227 @@
+//! Cross-call-site `(DefId, args_hash)` call memoization (`CallMemo`) and transitive-dependency staged
+//! evaluation driver (`eval_cached_expr`).
+//!
+//! Mirrors: crates/zed-stage/src/eval_memo.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.arr.{get_int, sort_dedup_ints};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.eval_cache.{
+  PeCache,
+  PeEvalOutcome,
+  StagedCalleeEntry,
+  StagedDepEntry,
+  hash_def_identity,
+  hash_opt_const,
+  pe_cache_get,
+  pe_cache_insert,
+  pe_cache_key_for_staged_call,
+  pe_cache_key_for_staged_eval,
+};
+
+import stage.eval_r1.{eval_r1_expr};
+
+import stage.eval_r1_table.{PureFnTable};
+
+import stage.p2_core.ast_util.{StageResolvedView, collect_expr_def_refs};
+
+import stage.p2_core.check_types.{KnownFacts};
+
+import stage.p2_core.limits.{StageLimits};
+
+/// Collects all direct and transitive [DefId] references reachable from [seeds] across [active_pure_fns].
+///
+/// Mirrors `collect_transitive_refs`.
+collect_transitive_refs(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  active_pure_fns: PureFnTable,
+  seeds: [DefId],
+) -> [DefId] {
+  seeded = loop i {
+    initial .vis: Map(int, bool) = Map();
+    initial .q: [int] = [];
+    while i < seeds.len;
+    d = (seeds[i] else #outOfBounds -> DefId(raw: -1)).raw;
+    if d >= 0 && !vis.contains(d) {
+      vis' = vis.set(d, true);
+      q' = q.push(d);
+    };
+  };
+  raw_all = loop {
+    initial head = 0;
+    initial .q = seeded.q;
+    initial .vis = seeded.vis;
+    while head < q.len;
+    d = get_int(q, head, -1);
+    head' = head + 1;
+    has_fn = active_pure_fns.funcs.contains(d);
+    if has_fn {
+      (q', vis') = match active_pure_fns.funcs.get(d) {
+        #notFound -> (q, vis),
+        entry -> {
+          sub0 = collect_expr_def_refs(ast, resolved, entry.body);
+          sub1 = match arena_decl(ast, entry.decl_id) {
+            #function(f) -> loop j {
+              initial .acc = sub0;
+              while j < f.params.len;
+              acc' = match f.params[j] {
+                #outOfBounds -> acc,
+                p -> match p.default {
+                  #none -> acc,
+                  de -> acc.concat(collect_expr_def_refs(ast, resolved, de)),
+                },
+              };
+            }.acc,
+            _ -> sub0,
+          };
+          upd = loop j {
+            initial .qq = q;
+            initial .vv = vis;
+            while j < sub1.len;
+            sd = (sub1[j] else #outOfBounds -> DefId(raw: -1)).raw;
+            if sd >= 0 && !vv.contains(sd) {
+              vv' = vv.set(sd, true);
+              qq' = qq.push(sd);
+            };
+          };
+          (upd.qq, upd.vv)
+        },
+      };
+    };
+  }.q;
+  sorted = sort_dedup_ints(raw_all);
+  loop i {
+    initial .out: [DefId] = [];
+    while i < sorted.len;
+    out' = out.push(DefId(raw: get_int(sorted, i, 0)));
+  }.out
+}
+
+/// Computes the canonical `Domain::Value` (`tag = 0x45`) callee environment digest across all transitive
+/// value and pure-callee dependencies of [callee].
+///
+/// Mirrors `compute_callee_env_digest`.
+compute_callee_env_digest(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  known_consts: Map(int, ConstVal),
+  active_pure_fns: PureFnTable,
+  callee: DefId,
+) -> Digest {
+  all_refs = collect_transitive_refs(ast, resolved, active_pure_fns, [callee]);
+  h0 = hasher_new(#value).write_tag(0x45);
+  hf = loop i {
+    initial .h = h0;
+    while i < all_refs.len;
+    d = all_refs[i] else #outOfBounds -> DefId(raw: 0);
+    name_opt = match resolved.def_names.get(d.raw) { #notFound -> #none, s -> interner_resolve(interner, s) };
+    is_val = resolved.def_is_value.get(d.raw) else #notFound -> false;
+    is_fn = resolved.def_is_func.get(d.raw) else #notFound -> false;
+    h' = if is_val {
+      v_opt = match known_consts.get(d.raw) { #notFound -> #none, v -> v };
+      hash_opt_const(hash_def_identity(h.write_tag(1), d, name_opt), v_opt, interner)
+    } else if is_fn {
+      is_act = active_pure_fns.funcs.contains(d.raw);
+      zv = match active_pure_fns.settled_zero_arg.get(d.raw) { #notFound -> #none, v -> v };
+      hash_opt_const(hash_def_identity(h.write_tag(2), d, name_opt).write_bool(is_act), zv, interner)
+    } else { h };
+  }.h;
+  hf.finish
+}
+
+/// Looks up a staged call `(callee, args)` in [cache] using `key_for_staged_call`.
+///
+/// Mirrors `CallMemo::lookup_call`.
+lookup_staged_call_memo(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  known_consts: Map(int, ConstVal),
+  active_pure_fns: PureFnTable,
+  limits: StageLimits,
+  cache: PeCache,
+  callee: DefId,
+  args: [ConstVal],
+) -> (PeCache, Digest, ConstVal | #none) {
+  env_d = compute_callee_env_digest(ast, resolved, interner, known_consts, active_pure_fns, callee);
+  name_opt = match resolved.def_names.get(callee.raw) {
+    #notFound -> #none,
+    s -> interner_resolve(interner, s),
+  };
+  key = pe_cache_key_for_staged_call(callee, name_opt, args, env_d, limits, interner);
+  (c1, hit) = pe_cache_get(cache, key);
+  val_opt = match hit { #evaluated(v) -> v, _ -> #none };
+  (c1, key, val_opt)
+}
+
+/// Evaluates [expr] via [pe_cache] using direct and transitive settled [known] constants, [active_pure_fns],
+/// and configured [limits].
+///
+/// Mirrors `crates/zed-stage/src/eval_memo.rs::eval_cached_expr`.
+///
+/// ## Params
+/// - [ast]: AST arena.
+/// - [resolved]: Resolution lookup view.
+/// - [interner]: String interner.
+/// - [known]: Settled top-level constants.
+/// - [active_pure_fns]: Currently active pure callable definitions.
+/// - [limits]: Explicit `(W, M)` staging limits.
+/// - [pe_cache]: Owned content-addressed [PeCache].
+/// - [expr]: Expression root to evaluate.
+///
+/// ## Returns
+/// `(updated_cache, PeEvalOutcome)`.
+eval_cached_expr(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  known: KnownFacts,
+  active_pure_fns: PureFnTable,
+  limits: StageLimits,
+  pe_cache: PeCache,
+  expr: ExprId,
+) -> (PeCache, PeEvalOutcome) {
+  direct = collect_expr_def_refs(ast, resolved, expr);
+  all_refs = collect_transitive_refs(ast, resolved, active_pure_fns, direct);
+  parts = loop i {
+    initial .deps: [StagedDepEntry] = [];
+    initial .callees: [StagedCalleeEntry] = [];
+    while i < all_refs.len;
+    d = all_refs[i] else #outOfBounds -> DefId(raw: 0);
+    name_opt = match resolved.def_names.get(d.raw) { #notFound -> #none, s -> interner_resolve(interner, s) };
+    is_val = resolved.def_is_value.get(d.raw) else #notFound -> false;
+    is_fn = resolved.def_is_func.get(d.raw) else #notFound -> false;
+    if is_val {
+      v_opt = match known.const_defs.get(d.raw) { #notFound -> #none, v -> v };
+      deps' = deps.push(StagedDepEntry(def: d, name: name_opt, val: v_opt));
+    } else if is_fn {
+      is_act = active_pure_fns.funcs.contains(d.raw);
+      zv = match active_pure_fns.settled_zero_arg.get(d.raw) { #notFound -> #none, v -> v };
+      callees' = callees.push(StagedCalleeEntry(def: d, name: name_opt, is_active: is_act, zero_arg_val: zv));
+    };
+  };
+  key = pe_cache_key_for_staged_eval(expr, parts.deps, parts.callees, limits, interner);
+  (c1, hit) = pe_cache_get(pe_cache, key);
+  match hit {
+    #none -> {
+      outcome = eval_r1_expr(ast, resolved, interner, expr, known.const_defs, active_pure_fns, limits);
+      (pe_cache_insert(c1, key, outcome), outcome)
+    },
+    cached -> (c1, cached),
+  }
+}

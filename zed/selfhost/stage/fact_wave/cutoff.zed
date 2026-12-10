@@ -1,0 +1,258 @@
+//! `O(1)` zero-allocation incremental early-cutoff reuse cache ([FactWaveCache]) entry points for settled
+//! specialization facts (`design/05-02 §2.10(5)(3)`).
+//!
+//! Mirrors: crates/zed-stage/src/fact_wave/cutoff.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import intern.interner.{StringInterner};
+
+import stage.fact_wave.{
+  FactWaveError,
+  FactWaveInput,
+  FactWaveReport,
+  LiveSpecEdge,
+  SpecFactSeed,
+  fact_wave_report_get,
+};
+
+import stage.fact_wave.cutoff_cone.{
+  CachedSpecEntry,
+  FactWaveCache,
+  IncrementalWaveReport,
+  propagate_dirty_cone,
+};
+
+import stage.fact_wave.scc_linear.{rebuild_edge_maps};
+
+import stage.p2_core.check_types.{fact_summary_empty};
+
+import stage.p2_core.limits.{StageLimits};
+
+import stage.spec.{SpecKey, spec_key_map_str};
+
+import stage.spec_dedup.{CanonicalSpecHash, CanonicalSpecId, canonical_spec_hash_eq, canonical_spec_id_key};
+
+/// Result of an `O(1)` zero-allocation incremental early-cutoff check.
+///
+/// ## Variants
+/// - [#reuseUnchanged]: `(CanonicalSpecHash, local_fact_digest)` matched cache; reuse settled digest.
+/// - [#dirtyRecompute]: Specialization changed and requires dirty-cone recompute.
+type EarlyCutoffOutcome = #reuseUnchanged(Digest) | #dirtyRecompute;
+
+/// Populates a fresh [FactWaveCache] from an initial [FactWaveInput] and its quiescent [FactWaveReport].
+///
+/// Mirrors `FactWaveCache::from_wave`.
+fact_wave_cache_from_wave(input: FactWaveInput, report: FactWaveReport) -> FactWaveCache {
+  pop = loop i {
+    initial .es: Map(int, CachedSpecEntry) = Map();
+    initial .ids: [CanonicalSpecId] = [];
+    initial .ki: Map(Utf8String, CanonicalSpecId) = Map();
+    while i < input.seeds.len;
+    match input.seeds[i] {
+      #outOfBounds -> {
+        break;
+      },
+      seed -> {
+        has_s = match fact_wave_report_get(report, seed.id) { #none -> false, _ -> true };
+        if has_s {
+          match fact_wave_report_get(report, seed.id) {
+            #none -> {
+              break;
+            },
+            settled -> {
+              k = canonical_spec_id_key(seed.id);
+              if !es.contains(k) {
+                ids' = ids.push(seed.id);
+              };
+              es' = es.set(
+                k,
+                CachedSpecEntry(
+                  id: seed.id,
+                  canonical_hash: seed.canonical_hash,
+                  local_fact_digest: seed.local_fact_digest,
+                  local_facts: seed.local_facts,
+                  settled_facts: settled.facts,
+                  settled_digest: settled.settled_digest,
+                  is_cryptosafe: seed.is_cryptosafe,
+                  clears_taints: seed.clears_taints,
+                ),
+              );
+              ki' = loop j {
+                initial .m = ki;
+                while j < seed.merged_keys.len;
+                m' = match seed.merged_keys[j] {
+                  #outOfBounds -> m,
+                  sk -> m.set(spec_key_map_str(sk), seed.id),
+                };
+              }.m;
+            },
+          };
+        };
+      },
+    };
+  };
+  edges = rebuild_edge_maps(Map(), [], input.live_edges);
+  FactWaveCache(
+    entries: pop.es,
+    all_ids: pop.ids,
+    key_index: pop.ki,
+    callees: edges.callees,
+    callers: edges.callers,
+  )
+}
+
+/// Strictly `O(1)` zero-allocation early-cutoff check for a canonical specialization.
+///
+/// Mirrors `FactWaveCache::check_early_cutoff`.
+fact_wave_cache_check_early_cutoff(
+  cache: FactWaveCache,
+  id: CanonicalSpecId,
+  next_hash: CanonicalSpecHash,
+  next_local_fact_digest: Digest,
+) -> EarlyCutoffOutcome {
+  match cache.entries.get(canonical_spec_id_key(id)) {
+    #notFound -> #dirtyRecompute,
+    prev -> if canonical_spec_hash_eq(prev.canonical_hash, next_hash)
+      && digest_eq(prev.local_fact_digest, next_local_fact_digest) then #reuseUnchanged(
+      prev.settled_digest,
+    ) else #dirtyRecompute,
+  }
+}
+
+/// Strictly `O(1)` zero-allocation early-cutoff check keyed by pre-formatted Level-1 [SpecKey] hex string.
+fact_wave_cache_check_key_hex_cutoff(
+  cache: FactWaveCache,
+  key_hex: Utf8String,
+  next_hash: CanonicalSpecHash,
+  next_local_fact_digest: Digest,
+) -> EarlyCutoffOutcome {
+  match cache.key_index.get(key_hex) {
+    #notFound -> #dirtyRecompute,
+    id -> fact_wave_cache_check_early_cutoff(cache, id, next_hash, next_local_fact_digest),
+  }
+}
+
+/// Strictly `O(1)` zero-allocation early-cutoff check keyed by Level-1 [SpecKey].
+fact_wave_cache_check_key_cutoff(
+  cache: FactWaveCache,
+  key: SpecKey,
+  next_hash: CanonicalSpecHash,
+  next_local_fact_digest: Digest,
+) -> EarlyCutoffOutcome = fact_wave_cache_check_key_hex_cutoff(
+  cache,
+  spec_key_map_str(key),
+  next_hash,
+  next_local_fact_digest,
+);
+
+/// Zero-allocation `O(1)` lookup of the cached settled digest for [id].
+fact_wave_cache_settled_digest(cache: FactWaveCache, id: CanonicalSpecId) -> Digest | #none {
+  match cache.entries.get(canonical_spec_id_key(id)) { #notFound -> #none, e -> e.settled_digest }
+}
+
+/// Applies edited [seed] to `(c, rs, ds, cutoffs)`, cutting off unchanged edits in `O(1)`.
+local apply_one_edited_seed(
+  c: FactWaveCache,
+  rs: [CanonicalSpecId],
+  ds: Map(int, bool),
+  cutoffs: int,
+  seed: SpecFactSeed,
+) -> (FactWaveCache, [CanonicalSpecId], Map(int, bool), int) {
+  sk = canonical_spec_id_key(seed.id);
+  is_cut = !ds.contains(sk)
+    && match fact_wave_cache_check_early_cutoff(c, seed.id, seed.canonical_hash, seed.local_fact_digest) {
+      #reuseUnchanged(_) -> true,
+      #dirtyRecompute -> false,
+    };
+  if is_cut { (c, rs, ds, cutoffs + 1) } else {
+    (ps_f, ps_d, is_new) = match c.entries.get(sk) {
+      #notFound -> (fact_summary_empty(), digest_zero(), true),
+      prev -> (prev.settled_facts, prev.settled_digest, false),
+    };
+    ki1 = loop j {
+      initial .m = c.key_index;
+      while j < seed.merged_keys.len;
+      m' = match seed.merged_keys[j] { #outOfBounds -> m, k -> m.set(spec_key_map_str(k), seed.id) };
+    }.m;
+    c1 = c with {
+      entries = c.entries.set(
+        sk,
+        CachedSpecEntry(
+          id: seed.id,
+          canonical_hash: seed.canonical_hash,
+          local_fact_digest: seed.local_fact_digest,
+          local_facts: seed.local_facts,
+          settled_facts: ps_f,
+          settled_digest: ps_d,
+          is_cryptosafe: seed.is_cryptosafe,
+          clears_taints: seed.clears_taints,
+        ),
+      ),
+      all_ids = if is_new then c.all_ids.push(seed.id) else c.all_ids,
+      key_index = ki1,
+    };
+    if ds.contains(sk) then (c1, rs, ds, cutoffs) else (c1, rs.push(seed.id), ds.set(sk, true), cutoffs)
+  }
+}
+
+/// Applies an incremental batch of updated seeds, cutting off unchanged edits in `O(1)` and recomputing
+/// strictly the minimal dirty forward caller cone `O(V_dirty + E_dirty)`.
+///
+/// Mirrors `FactWaveCache::apply_incremental_wave`.
+fact_wave_cache_apply_incremental(
+  cache0: FactWaveCache,
+  edited_seeds: [SpecFactSeed],
+  has_updated_edges: bool,
+  updated_edges: [LiveSpecEdge],
+  interner: StringInterner,
+  limits: StageLimits,
+) -> #ok((FactWaveCache, IncrementalWaveReport)) | #err(FactWaveError) {
+  (c1, roots0, dirty0) = if has_updated_edges {
+    rb = rebuild_edge_maps(cache0.callees, cache0.all_ids, updated_edges);
+    seeded = loop i {
+      initial .rs: [CanonicalSpecId] = [];
+      initial .ds: Map(int, bool) = Map();
+      while i < rb.changed_callers.len;
+      cid = rb.changed_callers[i] else #outOfBounds -> #shared(0);
+      ck = canonical_spec_id_key(cid);
+      if cache0.entries.contains(ck) && !ds.contains(ck) {
+        ds' = ds.set(ck, true);
+        rs' = rs.push(cid);
+      };
+    };
+    (cache0 with { callees = rb.callees, callers = rb.callers }, seeded.rs, seeded.ds)
+  } else { (cache0, [], Map()) };
+  ed = loop i {
+    initial .c = c1;
+    initial .rs = roots0;
+    initial .ds = dirty0;
+    initial .cutoffs = 0;
+    while i < edited_seeds.len;
+    match edited_seeds[i] {
+      #outOfBounds -> {
+        break;
+      },
+      seed -> {
+        (cn, rsn, dsn, cn_cut) = apply_one_edited_seed(c, rs, ds, cutoffs, seed);
+        c' = cn;
+        rs' = rsn;
+        ds' = dsn;
+        cutoffs' = cn_cut;
+      },
+    };
+  };
+  if ed.rs.len == 0 {
+    #ok(
+      (
+        ed.c,
+        IncrementalWaveReport(
+          seed_early_cutoffs: ed.cutoffs,
+          caller_early_cutoffs: 0,
+          dirty_cone_recomputed: 0,
+          changed_settled: [],
+        ),
+      ),
+    )
+  } else { propagate_dirty_cone(ed.c, ed.rs, ed.cutoffs, interner, limits) }
+}

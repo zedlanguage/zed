@@ -171,6 +171,28 @@ pub fn is_unboxed_scalar_fact(fact: &EdgeFact) -> bool {
     fact.purity == Purity::Pure && fact.value_repr() == ValueRepr::UnboxedScalar
 }
 
+/// Builds an [`EdgeFact`] for a folded compile-time constant while preserving
+/// boundary representation compatibility with `orig_fact`.
+///
+/// Pure `ZirType::Int` values folded to `ConstVal::Int` keep their tight
+/// `UnboxedScalar` singleton domain (since pure `Int` can never flow into a
+/// `HeapRc` parameter); any other narrowing or polarity flip (e.g. a `Mixed`
+/// union or `HeapRc` edge folded to an unboxed scalar `#none`) retains
+/// `ValueRepr::Mixed` (`ZirType::Unknown`) so downstream `Apply`/`Gamma`/`Theta`
+/// boundaries never hit `BoundaryReprMismatch`.
+#[must_use]
+pub(crate) fn folded_const_edge_fact(val: &ConstVal, orig_fact: Option<&EdgeFact>) -> EdgeFact {
+    let mut fact = const_to_edge_fact(val);
+    if let Some(orig) = orig_fact
+        && orig.value_repr() != fact.value_repr()
+        && !(orig.ty == ZirType::Int && matches!(val, ConstVal::Int(_)))
+    {
+        fact.ty = ZirType::Unknown;
+        fact.domain = None;
+    }
+    fact
+}
+
 #[cfg(test)]
 mod tests {
     use zed_intern::Interner;
@@ -194,6 +216,16 @@ mod tests {
         assert!(is_unboxed_scalar_fact(&const_to_edge_fact(&ConstVal::F64(
             CanonF64::new(1.5)
         ))));
+        let union_orig =
+            EdgeFact::typed(ZirType::Union(vec![ZirType::Str, ZirType::Atom(Some(sym))]));
+        let folded_union = folded_const_edge_fact(&ConstVal::Atom(sym), Some(&union_orig));
+        assert_eq!(folded_union.value_repr(), zed_zir::ValueRepr::Mixed);
+        let int_orig = EdgeFact::typed(ZirType::Int);
+        let folded_int = folded_const_edge_fact(&ConstVal::Int(Int::from(42)), Some(&int_orig));
+        assert_eq!(folded_int.value_repr(), zed_zir::ValueRepr::UnboxedScalar);
+        let arr_orig = EdgeFact::typed(ZirType::Array(Box::new(ZirType::F64)));
+        let folded_arr = folded_const_edge_fact(&ConstVal::Atom(sym), Some(&arr_orig));
+        assert_eq!(folded_arr.value_repr(), zed_zir::ValueRepr::Mixed);
         assert!(is_unboxed_scalar_fact(&const_to_edge_fact(&ConstVal::F32(
             CanonF32::new(2.5)
         ))));

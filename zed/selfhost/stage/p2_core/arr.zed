@@ -1,0 +1,363 @@
+//! Linear-ownership `RC=1` array, binary-heap, and sorted symbol-set utilities for `stage` Part 2.
+//!
+//! Uses `ds.id` and `zir.arr` primitives directly and adds Part 2 sorted symbol-list, min-heap, and UTF-8
+//! byte helpers without duplicating existing `zed/selfhost/` packages.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import intern.interner.{SymId};
+
+import zir.arr.{get_int};
+
+/// Keyed `(prio, payload)` item stored in a deterministic binary min-heap.
+///
+/// ## Fields
+/// - [key0]: Primary ascending sort key (e.g. topological rank).
+/// - [key1]: Secondary ascending tie-break key (e.g. unit ID).
+/// - [key2]: Tertiary ascending tie-break key (e.g. definition key).
+/// - [node]: Dense integer node index.
+struct HeapItem { key0: int, key1: int, key2: int, node: int }
+
+/// Compares two [HeapItem] entries lexicographically on `(key0, key1, key2, node)`.
+///
+/// ## Params
+/// - [a]: Left heap item.
+/// - [b]: Right heap item.
+///
+/// ## Returns
+/// `true` iff [a] is strictly smaller than [b].
+heap_item_lt(a: HeapItem, b: HeapItem) -> bool {
+  if a.key0 != b.key0 then a.key0 < b.key0 else if a.key1 != b.key1 then a.key1 < b.key1 else if a.key2
+    != b.key2 then a.key2 < b.key2 else a.node < b.node
+}
+
+/// Replaces slot [idx] of `[HeapItem]` in place when `RC=1` (zero fallback aliasing).
+///
+/// ## Params
+/// - [xs]: Heap backing array.
+/// - [idx]: Target slot index.
+/// - [val]: Replacement item.
+///
+/// ## Returns
+/// Updated `[HeapItem]`.
+local set_heap_item(xs: [HeapItem], idx: int, val: HeapItem) -> [HeapItem] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Pushes [item] into binary min-heap [heap] in `O(log n)` time.
+///
+/// ## Params
+/// - [heap]: Owned array-backed min-heap.
+/// - [item]: Element to insert.
+///
+/// ## Returns
+/// Updated min-heap preserving heap order.
+min_heap_push_item(heap: [HeapItem], item: HeapItem) -> [HeapItem] {
+  def_h = HeapItem(key0: 0, key1: 0, key2: 0, node: 0);
+  h0 = heap.push(item);
+  loop {
+    initial .h = h0;
+    initial idx = h0.len - 1;
+    while idx > 0;
+    parent = (idx - 1) div 2;
+    pv = h[parent] else #outOfBounds -> def_h;
+    cv = h[idx] else #outOfBounds -> def_h;
+    if heap_item_lt(cv, pv) {
+      h1 = set_heap_item(h, idx, pv);
+      h' = set_heap_item(h1, parent, cv);
+      idx' = parent;
+    } else {
+      idx' = 0;
+    };
+  }.h
+}
+
+/// Pops the minimum [HeapItem] from binary min-heap [heap] in `O(log n)` time.
+///
+/// ## Params
+/// - [heap]: Owned array-backed min-heap.
+///
+/// ## Returns
+/// Pair `(next_heap, min_item | #none)`.
+min_heap_pop_item(heap: [HeapItem]) -> ([HeapItem], HeapItem | #none) {
+  def_h = HeapItem(key0: 0, key1: 0, key2: 0, node: 0);
+  match heap.pop() {
+    #empty -> ([], #none),
+    (rest, last) -> if rest.len == 0 { ([], last) } else {
+      root = rest[0] else #outOfBounds -> def_h;
+      h0 = set_heap_item(rest, 0, last);
+      n = h0.len;
+      h_fin = loop {
+        initial .h = h0;
+        initial idx = 0;
+        initial done = false;
+        while !done;
+        left = idx * 2 + 1;
+        if left >= n {
+          done' = true;
+        } else {
+          right = left + 1;
+          lv = h[left] else #outOfBounds -> def_h;
+          rv = if right < n then (h[right] else #outOfBounds -> def_h) else lv;
+          small = if right < n && heap_item_lt(rv, lv) then right else left;
+          sv = h[small] else #outOfBounds -> def_h;
+          cv = h[idx] else #outOfBounds -> def_h;
+          if heap_item_lt(sv, cv) {
+            h1 = set_heap_item(h, idx, sv);
+            h' = set_heap_item(h1, small, cv);
+            idx' = small;
+          } else {
+            done' = true;
+          };
+        };
+      }.h;
+      (h_fin, root)
+    },
+  }
+}
+
+/// Tests whether sorted symbol slice [syms] contains [target] in `O(log n)` time with zero allocations.
+///
+/// ## Params
+/// - [syms]: Ascending `SymId.raw`-sorted array.
+/// - [target]: Symbol to search for.
+///
+/// ## Returns
+/// `true` iff [target] is present in [syms].
+sorted_syms_contains(syms: [SymId], target: SymId) -> bool {
+  res = loop {
+    initial lo = 0;
+    initial hi = syms.len;
+    initial .found = false;
+    while lo < hi && !found;
+    mid = lo + (hi - lo) div 2;
+    cur = syms[mid] else #outOfBounds -> SymId(raw: -1);
+    if cur.raw == target.raw {
+      found' = true;
+    } else if cur.raw < target.raw {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  };
+  res.found
+}
+
+/// Inserts [sym] into sorted deduplicated `[SymId]` array [syms], returning [syms] unchanged if present.
+///
+/// ## Params
+/// - [syms]: Ascending deduplicated `[SymId]`.
+/// - [sym]: Symbol to insert.
+///
+/// ## Returns
+/// Ascending deduplicated `[SymId]` containing [sym].
+insert_sorted_sym(syms: [SymId], sym: SymId) -> [SymId] {
+  if sorted_syms_contains(syms, sym) { syms } else {
+    st = loop i {
+      initial .out: [SymId] = [];
+      initial .placed = false;
+      while i < syms.len;
+      cur = syms[i] else #outOfBounds -> SymId(raw: -1);
+      if !placed && sym.raw < cur.raw {
+        out' = out.push(sym).push(cur);
+        placed' = true;
+      } else {
+        out' = out.push(cur);
+      };
+    };
+    if st.placed then st.out else st.out.push(sym)
+  }
+}
+
+/// Merges two sorted deduplicated `[SymId]` arrays in `O(n + m)` time, returning [dst] unchanged when [src]
+/// adds no new symbols.
+///
+/// ## Params
+/// - [dst]: Existing sorted deduplicated `[SymId]`.
+/// - [src]: Incoming sorted deduplicated `[SymId]`.
+///
+/// ## Returns
+/// Merged sorted deduplicated `[SymId]`.
+merge_sorted_syms(dst: [SymId], src: [SymId]) -> [SymId] {
+  if src.len == 0 { dst } else if dst.len == 0 { src } else {
+    all_in = loop k {
+      initial .ok = true;
+      while k < src.len && ok;
+      s = src[k] else #outOfBounds -> SymId(raw: -1);
+      if !sorted_syms_contains(dst, s) {
+        ok' = false;
+      };
+    }.ok;
+    if all_in { dst } else {
+      loop {
+        initial i = 0;
+        initial j = 0;
+        initial .out: [SymId] = [];
+        while i < dst.len || j < src.len;
+        if i >= dst.len {
+          out' = out.push(src[j] else #outOfBounds -> SymId(raw: 0));
+          j' = j + 1;
+        } else if j >= src.len {
+          out' = out.push(dst[i] else #outOfBounds -> SymId(raw: 0));
+          i' = i + 1;
+        } else {
+          a = dst[i] else #outOfBounds -> SymId(raw: 0);
+          b = src[j] else #outOfBounds -> SymId(raw: 0);
+          if a.raw < b.raw {
+            out' = out.push(a);
+            i' = i + 1;
+          } else if b.raw < a.raw {
+            out' = out.push(b);
+            j' = j + 1;
+          } else {
+            out' = out.push(a);
+            i' = i + 1;
+            j' = j + 1;
+          };
+        };
+      }.out
+    }
+  }
+}
+
+/// Converts UTF-8 string [s] to its raw byte array (`0..=255` per byte).
+///
+/// ## Params
+/// - [s]: Source UTF-8 string.
+///
+/// ## Returns
+/// Array of raw UTF-8 octets matching `s.as_bytes()`.
+utf8_bytes(s: Utf8String) -> [int] {
+  n = s.byte_len;
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(s.byte_at(i) else #outOfBounds -> 0);
+  }.out
+}
+
+/// Packs two non-negative 32-bit integers `(a, b)` into one unique integer map key.
+///
+/// ## Params
+/// - [a]: Upper 32-bit key component.
+/// - [b]: Lower 32-bit key component.
+///
+/// ## Returns
+/// Bijective integer key `a * 2^32 + b`.
+pack_u32_pair(a: int, b: int) -> int = a * 4294967296 + b;
+
+/// Packs three non-negative integers `(a, b, c)` into one unique integer map key (`c < 256`).
+///
+/// ## Params
+/// - [a]: First 32-bit component.
+/// - [b]: Second 32-bit component.
+/// - [c]: Tag byte (`0..=255`).
+///
+/// ## Returns
+/// Bijective integer key `((a * 2^32) + b) * 256 + c`.
+pack_u32_pair_tag(a: int, b: int, c: int) -> int = (a * 4294967296 + b) * 256 + c;
+
+/// Sorts `[HeapItem]` bottom-up via iterative `O(n log n)` merge sort.
+///
+/// ## Params
+/// - [xs]: Unsorted `[HeapItem]`.
+///
+/// ## Returns
+/// Ascending sorted `[HeapItem]`.
+sort_heap_items(xs: [HeapItem]) -> [HeapItem] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    def_h = HeapItem(key0: 0, key1: 0, key2: 0, node: 0);
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [HeapItem] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + width * 2 < n then pos + width * 2 else n;
+        acc' = loop {
+          initial ia = pos;
+          initial ib = mid;
+          initial .out = acc;
+          while ia < mid || ib < hi;
+          if ia >= mid {
+            out' = out.push(cur[ib] else #outOfBounds -> def_h);
+            ib' = ib + 1;
+          } else if ib >= hi {
+            out' = out.push(cur[ia] else #outOfBounds -> def_h);
+            ia' = ia + 1;
+          } else {
+            a = cur[ia] else #outOfBounds -> def_h;
+            b = cur[ib] else #outOfBounds -> def_h;
+            if heap_item_lt(b, a) {
+              out' = out.push(b);
+              ib' = ib + 1;
+            } else {
+              out' = out.push(a);
+              ia' = ia + 1;
+            };
+          };
+        }.out;
+        pos' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Replaces slot [idx] of `[int]` with `val`, forwarding `ds.id.set_int`.
+///
+/// ## Params
+/// - [xs]: Owned `[int]` array.
+/// - [idx]: Target index.
+/// - [val]: Replacement integer.
+///
+/// ## Returns
+/// Updated `[int]`.
+arr_set_int(xs: [int], idx: int, val: int) -> [int] = set_int(xs, idx, val);
+
+/// Replaces slot [idx] of `[bool]` with `val`, forwarding `ds.id.set_bool`.
+///
+/// ## Params
+/// - [xs]: Owned `[bool]` array.
+/// - [idx]: Target index.
+/// - [val]: Replacement flag.
+///
+/// ## Returns
+/// Updated `[bool]`.
+arr_set_bool(xs: [bool], idx: int, val: bool) -> [bool] = set_bool(xs, idx, val);
+
+/// Returns `[int]` of length [n] filled with [v], forwarding `ds.id.fill_ints`.
+///
+/// ## Params
+/// - [n]: Array length.
+/// - [v]: Fill integer.
+///
+/// ## Returns
+/// Filled `[int]`.
+arr_fill_ints(n: int, v: int) -> [int] = fill_ints(n, v);
+
+/// Returns `[bool]` of length [n] filled with [v], forwarding `ds.id.fill_bools`.
+///
+/// ## Params
+/// - [n]: Array length.
+/// - [v]: Fill boolean.
+///
+/// ## Returns
+/// Filled `[bool]`.
+arr_fill_bools(n: int, v: bool) -> [bool] = fill_bools(n, v);
+
+/// Returns `xs[idx]` or [def] when out of bounds, forwarding `zir.arr.get_int`.
+///
+/// ## Params
+/// - [xs]: Integer array.
+/// - [idx]: Element offset.
+/// - [def]: Fallback integer.
+///
+/// ## Returns
+/// Element or [def].
+arr_get_int(xs: [int], idx: int, def: int) -> int = get_int(xs, idx, def);

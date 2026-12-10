@@ -1,0 +1,276 @@
+//! Fact-wave input normalization (`sort_seeds`, `normalize_live_edges`, `index_guards`, `normalize_input`)
+//! and per-wave guard-arm graph assembly for `stage.fact_wave.solve` (`design/05-02 §2.10(5)`).
+//!
+//! Mirrors: crates/zed-stage/src/fact_wave/solve.rs (`normalize_input`, `index_guards`,
+//! `assemble_wave_graph`).
+
+import zir.arr.{get_int, sort_dedup_ints};
+
+import stage.fact_wave.{FactWaveError, FactWaveGuard, FactWaveInput, LiveSpecEdge, SpecFactSeed};
+
+import stage.fact_wave.dag_wave_guards.{
+  IndexedGuard,
+  NormalizedWave,
+  WaveBudget,
+  wave_budget_charge_bytes,
+  wave_budget_tick,
+  wave_guard_fallback,
+  wave_seed_fallback,
+};
+
+import stage.p2_core.arr.{HeapItem, sort_heap_items};
+
+import stage.p2_core.check_types.{FactSummary, fact_summary_empty, fact_summary_join};
+
+import stage.spec_dedup.{CanonicalSpecId, canonical_spec_id_key};
+
+/// Sorts [seeds] in deterministic ascending [CanonicalSpecId] order (`Base` before `Shared`, ascending ID).
+local sort_seeds(seeds: [SpecFactSeed]) -> [SpecFactSeed] {
+  if seeds.len <= 1 { seeds } else {
+    hs = loop i {
+      initial .out: [HeapItem] = [];
+      while i < seeds.len;
+      s = seeds[i] else #outOfBounds -> wave_seed_fallback();
+      (k0, k1) = match s.id { #base(d) -> (0, d.raw), #shared(idx) -> (1, idx) };
+      out' = out.push(HeapItem(key0: k0, key1: k1, key2: 0, node: i));
+    }.out;
+    sorted = sort_heap_items(hs);
+    loop i {
+      initial .out: [SpecFactSeed] = [];
+      while i < sorted.len;
+      h = sorted[i] else #outOfBounds -> HeapItem(key0: 0, key1: 0, key2: 0, node: 0);
+      out' = out.push(seeds[h.node] else #outOfBounds -> wave_seed_fallback());
+    }.out
+  }
+}
+
+/// Maps `[CanonicalSpecId]` to dense seed indices via [idx_by_id].
+local map_callee_ids(ids: [CanonicalSpecId], idx_by_id: Map(int, int)) -> #ok([int]) | #err(FactWaveError) {
+  res = loop i {
+    initial .out: [int] = [];
+    initial .err: FactWaveError | #none = #none;
+    while i < ids.len && match err { #none -> true, _ -> false };
+    c = ids[i] else #outOfBounds -> #shared(0);
+    match idx_by_id.get(canonical_spec_id_key(c)) {
+      #notFound -> {
+        err' = #unknownSpec(c);
+      },
+      ci -> {
+        out' = out.push(ci);
+      },
+    };
+  };
+  match res.err { #none -> #ok(res.out), e -> #err(e) }
+}
+
+/// Sorts and indexes [raw_guards] by `(owner, guard_id)`.
+local index_guards(raw_guards: [FactWaveGuard], idx_by_id: Map(int, int)) -> #ok([IndexedGuard])
+  | #err(FactWaveError) {
+  def_g = wave_guard_fallback().spec;
+  hs = loop i {
+    initial .out: [HeapItem] = [];
+    while i < raw_guards.len;
+    g = raw_guards[i] else #outOfBounds -> def_g;
+    (o0, o1) = match g.owner { #base(d) -> (0, d.raw), #shared(idx) -> (1, idx) };
+    out' = out.push(HeapItem(key0: o0, key1: o1, key2: g.id, node: i));
+  }.out;
+  sorted = sort_heap_items(hs);
+  res = loop i {
+    initial .out: [IndexedGuard] = [];
+    initial .err: FactWaveError | #none = #none;
+    while i < sorted.len && match err { #none -> true, _ -> false };
+    h = sorted[i] else #outOfBounds -> HeapItem(key0: 0, key1: 0, key2: 0, node: 0);
+    g = raw_guards[h.node] else #outOfBounds -> def_g;
+    match idx_by_id.get(canonical_spec_id_key(g.owner)) {
+      #notFound -> {
+        err' = #unknownSpec(g.owner);
+      },
+      owner -> match idx_by_id.get(canonical_spec_id_key(g.subject)) {
+        #notFound -> {
+          err' = #unknownSpec(g.subject);
+        },
+        subject -> match map_callee_ids(g.then_arm.callees, idx_by_id) {
+          #err(e) -> {
+            err' = e;
+          },
+          #ok(then_callees) -> match map_callee_ids(g.else_arm.callees, idx_by_id) {
+            #err(e) -> {
+              err' = e;
+            },
+            #ok(else_callees) -> {
+              out' = out.push(IndexedGuard(spec: g, owner:, subject:, then_callees:, else_callees:));
+            },
+          },
+        },
+      },
+    };
+  };
+  match res.err { #none -> #ok(res.out), e -> #err(e) }
+}
+
+/// Normalizes live call edges into sorted deduplicated dense adjacency lists.
+local normalize_live_edges(
+  n: int,
+  live_edges: [LiveSpecEdge],
+  idx_map: Map(int, int),
+  budget0: WaveBudget,
+) -> #ok(([[int]], WaveBudget)) | #err(FactWaveError) {
+  empty_adjs: [[int]] = loop _i {
+    initial .out: [[int]] = [];
+    while _i < n;
+    e: [int] = [];
+    out' = out.push(e);
+  }.out;
+  edge_st = loop i {
+    initial .adj = empty_adjs;
+    initial .b = budget0;
+    initial .err: FactWaveError | #none = #none;
+    while i < live_edges.len && match err { #none -> true, _ -> false };
+    e = live_edges[i] else #outOfBounds -> LiveSpecEdge(caller: #shared(0), callee: #shared(0));
+    match wave_budget_tick(b, 1) {
+      #err(er) -> {
+        err' = er;
+      },
+      #ok(bn) -> {
+        b' = bn;
+        match idx_map.get(canonical_spec_id_key(e.caller)) {
+          #notFound -> {
+            err' = #unknownSpec(e.caller);
+          },
+          ci -> match idx_map.get(canonical_spec_id_key(e.callee)) {
+            #notFound -> {
+              err' = #unknownSpec(e.callee);
+            },
+            ti -> {
+              ea: [int] = [];
+              cur = (adj[ci] else #outOfBounds -> ea).push(ti);
+              adj' = adj.set(ci, cur) else #outOfBounds -> [];
+            },
+          },
+        };
+      },
+    };
+  };
+  match edge_st.err {
+    #none -> {
+      dedup_adj = loop i {
+        initial .out: [[int]] = [];
+        while i < edge_st.adj.len;
+        ea: [int] = [];
+        out' = out.push(sort_dedup_ints(edge_st.adj[i] else #outOfBounds -> ea));
+      }.out;
+      #ok((dedup_adj, edge_st.b))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Normalizes and validates [input] into dense indices under [budget0].
+///
+/// Mirrors `normalize_input`.
+normalize_wave_input(input: FactWaveInput, budget0: WaveBudget) -> #ok((NormalizedWave, WaveBudget))
+  | #err(FactWaveError) {
+  seeds = sort_seeds(input.seeds);
+  match wave_budget_charge_bytes(budget0, seeds.len * 32) {
+    #err(e) -> #err(e),
+    #ok(b1) -> {
+      idx_st = loop i {
+        initial .m: Map(int, int) = Map();
+        initial .has_pe = false;
+        initial .dup: CanonicalSpecId | #none = #none;
+        while i < seeds.len && match dup { #none -> true, _ -> false };
+        s = seeds[i] else #outOfBounds -> wave_seed_fallback();
+        k = canonical_spec_id_key(s.id);
+        if m.contains(k) {
+          dup' = s.id;
+        } else {
+          m' = m.set(k, i);
+          if s.has_pe_barrier {
+            has_pe' = true;
+          };
+        };
+      };
+      match idx_st.dup {
+        #none -> match normalize_live_edges(seeds.len, input.live_edges, idx_st.m, b1) {
+          #err(e) -> #err(e),
+          #ok((dedup_adj, b2)) -> match index_guards(input.guards, idx_st.m) {
+            #err(e) -> #err(e),
+            #ok(guards) -> #ok(
+              (
+                NormalizedWave(
+                  seeds:,
+                  idx_by_id: idx_st.m,
+                  base_callees: dedup_adj,
+                  guards:,
+                  has_pe_barriers: idx_st.has_pe,
+                ),
+                b2,
+              ),
+            ),
+          },
+        },
+        dup_id -> #err(#duplicateSeed(dup_id)),
+      }
+    },
+  }
+}
+
+/// Assembles active `(local_facts, callees)` for one wave given current [guard_state].
+///
+/// Mirrors `assemble_wave_graph`.
+assemble_wave_graph(norm: NormalizedWave, guard_state: [int], budget0: WaveBudget) -> #ok(
+  ([FactSummary], [[int]], WaveBudget),
+)
+  | #err(FactWaveError) {
+  init_facts = loop i {
+    initial .out: [FactSummary] = [];
+    while i < norm.seeds.len;
+    s = norm.seeds[i] else #outOfBounds -> wave_seed_fallback();
+    out' = out.push(s.local_facts);
+  }.out;
+  st = loop gi {
+    initial .fs = init_facts;
+    initial .cs = norm.base_callees;
+    initial .b = budget0;
+    initial .err: FactWaveError | #none = #none;
+    while gi < norm.guards.len && match err { #none -> true, _ -> false };
+    match wave_budget_tick(b, 1) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(b1) -> {
+        b' = b1;
+        g = norm.guards[gi] else #outOfBounds -> wave_guard_fallback();
+        owner = g.owner;
+        keep_both = (norm.seeds[owner] else #outOfBounds -> wave_seed_fallback()).is_cryptosafe;
+        gs_v = get_int(guard_state, gi, -1);
+        inc_then = gs_v < 0 || gs_v == 1 || keep_both;
+        inc_else = gs_v < 0 || gs_v == 0 || keep_both;
+        f0 = fs[owner] else #outOfBounds -> fact_summary_empty();
+        f1 = if inc_then then fact_summary_join(f0, g.spec.then_arm.local_facts) else f0;
+        f2 = if inc_else then fact_summary_join(f1, g.spec.else_arm.local_facts) else f1;
+        fs' = if owner >= 0 && owner < fs.len then (fs.set(owner, f2) else #outOfBounds -> []) else fs;
+        ea: [int] = [];
+        c0 = cs[owner] else #outOfBounds -> ea;
+        c1 = if inc_then then c0.concat(g.then_callees) else c0;
+        c2 = if inc_else then c1.concat(g.else_callees) else c1;
+        cs' = if owner >= 0 && owner < cs.len then (cs.set(owner, c2) else #outOfBounds -> []) else cs;
+      },
+    };
+  };
+  match st.err {
+    #none -> {
+      dedup_cs = loop i {
+        initial .out: [[int]] = [];
+        while i < st.cs.len;
+        ea: [int] = [];
+        out' = out.push(sort_dedup_ints(st.cs[i] else #outOfBounds -> ea));
+      }.out;
+      match wave_budget_charge_bytes(st.b, norm.seeds.len * 16) {
+        #err(e) -> #err(e),
+        #ok(b2) -> #ok((st.fs, dedup_cs, b2)),
+      }
+    },
+    e -> #err(e),
+  }
+}

@@ -1,0 +1,240 @@
+//! Intrinsic call/query scanning, native lowering eligibility, and native-only fallback pruning for
+//! `stage.intrinsics_stage` (`design/05-04 §5b.2–§5b.5`).
+//!
+//! Mirrors: crates/zed-stage/src/intrinsics_stage.rs (`tier_lowers_intrinsic_natively`,
+//! `scan_func_intrinsics`, `build_intrinsic_map`, `prune_native_only_fallbacks`).
+
+import zir.arr.{get_int};
+
+import zir.intrinsics.{IntrinsicId, intrinsic_signature, intrinsic_to_u16};
+
+import zir.intrinsics_tiers.{CpuTierSpec, cpu_tier_baseline, target_arch_host};
+
+import zir.intrinsics_tiers_mask.{cpu_tier_supports_intrinsic};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_is_cryptosafe_func, zir_region_pool_slice};
+
+import zir.ir_ids.{RegionId};
+
+import zir.ir_ops.{ElseArm, IdSpan};
+
+/// Returns `true` iff [id] has a native instruction lowering on [tier] respecting `@cryptosafe` DIT rules.
+///
+/// Mirrors `tier_lowers_intrinsic_natively`.
+tier_lowers_intrinsic_natively_impl(tier: CpuTierSpec, id: IntrinsicId, in_cryptosafe: bool) -> bool {
+  if !cpu_tier_supports_intrinsic(tier, id) { false } else {
+    sig = intrinsic_signature(id);
+    if in_cryptosafe && (!sig.const_time_safe || !tier.ct_dit_active) { false } else {
+      match id {
+        #bitPopcount -> true,
+        #bitClz -> true,
+        #bitCtz -> true,
+        #bitRotl -> true,
+        #bitRotr -> true,
+        #bitBswap -> true,
+        #bitBitreverse -> true,
+        #mathSqrt -> true,
+        #mathFma -> true,
+        #mathAbs -> true,
+        #mathFloor -> true,
+        #mathCeil -> true,
+        #mathTrunc -> true,
+        #mathRoundEven -> true,
+        #mathCopysign -> true,
+        #mathMinIeee -> true,
+        #mathMaxIeee -> true,
+        _ -> false,
+      }
+    }
+  }
+}
+
+/// Builds `FuncId -> IntrinsicId` map from `module.intrinsics`.
+build_intrinsic_map(module: ZirModule) -> Map(int, IntrinsicId) = loop i {
+  initial .m: Map(int, IntrinsicId) = Map();
+  while i < module.intrinsics.len;
+  m' = match module.intrinsics[i] { #outOfBounds -> m, tag -> m.set(tag.func, tag.id) };
+}.m;
+
+/// Appends region pool slice [bs] paired with [in_lam] onto worklist [w].
+local push_pool_lam(module: ZirModule, bs: IdSpan, in_lam: bool, w: [(RegionId, bool)]) -> [(
+  RegionId,
+  bool,
+)] {
+  brs = match zir_region_pool_slice(module, bs) { #none -> [], #some(xs) -> xs };
+  loop j {
+    initial .ww = w;
+    while j < brs.len;
+    ww' = ww.push((get_int(brs, j, 0), in_lam));
+  }.ww
+}
+
+/// Steps one node [nid] during intrinsic scanning inside region with lambda flag [in_lam].
+local scan_one_intr_node(
+  module: ZirModule,
+  nid: int,
+  in_lam: bool,
+  imap: Map(int, IntrinsicId),
+  w: [(RegionId, bool)],
+  qs: [IntrinsicId],
+  cs: [IntrinsicId],
+  ls: [IntrinsicId],
+) -> ([(RegionId, bool)], [IntrinsicId], [IntrinsicId], [IntrinsicId]) {
+  match module.nodes[nid] {
+    #outOfBounds -> (w, qs, cs, ls),
+    nd -> match nd.kind {
+      #prim(#targetHasIntrinsic(id)) -> (w, qs.push(id), cs, ls),
+      #apply(#direct(callee)) -> match imap.get(callee) {
+        #notFound -> (w, qs, cs, ls),
+        id -> (w, qs, cs.push(id), if in_lam then ls.push(id) else ls),
+      },
+      #gamma(bs) -> (push_pool_lam(module, bs, in_lam, w), qs, cs, ls),
+      #parBool(_, _, bs) -> (push_pool_lam(module, bs, in_lam, w), qs, cs, ls),
+      #parFork(_, _, _, bs) -> (push_pool_lam(module, bs, in_lam, w), qs, cs, ls),
+      #dagSchedule(_, bs, _) -> (push_pool_lam(module, bs, in_lam, w), qs, cs, ls),
+      #lambda(b, _, _) -> (w.push((b, true)), qs, cs, ls),
+      #theta(b) -> (w.push((b, in_lam)), qs, cs, ls),
+      #elseHandle(b, arms_sp, def_a) -> {
+        arms: [ElseArm] = match zir_else_arms(module, arms_sp) { #none -> [], #some(xs) -> xs };
+        w1 = loop j {
+          initial .ww = w.push((b, in_lam));
+          while j < arms.len;
+          ww' = match arms[j] { #outOfBounds -> ww, a -> ww.push((a.handler, in_lam)) };
+        }.ww;
+        w2 = match def_a { #none -> w1, #some(dr) -> w1.push((dr, in_lam)) };
+        (w2, qs, cs, ls)
+      },
+      _ -> (w, qs, cs, ls),
+    },
+  }
+}
+
+/// Scans function body [body] for `(queries, direct_calls, lambda_calls)` of intrinsics in `O(V + E)`.
+scan_func_intrinsics(module: ZirModule, body: RegionId, imap: Map(int, IntrinsicId)) -> (
+  [IntrinsicId],
+  [IntrinsicId],
+  [IntrinsicId],
+) {
+  res = loop {
+    initial work: [(RegionId, bool)] = [(body, false)];
+    initial .qs: [IntrinsicId] = [];
+    initial .cs: [IntrinsicId] = [];
+    initial .ls: [IntrinsicId] = [];
+    while work.len > 0;
+    match work.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, (rid, in_lam)) -> match module.regions[rid] {
+        #outOfBounds -> {
+          work' = rest;
+        },
+        reg -> {
+          step = loop k {
+            initial .w = rest;
+            initial .q1 = qs;
+            initial .c1 = cs;
+            initial .l1 = ls;
+            while k < reg.nodes.len;
+            nid = get_int(reg.nodes, k, -1);
+            (w2, q2, c2, l2) = scan_one_intr_node(module, nid, in_lam, imap, w, q1, c1, l1);
+            w' = w2;
+            q1' = q2;
+            c1' = c2;
+            l1' = l2;
+          };
+          work' = step.w;
+          qs' = step.q1;
+          cs' = step.c1;
+          ls' = step.l1;
+        },
+      },
+    };
+  };
+  (res.qs, res.cs, res.ls)
+}
+
+/// Collects intrinsic codes whose fallback body is still needed across [tiers].
+local collect_needed_fallbacks(module: ZirModule, tiers: [CpuTierSpec], imap: Map(int, IntrinsicId)) -> Map(
+  int,
+  bool,
+) {
+  v_maps = loop i {
+    initial .vt: Map(int, int) = Map();
+    initial .db: Map(int, bool) = Map();
+    while i < module.tier_variants.len;
+    (vt', db') = match module.tier_variants[i] {
+      #outOfBounds -> (vt, db),
+      tv -> (vt.set(tv.variant_func, tv.tier_idx), db.set(tv.base_func, true)),
+    };
+  };
+  loop fid {
+    initial .nf: Map(int, bool) = Map();
+    while fid < module.funcs.len;
+    if !imap.contains(fid) && !v_maps.db.contains(fid) {
+      body = match module.funcs[fid] { #outOfBounds -> -1, f -> f.body };
+      in_cs = zir_is_cryptosafe_func(module, fid);
+      active_tiers: [CpuTierSpec] = match v_maps.vt.get(fid) {
+        #notFound -> tiers,
+        ti -> if ti >= 0 && ti < tiers.len then [
+          tiers[ti] else #outOfBounds -> cpu_tier_baseline(target_arch_host()),
+        ] else tiers,
+      };
+      (_, calls, lams) = scan_func_intrinsics(module, body, imap);
+      nf1 = loop j {
+        initial .m = nf;
+        while j < lams.len;
+        m' = match lams[j] { #outOfBounds -> m, id -> m.set(intrinsic_to_u16(id), true) };
+      }.m;
+      nf' = loop j {
+        initial .m = nf1;
+        while j < calls.len;
+        m' = match calls[j] {
+          #outOfBounds -> m,
+          id -> {
+            code = intrinsic_to_u16(id);
+            if m.contains(code) { m } else {
+              any_fb = loop t {
+                initial .hit = false;
+                while t < active_tiers.len && !hit;
+                tier = active_tiers[t] else #outOfBounds -> cpu_tier_baseline(target_arch_host());
+                if !tier_lowers_intrinsic_natively_impl(tier, id, in_cs) {
+                  hit' = true;
+                };
+              }.hit;
+              if any_fb then m.set(code, true) else m
+            }
+          },
+        };
+      }.m;
+    };
+  }.nf
+}
+
+/// Marks native-only pure-Zed fallback bodies non-exported so tree shaking prunes them cleanly.
+prune_native_only_fallbacks(module0: ZirModule, tiers: [CpuTierSpec]) -> (ZirModule, int, int) {
+  if module0.intrinsics.len == 0 { (module0, 0, 0) } else {
+    imap = build_intrinsic_map(module0);
+    needs = collect_needed_fallbacks(module0, tiers, imap);
+    res = loop i {
+      initial .fs = module0.funcs;
+      initial .pruned = 0;
+      initial .retained = 0;
+      while i < module0.intrinsics.len;
+      (fs', pruned', retained') = match module0.intrinsics[i] {
+        #outOfBounds -> (fs, pruned, retained),
+        tag -> {
+          is_entry = match module0.entry { #none -> false, #some(ef) -> ef == tag.func };
+          if is_entry || needs.contains(intrinsic_to_u16(tag.id)) { (fs, pruned, retained + 1) } else {
+            fs1 = match fs[tag.func] {
+              #outOfBounds -> fs,
+              fd -> fs.set(tag.func, fd with { exported = false }) else #outOfBounds -> [],
+            };
+            (fs1, pruned + 1, retained)
+          }
+        },
+      };
+    };
+    (module0 with { funcs = res.fs }, res.pruned, res.retained)
+  }
+}

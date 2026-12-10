@@ -1,0 +1,102 @@
+//! Deterministic Kahn topological sort with min-heap tie-breaking on source slot index (`O((V + E) log V)`)
+//! for `stage.residual_topo`.
+//!
+//! Mirrors: crates/zed-stage/src/residual_topo.rs (`kahn_topo_order`).
+
+import ds.id as dsid;
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{NodeId};
+
+import stage.p2_core.arr.{HeapItem, min_heap_pop_item, min_heap_push_item};
+
+/// Builds `(indeg, adj)` arrays from dense per-slot predecessor lists [preds_per_slot].
+local build_slot_graph(n: int, preds_per_slot: [[int]]) -> ([int], [[int]]) {
+  empty_adj: [[int]] = loop _i {
+    initial .out: [[int]] = [];
+    while _i < n;
+    e: [int] = [];
+    out' = out.push(e);
+  }.out;
+  built = loop s {
+    initial .indeg = dsid.fill_ints(n, 0);
+    initial .adj = empty_adj;
+    while s < n;
+    ea0: [int] = [];
+    ps = preds_per_slot[s] else #outOfBounds -> ea0;
+    step = loop j {
+      initial .deg = indeg;
+      initial .ad = adj;
+      initial seen: Map(int, bool) = Map();
+      while j < ps.len;
+      p = get_int(ps, j, -1);
+      if p >= 0 && p != s && !seen.contains(p) {
+        seen' = seen.set(p, true);
+        ea: [int] = [];
+        cur = (ad[p] else #outOfBounds -> ea).push(s);
+        ad' = ad.set(p, cur) else #outOfBounds -> [];
+        deg' = dsid.set_int(deg, s, get_int(deg, s, 0) + 1);
+      };
+    };
+    indeg' = step.deg;
+    adj' = step.ad;
+  };
+  (built.indeg, built.adj)
+}
+
+/// Runs deterministic Kahn topological sort over [nodes] given per-slot predecessor lists [preds_per_slot],
+/// appending any residual cyclic nodes in original slot order.
+///
+/// Mirrors `kahn_topo_order`.
+kahn_sort_slot_graph(nodes: [NodeId], preds_per_slot: [[int]]) -> [NodeId] {
+  n = nodes.len;
+  (indeg0, adj) = build_slot_graph(n, preds_per_slot);
+  ready0 = loop s {
+    initial .h: [HeapItem] = [];
+    while s < n;
+    if get_int(indeg0, s, 1) == 0 {
+      h' = min_heap_push_item(h, HeapItem(key0: s, key1: 0, key2: 0, node: s));
+    };
+  }.h;
+  kahn = loop {
+    initial h = ready0;
+    initial .deg = indeg0;
+    initial .out: [NodeId] = [];
+    while h.len > 0;
+    (h1, top) = min_heap_pop_item(h);
+    match top {
+      #none -> {
+        h' = h1;
+      },
+      item -> {
+        s = item.node;
+        out' = out.push(get_int(nodes, s, 0));
+        ea: [int] = [];
+        succs = adj[s] else #outOfBounds -> ea;
+        step = loop j {
+          initial .hh = h1;
+          initial .dd = deg;
+          while j < succs.len;
+          su = get_int(succs, j, 0);
+          nd = get_int(dd, su, 1) - 1;
+          dd' = dsid.set_int(dd, su, nd);
+          if nd == 0 {
+            hh' = min_heap_push_item(hh, HeapItem(key0: su, key1: 0, key2: 0, node: su));
+          };
+        };
+        h' = step.hh;
+        deg' = step.dd;
+      },
+    };
+  };
+  if kahn.out.len == n { kahn.out } else {
+    loop s {
+      initial .out = kahn.out;
+      while s < n;
+      if get_int(kahn.deg, s, 0) > 0 {
+        out' = out.push(get_int(nodes, s, 0));
+      };
+    }.out
+  }
+}

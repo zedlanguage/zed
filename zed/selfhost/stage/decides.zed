@@ -1,0 +1,48 @@
+//! Core error and BLAKE3 tag definitions for staged `@decides` normalizers, strict post-`mix` phase ordering,
+//! metered `StageLimits(W, M)` reflection, and `ProofKernel` `#chain` bridging (`design/04-06 §4.1–§4.3`).
+//!
+//! Mirrors: crates/zed-stage/src/decides.rs 1-to-1 in pure `SyntaxMode::DotAssign`. Kept strictly leaf (zero
+//! imports of `decides.*` submodules) so
+//! `decides.{bridge,kernel_exec,norm_sort,norm_chain,phase,registry,runner}` form a strictly acyclic DAG.
+
+import hash.digest.{Digest};
+
+import verify.proof_kernel.error.{ProofError};
+
+import stage.p2_core.dag_types.{CycleWitness};
+
+import stage.p2_core.limits.{StageError};
+
+/// Framed `Domain::Cert` BLAKE3 tag for registered `@decides` normalizer digests.
+///
+/// Mirrors `DECIDES_PROC_HASH_TAG`.
+decides_proc_hash_tag() -> Utf8String = "zed.stage.decides.proc.v1";
+
+/// Framed `Domain::Cert` BLAKE3 tag for accepted reflection verdicts.
+///
+/// Mirrors `DECIDES_VERDICT_HASH_TAG`.
+decides_verdict_hash_tag() -> Utf8String = "zed.stage.decides.verdict.v1";
+
+/// Dense handle for a registered `@decides` normalizer in `DecidesRegistry`.
+///
+/// Mirrors `DecidesId`.
+struct DecidesId { raw: int }
+
+/// Fail-closed errors returned by `@decides` registration, post-`mix` ordering, `#chain` lowering, and
+/// metered `#reflect` execution.
+///
+/// Mirrors `DecidesError`.
+type DecidesError = #mixNotQuiescent(int, Utf8String)
+  | #cycleWithMix(CycleWitness)
+  | #stageProfileRejected(Utf8String, [Utf8String])
+  | #soundnessLawInvalid(Utf8String, Utf8String)
+  | #duplicateNormalizer(Utf8String)
+  | #unknownNormalizer(DecidesId)
+  | #theoryMismatch(Digest, Digest)
+  | #reificationMismatch(Utf8String)
+  | #workLimitExceeded(int, int)
+  | #memoryLimitExceeded(int, int)
+  | #normalizerRefuted(Utf8String, Utf8String)
+  | #kernelProof(ProofError)
+  | #stage(StageError)
+  | #chainConversion(Utf8String);

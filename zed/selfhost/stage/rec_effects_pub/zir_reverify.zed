@@ -1,0 +1,334 @@
+//! Published recursion-effects data types and fail-closed ZIR-bound re-verification of published SCCs
+//! (`R4-R4-U4`, `design/05-02 §4.1–§4.5`).
+//!
+//! Mirrors: crates/zed-stage/src/rec_effects_pub/zir_reverify.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import verify.termination.{TerminationCert, VerifiedTerminationReport};
+
+import verify.termination_decode.{decode_termination_cert};
+
+import verify.termination_error.{TerminationVerifyError};
+
+import verify.termination_zir_callees.{VerifiedCalleeContext, verified_callee_ctx_new};
+
+import verify.termination_zir_ctx.{ZirTerminationContext, zir_termination_context_new};
+
+import verify.termination_zir_ctx_api.{
+  zir_ctx_find_uncertified_caller_bound_violations,
+  zir_ctx_verify_cert_for_funcs_and_record,
+};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import stage.p2_core.check_types.{CallBound, CycleWitnessReason, MemoryVerdict, TerminationProofKind};
+
+import stage.p2_core.dag_types.{CompileNodeId};
+
+/// Fail-closed termination verdict published after independent `verify` replay.
+///
+/// Mirrors `PublishedEndingVerdict`.
+type PublishedEndingVerdict = #alwaysEnds(TerminationProofKind, Digest)
+  | #fuelBounded(int, SymId, Digest)
+  | #unproved(CycleWitnessReason | #none, TerminationVerifyError | #none);
+
+/// Published verified recursion, termination, and static-memory effect for one callable.
+///
+/// Mirrors `CompiledRecEffect`.
+struct CompiledRecEffect {
+  def_id: DefId,
+  name: SymId,
+  scc_id: int,
+  dag_effects_node: CompileNodeId,
+  ending: PublishedEndingVerdict,
+  call_bound: CallBound,
+  memory: MemoryVerdict,
+  cert_digest: Digest | #none,
+  verified_report: VerifiedTerminationReport | #none,
+}
+
+/// Euler-tour structural traversal kind published from recursive `.fold` / `.map`.
+type PublishedEulerKind = #recFold(DefId | #none, int, bool, ExprId | #none)
+  | #recMap(DefId, bool, bool, ExprId | #none, bool);
+
+/// Published Euler-tour `.fold`/`.map` traversal metadata linked to its enclosing SCC effect node.
+struct PublishedEulerOp {
+  expr: ExprId,
+  enclosing_scc: int | #none,
+  dag_effects_node: CompileNodeId | #none,
+  kind: PublishedEulerKind,
+  span: Span,
+}
+
+/// Per-SCC certificate verification record stored in [RecEffectsTable].
+///
+/// Mirrors `VerifiedSccEffects`.
+struct VerifiedSccEffects {
+  scc_id: int,
+  dag_node: CompileNodeId,
+  members: [DefId],
+  cert: TerminationCert | #none,
+  encoded_cert: [int] | #none,
+  report: VerifiedTerminationReport | #none,
+  verify_error: TerminationVerifyError | #none,
+}
+
+/// Unit-level published termination, `@preallocated`, and Euler-tour effects table.
+///
+/// Mirrors `RecEffectsTable`.
+struct RecEffectsTable {
+  sccs: [VerifiedSccEffects],
+  defs: Map(int, CompiledRecEffect),
+  def_order: [DefId],
+  euler_ops: [PublishedEulerOp],
+  effects_nodes: Map(int, CompileNodeId),
+}
+
+/// Creates an empty [RecEffectsTable].
+rec_effects_table_empty() -> RecEffectsTable = RecEffectsTable(
+  sccs: [],
+  defs: Map(),
+  def_order: [],
+  euler_ops: [],
+  effects_nodes: Map(),
+);
+
+/// Downgrades [scc] and all its members in [defs0] fail-closed upon ZIR verification failure [err].
+///
+/// Mirrors `downgrade_scc_for_zir_failure`.
+downgrade_scc_for_zir_failure(
+  defs0: Map(int, CompiledRecEffect),
+  scc: VerifiedSccEffects,
+  err: TerminationVerifyError,
+) -> (Map(int, CompiledRecEffect), VerifiedSccEffects) {
+  defs1 = loop i {
+    initial .dm = defs0;
+    while i < scc.members.len;
+    d = scc.members[i] else #outOfBounds -> DefId(raw: -1);
+    dm' = match dm.get(d.raw) {
+      #notFound -> dm,
+      eff -> dm.set(
+        d.raw,
+        eff with {
+          ending = #unproved(#none, err),
+          call_bound = #unbounded,
+          memory = #unbounded,
+          cert_digest = #none,
+          verified_report = #none,
+        },
+      ),
+    };
+  }.dm;
+  scc1 = scc with { encoded_cert = #none, report = #none, verify_error = err };
+  (defs1, scc1)
+}
+
+/// Verifies one published SCC's encoded certificate bytes against [ctx_res].
+local verify_one_scc_against_zir(
+  ctx_res: #ok(ZirTerminationContext) | #err(TerminationVerifyError),
+  scc: VerifiedSccEffects,
+  bytes: [int],
+  func_ids: Map(int, FuncId),
+  callees: VerifiedCalleeContext,
+  user_fids: [FuncId],
+) -> #ok(([int], VerifiedCalleeContext)) | #err(TerminationVerifyError) {
+  match ctx_res {
+    #err(e) -> #err(e),
+    #ok(ctx) -> {
+      fs_st = loop j {
+        initial .fs: [int] = [];
+        initial .ok = true;
+        while j < scc.members.len && ok;
+        d = scc.members[j] else #outOfBounds -> DefId(raw: -1);
+        match func_ids.get(d.raw) {
+          #notFound -> {
+            ok' = false;
+          },
+          fid -> {
+            fs' = fs.push(fid);
+          },
+        };
+      };
+      if !fs_st.ok { #err(#zirBindingMismatch("SCC member DefId not lowered in ZIR module")) } else {
+        match decode_termination_cert(bytes) {
+          #err(ce) -> #err(#codec(ce)),
+          #ok(cert) -> match zir_ctx_verify_cert_for_funcs_and_record(
+            ctx,
+            cert,
+            fs_st.fs,
+            callees,
+            user_fids,
+          ) {
+            #err(e) -> #err(e),
+            #ok(rec_out) -> #ok((fs_st.fs, rec_out.callees)),
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Re-verifies every published SCC certificate directly against elaborated [module], downgrading any
+/// discrepancy or uncertified caller parameter-bound violation fail-closed (`R4-R4-U4`).
+///
+/// Mirrors `crates/zed-stage/src/rec_effects_pub/zir_reverify.rs::reverify_sccs_against_zir_module`.
+reverify_sccs_against_zir_module(
+  effects0: RecEffectsTable,
+  module: ZirModule,
+  func_ids: Map(int, FuncId),
+  user_fids: [FuncId],
+  interner: StringInterner,
+) -> (RecEffectsTable, int, [DefId]) {
+  ctx_res = zir_termination_context_new(module, interner);
+  pass1 = loop i {
+    initial .sccs: [VerifiedSccEffects] = [];
+    initial .defs = effects0.defs;
+    initial .callees = verified_callee_ctx_new();
+    initial .cert_fids: [int] = [];
+    initial .down_sccs = 0;
+    initial .down_defs: [DefId] = [];
+    while i < effects0.sccs.len;
+    (sccs', defs', callees', cert_fids', down_sccs', down_defs') = match effects0.sccs[i] {
+      #outOfBounds -> (sccs, defs, callees, cert_fids, down_sccs, down_defs),
+      scc -> match scc.encoded_cert {
+        #none -> (sccs.push(scc), defs, callees, cert_fids, down_sccs, down_defs),
+        bytes -> {
+          any_low = loop j {
+            initial .hit = false;
+            while j < scc.members.len && !hit;
+            d = scc.members[j] else #outOfBounds -> DefId(raw: -1);
+            if func_ids.contains(d.raw) {
+              hit' = true;
+            };
+          }.hit;
+          if !any_low { (sccs.push(scc), defs, callees, cert_fids, down_sccs, down_defs) } else {
+            match verify_one_scc_against_zir(ctx_res, scc, bytes, func_ids, callees, user_fids) {
+              #ok((fs, cal1)) -> (sccs.push(scc), defs, cal1, cert_fids.concat(fs), down_sccs, down_defs),
+              #err(err) -> {
+                (defs1, scc1) = downgrade_scc_for_zir_failure(defs, scc, err);
+                (sccs.push(scc1), defs1, callees, cert_fids, down_sccs + 1, down_defs.concat(scc.members))
+              },
+            }
+          }
+        },
+      },
+    };
+  };
+  violated_list: [int] = match ctx_res {
+    #err(_) -> [],
+    #ok(ctx) -> zir_ctx_find_uncertified_caller_bound_violations(ctx, pass1.cert_fids, pass1.callees),
+  };
+  if violated_list.len == 0 {
+    (effects0 with { sccs = pass1.sccs, defs = pass1.defs }, pass1.down_sccs, pass1.down_defs)
+  } else {
+    viol_set = loop i {
+      initial .m: Map(int, bool) = Map();
+      while i < violated_list.len;
+      f = violated_list[i] else #outOfBounds -> -1;
+      m' = if f >= 0 then m.set(f, true) else m;
+    }.m;
+    downgrade_violated_sccs(
+      effects0 with { sccs = pass1.sccs, defs = pass1.defs },
+      func_ids,
+      interner,
+      viol_set,
+      pass1.down_sccs,
+      pass1.down_defs,
+    )
+  }
+}
+
+/// Checks whether [scc] contains a violated member or cites a previously downgraded external callee.
+local scc_hits_violation(
+  scc: VerifiedSccEffects,
+  func_ids: Map(int, FuncId),
+  viol_set: Map(int, bool),
+  bad_names: Map(Utf8String, bool),
+) -> bool {
+  hit_mem = loop j {
+    initial .h = false;
+    while j < scc.members.len && !h;
+    d = scc.members[j] else #outOfBounds -> DefId(raw: -1);
+    if match func_ids.get(d.raw) { #notFound -> false, fid -> viol_set.contains(fid) } {
+      h' = true;
+    };
+  }.h;
+  hit_mem
+    || match scc.cert {
+      #none -> false,
+      c -> loop j {
+        initial .h = false;
+        while j < c.scc.members.len && !h;
+        mh = match c.scc.members[j] {
+          #outOfBounds -> false,
+          m -> loop k {
+            initial .eh = false;
+            while k < m.external_callees.len && !eh;
+            is_b = match m.external_callees[k] {
+              #outOfBounds -> false,
+              ex -> ex.is_proved_total && bad_names.contains(ex.name),
+            };
+            if is_b {
+              eh' = true;
+            };
+          }.eh,
+        };
+        if mh {
+          h' = true;
+        };
+      }.h,
+    }
+}
+
+/// Downgrades any SCC containing a violated callee or depending on a downgraded external callee.
+local downgrade_violated_sccs(
+  effects0: RecEffectsTable,
+  func_ids: Map(int, FuncId),
+  interner: StringInterner,
+  viol_set: Map(int, bool),
+  down_sccs0: int,
+  down_defs0: [DefId],
+) -> (RecEffectsTable, int, [DefId]) {
+  err: TerminationVerifyError = #zirBindingMismatch(
+    "uncertified caller argument does not satisfy callee proved parameter bounds",
+  );
+  res = loop i {
+    initial .sccs: [VerifiedSccEffects] = [];
+    initial .defs = effects0.defs;
+    initial bad_names: Map(Utf8String, bool) = Map();
+    initial .ds = down_sccs0;
+    initial .dd = down_defs0;
+    while i < effects0.sccs.len;
+    (sccs', defs', bad_names', ds', dd') = match effects0.sccs[i] {
+      #outOfBounds -> (sccs, defs, bad_names, ds, dd),
+      scc -> match scc.encoded_cert {
+        #none -> (sccs.push(scc), defs, bad_names, ds, dd),
+        _ -> if scc_hits_violation(scc, func_ids, viol_set, bad_names) {
+          bn1 = loop j {
+            initial .bn = bad_names;
+            while j < scc.members.len;
+            d = scc.members[j] else #outOfBounds -> DefId(raw: -1);
+            bn' = match defs.get(d.raw) {
+              #notFound -> bn,
+              ef -> match interner_resolve(interner, ef.name) { #none -> bn, nm -> bn.set(nm, true) },
+            };
+          }.bn;
+          (defs1, scc1) = downgrade_scc_for_zir_failure(defs, scc, err);
+          (sccs.push(scc1), defs1, bn1, ds + 1, dd.concat(scc.members))
+        } else { (sccs.push(scc), defs, bad_names, ds, dd) },
+      },
+    };
+  };
+  (effects0 with { sccs = res.sccs, defs = res.defs }, res.ds, res.dd)
+}

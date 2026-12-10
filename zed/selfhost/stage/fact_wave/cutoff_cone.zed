@@ -1,0 +1,480 @@
+//! Forward dirty-cone propagation and condensed acyclic topology export for [FactWaveCache]
+//! (`design/05-02 §2.10(5)(3)`).
+//!
+//! Mirrors: crates/zed-stage/src/fact_wave/cutoff.rs (`collect_dirty_cone`, `propagate_dirty_cone`,
+//! `recompute_dirty_scc`, `export_dirty_cone_topology`).
+
+import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id as dsid;
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+import zir.arr.{get_int};
+
+import stage.fact_wave.{FactWaveError, hash_settled_facts};
+
+import stage.fact_wave.scc_linear.{
+  SubgraphSccOut,
+  solve_dirty_subgraph_sccs,
+  solve_scc_facts_linear,
+  tick_work,
+};
+
+import stage.p2_core.arr.{HeapItem, pack_u32_pair, sort_heap_items};
+
+import stage.p2_core.check_types.{FactSummary, fact_summary_empty, fact_summary_join};
+
+import stage.p2_core.limits.{StageLimits};
+
+import stage.spec_dedup.{CanonicalSpecHash, CanonicalSpecId, canonical_spec_id_key};
+
+/// Cached per-specialization state inside [FactWaveCache].
+struct CachedSpecEntry {
+  id: CanonicalSpecId,
+  canonical_hash: CanonicalSpecHash,
+  local_fact_digest: Digest,
+  local_facts: FactSummary,
+  settled_facts: FactSummary,
+  settled_digest: Digest,
+  is_cryptosafe: bool,
+  clears_taints: bool,
+}
+
+/// Incremental early-cutoff report produced by incremental fact-wave updates.
+struct IncrementalWaveReport {
+  seed_early_cutoffs: int,
+  caller_early_cutoffs: int,
+  dirty_cone_recomputed: int,
+  changed_settled: [CanonicalSpecId],
+}
+
+/// Condensed acyclic SCC node exported for `DirtyConeEngine`.
+struct FactConeNode { scc_id: int, rank: int, members: [CanonicalSpecId], digest: Digest }
+
+/// Directed edge between condensed acyclic SCCs (`callee_scc -> caller_scc`).
+struct FactConeEdge { src: int, dst: int }
+
+/// Acyclic condensed topology ready to feed into `DirtyConeEngine`.
+struct FactConeTopology { nodes: [FactConeNode], edges: [FactConeEdge] }
+
+/// Persistent incremental cache enabling `O(1)` zero-allocation early-cutoff checks and
+/// `O(V_dirty + E_dirty)` forward dirty-cone fact recomputation.
+struct FactWaveCache {
+  entries: Map(int, CachedSpecEntry),
+  all_ids: [CanonicalSpecId],
+  key_index: Map(Utf8String, CanonicalSpecId),
+  callees: Map(int, [CanonicalSpecId]),
+  callers: Map(int, [CanonicalSpecId]),
+}
+
+/// Fallback empty [CachedSpecEntry] for unreachable map defaults.
+local empty_cached_entry(id: CanonicalSpecId) -> CachedSpecEntry = CachedSpecEntry(
+  id:,
+  canonical_hash: CanonicalSpecHash(digest: digest_zero()),
+  local_fact_digest: digest_zero(),
+  local_facts: fact_summary_empty(),
+  settled_facts: fact_summary_empty(),
+  settled_digest: digest_zero(),
+  is_cryptosafe: false,
+  clears_taints: false,
+);
+
+/// Collects the minimal forward caller cone reachable from [dirty_roots] in `O(V_dirty + E_dirty)`.
+local collect_dirty_cone(
+  cache: FactWaveCache,
+  dirty_roots: [CanonicalSpecId],
+  work0: int,
+  limits: StageLimits,
+) -> #ok(([CanonicalSpecId], Map(int, int), int)) | #err(FactWaveError) {
+  seeded = loop i {
+    initial .ids: [CanonicalSpecId] = [];
+    initial .in_c: Map(int, int) = Map();
+    while i < dirty_roots.len;
+    r = dirty_roots[i] else #outOfBounds -> #shared(0);
+    rk = canonical_spec_id_key(r);
+    if !in_c.contains(rk) {
+      in_c' = in_c.set(rk, ids.len);
+      ids' = ids.push(r);
+    };
+  };
+  res = loop {
+    initial head = 0;
+    initial .ids = seeded.ids;
+    initial .in_c = seeded.in_c;
+    initial .work = work0;
+    initial .err: FactWaveError | #none = #none;
+    while head < ids.len && match err { #none -> true, _ -> false };
+    u = ids[head] else #outOfBounds -> #shared(0);
+    head' = head + 1;
+    match tick_work(work, 1, limits) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(w1) -> {
+        work' = w1;
+        empty_cs: [CanonicalSpecId] = [];
+        cs = cache.callers.get(canonical_spec_id_key(u)) else #notFound -> empty_cs;
+        step = loop j {
+          initial .i1 = ids;
+          initial .m1 = in_c;
+          while j < cs.len;
+          caller = cs[j] else #outOfBounds -> #shared(0);
+          ck = canonical_spec_id_key(caller);
+          if cache.entries.contains(ck) && !m1.contains(ck) {
+            m1' = m1.set(ck, i1.len);
+            i1' = i1.push(caller);
+          };
+        };
+        ids' = step.i1;
+        in_c' = step.m1;
+      },
+    };
+  };
+  match res.err { #none -> #ok((res.ids, res.in_c, res.work)), e -> #err(e) }
+}
+
+/// Scans callees of one SCC member [mk] splitting intra-SCC indices from external joined summaries.
+local scan_member_callees(
+  cache: FactWaveCache,
+  mk: int,
+  idx_loc: Map(int, int),
+  work0: int,
+  limits: StageLimits,
+) -> #ok(([int], FactSummary, int)) | #err(FactWaveError) {
+  empty_cs: [CanonicalSpecId] = [];
+  adj = cache.callees.get(mk) else #notFound -> empty_cs;
+  res = loop j {
+    initial .in_c: [int] = [];
+    initial .ext_f = fact_summary_empty();
+    initial .w = work0;
+    initial .err: FactWaveError | #none = #none;
+    while j < adj.len && match err { #none -> true, _ -> false };
+    match tick_work(w, 1, limits) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(w1) -> {
+        w' = w1;
+        callee = adj[j] else #outOfBounds -> #shared(0);
+        ck = canonical_spec_id_key(callee);
+        (in_c', ext_f') = match idx_loc.get(ck) {
+          #notFound -> match cache.entries.get(ck) {
+            #notFound -> (in_c, ext_f),
+            ce -> (in_c, fact_summary_join(ext_f, ce.settled_facts)),
+          },
+          cl -> (in_c.push(cl), ext_f),
+        };
+      },
+    };
+  };
+  match res.err { #none -> #ok((res.in_c, res.ext_f, res.w)), e -> #err(e) }
+}
+
+/// Recomputes one dirty SCC [members] via `solve_scc_facts_linear` and updates cache entries.
+local recompute_dirty_scc(
+  cache0: FactWaveCache,
+  members: [CanonicalSpecId],
+  interner: StringInterner,
+  work0: int,
+  limits: StageLimits,
+) -> #ok((FactWaveCache, [(CanonicalSpecId, bool)], int)) | #err(FactWaveError) {
+  idx_loc = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < members.len;
+    cid = members[i] else #outOfBounds -> #shared(0);
+    m' = m.set(canonical_spec_id_key(cid), i);
+  }.m;
+  prep = loop li {
+    initial .prev_d: [Digest] = [];
+    initial .locs: [FactSummary] = [];
+    initial .clears: [bool] = [];
+    initial .intra: [[int]] = [];
+    initial .exts: [FactSummary] = [];
+    initial .w = work0;
+    initial .err: FactWaveError | #none = #none;
+    while li < members.len && match err { #none -> true, _ -> false };
+    match tick_work(w, 1, limits) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(w1) -> {
+        m = members[li] else #outOfBounds -> #shared(0);
+        mk = canonical_spec_id_key(m);
+        match cache0.entries.get(mk) {
+          #notFound -> {
+            w' = w1;
+            prev_d' = prev_d.push(digest_zero());
+            locs' = locs.push(fact_summary_empty());
+            clears' = clears.push(false);
+            e_i: [int] = [];
+            intra' = intra.push(e_i);
+            exts' = exts.push(fact_summary_empty());
+          },
+          ent -> match scan_member_callees(cache0, mk, idx_loc, w1, limits) {
+            #err(e) -> {
+              err' = e;
+            },
+            #ok((in_c, ext_f, w2)) -> {
+              w' = w2;
+              prev_d' = prev_d.push(ent.settled_digest);
+              locs' = locs.push(ent.local_facts);
+              clears' = clears.push(ent.clears_taints);
+              intra' = intra.push(in_c);
+              exts' = exts.push(ext_f);
+            },
+          },
+        };
+      },
+    };
+  };
+  match prep.err {
+    #none -> {
+      solved = solve_scc_facts_linear(prep.locs, prep.clears, prep.intra, prep.exts);
+      fin = loop li {
+        initial .es = cache0.entries;
+        initial .out: [(CanonicalSpecId, bool)] = [];
+        while li < members.len;
+        m = members[li] else #outOfBounds -> #shared(0);
+        mk = canonical_spec_id_key(m);
+        nf = solved[li] else #outOfBounds -> fact_summary_empty();
+        if es.contains(mk) {
+          ent = es.get(mk) else #notFound -> empty_cached_entry(m);
+          nd = hash_settled_facts(m, ent.canonical_hash, nf, ent.is_cryptosafe, ent.clears_taints, interner);
+          pd = prep.prev_d[li] else #outOfBounds -> digest_zero();
+          es' = es.set(mk, ent with { settled_facts = nf, settled_digest = nd });
+          out' = out.push((m, !digest_eq(nd, pd)));
+        };
+      };
+      #ok((cache0 with { entries = fin.es }, fin.out, prep.w))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Returns `true` iff any member of [comp] is in [root_set] or calls a changed specialization in [chg_set].
+local comp_needs_recompute(
+  cache: FactWaveCache,
+  cone_ids: [CanonicalSpecId],
+  comp: [int],
+  root_set: Map(int, bool),
+  chg_set: Map(int, bool),
+) -> bool {
+  loop j {
+    initial .hit = false;
+    while j < comp.len && !hit;
+    cid = cone_ids[get_int(comp, j, 0)] else #outOfBounds -> #shared(0);
+    ck = canonical_spec_id_key(cid);
+    if root_set.contains(ck) {
+      hit' = true;
+    } else {
+      empty_cs: [CanonicalSpecId] = [];
+      adj = cache.callees.get(ck) else #notFound -> empty_cs;
+      sub = loop r {
+        initial .sh = false;
+        while r < adj.len && !sh;
+        cal = adj[r] else #outOfBounds -> #shared(0);
+        if chg_set.contains(canonical_spec_id_key(cal)) {
+          sh' = true;
+        };
+      }.sh;
+      if sub {
+        hit' = true;
+      };
+    };
+  }.hit
+}
+
+/// Builds the condensed dirty caller-cone DAG (`callee -> caller`) over [cone_ids].
+local build_dirty_cone_sccs(
+  cache0: FactWaveCache,
+  cone_ids: [CanonicalSpecId],
+  in_cone: Map(int, int),
+) -> SubgraphSccOut {
+  gb = loop ci {
+    initial .b = digraph_builder_with_nodes(cone_ids.len);
+    while ci < cone_ids.len;
+    caller = cone_ids[ci] else #outOfBounds -> #shared(0);
+    empty_cs: [CanonicalSpecId] = [];
+    adj = cache0.callees.get(canonical_spec_id_key(caller)) else #notFound -> empty_cs;
+    b' = loop j {
+      initial .cur = b;
+      while j < adj.len;
+      callee = adj[j] else #outOfBounds -> #shared(0);
+      cur' = match in_cone.get(canonical_spec_id_key(callee)) {
+        #notFound -> cur,
+        ti -> digraph_builder_add_edge(cur, dsid.node_id(ti), dsid.node_id(ci)),
+      };
+    }.cur;
+  }.b;
+  solve_dirty_subgraph_sccs(digraph_builder_build(gb))
+}
+
+/// Propagates edits across the condensed dirty forward caller cone with Adapton early cutoff.
+propagate_dirty_cone(
+  cache0: FactWaveCache,
+  dirty_roots: [CanonicalSpecId],
+  seed_cutoffs: int,
+  interner: StringInterner,
+  limits: StageLimits,
+) -> #ok((FactWaveCache, IncrementalWaveReport)) | #err(FactWaveError) {
+  match collect_dirty_cone(cache0, dirty_roots, 0, limits) {
+    #err(e) -> #err(e),
+    #ok((cone_ids, in_cone, work1)) -> {
+      dec = build_dirty_cone_sccs(cache0, cone_ids, in_cone);
+      root_set = loop i {
+        initial .m: Map(int, bool) = Map();
+        while i < dirty_roots.len;
+        r = dirty_roots[i] else #outOfBounds -> #shared(0);
+        m' = m.set(canonical_spec_id_key(r), true);
+      }.m;
+      st = loop si {
+        initial .c = cache0;
+        initial .chg_set: Map(int, bool) = Map();
+        initial .chg_list: [CanonicalSpecId] = [];
+        initial .caller_cuts = 0;
+        initial .recomp = 0;
+        initial .w = work1;
+        initial .err: FactWaveError | #none = #none;
+        while si < dec.comps.len && match err { #none -> true, _ -> false };
+        empty_c: [int] = [];
+        comp = dec.comps[si] else #outOfBounds -> empty_c;
+        if comp_needs_recompute(c, cone_ids, comp, root_set, chg_set) {
+          comp_ids = loop j {
+            initial .ms: [CanonicalSpecId] = [];
+            while j < comp.len;
+            ms' = ms.push(cone_ids[get_int(comp, j, 0)] else #outOfBounds -> #shared(0));
+          }.ms;
+          match recompute_dirty_scc(c, comp_ids, interner, w, limits) {
+            #err(e) -> {
+              err' = e;
+            },
+            #ok((c_next, pairs, w_next)) -> {
+              c' = c_next;
+              w' = w_next;
+              recomp' = recomp + comp_ids.len;
+              upd = loop j {
+                initial .cs = chg_set;
+                initial .cl = chg_list;
+                initial .cc = caller_cuts;
+                while j < pairs.len;
+                (cid, did_chg) = pairs[j] else #outOfBounds -> (#shared(0), false);
+                ck = canonical_spec_id_key(cid);
+                if did_chg {
+                  cs' = cs.set(ck, true);
+                  cl' = cl.push(cid);
+                } else if !root_set.contains(ck) {
+                  cc' = cc + 1;
+                };
+              };
+              chg_set' = upd.cs;
+              chg_list' = upd.cl;
+              caller_cuts' = upd.cc;
+            },
+          };
+        };
+      };
+      match st.err {
+        #none -> #ok(
+          (
+            st.c,
+            IncrementalWaveReport(
+              seed_early_cutoffs: seed_cutoffs,
+              caller_early_cutoffs: st.caller_cuts,
+              dirty_cone_recomputed: st.recomp,
+              changed_settled: st.chg_list,
+            ),
+          ),
+        ),
+        e -> #err(e),
+      }
+    },
+  }
+}
+
+/// Collects unique sorted inter-SCC dependency edges `(callee_scc -> caller_scc)` for topology export.
+local collect_cone_edges(
+  cache: FactWaveCache,
+  ids: [CanonicalSpecId],
+  idx_m: Map(int, int),
+  m2s: [int],
+) -> [FactConeEdge] {
+  raw_edges = loop ci {
+    initial .es: [HeapItem] = [];
+    initial .seen: Map(int, bool) = Map();
+    while ci < ids.len;
+    dst = get_int(m2s, ci, 0);
+    caller = ids[ci] else #outOfBounds -> #shared(0);
+    empty_cs: [CanonicalSpecId] = [];
+    adj = cache.callees.get(canonical_spec_id_key(caller)) else #notFound -> empty_cs;
+    inner = loop j {
+      initial .e1 = es;
+      initial .s1 = seen;
+      while j < adj.len;
+      callee = adj[j] else #outOfBounds -> #shared(0);
+      (e1', s1') = match idx_m.get(canonical_spec_id_key(callee)) {
+        #notFound -> (e1, s1),
+        ti -> {
+          src = get_int(m2s, ti, 0);
+          pk = pack_u32_pair(src, dst);
+          if src != dst && !s1.contains(pk) {
+            (e1.push(HeapItem(key0: src, key1: dst, key2: 0, node: 0)), s1.set(pk, true))
+          } else { (e1, s1) }
+        },
+      };
+    };
+    es' = inner.e1;
+    seen' = inner.s1;
+  }.es;
+  sorted_e = sort_heap_items(raw_edges);
+  loop i {
+    initial .out: [FactConeEdge] = [];
+    while i < sorted_e.len;
+    h = sorted_e[i] else #outOfBounds -> HeapItem(key0: 0, key1: 0, key2: 0, node: 0);
+    out' = out.push(FactConeEdge(src: h.key0, dst: h.key1));
+  }.out
+}
+
+/// Exports the cached specialization call graph as an acyclic condensed [FactConeTopology].
+///
+/// Mirrors `FactWaveCache::export_dirty_cone_topology`.
+fact_wave_cache_export_topology(cache: FactWaveCache) -> FactConeTopology {
+  ids = cache.all_ids;
+  idx_m = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < ids.len;
+    cid = ids[i] else #outOfBounds -> #shared(0);
+    m' = m.set(canonical_spec_id_key(cid), i);
+  }.m;
+  dec = build_dirty_cone_sccs(cache, ids, idx_m);
+  built_n = loop si {
+    initial .m2s = dsid.fill_ints(ids.len, 0);
+    initial .nodes: [FactConeNode] = [];
+    while si < dec.comps.len;
+    empty_c: [int] = [];
+    comp = dec.comps[si] else #outOfBounds -> empty_c;
+    step = loop j {
+      initial .ms: [CanonicalSpecId] = [];
+      initial .rk = 0;
+      initial .h = hasher_new(#zir);
+      initial .mp = m2s;
+      while j < comp.len;
+      mi = get_int(comp, j, 0);
+      mp' = dsid.set_int(mp, mi, si);
+      rk' = get_int(dec.node_ranks, mi, 0);
+      cid = ids[mi] else #outOfBounds -> #shared(0);
+      ms' = ms.push(cid);
+      h' = match cache.entries.get(canonical_spec_id_key(cid)) {
+        #notFound -> h,
+        e -> h.write_digest(e.settled_digest),
+      };
+    };
+    m2s' = step.mp;
+    nodes' = nodes.push(FactConeNode(scc_id: si, rank: step.rk, members: step.ms, digest: step.h.finish));
+  };
+  FactConeTopology(nodes: built_n.nodes, edges: collect_cone_edges(cache, ids, idx_m, built_n.m2s))
+}

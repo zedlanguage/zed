@@ -1,0 +1,271 @@
+//! Metered `StageLimits(W, M)` reflection runner strictly ordered AFTER `mix` quiescence, producing sealed
+//! [Theorem] witnesses and interface-pinned [ProofCacheKey] records (`design/04-06 §4.2–§4.3`).
+//!
+//! Mirrors: crates/zed-stage/src/decides/runner.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest, digest_eq};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import verify.grade.{Grade, grade_min};
+
+import verify.proof_kernel.check.{proof_kernel_verify};
+
+import verify.proof_kernel.context.{LawContext, Theorem, theorem_grade};
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+import verify.proof_kernel.expr_ops.{expr_eq};
+
+import verify.proof_kernel.hash.{expr_digest};
+
+import verify.proof_kernel.term.{LawId, ProofTerm, ReflectTerm};
+
+import verify.proof_replay.cache_key.{proof_cache_key_digest, proof_cache_key_from_provider};
+
+import verify.proof_replay.types.{ProofCacheKey};
+
+import stage.decides.{DecidesError, DecidesId, decides_verdict_hash_tag};
+
+import stage.decides.kernel_exec.{
+  ReflectMeter,
+  estimate_expr_bytes,
+  reflect_meter_charge_bytes,
+  reflect_meter_new,
+  reflect_meter_tick,
+  run_staged_kernel_decider,
+};
+
+import stage.decides.norm_chain.{run_monoid_normalizer};
+
+import stage.decides.norm_sort.{MonoidNormConfig};
+
+import stage.decides.phase.{MixQuiescenceProof};
+
+import stage.decides.registry.{
+  DecidesRegistry,
+  RegisteredDecides,
+  decides_registry_get,
+  verify_soundness_law,
+};
+
+import stage.p2_core.limits.{StageLimits};
+
+/// Input request to execute a registered `@decides` normalizer on a `#reflect` obligation.
+///
+/// Mirrors `ReflectRequest`.
+struct ReflectRequest {
+  normalizer: DecidesId,
+  expected_theory_digest: Digest,
+  goal: ProofExpr,
+  reified_formula: ProofExpr,
+  declared_formula_digest: Digest,
+  provider_impl_digest: Digest,
+}
+
+/// Verified reflection verdict returned strictly after `mix` quiescence and soundness-law confirmation.
+///
+/// Mirrors `ReflectVerdict`.
+struct ReflectVerdict {
+  normalizer_id: DecidesId,
+  decides_digest: Digest,
+  theory_interface_digest: Digest,
+  soundness_law: LawId,
+  grade: Grade,
+  sealed_theorem: Theorem | #none,
+  proof_term: ProofTerm | #none,
+  cache_key: ProofCacheKey,
+  work_steps: int,
+  mem_bytes: int,
+  verdict_digest: Digest,
+}
+
+/// Counts expression AST nodes iteratively for deterministic step metering.
+local count_expr_nodes(expr: ProofExpr) -> int {
+  loop {
+    initial stk: [ProofExpr] = [expr];
+    initial .cnt = 0;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, node) -> {
+        cnt' = cnt + 1;
+        stk' = match node {
+          #val(_) -> rest,
+          #var(_) -> rest,
+          #unary(u) -> rest.push(u.arg),
+          #binary(b) -> rest.push(b.rhs).push(b.lhs),
+          #ifExpr(ife) -> rest.push(ife.else_branch).push(ife.then_branch).push(ife.cond),
+          #tuple(xs) -> rest.concat(xs),
+          #call(c) -> rest.concat(c.args),
+          #letExpr(le) -> rest.push(le.body).push(le.value),
+        };
+      },
+    };
+  }.cnt
+}
+
+/// Computes the canonical `Domain::Cert` BLAKE3 verdict digest bit-for-bit identical to Rust
+/// `compute_verdict_digest`.
+compute_verdict_digest(
+  decides_dig: Digest,
+  theory_dig: Digest,
+  formula_dig: Digest,
+  cache_key_dig: Digest,
+) -> Digest = hasher_new(#cert)
+  .write_str(decides_verdict_hash_tag())
+  .write_digest(decides_dig)
+  .write_digest(theory_dig)
+  .write_digest(formula_dig)
+  .write_digest(cache_key_dig).finish;
+
+/// Validates theory digest agreement, declared formula digest, and `reified_formula == goal`.
+local validate_reflect_inputs(reg: RegisteredDecides, req: ReflectRequest) -> #ok(Digest)
+  | #err(DecidesError) {
+  if !digest_eq(reg.theory_interface_digest, req.expected_theory_digest) {
+    #err(#theoryMismatch(reg.theory_interface_digest, req.expected_theory_digest))
+  } else {
+    actual_digest = expr_digest(req.reified_formula);
+    if !digest_eq(actual_digest, req.declared_formula_digest) {
+      #err(#reificationMismatch("declared formula digest disagrees with actual formula digest"))
+    } else if !expr_eq(req.reified_formula, req.goal) {
+      #err(#reificationMismatch("canonical eval(formula, env) does not match target obligation"))
+    } else { #ok(actual_digest) }
+  }
+}
+
+/// Dispatches metered execution across the four registered normalizer strategies.
+local dispatch_normalizer(
+  name: Utf8String,
+  reg: RegisteredDecides,
+  sound_grade: Grade,
+  actual_digest: Digest,
+  law_ctx: LawContext,
+  req: ReflectRequest,
+  meter0: ReflectMeter,
+) -> #ok((Theorem | #none, ProofTerm | #none, Grade, ReflectMeter)) | #err(DecidesError) {
+  match reg.kind {
+    #kernelReflect(_) -> {
+      term: ProofTerm = #reflect(
+        ReflectTerm(sound: reg.soundness.law_id, formula: req.reified_formula, formula_digest: actual_digest),
+      );
+      match proof_kernel_verify(law_ctx, req.goal, term) {
+        #err(pe) -> #err(#kernelProof(pe)),
+        #ok(thm) -> #ok((thm, term, grade_min(theorem_grade(thm), sound_grade), meter0)),
+      }
+    },
+    #monoidFlatten(mf) -> {
+      cfg = MonoidNormConfig(
+        op: mf.op,
+        identity: mf.identity,
+        assoc_law: mf.assoc_law,
+        comm_law: #none,
+        left_id_law: mf.left_id_law,
+        right_id_law: mf.right_id_law,
+        tautology_law: mf.tautology_law,
+      );
+      match run_monoid_normalizer(name, cfg, law_ctx, req.goal, meter0) {
+        #err(e) -> #err(e),
+        #ok((thm, pt, m1)) -> #ok((thm, pt, grade_min(theorem_grade(thm), sound_grade), m1)),
+      }
+    },
+    #commMonoidSort(cm) -> {
+      cfg = MonoidNormConfig(
+        op: cm.op,
+        identity: cm.identity,
+        assoc_law: cm.assoc_law,
+        comm_law: cm.comm_law,
+        left_id_law: cm.left_id_law,
+        right_id_law: cm.right_id_law,
+        tautology_law: cm.tautology_law,
+      );
+      match run_monoid_normalizer(name, cfg, law_ctx, req.goal, meter0) {
+        #err(e) -> #err(e),
+        #ok((thm, pt, m1)) -> #ok((thm, pt, grade_min(theorem_grade(thm), sound_grade), m1)),
+      }
+    },
+    #stagedKernelTerm(sk) -> match run_staged_kernel_decider(
+      name,
+      sk.val_arena,
+      sk.term_arena,
+      sk.root,
+      req.reified_formula,
+      meter0,
+    ) {
+      #err(e) -> #err(e),
+      #ok(m1) -> #ok((#none, #none, grade_min(sound_grade, #checked), m1)),
+    },
+  }
+}
+
+/// Executes a registered `@decides` normalizer strictly AFTER `mix` quiescence ([post_mix]) under
+/// deterministic [StageLimits] `(W, M)`.
+///
+/// Mirrors `crates/zed-stage/src/decides/runner.rs::run_decides_reflection`.
+run_decides_reflection(
+  registry: DecidesRegistry,
+  post_mix: MixQuiescenceProof,
+  law_ctx: LawContext,
+  req: ReflectRequest,
+  interner: StringInterner,
+  limits: StageLimits,
+) -> #ok(ReflectVerdict) | #err(DecidesError) {
+  _ = post_mix;
+  match decides_registry_get(registry, req.normalizer) {
+    #none -> #err(#unknownNormalizer(req.normalizer)),
+    reg -> {
+      name = match interner_resolve(interner, reg.name) { #none -> "_", s -> s };
+      match verify_soundness_law(reg.name, name, reg.soundness, reg.kind, law_ctx, interner) {
+        #err(e) -> #err(e),
+        #ok((sound_grade, _)) -> match validate_reflect_inputs(reg, req) {
+          #err(e) -> #err(e),
+          #ok(actual_digest) -> match reflect_meter_tick(
+            reflect_meter_new(limits),
+            count_expr_nodes(req.reified_formula),
+          ) {
+            #err(e) -> #err(e),
+            #ok(m1) -> match reflect_meter_charge_bytes(m1, estimate_expr_bytes(req.reified_formula)) {
+              #err(e) -> #err(e),
+              #ok(m2) -> match dispatch_normalizer(name, reg, sound_grade, actual_digest, law_ctx, req, m2) {
+                #err(e) -> #err(e),
+                #ok((sealed_theorem, proof_term, grade, m_fin)) -> {
+                  cache_key = proof_cache_key_from_provider(
+                    actual_digest,
+                    [reg.decides_digest],
+                    [reg.theory_interface_digest],
+                    req.provider_impl_digest,
+                  );
+                  verdict_digest = compute_verdict_digest(
+                    reg.decides_digest,
+                    reg.theory_interface_digest,
+                    actual_digest,
+                    proof_cache_key_digest(cache_key),
+                  );
+                  #ok(
+                    ReflectVerdict(
+                      normalizer_id: reg.id,
+                      decides_digest: reg.decides_digest,
+                      theory_interface_digest: reg.theory_interface_digest,
+                      soundness_law: reg.soundness.law_id,
+                      grade:,
+                      sealed_theorem:,
+                      proof_term:,
+                      cache_key:,
+                      work_steps: m_fin.work_used,
+                      mem_bytes: m_fin.mem_used,
+                      verdict_digest:,
+                    ),
+                  )
+                },
+              },
+            },
+          },
+        },
+      }
+    },
+  }
+}

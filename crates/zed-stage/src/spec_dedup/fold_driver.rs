@@ -11,7 +11,7 @@ use zed_zir::{FuncId, NodeId, ParamSpec, RegionId, ValueId, ZirError, ZirType};
 
 use crate::StageError;
 use crate::eval_ops::const_val_mem_bytes;
-use crate::residual::const_to_edge_fact;
+use crate::residual::folded_const_edge_fact;
 use crate::residual_topo::{find_region_return_span, param_specs_for};
 use crate::spec::{SpecArg, SpecId};
 use crate::spec_dedup::fold::{CandidateFolder, RegionWork, WorkItem};
@@ -264,7 +264,7 @@ impl CandidateFolder<'_> {
             return false;
         }
         let cval = cval_ref.clone();
-        let fact = const_to_edge_fact(&cval);
+        let fact = folded_const_edge_fact(&cval, self.src.edge_fact(old_reg.results[0]));
         let res = self.builder.emit_const(new_body, cval, fact, span);
         let (_, new_vid) = self.latch_zir(res, (NodeId(0), ValueId(0)));
         let set_res = self.builder.set_region_results(new_body, &[new_vid]);

@@ -1,0 +1,348 @@
+//! Iterative `@cryptosafe` scope and secret-taint scanner for call-site specialization (`design/04-04 §7.2`,
+//! `design/05-02 §2.5(4)`).
+//!
+//! Mirrors: crates/zed-stage/src/spec/crypto.rs 1-to-1 in pure `SyntaxMode::DotAssign`. Ensures
+//! specialization NEVER prunes a secret-conditioned branch inside a `@cryptosafe` scope while preserving
+//! static pruning of public compile-time constants.
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+import stage.p2_core.ast_util.{StageResolvedView, collect_expr_def_refs, push_expr_children};
+
+/// Pre-scanned `@cryptosafe` function set and secret-tainted definitions.
+///
+/// Mirrors `CryptoInfo`.
+struct CryptoInfo { cryptosafe_defs: Map(int, bool), secret_defs: Map(int, bool) }
+
+/// Creates an empty [CryptoInfo].
+crypto_info_new() -> CryptoInfo = CryptoInfo(cryptosafe_defs: Map(), secret_defs: Map());
+
+/// Returns `true` iff annotation list [annots] contains an annotation named [target].
+annots_has(annots: [Annot], interner: StringInterner, target: Utf8String) -> bool {
+  loop i {
+    initial .hit = false;
+    while i < annots.len && !hit;
+    h = match annots[i] {
+      #outOfBounds -> false,
+      a -> match interner_resolve(interner, a.name) { #none -> false, s -> s == target },
+    };
+    if h {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Returns `true` iff facet clause `(facet, args)` marks `#secret` or `taint(#secret)`.
+facet_is_secret(ast: AstArena, facet: SymId, args: [CallArg], interner: StringInterner) -> bool {
+  match interner_resolve(interner, facet) {
+    "secret" -> true,
+    "taint" -> loop i {
+      initial .hit = false;
+      while i < args.len && !hit;
+      h = match args[i] {
+        #outOfBounds -> false,
+        a -> match a.value {
+          #none -> false,
+          v -> match arena_expr(ast, v) {
+            #atom(s) -> match interner_resolve(interner, s) { #none -> false, t -> t == "secret" },
+            #name(s) -> match interner_resolve(interner, s) { #none -> false, t -> t == "secret" },
+            #string(s) -> match interner_resolve(interner, s) {
+              #none -> false,
+              t -> t == "\"secret\"" || t == "secret",
+            },
+            _ -> false,
+          },
+        },
+      };
+      if h {
+        hit' = true;
+      };
+    }.hit,
+    _ -> false,
+  }
+}
+
+/// Iteratively checks whether AST type [root] carries a `#secret` facet anywhere in its structure.
+ast_type_is_secret(ast: AstArena, root: TypeId, interner: StringInterner) -> bool {
+  loop {
+    initial stk: [TypeId] = [root];
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, tid) -> {
+        f_hit = match ast.type_facets.get(tid) {
+          #notFound -> false,
+          fs -> loop i {
+            initial .fh = false;
+            while i < fs.len && !fh;
+            is_s = match fs[i] {
+              #outOfBounds -> false,
+              f -> facet_is_secret(ast, f.facet, f.args, interner),
+            };
+            if is_s {
+              fh' = true;
+            };
+          }.fh,
+        };
+        if f_hit {
+          hit' = true;
+          stk' = [];
+        } else {
+          stk' = match arena_ty(ast, tid) {
+            #arrow(ar) -> rest.push(ar.ret),
+            #tuple(xs) -> rest.concat(xs),
+            #and(xs) -> rest.concat(xs),
+            #or(xs) -> rest.concat(xs),
+            #diff(df) -> rest.push(df.base).push(df.without_ty),
+            #array(t) -> rest.push(t),
+            #not(t) -> rest.push(t),
+            #range(r) -> rest.push(r.base),
+            #record(fs) -> loop j {
+              initial .acc = rest;
+              while j < fs.len;
+              acc' = match fs[j] { #outOfBounds -> acc, f -> acc.push(f.ty) };
+            }.acc,
+            #apply(ap) -> loop j {
+              initial .acc = rest;
+              while j < ap.args.len;
+              acc' = match ap.args[j] { #outOfBounds -> acc, a -> acc.push(a.ty) };
+            }.acc,
+            #atomApply(ap) -> loop j {
+              initial .acc = rest;
+              while j < ap.args.len;
+              acc' = match ap.args[j] { #outOfBounds -> acc, a -> acc.push(a.ty) };
+            }.acc,
+            _ -> rest,
+          };
+        };
+      },
+    };
+  }.hit
+}
+
+/// Returns `true` when [root] mentions a secret-tainted definition or wraps a value in `with secret()`.
+///
+/// Mirrors `CryptoInfo::expr_is_secret`.
+crypto_info_expr_is_secret(
+  info: CryptoInfo,
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  root: ExprId,
+) -> bool {
+  loop {
+    initial stk: [ExprId] = [root];
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, eid) -> {
+        def_sec = match resolved.expr_defs.get(eid) {
+          #notFound -> false,
+          d -> info.secret_defs.contains(d.raw),
+        };
+        wf_sec = match arena_expr(ast, eid) {
+          #withFacet(wf) -> facet_is_secret(ast, wf.facet, wf.args, interner),
+          _ -> false,
+        };
+        if def_sec || wf_sec {
+          hit' = true;
+          stk' = [];
+        } else {
+          stk' = push_expr_children(ast, eid, rest);
+        };
+      },
+    };
+  }.hit
+}
+
+/// Unwraps annotations on [raw_id], returning `(inner_decl, is_cryptosafe, is_secret)`.
+local unwrap_crypto_annots(ast: AstArena, raw_id: DeclId, interner: StringInterner) -> (DeclId, bool, bool) {
+  unw = loop {
+    initial .cur = raw_id;
+    initial .is_cs = false;
+    initial .is_sec = false;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(an) -> {
+        if annots_has(an.annots, interner, "cryptosafe") {
+          is_cs' = true;
+        };
+        any_s = loop j {
+          initial .h = false;
+          while j < an.annots.len && !h;
+          is_a = match an.annots[j] {
+            #outOfBounds -> false,
+            a -> facet_is_secret(ast, a.name, a.args, interner),
+          };
+          if is_a {
+            h' = true;
+          };
+        }.h;
+        if any_s {
+          is_sec' = true;
+        };
+        cur' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (unw.cur, unw.is_cs, unw.is_sec)
+}
+
+/// Scans top-level declarations to build [CryptoInfo] and propagates `#secret` taint along value bindings.
+///
+/// Mirrors `crates/zed-stage/src/spec/crypto.rs::scan_crypto_info`.
+scan_crypto_info(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  binders: Map(int, DefId),
+) -> CryptoInfo {
+  scanned = loop i {
+    initial .cs: Map(int, bool) = Map();
+    initial .sec: Map(int, bool) = Map();
+    initial .bind_rhss: [(DefId, ExprId)] = [];
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    (cur, is_cs, is_sec) = unwrap_crypto_annots(ast, raw_id, interner);
+    (cs1, sec1) = match resolved.decl_defs.get(cur) {
+      #notFound -> (cs, sec),
+      d -> (if is_cs then cs.set(d.raw, true) else cs, if is_sec then sec.set(d.raw, true) else sec),
+    };
+    cs' = cs1;
+    match arena_decl(ast, cur) {
+      #function(f) -> {
+        sec2 = loop j {
+          initial .s = sec1;
+          while j < f.params.len;
+          s' = match f.params[j] {
+            #outOfBounds -> s,
+            p -> match p.ty {
+              #none -> s,
+              tid -> if ast_type_is_secret(ast, tid, interner) {
+                match binders.get(p.name.raw) { #notFound -> s, d -> s.set(d.raw, true) }
+              } else { s },
+            },
+          };
+        }.s;
+        sec' = match resolved.decl_defs.get(cur) {
+          #notFound -> sec2,
+          d -> match f.ret_ty {
+            #none -> sec2,
+            rt -> if ast_type_is_secret(ast, rt, interner) then sec2.set(d.raw, true) else sec2,
+          },
+        };
+        bind_rhss' = match resolved.decl_defs.get(cur) {
+          #notFound -> bind_rhss,
+          d -> bind_rhss.push((d, f.body)),
+        };
+      },
+      #bind(b) -> {
+        sec' = match resolved.decl_defs.get(cur) {
+          #notFound -> sec1,
+          d -> match b.ty {
+            #none -> sec1,
+            tid -> if ast_type_is_secret(ast, tid, interner) then sec1.set(d.raw, true) else sec1,
+          },
+        };
+        bind_rhss' = match resolved.decl_defs.get(cur) {
+          #notFound -> bind_rhss,
+          d -> bind_rhss.push((d, b.value)),
+        };
+      },
+      _ -> {
+        sec' = sec1;
+      },
+    };
+  };
+  propagate_secret_bindings(
+    ast,
+    resolved,
+    interner,
+    scanned.bind_rhss,
+    CryptoInfo(cryptosafe_defs: scanned.cs, secret_defs: scanned.sec),
+  )
+}
+
+/// Iteratively propagates `#secret` taint forward through binding def-use edges in `O(V + E)`.
+local propagate_secret_bindings(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  bind_rhss: [(DefId, ExprId)],
+  info0: CryptoInfo,
+) -> CryptoInfo {
+  built = loop i {
+    initial .sec = info0.secret_defs;
+    initial .rev: Map(int, [DefId]) = Map();
+    initial .work: [DefId] = [];
+    while i < bind_rhss.len;
+    (dst, rhs) = bind_rhss[i] else #outOfBounds -> (DefId(raw: -1), -1);
+    if dst.raw >= 0 {
+      cur_info = info0 with { secret_defs = sec };
+      if crypto_info_expr_is_secret(cur_info, ast, resolved, interner, rhs) && !sec.contains(dst.raw) {
+        sec' = sec.set(dst.raw, true);
+        work' = work.push(dst);
+      } else if sec.contains(dst.raw) {
+        work' = work.push(dst);
+      };
+      refs = collect_expr_def_refs(ast, resolved, rhs);
+      empty_ds: [DefId] = [];
+      rev' = loop j {
+        initial .r = rev;
+        while j < refs.len;
+        src = refs[j] else #outOfBounds -> DefId(raw: -1);
+        r' = if src.raw >= 0 { r.set(src.raw, (r.get(src.raw) else #notFound -> empty_ds).push(dst)) } else {
+          r
+        };
+      }.r;
+    };
+  };
+  empty_ds: [DefId] = [];
+  sec_fin = loop {
+    initial wk = built.work;
+    initial .sec = built.sec;
+    while wk.len > 0;
+    match wk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, d) -> {
+        dsts = built.rev.get(d.raw) else #notFound -> empty_ds;
+        step = loop j {
+          initial .w1 = rest;
+          initial .s1 = sec;
+          while j < dsts.len;
+          dst = dsts[j] else #outOfBounds -> DefId(raw: -1);
+          if dst.raw >= 0 && !s1.contains(dst.raw) {
+            s1' = s1.set(dst.raw, true);
+            w1' = w1.push(dst);
+          };
+        };
+        wk' = step.w1;
+        sec' = step.s1;
+      },
+    };
+  }.sec;
+  info0 with { secret_defs = sec_fin }
+}

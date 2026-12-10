@@ -1,0 +1,388 @@
+//! Quiescent dirty-node fact-wave data model, canonical `DOM_FACT_WAVE_V1` BLAKE3 digest builders, and
+//! residual call-graph extraction (`design/05-02 §2.10(5)`).
+//!
+//! Mirrors: crates/zed-stage/src/fact_wave.rs 1-to-1 in pure `SyntaxMode::DotAssign`. Kept free of child
+//! `fact_wave.*` imports so `fact_wave.{scc_linear,dag_wave,solve,cutoff}` form a strict acyclic DAG.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{RegionId};
+
+import zir.ir_ops.{ElseArm};
+
+import stage.p2_core.arr.{pack_u32_pair, utf8_bytes};
+
+import stage.p2_core.check_types.{
+  ExternalEffects,
+  FactSummary,
+  external_effects_is_pure,
+  external_effects_join,
+  external_effects_pure,
+  fact_summary_has_facet,
+  fact_summary_has_grant,
+  fact_summary_has_taint,
+};
+
+import stage.p2_core.dag_types.{CycleWitness};
+
+import stage.p2_core.limits.{StageError};
+
+import stage.spec.{SpecKey};
+
+import stage.spec_dedup.{
+  CanonicalSpecHash,
+  CanonicalSpecId,
+  SpecDedupEntry,
+  SpecDedupTable,
+  canonical_spec_id_key,
+  hash_canonical_facts,
+  spec_dedup_entry,
+};
+
+/// Domain-separation prefix string for settled fact-wave digests (`"zed.stage.fact_wave.v1"`).
+dom_fact_wave_v1() -> Utf8String = "zed.stage.fact_wave.v1";
+
+/// Tag byte for `hash_settled_facts` (`0x81`).
+local tag_settled_facts() -> int = 0x81;
+
+/// Tag byte for `compute_wave_digest` (`0x82`).
+local tag_wave_digest() -> int = 0x82;
+
+/// Normative per-specialization `Iterable` fact summary category (`design/05-02 §2.10(5)`).
+type FactKind = #effects | #taintSummary | #capabilitySummary | #facetSummary;
+
+/// Compile-time fact predicate evaluated by a downstream [FactWaveGuard].
+type FactGuardPred = #writesExternal
+  | #readsExternal
+  | #isPure
+  | #hasTaint(SymId)
+  | #hasCapabilityGrant(SymId)
+  | #hasFacet(SymId);
+
+/// Evaluates [pred] against a settled [FactSummary].
+///
+/// Mirrors `FactGuardPred::matches`.
+///
+/// ## Params
+/// - [pred]: Fact predicate to test.
+/// - [facts]: Settled [FactSummary].
+///
+/// ## Returns
+/// Boolean verdict.
+fact_guard_pred_matches(pred: FactGuardPred, facts: FactSummary) -> bool = match pred {
+  #writesExternal -> facts.effects.writes_external,
+  #readsExternal -> facts.effects.reads_external,
+  #isPure -> external_effects_is_pure(facts.effects),
+  #hasTaint(sym) -> fact_summary_has_taint(facts, sym),
+  #hasCapabilityGrant(sym) -> fact_summary_has_grant(facts, sym),
+  #hasFacet(sym) -> fact_summary_has_facet(facts, sym),
+};
+
+/// Conditional arm attached to a downstream fact-dependent [FactWaveGuard].
+struct GuardArmSpec { local_facts: FactSummary, callees: [CanonicalSpecId] }
+
+/// Downstream compile-time guard branching on a specialization's settled fact summary.
+struct FactWaveGuard {
+  id: int,
+  owner: CanonicalSpecId,
+  subject: CanonicalSpecId,
+  predicate: FactGuardPred,
+  then_arm: GuardArmSpec,
+  else_arm: GuardArmSpec,
+  span: Span,
+}
+
+/// Per-specialization local seed entering quiescent fact-wave propagation.
+struct SpecFactSeed {
+  id: CanonicalSpecId,
+  source_def: DefId,
+  canonical_hash: CanonicalSpecHash,
+  local_fact_digest: Digest,
+  local_facts: FactSummary,
+  merged_keys: [SpecKey],
+  is_cryptosafe: bool,
+  clears_taints: bool,
+  has_pe_barrier: bool,
+  span: Span,
+}
+
+/// Directed live call edge `(caller, callee)` inside [FactWaveInput].
+struct LiveSpecEdge { caller: CanonicalSpecId, callee: CanonicalSpecId }
+
+/// Complete input bundle for `run_fact_waves`.
+struct FactWaveInput {
+  seeds: [SpecFactSeed],
+  live_edges: [LiveSpecEdge],
+  upstream_pruned_edges: int,
+  guards: [FactWaveGuard],
+}
+
+/// Settled quiescent fact summary for one canonical specialization.
+struct SettledSpecFacts {
+  id: CanonicalSpecId,
+  canonical_hash: CanonicalSpecHash,
+  local_fact_digest: Digest,
+  effects: ExternalEffects,
+  facts: FactSummary,
+  settled_digest: Digest,
+  scc_rank: int,
+}
+
+/// Recorded guard decision `(guard_id, predicate_was_true)`.
+struct GuardDecisionRec { guard_id: int, took_then: bool }
+
+/// Deterministic report produced by `run_fact_waves`.
+struct FactWaveReport {
+  settled: [SettledSpecFacts],
+  index_by_id: Map(int, int),
+  waves_run: int,
+  pe_barriers_drained: int,
+  iterable_sccs_solved: int,
+  nodes_propagated: int,
+  pruned_edges_severed: int,
+  guard_decisions: [GuardDecisionRec],
+  zero_overhead_fast_path: bool,
+  barrier_quiescence_verified: bool,
+  wave_digest: Digest,
+}
+
+/// Zero-allocation `O(1)` lookup of settled facts for [id].
+fact_wave_report_get(rep: FactWaveReport, id: CanonicalSpecId) -> SettledSpecFacts | #none {
+  match rep.index_by_id.get(canonical_spec_id_key(id)) {
+    #notFound -> #none,
+    idx -> rep.settled[idx] else #outOfBounds -> #none,
+  }
+}
+
+/// Zero-allocation `O(1)` lookup of settled [ExternalEffects] for [id].
+fact_wave_report_effects_of(rep: FactWaveReport, id: CanonicalSpecId) -> ExternalEffects {
+  match fact_wave_report_get(rep, id) { #none -> external_effects_pure(), s -> s.effects }
+}
+
+/// Fail-closed errors returned by `run_fact_waves` and `FactWaveCache`.
+type FactWaveError = #stage(StageError)
+  | #selfReferentialFactGuard(int, CycleWitness)
+  | #duplicateSeed(CanonicalSpecId)
+  | #unknownSpec(CanonicalSpecId)
+  | #summaryDrift(CanonicalSpecId);
+
+/// Writes canonical encoding of [id] into [h] matching Rust `fact_wave::write_canonical_id`.
+///
+/// ## Params
+/// - [h]: Active framed [Hasher].
+/// - [id]: Canonical specialization handle.
+///
+/// ## Returns
+/// Updated [Hasher].
+write_canonical_id(h: Hasher, id: CanonicalSpecId) -> Hasher = match id {
+  #base(def) -> h.write_u8(0).write_u32(def.raw),
+  #shared(idx) -> h.write_u8(1).write_u32(idx),
+};
+
+/// Computes the canonical BLAKE3 digest for one settled specialization entry bit-for-bit identical to Rust
+/// `zed_stage::fact_wave::hash_settled_facts`.
+///
+/// Mirrors `hash_settled_facts` (`Domain::Zir`, `tag = 0x81`).
+///
+/// ## Params
+/// - [id]: Canonical specialization handle.
+/// - [canonical_hash]: Level-2 post-fold hash.
+/// - [facts]: Settled unified fact summary.
+/// - [is_cryptosafe]: `@cryptosafe` flag.
+/// - [clears_taints]: `@sanitizer` flag.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Canonical 256-bit [Digest].
+hash_settled_facts(
+  id: CanonicalSpecId,
+  canonical_hash: CanonicalSpecHash,
+  facts: FactSummary,
+  is_cryptosafe: bool,
+  clears_taints: bool,
+  interner: StringInterner,
+) -> Digest {
+  fact_digest = hash_canonical_facts(facts.effects, facts, is_cryptosafe, clears_taints, #none, interner);
+  h0 = hasher_new(#zir).write_tag(tag_settled_facts()).write_bytes(utf8_bytes(dom_fact_wave_v1()));
+  write_canonical_id(h0, id).write_digest(canonical_hash.digest).write_digest(fact_digest).finish
+}
+
+/// Computes the aggregate `DOM_FACT_WAVE_V1` BLAKE3 digest across all settled specializations bit-for-bit
+/// identical to Rust `fact_wave::compute_wave_digest` (`tag = 0x82`).
+///
+/// ## Params
+/// - [settled]: Settled specialization records in canonical ascending ID order.
+///
+/// ## Returns
+/// 256-bit [Digest].
+compute_wave_digest(settled: [SettledSpecFacts]) -> Digest {
+  h0 = hasher_new(#zir)
+    .write_tag(tag_wave_digest())
+    .write_bytes(utf8_bytes(dom_fact_wave_v1()))
+    .write_u64(settled.len);
+  hf = loop i {
+    initial .h = h0;
+    while i < settled.len;
+    h' = match settled[i] {
+      #outOfBounds -> h,
+      s -> write_canonical_id(h, s.id).write_digest(s.settled_digest),
+    };
+  }.h;
+  hf.finish
+}
+
+/// Converts one [SpecDedupEntry] into a [SpecFactSeed] with unified local effects.
+seed_from_dedup_entry(entry: SpecDedupEntry, has_pe_barrier: bool) -> SpecFactSeed {
+  joined_eff = external_effects_join(entry.facts.effects, entry.effects);
+  SpecFactSeed(
+    id: entry.id,
+    source_def: entry.source_def,
+    canonical_hash: entry.hash,
+    local_fact_digest: entry.fact_digest,
+    local_facts: entry.facts with { effects = joined_eff },
+    merged_keys: entry.merged_keys,
+    is_cryptosafe: entry.is_cryptosafe,
+    clears_taints: entry.is_sanitizer,
+    has_pe_barrier:,
+    span: span_synthetic(),
+  )
+}
+
+/// Pushes child regions of [module] node [nid] onto [stk] and records any direct specialized call.
+local step_live_call_node(
+  module: ZirModule,
+  nid: int,
+  caller: CanonicalSpecId,
+  func_to_canon: Map(int, CanonicalSpecId),
+  stk: [RegionId],
+  out: [LiveSpecEdge],
+  seen: Map(int, bool),
+) -> ([RegionId], [LiveSpecEdge], Map(int, bool)) {
+  match module.nodes[nid] {
+    #outOfBounds -> (stk, out, seen),
+    nd -> match nd.kind {
+      #apply(#direct(cfid)) -> match func_to_canon.get(cfid) {
+        #notFound -> (stk, out, seen),
+        callee -> {
+          ek = pack_u32_pair(canonical_spec_id_key(caller), canonical_spec_id_key(callee));
+          if seen.contains(ek) then (stk, out, seen) else (
+            stk,
+            out.push(LiveSpecEdge(caller:, callee:)),
+            seen.set(ek, true),
+          )
+        },
+      },
+      #gamma(sp) -> {
+        bs: [int] = match zir_region_pool_slice(module, sp) { #none -> [], #some(xs) -> xs };
+        s1 = loop j {
+          initial .ss = stk;
+          while j < bs.len;
+          ss' = ss.push(bs[j] else #outOfBounds -> 0);
+        }.ss;
+        (s1, out, seen)
+      },
+      #parBool(_, _, sp) -> {
+        bs: [int] = match zir_region_pool_slice(module, sp) { #none -> [], #some(xs) -> xs };
+        s1 = loop j {
+          initial .ss = stk;
+          while j < bs.len;
+          ss' = ss.push(bs[j] else #outOfBounds -> 0);
+        }.ss;
+        (s1, out, seen)
+      },
+      #lambda(b, _, _) -> (stk.push(b), out, seen),
+      #theta(b) -> (stk.push(b), out, seen),
+      #elseHandle(b, arms_sp, def_opt) -> {
+        arms: [ElseArm] = match zir_else_arms(module, arms_sp) { #none -> [], #some(xs) -> xs };
+        sa = stk.push(b);
+        sb = loop j {
+          initial .ss = sa;
+          while j < arms.len;
+          ss' = match arms[j] { #outOfBounds -> ss, a -> ss.push(a.handler) };
+        }.ss;
+        sc = match def_opt { #none -> sb, #some(dr) -> sb.push(dr) };
+        (sc, out, seen)
+      },
+      _ -> (stk, out, seen),
+    },
+  }
+}
+
+/// Extracts all direct live specialized calls from [module] mapped via [func_to_canon] in `O(V + E)`.
+collect_live_residual_calls(module: ZirModule, func_to_canon: Map(int, CanonicalSpecId)) -> [LiveSpecEdge] {
+  res = loop fid {
+    initial .out: [LiveSpecEdge] = [];
+    initial seen: Map(int, bool) = Map();
+    while fid < module.funcs.len;
+    has_c = func_to_canon.contains(fid);
+    if has_c {
+      caller = func_to_canon.get(fid) else #notFound -> #shared(0);
+      body_rid = match module.funcs[fid] { #outOfBounds -> -1, f -> f.body };
+      walked = loop {
+        initial stk: [RegionId] = if body_rid >= 0 then [body_rid] else [];
+        initial .o = out;
+        initial .sn = seen;
+        while stk.len > 0;
+        match stk.pop() {
+          #empty -> {
+            break;
+          },
+          (rest, rid) -> match module.regions[rid] {
+            #outOfBounds -> {
+              stk' = rest;
+            },
+            reg -> {
+              step = loop k {
+                initial .s1 = rest;
+                initial .o1 = o;
+                initial .sn1 = sn;
+                while k < reg.nodes.len;
+                nid = reg.nodes[k] else #outOfBounds -> -1;
+                (s2, o2, sn2) = step_live_call_node(module, nid, caller, func_to_canon, s1, o1, sn1);
+                s1' = s2;
+                o1' = o2;
+                sn1' = sn2;
+              };
+              stk' = step.s1;
+              o' = step.o1;
+              sn' = step.sn1;
+            },
+          },
+        };
+      };
+      out' = walked.o;
+      seen' = walked.sn;
+    };
+  };
+  res.out
+}
+
+/// Checks whether settled [report] drifts downward from pre-certified [table] entries.
+verify_fact_wave_against_dedup(report: FactWaveReport, table: SpecDedupTable) -> #ok | #err(FactWaveError) {
+  err_opt = loop i {
+    initial .err: FactWaveError | #none = #none;
+    while i < report.settled.len && match err { #none -> true, _ -> false };
+    next_err = match report.settled[i] {
+      #outOfBounds -> #none,
+      entry -> match spec_dedup_entry(table, entry.id) {
+        #none -> #none,
+        de -> if !entry.effects.reads_external && de.effects.reads_external
+          || !entry.effects.writes_external && de.effects.writes_external then #summaryDrift(
+          entry.id,
+        ) else #none,
+      },
+    };
+    err' = next_err;
+  }.err;
+  match err_opt { #none -> #ok, e -> #err(e) }
+}

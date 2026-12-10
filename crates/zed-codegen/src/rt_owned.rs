@@ -11,6 +11,7 @@ use num_bigint::{BigInt, Sign};
 use zed_hash::FastHashSet;
 use zed_num::{Int, Rat};
 use zed_rt::{ObjTag, OwnedWord, RtContext, RtError, Word, WordRef, builtin_atom, tag};
+use zed_zir::{ApplyTarget, NodeKind, PrimOp, RegionId, ZirModule};
 
 use crate::abi_map::{
     INTERNAL_BYTES_TAG, INTERNAL_MULTI_PAYLOAD_TAG, INTERNAL_RAT_TAG, INTERNAL_RESOURCE_TAG,
@@ -334,4 +335,119 @@ fn push_heap_words(words: &[Word], stack: &mut Vec<Word>) {
     for &w in words {
         push_if_heap(w, stack);
     }
+}
+
+/// Per-function flag: function (or a reachable direct callee) constructs a `Lambda` closure.
+pub(crate) const FUNC_MAY_LAMBDA: u8 = 1;
+/// Per-function flag: function (or a reachable direct callee) performs an indirect closure
+/// call (`ApplyTarget::Indirect`) or invokes a closure-accepting collection primitive.
+pub(crate) const FUNC_MAY_INDIRECT: u8 = 2;
+
+/// Computes per-function transitive closure-activity flags ([`FUNC_MAY_LAMBDA`],
+/// [`FUNC_MAY_INDIRECT`]) across all nested regions and `ApplyTarget::Direct` call edges
+/// in `O(|nodes| + |edges|)` iterative time.
+pub(crate) fn compute_func_closure_flags(zir: &ZirModule) -> Vec<u8> {
+    let n = zir.funcs.len();
+    let mut flags = vec![0u8; n];
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut stack: Vec<RegionId> = Vec::new();
+    for (fid, fdef) in zir.funcs.iter_enumerated() {
+        let fi = fid.0 as usize;
+        stack.clear();
+        stack.push(fdef.body);
+        while let Some(rid) = stack.pop() {
+            if let Some(reg) = zir.regions.get(rid) {
+                for &nid in &reg.nodes {
+                    if let Some(node) = zir.nodes.get(nid) {
+                        record_closure_node(
+                            zir,
+                            fi,
+                            node.kind,
+                            &mut flags,
+                            &mut callers,
+                            &mut stack,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let mut worklist: Vec<usize> = (0..n).filter(|&i| flags[i] != 0).collect();
+    while let Some(callee) = worklist.pop() {
+        let cf = flags[callee];
+        for &caller in &callers[callee] {
+            let next = flags[caller] | cf;
+            if next != flags[caller] {
+                flags[caller] = next;
+                worklist.push(caller);
+            }
+        }
+    }
+    flags
+}
+
+fn record_closure_node(
+    zir: &ZirModule,
+    fi: usize,
+    kind: NodeKind,
+    flags: &mut [u8],
+    callers: &mut [Vec<usize>],
+    stack: &mut Vec<RegionId>,
+) {
+    match kind {
+        NodeKind::Lambda { body, .. } => {
+            flags[fi] |= FUNC_MAY_LAMBDA;
+            stack.push(body);
+        }
+        NodeKind::Apply {
+            target: ApplyTarget::Indirect,
+        } => flags[fi] |= FUNC_MAY_INDIRECT,
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(callee),
+        } => {
+            if let Some(slot) = callers.get_mut(callee.0 as usize) {
+                slot.push(fi);
+            }
+        }
+        NodeKind::Prim(op) if is_closure_callback_prim(op) => flags[fi] |= FUNC_MAY_INDIRECT,
+        NodeKind::Theta { body } => stack.push(body),
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => stack.extend_from_slice(zir.gamma_branches(branches).unwrap_or(&[])),
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            stack.push(body);
+            if let Some(slice) = zir.else_arms(arms) {
+                stack.extend(slice.iter().map(|arm| arm.handler));
+            }
+            if let Some(def) = default_arm {
+                stack.push(def);
+            }
+        }
+        NodeKind::Const(_)
+        | NodeKind::Prim(_)
+        | NodeKind::PortCall { .. }
+        | NodeKind::LoadParam { .. }
+        | NodeKind::Return => {}
+    }
+}
+
+const fn is_closure_callback_prim(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::SeqSliceByKey
+            | PrimOp::SeqSort
+            | PrimOp::SeqChunkBy
+            | PrimOp::PrefixScan
+            | PrimOp::Discard
+            | PrimOp::Group
+            | PrimOp::Reindex
+            | PrimOp::Join3
+    )
 }

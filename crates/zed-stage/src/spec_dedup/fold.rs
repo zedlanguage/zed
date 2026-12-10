@@ -11,7 +11,7 @@ use zed_span::Span;
 use zed_zir::{ConstVal, FuncId, ModuleBuilder, NodeId, RegionId, ValueId, ZirError, ZirModule};
 
 use crate::eval_ops::const_val_mem_bytes;
-use crate::residual::const_to_edge_fact;
+use crate::residual::folded_const_edge_fact;
 use crate::residual_fold::{FoldCache, compute_pure_funcs};
 use crate::spec::SpecId;
 use crate::spec_dedup::SpecDedupInput;
@@ -342,7 +342,7 @@ impl CandidateFolder<'_> {
             if !self.charge_node(extra) {
                 return ValueId(0);
             }
-            let fact = const_to_edge_fact(&lc.val);
+            let fact = folded_const_edge_fact(&lc.val, self.src.edge_fact(old));
             let res = self
                 .builder
                 .emit_const(lc.dst_region, lc.val, fact, lc.span);

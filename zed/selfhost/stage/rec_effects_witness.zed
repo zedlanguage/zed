@@ -1,0 +1,404 @@
+//! Grounded non-tautological 3-opcode Farkas witness synthesis from AST-extracted guards, loop bounds, and
+//! call-argument affine models (`design/05-02 §4.2–§4.3`).
+//!
+//! Mirrors: crates/zed-stage/src/rec_effects_witness.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import verify.linear.{
+  FarkasCert,
+  FarkasStep,
+  LinearIneq,
+  LinearProblem,
+  LinearTerm,
+  VarDomain,
+  farkas_step_add_scaled,
+};
+
+import verify.termination.{AffineMeasure, LinearObligationWitness, NumericEdgeWitness};
+
+import verify.termination_builders.{
+  build_guarded_halving_witness,
+  build_guarded_linear_decrease_witness,
+  build_halving_as_linear_decrease_witness,
+  build_weak_non_increase_witness,
+};
+
+import stage.p2_core.check_types.{DescentOrigin, SizeRel};
+
+import stage.rec_effects_ast_scan.{LoopVarInfo};
+
+/// Extracted dominating linear guards and call-argument models at one recursive call site.
+///
+/// Mirrors `CallSiteFacts`.
+struct CallSiteFacts {
+  guards: [LinearIneq],
+  param_lbs: Map(int, int),
+  arg_affines: [AffineMeasure | #none],
+  arg_divs: [(int, int) | #none],
+}
+
+/// Creates an empty [CallSiteFacts] record.
+call_site_facts_empty() -> CallSiteFacts = CallSiteFacts(
+  guards: [],
+  param_lbs: Map(),
+  arg_affines: [],
+  arg_divs: [],
+);
+
+/// Synthesizes a grounded non-tautological [NumericEdgeWitness] for call slot `(src_param -> dst_param)`.
+///
+/// Mirrors `crates/zed-stage/src/rec_effects_witness.rs::build_call_numeric_witness`.
+build_call_numeric_witness(
+  facts: CallSiteFacts,
+  src_param: int,
+  dst_param: int,
+  rel: SizeRel,
+  origin: DescentOrigin,
+  floor_lb: int,
+) -> NumericEdgeWitness | #none {
+  match facts.param_lbs.get(src_param) {
+    #notFound -> #none,
+    guard_lb -> if guard_lb <= floor_lb { #none } else {
+      match rel {
+        #strict -> match origin {
+          #numericDiff -> match facts.arg_affines[dst_param] else #outOfBounds -> #none {
+            #none -> #none,
+            aff -> if aff.terms.len != 1 { #none } else {
+              match aff.terms[0] {
+                #outOfBounds -> #none,
+                t -> if t.var == src_param && t.coeff == 1 && aff.constant < 0 {
+                  build_guarded_linear_decrease_witness(floor_lb, guard_lb, -aff.constant)
+                } else { #none },
+              }
+            },
+          },
+          #numericDiv(d) -> if d < 2 || floor_lb < 1 { #none } else {
+            match facts.arg_divs[dst_param] else #outOfBounds -> #none {
+              #none -> #none,
+              (p, div_d) -> if p == src_param && div_d == d {
+                build_guarded_halving_witness(d, floor_lb, guard_lb)
+              } else { #none },
+            }
+          },
+          _ -> #none,
+        },
+        #weak -> match origin {
+          #structuralSubterm -> #none,
+          #explicitMeasure -> #none,
+          _ -> {
+            aff_res = match facts.arg_affines[dst_param] else #outOfBounds -> #none {
+              #none -> #none,
+              aff -> if aff.terms.len == 1 {
+                match aff.terms[0] {
+                  #outOfBounds -> #none,
+                  t -> if t.var == src_param && t.coeff == 1 && aff.constant <= 0 {
+                    build_weak_non_increase_witness(floor_lb, guard_lb, -aff.constant)
+                  } else { #none },
+                }
+              } else { #none },
+            };
+            match aff_res {
+              #none -> match facts.arg_divs[dst_param] else #outOfBounds -> #none {
+                #none -> #none,
+                (p, d) -> if p == src_param && d >= 2 && guard_lb >= 1 {
+                  if floor_lb >= 1 then build_guarded_halving_witness(
+                    d,
+                    floor_lb,
+                    guard_lb,
+                  ) else build_halving_as_linear_decrease_witness(d, floor_lb)
+                } else { #none },
+              },
+              w -> w,
+            }
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Synthesizes a grounded `(floor_bound, NumericEdgeWitness)` for a numeric `loop` variant.
+///
+/// Mirrors `crates/zed-stage/src/rec_effects_witness.rs::build_loop_numeric_witness`.
+build_loop_numeric_witness(info: LoopVarInfo) -> (int, NumericEdgeWitness) | #none {
+  match info.guard_lb {
+    #none -> #none,
+    guard_lb -> match info.halving_divisor {
+      #none -> match info.linear_step {
+        #none -> #none,
+        step -> if step <= 0 { #none } else {
+          floor_lb = guard_lb - 1;
+          (floor_lb, build_guarded_linear_decrease_witness(floor_lb, guard_lb, step))
+        },
+      },
+      d -> if guard_lb >= 2 { (1, build_guarded_halving_witness(d, 1, guard_lb)) } else if guard_lb >= 1 {
+        (0, build_halving_as_linear_decrease_witness(d, 0))
+      } else { #none },
+    },
+  }
+}
+
+/// Builds a 3-opcode Farkas certificate combining weighted premises `(idx, weight)` against `#negatedGoal`.
+local build_indexed_combination_cert(pairs: [(int, int)]) -> FarkasCert {
+  (p0, w0) = pairs[0] else #outOfBounds -> (0, 1);
+  st = loop i {
+    initial .steps: [FarkasStep] = [#premise(p0)];
+    initial .cur_row = 0;
+    initial .cur_w = w0;
+    while i < pairs.len;
+    if i > 0 {
+      (p_idx, w) = pairs[i] else #outOfBounds -> (0, 1);
+      pr = steps.len;
+      s1 = steps.push(#premise(p_idx));
+      comb = s1.len;
+      steps' = s1.push(farkas_step_add_scaled(cur_w, cur_row, w, pr));
+      cur_row' = comb;
+      cur_w' = 1;
+    };
+  };
+  ng = st.steps.len;
+  fin = st.steps.push(#negatedGoal).push(farkas_step_add_scaled(st.cur_w, st.cur_row, 1, ng));
+  FarkasCert(steps: fin)
+}
+
+/// Builds `n` copies of `#intDom` variable domain descriptors.
+local fill_int_domains(n: int) -> [VarDomain] = loop _i {
+  initial .out: [VarDomain] = [];
+  while _i < n;
+  out' = out.push(#intDom);
+}.out;
+
+/// Checks exact equality of two `[LinearTerm]` lists.
+local terms_eq(a: [LinearTerm], b: [LinearTerm]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      ta = a[i] else #outOfBounds -> LinearTerm(var: -1, coeff: 0);
+      tb = b[i] else #outOfBounds -> LinearTerm(var: -2, coeff: 0);
+      if ta.var != tb.var || ta.coeff != tb.coeff {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Finds the tightest single-variable guard matching `(var, tc)` in [guards].
+local find_best_single_guard(guards: [LinearIneq], var_idx: int, tc: int) -> LinearIneq | #none = loop j {
+  initial .b: LinearIneq | #none = #none;
+  while j < guards.len;
+  b' = match guards[j] {
+    #outOfBounds -> b,
+    g -> if g.terms.len == 1 {
+      gt = g.terms[0] else #outOfBounds -> LinearTerm(var: -1, coeff: 0);
+      if gt.var == var_idx && gt.coeff == tc {
+        match b { #none -> g, prev -> if g.bound < prev.bound then g else prev }
+      } else { b }
+    } else { b },
+  };
+}.b;
+
+/// Derives a grounded Farkas floor witness `-measure(x) <= 0` from dominating guards in [facts].
+local derive_measure_floor(
+  facts: CallSiteFacts,
+  measure: AffineMeasure,
+  param_count: int,
+) -> LinearObligationWitness | #none {
+  goal_terms = loop i {
+    initial .out: [LinearTerm] = [];
+    while i < measure.terms.len;
+    out' = match measure.terms[i] {
+      #outOfBounds -> out,
+      t -> out.push(LinearTerm(var: t.var, coeff: -t.coeff)),
+    };
+  }.out;
+  goal = LinearIneq(terms: goal_terms, bound: measure.constant);
+  direct = loop i {
+    initial .hit: LinearIneq | #none = #none;
+    while i < facts.guards.len && match hit { #none -> true, _ -> false };
+    hit' = match facts.guards[i] {
+      #outOfBounds -> #none,
+      g -> if terms_eq(g.terms, goal.terms) && g.bound < goal.bound then g else #none,
+    };
+  }.hit;
+  match direct {
+    #none -> if measure.terms.len == 0 { #none } else {
+      res = loop i {
+        initial .prems: [LinearIneq] = [];
+        initial .pairs: [(int, int)] = [];
+        initial .sum_b = 0;
+        initial .ok = true;
+        while i < measure.terms.len && ok;
+        match measure.terms[i] {
+          #outOfBounds -> {
+            ok' = false;
+          },
+          t -> {
+            (tc, wt) = if t.coeff > 0 then (-1, t.coeff) else (1, -t.coeff);
+            match find_best_single_guard(facts.guards, t.var, tc) {
+              #none -> {
+                ok' = false;
+              },
+              bg -> {
+                p_idx = prems.len;
+                prems' = prems.push(bg);
+                pairs' = pairs.push((p_idx, wt));
+                sum_b' = sum_b + bg.bound * wt;
+              },
+            };
+          },
+        };
+      };
+      if !res.ok || res.sum_b > goal.bound || res.prems.len == 1 && res.sum_b == goal.bound { #none } else {
+        LinearObligationWitness(
+          problem: LinearProblem(
+            domains: fill_int_domains(param_count),
+            premises: res.prems,
+            goal: #some(goal),
+          ),
+          cert: build_indexed_combination_cert(res.pairs),
+        )
+      }
+    },
+    g -> LinearObligationWitness(
+      problem: LinearProblem(domains: fill_int_domains(param_count), premises: [g], goal: #some(goal)),
+      cert: FarkasCert(steps: [#premise(0), #negatedGoal, farkas_step_add_scaled(1, 0, 1, 1)]),
+    ),
+  }
+}
+
+/// Derives grounded `(floor, decrease)` Farkas witnesses for an explicit `@measure(e)` call site.
+///
+/// Mirrors `crates/zed-stage/src/rec_effects_witness.rs::build_measure_witnesses_for_call`.
+build_measure_witnesses_for_call(
+  facts: CallSiteFacts,
+  caller_m: AffineMeasure,
+  caller_params: int,
+  callee_m: AffineMeasure,
+  callee_params: int,
+) -> (LinearObligationWitness, LinearObligationWitness) | #none {
+  if callee_m.terms.len == 0 { #none } else {
+    match derive_measure_floor(facts, caller_m, caller_params) {
+      #none -> #none,
+      floor -> match derive_measure_decrease(
+        facts,
+        caller_m,
+        caller_params,
+        callee_m,
+        caller_params + callee_params,
+      ) {
+        #none -> #none,
+        decrease -> (floor, decrease),
+      },
+    }
+  }
+}
+
+/// Encodes equality `y_var = arg(x)` as two opposing [LinearIneq] bounds `(hi, lo)`.
+local encode_arg_equality(y_var: int, arg: AffineMeasure) -> (LinearIneq, LinearIneq) {
+  hi_t = loop j {
+    initial .ts: [LinearTerm] = [];
+    while j < arg.terms.len;
+    ts' = match arg.terms[j] { #outOfBounds -> ts, at -> ts.push(LinearTerm(var: at.var, coeff: -at.coeff)) };
+  }.ts.push(LinearTerm(var: y_var, coeff: 1));
+  lo_t = loop j {
+    initial .ts: [LinearTerm] = [];
+    while j < arg.terms.len;
+    ts' = match arg.terms[j] { #outOfBounds -> ts, at -> ts.push(LinearTerm(var: at.var, coeff: at.coeff)) };
+  }.ts.push(LinearTerm(var: y_var, coeff: -1));
+  (LinearIneq(terms: hi_t, bound: arg.constant), LinearIneq(terms: lo_t, bound: -arg.constant))
+}
+
+/// Builds goal inequality `M_callee(y) - M_caller(x) <= -1`.
+local build_decrease_goal(
+  caller_m: AffineMeasure,
+  caller_params: int,
+  callee_m: AffineMeasure,
+) -> LinearIneq {
+  g_terms0 = loop i {
+    initial .out: [LinearTerm] = [];
+    while i < caller_m.terms.len;
+    out' = match caller_m.terms[i] {
+      #outOfBounds -> out,
+      t -> out.push(LinearTerm(var: t.var, coeff: -t.coeff)),
+    };
+  }.out;
+  g_terms = loop i {
+    initial .out = g_terms0;
+    while i < callee_m.terms.len;
+    out' = match callee_m.terms[i] {
+      #outOfBounds -> out,
+      t -> out.push(LinearTerm(var: caller_params + t.var, coeff: t.coeff)),
+    };
+  }.out;
+  LinearIneq(terms: g_terms, bound: caller_m.constant - callee_m.constant - 1)
+}
+
+/// Derives a grounded Farkas strict-decrease witness `M_callee(y) - M_caller(x) <= -1`.
+local derive_measure_decrease(
+  facts: CallSiteFacts,
+  caller_m: AffineMeasure,
+  caller_params: int,
+  callee_m: AffineMeasure,
+  total_vars: int,
+) -> LinearObligationWitness | #none {
+  goal = build_decrease_goal(caller_m, caller_params, callee_m);
+  st = loop i {
+    initial .prems: [LinearIneq] = [];
+    initial .cited: [(int, int)] = [];
+    initial .sub_x: Map(int, int) = Map();
+    initial .sum_b = 0;
+    initial .ok = true;
+    while i < callee_m.terms.len && ok;
+    match callee_m.terms[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      dt -> match facts.arg_affines[dt.var] else #outOfBounds -> #none {
+        #none -> {
+          ok' = false;
+        },
+        arg -> {
+          (hi_eq, lo_eq) = encode_arg_equality(caller_params + dt.var, arg);
+          hi_idx = prems.len;
+          lo_idx = hi_idx + 1;
+          prems' = prems.push(hi_eq).push(lo_eq);
+          (u_idx, wt, sgn) = if dt.coeff > 0 then (hi_idx, dt.coeff, 1) else (lo_idx, -dt.coeff, -1);
+          cited' = cited.push((u_idx, wt));
+          abs_c = if dt.coeff < 0 then -dt.coeff else dt.coeff;
+          sum_b' = sum_b + arg.constant * sgn * abs_c;
+          sub_x' = loop j {
+            initial .sx = sub_x;
+            while j < arg.terms.len;
+            sx' = match arg.terms[j] {
+              #outOfBounds -> sx,
+              at -> {
+                nxt = (sx.get(at.var) else #notFound -> 0) - at.coeff * dt.coeff;
+                if nxt == 0 then sx.remove(at.var) else sx.set(at.var, nxt)
+              },
+            };
+          }.sx;
+        },
+      },
+    };
+  };
+  if !st.ok || st.sum_b > goal.bound { #none } else {
+    all_match = loop i {
+      initial .ok = true;
+      while i < caller_m.terms.len && ok;
+      match caller_m.terms[i] {
+        #outOfBounds -> {
+          ok' = false;
+        },
+        ct -> if (st.sub_x.get(ct.var) else #notFound -> 0) != -ct.coeff {
+          ok' = false;
+        },
+      };
+    }.ok;
+    if !all_match { #none } else {
+      LinearObligationWitness(
+        problem: LinearProblem(domains: fill_int_domains(total_vars), premises: st.prems, goal: #some(goal)),
+        cert: build_indexed_combination_cert(st.cited),
+      )
+    }
+  }
+}

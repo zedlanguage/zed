@@ -1,0 +1,484 @@
+//! Strictly `O(V + E)` α-invariant canonical hashing (`CanonicalSpecHash`) and 1-WL SCC-aware post-fold
+//! deduplication plan solver for `stage.spec_dedup` (`design/05-02 §2.10(4)`).
+//!
+//! Mirrors: crates/zed-stage/src/spec_dedup/hash.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.graph.{DiGraph, digraph_from_edges, digraph_successors};
+
+import ds.id as dsid;
+
+import ds.scc.{tarjan_scc};
+
+import hash.digest.{Digest, digest_cmp, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+import zir.arr.{get_int};
+
+import zir.hash.{alpha_hash_funcs};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import stage.p2_core.check_types.{external_effects_pure, fact_summary_empty};
+
+import stage.p2_core.limits.{StageError};
+
+import stage.residual_topo.{ModuleTopoDeps, module_topo_deps_build, push_child_regions};
+
+import stage.spec_dedup.{CanonicalSpecHash, compute_canonical_spec_hash, hash_canonical_facts};
+
+import stage.spec_dedup.fold.{CandidateOutput};
+
+import stage.spec_dedup.hash_plan.{
+  CandRole,
+  DataflowHashCtx,
+  DedupPlan,
+  assemble_dedup_plan,
+  hash_callee_bound_dataflow,
+};
+
+import stage.spec_dedup.meta.{SpecDedupInput};
+
+/// Member ranking tuple used for 1-WL SCC refinement (`TAG_SCC_GROUP = 0x74`, `TAG_CANON_FACTS = 0x75`).
+local struct RankedMember {
+  old_rank: int,
+  alpha: Digest,
+  local_f: Digest,
+  key_d: Digest,
+  df: Digest | #none,
+  ui: int,
+}
+
+/// Lexicographic comparison of two [RankedMember] records.
+local ranked_lt(a: RankedMember, b: RankedMember) -> bool {
+  if a.old_rank != b.old_rank { a.old_rank < b.old_rank } else {
+    ca = digest_cmp(a.alpha, b.alpha);
+    if ca != 0 { ca < 0 } else {
+      cl = digest_cmp(a.local_f, b.local_f);
+      if cl != 0 then cl < 0 else digest_cmp(a.key_d, b.key_d) < 0
+    }
+  }
+}
+
+/// Sorts `[RankedMember]` via iterative `O(n log n)` bottom-up merge sort.
+local sort_ranked_members(xs: [RankedMember]) -> [RankedMember] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    z = digest_zero();
+    def_r = RankedMember(old_rank: 0, alpha: z, local_f: z, key_d: z, df: #none, ui: 0);
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial pos = 0;
+        initial .acc: [RankedMember] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + width * 2 < n then pos + width * 2 else n;
+        acc' = loop {
+          initial ia = pos;
+          initial ib = mid;
+          initial .out = acc;
+          while ia < mid || ib < hi;
+          if ia >= mid {
+            out' = out.push(cur[ib] else #outOfBounds -> def_r);
+            ib' = ib + 1;
+          } else if ib >= hi {
+            out' = out.push(cur[ia] else #outOfBounds -> def_r);
+            ia' = ia + 1;
+          } else {
+            a = cur[ia] else #outOfBounds -> def_r;
+            b = cur[ib] else #outOfBounds -> def_r;
+            if ranked_lt(b, a) {
+              out' = out.push(b);
+              ib' = ib + 1;
+            } else {
+              out' = out.push(a);
+              ia' = ia + 1;
+            };
+          };
+        }.out;
+        pos' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Builds candidate function roles (`Base(def)` vs `Clone(ci)`).
+local build_cand_roles(input: SpecDedupInput, cand: CandidateOutput, f_count: int) -> [CandRole] {
+  init = loop _i {
+    initial .out: [CandRole] = [];
+    while _i < f_count;
+    out' = out.push(#baseRole(-1));
+  }.out;
+  r1 = loop i {
+    initial .rs = init;
+    while i < input.top_decls.len;
+    did = input.top_decls[i] else #outOfBounds -> -1;
+    rs' = match input.resolved.decl_defs.get(did) {
+      #notFound -> rs,
+      def_id -> match input.func_ids.get(def_id.raw) {
+        #notFound -> rs,
+        bfid -> {
+          cfid = get_int(cand.base_cand_fids, bfid, -1);
+          if cfid >= 0 && cfid < f_count {
+            rs.set(cfid, #baseRole(def_id.raw)) else #outOfBounds -> []
+          } else { rs }
+        },
+      },
+    };
+  }.rs;
+  loop ci {
+    initial .rs = r1;
+    while ci < cand.clone_cand_fids.len;
+    cfid = get_int(cand.clone_cand_fids, ci, -1);
+    if cfid >= 0 && cfid < f_count {
+      rs' = rs.set(cfid, #cloneRole(ci)) else #outOfBounds -> [];
+    };
+  }.rs
+}
+
+/// Builds the direct call graph of candidate [module] in `O(V + E)`.
+local build_cand_call_graph(module: ZirModule) -> (DiGraph, [[FuncId]]) {
+  f_count = module.funcs.len;
+  res = loop fid {
+    initial .gedges: [(dsid.NodeId, dsid.NodeId)] = [];
+    initial .adj: [[FuncId]] = [];
+    while fid < f_count;
+    body = match module.funcs[fid] { #outOfBounds -> -1, f -> f.body };
+    walked = loop {
+      initial stk: [RegionId] = if body >= 0 then [body] else [];
+      initial .ge = gedges;
+      initial .es: [FuncId] = [];
+      while stk.len > 0;
+      match stk.pop() {
+        #empty -> {
+          break;
+        },
+        (rest, rid) -> match module.regions[rid] {
+          #outOfBounds -> {
+            stk' = rest;
+          },
+          reg -> {
+            step = loop k {
+              initial .s1 = rest;
+              initial .ge1 = ge;
+              initial .es1 = es;
+              while k < reg.nodes.len;
+              nid = get_int(reg.nodes, k, -1);
+              (s1', ge1', es1') = match module.nodes[nid] {
+                #outOfBounds -> (s1, ge1, es1),
+                nd -> match nd.kind {
+                  #apply(#direct(callee)) -> if callee >= 0 && callee < f_count {
+                    (s1, ge1.push((dsid.node_id(fid), dsid.node_id(callee))), es1.push(callee))
+                  } else { (s1, ge1, es1) },
+                  other -> (push_child_regions(module, other, s1), ge1, es1),
+                },
+              };
+            };
+            stk' = step.s1;
+            ge' = step.ge1;
+            es' = step.es1;
+          },
+        },
+      };
+    };
+    gedges' = walked.ge;
+    adj' = adj.push(walked.es);
+  };
+  (digraph_from_edges(f_count, res.gedges), res.adj)
+}
+
+/// Computes local fact-summary digests for every candidate function in [roles].
+local compute_local_facts(
+  input: SpecDedupInput,
+  cand: CandidateOutput,
+  roles: [CandRole],
+  interner: StringInterner,
+) -> [Digest] {
+  loop i {
+    initial .out: [Digest] = [];
+    while i < roles.len;
+    d = match roles[i] else #outOfBounds -> #baseRole(-1) {
+      #baseRole(def_raw) -> {
+        eff = if def_raw >= 0 {
+          input.spec.def_effects.get(def_raw) else #notFound -> external_effects_pure()
+        } else { external_effects_pure() };
+        fs = if def_raw >= 0 {
+          input.spec.def_facts.get(def_raw) else #notFound -> fact_summary_empty()
+        } else { fact_summary_empty() };
+        is_cs = def_raw >= 0 && cand.decl_meta.cryptosafe_defs.contains(def_raw);
+        is_san = def_raw >= 0 && cand.decl_meta.sanitizer_defs.contains(def_raw);
+        fuel = if def_raw >= 0 {
+          match input.fuel_limits.get(def_raw) { #notFound -> #none, lim -> lim }
+        } else { #none };
+        hash_canonical_facts(eff, fs, is_cs, is_san, fuel, interner)
+      },
+      #cloneRole(ci) -> match input.spec.specs[ci] {
+        #outOfBounds -> digest_zero(),
+        oc -> {
+          is_cs = cand.decl_meta.cryptosafe_defs.contains(oc.def.raw);
+          is_san = cand.decl_meta.sanitizer_defs.contains(oc.def.raw);
+          fuel = match input.fuel_limits.get(oc.def.raw) { #notFound -> #none, lim -> lim };
+          hash_canonical_facts(oc.effects, oc.facts, is_cs, is_san, fuel, interner)
+        },
+      },
+    };
+    out' = out.push(d);
+  }.out
+}
+
+/// Hashes one SCC member's canonical facts + callee edge tags (`0x75`, `0x76`=self, `0x77`=peer, `0x78`=ext).
+local hash_member_canonical_facts(
+  ui: int,
+  local_f: Digest,
+  group_digest: Digest | #none,
+  dataflow_digest: Digest | #none,
+  edges: [FuncId],
+  scc_stamp: [int],
+  cur_stamp: int,
+  scc_ranks: [int],
+  canon_hashes: [CanonicalSpecHash],
+) -> Digest {
+  h0 = hasher_new(#zir).write_tag(0x75).write_digest(local_f);
+  h1 = match group_digest {
+    #none -> h0.write_option(false, hh -> hh),
+    gd -> h0.write_option(true, hh -> hh.write_digest(gd)),
+  };
+  h2 = match dataflow_digest {
+    #none -> h1.write_option(false, hh -> hh),
+    dd -> h1.write_option(true, hh -> hh.write_digest(dd)),
+  };
+  h3 = h2.write_u64(edges.len);
+  hf = loop i {
+    initial .h = h3;
+    while i < edges.len;
+    ci = get_int(edges, i, -1);
+    h' = if ci == ui { h.write_tag(0x76) } else if get_int(scc_stamp, ci, -1) == cur_stamp {
+      h.write_tag(0x77).write_u32(get_int(scc_ranks, ci, 0))
+    } else {
+      ch = canon_hashes[ci] else #outOfBounds -> CanonicalSpecHash(digest: digest_zero());
+      h.write_tag(0x78).write_digest(ch.digest)
+    };
+  }.h;
+  hf.finish
+}
+
+/// Hashes sorted SCC member signatures into `TAG_SCC_GROUP` (`0x74`).
+local hash_scc_group(ranked: [RankedMember]) -> Digest {
+  h0 = hasher_new(#zir).write_tag(0x74).write_u64(ranked.len);
+  hf = loop i {
+    initial .h = h0;
+    while i < ranked.len;
+    h' = match ranked[i] {
+      #outOfBounds -> h,
+      m -> h.write_digest(m.alpha).write_digest(m.local_f).write_digest(m.key_d),
+    };
+  }.h;
+  hf.finish
+}
+
+/// Assigns canonical 1-WL ranks to sorted [ranked0] members, returning
+/// `(updated_ranked, scc_ranks, distinct)`.
+local assign_scc_ranks(ranked0: [RankedMember], scc_ranks0: [int]) -> ([RankedMember], [int], int) {
+  z = digest_zero();
+  def_r = RankedMember(old_rank: 0, alpha: z, local_f: z, key_d: z, df: #none, ui: 0);
+  res = loop i {
+    initial .out: [RankedMember] = [];
+    initial .sr = scc_ranks0;
+    initial has_prev = false;
+    initial prev_r = def_r;
+    initial cur_rank = 0;
+    initial .distinct = 0;
+    while i < ranked0.len;
+    m = ranked0[i] else #outOfBounds -> def_r;
+    same = has_prev
+      && m.old_rank == prev_r.old_rank
+      && digest_cmp(m.alpha, prev_r.alpha) == 0
+      && digest_cmp(m.local_f, prev_r.local_f) == 0
+      && digest_cmp(m.key_d, prev_r.key_d) == 0;
+    rk = if same { cur_rank } else {
+      next_r = if has_prev then cur_rank + 1 else 0;
+      cur_rank' = next_r;
+      distinct' = distinct + 1;
+      has_prev' = true;
+      prev_r' = m;
+      next_r
+    };
+    out' = out.push(m with { old_rank = rk });
+    sr' = dsid.set_int(sr, m.ui, rk);
+  };
+  (res.out, res.sr, res.distinct)
+}
+
+/// Checks whether component [comp] is recursive (multi-node or self-loop in [call_graph]).
+local scc_is_recursive(comp: [dsid.NodeId], call_graph: DiGraph) -> bool {
+  if comp.len > 1 { true } else if comp.len != 1 { false } else {
+    u0 = comp[0] else #outOfBounds -> dsid.node_id(0);
+    succs = digraph_successors(call_graph, u0);
+    loop k {
+      initial .hit = false;
+      while k < succs.len && !hit;
+      if (succs[k] else #outOfBounds -> dsid.node_id(-1)).raw == u0.raw {
+        hit' = true;
+      };
+    }.hit
+  }
+}
+
+/// Builds initial [RankedMember] list for one component [comp].
+local build_scc_ranked_members(
+  module: ZirModule,
+  topo: ModuleTopoDeps,
+  interner: StringInterner,
+  alpha_digests: int ->? Digest,
+  local_facts: [Digest],
+  call_edges: [[FuncId]],
+  comp: [dsid.NodeId],
+  st1: [int],
+  cur_st: int,
+  ranks: [int],
+  chs: [CanonicalSpecHash],
+) -> [RankedMember] {
+  z = digest_zero();
+  loop k {
+    initial .out: [RankedMember] = [];
+    while k < comp.len;
+    ui = (comp[k] else #outOfBounds -> dsid.node_id(0)).raw;
+    alpha = alpha_digests.get(ui) else #notFound -> z;
+    lf = local_facts[ui] else #outOfBounds -> z;
+    ea: [FuncId] = [];
+    es = call_edges[ui] else #outOfBounds -> ea;
+    df: Digest | #none = if es.len >= 2 {
+      hash_callee_bound_dataflow(
+        DataflowHashCtx(
+          module:,
+          topo:,
+          interner:,
+          caller_idx: ui,
+          scc_stamp: st1,
+          cur_stamp: cur_st,
+          scc_ranks: ranks,
+          canon_hashes: chs,
+        ),
+        ui,
+      )
+    } else { #none };
+    kd = hash_member_canonical_facts(ui, lf, #none, df, es, st1, cur_st, ranks, chs);
+    out' = out.push(RankedMember(old_rank: 0, alpha:, local_f: lf, key_d: kd, df:, ui:));
+  }.out
+}
+
+/// Solves canonical `(CanonicalSpecHash, fact_digest)` for every candidate function SCC in reverse topo
+/// order.
+local solve_scc_canonical_hashes(
+  module: ZirModule,
+  interner: StringInterner,
+  alpha_digests: int ->? Digest,
+  local_facts: [Digest],
+  call_graph: DiGraph,
+  call_edges: [[FuncId]],
+  components: [[dsid.NodeId]],
+) -> ([CanonicalSpecHash], [Digest]) {
+  n = local_facts.len;
+  z = digest_zero();
+  init = loop _i {
+    initial .chs: [CanonicalSpecHash] = [];
+    initial .fds: [Digest] = [];
+    while _i < n;
+    chs' = chs.push(CanonicalSpecHash(digest: z));
+    fds' = fds.push(z);
+  };
+  topo = module_topo_deps_build(module);
+  res = loop scc_idx {
+    initial .chs = init.chs;
+    initial .fds = init.fds;
+    initial stamp = dsid.fill_ints(n, 0);
+    initial ranks = dsid.fill_ints(n, 0);
+    while scc_idx < components.len;
+    cur_st = scc_idx + 1;
+    empty_c: [dsid.NodeId] = [];
+    comp = components[scc_idx] else #outOfBounds -> empty_c;
+    st1 = loop k {
+      initial .s = stamp;
+      while k < comp.len;
+      u = (comp[k] else #outOfBounds -> dsid.node_id(0)).raw;
+      s' = dsid.set_int(s, u, cur_st);
+    }.s;
+    raw_ranked = build_scc_ranked_members(
+      module,
+      topo,
+      interner,
+      alpha_digests,
+      local_facts,
+      call_edges,
+      comp,
+      st1,
+      cur_st,
+      ranks,
+      chs,
+    );
+    (ranked1, ranks1, _) = assign_scc_ranks(sort_ranked_members(raw_ranked), ranks);
+    gdig: Digest | #none = if scc_is_recursive(comp, call_graph) then hash_scc_group(ranked1) else #none;
+    upd = loop k {
+      initial .cc = chs;
+      initial .ff = fds;
+      while k < ranked1.len;
+      (cc', ff') = match ranked1[k] {
+        #outOfBounds -> (cc, ff),
+        m -> {
+          ea: [FuncId] = [];
+          es = call_edges[m.ui] else #outOfBounds -> ea;
+          cf = match gdig {
+            #none -> m.key_d,
+            _ -> hash_member_canonical_facts(m.ui, m.local_f, gdig, m.df, es, st1, cur_st, ranks1, cc),
+          };
+          in_b = m.ui >= 0 && m.ui < ff.len;
+          ff1: [Digest] = if in_b then (ff.set(m.ui, cf) else #outOfBounds -> []) else ff;
+          ch_m = compute_canonical_spec_hash(m.alpha, cf);
+          cc1: [CanonicalSpecHash] = if in_b then (cc.set(m.ui, ch_m) else #outOfBounds -> []) else cc;
+          (cc1, ff1)
+        },
+      };
+    };
+    stamp' = st1;
+    ranks' = ranks1;
+    chs' = upd.cc;
+    fds' = upd.ff;
+  };
+  (res.chs, res.fds)
+}
+
+/// Computes the complete Level-2 [DedupPlan] for Pass-1 candidate [cand] in `O(V + E)` time.
+///
+/// Mirrors `crates/zed-stage/src/spec_dedup/hash.rs::compute_dedup_plan`.
+compute_dedup_plan(input: SpecDedupInput, cand: CandidateOutput, interner: StringInterner) -> #ok(DedupPlan)
+  | #err(StageError) {
+  match alpha_hash_funcs(cand.module, interner) {
+    #err(e) -> #err(#invalidZir(e)),
+    alpha_digests -> {
+      f_count = cand.module.funcs.len;
+      roles = build_cand_roles(input, cand, f_count);
+      (call_graph, call_edges) = build_cand_call_graph(cand.module);
+      sccs = tarjan_scc(call_graph);
+      local_facts = compute_local_facts(input, cand, roles, interner);
+      (canon_hashes, fact_digests) = solve_scc_canonical_hashes(
+        cand.module,
+        interner,
+        alpha_digests,
+        local_facts,
+        call_graph,
+        call_edges,
+        sccs.components,
+      );
+      #ok(assemble_dedup_plan(input, cand, roles, sccs.components, canon_hashes, fact_digests))
+    },
+  }
+}

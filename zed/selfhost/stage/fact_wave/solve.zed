@@ -1,0 +1,265 @@
+//! Quiescent barrier-blocked dirty-node fact-wave orchestrator and zero-overhead fast-path bypass
+//! (`design/05-02 §2.10(5)`).
+//!
+//! Mirrors: crates/zed-stage/src/fact_wave/solve.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id as dsid;
+
+import intern.interner.{StringInterner};
+
+import zir.arr.{get_int};
+
+import stage.fact_wave.{
+  FactWaveError,
+  FactWaveInput,
+  FactWaveReport,
+  GuardDecisionRec,
+  SettledSpecFacts,
+  compute_wave_digest,
+  hash_settled_facts,
+};
+
+import stage.fact_wave.dag_wave.{run_single_quiescent_wave};
+
+import stage.fact_wave.dag_wave_guards.{
+  NormalizedWave,
+  WaveBudget,
+  evaluate_pending_guards,
+  wave_budget_new,
+  wave_budget_tick,
+  wave_seed_fallback,
+};
+
+import stage.fact_wave.solve_norm.{assemble_wave_graph, normalize_wave_input};
+
+import stage.p2_core.check_types.{FactSummary, fact_summary_empty};
+
+import stage.p2_core.limits.{StageLimits};
+
+/// Zero-overhead fast path when there are zero PE barriers, zero guards, and zero live edges.
+local build_fast_path_report(
+  norm: NormalizedWave,
+  upstream_pruned_edges: int,
+  interner: StringInterner,
+  budget0: WaveBudget,
+) -> #ok(FactWaveReport) | #err(FactWaveError) {
+  res = loop i {
+    initial .settled: [SettledSpecFacts] = [];
+    initial .b = budget0;
+    initial .err: FactWaveError | #none = #none;
+    while i < norm.seeds.len && match err { #none -> true, _ -> false };
+    match wave_budget_tick(b, 1) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(b1) -> {
+        b' = b1;
+        seed = norm.seeds[i] else #outOfBounds -> wave_seed_fallback();
+        f = if seed.clears_taints then seed.local_facts with { taints = [] } else seed.local_facts;
+        dig = hash_settled_facts(
+          seed.id,
+          seed.canonical_hash,
+          f,
+          seed.is_cryptosafe,
+          seed.clears_taints,
+          interner,
+        );
+        settled' = settled.push(
+          SettledSpecFacts(
+            id: seed.id,
+            canonical_hash: seed.canonical_hash,
+            local_fact_digest: seed.local_fact_digest,
+            effects: f.effects,
+            facts: f,
+            settled_digest: dig,
+            scc_rank: 0,
+          ),
+        );
+      },
+    };
+  };
+  match res.err {
+    #none -> #ok(
+      FactWaveReport(
+        settled: res.settled,
+        index_by_id: norm.idx_by_id,
+        waves_run: 0,
+        pe_barriers_drained: 0,
+        iterable_sccs_solved: 0,
+        nodes_propagated: 0,
+        pruned_edges_severed: upstream_pruned_edges,
+        guard_decisions: [],
+        zero_overhead_fast_path: true,
+        barrier_quiescence_verified: true,
+        wave_digest: compute_wave_digest(res.settled),
+      ),
+    ),
+    e -> #err(e),
+  }
+}
+
+/// Builds the final [FactWaveReport] from settled facts and accumulated wave totals.
+local build_settled_wave_report(
+  norm: NormalizedWave,
+  last_facts: [FactSummary],
+  last_ranks: [int],
+  waves: int,
+  barriers: int,
+  sccs: int,
+  props: int,
+  pruned: int,
+  gdecs: [GuardDecisionRec],
+  q_ok: bool,
+  interner: StringInterner,
+) -> FactWaveReport {
+  settled = loop i {
+    initial .out: [SettledSpecFacts] = [];
+    while i < norm.seeds.len;
+    seed = norm.seeds[i] else #outOfBounds -> wave_seed_fallback();
+    raw_f = last_facts[i] else #outOfBounds -> fact_summary_empty();
+    f = if seed.clears_taints then raw_f with { taints = [] } else raw_f;
+    dig = hash_settled_facts(
+      seed.id,
+      seed.canonical_hash,
+      f,
+      seed.is_cryptosafe,
+      seed.clears_taints,
+      interner,
+    );
+    out' = out.push(
+      SettledSpecFacts(
+        id: seed.id,
+        canonical_hash: seed.canonical_hash,
+        local_fact_digest: seed.local_fact_digest,
+        effects: f.effects,
+        facts: f,
+        settled_digest: dig,
+        scc_rank: get_int(last_ranks, i, 0),
+      ),
+    );
+  }.out;
+  FactWaveReport(
+    settled:,
+    index_by_id: norm.idx_by_id,
+    waves_run: waves,
+    pe_barriers_drained: barriers,
+    iterable_sccs_solved: sccs,
+    nodes_propagated: props,
+    pruned_edges_severed: pruned,
+    guard_decisions: gdecs,
+    zero_overhead_fast_path: false,
+    barrier_quiescence_verified: q_ok,
+    wave_digest: compute_wave_digest(settled),
+  )
+}
+
+/// Runs monotone dirty-node waves until no pending guard flips.
+local run_multi_wave_loop(
+  norm: NormalizedWave,
+  upstream_pruned: int,
+  interner: StringInterner,
+  budget0: WaveBudget,
+) -> #ok(FactWaveReport) | #err(FactWaveError) {
+  res = loop {
+    initial gs = dsid.fill_ints(norm.guards.len, -1);
+    initial .waves = 0;
+    initial .barriers = 0;
+    initial .sccs = 0;
+    initial .props = 0;
+    initial .pruned = upstream_pruned;
+    initial .gdecs: [GuardDecisionRec] = [];
+    initial .q_ok = true;
+    initial .last_facts: [FactSummary] = [];
+    initial .last_ranks: [int] = [];
+    initial .b = budget0;
+    initial done = false;
+    initial .err: FactWaveError | #none = #none;
+    while !done && match err { #none -> true, _ -> false };
+    waves' = waves + 1;
+    match wave_budget_tick(b, 1) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(b1) -> match assemble_wave_graph(norm, gs, b1) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok((lf, cs, b2)) -> match run_single_quiescent_wave(norm, lf, cs, b2) {
+          #err(e) -> {
+            err' = e;
+          },
+          #ok(sw) -> {
+            last_facts' = sw.settled;
+            last_ranks' = sw.scc_ranks;
+            barriers' = barriers + sw.stats.barriers_drained;
+            sccs' = sccs + sw.stats.sccs_solved;
+            props' = props + sw.stats.nodes_propagated;
+            q_ok' = q_ok && sw.stats.quiescence_ok;
+            match evaluate_pending_guards(norm, cs, sw.settled, gs, gdecs, pruned, sw.budget) {
+              #err(e) -> {
+                err' = e;
+              },
+              #ok(eg) -> {
+                gs' = eg.guard_state;
+                gdecs' = eg.guard_decisions;
+                pruned' = eg.pruned_edges_severed;
+                b' = eg.budget;
+                if !eg.any_changed {
+                  done' = true;
+                };
+              },
+            };
+          },
+        },
+      },
+    };
+  };
+  match res.err {
+    #none -> #ok(
+      build_settled_wave_report(
+        norm,
+        res.last_facts,
+        res.last_ranks,
+        res.waves,
+        res.barriers,
+        res.sccs,
+        res.props,
+        res.pruned,
+        res.gdecs,
+        res.q_ok,
+        interner,
+      ),
+    ),
+    e -> #err(e),
+  }
+}
+
+/// Executes quiescent dirty-node fact-wave propagation behind `PeOutcome` barriers in `CompileDag` until
+/// global fixpoint (`O(V + E)` per wave).
+///
+/// Mirrors `crates/zed-stage/src/fact_wave/solve.rs::run_fact_waves`.
+run_fact_waves(input: FactWaveInput, interner: StringInterner, limits: StageLimits) -> #ok(FactWaveReport)
+  | #err(FactWaveError) {
+  match normalize_wave_input(input, wave_budget_new(limits)) {
+    #err(e) -> #err(e),
+    #ok((norm, b0)) -> if norm.seeds.len == 0 {
+      #ok(
+        FactWaveReport(
+          settled: [],
+          index_by_id: Map(),
+          waves_run: 0,
+          pe_barriers_drained: 0,
+          iterable_sccs_solved: 0,
+          nodes_propagated: 0,
+          pruned_edges_severed: input.upstream_pruned_edges,
+          guard_decisions: [],
+          zero_overhead_fast_path: true,
+          barrier_quiescence_verified: true,
+          wave_digest: compute_wave_digest([]),
+        ),
+      )
+    } else if !norm.has_pe_barriers && norm.guards.len == 0 && input.live_edges.len == 0 {
+      build_fast_path_report(norm, input.upstream_pruned_edges, interner, b0)
+    } else { run_multi_wave_loop(norm, input.upstream_pruned_edges, interner, b0) },
+  }
+}

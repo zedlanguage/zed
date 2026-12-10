@@ -1,0 +1,256 @@
+//! Single-wave [CompileDag] + `PeBarrierScheduler` execution and callee-first SCC fact propagation
+//! (`design/05-02 §2.10(5)`).
+//!
+//! Mirrors: crates/zed-stage/src/fact_wave/dag_wave.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id as dsid;
+
+import zir.arr.{get_int};
+
+import stage.fact_wave.{FactWaveError};
+
+import stage.fact_wave.dag_wave_guards.{NormalizedWave, WaveBudget, wave_budget_tick, wave_seed_fallback};
+
+import stage.fact_wave.scc_linear.{solve_dirty_subgraph_sccs, solve_scc_facts_linear};
+
+import stage.p2_core.check_types.{FactSummary, fact_summary_empty, fact_summary_join};
+
+import stage.p2_core.dag_types.{
+  CompileDag,
+  CompileNodeId,
+  PeSpecializeNode,
+  compile_dag_add_edge,
+  compile_dag_add_node,
+  compile_dag_new,
+};
+
+import stage.pe_barrier.{pe_barrier_run, pe_barrier_scheduler_new};
+
+/// Single-wave execution statistics confirming barrier quiescence (`quiescence_ok == true`).
+struct SingleWaveStats { barriers_drained: int, sccs_solved: int, nodes_propagated: int, quiescence_ok: bool }
+
+/// Output of one quiescent fact-wave pass.
+struct SingleWaveOut { settled: [FactSummary], scc_ranks: [int], stats: SingleWaveStats, budget: WaveBudget }
+
+/// Replaces slot [idx] in `[FactSummary]` with `RC=1` in-place reuse.
+local set_fact_slot(xs: [FactSummary], idx: int, val: FactSummary) -> [FactSummary] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Executes one quiescent barrier-blocked fact wave over `(norm, local_facts, callees)` using `CompileDag` +
+/// `PeBarrierScheduler` (`design/05-02 §2.10(5)`).
+///
+/// Mirrors `run_single_quiescent_wave`.
+run_single_quiescent_wave(
+  norm: NormalizedWave,
+  local_facts: [FactSummary],
+  callees: [[int]],
+  budget0: WaveBudget,
+) -> #ok(SingleWaveOut) | #err(FactWaveError) {
+  n = norm.seeds.len;
+  built = loop i {
+    initial .dag = compile_dag_new();
+    initial .fact_nodes: [CompileNodeId] = [];
+    initial .pe_count = 0;
+    initial .b = budget0;
+    initial .err: FactWaveError | #none = #none;
+    while i < n && match err { #none -> true, _ -> false };
+    match wave_budget_tick(b, 1) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(b1) -> {
+        b' = b1;
+        seed = norm.seeds[i] else #outOfBounds -> wave_seed_fallback();
+        (d1, f_node) = compile_dag_add_node(dag, #effects(i), "facts", seed.span);
+        fact_nodes' = fact_nodes.push(f_node);
+        if seed.has_pe_barrier {
+          (d2, pe_node) = compile_dag_add_node(
+            d1,
+            #peSpecialize(PeSpecializeNode(def: seed.source_def, spec_key: seed.canonical_hash.digest)),
+            "pe",
+            seed.span,
+          );
+          dag' = compile_dag_add_edge(d2, pe_node, f_node, #peOutcome);
+          pe_count' = pe_count + 1;
+        } else {
+          dag' = d1;
+        };
+      },
+    };
+  };
+  match built.err {
+    #none -> finish_single_wave(
+      norm,
+      local_facts,
+      callees,
+      built.dag,
+      built.fact_nodes,
+      built.pe_count,
+      built.b,
+    ),
+    e -> #err(e),
+  }
+}
+
+/// Wires call edges onto [dag0], runs `PeBarrierScheduler` to verify `pe_dirty_preds == 0` quiescence, and
+/// solves every `Iterable` fact SCC in callee-first topological order.
+local finish_single_wave(
+  norm: NormalizedWave,
+  local_facts: [FactSummary],
+  callees: [[int]],
+  dag0: CompileDag,
+  fact_nodes: [CompileNodeId],
+  pe_count: int,
+  budget0: WaveBudget,
+) -> #ok(SingleWaveOut) | #err(FactWaveError) {
+  n = norm.seeds.len;
+  wired = loop caller {
+    initial .dag = dag0;
+    initial .b = budget0;
+    initial .err: FactWaveError | #none = #none;
+    while caller < callees.len && match err { #none -> true, _ -> false };
+    empty_a: [int] = [];
+    adj = callees[caller] else #outOfBounds -> empty_a;
+    inner = loop k {
+      initial .d = dag;
+      initial .bb = b;
+      initial .ee: FactWaveError | #none = #none;
+      while k < adj.len && match ee { #none -> true, _ -> false };
+      match wave_budget_tick(bb, 1) {
+        #err(e) -> {
+          ee' = e;
+        },
+        #ok(b1) -> {
+          bb' = b1;
+          callee = get_int(adj, k, 0);
+          fn_callee = fact_nodes[callee] else #outOfBounds -> CompileNodeId(raw: 0);
+          fn_caller = fact_nodes[caller] else #outOfBounds -> CompileNodeId(raw: 0);
+          d' = compile_dag_add_edge(d, fn_callee, fn_caller, #hardDep);
+        },
+      };
+    };
+    dag' = inner.d;
+    b' = inner.bb;
+    err' = inner.ee;
+  };
+  match wired.err {
+    #none -> {
+      sched0 = pe_barrier_scheduler_new(wired.dag);
+      (_fin_sched, metrics) = pe_barrier_run(
+        sched0,
+        wired.dag,
+        (_d, _id) -> #settledDynamic,
+        (_d, _id) -> #residualized,
+        (_d, _ms, _wto) -> true,
+      );
+      quiescence_ok = metrics.max_check_executions <= 1 && metrics.refused_cycles.len == 0;
+      (settled, scc_ranks, scc_count) = solve_wave_facts_topo(norm, local_facts, callees);
+      stats = SingleWaveStats(
+        barriers_drained: pe_count,
+        sccs_solved: scc_count,
+        nodes_propagated: n,
+        quiescence_ok:,
+      );
+      #ok(SingleWaveOut(settled:, scc_ranks:, stats:, budget: wired.b))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Solves one condensed SCC [comp] in callee-first order and writes results into `(st0, ranks0)`.
+local solve_one_wave_scc(
+  norm: NormalizedWave,
+  local_facts: [FactSummary],
+  callees: [[int]],
+  comp: [int],
+  ci: int,
+  st0: [FactSummary],
+  ranks0: [int],
+) -> ([FactSummary], [int]) {
+  idx_loc = loop j {
+    initial .m: Map(int, int) = Map();
+    while j < comp.len;
+    m' = m.set(get_int(comp, j, 0), j);
+  }.m;
+  prep = loop j {
+    initial .locs: [FactSummary] = [];
+    initial .clears: [bool] = [];
+    initial .intra: [[int]] = [];
+    initial .exts: [FactSummary] = [];
+    while j < comp.len;
+    m = get_int(comp, j, 0);
+    locs' = locs.push(local_facts[m] else #outOfBounds -> fact_summary_empty());
+    seed = norm.seeds[m] else #outOfBounds -> wave_seed_fallback();
+    clears' = clears.push(seed.clears_taints);
+    empty_a: [int] = [];
+    adj = callees[m] else #outOfBounds -> empty_a;
+    split = loop r {
+      initial .in_c: [int] = [];
+      initial .ext_f = fact_summary_empty();
+      while r < adj.len;
+      c_idx = get_int(adj, r, 0);
+      match idx_loc.get(c_idx) {
+        #notFound -> {
+          ext_f' = fact_summary_join(ext_f, st0[c_idx] else #outOfBounds -> fact_summary_empty());
+        },
+        cl -> {
+          in_c' = in_c.push(cl);
+        },
+      };
+    };
+    intra' = intra.push(split.in_c);
+    exts' = exts.push(split.ext_f);
+  };
+  comp_facts = solve_scc_facts_linear(prep.locs, prep.clears, prep.intra, prep.exts);
+  upd = loop j {
+    initial .cur_st = st0;
+    initial .cur_r = ranks0;
+    while j < comp.len;
+    m = get_int(comp, j, 0);
+    f = comp_facts[j] else #outOfBounds -> fact_summary_empty();
+    cur_st' = set_fact_slot(cur_st, m, f);
+    cur_r' = dsid.set_int(cur_r, m, ci);
+  };
+  (upd.cur_st, upd.cur_r)
+}
+
+/// Solves all SCCs of `callees` in callee-first topological order via `solve_scc_facts_linear`.
+local solve_wave_facts_topo(norm: NormalizedWave, local_facts: [FactSummary], callees: [[int]]) -> (
+  [FactSummary],
+  [int],
+  int,
+) {
+  n = norm.seeds.len;
+  gb = loop caller {
+    initial .b = digraph_builder_with_nodes(n);
+    while caller < n;
+    empty_a: [int] = [];
+    adj = callees[caller] else #outOfBounds -> empty_a;
+    b' = loop k {
+      initial .cur = b;
+      while k < adj.len;
+      callee = get_int(adj, k, 0);
+      cur' = digraph_builder_add_edge(cur, dsid.node_id(callee), dsid.node_id(caller));
+    }.cur;
+  }.b;
+  dec = solve_dirty_subgraph_sccs(digraph_builder_build(gb));
+  init_settled = loop _i {
+    initial .out: [FactSummary] = [];
+    while _i < n;
+    out' = out.push(fact_summary_empty());
+  }.out;
+  solved = loop ci {
+    initial .st = init_settled;
+    initial .ranks = dsid.fill_ints(n, 0);
+    while ci < dec.comps.len;
+    empty_c: [int] = [];
+    comp = dec.comps[ci] else #outOfBounds -> empty_c;
+    (st1, r1) = solve_one_wave_scc(norm, local_facts, callees, comp, ci, st, ranks);
+    st' = st1;
+    ranks' = r1;
+  };
+  (solved.st, solved.ranks, dec.comps.len)
+}

@@ -1,0 +1,397 @@
+//! Metered, memoized direct-call constant folding (`fold_direct_pure_call`) for `ResidualZir`.
+//!
+//! Mirrors: crates/zed-stage/src/residual_fold.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir.{ZirModule, zir_const_val, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal};
+
+import stage.eval_cache.{hash_const_val};
+
+import stage.eval_ops.{const_val_mem_bytes, eval_zir_prim_const};
+
+import stage.residual_fold_eval.{
+  FoldCache,
+  ResidualBudget,
+  fold_cache_topo_vec,
+  residual_budget_can_fit,
+  residual_budget_charge_val,
+  residual_budget_max_pow_bits,
+  residual_budget_release_bytes,
+  residual_budget_tick,
+};
+
+/// Computes canonical `Domain::Value` (`tag = 0x46`) call memoization key for `(fid, args)`.
+local call_memo_key(fid: FuncId, args: [ConstVal], interner: StringInterner) -> Utf8String {
+  h0 = hasher_new(#value).write_tag(0x46).write_u32(fid).write_u64(args.len);
+  hf = loop i {
+    initial .h = h0;
+    while i < args.len;
+    a = args[i] else #outOfBounds -> #unit;
+    h' = hash_const_val(h, a, interner);
+  }.h;
+  hf.finish.to_hex
+}
+
+/// Active evaluation frame on the iterative call-folding stack.
+local struct FoldEvalFrame {
+  region: RegionId,
+  nodes: [NodeId],
+  cursor: int,
+  locals: Map(int, ConstVal),
+  frame_bytes: int,
+  target_out: int,
+  memo_key: Utf8String,
+}
+
+/// Looks up [vid] from top-down active [FoldEvalFrame] stack.
+local lookup_in_frames(stack: [FoldEvalFrame], vid: ValueId) -> ConstVal | #none {
+  loop {
+    initial idx = stack.len - 1;
+    initial .found: ConstVal | #none = #none;
+    while idx >= 0 && match found { #none -> true, _ -> false };
+    found' = match stack[idx] {
+      #outOfBounds -> #none,
+      fr -> match fr.locals.get(vid) { #notFound -> #none, v -> v },
+    };
+    idx' = idx - 1;
+  }.found
+}
+
+/// Creates a [FoldEvalFrame] binding [param_vals] to `region.params`.
+local make_region_frame(
+  module: ZirModule,
+  cache0: FoldCache,
+  budget0: ResidualBudget,
+  rid: RegionId,
+  param_vals: [ConstVal],
+  target_out: int,
+  memo_key: Utf8String,
+) -> (FoldCache, ResidualBudget, FoldEvalFrame | #none) {
+  match module.regions[rid] {
+    #outOfBounds -> (cache0, budget0, #none),
+    reg -> if reg.params.len != param_vals.len { (cache0, budget0, #none) } else {
+      (cache1, nodes) = fold_cache_topo_vec(cache0, module, rid);
+      bound = loop i {
+        initial .locs: Map(int, ConstVal) = Map();
+        initial .fbytes = 0;
+        initial .b = budget0;
+        initial .ok = true;
+        while i < reg.params.len && ok;
+        pv = get_int(reg.params, i, -1);
+        val = param_vals[i] else #outOfBounds -> #unit;
+        (b1, fit) = residual_budget_charge_val(b, val);
+        if !fit {
+          ok' = false;
+        } else {
+          b' = b1;
+          fbytes' = fbytes + const_val_mem_bytes(val);
+          locs' = locs.set(pv, val);
+        };
+      };
+      if !bound.ok { (cache1, residual_budget_release_bytes(bound.b, bound.fbytes), #none) } else {
+        (
+          cache1,
+          bound.b,
+          FoldEvalFrame(
+            region: rid,
+            nodes:,
+            cursor: 0,
+            locals: bound.locs,
+            frame_bytes: bound.fbytes,
+            target_out:,
+            memo_key:,
+          ),
+        )
+      }
+    },
+  }
+}
+
+/// Inserts `(out_vid, val)` into the top frame of [stack] if budget allows.
+local insert_top_frame_val(
+  stack: [FoldEvalFrame],
+  out_vid: ValueId,
+  val: ConstVal,
+  budget0: ResidualBudget,
+) -> ([FoldEvalFrame], ResidualBudget, bool) {
+  if stack.len == 0 { (stack, budget0, false) } else {
+    (b1, fit) = residual_budget_charge_val(budget0, val);
+    if !fit { (stack, budget0, false) } else {
+      top_i = stack.len - 1;
+      match stack[top_i] {
+        #outOfBounds -> (stack, budget0, false),
+        top -> {
+          top1 = top with {
+            locals = top.locals.set(out_vid, val),
+            frame_bytes = top.frame_bytes + const_val_mem_bytes(val),
+          };
+          (stack.set(top_i, top1) else #outOfBounds -> [], b1, true)
+        },
+      }
+    }
+  }
+}
+
+/// Steps a direct call node inside `fold_direct_pure_call`.
+local step_fold_direct_call(
+  module: ZirModule,
+  settled_fn_consts: Map(int, ConstVal),
+  func_is_pure: [bool],
+  interner: StringInterner,
+  callee: FuncId,
+  ins: [ValueId],
+  outs: [ValueId],
+  cache0: FoldCache,
+  budget0: ResidualBudget,
+  stack0: [FoldEvalFrame],
+) -> (FoldCache, ResidualBudget, [FoldEvalFrame], bool) {
+  if outs.len != 1 || !get_bool(func_is_pure, callee, false) {
+    (cache0, budget0, stack0, false)
+  } else if ins.len == 0 && settled_fn_consts.contains(callee) {
+    cv = settled_fn_consts.get(callee) else #notFound -> #unit;
+    (st1, b1, ok) = insert_top_frame_val(stack0, get_int(outs, 0, -1), cv, budget0);
+    (cache0, b1, st1, ok)
+  } else {
+    collected = loop i {
+      initial .vals: [ConstVal] = [];
+      initial .ok = true;
+      while i < ins.len && ok;
+      match lookup_in_frames(stack0, get_int(ins, i, -1)) {
+        #none -> {
+          ok' = false;
+        },
+        v -> {
+          vals' = vals.push(v);
+        },
+      };
+    };
+    if !collected.ok { (cache0, budget0, stack0, false) } else {
+      ck = call_memo_key(callee, collected.vals, interner);
+      match cache0.calls.get(ck) {
+        #notFound -> {
+          c_body = match module.funcs[callee] { #outOfBounds -> -1, f -> f.body };
+          (c1, b1, fr_opt) = make_region_frame(
+            module,
+            cache0,
+            budget0,
+            c_body,
+            collected.vals,
+            get_int(outs, 0, -1),
+            ck,
+          );
+          match fr_opt { #none -> (c1, b1, stack0, false), sub -> (c1, b1, stack0.push(sub), true) }
+        },
+        cached -> {
+          (st1, b1, ok) = insert_top_frame_val(stack0, get_int(outs, 0, -1), cached, budget0);
+          (cache0, b1, st1, ok)
+        },
+      }
+    }
+  }
+}
+
+/// Steps one node [nid] inside the top frame of [stack0] during direct ZIR call folding.
+local step_fold_node(
+  module: ZirModule,
+  settled_fn_consts: Map(int, ConstVal),
+  func_is_pure: [bool],
+  interner: StringInterner,
+  cur_region: RegionId,
+  nid: NodeId,
+  cache0: FoldCache,
+  budget0: ResidualBudget,
+  stack0: [FoldEvalFrame],
+) -> (FoldCache, ResidualBudget, [FoldEvalFrame], bool) {
+  match module.nodes[nid] {
+    #outOfBounds -> (cache0, budget0, stack0, false),
+    nd -> {
+      ins = match zir_node_inputs(module, nid) { #none -> [], #some(xs) -> xs };
+      outs = match zir_node_outputs(module, nid) { #none -> [], #some(xs) -> xs };
+      match nd.kind {
+        #returnNode -> (cache0, budget0, stack0, true),
+        #constVal(cid) -> match zir_const_val(module, cid) {
+          #none -> (cache0, budget0, stack0, false),
+          #some(cv) -> if outs.len == 0 { (cache0, budget0, stack0, false) } else {
+            (st1, b1, ok) = insert_top_frame_val(stack0, get_int(outs, 0, -1), cv, budget0);
+            (cache0, b1, st1, ok)
+          },
+        },
+        #loadParam(idx) -> {
+          pvid = match module.regions[cur_region] { #outOfBounds -> -1, r -> get_int(r.params, idx, -1) };
+          match lookup_in_frames(stack0, pvid) {
+            #none -> (cache0, budget0, stack0, false),
+            v -> if outs.len == 0 { (cache0, budget0, stack0, false) } else {
+              (st1, b1, ok) = insert_top_frame_val(stack0, get_int(outs, 0, -1), v, budget0);
+              (cache0, b1, st1, ok)
+            },
+          }
+        },
+        #prim(op) -> {
+          max_b = residual_budget_max_pow_bits(budget0);
+          match eval_zir_prim_const(op, ins, v -> lookup_in_frames(stack0, v), max_b) {
+            #none -> (cache0, budget0, stack0, false),
+            v -> if outs.len == 0 { (cache0, budget0, stack0, false) } else {
+              (st1, b1, ok) = insert_top_frame_val(stack0, get_int(outs, 0, -1), v, budget0);
+              (cache0, b1, st1, ok)
+            },
+          }
+        },
+        #apply(#direct(callee)) -> step_fold_direct_call(
+          module,
+          settled_fn_consts,
+          func_is_pure,
+          interner,
+          callee,
+          ins,
+          outs,
+          cache0,
+          budget0,
+          stack0,
+        ),
+        _ -> (cache0, budget0, stack0, false),
+      }
+    },
+  }
+}
+
+/// Completes a finished frame [popped] on [rest], memoizing its return value and delivering to caller.
+local finish_fold_frame(
+  module: ZirModule,
+  cache0: FoldCache,
+  budget0: ResidualBudget,
+  rest: [FoldEvalFrame],
+  popped: FoldEvalFrame,
+) -> (FoldCache, ResidualBudget, [FoldEvalFrame], ConstVal | #none, bool) {
+  res_vid = match module.regions[popped.region] {
+    #outOfBounds -> -1,
+    r -> if r.results.len == 1 then get_int(r.results, 0, -1) else -1,
+  };
+  v_opt = match popped.locals.get(res_vid) { #notFound -> lookup_in_frames(rest, res_vid), v -> v };
+  b_rel = residual_budget_release_bytes(budget0, popped.frame_bytes);
+  match v_opt {
+    #none -> (cache0, b_rel, rest, #none, true),
+    val -> {
+      (c_memo, b_memo) = if popped.memo_key.byte_len > 0 {
+        (bm, fit) = residual_budget_charge_val(b_rel, val);
+        if fit then (cache0 with { calls = cache0.calls.set(popped.memo_key, val) }, bm) else (cache0, b_rel)
+      } else { (cache0, b_rel) };
+      if popped.target_out >= 0 {
+        (st_next, b_next, ok_ins) = insert_top_frame_val(rest, popped.target_out, val, b_memo);
+        (c_memo, b_next, st_next, #none, !ok_ins)
+      } else { (c_memo, b_memo, rest, val, true) }
+    },
+  }
+}
+
+/// Runs the iterative frame stack for `fold_direct_pure_call`, releasing all frame bytes on exit.
+local run_fold_frames(
+  module: ZirModule,
+  settled_fn_consts: Map(int, ConstVal),
+  func_is_pure: [bool],
+  interner: StringInterner,
+  cache0: FoldCache,
+  budget0: ResidualBudget,
+  stack0: [FoldEvalFrame],
+) -> (FoldCache, ResidualBudget, ConstVal | #none) {
+  res = loop {
+    initial .c = cache0;
+    initial .b = budget0;
+    initial .stk = stack0;
+    initial .out: ConstVal | #none = #none;
+    initial done = false;
+    while stk.len > 0 && !done;
+    top_i = stk.len - 1;
+    match stk[top_i] {
+      #outOfBounds -> {
+        done' = true;
+      },
+      fr -> if fr.cursor < fr.nodes.len {
+        nid = get_int(fr.nodes, fr.cursor, -1);
+        stk1 = stk.set(top_i, fr with { cursor = fr.cursor + 1 }) else #outOfBounds -> [];
+        (b1, tick_ok) = residual_budget_tick(b);
+        if !tick_ok {
+          b' = b1;
+          stk' = stk1;
+          done' = true;
+        } else {
+          (c2, b2, stk2, step_ok) = step_fold_node(
+            module,
+            settled_fn_consts,
+            func_is_pure,
+            interner,
+            fr.region,
+            nid,
+            c,
+            b1,
+            stk1,
+          );
+          c' = c2;
+          b' = b2;
+          stk' = stk2;
+          if !step_ok {
+            done' = true;
+          };
+        };
+      } else {
+        (rest, popped) = stk.pop() else #empty -> ([], fr);
+        (c2, b2, stk2, o2, d2) = finish_fold_frame(module, c, b, rest, popped);
+        c' = c2;
+        b' = b2;
+        stk' = stk2;
+        out' = o2;
+        if d2 {
+          done' = true;
+        };
+      },
+    };
+  };
+  b_clean = loop i {
+    initial .bb = res.b;
+    while i < res.stk.len;
+    fb = match res.stk[i] { #outOfBounds -> 0, f -> f.frame_bytes };
+    bb' = residual_budget_release_bytes(bb, fb);
+  }.bb;
+  (res.c, b_clean, res.out)
+}
+
+/// Iteratively folds a pure direct ZIR call `(fid, init_args)` whose arguments are known constants, strictly
+/// bounded by [budget0] and memoized in [cache0].
+///
+/// Mirrors `crates/zed-stage/src/residual_fold.rs::fold_direct_pure_call`.
+fold_direct_pure_call(
+  module: ZirModule,
+  fid: FuncId,
+  init_args: [ConstVal],
+  settled_fn_consts: Map(int, ConstVal),
+  func_is_pure: [bool],
+  interner: StringInterner,
+  cache0: FoldCache,
+  budget0: ResidualBudget,
+) -> (FoldCache, ResidualBudget, ConstVal | #none) {
+  if !get_bool(func_is_pure, fid, false) { (cache0, budget0, #none) } else {
+    key = call_memo_key(fid, init_args, interner);
+    match cache0.calls.get(key) {
+      #notFound -> {
+        body = match module.funcs[fid] { #outOfBounds -> -1, f -> f.body };
+        (c1, b1, fr_opt) = make_region_frame(module, cache0, budget0, body, init_args, -1, key);
+        match fr_opt {
+          #none -> (c1, b1, #none),
+          root_fr -> run_fold_frames(module, settled_fn_consts, func_is_pure, interner, c1, b1, [root_fr]),
+        }
+      },
+      cached -> {
+        (b1, ok_t) = residual_budget_tick(budget0);
+        if ok_t && residual_budget_can_fit(b1, cached) then (cache0, b1, cached) else (cache0, b1, #none)
+      },
+    }
+  }
+}

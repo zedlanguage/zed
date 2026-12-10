@@ -1,0 +1,84 @@
+//! Core staging resource limits (`StageLimits`), binding times (`BindingTime`), and fail-closed `StageError`
+//! definitions shared across `zed/selfhost/stage/` Part 2 modules.
+//!
+//! Boundary definitions for `crates/zed-stage/src/lib.rs` kept strictly inside `stage.p2_core` so Part 1
+//! (`stage/lib.zed`) and Part 2 merge with zero file conflicts.
+
+import zir.error.{ZirError};
+
+import zir.rc_model.{RcPlanError};
+
+/// Default abstract partial-evaluation work bound `W = 10^8` steps.
+///
+/// ## Returns
+/// `100000000`.
+default_work_limit() -> int = 100000000;
+
+/// Default specialized-graph memory limit `M = 64 MiB` in bytes.
+///
+/// ## Returns
+/// `67108864`.
+default_mem_limit_bytes() -> int = 67108864;
+
+/// Explicit deterministic resource bounds `(W, M)` governing compile-time staging (`design/05-02 §3.2`).
+///
+/// ## Fields
+/// - [work_limit]: Maximum abstract evaluation steps (`W`).
+/// - [mem_limit_bytes]: Maximum specialized-graph bytes (`M`).
+struct StageLimits { work_limit: int, mem_limit_bytes: int }
+
+/// Constructs the normative default [StageLimits] (`W = 10^8`, `M = 64 MiB`).
+///
+/// ## Returns
+/// Default [StageLimits].
+stage_limits_default() -> StageLimits = StageLimits(
+  work_limit: default_work_limit(),
+  mem_limit_bytes: default_mem_limit_bytes(),
+);
+
+/// Checks structural equality between two [StageLimits] records.
+///
+/// ## Params
+/// - [a]: Left limits.
+/// - [b]: Right limits.
+///
+/// ## Returns
+/// `true` iff both `work_limit` and `mem_limit_bytes` match.
+stage_limits_eq(a: StageLimits, b: StageLimits) -> bool = a.work_limit == b.work_limit
+  && a.mem_limit_bytes == b.mem_limit_bytes;
+
+/// Binding-time classification of a ZIR node (`design/05-02 §3.1`).
+///
+/// ## Variants
+/// - [#staticBt]: Known completely at compile time and eligible for folding.
+/// - [#dynamicBt]: Depends on runtime inputs and must remain residualized.
+type BindingTime = #staticBt | #dynamicBt;
+
+/// Fail-closed errors produced during staging, DAG scheduling, specialization, or residualization.
+///
+/// ## Variants
+/// - [#specialization]: A specialization or fact-wave invariant failed.
+/// - [#invalidZir]: Input ZIR failed structural validation.
+/// - [#workLimitExceeded]: Partial evaluation exceeded configured work bound `W`.
+/// - [#memoryLimitExceeded]: Partial evaluation exceeded configured memory bound `M`.
+/// - [#elab]: Typed-AST to ZIR elaboration failed.
+/// - [#rcPlan]: Residual ZIR failed Perceus RC planning or verification.
+type StageError = #specialization(Utf8String)
+  | #invalidZir(ZirError)
+  | #workLimitExceeded(int)
+  | #memoryLimitExceeded(int)
+  | #elab(Utf8String)
+  | #rcPlan(RcPlanError);
+
+/// Returns `true` iff [err] represents an explicit `(W, M)` staging budget exhaustion.
+///
+/// ## Params
+/// - [err]: Candidate [StageError].
+///
+/// ## Returns
+/// `true` for `#workLimitExceeded` or `#memoryLimitExceeded`.
+stage_error_is_budget_limit(err: StageError) -> bool = match err {
+  #workLimitExceeded(_) -> true,
+  #memoryLimitExceeded(_) -> true,
+  _ -> false,
+};

@@ -1,0 +1,406 @@
+//! Iterative topological `ModuleBuilder` rewriter producing specialized [ZirModule]s with emitted `Const`
+//! values, spliced constant `Gamma` branches, defining-region `#pruned` attribution, and preserved
+//! remap/keypath metadata.
+//!
+//! Mirrors: crates/zed-stage/src/residual_rewrite.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id as dsid;
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span, span_synthetic};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.builder.{
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_port_call, builder_emit_return};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs, zir_node_span};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, NodeKind};
+
+import stage.residual_fold_eval.{
+  ResidualBudget,
+  compute_pure_funcs,
+  fold_cache_new,
+  fold_cache_topo_vec,
+  residual_budget_can_fit,
+  residual_budget_charge_val,
+};
+
+import stage.residual_meta.{rw_copy_metadata};
+
+import stage.residual_nodes.{
+  RegionWork,
+  ResidualRewriter,
+  const_to_edge_fact,
+  region_work_normal,
+  rw_const_ref_val,
+  rw_latch_err,
+  rw_map_val,
+  rw_map_vals,
+  rw_record_node_outs,
+  rw_step_apply,
+  rw_step_const,
+  rw_step_load_param,
+  rw_step_prim,
+};
+
+import stage.residual_regions.{
+  rw_finish_structured,
+  rw_scope_predicate,
+  rw_step_else_handle,
+  rw_step_gamma,
+  rw_step_lambda,
+  rw_step_par_bool,
+  rw_step_theta,
+};
+
+import stage.residual_topo.{StageTag, find_region_return_span, param_specs_for};
+
+/// Result produced by rewriting a `PreSpecZir` module into its specialized residual form.
+struct RewriteOutput {
+  module: ZirModule,
+  side_table: Map(int, StageTag),
+  folded_values: int,
+  pruned_branches: int,
+}
+
+/// Pre-registers all functions from `rw.src` in `rw.builder` and sets the entry function.
+local preregister_functions(rw0: ResidualRewriter) -> ResidualRewriter {
+  rw1 = loop fid {
+    initial .rw = rw0;
+    while fid < rw.src.funcs.len && match rw.first_err { #none -> true, _ -> false };
+    rw' = match rw.src.funcs[fid] {
+      #outOfBounds -> rw,
+      func -> match rw.src.regions[func.body] {
+        #outOfBounds -> rw_latch_err(rw, #regionOutOfBounds(func.body, rw.src.regions.len)),
+        body -> {
+          specs = param_specs_for(rw.src, body.params);
+          match builder_begin_function(rw.builder, func.name, specs, func.exported, func.span) {
+            #err(e) -> rw_latch_err(rw, e),
+            (b1, new_fid, new_body, new_params) -> {
+              n = if body.params.len < new_params.len then body.params.len else new_params.len;
+              vm1 = loop k {
+                initial .vm = rw.val_map;
+                while k < n;
+                vm' = dsid.set_int(vm, get_int(body.params, k, -1), get_int(new_params, k, 0));
+              }.vm;
+              rw with {
+                builder = b1,
+                val_map = vm1,
+                func_map = rw.func_map.push(new_fid),
+                func_new_bodies = rw.func_new_bodies.push(new_body),
+              }
+            },
+          }
+        },
+      },
+    };
+  }.rw;
+  match rw1.src.entry {
+    #none -> rw1,
+    #some(e_fid) -> rw1 with {
+      builder = builder_set_entry(rw1.builder, get_int(rw1.func_map, e_fid, e_fid)),
+    },
+  }
+}
+
+/// Attempts fast-path emission of a settled zero-arg pure function body as one `#constVal` node.
+local try_emit_settled_zero_arg(
+  rw: ResidualRewriter,
+  old_fid: FuncId,
+  old_body: RegionId,
+  new_body: RegionId,
+  span: Span,
+) -> (ResidualRewriter, bool) {
+  if !get_bool(rw.func_is_pure, old_fid, false) || !rw.settled_fn_consts.contains(old_fid) {
+    (rw, false)
+  } else {
+    match rw.src.regions[old_body] {
+      #outOfBounds -> (rw, false),
+      old_reg -> if old_reg.params.len != 0 || old_reg.results.len != 1 { (rw, false) } else {
+        cval = rw.settled_fn_consts.get(old_fid) else #notFound -> #unit;
+        (b_bud, fit) = residual_budget_charge_val(rw.budget, cval);
+        if !fit { (rw, false) } else {
+          res_vid = get_int(old_reg.results, 0, -1);
+          match builder_emit_const(rw.builder, new_body, cval, const_to_edge_fact(cval), span) {
+            #err(e) -> (rw_latch_err(rw with { budget = b_bud }, e), true),
+            (b1, _nid, new_vid) -> match builder_set_region_results(b1, new_body, [new_vid]) {
+              #err(e) -> (rw_latch_err(rw with { builder = b1, budget = b_bud }, e), true),
+              b2 -> {
+                (b3, err_ret) = match find_region_return_span(rw.src, old_reg) {
+                  #none -> (b2, #none),
+                  ret_sp -> match builder_emit_return(b2, new_body, [new_vid], ret_sp) {
+                    #err(e) -> (b2, e),
+                    (bn, _) -> (bn, #none),
+                  },
+                };
+                rw1 = rw with {
+                  builder = b3,
+                  budget = b_bud,
+                  val_map = dsid.set_int(rw.val_map, res_vid, new_vid),
+                  side_table = rw.side_table.set(res_vid, #staticConst(cval)),
+                  val_consts = rw.val_consts.set(res_vid, #sideTableConst(res_vid)),
+                  folded_values = rw.folded_values + 1,
+                };
+                rw2 = match err_ret { #none -> rw1, e -> rw_latch_err(rw1, e) };
+                (rw2, true)
+              },
+            },
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Finishes rewriting a region frame [reg_w] (splicing outputs into parent or setting results + return).
+local finish_region(rw0: ResidualRewriter, reg_w: RegionWork) -> ResidualRewriter {
+  match rw0.src.regions[reg_w.src_region] {
+    #outOfBounds -> rw0,
+    old_reg -> if reg_w.spliced {
+      if !reg_w.has_splice_outputs { rw0 } else {
+        sn = reg_w.splice_outputs.len;
+        on = old_reg.results.len;
+        n = if sn < on then sn else on;
+        loop i {
+          initial .rw = rw0;
+          while i < n;
+          old_out = get_int(reg_w.splice_outputs, i, -1);
+          taken_res = get_int(old_reg.results, i, -1);
+          (rw1, mapped) = rw_map_val(rw, taken_res);
+          rw2 = rw1 with { val_map = dsid.set_int(rw1.val_map, old_out, mapped) };
+          rw' = match rw2.val_consts.get(taken_res) {
+            #notFound -> rw2,
+            cref -> {
+              rw3 = rw2 with { val_consts = rw2.val_consts.set(old_out, cref) };
+              match rw_const_ref_val(rw3, cref) {
+                #none -> rw3,
+                cv -> if residual_budget_can_fit(rw3.budget, cv) {
+                  rw3 with {
+                    side_table = rw3.side_table.set(old_out, #staticConst(cv)),
+                    folded_values = rw3.folded_values + 1,
+                  }
+                } else { rw3 },
+              }
+            },
+          };
+        }.rw
+      }
+    } else {
+      (rw1, mapped_res) = rw_map_vals(rw0, old_reg.results);
+      match builder_set_region_results(rw1.builder, reg_w.dst_region, mapped_res) {
+        #err(e) -> rw_latch_err(rw1, e),
+        b1 -> match reg_w.return_span {
+          #none -> rw1 with { builder = b1 },
+          ret_sp -> match builder_emit_return(b1, reg_w.dst_region, mapped_res, ret_sp) {
+            #err(e) -> rw_latch_err(rw1 with { builder = b1 }, e),
+            (b2, _) -> rw1 with { builder = b2 },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Steps one node [nid] inside region frame [reg_w] (structured region or leaf operation).
+local step_node(rw0: ResidualRewriter, reg_w: RegionWork, nid: NodeId) -> ResidualRewriter {
+  match rw0.src.nodes[nid] {
+    #outOfBounds -> rw_latch_err(rw0, #nodeOutOfBounds(nid, rw0.src.nodes.len)),
+    nd -> {
+      span = match zir_node_span(rw0.src, nid) { #none -> span_synthetic(), #some(s) -> s };
+      old_ins = match zir_node_inputs(rw0.src, nid) { #none -> [], #some(xs) -> xs };
+      old_outs = match zir_node_outputs(rw0.src, nid) { #none -> [], #some(xs) -> xs };
+      out_facts = loop i {
+        initial .fs: [EdgeFact] = [];
+        while i < old_outs.len;
+        v = get_int(old_outs, i, -1);
+        fs' = fs.push(match zir_edge_fact(rw0.src, v) { #none -> edge_fact_unknown(), #some(f) -> f });
+      }.fs;
+      match nd.kind {
+        #gamma(bs) -> rw_step_gamma(rw0, reg_w, nid, bs, old_ins, old_outs, out_facts, span),
+        #lambda(body, pc, rc) -> rw_step_lambda(
+          rw0,
+          reg_w,
+          nid,
+          body,
+          pc,
+          rc,
+          old_ins,
+          get_int(old_outs, 0, 0),
+          out_facts[0] else #outOfBounds -> edge_fact_unknown(),
+          span,
+        ),
+        #theta(body) -> rw_step_theta(rw0, reg_w, nid, body, old_ins, old_outs, out_facts, span),
+        #elseHandle(body, arms, def_a) -> rw_step_else_handle(
+          rw0,
+          reg_w,
+          nid,
+          body,
+          arms,
+          def_a,
+          old_ins,
+          old_outs,
+          out_facts,
+          span,
+        ),
+        #parBool(op, fs, bs) -> rw_step_par_bool(
+          rw0,
+          reg_w,
+          nid,
+          op,
+          fs,
+          bs,
+          old_ins,
+          old_outs,
+          out_facts,
+          span,
+        ),
+        other -> {
+          (rw1, reg_w1) = step_leaf_node(rw0, reg_w, nid, other, old_ins, old_outs, out_facts, span);
+          rw1 with { stack = rw1.stack.push(#region(reg_w1)) }
+        },
+      }
+    },
+  }
+}
+
+/// Dispatches non-structured leaf node kinds (`Const`, `LoadParam`, `Return`, `Prim`, `Apply`, `PortCall`).
+local step_leaf_node(
+  rw0: ResidualRewriter,
+  reg_w: RegionWork,
+  nid: NodeId,
+  kind: NodeKind,
+  old_ins: [ValueId],
+  old_outs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ResidualRewriter, RegionWork) {
+  match kind {
+    #constVal(cid) -> (rw_step_const(rw0, reg_w.dst_region, nid, cid, old_outs, span), reg_w),
+    #loadParam(idx) -> (rw_step_load_param(rw0, reg_w, nid, idx, old_outs, out_facts, span), reg_w),
+    #returnNode -> (rw0, if !reg_w.spliced then reg_w with { return_span = span } else reg_w),
+    #prim(op) -> (rw_step_prim(rw0, reg_w.dst_region, nid, op, old_ins, old_outs, out_facts, span), reg_w),
+    #apply(tgt) -> (
+      rw_step_apply(rw0, reg_w.dst_region, nid, tgt, old_ins, old_outs, out_facts, span),
+      reg_w,
+    ),
+    #portCall(port, op) -> {
+      (rw1, new_ins) = rw_map_vals(rw0, old_ins);
+      rw2 = match builder_emit_port_call(rw1.builder, reg_w.dst_region, port, op, new_ins, out_facts, span) {
+        #err(e) -> rw_latch_err(rw1, e),
+        (b1, new_nid, outs) -> rw_record_node_outs(rw1 with { builder = b1 }, nid, new_nid, old_outs, outs),
+      };
+      (rw2, reg_w)
+    },
+    _ -> (rw0, reg_w),
+  }
+}
+
+/// Drains `rw.stack` iteratively until empty.
+local drain_work_stack(rw0: ResidualRewriter) -> ResidualRewriter {
+  loop {
+    initial .rw = rw0;
+    while rw.stack.len > 0 && match rw.first_err { #none -> true, _ -> false };
+    match rw.stack.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, item) -> {
+        rw_pop = rw with { stack = rest };
+        rw' = match item {
+          #predicate(v, t) -> rw_scope_predicate(rw_pop, v, t),
+          #region(reg_w) -> if reg_w.cursor < reg_w.nodes.len {
+            nid = get_int(reg_w.nodes, reg_w.cursor, -1);
+            step_node(rw_pop, reg_w with { cursor = reg_w.cursor + 1 }, nid)
+          } else { finish_region(rw_pop, reg_w) },
+          #finish(fin) -> rw_finish_structured(rw_pop, fin),
+        };
+      },
+    };
+  }.rw
+}
+
+/// Rewrites `pre_spec` into a folded residual [ZirModule] and parallel `side_table`.
+///
+/// Mirrors `crates/zed-stage/src/residual_rewrite.rs::rewrite_residual_module_with_impure`.
+rewrite_residual_module_with_impure(
+  pre_spec: ZirModule,
+  settled_fn_consts: Map(int, ConstVal),
+  extra_impure: [FuncId],
+  interner: StringInterner,
+  budget: ResidualBudget,
+) -> #ok(RewriteOutput) | #err(ZirError) {
+  init_st = loop vid {
+    initial .m: Map(int, StageTag) = Map();
+    while vid < pre_spec.values.len;
+    m' = m.set(vid, #dynamic);
+  }.m;
+  rw0 = ResidualRewriter(
+    src: pre_spec,
+    settled_fn_consts:,
+    interner:,
+    func_is_pure: compute_pure_funcs(pre_spec, interner, extra_impure),
+    fold_cache: fold_cache_new(pre_spec),
+    budget:,
+    builder: builder_new(),
+    func_map: [],
+    func_new_bodies: [],
+    val_map: dsid.fill_ints(pre_spec.values.len, -1),
+    node_map: dsid.fill_ints(pre_spec.nodes.len, -1),
+    branch_truth: Map(),
+    val_consts: Map(),
+    side_table: init_st,
+    folded_values: 0,
+    pruned_branches: 0,
+    stack: [],
+    first_err: #none,
+  );
+  rw1 = preregister_functions(rw0);
+  rw2 = loop fid {
+    initial .rw = rw1;
+    while fid < rw.src.funcs.len && match rw.first_err { #none -> true, _ -> false };
+    rw' = match rw.src.funcs[fid] {
+      #outOfBounds -> rw,
+      func -> {
+        nb = get_int(rw.func_new_bodies, fid, 0);
+        (rw_z, emitted) = try_emit_settled_zero_arg(rw, fid, func.body, nb, func.span);
+        if emitted { rw_z } else {
+          (fc1, nodes) = fold_cache_topo_vec(rw_z.fold_cache, rw_z.src, func.body);
+          drain_work_stack(
+            rw_z with {
+              fold_cache = fc1,
+              stack = rw_z.stack.push(#region(region_work_normal(func.body, nb, nodes))),
+            },
+          )
+        }
+      },
+    };
+  }.rw;
+  rw3 = match rw2.first_err { #none -> rw_copy_metadata(rw2), _ -> rw2 };
+  match rw3.first_err {
+    #none -> #ok(
+      RewriteOutput(
+        module: builder_finish(rw3.builder),
+        side_table: rw3.side_table,
+        folded_values: rw3.folded_values,
+        pruned_branches: rw3.pruned_branches,
+      ),
+    ),
+    e -> #err(e),
+  }
+}

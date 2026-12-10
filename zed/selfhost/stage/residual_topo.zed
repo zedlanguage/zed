@@ -1,0 +1,430 @@
+//! Region topological ordering, precomputed `O(V + E)` inter-region capture/keypath dependency indexing, and
+//! defining-region dead-branch pruning helpers for `ResidualZir`.
+//!
+//! Mirrors: crates/zed-stage/src/residual_topo.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
+
+import ds.id as dsid;
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.builder.{ParamSpec};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{
+  Region,
+  ZirModule,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_node_span,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, ElseArm, NodeKind};
+
+import stage.residual_topo_kahn.{kahn_sort_slot_graph};
+
+/// Per-value staging classification stored in `ResidualZir.side_table`.
+///
+/// Mirrors `StageTag`.
+type StageTag = #dynamic | #staticConst(ConstVal) | #pruned;
+
+/// Builds `[ParamSpec]` entries for region parameter list [params] in [module].
+///
+/// Mirrors `param_specs_for`.
+param_specs_for(module: ZirModule, params: [ValueId]) -> [ParamSpec] = loop i {
+  initial .out: [ParamSpec] = [];
+  while i < params.len;
+  p = get_int(params, i, -1);
+  nm = match module.values[p] { #outOfBounds -> #none, vd -> vd.name };
+  ft = match zir_edge_fact(module, p) { #none -> edge_fact_unknown(), #some(f) -> f };
+  out' = out.push(ParamSpec(name: nm, fact: ft));
+}.out;
+
+/// Finds the source span of any explicit `#returnNode` inside [reg].
+///
+/// Mirrors `find_region_return_span`.
+find_region_return_span(module: ZirModule, reg: Region) -> Span | #none {
+  loop i {
+    initial .found: Span | #none = #none;
+    while i < reg.nodes.len && match found { #none -> true, _ -> false };
+    nid = get_int(reg.nodes, i, -1);
+    is_ret = match module.nodes[nid] {
+      #outOfBounds -> false,
+      nd -> match nd.kind { #returnNode -> true, _ -> false },
+    };
+    if is_ret {
+      found' = match zir_node_span(module, nid) { #none -> #none, #some(sp) -> sp };
+    };
+  }.found
+}
+
+/// Appends direct child regions of [kind] in [module] onto [out].
+///
+/// Mirrors `push_child_regions`.
+push_child_regions(module: ZirModule, kind: NodeKind, out: [RegionId]) -> [RegionId] {
+  match kind {
+    #gamma(sp) -> {
+      bs: [RegionId] = match zir_region_pool_slice(module, sp) { #none -> [], #some(xs) -> xs };
+      out.concat(bs)
+    },
+    #parBool(_, _, sp) -> {
+      bs: [RegionId] = match zir_region_pool_slice(module, sp) { #none -> [], #some(xs) -> xs };
+      out.concat(bs)
+    },
+    #lambda(body, _, _) -> out.push(body),
+    #theta(body) -> out.push(body),
+    #elseHandle(body, arms_sp, def_opt) -> {
+      arms: [ElseArm] = match zir_else_arms(module, arms_sp) { #none -> [], #some(xs) -> xs };
+      s1 = loop i {
+        initial .acc = out.push(body);
+        while i < arms.len;
+        acc' = match arms[i] { #outOfBounds -> acc, a -> acc.push(a.handler) };
+      }.acc;
+      match def_opt { #none -> s1, #some(d) -> s1.push(d) }
+    },
+    _ -> out,
+  }
+}
+
+/// Marks every `ValueId` whose defining region belongs to [dead_root] (or any nested child region) as
+/// `#pruned` in [side_table], never corrupting outer captured definitions.
+///
+/// Mirrors `mark_dead_region_subtree_pruned`.
+mark_dead_region_subtree_pruned(
+  module: ZirModule,
+  dead_root: RegionId,
+  side_table: Map(int, StageTag),
+) -> Map(int, StageTag) {
+  loop {
+    initial stk: [RegionId] = [dead_root];
+    initial .st = side_table;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, rid) -> match module.regions[rid] {
+        #outOfBounds -> {
+          stk' = rest;
+        },
+        reg -> {
+          st1 = loop i {
+            initial .cur = st;
+            while i < reg.params.len;
+            pv = get_int(reg.params, i, -1);
+            same_r = match module.values[pv] { #outOfBounds -> false, vd -> vd.region == rid };
+            cur' = if same_r then cur.set(pv, #pruned) else cur;
+          }.cur;
+          step = loop i {
+            initial .cur = st1;
+            initial .rs = rest;
+            while i < reg.nodes.len;
+            nid = get_int(reg.nodes, i, -1);
+            outs = match zir_node_outputs(module, nid) { #none -> [], #some(xs) -> xs };
+            cur' = loop j {
+              initial .cc = cur;
+              while j < outs.len;
+              ov = get_int(outs, j, -1);
+              same_r = match module.values[ov] { #outOfBounds -> false, vd -> vd.region == rid };
+              cc' = if same_r then cc.set(ov, #pruned) else cc;
+            }.cc;
+            rs' = match module.nodes[nid] {
+              #outOfBounds -> rs,
+              nd -> push_child_regions(module, nd.kind, rs),
+            };
+          };
+          st' = step.cur;
+          stk' = step.rs;
+        },
+      },
+    };
+  }.st
+}
+
+/// Precomputed `O(V + E)` inter-region capture and keypath producer dependencies for [ZirModule].
+///
+/// Mirrors `ModuleTopoDeps`.
+struct ModuleTopoDeps { extra_preds: Map(int, [NodeId]) }
+
+/// Records extra producer dependency `producer -> consumer` in [deps].
+local push_dep(deps: Map(int, [NodeId]), consumer: NodeId, producer: NodeId) -> Map(int, [NodeId]) {
+  if consumer == producer { deps } else {
+    empty_ns: [NodeId] = [];
+    cur = deps.get(consumer) else #notFound -> empty_ns;
+    if cur.len > 0 && get_int(cur, cur.len - 1, -1) == producer { deps } else {
+      deps.set(consumer, cur.push(producer))
+    }
+  }
+}
+
+/// Link `(owner_node, child_region)` in the region containment tree.
+local struct ChildLink { owner: NodeId, child: RegionId }
+
+/// Precomputes intra-region capture and keypath dependencies across [module] in one `O(V + E)` pass.
+///
+/// Mirrors `ModuleTopoDeps::build`.
+module_topo_deps_build(module: ZirModule) -> ModuleTopoDeps {
+  r_count = module.regions.len;
+  empty_links: [[ChildLink]] = loop _i {
+    initial .out: [[ChildLink]] = [];
+    while _i < r_count;
+    e: [ChildLink] = [];
+    out' = out.push(e);
+  }.out;
+  built = loop rid {
+    initial .links = empty_links;
+    initial .has_par = bitset_with_capacity(r_count);
+    initial .any_ch = false;
+    while rid < r_count;
+    (links', has_par', any_ch') = match module.regions[rid] {
+      #outOfBounds -> (links, has_par, any_ch),
+      reg -> {
+        step = loop k {
+          initial .ls = links;
+          initial .hp = has_par;
+          initial .ac = any_ch;
+          while k < reg.nodes.len;
+          nid = get_int(reg.nodes, k, -1);
+          kids: [RegionId] = match module.nodes[nid] {
+            #outOfBounds -> [],
+            nd -> push_child_regions(module, nd.kind, []),
+          };
+          inner = loop j {
+            initial .l1 = ls;
+            initial .p1 = hp;
+            initial .a1 = ac;
+            while j < kids.len;
+            ch = get_int(kids, j, -1);
+            if ch >= 0 && ch < r_count {
+              e_l: [ChildLink] = [];
+              cur_l = (l1[rid] else #outOfBounds -> e_l).push(ChildLink(owner: nid, child: ch));
+              l1' = l1.set(rid, cur_l) else #outOfBounds -> [];
+              (p2, _) = bitset_insert(p1, ch);
+              p1' = p2;
+              a1' = true;
+            };
+          };
+          ls' = inner.l1;
+          hp' = inner.p1;
+          ac' = inner.a1;
+        };
+        (step.ls, step.hp, step.ac)
+      },
+    };
+  };
+  if !built.any_ch { ModuleTopoDeps(extra_preds: Map()) } else {
+    walk_capture_deps(module, built.links, built.has_par)
+  }
+}
+
+/// Frame item for iterative capture-dependency DFS across nested regions.
+local type CaptureFrame = #enter(RegionId, int, NodeId) | #exit(int);
+
+/// Walks nested regions iteratively to record outer captured-value producer dependencies.
+local walk_capture_deps(module: ZirModule, child_links: [[ChildLink]], has_parent: BitSet) -> ModuleTopoDeps {
+  r_count = module.regions.len;
+  roots = loop rid {
+    initial .rs: [RegionId] = [];
+    while rid < r_count;
+    if !bitset_contains(has_parent, rid) {
+      rs' = rs.push(rid);
+    };
+  }.rs;
+  fin = loop ri {
+    initial .vis = bitset_with_capacity(r_count);
+    initial .active = dsid.fill_ints(r_count, -1);
+    initial .deps: Map(int, [NodeId]) = Map();
+    while ri < roots.len;
+    root = get_int(roots, ri, -1);
+    if root >= 0 && !bitset_contains(vis, root) {
+      (vis0, _) = bitset_insert(vis, root);
+      dfs = loop {
+        initial stk: [CaptureFrame] = [#enter(root, -1, -1)];
+        initial .v = vis0;
+        initial .act = active;
+        initial .dp = deps;
+        while stk.len > 0;
+        match stk.pop() {
+          #empty -> {
+            break;
+          },
+          (rest, fr) -> match fr {
+            #exit(prid) -> {
+              stk' = rest;
+              if prid >= 0 {
+                act' = dsid.set_int(act, prid, -1);
+              };
+            },
+            #enter(rid, prid, owner_nid) -> {
+              act1 = if prid >= 0 then dsid.set_int(act, prid, owner_nid) else act;
+              dp1 = scan_region_captures(module, rid, act1, dp);
+              e_l: [ChildLink] = [];
+              ch_list = child_links[rid] else #outOfBounds -> e_l;
+              pushed = loop {
+                initial j = ch_list.len - 1;
+                initial .s1 = rest.push(#exit(prid));
+                initial .v1 = v;
+                while j >= 0;
+                cl = ch_list[j] else #outOfBounds -> ChildLink(owner: -1, child: -1);
+                if cl.child >= 0 && !bitset_contains(v1, cl.child) {
+                  (v2, _) = bitset_insert(v1, cl.child);
+                  v1' = v2;
+                  s1' = s1.push(#enter(cl.child, rid, cl.owner));
+                };
+                j' = j - 1;
+              };
+              stk' = pushed.s1;
+              v' = pushed.v1;
+              act' = act1;
+              dp' = dp1;
+            },
+          },
+        };
+      };
+      vis' = dfs.v;
+      active' = dfs.act;
+      deps' = dfs.dp;
+    };
+  };
+  ModuleTopoDeps(extra_preds: fin.deps)
+}
+
+/// Scans inputs and results of region [rid] for captured outer node outputs.
+local scan_region_captures(
+  module: ZirModule,
+  rid: RegionId,
+  active_owner: [int],
+  deps0: Map(int, [NodeId]),
+) -> Map(int, [NodeId]) {
+  match module.regions[rid] {
+    #outOfBounds -> deps0,
+    reg -> {
+      d1 = loop k {
+        initial .dp = deps0;
+        while k < reg.nodes.len;
+        nid = get_int(reg.nodes, k, -1);
+        ins = match zir_node_inputs(module, nid) { #none -> [], #some(xs) -> xs };
+        dp' = loop j {
+          initial .cur = dp;
+          while j < ins.len;
+          cur' = record_capture_val(module, rid, get_int(ins, j, -1), active_owner, cur);
+        }.cur;
+      }.dp;
+      loop k {
+        initial .dp = d1;
+        while k < reg.results.len;
+        dp' = record_capture_val(module, rid, get_int(reg.results, k, -1), active_owner, dp);
+      }.dp
+    },
+  }
+}
+
+/// Records captured outer producer dependency for value [vid] used inside region [rid].
+local record_capture_val(
+  module: ZirModule,
+  rid: RegionId,
+  vid: ValueId,
+  active_owner: [int],
+  deps: Map(int, [NodeId]),
+) -> Map(int, [NodeId]) {
+  match module.values[vid] {
+    #outOfBounds -> deps,
+    vd -> if vd.region == rid { deps } else {
+      match vd.origin {
+        #nodeOutput(def_nid, _) -> {
+          owner = get_int(active_owner, vd.region, -1);
+          if owner >= 0 then push_dep(deps, owner, def_nid) else deps
+        },
+        _ -> deps,
+      }
+    },
+  }
+}
+
+/// Collects local predecessor slot indices for node [nid] inside region [rid].
+local collect_local_preds(
+  module: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  node_slot: Map(int, int),
+  deps: ModuleTopoDeps,
+) -> [int] {
+  ins = match zir_node_inputs(module, nid) { #none -> [], #some(xs) -> xs };
+  p1 = loop j {
+    initial .out: [int] = [];
+    while j < ins.len;
+    iv = get_int(ins, j, -1);
+    ps = match module.values[iv] {
+      #outOfBounds -> -1,
+      vd -> if vd.region != rid { -1 } else {
+        match vd.origin { #nodeOutput(prod_n, _) -> node_slot.get(prod_n) else #notFound -> -1, _ -> -1 }
+      },
+    };
+    if ps >= 0 {
+      out' = out.push(ps);
+    };
+  }.out;
+  empty_ns: [NodeId] = [];
+  extras = deps.extra_preds.get(nid) else #notFound -> empty_ns;
+  loop j {
+    initial .out = p1;
+    while j < extras.len;
+    dn = get_int(extras, j, -1);
+    ps = node_slot.get(dn) else #notFound -> -1;
+    if ps >= 0 {
+      out' = out.push(ps);
+    };
+  }.out
+}
+
+/// Topologically orders `region.nodes` using precomputed `O(V + E)` capture deps with source-order
+/// tie-breaking (`O(V_r + E_r)` fast path when already ordered).
+///
+/// Mirrors `topo_order_region_nodes_with_deps`.
+topo_order_region_nodes_with_deps(module: ZirModule, rid: RegionId, deps: ModuleTopoDeps) -> [NodeId] {
+  match module.regions[rid] {
+    #outOfBounds -> [],
+    reg -> {
+      n = reg.nodes.len;
+      if n <= 1 { reg.nodes } else {
+        nslot = loop s {
+          initial .m: Map(int, int) = Map();
+          while s < n;
+          m' = m.set(get_int(reg.nodes, s, -1), s);
+        }.m;
+        ordered_ok = loop s {
+          initial .ok = true;
+          while s < n && ok;
+          ps = collect_local_preds(module, rid, get_int(reg.nodes, s, -1), nslot, deps);
+          bad = loop j {
+            initial .b = false;
+            while j < ps.len && !b;
+            if get_int(ps, j, -1) > s {
+              b' = true;
+            };
+          }.b;
+          if bad {
+            ok' = false;
+          };
+        }.ok;
+        if ordered_ok { reg.nodes } else {
+          preds = loop s {
+            initial .ps_all: [[int]] = [];
+            while s < n;
+            ps_all' = ps_all.push(collect_local_preds(module, rid, get_int(reg.nodes, s, -1), nslot, deps));
+          }.ps_all;
+          kahn_sort_slot_graph(reg.nodes, preds)
+        }
+      }
+    },
+  }
+}

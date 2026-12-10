@@ -1,0 +1,308 @@
+//! Staging-time `@intrinsic` pruning, single-target & multi-tier specialization (`--cpu-tiers`), and pure-Zed
+//! fallback tree shaking (`design/05-04 §5b.2–§5b.5`).
+//!
+//! Mirrors: crates/zed-stage/src/intrinsics_stage.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id as dsid;
+
+import intern.interner.{StringInterner, interner_intern, interner_resolve_or_empty};
+
+import zir.arr.{get_int};
+
+import zir.intrinsics.{IntrinsicId};
+
+import zir.intrinsics_tiers.{CpuTierSpec, TierVariantEntry, cpu_tier_baseline, target_arch_host};
+
+import zir.intrinsics_tiers_mask.{cpu_tier_supports_intrinsic};
+
+import zir.ir.{ZirModule, zir_is_cryptosafe_func};
+
+import zir.ir_ids.{FuncId};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.tree_shake.{tree_shake_with_rc, ts_roots_entry_and_exported, ts_roots_explicit};
+
+import zir.tree_shake.types.{TreeShakeStats};
+
+import stage.intrinsics_stage.clone_fn.{clone_func_for_tier, specialize_func_body_in_place};
+
+import stage.intrinsics_stage.clone_kind.{SideTableIndex, side_table_index_build};
+
+import stage.intrinsics_stage.scan.{
+  build_intrinsic_map,
+  prune_native_only_fallbacks,
+  scan_func_intrinsics,
+  tier_lowers_intrinsic_natively_impl,
+};
+
+import stage.p2_core.limits.{StageError};
+
+/// Deterministic report summarizing staging-time intrinsic pruning, multi-tier specialization, and
+/// fallback-body tree shaking.
+///
+/// Mirrors `IntrinsicStageReport`.
+struct IntrinsicStageReport {
+  pruned_queries: int,
+  pruned_gammas: int,
+  specialized_funcs: int,
+  tier_variants_created: int,
+  fallbacks_pruned: int,
+  fallbacks_retained: int,
+  tree_shake: TreeShakeStats,
+}
+
+/// Returns `true` iff [id] has a native instruction lowering on [tier] respecting `@cryptosafe` DIT rules.
+///
+/// Mirrors `crates/zed-stage/src/intrinsics_stage.rs::tier_lowers_intrinsic_natively`.
+tier_lowers_intrinsic_natively(
+  tier: CpuTierSpec,
+  id: IntrinsicId,
+  in_cryptosafe: bool,
+) -> bool = tier_lowers_intrinsic_natively_impl(tier, id, in_cryptosafe);
+
+/// Runs post-intrinsic tree shaking with RC planning.
+local finish_intrinsic_shake(module: ZirModule) -> #ok((ZirModule, ModuleRcPlan, TreeShakeStats))
+  | #err(StageError) {
+  roots_st = loop fid {
+    initial .rs: [int] = match module.entry { #none -> [], #some(ef) -> [ef] };
+    initial seen: Map(int, bool) = match module.entry { #none -> Map(), #some(ef) -> Map().set(ef, true) };
+    while fid < module.funcs.len;
+    is_e = match module.funcs[fid] { #outOfBounds -> false, f -> f.exported };
+    if is_e && !seen.contains(fid) {
+      seen' = seen.set(fid, true);
+      rs' = rs.push(fid);
+    };
+  };
+  roots = if roots_st.rs.len == 0 then ts_roots_entry_and_exported() else ts_roots_explicit(roots_st.rs);
+  match tree_shake_with_rc(module, roots) { #err(e) -> #err(#invalidZir(e)), #ok(out) -> #ok(out) }
+}
+
+/// Evaluates `TargetHasIntrinsic` to compile-time constants for [tier], prunes inactive `Gamma` arms, and
+/// shakes native-only fallback bodies.
+///
+/// Mirrors `crates/zed-stage/src/intrinsics_stage.rs::stage_intrinsics_single_target`.
+stage_intrinsics_single_target(module0: ZirModule, tier: CpuTierSpec) -> #ok(
+  (ZirModule, ModuleRcPlan, IntrinsicStageReport),
+)
+  | #err(StageError) {
+  imap = build_intrinsic_map(module0);
+  sidx0 = side_table_index_build(module0);
+  spec = loop fid {
+    initial .m = module0;
+    initial .sidx = sidx0;
+    initial .pq = 0;
+    initial .pg = 0;
+    initial .err: StageError | #none = #none;
+    while fid < module0.funcs.len && match err { #none -> true, _ -> false };
+    body = match m.funcs[fid] { #outOfBounds -> -1, f -> f.body };
+    (qs, _, _) = scan_func_intrinsics(m, body, imap);
+    if qs.len > 0 {
+      match specialize_func_body_in_place(m, sidx, fid, tier) {
+        #err(e) -> {
+          err' = #invalidZir(e);
+        },
+        #ok((m1, s1, st)) -> {
+          m' = m1;
+          sidx' = s1;
+          pq' = pq + st.pruned_queries;
+          pg' = pg + st.pruned_gammas;
+        },
+      };
+    };
+  };
+  match spec.err {
+    #none -> {
+      m_t = spec.m with { cpu_tiers = [tier] };
+      (m_p, pruned, retained) = prune_native_only_fallbacks(m_t, [tier]);
+      match finish_intrinsic_shake(m_p) {
+        #err(e) -> #err(e),
+        #ok((shaken, rc, stats)) -> #ok(
+          (
+            shaken,
+            rc,
+            IntrinsicStageReport(
+              pruned_queries: spec.pq,
+              pruned_gammas: spec.pg,
+              specialized_funcs: 0,
+              tier_variants_created: 0,
+              fallbacks_pruned: pruned,
+              fallbacks_retained: retained,
+              tree_shake: stats,
+            ),
+          ),
+        ),
+      }
+    },
+    e -> #err(e),
+  }
+}
+
+/// Identifies tier-sensitive non-intrinsic functions in [module] across [tiers].
+local find_tier_sensitive_funcs(
+  module: ZirModule,
+  tiers: [CpuTierSpec],
+  imap: Map(int, IntrinsicId),
+) -> [FuncId] {
+  t0 = tiers[0] else #outOfBounds -> cpu_tier_baseline(target_arch_host());
+  loop fid {
+    initial .out: [FuncId] = [];
+    while fid < module.funcs.len;
+    if !imap.contains(fid) {
+      in_cs = zir_is_cryptosafe_func(module, fid);
+      body = match module.funcs[fid] { #outOfBounds -> -1, f -> f.body };
+      (qs, calls, _) = scan_func_intrinsics(module, body, imap);
+      q_var = loop j {
+        initial .hit = false;
+        while j < qs.len && !hit;
+        hit' = match qs[j] {
+          #outOfBounds -> hit,
+          id -> {
+            f0 = cpu_tier_supports_intrinsic(t0, id);
+            loop ti {
+              initial .d = false;
+              while ti + 1 < tiers.len && !d;
+              tk = tiers[ti + 1] else #outOfBounds -> t0;
+              if cpu_tier_supports_intrinsic(tk, id) != f0 {
+                d' = true;
+              };
+            }.d
+          },
+        };
+      }.hit;
+      c_var = !q_var
+        && loop j {
+          initial .hit = false;
+          while j < calls.len && !hit;
+          hit' = match calls[j] {
+            #outOfBounds -> hit,
+            id -> {
+              f0 = tier_lowers_intrinsic_natively_impl(t0, id, in_cs);
+              loop ti {
+                initial .d = false;
+                while ti + 1 < tiers.len && !d;
+                tk = tiers[ti + 1] else #outOfBounds -> t0;
+                if tier_lowers_intrinsic_natively_impl(tk, id, in_cs) != f0 {
+                  d' = true;
+                };
+              }.d
+            },
+          };
+        }.hit;
+      if q_var || c_var {
+        out' = out.push(fid);
+      };
+    };
+  }.out
+}
+
+/// Clones one tier-sensitive function [bfid] across all [tiers].
+local clone_sensitive_across_tiers(
+  m0: ZirModule,
+  sidx0: SideTableIndex,
+  it0: StringInterner,
+  bfid: FuncId,
+  tiers: [CpuTierSpec],
+) -> #ok((ZirModule, SideTableIndex, StringInterner, int, int, int)) | #err(StageError) {
+  t0 = tiers[0] else #outOfBounds -> cpu_tier_baseline(target_arch_host());
+  is_cs = zir_is_cryptosafe_func(m0, bfid);
+  base_name = match m0.funcs[bfid] { #outOfBounds -> "fn", fd -> interner_resolve_or_empty(it0, fd.name) };
+  res = loop ti {
+    initial .m = m0;
+    initial .sidx = sidx0;
+    initial .it = it0;
+    initial .pq = 0;
+    initial .pg = 0;
+    initial .vars = 0;
+    initial .err: StageError | #none = #none;
+    while ti < tiers.len && match err { #none -> true, _ -> false };
+    tk = tiers[ti] else #outOfBounds -> t0;
+    (it1, vname) = interner_intern(it, base_name ++ "__tier" ++ dsid.int_to_str(ti));
+    it' = it1;
+    match clone_func_for_tier(m, sidx, bfid, vname, false, tk) {
+      #err(e) -> {
+        err' = #invalidZir(e);
+      },
+      #ok((m1, s1, vfid, st)) -> {
+        cs1 = if is_cs then m1.cryptosafe_funcs.push(vfid) else m1.cryptosafe_funcs;
+        tv1 = m1.tier_variants.push(TierVariantEntry(base_func: bfid, tier_idx: ti, variant_func: vfid));
+        m' = m1 with { cryptosafe_funcs = cs1, tier_variants = tv1 };
+        sidx' = s1;
+        pq' = pq + st.pruned_queries;
+        pg' = pg + st.pruned_gammas;
+        vars' = vars + 1;
+      },
+    };
+  };
+  match res.err { #none -> #ok((res.m, res.sidx, res.it, res.pq, res.pg, res.vars)), e -> #err(e) }
+}
+
+/// Selectively specializes tier-sensitive functions across [tiers] (`fn__tier0`, `fn__tier1`, ...).
+///
+/// Mirrors `crates/zed-stage/src/intrinsics_stage.rs::stage_intrinsics_multi_tier`.
+stage_intrinsics_multi_tier(module0: ZirModule, tiers: [CpuTierSpec], interner0: StringInterner) -> #ok(
+  (ZirModule, ModuleRcPlan, IntrinsicStageReport, StringInterner),
+)
+  | #err(StageError) {
+  if tiers.len <= 1 {
+    sole = tiers[0] else #outOfBounds -> cpu_tier_baseline(target_arch_host());
+    match stage_intrinsics_single_target(module0, sole) {
+      #err(e) -> #err(e),
+      #ok((sh, rc, rep)) -> #ok((sh, rc, rep, interner0)),
+    }
+  } else {
+    imap = build_intrinsic_map(module0);
+    sensitive = find_tier_sensitive_funcs(module0, tiers, imap);
+    m_start = module0 with { cpu_tiers = tiers };
+    sidx0 = side_table_index_build(m_start);
+    built = loop si {
+      initial .m = m_start;
+      initial .sidx = sidx0;
+      initial .it = interner0;
+      initial .pq = 0;
+      initial .pg = 0;
+      initial .vars = 0;
+      initial .err: StageError | #none = #none;
+      while si < sensitive.len && match err { #none -> true, _ -> false };
+      bfid = get_int(sensitive, si, -1);
+      match clone_sensitive_across_tiers(m, sidx, it, bfid, tiers) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok((m1, s1, it1, pq1, pg1, v1)) -> {
+          m' = m1;
+          sidx' = s1;
+          it' = it1;
+          pq' = pq + pq1;
+          pg' = pg + pg1;
+          vars' = vars + v1;
+        },
+      };
+    };
+    match built.err {
+      #none -> {
+        (m_p, pruned, retained) = prune_native_only_fallbacks(built.m, tiers);
+        match finish_intrinsic_shake(m_p) {
+          #err(e) -> #err(e),
+          #ok((shaken, rc, stats)) -> #ok(
+            (
+              shaken,
+              rc,
+              IntrinsicStageReport(
+                pruned_queries: built.pq,
+                pruned_gammas: built.pg,
+                specialized_funcs: sensitive.len,
+                tier_variants_created: built.vars,
+                fallbacks_pruned: pruned,
+                fallbacks_retained: retained,
+                tree_shake: stats,
+              ),
+              built.it,
+            ),
+          ),
+        }
+      },
+      e -> #err(e),
+    }
+  }
+}

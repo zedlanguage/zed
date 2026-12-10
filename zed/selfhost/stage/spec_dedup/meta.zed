@@ -1,0 +1,312 @@
+//! Declaration attribute scanning, call-site indexing, resource budgeting, and shared remap/keypath metadata
+//! migration helpers for `stage.spec_dedup`.
+//!
+//! Mirrors: crates/zed-stage/src/spec_dedup/meta.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id.{int_to_str};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import zir.builder.{ModuleBuilder, builder_attach_keypath};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal};
+
+import zir.keypath.{KeyPath, KeyStep, ValueKeyPath};
+
+import stage.p2_core.ast_util.{StageResolvedView, push_expr_children, unwrap_decl_id};
+
+import stage.p2_core.limits.{StageError, StageLimits};
+
+import stage.residual.{ResidualZir};
+
+import stage.residual_fold_eval.{ResidualBudget, residual_budget_new};
+
+import stage.spec.{SpecializedUnit};
+
+import stage.spec.crypto.{ast_type_is_secret};
+
+/// Fixed byte weight charged per lowered candidate RVSDG node (`48`).
+dedup_node_mem_bytes() -> int = 48;
+
+/// Immutable inputs required by Level-2 canonical specialization deduplication.
+///
+/// Mirrors `SpecDedupInput`.
+struct SpecDedupInput {
+  pre_spec: ZirModule,
+  func_ids: Map(int, FuncId),
+  base_residual: ResidualZir,
+  spec: SpecializedUnit,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: StageResolvedView,
+  settled_fn_consts: Map(int, ConstVal),
+  extra_impure: [FuncId],
+  fuel_limits: Map(int, int),
+}
+
+/// Pre-scanned per-function security/annotation attributes needed for sound specialization and hashing.
+///
+/// Mirrors `DeclMeta`.
+struct DeclMeta {
+  cryptosafe_defs: Map(int, bool),
+  sanitizer_defs: Map(int, bool),
+  secret_params: Map(int, [bool]),
+}
+
+/// Deterministic work and byte budget enforcing [StageLimits] during candidate specialization lowering.
+///
+/// Mirrors `DedupBudget`.
+struct DedupBudget { limits: StageLimits, steps: int, mem: int, fold_budget: ResidualBudget }
+
+/// Creates a fresh [DedupBudget] bound to [limits].
+dedup_budget_new(limits: StageLimits) -> DedupBudget = DedupBudget(
+  limits:,
+  steps: 0,
+  mem: 0,
+  fold_budget: residual_budget_new(limits),
+);
+
+/// Charges one candidate-lowering step against [b].
+dedup_budget_charge_step(b: DedupBudget) -> #ok(DedupBudget) | #err(StageError) {
+  ns = b.steps + 1;
+  if ns > b.limits.work_limit { #err(#workLimitExceeded(b.limits.work_limit)) } else {
+    #ok(b with { steps = ns })
+  }
+}
+
+/// Charges [bytes] against [b].
+dedup_budget_charge_bytes(b: DedupBudget, bytes: int) -> #ok(DedupBudget) | #err(StageError) {
+  nm = b.mem + bytes;
+  if nm > b.limits.mem_limit_bytes then #err(#memoryLimitExceeded(b.limits.mem_limit_bytes)) else #ok(
+    b with { mem = nm },
+  )
+}
+
+/// Iteratively checks whether expression [root] contains a `cryptosafe` facet or annotation.
+local expr_has_cryptosafe_facet(ast: AstArena, root: ExprId, interner: StringInterner) -> bool {
+  loop {
+    initial stk: [ExprId] = [root];
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, eid) -> {
+        found = match arena_expr(ast, eid) {
+          #withFacet(wf) -> match interner_resolve(interner, wf.facet) {
+            #none -> false,
+            s -> s == "cryptosafe",
+          },
+          #annotated(an) -> loop i {
+            initial .h = false;
+            while i < an.annots.len && !h;
+            is_c = match an.annots[i] {
+              #outOfBounds -> false,
+              a -> match interner_resolve(interner, a.name) { #none -> false, s -> s == "cryptosafe" },
+            };
+            if is_c {
+              h' = true;
+            };
+          }.h,
+          _ -> false,
+        };
+        if found {
+          hit' = true;
+          stk' = [];
+        } else {
+          stk' = push_expr_children(ast, eid, rest);
+        };
+      },
+    };
+  }.hit
+}
+
+/// Unwraps annotations on [raw_id], returning `(inner_decl, is_cryptosafe, is_sanitizer)`.
+local unwrap_meta_annots(ast: AstArena, raw_id: DeclId, interner: StringInterner) -> (DeclId, bool, bool) {
+  unw = loop {
+    initial .cur = raw_id;
+    initial .is_cs = false;
+    initial .is_san = false;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(an) -> {
+        st = loop j {
+          initial .c = is_cs;
+          initial .s = is_san;
+          while j < an.annots.len;
+          (c', s') = match an.annots[j] {
+            #outOfBounds -> (c, s),
+            a -> match interner_resolve(interner, a.name) {
+              "cryptosafe" -> (true, s),
+              "sanitizer" -> (c, true),
+              _ -> (c, s),
+            },
+          };
+        };
+        is_cs' = st.c;
+        is_san' = st.s;
+        cur' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (unwrap_decl_id(ast, unw.cur), unw.is_cs, unw.is_san)
+}
+
+/// Scans top-level declarations for `@cryptosafe`, `@sanitizer`, and `#secret` parameter types.
+///
+/// Mirrors `scan_decl_meta`.
+scan_decl_meta(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: StageResolvedView,
+  interner: StringInterner,
+) -> DeclMeta {
+  res = loop i {
+    initial .cs: Map(int, bool) = Map();
+    initial .san: Map(int, bool) = Map();
+    initial .sec_p: Map(int, [bool]) = Map();
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    (inner, is_cs, is_san) = unwrap_meta_annots(ast, raw_id, interner);
+    (cs', san', sec_p') = match resolved.decl_defs.get(inner) {
+      #notFound -> (cs, san, sec_p),
+      def_id -> {
+        c0 = if is_cs then cs.set(def_id.raw, true) else cs;
+        san1 = if is_san then san.set(def_id.raw, true) else san;
+        match arena_decl(ast, inner) {
+          #function(f) -> {
+            cs1 = if !is_cs && expr_has_cryptosafe_facet(ast, f.body, interner) then c0.set(
+              def_id.raw,
+              true,
+            ) else c0;
+            sp = loop j {
+              initial .bs: [bool] = [];
+              initial .any_s = false;
+              while j < f.params.len;
+              is_s = match f.params[j] {
+                #outOfBounds -> false,
+                p -> match p.ty { #none -> false, t -> ast_type_is_secret(ast, t, interner) },
+              };
+              bs' = bs.push(is_s);
+              if is_s {
+                any_s' = true;
+              };
+            };
+            sec1 = if sp.any_s then sec_p.set(def_id.raw, sp.bs) else sec_p;
+            (cs1, san1, sec1)
+          },
+          _ -> (c0, san1, sec_p),
+        }
+      },
+    };
+  };
+  DeclMeta(cryptosafe_defs: res.cs, sanitizer_defs: res.san, secret_params: res.sec_p)
+}
+
+/// Indexes `src.remaps` by `NodeId` and `src.keypaths` by defining `RegionId` in `O(V)`.
+///
+/// Mirrors `index_src_metadata`.
+index_src_metadata(src: ZirModule) -> (Map(int, int), Map(int, [int])) {
+  rm = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < src.remaps.len;
+    m' = match src.remaps[i] { #outOfBounds -> m, info -> m.set(info.node, i) };
+  }.m;
+  empty_is: [int] = [];
+  kp = loop i {
+    initial .m: Map(int, [int]) = Map();
+    while i < src.keypaths.len;
+    m' = match src.keypaths[i] {
+      #outOfBounds -> m,
+      k -> match src.values[k.value] {
+        #outOfBounds -> m,
+        vd -> m.set(vd.region, (m.get(vd.region) else #notFound -> empty_is).push(i)),
+      },
+    };
+  }.m;
+  (rm, kp)
+}
+
+/// Remaps a source [ValueKeyPath] through [map_val] and attaches it onto [builder] without duplicating seen
+/// targets (`seen`).
+///
+/// Mirrors `remap_and_attach_keypath`.
+remap_and_attach_keypath(
+  builder: ModuleBuilder,
+  kp: ValueKeyPath,
+  seen: Map(int, bool),
+  map_val: ValueId -> int,
+) -> #ok((ModuleBuilder, Map(int, bool))) | #err(ZirError) {
+  new_vid = map_val(kp.value);
+  if new_vid < 0 || seen.contains(new_vid) { #ok((builder, seen)) } else {
+    seen1 = seen.set(new_vid, true);
+    (src_ok, new_src, new_tr) = match kp.source {
+      #none -> (true, #none, kp.transform),
+      #some(sv) -> {
+        ms = map_val(sv);
+        if ms < 0 then (false, #none, kp.transform) else if ms == new_vid then (true, #none, #root) else (
+          true,
+          #some(ms),
+          kp.transform,
+        )
+      },
+    };
+    if !src_ok { #ok((builder, seen1)) } else {
+      st = loop i {
+        initial .steps: [KeyStep] = [];
+        initial .ok = true;
+        while i < kp.keypath.steps.len && ok;
+        match kp.keypath.steps[i] {
+          #outOfBounds -> {
+            ok' = false;
+          },
+          #dynamicKey(dv) -> {
+            mv = map_val(dv);
+            if mv < 0 || mv == new_vid {
+              ok' = false;
+            } else {
+              steps' = steps.push(#dynamicKey(mv));
+            };
+          },
+          other -> {
+            steps' = steps.push(other);
+          },
+        };
+      };
+      if !st.ok { #ok((builder, seen1)) } else {
+        cloned = kp with {
+          value = new_vid,
+          source = new_src,
+          transform = new_tr,
+          keypath = KeyPath(steps: st.steps),
+        };
+        match builder_attach_keypath(builder, cloned) { #err(e) -> #err(e), b1 -> #ok((b1, seen1)) }
+      }
+    }
+  }
+}
+
+/// Returns the lookup key combining `(caller_clone_idx_or_neg1, span_start, base_fid)` for call-site
+/// specialization rewrites.
+callsite_index_key(caller_idx: int, span: Span, base_fid: FuncId) -> Utf8String {
+  int_to_str(caller_idx) ++ ":" ++ int_to_str(span.start.raw) ++ ":" ++ int_to_str(base_fid)
+}

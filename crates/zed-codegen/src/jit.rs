@@ -14,7 +14,9 @@ use zed_zir::{FuncId, ModuleRcPlan, OwnershipMode, SharePlan, ShareRoots, ShareS
 
 use crate::abi_map::{AtomTable, ConstBlobPool, ValRepr, declare_rt_symbols, register_rt_symbols};
 use crate::proof_opts::{OptStats, analyze_module_opts};
-use crate::rt_owned::contains_closure;
+use crate::rt_owned::{
+    FUNC_MAY_INDIRECT, FUNC_MAY_LAMBDA, compute_func_closure_flags, contains_closure,
+};
 use crate::ssa_lower::{LowerOpts, lower_module_inner};
 use crate::ssa_lower_fuel::{FuelLimits, widen_zir_for_fuel};
 use crate::tail_call::prepare_module_for_codegen_opts;
@@ -56,8 +58,7 @@ pub struct JitModule {
     param_modes: DenseMap<FuncId, Vec<OwnershipMode>>,
     param_specs: DenseMap<FuncId, Vec<ParamExpectation>>,
     names: FastHashMap<SymId, Option<FuncId>>,
-    has_lambdas: bool,
-    has_indirect_apply: bool,
+    func_closure_flags: DenseMap<FuncId, u8>,
     frame_callables_lowered: usize,
     loop_gen_thetas_lowered: usize,
     stats: OptStats,
@@ -286,17 +287,18 @@ impl JitModule {
         ctx: &mut RtContext,
         args: &[Word],
     ) -> Result<Word, CodegenError> {
-        let code_ptr = *self
-            .wrappers
-            .get(func)
-            .ok_or(CodegenError::InvalidFuncId(func))?;
+        let Some(&code_ptr) = self.wrappers.get(func) else {
+            return Err(CodegenError::InvalidFuncId(func));
+        };
         let modes = self.param_modes.get(func).map_or(&[][..], Vec::as_slice);
         let specs = self.param_specs.get(func).map_or(&[][..], Vec::as_slice);
+        let cflags = self.func_closure_flags.get(func).copied().unwrap_or(0);
         if args.len() != modes.len() {
+            let (expected, got) = (modes.len(), args.len());
             return Err(CodegenError::ArityMismatch {
                 func,
-                expected: modes.len(),
-                got: args.len(),
+                expected,
+                got,
             });
         }
         // Validate arguments and retain Owned parameters in one pass, rolling back
@@ -308,15 +310,14 @@ impl JitModule {
             {
                 let step = match validate_arg_word(ctx, arg, spec) {
                     Err(err) => Err(err),
-                    Ok(()) if self.has_indirect_apply && contains_closure(ctx, arg) => {
-                        Err(CodegenError::Runtime(
-                            "closure argument cannot cross safe JitModule boundary".to_owned(),
-                        ))
+                    Ok(()) if (cflags & FUNC_MAY_INDIRECT) != 0 && contains_closure(ctx, arg) => {
+                        let msg = "closure argument cannot cross safe JitModule boundary";
+                        Err(CodegenError::Runtime(msg.to_owned()))
                     }
-                    Ok(()) if mode == OwnershipMode::Owned => match ctx.heap.inc_rc(arg) {
-                        Ok(()) => Ok(()),
-                        Err(e) => Err(CodegenError::Runtime(e.to_string())),
-                    },
+                    Ok(()) if mode == OwnershipMode::Owned => ctx
+                        .heap
+                        .inc_rc(arg)
+                        .map_err(|e| CodegenError::Runtime(e.to_string())),
                     Ok(()) => Ok(()),
                 };
                 if let Err(err) = step {
@@ -343,11 +344,10 @@ impl JitModule {
         let _ = &self.jit;
         // SAFETY: `result` was just returned by JIT code operating exclusively on `ctx.heap`.
         unsafe {
-            if self.has_lambdas && contains_closure(ctx, result) {
+            if (cflags & FUNC_MAY_LAMBDA) != 0 && contains_closure(ctx, result) {
                 let _ = ctx.heap.dec_rc(result);
-                return Err(CodegenError::Runtime(
-                    "closure value cannot escape JitModule lifetime".to_owned(),
-                ));
+                let msg = "closure value cannot escape JitModule lifetime";
+                return Err(CodegenError::Runtime(msg.to_owned()));
             }
         }
         Ok(result)
@@ -458,12 +458,11 @@ fn finalize_jit_module(
         .map(|m| invert_func_remap(m, zir.funcs.len()));
     let ext_id = |fid: FuncId| inv.as_ref().map_or(fid, |v| v[fid.0 as usize]);
     let entry = zir.entry.map(ext_id);
-    let n = zir.funcs.len();
-    let (mut wrappers, mut param_modes, mut param_specs) = (
-        DenseMap::with_capacity(n),
-        DenseMap::with_capacity(n),
-        DenseMap::with_capacity(n),
-    );
+    let (n, raw_flags) = (zir.funcs.len(), compute_func_closure_flags(zir));
+    let mut wrappers = DenseMap::with_capacity(n);
+    let mut param_modes = DenseMap::with_capacity(n);
+    let mut param_specs = DenseMap::with_capacity(n);
+    let mut func_closure_flags = DenseMap::with_capacity(n);
     let mut names: FastHashMap<SymId, Option<FuncId>> = FastHashMap::default();
     for (fid, &meta) in lowered.funcs.iter() {
         let ext = ext_id(fid);
@@ -473,6 +472,7 @@ fn finalize_jit_module(
             ext,
             build_param_expectations(zir, &prep.opt_plan, meta.body),
         );
+        func_closure_flags.insert(ext, raw_flags[fid.0 as usize]);
         names
             .entry(meta.name)
             .and_modify(|s| *s = None)
@@ -485,8 +485,7 @@ fn finalize_jit_module(
         param_modes,
         param_specs,
         names,
-        has_lambdas: lowered.has_lambdas,
-        has_indirect_apply: lowered.has_indirect_apply,
+        func_closure_flags,
         frame_callables_lowered: lowered.frame_callables_lowered,
         loop_gen_thetas_lowered: lowered.loop_gen_thetas_lowered,
         stats: prep.opt_plan.stats,

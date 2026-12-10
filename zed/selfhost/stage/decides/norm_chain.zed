@@ -1,0 +1,315 @@
+//! Strictly iterative `StageLimits(W, M)`-metered witness-producing monoid and commutative-monoid normalizers
+//! emitting verifiable `ProofTerm::Chain` certificates checked independently by `ProofKernel`.
+//!
+//! Mirrors: crates/zed-stage/src/decides/norm_chain.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{SymId};
+
+import verify.proof_kernel.check.{proof_kernel_verify};
+
+import verify.proof_kernel.context.{LawContext, Theorem, law_context_get};
+
+import verify.proof_kernel.expr.{ProofExpr, expr_bool, expr_call};
+
+import verify.proof_kernel.expr_ops.{expr_eq};
+
+import verify.proof_kernel.term.{LawId, PathStep, ProofTerm, SymExprBind};
+
+import stage.decides.{DecidesError};
+
+import stage.decides.kernel_exec.{
+  ReflectMeter,
+  estimate_expr_bytes,
+  reflect_meter_charge_bytes,
+  reflect_meter_tick,
+};
+
+import stage.decides.norm_sort.{
+  MonoidNormConfig,
+  RewriteRecord,
+  assemble_chain_proof,
+  replace_at,
+  sort_spine_with_swaps,
+};
+
+/// Validates law [id] exists in [ctx] with [expected] binders and returns its binder vector.
+local law_binders(ctx: LawContext, id: LawId, expected: int, name: Utf8String) -> #ok([SymId])
+  | #err(DecidesError) {
+  match law_context_get(ctx, id) {
+    #none -> #err(#soundnessLawInvalid(name, "theory rewrite law missing from LawContext")),
+    #some(law_rec) -> if law_rec.binders.len != expected {
+      #err(#soundnessLawInvalid(name, "theory rewrite law binder arity mismatch"))
+    } else { #ok(law_rec.binders) },
+  }
+}
+
+/// Checks whether [expr] is zero-arity constant call `sym()`.
+local is_const_call(expr: ProofExpr, sym: SymId) -> bool = match expr {
+  #call(c) -> c.func.raw == sym.raw && c.args.len == 0,
+  _ -> false,
+};
+
+/// Descends [depth] right-child steps (`CallArg(1)`) down [root].
+local node_at_right_spine(root: ProofExpr, depth: int) -> ProofExpr {
+  loop _i {
+    initial .cur = root;
+    while _i < depth;
+    cur' = match cur {
+      #call(c) -> if c.args.len >= 2 then (c.args[1] else #outOfBounds -> cur) else cur,
+      _ -> cur,
+    };
+  }.cur
+}
+
+/// Tries one left-id, assoc, or right-id reduction at right-spine [path].
+local try_id_or_assoc(
+  root: ProofExpr,
+  path: [PathStep],
+  args: [ProofExpr],
+  cfg: MonoidNormConfig,
+  assoc_b: [SymId],
+  lid_b: SymId | #none,
+  rid_b: SymId | #none,
+) -> RewriteRecord | #none {
+  a0 = args[0] else #outOfBounds -> expr_bool(false);
+  a1 = args[1] else #outOfBounds -> expr_bool(false);
+  lid_hit = match cfg.identity {
+    #none -> #none,
+    id_sym -> match cfg.left_id_law {
+      #none -> #none,
+      lid_law -> match lid_b {
+        #none -> #none,
+        b -> if is_const_call(a0, id_sym) {
+          RewriteRecord(
+            rule: lid_law,
+            direction: #leftToRight,
+            sub_path: path,
+            bindings: [SymExprBind(var: b, expr: a1)],
+            after: replace_at(root, path, a1),
+          )
+        } else { #none },
+      },
+    },
+  };
+  match lid_hit {
+    #none -> {
+      assoc_hit = match a0 {
+        #call(ic) -> if ic.func.raw == cfg.op.raw && ic.args.len == 2 {
+          ia = ic.args[0] else #outOfBounds -> expr_bool(false);
+          ib = ic.args[1] else #outOfBounds -> expr_bool(false);
+          repl = expr_call(cfg.op, [ia, expr_call(cfg.op, [ib, a1])]);
+          b0 = assoc_b[0] else #outOfBounds -> SymId(raw: 0);
+          b1 = assoc_b[1] else #outOfBounds -> SymId(raw: 0);
+          b2 = assoc_b[2] else #outOfBounds -> SymId(raw: 0);
+          RewriteRecord(
+            rule: cfg.assoc_law,
+            direction: #leftToRight,
+            sub_path: path,
+            bindings: [
+              SymExprBind(var: b0, expr: ia),
+              SymExprBind(var: b1, expr: ib),
+              SymExprBind(var: b2, expr: a1),
+            ],
+            after: replace_at(root, path, repl),
+          )
+        } else { #none },
+        _ -> #none,
+      };
+      match assoc_hit {
+        #none -> match cfg.identity {
+          #none -> #none,
+          id_sym -> match cfg.right_id_law {
+            #none -> #none,
+            rid_law -> match rid_b {
+              #none -> #none,
+              b -> if is_const_call(a1, id_sym) {
+                RewriteRecord(
+                  rule: rid_law,
+                  direction: #leftToRight,
+                  sub_path: path,
+                  bindings: [SymExprBind(var: b, expr: a0)],
+                  after: replace_at(root, path, a0),
+                )
+              } else { #none },
+            },
+          },
+        },
+        r -> r,
+      }
+    },
+    r -> r,
+  }
+}
+
+/// Incrementally flattens [start] to a right-associated spine eliminating identities (zero root restarts).
+local flatten_spine_incremental(
+  start: ProofExpr,
+  cfg: MonoidNormConfig,
+  assoc_b: [SymId],
+  lid_b: SymId | #none,
+  rid_b: SymId | #none,
+  meter0: ReflectMeter,
+) -> #ok((ProofExpr, [RewriteRecord], ReflectMeter)) | #err(DecidesError) {
+  match reflect_meter_charge_bytes(meter0, estimate_expr_bytes(start)) {
+    #err(e) -> #err(e),
+    #ok(m0) -> {
+      res = loop {
+        initial .cur = start;
+        initial path: [PathStep] = [];
+        initial .steps: [RewriteRecord] = [];
+        initial .m = m0;
+        initial done = false;
+        initial .err: DecidesError | #none = #none;
+        while !done && match err { #none -> true, _ -> false };
+        match reflect_meter_tick(m, 1) {
+          #err(e) -> {
+            err' = e;
+          },
+          #ok(m1) -> {
+            sub = node_at_right_spine(cur, path.len);
+            match sub {
+              #call(c) -> if c.func.raw == cfg.op.raw && c.args.len == 2 {
+                match try_id_or_assoc(cur, path, c.args, cfg, assoc_b, lid_b, rid_b) {
+                  #none -> {
+                    m' = m1;
+                    path' = path.push(#callArg(1));
+                  },
+                  rec -> match reflect_meter_charge_bytes(m1, estimate_expr_bytes(rec.after)) {
+                    #err(e) -> {
+                      m' = m1;
+                      err' = e;
+                    },
+                    #ok(m2) -> {
+                      m' = m2;
+                      steps' = steps.push(rec);
+                      cur' = rec.after;
+                      if path.len > 0 {
+                        exposed_id = match cfg.identity {
+                          #none -> false,
+                          id_sym -> is_const_call(node_at_right_spine(rec.after, path.len), id_sym),
+                        };
+                        if exposed_id {
+                          (p1, _) = path.pop() else #empty -> ([], #unaryArg);
+                          path' = p1;
+                        };
+                      };
+                    },
+                  },
+                };
+              } else {
+                m' = m1;
+                done' = true;
+              },
+              _ -> {
+                m' = m1;
+                done' = true;
+              },
+            };
+          },
+        };
+      };
+      match res.err { #none -> #ok((res.cur, res.steps, res.m)), e -> #err(e) }
+    },
+  }
+}
+
+/// Normalizes one side (`lhs` or `rhs`) via flattening and optional commutative sorting.
+local normalize_side(
+  start: ProofExpr,
+  cfg: MonoidNormConfig,
+  assoc_b: [SymId],
+  comm_b: [SymId] | #none,
+  lid_b: SymId | #none,
+  rid_b: SymId | #none,
+  meter0: ReflectMeter,
+) -> #ok((ProofExpr, [RewriteRecord], ReflectMeter)) | #err(DecidesError) {
+  match flatten_spine_incremental(start, cfg, assoc_b, lid_b, rid_b, meter0) {
+    #err(e) -> #err(e),
+    #ok((cur1, steps1, m1)) -> match cfg.comm_law {
+      #none -> #ok((cur1, steps1, m1)),
+      comm_law -> match comm_b {
+        #none -> #ok((cur1, steps1, m1)),
+        cb -> sort_spine_with_swaps(cur1, cfg.op, cfg.assoc_law, assoc_b, comm_law, cb, steps1, m1),
+      },
+    },
+  }
+}
+
+/// Normalizes both sides of `goal: lhs == rhs`, emits a complete `ProofTerm::Chain`, and independently
+/// verifies it via `verify.proof_kernel.check.proof_kernel_verify`.
+///
+/// Mirrors `crates/zed-stage/src/decides/norm_chain.rs::run_monoid_normalizer`.
+run_monoid_normalizer(
+  name: Utf8String,
+  cfg: MonoidNormConfig,
+  law_ctx: LawContext,
+  goal: ProofExpr,
+  meter0: ReflectMeter,
+) -> #ok((Theorem, ProofTerm, ReflectMeter)) | #err(DecidesError) {
+  match goal {
+    #binary(b) -> if b.op != #eq {
+      #err(#normalizerRefuted(name, "monoid normalizer requires an equality goal `lhs == rhs`"))
+    } else {
+      match law_binders(law_ctx, cfg.assoc_law, 3, name) {
+        #err(e) -> #err(e),
+        #ok(assoc_b) -> {
+          comm_res: #ok([SymId] | #none) | #err(DecidesError) = match cfg.comm_law {
+            #none -> #ok(#none),
+            cl -> match law_binders(law_ctx, cl, 2, name) { #err(e) -> #err(e), #ok(bs) -> #ok(bs) },
+          };
+          match comm_res {
+            #err(e) -> #err(e),
+            #ok(comm_b) -> {
+              lid_res: #ok(SymId | #none) | #err(DecidesError) = match cfg.left_id_law {
+                #none -> #ok(#none),
+                ll -> match law_binders(law_ctx, ll, 1, name) {
+                  #err(e) -> #err(e),
+                  #ok(bs) -> #ok(bs[0] else #outOfBounds -> SymId(raw: 0)),
+                },
+              };
+              rid_res: #ok(SymId | #none) | #err(DecidesError) = match cfg.right_id_law {
+                #none -> #ok(#none),
+                rl -> match law_binders(law_ctx, rl, 1, name) {
+                  #err(e) -> #err(e),
+                  #ok(bs) -> #ok(bs[0] else #outOfBounds -> SymId(raw: 0)),
+                },
+              };
+              match lid_res {
+                #err(e) -> #err(e),
+                #ok(lid_b) -> match rid_res {
+                  #err(e) -> #err(e),
+                  #ok(rid_b) -> match normalize_side(b.lhs, cfg, assoc_b, comm_b, lid_b, rid_b, meter0) {
+                    #err(e) -> #err(e),
+                    #ok((lhs_nf, lhs_steps, m1)) -> match normalize_side(
+                      b.rhs,
+                      cfg,
+                      assoc_b,
+                      comm_b,
+                      lid_b,
+                      rid_b,
+                      m1,
+                    ) {
+                      #err(e) -> #err(e),
+                      #ok((rhs_nf, rhs_steps, m2)) -> if !expr_eq(lhs_nf, rhs_nf) {
+                        #err(#normalizerRefuted(name, "normalized LHS and RHS do not match"))
+                      } else {
+                        match assemble_chain_proof(b.lhs, b.rhs, lhs_steps, rhs_steps, cfg, lid_b, goal, m2) {
+                          #err(e) -> #err(e),
+                          #ok((proof_term, m3)) -> match proof_kernel_verify(law_ctx, goal, proof_term) {
+                            #err(pe) -> #err(#kernelProof(pe)),
+                            #ok(thm) -> #ok((thm, proof_term, m3)),
+                          },
+                        }
+                      },
+                    },
+                  },
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+    _ -> #err(#normalizerRefuted(name, "monoid normalizer requires an equality goal `lhs == rhs`")),
+  }
+}
