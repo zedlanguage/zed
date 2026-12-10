@@ -1,0 +1,424 @@
+//! Interval comparisons, counterexample sampling, exhaustiveness, and reflexivity checks.
+//!
+//! Mirrors: crates/zed-check/src/obligations/surface_poly.rs
+
+import check.contracts.require.{integer_domain};
+
+import check.obligations.surface_poly.{
+  Poly,
+  SurfaceEvalOutcome,
+  is_exact_int_type_name,
+  is_unsigned_int_type_name,
+  param_type_name,
+  poly_fmt_int,
+  poly_parse_mono,
+  poly_sub,
+};
+
+import domains.interval.{
+  Interval,
+  iv_add,
+  iv_as_singleton,
+  iv_at_least,
+  iv_closed,
+  iv_lo,
+  iv_mul,
+  iv_singleton,
+  iv_top,
+};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr, arena_pat, arena_ty};
+
+import syntax.ast.expr_ops.{BinOp, Param};
+
+import syntax.ast.ids.{ExprId, PatId, TypeId};
+
+/// Builds per-parameter integer intervals from written parameter types.
+build_param_intervals(ast: AstArena, params: [Param], it: StringInterner) -> Map(int, Interval) = loop i {
+  initial .m: Map(int, Interval) = Map();
+  while i < params.len;
+  match params[i] {
+    #outOfBounds -> {
+      break;
+    },
+    p -> {
+      iv = match param_type_name(ast, p, it) {
+        "u8" -> iv_closed(#finite(v: 0), #finite(v: 255)),
+        "u16" -> iv_closed(#finite(v: 0), #finite(v: 65535)),
+        "u32" -> iv_at_least(0),
+        "u64" -> iv_at_least(0),
+        "u128" -> iv_at_least(0),
+        _ -> match p.ty {
+          #none -> iv_top(),
+          tid -> match integer_domain(ast, it, tid) { #none -> iv_top(), d -> d },
+        },
+      };
+      m' = m.set(p.name.raw, iv);
+    },
+  };
+}.m;
+
+/// Evaluates polynomial [diff] at concrete assignment [env].
+local eval_poly_at(diff: Poly, env: Map(int, int)) -> int {
+  ks = diff.terms.keys();
+  loop ti {
+    initial .sum = 0;
+    while ti < ks.len;
+    k = ks[ti] else #outOfBounds -> "";
+    c = diff.terms.get(k) else #notFound -> 0;
+    ps = poly_parse_mono(k);
+    term = loop fi {
+      initial .t = c;
+      while fi < ps.len;
+      match ps[fi] {
+        #outOfBounds -> {
+          break;
+        },
+        pe -> {
+          v = env.get(pe[0]) else #notFound -> 0;
+          t' = loop ei {
+            initial .x = t;
+            while ei < pe[1];
+            x' = x * v;
+          }.x;
+        },
+      };
+    }.t;
+    sum' = sum + term;
+  }.sum
+}
+
+/// Samples small integer points to find a concrete non-zero counterexample for [diff].
+sample_poly_ne_zero(ast: AstArena, diff: Poly, params: [Param], it: StringInterner) -> Utf8String | #none {
+  any_u = loop i {
+    initial .f = false;
+    while i < params.len && !f;
+    f' = match params[i] {
+      #outOfBounds -> f,
+      p -> match param_type_name(ast, p, it) {
+        #none -> f,
+        tn -> if is_unsigned_int_type_name(tn) then true else f,
+      },
+    };
+  }.f;
+  bases: [int] = if any_u then [0, 1, 2, 3] else [0, 1, 2, -1];
+  loop bi {
+    initial .wit: Utf8String | #none = #none;
+    while bi < bases.len && wit is #none;
+    base = bases[bi] else #outOfBounds -> 0;
+    env = loop pi {
+      initial .e: Map(int, int) = Map();
+      while pi < params.len;
+      e' = match params[pi] { #outOfBounds -> e, p -> e.set(p.name.raw, base + pi) };
+    }.e;
+    if eval_poly_at(diff, env) != 0 {
+      wit' = loop pi {
+        initial .s = "";
+        while pi < params.len;
+        match params[pi] {
+          #outOfBounds -> {
+            break;
+          },
+          p -> {
+            pn = match interner_resolve(it, p.name) { #none -> "_", nm -> nm };
+            part = pn ++ "=" ++ poly_fmt_int(base + pi);
+            s' = if pi == 0 then part else s ++ ", " ++ part;
+          },
+        };
+      }.s;
+    };
+  }.wit
+}
+
+/// Checks a polynomial comparison `pl op pr` via interval arithmetic over [intervals].
+check_interval_cmp(op: BinOp, pl: Poly, pr: Poly, intervals: Map(int, Interval)) -> bool {
+  diff_opt: Poly | #none = match op {
+    #eq -> poly_sub(pl, pr),
+    #ge -> poly_sub(pl, pr),
+    #gt -> poly_sub(pl, pr),
+    #le -> poly_sub(pr, pl),
+    #lt -> poly_sub(pr, pl),
+    _ -> #none,
+  };
+  match diff_opt {
+    #none -> false,
+    diff -> {
+      ks = diff.terms.keys();
+      acc = loop ti {
+        initial .iv = iv_singleton(0);
+        while ti < ks.len;
+        k = ks[ti] else #outOfBounds -> "";
+        c = diff.terms.get(k) else #notFound -> 0;
+        ps = poly_parse_mono(k);
+        term = loop fi {
+          initial .t = iv_singleton(c);
+          while fi < ps.len;
+          match ps[fi] {
+            #outOfBounds -> {
+              break;
+            },
+            pe -> {
+              base = intervals.get(pe[0]) else #notFound -> iv_top();
+              t' = loop ei {
+                initial .x = t;
+                while ei < pe[1];
+                x' = iv_mul(x, base);
+              }.x;
+            },
+          };
+        }.t;
+        iv' = iv_add(iv, term);
+      }.iv;
+      if op is #eq { match iv_as_singleton(acc) { #none -> false, v -> v == 0 } } else {
+        need = if op is #gt || op is #lt then 1 else 0;
+        match iv_lo(acc) { #none -> false, b -> match b { #finite(lo) -> lo >= need, _ -> false } }
+      }
+    },
+  }
+}
+
+/// Scans one unguarded match arm pattern for catch-all / boolean coverage flags.
+local scan_arm_pat(ast: AstArena, root: PatId) -> (bool, bool, bool, bool) {
+  sub = loop {
+    initial stk: [PatId] = [root];
+    initial .ca = false;
+    initial .st = false;
+    initial .sf = false;
+    initial .so = false;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, pid) -> match arena_pat(ast, pid) {
+        #wild -> {
+          stk' = rest;
+          ca' = true;
+        },
+        #name(_) -> {
+          stk' = rest;
+          ca' = true;
+        },
+        #bool(b) -> {
+          stk' = rest;
+          if b {
+            st' = true;
+          } else {
+            sf' = true;
+          };
+        },
+        #or(xs) -> {
+          stk' = rest ++ xs;
+        },
+        _ -> {
+          stk' = rest;
+          so' = true;
+        },
+      },
+    };
+  };
+  (sub.ca, sub.st, sub.sf, sub.so)
+}
+
+/// Inspects an `@exhaustive` target expression (unguarded catch-all or complete `bool` coverage).
+check_exhaustive_expr(ast: AstArena, root: ExprId) -> SurfaceEvalOutcome {
+  cur = loop {
+    initial .c = root;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, c) {
+      #annotated(ae) -> {
+        c' = ae.expr;
+      },
+      #block(bl) -> if bl.stmts.len == 0 {
+        match bl.tail {
+          #none -> {
+            done' = true;
+          },
+          t -> {
+            c' = t;
+          },
+        }
+      } else {
+        done' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.c;
+  match arena_expr(ast, cur) {
+    #match(me) -> {
+      st = loop i {
+        initial .ca = false;
+        initial .st2 = false;
+        initial .sf2 = false;
+        initial .so2 = false;
+        while i < me.arms.len;
+        match me.arms[i] {
+          #outOfBounds -> {
+            break;
+          },
+          arm -> if arm.guard is #none {
+            p = scan_arm_pat(ast, arm.pat);
+            ca' = ca || p[0];
+            st2' = st2 || p[1];
+            sf2' = sf2 || p[2];
+            so2' = so2 || p[3];
+          },
+        };
+      };
+      if st.ca || st.st2 && st.sf2 && !st.so2 { #proved(#checkedExhaustive) } else if !st.so2
+        && st.st2 != st.sf2 {
+        miss = if st.st2 then "false" else "true";
+        #refuted(witness: "non-exhaustive `@exhaustive match`: missing unguarded `" ++ miss ++ "` arm")
+      } else { #open }
+    },
+    _ -> #open,
+  }
+}
+
+/// Returns `true` iff [tid] is guaranteed exact and NaN-free under `==`.
+local type_is_exact_reflexive(ast: AstArena, root: TypeId, it: StringInterner) -> bool = loop {
+  initial stk: [TypeId] = [root];
+  initial .ok = true;
+  while stk.len > 0 && ok;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, tid) -> match arena_ty(ast, tid) {
+      #name(path) -> {
+        stk' = rest;
+        if path.len == 0 {
+          ok' = false;
+        } else {
+          nm = match interner_resolve(it, path[path.len - 1] else #outOfBounds -> SymId(raw: 0)) {
+            #none -> "",
+            s -> s,
+          };
+          if !is_exact_int_type_name(nm)
+            && nm != "bool"
+            && nm != "rat"
+            && nm != "Utf8String"
+            && nm != "char"
+            && nm != "byte" {
+            ok' = false;
+          };
+        };
+      },
+      #array(el) -> {
+        stk' = rest.push(el);
+      },
+      #range(r) -> {
+        stk' = rest.push(r.base);
+      },
+      #tuple(xs) -> {
+        stk' = rest ++ xs;
+      },
+      _ -> {
+        ok' = false;
+      },
+    },
+  };
+}.ok;
+
+/// Returns `true` iff binary operator [op] is exact and total on reflexive operands.
+local is_reflexive_bin_op(op: BinOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #intDiv -> true,
+  #mod -> true,
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #and -> true,
+  #or -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [root] is total and reflexive under `==` (exact non-float leaves & ops).
+reflexive_safe(ast: AstArena, root: ExprId, params: [Param], it: StringInterner) -> bool {
+  safe_ps = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < params.len;
+    m' = match params[i] {
+      #outOfBounds -> m,
+      p -> match p.ty {
+        #none -> m,
+        tid -> if type_is_exact_reflexive(ast, tid, it) then m.set(p.name.raw, true) else m,
+      },
+    };
+  }.m;
+  loop {
+    initial stk: [ExprId] = [root];
+    initial .ok = true;
+    while stk.len > 0 && ok;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, eid) -> match arena_expr(ast, eid) {
+        #int(_) -> {
+          stk' = rest;
+        },
+        #rat(_) -> {
+          stk' = rest;
+        },
+        #bool(_) -> {
+          stk' = rest;
+        },
+        #string(_) -> {
+          stk' = rest;
+        },
+        #atom(_) -> {
+          stk' = rest;
+        },
+        #name(sym) -> {
+          stk' = rest;
+          if !safe_ps.contains(sym.raw) {
+            ok' = false;
+          };
+        },
+        #unary(u) -> {
+          stk' = rest.push(u.operand);
+        },
+        #binary(b) -> if is_reflexive_bin_op(b.op) {
+          stk' = rest.push(b.rhs).push(b.lhs);
+        } else {
+          ok' = false;
+        },
+        #tuple(xs) -> {
+          stk' = rest ++ xs;
+        },
+        #array(xs) -> {
+          stk' = rest ++ xs;
+        },
+        #annotated(ae) -> {
+          stk' = rest.push(ae.expr);
+        },
+        #block(bl) -> if bl.stmts.len == 0 {
+          match bl.tail {
+            #none -> {
+              ok' = false;
+            },
+            t -> {
+              stk' = rest.push(t);
+            },
+          }
+        } else {
+          ok' = false;
+        },
+        _ -> {
+          ok' = false;
+        },
+      },
+    };
+  }.ok
+}

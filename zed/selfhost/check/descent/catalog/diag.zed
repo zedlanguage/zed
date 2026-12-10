@@ -1,0 +1,243 @@
+//! Structured `@total`, `@fuel`, and `@preallocated` diagnostic rendering helpers.
+//!
+//! Mirrors: crates/zed-check/src/descent/catalog/diag.rs
+
+import check.descent.annots.{DeclTermAnnots};
+
+import check.descent.facts_step.{FnBodyAnalysis};
+
+import check.descent.model.{
+  CycleWitness,
+  DescentFnSig,
+  DescentMemoryVerdict,
+  E_FUEL_SCC_MISMATCH,
+  E_INVALID_FUEL,
+  E_PREALLOCATED_UNBOUNDED,
+  E_TOTAL_UNPROVED_TERMINATION,
+  EndingVerdict,
+  SizeChangeGraph,
+};
+
+import check.rec.calls.{NonTotalCallSite};
+
+import diag.model.{DiagDoc, diag_error, diag_with_derivation_step, diag_with_note, diag_with_secondary_label};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import types.arena.{ty_atom};
+
+import types.arena_node.{TypeArena};
+
+import types.subtype.{arena_is_subtype};
+
+/// Analyzed member of a declaration SCC handed into catalog classification.
+struct SccMemberData {
+  def_id: int,
+  sig: DescentFnSig,
+  annots: DeclTermAnnots,
+  analysis: FnBodyAnalysis,
+  neg_rec_calls: [NonTotalCallSite],
+}
+
+/// Formats a non-negative integer for diagnostic messages.
+local fmt_nat(n: int) -> Utf8String = if n == 0 { "0" } else {
+  loop {
+    initial x = n;
+    initial .acc = "";
+    while x > 0;
+    d = x mod 10;
+    ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
+    acc' = ch ++ acc;
+    x' = x div 10;
+  }.acc
+};
+
+/// Verifies explicit return type on a fuel-consuming `@fuel(n)` function includes `#fuelExhausted`.
+check_fuel_return_type(arena: TypeArena, member: SccMemberData, exhaust_atom: SymId, consumes_fuel: bool) -> (
+  TypeArena,
+  DiagDoc | #none,
+) = if !consumes_fuel { (arena, #none) } else {
+  match member.sig.ret_span {
+    #none -> (arena, #none),
+    rsp -> {
+      ar = ty_atom(arena, exhaust_atom.raw);
+      if arena_is_subtype(ar.arena, ar.id.raw, member.sig.ret_ty.raw) { (ar.arena, #none) } else {
+        d = diag_with_note(
+          diag_error(
+            E_INVALID_FUEL,
+            rsp,
+            "explicit return type on `@fuel(n)` function must include `#fuelExhausted`",
+          ),
+          "widen the return type annotation with `| #fuelExhausted` or omit the return type annotation",
+        );
+        (ar.arena, d)
+      }
+    },
+  }
+};
+
+/// Enforces identical `@fuel(n)` bounds across all peers of a mutually recursive SCC.
+check_scc_fuel_consistency(it: StringInterner, members: [SccMemberData]) -> (bool, [DiagDoc]) = if members.len
+  <= 1 { (false, []) } else {
+  anchor_opt = loop i {
+    initial .found: SccMemberData | #none = #none;
+    while i < members.len && found is #none;
+    match members[i] {
+      #outOfBounds -> {
+        break;
+      },
+      m -> if !(m.annots.fuel is #none) && !(m.annots.fuel_exhaust_atom is #none) {
+        found' = m;
+      },
+    };
+  }.found;
+  match anchor_opt {
+    #none -> (false, []),
+    anc -> {
+      alimit = match anc.annots.fuel { #none -> 0, l -> l };
+      aname = match interner_resolve(it, anc.sig.name) { #none -> "?", s -> s };
+      aspan = match anc.annots.fuel_span { #none -> anc.sig.span, s -> s };
+      st = loop i {
+        initial .mismatch = false;
+        initial .diags: [DiagDoc] = [];
+        while i < members.len;
+        match members[i] {
+          #outOfBounds -> {
+            break;
+          },
+          m -> {
+            same = match m.annots.fuel { #none -> false, ml -> ml == alimit };
+            if !same {
+              mismatch' = true;
+              mname = match interner_resolve(it, m.sig.name) { #none -> "?", s -> s };
+              sp = match m.annots.fuel_span { #none -> m.sig.span, s -> s };
+              msg = match m.annots.fuel {
+                #none -> "mutually recursive function `"
+                  ++ mname
+                  ++ "` is missing `@fuel("
+                  ++ fmt_nat(alimit)
+                  ++ ")` required by SCC peer `"
+                  ++ aname
+                  ++ "`",
+                ol -> "mutually recursive function `"
+                  ++ mname
+                  ++ "` declares `@fuel("
+                  ++ fmt_nat(ol)
+                  ++ ")`, conflicts with `"
+                  ++ aname
+                  ++ "`'s `@fuel("
+                  ++ fmt_nat(alimit)
+                  ++ ")`",
+              };
+              d0 = diag_error(E_FUEL_SCC_MISMATCH, sp, msg);
+              d1 = diag_with_secondary_label(
+                d0,
+                aspan,
+                "peer `" ++ aname ++ "` declares `@fuel(" ++ fmt_nat(alimit) ++ ")` here",
+              );
+              d2 = diag_with_note(
+                d1,
+                "annotate every function in a mutually recursive SCC with the exact same `@fuel(n)` limit",
+              );
+              diags' = diags.push(d2);
+            };
+          },
+        };
+      };
+      (st.mismatch, st.diags)
+    },
+  }
+};
+
+/// Human-readable reason description for a [CycleWitness].
+describe_witness_reason(witness: CycleWitness) -> Utf8String = match witness.reason {
+  #noLexicographicRank -> "no polynomial BKN07 lexicographic ranking tuple decreases "
+    ++ "across all cycle call sites",
+  #negativeRecursiveCall(_, _) -> "body calls through a negative recursive type (`Mu` with "
+    ++ "contravariant self-reference)",
+  #unboundedLoop(_, _) -> "loop lacks a proven finite domain, decreasing numeric variant, "
+    ++ "or finite-height `fix` order",
+  #invalidMeasure -> "explicit `@measure` failed non-negativity or descent check",
+  #unprovedCallee(_) -> "body invokes a callee whose termination is unproved",
+  #nonFiniteCombinator -> "collection combinator operates on a non-finite domain",
+  #indirectCall(_, _) -> "body invokes an unproved function value or indirect callback",
+};
+
+/// Formats the proved parameter edges of a [SizeChangeGraph].
+format_graph_edges(g: SizeChangeGraph) -> Utf8String = if g.edges.len == 0 {
+  "no parameter descent edges"
+} else {
+  loop i {
+    initial .out = "";
+    while i < g.edges.len;
+    match g.edges[i] {
+      #outOfBounds -> {
+        break;
+      },
+      e -> {
+        op = if e.rel is #strict then "<" else "<=";
+        part = "p" ++ fmt_nat(e.dst_param) ++ " " ++ op ++ " p" ++ fmt_nat(e.src_param);
+        out' = if i == 0 then part else out ++ ", " ++ part;
+      },
+    };
+  }.out
+};
+
+/// Emits `@total` and `@preallocated` violation diagnostics for [member].
+emit_verdict_diagnostics(
+  it: StringInterner,
+  member: SccMemberData,
+  ending: EndingVerdict,
+  memory: DescentMemoryVerdict,
+  fuel_scc_mismatch: bool,
+) -> [DiagDoc] {
+  fn_name = match interner_resolve(it, member.sig.name) { #none -> "?", s -> s };
+  d0: [DiagDoc] = if member.annots.is_total && !fuel_scc_mismatch {
+    match ending {
+      #unproved(witness) -> {
+        sp = match member.annots.total_span { #none -> member.sig.span, s -> s };
+        detail = describe_witness_reason(witness);
+        doc0 = diag_error(
+          E_TOTAL_UNPROVED_TERMINATION,
+          sp,
+          "`@total` function `" ++ fn_name ++ "` could not be proved terminating: " ++ detail,
+        );
+        doc1 = loop i {
+          initial .d = doc0;
+          while i < witness.call_sites.len;
+          match witness.call_sites[i] {
+            #outOfBounds -> {
+              break;
+            },
+            g -> {
+              rs = format_graph_edges(g);
+              d1 = diag_with_secondary_label(d, g.span, "unranked recursive call (" ++ rs ++ ")");
+              d' = diag_with_derivation_step(d1, g.span, rs);
+            },
+          };
+        }.d;
+        doc2 = diag_with_note(
+          doc1,
+          "supply a verified `@measure(expr)`, bound recursion with `@fuel(n)`, or "
+            ++ "rewrite into the 6-entry catalog",
+        );
+        [doc2]
+      },
+      _ -> [],
+    }
+  } else { [] };
+  is_static = match memory { #staticBytes(_) -> true, _ -> false };
+  if member.annots.is_preallocated && !is_static {
+    sp = match member.annots.preallocated_span { #none -> member.sig.span, s -> s };
+    d = diag_with_note(
+      diag_error(
+        E_PREALLOCATED_UNBOUNDED,
+        sp,
+        "`@preallocated` function `" ++ fn_name ++ "` does not have a static constant memory bound",
+      ),
+      "rewrite non-tail recursion into tail recursion and avoid heap "
+        ++ "allocations inside `@preallocated` functions",
+    );
+    d0.push(d)
+  } else { d0 }
+}

@@ -1,0 +1,434 @@
+//! Exact integer linear expressions (`c_0 + sum c_i * v_i`) and floor-division step terms.
+//!
+//! Mirrors: crates/zed-check/src/descent/loops/variant_linear.rs
+
+import check.descent.annots.{parse_int_lexeme};
+
+import check.descent.loops.variant_fp.{cond_fingerprint};
+
+import domains.core_num.{floor_div};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.gen.{is_primed_name};
+
+import syntax.ast.ids.{ExprId};
+
+/// Exact integer linear combination `const_term + sum (coeff * key)`.
+///
+/// Key encoding: `"S:<raw>"` for `SymId(raw)` and `"I:<fp>"` for loop-invariant expression atoms.
+struct LinearExpr { const_term: int, terms: Map(Utf8String, int) }
+
+/// Step-next value of a variable: exact linear or `floor(num / denom) + offset`.
+type StepVal = #linear(LinearExpr) | #floorDiv(num: LinearExpr, denom: int, offset: LinearExpr);
+
+/// Formats an integer into a canonical key fragment.
+local fmt_int_key(n: int) -> Utf8String = if n == 0 { "0" } else {
+  neg = n < 0;
+  mag = if neg then -n else n;
+  s = loop {
+    initial x = mag;
+    initial .acc = "";
+    while x > 0;
+    d = x mod 10;
+    ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
+    acc' = ch ++ acc;
+    x' = x div 10;
+  }.acc;
+  if neg then "-" ++ s else s
+};
+
+/// Encodes a symbol [sym] as a [LinearExpr] variable key.
+lin_sym_key(sym: SymId) -> Utf8String = "S:" ++ fmt_int_key(sym.raw);
+
+/// Encodes a loop-invariant expression fingerprint [fp] as a [LinearExpr] atom key.
+lin_inv_key(fp: Utf8String) -> Utf8String = "I:" ++ fp;
+
+/// Constructs a constant [LinearExpr].
+lin_const(c: int) -> LinearExpr = LinearExpr(const_term: c, terms: Map());
+
+/// Constructs a unit variable [LinearExpr].
+lin_var(key: Utf8String) -> LinearExpr = LinearExpr(const_term: 0, terms: Map().set(key, 1));
+
+/// Scales [l] by integer [factor].
+lin_scale(l: LinearExpr, factor: int) -> LinearExpr = if factor == 0 { lin_const(0) } else {
+  ks = l.terms.keys();
+  ts = loop i {
+    initial .m: Map(Utf8String, int) = Map();
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> "";
+    c = l.terms.get(k) else #notFound -> 0;
+    nc = c * factor;
+    if nc != 0 {
+      m' = m.set(k, nc);
+    };
+  }.m;
+  LinearExpr(const_term: l.const_term * factor, terms: ts)
+};
+
+/// Computes `a + factor * b`.
+lin_add_scaled(a: LinearExpr, b: LinearExpr, factor: int) -> LinearExpr = if factor == 0 { a } else {
+  ks = b.terms.keys();
+  ts = loop i {
+    initial .m = a.terms;
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> "";
+    delta = (b.terms.get(k) else #notFound -> 0) * factor;
+    prev = m.get(k) else #notFound -> 0;
+    nxt = prev + delta;
+    m' = if nxt == 0 then m.remove(k) else m.set(k, nxt);
+  }.m;
+  LinearExpr(const_term: a.const_term + b.const_term * factor, terms: ts)
+};
+
+/// Computes `a + b`.
+lin_add(a: LinearExpr, b: LinearExpr) -> LinearExpr = lin_add_scaled(a, b, 1);
+
+/// Computes `a - b`.
+lin_sub(a: LinearExpr, b: LinearExpr) -> LinearExpr = lin_add_scaled(a, b, -1);
+
+/// Computes `-a`.
+lin_neg(a: LinearExpr) -> LinearExpr = lin_scale(a, -1);
+
+/// Returns `const_term` iff [l] has zero variable terms.
+lin_as_const(l: LinearExpr) -> int | #none = if l.terms.keys().len == 0 then l.const_term else #none;
+
+/// Returns `true` iff [root] is loop-invariant (mentions no [variant_syms] or primed names).
+expr_is_loop_invariant(
+  ast: AstArena,
+  it: StringInterner,
+  root: ExprId,
+  variant_syms: Map(int, bool),
+) -> bool = loop {
+  initial stk: [ExprId] = [root];
+  initial .ok = true;
+  while stk.len > 0 && ok;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, eid) -> match arena_expr(ast, eid) {
+      #int(_) -> {
+        stk' = rest;
+      },
+      #bool(_) -> {
+        stk' = rest;
+      },
+      #atom(_) -> {
+        stk' = rest;
+      },
+      #string(_) -> {
+        stk' = rest;
+      },
+      #name(s) -> {
+        stk' = rest;
+        if variant_syms.contains(s.raw) || !(is_primed_name(it, s) is #none) {
+          ok' = false;
+        };
+      },
+      #unary(u) -> {
+        stk' = rest.push(u.operand);
+      },
+      #field(f) -> {
+        stk' = rest.push(f.receiver);
+      },
+      #safeField(f) -> {
+        stk' = rest.push(f.receiver);
+      },
+      #readFacet(rf) -> {
+        stk' = rest.push(rf.receiver);
+      },
+      #binary(b) -> {
+        stk' = rest.push(b.rhs).push(b.lhs);
+      },
+      #index(ix) -> {
+        stk' = rest.push(ix.index).push(ix.receiver);
+      },
+      #else(ee) -> {
+        stk' = loop i {
+          initial .s = rest.push(ee.expr);
+          while i < ee.arms.len;
+          s' = match ee.arms[i] { #outOfBounds -> s, a -> s.push(a.body) };
+        }.s;
+      },
+      _ -> {
+        ok' = false;
+      },
+    },
+  };
+}.ok;
+
+/// Combines two step values under addition.
+local add_step_vals(l: StepVal, r: StepVal) -> StepVal | #none = match l {
+  #linear(a) -> match r {
+    #linear(b) -> #linear(lin_add(a, b)),
+    #floorDiv(num, denom, off) -> #floorDiv(num:, denom:, offset: lin_add(off, a)),
+  },
+  #floorDiv(num, denom, off) -> match r {
+    #linear(b) -> #floorDiv(num:, denom:, offset: lin_add(off, b)),
+    #floorDiv(_, _, _) -> #none,
+  },
+};
+
+/// Negates a linear [StepVal].
+local neg_step_val(v: StepVal) -> StepVal | #none = match v {
+  #linear(l) -> #linear(lin_neg(l)),
+  #floorDiv(_, _, _) -> #none,
+};
+
+/// Multiplies two linear step values when one is constant.
+local mul_step_vals(l: StepVal, r: StepVal) -> StepVal | #none = match l {
+  #linear(a) -> match r {
+    #linear(b) -> match lin_as_const(a) {
+      #none -> match lin_as_const(b) { #none -> #none, cb -> #linear(lin_scale(a, cb)) },
+      ca -> #linear(lin_scale(b, ca)),
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Divides linear step values by an integer constant `d >= 2` (or folds constant division).
+local div_step_vals(l: StepVal, r: StepVal) -> StepVal | #none = match l {
+  #linear(num) -> match r {
+    #linear(den) -> match lin_as_const(den) {
+      #none -> #none,
+      d -> match lin_as_const(num) {
+        #none -> if d >= 2 then #floorDiv(num:, denom: d, offset: lin_const(0)) else #none,
+        c -> if d == 0 then #none else #linear(lin_const(floor_div(c, d) else #divByZero -> 0)),
+      },
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Worklist step for iterative `StepVal` parsing.
+local type ParseStep = #eval(ExprId) | #neg | #add | #sub | #mul | #intDiv;
+
+/// Steps one `#eval(eid)` frame in iterative `StepVal` parsing.
+local step_parse_eval(
+  ast: AstArena,
+  it: StringInterner,
+  variant_syms: Map(int, bool),
+  step_env: Map(int, StepVal),
+  allow_primed: bool,
+  eid: ExprId,
+  rest: [ParseStep],
+  vals: [StepVal],
+) -> ([ParseStep], [StepVal], bool) = match arena_expr(ast, eid) {
+  #int(sym) -> {
+    txt = match interner_resolve(it, sym) { #none -> "", s -> s };
+    match parse_int_lexeme(txt) {
+      #none -> (rest, vals, false),
+      c -> (rest, vals.push(#linear(lin_const(c))), true),
+    }
+  },
+  #name(sym) -> {
+    b_opt: SymId | #none = match is_primed_name(it, sym) {
+      #none -> sym,
+      b -> if allow_primed then b else #none,
+    };
+    match b_opt {
+      #none -> (rest, vals, false),
+      base -> match step_env.get(base.raw) {
+        #notFound -> (rest, vals.push(#linear(lin_var(lin_sym_key(base)))), true),
+        sv -> (rest, vals.push(sv), true),
+      },
+    }
+  },
+  #unary(u) -> if u.op is #neg then (rest.push(#neg).push(#eval(u.operand)), vals, true) else (
+    rest,
+    vals,
+    false,
+  ),
+  #binary(b) -> match b.op {
+    #add -> (rest.push(#add).push(#eval(b.rhs)).push(#eval(b.lhs)), vals, true),
+    #sub -> (rest.push(#sub).push(#eval(b.rhs)).push(#eval(b.lhs)), vals, true),
+    #mul -> (rest.push(#mul).push(#eval(b.rhs)).push(#eval(b.lhs)), vals, true),
+    #intDiv -> (rest.push(#intDiv).push(#eval(b.rhs)).push(#eval(b.lhs)), vals, true),
+    _ -> (rest, vals, false),
+  },
+  #block(bl) -> if bl.stmts.len == 0 {
+    match bl.tail { #none -> (rest, vals, false), t -> (rest.push(#eval(t)), vals, true) }
+  } else { (rest, vals, false) },
+  _ -> if expr_is_loop_invariant(ast, it, eid, variant_syms) {
+    (rest, vals.push(#linear(lin_var(lin_inv_key(cond_fingerprint(ast, it, eid))))), true)
+  } else { (rest, vals, false) },
+};
+
+/// Iteratively parses [root] into a [StepVal] using [step_env].
+parse_step_val_impl(
+  ast: AstArena,
+  it: StringInterner,
+  root: ExprId,
+  variant_syms: Map(int, bool),
+  step_env: Map(int, StepVal),
+  allow_primed: bool,
+) -> StepVal | #none {
+  st = loop {
+    initial stk: [ParseStep] = [#eval(root)];
+    initial .vals: [StepVal] = [];
+    initial .ok = true;
+    while stk.len > 0 && ok;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, step) -> match step {
+        #eval(eid) -> {
+          r = step_parse_eval(ast, it, variant_syms, step_env, allow_primed, eid, rest, vals);
+          stk' = r[0];
+          vals' = r[1];
+          ok' = r[2];
+        },
+        #neg -> {
+          stk' = rest;
+          match vals.pop() {
+            #empty -> {
+              ok' = false;
+            },
+            (r0, v) -> match neg_step_val(v) {
+              #none -> {
+                ok' = false;
+              },
+              nv -> {
+                vals' = r0.push(nv);
+              },
+            },
+          };
+        },
+        bin_op -> {
+          stk' = rest;
+          match vals.pop() {
+            #empty -> {
+              ok' = false;
+            },
+            (r1, rv) -> match r1.pop() {
+              #empty -> {
+                ok' = false;
+              },
+              (r0, lv) -> {
+                res: StepVal | #none = match bin_op {
+                  #add -> add_step_vals(lv, rv),
+                  #sub -> match neg_step_val(rv) { #none -> #none, nr -> add_step_vals(lv, nr) },
+                  #mul -> mul_step_vals(lv, rv),
+                  #intDiv -> div_step_vals(lv, rv),
+                };
+                match res {
+                  #none -> {
+                    ok' = false;
+                  },
+                  sv -> {
+                    vals' = r0.push(sv);
+                  },
+                };
+              },
+            },
+          };
+        },
+      },
+    };
+  };
+  if st.ok && st.vals.len == 1 then (st.vals[0] else #outOfBounds -> #none) else #none
+}
+
+/// Parses [root] as a [StepVal] without permitting primed names.
+parse_step_val(
+  ast: AstArena,
+  it: StringInterner,
+  root: ExprId,
+  variant_syms: Map(int, bool),
+  step_env: Map(int, StepVal),
+) -> StepVal | #none = parse_step_val_impl(ast, it, root, variant_syms, step_env, false);
+
+/// Parses [root] as a pure [LinearExpr].
+parse_linear(
+  ast: AstArena,
+  it: StringInterner,
+  root: ExprId,
+  variant_syms: Map(int, bool),
+  step_env: Map(int, StepVal),
+) -> LinearExpr | #none = match parse_step_val_impl(ast, it, root, variant_syms, step_env, false) {
+  #linear(l) -> l,
+  _ -> #none,
+};
+
+/// Parses an `until` comparison pair `(lhs, rhs)`, permitting primed names when disjoint from unprimed
+/// variants.
+parse_until_linear_pair(
+  ast: AstArena,
+  it: StringInterner,
+  lhs: ExprId,
+  rhs: ExprId,
+  variant_syms: Map(int, bool),
+  step_env: Map(int, StepVal),
+) -> (LinearExpr, LinearExpr) | #none {
+  scan = loop {
+    initial stk: [ExprId] = [lhs, rhs];
+    initial .primed: Map(int, bool) = Map();
+    initial .unprimed: Map(int, bool) = Map();
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, eid) -> match arena_expr(ast, eid) {
+        #name(s) -> {
+          stk' = rest;
+          match is_primed_name(it, s) {
+            #none -> {
+              unprimed' = unprimed.set(s.raw, true);
+            },
+            base -> {
+              primed' = primed.set(base.raw, true);
+            },
+          };
+        },
+        #unary(u) -> {
+          stk' = rest.push(u.operand);
+        },
+        #binary(b) -> {
+          stk' = rest.push(b.rhs).push(b.lhs);
+        },
+        #block(bl) -> if bl.stmts.len == 0 {
+          match bl.tail {
+            #none -> {
+              stk' = rest;
+            },
+            t -> {
+              stk' = rest.push(t);
+            },
+          }
+        } else {
+          stk' = rest;
+        },
+        _ -> {
+          stk' = rest;
+        },
+      },
+    };
+  };
+  has_p = scan.primed.keys().len > 0;
+  ukeys = scan.unprimed.keys();
+  conflict = has_p
+    && loop i {
+      initial .bad = false;
+      while i < ukeys.len && !bad;
+      u = ukeys[i] else #outOfBounds -> -1;
+      if variant_syms.contains(u) || scan.primed.contains(u) {
+        bad' = true;
+      };
+    }.bad;
+  if conflict { #none } else {
+    match parse_step_val_impl(ast, it, lhs, variant_syms, step_env, has_p) {
+      #linear(la) -> match parse_step_val_impl(ast, it, rhs, variant_syms, step_env, has_p) {
+        #linear(ra) -> (la, ra),
+        _ -> #none,
+      },
+      _ -> #none,
+    }
+  }
+}

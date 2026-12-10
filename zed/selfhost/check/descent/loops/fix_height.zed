@@ -1,0 +1,152 @@
+//! Finite-height `IterationOrder::Fix` lattice verification helpers (`R4-02a/descent-table`).
+//!
+//! Mirrors: crates/zed-check/src/descent/loops/fix_height.rs
+
+import check.descent.loops.variant_extract.{LoopMeta};
+
+import check.descent.loops.variant_linear.{expr_is_loop_invariant};
+
+import check.fix_check.guards.{FixDomainKind};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena.{ty_arena_get};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.coll_rules.{is_finite_type};
+
+/// Checks if a single non-union type [ty] has finite height under [domain].
+local is_finite_lattice_atom(arena: TypeArena, ty: TypeId, domain: FixDomainKind) -> bool {
+  if is_finite_type(arena, ty.raw) { true } else {
+    match ty_arena_get(arena, ty) {
+      #set(elem) -> is_finite_type(arena, elem.raw),
+      #morphism(_, perm, val, _) -> is_finite_type(arena, perm.raw)
+        && (domain is #definedness || is_finite_type(arena, val.raw)),
+      _ -> false,
+    }
+  }
+}
+
+/// Checks if [ty] (or every arm of a union) is a finite-height lattice under [domain].
+is_finite_lattice_ty(arena: TypeArena, ty: TypeId, domain: FixDomainKind) -> bool = match ty_arena_get(
+  arena,
+  ty,
+) {
+  #union(items) -> items.len > 0
+    && loop i {
+      initial .ok = true;
+      while i < items.len && ok;
+      if !is_finite_lattice_atom(arena, items[i] else #outOfBounds -> arena.never, domain) {
+        ok' = false;
+      };
+    }.ok,
+  _ -> is_finite_lattice_atom(arena, ty, domain),
+};
+
+/// Checks whether [rhs] is an idempotent lattice join with loop-invariant operands.
+fix_rhs_is_invariant_join(
+  ast: AstArena,
+  it: StringInterner,
+  rhs: ExprId,
+  base_sym: SymId,
+  variant_syms: Map(int, bool),
+) -> bool = match arena_expr(ast, rhs) {
+  #methodCall(mc) -> {
+    on_self = match arena_expr(ast, mc.receiver) { #name(s) -> s.raw == base_sym.raw, _ -> false };
+    mn = match interner_resolve(it, mc.method) { #none -> "", s -> s };
+    ok_m = mn == "union" || mn == "insert" || mn == "max" || mn == "min";
+    on_self
+      && ok_m
+      && mc.args.len > 0
+      && loop i {
+        initial .ok = true;
+        while i < mc.args.len && ok;
+        match mc.args[i] {
+          #outOfBounds -> {
+            ok' = false;
+          },
+          a -> match a.value {
+            #none -> {
+              ok' = false;
+            },
+            e -> if !expr_is_loop_invariant(ast, it, e, variant_syms) {
+              ok' = false;
+            },
+          },
+        };
+      }.ok
+  },
+  #call(c) -> if c.args.len != 2 { false } else {
+    match arena_expr(ast, c.callee) {
+      #name(fs) -> {
+        fn_m = match interner_resolve(it, fs) { #none -> "", s -> s };
+        ok_f = fn_m == "max" || fn_m == "min" || fn_m == "bitOr" || fn_m == "bitAnd";
+        if !ok_f { false } else {
+          e0 = match c.args[0] { #outOfBounds -> -1, a -> match a.value { #none -> -1, v -> v } };
+          e1 = match c.args[1] { #outOfBounds -> -1, a -> match a.value { #none -> -1, v -> v } };
+          if e0 < 0 || e1 < 0 { false } else {
+            s0 = match arena_expr(ast, e0) { #name(s) -> s.raw == base_sym.raw, _ -> false };
+            s1 = match arena_expr(ast, e1) { #name(s) -> s.raw == base_sym.raw, _ -> false };
+            if s0 { expr_is_loop_invariant(ast, it, e1, variant_syms) } else if s1 {
+              expr_is_loop_invariant(ast, it, e0, variant_syms)
+            } else { false }
+          }
+        }
+      },
+      _ -> false,
+    }
+  },
+  _ -> false,
+};
+
+/// Verifies that an `IterationOrder::Fix` loop ascends a provably finite-height lattice.
+is_finite_height_fix_loop(
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  ast: AstArena,
+  it: StringInterner,
+  meta: LoopMeta,
+  domain: FixDomainKind,
+) -> bool = meta.summary.gen_updates.len > 0
+  && loop i {
+    initial .ok = true;
+    while i < meta.summary.gen_updates.len && ok;
+    match meta.summary.gen_updates[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      upd -> match upd.base_sym {
+        #none -> {
+          ok' = false;
+        },
+        base -> if !meta.initialized.contains(base.raw) || meta.step_locals.contains(base.raw) {
+          ok' = false;
+        } else {
+          match upd.stmt {
+            #none -> {
+              ok' = false;
+            },
+            sid -> match arena_stmt(ast, sid) {
+              #bind(sb) -> {
+                by_ty = match expr_types.get(sb.value) {
+                  #notFound -> false,
+                  ty -> is_finite_lattice_ty(arena, ty, domain),
+                };
+                if !by_ty && !fix_rhs_is_invariant_join(ast, it, sb.value, base, meta.variant_syms) {
+                  ok' = false;
+                };
+              },
+              _ -> {
+                ok' = false;
+              },
+            },
+          };
+        },
+      },
+    };
+  }.ok;

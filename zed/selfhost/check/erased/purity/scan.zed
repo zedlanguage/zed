@@ -1,0 +1,196 @@
+//! Top-level metadata collection and AST task scheduling for `@erased` purity analysis.
+//!
+//! Mirrors: crates/zed-check/src/erased/purity/scan.rs
+
+import check.erased.type_scope.{FlattenedStructField, peel_decl_annots_list};
+
+import intern.interner.{SymId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Top-level purity metadata collected in pass 1.
+struct TopPurityMeta {
+  user_top_free_names: Map(int, bool),
+  user_top_all_names: Map(int, bool),
+  struct_field_order: Map(int, [SymId]),
+}
+
+/// Collects top-level declared names and struct field orders from [top_decls].
+collect_top_meta(
+  ast: AstArena,
+  top_decls: [DeclId],
+  struct_flat_fields: Map(int, [FlattenedStructField]),
+) -> TopPurityMeta {
+  st = loop i {
+    initial .free_names: Map(int, bool) = Map();
+    initial .all_names: Map(int, bool) = Map();
+    initial .orders: Map(int, [SymId]) = Map();
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    inner = peel_decl_annots_list(ast, did)[1];
+    (free_names', all_names', orders') = match arena_decl(ast, inner) {
+      #function(f) -> (free_names.set(f.name.raw, true), all_names.set(f.name.raw, true), orders),
+      #method(m) -> (free_names, all_names.set(m.name.raw, true), orders),
+      #bind(b) -> {
+        r = loop j {
+          initial .fn2 = free_names;
+          initial .an2 = all_names;
+          while j < b.targets.len;
+          (fn2', an2') = match b.targets[j] {
+            #outOfBounds -> (fn2, an2),
+            #wild -> (fn2, an2),
+            #name(s) -> (fn2.set(s.raw, true), an2.set(s.raw, true)),
+          };
+        };
+        (r.fn2, r.an2, orders)
+      },
+      #indexedDef(ix) -> (free_names.set(ix.name.raw, true), all_names.set(ix.name.raw, true), orders),
+      #struct(sd) -> {
+        ff: [FlattenedStructField] = struct_flat_fields.get(inner) else #notFound -> [];
+        ord = loop j {
+          initial .acc: [SymId] = [];
+          while j < ff.len;
+          acc' = match ff[j] { #outOfBounds -> acc, fld -> acc.push(fld.name) };
+        }.acc;
+        (free_names.set(sd.name.raw, true), all_names.set(sd.name.raw, true), orders.set(inner, ord))
+      },
+      _ -> (free_names, all_names, orders),
+    };
+  };
+  TopPurityMeta(
+    user_top_free_names: st.free_names,
+    user_top_all_names: st.all_names,
+    struct_field_order: st.orders,
+  )
+}
+
+/// Pushes non-block call, record, display, and lambda subexpressions onto [out].
+local push_call_and_lit_children(ast: AstArena, eid: ExprId, out: [ExprId]) -> [ExprId] {
+  match arena_expr(ast, eid) {
+    #record(fs) -> loop i {
+      initial .a = out;
+      while i < fs.len;
+      a' = match fs[i] { #outOfBounds -> a, f -> match f.value { #none -> a, v -> a.push(v) } };
+    }.a,
+    #with(w) -> {
+      o1 = loop i {
+        initial .a = out;
+        while i < w.updates.len;
+        a' = match w.updates[i] { #outOfBounds -> a, u -> a.push(u.value) };
+      }.a;
+      o1.push(w.base)
+    },
+    #withFacet(wf) -> push_args_exprs(wf.args, out).push(wf.base),
+    #without(wo) -> {
+      o1 = match wo.args { #none -> out, args -> push_args_exprs(args, out) };
+      o1.push(wo.base)
+    },
+    #display(d) -> match d {
+      #empty -> out,
+      #set(xs) -> out ++ xs,
+      #map(ps) -> loop i {
+        initial .a = out;
+        while i < ps.len;
+        a' = match ps[i] { #outOfBounds -> a, p -> a.push(p[1]).push(p[0]) };
+      }.a,
+    },
+    #stringInterp(si) -> loop i {
+      initial .a = out;
+      while i < si.parts.len;
+      a' = match si.parts[i] { #outOfBounds -> a, #literal(_) -> a, #hole(h) -> a.push(h) };
+    }.a,
+    #call(c) -> push_args_exprs(c.args, out).push(c.callee),
+    #methodCall(mc) -> push_args_exprs(mc.args, out).push(mc.receiver),
+    #mutMethodCall(mc) -> push_args_exprs(mc.args, out).push(mc.receiver),
+    #lambda(lm) -> push_param_default_exprs(lm.params, out.push(lm.body)),
+    _ -> out,
+  }
+}
+
+/// Pushes explicit value expressions of [args] onto [out].
+local push_args_exprs(args: [CallArg], out: [ExprId]) -> [ExprId] = loop i {
+  initial .a = out;
+  while i < args.len;
+  a' = match args[i] { #outOfBounds -> a, arg -> match arg.value { #none -> a, v -> a.push(v) } };
+}.a;
+
+/// Pushes all immediate child expressions of a non-block expression [eid] onto [out].
+push_non_block_children(ast: AstArena, eid: ExprId, out: [ExprId]) -> [ExprId] = match arena_expr(ast, eid) {
+  #unary(u) -> out.push(u.operand),
+  #binary(b) -> out.push(b.rhs).push(b.lhs),
+  #is(x) -> out.push(x.expr),
+  #range(r) -> match r.end { #none -> out.push(r.start), e -> out.push(e).push(r.start) },
+  #field(f) -> out.push(f.receiver),
+  #safeField(f) -> out.push(f.receiver),
+  #readFacet(f) -> out.push(f.receiver),
+  #index(ix) -> out.push(ix.index).push(ix.receiver),
+  #annotated(a) -> out.push(a.expr),
+  #infixCall(c) -> out.push(c.rhs).push(c.lhs),
+  #tuple(xs) -> out ++ xs,
+  #array(xs) -> out ++ xs,
+  #parBool(pb) -> out ++ pb.operands,
+  #if(ie) -> {
+    o1 = match ie.else_branch { #none -> out, eb -> out.push(eb) };
+    o1.push(ie.then_branch).push(ie.cond)
+  },
+  #else(el) -> {
+    o1 = loop i {
+      initial .a = out;
+      while i < el.arms.len;
+      a' = match el.arms[i] { #outOfBounds -> a, arm -> a.push(arm.body) };
+    }.a;
+    o1.push(el.expr)
+  },
+  #match(m) -> {
+    o1 = loop i {
+      initial .a = out;
+      while i < m.arms.len;
+      match m.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        arm -> {
+          a1 = a.push(arm.body);
+          a' = match arm.guard { #none -> a1, g -> a1.push(g) };
+        },
+      };
+    }.a;
+    o1.push(m.scrutinee)
+  },
+  #for(fe) -> {
+    o1 = out.push(fe.body);
+    o2 = match fe.guard { #none -> o1, g -> o1.push(g) };
+    loop i {
+      initial .a = o2;
+      while i < fe.gens.len;
+      a' = match fe.gens[i] { #outOfBounds -> a, g -> a.push(g.iter) };
+    }.a
+  },
+  #loop(lp) -> out.push(lp.body),
+  _ -> push_call_and_lit_children(ast, eid, out),
+};
+
+/// Pushes child expressions of statement [sid] onto [out].
+push_stmt_body_exprs(ast: AstArena, sid: StmtId, out: [ExprId]) -> [ExprId] = match arena_stmt(ast, sid) {
+  #bind(sb) -> out.push(sb.value),
+  #initial(si) -> out.push(si.value),
+  #while(e) -> out.push(e),
+  #until(e) -> out.push(e),
+  #indexedDef(ix) -> out.push(ix.value),
+  #return(vs) -> out ++ vs,
+  #push(p) -> out.push(p.value) ++ p.target.keys,
+  #emit(se) -> out.push(se.value),
+  #expr(e) -> out.push(e),
+  _ -> out,
+};
+
+/// Collects parameter default expressions from [params] onto [out].
+push_param_default_exprs(params: [Param], out: [ExprId]) -> [ExprId] = loop i {
+  initial .a = out;
+  while i < params.len;
+  a' = match params[i] { #outOfBounds -> a, p -> match p.default { #none -> a, d -> a.push(d) } };
+}.a;

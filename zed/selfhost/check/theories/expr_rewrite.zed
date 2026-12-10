@@ -1,0 +1,152 @@
+//! Strictly iterative path-addressed subexpression rewriting for [TheoryExpr].
+//!
+//! Mirrors: crates/zed-check/src/theories/expr_subst.rs
+
+import check.theories.error.{ErrChainStep, TheoryError};
+
+import check.theories.expr.{
+  TheoryBinOp,
+  TheoryCall,
+  TheoryExpr,
+  TheoryIf,
+  TheoryLet,
+  TheoryPath,
+  TheoryPathStep,
+  TheoryUnOp,
+  theory_binary,
+  theory_bool_lit,
+  theory_unary,
+};
+
+import check.theories.expr_subst.{collect_free_vars, find_captured};
+
+import check.theories.expr_traits.{theory_expr_eq};
+
+import diag.text_util.{diag_int_dec};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+/// Zipper frame used to rebuild [TheoryExpr] after replacing the target subterm.
+local type ZipFrame = #zUnary(TheoryUnOp)
+  | #zBinLhs(TheoryBinOp, TheoryExpr)
+  | #zBinRhs(TheoryBinOp, TheoryExpr)
+  | #zIfCond(TheoryExpr, TheoryExpr)
+  | #zIfThen(TheoryExpr, TheoryExpr)
+  | #zIfElse(TheoryExpr, TheoryExpr)
+  | #zTuple([TheoryExpr], int)
+  | #zCall(SymId, [TheoryExpr], int)
+  | #zLetVal(SymId, TheoryExpr)
+  | #zLetBody(SymId, TheoryExpr);
+
+/// Updates element [idx] of [xs] to [val] preserving `RC=1` in-place reuse.
+local set_expr(xs: [TheoryExpr], idx: int, val: TheoryExpr) -> [TheoryExpr] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Descends one [TheoryPathStep] from [node], returning `(child, frame, bound_raw)` or `#none`.
+local descend_step(node: TheoryExpr, step: TheoryPathStep) -> (TheoryExpr, ZipFrame, int)
+  | #none = match step {
+  #unaryArg -> match node { #unary(u) -> (u.arg, #zUnary(u.op), -1), _ -> #none },
+  #binaryLhs -> match node { #binary(b) -> (b.lhs, #zBinLhs(b.op, b.rhs), -1), _ -> #none },
+  #binaryRhs -> match node { #binary(b) -> (b.rhs, #zBinRhs(b.op, b.lhs), -1), _ -> #none },
+  #ifCond -> match node {
+    #ifExpr(ie) -> (ie.cond, #zIfCond(ie.then_branch, ie.else_branch), -1),
+    _ -> #none,
+  },
+  #ifThen -> match node {
+    #ifExpr(ie) -> (ie.then_branch, #zIfThen(ie.cond, ie.else_branch), -1),
+    _ -> #none,
+  },
+  #ifElse -> match node {
+    #ifExpr(ie) -> (ie.else_branch, #zIfElse(ie.cond, ie.then_branch), -1),
+    _ -> #none,
+  },
+  #tupleElem(idx) -> match node {
+    #tuple(xs) -> if idx >= 0 && idx < xs.len {
+      (xs[idx] else #outOfBounds -> theory_bool_lit(false), #zTuple(xs, idx), -1)
+    } else { #none },
+    _ -> #none,
+  },
+  #callArg(idx) -> match node {
+    #call(c) -> if idx >= 0 && idx < c.args.len {
+      (c.args[idx] else #outOfBounds -> theory_bool_lit(false), #zCall(c.func, c.args, idx), -1)
+    } else { #none },
+    _ -> #none,
+  },
+  #letValue -> match node { #letExpr(lt) -> (lt.value, #zLetVal(lt.name, lt.body), -1), _ -> #none },
+  #letBody -> match node { #letExpr(lt) -> (lt.body, #zLetBody(lt.name, lt.value), lt.name.raw), _ -> #none },
+};
+
+/// Rebuilds the root expression by unwinding [frames] around [leaf].
+local unwind_zipper(frames: [ZipFrame], leaf: TheoryExpr) -> TheoryExpr = loop {
+  initial stk = frames;
+  initial .cur = leaf;
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, fr) -> {
+      stk' = rest;
+      cur' = match fr {
+        #zUnary(op) -> theory_unary(op, cur),
+        #zBinLhs(op, rhs) -> theory_binary(op, cur, rhs),
+        #zBinRhs(op, lhs) -> theory_binary(op, lhs, cur),
+        #zIfCond(tb, eb) -> #ifExpr(TheoryIf(cond: cur, then_branch: tb, else_branch: eb)),
+        #zIfThen(c, eb) -> #ifExpr(TheoryIf(cond: c, then_branch: cur, else_branch: eb)),
+        #zIfElse(c, tb) -> #ifExpr(TheoryIf(cond: c, then_branch: tb, else_branch: cur)),
+        #zTuple(xs, idx) -> #tuple(set_expr(xs, idx, cur)),
+        #zCall(func, args, idx) -> #call(TheoryCall(func:, args: set_expr(args, idx, cur))),
+        #zLetVal(name, body) -> #letExpr(TheoryLet(name:, value: cur, body:)),
+        #zLetBody(name, value) -> #letExpr(TheoryLet(name:, value:, body: cur)),
+      };
+    },
+  };
+}.cur;
+
+/// Replaces the subexpression at [path] in [root] when it equals [expected].
+rewrite_at_path(
+  root: TheoryExpr,
+  path: TheoryPath,
+  expected: TheoryExpr,
+  replacement: TheoryExpr,
+  step_idx: int,
+  span: Span,
+) -> #ok(TheoryExpr) | #err(TheoryError) {
+  desc_v = loop i {
+    initial .cur = root;
+    initial .frames: [ZipFrame] = [];
+    initial .bound_above: Map(int, int) = Map();
+    initial .ok = true;
+    while i < path.steps.len && ok;
+    st = path.steps[i] else #outOfBounds -> #unaryArg;
+    match descend_step(cur, st) {
+      #none -> {
+        ok' = false;
+      },
+      d -> {
+        cur' = d[0];
+        frames' = frames.push(d[1]);
+        if d[2] >= 0 {
+          bound_above' = bound_above.set(d[2], 1);
+        };
+      },
+    };
+  };
+  if !desc_v.ok {
+    msg = "invalid rewrite path into expression";
+    #err(#chainInvalidStep(ErrChainStep(step: step_idx, detail: msg, span:)))
+  } else {
+    fvs = collect_free_vars(replacement, collect_free_vars(expected, Map()));
+    cap = find_captured(fvs, desc_v.bound_above);
+    if cap >= 0 {
+      msg = "rewrite would capture bound variable SymId(" ++ diag_int_dec(cap) ++ ")";
+      #err(#chainInvalidStep(ErrChainStep(step: step_idx, detail: msg, span:)))
+    } else if !theory_expr_eq(desc_v.cur, expected) {
+      msg = "target subexpression does not match instantiated law pattern";
+      #err(#chainInvalidStep(ErrChainStep(step: step_idx, detail: msg, span:)))
+    } else { #ok(unwind_zipper(desc_v.frames, replacement)) }
+  }
+}

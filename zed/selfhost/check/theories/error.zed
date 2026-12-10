@@ -1,0 +1,359 @@
+//! Typed errors and verified diagnostic/repair renderers for algebraic theories, models, and `#chain`.
+//!
+//! Mirrors: crates/zed-check/src/theories/error.rs
+
+import check.theories.model.{TheoryId};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
+
+import diag.repair.{repair_single};
+
+import diag.text_util.{diag_int_dec};
+
+import span.types.{Span};
+
+/// Permanent diagnostic code: `interface` registered as a theory declares zero `law` members.
+E_THEORY_NO_LAWS = "E_THEORY_NO_LAWS";
+
+/// Permanent diagnostic code: cyclic `import BaseTheory(...)` across theories.
+E_THEORY_IMPORT_CYCLE = "E_THEORY_IMPORT_CYCLE";
+
+/// Permanent diagnostic code: imported base theory is not registered.
+E_THEORY_UNKNOWN_BASE = "E_THEORY_UNKNOWN_BASE";
+
+/// Permanent diagnostic code: duplicate or conflicting member in a theory declaration.
+E_THEORY_DUPLICATE_MEMBER = "E_THEORY_DUPLICATE_MEMBER";
+
+/// Permanent diagnostic code: partial theory operation references a later operation.
+E_THEORY_FORWARD_REF = "E_THEORY_FORWARD_REF";
+
+/// Permanent diagnostic code: concrete model omits a required operation or `@erased` predicate.
+E_MODEL_MISSING_MEMBER = "E_MODEL_MISSING_MEMBER";
+
+/// Permanent diagnostic code: model operation violates required signature or partial intersection.
+E_MODEL_TYPE_MISMATCH = "E_MODEL_TYPE_MISMATCH";
+
+/// Permanent diagnostic code: model fails to discharge a law at proof grade or carrier refutes axioms.
+E_MODEL_UNPROVED_LAW = "E_MODEL_UNPROVED_LAW";
+
+/// Permanent diagnostic code: `+` or `/` notation used without required commutativity law.
+E_THEORY_OP_REQUIRES_COMM = "E_THEORY_OP_REQUIRES_COMM";
+
+/// Permanent diagnostic code: ambiguous operator resolution across multiple theory parameters.
+E_THEORY_OP_AMBIGUOUS = "E_THEORY_OP_AMBIGUOUS";
+
+/// Permanent diagnostic code: theory with `inv` instantiated on carrier with refuted axioms.
+E_THEORY_OP_REFUTED_CARRIER = "E_THEORY_OP_REFUTED_CARRIER";
+
+/// Permanent diagnostic code: invalid theory morphism missing mapped ops or laws.
+E_THEORY_MORPHISM_INVALID = "E_THEORY_MORPHISM_INVALID";
+
+/// Permanent diagnostic code: invalid `#chain` derivation link, relation, or rewrite.
+E_CHAIN_INVALID_STEP = "E_CHAIN_INVALID_STEP";
+
+/// Payload for `#noLaws`.
+///
+/// ## Fields
+/// - [theory]: Theory name.
+/// - [span]: Declaration span.
+struct ErrNoLaws { theory: Utf8String, span: Span }
+
+/// Payload for `#importCycle`.
+///
+/// ## Fields
+/// - [cycle]: Formatted cycle path.
+/// - [span]: Declaration span.
+struct ErrImportCycle { cycle: Utf8String, span: Span }
+
+/// Payload for `#unknownBaseTheory`.
+///
+/// ## Fields
+/// - [theory]: Importing theory name.
+/// - [base]: Missing base theory handle.
+/// - [span]: Import clause span.
+struct ErrUnknownBase { theory: Utf8String, base: TheoryId, span: Span }
+
+/// Payload for `#duplicateMember`.
+///
+/// ## Fields
+/// - [theory]: Theory name.
+/// - [member]: Conflicting member name.
+/// - [detail]: Detail explanation.
+/// - [span]: Member span.
+struct ErrDuplicateMember { theory: Utf8String, member: Utf8String, detail: Utf8String, span: Span }
+
+/// Payload for `#forwardRef`.
+///
+/// ## Fields
+/// - [theory]: Theory name.
+/// - [op]: Operation with forward reference.
+/// - [target]: Later operation referenced prematurely.
+/// - [span]: Operation span.
+struct ErrForwardRef { theory: Utf8String, op: Utf8String, target: Utf8String, span: Span }
+
+/// Payload for `#missingMember`.
+///
+/// ## Fields
+/// - [model]: Model name.
+/// - [theory]: Theory name.
+/// - [kind]: `"operation"` or `"@erased predicate"`.
+/// - [member]: Missing member name.
+/// - [span]: Model span.
+struct ErrMissingMember {
+  model: Utf8String,
+  theory: Utf8String,
+  kind: Utf8String,
+  member: Utf8String,
+  span: Span,
+}
+
+/// Payload for `#memberMismatch`.
+///
+/// ## Fields
+/// - [model]: Model name.
+/// - [theory]: Theory name.
+/// - [member]: Violating member name.
+/// - [detail]: Detailed reason.
+/// - [span]: Member span.
+struct ErrMemberMismatch {
+  model: Utf8String,
+  theory: Utf8String,
+  member: Utf8String,
+  detail: Utf8String,
+  span: Span,
+}
+
+/// Payload for `#unprovedLaw`.
+///
+/// ## Fields
+/// - [model]: Model name.
+/// - [theory]: Theory name.
+/// - [law_name]: Unproved or refuted law name.
+/// - [detail]: Detailed explanation or counterexample.
+/// - [span]: Error span.
+struct ErrUnprovedLaw {
+  model: Utf8String,
+  theory: Utf8String,
+  law_name: Utf8String,
+  detail: Utf8String,
+  span: Span,
+}
+
+/// Payload for `#opRequiresCommutativity`.
+///
+/// ## Fields
+/// - [op]: Surface operator (`"+"` or `"/"`).
+/// - [theory]: Theory name.
+/// - [required_op]: Required commutative operation (`"add"` or `"mul"`).
+/// - [span]: Expression span.
+struct ErrOpRequiresComm { op: Utf8String, theory: Utf8String, required_op: Utf8String, span: Span }
+
+/// Payload for `#ambiguousTheoryOp`.
+///
+/// ## Fields
+/// - [op]: Surface operator string.
+/// - [field]: Ambiguous field name.
+/// - [first]: First candidate parameter name.
+/// - [second]: Second candidate parameter name.
+/// - [span]: Expression span.
+struct ErrAmbiguousOp { op: Utf8String, field: Utf8String, first: Utf8String, second: Utf8String, span: Span }
+
+/// Payload for `#refutedCarrierForInv`.
+///
+/// ## Fields
+/// - [theory]: Theory name.
+/// - [carrier]: Carrier name.
+/// - [span]: Expression span.
+struct ErrRefutedCarrier { theory: Utf8String, carrier: Utf8String, span: Span }
+
+/// Payload for `#invalidMorphism`.
+///
+/// ## Fields
+/// - [morphism]: Morphism name.
+/// - [source_theory]: Source theory name.
+/// - [target_theory]: Target theory name.
+/// - [detail]: Detailed explanation.
+/// - [span]: Declaration span.
+struct ErrInvalidMorphism {
+  morphism: Utf8String,
+  source_theory: Utf8String,
+  target_theory: Utf8String,
+  detail: Utf8String,
+  span: Span,
+}
+
+/// Payload for `#chainInvalidStep`.
+///
+/// ## Fields
+/// - [step]: Zero-based failing step index.
+/// - [detail]: Detailed reason.
+/// - [span]: Step span.
+struct ErrChainStep { step: int, detail: Utf8String, span: Span }
+
+/// Typed errors emitted by algebraic theory registration, model checking, morphisms, and `#chain`.
+///
+/// ## Variants
+/// - [#noLaws]: Theory declares zero own or inherited law members.
+/// - [#importCycle]: Cyclic theory import chain detected.
+/// - [#unknownBaseTheory]: Imported base theory handle does not exist.
+/// - [#duplicateMember]: Duplicate or conflicting member.
+/// - [#forwardRef]: Partial operation forward-references a later operation.
+/// - [#missingMember]: Model omits a required operation or `@erased` predicate.
+/// - [#memberMismatch]: Model member violates contract.
+/// - [#unprovedLaw]: Model failed to prove a law at proof grade.
+/// - [#opRequiresCommutativity]: Operator requires commutativity law.
+/// - [#ambiguousTheoryOp]: Ambiguous operator across theory parameters.
+/// - [#refutedCarrierForInv]: Theory with `inv` used on refuted carrier.
+/// - [#invalidMorphism]: Invalid theory morphism mapping.
+/// - [#chainInvalidStep]: Invalid `#chain` step.
+type TheoryError = #noLaws(ErrNoLaws)
+  | #importCycle(ErrImportCycle)
+  | #unknownBaseTheory(ErrUnknownBase)
+  | #duplicateMember(ErrDuplicateMember)
+  | #forwardRef(ErrForwardRef)
+  | #missingMember(ErrMissingMember)
+  | #memberMismatch(ErrMemberMismatch)
+  | #unprovedLaw(ErrUnprovedLaw)
+  | #opRequiresCommutativity(ErrOpRequiresComm)
+  | #ambiguousTheoryOp(ErrAmbiguousOp)
+  | #refutedCarrierForInv(ErrRefutedCarrier)
+  | #invalidMorphism(ErrInvalidMorphism)
+  | #chainInvalidStep(ErrChainStep);
+
+/// Returns the permanent diagnostic code for [err].
+///
+/// ## Params
+/// - [err]: Theory error.
+///
+/// ## Returns
+/// Permanent diagnostic code string.
+theory_error_code(err: TheoryError) -> Utf8String = match err {
+  #noLaws(_) -> E_THEORY_NO_LAWS,
+  #importCycle(_) -> E_THEORY_IMPORT_CYCLE,
+  #unknownBaseTheory(_) -> E_THEORY_UNKNOWN_BASE,
+  #duplicateMember(_) -> E_THEORY_DUPLICATE_MEMBER,
+  #forwardRef(_) -> E_THEORY_FORWARD_REF,
+  #missingMember(_) -> E_MODEL_MISSING_MEMBER,
+  #memberMismatch(_) -> E_MODEL_TYPE_MISMATCH,
+  #unprovedLaw(_) -> E_MODEL_UNPROVED_LAW,
+  #opRequiresCommutativity(_) -> E_THEORY_OP_REQUIRES_COMM,
+  #ambiguousTheoryOp(_) -> E_THEORY_OP_AMBIGUOUS,
+  #refutedCarrierForInv(_) -> E_THEORY_OP_REFUTED_CARRIER,
+  #invalidMorphism(_) -> E_THEORY_MORPHISM_INVALID,
+  #chainInvalidStep(_) -> E_CHAIN_INVALID_STEP,
+};
+
+/// Formats the canonical human-readable error message for [err].
+///
+/// ## Params
+/// - [err]: Theory error.
+///
+/// ## Returns
+/// Formatted error message string.
+theory_error_message(err: TheoryError) -> Utf8String = match err {
+  #noLaws(e) -> "theory `" ++ e.theory ++ "` must declare or import at least one `law` member",
+  #importCycle(e) -> "cyclic theory import detected: " ++ e.cycle,
+  #unknownBaseTheory(e) -> {
+    p1 = "theory `" ++ e.theory ++ "` imports unknown base theory `TheoryId(";
+    p1 ++ diag_int_dec(e.base.raw) ++ ")`"
+  },
+  #duplicateMember(e) -> {
+    p1 = "duplicate or conflicting member `" ++ e.member ++ "` in theory `" ++ e.theory;
+    p1 ++ "`: " ++ e.detail
+  },
+  #forwardRef(e) -> {
+    p1 = "operation `" ++ e.op ++ "` in theory `" ++ e.theory;
+    p1 ++ "` forward-references later operation `" ++ e.target ++ "`"
+  },
+  #missingMember(e) -> {
+    p1 = "model `" ++ e.model ++ "` is missing required " ++ e.kind ++ " `" ++ e.member;
+    p1 ++ "` of theory `" ++ e.theory ++ "`"
+  },
+  #memberMismatch(e) -> {
+    p1 = "model `" ++ e.model ++ "." ++ e.member ++ "` violates contract of theory `";
+    p1 ++ e.theory ++ "`: " ++ e.detail
+  },
+  #unprovedLaw(e) -> {
+    p1 = "model `" ++ e.model ++ "` failed law `" ++ e.law_name ++ "` of theory `";
+    p1 ++ e.theory ++ "`: " ++ e.detail
+  },
+  #opRequiresCommutativity(e) -> {
+    p1 = "operator `" ++ e.op ++ "` on theory `" ++ e.theory;
+    p1 ++ "` requires commutativity law on `" ++ e.required_op ++ "`"
+  },
+  #ambiguousTheoryOp(e) -> {
+    p1 = "ambiguous operator `" ++ e.op ++ "` (field `" ++ e.field;
+    p2 = "`) across theory parameters `" ++ e.first ++ "` and `";
+    p1 ++ p2 ++ e.second ++ "`"
+  },
+  #refutedCarrierForInv(e) -> {
+    p1 = "theory `" ++ e.theory ++ "` with `inv` cannot be elaborated on carrier `";
+    p1 ++ e.carrier ++ "` with refuted axioms"
+  },
+  #invalidMorphism(e) -> {
+    p1 = "theory morphism `" ++ e.morphism ++ "` from `" ++ e.source_theory;
+    p2 = "` to `" ++ e.target_theory ++ "` is invalid: ";
+    p1 ++ p2 ++ e.detail
+  },
+  #chainInvalidStep(e) -> {
+    p1 = "invalid `#chain` derivation at step " ++ diag_int_dec(e.step);
+    p1 ++ ": " ++ e.detail
+  },
+};
+
+/// Returns the source [Span] attached to [err].
+///
+/// ## Params
+/// - [err]: Theory error.
+///
+/// ## Returns
+/// Error source span.
+theory_error_span(err: TheoryError) -> Span = match err {
+  #noLaws(e) -> e.span,
+  #importCycle(e) -> e.span,
+  #unknownBaseTheory(e) -> e.span,
+  #duplicateMember(e) -> e.span,
+  #forwardRef(e) -> e.span,
+  #missingMember(e) -> e.span,
+  #memberMismatch(e) -> e.span,
+  #unprovedLaw(e) -> e.span,
+  #opRequiresCommutativity(e) -> e.span,
+  #ambiguousTheoryOp(e) -> e.span,
+  #refutedCarrierForInv(e) -> e.span,
+  #invalidMorphism(e) -> e.span,
+  #chainInvalidStep(e) -> e.span,
+};
+
+/// Renders [err] into a structured [DiagDoc] with verified repairs where applicable.
+///
+/// ## Params
+/// - [err]: Theory error.
+///
+/// ## Returns
+/// Structured [DiagDoc].
+theory_error_to_diag(err: TheoryError) -> DiagDoc {
+  code = theory_error_code(err);
+  msg = theory_error_message(err);
+  sp = theory_error_span(err);
+  base = diag_error(code, sp, msg);
+  match err {
+    #ambiguousTheoryOp(e) -> {
+      r1 = repair_single(
+        sp,
+        e.first ++ "." ++ e.field ++ "(a, b)",
+        "qualify call using `" ++ e.first ++ "." ++ e.field ++ "`",
+      );
+      r2 = repair_single(
+        sp,
+        e.second ++ "." ++ e.field ++ "(a, b)",
+        "qualify call using `" ++ e.second ++ "." ++ e.field ++ "`",
+      );
+      diag_with_repair(diag_with_repair(base, r1), r2)
+    },
+    #opRequiresCommutativity(e) -> {
+      note = "declare a commutativity law on `" ++ e.required_op ++ "` or invoke `" ++ e.required_op;
+      diag_with_note(base, note ++ "(a, b)` explicitly")
+    },
+    _ -> base,
+  }
+}

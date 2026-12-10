@@ -1,0 +1,472 @@
+//! Compound, aggregate, loop, and header AST hashers backing `call_loc_hash`.
+//!
+//! Mirrors: crates/zed-check/src/obligations/call_loc_hash_ast.rs
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.decl.{PushTarget};
+
+import check.obligations.call_loc_hash.defaults.{
+  CALL_LOCATION_IDENT,
+  bin_op_debug_str,
+  expr_is_tainted,
+  is_scalar_type_id,
+  range_kind_debug_str,
+  sym_str,
+};
+
+import check.ports_consume.walk.{collect_pat_binders};
+
+import hash.hasher.{Hasher};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_item.{StructField};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Worklist item for `callLocation`-erasing canonical AST hashing.
+type HashTask = #expr(ExprId)
+  | #nestedFn(DeclId)
+  | #nestedDecl(DeclId)
+  | #stmtDecl(StmtId)
+  | #bindLocal(SymId, bool, bool, bool)
+  | #bindNestedFn(SymId, DeclId, bool)
+  | #bindStruct(SymId, DeclId)
+  | #enterScope
+  | #popScope;
+
+/// Writes a tagged symbol string literal into [h].
+write_sym_lit(h: Hasher, tag: int, s: SymId, it: StringInterner) -> Hasher {
+  h.write_tag(tag).write_str(sym_str(it, s))
+}
+
+/// Frame-hashes every non-`callLocation`-tainted call argument and pushes kept exprs onto [stk].
+hash_call_args_erasing_call_loc(
+  h: Hasher,
+  ast: AstArena,
+  it: StringInterner,
+  tainted: Map(int, bool),
+  args: [CallArg],
+  stk: [HashTask],
+) -> (Hasher, [HashTask]) {
+  kept = loop i {
+    initial .a: [(SymId | #none, ExprId | #none)] = [];
+    while i < args.len;
+    a' = match args[i] {
+      #outOfBounds -> a,
+      arg -> match arg.value {
+        #none -> match arg.label {
+          #none -> a,
+          lbl -> if sym_str(it, lbl) != CALL_LOCATION_IDENT && !tainted.contains(lbl.raw) {
+            a.push((lbl, #none))
+          } else { a },
+        },
+        v -> if !expr_is_tainted(ast, v, it, tainted) then a.push((arg.label, v)) else a,
+      },
+    };
+  }.a;
+  h1 = h.write_u64(kept.len);
+  h2 = loop i {
+    initial .hx = h1;
+    while i < kept.len;
+    match kept[i] {
+      #outOfBounds -> {
+        break;
+      },
+      kv -> {
+        ha = match kv[0] { #none -> hx.write_tag(0), lbl -> hx.write_tag(1).write_str(sym_str(it, lbl)) };
+        hx' = ha.write_tag(if kv[1] is #none then 0 else 1);
+      },
+    };
+  }.hx;
+  stk2 = loop {
+    initial i = kept.len - 1;
+    initial .s = stk;
+    while i >= 0;
+    s' = match kept[i] { #outOfBounds -> s, kv -> match kv[1] { #none -> s, v -> s.push(#expr(v)) } };
+    i' = i - 1;
+  }.s;
+  (h2, stk2)
+}
+
+/// Hashes non-`callLocation` parameters and pushes scoped default/body tasks onto [stk].
+push_scoped_param_hash(
+  h: Hasher,
+  ast: AstArena,
+  it: StringInterner,
+  tainted: Map(int, bool),
+  params: [Param],
+  body: ExprId,
+  stk: [HashTask],
+) -> (Hasher, [HashTask]) {
+  st = loop i {
+    initial .t = tainted;
+    initial .plan: [(SymId, ExprId | #none, bool, bool)] = [];
+    initial .kept = 0;
+    while i < params.len;
+    match params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        is_t = match p.default { #none -> false, d -> expr_is_tainted(ast, d, it, t) };
+        is_unk = match p.ty { #none -> true, tid -> !is_scalar_type_id(ast, it, tid) };
+        if is_t {
+          t' = t.set(p.name.raw, true);
+          plan' = plan.push((p.name, #none, true, is_unk));
+        } else {
+          t' = t.remove(p.name.raw);
+          kept' = kept + 1;
+          plan' = plan.push((p.name, p.default, false, is_unk));
+        };
+      },
+    };
+  };
+  h1 = h.write_u64(st.kept);
+  h2 = loop i {
+    initial .hx = h1;
+    while i < st.plan.len;
+    match st.plan[i] {
+      #outOfBounds -> {
+        break;
+      },
+      pl -> if !pl[2] {
+        hx' = hx.write_str(sym_str(it, pl[0])).write_tag(if pl[1] is #none then 0 else 1);
+      },
+    };
+  }.hx;
+  s1 = stk.push(#popScope).push(#expr(body));
+  s2 = loop {
+    initial i = st.plan.len - 1;
+    initial .s = s1;
+    while i >= 0;
+    match st.plan[i] {
+      #outOfBounds -> {
+        break;
+      },
+      pl -> {
+        sa = s.push(#bindLocal(pl[0], pl[2], false, pl[3]));
+        s' = match pl[1] { #none -> sa, d -> sa.push(#expr(d)) };
+      },
+    };
+    i' = i - 1;
+  }.s;
+  (h2, s2.push(#enterScope))
+}
+
+/// Pushes untaint binding tasks for every pattern binder in [pid].
+local push_pat_untaint(ast: AstArena, pid: int, stk: [HashTask]) -> [HashTask] {
+  syms = collect_pat_binders(ast, pid, []);
+  loop i {
+    initial .s = stk;
+    while i < syms.len;
+    s' = s.push(#bindLocal(syms[i] else #outOfBounds -> SymId(raw: 0), false, false, true));
+  }.s
+}
+
+/// Hashes aggregate, loop, range, facet, and leaf expressions for `hash_expr_compound`.
+local hash_expr_data(
+  h: Hasher,
+  ast: AstArena,
+  eid: ExprId,
+  it: StringInterner,
+  tainted: Map(int, bool),
+  stk: [HashTask],
+) -> (Hasher, [HashTask]) = match arena_expr(ast, eid) {
+  #tuple(es) -> {
+    s1 = loop {
+      initial i = es.len - 1;
+      initial .s = stk;
+      while i >= 0;
+      s' = s.push(#expr(es[i] else #outOfBounds -> -1));
+      i' = i - 1;
+    }.s;
+    (h.write_tag(27).write_u64(es.len), s1)
+  },
+  #array(es) -> {
+    s1 = loop {
+      initial i = es.len - 1;
+      initial .s = stk;
+      while i >= 0;
+      s' = s.push(#expr(es[i] else #outOfBounds -> -1));
+      i' = i - 1;
+    }.s;
+    (h.write_tag(28).write_u64(es.len), s1)
+  },
+  #record(fs) -> {
+    st = loop {
+      initial i = fs.len - 1;
+      initial .hx = h.write_tag(29).write_u64(fs.len);
+      initial .s = stk;
+      while i >= 0;
+      match fs[i] {
+        #outOfBounds -> {
+          break;
+        },
+        f -> {
+          hx' = hx.write_str(sym_str(it, f.name));
+          s' = match f.value { #none -> s, v -> s.push(#expr(v)) };
+        },
+      };
+      i' = i - 1;
+    };
+    (st.hx, st.s)
+  },
+  #field(f) -> (write_sym_lit(h, 30, f.field, it), stk.push(#expr(f.receiver))),
+  #safeField(f) -> (write_sym_lit(h, 30, f.field, it), stk.push(#expr(f.receiver))),
+  #index(ix) -> (h.write_tag(31), stk.push(#expr(ix.index)).push(#expr(ix.receiver))),
+  #lambda(lm) -> push_scoped_param_hash(h.write_tag(32), ast, it, tainted, lm.params, lm.body, stk),
+  #loop(lp) -> {
+    h1 = match lp.step_var { #none -> h.write_tag(33), sv -> h.write_tag(33).write_str(sym_str(it, sv)) };
+    s1 = stk.push(#popScope).push(#expr(lp.body));
+    s2: [HashTask] = match lp.step_var { #none -> s1, sv -> s1.push(#bindLocal(sv, false, false, false)) };
+    (h1, s2.push(#enterScope))
+  },
+  #range(r) -> {
+    h1 = h.write_tag(37).write_str(range_kind_debug_str(r.kind));
+    s1 = match r.end { #none -> stk, e -> stk.push(#expr(e)) };
+    (h1, s1.push(#expr(r.start)))
+  },
+  #readFacet(rf) -> (write_sym_lit(h, 42, rf.facet, it), stk.push(#expr(rf.receiver))),
+  #is(ie) -> (h.write_tag(43).write_tag(if ie.negated then 1 else 0), stk.push(#expr(ie.expr))),
+  #opFunc(op) -> (h.write_tag(44).write_str(bin_op_debug_str(op)), stk),
+  _ -> (h.write_tag(45), stk),
+};
+
+/// Hashes compound AST expressions (conditionals, matches, calls, aggregates, loops).
+hash_expr_compound(
+  h: Hasher,
+  ast: AstArena,
+  eid: ExprId,
+  it: StringInterner,
+  tainted: Map(int, bool),
+  stk: [HashTask],
+) -> (Hasher, [HashTask]) = match arena_expr(ast, eid) {
+  #if(ie) -> {
+    h1 = h.write_tag(22).write_tag(if ie.else_branch is #none then 0 else 1);
+    s1 = match ie.else_branch { #none -> stk, eb -> stk.push(#expr(eb)) };
+    (h1, s1.push(#expr(ie.then_branch)).push(#expr(ie.cond)))
+  },
+  #match(me) -> {
+    h1 = h.write_tag(23).write_u64(me.arms.len);
+    s1 = loop {
+      initial i = me.arms.len - 1;
+      initial .s = stk;
+      while i >= 0;
+      match me.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        a -> {
+          sa = s.push(#popScope).push(#expr(a.body));
+          sb = match a.guard { #none -> sa, g -> sa.push(#expr(g)) };
+          s' = push_pat_untaint(ast, a.pat, sb).push(#enterScope);
+        },
+      };
+      i' = i - 1;
+    }.s;
+    (h1, s1.push(#expr(me.scrutinee)))
+  },
+  #else(ee) -> {
+    h1 = h.write_tag(24).write_u64(ee.arms.len);
+    s1 = loop {
+      initial i = ee.arms.len - 1;
+      initial .s = stk;
+      while i >= 0;
+      match ee.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        a -> {
+          sa = s.push(#popScope).push(#expr(a.body));
+          sb = match a.pat { #none -> sa, p -> push_pat_untaint(ast, p, sa) };
+          s' = sb.push(#enterScope);
+        },
+      };
+      i' = i - 1;
+    }.s;
+    (h1, s1.push(#expr(ee.expr)))
+  },
+  #methodCall(mc) -> {
+    h1 = write_sym_lit(h, 25, mc.method, it);
+    res = hash_call_args_erasing_call_loc(h1, ast, it, tainted, mc.args, stk);
+    (res[0], res[1].push(#expr(mc.receiver)))
+  },
+  #mutMethodCall(mc) -> {
+    h1 = write_sym_lit(h, 54, mc.method, it);
+    res = hash_call_args_erasing_call_loc(h1, ast, it, tainted, mc.args, stk);
+    (res[0], res[1].push(#expr(mc.receiver)))
+  },
+  #infixCall(ic) -> (write_sym_lit(h, 26, ic.op, it), stk.push(#expr(ic.rhs)).push(#expr(ic.lhs))),
+  _ -> hash_expr_data(h, ast, eid, it, tainted, stk),
+};
+
+/// Hashes a top-level `Decl::Struct` header and returns default expressions.
+hash_top_struct_header(h: Hasher, name: SymId, fields: [StructField], it: StringInterner) -> (
+  Hasher,
+  [ExprId],
+) {
+  st = loop i {
+    initial .hx = h.write_tag(3).write_str(sym_str(it, name)).write_u64(fields.len);
+    initial .es: [ExprId] = [];
+    while i < fields.len;
+    match fields[i] {
+      #outOfBounds -> {
+        break;
+      },
+      #typed(tf) -> {
+        hx' = hx.write_tag(1).write_str(sym_str(it, tf.name)).write_tag(if tf.default is #none then 0 else 1);
+        es' = match tf.default { #none -> es, d -> es.push(d) };
+      },
+      #import(si) -> {
+        hx' = loop j {
+          initial .h2 = hx.write_tag(2).write_u64(si.path.len);
+          while j < si.path.len;
+          h2' = h2.write_str(sym_str(it, si.path[j] else #outOfBounds -> SymId(raw: 0)));
+        }.h2;
+      },
+    };
+  };
+  (st.hx, st.es)
+}
+
+/// Hashes a `PushTarget` header and returns target key + value expressions.
+hash_top_push_header(h: Hasher, target: PushTarget, value: ExprId, it: StringInterner) -> (Hasher, [ExprId]) {
+  h1 = loop i {
+    initial .hx = h.write_tag(6).write_u64(target.path.len);
+    while i < target.path.len;
+    hx' = hx.write_str(sym_str(it, target.path[i] else #outOfBounds -> SymId(raw: 0)));
+  }.hx;
+  h2 = match target.port { #none -> h1.write_tag(0), p -> h1.write_tag(1).write_str(sym_str(it, p)) };
+  (h2.write_u64(target.keys.len), target.keys.push(value))
+}
+
+/// Hashes a `Decl::IndexedDef` header and collects key/boundary/body expressions.
+hash_top_indexed_header(
+  h: Hasher,
+  name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  it: StringInterner,
+) -> (Hasher, [ExprId]) {
+  st1 = loop i {
+    initial .hx = h.write_tag(4).write_str(sym_str(it, name)).write_u64(keys.len);
+    initial .es: [ExprId] = [];
+    while i < keys.len;
+    match keys[i] {
+      #outOfBounds -> {
+        break;
+      },
+      #bound(kb) -> {
+        hx' = hx.write_tag(1).write_str(sym_str(it, kb.name));
+        es' = es.push(kb.iter);
+      },
+      #expr(ke) -> {
+        hx' = hx.write_tag(2);
+        es' = es.push(ke.expr);
+      },
+    };
+  };
+  h2 = st1.hx.write_u64(boundaries.len);
+  es2 = loop i {
+    initial .es = st1.es;
+    while i < boundaries.len;
+    es' = match boundaries[i] { #outOfBounds -> es, b -> es.push(b.value) };
+  }.es;
+  (h2, es2.push(value))
+}
+
+/// Hashes a nested non-erasable function/method declaration into [h].
+step_hash_nested_fn(
+  h: Hasher,
+  ast: AstArena,
+  it: StringInterner,
+  tainted: Map(int, bool),
+  inner_id: DeclId,
+  stk: [HashTask],
+) -> (Hasher, [HashTask]) = match arena_decl(ast, inner_id) {
+  #function(f) -> push_scoped_param_hash(
+    h.write_tag(46).write_str(sym_str(it, f.name)),
+    ast,
+    it,
+    tainted,
+    f.params,
+    f.body,
+    stk,
+  ),
+  #method(m) -> push_scoped_param_hash(
+    h.write_tag(46).write_str(sym_str(it, m.name)),
+    ast,
+    it,
+    tainted,
+    m.params,
+    m.body,
+    stk,
+  ),
+  _ -> (h, stk),
+};
+
+/// Hashes a nested `Decl::{Struct, IndexedDef, Push}` into [h].
+step_hash_nested_decl(h: Hasher, ast: AstArena, it: StringInterner, inner_id: DeclId, stk: [HashTask]) -> (
+  Hasher,
+  [HashTask],
+) {
+  res: (Hasher, [ExprId]) = match arena_decl(ast, inner_id) {
+    #struct(sd) -> hash_top_struct_header(h.write_tag(47), sd.name, sd.fields, it),
+    #indexedDef(ix) -> hash_top_indexed_header(
+      h.write_tag(48),
+      ix.name,
+      ix.keys,
+      ix.value,
+      ix.boundaries,
+      it,
+    ),
+    #push(p) -> hash_top_push_header(h.write_tag(49), p.target, p.value, it),
+    _ -> (h, []),
+  };
+  s2 = loop {
+    initial i = res[1].len - 1;
+    initial .s = stk;
+    while i >= 0;
+    s' = s.push(#expr(res[1][i] else #outOfBounds -> -1));
+    i' = i - 1;
+  }.s;
+  (res[0], s2)
+}
+
+/// Hashes a local `Stmt::{IndexedDef, Push, Emit}` into [h].
+step_hash_stmt_decl(h: Hasher, ast: AstArena, it: StringInterner, sid: StmtId, stk: [HashTask]) -> (
+  Hasher,
+  [HashTask],
+) {
+  res: (Hasher, [ExprId]) = match arena_stmt(ast, sid) {
+    #indexedDef(ix) -> hash_top_indexed_header(
+      h.write_tag(50),
+      ix.name,
+      ix.keys,
+      ix.value,
+      ix.boundaries,
+      it,
+    ),
+    #push(p) -> hash_top_push_header(h.write_tag(51), p.target, p.value, it),
+    #emit(em) -> match em.target {
+      #none -> (h.write_tag(53).write_tag(0), [em.value]),
+      t -> hash_top_push_header(h.write_tag(53).write_tag(1), t, em.value, it),
+    },
+    _ -> (h, []),
+  };
+  s2 = loop {
+    initial i = res[1].len - 1;
+    initial .s = stk;
+    while i >= 0;
+    s' = s.push(#expr(res[1][i] else #outOfBounds -> -1));
+    i' = i - 1;
+  }.s;
+  (res[0], s2)
+}

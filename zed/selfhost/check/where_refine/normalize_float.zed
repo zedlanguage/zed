@@ -1,0 +1,109 @@
+//! Bit-exact IEEE 754 float comparison narrowing and `[finite]` float-class refinement.
+//!
+//! Mirrors: crates/zed-check/src/where_refine/normalize_float.rs
+
+import check.where_refine.predicate.{WhereBinOp};
+
+import types.arena.{ty_arena_get, ty_float};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops.{ty_diff, ty_inter};
+
+import types.float_domain.{
+  FloatDomain,
+  FloatKind,
+  KeyRange,
+  f64_to_key,
+  float_domain_empty,
+  float_domain_from_key_range,
+  float_domain_is_empty,
+  float_domain_top,
+  float_kind_neg_inf_key,
+  float_kind_pos_inf_key,
+};
+
+import types.subtype.{arena_is_subtype};
+
+/// Applies a positive (`base & target`) or negated (`base \ target`) constraint to [base_ty].
+apply_polarity(arena: TypeArena, base_ty: TypeId, target: TypeId, pol: bool) -> (TypeArena, TypeId) {
+  if pol {
+    r = ty_inter(arena, [base_ty, target]);
+    (r.arena, r.id)
+  } else {
+    r = ty_diff(arena, base_ty, target);
+    (r.arena, r.id)
+  }
+}
+
+/// Returns the exact finite IEEE-754 domain for [kind] (excluding `NaN`, `-Inf`, and `+Inf`).
+float_finite_domain(kind: FloatKind) -> FloatDomain {
+  k_neg = float_kind_neg_inf_key(kind);
+  k_pos = float_kind_pos_inf_key(kind);
+  float_domain_from_key_range(kind, KeyRange(lo: k_neg + 1, hi: k_pos - 1), false)
+}
+
+/// Returns the single IEEE-754 float precision carrier of [base_ty], or `#none`.
+detect_base_float_kind(arena: TypeArena, base_ty: TypeId) -> FloatKind | #none = match ty_arena_get(
+  arena,
+  base_ty,
+) {
+  #float(fd) -> fd.kind,
+  _ -> if arena_is_subtype(arena, base_ty.raw, arena.f64_ty.raw) { #f64 } else if arena_is_subtype(
+    arena,
+    base_ty.raw,
+    arena.f32_ty.raw,
+  ) { #f32 } else if arena_is_subtype(arena, base_ty.raw, arena.f16_ty.raw) { #f16 } else if arena_is_subtype(
+    arena,
+    base_ty.raw,
+    arena.bf16_ty.raw,
+  ) { #bf16 } else { #none },
+};
+
+/// Applies the semantic `[finite]` float-class refinement to [base_ty].
+apply_float_class_finite(arena: TypeArena, base_ty: TypeId) -> (TypeArena, TypeId | #none) {
+  match detect_base_float_kind(arena, base_ty) {
+    #none -> (arena, #none),
+    kind -> {
+      ft = ty_float(arena, float_finite_domain(kind));
+      res = apply_polarity(ft.arena, base_ty, ft.id, true);
+      (res[0], res[1])
+    },
+  }
+}
+
+/// Evaluates `x op rhs_bits` over an `f64` carrier using totalOrder keys.
+try_apply_float_cmp(arena: TypeArena, base_ty: TypeId, op: WhereBinOp, rhs_bits: int, pol: bool) -> (
+  TypeArena,
+  TypeId | #none,
+) = match detect_base_float_kind(arena, base_ty) {
+  #f64 -> {
+    eff_op = if op is #ne then #eq else op;
+    eff_pol = if op is #ne then !pol else pol;
+    k_neg_inf = float_kind_neg_inf_key(#f64);
+    k_pos_inf = float_kind_pos_inf_key(#f64);
+    k = f64_to_key(rhs_bits);
+    is_nan = k < k_neg_inf || k > k_pos_inf;
+    dom: FloatDomain = if is_nan { float_domain_empty(#f64) } else {
+      match eff_op {
+        #eq -> float_domain_from_key_range(#f64, KeyRange(lo: k, hi: k), false),
+        #lt -> if k <= k_neg_inf { float_domain_empty(#f64) } else {
+          float_domain_from_key_range(#f64, KeyRange(lo: k_neg_inf, hi: k - 1), false)
+        },
+        #le -> float_domain_from_key_range(#f64, KeyRange(lo: k_neg_inf, hi: k), false),
+        #gt -> if k >= k_pos_inf { float_domain_empty(#f64) } else {
+          float_domain_from_key_range(#f64, KeyRange(lo: k + 1, hi: k_pos_inf), false)
+        },
+        #ge -> float_domain_from_key_range(#f64, KeyRange(lo: k, hi: k_pos_inf), false),
+        _ -> float_domain_top(#f64),
+      }
+    };
+    p_ty = if float_domain_is_empty(dom) { (arena, arena.never) } else {
+      r = ty_float(arena, dom);
+      (r.arena, r.id)
+    };
+    res = apply_polarity(p_ty[0], base_ty, p_ty[1], eff_pol);
+    (res[0], res[1])
+  },
+  _ -> (arena, #none),
+};

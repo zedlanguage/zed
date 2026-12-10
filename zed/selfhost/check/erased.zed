@@ -1,0 +1,51 @@
+//! `@erased` ghost fields, specification-only read discipline, purity, and zero-byte layout erasure.
+//!
+//! Mirrors: crates/zed-check/src/erased.rs
+
+import check.erased.check.{
+  ErasedUnitReport,
+  check_unit_erased,
+  erased_report_diagnostics,
+  erased_report_is_field_erased,
+  erased_report_is_ok,
+  erased_report_layout_for,
+};
+
+import check.erased.index.{is_builtin_impure_name, supplied_struct_fields};
+
+import check.erased.layout.{
+  ErasedLayoutInput,
+  build_erased_layout_plan,
+  check_erased_interface_conformance,
+  filter_runtime_fields,
+};
+
+import check.erased.model.{
+  ERASED_INTERFACE_HASH_TAG,
+  ERASED_LAYOUT_HASH_TAG,
+  E_ERASED_IMPURE_EXPR,
+  E_ERASED_INTERFACE_VIOLATION,
+  E_ERASED_INVALID_ANNOT,
+  E_ERASED_RUNTIME_READ,
+  ErasedFieldSpec,
+  ErasedInterfacePredicate,
+  ErasedInterfaceSpec,
+  ErasedLayoutField,
+  ErasedLayoutPlan,
+  ErasedProviderSpec,
+  ErasedRefusal,
+  SpecContext,
+  spec_context_allows_erased_read,
+  spec_context_requires_pure,
+};
+
+/// Summary verifying core `check.erased.*` surfaces are transitively linked.
+struct ErasedModuleSummary { diag_codes: int, tags_count: int, runtime_forbids_read: bool }
+
+/// Exercises core `erased` constants and specification context predicates.
+erased_module_summary() -> ErasedModuleSummary {
+  codes = [E_ERASED_RUNTIME_READ, E_ERASED_IMPURE_EXPR, E_ERASED_INVALID_ANNOT, E_ERASED_INTERFACE_VIOLATION];
+  tags = [ERASED_LAYOUT_HASH_TAG, ERASED_INTERFACE_HASH_TAG];
+  ok = !spec_context_allows_erased_read(#runtime) && spec_context_requires_pure(#ensure);
+  ErasedModuleSummary(diag_codes: codes.len, tags_count: tags.len, runtime_forbids_read: ok)
+}

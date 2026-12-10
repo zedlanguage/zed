@@ -1,0 +1,380 @@
+//! Strictly iterative affine/UTVPI expression and guard extraction (`O(|expr|)`).
+//!
+//! Mirrors: crates/zed-check/src/descent/numeric_expr.rs
+
+import check.descent.annots.{const_eval_int, parse_int_lexeme};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId};
+
+/// Payload for unary variable-bound guards (`var >= bound`, `var <= bound`, `var != val`).
+struct VarBoundGuard { var: SymId, bound: int }
+
+/// Payload for binary variable-bound guards (`lhs - rhs <= bound`, `lhs + rhs <= bound`).
+struct PairBoundGuard { lhs: SymId, rhs: SymId, bound: int }
+
+/// Symbolic numeric guard active along the current control-flow path.
+type NumericGuard = #lower(VarBoundGuard)
+  | #upper(VarBoundGuard)
+  | #neConst(VarBoundGuard)
+  | #diff(PairBoundGuard)
+  | #sumUpper(PairBoundGuard)
+  | #sumLower(PairBoundGuard);
+
+/// Payload for `var + offset` or `offset - var`.
+struct AffineVarOffset { var: SymId, offset: int }
+
+/// Payload for `lhs - rhs + offset` or `lhs + rhs + offset`.
+struct AffinePairVars { lhs: SymId, rhs: SymId, offset: int }
+
+/// Payload for `var div divisor` (`divisor >= 2`).
+struct AffineIntDiv { var: SymId, divisor: int }
+
+/// Linear or division-derived expression over integer variables.
+type AffineExpr = #const(int)
+  | #varOffset(AffineVarOffset)
+  | #negVarOffset(AffineVarOffset)
+  | #diffVars(AffinePairVars)
+  | #sumVars(AffinePairVars)
+  | #intDiv(AffineIntDiv);
+
+/// Negates an [AffineExpr] when representable.
+local negate_affine(e: AffineExpr) -> AffineExpr | #none = match e {
+  #const(c) -> #const(0 - c),
+  #varOffset(v) -> #negVarOffset(AffineVarOffset(var: v.var, offset: 0 - v.offset)),
+  #negVarOffset(v) -> #varOffset(AffineVarOffset(var: v.var, offset: 0 - v.offset)),
+  #diffVars(p) -> #diffVars(AffinePairVars(lhs: p.rhs, rhs: p.lhs, offset: 0 - p.offset)),
+  _ -> #none,
+};
+
+/// Adds constant [c] to [e].
+local add_const_to_affine(e: AffineExpr, c: int) -> AffineExpr | #none = if c == 0 { e } else {
+  match e {
+    #const(a) -> #const(a + c),
+    #varOffset(v) -> #varOffset(v with { offset = v.offset + c }),
+    #negVarOffset(v) -> #negVarOffset(v with { offset = v.offset + c }),
+    #diffVars(p) -> #diffVars(p with { offset = p.offset + c }),
+    #sumVars(p) -> #sumVars(p with { offset = p.offset + c }),
+    #intDiv(_) -> #none,
+  }
+};
+
+/// Adds two [AffineExpr] values when the sum stays in the UTVPI fragment.
+combine_affine_add(la: AffineExpr, ra: AffineExpr) -> AffineExpr | #none = match la {
+  #const(a) -> add_const_to_affine(ra, a),
+  #varOffset(lv) -> match ra {
+    #const(a) -> add_const_to_affine(la, a),
+    #varOffset(rv) -> #sumVars(AffinePairVars(lhs: lv.var, rhs: rv.var, offset: lv.offset + rv.offset)),
+    #negVarOffset(rv) -> {
+      sum = lv.offset + rv.offset;
+      if lv.var.raw == rv.var.raw then #const(sum) else #diffVars(
+        AffinePairVars(lhs: lv.var, rhs: rv.var, offset: sum),
+      )
+    },
+    _ -> #none,
+  },
+  #negVarOffset(lv) -> match ra {
+    #const(a) -> add_const_to_affine(la, a),
+    #varOffset(rv) -> {
+      sum = lv.offset + rv.offset;
+      if rv.var.raw == lv.var.raw then #const(sum) else #diffVars(
+        AffinePairVars(lhs: rv.var, rhs: lv.var, offset: sum),
+      )
+    },
+    _ -> #none,
+  },
+  _ -> match ra { #const(a) -> add_const_to_affine(la, a), _ -> #none },
+};
+
+/// Subtracts [ra] from [la] inside the UTVPI fragment.
+combine_affine_sub(la: AffineExpr, ra: AffineExpr) -> AffineExpr | #none = match negate_affine(ra) {
+  #none -> #none,
+  nr -> combine_affine_add(la, nr),
+};
+
+/// Worklist step for iterative affine expression parsing.
+local type AffineStep = #eval(ExprId) | #neg | #add | #sub;
+
+/// Evaluates one `#eval` step in [extract_affine_expr].
+local step_eval_affine(
+  ast: AstArena,
+  interner: StringInterner,
+  eid: ExprId,
+  rest: [AffineStep],
+  vals: [AffineExpr],
+) -> ([AffineStep], [AffineExpr], bool) = match arena_expr(ast, eid) {
+  #int(sym) -> match interner_resolve(interner, sym) {
+    #none -> (rest, vals, false),
+    txt -> match parse_int_lexeme(txt) {
+      #none -> (rest, vals, false),
+      c -> (rest, vals.push(#const(c)), true),
+    },
+  },
+  #name(sym) -> (rest, vals.push(#varOffset(AffineVarOffset(var: sym, offset: 0))), true),
+  #unary(u) -> if u.op is #neg { (rest.push(#neg).push(#eval(u.operand)), vals, true) } else {
+    (rest, vals, false)
+  },
+  #binary(b) -> match b.op {
+    #add -> (rest.push(#add).push(#eval(b.rhs)).push(#eval(b.lhs)), vals, true),
+    #sub -> (rest.push(#sub).push(#eval(b.rhs)).push(#eval(b.lhs)), vals, true),
+    #mul -> match const_eval_int(ast, interner, eid) {
+      #none -> (rest, vals, false),
+      c -> (rest, vals.push(#const(c)), true),
+    },
+    #intDiv -> match const_eval_int(ast, interner, b.rhs) {
+      #none -> (rest, vals, false),
+      d -> match arena_expr(ast, b.lhs) {
+        #name(v) -> if d < 2 { (rest, vals, false) } else {
+          (rest, vals.push(#intDiv(AffineIntDiv(var: v, divisor: d))), true)
+        },
+        _ -> match const_eval_int(ast, interner, b.lhs) {
+          #none -> (rest, vals, false),
+          lv -> if d == 0 { (rest, vals, false) } else { (rest, vals.push(#const(lv div d)), true) },
+        },
+      },
+    },
+    _ -> (rest, vals, false),
+  },
+  _ -> (rest, vals, false),
+};
+
+/// Iteratively parses [root] into a tractable [AffineExpr].
+extract_affine_expr(ast: AstArena, interner: StringInterner, root: ExprId) -> AffineExpr | #none {
+  st = loop {
+    initial stack: [AffineStep] = [#eval(root)];
+    initial .vals: [AffineExpr] = [];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    match stack.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, step) -> match step {
+        #eval(eid) -> {
+          r = step_eval_affine(ast, interner, eid, rest, vals);
+          stack' = r[0];
+          vals' = r[1];
+          ok' = r[2];
+        },
+        #neg -> {
+          stack' = rest;
+          match vals.pop() {
+            #empty -> {
+              ok' = false;
+            },
+            (r0, v) -> match negate_affine(v) {
+              #none -> {
+                ok' = false;
+              },
+              nv -> {
+                vals' = r0.push(nv);
+              },
+            },
+          };
+        },
+        op -> {
+          stack' = rest;
+          match vals.pop() {
+            #empty -> {
+              ok' = false;
+            },
+            (r1, rv) -> match r1.pop() {
+              #empty -> {
+                ok' = false;
+              },
+              (r0, lv) -> {
+                comb = match op { #add -> combine_affine_add(lv, rv), _ -> combine_affine_sub(lv, rv) };
+                match comb {
+                  #none -> {
+                    ok' = false;
+                  },
+                  nv -> {
+                    vals' = r0.push(nv);
+                  },
+                };
+              },
+            },
+          };
+        },
+      },
+    };
+  };
+  if st.ok && st.vals.len == 1 then (st.vals[0] else #outOfBounds -> #none) else #none
+}
+
+/// Substitutes formal parameter names in [measure] using [param_map] (`SymId.raw -> AffineExpr`).
+substitute_affine(measure: AffineExpr, param_map: Map(int, AffineExpr)) -> AffineExpr
+  | #none = match measure {
+  #const(c) -> #const(c),
+  #varOffset(v) -> match param_map.get(v.var.raw) {
+    #notFound -> #none,
+    sub -> combine_affine_add(sub, #const(v.offset)),
+  },
+  #negVarOffset(v) -> match param_map.get(v.var.raw) {
+    #notFound -> #none,
+    sub -> combine_affine_sub(#const(v.offset), sub),
+  },
+  #diffVars(p) -> match param_map.get(p.lhs.raw) {
+    #notFound -> #none,
+    l -> match param_map.get(p.rhs.raw) {
+      #notFound -> #none,
+      r -> match combine_affine_sub(l, r) { #none -> #none, d -> combine_affine_add(d, #const(p.offset)) },
+    },
+  },
+  #sumVars(p) -> match param_map.get(p.lhs.raw) {
+    #notFound -> #none,
+    l -> match param_map.get(p.rhs.raw) {
+      #notFound -> #none,
+      r -> match combine_affine_add(l, r) { #none -> #none, s -> combine_affine_add(s, #const(p.offset)) },
+    },
+  },
+  #intDiv(_) -> #none,
+};
+
+/// Comparison operator for numeric guard extraction.
+local type CmpOp = #lt | #le | #gt | #ge | #eq | #ne;
+
+/// Converts [op] to [CmpOp] when it is a comparison.
+local cmp_from_bin(op: BinOp) -> CmpOp | #none = match op {
+  #lt -> #lt,
+  #le -> #le,
+  #gt -> #gt,
+  #ge -> #ge,
+  #eq -> #eq,
+  #ne -> #ne,
+  _ -> #none,
+};
+
+/// Negates comparison [op].
+local cmp_negate(op: CmpOp) -> CmpOp = match op {
+  #lt -> #ge,
+  #le -> #gt,
+  #gt -> #le,
+  #ge -> #lt,
+  #eq -> #ne,
+  #ne -> #eq,
+};
+
+/// Flips operands of comparison [op].
+local cmp_flip(op: CmpOp) -> CmpOp = match op {
+  #lt -> #gt,
+  #le -> #ge,
+  #gt -> #lt,
+  #ge -> #le,
+  #eq -> #eq,
+  #ne -> #ne,
+};
+
+/// Appends guards for `var op c`.
+local push_var_const_guard(var: SymId, op: CmpOp, c: int, out: [NumericGuard]) -> [NumericGuard] = match op {
+  #ge -> out.push(#lower(VarBoundGuard(var:, bound: c))),
+  #gt -> out.push(#lower(VarBoundGuard(var:, bound: c + 1))),
+  #le -> out.push(#upper(VarBoundGuard(var:, bound: c))),
+  #lt -> out.push(#upper(VarBoundGuard(var:, bound: c - 1))),
+  #eq -> out.push(#lower(VarBoundGuard(var:, bound: c))).push(#upper(VarBoundGuard(var:, bound: c))),
+  #ne -> out.push(#neConst(VarBoundGuard(var:, bound: c))),
+};
+
+/// Appends guards for `lhs - rhs op d`.
+local push_var_var_guard(lhs: SymId, rhs: SymId, op: CmpOp, d: int, out: [NumericGuard]) -> [NumericGuard] {
+  match op {
+    #le -> out.push(#diff(PairBoundGuard(lhs:, rhs:, bound: d))),
+    #lt -> out.push(#diff(PairBoundGuard(lhs:, rhs:, bound: d - 1))),
+    #ge -> out.push(#diff(PairBoundGuard(lhs: rhs, rhs: lhs, bound: 0 - d))),
+    #gt -> out.push(#diff(PairBoundGuard(lhs: rhs, rhs: lhs, bound: 0 - d - 1))),
+    #eq -> out
+      .push(#diff(PairBoundGuard(lhs:, rhs:, bound: d)))
+      .push(#diff(PairBoundGuard(lhs: rhs, rhs: lhs, bound: 0 - d))),
+    #ne -> out,
+  }
+}
+
+/// Appends guards for `lhs + rhs op c`.
+local push_sum_const_guard(lhs: SymId, rhs: SymId, op: CmpOp, c: int, out: [NumericGuard]) -> [NumericGuard] {
+  match op {
+    #le -> out.push(#sumUpper(PairBoundGuard(lhs:, rhs:, bound: c))),
+    #lt -> out.push(#sumUpper(PairBoundGuard(lhs:, rhs:, bound: c - 1))),
+    #ge -> out.push(#sumLower(PairBoundGuard(lhs:, rhs:, bound: 0 - c))),
+    #gt -> out.push(#sumLower(PairBoundGuard(lhs:, rhs:, bound: 0 - (c + 1)))),
+    _ -> out,
+  }
+}
+
+/// Appends guards for comparison `lhs op rhs`.
+local push_cmp_guard(
+  ast: AstArena,
+  interner: StringInterner,
+  op: CmpOp,
+  lhs: ExprId,
+  rhs: ExprId,
+  out: [NumericGuard],
+) -> [NumericGuard] = match extract_affine_expr(ast, interner, lhs) {
+  #none -> out,
+  la -> match extract_affine_expr(ast, interner, rhs) {
+    #none -> out,
+    ra -> match la {
+      #varOffset(lv) -> match ra {
+        #const(c) -> push_var_const_guard(lv.var, op, c - lv.offset, out),
+        #varOffset(rv) -> push_var_var_guard(lv.var, rv.var, op, rv.offset - lv.offset, out),
+        _ -> out,
+      },
+      #const(c) -> match ra {
+        #varOffset(rv) -> push_var_const_guard(rv.var, cmp_flip(op), c - rv.offset, out),
+        _ -> out,
+      },
+      #sumVars(sv) -> match ra {
+        #const(c) -> push_sum_const_guard(sv.lhs, sv.rhs, op, c - sv.offset, out),
+        _ -> out,
+      },
+      _ -> out,
+    },
+  },
+};
+
+/// Extracts conjunctive [NumericGuard]s implied by [cond] (or `!cond` when `!positive`) iteratively.
+extract_numeric_guards(
+  ast: AstArena,
+  interner: StringInterner,
+  cond: ExprId,
+  positive: bool,
+  out: [NumericGuard],
+) -> [NumericGuard] = loop {
+  initial stack: [(ExprId, bool)] = [(cond, positive)];
+  initial .acc = out;
+  while stack.len > 0;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, item) -> {
+      eid = item[0];
+      pos = item[1];
+      match arena_expr(ast, eid) {
+        #unary(u) -> if u.op is #not {
+          stack' = rest.push((u.operand, !pos));
+        } else {
+          stack' = rest;
+        },
+        #binary(b) -> if b.op is #and && pos {
+          stack' = rest.push((b.rhs, true)).push((b.lhs, true));
+        } else if b.op is #or && !pos {
+          stack' = rest.push((b.rhs, false)).push((b.lhs, false));
+        } else {
+          stack' = rest;
+          acc' = match cmp_from_bin(b.op) {
+            #none -> acc,
+            cmp -> push_cmp_guard(ast, interner, if pos then cmp else cmp_negate(cmp), b.lhs, b.rhs, acc),
+          };
+        },
+        _ -> {
+          stack' = rest;
+        },
+      };
+    },
+  };
+}.acc;

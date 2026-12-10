@@ -1,0 +1,109 @@
+//! Callback-position predicates and `Match`/`Else` callback branch frames (`design/04-06 §1.1(6)`).
+//!
+//! Mirrors: crates/zed-check/src/obligations/call_loc_hash/nested.rs
+
+import syntax.ast.expr_ops.{CallArg};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+/// Worklist frame for scoped callback expression scanning.
+type CbFrame = #expr(ExprId) | #bindPat(PatId) | #popScope;
+
+/// Returns `true` when argument [idx] of HOF [hof_name] occupies callback position.
+is_hof_cb_arg_pos(it: StringInterner, hof_name: Utf8String, arg: CallArg, idx: int, last_idx: int) -> bool {
+  is_two_cb = hof_name == "rekey" || hof_name == "reindex";
+  match arg.label {
+    #none -> is_two_cb || idx == last_idx,
+    ls -> match interner_resolve(it, ls) {
+      "f" -> true,
+      "fn" -> true,
+      "cb" -> true,
+      "callback" -> true,
+      "func" -> true,
+      "pred" -> true,
+      "predicate" -> true,
+      "mapper" -> true,
+      "reducer" -> true,
+      "key" -> true,
+      "val" -> true,
+      "value" -> true,
+      "keyFn" -> true,
+      "valFn" -> true,
+      "by" -> true,
+      "cmp" -> true,
+      "compare" -> true,
+      "op" -> true,
+      "step" -> true,
+      "action" -> true,
+      "handler" -> true,
+      "init" -> false,
+      "initial" -> false,
+      "acc" -> false,
+      "seed" -> false,
+      "default" -> false,
+      "start" -> false,
+      "count" -> false,
+      "n" -> false,
+      _ -> is_two_cb || idx == last_idx,
+    },
+  }
+}
+
+/// Pushes conditional/`Match`/`Else`/wrapper frames for callback scanning; returns `(matched, next_stack)`.
+push_match_else_cb_frames(ast: AstArena, eid: ExprId, stk: [CbFrame]) -> (bool, [CbFrame]) = match arena_expr(
+  ast,
+  eid,
+) {
+  #if(ie) -> {
+    s1 = stk.push(#expr(ie.then_branch));
+    s2 = match ie.else_branch { #none -> s1, eb -> s1.push(#expr(eb)) };
+    (true, s2)
+  },
+  #match(me) -> {
+    s1 = loop {
+      initial i = me.arms.len - 1;
+      initial .s = stk;
+      while i >= 0;
+      match me.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        arm -> {
+          s' = s.push(#popScope).push(#expr(arm.body)).push(#bindPat(arm.pat));
+        },
+      };
+      i' = i - 1;
+    }.s;
+    (true, s1)
+  },
+  #else(ee) -> {
+    s1 = loop {
+      initial i = ee.arms.len - 1;
+      initial .s = stk;
+      while i >= 0;
+      match ee.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        arm -> match arm.pat {
+          #none -> {
+            s' = s.push(#expr(arm.body));
+          },
+          pid -> {
+            s' = s.push(#popScope).push(#expr(arm.body)).push(#bindPat(pid));
+          },
+        },
+      };
+      i' = i - 1;
+    }.s;
+    (true, s1.push(#expr(ee.expr)))
+  },
+  #annotated(ae) -> (true, stk.push(#expr(ae.expr))),
+  #withFacet(wf) -> (true, stk.push(#expr(wf.base))),
+  #without(wo) -> (true, stk.push(#expr(wo.base))),
+  _ -> (false, stk),
+};

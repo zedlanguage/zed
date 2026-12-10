@@ -1,0 +1,294 @@
+//! Structural validation of `@equivalent(inputs:, cases:)` algorithmic dispatch switches.
+//!
+//! Mirrors: crates/zed-check/src/cost_check/equiv.rs
+
+import check.cost_check.diag.{CostDetailInfo, CostRefusal};
+
+import check.cost_check.expr.{CostExpr};
+
+import check.cost_check.expr_ops.{cost_max_join};
+
+import check.descent.annots.{const_eval_int};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Pre-checked metadata for one unit function needed by `@equivalent` validation.
+struct EquivFnInfo { name: Utf8String, has_cost_annot: bool, work_ub: CostExpr }
+
+/// Verified `@equivalent` threshold dispatch record.
+struct CheckedEquivalentSwitch {
+  span: Span,
+  then_fn: Utf8String,
+  else_fn: Utf8String,
+  threshold: int,
+  has_inputs: bool,
+  explicit_cases: int,
+  derived_work_ub: CostExpr,
+}
+
+/// Returns `true` iff any top-level declaration carries an `@equivalent` annotation.
+unit_has_equiv_annot(ast: AstArena, top_decls: [DeclId], it: StringInterner) -> bool = loop i {
+  initial .found = false;
+  while i < top_decls.len && !found;
+  did = top_decls[i] else #outOfBounds -> -1;
+  has = loop {
+    initial cur = did;
+    initial .hit = false;
+    initial done = false;
+    while !done && !hit;
+    match arena_decl(ast, cur) {
+      #annotated(ann) -> {
+        hit' = loop j {
+          initial .h = false;
+          while j < ann.annots.len && !h;
+          match ann.annots[j] {
+            #outOfBounds -> {
+              break;
+            },
+            a -> if match interner_resolve(it, a.name) { "equivalent" -> true, _ -> false } {
+              h' = true;
+            },
+          };
+        }.h;
+        cur' = ann.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.hit;
+  if has {
+    found' = true;
+  };
+}.found;
+
+/// Extracts the callee symbol name from a single-expression branch (`f(x)` or `{ f(x) }`).
+local extract_branch_callee(ast: AstArena, eid: ExprId) -> SymId | #none {
+  inner = match arena_expr(ast, eid) {
+    #block(b) -> if b.stmts.len == 0 { match b.tail { #none -> eid, t -> t } } else { eid },
+    _ -> eid,
+  };
+  match arena_expr(ast, inner) {
+    #call(c) -> match arena_expr(ast, c.callee) { #name(s) -> s, _ -> #none },
+    _ -> #none,
+  }
+}
+
+/// Checks branch callees and `inputs:` requirement for a validated `@equivalent` `if` switch.
+local finalize_equiv_if(
+  ast: AstArena,
+  it: StringInterner,
+  fn_info: Map(int, EquivFnInfo),
+  annot: Annot,
+  then_b: ExprId,
+  else_b: ExprId,
+  t: int,
+  has_in: bool,
+  cases: int,
+  require_inputs: bool,
+  switches: [CheckedEquivalentSwitch],
+  refusals: [CostRefusal],
+) -> ([CheckedEquivalentSwitch], [CostRefusal]) = match extract_branch_callee(ast, then_b) {
+  #none -> {
+    det = "`@equivalent` branches must invoke distinct named functions";
+    (switches, refusals.push(#equivalentInvalid(CostDetailInfo(span: annot.span, detail: det))))
+  },
+  tf -> match extract_branch_callee(ast, else_b) {
+    #none -> {
+      det = "`@equivalent` branches must invoke distinct named functions";
+      (switches, refusals.push(#equivalentInvalid(CostDetailInfo(span: annot.span, detail: det))))
+    },
+    ef -> if tf.raw == ef.raw {
+      det = "`@equivalent` branches must invoke two distinct functions";
+      (switches, refusals.push(#equivalentInvalid(CostDetailInfo(span: annot.span, detail: det))))
+    } else {
+      r1 = if !has_in {
+        if require_inputs {
+          p1 = "`@equivalent` requires `inputs: <generator>` ";
+          det = p1 ++ "under `--strict` / `@cost(#required);`";
+          refusals.push(#equivalentInvalid(CostDetailInfo(span: annot.span, detail: det)))
+        } else { refusals.push(#equivalentMissingInputsWarning(annot.span)) }
+      } else { refusals };
+      tn = match interner_resolve(it, tf) { #none -> "f", s -> s };
+      en = match interner_resolve(it, ef) { #none -> "g", s -> s };
+      tw = match fn_info.get(tf.raw) { #notFound -> #unbounded, fi -> fi.work_ub };
+      ew = match fn_info.get(ef.raw) { #notFound -> #unbounded, fi -> fi.work_ub };
+      sw = CheckedEquivalentSwitch(
+        span: annot.span,
+        then_fn: tn,
+        else_fn: en,
+        threshold: t,
+        has_inputs: has_in,
+        explicit_cases: cases,
+        derived_work_ub: cost_max_join(tw, ew),
+      );
+      (switches.push(sw), r1)
+    },
+  },
+};
+
+/// Extracts `(has_inputs, case_count)` from `@equivalent(...)` annotation arguments.
+local extract_equiv_meta(ast: AstArena, it: StringInterner, annot: Annot) -> (bool, int) {
+  meta = loop i {
+    initial .has_in = false;
+    initial .cases = 0;
+    while i < annot.args.len;
+    match annot.args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      a -> {
+        (has_in', cases') = match a.label {
+          #none -> (has_in, cases),
+          lbl -> match interner_resolve(it, lbl) {
+            "inputs" -> (true, cases),
+            "cases" -> match a.value {
+              #none -> (has_in, cases),
+              ve -> match arena_expr(ast, ve) { #array(xs) -> (has_in, xs.len), _ -> (has_in, cases) },
+            },
+            _ -> (has_in, cases),
+          },
+        };
+      },
+    };
+  };
+  (meta.has_in, meta.cases)
+}
+
+/// Validates a single `@equivalent` site attached to expression [body].
+local validate_equiv_site(
+  ast: AstArena,
+  it: StringInterner,
+  fn_info: Map(int, EquivFnInfo),
+  annot: Annot,
+  body: ExprId,
+  require_inputs: bool,
+  switches: [CheckedEquivalentSwitch],
+  refusals: [CostRefusal],
+) -> ([CheckedEquivalentSwitch], [CostRefusal]) {
+  inner = match arena_expr(ast, body) {
+    #block(b) -> if b.stmts.len == 0 { match b.tail { #none -> body, t -> t } } else { body },
+    _ -> body,
+  };
+  meta = extract_equiv_meta(ast, it, annot);
+  match arena_expr(ast, inner) {
+    #if(ie) -> match ie.else_branch {
+      #none -> {
+        det = "`@equivalent` switch requires both `then` and `else` branches";
+        (switches, refusals.push(#equivalentInvalid(CostDetailInfo(span: annot.span, detail: det))))
+      },
+      eb -> {
+        thresh_opt: int | #none = match arena_expr(ast, ie.cond) {
+          #binary(b) -> if b.op is #lt || b.op is #le then const_eval_int(ast, it, b.rhs) else #none,
+          _ -> #none,
+        };
+        match thresh_opt {
+          #none -> {
+            det = "`@equivalent` condition must compare size `< t` with compile-time constant `t >= 1`";
+            (switches, refusals.push(#equivalentInvalid(CostDetailInfo(span: annot.span, detail: det))))
+          },
+          t -> if t < 1 {
+            det = "`@equivalent` threshold `t` must be >= 1";
+            (switches, refusals.push(#equivalentInvalid(CostDetailInfo(span: annot.span, detail: det))))
+          } else {
+            finalize_equiv_if(
+              ast,
+              it,
+              fn_info,
+              annot,
+              ie.then_branch,
+              eb,
+              t,
+              meta[0],
+              meta[1],
+              require_inputs,
+              switches,
+              refusals,
+            )
+          },
+        }
+      },
+    },
+    _ -> {
+      det = "`@equivalent` must annotate an `if s < t { f(x) } else { g(x) }` threshold switch";
+      (switches, refusals.push(#equivalentInvalid(CostDetailInfo(span: annot.span, detail: det))))
+    },
+  }
+}
+
+/// Validates all `@equivalent(...)` annotations across [top_decls].
+check_unit_equivalents(
+  ast: AstArena,
+  top_decls: [DeclId],
+  it: StringInterner,
+  fn_info: Map(int, EquivFnInfo),
+  require_inputs: bool,
+  refusals: [CostRefusal],
+) -> ([CheckedEquivalentSwitch], [CostRefusal]) {
+  res = loop i {
+    initial .sws: [CheckedEquivalentSwitch] = [];
+    initial .refs = refusals;
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    unw = loop {
+      initial .cur = did;
+      initial .eq_a: Annot | #none = #none;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, cur) {
+        #annotated(ann) -> {
+          found = loop j {
+            initial .f: Annot | #none = eq_a;
+            while j < ann.annots.len && f is #none;
+            match ann.annots[j] {
+              #outOfBounds -> {
+                break;
+              },
+              a -> if match interner_resolve(it, a.name) { "equivalent" -> true, _ -> false } {
+                f' = a;
+              },
+            };
+          }.f;
+          eq_a' = found;
+          cur' = ann.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    };
+    ea = unw.eq_a;
+    if !(ea is #none) {
+      match arena_decl(ast, unw.cur) {
+        #function(f) -> {
+          r = validate_equiv_site(ast, it, fn_info, ea, f.body, require_inputs, sws, refs);
+          sws' = r[0];
+          refs' = r[1];
+        },
+        #method(m) -> {
+          r = validate_equiv_site(ast, it, fn_info, ea, m.body, require_inputs, sws, refs);
+          sws' = r[0];
+          refs' = r[1];
+        },
+        #expr(e) -> {
+          r = validate_equiv_site(ast, it, fn_info, ea, e, require_inputs, sws, refs);
+          sws' = r[0];
+          refs' = r[1];
+        },
+        _ -> {
+          det = "`@equivalent` must annotate a function or `if s < t { f(x) } else { g(x) }` switch";
+          refs' = refs.push(#equivalentInvalid(CostDetailInfo(span: ea.span, detail: det)));
+        },
+      };
+    };
+  };
+  (res.sws, res.refs)
+}

@@ -1,0 +1,393 @@
+//! Field-wise Tarjan SCC splitting for recursive structs and regularity validation.
+//!
+//! Mirrors: crates/zed-check/src/rec/types_split.rs
+
+import ds.graph.{digraph_from_edges};
+
+import ds.id.{NodeId, fill_bools, set_bool};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_ty};
+
+import syntax.ast.decl_item.{TypeParamDecl};
+
+import types.arena.{ty_array, ty_tuple};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.mu.{mu_var};
+
+import types.error.{MuError};
+
+import types.mu_analysis.{RecursiveApp, RecursiveParamDef, validate_regular_group};
+
+/// Field-wise SCC splitting summary for a recursive `struct` declaration.
+struct StructFieldSplitInfo {
+  struct_def: int,
+  acyclic_fields: [SymId],
+  cyclic_fields: [SymId],
+  field_scc_count: int,
+}
+
+/// Raw type-declaration node collected from a unit for Tarjan SCC lowering.
+struct TypeDeclNode {
+  def_id: int,
+  name: SymId,
+  span: Span,
+  is_struct: bool,
+  alias_ty: int,
+  struct_fields: [(SymId, int)],
+  type_params: [TypeParamDecl],
+}
+
+/// Pushes child AST type IDs of [tid] onto [stack] strictly iteratively.
+push_ast_type_children(ast: AstArena, tid: int, stack: [int]) -> [int] = match arena_ty(ast, tid) {
+  #apply(ap) -> loop i {
+    initial .s = stack;
+    while i < ap.args.len;
+    s' = match ap.args[i] { #outOfBounds -> s, a -> s.push(a.ty) };
+  }.s,
+  #atomApply(ap) -> loop i {
+    initial .s = stack;
+    while i < ap.args.len;
+    s' = match ap.args[i] { #outOfBounds -> s, a -> s.push(a.ty) };
+  }.s,
+  #array(e) -> stack.push(e),
+  #not(e) -> stack.push(e),
+  #range(r) -> stack.push(r.base),
+  #tuple(xs) -> stack ++ xs,
+  #and(xs) -> stack ++ xs,
+  #or(xs) -> stack ++ xs,
+  #record(fs) -> loop i {
+    initial .s = stack;
+    while i < fs.len;
+    s' = match fs[i] { #outOfBounds -> s, f -> s.push(f.ty) };
+  }.s,
+  #diff(d) -> stack.push(d.base).push(d.without_ty),
+  #arrow(ar) -> {
+    s1 = loop i {
+      initial .s = stack;
+      while i < ar.params.len;
+      s' = match ar.params[i] { #outOfBounds -> s, p -> s.push(p.ty) };
+    }.s;
+    s1.push(ar.ret)
+  },
+  _ -> stack,
+};
+
+/// Collects local SCC member targets referenced inside AST type [root].
+local collect_type_targets(ast: AstArena, root: int, name_to_local: Map(int, int)) -> [int] = loop {
+  initial stk: [int] = [root];
+  initial seen: Map(int, bool) = Map();
+  initial .out: [int] = [];
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, tid) -> {
+      sym_opt: SymId | #none = match arena_ty(ast, tid) {
+        #name(p) -> if p.len > 0 then (p[p.len - 1] else #outOfBounds -> #none) else #none,
+        #apply(ap) -> if ap.path.len > 0 then (ap.path[ap.path.len - 1]
+          else #outOfBounds -> #none) else #none,
+        _ -> #none,
+      };
+      if !(sym_opt is #none) {
+        loc = name_to_local.get(sym_opt.raw);
+        if !(loc is #notFound) && !seen.contains(loc) {
+          seen' = seen.set(loc, true);
+          out' = out.push(loc);
+        };
+      };
+      stk' = push_ast_type_children(ast, tid, rest);
+    },
+  };
+}.out;
+
+/// Builds field-level dependency edges and self-loop flags for one cyclic type SCC.
+local build_field_edges(
+  ast: AstArena,
+  nodes: [TypeDeclNode],
+  idxs: [int],
+  bases: [int],
+  tot: int,
+  name_to_local: Map(int, int),
+) -> ([(NodeId, NodeId)], [bool]) {
+  built = loop li {
+    initial .edges: [(NodeId, NodeId)] = [];
+    initial .self_loops = fill_bools(tot, false);
+    while li < idxs.len;
+    gi = idxs[li] else #outOfBounds -> 0;
+    base_v = bases[li] else #outOfBounds -> 0;
+    nd = nodes[gi];
+    if !(nd is #outOfBounds) {
+      if nd.is_struct && nd.struct_fields.len > 0 {
+        st = loop fi {
+          initial .es = edges;
+          initial .sl = self_loops;
+          while fi < nd.struct_fields.len;
+          u = base_v + fi;
+          fty = match nd.struct_fields[fi] { #outOfBounds -> -1, fp -> fp[1] };
+          tgts = collect_type_targets(ast, fty, name_to_local);
+          st2 = loop ti {
+            initial .e2 = es;
+            initial .s2 = sl;
+            while ti < tgts.len;
+            tloc = tgts[ti] else #outOfBounds -> 0;
+            tbase = bases[tloc] else #outOfBounds -> 0;
+            tgi = idxs[tloc] else #outOfBounds -> 0;
+            tcnt = match nodes[tgi] {
+              #outOfBounds -> 1,
+              tnd -> if tnd.is_struct && tnd.struct_fields.len > 0 then tnd.struct_fields.len else 1,
+            };
+            st3 = loop k {
+              initial .e3 = e2;
+              initial .s3 = s2;
+              while k < tcnt;
+              v = tbase + k;
+              e3' = e3.push((NodeId(raw: u), NodeId(raw: v)));
+              if u == v {
+                s3' = set_bool(s3, u, true);
+              };
+            };
+            e2' = st3.e3;
+            s2' = st3.s3;
+          };
+          es' = st2.e2;
+          sl' = st2.s2;
+        };
+        edges' = st.es;
+        self_loops' = st.sl;
+      } else {
+        tgts = collect_type_targets(ast, nd.alias_ty, name_to_local);
+        st2 = loop ti {
+          initial .e2 = edges;
+          initial .s2 = self_loops;
+          while ti < tgts.len;
+          tloc = tgts[ti] else #outOfBounds -> 0;
+          v = bases[tloc] else #outOfBounds -> 0;
+          e2' = e2.push((NodeId(raw: base_v), NodeId(raw: v)));
+          if base_v == v {
+            s2' = set_bool(s2, base_v, true);
+          };
+        };
+        edges' = st2.e2;
+        self_loops' = st2.s2;
+      };
+    };
+  };
+  (built.edges, built.self_loops)
+}
+
+/// Splits a cyclic type SCC at field granularity via `ds.scc::tarjan_scc`.
+split_cyclic_struct_fields(
+  ast: AstArena,
+  nodes: [TypeDeclNode],
+  idxs: [int],
+  name_to_local: Map(int, int),
+) -> [StructFieldSplitInfo] {
+  offs = loop i {
+    initial .bases: [int] = [];
+    initial .tot = 0;
+    while i < idxs.len;
+    bases' = bases.push(tot);
+    gi = idxs[i] else #outOfBounds -> 0;
+    cnt = match nodes[gi] {
+      #outOfBounds -> 1,
+      nd -> if nd.is_struct && nd.struct_fields.len > 0 then nd.struct_fields.len else 1,
+    };
+    tot' = tot + cnt;
+  };
+  built = build_field_edges(ast, nodes, idxs, offs.bases, offs.tot, name_to_local);
+  scc = tarjan_scc(digraph_from_edges(offs.tot, built[0]));
+  is_cyc = loop ci {
+    initial .m = built[1];
+    while ci < scc.components.len;
+    comp: [NodeId] = scc.components[ci] else #outOfBounds -> [];
+    if comp.len > 1 {
+      m' = loop j {
+        initial .m2 = m;
+        while j < comp.len;
+        v = (comp[j] else #outOfBounds -> NodeId(raw: 0)).raw;
+        m2' = set_bool(m2, v, true);
+      }.m2;
+    };
+  }.m;
+  loop li {
+    initial .out: [StructFieldSplitInfo] = [];
+    while li < idxs.len;
+    gi = idxs[li] else #outOfBounds -> 0;
+    base_v = offs.bases[li] else #outOfBounds -> 0;
+    nd = nodes[gi];
+    if !(nd is #outOfBounds) && nd.is_struct {
+      part = loop fi {
+        initial .ac: [SymId] = [];
+        initial .cy: [SymId] = [];
+        while fi < nd.struct_fields.len;
+        match nd.struct_fields[fi] {
+          #outOfBounds -> {
+            break;
+          },
+          fp -> if is_cyc[base_v + fi] else #outOfBounds -> false {
+            cy' = cy.push(fp[0]);
+          } else {
+            ac' = ac.push(fp[0]);
+          },
+        };
+      };
+      out' = out.push(
+        StructFieldSplitInfo(
+          struct_def: nd.def_id,
+          acyclic_fields: part.ac,
+          cyclic_fields: part.cy,
+          field_scc_count: scc.components.len,
+        ),
+      );
+    };
+  }.out
+}
+
+/// Lowers an AST type argument [root] into a regularity-tracking [TypeId] in [ar].
+local lower_reg_arg_ty(ar: TypeArena, ast: AstArena, root: int, param_map: Map(int, int)) -> (
+  TypeArena,
+  int,
+) = match arena_ty(ast, root) {
+  #name(p) -> if p.len == 1 {
+    s = (p[0] else #outOfBounds -> SymId(raw: 0)).raw;
+    match param_map.get(s) {
+      #notFound -> (ar, ar.int_ty.raw),
+      pi -> {
+        mv = mu_var(ar, pi);
+        (mv.arena, mv.id)
+      },
+    }
+  } else { (ar, ar.int_ty.raw) },
+  _ -> {
+    refs = loop {
+      initial stk: [int] = [root];
+      initial .found: [int] = [];
+      initial seen: Map(int, bool) = Map();
+      while stk.len > 0;
+      match stk.pop() {
+        #empty -> {
+          break;
+        },
+        (rest, tid) -> {
+          found' = match arena_ty(ast, tid) {
+            #name(p) -> if p.len == 1 {
+              s = (p[0] else #outOfBounds -> SymId(raw: 0)).raw;
+              match param_map.get(s) {
+                #notFound -> found,
+                pi -> if seen.contains(pi) then found else found.push(pi),
+              }
+            } else { found },
+            _ -> found,
+          };
+          seen' = match arena_ty(ast, tid) {
+            #name(p) -> if p.len == 1 {
+              s = (p[0] else #outOfBounds -> SymId(raw: 0)).raw;
+              match param_map.get(s) { #notFound -> seen, pi -> seen.set(pi, true) }
+            } else { seen },
+            _ -> seen,
+          };
+          stk' = push_ast_type_children(ast, tid, rest);
+        },
+      };
+    }.found;
+    if refs.len == 0 { (ar, ar.int_ty.raw) } else {
+      built = loop i {
+        initial .a = ar;
+        initial .elems: [TypeId] = [];
+        while i < refs.len;
+        mv = mu_var(a, refs[i] else #outOfBounds -> 0);
+        a' = mv.arena;
+        elems' = elems.push(TypeId(raw: mv.id));
+      };
+      tp = ty_tuple(built.a, built.elems);
+      wr = ty_array(tp.arena, tp.id);
+      (wr.arena, wr.id.raw)
+    }
+  },
+};
+
+/// Validates regularity of polymorphic recursive instantiations across an SCC.
+validate_scc_regularity(
+  arena: TypeArena,
+  ast: AstArena,
+  nodes: [TypeDeclNode],
+  idxs: [int],
+  name_to_local: Map(int, int),
+) -> #ok | #err(MuError) {
+  built = loop li {
+    initial .ar = arena;
+    initial .acc: [RecursiveParamDef] = [];
+    while li < idxs.len;
+    gi = idxs[li] else #outOfBounds -> 0;
+    nd = nodes[gi];
+    if !(nd is #outOfBounds) {
+      pmap = loop pi {
+        initial .m: Map(int, int) = Map();
+        while pi < nd.type_params.len;
+        m' = match nd.type_params[pi] { #outOfBounds -> m, tp -> m.set(tp.name.raw, pi) };
+      }.m;
+      roots: [int] = if nd.is_struct {
+        loop fi {
+          initial .rs: [int] = [];
+          while fi < nd.struct_fields.len;
+          rs' = match nd.struct_fields[fi] { #outOfBounds -> rs, fp -> rs.push(fp[1]) };
+        }.rs
+      } else { [nd.alias_ty] };
+      st = loop {
+        initial stk = roots;
+        initial .a = ar;
+        initial .out: [RecursiveApp] = [];
+        while stk.len > 0;
+        match stk.pop() {
+          #empty -> {
+            break;
+          },
+          (rest, tid) -> {
+            (a', out') = match arena_ty(ast, tid) {
+              #apply(ap) -> if ap.path.len > 0 {
+                last = ap.path[ap.path.len - 1] else #outOfBounds -> SymId(raw: 0);
+                match name_to_local.get(last.raw) {
+                  #notFound -> (a, out),
+                  tloc -> {
+                    ar_step = loop ai {
+                      initial .a2 = a;
+                      initial .as2: [int] = [];
+                      while ai < ap.args.len;
+                      match ap.args[ai] {
+                        #outOfBounds -> {
+                          break;
+                        },
+                        ta -> {
+                          lr = lower_reg_arg_ty(a2, ast, ta.ty, pmap);
+                          a2' = lr[0];
+                          as2' = as2.push(lr[1]);
+                        },
+                      };
+                    };
+                    (ar_step.a2, out.push(RecursiveApp(target: tloc, args: ar_step.as2)))
+                  },
+                }
+              } else { (a, out) },
+              _ -> (a, out),
+            };
+            stk' = push_ast_type_children(ast, tid, rest);
+          },
+        };
+      };
+      ar' = st.a;
+      acc' = acc.push(
+        RecursiveParamDef(has_name: true, name: nd.name.raw, param_count: nd.type_params.len, apps: st.out),
+      );
+    };
+  };
+  validate_regular_group(built.ar, built.acc)
+}

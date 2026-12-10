@@ -1,0 +1,284 @@
+//! Polynomial, interval, reflexivity, and algebraic-claim surface obligation evaluator.
+//!
+//! Mirrors: crates/zed-check/src/obligations/surface_eval.rs
+
+import check.obligations.model.{AlgebraicClaimKind};
+
+import check.obligations.surface_eval_ast.{ast_expr_eq, eval_ast_bool, eval_finite_bool_params};
+
+import check.obligations.surface_poly.{
+  SurfaceEvalOutcome,
+  ast_to_poly,
+  is_exact_int_type_name,
+  is_exact_numeric_carrier,
+  is_float_type_name,
+  param_type_name,
+  poly_sub,
+  poly_vars_bound,
+  type_name,
+};
+
+import check.obligations.surface_poly_cmp.{
+  build_param_intervals,
+  check_interval_cmp,
+  reflexive_safe,
+  sample_poly_ne_zero,
+};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp, Param};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+/// Unwraps `P.implies(Q)` implication chains to the consequent expression.
+local unwrap_implies(ast: AstArena, it: StringInterner, expr_id: ExprId) -> ExprId = loop {
+  initial .cur = expr_id;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #methodCall(mc) -> if match interner_resolve(it, mc.method) {
+      "implies" -> mc.args.len == 1,
+      _ -> false,
+    } {
+      match mc.args[0] {
+        #outOfBounds -> {
+          done' = true;
+        },
+        a0 -> match a0.value {
+          #none -> {
+            done' = true;
+          },
+          rhs -> {
+            cur' = rhs;
+          },
+        },
+      }
+    } else {
+      done' = true;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Evaluates polynomial equality or interval inequality for binary comparison [target].
+local eval_poly_binary(
+  ast: AstArena,
+  it: StringInterner,
+  expr_id: ExprId,
+  target: ExprId,
+  op: BinOp,
+  lhs: ExprId,
+  rhs: ExprId,
+  params: [Param],
+) -> SurfaceEvalOutcome {
+  bound_raws = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < params.len;
+    m' = match params[i] { #outOfBounds -> m, p -> m.set(p.name.raw, true) };
+  }.m;
+  match ast_to_poly(ast, lhs, it) {
+    #none -> #open,
+    pl -> match ast_to_poly(ast, rhs, it) {
+      #none -> #open,
+      pr -> if !poly_vars_bound(pl, bound_raws) || !poly_vars_bound(pr, bound_raws) { #open } else {
+        diff = poly_sub(pl, pr);
+        if op is #eq {
+          if diff.terms.keys().len == 0 { #proved(#proved) } else if target == expr_id {
+            match sample_poly_ne_zero(ast, diff, params, it) { #none -> #open, wit -> #refuted(witness: wit) }
+          } else { #open }
+        } else if op is #ge || op is #gt || op is #le || op is #lt {
+          if check_interval_cmp(op, pl, pr, build_param_intervals(ast, params, it)) {
+            #proved(#proved)
+          } else { #open }
+        } else { #open }
+      },
+    },
+  }
+}
+
+/// Evaluates surface obligations over ground constants, finite `bool`, polynomials, and intervals.
+eval_surface_obligation(
+  ast: AstArena,
+  expr_id: ExprId,
+  params: [Param],
+  it: StringInterner,
+) -> SurfaceEvalOutcome {
+  is_bl = match arena_expr(ast, expr_id) { #bool(_) -> true, _ -> false };
+  if params.len == 0 || is_bl {
+    match eval_ast_bool(ast, expr_id, Map(), it) {
+      #none -> #open,
+      b -> if b then #proved(#checkedExhaustive) else #refuted(
+        witness: "ground proposition evaluated to false",
+      ),
+    }
+  } else {
+    all_bool = params.len <= 6
+      && loop i {
+        initial .ok = true;
+        while i < params.len && ok;
+        match params[i] {
+          #outOfBounds -> {
+            break;
+          },
+          p -> if match param_type_name(ast, p, it) { "bool" -> false, _ -> true } {
+            ok' = false;
+          },
+        };
+      }.ok;
+    if all_bool { eval_finite_bool_params(ast, expr_id, params, it) } else {
+      target = unwrap_implies(ast, it, expr_id);
+      all_int = loop i {
+        initial .ok = true;
+        while i < params.len && ok;
+        match params[i] {
+          #outOfBounds -> {
+            break;
+          },
+          p -> match param_type_name(ast, p, it) {
+            #none -> {
+              ok' = false;
+            },
+            tn -> if !is_exact_int_type_name(tn) {
+              ok' = false;
+            },
+          },
+        };
+      }.ok;
+      match arena_expr(ast, target) {
+        #binary(b) -> if b.op is #eq
+          && reflexive_safe(ast, b.lhs, params, it)
+          && ast_expr_eq(ast, b.lhs, b.rhs) { #proved(#proved) } else if !all_int { #open } else {
+          eval_poly_binary(ast, it, expr_id, target, b.op, b.lhs, b.rhs, params)
+        },
+        _ -> #open,
+      }
+    }
+  }
+}
+
+/// Classifies binary operator [op] against algebraic claim [claim] on exact numbers.
+local classify_binary_op_claim(op: BinOp, claim: AlgebraicClaimKind) -> SurfaceEvalOutcome = match op {
+  #add -> match claim {
+    #associative -> #proved(#proved),
+    #commutative -> #proved(#proved),
+    #idempotent -> #refuted(witness: "a=1: 1 + 1 == 2 != 1"),
+    _ -> #open,
+  },
+  #mul -> match claim {
+    #associative -> #proved(#proved),
+    #commutative -> #proved(#proved),
+    #idempotent -> #refuted(witness: "a=2: 2 * 2 == 4 != 2"),
+    _ -> #open,
+  },
+  #sub -> match claim {
+    #associative -> #refuted(witness: "a=1, b=1, c=1: (1 - 1) - 1 == -1 != 1 - (1 - 1) == 1"),
+    #commutative -> #refuted(witness: "a=1, b=0: 1 - 0 == 1 != 0 - 1 == -1"),
+    #idempotent -> #refuted(witness: "a=1: 1 - 1 == 0 != 1"),
+    _ -> #open,
+  },
+  #and -> #proved(#proved),
+  #or -> #proved(#proved),
+  _ -> #open,
+};
+
+/// Unwraps empty block/annotation wrappers around a function body.
+local unwrap_body_expr(ast: AstArena, body: ExprId) -> ExprId = loop {
+  initial .c = body;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, c) {
+    #annotated(ae) -> {
+      c' = ae.expr;
+    },
+    #block(bl) -> if bl.stmts.len == 0 {
+      match bl.tail {
+        #none -> {
+          done' = true;
+        },
+        t -> {
+          c' = t;
+        },
+      }
+    } else {
+      done' = true;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.c;
+
+/// Verifies `@associative`, `@commutative`, or `@idempotent` attached to a binary function.
+check_algebraic_claim(
+  claim: AlgebraicClaimKind,
+  ast: AstArena,
+  params: [Param],
+  ret_ty: TypeId | #none,
+  body: ExprId,
+  it: StringInterner,
+) -> SurfaceEvalOutcome {
+  if params.len != 2 { #open } else {
+    dp = Param(name: SymId(raw: 0), ty: #none, span: span_synthetic(), default: #none);
+    p0 = params[0] else #outOfBounds -> dp;
+    p1 = params[1] else #outOfBounds -> dp;
+    if p0.name.raw == p1.name.raw { #open } else {
+      t0 = param_type_name(ast, p0, it);
+      t1 = param_type_name(ast, p1, it);
+      rt = match ret_ty { #none -> #none, r -> type_name(ast, r, it) };
+      is_flt = match t0 { #none -> false, s -> is_float_type_name(s) }
+        || match t1 { #none -> false, s -> is_float_type_name(s) }
+        || match rt { #none -> false, s -> is_float_type_name(s) };
+      all_num = match t0 { #none -> false, s -> is_exact_numeric_carrier(s) }
+        && match t1 { #none -> false, s -> is_exact_numeric_carrier(s) }
+        && match rt { #none -> true, s -> is_exact_numeric_carrier(s) };
+      all_bool = match t0 { "bool" -> true, _ -> false }
+        && match t1 { "bool" -> true, _ -> false }
+        && match rt { #none -> true, "bool" -> true, _ -> false };
+      cur = unwrap_body_expr(ast, body);
+      is_pair = (l: ExprId, r: ExprId) -> match arena_expr(ast, l) {
+        #name(x) -> match arena_expr(ast, r) {
+          #name(y) -> x.raw == p0.name.raw && y.raw == p1.name.raw
+            || x.raw == p1.name.raw && y.raw == p0.name.raw,
+          _ -> false,
+        },
+        _ -> false,
+      };
+      match arena_expr(ast, cur) {
+        #name(s) -> if s.raw == p0.name.raw || s.raw == p1.name.raw {
+          match claim {
+            #associative -> #proved(#proved),
+            #idempotent -> if !is_flt then #proved(#proved) else #open,
+            _ -> #open,
+          }
+        } else { #open },
+        #binary(b) -> if !is_pair(b.lhs, b.rhs) { #open } else if is_flt
+          && claim is #associative
+          && (b.op is #add || b.op is #sub || b.op is #mul || b.op is #div) {
+          #refuted(
+            witness: "IEEE floating-point violates associativity: (1e20 + -1e20) + "
+              ++ "1.0 != 1e20 + (-1e20 + 1.0)",
+          )
+        } else if all_num && (b.op is #add || b.op is #mul || b.op is #sub) {
+          classify_binary_op_claim(b.op, claim)
+        } else if all_bool && (b.op is #and || b.op is #or) { #proved(#proved) } else { #open },
+        #call(c) -> if all_num && c.args.len == 2 {
+          fn_ok = match arena_expr(ast, c.callee) {
+            #name(fs) -> match interner_resolve(it, fs) { "min" -> true, "max" -> true, _ -> false },
+            _ -> false,
+          };
+          a0 = match c.args[0] { #outOfBounds -> -1, a -> match a.value { #none -> -1, v -> v } };
+          a1 = match c.args[1] { #outOfBounds -> -1, a -> match a.value { #none -> -1, v -> v } };
+          if fn_ok && a0 >= 0 && a1 >= 0 && is_pair(a0, a1) then #proved(#proved) else #open
+        } else { #open },
+        _ -> #open,
+      }
+    }
+  }
+}

@@ -1,0 +1,190 @@
+//! Linear `mustConsume` foreign handle contract verification (`design/05-06 §§3, 4.1`).
+//!
+//! Mirrors: crates/zed-check/src/ffi/handles.rs
+
+import check.ffi.diag.{FfiMissingLostInfo, FfiMustConsumeInfo, FfiViolation};
+
+import check.ports_consume.{MustConsumeDecl};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+/// Metadata describing a single C finalizer function for a foreign handle.
+struct FfiFinalizerSpec {
+  name: SymId,
+  handle_param_consumes: bool,
+  consumes_unless: SymId | #none,
+  failure_atoms: [SymId],
+  has_lost_atom: bool,
+  span: Span,
+}
+
+/// Static contract for a foreign resource handle (`Ptr(Handle)` or `Fd`).
+struct FfiHandleContract {
+  handle_name: SymId,
+  must_consume: MustConsumeDecl | #none,
+  release_fn: SymId | #none,
+  finalizers: [FfiFinalizerSpec],
+  decl_span: Span,
+}
+
+/// Resolves [sym] in [it], falling back to [def].
+local rsym(it: StringInterner, sym: SymId, def: Utf8String) -> Utf8String = match interner_resolve(it, sym) {
+  #none -> def,
+  s -> s,
+};
+
+/// Validates finalizer declarations and returns `(fin_map, updated_violations)`.
+local check_finalizer_decls(
+  contract: FfiHandleContract,
+  hname: Utf8String,
+  it: StringInterner,
+  violations: [FfiViolation],
+) -> (Map(int, FfiFinalizerSpec), [FfiViolation]) {
+  res = loop i {
+    initial .fm: Map(int, FfiFinalizerSpec) = Map();
+    initial .vs = violations;
+    while i < contract.finalizers.len;
+    match contract.finalizers[i] {
+      #outOfBounds -> {
+        break;
+      },
+      fin -> {
+        fname = rsym(it, fin.name, "finalizer");
+        fm' = fm.set(fin.name.raw, fin);
+        v1: [FfiViolation] = if !fin.handle_param_consumes {
+          p1 = "C finalizer `" ++ fname ++ "` for handle `" ++ hname;
+          mc = FfiMustConsumeInfo(
+            span: fin.span,
+            decl_span: contract.decl_span,
+            detail: p1 ++ "` must mark its handle parameter `with consumes()`",
+            remediation: #none,
+            repair_consumers: [],
+          );
+          vs.push(#mustConsumeHandle(mc))
+        } else { vs };
+        vs' = if !fin.has_lost_atom {
+          ml = FfiMissingLostInfo(
+            span: fin.span,
+            fn_name: fname,
+            reason: "finalizer consumes foreign handle `" ++ hname ++ "`",
+          );
+          v1.push(#missingLostAtom(ml))
+        } else { v1 };
+      },
+    };
+  };
+  (res.fm, res.vs)
+}
+
+/// Validates `mustConsume` consumer entries against declared finalizers and `onAbort`.
+local check_must_consume_consumers(
+  contract: FfiHandleContract,
+  hname: Utf8String,
+  fin_map: Map(int, FfiFinalizerSpec),
+  interner: StringInterner,
+  v3: [FfiViolation],
+) -> [FfiViolation] = match contract.must_consume {
+  #none -> v3,
+  mc -> {
+    v4: [FfiViolation] = if mc.consumers.len == 0 {
+      det = "`mustConsume` on handle `" ++ hname ++ "` lists zero consumers";
+      info = FfiMustConsumeInfo(
+        span: mc.decl_span,
+        decl_span: contract.decl_span,
+        detail: det,
+        remediation: #none,
+        repair_consumers: [],
+      );
+      v3.push(#mustConsumeHandle(info))
+    } else { v3 };
+    loop i {
+      initial .vs = v4;
+      while i < mc.consumers.len;
+      csym = mc.consumers[i] else #outOfBounds -> SymId(raw: 0);
+      cname = rsym(interner, csym, "consumer");
+      va: [FfiViolation] = if !fin_map.contains(csym.raw) {
+        p1 = "`mustConsume` consumer `" ++ cname ++ "` for handle `" ++ hname;
+        det = p1 ++ "` has no matching `@foreign` finalizer signature";
+        info = FfiMustConsumeInfo(
+          span: mc.decl_span,
+          decl_span: contract.decl_span,
+          detail: det,
+          remediation: #none,
+          repair_consumers: [],
+        );
+        vs.push(#mustConsumeHandle(info))
+      } else { vs };
+      is_oa = match mc.on_abort { #none -> false, oa -> oa.raw == csym.raw };
+      vs' = if is_oa {
+        p1 = "`onAbort` handler `" ++ cname ++ "` on `" ++ hname ++ "` is reserved for Step-2 ";
+        det = p1 ++ "stop unwinding and should not duplicate a normal `mustConsume` consumer";
+        info = FfiMustConsumeInfo(
+          span: mc.decl_span,
+          decl_span: contract.decl_span,
+          detail: det,
+          remediation: #none,
+          repair_consumers: [],
+        );
+        va.push(#mustConsumeHandle(info))
+      } else { va };
+    }.vs
+  },
+};
+
+/// Validates a foreign handle's `mustConsume` / `release` / fallible C finalizer contract.
+verify_ffi_handle_contract(contract: FfiHandleContract, interner: StringInterner) -> [FfiViolation] {
+  hname = rsym(interner, contract.handle_name, "Handle");
+  has_fallible = loop i {
+    initial .found = false;
+    while i < contract.finalizers.len && !found;
+    match contract.finalizers[i] {
+      #outOfBounds -> {
+        break;
+      },
+      f -> if f.failure_atoms.len > 0 {
+        found' = true;
+      },
+    };
+  }.found;
+  v1: [FfiViolation] = if has_fallible && contract.must_consume is #none {
+    fnames = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < contract.finalizers.len;
+      match contract.finalizers[i] {
+        #outOfBounds -> {
+          break;
+        },
+        f -> {
+          acc' = acc.push(rsym(interner, f.name, "close"));
+        },
+      };
+    }.acc;
+    p1 = "foreign handle `" ++ hname ++ "` has a fallible C finalizer and must declare ";
+    det = p1 ++ "`with mustConsume(by:, else:)` instead of silent `release(...)` drop";
+    rem = "attach `with mustConsume(by: [close], else: \"explicitly close handle and check failure atoms\")`";
+    mc = FfiMustConsumeInfo(
+      span: contract.decl_span,
+      decl_span: #none,
+      detail: det,
+      remediation: rem,
+      repair_consumers: fnames,
+    );
+    [#mustConsumeHandle(mc)]
+  } else { [] };
+  v2 = if !(contract.must_consume is #none) && !(contract.release_fn is #none) {
+    p1 = "foreign handle `" ++ hname ++ "` cannot combine linear `mustConsume` with silent ";
+    det = p1 ++ "`with release(...)`; use `with onAbort(fn)` strictly for abnormal stops";
+    mc = FfiMustConsumeInfo(
+      span: contract.decl_span,
+      decl_span: #none,
+      detail: det,
+      remediation: #none,
+      repair_consumers: [],
+    );
+    v1.push(#mustConsumeHandle(mc))
+  } else { v1 };
+  fd = check_finalizer_decls(contract, hname, interner, v2);
+  check_must_consume_consumers(contract, hname, fd[0], interner, fd[1])
+}

@@ -1,0 +1,142 @@
+//! Explicit-stack worklist driver for the `@erased` ghost-field & purity audit.
+//!
+//! Mirrors: crates/zed-check/src/erased/walk.rs
+
+import check.erased.index.{
+  ErasedIndex,
+  WalkState,
+  WalkTask,
+  walk_state_bind_local,
+  walk_state_pop_scope,
+  walk_state_push_scope,
+};
+
+import check.erased.model.{SpecContext};
+
+import check.erased.nested_decls.{push_indexed_def_tasks, push_push_stmt_tasks, step_nested_decl};
+
+import check.erased.recv.{step_pat};
+
+import check.erased.walk.call_purity.{push_annot_tasks};
+
+import check.erased.walk_step.{step_expr, step_stmt};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Runs the explicit-stack [WalkTask] loop to completion in strictly `O(V + E)` time.
+drain_walk_tasks(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  init_tasks: [WalkTask],
+) -> WalkState = loop {
+  initial .cur = st;
+  initial stk = init_tasks;
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, task) -> match task {
+      #pushScope -> {
+        cur' = walk_state_push_scope(cur);
+        stk' = rest;
+      },
+      #popScope -> {
+        cur' = walk_state_pop_scope(cur);
+        stk' = rest;
+      },
+      #bindLocal(sym, rk, is_erased, orig) -> {
+        cur' = walk_state_bind_local(cur, sym, rk, is_erased, orig);
+        stk' = rest;
+      },
+      #expr(eid, ctx, tgt) -> {
+        r = step_expr(ast, interner, idx, cur, rest, eid, ctx, tgt);
+        cur' = r[0];
+        stk' = r[1];
+      },
+      #stmt(sid, ctx) -> {
+        r = step_stmt(ast, interner, idx, cur, rest, sid, ctx);
+        cur' = r[0];
+        stk' = r[1];
+      },
+      #decl(did, ctx) -> {
+        r = step_nested_decl(ast, interner, idx, cur, rest, did, ctx);
+        cur' = r[0];
+        stk' = r[1];
+      },
+      #pat(pid, sk, ctx) -> {
+        r = step_pat(ast, interner, idx, cur, rest, pid, sk, ctx);
+        cur' = r[0];
+        stk' = r[1];
+      },
+    },
+  };
+}.cur;
+
+/// Walks annotations [annots] under [fallback_ctx].
+walk_annots(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  annots: [Annot],
+  fallback_ctx: SpecContext,
+) -> WalkState {
+  tasks = push_annot_tasks([], annots, interner, fallback_ctx);
+  drain_walk_tasks(ast, interner, idx, st, tasks)
+}
+
+/// Walks an expression [eid] with optional expected target struct [tgt].
+walk_expr_with_target(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  eid: ExprId,
+  ctx: SpecContext,
+  tgt: DeclId | #none,
+) -> WalkState = drain_walk_tasks(ast, interner, idx, st, [#expr(eid, ctx, tgt)]);
+
+/// Walks a top-level push declaration.
+walk_top_push(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  target: PushTarget,
+  value: ExprId,
+  span: Span,
+  ctx: SpecContext,
+) -> WalkState {
+  r = push_push_stmt_tasks(interner, st, [], target, value, span, ctx);
+  drain_walk_tasks(ast, interner, idx, r[0], r[1])
+}
+
+/// Walks a top-level indexed definition.
+walk_top_indexed_def(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  ctx: SpecContext,
+) -> WalkState {
+  tasks = push_indexed_def_tasks([], keys, value, boundaries, ctx);
+  drain_walk_tasks(ast, interner, idx, st, tasks)
+}

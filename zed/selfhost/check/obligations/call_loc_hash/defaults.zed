@@ -1,0 +1,418 @@
+//! Struct-field and function-parameter default effect indexing and shared name predicates (`§1.1(6)`).
+//!
+//! Mirrors: crates/zed-check/src/obligations/call_loc_hash/defaults.rs
+
+import syntax.ast.expr_ops.{BinOp, CallArg, Param, RangeKind, UnaryOp};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+/// Reserved implicit diagnostic metadata identifier (`design/04-06 §1.1(6)`).
+CALL_LOCATION_IDENT = "callLocation";
+
+/// Rust `Debug` variant spelling of [BinOp] for bit-identical BLAKE3 AST hashing.
+bin_op_debug_str(op: BinOp) -> Utf8String = match op {
+  #or -> "Or",
+  #and -> "And",
+  #eq -> "Eq",
+  #ne -> "Ne",
+  #lt -> "Lt",
+  #le -> "Le",
+  #gt -> "Gt",
+  #ge -> "Ge",
+  #in -> "In",
+  #notIn -> "NotIn",
+  #reduce -> "Reduce",
+  #add -> "Add",
+  #sub -> "Sub",
+  #concat -> "Concat",
+  #mul -> "Mul",
+  #div -> "Div",
+  #intDiv -> "IntDiv",
+  #mod -> "Mod",
+  #pow -> "Pow",
+};
+
+/// Rust `Debug` variant spelling of [UnaryOp] for bit-identical BLAKE3 AST hashing.
+unary_op_debug_str(op: UnaryOp) -> Utf8String = match op { #neg -> "Neg", #not -> "Not" };
+
+/// Rust `Debug` variant spelling of [RangeKind] for bit-identical BLAKE3 AST hashing.
+range_kind_debug_str(k: RangeKind) -> Utf8String = match k {
+  #below -> "Below",
+  #through -> "Through",
+  #open -> "Open",
+};
+
+/// Resolves [sym] to text or `"_"`.
+sym_str(it: StringInterner, sym: SymId) -> Utf8String = match interner_resolve(it, sym) {
+  #none -> "_",
+  s -> s,
+};
+
+/// Peels all outer `Decl::Annotated` wrappers, returning `(annots, inner_decl)`.
+peel_annots(ast: AstArena, decl_id: DeclId) -> ([Annot], DeclId) {
+  res = loop {
+    initial .annots: [Annot] = [];
+    initial .cur = decl_id;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(a) -> {
+        annots' = annots ++ a.annots;
+        cur' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (res.annots, res.cur)
+}
+
+/// Returns `true` iff [annots] contains an annotation named [target].
+has_annot(annots: [Annot], it: StringInterner, target: Utf8String) -> bool = loop i {
+  initial .found = false;
+  while i < annots.len && !found;
+  match annots[i] {
+    #outOfBounds -> {
+      break;
+    },
+    a -> if sym_str(it, a.name) == target {
+      found' = true;
+    },
+  };
+}.found;
+
+/// Returns `true` iff [sym] names a built-in diagnostic logging/assertion sink.
+is_diagnostic_name(it: StringInterner, sym: SymId) -> bool {
+  n = sym_str(it, sym);
+  n == "assert"
+    || n == "assertEq"
+    || n == "log"
+    || n == "logInfo"
+    || n == "logWarn"
+    || n == "logError"
+    || n == "debugLog"
+    || n == "reportDiag"
+    || n == "failWithLocation"
+    || n == "trace"
+}
+
+/// Returns `true` iff [name] is a higher-order collection combinator executing callbacks.
+is_hof_combinator_name(name: Utf8String) -> bool {
+  name == "map"
+    || name == "where"
+    || name == "filter"
+    || name == "fold"
+    || name == "foldl"
+    || name == "foldr"
+    || name == "reduce"
+    || name == "scan"
+    || name == "flatMap"
+    || name == "forEach"
+    || name == "each"
+    || name == "any"
+    || name == "all"
+    || name == "find"
+    || name == "sortBy"
+    || name == "group"
+    || name == "groupBy"
+    || name == "keyBy"
+    || name == "rekey"
+    || name == "reindex"
+    || name == "remap"
+    || name == "discard"
+    || name == "discardTopDown"
+    || name == "zipWith"
+}
+
+/// Returns `true` iff [name] is a known pure built-in helper safe to erase inside diagnostic args.
+is_known_pure_builtin_name(name: Utf8String) -> bool {
+  name == "min"
+    || name == "max"
+    || name == "abs"
+    || name == "len"
+    || name == "count"
+    || name == "isEmpty"
+    || name == "toString"
+    || name == "implies"
+    || name == "clamp"
+    || name == "sqrt"
+    || name == "floor"
+    || name == "ceil"
+    || name == "round"
+}
+
+/// Returns `true` iff [tid] is an unambiguously non-callable scalar/literal AST type.
+is_scalar_type_id(ast: AstArena, it: StringInterner, tid: TypeId) -> bool = match arena_ty(ast, tid) {
+  #name(path) -> if path.len == 1 {
+    n = sym_str(it, path[0] else #outOfBounds -> SymId(raw: 0));
+    n == "int"
+      || n == "f32"
+      || n == "f64"
+      || n == "bool"
+      || n == "rat"
+      || n == "Utf8String"
+      || n == "String"
+      || n == "Bytes"
+      || n == "char"
+      || n == "u8"
+      || n == "u16"
+      || n == "u32"
+      || n == "u64"
+      || n == "i8"
+      || n == "i16"
+      || n == "i32"
+      || n == "i64"
+      || n == "Range"
+  } else { false },
+  #litInt(_) -> true,
+  #litRat(_) -> true,
+  #litFloat(_) -> true,
+  #litBool(_) -> true,
+  #litString(_) -> true,
+  #atom(_) -> true,
+  #range(_) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [eid] is a pure non-callable primitive expression.
+is_pure_non_callable_expr(ast: AstArena, eid: ExprId) -> bool = match arena_expr(ast, eid) {
+  #int(_) -> true,
+  #rat(_) -> true,
+  #float(_) -> true,
+  #string(_) -> true,
+  #bool(_) -> true,
+  #atom(_) -> true,
+  #range(_) -> true,
+  #stringInterp(_) -> true,
+  #is(_) -> true,
+  #unary(_) -> true,
+  #binary(_) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [root] directly or transitively projects `callLocation` or a symbol in [tainted].
+expr_is_tainted(ast: AstArena, root: ExprId, it: StringInterner, tainted: Map(int, bool)) -> bool = loop {
+  initial stk: [ExprId] = [root];
+  initial .found = false;
+  while stk.len > 0 && !found;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, eid) -> match arena_expr(ast, eid) {
+      #name(s) -> {
+        stk' = rest;
+        if sym_str(it, s) == CALL_LOCATION_IDENT || tainted.contains(s.raw) {
+          found' = true;
+        };
+      },
+      #field(f) -> {
+        stk' = rest.push(f.receiver);
+      },
+      #safeField(f) -> {
+        stk' = rest.push(f.receiver);
+      },
+      #annotated(ae) -> {
+        stk' = rest.push(ae.expr);
+      },
+      #tuple(es) -> {
+        stk' = rest ++ es;
+      },
+      #array(es) -> {
+        stk' = rest ++ es;
+      },
+      #record(fs) -> {
+        st = loop i {
+          initial .s = rest;
+          initial .fnd = false;
+          while i < fs.len && !fnd;
+          match fs[i] {
+            #outOfBounds -> {
+              break;
+            },
+            rf -> match rf.value {
+              #none -> if sym_str(it, rf.name) == CALL_LOCATION_IDENT || tainted.contains(rf.name.raw) {
+                fnd' = true;
+              },
+              v -> {
+                s' = s.push(v);
+              },
+            },
+          };
+        };
+        stk' = st.s;
+        if st.fnd {
+          found' = true;
+        };
+      },
+      _ -> {
+        stk' = rest;
+      },
+    },
+  };
+}.found;
+
+/// Returns `true` iff push target [path]/[port] is a primed loop-state update (`x'`).
+is_primed_loop_push_parts(path: [SymId], port: SymId | #none, it: StringInterner) -> bool {
+  if !(port is #none) || path.len != 1 { false } else {
+    s = sym_str(it, path[0] else #outOfBounds -> SymId(raw: 0));
+    s.byte_len > 0 && (s.byte_at(s.byte_len - 1) else #outOfBounds -> 0) == 39
+  }
+}
+
+/// Parameter ordering and default presence for a callable with defaulted parameters.
+struct FnDefaultMeta { param_order: [SymId], defaulted_params: [SymId], is_method: bool }
+
+/// Builds [FnDefaultMeta] from [params] when at least one parameter has a default.
+fn_default_meta_from_params(params: [Param], is_method: bool) -> FnDefaultMeta | #none {
+  st = loop i {
+    initial .ord: [SymId] = [];
+    initial .defs: [SymId] = [];
+    while i < params.len;
+    match params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        ord' = ord.push(p.name);
+        if !(p.default is #none) {
+          defs' = defs.push(p.name);
+        };
+      },
+    };
+  };
+  if st.defs.len == 0 { #none } else {
+    FnDefaultMeta(param_order: st.ord, defaulted_params: st.defs, is_method:)
+  }
+}
+
+/// Computes the set of parameter/field symbols explicitly supplied by [args].
+supplied_params(order: [SymId], args: [CallArg], extra_pos: int) -> Map(int, bool) {
+  st = loop i {
+    initial .sup: Map(int, bool) = Map();
+    initial .pos = extra_pos;
+    while i < args.len;
+    match args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      a -> match a.label {
+        #none -> {
+          pos' = pos + 1;
+        },
+        lbl -> {
+          sup' = sup.set(lbl.raw, true);
+        },
+      },
+    };
+  };
+  loop i {
+    initial .sup = st.sup;
+    initial rem = st.pos;
+    while i < order.len && rem > 0;
+    p = order[i] else #outOfBounds -> SymId(raw: 0);
+    if !sup.contains(p.raw) {
+      sup' = sup.set(p.raw, true);
+      rem' = rem - 1;
+    };
+  }.sup
+}
+
+/// Precomputed unit-wide struct-default and parameter-default effect tables.
+struct DefaultIndex {
+  struct_field_order: Map(int, [SymId]),
+  impure_struct_defaults: Map(int, Map(int, bool)),
+  fn_default_meta: Map(int, FnDefaultMeta),
+  top_fn_decls_with_defaults: Map(int, [DeclId]),
+  impure_param_defaults: Map(int, Map(int, bool)),
+}
+
+/// Creates an empty [DefaultIndex].
+default_index_empty() -> DefaultIndex = DefaultIndex(
+  struct_field_order: Map(),
+  impure_struct_defaults: Map(),
+  fn_default_meta: Map(),
+  top_fn_decls_with_defaults: Map(),
+  impure_param_defaults: Map(),
+);
+
+/// Checks if any symbol in [impure] is omitted by [args] given parameter [order].
+local any_omitted_in(impure: Map(int, bool), order: [SymId], args: [CallArg], extra_pos: int) -> bool {
+  sup = supplied_params(order, args, extra_pos);
+  ks = impure.keys();
+  loop i {
+    initial .f = false;
+    while i < ks.len && !f;
+    if !sup.contains(ks[i] else #outOfBounds -> -1) {
+      f' = true;
+    };
+  }.f
+}
+
+/// Returns `true` iff calling struct constructor [struct_decl] omits an impure default field.
+default_index_has_omitted_ctor_impure(
+  idx: DefaultIndex,
+  struct_decl: DeclId,
+  args: [CallArg],
+) -> bool = match idx.impure_struct_defaults.get(struct_decl) {
+  #notFound -> false,
+  imp -> any_omitted_in(imp, idx.struct_field_order.get(struct_decl) else #notFound -> [], args, 0),
+};
+
+/// Returns `true` iff calling [decl_id] omits an impure parameter default.
+default_index_has_omitted_fn_impure(
+  idx: DefaultIndex,
+  decl_id: DeclId,
+  args: [CallArg],
+  is_method_call: bool,
+) -> bool = match idx.impure_param_defaults.get(decl_id) {
+  #notFound -> false,
+  imp -> match idx.fn_default_meta.get(decl_id) {
+    #notFound -> false,
+    meta -> any_omitted_in(imp, meta.param_order, args, if is_method_call && !meta.is_method then 1 else 0),
+  },
+};
+
+/// Returns `true` iff top-level symbol [sym] has any overload omitting an impure parameter default.
+default_index_has_omitted_top_fn_impure(
+  idx: DefaultIndex,
+  sym: SymId,
+  args: [CallArg],
+  is_method_call: bool,
+) -> bool = match idx.top_fn_decls_with_defaults.get(sym.raw) {
+  #notFound -> false,
+  decls -> loop i {
+    initial .f = false;
+    while i < decls.len && !f;
+    d = decls[i] else #outOfBounds -> -1;
+    if default_index_has_omitted_fn_impure(idx, d, args, is_method_call) {
+      f' = true;
+    };
+  }.f,
+};
+
+/// Returns `true` iff declaration [decl_id] has any statically impure parameter default.
+default_index_decl_has_impure_param(idx: DefaultIndex, decl_id: DeclId) -> bool {
+  match idx.impure_param_defaults.get(decl_id) { #notFound -> false, m -> m.keys().len > 0 }
+}
+
+/// Returns `true` iff top-level function [sym] has any statically impure parameter default.
+default_index_top_fn_has_impure_param(idx: DefaultIndex, sym: SymId) -> bool {
+  match idx.top_fn_decls_with_defaults.get(sym.raw) {
+    #notFound -> false,
+    decls -> loop i {
+      initial .f = false;
+      while i < decls.len && !f;
+      if default_index_decl_has_impure_param(idx, decls[i] else #outOfBounds -> -1) {
+        f' = true;
+      };
+    }.f,
+  }
+}

@@ -1,0 +1,72 @@
+//! Lexically scoped pattern binder, indexed-expr, and statement helpers for subtree effect queries.
+//!
+//! Mirrors: crates/zed-check/src/obligations/call_loc_hash/effect_scope.rs
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import check.obligations.call_loc_hash.env.{ScopedDiagEnv, scoped_env_set_local_var};
+
+import check.ports_consume.walk.{collect_pat_binders};
+
+import intern.interner.{SymId};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+/// Binds every variable introduced by pattern [root] as an unknown callable in [env].
+bind_pat_unknown(ast: AstArena, root: PatId, env: ScopedDiagEnv) -> ScopedDiagEnv {
+  syms = collect_pat_binders(ast, root, []);
+  loop i {
+    initial .e = env;
+    while i < syms.len;
+    e' = scoped_env_set_local_var(e, syms[i] else #outOfBounds -> SymId(raw: 0), false, false, true);
+  }.e
+}
+
+/// Collects all key, boundary-key, boundary-value, and body expressions of an indexed definition.
+collect_indexed_exprs(keys: [IndexKey], value: ExprId, boundaries: [BoundaryItem]) -> [ExprId] {
+  e1 = loop i {
+    initial .a: [ExprId] = [];
+    while i < keys.len;
+    match keys[i] {
+      #outOfBounds -> {
+        break;
+      },
+      #bound(kb) -> {
+        a' = a.push(kb.iter);
+      },
+      #expr(ke) -> {
+        a' = a.push(ke.expr);
+      },
+    };
+  }.a;
+  e2 = loop i {
+    initial .a = e1;
+    while i < boundaries.len;
+    match boundaries[i] {
+      #outOfBounds -> {
+        break;
+      },
+      b -> {
+        a1 = loop j {
+          initial .b2 = a;
+          while j < b.keys.len;
+          match b.keys[j] {
+            #outOfBounds -> {
+              break;
+            },
+            #bound(kb) -> {
+              b2' = b2.push(kb.iter);
+            },
+            #expr(ke) -> {
+              b2' = b2.push(ke.expr);
+            },
+          };
+        }.b2;
+        a' = a1.push(b.value);
+      },
+    };
+  }.a;
+  e2.push(value)
+}

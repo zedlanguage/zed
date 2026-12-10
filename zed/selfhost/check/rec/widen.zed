@@ -1,0 +1,107 @@
+//! Deterministic monotone widening over `zed-domains` and finite-height carrier tops for Bourdoncle WTO.
+//!
+//! Mirrors: crates/zed-check/src/rec/widen.rs
+
+import domains.interval.{iv_widen};
+
+import types.arena.{ty_arena_carriers, ty_arena_get, ty_float, ty_int_interval};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.carrier.{CarrierMask, carrier_mask_contains, carrier_mask_union};
+
+import types.float_domain.{float_domain_top};
+
+import types.subtype.{arena_is_subtype};
+
+/// Constructs the carrier-top union covering all carriers set in [mask].
+carrier_mask_top(arena: TypeArena, mask: CarrierMask) -> (TypeArena, TypeId) {
+  ms0: [TypeId] = [];
+  ms1 = if carrier_mask_contains(mask, #unit) then ms0.push(arena.unit) else ms0;
+  ms2 = if carrier_mask_contains(mask, #bool) then ms1.push(arena.bool_ty) else ms1;
+  ms3 = if carrier_mask_contains(mask, #int) then ms2.push(arena.int_ty) else ms2;
+  ms4 = if carrier_mask_contains(mask, #rat) then ms3.push(arena.rat_ty) else ms3;
+  ms5 = if carrier_mask_contains(mask, #f16) then ms4.push(arena.f16_ty) else ms4;
+  ms6 = if carrier_mask_contains(mask, #bf16) then ms5.push(arena.bf16_ty) else ms5;
+  ms7 = if carrier_mask_contains(mask, #f32) then ms6.push(arena.f32_ty) else ms6;
+  ms8 = if carrier_mask_contains(mask, #f64) then ms7.push(arena.f64_ty) else ms7;
+  ms9 = if carrier_mask_contains(mask, #utf8String) then ms8.push(arena.str_ty) else ms8;
+  ms10 = if carrier_mask_contains(mask, #bytes) then ms9.push(arena.bytes_ty) else ms9;
+  ms11 = if carrier_mask_contains(mask, #atom) then ms10.push(arena.any_atom) else ms10;
+  has_compound = carrier_mask_contains(mask, #tuple)
+    || carrier_mask_contains(mask, #struct)
+    || carrier_mask_contains(mask, #fn)
+    || carrier_mask_contains(mask, #array)
+    || carrier_mask_contains(mask, #set)
+    || carrier_mask_contains(mask, #map)
+    || carrier_mask_contains(mask, #range);
+  if has_compound { (arena, arena.any) } else if ms11.len == 0 { (arena, arena.never) } else {
+    u = ty_union(arena, ms11);
+    (u.arena, u.id)
+  }
+}
+
+/// Widens the atom-free pure component `(prev, next)` inside [arena].
+local widen_pure_part(arena: TypeArena, prev: TypeId, next: TypeId) -> (TypeArena, TypeId) {
+  if prev.raw == arena.never.raw { (arena, next) } else if next.raw == arena.never.raw
+    || arena_is_subtype(arena, next.raw, prev.raw) { (arena, prev) } else {
+    match ty_arena_get(arena, prev) {
+      #int(dp) -> match ty_arena_get(arena, next) {
+        #int(dn) -> {
+          w = ty_int_interval(arena, iv_widen(dp.interval, dn.interval));
+          (w.arena, w.id)
+        },
+        _ -> carrier_mask_top(
+          arena,
+          carrier_mask_union(ty_arena_carriers(arena, prev), ty_arena_carriers(arena, next)),
+        ),
+      },
+      #float(fp) -> match ty_arena_get(arena, next) {
+        #float(fn2) -> if fp.kind == fn2.kind {
+          r = ty_float(arena, float_domain_top(fp.kind));
+          (r.arena, r.id)
+        } else {
+          carrier_mask_top(
+            arena,
+            carrier_mask_union(ty_arena_carriers(arena, prev), ty_arena_carriers(arena, next)),
+          )
+        },
+        _ -> carrier_mask_top(
+          arena,
+          carrier_mask_union(ty_arena_carriers(arena, prev), ty_arena_carriers(arena, next)),
+        ),
+      },
+      _ -> carrier_mask_top(
+        arena,
+        carrier_mask_union(ty_arena_carriers(arena, prev), ty_arena_carriers(arena, next)),
+      ),
+    }
+  }
+}
+
+/// Monotone widening (`prev <: out && next <: out`) guaranteed to terminate in `<= 3` rounds.
+widen_type(arena: TypeArena, prev: TypeId, next: TypeId, widen_step: int) -> (TypeArena, TypeId) {
+  if prev.raw == arena.never.raw { (arena, next) } else if arena_is_subtype(arena, next.raw, prev.raw) {
+    (arena, prev)
+  } else if widen_step >= 2 { (arena, arena.any) } else if widen_step == 1 {
+    mask = carrier_mask_union(ty_arena_carriers(arena, prev), ty_arena_carriers(arena, next));
+    carrier_mask_top(arena, mask)
+  } else {
+    ap = extract_atoms(arena, prev);
+    an = extract_atoms(ap.arena, next);
+    pp = without_atoms(an.arena, prev);
+    pn = without_atoms(pp.arena, next);
+    wp = widen_pure_part(pn.arena, pp.id, pn.id);
+    wa = if ap.id.raw == wp[0].never.raw { (wp[0], an.id) } else if an.id.raw == wp[0].never.raw
+      || arena_is_subtype(wp[0], an.id.raw, ap.id.raw) { (wp[0], ap.id) } else {
+      u = ty_union(wp[0], [ap.id, an.id]);
+      (u.arena, u.id)
+    };
+    u_fin = ty_union(wa[0], [wp[1], wa[1]]);
+    (u_fin.arena, u_fin.id)
+  }
+}

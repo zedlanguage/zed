@@ -1,0 +1,375 @@
+//! Nested-declaration walking, parameter-default seeding, and local-binding helpers for `call_loc`.
+//!
+//! Mirrors: crates/zed-check/src/obligations/call_loc_nested.rs
+
+import syntax.ast.gen_keys.{IndexKey};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import check.obligations.call_loc_hash.defaults.{expr_is_tainted, has_annot, is_scalar_type_id, sym_str};
+
+import check.obligations.call_loc_hash.effect.{classify_local_rhs_callable};
+
+import check.obligations.call_loc_hash.env.{
+  ScopedDiagEnv,
+  scoped_env_bind_nested_fn,
+  scoped_env_is_call_loc_sym,
+  scoped_env_is_leaking_diag_fn,
+  scoped_env_set_local_var,
+};
+
+import check.obligations.model.{CallLocationEscapeKind, CallLocationViolation};
+
+import check.ports_consume.walk.{collect_pat_binders};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.decl_annot.{Annot, BindTarget};
+
+import syntax.ast.decl_item.{StructField};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
+
+/// Usage position role governing whether `callLocation` is allowed or rejected.
+type UseRole = #diagnosticSink | #statement | #returnValue | #comparison | #pureValue;
+
+/// Returns `true` iff [r] permits entering `#diagnosticSink`.
+use_role_allows_diag_sink(r: UseRole) -> bool = r is #diagnosticSink || r is #statement;
+
+/// Demotes `#statement` to `#pureValue` when descending into a value-consuming subexpression.
+use_role_into_value(r: UseRole) -> UseRole = if r is #statement then #pureValue else r;
+
+/// Mutable-by-value traversal state for `callLocation` purity checking.
+struct CallLocWalkCtx {
+  env: ScopedDiagEnv,
+  in_memoized: bool,
+  in_diagnostic_fn: bool,
+  in_diag_region: bool,
+  in_nested_callable: bool,
+  diag_loop_depth: int,
+  valid_uses: int,
+  violations: [CallLocationViolation],
+}
+
+/// Worklist task for strictly iterative `callLocation` checking.
+type CallLocTask = #expr(ExprId, UseRole)
+  | #stmt(StmtId, UseRole)
+  | #decl(DeclId, UseRole)
+  | #bindLocal(SymId, bool, bool, bool)
+  | #bindParamDefault(SymId, ExprId, bool, bool)
+  | #untaintPat(PatId)
+  | #enterScope
+  | #popScope
+  | #setDiagRegion(bool)
+  | #setNestedCallable(bool)
+  | #setDiagLoopDepth(int)
+  | #restoreFlags(bool, bool, bool, bool, int);
+
+/// Records one `callLocation` observation at [span] under [role].
+ctx_record_observation(ctx: CallLocWalkCtx, span: Span, role: UseRole) -> CallLocWalkCtx {
+  if ctx.in_memoized {
+    v = CallLocationViolation(
+      span:,
+      kind: #memoizedKey,
+      detail: "observed inside `@memoized` function or cache key",
+    );
+    ctx with { violations = ctx.violations.push(v) }
+  } else {
+    match role {
+      #diagnosticSink -> ctx with { valid_uses = ctx.valid_uses + 1 },
+      #returnValue -> if ctx.in_diagnostic_fn { ctx with { valid_uses = ctx.valid_uses + 1 } } else {
+        v = CallLocationViolation(
+          span:,
+          kind: #pureValueReturn,
+          detail: "cannot be returned from a pure runtime function",
+        );
+        ctx with { violations = ctx.violations.push(v) }
+      },
+      #comparison -> {
+        v = CallLocationViolation(
+          span:,
+          kind: #equalityOrComparison,
+          detail: "cannot participate in structural equality or ordering",
+        );
+        ctx with { violations = ctx.violations.push(v) }
+      },
+      _ -> {
+        v = CallLocationViolation(
+          span:,
+          kind: #pureComputation,
+          detail: "cannot be observed in pure runtime computation",
+        );
+        ctx with { violations = ctx.violations.push(v) }
+      },
+    }
+  }
+}
+
+/// Records an illegal non-diagnostic effect inside a `@diagnostic` / `@log` region.
+ctx_record_diag_effect(ctx: CallLocWalkCtx, span: Span, detail: Utf8String) -> CallLocWalkCtx {
+  v = CallLocationViolation(span:, kind: #pureComputation, detail:);
+  ctx with { violations = ctx.violations.push(v) }
+}
+
+/// Returns `true` iff [eid] is a direct identifier referencing `callLocation` or a tainted alias.
+ctx_is_direct_call_loc(ast: AstArena, it: StringInterner, ctx: CallLocWalkCtx, eid: ExprId) -> bool {
+  match arena_expr(ast, eid) { #name(s) -> scoped_env_is_call_loc_sym(ctx.env, it, s), _ -> false }
+}
+
+/// Pushes a single call argument onto [stk], checking punned `callLocation` observations.
+push_call_arg_task(
+  it: StringInterner,
+  ctx: CallLocWalkCtx,
+  stk: [CallLocTask],
+  arg: CallArg,
+  role: UseRole,
+) -> (CallLocWalkCtx, [CallLocTask]) = match arg.value {
+  #none -> match arg.label {
+    #none -> (ctx, stk),
+    lbl -> if scoped_env_is_call_loc_sym(ctx.env, it, lbl)
+      || scoped_env_is_leaking_diag_fn(ctx.env, lbl) && !use_role_allows_diag_sink(role) {
+      (ctx_record_observation(ctx, arg.span, role), stk)
+    } else { (ctx, stk) },
+  },
+  v -> (ctx, stk.push(#expr(v, role))),
+};
+
+/// Seeds parameter defaults and local parameter bindings onto [stk].
+seed_param_defaults(
+  ast: AstArena,
+  it: StringInterner,
+  ctx0: CallLocWalkCtx,
+  stk0: [CallLocTask],
+  params: [Param],
+) -> (CallLocWalkCtx, [CallLocTask]) {
+  st = loop {
+    initial i = params.len - 1;
+    initial .ctx = ctx0;
+    initial .stk = stk0;
+    while i >= 0;
+    match params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        is_unk = match p.ty { #none -> true, tid -> !is_scalar_type_id(ast, it, tid) };
+        match p.default {
+          #none -> {
+            stk' = stk.push(#bindLocal(p.name, false, false, is_unk));
+          },
+          def -> if ctx_is_direct_call_loc(ast, it, ctx, def) {
+            stk' = stk.push(#bindLocal(p.name, true, false, is_unk));
+            if ctx.in_memoized {
+              sp = match arena_expr_span(ast, def) { #none -> span_synthetic(), s -> s };
+              ctx' = ctx_record_observation(ctx, sp, #pureValue);
+            } else {
+              ctx' = ctx with { valid_uses = ctx.valid_uses + 1 };
+            };
+          } else {
+            stk' = stk.push(#bindParamDefault(p.name, def, false, is_unk)).push(#expr(def, #pureValue));
+          },
+        };
+      },
+    };
+    i' = i - 1;
+  };
+  (st.ctx, st.stk)
+}
+
+/// Pushes annotation argument tasks onto [stk].
+push_annot_tasks(it: StringInterner, ctx0: CallLocWalkCtx, stk0: [CallLocTask], annots: [Annot]) -> (
+  CallLocWalkCtx,
+  [CallLocTask],
+) {
+  prev_diag = ctx0.in_diag_region;
+  st = loop i {
+    initial .ctx = ctx0;
+    initial .stk = stk0;
+    while i < annots.len;
+    match annots[i] {
+      #outOfBounds -> {
+        break;
+      },
+      a -> {
+        nm = sym_str(it, a.name);
+        is_d = nm == "log" || nm == "diagnostic";
+        role: UseRole = if is_d || nm == "ensure" || nm == "invariant" || nm == "law" {
+          #diagnosticSink
+        } else { #pureValue };
+        enter_d = is_d && !prev_diag;
+        s1: [CallLocTask] = if enter_d then stk.push(#setDiagRegion(false)) else stk;
+        st_a = loop j {
+          initial .c2 = ctx;
+          initial .s2 = s1;
+          while j < a.args.len;
+          match a.args[j] {
+            #outOfBounds -> {
+              break;
+            },
+            arg -> {
+              r = push_call_arg_task(it, c2, s2, arg, role);
+              c2' = r[0];
+              s2' = r[1];
+            },
+          };
+        };
+        ctx' = st_a.c2;
+        stk' = if enter_d then st_a.s2.push(#setDiagRegion(true)) else st_a.s2;
+      },
+    };
+  };
+  (st.ctx, st.stk)
+}
+
+/// Pushes index-key expression tasks onto [stk].
+push_index_keys(stk: [CallLocTask], keys: [IndexKey]) -> [CallLocTask] = loop i {
+  initial .s = stk;
+  while i < keys.len;
+  match keys[i] {
+    #outOfBounds -> {
+      break;
+    },
+    #bound(kb) -> {
+      s' = s.push(#expr(kb.iter, #pureValue));
+    },
+    #expr(ke) -> {
+      s' = s.push(#expr(ke.expr, #pureValue));
+    },
+  };
+}.s;
+
+/// Handles local binding targets and RHS taint propagation.
+bind_targets_and_rhs(
+  ast: AstArena,
+  it: StringInterner,
+  ctx: CallLocWalkCtx,
+  stk: [CallLocTask],
+  targets: [BindTarget],
+  value: ExprId,
+) -> (CallLocWalkCtx, [CallLocTask]) {
+  rt = expr_is_tainted(ast, value, it, ctx.env.tainted);
+  cl = classify_local_rhs_callable(ast, it, ctx.env, value);
+  is_nm = match arena_expr(ast, value) { #name(_) -> true, _ -> false };
+  is_alias = is_nm && rt;
+  s1 = loop i {
+    initial .s = stk;
+    while i < targets.len;
+    s' = match targets[i] {
+      #outOfBounds -> s,
+      #wild -> s,
+      #name(sym) -> s.push(#bindLocal(sym, rt, cl[0], cl[1])),
+    };
+  }.s;
+  if ctx.in_memoized && rt {
+    sp = match arena_expr_span(ast, value) { #none -> span_synthetic(), s -> s };
+    (ctx_record_observation(ctx, sp, #pureValue), s1)
+  } else if !is_alias { (ctx, s1.push(#expr(value, #pureValue))) } else { (ctx, s1) }
+}
+
+/// Untaints all pattern binders introduced by [root].
+untaint_pattern(ast: AstArena, ctx: CallLocWalkCtx, root: PatId) -> CallLocWalkCtx {
+  syms = collect_pat_binders(ast, root, []);
+  env2 = loop i {
+    initial .e = ctx.env;
+    while i < syms.len;
+    e' = scoped_env_set_local_var(e, syms[i] else #outOfBounds -> SymId(raw: 0), false, false, true);
+  }.e;
+  ctx with { env = env2 }
+}
+
+/// Steps a nested function/method declaration inside a block.
+step_nested_fn_decl(
+  ast: AstArena,
+  it: StringInterner,
+  ctx: CallLocWalkCtx,
+  stk: [CallLocTask],
+  annots: [Annot],
+  inner_id: DeclId,
+  name: SymId,
+  params: [Param],
+  body: ExprId,
+) -> (CallLocWalkCtx, [CallLocTask]) {
+  is_d = has_annot(annots, it, "diagnostic") || has_annot(annots, it, "log");
+  next_d = is_d || has_annot(annots, it, "law");
+  next_m = ctx.in_memoized || has_annot(annots, it, "memoized");
+  b = scoped_env_bind_nested_fn(ctx.env, it, name, inner_id, is_d, next_d);
+  s1 = stk
+    .push(
+      #restoreFlags(
+        ctx.in_diagnostic_fn,
+        ctx.in_memoized,
+        ctx.in_diag_region,
+        ctx.in_nested_callable,
+        ctx.diag_loop_depth,
+      ),
+    )
+    .push(#popScope)
+    .push(#expr(body, if next_d then #diagnosticSink else #returnValue));
+  ctx1 = ctx with {
+    env = b[0],
+    in_diagnostic_fn = next_d,
+    in_memoized = next_m,
+    in_diag_region = is_d,
+    in_nested_callable = true,
+    diag_loop_depth = 0,
+  };
+  seeded = seed_param_defaults(ast, it, ctx1, s1, params);
+  (seeded[0], seeded[1].push(#enterScope))
+}
+
+/// Steps a nested struct declaration's default field expressions.
+step_nested_struct_decl(
+  ast: AstArena,
+  it: StringInterner,
+  ctx: CallLocWalkCtx,
+  stk: [CallLocTask],
+  fields: [StructField],
+) -> (CallLocWalkCtx, [CallLocTask]) {
+  has_def = loop i {
+    initial .f = false;
+    while i < fields.len && !f;
+    f' = match fields[i] {
+      #outOfBounds -> f,
+      #import(_) -> f,
+      #typed(tf) -> if !(tf.default is #none) then true else f,
+    };
+  }.f;
+  if !has_def { (ctx, stk) } else {
+    s1 = stk
+      .push(
+        #restoreFlags(
+          ctx.in_diagnostic_fn,
+          ctx.in_memoized,
+          ctx.in_diag_region,
+          ctx.in_nested_callable,
+          ctx.diag_loop_depth,
+        ),
+      )
+      .push(#popScope);
+    s2 = loop {
+      initial i = fields.len - 1;
+      initial .s = s1;
+      while i >= 0;
+      s' = match fields[i] {
+        #outOfBounds -> s,
+        #import(_) -> s,
+        #typed(tf) -> {
+          sa = s.push(#bindLocal(tf.name, false, false, !is_scalar_type_id(ast, it, tf.ty)));
+          match tf.default { #none -> sa, d -> sa.push(#expr(d, #pureValue)) }
+        },
+      };
+      i' = i - 1;
+    }.s;
+    ctx1 = ctx with {
+      in_diagnostic_fn = false,
+      in_diag_region = false,
+      in_nested_callable = true,
+      diag_loop_depth = 0,
+    };
+    (ctx1, s2.push(#enterScope))
+  }
+}

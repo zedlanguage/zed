@@ -1,0 +1,339 @@
+//! Alpha-normalized opaque refinement atoms, DNF opaque formulas, and transitive implication store.
+//!
+//! Mirrors: crates/zed-check/src/where_refine/opaque.rs
+
+import check.where_refine.opaque_hash.{OpaqueAtomId, compute_opaque_atom_id, derive_outer_bound};
+
+import check.where_refine.predicate.{WhereExpr};
+
+import hash.hasher.{hasher_with_domain};
+
+import intern.interner.{StringInterner, SymId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Upper cap on canonical DNF clauses before collapsing to one opaque digest atom.
+MAX_DNF_CLAUSES = 64;
+
+/// One positive or negated opaque predicate atom with optional outer domain bound.
+struct OpaqueAtom { id: OpaqueAtomId, positive: bool, outer_bound: TypeId | #none }
+
+/// Constructs a positive opaque atom for [expr] with any derived outer bound.
+opaque_atom_positive_for(arena: TypeArena, interner: StringInterner, binder: SymId, expr: WhereExpr) -> (
+  TypeArena,
+  OpaqueAtom,
+) {
+  id = compute_opaque_atom_id(expr, binder, arena, interner);
+  ob = derive_outer_bound(arena, binder, expr);
+  (ob[0], OpaqueAtom(id:, positive: true, outer_bound: ob[1]))
+}
+
+/// Negates [atom] (`P` <-> `!P`), dropping positive-only outer bounds.
+opaque_atom_negate(atom: OpaqueAtom) -> OpaqueAtom = OpaqueAtom(
+  id: atom.id,
+  positive: !atom.positive,
+  outer_bound: #none,
+);
+
+/// Conjunction clause mapping `OpaqueAtomId.digest.to_hex` -> polarity (`true` = positive).
+type OpaqueClause = Map(Utf8String, bool);
+
+/// Canonical DNF over opaque refinement atoms (`Top`, `Bottom`, or non-empty list of clauses).
+type OpaqueFormula = #top | #bottom | #disj([OpaqueClause]);
+
+/// Builds a formula containing a single signed opaque atom.
+opaque_formula_atom(id: OpaqueAtomId, positive: bool) -> OpaqueFormula {
+  k = id.digest.to_hex;
+  #disj([Map().set(k, positive)])
+}
+
+/// Returns `true` iff [f] imposes no opaque constraint.
+opaque_is_top(f: OpaqueFormula) -> bool = f is #top;
+
+/// Returns `true` iff [f] is statically contradictory.
+opaque_is_bottom(f: OpaqueFormula) -> bool = f is #bottom;
+
+/// Merges two clauses, returning `#none` if they contain complementary literals (`P` and `!P`).
+local merge_clauses(a: OpaqueClause, b: OpaqueClause) -> OpaqueClause | #none {
+  bks = b.keys();
+  res = loop i {
+    initial .m = a;
+    initial .ok = true;
+    while i < bks.len && ok;
+    k = bks[i] else #outOfBounds -> "";
+    bv = b.get(k) else #notFound -> true;
+    match m.get(k) {
+      #notFound -> {
+        m' = m.set(k, bv);
+      },
+      av -> if av != bv {
+        ok' = false;
+      },
+    };
+  };
+  if res.ok then res.m else #none
+}
+
+/// Tests exact equality of two [OpaqueClause] maps.
+local clause_eq(a: OpaqueClause, b: OpaqueClause) -> bool {
+  aks = a.keys();
+  bks = b.keys();
+  if aks.len != bks.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < aks.len && ok;
+      k = aks[i] else #outOfBounds -> "";
+      av = a.get(k) else #notFound -> false;
+      match b.get(k) {
+        #notFound -> {
+          ok' = false;
+        },
+        bv -> if av != bv {
+          ok' = false;
+        },
+      };
+    }.ok
+  }
+}
+
+/// Appends [cl] to [out] if no identical clause already exists.
+local push_unique_clause(out: [OpaqueClause], cl: OpaqueClause) -> [OpaqueClause] {
+  dup = loop i {
+    initial .found = false;
+    while i < out.len && !found;
+    found' = match out[i] { #outOfBounds -> found, prev -> if clause_eq(prev, cl) then true else found };
+  }.found;
+  if dup then out else out.push(cl)
+}
+
+/// Deterministically collapses an oversized DNF combination into one opaque digest atom.
+local collapse_formula_atom(tag: int, cs1: [OpaqueClause], cs2: [OpaqueClause]) -> OpaqueFormula {
+  h = hasher_with_domain("zed.where.opaque.collapse.v1")
+    .write_tag(tag)
+    .write_u64(cs1.len)
+    .write_u64(cs2.len).finish;
+  opaque_formula_atom(OpaqueAtomId(digest: h), true)
+}
+
+/// Conjunction `a && b` collapsing complementary literals to `#bottom`.
+opaque_and(a: OpaqueFormula, b: OpaqueFormula) -> OpaqueFormula = match a {
+  #bottom -> #bottom,
+  #top -> b,
+  #disj(cs1) -> match b {
+    #bottom -> #bottom,
+    #top -> a,
+    #disj(cs2) -> if cs1.len * cs2.len > MAX_DNF_CLAUSES { collapse_formula_atom(1, cs1, cs2) } else {
+      merged = loop i {
+        initial .out: [OpaqueClause] = [];
+        while i < cs1.len;
+        c1 = cs1[i] else #outOfBounds -> Map();
+        out' = loop j {
+          initial .acc = out;
+          while j < cs2.len;
+          c2 = cs2[j] else #outOfBounds -> Map();
+          acc' = match merge_clauses(c1, c2) { #none -> acc, mc -> push_unique_clause(acc, mc) };
+        }.acc;
+      }.out;
+      if merged.len == 0 then #bottom else #disj(merged)
+    },
+  },
+};
+
+/// Disjunction `a || b`, recognizing tautologies `P || !P == #top`.
+opaque_or(a: OpaqueFormula, b: OpaqueFormula) -> OpaqueFormula = match a {
+  #top -> #top,
+  #bottom -> b,
+  #disj(cs1) -> match b {
+    #top -> #top,
+    #bottom -> a,
+    #disj(cs2) -> if cs1.len + cs2.len > MAX_DNF_CLAUSES { collapse_formula_atom(2, cs1, cs2) } else {
+      merged = loop i {
+        initial .acc = cs1;
+        while i < cs2.len;
+        acc' = push_unique_clause(acc, cs2[i] else #outOfBounds -> Map());
+      }.acc;
+      has_taut = loop i {
+        initial .found = false;
+        while i < merged.len && !found;
+        ci = merged[i] else #outOfBounds -> Map();
+        iks = ci.keys();
+        if iks.len == 1 {
+          k = iks[0] else #outOfBounds -> "";
+          pol = ci.get(k) else #notFound -> true;
+          found' = loop j {
+            initial .f = false;
+            while j < merged.len && !f;
+            cj = merged[j] else #outOfBounds -> Map();
+            jks = cj.keys();
+            if jks.len == 1 && (jks[0] else #outOfBounds -> "") == k {
+              if (cj.get(k) else #notFound -> pol) != pol {
+                f' = true;
+              };
+            };
+          }.f;
+        };
+      }.found;
+      if has_taut then #top else #disj(merged)
+    },
+  },
+};
+
+/// Negates [f] via De Morgan's laws.
+opaque_negate(f: OpaqueFormula) -> OpaqueFormula = match f {
+  #top -> #bottom,
+  #bottom -> #top,
+  #disj(clauses) -> loop i {
+    initial .acc: OpaqueFormula = #top;
+    while i < clauses.len;
+    cl = clauses[i] else #outOfBounds -> Map();
+    ks = cl.keys();
+    neg_cl = loop j {
+      initial .disj_f: OpaqueFormula = #bottom;
+      while j < ks.len;
+      k = ks[j] else #outOfBounds -> "";
+      pol = cl.get(k) else #notFound -> true;
+      disj_f' = opaque_or(disj_f, #disj([Map().set(k, !pol)]));
+    }.disj_f;
+    acc' = opaque_and(acc, neg_cl);
+  }.acc,
+};
+
+/// Transitive implication store for opaque predicates and nominal grammar subtypes.
+struct ImplicationStore { edges: Map(Utf8String, [Utf8String]), nominal_edges: Map(int, [int]) }
+
+/// Creates an empty [ImplicationStore].
+implication_store_new() -> ImplicationStore = ImplicationStore(edges: Map(), nominal_edges: Map());
+
+/// Records opaque implication `src => dst` in [store].
+implication_store_add(store: ImplicationStore, src: OpaqueAtomId, dst: OpaqueAtomId) -> ImplicationStore {
+  sk = src.digest.to_hex;
+  dk = dst.digest.to_hex;
+  prev: [Utf8String] = store.edges.get(sk) else #notFound -> [];
+  store with { edges = store.edges.set(sk, prev.push(dk)) }
+}
+
+/// Records nominal subtype edge `sub <: sup` in [store].
+implication_store_add_nominal(store: ImplicationStore, sub: TypeId, sup: TypeId) -> ImplicationStore {
+  prev: [int] = store.nominal_edges.get(sub.raw) else #notFound -> [];
+  store with { nominal_edges = store.nominal_edges.set(sub.raw, prev.push(sup.raw)) }
+}
+
+/// Checks transitive reachability `src =>* dst` via iterative BFS (`O(V + E)`).
+implication_store_implies_key(store: ImplicationStore, src: Utf8String, dst: Utf8String) -> bool {
+  if src == dst { true } else {
+    loop {
+      initial q: [Utf8String] = [src];
+      initial head = 0;
+      initial seen: Map(Utf8String, bool) = Map().set(src, true);
+      initial .found = false;
+      while head < q.len && !found;
+      cur = q[head] else #outOfBounds -> "";
+      head' = head + 1;
+      nxts: [Utf8String] = store.edges.get(cur) else #notFound -> [];
+      st = loop j {
+        initial .q2 = q;
+        initial .s2 = seen;
+        initial .hit = false;
+        while j < nxts.len && !hit;
+        v = nxts[j] else #outOfBounds -> "";
+        if v == dst {
+          hit' = true;
+        } else if !s2.contains(v) {
+          s2' = s2.set(v, true);
+          q2' = q2.push(v);
+        };
+      };
+      q' = st.q2;
+      seen' = st.s2;
+      if st.hit {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// Checks transitive nominal subtyping `sub <: sup` via iterative BFS.
+implication_store_implies_nominal(store: ImplicationStore, sub: TypeId, sup: TypeId) -> bool {
+  if sub.raw == sup.raw { true } else {
+    loop {
+      initial q: [int] = [sub.raw];
+      initial head = 0;
+      initial seen: Map(int, bool) = Map().set(sub.raw, true);
+      initial .found = false;
+      while head < q.len && !found;
+      cur = q[head] else #outOfBounds -> -1;
+      head' = head + 1;
+      nxts: [int] = store.nominal_edges.get(cur) else #notFound -> [];
+      st = loop j {
+        initial .q2 = q;
+        initial .s2 = seen;
+        initial .hit = false;
+        while j < nxts.len && !hit;
+        v = nxts[j] else #outOfBounds -> -1;
+        if v == sup.raw {
+          hit' = true;
+        } else if !s2.contains(v) {
+          s2' = s2.set(v, true);
+          q2' = q2.push(v);
+        };
+      };
+      q' = st.q2;
+      seen' = st.s2;
+      if st.hit {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// Returns `true` when clause [lhs] entails every literal in clause [rhs] under [store].
+local clause_implies(lhs: OpaqueClause, rhs: OpaqueClause, store: ImplicationStore) -> bool {
+  rks = rhs.keys();
+  lks = lhs.keys();
+  loop i {
+    initial .ok = true;
+    while i < rks.len && ok;
+    rk = rks[i] else #outOfBounds -> "";
+    rpol = rhs.get(rk) else #notFound -> true;
+    entailed = loop j {
+      initial .found = false;
+      while j < lks.len && !found;
+      lk = lks[j] else #outOfBounds -> "";
+      lpol = lhs.get(lk) else #notFound -> true;
+      if lpol && rpol && implication_store_implies_key(store, lk, rk) {
+        found' = true;
+      } else if !lpol && !rpol && implication_store_implies_key(store, rk, lk) {
+        found' = true;
+      };
+    }.found;
+    if !entailed {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Returns `true` iff opaque formula [sub] statically entails [sup] under [store].
+opaque_implies(sub: OpaqueFormula, sup: OpaqueFormula, store: ImplicationStore) -> bool = match sup {
+  #top -> true,
+  #bottom -> sub is #bottom,
+  #disj(sup_cs) -> match sub {
+    #bottom -> true,
+    #top -> false,
+    #disj(sub_cs) -> loop i {
+      initial .ok = true;
+      while i < sub_cs.len && ok;
+      sc = sub_cs[i] else #outOfBounds -> Map();
+      matched = loop j {
+        initial .found = false;
+        while j < sup_cs.len && !found;
+        tc = sup_cs[j] else #outOfBounds -> Map();
+        if clause_implies(sc, tc, store) {
+          found' = true;
+        };
+      }.found;
+      if !matched {
+        ok' = false;
+      };
+    }.ok,
+  },
+};

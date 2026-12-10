@@ -1,0 +1,248 @@
+//! Declaration-level annotation dispatch helpers backing `check.obligations.check`.
+//!
+//! Mirrors: crates/zed-check/src/obligations/check.rs
+
+import check.contracts.require.{require_predicate};
+
+import check.obligations.call_loc_hash.defaults.{sym_str};
+
+import check.obligations.check.under_require.{under_require_proves};
+
+import check.obligations.check_diag.{CollectorState, collector_process_prop, collector_record_outcome};
+
+import check.obligations.model.{
+  AlgebraicClaimKind,
+  E_OBLIGATION_NON_BOOL,
+  SurfaceObligationKind,
+  algebraic_claim_as_str,
+};
+
+import check.obligations.nested_walk.{waiver_for};
+
+import check.obligations.surface_eval.{check_algebraic_claim};
+
+import check.obligations.surface_poly.{SurfaceEvalOutcome, type_name};
+
+import check.obligations.surface_poly_cmp.{check_exhaustive_expr};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+/// Formats a non-negative integer for obligation naming.
+local fmt_nat(n: int) -> Utf8String = if n == 0 { "0" } else {
+  loop {
+    initial x = n;
+    initial .acc = "";
+    while x > 0;
+    d = x mod 10;
+    ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
+    acc' = ch ++ acc;
+    x' = x div 10;
+  }.acc
+};
+
+/// Declaration context shared across declaration-level annotation dispatch.
+struct DeclAnnotCtx {
+  decl_name: Utf8String,
+  params: [Param],
+  ret_ty: TypeId | #none,
+  body_expr: ExprId | #none,
+  is_struct: bool,
+  annots: [Annot],
+}
+
+/// Dispatches a `@law` annotation on a declaration.
+local dispatch_law_annot(
+  col: CollectorState,
+  ast: AstArena,
+  it: StringInterner,
+  annot: Annot,
+  idx: int,
+  ctx: DeclAnnotCtx,
+) -> CollectorState {
+  w = waiver_for(ast, it, ctx.annots, "law");
+  arg0: ExprId | #none = match annot.args[0] { #outOfBounds -> #none, a -> a.value };
+  match arg0 {
+    #none -> match ctx.body_expr {
+      #none -> col,
+      eid -> {
+        non_bool = match ctx.ret_ty {
+          #none -> false,
+          rt -> match type_name(ast, rt, it) { "bool" -> false, _ -> true },
+        };
+        if non_bool {
+          col with {
+            diagnostics = col.diagnostics.push(
+              diag_error(
+                E_OBLIGATION_NON_BOOL,
+                annot.span,
+                "`@law` declaration `" ++ ctx.decl_name ++ "` must have exact `bool` return type.",
+              ),
+            ),
+          }
+        } else {
+          collector_process_prop(
+            col,
+            ast,
+            it,
+            ctx.decl_name ++ "::law#" ++ fmt_nat(idx),
+            #law,
+            annot.span,
+            eid,
+            ctx.params,
+            w,
+          )
+        }
+      },
+    },
+    eid -> collector_process_prop(
+      col,
+      ast,
+      it,
+      ctx.decl_name ++ "::law#" ++ fmt_nat(idx),
+      #law,
+      annot.span,
+      eid,
+      ctx.params,
+      w,
+    ),
+  }
+}
+
+/// Dispatches `@ensure` or `@invariant` annotations on a declaration.
+local dispatch_contract_annot(
+  col: CollectorState,
+  ast: AstArena,
+  it: StringInterner,
+  an: Utf8String,
+  annot: Annot,
+  idx: int,
+  ctx: DeclAnnotCtx,
+) -> CollectorState = if an == "ensure" {
+  match require_predicate(annot) {
+    #none -> col with {
+      diagnostics = col.diagnostics.push(
+        diag_error(E_OBLIGATION_NON_BOOL, annot.span, "an ensure clause requires one boolean predicate"),
+      ),
+    },
+    eid -> if under_require_proves(ast, it, ctx.params, ctx.annots, eid) {
+      collector_record_outcome(
+        col,
+        ctx.decl_name ++ "::ensure#" ++ fmt_nat(idx),
+        #ensure,
+        annot.span,
+        eid,
+        #none,
+        #proved(#proved),
+      )
+    } else {
+      w = waiver_for(ast, it, ctx.annots, "ensure");
+      collector_process_prop(
+        col,
+        ast,
+        it,
+        ctx.decl_name ++ "::ensure#" ++ fmt_nat(idx),
+        #ensure,
+        annot.span,
+        eid,
+        ctx.params,
+        w,
+      )
+    },
+  }
+} else {
+  arg0: ExprId | #none = match annot.args[0] { #outOfBounds -> #none, a -> a.value };
+  match arg0 {
+    #none -> col,
+    eid -> {
+      kind: SurfaceObligationKind = if ctx.is_struct then #structInvariant else #loopInvariant;
+      w = waiver_for(ast, it, ctx.annots, "invariant");
+      collector_process_prop(
+        col,
+        ast,
+        it,
+        ctx.decl_name ++ "::invariant#" ++ fmt_nat(idx),
+        kind,
+        annot.span,
+        eid,
+        ctx.params,
+        w,
+      )
+    },
+  }
+};
+
+/// Dispatches one declaration-level obligation annotation (`@law`, `@ensure`, `@invariant`, `@exhaustive`,
+/// algebraic).
+dispatch_decl_annot(
+  col: CollectorState,
+  ast: AstArena,
+  it: StringInterner,
+  annot: Annot,
+  idx: int,
+  ctx: DeclAnnotCtx,
+) -> CollectorState {
+  an = sym_str(it, annot.name);
+  if an == "law" { dispatch_law_annot(col, ast, it, annot, idx, ctx) } else if an == "ensure"
+    || an == "invariant" { dispatch_contract_annot(col, ast, it, an, annot, idx, ctx) } else if an
+    == "exhaustive" {
+    out: SurfaceEvalOutcome = match ctx.body_expr { #none -> #open, b -> check_exhaustive_expr(ast, b) };
+    w = waiver_for(ast, it, ctx.annots, "exhaustive");
+    collector_record_outcome(
+      col,
+      ctx.decl_name ++ "::exhaustive#" ++ fmt_nat(idx),
+      #exhaustive,
+      annot.span,
+      ctx.body_expr,
+      w,
+      out,
+    )
+  } else if an == "associative" || an == "commutative" || an == "idempotent" {
+    match ctx.body_expr {
+      #none -> col,
+      body -> {
+        cl: AlgebraicClaimKind = if an == "associative" { #associative } else if an == "commutative" {
+          #commutative
+        } else { #idempotent };
+        out = check_algebraic_claim(cl, ast, ctx.params, ctx.ret_ty, body, it);
+        w = waiver_for(ast, it, ctx.annots, an);
+        collector_record_outcome(
+          col,
+          ctx.decl_name ++ "::@" ++ an,
+          #algebraicClaim(cl),
+          annot.span,
+          body,
+          w,
+          out,
+        )
+      },
+    }
+  } else if an == "injective" || an == "bijective" {
+    match ctx.body_expr {
+      #none -> col,
+      body -> {
+        cl: AlgebraicClaimKind = if an == "bijective" then #bijective else #injective;
+        w0 = waiver_for(ast, it, ctx.annots, an);
+        w = match w0 { #none -> waiver_for(ast, it, ctx.annots, "injective"), s -> s };
+        collector_record_outcome(
+          col,
+          ctx.decl_name ++ "::" ++ algebraic_claim_as_str(cl),
+          #algebraicClaim(cl),
+          annot.span,
+          body,
+          w,
+          #open,
+        )
+      },
+    }
+  } else { col }
+}

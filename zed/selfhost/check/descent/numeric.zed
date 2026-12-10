@@ -1,0 +1,438 @@
+//! `domains.utvpi` relational numeric descent refutation solver (`design/05-02 §4.2`).
+//!
+//! Mirrors: crates/zed-check/src/descent/numeric.rs
+
+import check.descent.model.{DescentOrigin, SizeRel};
+
+import check.descent.numeric_expr.{AffineExpr, NumericGuard};
+
+import domains.bound.{bound_as_finite};
+
+import domains.constraint.{
+  UtvpiConstraint,
+  VarId,
+  utvpi_diff,
+  utvpi_lower,
+  utvpi_neg_sum,
+  utvpi_sum,
+  utvpi_upper,
+};
+
+import domains.interval.{Interval, iv_hi, iv_lo};
+
+import domains.utvpi.{utvpi_add, utvpi_new, utvpi_solve};
+
+import intern.interner.{SymId};
+
+/// Numeric context at one call site (parameter intervals + active guards + local defs).
+struct NumericSiteCtx {
+  param_names: [SymId],
+  param_intervals: [Interval | #none],
+  local_defs: [(SymId, AffineExpr)],
+  guards: [NumericGuard],
+}
+
+/// Solved `domains.utvpi` numeric snapshot at one call site.
+struct SolvedNumericSite {
+  var_ids: Map(int, VarId),
+  base_constraints: [UtvpiConstraint],
+  bounds: [Interval],
+  div_sources: Map(int, (SymId, int)),
+}
+
+/// Outcome of solving a path's numeric constraints via `domains.utvpi`.
+type NumericSolveOutcome = #sat(SolvedNumericSite) | #unsat | #refused;
+
+/// Returns the tightened finite lower bound of [sym] in [site], if any.
+solved_finite_lower_bound(site: SolvedNumericSite, sym: SymId) -> int | #none = match site.var_ids.get(
+  sym.raw,
+) {
+  #notFound -> #none,
+  vid -> match site.bounds[vid.id] {
+    #outOfBounds -> #none,
+    iv -> match iv_lo(iv) { #none -> #none, b -> bound_as_finite(b) },
+  },
+};
+
+/// Returns the maximum variable id referenced by [c].
+local max_var_in_constraint(c: UtvpiConstraint) -> int = match c {
+  #utvDiff(x, y, _) -> if x.id > y.id then x.id else y.id,
+  #utvSum(x, y, _) -> if x.id > y.id then x.id else y.id,
+  #utvNegSum(x, y, _) -> if x.id > y.id then x.id else y.id,
+  #utvUpper(v, _) -> v.id,
+  #utvLower(v, _) -> v.id,
+};
+
+/// Checks if `site.base_constraints ++ extra ++ [negated]` is refuted (`#utUnsat`) by `domains.utvpi`.
+solved_is_refuted(site: SolvedNumericSite, extra: [UtvpiConstraint], negated: UtvpiConstraint) -> bool {
+  all_cs = site.base_constraints ++ extra ++ [negated];
+  max_n = loop i {
+    initial .m = site.bounds.len;
+    while i < all_cs.len;
+    match all_cs[i] {
+      #outOfBounds -> {
+        break;
+      },
+      c -> {
+        v = max_var_in_constraint(c) + 1;
+        if v > m {
+          m' = v;
+        };
+      },
+    };
+  }.m;
+  built = loop i {
+    initial .s = utvpi_new(max_n);
+    initial .ok = true;
+    while i < all_cs.len && ok;
+    match all_cs[i] {
+      #outOfBounds -> {
+        break;
+      },
+      c -> match utvpi_add(s, c) {
+        #utAddOk(s2) -> {
+          s' = s2;
+        },
+        #utAddErr(_) -> {
+          ok' = false;
+        },
+      },
+    };
+  };
+  if !built.ok { false } else {
+    match utvpi_solve(built.s) { #utSol(sol) -> sol is #utUnsat, #utRefused(_) -> false }
+  }
+}
+
+/// Encodes `dst == expr` into UTVPI constraints when [expr] is constant or `var + offset`.
+solved_encode_single_var_eq(site: SolvedNumericSite, dst: VarId, expr: AffineExpr) -> [UtvpiConstraint]
+  | #none = match expr {
+  #const(c) -> [utvpi_lower(dst, c), utvpi_upper(dst, c)],
+  #varOffset(v) -> match site.var_ids.get(v.var.raw) {
+    #notFound -> #none,
+    sv -> [utvpi_diff(dst, sv, v.offset), utvpi_diff(sv, dst, -v.offset)],
+  },
+  _ -> #none,
+};
+
+/// Returns an upper bound on `a - b` (`0` or `-1`) if proved by refutation.
+solved_diff_upper(site: SolvedNumericSite, a: VarId, b: VarId) -> int | #none = if a.id == b.id {
+  0
+} else if solved_is_refuted(site, [], utvpi_diff(b, a, 0)) { -1 } else if solved_is_refuted(
+  site,
+  [],
+  utvpi_diff(b, a, -1),
+) { 0 } else { #none };
+
+/// Proves division descent `src div divisor < param` when `src <= param` and `src >= 1`.
+solved_prove_div_relation(
+  site: SolvedNumericSite,
+  param_var: VarId,
+  src_sym: SymId,
+  divisor: int,
+  dst_lo_param: int | #none,
+) -> (SizeRel, DescentOrigin) | #none {
+  bad_floor = match dst_lo_param { #none -> false, fl -> fl > 0 };
+  if bad_floor { #none } else {
+    match site.var_ids.get(src_sym.raw) {
+      #notFound -> #none,
+      sv -> {
+        le_p = sv.id == param_var.id || solved_is_refuted(site, [], utvpi_diff(param_var, sv, -1));
+        if !le_p { #none } else {
+          match solved_finite_lower_bound(site, src_sym) {
+            #none -> #none,
+            lo -> if lo >= 1 { (#strict, #numericDiv(divisor)) } else if lo >= 0 {
+              (#weak, #numericDiv(divisor))
+            } else { #none },
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Proves whether [arg_expr] is strictly or weakly below [param_sym].
+solved_prove_param_relation(
+  site: SolvedNumericSite,
+  param_sym: SymId,
+  arg_expr: AffineExpr,
+  dst_lo_param: int | #none,
+) -> (SizeRel, DescentOrigin) | #none {
+  match solved_finite_lower_bound(site, param_sym) {
+    #none -> #none,
+    _ -> match site.var_ids.get(param_sym.raw) {
+      #notFound -> #none,
+      pv -> match arg_expr {
+        #intDiv(d) -> solved_prove_div_relation(site, pv, d.var, d.divisor, dst_lo_param),
+        #varOffset(vo) -> if vo.offset == 0 && site.div_sources.contains(vo.var.raw) {
+          ds = site.div_sources.get(vo.var.raw) else #notFound -> (vo.var, 2);
+          solved_prove_div_relation(site, pv, ds[0], ds[1], dst_lo_param)
+        } else {
+          av = VarId(id: site.bounds.len);
+          match solved_encode_single_var_eq(site, av, arg_expr) {
+            #none -> #none,
+            extra -> {
+              floor_ok = match dst_lo_param {
+                #none -> true,
+                fl -> solved_is_refuted(site, extra, utvpi_upper(av, fl - 1)),
+              };
+              if !floor_ok { #none } else if solved_is_refuted(site, extra, utvpi_diff(pv, av, 0)) {
+                (#strict, #numericDiff)
+              } else if solved_is_refuted(site, extra, utvpi_diff(pv, av, -1)) {
+                (#weak, #numericDiff)
+              } else { #none }
+            },
+          }
+        },
+        _ -> {
+          av = VarId(id: site.bounds.len);
+          match solved_encode_single_var_eq(site, av, arg_expr) {
+            #none -> #none,
+            extra -> {
+              floor_ok = match dst_lo_param {
+                #none -> true,
+                fl -> solved_is_refuted(site, extra, utvpi_upper(av, fl - 1)),
+              };
+              if !floor_ok { #none } else if solved_is_refuted(site, extra, utvpi_diff(pv, av, 0)) {
+                (#strict, #numericDiff)
+              } else if solved_is_refuted(site, extra, utvpi_diff(pv, av, -1)) {
+                (#weak, #numericDiff)
+              } else { #none }
+            },
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Encodes active path guards into UTVPI constraints and `!=` boundary checks.
+local encode_path_guards(guards: [NumericGuard], vids: Map(int, VarId), cs0: [UtvpiConstraint]) -> (
+  [UtvpiConstraint],
+  [(VarId, int)],
+) {
+  g_st = loop i {
+    initial .cs = cs0;
+    initial .nes: [(VarId, int)] = [];
+    while i < guards.len;
+    (cs', nes') = match guards[i] {
+      #outOfBounds -> (cs, nes),
+      g -> match g {
+        #lower(vg) -> match vids.get(vg.var.raw) {
+          #notFound -> (cs, nes),
+          vid -> (cs.push(utvpi_lower(vid, vg.bound)), nes),
+        },
+        #upper(vg) -> match vids.get(vg.var.raw) {
+          #notFound -> (cs, nes),
+          vid -> (cs.push(utvpi_upper(vid, vg.bound)), nes),
+        },
+        #neConst(vg) -> match vids.get(vg.var.raw) {
+          #notFound -> (cs, nes),
+          vid -> (cs, nes.push((vid, vg.bound))),
+        },
+        #diff(pg) -> match vids.get(pg.lhs.raw) {
+          #notFound -> (cs, nes),
+          lv -> match vids.get(pg.rhs.raw) {
+            #notFound -> (cs, nes),
+            rv -> (cs.push(utvpi_diff(lv, rv, pg.bound)), nes),
+          },
+        },
+        #sumUpper(pg) -> match vids.get(pg.lhs.raw) {
+          #notFound -> (cs, nes),
+          lv -> match vids.get(pg.rhs.raw) {
+            #notFound -> (cs, nes),
+            rv -> (cs.push(utvpi_sum(lv, rv, pg.bound)), nes),
+          },
+        },
+        #sumLower(pg) -> match vids.get(pg.lhs.raw) {
+          #notFound -> (cs, nes),
+          lv -> match vids.get(pg.rhs.raw) {
+            #notFound -> (cs, nes),
+            rv -> (cs.push(utvpi_neg_sum(lv, rv, pg.bound)), nes),
+          },
+        },
+      },
+    };
+  };
+  (g_st.cs, g_st.nes)
+}
+
+/// Encodes parameter intervals, local affine defs, and path guards into UTVPI constraints.
+local encode_numeric_ctx(ctx: NumericSiteCtx) -> (
+  Map(int, VarId),
+  [UtvpiConstraint],
+  [(VarId, int)],
+  Map(int, (SymId, int)),
+  int,
+) {
+  p_st = loop i {
+    initial .vids: Map(int, VarId) = Map();
+    initial .cs: [UtvpiConstraint] = [];
+    initial .next_id = 0;
+    while i < ctx.param_names.len;
+    sym = ctx.param_names[i] else #outOfBounds -> SymId(raw: 0);
+    vid = VarId(id: next_id);
+    vids' = vids.set(sym.raw, vid);
+    next_id' = next_id + 1;
+    cs' = match ctx.param_intervals[i] {
+      #outOfBounds -> cs,
+      #none -> cs,
+      iv -> {
+        c1 = match iv_lo(iv) {
+          #none -> cs,
+          b -> match bound_as_finite(b) { #none -> cs, lo -> cs.push(utvpi_lower(vid, lo)) },
+        };
+        match iv_hi(iv) {
+          #none -> c1,
+          b -> match bound_as_finite(b) { #none -> c1, hi -> c1.push(utvpi_upper(vid, hi)) },
+        }
+      },
+    };
+  };
+  l_st = loop i {
+    initial .vids = p_st.vids;
+    initial .cs = p_st.cs;
+    initial .divs: Map(int, (SymId, int)) = Map();
+    initial .next_id = p_st.next_id;
+    while i < ctx.local_defs.len;
+    match ctx.local_defs[i] {
+      #outOfBounds -> {
+        break;
+      },
+      ld -> {
+        sym = ld[0];
+        vid = match vids.get(sym.raw) {
+          #notFound -> {
+            v = VarId(id: next_id);
+            vids' = vids.set(sym.raw, v);
+            next_id' = next_id + 1;
+            v
+          },
+          v -> v,
+        };
+        (cs', divs') = match ld[1] {
+          #const(c) -> (cs.push(utvpi_lower(vid, c)).push(utvpi_upper(vid, c)), divs),
+          #varOffset(vo) -> match vids.get(vo.var.raw) {
+            #notFound -> (cs, divs),
+            sv -> (cs.push(utvpi_diff(vid, sv, vo.offset)).push(utvpi_diff(sv, vid, -vo.offset)), divs),
+          },
+          #intDiv(dv) -> (cs, divs.set(sym.raw, (dv.var, dv.divisor))),
+          _ -> (cs, divs),
+        };
+      },
+    };
+  };
+  gp = encode_path_guards(ctx.guards, l_st.vids, l_st.cs);
+  (l_st.vids, gp[0], gp[1], l_st.divs, l_st.next_id)
+}
+
+/// Tightens `x != val` boundary endpoints against solved bounds [bnds].
+local tighten_ne_bounds(nes: [(VarId, int)], bnds: [Interval], cs: [UtvpiConstraint]) -> (
+  [UtvpiConstraint],
+  bool,
+) {
+  tight = loop k {
+    initial .c2 = cs;
+    initial .added = false;
+    while k < nes.len;
+    match nes[k] {
+      #outOfBounds -> {
+        break;
+      },
+      ne -> {
+        iv = bnds[ne[0].id];
+        if !(iv is #outOfBounds) {
+          lo_eq = match iv_lo(iv) {
+            #none -> false,
+            b -> match bound_as_finite(b) { #none -> false, v -> v == ne[1] },
+          };
+          hi_eq = match iv_hi(iv) {
+            #none -> false,
+            b -> match bound_as_finite(b) { #none -> false, v -> v == ne[1] },
+          };
+          if lo_eq {
+            c2' = c2.push(utvpi_lower(ne[0], ne[1] + 1));
+            added' = true;
+          } else if hi_eq {
+            c2' = c2.push(utvpi_upper(ne[0], ne[1] - 1));
+            added' = true;
+          };
+        };
+      },
+    };
+  };
+  (tight.c2, tight.added)
+}
+
+/// Solves parameter intervals, local affine defs, and path guards via `domains.utvpi`.
+solve_numeric_site(ctx: NumericSiteCtx) -> NumericSolveOutcome {
+  enc = encode_numeric_ctx(ctx);
+  vc = enc[4];
+  if vc == 0 {
+    #sat(SolvedNumericSite(var_ids: enc[0], base_constraints: enc[1], bounds: [], div_sources: enc[3]))
+  } else {
+    sol_st = loop iter {
+      initial .cs = enc[1];
+      initial .bounds: [Interval] = [];
+      initial .status: #running | #done | #unsat | #refused = #running;
+      while iter <= 3 && status is #running;
+      add_st = loop j {
+        initial .s = utvpi_new(vc);
+        initial .ok = true;
+        while j < cs.len && ok;
+        match cs[j] {
+          #outOfBounds -> {
+            break;
+          },
+          c -> match utvpi_add(s, c) {
+            #utAddOk(s2) -> {
+              s' = s2;
+            },
+            #utAddErr(_) -> {
+              ok' = false;
+            },
+          },
+        };
+      };
+      if !add_st.ok {
+        status' = #refused;
+      } else {
+        match utvpi_solve(add_st.s) {
+          #utRefused(_) -> {
+            status' = #refused;
+          },
+          #utSol(sol) -> match sol {
+            #utUnsat -> {
+              status' = #unsat;
+            },
+            #utSat(bnds, _) -> {
+              bounds' = bnds;
+              if iter == 3 {
+                status' = #done;
+              } else {
+                t = tighten_ne_bounds(enc[2], bnds, cs);
+                if !t[1] {
+                  status' = #done;
+                } else {
+                  cs' = t[0];
+                };
+              };
+            },
+          },
+        };
+      };
+    };
+    match sol_st.status {
+      #unsat -> #unsat,
+      #refused -> #refused,
+      _ -> #sat(
+        SolvedNumericSite(
+          var_ids: enc[0],
+          base_constraints: sol_st.cs,
+          bounds: sol_st.bounds,
+          div_sources: enc[3],
+        ),
+      ),
+    }
+  }
+}

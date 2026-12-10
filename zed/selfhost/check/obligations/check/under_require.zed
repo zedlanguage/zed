@@ -1,0 +1,72 @@
+//! Interval proofs of `@ensure` goals under `@require` parameter refinements.
+//!
+//! Mirrors: crates/zed-check/src/obligations/check/under_require.rs
+
+import syntax.ast.expr_ops.{Param};
+
+import check.contracts.require.{integer_domain, require_bound, require_predicate};
+
+import check.obligations.surface_poly.{ast_to_poly_with_vars};
+
+import check.obligations.surface_poly_cmp.{build_param_intervals, check_interval_cmp};
+
+import domains.interval.{iv_meet};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{ExprId};
+
+/// Proves [goal] under the interval intersection of parameter domains and `@require` bounds in [annots].
+under_require_proves(
+  ast: AstArena,
+  it: StringInterner,
+  params: [Param],
+  annots: [Annot],
+  goal: ExprId,
+) -> bool = match arena_expr(ast, goal) {
+  #binary(b) -> {
+    ivs0 = build_param_intervals(ast, params, it);
+    ivs = loop i {
+      initial .m = ivs0;
+      while i < annots.len;
+      m' = match annots[i] {
+        #outOfBounds -> m,
+        a -> if match interner_resolve(it, a.name) { "require" -> true, _ -> false } {
+          match require_predicate(a) {
+            #none -> m,
+            pe -> match require_bound(ast, it, pe) {
+              #none -> m,
+              bnd -> match m.get(bnd[0].raw) {
+                #notFound -> m,
+                prev -> m.set(bnd[0].raw, iv_meet(prev, bnd[1])),
+              },
+            },
+          }
+        } else { m },
+      };
+    }.m;
+    ints = loop i {
+      initial .m: Map(int, bool) = Map();
+      while i < params.len;
+      m' = match params[i] {
+        #outOfBounds -> m,
+        p -> match p.ty {
+          #none -> m,
+          tid -> match integer_domain(ast, it, tid) { #none -> m, _ -> m.set(p.name.raw, true) },
+        },
+      };
+    }.m;
+    match ast_to_poly_with_vars(ast, b.lhs, it, ints) {
+      #none -> false,
+      pl -> match ast_to_poly_with_vars(ast, b.rhs, it, ints) {
+        #none -> false,
+        pr -> check_interval_cmp(b.op, pl, pr, ivs),
+      },
+    }
+  },
+  _ -> false,
+};

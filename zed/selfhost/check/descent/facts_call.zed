@@ -1,0 +1,425 @@
+//! Intra-SCC call-site edge extraction, explicit `@measure` validation, and local-fn cycles.
+//!
+//! Mirrors: crates/zed-check/src/descent/facts_call.rs
+
+import syntax.ast.expr_ops.{CallArg};
+
+import check.descent.facts_pat.{
+  SlotArg,
+  SubtermFact,
+  extract_param_interval,
+  is_structural_descent_type,
+  map_call_args_to_slots,
+};
+
+import check.descent.model.{DescentFnSig, DescentOrigin, SizeChangeEdge, SizeChangeGraph, SizeRel};
+
+import check.descent.numeric.{
+  NumericSiteCtx,
+  NumericSolveOutcome,
+  SolvedNumericSite,
+  solve_numeric_site,
+  solved_finite_lower_bound,
+  solved_prove_param_relation,
+};
+
+import check.descent.numeric_expr.{
+  AffineExpr,
+  AffineVarOffset,
+  NumericGuard,
+  extract_affine_expr,
+  substitute_affine,
+};
+
+import check.descent.numeric_measure.{solved_verify_measure};
+
+import domains.bound.{bound_as_finite};
+
+import domains.interval.{Interval, iv_lo};
+
+import ds.graph.{digraph_from_edges};
+
+import ds.id.{NodeId};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Checks whether [syms] contains symbol [target].
+local syms_contains(syms: [SymId], target: SymId) -> bool = loop i {
+  initial .f = false;
+  while i < syms.len && !f;
+  if (syms[i] else #outOfBounds -> SymId(raw: -1)).raw == target.raw {
+    f' = true;
+  };
+}.f;
+
+/// Checks if [g] mentions any shadowed symbol in [syms].
+guard_mentions_any(g: NumericGuard, syms: [SymId]) -> bool = if syms.len == 0 { false } else {
+  match g {
+    #lower(vg) -> syms_contains(syms, vg.var),
+    #upper(vg) -> syms_contains(syms, vg.var),
+    #neConst(vg) -> syms_contains(syms, vg.var),
+    #diff(pg) -> syms_contains(syms, pg.lhs) || syms_contains(syms, pg.rhs),
+    #sumUpper(pg) -> syms_contains(syms, pg.lhs) || syms_contains(syms, pg.rhs),
+    #sumLower(pg) -> syms_contains(syms, pg.lhs) || syms_contains(syms, pg.rhs),
+  }
+};
+
+/// Checks if [a] mentions any shadowed symbol in [syms].
+affine_mentions_any(a: AffineExpr, syms: [SymId]) -> bool = if syms.len == 0 { false } else {
+  match a {
+    #const(_) -> false,
+    #varOffset(v) -> syms_contains(syms, v.var),
+    #negVarOffset(v) -> syms_contains(syms, v.var),
+    #intDiv(v) -> syms_contains(syms, v.var),
+    #diffVars(d) -> syms_contains(syms, d.lhs) || syms_contains(syms, d.rhs),
+    #sumVars(s) -> syms_contains(syms, s.lhs) || syms_contains(syms, s.rhs),
+  }
+};
+
+/// Strictly iterative field-chain provenance lookup returning [SubtermFact] for [eid].
+expr_subterm_fact(
+  ast: AstArena,
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  subterms: Map(int, SubtermFact),
+  eid: ExprId,
+) -> SubtermFact | #none = loop {
+  initial cur = eid;
+  initial stepped = false;
+  initial .out: SubtermFact | #none = #none;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #name(sym) -> {
+      done' = true;
+      out' = match subterms.get(sym.raw) {
+        #notFound -> out,
+        base -> SubtermFact(param_index: base.param_index, strict: base.strict || stepped),
+      };
+    },
+    #field(f) -> {
+      ok = match expr_types.get(f.receiver) {
+        #notFound -> true,
+        ty -> is_structural_descent_type(arena, ty),
+      };
+      if !ok {
+        done' = true;
+      } else {
+        stepped' = true;
+        cur' = f.receiver;
+      };
+    },
+    #safeField(f) -> {
+      ok = match expr_types.get(f.receiver) {
+        #notFound -> true,
+        ty -> is_structural_descent_type(arena, ty),
+      };
+      if !ok {
+        done' = true;
+      } else {
+        stepped' = true;
+        cur' = f.receiver;
+      };
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.out;
+
+/// Detects any direct or mutual recursion cycle among block-local functions (`O(V + E)`).
+detect_local_fn_cycle(defs: [int], edges: [(int, int)]) -> int | #none {
+  if edges.len == 0 { #none } else {
+    self_hit = loop i {
+      initial .found: int | #none = #none;
+      while i < edges.len && found is #none;
+      match edges[i] {
+        #outOfBounds -> {
+          break;
+        },
+        e -> if e[0] == e[1] {
+          found' = e[0];
+        },
+      };
+    }.found;
+    match self_hit {
+      #none -> {
+        idx_of = loop i {
+          initial .m: Map(int, int) = Map();
+          while i < defs.len;
+          m' = m.set(defs[i] else #outOfBounds -> -1, i);
+        }.m;
+        es = loop i {
+          initial .a: [(NodeId, NodeId)] = [];
+          while i < edges.len;
+          a' = match edges[i] {
+            #outOfBounds -> a,
+            e -> match idx_of.get(e[0]) {
+              #notFound -> a,
+              ui -> match idx_of.get(e[1]) {
+                #notFound -> a,
+                vi -> a.push((NodeId(raw: ui), NodeId(raw: vi))),
+              },
+            },
+          };
+        }.a;
+        scc = tarjan_scc(digraph_from_edges(defs.len, es));
+        loop ci {
+          initial .hit: int | #none = #none;
+          while ci < scc.components.len && hit is #none;
+          comp: [NodeId] = scc.components[ci] else #outOfBounds -> [];
+          if comp.len > 1 {
+            c0 = (comp[0] else #outOfBounds -> NodeId(raw: 0)).raw;
+            hit' = defs[c0] else #outOfBounds -> #none;
+          };
+        }.hit
+      },
+      d -> d,
+    }
+  }
+}
+
+/// Output of analyzing one intra-SCC recursive call site.
+struct IntraCallCheckOut {
+  graph: SizeChangeGraph | #none,
+  lower_bounds: Map(int, int),
+  measure_origin: DescentOrigin | #none,
+  measure_failed: bool,
+}
+
+/// Collects numeric descent edges for destination slot [dst] under solved context [solved].
+local collect_slot_numeric_edges(
+  arena: TypeArena,
+  callee_sig: DescentFnSig,
+  param_names: [SymId],
+  shadowed_syms: [SymId],
+  solved: SolvedNumericSite,
+  aff: AffineExpr,
+  dst: int,
+  edges0: [SizeChangeEdge],
+  arg_affs0: Map(int, AffineExpr),
+  lbs0: Map(int, int),
+) -> ([SizeChangeEdge], Map(int, AffineExpr), Map(int, int)) {
+  d_pair: (Map(int, AffineExpr), int | #none) = match callee_sig.params[dst] {
+    #outOfBounds -> (arg_affs0, #none),
+    dp -> {
+      lo: int | #none = match extract_param_interval(arena, dp.ty) {
+        #none -> #none,
+        iv -> match iv_lo(iv) { #none -> #none, b -> bound_as_finite(b) },
+      };
+      (arg_affs0.set(dp.name.raw, aff), lo)
+    },
+  };
+  st = loop si {
+    initial .e2 = edges0;
+    initial .l2 = lbs0;
+    while si < param_names.len;
+    ssym = param_names[si] else #outOfBounds -> SymId(raw: 0);
+    if !syms_contains(shadowed_syms, ssym) {
+      rel_o = solved_prove_param_relation(solved, ssym, aff, d_pair[1]);
+      if !(rel_o is #none) {
+        e2' = e2.push(SizeChangeEdge(src_param: si, dst_param: dst, rel: rel_o[0], origin: rel_o[1]));
+        l2' = match solved_finite_lower_bound(solved, ssym) { #none -> l2, lo -> l2.set(si, lo) };
+      };
+    };
+  };
+  (st.e2, d_pair[0], st.l2)
+}
+
+/// Checks explicit `@measure` descent for one call site using [arg_affs].
+local check_call_measure_opt(
+  solved_opt: SolvedNumericSite | #none,
+  shadowed_syms: [SymId],
+  explicit_measure: AffineExpr | #none,
+  callee_measure: AffineExpr | #none,
+  arg_affs: Map(int, AffineExpr),
+) -> (DescentOrigin | #none, bool) = match explicit_measure {
+  #none -> (#none, false),
+  mb -> match solved_opt {
+    #none -> (#none, true),
+    solved -> match callee_measure {
+      #none -> (#none, true),
+      cm -> if affine_mentions_any(mb, shadowed_syms) { (#none, true) } else {
+        match substitute_affine(cm, arg_affs) {
+          #none -> (#none, true),
+          after -> match solved_verify_measure(solved, mb, after) {
+            #none -> (#none, true),
+            orig -> (orig, false),
+          },
+        }
+      },
+    },
+  },
+};
+
+/// Solves the numeric path context for one intra-SCC call site.
+local solve_call_site(
+  param_names: [SymId],
+  param_intervals: [Interval | #none],
+  local_defs: [(SymId, AffineExpr)],
+  guards: [NumericGuard],
+  shadowed_syms: [SymId],
+) -> NumericSolveOutcome {
+  act_g = loop i {
+    initial .a: [NumericGuard] = [];
+    while i < guards.len;
+    a' = match guards[i] {
+      #outOfBounds -> a,
+      g -> if !guard_mentions_any(g, shadowed_syms) then a.push(g) else a,
+    };
+  }.a;
+  act_l = loop i {
+    initial .a: [(SymId, AffineExpr)] = [];
+    while i < local_defs.len;
+    match local_defs[i] {
+      #outOfBounds -> {
+        break;
+      },
+      ld -> if !syms_contains(shadowed_syms, ld[0]) && !affine_mentions_any(ld[1], shadowed_syms) {
+        a' = a.push(ld);
+      },
+    };
+  }.a;
+  solve_numeric_site(NumericSiteCtx(param_names:, param_intervals:, local_defs: act_l, guards: act_g))
+}
+
+/// Extracts structural + numeric edges for all mapped call slots.
+local extract_mapped_edges(
+  ast: AstArena,
+  it: StringInterner,
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  callee_sig: DescentFnSig,
+  param_names: [SymId],
+  subterms: Map(int, SubtermFact),
+  shadowed_syms: [SymId],
+  solved_opt: SolvedNumericSite | #none,
+  mapped: [SlotArg | #none],
+) -> ([SizeChangeEdge], Map(int, AffineExpr), Map(int, int)) {
+  st = loop dst {
+    initial .edges: [SizeChangeEdge] = [];
+    initial .arg_affs: Map(int, AffineExpr) = Map();
+    initial .lbs: Map(int, int) = Map();
+    while dst < mapped.len;
+    aval = mapped[dst];
+    if !(aval is #outOfBounds) && !(aval is #none) {
+      sub_opt: SubtermFact | #none = match aval {
+        #expr(e) -> expr_subterm_fact(ast, arena, expr_types, subterms, e),
+        #punned(sym) -> subterms.get(sym.raw) else #notFound -> #none,
+      };
+      e1 = match sub_opt {
+        #none -> edges,
+        sf -> edges.push(
+          SizeChangeEdge(
+            src_param: sf.param_index,
+            dst_param: dst,
+            rel: if sf.strict then #strict else #weak,
+            origin: #structuralSubterm,
+          ),
+        ),
+      };
+      aff_opt: AffineExpr | #none = match aval {
+        #expr(e) -> extract_affine_expr(ast, it, e),
+        #punned(sym) -> #varOffset(AffineVarOffset(var: sym, offset: 0)),
+      };
+      match solved_opt {
+        #none -> {
+          edges' = e1;
+        },
+        solved -> match aff_opt {
+          #none -> {
+            edges' = e1;
+          },
+          aff -> if affine_mentions_any(aff, shadowed_syms) {
+            edges' = e1;
+          } else {
+            r = collect_slot_numeric_edges(
+              arena,
+              callee_sig,
+              param_names,
+              shadowed_syms,
+              solved,
+              aff,
+              dst,
+              e1,
+              arg_affs,
+              lbs,
+            );
+            edges' = r[0];
+            arg_affs' = r[1];
+            lbs' = r[2];
+          },
+        },
+      };
+    };
+  };
+  (st.edges, st.arg_affs, st.lbs)
+}
+
+/// Extracts BKN07 size-change edges and verifies explicit `@measure` at one intra-SCC call site.
+extract_intra_scc_call(
+  ast: AstArena,
+  it: StringInterner,
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  caller_def: int,
+  callee_sig: DescentFnSig,
+  param_names: [SymId],
+  param_intervals: [Interval | #none],
+  local_defs: [(SymId, AffineExpr)],
+  guards: [NumericGuard],
+  subterms: Map(int, SubtermFact),
+  shadowed_syms: [SymId],
+  explicit_measure: AffineExpr | #none,
+  callee_measure: AffineExpr | #none,
+  call_eid: ExprId,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  in_tail: bool,
+) -> IntraCallCheckOut {
+  mapped = map_call_args_to_slots(callee_sig, receiver, args);
+  match solve_call_site(param_names, param_intervals, local_defs, guards, shadowed_syms) {
+    #unsat -> IntraCallCheckOut(
+      graph: #none,
+      lower_bounds: Map(),
+      measure_origin: #none,
+      measure_failed: false,
+    ),
+    outcome -> {
+      solved_opt: SolvedNumericSite | #none = match outcome { #sat(s) -> s, _ -> #none };
+      me = extract_mapped_edges(
+        ast,
+        it,
+        arena,
+        expr_types,
+        callee_sig,
+        param_names,
+        subterms,
+        shadowed_syms,
+        solved_opt,
+        mapped,
+      );
+      m_res = check_call_measure_opt(solved_opt, shadowed_syms, explicit_measure, callee_measure, me[1]);
+      sp = match arena_expr_span(ast, call_eid) { #none -> span_synthetic(), s -> s };
+      g = SizeChangeGraph(
+        call_expr: call_eid,
+        caller: caller_def,
+        callee: callee_sig.def_id,
+        span: sp,
+        edges: me[0],
+        is_tail_call: in_tail,
+      );
+      IntraCallCheckOut(graph: g, lower_bounds: me[2], measure_origin: m_res[0], measure_failed: m_res[1])
+    },
+  }
+}

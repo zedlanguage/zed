@@ -1,0 +1,303 @@
+//! Arc-consistency pruning and cycle-filtering helpers backing `check.descent.bkn07`.
+//!
+//! Mirrors: crates/zed-check/src/descent/bkn07.rs
+
+import check.descent.model.{DescentOrigin, SizeChangeGraph, SizeRel};
+
+import ds.graph.{digraph_from_edges};
+
+import ds.id.{NodeId, fill_bools, set_bool};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{SymId};
+
+/// Homogeneous well-founded order domain required across a single BKN07 level.
+type EdgeDomain = #structural | #numeric;
+
+/// Parameter signature metadata for one member function of a recursive SCC.
+struct SccFnParams { def_id: int, param_names: [SymId] }
+
+/// Maps [origin] to its homogeneous [EdgeDomain].
+bkn_edge_domain(origin: DescentOrigin) -> EdgeDomain | #none = match origin {
+  #structuralSubterm -> #structural,
+  #numericDiff -> #numeric,
+  #numericDiv(_) -> #numeric,
+  #explicitMeasure -> #none,
+};
+
+/// Returns the strongest relation (`#strict` preferred over `#weak`) between `(src, dst)` in [dom].
+bkn_edge_rel(g: SizeChangeGraph, src: int, dst: int, dom: EdgeDomain) -> SizeRel | #none = loop i {
+  initial .out: SizeRel | #none = #none;
+  initial done = false;
+  while i < g.edges.len && !done;
+  match g.edges[i] {
+    #outOfBounds -> {
+      break;
+    },
+    e -> if e.src_param == src
+      && e.dst_param == dst
+      && match bkn_edge_domain(e.origin) { #none -> false, ed -> ed == dom } {
+      if e.rel is #strict {
+        out' = #strict;
+        done' = true;
+      } else {
+        out' = #weak;
+      };
+    },
+  };
+}.out;
+
+/// Checks if integer list [xs] contains [val].
+bkn_contains_int(xs: [int], val: int) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  if (xs[i] else #outOfBounds -> -1) == val {
+    found' = true;
+  };
+}.found;
+
+/// Updates `cands[idx]` at `RC=1` in-place.
+bkn_set_cands(cands: [[int]], idx: int, val: [int]) -> [[int]] = if idx >= 0 && idx < cands.len {
+  cands.set(idx, val) else #outOfBounds -> []
+} else { cands };
+
+/// Retains call-site indices in [active] lying inside a directed cycle (`ds.scc::tarjan_scc`).
+bkn_filter_cyclic_calls(
+  node_count: int,
+  def_to_local: Map(int, int),
+  graphs: [SizeChangeGraph],
+  active: [int],
+) -> [int] {
+  if active.len == 0 { [] } else {
+    built = loop i {
+      initial .es: [(NodeId, NodeId)] = [];
+      initial .sl = fill_bools(node_count, false);
+      while i < active.len;
+      idx = active[i] else #outOfBounds -> 0;
+      g = graphs[idx];
+      if !(g is #outOfBounds) {
+        u = def_to_local.get(g.caller) else #notFound -> 0;
+        v = def_to_local.get(g.callee) else #notFound -> 0;
+        es' = es.push((NodeId(raw: u), NodeId(raw: v)));
+        if u == v {
+          sl' = set_bool(sl, u, true);
+        };
+      };
+    };
+    g_di = digraph_from_edges(node_count, built.es);
+    scc = tarjan_scc(g_di);
+    csizes = loop i {
+      initial .cs: [int] = [];
+      while i < scc.components.len;
+      cs' = cs.push((scc.components[i] else #outOfBounds -> []).len);
+    }.cs;
+    loop i {
+      initial .out: [int] = [];
+      while i < active.len;
+      idx = active[i] else #outOfBounds -> 0;
+      out' = match graphs[idx] {
+        #outOfBounds -> out,
+        g -> {
+          u = def_to_local.get(g.caller) else #notFound -> 0;
+          v = def_to_local.get(g.callee) else #notFound -> 0;
+          cu = scc.component_of[u] else #outOfBounds -> -1;
+          cv = scc.component_of[v] else #outOfBounds -> -2;
+          in_cyc = (csizes[cu] else #outOfBounds -> 0) > 1 || (built.sl[u] else #outOfBounds -> false);
+          if cu == cv && in_cyc then out.push(idx) else out
+        },
+      };
+    }.out
+  }
+}
+
+/// Verifies a candidate assignment `assign[u] = param_idx` under [dom].
+bkn_verify_assignment(
+  assign: [int],
+  dom: EdgeDomain,
+  def_to_local: Map(int, int),
+  graphs: [SizeChangeGraph],
+  active: [int],
+) -> [int] | #none {
+  st = loop i {
+    initial .strict_calls: [int] = [];
+    initial .ok = true;
+    while i < active.len && ok;
+    idx = active[i] else #outOfBounds -> 0;
+    match graphs[idx] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      g -> {
+        p = assign[def_to_local.get(g.caller) else #notFound -> 0] else #outOfBounds -> -1;
+        q = assign[def_to_local.get(g.callee) else #notFound -> 0] else #outOfBounds -> -1;
+        if p < 0 || q < 0 {
+          ok' = false;
+        } else {
+          (ok', strict_calls') = match bkn_edge_rel(g, p, q, dom) {
+            #none -> (false, strict_calls),
+            #strict -> (ok, strict_calls.push(idx)),
+            #weak -> (ok, strict_calls),
+          };
+        };
+      },
+    };
+  };
+  if st.ok && st.strict_calls.len > 0 then st.strict_calls else #none
+}
+
+/// Filters candidate list [cu] against [cv] across edges of [g] under [dom].
+local filter_dir(g: SizeChangeGraph, dom: EdgeDomain, xs: [int], ys: [int], fwd: bool) -> [int] = loop j {
+  initial .a: [int] = [];
+  while j < xs.len;
+  x = xs[j] else #outOfBounds -> -1;
+  hit = loop k {
+    initial .f = false;
+    while k < g.edges.len && !f;
+    match g.edges[k] {
+      #outOfBounds -> {
+        break;
+      },
+      e -> {
+        src_ok = if fwd then e.src_param == x else e.dst_param == x;
+        dst_v = if fwd then e.dst_param else e.src_param;
+        dom_ok = match bkn_edge_domain(e.origin) { #none -> false, ed -> ed == dom };
+        if src_ok && dom_ok && bkn_contains_int(ys, dst_v) {
+          f' = true;
+        };
+      },
+    };
+  }.f;
+  if hit {
+    a' = a.push(x);
+  };
+}.a;
+
+/// One pass of arc-consistency pruning across [active] call edges under [dom].
+local prune_pass(
+  cands: [[int]],
+  active_fns: [bool],
+  dom: EdgeDomain,
+  def_to_local: Map(int, int),
+  graphs: [SizeChangeGraph],
+  active: [int],
+) -> ([[int]], bool, bool) {
+  step = loop i {
+    initial .cs = cands;
+    initial .chg = false;
+    initial .ok2 = true;
+    while i < active.len && ok2;
+    idx = active[i] else #outOfBounds -> 0;
+    g = graphs[idx];
+    if !(g is #outOfBounds) {
+      u = def_to_local.get(g.caller) else #notFound -> 0;
+      v = def_to_local.get(g.callee) else #notFound -> 0;
+      cu: [int] = cs[u] else #outOfBounds -> [];
+      cv: [int] = cs[v] else #outOfBounds -> [];
+      cu2 = filter_dir(g, dom, cu, cv, true);
+      cs1 = bkn_set_cands(cs, u, cu2);
+      cv_cur: [int] = cs1[v] else #outOfBounds -> [];
+      cv2 = filter_dir(g, dom, cv_cur, cu2, false);
+      cs2 = bkn_set_cands(cs1, v, cv2);
+      if cu2.len < cu.len || cv2.len < cv_cur.len {
+        chg' = true;
+      };
+      u_bad = (active_fns[u] else #outOfBounds -> false) && cu2.len == 0;
+      v_bad = (active_fns[v] else #outOfBounds -> false) && cv2.len == 0;
+      if u_bad || v_bad {
+        ok2' = false;
+      };
+      cs' = cs2;
+    };
+  };
+  (step.cs, step.chg, step.ok2)
+}
+
+/// Fixed-point arc-consistency pruning across [active] call edges under [dom].
+bkn_arc_prune(
+  cands0: [[int]],
+  active_fns: [bool],
+  dom: EdgeDomain,
+  def_to_local: Map(int, int),
+  graphs: [SizeChangeGraph],
+  active: [int],
+) -> [[int]] | #none {
+  st = loop {
+    initial .cands = cands0;
+    initial .ok = true;
+    initial .done = false;
+    while ok && !done;
+    res = prune_pass(cands, active_fns, dom, def_to_local, graphs, active);
+    cands' = res[0];
+    ok' = res[2];
+    if !res[1] {
+      done' = true;
+    };
+  };
+  if st.ok then st.cands else #none
+}
+
+/// Propagates from one strict seed edge `(u, sp) -> (v, dp)` under [dom].
+bkn_propagate_from_seed(
+  members: [SccFnParams],
+  active_fns: [bool],
+  dom: EdgeDomain,
+  def_to_local: Map(int, int),
+  graphs: [SizeChangeGraph],
+  active: [int],
+  u: int,
+  sp: int,
+  v: int,
+  dp: int,
+) -> ([int], [int]) | #none {
+  c0 = loop i {
+    initial .cs: [[int]] = [];
+    while i < members.len;
+    row = if active_fns[i] else #outOfBounds -> false {
+      pn = match members[i] { #outOfBounds -> 0, m -> m.param_names.len };
+      loop j {
+        initial .a: [int] = [];
+        while j < pn;
+        a' = a.push(j);
+      }.a
+    } else { [] };
+    cs' = cs.push(row);
+  }.cs;
+  c1 = bkn_set_cands(bkn_set_cands(c0, u, [sp]), v, [dp]);
+  match bkn_arc_prune(c1, active_fns, dom, def_to_local, graphs, active) {
+    #none -> #none,
+    pruned -> {
+      fixed = loop i {
+        initial .cs: [[int]] | #none = pruned;
+        while i < members.len && !(cs is #none);
+        if active_fns[i] else #outOfBounds -> false {
+          cs' = match cs {
+            #none -> #none,
+            cur -> {
+              row: [int] = cur[i] else #outOfBounds -> [];
+              if row.len > 1 {
+                chosen = row[0] else #outOfBounds -> 0;
+                bkn_arc_prune(bkn_set_cands(cur, i, [chosen]), active_fns, dom, def_to_local, graphs, active)
+              } else { cur }
+            },
+          };
+        };
+      }.cs;
+      match fixed {
+        #none -> #none,
+        fcs -> {
+          assign = loop i {
+            initial .a: [int] = [];
+            while i < fcs.len;
+            row: [int] = fcs[i] else #outOfBounds -> [];
+            a' = a.push(row[0] else #outOfBounds -> -1);
+          }.a;
+          match bkn_verify_assignment(assign, dom, def_to_local, graphs, active) {
+            #none -> #none,
+            sc -> (assign, sc),
+          }
+        },
+      }
+    },
+  }
+}

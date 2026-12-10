@@ -1,0 +1,374 @@
+//! Worklist state, scope rollback, statement pushing, and pattern-binder helpers for `ports_consume`.
+//!
+//! Mirrors: crates/zed-check/src/ports_consume/walk.rs
+
+import check.ports.{PortSpec};
+
+import check.ports_consume.walk_exprs.{first_bind_sym};
+
+import diag.model.{DiagDoc};
+
+import ds.id.{u32_max};
+
+import intern.interner.{StringInterner, SymId};
+
+import kernel.value_types.{PureRegionKind};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_pat, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
+
+import syntax.ast.ty_pat.{PatField};
+
+/// Payload for `#pushStmt` in [PortStep].
+struct PushStmtStep { target: PushTarget, value: ExprId, span: Span }
+
+/// Payload for `#enterForBody` in [PortStep].
+struct EnterForBodyStep {
+  key_binders: [SymId | #none],
+  all_syms: [SymId],
+  guard: ExprId | #none,
+  body: ExprId,
+}
+
+/// Iterative worklist step for `check_unit_ports`.
+type PortStep = #expr(ExprId, SymId | #none)
+  | #readSym(SymId, Span)
+  | #pushStmt(PushStmtStep)
+  | #localDecl(DeclId)
+  | #bindPort(SymId, PortSpec)
+  | #shadowNames([SymId])
+  | #enterForBody(EnterForBodyStep)
+  | #pushRegion(PureRegionKind)
+  | #popRegion
+  | #popBinders(int)
+  | #popScope(int, int)
+  | #popHandled(int);
+
+/// Threaded state for iterative unit port checking.
+struct PortWalkCtx {
+  diags: [DiagDoc],
+  interner: StringInterner,
+  ports: Map(int, PortSpec),
+  port_undo: [(int, PortSpec | #none)],
+  shadowed_binders: [SymId],
+  in_nonblocking: bool,
+  ret_atoms: [SymId],
+  regions: [PureRegionKind],
+  active_for_binders: [SymId | #none],
+  handled_atoms: [SymId],
+  fix_loops: Map(int, bool),
+}
+
+/// Records current scope rollback marks `(port_mark, shadow_mark)`.
+port_ctx_mark_scope(ctx: PortWalkCtx) -> (int, int) = (ctx.port_undo.len, ctx.shadowed_binders.len);
+
+/// Rolls back port bindings and shadowed `for` binders to `(port_mark, shadow_mark)`.
+port_ctx_rollback_scope(ctx: PortWalkCtx, port_mark: int, shadow_mark: int) -> PortWalkCtx {
+  res = loop {
+    initial .undo = ctx.port_undo;
+    initial .ps = ctx.ports;
+    while undo.len > port_mark;
+    match undo.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, entry) -> {
+        undo' = rest;
+        ps' = match entry[1] { #none -> ps.remove(entry[0]), prev -> ps.set(entry[0], prev) };
+      },
+    };
+  };
+  sh = if shadow_mark <= ctx.shadowed_binders.len { ctx.shadowed_binders.slice(0, shadow_mark) } else {
+    ctx.shadowed_binders
+  };
+  ctx with { ports = res.ps, port_undo = res.undo, shadowed_binders = sh }
+}
+
+/// Checks whether [sym] is currently in `ctx.active_for_binders`.
+local is_active_for_binder(binders: [SymId | #none], sym: SymId) -> bool = loop i {
+  initial .found = false;
+  while i < binders.len && !found;
+  found' = match binders[i] {
+    #outOfBounds -> found,
+    #none -> found,
+    s -> if s.raw == sym.raw then true else found,
+  };
+}.found;
+
+/// Binds [sym] to [spec] in [ctx] with undo logging.
+port_ctx_bind_port(ctx: PortWalkCtx, sym: SymId, spec: PortSpec) -> PortWalkCtx {
+  prev: PortSpec | #none = ctx.ports.get(sym.raw) else #notFound -> #none;
+  sh = if is_active_for_binder(ctx.active_for_binders, sym) { ctx.shadowed_binders.push(sym) } else {
+    ctx.shadowed_binders
+  };
+  ctx with {
+    ports = ctx.ports.set(sym.raw, spec),
+    port_undo = ctx.port_undo.push((sym.raw, prev)),
+    shadowed_binders = sh,
+  }
+}
+
+/// Shadows [sym] in [ctx], removing any active port binding with undo logging.
+port_ctx_shadow_name(ctx: PortWalkCtx, sym: SymId) -> PortWalkCtx {
+  sh = if is_active_for_binder(ctx.active_for_binders, sym) { ctx.shadowed_binders.push(sym) } else {
+    ctx.shadowed_binders
+  };
+  match ctx.ports.get(sym.raw) {
+    #notFound -> ctx with { shadowed_binders = sh },
+    prev -> ctx with {
+      ports = ctx.ports.remove(sym.raw),
+      port_undo = ctx.port_undo.push((sym.raw, prev)),
+      shadowed_binders = sh,
+    },
+  }
+}
+
+/// Collects all named symbols in [targets].
+bind_target_syms(targets: [BindTarget]) -> [SymId] = loop i {
+  initial .acc: [SymId] = [];
+  while i < targets.len;
+  acc' = match targets[i] { #outOfBounds -> acc, #wild -> acc, #name(s) -> acc.push(s) };
+}.acc;
+
+/// Derives a collision-free per-site synthetic `mustConsume` resource tag from [eid].
+must_consume_site_tag(eid: ExprId) -> SymId = SymId(raw: u32_max() - eid);
+
+/// Extracts the base symbol name from a `WithFacet` chain.
+local facet_base_sym(ast: AstArena, root: ExprId) -> SymId | #none {
+  cur = loop {
+    initial .c = root;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, c) {
+      #withFacet(wf) -> {
+        c' = wf.base;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.c;
+  match arena_expr(ast, cur) { #name(s) -> s, _ -> #none }
+}
+
+/// Computes the display port name tag for a `WithFacet` binding site.
+port_facet_name_tag(ast: AstArena, eid: ExprId, bound_sym: SymId | #none) -> SymId = match bound_sym {
+  #none -> match facet_base_sym(ast, eid) { #none -> SymId(raw: 0), s -> s },
+  s -> s,
+};
+
+/// Unwraps a `WithFacet` chain, returning `(base_expr, collected_arg_exprs)`.
+unwrap_facet_chain(ast: AstArena, root: ExprId) -> (ExprId, [ExprId]) {
+  res = loop {
+    initial .cur = root;
+    initial .args_out: [ExprId] = [];
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #withFacet(wf) -> {
+        args_out' = loop {
+          initial i = wf.args.len - 1;
+          initial .acc = args_out;
+          while i >= 0;
+          acc' = match wf.args[i] {
+            #outOfBounds -> acc,
+            a -> match a.value { #none -> acc, v -> acc.push(v) },
+          };
+          i' = i - 1;
+        }.acc;
+        cur' = wf.base;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (res.cur, res.args_out)
+}
+
+/// Pushes a block statement [sid] onto the [PortStep] worklist.
+push_port_stmt(ast: AstArena, sid: StmtId, work: [PortStep]) -> [PortStep] {
+  sp = match arena_stmt_span(ast, sid) { #none -> span_synthetic(), s -> s };
+  match arena_stmt(ast, sid) {
+    #bind(sb) -> {
+      names = bind_target_syms(sb.targets);
+      is_facet = match arena_expr(ast, sb.value) { #withFacet(_) -> true, _ -> false };
+      w1 = if !is_facet && names.len > 0 { work.push(#shadowNames(names)) } else if is_facet
+        && names.len > 1 { work.push(#shadowNames(names.slice(1, names.len))) } else { work };
+      w1.push(#expr(sb.value, first_bind_sym(sb.targets)))
+    },
+    #push(spush) -> work.push(#pushStmt(PushStmtStep(target: spush.target, value: spush.value, span: sp))),
+    #emit(se) -> match se.target {
+      #none -> work.push(#expr(se.value, #none)),
+      tgt -> work.push(#pushStmt(PushStmtStep(target: tgt, value: se.value, span: sp))),
+    },
+    #initial(si) -> {
+      names: [SymId] = match si.target {
+        #typed(t) -> [t.name],
+        #indexed(ix) -> [ix.name],
+        #names(ns) -> ns,
+        #frameBoundary(_) -> [],
+      };
+      w1 = if names.len > 0 then work.push(#shadowNames(names)) else work;
+      w1.push(#expr(si.value, #none))
+    },
+    #expr(e) -> work.push(#expr(e, #none)),
+    #while(e) -> work.push(#expr(e, #none)),
+    #until(e) -> work.push(#expr(e, #none)),
+    #indexedDef(ix) -> work.push(#expr(ix.value, #none)),
+    #return(vs) -> loop {
+      initial i = vs.len - 1;
+      initial .acc = work;
+      while i >= 0;
+      acc' = acc.push(#expr(vs[i] else #outOfBounds -> -1, #none));
+      i' = i - 1;
+    }.acc,
+    #decl(did) -> work.push(#localDecl(did)),
+    _ -> work,
+  }
+}
+
+/// Pushes punned identifier read steps for record fields and call arguments.
+push_punned_substeps(ast: AstArena, eid: ExprId, work: [PortStep]) -> [PortStep] = match arena_expr(
+  ast,
+  eid,
+) {
+  #record(fs) -> loop {
+    initial i = fs.len - 1;
+    initial .acc = work;
+    while i >= 0;
+    match fs[i] {
+      #outOfBounds -> {
+        break;
+      },
+      f -> if f.value is #none {
+        acc' = acc.push(#readSym(f.name, f.span));
+      },
+    };
+    i' = i - 1;
+  }.acc,
+  #call(c) -> loop {
+    initial i = c.args.len - 1;
+    initial .acc = work;
+    while i >= 0;
+    match c.args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      a -> if a.value is #none {
+        acc' = match a.label { #none -> acc, sym -> acc.push(#readSym(sym, a.span)) };
+      },
+    };
+    i' = i - 1;
+  }.acc,
+  #mutMethodCall(c) -> loop {
+    initial i = c.args.len - 1;
+    initial .acc = work;
+    while i >= 0;
+    match c.args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      a -> if a.value is #none {
+        acc' = match a.label { #none -> acc, sym -> acc.push(#readSym(sym, a.span)) };
+      },
+    };
+    i' = i - 1;
+  }.acc,
+  _ -> work,
+};
+
+/// Collects atom tags mentioned in pattern [root] iteratively.
+collect_pat_atoms(ast: AstArena, root: PatId, out: [SymId]) -> [SymId] = loop {
+  initial stk: [PatId] = [root];
+  initial .acc = out;
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, pid) -> match arena_pat(ast, pid) {
+      #atom(pa) -> {
+        stk' = rest;
+        acc' = acc.push(pa.name);
+      },
+      #or(ps) -> {
+        stk' = rest ++ ps;
+      },
+      _ -> {
+        stk' = rest;
+      },
+    },
+  };
+}.acc;
+
+/// Steps destructured pattern fields [fields], pushing sub-patterns to [rest] and punned names to [acc].
+local step_pat_field_binders(fields: [PatField], rest: [PatId], acc: [SymId]) -> ([PatId], [SymId]) {
+  st = loop i {
+    initial .s = rest;
+    initial .a = acc;
+    while i < fields.len;
+    (s', a') = match fields[i] {
+      #outOfBounds -> (s, a),
+      f -> match f.pat { #none -> (s, a.push(f.name)), p -> (s.push(p), a) },
+    };
+  };
+  (st.s, st.a)
+}
+
+/// Collects variable binder symbols bound by pattern [root] iteratively.
+collect_pat_binders(ast: AstArena, root: PatId, out: [SymId]) -> [SymId] = loop {
+  initial stk: [PatId] = [root];
+  initial .acc = out;
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, pid) -> match arena_pat(ast, pid) {
+      #name(s) -> {
+        stk' = rest;
+        acc' = acc.push(s);
+      },
+      #is(pi) -> {
+        stk' = rest;
+        acc' = match pi.binder { #none -> acc, s -> acc.push(s) };
+      },
+      #tuple(ps) -> {
+        stk' = rest ++ ps;
+      },
+      #or(ps) -> {
+        stk' = rest ++ ps;
+      },
+      #list(pl) -> {
+        stk' = rest ++ pl.items;
+        acc' = match pl.rest { #none -> acc, r -> acc.push(r) };
+      },
+      #record(fs) -> {
+        r = step_pat_field_binders(fs, rest, acc);
+        stk' = r[0];
+        acc' = r[1];
+      },
+      #ctor(ct) -> {
+        r = step_pat_field_binders(ct.fields, rest, acc);
+        stk' = r[0];
+        acc' = r[1];
+      },
+      #atom(pa) -> {
+        r = step_pat_field_binders(pa.fields, rest ++ pa.ordered, acc);
+        stk' = r[0];
+        acc' = r[1];
+      },
+      _ -> {
+        stk' = rest;
+      },
+    },
+  };
+}.acc;

@@ -1,0 +1,482 @@
+//! Strictly iterative operation renaming, alpha-equivalent law comparison, and morphism arrow compatibility.
+//!
+//! Mirrors: crates/zed-check/src/theories/expr_rename.rs
+
+import check.theories.expr.{
+  TheoryBinOp,
+  TheoryCall,
+  TheoryExpr,
+  TheoryIf,
+  TheoryLet,
+  TheoryUnOp,
+  theory_binary,
+  theory_binop_tag,
+  theory_bool_lit,
+  theory_unary,
+  theory_unop_tag,
+};
+
+import check.theories.expr_traits.{theory_val_eq};
+
+import check.theories.model.{
+  ArrowRequirement,
+  LawDistributiveInfo,
+  LawIdentityInfo,
+  LawInverseInfo,
+  TheoryLaw,
+  TheoryLawKind,
+  TheoryOpSpec,
+};
+
+import intern.interner.{SymId};
+
+import types.arena_node.{TypeId};
+
+/// Maps [sym] through [op_map] (`SymId.raw -> SymId`), returning [sym] if unmapped.
+local map_sym(op_map: Map(int, SymId), sym: SymId) -> SymId = op_map.get(sym.raw) else #notFound -> sym;
+
+/// Worklist task for strictly iterative operation renaming.
+local type RenameTask = #visit(TheoryExpr)
+  | #unary(TheoryUnOp)
+  | #binary(TheoryBinOp)
+  | #ifNode
+  | #tuple(int)
+  | #call(SymId, int)
+  | #letNode(SymId);
+
+/// Pushes child visit tasks in reverse order.
+local push_ren_rev(tasks: [RenameTask], xs: [TheoryExpr]) -> [RenameTask] = loop {
+  initial i = xs.len - 1;
+  initial .acc = tasks;
+  while i >= 0;
+  acc' = acc.push(#visit(xs[i] else #outOfBounds -> theory_bool_lit(false)));
+  i' = i - 1;
+}.acc;
+
+/// Splits the last [len] items off [out].
+local split_ren_tail(out: [TheoryExpr], len: int) -> ([TheoryExpr], [TheoryExpr]) {
+  start = if out.len >= len then out.len - len else 0;
+  (out.slice(0, start), out.slice(start, out.len))
+}
+
+/// Executes one rename task step, returning `(updated_tasks, updated_vals)`.
+local step_rename_task(task: RenameTask, rest: [RenameTask], vals: [TheoryExpr], op_map: Map(int, SymId)) -> (
+  [RenameTask],
+  [TheoryExpr],
+) = match task {
+  #visit(node) -> match node {
+    #val(v) -> (rest, vals.push(#val(v))),
+    #var(s) -> (rest, vals.push(#var(s))),
+    #unary(u) -> (rest.push(#unary(u.op)).push(#visit(u.arg)), vals),
+    #binary(b) -> (rest.push(#binary(b.op)).push(#visit(b.rhs)).push(#visit(b.lhs)), vals),
+    #ifExpr(ie) -> (
+      rest.push(#ifNode).push(#visit(ie.else_branch)).push(#visit(ie.then_branch)).push(#visit(ie.cond)),
+      vals,
+    ),
+    #tuple(xs) -> (push_ren_rev(rest.push(#tuple(xs.len)), xs), vals),
+    #call(c) -> (push_ren_rev(rest.push(#call(map_sym(op_map, c.func), c.args.len)), c.args), vals),
+    #letExpr(lt) -> (rest.push(#letNode(lt.name)).push(#visit(lt.body)).push(#visit(lt.value)), vals),
+  },
+  #unary(op) -> match vals.pop() {
+    #empty -> (rest, vals),
+    (r0, arg) -> (rest, r0.push(theory_unary(op, arg))),
+  },
+  #binary(op) -> match vals.pop() {
+    #empty -> (rest, vals),
+    (r1, rhs) -> match r1.pop() {
+      #empty -> (rest, vals),
+      (r0, lhs) -> (rest, r0.push(theory_binary(op, lhs, rhs))),
+    },
+  },
+  #ifNode -> match vals.pop() {
+    #empty -> (rest, vals),
+    (r2, eb) -> match r2.pop() {
+      #empty -> (rest, vals),
+      (r1, tb) -> match r1.pop() {
+        #empty -> (rest, vals),
+        (r0, c) -> (rest, r0.push(#ifExpr(TheoryIf(cond: c, then_branch: tb, else_branch: eb)))),
+      },
+    },
+  },
+  #tuple(n) -> {
+    sp = split_ren_tail(vals, n);
+    (rest, sp[0].push(#tuple(sp[1])))
+  },
+  #call(func, n) -> {
+    sp = split_ren_tail(vals, n);
+    (rest, sp[0].push(#call(TheoryCall(func:, args: sp[1]))))
+  },
+  #letNode(name) -> match vals.pop() {
+    #empty -> (rest, vals),
+    (r1, body) -> match r1.pop() {
+      #empty -> (rest, vals),
+      (r0, value) -> (rest, r0.push(#letExpr(TheoryLet(name:, value:, body:)))),
+    },
+  },
+};
+
+/// Rewrites every `#call` head symbol in [expr] according to [op_map] iteratively.
+///
+/// ## Params
+/// - [expr]: Source expression.
+/// - [op_map]: Map from old `SymId.raw` to new [SymId].
+///
+/// ## Returns
+/// Expression with renamed operation calls.
+rename_ops_in_expr(expr: TheoryExpr, op_map: Map(int, SymId)) -> TheoryExpr {
+  if op_map.keys().len == 0 { expr } else {
+    out = loop {
+      initial tasks: [RenameTask] = [#visit(expr)];
+      initial .vals: [TheoryExpr] = [];
+      while tasks.len > 0;
+      match tasks.pop() {
+        #empty -> {
+          break;
+        },
+        (rest, task) -> {
+          nxt = step_rename_task(task, rest, vals, op_map);
+          tasks' = nxt[0];
+          vals' = nxt[1];
+        },
+      };
+    }.vals;
+    out[out.len - 1] else #outOfBounds -> expr
+  }
+}
+
+/// Renames operation symbols embedded inside [kind].
+///
+/// ## Params
+/// - [kind]: Law classification tag.
+/// - [op_map]: Operation renaming map.
+///
+/// ## Returns
+/// Updated [TheoryLawKind].
+rename_law_kind(kind: TheoryLawKind, op_map: Map(int, SymId)) -> TheoryLawKind = match kind {
+  #associative(s) -> #associative(map_sym(op_map, s)),
+  #commutative(s) -> #commutative(map_sym(op_map, s)),
+  #identity(info) -> #identity(
+    LawIdentityInfo(op: map_sym(op_map, info.op), identity: map_sym(op_map, info.identity)),
+  ),
+  #inverse(info) -> #inverse(
+    LawInverseInfo(
+      op: map_sym(op_map, info.op),
+      inv: map_sym(op_map, info.inv),
+      identity: map_sym(op_map, info.identity),
+    ),
+  ),
+  #idempotent(s) -> #idempotent(map_sym(op_map, s)),
+  #distributive(info) -> #distributive(
+    LawDistributiveInfo(outer: map_sym(op_map, info.outer), inner: map_sym(op_map, info.inner)),
+  ),
+  #reflexive(s) -> #reflexive(map_sym(op_map, s)),
+  #antisymmetric(s) -> #antisymmetric(map_sym(op_map, s)),
+  #transitive(s) -> #transitive(map_sym(op_map, s)),
+  #total(s) -> #total(map_sym(op_map, s)),
+  #custom -> #custom,
+};
+
+/// Renames [op] using [op_map] across its name, referenced ops, and arrow guards.
+///
+/// ## Params
+/// - [op]: Operation specification.
+/// - [op_map]: Operation renaming map.
+///
+/// ## Returns
+/// Updated [TheoryOpSpec].
+rename_op_spec(op: TheoryOpSpec, op_map: Map(int, SymId)) -> TheoryOpSpec {
+  if op_map.keys().len == 0 { op } else {
+    refs = loop i {
+      initial .acc: [SymId] = [];
+      while i < op.referenced_ops.len;
+      s = op.referenced_ops[i] else #outOfBounds -> SymId(raw: 0);
+      acc' = acc.push(map_sym(op_map, s));
+    }.acc;
+    arrows = loop i {
+      initial .acc: [ArrowRequirement] = [];
+      while i < op.arrows.len;
+      a = op.arrows[i]
+        else #outOfBounds -> ArrowRequirement(
+          param_types: [],
+          guard: #none,
+          ret_type: TypeId(raw: 0),
+          is_failure_arrow: false,
+        );
+      g = match a.guard { #none -> #none, ge -> rename_ops_in_expr(ge, op_map) };
+      acc' = acc.push(a with { guard = g });
+    }.acc;
+    TheoryOpSpec(
+      name: map_sym(op_map, op.name),
+      arity: op.arity,
+      arrows:,
+      referenced_ops: refs,
+      span: op.span,
+    )
+  }
+}
+
+/// Renames [item] using [op_map] and optional [law_renames].
+///
+/// ## Params
+/// - [item]: Theory law.
+/// - [op_map]: Operation renaming map.
+/// - [law_renames]: Optional law name map.
+///
+/// ## Returns
+/// Renamed [TheoryLaw].
+rename_law(item: TheoryLaw, op_map: Map(int, SymId), law_renames: Map(int, SymId)) -> TheoryLaw {
+  new_name = map_sym(law_renames, item.name);
+  if op_map.keys().len == 0 { item with { name = new_name } } else {
+    prems = loop i {
+      initial .acc: [TheoryExpr] = [];
+      while i < item.premises.len;
+      p = item.premises[i] else #outOfBounds -> theory_bool_lit(false);
+      acc' = acc.push(rename_ops_in_expr(p, op_map));
+    }.acc;
+    TheoryLaw(
+      name: new_name,
+      kind: rename_law_kind(item.kind, op_map),
+      binders: item.binders,
+      premises: prems,
+      conclusion: rename_ops_in_expr(item.conclusion, op_map),
+      span: item.span,
+    )
+  }
+}
+
+/// Worklist step for iterative alpha-equivalence checking.
+///
+/// ## Variants
+/// - [#cmp]: Compare two expressions.
+/// - [#enterLet]: Push binder pair onto environments.
+/// - [#exitLet]: Pop binder pair from environments.
+local type AlphaStep = #cmp(TheoryExpr, TheoryExpr) | #enterLet(SymId, SymId) | #exitLet;
+
+/// Finds the last index of [sym] in [env], or `-1`.
+///
+/// ## Params
+/// - [env]: Binder stack.
+/// - [sym]: Symbol to search.
+///
+/// ## Returns
+/// Index in `0..<env.len`, or `-1`.
+local rpos_sym(env: [SymId], sym: SymId) -> int = loop {
+  initial i = env.len - 1;
+  initial .found = -1;
+  while i >= 0 && found < 0;
+  cur = env[i] else #outOfBounds -> SymId(raw: -1);
+  if cur.raw == sym.raw {
+    found' = i;
+  };
+  i' = i - 1;
+}.found;
+
+/// Pushes zipped expression comparison steps in reverse order.
+///
+/// ## Params
+/// - [stack]: Active worklist.
+/// - [xs]: Left slice.
+/// - [ys]: Right slice.
+///
+/// ## Returns
+/// Extended worklist.
+local push_alpha_rev(stack: [AlphaStep], xs: [TheoryExpr], ys: [TheoryExpr]) -> [AlphaStep] = loop {
+  initial i = xs.len - 1;
+  initial .acc = stack;
+  while i >= 0;
+  ex = xs[i] else #outOfBounds -> theory_bool_lit(false);
+  ey = ys[i] else #outOfBounds -> theory_bool_lit(false);
+  acc' = acc.push(#cmp(ex, ey));
+  i' = i - 1;
+}.acc;
+
+/// Performs one alpha-comparison step on compound expressions.
+///
+/// ## Params
+/// - [x]: Left expression.
+/// - [y]: Right expression.
+/// - [rest]: Remaining stack.
+///
+/// ## Returns
+/// Pair `(ok, updated_stack)`.
+local alpha_cmp_compound(x: TheoryExpr, y: TheoryExpr, rest: [AlphaStep]) -> (bool, [AlphaStep]) = match x {
+  #ifExpr(ix) -> match y {
+    #ifExpr(iy) -> (
+      true,
+      rest
+        .push(#cmp(ix.else_branch, iy.else_branch))
+        .push(#cmp(ix.then_branch, iy.then_branch))
+        .push(#cmp(ix.cond, iy.cond)),
+    ),
+    _ -> (false, rest),
+  },
+  #tuple(xs) -> match y {
+    #tuple(ys) -> if xs.len == ys.len then (true, push_alpha_rev(rest, xs, ys)) else (false, rest),
+    _ -> (false, rest),
+  },
+  #call(cx) -> match y {
+    #call(cy) -> if cx.func.raw == cy.func.raw && cx.args.len == cy.args.len {
+      (true, push_alpha_rev(rest, cx.args, cy.args))
+    } else { (false, rest) },
+    _ -> (false, rest),
+  },
+  #letExpr(lx) -> match y {
+    #letExpr(ly) -> (
+      true,
+      rest
+        .push(#exitLet)
+        .push(#cmp(lx.body, ly.body))
+        .push(#enterLet(lx.name, ly.name))
+        .push(#cmp(lx.value, ly.value)),
+    ),
+    _ -> (false, rest),
+  },
+  _ -> (false, rest),
+};
+
+/// Checks exact alpha-equivalence between [a] under [a_binders] and [b] under [b_binders].
+///
+/// ## Params
+/// - [a]: Left expression.
+/// - [a_binders]: Left binder environment.
+/// - [b]: Right expression.
+/// - [b_binders]: Right binder environment.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are alpha-equivalent.
+alpha_equiv_expr(a: TheoryExpr, a_binders: [SymId], b: TheoryExpr, b_binders: [SymId]) -> bool = loop {
+  initial a_env = a_binders;
+  initial b_env = b_binders;
+  initial stack: [AlphaStep] = [#cmp(a, b)];
+  initial .ok = true;
+  while stack.len > 0 && ok;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, step) -> match step {
+      #enterLet(na, nb) -> {
+        stack' = rest;
+        a_env' = a_env.push(na);
+        b_env' = b_env.push(nb);
+      },
+      #exitLet -> {
+        stack' = rest;
+        a_env' = match a_env.pop() { #empty -> [], (p, _) -> p };
+        b_env' = match b_env.pop() { #empty -> [], (p, _) -> p };
+      },
+      #cmp(x, y) -> match x {
+        #val(vx) -> {
+          stack' = rest;
+          ok' = match y { #val(vy) -> theory_val_eq(vx, vy), _ -> false };
+        },
+        #var(vx) -> {
+          stack' = rest;
+          ok' = match y {
+            #var(vy) -> {
+              ia = rpos_sym(a_env, vx);
+              ib = rpos_sym(b_env, vy);
+              if ia >= 0 && ib >= 0 then ia == ib else if ia < 0 && ib < 0 then vx.raw == vy.raw else false
+            },
+            _ -> false,
+          };
+        },
+        #unary(ux) -> match y {
+          #unary(uy) -> if theory_unop_tag(ux.op) == theory_unop_tag(uy.op) {
+            stack' = rest.push(#cmp(ux.arg, uy.arg));
+          } else {
+            ok' = false;
+          },
+          _ -> {
+            ok' = false;
+          },
+        },
+        #binary(bx) -> match y {
+          #binary(by) -> if theory_binop_tag(bx.op) == theory_binop_tag(by.op) {
+            stack' = rest.push(#cmp(bx.rhs, by.rhs)).push(#cmp(bx.lhs, by.lhs));
+          } else {
+            ok' = false;
+          },
+          _ -> {
+            ok' = false;
+          },
+        },
+        _ -> {
+          r = alpha_cmp_compound(x, y, rest);
+          ok' = r[0];
+          stack' = r[1];
+        },
+      },
+    },
+  };
+}.ok;
+
+/// Checks whether [src_law] matches op-renamed [dst_renamed] up to binder alpha-renaming.
+///
+/// ## Params
+/// - [src_law]: Source theory law.
+/// - [dst_renamed]: Target theory law already op-renamed into source namespace.
+///
+/// ## Returns
+/// `true` iff alpha-equivalent.
+alpha_equiv_law(src_law: TheoryLaw, dst_renamed: TheoryLaw) -> bool {
+  if src_law.binders.len != dst_renamed.binders.len || src_law.premises.len != dst_renamed.premises.len {
+    false
+  } else {
+    prems_ok = loop i {
+      initial .ok = true;
+      while i < src_law.premises.len && ok;
+      sp = src_law.premises[i] else #outOfBounds -> theory_bool_lit(false);
+      dp = dst_renamed.premises[i] else #outOfBounds -> theory_bool_lit(false);
+      if !alpha_equiv_expr(sp, src_law.binders, dp, dst_renamed.binders) {
+        ok' = false;
+      };
+    }.ok;
+    c_ok = alpha_equiv_expr(src_law.conclusion, src_law.binders, dst_renamed.conclusion, dst_renamed.binders);
+    prems_ok && c_ok
+  }
+}
+
+/// Checks exact equality of two `TypeId` lists.
+local type_list_eq(a: [TypeId], b: [TypeId]) -> bool = a.len == b.len
+  && loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    if (a[i] else #outOfBounds -> TypeId(raw: -1)).raw != (b[i] else #outOfBounds -> TypeId(raw: -2)).raw {
+      ok' = false;
+    };
+  }.ok;
+
+/// Checks arrow compatibility for a theory morphism (`src_arrows` vs op-renamed `dst_arrows`).
+morphism_arrows_compatible(
+  src_arrows: [ArrowRequirement],
+  dst_arrows: [ArrowRequirement],
+  op_map: Map(int, SymId),
+) -> bool = src_arrows.len == dst_arrows.len
+  && {
+    def_ar = ArrowRequirement(
+      param_types: [],
+      guard: #none,
+      ret_type: TypeId(raw: 0),
+      is_failure_arrow: false,
+    );
+    loop i {
+      initial .ok = true;
+      while i < src_arrows.len && ok;
+      sa = src_arrows[i] else #outOfBounds -> def_ar;
+      da = dst_arrows[i] else #outOfBounds -> def_ar;
+      g_ok = match sa.guard {
+        #none -> da.guard is #none,
+        sg -> match da.guard {
+          #none -> false,
+          dg -> alpha_equiv_expr(sg, [], rename_ops_in_expr(dg, op_map), []),
+        },
+      };
+      if !type_list_eq(sa.param_types, da.param_types)
+        || sa.ret_type.raw != da.ret_type.raw
+        || sa.is_failure_arrow != da.is_failure_arrow
+        || !g_ok {
+        ok' = false;
+      };
+    }.ok
+  };

@@ -1,0 +1,68 @@
+//! `@monotone` callable annotation verification and builtin whitelist for `fix_check`.
+//!
+//! Mirrors: crates/zed-check/src/fix_check/monotone.rs
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.ids.{DeclId};
+
+/// Verified `@monotone` function metadata collected across a unit.
+struct MonotoneInfo { monotone_syms: Map(int, bool), diags: [DiagDoc] }
+
+/// Creates an empty [MonotoneInfo].
+monotone_info_empty() -> MonotoneInfo = MonotoneInfo(monotone_syms: Map(), diags: []);
+
+/// Returns `true` iff [name] is a built-in monotone lattice operation (`max`, `min`, `bitOr`, `bitAnd`).
+is_prelude_monotone_builtin(name: Utf8String) -> bool {
+  name == "max" || name == "min" || name == "bitOr" || name == "bitAnd"
+}
+
+/// Collects functions carrying `@monotone` across [top_decls].
+collect_monotone_info(ast: AstArena, top_decls: [DeclId], it: StringInterner) -> MonotoneInfo {
+  ms = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    unw = loop {
+      initial .cur = did;
+      initial .has_mon = false;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, cur) {
+        #annotated(ann) -> {
+          hm = loop j {
+            initial .found = false;
+            while j < ann.annots.len && !found;
+            match ann.annots[j] {
+              #outOfBounds -> {
+                break;
+              },
+              a -> if match interner_resolve(it, a.name) { "monotone" -> true, _ -> false } {
+                found' = true;
+              },
+            };
+          }.found;
+          if hm {
+            has_mon' = true;
+          };
+          cur' = ann.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    };
+    if unw.has_mon {
+      m' = match arena_decl(ast, unw.cur) {
+        #function(f) -> m.set(f.name.raw, true),
+        #method(md) -> m.set(md.name.raw, true),
+        _ -> m,
+      };
+    };
+  }.m;
+  MonotoneInfo(monotone_syms: ms, diags: [])
+}

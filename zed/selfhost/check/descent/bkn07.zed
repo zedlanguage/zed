@@ -1,0 +1,259 @@
+//! Strictly polynomial BKN07 size-change lexicographic rank synthesis (`design/05-02 §4.3`).
+//!
+//! Mirrors: crates/zed-check/src/descent/bkn07.rs
+
+import check.descent.bkn07_prune.{
+  EdgeDomain,
+  SccFnParams,
+  bkn_contains_int,
+  bkn_edge_domain,
+  bkn_edge_rel,
+  bkn_filter_cyclic_calls,
+  bkn_propagate_from_seed,
+};
+
+import check.descent.model.{CycleWitness, LexRankLevel, LexRankSlot, SizeChangeGraph};
+
+import ds.id.{fill_bools, set_bool};
+
+import intern.interner.{SymId};
+
+/// Successful BKN07 lexicographic ranking synthesis result for one recursive SCC.
+struct BknRankResult { levels: [LexRankLevel], used_swap_sum: bool }
+
+/// Finds a polynomial BKN07 lexicographic level eliminating at least one strict call edge.
+local find_lex_level(
+  members: [SccFnParams],
+  def_to_local: Map(int, int),
+  graphs: [SizeChangeGraph],
+  active: [int],
+) -> ([int], [int]) | #none {
+  af = loop i {
+    initial .m = fill_bools(members.len, false);
+    while i < active.len;
+    m' = match graphs[active[i] else #outOfBounds -> 0] {
+      #outOfBounds -> m,
+      g -> {
+        m1 = set_bool(m, def_to_local.get(g.caller) else #notFound -> 0, true);
+        set_bool(m1, def_to_local.get(g.callee) else #notFound -> 0, true)
+      },
+    };
+  }.m;
+  loop i {
+    initial .found: ([int], [int]) | #none = #none;
+    while i < active.len && found is #none;
+    found' = match graphs[active[i] else #outOfBounds -> 0] {
+      #outOfBounds -> found,
+      g -> {
+        u = def_to_local.get(g.caller) else #notFound -> 0;
+        v = def_to_local.get(g.callee) else #notFound -> 0;
+        loop j {
+          initial .res: ([int], [int]) | #none = #none;
+          while j < g.edges.len && res is #none;
+          res' = match g.edges[j] {
+            #outOfBounds -> res,
+            e -> if e.rel is #strict && (u != v || e.src_param == e.dst_param) {
+              match bkn_edge_domain(e.origin) {
+                #none -> res,
+                dom -> bkn_propagate_from_seed(
+                  members,
+                  af,
+                  dom,
+                  def_to_local,
+                  graphs,
+                  active,
+                  u,
+                  e.src_param,
+                  v,
+                  e.dst_param,
+                ),
+              }
+            } else { res },
+          };
+        }.res
+      },
+    };
+  }.found
+}
+
+/// Checks whether parameter pair `(i, j)` forms a valid swap-sum level under [dom].
+local check_swap_pair(
+  m: SccFnParams,
+  i: int,
+  j: int,
+  dom: EdgeDomain,
+  graphs: [SizeChangeGraph],
+  active: [int],
+) -> (LexRankLevel, [int]) | #none {
+  chk = loop k {
+    initial .sc: [int] = [];
+    initial .ok = true;
+    while k < active.len && ok;
+    idx = active[k] else #outOfBounds -> 0;
+    match graphs[idx] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      g -> {
+        ii = bkn_edge_rel(g, i, i, dom);
+        jj = bkn_edge_rel(g, j, j, dom);
+        ij = bkn_edge_rel(g, i, j, dom);
+        ji = bkn_edge_rel(g, j, i, dom);
+        id_ok = !(ii is #none) && !(jj is #none);
+        sw_ok = !(ij is #none) && !(ji is #none);
+        id_str = id_ok && (ii is #strict || jj is #strict);
+        sw_str = sw_ok && (ij is #strict || ji is #strict);
+        if !id_ok && !sw_ok {
+          ok' = false;
+        } else if id_str || sw_str {
+          sc' = sc.push(idx);
+        };
+      },
+    };
+  };
+  if chk.ok && chk.sc.len > 0 {
+    s1 = LexRankSlot(
+      def_id: m.def_id,
+      param_index: i,
+      param_name: m.param_names[i] else #outOfBounds -> SymId(raw: 0),
+    );
+    s2 = LexRankSlot(
+      def_id: m.def_id,
+      param_index: j,
+      param_name: m.param_names[j] else #outOfBounds -> SymId(raw: 0),
+    );
+    (LexRankLevel(def_params: [s1, s2]), chk.sc)
+  } else { #none }
+}
+
+/// Single-function symmetric-swap sum-descent check (`f(a, b) -> f(b, a - 1)`).
+local find_single_fn_swap_level(members: [SccFnParams], graphs: [SizeChangeGraph], active: [int]) -> (
+  LexRankLevel,
+  [int],
+)
+  | #none = if members.len != 1 { #none } else {
+  match members[0] {
+    #outOfBounds -> #none,
+    m -> {
+      arity = m.param_names.len;
+      doms: [EdgeDomain] = [#structural, #numeric];
+      loop i {
+        initial .found: (LexRankLevel, [int]) | #none = #none;
+        while i < arity && found is #none;
+        found' = loop j {
+          initial .f2: (LexRankLevel, [int]) | #none = #none;
+          while j < arity && f2 is #none;
+          if j > i {
+            f2' = loop di {
+              initial .f3: (LexRankLevel, [int]) | #none = #none;
+              while di < doms.len && f3 is #none;
+              f3' = check_swap_pair(m, i, j, doms[di] else #outOfBounds -> #numeric, graphs, active);
+            }.f3;
+          };
+        }.f2;
+      }.found
+    },
+  }
+};
+
+/// Filters [cyc] removing indices eliminated by [elim].
+local remove_eliminated(cyc: [int], elim: [int]) -> [int] = loop i {
+  initial .a: [int] = [];
+  while i < cyc.len;
+  ci = cyc[i] else #outOfBounds -> 0;
+  if !bkn_contains_int(elim, ci) {
+    a' = a.push(ci);
+  };
+}.a;
+
+/// Builds a [LexRankLevel] from parameter assignment [assign].
+local build_rank_level(members: [SccFnParams], assign: [int]) -> LexRankLevel {
+  slots = loop i {
+    initial .ss: [LexRankSlot] = [];
+    while i < members.len;
+    p = assign[i] else #outOfBounds -> -1;
+    if p >= 0 {
+      match members[i] {
+        #outOfBounds -> {
+          break;
+        },
+        m -> {
+          pn = m.param_names[p] else #outOfBounds -> SymId(raw: 0);
+          ss' = ss.push(LexRankSlot(def_id: m.def_id, param_index: p, param_name: pn));
+        },
+      };
+    };
+  }.ss;
+  LexRankLevel(def_params: slots)
+}
+
+/// Builds a [CycleWitness] for remaining unranked call indices [rem].
+local build_witness(members: [SccFnParams], graphs: [SizeChangeGraph], rem: [int]) -> CycleWitness {
+  cdefs = loop i {
+    initial .a: [int] = [];
+    while i < members.len;
+    a' = match members[i] { #outOfBounds -> a, m -> a.push(m.def_id) };
+  }.a;
+  csites = loop i {
+    initial .a: [SizeChangeGraph] = [];
+    while i < rem.len;
+    a' = match graphs[rem[i] else #outOfBounds -> 0] { #outOfBounds -> a, g -> a.push(g) };
+  }.a;
+  CycleWitness(cycle_defs: cdefs, call_sites: csites, reason: #noLexicographicRank)
+}
+
+/// Synthesizes a polynomial BKN07 lexicographic parameter ranking for [members] and [graphs].
+infer_bkn07_ranking(members: [SccFnParams], graphs: [SizeChangeGraph]) -> #ok(BknRankResult)
+  | #err(CycleWitness) {
+  d2l = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < members.len;
+    m' = match members[i] { #outOfBounds -> m, fn_m -> m.set(fn_m.def_id, i) };
+  }.m;
+  init_active = loop i {
+    initial .a: [int] = [];
+    while i < graphs.len;
+    match graphs[i] {
+      #outOfBounds -> {
+        break;
+      },
+      g -> if d2l.contains(g.caller) && d2l.contains(g.callee) {
+        a' = a.push(i);
+      },
+    };
+  }.a;
+  st = loop {
+    initial active = init_active;
+    initial .levels: [LexRankLevel] = [];
+    initial .used_swap = false;
+    initial .done = false;
+    initial .failed: [int] | #none = #none;
+    while !done;
+    cyc = bkn_filter_cyclic_calls(members.len, d2l, graphs, active);
+    if cyc.len == 0 {
+      done' = true;
+    } else {
+      match find_lex_level(members, d2l, graphs, cyc) {
+        #none -> match find_single_fn_swap_level(members, graphs, cyc) {
+          #none -> {
+            failed' = cyc;
+            done' = true;
+          },
+          sw -> {
+            used_swap' = true;
+            levels' = levels.push(sw[0]);
+            active' = remove_eliminated(cyc, sw[1]);
+          },
+        },
+        lv -> {
+          levels' = levels.push(build_rank_level(members, lv[0]));
+          active' = remove_eliminated(cyc, lv[1]);
+        },
+      };
+    };
+  };
+  match st.failed {
+    #none -> #ok(BknRankResult(levels: st.levels, used_swap_sum: st.used_swap)),
+    rem -> #err(build_witness(members, graphs, rem)),
+  }
+}

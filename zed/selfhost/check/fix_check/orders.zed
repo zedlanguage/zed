@@ -1,0 +1,115 @@
+//! Structural lattice-order pre-pass separating ascending, descending, bitwise, and definedness orders.
+//!
+//! Mirrors: crates/zed-check/src/fix_check/orders.rs
+
+import check.fix_check.guards.{parse_membership_guard, unwrap_single_expr_block};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.gen.{GenVarUpdate, LoopSyntaxSummary};
+
+import syntax.ast.ids.{ExprId};
+
+/// Specific lattice carrier recognized for a `Fix(Lattice)` variable.
+type LatticeKind = #setUnion | #boolOr | #boolAnd | #intMax | #intMin | #bitOr | #bitAnd;
+
+/// Classification of one generation variable's updates across a loop body.
+type VarDomainClass = #lattice(LatticeKind) | #definedness | #identity;
+
+/// Lattice progression direction of a single generation variable.
+type VarOrder = #invariant | #asc | #desc | #bitAsc | #bitDesc | #definedness | #unknown;
+
+/// Maps [lk] to its [VarOrder].
+lattice_kind_var_order(lk: LatticeKind) -> VarOrder = match lk {
+  #setUnion -> #asc,
+  #boolOr -> #asc,
+  #intMax -> #asc,
+  #boolAnd -> #desc,
+  #intMin -> #desc,
+  #bitOr -> #bitAsc,
+  #bitAnd -> #bitDesc,
+};
+
+/// Returns `true` iff [lk] requires bounded integer finite-height ACC verification.
+lattice_kind_requires_bounded_int_acc(lk: LatticeKind) -> bool = lk is #intMax
+  || lk is #intMin
+  || lk is #bitOr
+  || lk is #bitAnd;
+
+/// Combines two [VarOrder] inferences for the same generation variable.
+local combine_order(prev: VarOrder | #none, next: VarOrder) -> VarOrder = match prev {
+  #none -> next,
+  #invariant -> next,
+  p -> if next is #invariant { p } else if p == next { p } else { #unknown },
+};
+
+/// Classifies the update RHS expression [rhs] of variable [base] into a [VarOrder].
+local classify_rhs_order(ast: AstArena, it: StringInterner, base: SymId, rhs: ExprId) -> VarOrder {
+  e = unwrap_single_expr_block(ast, rhs);
+  match arena_expr(ast, e) {
+    #name(s) -> if s.raw == base.raw then #invariant else #unknown,
+    #binary(b) -> {
+      has_self = match arena_expr(ast, b.lhs) { #name(s) -> s.raw == base.raw, _ -> false }
+        || match arena_expr(ast, b.rhs) { #name(s) -> s.raw == base.raw, _ -> false };
+      if !has_self { #unknown } else { match b.op { #or -> #asc, #and -> #desc, _ -> #unknown } }
+    },
+    #call(c) -> match arena_expr(ast, c.callee) {
+      #name(fn_s) -> {
+        nm = match interner_resolve(it, fn_s) { #none -> "", s -> s };
+        if nm == "max" { #asc } else if nm == "min" { #desc } else if nm == "bitOr" { #bitAsc } else if nm
+          == "bitAnd" { #bitDesc } else { #unknown }
+      },
+      _ -> #unknown,
+    },
+    #methodCall(mc) -> {
+      on_self = match arena_expr(ast, mc.receiver) { #name(s) -> s.raw == base.raw, _ -> false };
+      mn = match interner_resolve(it, mc.method) { #none -> "", s -> s };
+      if !on_self { #unknown } else if mn == "union" || mn == "insert" { #asc } else if mn == "insertIfAbsent"
+        || mn == "mergeNew" { #definedness } else { #unknown }
+    },
+    #if(ie) -> match parse_membership_guard(ast, it, ie.cond) {
+      #none -> #unknown,
+      mg -> if mg[0].raw == base.raw then #definedness else #unknown,
+    },
+    _ -> #unknown,
+  }
+}
+
+/// Pre-classifies every generation variable in [summary] into its [VarOrder].
+preclassify_var_orders(ast: AstArena, it: StringInterner, summary: LoopSyntaxSummary) -> Map(int, VarOrder) {
+  m0 = loop i {
+    initial .m: Map(int, VarOrder) = Map();
+    while i < summary.gen_vars.len;
+    v = summary.gen_vars[i] else #outOfBounds -> SymId(raw: 0);
+    m' = m.set(v.raw, #invariant);
+  }.m;
+  loop i {
+    initial .m = m0;
+    while i < summary.gen_updates.len;
+    match summary.gen_updates[i] {
+      #outOfBounds -> {
+        break;
+      },
+      upd -> {
+        base = upd.base_sym;
+        if !(base is #none) {
+          ord: VarOrder = match upd.kind {
+            #primedKeyedPush -> #definedness,
+            #primedBind -> match upd.stmt {
+              #none -> #unknown,
+              sid -> match arena_stmt(ast, sid) {
+                #bind(sb) -> classify_rhs_order(ast, it, base, sb.value),
+                _ -> #unknown,
+              },
+            },
+            _ -> #unknown,
+          };
+          prev: VarOrder | #none = m.get(base.raw) else #notFound -> #none;
+          m' = m.set(base.raw, combine_order(prev, ord));
+        };
+      },
+    };
+  }.m
+}

@@ -1,0 +1,329 @@
+//! Core model types, layout erasure plans, interface-predicate contracts, and diagnostics for `@erased`.
+//!
+//! Mirrors: crates/zed-check/src/erased/model.rs
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
+
+import diag.repair.{repair_single};
+
+import diag.text_util.{str_cmp_bytes};
+
+import hash.digest.{Digest, digest_cmp, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+/// Permanent diagnostic code for reading an `@erased` field or declaration in runtime code.
+E_ERASED_RUNTIME_READ = "E_ERASED_RUNTIME_READ";
+
+/// Permanent diagnostic code for effectful/impure operations inside an `@erased` expression.
+E_ERASED_IMPURE_EXPR = "E_ERASED_IMPURE_EXPR";
+
+/// Permanent diagnostic code for malformed `@erased(...)` annotations or unknown fields.
+E_ERASED_INVALID_ANNOT = "E_ERASED_INVALID_ANNOT";
+
+/// Permanent diagnostic code for provider violations of `@erased` interface predicates or laws.
+E_ERASED_INTERFACE_VIOLATION = "E_ERASED_INTERFACE_VIOLATION";
+
+/// Framed `Domain::Type` BLAKE3 tag for runtime layout digests.
+ERASED_LAYOUT_HASH_TAG = "zed.check.erased.layout.v1";
+
+/// Framed `Domain::Type` BLAKE3 tag for interface-pinned digests.
+ERASED_INTERFACE_HASH_TAG = "zed.check.erased.interface.v1";
+
+/// Resolves [sym] in [interner], falling back to `"_"`.
+erased_sym_str(interner: StringInterner, sym: SymId) -> Utf8String = match interner_resolve(interner, sym) {
+  #none -> "_",
+  s -> s,
+};
+
+/// Specification vs runtime evaluation context enforced on every AST node.
+type SpecContext = #runtime | #law | #ensure | #invariant | #proof | #erasedExpr;
+
+/// Returns `true` iff `@erased` reads are permitted in [ctx].
+spec_context_allows_erased_read(ctx: SpecContext) -> bool = !(ctx is #runtime);
+
+/// Returns `true` iff pure-expression discipline is enforced in [ctx].
+spec_context_requires_pure(ctx: SpecContext) -> bool = !(ctx is #runtime);
+
+/// Metadata for a single `@erased` struct field (`design/04-06 §5`).
+struct ErasedFieldSpec {
+  struct_name: SymId,
+  field_name: SymId,
+  is_local: bool,
+  ty_name: Utf8String,
+  span: Span,
+}
+
+/// One field entry inside an [ErasedLayoutPlan].
+struct ErasedLayoutField {
+  name: SymId,
+  is_erased: bool,
+  is_local: bool,
+  runtime_bytes: int,
+  runtime_offset: int | #none,
+}
+
+/// Post-erasure runtime memory layout plan for a struct before `ResidualZir`.
+struct ErasedLayoutPlan {
+  struct_name: SymId,
+  fields: [ErasedLayoutField],
+  runtime_fields: [SymId],
+  erased_fields: [SymId],
+  total_runtime_bytes: int,
+  erased_runtime_bytes: int,
+  runtime_layout_digest: Digest,
+}
+
+/// Computes the canonical BLAKE3 digest over runtime-only field layouts.
+erased_layout_compute_runtime_digest(
+  struct_name: SymId,
+  fields: [ErasedLayoutField],
+  interner: StringInterner,
+) -> Digest {
+  rt_count = loop i {
+    initial .c = 0;
+    while i < fields.len;
+    c' = match fields[i] { #outOfBounds -> c, f -> if !f.is_erased then c + 1 else c };
+  }.c;
+  h0 = hasher_new(#type)
+    .write_str(ERASED_LAYOUT_HASH_TAG)
+    .write_str(erased_sym_str(interner, struct_name))
+    .write_u64(rt_count);
+  h1 = loop i {
+    initial .h = h0;
+    while i < fields.len;
+    match fields[i] {
+      #outOfBounds -> {
+        break;
+      },
+      f -> if !f.is_erased {
+        off = match f.runtime_offset { #none -> 0, o -> o };
+        h' = h.write_str(erased_sym_str(interner, f.name)).write_u64(f.runtime_bytes).write_u64(off);
+      },
+    };
+  }.h;
+  h1.finish
+}
+
+/// Abstract `@erased` specification predicate declared inside an `interface`.
+struct ErasedInterfacePredicate { name: SymId, param_names: [SymId], signature_digest: Digest, span: Span }
+
+/// Interface specification combining runtime members, `@erased` predicates, and laws.
+struct ErasedInterfaceSpec {
+  name: SymId,
+  runtime_members: [SymId],
+  erased_predicates: [ErasedInterfacePredicate],
+  law_obligations: [(Utf8String, Digest)],
+}
+
+/// Sorts UTF-8 strings lexicographically (`O(n log n)`).
+local sort_strs(xs: [Utf8String]) -> [Utf8String] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .arr = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [Utf8String] = [];
+        while lo < n;
+        mid = min(lo + width, n);
+        hi = min(lo + width * 2, n);
+        merged = loop {
+          initial .i = lo;
+          initial .j = mid;
+          initial .acc = out;
+          while i < mid && j < hi;
+          ei = arr[i] else #outOfBounds -> "";
+          ej = arr[j] else #outOfBounds -> "";
+          if str_cmp_bytes(ei, ej) <= 0 {
+            acc' = acc.push(ei);
+            i' = i + 1;
+          } else {
+            acc' = acc.push(ej);
+            j' = j + 1;
+          };
+        };
+        t1 = loop {
+          initial i = merged.i;
+          initial .acc = merged.acc;
+          while i < mid;
+          acc' = acc.push(arr[i] else #outOfBounds -> "");
+          i' = i + 1;
+        }.acc;
+        t2 = loop {
+          initial j = merged.j;
+          initial .acc = t1;
+          while j < hi;
+          acc' = acc.push(arr[j] else #outOfBounds -> "");
+          j' = j + 1;
+        }.acc;
+        out' = t2;
+        lo' = hi;
+      }.out;
+      arr' = next;
+      width' = width * 2;
+    }.arr
+  }
+}
+
+/// Sorts `(Utf8String, Digest)` pairs lexicographically (`O(n log n)`).
+local sort_str_digs(xs: [(Utf8String, Digest)]) -> [(Utf8String, Digest)] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    def_p = ("", digest_zero());
+    loop {
+      initial .arr = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [(Utf8String, Digest)] = [];
+        while lo < n;
+        mid = min(lo + width, n);
+        hi = min(lo + width * 2, n);
+        merged = loop {
+          initial .i = lo;
+          initial .j = mid;
+          initial .acc = out;
+          while i < mid && j < hi;
+          ei = arr[i] else #outOfBounds -> def_p;
+          ej = arr[j] else #outOfBounds -> def_p;
+          c1 = str_cmp_bytes(ei[0], ej[0]);
+          ord = if c1 != 0 then c1 else digest_cmp(ei[1], ej[1]);
+          if ord <= 0 {
+            acc' = acc.push(ei);
+            i' = i + 1;
+          } else {
+            acc' = acc.push(ej);
+            j' = j + 1;
+          };
+        };
+        t1 = loop {
+          initial i = merged.i;
+          initial .acc = merged.acc;
+          while i < mid;
+          acc' = acc.push(arr[i] else #outOfBounds -> def_p);
+          i' = i + 1;
+        }.acc;
+        t2 = loop {
+          initial j = merged.j;
+          initial .acc = t1;
+          while j < hi;
+          acc' = acc.push(arr[j] else #outOfBounds -> def_p);
+          j' = j + 1;
+        }.acc;
+        out' = t2;
+        lo' = hi;
+      }.out;
+      arr' = next;
+      width' = width * 2;
+    }.arr
+  }
+}
+
+/// Computes the canonical interface signature digest for interface-pinned proof reuse.
+erased_interface_digest(spec: ErasedInterfaceSpec, interner: StringInterner) -> Digest {
+  h0 = hasher_new(#type).write_str(ERASED_INTERFACE_HASH_TAG).write_str(erased_sym_str(interner, spec.name));
+  rt_raw = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < spec.runtime_members.len;
+    s = spec.runtime_members[i] else #outOfBounds -> SymId(raw: 0);
+    acc' = acc.push(erased_sym_str(interner, s));
+  }.acc;
+  rt_sorted = sort_strs(rt_raw);
+  h1 = loop i {
+    initial .h = h0.write_u64(rt_sorted.len);
+    while i < rt_sorted.len;
+    h' = h.write_str(rt_sorted[i] else #outOfBounds -> "");
+  }.h;
+  ps_raw = loop i {
+    initial .acc: [(Utf8String, Digest)] = [];
+    while i < spec.erased_predicates.len;
+    match spec.erased_predicates[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        acc' = acc.push((erased_sym_str(interner, p.name), p.signature_digest));
+      },
+    };
+  }.acc;
+  ps_sorted = sort_str_digs(ps_raw);
+  h2 = loop i {
+    initial .h = h1.write_u64(ps_sorted.len);
+    while i < ps_sorted.len;
+    p = ps_sorted[i] else #outOfBounds -> ("", digest_zero());
+    h' = h.write_str(p[0]).write_digest(p[1]);
+  }.h;
+  ls_sorted = sort_str_digs(spec.law_obligations);
+  h3 = loop i {
+    initial .h = h2.write_u64(ls_sorted.len);
+    while i < ls_sorted.len;
+    l = ls_sorted[i] else #outOfBounds -> ("", digest_zero());
+    h' = h.write_str(l[0]).write_digest(l[1]);
+  }.h;
+  h3.finish
+}
+
+/// Concrete provider model checked against an [ErasedInterfaceSpec].
+struct ErasedProviderSpec {
+  name: SymId,
+  impl_digest: Digest,
+  runtime_members: [SymId],
+  erased_predicate_impls: [(SymId, bool, Span)],
+  proved_laws: [Digest],
+  span: Span,
+}
+
+/// Payload for `#runtimeRead` in [ErasedRefusal].
+struct ErasedRuntimeReadInfo { span: Span, owner: Utf8String, field: Utf8String, is_field: bool }
+
+/// Payload for `#impureExpr` in [ErasedRefusal].
+struct ErasedImpureInfo { span: Span, construct: Utf8String }
+
+/// Payload for `#invalidAnnot` or `#interfaceViolation` in [ErasedRefusal].
+struct ErasedDetailInfo { span: Span, detail: Utf8String }
+
+/// Structured fail-closed refusal emitted by `@erased` checking.
+type ErasedRefusal = #runtimeRead(ErasedRuntimeReadInfo)
+  | #impureExpr(ErasedImpureInfo)
+  | #invalidAnnot(ErasedDetailInfo)
+  | #interfaceViolation(ErasedDetailInfo);
+
+/// Returns the permanent diagnostic code for [r].
+erased_refusal_code(r: ErasedRefusal) -> Utf8String = match r {
+  #runtimeRead(_) -> E_ERASED_RUNTIME_READ,
+  #impureExpr(_) -> E_ERASED_IMPURE_EXPR,
+  #invalidAnnot(_) -> E_ERASED_INVALID_ANNOT,
+  #interfaceViolation(_) -> E_ERASED_INTERFACE_VIOLATION,
+};
+
+/// Renders [r] as a structured [DiagDoc] with verified closed repairs.
+erased_refusal_to_diag(r: ErasedRefusal) -> DiagDoc = match r {
+  #runtimeRead(info) -> {
+    kind = if info.is_field then "field" else "declaration";
+    p1 = "cannot read `@erased` " ++ kind ++ " `" ++ info.owner ++ "." ++ info.field;
+    msg = p1 ++ "` in runtime code; `@erased` members erase to 0 runtime bytes";
+    n1 = "reads of `@erased` members are permitted exclusively inside `law`, `@ensure`, ";
+    note = n1 ++ "`@invariant`, `proof`, and other `@erased` expressions";
+    rep = repair_single(
+      info.span,
+      "@ensure(" ++ info.field ++ ")",
+      "move this read into a specification context (`@ensure`, `@invariant`, `law`, or `proof`)",
+    );
+    diag_with_repair(diag_with_note(diag_error(E_ERASED_RUNTIME_READ, info.span, msg), note), rep)
+  },
+  #impureExpr(info) -> {
+    msg = "`@erased` specification expression cannot perform effectful `" ++ info.construct ++ "`";
+    note = "`@erased` fields and predicates must be pure Zed expressions";
+    diag_with_note(diag_error(E_ERASED_IMPURE_EXPR, info.span, msg), note)
+  },
+  #invalidAnnot(info) -> diag_error(E_ERASED_INVALID_ANNOT, info.span, info.detail),
+  #interfaceViolation(info) -> diag_error(E_ERASED_INTERFACE_VIOLATION, info.span, info.detail),
+};

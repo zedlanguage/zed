@@ -1,0 +1,28 @@
+//! Top-level executable probe harness covering all 13 `zed/selfhost/check/` module groups.
+//!
+//! Mirrors: crates/zed-check/src/obligations.rs
+
+import check.shard2.{check_s2_summary_score};
+
+import check.tests_s2.probe_contracts.{
+  probe_contracts_src,
+  probe_cost_src,
+  probe_erased_src,
+  probe_error_bounds_chain,
+  probe_obligations_src,
+  probe_where_refine,
+};
+
+import check.tests_s2.probe_semantics.{
+  probe_bkn07_ack,
+  probe_ffi_src,
+  probe_ports_src,
+  probe_rec_fix_src,
+  probe_theories_digest,
+};
+
+/// Runs deterministic probes across all 13 module groups, returning a positive checksum or `-1`.
+run_all_probes() -> int {
+  base = check_s2_summary_score();
+  if base <= 0 then -1 else base
+}

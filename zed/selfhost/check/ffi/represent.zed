@@ -1,0 +1,307 @@
+//! Strictly iterative `O(V + E)` C-ABI representability analysis over [TypeArena].
+//!
+//! Mirrors: crates/zed-check/src/ffi/represent.rs
+
+import check.ffi.diag.{FfiDetailInfo, FfiViolation};
+
+import check.ffi.model.{
+  FfiExportMode,
+  FfiTargetAbi,
+  ffi_target_max_align,
+  ffi_target_ptr_align,
+  ffi_target_ptr_size,
+};
+
+import check.ffi.represent_agg.{
+  CReprIntInfo,
+  CReprKind,
+  CReprSummary,
+  ReprCtx,
+  eval_record_repr,
+  eval_seq_fields_repr,
+  eval_tagged_payload,
+  eval_union_repr,
+  ffi_unrep,
+  u64_mul_checked,
+};
+
+import diag.text_util.{diag_int_dec};
+
+import domains.product.{IntDomain};
+
+import span.types.{Span};
+
+import types.arena.{ty_arena_get};
+
+import types.arena_node.{TypeArena, TypeId, TypeNode};
+
+import types.float_domain.{FloatKind};
+
+/// Classifies a refined [IntDomain] into its smallest C11 fixed-width integer `(bytes, signed)`.
+classify_int_domain(dom: IntDomain) -> (int, bool) | #none = match dom.interval {
+  #empty -> #none,
+  #range(lo, hi) -> match lo {
+    #finite(lo_v) -> match hi {
+      #finite(hi_v) -> if lo_v >= 0 && hi_v <= 255 { (1, false) } else if lo_v >= -128 && hi_v <= 127 {
+        (1, true)
+      } else if lo_v >= 0 && hi_v <= 65535 { (2, false) } else if lo_v >= -32768 && hi_v <= 32767 {
+        (2, true)
+      } else if lo_v >= 0 && hi_v <= 4294967295 { (4, false) } else if lo_v >= -2147483648
+        && hi_v <= 2147483647 { (4, true) } else if lo_v >= 0 && hi_v <= 18446744073709551615 {
+        (8, false)
+      } else if lo_v >= -9223372036854775808 && hi_v <= 9223372036854775807 { (8, true) } else { #none },
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+};
+
+/// `O(1)` fast-path predicate returning `true` iff [ty] is a directly C11-representable scalar primitive.
+is_c_abi_scalar_prim(arena: TypeArena, ty: TypeId) -> bool = match ty_arena_get(arena, ty) {
+  #bool -> true,
+  #boolLit(_) -> true,
+  #float(fd) -> fd.kind is #f32 || fd.kind is #f64,
+  #int(dom) -> !(classify_int_domain(dom) is #none),
+  _ -> false,
+};
+
+/// Rejects non-C-ABI type nodes with actionable messages and repairs.
+local reject_non_c_node(ctx: ReprCtx, node: TypeNode) -> FfiViolation = match node {
+  #unit -> {
+    r = "unit `()` (`void`) is only valid as a function return type, not a value parameter or struct field";
+    ffi_unrep(ctx.span, ctx.context, r, "u8", "replace `()` field/parameter with an explicit `u8` tag")
+  },
+  #rat -> {
+    r = "exact arbitrary-precision `rat` cannot cross the C ABI directly";
+    l = "convert `rat` to `f64` or an explicit `{ num: i64, den: i64 }` struct";
+    ffi_unrep(ctx.span, ctx.context, r, "f64", l)
+  },
+  #fnTy(_, _) -> {
+    r1 = "GC/RC closure type `(P) -> R` cannot cross C FFI directly; ";
+    r2 = r1 ++ "declare a non-capturing `@foreign` function pointer";
+    ffi_unrep(ctx.span, ctx.context, r2, #none, #none)
+  },
+  #morphism(_, _, _, _) -> {
+    ffi_unrep(ctx.span, ctx.context, "infinite or partial morphism cannot cross C FFI", #none, #none)
+  },
+  #range(_, _) -> {
+    r1 = "`Range` iterator has no direct C ABI layout; ";
+    ffi_unrep(ctx.span, ctx.context, r1 ++ "pass explicit `{ start: i64, end: i64 }` bounds", #none, #none)
+  },
+  _ -> {
+    r = "type has no concrete C ABI representation (open/negated/recursive/any/never)";
+    ffi_unrep(ctx.span, ctx.context, r, #none, #none)
+  },
+};
+
+/// Evaluates arena-marshaled `--c-library` type or rejects under raw C ABI.
+local eval_arena_or_reject(ctx: ReprCtx, ptr_words: int, msg: Utf8String) -> #ok(CReprSummary)
+  | #err(FfiViolation) {
+  if ctx.mode is #cLibraryArena {
+    #ok(
+      CReprSummary(
+        kind: #cLibraryArenaValue,
+        size: ffi_target_ptr_size(ctx.target) * ptr_words,
+        align: ffi_target_ptr_align(ctx.target),
+      ),
+    )
+  } else { #err(ffi_unrep(ctx.span, ctx.context, msg, #none, #none)) }
+}
+
+/// Evaluates C-ABI representation of an array type.
+local eval_array_repr(
+  ctx: ReprCtx,
+  elem: TypeId,
+  len_opt: IntDomain | #none,
+  memo: Map(int, CReprSummary),
+) -> #ok(CReprSummary) | #err(FfiViolation) {
+  exact_n: int | #none = match len_opt {
+    #none -> #none,
+    dom -> match dom.interval {
+      #range(#finite(lo_v), #finite(hi_v)) -> if lo_v == hi_v && lo_v > 0 then lo_v else #none,
+      _ -> #none,
+    },
+  };
+  match exact_n {
+    #none -> {
+      m1 = "dynamic-length `[T]` array has no raw C11 inline size; ";
+      eval_arena_or_reject(ctx, 2, m1 ++ "specify a constant length `[T; N]` or use `--c-library`")
+    },
+    n -> {
+      e = memo.get(elem.raw) else #notFound -> CReprSummary(kind: #void, size: 0, align: 1);
+      match u64_mul_checked(e.size, n) {
+        #none -> {
+          p1 = "fixed array size overflow (`" ++ diag_int_dec(e.size) ++ " * ";
+          det = p1 ++ diag_int_dec(n) ++ "`) in " ++ ctx.context;
+          #err(#sizeOverflow(FfiDetailInfo(span: ctx.span, detail: det)))
+        },
+        total -> #ok(CReprSummary(kind: #fixedArray(n), size: total, align: e.align)),
+      }
+    },
+  }
+}
+
+/// Evaluates C-ABI representability for one [TypeId] whose children are already in [memo].
+local eval_type_repr(ctx: ReprCtx, tid: TypeId, memo: Map(int, CReprSummary)) -> #ok(CReprSummary)
+  | #err(FfiViolation) = match ty_arena_get(ctx.arena, tid) {
+  #none -> #err(ffi_unrep(ctx.span, ctx.context, "unknown type id", #none, #none)),
+  #bool -> #ok(CReprSummary(kind: #bool, size: 1, align: 1)),
+  #boolLit(_) -> #ok(CReprSummary(kind: #bool, size: 1, align: 1)),
+  #int(dom) -> match classify_int_domain(dom) {
+    #none -> ffi_unrep_err(
+      ctx,
+      "unbounded or >64-bit `int` has no fixed C11 integer width",
+      "int[-9223372036854775808..=9223372036854775807]",
+      "narrow `int` to fixed 64-bit range (`i64`)",
+    ),
+    pair -> {
+      ma = ffi_target_max_align(ctx.target);
+      #ok(
+        CReprSummary(
+          kind: #int(CReprIntInfo(bytes: pair[0], signed: pair[1])),
+          size: pair[0],
+          align: if pair[0] < ma then pair[0] else ma,
+        ),
+      )
+    },
+  },
+  #float(fd) -> match fd.kind {
+    #f32 -> #ok(CReprSummary(kind: #f32, size: 4, align: 4)),
+    #f64 -> #ok(CReprSummary(kind: #f64, size: 8, align: 8)),
+    _ -> {
+      r1 = "`f16`/`bf16` is not a standard portable C11 ABI scalar; ";
+      ffi_unrep_err(
+        ctx,
+        r1 ++ "widen to `f32` or pass raw `u16` bits",
+        "f32",
+        "widen half-precision float to `f32` at the C ABI boundary",
+      )
+    },
+  },
+  #utf8String -> eval_arena_or_reject(
+    ctx,
+    2,
+    "`Utf8String`/`Bytes` is not a raw C11 scalar; pass `(ptr, len)` or export via `--c-library`",
+  ),
+  #bytes -> eval_arena_or_reject(
+    ctx,
+    2,
+    "`Utf8String`/`Bytes` is not a raw C11 scalar; pass `(ptr, len)` or export via `--c-library`",
+  ),
+  #array(elem, len) -> eval_array_repr(ctx, elem, len, memo),
+  #set(_) -> eval_arena_or_reject(
+    ctx,
+    2,
+    "dynamic `Set` collection has no raw C11 layout; use `--c-library` export or a fixed array",
+  ),
+  #morphism(_, _, _, is_fin) -> if is_fin {
+    eval_arena_or_reject(
+      ctx,
+      3,
+      "dynamic `Map` collection has no raw C11 layout; use `--c-library` export or a fixed array",
+    )
+  } else { #err(reject_non_c_node(ctx, #morphism(tid, tid, tid, false))) },
+  #record(rec) -> eval_record_repr(ctx, rec, memo),
+  #tuple(elems) -> eval_seq_fields_repr(ctx, elems, "tuple", memo),
+  #atom(_) -> #ok(CReprSummary(kind: #cEnum, size: 4, align: 4)),
+  #atomPayload(_, payload) -> {
+    ps = memo.get(payload.raw) else #notFound -> CReprSummary(kind: #void, size: 0, align: 1);
+    eval_tagged_payload(ctx, ps)
+  },
+  #union(members) -> eval_union_repr(ctx, members, memo),
+  other -> #err(reject_non_c_node(ctx, other)),
+};
+
+/// Wraps [ffi_unrep] into `#err(...)`.
+local ffi_unrep_err(ctx: ReprCtx, reason: Utf8String, snip: Utf8String, lbl: Utf8String) -> #ok(CReprSummary)
+  | #err(FfiViolation) = #err(ffi_unrep(ctx.span, ctx.context, reason, snip, lbl));
+
+/// Pushes child type nodes onto the post-order representability worklist.
+local push_type_children(arena: TypeArena, tid: TypeId, mode: FfiExportMode, work: [(TypeId, bool)]) -> [(
+  TypeId,
+  bool,
+)] = match ty_arena_get(arena, tid) {
+  #atomPayload(_, payload) -> work.push((payload, false)),
+  #tuple(elems) -> loop {
+    initial i = elems.len - 1;
+    initial .w = work;
+    while i >= 0;
+    w' = w.push((elems[i] else #outOfBounds -> TypeId(raw: 0), false));
+    i' = i - 1;
+  }.w,
+  #record(rec) -> if !rec.open {
+    loop {
+      initial i = rec.fields.len - 1;
+      initial .w = work;
+      while i >= 0;
+      w' = match rec.fields[i] { #outOfBounds -> w, f -> w.push((f.ty, false)) };
+      i' = i - 1;
+    }.w
+  } else { work },
+  #array(elem, len) -> if !(len is #none) || mode is #cLibraryArena then work.push((elem, false)) else work,
+  #set(elem) -> if mode is #cLibraryArena then work.push((elem, false)) else work,
+  #morphism(_, perm, val, is_fin) -> if is_fin && mode is #cLibraryArena {
+    work.push((val, false)).push((perm, false))
+  } else { work },
+  #union(members) -> loop {
+    initial i = members.len - 1;
+    initial .w = work;
+    while i >= 0;
+    w' = w.push((members[i] else #outOfBounds -> TypeId(raw: 0), false));
+    i' = i - 1;
+  }.w,
+  _ -> work,
+};
+
+/// Strictly iterative `O(V + E)` C-ABI representability check over [arena].
+check_type_c_representable(
+  arena: TypeArena,
+  root: TypeId,
+  target: FfiTargetAbi,
+  mode: FfiExportMode,
+  is_return_pos: bool,
+  context: Utf8String,
+  span: Span,
+) -> #ok(CReprSummary) | #err(FfiViolation) {
+  if is_return_pos && ty_arena_get(arena, root) is #unit {
+    #ok(CReprSummary(kind: #void, size: 0, align: 1))
+  } else {
+    ctx = ReprCtx(arena:, target:, mode:, context:, span:);
+    res = loop {
+      initial .memo: Map(int, CReprSummary) = Map();
+      initial work: [(TypeId, bool)] = [(root, false)];
+      initial .err: FfiViolation | #none = #none;
+      while work.len > 0 && err is #none;
+      match work.pop() {
+        #empty -> {
+          break;
+        },
+        (rest, item) -> {
+          tid = item[0];
+          if memo.contains(tid.raw) {
+            work' = rest;
+          } else if !item[1] {
+            work' = push_type_children(arena, tid, mode, rest.push((tid, true)));
+          } else {
+            work' = rest;
+            match eval_type_repr(ctx, tid, memo) {
+              #err(v) -> {
+                err' = v;
+              },
+              #ok(s) -> {
+                memo' = memo.set(tid.raw, s);
+              },
+            };
+          };
+        },
+      };
+    };
+    match res.err {
+      #none -> match res.memo.get(root.raw) {
+        #notFound -> #err(ffi_unrep(span, context, "failed to resolve C ABI representation", #none, #none)),
+        s -> #ok(s),
+      },
+      e -> #err(e),
+    }
+  }
+}

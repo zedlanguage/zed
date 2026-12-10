@@ -1,0 +1,245 @@
+//! Strictly iterative structural equality and hashing for [TheoryVal] and [TheoryExpr].
+//!
+//! Mirrors: crates/zed-check/src/theories/expr_traits.rs
+
+import check.theories.expr.{
+  TheoryBinOp,
+  TheoryExpr,
+  TheoryUnOp,
+  TheoryVal,
+  theory_binop_tag,
+  theory_bool_lit,
+  theory_unop_tag,
+};
+
+/// Compares two [TheoryUnOp] values for equality.
+///
+/// ## Params
+/// - [a]: Left unary operator.
+/// - [b]: Right unary operator.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are identical.
+theory_unop_eq(a: TheoryUnOp, b: TheoryUnOp) -> bool = theory_unop_tag(a) == theory_unop_tag(b);
+
+/// Compares two [TheoryBinOp] values for equality.
+///
+/// ## Params
+/// - [a]: Left binary operator.
+/// - [b]: Right binary operator.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are identical.
+theory_binop_eq(a: TheoryBinOp, b: TheoryBinOp) -> bool = theory_binop_tag(a) == theory_binop_tag(b);
+
+/// Pushes zipped pairs from [xs] and [ys] onto [stack] in reverse order.
+///
+/// ## Params
+/// - [stack]: Active value pair stack.
+/// - [xs]: Left value slice.
+/// - [ys]: Right value slice.
+///
+/// ## Returns
+/// Extended pair stack.
+local push_val_pairs_rev(stack: [(TheoryVal, TheoryVal)], xs: [TheoryVal], ys: [TheoryVal]) -> [(
+  TheoryVal,
+  TheoryVal,
+)] = loop {
+  initial i = xs.len - 1;
+  initial .acc = stack;
+  while i >= 0;
+  vx = xs[i] else #outOfBounds -> #bool(false);
+  vy = ys[i] else #outOfBounds -> #bool(false);
+  acc' = acc.push((vx, vy));
+  i' = i - 1;
+}.acc;
+
+/// Strictly iterative structural equality over [TheoryVal].
+///
+/// ## Params
+/// - [a]: Left ground value.
+/// - [b]: Right ground value.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are structurally identical.
+theory_val_eq(a: TheoryVal, b: TheoryVal) -> bool = loop {
+  initial stack: [(TheoryVal, TheoryVal)] = [(a, b)];
+  initial .same = true;
+  while stack.len > 0 && same;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, pair) -> match pair[0] {
+      #bool(x) -> match pair[1] {
+        #bool(y) -> {
+          stack' = rest;
+          if x != y {
+            same' = false;
+          };
+        },
+        _ -> {
+          same' = false;
+        },
+      },
+      #int(x) -> match pair[1] {
+        #int(y) -> {
+          stack' = rest;
+          if x != y {
+            same' = false;
+          };
+        },
+        _ -> {
+          same' = false;
+        },
+      },
+      #atom(x) -> match pair[1] {
+        #atom(y) -> {
+          stack' = rest;
+          if x.raw != y.raw {
+            same' = false;
+          };
+        },
+        _ -> {
+          same' = false;
+        },
+      },
+      #tuple(xs) -> match pair[1] {
+        #tuple(ys) -> if xs.len == ys.len {
+          stack' = push_val_pairs_rev(rest, xs, ys);
+        } else {
+          same' = false;
+        },
+        _ -> {
+          same' = false;
+        },
+      },
+    },
+  };
+}.same;
+
+/// Pushes zipped expression pairs from [xs] and [ys] onto [stack] in reverse order.
+///
+/// ## Params
+/// - [stack]: Active expression pair stack.
+/// - [xs]: Left expression slice.
+/// - [ys]: Right expression slice.
+///
+/// ## Returns
+/// Extended expression pair stack.
+local push_expr_pairs_rev(stack: [(TheoryExpr, TheoryExpr)], xs: [TheoryExpr], ys: [TheoryExpr]) -> [(
+  TheoryExpr,
+  TheoryExpr,
+)] = loop {
+  initial i = xs.len - 1;
+  initial .acc = stack;
+  while i >= 0;
+  ex = xs[i] else #outOfBounds -> theory_bool_lit(false);
+  ey = ys[i] else #outOfBounds -> theory_bool_lit(false);
+  acc' = acc.push((ex, ey));
+  i' = i - 1;
+}.acc;
+
+/// Performs one comparison step for [theory_expr_eq] on compound expression forms.
+///
+/// ## Params
+/// - [a]: Left expression.
+/// - [b]: Right expression.
+/// - [rest]: Remaining pair stack.
+///
+/// ## Returns
+/// Pair `(matches, updated_stack)`.
+local eq_step_compound(a: TheoryExpr, b: TheoryExpr, rest: [(TheoryExpr, TheoryExpr)]) -> (
+  bool,
+  [(TheoryExpr, TheoryExpr)],
+) = match a {
+  #ifExpr(x) -> match b {
+    #ifExpr(y) -> (
+      true,
+      rest.push((x.else_branch, y.else_branch)).push((x.then_branch, y.then_branch)).push((x.cond, y.cond)),
+    ),
+    _ -> (false, rest),
+  },
+  #tuple(xs) -> match b {
+    #tuple(ys) -> if xs.len == ys.len then (true, push_expr_pairs_rev(rest, xs, ys)) else (false, rest),
+    _ -> (false, rest),
+  },
+  #call(x) -> match b {
+    #call(y) -> if x.func.raw == y.func.raw && x.args.len == y.args.len {
+      (true, push_expr_pairs_rev(rest, x.args, y.args))
+    } else { (false, rest) },
+    _ -> (false, rest),
+  },
+  #letExpr(x) -> match b {
+    #letExpr(y) -> if x.name.raw == y.name.raw {
+      (true, rest.push((x.body, y.body)).push((x.value, y.value)))
+    } else { (false, rest) },
+    _ -> (false, rest),
+  },
+  _ -> (false, rest),
+};
+
+/// Performs one comparison step for [theory_expr_eq].
+///
+/// ## Params
+/// - [a]: Left expression.
+/// - [b]: Right expression.
+/// - [rest]: Remaining pair stack.
+///
+/// ## Returns
+/// Pair `(matches, updated_stack)`.
+local eq_step(a: TheoryExpr, b: TheoryExpr, rest: [(TheoryExpr, TheoryExpr)]) -> (
+  bool,
+  [(TheoryExpr, TheoryExpr)],
+) = match a {
+  #val(x) -> match b { #val(y) -> (theory_val_eq(x, y), rest), _ -> (false, rest) },
+  #var(x) -> match b { #var(y) -> (x.raw == y.raw, rest), _ -> (false, rest) },
+  #unary(x) -> match b {
+    #unary(y) -> if theory_unop_eq(x.op, y.op) then (true, rest.push((x.arg, y.arg))) else (false, rest),
+    _ -> (false, rest),
+  },
+  #binary(x) -> match b {
+    #binary(y) -> if theory_binop_eq(x.op, y.op) {
+      (true, rest.push((x.rhs, y.rhs)).push((x.lhs, y.lhs)))
+    } else { (false, rest) },
+    _ -> (false, rest),
+  },
+  _ -> eq_step_compound(a, b, rest),
+};
+
+/// Strictly iterative structural equality over [TheoryExpr].
+///
+/// ## Params
+/// - [a]: Left expression.
+/// - [b]: Right expression.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are structurally identical.
+theory_expr_eq(a: TheoryExpr, b: TheoryExpr) -> bool = loop {
+  initial stack: [(TheoryExpr, TheoryExpr)] = [(a, b)];
+  initial .same = true;
+  while stack.len > 0 && same;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, pair) -> {
+      step = eq_step(pair[0], pair[1], rest);
+      same' = step[0];
+      stack' = step[1];
+    },
+  };
+}.same;
+
+/// Compares two optional [TheoryExpr] values for structural equality.
+///
+/// ## Params
+/// - [a]: Left optional expression.
+/// - [b]: Right optional expression.
+///
+/// ## Returns
+/// `true` iff both are `#none` or structurally equal expressions.
+theory_opt_expr_eq(a: TheoryExpr | #none, b: TheoryExpr | #none) -> bool = match a {
+  #none -> b is #none,
+  ea -> match b { #none -> false, eb -> theory_expr_eq(ea, eb) },
+};

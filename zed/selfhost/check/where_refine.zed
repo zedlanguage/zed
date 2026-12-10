@@ -1,0 +1,168 @@
+//! Transparent and opaque `where` type refinements, conservative outer bounds, and contracts.
+//!
+//! Mirrors: crates/zed-check/src/where_refine.rs
+
+import check.where_refine.contract.{
+  InterfaceContract,
+  InterfaceFieldContract,
+  ProviderField,
+  ProviderModel,
+  check_provider_conformance,
+  validate_interface_defaults,
+};
+
+import check.where_refine.normalize.{
+  RefineCoercionOutcome,
+  check_refine_coercion,
+  normalize_where_refinement,
+};
+
+import check.where_refine.normalize_cmp.{RefinedType, refined_is_transparent, refined_unrefined};
+
+import check.where_refine.normalize_float.{apply_float_class_finite, detect_base_float_kind};
+
+import check.where_refine.opaque.{
+  ImplicationStore,
+  OpaqueAtom,
+  OpaqueFormula,
+  implication_store_new,
+  opaque_and,
+  opaque_is_bottom,
+};
+
+import check.where_refine.opaque_hash.{OpaqueAtomId, compute_opaque_atom_id, derive_outer_bound};
+
+import check.where_refine.predicate.{
+  E_INTERFACE_CONTRACT_VIOLATION,
+  E_WHERE_ALWAYS_FAILING,
+  E_WHERE_FORWARD_REF,
+  E_WHERE_INVALID_PREDICATE,
+  E_WHERE_REFINEMENT_UNPROVED,
+  RefinementScope,
+  WhereBinOp,
+  WhereExpr,
+  WhereUnaryOp,
+  validate_refinement_scope,
+};
+
+import check.where_refine.subtype.{
+  RefinementFailure,
+  RepairKind,
+  WhereRepairOption,
+  are_refined_disjoint,
+  check_refined_subtype,
+  refined_cover_base,
+};
+
+import domains.product.{IntDomain, idom_meet};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena.{ty_arena_new};
+
+/// Checked opaque `where` clause attached to a surface refined type.
+struct WhereClauseCheck { binder: SymId | #none, pred_expr: ExprId, refined: RefinedType, span: Span }
+
+/// Residual non-transparent refinement constraints attached to a lowered AST type.
+struct ExtraRefinement {
+  len_domain: IntDomain | #none,
+  card_domain: IntDomain | #none,
+  num_domain: IntDomain | #none,
+  den_domain: IntDomain | #none,
+  where_clauses: [WhereClauseCheck],
+}
+
+/// Constructs an empty [ExtraRefinement].
+extra_refinement_empty() -> ExtraRefinement = ExtraRefinement(
+  len_domain: #none,
+  card_domain: #none,
+  num_domain: #none,
+  den_domain: #none,
+  where_clauses: [],
+);
+
+/// Returns `true` iff [ex] carries zero residual constraints.
+extra_refinement_is_empty(ex: ExtraRefinement) -> bool {
+  ex.len_domain is #none
+    && ex.card_domain is #none
+    && ex.num_domain is #none
+    && ex.den_domain is #none
+    && ex.where_clauses.len == 0
+}
+
+/// Meets optional [IntDomain] [dst] with [src], returning `(ok, merged_dom)`.
+meet_opt_dom(dst: IntDomain | #none, src: IntDomain | #none) -> (bool, IntDomain | #none) = match src {
+  #none -> (true, dst),
+  rhs -> match dst {
+    #none -> (true, rhs),
+    lhs -> match idom_meet(lhs, rhs, 256) {
+      #some(tight) -> (true, tight),
+      #none -> (false, lhs),
+      #refusal(_) -> (true, lhs),
+    },
+  },
+};
+
+/// Merges two [ExtraRefinement] records, returning `(consistent, merged)`.
+extra_refinement_merge(a: ExtraRefinement, b: ExtraRefinement) -> (bool, ExtraRefinement) {
+  r1 = meet_opt_dom(a.len_domain, b.len_domain);
+  r2 = meet_opt_dom(a.card_domain, b.card_domain);
+  r3 = meet_opt_dom(a.num_domain, b.num_domain);
+  r4 = meet_opt_dom(a.den_domain, b.den_domain);
+  contra = loop i {
+    initial .bad = false;
+    while i < a.where_clauses.len && !bad;
+    match a.where_clauses[i] {
+      #outOfBounds -> {
+        break;
+      },
+      ca -> {
+        bad' = loop j {
+          initial .f = false;
+          while j < b.where_clauses.len && !f;
+          match b.where_clauses[j] {
+            #outOfBounds -> {
+              break;
+            },
+            cb -> if opaque_is_bottom(opaque_and(ca.refined.opaque, cb.refined.opaque)) {
+              f' = true;
+            },
+          };
+        }.f;
+      },
+    };
+  }.bad;
+  ok = r1[0] && r2[0] && r3[0] && r4[0] && !contra;
+  merged = ExtraRefinement(
+    len_domain: r1[1],
+    card_domain: r2[1],
+    num_domain: r3[1],
+    den_domain: r4[1],
+    where_clauses: a.where_clauses ++ b.where_clauses,
+  );
+  (ok, merged)
+}
+
+/// Summary verifying every `check.where_refine.*` submodule is transitively linked.
+struct WhereRefineSummary { diag_codes: int, transparent_ok: bool }
+
+/// Exercises core `where_refine` surfaces.
+where_refine_summary() -> WhereRefineSummary {
+  a = ty_arena_new();
+  rt = refined_unrefined(a.int_ty);
+  _st = implication_store_new();
+  _fk = detect_base_float_kind(a, a.f64_ty);
+  _fin = apply_float_class_finite(a, a.f64_ty);
+  _codes = [
+    E_WHERE_FORWARD_REF,
+    E_WHERE_REFINEMENT_UNPROVED,
+    E_WHERE_ALWAYS_FAILING,
+    E_WHERE_INVALID_PREDICATE,
+    E_INTERFACE_CONTRACT_VIOLATION,
+  ];
+  WhereRefineSummary(diag_codes: _codes.len, transparent_ok: refined_is_transparent(rt))
+}

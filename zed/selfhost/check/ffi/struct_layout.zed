@@ -1,0 +1,457 @@
+//! Post-erasure `@foreign struct` C ABI layout verification (`@erased` -> 0 runtime bytes).
+//!
+//! Mirrors: crates/zed-check/src/ffi/struct_layout.rs
+
+import check.erased.layout.{ErasedLayoutInput, build_erased_layout_plan};
+
+import check.erased.model.{ErasedLayoutPlan};
+
+import check.ffi.diag.{FfiDetailInfo, FfiSecretLeakInfo, FfiViolation};
+
+import check.ffi.model.{
+  FFI_STRUCT_HASH_DOMAIN,
+  FfiFieldSpec,
+  FfiStructSpec,
+  FfiTargetAbi,
+  ffi_target_msvc_bitfields,
+  ffi_target_tag,
+};
+
+import check.ffi.represent.{check_type_c_representable};
+
+import check.ffi.represent_agg.{
+  CReprKind,
+  align_up_checked,
+  c_repr_kind_hash_into,
+  is_pow2,
+  u64_add_checked,
+  u64_mul_checked,
+};
+
+import diag.text_util.{diag_int_dec};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena};
+
+/// One non-erased runtime field inside a verified [FfiStructLayoutReport].
+struct FfiRuntimeField {
+  name: SymId,
+  offset: int,
+  size: int,
+  align: int,
+  kind: CReprKind,
+  bit_width: int | #none,
+}
+
+/// Post-erasure verified C ABI layout report for an [FfiStructSpec].
+struct FfiStructLayoutReport {
+  struct_name: SymId,
+  size: int,
+  align: int,
+  trailing_padding: int,
+  runtime_fields: [FfiRuntimeField],
+  erased_fields: [SymId],
+  erased_plan: ErasedLayoutPlan,
+  ffi_layout_digest: Digest,
+}
+
+/// Active MSVC/Win64 bit-field storage unit state.
+struct ActiveBitUnit { offset: int, unit_bytes: int, used_bits: int }
+
+/// Bit-accurate C11/C++11 struct layout cursor (`SysV/AAPCS64` and `Win64` MSVC rules).
+struct StructLayoutCursor {
+  target: FfiTargetAbi,
+  pack: int | #none,
+  cur_offset: int,
+  cur_bit: int,
+  max_align: int,
+  active_bf: ActiveBitUnit | #none,
+}
+
+/// Creates a fresh [StructLayoutCursor] at offset `0`.
+struct_cursor_new(target: FfiTargetAbi, pack: int | #none) -> StructLayoutCursor = StructLayoutCursor(
+  target:,
+  pack:,
+  cur_offset: 0,
+  cur_bit: 0,
+  max_align: 1,
+  active_bf: #none,
+);
+
+/// Advances [cur] after placing a normal (non-bit-field) field ending at [end_offset].
+struct_cursor_advance_normal(cur: StructLayoutCursor, end_offset: int) -> StructLayoutCursor = cur with {
+  active_bf = #none,
+  cur_offset = end_offset,
+  cur_bit = end_offset * 8,
+};
+
+/// Places a bit-field of width [bit_w] into [cur] using SysV or MSVC rules.
+struct_cursor_place_bit_field(
+  cur: StructLayoutCursor,
+  bit_w: int,
+  unit_bytes: int,
+  eff_align: int,
+  ctx: Utf8String,
+  span: Span,
+) -> #ok((StructLayoutCursor, int)) | #err(FfiViolation) {
+  if ffi_target_msvc_bitfields(cur.target) {
+    can_pack = match cur.active_bf {
+      #none -> false,
+      u -> u.unit_bytes == unit_bytes && u.used_bits + bit_w <= u.unit_bytes * 8,
+    };
+    if can_pack {
+      match cur.active_bf {
+        #none -> #err(#sizeOverflow(FfiDetailInfo(span:, detail: "bit-field state error on " ++ ctx))),
+        u -> {
+          nxt = cur with { active_bf = u with { used_bits = u.used_bits + bit_w } };
+          #ok((nxt, u.offset))
+        },
+      }
+    } else {
+      match align_up_checked(cur.cur_offset, eff_align) {
+        #none -> #err(#sizeOverflow(FfiDetailInfo(span:, detail: "offset overflow before " ++ ctx))),
+        off -> match u64_add_checked(off, unit_bytes) {
+          #none -> #err(#sizeOverflow(FfiDetailInfo(span:, detail: "size overflow after " ++ ctx))),
+          end -> {
+            nxt = cur with {
+              cur_offset = end,
+              cur_bit = end * 8,
+              active_bf = ActiveBitUnit(offset: off, unit_bytes:, used_bits: bit_w),
+            };
+            #ok((nxt, off))
+          },
+        },
+      }
+    }
+  } else {
+    match u64_mul_checked(unit_bytes, 8) {
+      #none -> #err(#sizeOverflow(FfiDetailInfo(span:, detail: "bit-field offset overflow on " ++ ctx))),
+      unit_bits -> match u64_mul_checked(eff_align, 8) {
+        #none -> #err(#sizeOverflow(FfiDetailInfo(span:, detail: "bit-field offset overflow on " ++ ctx))),
+        align_bits -> {
+          start_opt: int | #none = if !(cur.pack is #none) { cur.cur_bit } else if (cur.cur_bit mod align_bits
+            else #divByZero -> 0)
+            + bit_w
+            > unit_bits { align_up_checked(cur.cur_bit, align_bits) } else { cur.cur_bit };
+          match start_opt {
+            #none -> {
+              det = "bit-field offset overflow on " ++ ctx;
+              #err(#sizeOverflow(FfiDetailInfo(span:, detail: det)))
+            },
+            start_bit -> match u64_add_checked(start_bit, bit_w) {
+              #none -> {
+                det = "bit-field offset overflow on " ++ ctx;
+                #err(#sizeOverflow(FfiDetailInfo(span:, detail: det)))
+              },
+              end_bit -> {
+                next_off = (end_bit + 7) div 8;
+                nxt = cur with { cur_bit = end_bit, cur_offset = next_off };
+                #ok((nxt, start_bit div 8))
+              },
+            },
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Validates struct-level header attributes (`@packed`, `@align`, opaque, `#hint layout`).
+local validate_struct_header(spec: FfiStructSpec, sname: Utf8String) -> [FfiViolation] {
+  v0: [FfiViolation] = if spec.has_layout_hint_without_wire {
+    p1 = "`@foreign struct " ++ sname ++ "` carries `#hint layout(...)` ";
+    det = p1 ++ "without an explicit FFI wire layout (`design/04-05 §8.4`)";
+    [#invalidAttr(FfiDetailInfo(span: spec.span, detail: det))]
+  } else { [] };
+  v1: [FfiViolation] = match spec.pack {
+    #none -> v0,
+    p -> if !is_pow2(p) {
+      det = "`@packed(" ++ diag_int_dec(p) ++ ")` on `" ++ sname ++ "` must be a non-zero power of two";
+      v0.push(#alignmentMismatch(FfiDetailInfo(span: spec.span, detail: det)))
+    } else { v0 },
+  };
+  v2: [FfiViolation] = match spec.min_align {
+    #none -> v1,
+    a -> if !is_pow2(a) {
+      det = "`@align(" ++ diag_int_dec(a) ++ ")` on `" ++ sname ++ "` must be a non-zero power of two";
+      v1.push(#alignmentMismatch(FfiDetailInfo(span: spec.span, detail: det)))
+    } else { v1 },
+  };
+  has_rt = loop i {
+    initial .found = false;
+    while i < spec.fields.len && !found;
+    found' = match spec.fields[i] { #outOfBounds -> found, f -> if !f.is_erased then true else found };
+  }.found;
+  if spec.is_opaque && has_rt {
+    det = "opaque `@foreign struct " ++ sname ++ "` cannot declare non-erased runtime fields";
+    v2.push(#invalidAttr(FfiDetailInfo(span: spec.span, detail: det)))
+  } else { v2 }
+}
+
+/// Validates optional `with bits(k)` constraints on [field].
+local validate_field_bit_width(field: FfiFieldSpec, kind: CReprKind, ctx: Utf8String) -> #ok
+  | #err(FfiViolation) = match field.bit_width {
+  #none -> #ok,
+  bits -> if !(field.explicit_offset is #none) {
+    det = "`with bits(" ++ diag_int_dec(bits) ++ ")` on " ++ ctx ++ " cannot combine with `with at(...)`";
+    #err(#invalidAttr(FfiDetailInfo(span: field.span, detail: det)))
+  } else {
+    max_b = match kind { #bool -> 1, #int(info) -> info.bytes * 8, _ -> 0 };
+    if max_b == 0 {
+      p1 = "`with bits(" ++ diag_int_dec(bits) ++ ")` on " ++ ctx;
+      det = p1 ++ " requires `bool` or a fixed-width integer field";
+      #err(#invalidAttr(FfiDetailInfo(span: field.span, detail: det)))
+    } else if bits <= 0 || bits > max_b {
+      p1 = "`with bits(" ++ diag_int_dec(bits) ++ ")` on " ++ ctx;
+      det = p1 ++ " must be in `1..=" ++ diag_int_dec(max_b) ++ "`";
+      #err(#invalidAttr(FfiDetailInfo(span: field.span, detail: det)))
+    } else { #ok }
+  },
+};
+
+/// Places a non-bitfield field at automatic or explicit `with at(off)` offset.
+local place_normal_offset(
+  cur1: StructLayoutCursor,
+  size: int,
+  eff_align: int,
+  explicit_offset: int | #none,
+  ctx: Utf8String,
+  span: Span,
+) -> #ok((StructLayoutCursor, int)) | #err(FfiViolation) = match explicit_offset {
+  #none -> match align_up_checked(cur1.cur_offset, eff_align) {
+    #none -> #err(#sizeOverflow(FfiDetailInfo(span:, detail: "offset overflow before " ++ ctx))),
+    off -> match u64_add_checked(off, size) {
+      #none -> #err(#sizeOverflow(FfiDetailInfo(span:, detail: "size overflow after " ++ ctx))),
+      end -> #ok((struct_cursor_advance_normal(cur1, end), off)),
+    },
+  },
+  req -> if req < cur1.cur_offset {
+    p1 = "`with at(" ++ diag_int_dec(req) ++ ")` on " ++ ctx;
+    det = p1 ++ " overlaps previous fields ending at offset `" ++ diag_int_dec(cur1.cur_offset) ++ "`";
+    #err(#alignmentMismatch(FfiDetailInfo(span:, detail: det)))
+  } else if req mod eff_align != 0 {
+    p1 = "`with at(" ++ diag_int_dec(req) ++ ")` on " ++ ctx;
+    det = p1 ++ " is not aligned to `" ++ diag_int_dec(eff_align) ++ "` bytes";
+    #err(#alignmentMismatch(FfiDetailInfo(span:, detail: det)))
+  } else {
+    match u64_add_checked(req, size) {
+      #none -> #err(#sizeOverflow(FfiDetailInfo(span:, detail: "size overflow after " ++ ctx))),
+      end -> #ok((struct_cursor_advance_normal(cur1, end), req)),
+    }
+  },
+};
+
+/// Places one non-erased runtime field [field] onto [cur].
+local place_ffi_runtime_field(
+  spec: FfiStructSpec,
+  field: FfiFieldSpec,
+  arena: TypeArena,
+  target: FfiTargetAbi,
+  it: StringInterner,
+  cur: StructLayoutCursor,
+) -> #ok((StructLayoutCursor, FfiRuntimeField)) | #err(FfiViolation) {
+  sname = match interner_resolve(it, spec.name) { #none -> "struct", s -> s };
+  fname = match interner_resolve(it, field.name) { #none -> "field", s -> s };
+  ctx = "field `" ++ sname ++ "." ++ fname ++ "`";
+  bad_ea = match field.explicit_align { #none -> false, ea -> !is_pow2(ea) };
+  if bad_ea {
+    ea = match field.explicit_align { #none -> 0, x -> x };
+    det = "`@align(" ++ diag_int_dec(ea) ++ ")` on " ++ ctx ++ " must be a non-zero power of two";
+    #err(#alignmentMismatch(FfiDetailInfo(span: field.span, detail: det)))
+  } else {
+    match check_type_c_representable(arena, field.ty, target, #rawCAbi, false, ctx, field.span) {
+      #err(v) -> #err(v),
+      #ok(summary) -> match validate_field_bit_width(field, summary.kind, ctx) {
+        #err(v) -> #err(v),
+        #ok -> {
+          ea_val = match field.explicit_align { #none -> 1, x -> x };
+          nat_align = if summary.align > ea_val then summary.align else ea_val;
+          eff_align = match spec.pack { #none -> nat_align, p -> if nat_align < p then nat_align else p };
+          cur1 = cur with { max_align = if eff_align > cur.max_align then eff_align else cur.max_align };
+          placed = match field.bit_width {
+            #none -> place_normal_offset(
+              cur1,
+              summary.size,
+              eff_align,
+              field.explicit_offset,
+              ctx,
+              field.span,
+            ),
+            bw -> struct_cursor_place_bit_field(cur1, bw, summary.size, eff_align, ctx, field.span),
+          };
+          match placed {
+            #err(v) -> #err(v),
+            #ok(pair) -> #ok(
+              (
+                pair[0],
+                FfiRuntimeField(
+                  name: field.name,
+                  offset: pair[1],
+                  size: summary.size,
+                  align: eff_align,
+                  kind: summary.kind,
+                  bit_width: field.bit_width,
+                ),
+              ),
+            ),
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Computes canonical BLAKE3 digest over runtime-only FFI struct layout.
+local compute_ffi_struct_digest(
+  struct_name: SymId,
+  target: FfiTargetAbi,
+  size: int,
+  align: int,
+  runtime_fields: [FfiRuntimeField],
+  it: StringInterner,
+) -> Digest {
+  sn = match interner_resolve(it, struct_name) { #none -> "_", s -> s };
+  h0 = hasher_new(#type)
+    .write_str(FFI_STRUCT_HASH_DOMAIN)
+    .write_u8(ffi_target_tag(target))
+    .write_str(sn)
+    .write_u64(size)
+    .write_u64(align)
+    .write_u64(runtime_fields.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < runtime_fields.len;
+    match runtime_fields[i] {
+      #outOfBounds -> {
+        break;
+      },
+      f -> {
+        fn_s = match interner_resolve(it, f.name) { #none -> "_", s -> s };
+        h2 = c_repr_kind_hash_into(
+          f.kind,
+          h.write_str(fn_s).write_u64(f.offset).write_u64(f.size).write_u64(f.align),
+        );
+        h' = match f.bit_width {
+          #none -> h2.write_option(false, hx -> hx),
+          b -> h2.write_option(true, hx -> hx.write_u8(b)),
+        };
+      },
+    };
+  }.h;
+  h1.finish
+}
+
+/// Collects runtime fields, erased fields, and layout inputs for [spec].
+local collect_ffi_fields(
+  spec: FfiStructSpec,
+  sname: Utf8String,
+  arena: TypeArena,
+  target: FfiTargetAbi,
+  interner: StringInterner,
+) -> (StructLayoutCursor, [FfiRuntimeField], [SymId], [ErasedLayoutInput], [FfiViolation]) {
+  res = loop i {
+    initial .cur = struct_cursor_new(target, spec.pack);
+    initial .rt_fields: [FfiRuntimeField] = [];
+    initial .er_fields: [SymId] = [];
+    initial .plan_inputs: [ErasedLayoutInput] = [];
+    initial seen: Map(int, bool) = Map();
+    initial .vs: [FfiViolation] = [];
+    while i < spec.fields.len;
+    match spec.fields[i] {
+      #outOfBounds -> {
+        break;
+      },
+      f -> if seen.contains(f.name.raw) {
+        fn_s = match interner_resolve(interner, f.name) { #none -> "field", s -> s };
+        det = "duplicate field `" ++ fn_s ++ "` in `@foreign struct " ++ sname ++ "`";
+        vs' = vs.push(#invalidAttr(FfiDetailInfo(span: f.span, detail: det)));
+      } else {
+        seen' = seen.set(f.name.raw, true);
+        if f.is_erased {
+          er_fields' = er_fields.push(f.name);
+          inp = ErasedLayoutInput(name: f.name, is_erased: true, is_local: f.is_local, runtime_bytes: 0);
+          plan_inputs' = plan_inputs.push(inp);
+        } else if f.is_secret {
+          fn_s = match interner_resolve(interner, f.name) { #none -> "field", s -> s };
+          p1 = "`#secret` field `" ++ sname ++ "." ++ fn_s;
+          det = p1 ++ "` cannot appear in non-erased `@foreign struct` layout without `@declassify`";
+          sl = FfiSecretLeakInfo(span: f.span, detail: det, repair_snippet: "@erased(" ++ fn_s ++ ")");
+          vs' = vs.push(#secretLeak(sl));
+        } else {
+          match place_ffi_runtime_field(spec, f, arena, target, interner, cur) {
+            #err(v) -> {
+              vs' = vs.push(v);
+            },
+            #ok(pair) -> {
+              cur' = pair[0];
+              rf = pair[1];
+              rt_fields' = rt_fields.push(rf);
+              inp = ErasedLayoutInput(
+                name: f.name,
+                is_erased: false,
+                is_local: f.is_local,
+                runtime_bytes: rf.size,
+              );
+              plan_inputs' = plan_inputs.push(inp);
+            },
+          };
+        };
+      },
+    };
+  };
+  (res.cur, res.rt_fields, res.er_fields, res.plan_inputs, res.vs)
+}
+
+/// Verifies an [FfiStructSpec], stripping `@erased` ghost fields to `0` runtime bytes.
+verify_ffi_struct(
+  spec: FfiStructSpec,
+  arena: TypeArena,
+  target: FfiTargetAbi,
+  interner: StringInterner,
+) -> #ok(FfiStructLayoutReport) | #err([FfiViolation]) {
+  sname = match interner_resolve(interner, spec.name) { #none -> "struct", s -> s };
+  hdr_vs = validate_struct_header(spec, sname);
+  if hdr_vs.len > 0 { #err(hdr_vs) } else {
+    cf = collect_ffi_fields(spec, sname, arena, target, interner);
+    cur = cf[0];
+    rt_fields = cf[1];
+    er_fields = cf[2];
+    plan_inputs = cf[3];
+    vs = cf[4];
+    if vs.len > 0 { #err(vs) } else {
+      ma = match spec.min_align { #none -> 1, a -> a };
+      final_align = if cur.max_align > ma then cur.max_align else ma;
+      sz_opt: int | #none = if spec.is_opaque { 0 } else { align_up_checked(cur.cur_offset, final_align) };
+      match sz_opt {
+        #none -> {
+          det = "total C size overflow on `@foreign struct " ++ sname ++ "`";
+          #err([#sizeOverflow(FfiDetailInfo(span: spec.span, detail: det))])
+        },
+        total_size -> {
+          tpad = if total_size >= cur.cur_offset then total_size - cur.cur_offset else 0;
+          ep = build_erased_layout_plan(spec.name, plan_inputs, interner);
+          dig = compute_ffi_struct_digest(spec.name, target, total_size, final_align, rt_fields, interner);
+          #ok(
+            FfiStructLayoutReport(
+              struct_name: spec.name,
+              size: total_size,
+              align: final_align,
+              trailing_padding: tpad,
+              runtime_fields: rt_fields,
+              erased_fields: er_fields,
+              erased_plan: ep,
+              ffi_layout_digest: dig,
+            ),
+          )
+        },
+      }
+    }
+  }
+}

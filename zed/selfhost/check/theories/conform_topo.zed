@@ -1,0 +1,257 @@
+//! Batch topological ordering with cycle detection and sorted law-proof digest computation.
+//!
+//! Mirrors: crates/zed-check/src/theories/conform.rs
+
+import check.theories.error.{ErrImportCycle, ErrUnknownBase, TheoryError};
+
+import check.theories.hash.{sym_str};
+
+import check.theories.model.{ModelLawProof, TheoryDecl, TheoryId, theory_grade_rank};
+
+import diag.text_util.{str_cmp_bytes};
+
+import ds.id.{fill_ints, set_int, u32_max};
+
+import hash.digest.{Digest, digest_cmp, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{span_synthetic};
+
+/// Entry used when sorting law proofs for canonical cache-key hashing.
+local struct ProofSortEntry { name: Utf8String, grade: int, refuted: bool, dig: Digest }
+
+/// Compares two [ProofSortEntry] records matching Rust sort order.
+local cmp_proof_entry(a: ProofSortEntry, b: ProofSortEntry) -> int {
+  c1 = str_cmp_bytes(a.name, b.name);
+  if c1 != 0 { c1 } else if a.grade != b.grade { if a.grade < b.grade then -1 else 1 } else if a.refuted
+    != b.refuted { if a.refuted then 1 else -1 } else { digest_cmp(a.dig, b.dig) }
+}
+
+/// Iterative merge sort for [ProofSortEntry] (`O(n log n)`).
+local sort_proof_entries(xs: [ProofSortEntry]) -> [ProofSortEntry] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    def_e = ProofSortEntry(name: "", grade: 0, refuted: false, dig: digest_zero());
+    loop {
+      initial .arr = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [ProofSortEntry] = [];
+        while lo < n;
+        mid = min(lo + width, n);
+        hi = min(lo + width * 2, n);
+        merged = loop {
+          initial .i = lo;
+          initial .j = mid;
+          initial .acc = out;
+          while i < mid && j < hi;
+          ei = arr[i] else #outOfBounds -> def_e;
+          ej = arr[j] else #outOfBounds -> def_e;
+          if cmp_proof_entry(ei, ej) <= 0 {
+            acc' = acc.push(ei);
+            i' = i + 1;
+          } else {
+            acc' = acc.push(ej);
+            j' = j + 1;
+          };
+        };
+        t1 = loop {
+          initial i = merged.i;
+          initial .acc = merged.acc;
+          while i < mid;
+          acc' = acc.push(arr[i] else #outOfBounds -> def_e);
+          i' = i + 1;
+        }.acc;
+        t2 = loop {
+          initial j = merged.j;
+          initial .acc = t1;
+          while j < hi;
+          acc' = acc.push(arr[j] else #outOfBounds -> def_e);
+          j' = j + 1;
+        }.acc;
+        out' = t2;
+        lo' = hi;
+      }.out;
+      arr' = next;
+      width' = width * 2;
+    }.arr
+  }
+}
+
+/// Computes the carrier type-args digest for [carrier_name].
+carrier_args_digest(carrier_name: SymId, interner: StringInterner) -> Digest = hasher_new(#type)
+  .write_str("zed.check.theories.carrier.v1")
+  .write_str(sym_str(interner, carrier_name)).finish;
+
+/// Computes the canonical digest of sorted [proofs].
+compute_law_proofs_digest(proofs: [ModelLawProof], interner: StringInterner) -> Digest {
+  def_lp = ModelLawProof(
+    law_name: SymId(raw: 0),
+    grade: #unknown,
+    waiver_reason: #none,
+    is_refuted: false,
+    counterexample: #none,
+    witness_digest: digest_zero(),
+    span: span_synthetic(),
+  );
+  raw = loop i {
+    initial .acc: [ProofSortEntry] = [];
+    while i < proofs.len;
+    p = proofs[i] else #outOfBounds -> def_lp;
+    acc' = acc.push(
+      ProofSortEntry(
+        name: sym_str(interner, p.law_name),
+        grade: theory_grade_rank(p.grade),
+        refuted: p.is_refuted,
+        dig: p.witness_digest,
+      ),
+    );
+  }.acc;
+  sorted = sort_proof_entries(raw);
+  def_e = ProofSortEntry(name: "", grade: 0, refuted: false, dig: digest_zero());
+  h1 = loop i {
+    initial .h = hasher_new(#cert).write_str("zed.check.theories.law_proofs.v1").write_u64(sorted.len);
+    while i < sorted.len;
+    e = sorted[i] else #outOfBounds -> def_e;
+    h' = h.write_str(e.name).write_u8(e.grade).write_u8(if e.refuted then 1 else 0).write_digest(e.dig);
+  }.h;
+  h1.finish
+}
+
+/// Formats a detected import cycle slice from [path] starting at [target_idx].
+local format_cycle_path(
+  decls: [(TheoryDecl, [SymId])],
+  path: [int],
+  target_idx: int,
+  interner: StringInterner,
+) -> Utf8String {
+  pos = loop i {
+    initial .found = 0;
+    initial done = false;
+    while i < path.len && !done;
+    if (path[i] else #outOfBounds -> -1) == target_idx {
+      found' = i;
+      done' = true;
+    };
+  }.found;
+  s1 = loop {
+    initial i = pos;
+    initial .out = "";
+    while i < path.len;
+    k = path[i] else #outOfBounds -> 0;
+    nm = match decls[k] { #outOfBounds -> "_", pair -> sym_str(interner, pair[0].name) };
+    out' = if i == pos then nm else out ++ " -> " ++ nm;
+    i' = i + 1;
+  }.out;
+  tnm = match decls[target_idx] { #outOfBounds -> "_", pair -> sym_str(interner, pair[0].name) };
+  s1 ++ " -> " ++ tnm
+}
+
+/// State threaded through iterative 3-color DFS topological ordering.
+local struct TopoDfsState {
+  color: [int],
+  order: [int],
+  stk: [(int, int)],
+  path: [int],
+  err: TheoryError | #none,
+}
+
+/// Executes one iterative DFS step in [topo_order_batch].
+local topo_dfs_step(
+  st: TopoDfsState,
+  u: int,
+  ei: int,
+  rest: [(int, int)],
+  decls: [(TheoryDecl, [SymId])],
+  existing: Map(int, TheoryId),
+  batch_idx: Map(int, int),
+  interner: StringInterner,
+) -> TopoDfsState = match decls[u] {
+  #outOfBounds -> st with { stk = rest },
+  pair -> {
+    bases = pair[1];
+    if ei < bases.len {
+      bsym = bases[ei] else #outOfBounds -> SymId(raw: 0);
+      stk1 = rest.push((u, ei + 1));
+      if existing.contains(bsym.raw) { st with { stk = stk1 } } else {
+        match batch_idx.get(bsym.raw) {
+          #notFound -> {
+            e = #unknownBaseTheory(
+              ErrUnknownBase(
+                theory: sym_str(interner, pair[0].name),
+                base: TheoryId(raw: u32_max()),
+                span: pair[0].span,
+              ),
+            );
+            st with { stk = stk1, err = e }
+          },
+          v -> {
+            vc = st.color[v] else #outOfBounds -> 0;
+            if vc == 1 {
+              cyc = format_cycle_path(decls, st.path, v, interner);
+              st with { stk = stk1, err = #importCycle(ErrImportCycle(cycle: cyc, span: pair[0].span)) }
+            } else if vc == 0 {
+              st with { color = set_int(st.color, v, 1), stk = stk1.push((v, 0)), path = st.path.push(v) }
+            } else { st with { stk = stk1 } }
+          },
+        }
+      }
+    } else {
+      st with {
+        color = set_int(st.color, u, 2),
+        order = st.order.push(u),
+        stk = rest,
+        path = match st.path.pop() { #empty -> [], (p, _) -> p },
+      }
+    }
+  },
+};
+
+/// Iterative 3-color DFS topological ordering of a batch of theories (`O(V + E)`).
+topo_order_batch(
+  decls: [(TheoryDecl, [SymId])],
+  existing: Map(int, TheoryId),
+  interner: StringInterner,
+) -> #ok([int]) | #err([TheoryError]) {
+  n = decls.len;
+  batch_idx = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < n;
+    m' = match decls[i] { #outOfBounds -> m, pair -> m.set(pair[0].name.raw, i) };
+  }.m;
+  res = loop start {
+    initial color = fill_ints(n, 0);
+    initial .order: [int] = [];
+    initial .err: TheoryError | #none = #none;
+    while start < n && err is #none;
+    if (color[start] else #outOfBounds -> 0) == 0 {
+      dfs = loop {
+        initial .st = TopoDfsState(
+          color: set_int(color, start, 1),
+          order:,
+          stk: [(start, 0)],
+          path: [start],
+          err: #none,
+        );
+        while st.stk.len > 0 && st.err is #none;
+        match st.stk.pop() {
+          #empty -> {
+            break;
+          },
+          (rest, top) -> {
+            st' = topo_dfs_step(st, top[0], top[1], rest, decls, existing, batch_idx, interner);
+          },
+        };
+      }.st;
+      color' = dfs.color;
+      order' = dfs.order;
+      err' = dfs.err;
+    };
+  };
+  match res.err { #none -> #ok(res.order), e -> #err([e]) }
+}

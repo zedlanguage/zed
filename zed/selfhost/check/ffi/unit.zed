@@ -1,0 +1,425 @@
+//! Strictly iterative `O(|AST|)` parsed-unit auditor for `@foreign` and `@export("c")`.
+//!
+//! Mirrors: crates/zed-check/src/ffi/unit.rs
+
+import check.ffi.diag.{FfiDetailInfo, FfiSecretLeakInfo, FfiViolation, ffi_violation_to_diag};
+
+import check.ffi.model.{FFI_STRUCT_HASH_DOMAIN, FfiTargetAbi, ffi_target_tag};
+
+import check.ffi.represent_agg.{align_up_checked, is_pow2};
+
+import check.ffi.struct_layout.{StructLayoutCursor, struct_cursor_new};
+
+import check.ffi.unit_decls.{audit_export_decl, audit_foreign_decl};
+
+import check.ffi.unit_fields.{
+  UnitAuditState,
+  VerifiedAstFfiStruct,
+  ast_bitfield_max_bits,
+  order_foreign_structs,
+  parse_field_layout_facets,
+  place_ast_field_with_facets,
+};
+
+import check.ffi.unit_helpers.{
+  AstLayoutCtx,
+  ParsedStructAnnots,
+  ast_type_c_layout,
+  ast_type_has_secret_iter,
+  parse_struct_annots,
+};
+
+import diag.model.{DiagDoc};
+
+import diag.text_util.{diag_int_dec};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{StructField};
+
+import syntax.ast.ids.{DeclId};
+
+/// Complete FFI audit report for a parsed Zed compilation unit.
+struct FfiUnitReport {
+  target: FfiTargetAbi,
+  verified_structs: [VerifiedAstFfiStruct],
+  verified_imports: [SymId],
+  verified_exports: [SymId],
+  violations: [FfiViolation],
+  struct_metrics: Map(int, (int, int)),
+  import_set: Map(int, bool),
+  export_set: Map(int, bool),
+  erased_lookup: Map((int, int), bool),
+}
+
+/// Returns `true` iff zero FFI violations were detected.
+ffi_report_is_ok(rep: FfiUnitReport) -> bool = rep.violations.len == 0;
+
+/// Renders every violation in [rep] as a structured [DiagDoc].
+ffi_report_diagnostics(rep: FfiUnitReport) -> [DiagDoc] = loop i {
+  initial .acc: [DiagDoc] = [];
+  while i < rep.violations.len;
+  acc' = match rep.violations[i] { #outOfBounds -> acc, v -> acc.push(ffi_violation_to_diag(v)) };
+}.acc;
+
+/// `O(1)` query returning `(size, align)` for a verified `@foreign struct`.
+ffi_report_struct_size_align(rep: FfiUnitReport, name: SymId) -> (int, int) | #none = rep.struct_metrics.get(
+  name.raw,
+)
+  else #notFound -> #none;
+
+/// `O(1)` query returning `true` iff [name] is a verified `@foreign` import.
+ffi_report_is_verified_import(rep: FfiUnitReport, name: SymId) -> bool = rep.import_set.contains(name.raw);
+
+/// `O(1)` query returning `true` iff [name] is a verified `@export("c")` symbol.
+ffi_report_is_verified_export(rep: FfiUnitReport, name: SymId) -> bool = rep.export_set.contains(name.raw);
+
+/// `O(1)` query returning `true` iff `(struct_name, field_name)` was stripped via `@erased`.
+ffi_report_is_field_erased(rep: FfiUnitReport, struct_name: SymId, field_name: SymId) -> bool {
+  rep.erased_lookup.contains((struct_name.raw, field_name.raw))
+}
+
+/// Peels `#annotated` wrappers from [did], returning `(annots, inner_id)`.
+local unwrap_decl_annots(ast: AstArena, did: DeclId) -> ([Annot], DeclId) {
+  res = loop {
+    initial .cur = did;
+    initial .annots: [Annot] = [];
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(a) -> {
+        annots' = annots ++ a.annots;
+        cur' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (res.annots, res.cur)
+}
+
+/// Computes canonical BLAKE3 layout digest for a verified AST `@foreign struct`.
+local compute_ast_struct_digest(
+  name: SymId,
+  target: FfiTargetAbi,
+  size: int,
+  align: int,
+  rt_fields: [(SymId, int, int, int)],
+  it: StringInterner,
+) -> Digest {
+  sn = match interner_resolve(it, name) { #none -> "_", s -> s };
+  h0 = hasher_new(#type)
+    .write_str(FFI_STRUCT_HASH_DOMAIN)
+    .write_u8(ffi_target_tag(target))
+    .write_str(sn)
+    .write_u64(size)
+    .write_u64(align)
+    .write_u64(rt_fields.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < rt_fields.len;
+    match rt_fields[i] {
+      #outOfBounds -> {
+        break;
+      },
+      rf -> {
+        fn_s = match interner_resolve(it, rf[0]) { #none -> "_", s -> s };
+        h' = h.write_str(fn_s).write_u64(rf[1]).write_u64(rf[2]).write_u64(rf[3]);
+      },
+    };
+  }.h;
+  h1.finish
+}
+
+/// Places one non-erased typed AST field with its layout facets onto [cur].
+local place_non_erased_ast_field(
+  ast: AstArena,
+  it: StringInterner,
+  lctx: AstLayoutCtx,
+  target: FfiTargetAbi,
+  pack: int | #none,
+  cur: StructLayoutCursor,
+  fctx: Utf8String,
+  fname: SymId,
+  fty: int,
+  fspan: Span,
+  rt: [(SymId, int, int, int)],
+  vs: [FfiViolation],
+) -> (StructLayoutCursor, [(SymId, int, int, int)], [FfiViolation]) {
+  fp = parse_field_layout_facets(ast, fty, it, fctx, vs);
+  vs1 = fp[1];
+  match fp[0] {
+    #none -> (cur, rt, vs1),
+    facets -> match ast_type_c_layout(lctx, fty, fctx, fspan) {
+      #err(v) -> (cur, rt, vs1.push(v)),
+      #ok(sa) -> {
+        mb = ast_bitfield_max_bits(ast, fty, target, it);
+        match place_ast_field_with_facets(cur, sa[0], sa[1], facets, mb, pack, fctx, fspan) {
+          #err(v) -> (cur, rt, vs1.push(v)),
+          #ok(pl) -> (pl[0], rt.push((fname, pl[1], sa[0], pl[2])), vs1),
+        }
+      },
+    },
+  }
+}
+
+/// Places all fields of one `@foreign struct` declaration into a layout cursor.
+local place_ast_struct_fields(
+  ast: AstArena,
+  it: StringInterner,
+  st: UnitAuditState,
+  name: SymId,
+  sname: Utf8String,
+  fields: [StructField],
+  parsed: ParsedStructAnnots,
+  v2: [FfiViolation],
+) -> (StructLayoutCursor, [(SymId, int, int, int)], [SymId], Map((int, int), bool), [FfiViolation]) {
+  lctx = AstLayoutCtx(
+    ast:,
+    target: st.target,
+    struct_layouts: st.struct_metrics,
+    opaque_structs: st.opaque_structs,
+    interner: it,
+    allow_lost_atom: false,
+  );
+  res = loop i {
+    initial .cur = struct_cursor_new(st.target, parsed.pack);
+    initial .rt: [(SymId, int, int, int)] = [];
+    initial .er: [SymId] = [];
+    initial .er_lk = st.erased_lookup;
+    initial seen: Map(int, bool) = Map();
+    initial .vs = v2;
+    while i < fields.len;
+    (cur', rt', er', er_lk', seen', vs') = match fields[i] {
+      #outOfBounds -> (cur, rt, er, er_lk, seen, vs),
+      #import(_) -> (cur, rt, er, er_lk, seen, vs),
+      #typed(tf) -> {
+        fn_s = match interner_resolve(it, tf.name) { #none -> "field", s -> s };
+        if seen.contains(tf.name.raw) {
+          det = "duplicate field `" ++ fn_s ++ "` in `@foreign struct " ++ sname ++ "`";
+          (cur, rt, er, er_lk, seen, vs.push(#invalidAttr(FfiDetailInfo(span: tf.span, detail: det))))
+        } else {
+          seen1 = seen.set(tf.name.raw, true);
+          if parsed.erased_fields.contains(tf.name.raw) {
+            (cur, rt, er.push(tf.name), er_lk.set((name.raw, tf.name.raw), true), seen1, vs)
+          } else if ast_type_has_secret_iter(ast, tf.ty, it) {
+            p1 = "`#secret` field `" ++ sname ++ "." ++ fn_s;
+            det = p1 ++ "` cannot appear in non-erased `@foreign struct` without `@declassify`";
+            sl = FfiSecretLeakInfo(span: tf.span, detail: det, repair_snippet: "@erased(" ++ fn_s ++ ")");
+            (cur, rt, er, er_lk, seen1, vs.push(#secretLeak(sl)))
+          } else {
+            fctx = "field `" ++ sname ++ "." ++ fn_s ++ "`";
+            r = place_non_erased_ast_field(
+              ast,
+              it,
+              lctx,
+              st.target,
+              parsed.pack,
+              cur,
+              fctx,
+              tf.name,
+              tf.ty,
+              tf.span,
+              rt,
+              vs,
+            );
+            (r[0], r[1], er, er_lk, seen1, r[2])
+          }
+        }
+      },
+    };
+  };
+  (res.cur, res.rt, res.er, res.er_lk, res.vs)
+}
+
+/// Audits a single `@foreign struct` declaration and updates [st].
+local audit_one_foreign_struct(
+  ast: AstArena,
+  it: StringInterner,
+  st: UnitAuditState,
+  name: SymId,
+  fields: [StructField],
+  parsed: ParsedStructAnnots,
+  span: Span,
+) -> UnitAuditState {
+  sname = match interner_resolve(it, name) { #none -> "struct", s -> s };
+  before = st.violations.len;
+  v0: [FfiViolation] = if parsed.has_layout_hint && !parsed.has_wire_layout {
+    p1 = "`@foreign struct " ++ sname ++ "` carries `#hint layout(...)` ";
+    det = p1 ++ "without an explicit FFI wire layout (`design/04-05 §8.4`)";
+    st.violations.push(#invalidAttr(FfiDetailInfo(span:, detail: det)))
+  } else { st.violations };
+  v1: [FfiViolation] = match parsed.pack {
+    #none -> v0,
+    p -> if !is_pow2(p) {
+      det = "`@packed(" ++ diag_int_dec(p) ++ ")` on `" ++ sname ++ "` must be a non-zero power of two";
+      v0.push(#alignmentMismatch(FfiDetailInfo(span:, detail: det)))
+    } else { v0 },
+  };
+  v2: [FfiViolation] = match parsed.min_align {
+    #none -> v1,
+    a -> if !is_pow2(a) {
+      det = "`@align(" ++ diag_int_dec(a) ++ ")` on `" ++ sname ++ "` must be a non-zero power of two";
+      v1.push(#alignmentMismatch(FfiDetailInfo(span:, detail: det)))
+    } else { v1 },
+  };
+  pf = place_ast_struct_fields(ast, it, st, name, sname, fields, parsed, v2);
+  if pf[4].len > before { st with { violations = pf[4], erased_lookup = pf[3] } } else {
+    is_opaque = pf[1].len == 0 && pf[2].len == 0;
+    ma = match parsed.min_align { #none -> 1, a -> a };
+    fa = if pf[0].max_align > ma then pf[0].max_align else ma;
+    sz_opt: int | #none = if is_opaque { 0 } else { align_up_checked(pf[0].cur_offset, fa) };
+    match sz_opt {
+      #none -> {
+        det = "total C size overflow on `@foreign struct " ++ sname ++ "`";
+        st with {
+          violations = pf[4].push(#sizeOverflow(FfiDetailInfo(span:, detail: det))),
+          erased_lookup = pf[3],
+        }
+      },
+      sz -> {
+        dig = compute_ast_struct_digest(name, st.target, sz, fa, pf[1], it);
+        v_s = VerifiedAstFfiStruct(
+          name:,
+          is_opaque:,
+          size: sz,
+          align: fa,
+          runtime_fields: pf[1],
+          erased_fields: pf[2],
+          layout_digest: dig,
+        );
+        op_m = if is_opaque then st.opaque_structs.set(name.raw, true) else st.opaque_structs;
+        sm = if is_opaque then st.struct_metrics else st.struct_metrics.set(name.raw, (sz, fa));
+        st with {
+          verified_structs = st.verified_structs.push(v_s),
+          struct_metrics = sm,
+          opaque_structs = op_m,
+          erased_lookup = pf[3],
+          violations = pf[4],
+        }
+      },
+    }
+  }
+}
+
+/// Audits `@foreign` and `@export("c")` callable declarations in [top_decls].
+local audit_unit_callables(
+  ast: AstArena,
+  top_decls: [DeclId],
+  interner: StringInterner,
+  st1: UnitAuditState,
+) -> UnitAuditState = loop i {
+  initial .st = st1;
+  while i < top_decls.len;
+  did = top_decls[i] else #outOfBounds -> -1;
+  unw = unwrap_decl_annots(ast, did);
+  annots = unw[0];
+  inner_id = unw[1];
+  flags = loop j {
+    initial .cs = false;
+    initial .dc = false;
+    while j < annots.len;
+    (cs', dc') = match annots[j] {
+      #outOfBounds -> (cs, dc),
+      a -> match interner_resolve(interner, a.name) {
+        "cryptosafe" -> (true, dc),
+        "declassify" -> (cs, true),
+        _ -> (cs, dc),
+      },
+    };
+  };
+  st' = loop j {
+    initial .cur = st;
+    while j < annots.len;
+    cur' = match annots[j] {
+      #outOfBounds -> cur,
+      a -> match interner_resolve(interner, a.name) {
+        "foreign" -> audit_foreign_decl(ast, interner, cur, a, inner_id, flags.cs, flags.dc),
+        "export" -> audit_export_decl(ast, interner, cur, a, inner_id, flags.dc),
+        _ -> cur,
+      },
+    };
+  }.cur;
+}.st;
+
+/// Runs the strictly iterative `O(|AST|)` FFI audit over all `@foreign` and `@export("c")` items.
+check_unit_ffi(
+  ast: AstArena,
+  top_decls: [DeclId],
+  interner: StringInterner,
+  target: FfiTargetAbi,
+) -> FfiUnitReport {
+  st0 = UnitAuditState(
+    target:,
+    verified_structs: [],
+    verified_imports: [],
+    verified_exports: [],
+    violations: [],
+    struct_metrics: Map(),
+    opaque_structs: Map(),
+    erased_lookup: Map(),
+  );
+  collected = loop i {
+    initial .fstructs: [(SymId, [StructField], ParsedStructAnnots, Span)] = [];
+    initial .vs = st0.violations;
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    unw = unwrap_decl_annots(ast, did);
+    (fstructs', vs') = match arena_decl(ast, unw[1]) {
+      #struct(sd) -> {
+        pa = parse_struct_annots(ast, unw[0], interner, vs);
+        fs2 = if pa[0].is_foreign {
+          sp = match arena_decl_span(ast, unw[1]) { #none -> span_synthetic(), s -> s };
+          fstructs.push((sd.name, sd.fields, pa[0], sp))
+        } else { fstructs };
+        (fs2, pa[1])
+      },
+      _ -> (fstructs, vs),
+    };
+  };
+  ord = order_foreign_structs(ast, collected.fstructs);
+  st1 = loop i {
+    initial .st = st0 with { violations = collected.vs };
+    while i < ord.len;
+    idx = ord[i] else #outOfBounds -> 0;
+    st' = match collected.fstructs[idx] {
+      #outOfBounds -> st,
+      row -> audit_one_foreign_struct(ast, interner, st, row[0], row[1], row[2], row[3]),
+    };
+  }.st;
+  st2 = audit_unit_callables(ast, top_decls, interner, st1);
+  imp_set = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < st2.verified_imports.len;
+    s = st2.verified_imports[i] else #outOfBounds -> SymId(raw: 0);
+    m' = m.set(s.raw, true);
+  }.m;
+  exp_set = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < st2.verified_exports.len;
+    s = st2.verified_exports[i] else #outOfBounds -> SymId(raw: 0);
+    m' = m.set(s.raw, true);
+  }.m;
+  FfiUnitReport(
+    target:,
+    verified_structs: st2.verified_structs,
+    verified_imports: st2.verified_imports,
+    verified_exports: st2.verified_exports,
+    violations: st2.violations,
+    struct_metrics: st2.struct_metrics,
+    import_set: imp_set,
+    export_set: exp_set,
+    erased_lookup: st2.erased_lookup,
+  )
+}

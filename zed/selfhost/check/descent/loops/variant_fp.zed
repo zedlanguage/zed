@@ -1,0 +1,189 @@
+//! Strictly iterative canonical AST and pattern fingerprinting for loop variants (`F-10`).
+//!
+//! Mirrors: crates/zed-check/src/descent/loops/variant_fp.rs
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr, arena_pat};
+
+import syntax.ast.expr_ops.{bin_op_as_str};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+/// Formats an unsigned non-negative integer to decimal digits.
+local fmt_nat(n: int) -> Utf8String = if n == 0 { "0" } else {
+  loop {
+    initial x = n;
+    initial .acc = "";
+    while x > 0;
+    d = x mod 10;
+    ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
+    acc' = ch ++ acc;
+    x' = x div 10;
+  }.acc
+};
+
+/// Iteratively fingerprints a pattern [root] into a canonical string token.
+local pat_fingerprint(ast: AstArena, it: StringInterner, root: PatId) -> Utf8String = loop {
+  initial stk: [PatId] = [root];
+  initial .out = "";
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, pid) -> match arena_pat(ast, pid) {
+      #wild -> {
+        stk' = rest;
+        out' = out ++ "_";
+      },
+      #name(s) -> {
+        stk' = rest;
+        out' = out ++ "V" ++ match interner_resolve(it, s) { #none -> "", t -> t };
+      },
+      #atom(ap) -> {
+        s1 = out ++ "#" ++ match interner_resolve(it, ap.name) { #none -> "", t -> t } ++ "(";
+        st = loop {
+          initial i = ap.fields.len - 1;
+          initial .s = rest;
+          initial .o = s1;
+          while i >= 0;
+          match ap.fields[i] {
+            #outOfBounds -> {
+              break;
+            },
+            f -> {
+              o' = o ++ match interner_resolve(it, f.name) { #none -> "", t -> t } ++ ":";
+              s' = match f.pat { #none -> s, fp -> s.push(fp) };
+            },
+          };
+          i' = i - 1;
+        };
+        stk' = loop {
+          initial i = ap.ordered.len - 1;
+          initial .s = st.s;
+          while i >= 0;
+          s' = s.push(ap.ordered[i] else #outOfBounds -> -1);
+          i' = i - 1;
+        }.s;
+        out' = st.o;
+      },
+      #or(alts) -> {
+        out' = out ++ "|";
+        stk' = loop {
+          initial i = alts.len - 1;
+          initial .s = rest;
+          while i >= 0;
+          s' = s.push(alts[i] else #outOfBounds -> -1);
+          i' = i - 1;
+        }.s;
+      },
+      _ -> {
+        stk' = rest;
+        out' = out ++ "P" ++ fmt_nat(if pid >= 0 then pid else 0);
+      },
+    },
+  };
+}.out;
+
+/// Worklist item for canonical expression fingerprinting.
+local type FpItem = #node(ExprId) | #tok(Utf8String);
+
+/// Steps one `#node(eid)` fingerprint item, returning `(next_stack, next_out)`.
+local step_fp_node(ast: AstArena, it: StringInterner, eid: ExprId, rest: [FpItem], out: Utf8String) -> (
+  [FpItem],
+  Utf8String,
+) = match arena_expr(ast, eid) {
+  #int(s) -> (rest, out ++ "I" ++ match interner_resolve(it, s) { #none -> "", t -> t } ++ ";"),
+  #bool(b) -> (rest, out ++ (if b then "B1;" else "B0;")),
+  #name(s) -> (rest, out ++ "N" ++ match interner_resolve(it, s) { #none -> "", t -> t } ++ ";"),
+  #atom(s) -> (rest, out ++ "#" ++ match interner_resolve(it, s) { #none -> "", t -> t } ++ ";"),
+  #unary(u) -> (rest.push(#node(u.operand)), out ++ match u.op { #neg -> "U-:", #not -> "U!:" }),
+  #binary(b) -> (
+    rest.push(#tok(")")).push(#node(b.rhs)).push(#tok(",")).push(#node(b.lhs)),
+    out ++ "(" ++ bin_op_as_str(b.op) ++ ":",
+  ),
+  #index(ix) -> (
+    rest.push(#tok(")")).push(#node(ix.index)).push(#tok(",")).push(#node(ix.receiver)),
+    out ++ "IX(",
+  ),
+  #field(f) -> (
+    rest.push(#tok(")")).push(#node(f.receiver)),
+    out ++ "FD(" ++ match interner_resolve(it, f.field) { #none -> "", t -> t } ++ ":",
+  ),
+  #safeField(f) -> (
+    rest.push(#tok(")")).push(#node(f.receiver)),
+    out ++ "SF(" ++ match interner_resolve(it, f.field) { #none -> "", t -> t } ++ ":",
+  ),
+  #readFacet(rf) -> (
+    rest.push(#tok(")")).push(#node(rf.receiver)),
+    out ++ "RF(" ++ match interner_resolve(it, rf.facet) { #none -> "", t -> t } ++ ":",
+  ),
+  #methodCall(mc) -> {
+    s1 = loop {
+      initial i = mc.args.len - 1;
+      initial .s = rest.push(#tok(")"));
+      while i >= 0;
+      s' = match mc.args[i] {
+        #outOfBounds -> s,
+        a -> match a.value { #none -> s, v -> s.push(#node(v)).push(#tok(",")) },
+      };
+      i' = i - 1;
+    }.s;
+    mn = match interner_resolve(it, mc.method) { #none -> "", t -> t };
+    (s1.push(#node(mc.receiver)), out ++ "MC(" ++ mn ++ ":")
+  },
+  #else(ee) -> {
+    pstr = loop i {
+      initial .p = "EL(";
+      while i < ee.arms.len;
+      match ee.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        a -> {
+          pt = match a.pat { #none -> "*", pid -> pat_fingerprint(ast, it, pid) };
+          p' = p ++ pt ++ ",";
+        },
+      };
+    }.p;
+    s1 = loop {
+      initial i = ee.arms.len - 1;
+      initial .s = rest.push(#tok(")"));
+      while i >= 0;
+      s' = match ee.arms[i] { #outOfBounds -> s, a -> s.push(#node(a.body)).push(#tok("->")) };
+      i' = i - 1;
+    }.s;
+    (s1.push(#node(ee.expr)), out ++ pstr ++ "|")
+  },
+  #block(bl) -> if bl.stmts.len == 0 {
+    match bl.tail {
+      #none -> (rest, out ++ "E" ++ fmt_nat(if eid >= 0 then eid else 0) ++ ";"),
+      t -> (rest.push(#node(t)), out),
+    }
+  } else { (rest, out ++ "E" ++ fmt_nat(if eid >= 0 then eid else 0) ++ ";") },
+  _ -> (rest, out ++ "E" ++ fmt_nat(if eid >= 0 then eid else 0) ++ ";"),
+};
+
+/// Strictly iterative canonical AST fingerprint for branch conditions and invariant atoms.
+cond_fingerprint(ast: AstArena, it: StringInterner, root: ExprId) -> Utf8String = loop {
+  initial stk: [FpItem] = [#node(root)];
+  initial .out = "";
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, item) -> match item {
+      #tok(t) -> {
+        stk' = rest;
+        out' = out ++ t;
+      },
+      #node(eid) -> {
+        r = step_fp_node(ast, it, eid, rest, out);
+        stk' = r[0];
+        out' = r[1];
+      },
+    },
+  };
+}.out;

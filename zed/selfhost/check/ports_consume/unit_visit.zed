@@ -1,0 +1,435 @@
+//! Expression visitors and `DistinctKeys` injectivity witness checks for `check_unit_ports`.
+//!
+//! Mirrors: crates/zed-check/src/ports_consume/unit_visit.rs
+
+import check.ports.{PortSpec};
+
+import check.descent.numeric_expr.{extract_affine_expr};
+
+import check.ports.{
+  PushAckCheck,
+  check_port_descriptor,
+  check_port_purity_with_key_witness,
+  check_push_ack_bubbling,
+  check_retry_or_hedge_allowed,
+};
+
+import check.ports_consume.{parse_must_consume_facet};
+
+import check.ports_consume.facets.{extract_port_spec_from_facets};
+
+import check.ports_consume.walk.{
+  EnterForBodyStep,
+  PortStep,
+  PortWalkCtx,
+  collect_pat_atoms,
+  collect_pat_binders,
+  must_consume_site_tag,
+  port_ctx_mark_scope,
+  port_ctx_shadow_name,
+  port_facet_name_tag,
+  unwrap_facet_chain,
+};
+
+import diag.text_util.{str_slice_bytes};
+
+import intern.interner.{SymId, interner_get, interner_resolve};
+
+import kernel.value_types.{PureRegionKind};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.expr_ops.{CallArg, ElseArm, MatchArm};
+
+import syntax.ast.ids.{ExprId};
+
+/// Checks a variable read of [sym] against enclosing pure regions.
+check_port_read(ctx: PortWalkCtx, sym: SymId, span: Span) -> PortWalkCtx {
+  if ctx.regions.len == 0 { ctx } else {
+    match ctx.ports.get(sym.raw) {
+      #notFound -> ctx,
+      spec -> match check_port_purity_with_key_witness(spec, ctx.regions, false, false, span, ctx.interner) {
+        #ok -> ctx,
+        #err(d) -> ctx with { diags = ctx.diags.push(d) },
+      },
+    }
+  }
+}
+
+/// Checks whether [sym] appears in shadowed binders list.
+local in_shadowed(xs: [SymId], sym: SymId) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  cur = xs[i] else #outOfBounds -> SymId(raw: -1);
+  if cur.raw == sym.raw {
+    found' = true;
+  };
+}.found;
+
+/// Verifies that [keys] form a bijection onto the active `for`-loop binders (Law 23).
+keys_are_injective(ast: AstArena, ctx: PortWalkCtx, keys: [ExprId]) -> bool {
+  all_fam = loop i {
+    initial .ok = ctx.regions.len > 0;
+    while i < ctx.regions.len && ok;
+    if !(ctx.regions[i] else #outOfBounds -> #fold is #fam) {
+      ok' = false;
+    };
+  }.ok;
+  if !all_fam || ctx.active_for_binders.len == 0 || keys.len != ctx.active_for_binders.len { false } else {
+    req_res = loop i {
+      initial .req: Map(int, bool) = Map();
+      initial .ok = true;
+      while i < ctx.active_for_binders.len && ok;
+      match ctx.active_for_binders[i] {
+        #outOfBounds -> {
+          ok' = false;
+        },
+        #none -> {
+          ok' = false;
+        },
+        b -> if in_shadowed(ctx.shadowed_binders, b) || req.contains(b.raw) {
+          ok' = false;
+        } else {
+          req' = req.set(b.raw, true);
+        },
+      };
+    };
+    if !req_res.ok { false } else {
+      matched_res = loop i {
+        initial .matched: Map(int, bool) = Map();
+        initial .ok = true;
+        while i < keys.len && ok;
+        ke = keys[i] else #outOfBounds -> -1;
+        v_opt = match extract_affine_expr(ast, ctx.interner, ke) {
+          #varOffset(v) -> v.var,
+          #negVarOffset(v) -> v.var,
+          _ -> #none,
+        };
+        match v_opt {
+          #none -> {
+            ok' = false;
+          },
+          v -> if !req_res.req.contains(v.raw) || matched.contains(v.raw) {
+            ok' = false;
+          } else {
+            matched' = matched.set(v.raw, true);
+          },
+        };
+      };
+      matched_res.ok && matched_res.matched.keys().len == req_res.req.keys().len
+    }
+  }
+}
+
+/// Schedules a `for` comprehension onto [work].
+visit_for_expr(gens: [ForGen], guard: ExprId | #none, body: ExprId, work: [PortStep]) -> [PortStep] {
+  built = loop i {
+    initial .key_binders: [SymId | #none] = [];
+    initial .all_syms: [SymId] = [];
+    while i < gens.len;
+    match gens[i] {
+      #outOfBounds -> {
+        break;
+      },
+      g -> {
+        first: SymId | #none = match g.binders[0] { #outOfBounds -> #none, #wild -> #none, #name(s) -> s };
+        key_binders' = key_binders.push(first);
+        all_syms' = loop j {
+          initial .a = all_syms;
+          while j < g.binders.len;
+          a' = match g.binders[j] { #outOfBounds -> a, #wild -> a, #name(s) -> a.push(s) };
+        }.a;
+      },
+    };
+  };
+  w1 = work.push(
+    #enterForBody(EnterForBodyStep(key_binders: built.key_binders, all_syms: built.all_syms, guard:, body:)),
+  );
+  loop {
+    initial i = gens.len - 1;
+    initial .acc = w1;
+    while i >= 0;
+    acc' = match gens[i] { #outOfBounds -> acc, g -> acc.push(#expr(g.iter, #none)) };
+    i' = i - 1;
+  }.acc
+}
+
+/// Enters the `for` body region and shadows generator binders.
+enter_for_body(ctx: PortWalkCtx, step: EnterForBodyStep, work: [PortStep]) -> (PortWalkCtx, [PortStep]) {
+  marks = port_ctx_mark_scope(ctx);
+  bmark = ctx.active_for_binders.len;
+  w1 = work
+    .push(#popScope(marks[0], marks[1]))
+    .push(#popBinders(bmark))
+    .push(#popRegion)
+    .push(#expr(step.body, #none));
+  w2 = match step.guard { #none -> w1, g -> w1.push(#expr(g, #none)) };
+  ctx1 = loop i {
+    initial .c = ctx;
+    while i < step.all_syms.len;
+    sym = step.all_syms[i] else #outOfBounds -> SymId(raw: 0);
+    c' = port_ctx_shadow_name(c, sym);
+  }.c;
+  ctx2 = ctx1 with {
+    regions = ctx1.regions.push(#fam),
+    active_for_binders = ctx1.active_for_binders ++ step.key_binders,
+  };
+  (ctx2, w2)
+}
+
+/// Checks `mustConsume`, port descriptors, and `retry`/`hedge` on a `WithFacet` chain.
+visit_with_facet(
+  ast: AstArena,
+  ctx: PortWalkCtx,
+  eid: ExprId,
+  bound_sym: SymId | #none,
+  span: Span,
+  work: [PortStep],
+) -> (PortWalkCtx, [PortStep]) {
+  mc_tag = must_consume_site_tag(eid);
+  c1 = match parse_must_consume_facet(ast, eid, mc_tag, ctx.interner) {
+    #ok(_) -> ctx,
+    #err(d) -> ctx with { diags = ctx.diags.push(d) },
+  };
+  ptag = port_facet_name_tag(ast, eid, bound_sym);
+  pw: (PortWalkCtx, [PortStep]) = match extract_port_spec_from_facets(ast, eid, ptag, c1.interner) {
+    #none -> match bound_sym { #none -> (c1, work), b -> (c1, work.push(#shadowNames([b]))) },
+    pair -> {
+      spec = pair[0];
+      has_retry = pair[1];
+      ds1 = c1.diags ++ check_port_descriptor(spec, c1.in_nonblocking, c1.interner);
+      ds2 = if has_retry {
+        match check_retry_or_hedge_allowed(spec, span, c1.interner) { #ok -> ds1, #err(d) -> ds1.push(d) }
+      } else { ds1 };
+      w1 = match bound_sym { #none -> work, b -> work.push(#bindPort(b, spec)) };
+      (c1 with { diags = ds2 }, w1)
+    },
+  };
+  unwrapped = unwrap_facet_chain(ast, eid);
+  w2 = loop i {
+    initial .acc = pw[1];
+    while i < unwrapped[1].len;
+    acc' = acc.push(#expr(unwrapped[1][i] else #outOfBounds -> -1, #none));
+  }.acc;
+  (pw[0], w2.push(#expr(unwrapped[0], #none)))
+}
+
+/// Visits an index chain `base[k0][k1]...`, verifying `DistinctKeys` injectivity when reading a port.
+visit_index_expr(ast: AstArena, ctx: PortWalkCtx, eid: ExprId, span: Span, work: [PortStep]) -> (
+  PortWalkCtx,
+  [PortStep],
+) {
+  unw = loop {
+    initial .keys: [ExprId] = [];
+    initial .base = eid;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, base) {
+      #index(ix) -> {
+        keys' = keys.push(ix.index);
+        base' = ix.receiver;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  keys = loop {
+    initial i = unw.keys.len - 1;
+    initial .acc: [ExprId] = [];
+    while i >= 0;
+    acc' = acc.push(unw.keys[i] else #outOfBounds -> -1);
+    i' = i - 1;
+  }.acc;
+  w_keys = loop {
+    initial i = keys.len - 1;
+    initial .acc = work;
+    while i >= 0;
+    acc' = acc.push(#expr(keys[i] else #outOfBounds -> -1, #none));
+    i' = i - 1;
+  }.acc;
+  if ctx.regions.len > 0 {
+    match arena_expr(ast, unw.base) {
+      #name(sym) -> match ctx.ports.get(sym.raw) {
+        #notFound -> (ctx, w_keys.push(#expr(unw.base, #none))),
+        spec -> {
+          has_inj = keys_are_injective(ast, ctx, keys);
+          c1 = match check_port_purity_with_key_witness(
+            spec,
+            ctx.regions,
+            false,
+            has_inj,
+            span,
+            ctx.interner,
+          ) {
+            #ok -> ctx,
+            #err(d) -> ctx with { diags = ctx.diags.push(d) },
+          };
+          (c1, w_keys)
+        },
+      },
+      _ -> (ctx, w_keys.push(#expr(unw.base, #none))),
+    }
+  } else { (ctx, w_keys.push(#expr(unw.base, #none))) }
+}
+
+/// Visits a `match` expression, shadowing arm pattern binders cleanly.
+visit_match_expr(
+  ast: AstArena,
+  ctx: PortWalkCtx,
+  scrutinee: ExprId,
+  arms: [MatchArm],
+  work: [PortStep],
+) -> [PortStep] {
+  marks = port_ctx_mark_scope(ctx);
+  w1 = loop {
+    initial i = arms.len - 1;
+    initial .acc = work;
+    while i >= 0;
+    match arms[i] {
+      #outOfBounds -> {
+        break;
+      },
+      arm -> {
+        bs = collect_pat_binders(ast, arm.pat, []);
+        a1 = if bs.len > 0 then acc.push(#popScope(marks[0], marks[1])) else acc;
+        a2 = a1.push(#expr(arm.body, #none));
+        a3 = match arm.guard { #none -> a2, g -> a2.push(#expr(g, #none)) };
+        acc' = if bs.len > 0 then a3.push(#shadowNames(bs)) else a3;
+      },
+    };
+    i' = i - 1;
+  }.acc;
+  w1.push(#expr(scrutinee, #none))
+}
+
+/// Visits an `else` failure-handler expression, tracking handled atom tags.
+visit_else_expr(ast: AstArena, ctx: PortWalkCtx, inner: ExprId, arms: [ElseArm], work: [PortStep]) -> (
+  PortWalkCtx,
+  [PortStep],
+) {
+  marks = port_ctx_mark_scope(ctx);
+  w1 = loop {
+    initial i = arms.len - 1;
+    initial .acc = work;
+    while i >= 0;
+    match arms[i] {
+      #outOfBounds -> {
+        break;
+      },
+      arm -> {
+        bs = match arm.pat { #none -> [], pid -> collect_pat_binders(ast, pid, []) };
+        a1 = if bs.len > 0 then acc.push(#popScope(marks[0], marks[1])) else acc;
+        a2 = a1.push(#expr(arm.body, #none));
+        acc' = if bs.len > 0 then a2.push(#shadowNames(bs)) else a2;
+      },
+    };
+    i' = i - 1;
+  }.acc;
+  prev_h = ctx.handled_atoms.len;
+  ha = loop i {
+    initial .acc = ctx.handled_atoms;
+    while i < arms.len;
+    acc' = match arms[i] {
+      #outOfBounds -> acc,
+      arm -> match arm.pat { #none -> acc, pid -> collect_pat_atoms(ast, pid, acc) },
+    };
+  }.acc;
+  (ctx with { handled_atoms = ha }, w1.push(#popHandled(prev_h)).push(#expr(inner, #none)))
+}
+
+/// Visits a method call, entering pure regions for collection combinators (`map`, `filter`, `fold`, ...).
+visit_method_expr(
+  ctx: PortWalkCtx,
+  receiver: ExprId,
+  method: SymId,
+  args: [CallArg],
+  work: [PortStep],
+) -> [PortStep] {
+  mname = match interner_resolve(ctx.interner, method) { #none -> "", s -> s };
+  reg: PureRegionKind | #none = if mname == "map" || mname == "remap" || mname == "reindex" {
+    #reindex
+  } else if mname == "filter" || mname == "where" || mname == "discard" { #discard } else if mname == "fold"
+    || mname == "reduce"
+    || mname == "scan" { #fold } else { #none };
+  w1 = if !(reg is #none) then work.push(#popRegion) else work;
+  w2 = loop {
+    initial i = args.len - 1;
+    initial .acc = w1;
+    while i >= 0;
+    acc' = match args[i] {
+      #outOfBounds -> acc,
+      a -> match a.value {
+        #none -> match a.label { #none -> acc, sym -> acc.push(#readSym(sym, a.span)) },
+        v -> acc.push(#expr(v, #none)),
+      },
+    };
+    i' = i - 1;
+  }.acc;
+  w3 = match reg { #none -> w2, r -> w2.push(#pushRegion(r)) };
+  w3.push(#expr(receiver, #none))
+}
+
+/// Checks a port push target (`out <- v` or `out'[i] <- v`) for purity and push-ack bubbling.
+check_push_target(ast: AstArena, ctx: PortWalkCtx, target: PushTarget, span: Span) -> PortWalkCtx {
+  raw_opt: SymId | #none = match target.port {
+    #none -> if target.path.len > 0 { target.path[target.path.len - 1] else #outOfBounds -> #none } else {
+      #none
+    },
+    p -> p,
+  };
+  match raw_opt {
+    #none -> ctx,
+    raw_name -> {
+      spec_opt: PortSpec | #none = match ctx.ports.get(raw_name.raw) {
+        #notFound -> match interner_resolve(ctx.interner, raw_name) {
+          #none -> #none,
+          s -> {
+            n = s.byte_len;
+            if n > 1 && (s.byte_at(n - 1) else #outOfBounds -> 0) == 39 {
+              base_s = str_slice_bytes(s, 0, n - 1);
+              match interner_get(ctx.interner, base_s) {
+                #none -> #none,
+                bs -> ctx.ports.get(bs.raw) else #notFound -> #none,
+              }
+            } else { #none }
+          },
+        },
+        sp -> sp,
+      };
+      match spec_opt {
+        #none -> ctx,
+        spec -> {
+          has_inj = keys_are_injective(ast, ctx, target.keys);
+          ds1 = match check_port_purity_with_key_witness(
+            spec,
+            ctx.regions,
+            true,
+            has_inj,
+            span,
+            ctx.interner,
+          ) {
+            #ok -> ctx.diags,
+            #err(d) -> ctx.diags.push(d),
+          };
+          ack_chk = PushAckCheck(
+            port: spec,
+            ack_is_read: false,
+            handled_atoms: ctx.handled_atoms,
+            declared_return_atoms: ctx.ret_atoms,
+            push_span: span,
+          );
+          bub = check_push_ack_bubbling(ack_chk, ctx.interner);
+          ds2 = match bub[1] { #ok(_) -> ds1, #err(d) -> ds1.push(d) };
+          ctx with { interner = bub[0], diags = ds2 }
+        },
+      }
+    },
+  }
+}

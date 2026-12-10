@@ -1,0 +1,123 @@
+//! Step-level `#chain` link verification dispatch and canonical BLAKE3 chain hashing.
+//!
+//! Mirrors: crates/zed-check/src/theories/chain_step.rs
+
+import check.theories.chain_step_law.{
+  CHAIN_DERIVATION_HASH_TAG,
+  ChainRelation,
+  ChainStep,
+  ScopedLaw,
+  chain_relation_tag,
+  chain_relation_to_bin_op,
+  check_law_rewrite,
+  check_law_use,
+  hyp_contains,
+  step_err,
+};
+
+import check.theories.error.{TheoryError};
+
+import check.theories.expr.{TheoryExpr, theory_binary, theory_bool_lit, theory_eq};
+
+import check.theories.expr_subst.{expr_digest};
+
+import check.theories.expr_traits.{theory_expr_eq};
+
+import check.theories.hash.{sym_str};
+
+import check.theories.model.{TheoryEvidenceGrade};
+
+import diag.text_util.{str_trim};
+
+import hash.digest.{Digest, digest_eq};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId};
+
+/// Outcome of verifying a single chain link.
+struct LinkVerifyOut { grade: TheoryEvidenceGrade, cited: Map(int, bool), pending_reflect: [int] }
+
+/// Verifies a single `#chain` link step and updates cited laws and pending reflect steps.
+verify_single_link(
+  idx: int,
+  step: ChainStep,
+  lhs: TheoryExpr,
+  rhs: TheoryExpr,
+  laws: Map(int, ScopedLaw),
+  hyps: Map(Utf8String, [TheoryExpr]),
+  allow_assumed: bool,
+  interner: StringInterner,
+  cited: Map(int, bool),
+  pending_reflect: [int],
+) -> #ok(LinkVerifyOut) | #err(TheoryError) = match step.justification {
+  #reflexivity -> {
+    refl_ok = step.relation is #eq
+      || step.relation is #le
+      || step.relation is #ge
+      || step.relation is #implies;
+    if refl_ok && theory_expr_eq(lhs, rhs) {
+      #ok(LinkVerifyOut(grade: #proved, cited:, pending_reflect:))
+    } else {
+      msg = "reflexivity requires identical endpoints and a reflexive relation";
+      #err(step_err(idx, msg, step.span))
+    }
+  },
+  #hypothesis -> {
+    target = theory_binary(chain_relation_to_bin_op(step.relation), lhs, rhs);
+    if hyp_contains(target, hyps, interner) {
+      #ok(LinkVerifyOut(grade: #proved, cited:, pending_reflect:))
+    } else { #err(step_err(idx, "link does not match any active hypothesis", step.span)) }
+  },
+  #symmetryHyp -> if !(step.relation is #eq) {
+    #err(step_err(idx, "symmetry justification is valid only for `==` links", step.span))
+  } else if hyp_contains(theory_eq(rhs, lhs), hyps, interner) {
+    #ok(LinkVerifyOut(grade: #proved, cited:, pending_reflect:))
+  } else { #err(step_err(idx, "flipped equality is not present in active hypotheses", step.span)) },
+  #lawRewrite(rw) -> match check_law_rewrite(idx, step, lhs, rhs, rw, laws, hyps, allow_assumed, interner) {
+    #err(e) -> #err(e),
+    #ok(g) -> #ok(LinkVerifyOut(grade: g, cited: cited.set(rw.law_name.raw, true), pending_reflect:)),
+  },
+  #lawUse(lu) -> match check_law_use(idx, step, lhs, rhs, lu, laws, hyps, allow_assumed, interner) {
+    #err(e) -> #err(e),
+    #ok(g) -> #ok(LinkVerifyOut(grade: g, cited: cited.set(lu.law_name.raw, true), pending_reflect:)),
+  },
+  #reflectHint(rh) -> {
+    link_expr = theory_binary(chain_relation_to_bin_op(step.relation), lhs, rhs);
+    actual = expr_digest(link_expr, interner);
+    if !digest_eq(actual, rh.formula_digest) {
+      #err(step_err(idx, "reflect hint formula digest does not match chain link", step.span))
+    } else { #ok(LinkVerifyOut(grade: #obligated, cited:, pending_reflect: pending_reflect.push(idx))) }
+  },
+  #assume(why) -> if str_trim(why) == "" {
+    #err(step_err(idx, "`#assume` requires a non-empty justification string", step.span))
+  } else if !allow_assumed {
+    #err(step_err(idx, "`#assume` waiver rejected under proof-grade chain checking", step.span))
+  } else { #ok(LinkVerifyOut(grade: #assumed, cited:, pending_reflect:)) },
+};
+
+/// Computes the canonical `Domain::Cert` BLAKE3 digest of a verified `#chain` derivation.
+compute_chain_digest(
+  rel: ChainRelation,
+  claims: [TheoryExpr],
+  cited_laws: [SymId],
+  interner: StringInterner,
+) -> Digest {
+  h0 = hasher_new(#cert)
+    .write_str(CHAIN_DERIVATION_HASH_TAG)
+    .write_tag(chain_relation_tag(rel))
+    .write_u64(claims.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < claims.len;
+    c = claims[i] else #outOfBounds -> theory_bool_lit(false);
+    h' = h.write_digest(expr_digest(c, interner));
+  }.h;
+  h2 = loop i {
+    initial .h = h1.write_u64(cited_laws.len);
+    while i < cited_laws.len;
+    l = cited_laws[i] else #outOfBounds -> SymId(raw: 0);
+    h' = h.write_str(sym_str(interner, l));
+  }.h;
+  h2.finish
+}

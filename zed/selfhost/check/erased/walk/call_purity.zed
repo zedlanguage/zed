@@ -1,0 +1,331 @@
+//! Call, method-call, record-field, and binding purity/erased stepping for `@erased`.
+//!
+//! Mirrors: crates/zed-check/src/erased/walk/call_purity.rs
+
+import check.erased.index.{
+  CallableOrigin,
+  ErasedIndex,
+  WalkState,
+  WalkTask,
+  body_spec_context,
+  index_is_erased_record_field,
+  index_is_top_impure_sym,
+  supplied_struct_fields,
+};
+
+import check.erased.model.{ErasedImpureInfo, SpecContext, erased_sym_str, spec_context_requires_pure};
+
+import check.erased.recv.{infer_receiver_kind, merge_bind_recv_kind};
+
+import check.erased.struct_coerce.{check_param_arg_coercions, check_struct_to_record_coercion};
+
+import check.erased.type_scope.{RecvKind, resolve_type_kind, scoped_struct_get};
+
+import check.erased.walk.arguments.{check_erased_name_read, push_call_arg};
+
+import check.erased.walk.origin.{expr_callable_origin, param_origin};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
+
+import syntax.ast.decl_annot.{Annot, BindTarget};
+
+import syntax.ast.expr_ops.{CallArg, Param, RecordField};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Pushes annotation argument expressions under the appropriate [SpecContext].
+push_annot_tasks(
+  stack: [WalkTask],
+  annots: [Annot],
+  interner: StringInterner,
+  fallback_ctx: SpecContext,
+) -> [WalkTask] = loop {
+  initial i = annots.len - 1;
+  initial .acc = stack;
+  while i >= 0;
+  match annots[i] {
+    #outOfBounds -> {
+      break;
+    },
+    a -> {
+      aname = erased_sym_str(interner, a.name);
+      actx: SpecContext = if aname == "ensure" { #ensure } else if aname == "invariant" {
+        #invariant
+      } else if aname == "law" { #law } else if aname == "proof" { #proof } else if aname == "erased" {
+        #erasedExpr
+      } else { fallback_ctx };
+      if aname != "erased" {
+        acc' = loop {
+          initial j = a.args.len - 1;
+          initial .w = acc;
+          while j >= 0;
+          w' = match a.args[j] {
+            #outOfBounds -> w,
+            arg -> match arg.value { #none -> w, v -> w.push(#expr(v, actx, #none)) },
+          };
+          j' = j - 1;
+        }.w;
+      };
+    },
+  };
+  i' = i - 1;
+}.acc;
+
+/// Pushes record-literal fields, elevating `@erased` fields to `#erasedExpr` for known structs.
+step_record_fields(
+  st: WalkState,
+  idx: ErasedIndex,
+  interner: StringInterner,
+  stack: [WalkTask],
+  fields: [RecordField],
+  ctx: SpecContext,
+  target_struct: DeclId | #none,
+) -> (WalkState, [WalkTask]) = loop {
+  initial i = fields.len - 1;
+  initial cur = st;
+  initial w = stack;
+  while i >= 0;
+  match fields[i] {
+    #outOfBounds -> {
+      break;
+    },
+    f -> {
+      fctx: SpecContext = if index_is_erased_record_field(idx, target_struct, f.name) { #erasedExpr } else {
+        ctx
+      };
+      match f.value {
+        #none -> {
+          cur' = check_erased_name_read(cur, idx, interner, f.name, f.span, fctx);
+        },
+        v -> {
+          w' = w.push(#expr(v, fctx, #none));
+        },
+      };
+    },
+  };
+  i' = i - 1;
+  (cur, w)
+};
+
+/// Pushes binding target checks, struct-to-record coercions, and local bindings.
+step_bind_targets(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  stack: [WalkTask],
+  targets: [BindTarget],
+  ty: int | #none,
+  value: ExprId,
+  ctx: SpecContext,
+  is_erased_bind: bool,
+) -> (WalkState, [WalkTask]) {
+  exp_kind: RecvKind | #none = match ty {
+    #none -> #none,
+    t -> resolve_type_kind(ast, idx.top_type_targets, idx.type_alias_rhs, #some(st.type_scope), t),
+  };
+  inf_kind = infer_receiver_kind(ast, idx, st, value);
+  st1 = match ty {
+    #none -> st,
+    t -> {
+      vsp = match arena_expr_span(ast, value) { #none -> span_synthetic(), s -> s };
+      check_struct_to_record_coercion(ast, interner, idx, st, t, true, inf_kind, vsp, ctx)
+    },
+  };
+  merged = merge_bind_recv_kind(exp_kind, inf_kind);
+  orig = expr_callable_origin(ast, interner, idx, st1, value);
+  tgt_struct: DeclId | #none = match exp_kind { #struct(d) -> d, _ -> #none };
+  w1 = loop {
+    initial i = targets.len - 1;
+    initial .w = stack;
+    while i >= 0;
+    w' = match targets[i] {
+      #outOfBounds -> w,
+      #wild -> w,
+      #name(sym) -> w.push(#bindLocal(sym, merged, is_erased_bind, orig)),
+    };
+    i' = i - 1;
+  }.w;
+  (st1, w1.push(#expr(value, ctx, tgt_struct)))
+}
+
+/// Checks callee purity and parameter coercions for a call expression.
+local check_call_callee(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  callee: ExprId,
+  callee_sym: SymId | #none,
+  ctor_decl: DeclId | #none,
+  args: [CallArg],
+  span: Span,
+  ctx: SpecContext,
+) -> WalkState = match ctor_decl {
+  #none -> {
+    orig = expr_callable_origin(ast, interner, idx, st, callee);
+    s_imp = if spec_context_requires_pure(ctx) {
+      match orig {
+        #knownImpure -> st with {
+          refusals = st.refusals.push(#impureExpr(ErasedImpureInfo(span:, construct: "impure call"))),
+        },
+        #opaque -> st with {
+          refusals = st.refusals.push(
+            #impureExpr(ErasedImpureInfo(span:, construct: "call to unverified higher-order callback")),
+          ),
+        },
+        #topSym(s) -> if index_is_top_impure_sym(idx, interner, s) {
+          c = "call to impure `" ++ erased_sym_str(interner, s) ++ "`";
+          st with { refusals = st.refusals.push(#impureExpr(ErasedImpureInfo(span:, construct: c))) }
+        } else { st },
+        #knownPure -> st,
+      }
+    } else { st };
+    match callee_sym {
+      #none -> s_imp,
+      sym -> match idx.top_fn_decls.get(sym.raw) {
+        #notFound -> s_imp,
+        #none -> s_imp,
+        fdid -> match arena_decl(ast, fdid) {
+          #function(f) -> check_param_arg_coercions(ast, interner, idx, s_imp, f.params, args, false, ctx),
+          _ -> s_imp,
+        },
+      },
+    }
+  },
+  sdid -> if spec_context_requires_pure(ctx) {
+    order: [SymId] = idx.struct_field_order.get(sdid) else #notFound -> [];
+    sup = supplied_struct_fields(order, args);
+    loop i {
+      initial .cur = st;
+      while i < order.len;
+      fn_sym = order[i] else #outOfBounds -> SymId(raw: 0);
+      if !sup.contains(fn_sym.raw) && idx.impure_struct_defaults.contains((sdid, fn_sym.raw)) {
+        c = "impure default initializer for field `" ++ erased_sym_str(interner, fn_sym) ++ "`";
+        r = #impureExpr(ErasedImpureInfo(span:, construct: c));
+        cur' = cur with { refusals = cur.refusals.push(r) };
+      };
+    }.cur
+  } else { st },
+};
+
+/// Checks a call expression `callee(args...)` for impure calls, `@erased` fields, and coercions.
+step_call(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  stack: [WalkTask],
+  callee: ExprId,
+  args: [CallArg],
+  span: Span,
+  ctx: SpecContext,
+) -> (WalkState, [WalkTask]) {
+  callee_sym: SymId | #none = match arena_expr(ast, callee) { #name(s) -> s, _ -> #none };
+  ctor_decl: DeclId | #none = match callee_sym {
+    #none -> #none,
+    sym -> if st.var_structs.contains(sym.raw) then #none else scoped_struct_get(st.struct_scope, sym),
+  };
+  st1 = check_call_callee(ast, interner, idx, st, callee, callee_sym, ctor_decl, args, span, ctx);
+  res = loop {
+    initial i = args.len - 1;
+    initial .cur = st1;
+    initial .w = stack;
+    while i >= 0;
+    match args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      arg -> {
+        arg_ctx: SpecContext = match ctor_decl {
+          #none -> ctx,
+          sdid -> match arg.label {
+            #none -> ctx,
+            lbl -> if idx.erased_fields.contains((sdid, lbl.raw)) then #erasedExpr else ctx,
+          },
+        };
+        r = push_call_arg(cur, idx, interner, w, arg, arg_ctx, #none);
+        cur' = r[0];
+        w' = r[1];
+      },
+    };
+    i' = i - 1;
+  };
+  w2 = match ctor_decl { #none -> res.w.push(#expr(callee, ctx, #none)), _ -> res.w };
+  (res.cur, w2)
+}
+
+/// Checks a method call `receiver.method(args...)` for impure methods and argument handling.
+step_method_call(
+  idx: ErasedIndex,
+  interner: StringInterner,
+  st: WalkState,
+  stack: [WalkTask],
+  receiver: ExprId,
+  method: SymId,
+  args: [CallArg],
+  span: Span,
+  ctx: SpecContext,
+) -> (WalkState, [WalkTask]) {
+  st1 = if spec_context_requires_pure(ctx) && index_is_top_impure_sym(idx, interner, method) {
+    c = "method call `" ++ erased_sym_str(interner, method) ++ "`";
+    st with { refusals = st.refusals.push(#impureExpr(ErasedImpureInfo(span:, construct: c))) }
+  } else { st };
+  res = loop {
+    initial i = args.len - 1;
+    initial .cur = st1;
+    initial .w = stack;
+    while i >= 0;
+    match args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      arg -> {
+        r = push_call_arg(cur, idx, interner, w, arg, ctx, #none);
+        cur' = r[0];
+        w' = r[1];
+      },
+    };
+    i' = i - 1;
+  };
+  (res.cur, res.w.push(#expr(receiver, ctx, #none)))
+}
+
+/// Pushes scoped formal parameter bindings and default expressions onto [stack].
+push_scoped_params(
+  ast: AstArena,
+  idx: ErasedIndex,
+  st: WalkState,
+  stack: [WalkTask],
+  params: [Param],
+  ctx: SpecContext,
+) -> [WalkTask] = loop {
+  initial i = params.len - 1;
+  initial .w = stack;
+  while i >= 0;
+  match params[i] {
+    #outOfBounds -> {
+      break;
+    },
+    p -> {
+      rk: RecvKind | #none = match p.ty {
+        #none -> #none,
+        t -> resolve_type_kind(ast, idx.top_type_targets, idx.type_alias_rhs, #some(st.type_scope), t),
+      };
+      orig = param_origin(ast, idx, st.type_scope, p);
+      w1 = w.push(#bindLocal(p.name, rk, false, orig));
+      w' = match p.default { #none -> w1, d -> w1.push(#expr(d, ctx, #none)) };
+    },
+  };
+  i' = i - 1;
+}.w;
+
+/// Re-exports [body_spec_context] for callers importing `walk.call_purity`.
+call_purity_body_ctx(annots: [Annot], interner: StringInterner) -> SpecContext | #none = body_spec_context(
+  annots,
+  interner,
+);

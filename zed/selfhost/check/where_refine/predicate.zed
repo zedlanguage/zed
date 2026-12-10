@@ -1,0 +1,227 @@
+//! Structured `where` refinement predicate AST and iterative scope-order validator.
+//!
+//! Mirrors: crates/zed-check/src/where_refine/predicate.rs
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeId};
+
+/// Permanent diagnostic code for forward references in parameter/struct/interface refinements.
+E_WHERE_FORWARD_REF = "E_WHERE_FORWARD_REF";
+
+/// Permanent diagnostic code for unproved refined subtyping.
+E_WHERE_REFINEMENT_UNPROVED = "E_WHERE_REFINEMENT_UNPROVED";
+
+/// Permanent diagnostic code for statically refuted `x.refine(p)` coercions.
+E_WHERE_ALWAYS_FAILING = "E_WHERE_ALWAYS_FAILING";
+
+/// Permanent diagnostic code for invalid refinement predicates (e.g. non-positive modulus).
+E_WHERE_INVALID_PREDICATE = "E_WHERE_INVALID_PREDICATE";
+
+/// Permanent diagnostic code for violated structural interface contracts.
+E_INTERFACE_CONTRACT_VIOLATION = "E_INTERFACE_CONTRACT_VIOLATION";
+
+/// Unary operators permitted inside a `where` refinement predicate.
+type WhereUnaryOp = #neg | #not;
+
+/// Binary operators permitted inside a `where` refinement predicate.
+type WhereBinOp = #add | #sub | #mul | #div | #modOp | #eq | #ne | #lt | #le | #gt | #ge | #and | #or;
+
+/// Returns the negated comparison operator when [op] is a comparison.
+where_binop_negate_cmp(op: WhereBinOp) -> WhereBinOp | #none = match op {
+  #eq -> #ne,
+  #ne -> #eq,
+  #lt -> #ge,
+  #le -> #gt,
+  #gt -> #le,
+  #ge -> #lt,
+  _ -> #none,
+};
+
+/// Swaps operand order for a comparison operator (`a op b` <=> `b flip(op) a`).
+where_binop_flip_cmp(op: WhereBinOp) -> WhereBinOp | #none = match op {
+  #eq -> #eq,
+  #ne -> #ne,
+  #lt -> #gt,
+  #le -> #ge,
+  #gt -> #lt,
+  #ge -> #le,
+  _ -> #none,
+};
+
+/// Payload of `#field` in [WhereExpr].
+struct WhereFieldExpr { base: WhereExpr, field: SymId }
+
+/// Payload of `#unary` in [WhereExpr].
+struct WhereUnaryExpr { op: WhereUnaryOp, arg: WhereExpr }
+
+/// Payload of `#binary` in [WhereExpr].
+struct WhereBinaryExpr { op: WhereBinOp, lhs: WhereExpr, rhs: WhereExpr }
+
+/// Payload of `#inRange` in [WhereExpr].
+struct WhereInRangeExpr { target: WhereExpr, lo: int, hi: int, inclusive: bool }
+
+/// Payload of `#inSet` in [WhereExpr].
+struct WhereInSetExpr { target: WhereExpr, elems: [int] }
+
+/// Payload of `#isType` in [WhereExpr].
+struct WhereIsTypeExpr { target: WhereExpr, ty: TypeId, negated: bool }
+
+/// Payload of `#call` in [WhereExpr].
+struct WhereCallExpr { callee: SymId, args: [WhereExpr] }
+
+/// Resolved predicate expression inside `t where p` or `x.refine(p)`.
+type WhereExpr = #var(SymId)
+  | #intLit(int)
+  | #floatBits(int)
+  | #boolLit(bool)
+  | #strLit(Utf8String)
+  | #atomLit(SymId)
+  | #len(WhereExpr)
+  | #field(WhereFieldExpr)
+  | #unary(WhereUnaryExpr)
+  | #binary(WhereBinaryExpr)
+  | #inRange(WhereInRangeExpr)
+  | #inSet(WhereInSetExpr)
+  | #isType(WhereIsTypeExpr)
+  | #call(WhereCallExpr);
+
+/// Kind of declaration list enforcing left-to-right refinement scope order.
+type RefinementScope = #paramList | #structFields | #interfaceMembers;
+
+/// Returns display label for [scope].
+local scope_label(scope: RefinementScope) -> Utf8String = match scope {
+  #paramList -> "parameter list",
+  #structFields -> "struct declaration",
+  #interfaceMembers -> "interface declaration",
+};
+
+/// Collects all referenced variable `SymId`s in [expr] strictly iteratively.
+where_expr_vars(expr: WhereExpr) -> [SymId] = loop {
+  initial stk: [WhereExpr] = [expr];
+  initial .out: [SymId] = [];
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, cur) -> match cur {
+      #var(s) -> {
+        stk' = rest;
+        out' = out.push(s);
+      },
+      #len(inner) -> {
+        stk' = rest.push(inner);
+      },
+      #field(f) -> {
+        stk' = rest.push(f.base);
+      },
+      #unary(u) -> {
+        stk' = rest.push(u.arg);
+      },
+      #binary(b) -> {
+        stk' = rest.push(b.rhs).push(b.lhs);
+      },
+      #inRange(ir) -> {
+        stk' = rest.push(ir.target);
+      },
+      #inSet(is2) -> {
+        stk' = rest.push(is2.target);
+      },
+      #isType(it) -> {
+        stk' = rest.push(it.target);
+      },
+      #call(c) -> {
+        stk' = rest ++ c.args;
+      },
+      _ -> {
+        stk' = rest;
+      },
+    },
+  };
+}.out;
+
+/// Validates that [pred] does not forward-reference any name in [later_names] (`design/04-02 §1.2.3`).
+validate_refinement_later(
+  pred: WhereExpr,
+  later_names: Map(int, bool),
+  seen_names: Map(int, bool),
+  scope: RefinementScope,
+  it: StringInterner,
+  span: Span,
+) -> #ok | #err([DiagDoc]) {
+  vars = where_expr_vars(pred);
+  diags = loop i {
+    initial .ds: [DiagDoc] = [];
+    initial reported: Map(int, bool) = Map();
+    while i < vars.len;
+    v = vars[i] else #outOfBounds -> SymId(raw: 0);
+    if later_names.contains(v.raw) && !seen_names.contains(v.raw) && !reported.contains(v.raw) {
+      reported' = reported.set(v.raw, true);
+      vn = match interner_resolve(it, v) { #none -> "_", s -> s };
+      msg = "refinement predicate forward-references later name `" ++ vn ++ "` in " ++ scope_label(scope);
+      ds' = ds.push(diag_error(E_WHERE_FORWARD_REF, span, msg));
+    };
+  }.ds;
+  if diags.len == 0 then #ok else #err(diags)
+}
+
+/// Validates left-to-right scope ordering across a full list of `(name, opt_pred, span)` items.
+validate_refinement_scope(
+  items: [(SymId, WhereExpr | #none, Span)],
+  scope: RefinementScope,
+  it: StringInterner,
+) -> #ok | #err([DiagDoc]) {
+  counts0 = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < items.len;
+    match items[i] {
+      #outOfBounds -> {
+        break;
+      },
+      row -> {
+        p = m.get(row[0].raw) else #notFound -> 0;
+        m' = m.set(row[0].raw, p + 1);
+      },
+    };
+  }.m;
+  diags = loop i {
+    initial counts = counts0;
+    initial seen: Map(int, bool) = Map();
+    initial .ds: [DiagDoc] = [];
+    while i < items.len;
+    match items[i] {
+      #outOfBounds -> {
+        break;
+      },
+      row -> {
+        nm = row[0];
+        c = counts.get(nm.raw) else #notFound -> 0;
+        next_counts = if c <= 1 then counts.remove(nm.raw) else counts.set(nm.raw, c - 1);
+        counts' = next_counts;
+        seen1 = seen.set(nm.raw, true);
+        seen' = seen1;
+        ds' = match row[1] {
+          #none -> ds,
+          pred -> {
+            ks = next_counts.keys();
+            later_m = loop j {
+              initial .lm: Map(int, bool) = Map();
+              while j < ks.len;
+              lm' = lm.set(ks[j] else #outOfBounds -> -1, true);
+            }.lm;
+            match validate_refinement_later(pred, later_m, seen1, scope, it, row[2]) {
+              #ok -> ds,
+              #err(es) -> ds ++ es,
+            }
+          },
+        };
+      },
+    };
+  }.ds;
+  if diags.len == 0 then #ok else #err(diags)
+}

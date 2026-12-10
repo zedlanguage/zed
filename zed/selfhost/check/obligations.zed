@@ -1,0 +1,56 @@
+//! Surface obligation collection, diagnostic-only `callLocation` checks, and `@deprecated` repairs.
+//!
+//! Mirrors: crates/zed-check/src/obligations.rs
+
+import check.obligations.call_loc_hash.{semantic_ast_digest_erasing_call_location};
+
+import check.obligations.check.{check_unit_obligations};
+
+import check.obligations.model.{
+  AlgebraicClaimKind,
+  CallLocationEscapeKind,
+  CallLocationViolation,
+  CheckBuildPolicy,
+  CheckBuildTier,
+  DeprecatedSite,
+  E_CALL_LOCATION_ESCAPE,
+  E_ENSURE_FORBIDS_REFINE,
+  E_OBLIGATION_NON_BOOL,
+  E_OBLIGATION_REFUTED,
+  E_OBLIGATION_UNHANDLED_ATOM,
+  E_OBLIGATION_UNPROVED,
+  N_UNNEEDED_WAIVER,
+  ObligationsReport,
+  SurfaceGrade,
+  SurfaceObligationKind,
+  SurfaceObligationRecord,
+  W_DEPRECATED,
+  W_OBLIGATION_WAIVER,
+  policy_default,
+  policy_strict,
+  policy_total,
+  surface_grade_is_proof,
+};
+
+/// Summary verifying core `check.obligations.*` surfaces are transitively linked.
+struct ObligationsModuleSummary { diag_codes: int, proof_grade_ok: bool }
+
+/// Exercises core `obligations` diagnostic codes and policy/grade helpers.
+obligations_module_summary() -> ObligationsModuleSummary {
+  codes = [
+    E_OBLIGATION_UNPROVED,
+    E_OBLIGATION_REFUTED,
+    E_OBLIGATION_NON_BOOL,
+    E_OBLIGATION_UNHANDLED_ATOM,
+    E_ENSURE_FORBIDS_REFINE,
+    E_CALL_LOCATION_ESCAPE,
+    W_DEPRECATED,
+    W_OBLIGATION_WAIVER,
+    N_UNNEEDED_WAIVER,
+  ];
+  _d = policy_default();
+  _s = policy_strict();
+  _t = policy_total();
+  ok = surface_grade_is_proof(#proved) && !surface_grade_is_proof(#obligated);
+  ObligationsModuleSummary(diag_codes: codes.len, proof_grade_ok: ok)
+}

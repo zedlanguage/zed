@@ -1,0 +1,230 @@
+//! Aggregate (`Record`, `Tuple`, `AtomPayload`, `Union`) C-ABI representability helpers and CRepr types.
+//!
+//! Mirrors: crates/zed-check/src/ffi/represent_agg.rs
+
+import check.ffi.diag.{FfiDetailInfo, FfiUnrepInfo, FfiViolation};
+
+import check.ffi.model.{FfiExportMode, FfiTargetAbi};
+
+import hash.hasher.{Hasher};
+
+import span.types.{Span};
+
+import types.arena.{ty_arena_get};
+
+import types.arena_node.{RecordType, TypeArena, TypeId};
+
+/// Maximum unsigned 64-bit integer (`2^64 - 1`).
+FFI_U64_MAX = 18446744073709551615;
+
+/// Fixed-width C integer representation metadata.
+struct CReprIntInfo { bytes: int, signed: bool }
+
+/// C ABI representation category deduced for a representable Zed [TypeId].
+type CReprKind = #void
+  | #bool
+  | #int(CReprIntInfo)
+  | #f32
+  | #f64
+  | #fixedArray(int)
+  | #closedStruct
+  | #cEnum
+  | #taggedUnion
+  | #cLibraryArenaValue;
+
+/// Stable discriminant tag (`1..=10`) for [CReprKind].
+c_repr_kind_tag(k: CReprKind) -> int = match k {
+  #void -> 1,
+  #bool -> 2,
+  #int(_) -> 3,
+  #f32 -> 4,
+  #f64 -> 5,
+  #fixedArray(_) -> 6,
+  #closedStruct -> 7,
+  #cEnum -> 8,
+  #taggedUnion -> 9,
+  #cLibraryArenaValue -> 10,
+};
+
+/// Hashes full category discriminant and payload metadata into [h].
+c_repr_kind_hash_into(k: CReprKind, h: Hasher) -> Hasher {
+  h1 = h.write_u8(c_repr_kind_tag(k));
+  match k {
+    #int(info) -> h1.write_u8(info.bytes).write_bool(info.signed),
+    #fixedArray(len) -> h1.write_u64(len),
+    _ -> h1,
+  }
+}
+
+/// Checked C-ABI size, alignment, and representation summary for a [TypeId].
+struct CReprSummary { kind: CReprKind, size: int, align: int }
+
+/// Returns `true` iff [n] is a positive power of two.
+is_pow2(n: int) -> bool = n > 0 && bitAnd(n, n - 1) == 0;
+
+/// Checked alignment rounding helper (`#none` on invalid align or `u64` overflow).
+align_up_checked(offset: int, align: int) -> int | #none {
+  if offset < 0 || !is_pow2(align) { #none } else {
+    mask = align - 1;
+    sum = offset + mask;
+    if sum > FFI_U64_MAX { #none } else { sum - bitAnd(sum, mask) }
+  }
+}
+
+/// Checked `u64` addition (`#none` on overflow).
+u64_add_checked(a: int, b: int) -> int | #none {
+  if a < 0 || b < 0 || a + b > FFI_U64_MAX then #none else a + b
+}
+
+/// Checked `u64` multiplication (`#none` on overflow).
+u64_mul_checked(a: int, b: int) -> int | #none {
+  if a < 0 || b < 0 || a * b > FFI_U64_MAX then #none else a * b
+}
+
+/// Builds an `#unrepresentableType` [FfiViolation].
+ffi_unrep(
+  span: Span,
+  context: Utf8String,
+  reason: Utf8String,
+  repair_snippet: Utf8String | #none,
+  repair_label: Utf8String | #none,
+) -> FfiViolation = #unrepresentableType(
+  FfiUnrepInfo(span:, context:, reason:, repair_snippet:, repair_label:),
+);
+
+/// Context shared across aggregate representability evaluators.
+struct ReprCtx {
+  arena: TypeArena,
+  target: FfiTargetAbi,
+  mode: FfiExportMode,
+  context: Utf8String,
+  span: Span,
+}
+
+/// Evaluates sequential C struct/tuple field layout over [tys].
+eval_seq_fields_repr(ctx: ReprCtx, tys: [TypeId], label: Utf8String, memo: Map(int, CReprSummary)) -> #ok(
+  CReprSummary,
+)
+  | #err(FfiViolation) {
+  def_s = CReprSummary(kind: #void, size: 0, align: 1);
+  res = loop i {
+    initial .off = 0;
+    initial .max_align = 1;
+    initial .err: FfiViolation | #none = #none;
+    while i < tys.len && err is #none;
+    tid = tys[i] else #outOfBounds -> TypeId(raw: 0);
+    s = memo.get(tid.raw) else #notFound -> def_s;
+    max_align' = if s.align > max_align then s.align else max_align;
+    match align_up_checked(off, s.align) {
+      #none -> {
+        det = label ++ " field offset overflow in " ++ ctx.context;
+        err' = #sizeOverflow(FfiDetailInfo(span: ctx.span, detail: det));
+      },
+      aligned -> match u64_add_checked(aligned, s.size) {
+        #none -> {
+          det = label ++ " size overflow in " ++ ctx.context;
+          err' = #sizeOverflow(FfiDetailInfo(span: ctx.span, detail: det));
+        },
+        next_off -> {
+          off' = next_off;
+        },
+      },
+    };
+  };
+  match res.err {
+    #none -> match align_up_checked(res.off, res.max_align) {
+      #none -> {
+        det = label ++ " total size overflow in " ++ ctx.context;
+        #err(#sizeOverflow(FfiDetailInfo(span: ctx.span, detail: det)))
+      },
+      total -> #ok(CReprSummary(kind: #closedStruct, size: total, align: res.max_align)),
+    },
+    e -> #err(e),
+  }
+}
+
+/// Evaluates C-ABI representability of a [RecordType].
+eval_record_repr(ctx: ReprCtx, rec: RecordType, memo: Map(int, CReprSummary)) -> #ok(CReprSummary)
+  | #err(FfiViolation) {
+  if rec.open {
+    msg = "open structural record `{..}` has unknown C ABI layout; declare a closed `@foreign struct`";
+    #err(ffi_unrep(ctx.span, ctx.context, msg, #none, #none))
+  } else {
+    tys = loop i {
+      initial .acc: [TypeId] = [];
+      while i < rec.fields.len;
+      acc' = match rec.fields[i] { #outOfBounds -> acc, f -> acc.push(f.ty) };
+    }.acc;
+    eval_seq_fields_repr(ctx, tys, "struct", memo)
+  }
+}
+
+/// Evaluates tagged-union layout `{ i32 tag; payload }`.
+eval_tagged_payload(ctx: ReprCtx, p_sum: CReprSummary) -> #ok(CReprSummary) | #err(FfiViolation) {
+  align = if p_sum.align > 4 then p_sum.align else 4;
+  match align_up_checked(4, p_sum.align) {
+    #none -> {
+      det = "tagged payload offset overflow in " ++ ctx.context;
+      #err(#sizeOverflow(FfiDetailInfo(span: ctx.span, detail: det)))
+    },
+    p_off -> match u64_add_checked(p_off, p_sum.size) {
+      #none -> {
+        det = "tagged payload size overflow in " ++ ctx.context;
+        #err(#sizeOverflow(FfiDetailInfo(span: ctx.span, detail: det)))
+      },
+      end -> match align_up_checked(end, align) {
+        #none -> {
+          det = "tagged payload total size overflow in " ++ ctx.context;
+          #err(#sizeOverflow(FfiDetailInfo(span: ctx.span, detail: det)))
+        },
+        total -> #ok(CReprSummary(kind: #taggedUnion, size: total, align:)),
+      },
+    },
+  }
+}
+
+/// Evaluates C-ABI representability of a union of [members].
+eval_union_repr(ctx: ReprCtx, members: [TypeId], memo: Map(int, CReprSummary)) -> #ok(CReprSummary)
+  | #err(FfiViolation) {
+  all_bare = loop i {
+    initial .ok = true;
+    while i < members.len && ok;
+    m = members[i] else #outOfBounds -> TypeId(raw: 0);
+    is_at = match ty_arena_get(ctx.arena, m) { #atom(_) -> true, _ -> false };
+    if !is_at {
+      ok' = false;
+    };
+  }.ok;
+  if all_bare { #ok(CReprSummary(kind: #cEnum, size: 4, align: 4)) } else {
+    all_tagged = loop i {
+      initial .ok = true;
+      while i < members.len && ok;
+      m = members[i] else #outOfBounds -> TypeId(raw: 0);
+      is_tg = match ty_arena_get(ctx.arena, m) { #atom(_) -> true, #atomPayload(_, _) -> true, _ -> false };
+      if !is_tg {
+        ok' = false;
+      };
+    }.ok;
+    if !all_tagged {
+      m1 = "untagged set-theoretic union has no unambiguous C ABI discriminant; ";
+      r = m1 ++ "wrap arms in distinct `#tag(payload)` variants";
+      #err(ffi_unrep(ctx.span, ctx.context, r, #none, #none))
+    } else {
+      def_s = CReprSummary(kind: #void, size: 0, align: 1);
+      pl = loop i {
+        initial .psize = 0;
+        initial .palign = 1;
+        while i < members.len;
+        m = members[i] else #outOfBounds -> TypeId(raw: 0);
+        (psize', palign') = match ty_arena_get(ctx.arena, m) {
+          #atomPayload(_, payload) -> {
+            ps = memo.get(payload.raw) else #notFound -> def_s;
+            (if ps.size > psize then ps.size else psize, if ps.align > palign then ps.align else palign)
+          },
+          _ -> (psize, palign),
+        };
+      };
+      eval_tagged_payload(ctx, CReprSummary(kind: #closedStruct, size: pl.psize, align: pl.palign))
+    }
+  }
+}

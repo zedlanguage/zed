@@ -1,0 +1,188 @@
+//! Strictly `O(V + E)` `@deprecated(use: ...)` declaration table and capture-safe repair builder.
+//!
+//! Mirrors: crates/zed-check/src/obligations/deprecated_repair.rs
+
+import check.obligations.call_loc_hash.defaults.{peel_annots, sym_str};
+
+import check.obligations.model.{DeprecatedSite};
+
+import diag.repair.{RepairOption, TextEdit};
+
+import diag.text_util.{str_slice_bytes};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{DeclId};
+
+/// Metadata collected for one `@deprecated` declaration.
+struct DeprecatedDeclInfo { decl_span: Span, replacement: Utf8String | #none }
+
+/// Strips enclosing ASCII double quotes from a string literal token.
+local unquote(raw: Utf8String) -> Utf8String {
+  n = raw.byte_len;
+  if n >= 2
+    && (raw.byte_at(0) else #outOfBounds -> 0) == 34
+    && (raw.byte_at(n - 1) else #outOfBounds -> 0) == 34 { str_slice_bytes(raw, 1, n - 1) } else { raw }
+}
+
+/// Checks if [s] is a valid non-keyword Zed identifier.
+is_valid_zed_ident(s: Utf8String) -> bool {
+  n = s.byte_len;
+  if n == 0 { false } else {
+    b0 = s.byte_at(0) else #outOfBounds -> 0;
+    first_ok = b0 >= 65 && b0 <= 90 || b0 >= 97 && b0 <= 122 || b0 == 95;
+    rest_ok = first_ok
+      && loop i {
+        initial .ok = true;
+        while i < n && ok;
+        b = s.byte_at(i) else #outOfBounds -> 0;
+        if !(b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95) {
+          ok' = false;
+        };
+      }.ok;
+    if !rest_ok { false } else {
+      !(s == "if"
+        || s == "else"
+        || s == "match"
+        || s == "for"
+        || s == "in"
+        || s == "loop"
+        || s == "while"
+        || s == "until"
+        || s == "break"
+        || s == "return"
+        || s == "struct"
+        || s == "type"
+        || s == "import"
+        || s == "local"
+        || s == "true"
+        || s == "false"
+        || s == "this"
+        || s == "with"
+        || s == "where"
+        || s == "law")
+    }
+  }
+}
+
+/// Extracts `use: ...` replacement string from a `@deprecated` annotation.
+local extract_use_replacement(ast: AstArena, annot: Annot, it: StringInterner) -> Utf8String
+  | #none = loop i {
+  initial .found: Utf8String | #none = #none;
+  while i < annot.args.len && found is #none;
+  found' = match annot.args[i] {
+    #outOfBounds -> found,
+    arg -> match arg.label {
+      #none -> found,
+      lbl -> if sym_str(it, lbl) == "use" {
+        match arg.value {
+          #none -> found,
+          vid -> match arena_expr(ast, vid) {
+            #string(s) -> unquote(sym_str(it, s)),
+            #name(s) -> sym_str(it, s),
+            _ -> found,
+          },
+        }
+      } else { found },
+    },
+  };
+}.found;
+
+/// Collects all top-level `@deprecated` declarations and validates their `use:` replacement names.
+collect_deprecated_decls(ast: AstArena, top_decls: [DeclId], it: StringInterner) -> Map(
+  int,
+  DeprecatedDeclInfo,
+) {
+  arities = loop i {
+    initial .m: Map(Utf8String, int) = Map();
+    while i < top_decls.len;
+    inner = peel_annots(ast, top_decls[i] else #outOfBounds -> -1)[1];
+    m' = match arena_decl(ast, inner) {
+      #function(f) -> m.set(sym_str(it, f.name), f.params.len),
+      #method(md) -> m.set(sym_str(it, md.name), md.params.len),
+      _ -> m,
+    };
+  }.m;
+  loop i {
+    initial .out: Map(int, DeprecatedDeclInfo) = Map();
+    while i < top_decls.len;
+    peeled = peel_annots(ast, top_decls[i] else #outOfBounds -> -1);
+    annots = peeled[0];
+    inner = peeled[1];
+    dep_opt = loop j {
+      initial .f: Annot | #none = #none;
+      while j < annots.len && f is #none;
+      f' = match annots[j] { #outOfBounds -> f, a -> if sym_str(it, a.name) == "deprecated" then a else f };
+    }.f;
+    if !(dep_opt is #none) {
+      dep = dep_opt;
+      info_opt: (SymId, int | #none) | #none = match arena_decl(ast, inner) {
+        #function(f) -> (f.name, f.params.len),
+        #method(md) -> (md.name, md.params.len),
+        #struct(sd) -> (sd.name, #none),
+        #typeAlias(ta) -> (ta.name, #none),
+        #bind(b) -> match b.targets[0] { #outOfBounds -> #none, #wild -> #none, #name(s) -> (s, #none) },
+        _ -> #none,
+      };
+      if !(info_opt is #none) {
+        ip = info_opt;
+        dname = sym_str(it, ip[0]);
+        rep: Utf8String | #none = match extract_use_replacement(ast, dep, it) {
+          #none -> #none,
+          r -> if !is_valid_zed_ident(r) || r == dname { #none } else {
+            arity_ok = match ip[1] {
+              #none -> true,
+              da -> match arities.get(r) { #notFound -> true, ra -> ra == da },
+            };
+            if arity_ok then r else #none
+          },
+        };
+        out' = out.set(ip[0].raw, DeprecatedDeclInfo(decl_span: dep.span, replacement: rep));
+      };
+    };
+  }.out
+}
+
+/// Builds a candidate capture-safe `BehaviorPreserving` repair for a deprecated use site.
+build_site_candidate(
+  callee: SymId,
+  info: DeprecatedDeclInfo,
+  span: Span,
+  is_punned_arg: bool,
+  is_rep_shadowed: bool,
+  source: Utf8String | #none,
+  it: StringInterner,
+) -> DeprecatedSite {
+  cname = sym_str(it, callee);
+  rep_opt: RepairOption | #none = if is_rep_shadowed { #none } else {
+    match info.replacement {
+      #none -> #none,
+      rep -> match source {
+        #none -> #none,
+        src -> {
+          txt_opt: Utf8String | #none = if is_punned_arg { cname ++ ": " ++ rep } else if span.start.raw >= 0
+            && span.end.raw >= span.start.raw
+            && span.end.raw <= src.byte_len {
+            sl = str_slice_bytes(src, span.start.raw, span.end.raw);
+            if sl == cname then rep else #none
+          } else { #none };
+          match txt_opt {
+            #none -> #none,
+            txt -> RepairOption(
+              description: "replace deprecated `" ++ cname ++ "` with `" ++ rep ++ "`",
+              edits: [TextEdit(span:, replacement: txt)],
+              safety: #behaviorPreserving,
+            ),
+          }
+        },
+      },
+    }
+  };
+  DeprecatedSite(callee:, replacement: info.replacement, span:, decl_span: info.decl_span, repair: rep_opt)
+}

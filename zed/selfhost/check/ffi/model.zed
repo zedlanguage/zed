@@ -1,0 +1,147 @@
+//! Core FFI data model and target psABI metrics.
+//!
+//! Mirrors: crates/zed-check/src/ffi/model.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeId};
+
+/// Framed `Domain::Type` BLAKE3 tag for verified FFI signature digests.
+FFI_SIG_HASH_DOMAIN = "zed.check.ffi.sig.v1";
+
+/// Framed `Domain::Type` BLAKE3 tag for verified FFI struct layout digests.
+FFI_STRUCT_HASH_DOMAIN = "zed.check.ffi.struct.v1";
+
+/// Target psABI metrics visible to `zed-check`.
+type FfiTargetAbi = #sysVAmd64 | #aarch64Aapcs64 | #win64 | #wasm32 | #rv32Im | #cortexM;
+
+/// Pointer width in bytes (`4` or `8`).
+ffi_target_ptr_size(t: FfiTargetAbi) -> int = match t {
+  #sysVAmd64 -> 8,
+  #aarch64Aapcs64 -> 8,
+  #win64 -> 8,
+  #wasm32 -> 4,
+  #rv32Im -> 4,
+  #cortexM -> 4,
+};
+
+/// Natural pointer alignment in bytes (`4` or `8`).
+ffi_target_ptr_align(t: FfiTargetAbi) -> int = ffi_target_ptr_size(t);
+
+/// Platform `sizeof(long)` in bytes (`8` on LP64, `4` on Win64/ILP32).
+ffi_target_c_long_size(t: FfiTargetAbi) -> int = match t { #sysVAmd64 -> 8, #aarch64Aapcs64 -> 8, _ -> 4 };
+
+/// Maximum scalar alignment on [t] (`8` on Cortex-M, `16` elsewhere).
+ffi_target_max_align(t: FfiTargetAbi) -> int = if t is #cortexM then 8 else 16;
+
+/// Returns `true` iff [t] uses MSVC/Win64 bit-field allocation rules.
+ffi_target_msvc_bitfields(t: FfiTargetAbi) -> bool = t is #win64;
+
+/// Stable discriminant tag for BLAKE3 digests (`1..=6`).
+ffi_target_tag(t: FfiTargetAbi) -> int = match t {
+  #sysVAmd64 -> 1,
+  #aarch64Aapcs64 -> 2,
+  #win64 -> 3,
+  #wasm32 -> 4,
+  #rv32Im -> 5,
+  #cortexM -> 6,
+};
+
+/// Canonical display name of [t].
+ffi_target_name(t: FfiTargetAbi) -> Utf8String = match t {
+  #sysVAmd64 -> "sysv-amd64",
+  #aarch64Aapcs64 -> "aarch64-aapcs64",
+  #win64 -> "win64",
+  #wasm32 -> "wasm32",
+  #rv32Im -> "rv32im",
+  #cortexM -> "cortex-m",
+};
+
+/// Export marshaling regime for `@export("c")`.
+type FfiExportMode = #rawCAbi | #cLibraryArena;
+
+/// Stable discriminant tag for [FfiExportMode].
+ffi_export_mode_tag(m: FfiExportMode) -> int = match m { #rawCAbi -> 1, #cLibraryArena -> 2 };
+
+/// Payload of `#foreignImport` in [FfiDirection].
+struct FfiForeignImportInfo { library: Utf8String, symbol: Utf8String, commutes_all: bool, isolated: bool }
+
+/// Payload of `#cExport` in [FfiDirection].
+struct FfiCExportInfo { export_name: Utf8String, mode: FfiExportMode }
+
+/// Direction and binding metadata of an FFI boundary declaration.
+type FfiDirection = #foreignImport(FfiForeignImportInfo) | #cExport(FfiCExportInfo);
+
+/// Payload of `#heldBy` in [FfiOwnershipFacet].
+struct FfiHeldByInfo { holder: SymId, aligned: int }
+
+/// Closed ownership/lifetime facet set across FFI boundaries (`design/05-06 §3`).
+type FfiOwnershipFacet = #none
+  | #release(SymId)
+  | #keeps([SymId])
+  | #consumes
+  | #consumesUnless(SymId)
+  | #borrowed
+  | #transfer(SymId)
+  | #heldBy(FfiHeldByInfo)
+  | #handedBack
+  | #dropsHeld;
+
+/// Parameter descriptor inside an [FfiSigSpec].
+struct FfiParamSpec {
+  name: SymId,
+  ty: TypeId,
+  ownership: FfiOwnershipFacet,
+  is_secret: bool,
+  declassified: bool,
+  is_handle: bool,
+  is_callback: bool,
+  span: Span,
+}
+
+/// Return descriptor inside an [FfiSigSpec].
+struct FfiReturnSpec {
+  ty: TypeId,
+  ownership: FfiOwnershipFacet,
+  is_secret: bool,
+  declassified: bool,
+  is_handle: bool,
+  span: Span,
+}
+
+/// Full typed signature specification verified by `verify_ffi_signature`.
+struct FfiSigSpec {
+  name: SymId,
+  direction: FfiDirection,
+  target: FfiTargetAbi,
+  params: [FfiParamSpec],
+  ret: FfiReturnSpec,
+  in_cryptosafe_scope: bool,
+  span: Span,
+}
+
+/// One field specification inside an [FfiStructSpec].
+struct FfiFieldSpec {
+  name: SymId,
+  ty: TypeId,
+  is_erased: bool,
+  is_local: bool,
+  is_secret: bool,
+  explicit_offset: int | #none,
+  explicit_align: int | #none,
+  bit_width: int | #none,
+  span: Span,
+}
+
+/// Foreign or exported C struct specification checked by `verify_ffi_struct`.
+struct FfiStructSpec {
+  name: SymId,
+  fields: [FfiFieldSpec],
+  pack: int | #none,
+  min_align: int | #none,
+  is_opaque: bool,
+  has_layout_hint_without_wire: bool,
+  span: Span,
+}

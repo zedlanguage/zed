@@ -1,0 +1,414 @@
+//! Symbol-reference edge recording, fixed-point propagation, and `DiagFnIndex` assembly.
+//!
+//! Mirrors: crates/zed-check/src/obligations/call_loc_hash/scan_refs.rs
+
+import check.erased.index.{is_builtin_impure_name};
+
+import check.obligations.call_loc_hash.defaults.{
+  CALL_LOCATION_IDENT,
+  DefaultIndex,
+  FnDefaultMeta,
+  is_diagnostic_name,
+  supplied_params,
+  sym_str,
+};
+
+import check.obligations.call_loc_hash.env.{DiagFnIndex};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId};
+
+/// Canonical string key for a unit-scan owner (`"T:<raw>"`, `"N:<did>"`, `"S:<did>:<f>"`, `"P:<did>:<p>"`).
+local fmt_nat(n: int) -> Utf8String = if n == 0 { "0" } else {
+  loop {
+    initial x = n;
+    initial .acc = "";
+    while x > 0;
+    d = x mod 10;
+    ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
+    acc' = ch ++ acc;
+    x' = x div 10;
+  }.acc
+};
+
+/// Function/default effect owner node during single-pass unit scanning.
+type FnOwner = #top(SymId) | #nested(DeclId) | #structDefault(DeclId, SymId) | #paramDefault(DeclId, SymId);
+
+/// Encodes [owner] into a unique map key.
+fn_owner_key(owner: FnOwner) -> Utf8String = match owner {
+  #top(s) -> "T:" ++ fmt_nat(s.raw),
+  #nested(d) -> "N:" ++ fmt_nat(d),
+  #structDefault(d, f) -> "S:" ++ fmt_nat(d) ++ ":" ++ fmt_nat(f.raw),
+  #paramDefault(d, p) -> "P:" ++ fmt_nat(d) ++ ":" ++ fmt_nat(p.raw),
+};
+
+/// Active owner frame on the unit-scan stack.
+struct OwnerFrame { owner: FnOwner, can_observe_loc: bool, bind_depth: int }
+
+/// Local symbol kind inside [UnitScan].
+type LocalKind = #nestedFn(DeclId) | #knownLocal | #unknownCallable;
+
+/// Local symbol entry in [UnitScan].
+struct LocalEntry { depth: int, kind: LocalKind }
+
+/// Top-level classification tables gathered before scanning bodies.
+struct TopClass {
+  diag_fns: Map(int, bool),
+  non_diag_top: Map(int, bool),
+  plain_top: Map(int, bool),
+  all_top_fns: Map(int, bool),
+  all_top_callables: Map(int, bool),
+  user_top_free_names: Map(int, bool),
+  top_can_observe_loc: Map(int, bool),
+  top_structs: Map(int, DeclId),
+  struct_field_order: Map(int, [SymId]),
+  fn_default_meta: Map(int, FnDefaultMeta),
+  top_fn_decls_with_defaults: Map(int, [DeclId]),
+}
+
+/// Creates an empty [TopClass].
+top_class_empty() -> TopClass = TopClass(
+  diag_fns: Map(),
+  non_diag_top: Map(),
+  plain_top: Map(),
+  all_top_fns: Map(),
+  all_top_callables: Map(),
+  user_top_free_names: Map(),
+  top_can_observe_loc: Map(),
+  top_structs: Map(),
+  struct_field_order: Map(),
+  fn_default_meta: Map(),
+  top_fn_decls_with_defaults: Map(),
+);
+
+/// Mutable-by-value state threaded through `O(V + E)` unit scanning.
+struct UnitScan {
+  top: TopClass,
+  frames: [OwnerFrame],
+  local_depth: Map(int, LocalEntry),
+  local_structs: Map(int, DeclId),
+  scope_stack: [(Map(int, LocalEntry), Map(int, DeclId))],
+  scope_depth: int,
+  effectful_owners: Map(Utf8String, FnOwner),
+  loc_owners: Map(Utf8String, FnOwner),
+  all_callers_of: Map(Utf8String, [FnOwner]),
+  loc_callers_of: Map(Utf8String, [FnOwner]),
+  nested_captured_vars: Map(int, [SymId]),
+  nested_local_callees: Map(int, [SymId]),
+}
+
+/// Initializes a [UnitScan] from [top].
+unit_scan_new(top: TopClass) -> UnitScan = UnitScan(
+  top:,
+  frames: [],
+  local_depth: Map(),
+  local_structs: top.top_structs,
+  scope_stack: [],
+  scope_depth: 0,
+  effectful_owners: Map(),
+  loc_owners: Map(),
+  all_callers_of: Map(),
+  loc_callers_of: Map(),
+  nested_captured_vars: Map(),
+  nested_local_callees: Map(),
+);
+
+/// Pushes a lexical scope onto [sc].
+unit_scan_enter_scope(sc: UnitScan) -> UnitScan = sc with {
+  scope_stack = sc.scope_stack.push((sc.local_depth, sc.local_structs)),
+  scope_depth = sc.scope_depth + 1,
+};
+
+/// Pops a lexical scope from [sc].
+unit_scan_pop_scope(sc: UnitScan) -> UnitScan = match sc.scope_stack.pop() {
+  #empty -> sc,
+  (rest, snap) -> sc with {
+    local_depth = snap[0],
+    local_structs = snap[1],
+    scope_stack = rest,
+    scope_depth = if sc.scope_depth > 0 then sc.scope_depth - 1 else 0,
+  },
+};
+
+/// Binds a local symbol in [sc].
+unit_scan_bind_local(sc: UnitScan, sym: SymId, kind: LocalKind) -> UnitScan = sc with {
+  local_depth = sc.local_depth.set(sym.raw, LocalEntry(depth: sc.scope_depth, kind:)),
+};
+
+/// Marks the currently active owner frame in [sc] as effectful.
+unit_scan_mark_effectful(sc: UnitScan) -> UnitScan = if sc.frames.len == 0 { sc } else {
+  match sc.frames[sc.frames.len - 1] {
+    #outOfBounds -> sc,
+    fr -> sc with { effectful_owners = sc.effectful_owners.set(fn_owner_key(fr.owner), fr.owner) },
+  }
+};
+
+/// Appends reverse dependency edge `callee -> caller` to [edges].
+local add_edge(edges: Map(Utf8String, [FnOwner]), callee: FnOwner, caller: FnOwner) -> Map(
+  Utf8String,
+  [FnOwner],
+) {
+  k = fn_owner_key(callee);
+  prev: [FnOwner] = edges.get(k) else #notFound -> [];
+  edges.set(k, prev.push(caller))
+}
+
+/// Checks if [target] writes to an unshadowed top-level diagnostic port.
+unit_scan_is_top_diag_port(sc: UnitScan, it: StringInterner, target: PushTarget) -> bool {
+  ok = (s: SymId) -> !sc.top.non_diag_top.contains(s.raw)
+    && (sc.top.diag_fns.contains(s.raw) || is_diagnostic_name(it, s));
+  p_hit = loop i {
+    initial .f = false;
+    while i < target.path.len && !f;
+    if ok(target.path[i] else #outOfBounds -> SymId(raw: 0)) {
+      f' = true;
+    };
+  }.f;
+  p_hit || match target.port { #none -> false, pt -> ok(pt) }
+}
+
+/// Records omitted struct-default dependency edges for a struct constructor call.
+unit_scan_record_struct_ctor(
+  sc: UnitScan,
+  struct_decl: DeclId,
+  args: [CallArg],
+) -> UnitScan = if sc.frames.len == 0 { sc } else {
+  match sc.frames[sc.frames.len - 1] {
+    #outOfBounds -> sc,
+    fr -> match sc.top.struct_field_order.get(struct_decl) {
+      #notFound -> sc,
+      ord -> {
+        sup = supplied_params(ord, args, 0);
+        ac = loop i {
+          initial .e = sc.all_callers_of;
+          while i < ord.len;
+          fnm = ord[i] else #outOfBounds -> SymId(raw: 0);
+          if !sup.contains(fnm.raw) {
+            e' = add_edge(e, #structDefault(struct_decl, fnm), fr.owner);
+          };
+        }.e;
+        sc with { all_callers_of = ac }
+      },
+    },
+  }
+};
+
+/// Records a capture of local symbol [sym] at [ent_depth] into enclosing nested-fn frames.
+local record_nested_capture(frames: [OwnerFrame], ent_depth: int, sym: SymId, dst: Map(int, [SymId])) -> Map(
+  int,
+  [SymId],
+) = loop i {
+  initial .m = dst;
+  while i < frames.len;
+  m' = match frames[i] {
+    #outOfBounds -> m,
+    f2 -> if ent_depth < f2.bind_depth {
+      match f2.owner {
+        #nested(cid) -> {
+          prev: [SymId] = m.get(cid) else #notFound -> [];
+          m.set(cid, prev.push(sym))
+        },
+        _ -> m,
+      }
+    } else { m },
+  };
+}.m;
+
+/// Records top-level callable + omitted parameter-default dependency edges for [sym].
+local record_top_callable_use(
+  sc: UnitScan,
+  owner: FnOwner,
+  can_obs: bool,
+  sym: SymId,
+  args_opt: ([CallArg], bool) | #none,
+) -> UnitScan {
+  tgt: FnOwner = #top(sym);
+  ac1 = add_edge(sc.all_callers_of, tgt, owner);
+  lc1 = if can_obs && sc.top.top_can_observe_loc.contains(sym.raw) {
+    add_edge(sc.loc_callers_of, tgt, owner)
+  } else { sc.loc_callers_of };
+  decls: [DeclId] = sc.top.top_fn_decls_with_defaults.get(sym.raw) else #notFound -> [];
+  ac2 = loop i {
+    initial .e = ac1;
+    while i < decls.len;
+    did = decls[i] else #outOfBounds -> -1;
+    meta = sc.top.fn_default_meta.get(did);
+    if !(meta is #notFound) {
+      sup_opt: Map(int, bool) | #none = match args_opt {
+        #none -> #none,
+        ap -> supplied_params(meta.param_order, ap[0], if ap[1] && !meta.is_method then 1 else 0),
+      };
+      e' = loop j {
+        initial .e2 = e;
+        while j < meta.defaulted_params.len;
+        pn = meta.defaulted_params[j] else #outOfBounds -> SymId(raw: 0);
+        omitted = match sup_opt { #none -> true, sup -> !sup.contains(pn.raw) };
+        if omitted {
+          e2' = add_edge(e2, #paramDefault(did, pn), owner);
+        };
+      }.e2;
+    };
+  }.e;
+  sc with { all_callers_of = ac2, loc_callers_of = lc1 }
+}
+
+/// Records a symbol reference or call edge from the current active owner frame.
+unit_scan_record_sym_use(
+  sc: UnitScan,
+  it: StringInterner,
+  sym: SymId,
+  args_opt: ([CallArg], bool) | #none,
+) -> UnitScan = if sc.frames.len == 0 { sc } else {
+  match sc.frames[sc.frames.len - 1] {
+    #outOfBounds -> sc,
+    fr -> {
+      owner = fr.owner;
+      can_obs = fr.can_observe_loc;
+      match sc.local_depth.get(sym.raw) {
+        #notFound -> if sym_str(it, sym) == CALL_LOCATION_IDENT {
+          if can_obs then sc with { loc_owners = sc.loc_owners.set(fn_owner_key(owner), owner) } else sc
+        } else {
+          sc1 = if !sc.top.user_top_free_names.contains(sym.raw)
+            && is_builtin_impure_name(it, sym)
+            && !is_diagnostic_name(it, sym) { unit_scan_mark_effectful(sc) } else { sc };
+          if sc1.top.all_top_callables.contains(sym.raw) {
+            record_top_callable_use(sc1, owner, can_obs, sym, args_opt)
+          } else { sc1 }
+        },
+        ent -> match ent.kind {
+          #nestedFn(tdid) -> {
+            tgt: FnOwner = #nested(tdid);
+            ac1 = add_edge(sc.all_callers_of, tgt, owner);
+            lc1 = if can_obs then add_edge(sc.loc_callers_of, tgt, owner) else sc.loc_callers_of;
+            nlc = record_nested_capture(sc.frames, ent.depth, sym, sc.nested_local_callees);
+            sc with { all_callers_of = ac1, loc_callers_of = lc1, nested_local_callees = nlc }
+          },
+          _ -> sc with {
+            nested_captured_vars = record_nested_capture(sc.frames, ent.depth, sym, sc.nested_captured_vars),
+          },
+        },
+      }
+    },
+  }
+};
+
+/// Reverse BFS propagation over [callers_of] starting from initial [seed] owners (`O(V + E)`).
+propagate_owner_set(seed: Map(Utf8String, FnOwner), callers_of: Map(Utf8String, [FnOwner])) -> Map(
+  Utf8String,
+  FnOwner,
+) {
+  ks = seed.keys();
+  w0 = loop i {
+    initial .w: [Utf8String] = [];
+    while i < ks.len;
+    w' = w.push(ks[i] else #outOfBounds -> "");
+  }.w;
+  loop {
+    initial work = w0;
+    initial .set_m = seed;
+    while work.len > 0;
+    match work.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, ck) -> {
+        callers: [FnOwner] = callers_of.get(ck) else #notFound -> [];
+        st = loop i {
+          initial .w2 = rest;
+          initial .s2 = set_m;
+          while i < callers.len;
+          match callers[i] {
+            #outOfBounds -> {
+              break;
+            },
+            caller -> {
+              k = fn_owner_key(caller);
+              if !s2.contains(k) {
+                s2' = s2.set(k, caller);
+                w2' = w2.push(k);
+              };
+            },
+          };
+        };
+        work' = st.w2;
+        set_m' = st.s2;
+      },
+    };
+  }.set_m
+}
+
+/// Assembles the immutable [DiagFnIndex] from a completed [UnitScan].
+build_diag_fn_index(sc: UnitScan) -> DiagFnIndex {
+  eff_ks = sc.effectful_owners.keys();
+  eff_st = loop i {
+    initial .ef: Map(int, bool) = Map();
+    initial .nef: Map(int, bool) = Map();
+    initial .isd: Map(int, Map(int, bool)) = Map();
+    initial .ipd: Map(int, Map(int, bool)) = Map();
+    while i < eff_ks.len;
+    k = eff_ks[i] else #outOfBounds -> "";
+    (ef', nef', isd', ipd') = match sc.effectful_owners.get(k) {
+      #notFound -> (ef, nef, isd, ipd),
+      #top(s) -> (ef.set(s.raw, true), nef, isd, ipd),
+      #nested(d) -> (ef, nef.set(d, true), isd, ipd),
+      #structDefault(d, f) -> {
+        prev = isd.get(d) else #notFound -> Map();
+        (ef, nef, isd.set(d, prev.set(f.raw, true)), ipd)
+      },
+      #paramDefault(d, p) -> {
+        prev = ipd.get(d) else #notFound -> Map();
+        (ef, nef, isd, ipd.set(d, prev.set(p.raw, true)))
+      },
+    };
+  };
+  loc_ks = sc.loc_owners.keys();
+  loc_st = loop i {
+    initial .dl: Map(int, bool) = Map();
+    initial .ndl: Map(int, bool) = Map();
+    while i < loc_ks.len;
+    k = loc_ks[i] else #outOfBounds -> "";
+    (dl', ndl') = match sc.loc_owners.get(k) {
+      #notFound -> (dl, ndl),
+      #top(s) -> (dl.set(s.raw, true), ndl),
+      #nested(d) -> (dl, ndl.set(d, true)),
+      _ -> (dl, ndl),
+    };
+  };
+  dks = sc.top.diag_fns.keys();
+  imp_diag = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < dks.len;
+    r = dks[i] else #outOfBounds -> -1;
+    if eff_st.ef.contains(r) {
+      m' = m.set(r, true);
+    };
+  }.m;
+  defs = DefaultIndex(
+    struct_field_order: sc.top.struct_field_order,
+    impure_struct_defaults: eff_st.isd,
+    fn_default_meta: sc.top.fn_default_meta,
+    top_fn_decls_with_defaults: sc.top.top_fn_decls_with_defaults,
+    impure_param_defaults: eff_st.ipd,
+  );
+  DiagFnIndex(
+    diag_fns: sc.top.diag_fns,
+    non_diag_top: sc.top.non_diag_top,
+    plain_top: sc.top.plain_top,
+    all_top_fns: sc.top.all_top_fns,
+    user_top_free_names: sc.top.user_top_free_names,
+    top_structs: sc.top.top_structs,
+    defaults: defs,
+    effectful_fns: eff_st.ef,
+    impure_diag_fns: imp_diag,
+    diag_observes_call_loc: loc_st.dl,
+    nested_effectful: eff_st.nef,
+    nested_observes_call_loc: loc_st.ndl,
+    nested_captured_vars: sc.nested_captured_vars,
+    nested_local_callees: sc.nested_local_callees,
+  )
+}

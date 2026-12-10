@@ -1,0 +1,96 @@
+//! Bottom-up cost reduction combinators for binary ops, arms, loops, sequences, and blocks.
+//!
+//! Mirrors: crates/zed-check/src/cost_check/derive_finish.rs
+
+import check.cost_check.derive_size.{DerivedCost, dc_branch, dc_const_one, dc_seq, dc_zero};
+
+import check.cost_check.expr.{CostExpr, cost_constant, cost_is_zero, cost_zero};
+
+import check.cost_check.expr_ops.{cost_add, cost_log_upper, cost_mul};
+
+import syntax.ast.expr_ops.{BinOp};
+
+/// Combines binary operator operands `(lhs, rhs)` into one [DerivedCost].
+combine_binop(op: BinOp, l: DerivedCost, r: DerivedCost) -> DerivedCost {
+  one = cost_constant(1);
+  base = dc_seq(l, r);
+  match op {
+    #concat -> base with {
+      work_lb = cost_add(base.work_lb, one),
+      work_ub = cost_add(base.work_ub, one),
+      depth_ub = cost_add(base.depth_ub, one),
+      alloc_bytes_ub = cost_add(base.alloc_bytes_ub, cost_constant(16)),
+      fused = false,
+      materialized = true,
+    },
+    _ -> base with {
+      work_lb = cost_add(base.work_lb, one),
+      work_ub = cost_add(base.work_ub, one),
+      depth_ub = cost_add(base.depth_ub, one),
+    },
+  }
+}
+
+/// Folds a slice of sequential costs [items] left-to-right, adding optional array allocation.
+finish_seq(items: [DerivedCost], alloc_array: bool, elem_count: int) -> DerivedCost {
+  acc = loop i {
+    initial .cur = dc_zero();
+    while i < items.len;
+    cur' = match items[i] { #outOfBounds -> cur, it -> dc_seq(cur, it) };
+  }.cur;
+  if alloc_array {
+    acc with {
+      alloc_bytes_ub = cost_add(acc.alloc_bytes_ub, cost_constant(elem_count * 8)),
+      materialized = true,
+    }
+  } else { acc }
+}
+
+/// Joins [scrut] with [arm_costs] via control-flow branching.
+finish_arms(scrut: DerivedCost, arm_costs: [DerivedCost]) -> DerivedCost {
+  if arm_costs.len == 0 { scrut } else {
+    first = arm_costs[0] else #outOfBounds -> dc_const_one();
+    joined = loop i {
+      initial .cur = first;
+      while i < arm_costs.len;
+      if i > 0 {
+        cur' = dc_branch(cur, arm_costs[i] else #outOfBounds -> dc_const_one());
+      };
+    }.cur;
+    dc_seq(scrut, joined)
+  }
+}
+
+/// Combines a loop body cost [body] with proved trip count [trip].
+finish_loop(body: DerivedCost, trip: CostExpr) -> DerivedCost {
+  one = cost_constant(1);
+  DerivedCost(
+    work_lb: one,
+    work_ub: cost_add(cost_mul(trip, body.work_ub), one),
+    depth_ub: cost_add(cost_mul(trip, body.depth_ub), one),
+    alloc_bytes_ub: cost_mul(trip, body.alloc_bytes_ub),
+    stack_bytes_ub: body.stack_bytes_ub + 32,
+    fused: body.fused,
+    materialized: body.materialized,
+  )
+}
+
+/// Combines a `for` comprehension over [gens_cost] and [body] with parallel depth `log(trip) + body.depth`.
+finish_for_loop(gens_cost: DerivedCost, body: DerivedCost, trip: CostExpr) -> DerivedCost {
+  one = cost_constant(1);
+  iter_w = cost_mul(trip, body.work_ub);
+  iter_d = if cost_is_zero(trip) then cost_zero() else cost_add(cost_log_upper(trip), body.depth_ub);
+  iter_alloc = cost_mul(trip, cost_add(body.alloc_bytes_ub, cost_constant(8)));
+  dc_seq(
+    gens_cost,
+    DerivedCost(
+      work_lb: one,
+      work_ub: cost_add(iter_w, one),
+      depth_ub: cost_add(iter_d, one),
+      alloc_bytes_ub: iter_alloc,
+      stack_bytes_ub: body.stack_bytes_ub + 32,
+      fused: body.fused,
+      materialized: true,
+    ),
+  )
+}

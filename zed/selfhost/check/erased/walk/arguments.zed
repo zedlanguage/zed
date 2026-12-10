@@ -1,0 +1,70 @@
+//! Call argument task pushing for the explicit-stack `@erased` AST walk.
+//!
+//! Mirrors: crates/zed-check/src/erased/walk/arguments.rs
+
+import check.erased.index.{WalkState, WalkTask, index_is_top_impure_sym};
+
+import check.erased.model.{
+  ErasedImpureInfo,
+  ErasedRuntimeReadInfo,
+  SpecContext,
+  erased_sym_str,
+  spec_context_allows_erased_read,
+  spec_context_requires_pure,
+};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId};
+
+import check.erased.index.{ErasedIndex};
+
+/// Checks a bare or punned name read [sym] against `@erased` read discipline and purity.
+check_erased_name_read(
+  st: WalkState,
+  idx: ErasedIndex,
+  interner: StringInterner,
+  sym: SymId,
+  span: Span,
+  ctx: SpecContext,
+) -> WalkState {
+  is_erased_item = st.local_erased_items.contains(sym.raw)
+    || !st.var_structs.contains(sym.raw) && idx.erased_items.contains(sym.raw);
+  st1: WalkState = if is_erased_item {
+    if spec_context_allows_erased_read(ctx) {
+      st with { spec_reads_verified = st.spec_reads_verified + 1 }
+    } else {
+      refusal = #runtimeRead(
+        ErasedRuntimeReadInfo(span:, owner: "unit", field: erased_sym_str(interner, sym), is_field: false),
+      );
+      st with { refusals = st.refusals.push(refusal) }
+    }
+  } else { st };
+  if spec_context_requires_pure(ctx) && !st1.var_structs.contains(sym.raw) {
+    if index_is_top_impure_sym(idx, interner, sym) {
+      c = "call to impure `" ++ erased_sym_str(interner, sym) ++ "`";
+      st1 with { refusals = st1.refusals.push(#impureExpr(ErasedImpureInfo(span:, construct: c))) }
+    } else { st1 }
+  } else { st1 }
+}
+
+/// Pushes a single call argument onto [stack], handling punned `name:` reads directly.
+push_call_arg(
+  st: WalkState,
+  idx: ErasedIndex,
+  interner: StringInterner,
+  stack: [WalkTask],
+  arg: CallArg,
+  ctx: SpecContext,
+  target_struct: DeclId | #none,
+) -> (WalkState, [WalkTask]) = match arg.value {
+  #none -> match arg.label {
+    #none -> (st, stack),
+    lbl -> (check_erased_name_read(st, idx, interner, lbl, arg.span, ctx), stack),
+  },
+  v -> (st, stack.push(#expr(v, ctx, target_struct))),
+};

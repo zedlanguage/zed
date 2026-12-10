@@ -1,0 +1,368 @@
+//! Recursive `type` and `struct` SCC lowering into contractive regular `TypeNode::Mu` types.
+//!
+//! Mirrors: crates/zed-check/src/rec/types.rs
+
+import check.rec.types_split.{
+  StructFieldSplitInfo,
+  TypeDeclNode,
+  push_ast_type_children,
+  split_cyclic_struct_fields,
+  validate_scc_regularity,
+};
+
+import diag.model.{DiagDoc, diag_error};
+
+import ds.graph.{digraph_from_edges};
+
+import ds.id.{NodeId, fill_bools, set_bool};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_ty};
+
+import syntax.ast.ids.{DeclId};
+
+import types.arena_node.{TypeArena};
+
+import types.error.{MuError, mu_error_display};
+
+/// Stable diagnostic code: unguarded (non-contractive) recursive type cycle.
+E_REC_NON_CONTRACTIVE = "E_REC_NON_CONTRACTIVE";
+
+/// Stable diagnostic code: non-regular (growing polymorphic) recursive type.
+E_REC_NON_REGULAR = "E_REC_NON_REGULAR";
+
+/// Stable diagnostic code: recursive variable in non-monotone-in-emptiness position.
+E_REC_NON_MONOTONE = "E_REC_NON_MONOTONE";
+
+/// Stable diagnostic code: recursive type lowering exceeded polynomial node budget.
+E_REC_BUDGET_EXCEEDED = "E_REC_BUDGET_EXCEEDED";
+
+/// Metadata recorded for a recursive `type` / `struct` SCC lowered into `TypeNode::Mu`.
+struct RecTypeSccInfo {
+  members: [int],
+  is_recursive: bool,
+  has_negative_occurrence: bool,
+  fold_eligible: bool,
+  field_splits: [StructFieldSplitInfo],
+}
+
+/// Maps [MuError] to its permanent `E_REC_*` diagnostic code.
+mu_error_rec_code(err: MuError) -> Utf8String = match err {
+  #nonContractive(_) -> E_REC_NON_CONTRACTIVE,
+  #nonRegular(_) -> E_REC_NON_REGULAR,
+  #nonMonotoneEmptiness(_) -> E_REC_NON_MONOTONE,
+  #unboundMuVar(_) -> E_REC_NON_CONTRACTIVE,
+  #refusal(_) -> E_REC_BUDGET_EXCEEDED,
+};
+
+/// Collects top-level `Decl::TypeAlias` and `Decl::Struct` nodes from [top_decls].
+local collect_type_decl_nodes(ast: AstArena, top_decls: [DeclId]) -> [TypeDeclNode] = loop i {
+  initial .out: [TypeDeclNode] = [];
+  while i < top_decls.len;
+  did = top_decls[i] else #outOfBounds -> -1;
+  inner = loop {
+    initial .c = did;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, c) {
+      #annotated(a) -> {
+        c' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.c;
+  sp = match arena_decl_span(ast, inner) { #none -> span_synthetic(), s -> s };
+  out' = match arena_decl(ast, inner) {
+    #typeAlias(ta) -> {
+      nd = TypeDeclNode(
+        def_id: inner,
+        name: ta.name,
+        span: sp,
+        is_struct: false,
+        alias_ty: ta.ty,
+        struct_fields: [],
+        type_params: ta.type_params,
+      );
+      out.push(nd)
+    },
+    #struct(sd) -> {
+      fs = loop j {
+        initial .a: [(SymId, int)] = [];
+        while j < sd.fields.len;
+        a' = match sd.fields[j] {
+          #outOfBounds -> a,
+          #import(_) -> a,
+          #typed(tf) -> a.push((tf.name, tf.ty)),
+        };
+      }.a;
+      nd = TypeDeclNode(
+        def_id: inner,
+        name: sd.name,
+        span: sp,
+        is_struct: true,
+        alias_ty: -1,
+        struct_fields: fs,
+        type_params: sd.type_params,
+      );
+      out.push(nd)
+    },
+    _ -> out,
+  };
+}.out;
+
+/// Checks whether a recursive type body passes through a contractive guard (`struct`, `tuple`, `arrow`,
+/// `array`).
+local has_contractive_guard(ast: AstArena, root: int, scc_names: Map(int, bool)) -> bool = loop {
+  initial stk: [int] = [root];
+  initial .ok = true;
+  while stk.len > 0 && ok;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, tid) -> match arena_ty(ast, tid) {
+      #name(p) -> {
+        stk' = rest;
+        if p.len > 0 && scc_names.contains((p[p.len - 1] else #outOfBounds -> SymId(raw: 0)).raw) {
+          ok' = false;
+        };
+      },
+      #or(ms) -> {
+        stk' = rest ++ ms;
+      },
+      #and(ms) -> {
+        stk' = rest ++ ms;
+      },
+      #not(inner) -> {
+        stk' = rest.push(inner);
+      },
+      #diff(d) -> {
+        stk' = rest.push(d.base).push(d.without_ty);
+      },
+      _ -> {
+        stk' = rest;
+      },
+    },
+  };
+}.ok;
+
+/// Checks whether an AST type body places any SCC name in a contravariant arrow parameter position.
+local has_negative_occ_ast(ast: AstArena, roots: [int], scc_names: Map(int, bool)) -> bool = loop {
+  initial stk: [(int, bool)] = loop i {
+    initial .a: [(int, bool)] = [];
+    while i < roots.len;
+    a' = a.push((roots[i] else #outOfBounds -> -1, true));
+  }.a;
+  initial .found = false;
+  while stk.len > 0 && !found;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, item) -> {
+      tid = item[0];
+      pos = item[1];
+      match arena_ty(ast, tid) {
+        #name(p) -> {
+          stk' = rest;
+          if !pos && p.len > 0 && scc_names.contains((p[p.len - 1] else #outOfBounds -> SymId(raw: 0)).raw) {
+            found' = true;
+          };
+        },
+        #arrow(ar) -> {
+          s1 = rest.push((ar.ret, pos));
+          stk' = loop i {
+            initial .s = s1;
+            while i < ar.params.len;
+            s' = match ar.params[i] { #outOfBounds -> s, p -> s.push((p.ty, !pos)) };
+          }.s;
+        },
+        #not(inner) -> {
+          stk' = rest.push((inner, !pos));
+        },
+        _ -> {
+          kids = push_ast_type_children(ast, tid, []);
+          stk' = loop i {
+            initial .s = rest;
+            while i < kids.len;
+            s' = s.push((kids[i] else #outOfBounds -> -1, pos));
+          }.s;
+        },
+      };
+    },
+  };
+}.found;
+
+/// Builds dependency edges and self-loop flags across [nodes].
+local build_type_dep_graph(ast: AstArena, nodes: [TypeDeclNode]) -> ([(NodeId, NodeId)], [bool]) {
+  n = nodes.len;
+  name_to_idx = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < n;
+    m' = match nodes[i] { #outOfBounds -> m, nd -> m.set(nd.name.raw, i) };
+  }.m;
+  g = loop i {
+    initial .es: [(NodeId, NodeId)] = [];
+    initial .self_l = fill_bools(n, false);
+    while i < n;
+    match nodes[i] {
+      #outOfBounds -> {
+        break;
+      },
+      nd -> {
+        roots: [int] = if nd.is_struct {
+          loop j {
+            initial .rs: [int] = [];
+            while j < nd.struct_fields.len;
+            rs' = match nd.struct_fields[j] { #outOfBounds -> rs, fp -> rs.push(fp[1]) };
+          }.rs
+        } else { [nd.alias_ty] };
+        st = loop {
+          initial stk = roots;
+          initial .e2 = es;
+          initial .s2 = self_l;
+          while stk.len > 0;
+          match stk.pop() {
+            #empty -> {
+              break;
+            },
+            (rest, tid) -> {
+              sym_opt: SymId | #none = match arena_ty(ast, tid) {
+                #name(p) -> if p.len > 0 then (p[p.len - 1] else #outOfBounds -> #none) else #none,
+                #apply(ap) -> if ap.path.len > 0 then (ap.path[ap.path.len - 1]
+                  else #outOfBounds -> #none) else #none,
+                _ -> #none,
+              };
+              if !(sym_opt is #none) {
+                tgt = name_to_idx.get(sym_opt.raw);
+                if !(tgt is #notFound) {
+                  e2' = e2.push((NodeId(raw: i), NodeId(raw: tgt)));
+                  if tgt == i {
+                    s2' = set_bool(s2, i, true);
+                  };
+                };
+              };
+              stk' = push_ast_type_children(ast, tid, rest);
+            },
+          };
+        };
+        es' = st.e2;
+        self_l' = st.s2;
+      },
+    };
+  };
+  (g.es, g.self_l)
+}
+
+/// Validates and summarizes one cyclic type SCC indexed by [idxs].
+local lower_cyclic_type_scc(
+  ast: AstArena,
+  arena: TypeArena,
+  nodes: [TypeDeclNode],
+  idxs: [int],
+  members: [int],
+  diags: [DiagDoc],
+) -> (RecTypeSccInfo, [DiagDoc]) {
+  loc_map = loop j {
+    initial .m: Map(int, int) = Map();
+    while j < idxs.len;
+    m' = match nodes[idxs[j] else #outOfBounds -> 0] { #outOfBounds -> m, nd -> m.set(nd.name.raw, j) };
+  }.m;
+  scc_names = loop j {
+    initial .m: Map(int, bool) = Map();
+    while j < idxs.len;
+    m' = match nodes[idxs[j] else #outOfBounds -> 0] { #outOfBounds -> m, nd -> m.set(nd.name.raw, true) };
+  }.m;
+  ds1 = match validate_scc_regularity(arena, ast, nodes, idxs, loc_map) {
+    #ok -> diags,
+    #err(me) -> {
+      sp0 = match nodes[idxs[0] else #outOfBounds -> 0] { #outOfBounds -> span_synthetic(), nd -> nd.span };
+      diags.push(diag_error(mu_error_rec_code(me), sp0, mu_error_display(me)))
+    },
+  };
+  ds2 = loop j {
+    initial .d = ds1;
+    while j < idxs.len;
+    d' = match nodes[idxs[j] else #outOfBounds -> 0] {
+      #outOfBounds -> d,
+      nd -> if !nd.is_struct && !has_contractive_guard(ast, nd.alias_ty, scc_names) {
+        d.push(diag_error(E_REC_NON_CONTRACTIVE, nd.span, "unguarded non-contractive recursive type cycle"))
+      } else { d },
+    };
+  }.d;
+  all_roots = loop j {
+    initial .rs: [int] = [];
+    while j < idxs.len;
+    rs' = match nodes[idxs[j] else #outOfBounds -> 0] {
+      #outOfBounds -> rs,
+      nd -> if nd.is_struct {
+        loop k {
+          initial .r2 = rs;
+          while k < nd.struct_fields.len;
+          r2' = match nd.struct_fields[k] { #outOfBounds -> r2, fp -> r2.push(fp[1]) };
+        }.r2
+      } else { rs.push(nd.alias_ty) },
+    };
+  }.rs;
+  has_neg = has_negative_occ_ast(ast, all_roots, scc_names);
+  splits = split_cyclic_struct_fields(ast, nodes, idxs, loc_map);
+  info = RecTypeSccInfo(
+    members:,
+    is_recursive: true,
+    has_negative_occurrence: has_neg,
+    fold_eligible: !has_neg,
+    field_splits: splits,
+  );
+  (info, ds2)
+}
+
+/// Lowers and validates all top-level type/struct SCCs in dependency-first Tarjan order (`O(V + E)`).
+lower_all_type_sccs(ast: AstArena, arena: TypeArena, top_decls: [DeclId]) -> ([RecTypeSccInfo], [DiagDoc]) {
+  nodes = collect_type_decl_nodes(ast, top_decls);
+  n = nodes.len;
+  if n == 0 { ([], []) } else {
+    dep = build_type_dep_graph(ast, nodes);
+    scc = tarjan_scc(digraph_from_edges(n, dep[0]));
+    res = loop ci {
+      initial .infos: [RecTypeSccInfo] = [];
+      initial .diags: [DiagDoc] = [];
+      while ci < scc.components.len;
+      comp: [NodeId] = scc.components[ci] else #outOfBounds -> [];
+      idxs = loop j {
+        initial .a: [int] = [];
+        while j < comp.len;
+        a' = a.push((comp[j] else #outOfBounds -> NodeId(raw: 0)).raw);
+      }.a;
+      is_rec = idxs.len > 1
+        || idxs.len == 1 && (dep[1][idxs[0] else #outOfBounds -> 0] else #outOfBounds -> false);
+      members = loop j {
+        initial .ms: [int] = [];
+        while j < idxs.len;
+        ms' = match nodes[idxs[j] else #outOfBounds -> 0] { #outOfBounds -> ms, nd -> ms.push(nd.def_id) };
+      }.ms;
+      if !is_rec {
+        infos' = infos.push(
+          RecTypeSccInfo(
+            members:,
+            is_recursive: false,
+            has_negative_occurrence: false,
+            fold_eligible: true,
+            field_splits: [],
+          ),
+        );
+      } else {
+        r = lower_cyclic_type_scc(ast, arena, nodes, idxs, members, diags);
+        infos' = infos.push(r[0]);
+        diags' = r[1];
+      };
+    };
+    (res.infos, res.diags)
+  }
+}

@@ -1,0 +1,437 @@
+//! Validation and diamond-DAG expansion accumulator helpers for [TheoryRegistry].
+//!
+//! Mirrors: crates/zed-check/src/theories/registry.rs
+
+import check.theories.error.{
+  ErrDuplicateMember,
+  ErrForwardRef,
+  ErrImportCycle,
+  ErrMemberMismatch,
+  ErrNoLaws,
+  ErrUnknownBase,
+  TheoryError,
+};
+
+import check.theories.expr_rename.{rename_law, rename_op_spec};
+
+import check.theories.expr_subst.{theory_law_canonical_digest};
+
+import check.theories.expr_traits.{theory_opt_expr_eq};
+
+import check.theories.hash.{compute_theory_interface_digest, sym_str};
+
+import check.theories.law_shape_rel.{law_kind_matches_ast};
+
+import check.theories.model.{
+  ArrowRequirement,
+  ExpandedTheory,
+  TheoryDecl,
+  TheoryId,
+  TheoryImport,
+  TheoryLaw,
+  TheoryOpSpec,
+  TheoryPredicateSpec,
+  theory_import_plain,
+};
+
+import diag.text_util.{diag_int_dec};
+
+import hash.digest.{Digest, digest_eq};
+
+import intern.interner.{StringInterner, SymId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Validates own operations in [decl] for duplicates and forward references.
+validate_own_ops(
+  decl: TheoryDecl,
+  tname: Utf8String,
+  interner: StringInterner,
+  errs: [TheoryError],
+) -> [TheoryError] {
+  def_op = TheoryOpSpec(name: SymId(raw: 0), arity: 0, arrows: [], referenced_ops: [], span: decl.span);
+  counts0 = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < decl.ops.len;
+    op = decl.ops[i] else #outOfBounds -> def_op;
+    prev = m.get(op.name.raw) else #notFound -> 0;
+    m' = m.set(op.name.raw, prev + 1);
+  }.m;
+  loop i {
+    initial counts = counts0;
+    initial seen: Map(int, bool) = Map();
+    initial .acc = errs;
+    while i < decl.ops.len;
+    op: TheoryOpSpec = decl.ops[i] else #outOfBounds -> def_op;
+    c = counts.get(op.name.raw) else #notFound -> 0;
+    next_counts = if c <= 1 then counts.remove(op.name.raw) else counts.set(op.name.raw, c - 1);
+    counts' = next_counts;
+    if seen.contains(op.name.raw) {
+      dm = ErrDuplicateMember(
+        theory: tname,
+        member: sym_str(interner, op.name),
+        detail: "duplicate operation in theory declaration",
+        span: op.span,
+      );
+      acc' = acc.push(#duplicateMember(dm));
+    } else {
+      seen1 = seen.set(op.name.raw, true);
+      seen' = seen1;
+      acc' = loop j {
+        initial .a2 = acc;
+        while j < op.referenced_ops.len;
+        r = op.referenced_ops[j] else #outOfBounds -> SymId(raw: 0);
+        if next_counts.contains(r.raw) && !seen1.contains(r.raw) {
+          fr = ErrForwardRef(
+            theory: tname,
+            op: sym_str(interner, op.name),
+            target: sym_str(interner, r),
+            span: op.span,
+          );
+          a2' = a2.push(#forwardRef(fr));
+        };
+      }.a2;
+    };
+  }.acc
+}
+
+/// Validates base theory import handles on [decl].
+validate_base_imports(
+  decl: TheoryDecl,
+  next_id: TheoryId,
+  registered_len: int,
+  tname: Utf8String,
+  errs: [TheoryError],
+) -> [TheoryError] {
+  def_imp = theory_import_plain(TheoryId(raw: 0), decl.span);
+  loop i {
+    initial .acc = errs;
+    while i < decl.imports.len;
+    imp = decl.imports[i] else #outOfBounds -> def_imp;
+    if imp.base.raw == next_id.raw {
+      acc' = acc.push(#importCycle(ErrImportCycle(cycle: tname ++ " -> " ++ tname, span: imp.span)));
+    } else if imp.base.raw < 0 || imp.base.raw >= registered_len {
+      acc' = acc.push(#unknownBaseTheory(ErrUnknownBase(theory: tname, base: imp.base, span: imp.span)));
+    };
+  }.acc
+}
+
+/// Checks exact equality of two arrow-requirement arrays.
+local arrows_eq(a: [ArrowRequirement], b: [ArrowRequirement]) -> bool {
+  if a.len != b.len { false } else {
+    def_ar = ArrowRequirement(
+      param_types: [],
+      guard: #none,
+      ret_type: TypeId(raw: 0),
+      is_failure_arrow: false,
+    );
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      aa: ArrowRequirement = a[i] else #outOfBounds -> def_ar;
+      ab: ArrowRequirement = b[i] else #outOfBounds -> def_ar;
+      pt_ok = if aa.param_types.len != ab.param_types.len { false } else {
+        loop j {
+          initial .p = true;
+          while j < aa.param_types.len && p;
+          t1 = aa.param_types[j] else #outOfBounds -> TypeId(raw: -1);
+          t2 = ab.param_types[j] else #outOfBounds -> TypeId(raw: -2);
+          if t1.raw != t2.raw {
+            p' = false;
+          };
+        }.p
+      };
+      if !pt_ok
+        || aa.ret_type.raw != ab.ret_type.raw
+        || aa.is_failure_arrow != ab.is_failure_arrow
+        || !theory_opt_expr_eq(aa.guard, ab.guard) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Accumulator for flattening a theory DAG.
+local struct ExpandAcc {
+  ops: [TheoryOpSpec],
+  op_index: Map(int, int),
+  preds: [TheoryPredicateSpec],
+  pred_seen: Map(int, Digest),
+  laws: [TheoryLaw],
+  law_index: Map(int, int),
+  errs: [TheoryError],
+}
+
+/// Merges one [TheoryOpSpec] into [acc].
+local acc_merge_op(
+  acc: ExpandAcc,
+  op: TheoryOpSpec,
+  tname: Utf8String,
+  interner: StringInterner,
+) -> ExpandAcc = match acc.op_index.get(op.name.raw) {
+  #notFound -> acc with { op_index = acc.op_index.set(op.name.raw, acc.ops.len), ops = acc.ops.push(op) },
+  idx -> match acc.ops[idx] {
+    #outOfBounds -> acc,
+    prev -> if prev.arity != op.arity || !arrows_eq(prev.arrows, op.arrows) {
+      dm = ErrDuplicateMember(
+        theory: tname,
+        member: sym_str(interner, op.name),
+        detail: "conflicting operation signature across imported/declared members",
+        span: op.span,
+      );
+      acc with { errs = acc.errs.push(#duplicateMember(dm)) }
+    } else { acc },
+  },
+};
+
+/// Merges one [TheoryPredicateSpec] into [acc].
+local acc_merge_pred(
+  acc: ExpandAcc,
+  pred: TheoryPredicateSpec,
+  tname: Utf8String,
+  interner: StringInterner,
+) -> ExpandAcc = match acc.pred_seen.get(pred.name.raw) {
+  #notFound -> acc with {
+    pred_seen = acc.pred_seen.set(pred.name.raw, pred.signature_digest),
+    preds = acc.preds.push(pred),
+  },
+  prev_sig -> if !digest_eq(prev_sig, pred.signature_digest) {
+    dm = ErrDuplicateMember(
+      theory: tname,
+      member: sym_str(interner, pred.name),
+      detail: "conflicting `@erased` predicate signature",
+      span: pred.span,
+    );
+    acc with { errs = acc.errs.push(#duplicateMember(dm)) }
+  } else { acc },
+};
+
+/// Merges one [TheoryLaw] into [acc].
+local acc_merge_law(acc: ExpandAcc, lw: TheoryLaw, tname: Utf8String, interner: StringInterner) -> ExpandAcc {
+  if !law_kind_matches_ast(lw) {
+    mm = ErrMemberMismatch(
+      model: tname,
+      theory: tname,
+      member: sym_str(interner, lw.name),
+      detail: "law AST shape does not match declared tag",
+      span: lw.span,
+    );
+    acc with { errs = acc.errs.push(#memberMismatch(mm)) }
+  } else {
+    match acc.law_index.get(lw.name.raw) {
+      #notFound -> acc with {
+        law_index = acc.law_index.set(lw.name.raw, acc.laws.len),
+        laws = acc.laws.push(lw),
+      },
+      idx -> match acc.laws[idx] {
+        #outOfBounds -> acc,
+        prev -> if !digest_eq(
+          theory_law_canonical_digest(prev, interner),
+          theory_law_canonical_digest(lw, interner),
+        ) {
+          dm = ErrDuplicateMember(
+            theory: tname,
+            member: sym_str(interner, lw.name),
+            detail: "conflicting law body across imported/declared members",
+            span: lw.span,
+          );
+          acc with { errs = acc.errs.push(#duplicateMember(dm)) }
+        } else { acc },
+      },
+    }
+  }
+}
+
+/// Merges a set of ops, predicates, and laws into [acc] applying optional renames.
+local acc_merge_items(
+  acc: ExpandAcc,
+  ops: [TheoryOpSpec],
+  preds: [TheoryPredicateSpec],
+  laws: [TheoryLaw],
+  op_map: Map(int, SymId),
+  law_map: Map(int, SymId),
+  tname: Utf8String,
+  interner: StringInterner,
+) -> ExpandAcc {
+  a1 = loop i {
+    initial .cur = acc;
+    while i < ops.len;
+    match ops[i] {
+      #outOfBounds -> {
+        break;
+      },
+      o -> {
+        cur' = acc_merge_op(cur, rename_op_spec(o, op_map), tname, interner);
+      },
+    };
+  }.cur;
+  a2 = loop i {
+    initial .cur = a1;
+    while i < preds.len;
+    cur' = match preds[i] { #outOfBounds -> cur, p -> acc_merge_pred(cur, p, tname, interner) };
+  }.cur;
+  loop i {
+    initial .cur = a2;
+    while i < laws.len;
+    match laws[i] {
+      #outOfBounds -> {
+        break;
+      },
+      lw -> {
+        cur' = acc_merge_law(cur, rename_law(lw, op_map, law_map), tname, interner);
+      },
+    };
+  }.cur
+}
+
+/// Builds a canonical key string for deduplicating identical imports.
+local import_visit_key(imp: TheoryImport) -> Utf8String {
+  s1 = loop i {
+    initial .out = diag_int_dec(imp.base.raw) ++ "|";
+    while i < imp.op_renames.len;
+    match imp.op_renames[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        out' = out ++ diag_int_dec(p[0].raw) ++ ":" ++ diag_int_dec(p[1].raw) ++ ",";
+      },
+    };
+  }.out;
+  loop i {
+    initial .out = s1 ++ "|";
+    while i < imp.law_renames.len;
+    match imp.law_renames[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        out' = out ++ diag_int_dec(p[0].raw) ++ ":" ++ diag_int_dec(p[1].raw) ++ ",";
+      },
+    };
+  }.out
+}
+
+/// Converts a symbol pair list to a `Map(int, SymId)`.
+local pairs_to_sym_map(pairs: [(SymId, SymId)]) -> Map(int, SymId) = loop i {
+  initial .m: Map(int, SymId) = Map();
+  while i < pairs.len;
+  m' = match pairs[i] { #outOfBounds -> m, p -> m.set(p[0].raw, p[1]) };
+}.m;
+
+/// Finds an operation symbol by exact spelling in [ops].
+local find_op_by_str(ops: [TheoryOpSpec], interner: StringInterner, target: Utf8String) -> SymId | #none {
+  loop i {
+    initial .found: SymId | #none = #none;
+    while i < ops.len && found is #none;
+    match ops[i] {
+      #outOfBounds -> {
+        break;
+      },
+      o -> if sym_str(interner, o.name) == target {
+        found' = o.name;
+      },
+    };
+  }.found
+}
+
+/// Tests whether [laws] contains `#commutative(sym)`.
+local has_comm_law(laws: [TheoryLaw], op_opt: SymId | #none) -> bool = match op_opt {
+  #none -> false,
+  target -> loop i {
+    initial .found = false;
+    while i < laws.len && !found;
+    found' = match laws[i] {
+      #outOfBounds -> found,
+      lw -> match lw.kind { #commutative(s) -> if s.raw == target.raw then true else found, _ -> found },
+    };
+  }.found,
+};
+
+/// Finalizes an accumulated [ExpandAcc] into a validated [ExpandedTheory].
+local finalize_expanded(
+  acc: ExpandAcc,
+  next_id: TheoryId,
+  decl: TheoryDecl,
+  tname: Utf8String,
+  arena: TypeArena,
+  interner: StringInterner,
+) -> #ok(ExpandedTheory) | #err([TheoryError]) {
+  errs = if acc.laws.len == 0 { acc.errs.push(#noLaws(ErrNoLaws(theory: tname, span: decl.span))) } else {
+    acc.errs
+  };
+  if errs.len > 0 { #err(errs) } else {
+    add_sym = find_op_by_str(acc.ops, interner, "add");
+    mul_sym = find_op_by_str(acc.ops, interner, "mul");
+    has_inv = !(find_op_by_str(acc.ops, interner, "inv") is #none);
+    dig = compute_theory_interface_digest(
+      decl.name,
+      decl.type_params,
+      acc.ops,
+      acc.preds,
+      acc.laws,
+      arena,
+      interner,
+    );
+    #ok(
+      ExpandedTheory(
+        id: next_id,
+        name: decl.name,
+        type_params: decl.type_params,
+        ops: acc.ops,
+        erased_predicates: acc.preds,
+        laws: acc.laws,
+        op_index: acc.op_index,
+        law_index: acc.law_index,
+        has_commutative_add: has_comm_law(acc.laws, add_sym),
+        has_commutative_mul: has_comm_law(acc.laws, mul_sym),
+        has_inv_op: has_inv,
+        interface_digest: dig,
+      ),
+    )
+  }
+}
+
+/// Expands all imports and own declarations of [decl] into a validated [ExpandedTheory].
+expand_theory_dag(
+  existing: [ExpandedTheory],
+  next_id: TheoryId,
+  decl: TheoryDecl,
+  tname: Utf8String,
+  arena: TypeArena,
+  interner: StringInterner,
+) -> #ok(ExpandedTheory) | #err([TheoryError]) {
+  acc0 = ExpandAcc(
+    ops: [],
+    op_index: Map(),
+    preds: [],
+    pred_seen: Map(),
+    laws: [],
+    law_index: Map(),
+    errs: [],
+  );
+  acc1 = loop i {
+    initial .acc = acc0;
+    initial visited: Map(Utf8String, bool) = Map();
+    while i < decl.imports.len;
+    match decl.imports[i] {
+      #outOfBounds -> {
+        break;
+      },
+      imp -> {
+        k = import_visit_key(imp);
+        if !visited.contains(k) {
+          visited' = visited.set(k, true);
+          base = existing[imp.base.raw];
+          if !(base is #outOfBounds) {
+            om = pairs_to_sym_map(imp.op_renames);
+            lm = pairs_to_sym_map(imp.law_renames);
+            acc' = acc_merge_items(acc, base.ops, base.erased_predicates, base.laws, om, lm, tname, interner);
+          };
+        };
+      },
+    };
+  }.acc;
+  acc2 = acc_merge_items(acc1, decl.ops, decl.erased_predicates, decl.laws, Map(), Map(), tname, interner);
+  finalize_expanded(acc2, next_id, decl, tname, arena, interner)
+}

@@ -1,0 +1,365 @@
+//! Monotone `fix` vs time-ordered `gen` loop classification (`design/03-04 §4.6`).
+//!
+//! Mirrors: crates/zed-check/src/fix_check.rs
+
+import check.descent.annots.{parse_int_lexeme};
+
+import check.fix_check.guards.{FixClassification, FixDomainKind, GenForceReason, IterationOrder};
+
+import check.fix_check.monotone.{MonotoneInfo, collect_monotone_info, monotone_info_empty};
+
+import check.fix_check.updates.{classify_all_updates};
+
+import check.rec.calls.{push_decl_exprs, push_expr_children_with_owner};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.gen.{LoopSyntaxSummary, is_primed_name};
+
+import syntax.ast.gen_walk.{analyze_loop_syntax};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Stable diagnostic code reserved for explicit `fix`-order violations.
+E_FIX_NON_MONOTONE = "E_FIX_NON_MONOTONE";
+
+/// Matches `a` and `b` as `(base', base)` or `(base, base')`, returning `base` or `#none`.
+local pair_primed_and_base(it: StringInterner, a: SymId, b: SymId) -> SymId | #none {
+  match is_primed_name(it, a) {
+    #none -> match is_primed_name(it, b) { #none -> #none, pa -> if pa.raw == a.raw then a else #none },
+    pb -> if pb.raw == b.raw then b else #none,
+  }
+}
+
+/// Checks whether `(lhs, rhs)` equals a primed/unprimed pair in [gset] and marks [cov].
+local check_eq_pair(
+  ast: AstArena,
+  it: StringInterner,
+  lhs: ExprId,
+  rhs: ExprId,
+  gset: Map(int, bool),
+  cov: Map(int, bool),
+) -> (Map(int, bool), bool) = match arena_expr(ast, lhs) {
+  #name(a) -> match arena_expr(ast, rhs) {
+    #name(bv) -> match pair_primed_and_base(it, a, bv) {
+      #none -> (cov, false),
+      base -> if gset.contains(base.raw) then (cov.set(base.raw, true), true) else (cov, false),
+    },
+    _ -> (cov, false),
+  },
+  _ -> (cov, false),
+};
+
+/// Checks whether `cond` is a pure convergence guard (`x' == x` covering all `gen_vars`).
+local is_convergence_until_guard(
+  ast: AstArena,
+  it: StringInterner,
+  cond: ExprId,
+  gen_vars: [SymId],
+) -> bool = if gen_vars.len == 0 { false } else {
+  gset = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < gen_vars.len;
+    m' = m.set((gen_vars[i] else #outOfBounds -> SymId(raw: 0)).raw, true);
+  }.m;
+  res = loop {
+    initial work: [ExprId] = [cond];
+    initial .cov: Map(int, bool) = Map();
+    initial .ok = true;
+    while work.len > 0 && ok;
+    match work.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, eid) -> match arena_expr(ast, eid) {
+        #binary(b) -> if b.op is #and {
+          work' = rest.push(b.rhs).push(b.lhs);
+        } else if b.op is #eq {
+          work' = rest;
+          match arena_expr(ast, b.lhs) {
+            #name(_) -> {
+              r = check_eq_pair(ast, it, b.lhs, b.rhs, gset, cov);
+              cov' = r[0];
+              ok' = r[1];
+            },
+            #tuple(la) -> match arena_expr(ast, b.rhs) {
+              #tuple(rb) -> if la.len == rb.len && la.len > 0 {
+                st = loop j {
+                  initial .c2 = cov;
+                  initial .ok2 = true;
+                  while j < la.len && ok2;
+                  le = la[j] else #outOfBounds -> -1;
+                  re = rb[j] else #outOfBounds -> -1;
+                  r = check_eq_pair(ast, it, le, re, gset, c2);
+                  c2' = r[0];
+                  ok2' = r[1];
+                };
+                cov' = st.c2;
+                ok' = st.ok2;
+              } else {
+                ok' = false;
+              },
+              _ -> {
+                ok' = false;
+              },
+            },
+            _ -> {
+              ok' = false;
+            },
+          };
+        } else {
+          ok' = false;
+        },
+        _ -> {
+          ok' = false;
+        },
+      },
+    };
+  };
+  res.ok && res.cov.keys().len == gset.keys().len
+};
+
+/// Checks loop stop clauses (`while`, `until`, `break;`), returning `(convergence_only_until, reasons)`.
+local check_stops(
+  ast: AstArena,
+  it: StringInterner,
+  summary: LoopSyntaxSummary,
+  reasons: [GenForceReason],
+) -> (bool, [GenForceReason]) {
+  st = loop i {
+    initial .hw = false;
+    initial .hb = false;
+    initial .hu = false;
+    initial .all_conv = true;
+    initial .rs = reasons;
+    while i < summary.stops.len;
+    match summary.stops[i] {
+      #outOfBounds -> {
+        break;
+      },
+      stop -> match stop.kind {
+        #while -> if !hw {
+          hw' = true;
+          rs' = rs.push(#activeWhileStop);
+        },
+        #break -> if !hb {
+          hb' = true;
+          rs' = rs.push(#activeBreakStop);
+        },
+        #until -> {
+          hu' = true;
+          ok = match stop.cond {
+            #none -> false,
+            c -> is_convergence_until_guard(ast, it, c, summary.gen_vars),
+          };
+          if !ok {
+            all_conv' = false;
+          };
+        },
+      },
+    };
+  };
+  rs2 = if st.hu && !st.all_conv then st.rs.push(#activeUntilStop) else st.rs;
+  (st.hu && st.all_conv && !st.hw && !st.hb, rs2)
+}
+
+/// Parses `t - k` for a positive integer literal `k`, returning `(k, t_expr_id)` or `#none`.
+local extract_step_lookback(ast: AstArena, it: StringInterner, idx_expr: ExprId, step_var: SymId | #none) -> (
+  int,
+  ExprId,
+)
+  | #none = match step_var {
+  #none -> #none,
+  tsym -> match arena_expr(ast, idx_expr) {
+    #binary(b) -> if b.op is #sub {
+      lhs_ok = match arena_expr(ast, b.lhs) { #name(s) -> s.raw == tsym.raw, _ -> false };
+      if lhs_ok {
+        match arena_expr(ast, b.rhs) {
+          #int(lsym) -> {
+            txt = match interner_resolve(it, lsym) { #none -> "", s -> s };
+            match parse_int_lexeme(txt) { #none -> #none, k -> if k >= 1 then (k, b.lhs) else #none }
+          },
+          _ -> #none,
+        }
+      } else { #none }
+    } else { #none },
+    _ -> #none,
+  },
+};
+
+/// Checks if the loop body reads [t_sym] outside [exempt_exprs].
+local loop_body_reads_step_var(
+  ast: AstArena,
+  loop_expr: ExprId,
+  t_sym: SymId,
+  exempt_exprs: Map(int, bool),
+) -> bool = match arena_expr(ast, loop_expr) {
+  #loop(lp) -> loop {
+    initial work: [(ExprId, int | #none)] = [(lp.body, #none)];
+    initial .found = false;
+    while work.len > 0 && !found;
+    match work.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, item) -> {
+        eid = item[0];
+        if exempt_exprs.contains(eid) {
+          work' = rest;
+        } else {
+          match arena_expr(ast, eid) {
+            #name(s) -> {
+              work' = rest;
+              if s.raw == t_sym.raw {
+                found' = true;
+              };
+            },
+            #loop(inner) -> match inner.step_var {
+              #none -> {
+                work' = rest.push((inner.body, #none));
+              },
+              sv -> if sv.raw == t_sym.raw {
+                work' = rest;
+              } else {
+                work' = rest.push((inner.body, #none));
+              },
+            },
+            _ -> {
+              work' = push_expr_children_with_owner(ast, eid, #none, rest);
+            },
+          };
+        };
+      },
+    };
+  }.found,
+  _ -> false,
+};
+
+/// Checks step-clock reads and `::frames` lookback depths (`>= 2` or dynamic forces `Gen`).
+local check_clock_and_history(
+  ast: AstArena,
+  it: StringInterner,
+  loop_expr: ExprId,
+  summary: LoopSyntaxSummary,
+  reasons: [GenForceReason],
+) -> [GenForceReason] {
+  step_var: SymId | #none = match summary.kind { #loop(lk) -> lk.step_var, _ -> #none };
+  st = loop i {
+    initial .exempt: Map(int, bool) = Map();
+    initial .max_bad: int | #none = #none;
+    while i < summary.frame_lookbacks.len;
+    match summary.frame_lookbacks[i] {
+      #outOfBounds -> {
+        break;
+      },
+      site -> match site.index {
+        #none -> {
+          max_bad' = 9223372036854775807;
+        },
+        idx_e -> match extract_step_lookback(ast, it, idx_e, step_var) {
+          #none -> {
+            max_bad' = 9223372036854775807;
+          },
+          lb -> if lb[0] == 1 {
+            exempt' = exempt.set(lb[1], true);
+          } else {
+            max_bad' = match max_bad { #none -> lb[0], prev -> if lb[0] > prev then lb[0] else prev };
+          },
+        },
+      },
+    };
+  };
+  r1 = match st.max_bad { #none -> reasons, d -> reasons.push(#historyLookbackDepth(d)) };
+  match step_var {
+    #none -> r1,
+    ts -> if loop_body_reads_step_var(ast, loop_expr, ts, st.exempt) { r1.push(#stepClockDependence) } else {
+      r1
+    },
+  }
+}
+
+/// Classifies a single `Expr::Loop` into `Fix(Lattice)`, `Fix(Definedness)`, or `Gen`.
+classify_loop_iteration_order(
+  ast: AstArena,
+  it: StringInterner,
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  var_tys: Map(int, TypeId),
+  loop_expr: ExprId,
+  monotone: MonotoneInfo,
+) -> FixClassification {
+  sp = match arena_expr_span(ast, loop_expr) { #none -> span_synthetic(), s -> s };
+  summary = analyze_loop_syntax(ast, it, loop_expr);
+  r0: [GenForceReason] = if summary.gen_vars.len == 0 then [#emptyLoopBody] else [];
+  stop_res = check_stops(ast, it, summary, r0);
+  r1 = check_clock_and_history(ast, it, loop_expr, summary, stop_res[1]);
+  upd_res = classify_all_updates(ast, it, arena, expr_types, var_tys, summary, monotone, r1);
+  rs = upd_res[1];
+  if rs.len > 0 {
+    FixClassification(
+      loop_expr:,
+      span: sp,
+      order: #gen,
+      domain: #none,
+      reasons: rs,
+      convergence_only_until: stop_res[0],
+    )
+  } else {
+    dom: FixDomainKind = match upd_res[0] { #definedness -> #definedness, _ -> #lattice };
+    FixClassification(
+      loop_expr:,
+      span: sp,
+      order: #fix(dom),
+      domain: dom,
+      reasons: [],
+      convergence_only_until: stop_res[0],
+    )
+  }
+}
+
+/// Iteratively walks [top_decls] and classifies every `Expr::Loop` into `Fix` vs `Gen`.
+classify_unit_loops(
+  ast: AstArena,
+  it: StringInterner,
+  arena: TypeArena,
+  top_decls: [DeclId],
+  expr_types: Map(int, TypeId),
+  var_tys: Map(int, TypeId),
+) -> Map(int, FixClassification) {
+  mon = collect_monotone_info(ast, top_decls, it);
+  work0 = loop i {
+    initial .w: [(ExprId, int | #none)] = [];
+    while i < top_decls.len;
+    w' = push_decl_exprs(ast, top_decls[i] else #outOfBounds -> -1, #none, w);
+  }.w;
+  loops = loop {
+    initial w = work0;
+    initial .out: [ExprId] = [];
+    while w.len > 0;
+    match w.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, item) -> {
+        eid = item[0];
+        is_lp = match arena_expr(ast, eid) { #loop(_) -> true, _ -> false };
+        if is_lp {
+          out' = out.push(eid);
+        };
+        w' = push_expr_children_with_owner(ast, eid, item[1], rest);
+      },
+    };
+  }.out;
+  loop i {
+    initial .m: Map(int, FixClassification) = Map();
+    while i < loops.len;
+    le = loops[i] else #outOfBounds -> -1;
+    m' = m.set(le, classify_loop_iteration_order(ast, it, arena, expr_types, var_tys, le, mon));
+  }.m
+}

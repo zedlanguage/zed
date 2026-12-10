@@ -1,0 +1,301 @@
+//! Parsing of `@cost(#required);`, `@cost(...)`, `@noalloc`, `@preallocated`, `@fused`, and `@stack`.
+//!
+//! Mirrors: crates/zed-check/src/cost_check/annot.rs
+
+import check.cost_check.annot_expr.{SizeScope, eval_cost_expr};
+
+import check.cost_check.diag.{
+  CostBareInfo,
+  CostClaim,
+  CostClaimKind,
+  CostDetailInfo,
+  CostLowerBoundInfo,
+  CostRefusal,
+  CostTimeUnitInfo,
+  ParsedFnCostClaims,
+  parsed_fn_cost_claims_default,
+};
+
+import check.cost_check.units.{detect_time_unit, extract_str_lit, parse_exact_byte_bound, render_expr_brief};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Scans top-level declarations for unit-level `@cost(#required);` annotations.
+parse_unit_cost_required(ast: AstArena, top_decls: [DeclId], it: StringInterner, refusals: [CostRefusal]) -> (
+  bool,
+  [CostRefusal],
+) {
+  res = loop i {
+    initial .req = false;
+    initial .refs = refusals;
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    (req', refs') = match arena_decl(ast, did) {
+      #unitAnnot(annot) -> if match interner_resolve(it, annot.name) { "cost" -> true, _ -> false } {
+        is_req = annot.args.len == 1
+          && match annot.args[0] {
+            #outOfBounds -> false,
+            a0 -> a0.label is #none
+              && match a0.value {
+                #none -> false,
+                eid -> match arena_expr(ast, eid) {
+                  #atom(sym) -> match interner_resolve(it, sym) { "required" -> true, _ -> false },
+                  _ -> false,
+                },
+              },
+          };
+        if is_req { (true, refs) } else {
+          det = "unit-level `@cost` only accepts `@cost(#required);`";
+          (req, refs.push(#invalidAnnot(CostDetailInfo(span: annot.span, detail: det))))
+        }
+      } else { (req, refs) },
+      _ -> (req, refs),
+    };
+  };
+  (res.req, res.refs)
+}
+
+/// Parses a `O(e)` / `o(e)` / `atMost(e)` call expression inside `@cost(...)`.
+local parse_claim_call(
+  ast: AstArena,
+  it: StringInterner,
+  eid: ExprId,
+  callee: ExprId,
+  args: [CallArg],
+  sp: Span,
+  scope: SizeScope,
+  refusals: [CostRefusal],
+) -> (SizeScope, CostClaim | #none, [CostRefusal]) = match arena_expr(ast, callee) {
+  #name(csym) -> {
+    cn = match interner_resolve(it, csym) { #none -> "", s -> s };
+    if cn == "Omega" || cn == "Theta" {
+      inner_s = match args[0] {
+        #outOfBounds -> "n",
+        a0 -> match a0.value { #none -> "n", ie -> render_expr_brief(ast, it, ie) },
+      };
+      lb = CostLowerBoundInfo(span: sp, found: cn, repair_big_o: "O(" ++ inner_s ++ ")");
+      (scope, #none, refusals.push(#lowerBoundRefused(lb)))
+    } else {
+      ck: CostClaimKind | #none = if cn == "O" { #bigO } else if cn == "o" { #littleO } else if cn
+        == "atMost" { #atMost } else { #none };
+      match ck {
+        #none -> {
+          rendered = render_expr_brief(ast, it, eid);
+          bi = CostBareInfo(span: sp, rendered:, repair_wrapped: "@cost(O(" ++ rendered ++ "))");
+          (scope, #none, refusals.push(#bareCostExpr(bi)))
+        },
+        kind -> match args[0] {
+          #outOfBounds -> (scope, #none, refusals),
+          a0 -> match a0.value {
+            #none -> (scope, #none, refusals),
+            inner_e -> {
+              ev = eval_cost_expr(ast, it, inner_e, scope, refusals);
+              match ev[1] {
+                #none -> (ev[0], #none, ev[2]),
+                bound -> (ev[0], CostClaim(kind:, bound:), ev[2]),
+              }
+            },
+          },
+        },
+      }
+    }
+  },
+  _ -> (scope, #none, refusals),
+};
+
+/// Parses one bound expression (`O(e)`, `o(e)`, `atMost(e)`, or block with size aliases).
+local parse_claim_expr(
+  ast: AstArena,
+  it: StringInterner,
+  eid: ExprId,
+  scope: SizeScope,
+  refusals: [CostRefusal],
+) -> (SizeScope, CostClaim | #none, [CostRefusal]) {
+  sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+  match detect_time_unit(ast, it, eid) {
+    #none -> match arena_expr(ast, eid) {
+      #atom(sym) -> if match interner_resolve(it, sym) { "unbounded" -> true, _ -> false } {
+        (scope, #none, refusals.push(#unboundedClaim(sp)))
+      } else {
+        rendered = render_expr_brief(ast, it, eid);
+        bi = CostBareInfo(span: sp, rendered:, repair_wrapped: "@cost(O(" ++ rendered ++ "))");
+        (scope, #none, refusals.push(#bareCostExpr(bi)))
+      },
+      #block(b) -> {
+        st = loop i {
+          initial .sc = scope;
+          initial .rf = refusals;
+          while i < b.stmts.len;
+          sid = b.stmts[i] else #outOfBounds -> -1;
+          (sc', rf') = match arena_stmt(ast, sid) {
+            #bind(sb) -> {
+              ev = eval_cost_expr(ast, it, sb.value, sc, rf);
+              next_sc = match ev[1] {
+                #none -> ev[0],
+                ce -> match sb.targets[0] {
+                  #outOfBounds -> ev[0],
+                  #wild -> ev[0],
+                  #name(nm) -> ev[0] with { local_aliases = ev[0].local_aliases.set(nm.raw, ce) },
+                },
+              };
+              (next_sc, ev[2])
+            },
+            _ -> (sc, rf),
+          };
+        };
+        match b.tail {
+          #none -> {
+            det = "`@cost` block missing tail claim";
+            (st.sc, #none, st.rf.push(#invalidAnnot(CostDetailInfo(span: sp, detail: det))))
+          },
+          t -> parse_claim_expr(ast, it, t, st.sc, st.rf),
+        }
+      },
+      #call(c) -> parse_claim_call(ast, it, eid, c.callee, c.args, sp, scope, refusals),
+      _ -> {
+        rendered = render_expr_brief(ast, it, eid);
+        bi = CostBareInfo(span: sp, rendered:, repair_wrapped: "@cost(O(" ++ rendered ++ "))");
+        (scope, #none, refusals.push(#bareCostExpr(bi)))
+      },
+    },
+    tu -> {
+      rep = "@timeout(" ++ render_expr_brief(ast, it, eid) ++ ")";
+      ti = CostTimeUnitInfo(span: tu[1], unit: tu[0], repair_timeout: rep);
+      (scope, #none, refusals.push(#timeUnitInCost(ti)))
+    },
+  }
+}
+
+/// Parses arguments of one `@cost(...)` or `with cost(...)` clause.
+local parse_cost_args(
+  ast: AstArena,
+  it: StringInterner,
+  args: [CallArg],
+  out: ParsedFnCostClaims,
+  scope: SizeScope,
+  refusals: [CostRefusal],
+) -> (ParsedFnCostClaims, SizeScope, [CostRefusal]) {
+  res = loop i {
+    initial .o = out;
+    initial .sc = scope;
+    initial .rf = refusals;
+    while i < args.len;
+    match args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      arg -> {
+        ve = arg.value;
+        if !(ve is #none) {
+          lbl = match arg.label { #none -> "", s -> match interner_resolve(it, s) { #none -> "", t -> t } };
+          if lbl == "reason" {
+            o' = match extract_str_lit(ast, it, ve) {
+              #none -> o,
+              rs -> o with { super_linearithmic_reason = rs },
+            };
+          } else if lbl == "depth" {
+            pr = parse_claim_expr(ast, it, ve, sc, rf);
+            sc' = pr[0];
+            rf' = pr[2];
+            o' = match pr[1] { #none -> o, cl -> o with { depth_claim = cl } };
+          } else {
+            pr = parse_claim_expr(ast, it, ve, sc, rf);
+            sc' = pr[0];
+            rf' = pr[2];
+            o' = match pr[1] {
+              #none -> o with { has_work_claim_error = true },
+              cl -> o with { work_claim = cl },
+            };
+          };
+        };
+      },
+    };
+  };
+  (res.o, res.sc, res.rf)
+}
+
+/// Parses `@cost`, `@noalloc`, `@preallocated`, `@fused`, and `@stack` annotations on one function.
+parse_fn_cost_claims(
+  ast: AstArena,
+  it: StringInterner,
+  annots: [Annot],
+  body: ExprId,
+  scope: SizeScope,
+  refusals: [CostRefusal],
+) -> (ParsedFnCostClaims, SizeScope, [CostRefusal]) {
+  st1 = loop i {
+    initial .o = parsed_fn_cost_claims_default();
+    initial .sc = scope;
+    initial .rf = refusals;
+    while i < annots.len;
+    match annots[i] {
+      #outOfBounds -> {
+        break;
+      },
+      a -> {
+        nm = match interner_resolve(it, a.name) { #none -> "", s -> s };
+        if nm == "cost" {
+          cs: Span | #none = match o.cost_span { #none -> a.span, prev -> prev };
+          r = parse_cost_args(ast, it, a.args, o with { cost_span = cs }, sc, rf);
+          o' = r[0];
+          sc' = r[1];
+          rf' = r[2];
+        } else if nm == "noalloc" {
+          o' = o with { memory_contract = o.memory_contract with { noalloc = true } };
+        } else if nm == "fused" {
+          o' = o with { memory_contract = o.memory_contract with { fused = true } };
+        } else if nm == "preallocated" {
+          b_res = match a.args[0] {
+            #outOfBounds -> #ok(0),
+            a0 -> match a0.value {
+              #none -> #ok(0),
+              ve -> parse_exact_byte_bound(ast, it, ve, "preallocated", a.span),
+            },
+          };
+          match b_res {
+            #err(e) -> {
+              rf' = rf.push(e);
+            },
+            #ok(bytes) -> {
+              o' = o with { memory_contract = o.memory_contract with { preallocated_bytes = bytes } };
+            },
+          };
+        } else if nm == "stack" {
+          b_res = match a.args[0] {
+            #outOfBounds -> #ok(0),
+            a0 -> match a0.value {
+              #none -> #ok(0),
+              ve -> parse_exact_byte_bound(ast, it, ve, "stack", a.span),
+            },
+          };
+          match b_res {
+            #err(e) -> {
+              rf' = rf.push(e);
+            },
+            #ok(bytes) -> {
+              o' = o with { memory_contract = o.memory_contract with { stack_bytes_limit = bytes } };
+            },
+          };
+        };
+      },
+    };
+  };
+  match arena_expr(ast, body) {
+    #withFacet(wf) -> if match interner_resolve(it, wf.facet) { "cost" -> true, _ -> false } {
+      sp = match arena_expr_span(ast, body) { #none -> span_synthetic(), s -> s };
+      cs: Span | #none = match st1.o.cost_span { #none -> sp, prev -> prev };
+      parse_cost_args(ast, it, wf.args, st1.o with { cost_span = cs }, st1.sc, st1.rf)
+    } else { (st1.o, st1.sc, st1.rf) },
+    _ -> (st1.o, st1.sc, st1.rf),
+  }
+}

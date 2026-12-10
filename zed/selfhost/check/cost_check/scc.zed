@@ -1,0 +1,150 @@
+//! Strictly iterative Tarjan SCC condensation over unit call graphs and BLAKE3 subject hashing.
+//!
+//! Mirrors: crates/zed-check/src/cost_check/scc.rs
+
+import check.erased.purity.scan.{push_non_block_children, push_stmt_body_exprs};
+
+import ds.graph.{digraph_from_edges};
+
+import ds.id.{NodeId};
+
+import ds.scc.{tarjan_scc};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{ExprId};
+
+/// Domain-separation tag for canonical function subject digests bound in `CostCert`.
+COST_SUBJECT_HASH_TAG = "zed.check.cost.subject.v1";
+
+/// Pushes child `ExprId`s of [eid] (including block statements/tail) onto [stack].
+push_expr_children(ast: AstArena, eid: ExprId, stack: [ExprId]) -> [ExprId] = match arena_expr(ast, eid) {
+  #block(b) -> {
+    s1 = match b.tail { #none -> stack, t -> stack.push(t) };
+    loop i {
+      initial .s = s1;
+      while i < b.stmts.len;
+      s' = push_stmt_body_exprs(ast, b.stmts[i] else #outOfBounds -> -1, s);
+    }.s
+  },
+  _ -> push_non_block_children(ast, eid, stack),
+};
+
+/// Collects callee function indices reachable from [body] via `name_to_idx` (`O(V_ast)`).
+collect_callee_indices(ast: AstArena, body: ExprId, name_to_idx: Map(int, int)) -> [int] = loop {
+  initial stk: [ExprId] = [body];
+  initial seen: Map(int, bool) = Map();
+  initial .out: [int] = [];
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, eid) -> {
+      cand: SymId | #none = match arena_expr(ast, eid) {
+        #call(c) -> match arena_expr(ast, c.callee) { #name(s) -> s, _ -> #none },
+        #methodCall(mc) -> mc.method,
+        #mutMethodCall(mc) -> mc.method,
+        #infixCall(ic) -> ic.op,
+        #name(s) -> s,
+        _ -> #none,
+      };
+      if !(cand is #none) {
+        tgt = name_to_idx.get(cand.raw);
+        if !(tgt is #notFound) && !seen.contains(tgt) {
+          seen' = seen.set(tgt, true);
+          out' = out.push(tgt);
+        };
+      };
+      stk' = push_expr_children(ast, eid, rest);
+    },
+  };
+}.out;
+
+/// Computes reverse-topological Tarjan SCCs over adjacency list [adj] via `ds.scc`.
+cost_tarjan_sccs(adj: [[int]]) -> [[int]] {
+  edges = loop u {
+    initial .es: [(NodeId, NodeId)] = [];
+    while u < adj.len;
+    ns: [int] = adj[u] else #outOfBounds -> [];
+    es' = loop j {
+      initial .a = es;
+      while j < ns.len;
+      v = ns[j] else #outOfBounds -> 0;
+      a' = a.push((NodeId(raw: u), NodeId(raw: v)));
+    }.a;
+  }.es;
+  g = digraph_from_edges(adj.len, edges);
+  scc = tarjan_scc(g);
+  loop i {
+    initial .out: [[int]] = [];
+    while i < scc.components.len;
+    comp: [NodeId] = scc.components[i] else #outOfBounds -> [];
+    ids = loop j {
+      initial .a: [int] = [];
+      while j < comp.len;
+      a' = a.push((comp[j] else #outOfBounds -> NodeId(raw: 0)).raw);
+    }.a;
+    out' = out.push(ids);
+  }.out
+}
+
+/// Computes canonical `Domain::Cert` BLAKE3 subject digest for one function.
+fn_subject_digest(
+  name: Utf8String,
+  params: [Param],
+  body: ExprId,
+  ast: AstArena,
+  it: StringInterner,
+) -> Digest {
+  h0 = hasher_new(#cert).write_str(COST_SUBJECT_HASH_TAG).write_str(name).write_u64(params.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < params.len;
+    match params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        pn = match interner_resolve(it, p.name) { #none -> "_", s -> s };
+        h' = h.write_str(pn);
+      },
+    };
+  }.h;
+  h2 = loop {
+    initial .h = h1;
+    initial stk: [ExprId] = [body];
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, eid) -> {
+        h' = match arena_expr(ast, eid) {
+          #int(s) -> h.write_tag(1).write_str(match interner_resolve(it, s) { #none -> "0", t -> t }),
+          #name(s) -> h.write_tag(2).write_str(match interner_resolve(it, s) { #none -> "_", t -> t }),
+          #binary(_) -> h.write_tag(3),
+          #call(_) -> h.write_tag(4),
+          #methodCall(mc) -> h
+            .write_tag(5)
+            .write_str(match interner_resolve(it, mc.method) { #none -> "_", t -> t }),
+          #for(_) -> h.write_tag(6),
+          #loop(_) -> h.write_tag(7),
+          #if(_) -> h.write_tag(8),
+          #match(_) -> h.write_tag(9),
+          _ -> h.write_tag(10),
+        };
+        stk' = push_expr_children(ast, eid, rest);
+      },
+    };
+  }.h;
+  h2.finish
+}

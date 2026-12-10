@@ -1,0 +1,377 @@
+//! Strictly iterative `O(V + E)` forward interval and reverse symbolic Taylor evaluator.
+//!
+//! Mirrors: crates/zed-check/src/error_bounds/eval.rs
+
+import check.error_bounds.elem.{iv_exp, iv_log, iv_sqrt, iv_trig};
+
+import check.error_bounds.interval.{
+  BoundInterval,
+  EbDetailInfo,
+  EbFixedOverflowInfo,
+  EbSingularityInfo,
+  ErrorBoundRefusal,
+  LoweredNode,
+  LoweredNumericDag,
+  LoweredOp,
+  NumericCarrier,
+  add_nonneg_up,
+  carrier_abs_floor,
+  carrier_max_finite,
+  carrier_unit_roundoff,
+  fixed_bounds,
+  iv_abs,
+  iv_add,
+  iv_inflate,
+  iv_max_abs,
+  iv_min_abs,
+  iv_mul,
+  iv_neg,
+  iv_pt,
+  iv_recip,
+  iv_sub,
+  mul_nonneg_up,
+  rat_inv_pow2,
+  rat_or_zero,
+  req_int_bits,
+  round_up,
+};
+
+import check.error_bounds.lower_util.{is_exact_const_in_carrier};
+
+import diag.text_util.{diag_int_dec};
+
+import num.error.{ord_to_int};
+
+import num.int.{int_bit_len, int_from_zed};
+
+import num.rat.{
+  Rat,
+  rat_abs,
+  rat_add,
+  rat_cmp,
+  rat_div,
+  rat_from_int,
+  rat_is_negative,
+  rat_is_positive,
+  rat_mul,
+  rat_one,
+  rat_recip,
+  rat_zero,
+};
+
+import span.types.{Span};
+
+/// Evaluation output of [eval_dag] containing value intervals, errors, adjoints, and Taylor bounds.
+struct EvalSummary {
+  vals: [BoundInterval],
+  errs: [Rat],
+  adjs: [BoundInterval],
+  first_order: Rat,
+  remainder: Rat,
+  total_abs: Rat,
+  total_rel: Rat | #none,
+}
+
+/// Extracts worst-case input corner witness guided by reverse sensitivity adjoints.
+worst_corner(dag: LoweredNumericDag, adjs: [BoundInterval]) -> [(Utf8String, Rat)] = loop i {
+  initial .out: [(Utf8String, Rat)] = [];
+  while i < dag.nodes.len;
+  out' = match dag.nodes[i] {
+    #outOfBounds -> out,
+    n -> match n.op {
+      #input(inp) -> {
+        pick = match adjs[i] {
+          #outOfBounds -> inp.domain.lo,
+          a -> if ord_to_int(rat_cmp(rat_abs(a.hi), rat_abs(a.lo))) >= 0 { inp.domain.hi } else {
+            inp.domain.lo
+          },
+        };
+        out.push((inp.name, pick))
+      },
+      _ -> out,
+    },
+  };
+}.out;
+
+/// Validates topological ordering and fixed-point carrier parameters of node [idx].
+validate_lowered_node(idx: int, node: LoweredNode, span: Span) -> #ok | #err(ErrorBoundRefusal) {
+  bad_f = match node.carrier {
+    #fixed(f) -> {
+      tot = f.int_bits + f.frac_bits;
+      f.signed && f.int_bits <= 0 || tot <= 0 || tot > 128
+    },
+    _ -> false,
+  };
+  if bad_f {
+    ib = match node.carrier { #fixed(f) -> f.int_bits, _ -> 0 };
+    fo = EbFixedOverflowInfo(span:, required_int_bits: ib, declared_int_bits: ib, witness: []);
+    #err(#fixedOverflow(fo))
+  } else {
+    bad_op = match node.op {
+      #input(inp) -> ord_to_int(rat_cmp(inp.domain.lo, inp.domain.hi)) > 0,
+      #const(_) -> false,
+      #neg(a) -> a < 0 || a >= idx,
+      #abs(a) -> a < 0 || a >= idx,
+      #sqrt(a) -> a < 0 || a >= idx,
+      #exp(a) -> a < 0 || a >= idx,
+      #log(a) -> a < 0 || a >= idx,
+      #sin(a) -> a < 0 || a >= idx,
+      #cos(a) -> a < 0 || a >= idx,
+      #add(a, b) -> a < 0 || a >= idx || b < 0 || b >= idx,
+      #sub(a, b) -> a < 0 || a >= idx || b < 0 || b >= idx,
+      #mul(a, b) -> a < 0 || a >= idx || b < 0 || b >= idx,
+      #div(a, b) -> a < 0 || a >= idx || b < 0 || b >= idx,
+      #fma(a, b, c) -> a < 0 || a >= idx || b < 0 || b >= idx || c < 0 || c >= idx,
+    };
+    if bad_op {
+      det = "invalid or out-of-order operand at DAG node " ++ diag_int_dec(idx);
+      #err(#unsupportedExpr(EbDetailInfo(span:, detail: det)))
+    } else { #ok }
+  }
+}
+
+/// Looks up interval [k] in [vals].
+iv_at(vals: [BoundInterval], k: int) -> BoundInterval = vals[k] else #outOfBounds -> iv_pt(rat_zero());
+
+/// Looks up error [k] in [errs].
+err_at(errs: [Rat], k: int) -> Rat = errs[k] else #outOfBounds -> rat_zero();
+
+/// Forward interval evaluation of one [LoweredOp].
+eval_iv(op: LoweredOp, vals: [BoundInterval], span: Span) -> #ok(BoundInterval)
+  | #err(ErrorBoundRefusal) = match op {
+  #input(inp) -> #ok(inp.domain),
+  #const(c) -> #ok(iv_pt(c)),
+  #neg(a) -> #ok(iv_neg(iv_at(vals, a))),
+  #abs(a) -> #ok(iv_abs(iv_at(vals, a))),
+  #add(a, b) -> #ok(iv_add(iv_at(vals, a), iv_at(vals, b))),
+  #sub(a, b) -> #ok(iv_sub(iv_at(vals, a), iv_at(vals, b))),
+  #mul(a, b) -> #ok(iv_mul(iv_at(vals, a), iv_at(vals, b))),
+  #div(a, b) -> match iv_recip(iv_at(vals, b), span) {
+    #err(e) -> #err(e),
+    #ok(inv) -> #ok(iv_mul(iv_at(vals, a), inv)),
+  },
+  #fma(a, b, c) -> #ok(iv_add(iv_mul(iv_at(vals, a), iv_at(vals, b)), iv_at(vals, c))),
+  #sqrt(a) -> iv_sqrt(iv_at(vals, a), span),
+  #exp(a) -> iv_exp(iv_at(vals, a), span),
+  #log(a) -> iv_log(iv_at(vals, a), span),
+  #sin(a) -> #ok(iv_trig(iv_at(vals, a), true)),
+  #cos(a) -> #ok(iv_trig(iv_at(vals, a), false)),
+};
+
+/// Forward perturbation `(delta_g, nonlinear_remainder)` for `div`/`sqrt`/`exp`/`log`.
+local eval_pert_elem(op: LoweredOp, vals: [BoundInterval], errs: [Rat], iv: BoundInterval, span: Span) -> #ok(
+  (Rat, Rat),
+)
+  | #err(ErrorBoundRefusal) = match op {
+  #div(a, b) -> {
+    ea = err_at(errs, a);
+    eb = err_at(errs, b);
+    pa = iv_inflate(iv_at(vals, a), ea);
+    pb = iv_inflate(iv_at(vals, b), eb);
+    match iv_recip(pb, span) {
+      #err(e) -> #err(e),
+      #ok(inv) -> {
+        inv2 = iv_mul(inv, inv);
+        inv3 = iv_mul(inv2, inv);
+        t1 = rat_mul(rat_mul(iv_max_abs(inv2), ea), eb);
+        t2 = rat_mul(rat_mul(rat_mul(iv_max_abs(pa), iv_max_abs(inv3)), eb), eb);
+        nl = round_up(rat_add(t1, t2));
+        l1 = rat_mul(iv_max_abs(inv), ea);
+        l2 = rat_mul(rat_mul(iv_max_abs(pa), iv_max_abs(inv2)), eb);
+        #ok((round_up(rat_add(rat_add(l1, l2), nl)), nl))
+      },
+    }
+  },
+  #sqrt(a) -> {
+    ea = err_at(errs, a);
+    pa = iv_inflate(iv_at(vals, a), ea);
+    if !rat_is_positive(pa.lo) {
+      #err(#singularity(EbSingularityInfo(span:, op: "sqrt", interval: pa)))
+    } else {
+      match iv_sqrt(pa, span) {
+        #err(e) -> #err(e),
+        #ok(sq) -> {
+          s = sq.lo;
+          two_s = rat_mul(s, rat_from_int(int_from_zed(2)));
+          denom = rat_mul(rat_mul(pa.lo, s), rat_from_int(int_from_zed(8)));
+          if !rat_is_positive(two_s) || !rat_is_positive(denom) {
+            #err(#singularity(EbSingularityInfo(span:, op: "sqrt", interval: pa)))
+          } else {
+            lin = rat_or_zero(rat_div(ea, two_s));
+            nl = round_up(rat_or_zero(rat_div(rat_mul(ea, ea), denom)));
+            #ok((round_up(rat_add(lin, nl)), nl))
+          }
+        },
+      }
+    }
+  },
+  #exp(a) -> {
+    ea = err_at(errs, a);
+    match iv_exp(iv_inflate(iv_at(vals, a), ea), span) {
+      #err(e) -> #err(e),
+      #ok(ex) -> {
+        nl = round_up(rat_mul(rat_mul(rat_mul(rat_inv_pow2(1), ex.hi), ea), ea));
+        #ok((round_up(rat_add(rat_mul(iv.hi, ea), nl)), nl))
+      },
+    }
+  },
+  #log(a) -> {
+    ea = err_at(errs, a);
+    pa = iv_inflate(iv_at(vals, a), ea);
+    if !rat_is_positive(pa.lo) {
+      #err(#singularity(EbSingularityInfo(span:, op: "log", interval: pa)))
+    } else {
+      inv = rat_or_zero(rat_recip(pa.lo));
+      nl = round_up(rat_mul(rat_mul(rat_mul(rat_mul(rat_inv_pow2(1), inv), inv), ea), ea));
+      #ok((round_up(rat_add(rat_mul(inv, ea), nl)), nl))
+    }
+  },
+  _ -> #ok((rat_zero(), rat_zero())),
+};
+
+/// Forward perturbation `(delta_g, nonlinear_remainder)` for one [LoweredOp].
+eval_pert(op: LoweredOp, vals: [BoundInterval], errs: [Rat], iv: BoundInterval, span: Span) -> #ok((Rat, Rat))
+  | #err(ErrorBoundRefusal) = match op {
+  #input(_) -> #ok((rat_zero(), rat_zero())),
+  #const(_) -> #ok((rat_zero(), rat_zero())),
+  #neg(a) -> #ok((err_at(errs, a), rat_zero())),
+  #abs(a) -> #ok((err_at(errs, a), rat_zero())),
+  #add(a, b) -> #ok((round_up(rat_add(err_at(errs, a), err_at(errs, b))), rat_zero())),
+  #sub(a, b) -> #ok((round_up(rat_add(err_at(errs, a), err_at(errs, b))), rat_zero())),
+  #mul(a, b) -> {
+    ea = err_at(errs, a);
+    eb = err_at(errs, b);
+    nl = round_up(rat_mul(ea, eb));
+    lin = rat_add(rat_mul(iv_max_abs(iv_at(vals, b)), ea), rat_mul(iv_max_abs(iv_at(vals, a)), eb));
+    #ok((round_up(rat_add(lin, nl)), nl))
+  },
+  #fma(a, b, c) -> {
+    ea = err_at(errs, a);
+    eb = err_at(errs, b);
+    ec = err_at(errs, c);
+    nl = round_up(rat_mul(ea, eb));
+    lin = rat_add(
+      rat_add(rat_mul(iv_max_abs(iv_at(vals, b)), ea), rat_mul(iv_max_abs(iv_at(vals, a)), eb)),
+      ec,
+    );
+    #ok((round_up(rat_add(lin, nl)), nl))
+  },
+  #sin(a) -> {
+    ea = err_at(errs, a);
+    nl = round_up(rat_mul(rat_mul(rat_inv_pow2(1), ea), ea));
+    #ok((round_up(rat_add(ea, nl)), nl))
+  },
+  #cos(a) -> {
+    ea = err_at(errs, a);
+    nl = round_up(rat_mul(rat_mul(rat_inv_pow2(1), ea), ea));
+    #ok((round_up(rat_add(ea, nl)), nl))
+  },
+  _ -> eval_pert_elem(op, vals, errs, iv, span),
+};
+
+/// Accumulates `adjs[k] += adj * factor` with `RC=1` in-place reuse.
+local add_adj(adjs: [BoundInterval], k: int, adj: BoundInterval, factor: BoundInterval) -> [BoundInterval] {
+  if k >= 0 && k < adjs.len {
+    cur = adjs[k] else #outOfBounds -> iv_pt(rat_zero());
+    upd = iv_add(cur, iv_mul(adj, factor));
+    adjs.set(k, upd) else #outOfBounds -> []
+  } else { adjs }
+}
+
+/// Reverse-mode adjoint propagation through one node [idx].
+backprop(
+  op: LoweredOp,
+  idx: int,
+  vals: [BoundInterval],
+  errs: [Rat],
+  adj: BoundInterval,
+  adjs: [BoundInterval],
+  span: Span,
+) -> #ok([BoundInterval]) | #err(ErrorBoundRefusal) {
+  one = iv_pt(rat_one());
+  neg_one = iv_pt(rat_from_int(int_from_zed(-1)));
+  unit = BoundInterval(lo: rat_from_int(int_from_zed(-1)), hi: rat_one());
+  match op {
+    #input(_) -> #ok(adjs),
+    #const(_) -> #ok(adjs),
+    #neg(a) -> #ok(add_adj(adjs, a, adj, neg_one)),
+    #abs(a) -> {
+      pa = iv_inflate(iv_at(vals, a), err_at(errs, a));
+      d = if !rat_is_negative(pa.lo) { one } else if !rat_is_positive(pa.hi) { neg_one } else { unit };
+      #ok(add_adj(adjs, a, adj, d))
+    },
+    #add(a, b) -> #ok(add_adj(add_adj(adjs, a, adj, one), b, adj, one)),
+    #sub(a, b) -> #ok(add_adj(add_adj(adjs, a, adj, one), b, adj, neg_one)),
+    #mul(a, b) -> #ok(add_adj(add_adj(adjs, a, adj, iv_at(vals, b)), b, adj, iv_at(vals, a))),
+    #fma(a, b, c) -> #ok(
+      add_adj(add_adj(add_adj(adjs, a, adj, iv_at(vals, b)), b, adj, iv_at(vals, a)), c, adj, one),
+    ),
+    #div(a, b) -> match iv_recip(iv_at(vals, b), span) {
+      #err(e) -> #err(e),
+      #ok(inv) -> {
+        a1 = add_adj(adjs, a, adj, inv);
+        #ok(add_adj(a1, b, adj, iv_neg(iv_mul(iv_at(vals, a), iv_mul(inv, inv)))))
+      },
+    },
+    #sqrt(a) -> if !rat_is_positive(iv_at(vals, a).lo) {
+      #err(#singularity(EbSingularityInfo(span:, op: "sqrt", interval: iv_at(vals, a))))
+    } else {
+      denom = iv_mul(iv_at(vals, idx), iv_pt(rat_from_int(int_from_zed(2))));
+      match iv_recip(denom, span) { #err(e) -> #err(e), #ok(inv) -> #ok(add_adj(adjs, a, adj, inv)) }
+    },
+    #exp(a) -> #ok(add_adj(adjs, a, adj, iv_at(vals, idx))),
+    #log(a) -> match iv_recip(iv_at(vals, a), span) {
+      #err(e) -> #err(e),
+      #ok(inv) -> #ok(add_adj(adjs, a, adj, inv)),
+    },
+    #sin(a) -> #ok(add_adj(adjs, a, adj, iv_trig(iv_at(vals, a), false))),
+    #cos(a) -> #ok(add_adj(adjs, a, adj, iv_neg(iv_trig(iv_at(vals, a), true)))),
+  }
+}
+
+/// Fast-path overflow check `|pert| > max_finite(carrier)` avoiding big-int limit allocation.
+local exceeds_carrier_max_finite(pert: BoundInterval, carrier: NumericCarrier) -> bool {
+  safe_exp = match carrier { #f16 -> 15, #bf16 -> 127, #f32 -> 127, #f64 -> 1023, _ -> -1 };
+  if safe_exp < 0 { false } else {
+    mag = iv_max_abs(pert);
+    if int_bit_len(mag.num) - int_bit_len(mag.den) < safe_exp { false } else {
+      match carrier_max_finite(carrier) { #none -> false, lim -> ord_to_int(rat_cmp(mag, lim)) > 0 }
+    }
+  }
+}
+
+/// Checks fixed-point and IEEE overflow bounds across all nodes of [dag].
+check_node_bounds(dag: LoweredNumericDag, vals: [BoundInterval], errs: [Rat], adjs: [BoundInterval]) -> #ok
+  | #err(ErrorBoundRefusal) {
+  res = loop i {
+    initial .err: ErrorBoundRefusal | #none = #none;
+    while i < dag.nodes.len && err is #none;
+    match dag.nodes[i] {
+      #outOfBounds -> {
+        break;
+      },
+      node -> {
+        pert = iv_inflate(iv_at(vals, i), err_at(errs, i));
+        match node.carrier {
+          #fixed(f) -> {
+            fb = fixed_bounds(f.int_bits, f.frac_bits, f.signed);
+            if ord_to_int(rat_cmp(pert.lo, fb[0])) < 0 || ord_to_int(rat_cmp(pert.hi, fb[1])) > 0 {
+              req_m = match req_int_bits(pert, f.frac_bits, f.signed) { #none -> 65535, m -> m };
+              fo = EbFixedOverflowInfo(
+                span: dag.span,
+                required_int_bits: req_m,
+                declared_int_bits: f.int_bits,
+                witness: worst_corner(dag, adjs),
+              );
+              err' = #fixedOverflow(fo);
+            };
+          },
+          other -> if exceeds_carrier_max_finite(pert, other) {
+            err' = #singularity(EbSingularityInfo(span: dag.span, op: "overflow", interval: pert));
+          },
+        };
+      },
+    };
+  };
+  match res.err { #none -> #ok, e -> #err(e) }
+}

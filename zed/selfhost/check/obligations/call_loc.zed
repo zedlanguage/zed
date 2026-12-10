@@ -1,0 +1,313 @@
+//! Strictly iterative `O(V + E)` diagnostic-only `callLocation` purity checker (`§1.1(6)`).
+//!
+//! Mirrors: crates/zed-check/src/obligations/call_loc.rs
+
+import syntax.ast.expr_ops.{CallArg};
+
+import check.obligations.call_loc_hash.defaults.{expr_is_tainted, has_annot, peel_annots};
+
+import check.obligations.call_loc_hash.effect.{call_has_diag_effect, classify_local_rhs_callable};
+
+import check.obligations.call_loc_hash.env.{
+  is_diag_push_target,
+  is_primed_loop_push,
+  scoped_env_is_call_loc_sym,
+  scoped_env_is_effectful_callee,
+  scoped_env_is_effective_diag_sink,
+  scoped_env_is_leaking_diag_fn,
+  scoped_env_new,
+  scoped_env_pop_scope,
+  scoped_env_push_scope,
+  scoped_env_set_local_var,
+};
+
+import check.obligations.call_loc_hash.scan.{collect_diag_fn_index};
+
+import check.obligations.call_loc_nested.{
+  CallLocTask,
+  CallLocWalkCtx,
+  UseRole,
+  ctx_record_diag_effect,
+  ctx_record_observation,
+  push_annot_tasks,
+  push_call_arg_task,
+  push_index_keys,
+  seed_param_defaults,
+  untaint_pattern,
+  use_role_allows_diag_sink,
+  use_role_into_value,
+};
+
+import check.obligations.call_loc_walk.{
+  push_iife_call_tasks,
+  step_expr_compound,
+  step_nested_decl,
+  step_stmt,
+};
+
+import check.obligations.model.{CallLocationViolation};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Result of scanning a compilation unit for `callLocation` usage.
+struct CallLocationReport { valid_uses: int, violations: [CallLocationViolation] }
+
+/// Determines the argument [UseRole] when invoking callee [sym] in context [role].
+local sink_arg_role(it: StringInterner, ctx: CallLocWalkCtx, sym: SymId, role: UseRole) -> UseRole {
+  if scoped_env_is_effective_diag_sink(ctx.env, it, sym) {
+    if use_role_allows_diag_sink(role) then #diagnosticSink else use_role_into_value(role)
+  } else { #pureValue }
+}
+
+/// Pushes receiver + args under [arg_role], bracketing `#setDiagRegion` when entering `#diagnosticSink`.
+local push_call_args_in_role(
+  it: StringInterner,
+  ctx0: CallLocWalkCtx,
+  stk0: [CallLocTask],
+  receiver: ExprId | #none,
+  args: [CallArg],
+  arg_role: UseRole,
+) -> (CallLocWalkCtx, [CallLocTask]) {
+  enter_d = arg_role is #diagnosticSink && !ctx0.in_diag_region;
+  s1: [CallLocTask] = if enter_d then stk0.push(#setDiagRegion(false)) else stk0;
+  st = loop i {
+    initial .c = ctx0;
+    initial .s = s1;
+    while i < args.len;
+    match args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      a -> {
+        r = push_call_arg_task(it, c, s, a, arg_role);
+        c' = r[0];
+        s' = r[1];
+      },
+    };
+  };
+  s2: [CallLocTask] = match receiver { #none -> st.s, r -> st.s.push(#expr(r, arg_role)) };
+  (st.c, if enter_d then s2.push(#setDiagRegion(true)) else s2)
+}
+
+/// Steps one expression task in `call_loc`.
+local step_expr(
+  ast: AstArena,
+  it: StringInterner,
+  ctx: CallLocWalkCtx,
+  stk: [CallLocTask],
+  eid: ExprId,
+  role: UseRole,
+) -> (CallLocWalkCtx, [CallLocTask]) {
+  sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+  match arena_expr(ast, eid) {
+    #name(sym) -> if scoped_env_is_call_loc_sym(ctx.env, it, sym)
+      || scoped_env_is_leaking_diag_fn(ctx.env, sym) && !use_role_allows_diag_sink(role) {
+      (ctx_record_observation(ctx, sp, role), stk)
+    } else { (ctx, stk) },
+    #binary(b) -> {
+      is_cmp = b.op is #eq || b.op is #ne || b.op is #lt || b.op is #le || b.op is #gt || b.op is #ge;
+      cr: UseRole = if is_cmp { #comparison } else if role is #diagnosticSink { #diagnosticSink } else {
+        #pureValue
+      };
+      (ctx, stk.push(#expr(b.rhs, cr)).push(#expr(b.lhs, cr)))
+    },
+    #infixCall(ic) -> {
+      c1 = if ctx.in_diag_region && scoped_env_is_effectful_callee(ctx.env, it, ic.op, false) {
+        ctx_record_diag_effect(ctx, sp, "effectful call inside `@diagnostic` region")
+      } else { ctx };
+      c2 = if scoped_env_is_leaking_diag_fn(c1.env, ic.op) && !use_role_allows_diag_sink(role) {
+        ctx_record_observation(c1, sp, role)
+      } else { c1 };
+      cr = sink_arg_role(it, c2, ic.op, role);
+      synth = [
+        CallArg(label: #none, value: ic.rhs, span: sp),
+        CallArg(label: #none, value: ic.lhs, span: sp),
+      ];
+      push_call_args_in_role(it, c2, stk, #none, synth, cr)
+    },
+    #call(c) -> match arena_expr(ast, c.callee) {
+      #name(sym) -> {
+        c1 = if ctx.in_diag_region && call_has_diag_effect(ast, it, ctx.env, sym, c.args, false) {
+          ctx_record_diag_effect(ctx, sp, "effectful call inside `@diagnostic` region")
+        } else { ctx };
+        c2 = if scoped_env_is_call_loc_sym(c1.env, it, sym) {
+          ctx_record_observation(c1, sp, use_role_into_value(role))
+        } else if scoped_env_is_leaking_diag_fn(c1.env, sym) && !use_role_allows_diag_sink(role) {
+          ctx_record_observation(c1, sp, role)
+        } else { c1 };
+        ar = sink_arg_role(it, c2, sym, role);
+        push_call_args_in_role(it, c2, stk, #none, c.args, ar)
+      },
+      #lambda(lm) -> push_iife_call_tasks(ast, it, ctx, stk, lm.params, lm.body, c.args, role),
+      _ -> {
+        c1 = if ctx.in_diag_region {
+          ctx_record_diag_effect(ctx, sp, "indirect call with unknown effect inside `@diagnostic` region")
+        } else { ctx };
+        r = push_call_args_in_role(it, c1, stk, #none, c.args, #pureValue);
+        (r[0], r[1].push(#expr(c.callee, #pureValue)))
+      },
+    },
+    #methodCall(mc) -> {
+      c1 = if ctx.in_diag_region && call_has_diag_effect(ast, it, ctx.env, mc.method, mc.args, true) {
+        ctx_record_diag_effect(ctx, sp, "effectful call inside `@diagnostic` region")
+      } else { ctx };
+      c2 = if scoped_env_is_leaking_diag_fn(c1.env, mc.method) && !use_role_allows_diag_sink(role) {
+        ctx_record_observation(c1, sp, role)
+      } else { c1 };
+      ar = sink_arg_role(it, c2, mc.method, role);
+      push_call_args_in_role(it, c2, stk, mc.receiver, mc.args, ar)
+    },
+    #mutMethodCall(mc) -> {
+      c1 = if ctx.in_diag_region {
+        ctx_record_diag_effect(ctx, sp, "non-diagnostic mutating call inside `@diagnostic` region")
+      } else { ctx };
+      push_call_args_in_role(it, c1, stk, mc.receiver, mc.args, #pureValue)
+    },
+    _ -> step_expr_compound(ast, it, ctx, stk, eid, role),
+  }
+}
+
+/// Executes the `callLocation` worklist loop until empty.
+local run_call_loc_walk(
+  ast: AstArena,
+  it: StringInterner,
+  c0: CallLocWalkCtx,
+  stk0: [CallLocTask],
+) -> CallLocWalkCtx = loop {
+  initial .c = c0;
+  initial stk = stk0;
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, task) -> match task {
+      #expr(eid, r) -> {
+        st = step_expr(ast, it, c, rest, eid, r);
+        c' = st[0];
+        stk' = st[1];
+      },
+      #stmt(sid, r) -> {
+        st = step_stmt(ast, it, c, rest, sid, r);
+        c' = st[0];
+        stk' = st[1];
+      },
+      #decl(cd, r) -> {
+        st = step_nested_decl(ast, it, c, rest, cd, r);
+        c' = st[0];
+        stk' = st[1];
+      },
+      #bindLocal(sym, t, imp, unk) -> {
+        stk' = rest;
+        c' = c with { env = scoped_env_set_local_var(c.env, sym, t, imp, unk) };
+      },
+      #bindParamDefault(sym, def, cc, dunk) -> {
+        stk' = rest;
+        t = expr_is_tainted(ast, def, it, c.env.tainted);
+        cl = if cc then classify_local_rhs_callable(ast, it, c.env, def) else (false, dunk);
+        c' = c with { env = scoped_env_set_local_var(c.env, sym, t, cl[0], cl[1]) };
+      },
+      #untaintPat(pid) -> {
+        stk' = rest;
+        c' = untaint_pattern(ast, c, pid);
+      },
+      #enterScope -> {
+        stk' = rest;
+        c' = c with { env = scoped_env_push_scope(c.env) };
+      },
+      #popScope -> {
+        stk' = rest;
+        c' = c with { env = scoped_env_pop_scope(c.env) };
+      },
+      #setDiagRegion(f) -> {
+        stk' = rest;
+        c' = c with { in_diag_region = f };
+      },
+      #setNestedCallable(f) -> {
+        stk' = rest;
+        c' = c with { in_nested_callable = f };
+      },
+      #setDiagLoopDepth(d) -> {
+        stk' = rest;
+        c' = c with { diag_loop_depth = d };
+      },
+      #restoreFlags(d, m, r, n, ld) -> {
+        stk' = rest;
+        c' = c with {
+          in_diagnostic_fn = d,
+          in_memoized = m,
+          in_diag_region = r,
+          in_nested_callable = n,
+          diag_loop_depth = ld,
+        };
+      },
+    },
+  };
+}.c;
+
+/// Checks diagnostic-only `callLocation` discipline across [top_decls] (`O(V + E)`).
+check_call_locations(ast: AstArena, top_decls: [DeclId], it: StringInterner) -> CallLocationReport {
+  idx = collect_diag_fn_index(ast, top_decls, it);
+  res = loop i {
+    initial .valid = 0;
+    initial .viols: [CallLocationViolation] = [];
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    peeled = peel_annots(ast, did);
+    annots = peeled[0];
+    inner = peeled[1];
+    in_memo = has_annot(annots, it, "memoized");
+    is_d = has_annot(annots, it, "diagnostic") || has_annot(annots, it, "log");
+    in_df = is_d || has_annot(annots, it, "law");
+    ctx0 = CallLocWalkCtx(
+      env: scoped_env_new(idx),
+      in_memoized: in_memo,
+      in_diagnostic_fn: in_df,
+      in_diag_region: is_d,
+      in_nested_callable: is_d,
+      diag_loop_depth: 0,
+      valid_uses: 0,
+      violations: [],
+    );
+    ap = push_annot_tasks(it, ctx0, [], annots);
+    sp = match arena_decl_span(ast, inner) { #none -> span_synthetic(), s -> s };
+    seeded: (CallLocWalkCtx, [CallLocTask]) = match arena_decl(ast, inner) {
+      #function(f) -> {
+        rr: UseRole = if ap[0].in_diagnostic_fn then #diagnosticSink else #returnValue;
+        seed_param_defaults(ast, it, ap[0], ap[1].push(#expr(f.body, rr)), f.params)
+      },
+      #method(m) -> {
+        rr: UseRole = if ap[0].in_diagnostic_fn then #diagnosticSink else #returnValue;
+        seed_param_defaults(ast, it, ap[0], ap[1].push(#expr(m.body, rr)), m.params)
+      },
+      #bind(b) -> (ap[0], ap[1].push(#expr(b.value, #pureValue))),
+      #push(p) -> {
+        is_dp = is_diag_push_target(p.target, ap[0].env, it);
+        c1 = if ap[0].in_diagnostic_fn && !is_primed_loop_push(p.target, it) && !is_dp {
+          ctx_record_diag_effect(
+            ap[0],
+            sp,
+            "non-diagnostic external port write inside `@diagnostic` declaration",
+          )
+        } else { ap[0] };
+        (c1, ap[1].push(#expr(p.value, if is_dp then #diagnosticSink else #pureValue)))
+      },
+      #indexedDef(ix) -> (ap[0], push_index_keys(ap[1].push(#expr(ix.value, #pureValue)), ix.keys)),
+      #expr(v) -> (
+        ap[0],
+        ap[1].push(#expr(v, if ap[0].in_diagnostic_fn then #diagnosticSink else #statement)),
+      ),
+      _ -> ap,
+    };
+    fin = run_call_loc_walk(ast, it, seeded[0], seeded[1]);
+    valid' = valid + fin.valid_uses;
+    viols' = viols ++ fin.violations;
+  };
+  CallLocationReport(valid_uses: res.valid, violations: res.viols)
+}

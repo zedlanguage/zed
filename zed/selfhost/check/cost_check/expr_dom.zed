@@ -1,0 +1,397 @@
+//! Sound multi-variable asymptotic (`O`, `o`) and exact (`atMost`) dominance checks.
+//!
+//! Mirrors: crates/zed-check/src/cost_check/expr_dom.rs
+
+import check.cost_check.expr.{
+  CostExpr,
+  CostMonomial,
+  CostTerm,
+  ExpFactor,
+  SizeVar,
+  mono_cmp,
+  mono_is_const,
+  mono_one,
+  size_var_cmp,
+  size_var_eq,
+};
+
+import num.error.{ord_to_int};
+
+import num.int.{int_cmp};
+
+import num.rat.{Rat, rat_cmp, rat_is_positive, rat_one, rat_sub, rat_zero};
+
+/// Looks up the exponent of [v] in sorted `(SizeVar, int)` array [pairs] via binary search.
+local lookup_exp(pairs: [(SizeVar, int)], v: SizeVar) -> int = loop {
+  initial lo = 0;
+  initial hi = pairs.len;
+  initial .found = 0;
+  initial done = false;
+  while lo < hi && !done;
+  mid = lo + (hi - lo) div 2;
+  match pairs[mid] {
+    #outOfBounds -> {
+      done' = true;
+    },
+    p -> {
+      c = size_var_cmp(p[0], v);
+      if c == 0 {
+        found' = p[1];
+        done' = true;
+      } else if c < 0 {
+        lo' = mid + 1;
+      } else {
+        hi' = mid;
+      };
+    },
+  };
+}.found;
+
+/// Filters exponential factors matching [v] in reverse order (highest power first).
+local exps_for_var_rev(exps: [ExpFactor], v: SizeVar) -> [ExpFactor] = loop {
+  initial i = exps.len - 1;
+  initial .acc: [ExpFactor] = [];
+  while i >= 0;
+  match exps[i] {
+    #outOfBounds -> {
+      break;
+    },
+    ef -> if size_var_eq(ef.var, v) {
+      acc' = acc.push(ef);
+    },
+  };
+  i' = i - 1;
+}.acc;
+
+/// Returns `0` = Fail, `1` = Equal, `2` = Strict for variable [v] between [target] and [derived].
+local var_dom(target: CostMonomial, derived: CostMonomial, v: SizeVar) -> int {
+  te = exps_for_var_rev(target.exps, v);
+  de = exps_for_var_rev(derived.exps, v);
+  exp_res = loop i {
+    initial .out = -1;
+    while (i < te.len || i < de.len) && out < 0;
+    if i < te.len && i >= de.len {
+      out' = 2;
+    } else if i >= te.len && i < de.len {
+      out' = 0;
+    } else {
+      match te[i] {
+        #outOfBounds -> {
+          break;
+        },
+        a -> match de[i] {
+          #outOfBounds -> {
+            break;
+          },
+          b -> {
+            c = if a.var_power != b.var_power { if a.var_power > b.var_power then 1 else -1 } else {
+              ord_to_int(int_cmp(a.base, b.base))
+            };
+            if c > 0 {
+              out' = 2;
+            } else if c < 0 {
+              out' = 0;
+            };
+          },
+        },
+      };
+    };
+  }.out;
+  if exp_res >= 0 { exp_res } else {
+    tp = lookup_exp(target.poly, v);
+    dp = lookup_exp(derived.poly, v);
+    if tp > dp { 2 } else if tp < dp { 0 } else {
+      tl = lookup_exp(target.logs, v);
+      dl = lookup_exp(derived.logs, v);
+      if tl > dl then 2 else if tl == dl then 1 else 0
+    }
+  }
+}
+
+/// Multi-variable Big-O dominance `derived = O(target)` on one monomial pair.
+monomial_big_o_dominates(target: CostMonomial, derived: CostMonomial) -> bool {
+  p_ok = loop i {
+    initial .ok = true;
+    while i < derived.poly.len && ok;
+    match derived.poly[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> if var_dom(target, derived, p[0]) == 0 {
+        ok' = false;
+      },
+    };
+  }.ok;
+  l_ok = p_ok
+    && loop i {
+      initial .ok = true;
+      while i < derived.logs.len && ok;
+      match derived.logs[i] {
+        #outOfBounds -> {
+          break;
+        },
+        p -> if var_dom(target, derived, p[0]) == 0 {
+          ok' = false;
+        },
+      };
+    }.ok;
+  l_ok
+    && loop i {
+      initial .ok = true;
+      while i < derived.exps.len && ok;
+      match derived.exps[i] {
+        #outOfBounds -> {
+          break;
+        },
+        ef -> if var_dom(target, derived, ef.var) == 0 {
+          ok' = false;
+        },
+      };
+    }.ok
+}
+
+/// Multi-variable strict Little-o dominance `derived = o(target)` on one monomial pair.
+monomial_little_o_dominates(target: CostMonomial, derived: CostMonomial) -> bool {
+  if mono_is_const(derived) { !mono_is_const(target) } else {
+    r1 = loop i {
+      initial .ok = true;
+      initial .strict = false;
+      while i < derived.poly.len && ok;
+      match derived.poly[i] {
+        #outOfBounds -> {
+          break;
+        },
+        p -> {
+          vd = var_dom(target, derived, p[0]);
+          if vd == 0 {
+            ok' = false;
+          } else if vd == 2 {
+            strict' = true;
+          };
+        },
+      };
+    };
+    r2 = loop i {
+      initial .ok = r1.ok;
+      initial .strict = r1.strict;
+      while i < derived.logs.len && ok;
+      match derived.logs[i] {
+        #outOfBounds -> {
+          break;
+        },
+        p -> {
+          vd = var_dom(target, derived, p[0]);
+          if vd == 0 {
+            ok' = false;
+          } else if vd == 2 {
+            strict' = true;
+          };
+        },
+      };
+    };
+    r3 = loop i {
+      initial .ok = r2.ok;
+      initial .strict = r2.strict;
+      while i < derived.exps.len && ok;
+      match derived.exps[i] {
+        #outOfBounds -> {
+          break;
+        },
+        ef -> {
+          vd = var_dom(target, derived, ef.var);
+          if vd == 0 {
+            ok' = false;
+          } else if vd == 2 {
+            strict' = true;
+          };
+        },
+      };
+    };
+    r3.ok && r3.strict
+  }
+}
+
+/// Checks `derived = O(target)`.
+big_o_dominates(target: CostExpr, derived: CostExpr) -> bool = match target {
+  #unbounded -> true,
+  #sum(ts) -> match derived {
+    #unbounded -> false,
+    #sum(ds) -> ds.len == 0
+      || ts.len > 0
+        && loop i {
+          initial .ok = true;
+          while i < ds.len && ok;
+          match ds[i] {
+            #outOfBounds -> {
+              break;
+            },
+            d -> {
+              covered = loop j {
+                initial .found = false;
+                while j < ts.len && !found;
+                match ts[j] {
+                  #outOfBounds -> {
+                    break;
+                  },
+                  t -> if monomial_big_o_dominates(t.monomial, d.monomial) {
+                    found' = true;
+                  },
+                };
+              }.found;
+              if !covered {
+                ok' = false;
+              };
+            },
+          };
+        }.ok,
+  },
+};
+
+/// Checks `derived = o(target)`.
+little_o_dominates(target: CostExpr, derived: CostExpr) -> bool = match derived {
+  #unbounded -> false,
+  #sum(ds) -> match target {
+    #unbounded -> true,
+    #sum(ts) -> ts.len > 0
+      && (ds.len == 0
+        || loop i {
+          initial .ok = true;
+          while i < ds.len && ok;
+          match ds[i] {
+            #outOfBounds -> {
+              break;
+            },
+            d -> {
+              covered = loop j {
+                initial .found = false;
+                while j < ts.len && !found;
+                match ts[j] {
+                  #outOfBounds -> {
+                    break;
+                  },
+                  t -> if monomial_little_o_dominates(t.monomial, d.monomial) {
+                    found' = true;
+                  },
+                };
+              }.found;
+              if !covered {
+                ok' = false;
+              };
+            },
+          };
+        }.ok),
+  },
+};
+
+/// Checks whether pure polynomial monomial [sm] dominates [dm] with matching variable set.
+local poly_same_vars_ge(sm: CostMonomial, dm: CostMonomial) -> bool {
+  if sm.logs.len != 0 || sm.exps.len != 0 || sm.poly.len != dm.poly.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < sm.poly.len && ok;
+      ph = sm.poly[i] else #outOfBounds -> (#param(0), 0);
+      pl = dm.poly[i] else #outOfBounds -> (#param(0), 0);
+      if !size_var_eq(ph[0], pl[0]) || ph[1] < pl[1] {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Discharges polynomial deficits against higher-degree same-variable polynomial surpluses.
+local discharge_poly_deficits(
+  surplus: [(CostMonomial, Rat)],
+  deficits: [(CostMonomial, Rat)],
+) -> bool = loop i {
+  initial .surp = surplus;
+  initial .ok = true;
+  while i < deficits.len && ok;
+  match deficits[i] {
+    #outOfBounds -> {
+      break;
+    },
+    def -> {
+      dm = def[0];
+      if dm.poly.len == 0 || dm.logs.len != 0 || dm.exps.len != 0 {
+        ok' = false;
+      } else {
+        st = loop j {
+          initial .s = surp;
+          initial .need = def[1];
+          while j < s.len && rat_is_positive(need);
+          match s[j] {
+            #outOfBounds -> {
+              break;
+            },
+            row -> if rat_is_positive(row[1]) && poly_same_vars_ge(row[0], dm) {
+              if ord_to_int(rat_cmp(row[1], need)) >= 0 {
+                rem = rat_sub(row[1], need);
+                s' = s.set(j, (row[0], rem)) else #outOfBounds -> [];
+                need' = rat_zero();
+              } else {
+                need' = rat_sub(need, row[1]);
+                s' = s.set(j, (row[0], rat_zero())) else #outOfBounds -> [];
+              };
+            },
+          };
+        };
+        surp' = st.s;
+        if rat_is_positive(st.need) {
+          ok' = false;
+        };
+      };
+    },
+  };
+}.ok;
+
+/// Checks exact `target - derived >= 0` over non-negative integer size assignments.
+at_most_dominates(target: CostExpr, derived: CostExpr) -> bool = match target {
+  #unbounded -> true,
+  #sum(ts) -> match derived {
+    #unbounded -> false,
+    #sum(ds) -> {
+      def_t = CostTerm(coeff: rat_one(), monomial: mono_one());
+      split = loop {
+        initial .i = 0;
+        initial .j = 0;
+        initial .surp: [(CostMonomial, Rat)] = [];
+        initial .defs: [(CostMonomial, Rat)] = [];
+        while i < ts.len && j < ds.len;
+        ti = ts[i] else #outOfBounds -> def_t;
+        dj = ds[j] else #outOfBounds -> def_t;
+        c = mono_cmp(dj.monomial, ti.monomial);
+        if c < 0 {
+          surp' = surp.push((ti.monomial, ti.coeff));
+          i' = i + 1;
+        } else if c > 0 {
+          defs' = defs.push((dj.monomial, dj.coeff));
+          j' = j + 1;
+        } else {
+          rc = ord_to_int(rat_cmp(ti.coeff, dj.coeff));
+          if rc > 0 {
+            surp' = surp.push((ti.monomial, rat_sub(ti.coeff, dj.coeff)));
+          } else if rc < 0 {
+            defs' = defs.push((dj.monomial, rat_sub(dj.coeff, ti.coeff)));
+          };
+          i' = i + 1;
+          j' = j + 1;
+        };
+      };
+      s2 = loop {
+        initial k = split.i;
+        initial .acc = split.surp;
+        while k < ts.len;
+        acc' = match ts[k] { #outOfBounds -> acc, t -> acc.push((t.monomial, t.coeff)) };
+        k' = k + 1;
+      }.acc;
+      d2 = loop {
+        initial k = split.j;
+        initial .acc = split.defs;
+        while k < ds.len;
+        acc' = match ds[k] { #outOfBounds -> acc, d -> acc.push((d.monomial, d.coeff)) };
+        k' = k + 1;
+      }.acc;
+      discharge_poly_deficits(s2, d2)
+    },
+  },
+};

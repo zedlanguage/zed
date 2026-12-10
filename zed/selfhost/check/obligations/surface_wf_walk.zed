@@ -1,0 +1,240 @@
+//! Exhaustive iterative AST child traversal helpers for proposition well-formedness checking.
+//!
+//! Mirrors: crates/zed-check/src/obligations/surface_wf_walk.rs
+
+import syntax.ast.gen_keys.{IndexKey};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Path-sensitive proposition well-formedness frame.
+struct WfFrame {
+  id: ExprId,
+  handled_atoms: Map(Utf8String, bool),
+  nonzero_vars: Map(int, bool),
+  catch_all: bool,
+  dead_guard: bool,
+}
+
+/// Clones [frame] targeting child expression [id].
+wf_with_id(frame: WfFrame, id: ExprId) -> WfFrame = frame with { id = id };
+
+/// Pushes index-key expressions wrapped in [frame] onto [stack].
+local push_wf_keys(keys: [IndexKey], frame: WfFrame, stack: [WfFrame]) -> [WfFrame] = loop i {
+  initial .s = stack;
+  while i < keys.len;
+  match keys[i] {
+    #outOfBounds -> {
+      break;
+    },
+    #bound(kb) -> {
+      s' = s.push(wf_with_id(frame, kb.iter));
+    },
+    #expr(ke) -> {
+      s' = s.push(wf_with_id(frame, ke.expr));
+    },
+  };
+}.s;
+
+/// Pushes child expressions of nested declaration [raw_did] onto [stack].
+local push_wf_decl(ast: AstArena, raw_did: DeclId, frame: WfFrame, stack: [WfFrame]) -> [WfFrame] {
+  did = loop {
+    initial .c = raw_did;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, c) {
+      #annotated(a) -> {
+        c' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.c;
+  match arena_decl(ast, did) {
+    #bind(b) -> stack.push(wf_with_id(frame, b.value)),
+    #push(p) -> stack.push(wf_with_id(frame, p.value)),
+    #function(f) -> stack.push(wf_with_id(frame, f.body)),
+    #method(m) -> stack.push(wf_with_id(frame, m.body)),
+    #indexedDef(ix) -> stack.push(wf_with_id(frame, ix.value)),
+    _ -> stack,
+  }
+}
+
+/// Pushes child expressions of statement [sid] wrapped in [frame] onto [stack].
+local push_wf_stmt(
+  ast: AstArena,
+  sid: StmtId,
+  frame: WfFrame,
+  stack: [WfFrame],
+) -> [WfFrame] = match arena_stmt(ast, sid) {
+  #expr(e) -> stack.push(wf_with_id(frame, e)),
+  #bind(b) -> stack.push(wf_with_id(frame, b.value)),
+  #while(e) -> stack.push(wf_with_id(frame, e)),
+  #until(e) -> stack.push(wf_with_id(frame, e)),
+  #initial(ini) -> {
+    s1 = stack.push(wf_with_id(frame, ini.value));
+    match ini.target {
+      #frameBoundary(fb) -> push_wf_keys(fb.keys, frame, s1),
+      #indexed(ix) -> push_wf_keys(ix.keys, frame, s1),
+      _ -> s1,
+    }
+  },
+  #return(es) -> loop i {
+    initial .s = stack;
+    while i < es.len;
+    s' = s.push(wf_with_id(frame, es[i] else #outOfBounds -> -1));
+  }.s,
+  #push(p) -> loop i {
+    initial .s = stack.push(wf_with_id(frame, p.value));
+    while i < p.target.keys.len;
+    s' = s.push(wf_with_id(frame, p.target.keys[i] else #outOfBounds -> -1));
+  }.s,
+  #indexedDef(ix) -> {
+    s1 = push_wf_keys(ix.keys, frame, stack.push(wf_with_id(frame, ix.value)));
+    loop i {
+      initial .s = s1;
+      while i < ix.boundaries.len;
+      match ix.boundaries[i] {
+        #outOfBounds -> {
+          break;
+        },
+        b -> {
+          s' = push_wf_keys(b.keys, frame, s.push(wf_with_id(frame, b.value)));
+        },
+      };
+    }.s
+  },
+  #decl(did) -> push_wf_decl(ast, did, frame, stack),
+  _ -> stack,
+};
+
+/// Pushes list of expression IDs wrapped in [frame] onto [stack].
+local push_wf_expr_list(es: [ExprId], frame: WfFrame, stack: [WfFrame]) -> [WfFrame] = loop i {
+  initial .s = stack;
+  while i < es.len;
+  s' = s.push(wf_with_id(frame, es[i] else #outOfBounds -> -1));
+}.s;
+
+/// Pushes compound/block/comprehension children of [eid] onto [stack].
+local push_wf_children_more(
+  ast: AstArena,
+  eid: ExprId,
+  frame: WfFrame,
+  stack: [WfFrame],
+) -> [WfFrame] = match arena_expr(ast, eid) {
+  #record(fs) -> loop i {
+    initial .s = stack;
+    while i < fs.len;
+    s' = match fs[i] {
+      #outOfBounds -> s,
+      f -> match f.value { #none -> s, v -> s.push(wf_with_id(frame, v)) },
+    };
+  }.s,
+  #display(d) -> match d {
+    #empty -> stack,
+    #set(es) -> push_wf_expr_list(es, frame, stack),
+    #map(ps) -> loop i {
+      initial .s = stack;
+      while i < ps.len;
+      match ps[i] {
+        #outOfBounds -> {
+          break;
+        },
+        kv -> {
+          s' = s.push(wf_with_id(frame, kv[1])).push(wf_with_id(frame, kv[0]));
+        },
+      };
+    }.s,
+  },
+  #stringInterp(si) -> loop i {
+    initial .s = stack;
+    while i < si.parts.len;
+    s' = match si.parts[i] { #outOfBounds -> s, #literal(_) -> s, #hole(e) -> s.push(wf_with_id(frame, e)) };
+  }.s,
+  #lambda(lm) -> loop i {
+    initial .s = stack.push(wf_with_id(frame, lm.body));
+    while i < lm.params.len;
+    s' = match lm.params[i] {
+      #outOfBounds -> s,
+      p -> match p.default { #none -> s, d -> s.push(wf_with_id(frame, d)) },
+    };
+  }.s,
+  #for(fe) -> {
+    s1 = stack.push(wf_with_id(frame, fe.body));
+    s2 = match fe.guard { #none -> s1, g -> s1.push(wf_with_id(frame, g)) };
+    loop i {
+      initial .s = s2;
+      while i < fe.gens.len;
+      s' = match fe.gens[i] { #outOfBounds -> s, g -> s.push(wf_with_id(frame, g.iter)) };
+    }.s
+  },
+  #block(bl) -> {
+    s1 = match bl.tail { #none -> stack, t -> stack.push(wf_with_id(frame, t)) };
+    loop {
+      initial i = bl.stmts.len - 1;
+      initial .s = s1;
+      while i >= 0;
+      s' = push_wf_stmt(ast, bl.stmts[i] else #outOfBounds -> -1, frame, s);
+      i' = i - 1;
+    }.s
+  },
+  #parBool(pb) -> push_wf_expr_list(pb.operands, frame, stack),
+  #tuple(xs) -> push_wf_expr_list(xs, frame, stack),
+  #array(xs) -> push_wf_expr_list(xs, frame, stack),
+  _ -> stack,
+};
+
+/// Pushes child expressions of [eid] onto [stack] wrapped in [frame].
+push_wf_children(
+  ast: AstArena,
+  eid: ExprId,
+  frame: WfFrame,
+  stack: [WfFrame],
+) -> [WfFrame] = match arena_expr(ast, eid) {
+  #unary(u) -> stack.push(wf_with_id(frame, u.operand)),
+  #annotated(ae) -> stack.push(wf_with_id(frame, ae.expr)),
+  #is(ie) -> stack.push(wf_with_id(frame, ie.expr)),
+  #field(f) -> stack.push(wf_with_id(frame, f.receiver)),
+  #safeField(f) -> stack.push(wf_with_id(frame, f.receiver)),
+  #readFacet(rf) -> stack.push(wf_with_id(frame, rf.receiver)),
+  #loop(lp) -> stack.push(wf_with_id(frame, lp.body)),
+  #index(ix) -> stack.push(wf_with_id(frame, ix.index)).push(wf_with_id(frame, ix.receiver)),
+  #infixCall(ic) -> stack.push(wf_with_id(frame, ic.rhs)).push(wf_with_id(frame, ic.lhs)),
+  #range(r) -> {
+    s1 = match r.end { #none -> stack, e -> stack.push(wf_with_id(frame, e)) };
+    s1.push(wf_with_id(frame, r.start))
+  },
+  #call(c) -> {
+    s1 = loop i {
+      initial .s = stack;
+      while i < c.args.len;
+      s' = match c.args[i] {
+        #outOfBounds -> s,
+        a -> match a.value { #none -> s, v -> s.push(wf_with_id(frame, v)) },
+      };
+    }.s;
+    s1.push(wf_with_id(frame, c.callee))
+  },
+  #withFacet(wf) -> {
+    s1 = loop i {
+      initial .s = stack;
+      while i < wf.args.len;
+      s' = match wf.args[i] {
+        #outOfBounds -> s,
+        a -> match a.value { #none -> s, v -> s.push(wf_with_id(frame, v)) },
+      };
+    }.s;
+    s1.push(wf_with_id(frame, wf.base))
+  },
+  #with(w) -> {
+    s1 = loop i {
+      initial .s = stack;
+      while i < w.updates.len;
+      s' = match w.updates[i] { #outOfBounds -> s, u -> s.push(wf_with_id(frame, u.value)) };
+    }.s;
+    s1.push(wf_with_id(frame, w.base))
+  },
+  _ -> push_wf_children_more(ast, eid, frame, stack),
+};

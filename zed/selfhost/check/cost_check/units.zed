@@ -1,0 +1,215 @@
+//! Lossless information-unit rescaling (`@stack`/`@preallocated`), time-unit detection, and expr rendering.
+//!
+//! Mirrors: crates/zed-check/src/cost_check/units.rs
+
+import check.cost_check.diag.{CostMemContractInfo, CostRefusal};
+
+import check.descent.annots.{const_eval_int};
+
+import diag.text_util.{str_slice_bytes};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_stmt};
+
+import syntax.ast.expr_ops.{bin_op_as_str};
+
+import syntax.ast.ids.{ExprId};
+
+/// Returns `true` iff [u] is a wall-clock time unit forbidden inside `@cost(...)`.
+local is_time_unit(u: Utf8String) -> bool = u == "ns"
+  || u == "us"
+  || u == "ms"
+  || u == "s"
+  || u == "sec"
+  || u == "min"
+  || u == "h"
+  || u == "hr";
+
+/// Extracts an unquoted string literal from expression [eid].
+extract_str_lit(ast: AstArena, it: StringInterner, eid: ExprId) -> Utf8String | #none = match arena_expr(
+  ast,
+  eid,
+) {
+  #string(sym) -> match interner_resolve(it, sym) {
+    #none -> #none,
+    raw -> {
+      n = raw.byte_len;
+      if n >= 2
+        && (raw.byte_at(0) else #outOfBounds -> 0) == 34
+        && (raw.byte_at(n - 1) else #outOfBounds -> 0) == 34 { str_slice_bytes(raw, 1, n - 1) } else { raw }
+    },
+  },
+  _ -> #none,
+};
+
+/// Checks iteratively whether [root] contains any `with units("<time>")` subexpression.
+detect_time_unit(ast: AstArena, it: StringInterner, root: ExprId) -> (Utf8String, Span) | #none = loop {
+  initial stk: [ExprId] = [root];
+  initial .found: (Utf8String, Span) | #none = #none;
+  while stk.len > 0 && found is #none;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, eid) -> match arena_expr(ast, eid) {
+      #withFacet(wf) -> {
+        fn_s = match interner_resolve(it, wf.facet) { #none -> "", s -> s };
+        hit: Utf8String | #none = if fn_s == "units" {
+          match wf.args[0] {
+            #outOfBounds -> #none,
+            a0 -> match a0.value {
+              #none -> #none,
+              ue -> match extract_str_lit(ast, it, ue) {
+                #none -> #none,
+                us -> if is_time_unit(us) then us else #none,
+              },
+            },
+          }
+        } else { #none };
+        match hit {
+          #none -> {
+            s1 = rest.push(wf.base);
+            stk' = loop i {
+              initial .s = s1;
+              while i < wf.args.len;
+              s' = match wf.args[i] { #outOfBounds -> s, a -> match a.value { #none -> s, v -> s.push(v) } };
+            }.s;
+          },
+          us -> {
+            sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+            found' = (us, sp);
+            stk' = rest;
+          },
+        };
+      },
+      #unary(u) -> {
+        stk' = rest.push(u.operand);
+      },
+      #binary(b) -> {
+        stk' = rest.push(b.rhs).push(b.lhs);
+      },
+      #call(c) -> {
+        s1 = rest.push(c.callee);
+        stk' = loop i {
+          initial .s = s1;
+          while i < c.args.len;
+          s' = match c.args[i] { #outOfBounds -> s, a -> match a.value { #none -> s, v -> s.push(v) } };
+        }.s;
+      },
+      #block(b) -> {
+        s1 = match b.tail { #none -> rest, t -> rest.push(t) };
+        stk' = loop i {
+          initial .s = s1;
+          while i < b.stmts.len;
+          sid = b.stmts[i] else #outOfBounds -> -1;
+          s' = match arena_stmt(ast, sid) { #bind(sb) -> s.push(sb.value), _ -> s };
+        }.s;
+      },
+      _ -> {
+        stk' = rest;
+      },
+    },
+  };
+}.found;
+
+/// Returns `(num, den)` byte multiplier for lossless information unit [unit_s], or `#none`.
+local info_unit_bytes_ratio(unit_s: Utf8String) -> (int, int) | #none {
+  if unit_s == "B" || unit_s == "byte" || unit_s == "bytes" { (1, 1) } else if unit_s == "KB"
+    || unit_s == "kB" { (1000, 1) } else if unit_s == "KiB" { (1024, 1) } else if unit_s == "MB" {
+    (1000000, 1)
+  } else if unit_s == "MiB" { (1048576, 1) } else if unit_s == "GB" { (1000000000, 1) } else if unit_s
+    == "GiB" { (1073741824, 1) } else if unit_s == "bit" || unit_s == "b" { (1, 8) } else if unit_s == "Kbit"
+    || unit_s == "kbit" { (125, 1) } else if unit_s == "Kibit" { (128, 1) } else if unit_s == "Mbit" {
+    (125000, 1)
+  } else if unit_s == "Mibit" { (131072, 1) } else if unit_s == "Gbit" { (125000000, 1) } else if unit_s
+    == "Gibit" { (134217728, 1) } else { #none }
+}
+
+/// Evaluates a lossless byte-count expression for `@stack(bytes: ...)` / `@preallocated(bytes: ...)`.
+parse_exact_byte_bound(
+  ast: AstArena,
+  it: StringInterner,
+  eid: ExprId,
+  contract: Utf8String,
+  span: Span,
+) -> #ok(int) | #err(CostRefusal) {
+  match arena_expr(ast, eid) {
+    #withFacet(wf) -> if match interner_resolve(it, wf.facet) { "units" -> true, _ -> false } {
+      u_opt = match wf.args[0] {
+        #outOfBounds -> #none,
+        a0 -> match a0.value { #none -> #none, ue -> extract_str_lit(ast, it, ue) },
+      };
+      match u_opt {
+        #none -> #err(#memoryContract(CostMemContractInfo(span:, contract:, detail: "missing unit literal"))),
+        unit_s -> match info_unit_bytes_ratio(unit_s) {
+          #none -> {
+            det = "unknown or non-information unit `" ++ unit_s ++ "` in byte bound";
+            #err(#memoryContract(CostMemContractInfo(span:, contract:, detail: det)))
+          },
+          ratio -> match const_eval_int(ast, it, wf.base) {
+            #none -> {
+              det = "byte bound must be a compile-time non-negative constant";
+              #err(#memoryContract(CostMemContractInfo(span:, contract:, detail: det)))
+            },
+            v -> if v < 0 {
+              det = "byte bound must be non-negative";
+              #err(#memoryContract(CostMemContractInfo(span:, contract:, detail: det)))
+            } else {
+              num = v * ratio[0];
+              den = ratio[1];
+              if num mod den != 0 {
+                det = "lossy bit-to-byte conversion for unit `" ++ unit_s ++ "`";
+                #err(#memoryContract(CostMemContractInfo(span:, contract:, detail: det)))
+              } else { #ok(num div den else #divByZero -> 0) }
+            },
+          },
+        },
+      }
+    } else {
+      match const_eval_int(ast, it, eid) {
+        #none -> #err(
+          #memoryContract(CostMemContractInfo(span:, contract:, detail: "byte bound must be constant")),
+        ),
+        v -> if v < 0 {
+          #err(#memoryContract(CostMemContractInfo(span:, contract:, detail: "byte bound must be >= 0")))
+        } else { #ok(v) },
+      }
+    },
+    _ -> match const_eval_int(ast, it, eid) {
+      #none -> #err(
+        #memoryContract(CostMemContractInfo(span:, contract:, detail: "byte bound must be constant")),
+      ),
+      v -> if v < 0 {
+        #err(#memoryContract(CostMemContractInfo(span:, contract:, detail: "byte bound must be >= 0")))
+      } else { #ok(v) },
+    },
+  }
+}
+
+/// Renders a brief surface representation of [eid] for `@cost` repair suggestions.
+render_expr_brief(ast: AstArena, it: StringInterner, eid: ExprId) -> Utf8String = match arena_expr(ast, eid) {
+  #int(s) -> match interner_resolve(it, s) { #none -> "0", t -> t },
+  #name(s) -> match interner_resolve(it, s) { #none -> "_", t -> t },
+  #atom(s) -> "#" ++ match interner_resolve(it, s) { #none -> "atom", t -> t },
+  #binary(b) -> {
+    l = match arena_expr(ast, b.lhs) {
+      #name(s) -> match interner_resolve(it, s) { #none -> "_", t -> t },
+      #int(s) -> match interner_resolve(it, s) { #none -> "0", t -> t },
+      _ -> "expr",
+    };
+    r = match arena_expr(ast, b.rhs) {
+      #name(s) -> match interner_resolve(it, s) { #none -> "_", t -> t },
+      #int(s) -> match interner_resolve(it, s) { #none -> "0", t -> t },
+      _ -> "expr",
+    };
+    l ++ " " ++ bin_op_as_str(b.op) ++ " " ++ r
+  },
+  #call(c) -> match arena_expr(ast, c.callee) {
+    #name(s) -> match interner_resolve(it, s) { #none -> "f", t -> t } ++ "(...)",
+    _ -> "call(...)",
+  },
+  _ -> "expr",
+};

@@ -1,0 +1,336 @@
+//! Permanent diagnostic codes, [CostRefusal] payloads, and contract validation for `check.cost_check`.
+//!
+//! Mirrors: crates/zed-check/src/cost_check/diag.rs
+
+import check.cost_check.expr.{
+  CostExpr,
+  cost_eval_const_u64,
+  cost_exceeds_n_log_n,
+  cost_is_unbounded,
+  cost_is_zero,
+};
+
+import check.cost_check.expr_dom.{at_most_dominates, big_o_dominates, little_o_dominates};
+
+import check.cost_check.expr_ops.{to_zir_cost_hint};
+
+import diag.model.{DiagDoc, diag_error, diag_warning, diag_with_repair};
+
+import diag.repair.{repair_single};
+
+import diag.text_util.{diag_int_dec, str_trim};
+
+import span.types.{Span};
+
+import zir.facts.{CostHint};
+
+/// Bare `@cost(expr)` without `O(...)`, `o(...)`, or `atMost(...)` wrapper.
+E_COST_BARE_EXPR = "E_COST_BARE_EXPR";
+
+/// Lower-bound `Omega(...)` or tight-bound `Theta(...)` refused in `@cost(...)`.
+E_COST_LOWER_BOUND = "E_COST_LOWER_BOUND";
+
+/// `@cost(#unbounded)` refused under `@cost(#required);` or explicit bound check.
+E_COST_UNBOUNDED_CLAIM = "E_COST_UNBOUNDED_CLAIM";
+
+/// Wall-clock time unit inside `@cost(...)` (repaired to `@timeout(...)`).
+E_COST_TIME_UNIT = "E_COST_TIME_UNIT";
+
+/// Function (including `main`) missing `@cost(...)` under unit-level `@cost(#required);`.
+E_COST_REQUIRED_MISSING = "E_COST_REQUIRED_MISSING";
+
+/// Super-linearithmic cost (`> O(n log n)`) without `reason: "..."` under `@cost(#required);`.
+E_COST_REASON_REQUIRED = "E_COST_REASON_REQUIRED";
+
+/// Derived work or depth exceeds the declared `@cost` claim.
+E_COST_CLAIM_EXCEEDED = "E_COST_CLAIM_EXCEEDED";
+
+/// `@noalloc`, `@preallocated`, `@fused`, or `@stack` contract violated.
+E_COST_MEMORY_CONTRACT = "E_COST_MEMORY_CONTRACT";
+
+/// Malformed `@cost` / memory annotation syntax or unsupported size variable.
+E_COST_INVALID_ANNOT = "E_COST_INVALID_ANNOT";
+
+/// Structurally invalid `@equivalent(...)` dispatch switch.
+E_EQUIV_INVALID = "E_EQUIV_INVALID";
+
+/// Non-strict warning when `@equivalent` omits `inputs:` generator.
+W_EQUIV_MISSING_INPUTS = "W_EQUIV_MISSING_INPUTS";
+
+/// Relation kind in a `@cost(...)` claim (`design/04-06 §6.1`).
+type CostClaimKind = #bigO | #littleO | #atMost;
+
+/// Declared work or depth bound claim.
+struct CostClaim { kind: CostClaimKind, bound: CostExpr }
+
+/// Declared memory and pipeline-fusion contract on one function.
+struct MemoryContract {
+  noalloc: bool,
+  preallocated_bytes: int | #none,
+  fused: bool,
+  stack_bytes_limit: int | #none,
+}
+
+/// Default empty [MemoryContract].
+memory_contract_default() -> MemoryContract = MemoryContract(
+  noalloc: false,
+  preallocated_bytes: #none,
+  fused: false,
+  stack_bytes_limit: #none,
+);
+
+/// Parsed cost and memory claims attached to one function declaration.
+struct ParsedFnCostClaims {
+  cost_span: Span | #none,
+  work_claim: CostClaim | #none,
+  depth_claim: CostClaim | #none,
+  super_linearithmic_reason: Utf8String | #none,
+  memory_contract: MemoryContract,
+  has_work_claim_error: bool,
+}
+
+/// Default empty [ParsedFnCostClaims].
+parsed_fn_cost_claims_default() -> ParsedFnCostClaims = ParsedFnCostClaims(
+  cost_span: #none,
+  work_claim: #none,
+  depth_claim: #none,
+  super_linearithmic_reason: #none,
+  memory_contract: memory_contract_default(),
+  has_work_claim_error: false,
+);
+
+/// Derived cost, depth, and memory facet summary for one checked function.
+struct CostFacetSummary {
+  cost: CostExpr,
+  depth: CostExpr,
+  cost_with_multipliers: CostExpr,
+  depth_with_multipliers: CostExpr,
+  work_lb: CostExpr,
+  alloc_bytes_ub: CostExpr,
+  stack_bytes_ub: int,
+  fused: bool,
+  preallocated_bytes: int | #none,
+}
+
+/// Projects [facets] to a ZIR [CostHint] `#workSpan` for `EdgeFact.cost` publication.
+cost_facets_zir_hint(facets: CostFacetSummary) -> CostHint = to_zir_cost_hint(
+  facets.work_lb,
+  facets.cost_with_multipliers,
+  facets.depth_with_multipliers,
+  facets.alloc_bytes_ub,
+);
+
+/// Payload for `#bareCostExpr`.
+struct CostBareInfo { span: Span, rendered: Utf8String, repair_wrapped: Utf8String }
+
+/// Payload for `#lowerBoundRefused`.
+struct CostLowerBoundInfo { span: Span, found: Utf8String, repair_big_o: Utf8String }
+
+/// Payload for `#timeUnitInCost`.
+struct CostTimeUnitInfo { span: Span, unit: Utf8String, repair_timeout: Utf8String }
+
+/// Payload for `#requiredMissing` and `#reasonRequired`.
+struct CostFnInfo { span: Span, fn_name: Utf8String }
+
+/// Payload for `#claimExceeded`.
+struct CostClaimExceededInfo { span: Span, fn_name: Utf8String, axis: Utf8String }
+
+/// Payload for `#memoryContract`.
+struct CostMemContractInfo { span: Span, contract: Utf8String, detail: Utf8String }
+
+/// Payload for `#invalidAnnot` and `#equivalentInvalid`.
+struct CostDetailInfo { span: Span, detail: Utf8String }
+
+/// Structured cost-plan diagnostic refusal or warning.
+type CostRefusal = #bareCostExpr(CostBareInfo)
+  | #lowerBoundRefused(CostLowerBoundInfo)
+  | #unboundedClaim(Span)
+  | #timeUnitInCost(CostTimeUnitInfo)
+  | #requiredMissing(CostFnInfo)
+  | #reasonRequired(CostFnInfo)
+  | #claimExceeded(CostClaimExceededInfo)
+  | #memoryContract(CostMemContractInfo)
+  | #invalidAnnot(CostDetailInfo)
+  | #equivalentInvalid(CostDetailInfo)
+  | #equivalentMissingInputsWarning(Span);
+
+/// Returns the permanent diagnostic code for [r].
+cost_refusal_code(r: CostRefusal) -> Utf8String = match r {
+  #bareCostExpr(_) -> E_COST_BARE_EXPR,
+  #lowerBoundRefused(_) -> E_COST_LOWER_BOUND,
+  #unboundedClaim(_) -> E_COST_UNBOUNDED_CLAIM,
+  #timeUnitInCost(_) -> E_COST_TIME_UNIT,
+  #requiredMissing(_) -> E_COST_REQUIRED_MISSING,
+  #reasonRequired(_) -> E_COST_REASON_REQUIRED,
+  #claimExceeded(_) -> E_COST_CLAIM_EXCEEDED,
+  #memoryContract(_) -> E_COST_MEMORY_CONTRACT,
+  #invalidAnnot(_) -> E_COST_INVALID_ANNOT,
+  #equivalentInvalid(_) -> E_EQUIV_INVALID,
+  #equivalentMissingInputsWarning(_) -> W_EQUIV_MISSING_INPUTS,
+};
+
+/// Returns `true` iff [r] is a warning rather than a hard error.
+cost_refusal_is_warning(r: CostRefusal) -> bool = match r {
+  #equivalentMissingInputsWarning(_) -> true,
+  _ -> false,
+};
+
+/// Converts [r] into a structured [DiagDoc] with machine-applicable repairs.
+cost_refusal_to_diag(r: CostRefusal) -> DiagDoc = match r {
+  #bareCostExpr(bi) -> {
+    msg = "`@cost(" ++ bi.rendered ++ ")` requires an explicit `O(...)`, `o(...)`, or `atMost(...)` wrapper";
+    diag_with_repair(
+      diag_error(E_COST_BARE_EXPR, bi.span, msg),
+      repair_single(bi.span, bi.repair_wrapped, "wrap bound in `O(...)`"),
+    )
+  },
+  #lowerBoundRefused(lb) -> {
+    msg = "`"
+      ++ lb.found
+      ++ "(...)` lower/tight bounds are refused in `@cost`; declare an upper bound `O(...)`";
+    diag_with_repair(
+      diag_error(E_COST_LOWER_BOUND, lb.span, msg),
+      repair_single(lb.span, lb.repair_big_o, "replace with `O(...)` upper bound"),
+    )
+  },
+  #unboundedClaim(sp) -> diag_error(
+    E_COST_UNBOUNDED_CLAIM,
+    sp,
+    "`@cost(#unbounded)` is refused; prove a finite symbolic bound or add `@fuel(...)`",
+  ),
+  #timeUnitInCost(tu) -> {
+    msg = "wall-clock time unit `"
+      ++ tu.unit
+      ++ "` is forbidden in `@cost`; use `@timeout(...)` for wall-clock budgets";
+    diag_with_repair(
+      diag_error(E_COST_TIME_UNIT, tu.span, msg),
+      repair_single(tu.span, tu.repair_timeout, "replace with `@timeout(...)`"),
+    )
+  },
+  #requiredMissing(fi) -> diag_error(
+    E_COST_REQUIRED_MISSING,
+    fi.span,
+    "function `" ++ fi.fn_name ++ "` is missing a `@cost(...)` declaration under `@cost(#required);`",
+  ),
+  #reasonRequired(fi) -> diag_error(
+    E_COST_REASON_REQUIRED,
+    fi.span,
+    "super-linearithmic function `" ++ fi.fn_name ++ "` requires `reason: \"...\"` under `@cost(#required);`",
+  ),
+  #claimExceeded(ce) -> diag_error(
+    E_COST_CLAIM_EXCEEDED,
+    ce.span,
+    "derived " ++ ce.axis ++ " of `" ++ ce.fn_name ++ "` exceeds its declared `@cost` bound",
+  ),
+  #memoryContract(mc) -> diag_error(
+    E_COST_MEMORY_CONTRACT,
+    mc.span,
+    "`@" ++ mc.contract ++ "` contract violated: " ++ mc.detail,
+  ),
+  #invalidAnnot(di) -> diag_error(E_COST_INVALID_ANNOT, di.span, di.detail),
+  #equivalentInvalid(di) -> diag_error(E_EQUIV_INVALID, di.span, di.detail),
+  #equivalentMissingInputsWarning(sp) -> diag_warning(
+    W_EQUIV_MISSING_INPUTS,
+    sp,
+    "`@equivalent` omits `inputs: <generator>`; equivalence is only checked on explicit `cases:`",
+  ),
+};
+
+/// Returns `true` iff [derived] satisfies [claim].
+local claim_holds(claim: CostClaim, derived: CostExpr) -> bool = match claim.kind {
+  #bigO -> big_o_dominates(claim.bound, derived),
+  #littleO -> little_o_dominates(claim.bound, derived),
+  #atMost -> at_most_dominates(claim.bound, derived),
+};
+
+/// Checks `@noalloc`, `@preallocated`, `@fused`, and `@stack` contracts on [fn_name].
+local validate_memory_contract(
+  fn_name: Utf8String,
+  claims: ParsedFnCostClaims,
+  facets: CostFacetSummary,
+  span: Span,
+  refusals: [CostRefusal],
+) -> [CostRefusal] {
+  mc = claims.memory_contract;
+  r1: [CostRefusal] = if mc.noalloc && !cost_is_zero(facets.alloc_bytes_ub) {
+    det = "function `" ++ fn_name ++ "` performs heap allocation";
+    refusals.push(#memoryContract(CostMemContractInfo(span:, contract: "noalloc", detail: det)))
+  } else { refusals };
+  r2: [CostRefusal] = match mc.preallocated_bytes {
+    #none -> r1,
+    limit -> match cost_eval_const_u64(facets.alloc_bytes_ub) {
+      #none -> {
+        det = "function `"
+          ++ fn_name
+          ++ "` exceeds static preallocated byte budget ("
+          ++ diag_int_dec(limit)
+          ++ " B)";
+        r1.push(#memoryContract(CostMemContractInfo(span:, contract: "preallocated", detail: det)))
+      },
+      used -> if used <= limit { r1 } else {
+        det = "function `"
+          ++ fn_name
+          ++ "` exceeds static preallocated byte budget ("
+          ++ diag_int_dec(limit)
+          ++ " B)";
+        r1.push(#memoryContract(CostMemContractInfo(span:, contract: "preallocated", detail: det)))
+      },
+    },
+  };
+  r3: [CostRefusal] = if mc.fused && !facets.fused {
+    det = "function `" ++ fn_name ++ "` materializes an intermediate collection";
+    r2.push(#memoryContract(CostMemContractInfo(span:, contract: "fused", detail: det)))
+  } else { r2 };
+  match mc.stack_bytes_limit {
+    #none -> r3,
+    limit -> if facets.stack_bytes_ub > limit {
+      det = "function `"
+        ++ fn_name
+        ++ "` stack usage ("
+        ++ diag_int_dec(facets.stack_bytes_ub)
+        ++ " B) exceeds `@stack(bytes: "
+        ++ diag_int_dec(limit)
+        ++ ")`";
+      r3.push(#memoryContract(CostMemContractInfo(span:, contract: "stack", detail: det)))
+    } else { r3 },
+  }
+}
+
+/// Validates declared work, depth, reason, and memory contracts against derived [facets].
+validate_fn_contracts(
+  fn_name: Utf8String,
+  fn_span: Span,
+  claims: ParsedFnCostClaims,
+  facets: CostFacetSummary,
+  unit_cost_required: bool,
+  refusals: [CostRefusal],
+) -> [CostRefusal] {
+  cspan = match claims.cost_span { #none -> fn_span, s -> s };
+  r1: [CostRefusal] = if unit_cost_required && claims.work_claim is #none && !claims.has_work_claim_error {
+    refusals.push(#requiredMissing(CostFnInfo(span: fn_span, fn_name:)))
+  } else { refusals };
+  r2: [CostRefusal] = if unit_cost_required
+    && claims.work_claim is #none
+    && cost_is_unbounded(facets.cost_with_multipliers) {
+    r1.push(#claimExceeded(CostClaimExceededInfo(span: cspan, fn_name:, axis: "work")))
+  } else { r1 };
+  claim_super = match claims.work_claim { #none -> false, wc -> cost_exceeds_n_log_n(wc.bound) };
+  super_nlogn = cost_exceeds_n_log_n(facets.cost_with_multipliers) || claim_super;
+  no_reason = match claims.super_linearithmic_reason { #none -> true, rs -> str_trim(rs).byte_len == 0 };
+  r3: [CostRefusal] = if unit_cost_required && super_nlogn && no_reason {
+    r2.push(#reasonRequired(CostFnInfo(span: cspan, fn_name:)))
+  } else { r2 };
+  r4: [CostRefusal] = match claims.work_claim {
+    #none -> r3,
+    wc -> if !claim_holds(wc, facets.cost_with_multipliers) {
+      r3.push(#claimExceeded(CostClaimExceededInfo(span: cspan, fn_name:, axis: "work")))
+    } else { r3 },
+  };
+  r5: [CostRefusal] = match claims.depth_claim {
+    #none -> r4,
+    dc -> if !claim_holds(dc, facets.depth_with_multipliers) {
+      r4.push(#claimExceeded(CostClaimExceededInfo(span: cspan, fn_name:, axis: "depth")))
+    } else { r4 },
+  };
+  validate_memory_contract(fn_name, claims, facets, cspan, r5)
+}

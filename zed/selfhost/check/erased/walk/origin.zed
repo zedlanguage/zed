@@ -1,0 +1,171 @@
+//! Static callable-effect origin classification for `@erased` specification checks.
+//!
+//! Mirrors: crates/zed-check/src/erased/walk/origin.rs
+
+import check.erased.arrow.{type_contains_arrow};
+
+import check.erased.index.{CallableOrigin, ErasedIndex, WalkState, index_is_top_impure_sym};
+
+import check.erased.recv.{infer_receiver_kind};
+
+import check.erased.type_scope.{ScopedTypeAliasMap};
+
+import check.erased.walk.block_origin.{resolve_block_tail_origin};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{ExprId};
+
+/// Joins two [CallableOrigin] values, taking the more conservative impurity class.
+origin_join(a: CallableOrigin, b: CallableOrigin) -> CallableOrigin = match a {
+  #knownImpure -> #knownImpure,
+  #opaque -> if b is #knownImpure then #knownImpure else #opaque,
+  #topSym(s) -> match b { #knownImpure -> #knownImpure, #opaque -> #opaque, _ -> #topSym(s) },
+  #knownPure -> b,
+};
+
+/// Resolves the [CallableOrigin] of symbol [sym] in the current lexical scope [st].
+local name_origin(
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  sym: SymId,
+) -> CallableOrigin = match st.local_origins.get(sym.raw) {
+  #notFound -> if index_is_top_impure_sym(idx, interner, sym) then #knownImpure else #topSym(sym),
+  orig -> orig,
+};
+
+/// Determines the default [CallableOrigin] of parameter [p] in [type_scope].
+param_origin(
+  ast: AstArena,
+  idx: ErasedIndex,
+  type_scope: ScopedTypeAliasMap,
+  p: Param,
+) -> CallableOrigin = match p.ty {
+  #none -> #opaque,
+  tid -> if type_contains_arrow(ast, idx, #some(type_scope), tid) then #opaque else #knownPure,
+};
+
+/// Classifies the [CallableOrigin] of field projection `(receiver, field)`.
+local field_origin(
+  ast: AstArena,
+  idx: ErasedIndex,
+  st: WalkState,
+  receiver: ExprId,
+  field: SymId,
+) -> CallableOrigin = match infer_receiver_kind(ast, idx, st, receiver) {
+  #struct(sd) -> if idx.arrow_fields.contains((sd, field.raw)) {
+    #opaque
+  } else if idx.struct_declared_fields.contains((sd, field.raw)) { #knownPure } else { #opaque },
+  _ -> #knownPure,
+};
+
+/// Pushes child branch expressions of an `#if`, `#match`, or `#else` node onto [stk].
+local push_control_kids(ast: AstArena, stk: [ExprId], eid: ExprId) -> [ExprId] = match arena_expr(ast, eid) {
+  #if(ie) -> {
+    s1 = stk.push(ie.then_branch);
+    match ie.else_branch { #none -> s1, eb -> s1.push(eb) }
+  },
+  #match(m) -> loop i {
+    initial .s = stk;
+    while i < m.arms.len;
+    match m.arms[i] {
+      #outOfBounds -> {
+        break;
+      },
+      arm -> {
+        s' = s.push(arm.body);
+      },
+    };
+  }.s,
+  #else(el) -> loop i {
+    initial .s = stk.push(el.expr);
+    while i < el.arms.len;
+    match el.arms[i] {
+      #outOfBounds -> {
+        break;
+      },
+      arm -> {
+        s' = s.push(arm.body);
+      },
+    };
+  }.s,
+  _ -> stk,
+};
+
+/// Evaluates one expression node [eid], returning `(origin_delta, next_stack)`.
+local step_origin_node(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  eid: ExprId,
+  rest: [ExprId],
+) -> (CallableOrigin, [ExprId]) = match arena_expr(ast, eid) {
+  #name(sym) -> (name_origin(interner, idx, st, sym), rest),
+  #this -> {
+    o: CallableOrigin = match st.this_struct {
+      #none -> #knownPure,
+      sd -> if idx.arrow_struct_decls.contains(sd) then #opaque else #knownPure,
+    };
+    (o, rest)
+  },
+  #lambda(_) -> (if idx.impure_exprs.contains(eid) then #knownImpure else #knownPure, rest),
+  #block(_) -> (resolve_block_tail_origin(ast, interner, idx, st, eid), rest),
+  #if(_) -> (#knownPure, push_control_kids(ast, rest, eid)),
+  #match(_) -> (#knownPure, push_control_kids(ast, rest, eid)),
+  #else(_) -> (#knownPure, push_control_kids(ast, rest, eid)),
+  #annotated(a) -> (#knownPure, rest.push(a.expr)),
+  #withFacet(wf) -> (#knownPure, rest.push(wf.base)),
+  #without(wo) -> (#knownPure, rest.push(wo.base)),
+  #field(f) -> (field_origin(ast, idx, st, f.receiver, f.field), rest),
+  #safeField(f) -> (field_origin(ast, idx, st, f.receiver, f.field), rest),
+  #mutMethodCall(_) -> (#knownImpure, rest),
+  #methodCall(mc) -> (
+    if index_is_top_impure_sym(idx, interner, mc.method) then #knownImpure else #knownPure,
+    rest,
+  ),
+  #infixCall(ic) -> (name_origin(interner, idx, st, ic.op), rest),
+  #call(c) -> match arena_expr(ast, c.callee) {
+    #name(sym) -> (
+      if !st.var_structs.contains(sym.raw) && index_is_top_impure_sym(idx, interner, sym) {
+        #knownImpure
+      } else { #knownPure },
+      rest,
+    ),
+    #lambda(_) -> (if idx.impure_exprs.contains(c.callee) then #knownImpure else #knownPure, rest),
+    _ -> (#knownPure, rest),
+  },
+  _ -> (#knownPure, rest),
+};
+
+/// Iteratively classifies the [CallableOrigin] of expression [root] in `O(V + E)` time.
+expr_callable_origin(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  root: ExprId,
+) -> CallableOrigin = loop {
+  initial stk: [ExprId] = [root];
+  initial seen: Map(int, bool) = Map();
+  initial .acc: CallableOrigin = #knownPure;
+  while stk.len > 0 && !(acc is #knownImpure);
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, eid) -> if seen.contains(eid) {
+      stk' = rest;
+    } else {
+      seen' = seen.set(eid, true);
+      step = step_origin_node(ast, interner, idx, st, eid, rest);
+      acc' = origin_join(acc, step[0]);
+      stk' = step[1];
+    },
+  };
+}.acc;

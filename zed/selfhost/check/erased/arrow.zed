@@ -1,0 +1,255 @@
+//! Lexical `DeclId`-keyed arrow-type dependency propagation and struct-field arrow membership for `@erased`.
+//!
+//! Mirrors: crates/zed-check/src/erased/arrow.rs
+
+import check.erased.index.{ErasedIndex};
+
+import check.erased.type_scope.{ScopedTypeAliasMap, TypeTarget, UnitStructTypeTable, scoped_ty_get};
+
+import intern.interner.{SymId};
+
+import syntax.ast.{AstArena, arena_ty};
+
+import syntax.ast.ids.{DeclId};
+
+/// Collects direct type references from [ty_id] and returns `(has_direct_arrow, referenced_names)`.
+local collect_type_arrow_deps(ast: AstArena, ty_id: int) -> (bool, [SymId]) {
+  res = loop {
+    initial stk: [int] = [ty_id];
+    initial seen: Map(int, bool) = Map();
+    initial .has_arrow = false;
+    initial .refs: [SymId] = [];
+    while stk.len > 0 && !has_arrow;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, cur) -> if seen.contains(cur) {
+        stk' = rest;
+      } else {
+        seen' = seen.set(cur, true);
+        match arena_ty(ast, cur) {
+          #arrow(_) -> {
+            has_arrow' = true;
+            stk' = rest;
+          },
+          #name(path) -> {
+            stk' = rest;
+            if path.len > 0 {
+              refs' = refs.push(path[path.len - 1] else #outOfBounds -> SymId(raw: 0));
+            };
+          },
+          #apply(ap) -> {
+            if ap.path.len > 0 {
+              refs' = refs.push(ap.path[ap.path.len - 1] else #outOfBounds -> SymId(raw: 0));
+            };
+            stk' = loop i {
+              initial .s = rest;
+              while i < ap.args.len;
+              s' = match ap.args[i] { #outOfBounds -> s, a -> s.push(a.ty) };
+            }.s;
+          },
+          #array(e) -> {
+            stk' = rest.push(e);
+          },
+          #tuple(xs) -> {
+            stk' = rest ++ xs;
+          },
+          #record(fs) -> {
+            stk' = loop i {
+              initial .s = rest;
+              while i < fs.len;
+              s' = match fs[i] { #outOfBounds -> s, f -> s.push(f.ty) };
+            }.s;
+          },
+          #or(xs) -> {
+            stk' = rest ++ xs;
+          },
+          #and(xs) -> {
+            stk' = rest ++ xs;
+          },
+          #not(x) -> {
+            stk' = rest.push(x);
+          },
+          #diff(d) -> {
+            stk' = rest.push(d.base).push(d.without_ty);
+          },
+          _ -> {
+            stk' = rest;
+          },
+        };
+      },
+    };
+  };
+  (res.has_arrow, res.refs)
+}
+
+/// Returns `true` iff [ty_id] directly or transitively contains a function arrow type.
+type_contains_arrow(
+  ast: AstArena,
+  index: ErasedIndex,
+  live: #some(ScopedTypeAliasMap) | #none,
+  ty_id: int,
+) -> bool {
+  dep = collect_type_arrow_deps(ast, ty_id);
+  if dep[0] { true } else {
+    loop i {
+      initial .found = false;
+      while i < dep[1].len && !found;
+      sym = dep[1][i] else #outOfBounds -> SymId(raw: 0);
+      tgt: TypeTarget | #none = match live {
+        #none -> index.top_type_targets.get(sym.raw) else #notFound -> #none,
+        #some(lv) -> scoped_ty_get(lv, sym),
+      };
+      found' = match tgt {
+        #none -> found,
+        #alias(adid) -> if index.arrow_alias_decls.contains(adid) then true else found,
+        #struct(sdid) -> if index.arrow_struct_decls.contains(sdid) then true else found,
+      };
+    }.found
+  }
+}
+
+/// Seeds reverse-dependency edges for a type-alias or struct node.
+local add_arrow_rev_deps(
+  tbl: UnitStructTypeTable,
+  refs: [SymId],
+  dependent: (int, int),
+  rev: Map((int, int), [(int, int)]),
+) -> Map((int, int), [(int, int)]) = loop j {
+  initial .m = rev;
+  while j < refs.len;
+  sym = refs[j] else #outOfBounds -> SymId(raw: 0);
+  m' = match tbl.top_targets.get(sym.raw) {
+    #notFound -> m,
+    tgt -> {
+      k = match tgt { #alias(x) -> (0, x), #struct(x) -> (1, x) };
+      prev: [(int, int)] = m.get(k) else #notFound -> [];
+      m.set(k, prev.push(dependent))
+    },
+  };
+}.m;
+
+/// Propagates arrow-bearing status backward through [rev] starting from [init_work].
+local propagate_arrow_worklist(
+  rev: Map((int, int), [(int, int)]),
+  init_work: [(int, int)],
+  init_alias: Map(int, bool),
+  init_struct: Map(int, bool),
+) -> (Map(int, bool), Map(int, bool)) {
+  prop = loop {
+    initial w = init_work;
+    initial .a_alias = init_alias;
+    initial .a_struct = init_struct;
+    while w.len > 0;
+    match w.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, node) -> {
+        deps: [(int, int)] = rev.get(node) else #notFound -> [];
+        st = loop j {
+          initial .w2 = rest;
+          initial .aa = a_alias;
+          initial .as2 = a_struct;
+          while j < deps.len;
+          match deps[j] {
+            #outOfBounds -> {
+              break;
+            },
+            dep -> if dep[0] == 0 {
+              if !aa.contains(dep[1]) {
+                aa' = aa.set(dep[1], true);
+                w2' = w2.push(dep);
+              };
+            } else if !as2.contains(dep[1]) {
+              as2' = as2.set(dep[1], true);
+              w2' = w2.push(dep);
+            },
+          };
+        };
+        w' = st.w2;
+        a_alias' = st.aa;
+        a_struct' = st.as2;
+      },
+    };
+  };
+  (prop.a_alias, prop.a_struct)
+}
+
+/// Resolves chained `Decl::TypeAlias` and arrow-bearing `Decl::Struct` declarations in `O(V + E)`.
+resolve_fn_type_aliases(
+  ast: AstArena,
+  tbl: UnitStructTypeTable,
+  index: ErasedIndex,
+  struct_fields: [(DeclId, DeclId, SymId, int)],
+) -> ErasedIndex {
+  seeded1 = loop i {
+    initial .rev: Map((int, int), [(int, int)]) = Map();
+    initial .work: [(int, int)] = [];
+    initial .a_alias = index.arrow_alias_decls;
+    while i < tbl.alias_decls.len;
+    match tbl.alias_decls[i] {
+      #outOfBounds -> {
+        break;
+      },
+      pair -> {
+        adid = pair[0];
+        d = collect_type_arrow_deps(ast, pair[1]);
+        if d[0] {
+          if !a_alias.contains(adid) {
+            a_alias' = a_alias.set(adid, true);
+            work' = work.push((0, adid));
+          };
+        } else {
+          rev' = add_arrow_rev_deps(tbl, d[1], (0, adid), rev);
+        };
+      },
+    };
+  };
+  seeded2 = loop i {
+    initial .rev = seeded1.rev;
+    initial .work = seeded1.work;
+    initial .a_struct = index.arrow_struct_decls;
+    initial .decl_f = index.struct_declared_fields;
+    while i < struct_fields.len;
+    match struct_fields[i] {
+      #outOfBounds -> {
+        break;
+      },
+      row -> {
+        sdid = row[0];
+        fname = row[2];
+        decl_f' = decl_f.set((sdid, fname.raw), true);
+        d = collect_type_arrow_deps(ast, row[3]);
+        if d[0] {
+          if !a_struct.contains(sdid) {
+            a_struct' = a_struct.set(sdid, true);
+            work' = work.push((1, sdid));
+          };
+        } else {
+          rev' = add_arrow_rev_deps(tbl, d[1], (1, sdid), rev);
+        };
+      },
+    };
+  };
+  prop = propagate_arrow_worklist(seeded2.rev, seeded2.work, seeded1.a_alias, seeded2.a_struct);
+  idx1 = index with {
+    arrow_alias_decls = prop[0],
+    arrow_struct_decls = prop[1],
+    struct_declared_fields = seeded2.decl_f,
+  };
+  af = loop i {
+    initial .m = idx1.arrow_fields;
+    while i < struct_fields.len;
+    match struct_fields[i] {
+      #outOfBounds -> {
+        break;
+      },
+      row -> if type_contains_arrow(ast, idx1, #none, row[3]) {
+        m' = m.set((row[0], row[2].raw), true);
+      },
+    };
+  }.m;
+  idx1 with { arrow_fields = af }
+}

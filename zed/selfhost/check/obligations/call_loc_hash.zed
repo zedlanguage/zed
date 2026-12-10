@@ -1,0 +1,432 @@
+//! Canonical semantic AST hashing with diagnostic-only `callLocation` metadata erased (`§1.1(6)`).
+//!
+//! Mirrors: crates/zed-check/src/obligations/call_loc_hash.rs
+
+import check.obligations.call_loc_hash.defaults.{
+  bin_op_debug_str,
+  default_index_decl_has_impure_param,
+  expr_is_tainted,
+  has_annot,
+  peel_annots,
+  sym_str,
+  unary_op_debug_str,
+};
+
+import check.obligations.call_loc_hash.effect.{classify_local_rhs_callable, expr_has_non_diag_effect};
+
+import check.obligations.call_loc_hash.env.{
+  DiagFnIndex,
+  ScopedDiagEnv,
+  is_diag_push_target,
+  scoped_env_bind_nested_fn,
+  scoped_env_bind_struct,
+  scoped_env_is_call_loc_sym,
+  scoped_env_is_erasable_diag_sink,
+  scoped_env_new,
+  scoped_env_pop_scope,
+  scoped_env_push_scope,
+  scoped_env_set_local_var,
+};
+
+import check.obligations.call_loc_hash.scan.{collect_diag_fn_index};
+
+import check.obligations.call_loc_hash_ast.{
+  HashTask,
+  hash_call_args_erasing_call_loc,
+  hash_expr_compound,
+  hash_top_indexed_header,
+  hash_top_push_header,
+  hash_top_struct_header,
+  push_scoped_param_hash,
+  step_hash_nested_decl,
+  step_hash_nested_fn,
+  step_hash_stmt_decl,
+  write_sym_lit,
+};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{Param, bin_op_as_str};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Returns `true` iff discarded statement expression [eid] is pure diagnostic/callLocation and erasable.
+local is_erased_stmt(ast: AstArena, it: StringInterner, env: ScopedDiagEnv, eid: ExprId) -> bool {
+  if expr_has_non_diag_effect(ast, it, env, eid) { false } else if expr_is_tainted(
+    ast,
+    eid,
+    it,
+    env.tainted,
+  ) { true } else {
+    match arena_expr(ast, eid) {
+      #call(c) -> match arena_expr(ast, c.callee) {
+        #name(s) -> scoped_env_is_erasable_diag_sink(env, it, s),
+        _ -> false,
+      },
+      #methodCall(mc) -> scoped_env_is_erasable_diag_sink(env, it, mc.method),
+      #infixCall(ic) -> scoped_env_is_erasable_diag_sink(env, it, ic.op),
+      #annotated(ae) -> has_annot(ae.annots, it, "log") || has_annot(ae.annots, it, "diagnostic"),
+      _ -> false,
+    }
+  }
+}
+
+/// Collects annotation arguments that have non-diagnostic external effects.
+local effectful_annot_args(
+  ast: AstArena,
+  it: StringInterner,
+  env: ScopedDiagEnv,
+  annots: [Annot],
+) -> [ExprId] = loop i {
+  initial .out: [ExprId] = [];
+  while i < annots.len;
+  match annots[i] {
+    #outOfBounds -> {
+      break;
+    },
+    a -> {
+      out' = loop j {
+        initial .o2 = out;
+        while j < a.args.len;
+        o2' = match a.args[j] {
+          #outOfBounds -> o2,
+          arg -> match arg.value {
+            #none -> o2,
+            v -> if expr_has_non_diag_effect(ast, it, env, v) then o2.push(v) else o2,
+          },
+        };
+      }.o2;
+    },
+  };
+}.out;
+
+/// Plans one block statement for `callLocation`-erasing hashing.
+local plan_one_hash_stmt(
+  ast: AstArena,
+  it: StringInterner,
+  e: ScopedDiagEnv,
+  sid: StmtId,
+  tasks: [HashTask],
+  kept: int,
+) -> (ScopedDiagEnv, [HashTask], int) = match arena_stmt(ast, sid) {
+  #bind(sb) -> {
+    rt = expr_is_tainted(ast, sb.value, it, e.tainted);
+    cl = classify_local_rhs_callable(ast, it, e, sb.value);
+    st_t = loop j {
+      initial .e2 = e;
+      initial .ts2 = if !rt then tasks.push(#expr(sb.value)) else tasks;
+      while j < sb.targets.len;
+      (e2', ts2') = match sb.targets[j] {
+        #outOfBounds -> (e2, ts2),
+        #wild -> (e2, ts2),
+        #name(nm) -> (
+          scoped_env_set_local_var(e2, nm, rt, cl[0], cl[1]),
+          ts2.push(#bindLocal(nm, rt, cl[0], cl[1])),
+        ),
+      };
+    };
+    (st_t.e2, st_t.ts2, if !rt then kept + 1 else kept)
+  },
+  #expr(e_id) -> if !is_erased_stmt(ast, it, e, e_id) then (e, tasks.push(#expr(e_id)), kept + 1) else (
+    e,
+    tasks,
+    kept,
+  ),
+  #while(e_id) -> (e, tasks.push(#expr(e_id)), kept + 1),
+  #until(e_id) -> (e, tasks.push(#expr(e_id)), kept + 1),
+  #return(es) -> {
+    ts2 = loop j {
+      initial .t = tasks;
+      while j < es.len;
+      t' = t.push(#expr(es[j] else #outOfBounds -> -1));
+    }.t;
+    (e, ts2, kept + es.len)
+  },
+  #push(p) -> {
+    er = is_diag_push_target(p.target, e, it) && !expr_has_non_diag_effect(ast, it, e, p.value);
+    if !er then (e, tasks.push(#stmtDecl(sid)), kept + 1) else (e, tasks, kept)
+  },
+  #decl(cd) -> {
+    peeled = peel_annots(ast, cd);
+    is_d = has_annot(peeled[0], it, "diagnostic") || has_annot(peeled[0], it, "log");
+    match arena_decl(ast, peeled[1]) {
+      #function(f) -> {
+        b = scoped_env_bind_nested_fn(e, it, f.name, peeled[1], is_d, false);
+        era = is_d && !b[2] && !default_index_decl_has_impure_param(e.diag_index.defaults, peeled[1]);
+        t1 = tasks.push(#bindNestedFn(f.name, peeled[1], is_d));
+        (b[0], if era then t1 else t1.push(#nestedFn(peeled[1])), if !era then kept + 1 else kept)
+      },
+      #struct(sd) -> (
+        scoped_env_bind_struct(e, sd.name, peeled[1]),
+        tasks.push(#bindStruct(sd.name, peeled[1])).push(#nestedDecl(peeled[1])),
+        kept + 1,
+      ),
+      #expr(e_id) -> if !is_d && !is_erased_stmt(ast, it, e, e_id) {
+        (e, tasks.push(#expr(e_id)), kept + 1)
+      } else { (e, tasks, kept) },
+      _ -> (e, tasks, kept),
+    }
+  },
+  _ -> (e, tasks, kept),
+};
+
+/// Steps one `#expr(eid)` task during canonical AST hashing.
+local step_hash_expr(
+  h: Hasher,
+  ast: AstArena,
+  it: StringInterner,
+  env: ScopedDiagEnv,
+  eid: ExprId,
+  rest: [HashTask],
+) -> (Hasher, [HashTask]) = match arena_expr(ast, eid) {
+  #int(s) -> (write_sym_lit(h, 10, s, it), rest),
+  #rat(s) -> (write_sym_lit(h, 11, s, it), rest),
+  #float(s) -> (write_sym_lit(h, 12, s, it), rest),
+  #string(s) -> (write_sym_lit(h, 13, s, it), rest),
+  #atom(s) -> (write_sym_lit(h, 14, s, it), rest),
+  #bool(b) -> (h.write_tag(15).write_tag(if b then 1 else 0), rest),
+  #this -> (h.write_tag(16), rest),
+  #name(s) -> (if scoped_env_is_call_loc_sym(env, it, s) then h else write_sym_lit(h, 17, s, it), rest),
+  #binary(b) -> (
+    h.write_tag(18).write_str(bin_op_debug_str(b.op)),
+    rest.push(#expr(b.rhs)).push(#expr(b.lhs)),
+  ),
+  #unary(u) -> (h.write_tag(19).write_str(unary_op_debug_str(u.op)), rest.push(#expr(u.operand))),
+  #call(c) -> {
+    r = hash_call_args_erasing_call_loc(h.write_tag(20), ast, it, env.tainted, c.args, rest);
+    (r[0], r[1].push(#expr(c.callee)))
+  },
+  #annotated(ae) -> {
+    ea = effectful_annot_args(ast, it, env, ae.annots);
+    s1 = rest.push(#expr(ae.expr));
+    if ea.len == 0 { (h, s1) } else {
+      s2 = loop {
+        initial i = ea.len - 1;
+        initial .s = s1;
+        while i >= 0;
+        s' = s.push(#expr(ea[i] else #outOfBounds -> -1));
+        i' = i - 1;
+      }.s;
+      (h.write_tag(22).write_u64(ea.len), s2)
+    }
+  },
+  #block(bl) -> {
+    p_st = loop i {
+      initial .e = scoped_env_push_scope(env);
+      initial .tasks: [HashTask] = [];
+      initial .kept = 0;
+      while i < bl.stmts.len;
+      r = plan_one_hash_stmt(ast, it, e, bl.stmts[i] else #outOfBounds -> -1, tasks, kept);
+      e' = r[0];
+      tasks' = r[1];
+      kept' = r[2];
+    };
+    h1 = if p_st.kept == 0 && !(bl.tail is #none) { h } else {
+      h.write_tag(21).write_u64(p_st.kept).write_tag(if bl.tail is #none then 0 else 1)
+    };
+    s1 = match bl.tail { #none -> rest.push(#popScope), t -> rest.push(#popScope).push(#expr(t)) };
+    s2 = loop {
+      initial i = p_st.tasks.len - 1;
+      initial .s = s1;
+      while i >= 0;
+      s' = match p_st.tasks[i] { #outOfBounds -> s, tk -> s.push(tk) };
+      i' = i - 1;
+    }.s;
+    (h1, s2.push(#enterScope))
+  },
+  _ -> hash_expr_compound(h, ast, eid, it, env.tainted, rest),
+};
+
+/// Runs the strictly iterative hashing worklist on `(h, env, stk)`.
+local run_hash_stack(
+  h0: Hasher,
+  ast: AstArena,
+  it: StringInterner,
+  env0: ScopedDiagEnv,
+  stk0: [HashTask],
+) -> (Hasher, ScopedDiagEnv) {
+  res = loop {
+    initial .h = h0;
+    initial .env = env0;
+    initial stk = stk0;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, task) -> match task {
+        #enterScope -> {
+          stk' = rest;
+          env' = scoped_env_push_scope(env);
+        },
+        #popScope -> {
+          stk' = rest;
+          env' = scoped_env_pop_scope(env);
+        },
+        #bindLocal(sym, t, imp, unk) -> {
+          stk' = rest;
+          env' = scoped_env_set_local_var(env, sym, t, imp, unk);
+        },
+        #bindNestedFn(sym, did, is_d) -> {
+          stk' = rest;
+          env' = scoped_env_bind_nested_fn(env, it, sym, did, is_d, false)[0];
+        },
+        #bindStruct(sym, did) -> {
+          stk' = rest;
+          env' = scoped_env_bind_struct(env, sym, did);
+        },
+        #nestedFn(inner) -> {
+          r = step_hash_nested_fn(h, ast, it, env.tainted, inner, rest);
+          h' = r[0];
+          stk' = r[1];
+        },
+        #nestedDecl(inner) -> {
+          r = step_hash_nested_decl(h, ast, it, inner, rest);
+          h' = r[0];
+          stk' = r[1];
+        },
+        #stmtDecl(sid) -> {
+          r = step_hash_stmt_decl(h, ast, it, sid, rest);
+          h' = r[0];
+          stk' = r[1];
+        },
+        #expr(eid) -> {
+          r = step_hash_expr(h, ast, it, env, eid, rest);
+          h' = r[0];
+          stk' = r[1];
+        },
+      },
+    };
+  };
+  (res.h, res.env)
+}
+
+/// Hashes one top-level callable (`function` / `method`) unless it is an erasable pure diagnostic fn.
+local hash_top_callable(
+  h1: Hasher,
+  ast: AstArena,
+  it: StringInterner,
+  idx: DiagFnIndex,
+  env: ScopedDiagEnv,
+  inner: DeclId,
+  name: SymId,
+  params: [Param],
+  body: ExprId,
+  is_diag: bool,
+  has_ea: bool,
+) -> Hasher {
+  keep = !(is_diag
+    && !has_ea
+    && !idx.impure_diag_fns.contains(name.raw)
+    && !default_index_decl_has_impure_param(idx.defaults, inner));
+  if !keep { h1 } else {
+    r0 = push_scoped_param_hash(
+      h1.write_tag(1).write_str(sym_str(it, name)),
+      ast,
+      it,
+      env.tainted,
+      params,
+      body,
+      [],
+    );
+    run_hash_stack(r0[0], ast, it, env, r0[1])[0]
+  }
+}
+
+/// Hashes one top-level declaration [did] into [h] erasing `callLocation`.
+local hash_one_top_decl(
+  h: Hasher,
+  ast: AstArena,
+  it: StringInterner,
+  idx: DiagFnIndex,
+  did: DeclId,
+) -> Hasher {
+  peeled = peel_annots(ast, did);
+  annots = peeled[0];
+  inner = peeled[1];
+  is_diag = has_annot(annots, it, "diagnostic") || has_annot(annots, it, "log");
+  env = scoped_env_new(idx);
+  ea = effectful_annot_args(ast, it, env, annots);
+  h1 = if ea.len == 0 { h } else {
+    loop j {
+      initial .hx = h.write_tag(6).write_u64(ea.len);
+      while j < ea.len;
+      hx' = run_hash_stack(hx, ast, it, env, [#expr(ea[j] else #outOfBounds -> -1)])[0];
+    }.hx
+  };
+  hash_es = (hx0: Hasher, es: [ExprId]) -> loop j {
+    initial .hx = hx0;
+    while j < es.len;
+    hx' = run_hash_stack(hx, ast, it, env, [#expr(es[j] else #outOfBounds -> -1)])[0];
+  }.hx;
+  match arena_decl(ast, inner) {
+    #function(f) -> hash_top_callable(
+      h1,
+      ast,
+      it,
+      idx,
+      env,
+      inner,
+      f.name,
+      f.params,
+      f.body,
+      is_diag,
+      ea.len > 0,
+    ),
+    #method(m) -> hash_top_callable(
+      h1,
+      ast,
+      it,
+      idx,
+      env,
+      inner,
+      m.name,
+      m.params,
+      m.body,
+      is_diag,
+      ea.len > 0,
+    ),
+    #bind(b) -> if !is_diag || ea.len > 0 {
+      run_hash_stack(h1.write_tag(2), ast, it, env, [#expr(b.value)])[0]
+    } else { h1 },
+    #struct(sd) -> {
+      hdr = hash_top_struct_header(h1, sd.name, sd.fields, it);
+      hash_es(hdr[0], hdr[1])
+    },
+    #indexedDef(ix) -> if !is_diag {
+      hdr = hash_top_indexed_header(h1, ix.name, ix.keys, ix.value, ix.boundaries, it);
+      hash_es(hdr[0], hdr[1])
+    } else { h1 },
+    #expr(e) -> if ea.len > 0
+      || expr_has_non_diag_effect(ast, it, env, e)
+      || !is_diag && !is_erased_stmt(ast, it, env, e) {
+      run_hash_stack(h1.write_tag(5), ast, it, env, [#expr(e)])[0]
+    } else { h1 },
+    #push(p) -> if !is_diag_push_target(p.target, env, it)
+      || expr_has_non_diag_effect(ast, it, env, p.value) {
+      hdr = hash_top_push_header(h1, p.target, p.value, it);
+      hash_es(hdr[0], hdr[1])
+    } else { h1 },
+    _ -> h1,
+  }
+}
+
+/// Computes canonical `Domain::Zir` BLAKE3 semantic digest erasing `callLocation` metadata.
+semantic_ast_digest_erasing_call_location(ast: AstArena, top_decls: [DeclId], it: StringInterner) -> Digest {
+  idx = collect_diag_fn_index(ast, top_decls, it);
+  h0 = hasher_new(#zir).write_str("zed.check.obligations.call_loc_erased.v1");
+  h_fin = loop i {
+    initial .h = h0;
+    while i < top_decls.len;
+    h' = hash_one_top_decl(h, ast, it, idx, top_decls[i] else #outOfBounds -> -1);
+  }.h;
+  h_fin.finish
+}

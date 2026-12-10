@@ -1,0 +1,74 @@
+//! Block-tail receiver shape resolution and struct field default auditing for `@erased`.
+//!
+//! Mirrors: crates/zed-check/src/erased/recv_block.rs
+
+import check.erased.index.{ErasedIndex, WalkState, WalkTask};
+
+import check.erased.model.{SpecContext};
+
+import check.erased.type_scope.{FlattenedStructField, RecvKind, scoped_struct_get};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Resolves the [RecvKind] of a block's trailing expression iteratively.
+resolve_block_recv_kind(ast: AstArena, idx: ErasedIndex, st: WalkState, root: ExprId) -> RecvKind | #none {
+  tail = loop {
+    initial .cur = root;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #block(b) -> match b.tail {
+        #none -> {
+          done' = true;
+        },
+        t -> {
+          cur' = t;
+        },
+      },
+      #annotated(a) -> {
+        cur' = a.expr;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur;
+  match arena_expr(ast, tail) {
+    #this -> match st.this_struct { #none -> #none, d -> #struct(d) },
+    #name(sym) -> st.var_structs.get(sym.raw) else #notFound -> #none,
+    #record(_) -> #literalRecord,
+    #call(c) -> match arena_expr(ast, c.callee) {
+      #name(sym) -> if st.var_structs.contains(sym.raw) { #none } else {
+        match scoped_struct_get(st.struct_scope, sym) {
+          #none -> idx.fn_return_kinds.get(sym.raw) else #notFound -> #none,
+          d -> #struct(d),
+        }
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  }
+}
+
+/// Schedules audit tasks for every default expression on struct [struct_decl].
+collect_struct_default_tasks(idx: ErasedIndex, struct_decl: DeclId) -> [WalkTask] {
+  ffs: [FlattenedStructField] = idx.struct_flat_fields.get(struct_decl) else #notFound -> [];
+  loop i {
+    initial .tasks: [WalkTask] = [];
+    while i < ffs.len;
+    tasks' = match ffs[i] {
+      #outOfBounds -> tasks,
+      ff -> match ff.default_expr {
+        #none -> tasks,
+        def_e -> {
+          ctx: SpecContext = if idx.erased_fields.contains((struct_decl, ff.name.raw)) { #erasedExpr } else {
+            #runtime
+          };
+          tasks.push(#expr(def_e, ctx, #none))
+        },
+      },
+    };
+  }.tasks
+}

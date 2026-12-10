@@ -1,0 +1,186 @@
+//! Executable probes for obligations, contracts, erased, cost_check, error_bounds, and where_refine.
+//!
+//! Mirrors: crates/zed-check/src/contracts.rs
+
+import check.contracts.{check_contracts};
+
+import check.cost_check.{
+  check_unit_cost_plan,
+  cost_check_config_default,
+  cost_report_get_fn,
+  cost_report_is_ok,
+};
+
+import check.erased.check.{check_unit_erased, erased_report_is_field_erased, erased_report_is_ok};
+
+import check.error_bounds.eval_run.{eval_dag};
+
+import check.error_bounds.interval.{
+  ApproxSpec,
+  BoundInterval,
+  LoweredInputInfo,
+  LoweredNode,
+  LoweredNumericDag,
+  rat_inv_pow2,
+};
+
+import check.error_bounds.plan.{check_lowered_dag};
+
+import check.obligations.call_loc_hash.{semantic_ast_digest_erasing_call_location};
+
+import check.obligations.check.{check_unit_obligations};
+
+import check.obligations.model.{obligations_has_errors, obligations_lookup, policy_default, policy_strict};
+
+import check.where_refine.normalize.{normalize_where_refinement};
+
+import check.where_refine.opaque.{implication_store_new};
+
+import check.where_refine.predicate.{WhereBinaryExpr, WhereExpr};
+
+import check.where_refine.subtype.{check_refined_subtype};
+
+import intern.interner.{interner_intern, interner_new};
+
+import num.rat.{rat_one, rat_zero};
+
+import span.types.{FileId, span_synthetic};
+
+import syntax.parser.{parse_module_with_mode};
+
+import types.arena.{ty_arena_new};
+
+/// Formats an integer into decimal text for deterministic probe digests.
+local fmt_int(n: int) -> Utf8String = if n == 0 { "0" } else {
+  neg = n < 0;
+  mag = if neg then -n else n;
+  s = loop {
+    initial x = mag;
+    initial .acc = "";
+    while x > 0;
+    d = x mod 10;
+    ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
+    acc' = ch ++ acc;
+    x' = x div 10;
+  }.acc;
+  if neg then "-" ++ s else s
+};
+
+/// Parses [src] in `#dotAssign` mode and runs `check_unit_obligations` + `callLocation`-erased digest.
+probe_obligations_src(src: Utf8String, strict: bool) -> Utf8String {
+  (it, po) = parse_module_with_mode(FileId(raw: 0), src, interner_new(), #dotAssign);
+  if po.errors.len > 0 { "parse_err" } else {
+    pol = if strict then policy_strict() else policy_default();
+    rep = check_unit_obligations(po.arena, po.top_decls, it, src, pol);
+    dig = semantic_ast_digest_erasing_call_location(po.arena, po.top_decls, it).to_hex;
+    err_flag = if obligations_has_errors(rep) then "1" else "0";
+    lk_ok = match rep.obligations[0] {
+      #outOfBounds -> "1",
+      o0 -> if obligations_lookup(rep, o0.obligation_digest) is #none then "0" else "1",
+    };
+    "obs="
+      ++ fmt_int(rep.obligations.len)
+      ++ ",clv="
+      ++ fmt_int(rep.call_location_violations.len)
+      ++ ",dep="
+      ++ fmt_int(rep.deprecated_sites.len)
+      ++ ",err="
+      ++ err_flag
+      ++ ",lk="
+      ++ lk_ok
+      ++ ",dig="
+      ++ dig
+  }
+}
+
+/// Parses [src] and runs `check_unit_erased`, returning compact refusal + layout counts.
+probe_erased_src(src: Utf8String, struct_name: Utf8String, field_name: Utf8String) -> Utf8String {
+  (it0, po) = parse_module_with_mode(FileId(raw: 0), src, interner_new(), #dotAssign);
+  if po.errors.len > 0 { "parse_err" } else {
+    (it1, s_sym) = interner_intern(it0, struct_name);
+    (it2, f_sym) = interner_intern(it1, field_name);
+    rep = check_unit_erased(po.arena, po.top_decls, it2);
+    ok_s = if erased_report_is_ok(rep) then "1" else "0";
+    er_s = if erased_report_is_field_erased(rep, s_sym, f_sym) then "1" else "0";
+    "ok=" ++ ok_s ++ ",refs=" ++ fmt_int(rep.refusals.len) ++ ",erased=" ++ er_s
+  }
+}
+
+/// Parses [src] and runs `check_unit_cost_plan`, returning summary status + function count.
+probe_cost_src(src: Utf8String, fn_name: Utf8String) -> Utf8String {
+  (it, po) = parse_module_with_mode(FileId(raw: 0), src, interner_new(), #dotAssign);
+  if po.errors.len > 0 { "parse_err" } else {
+    rep = check_unit_cost_plan(po.arena, po.top_decls, it, cost_check_config_default());
+    ok_s = if cost_report_is_ok(rep) then "1" else "0";
+    hit_s = if cost_report_get_fn(rep, fn_name) is #none then "0" else "1";
+    "ok="
+      ++ ok_s
+      ++ ",fns="
+      ++ fmt_int(rep.functions.len)
+      ++ ",refs="
+      ++ fmt_int(rep.refusals.len)
+      ++ ",hit="
+      ++ hit_s
+  }
+}
+
+/// Parses [src] and runs `check_contracts`, returning obligation + diagnostic counts.
+probe_contracts_src(src: Utf8String) -> Utf8String {
+  (it, po) = parse_module_with_mode(FileId(raw: 0), src, interner_new(), #dotAssign);
+  if po.errors.len > 0 { "parse_err" } else {
+    out = check_contracts(po.arena, po.top_decls, it, src);
+    "obs="
+      ++ fmt_int(out.evidence.obligations.len)
+      ++ ",tgts="
+      ++ fmt_int(out.evidence.required_targets.len)
+      ++ ",diags="
+      ++ fmt_int(out.diagnostics.len)
+  }
+}
+
+/// Evaluates an `n`-step `f64` sum DAG via `error_bounds` and checks a `1e-6` absolute budget.
+probe_error_bounds_chain(n: int) -> int {
+  dom = BoundInterval(lo: rat_zero(), hi: rat_one());
+  n0 = LoweredNode(op: #input(LoweredInputInfo(index: 0, name: "x", domain: dom)), carrier: #f64);
+  n1 = LoweredNode(op: #input(LoweredInputInfo(index: 1, name: "y", domain: dom)), carrier: #f64);
+  nodes = loop i {
+    initial .ns: [LoweredNode] = [n0, n1];
+    while i < n;
+    prev = ns.len - 1;
+    ns' = ns.push(LoweredNode(op: #add(prev, 0), carrier: #f64));
+  }.ns;
+  dag = LoweredNumericDag(name: "chain", span: span_synthetic(), nodes:);
+  spec = ApproxSpec(
+    abs_err: rat_inv_pow2(20),
+    rel_err: #none,
+    prefer: #default,
+    strategy: #none,
+    span: span_synthetic(),
+  );
+  match eval_dag(dag) {
+    #err(_) -> -1,
+    #ok(_) -> match check_lowered_dag(dag, #f64, spec) { #ok(_) -> nodes.len, #err(_) -> -2 },
+  }
+}
+
+/// Exercises `where_refine` normalization + subtype check (`x >= 10 <: x >= 0`).
+probe_where_refine() -> int {
+  a0 = ty_arena_new();
+  (it, x_sym) = interner_intern(interner_new(), "x");
+  sp = span_synthetic();
+  p_sub: WhereExpr = #binary(WhereBinaryExpr(op: #ge, lhs: #var(x_sym), rhs: #intLit(10)));
+  p_sup: WhereExpr = #binary(WhereBinaryExpr(op: #ge, lhs: #var(x_sym), rhs: #intLit(0)));
+  r1 = normalize_where_refinement(a0, it, a0.int_ty, x_sym, p_sub, sp);
+  match r1 {
+    #err(_) -> 0,
+    #ok(p1) -> match normalize_where_refinement(p1[0], it, p1[0].int_ty, x_sym, p_sup, sp) {
+      #err(_) -> 0,
+      #ok(p2) -> {
+        st = implication_store_new();
+        ok1 = check_refined_subtype(p2[0], it, st, p1[1], p2[1], sp) is #ok;
+        ok2 = match check_refined_subtype(p2[0], it, st, p2[1], p1[1], sp) { #err(_) -> true, #ok -> false };
+        if ok1 && ok2 then 1 else 0
+      },
+    },
+  }
+}

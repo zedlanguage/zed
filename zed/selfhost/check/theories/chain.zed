@@ -1,0 +1,374 @@
+//! `#chain` equational and ordered derivation verifier plus proof-hole leading-symbol law index.
+//!
+//! Mirrors: crates/zed-check/src/theories/chain.rs
+
+import check.theories.chain_step.{compute_chain_digest, verify_single_link};
+
+import check.theories.chain_step_law.{ChainRelation, ChainStep, ScopedLaw, chain_relation_compose};
+
+import check.theories.error.{ErrChainStep, TheoryError};
+
+import check.theories.expr.{TheoryExpr, leading_symbol, theory_bool_lit};
+
+import check.theories.expr_subst.{expr_digest};
+
+import check.theories.model.{TheoryEvidenceGrade, TheoryId, TheoryLaw, theory_grade_meet};
+
+import check.theories.registry.{TheoryRegistry, theory_registry_expanded};
+
+import diag.text_util.{diag_int_dec};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+/// Complete `#chain` equational or ordered derivation (`design/04-01 §8.2(2)`).
+///
+/// ## Fields
+/// - [theory]: Optional owning algebraic theory supplying in-scope axiom laws.
+/// - [hypotheses]: Active hypotheses assumed during the derivation.
+/// - [claims]: Intermediate claim terms (`claims.len == steps.len + 1`).
+/// - [steps]: Adjacent link justifications (`steps.len >= 1`).
+/// - [span]: Derivation block span.
+struct ChainDerivation {
+  theory: TheoryId | #none,
+  hypotheses: [TheoryExpr],
+  claims: [TheoryExpr],
+  steps: [ChainStep],
+  span: Span,
+}
+
+/// Verified summary of a checked [ChainDerivation].
+///
+/// ## Fields
+/// - [summary_relation]: Transitive summary relation between [start] and [end].
+/// - [start]: First claim `claims[0]`.
+/// - [end]: Final claim `claims[last]`.
+/// - [grade]: Monotone minimum evidence grade across all steps.
+/// - [cited_laws]: Deduplicated, ascending-sorted cited law symbols.
+/// - [pending_reflect_steps]: Zero-based indices of `#reflectHint` steps.
+/// - [chain_digest]: Canonical `Domain::Cert` BLAKE3 digest.
+struct VerifiedChain {
+  summary_relation: ChainRelation,
+  start: TheoryExpr,
+  end: TheoryExpr,
+  grade: TheoryEvidenceGrade,
+  cited_laws: [SymId],
+  pending_reflect_steps: [int],
+  chain_digest: Digest,
+}
+
+/// Leading-symbol index over proved laws for `O(1)` proof-hole candidate discovery.
+///
+/// ## Fields
+/// - [by_head]: Map from leading `SymId.raw` (`-1` for `#none`) to sorted deduplicated `[SymId]`.
+struct LawHeadIndex { by_head: Map(int, [SymId]) }
+
+/// Iterative merge sort and deduplication of integer raw symbol IDs (`O(n log n)`).
+///
+/// ## Params
+/// - [xs]: Unsorted raw integer IDs.
+///
+/// ## Returns
+/// Strictly ascending deduplicated `[SymId]`.
+local sort_dedup_syms(xs: [int]) -> [SymId] {
+  n = xs.len;
+  sorted = if n <= 1 { xs } else {
+    loop {
+      initial .arr = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [int] = [];
+        while lo < n;
+        mid = min(lo + width, n);
+        hi = min(lo + width * 2, n);
+        merged = loop {
+          initial .i = lo;
+          initial .j = mid;
+          initial .acc = out;
+          while i < mid && j < hi;
+          ei = arr[i] else #outOfBounds -> 0;
+          ej = arr[j] else #outOfBounds -> 0;
+          if ei <= ej {
+            acc' = acc.push(ei);
+            i' = i + 1;
+          } else {
+            acc' = acc.push(ej);
+            j' = j + 1;
+          };
+        };
+        t1 = loop {
+          initial i = merged.i;
+          initial .acc = merged.acc;
+          while i < mid;
+          acc' = acc.push(arr[i] else #outOfBounds -> 0);
+          i' = i + 1;
+        }.acc;
+        t2 = loop {
+          initial j = merged.j;
+          initial .acc = t1;
+          while j < hi;
+          acc' = acc.push(arr[j] else #outOfBounds -> 0);
+          j' = j + 1;
+        }.acc;
+        out' = t2;
+        lo' = hi;
+      }.out;
+      arr' = next;
+      width' = width * 2;
+    }.arr
+  };
+  loop i {
+    initial .acc: [SymId] = [];
+    initial prev = -1;
+    initial has_prev = false;
+    while i < sorted.len;
+    v = sorted[i] else #outOfBounds -> 0;
+    if !has_prev || v != prev {
+      acc' = acc.push(SymId(raw: v));
+      prev' = v;
+      has_prev' = true;
+    };
+  }.acc
+}
+
+/// Builds a deterministic [LawHeadIndex] over [laws].
+///
+/// ## Params
+/// - [laws]: Proved laws to index.
+///
+/// ## Returns
+/// Populated [LawHeadIndex].
+law_head_index_build(laws: [TheoryLaw]) -> LawHeadIndex {
+  raw = loop i {
+    initial .m: Map(int, [int]) = Map();
+    while i < laws.len;
+    match laws[i] {
+      #outOfBounds -> {
+        break;
+      },
+      lw -> {
+        hk = match leading_symbol(lw.conclusion) { #none -> -1, s -> s.raw };
+        prev: [int] = m.get(hk) else #notFound -> [];
+        m' = m.set(hk, prev.push(lw.name.raw));
+      },
+    };
+  }.m;
+  ks = raw.keys();
+  final_map = loop i {
+    initial .m: Map(int, [SymId]) = Map();
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> -1;
+    bucket = raw.get(k) else #notFound -> [];
+    m' = m.set(k, sort_dedup_syms(bucket));
+  }.m;
+  LawHeadIndex(by_head: final_map)
+}
+
+/// Returns candidate law names matching [goal]'s leading symbol in `O(1)`.
+///
+/// ## Params
+/// - [index]: Built law-head index.
+/// - [goal]: Target goal expression.
+///
+/// ## Returns
+/// Sorted candidate law symbols.
+law_head_index_candidates(index: LawHeadIndex, goal: TheoryExpr) -> [SymId] {
+  hk = match leading_symbol(goal) { #none -> -1, s -> s.raw };
+  index.by_head.get(hk) else #notFound -> []
+}
+
+/// Formats a [ChainRelation] for diagnostics.
+///
+/// ## Params
+/// - [rel]: Chain relation.
+///
+/// ## Returns
+/// Debug name string.
+local rel_debug(rel: ChainRelation) -> Utf8String = match rel {
+  #eq -> "Eq",
+  #le -> "Le",
+  #lt -> "Lt",
+  #ge -> "Ge",
+  #gt -> "Gt",
+  #implies -> "Implies",
+};
+
+/// Collects scoped laws combining [ambient_laws] with the derivation's optional theory laws.
+///
+/// ## Params
+/// - [registry]: Theory registry.
+/// - [ambient_laws]: Ambient laws keyed by `SymId.raw`.
+/// - [derivation]: Chain derivation.
+///
+/// ## Returns
+/// `#ok(scope)` or `#err(TheoryError)`.
+local collect_law_scope(
+  registry: TheoryRegistry,
+  ambient_laws: Map(int, ScopedLaw),
+  derivation: ChainDerivation,
+) -> #ok(Map(int, ScopedLaw)) | #err(TheoryError) = match derivation.theory {
+  #none -> #ok(ambient_laws),
+  tid -> match theory_registry_expanded(registry, tid) {
+    #none -> {
+      msg = "unknown theory `TheoryId(" ++ diag_int_dec(tid.raw) ++ ")` referenced by `#chain`";
+      #err(#chainInvalidStep(ErrChainStep(step: 0, detail: msg, span: derivation.span)))
+    },
+    exp -> {
+      merged = loop i {
+        initial .m = ambient_laws;
+        while i < exp.laws.len;
+        match exp.laws[i] {
+          #outOfBounds -> {
+            break;
+          },
+          lw -> {
+            m' = m.set(lw.name.raw, ScopedLaw(item: lw, grade: #axiom));
+          },
+        };
+      }.m;
+      #ok(merged)
+    },
+  },
+};
+
+/// Indexes [hyps] into digest-hex buckets for `O(1)` membership lookup.
+///
+/// ## Params
+/// - [hyps]: Hypothesis expressions.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Bucket map.
+local build_hyp_map(hyps: [TheoryExpr], interner: StringInterner) -> Map(Utf8String, [TheoryExpr]) = loop i {
+  initial .m: Map(Utf8String, [TheoryExpr]) = Map();
+  while i < hyps.len;
+  h = hyps[i] else #outOfBounds -> theory_bool_lit(false);
+  k = expr_digest(h, interner).to_hex;
+  prev: [TheoryExpr] = m.get(k) else #notFound -> [];
+  m' = m.set(k, prev.push(h));
+}.m;
+
+/// State threaded across `#chain` steps during verification.
+local struct ChainLoopState {
+  summary_rel: ChainRelation,
+  grade: TheoryEvidenceGrade,
+  cited: Map(int, bool),
+  pending: [int],
+  err: TheoryError | #none,
+}
+
+/// Runs one verification iteration for step [i] in [verify_chain_derivation].
+local verify_chain_step_at(
+  i: int,
+  step: ChainStep,
+  st: ChainLoopState,
+  claims: [TheoryExpr],
+  law_scope: Map(int, ScopedLaw),
+  hyps: Map(Utf8String, [TheoryExpr]),
+  allow_assumed: bool,
+  interner: StringInterner,
+) -> ChainLoopState {
+  next_rel: ChainRelation | #none = if i == 0 { st.summary_rel } else {
+    chain_relation_compose(st.summary_rel, step.relation)
+  };
+  match next_rel {
+    #none -> {
+      p1 = "incompatible chain relations `" ++ rel_debug(st.summary_rel) ++ "` followed by `";
+      msg = p1 ++ rel_debug(step.relation) ++ "`";
+      st with { err = #chainInvalidStep(ErrChainStep(step: i, detail: msg, span: step.span)) }
+    },
+    rel -> {
+      lhs = claims[i] else #outOfBounds -> theory_bool_lit(false);
+      rhs = claims[i + 1] else #outOfBounds -> theory_bool_lit(false);
+      match verify_single_link(
+        i,
+        step,
+        lhs,
+        rhs,
+        law_scope,
+        hyps,
+        allow_assumed,
+        interner,
+        st.cited,
+        st.pending,
+      ) {
+        #err(e) -> st with { err = e },
+        #ok(out) -> st with {
+          summary_rel = rel,
+          grade = theory_grade_meet(st.grade, out.grade),
+          cited = out.cited,
+          pending = out.pending_reflect,
+        },
+      }
+    },
+  }
+}
+
+/// Verifies every link and transitive relation of [derivation] strictly iteratively.
+verify_chain_derivation(
+  registry: TheoryRegistry,
+  ambient_laws: Map(int, ScopedLaw),
+  derivation: ChainDerivation,
+  allow_assumed: bool,
+  interner: StringInterner,
+) -> #ok(VerifiedChain) | #err(TheoryError) {
+  if derivation.steps.len == 0 || derivation.claims.len != derivation.steps.len + 1 {
+    msg = "chain must have >= 1 step and `claims.len() == steps.len() + 1`";
+    #err(#chainInvalidStep(ErrChainStep(step: 0, detail: msg, span: derivation.span)))
+  } else {
+    match collect_law_scope(registry, ambient_laws, derivation) {
+      #err(e) -> #err(e),
+      #ok(law_scope) -> {
+        hyps = build_hyp_map(derivation.hypotheses, interner);
+        first_rel = match derivation.steps[0] { #outOfBounds -> #eq, s -> s.relation };
+        st0 = ChainLoopState(summary_rel: first_rel, grade: #proved, cited: Map(), pending: [], err: #none);
+        st = loop i {
+          initial .cur = st0;
+          while i < derivation.steps.len && cur.err is #none;
+          match derivation.steps[i] {
+            #outOfBounds -> {
+              break;
+            },
+            step -> {
+              cur' = verify_chain_step_at(
+                i,
+                step,
+                cur,
+                derivation.claims,
+                law_scope,
+                hyps,
+                allow_assumed,
+                interner,
+              );
+            },
+          };
+        }.cur;
+        match st.err {
+          #none -> {
+            cited_laws = sort_dedup_syms(st.cited.keys());
+            start_e = derivation.claims[0] else #outOfBounds -> theory_bool_lit(false);
+            end_e = derivation.claims[derivation.steps.len] else #outOfBounds -> theory_bool_lit(false);
+            dig = compute_chain_digest(st.summary_rel, derivation.claims, cited_laws, interner);
+            #ok(
+              VerifiedChain(
+                summary_relation: st.summary_rel,
+                start: start_e,
+                end: end_e,
+                grade: st.grade,
+                cited_laws:,
+                pending_reflect_steps: st.pending,
+                chain_digest: dig,
+              ),
+            )
+          },
+          e -> #err(e),
+        }
+      },
+    }
+  }
+}

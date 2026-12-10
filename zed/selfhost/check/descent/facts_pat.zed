@@ -1,0 +1,274 @@
+//! Pattern structural-subterm extraction, numeric guards, arg-slot mapping, and type finiteness.
+//!
+//! Mirrors: crates/zed-check/src/descent/facts_pat.rs
+
+import check.descent.annots.{parse_int_lexeme};
+
+import check.descent.model.{DescentFnSig};
+
+import check.descent.numeric_expr.{NumericGuard, VarBoundGuard};
+
+import domains.interval.{Interval};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_pat};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import types.arena.{ty_arena_get};
+
+import types.arena_node.{TypeArena, TypeId, arena_mu_meta_of};
+
+import types.coll_rules.{is_finite_type};
+
+import types.mu_analysis.{has_negative_recursive_occurrence};
+
+/// Structural provenance of a local variable relative to a formal parameter.
+struct SubtermFact { param_index: int, strict: bool }
+
+/// Argument mapped to one callee parameter slot (expression or punned `label:`).
+type SlotArg = #expr(ExprId) | #punned(SymId);
+
+/// Maps ordered and named call arguments (plus optional receiver) to callee parameter slots.
+map_call_args_to_slots(callee: DescentFnSig, receiver: ExprId | #none, args: [CallArg]) -> [SlotArg | #none] {
+  n = callee.params.len;
+  init = loop i {
+    initial .s: [SlotArg | #none] = [];
+    while i < n;
+    s' = s.push(#none);
+  }.s;
+  st0: ([SlotArg | #none], int) = match receiver {
+    #none -> (init, 0),
+    r -> if n > 0 { (init.set(0, #expr(r)) else #outOfBounds -> [], 1) } else { (init, 0) },
+  };
+  loop i {
+    initial .slots: [SlotArg | #none] = st0[0];
+    initial next_pos = st0[1];
+    while i < args.len;
+    match args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      arg -> match arg.label {
+        #none -> if next_pos < n {
+          slots' = match arg.value {
+            #none -> slots,
+            e -> slots.set(next_pos, #expr(e)) else #outOfBounds -> [],
+          };
+          next_pos' = next_pos + 1;
+        },
+        lbl -> {
+          pos = loop j {
+            initial .found = -1;
+            while j < n && found < 0;
+            found' = match callee.params[j] {
+              #outOfBounds -> found,
+              p -> if p.name.raw == lbl.raw then j else found,
+            };
+          }.found;
+          if pos >= 0 && pos < slots.len {
+            val: SlotArg = match arg.value { #none -> #punned(lbl), e -> #expr(e) };
+            slots' = slots.set(pos, val) else #outOfBounds -> [];
+          };
+        },
+      },
+    };
+  }.slots
+}
+
+/// Extracts the integer interval from a parameter type if it is an `Int` domain.
+extract_param_interval(arena: TypeArena, ty: TypeId) -> Interval | #none = match ty_arena_get(arena, ty) {
+  #int(dom) -> dom.interval,
+  _ -> #none,
+};
+
+/// Returns `true` iff [ty] supports structural descent (non-negative `Mu` or finite compound).
+is_structural_descent_type(arena: TypeArena, ty: TypeId) -> bool {
+  if has_negative_recursive_occurrence(arena, ty.raw) { false } else if arena_mu_meta_of(
+    arena,
+    ty,
+  ).contains_mu { true } else {
+    match ty_arena_get(arena, ty) {
+      #array(_, _) -> true,
+      #tuple(_) -> true,
+      #record(_) -> true,
+      #atomPayload(_, _) -> true,
+      #union(_) -> true,
+      #set(_) -> true,
+      #morphism(_, _, _, fin) -> fin,
+      _ -> false,
+    }
+  }
+}
+
+/// Returns `true` iff [ty] is a finite collection/range/string/bytes carrier.
+is_finite_collection_ty(arena: TypeArena, ty: TypeId) -> bool {
+  if is_finite_type(arena, ty.raw) { true } else {
+    match ty_arena_get(arena, ty) {
+      #array(_, _) -> true,
+      #set(_) -> true,
+      #morphism(_, _, _, fin) -> fin,
+      #range(_, fin) -> fin,
+      #utf8String -> true,
+      #bytes -> true,
+      _ -> false,
+    }
+  }
+}
+
+/// Pushes pattern fields onto [stk] and punned field binders onto [acc].
+local push_pat_field_subterms(
+  fields: [PatField],
+  param_index: int,
+  stk: [(PatId, bool)],
+  acc: [(SymId, SubtermFact)],
+) -> ([(PatId, bool)], [(SymId, SubtermFact)]) {
+  st = loop i {
+    initial .s = stk;
+    initial .a = acc;
+    while i < fields.len;
+    match fields[i] {
+      #outOfBounds -> {
+        break;
+      },
+      f -> match f.pat {
+        #none -> {
+          a' = a.push((f.name, SubtermFact(param_index:, strict: true)));
+        },
+        fp -> {
+          s' = s.push((fp, true));
+        },
+      },
+    };
+  };
+  (st.s, st.a)
+}
+
+/// Iteratively extracts strictly proper structural subterm binders from [root] matching [base].
+extract_pat_subterms(ast: AstArena, root: PatId, base: SubtermFact) -> [(SymId, SubtermFact)] = loop {
+  initial stk: [(PatId, bool)] = [(root, base.strict)];
+  initial .acc: [(SymId, SubtermFact)] = [];
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, item) -> {
+      pid = item[0];
+      strict = item[1];
+      match arena_pat(ast, pid) {
+        #name(sym) -> {
+          stk' = rest;
+          acc' = acc.push((sym, SubtermFact(param_index: base.param_index, strict:)));
+        },
+        #is(ip) -> {
+          stk' = rest;
+          acc' = match ip.binder {
+            #none -> acc,
+            sym -> acc.push((sym, SubtermFact(param_index: base.param_index, strict:))),
+          };
+        },
+        #atom(ap) -> {
+          s1 = loop i {
+            initial .s = rest;
+            while i < ap.ordered.len;
+            s' = s.push((ap.ordered[i] else #outOfBounds -> -1, true));
+          }.s;
+          r = push_pat_field_subterms(ap.fields, base.param_index, s1, acc);
+          stk' = r[0];
+          acc' = r[1];
+        },
+        #ctor(cp) -> {
+          r = push_pat_field_subterms(cp.fields, base.param_index, rest, acc);
+          stk' = r[0];
+          acc' = r[1];
+        },
+        #record(fs) -> {
+          r = push_pat_field_subterms(fs, base.param_index, rest, acc);
+          stk' = r[0];
+          acc' = r[1];
+        },
+        #tuple(xs) -> {
+          stk' = loop i {
+            initial .s = rest;
+            while i < xs.len;
+            s' = s.push((xs[i] else #outOfBounds -> -1, true));
+          }.s;
+        },
+        #list(lp) -> {
+          stk' = loop i {
+            initial .s = rest;
+            while i < lp.items.len;
+            s' = s.push((lp.items[i] else #outOfBounds -> -1, true));
+          }.s;
+          acc' = match lp.rest {
+            #none -> acc,
+            r -> acc.push(
+              (r, SubtermFact(param_index: base.param_index, strict: strict || lp.items.len > 0)),
+            ),
+          };
+        },
+        #or(alts) -> {
+          stk' = loop i {
+            initial .s = rest;
+            while i < alts.len;
+            s' = s.push((alts[i] else #outOfBounds -> -1, strict));
+          }.s;
+        },
+        _ -> {
+          stk' = rest;
+        },
+      };
+    },
+  };
+}.acc;
+
+/// Parses an integer pattern literal to its signed integer value.
+local pat_int_val(ast: AstArena, it: StringInterner, pid: PatId) -> int | #none = match arena_pat(ast, pid) {
+  #int(ip) -> {
+    txt = match interner_resolve(it, ip.text) { #none -> "", s -> s };
+    match parse_int_lexeme(txt) { #none -> #none, v -> if ip.neg then -v else v }
+  },
+  _ -> #none,
+};
+
+/// Extracts integer literal/range guards from [pat_id] for scrutinee [var], returning `(arm_g, next_prior)`.
+extract_pat_numeric_guards(
+  ast: AstArena,
+  it: StringInterner,
+  pat_id: PatId,
+  var: SymId,
+  arm_guards: [NumericGuard],
+  prior_negated: [NumericGuard],
+) -> ([NumericGuard], [NumericGuard]) = match arena_pat(ast, pat_id) {
+  #int(_) -> match pat_int_val(ast, it, pat_id) {
+    #none -> (arm_guards, prior_negated),
+    v -> (
+      arm_guards.push(#lower(VarBoundGuard(var:, bound: v))).push(#upper(VarBoundGuard(var:, bound: v))),
+      prior_negated.push(#neConst(VarBoundGuard(var:, bound: v))),
+    ),
+  },
+  #range(rp) -> {
+    g1: [NumericGuard] = match pat_int_val(ast, it, rp.low) {
+      #none -> arm_guards,
+      lo -> arm_guards.push(#lower(VarBoundGuard(var:, bound: lo))),
+    };
+    g2: [NumericGuard] = match rp.high {
+      #none -> g1,
+      hp -> match pat_int_val(ast, it, hp) {
+        #none -> g1,
+        hi -> {
+          up = if rp.kind is #below then hi - 1 else hi;
+          g1.push(#upper(VarBoundGuard(var:, bound: up)))
+        },
+      },
+    };
+    (g2, prior_negated)
+  },
+  _ -> (arm_guards, prior_negated),
+};

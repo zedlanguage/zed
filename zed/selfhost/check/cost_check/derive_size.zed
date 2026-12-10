@@ -1,0 +1,169 @@
+//! Derived cost lattice carrier ([DerivedCost]) and AST size-expression extraction (`size_expr_of`).
+//!
+//! Mirrors: crates/zed-check/src/cost_check/derive_size.rs
+
+import check.cost_check.annot_expr.{SizeScope};
+
+import check.cost_check.expr.{COST_U64_MAX, CostExpr, SizeVar, cost_constant, cost_var, cost_zero};
+
+import check.cost_check.expr_ops.{cost_add, cost_max_join, cost_min_join};
+
+import check.descent.annots.{const_eval_int};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Bottom-up derived cost, critical-path depth, allocation, stack, and fusion summary.
+struct DerivedCost {
+  work_lb: CostExpr,
+  work_ub: CostExpr,
+  depth_ub: CostExpr,
+  alloc_bytes_ub: CostExpr,
+  stack_bytes_ub: int,
+  fused: bool,
+  materialized: bool,
+}
+
+/// Constant leaf expression cost (`work = 1, depth = 1, alloc = 0, stack = 0`).
+dc_const_one() -> DerivedCost = DerivedCost(
+  work_lb: cost_constant(1),
+  work_ub: cost_constant(1),
+  depth_ub: cost_constant(1),
+  alloc_bytes_ub: cost_zero(),
+  stack_bytes_ub: 0,
+  fused: true,
+  materialized: false,
+);
+
+/// Zero-cost neutral element for sequential composition.
+dc_zero() -> DerivedCost = DerivedCost(
+  work_lb: cost_zero(),
+  work_ub: cost_zero(),
+  depth_ub: cost_zero(),
+  alloc_bytes_ub: cost_zero(),
+  stack_bytes_ub: 0,
+  fused: true,
+  materialized: false,
+);
+
+/// Unbounded top element (`work_ub = #unbounded, depth_ub = #unbounded`).
+dc_unbounded() -> DerivedCost = DerivedCost(
+  work_lb: cost_constant(1),
+  work_ub: #unbounded,
+  depth_ub: #unbounded,
+  alloc_bytes_ub: #unbounded,
+  stack_bytes_ub: COST_U64_MAX,
+  fused: false,
+  materialized: true,
+);
+
+/// Sequential composition `a ; b` (work/depth/alloc add, stack takes max, fused conjoins).
+dc_seq(a: DerivedCost, b: DerivedCost) -> DerivedCost = DerivedCost(
+  work_lb: cost_add(a.work_lb, b.work_lb),
+  work_ub: cost_add(a.work_ub, b.work_ub),
+  depth_ub: cost_add(a.depth_ub, b.depth_ub),
+  alloc_bytes_ub: cost_add(a.alloc_bytes_ub, b.alloc_bytes_ub),
+  stack_bytes_ub: if a.stack_bytes_ub > b.stack_bytes_ub then a.stack_bytes_ub else b.stack_bytes_ub,
+  fused: a.fused && b.fused,
+  materialized: a.materialized || b.materialized,
+);
+
+/// Control-flow branch join `branch(a, b)` (min lower bound, max upper bounds).
+dc_branch(a: DerivedCost, b: DerivedCost) -> DerivedCost = DerivedCost(
+  work_lb: cost_min_join(a.work_lb, b.work_lb),
+  work_ub: cost_max_join(a.work_ub, b.work_ub),
+  depth_ub: cost_max_join(a.depth_ub, b.depth_ub),
+  alloc_bytes_ub: cost_max_join(a.alloc_bytes_ub, b.alloc_bytes_ub),
+  stack_bytes_ub: if a.stack_bytes_ub > b.stack_bytes_ub then a.stack_bytes_ub else b.stack_bytes_ub,
+  fused: a.fused && b.fused,
+  materialized: a.materialized || b.materialized,
+);
+
+/// Extracts an exact constant iteration count from a range/array iterator expression, or `#none`.
+exact_const_iter_len(ast: AstArena, it: StringInterner, eid: ExprId) -> int | #none = match arena_expr(
+  ast,
+  eid,
+) {
+  #array(xs) -> xs.len,
+  #range(r) -> match const_eval_int(ast, it, r.start) {
+    #none -> #none,
+    lo -> match r.end {
+      #none -> #none,
+      hi_e -> match const_eval_int(ast, it, hi_e) {
+        #none -> #none,
+        hi -> {
+          diff = match r.kind { #below -> hi - lo, #through -> hi - lo + 1, #open -> -1 };
+          if diff >= 0 then diff else 0
+        },
+      },
+    },
+  },
+  _ -> #none,
+};
+
+/// Returns `true` when [eid] is statically proved non-negative (non-negative literal or length facet).
+is_proven_nonneg(ast: AstArena, it: StringInterner, eid: ExprId) -> bool = match const_eval_int(
+  ast,
+  it,
+  eid,
+) {
+  #none -> match arena_expr(ast, eid) {
+    #readFacet(rf) -> match interner_resolve(it, rf.facet) { "len" -> true, "card" -> true, _ -> false },
+    _ -> false,
+  },
+  v -> v >= 0,
+};
+
+/// Derives a sound symbolic size upper bound for expression [eid] under [scope].
+size_expr_of(ast: AstArena, it: StringInterner, eid: ExprId, scope: SizeScope) -> CostExpr {
+  match arena_expr(ast, eid) {
+    #int(_) -> match const_eval_int(ast, it, eid) {
+      #none -> #unbounded,
+      v -> if v >= 0 then cost_constant(v) else #unbounded,
+    },
+    #array(xs) -> cost_constant(xs.len),
+    #name(sym) -> match scope.local_aliases.get(sym.raw) {
+      #notFound -> match scope.param_idx.get(sym.raw) {
+        #notFound -> #unbounded,
+        idx -> {
+          is_c = scope.param_is_coll.get(idx) else #notFound -> false;
+          sv: SizeVar = if is_c then #len(idx) else #param(idx);
+          cost_var(sv)
+        },
+      },
+      ce -> ce,
+    },
+    #readFacet(rf) -> {
+      fn_s = match interner_resolve(it, rf.facet) { #none -> "", s -> s };
+      match arena_expr(ast, rf.receiver) {
+        #name(psym) -> match scope.param_idx.get(psym.raw) {
+          #notFound -> #unbounded,
+          idx -> if fn_s == "len" { cost_var(#len(idx)) } else if fn_s == "card" {
+            cost_var(#card(idx))
+          } else { #unbounded },
+        },
+        _ -> #unbounded,
+      }
+    },
+    #range(r) -> match exact_const_iter_len(ast, it, eid) {
+      #none -> match r.end {
+        #none -> #unbounded,
+        hi_e -> {
+          hi_sz = size_expr_of(ast, it, hi_e, scope);
+          match r.kind { #through -> cost_add(hi_sz, cost_constant(1)), _ -> hi_sz }
+        },
+      },
+      k -> cost_constant(k),
+    },
+    #methodCall(mc) -> {
+      mn = match interner_resolve(it, mc.method) { #none -> "", s -> s };
+      if mn == "map" || mn == "filter" || mn == "rev" || mn == "sort" || mn == "collect" || mn == "toArray" {
+        size_expr_of(ast, it, mc.receiver, scope)
+      } else { #unbounded }
+    },
+    _ -> #unbounded,
+  }
+}

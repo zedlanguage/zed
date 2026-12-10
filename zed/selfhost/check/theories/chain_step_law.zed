@@ -1,0 +1,333 @@
+//! `#chain` relation, step, and scoped-law types plus law-rewrite and law-use verification helpers.
+//!
+//! Mirrors: crates/zed-check/src/theories/chain_step.rs
+
+import check.theories.error.{ErrChainStep, TheoryError};
+
+import check.theories.expr.{
+  TheoryBinOp,
+  TheoryExpr,
+  TheoryPath,
+  TheoryRewriteDir,
+  theory_binary,
+  theory_bool_lit,
+};
+
+import check.theories.expr_rewrite.{rewrite_at_path};
+
+import check.theories.expr_subst.{expr_digest, subst_expr};
+
+import check.theories.expr_traits.{theory_expr_eq};
+
+import check.theories.hash.{sym_str};
+
+import check.theories.model.{TheoryEvidenceGrade, TheoryLaw, theory_grade_is_proof_grade};
+
+import diag.text_util.{diag_int_dec};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+/// Framed `Domain::Cert` BLAKE3 tag for verified `#chain` derivation digests.
+CHAIN_DERIVATION_HASH_TAG = "zed.check.theories.chain.v1";
+
+/// Transitive binary relation connecting adjacent `#chain` claims.
+type ChainRelation = #eq | #le | #lt | #ge | #gt | #implies;
+
+/// Converts [rel] to its corresponding [TheoryBinOp].
+chain_relation_to_bin_op(rel: ChainRelation) -> TheoryBinOp = match rel {
+  #eq -> #eq,
+  #le -> #le,
+  #lt -> #lt,
+  #ge -> #ge,
+  #gt -> #gt,
+  #implies -> #implies,
+};
+
+/// Returns the canonical hash tag byte (`0..=5`) for [rel].
+chain_relation_tag(rel: ChainRelation) -> int = match rel {
+  #eq -> 0,
+  #le -> 1,
+  #lt -> 2,
+  #ge -> 3,
+  #gt -> 4,
+  #implies -> 5,
+};
+
+/// Composes two adjacent chain relations transitively, returning `#none` when incompatible.
+chain_relation_compose(cur: ChainRelation, nxt: ChainRelation) -> ChainRelation | #none = match cur {
+  #eq -> nxt,
+  #le -> match nxt { #eq -> #le, #le -> #le, #lt -> #lt, _ -> #none },
+  #lt -> match nxt { #eq -> #lt, #le -> #lt, #lt -> #lt, _ -> #none },
+  #ge -> match nxt { #eq -> #ge, #ge -> #ge, #gt -> #gt, _ -> #none },
+  #gt -> match nxt { #eq -> #gt, #ge -> #gt, #gt -> #gt, _ -> #none },
+  #implies -> match nxt { #eq -> #implies, #implies -> #implies, _ -> #none },
+};
+
+/// Payload of `#lawRewrite` in [ChainLinkKind].
+struct LinkLawRewrite {
+  law_name: SymId,
+  direction: TheoryRewriteDir,
+  at: TheoryPath,
+  rewrite_rhs: bool,
+  bindings: [(SymId, TheoryExpr)],
+}
+
+/// Payload of `#lawUse` in [ChainLinkKind].
+struct LinkLawUse { law_name: SymId, args: [TheoryExpr] }
+
+/// Payload of `#reflectHint` in [ChainLinkKind].
+struct LinkReflectHint { normalizer: SymId, formula_digest: Digest }
+
+/// Justification for a single `#chain` link `claims[i] R claims[i + 1]`.
+type ChainLinkKind = #reflexivity
+  | #hypothesis
+  | #symmetryHyp
+  | #lawRewrite(LinkLawRewrite)
+  | #lawUse(LinkLawUse)
+  | #reflectHint(LinkReflectHint)
+  | #assume(Utf8String);
+
+/// One step linking `claims[i]` to `claims[i + 1]` inside a `ChainDerivation`.
+struct ChainStep { relation: ChainRelation, justification: ChainLinkKind, span: Span }
+
+/// Scoped law entry `(item, grade)` used by `#chain` verification.
+struct ScopedLaw { item: TheoryLaw, grade: TheoryEvidenceGrade }
+
+/// Constructs a `#chainInvalidStep` error.
+step_err(idx: int, detail: Utf8String, span: Span) -> TheoryError = #chainInvalidStep(
+  ErrChainStep(step: idx, detail:, span:),
+);
+
+/// Formats a [TheoryEvidenceGrade] for chain diagnostics.
+local grade_str(g: TheoryEvidenceGrade) -> Utf8String = match g {
+  #unknown -> "Unknown",
+  #obligated -> "Obligated",
+  #bounded -> "Bounded",
+  #assumed -> "Assumed",
+  #checkedExhaustive -> "CheckedExhaustive",
+  #proved -> "Proved",
+  #axiom -> "Axiom",
+};
+
+/// Enforces that [grade] satisfies proof-grade requirements for a cited law.
+local enforce_law_grade(
+  idx: int,
+  span: Span,
+  law_name: SymId,
+  grade: TheoryEvidenceGrade,
+  allow_assumed: bool,
+  interner: StringInterner,
+) -> #ok | #err(TheoryError) {
+  if theory_grade_is_proof_grade(grade) || allow_assumed && grade is #assumed { #ok } else {
+    msg = "law `" ++ sym_str(interner, law_name) ++ "` has non-proof grade `" ++ grade_str(grade) ++ "`";
+    #err(step_err(idx, msg, span))
+  }
+}
+
+/// Checks whether [target] appears in hypothesis map [hyps] keyed by digest hex.
+hyp_contains(target: TheoryExpr, hyps: Map(Utf8String, [TheoryExpr]), interner: StringInterner) -> bool {
+  k = expr_digest(target, interner).to_hex;
+  match hyps.get(k) {
+    #notFound -> false,
+    bucket -> loop i {
+      initial .found = false;
+      while i < bucket.len && !found;
+      h = bucket[i] else #outOfBounds -> theory_bool_lit(false);
+      if theory_expr_eq(h, target) {
+        found' = true;
+      };
+    }.found,
+  }
+}
+
+/// Verifies every instantiated premise of [lw] appears in [hyps].
+local check_law_premises(
+  idx: int,
+  span: Span,
+  lw: TheoryLaw,
+  bmap: Map(int, TheoryExpr),
+  hyps: Map(Utf8String, [TheoryExpr]),
+  interner: StringInterner,
+) -> #ok | #err(TheoryError) {
+  res = loop i {
+    initial .err: TheoryError | #none = #none;
+    while i < lw.premises.len && err is #none;
+    p = lw.premises[i] else #outOfBounds -> theory_bool_lit(false);
+    match subst_expr(p, bmap, span) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(inst) -> if !hyp_contains(inst, hyps, interner) {
+        err' = step_err(idx, "unsatisfied law premise #" ++ diag_int_dec(i), span);
+      },
+    };
+  };
+  match res.err { #none -> #ok, e -> #err(e) }
+}
+
+/// Builds a validated binder-to-expression map for `#lawRewrite`.
+local build_bind_map(idx: int, span: Span, binders: [SymId], bindings: [(SymId, TheoryExpr)]) -> #ok(
+  Map(int, TheoryExpr),
+)
+  | #err(TheoryError) {
+  bs = loop i {
+    initial .set_b: Map(int, bool) = Map();
+    initial .dup = false;
+    while i < binders.len && !dup;
+    b = binders[i] else #outOfBounds -> SymId(raw: 0);
+    if set_b.contains(b.raw) {
+      dup' = true;
+    } else {
+      set_b' = set_b.set(b.raw, true);
+    };
+  };
+  if bs.dup { #err(step_err(idx, "law declares duplicate binder", span)) } else {
+    bm = loop i {
+      initial .m: Map(int, TheoryExpr) = Map();
+      initial .dup = false;
+      while i < bindings.len && !dup;
+      match bindings[i] {
+        #outOfBounds -> {
+          break;
+        },
+        pair -> if m.contains(pair[0].raw) {
+          dup' = true;
+        } else {
+          m' = m.set(pair[0].raw, pair[1]);
+        },
+      };
+    };
+    if bm.dup { #err(step_err(idx, "duplicate binder in rewrite instantiation", span)) } else {
+      all_present = bm.m.keys().len == binders.len
+        && loop i {
+          initial .ok = true;
+          while i < binders.len && ok;
+          b = binders[i] else #outOfBounds -> SymId(raw: 0);
+          if !bm.m.contains(b.raw) {
+            ok' = false;
+          };
+        }.ok;
+      if all_present { #ok(bm.m) } else {
+        #err(step_err(idx, "rewrite bindings do not match law binders", span))
+      }
+    }
+  }
+}
+
+/// Verifies a `#lawRewrite` link step.
+check_law_rewrite(
+  idx: int,
+  step: ChainStep,
+  lhs: TheoryExpr,
+  rhs: TheoryExpr,
+  rw: LinkLawRewrite,
+  laws: Map(int, ScopedLaw),
+  hyps: Map(Utf8String, [TheoryExpr]),
+  allow_assumed: bool,
+  interner: StringInterner,
+) -> #ok(TheoryEvidenceGrade) | #err(TheoryError) {
+  if !(step.relation is #eq) {
+    #err(step_err(idx, "`LawRewrite` is valid only on `==` chain links", step.span))
+  } else {
+    match laws.get(rw.law_name.raw) {
+      #notFound -> #err(step_err(idx, "unknown law `" ++ sym_str(interner, rw.law_name) ++ "`", step.span)),
+      entry -> match enforce_law_grade(idx, step.span, rw.law_name, entry.grade, allow_assumed, interner) {
+        #err(e) -> #err(e),
+        #ok -> match build_bind_map(idx, step.span, entry.item.binders, rw.bindings) {
+          #err(e) -> #err(e),
+          #ok(bmap) -> match check_law_premises(idx, step.span, entry.item, bmap, hyps, interner) {
+            #err(e) -> #err(e),
+            #ok -> match entry.item.conclusion {
+              #binary(b) -> if b.op is #eq {
+                match subst_expr(b.lhs, bmap, step.span) {
+                  #err(e) -> #err(e),
+                  #ok(inst_l) -> match subst_expr(b.rhs, bmap, step.span) {
+                    #err(e) -> #err(e),
+                    #ok(inst_r) -> {
+                      pat = match rw.direction { #leftToRight -> inst_l, #rightToLeft -> inst_r };
+                      repl = match rw.direction { #leftToRight -> inst_r, #rightToLeft -> inst_l };
+                      src = if rw.rewrite_rhs then rhs else lhs;
+                      tgt = if rw.rewrite_rhs then lhs else rhs;
+                      match rewrite_at_path(src, rw.at, pat, repl, idx, step.span) {
+                        #err(e) -> #err(e),
+                        #ok(rewritten) -> if theory_expr_eq(rewritten, tgt) { #ok(entry.grade) } else {
+                          msg = "rewritten claim does not match adjacent chain endpoint";
+                          #err(step_err(idx, msg, step.span))
+                        },
+                      }
+                    },
+                  },
+                }
+              } else {
+                msg = "law `" ++ sym_str(interner, rw.law_name) ++ "` conclusion is not an equality";
+                #err(step_err(idx, msg, step.span))
+              },
+              _ -> {
+                msg = "law `" ++ sym_str(interner, rw.law_name) ++ "` conclusion is not an equality";
+                #err(step_err(idx, msg, step.span))
+              },
+            },
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Verifies a `#lawUse` link step.
+check_law_use(
+  idx: int,
+  step: ChainStep,
+  lhs: TheoryExpr,
+  rhs: TheoryExpr,
+  lu: LinkLawUse,
+  laws: Map(int, ScopedLaw),
+  hyps: Map(Utf8String, [TheoryExpr]),
+  allow_assumed: bool,
+  interner: StringInterner,
+) -> #ok(TheoryEvidenceGrade) | #err(TheoryError) = match laws.get(lu.law_name.raw) {
+  #notFound -> #err(step_err(idx, "unknown law `" ++ sym_str(interner, lu.law_name) ++ "`", step.span)),
+  entry -> match enforce_law_grade(idx, step.span, lu.law_name, entry.grade, allow_assumed, interner) {
+    #err(e) -> #err(e),
+    #ok -> if lu.args.len != entry.item.binders.len {
+      p1 = "law `" ++ sym_str(interner, lu.law_name) ++ "` expects " ++ diag_int_dec(entry.item.binders.len);
+      #err(step_err(idx, p1 ++ " arguments, got " ++ diag_int_dec(lu.args.len), step.span))
+    } else {
+      bm = loop i {
+        initial .m: Map(int, TheoryExpr) = Map();
+        initial .dup: SymId | #none = #none;
+        while i < lu.args.len && dup is #none;
+        b = entry.item.binders[i] else #outOfBounds -> SymId(raw: 0);
+        a = lu.args[i] else #outOfBounds -> theory_bool_lit(false);
+        if m.contains(b.raw) {
+          dup' = b;
+        } else {
+          m' = m.set(b.raw, a);
+        };
+      };
+      match bm.dup {
+        #none -> match check_law_premises(idx, step.span, entry.item, bm.m, hyps, interner) {
+          #err(e) -> #err(e),
+          #ok -> match subst_expr(entry.item.conclusion, bm.m, step.span) {
+            #err(e) -> #err(e),
+            #ok(inst) -> {
+              expected = theory_binary(chain_relation_to_bin_op(step.relation), lhs, rhs);
+              if theory_expr_eq(inst, expected) { #ok(entry.grade) } else {
+                msg = "instantiated law `" ++ sym_str(interner, lu.law_name) ++ "` does not match chain link";
+                #err(step_err(idx, msg, step.span))
+              }
+            },
+          },
+        },
+        db -> {
+          p1 = "law `" ++ sym_str(interner, lu.law_name) ++ "` declares duplicate binder `";
+          #err(step_err(idx, p1 ++ sym_str(interner, db) ++ "`", step.span))
+        },
+      }
+    },
+  },
+};

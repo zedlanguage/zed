@@ -1,0 +1,205 @@
+//! Sound loop trip-count prover matching guard variables to `Stmt::Initial` and unique primed `v'` updates.
+//!
+//! Mirrors: crates/zed-check/src/cost_check/derive_loop.rs
+
+import check.cost_check.annot_expr.{SizeScope};
+
+import check.cost_check.derive_size.{is_proven_nonneg, size_expr_of};
+
+import check.cost_check.expr.{CostExpr, cost_constant};
+
+import check.cost_check.expr_ops.{cost_add, cost_log_upper};
+
+import check.descent.annots.{const_eval_int};
+
+import diag.text_util.{str_slice_bytes};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Collects `(inits, updates)` from top-level loop statements (`base_name -> unique expr | #none`).
+local collect_loop_state(ast: AstArena, it: StringInterner, stmts: [StmtId]) -> (
+  Map(int, ExprId | #none),
+  Map(Utf8String, ExprId | #none),
+) {
+  res = loop i {
+    initial .inits: Map(int, ExprId | #none) = Map();
+    initial .updates: Map(Utf8String, ExprId | #none) = Map();
+    while i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> -1;
+    (inits', updates') = match arena_stmt(ast, sid) {
+      #initial(si) -> match si.target {
+        #typed(t) -> {
+          v: ExprId | #none = if inits.contains(t.name.raw) then #none else si.value;
+          (inits.set(t.name.raw, v), updates)
+        },
+        #names(ns) -> if ns.len == 1 {
+          nm = ns[0] else #outOfBounds -> SymId(raw: 0);
+          v: ExprId | #none = if inits.contains(nm.raw) then #none else si.value;
+          (inits.set(nm.raw, v), updates)
+        } else { (inits, updates) },
+        _ -> (inits, updates),
+      },
+      #bind(sb) -> if sb.targets.len == 1 {
+        upd2 = match sb.targets[0] {
+          #outOfBounds -> updates,
+          #wild -> updates,
+          #name(sym) -> match interner_resolve(it, sym) {
+            #none -> updates,
+            s -> {
+              n = s.byte_len;
+              if n > 1 && (s.byte_at(n - 1) else #outOfBounds -> 0) == 39 {
+                base = str_slice_bytes(s, 0, n - 1);
+                v: ExprId | #none = if updates.contains(base) then #none else sb.value;
+                updates.set(base, v)
+              } else { updates }
+            },
+          },
+        };
+        (inits, upd2)
+      } else { (inits, updates) },
+      _ -> (inits, updates),
+    };
+  };
+  (res.inits, res.updates)
+}
+
+/// Classifies the step update `v' = upd` relative to [v_sym]: `1` add, `2` sub, `3` mul, `4` div, `0` other.
+local classify_step(ast: AstArena, it: StringInterner, v_sym: SymId, upd: ExprId) -> int = match arena_expr(
+  ast,
+  upd,
+) {
+  #binary(b) -> {
+    l_is_v = match arena_expr(ast, b.lhs) { #name(s) -> s.raw == v_sym.raw, _ -> false };
+    r_is_v = match arena_expr(ast, b.rhs) { #name(s) -> s.raw == v_sym.raw, _ -> false };
+    match b.op {
+      #add -> if l_is_v {
+        match const_eval_int(ast, it, b.rhs) { #none -> 0, k -> if k >= 1 then 1 else 0 }
+      } else if r_is_v {
+        match const_eval_int(ast, it, b.lhs) { #none -> 0, k -> if k >= 1 then 1 else 0 }
+      } else { 0 },
+      #sub -> if l_is_v {
+        match const_eval_int(ast, it, b.rhs) { #none -> 0, k -> if k >= 1 then 2 else 0 }
+      } else { 0 },
+      #mul -> if l_is_v {
+        match const_eval_int(ast, it, b.rhs) { #none -> 0, k -> if k >= 2 then 3 else 0 }
+      } else if r_is_v {
+        match const_eval_int(ast, it, b.lhs) { #none -> 0, k -> if k >= 2 then 3 else 0 }
+      } else { 0 },
+      #intDiv -> if l_is_v {
+        match const_eval_int(ast, it, b.rhs) { #none -> 0, k -> if k >= 2 then 4 else 0 }
+      } else { 0 },
+      _ -> 0,
+    }
+  },
+  _ -> 0,
+};
+
+/// Flips a comparison operator for symmetric guard orientation.
+local flip_cmp(op: BinOp) -> BinOp = match op {
+  #lt -> #gt,
+  #le -> #ge,
+  #gt -> #lt,
+  #ge -> #le,
+  other -> other,
+};
+
+/// Attempts to prove a trip-count bound for guard `var_expr op bound_expr`.
+local try_guard_side(
+  ast: AstArena,
+  it: StringInterner,
+  var_expr: ExprId,
+  op: BinOp,
+  bound_expr: ExprId,
+  is_until: bool,
+  inits: Map(int, ExprId | #none),
+  updates: Map(Utf8String, ExprId | #none),
+  scope: SizeScope,
+) -> CostExpr | #none = match arena_expr(ast, var_expr) {
+  #name(vsym) -> match interner_resolve(it, vsym) {
+    #none -> #none,
+    vname -> {
+      init_e: ExprId | #none = inits.get(vsym.raw) else #notFound -> #none;
+      upd_e: ExprId | #none = updates.get(vname) else #notFound -> #none;
+      match init_e {
+        #none -> #none,
+        ie -> match upd_e {
+          #none -> #none,
+          ue -> {
+            upward = if is_until then op is #ge || op is #gt else op is #lt || op is #le;
+            step_k = classify_step(ast, it, vsym, ue);
+            if upward && step_k == 1 && is_proven_nonneg(ast, it, ie) {
+              cost_add(size_expr_of(ast, it, bound_expr, scope), cost_constant(1))
+            } else if upward && step_k == 3 {
+              match const_eval_int(ast, it, ie) {
+                #none -> #none,
+                iv -> if iv >= 1 {
+                  cost_add(cost_log_upper(size_expr_of(ast, it, bound_expr, scope)), cost_constant(1))
+                } else { #none },
+              }
+            } else if !upward && step_k == 2 && is_proven_nonneg(ast, it, bound_expr) {
+              cost_add(size_expr_of(ast, it, ie, scope), cost_constant(1))
+            } else if !upward && step_k == 4 && is_proven_nonneg(ast, it, bound_expr) {
+              cost_add(cost_log_upper(size_expr_of(ast, it, ie, scope)), cost_constant(1))
+            } else { #none }
+          },
+        },
+      }
+    },
+  },
+  _ -> #none,
+};
+
+/// Estimates a sound upper bound on `loop { ... }` trip count by matching guard variables to init and `v'`.
+derive_loop_trip_count(
+  ast: AstArena,
+  it: StringInterner,
+  body: ExprId,
+  scope: SizeScope,
+) -> CostExpr = match arena_expr(ast, body) {
+  #block(b) -> {
+    iu = collect_loop_state(ast, it, b.stmts);
+    inits = iu[0];
+    updates = iu[1];
+    found = loop i {
+      initial .res: CostExpr | #none = #none;
+      while i < b.stmts.len && res is #none;
+      sid = b.stmts[i] else #outOfBounds -> -1;
+      cond_info: (bool, ExprId) | #none = match arena_stmt(ast, sid) {
+        #while(c) -> (false, c),
+        #until(c) -> (true, c),
+        _ -> #none,
+      };
+      res' = match cond_info {
+        #none -> res,
+        ci -> match arena_expr(ast, ci[1]) {
+          #binary(bin) -> if bin.op is #lt || bin.op is #le || bin.op is #gt || bin.op is #ge {
+            r1 = try_guard_side(ast, it, bin.lhs, bin.op, bin.rhs, ci[0], inits, updates, scope);
+            match r1 {
+              #none -> try_guard_side(
+                ast,
+                it,
+                bin.rhs,
+                flip_cmp(bin.op),
+                bin.lhs,
+                ci[0],
+                inits,
+                updates,
+                scope,
+              ),
+              t -> t,
+            }
+          } else { res },
+          _ -> res,
+        },
+      };
+    }.res;
+    match found { #none -> #unbounded, t -> t }
+  },
+  _ -> #unbounded,
+};

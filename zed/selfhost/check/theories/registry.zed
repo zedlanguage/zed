@@ -1,0 +1,202 @@
+//! Algebraic theory registry, `O(V + E)` iterative diamond import expansion, and model checking facade.
+//!
+//! Mirrors: crates/zed-check/src/theories/registry.rs
+
+import check.theories.conform.{check_model_conformance_impl};
+
+import check.theories.conform_topo.{topo_order_batch};
+
+import check.theories.error.{ErrDuplicateMember, ErrUnknownBase, TheoryError};
+
+import check.theories.hash.{sym_str};
+
+import check.theories.model.{
+  ConformanceReport,
+  ExpandedTheory,
+  ModelDecl,
+  TheoryDecl,
+  TheoryId,
+  theory_import_plain,
+};
+
+import check.theories.registry_expand.{expand_theory_dag, validate_base_imports, validate_own_ops};
+
+import ds.id.{u32_max};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, SymId};
+
+import types.arena_node.{TypeArena};
+
+/// Flat-arena registry of validated algebraic theories and cached model conformance verdicts.
+///
+/// ## Fields
+/// - [decls]: Registered theory declarations in allocation order.
+/// - [expanded]: Flattened, diamond-deduplicated theory views.
+/// - [by_name]: Map from theory `SymId.raw` to [TheoryId].
+/// - [conformance_cache]: Cached model conformance reports keyed by key digest hex.
+struct TheoryRegistry {
+  decls: [TheoryDecl],
+  expanded: [ExpandedTheory],
+  by_name: Map(int, TheoryId),
+  conformance_cache: Map(Utf8String, ConformanceReport),
+}
+
+/// Creates an empty [TheoryRegistry].
+theory_registry_new() -> TheoryRegistry = TheoryRegistry(
+  decls: [],
+  expanded: [],
+  by_name: Map(),
+  conformance_cache: Map(),
+);
+
+/// Returns the number of registered theories in [reg].
+theory_registry_len(reg: TheoryRegistry) -> int = reg.decls.len;
+
+/// Returns `true` when zero theories are registered in [reg].
+theory_registry_is_empty(reg: TheoryRegistry) -> bool = reg.decls.len == 0;
+
+/// Looks up a registered theory by [name] in `O(1)` time.
+theory_registry_lookup_by_name(reg: TheoryRegistry, name: SymId) -> TheoryId | #none = reg.by_name.get(
+  name.raw,
+)
+  else #notFound -> #none;
+
+/// Returns the expanded view of theory [id] in `O(1)` time.
+theory_registry_expanded(reg: TheoryRegistry, id: TheoryId) -> ExpandedTheory | #none = reg.expanded[id.raw]
+  else #outOfBounds -> #none;
+
+/// Returns the interface-pinned BLAKE3 digest of theory [id] in `O(1)` time.
+theory_registry_interface_digest(reg: TheoryRegistry, id: TheoryId) -> Digest
+  | #none = match reg.expanded[id.raw] { #outOfBounds -> #none, e -> e.interface_digest };
+
+/// Looks up a cached model conformance verdict by [key_digest] in `O(1)` time.
+theory_registry_lookup_cached(reg: TheoryRegistry, key_digest: Digest) -> ConformanceReport | #none {
+  reg.conformance_cache.get(key_digest.to_hex) else #notFound -> #none
+}
+
+/// Registers and validates [decl], expanding diamond imports iteratively in `O(V + E)`.
+theory_registry_register(
+  reg: TheoryRegistry,
+  decl: TheoryDecl,
+  arena: TypeArena,
+  interner: StringInterner,
+) -> (TheoryRegistry, #ok(TheoryId) | #err([TheoryError])) {
+  tname = sym_str(interner, decl.name);
+  if reg.by_name.contains(decl.name.raw) {
+    dm = ErrDuplicateMember(
+      theory: tname,
+      member: tname,
+      detail: "theory with this name is already registered",
+      span: decl.span,
+    );
+    (reg, #err([#duplicateMember(dm)]))
+  } else {
+    next_id = TheoryId(raw: if reg.decls.len > u32_max() then u32_max() else reg.decls.len);
+    e1 = validate_own_ops(decl, tname, interner, []);
+    e2 = validate_base_imports(decl, next_id, reg.decls.len, tname, e1);
+    if e2.len > 0 { (reg, #err(e2)) } else {
+      match expand_theory_dag(reg.expanded, next_id, decl, tname, arena, interner) {
+        #err(es) -> (reg, #err(es)),
+        #ok(exp) -> {
+          next_reg = reg with {
+            by_name = reg.by_name.set(decl.name.raw, next_id),
+            decls = reg.decls.push(decl),
+            expanded = reg.expanded.push(exp),
+          };
+          (next_reg, #ok(next_id))
+        },
+      }
+    }
+  }
+}
+
+/// Attaches resolved base theory imports to [decl] from [name_map].
+local attach_batch_imports(decl: TheoryDecl, base_names: [SymId], name_map: Map(int, TheoryId)) -> #ok(
+  TheoryDecl,
+)
+  | #err(TheoryError) {
+  res = loop j {
+    initial .imps = decl.imports;
+    initial .missing = false;
+    while j < base_names.len && !missing;
+    bsym = base_names[j] else #outOfBounds -> SymId(raw: 0);
+    match name_map.get(bsym.raw) {
+      #notFound -> {
+        missing' = true;
+      },
+      bid -> {
+        imps' = imps.push(theory_import_plain(bid, decl.span));
+      },
+    };
+  };
+  if res.missing {
+    #err(#unknownBaseTheory(ErrUnknownBase(theory: "_", base: TheoryId(raw: u32_max()), span: decl.span)))
+  } else { #ok(decl with { imports = res.imps }) }
+}
+
+/// Validates and registers a batch of theories in dependency order, rejecting cycles in `O(V + E)`.
+theory_registry_register_batch(
+  reg: TheoryRegistry,
+  decls: [(TheoryDecl, [SymId])],
+  arena: TypeArena,
+  interner: StringInterner,
+) -> (TheoryRegistry, #ok([TheoryId]) | #err([TheoryError])) = match topo_order_batch(
+  decls,
+  reg.by_name,
+  interner,
+) {
+  #err(es) -> (reg, #err(es)),
+  #ok(order) -> {
+    init_res = loop i {
+      initial .acc: [TheoryId] = [];
+      while i < decls.len;
+      acc' = acc.push(TheoryId(raw: 0));
+    }.acc;
+    st = loop i {
+      initial .cur = reg;
+      initial name_map = reg.by_name;
+      initial .ids = init_res;
+      initial .err: [TheoryError] | #none = #none;
+      while i < order.len && err is #none;
+      idx = order[i] else #outOfBounds -> 0;
+      pair = decls[idx];
+      if !(pair is #outOfBounds) {
+        match attach_batch_imports(pair[0], pair[1], name_map) {
+          #err(e) -> {
+            err' = [e];
+          },
+          #ok(d_with_imps) -> {
+            rr = theory_registry_register(cur, d_with_imps, arena, interner);
+            cur' = rr[0];
+            match rr[1] {
+              #err(es) -> {
+                err' = es;
+              },
+              #ok(tid) -> {
+                name_map' = name_map.set(pair[0].name.raw, tid);
+                ids' = if idx >= 0 && idx < ids.len { ids.set(idx, tid) else #outOfBounds -> [] } else {
+                  ids
+                };
+              },
+            };
+          },
+        };
+      };
+    };
+    match st.err { #none -> (st.cur, #ok(st.ids)), es -> (st.cur, #err(es)) }
+  },
+};
+
+/// Checks model conformance for [model] against [theory_id] in [reg].
+theory_registry_check_model(
+  reg: TheoryRegistry,
+  theory_id: TheoryId,
+  model: ModelDecl,
+  arena: TypeArena,
+  interner: StringInterner,
+) -> (TheoryRegistry, #ok(ConformanceReport) | #err([TheoryError])) {
+  r = check_model_conformance_impl(reg.expanded, reg.conformance_cache, theory_id, model, arena, interner);
+  (reg with { conformance_cache = r[0] }, r[1])
+}

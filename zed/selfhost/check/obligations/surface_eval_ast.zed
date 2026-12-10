@@ -1,0 +1,316 @@
+//! Ground/finite-boolean AST evaluator and structural AST equality for surface obligations.
+//!
+//! Mirrors: crates/zed-check/src/obligations/surface_eval.rs
+
+import check.obligations.surface_poly.{SurfaceEvalOutcome, parse_int_sym};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr, arena_pat};
+
+import syntax.ast.expr_ops.{BinOp, Param, UnaryOp};
+
+import syntax.ast.ids.{ExprId};
+
+/// Runtime value used during ground/finite-boolean AST evaluation.
+local type AstVal = #bool(bool) | #int(int) | #atom(SymId);
+
+/// Worklist step for iterative ground/boolean AST evaluation.
+local type EvalStep = #visit(ExprId)
+  | #unary(UnaryOp)
+  | #afterBinLhs(BinOp, ExprId)
+  | #applyBin(BinOp)
+  | #afterImpliesLhs(ExprId)
+  | #afterElseBase(ExprId);
+
+/// Structural equality on ground [AstVal] values.
+local ast_val_eq(l: AstVal, r: AstVal) -> bool = match l {
+  #bool(a) -> match r { #bool(b) -> a == b, _ -> false },
+  #int(a) -> match r { #int(b) -> a == b, _ -> false },
+  #atom(a) -> match r { #atom(b) -> a.raw == b.raw, _ -> false },
+};
+
+/// Evaluates a binary operator on two ground [AstVal]s.
+local eval_bin(op: BinOp, l: AstVal, r: AstVal) -> AstVal | #none = match op {
+  #eq -> #bool(ast_val_eq(l, r)),
+  #ne -> #bool(!ast_val_eq(l, r)),
+  _ -> match l {
+    #int(a) -> match r {
+      #int(b) -> match op {
+        #add -> #int(a + b),
+        #sub -> #int(a - b),
+        #mul -> #int(a * b),
+        #intDiv -> if b == 0 then #none else #int(a div b),
+        #mod -> if b == 0 then #none else #int(a mod b else #divByZero -> 0),
+        #lt -> #bool(a < b),
+        #le -> #bool(a <= b),
+        #gt -> #bool(a > b),
+        #ge -> #bool(a >= b),
+        _ -> #none,
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+};
+
+/// Steps one `#visit` node during ground boolean evaluation.
+local step_visit(
+  ast: AstArena,
+  it: StringInterner,
+  bmap: Map(int, bool),
+  eid: ExprId,
+  rest: [EvalStep],
+  vals: [AstVal],
+) -> ([EvalStep], [AstVal], bool) = match arena_expr(ast, eid) {
+  #bool(b) -> (rest, vals.push(#bool(b)), true),
+  #int(sym) -> match parse_int_sym(sym, it) {
+    #none -> (rest, vals, false),
+    n -> (rest, vals.push(#int(n)), true),
+  },
+  #atom(sym) -> (rest, vals.push(#atom(sym)), true),
+  #name(sym) -> match bmap.get(sym.raw) {
+    #notFound -> (rest, vals, false),
+    b -> (rest, vals.push(#bool(b)), true),
+  },
+  #unary(u) -> (rest.push(#unary(u.op)).push(#visit(u.operand)), vals, true),
+  #binary(b) -> (rest.push(#afterBinLhs(b.op, b.rhs)).push(#visit(b.lhs)), vals, true),
+  #else(ee) -> (rest.push(#afterElseBase(eid)).push(#visit(ee.expr)), vals, true),
+  #methodCall(mc) -> if match interner_resolve(it, mc.method) { "implies" -> mc.args.len == 1, _ -> false } {
+    match mc.args[0] {
+      #outOfBounds -> (rest, vals, false),
+      a0 -> match a0.value {
+        #none -> (rest, vals, false),
+        rhs -> (rest.push(#afterImpliesLhs(rhs)).push(#visit(mc.receiver)), vals, true),
+      },
+    }
+  } else { (rest, vals, false) },
+  #annotated(ae) -> (rest.push(#visit(ae.expr)), vals, true),
+  #block(bl) -> if bl.stmts.len == 0 {
+    match bl.tail { #none -> (rest, vals, false), t -> (rest.push(#visit(t)), vals, true) }
+  } else { (rest, vals, false) },
+  _ -> (rest, vals, false),
+};
+
+/// Steps `#afterElseBase` matching atom value [asym] against `else` arms of [else_id].
+local step_else_arm(ast: AstArena, else_id: ExprId, asym: SymId, rest: [EvalStep], r0: [AstVal]) -> (
+  [EvalStep],
+  [AstVal],
+  bool,
+) = match arena_expr(ast, else_id) {
+  #else(ee) -> {
+    hit = loop i {
+      initial .arm_b: ExprId | #none = #none;
+      while i < ee.arms.len && arm_b is #none;
+      match ee.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        arm -> {
+          m = match arm.pat {
+            #none -> true,
+            pid -> match arena_pat(ast, pid) {
+              #wild -> true,
+              #atom(ap) -> ap.name.raw == asym.raw,
+              _ -> false,
+            },
+          };
+          if m {
+            arm_b' = arm.body;
+          };
+        },
+      };
+    }.arm_b;
+    match hit { #none -> (rest, r0.push(#atom(asym)), true), ab -> (rest.push(#visit(ab)), r0, true) }
+  },
+  _ -> (rest, r0, false),
+};
+
+/// Steps `#afterBinLhs` handling short-circuit `&&`/`||` and pushing RHS evaluation.
+local step_bin_lhs(op: BinOp, rhs: ExprId, rest: [EvalStep], vals: [AstVal]) -> (
+  [EvalStep],
+  [AstVal],
+  bool,
+) = match op {
+  #and -> match vals.pop() {
+    #empty -> (rest, vals, false),
+    (r0, v) -> match v {
+      #bool(b) -> if !b then (rest, r0.push(#bool(false)), true) else (rest.push(#visit(rhs)), r0, true),
+      _ -> (rest, r0, false),
+    },
+  },
+  #or -> match vals.pop() {
+    #empty -> (rest, vals, false),
+    (r0, v) -> match v {
+      #bool(b) -> if b then (rest, r0.push(#bool(true)), true) else (rest.push(#visit(rhs)), r0, true),
+      _ -> (rest, r0, false),
+    },
+  },
+  other -> (rest.push(#applyBin(other)).push(#visit(rhs)), vals, true),
+};
+
+/// Steps one non-visit [EvalStep] frame during ground boolean evaluation.
+local step_eval_reduce(ast: AstArena, step: EvalStep, rest: [EvalStep], vals: [AstVal]) -> (
+  [EvalStep],
+  [AstVal],
+  bool,
+) = match step {
+  #unary(op) -> match vals.pop() {
+    #empty -> (rest, vals, false),
+    (r0, v) -> match op {
+      #not -> match v { #bool(b) -> (rest, r0.push(#bool(!b)), true), _ -> (rest, r0, false) },
+      #neg -> match v { #int(n) -> (rest, r0.push(#int(-n)), true), _ -> (rest, r0, false) },
+    },
+  },
+  #afterImpliesLhs(rhs) -> match vals.pop() {
+    #empty -> (rest, vals, false),
+    (r0, v) -> match v {
+      #bool(b) -> if !b then (rest, r0.push(#bool(true)), true) else (rest.push(#visit(rhs)), r0, true),
+      _ -> (rest, r0, false),
+    },
+  },
+  #afterElseBase(else_id) -> match vals.pop() {
+    #empty -> (rest, vals, false),
+    (r0, bv) -> match bv {
+      #atom(asym) -> step_else_arm(ast, else_id, asym, rest, r0),
+      other -> (rest, r0.push(other), true),
+    },
+  },
+  #afterBinLhs(op, rhs) -> step_bin_lhs(op, rhs, rest, vals),
+  #applyBin(op) -> match vals.pop() {
+    #empty -> (rest, vals, false),
+    (r1, rv) -> match r1.pop() {
+      #empty -> (rest, r1, false),
+      (r0, lv) -> match eval_bin(op, lv, rv) {
+        #none -> (rest, r0, false),
+        res -> (rest, r0.push(res), true),
+      },
+    },
+  },
+  #visit(_) -> (rest, vals, false),
+};
+
+/// Strictly iterative ground/finite-boolean AST evaluator returning `bool | #none`.
+eval_ast_bool(ast: AstArena, root: ExprId, bmap: Map(int, bool), it: StringInterner) -> bool | #none {
+  st = loop {
+    initial stk: [EvalStep] = [#visit(root)];
+    initial .vals: [AstVal] = [];
+    initial .ok = true;
+    while stk.len > 0 && ok;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, step) -> {
+        r = match step {
+          #visit(eid) -> step_visit(ast, it, bmap, eid, rest, vals),
+          other -> step_eval_reduce(ast, other, rest, vals),
+        };
+        stk' = r[0];
+        vals' = r[1];
+        ok' = r[2];
+      },
+    };
+  };
+  if !st.ok || st.vals.len != 1 { #none } else {
+    match st.vals[0] { #outOfBounds -> #none, #bool(b) -> b, _ -> #none }
+  }
+}
+
+/// Checks structural syntactic equality of two AST expressions iteratively.
+ast_expr_eq(ast: AstArena, lhs: ExprId, rhs: ExprId) -> bool = loop {
+  initial stk: [(ExprId, ExprId)] = [(lhs, rhs)];
+  initial .ok = true;
+  while stk.len > 0 && ok;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, pair) -> {
+      ea = arena_expr(ast, pair[0]);
+      eb = arena_expr(ast, pair[1]);
+      match ea {
+        #annotated(ae) -> {
+          stk' = rest.push((ae.expr, pair[1]));
+        },
+        _ -> match eb {
+          #annotated(be) -> {
+            stk' = rest.push((pair[0], be.expr));
+          },
+          _ -> {
+            (stk', ok') = match ea {
+              #bool(x) -> (rest, match eb { #bool(y) -> x == y, _ -> false }),
+              #int(x) -> (rest, match eb { #int(y) -> x.raw == y.raw, _ -> false }),
+              #name(x) -> (rest, match eb { #name(y) -> x.raw == y.raw, _ -> false }),
+              #atom(x) -> (rest, match eb { #atom(y) -> x.raw == y.raw, _ -> false }),
+              #unary(ua) -> match eb {
+                #unary(ub) -> if ua.op == ub.op { (rest.push((ua.operand, ub.operand)), true) } else {
+                  (rest, false)
+                },
+                _ -> (rest, false),
+              },
+              #binary(ba) -> match eb {
+                #binary(bb) -> if ba.op == bb.op {
+                  (rest.push((ba.rhs, bb.rhs)).push((ba.lhs, bb.lhs)), true)
+                } else { (rest, false) },
+                _ -> (rest, false),
+              },
+              _ -> (rest, false),
+            };
+          },
+        },
+      };
+    },
+  };
+}.ok;
+
+/// Evaluates finite boolean propositions by exhaustive truth-table enumeration (`<= 6` params).
+eval_finite_bool_params(
+  ast: AstArena,
+  expr_id: ExprId,
+  params: [Param],
+  it: StringInterner,
+) -> SurfaceEvalOutcome {
+  count = shl(1, params.len);
+  loop mask {
+    initial .out: SurfaceEvalOutcome = #proved(#checkedExhaustive);
+    initial done = false;
+    while mask < count && !done;
+    bmap = loop i {
+      initial .m: Map(int, bool) = Map();
+      while i < params.len;
+      match params[i] {
+        #outOfBounds -> {
+          break;
+        },
+        p -> {
+          m' = m.set(p.name.raw, bitAnd(shr(mask, i), 1) == 1);
+        },
+      };
+    }.m;
+    match eval_ast_bool(ast, expr_id, bmap, it) {
+      #none -> {
+        out' = #open;
+        done' = true;
+      },
+      res -> if !res {
+        wit = loop i {
+          initial .s = "";
+          while i < params.len;
+          match params[i] {
+            #outOfBounds -> {
+              break;
+            },
+            p -> {
+              pn = match interner_resolve(it, p.name) { #none -> "_", nm -> nm };
+              bv = if bitAnd(shr(mask, i), 1) == 1 then "true" else "false";
+              s' = if i == 0 then pn ++ "=" ++ bv else s ++ ", " ++ pn ++ "=" ++ bv;
+            },
+          };
+        }.s;
+        out' = #refuted(witness: wit);
+        done' = true;
+      },
+    };
+  }.out
+}

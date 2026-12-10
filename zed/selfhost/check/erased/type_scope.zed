@@ -1,0 +1,450 @@
+//! Lexically scoped `DeclId`-keyed `Decl::TypeAlias` and `Decl::Struct` resolution for `@erased`.
+//!
+//! Mirrors: crates/zed-check/src/erased/type_scope.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Known receiver shape tracked through variables, struct fields, arrays, and calls.
+type RecvKind = #struct(DeclId) | #arrayOf(DeclId) | #literalRecord | #anonRecord;
+
+/// Canonical lexical type-namespace target (`struct` or `type` alias) keyed by inner `DeclId`.
+type TypeTarget = #struct(DeclId) | #alias(DeclId);
+
+/// Flattened typed field inherited or declared on a `struct`.
+struct FlattenedStructField {
+  owner_decl: DeclId,
+  name: SymId,
+  ty: int,
+  default_expr: ExprId | #none,
+  is_local: bool,
+  span: Span,
+}
+
+/// Undo-logged lexical `SymId -> DeclId` map tracking structs across scopes.
+struct ScopedStructMap {
+  base: Map(int, DeclId),
+  overlay: Map(int, DeclId),
+  undo: [(int, DeclId | #none)],
+  marks: [int],
+}
+
+/// Constructs a [ScopedStructMap] over [top].
+scoped_struct_from_top(top: Map(int, DeclId)) -> ScopedStructMap = ScopedStructMap(
+  base: top,
+  overlay: Map(),
+  undo: [],
+  marks: [],
+);
+
+/// Pushes a lexical scope frame on [m].
+scoped_struct_push(m: ScopedStructMap) -> ScopedStructMap = m with { marks = m.marks.push(m.undo.len) };
+
+/// Pops a lexical scope frame on [m].
+scoped_struct_pop(m: ScopedStructMap) -> ScopedStructMap = match m.marks.pop() {
+  #empty -> m,
+  (ms, mark) -> {
+    res = loop {
+      initial .u = m.undo;
+      initial .ov = m.overlay;
+      while u.len > mark;
+      match u.pop() {
+        #empty -> {
+          break;
+        },
+        (rest, e) -> {
+          u' = rest;
+          ov' = match e[1] { #none -> ov.remove(e[0]), prev -> ov.set(e[0], prev) };
+        },
+      };
+    };
+    m with { marks = ms, undo = res.u, overlay = res.ov }
+  },
+};
+
+/// Binds struct [name] to [decl_id] in [m].
+scoped_struct_bind(m: ScopedStructMap, name: SymId, decl_id: DeclId) -> ScopedStructMap {
+  prev: DeclId | #none = m.overlay.get(name.raw) else #notFound -> #none;
+  m with { overlay = m.overlay.set(name.raw, decl_id), undo = m.undo.push((name.raw, prev)) }
+}
+
+/// Resolves struct [name] in [m].
+scoped_struct_get(m: ScopedStructMap, name: SymId) -> DeclId | #none = match m.overlay.get(name.raw) {
+  #notFound -> m.base.get(name.raw) else #notFound -> #none,
+  d -> d,
+};
+
+/// Undo-logged lexical `SymId -> TypeTarget` map tracking structs and type aliases.
+struct ScopedTypeAliasMap {
+  base: Map(int, TypeTarget),
+  overlay: Map(int, TypeTarget),
+  undo: [(int, TypeTarget | #none)],
+  marks: [int],
+}
+
+/// Constructs a [ScopedTypeAliasMap] over [top].
+scoped_ty_from_top(top: Map(int, TypeTarget)) -> ScopedTypeAliasMap = ScopedTypeAliasMap(
+  base: top,
+  overlay: Map(),
+  undo: [],
+  marks: [],
+);
+
+/// Pushes a scope frame on [m].
+scoped_ty_push(m: ScopedTypeAliasMap) -> ScopedTypeAliasMap = m with { marks = m.marks.push(m.undo.len) };
+
+/// Pops a scope frame on [m].
+scoped_ty_pop(m: ScopedTypeAliasMap) -> ScopedTypeAliasMap = match m.marks.pop() {
+  #empty -> m,
+  (ms, mark) -> {
+    res = loop {
+      initial .u = m.undo;
+      initial .ov = m.overlay;
+      while u.len > mark;
+      match u.pop() {
+        #empty -> {
+          break;
+        },
+        (rest, e) -> {
+          u' = rest;
+          ov' = match e[1] { #none -> ov.remove(e[0]), prev -> ov.set(e[0], prev) };
+        },
+      };
+    };
+    m with { marks = ms, undo = res.u, overlay = res.ov }
+  },
+};
+
+/// Binds a struct [name] to [decl_id] in [m].
+scoped_ty_bind_struct(m: ScopedTypeAliasMap, name: SymId, decl_id: DeclId) -> ScopedTypeAliasMap {
+  prev: TypeTarget | #none = m.overlay.get(name.raw) else #notFound -> #none;
+  m with { overlay = m.overlay.set(name.raw, #struct(decl_id)), undo = m.undo.push((name.raw, prev)) }
+}
+
+/// Binds a type alias [name] to [decl_id] in [m].
+scoped_ty_bind_alias(m: ScopedTypeAliasMap, name: SymId, decl_id: DeclId) -> ScopedTypeAliasMap {
+  prev: TypeTarget | #none = m.overlay.get(name.raw) else #notFound -> #none;
+  m with { overlay = m.overlay.set(name.raw, #alias(decl_id)), undo = m.undo.push((name.raw, prev)) }
+}
+
+/// Resolves [name] in [m].
+scoped_ty_get(m: ScopedTypeAliasMap, name: SymId) -> TypeTarget | #none = match m.overlay.get(name.raw) {
+  #notFound -> m.base.get(name.raw) else #notFound -> #none,
+  t -> t,
+};
+
+/// Peels leading `#annotated` wrappers from [decl_id], returning `(annots, inner_decl_id)`.
+peel_decl_annots_list(ast: AstArena, decl_id: DeclId) -> ([Annot], DeclId) {
+  res = loop {
+    initial .cur = decl_id;
+    initial .annots: [Annot] = [];
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(a) -> {
+        annots' = annots ++ a.annots;
+        cur' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (res.annots, res.cur)
+}
+
+/// Unit-wide table of struct declarations, flattened fields, and type aliases.
+struct UnitStructTypeTable {
+  struct_order: [DeclId],
+  top_structs: Map(int, DeclId),
+  struct_names: Map(int, SymId),
+  struct_annots: Map(int, [Annot]),
+  struct_imports: Map(int, [DeclId]),
+  top_targets: Map(int, TypeTarget),
+  alias_decls: [(DeclId, int)],
+  alias_rhs: Map(int, int),
+}
+
+/// Builds a [UnitStructTypeTable] from top-level declarations [top_decls].
+build_unit_struct_type_table(ast: AstArena, top_decls: [DeclId]) -> UnitStructTypeTable {
+  pass1 = loop i {
+    initial .order: [DeclId] = [];
+    initial .top_s: Map(int, DeclId) = Map();
+    initial .names: Map(int, SymId) = Map();
+    initial .annots: Map(int, [Annot]) = Map();
+    initial .top_t: Map(int, TypeTarget) = Map();
+    initial .aliases: [(DeclId, int)] = [];
+    initial .arhs: Map(int, int) = Map();
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    peeled = peel_decl_annots_list(ast, did);
+    inner = peeled[1];
+    (order', top_s', names', annots', top_t', aliases', arhs') = match arena_decl(ast, inner) {
+      #struct(sd) -> (
+        order.push(inner),
+        top_s.set(sd.name.raw, inner),
+        names.set(inner, sd.name),
+        annots.set(inner, peeled[0]),
+        top_t.set(sd.name.raw, #struct(inner)),
+        aliases,
+        arhs,
+      ),
+      #typeAlias(ta) -> (
+        order,
+        top_s,
+        names,
+        annots,
+        top_t.set(ta.name.raw, #alias(inner)),
+        aliases.push((inner, ta.ty)),
+        arhs.set(inner, ta.ty),
+      ),
+      _ -> (order, top_s, names, annots, top_t, aliases, arhs),
+    };
+  };
+  imps = loop i {
+    initial .m: Map(int, [DeclId]) = Map();
+    while i < pass1.order.len;
+    did = pass1.order[i] else #outOfBounds -> -1;
+    m' = match arena_decl(ast, did) {
+      #struct(sd) -> {
+        edges = loop j {
+          initial .acc: [DeclId] = [];
+          while j < sd.fields.len;
+          acc' = match sd.fields[j] {
+            #outOfBounds -> acc,
+            #typed(_) -> acc,
+            #import(si) -> if si.path.len > 0 {
+              last = si.path[si.path.len - 1] else #outOfBounds -> SymId(raw: 0);
+              match pass1.top_s.get(last.raw) { #notFound -> acc, base -> acc.push(base) }
+            } else { acc },
+          };
+        }.acc;
+        m.set(did, edges)
+      },
+      _ -> m,
+    };
+  }.m;
+  UnitStructTypeTable(
+    struct_order: pass1.order,
+    top_structs: pass1.top_s,
+    struct_names: pass1.names,
+    struct_annots: pass1.annots,
+    struct_imports: imps,
+    top_targets: pass1.top_t,
+    alias_decls: pass1.aliases,
+    alias_rhs: pass1.arhs,
+  )
+}
+
+/// Expands all own and transitively imported fields of struct [root_decl] iteratively (`O(V + E)`).
+expand_struct_fields(ast: AstArena, tbl: UnitStructTypeTable, root_decl: DeclId) -> [FlattenedStructField] {
+  loop {
+    initial stk: [DeclId] = [root_decl];
+    initial visited: Map(int, bool) = Map();
+    initial seen_field: Map(int, bool) = Map();
+    initial .out: [FlattenedStructField] = [];
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, cur) -> if visited.contains(cur) {
+        stk' = rest;
+      } else {
+        visited' = visited.set(cur, true);
+        match arena_decl(ast, cur) {
+          #struct(sd) -> {
+            st = loop i {
+              initial .acc = out;
+              initial .sf = seen_field;
+              initial .imp_ids: [DeclId] = [];
+              while i < sd.fields.len;
+              match sd.fields[i] {
+                #outOfBounds -> {
+                  break;
+                },
+                #typed(tf) -> if !sf.contains(tf.name.raw) {
+                  sf' = sf.set(tf.name.raw, true);
+                  acc' = acc.push(
+                    FlattenedStructField(
+                      owner_decl: cur,
+                      name: tf.name,
+                      ty: tf.ty,
+                      default_expr: tf.default,
+                      is_local: tf.is_local,
+                      span: tf.span,
+                    ),
+                  );
+                },
+                #import(si) -> if si.path.len > 0 {
+                  last = si.path[si.path.len - 1] else #outOfBounds -> SymId(raw: 0);
+                  imp_ids' = match tbl.top_structs.get(last.raw) {
+                    #notFound -> imp_ids,
+                    b -> imp_ids.push(b),
+                  };
+                },
+              };
+            };
+            out' = st.acc;
+            seen_field' = st.sf;
+            stk' = loop {
+              initial i = st.imp_ids.len - 1;
+              initial .s = rest;
+              while i >= 0;
+              s' = s.push(st.imp_ids[i] else #outOfBounds -> -1);
+              i' = i - 1;
+            }.s;
+          },
+          _ -> {
+            stk' = rest;
+          },
+        };
+      },
+    };
+  }.out
+}
+
+/// Resolves an AST type [ty_id] to a [RecvKind] following alias chains iteratively.
+resolve_type_kind(
+  ast: AstArena,
+  top_targets: Map(int, TypeTarget),
+  alias_rhs: Map(int, int),
+  live: #some(ScopedTypeAliasMap) | #none,
+  ty_id: int,
+) -> RecvKind | #none {
+  loop {
+    initial cur = ty_id;
+    initial arr_depth = 0;
+    initial seen_alias: Map(int, bool) = Map();
+    initial .res: RecvKind | #none = #none;
+    initial done = false;
+    while !done;
+    match arena_ty(ast, cur) {
+      #array(elem) -> if arr_depth == 0 {
+        cur' = elem;
+        arr_depth' = 1;
+      } else {
+        done' = true;
+      },
+      #record(_) -> {
+        res' = if arr_depth == 0 then #anonRecord else #none;
+        done' = true;
+      },
+      #name(path) -> if path.len == 0 {
+        done' = true;
+      } else {
+        sym = path[path.len - 1] else #outOfBounds -> SymId(raw: 0);
+        tgt: TypeTarget | #none = match live {
+          #none -> top_targets.get(sym.raw) else #notFound -> #none,
+          #some(lv) -> scoped_ty_get(lv, sym),
+        };
+        match tgt {
+          #none -> {
+            done' = true;
+          },
+          #struct(did) -> {
+            res' = if arr_depth == 0 then #struct(did) else #arrayOf(did);
+            done' = true;
+          },
+          #alias(adid) -> if seen_alias.contains(adid) {
+            done' = true;
+          } else {
+            seen_alias' = seen_alias.set(adid, true);
+            match alias_rhs.get(adid) {
+              #notFound -> {
+                done' = true;
+              },
+              rhs -> {
+                cur' = rhs;
+              },
+            };
+          },
+        };
+      },
+      #apply(ap) -> if ap.path.len == 0 {
+        done' = true;
+      } else {
+        sym = ap.path[ap.path.len - 1] else #outOfBounds -> SymId(raw: 0);
+        tgt: TypeTarget | #none = match live {
+          #none -> top_targets.get(sym.raw) else #notFound -> #none,
+          #some(lv) -> scoped_ty_get(lv, sym),
+        };
+        match tgt {
+          #struct(did) -> {
+            res' = if arr_depth == 0 then #struct(did) else #arrayOf(did);
+            done' = true;
+          },
+          _ -> {
+            done' = true;
+          },
+        };
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.res
+}
+
+/// Collects structural `Type::Record` field names reachable from [ty_id] iteratively.
+collect_structural_record_fields(
+  ast: AstArena,
+  top_targets: Map(int, TypeTarget),
+  alias_rhs: Map(int, int),
+  live: #some(ScopedTypeAliasMap) | #none,
+  ty_id: int,
+) -> [SymId] = loop {
+  initial stk: [int] = [ty_id];
+  initial seen: Map(int, bool) = Map();
+  initial .out: [SymId] = [];
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, cur) -> if seen.contains(cur) {
+      stk' = rest;
+    } else {
+      seen' = seen.set(cur, true);
+      match arena_ty(ast, cur) {
+        #record(fs) -> {
+          stk' = rest;
+          out' = loop i {
+            initial .a = out;
+            while i < fs.len;
+            a' = match fs[i] { #outOfBounds -> a, f -> a.push(f.name) };
+          }.a;
+        },
+        #or(ms) -> {
+          stk' = rest ++ ms;
+        },
+        #and(ms) -> {
+          stk' = rest ++ ms;
+        },
+        #name(path) -> if path.len > 0 {
+          sym = path[path.len - 1] else #outOfBounds -> SymId(raw: 0);
+          tgt: TypeTarget | #none = match live {
+            #none -> top_targets.get(sym.raw) else #notFound -> #none,
+            #some(lv) -> scoped_ty_get(lv, sym),
+          };
+          stk' = match tgt {
+            #alias(adid) -> match alias_rhs.get(adid) { #notFound -> rest, rhs -> rest.push(rhs) },
+            _ -> rest,
+          };
+        } else {
+          stk' = rest;
+        },
+        _ -> {
+          stk' = rest;
+        },
+      };
+    },
+  };
+}.out;

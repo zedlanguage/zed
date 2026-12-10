@@ -1,0 +1,228 @@
+//! Symbolic `@cost` expression evaluator over [SizeScope] (`O(n)`, `log(n)`, `2^n`, block size aliases).
+//!
+//! Mirrors: crates/zed-check/src/cost_check/annot_expr.rs
+
+import check.cost_check.diag.{CostDetailInfo, CostRefusal};
+
+import check.cost_check.expr.{CostExpr, SizeVar, cost_constant, cost_exp_var, cost_var};
+
+import check.cost_check.expr_ops.{cost_add, cost_log_upper, cost_mul, cost_pow_u16};
+
+import check.descent.annots.{const_eval_int, parse_int_lexeme};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+/// Maps parameter symbols and derived field paths into deterministic [SizeVar] slots.
+struct SizeScope {
+  param_names: [SymId],
+  param_idx: Map(int, int),
+  param_is_coll: Map(int, bool),
+  field_slots: Map((int, int), int),
+  local_aliases: Map(int, CostExpr),
+}
+
+/// Creates an empty [SizeScope].
+size_scope_new() -> SizeScope = SizeScope(
+  param_names: [],
+  param_idx: Map(),
+  param_is_coll: Map(),
+  field_slots: Map(),
+  local_aliases: Map(),
+);
+
+/// Interns a derived field-size variable `(param, field)` in [scope].
+size_scope_intern_field(scope: SizeScope, param: int, field: SymId) -> (SizeScope, SizeVar) {
+  match scope.field_slots.get((param, field.raw)) {
+    #notFound -> {
+      slot = scope.field_slots.keys().len;
+      (scope with { field_slots = scope.field_slots.set((param, field.raw), slot) }, #fieldSize(param, slot))
+    },
+    slot -> (scope, #fieldSize(param, slot)),
+  }
+}
+
+/// Evaluates a size-variable reference (`n`, `xs::len`, `m::card`, `g.nodes::card`).
+local eval_size_ref(ast: AstArena, it: StringInterner, eid: ExprId, scope: SizeScope) -> (
+  SizeScope,
+  CostExpr | #none,
+) = match arena_expr(ast, eid) {
+  #name(sym) -> match scope.local_aliases.get(sym.raw) {
+    #notFound -> match scope.param_idx.get(sym.raw) {
+      #notFound -> (scope, #none),
+      idx -> {
+        is_c = scope.param_is_coll.get(idx) else #notFound -> false;
+        sv: SizeVar = if is_c then #len(idx) else #param(idx);
+        (scope, cost_var(sv))
+      },
+    },
+    ce -> (scope, ce),
+  },
+  #readFacet(rf) -> {
+    fn_s = match interner_resolve(it, rf.facet) { #none -> "", s -> s };
+    match arena_expr(ast, rf.receiver) {
+      #name(psym) -> match scope.param_idx.get(psym.raw) {
+        #notFound -> (scope, #none),
+        idx -> if fn_s == "len" { (scope, cost_var(#len(idx))) } else if fn_s == "card" {
+          (scope, cost_var(#card(idx)))
+        } else { (scope, #none) },
+      },
+      #field(fl) -> match arena_expr(ast, fl.receiver) {
+        #name(psym) -> match scope.param_idx.get(psym.raw) {
+          #notFound -> (scope, #none),
+          idx -> if fn_s == "len" || fn_s == "card" {
+            r = size_scope_intern_field(scope, idx, fl.field);
+            (r[0], cost_var(r[1]))
+          } else { (scope, #none) },
+        },
+        _ -> (scope, #none),
+      },
+      _ -> (scope, #none),
+    }
+  },
+  _ -> (scope, #none),
+};
+
+/// Evaluates a binary `^` exponentiation inside `@cost`.
+local eval_cost_pow(
+  ast: AstArena,
+  it: StringInterner,
+  lhs: ExprId,
+  rhs: ExprId,
+  sp: Span,
+  scope: SizeScope,
+  refusals: [CostRefusal],
+) -> (SizeScope, CostExpr | #none, [CostRefusal]) = match const_eval_int(ast, it, rhs) {
+  #none -> match const_eval_int(ast, it, lhs) {
+    #none -> (
+      scope,
+      #none,
+      refusals.push(#invalidAnnot(CostDetailInfo(span: sp, detail: "invalid exponent in `@cost`"))),
+    ),
+    base_k -> {
+      rr = eval_size_ref(ast, it, rhs, scope);
+      match rr[1] {
+        #sum(ts) -> if ts.len == 1 {
+          match ts[0] {
+            #outOfBounds -> (rr[0], #none, refusals),
+            t0 -> match t0.monomial.poly[0] {
+              #outOfBounds -> (rr[0], #none, refusals),
+              vp -> (rr[0], cost_exp_var(vp[0], int_from_zed(base_k), vp[1]), refusals),
+            },
+          }
+        } else { (rr[0], #none, refusals) },
+        _ -> (rr[0], #none, refusals),
+      }
+    },
+  },
+  exp_k -> {
+    rl = eval_cost_expr(ast, it, lhs, scope, refusals);
+    match rl[1] { #none -> rl, lv -> (rl[0], cost_pow_u16(lv, exp_k), rl[2]) }
+  },
+};
+
+/// Evaluates a binary `+` or `*` cost expression.
+local eval_cost_add_mul(
+  ast: AstArena,
+  it: StringInterner,
+  is_mul: bool,
+  lhs: ExprId,
+  rhs: ExprId,
+  scope: SizeScope,
+  refusals: [CostRefusal],
+) -> (SizeScope, CostExpr | #none, [CostRefusal]) {
+  rl = eval_cost_expr(ast, it, lhs, scope, refusals);
+  rr = eval_cost_expr(ast, it, rhs, rl[0], rl[2]);
+  match rl[1] {
+    #none -> (rr[0], #none, rr[2]),
+    lv -> match rr[1] {
+      #none -> (rr[0], #none, rr[2]),
+      rv -> (rr[0], if is_mul then cost_mul(lv, rv) else cost_add(lv, rv), rr[2]),
+    },
+  }
+}
+
+/// Evaluates a symbolic cost expression AST node [root] under [scope].
+eval_cost_expr(
+  ast: AstArena,
+  it: StringInterner,
+  root: ExprId,
+  scope: SizeScope,
+  refusals: [CostRefusal],
+) -> (SizeScope, CostExpr | #none, [CostRefusal]) {
+  sp = match arena_expr_span(ast, root) { #none -> span_synthetic(), s -> s };
+  match arena_expr(ast, root) {
+    #int(sym) -> match interner_resolve(it, sym) {
+      #none -> (scope, #none, refusals),
+      txt -> match parse_int_lexeme(txt) {
+        #none -> (scope, #none, refusals),
+        n -> (scope, cost_constant(n), refusals),
+      },
+    },
+    #name(_) -> {
+      r = eval_size_ref(ast, it, root, scope);
+      match r[1] {
+        #none -> (
+          r[0],
+          #none,
+          refusals.push(#invalidAnnot(CostDetailInfo(span: sp, detail: "unknown size variable in `@cost`"))),
+        ),
+        ce -> (r[0], ce, refusals),
+      }
+    },
+    #readFacet(_) -> {
+      r = eval_size_ref(ast, it, root, scope);
+      match r[1] {
+        #none -> (
+          r[0],
+          #none,
+          refusals.push(#invalidAnnot(CostDetailInfo(span: sp, detail: "invalid size facet in `@cost`"))),
+        ),
+        ce -> (r[0], ce, refusals),
+      }
+    },
+    #call(c) -> match arena_expr(ast, c.callee) {
+      #name(csym) -> {
+        cn = match interner_resolve(it, csym) { #none -> "", s -> s };
+        if (cn == "log" || cn == "log2") && c.args.len == 1 {
+          match c.args[0] {
+            #outOfBounds -> (scope, #none, refusals),
+            a0 -> match a0.value {
+              #none -> (scope, #none, refusals),
+              ae -> {
+                r = eval_cost_expr(ast, it, ae, scope, refusals);
+                match r[1] { #none -> r, inner -> (r[0], cost_log_upper(inner), r[2]) }
+              },
+            },
+          }
+        } else {
+          det = "unsupported call `" ++ cn ++ "` inside `@cost` expression";
+          (scope, #none, refusals.push(#invalidAnnot(CostDetailInfo(span: sp, detail: det))))
+        }
+      },
+      _ -> (scope, #none, refusals),
+    },
+    #binary(b) -> match b.op {
+      #add -> eval_cost_add_mul(ast, it, false, b.lhs, b.rhs, scope, refusals),
+      #mul -> eval_cost_add_mul(ast, it, true, b.lhs, b.rhs, scope, refusals),
+      #pow -> eval_cost_pow(ast, it, b.lhs, b.rhs, sp, scope, refusals),
+      _ -> (
+        scope,
+        #none,
+        refusals.push(#invalidAnnot(CostDetailInfo(span: sp, detail: "unsupported operator in `@cost`"))),
+      ),
+    },
+    _ -> (
+      scope,
+      #none,
+      refusals.push(#invalidAnnot(CostDetailInfo(span: sp, detail: "unsupported `@cost` expression"))),
+    ),
+  }
+}

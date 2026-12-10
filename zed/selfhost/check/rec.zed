@@ -1,0 +1,79 @@
+//! Recursive type/struct `Mu` lowering, field-wise SCC splitting, WTO fixpoints, and negative-rec calls.
+//!
+//! Mirrors: crates/zed-check/src/rec.rs
+
+import check.fix_check.guards.{FixClassification};
+
+import check.rec.calls.{NonTotalCallSite, NonTotalReason, collect_negative_rec_call_sites};
+
+import check.rec.types.{
+  E_REC_BUDGET_EXCEEDED,
+  E_REC_NON_CONTRACTIVE,
+  E_REC_NON_MONOTONE,
+  E_REC_NON_REGULAR,
+  RecTypeSccInfo,
+  lower_all_type_sccs,
+};
+
+import check.rec.types_split.{StructFieldSplitInfo};
+
+import check.rec.widen.{widen_type};
+
+import check.rec.wto.{FnSccInfo, check_ordered_decl_sccs};
+
+import types.arena.{ty_arena_new, ty_arena_unfolded_mu};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Unit-level recursion, field-splitting, WTO fixpoint, and non-total call summary.
+struct RecUnitSummary {
+  type_sccs: [RecTypeSccInfo],
+  negative_rec_defs: Map(int, bool),
+  fold_eligible_defs: Map(int, bool),
+  fn_sccs: [FnSccInfo],
+  non_total_calls: [NonTotalCallSite],
+  fix_classifications: Map(int, FixClassification),
+}
+
+/// Creates an empty [RecUnitSummary].
+rec_unit_summary_empty() -> RecUnitSummary = RecUnitSummary(
+  type_sccs: [],
+  negative_rec_defs: Map(),
+  fold_eligible_defs: Map(),
+  fn_sccs: [],
+  non_total_calls: [],
+  fix_classifications: Map(),
+);
+
+/// Returns `true` iff [def_id] is a recursive type/struct with a negative occurrence.
+rec_is_negative_type(sum: RecUnitSummary, def_id: int) -> bool = sum.negative_rec_defs.contains(def_id);
+
+/// Returns `true` iff [def_id] is a recursive type/struct eligible for `.fold`.
+rec_is_fold_eligible(sum: RecUnitSummary, def_id: int) -> bool = sum.fold_eligible_defs.contains(def_id);
+
+/// Iteratively peels outermost closed contractive `TypeNode::Mu` wrappers (`<= 64` steps).
+peel_mu_head(arena: TypeArena, ty: TypeId) -> TypeId = loop i {
+  initial .cur = ty;
+  initial done = false;
+  while i < 64 && !done;
+  match ty_arena_unfolded_mu(arena, cur) {
+    #none -> {
+      done' = true;
+    },
+    unfolded -> {
+      cur' = unfolded;
+    },
+  };
+}.cur;
+
+/// Summary verifying every `check.rec.*` submodule is transitively linked.
+struct RecModuleSummary { diag_codes: int, widened_ok: bool }
+
+/// Exercises core `rec` surfaces.
+rec_module_summary() -> RecModuleSummary {
+  a = ty_arena_new();
+  w = widen_type(a, a.never, a.int_ty, 0);
+  _p = peel_mu_head(w[0], w[1]);
+  _codes = [E_REC_NON_CONTRACTIVE, E_REC_NON_REGULAR, E_REC_NON_MONOTONE, E_REC_BUDGET_EXCEEDED];
+  RecModuleSummary(diag_codes: _codes.len, widened_ok: w[1].raw == w[0].int_ty.raw)
+}

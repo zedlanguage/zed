@@ -1,0 +1,331 @@
+//! Nested expression obligation collection and tier-policy diagnostic emission.
+//!
+//! Mirrors: crates/zed-check/src/obligations/check_diag.rs
+
+import syntax.ast.expr_ops.{Param};
+
+import check.contracts.require.{require_predicate};
+
+import check.obligations.model.{
+  CheckBuildPolicy,
+  E_ENSURE_FORBIDS_REFINE,
+  E_OBLIGATION_NON_BOOL,
+  E_OBLIGATION_REFUTED,
+  E_OBLIGATION_UNHANDLED_ATOM,
+  E_OBLIGATION_UNPROVED,
+  N_UNNEEDED_WAIVER,
+  SurfaceGrade,
+  SurfaceObligationKind,
+  SurfaceObligationRecord,
+  W_OBLIGATION_WAIVER,
+  surface_grade_is_proof,
+  surface_grade_label,
+};
+
+import check.obligations.nested_walk.{push_expr_children_and_decls, waiver_for};
+
+import check.obligations.surface_eval.{eval_surface_obligation};
+
+import check.obligations.surface_poly.{SurfaceEvalOutcome};
+
+import check.obligations.surface_poly_cmp.{check_exhaustive_expr};
+
+import check.obligations.surface_wf.{check_prop_well_formed};
+
+import diag.model.{DiagDoc, diag_error, diag_note, diag_warning};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Accumulated surface-obligation collector state.
+struct CollectorState {
+  policy: CheckBuildPolicy,
+  obligations: [SurfaceObligationRecord],
+  diagnostics: [DiagDoc],
+}
+
+/// Formats a non-negative integer for obligation naming (`#1`, `#2`, ...).
+local fmt_idx(n: int) -> Utf8String = if n == 0 { "0" } else {
+  loop {
+    initial x = n;
+    initial .acc = "";
+    while x > 0;
+    d = x mod 10;
+    ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
+    acc' = ch ++ acc;
+    x' = x div 10;
+  }.acc
+};
+
+/// Computes the canonical `Domain::Cert` BLAKE3 digest for an obligation record.
+obligation_digest(name: Utf8String, tag: Utf8String, sp: Span) -> Digest {
+  h = hasher_new(#cert)
+    .write_str("zed.check.obligations.record.v1")
+    .write_str(name)
+    .write_str(tag)
+    .write_u64(sp.start.raw)
+    .write_u64(sp.end.raw);
+  h.finish
+}
+
+/// Emits tier-appropriate diagnostics for [rec] under [policy].
+emit_tier_diag(rec: SurfaceObligationRecord, policy: CheckBuildPolicy, diags: [DiagDoc]) -> [DiagDoc] {
+  if rec.refuted {
+    wit = match rec.refutation_witness { #none -> "counterexample found", w -> w };
+    diags.push(
+      diag_error(
+        E_OBLIGATION_REFUTED,
+        rec.span,
+        "obligation `" ++ rec.name ++ "` was refuted (" ++ wit ++ "); waivers cannot override refutation.",
+      ),
+    )
+  } else if rec.unneeded_waiver || !surface_grade_is_proof(rec.grade) {
+    match rec.waiver_span {
+      #none -> diags.push(
+        diag_error(
+          E_OBLIGATION_UNPROVED,
+          rec.span,
+          "obligation `"
+            ++ rec.name
+            ++ "` did not reach proof grade (achieved "
+            ++ surface_grade_label(rec.grade)
+            ++ ").",
+        ),
+      ),
+      wspan -> {
+        strict = !(policy.tier is #default);
+        doc = if rec.unneeded_waiver && !strict {
+          diag_note(
+            N_UNNEEDED_WAIVER,
+            wspan,
+            "unneeded `@assume` waiver on already proved obligation `" ++ rec.name ++ "`.",
+          )
+        } else if strict {
+          diag_error(
+            W_OBLIGATION_WAIVER,
+            wspan,
+            "written `@assume` waiver on `" ++ rec.name ++ "` is rejected under strict/total build tier.",
+          )
+        } else {
+          diag_warning(
+            W_OBLIGATION_WAIVER,
+            wspan,
+            "obligation `"
+              ++ rec.name
+              ++ "` relies on `@assume` waiver (grade "
+              ++ surface_grade_label(rec.grade)
+              ++ ").",
+          )
+        };
+        diags.push(doc)
+      },
+    }
+  } else { diags }
+}
+
+/// Records one evaluated surface obligation outcome onto [col].
+collector_record_outcome(
+  col: CollectorState,
+  name: Utf8String,
+  kind: SurfaceObligationKind,
+  span: Span,
+  expr_id: ExprId | #none,
+  waiver_span: Span | #none,
+  outcome: SurfaceEvalOutcome,
+) -> CollectorState {
+  grade: SurfaceGrade = match outcome { #proved(g) -> g, _ -> #unknown };
+  refuted = match outcome { #refuted(_) -> true, _ -> false };
+  wit: Utf8String | #none = match outcome { #refuted(w) -> w, _ -> #none };
+  unneeded = !refuted && surface_grade_is_proof(grade) && !(waiver_span is #none);
+  dig = obligation_digest(name, surface_grade_label(grade), span);
+  rec = SurfaceObligationRecord(
+    name:,
+    kind:,
+    span:,
+    expr_id:,
+    grade:,
+    refuted:,
+    refutation_witness: wit,
+    waiver_span:,
+    unneeded_waiver: unneeded,
+    obligation_digest: dig,
+  );
+  ds = emit_tier_diag(rec, col.policy, col.diagnostics);
+  col with { obligations = col.obligations.push(rec), diagnostics = ds }
+}
+
+/// Well-formedness checks and evaluates proposition [expr_id], updating [col].
+collector_process_prop(
+  col: CollectorState,
+  ast: AstArena,
+  it: StringInterner,
+  name: Utf8String,
+  kind: SurfaceObligationKind,
+  span: Span,
+  expr_id: ExprId,
+  params: [Param],
+  waiver_span: Span | #none,
+) -> CollectorState {
+  is_ens = kind is #ensure;
+  issues = check_prop_well_formed(ast, expr_id, it, is_ens);
+  if issues.len > 0 {
+    ds = loop i {
+      initial .d = col.diagnostics;
+      while i < issues.len;
+      match issues[i] {
+        #outOfBounds -> {
+          break;
+        },
+        #nonBoolBody(s, det) -> {
+          d' = d.push(diag_error(E_OBLIGATION_NON_BOOL, s, det));
+        },
+        #unhandledFailureAtom(s, at) -> {
+          d' = d.push(
+            diag_error(
+              E_OBLIGATION_UNHANDLED_ATOM,
+              s,
+              "unhandled failure atom `" ++ at ++ "` in obligation `" ++ name ++ "`.",
+            ),
+          );
+        },
+        #ensureContainsRefine(s) -> {
+          d' = d.push(
+            diag_error(
+              E_ENSURE_FORBIDS_REFINE,
+              s,
+              "`@ensure` obligation `" ++ name ++ "` forbids residual `.refine(...)` check.",
+            ),
+          );
+        },
+      };
+    }.d;
+    col with { diagnostics = ds }
+  } else {
+    outcome = eval_surface_obligation(ast, expr_id, params, it);
+    collector_record_outcome(col, name, kind, span, expr_id, waiver_span, outcome)
+  }
+}
+
+/// Dispatches one expression-level annotation (`@invariant`, `@ensure`, `@exhaustive`).
+local step_one_expr_annot(
+  c: CollectorState,
+  ast: AstArena,
+  it: StringInterner,
+  owner: Utf8String,
+  annots: [Annot],
+  annot: Annot,
+  inner: ExprId,
+  params: [Param],
+  cnt: int,
+) -> (CollectorState, int) {
+  an = match interner_resolve(it, annot.name) { #none -> "_", s -> s };
+  if an == "invariant" {
+    arg0: ExprId | #none = match annot.args[0] { #outOfBounds -> #none, a -> a.value };
+    match arg0 {
+      #none -> (c, cnt),
+      eid -> {
+        n = cnt + 1;
+        w = waiver_for(ast, it, annots, "invariant");
+        nm = owner ++ "::loop_invariant#" ++ fmt_idx(n);
+        (collector_process_prop(c, ast, it, nm, #loopInvariant, annot.span, eid, params, w), n)
+      },
+    }
+  } else if an == "ensure" {
+    match require_predicate(annot) {
+      #none -> {
+        d = diag_error(E_OBLIGATION_NON_BOOL, annot.span, "an ensure clause requires one boolean predicate");
+        (c with { diagnostics = c.diagnostics.push(d) }, cnt)
+      },
+      eid -> {
+        n = cnt + 1;
+        w = waiver_for(ast, it, annots, "ensure");
+        nm = owner ++ "::expr_ensure#" ++ fmt_idx(n);
+        (collector_process_prop(c, ast, it, nm, #ensure, annot.span, eid, params, w), n)
+      },
+    }
+  } else if an == "exhaustive" {
+    n = cnt + 1;
+    w = waiver_for(ast, it, annots, "exhaustive");
+    nm = owner ++ "::exhaustive#" ++ fmt_idx(n);
+    out = check_exhaustive_expr(ast, inner);
+    (collector_record_outcome(c, nm, #exhaustive, annot.span, inner, w, out), n)
+  } else { (c, cnt) }
+}
+
+/// Processes annotations on a single nested `Expr::Annotated`, returning `(col, next_counter)`.
+local collect_expr_annots(
+  col: CollectorState,
+  ast: AstArena,
+  it: StringInterner,
+  owner: Utf8String,
+  annots: [Annot],
+  inner: ExprId,
+  params: [Param],
+  counter0: int,
+) -> (CollectorState, int) {
+  st = loop i {
+    initial .c = col;
+    initial .cnt = counter0;
+    while i < annots.len;
+    match annots[i] {
+      #outOfBounds -> {
+        break;
+      },
+      annot -> {
+        r = step_one_expr_annot(c, ast, it, owner, annots, annot, inner, params, cnt);
+        c' = r[0];
+        cnt' = r[1];
+      },
+    };
+  };
+  (st.c, st.cnt)
+}
+
+/// Scans nested expression annotations and collects nested `Stmt::Decl` items iteratively.
+collector_collect_nested_expr(
+  col: CollectorState,
+  ast: AstArena,
+  it: StringInterner,
+  owner: Utf8String,
+  root: ExprId,
+  params: [Param],
+  found_decls0: [DeclId],
+) -> (CollectorState, [DeclId]) {
+  st = loop {
+    initial stk: [ExprId] = [root];
+    initial .c = col;
+    initial .cnt = 0;
+    initial .fds = found_decls0;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, eid) -> match arena_expr(ast, eid) {
+        #annotated(ae) -> {
+          res = collect_expr_annots(c, ast, it, owner, ae.annots, ae.expr, params, cnt);
+          c' = res[0];
+          cnt' = res[1];
+          stk' = rest.push(ae.expr);
+        },
+        _ -> {
+          p = push_expr_children_and_decls(ast, eid, rest, fds);
+          stk' = p[0];
+          fds' = p[1];
+        },
+      },
+    };
+  };
+  (st.c, st.fds)
+}

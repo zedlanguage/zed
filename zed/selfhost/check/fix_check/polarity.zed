@@ -1,0 +1,213 @@
+//! Fail-closed whitelist polarity analyzer for `fix` vs `gen` classification (`design/03-04 §4.6`).
+//!
+//! Mirrors: crates/zed-check/src/fix_check/polarity.rs
+
+import check.fix_check.monotone.{is_prelude_monotone_builtin};
+
+import check.fix_check.orders.{VarOrder};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp, UnaryOp};
+
+import syntax.ast.ids.{ExprId};
+
+/// Monotonicity polarity of an expression with respect to the loop's product lattice order.
+type Polarity = #invariant
+  | #monotone
+  | #antiMonotone
+  | #bitMonotone
+  | #bitAntiMonotone
+  | #defMonotone
+  | #unknown;
+
+/// Flips natural-order polarity (`#monotone` <-> `#antiMonotone`).
+polarity_flip(p: Polarity) -> Polarity = match p {
+  #invariant -> #invariant,
+  #monotone -> #antiMonotone,
+  #antiMonotone -> #monotone,
+  _ -> #unknown,
+};
+
+/// Joins two polarities conservatively.
+polarity_join(a: Polarity, b: Polarity) -> Polarity = match a {
+  #invariant -> b,
+  #unknown -> #unknown,
+  pa -> match b { #invariant -> pa, pb -> if pa == pb then pa else #unknown },
+};
+
+/// Checks whether [p] matches the lattice direction [order].
+polarity_matches_order(p: Polarity, order: VarOrder) -> bool = match p {
+  #invariant -> true,
+  #monotone -> order is #asc,
+  #antiMonotone -> order is #desc,
+  #bitMonotone -> order is #bitAsc,
+  #bitAntiMonotone -> order is #bitDesc,
+  #defMonotone -> order is #definedness,
+  #unknown -> false,
+};
+
+/// Maps a variable's [VarOrder] to its read polarity.
+local order_to_polarity(order: VarOrder) -> Polarity = match order {
+  #invariant -> #invariant,
+  #asc -> #monotone,
+  #desc -> #antiMonotone,
+  #bitAsc -> #bitMonotone,
+  #bitDesc -> #bitAntiMonotone,
+  #definedness -> #defMonotone,
+  #unknown -> #unknown,
+};
+
+/// Shared context for iterative whitelist polarity checking inside one loop.
+struct PolarityCtx {
+  gen_vars: Map(int, bool),
+  var_orders: Map(int, VarOrder),
+  step_locals: Map(int, bool),
+  monotone_syms: Map(int, bool),
+}
+
+/// Checks if [eid] is a `w::frames[t - 1].field` previous-step field read, returning the field symbol.
+is_frames_prev_field(ast: AstArena, it: StringInterner, eid: ExprId) -> SymId | #none = match arena_expr(
+  ast,
+  eid,
+) {
+  #field(f) -> match arena_expr(ast, f.receiver) {
+    #index(ix) -> match arena_expr(ast, ix.receiver) {
+      #readFacet(rf) -> if match interner_resolve(it, rf.facet) { "frames" -> true, _ -> false } {
+        f.field
+      } else { #none },
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Worklist step for iterative polarity evaluation.
+local type PolStep = #eval(ExprId) | #unary(UnaryOp) | #binary(BinOp) | #call(SymId | #none, int);
+
+/// Combines binary operator polarity on `(lp, rp)`.
+local combine_bin_pol(op: BinOp, lp: Polarity, rp: Polarity) -> Polarity = match op {
+  #add -> polarity_join(lp, rp),
+  #sub -> polarity_join(lp, polarity_flip(rp)),
+  #or -> polarity_join(lp, rp),
+  #and -> polarity_join(lp, rp),
+  #concat -> polarity_join(lp, rp),
+  _ -> if lp is #invariant && rp is #invariant then #invariant else #unknown,
+};
+
+/// Steps one `#eval(eid)` frame in whitelist polarity evaluation.
+local step_eval_pol(
+  ast: AstArena,
+  it: StringInterner,
+  ctx: PolarityCtx,
+  eid: ExprId,
+  rest: [PolStep],
+  vs: [Polarity],
+) -> ([PolStep], [Polarity]) = match arena_expr(ast, eid) {
+  #int(_) -> (rest, vs.push(#invariant)),
+  #bool(_) -> (rest, vs.push(#invariant)),
+  #string(_) -> (rest, vs.push(#invariant)),
+  #atom(_) -> (rest, vs.push(#invariant)),
+  #name(sym) -> {
+    pol = if ctx.gen_vars.contains(sym.raw) {
+      order_to_polarity(ctx.var_orders.get(sym.raw) else #notFound -> #unknown)
+    } else if ctx.step_locals.contains(sym.raw) { #unknown } else { #invariant };
+    (rest, vs.push(pol))
+  },
+  #unary(u) -> (rest.push(#unary(u.op)).push(#eval(u.operand)), vs),
+  #binary(b) -> (rest.push(#binary(b.op)).push(#eval(b.rhs)).push(#eval(b.lhs)), vs),
+  #call(c) -> {
+    cs: SymId | #none = match arena_expr(ast, c.callee) { #name(s) -> s, _ -> #none };
+    arg_es = loop i {
+      initial .a: [ExprId] = [];
+      while i < c.args.len;
+      a' = match c.args[i] { #outOfBounds -> a, ar -> match ar.value { #none -> a, v -> a.push(v) } };
+    }.a;
+    s1 = rest.push(#call(cs, arg_es.len));
+    s2 = loop {
+      initial i = arg_es.len - 1;
+      initial .s = s1;
+      while i >= 0;
+      s' = s.push(#eval(arg_es[i] else #outOfBounds -> -1));
+      i' = i - 1;
+    }.s;
+    (s2, vs)
+  },
+  #field(_) -> match is_frames_prev_field(ast, it, eid) {
+    #none -> (rest, vs.push(#unknown)),
+    fsym -> (rest, vs.push(order_to_polarity(ctx.var_orders.get(fsym.raw) else #notFound -> #unknown))),
+  },
+  _ -> (rest, vs.push(#unknown)),
+};
+
+/// Strictly iterative fail-closed whitelist polarity evaluator for [root].
+eval_expr_polarity(ast: AstArena, it: StringInterner, ctx: PolarityCtx, root: ExprId) -> Polarity {
+  vals = loop {
+    initial stk: [PolStep] = [#eval(root)];
+    initial .vs: [Polarity] = [];
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, step) -> match step {
+        #eval(eid) -> {
+          r = step_eval_pol(ast, it, ctx, eid, rest, vs);
+          stk' = r[0];
+          vs' = r[1];
+        },
+        #unary(op) -> {
+          stk' = rest;
+          match vs.pop() {
+            #empty -> {
+              break;
+            },
+            (r0, p) -> {
+              vs' = r0.push(match op { #neg -> polarity_flip(p), #not -> polarity_flip(p) });
+            },
+          };
+        },
+        #binary(op) -> {
+          stk' = rest;
+          match vs.pop() {
+            #empty -> {
+              break;
+            },
+            (r1, rp) -> match r1.pop() {
+              #empty -> {
+                break;
+              },
+              (r0, lp) -> {
+                vs' = r0.push(combine_bin_pol(op, lp, rp));
+              },
+            },
+          };
+        },
+        #call(cs_opt, n) -> {
+          stk' = rest;
+          start = if vs.len >= n then vs.len - n else 0;
+          args_p = vs.slice(start, vs.len);
+          joined = loop i {
+            initial .p: Polarity = #invariant;
+            while i < args_p.len;
+            p' = polarity_join(p, args_p[i] else #outOfBounds -> #unknown);
+          }.p;
+          out_p: Polarity = match cs_opt {
+            #none -> #unknown,
+            cs -> {
+              cn = match interner_resolve(it, cs) { #none -> "", s -> s };
+              if is_prelude_monotone_builtin(cn) || ctx.monotone_syms.contains(cs.raw) {
+                joined
+              } else if joined is #invariant { #invariant } else { #unknown }
+            },
+          };
+          vs' = vs.slice(0, start).push(out_p);
+        },
+      },
+    };
+  }.vs;
+  vals[vals.len - 1] else #outOfBounds -> #unknown
+}

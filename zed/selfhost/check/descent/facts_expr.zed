@@ -1,0 +1,138 @@
+//! Compound expression and local-declaration helpers backing `check.descent.facts`.
+//!
+//! Mirrors: crates/zed-check/src/descent/facts_expr.rs
+
+import syntax.ast.expr_ops.{CallArg};
+
+import check.descent.facts_expr.alloc_ops.{
+  is_builtin_coll_ctor_name,
+  is_builtin_combinator_fn,
+  is_fold_eligible_ty,
+  is_heap_allocating_method_name,
+};
+
+import check.descent.facts_pat.{is_finite_collection_ty};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Classification of a built-in method call for termination and `@preallocated` tracking.
+struct MethodCallFact {
+  finite_combinator: bool,
+  non_finite_combinator: bool,
+  is_patch_or_splice: bool,
+  has_heap_alloc: bool,
+}
+
+/// Classifies a non-user method call on [receiver] with method [method].
+classify_builtin_method_call(
+  it: StringInterner,
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  receiver: ExprId,
+  method: SymId,
+) -> MethodCallFact {
+  mn = match interner_resolve(it, method) { #none -> "", s -> s };
+  is_comb = mn == "fold" || mn == "map" || mn == "filter" || mn == "scan" || mn == "join";
+  fin_comb = if !is_comb { false } else {
+    match expr_types.get(receiver) {
+      #notFound -> false,
+      rt -> is_finite_collection_ty(arena, rt)
+        || (mn == "fold" || mn == "map") && is_fold_eligible_ty(arena, rt),
+    }
+  };
+  MethodCallFact(
+    finite_combinator: is_comb && fin_comb,
+    non_finite_combinator: is_comb && !fin_comb,
+    is_patch_or_splice: mn == "patch" || mn == "splice",
+    has_heap_alloc: is_heap_allocating_method_name(mn),
+  )
+}
+
+/// Classification of a built-in free function call name.
+type BuiltinCalleeClass = #collCtor | #combinator | #other;
+
+/// Classifies free callee name [sym] for allocation and combinator accounting.
+classify_builtin_callee(it: StringInterner, sym: SymId) -> BuiltinCalleeClass {
+  cn = match interner_resolve(it, sym) { #none -> "", s -> s };
+  if is_builtin_coll_ctor_name(cn) { #collCtor } else if is_builtin_combinator_fn(cn) { #combinator } else {
+    #other
+  }
+}
+
+/// Unwraps local declaration annotations, returning `(inner_decl, has_term_annot, measure_expr)`.
+unwrap_local_decl_annots(ast: AstArena, it: StringInterner, raw_did: DeclId) -> (
+  DeclId,
+  bool,
+  ExprId | #none,
+) {
+  res = loop {
+    initial .did = raw_did;
+    initial .has_t = false;
+    initial .meas: ExprId | #none = #none;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, did) {
+      #annotated(ann) -> {
+        st = loop i {
+          initial .ht = has_t;
+          initial .me = meas;
+          while i < ann.annots.len;
+          match ann.annots[i] {
+            #outOfBounds -> {
+              break;
+            },
+            a -> {
+              an = match interner_resolve(it, a.name) { #none -> "", s -> s };
+              if an == "total" || an == "preallocated" || an == "fuel" {
+                ht' = true;
+              } else if an == "measure" || an == "decreases" {
+                ht' = true;
+                if a.args.len == 1 {
+                  me' = match a.args[0] { #outOfBounds -> me, a0 -> a0.value };
+                };
+              };
+            },
+          };
+        };
+        has_t' = st.ht;
+        meas' = st.me;
+        did' = ann.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (res.did, res.has_t, res.meas)
+}
+
+/// Unwraps `Expr::WithFacet` wrappers around a loop target to find the underlying `Expr::Loop`.
+unwrap_loop_target(ast: AstArena, eid: ExprId) -> ExprId | #none {
+  cur = loop {
+    initial .c = eid;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, c) {
+      #withFacet(wf) -> {
+        c' = wf.base;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.c;
+  match arena_expr(ast, cur) { #loop(_) -> cur, _ -> #none }
+}
+
+/// Extracts value expressions from [args] in reverse order for stack pushing.
+collect_arg_exprs(args: [CallArg]) -> [ExprId] = loop i {
+  initial .out: [ExprId] = [];
+  while i < args.len;
+  out' = match args[i] { #outOfBounds -> out, a -> match a.value { #none -> out, v -> out.push(v) } };
+}.out;

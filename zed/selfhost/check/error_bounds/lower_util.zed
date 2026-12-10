@@ -1,0 +1,204 @@
+//! Exact decimal literal parsing, carrier exactness predicates, and DAG op helpers.
+//!
+//! Mirrors: crates/zed-check/src/error_bounds/lower_util.rs
+
+import check.descent.annots.{parse_int_lexeme};
+
+import check.error_bounds.interval.{
+  EbDetailInfo,
+  ErrorBoundRefusal,
+  LoweredNode,
+  LoweredOp,
+  NumericCarrier,
+  rat_or_none,
+};
+
+import diag.text_util.{str_slice_bytes};
+
+import num.int.{Int, int_abs, int_bit_len, int_eq, int_from_zed, int_mul, int_one};
+
+import num.int.ops.{int_pow2};
+
+import num.rat.{Rat, rat_from_int, rat_is_zero, rat_new};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{BinOp, UnaryOp};
+
+/// Computes `10^exp` exactly via iterative squaring.
+local pow10_int(exp: int) -> Int = loop {
+  initial rem = exp;
+  initial base = int_from_zed(10);
+  initial .acc = int_one();
+  while rem > 0;
+  if bitAnd(rem, 1) == 1 {
+    acc' = int_mul(acc, base);
+  };
+  nxt = shr(rem, 1);
+  rem' = nxt;
+  if nxt > 0 {
+    base' = int_mul(base, base);
+  };
+}.acc;
+
+/// Strips trailing float type suffix (`bf16`/`f16`/`f32`/`f64`) from [raw].
+local strip_float_suffix(raw: Utf8String) -> Utf8String {
+  n = raw.byte_len;
+  if n >= 4 && str_slice_bytes(raw, n - 4, n) == "bf16" { str_slice_bytes(raw, 0, n - 4) } else if n >= 3 {
+    s3 = str_slice_bytes(raw, n - 3, n);
+    if s3 == "f16" || s3 == "f32" || s3 == "f64" then str_slice_bytes(raw, 0, n - 3) else raw
+  } else { raw }
+}
+
+/// Parses a surface float/decimal literal as an exact [Rat] without lossy `f64` pre-rounding.
+parse_decimal_rat(raw: Utf8String) -> Rat | #none {
+  body = strip_float_suffix(raw);
+  n = body.byte_len;
+  if n == 0 { #none } else {
+    split = loop i {
+      initial .e_idx = -1;
+      while i < n && e_idx < 0;
+      b = body.byte_at(i) else #outOfBounds -> 0;
+      if b == 101 || b == 69 {
+        e_idx' = i;
+      };
+    }.e_idx;
+    mant_str = if split >= 0 then str_slice_bytes(body, 0, split) else body;
+    exp_ok: int | #none = if split >= 0 {
+      es = str_slice_bytes(body, split + 1, n);
+      en = es.byte_len;
+      if en == 0 { #none } else {
+        b0 = es.byte_at(0) else #outOfBounds -> 0;
+        e_neg = b0 == 45;
+        e_start = if b0 == 45 || b0 == 43 then 1 else 0;
+        match parse_int_lexeme(str_slice_bytes(es, e_start, en)) {
+          #none -> #none,
+          ev -> {
+            sv = if e_neg then 0 - ev else ev;
+            if sv < -4096 || sv > 4096 then #none else sv
+          },
+        }
+      }
+    } else { 0 };
+    match exp_ok {
+      #none -> #none,
+      exp10 -> {
+        mn = mant_str.byte_len;
+        if mn == 0 { #none } else {
+          m0 = mant_str.byte_at(0) else #outOfBounds -> 0;
+          neg = m0 == 45;
+          m_start = if m0 == 45 || m0 == 43 then 1 else 0;
+          dig = loop {
+            initial i = m_start;
+            initial .val = 0;
+            initial .frac = 0;
+            initial .seen_dot = false;
+            initial .cnt = 0;
+            initial .ok = true;
+            while i < mn && ok;
+            ch = mant_str.byte_at(i) else #outOfBounds -> 0;
+            if ch != 95 {
+              if ch == 46 && !seen_dot {
+                seen_dot' = true;
+              } else if ch >= 48 && ch <= 57 {
+                val' = val * 10 + (ch - 48);
+                cnt' = cnt + 1;
+                if seen_dot {
+                  frac' = frac + 1;
+                };
+              } else {
+                ok' = false;
+              };
+            };
+            i' = i + 1;
+          };
+          if !dig.ok || dig.cnt == 0 { #none } else {
+            tot_exp = exp10 - dig.frac;
+            if tot_exp < -4096 || tot_exp > 4096 { #none } else {
+              m_int = int_from_zed(if neg then 0 - dig.val else dig.val);
+              sc = pow10_int(if tot_exp < 0 then 0 - tot_exp else tot_exp);
+              if tot_exp >= 0 { rat_from_int(int_mul(m_int, sc)) } else { rat_or_none(rat_new(m_int, sc)) }
+            }
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Checks if integer numerator [num] / `2^k` fits binary floating-point format `(prec, e_min, e_max)`.
+local is_exact_bin_float(num: Int, k: int, prec: int, e_min: int, e_max: int) -> bool {
+  abs_n = int_abs(num);
+  nb = int_bit_len(abs_n);
+  if nb > 2048 || nb == 0 { false } else {
+    e = nb - 1 - k;
+    if e > e_max { false } else {
+      min_sub = e_min - (prec - 1);
+      if e < min_sub { false } else { nb <= prec }
+    }
+  }
+}
+
+/// Returns `true` iff [c] is represented with zero rounding error in [carrier].
+is_exact_const_in_carrier(c: Rat, carrier: NumericCarrier) -> bool {
+  if rat_is_zero(c) || carrier is #exact { true } else {
+    db = int_bit_len(c.den);
+    if db <= 0 || db > 2049 { false } else {
+      k = db - 1;
+      if !int_eq(c.den, int_pow2(k)) { false } else {
+        match carrier {
+          #fixed(f) -> {
+            tot = f.int_bits + f.frac_bits;
+            (!f.signed || f.int_bits >= 1) && tot >= 1 && tot <= 128 && k <= f.frac_bits
+          },
+          #f16 -> is_exact_bin_float(c.num, k, 11, -14, 15),
+          #bf16 -> is_exact_bin_float(c.num, k, 8, -126, 127),
+          #f32 -> is_exact_bin_float(c.num, k, 24, -126, 127),
+          #f64 -> is_exact_bin_float(c.num, k, 53, -1022, 1023),
+        }
+      }
+    }
+  }
+}
+
+/// Builds a unary [LoweredOp] from AST [op] and operand [a].
+finish_unary_op(op: UnaryOp, a: int, span: Span) -> #ok(LoweredOp) | #err(ErrorBoundRefusal) = match op {
+  #neg -> #ok(#neg(a)),
+  #not -> #err(#unsupportedExpr(EbDetailInfo(span:, detail: "boolean `!` unsupported in `@approx`"))),
+};
+
+/// Builds a binary [LoweredOp] from AST [op] and operands `(a, b)`.
+finish_binary_op(op: BinOp, a: int, b: int, span: Span) -> #ok(LoweredOp)
+  | #err(ErrorBoundRefusal) = match op {
+  #add -> #ok(#add(a, b)),
+  #sub -> #ok(#sub(a, b)),
+  #mul -> #ok(#mul(a, b)),
+  #div -> #ok(#div(a, b)),
+  _ -> #err(#unsupportedExpr(EbDetailInfo(span:, detail: "unsupported binary operator in `@approx`"))),
+};
+
+/// Builds a builtin call [LoweredOp] (`abs`, `sqrt`, `exp`, `log`, `sin`, `cos`, `fma`).
+finish_call_op(name: Utf8String, args: [int], span: Span) -> #ok(LoweredOp) | #err(ErrorBoundRefusal) {
+  a0 = args[0] else #outOfBounds -> 0;
+  a1 = args[1] else #outOfBounds -> 0;
+  a2 = args[2] else #outOfBounds -> 0;
+  if name == "abs" && args.len == 1 { #ok(#abs(a0)) } else if name == "sqrt" && args.len == 1 {
+    #ok(#sqrt(a0))
+  } else if name == "exp" && args.len == 1 { #ok(#exp(a0)) } else if name == "log" && args.len == 1 {
+    #ok(#log(a0))
+  } else if name == "sin" && args.len == 1 { #ok(#sin(a0)) } else if name == "cos" && args.len == 1 {
+    #ok(#cos(a0))
+  } else if name == "fma" && args.len == 3 { #ok(#fma(a0, a1, a2)) } else {
+    det = "unsupported call `" ++ name ++ "` in `@approx` body";
+    #err(#unsupportedExpr(EbDetailInfo(span:, detail: det)))
+  }
+}
+
+/// Ensures [out_id] is the final node in [nodes] (appending an exact copy if needed).
+compact_output_last(nodes: [LoweredNode], out_id: int, carrier: NumericCarrier) -> [LoweredNode] {
+  if nodes.len > 0 && out_id == nodes.len - 1 { nodes } else {
+    z_id = nodes.len;
+    n1 = nodes.push(LoweredNode(op: #const(rat_from_int(int_from_zed(0))), carrier: #exact));
+    n1.push(LoweredNode(op: #add(out_id, z_id), carrier:))
+  }
+}

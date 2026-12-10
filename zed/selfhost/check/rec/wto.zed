@@ -1,0 +1,175 @@
+//! Bourdoncle WTO widening heads and recursive function/binding SCC scheduling (`R4-02a/rec-scc`).
+//!
+//! Mirrors: crates/zed-check/src/rec/wto.rs
+
+import check.rec.calls.{push_decl_exprs, push_expr_children_with_owner};
+
+import ds.graph.{digraph_from_edges};
+
+import ds.id.{NodeId};
+
+import ds.scc.{tarjan_scc};
+
+import ds.wto.{WtoElem, bourdoncle_wto_all};
+
+import intern.interner.{SymId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Metadata recorded for a recursive function or binding SCC checked via Bourdoncle WTO.
+struct FnSccInfo { members: [int], is_recursive: bool, wto_heads: [int], wto_iterations: int, widened: bool }
+
+/// Extracts all component widening-head vertex IDs from a Bourdoncle WTO list iteratively.
+collect_wto_heads(wto: [WtoElem]) -> [int] = loop {
+  initial stk = wto;
+  initial .heads: [int] = [];
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, el) -> match el {
+      #vertex(_) -> {
+        stk' = rest;
+      },
+      #component(head, body) -> {
+        heads' = heads.push(head.raw);
+        stk' = rest ++ body;
+      },
+    },
+  };
+}.heads;
+
+/// Builds the call/reference graph across [top_decls], returning `(edges, self_edges)`.
+local build_decl_call_graph(ast: AstArena, top_decls: [DeclId]) -> ([(NodeId, NodeId)], Map(int, bool)) {
+  n = top_decls.len;
+  name_to_idx = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < n;
+    did = top_decls[i] else #outOfBounds -> -1;
+    inner = loop {
+      initial .c = did;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, c) {
+        #annotated(a) -> {
+          c' = a.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.c;
+    m' = match arena_decl(ast, inner) {
+      #function(f) -> m.set(f.name.raw, i),
+      #method(md) -> m.set(md.name.raw, i),
+      #bind(b) -> match b.targets[0] { #outOfBounds -> m, #wild -> m, #name(s) -> m.set(s.raw, i) },
+      _ -> m,
+    };
+  }.m;
+  g = loop i {
+    initial .es: [(NodeId, NodeId)] = [];
+    initial .self_edges: Map(int, bool) = Map();
+    while i < n;
+    w0 = push_decl_exprs(ast, top_decls[i] else #outOfBounds -> -1, #none, []);
+    st = loop {
+      initial w = w0;
+      initial seen: Map(int, bool) = Map();
+      initial .e2 = es;
+      initial .se = self_edges;
+      while w.len > 0;
+      match w.pop() {
+        #empty -> {
+          break;
+        },
+        (rest, item) -> {
+          eid = item[0];
+          cand: SymId | #none = match arena_expr(ast, eid) {
+            #call(c) -> match arena_expr(ast, c.callee) { #name(s) -> s, _ -> #none },
+            #name(s) -> s,
+            _ -> #none,
+          };
+          if !(cand is #none) {
+            tgt = name_to_idx.get(cand.raw);
+            if !(tgt is #notFound) && !seen.contains(tgt) {
+              seen' = seen.set(tgt, true);
+              e2' = e2.push((NodeId(raw: i), NodeId(raw: tgt)));
+              if tgt == i {
+                se' = se.set(i, true);
+              };
+            };
+          };
+          w' = push_expr_children_with_owner(ast, eid, #none, rest);
+        },
+      };
+    };
+    es' = st.e2;
+    self_edges' = st.se;
+  };
+  (g.es, g.self_edges)
+}
+
+/// Computes Bourdoncle WTO widening head declaration IDs for one cyclic component [comp].
+local compute_comp_wto_heads(top_decls: [DeclId], comp: [NodeId], all_edges: [(NodeId, NodeId)]) -> [int] {
+  loc_of = loop j {
+    initial .m: Map(int, int) = Map();
+    while j < comp.len;
+    m' = m.set((comp[j] else #outOfBounds -> NodeId(raw: 0)).raw, j);
+  }.m;
+  sub_es = loop j {
+    initial .se: [(NodeId, NodeId)] = [];
+    while j < all_edges.len;
+    se' = match all_edges[j] {
+      #outOfBounds -> se,
+      edge -> match loc_of.get(edge[0].raw) {
+        #notFound -> se,
+        lu -> match loc_of.get(edge[1].raw) {
+          #notFound -> se,
+          lv -> se.push((NodeId(raw: lu), NodeId(raw: lv))),
+        },
+      },
+    };
+  }.se;
+  raw_heads = collect_wto_heads(bourdoncle_wto_all(digraph_from_edges(comp.len, sub_es)));
+  loop j {
+    initial .hs: [int] = [];
+    while j < raw_heads.len;
+    lh = raw_heads[j] else #outOfBounds -> 0;
+    orig = (comp[lh] else #outOfBounds -> NodeId(raw: 0)).raw;
+    hs' = hs.push(top_decls[orig] else #outOfBounds -> -1);
+  }.hs
+}
+
+/// Computes callee-first SCCs and Bourdoncle WTO widening heads over callable/binding declarations.
+check_ordered_decl_sccs(ast: AstArena, top_decls: [DeclId]) -> [FnSccInfo] {
+  n = top_decls.len;
+  if n == 0 { [] } else {
+    cg = build_decl_call_graph(ast, top_decls);
+    scc = tarjan_scc(digraph_from_edges(n, cg[0]));
+    loop ci {
+      initial .out: [FnSccInfo] = [];
+      while ci < scc.components.len;
+      comp: [NodeId] = scc.components[ci] else #outOfBounds -> [];
+      is_rec = comp.len > 1
+        || comp.len == 1 && cg[1].contains((comp[0] else #outOfBounds -> NodeId(raw: -1)).raw);
+      members = loop j {
+        initial .ms: [int] = [];
+        while j < comp.len;
+        idx = (comp[j] else #outOfBounds -> NodeId(raw: 0)).raw;
+        ms' = ms.push(top_decls[idx] else #outOfBounds -> -1);
+      }.ms;
+      heads = if !is_rec then [] else compute_comp_wto_heads(top_decls, comp, cg[0]);
+      out' = out.push(
+        FnSccInfo(
+          members:,
+          is_recursive: is_rec,
+          wto_heads: heads,
+          wto_iterations: if is_rec then 2 else 1,
+          widened: false,
+        ),
+      );
+    }.out
+  }
+}

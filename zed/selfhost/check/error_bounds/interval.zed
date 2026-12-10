@@ -1,0 +1,498 @@
+//! Core `@approx` numeric carrier/DAG types and outward-rounded rational interval arithmetic.
+//!
+//! Mirrors: crates/zed-check/src/error_bounds/interval.rs
+
+import num.error.{NumError, ord_to_int};
+
+import num.int.{
+  Int,
+  int_add,
+  int_bit_len,
+  int_cmp,
+  int_from_bigint,
+  int_from_zed,
+  int_is_zero,
+  int_mul,
+  int_neg,
+  int_one,
+  int_sub,
+  int_to_signed_limbs,
+  int_zero,
+};
+
+import num.int.bigint.{limbs_shr};
+
+import num.int.ops.{int_div_floor_nonzero, int_pow2, int_shl};
+
+import num.rat.{
+  Rat,
+  rat_abs,
+  rat_add,
+  rat_ceil,
+  rat_cmp,
+  rat_floor,
+  rat_from_int,
+  rat_is_negative,
+  rat_is_positive,
+  rat_is_zero,
+  rat_mul,
+  rat_neg,
+  rat_new,
+  rat_one,
+  rat_recip,
+  rat_sub,
+  rat_zero,
+};
+
+import span.types.{Span};
+
+/// Maximum rational bit-width before outward rounding triggers.
+local max_rat_bits() -> int = 64;
+
+/// Precision bits retained on outward rounding.
+local prec_bits() -> int = 56;
+
+/// Maximum negative shift cap on outward rounding.
+local max_shift() -> int = 256;
+
+/// Fixed-point carrier parameters (`Fixed(int_bits, frac_bits)` or `UFixed`).
+struct FixedCarrierSpec { int_bits: int, frac_bits: int, signed: bool }
+
+/// Numeric carrier and rounding model for frontend error-bound checking.
+type NumericCarrier = #exact | #f16 | #bf16 | #f32 | #f64 | #fixed(FixedCarrierSpec);
+
+/// Extracts [Rat] from `Rat | NumError`, returning `0` on any [NumError].
+rat_or_zero(r: Rat | NumError) -> Rat = match r {
+  #divByZero -> rat_zero(),
+  #nonPositiveModulus -> rat_zero(),
+  #negativeExponent -> rat_zero(),
+  #negativeRoot -> rat_zero(),
+  #nonPositiveDegree -> rat_zero(),
+  #exponentOverflow(_) -> rat_zero(),
+  #modulusOverflow(_) -> rat_zero(),
+  #invalidFloat -> rat_zero(),
+  v -> v,
+};
+
+/// Extracts [Rat] from `Rat | NumError`, returning `#none` on any [NumError].
+rat_or_none(r: Rat | NumError) -> Rat | #none = match r {
+  #divByZero -> #none,
+  #nonPositiveModulus -> #none,
+  #negativeExponent -> #none,
+  #negativeRoot -> #none,
+  #nonPositiveDegree -> #none,
+  #exponentOverflow(_) -> #none,
+  #modulusOverflow(_) -> #none,
+  #invalidFloat -> #none,
+  v -> v,
+};
+
+/// Exact rational `2^-shift` for non-negative [shift] (`gcd(1, 2^shift) == 1`).
+rat_inv_pow2(shift: int) -> Rat {
+  sh = if shift >= 0 then shift else 0;
+  Rat(num: int_one(), den: int_pow2(sh))
+}
+
+/// Reduces dyadic rational `q / 2^sh` (`sh >= 0`) to canonical [Rat] in `O(limbs)` without GCD.
+local rat_from_dyadic(q: Int, sh: int) -> Rat {
+  if int_is_zero(q) { rat_zero() } else if sh <= 0 { rat_from_int(q) } else {
+    sl = int_to_signed_limbs(q);
+    tz = loop i {
+      initial .acc = 0;
+      initial done = false;
+      while i < sl.limbs.len && !done && acc < sh;
+      w = sl.limbs[i] else #outOfBounds -> 0;
+      if w == 0 {
+        acc' = acc + 30;
+      } else {
+        b_tz = loop {
+          initial cur = w;
+          initial .b = 0;
+          while bitAnd(cur, 1) == 0 && b < 30;
+          cur' = shr(cur, 1);
+          b' = b + 1;
+        }.b;
+        acc' = acc + b_tz;
+        done' = true;
+      };
+    }.acc;
+    k = min(tz, sh);
+    num = if k == 0 then q else int_from_bigint(sl.neg, limbs_shr(sl.limbs, k));
+    den_sh = sh - k;
+    Rat(num:, den: int_pow2(if den_sh >= 0 then den_sh else 0))
+  }
+}
+
+/// Exact rational `2^shift` for non-negative [shift].
+rat_pow2(shift: int) -> Rat {
+  sh = if shift >= 0 then shift else 0;
+  rat_from_int(int_pow2(sh))
+}
+
+/// Exact rational unit roundoff `u` (`0` for exact and fixed-point carriers).
+carrier_unit_roundoff(c: NumericCarrier) -> Rat = match c {
+  #f16 -> rat_inv_pow2(11),
+  #bf16 -> rat_inv_pow2(8),
+  #f32 -> rat_inv_pow2(24),
+  #f64 -> rat_inv_pow2(53),
+  _ -> rat_zero(),
+};
+
+/// Exact rational subnormal underflow / quantization floor `eta`.
+carrier_abs_floor(c: NumericCarrier) -> Rat = match c {
+  #exact -> rat_zero(),
+  #f16 -> rat_inv_pow2(25),
+  #bf16 -> rat_inv_pow2(134),
+  #f32 -> rat_inv_pow2(150),
+  #f64 -> rat_inv_pow2(1075),
+  #fixed(f) -> rat_inv_pow2(f.frac_bits + 1),
+};
+
+/// Largest finite magnitude `(2^p - 1) * 2^(emax - p + 1)`; `#none` for exact/fixed.
+carrier_max_finite(c: NumericCarrier) -> Rat | #none = match c {
+  #f16 -> rat_from_int(int_mul(int_sub(int_pow2(11), int_one()), int_pow2(5))),
+  #bf16 -> rat_from_int(int_mul(int_sub(int_pow2(8), int_one()), int_pow2(120))),
+  #f32 -> rat_from_int(int_mul(int_sub(int_pow2(24), int_one()), int_pow2(104))),
+  #f64 -> rat_from_int(int_mul(int_sub(int_pow2(53), int_one()), int_pow2(971))),
+  _ -> #none,
+};
+
+/// Human-readable carrier label for diagnostics.
+carrier_label(c: NumericCarrier) -> Utf8String = match c {
+  #exact -> "exact",
+  #f16 -> "f16",
+  #bf16 -> "bf16",
+  #f32 -> "f32",
+  #f64 -> "f64",
+  #fixed(f) -> if f.signed then "Fixed" else "UFixed",
+};
+
+/// Optional lowering preference on `@approx(..., prefer: ...)`.
+type ApproxPrefer = #default | #fixed | #fast;
+
+/// Parsed `@approx(absErr:, relErr:, prefer:, strategy:)` annotation contract.
+struct ApproxSpec {
+  abs_err: Rat | #none,
+  rel_err: Rat | #none,
+  prefer: ApproxPrefer,
+  strategy: Utf8String | #none,
+  span: Span,
+}
+
+/// Closed rational interval `[lo, hi]` lowered from `zed-domains`.
+struct BoundInterval { lo: Rat, hi: Rat }
+
+/// Constructs a validated interval `[lo, hi]`, returning `#none` if `lo > hi`.
+bound_interval_new(lo: Rat, hi: Rat) -> BoundInterval | #none = if ord_to_int(rat_cmp(lo, hi)) <= 0 {
+  BoundInterval(lo:, hi:)
+} else { #none };
+
+/// Input node payload for [LoweredOp].
+struct LoweredInputInfo { index: int, name: Utf8String, domain: BoundInterval }
+
+/// Portable lowered numeric DAG operation (maps 1-to-1 to `fptaylor::FpOp`).
+type LoweredOp = #input(LoweredInputInfo)
+  | #const(Rat)
+  | #neg(int)
+  | #abs(int)
+  | #add(int, int)
+  | #sub(int, int)
+  | #mul(int, int)
+  | #div(int, int)
+  | #fma(int, int, int)
+  | #sqrt(int)
+  | #exp(int)
+  | #log(int)
+  | #sin(int)
+  | #cos(int);
+
+/// One node of a [LoweredNumericDag].
+struct LoweredNode { op: LoweredOp, carrier: NumericCarrier }
+
+/// Topologically ordered portable numeric DAG emitted by frontend lowering.
+struct LoweredNumericDag { name: Utf8String, span: Span, nodes: [LoweredNode] }
+
+/// Minimal integer hardware container selected for auto-integerization (`§5`).
+type FixedContainer = #i16 | #i32 | #i64 | #i128;
+
+/// Bit width of [fc].
+fixed_container_bits(fc: FixedContainer) -> int = match fc {
+  #i16 -> 16,
+  #i32 -> 32,
+  #i64 -> 64,
+  #i128 -> 128,
+};
+
+/// Auto-integerization plan synthesized for `@approx(absErr: e, prefer: #fixed)`.
+struct FixedAutoPlan {
+  int_bits: int,
+  frac_bits: int,
+  signed: bool,
+  value_container: FixedContainer,
+  accumulator_container: FixedContainer,
+  proved_error: Rat,
+}
+
+/// Verified `@approx` site produced by `check_lowered_dag`.
+struct CheckedApproxSite {
+  spec: ApproxSpec,
+  carrier: NumericCarrier,
+  dag: LoweredNumericDag,
+  value_interval: BoundInterval,
+  first_order_error: Rat,
+  remainder_error: Rat,
+  total_abs_error: Rat,
+  total_rel_error: Rat | #none,
+  fixed_plan: FixedAutoPlan | #none,
+}
+
+/// Detail refusal payload (`InvalidBudget` / `UnsupportedExpr`).
+struct EbDetailInfo { span: Span, detail: Utf8String }
+
+/// Unbounded input refusal payload.
+struct EbUnboundedInfo { span: Span, param: Utf8String }
+
+/// Singularity refusal payload.
+struct EbSingularityInfo { span: Span, op: Utf8String, interval: BoundInterval }
+
+/// Budget exceeded refusal payload.
+struct EbBudgetExceededInfo { span: Span, proved: Rat, budget: Rat, witness: [(Utf8String, Rat)] }
+
+/// Fixed-point overflow refusal payload.
+struct EbFixedOverflowInfo {
+  span: Span,
+  required_int_bits: int,
+  declared_int_bits: int,
+  witness: [(Utf8String, Rat)],
+}
+
+/// Deterministic structural refusal for an `@approx` / `Fixed` site.
+type ErrorBoundRefusal = #invalidBudget(EbDetailInfo)
+  | #unboundedInput(EbUnboundedInfo)
+  | #unsupportedExpr(EbDetailInfo)
+  | #singularity(EbSingularityInfo)
+  | #budgetExceeded(EbBudgetExceededInfo)
+  | #fixedOverflow(EbFixedOverflowInfo);
+
+/// Returns `k >= 0` iff [d] equals `2^k`, or `-1` otherwise (`O(limbs)`, zero allocations).
+local pow2_exp(d: Int) -> int = match d.repr {
+  #small(v) -> if v > 0 && bitAnd(v, v - 1) == 0 then int_bit_len(d) - 1 else -1,
+  #big(neg, limbs) -> if neg || limbs.len == 0 { -1 } else {
+    top = limbs[limbs.len - 1] else #outOfBounds -> 0;
+    if top <= 0 || bitAnd(top, top - 1) != 0 { -1 } else {
+      low_zero = loop i {
+        initial .ok = true;
+        while i < limbs.len - 1 && ok;
+        if (limbs[i] else #outOfBounds -> 1) != 0 {
+          ok' = false;
+        };
+      }.ok;
+      if low_zero then int_bit_len(d) - 1 else -1
+    }
+  },
+};
+
+/// Exact dyadic-fast rational sum `a + b` avoiding Euclidean GCD when both denominators are powers of 2.
+local rat_add_fast(a: Rat, b: Rat) -> Rat {
+  if rat_is_zero(a) { b } else if rat_is_zero(b) { a } else {
+    da = pow2_exp(a.den);
+    db = pow2_exp(b.den);
+    if da >= 0 && db >= 0 {
+      if da >= db { rat_from_dyadic(int_add(a.num, int_shl(b.num, da - db)), da) } else {
+        rat_from_dyadic(int_add(int_shl(a.num, db - da), b.num), db)
+      }
+    } else { rat_add(a, b) }
+  }
+}
+
+/// Exact dyadic-fast rational product `a * b` avoiding Euclidean GCD when both denominators are powers of 2.
+local rat_mul_fast(a: Rat, b: Rat) -> Rat {
+  if rat_is_zero(a) || rat_is_zero(b) { rat_zero() } else {
+    da = pow2_exp(a.den);
+    db = pow2_exp(b.den);
+    if da >= 0 && db >= 0 { rat_from_dyadic(int_mul(a.num, b.num), da + db) } else { rat_mul(a, b) }
+  }
+}
+
+/// Outwardly rounds [r] downward (`<= r`) with bounded bit-width.
+round_down(r: Rat) -> Rat {
+  nb = int_bit_len(r.num);
+  db = int_bit_len(r.den);
+  if nb <= max_rat_bits() && db <= max_shift() + max_rat_bits() { r } else {
+    mag_exp = nb - db;
+    exp = mag_exp - prec_bits();
+    if exp >= 0 {
+      q = int_div_floor_nonzero(r.num, int_shl(r.den, exp));
+      rat_from_int(int_shl(q, exp))
+    } else if mag_exp < 0 - max_shift() {
+      if rat_is_negative(r) then rat_neg(rat_inv_pow2(max_shift())) else rat_zero()
+    } else {
+      sh = min(0 - exp, max_shift());
+      da = pow2_exp(r.den);
+      q = if da >= 0 && da > sh {
+        sl = int_to_signed_limbs(r.num);
+        rsh = da - sh;
+        shifted = int_from_bigint(sl.neg, limbs_shr(sl.limbs, rsh));
+        if sl.neg && !int_eq_exact_div_pow2(sl.limbs, rsh) then int_sub(shifted, int_one()) else shifted
+      } else { int_div_floor_nonzero(int_shl(r.num, sh), r.den) };
+      rat_from_dyadic(q, sh)
+    }
+  }
+}
+
+/// Returns `true` iff the lowest [bits] bits of non-negative [limbs] are all zero.
+local int_eq_exact_div_pow2(limbs: [int], bits: int) -> bool {
+  full = bits div 30;
+  rem = bits mod 30;
+  low_ok = loop i {
+    initial .ok = true;
+    while i < full && i < limbs.len && ok;
+    if (limbs[i] else #outOfBounds -> 0) != 0 {
+      ok' = false;
+    };
+  }.ok;
+  if !low_ok || rem == 0 || full >= limbs.len { low_ok } else {
+    bitAnd(limbs[full] else #outOfBounds -> 0, shl(1, rem) - 1) == 0
+  }
+}
+
+/// Outwardly rounds [r] upward (`>= r`) with bounded bit-width.
+round_up(r: Rat) -> Rat {
+  nb = int_bit_len(r.num);
+  db = int_bit_len(r.den);
+  if nb <= max_rat_bits() && db <= max_shift() + max_rat_bits() { r } else { rat_neg(round_down(rat_neg(r))) }
+}
+
+/// Outwardly-rounded non-negative sum `round_up(a + b)` avoiding huge denominator blowup.
+add_nonneg_up(a: Rat, b: Rat) -> Rat {
+  if rat_is_zero(a) { round_up(b) } else if rat_is_zero(b) { round_up(a) } else {
+    ea = int_bit_len(a.num) - int_bit_len(a.den);
+    eb = int_bit_len(b.num) - int_bit_len(b.den);
+    gap = prec_bits() + 4;
+    if ea - eb >= gap {
+      round_up(rat_mul_fast(a, rat_add_fast(rat_one(), rat_inv_pow2(prec_bits()))))
+    } else if eb - ea >= gap {
+      round_up(rat_mul_fast(b, rat_add_fast(rat_one(), rat_inv_pow2(prec_bits()))))
+    } else { round_up(rat_add_fast(a, b)) }
+  }
+}
+
+/// Outwardly-rounded non-negative product `round_up(a * b)`.
+mul_nonneg_up(a: Rat, b: Rat) -> Rat {
+  if rat_is_zero(a) || rat_is_zero(b) { rat_zero() } else {
+    ea = int_bit_len(a.num) - int_bit_len(a.den);
+    eb = int_bit_len(b.num) - int_bit_len(b.den);
+    if ea + eb + 2 <= 0 - max_shift() { rat_inv_pow2(max_shift()) } else { round_up(rat_mul_fast(a, b)) }
+  }
+}
+
+/// Representable `[lo, hi]` bounds of `Fixed(int_bits, frac_bits)` or `UFixed`.
+fixed_bounds(int_bits: int, frac_bits: int, signed: bool) -> (Rat, Rat) {
+  ulp = rat_inv_pow2(frac_bits);
+  if signed {
+    lim = rat_pow2(if int_bits > 0 then int_bits - 1 else 0);
+    (rat_neg(lim), rat_sub(lim, ulp))
+  } else { (rat_zero(), rat_sub(rat_pow2(int_bits), ulp)) }
+}
+
+/// Computes minimal integer bits `m` fitting [iv] at scale `2^-frac_bits`, or `#none`.
+req_int_bits(iv: BoundInterval, frac_bits: int, signed: bool) -> int | #none {
+  if !signed && rat_is_negative(iv.lo) { #none } else {
+    scale = rat_pow2(frac_bits);
+    ql = rat_floor(rat_mul(iv.lo, scale));
+    qh = rat_ceil(rat_mul(iv.hi, scale));
+    start = if signed then 1 else 0;
+    loop {
+      initial m = start;
+      initial .found: int | #none = #none;
+      while m <= 128 && found is #none;
+      tot = m + frac_bits;
+      if tot > 0 && tot <= 128 {
+        lims = if signed {
+          sh = m - 1 + frac_bits;
+          l = int_pow2(if sh >= 0 then sh else 0);
+          (int_neg(l), int_sub(l, int_one()))
+        } else {
+          sh = m + frac_bits;
+          l = int_pow2(if sh >= 0 then sh else 0);
+          (int_zero(), int_sub(l, int_one()))
+        };
+        if ord_to_int(int_cmp(ql, lims[0])) >= 0 && ord_to_int(int_cmp(qh, lims[1])) <= 0 {
+          found' = m;
+        };
+      };
+      m' = m + 1;
+    }.found
+  }
+}
+
+/// Selects minimal hardware integer container for [bits] total bits.
+container_for_total(bits: int) -> FixedContainer | #none = if bits <= 0 || bits > 128 { #none } else if bits
+  <= 16 { #i16 } else if bits <= 32 { #i32 } else if bits <= 64 { #i64 } else { #i128 };
+
+/// Point interval `[v, v]`.
+iv_pt(v: Rat) -> BoundInterval = BoundInterval(lo: v, hi: v);
+
+/// Negated interval `[-hi, -lo]`.
+iv_neg(a: BoundInterval) -> BoundInterval = BoundInterval(lo: rat_neg(a.hi), hi: rat_neg(a.lo));
+
+/// Maximum magnitude `max(|lo|, |hi|)`.
+iv_max_abs(a: BoundInterval) -> Rat {
+  x = rat_abs(a.lo);
+  y = rat_abs(a.hi);
+  if ord_to_int(rat_cmp(x, y)) >= 0 then x else y
+}
+
+/// Minimum magnitude (`0` when `0 in a`).
+iv_min_abs(a: BoundInterval) -> Rat = if !rat_is_positive(a.lo) && !rat_is_negative(a.hi) {
+  rat_zero()
+} else if rat_is_positive(a.lo) { a.lo } else { rat_neg(a.hi) };
+
+/// Absolute value enclosure `|a|`.
+iv_abs(a: BoundInterval) -> BoundInterval = if !rat_is_negative(a.lo) { a } else if !rat_is_positive(a.hi) {
+  iv_neg(a)
+} else { BoundInterval(lo: rat_zero(), hi: iv_max_abs(a)) };
+
+/// Inflates interval [a] by non-negative radius [r].
+iv_inflate(a: BoundInterval, r: Rat) -> BoundInterval = BoundInterval(
+  lo: round_down(rat_add_fast(a.lo, rat_neg(r))),
+  hi: round_up(rat_add_fast(a.hi, r)),
+);
+
+/// Outwardly-rounded interval sum `a + b`.
+iv_add(a: BoundInterval, b: BoundInterval) -> BoundInterval = BoundInterval(
+  lo: round_down(rat_add_fast(a.lo, b.lo)),
+  hi: round_up(rat_add_fast(a.hi, b.hi)),
+);
+
+/// Outwardly-rounded interval difference `a - b`.
+iv_sub(a: BoundInterval, b: BoundInterval) -> BoundInterval = BoundInterval(
+  lo: round_down(rat_add_fast(a.lo, rat_neg(b.hi))),
+  hi: round_up(rat_add_fast(a.hi, rat_neg(b.lo))),
+);
+
+/// Outwardly-rounded interval product `a * b`.
+iv_mul(a: BoundInterval, b: BoundInterval) -> BoundInterval {
+  p0 = rat_mul_fast(a.lo, b.lo);
+  p1 = rat_mul_fast(a.lo, b.hi);
+  p2 = rat_mul_fast(a.hi, b.lo);
+  p3 = rat_mul_fast(a.hi, b.hi);
+  lo1 = if ord_to_int(rat_cmp(p1, p0)) < 0 then p1 else p0;
+  lo2 = if ord_to_int(rat_cmp(p2, lo1)) < 0 then p2 else lo1;
+  lo3 = if ord_to_int(rat_cmp(p3, lo2)) < 0 then p3 else lo2;
+  hi1 = if ord_to_int(rat_cmp(p1, p0)) > 0 then p1 else p0;
+  hi2 = if ord_to_int(rat_cmp(p2, hi1)) > 0 then p2 else hi1;
+  hi3 = if ord_to_int(rat_cmp(p3, hi2)) > 0 then p3 else hi2;
+  BoundInterval(lo: round_down(lo3), hi: round_up(hi3))
+}
+
+/// Outwardly-rounded interval reciprocal `1 / a`, failing on `0 in a`.
+iv_recip(a: BoundInterval, span: Span) -> #ok(BoundInterval) | #err(ErrorBoundRefusal) {
+  if !rat_is_positive(a.lo) && !rat_is_negative(a.hi) {
+    #err(#singularity(EbSingularityInfo(span:, op: "/", interval: a)))
+  } else {
+    lo = rat_or_zero(rat_recip(a.hi));
+    hi = rat_or_zero(rat_recip(a.lo));
+    #ok(BoundInterval(lo: round_down(lo), hi: round_up(hi)))
+  }
+}

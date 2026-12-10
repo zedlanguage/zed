@@ -1,0 +1,176 @@
+//! Static classification of calls through values whose unfolded type has a negative `Mu` occurrence.
+//!
+//! Mirrors: crates/zed-check/src/rec/calls.rs
+
+import check.erased.purity.scan.{push_non_block_children, push_stmt_body_exprs};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.mu_analysis.{has_negative_recursive_occurrence};
+
+/// Static reason why a call site is classified as potentially non-terminating.
+type NonTotalReason = #negativeRecursiveType;
+
+/// Call site statically classified as potentially non-terminating (`design/03-04 §4.6`).
+struct NonTotalCallSite {
+  call_expr: ExprId,
+  enclosing_def: int | #none,
+  callee_ty: TypeId,
+  span: Span,
+  reason: NonTotalReason,
+}
+
+/// Pushes child expressions of [eid] paired with [owner] onto [work].
+push_expr_children_with_owner(
+  ast: AstArena,
+  eid: ExprId,
+  owner: int | #none,
+  work: [(ExprId, int | #none)],
+) -> [(ExprId, int | #none)] {
+  kids = match arena_expr(ast, eid) {
+    #block(b) -> {
+      k0 = match b.tail { #none -> [], t -> [t] };
+      loop i {
+        initial .a = k0;
+        while i < b.stmts.len;
+        a' = push_stmt_body_exprs(ast, b.stmts[i] else #outOfBounds -> -1, a);
+      }.a
+    },
+    _ -> push_non_block_children(ast, eid, []),
+  };
+  loop i {
+    initial .w = work;
+    while i < kids.len;
+    w' = w.push((kids[i] else #outOfBounds -> -1, owner));
+  }.w
+}
+
+/// Pushes root expressions of declaration [decl_id] paired with [owner] onto [work].
+push_decl_exprs(ast: AstArena, decl_id: DeclId, owner: int | #none, work: [(ExprId, int | #none)]) -> [(
+  ExprId,
+  int | #none,
+)] {
+  inner = loop {
+    initial .cur = decl_id;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(a) -> {
+        cur' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur;
+  match arena_decl(ast, inner) {
+    #function(f) -> {
+      w1 = work.push((f.body, owner));
+      loop i {
+        initial .w = w1;
+        while i < f.params.len;
+        w' = match f.params[i] {
+          #outOfBounds -> w,
+          p -> match p.default { #none -> w, d -> w.push((d, owner)) },
+        };
+      }.w
+    },
+    #method(m) -> {
+      w1 = work.push((m.body, owner));
+      loop i {
+        initial .w = w1;
+        while i < m.params.len;
+        w' = match m.params[i] {
+          #outOfBounds -> w,
+          p -> match p.default { #none -> w, d -> w.push((d, owner)) },
+        };
+      }.w
+    },
+    #bind(b) -> work.push((b.value, owner)),
+    #indexedDef(ix) -> work.push((ix.value, owner)),
+    #expr(e) -> work.push((e, owner)),
+    #push(p) -> work.push((p.value, owner)),
+    _ -> work,
+  }
+}
+
+/// Walks every top-level declaration iteratively and records calls through negative-recursive types.
+collect_negative_rec_call_sites(
+  ast: AstArena,
+  arena: TypeArena,
+  top_decls: [DeclId],
+  expr_types: Map(int, TypeId),
+  decl_defs: Map(int, int),
+  negative_rec_defs: Map(int, bool),
+) -> [NonTotalCallSite] {
+  if negative_rec_defs.keys().len == 0 { [] } else {
+    init_work = loop i {
+      initial .w: [(ExprId, int | #none)] = [];
+      while i < top_decls.len;
+      did = top_decls[i] else #outOfBounds -> -1;
+      inner = loop {
+        initial .c = did;
+        initial done = false;
+        while !done;
+        match arena_decl(ast, c) {
+          #annotated(a) -> {
+            c' = a.decl;
+          },
+          _ -> {
+            done' = true;
+          },
+        };
+      }.c;
+      owner: int | #none = decl_defs.get(inner) else #notFound -> #none;
+      w' = push_decl_exprs(ast, did, owner, w);
+    }.w;
+    loop {
+      initial work = init_work;
+      initial neg_cache: Map(int, bool) = Map();
+      initial .found: [NonTotalCallSite] = [];
+      while work.len > 0;
+      match work.pop() {
+        #empty -> {
+          break;
+        },
+        (rest, item) -> {
+          eid = item[0];
+          enclosing = item[1];
+          callee_eid: ExprId | #none = match arena_expr(ast, eid) {
+            #call(c) -> c.callee,
+            #methodCall(mc) -> mc.receiver,
+            _ -> #none,
+          };
+          if !(callee_eid is #none) {
+            cty = expr_types.get(callee_eid);
+            if !(cty is #notFound) {
+              is_neg = match neg_cache.get(cty.raw) {
+                #notFound -> has_negative_recursive_occurrence(arena, cty.raw),
+                cached -> cached,
+              };
+              neg_cache' = neg_cache.set(cty.raw, is_neg);
+              if is_neg {
+                sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+                site = NonTotalCallSite(
+                  call_expr: eid,
+                  enclosing_def: enclosing,
+                  callee_ty: cty,
+                  span: sp,
+                  reason: #negativeRecursiveType,
+                );
+                found' = found.push(site);
+              };
+            };
+          };
+          work' = push_expr_children_with_owner(ast, eid, enclosing, rest);
+        },
+      };
+    }.found
+  }
+}

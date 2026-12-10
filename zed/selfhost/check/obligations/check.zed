@@ -1,0 +1,297 @@
+//! Top-level iterative `O(V + E)` surface obligation collector and validator (`design/04-06 §1–§3`).
+//!
+//! Mirrors: crates/zed-check/src/obligations/check.rs
+
+import check.contracts.members.{field_bound, law_params};
+
+import check.obligations.call_loc.{check_call_locations};
+
+import check.obligations.call_loc_hash.defaults.{peel_annots, sym_str};
+
+import check.obligations.check_diag.{
+  CollectorState,
+  collector_collect_nested_expr,
+  collector_process_prop,
+  collector_record_outcome,
+};
+
+import check.obligations.check_dispatch.{DeclAnnotCtx, dispatch_decl_annot};
+
+import check.obligations.deprecated.{check_deprecated_uses};
+
+import check.obligations.model.{
+  CheckBuildPolicy,
+  ObligationsReport,
+  call_location_violation_to_diag,
+  deprecated_site_to_diag,
+  obligations_report_new,
+};
+
+import check.obligations.nested_walk.{push_decl_expr_roots, waiver_for};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+
+import syntax.ast.spec_meta_arena.{arena_struct_laws};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Processes a member law on a struct or interface declaration.
+local process_member_law(
+  col: CollectorState,
+  ast: AstArena,
+  it: StringInterner,
+  owner: DeclId,
+  params: [Param],
+  body: ExprId,
+  span: Span,
+  waiver: Span | #none,
+  name: Utf8String,
+) -> CollectorState = match field_bound(ast, it, owner, params, body) {
+  #none -> collector_process_prop(
+    col,
+    ast,
+    it,
+    name,
+    #law,
+    span,
+    body,
+    law_params(ast, owner, params, body),
+    waiver,
+  ),
+  _ -> collector_record_outcome(col, name, #law, span, body, waiver, #proved(#proved)),
+};
+
+/// Appends [found] in reverse onto [decl_work] to preserve source order on LIFO pop.
+local push_found_rev(decl_work: [DeclId], found: [DeclId]) -> [DeclId] = loop {
+  initial i = found.len - 1;
+  initial .w = decl_work;
+  while i >= 0;
+  w' = w.push(found[i] else #outOfBounds -> -1);
+  i' = i - 1;
+}.w;
+
+/// Extracts `(col, DeclAnnotCtx)` for non-spec declarations (`function`, `method`, `struct`, `bind`, etc.).
+local build_decl_ctx(
+  col0: CollectorState,
+  ast: AstArena,
+  it: StringInterner,
+  inner: DeclId,
+  annots: [Annot],
+) -> (CollectorState, DeclAnnotCtx) | #none = match arena_decl(ast, inner) {
+  #function(f) -> (
+    col0,
+    DeclAnnotCtx(
+      decl_name: sym_str(it, f.name),
+      params: f.params,
+      ret_ty: f.ret_ty,
+      body_expr: f.body,
+      is_struct: false,
+      annots:,
+    ),
+  ),
+  #method(m) -> (
+    col0,
+    DeclAnnotCtx(
+      decl_name: sym_str(it, m.name),
+      params: m.params,
+      ret_ty: m.ret_ty,
+      body_expr: m.body,
+      is_struct: false,
+      annots:,
+    ),
+  ),
+  #struct(sd) -> {
+    sname = sym_str(it, sd.name);
+    w = waiver_for(ast, it, annots, "law");
+    slaws = arena_struct_laws(ast, inner);
+    cs = loop i {
+      initial .c = col0;
+      while i < slaws.len;
+      match slaws[i] {
+        #outOfBounds -> {
+          break;
+        },
+        lw -> {
+          ln = sym_str(it, lw.name);
+          c' = process_member_law(c, ast, it, inner, lw.params, lw.body, lw.span, w, sname ++ "::" ++ ln);
+        },
+      };
+    }.c;
+    (
+      cs,
+      DeclAnnotCtx(decl_name: sname, params: [], ret_ty: #none, body_expr: #none, is_struct: true, annots:),
+    )
+  },
+  #expr(e) -> (
+    col0,
+    DeclAnnotCtx(decl_name: "expr", params: [], ret_ty: #none, body_expr: e, is_struct: false, annots:),
+  ),
+  #bind(b) -> (
+    col0,
+    DeclAnnotCtx(decl_name: "bind", params: [], ret_ty: #none, body_expr: b.value, is_struct: false, annots:),
+  ),
+  #indexedDef(ix) -> (
+    col0,
+    DeclAnnotCtx(
+      decl_name: sym_str(it, ix.name),
+      params: [],
+      ret_ty: #none,
+      body_expr: ix.value,
+      is_struct: false,
+      annots:,
+    ),
+  ),
+  #push(p) -> (
+    col0,
+    DeclAnnotCtx(decl_name: "push", params: [], ret_ty: #none, body_expr: p.value, is_struct: false, annots:),
+  ),
+  _ -> #none,
+};
+
+/// Dispatches annotations and scans nested expressions for a non-spec declaration.
+local collect_non_spec_decl(
+  col0: CollectorState,
+  ast: AstArena,
+  it: StringInterner,
+  inner: DeclId,
+  annots: [Annot],
+  decl_work: [DeclId],
+) -> (CollectorState, [DeclId]) = match build_decl_ctx(col0, ast, it, inner, annots) {
+  #none -> (col0, decl_work),
+  mp -> {
+    c1 = loop i {
+      initial .c = mp[0];
+      while i < annots.len;
+      c' = match annots[i] { #outOfBounds -> c, a -> dispatch_decl_annot(c, ast, it, a, i, mp[1]) };
+    }.c;
+    proofs = ast.spec_meta.decl_proofs.get(inner) else #notFound -> [];
+    roots = push_decl_expr_roots(ast, inner, []) ++ proofs;
+    nest = loop i {
+      initial .c = c1;
+      initial .fds: [DeclId] = [];
+      while i < roots.len;
+      rt = roots[i] else #outOfBounds -> -1;
+      r = collector_collect_nested_expr(c, ast, it, mp[1].decl_name, rt, mp[1].params, fds);
+      c' = r[0];
+      fds' = r[1];
+    };
+    (nest.c, push_found_rev(decl_work, nest.fds))
+  },
+};
+
+/// Processes one declaration and discovers nested declarations for [decl_work].
+local collect_decl_obligations(
+  col0: CollectorState,
+  ast: AstArena,
+  it: StringInterner,
+  decl_id: DeclId,
+  decl_work: [DeclId],
+) -> (CollectorState, [DeclId]) {
+  peeled = peel_annots(ast, decl_id);
+  annots = peeled[0];
+  inner = peeled[1];
+  match arena_decl(ast, inner) {
+    #unitAnnot(ua) -> if sym_str(it, ua.name) == "ensure" {
+      ctx = DeclAnnotCtx(
+        decl_name: "unit",
+        params: [],
+        ret_ty: #none,
+        body_expr: #none,
+        is_struct: false,
+        annots: [ua],
+      );
+      (dispatch_decl_annot(col0, ast, it, ua, 0, ctx), decl_work)
+    } else { (col0, decl_work) },
+    #interface(id) -> {
+      iname = sym_str(it, id.name);
+      w = waiver_for(ast, it, annots, "law");
+      c1 = loop i {
+        initial .c = col0;
+        while i < id.members.len;
+        c' = match id.members[i] {
+          #outOfBounds -> c,
+          #law(ml) -> {
+            ln = sym_str(it, ml.name);
+            process_member_law(c, ast, it, inner, ml.params, ml.body, ml.span, w, iname ++ "::" ++ ln)
+          },
+          _ -> c,
+        };
+      }.c;
+      (c1, decl_work)
+    },
+    #law(ld) -> {
+      lname = sym_str(it, ld.name);
+      sp = match arena_decl_span(ast, inner) { #none -> span_synthetic(), s -> s };
+      w = waiver_for(ast, it, annots, "law");
+      c1 = collector_process_prop(col0, ast, it, lname ++ "::law", #law, sp, ld.body, ld.params, w);
+      match ld.proof_expr {
+        #none -> (c1, decl_work),
+        pe -> {
+          res = collector_collect_nested_expr(c1, ast, it, lname, pe, ld.params, []);
+          (res[0], push_found_rev(decl_work, res[1]))
+        },
+      }
+    },
+    #proof(pd) -> {
+      pname = match pd.name { #none -> "proof", s -> sym_str(it, s) };
+      res = collector_collect_nested_expr(col0, ast, it, pname, pd.body, pd.params, []);
+      (res[0], push_found_rev(decl_work, res[1]))
+    },
+    _ -> collect_non_spec_decl(col0, ast, it, inner, annots, decl_work),
+  }
+}
+
+/// Runs the full surface obligation audit (`@ensure`, `@invariant`, `@exhaustive`, `@law`, `callLocation`,
+/// `@deprecated`).
+check_unit_obligations(
+  ast: AstArena,
+  top_decls: [DeclId],
+  it: StringInterner,
+  source: Utf8String | #none,
+  policy: CheckBuildPolicy,
+) -> ObligationsReport {
+  dw0 = push_found_rev([], top_decls);
+  col_done = loop {
+    initial .col = CollectorState(policy:, obligations: [], diagnostics: []);
+    initial dw = dw0;
+    while dw.len > 0;
+    match dw.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, did) -> {
+        r = collect_decl_obligations(col, ast, it, did, rest);
+        col' = r[0];
+        dw' = r[1];
+      },
+    };
+  }.col;
+  cl = check_call_locations(ast, top_decls, it);
+  d1 = loop i {
+    initial .ds = col_done.diagnostics;
+    while i < cl.violations.len;
+    match cl.violations[i] {
+      #outOfBounds -> {
+        break;
+      },
+      v -> {
+        ds' = ds.push(call_location_violation_to_diag(v));
+      },
+    };
+  }.ds;
+  deps = check_deprecated_uses(ast, top_decls, it, source);
+  d2 = loop i {
+    initial .ds = d1;
+    while i < deps.len;
+    ds' = match deps[i] { #outOfBounds -> ds, s -> ds.push(deprecated_site_to_diag(s, it)) };
+  }.ds;
+  obligations_report_new(col_done.obligations, cl.valid_uses, cl.violations, deps, d2)
+}

@@ -1,0 +1,227 @@
+//! Iterative nested-declaration/subexpression traversal and targeted `@assume` waiver matching.
+//!
+//! Mirrors: crates/zed-check/src/obligations/nested_walk.rs
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import check.erased.purity.scan.{push_non_block_children};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Appends indexed-definition key/value/boundary expressions onto [out].
+local push_indexed_exprs(
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  out: [ExprId],
+) -> [ExprId] {
+  o1 = loop i {
+    initial .a = out;
+    while i < keys.len;
+    match keys[i] {
+      #outOfBounds -> {
+        break;
+      },
+      #bound(kb) -> {
+        a' = a.push(kb.iter);
+      },
+      #expr(ke) -> {
+        a' = a.push(ke.expr);
+      },
+    };
+  }.a;
+  o2 = o1.push(value);
+  loop i {
+    initial .a = o2;
+    while i < boundaries.len;
+    match boundaries[i] {
+      #outOfBounds -> {
+        break;
+      },
+      b -> {
+        a1 = loop j {
+          initial .b2 = a;
+          while j < b.keys.len;
+          match b.keys[j] {
+            #outOfBounds -> {
+              break;
+            },
+            #bound(kb) -> {
+              b2' = b2.push(kb.iter);
+            },
+            #expr(ke) -> {
+              b2' = b2.push(ke.expr);
+            },
+          };
+        }.b2;
+        a' = a1.push(b.value);
+      },
+    };
+  }.a
+}
+
+/// Collects all expression roots directly owned by peeled declaration [inner_id].
+push_decl_expr_roots(ast: AstArena, inner_id: DeclId, out: [ExprId]) -> [ExprId] = match arena_decl(
+  ast,
+  inner_id,
+) {
+  #function(f) -> {
+    o1 = loop i {
+      initial .a = out;
+      while i < f.params.len;
+      a' = match f.params[i] { #outOfBounds -> a, p -> match p.default { #none -> a, d -> a.push(d) } };
+    }.a;
+    o1.push(f.body)
+  },
+  #method(m) -> {
+    o1 = loop i {
+      initial .a = out;
+      while i < m.params.len;
+      a' = match m.params[i] { #outOfBounds -> a, p -> match p.default { #none -> a, d -> a.push(d) } };
+    }.a;
+    o1.push(m.body)
+  },
+  #bind(b) -> out.push(b.value),
+  #expr(e) -> out.push(e),
+  #push(p) -> (out ++ p.target.keys).push(p.value),
+  #indexedDef(ix) -> push_indexed_exprs(ix.keys, ix.value, ix.boundaries, out),
+  #struct(sd) -> loop i {
+    initial .a = out;
+    while i < sd.fields.len;
+    a' = match sd.fields[i] {
+      #outOfBounds -> a,
+      #import(_) -> a,
+      #typed(tf) -> match tf.default { #none -> a, d -> a.push(d) },
+    };
+  }.a,
+  _ -> out,
+};
+
+/// Pushes child expressions of statement [sid] onto [out].
+local push_stmt_exprs(ast: AstArena, sid: StmtId, out: [ExprId]) -> [ExprId] = match arena_stmt(ast, sid) {
+  #expr(e) -> out.push(e),
+  #bind(b) -> out.push(b.value),
+  #while(e) -> out.push(e),
+  #until(e) -> out.push(e),
+  #initial(ini) -> out.push(ini.value),
+  #return(vs) -> out ++ vs,
+  #push(p) -> out.push(p.value) ++ p.target.keys,
+  #emit(em) -> match em.target { #none -> out.push(em.value), t -> out.push(em.value) ++ t.keys },
+  #indexedDef(ix) -> push_indexed_exprs(ix.keys, ix.value, ix.boundaries, out),
+  _ -> out,
+};
+
+/// Pushes child expressions of [eid] onto [expr_stack] and nested `Stmt::Decl` onto [found_decls].
+push_expr_children_and_decls(ast: AstArena, eid: ExprId, expr_stack: [ExprId], found_decls: [DeclId]) -> (
+  [ExprId],
+  [DeclId],
+) = match arena_expr(ast, eid) {
+  #block(bl) -> {
+    es1 = match bl.tail { #none -> expr_stack, t -> expr_stack.push(t) };
+    fd1 = loop i {
+      initial .ds = found_decls;
+      while i < bl.stmts.len;
+      ds' = match arena_stmt(ast, bl.stmts[i] else #outOfBounds -> -1) {
+        #decl(did) -> ds.push(did),
+        _ -> ds,
+      };
+    }.ds;
+    es2 = loop {
+      initial i = bl.stmts.len - 1;
+      initial .s = es1;
+      while i >= 0;
+      s' = push_stmt_exprs(ast, bl.stmts[i] else #outOfBounds -> -1, s);
+      i' = i - 1;
+    }.s;
+    (es2, fd1)
+  },
+  #lambda(lm) -> {
+    es1 = expr_stack.push(lm.body);
+    es2 = loop {
+      initial i = lm.params.len - 1;
+      initial .s = es1;
+      while i >= 0;
+      s' = match lm.params[i] { #outOfBounds -> s, p -> match p.default { #none -> s, d -> s.push(d) } };
+      i' = i - 1;
+    }.s;
+    (es2, found_decls)
+  },
+  _ -> (push_non_block_children(ast, eid, expr_stack), found_decls),
+};
+
+/// Returns the span of the first `@assume` annotation in [annots] covering [claim].
+waiver_for(ast: AstArena, it: StringInterner, annots: [Annot], claim: Utf8String) -> Span | #none = loop i {
+  initial .found: Span | #none = #none;
+  while i < annots.len && found is #none;
+  match annots[i] {
+    #outOfBounds -> {
+      break;
+    },
+    annot -> if match interner_resolve(it, annot.name) { "assume" -> true, _ -> false } {
+      st = loop j {
+        initial .has_t = false;
+        initial .matched = false;
+        while j < annot.args.len;
+        match annot.args[j] {
+          #outOfBounds -> {
+            break;
+          },
+          arg -> {
+            is_reason = match arg.label {
+              #none -> false,
+              ls -> match interner_resolve(it, ls) { "reason" -> true, _ -> false },
+            };
+            if !is_reason {
+              (has_t', matched') = match arg.value {
+                #none -> (has_t, matched),
+                eid -> match arena_expr(ast, eid) {
+                  #string(_) -> (has_t, matched),
+                  #atom(sym) -> (
+                    true,
+                    if match interner_resolve(it, sym) {
+                      #none -> false,
+                      s -> s == claim,
+                    } then true else matched,
+                  ),
+                  #name(sym) -> (
+                    true,
+                    if match interner_resolve(it, sym) {
+                      #none -> false,
+                      s -> s == claim,
+                    } then true else matched,
+                  ),
+                  #annotated(ae) -> {
+                    hit = loop k {
+                      initial .h = false;
+                      while k < ae.annots.len && !h;
+                      h' = match ae.annots[k] {
+                        #outOfBounds -> h,
+                        ia -> if match interner_resolve(it, ia.name) {
+                          #none -> false,
+                          s -> s == claim,
+                        } then true else h,
+                      };
+                    }.h;
+                    (true, if hit then true else matched)
+                  },
+                  _ -> (true, matched),
+                },
+              };
+            };
+          },
+        };
+      };
+      if !st.has_t || st.matched {
+        found' = annot.span;
+      };
+    },
+  };
+}.found;

@@ -1,0 +1,327 @@
+//! Strictly iterative `O(V_ast)` bottom-up cost, depth, allocation, stack, and fusion derivation.
+//!
+//! Mirrors: crates/zed-check/src/cost_check/derive.rs
+
+import check.cost_check.annot_expr.{SizeScope};
+
+import check.cost_check.derive_call.{
+  CalleeSummary,
+  MethodDispatch,
+  classify_method_dispatch,
+  combine_direct_call,
+  unknown_method_cost,
+};
+
+import check.cost_check.derive_coll.{combine_collection_method};
+
+import check.cost_check.derive_finish.{combine_binop, finish_arms, finish_for_loop, finish_loop, finish_seq};
+
+import check.cost_check.derive_loop.{derive_loop_trip_count};
+
+import check.cost_check.derive_rec.{lift_self_recursion};
+
+import check.cost_check.derive_size.{DerivedCost, dc_branch, dc_const_one, dc_seq, dc_zero, size_expr_of};
+
+import check.cost_check.expr.{CostExpr, cost_constant};
+
+import check.cost_check.expr_ops.{cost_add, cost_mul};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.expr_ops.{BinOp, CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Explicit bottom-up derivation worklist frame.
+local type DeriveFrame = #eval(ExprId)
+  | #finishUnary
+  | #finishBin(BinOp)
+  | #finishIf(bool)
+  | #finishArms(int)
+  | #finishSeq(int, bool, int)
+  | #finishFor(int, CostExpr)
+  | #finishLoop(CostExpr)
+  | #finishCall(ExprId, int)
+  | #finishMethod(MethodDispatch, CostExpr, int, bool);
+
+/// Splits the last [n] values off [vals].
+local split_dc_tail(vals: [DerivedCost], n: int) -> ([DerivedCost], [DerivedCost]) {
+  start = if vals.len >= n then vals.len - n else 0;
+  (vals.slice(0, start), vals.slice(start, vals.len))
+}
+
+/// Pushes child expression IDs of [xs] onto [stk] in reverse order.
+local push_evals_rev(stk: [DeriveFrame], xs: [ExprId]) -> [DeriveFrame] = loop {
+  initial i = xs.len - 1;
+  initial .s = stk;
+  while i >= 0;
+  s' = s.push(#eval(xs[i] else #outOfBounds -> -1));
+  i' = i - 1;
+}.s;
+
+/// Expands one `#eval` frame for control-flow expressions (`block`, `if`, `match`, `for`, `loop`, `else`).
+local expand_eval_ctrl(
+  ast: AstArena,
+  it: StringInterner,
+  eid: ExprId,
+  rest: [DeriveFrame],
+  vals: [DerivedCost],
+  scope: SizeScope,
+) -> ([DeriveFrame], [DerivedCost]) = match arena_expr(ast, eid) {
+  #block(b) -> {
+    es0 = loop i {
+      initial .acc: [ExprId] = [];
+      while i < b.stmts.len;
+      sid = b.stmts[i] else #outOfBounds -> -1;
+      acc' = match arena_stmt(ast, sid) {
+        #bind(sb) -> acc.push(sb.value),
+        #initial(si) -> acc.push(si.value),
+        #while(e) -> acc.push(e),
+        #until(e) -> acc.push(e),
+        #expr(e) -> acc.push(e),
+        #return(vs) -> acc ++ vs,
+        #push(p) -> acc.push(p.value),
+        #emit(se) -> acc.push(se.value),
+        #indexedDef(ix) -> acc.push(ix.value),
+        _ -> acc,
+      };
+    }.acc;
+    es = match b.tail { #none -> es0, t -> es0.push(t) };
+    (push_evals_rev(rest.push(#finishSeq(es.len, false, 0)), es), vals)
+  },
+  #if(ie) -> match ie.else_branch {
+    #none -> (rest.push(#finishIf(false)).push(#eval(ie.then_branch)).push(#eval(ie.cond)), vals),
+    eb -> (rest.push(#finishIf(true)).push(#eval(eb)).push(#eval(ie.then_branch)).push(#eval(ie.cond)), vals),
+  },
+  #match(m) -> {
+    bodies = loop i {
+      initial .acc: [ExprId] = [];
+      while i < m.arms.len;
+      acc' = match m.arms[i] { #outOfBounds -> acc, a -> acc.push(a.body) };
+    }.acc;
+    s1 = push_evals_rev(rest.push(#finishArms(bodies.len)), bodies).push(#eval(m.scrutinee));
+    (s1, vals)
+  },
+  #else(el) -> {
+    bodies = loop i {
+      initial .acc: [ExprId] = [];
+      while i < el.arms.len;
+      acc' = match el.arms[i] { #outOfBounds -> acc, a -> acc.push(a.body) };
+    }.acc;
+    s1 = push_evals_rev(rest.push(#finishArms(bodies.len)), bodies).push(#eval(el.expr));
+    (s1, vals)
+  },
+  #for(fe) -> {
+    st = loop i {
+      initial .iters: [ExprId] = [];
+      initial .trip = cost_constant(1);
+      while i < fe.gens.len;
+      match fe.gens[i] {
+        #outOfBounds -> {
+          break;
+        },
+        g -> {
+          iters' = iters.push(g.iter);
+          trip' = cost_mul(trip, size_expr_of(ast, it, g.iter, scope));
+        },
+      };
+    };
+    s1 = rest.push(#finishFor(st.iters.len, st.trip)).push(#eval(fe.body));
+    (push_evals_rev(s1, st.iters), vals)
+  },
+  #loop(lp) -> {
+    trip = derive_loop_trip_count(ast, it, lp.body, scope);
+    (rest.push(#finishLoop(trip)).push(#eval(lp.body)), vals)
+  },
+  _ -> (rest, vals.push(dc_const_one())),
+};
+
+/// Expands one `#eval` frame onto `(stack, vals)`.
+local expand_eval(
+  ast: AstArena,
+  it: StringInterner,
+  eid: ExprId,
+  rest: [DeriveFrame],
+  vals: [DerivedCost],
+  scope: SizeScope,
+) -> ([DeriveFrame], [DerivedCost]) = match arena_expr(ast, eid) {
+  #unary(u) -> (rest.push(#finishUnary).push(#eval(u.operand)), vals),
+  #binary(b) -> (rest.push(#finishBin(b.op)).push(#eval(b.rhs)).push(#eval(b.lhs)), vals),
+  #annotated(a) -> (rest.push(#eval(a.expr)), vals),
+  #withFacet(wf) -> (rest.push(#eval(wf.base)), vals),
+  #without(wo) -> (rest.push(#eval(wo.base)), vals),
+  #is(x) -> (rest.push(#finishUnary).push(#eval(x.expr)), vals),
+  #field(f) -> (rest.push(#finishUnary).push(#eval(f.receiver)), vals),
+  #safeField(f) -> (rest.push(#finishUnary).push(#eval(f.receiver)), vals),
+  #index(ix) -> (rest.push(#finishBin(#add)).push(#eval(ix.index)).push(#eval(ix.receiver)), vals),
+  #tuple(xs) -> (push_evals_rev(rest.push(#finishSeq(xs.len, false, 0)), xs), vals),
+  #array(xs) -> (push_evals_rev(rest.push(#finishSeq(xs.len, true, xs.len)), xs), vals),
+  #call(c) -> {
+    arg_es = loop i {
+      initial .acc: [ExprId] = [];
+      while i < c.args.len;
+      acc' = match c.args[i] { #outOfBounds -> acc, a -> match a.value { #none -> acc, v -> acc.push(v) } };
+    }.acc;
+    (push_evals_rev(rest.push(#finishCall(eid, arg_es.len)), arg_es), vals)
+  },
+  #methodCall(mc) -> {
+    mn = match interner_resolve(it, mc.method) { #none -> "", s -> s };
+    disp = classify_method_dispatch(mn);
+    rsz = size_expr_of(ast, it, mc.receiver, scope);
+    arg_es = loop i {
+      initial .acc: [ExprId] = [];
+      while i < mc.args.len;
+      acc' = match mc.args[i] { #outOfBounds -> acc, a -> match a.value { #none -> acc, v -> acc.push(v) } };
+    }.acc;
+    has_lam = arg_es.len > 0
+      && match arena_expr(ast, arg_es[arg_es.len - 1] else #outOfBounds -> -1) {
+        #lambda(_) -> true,
+        _ -> false,
+      };
+    s1 = rest.push(#finishMethod(disp, rsz, arg_es.len, has_lam));
+    s2 = push_evals_rev(s1, arg_es).push(#eval(mc.receiver));
+    (s2, vals)
+  },
+  #lambda(lm) -> (rest.push(#eval(lm.body)), vals),
+  _ -> expand_eval_ctrl(ast, it, eid, rest, vals, scope),
+};
+
+/// Finishes a call or method-call frame during bottom-up cost derivation.
+local step_finish_call_method(
+  ast: AstArena,
+  it: StringInterner,
+  fr: DeriveFrame,
+  vals: [DerivedCost],
+  self_name: SymId,
+  scope: SizeScope,
+  summaries: Map(int, CalleeSummary),
+) -> [DerivedCost] = match fr {
+  #finishCall(call_eid, n_args) -> {
+    sp = split_dc_tail(vals, n_args);
+    args_dc = finish_seq(sp[1], false, 0);
+    dc = match arena_expr(ast, call_eid) {
+      #call(c) -> match arena_expr(ast, c.callee) {
+        #name(csym) -> {
+          is_self = csym.raw == self_name.raw;
+          cal: CalleeSummary | #none = summaries.get(csym.raw) else #notFound -> #none;
+          combine_direct_call(ast, it, cal, c.args, args_dc, is_self, scope)
+        },
+        _ -> dc_seq(args_dc, dc_const_one()),
+      },
+      _ -> dc_seq(args_dc, dc_const_one()),
+    };
+    sp[0].push(dc)
+  },
+  #finishMethod(disp, rsz, n_args, has_lam) -> {
+    sp = split_dc_tail(vals, n_args);
+    match sp[0].pop() {
+      #empty -> vals,
+      (r0, recv_dc) -> {
+        lam_opt: DerivedCost | #none = if has_lam && sp[1].len > 0 {
+          sp[1][sp[1].len - 1] else #outOfBounds -> #none
+        } else { #none };
+        arg_slice = if has_lam && sp[1].len > 0 then sp[1].slice(0, sp[1].len - 1) else sp[1];
+        args_dc = finish_seq(arg_slice, false, 0);
+        out_dc = match disp {
+          #collection(mn) -> combine_collection_method(mn, recv_dc, rsz, args_dc, lam_opt),
+          #userMethod -> dc_seq(dc_seq(recv_dc, args_dc), dc_const_one()),
+          #unknownMethod -> unknown_method_cost(recv_dc, args_dc),
+        };
+        r0.push(out_dc)
+      },
+    }
+  },
+  _ -> vals,
+};
+
+/// Finishes one non-`#eval` frame in [derive_fn_cost].
+local step_finish(
+  ast: AstArena,
+  it: StringInterner,
+  fr: DeriveFrame,
+  vals: [DerivedCost],
+  self_name: SymId,
+  scope: SizeScope,
+  summaries: Map(int, CalleeSummary),
+) -> [DerivedCost] = match fr {
+  #eval(_) -> vals,
+  #finishUnary -> match vals.pop() { #empty -> vals, (r0, v) -> r0.push(dc_seq(v, dc_const_one())) },
+  #finishBin(op) -> match vals.pop() {
+    #empty -> vals,
+    (r1, rv) -> match r1.pop() { #empty -> vals, (r0, lv) -> r0.push(combine_binop(op, lv, rv)) },
+  },
+  #finishIf(has_else) -> if has_else {
+    match vals.pop() {
+      #empty -> vals,
+      (r2, eb) -> match r2.pop() {
+        #empty -> vals,
+        (r1, tb) -> match r1.pop() { #empty -> vals, (r0, c) -> r0.push(dc_seq(c, dc_branch(tb, eb))) },
+      },
+    }
+  } else {
+    match vals.pop() {
+      #empty -> vals,
+      (r1, tb) -> match r1.pop() {
+        #empty -> vals,
+        (r0, c) -> r0.push(dc_seq(c, dc_branch(tb, dc_const_one()))),
+      },
+    }
+  },
+  #finishArms(n) -> {
+    sp = split_dc_tail(vals, n);
+    match sp[0].pop() { #empty -> vals, (r0, scrut) -> r0.push(finish_arms(scrut, sp[1])) }
+  },
+  #finishSeq(n, alloc_arr, ec) -> {
+    sp = split_dc_tail(vals, n);
+    sp[0].push(finish_seq(sp[1], alloc_arr, ec))
+  },
+  #finishFor(n_iters, trip) -> match vals.pop() {
+    #empty -> vals,
+    (r0, body_dc) -> {
+      sp = split_dc_tail(r0, n_iters);
+      sp[0].push(finish_for_loop(finish_seq(sp[1], false, 0), body_dc, trip))
+    },
+  },
+  #finishLoop(trip) -> match vals.pop() {
+    #empty -> vals,
+    (r0, body_dc) -> r0.push(finish_loop(body_dc, trip)),
+  },
+  other -> step_finish_call_method(ast, it, other, vals, self_name, scope, summaries),
+};
+
+/// Derives symbolic work, depth, allocation, stack, and fusion summaries for one function body.
+derive_fn_cost(
+  ast: AstArena,
+  it: StringInterner,
+  self_name: SymId,
+  in_mutual: bool,
+  body: ExprId,
+  scope: SizeScope,
+  summaries: Map(int, CalleeSummary),
+) -> DerivedCost {
+  vals = loop {
+    initial stk: [DeriveFrame] = [#eval(body)];
+    initial .vs: [DerivedCost] = [];
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, fr) -> match fr {
+        #eval(eid) -> {
+          r = expand_eval(ast, it, eid, rest, vs, scope);
+          stk' = r[0];
+          vs' = r[1];
+        },
+        other -> {
+          stk' = rest;
+          vs' = step_finish(ast, it, other, vs, self_name, scope, summaries);
+        },
+      },
+    };
+  }.vs;
+  raw = vals[vals.len - 1] else #outOfBounds -> dc_const_one();
+  lift_self_recursion(ast, it, body, self_name, in_mutual, scope, raw)
+}

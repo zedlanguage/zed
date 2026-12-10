@@ -1,0 +1,440 @@
+//! Compound-expression, loop, statement, and nested-declaration walkers for `call_loc`.
+//!
+//! Mirrors: crates/zed-check/src/obligations/call_loc_walk.rs
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.decl.{PushTarget};
+
+import check.obligations.call_loc_hash.defaults.{expr_is_tainted, has_annot, peel_annots};
+
+import check.obligations.call_loc_hash.effect.{classify_local_rhs_callable};
+
+import check.obligations.call_loc_hash.env.{
+  is_diag_push_target,
+  is_primed_loop_push,
+  scoped_env_bind_struct,
+  scoped_env_is_call_loc_sym,
+  scoped_env_is_effectful_callee,
+  scoped_env_is_effectful_fn,
+  scoped_env_is_leaking_diag_fn,
+};
+
+import check.obligations.call_loc_nested.{
+  CallLocTask,
+  CallLocWalkCtx,
+  UseRole,
+  bind_targets_and_rhs,
+  ctx_is_direct_call_loc,
+  ctx_record_diag_effect,
+  ctx_record_observation,
+  push_annot_tasks,
+  push_call_arg_task,
+  push_index_keys,
+  seed_param_defaults,
+  step_nested_fn_decl,
+  step_nested_struct_decl,
+  use_role_allows_diag_sink,
+  use_role_into_value,
+};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{
+  AstArena,
+  arena_decl,
+  arena_decl_span,
+  arena_expr,
+  arena_expr_span,
+  arena_stmt,
+  arena_stmt_span,
+};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Classifies IIFE call arguments into `(tainted, impure, unknown_callee)` triples.
+local classify_iife_args(ast: AstArena, it: StringInterner, ctx: CallLocWalkCtx, args: [CallArg]) -> [(
+  bool,
+  bool,
+  bool,
+)] = loop i {
+  initial .a: [(bool, bool, bool)] = [];
+  while i < args.len;
+  match args[i] {
+    #outOfBounds -> {
+      break;
+    },
+    arg -> match arg.value {
+      #none -> match arg.label {
+        #none -> {
+          a' = a.push((false, false, true));
+        },
+        lbl -> {
+          t = scoped_env_is_call_loc_sym(ctx.env, it, lbl);
+          imp = scoped_env_is_effectful_fn(ctx.env, it, lbl);
+          unk = !imp && scoped_env_is_effectful_callee(ctx.env, it, lbl, false);
+          a' = a.push((t, imp, unk));
+        },
+      },
+      v -> {
+        t = expr_is_tainted(ast, v, it, ctx.env.tainted);
+        cl = classify_local_rhs_callable(ast, it, ctx.env, v);
+        a' = a.push((t, cl[0], cl[1]));
+      },
+    },
+  };
+}.a;
+
+/// Plans an immediately-invoked lambda call `((params) -> body)(args)`.
+push_iife_call_tasks(
+  ast: AstArena,
+  it: StringInterner,
+  ctx: CallLocWalkCtx,
+  stk: [CallLocTask],
+  params: [Param],
+  body: ExprId,
+  args: [CallArg],
+  role: UseRole,
+) -> (CallLocWalkCtx, [CallLocTask]) {
+  binds = classify_iife_args(ast, it, ctx, args);
+  s1 = stk
+    .push(#setNestedCallable(ctx.in_nested_callable))
+    .push(#popScope)
+    .push(#expr(body, use_role_into_value(role)));
+  st_p = loop {
+    initial i = params.len - 1;
+    initial .c = ctx;
+    initial .s = s1;
+    while i >= 0;
+    match params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> match binds[i] {
+        #outOfBounds -> match p.default {
+          #none -> {
+            s' = s.push(#bindLocal(p.name, false, false, true));
+          },
+          def -> if ctx_is_direct_call_loc(ast, it, c, def) {
+            s' = s.push(#bindLocal(p.name, true, false, true));
+            if c.in_memoized {
+              sp = match arena_expr_span(ast, def) { #none -> span_synthetic(), x -> x };
+              c' = ctx_record_observation(c, sp, #pureValue);
+            } else {
+              c' = c with { valid_uses = c.valid_uses + 1 };
+            };
+          } else {
+            s' = s.push(#bindParamDefault(p.name, def, true, true)).push(#expr(def, #pureValue));
+          },
+        },
+        b -> {
+          s' = s.push(#bindLocal(p.name, b[0], b[1], b[2]));
+        },
+      },
+    };
+    i' = i - 1;
+  };
+  s2 = st_p.s.push(#enterScope).push(#setNestedCallable(true));
+  st_a = loop {
+    initial i = args.len - 1;
+    initial .c = st_p.c;
+    initial .s = s2;
+    while i >= 0;
+    match args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      a -> {
+        r = push_call_arg_task(it, c, s, a, #pureValue);
+        c' = r[0];
+        s' = r[1];
+      },
+    };
+    i' = i - 1;
+  };
+  (st_a.c, st_a.s)
+}
+
+/// Steps control-flow and scoped expressions (`else`, `match`, `loop`, `for`) for `call_loc`.
+local step_expr_scoped(
+  ast: AstArena,
+  ctx: CallLocWalkCtx,
+  stk: [CallLocTask],
+  eid: ExprId,
+  role: UseRole,
+) -> (CallLocWalkCtx, [CallLocTask]) = match arena_expr(ast, eid) {
+  #else(ee) -> {
+    s1 = loop {
+      initial i = ee.arms.len - 1;
+      initial .s = stk;
+      while i >= 0;
+      s' = match ee.arms[i] {
+        #outOfBounds -> s,
+        a -> {
+          sa = s.push(#popScope).push(#expr(a.body, role));
+          sb = match a.pat { #none -> sa, p -> sa.push(#untaintPat(p)) };
+          sb.push(#enterScope)
+        },
+      };
+      i' = i - 1;
+    }.s;
+    (ctx, s1.push(#expr(ee.expr, role)))
+  },
+  #match(me) -> {
+    s1 = loop {
+      initial i = me.arms.len - 1;
+      initial .s = stk;
+      while i >= 0;
+      match me.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        a -> {
+          sa = s.push(#popScope).push(#expr(a.body, role));
+          sb: [CallLocTask] = match a.guard { #none -> sa, g -> sa.push(#expr(g, #pureValue)) };
+          s' = sb.push(#untaintPat(a.pat)).push(#enterScope);
+        },
+      };
+      i' = i - 1;
+    }.s;
+    (ctx, s1.push(#expr(me.scrutinee, #pureValue)))
+  },
+  #loop(lp) -> {
+    nd = if ctx.in_diag_region then ctx.diag_loop_depth + 1 else ctx.diag_loop_depth;
+    s1 = stk.push(#setDiagLoopDepth(ctx.diag_loop_depth)).push(#popScope).push(#expr(lp.body, role));
+    s2: [CallLocTask] = match lp.step_var { #none -> s1, sv -> s1.push(#bindLocal(sv, false, false, false)) };
+    (ctx, s2.push(#enterScope).push(#setDiagLoopDepth(nd)))
+  },
+  #for(fe) -> {
+    s1 = stk.push(#popScope).push(#expr(fe.body, role));
+    s2: [CallLocTask] = match fe.guard { #none -> s1, g -> s1.push(#expr(g, #pureValue)) };
+    s3 = loop {
+      initial i = fe.gens.len - 1;
+      initial .s = s2;
+      while i >= 0;
+      match fe.gens[i] {
+        #outOfBounds -> {
+          break;
+        },
+        g -> {
+          sa = loop j {
+            initial .s0 = s;
+            while j < g.binders.len;
+            s0' = match g.binders[j] {
+              #outOfBounds -> s0,
+              #wild -> s0,
+              #name(nm) -> s0.push(#bindLocal(nm, false, false, true)),
+            };
+          }.s0;
+          s' = sa.push(#expr(g.iter, #pureValue));
+        },
+      };
+      i' = i - 1;
+    }.s;
+    (ctx, s3.push(#enterScope))
+  },
+  _ -> (ctx, stk),
+};
+
+/// Pushes a list of expression IDs with role [vr] onto [stk].
+local push_role_exprs(es: [ExprId], vr: UseRole, stk: [CallLocTask]) -> [CallLocTask] = loop i {
+  initial .s = stk;
+  while i < es.len;
+  s' = s.push(#expr(es[i] else #outOfBounds -> -1, vr));
+}.s;
+
+/// Steps compound/control/scoped expressions for `call_loc`.
+step_expr_compound(
+  ast: AstArena,
+  it: StringInterner,
+  ctx: CallLocWalkCtx,
+  stk: [CallLocTask],
+  eid: ExprId,
+  role: UseRole,
+) -> (CallLocWalkCtx, [CallLocTask]) {
+  vr = use_role_into_value(role);
+  match arena_expr(ast, eid) {
+    #block(bl) -> {
+      s1 = match bl.tail { #none -> stk.push(#popScope), t -> stk.push(#popScope).push(#expr(t, role)) };
+      s2 = loop {
+        initial i = bl.stmts.len - 1;
+        initial .s = s1;
+        while i >= 0;
+        s' = s.push(#stmt(bl.stmts[i] else #outOfBounds -> -1, role));
+        i' = i - 1;
+      }.s;
+      (ctx, s2.push(#enterScope))
+    },
+    #lambda(lm) -> {
+      s0 = stk.push(#setNestedCallable(ctx.in_nested_callable));
+      s1 = s0.push(#popScope).push(#expr(lm.body, #returnValue));
+      r = seed_param_defaults(ast, it, ctx, s1, lm.params);
+      (r[0], r[1].push(#enterScope).push(#setNestedCallable(true)))
+    },
+    #tuple(es) -> (ctx, push_role_exprs(es, vr, stk)),
+    #array(es) -> (ctx, push_role_exprs(es, vr, stk)),
+    #record(fs) -> {
+      st = loop i {
+        initial .c = ctx;
+        initial .s = stk;
+        while i < fs.len;
+        match fs[i] {
+          #outOfBounds -> {
+            break;
+          },
+          f -> match f.value {
+            #none -> if scoped_env_is_call_loc_sym(c.env, it, f.name)
+              || scoped_env_is_leaking_diag_fn(c.env, f.name) && !use_role_allows_diag_sink(vr) {
+              c' = ctx_record_observation(c, f.span, vr);
+            },
+            v -> {
+              s' = s.push(#expr(v, vr));
+            },
+          },
+        };
+      };
+      (st.c, st.s)
+    },
+    #if(ie) -> {
+      s1 = match ie.else_branch { #none -> stk, eb -> stk.push(#expr(eb, role)) };
+      (ctx, s1.push(#expr(ie.then_branch, role)).push(#expr(ie.cond, #pureValue)))
+    },
+    #annotated(ae) -> {
+      enter_d = has_annot(ae.annots, it, "log") && use_role_allows_diag_sink(role);
+      ir: UseRole = if enter_d then #diagnosticSink else role;
+      set_r = enter_d && !ctx.in_diag_region;
+      s1 = if set_r {
+        stk.push(#setDiagRegion(false)).push(#expr(ae.expr, ir)).push(#setDiagRegion(true))
+      } else { stk.push(#expr(ae.expr, ir)) };
+      push_annot_tasks(it, ctx, s1, ae.annots)
+    },
+    #unary(u) -> (ctx, stk.push(#expr(u.operand, vr))),
+    #field(f) -> (ctx, stk.push(#expr(f.receiver, vr))),
+    #safeField(f) -> (ctx, stk.push(#expr(f.receiver, vr))),
+    #readFacet(rf) -> (ctx, stk.push(#expr(rf.receiver, vr))),
+    #is(ie) -> (ctx, stk.push(#expr(ie.expr, vr))),
+    #index(ix) -> (ctx, stk.push(#expr(ix.index, #pureValue)).push(#expr(ix.receiver, vr))),
+    _ -> step_expr_scoped(ast, ctx, stk, eid, role),
+  }
+}
+
+/// Steps a push statement or decl push for `call_loc`.
+local step_push(
+  it: StringInterner,
+  ctx: CallLocWalkCtx,
+  stk: [CallLocTask],
+  target: PushTarget,
+  value: ExprId,
+  span: Span,
+  role: UseRole,
+) -> (CallLocWalkCtx, [CallLocTask]) {
+  is_p = is_primed_loop_push(target, it);
+  is_d = is_diag_push_target(target, ctx.env, it);
+  ctx1 = if ctx.in_diag_region && !is_p && !is_d {
+    ctx_record_diag_effect(ctx, span, "non-diagnostic external port write inside `@diagnostic` region")
+  } else { ctx };
+  pr: UseRole = if is_d { #diagnosticSink } else if is_p { use_role_into_value(role) } else { #pureValue };
+  s1 = loop i {
+    initial .s = stk;
+    while i < target.keys.len;
+    s' = s.push(#expr(target.keys[i] else #outOfBounds -> -1, #pureValue));
+  }.s;
+  (ctx1, s1.push(#expr(value, pr)))
+}
+
+/// Steps one block statement for `call_loc`.
+step_stmt(
+  ast: AstArena,
+  it: StringInterner,
+  ctx: CallLocWalkCtx,
+  stk: [CallLocTask],
+  sid: StmtId,
+  role: UseRole,
+) -> (CallLocWalkCtx, [CallLocTask]) {
+  sp = match arena_stmt_span(ast, sid) { #none -> span_synthetic(), s -> s };
+  match arena_stmt(ast, sid) {
+    #bind(sb) -> bind_targets_and_rhs(ast, it, ctx, stk, sb.targets, sb.value),
+    #initial(ini) -> {
+      rt = expr_is_tainted(ast, ini.value, it, ctx.env.tainted);
+      cl = classify_local_rhs_callable(ast, it, ctx.env, ini.value);
+      s1 = match ini.target {
+        #typed(it_t) -> stk.push(#bindLocal(it_t.name, rt, cl[0], cl[1])),
+        #names(ns) -> loop i {
+          initial .s = stk;
+          while i < ns.len;
+          s' = s.push(#bindLocal(ns[i] else #outOfBounds -> SymId(raw: 0), rt, cl[0], cl[1]));
+        }.s,
+        #frameBoundary(fb) -> push_index_keys(stk, fb.keys),
+        #indexed(ix) -> push_index_keys(stk, ix.keys),
+      };
+      (ctx, s1.push(#expr(ini.value, #pureValue)))
+    },
+    #return(vals) -> {
+      ctx1 = if ctx.in_diag_region && !ctx.in_nested_callable {
+        ctx_record_diag_effect(ctx, sp, "early `return` inside `@diagnostic` / `@log` region")
+      } else { ctx };
+      s1 = loop i {
+        initial .s = stk;
+        while i < vals.len;
+        s' = s.push(#expr(vals[i] else #outOfBounds -> -1, #returnValue));
+      }.s;
+      (ctx1, s1)
+    },
+    #expr(v) -> (ctx, stk.push(#expr(v, if role is #diagnosticSink then #diagnosticSink else #statement))),
+    #while(v) -> (ctx, stk.push(#expr(v, #pureValue))),
+    #until(v) -> (ctx, stk.push(#expr(v, #pureValue))),
+    #emit(em) -> {
+      ctx1 = if ctx.in_diag_region {
+        ctx_record_diag_effect(ctx, sp, "observable `emit` inside `@diagnostic` / `@log` region")
+      } else { ctx };
+      (ctx1, stk.push(#expr(em.value, #pureValue)))
+    },
+    #push(p) -> step_push(it, ctx, stk, p.target, p.value, sp, role),
+    #decl(did) -> (ctx, stk.push(#decl(did, role))),
+    #break -> if ctx.in_diag_region && !ctx.in_nested_callable && ctx.diag_loop_depth == 0 {
+      (ctx_record_diag_effect(ctx, sp, "`break` escaping `@diagnostic` / `@log` region"), stk)
+    } else { (ctx, stk) },
+    _ -> (ctx, stk),
+  }
+}
+
+/// Steps one nested `Stmt::Decl` for `call_loc`.
+step_nested_decl(
+  ast: AstArena,
+  it: StringInterner,
+  ctx0: CallLocWalkCtx,
+  stk0: [CallLocTask],
+  did: DeclId,
+  role: UseRole,
+) -> (CallLocWalkCtx, [CallLocTask]) {
+  peeled = peel_annots(ast, did);
+  annots = peeled[0];
+  inner = peeled[1];
+  sp = match arena_decl_span(ast, inner) { #none -> span_synthetic(), s -> s };
+  ap = push_annot_tasks(it, ctx0, stk0, annots);
+  ctx = ap[0];
+  stk = ap[1];
+  match arena_decl(ast, inner) {
+    #bind(db) -> bind_targets_and_rhs(ast, it, ctx, stk, db.targets, db.value),
+    #expr(v) -> {
+      is_d = has_annot(annots, it, "log") || has_annot(annots, it, "diagnostic");
+      er: UseRole = if is_d || role is #diagnosticSink then #diagnosticSink else #statement;
+      sr = is_d && !ctx.in_diag_region;
+      s1 = if sr then stk
+        .push(#setDiagRegion(false))
+        .push(#expr(v, er))
+        .push(#setDiagRegion(true)) else stk.push(#expr(v, er));
+      (ctx, s1)
+    },
+    #push(p) -> step_push(it, ctx, stk, p.target, p.value, sp, role),
+    #struct(sd) -> {
+      ctx1 = ctx with { env = scoped_env_bind_struct(ctx.env, sd.name, inner) };
+      step_nested_struct_decl(ast, it, ctx1, stk, sd.fields)
+    },
+    #function(f) -> step_nested_fn_decl(ast, it, ctx, stk, annots, inner, f.name, f.params, f.body),
+    #method(m) -> step_nested_fn_decl(ast, it, ctx, stk, annots, inner, m.name, m.params, m.body),
+    _ -> (ctx, stk),
+  }
+}

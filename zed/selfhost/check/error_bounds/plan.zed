@@ -1,0 +1,422 @@
+//! Frontend `@approx(...)` budget verification and `@approx(absErr:, prefer: #fixed)` synthesis.
+//!
+//! Mirrors: crates/zed-check/src/error_bounds/plan.rs
+
+import check.error_bounds.eval.{EvalSummary, worst_corner};
+
+import check.error_bounds.eval_run.{eval_dag};
+
+import check.error_bounds.interval.{
+  ApproxSpec,
+  BoundInterval,
+  CheckedApproxSite,
+  EbBudgetExceededInfo,
+  EbDetailInfo,
+  EbFixedOverflowInfo,
+  EbSingularityInfo,
+  ErrorBoundRefusal,
+  FixedAutoPlan,
+  FixedCarrierSpec,
+  LoweredNode,
+  LoweredNumericDag,
+  LoweredOp,
+  NumericCarrier,
+  container_for_total,
+  iv_inflate,
+  iv_min_abs,
+  iv_pt,
+  rat_inv_pow2,
+  req_int_bits,
+};
+
+import num.error.{ord_to_int};
+
+import num.rat.{Rat, rat_cmp, rat_is_positive, rat_mul, rat_zero};
+
+/// Looks up remapped operand index [id] in [remap].
+local remap_id(remap: [int], id: int) -> int = remap[id] else #outOfBounds -> id;
+
+/// Remaps operand indices in [op] via [remap].
+local remap_operands(op: LoweredOp, remap: [int]) -> LoweredOp = match op {
+  #input(inp) -> #input(inp),
+  #const(c) -> #const(c),
+  #neg(a) -> #neg(remap_id(remap, a)),
+  #abs(a) -> #abs(remap_id(remap, a)),
+  #add(a, b) -> #add(remap_id(remap, a), remap_id(remap, b)),
+  #sub(a, b) -> #sub(remap_id(remap, a), remap_id(remap, b)),
+  #mul(a, b) -> #mul(remap_id(remap, a), remap_id(remap, b)),
+  #div(a, b) -> #div(remap_id(remap, a), remap_id(remap, b)),
+  #fma(a, b, c) -> #fma(remap_id(remap, a), remap_id(remap, b), remap_id(remap, c)),
+  #sqrt(a) -> #sqrt(remap_id(remap, a)),
+  #exp(a) -> #exp(remap_id(remap, a)),
+  #log(a) -> #log(remap_id(remap, a)),
+  #sin(a) -> #sin(remap_id(remap, a)),
+  #cos(a) -> #cos(remap_id(remap, a)),
+};
+
+/// Rewrites every node's carrier in [dag] to [carrier].
+local rewrite_carrier(dag: LoweredNumericDag, carrier: NumericCarrier) -> LoweredNumericDag {
+  ns = loop i {
+    initial .acc: [LoweredNode] = [];
+    while i < dag.nodes.len;
+    acc' = match dag.nodes[i] { #outOfBounds -> acc, n -> acc.push(n with { carrier = carrier }) };
+  }.acc;
+  dag with { nodes = ns }
+}
+
+/// Rewrites [dag] to fixed-point carrier [fc], inserting quantization on non-grid inputs.
+local rewrite_to_fixed(dag: LoweredNumericDag, fc: NumericCarrier) -> LoweredNumericDag = match fc {
+  #fixed(fspec) -> {
+    res = loop i {
+      initial .nodes: [LoweredNode] = [];
+      initial remap: [int] = [];
+      initial zero_id: int | #none = #none;
+      while i < dag.nodes.len;
+      match dag.nodes[i] {
+        #outOfBounds -> {
+          break;
+        },
+        node -> {
+          mapped = remap_operands(node.op, remap);
+          on_grid = match node.carrier { #fixed(g) -> g.frac_bits <= fspec.frac_bits, _ -> false };
+          is_inp = match mapped { #input(_) -> true, _ -> false };
+          if is_inp && !on_grid {
+            inp_id = nodes.len;
+            n1 = nodes.push(LoweredNode(op: mapped, carrier: fc));
+            zn: ([LoweredNode], int) = match zero_id {
+              #none -> {
+                z = n1.len;
+                (n1.push(LoweredNode(op: #const(rat_zero()), carrier: fc)), z)
+              },
+              z -> (n1, z),
+            };
+            zero_id' = zn[1];
+            qid = zn[0].len;
+            nodes' = zn[0].push(LoweredNode(op: #add(inp_id, zn[1]), carrier: fc));
+            remap' = remap.push(qid);
+          } else {
+            nid = nodes.len;
+            nodes' = nodes.push(LoweredNode(op: mapped, carrier: fc));
+            remap' = remap.push(nid);
+          };
+        },
+      };
+    };
+    dag with { nodes = res.nodes }
+  },
+  _ -> rewrite_carrier(dag, fc),
+};
+
+/// Computes peak widening accumulator bit width across [fixed_dag].
+local fixed_peak_accum_bits(
+  fixed_dag: LoweredNumericDag,
+  sum: EvalSummary,
+  int_bits: int,
+  frac_bits: int,
+  signed: bool,
+) -> int = loop idx {
+  initial req_ms: [int] = [];
+  initial .peak = int_bits + frac_bits;
+  while idx < fixed_dag.nodes.len;
+  iv = sum.vals[idx] else #outOfBounds -> iv_pt(rat_zero());
+  er = sum.errs[idx] else #outOfBounds -> rat_zero();
+  pert = iv_inflate(iv, er);
+  req_m = match req_int_bits(pert, frac_bits, signed) { #none -> int_bits, m -> m };
+  peak' = match fixed_dag.nodes[idx] {
+    #outOfBounds -> peak,
+    node -> match node.op {
+      #mul(a, b) -> {
+        ma = req_ms[a] else #outOfBounds -> int_bits;
+        mb = req_ms[b] else #outOfBounds -> int_bits;
+        cand = ma + mb + frac_bits * 2;
+        if cand > peak then cand else peak
+      },
+      #fma(a, b, c) -> {
+        ma = req_ms[a] else #outOfBounds -> int_bits;
+        mb = req_ms[b] else #outOfBounds -> int_bits;
+        mc = req_ms[c] else #outOfBounds -> int_bits;
+        p1 = if ma + mb > mc then ma + mb else mc;
+        p2 = (if p1 > req_m then p1 else req_m) + 1;
+        cand = p2 + frac_bits * 2;
+        if cand > peak then cand else peak
+      },
+      _ -> peak,
+    },
+  };
+  req_ms' = req_ms.push(req_m);
+}.peak;
+
+/// Verifies zero overflow and worst-case error `<= abs_err` for an explicit `Fixed(int_bits, frac_bits)`.
+verify_fixed_carrier(
+  dag: LoweredNumericDag,
+  int_bits: int,
+  frac_bits: int,
+  signed: bool,
+  abs_err: Rat,
+) -> #ok(FixedAutoPlan) | #err(ErrorBoundRefusal) {
+  if !rat_is_positive(abs_err) {
+    #err(#invalidBudget(EbDetailInfo(span: dag.span, detail: "`absErr` must be strictly positive")))
+  } else {
+    match container_for_total(int_bits + frac_bits) {
+      #none -> #err(
+        #fixedOverflow(
+          EbFixedOverflowInfo(
+            span: dag.span,
+            required_int_bits: int_bits,
+            declared_int_bits: int_bits,
+            witness: [],
+          ),
+        ),
+      ),
+      val_c -> {
+        fc: NumericCarrier = #fixed(FixedCarrierSpec(int_bits:, frac_bits:, signed:));
+        fixed_dag = rewrite_to_fixed(dag, fc);
+        match eval_dag(fixed_dag) {
+          #err(e) -> #err(e),
+          #ok(sum) -> {
+            pk = fixed_peak_accum_bits(fixed_dag, sum, int_bits, frac_bits, signed);
+            if ord_to_int(rat_cmp(sum.total_abs, abs_err)) > 0 {
+              be = EbBudgetExceededInfo(
+                span: dag.span,
+                proved: sum.total_abs,
+                budget: abs_err,
+                witness: worst_corner(fixed_dag, sum.adjs),
+              );
+              #err(#budgetExceeded(be))
+            } else {
+              match container_for_total(pk) {
+                #none -> {
+                  rm = if pk > frac_bits * 2 then pk - frac_bits * 2 else 0;
+                  fo = EbFixedOverflowInfo(
+                    span: dag.span,
+                    required_int_bits: rm,
+                    declared_int_bits: int_bits,
+                    witness: worst_corner(fixed_dag, sum.adjs),
+                  );
+                  #err(#fixedOverflow(fo))
+                },
+                acc_c -> #ok(
+                  FixedAutoPlan(
+                    int_bits:,
+                    frac_bits:,
+                    signed:,
+                    value_container: val_c,
+                    accumulator_container: acc_c,
+                    proved_error: sum.total_abs,
+                  ),
+                ),
+              }
+            }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Searches fractional bit widths `start_frac..=60` for a minimal overflow-free fixed plan.
+local search_fixed_plan(
+  dag: LoweredNumericDag,
+  base: EvalSummary,
+  eff_abs: Rat,
+  signed: bool,
+) -> FixedAutoPlan | #none {
+  start_frac = loop {
+    initial .sf = 1;
+    while sf < 60 && ord_to_int(rat_cmp(rat_inv_pow2(sf + 1), eff_abs)) > 0;
+    sf' = sf + 1;
+  }.sf;
+  loop {
+    initial fb = start_frac;
+    initial .plan: FixedAutoPlan | #none = #none;
+    while fb <= 60 && plan is #none;
+    pad = rat_inv_pow2(fb);
+    m_res = loop j {
+      initial .mx = if signed then 1 else 0;
+      initial .ok = true;
+      while j < base.vals.len && ok;
+      iv = base.vals[j] else #outOfBounds -> iv_pt(rat_zero());
+      match req_int_bits(iv_inflate(iv, pad), fb, signed) {
+        #none -> {
+          ok' = false;
+        },
+        m -> if m > mx {
+          mx' = m;
+        },
+      };
+    };
+    if m_res.ok {
+      plan' = loop extra {
+        initial .p: FixedAutoPlan | #none = #none;
+        while extra <= 2 && p is #none;
+        p' = match verify_fixed_carrier(dag, m_res.mx + extra, fb, signed, eff_abs) {
+          #ok(pl) -> pl,
+          #err(_) -> p,
+        };
+      }.p;
+    };
+    fb' = fb + 1;
+  }.plan
+}
+
+/// Internal fixed-point auto-integerization search supporting optional `rel_err`.
+local plan_fixed_auto_inner(
+  dag: LoweredNumericDag,
+  abs_err: Rat,
+  rel_err: #some(Rat) | #none,
+  signed: bool,
+) -> #ok(FixedAutoPlan) | #err(ErrorBoundRefusal) {
+  if !rat_is_positive(abs_err) {
+    #err(#invalidBudget(EbDetailInfo(span: dag.span, detail: "`absErr` must be strictly positive")))
+  } else {
+    exact_dag = rewrite_carrier(dag, #exact);
+    match eval_dag(exact_dag) {
+      #err(e) -> #err(e),
+      #ok(base) -> {
+        out_iv = base.vals[exact_dag.nodes.len - 1] else #outOfBounds -> iv_pt(rat_zero());
+        eff_res: #ok(Rat) | #err(ErrorBoundRefusal) = match rel_err {
+          #none -> #ok(abs_err),
+          #some(rel) -> {
+            min_out = iv_min_abs(out_iv);
+            if !rat_is_positive(min_out) {
+              #err(#singularity(EbSingularityInfo(span: dag.span, op: "relErr", interval: out_iv)))
+            } else {
+              rel_abs = rat_mul(rel, min_out);
+              #ok(if ord_to_int(rat_cmp(rel_abs, abs_err)) < 0 then rel_abs else abs_err)
+            }
+          },
+        };
+        match eff_res {
+          #err(e) -> #err(e),
+          #ok(eff_abs) -> match search_fixed_plan(dag, base, eff_abs, signed) {
+            #none -> #err(
+              #fixedOverflow(
+                EbFixedOverflowInfo(
+                  span: dag.span,
+                  required_int_bits: 0,
+                  declared_int_bits: 0,
+                  witness: worst_corner(dag, base.adjs),
+                ),
+              ),
+            ),
+            pl -> #ok(pl),
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Synthesizes a minimal overflow-free fixed-point plan meeting [abs_err].
+plan_fixed_auto(dag: LoweredNumericDag, abs_err: Rat, signed: bool) -> #ok(FixedAutoPlan)
+  | #err(ErrorBoundRefusal) = plan_fixed_auto_inner(dag, abs_err, #none, signed);
+
+/// Verifies evaluated summary [sum] against user budgets in [spec].
+local verify_eval_against_spec(dag: LoweredNumericDag, sum: EvalSummary, spec: ApproxSpec) -> #ok
+  | #err(ErrorBoundRefusal) {
+  abs_ok: #ok | #err(ErrorBoundRefusal) = match spec.abs_err {
+    #none -> #ok,
+    max_abs -> if ord_to_int(rat_cmp(sum.total_abs, max_abs)) > 0 {
+      be = EbBudgetExceededInfo(
+        span: spec.span,
+        proved: sum.total_abs,
+        budget: max_abs,
+        witness: worst_corner(dag, sum.adjs),
+      );
+      #err(#budgetExceeded(be))
+    } else { #ok },
+  };
+  match abs_ok {
+    #err(e) -> #err(e),
+    #ok -> match spec.rel_err {
+      #none -> #ok,
+      max_rel -> match sum.total_rel {
+        #none -> {
+          out_iv = sum.vals[dag.nodes.len - 1] else #outOfBounds -> iv_pt(rat_zero());
+          #err(#singularity(EbSingularityInfo(span: spec.span, op: "relErr", interval: out_iv)))
+        },
+        proved_rel -> if ord_to_int(rat_cmp(proved_rel, max_rel)) > 0 {
+          be = EbBudgetExceededInfo(
+            span: spec.span,
+            proved: proved_rel,
+            budget: max_rel,
+            witness: worst_corner(dag, sum.adjs),
+          );
+          #err(#budgetExceeded(be))
+        } else { #ok },
+      },
+    },
+  }
+}
+
+/// Evaluates [edag] and builds a [CheckedApproxSite] if [spec] is met.
+local finalize_checked_dag(
+  edag: LoweredNumericDag,
+  carrier: NumericCarrier,
+  spec: ApproxSpec,
+  fixed_plan: FixedAutoPlan | #none,
+) -> #ok(CheckedApproxSite) | #err(ErrorBoundRefusal) = match eval_dag(edag) {
+  #err(e) -> #err(e),
+  #ok(sum) -> match verify_eval_against_spec(edag, sum, spec) {
+    #err(e) -> #err(e),
+    #ok -> #ok(
+      CheckedApproxSite(
+        spec:,
+        carrier:,
+        dag: edag,
+        value_interval: sum.vals[edag.nodes.len - 1] else #outOfBounds -> iv_pt(rat_zero()),
+        first_order_error: sum.first_order,
+        remainder_error: sum.remainder,
+        total_abs_error: sum.total_abs,
+        total_rel_error: sum.total_rel,
+        fixed_plan:,
+      ),
+    ),
+  },
+};
+
+/// Checks [dag] against [spec], running `@approx(..., prefer: #fixed)` synthesis when requested.
+check_lowered_dag(dag: LoweredNumericDag, carrier: NumericCarrier, spec: ApproxSpec) -> #ok(CheckedApproxSite)
+  | #err(ErrorBoundRefusal) {
+  bad_abs = match spec.abs_err { #none -> false, a -> !rat_is_positive(a) };
+  bad_rel = match spec.rel_err { #none -> false, r -> !rat_is_positive(r) };
+  if bad_abs {
+    #err(#invalidBudget(EbDetailInfo(span: spec.span, detail: "`absErr` must be strictly positive")))
+  } else if bad_rel {
+    #err(#invalidBudget(EbDetailInfo(span: spec.span, detail: "`relErr` must be strictly positive")))
+  } else if spec.prefer is #fixed {
+    match spec.abs_err {
+      #none -> #err(
+        #invalidBudget(EbDetailInfo(span: spec.span, detail: "`prefer: #fixed` requires `absErr:`")),
+      ),
+      abs -> {
+        rel_opt: #some(Rat) | #none = match spec.rel_err { #none -> #none, r -> #some(r) };
+        match plan_fixed_auto_inner(dag, abs, rel_opt, true) {
+          #err(e) -> #err(e),
+          #ok(plan) -> {
+            fc: NumericCarrier = #fixed(
+              FixedCarrierSpec(int_bits: plan.int_bits, frac_bits: plan.frac_bits, signed: plan.signed),
+            );
+            finalize_checked_dag(rewrite_to_fixed(dag, fc), fc, spec, plan)
+          },
+        }
+      },
+    }
+  } else {
+    pre: #ok(LoweredNumericDag) | #err(ErrorBoundRefusal) = match carrier {
+      #fixed(f) -> match spec.abs_err {
+        #none -> #err(
+          #invalidBudget(
+            EbDetailInfo(span: spec.span, detail: "`Fixed(m, n)` verification requires `absErr:`"),
+          ),
+        ),
+        abs -> match verify_fixed_carrier(dag, f.int_bits, f.frac_bits, f.signed, abs) {
+          #err(e) -> #err(e),
+          #ok(_) -> #ok(rewrite_to_fixed(dag, carrier)),
+        },
+      },
+      _ -> #ok(dag),
+    };
+    match pre { #err(e) -> #err(e), #ok(edag) -> finalize_checked_dag(edag, carrier, spec, #none) }
+  }
+}

@@ -1,0 +1,222 @@
+//! `@approx(...)` annotation parsing and `zed-domains` parameter-bound extraction.
+//!
+//! Mirrors: crates/zed-check/src/error_bounds/annot.rs
+
+import check.descent.annots.{const_eval_int};
+
+import check.error_bounds.interval.{
+  ApproxPrefer,
+  ApproxSpec,
+  BoundInterval,
+  EbDetailInfo,
+  EbUnboundedInfo,
+  ErrorBoundRefusal,
+  NumericCarrier,
+  bound_interval_new,
+  rat_or_none,
+};
+
+import check.error_bounds.lower_util.{parse_decimal_rat};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import num.int.{int_from_zed};
+
+import num.rat.{Rat, rat_add, rat_div, rat_from_int, rat_mul, rat_neg, rat_sub};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena.{ty_arena_get};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Evaluates a constant rational budget expression (`1e-4`, `1 / 1024`, `-x`).
+local eval_const_rat(ast: AstArena, it: StringInterner, eid: ExprId, span: Span) -> #ok(Rat)
+  | #err(ErrorBoundRefusal) = match arena_expr(ast, eid) {
+  #int(_) -> match const_eval_int(ast, it, eid) {
+    #none -> #err(#invalidBudget(EbDetailInfo(span:, detail: "invalid integer budget constant"))),
+    n -> #ok(rat_from_int(int_from_zed(n))),
+  },
+  #float(sym) -> {
+    raw = match interner_resolve(it, sym) { #none -> "", s -> s };
+    match parse_decimal_rat(raw) {
+      #none -> #err(#invalidBudget(EbDetailInfo(span:, detail: "invalid decimal budget constant"))),
+      r -> #ok(r),
+    }
+  },
+  #rat(sym) -> {
+    raw = match interner_resolve(it, sym) { #none -> "", s -> s };
+    match parse_decimal_rat(raw) {
+      #none -> #err(#invalidBudget(EbDetailInfo(span:, detail: "invalid rational budget constant"))),
+      r -> #ok(r),
+    }
+  },
+  #unary(u) -> if u.op is #neg {
+    match eval_const_rat(ast, it, u.operand, span) { #err(e) -> #err(e), #ok(r) -> #ok(rat_neg(r)) }
+  } else { #err(#invalidBudget(EbDetailInfo(span:, detail: "unsupported unary op in `@approx` budget"))) },
+  #binary(b) -> match eval_const_rat(ast, it, b.lhs, span) {
+    #err(e) -> #err(e),
+    #ok(lv) -> match eval_const_rat(ast, it, b.rhs, span) {
+      #err(e) -> #err(e),
+      #ok(rv) -> match b.op {
+        #add -> #ok(rat_add(lv, rv)),
+        #sub -> #ok(rat_sub(lv, rv)),
+        #mul -> #ok(rat_mul(lv, rv)),
+        #div -> match rat_or_none(rat_div(lv, rv)) {
+          #none -> {
+            det = "division by zero in `@approx` budget";
+            #err(#invalidBudget(EbDetailInfo(span:, detail: det)))
+          },
+          q -> #ok(q),
+        },
+        _ -> #err(#invalidBudget(EbDetailInfo(span:, detail: "unsupported binary op in `@approx` budget"))),
+      },
+    },
+  },
+  _ -> #err(#invalidBudget(EbDetailInfo(span:, detail: "`@approx` budget must be a compile-time constant"))),
+};
+
+/// Parses `prefer:` atom (`#fixed` or `#fast`).
+local parse_prefer_arg(ast: AstArena, it: StringInterner, ve: ExprId, span: Span) -> #ok(ApproxPrefer)
+  | #err(ErrorBoundRefusal) = match arena_expr(ast, ve) {
+  #atom(sym) -> match interner_resolve(it, sym) {
+    "fixed" -> #ok(#fixed),
+    "fast" -> #ok(#fast),
+    other -> {
+      det = "unknown `@approx` prefer atom `#" ++ match other { #none -> "?", s -> s } ++ "`";
+      #err(#invalidBudget(EbDetailInfo(span:, detail: det)))
+    },
+  },
+  _ -> #err(#invalidBudget(EbDetailInfo(span:, detail: "`@approx` `prefer:` expects `#fixed` or `#fast`"))),
+};
+
+/// Applies one named argument to a rolling [ApproxSpec].
+local apply_approx_arg(
+  ast: AstArena,
+  it: StringInterner,
+  lbl: Utf8String,
+  ve: ExprId,
+  sp: Span,
+  acc: ApproxSpec,
+) -> #ok(ApproxSpec) | #err(ErrorBoundRefusal) = if lbl == "absErr" {
+  match eval_const_rat(ast, it, ve, sp) { #err(e) -> #err(e), #ok(r) -> #ok(acc with { abs_err = r }) }
+} else if lbl == "relErr" {
+  match eval_const_rat(ast, it, ve, sp) { #err(e) -> #err(e), #ok(r) -> #ok(acc with { rel_err = r }) }
+} else if lbl == "prefer" {
+  match parse_prefer_arg(ast, it, ve, sp) { #err(e) -> #err(e), #ok(pr) -> #ok(acc with { prefer = pr }) }
+} else if lbl == "strategy" {
+  match arena_expr(ast, ve) {
+    #atom(sym) -> {
+      st_s = match interner_resolve(it, sym) { #none -> "unknown", s -> s };
+      #ok(acc with { strategy = st_s })
+    },
+    _ -> #err(
+      #invalidBudget(EbDetailInfo(span: sp, detail: "`@approx` `strategy:` expects an atom literal")),
+    ),
+  }
+} else {
+  #err(#invalidBudget(EbDetailInfo(span: sp, detail: "unknown `@approx` parameter `" ++ lbl ++ "`")))
+};
+
+/// Parses an `@approx(absErr:, relErr:, prefer:, strategy:)` annotation.
+parse_approx_annot(ast: AstArena, it: StringInterner, annot: Annot) -> #ok(ApproxSpec)
+  | #err(ErrorBoundRefusal) {
+  init_spec = ApproxSpec(abs_err: #none, rel_err: #none, prefer: #default, strategy: #none, span: annot.span);
+  res = loop i {
+    initial .acc = init_spec;
+    initial .err: ErrorBoundRefusal | #none = #none;
+    while i < annot.args.len && err is #none;
+    match annot.args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      arg -> {
+        lbl = match arg.label { #none -> "", s -> match interner_resolve(it, s) { #none -> "", t -> t } };
+        match arg.value {
+          #none -> {
+            det = "`@approx` argument `" ++ lbl ++ "` is missing a value";
+            err' = #invalidBudget(EbDetailInfo(span: arg.span, detail: det));
+          },
+          ve -> match apply_approx_arg(ast, it, lbl, ve, arg.span, acc) {
+            #err(e) -> {
+              err' = e;
+            },
+            #ok(next_acc) -> {
+              acc' = next_acc;
+            },
+          },
+        };
+      },
+    };
+  };
+  match res.err { #none -> #ok(res.acc), e -> #err(e) }
+}
+
+/// Collects `@approx` annotations wrapping [did], returning `(annots, inner_decl_id)`.
+collect_approx_annots(ast: AstArena, it: StringInterner, did: DeclId) -> ([Annot], DeclId) {
+  res = loop {
+    initial .cur = did;
+    initial .out: [Annot] = [];
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(ann) -> {
+        out' = loop i {
+          initial .a = out;
+          while i < ann.annots.len;
+          match ann.annots[i] {
+            #outOfBounds -> {
+              break;
+            },
+            an -> if match interner_resolve(it, an.name) { "approx" -> true, _ -> false } {
+              a' = a.push(an);
+            },
+          };
+        }.a;
+        cur' = ann.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (res.out, res.cur)
+}
+
+/// Infers the [NumericCarrier] for return type [ret_ty] in [arena].
+infer_fn_carrier(arena: TypeArena, ret_ty: TypeId | #none, span: Span) -> #ok(NumericCarrier)
+  | #err(ErrorBoundRefusal) = match ret_ty {
+  #none -> #err(
+    #unsupportedExpr(EbDetailInfo(span:, detail: "`@approx` function return type must be numeric")),
+  ),
+  rt -> match ty_arena_get(arena, rt) {
+    #float(fd) -> #ok(match fd.kind { #f16 -> #f16, #bf16 -> #bf16, #f32 -> #f32, #f64 -> #f64 }),
+    #rat -> #ok(#exact),
+    #int(_) -> #ok(#exact),
+    _ -> #err(
+      #unsupportedExpr(EbDetailInfo(span:, detail: "`@approx` function return type must be numeric")),
+    ),
+  },
+};
+
+/// Extracts finite non-NaN rational parameter bounds from [tid] in [arena].
+extract_param_bounds(arena: TypeArena, tid: TypeId, param_name: Utf8String, span: Span) -> #ok(BoundInterval)
+  | #err(ErrorBoundRefusal) = match ty_arena_get(arena, tid) {
+  #int(dom) -> match dom.interval {
+    #range(#finite(lo_v), #finite(hi_v)) -> match bound_interval_new(
+      rat_from_int(int_from_zed(lo_v)),
+      rat_from_int(int_from_zed(hi_v)),
+    ) {
+      #none -> #err(#unboundedInput(EbUnboundedInfo(span:, param: param_name))),
+      iv -> #ok(iv),
+    },
+    _ -> #err(#unboundedInput(EbUnboundedInfo(span:, param: param_name))),
+  },
+  _ -> #err(#unboundedInput(EbUnboundedInfo(span:, param: param_name))),
+};

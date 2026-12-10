@@ -1,0 +1,143 @@
+//! Port facet extraction helpers for `check_unit_ports`.
+//!
+//! Mirrors: crates/zed-check/src/ports_consume/facets.rs
+
+import check.descent.annots.{const_eval_int};
+
+import check.ports.{PortSpec};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Applies a `portKind(#...)` facet tag to `(spec, saw_port)`.
+local apply_port_kind(first_atom: Utf8String, spec: PortSpec) -> (PortSpec, bool) {
+  if first_atom == "inStream" || first_atom == "pausableInput" {
+    (spec with { direction = #inStream, kind = #pausableInput }, true)
+  } else if first_atom == "listen" {
+    (spec with { direction = #inStream, kind = #listen }, true)
+  } else if first_atom == "call" { (spec with { direction = #pull, kind = #call }, true) } else if first_atom
+    == "nonPausingSource"
+    || first_atom == "clock" {
+    (spec with { direction = #inStream, kind = #nonPausingSource }, true)
+  } else if first_atom == "signals" {
+    (spec with { direction = #inStream, kind = #signals }, true)
+  } else if first_atom == "log" { (spec with { is_log = true }, true) } else { (spec, true) }
+}
+
+/// Applies one port facet to `(spec, saw_port, has_retry)`.
+local apply_port_facet(
+  ast: AstArena,
+  interner: StringInterner,
+  fname: Utf8String,
+  args: [CallArg],
+  first_atom: Utf8String,
+  spec: PortSpec,
+  saw_port: bool,
+  has_retry: bool,
+) -> (PortSpec, bool, bool) {
+  if fname == "commutes" {
+    c = if first_atom == "all" { #all } else if first_atom == "interchangeable" {
+      #interchangeable
+    } else if first_atom == "keypath" { #keypath } else if first_atom == "distinctKeys" {
+      #distinctKeys
+    } else { #none };
+    (spec with { commutes = c }, true, has_retry)
+  } else if fname == "overflow" {
+    ov = if first_atom == "block" { #block } else if first_atom == "dropOldest" {
+      #dropOldest
+    } else if first_atom == "dropNewest" { #dropNewest } else if first_atom == "full" { #full } else {
+      #none
+    };
+    (spec with { overflow = ov }, true, has_retry)
+  } else if fname == "bound" {
+    b = match args[0] {
+      #outOfBounds -> spec.bound,
+      a0 -> match a0.value {
+        #none -> spec.bound,
+        e -> match const_eval_int(ast, interner, e) {
+          #none -> spec.bound,
+          n -> if n >= 0 then n else spec.bound,
+        },
+      },
+    };
+    (spec with { bound = b }, saw_port, has_retry)
+  } else if fname == "coalesce" { (spec with { has_coalesce = true }, true, has_retry) } else if fname
+    == "timeout" { (spec with { has_timeout = true }, true, has_retry) } else if fname == "nonblocking" {
+    (spec with { nonblocking = true }, true, has_retry)
+  } else if fname == "commit" {
+    cs = if first_atom == "raw" { #raw } else if first_atom == "idempotent" { #idempotent } else {
+      #transactional
+    };
+    (spec with { commit_strength = cs }, true, has_retry)
+  } else if fname == "failure" {
+    fa = if first_atom == "abortWave" then #abortWave else spec.failure_action;
+    (spec with { failure_action = fa }, true, has_retry)
+  } else if fname == "portKind" {
+    pk = apply_port_kind(first_atom, spec);
+    (pk[0], pk[1], has_retry)
+  } else if fname == "retry" || fname == "hedge" { (spec, true, true) } else { (spec, saw_port, has_retry) }
+}
+
+/// Extracts `(PortSpec, has_retry)` from a `WithFacet` chain rooted at [root], or `#none`.
+extract_port_spec_from_facets(ast: AstArena, root: ExprId, name: SymId, interner: StringInterner) -> (
+  PortSpec,
+  bool,
+)
+  | #none {
+  sp = match arena_expr_span(ast, root) { #none -> span_synthetic(), s -> s };
+  is_log = match interner_resolve(interner, name) { "log" -> true, _ -> false };
+  init_spec = PortSpec(
+    name:,
+    direction: #outStream,
+    kind: #output,
+    commit_strength: #transactional,
+    commutes: #none,
+    overflow: #none,
+    bound: #none,
+    has_coalesce: false,
+    has_timeout: false,
+    nonblocking: false,
+    failure_action: #bubble,
+    is_log:,
+    span: sp,
+  );
+  res = loop {
+    initial cur = root;
+    initial .spec = init_spec;
+    initial .saw_port = false;
+    initial .has_retry = false;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #withFacet(wf) -> {
+        fname = match interner_resolve(interner, wf.facet) { #none -> "", s -> s };
+        first_atom = match wf.args[0] {
+          #outOfBounds -> "",
+          a0 -> match a0.value {
+            #none -> "",
+            e -> match arena_expr(ast, e) {
+              #atom(s) -> match interner_resolve(interner, s) { #none -> "", t -> t },
+              _ -> "",
+            },
+          },
+        };
+        upd = apply_port_facet(ast, interner, fname, wf.args, first_atom, spec, saw_port, has_retry);
+        spec' = upd[0];
+        saw_port' = upd[1];
+        has_retry' = upd[2];
+        cur' = wf.base;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  if res.saw_port then (res.spec, res.has_retry) else #none
+}

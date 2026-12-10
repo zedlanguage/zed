@@ -1,0 +1,361 @@
+//! Field-level AST layout facet extraction (`with at(N)`, `with bits(k)`, `with align(n)`) for `ffi.unit`.
+//!
+//! Mirrors: crates/zed-check/src/ffi/unit_fields.rs
+
+import check.descent.annots.{parse_int_lexeme};
+
+import check.ffi.diag.{FfiDetailInfo, FfiViolation};
+
+import check.ffi.model.{FfiTargetAbi, ffi_target_c_long_size};
+
+import check.ffi.represent_agg.{align_up_checked, is_pow2, u64_add_checked};
+
+import check.ffi.struct_layout.{
+  StructLayoutCursor,
+  struct_cursor_advance_normal,
+  struct_cursor_place_bit_field,
+};
+
+import check.ffi.unit_helpers.{ParsedStructAnnots};
+
+import diag.text_util.{diag_int_dec};
+
+import ds.id.{fill_ints, set_int};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr, arena_ty};
+
+import syntax.ast.decl_item.{StructField};
+
+import syntax.ast.ty_pat.{TypeFacet};
+
+/// Verified `@foreign struct` summary extracted from a parsed Zed unit.
+struct VerifiedAstFfiStruct {
+  name: SymId,
+  is_opaque: bool,
+  size: int,
+  align: int,
+  runtime_fields: [(SymId, int, int, int)],
+  erased_fields: [SymId],
+  layout_digest: Digest,
+}
+
+/// Threaded unit FFI audit state shared across `unit`, `unit_decls`, and `unit_fields`.
+struct UnitAuditState {
+  target: FfiTargetAbi,
+  verified_structs: [VerifiedAstFfiStruct],
+  verified_imports: [SymId],
+  verified_exports: [SymId],
+  violations: [FfiViolation],
+  struct_metrics: Map(int, (int, int)),
+  opaque_structs: Map(int, bool),
+  erased_lookup: Map((int, int), bool),
+}
+
+/// Extracted field-level FFI layout facets (`at`, `align`, `bits`).
+struct AstFieldLayoutFacets {
+  explicit_offset: int | #none,
+  explicit_align: int | #none,
+  bit_width: int | #none,
+}
+
+/// Collects indices of other `@foreign struct`s referenced by non-erased fields of [fields].
+collect_struct_deps(
+  ast: AstArena,
+  fields: [StructField],
+  parsed: ParsedStructAnnots,
+  idx_of: Map(int, int),
+) -> Map(int, bool) {
+  init_stk = loop i {
+    initial .stk: [int] = [];
+    while i < fields.len;
+    stk' = match fields[i] {
+      #outOfBounds -> stk,
+      #import(_) -> stk,
+      #typed(tf) -> if !parsed.erased_fields.contains(tf.name.raw) then stk.push(tf.ty) else stk,
+    };
+  }.stk;
+  loop {
+    initial stk = init_stk;
+    initial .deps: Map(int, bool) = Map();
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, tid) -> match arena_ty(ast, tid) {
+        #name(path) -> {
+          stk' = rest;
+          if path.len > 0 {
+            last = path[path.len - 1] else #outOfBounds -> SymId(raw: 0);
+            deps' = match idx_of.get(last.raw) { #notFound -> deps, di -> deps.set(di, true) };
+          };
+        },
+        #array(elem) -> {
+          stk' = rest.push(elem);
+        },
+        #or(arms) -> {
+          stk' = rest ++ arms;
+        },
+        _ -> {
+          stk' = rest;
+        },
+      },
+    };
+  }.deps
+}
+
+/// Extracts non-negative integer argument from a [TypeFacet].
+local extract_u64_facet_arg(ast: AstArena, f: TypeFacet, it: StringInterner) -> int | #none {
+  match f.args[0] {
+    #outOfBounds -> #none,
+    a0 -> match a0.value {
+      #none -> #none,
+      eid -> match arena_expr(ast, eid) {
+        #int(sym) -> {
+          s = match interner_resolve(it, sym) { #none -> "", x -> x };
+          match parse_int_lexeme(s) { #none -> #none, v -> if v >= 0 then v else #none }
+        },
+        _ -> #none,
+      },
+    },
+  }
+}
+
+/// Parses field-level `with at(...)`, `with align(...)`, and `with bits(...)` facets on [ty].
+parse_field_layout_facets(
+  ast: AstArena,
+  ty: int,
+  it: StringInterner,
+  ctx: Utf8String,
+  vs: [FfiViolation],
+) -> (AstFieldLayoutFacets | #none, [FfiViolation]) {
+  facets: [TypeFacet] = ast.type_facets.get(ty) else #notFound -> [];
+  res = loop i {
+    initial .eo: int | #none = #none;
+    initial .ea: int | #none = #none;
+    initial .bw: int | #none = #none;
+    initial .ok = true;
+    initial .acc = vs;
+    while i < facets.len;
+    match facets[i] {
+      #outOfBounds -> {
+        break;
+      },
+      f -> {
+        fn_s = match interner_resolve(it, f.facet) { #none -> "", s -> s };
+        if fn_s == "at" {
+          match extract_u64_facet_arg(ast, f, it) {
+            #none -> {
+              det = "`with at(...)` on " ++ ctx ++ " requires a non-negative byte offset";
+              acc' = acc.push(#alignmentMismatch(FfiDetailInfo(span: f.span, detail: det)));
+              ok' = false;
+            },
+            v -> {
+              eo' = v;
+            },
+          };
+        } else if fn_s == "align" {
+          match extract_u64_facet_arg(ast, f, it) {
+            #none -> {
+              det = "`with align(...)` on " ++ ctx ++ " requires a positive power-of-two alignment";
+              acc' = acc.push(#alignmentMismatch(FfiDetailInfo(span: f.span, detail: det)));
+              ok' = false;
+            },
+            v -> if is_pow2(v) && v <= 4294967295 {
+              ea' = v;
+            } else {
+              det = "`with align(...)` on " ++ ctx ++ " requires a positive power-of-two alignment";
+              acc' = acc.push(#alignmentMismatch(FfiDetailInfo(span: f.span, detail: det)));
+              ok' = false;
+            },
+          };
+        } else if fn_s == "bits" {
+          match extract_u64_facet_arg(ast, f, it) {
+            #none -> {
+              det = "`with bits(...)` on " ++ ctx ++ " requires an integer bit width";
+              acc' = acc.push(#invalidAttr(FfiDetailInfo(span: f.span, detail: det)));
+              ok' = false;
+            },
+            v -> if v <= 255 {
+              bw' = v;
+            } else {
+              det = "`with bits(...)` on " ++ ctx ++ " requires an integer bit width";
+              acc' = acc.push(#invalidAttr(FfiDetailInfo(span: f.span, detail: det)));
+              ok' = false;
+            },
+          };
+        };
+      },
+    };
+  };
+  if res.ok {
+    (AstFieldLayoutFacets(explicit_offset: res.eo, explicit_align: res.ea, bit_width: res.bw), res.acc)
+  } else { (#none, res.acc) }
+}
+
+/// Returns maximum allowed bit-field width for AST type [tid], or `#none` if not bit-fieldable.
+ast_bitfield_max_bits(ast: AstArena, tid: int, target: FfiTargetAbi, it: StringInterner) -> int | #none {
+  match arena_ty(ast, tid) {
+    #name(path) -> if path.len == 0 { #none } else {
+      nm = match interner_resolve(it, path[path.len - 1] else #outOfBounds -> SymId(raw: 0)) {
+        #none -> "",
+        s -> s,
+      };
+      if nm == "bool" { 1 } else if nm == "i8" || nm == "u8" { 8 } else if nm == "i16" || nm == "u16" {
+        16
+      } else if nm == "i32" || nm == "u32" { 32 } else if nm == "i64" || nm == "u64" { 64 } else if nm
+        == "c_long"
+        || nm == "c_ulong" { ffi_target_c_long_size(target) * 8 } else { #none }
+    },
+    _ -> #none,
+  }
+}
+
+/// Topologically orders foreign structs by field dependencies (`O(V + E)` Kahn worklist).
+order_foreign_structs(ast: AstArena, fstructs: [(SymId, [StructField], ParsedStructAnnots, Span)]) -> [int] {
+  n = fstructs.len;
+  idx_of = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < n;
+    m' = match fstructs[i] { #outOfBounds -> m, row -> m.set(row[0].raw, i) };
+  }.m;
+  graph = loop i {
+    initial .indeg = fill_ints(n, 0);
+    initial .rdeps: Map(int, [int]) = Map();
+    while i < n;
+    match fstructs[i] {
+      #outOfBounds -> {
+        break;
+      },
+      row -> {
+        deps = collect_struct_deps(ast, row[1], row[2], idx_of);
+        dks = deps.keys();
+        st = loop j {
+          initial .id = indeg;
+          initial .rd = rdeps;
+          while j < dks.len;
+          d = dks[j] else #outOfBounds -> -1;
+          if d >= 0 && d != i {
+            id' = set_int(id, i, (id[i] else #outOfBounds -> 0) + 1);
+            prev: [int] = rd.get(d) else #notFound -> [];
+            rd' = rd.set(d, prev.push(i));
+          };
+        };
+        indeg' = st.id;
+        rdeps' = st.rd;
+      },
+    };
+  };
+  q0 = loop i {
+    initial .q: [int] = [];
+    while i < n;
+    if (graph.indeg[i] else #outOfBounds -> 0) == 0 {
+      q' = q.push(i);
+    };
+  }.q;
+  ord1 = loop {
+    initial q = q0;
+    initial head = 0;
+    initial indeg = graph.indeg;
+    initial .ord: [int] = [];
+    while head < q.len;
+    u = q[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    ord' = ord.push(u);
+    succs: [int] = graph.rdeps.get(u) else #notFound -> [];
+    st = loop j {
+      initial .q2 = q;
+      initial .id2 = indeg;
+      while j < succs.len;
+      v = succs[j] else #outOfBounds -> 0;
+      nv = (id2[v] else #outOfBounds -> 0) - 1;
+      id2' = set_int(id2, v, nv);
+      if nv == 0 {
+        q2' = q2.push(v);
+      };
+    };
+    q' = st.q2;
+    indeg' = st.id2;
+  }.ord;
+  in_ord = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < ord1.len;
+    m' = m.set(ord1[i] else #outOfBounds -> -1, true);
+  }.m;
+  loop i {
+    initial .ord = ord1;
+    while i < n;
+    if !in_ord.contains(i) {
+      ord' = ord.push(i);
+    };
+  }.ord
+}
+
+/// Places one AST struct field using parsed facets onto [cur].
+place_ast_field_with_facets(
+  cur: StructLayoutCursor,
+  f_size: int,
+  f_align: int,
+  facets: AstFieldLayoutFacets,
+  max_bits: int | #none,
+  pack: int | #none,
+  ctx: Utf8String,
+  span: Span,
+) -> #ok((StructLayoutCursor, int, int)) | #err(FfiViolation) {
+  ea = match facets.explicit_align { #none -> 1, a -> a };
+  nat_a = if f_align > ea then f_align else ea;
+  eff_a = match pack { #none -> nat_a, p -> if nat_a < p then nat_a else p };
+  cur1 = cur with { max_align = if eff_a > cur.max_align then eff_a else cur.max_align };
+  match facets.bit_width {
+    #none -> match facets.explicit_offset {
+      #none -> match align_up_checked(cur1.cur_offset, eff_a) {
+        #none -> #err(#sizeOverflow(FfiDetailInfo(span:, detail: "offset overflow before " ++ ctx))),
+        off -> match u64_add_checked(off, f_size) {
+          #none -> #err(#sizeOverflow(FfiDetailInfo(span:, detail: "size overflow after " ++ ctx))),
+          end -> #ok((struct_cursor_advance_normal(cur1, end), off, eff_a)),
+        },
+      },
+      req -> if req < cur1.cur_offset {
+        p1 = "`with at(" ++ diag_int_dec(req) ++ ")` on " ++ ctx;
+        det = p1 ++ " overlaps previous fields ending at offset `" ++ diag_int_dec(cur1.cur_offset) ++ "`";
+        #err(#alignmentMismatch(FfiDetailInfo(span:, detail: det)))
+      } else if req mod eff_a != 0 {
+        p1 = "`with at(" ++ diag_int_dec(req) ++ ")` on " ++ ctx;
+        det = p1 ++ " is not aligned to `" ++ diag_int_dec(eff_a) ++ "` bytes";
+        #err(#alignmentMismatch(FfiDetailInfo(span:, detail: det)))
+      } else {
+        match u64_add_checked(req, f_size) {
+          #none -> #err(#sizeOverflow(FfiDetailInfo(span:, detail: "size overflow after " ++ ctx))),
+          end -> #ok((struct_cursor_advance_normal(cur1, end), req, eff_a)),
+        }
+      },
+    },
+    bw -> if !(facets.explicit_offset is #none) {
+      det = "`with bits(" ++ diag_int_dec(bw) ++ ")` on " ++ ctx ++ " cannot combine with `with at(...)`";
+      #err(#invalidAttr(FfiDetailInfo(span:, detail: det)))
+    } else {
+      match max_bits {
+        #none -> {
+          p1 = "`with bits(" ++ diag_int_dec(bw) ++ ")` on " ++ ctx;
+          #err(#invalidAttr(FfiDetailInfo(span:, detail: p1 ++ " requires `bool` or fixed-width integer")))
+        },
+        mb -> if bw <= 0 || bw > mb {
+          p1 = "`with bits(" ++ diag_int_dec(bw) ++ ")` on " ++ ctx;
+          det = p1 ++ " must be in `1..=" ++ diag_int_dec(mb) ++ "`";
+          #err(#invalidAttr(FfiDetailInfo(span:, detail: det)))
+        } else {
+          match struct_cursor_place_bit_field(cur1, bw, f_size, eff_a, ctx, span) {
+            #err(v) -> #err(v),
+            #ok(pair) -> #ok((pair[0], pair[1], eff_a)),
+          }
+        },
+      }
+    },
+  }
+}

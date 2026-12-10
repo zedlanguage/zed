@@ -1,0 +1,133 @@
+//! Explicit `@measure(e)` / `@decreases(e)` non-negativity and strict-decrease verification.
+//!
+//! Mirrors: crates/zed-check/src/descent/numeric_measure.rs
+
+import check.descent.model.{DescentOrigin};
+
+import check.descent.numeric.{
+  SolvedNumericSite,
+  solved_diff_upper,
+  solved_encode_single_var_eq,
+  solved_finite_lower_bound,
+  solved_is_refuted,
+  solved_prove_div_relation,
+};
+
+import check.descent.numeric_expr.{AffineExpr};
+
+import domains.constraint.{VarId, utvpi_diff, utvpi_lower, utvpi_sum, utvpi_upper};
+
+import intern.interner.{SymId};
+
+/// Verifies pair-form (`lhs - rhs + off` or `lhs + rhs + off`) `@measure`.
+local verify_pair_measure(
+  site: SolvedNumericSite,
+  bl: SymId,
+  br: SymId,
+  bo: int,
+  al: SymId,
+  ar: SymId,
+  ao: int,
+  is_diff: bool,
+) -> DescentOrigin | #none = match site.var_ids.get(bl.raw) {
+  #notFound -> #none,
+  bl_v -> match site.var_ids.get(br.raw) {
+    #notFound -> #none,
+    br_v -> match site.var_ids.get(al.raw) {
+      #notFound -> #none,
+      al_v -> match site.var_ids.get(ar.raw) {
+        #notFound -> #none,
+        ar_v -> {
+          bnd = -bo - 1;
+          neg_nn = if is_diff then utvpi_diff(bl_v, br_v, bnd) else utvpi_sum(bl_v, br_v, bnd);
+          if !solved_is_refuted(site, [], neg_nn) { #none } else {
+            d1_opt = solved_diff_upper(site, al_v, bl_v);
+            d2_opt = if is_diff then solved_diff_upper(site, br_v, ar_v) else solved_diff_upper(
+              site,
+              ar_v,
+              br_v,
+            );
+            match d1_opt {
+              #none -> #none,
+              d1 -> match d2_opt {
+                #none -> #none,
+                d2 -> if d1 + d2 + (ao - bo) <= -1 then #explicitMeasure else #none,
+              },
+            }
+          }
+        },
+      },
+    },
+  },
+};
+
+/// Verifies negated-variable `@measure` (`-var + off`).
+local verify_neg_measure(site: SolvedNumericSite, bv: SymId, bo: int, av: SymId, ao: int) -> DescentOrigin
+  | #none = match site.var_ids.get(bv.raw) {
+  #notFound -> #none,
+  bv_id -> match site.var_ids.get(av.raw) {
+    #notFound -> #none,
+    av_id -> if !solved_is_refuted(site, [], utvpi_lower(bv_id, bo + 1)) { #none } else {
+      match solved_diff_upper(site, bv_id, av_id) {
+        #none -> #none,
+        d -> if d + (ao - bo) <= -1 then #explicitMeasure else #none,
+      }
+    },
+  },
+};
+
+/// Verifies general scalar `@measure` via two fresh auxiliary UTVPI variables.
+local verify_scalar_measure(site: SolvedNumericSite, before: AffineExpr, after: AffineExpr) -> DescentOrigin
+  | #none {
+  mb = VarId(id: site.bounds.len);
+  ma = VarId(id: site.bounds.len + 1);
+  match solved_encode_single_var_eq(site, mb, before) {
+    #none -> #none,
+    eb -> match solved_encode_single_var_eq(site, ma, after) {
+      #none -> #none,
+      ea -> {
+        extra = eb ++ ea;
+        if !solved_is_refuted(site, extra, utvpi_upper(mb, -1)) { #none } else if !solved_is_refuted(
+          site,
+          extra,
+          utvpi_diff(mb, ma, 0),
+        ) { #none } else { #explicitMeasure }
+      },
+    },
+  }
+}
+
+/// Verifies explicit `@measure(e)`: proves `before >= 0` and `after < before`.
+solved_verify_measure(site: SolvedNumericSite, before: AffineExpr, after: AffineExpr) -> DescentOrigin
+  | #none = match before {
+  #varOffset(bv) -> match after {
+    #intDiv(dv) -> if bv.offset == 0 {
+      match solved_finite_lower_bound(site, bv.var) {
+        #none -> #none,
+        lo -> if lo >= 0 {
+          match site.var_ids.get(bv.var.raw) {
+            #notFound -> #none,
+            pv -> match solved_prove_div_relation(site, pv, dv.var, dv.divisor, #none) {
+              #none -> #none,
+              res -> if res[0] is #strict then res[1] else #none,
+            },
+          }
+        } else { #none },
+      }
+    } else { verify_scalar_measure(site, before, after) },
+    _ -> verify_scalar_measure(site, before, after),
+  },
+  #diffVars(b) -> match after {
+    #diffVars(a) -> verify_pair_measure(site, b.lhs, b.rhs, b.offset, a.lhs, a.rhs, a.offset, true),
+    _ -> verify_scalar_measure(site, before, after),
+  },
+  #sumVars(b) -> match after {
+    #sumVars(a) -> verify_pair_measure(site, b.lhs, b.rhs, b.offset, a.lhs, a.rhs, a.offset, false),
+    _ -> verify_scalar_measure(site, before, after),
+  },
+  #negVarOffset(b) -> match after {
+    #negVarOffset(a) -> verify_neg_measure(site, b.var, b.offset, a.var, a.offset),
+    _ -> verify_scalar_measure(site, before, after),
+  },
+  _ -> verify_scalar_measure(site, before, after),
+};

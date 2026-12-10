@@ -1,0 +1,424 @@
+//! Expression/block/call step transitions backing `check.descent.facts`.
+//!
+//! Mirrors: crates/zed-check/src/descent/facts.rs
+
+import check.descent.facts_call.{expr_subterm_fact, extract_intra_scc_call};
+
+import check.descent.facts_expr.{
+  classify_builtin_callee,
+  classify_builtin_method_call,
+  collect_arg_exprs,
+  unwrap_local_decl_annots,
+  unwrap_loop_target,
+};
+
+import check.descent.facts_expr.alloc_ops.{collect_bind_names};
+
+import check.descent.facts_pat.{SubtermFact, extract_pat_numeric_guards, extract_pat_subterms};
+
+import check.descent.model.{DescentFnSig, DescentOrigin, SizeChangeGraph};
+
+import check.descent.numeric_expr.{AffineExpr, NumericGuard, extract_numeric_guards};
+
+import check.ports_consume.walk.{collect_pat_binders};
+
+import domains.interval.{Interval};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt};
+
+import syntax.ast.expr.{ExprBlock, ExprCall, ExprMatch};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Complete per-function body summary produced by one iterative AST traversal.
+struct FnBodyAnalysis {
+  intra_scc_calls: [SizeChangeGraph],
+  external_callees: [int],
+  loop_exprs: [ExprId],
+  for_exprs: [ExprId],
+  has_patch_or_splice: bool,
+  has_fuel_op_in_closure: bool,
+  finite_combinators: int,
+  has_non_finite_combinator: bool,
+  has_heap_alloc: bool,
+  indirect_calls: [(ExprId, Span)],
+  local_rec_cycle: int | #none,
+  local_binding_count: int,
+  max_branch_rec_calls: int,
+  max_loop_depth: int,
+  param_lower_bounds: Map(int, int),
+  measure_verified: bool | #none,
+  measure_origins: [DescentOrigin],
+  loop_measures: Map(int, ExprId),
+  annotated_local_decls: [DeclId],
+}
+
+/// Inputs describing the callable currently being analyzed.
+struct FnWalkSpec {
+  def_id: int,
+  sig: DescentFnSig,
+  body: ExprId,
+  scc_members: Map(int, bool),
+  fn_sigs: Map(int, DescentFnSig),
+  selected_calls: Map(int, int),
+  explicit_measure: AffineExpr | #none,
+  scc_measures: Map(int, AffineExpr),
+}
+
+/// Worklist item for strictly iterative path-sensitive body analysis.
+type WalkOp = #visit(expr: ExprId, in_tail: bool)
+  | #bindLocal(sym: SymId, value: ExprId)
+  | #shadowSyms([SymId])
+  | #pushGuards([NumericGuard])
+  | #pushSubterms([(SymId, SubtermFact)])
+  | #enterLoop
+  | #exitLoop
+  | #enterLambda
+  | #exitLambda
+  | #restore(g_len: int, l_len: int, sh_len: int);
+
+/// Rolling walker state threaded cleanly across modular step helpers.
+struct WalkState {
+  stk: [WalkOp],
+  guards: [NumericGuard],
+  locals: [(SymId, AffineExpr)],
+  subs: Map(int, SubtermFact),
+  shadowed: [SymId],
+  ldepth: int,
+  lam_depth: int,
+  out: FnBodyAnalysis,
+}
+
+/// Pushes a list of expressions in reverse non-tail order onto [stk].
+push_non_tail_rev(stk: [WalkOp], xs: [ExprId]) -> [WalkOp] = loop {
+  initial i = xs.len - 1;
+  initial .s = stk;
+  while i >= 0;
+  s' = s.push(#visit(expr: xs[i] else #outOfBounds -> -1, in_tail: false));
+  i' = i - 1;
+}.s;
+
+/// Plans `match` arm guards, binders, and subterms onto [rest].
+step_visit_match(
+  ast: AstArena,
+  it: StringInterner,
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  ws: WalkState,
+  rest: [WalkOp],
+  me: ExprMatch,
+  in_tail: bool,
+) -> [WalkOp] {
+  scrut_sub = expr_subterm_fact(ast, arena, expr_types, ws.subs, me.scrutinee);
+  scrut_sym: SymId | #none = match arena_expr(ast, me.scrutinee) { #name(s) -> s, _ -> #none };
+  gl = ws.guards.len;
+  ll = ws.locals.len;
+  shl = ws.shadowed.len;
+  plans = loop i {
+    initial .prior: [NumericGuard] = [];
+    initial .ps: [(
+      [NumericGuard],
+      [NumericGuard],
+      [SymId],
+      [(SymId, SubtermFact)],
+      ExprId | #none,
+      ExprId,
+    )] = [];
+    while i < me.arms.len;
+    match me.arms[i] {
+      #outOfBounds -> {
+        break;
+      },
+      arm -> {
+        bnds = collect_pat_binders(ast, arm.pat, []);
+        sf: [(SymId, SubtermFact)] = match scrut_sub {
+          #none -> [],
+          base -> extract_pat_subterms(ast, arm.pat, base),
+        };
+        pg_pair = match scrut_sym {
+          #none -> (prior, prior),
+          sv -> extract_pat_numeric_guards(ast, it, arm.pat, sv, prior, prior),
+        };
+        if arm.guard is #none {
+          prior' = pg_pair[1];
+        };
+        gg: [NumericGuard] = match arm.guard {
+          #none -> [],
+          ge -> extract_numeric_guards(ast, it, ge, true, []),
+        };
+        ps' = ps.push((pg_pair[0], gg, bnds, sf, arm.guard, arm.body));
+      },
+    };
+  }.ps;
+  s1 = loop {
+    initial i = plans.len - 1;
+    initial .s = rest;
+    while i >= 0;
+    match plans[i] {
+      #outOfBounds -> {
+        break;
+      },
+      pl -> {
+        sa = s.push(#restore(g_len: gl, l_len: ll, sh_len: shl)).push(#visit(expr: pl[5], in_tail:));
+        sb: [WalkOp] = if pl[1].len > 0 then sa.push(#pushGuards(pl[1])) else sa;
+        sc: [WalkOp] = match pl[4] { #none -> sb, ge -> sb.push(#visit(expr: ge, in_tail: false)) };
+        sd: [WalkOp] = if pl[3].len > 0 then sc.push(#pushSubterms(pl[3])) else sc;
+        se: [WalkOp] = if pl[2].len > 0 then sd.push(#shadowSyms(pl[2])) else sd;
+        s' = if pl[0].len > 0 then se.push(#pushGuards(pl[0])) else se;
+      },
+    };
+    i' = i - 1;
+  }.s;
+  s1.push(#visit(expr: me.scrutinee, in_tail: false))
+}
+
+/// Steps one `Expr::Block` node, returning `(next_stack, next_out)`.
+step_visit_block(
+  ast: AstArena,
+  it: StringInterner,
+  ws: WalkState,
+  rest: [WalkOp],
+  bl: ExprBlock,
+  in_tail: bool,
+) -> ([WalkOp], FnBodyAnalysis) {
+  s1 = rest.push(#restore(g_len: ws.guards.len, l_len: ws.locals.len, sh_len: ws.shadowed.len));
+  s2 = match bl.tail { #none -> s1, t -> s1.push(#visit(expr: t, in_tail:)) };
+  st_b = loop {
+    initial i = bl.stmts.len - 1;
+    initial .s = s2;
+    initial .o = ws.out;
+    while i >= 0;
+    (s', o') = match arena_stmt(ast, bl.stmts[i] else #outOfBounds -> -1) {
+      #bind(sb) -> {
+        s_b: [WalkOp] = if sb.targets.len == 1 {
+          match sb.targets[0] {
+            #outOfBounds -> s,
+            #wild -> s,
+            #name(nm) -> s.push(#bindLocal(sym: nm, value: sb.value)),
+          }
+        } else {
+          ns = collect_bind_names(sb.targets);
+          if ns.len > 0 then s.push(#shadowSyms(ns)) else s
+        };
+        (s_b.push(#visit(expr: sb.value, in_tail: false)), o)
+      },
+      #return(vs) -> (push_non_tail_rev(s, vs), o),
+      #expr(e) -> (s.push(#visit(expr: e, in_tail: false)), o),
+      #while(e) -> (s.push(#visit(expr: e, in_tail: false)), o),
+      #until(e) -> (s.push(#visit(expr: e, in_tail: false)), o),
+      #initial(ini) -> (s.push(#visit(expr: ini.value, in_tail: false)), o),
+      #push(p) -> (s.push(#visit(expr: p.value, in_tail: false)), o),
+      #decl(raw_d) -> {
+        unw = unwrap_local_decl_annots(ast, it, raw_d);
+        o1 = if unw[1] then o with { annotated_local_decls = o.annotated_local_decls.push(raw_d) } else o;
+        match arena_decl(ast, unw[0]) {
+          #bind(db) -> {
+            o2 = match unw[2] {
+              #none -> o1,
+              me -> match unwrap_loop_target(ast, db.value) {
+                #none -> o1,
+                le -> o1 with { loop_measures = o1.loop_measures.set(le, me) },
+              },
+            };
+            (s.push(#visit(expr: db.value, in_tail: false)), o2)
+          },
+          _ -> (s, o1),
+        }
+      },
+      _ -> (s, o),
+    };
+    i' = i - 1;
+  };
+  (st_b.s, st_b.o)
+}
+
+/// Steps one `Expr::Call` node, recording intra-SCC edges, external callees, or indirect calls.
+step_visit_call(
+  ast: AstArena,
+  it: StringInterner,
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  spec: FnWalkSpec,
+  pnames: [SymId],
+  pivs: [Interval | #none],
+  ws: WalkState,
+  rest: [WalkOp],
+  eid: ExprId,
+  c: ExprCall,
+  in_tail: bool,
+) -> ([WalkOp], FnBodyAnalysis) {
+  out1 = match spec.selected_calls.get(eid) {
+    #notFound -> match arena_expr(ast, c.callee) {
+      #atom(_) -> if c.args.len > 0 then ws.out with { has_heap_alloc = true } else ws.out,
+      #name(csym) -> match classify_builtin_callee(it, csym) {
+        #collCtor -> ws.out with { has_heap_alloc = true },
+        #combinator -> ws.out with {
+          finite_combinators = ws.out.finite_combinators + 1,
+          has_heap_alloc = true,
+        },
+        #other -> {
+          sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+          ws.out with { indirect_calls = ws.out.indirect_calls.push((eid, sp)), has_heap_alloc = true }
+        },
+      },
+      _ -> {
+        sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+        ws.out with { indirect_calls = ws.out.indirect_calls.push((eid, sp)), has_heap_alloc = true }
+      },
+    },
+    tgt_def -> if spec.scc_members.contains(tgt_def) {
+      match spec.fn_sigs.get(tgt_def) {
+        #notFound -> ws.out,
+        csig -> {
+          cm: AffineExpr | #none = spec.scc_measures.get(tgt_def) else #notFound -> #none;
+          ic = extract_intra_scc_call(
+            ast,
+            it,
+            arena,
+            expr_types,
+            spec.def_id,
+            csig,
+            pnames,
+            pivs,
+            ws.locals,
+            ws.guards,
+            ws.subs,
+            ws.shadowed,
+            spec.explicit_measure,
+            cm,
+            eid,
+            #none,
+            c.args,
+            in_tail,
+          );
+          gs2 = match ic.graph { #none -> ws.out.intra_scc_calls, g -> ws.out.intra_scc_calls.push(g) };
+          mo2 = match ic.measure_origin {
+            #none -> ws.out.measure_origins,
+            mo -> ws.out.measure_origins.push(mo),
+          };
+          mv2 = if ic.measure_failed then false else ws.out.measure_verified;
+          ws.out with { intra_scc_calls = gs2, measure_origins = mo2, measure_verified = mv2 }
+        },
+      }
+    } else { ws.out with { external_callees = ws.out.external_callees.push(tgt_def) } },
+  };
+  s1 = push_non_tail_rev(rest, collect_arg_exprs(c.args));
+  is_na = match arena_expr(ast, c.callee) { #name(_) -> true, #atom(_) -> true, _ -> false };
+  s2 = if is_na { s1 } else { s1.push(#visit(expr: c.callee, in_tail: false)) };
+  (s2, out1)
+}
+
+/// Steps a `withFacet` expression, recording any explicit `@measure` / `@decreases` loop facet.
+local step_visit_with_facet(
+  ast: AstArena,
+  it: StringInterner,
+  ws: WalkState,
+  rest: [WalkOp],
+  facet: SymId,
+  base: ExprId,
+  args: [CallArg],
+) -> ([WalkOp], FnBodyAnalysis) {
+  fn_m = match interner_resolve(it, facet) { #none -> "", s -> s };
+  o1 = if (fn_m == "measure" || fn_m == "decreases") && args.len == 1 {
+    match args[0] {
+      #outOfBounds -> ws.out,
+      a0 -> match a0.value {
+        #none -> ws.out,
+        me -> match unwrap_loop_target(ast, base) {
+          #none -> ws.out,
+          le -> ws.out with { loop_measures = ws.out.loop_measures.set(le, me) },
+        },
+      },
+    }
+  } else { ws.out };
+  (push_non_tail_rev(rest, collect_arg_exprs(args)).push(#visit(expr: base, in_tail: false)), o1)
+}
+
+/// Steps leaf/compound/loop/for/withFacet expressions for [WalkState].
+step_visit_other(
+  ast: AstArena,
+  it: StringInterner,
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  ws: WalkState,
+  rest: [WalkOp],
+  eid: ExprId,
+) -> ([WalkOp], FnBodyAnalysis) {
+  gl = ws.guards.len;
+  ll = ws.locals.len;
+  shl = ws.shadowed.len;
+  match arena_expr(ast, eid) {
+    #methodCall(mc) -> {
+      mcf = classify_builtin_method_call(it, arena, expr_types, mc.receiver, mc.method);
+      o1 = ws.out with {
+        finite_combinators = ws.out.finite_combinators + (if mcf.finite_combinator then 1 else 0),
+        has_non_finite_combinator = ws.out.has_non_finite_combinator || mcf.non_finite_combinator,
+        has_patch_or_splice = ws.out.has_patch_or_splice || mcf.is_patch_or_splice,
+        has_fuel_op_in_closure = ws.out.has_fuel_op_in_closure || mcf.is_patch_or_splice && ws.lam_depth > 0,
+        has_heap_alloc = ws.out.has_heap_alloc || mcf.has_heap_alloc,
+      };
+      s1 = push_non_tail_rev(rest, collect_arg_exprs(mc.args));
+      (s1.push(#visit(expr: mc.receiver, in_tail: false)), o1)
+    },
+    #loop(lp) -> {
+      o1 = ws.out with {
+        loop_exprs = ws.out.loop_exprs.push(eid),
+        has_fuel_op_in_closure = ws.out.has_fuel_op_in_closure || ws.lam_depth > 0,
+      };
+      s1 = rest
+        .push(#restore(g_len: gl, l_len: ll, sh_len: shl))
+        .push(#exitLoop)
+        .push(#visit(expr: lp.body, in_tail: false));
+      s2: [WalkOp] = match lp.step_var { #none -> s1, tv -> s1.push(#shadowSyms([tv])) };
+      (s2.push(#enterLoop), o1)
+    },
+    #for(fe) -> {
+      o1 = ws.out with {
+        for_exprs = ws.out.for_exprs.push(eid),
+        has_fuel_op_in_closure = ws.out.has_fuel_op_in_closure || ws.lam_depth > 0,
+        has_heap_alloc = true,
+      };
+      s1 = rest
+        .push(#restore(g_len: gl, l_len: ll, sh_len: shl))
+        .push(#exitLoop)
+        .push(#visit(expr: fe.body, in_tail: false));
+      s2 = match fe.guard { #none -> s1, g -> s1.push(#visit(expr: g, in_tail: false)) };
+      s3 = loop {
+        initial i = fe.gens.len - 1;
+        initial .s = s2;
+        while i >= 0;
+        s' = match fe.gens[i] { #outOfBounds -> s, g -> s.push(#visit(expr: g.iter, in_tail: false)) };
+        i' = i - 1;
+      }.s;
+      (s3.push(#enterLoop), o1)
+    },
+    #lambda(lm) -> (
+      rest
+        .push(#restore(g_len: gl, l_len: ll, sh_len: shl))
+        .push(#exitLambda)
+        .push(#visit(expr: lm.body, in_tail: false))
+        .push(#enterLambda),
+      ws.out with { has_heap_alloc = true },
+    ),
+    #binary(b) -> (
+      rest.push(#visit(expr: b.rhs, in_tail: false)).push(#visit(expr: b.lhs, in_tail: false)),
+      if b.op is #concat then ws.out with { has_heap_alloc = true } else ws.out,
+    ),
+    #unary(u) -> (rest.push(#visit(expr: u.operand, in_tail: false)), ws.out),
+    #array(xs) -> (push_non_tail_rev(rest, xs), ws.out with { has_heap_alloc = true }),
+    #tuple(xs) -> (
+      push_non_tail_rev(rest, xs),
+      if xs.len > 0 then ws.out with { has_heap_alloc = true } else ws.out,
+    ),
+    #withFacet(wf) -> step_visit_with_facet(ast, it, ws, rest, wf.facet, wf.base, wf.args),
+    _ -> (rest, ws.out),
+  }
+}

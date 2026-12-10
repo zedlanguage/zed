@@ -1,0 +1,228 @@
+//! Strictly iterative path-sensitive AST fact extractor (`O(|AST|)`) for the 6-entry catalog.
+//!
+//! Mirrors: crates/zed-check/src/descent/facts.rs
+
+import check.descent.facts_call.{expr_subterm_fact};
+
+import check.descent.facts_pat.{SubtermFact, extract_param_interval, is_structural_descent_type};
+
+import check.descent.facts_step.{
+  FnBodyAnalysis,
+  FnWalkSpec,
+  WalkOp,
+  WalkState,
+  step_visit_block,
+  step_visit_call,
+  step_visit_match,
+  step_visit_other,
+};
+
+import check.descent.numeric_expr.{extract_affine_expr, extract_numeric_guards};
+
+import domains.interval.{Interval};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Creates a fresh default [FnBodyAnalysis].
+fn_body_analysis_new(has_measure: bool) -> FnBodyAnalysis = FnBodyAnalysis(
+  intra_scc_calls: [],
+  external_callees: [],
+  loop_exprs: [],
+  for_exprs: [],
+  has_patch_or_splice: false,
+  has_fuel_op_in_closure: false,
+  finite_combinators: 0,
+  has_non_finite_combinator: false,
+  has_heap_alloc: false,
+  indirect_calls: [],
+  local_rec_cycle: #none,
+  local_binding_count: 0,
+  max_branch_rec_calls: 0,
+  max_loop_depth: 0,
+  param_lower_bounds: Map(),
+  measure_verified: if has_measure then true else #none,
+  measure_origins: [],
+  loop_measures: Map(),
+  annotated_local_decls: [],
+);
+
+/// Executes one non-visit [WalkOp] transition on [ws].
+local step_meta_op(
+  ast: AstArena,
+  it: StringInterner,
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  ws: WalkState,
+  rest: [WalkOp],
+  op: WalkOp,
+) -> WalkState = match op {
+  #enterLoop -> {
+    nd = ws.ldepth + 1;
+    o1 = if nd > ws.out.max_loop_depth then ws.out with { max_loop_depth = nd } else ws.out;
+    ws with { stk = rest, ldepth = nd, out = o1 }
+  },
+  #exitLoop -> ws with { stk = rest, ldepth = if ws.ldepth > 0 then ws.ldepth - 1 else 0 },
+  #enterLambda -> ws with { stk = rest, lam_depth = ws.lam_depth + 1 },
+  #exitLambda -> ws with { stk = rest, lam_depth = if ws.lam_depth > 0 then ws.lam_depth - 1 else 0 },
+  #pushGuards(gs) -> ws with { stk = rest, guards = ws.guards ++ gs },
+  #pushSubterms(ss) -> {
+    s2 = loop i {
+      initial .m = ws.subs;
+      while i < ss.len;
+      m' = match ss[i] { #outOfBounds -> m, kv -> m.set(kv[0].raw, kv[1]) };
+    }.m;
+    ws with { stk = rest, subs = s2 }
+  },
+  #shadowSyms(ss) -> ws with { stk = rest, shadowed = ws.shadowed ++ ss },
+  #restore(gl, ll, shl) -> ws with {
+    stk = rest,
+    guards = ws.guards.slice(0, gl),
+    locals = ws.locals.slice(0, ll),
+    shadowed = ws.shadowed.slice(0, shl),
+  },
+  #bindLocal(sym, val_e) -> {
+    s2 = match expr_subterm_fact(ast, arena, expr_types, ws.subs, val_e) {
+      #none -> ws.subs,
+      sf -> ws.subs.set(sym.raw, sf),
+    };
+    l2 = match extract_affine_expr(ast, it, val_e) { #none -> ws.locals, aff -> ws.locals.push((sym, aff)) };
+    ws with {
+      stk = rest,
+      subs = s2,
+      locals = l2,
+      out = ws.out with { local_binding_count = ws.out.local_binding_count + 1 },
+    }
+  },
+  #visit(_, _) -> ws with { stk = rest },
+};
+
+/// Extracts initial parameter names, intervals, and structural subterms for [spec].
+local init_walk_params(arena: TypeArena, spec: FnWalkSpec) -> (
+  [SymId],
+  [Interval | #none],
+  Map(int, SubtermFact),
+) {
+  st = loop i {
+    initial .pns: [SymId] = [];
+    initial .pivs: [Interval | #none] = [];
+    initial .subs: Map(int, SubtermFact) = Map();
+    while i < spec.sig.params.len;
+    match spec.sig.params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        pns' = pns.push(p.name);
+        pivs' = pivs.push(extract_param_interval(arena, p.ty));
+        if is_structural_descent_type(arena, p.ty) {
+          subs' = subs.set(p.name.raw, SubtermFact(param_index: i, strict: false));
+        };
+      },
+    };
+  };
+  (st.pns, st.pivs, st.subs)
+}
+
+/// Pushes branch guard and visit tasks for an `#if` expression onto [rest].
+local step_visit_if(
+  ast: AstArena,
+  it: StringInterner,
+  ws: WalkState,
+  rest: [WalkOp],
+  cond: ExprId,
+  then_b: ExprId,
+  else_b: ExprId | #none,
+  in_tail: bool,
+) -> [WalkOp] {
+  tg = extract_numeric_guards(ast, it, cond, true, []);
+  eg = extract_numeric_guards(ast, it, cond, false, []);
+  gl = ws.guards.len;
+  ll = ws.locals.len;
+  shl = ws.shadowed.len;
+  s1: [WalkOp] = match else_b {
+    #none -> rest,
+    eb -> {
+      sa = rest.push(#restore(g_len: gl, l_len: ll, sh_len: shl)).push(#visit(expr: eb, in_tail:));
+      if eg.len > 0 then sa.push(#pushGuards(eg)) else sa
+    },
+  };
+  s2 = s1.push(#restore(g_len: gl, l_len: ll, sh_len: shl)).push(#visit(expr: then_b, in_tail:));
+  s3: [WalkOp] = if tg.len > 0 then s2.push(#pushGuards(tg)) else s2;
+  s3.push(#visit(expr: cond, in_tail: false))
+}
+
+/// Runs the strictly iterative path-sensitive body analysis for [spec].
+analyze_fn_body(
+  ast: AstArena,
+  it: StringInterner,
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  spec: FnWalkSpec,
+) -> FnBodyAnalysis {
+  init = init_walk_params(arena, spec);
+  ws0 = WalkState(
+    stk: [#visit(expr: spec.body, in_tail: true)],
+    guards: [],
+    locals: [],
+    subs: init[2],
+    shadowed: [],
+    ldepth: 0,
+    lam_depth: 0,
+    out: fn_body_analysis_new(!(spec.explicit_measure is #none)),
+  );
+  loop {
+    initial .ws = ws0;
+    while ws.stk.len > 0;
+    match ws.stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, op) -> match op {
+        #visit(eid, in_tail) -> match arena_expr(ast, eid) {
+          #if(ie) -> {
+            ws' = ws with {
+              stk = step_visit_if(ast, it, ws, rest, ie.cond, ie.then_branch, ie.else_branch, in_tail),
+            };
+          },
+          #match(me) -> {
+            ws' = ws with { stk = step_visit_match(ast, it, arena, expr_types, ws, rest, me, in_tail) };
+          },
+          #block(bl) -> {
+            r = step_visit_block(ast, it, ws, rest, bl, in_tail);
+            ws' = ws with { stk = r[0], out = r[1] };
+          },
+          #call(c) -> {
+            r = step_visit_call(
+              ast,
+              it,
+              arena,
+              expr_types,
+              spec,
+              init[0],
+              init[1],
+              ws,
+              rest,
+              eid,
+              c,
+              in_tail,
+            );
+            ws' = ws with { stk = r[0], out = r[1] };
+          },
+          _ -> {
+            r = step_visit_other(ast, it, arena, expr_types, ws, rest, eid);
+            ws' = ws with { stk = r[0], out = r[1] };
+          },
+        },
+        other -> {
+          ws' = step_meta_op(ast, it, arena, expr_types, ws, rest, other);
+        },
+      },
+    };
+  }.ws.out
+}

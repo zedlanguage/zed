@@ -1,0 +1,237 @@
+//! Operator notation elaboration (`design/04-01 §8.1(4)`) and theory morphisms (`design/04-01 §8.2(4)`).
+//!
+//! Mirrors: crates/zed-check/src/theories/ops_morph.rs
+
+import check.theories.error.{
+  ErrAmbiguousOp,
+  ErrMissingMember,
+  ErrOpRequiresComm,
+  ErrRefutedCarrier,
+  TheoryError,
+};
+
+import check.theories.hash.{sym_str};
+
+import check.theories.model.{ExpandedTheory, TheoryId};
+
+import check.theories.ops_morph_checks.{
+  TheoryMorphismSpec,
+  VerifiedMorphism,
+  check_morphism_laws,
+  check_morphism_ops,
+  check_morphism_preds,
+  hash_sym_pairs,
+  mk_morph_err,
+};
+
+import check.theories.registry.{TheoryRegistry, theory_registry_expanded};
+
+import diag.text_util.{diag_int_dec};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+/// Surface operator or numeric literal elaborated against an in-scope theory parameter.
+type TheorySurfaceOp = #add | #sub | #neg | #mul | #div | #le | #lt | #litZero | #litOne | #litNat(int);
+
+/// Returns the canonical surface operator string for [op].
+surface_op_as_str(op: TheorySurfaceOp) -> Utf8String = match op {
+  #add -> "+",
+  #sub -> "-",
+  #neg -> "unary -",
+  #mul -> "*",
+  #div -> "/",
+  #le -> "<=",
+  #lt -> "<",
+  #litZero -> "0",
+  #litOne -> "1",
+  #litNat(_) -> "nat",
+};
+
+/// Returns the required theory operation field names for [op].
+local surface_op_fields(op: TheorySurfaceOp) -> [Utf8String] = match op {
+  #add -> ["add"],
+  #sub -> ["sub"],
+  #neg -> ["neg"],
+  #mul -> ["mul"],
+  #div -> ["mul", "inv"],
+  #le -> ["le"],
+  #lt -> ["lt"],
+  #litZero -> ["zero"],
+  #litOne -> ["one"],
+  #litNat(_) -> ["ofNat"],
+};
+
+/// In-scope theory parameter binding `(param_name: Theory(carrier))`.
+struct TheoryParamBinding {
+  param_name: SymId,
+  theory: TheoryId,
+  carrier: SymId,
+  carrier_has_refuted_axioms: bool,
+}
+
+/// Result of elaborating a surface operator against in-scope theory parameters.
+struct ElaboratedTheoryOp { param_name: SymId, theory: TheoryId, target_fields: [Utf8String] }
+
+/// Tests whether [exp] exposes every field name in [fields].
+local theory_has_all_fields(
+  exp: ExpandedTheory,
+  fields: [Utf8String],
+  interner: StringInterner,
+) -> bool = loop i {
+  initial .ok = true;
+  while i < fields.len && ok;
+  req = fields[i] else #outOfBounds -> "";
+  has = loop j {
+    initial .found = false;
+    while j < exp.ops.len && !found;
+    match exp.ops[j] {
+      #outOfBounds -> {
+        break;
+      },
+      o -> if sym_str(interner, o.name) == req {
+        found' = true;
+      },
+    };
+  }.found;
+  if !has {
+    ok' = false;
+  };
+}.ok;
+
+/// Validates the single matched theory binding [binding]/[exp] for [op].
+local check_single_match(
+  binding: TheoryParamBinding,
+  exp: ExpandedTheory,
+  carrier: SymId,
+  op: TheorySurfaceOp,
+  fields: [Utf8String],
+  span: Span,
+  interner: StringInterner,
+) -> #ok(ElaboratedTheoryOp) | #err(TheoryError) {
+  tname = sym_str(interner, exp.name);
+  if exp.has_inv_op && binding.carrier_has_refuted_axioms {
+    #err(#refutedCarrierForInv(ErrRefutedCarrier(theory: tname, carrier: sym_str(interner, carrier), span:)))
+  } else if op is #add && !exp.has_commutative_add {
+    #err(#opRequiresCommutativity(ErrOpRequiresComm(op: "+", theory: tname, required_op: "add", span:)))
+  } else if op is #div && !exp.has_commutative_mul {
+    #err(#opRequiresCommutativity(ErrOpRequiresComm(op: "/", theory: tname, required_op: "mul", span:)))
+  } else {
+    #ok(ElaboratedTheoryOp(param_name: binding.param_name, theory: binding.theory, target_fields: fields))
+  }
+}
+
+/// Elaborates [op] on [carrier] against in-scope [params] (`design/04-01 §8.1(4)`).
+elaborate_theory_op(
+  registry: TheoryRegistry,
+  params: [TheoryParamBinding],
+  carrier: SymId,
+  op: TheorySurfaceOp,
+  span: Span,
+  interner: StringInterner,
+) -> #ok(ElaboratedTheoryOp) | #err(TheoryError) {
+  fields = surface_op_fields(op);
+  matches = loop i {
+    initial .acc: [(TheoryParamBinding, ExpandedTheory)] = [];
+    while i < params.len;
+    match params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      b -> if b.carrier.raw == carrier.raw {
+        acc' = match theory_registry_expanded(registry, b.theory) {
+          #none -> acc,
+          exp -> if theory_has_all_fields(exp, fields, interner) then acc.push((b, exp)) else acc,
+        };
+      },
+    };
+  }.acc;
+  if matches.len == 0 {
+    joined = loop i {
+      initial .s = "";
+      while i < fields.len;
+      f = fields[i] else #outOfBounds -> "";
+      s' = if i == 0 then f else s ++ "/" ++ f;
+    }.s;
+    me = ErrMissingMember(
+      model: sym_str(interner, carrier),
+      theory: "in-scope theory",
+      kind: "operation",
+      member: joined,
+      span:,
+    );
+    #err(#missingMember(me))
+  } else if matches.len > 1 {
+    first = match matches[0] { #outOfBounds -> "_", m -> sym_str(interner, m[0].param_name) };
+    second = match matches[1] { #outOfBounds -> "_", m -> sym_str(interner, m[0].param_name) };
+    f0 = fields[0] else #outOfBounds -> "";
+    #err(#ambiguousTheoryOp(ErrAmbiguousOp(op: surface_op_as_str(op), field: f0, first:, second:, span:)))
+  } else {
+    match matches[0] {
+      #outOfBounds -> #err(
+        #missingMember(
+          ErrMissingMember(
+            model: sym_str(interner, carrier),
+            theory: "in-scope theory",
+            kind: "operation",
+            member: "",
+            span:,
+          ),
+        ),
+      ),
+      m -> check_single_match(m[0], m[1], carrier, op, fields, span, interner),
+    }
+  }
+}
+
+/// Validates [morphism] between registered theories in [registry].
+check_theory_morphism(
+  registry: TheoryRegistry,
+  morphism: TheoryMorphismSpec,
+  interner: StringInterner,
+) -> #ok(VerifiedMorphism) | #err([TheoryError]) {
+  mname = sym_str(interner, morphism.name);
+  src_s = "TheoryId(" ++ diag_int_dec(morphism.source.raw) ++ ")";
+  dst_s = "TheoryId(" ++ diag_int_dec(morphism.target.raw) ++ ")";
+  match theory_registry_expanded(registry, morphism.source) {
+    #none -> #err(
+      [mk_morph_err(mname, src_s, dst_s, "source or target theory is not registered", morphism.span)],
+    ),
+    src -> match theory_registry_expanded(registry, morphism.target) {
+      #none -> #err(
+        [mk_morph_err(mname, src_s, dst_s, "source or target theory is not registered", morphism.span)],
+      ),
+      dst -> {
+        sname = sym_str(interner, src.name);
+        dname = sym_str(interner, dst.name);
+        op_map = loop i {
+          initial .m: Map(int, SymId) = Map();
+          while i < morphism.op_map.len;
+          m' = match morphism.op_map[i] { #outOfBounds -> m, p -> m.set(p[0].raw, p[1]) };
+        }.m;
+        e1 = check_morphism_ops(src, dst, morphism, op_map, mname, sname, dname, interner, []);
+        e2 = check_morphism_preds(src, dst, morphism, mname, sname, dname, interner, e1);
+        e3 = check_morphism_laws(src, dst, morphism, op_map, mname, sname, dname, interner, e2);
+        if e3.len > 0 { #err(e3) } else {
+          h0 = hasher_new(#type)
+            .write_str("zed.check.theories.morphism.v1")
+            .write_str(mname)
+            .write_digest(src.interface_digest)
+            .write_digest(dst.interface_digest);
+          h1 = hash_sym_pairs(h0, morphism.op_map, interner);
+          h2 = hash_sym_pairs(h1, morphism.law_transport, interner);
+          #ok(
+            VerifiedMorphism(
+              source_interface_digest: src.interface_digest,
+              target_interface_digest: dst.interface_digest,
+              morphism_digest: h2.finish,
+            ),
+          )
+        }
+      },
+    },
+  }
+}

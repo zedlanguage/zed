@@ -1,0 +1,495 @@
+//! Strictly iterative linear foreign-handle flow verifier (`design/05-06 §§3, 4.1`).
+//!
+//! Mirrors: crates/zed-check/src/ffi/handle_flow.rs
+
+import check.ffi.diag.{FfiMustConsumeInfo, FfiViolation};
+
+import check.ffi.handles.{FfiFinalizerSpec, FfiHandleContract};
+
+import diag.text_util.{diag_int_dec};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+/// Payload of `#acquire` in [HandleFlowOp].
+struct FlowAcquireOp { handle_id: int, contract_idx: int, span: Span }
+
+/// Payload of `#use` in [HandleFlowOp].
+struct FlowUseOp { handle_id: int, span: Span }
+
+/// Payload of `#consume` in [HandleFlowOp].
+struct FlowConsumeOp { handle_id: int, finalizer: SymId, handled_atoms: [SymId], span: Span }
+
+/// Payload of `#consumeUnless` in [HandleFlowOp].
+struct FlowConsumeUnlessOp {
+  handle_id: int,
+  finalizer: SymId,
+  handled_atoms: [SymId],
+  on_retained: [HandleFlowOp],
+  span: Span,
+}
+
+/// Payload of `#branch` in [HandleFlowOp].
+struct FlowBranchOp { then_ops: [HandleFlowOp], else_ops: [HandleFlowOp], span: Span }
+
+/// Abstract linear handle lifecycle operation verified by [verify_handle_flow].
+type HandleFlowOp = #acquire(FlowAcquireOp)
+  | #use(FlowUseOp)
+  | #consume(FlowConsumeOp)
+  | #consumeUnless(FlowConsumeUnlessOp)
+  | #branch(FlowBranchOp);
+
+/// Tracked live handle state.
+local struct LiveHandle { contract_idx: int, acq_span: Span, consumed: bool }
+
+/// Explicit frame for iterative handle-flow checking.
+local type FlowFrame = #seq([HandleFlowOp], int)
+  | #joinBranch(Map(int, LiveHandle), [HandleFlowOp], Span)
+  | #checkBranchAgree(Map(int, LiveHandle), Span)
+  | #checkRetainedExit(Map(int, LiveHandle), int, Span);
+
+/// Checker state threaded across iterative flow frames.
+local struct FlowState { state: Map(int, LiveHandle), violations: [FfiViolation] }
+
+/// Checks if [sym] appears in [xs].
+local has_sym(xs: [SymId], sym: SymId) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  cur = xs[i] else #outOfBounds -> SymId(raw: -1);
+  if cur.raw == sym.raw {
+    found' = true;
+  };
+}.found;
+
+/// Appends a contract-linked `MustConsumeHandle` violation.
+local push_contract_err(
+  contracts: [FfiHandleContract],
+  it: StringInterner,
+  vs: [FfiViolation],
+  cidx: int,
+  span: Span,
+  msg: Utf8String,
+) -> [FfiViolation] = match contracts[cidx] {
+  #outOfBounds -> vs.push(
+    #mustConsumeHandle(
+      FfiMustConsumeInfo(span:, decl_span: #none, detail: msg, remediation: #none, repair_consumers: []),
+    ),
+  ),
+  c -> {
+    rem: Utf8String | #none = match c.must_consume { #none -> #none, mc -> mc.else_msg };
+    cons: [Utf8String] = match c.must_consume {
+      #none -> [],
+      mc -> loop i {
+        initial .acc: [Utf8String] = [];
+        while i < mc.consumers.len;
+        s = mc.consumers[i] else #outOfBounds -> SymId(raw: 0);
+        acc' = acc.push(match interner_resolve(it, s) { #none -> "close", x -> x });
+      }.acc,
+    };
+    info = FfiMustConsumeInfo(
+      span:,
+      decl_span: c.decl_span,
+      detail: msg,
+      remediation: rem,
+      repair_consumers: cons,
+    );
+    vs.push(#mustConsumeHandle(info))
+  },
+};
+
+/// Appends an unknown-handle `MustConsumeHandle` violation.
+local push_unknown_err(vs: [FfiViolation], span: Span, detail: Utf8String) -> [FfiViolation] = vs.push(
+  #mustConsumeHandle(
+    FfiMustConsumeInfo(span:, decl_span: #none, detail:, remediation: #none, repair_consumers: []),
+  ),
+);
+
+/// Checks finalizer failure-atom and `consumes(unless:)` handling.
+local check_fin_contract(
+  contracts: [FfiHandleContract],
+  it: StringInterner,
+  cidx: int,
+  fname: Utf8String,
+  fin: FfiFinalizerSpec,
+  handled_atoms: [SymId],
+  is_unless: bool,
+  span: Span,
+  vs: [FfiViolation],
+) -> [FfiViolation] {
+  v1 = match fin.consumes_unless {
+    #none -> vs,
+    ua -> {
+      un = match interner_resolve(it, ua) { #none -> "error", x -> x };
+      if !is_unless {
+        p1 = "conditional finalizer `" ++ fname ++ "` declares `consumes(unless: #" ++ un;
+        msg = p1 ++ ")` and requires `ConsumeUnless` fallback handling";
+        push_contract_err(contracts, it, vs, cidx, span, msg)
+      } else if !has_sym(handled_atoms, ua) && !has_sym(fin.failure_atoms, ua) {
+        p1 = "conditional finalizer `" ++ fname ++ "` `consumes(unless: #" ++ un;
+        push_contract_err(contracts, it, vs, cidx, span, p1 ++ ")` atom must be handled")
+      } else { vs }
+    },
+  };
+  missing = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < fin.failure_atoms.len;
+    a = fin.failure_atoms[i] else #outOfBounds -> SymId(raw: 0);
+    if !has_sym(handled_atoms, a) {
+      acc' = acc.push("#" ++ match interner_resolve(it, a) { #none -> "error", x -> x });
+    };
+  }.acc;
+  if missing.len == 0 { v1 } else {
+    joined = loop i {
+      initial .s = "";
+      while i < missing.len;
+      m = missing[i] else #outOfBounds -> "";
+      s' = if i == 0 then m else s ++ " | " ++ m;
+    }.s;
+    msg = "fallible C finalizer `" ++ fname ++ "` failure atom(s) " ++ joined ++ " must be handled";
+    push_contract_err(contracts, it, v1, cidx, span, msg)
+  }
+}
+
+/// Applies one consume step to [st].
+local apply_consume(
+  contracts: [FfiHandleContract],
+  it: StringInterner,
+  st: FlowState,
+  hid: int,
+  finalizer: SymId,
+  handled_atoms: [SymId],
+  is_unless: bool,
+  span: Span,
+) -> FlowState = match st.state.get(hid) {
+  #notFound -> {
+    msg = "attempt to consume unknown or unacquired linear foreign handle `#" ++ diag_int_dec(hid) ++ "`";
+    st with { violations = push_unknown_err(st.violations, span, msg) }
+  },
+  h -> if h.consumed {
+    st with {
+      violations = push_contract_err(
+        contracts,
+        it,
+        st.violations,
+        h.contract_idx,
+        span,
+        "double-consume on linear foreign handle",
+      ),
+    }
+  } else {
+    match contracts[h.contract_idx] {
+      #outOfBounds -> st,
+      contract -> {
+        fname = match interner_resolve(it, finalizer) { #none -> "finalizer", s -> s };
+        unauth: Utf8String | #none = match contract.must_consume {
+          #none -> #none,
+          mc -> if has_sym(mc.consumers, finalizer) { #none } else {
+            is_oa = match mc.on_abort { #none -> false, oa -> oa.raw == finalizer.raw };
+            if is_oa { "`onAbort` handler `" ++ fname ++ "` cannot satisfy normal `mustConsume`" } else {
+              "`" ++ fname ++ "` is not an authorized `mustConsume` finalizer"
+            }
+          },
+        };
+        match unauth {
+          #none -> {
+            fin_opt = loop i {
+              initial .found: FfiFinalizerSpec | #none = #none;
+              while i < contract.finalizers.len && found is #none;
+              match contract.finalizers[i] {
+                #outOfBounds -> {
+                  break;
+                },
+                f -> if f.name.raw == finalizer.raw {
+                  found' = f;
+                },
+              };
+            }.found;
+            vs1 = match fin_opt {
+              #none -> st.violations,
+              fin -> check_fin_contract(
+                contracts,
+                it,
+                h.contract_idx,
+                fname,
+                fin,
+                handled_atoms,
+                is_unless,
+                span,
+                st.violations,
+              ),
+            };
+            st with { state = st.state.set(hid, h with { consumed = true }), violations = vs1 }
+          },
+          msg -> st with {
+            violations = push_contract_err(contracts, it, st.violations, h.contract_idx, span, msg),
+          },
+        }
+      },
+    }
+  },
+};
+
+/// Sorts integer IDs ascending via iterative merge sort (`O(n log n)`).
+local sort_ints_asc(xs: [int]) -> [int] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .arr = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [int] = [];
+        while lo < n;
+        mid = min(lo + width, n);
+        hi = min(lo + width * 2, n);
+        merged = loop {
+          initial .i = lo;
+          initial .j = mid;
+          initial .acc = out;
+          while i < mid && j < hi;
+          ei = arr[i] else #outOfBounds -> 0;
+          ej = arr[j] else #outOfBounds -> 0;
+          if ei <= ej {
+            acc' = acc.push(ei);
+            i' = i + 1;
+          } else {
+            acc' = acc.push(ej);
+            j' = j + 1;
+          };
+        };
+        t1 = loop {
+          initial i = merged.i;
+          initial .acc = merged.acc;
+          while i < mid;
+          acc' = acc.push(arr[i] else #outOfBounds -> 0);
+          i' = i + 1;
+        }.acc;
+        t2 = loop {
+          initial j = merged.j;
+          initial .acc = t1;
+          while j < hi;
+          acc' = acc.push(arr[j] else #outOfBounds -> 0);
+          j' = j + 1;
+        }.acc;
+        out' = t2;
+        lo' = hi;
+      }.out;
+      arr' = next;
+      width' = width * 2;
+    }.arr
+  }
+}
+
+/// Joins `then` and `else` branch states, reporting consumption/contract mismatches.
+local join_branch_states(
+  contracts: [FfiHandleContract],
+  it: StringInterner,
+  st: FlowState,
+  then_state: Map(int, LiveHandle),
+  span: Span,
+) -> FlowState {
+  tks = sort_ints_asc(then_state.keys());
+  eks = sort_ints_asc(st.state.keys());
+  vs1 = loop i {
+    initial .vs = st.violations;
+    while i < tks.len;
+    hid = tks[i] else #outOfBounds -> -1;
+    vs' = match then_state.get(hid) {
+      #notFound -> vs,
+      th -> match st.state.get(hid) {
+        #notFound -> if !th.consumed {
+          msg = "branches disagree: linear foreign handle acquired on only one path";
+          push_contract_err(contracts, it, vs, th.contract_idx, span, msg)
+        } else { vs },
+        eh -> if th.contract_idx != eh.contract_idx {
+          msg = "branches disagree on linear foreign handle contract type";
+          push_contract_err(contracts, it, vs, th.contract_idx, span, msg)
+        } else if th.consumed != eh.consumed {
+          msg = "branches disagree on consuming linear foreign handle";
+          push_contract_err(contracts, it, vs, th.contract_idx, span, msg)
+        } else { vs },
+      },
+    };
+  }.vs;
+  res = loop i {
+    initial .vs = vs1;
+    initial .cur_s = st.state;
+    while i < eks.len;
+    hid = eks[i] else #outOfBounds -> -1;
+    if !then_state.contains(hid) {
+      eh = cur_s.get(hid);
+      if !(eh is #notFound) && !eh.consumed {
+        msg = "branches disagree: linear foreign handle acquired on only one path";
+        vs' = push_contract_err(contracts, it, vs, eh.contract_idx, span, msg);
+        cur_s' = cur_s.remove(hid);
+      };
+    };
+  };
+  FlowState(state: res.cur_s, violations: res.vs)
+}
+
+/// Checks exit state of a `ConsumeUnless` retained path and restores [saved_after_ok].
+local finish_retained_exit(
+  contracts: [FfiHandleContract],
+  it: StringInterner,
+  st: FlowState,
+  saved_after_ok: Map(int, LiveHandle),
+  handle_id: int,
+  span: Span,
+) -> FlowState {
+  vs1 = match st.state.get(handle_id) {
+    #notFound -> st.violations,
+    ret_h -> if !ret_h.consumed {
+      msg = "handle retained on `consumes(unless: ...)` error path was never consumed";
+      push_contract_err(contracts, it, st.violations, ret_h.contract_idx, span, msg)
+    } else { st.violations },
+  };
+  rks = sort_ints_asc(st.state.keys());
+  vs2 = loop i {
+    initial .vs = vs1;
+    while i < rks.len;
+    id = rks[i] else #outOfBounds -> -1;
+    if id != handle_id && !saved_after_ok.contains(id) {
+      h = st.state.get(id);
+      if !(h is #notFound) && !h.consumed {
+        msg = "handle acquired inside `consumes(unless: ...)` fallback leaked unconsumed";
+        vs' = push_contract_err(contracts, it, vs, h.contract_idx, h.acq_span, msg);
+      };
+    };
+  }.vs;
+  oks = sort_ints_asc(saved_after_ok.keys());
+  vs3 = loop i {
+    initial .vs = vs2;
+    while i < oks.len;
+    id = oks[i] else #outOfBounds -> -1;
+    if id != handle_id {
+      ok_h = saved_after_ok.get(id);
+      ret_h = st.state.get(id);
+      if !(ok_h is #notFound)
+        && !(ret_h is #notFound)
+        && (ret_h.consumed != ok_h.consumed || ret_h.contract_idx != ok_h.contract_idx) {
+        m1 = "outer linear foreign handle consumption state diverges ";
+        vs' = push_contract_err(
+          contracts,
+          it,
+          vs,
+          ok_h.contract_idx,
+          span,
+          m1 ++ "across `consumes(unless: ...)` fallback path",
+        );
+      };
+    };
+  }.vs;
+  FlowState(state: saved_after_ok, violations: vs3)
+}
+
+/// Steps one [HandleFlowOp] inside [verify_handle_flow].
+local step_flow_op(
+  contracts: [FfiHandleContract],
+  it: StringInterner,
+  st: FlowState,
+  op: HandleFlowOp,
+  frames: [FlowFrame],
+) -> (FlowState, [FlowFrame]) = match op {
+  #acquire(a) -> if a.contract_idx < 0 || a.contract_idx >= contracts.len {
+    p1 = "out-of-bounds handle contract index `" ++ diag_int_dec(a.contract_idx);
+    msg = p1 ++ "` for linear foreign handle `#" ++ diag_int_dec(a.handle_id) ++ "`";
+    (st with { violations = push_unknown_err(st.violations, a.span, msg) }, frames)
+  } else {
+    vs1 = match st.state.get(a.handle_id) {
+      #notFound -> st.violations,
+      prev -> if !prev.consumed {
+        msg = "linear foreign handle overwritten by re-acquisition without consumption";
+        push_contract_err(contracts, it, st.violations, prev.contract_idx, prev.acq_span, msg)
+      } else { st.violations },
+    };
+    nh = LiveHandle(contract_idx: a.contract_idx, acq_span: a.span, consumed: false);
+    (FlowState(state: st.state.set(a.handle_id, nh), violations: vs1), frames)
+  },
+  #use(u) -> match st.state.get(u.handle_id) {
+    #notFound -> {
+      msg = "use of unknown or unacquired linear foreign handle `#" ++ diag_int_dec(u.handle_id) ++ "`";
+      (st with { violations = push_unknown_err(st.violations, u.span, msg) }, frames)
+    },
+    h -> if h.consumed {
+      msg = "use-after-consume on linear foreign handle";
+      v2 = push_contract_err(contracts, it, st.violations, h.contract_idx, u.span, msg);
+      (st with { violations = v2 }, frames)
+    } else { (st, frames) },
+  },
+  #consume(c) -> (
+    apply_consume(contracts, it, st, c.handle_id, c.finalizer, c.handled_atoms, false, c.span),
+    frames,
+  ),
+  #consumeUnless(cu) -> {
+    before = st.state;
+    st1 = apply_consume(contracts, it, st, cu.handle_id, cu.finalizer, cu.handled_atoms, true, cu.span);
+    after_ok = st1.state;
+    f1 = frames.push(#checkRetainedExit(after_ok, cu.handle_id, cu.span)).push(#seq(cu.on_retained, 0));
+    (st1 with { state = before }, f1)
+  },
+  #branch(br) -> {
+    f1 = frames.push(#joinBranch(st.state, br.else_ops, br.span)).push(#seq(br.then_ops, 0));
+    (st, f1)
+  },
+};
+
+/// Strictly iterative linear handle-flow verifier over [root_ops].
+verify_handle_flow(
+  contracts: [FfiHandleContract],
+  root_ops: [HandleFlowOp],
+  interner: StringInterner,
+) -> [FfiViolation] {
+  fin = loop {
+    initial .st = FlowState(state: Map(), violations: []);
+    initial frames: [FlowFrame] = [#seq(root_ops, 0)];
+    while frames.len > 0;
+    match frames.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, fr) -> match fr {
+        #seq(ops, idx) -> if idx < ops.len {
+          f1 = rest.push(#seq(ops, idx + 1));
+          match ops[idx] {
+            #outOfBounds -> {
+              frames' = f1;
+            },
+            op -> {
+              nxt = step_flow_op(contracts, interner, st, op, f1);
+              st' = nxt[0];
+              frames' = nxt[1];
+            },
+          };
+        } else {
+          frames' = rest;
+        },
+        #joinBranch(saved_before, else_ops, sp) -> {
+          frames' = rest.push(#checkBranchAgree(st.state, sp)).push(#seq(else_ops, 0));
+          st' = st with { state = saved_before };
+        },
+        #checkBranchAgree(then_state, sp) -> {
+          frames' = rest;
+          st' = join_branch_states(contracts, interner, st, then_state, sp);
+        },
+        #checkRetainedExit(saved_ok, hid, sp) -> {
+          frames' = rest;
+          st' = finish_retained_exit(contracts, interner, st, saved_ok, hid, sp);
+        },
+      },
+    };
+  }.st;
+  ks = sort_ints_asc(fin.state.keys());
+  loop i {
+    initial .vs = fin.violations;
+    while i < ks.len;
+    id = ks[i] else #outOfBounds -> -1;
+    h = fin.state.get(id);
+    if !(h is #notFound) && !h.consumed {
+      msg = "linear `mustConsume` foreign handle leaked without calling an authorized finalizer";
+      vs' = push_contract_err(contracts, interner, vs, h.contract_idx, h.acq_span, msg);
+    };
+  }.vs
+}

@@ -1,0 +1,132 @@
+//! Finite-height / ascending chain condition (ACC) carrier verification for `fix` loops.
+//!
+//! Mirrors: crates/zed-check/src/fix_check/acc.rs
+
+import check.fix_check.guards.{GenForceReason, PushKeyForm};
+
+import check.fix_check.orders.{LatticeKind, VarDomainClass, lattice_kind_requires_bounded_int_acc};
+
+import check.fix_check.polarity.{PolarityCtx, eval_expr_polarity, is_frames_prev_field};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena.{ty_arena_get};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.coll_rules.{is_finite_type};
+
+/// Accumulated per-variable update classification state across a loop body.
+struct VarUpdateState {
+  domain: VarDomainClass | #none,
+  push_keys: [PushKeyForm],
+  non_keyed_def_updates: int,
+  join_operands: [ExprId],
+  all_operands_invariant: bool,
+}
+
+/// Creates a fresh [VarUpdateState].
+var_update_state_new() -> VarUpdateState = VarUpdateState(
+  domain: #none,
+  push_keys: [],
+  non_keyed_def_updates: 0,
+  join_operands: [],
+  all_operands_invariant: true,
+);
+
+/// Checks if [ty] is a finite integer carrier in [arena].
+local has_finite_int_carrier(arena: TypeArena, var_tys: Map(int, TypeId), var_raw: int) -> bool {
+  match var_tys.get(var_raw) { #notFound -> false, ty -> is_finite_type(arena, ty.raw) }
+}
+
+/// Checks if [ty] is a `Set(E)` with finite element carrier `E`.
+local has_finite_set_carrier(arena: TypeArena, var_tys: Map(int, TypeId), var_raw: int) -> bool {
+  match var_tys.get(var_raw) {
+    #notFound -> false,
+    ty -> match ty_arena_get(arena, ty) { #set(e) -> is_finite_type(arena, e.raw), _ -> false },
+  }
+}
+
+/// Checks if [ty] is a `Map(K, V)` / morphism with finite key carrier `K`.
+local has_finite_map_domain(arena: TypeArena, var_tys: Map(int, TypeId), var_raw: int) -> bool {
+  match var_tys.get(var_raw) {
+    #notFound -> false,
+    ty -> match ty_arena_get(arena, ty) {
+      #morphism(_, perm, _, _) -> is_finite_type(arena, perm.raw),
+      _ -> false,
+    },
+  }
+}
+
+/// Checks whether join operands form a finitely generated join-sublattice.
+local operands_form_finite_join_sublattice(
+  ast: AstArena,
+  it: StringInterner,
+  pctx: PolarityCtx,
+  per_var: Map(int, VarUpdateState),
+  kind: LatticeKind,
+  operands: [ExprId],
+) -> bool = loop i {
+  initial .ok = true;
+  while i < operands.len && ok;
+  op_e = operands[i] else #outOfBounds -> -1;
+  pol = eval_expr_polarity(ast, it, pctx, op_e);
+  if !(pol is #invariant) {
+    v_opt: SymId | #none = match arena_expr(ast, op_e) {
+      #name(s) -> s,
+      _ -> is_frames_prev_field(ast, it, op_e),
+    };
+    same_kind = match v_opt {
+      #none -> false,
+      vs -> match per_var.get(vs.raw) {
+        #notFound -> false,
+        st -> match st.domain { #lattice(k2) -> k2 == kind, _ -> false },
+      },
+    };
+    if !same_kind {
+      ok' = false;
+    };
+  };
+}.ok;
+
+/// Verifies an explicit finite-height / ACC witness on every updated generation variable.
+verify_finite_height_acc(
+  ast: AstArena,
+  it: StringInterner,
+  arena: TypeArena,
+  var_tys: Map(int, TypeId),
+  pctx: PolarityCtx,
+  per_var: Map(int, VarUpdateState),
+  rejected: Map(int, bool),
+  reasons: [GenForceReason],
+) -> [GenForceReason] {
+  vkeys = per_var.keys();
+  loop i {
+    initial .rs = reasons;
+    while i < vkeys.len;
+    vr = vkeys[i] else #outOfBounds -> -1;
+    if vr >= 0 && !rejected.contains(vr) {
+      st = per_var.get(vr);
+      if !(st is #notFound) {
+        ok = match st.domain {
+          #lattice(k) -> if lattice_kind_requires_bounded_int_acc(k) {
+            has_finite_int_carrier(arena, var_tys, vr)
+              || operands_form_finite_join_sublattice(ast, it, pctx, per_var, k, st.join_operands)
+          } else if k is #setUnion {
+            has_finite_set_carrier(arena, var_tys, vr)
+              || operands_form_finite_join_sublattice(ast, it, pctx, per_var, #setUnion, st.join_operands)
+          } else { true },
+          #definedness -> has_finite_map_domain(arena, var_tys, vr) || st.all_operands_invariant,
+          _ -> true,
+        };
+        if !ok {
+          rs' = rs.push(#nonMonotoneUpdate(SymId(raw: vr)));
+        };
+      };
+    };
+  }.rs
+}

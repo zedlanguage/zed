@@ -1,0 +1,402 @@
+//! Closed 6-entry termination catalog dispatcher (`design/05-02 §4.2`).
+//!
+//! Mirrors: crates/zed-check/src/descent/catalog.rs
+
+import check.descent.bkn07.{BknRankResult, infer_bkn07_ranking};
+
+import check.descent.bkn07_prune.{SccFnParams};
+
+import check.descent.catalog.diag.{
+  SccMemberData,
+  check_fuel_return_type,
+  check_scc_fuel_consistency,
+  emit_verdict_diagnostics,
+};
+
+import check.descent.facts_step.{FnBodyAnalysis};
+
+import check.descent.loops.{LoopBoundSummary, verify_member_loops};
+
+import check.descent.model.{
+  CycleWitness,
+  DefTerminationVerdict,
+  DescentCallBound,
+  DescentMemoryVerdict,
+  E_INVALID_FUEL,
+  E_INVALID_MEASURE,
+  EndingVerdict,
+  SizeChangeGraph,
+  TerminationTable,
+};
+
+import check.fix_check.guards.{FixClassification};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Synthesizes coarse call-bound and static memory verdicts for one SCC member.
+local synth_call_and_memory(
+  ending: EndingVerdict,
+  analysis: FnBodyAnalysis,
+  has_log_loop: bool,
+  is_rec: bool,
+) -> (DescentCallBound, DescentMemoryVerdict) {
+  cb: DescentCallBound = match ending {
+    #fuelBounded(f, _) -> #fuelCapped(f),
+    #unproved(_) -> #unbounded,
+    #alwaysEnds(pk) -> match pk {
+      #acyclic -> #constant(1),
+      #boundedLoop(_, _) -> if has_log_loop then #logarithmic else #linear,
+      #finiteCombinator(_) -> #linear,
+      #structuralDescent(_, _) -> #linear,
+      #numericDescent(_, _, _) -> #linear,
+      #lexicographic(lvs) -> #polynomial(lvs.len),
+      #explicitMeasure(_) -> #linear,
+    },
+  };
+  all_tail = loop i {
+    initial .ok = true;
+    while i < analysis.intra_scc_calls.len && ok;
+    ok' = match analysis.intra_scc_calls[i] {
+      #outOfBounds -> ok,
+      g -> if !g.is_tail_call then false else ok,
+    };
+  }.ok;
+  mem: DescentMemoryVerdict = if analysis.has_heap_alloc { #dynamicHeap } else if is_rec && !all_tail {
+    #unboundedStack
+  } else { #staticBytes(64 + analysis.local_binding_count * 16) };
+  (cb, mem)
+}
+
+/// Checks non-total prerequisites (negative-rec calls, indirect calls, local cycles, unbounded loops).
+local check_prereqs(
+  table: TerminationTable,
+  member: SccMemberData,
+  loop_sum: LoopBoundSummary,
+  has_fuel: bool,
+) -> EndingVerdict | #none {
+  if !has_fuel && member.neg_rec_calls.len > 0 {
+    match member.neg_rec_calls[0] {
+      #outOfBounds -> #none,
+      s -> #unproved(
+        CycleWitness(
+          cycle_defs: [member.def_id],
+          call_sites: member.analysis.intra_scc_calls,
+          reason: #negativeRecursiveCall(call_expr: s.call_expr, span: s.span),
+        ),
+      ),
+    }
+  } else if member.analysis.indirect_calls.len > 0 && !has_fuel {
+    match member.analysis.indirect_calls[0] {
+      #outOfBounds -> #none,
+      ic -> #unproved(
+        CycleWitness(
+          cycle_defs: [member.def_id],
+          call_sites: member.analysis.intra_scc_calls,
+          reason: #indirectCall(call_expr: ic[0], span: ic[1]),
+        ),
+      ),
+    }
+  } else {
+    match member.analysis.local_rec_cycle {
+      #none -> match loop_sum.unbounded {
+        #none -> if member.analysis.has_non_finite_combinator {
+          #unproved(CycleWitness(cycle_defs: [member.def_id], call_sites: [], reason: #nonFiniteCombinator))
+        } else {
+          loop i {
+            initial .bad: EndingVerdict | #none = #none;
+            while i < member.analysis.external_callees.len && bad is #none;
+            cid = member.analysis.external_callees[i] else #outOfBounds -> -1;
+            bad' = match table.verdicts.get(cid) {
+              #notFound -> bad,
+              cv -> match cv.ending {
+                #unproved(_) -> #unproved(
+                  CycleWitness(
+                    cycle_defs: [member.def_id, cid],
+                    call_sites: member.analysis.intra_scc_calls,
+                    reason: #unprovedCallee(callee: cid),
+                  ),
+                ),
+                _ -> bad,
+              },
+            };
+          }.bad
+        },
+        unb -> #unproved(
+          CycleWitness(
+            cycle_defs: [member.def_id],
+            call_sites: member.analysis.intra_scc_calls,
+            reason: #unboundedLoop(loop_expr: unb[0], span: unb[1]),
+          ),
+        ),
+      },
+      lc -> #unproved(
+        CycleWitness(
+          cycle_defs: [member.def_id, lc],
+          call_sites: member.analysis.intra_scc_calls,
+          reason: #unprovedCallee(callee: lc),
+        ),
+      ),
+    }
+  }
+}
+
+/// Classifies a BKN07 proof result into Entry 2 (structural), Entry 3 (numeric), or Entry 6 (lex).
+local classify_bkn_proof(
+  member: SccMemberData,
+  scc_len: int,
+  scc_graphs: [SizeChangeGraph],
+  rank: BknRankResult,
+) -> EndingVerdict = if scc_len == 1 && rank.levels.len == 1 && !rank.used_swap_sum {
+  slot_opt = match rank.levels[0] {
+    #outOfBounds -> #none,
+    l0 -> l0.def_params[0] else #outOfBounds -> #none,
+  };
+  match slot_opt {
+    #none -> #alwaysEnds(#lexicographic(levels: rank.levels)),
+    slot -> {
+      chk = loop gi {
+        initial .all_str = true;
+        initial .all_num = true;
+        initial .saw = false;
+        while gi < scc_graphs.len;
+        match scc_graphs[gi] {
+          #outOfBounds -> {
+            break;
+          },
+          g -> {
+            st2 = loop ei {
+              initial .as2 = all_str;
+              initial .an2 = all_num;
+              initial .s2 = saw;
+              while ei < g.edges.len;
+              match g.edges[ei] {
+                #outOfBounds -> {
+                  break;
+                },
+                e -> if e.src_param == slot.param_index
+                  && e.dst_param == slot.param_index
+                  && e.rel is #strict {
+                  s2' = true;
+                  match e.origin {
+                    #structuralSubterm -> {
+                      an2' = false;
+                    },
+                    #numericDiff -> {
+                      as2' = false;
+                    },
+                    #numericDiv(_) -> {
+                      as2' = false;
+                    },
+                    #explicitMeasure -> {
+                      as2' = false;
+                      an2' = false;
+                    },
+                  };
+                },
+              };
+            };
+            all_str' = st2.as2;
+            all_num' = st2.an2;
+            saw' = st2.s2;
+          },
+        };
+      };
+      if chk.saw && chk.all_str {
+        #alwaysEnds(#structuralDescent(param_index: slot.param_index, param_name: slot.param_name))
+      } else if chk.saw && chk.all_num {
+        lb = member.analysis.param_lower_bounds.get(slot.param_index) else #notFound -> 0;
+        #alwaysEnds(
+          #numericDescent(param_index: slot.param_index, param_name: slot.param_name, lower_bound: lb),
+        )
+      } else { #alwaysEnds(#lexicographic(levels: rank.levels)) }
+    },
+  }
+} else { #alwaysEnds(#lexicographic(levels: rank.levels)) };
+
+/// Decides `@fuel(n)` ending verdict and diagnostics for one SCC member.
+local decide_fuel_ending(
+  arena: TypeArena,
+  member: SccMemberData,
+  fuel_val: int,
+  is_rec: bool,
+  scc_graphs: [SizeChangeGraph],
+) -> (TypeArena, EndingVerdict, [DiagDoc]) = match member.annots.fuel_exhaust_atom {
+  #none -> (arena, #alwaysEnds(#acyclic), []),
+  atom -> {
+    d0: [DiagDoc] = if member.analysis.has_fuel_op_in_closure {
+      sp = match member.annots.fuel_span { #none -> member.sig.span, s -> s };
+      msg = "loop, for, patch, or splice in closure cannot share `@fuel(n)`";
+      [diag_error(E_INVALID_FUEL, sp, msg)]
+    } else { [] };
+    consumes = is_rec
+      || scc_graphs.len > 0
+      || member.analysis.loop_exprs.len > 0
+      || member.analysis.for_exprs.len > 0
+      || member.analysis.has_patch_or_splice;
+    fr = check_fuel_return_type(arena, member, atom, consumes);
+    d1 = match fr[1] { #none -> d0, fd -> d0.push(fd) };
+    (fr[0], #fuelBounded(fuel: fuel_val, exhaust_atom: atom), d1)
+  },
+};
+
+/// Decides the [EndingVerdict] for one SCC member, returning `(arena, ending, extra_diags)`.
+local decide_member_ending(
+  arena: TypeArena,
+  table: TerminationTable,
+  member: SccMemberData,
+  is_rec: bool,
+  scc_len: int,
+  scc_graphs: [SizeChangeGraph],
+  scc_bkn: #ok(BknRankResult) | #err(CycleWitness) | #none,
+  loop_sum: LoopBoundSummary,
+) -> (TypeArena, EndingVerdict, [DiagDoc]) = match member.annots.fuel {
+  #none -> match check_prereqs(table, member, loop_sum, false) {
+    #none -> if !is_rec || scc_graphs.len == 0 {
+      ev: EndingVerdict = if loop_sum.bounded_loops > 0 {
+        #alwaysEnds(#boundedLoop(loop_count: loop_sum.bounded_loops, fix_count: loop_sum.fix_loops))
+      } else if member.analysis.finite_combinators > 0 {
+        #alwaysEnds(#finiteCombinator(combinator_count: member.analysis.finite_combinators))
+      } else { #alwaysEnds(#acyclic) };
+      (arena, ev, [])
+    } else {
+      match member.annots.measure {
+        #none -> if member.annots.invalid_measure {
+          cw = CycleWitness(
+            cycle_defs: [member.def_id],
+            call_sites: member.analysis.intra_scc_calls,
+            reason: #invalidMeasure,
+          );
+          (arena, #unproved(cw), [])
+        } else {
+          ev2: EndingVerdict = match scc_bkn {
+            #ok(rk) -> classify_bkn_proof(member, scc_len, scc_graphs, rk),
+            #err(w) -> #unproved(w),
+            #none -> #alwaysEnds(#acyclic),
+          };
+          (arena, ev2, [])
+        },
+        mp -> {
+          ok_m = match member.analysis.measure_verified {
+            #none -> false,
+            b -> b && member.analysis.measure_origins.len > 0,
+          };
+          if ok_m { (arena, #alwaysEnds(#explicitMeasure(measure_expr: mp[0])), []) } else {
+            msg = "explicit `@measure` not proved non-negative and strictly decreasing";
+            note = "ensure the measure is `>= 0` on entry and strictly smaller at every call";
+            d = diag_with_note(diag_error(E_INVALID_MEASURE, mp[1], msg), note);
+            cw = CycleWitness(
+              cycle_defs: [member.def_id],
+              call_sites: member.analysis.intra_scc_calls,
+              reason: #invalidMeasure,
+            );
+            (arena, #unproved(cw), [d])
+          }
+        },
+      }
+    },
+    early -> (arena, early, []),
+  },
+  fv -> decide_fuel_ending(arena, member, fv, is_rec, scc_graphs),
+};
+
+/// Computes BKN07 ranking across [members] when the SCC has intra-SCC call graphs.
+local compute_scc_bkn(members: [SccMemberData], scc_graphs: [SizeChangeGraph], is_rec: bool) -> #ok(
+  BknRankResult,
+)
+  | #err(CycleWitness)
+  | #none = if !is_rec || scc_graphs.len == 0 { #none } else {
+  ps = loop i {
+    initial .a: [SccFnParams] = [];
+    while i < members.len;
+    match members[i] {
+      #outOfBounds -> {
+        break;
+      },
+      m -> {
+        pns = loop j {
+          initial .pn: [SymId] = [];
+          while j < m.sig.params.len;
+          pn' = match m.sig.params[j] { #outOfBounds -> pn, p -> pn.push(p.name) };
+        }.pn;
+        a' = a.push(SccFnParams(def_id: m.def_id, param_names: pns));
+      },
+    };
+  }.a;
+  infer_bkn07_ranking(ps, scc_graphs)
+};
+
+/// Classifies every function in one SCC, updating [table] and emitting `@total`/`@preallocated` diagnostics.
+classify_scc(
+  arena: TypeArena,
+  table: TerminationTable,
+  ast: AstArena,
+  it: StringInterner,
+  expr_types: Map(int, TypeId),
+  fix_cls: Map(int, FixClassification),
+  is_recursive_scc: bool,
+  members: [SccMemberData],
+) -> (TypeArena, TerminationTable, [DiagDoc]) {
+  scc_graphs = loop i {
+    initial .gs: [SizeChangeGraph] = [];
+    while i < members.len;
+    gs' = match members[i] { #outOfBounds -> gs, m -> gs ++ m.analysis.intra_scc_calls };
+  }.gs;
+  is_rec = is_recursive_scc || scc_graphs.len > 0;
+  scc_bkn = compute_scc_bkn(members, scc_graphs, is_rec);
+  t0 = if is_rec && scc_graphs.len > 0 {
+    table with { scc_graphs = table.scc_graphs.push(scc_graphs) }
+  } else { table };
+  fc = check_scc_fuel_consistency(it, members);
+  fuel_mm = fc[0];
+  res = loop i {
+    initial .ar = arena;
+    initial .tab = t0;
+    initial .ds = fc[1];
+    while i < members.len;
+    match members[i] {
+      #outOfBounds -> {
+        break;
+      },
+      m -> {
+        dm: int | #none = match m.annots.measure { #none -> #none, mp -> mp[0] };
+        ls = verify_member_loops(ar, expr_types, fix_cls, ast, it, m.analysis, dm);
+        dec = if fuel_mm {
+          cw = CycleWitness(
+            cycle_defs: [m.def_id],
+            call_sites: m.analysis.intra_scc_calls,
+            reason: #noLexicographicRank,
+          );
+          (ar, #unproved(cw), [])
+        } else { decide_member_ending(ar, tab, m, is_rec, members.len, scc_graphs, scc_bkn, ls) };
+        ar' = dec[0];
+        cm = synth_call_and_memory(dec[1], m.analysis, ls.has_log_loop, is_rec);
+        vds = emit_verdict_diagnostics(it, m, dec[1], cm[1], fuel_mm);
+        ds' = ds ++ dec[2] ++ vds;
+        verdict = DefTerminationVerdict(
+          def_id: m.def_id,
+          name: m.sig.name,
+          span: m.sig.span,
+          is_total_annotated: m.annots.is_total,
+          is_preallocated: m.annots.is_preallocated,
+          fuel_limit: m.annots.fuel,
+          fuel_exhaust_atom: m.annots.fuel_exhaust_atom,
+          ending: dec[1],
+          call_bound: cm[0],
+          memory: cm[1],
+          size_change_graphs: m.analysis.intra_scc_calls,
+        );
+        tab' = tab with {
+          verdicts = tab.verdicts.set(m.def_id, verdict),
+          def_order = tab.def_order.push(m.def_id),
+        };
+      },
+    };
+  };
+  (res.ar, res.tab, res.ds)
+}

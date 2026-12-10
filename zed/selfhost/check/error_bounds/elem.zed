@@ -1,0 +1,266 @@
+//! Outward-rounded rational elementary interval enclosures (`sqrt`, `exp`, `log`, `sin`, `cos`).
+//!
+//! Mirrors: crates/zed-check/src/error_bounds/elem.rs
+
+import check.error_bounds.interval.{
+  BoundInterval,
+  EbSingularityInfo,
+  ErrorBoundRefusal,
+  iv_add,
+  iv_inflate,
+  iv_mul,
+  iv_neg,
+  iv_pt,
+  rat_inv_pow2,
+  rat_or_zero,
+  rat_pow2,
+  round_down,
+  round_up,
+};
+
+import num.error.{ord_to_int};
+
+import num.int.{
+  Int,
+  int_add,
+  int_bit_len,
+  int_cmp,
+  int_from_zed,
+  int_is_positive,
+  int_mul,
+  int_one,
+  int_zero,
+};
+
+import num.int.ops.{int_div_floor_nonzero, int_pow2};
+
+import num.rat.{
+  Rat,
+  rat_abs,
+  rat_add,
+  rat_ceil,
+  rat_cmp,
+  rat_div,
+  rat_floor,
+  rat_from_int,
+  rat_is_negative,
+  rat_is_positive,
+  rat_mul,
+  rat_neg,
+  rat_new,
+  rat_one,
+  rat_sub,
+  rat_zero,
+};
+
+import span.types.{Span};
+
+/// Integer floor square root via Newton iteration (`O(log n)` steps).
+local int_isqrt(n: Int) -> Int {
+  if !int_is_positive(n) { int_zero() } else {
+    sh = min((int_bit_len(n) + 1) div 2, 256);
+    two = int_from_zed(2);
+    loop {
+      initial .x = int_pow2(if sh >= 0 then sh else 0);
+      initial done = false;
+      while !done;
+      q = int_div_floor_nonzero(n, x);
+      nxt = int_div_floor_nonzero(int_add(x, q), two);
+      if ord_to_int(int_cmp(nxt, x)) >= 0 {
+        done' = true;
+      } else {
+        x' = nxt;
+      };
+    }.x
+  }
+}
+
+/// Computes outward-rounded `sqrt(r)` endpoint (`round_up_hi` selects upper vs lower).
+local sqrt_bound(r: Rat, round_up_hi: bool, span: Span, iv: BoundInterval) -> #ok(Rat)
+  | #err(ErrorBoundRefusal) {
+  if !rat_is_positive(r) { #ok(rat_zero()) } else {
+    mag = int_bit_len(r.num) - int_bit_len(r.den);
+    q = if mag >= 0 then mag div 2 else 0 - (1 - mag) div 2;
+    aq = if q < 0 then 0 - q else q;
+    if aq > 1024 { #err(#singularity(EbSingularityInfo(span:, op: "sqrt", interval: iv))) } else {
+      sh2 = aq * 2;
+      rn = if q >= 0 then rat_mul(r, rat_inv_pow2(sh2)) else rat_mul(r, rat_pow2(sh2));
+      k = 40;
+      s2 = rat_pow2(k * 2);
+      s = if round_up_hi {
+        u = rat_ceil(rat_mul(rn, s2));
+        t = int_isqrt(u);
+        if ord_to_int(int_cmp(int_mul(t, t), u)) < 0 then int_add(t, int_one()) else t
+      } else { int_isqrt(rat_floor(rat_mul(rn, s2))) };
+      base = rat_or_zero(rat_new(s, int_pow2(k)));
+      #ok(if q >= 0 then rat_mul(base, rat_pow2(aq)) else rat_mul(base, rat_inv_pow2(aq)))
+    }
+  }
+}
+
+/// Outward-rounded square-root enclosure `sqrt(a)`, failing on `a.lo < 0`.
+iv_sqrt(a: BoundInterval, span: Span) -> #ok(BoundInterval) | #err(ErrorBoundRefusal) {
+  if rat_is_negative(a.lo) { #err(#singularity(EbSingularityInfo(span:, op: "sqrt", interval: a))) } else {
+    match sqrt_bound(a.lo, false, span, a) {
+      #err(e) -> #err(e),
+      #ok(lo) -> match sqrt_bound(a.hi, true, span, a) {
+        #err(e) -> #err(e),
+        #ok(hi) -> #ok(BoundInterval(lo:, hi:)),
+      },
+    }
+  }
+}
+
+/// Computes outward-rounded `exp(r)` via range reduction and degree-10 Taylor remainder.
+local exp_pt(r: Rat) -> BoundInterval {
+  half = rat_inv_pow2(1);
+  red = loop {
+    initial .t = r;
+    initial .h = 0;
+    while ord_to_int(rat_cmp(rat_abs(t), half)) > 0;
+    t' = rat_mul(t, half);
+    h' = h + 1;
+  };
+  ser = loop k {
+    initial .sum = rat_one();
+    initial .term = rat_one();
+    while k < 10;
+    rk = rat_from_int(int_from_zed(k + 1));
+    nt = rat_or_zero(rat_div(rat_mul(term, red.t), rk));
+    term' = nt;
+    sum' = rat_add(sum, nt);
+  };
+  r_num = rat_mul(rat_mul(rat_abs(ser.term), rat_abs(red.t)), rat_from_int(int_from_zed(2)));
+  rem = rat_or_zero(rat_div(r_num, rat_from_int(int_from_zed(11))));
+  lo0 = round_down(rat_sub(ser.sum, rem));
+  lo_c = if rat_is_negative(lo0) then rat_zero() else lo0;
+  iv0 = BoundInterval(lo: lo_c, hi: round_up(rat_add(ser.sum, rem)));
+  loop i {
+    initial .iv = iv0;
+    while i < red.h;
+    iv' = iv_mul(iv, iv);
+  }.iv
+}
+
+/// Outward-rounded exponential enclosure `exp(a)`, refusing `|a| > 200`.
+iv_exp(a: BoundInterval, span: Span) -> #ok(BoundInterval) | #err(ErrorBoundRefusal) {
+  cap = rat_from_int(int_from_zed(200));
+  if ord_to_int(rat_cmp(a.hi, cap)) > 0 || ord_to_int(rat_cmp(a.lo, rat_neg(cap))) < 0 {
+    #err(#singularity(EbSingularityInfo(span:, op: "exp", interval: a)))
+  } else { #ok(BoundInterval(lo: exp_pt(a.lo).lo, hi: exp_pt(a.hi).hi)) }
+}
+
+/// Computes outward-rounded `ln(u)` for `u in [3/4, 3/2]` via `atanh` series.
+local log_near_one(u: Rat) -> BoundInterval {
+  z = rat_or_zero(rat_div(rat_sub(u, rat_one()), rat_add(u, rat_one())));
+  z2 = rat_mul(z, z);
+  ser = loop j {
+    initial .sum = rat_zero();
+    initial .pw = z;
+    while j < 12;
+    d = rat_from_int(int_from_zed(2 * j + 1));
+    q = rat_or_zero(rat_div(pw, d));
+    sum' = rat_add(sum, q);
+    pw' = rat_mul(pw, z2);
+  };
+  two = rat_from_int(int_from_zed(2));
+  denom = rat_mul(rat_from_int(int_from_zed(25)), rat_sub(rat_one(), z2));
+  rem = rat_or_zero(rat_div(rat_mul(two, rat_abs(ser.pw)), denom));
+  c = rat_mul(two, ser.sum);
+  BoundInterval(lo: round_down(rat_sub(c, rem)), hi: round_up(rat_add(c, rem)))
+}
+
+/// Computes outward-rounded `ln(r)` for positive rational [r].
+local log_point(r: Rat, span: Span, iv: BoundInterval) -> #ok(BoundInterval) | #err(ErrorBoundRefusal) {
+  raw_k = int_bit_len(r.num) - int_bit_len(r.den);
+  ak = if raw_k < 0 then 0 - raw_k else raw_k;
+  if ak > 16384 { #err(#singularity(EbSingularityInfo(span:, op: "log", interval: iv))) } else {
+    m0 = if raw_k >= 0 then rat_mul(r, rat_inv_pow2(ak)) else rat_mul(r, rat_pow2(ak));
+    q34 = rat_or_zero(rat_new(int_from_zed(3), int_from_zed(4)));
+    q32 = rat_or_zero(rat_new(int_from_zed(3), int_from_zed(2)));
+    two = rat_from_int(int_from_zed(2));
+    half = rat_inv_pow2(1);
+    adj1 = loop {
+      initial .m = m0;
+      initial .k = raw_k;
+      while ord_to_int(rat_cmp(m, q32)) > 0;
+      m' = rat_mul(m, half);
+      k' = k + 1;
+    };
+    adj2 = loop {
+      initial .m = adj1.m;
+      initial .k = adj1.k;
+      while ord_to_int(rat_cmp(m, q34)) < 0;
+      m' = rat_mul(m, two);
+      k' = k - 1;
+    };
+    lm = log_near_one(adj2.m);
+    if adj2.k == 0 { #ok(lm) } else {
+      #ok(iv_add(lm, iv_mul(iv_pt(rat_from_int(int_from_zed(adj2.k))), log_near_one(two))))
+    }
+  }
+}
+
+/// Outward-rounded natural-logarithm enclosure `log(a)`, failing on `a.lo <= 0`.
+iv_log(a: BoundInterval, span: Span) -> #ok(BoundInterval) | #err(ErrorBoundRefusal) {
+  if !rat_is_positive(a.lo) { #err(#singularity(EbSingularityInfo(span:, op: "log", interval: a))) } else {
+    match log_point(a.lo, span, a) {
+      #err(e) -> #err(e),
+      #ok(l0) -> match log_point(a.hi, span, a) {
+        #err(e) -> #err(e),
+        #ok(l1) -> #ok(BoundInterval(lo: l0.lo, hi: l1.hi)),
+      },
+    }
+  }
+}
+
+/// Computes `(sin(t), cos(t))` enclosures via 10-term alternating Taylor series.
+local sin_cos_small(t: Rat) -> (BoundInterval, BoundInterval) {
+  t2 = rat_mul(t, t);
+  ser = loop k {
+    initial .ss = rat_zero();
+    initial .cs = rat_zero();
+    initial .st = t;
+    initial .ct = rat_one();
+    while k < 10;
+    if k mod 2 == 0 {
+      ss' = rat_add(ss, st);
+      cs' = rat_add(cs, ct);
+    } else {
+      ss' = rat_sub(ss, st);
+      cs' = rat_sub(cs, ct);
+    };
+    sd = rat_from_int(int_from_zed((2 * k + 2) * (2 * k + 3)));
+    cd = rat_from_int(int_from_zed((2 * k + 1) * (2 * k + 2)));
+    st' = rat_or_zero(rat_div(rat_mul(st, t2), sd));
+    ct' = rat_or_zero(rat_div(rat_mul(ct, t2), cd));
+  };
+  sr = rat_abs(ser.st);
+  cr = rat_abs(ser.ct);
+  (
+    BoundInterval(lo: round_down(rat_sub(ser.ss, sr)), hi: round_up(rat_add(ser.ss, sr))),
+    BoundInterval(lo: round_down(rat_sub(ser.cs, cr)), hi: round_up(rat_add(ser.cs, cr))),
+  )
+}
+
+/// Outward-rounded trigonometric enclosure (`sin` when [is_sin], `cos` otherwise).
+iv_trig(a: BoundInterval, is_sin: bool) -> BoundInterval {
+  neg_one = rat_from_int(int_from_zed(-1));
+  half = rat_inv_pow2(1);
+  hw = rat_mul(rat_sub(a.hi, a.lo), half);
+  mid = rat_mul(rat_add(a.lo, a.hi), half);
+  if ord_to_int(rat_cmp(hw, rat_from_int(int_from_zed(2)))) >= 0
+    || ord_to_int(rat_cmp(rat_abs(mid), rat_from_int(int_from_zed(4)))) > 0 {
+    BoundInterval(lo: neg_one, hi: rat_one())
+  } else {
+    sc = sin_cos_small(mid);
+    vm = if is_sin then sc[0] else sc[1];
+    dm = if is_sin then sc[1] else iv_neg(sc[0]);
+    delta = BoundInterval(lo: rat_neg(hw), hi: hw);
+    quad = rat_mul(rat_mul(hw, hw), half);
+    raw = iv_inflate(iv_add(vm, iv_mul(dm, delta)), quad);
+    lo = if ord_to_int(rat_cmp(raw.lo, neg_one)) < 0 then neg_one else raw.lo;
+    hi = if ord_to_int(rat_cmp(raw.hi, rat_one())) > 0 then rat_one() else raw.hi;
+    BoundInterval(lo:, hi:)
+  }
+}

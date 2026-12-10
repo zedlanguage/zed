@@ -1,0 +1,324 @@
+//! Structural AST shape verification for algebraic [TheoryLawKind] tags.
+//!
+//! Mirrors: crates/zed-check/src/theories/law_shape.rs
+
+import check.theories.expr.{TheoryExpr, theory_bool_lit};
+
+import check.theories.model.{TheoryLaw};
+
+import intern.interner.{SymId};
+
+/// Extracts `(lhs, rhs)` from an equality expression `lhs == rhs`.
+as_eq(expr: TheoryExpr) -> (TheoryExpr, TheoryExpr) | #none = match expr {
+  #binary(b) -> if b.op is #eq then (b.lhs, b.rhs) else #none,
+  _ -> #none,
+};
+
+/// Extracts `(arg0, arg1)` from a binary call `expected_op(a, b)`.
+as_bin_call(expr: TheoryExpr, expected_op: SymId) -> (TheoryExpr, TheoryExpr) | #none = match expr {
+  #call(c) -> if c.func.raw == expected_op.raw && c.args.len == 2 {
+    (
+      c.args[0] else #outOfBounds -> theory_bool_lit(false),
+      c.args[1] else #outOfBounds -> theory_bool_lit(false),
+    )
+  } else { #none },
+  _ -> #none,
+};
+
+/// Extracts `arg0` from a unary call `expected_op(a)`.
+local as_unary_call(expr: TheoryExpr, expected_op: SymId) -> TheoryExpr | #none = match expr {
+  #call(c) -> if c.func.raw == expected_op.raw && c.args.len == 1 {
+    c.args[0] else #outOfBounds -> theory_bool_lit(false)
+  } else { #none },
+  _ -> #none,
+};
+
+/// Returns `true` iff [expr] is the nullary constant call `expected_id()`.
+local is_const_call(expr: TheoryExpr, expected_id: SymId) -> bool = match expr {
+  #call(c) -> c.func.raw == expected_id.raw && c.args.len == 0,
+  _ -> false,
+};
+
+/// Returns `true` iff [sym] appears in [binders].
+local contains_sym(binders: [SymId], sym: SymId) -> bool = loop i {
+  initial .found = false;
+  while i < binders.len && !found;
+  cur = binders[i] else #outOfBounds -> SymId(raw: -1);
+  if cur.raw == sym.raw {
+    found' = true;
+  };
+}.found;
+
+/// Extracts the variable symbol if [expr] is `#var(s)` with `s` in [binders].
+as_bound_var(expr: TheoryExpr, binders: [SymId]) -> SymId | #none = match expr {
+  #var(s) -> if contains_sym(binders, s) then s else #none,
+  _ -> #none,
+};
+
+/// Tests whether `bound(expr) == expected`.
+is_bound_sym(expr: TheoryExpr, binders: [SymId], expected: SymId) -> bool = match as_bound_var(
+  expr,
+  binders,
+) {
+  #none -> false,
+  s -> s.raw == expected.raw,
+};
+
+/// Checks associativity in one orientation `op(op(a, b), c) == op(a, op(b, c))`.
+local matches_assoc_dir(
+  l: TheoryExpr,
+  r: TheoryExpr,
+  op: SymId,
+  binders: [SymId],
+) -> bool = match as_bin_call(l, op) {
+  #none -> false,
+  lp -> match as_bin_call(lp[0], op) {
+    #none -> false,
+    llp -> match as_bin_call(r, op) {
+      #none -> false,
+      rp -> match as_bin_call(rp[1], op) {
+        #none -> false,
+        rrp -> match as_bound_var(llp[0], binders) {
+          #none -> false,
+          va -> match as_bound_var(llp[1], binders) {
+            #none -> false,
+            vb -> match as_bound_var(lp[1], binders) {
+              #none -> false,
+              vc -> va.raw != vb.raw
+                && vb.raw != vc.raw
+                && va.raw != vc.raw
+                && is_bound_sym(rp[0], binders, va)
+                && is_bound_sym(rrp[0], binders, vb)
+                && is_bound_sym(rrp[1], binders, vc),
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Checks associativity law shape.
+check_associative(item: TheoryLaw, op: SymId) -> bool {
+  if item.premises.len != 0 { false } else {
+    match as_eq(item.conclusion) {
+      #none -> false,
+      eqp -> matches_assoc_dir(eqp[0], eqp[1], op, item.binders)
+        || matches_assoc_dir(eqp[1], eqp[0], op, item.binders),
+    }
+  }
+}
+
+/// Checks commutativity law shape `op(a, b) == op(b, a)`.
+check_commutative(item: TheoryLaw, op: SymId) -> bool {
+  if item.premises.len != 0 { false } else {
+    match as_eq(item.conclusion) {
+      #none -> false,
+      eqp -> match as_bin_call(eqp[0], op) {
+        #none -> false,
+        lp -> match as_bin_call(eqp[1], op) {
+          #none -> false,
+          rp -> match as_bound_var(lp[0], item.binders) {
+            #none -> false,
+            va -> match as_bound_var(lp[1], item.binders) {
+              #none -> false,
+              vb -> va.raw != vb.raw
+                && is_bound_sym(rp[0], item.binders, vb)
+                && is_bound_sym(rp[1], item.binders, va),
+            },
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Checks identity law in one orientation `op(id, a) == a` or `op(a, id) == a`.
+local matches_id_dir(
+  call_side: TheoryExpr,
+  var_side: TheoryExpr,
+  op: SymId,
+  id_sym: SymId,
+  binders: [SymId],
+) -> bool = match as_bound_var(var_side, binders) {
+  #none -> false,
+  va -> match as_bin_call(call_side, op) {
+    #none -> false,
+    cp -> is_const_call(cp[0], id_sym) && is_bound_sym(cp[1], binders, va)
+      || is_bound_sym(cp[0], binders, va) && is_const_call(cp[1], id_sym),
+  },
+};
+
+/// Checks identity law shape.
+check_identity(item: TheoryLaw, op: SymId, id_sym: SymId) -> bool {
+  if item.premises.len != 0 { false } else {
+    match as_eq(item.conclusion) {
+      #none -> false,
+      eqp -> matches_id_dir(eqp[0], eqp[1], op, id_sym, item.binders)
+        || matches_id_dir(eqp[1], eqp[0], op, id_sym, item.binders),
+    }
+  }
+}
+
+/// Checks whether [expr] is any nullary constant call.
+local is_any_const_call(expr: TheoryExpr) -> bool = match expr { #call(c) -> c.args.len == 0, _ -> false };
+
+/// Checks inverse law premises (empty or `var != const()`).
+local is_valid_inv_premises(premises: [TheoryExpr], var_sym: SymId) -> bool {
+  if premises.len == 0 { true } else if premises.len == 1 {
+    p0 = premises[0] else #outOfBounds -> theory_bool_lit(false);
+    match p0 {
+      #binary(b) -> if b.op is #ne {
+        l_is_v = match b.lhs { #var(s) -> s.raw == var_sym.raw, _ -> false };
+        r_is_v = match b.rhs { #var(s) -> s.raw == var_sym.raw, _ -> false };
+        l_is_v && is_any_const_call(b.rhs) || is_any_const_call(b.lhs) && r_is_v
+      } else { false },
+      _ -> false,
+    }
+  } else { false }
+}
+
+/// Checks inverse law in one orientation, returning the inverted variable symbol or `#none`.
+local matches_inv_dir(
+  call_side: TheoryExpr,
+  id_side: TheoryExpr,
+  op: SymId,
+  inv: SymId,
+  id_sym: SymId,
+  binders: [SymId],
+) -> SymId | #none {
+  if !is_const_call(id_side, id_sym) { #none } else {
+    match as_bin_call(call_side, op) {
+      #none -> #none,
+      cp -> {
+        left_ok = match as_unary_call(cp[0], inv) {
+          #none -> #none,
+          arg -> match as_bound_var(arg, binders) {
+            #none -> #none,
+            va -> if is_bound_sym(cp[1], binders, va) then va else #none,
+          },
+        };
+        match left_ok {
+          #none -> match as_unary_call(cp[1], inv) {
+            #none -> #none,
+            arg -> match as_bound_var(arg, binders) {
+              #none -> #none,
+              va -> if is_bound_sym(cp[0], binders, va) then va else #none,
+            },
+          },
+          va -> va,
+        }
+      },
+    }
+  }
+}
+
+/// Checks inverse law shape.
+check_inverse(item: TheoryLaw, op: SymId, inv: SymId, id_sym: SymId) -> bool = match as_eq(item.conclusion) {
+  #none -> false,
+  eqp -> {
+    v = match matches_inv_dir(eqp[0], eqp[1], op, inv, id_sym, item.binders) {
+      #none -> matches_inv_dir(eqp[1], eqp[0], op, inv, id_sym, item.binders),
+      found -> found,
+    };
+    match v { #none -> false, va -> is_valid_inv_premises(item.premises, va) }
+  },
+};
+
+/// Checks idempotence law shape `op(a, a) == a`.
+check_idempotent(item: TheoryLaw, op: SymId) -> bool {
+  if item.premises.len != 0 { false } else {
+    match as_eq(item.conclusion) {
+      #none -> false,
+      eqp -> {
+        d1 = match as_bound_var(eqp[1], item.binders) {
+          #none -> false,
+          va -> match as_bin_call(eqp[0], op) {
+            #none -> false,
+            cp -> is_bound_sym(cp[0], item.binders, va) && is_bound_sym(cp[1], item.binders, va),
+          },
+        };
+        d2 = match as_bound_var(eqp[0], item.binders) {
+          #none -> false,
+          va -> match as_bin_call(eqp[1], op) {
+            #none -> false,
+            cp -> is_bound_sym(cp[0], item.binders, va) && is_bound_sym(cp[1], item.binders, va),
+          },
+        };
+        d1 || d2
+      },
+    }
+  }
+}
+
+/// Checks distributivity in one orientation (both left and right distributivity).
+local matches_distrib_dir(
+  factored: TheoryExpr,
+  expanded: TheoryExpr,
+  outer: SymId,
+  inner: SymId,
+  binders: [SymId],
+) -> bool = match as_bin_call(factored, outer) {
+  #none -> false,
+  fp -> match as_bin_call(expanded, inner) {
+    #none -> false,
+    ep -> match as_bin_call(ep[0], outer) {
+      #none -> false,
+      ea -> match as_bin_call(ep[1], outer) {
+        #none -> false,
+        eb -> {
+          left_ok = match as_bin_call(fp[1], inner) {
+            #none -> false,
+            in_p -> match as_bound_var(fp[0], binders) {
+              #none -> false,
+              va -> match as_bound_var(in_p[0], binders) {
+                #none -> false,
+                vb -> match as_bound_var(in_p[1], binders) {
+                  #none -> false,
+                  vc -> va.raw != vb.raw
+                    && vb.raw != vc.raw
+                    && va.raw != vc.raw
+                    && is_bound_sym(ea[0], binders, va)
+                    && is_bound_sym(ea[1], binders, vb)
+                    && is_bound_sym(eb[0], binders, va)
+                    && is_bound_sym(eb[1], binders, vc),
+                },
+              },
+            },
+          };
+          right_ok = match as_bin_call(fp[0], inner) {
+            #none -> false,
+            in_p -> match as_bound_var(in_p[0], binders) {
+              #none -> false,
+              va -> match as_bound_var(in_p[1], binders) {
+                #none -> false,
+                vb -> match as_bound_var(fp[1], binders) {
+                  #none -> false,
+                  vc -> va.raw != vb.raw
+                    && vb.raw != vc.raw
+                    && va.raw != vc.raw
+                    && is_bound_sym(ea[0], binders, va)
+                    && is_bound_sym(ea[1], binders, vc)
+                    && is_bound_sym(eb[0], binders, vb)
+                    && is_bound_sym(eb[1], binders, vc),
+                },
+              },
+            },
+          };
+          left_ok || right_ok
+        },
+      },
+    },
+  },
+};
+
+/// Checks distributivity law shape.
+check_distributive(item: TheoryLaw, outer: SymId, inner: SymId) -> bool {
+  if item.premises.len != 0 { false } else {
+    match as_eq(item.conclusion) {
+      #none -> false,
+      eqp -> matches_distrib_dir(eqp[0], eqp[1], outer, inner, item.binders)
+        || matches_distrib_dir(eqp[1], eqp[0], outer, inner, item.binders),
+    }
+  }
+}

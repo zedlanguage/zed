@@ -1,0 +1,356 @@
+//! Parsing and validation of termination annotations (`@total`, `@preallocated`, `@measure`, `@fuel`).
+//!
+//! Mirrors: crates/zed-check/src/descent/annots.rs
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import diag.text_util.{diag_int_dec};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Stable diagnostic code: invalid `@fuel(n)` bound (non-constant or `<= 0`).
+E_INVALID_FUEL = "E_INVALID_FUEL";
+
+/// Stable diagnostic code: explicit `@measure(e)` / `@decreases(e)` invalid or unproved.
+E_INVALID_MEASURE = "E_INVALID_MEASURE";
+
+/// Maximum unsigned 64-bit integer (`2^64 - 1`).
+local u64_max() -> int = 18446744073709551615;
+
+/// Validated termination and memory annotations extracted from one declaration.
+struct DeclTermAnnots {
+  is_total: bool,
+  is_preallocated: bool,
+  measure: (ExprId, Span) | #none,
+  invalid_measure: bool,
+  fuel: int | #none,
+  fuel_exhaust_atom: SymId | #none,
+  fuel_span: Span | #none,
+  total_span: Span | #none,
+  preallocated_span: Span | #none,
+}
+
+/// Default empty [DeclTermAnnots].
+decl_term_annots_default() -> DeclTermAnnots = DeclTermAnnots(
+  is_total: false,
+  is_preallocated: false,
+  measure: #none,
+  invalid_measure: false,
+  fuel: #none,
+  fuel_exhaust_atom: #none,
+  fuel_span: #none,
+  total_span: #none,
+  preallocated_span: #none,
+);
+
+/// Unit-level `@total;` / `@preallocated;` defaults.
+struct UnitTermFlags { unit_total: Span | #none, unit_preallocated: Span | #none }
+
+/// Default empty [UnitTermFlags].
+unit_term_flags_default() -> UnitTermFlags = UnitTermFlags(unit_total: #none, unit_preallocated: #none);
+
+/// Scans [top_decls] for standalone unit-level `@total;` or `@preallocated;` annotations.
+collect_unit_term_flags(
+  ast: AstArena,
+  top_decls: [DeclId],
+  interner: StringInterner,
+) -> UnitTermFlags = loop i {
+  initial .flags = unit_term_flags_default();
+  while i < top_decls.len;
+  did = top_decls[i] else #outOfBounds -> -1;
+  flags' = match arena_decl(ast, did) {
+    #unitAnnot(annot) -> match interner_resolve(interner, annot.name) {
+      "total" -> flags with { unit_total = annot.span },
+      "preallocated" -> flags with { unit_preallocated = annot.span },
+      _ -> flags,
+    },
+    _ -> flags,
+  };
+}.flags;
+
+/// Parses one hex/dec/oct/bin digit byte in base [radix], returning `-1` if invalid.
+local digit_val(b: int, radix: int) -> int {
+  d = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 {
+    b - 55
+  } else { -1 };
+  if d >= 0 && d < radix then d else -1
+}
+
+/// Parses an interned Zed integer literal (decimal, `0x`, `0b`, `0o`, with `_`).
+parse_int_lexeme(text: Utf8String) -> int | #none {
+  n = text.byte_len;
+  if n == 0 { #none } else {
+    b0 = text.byte_at(0) else #outOfBounds -> 0;
+    b1 = text.byte_at(1) else #outOfBounds -> 0;
+    cfg = if b0 == 48 && n >= 2 && (b1 == 120 || b1 == 88) { (16, 2) } else if b0 == 48
+      && n >= 2
+      && (b1 == 98 || b1 == 66) { (2, 2) } else if b0 == 48 && n >= 2 && (b1 == 111 || b1 == 79) {
+      (8, 2)
+    } else { (10, 0) };
+    radix = cfg[0];
+    start = cfg[1];
+    res = loop {
+      initial i = start;
+      initial .acc = 0;
+      initial .digits = 0;
+      initial .ok = true;
+      while i < n && ok;
+      ch = text.byte_at(i) else #outOfBounds -> 0;
+      if ch != 95 {
+        d = digit_val(ch, radix);
+        if d < 0 {
+          ok' = false;
+        } else {
+          acc' = acc * radix + d;
+          digits' = digits + 1;
+        };
+      };
+      i' = i + 1;
+    };
+    if res.ok && res.digits > 0 then res.acc else #none
+  }
+}
+
+/// Constant evaluator worklist step.
+local type ConstStep = #eval(ExprId) | #neg | #add | #sub | #mul | #intDiv;
+
+/// Evaluates one `#eval` step in [const_eval_int].
+local step_const_eval(
+  ast: AstArena,
+  interner: StringInterner,
+  eid: ExprId,
+  rest: [ConstStep],
+  vals: [int],
+) -> ([ConstStep], [int], bool) = match arena_expr(ast, eid) {
+  #int(sym) -> match interner_resolve(interner, sym) {
+    #none -> (rest, vals, false),
+    txt -> match parse_int_lexeme(txt) { #none -> (rest, vals, false), v -> (rest, vals.push(v), true) },
+  },
+  #unary(u) -> if u.op is #neg then (rest.push(#neg).push(#eval(u.operand)), vals, true) else (
+    rest,
+    vals,
+    false,
+  ),
+  #binary(b) -> match b.op {
+    #add -> (rest.push(#add).push(#eval(b.rhs)).push(#eval(b.lhs)), vals, true),
+    #sub -> (rest.push(#sub).push(#eval(b.rhs)).push(#eval(b.lhs)), vals, true),
+    #mul -> (rest.push(#mul).push(#eval(b.rhs)).push(#eval(b.lhs)), vals, true),
+    #intDiv -> (rest.push(#intDiv).push(#eval(b.rhs)).push(#eval(b.lhs)), vals, true),
+    _ -> (rest, vals, false),
+  },
+  _ -> (rest, vals, false),
+};
+
+/// Strictly iterative compile-time constant integer evaluator for annotation arguments.
+const_eval_int(ast: AstArena, interner: StringInterner, root: ExprId) -> int | #none {
+  st = loop {
+    initial stack: [ConstStep] = [#eval(root)];
+    initial .vals: [int] = [];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    match stack.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, step) -> match step {
+        #eval(eid) -> {
+          r = step_const_eval(ast, interner, eid, rest, vals);
+          stack' = r[0];
+          vals' = r[1];
+          ok' = r[2];
+        },
+        #neg -> {
+          stack' = rest;
+          match vals.pop() {
+            #empty -> {
+              ok' = false;
+            },
+            (r0, v) -> {
+              vals' = r0.push(0 - v);
+            },
+          };
+        },
+        op -> {
+          stack' = rest;
+          match vals.pop() {
+            #empty -> {
+              ok' = false;
+            },
+            (r1, rv) -> match r1.pop() {
+              #empty -> {
+                ok' = false;
+              },
+              (r0, lv) -> match op {
+                #add -> {
+                  vals' = r0.push(lv + rv);
+                },
+                #sub -> {
+                  vals' = r0.push(lv - rv);
+                },
+                #mul -> {
+                  vals' = r0.push(lv * rv);
+                },
+                #intDiv -> if rv == 0 {
+                  ok' = false;
+                } else {
+                  q = lv div rv;
+                  vals' = r0.push(q);
+                },
+              },
+            },
+          };
+        },
+      },
+    };
+  };
+  if st.ok && st.vals.len == 1 then (st.vals[0] else #outOfBounds -> #none) else #none
+}
+
+/// Appends an invalid `@fuel` diagnostic to [diags].
+local push_invalid_fuel(diags: [DiagDoc], span: Span, msg: Utf8String) -> [DiagDoc] {
+  n1 = "supply a positive compile-time constant such as `@fuel(1000)` ";
+  diags.push(
+    diag_with_note(diag_error(E_INVALID_FUEL, span, msg), n1 ++ "(exhaustion returns `#fuelExhausted`)"),
+  )
+}
+
+/// Validates one `@fuel` annotation and updates `(annots, diags)`.
+local parse_fuel_annot(
+  ast: AstArena,
+  interner: StringInterner,
+  annot: Annot,
+  fuel_exhaust_sym: SymId,
+  out: DeclTermAnnots,
+  diags: [DiagDoc],
+) -> (DeclTermAnnots, [DiagDoc]) {
+  if annot.args.len != 1 {
+    msg = "`@fuel(n)` requires exactly one compile-time integer argument `n >= 1`";
+    (out, push_invalid_fuel(diags, annot.span, msg))
+  } else {
+    match annot.args[0] {
+      #outOfBounds -> (out, diags),
+      arg0 -> match arg0.value {
+        #none -> {
+          msg = "`@fuel(n)` requires exactly one compile-time integer argument `n >= 1`";
+          (out, push_invalid_fuel(diags, annot.span, msg))
+        },
+        eid -> match const_eval_int(ast, interner, eid) {
+          #none -> {
+            p1 = "`@fuel(n)` argument must be a compile-time constant integer (`n : int[1..]`), ";
+            (out, push_invalid_fuel(diags, arg0.span, p1 ++ "not a runtime expression"))
+          },
+          val -> if val <= 0 {
+            msg = "`@fuel(" ++ diag_int_dec(val) ++ ")` must be a strictly positive integer (`n : int[1..]`)";
+            (out, push_invalid_fuel(diags, arg0.span, msg))
+          } else if val > u64_max() {
+            (out, push_invalid_fuel(diags, arg0.span, "`@fuel(n)` exceeds the 64-bit positive fuel limit"))
+          } else {
+            upd = out with { fuel = val, fuel_exhaust_atom = fuel_exhaust_sym, fuel_span = annot.span };
+            (upd, diags)
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Appends an invalid `@measure` diagnostic and marks `invalid_measure`.
+local parse_measure_annot(annot: Annot, out: DeclTermAnnots, diags: [DiagDoc]) -> (
+  DeclTermAnnots,
+  [DiagDoc],
+) {
+  ok_eid: ExprId | #none = if annot.args.len == 1 {
+    match annot.args[0] { #outOfBounds -> #none, a0 -> a0.value }
+  } else { #none };
+  match ok_eid {
+    #none -> {
+      msg = "`@measure` requires exactly one integer measure expression";
+      note = "write `@measure(n)` or `@measure(hi - lo)` with a non-negative integer measure";
+      (
+        out with { invalid_measure = true },
+        diags.push(diag_with_note(diag_error(E_INVALID_MEASURE, annot.span, msg), note)),
+      )
+    },
+    eid -> (out with { measure = (eid, annot.span) }, diags),
+  }
+}
+
+/// Applies one declaration annotation to `(out, diags)`.
+local apply_annot(
+  ast: AstArena,
+  interner: StringInterner,
+  annot: Annot,
+  fuel_exhaust_sym: SymId,
+  out: DeclTermAnnots,
+  diags: [DiagDoc],
+) -> (DeclTermAnnots, [DiagDoc]) = match interner_resolve(interner, annot.name) {
+  "total" -> (out with { is_total = true, total_span = annot.span }, diags),
+  "preallocated" -> (out with { is_preallocated = true, preallocated_span = annot.span }, diags),
+  "measure" -> parse_measure_annot(annot, out, diags),
+  "decreases" -> parse_measure_annot(annot, out, diags),
+  "fuel" -> parse_fuel_annot(ast, interner, annot, fuel_exhaust_sym, out, diags),
+  _ -> (out, diags),
+};
+
+/// Extracts and validates termination annotations attached to [decl_id].
+extract_decl_annots(
+  ast: AstArena,
+  interner: StringInterner,
+  decl_id: DeclId,
+  unit_flags: UnitTermFlags,
+  fuel_exhaust_sym: SymId,
+  diags: [DiagDoc],
+) -> (DeclId, DeclTermAnnots, [DiagDoc]) {
+  init_out = DeclTermAnnots(
+    is_total: !(unit_flags.unit_total is #none),
+    is_preallocated: !(unit_flags.unit_preallocated is #none),
+    measure: #none,
+    invalid_measure: false,
+    fuel: #none,
+    fuel_exhaust_atom: #none,
+    fuel_span: #none,
+    total_span: unit_flags.unit_total,
+    preallocated_span: unit_flags.unit_preallocated,
+  );
+  res = loop {
+    initial .cur = decl_id;
+    initial .out = init_out;
+    initial .ds = diags;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(ann) -> {
+        step = loop i {
+          initial .o = out;
+          initial .d = ds;
+          while i < ann.annots.len;
+          match ann.annots[i] {
+            #outOfBounds -> {
+              break;
+            },
+            a -> {
+              r = apply_annot(ast, interner, a, fuel_exhaust_sym, o, d);
+              o' = r[0];
+              d' = r[1];
+            },
+          };
+        };
+        out' = step.o;
+        ds' = step.d;
+        cur' = ann.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (res.cur, res.out, res.ds)
+}

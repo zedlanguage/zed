@@ -1,0 +1,125 @@
+//! Typed fields in member laws and structural integer field restrictions.
+//!
+//! Mirrors: crates/zed-check/src/contracts/members.rs
+
+import syntax.ast.expr_ops.{Param};
+
+import check.contracts.require.{integer_domain, require_bound};
+
+import check.erased.purity.scan.{push_non_block_children};
+
+import domains.interval.{Interval};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+/// Collects `(name, ty, span)` for every typed field of struct or interface [owner].
+local owner_typed_fields(ast: AstArena, owner: DeclId) -> [(SymId, TypeId, Span)] = match arena_decl(
+  ast,
+  owner,
+) {
+  #struct(sd) -> loop i {
+    initial .out: [(SymId, TypeId, Span)] = [];
+    while i < sd.fields.len;
+    out' = match sd.fields[i] {
+      #outOfBounds -> out,
+      #import(_) -> out,
+      #typed(tf) -> out.push((tf.name, tf.ty, tf.span)),
+    };
+  }.out,
+  #interface(id) -> loop i {
+    initial .out: [(SymId, TypeId, Span)] = [];
+    while i < id.members.len;
+    out' = match id.members[i] {
+      #outOfBounds -> out,
+      #field(mf) -> out.push((mf.name, mf.ty, mf.span)),
+      _ -> out,
+    };
+  }.out,
+  _ -> [],
+};
+
+/// Field binders visible inside a member law, excluding names shadowed by [params].
+law_params(ast: AstArena, owner: DeclId, params: [Param], body: ExprId) -> [Param] {
+  used = loop {
+    initial stk: [ExprId] = [body];
+    initial .u: Map(int, bool) = Map();
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, eid) -> match arena_expr(ast, eid) {
+        #name(nm) -> {
+          stk' = rest;
+          u' = u.set(nm.raw, true);
+        },
+        #block(bl) -> {
+          stk' = match bl.tail { #none -> rest, t -> rest.push(t) };
+        },
+        _ -> {
+          stk' = push_non_block_children(ast, eid, rest);
+        },
+      },
+    };
+  }.u;
+  unshadowed = loop i {
+    initial .u = used;
+    while i < params.len;
+    u' = match params[i] { #outOfBounds -> u, p -> u.remove(p.name.raw) };
+  }.u;
+  fields = owner_typed_fields(ast, owner);
+  loop i {
+    initial .out = params;
+    while i < fields.len;
+    match fields[i] {
+      #outOfBounds -> {
+        break;
+      },
+      f -> if unshadowed.contains(f[0].raw) {
+        out' = out.push(Param(name: f[0], ty: f[1], span: f[2], default: #none));
+      },
+    };
+  }.out
+}
+
+/// Checks if a member law body is a single integer field bound enforceable by structural subtyping.
+field_bound(ast: AstArena, it: StringInterner, owner: DeclId, params: [Param], body: ExprId) -> (
+  TypeId,
+  Interval,
+)
+  | #none = match require_bound(ast, it, body) {
+  #none -> #none,
+  bnd -> {
+    nm = bnd[0];
+    shadowed = loop i {
+      initial .f = false;
+      while i < params.len && !f;
+      f' = match params[i] { #outOfBounds -> f, p -> if p.name.raw == nm.raw then true else f };
+    }.f;
+    if shadowed { #none } else {
+      fields = owner_typed_fields(ast, owner);
+      fty: TypeId | #none = loop i {
+        initial .found: TypeId | #none = #none;
+        while i < fields.len && found is #none;
+        match fields[i] {
+          #outOfBounds -> {
+            break;
+          },
+          f -> if f[0].raw == nm.raw {
+            found' = f[1];
+          },
+        };
+      }.found;
+      match fty {
+        #none -> #none,
+        tid -> match integer_domain(ast, it, tid) { #none -> #none, _ -> (tid, bnd[1]) },
+      }
+    }
+  },
+};

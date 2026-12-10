@@ -1,0 +1,321 @@
+//! Strictly iterative bottom-up `O(N log N)` commutative-monoid AC normalizer for [TheoryExpr].
+//!
+//! Mirrors: crates/zed-check/src/theories/norm_sort.rs
+
+import check.theories.expr.{
+  TheoryBinOp,
+  TheoryCall,
+  TheoryExpr,
+  TheoryIf,
+  TheoryLet,
+  TheoryUnOp,
+  theory_binary,
+  theory_binop_tag,
+  theory_bool_lit,
+  theory_call,
+  theory_unary,
+  theory_unop_tag,
+};
+
+import check.theories.norm_sort_cmp.{cmp_int_ord, cmp_theory_expr_total, hash_val, mix64, rotl64};
+
+import intern.interner.{SymId};
+
+/// Intermediate bottom-up normalization node holding either a concrete hashed node or flattened AC leaves.
+local struct NormNode { expr: TheoryExpr, hash: int, ac_leaves: #none | #some([(int, TheoryExpr)]) }
+
+/// Constructs a materialized leaf [NormNode].
+local norm_leaf(expr: TheoryExpr, hash: int) -> NormNode = NormNode(expr:, hash:, ac_leaves: #none);
+
+/// Returns `true` iff [expr] is the nullary identity constant `id()`.
+local is_id_expr(expr: TheoryExpr, id_sym: SymId) -> bool = match expr {
+  #call(c) -> c.func.raw == id_sym.raw && c.args.len == 0,
+  _ -> false,
+};
+
+/// Iterative merge sort of `(hash, TheoryExpr)` AC leaves (`O(n log n)`).
+local sort_ac_leaves(leaves: [(int, TheoryExpr)]) -> [(int, TheoryExpr)] {
+  n = leaves.len;
+  if n <= 1 { leaves } else {
+    def_l = (0, theory_bool_lit(false));
+    loop {
+      initial .arr = leaves;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [(int, TheoryExpr)] = [];
+        while lo < n;
+        mid = min(lo + width, n);
+        hi = min(lo + width * 2, n);
+        merged = loop {
+          initial .i = lo;
+          initial .j = mid;
+          initial .acc = out;
+          while i < mid && j < hi;
+          ei = arr[i] else #outOfBounds -> def_l;
+          ej = arr[j] else #outOfBounds -> def_l;
+          ho = cmp_int_ord(ei[0], ej[0]);
+          ord = if ho != 0 then ho else cmp_theory_expr_total(ei[1], ej[1]);
+          if ord <= 0 {
+            acc' = acc.push(ei);
+            i' = i + 1;
+          } else {
+            acc' = acc.push(ej);
+            j' = j + 1;
+          };
+        };
+        t1 = loop {
+          initial i = merged.i;
+          initial .acc = merged.acc;
+          while i < mid;
+          acc' = acc.push(arr[i] else #outOfBounds -> def_l);
+          i' = i + 1;
+        }.acc;
+        t2 = loop {
+          initial j = merged.j;
+          initial .acc = t1;
+          while j < hi;
+          acc' = acc.push(arr[j] else #outOfBounds -> def_l);
+          j' = j + 1;
+        }.acc;
+        out' = t2;
+        lo' = hi;
+      }.out;
+      arr' = next;
+      width' = width * 2;
+    }.arr
+  }
+}
+
+/// Materializes [node] into `(TheoryExpr, hash)`, sorting and right-associating AC spines.
+local materialize_with_hash(node: NormNode, op: SymId, identity: SymId | #none) -> (TheoryExpr, int) {
+  match node.ac_leaves {
+    #none -> (node.expr, node.hash),
+    #some(raw_leaves) -> {
+      leaves = sort_ac_leaves(raw_leaves);
+      if leaves.len == 0 {
+        id_s = match identity { #none -> op, s -> s };
+        h = mix64(bitXor(97, shl(id_s.raw, 8)));
+        (theory_call(id_s, []), h)
+      } else {
+        opk = bitXor(97, shl(op.raw, 8));
+        last = leaves[leaves.len - 1] else #outOfBounds -> (0, theory_bool_lit(false));
+        loop {
+          initial i = leaves.len - 2;
+          initial acc_h = last[0];
+          initial acc_e = last[1];
+          while i >= 0;
+          cur = leaves[i] else #outOfBounds -> (0, theory_bool_lit(false));
+          acc_e' = theory_call(op, [cur[1], acc_e]);
+          acc_h' = mix64(bitXor(bitXor(opk, rotl64(cur[0], 13)), rotl64(acc_h, 29)));
+          i' = i - 1;
+          (acc_e, acc_h)
+        }
+      }
+    },
+  }
+}
+
+/// Extracts AC leaves from [node], dropping [identity] elements.
+local take_ac_leaves(node: NormNode, identity: SymId | #none) -> [(int, TheoryExpr)] = match node.ac_leaves {
+  #some(xs) -> xs,
+  #none -> match identity {
+    #none -> [(node.hash, node.expr)],
+    id_s -> if is_id_expr(node.expr, id_s) then [] else [(node.hash, node.expr)],
+  },
+};
+
+/// Bottom-up normalization step.
+local type NormStep = #enter(TheoryExpr)
+  | #finishUnary(TheoryUnOp)
+  | #finishBinary(TheoryBinOp)
+  | #finishIf
+  | #finishTuple(int)
+  | #finishCall(SymId, int)
+  | #finishLet(SymId);
+
+/// Splits off the last [len] normalization nodes.
+local split_norm_tail(vals: [NormNode], len: int) -> ([NormNode], [NormNode]) {
+  start = if vals.len >= len then vals.len - len else 0;
+  (vals.slice(0, start), vals.slice(start, vals.len))
+}
+
+/// Finishes a call or tuple node during bottom-up normalization.
+local step_norm_call_tuple(
+  func_opt: SymId | #none,
+  arity: int,
+  vals: [NormNode],
+  op: SymId,
+  identity: SymId | #none,
+) -> [NormNode] = match func_opt {
+  #none -> {
+    sp = split_norm_tail(vals, arity);
+    built = loop i {
+      initial .h = bitXor(81, arity);
+      initial .items: [TheoryExpr] = [];
+      while i < sp[1].len;
+      raw = sp[1][i] else #outOfBounds -> norm_leaf(theory_bool_lit(false), 0);
+      m = materialize_with_hash(raw, op, identity);
+      h' = mix64(bitXor(rotl64(h, 9), m[1]));
+      items' = items.push(m[0]);
+    };
+    sp[0].push(norm_leaf(#tuple(built.items), built.h))
+  },
+  func -> if func.raw == op.raw && arity == 2 {
+    match vals.pop() {
+      #empty -> vals,
+      (r1, nr) -> match r1.pop() {
+        #empty -> vals,
+        (r0, nl) -> {
+          lv = take_ac_leaves(nl, identity);
+          rv = take_ac_leaves(nr, identity);
+          combined = if rv.len > lv.len then rv ++ lv else lv ++ rv;
+          r0.push(NormNode(expr: theory_bool_lit(false), hash: 0, ac_leaves: #some(combined)))
+        },
+      },
+    }
+  } else {
+    sp = split_norm_tail(vals, arity);
+    built = loop i {
+      initial .h = mix64(bitXor(bitXor(97, shl(func.raw, 8)), arity));
+      initial .args: [TheoryExpr] = [];
+      while i < sp[1].len;
+      raw = sp[1][i] else #outOfBounds -> norm_leaf(theory_bool_lit(false), 0);
+      m = materialize_with_hash(raw, op, identity);
+      h' = mix64(bitXor(rotl64(h, 13), m[1]));
+      args' = args.push(m[0]);
+    };
+    sp[0].push(norm_leaf(#call(TheoryCall(func:, args: built.args)), built.h))
+  },
+};
+
+/// Executes one finish step in [normalize_comm_monoid_expr].
+local step_norm_finish(
+  step: NormStep,
+  vals: [NormNode],
+  op: SymId,
+  identity: SymId | #none,
+) -> [NormNode] = match step {
+  #enter(_) -> vals,
+  #finishUnary(uop) -> match vals.pop() {
+    #empty -> vals,
+    (r0, n0) -> {
+      m = materialize_with_hash(n0, op, identity);
+      h = mix64(bitXor(bitXor(33, shl(theory_unop_tag(uop), 8)), rotl64(m[1], 7)));
+      r0.push(norm_leaf(theory_unary(uop, m[0]), h))
+    },
+  },
+  #finishBinary(bop) -> match vals.pop() {
+    #empty -> vals,
+    (r1, nr) -> match r1.pop() {
+      #empty -> vals,
+      (r0, nl) -> {
+        mr = materialize_with_hash(nr, op, identity);
+        ml = materialize_with_hash(nl, op, identity);
+        btag = bitXor(49, shl(theory_binop_tag(bop), 8));
+        h = mix64(bitXor(bitXor(btag, rotl64(ml[1], 5)), rotl64(mr[1], 19)));
+        r0.push(norm_leaf(theory_binary(bop, ml[0], mr[0]), h))
+      },
+    },
+  },
+  #finishIf -> match vals.pop() {
+    #empty -> vals,
+    (r2, ne) -> match r2.pop() {
+      #empty -> vals,
+      (r1, nt) -> match r1.pop() {
+        #empty -> vals,
+        (r0, nc) -> {
+          me = materialize_with_hash(ne, op, identity);
+          mt = materialize_with_hash(nt, op, identity);
+          mc = materialize_with_hash(nc, op, identity);
+          h = mix64(bitXor(bitXor(bitXor(65, mc[1]), rotl64(mt[1], 11)), rotl64(me[1], 23)));
+          r0.push(norm_leaf(#ifExpr(TheoryIf(cond: mc[0], then_branch: mt[0], else_branch: me[0])), h))
+        },
+      },
+    },
+  },
+  #finishTuple(len) -> step_norm_call_tuple(#none, len, vals, op, identity),
+  #finishCall(func, arity) -> step_norm_call_tuple(func, arity, vals, op, identity),
+  #finishLet(name) -> match vals.pop() {
+    #empty -> vals,
+    (r1, nb) -> match r1.pop() {
+      #empty -> vals,
+      (r0, nv) -> {
+        mb = materialize_with_hash(nb, op, identity);
+        mv = materialize_with_hash(nv, op, identity);
+        nk = bitXor(113, shl(name.raw, 8));
+        h = mix64(bitXor(bitXor(nk, rotl64(mv[1], 7)), rotl64(mb[1], 17)));
+        r0.push(norm_leaf(#letExpr(TheoryLet(name:, value: mv[0], body: mb[0])), h))
+      },
+    },
+  },
+};
+
+/// Normalizes [expr] modulo associativity, commutativity, and optional [identity] of [op] in `O(N log N)`.
+normalize_comm_monoid_expr(expr: TheoryExpr, op: SymId, identity: SymId | #none) -> TheoryExpr {
+  vals = loop {
+    initial work: [NormStep] = [#enter(expr)];
+    initial .vs: [NormNode] = [];
+    while work.len > 0;
+    match work.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, step) -> match step {
+        #enter(node) -> match node {
+          #val(v) -> {
+            work' = rest;
+            vs' = vs.push(norm_leaf(#val(v), hash_val(v)));
+          },
+          #var(s) -> {
+            work' = rest;
+            vs' = vs.push(norm_leaf(#var(s), mix64(bitXor(17, shl(s.raw, 8)))));
+          },
+          #unary(u) -> {
+            work' = rest.push(#finishUnary(u.op)).push(#enter(u.arg));
+          },
+          #binary(b) -> {
+            work' = rest.push(#finishBinary(b.op)).push(#enter(b.rhs)).push(#enter(b.lhs));
+          },
+          #ifExpr(ie) -> {
+            work' = rest
+              .push(#finishIf)
+              .push(#enter(ie.else_branch))
+              .push(#enter(ie.then_branch))
+              .push(#enter(ie.cond));
+          },
+          #tuple(xs) -> {
+            w1 = rest.push(#finishTuple(xs.len));
+            work' = loop {
+              initial i = xs.len - 1;
+              initial .acc = w1;
+              while i >= 0;
+              acc' = acc.push(#enter(xs[i] else #outOfBounds -> theory_bool_lit(false)));
+              i' = i - 1;
+            }.acc;
+          },
+          #call(c) -> {
+            w1 = rest.push(#finishCall(c.func, c.args.len));
+            work' = loop {
+              initial i = c.args.len - 1;
+              initial .acc = w1;
+              while i >= 0;
+              acc' = acc.push(#enter(c.args[i] else #outOfBounds -> theory_bool_lit(false)));
+              i' = i - 1;
+            }.acc;
+          },
+          #letExpr(lt) -> {
+            work' = rest.push(#finishLet(lt.name)).push(#enter(lt.body)).push(#enter(lt.value));
+          },
+        },
+        fin -> {
+          work' = rest;
+          vs' = step_norm_finish(fin, vs, op, identity);
+        },
+      },
+    };
+  }.vs;
+  top = vals[vals.len - 1] else #outOfBounds -> norm_leaf(theory_bool_lit(false), 0);
+  materialize_with_hash(top, op, identity)[0]
+}

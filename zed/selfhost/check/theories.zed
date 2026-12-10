@@ -1,0 +1,114 @@
+//! Algebraic theory/model registry, operator elaboration, morphisms, `#chain`, and quality analysis.
+//!
+//! Mirrors: crates/zed-check/src/theories.rs
+
+import check.theories.catalog.{
+  comm_ring_theory,
+  field_theory,
+  group_theory,
+  monoid_theory,
+  non_comm_ring_theory,
+  ordered_set_theory,
+  semigroup_theory,
+};
+
+import check.theories.chain.{
+  ChainDerivation,
+  LawHeadIndex,
+  VerifiedChain,
+  law_head_index_build,
+  verify_chain_derivation,
+};
+
+import check.theories.chain_step_law.{CHAIN_DERIVATION_HASH_TAG, ChainLinkKind, ChainRelation, ChainStep};
+
+import check.theories.error.{
+  E_CHAIN_INVALID_STEP,
+  E_MODEL_MISSING_MEMBER,
+  E_MODEL_TYPE_MISMATCH,
+  E_MODEL_UNPROVED_LAW,
+  E_THEORY_DUPLICATE_MEMBER,
+  E_THEORY_FORWARD_REF,
+  E_THEORY_IMPORT_CYCLE,
+  E_THEORY_MORPHISM_INVALID,
+  E_THEORY_NO_LAWS,
+  E_THEORY_OP_AMBIGUOUS,
+  E_THEORY_OP_REFUTED_CARRIER,
+  E_THEORY_OP_REQUIRES_COMM,
+  E_THEORY_UNKNOWN_BASE,
+  TheoryError,
+};
+
+import check.theories.expr.{TheoryBinOp, TheoryExpr, TheoryPathStep, TheoryUnOp, TheoryVal};
+
+import check.theories.expr_subst.{THEORY_EXPR_HASH_TAG, collect_free_vars, expr_digest, subst_expr};
+
+import check.theories.hash.{THEORY_INTERFACE_HASH_TAG};
+
+import check.theories.model.{
+  ArrowRequirement,
+  CallerProofBoundary,
+  CarrierAxiomStatus,
+  ConformanceReport,
+  ExpandedTheory,
+  MODEL_CONFORMANCE_KEY_TAG,
+  ModelConformanceKey,
+  ModelDecl,
+  ModelLawProof,
+  ModelOpImpl,
+  TheoryDecl,
+  TheoryEvidenceGrade,
+  TheoryId,
+  TheoryImport,
+  TheoryLaw,
+  TheoryLawKind,
+  TheoryOpSpec,
+  TheoryPredicateSpec,
+  theory_grade_is_proof_grade,
+};
+
+import check.theories.norm_sort.{normalize_comm_monoid_expr};
+
+import check.theories.ops_morph.{
+  ElaboratedTheoryOp,
+  TheoryParamBinding,
+  TheorySurfaceOp,
+  check_theory_morphism,
+  elaborate_theory_op,
+};
+
+import check.theories.ops_morph_checks.{TheoryMorphismSpec, VerifiedMorphism};
+
+import check.theories.quality.{StatementQualityReport, VacuousLawFinding, analyze_statement_quality};
+
+import check.theories.registry.{TheoryRegistry, theory_registry_new, theory_registry_register};
+
+/// Summary verifying core `check.theories.*` surfaces are transitively linked.
+struct TheoriesModuleSummary { diag_codes: int, tags_count: int, proof_grade_ok: bool }
+
+/// Exercises core `theories` diagnostic codes, hash tags, and evidence grade predicates.
+theories_module_summary() -> TheoriesModuleSummary {
+  codes = [
+    E_THEORY_NO_LAWS,
+    E_THEORY_IMPORT_CYCLE,
+    E_THEORY_UNKNOWN_BASE,
+    E_THEORY_DUPLICATE_MEMBER,
+    E_THEORY_FORWARD_REF,
+    E_MODEL_MISSING_MEMBER,
+    E_MODEL_TYPE_MISMATCH,
+    E_MODEL_UNPROVED_LAW,
+    E_THEORY_OP_REQUIRES_COMM,
+    E_THEORY_OP_AMBIGUOUS,
+    E_THEORY_OP_REFUTED_CARRIER,
+    E_THEORY_MORPHISM_INVALID,
+    E_CHAIN_INVALID_STEP,
+  ];
+  tags = [
+    THEORY_INTERFACE_HASH_TAG,
+    THEORY_EXPR_HASH_TAG,
+    MODEL_CONFORMANCE_KEY_TAG,
+    CHAIN_DERIVATION_HASH_TAG,
+  ];
+  ok = theory_grade_is_proof_grade(#proved) && !theory_grade_is_proof_grade(#unknown);
+  TheoriesModuleSummary(diag_codes: codes.len, tags_count: tags.len, proof_grade_ok: ok)
+}

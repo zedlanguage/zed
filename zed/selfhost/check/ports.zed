@@ -1,0 +1,326 @@
+//! Static capability port typing, purity-region admission (`T-Port`), `@nonblocking`, and push-ack bubbling.
+//!
+//! Mirrors: crates/zed-check/src/ports.rs
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair, diag_with_secondary_label};
+
+import diag.repair.{repair_single, repair_with_safety};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
+
+import kernel.value_types.{Commutes, PureRegionKind};
+
+import span.types.{Span, span_new};
+
+/// Diagnostic code emitted for invalid port purity, `@nonblocking`, overflow, or commit-strength violations.
+E_PORT_CONTRACT = "E_TYPE_MISMATCH";
+
+/// Output port commit strength governing durability and retry/hedge legality (`design/03-06 §6.1`).
+type PortCommitStrength = #transactional | #idempotent | #raw;
+
+/// Returns `true` iff `retry(...)` and `hedge(...)` policies are permitted for [cs].
+commit_allows_retry_or_hedge(cs: PortCommitStrength) -> bool = match cs {
+  #transactional -> true,
+  #idempotent -> true,
+  #raw -> false,
+};
+
+/// Returns `true` iff unique-constraint remap collisions may discharge via `| #collision`.
+commit_allows_collision_discharge(cs: PortCommitStrength) -> bool = cs is #transactional;
+
+/// Static port buffer overflow policy (`design/03-06 §6.9`).
+type PortOverflowPolicy = #block | #dropOldest | #dropNewest | #full;
+
+/// Canonical surface atom label for [policy].
+overflow_as_atom(policy: PortOverflowPolicy) -> Utf8String = match policy {
+  #block -> "#block",
+  #dropOldest -> "#dropOldest",
+  #dropNewest -> "#dropNewest",
+  #full -> "#full",
+};
+
+/// Six normative port buffer kinds from `design/03-06 §6.9`.
+type PortKind = #pausableInput | #listen | #output | #call | #nonPausingSource | #signals;
+
+/// Default overflow policy for [kind] (`design/03-06 §6.9`).
+port_kind_default_overflow(kind: PortKind) -> PortOverflowPolicy | #none = match kind {
+  #pausableInput -> #block,
+  #listen -> #block,
+  #output -> #block,
+  #call -> #block,
+  #nonPausingSource -> #none,
+  #signals -> #none,
+};
+
+/// Returns `true` iff [policy] is permitted for [kind].
+port_kind_permits_overflow(kind: PortKind, policy: PortOverflowPolicy) -> bool = match kind {
+  #pausableInput -> policy is #block || policy is #dropOldest || policy is #dropNewest,
+  #listen -> policy is #block || policy is #dropNewest,
+  #output -> true,
+  #call -> policy is #block || policy is #full,
+  #nonPausingSource -> policy is #dropOldest || policy is #dropNewest,
+  #signals -> false,
+};
+
+/// Returns `true` iff `with coalesce(...)` is allowed on [kind].
+port_kind_permits_coalesce(kind: PortKind) -> bool = kind is #pausableInput
+  || kind is #listen
+  || kind is #nonPausingSource;
+
+/// Structural port interaction direction (`design/03-06 §6.2`).
+type PortDirection = #inStream | #outStream | #pull | #store;
+
+/// Behavior for unread failing acknowledgments (`design/03-06 §6.1`).
+type PortFailureAction = #bubble | #abortWave;
+
+/// Static capability port descriptor checked by `zed-check`.
+struct PortSpec {
+  name: SymId,
+  direction: PortDirection,
+  kind: PortKind,
+  commit_strength: PortCommitStrength,
+  commutes: Commutes,
+  overflow: PortOverflowPolicy | #none,
+  bound: int | #none,
+  has_coalesce: bool,
+  has_timeout: bool,
+  nonblocking: bool,
+  failure_action: PortFailureAction,
+  is_log: bool,
+  span: Span,
+}
+
+/// Effective overflow policy after applying [port_kind_default_overflow].
+port_spec_effective_overflow(port: PortSpec) -> PortOverflowPolicy | #none = match port.overflow {
+  #none -> port_kind_default_overflow(port.kind),
+  p -> p,
+};
+
+/// Formats a [Commutes] value identically to Rust `Debug`.
+local commutes_debug(c: Commutes) -> Utf8String = match c {
+  #all -> "All",
+  #interchangeable -> "Interchangeable",
+  #keypath -> "Keypath",
+  #distinctKeys -> "DistinctKeys",
+  #none -> "None",
+};
+
+/// Formats a [PureRegionKind] identically to Rust `Debug`.
+local region_debug(r: PureRegionKind) -> Utf8String = match r {
+  #fam -> "Fam",
+  #reindex -> "Reindex",
+  #discard -> "Discard",
+  #fold -> "Fold",
+  #fix -> "Fix",
+};
+
+/// Formats a [PortKind] identically to Rust `Debug`.
+local port_kind_debug(k: PortKind) -> Utf8String = match k {
+  #pausableInput -> "PausableInput",
+  #listen -> "Listen",
+  #output -> "Output",
+  #call -> "Call",
+  #nonPausingSource -> "NonPausingSource",
+  #signals -> "Signals",
+};
+
+/// Validates static port admission inside enclosing pure regions (`T-Port`, `Law 23`, `T-Fold`, `T-Fix-Def`).
+check_port_purity_with_key_witness(
+  port: PortSpec,
+  enclosing_regions: [PureRegionKind],
+  is_push: bool,
+  has_injective_key_witness: bool,
+  op_span: Span,
+  interner: StringInterner,
+) -> #ok | #err(DiagDoc) {
+  pname = match interner_resolve(interner, port.name) { #none -> "port", s -> s };
+  res = loop i {
+    initial .err: DiagDoc | #none = #none;
+    while i < enclosing_regions.len && err is #none;
+    region = enclosing_regions[i] else #outOfBounds -> #fam;
+    comm_any = port.commutes is #all || port.commutes is #keypath || port.commutes is #interchangeable;
+    frd_ok = is_push && port.is_log
+      || comm_any
+      || port.commutes is #distinctKeys && has_injective_key_witness;
+    allowed = match region {
+      #fam -> frd_ok,
+      #reindex -> frd_ok,
+      #discard -> frd_ok,
+      #fold -> is_push && port.is_log || port.commutes is #all,
+      #fix -> is_push && port.is_log || port.commutes is #all,
+    };
+    if !allowed {
+      op_kind = if is_push then "push" else "read";
+      is_frd = region is #fam || region is #reindex || region is #discard;
+      note = if port.commutes is #distinctKeys && is_frd {
+        n1 = "supply a verified injective key expression witness for `commutes(#distinctKeys)` ";
+        n1 ++ "inside `fam`/`reindex`/`discard` (Law 23)"
+      } else {
+        n1 = "move non-commuting port I/O outside pure `fam`/`reindex`/`discard`/`fold`/`fix` ";
+        n1 ++ "regions or use a `commutes(#all)` port"
+      };
+      p1 = "port `" ++ pname ++ "` (`commutes(" ++ commutes_debug(port.commutes);
+      p2 = ")`) is not permitted for `" ++ op_kind ++ "` inside pure `";
+      msg = p1 ++ p2 ++ region_debug(region) ++ "` region";
+      d1 = diag_error(E_PORT_CONTRACT, op_span, msg);
+      d2 = diag_with_secondary_label(d1, port.span, "port `" ++ pname ++ "` declared here");
+      err' = diag_with_note(d2, note);
+    };
+  };
+  match res.err { #none -> #ok, d -> #err(d) }
+}
+
+/// Validates static port admission inside enclosing pure regions without a key-injectivity witness.
+check_port_purity(
+  port: PortSpec,
+  enclosing_regions: [PureRegionKind],
+  is_push: bool,
+  op_span: Span,
+  interner: StringInterner,
+) -> #ok | #err(DiagDoc) = check_port_purity_with_key_witness(
+  port,
+  enclosing_regions,
+  is_push,
+  false,
+  op_span,
+  interner,
+);
+
+/// Validates `@nonblocking`, `OverflowPolicy`, `coalesce`, and buffer `bound` contracts on [port].
+check_port_descriptor(port: PortSpec, in_nonblocking_fn: bool, interner: StringInterner) -> [DiagDoc] {
+  pname = match interner_resolve(interner, port.name) { #none -> "port", s -> s };
+  d0: [DiagDoc] = [];
+  d1 = match port.bound {
+    #none -> d0,
+    b -> if b == 0 {
+      msg = "port `" ++ pname ++ "` declares invalid `bound(0)`; buffer bound must be >= 1";
+      d0.push(diag_error(E_PORT_CONTRACT, port.span, msg))
+    } else { d0 },
+  };
+  d2 = if port.has_coalesce && (!(port.direction is #inStream) || !port_kind_permits_coalesce(port.kind)) {
+    msg = "port `" ++ pname ++ "` cannot declare `coalesce`: event classes apply only to push input streams";
+    d1.push(diag_error(E_PORT_CONTRACT, port.span, msg))
+  } else { d1 };
+  d3 = match port.overflow {
+    #none -> d2,
+    policy -> if !port_kind_permits_overflow(port.kind, policy) {
+      p1 = "overflow policy `" ++ overflow_as_atom(policy) ++ "` is not permitted for port `";
+      msg = p1 ++ pname ++ "` (`" ++ port_kind_debug(port.kind) ++ "`)";
+      note = "see `design/03-06 §6.9` for permitted overflow policies per port kind";
+      d2.push(diag_with_note(diag_error(E_PORT_CONTRACT, port.span, msg), note))
+    } else { d2 },
+  };
+  d4 = if port.kind is #nonPausingSource && port.overflow is #none && !port.has_coalesce {
+    p1 = "non-pausing source `" ++ pname ++ "` must declare an explicit overflow policy ";
+    msg = p1 ++ "(`#dropOldest` / `#dropNewest`) or `coalesce`";
+    note = "non-pausing sources cannot block their external producer";
+    d3.push(diag_with_note(diag_error(E_PORT_CONTRACT, port.span, msg), note))
+  } else { d3 };
+  eff = port_spec_effective_overflow(port);
+  blocks = !port.nonblocking || eff is #block;
+  if (in_nonblocking_fn || port.nonblocking) && blocks {
+    msg = if in_nonblocking_fn && !port.nonblocking {
+      "blocking port `" ++ pname ++ "` cannot be used inside a `@nonblocking` function"
+    } else { "`@nonblocking` port `" ++ pname ++ "` cannot use blocking overflow policy `#block`" };
+    n1 = "choose a non-blocking overflow policy (`#full`, `#dropOldest`, `#dropNewest`) ";
+    note = n1 ++ "or remove `@nonblocking`";
+    d4.push(diag_with_note(diag_error(E_PORT_CONTRACT, port.span, msg), note))
+  } else { d4 }
+}
+
+/// Validates that `retry(...)` or `hedge(...)` may attach to [port], rejecting `#raw` sinks.
+check_retry_or_hedge_allowed(port: PortSpec, op_span: Span, interner: StringInterner) -> #ok | #err(DiagDoc) {
+  if commit_allows_retry_or_hedge(port.commit_strength) { #ok } else {
+    pname = match interner_resolve(interner, port.name) { #none -> "port", s -> s };
+    p1 = "`retry`/`hedge` refused on `#raw` port `" ++ pname ++ "` (`#contractMismatch`): ";
+    msg = p1 ++ "only `#transactional` or `#idempotent` ports are retry-safe";
+    n1 = "declare `#transactional` or `#idempotent(key)` commit strength ";
+    note = n1 ++ "before attaching `retry` or `hedge`";
+    d1 = diag_error(E_PORT_CONTRACT, op_span, msg);
+    d2 = diag_with_secondary_label(d1, port.span, "port `" ++ pname ++ "` has commit strength `#raw`");
+    #err(diag_with_note(d2, note))
+  }
+}
+
+/// Inputs for checking unread failing push acknowledgments (`design/03-06 §6.1`).
+struct PushAckCheck {
+  port: PortSpec,
+  ack_is_read: bool,
+  handled_atoms: [SymId],
+  declared_return_atoms: [SymId],
+  push_span: Span,
+}
+
+/// Returns `true` iff [sym] appears in [list].
+local sym_in_list(list: [SymId], sym: SymId) -> bool = loop i {
+  initial .found = false;
+  while i < list.len && !found;
+  cur = list[i] else #outOfBounds -> SymId(raw: -1);
+  if cur.raw == sym.raw {
+    found' = true;
+  };
+}.found;
+
+/// Computes possible failing ack atoms of `out <- v` and verifies unread failing ack bubbling.
+check_push_ack_bubbling(check: PushAckCheck, interner: StringInterner) -> (
+  StringInterner,
+  #ok([SymId]) | #err(DiagDoc),
+) {
+  (it1, io_sym) = interner_intern(interner, "ioError");
+  p0: [SymId] = [io_sym];
+  r1 = if check.port.has_timeout {
+    (it2, to_sym) = interner_intern(it1, "timeout");
+    (it2, p0.push(to_sym))
+  } else { (it1, p0) };
+  r2 = if port_spec_effective_overflow(check.port) is #full {
+    (it3, full_sym) = interner_intern(r1[0], "full");
+    (it3, r1[1].push(full_sym))
+  } else { r1 };
+  it_out = r2[0];
+  possible = r2[1];
+  if check.ack_is_read { (it_out, #ok(possible)) } else if check.port.failure_action is #abortWave {
+    (it_out, #ok([]))
+  } else {
+    unhandled = loop i {
+      initial .acc: [SymId] = [];
+      while i < possible.len;
+      a = possible[i] else #outOfBounds -> SymId(raw: 0);
+      if !sym_in_list(check.handled_atoms, a) && !sym_in_list(check.declared_return_atoms, a) {
+        acc' = acc.push(a);
+      };
+    }.acc;
+    if unhandled.len == 0 { (it_out, #ok([])) } else {
+      pname = match interner_resolve(it_out, check.port.name) { #none -> "port", s -> s };
+      joined = loop i {
+        initial .s = "";
+        while i < unhandled.len;
+        a = unhandled[i] else #outOfBounds -> SymId(raw: 0);
+        aname = match interner_resolve(it_out, a) { #none -> "error", x -> x };
+        tok = "#" ++ aname;
+        s' = if i == 0 then tok else s ++ " | " ++ tok;
+      }.s;
+      ins_end = span_new(check.push_span.file, check.push_span.end, check.push_span.end);
+      bind_start = span_new(check.push_span.file, check.push_span.start, check.push_span.start);
+      msg = "unread failing push acknowledgment on port `" ++ pname ++ "` may bubble " ++ joined;
+      n1 = "bind the acknowledgment (`ack = port <- v`), handle it with `else`, ";
+      note = n1 ++ "declare it in the return union, or configure `with failure(#abortWave)`";
+      rep1 = repair_with_safety(
+        repair_single(
+          ins_end,
+          " else (" ++ joined ++ ") -> #ok",
+          "handle unread push failure " ++ joined ++ " with `else`",
+        ),
+        #localControlOrFallback,
+      );
+      rep2 = repair_with_safety(
+        repair_single(bind_start, "ack = ", "bind push acknowledgment to `ack`"),
+        #localControlOrFallback,
+      );
+      d1 = diag_error("E_UNHANDLED_FAILURE", check.push_span, msg);
+      d2 = diag_with_secondary_label(d1, check.port.span, "port `" ++ pname ++ "` declared here");
+      d3 = diag_with_note(d2, note);
+      d4 = diag_with_repair(diag_with_repair(d3, rep1), rep2);
+      (it_out, #err(d4))
+    }
+  }
+}

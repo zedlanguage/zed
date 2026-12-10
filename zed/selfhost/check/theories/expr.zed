@@ -1,0 +1,379 @@
+//! Expression, value, path, and rewrite-direction types for algebraic theory laws and `#chain` derivations.
+//!
+//! Mirrors: crates/zed-check/src/theories/expr.rs
+
+import intern.interner.{SymId};
+
+/// Unary operator in theory laws and `#chain` derivations.
+///
+/// ## Variants
+/// - [#neg]: Exact integer or algebraic negation `-x`.
+/// - [#not]: Boolean negation `!b`.
+/// - [#abs]: Exact absolute value `|x|`.
+type TheoryUnOp = #neg | #not | #abs;
+
+/// Binary operator in theory laws and `#chain` derivations.
+///
+/// ## Variants
+/// - [#add]: Addition `a + b`.
+/// - [#sub]: Subtraction `a - b`.
+/// - [#mul]: Multiplication `a * b`.
+/// - [#divEuclid]: Euclidean integer quotient `a div b`.
+/// - [#modEuclid]: Euclidean integer remainder `a mod b`.
+/// - [#eq]: Structural equality `a == b`.
+/// - [#ne]: Structural inequality `a != b`.
+/// - [#lt]: Strict less-than `a < b`.
+/// - [#le]: Less-than-or-equal `a <= b`.
+/// - [#gt]: Strict greater-than `a > b`.
+/// - [#ge]: Greater-than-or-equal `a >= b`.
+/// - [#and]: Short-circuit conjunction `a && b`.
+/// - [#or]: Short-circuit disjunction `a || b`.
+/// - [#implies]: Short-circuit implication `a => b`.
+type TheoryBinOp = #add
+  | #sub
+  | #mul
+  | #divEuclid
+  | #modEuclid
+  | #eq
+  | #ne
+  | #lt
+  | #le
+  | #gt
+  | #ge
+  | #and
+  | #or
+  | #implies;
+
+/// Ground value carried inside `#val` of [TheoryExpr].
+///
+/// ## Variants
+/// - [#bool]: Boolean literal.
+/// - [#int]: Exact arbitrary-precision integer.
+/// - [#atom]: Interned atom tag.
+/// - [#tuple]: Finite product tuple of ground values.
+type TheoryVal = #bool(bool) | #int(int) | #atom(SymId) | #tuple([TheoryVal]);
+
+/// Payload of `#unary` in [TheoryExpr].
+///
+/// ## Fields
+/// - [op]: Unary operator.
+/// - [arg]: Operand expression.
+struct TheoryUnary { op: TheoryUnOp, arg: TheoryExpr }
+
+/// Payload of `#binary` in [TheoryExpr].
+///
+/// ## Fields
+/// - [op]: Binary operator.
+/// - [lhs]: Left operand expression.
+/// - [rhs]: Right operand expression.
+struct TheoryBinary { op: TheoryBinOp, lhs: TheoryExpr, rhs: TheoryExpr }
+
+/// Payload of `#ifExpr` in [TheoryExpr].
+///
+/// ## Fields
+/// - [cond]: Boolean condition expression.
+/// - [then_branch]: True branch expression.
+/// - [else_branch]: False branch expression.
+struct TheoryIf { cond: TheoryExpr, then_branch: TheoryExpr, else_branch: TheoryExpr }
+
+/// Payload of `#call` in [TheoryExpr].
+///
+/// ## Fields
+/// - [func]: Operation or function symbol.
+/// - [args]: Indexed argument expressions.
+struct TheoryCall { func: SymId, args: [TheoryExpr] }
+
+/// Payload of `#letExpr` in [TheoryExpr].
+///
+/// ## Fields
+/// - [name]: Bound variable symbol.
+/// - [value]: Initializer expression.
+/// - [body]: Body expression where [name] is in scope.
+struct TheoryLet { name: SymId, value: TheoryExpr, body: TheoryExpr }
+
+/// Expression AST for algebraic theory laws, partial-op guards, and `#chain` claims.
+///
+/// ## Variants
+/// - [#val]: Ground literal value ([TheoryVal]).
+/// - [#var]: Variable reference ([SymId]).
+/// - [#unary]: Unary operation ([TheoryUnary]).
+/// - [#binary]: Binary operation ([TheoryBinary]).
+/// - [#ifExpr]: Conditional expression ([TheoryIf]).
+/// - [#tuple]: Tuple constructor.
+/// - [#call]: Operation or function application ([TheoryCall]).
+/// - [#letExpr]: Scoped local binding ([TheoryLet]).
+type TheoryExpr = #val(TheoryVal)
+  | #var(SymId)
+  | #unary(TheoryUnary)
+  | #binary(TheoryBinary)
+  | #ifExpr(TheoryIf)
+  | #tuple([TheoryExpr])
+  | #call(TheoryCall)
+  | #letExpr(TheoryLet);
+
+/// One structural navigation step into a [TheoryExpr] for `#rewrite`.
+///
+/// ## Variants
+/// - [#unaryArg]: Descend into unary argument.
+/// - [#binaryLhs]: Descend into binary LHS.
+/// - [#binaryRhs]: Descend into binary RHS.
+/// - [#ifCond]: Descend into `if` condition.
+/// - [#ifThen]: Descend into `if` then-branch.
+/// - [#ifElse]: Descend into `if` else-branch.
+/// - [#tupleElem]: Descend into tuple element at index.
+/// - [#callArg]: Descend into call argument at index.
+/// - [#letValue]: Descend into `let` value.
+/// - [#letBody]: Descend into `let` body.
+type TheoryPathStep = #unaryArg
+  | #binaryLhs
+  | #binaryRhs
+  | #ifCond
+  | #ifThen
+  | #ifElse
+  | #tupleElem(int)
+  | #callArg(int)
+  | #letValue
+  | #letBody;
+
+/// Ordered sequence of navigation steps from an expression root to a subterm.
+///
+/// ## Fields
+/// - [steps]: Path steps from root to target subexpression.
+struct TheoryPath { steps: [TheoryPathStep] }
+
+/// Direction in which an equational law `lhs == rhs` is applied.
+///
+/// ## Variants
+/// - [#leftToRight]: Replace `lhs` with `rhs`.
+/// - [#rightToLeft]: Replace `rhs` with `lhs`.
+type TheoryRewriteDir = #leftToRight | #rightToLeft;
+
+/// Creates an empty [TheoryPath] addressing the root expression.
+///
+/// ## Returns
+/// Empty [TheoryPath].
+theory_path_empty() -> TheoryPath = TheoryPath(steps: []);
+
+/// Constructs a boolean literal expression.
+///
+/// ## Params
+/// - [value]: Boolean truth value.
+///
+/// ## Returns
+/// `#val(#bool(value))`.
+theory_bool_lit(value: bool) -> TheoryExpr = #val(#bool(value));
+
+/// Constructs an exact integer literal expression.
+///
+/// ## Params
+/// - [value]: Exact integer value.
+///
+/// ## Returns
+/// `#val(#int(value))`.
+theory_int_lit(value: int) -> TheoryExpr = #val(#int(value));
+
+/// Constructs an atom literal expression.
+///
+/// ## Params
+/// - [atom]: Interned atom symbol.
+///
+/// ## Returns
+/// `#val(#atom(atom))`.
+theory_atom_lit(atom: SymId) -> TheoryExpr = #val(#atom(atom));
+
+/// Constructs a variable reference expression.
+///
+/// ## Params
+/// - [sym]: Variable symbol.
+///
+/// ## Returns
+/// `#var(sym)`.
+theory_var(sym: SymId) -> TheoryExpr = #var(sym);
+
+/// Constructs a unary expression.
+///
+/// ## Params
+/// - [op]: Unary operator.
+/// - [arg]: Operand expression.
+///
+/// ## Returns
+/// `#unary(TheoryUnary(op:, arg:))`.
+theory_unary(op: TheoryUnOp, arg: TheoryExpr) -> TheoryExpr = #unary(TheoryUnary(op:, arg:));
+
+/// Constructs a binary expression.
+///
+/// ## Params
+/// - [op]: Binary operator.
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+///
+/// ## Returns
+/// `#binary(TheoryBinary(op:, lhs:, rhs:))`.
+theory_binary(op: TheoryBinOp, lhs: TheoryExpr, rhs: TheoryExpr) -> TheoryExpr = #binary(
+  TheoryBinary(op:, lhs:, rhs:),
+);
+
+/// Constructs `lhs == rhs`.
+///
+/// ## Params
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+///
+/// ## Returns
+/// Equality expression `lhs == rhs`.
+theory_eq(lhs: TheoryExpr, rhs: TheoryExpr) -> TheoryExpr = theory_binary(#eq, lhs, rhs);
+
+/// Constructs `lhs != rhs`.
+///
+/// ## Params
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+///
+/// ## Returns
+/// Inequality expression `lhs != rhs`.
+theory_ne(lhs: TheoryExpr, rhs: TheoryExpr) -> TheoryExpr = theory_binary(#ne, lhs, rhs);
+
+/// Constructs `lhs => rhs`.
+///
+/// ## Params
+/// - [lhs]: Antecedent expression.
+/// - [rhs]: Consequent expression.
+///
+/// ## Returns
+/// Implication expression `lhs => rhs`.
+theory_implies(lhs: TheoryExpr, rhs: TheoryExpr) -> TheoryExpr = theory_binary(#implies, lhs, rhs);
+
+/// Constructs `func(args...)`.
+///
+/// ## Params
+/// - [func]: Operation or function symbol.
+/// - [args]: Argument expressions.
+///
+/// ## Returns
+/// `#call(TheoryCall(func:, args:))`.
+theory_call(func: SymId, args: [TheoryExpr]) -> TheoryExpr = #call(TheoryCall(func:, args:));
+
+/// Maps a [TheoryUnOp] to its canonical tag integer `0..=2`.
+///
+/// ## Params
+/// - [op]: Unary operator.
+///
+/// ## Returns
+/// Integer tag in `0..=2`.
+theory_unop_tag(op: TheoryUnOp) -> int = match op { #neg -> 0, #not -> 1, #abs -> 2 };
+
+/// Maps a [TheoryBinOp] to its canonical tag integer `0..=13`.
+///
+/// ## Params
+/// - [op]: Binary operator.
+///
+/// ## Returns
+/// Integer tag in `0..=13`.
+theory_binop_tag(op: TheoryBinOp) -> int = match op {
+  #add -> 0,
+  #sub -> 1,
+  #mul -> 2,
+  #divEuclid -> 3,
+  #modEuclid -> 4,
+  #eq -> 5,
+  #ne -> 6,
+  #lt -> 7,
+  #le -> 8,
+  #gt -> 9,
+  #ge -> 10,
+  #and -> 11,
+  #or -> 12,
+  #implies -> 13,
+};
+
+/// Pushes [xs] onto [stack] in reverse order so LIFO pops visit left-to-right.
+///
+/// ## Params
+/// - [stack]: Active worklist stack.
+/// - [xs]: Child expressions to schedule.
+///
+/// ## Returns
+/// Extended worklist stack.
+local push_exprs_rev(stack: [TheoryExpr], xs: [TheoryExpr]) -> [TheoryExpr] = loop {
+  initial i = xs.len - 1;
+  initial .acc = stack;
+  while i >= 0;
+  acc' = acc.push(xs[i] else #outOfBounds -> theory_bool_lit(false));
+  i' = i - 1;
+}.acc;
+
+/// Counts total nodes in [expr] strictly iteratively.
+///
+/// ## Params
+/// - [expr]: Root expression.
+///
+/// ## Returns
+/// Total node count `>= 1`.
+expr_node_count(expr: TheoryExpr) -> int = loop {
+  initial stack: [TheoryExpr] = [expr];
+  initial .count = 0;
+  while stack.len > 0;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, node) -> {
+      count' = count + 1;
+      stack' = match node {
+        #val(_) -> rest,
+        #var(_) -> rest,
+        #unary(u) -> rest.push(u.arg),
+        #binary(b) -> rest.push(b.rhs).push(b.lhs),
+        #ifExpr(ie) -> rest.push(ie.else_branch).push(ie.then_branch).push(ie.cond),
+        #tuple(xs) -> push_exprs_rev(rest, xs),
+        #call(c) -> push_exprs_rev(rest, c.args),
+        #letExpr(lt) -> rest.push(lt.body).push(lt.value),
+      };
+    },
+  };
+}.count;
+
+/// Returns the leading operation or function symbol of [expr] for `O(1)` proof-hole indexing.
+///
+/// ## Params
+/// - [expr]: Root expression or law conclusion.
+///
+/// ## Returns
+/// Leading [SymId], or `#none` when no call head is present.
+leading_symbol(expr: TheoryExpr) -> SymId | #none = loop {
+  initial cur = expr;
+  initial .found: SymId | #none = #none;
+  initial done = false;
+  while !done;
+  match cur {
+    #call(c) -> {
+      found' = c.func;
+      done' = true;
+    },
+    #binary(b) -> if b.op is #eq || b.op is #implies {
+      match b.lhs {
+        #call(lc) -> {
+          found' = lc.func;
+          done' = true;
+        },
+        _ -> match b.rhs {
+          #call(rc) -> {
+            found' = rc.func;
+            done' = true;
+          },
+          _ -> {
+            cur' = b.lhs;
+          },
+        },
+      };
+    } else {
+      done' = true;
+    },
+    #unary(u) -> {
+      cur' = u.arg;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.found;

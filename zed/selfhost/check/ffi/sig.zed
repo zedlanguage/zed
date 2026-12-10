@@ -1,0 +1,360 @@
+//! Typed `@foreign` and `@export("c")` signature verification (`#lost`, `held`, `@cryptosafe`, BLAKE3).
+//!
+//! Mirrors: crates/zed-check/src/ffi/sig.rs
+
+import check.ffi.diag.{FfiDetailInfo, FfiMissingLostInfo, FfiSecretLeakInfo, FfiUnrepInfo, FfiViolation};
+
+import check.ffi.model.{
+  FFI_SIG_HASH_DOMAIN,
+  FfiExportMode,
+  FfiOwnershipFacet,
+  FfiSigSpec,
+  ffi_export_mode_tag,
+  ffi_target_ptr_align,
+  ffi_target_ptr_size,
+  ffi_target_tag,
+};
+
+import check.ffi.represent.{check_type_c_representable};
+
+import check.ffi.represent_agg.{CReprSummary, c_repr_kind_hash_into, is_pow2};
+
+import diag.text_util.{diag_int_dec};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
+
+import span.types.{Span};
+
+import types.arena.{ty_arena_get};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{atom_tags, without_atoms};
+
+/// Verified FFI signature summary emitted by [verify_ffi_signature].
+struct VerifiedFfiSig { name: SymId, param_reprs: [CReprSummary], ret_repr: CReprSummary, sig_digest: Digest }
+
+/// Resolves [sym] in [it], falling back to [def].
+local res_sym(it: StringInterner, sym: SymId, def: Utf8String) -> Utf8String = match interner_resolve(
+  it,
+  sym,
+) {
+  #none -> def,
+  s -> s,
+};
+
+/// Hashes an [FfiOwnershipFacet] into [h].
+local hash_ownership_facet(h: Hasher, facet: FfiOwnershipFacet, it: StringInterner) -> Hasher = match facet {
+  #none -> h.write_tag(1),
+  #release(s) -> h.write_tag(2).write_str(res_sym(it, s, "_")),
+  #keeps(xs) -> loop i {
+    initial .cur = h.write_tag(3).write_u64(xs.len);
+    while i < xs.len;
+    cur' = cur.write_str(res_sym(it, xs[i] else #outOfBounds -> SymId(raw: 0), "_"));
+  }.cur,
+  #consumes -> h.write_tag(4),
+  #consumesUnless(s) -> h.write_tag(5).write_str(res_sym(it, s, "_")),
+  #borrowed -> h.write_tag(6),
+  #transfer(s) -> h.write_tag(7).write_str(res_sym(it, s, "_")),
+  #heldBy(hb) -> h.write_tag(8).write_str(res_sym(it, hb.holder, "_")).write_u32(hb.aligned),
+  #handedBack -> h.write_tag(9),
+  #dropsHeld -> h.write_tag(10),
+};
+
+/// Computes canonical BLAKE3 signature digest matching Rust `compute_sig_digest` bit-for-bit.
+local compute_sig_digest(
+  sig: FfiSigSpec,
+  param_reprs: [CReprSummary],
+  ret_repr: CReprSummary,
+  it: StringInterner,
+) -> Digest {
+  h0 = hasher_new(#type)
+    .write_str(FFI_SIG_HASH_DOMAIN)
+    .write_u8(ffi_target_tag(sig.target))
+    .write_str(res_sym(it, sig.name, "_"));
+  h1 = match sig.direction {
+    #foreignImport(fi) -> h0
+      .write_tag(1)
+      .write_str(fi.library)
+      .write_str(fi.symbol)
+      .write_bool(fi.commutes_all)
+      .write_bool(fi.isolated),
+    #cExport(ce) -> h0.write_tag(2).write_str(ce.export_name).write_u8(ffi_export_mode_tag(ce.mode)),
+  };
+  h2 = hash_ownership_facet(
+    c_repr_kind_hash_into(ret_repr.kind, h1)
+      .write_u64(ret_repr.size)
+      .write_u64(ret_repr.align)
+      .write_bool(sig.ret.is_handle),
+    sig.ret.ownership,
+    it,
+  ).write_u64(param_reprs.len);
+  h3 = loop i {
+    initial .h = h2;
+    while i < param_reprs.len;
+    match sig.params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> match param_reprs[i] {
+        #outOfBounds -> {
+          break;
+        },
+        r -> {
+          ha = c_repr_kind_hash_into(r.kind, h.write_str(res_sym(it, p.name, "_")))
+            .write_u64(r.size)
+            .write_u64(r.align)
+            .write_bool(p.is_handle)
+            .write_bool(p.is_callback);
+          h' = hash_ownership_facet(ha, p.ownership, it);
+        },
+      },
+    };
+  }.h;
+  h3.finish
+}
+
+/// Removes a single bare atom [target_atom] from [tid] inside [arena].
+local strip_single_atom(arena: TypeArena, tid: TypeId, target_atom: SymId) -> (TypeArena, TypeId) {
+  match ty_arena_get(arena, tid) {
+    #atom(s) -> if s == target_atom.raw then (arena, arena.never) else (arena, tid),
+    #union(members) -> {
+      kept = loop i {
+        initial .acc: [TypeId] = [];
+        while i < members.len;
+        m = members[i] else #outOfBounds -> arena.never;
+        drop_it = match ty_arena_get(arena, m) { #atom(s) -> s == target_atom.raw, _ -> false };
+        if !drop_it {
+          acc' = acc.push(m);
+        };
+      }.acc;
+      if kept.len == 0 { (arena, arena.never) } else if kept.len == 1 {
+        (arena, kept[0] else #outOfBounds -> arena.never)
+      } else {
+        u = ty_union(arena, kept);
+        (u.arena, u.id)
+      }
+    },
+    _ -> (arena, tid),
+  }
+}
+
+/// Checks parameters of [sig], returning `(param_reprs, updated_violations)`.
+local verify_sig_params(
+  sig: FfiSigSpec,
+  fn_name: Utf8String,
+  export_mode: FfiExportMode,
+  is_foreign: bool,
+  arena: TypeArena,
+  it: StringInterner,
+  violations: [FfiViolation],
+) -> ([CReprSummary], [FfiViolation]) {
+  pnames = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < sig.params.len;
+    m' = match sig.params[i] { #outOfBounds -> m, p -> m.set(p.name.raw, true) };
+  }.m;
+  res = loop i {
+    initial .reprs: [CReprSummary] = [];
+    initial .vs = violations;
+    while i < sig.params.len;
+    match sig.params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        pname = res_sym(it, p.name, "arg");
+        vs1: [FfiViolation] = if is_foreign && p.is_secret && !p.declassified {
+          p1 = "`#secret` parameter `" ++ pname ++ "` cannot cross `@foreign` call `" ++ fn_name;
+          sl = FfiSecretLeakInfo(
+            span: p.span,
+            detail: p1 ++ "` without explicit `@declassify`",
+            repair_snippet: "@declassify(" ++ pname ++ ")",
+          );
+          vs.push(#secretLeak(sl))
+        } else { vs };
+        p_ctx = "parameter `" ++ pname ++ "` of `" ++ fn_name ++ "`";
+        rep_res = if p.is_handle {
+          #ok(
+            CReprSummary(
+              kind: #closedStruct,
+              size: ffi_target_ptr_size(sig.target),
+              align: ffi_target_ptr_align(sig.target),
+            ),
+          )
+        } else { check_type_c_representable(arena, p.ty, sig.target, export_mode, false, p_ctx, p.span) };
+        match rep_res {
+          #err(v) -> {
+            vs' = vs1.push(v);
+          },
+          #ok(r) -> {
+            reprs' = reprs.push(r);
+            vs' = match p.ownership {
+              #heldBy(hb) -> {
+                v_a: [FfiViolation] = if !is_pow2(hb.aligned) || hb.aligned < r.align {
+                  p1 = "`with held(aligned: " ++ diag_int_dec(hb.aligned) ++ ")` on " ++ p_ctx;
+                  det = p1 ++ " must be a power of two >= `" ++ diag_int_dec(r.align) ++ "`";
+                  vs1.push(#alignmentMismatch(FfiDetailInfo(span: p.span, detail: det)))
+                } else { vs1 };
+                if !pnames.contains(hb.holder.raw) {
+                  hn = res_sym(it, hb.holder, "holder");
+                  p1 = "`with held(by: " ++ hn ++ ")` on " ++ p_ctx;
+                  det = p1 ++ " references unknown parameter `" ++ hn ++ "`";
+                  v_a.push(#invalidAttr(FfiDetailInfo(span: p.span, detail: det)))
+                } else { v_a }
+              },
+              _ -> vs1,
+            };
+          },
+        };
+      },
+    };
+  };
+  (res.reprs, res.vs)
+}
+
+/// Checks return-type secret leak and `#lost` presence requirements.
+local check_return_secret_and_lost(
+  sig: FfiSigSpec,
+  fn_name: Utf8String,
+  lost_sym: SymId,
+  is_foreign: bool,
+  isolated: bool,
+  arena: TypeArena,
+  violations: [FfiViolation],
+) -> (bool, [int], [FfiViolation]) {
+  vs1: [FfiViolation] = if !is_foreign && sig.ret.is_secret && !sig.ret.declassified {
+    p1 = "`@export(\"c\")` function `" ++ fn_name ++ "` cannot return `#secret` data ";
+    sl = FfiSecretLeakInfo(
+      span: sig.ret.span,
+      detail: p1 ++ "without explicit `@declassify`",
+      repair_snippet: "@declassify(result)",
+    );
+    violations.push(#secretLeak(sl))
+  } else { violations };
+  ret_atoms = atom_tags(arena, sig.ret.ty);
+  has_lost = loop i {
+    initial .found = false;
+    while i < ret_atoms.len && !found;
+    if (ret_atoms[i] else #outOfBounds -> -1) == lost_sym.raw {
+      found' = true;
+    };
+  }.found;
+  any_param_hc = loop i {
+    initial .found = false;
+    while i < sig.params.len && !found;
+    found' = match sig.params[i] {
+      #outOfBounds -> found,
+      p -> if p.is_handle || p.is_callback then true else found,
+    };
+  }.found;
+  needs_lost = is_foreign && (isolated || sig.ret.is_handle || any_param_hc);
+  vs2 = if needs_lost && !has_lost {
+    reason = if isolated { "library is declared `isolate: true`" } else {
+      "signature receives or returns a foreign handle or callback"
+    };
+    vs1.push(#missingLostAtom(FfiMissingLostInfo(span: sig.ret.span, fn_name:, reason:)))
+  } else { vs1 };
+  (has_lost, ret_atoms, vs2)
+}
+
+/// Verifies the return specification of [sig], returning `(updated_arena, ret_repr, updated_violations)`.
+local verify_sig_return(
+  sig: FfiSigSpec,
+  fn_name: Utf8String,
+  lost_sym: SymId,
+  export_mode: FfiExportMode,
+  is_foreign: bool,
+  isolated: bool,
+  arena: TypeArena,
+  violations: [FfiViolation],
+) -> (TypeArena, CReprSummary, [FfiViolation]) {
+  def_void = CReprSummary(kind: #void, size: 0, align: 1);
+  chk = check_return_secret_and_lost(sig, fn_name, lost_sym, is_foreign, isolated, arena, violations);
+  has_lost = chk[0];
+  ret_atoms = chk[1];
+  vs2 = chk[2];
+  if !is_foreign && ret_atoms.len > 0 && export_mode is #rawCAbi {
+    wa = without_atoms(arena, sig.ret.ty);
+    if wa.id.raw != wa.arena.never.raw {
+      r1 = "unhandled failure atom(s) in raw C ABI return union; ";
+      u = FfiUnrepInfo(
+        span: sig.ret.span,
+        context: "return type of `@export(\"c\")` `" ++ fn_name ++ "`",
+        reason: r1 ++ "handle with `else` or export via `--c-library`",
+        repair_snippet: #none,
+        repair_label: #none,
+      );
+      (wa.arena, def_void, vs2.push(#unrepresentableType(u)))
+    } else { (wa.arena, CReprSummary(kind: #cEnum, size: 4, align: 4), vs2) }
+  } else if sig.ret.is_handle {
+    h_sum = CReprSummary(
+      kind: #closedStruct,
+      size: ffi_target_ptr_size(sig.target),
+      align: ffi_target_ptr_align(sig.target),
+    );
+    (arena, h_sum, vs2)
+  } else {
+    stripped = if is_foreign && has_lost { strip_single_atom(arena, sig.ret.ty, lost_sym) } else {
+      (arena, sig.ret.ty)
+    };
+    a1 = stripped[0];
+    chk_ty = stripped[1];
+    if is_foreign && has_lost && chk_ty.raw == a1.never.raw {
+      (a1, CReprSummary(kind: #cEnum, size: 4, align: 4), vs2)
+    } else if ty_arena_get(a1, chk_ty) is #unit { (a1, def_void, vs2) } else {
+      rctx = "return type of `" ++ fn_name ++ "`";
+      match check_type_c_representable(a1, chk_ty, sig.target, export_mode, true, rctx, sig.ret.span) {
+        #ok(s) -> (a1, s, vs2),
+        #err(v) -> (a1, def_void, vs2.push(v)),
+      }
+    }
+  }
+}
+
+/// Verifies a full `@foreign` or `@export("c")` signature specification.
+verify_ffi_signature(sig: FfiSigSpec, arena: TypeArena, interner: StringInterner) -> (
+  TypeArena,
+  StringInterner,
+  #ok(VerifiedFfiSig) | #err([FfiViolation]),
+) {
+  fn_name = res_sym(interner, sig.name, "fn");
+  (it1, lost_sym) = interner_intern(interner, "lost");
+  dir_info = match sig.direction {
+    #foreignImport(fi) -> {
+      vs0: [FfiViolation] = if fi.library == "" || fi.symbol == "" {
+        det = "`@foreign` on `" ++ fn_name ++ "` requires non-empty library and symbol names";
+        [#invalidAttr(FfiDetailInfo(span: sig.span, detail: det))]
+      } else { [] };
+      (#rawCAbi, true, fi.commutes_all, fi.isolated, vs0)
+    },
+    #cExport(ce) -> {
+      vs0: [FfiViolation] = if ce.export_name == "" {
+        det = "`@export(\"c\")` on `" ++ fn_name ++ "` requires a non-empty C symbol name";
+        [#invalidAttr(FfiDetailInfo(span: sig.span, detail: det))]
+      } else { [] };
+      (ce.mode, false, false, false, vs0)
+    },
+  };
+  export_mode = dir_info[0];
+  is_foreign = dir_info[1];
+  commutes_all = dir_info[2];
+  isolated = dir_info[3];
+  vs1 = if is_foreign && sig.in_cryptosafe_scope && !commutes_all {
+    p1 = "non-pure `@foreign` call `" ++ fn_name;
+    det = p1 ++ "` is forbidden inside a `@cryptosafe` constant-time scope";
+    dir_info[4].push(#secretLeak(FfiSecretLeakInfo(span: sig.span, detail: det, repair_snippet: #none)))
+  } else { dir_info[4] };
+  pr = verify_sig_params(sig, fn_name, export_mode, is_foreign, arena, it1, vs1);
+  rr = verify_sig_return(sig, fn_name, lost_sym, export_mode, is_foreign, isolated, arena, pr[1]);
+  if rr[2].len > 0 { (rr[0], it1, #err(rr[2])) } else {
+    dig = compute_sig_digest(sig, pr[0], rr[1], it1);
+    (rr[0], it1, #ok(VerifiedFfiSig(name: sig.name, param_reprs: pr[0], ret_repr: rr[1], sig_digest: dig)))
+  }
+}

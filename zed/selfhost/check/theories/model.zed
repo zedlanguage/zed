@@ -1,0 +1,432 @@
+//! Core data types, evidence grades, partial-operation arrows, models, and interface-pinned cache keys.
+//!
+//! Mirrors: crates/zed-check/src/theories/model.rs
+
+import check.theories.expr.{TheoryExpr, theory_implies};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeId};
+
+/// Framed `Domain::Cert` BLAKE3 tag for model conformance cache keys.
+MODEL_CONFORMANCE_KEY_TAG = "zed.check.theories.model_cache_key.v1";
+
+/// Dense handle identifying a registered algebraic theory in `TheoryRegistry`.
+///
+/// ## Fields
+/// - [raw]: Zero-based dense theory index.
+struct TheoryId { raw: int }
+
+/// Constructs a [TheoryId] from raw index [raw].
+///
+/// ## Params
+/// - [raw]: Zero-based theory index.
+///
+/// ## Returns
+/// Wrapped [TheoryId].
+theory_id(raw: int) -> TheoryId = TheoryId(raw:);
+
+/// Evidence grade in the obligation lattice (`design/04-01 §7.2`, `design/04-06 §2.1`).
+///
+/// ## Variants
+/// - [#unknown]: No evidence achieved.
+/// - [#obligated]: Property-tested obligation (below proof grade).
+/// - [#bounded]: Bounded model check (below proof grade).
+/// - [#assumed]: Explicit `@assume` waiver (never licenses model conformance or rewrites).
+/// - [#checkedExhaustive]: Exhaustively checked over a finite domain (proof grade).
+/// - [#proved]: Mechanically proved over an infinite domain (proof grade).
+/// - [#axiom]: Language-specification axiom (proof grade).
+type TheoryEvidenceGrade = #unknown
+  | #obligated
+  | #bounded
+  | #assumed
+  | #checkedExhaustive
+  | #proved
+  | #axiom;
+
+/// Maps [g] to its lattice ordinal `0..=6` matching Rust `TheoryEvidenceGrade as u8`.
+///
+/// ## Params
+/// - [g]: Evidence grade.
+///
+/// ## Returns
+/// Integer ordinal `0..=6`.
+theory_grade_rank(g: TheoryEvidenceGrade) -> int = match g {
+  #unknown -> 0,
+  #obligated -> 1,
+  #bounded -> 2,
+  #assumed -> 3,
+  #checkedExhaustive -> 4,
+  #proved -> 5,
+  #axiom -> 6,
+};
+
+/// Returns `true` iff [g] reaches proof grade (`#checkedExhaustive`, `#proved`, or `#axiom`).
+///
+/// ## Params
+/// - [g]: Evidence grade.
+///
+/// ## Returns
+/// `true` when [g] is proof grade.
+theory_grade_is_proof_grade(g: TheoryEvidenceGrade) -> bool = match g {
+  #checkedExhaustive -> true,
+  #proved -> true,
+  #axiom -> true,
+  _ -> false,
+};
+
+/// Monotone meet (`min`) of two evidence grades (`design/04-01 §7.2`).
+///
+/// ## Params
+/// - [a]: Left grade.
+/// - [b]: Right grade.
+///
+/// ## Returns
+/// Lower of [a] and [b].
+theory_grade_meet(a: TheoryEvidenceGrade, b: TheoryEvidenceGrade) -> TheoryEvidenceGrade {
+  if theory_grade_rank(a) <= theory_grade_rank(b) then a else b
+}
+
+/// One arrow arm of a (possibly intersection-typed) theory operation signature.
+///
+/// ## Fields
+/// - [param_types]: Parameter types for this arrow arm.
+/// - [guard]: Optional domain guard predicate.
+/// - [ret_type]: Result type for this arrow arm.
+/// - [is_failure_arrow]: `true` when this arm denotes a required failure branch.
+struct ArrowRequirement {
+  param_types: [TypeId],
+  guard: TheoryExpr | #none,
+  ret_type: TypeId,
+  is_failure_arrow: bool,
+}
+
+/// Required operation declared inside an algebraic theory (`interface`).
+///
+/// ## Fields
+/// - [name]: Semantic operation name.
+/// - [arity]: Number of arguments (`0` for constants).
+/// - [arrows]: Intersection arrow requirements satisfied by every model.
+/// - [referenced_ops]: Earlier operations referenced in [arrows].
+/// - [span]: Declaration span.
+struct TheoryOpSpec {
+  name: SymId,
+  arity: int,
+  arrows: [ArrowRequirement],
+  referenced_ops: [SymId],
+  span: Span,
+}
+
+/// Abstract `@erased` specification predicate required inside a theory.
+///
+/// ## Fields
+/// - [name]: Predicate name.
+/// - [arity]: Parameter count.
+/// - [signature_digest]: Canonical BLAKE3 signature digest.
+/// - [span]: Declaration span.
+struct TheoryPredicateSpec { name: SymId, arity: int, signature_digest: Digest, span: Span }
+
+/// Payload of `#identity` in [TheoryLawKind].
+///
+/// ## Fields
+/// - [op]: Binary operation name.
+/// - [identity]: Identity constant name.
+struct LawIdentityInfo { op: SymId, identity: SymId }
+
+/// Payload of `#inverse` in [TheoryLawKind].
+///
+/// ## Fields
+/// - [op]: Binary operation name.
+/// - [inv]: Inverse operation name.
+/// - [identity]: Identity constant name.
+struct LawInverseInfo { op: SymId, inv: SymId, identity: SymId }
+
+/// Payload of `#distributive` in [TheoryLawKind].
+///
+/// ## Fields
+/// - [outer]: Distributing operation name.
+/// - [inner]: Inner operation name.
+struct LawDistributiveInfo { outer: SymId, inner: SymId }
+
+/// Structural classification of an algebraic theory law driving operator notation rules.
+///
+/// ## Variants
+/// - [#associative]: Associativity law on binary operation.
+/// - [#commutative]: Commutativity law on binary operation.
+/// - [#identity]: Identity law ([LawIdentityInfo]).
+/// - [#inverse]: Inverse law ([LawInverseInfo]).
+/// - [#idempotent]: Idempotence law.
+/// - [#distributive]: Distributivity law ([LawDistributiveInfo]).
+/// - [#reflexive]: Reflexivity of a binary relation.
+/// - [#antisymmetric]: Antisymmetry of a binary relation.
+/// - [#transitive]: Transitivity of a binary relation.
+/// - [#total]: Totality of a binary relation.
+/// - [#custom]: General user-written equational or implicational law.
+type TheoryLawKind = #associative(SymId)
+  | #commutative(SymId)
+  | #identity(LawIdentityInfo)
+  | #inverse(LawInverseInfo)
+  | #idempotent(SymId)
+  | #distributive(LawDistributiveInfo)
+  | #reflexive(SymId)
+  | #antisymmetric(SymId)
+  | #transitive(SymId)
+  | #total(SymId)
+  | #custom;
+
+/// Abstract `law` obligation declared inside a theory.
+///
+/// ## Fields
+/// - [name]: Law identifier name.
+/// - [kind]: Structural property classification.
+/// - [binders]: Universally quantified value binders in declaration order.
+/// - [premises]: Curried implication premises.
+/// - [conclusion]: Consequent proposition.
+/// - [span]: Declaration span.
+struct TheoryLaw {
+  name: SymId,
+  kind: TheoryLawKind,
+  binders: [SymId],
+  premises: [TheoryExpr],
+  conclusion: TheoryExpr,
+  span: Span,
+}
+
+/// Reconstructs the curried implication proposition `p_0 => ... => conclusion` for [item].
+///
+/// ## Params
+/// - [item]: Theory law declaration.
+///
+/// ## Returns
+/// Full curried implication expression.
+theory_law_full_prop(item: TheoryLaw) -> TheoryExpr = loop {
+  initial i = item.premises.len - 1;
+  initial .cur = item.conclusion;
+  while i >= 0;
+  p = item.premises[i] else #outOfBounds -> cur;
+  cur' = theory_implies(p, cur);
+  i' = i - 1;
+}.cur;
+
+/// Base theory import clause `import BaseTheory(T)` inside a theory declaration.
+///
+/// ## Fields
+/// - [base]: Imported base theory handle.
+/// - [op_renames]: Optional operation renamings `(base_op, local_op)`.
+/// - [law_renames]: Optional law renamings `(base_law, local_law)`.
+/// - [span]: Import clause span.
+struct TheoryImport {
+  base: TheoryId,
+  op_renames: [(SymId, SymId)],
+  law_renames: [(SymId, SymId)],
+  span: Span,
+}
+
+/// Creates a plain import of [base] with no renamings.
+///
+/// ## Params
+/// - [base]: Imported base theory handle.
+/// - [span]: Import clause span.
+///
+/// ## Returns
+/// Plain [TheoryImport].
+theory_import_plain(base: TheoryId, span: Span) -> TheoryImport = TheoryImport(
+  base:,
+  op_renames: [],
+  law_renames: [],
+  span:,
+);
+
+/// Surface algebraic theory declaration (`interface` with `>= 1` law member).
+///
+/// ## Fields
+/// - [name]: Theory name.
+/// - [type_params]: Carrier/type parameter names.
+/// - [imports]: Imported base theories.
+/// - [ops]: Operations declared directly by this theory.
+/// - [erased_predicates]: `@erased` abstract specification predicates.
+/// - [laws]: Laws declared directly by this theory.
+/// - [span]: Declaration span.
+struct TheoryDecl {
+  name: SymId,
+  type_params: [SymId],
+  imports: [TheoryImport],
+  ops: [TheoryOpSpec],
+  erased_predicates: [TheoryPredicateSpec],
+  laws: [TheoryLaw],
+  span: Span,
+}
+
+/// Flattened, diamond-deduplicated view of a validated algebraic theory.
+///
+/// ## Fields
+/// - [id]: Registered theory handle.
+/// - [name]: Theory name.
+/// - [type_params]: Type parameter names.
+/// - [ops]: All required operations in deterministic order.
+/// - [erased_predicates]: All required `@erased` predicates.
+/// - [laws]: All required laws.
+/// - [op_index]: Map from operation `SymId.raw` to index in [ops].
+/// - [law_index]: Map from law `SymId.raw` to index in [laws].
+/// - [has_commutative_add]: `true` iff `add` has a declared commutativity law.
+/// - [has_commutative_mul]: `true` iff `mul` has a declared commutativity law.
+/// - [has_inv_op]: `true` iff this theory declares an `inv` operation.
+/// - [interface_digest]: Canonical interface-pinned BLAKE3 digest.
+struct ExpandedTheory {
+  id: TheoryId,
+  name: SymId,
+  type_params: [SymId],
+  ops: [TheoryOpSpec],
+  erased_predicates: [TheoryPredicateSpec],
+  laws: [TheoryLaw],
+  op_index: Map(int, int),
+  law_index: Map(int, int),
+  has_commutative_add: bool,
+  has_commutative_mul: bool,
+  has_inv_op: bool,
+  interface_digest: Digest,
+}
+
+/// Refuted carrier axiom payload.
+///
+/// ## Fields
+/// - [property]: Refuted property or law name.
+/// - [witness]: Concrete counterexample witness.
+struct CarrierAxiomRefuted { property: Utf8String, witness: Utf8String }
+
+/// Carrier-level axiom validity status.
+///
+/// ## Variants
+/// - [#valid]: Carrier satisfies all built-in laws.
+/// - [#refuted]: Carrier statically refutes a required property ([CarrierAxiomRefuted]).
+type CarrierAxiomStatus = #valid | #refuted(CarrierAxiomRefuted);
+
+/// Concrete operation implementation provided by a model value.
+///
+/// ## Fields
+/// - [name]: Operation name matching a [TheoryOpSpec].
+/// - [arrows]: Implemented arrow signatures.
+/// - [via_ufcs]: `true` iff satisfied via UFCS.
+/// - [impl_digest]: Private implementation content digest.
+/// - [span]: Definition span.
+struct ModelOpImpl {
+  name: SymId,
+  arrows: [ArrowRequirement],
+  via_ufcs: bool,
+  impl_digest: Digest,
+  span: Span,
+}
+
+/// Discharged law evidence supplied by a concrete model for one theory law.
+///
+/// ## Fields
+/// - [law_name]: Theory law name being discharged.
+/// - [grade]: Achieved evidence grade.
+/// - [waiver_reason]: Optional `@assume` waiver reason.
+/// - [is_refuted]: `true` iff the law was statically refuted.
+/// - [counterexample]: Counterexample witness when refuted.
+/// - [witness_digest]: Content digest of the model-side law proof witness.
+/// - [span]: Proof or binding span.
+struct ModelLawProof {
+  law_name: SymId,
+  grade: TheoryEvidenceGrade,
+  waiver_reason: Utf8String | #none,
+  is_refuted: bool,
+  counterexample: Utf8String | #none,
+  witness_digest: Digest,
+  span: Span,
+}
+
+/// Concrete `@erased` specification predicate provided by a model.
+///
+/// ## Fields
+/// - [name]: Predicate name.
+/// - [is_pure]: `true` when verified pure.
+/// - [span]: Definition span.
+struct ModelErasedPred { name: SymId, is_pure: bool, span: Span }
+
+/// Concrete model value checked for conformance against an algebraic theory.
+///
+/// ## Fields
+/// - [name]: Model name.
+/// - [carrier_ty]: Carrier type handle.
+/// - [carrier_name]: Canonical carrier name.
+/// - [carrier_axioms]: Carrier-level axiom checks.
+/// - [impl_digest]: Private implementation content address.
+/// - [ops]: Concrete operation implementations.
+/// - [erased_preds]: Concrete `@erased` specification predicates.
+/// - [law_proofs]: Law discharge records.
+/// - [span]: Model binding span.
+struct ModelDecl {
+  name: SymId,
+  carrier_ty: TypeId,
+  carrier_name: SymId,
+  carrier_axioms: [CarrierAxiomStatus],
+  impl_digest: Digest,
+  ops: [ModelOpImpl],
+  erased_preds: [ModelErasedPred],
+  law_proofs: [ModelLawProof],
+  span: Span,
+}
+
+/// Model conformance cache key.
+///
+/// ## Fields
+/// - [model_impl_digest]: Model implementation content digest.
+/// - [theory_interface_digest]: Target theory interface-pinned digest.
+/// - [type_args_digest]: Carrier type arguments digest.
+/// - [law_proofs_digest]: Canonical BLAKE3 digest over sorted law-proof records.
+struct ModelConformanceKey {
+  model_impl_digest: Digest,
+  theory_interface_digest: Digest,
+  type_args_digest: Digest,
+  law_proofs_digest: Digest,
+}
+
+/// Computes the canonical `Domain::Cert` BLAKE3 cache key digest for [key].
+///
+/// ## Params
+/// - [key]: Model conformance cache key.
+///
+/// ## Returns
+/// Canonical 32-byte BLAKE3 [Digest].
+model_conformance_key_digest(key: ModelConformanceKey) -> Digest = hasher_new(#cert)
+  .write_str(MODEL_CONFORMANCE_KEY_TAG)
+  .write_digest(key.model_impl_digest)
+  .write_digest(key.theory_interface_digest)
+  .write_digest(key.type_args_digest)
+  .write_digest(key.law_proofs_digest).finish;
+
+/// Interface-pinned boundary key exported to downstream callers (`design/04-06 §4.3(3)`).
+///
+/// ## Fields
+/// - [theory_interface_digest]: Interface-pinned theory signature digest.
+struct CallerProofBoundary { theory_interface_digest: Digest }
+
+/// Conformance check summary returned by model conformance checking.
+///
+/// ## Fields
+/// - [theory]: Checked theory handle.
+/// - [caller_boundary]: Interface-pinned boundary exposed to callers.
+/// - [model_cache_key_digest]: Model-side cache key digest.
+/// - [verified_ops]: Number of operations verified.
+/// - [verified_erased_preds]: Number of `@erased` predicates verified.
+/// - [verified_laws]: Number of theory laws verified at proof grade.
+/// - [min_law_grade]: Minimum proof grade across all verified laws.
+/// - [cache_hit]: `true` iff served from cache.
+struct ConformanceReport {
+  theory: TheoryId,
+  caller_boundary: CallerProofBoundary,
+  model_cache_key_digest: Digest,
+  verified_ops: int,
+  verified_erased_preds: int,
+  verified_laws: int,
+  min_law_grade: TheoryEvidenceGrade,
+  cache_hit: bool,
+}

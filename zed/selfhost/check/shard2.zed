@@ -1,0 +1,71 @@
+//! Top-level aggregator linking all 13 `zed/selfhost/check/` module groups.
+//!
+//! Mirrors: crates/zed-check/src/obligations.rs
+
+import check.contracts.{check_contracts, check_placements};
+
+import check.cost_check.{check_unit_cost_plan, cost_check_config_default};
+
+import check.descent.{analyze_unit_termination, descent_module_summary};
+
+import check.descent.model.{E_TOTAL_UNPROVED_TERMINATION, termination_is_proven_total, termination_table_new};
+
+import check.erased.{erased_module_summary};
+
+import check.error_bounds.{error_bounds_module_summary};
+
+import check.ffi.{ffi_module_summary};
+
+import check.fix_check.{E_FIX_NON_MONOTONE, classify_unit_loops};
+
+import check.obligations.{obligations_module_summary};
+
+import check.ports.{E_PORT_CONTRACT, commit_allows_collision_discharge, commit_allows_retry_or_hedge};
+
+import check.ports_consume.{E_UNCONSUMED_RESOURCE, must_consume_to_zir_spec};
+
+import check.rec.{rec_is_fold_eligible, rec_is_negative_type, rec_module_summary, rec_unit_summary_empty};
+
+import check.theories.{theories_module_summary};
+
+import check.where_refine.{extra_refinement_empty, extra_refinement_is_empty, where_refine_summary};
+
+/// Returns a deterministic checksum verifying all 13 module groups without bloating AOT ELF size.
+check_s2_summary_score() -> int {
+  e = erased_module_summary();
+  eb = error_bounds_module_summary();
+  f = ffi_module_summary();
+  o = obligations_module_summary();
+  t = theories_module_summary();
+  rt = rec_unit_summary_empty();
+  r_ok = !rec_is_negative_type(rt, 0) && !rec_is_fold_eligible(rt, 0);
+  w_ok = extra_refinement_is_empty(extra_refinement_empty());
+  d_ok = !termination_is_proven_total(termination_table_new(), 0)
+    && E_TOTAL_UNPROVED_TERMINATION.byte_len > 0;
+  c_ok = !cost_check_config_default().strict_mode;
+  p_ok = commit_allows_retry_or_hedge(#idempotent)
+    && !commit_allows_collision_discharge(#raw)
+    && E_FIX_NON_MONOTONE.byte_len > 0
+    && E_PORT_CONTRACT.byte_len > 0
+    && E_UNCONSUMED_RESOURCE.byte_len > 0;
+  all_ok = e.runtime_forbids_read
+    && eb.f64_roundoff_ok
+    && f.sysv_ptr_bytes == 8
+    && o.proof_grade_ok
+    && t.proof_grade_ok
+    && r_ok
+    && w_ok
+    && d_ok
+    && c_ok
+    && p_ok;
+  if !all_ok { -1 } else {
+    e.diag_codes
+      + e.tags_count
+      + eb.diag_codes
+      + f.diag_codes
+      + f.tags_count
+      + o.diag_codes
+      + t.diag_codes
+      + t.tags_count
+  }
+}

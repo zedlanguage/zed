@@ -1,0 +1,177 @@
+//! Integer precondition lowering into callable parameter types and `@require(@target(...))` extraction.
+//!
+//! Mirrors: crates/zed-check/src/contracts/require.rs
+
+import check.descent.annots.{parse_int_lexeme};
+
+import check.obligations.model.{E_OBLIGATION_UNPROVED};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.bound.{Bound};
+
+import domains.interval.{Interval, iv_at_least, iv_at_most, iv_closed, iv_meet, iv_singleton, iv_top};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+/// Extracts the single unlabeled predicate expression from [annot], if any.
+require_predicate(annot: Annot) -> ExprId | #none = if annot.args.len != 1 { #none } else {
+  match annot.args[0] { #outOfBounds -> #none, a0 -> if a0.label is #none then a0.value else #none }
+};
+
+/// Returns the target atom requested by a `@require(@target(#gpu))` placement precondition.
+target_requirement(ast: AstArena, it: StringInterner, a: Annot) -> SymId | #none {
+  if match interner_resolve(it, a.name) { "require" -> false, _ -> true } { #none } else {
+    match require_predicate(a) {
+      #none -> #none,
+      pe -> match arena_expr(ast, pe) {
+        #annotated(ae) -> if ae.annots.len != 1 { #none } else {
+          match ae.annots[0] {
+            #outOfBounds -> #none,
+            tgt -> if match interner_resolve(it, tgt.name) { "target" -> tgt.args.len == 0, _ -> false } {
+              match arena_expr(ast, ae.expr) { #atom(at) -> at, _ -> #none }
+            } else { #none },
+          }
+        },
+        _ -> #none,
+      },
+    }
+  }
+}
+
+/// Evaluates simple constant integer expressions (`n`, `-n`, `+n`, `a + b`, `a - b`, `a * b`).
+eval_const_int(ast: AstArena, it: StringInterner, eid: ExprId) -> int | #none = match arena_expr(ast, eid) {
+  #int(sym) -> parse_int_lexeme(match interner_resolve(it, sym) { #none -> "", s -> s }),
+  #unary(u) -> if u.op is #neg { match eval_const_int(ast, it, u.operand) { #none -> #none, v -> -v } } else {
+    #none
+  },
+  #binary(b) -> match eval_const_int(ast, it, b.lhs) {
+    #none -> #none,
+    l -> match eval_const_int(ast, it, b.rhs) {
+      #none -> #none,
+      r -> match b.op { #add -> l + r, #sub -> l - r, #mul -> l * r, _ -> #none },
+    },
+  },
+  _ -> #none,
+};
+
+/// Exact integer domain supplied by a written parameter or member type (`int[lo..=hi]`).
+integer_domain(ast: AstArena, it: StringInterner, ty: TypeId) -> Interval | #none {
+  st = loop {
+    initial .dom = iv_top();
+    initial .cur = ty;
+    initial done = false;
+    while !done;
+    match arena_ty(ast, cur) {
+      #range(r) -> {
+        lo: Bound = match r.low {
+          #none -> #negInf,
+          le -> match eval_const_int(ast, it, le) { #none -> #negInf, v -> #finite(v:) },
+        };
+        hi: Bound = match r.high {
+          #none -> #posInf,
+          he -> match eval_const_int(ast, it, he) {
+            #none -> #posInf,
+            v -> #finite(v: if r.kind is #below then v - 1 else v),
+          },
+        };
+        dom' = iv_meet(dom, iv_closed(lo, hi));
+        cur' = r.base;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  match arena_ty(ast, st.cur) {
+    #name(path) -> if path.len == 1 {
+      nm = match interner_resolve(it, path[0] else #outOfBounds -> SymId(raw: 0)) { #none -> "", s -> s };
+      if nm == "int" then st.dom else #none
+    } else { #none },
+    _ -> #none,
+  }
+}
+
+/// Extracts a single-variable constant comparison bound (`x >= n`, `x > n`, `x <= n`, `x < n`, `x == n`).
+require_bound(ast: AstArena, it: StringInterner, expr: ExprId) -> (SymId, Interval) | #none {
+  match arena_expr(ast, expr) {
+    #binary(b) -> match arena_expr(ast, b.lhs) {
+      #name(nm) -> match eval_const_int(ast, it, b.rhs) {
+        #none -> #none,
+        n -> match b.op {
+          #ge -> (nm, iv_at_least(n)),
+          #gt -> (nm, iv_at_least(n + 1)),
+          #le -> (nm, iv_at_most(n)),
+          #lt -> (nm, iv_at_most(n - 1)),
+          #eq -> (nm, iv_singleton(n)),
+          _ -> #none,
+        },
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  }
+}
+
+/// Validates `@require` preconditions on top-level callables, returning `(refined_bounds, diags)`.
+refine_signatures(ast: AstArena, it: StringInterner, roots: [DeclId]) -> (
+  Map(int, [(SymId, Interval)]),
+  [DiagDoc],
+) {
+  out = loop i {
+    initial .refined: Map(int, [(SymId, Interval)]) = Map();
+    initial .diags: [DiagDoc] = [];
+    while i < roots.len;
+    root = roots[i] else #outOfBounds -> -1;
+    (refined', diags') = match arena_decl(ast, root) {
+      #annotated(ann) -> {
+        st = loop j {
+          initial .rf = refined;
+          initial .ds = diags;
+          while j < ann.annots.len;
+          match ann.annots[j] {
+            #outOfBounds -> {
+              break;
+            },
+            a -> if match interner_resolve(it, a.name) { "require" -> true, _ -> false } {
+              if target_requirement(ast, it, a) is #none {
+                ok = match require_predicate(a) {
+                  #none -> false,
+                  pe -> match arena_expr(ast, pe) {
+                    #bool(b) -> b,
+                    _ -> match require_bound(ast, it, pe) {
+                      #none -> false,
+                      bnd -> {
+                        prev: [(SymId, Interval)] = rf.get(ann.decl) else #notFound -> [];
+                        rf' = rf.set(ann.decl, prev.push(bnd));
+                        true
+                      },
+                    },
+                  },
+                };
+                if !ok {
+                  ds' = ds.push(
+                    diag_error(
+                      E_OBLIGATION_UNPROVED,
+                      a.span,
+                      "cannot establish this precondition as a callable parameter refinement",
+                    ),
+                  );
+                };
+              };
+            },
+          };
+        };
+        (st.rf, st.ds)
+      },
+      _ -> (refined, diags),
+    };
+  };
+  (out.refined, out.diags)
+}

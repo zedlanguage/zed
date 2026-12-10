@@ -1,0 +1,372 @@
+//! Strictly iterative proposition well-formedness validator (`design/04-06 §1.1(1),(5)`).
+//!
+//! Mirrors: crates/zed-check/src/obligations/surface_wf.rs
+
+import check.obligations.surface_poly.{parse_int_sym};
+
+import check.obligations.surface_wf_walk.{WfFrame, push_wf_children, wf_with_id};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_pat};
+
+import syntax.ast.expr_ops.{BinOp, CallArg};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+/// Structural well-formedness violation inside a law/contract proposition.
+type PropIssue = #nonBoolBody(span: Span, detail: Utf8String)
+  | #unhandledFailureAtom(span: Span, atom: Utf8String)
+  | #ensureContainsRefine(span: Span);
+
+/// Resolves [sym] to text or `"_"`.
+local sym_name(it: StringInterner, sym: SymId) -> Utf8String = match interner_resolve(it, sym) {
+  #none -> "_",
+  s -> s,
+};
+
+/// Returns `true` iff [root] is statically known to produce a non-`bool` carrier.
+local is_definitely_non_bool(ast: AstArena, root: ExprId) -> bool {
+  cur = loop {
+    initial .c = root;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, c) {
+      #annotated(ae) -> {
+        c' = ae.expr;
+      },
+      #block(bl) -> if bl.stmts.len == 0 {
+        match bl.tail {
+          #none -> {
+            done' = true;
+          },
+          t -> {
+            c' = t;
+          },
+        }
+      } else {
+        done' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.c;
+  match arena_expr(ast, cur) {
+    #int(_) -> true,
+    #rat(_) -> true,
+    #float(_) -> true,
+    #string(_) -> true,
+    #stringInterp(_) -> true,
+    #array(_) -> true,
+    #tuple(_) -> true,
+    #record(_) -> true,
+    #display(_) -> true,
+    #unary(u) -> u.op is #neg,
+    #binary(b) -> match b.op {
+      #add -> true,
+      #sub -> true,
+      #mul -> true,
+      #div -> true,
+      #intDiv -> true,
+      #mod -> true,
+      #pow -> true,
+      #concat -> true,
+      _ -> false,
+    },
+    _ -> false,
+  }
+}
+
+/// Collects handled failure atoms from pattern [pat_id], returning `(updated_map, is_catch_all)`.
+local collect_handled_pat_atoms(
+  ast: AstArena,
+  pat_id: PatId,
+  it: StringInterner,
+  handled: Map(Utf8String, bool),
+) -> (Map(Utf8String, bool), bool) {
+  res = loop {
+    initial stk: [PatId] = [pat_id];
+    initial .m = handled;
+    initial .ca = false;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, pid) -> match arena_pat(ast, pid) {
+        #wild -> {
+          stk' = rest;
+          ca' = true;
+        },
+        #atom(ap) -> {
+          stk' = rest;
+          m' = m.set(sym_name(it, ap.name), true);
+        },
+        #or(xs) -> {
+          stk' = rest ++ xs;
+        },
+        _ -> {
+          stk' = rest;
+        },
+      },
+    };
+  };
+  (res.m, res.ca)
+}
+
+/// Extracts a variable proved nonzero by comparison `lhs op rhs`.
+local extract_nonzero_var(ast: AstArena, op: BinOp, lhs: ExprId, rhs: ExprId, it: StringInterner) -> SymId
+  | #none {
+  ln: SymId | #none = match arena_expr(ast, lhs) { #name(s) -> s, _ -> #none };
+  rn: SymId | #none = match arena_expr(ast, rhs) { #name(s) -> s, _ -> #none };
+  li: int | #none = match arena_expr(ast, lhs) { #int(s) -> parse_int_sym(s, it), _ -> #none };
+  ri: int | #none = match arena_expr(ast, rhs) { #int(s) -> parse_int_sym(s, it), _ -> #none };
+  match ln {
+    #none -> match rn {
+      #none -> #none,
+      v -> match li {
+        #none -> #none,
+        n -> if (op is #ne || op is #gt || op is #lt) && n == 0 || op is #le && n >= 1 then v else #none,
+      },
+    },
+    v -> match ri {
+      #none -> #none,
+      n -> if (op is #ne || op is #gt || op is #lt) && n == 0 || op is #ge && n >= 1 then v else #none,
+    },
+  }
+}
+
+/// Applies guard facts (`false` dead branch or `v != 0` / `v > 0` / `v >= 1`) from [cond] onto [target].
+local apply_guard_facts(ast: AstArena, cond: ExprId, it: StringInterner, target: WfFrame) -> WfFrame = loop {
+  initial stk: [ExprId] = [cond];
+  initial .f = target;
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, eid) -> match arena_expr(ast, eid) {
+      #bool(b) -> {
+        stk' = rest;
+        if !b {
+          f' = f with { dead_guard = true };
+        };
+      },
+      #binary(b) -> if b.op is #and {
+        stk' = rest.push(b.rhs).push(b.lhs);
+      } else {
+        stk' = rest;
+        f' = match extract_nonzero_var(ast, b.op, b.lhs, b.rhs, it) {
+          #none -> f,
+          v -> f with { nonzero_vars = f.nonzero_vars.set(v.raw, true) },
+        };
+      },
+      _ -> {
+        stk' = rest;
+      },
+    },
+  };
+}.f;
+
+/// Returns `true` iff divisor [rhs] is statically guarded against `#divByZero` in [frame].
+local divisor_is_guarded(ast: AstArena, rhs: ExprId, frame: WfFrame, it: StringInterner) -> bool {
+  if frame.dead_guard || frame.catch_all || frame.handled_atoms.contains("divByZero") { true } else {
+    match arena_expr(ast, rhs) {
+      #int(sym) -> match parse_int_sym(sym, it) { #none -> false, n -> n != 0 },
+      #name(sym) -> frame.nonzero_vars.contains(sym.raw),
+      _ -> false,
+    }
+  }
+}
+
+/// Steps a method/mut-method call inside proposition well-formedness checking.
+local step_wf_method(
+  ast: AstArena,
+  it: StringInterner,
+  is_ensure: bool,
+  frame: WfFrame,
+  sp: Span,
+  receiver: ExprId,
+  method: SymId,
+  args: [CallArg],
+  is_mut: bool,
+  rest: [WfFrame],
+  issues: [PropIssue],
+) -> ([WfFrame], [PropIssue]) {
+  mn = sym_name(it, method);
+  iss1 = if is_ensure && mn == "refine" then issues.push(#ensureContainsRefine(span: sp)) else issues;
+  if !is_mut && mn == "implies" && args.len == 1 {
+    match args[0] {
+      #outOfBounds -> (rest.push(wf_with_id(frame, receiver)), iss1),
+      a0 -> match a0.value {
+        #none -> (rest.push(wf_with_id(frame, receiver)), iss1),
+        rhs -> {
+          rf = apply_guard_facts(ast, receiver, it, wf_with_id(frame, rhs));
+          (rest.push(rf).push(wf_with_id(frame, receiver)), iss1)
+        },
+      },
+    }
+  } else {
+    s1 = loop i {
+      initial .s = rest;
+      while i < args.len;
+      s' = match args[i] {
+        #outOfBounds -> s,
+        a -> match a.value { #none -> s, v -> s.push(wf_with_id(frame, v)) },
+      };
+    }.s;
+    (s1.push(wf_with_id(frame, receiver)), iss1)
+  }
+}
+
+/// Pushes `else` or `match` arms with handled failure-atom sets onto [rest].
+local step_wf_else_match(
+  ast: AstArena,
+  it: StringInterner,
+  frame: WfFrame,
+  rest: [WfFrame],
+) -> [WfFrame] = match arena_expr(ast, frame.id) {
+  #else(ee) -> {
+    st = loop i {
+      initial .inf = wf_with_id(frame, ee.expr);
+      initial .s = rest;
+      while i < ee.arms.len;
+      match ee.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        arm -> {
+          inf' = match arm.pat {
+            #none -> inf with { catch_all = true },
+            pid -> {
+              hp = collect_handled_pat_atoms(ast, pid, it, inf.handled_atoms);
+              inf with { handled_atoms = hp[0], catch_all = inf.catch_all || hp[1] }
+            },
+          };
+          s' = s.push(wf_with_id(frame, arm.body));
+        },
+      };
+    };
+    st.s.push(st.inf)
+  },
+  #match(me) -> {
+    st = loop i {
+      initial .sf = wf_with_id(frame, me.scrutinee);
+      initial .s = rest;
+      while i < me.arms.len;
+      match me.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        arm -> {
+          if arm.guard is #none {
+            hp = collect_handled_pat_atoms(ast, arm.pat, it, sf.handled_atoms);
+            sf' = sf with { handled_atoms = hp[0] };
+          };
+          s1 = match arm.guard { #none -> s, g -> s.push(wf_with_id(frame, g)) };
+          s' = s1.push(wf_with_id(frame, arm.body));
+        },
+      };
+    };
+    st.s.push(st.sf)
+  },
+  _ -> rest,
+};
+
+/// Steps one [WfFrame] during proposition well-formedness checking.
+local step_wf_frame(
+  ast: AstArena,
+  it: StringInterner,
+  is_ensure: bool,
+  frame: WfFrame,
+  rest: [WfFrame],
+  issues: [PropIssue],
+) -> ([WfFrame], [PropIssue]) {
+  sp = match arena_expr_span(ast, frame.id) { #none -> span_synthetic(), s -> s };
+  match arena_expr(ast, frame.id) {
+    #atom(sym) -> {
+      nm = sym_name(it, sym);
+      iss1 = if !frame.dead_guard && !frame.catch_all && !frame.handled_atoms.contains(nm) {
+        issues.push(#unhandledFailureAtom(span: sp, atom: "#" ++ nm))
+      } else { issues };
+      (rest, iss1)
+    },
+    #else(_) -> (step_wf_else_match(ast, it, frame, rest), issues),
+    #match(_) -> (step_wf_else_match(ast, it, frame, rest), issues),
+    #methodCall(mc) -> step_wf_method(
+      ast,
+      it,
+      is_ensure,
+      frame,
+      sp,
+      mc.receiver,
+      mc.method,
+      mc.args,
+      false,
+      rest,
+      issues,
+    ),
+    #mutMethodCall(mc) -> step_wf_method(
+      ast,
+      it,
+      is_ensure,
+      frame,
+      sp,
+      mc.receiver,
+      mc.method,
+      mc.args,
+      true,
+      rest,
+      issues,
+    ),
+    #binary(b) -> {
+      is_div = b.op is #intDiv || b.op is #mod || b.op is #div;
+      iss1 = if is_div && !divisor_is_guarded(ast, b.rhs, frame, it) {
+        issues.push(#unhandledFailureAtom(span: sp, atom: "#divByZero"))
+      } else { issues };
+      rf0 = wf_with_id(frame, b.rhs);
+      rf = if b.op is #and then apply_guard_facts(ast, b.lhs, it, rf0) else rf0;
+      (rest.push(rf).push(wf_with_id(frame, b.lhs)), iss1)
+    },
+    #if(ie) -> {
+      s1 = match ie.else_branch { #none -> rest, eb -> rest.push(wf_with_id(frame, eb)) };
+      tf = apply_guard_facts(ast, ie.cond, it, wf_with_id(frame, ie.then_branch));
+      (s1.push(tf).push(wf_with_id(frame, ie.cond)), issues)
+    },
+    _ -> (push_wf_children(ast, frame.id, frame, rest), issues),
+  }
+}
+
+/// Checks §1.1(1) exact `bool` body, unhandled failure atoms, and §1.1(5) forbidding `.refine(...)` in
+/// `@ensure`.
+check_prop_well_formed(ast: AstArena, root: ExprId, it: StringInterner, is_ensure: bool) -> [PropIssue] {
+  rsp = match arena_expr_span(ast, root) { #none -> span_synthetic(), s -> s };
+  init_issues: [PropIssue] = if is_definitely_non_bool(ast, root) {
+    [#nonBoolBody(span: rsp, detail: "proposition body must have exact static type `bool`")]
+  } else { [] };
+  root_frame = WfFrame(
+    id: root,
+    handled_atoms: Map(),
+    nonzero_vars: Map(),
+    catch_all: false,
+    dead_guard: false,
+  );
+  loop {
+    initial stk: [WfFrame] = [root_frame];
+    initial .issues = init_issues;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, frame) -> {
+        r = step_wf_frame(ast, it, is_ensure, frame, rest, issues);
+        stk' = r[0];
+        issues' = r[1];
+      },
+    };
+  }.issues
+}

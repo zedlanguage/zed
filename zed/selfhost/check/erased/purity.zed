@@ -1,0 +1,188 @@
+//! Strictly iterative `O(V + E)` lexically scoped transitive purity analysis for `@erased`.
+//!
+//! Mirrors: crates/zed-check/src/erased/purity.rs
+
+import check.erased.purity.run.{is_primed_loop_push, scan_expr_impurity, scan_struct_defaults};
+
+import check.erased.purity.scan.{collect_top_meta, push_param_default_exprs};
+
+import check.erased.type_scope.{FlattenedStructField, peel_decl_annots_list};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Unit-wide purity summary produced in a single `O(V + E)` reverse-dependency fixpoint.
+struct PuritySummary {
+  user_top_free_names: Map(int, bool),
+  impure_callables: Map(int, bool),
+  impure_exprs: Map(int, bool),
+  impure_nested_decls: Map(int, bool),
+  struct_field_order: Map(int, [SymId]),
+  impure_struct_defaults: Map((int, int), bool),
+}
+
+/// Scans one top-level declaration for direct impurity and reverse call-graph edges.
+local scan_one_top_decl(
+  ast: AstArena,
+  interner: StringInterner,
+  inner: DeclId,
+  user_top_free: Map(int, bool),
+  user_top_all: Map(int, bool),
+) -> ([int], bool, [int]) = match arena_decl(ast, inner) {
+  #function(f) -> {
+    pbind = loop i {
+      initial .m: Map(int, bool) = Map();
+      while i < f.params.len;
+      m' = match f.params[i] { #outOfBounds -> m, p -> m.set(p.name.raw, true) };
+    }.m;
+    defs = push_param_default_exprs(f.params, [f.body]);
+    st = loop i {
+      initial .imp = false;
+      initial .refs: [int] = [];
+      while i < defs.len;
+      e = defs[i] else #outOfBounds -> -1;
+      sc = scan_expr_impurity(ast, interner, e, user_top_free, user_top_all, pbind);
+      if sc[0] {
+        imp' = true;
+      };
+      refs' = refs ++ sc[1];
+    };
+    ([f.name.raw], st.imp, st.refs)
+  },
+  #method(m) -> {
+    pbind = loop i {
+      initial .mp: Map(int, bool) = Map();
+      while i < m.params.len;
+      mp' = match m.params[i] { #outOfBounds -> mp, p -> mp.set(p.name.raw, true) };
+    }.mp;
+    sc = scan_expr_impurity(ast, interner, m.body, user_top_free, user_top_all, pbind);
+    ([m.name.raw], sc[0], sc[1])
+  },
+  #bind(b) -> {
+    sc = scan_expr_impurity(ast, interner, b.value, user_top_free, user_top_all, Map());
+    names = loop i {
+      initial .acc: [int] = [];
+      while i < b.targets.len;
+      acc' = match b.targets[i] { #outOfBounds -> acc, #wild -> acc, #name(s) -> acc.push(s.raw) };
+    }.acc;
+    (names, sc[0], sc[1])
+  },
+  #indexedDef(ix) -> {
+    sc = scan_expr_impurity(ast, interner, ix.value, user_top_free, user_top_all, Map());
+    ([ix.name.raw], sc[0], sc[1])
+  },
+  #push(p) -> ([], !is_primed_loop_push(p.target, interner), []),
+  _ -> ([], false, []),
+};
+
+/// Propagates impurity transitively backward across [callers_of].
+local propagate_impure_callers(
+  init_work: [int],
+  init_impure: Map(int, bool),
+  callers_of: Map(int, [int]),
+) -> Map(int, bool) = loop {
+  initial w = init_work;
+  initial .im = init_impure;
+  while w.len > 0;
+  match w.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, callee) -> {
+      callers: [int] = callers_of.get(callee) else #notFound -> [];
+      st = loop j {
+        initial .w2 = rest;
+        initial .im2 = im;
+        while j < callers.len;
+        c = callers[j] else #outOfBounds -> -1;
+        if c >= 0 && !im2.contains(c) {
+          im2' = im2.set(c, true);
+          w2' = w2.push(c);
+        };
+      };
+      w' = st.w2;
+      im' = st.im2;
+    },
+  };
+}.im;
+
+/// Computes transitive impurity over all top-level callables, bindings, and struct defaults in `O(V + E)`.
+analyze_unit_purity(
+  ast: AstArena,
+  top_decls: [DeclId],
+  struct_flat_fields: Map(int, [FlattenedStructField]),
+  interner: StringInterner,
+) -> PuritySummary {
+  meta = collect_top_meta(ast, top_decls, struct_flat_fields);
+  pass1 = loop i {
+    initial .impure: Map(int, bool) = Map();
+    initial .callers_of: Map(int, [int]) = Map();
+    initial .work: [int] = [];
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    inner = peel_decl_annots_list(ast, did)[1];
+    sc = scan_one_top_decl(ast, interner, inner, meta.user_top_free_names, meta.user_top_all_names);
+    owners = sc[0];
+    if sc[1] {
+      st = loop j {
+        initial .im = impure;
+        initial .w = work;
+        while j < owners.len;
+        o = owners[j] else #outOfBounds -> -1;
+        if o >= 0 && !im.contains(o) {
+          im' = im.set(o, true);
+          w' = w.push(o);
+        };
+      };
+      impure' = st.im;
+      work' = st.w;
+    };
+    callers_of' = loop j {
+      initial .cm = callers_of;
+      while j < sc[2].len;
+      callee = sc[2][j] else #outOfBounds -> -1;
+      prev = cm.get(callee) else #notFound -> [];
+      cm' = cm.set(callee, prev ++ owners);
+    }.cm;
+  };
+  imp_all = propagate_impure_callers(pass1.work, pass1.impure, pass1.callers_of);
+  def_scan = scan_struct_defaults(
+    ast,
+    interner,
+    struct_flat_fields,
+    meta.user_top_free_names,
+    meta.user_top_all_names,
+  );
+  imp_defs = loop i {
+    initial .dm = def_scan[0];
+    while i < def_scan[1].len;
+    match def_scan[1][i] {
+      #outOfBounds -> {
+        break;
+      },
+      row -> {
+        has_imp = loop j {
+          initial .found = false;
+          while j < row[1].len && !found;
+          if imp_all.contains(row[1][j] else #outOfBounds -> -1) {
+            found' = true;
+          };
+        }.found;
+        if has_imp {
+          dm' = dm.set(row[0], true);
+        };
+      },
+    };
+  }.dm;
+  PuritySummary(
+    user_top_free_names: meta.user_top_free_names,
+    impure_callables: imp_all,
+    impure_exprs: Map(),
+    impure_nested_decls: Map(),
+    struct_field_order: meta.struct_field_order,
+    impure_struct_defaults: imp_defs,
+  )
+}

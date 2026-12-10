@@ -1,0 +1,186 @@
+//! Unit-wide contract diagnostics shared by direct and staged checking (`design/04-06`).
+//!
+//! Mirrors: crates/zed-check/src/contracts.rs
+
+import check.contracts.members.{field_bound, law_params};
+
+import check.contracts.require.{integer_domain, refine_signatures, target_requirement};
+
+import check.cost_check.{CheckedCostFn, CostCheckConfig, check_unit_cost_plan, cost_check_config_default};
+
+import check.cost_check.diag.{cost_refusal_to_diag};
+
+import check.erased.check.{check_unit_erased, erased_report_diagnostics};
+
+import check.error_bounds.interval.{CheckedApproxSite};
+
+import check.obligations.check.{check_unit_obligations};
+
+import check.obligations.model.{E_OBLIGATION_UNPROVED, SurfaceObligationRecord, policy_default};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_count, arena_expr, arena_expr_count};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{DeclId};
+
+/// Facts from checked compilation used to construct replay subjects (`design/04-06`).
+struct ContractEvidence {
+  obligations: [SurfaceObligationRecord],
+  required_targets: [(Span, SymId)],
+  approximate: [CheckedApproxSite],
+  costs: [CheckedCostFn],
+  cost_required: bool,
+}
+
+/// Complete output of unit-wide contract checking.
+struct ContractCheckOut { evidence: ContractEvidence, diagnostics: [DiagDoc] }
+
+/// Checks expression-level placement annotations across [ast].
+local check_expr_placements(ast: AstArena, it: StringInterner, tgts0: [(Span, SymId)], ds0: [DiagDoc]) -> (
+  [(Span, SymId)],
+  [DiagDoc],
+) {
+  ec = arena_expr_count(ast);
+  st = loop idx {
+    initial .tgts = tgts0;
+    initial .ds = ds0;
+    while idx < ec;
+    (tgts', ds') = match arena_expr(ast, idx) {
+      #annotated(ae) -> {
+        sub = loop j {
+          initial .ts = tgts;
+          initial .d2 = ds;
+          while j < ae.annots.len;
+          match ae.annots[j] {
+            #outOfBounds -> {
+              break;
+            },
+            a -> match target_requirement(ast, it, a) {
+              #none -> {
+                nm = match interner_resolve(it, a.name) { #none -> "", s -> s };
+                if nm == "require" || nm == "cost" {
+                  msg = "no checked target for `@" ++ nm ++ "` in this position";
+                  d2' = d2.push(diag_error(E_OBLIGATION_UNPROVED, a.span, msg));
+                };
+              },
+              t -> {
+                ts' = ts.push((a.span, t));
+              },
+            },
+          };
+        };
+        (sub.ts, sub.d2)
+      },
+      _ -> (tgts, ds),
+    };
+  };
+  (st.tgts, st.ds)
+}
+
+/// Rejects contract annotations in positions for which no checker can supply evidence.
+check_placements(ast: AstArena, roots: [DeclId], it: StringInterner) -> ([(Span, SymId)], [DiagDoc]) {
+  any_kw = !(interner_get(it, "cost") is #none)
+    || !(interner_get(it, "require") is #none)
+    || !(interner_get(it, "approx") is #none)
+    || !(interner_get(it, "erased") is #none);
+  if !any_kw { ([], []) } else {
+    top_set = loop i {
+      initial .m: Map(int, bool) = Map();
+      while i < roots.len;
+      m' = m.set(roots[i] else #outOfBounds -> -1, true);
+    }.m;
+    reject = (a: Annot, nm: Utf8String) -> diag_error(
+      E_OBLIGATION_UNPROVED,
+      a.span,
+      "no checked target for `@" ++ nm ++ "` in this position",
+    );
+    dc = arena_decl_count(ast);
+    st1 = loop idx {
+      initial .tgts: [(Span, SymId)] = [];
+      initial .ds: [DiagDoc] = [];
+      while idx < dc;
+      (tgts', ds') = match arena_decl(ast, idx) {
+        #unitAnnot(a) -> match target_requirement(ast, it, a) {
+          #none -> {
+            nm = match interner_resolve(it, a.name) { #none -> "", s -> s };
+            if nm == "require" || nm == "approx" || nm == "erased" {
+              (tgts, ds.push(reject(a, nm)))
+            } else if nm == "cost" && !top_set.contains(idx) { (tgts, ds.push(reject(a, "cost"))) } else {
+              (tgts, ds)
+            }
+          },
+          t -> (tgts.push((a.span, t)), ds),
+        },
+        #annotated(ann) -> {
+          target = arena_decl(ast, ann.decl);
+          callable = match target { #function(_) -> true, #method(_) -> true, _ -> false };
+          is_method = match target { #method(_) -> true, _ -> false };
+          sub = loop j {
+            initial .ts = tgts;
+            initial .d2 = ds;
+            while j < ann.annots.len;
+            match ann.annots[j] {
+              #outOfBounds -> {
+                break;
+              },
+              a -> match target_requirement(ast, it, a) {
+                #none -> {
+                  nm = match interner_resolve(it, a.name) { #none -> "", s -> s };
+                  if nm == "cost" && (!top_set.contains(idx) || !callable) {
+                    d2' = d2.push(reject(a, "cost"));
+                  } else if nm == "require" && (!callable || !top_set.contains(idx) && is_method) {
+                    d2' = d2.push(reject(a, "require"));
+                  };
+                },
+                t -> {
+                  ts' = ts.push((a.span, t));
+                },
+              },
+            };
+          };
+          (sub.ts, sub.d2)
+        },
+        _ -> (tgts, ds),
+      };
+    };
+    check_expr_placements(ast, it, st1.tgts, st1.ds)
+  }
+}
+
+/// Enforces all unit-wide surface contracts (`@require`, `@ensure`, `@erased`, `@cost`, obligations).
+check_contracts(
+  ast: AstArena,
+  decls: [DeclId],
+  it: StringInterner,
+  source: Utf8String | #none,
+) -> ContractCheckOut {
+  pl = check_placements(ast, decls, it);
+  rf = refine_signatures(ast, it, decls);
+  ob = check_unit_obligations(ast, decls, it, source, policy_default());
+  er_ds: [DiagDoc] = if !(interner_get(it, "erased") is #none) {
+    erased_report_diagnostics(check_unit_erased(ast, decls, it))
+  } else { [] };
+  costs = check_unit_cost_plan(ast, decls, it, cost_check_config_default());
+  cost_ds = loop i {
+    initial .ds: [DiagDoc] = [];
+    while i < costs.refusals.len;
+    ds' = match costs.refusals[i] { #outOfBounds -> ds, r -> ds.push(cost_refusal_to_diag(r)) };
+  }.ds;
+  _keep_helpers = (field_bound, law_params, integer_domain);
+  _ = _keep_helpers;
+  ev = ContractEvidence(
+    obligations: ob.obligations,
+    required_targets: pl[0],
+    approximate: [],
+    costs: costs.functions,
+    cost_required: costs.unit_cost_required,
+  );
+  ContractCheckOut(evidence: ev, diagnostics: pl[1] ++ rf[1] ++ ob.diagnostics ++ er_ds ++ cost_ds)
+}

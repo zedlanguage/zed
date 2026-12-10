@@ -1,0 +1,452 @@
+//! Standard algebraic theory builders (`Semigroup`, `Monoid`, `Group`, `NonCommRing`, `CommRing`, `Field`).
+//!
+//! Mirrors: crates/zed-check/src/theories/catalog.rs
+
+import check.theories.expr.{TheoryExpr, theory_call, theory_eq, theory_ne, theory_var};
+
+import check.theories.model.{
+  ArrowRequirement,
+  LawDistributiveInfo,
+  LawIdentityInfo,
+  LawInverseInfo,
+  TheoryDecl,
+  TheoryId,
+  TheoryLaw,
+  TheoryOpSpec,
+  theory_import_plain,
+};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeId};
+
+/// Constructs a simple total operation spec of [arity] over [carrier_ty] returning [ret_type].
+local simple_op(name: SymId, arity: int, carrier_ty: TypeId, ret_type: TypeId, span: Span) -> TheoryOpSpec {
+  pts = loop i {
+    initial .acc: [TypeId] = [];
+    while i < arity;
+    acc' = acc.push(carrier_ty);
+  }.acc;
+  TheoryOpSpec(
+    name:,
+    arity:,
+    arrows: [ArrowRequirement(param_types: pts, guard: #none, ret_type:, is_failure_arrow: false)],
+    referenced_ops: [],
+    span:,
+  )
+}
+
+/// Builds binary operation call `op(lhs, rhs)`.
+local bin(op: SymId, lhs: TheoryExpr, rhs: TheoryExpr) -> TheoryExpr = theory_call(op, [lhs, rhs]);
+
+/// Builds an associativity law for [op].
+local assoc_law(law_name: SymId, op: SymId, it: StringInterner, span: Span) -> (StringInterner, TheoryLaw) {
+  (it1, a) = interner_intern(it, "a");
+  (it2, b) = interner_intern(it1, "b");
+  (it3, c) = interner_intern(it2, "c");
+  va = theory_var(a);
+  vb = theory_var(b);
+  vc = theory_var(c);
+  lhs = bin(op, bin(op, va, vb), vc);
+  rhs = bin(op, va, bin(op, vb, vc));
+  lw = TheoryLaw(
+    name: law_name,
+    kind: #associative(op),
+    binders: [a, b, c],
+    premises: [],
+    conclusion: theory_eq(lhs, rhs),
+    span:,
+  );
+  (it3, lw)
+}
+
+/// Builds a commutativity law for [op].
+local comm_law(law_name: SymId, op: SymId, it: StringInterner, span: Span) -> (StringInterner, TheoryLaw) {
+  (it1, a) = interner_intern(it, "a");
+  (it2, b) = interner_intern(it1, "b");
+  va = theory_var(a);
+  vb = theory_var(b);
+  lw = TheoryLaw(
+    name: law_name,
+    kind: #commutative(op),
+    binders: [a, b],
+    premises: [],
+    conclusion: theory_eq(bin(op, va, vb), bin(op, vb, va)),
+    span:,
+  );
+  (it2, lw)
+}
+
+/// Builds a left or right identity law for [op] and [id_sym].
+local id_law(law_name: SymId, op: SymId, id_sym: SymId, is_left: bool, it: StringInterner, span: Span) -> (
+  StringInterner,
+  TheoryLaw,
+) {
+  (it1, a) = interner_intern(it, "a");
+  id_c = theory_call(id_sym, []);
+  args = if is_left then [id_c, theory_var(a)] else [theory_var(a), id_c];
+  lw = TheoryLaw(
+    name: law_name,
+    kind: #identity(LawIdentityInfo(op:, identity: id_sym)),
+    binders: [a],
+    premises: [],
+    conclusion: theory_eq(theory_call(op, args), theory_var(a)),
+    span:,
+  );
+  (it1, lw)
+}
+
+/// Builds a left inverse law for [op], [inv], and [id_sym].
+local left_inv_law(law_name: SymId, op: SymId, inv: SymId, id_sym: SymId, it: StringInterner, span: Span) -> (
+  StringInterner,
+  TheoryLaw,
+) {
+  (it1, a) = interner_intern(it, "a");
+  lhs = theory_call(op, [theory_call(inv, [theory_var(a)]), theory_var(a)]);
+  lw = TheoryLaw(
+    name: law_name,
+    kind: #inverse(LawInverseInfo(op:, inv:, identity: id_sym)),
+    binders: [a],
+    premises: [],
+    conclusion: theory_eq(lhs, theory_call(id_sym, [])),
+    span:,
+  );
+  (it1, lw)
+}
+
+/// Builds a left or right distributivity law of [outer] over [inner].
+local distrib_law(
+  law_name: SymId,
+  outer: SymId,
+  inner: SymId,
+  is_left: bool,
+  it: StringInterner,
+  span: Span,
+) -> (StringInterner, TheoryLaw) {
+  (it1, a) = interner_intern(it, "a");
+  (it2, b) = interner_intern(it1, "b");
+  (it3, c) = interner_intern(it2, "c");
+  va = theory_var(a);
+  vb = theory_var(b);
+  vc = theory_var(c);
+  lhs = if is_left then bin(outer, va, bin(inner, vb, vc)) else bin(outer, bin(inner, va, vb), vc);
+  rhs = if is_left { bin(inner, bin(outer, va, vb), bin(outer, va, vc)) } else {
+    bin(inner, bin(outer, va, vc), bin(outer, vb, vc))
+  };
+  lw = TheoryLaw(
+    name: law_name,
+    kind: #distributive(LawDistributiveInfo(outer:, inner:)),
+    binders: [a, b, c],
+    premises: [],
+    conclusion: theory_eq(lhs, rhs),
+    span:,
+  );
+  (it3, lw)
+}
+
+/// Builds a `Semigroup(T)` theory with `combine` and associativity.
+///
+/// ## Params
+/// - [carrier_ty]: Carrier type.
+/// - [it]: String interner.
+/// - [span]: Span.
+///
+/// ## Returns
+/// Pair `(updated_interner, TheoryDecl)`.
+semigroup_theory(carrier_ty: TypeId, it: StringInterner, span: Span) -> (StringInterner, TheoryDecl) {
+  (it1, name) = interner_intern(it, "Semigroup");
+  (it2, tp) = interner_intern(it1, "T");
+  (it3, op) = interner_intern(it2, "combine");
+  (it4, ln) = interner_intern(it3, "combine_assoc");
+  (it5, lw) = assoc_law(ln, op, it4, span);
+  decl = TheoryDecl(
+    name:,
+    type_params: [tp],
+    imports: [],
+    ops: [simple_op(op, 2, carrier_ty, carrier_ty, span)],
+    erased_predicates: [],
+    laws: [lw],
+    span:,
+  );
+  (it5, decl)
+}
+
+/// Builds a `Monoid(T)` theory importing [semigroup] with `empty` and identity laws.
+///
+/// ## Params
+/// - [semigroup]: Registered `Semigroup` handle.
+/// - [carrier_ty]: Carrier type.
+/// - [it]: String interner.
+/// - [span]: Span.
+///
+/// ## Returns
+/// Pair `(updated_interner, TheoryDecl)`.
+monoid_theory(semigroup: TheoryId, carrier_ty: TypeId, it: StringInterner, span: Span) -> (
+  StringInterner,
+  TheoryDecl,
+) {
+  (it1, name) = interner_intern(it, "Monoid");
+  (it2, tp) = interner_intern(it1, "T");
+  (it3, op) = interner_intern(it2, "combine");
+  (it4, id_sym) = interner_intern(it3, "empty");
+  (it5, l_id) = interner_intern(it4, "left_identity");
+  (it6, r_id) = interner_intern(it5, "right_identity");
+  (it7, lw1) = id_law(l_id, op, id_sym, true, it6, span);
+  (it8, lw2) = id_law(r_id, op, id_sym, false, it7, span);
+  decl = TheoryDecl(
+    name:,
+    type_params: [tp],
+    imports: [theory_import_plain(semigroup, span)],
+    ops: [simple_op(id_sym, 0, carrier_ty, carrier_ty, span)],
+    erased_predicates: [],
+    laws: [lw1, lw2],
+    span:,
+  );
+  (it8, decl)
+}
+
+/// Builds a `Group(T)` theory importing [monoid] with `invert` and inverse law.
+///
+/// ## Params
+/// - [monoid]: Registered `Monoid` handle.
+/// - [carrier_ty]: Carrier type.
+/// - [it]: String interner.
+/// - [span]: Span.
+///
+/// ## Returns
+/// Pair `(updated_interner, TheoryDecl)`.
+group_theory(monoid: TheoryId, carrier_ty: TypeId, it: StringInterner, span: Span) -> (
+  StringInterner,
+  TheoryDecl,
+) {
+  (it1, name) = interner_intern(it, "Group");
+  (it2, tp) = interner_intern(it1, "T");
+  (it3, op) = interner_intern(it2, "combine");
+  (it4, id_sym) = interner_intern(it3, "empty");
+  (it5, inv) = interner_intern(it4, "invert");
+  (it6, l_inv) = interner_intern(it5, "left_inverse");
+  (it7, lw) = left_inv_law(l_inv, op, inv, id_sym, it6, span);
+  decl = TheoryDecl(
+    name:,
+    type_params: [tp],
+    imports: [theory_import_plain(monoid, span)],
+    ops: [simple_op(inv, 1, carrier_ty, carrier_ty, span)],
+    erased_predicates: [],
+    laws: [lw],
+    span:,
+  );
+  (it7, decl)
+}
+
+/// Builds a `NonCommRing(T)` theory with full standard ring axioms.
+///
+/// ## Params
+/// - [carrier_ty]: Carrier type.
+/// - [it]: String interner.
+/// - [span]: Span.
+///
+/// ## Returns
+/// Pair `(updated_interner, TheoryDecl)`.
+non_comm_ring_theory(carrier_ty: TypeId, it: StringInterner, span: Span) -> (StringInterner, TheoryDecl) {
+  (i1, name) = interner_intern(it, "NonCommRing");
+  (i2, tp) = interner_intern(i1, "T");
+  (i3, add) = interner_intern(i2, "add");
+  (i4, neg) = interner_intern(i3, "neg");
+  (i5, mul) = interner_intern(i4, "mul");
+  (i6, zero) = interner_intern(i5, "zero");
+  (i7, one) = interner_intern(i6, "one");
+  (i8, n1) = interner_intern(i7, "add_assoc");
+  (i9, l1) = assoc_law(n1, add, i8, span);
+  (i10, n2) = interner_intern(i9, "add_comm");
+  (i11, l2) = comm_law(n2, add, i10, span);
+  (i12, n3) = interner_intern(i11, "add_zero");
+  (i13, l3) = id_law(n3, add, zero, true, i12, span);
+  (i14, n4) = interner_intern(i13, "add_zero_right");
+  (i15, l4) = id_law(n4, add, zero, false, i14, span);
+  (i16, n5) = interner_intern(i15, "add_inv");
+  (i17, l5) = left_inv_law(n5, add, neg, zero, i16, span);
+  (i18, n6) = interner_intern(i17, "mul_assoc");
+  (i19, l6) = assoc_law(n6, mul, i18, span);
+  (i20, n7) = interner_intern(i19, "mul_one");
+  (i21, l7) = id_law(n7, mul, one, true, i20, span);
+  (i22, n8) = interner_intern(i21, "mul_one_right");
+  (i23, l8) = id_law(n8, mul, one, false, i22, span);
+  (i24, n9) = interner_intern(i23, "distrib_left");
+  (i25, l9) = distrib_law(n9, mul, add, true, i24, span);
+  (i26, n10) = interner_intern(i25, "distrib_right");
+  (i27, l10) = distrib_law(n10, mul, add, false, i26, span);
+  decl = TheoryDecl(
+    name:,
+    type_params: [tp],
+    imports: [],
+    ops: [
+      simple_op(zero, 0, carrier_ty, carrier_ty, span),
+      simple_op(one, 0, carrier_ty, carrier_ty, span),
+      simple_op(add, 2, carrier_ty, carrier_ty, span),
+      simple_op(neg, 1, carrier_ty, carrier_ty, span),
+      simple_op(mul, 2, carrier_ty, carrier_ty, span),
+    ],
+    erased_predicates: [],
+    laws: [l1, l2, l3, l4, l5, l6, l7, l8, l9, l10],
+    span:,
+  );
+  (i27, decl)
+}
+
+/// Builds a `CommRing(T)` theory importing [non_comm_ring] and adding `mul_comm`.
+///
+/// ## Params
+/// - [non_comm_ring]: Registered `NonCommRing` handle.
+/// - [it]: String interner.
+/// - [span]: Span.
+///
+/// ## Returns
+/// Pair `(updated_interner, TheoryDecl)`.
+comm_ring_theory(non_comm_ring: TheoryId, it: StringInterner, span: Span) -> (StringInterner, TheoryDecl) {
+  (it1, name) = interner_intern(it, "CommRing");
+  (it2, tp) = interner_intern(it1, "T");
+  (it3, mul) = interner_intern(it2, "mul");
+  (it4, mc) = interner_intern(it3, "mul_comm");
+  (it5, lw) = comm_law(mc, mul, it4, span);
+  decl = TheoryDecl(
+    name:,
+    type_params: [tp],
+    imports: [theory_import_plain(non_comm_ring, span)],
+    ops: [],
+    erased_predicates: [],
+    laws: [lw],
+    span:,
+  );
+  (it5, decl)
+}
+
+/// Builds a `Field(T)` theory importing [comm_ring] with partial `inv` intersection arrows.
+///
+/// ## Params
+/// - [comm_ring]: Registered `CommRing` handle.
+/// - [carrier_ty]: Carrier type.
+/// - [div_by_zero_ty]: Failure atom type `#divByZero`.
+/// - [it]: String interner.
+/// - [span]: Span.
+///
+/// ## Returns
+/// Pair `(updated_interner, TheoryDecl)`.
+field_theory(
+  comm_ring: TheoryId,
+  carrier_ty: TypeId,
+  div_by_zero_ty: TypeId,
+  it: StringInterner,
+  span: Span,
+) -> (StringInterner, TheoryDecl) {
+  (i1, name) = interner_intern(it, "Field");
+  (i2, tp) = interner_intern(i1, "T");
+  (i3, zero) = interner_intern(i2, "zero");
+  (i4, one) = interner_intern(i3, "one");
+  (i5, mul) = interner_intern(i4, "mul");
+  (i6, inv) = interner_intern(i5, "inv");
+  (i7, a) = interner_intern(i6, "a");
+  (i8, n_inv) = interner_intern(i7, "mul_inv");
+  (i9, n_nt) = interner_intern(i8, "non_trivial");
+  zc = theory_call(zero, []);
+  nz_g = theory_ne(theory_var(a), zc);
+  z_g = theory_eq(theory_var(a), zc);
+  inv_op = TheoryOpSpec(
+    name: inv,
+    arity: 1,
+    arrows: [
+      ArrowRequirement(param_types: [carrier_ty], guard: nz_g, ret_type: carrier_ty, is_failure_arrow: false),
+      ArrowRequirement(
+        param_types: [carrier_ty],
+        guard: z_g,
+        ret_type: div_by_zero_ty,
+        is_failure_arrow: true,
+      ),
+    ],
+    referenced_ops: [zero],
+    span:,
+  );
+  inv_lw = TheoryLaw(
+    name: n_inv,
+    kind: #inverse(LawInverseInfo(op: mul, inv:, identity: one)),
+    binders: [a],
+    premises: [nz_g],
+    conclusion: theory_eq(
+      theory_call(mul, [theory_var(a), theory_call(inv, [theory_var(a)])]),
+      theory_call(one, []),
+    ),
+    span:,
+  );
+  nt_lw = TheoryLaw(
+    name: n_nt,
+    kind: #custom,
+    binders: [],
+    premises: [],
+    conclusion: theory_ne(theory_call(one, []), zc),
+    span:,
+  );
+  decl = TheoryDecl(
+    name:,
+    type_params: [tp],
+    imports: [theory_import_plain(comm_ring, span)],
+    ops: [inv_op],
+    erased_predicates: [],
+    laws: [inv_lw, nt_lw],
+    span:,
+  );
+  (i9, decl)
+}
+
+/// Builds an `OrderedSet(T)` theory with `le` and reflexive/transitive laws.
+///
+/// ## Params
+/// - [carrier_ty]: Carrier type.
+/// - [bool_ty]: Boolean type.
+/// - [it]: String interner.
+/// - [span]: Span.
+///
+/// ## Returns
+/// Pair `(updated_interner, TheoryDecl)`.
+ordered_set_theory(carrier_ty: TypeId, bool_ty: TypeId, it: StringInterner, span: Span) -> (
+  StringInterner,
+  TheoryDecl,
+) {
+  (i1, name) = interner_intern(it, "OrderedSet");
+  (i2, tp) = interner_intern(i1, "T");
+  (i3, le) = interner_intern(i2, "le");
+  (i4, a) = interner_intern(i3, "a");
+  (i5, b) = interner_intern(i4, "b");
+  (i6, c) = interner_intern(i5, "c");
+  (i7, n_refl) = interner_intern(i6, "le_refl");
+  (i8, n_trans) = interner_intern(i7, "le_trans");
+  refl = TheoryLaw(
+    name: n_refl,
+    kind: #reflexive(le),
+    binders: [a],
+    premises: [],
+    conclusion: theory_call(le, [theory_var(a), theory_var(a)]),
+    span:,
+  );
+  trans = TheoryLaw(
+    name: n_trans,
+    kind: #transitive(le),
+    binders: [a, b, c],
+    premises: [
+      theory_call(le, [theory_var(a), theory_var(b)]),
+      theory_call(le, [theory_var(b), theory_var(c)]),
+    ],
+    conclusion: theory_call(le, [theory_var(a), theory_var(c)]),
+    span:,
+  );
+  decl = TheoryDecl(
+    name:,
+    type_params: [tp],
+    imports: [],
+    ops: [simple_op(le, 2, carrier_ty, bool_ty, span)],
+    erased_predicates: [],
+    laws: [refl, trans],
+    span:,
+  );
+  (i8, decl)
+}

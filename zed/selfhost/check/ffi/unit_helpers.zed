@@ -1,0 +1,459 @@
+//! Strictly iterative AST annotation and C-layout extraction helpers for `ffi.unit`.
+//!
+//! Mirrors: crates/zed-check/src/ffi/unit_helpers.rs
+
+import check.descent.annots.{parse_int_lexeme};
+
+import check.ffi.diag.{FfiDetailInfo, FfiUnrepInfo, FfiViolation};
+
+import check.ffi.model.{
+  FfiTargetAbi,
+  ffi_target_c_long_size,
+  ffi_target_max_align,
+  ffi_target_ptr_align,
+  ffi_target_ptr_size,
+};
+
+import check.ffi.represent_agg.{align_up_checked, u64_add_checked, u64_mul_checked};
+
+import diag.text_util.{str_slice_bytes};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ty_pat.{TypeFacet};
+
+/// Parsed struct-level FFI annotations (`@foreign`, `@packed`, `@align`, `@erased`, `@layout`).
+struct ParsedStructAnnots {
+  is_foreign: bool,
+  pack: int | #none,
+  min_align: int | #none,
+  erased_fields: Map(int, bool),
+  has_layout_hint: bool,
+  has_wire_layout: bool,
+}
+
+/// Resolves [sym] in [it] or `""`.
+local rstr(it: StringInterner, sym: SymId) -> Utf8String = match interner_resolve(it, sym) {
+  #none -> "",
+  s -> s,
+};
+
+/// Trims matching surrounding ASCII `"` quotes from [raw].
+trim_quotes(raw: Utf8String) -> Utf8String {
+  n = raw.byte_len;
+  if n >= 2
+    && (raw.byte_at(0) else #outOfBounds -> 0) == 34
+    && (raw.byte_at(n - 1) else #outOfBounds -> 0) == 34 { str_slice_bytes(raw, 1, n - 1) } else { raw }
+}
+
+/// Parses a `u32` integer argument from `@packed(n)` or `@align(n)`.
+local parse_u32_annot_arg(
+  ast: AstArena,
+  annot: Annot,
+  it: StringInterner,
+  kind: Utf8String,
+  vs: [FfiViolation],
+) -> (int, [FfiViolation]) {
+  ok_val: int | #none = match annot.args[0] {
+    #outOfBounds -> #none,
+    a0 -> match a0.value {
+      #none -> #none,
+      eid -> match arena_expr(ast, eid) {
+        #int(sym) -> match parse_int_lexeme(rstr(it, sym)) {
+          #none -> #none,
+          v -> if v >= 0 && v <= 4294967295 then v else #none,
+        },
+        _ -> #none,
+      },
+    },
+  };
+  match ok_val {
+    #none -> {
+      det = "`@" ++ kind ++ "(n)` requires a positive power-of-two integer literal";
+      (0, vs.push(#alignmentMismatch(FfiDetailInfo(span: annot.span, detail: det))))
+    },
+    v -> (v, vs),
+  }
+}
+
+/// Parses struct-level FFI annotations on a `struct` declaration.
+parse_struct_annots(ast: AstArena, annots: [Annot], it: StringInterner, vs: [FfiViolation]) -> (
+  ParsedStructAnnots,
+  [FfiViolation],
+) {
+  res = loop i {
+    initial .is_foreign = false;
+    initial .pack: int | #none = #none;
+    initial .min_align: int | #none = #none;
+    initial .erased: Map(int, bool) = Map();
+    initial .has_lh = false;
+    initial .has_wl = false;
+    initial .acc_vs = vs;
+    while i < annots.len;
+    match annots[i] {
+      #outOfBounds -> {
+        break;
+      },
+      a -> {
+        nm = rstr(it, a.name);
+        if nm == "foreign" {
+          is_foreign' = true;
+        } else if nm == "packed" {
+          r = parse_u32_annot_arg(ast, a, it, "packed", acc_vs);
+          pack' = r[0];
+          acc_vs' = r[1];
+        } else if nm == "align" {
+          r = parse_u32_annot_arg(ast, a, it, "align", acc_vs);
+          min_align' = r[0];
+          acc_vs' = r[1];
+        } else if nm == "erased" {
+          erased' = loop j {
+            initial .m = erased;
+            while j < a.args.len;
+            m' = match a.args[j] {
+              #outOfBounds -> m,
+              arg -> match arg.value {
+                #none -> m,
+                eid -> match arena_expr(ast, eid) { #name(s) -> m.set(s.raw, true), _ -> m },
+              },
+            };
+          }.m;
+        } else if nm == "layout" {
+          has_lh' = true;
+        } else if nm == "wireLayout" {
+          has_wl' = true;
+        };
+      },
+    };
+  };
+  out = ParsedStructAnnots(
+    is_foreign: res.is_foreign,
+    pack: res.pack,
+    min_align: res.min_align,
+    erased_fields: res.erased,
+    has_layout_hint: res.has_lh,
+    has_wire_layout: res.has_wl,
+  );
+  (out, res.acc_vs)
+}
+
+/// Extracts string argument at index [idx] from [args].
+extract_string_arg(ast: AstArena, args: [CallArg], idx: int, it: StringInterner) -> Utf8String | #none {
+  match args[idx] {
+    #outOfBounds -> #none,
+    a -> match a.value {
+      #none -> #none,
+      v -> match arena_expr(ast, v) { #string(sym) -> trim_quotes(rstr(it, sym)), _ -> #none },
+    },
+  }
+}
+
+/// Extracts a named boolean argument (`name: true/false`) from [args].
+extract_bool_named_arg(ast: AstArena, args: [CallArg], name: Utf8String, it: StringInterner) -> bool
+  | #none = loop i {
+  initial .found: bool | #none = #none;
+  while i < args.len && found is #none;
+  found' = match args[i] {
+    #outOfBounds -> found,
+    a -> match a.label {
+      #none -> found,
+      lbl -> if rstr(it, lbl) == name {
+        match a.value { #none -> found, v -> match arena_expr(ast, v) { #bool(b) -> b, _ -> found } }
+      } else { found },
+    },
+  };
+}.found;
+
+/// Tests whether [facet] marks `#secret` taint.
+local facet_is_secret(ast: AstArena, facet: TypeFacet, it: StringInterner) -> bool {
+  nm = rstr(it, facet.facet);
+  if nm == "secret" { true } else if nm == "taint" {
+    loop i {
+      initial .found = false;
+      while i < facet.args.len && !found;
+      found' = match facet.args[i] {
+        #outOfBounds -> found,
+        arg -> match arg.value {
+          #none -> found,
+          v -> match arena_expr(ast, v) {
+            #atom(s) -> if rstr(it, s) == "secret" then true else found,
+            #name(s) -> if rstr(it, s) == "secret" then true else found,
+            #string(s) -> if trim_quotes(rstr(it, s)) == "secret" then true else found,
+            _ -> found,
+          },
+        },
+      };
+    }.found
+  } else { false }
+}
+
+/// Checks iteratively whether AST type [root] carries `#secret` / `taint(#secret)`.
+ast_type_has_secret_iter(ast: AstArena, root: int, it: StringInterner) -> bool = loop {
+  initial stk: [int] = [root];
+  initial .found = false;
+  while stk.len > 0 && !found;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, tid) -> {
+      fs: [TypeFacet] = ast.type_facets.get(tid) else #notFound -> [];
+      has_sec = loop i {
+        initial .h = false;
+        while i < fs.len && !h;
+        h' = match fs[i] { #outOfBounds -> h, f -> if facet_is_secret(ast, f, it) then true else h };
+      }.h;
+      if has_sec {
+        found' = true;
+      } else {
+        stk' = match arena_ty(ast, tid) {
+          #apply(ap) -> loop i {
+            initial .s = rest;
+            while i < ap.args.len;
+            s' = match ap.args[i] { #outOfBounds -> s, a -> s.push(a.ty) };
+          }.s,
+          #atomApply(ap) -> loop i {
+            initial .s = rest;
+            while i < ap.args.len;
+            s' = match ap.args[i] { #outOfBounds -> s, a -> s.push(a.ty) };
+          }.s,
+          #array(inner) -> rest.push(inner),
+          #not(inner) -> rest.push(inner),
+          #range(r) -> rest.push(r.base),
+          #tuple(xs) -> rest ++ xs,
+          #and(xs) -> rest ++ xs,
+          #or(xs) -> rest ++ xs,
+          #record(rfs) -> loop i {
+            initial .s = rest;
+            while i < rfs.len;
+            s' = match rfs[i] { #outOfBounds -> s, f -> s.push(f.ty) };
+          }.s,
+          #diff(d) -> rest.push(d.base).push(d.without_ty),
+          #arrow(ar) -> {
+            s1 = loop i {
+              initial .s = rest;
+              while i < ar.params.len;
+              s' = match ar.params[i] { #outOfBounds -> s, p -> s.push(p.ty) };
+            }.s;
+            s1.push(ar.ret)
+          },
+          _ -> rest,
+        };
+      };
+    },
+  };
+}.found;
+
+/// Tests whether AST type [tid] mentions bare atom [atom_name].
+ast_type_has_atom(
+  ast: AstArena,
+  tid: int,
+  it: StringInterner,
+  atom_name: Utf8String,
+) -> bool = match arena_ty(ast, tid) {
+  #atom(s) -> rstr(it, s) == atom_name,
+  #or(ms) -> loop i {
+    initial .found = false;
+    while i < ms.len && !found;
+    m = ms[i] else #outOfBounds -> -1;
+    if match arena_ty(ast, m) { #atom(s) -> rstr(it, s) == atom_name, _ -> false } {
+      found' = true;
+    };
+  }.found,
+  _ -> false,
+};
+
+/// Returns `true` when AST type [tid] is `Ptr(...)`, an opaque handle, or a callback arrow.
+ast_type_is_ptr_or_handle(
+  ast: AstArena,
+  tid: int,
+  it: StringInterner,
+  opaque_structs: Map(int, bool),
+) -> bool = match arena_ty(ast, tid) {
+  #apply(ap) -> if ap.path.len > 0 {
+    nm = rstr(it, ap.path[ap.path.len - 1] else #outOfBounds -> SymId(raw: 0));
+    nm == "Ptr" || nm == "MutPtr"
+  } else { false },
+  #name(path) -> if path.len > 0 {
+    last = path[path.len - 1] else #outOfBounds -> SymId(raw: 0);
+    nm = rstr(it, last);
+    opaque_structs.contains(last.raw) || nm == "Fd" || nm == "Handle"
+  } else { false },
+  #arrow(_) -> true,
+  #or(ms) -> loop i {
+    initial .found = false;
+    while i < ms.len && !found;
+    m = ms[i] else #outOfBounds -> -1;
+    if match arena_ty(ast, m) {
+      #apply(ap) -> ap.path.len > 0
+        && rstr(it, ap.path[ap.path.len - 1] else #outOfBounds -> SymId(raw: 0)) == "Ptr",
+      #name(p) -> p.len > 0 && opaque_structs.contains((p[p.len - 1] else #outOfBounds -> SymId(raw: 0)).raw),
+      _ -> false,
+    } {
+      found' = true;
+    };
+  }.found,
+  _ -> false,
+};
+
+/// Context for AST-level C ABI layout calculation.
+struct AstLayoutCtx {
+  ast: AstArena,
+  target: FfiTargetAbi,
+  struct_layouts: Map(int, (int, int)),
+  opaque_structs: Map(int, bool),
+  interner: StringInterner,
+  allow_lost_atom: bool,
+}
+
+/// Builds an `#unrepresentableType` error for AST layout checking.
+local ast_unrep_err(span: Span, context: Utf8String, reason: Utf8String) -> #ok((int, int))
+  | #err(FfiViolation) {
+  #err(
+    #unrepresentableType(FfiUnrepInfo(span:, context:, reason:, repair_snippet: #none, repair_label: #none)),
+  )
+}
+
+/// Computes `(size, align)` of a named AST type path.
+local ast_name_c_layout(ctx: AstLayoutCtx, path: [SymId], label: Utf8String, span: Span) -> #ok((int, int))
+  | #err(FfiViolation) {
+  ps = ffi_target_ptr_size(ctx.target);
+  pa = ffi_target_ptr_align(ctx.target);
+  ma = ffi_target_max_align(ctx.target);
+  if path.len == 0 { ast_unrep_err(span, label, "empty type path") } else {
+    last = path[path.len - 1] else #outOfBounds -> SymId(raw: 0);
+    nm = rstr(ctx.interner, last);
+    if nm == "bool" || nm == "i8" || nm == "u8" { #ok((1, 1)) } else if nm == "i16" || nm == "u16" {
+      #ok((2, 2))
+    } else if nm == "i32" || nm == "u32" || nm == "f32" { #ok((4, 4)) } else if nm == "i64"
+      || nm == "u64"
+      || nm == "f64" { #ok((8, if 8 < ma then 8 else ma)) } else if nm == "isize" || nm == "usize" {
+      #ok((ps, pa))
+    } else if nm == "c_long" || nm == "c_ulong" {
+      cl = ffi_target_c_long_size(ctx.target);
+      #ok((cl, cl))
+    } else if ctx.opaque_structs.contains(last.raw) {
+      p1 = "opaque `@foreign struct " ++ nm ++ "` cannot be passed or stored by value; ";
+      #err(#invalidAttr(FfiDetailInfo(span:, detail: p1 ++ "wrap in `Ptr(" ++ nm ++ ")`")))
+    } else {
+      match ctx.struct_layouts.get(last.raw) {
+        #notFound -> ast_unrep_err(span, label, "type `" ++ nm ++ "` has no fixed C11 ABI representation"),
+        sa -> #ok(sa),
+      }
+    }
+  }
+}
+
+/// Computes `(size, align)` of an AST tuple or fixed array type.
+local ast_compound_c_layout(ctx: AstLayoutCtx, tid: int, label: Utf8String, span: Span) -> #ok((int, int))
+  | #err(FfiViolation) = match arena_ty(ctx.ast, tid) {
+  #tuple(xs) -> if xs.len == 0 { #ok((0, 1)) } else {
+    res = loop i {
+      initial .off = 0;
+      initial .al = 1;
+      initial .err: FfiViolation | #none = #none;
+      while i < xs.len && err is #none;
+      x = xs[i] else #outOfBounds -> -1;
+      match ast_type_c_layout(ctx, x, label, span) {
+        #err(v) -> {
+          err' = v;
+        },
+        #ok(sa) -> {
+          al' = if sa[1] > al then sa[1] else al;
+          match align_up_checked(off, sa[1]) {
+            #none -> {
+              err' = #sizeOverflow(FfiDetailInfo(span:, detail: "tuple offset overflow in " ++ label));
+            },
+            aoff -> match u64_add_checked(aoff, sa[0]) {
+              #none -> {
+                err' = #sizeOverflow(FfiDetailInfo(span:, detail: "tuple size overflow in " ++ label));
+              },
+              nxt -> {
+                off' = nxt;
+              },
+            },
+          };
+        },
+      };
+    };
+    match res.err {
+      #none -> match align_up_checked(res.off, res.al) {
+        #none -> #err(#sizeOverflow(FfiDetailInfo(span:, detail: "tuple total overflow in " ++ label))),
+        tot -> #ok((tot, res.al)),
+      },
+      e -> #err(e),
+    }
+  },
+  #array(elem) -> match ctx.ast.array_type_dims.get(tid) {
+    #notFound -> ast_unrep_err(span, label, "dynamic `[T]` array has no inline C11 size"),
+    dims -> {
+      len_opt: int | #none = match dims[0] {
+        #outOfBounds -> #none,
+        d0 -> match d0.extent {
+          #none -> #none,
+          eid -> match arena_expr(ctx.ast, eid) {
+            #int(sym) -> parse_int_lexeme(rstr(ctx.interner, sym)),
+            _ -> #none,
+          },
+        },
+      };
+      match len_opt {
+        #none -> ast_unrep_err(span, label, "array dimension must be a positive compile-time constant"),
+        n -> match ast_type_c_layout(ctx, elem, label, span) {
+          #err(v) -> #err(v),
+          #ok(esa) -> match u64_mul_checked(esa[0], n) {
+            #none -> #err(#sizeOverflow(FfiDetailInfo(span:, detail: "fixed array overflow in " ++ label))),
+            tot -> #ok((tot, esa[1])),
+          },
+        },
+      }
+    },
+  },
+  _ -> ast_unrep_err(span, label, "type is not C11 ABI representable"),
+};
+
+/// Computes `(size, align)` of an AST type [tid] under [ctx], failing closed on non-C types.
+ast_type_c_layout(ctx: AstLayoutCtx, tid: int, label: Utf8String, span: Span) -> #ok((int, int))
+  | #err(FfiViolation) {
+  ps = ffi_target_ptr_size(ctx.target);
+  pa = ffi_target_ptr_align(ctx.target);
+  match arena_ty(ctx.ast, tid) {
+    #name(path) -> ast_name_c_layout(ctx, path, label, span),
+    #apply(ap) -> if ap.path.len > 0 {
+      nm = rstr(ctx.interner, ap.path[ap.path.len - 1] else #outOfBounds -> SymId(raw: 0));
+      if nm == "Ptr" || nm == "MutPtr" { #ok((ps, pa)) } else {
+        ast_unrep_err(span, label, "generic type `" ++ nm ++ "(...)` is not C11-representable")
+      }
+    } else { #ok((ps, pa)) },
+    #atom(_) -> #ok((4, 4)),
+    #or(ms) -> {
+      non_atoms = loop i {
+        initial .acc: [int] = [];
+        while i < ms.len;
+        m = ms[i] else #outOfBounds -> -1;
+        skip = match arena_ty(ctx.ast, m) {
+          #atom(s) -> {
+            an = rstr(ctx.interner, s);
+            an == "none" || ctx.allow_lost_atom && an == "lost"
+          },
+          _ -> false,
+        };
+        if !skip {
+          acc' = acc.push(m);
+        };
+      }.acc;
+      if non_atoms.len == 0 { #ok((4, 4)) } else if non_atoms.len == 1 {
+        ast_type_c_layout(ctx, non_atoms[0] else #outOfBounds -> -1, label, span)
+      } else { #ok((4, 4)) }
+    },
+    _ -> ast_compound_c_layout(ctx, tid, label, span),
+  }
+}

@@ -1,0 +1,175 @@
+//! Callee summary lookup, argument slot binding, and call/method cost substitution.
+//!
+//! Mirrors: crates/zed-check/src/cost_check/derive_call.rs
+
+import check.cost_check.annot_expr.{SizeScope};
+
+import check.cost_check.derive_size.{DerivedCost, dc_const_one, dc_seq, dc_unbounded, size_expr_of};
+
+import check.cost_check.expr.{COST_U64_MAX, CostExpr, SizeVar, cost_constant};
+
+import check.cost_check.expr_ops.{cost_add, cost_substitute, cost_substitute_lower};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Read-only summary of an already-derived callee function for call-site substitution.
+struct CalleeSummary {
+  param_names: [SymId],
+  work_lb: CostExpr,
+  work_ub: CostExpr,
+  depth_ub: CostExpr,
+  alloc_bytes_ub: CostExpr,
+  stack_bytes_ub: int,
+  fused: bool,
+}
+
+/// Argument slot binding linking formal parameter index to argument expression.
+struct BoundArg { slot: int, expr: ExprId }
+
+/// Binds call arguments [args] to formal parameter slots of [param_names].
+bind_call_args_to_slots(param_names: [SymId], args: [CallArg]) -> [BoundArg] {
+  labeled = loop i {
+    initial .out: [BoundArg] = [];
+    initial .used: Map(int, bool) = Map();
+    while i < args.len;
+    match args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      a -> {
+        lbl = a.label;
+        ve = a.value;
+        if !(lbl is #none) && !(ve is #none) {
+          pos = loop j {
+            initial .p = -1;
+            while j < param_names.len && p < 0;
+            if (param_names[j] else #outOfBounds -> SymId(raw: -1)).raw == lbl.raw {
+              p' = j;
+            };
+          }.p;
+          if pos >= 0 {
+            out' = out.push(BoundArg(slot: pos, expr: ve));
+            used' = used.set(pos, true);
+          };
+        };
+      },
+    };
+  };
+  loop i {
+    initial .out = labeled.out;
+    initial next_slot = 0;
+    while i < args.len;
+    match args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      a -> if a.label is #none {
+        ve = a.value;
+        if !(ve is #none) {
+          ns = loop {
+            initial .s = next_slot;
+            while s < param_names.len && labeled.used.contains(s);
+            s' = s + 1;
+          }.s;
+          if ns < param_names.len {
+            out' = out.push(BoundArg(slot: ns, expr: ve));
+            next_slot' = ns + 1;
+          };
+        };
+      },
+    };
+  }.out
+}
+
+/// Substitutes caller argument size expressions into a callee [CalleeSummary].
+substitute_callee_cost(
+  ast: AstArena,
+  it: StringInterner,
+  callee: CalleeSummary,
+  args: [CallArg],
+  scope: SizeScope,
+) -> DerivedCost {
+  bound = bind_call_args_to_slots(callee.param_names, args);
+  sub_map = loop i {
+    initial .m: [(SizeVar, CostExpr)] = [];
+    while i < bound.len;
+    match bound[i] {
+      #outOfBounds -> {
+        break;
+      },
+      b -> {
+        sz = size_expr_of(ast, it, b.expr, scope);
+        m' = m.push((#param(b.slot), sz)).push((#len(b.slot), sz)).push((#card(b.slot), sz));
+      },
+    };
+  }.m;
+  one = cost_constant(1);
+  sb = if callee.stack_bytes_ub >= COST_U64_MAX - 64 { COST_U64_MAX } else { callee.stack_bytes_ub + 64 };
+  DerivedCost(
+    work_lb: cost_add(cost_substitute_lower(callee.work_lb, sub_map), one),
+    work_ub: cost_add(cost_substitute(callee.work_ub, sub_map), one),
+    depth_ub: cost_add(cost_substitute(callee.depth_ub, sub_map), one),
+    alloc_bytes_ub: cost_substitute(callee.alloc_bytes_ub, sub_map),
+    stack_bytes_ub: sb,
+    fused: callee.fused,
+    materialized: false,
+  )
+}
+
+/// Evaluates call-site cost combining evaluated argument costs with callee substitution.
+combine_direct_call(
+  ast: AstArena,
+  it: StringInterner,
+  callee_opt: CalleeSummary | #none,
+  args: [CallArg],
+  args_cost: DerivedCost,
+  is_self: bool,
+  scope: SizeScope,
+) -> DerivedCost {
+  if is_self { dc_seq(args_cost, dc_const_one()) } else {
+    match callee_opt {
+      #none -> dc_seq(args_cost, dc_const_one()),
+      cal -> dc_seq(args_cost, substitute_callee_cost(ast, it, cal, args, scope)),
+    }
+  }
+}
+
+/// Method dispatch kind distinguishing collection combinators from user/builtin methods.
+type MethodDispatch = #collection(Utf8String) | #userMethod | #unknownMethod;
+
+/// Classifies a method name [mname] for cost dispatch.
+classify_method_dispatch(mname: Utf8String) -> MethodDispatch {
+  if mname == "map"
+    || mname == "filter"
+    || mname == "rev"
+    || mname == "fold"
+    || mname == "reduce"
+    || mname == "sum"
+    || mname == "all"
+    || mname == "any"
+    || mname == "count"
+    || mname == "min"
+    || mname == "max"
+    || mname == "collect"
+    || mname == "toArray"
+    || mname == "sort"
+    || mname == "sortBy"
+    || mname == "push"
+    || mname == "append" { #collection(mname) } else if mname == "len"
+    || mname == "get"
+    || mname == "set"
+    || mname == "contains"
+    || mname == "pop" { #userMethod } else { #unknownMethod }
+}
+
+/// Fallback unbounded cost helper for unknown methods.
+unknown_method_cost(recv: DerivedCost, args_cost: DerivedCost) -> DerivedCost = dc_seq(
+  dc_seq(recv, args_cost),
+  dc_unbounded(),
+);

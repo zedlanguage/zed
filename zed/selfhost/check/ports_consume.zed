@@ -1,0 +1,358 @@
+//! Linear `mustConsume(by:, else:)` and `onAbort` static checking, AST extraction, and repairs.
+//!
+//! Mirrors: crates/zed-check/src/ports_consume.rs
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair, diag_with_secondary_label};
+
+import diag.repair.{repair_single, repair_with_safety};
+
+import diag.text_util.{str_slice_bytes, str_trim};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_new, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.ir.{ZirModule, zir_node_span};
+
+import zir.validate_ports.consume.{validate_must_consume};
+
+import zir.validate_ports.consume_types.{ConsumeViolation, MustConsumeSpec};
+
+/// Permanent diagnostic code for unconsumed, aliased, or improperly consumed `mustConsume` resources.
+E_UNCONSUMED_RESOURCE = "E_UNCONSUMED_RESOURCE";
+
+/// Static surface declaration of a linear `mustConsume(by:, else:)` resource facet.
+struct MustConsumeDecl {
+  resource_tag: SymId,
+  consumers: [SymId],
+  else_msg: Utf8String,
+  on_abort: SymId | #none,
+  decl_span: Span,
+}
+
+/// Converts [decl] into a ZIR [MustConsumeSpec].
+must_consume_to_zir_spec(decl: MustConsumeDecl) -> MustConsumeSpec = MustConsumeSpec(
+  resource_tag: decl.resource_tag,
+  consumers: decl.consumers,
+  else_msg: decl.else_msg,
+  on_abort: match decl.on_abort { #none -> #none, s -> #some(s) },
+);
+
+/// Builds an `E_UNCONSUMED_RESOURCE` diagnostic.
+local mc_err(span: Span, msg: Utf8String) -> DiagDoc = diag_error(E_UNCONSUMED_RESOURCE, span, msg);
+
+/// Parses `by: [f1, ..., fk]` consumer list from [val_id].
+local parse_by_list(arena: AstArena, val_id: ExprId, arg_span: Span, facet_span: Span) -> #ok([SymId])
+  | #err(DiagDoc) = match arena_expr(arena, val_id) {
+  #array(elems) -> {
+    res = loop i {
+      initial .list: [SymId] = [];
+      initial .err: DiagDoc | #none = #none;
+      while i < elems.len && err is #none;
+      elem = elems[i] else #outOfBounds -> -1;
+      match arena_expr(arena, elem) {
+        #name(sym) -> {
+          list' = list.push(sym);
+        },
+        _ -> {
+          sp = match arena_expr_span(arena, elem) { #none -> facet_span, s -> s };
+          err' = mc_err(sp, "`mustConsume(by: [...])` entries must be consumer function names");
+        },
+      };
+    };
+    match res.err {
+      #none -> if res.list.len == 0 {
+        #err(mc_err(arg_span, "`mustConsume(by: [])` must list at least one consumer function"))
+      } else { #ok(res.list) },
+      e -> #err(e),
+    }
+  },
+  _ -> #err(mc_err(arg_span, "`mustConsume(by: ...)` requires a closed consumer list `[f1, ..., fk]`")),
+};
+
+/// Parses `else: "..."` string literal remediation text from [val_id].
+local parse_else_msg(arena: AstArena, val_id: ExprId, arg_span: Span, interner: StringInterner) -> #ok(
+  Utf8String,
+)
+  | #err(DiagDoc) = match arena_expr(arena, val_id) {
+  #string(raw_sym) -> {
+    raw = match interner_resolve(interner, raw_sym) { #none -> "", s -> s };
+    n = raw.byte_len;
+    unquoted = if n >= 2
+      && (raw.byte_at(0) else #outOfBounds -> 0) == 34
+      && (raw.byte_at(n - 1) else #outOfBounds -> 0) == 34 { str_slice_bytes(raw, 1, n - 1) } else { raw };
+    if str_trim(unquoted) == "" {
+      #err(mc_err(arg_span, "`mustConsume(..., else: \"\")` message must not be empty"))
+    } else { #ok(unquoted) }
+  },
+  _ -> #err(mc_err(arg_span, "`mustConsume(..., else: ...)` requires a string literal message")),
+};
+
+/// Extracts `(by_list, else_msg)` from `mustConsume(...)` call arguments.
+local extract_must_consume_args(
+  arena: AstArena,
+  args: [CallArg],
+  span: Span,
+  interner: StringInterner,
+) -> #ok(([SymId], Utf8String)) | #err(DiagDoc) {
+  res = loop i {
+    initial .by_list: [SymId] | #none = #none;
+    initial .else_msg: Utf8String | #none = #none;
+    initial .err: DiagDoc | #none = #none;
+    while i < args.len && err is #none;
+    match args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      arg -> {
+        lbl = match arg.label {
+          #none -> "",
+          s -> match interner_resolve(interner, s) { #none -> "", t -> t },
+        };
+        match arg.value {
+          #none -> {
+            err' = mc_err(arg.span, "`mustConsume` facet argument requires an explicit value");
+          },
+          val_id -> if lbl == "by" {
+            match parse_by_list(arena, val_id, arg.span, span) {
+              #err(e) -> {
+                err' = e;
+              },
+              #ok(ls) -> {
+                by_list' = ls;
+              },
+            };
+          } else if lbl == "else" {
+            match parse_else_msg(arena, val_id, arg.span, interner) {
+              #err(e) -> {
+                err' = e;
+              },
+              #ok(m) -> {
+                else_msg' = m;
+              },
+            };
+          },
+        };
+      },
+    };
+  };
+  match res.err {
+    #none -> match res.by_list {
+      #none -> #err(mc_err(span, "`mustConsume` requires `by: [f1, ..., fk]` consumer list")),
+      by -> match res.else_msg {
+        #none -> #err(mc_err(span, "`mustConsume` requires `else: \"...\"` remediation message")),
+        msg -> #ok((by, msg)),
+      },
+    },
+    e -> #err(e),
+  }
+}
+
+/// Extracts the single function name argument of `with onAbort(fn)`.
+local extract_on_abort_arg(arena: AstArena, args: [CallArg], span: Span) -> #ok(SymId) | #err(DiagDoc) {
+  if args.len != 1 {
+    #err(mc_err(span, "`with onAbort(fn)` expects exactly one abort-handler function name"))
+  } else {
+    match args[0] {
+      #outOfBounds -> {
+        #err(mc_err(span, "`with onAbort(fn)` expects exactly one abort-handler function name"))
+      },
+      a0 -> match a0.value {
+        #none -> #err(mc_err(a0.span, "`with onAbort(fn)` requires an explicit function identifier")),
+        val_id -> match arena_expr(arena, val_id) {
+          #name(sym) -> #ok(sym),
+          _ -> {
+            sp = match arena_expr_span(arena, val_id) { #none -> span, s -> s };
+            #err(mc_err(sp, "`with onAbort(fn)` argument must be a function name"))
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Iteratively extracts `with mustConsume(by:, else:)` and optional `with onAbort(fn)` facets.
+parse_must_consume_facet(arena: AstArena, root: ExprId, resource_tag: SymId, interner: StringInterner) -> #ok(
+  MustConsumeDecl | #none,
+)
+  | #err(DiagDoc) {
+  res = loop {
+    initial cur = root;
+    initial .consumers: [SymId] | #none = #none;
+    initial .else_msg: Utf8String | #none = #none;
+    initial .on_abort: (SymId, Span) | #none = #none;
+    initial .facet_span: Span | #none = #none;
+    initial .err: DiagDoc | #none = #none;
+    initial done = false;
+    while !done && err is #none;
+    match arena_expr(arena, cur) {
+      #withFacet(wf) -> {
+        sp = match arena_expr_span(arena, cur) { #none -> span_synthetic(), s -> s };
+        fname = match interner_resolve(interner, wf.facet) { #none -> "", s -> s };
+        if fname == "mustConsume" {
+          facet_span' = sp;
+          match extract_must_consume_args(arena, wf.args, sp, interner) {
+            #err(e) -> {
+              err' = e;
+            },
+            #ok(pair) -> {
+              consumers' = pair[0];
+              else_msg' = pair[1];
+            },
+          };
+        } else if fname == "onAbort" {
+          match extract_on_abort_arg(arena, wf.args, sp) {
+            #err(e) -> {
+              err' = e;
+            },
+            #ok(sym) -> {
+              on_abort' = (sym, sp);
+            },
+          };
+        };
+        cur' = wf.base;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  match res.err {
+    #none -> match res.consumers {
+      #none -> match res.on_abort {
+        #none -> #ok(#none),
+        ab -> {
+          msg = "`with onAbort(fn)` requires a paired `with mustConsume(by:, else:)` facet";
+          note = "`onAbort` handles Step-2 abnormal stop-release only and pairs strictly with `mustConsume`";
+          #err(diag_with_note(diag_error(E_UNCONSUMED_RESOURCE, ab[1], msg), note))
+        },
+      },
+      by_list -> match res.else_msg {
+        #none -> #ok(#none),
+        msg -> match res.facet_span {
+          #none -> #ok(#none),
+          sp -> {
+            oa = match res.on_abort { #none -> #none, ab -> ab[0] };
+            #ok(
+              MustConsumeDecl(resource_tag:, consumers: by_list, else_msg: msg, on_abort: oa, decl_span: sp),
+            )
+          },
+        },
+      },
+    },
+    e -> #err(e),
+  }
+}
+
+/// Formats the headline message for one ZIR [ConsumeViolation].
+local violation_headline(
+  tag_name: Utf8String,
+  v: ConsumeViolation,
+  interner: StringInterner,
+) -> Utf8String = match v.kind {
+  #emptyConsumerSet -> "`mustConsume` contract for `" ++ tag_name ++ "` lists no authorized consumers",
+  #unconsumedAtExit -> "unconsumed `" ++ tag_name ++ "` resource: " ++ v.else_msg,
+  #doubleConsumed -> "`" ++ tag_name ++ "` resource consumed more than once: " ++ v.else_msg,
+  #unauthorizedConsumer(u) -> if u.is_on_abort {
+    cn = match interner_resolve(interner, u.called) { #none -> "onAbort", s -> s };
+    p1 = "`onAbort` handler `" ++ cn ++ "` cannot satisfy normal `mustConsume` for `" ++ tag_name;
+    p1 ++ "`: " ++ v.else_msg
+  } else {
+    cn = match interner_resolve(interner, u.called) { #none -> "<indirect>", s -> s };
+    p1 = "`" ++ cn ++ "` is not an authorized `mustConsume` consumer for `" ++ tag_name;
+    p1 ++ "`: " ++ v.else_msg
+  },
+  #capturedByLambda -> "linear `" ++ tag_name ++ "` resource cannot be captured by a closure: " ++ v.else_msg,
+  #leakedInLoop -> {
+    "outer linear `" ++ tag_name ++ "` resource cannot be consumed inside a loop: " ++ v.else_msg
+  },
+  #branchConsumptionMismatch -> {
+    "branches disagree on consuming linear `" ++ tag_name ++ "` resource: " ++ v.else_msg
+  },
+  #packedIntoPrimitive -> {
+    "linear `" ++ tag_name ++ "` resource cannot be packed into a non-consumer primitive: " ++ v.else_msg
+  },
+};
+
+/// Finds the declaration span for [resource_tag] in [decls].
+local find_decl_span(decls: [MustConsumeDecl], resource_tag: SymId) -> Span = loop i {
+  initial .sp = span_synthetic();
+  initial found = false;
+  while i < decls.len && !found;
+  match decls[i] {
+    #outOfBounds -> {
+      break;
+    },
+    d -> if d.resource_tag.raw == resource_tag.raw {
+      sp' = d.decl_span;
+      found' = true;
+    },
+  };
+}.sp;
+
+/// Converts one ZIR [ConsumeViolation] into an `E_UNCONSUMED_RESOURCE` [DiagDoc].
+local violation_to_diag(
+  module: ZirModule,
+  decls: [MustConsumeDecl],
+  v: ConsumeViolation,
+  interner: StringInterner,
+  bind_names: Map(int, Utf8String),
+) -> DiagDoc {
+  tag_name = match interner_resolve(interner, v.resource_tag) { #none -> "resource", s -> s };
+  decl_span = find_decl_span(decls, v.resource_tag);
+  sp = match zir_node_span(module, v.node) { #none -> decl_span, #some(s) -> s };
+  d0 = diag_error(E_UNCONSUMED_RESOURCE, sp, violation_headline(tag_name, v, interner));
+  d1 = if v.else_msg != "" then diag_with_note(d0, v.else_msg) else d0;
+  d2 = if v.has_on_abort {
+    n1 = "`with onAbort(fn)` runs strictly during abnormal Step-2 stop-release unwinding ";
+    diag_with_note(d1, n1 ++ "and never satisfies normal exit")
+  } else { d1 };
+  d3 = diag_with_secondary_label(d2, decl_span, "`" ++ tag_name ++ "` declared `mustConsume` here");
+  bind = bind_names.get(v.value) else #notFound -> "resource";
+  ins_sp = span_new(sp.file, sp.end, sp.end);
+  loop i {
+    initial .doc = d3;
+    while i < v.consumers.len;
+    csym = v.consumers[i] else #outOfBounds -> SymId(raw: 0);
+    cname = match interner_resolve(interner, csym) { #none -> "consume", s -> s };
+    repl = "; " ++ cname ++ "(" ++ bind ++ ")";
+    desc_v = "consume `" ++ bind ++ "` with `" ++ cname ++ "(" ++ bind ++ ")`";
+    opt = repair_with_safety(repair_single(ins_sp, repl, desc_v), #localControlOrFallback);
+    doc' = diag_with_repair(doc, opt);
+  }.doc
+}
+
+/// Verifies linear `mustConsume(by:, else:)` and `onAbort` rules over [module] in `O(V + E)`.
+check_zir_must_consume(
+  module: ZirModule,
+  decls: [MustConsumeDecl],
+  interner: StringInterner,
+  bind_names: Map(int, Utf8String),
+) -> [DiagDoc] {
+  specs = loop i {
+    initial .acc: [MustConsumeSpec] = [];
+    while i < decls.len;
+    acc' = match decls[i] { #outOfBounds -> acc, d -> acc.push(must_consume_to_zir_spec(d)) };
+  }.acc;
+  match validate_must_consume(module, specs) {
+    #ok -> [],
+    #err(vs) -> loop i {
+      initial .acc: [DiagDoc] = [];
+      while i < vs.len;
+      match vs[i] {
+        #outOfBounds -> {
+          break;
+        },
+        v -> {
+          acc' = acc.push(violation_to_diag(module, decls, v, interner, bind_names));
+        },
+      };
+    }.acc,
+  }
+}

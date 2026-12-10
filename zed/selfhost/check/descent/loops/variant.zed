@@ -1,0 +1,357 @@
+//! Multi-variable linear combination, floor-division halving, and `@measure` loop variant verifier.
+//!
+//! Mirrors: crates/zed-check/src/descent/loops/variant.rs
+
+import check.descent.loops.variant_extract.{
+  GuardedVal,
+  LoopMeta,
+  MAX_SYNC_PATHS,
+  collect_carry_forward_vars,
+  extract_var_updates,
+};
+
+import check.descent.loops.variant_linear.{
+  LinearExpr,
+  StepVal,
+  lin_add,
+  lin_add_scaled,
+  lin_as_const,
+  lin_const,
+  lin_scale,
+  lin_sub,
+  lin_sym_key,
+  lin_var,
+  parse_linear,
+  parse_until_linear_pair,
+};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Top-level stop statement kind inside a `loop` body.
+type TopStopKind = #whileStop | #untilStop;
+
+/// Extracts a positive linear bound `V >= 1` from a single comparison stop guard.
+local extract_cmp_bound(
+  ast: AstArena,
+  it: StringInterner,
+  op: BinOp,
+  pos: bool,
+  is_until: bool,
+  lhs: ExprId,
+  rhs: ExprId,
+  variant_syms: Map(int, bool),
+) -> LinearExpr | #none {
+  empty_env: Map(int, StepVal) = Map();
+  pair: (LinearExpr, LinearExpr) | #none = if is_until {
+    parse_until_linear_pair(ast, it, lhs, rhs, variant_syms, empty_env)
+  } else {
+    match parse_linear(ast, it, lhs, variant_syms, empty_env) {
+      #none -> #none,
+      la -> match parse_linear(ast, it, rhs, variant_syms, empty_env) { #none -> #none, ra -> (la, ra) },
+    }
+  };
+  match pair {
+    #none -> #none,
+    lr -> {
+      la = lr[0];
+      ra = lr[1];
+      one = lin_const(1);
+      if op is #lt && pos || op is #ge && !pos { lin_sub(ra, la) } else if op is #le && pos
+        || op is #gt && !pos { lin_add(lin_sub(ra, la), one) } else if op is #gt && pos || op is #le && !pos {
+        lin_sub(la, ra)
+      } else if op is #ge && pos || op is #lt && !pos { lin_add(lin_sub(la, ra), one) } else { #none }
+    },
+  }
+}
+
+/// Collects candidate linear stop bounds from top-level `while` / `until` clauses.
+local collect_stop_bounds(
+  ast: AstArena,
+  it: StringInterner,
+  top_stops: [(TopStopKind, ExprId)],
+  variant_syms: Map(int, bool),
+) -> [LinearExpr] {
+  w0 = loop i {
+    initial .w: [(ExprId, bool, bool)] = [];
+    while i < top_stops.len;
+    match top_stops[i] {
+      #outOfBounds -> {
+        break;
+      },
+      st -> {
+        is_w = st[0] is #whileStop;
+        w' = w.push((st[1], is_w, !is_w));
+      },
+    };
+  }.w;
+  loop {
+    initial w = w0;
+    initial .out: [LinearExpr] = [];
+    while w.len > 0;
+    match w.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, item) -> match arena_expr(ast, item[0]) {
+        #unary(u) -> if u.op is #not {
+          w' = rest.push((u.operand, !item[1], item[2]));
+        } else {
+          w' = rest;
+        },
+        #binary(b) -> if b.op is #and && item[1] {
+          w' = rest.push((b.rhs, true, item[2])).push((b.lhs, true, item[2]));
+        } else if b.op is #or && !item[1] {
+          w' = rest.push((b.rhs, false, item[2])).push((b.lhs, false, item[2]));
+        } else {
+          w' = rest;
+          out' = match extract_cmp_bound(ast, it, b.op, item[1], item[2], b.lhs, b.rhs, variant_syms) {
+            #none -> out,
+            lin -> out.push(lin),
+          };
+        },
+        _ -> {
+          w' = rest;
+        },
+      },
+    };
+  }.out
+}
+
+/// Proves floor-division halving decrease `d * V' <= alpha * V + beta < d * V` for `V >= 1`.
+local check_floor_div_decrease(cand: LinearExpr, assign: Map(Utf8String, StepVal), d: int) -> bool {
+  ks = cand.terms.keys();
+  upper_dv = loop i {
+    initial .u = lin_const(cand.const_term * d);
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> "";
+    coeff = cand.terms.get(k) else #notFound -> 0;
+    u' = match assign.get(k) {
+      #notFound -> lin_add_scaled(u, lin_var(k), coeff * d),
+      #linear(l) -> lin_add_scaled(u, l, coeff * d),
+      #floorDiv(num, _, off) -> {
+        u1 = lin_add_scaled(lin_add_scaled(u, off, coeff * d), num, coeff);
+        if coeff < 0 { u1 with { const_term = u1.const_term + -coeff * (d - 1) } } else { u1 }
+      },
+    };
+  }.u;
+  loop alpha {
+    initial .ok = false;
+    while alpha < d && !ok;
+    res = lin_sub(upper_dv, lin_scale(cand, alpha));
+    ok' = match lin_as_const(res) { #none -> ok, beta -> if beta < d - alpha then true else ok };
+  }.ok
+}
+
+/// Checks decrease of [cand] along one synchronized path assignment [assign].
+local check_path_decrease(cand: LinearExpr, assign: Map(Utf8String, StepVal)) -> #linear | #log | #none {
+  ks = cand.terms.keys();
+  div_st = loop i {
+    initial .denom: int | #none = #none;
+    initial .conflict = false;
+    while i < ks.len && !conflict;
+    k = ks[i] else #outOfBounds -> "";
+    (denom', conflict') = match assign.get(k) {
+      #notFound -> (denom, conflict),
+      #linear(_) -> (denom, conflict),
+      #floorDiv(_, d, _) -> match denom {
+        #none -> (d, conflict),
+        prev -> (prev, if prev != d then true else conflict),
+      },
+    };
+  };
+  if div_st.conflict { #none } else {
+    match div_st.denom {
+      #none -> {
+        nxt = loop i {
+          initial .v = lin_const(cand.const_term);
+          while i < ks.len;
+          k = ks[i] else #outOfBounds -> "";
+          coeff = cand.terms.get(k) else #notFound -> 0;
+          v' = match assign.get(k) {
+            #notFound -> lin_add_scaled(v, lin_var(k), coeff),
+            #linear(l) -> lin_add_scaled(v, l, coeff),
+            #floorDiv(_, _, _) -> v,
+          };
+        }.v;
+        diff = lin_sub(nxt, cand);
+        match lin_as_const(diff) { #none -> #none, c -> if c < 0 then #linear else #none }
+      },
+      d -> if check_floor_div_decrease(cand, assign, d) then #log else #none,
+    }
+  }
+}
+
+/// Extends synchronized path list [active] with guarded branches [brs] for variable key [vk].
+local extend_sync_paths(
+  active: [(Map(Utf8String, bool), Map(Utf8String, StepVal))],
+  vk: Utf8String,
+  brs: [GuardedVal],
+) -> ([(Map(Utf8String, bool), Map(Utf8String, StepVal))], bool) {
+  nxt = loop ai {
+    initial .acc: [(Map(Utf8String, bool), Map(Utf8String, StepVal))] = [];
+    initial .cap_ok = true;
+    while ai < active.len && cap_ok;
+    match active[ai] {
+      #outOfBounds -> {
+        break;
+      },
+      ent -> {
+        st_b = loop bi {
+          initial .a2 = acc;
+          initial .c2 = true;
+          while bi < brs.len && c2;
+          match brs[bi] {
+            #outOfBounds -> {
+              break;
+            },
+            br -> {
+              mg = loop ci {
+                initial .cm = ent[0];
+                initial .cok = true;
+                while ci < br.conds.len && cok;
+                match br.conds[ci] {
+                  #outOfBounds -> {
+                    break;
+                  },
+                  cp -> match cm.get(cp[0]) {
+                    #notFound -> {
+                      cm' = cm.set(cp[0], cp[1]);
+                    },
+                    prev -> if prev != cp[1] {
+                      cok' = false;
+                    },
+                  },
+                };
+              };
+              if mg.cok {
+                if a2.len >= MAX_SYNC_PATHS {
+                  c2' = false;
+                } else {
+                  a2' = a2.push((mg.cm, ent[1].set(vk, br.val)));
+                };
+              };
+            },
+          };
+        };
+        acc' = st_b.a2;
+        cap_ok' = st_b.c2;
+      },
+    };
+  };
+  (nxt.acc, nxt.cap_ok)
+}
+
+/// Verifies [cand] decreases on every synchronized branch path; returns `bool` (`is_log`) or `#none`.
+local verify_candidate(
+  cand: LinearExpr,
+  gen_vars: [SymId],
+  meta: LoopMeta,
+  updates: Map(int, [GuardedVal]),
+) -> bool | #none {
+  vars = loop i {
+    initial .vs: [(SymId, Utf8String)] = [];
+    while i < gen_vars.len;
+    gv = gen_vars[i] else #outOfBounds -> SymId(raw: 0);
+    gk = lin_sym_key(gv);
+    if cand.terms.contains(gk) {
+      vs' = vs.push((gv, gk));
+    };
+  }.vs;
+  if vars.len == 0 { #none } else {
+    paths_st = loop vi {
+      initial .active: [(Map(Utf8String, bool), Map(Utf8String, StepVal))] = [(Map(), Map())];
+      initial .ok = true;
+      while vi < vars.len && ok;
+      match vars[vi] {
+        #outOfBounds -> {
+          ok' = false;
+        },
+        vp -> if !meta.initialized.contains(vp[0].raw) || meta.step_locals.contains(vp[0].raw) {
+          ok' = false;
+        } else {
+          match updates.get(vp[0].raw) {
+            #notFound -> {
+              ok' = false;
+            },
+            brs -> {
+              r = extend_sync_paths(active, vp[1], brs);
+              active' = r[0];
+              ok' = r[1];
+            },
+          };
+        },
+      };
+    };
+    if !paths_st.ok || paths_st.active.len == 0 { #none } else {
+      chk = loop i {
+        initial .all_log = true;
+        initial .ok = true;
+        while i < paths_st.active.len && ok;
+        match paths_st.active[i] {
+          #outOfBounds -> {
+            ok' = false;
+          },
+          ent -> {
+            (ok', all_log') = match check_path_decrease(cand, ent[1]) {
+              #none -> (false, all_log),
+              #linear -> (ok, false),
+              #log -> (ok, all_log),
+            };
+          },
+        };
+      };
+      if chk.ok then chk.all_log else #none
+    }
+  }
+}
+
+/// Synthesizes or validates a multi-variable linear/halving loop variant (`Some(is_log)` or `#none`).
+verify_multi_var_loop_variant(
+  ast: AstArena,
+  it: StringInterner,
+  top_stmts: [StmtId],
+  top_stops: [(TopStopKind, ExprId)],
+  meta: LoopMeta,
+  explicit_measure: ExprId | #none,
+) -> bool | #none {
+  carry = collect_carry_forward_vars(ast, meta);
+  upds = extract_var_updates(ast, it, top_stmts, meta, carry);
+  sbs = collect_stop_bounds(ast, it, top_stops, meta.variant_syms);
+  empty_env: Map(int, StepVal) = Map();
+  cands: [LinearExpr] = match explicit_measure {
+    #none -> sbs,
+    me -> match parse_linear(ast, it, me, meta.variant_syms, empty_env) {
+      #none -> [],
+      ml -> loop i {
+        initial .a: [LinearExpr] = [];
+        while i < sbs.len;
+        match sbs[i] {
+          #outOfBounds -> {
+            break;
+          },
+          b -> if b.terms.keys().len == ml.terms.keys().len {
+            a' = a.push(b);
+          },
+        };
+      }.a,
+    },
+  };
+  loop i {
+    initial .found: bool | #none = #none;
+    while i < cands.len && found is #none;
+    match cands[i] {
+      #outOfBounds -> {
+        break;
+      },
+      c -> {
+        found' = verify_candidate(c, meta.summary.gen_vars, meta, upds);
+      },
+    };
+  }.found
+}

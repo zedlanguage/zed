@@ -1,0 +1,439 @@
+//! Strictly iterative subtree non-diagnostic effect query (`design/04-06 §1.1(6)`).
+//!
+//! Mirrors: crates/zed-check/src/obligations/call_loc_hash/effect.rs
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import check.erased.purity.scan.{push_non_block_children};
+
+import check.obligations.call_loc_hash.defaults.{
+  has_annot,
+  is_hof_combinator_name,
+  is_pure_non_callable_expr,
+  is_scalar_type_id,
+  peel_annots,
+  sym_str,
+};
+
+import check.obligations.call_loc_hash.effect_scope.{bind_pat_unknown, collect_indexed_exprs};
+
+import check.obligations.call_loc_hash.env.{
+  ScopedDiagEnv,
+  is_diag_push_target,
+  is_primed_loop_push,
+  scoped_env_bind_nested_fn,
+  scoped_env_bind_struct,
+  scoped_env_is_effectful_call,
+  scoped_env_is_effectful_callee,
+  scoped_env_is_effectful_fn,
+  scoped_env_pop_scope,
+  scoped_env_pop_to,
+  scoped_env_push_scope,
+  scoped_env_set_local_var,
+};
+
+import check.obligations.call_loc_hash.nested.{CbFrame, is_hof_cb_arg_pos, push_match_else_cb_frames};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.ids.{ExprId, PatId, StmtId};
+
+/// Worklist frame for strictly iterative subtree effect checking.
+local type EffFrame = #eval(eid: ExprId, check_ctrl: bool, in_loop: bool)
+  | #evalStmt(sid: StmtId, check_ctrl: bool, in_loop: bool)
+  | #enterScope
+  | #popScope
+  | #bindFlags(sym: SymId, imp: bool, unk: bool)
+  | #bindPat(PatId);
+
+/// Pushes a list of expression IDs onto [rest] with `(cc, il)`.
+local push_eff_exprs(es: [ExprId], cc: bool, il: bool, rest: [EffFrame]) -> [EffFrame] = loop i {
+  initial .s = rest;
+  while i < es.len;
+  s' = s.push(#eval(eid: es[i] else #outOfBounds -> -1, check_ctrl: cc, in_loop: il));
+}.s;
+
+/// Steps one `#evalStmt` frame, returning `(next_env, next_stk, hit_effect)`.
+local step_eff_stmt(
+  ast: AstArena,
+  it: StringInterner,
+  env: ScopedDiagEnv,
+  sid: StmtId,
+  cc: bool,
+  il: bool,
+  rest: [EffFrame],
+) -> (ScopedDiagEnv, [EffFrame], bool) = match arena_stmt(ast, sid) {
+  #emit(_) -> (env, rest, true),
+  #return(es) -> if cc then (env, rest, true) else (env, push_eff_exprs(es, cc, il, rest), false),
+  #break -> (env, rest, cc && !il),
+  #bind(sb) -> {
+    s1 = loop i {
+      initial .s = rest;
+      while i < sb.targets.len;
+      s' = match sb.targets[i] {
+        #outOfBounds -> s,
+        #wild -> s,
+        #name(nm) -> s.push(#bindFlags(sym: nm, imp: false, unk: true)),
+      };
+    }.s;
+    (env, s1.push(#eval(eid: sb.value, check_ctrl: cc, in_loop: il)), false)
+  },
+  #initial(ini) -> (env, rest.push(#eval(eid: ini.value, check_ctrl: cc, in_loop: il)), false),
+  #push(p) -> if !is_primed_loop_push(p.target, it) && !is_diag_push_target(p.target, env, it) {
+    (env, rest, true)
+  } else {
+    (
+      env,
+      push_eff_exprs(p.target.keys, cc, il, rest.push(#eval(eid: p.value, check_ctrl: cc, in_loop: il))),
+      false,
+    )
+  },
+  #expr(e) -> (env, rest.push(#eval(eid: e, check_ctrl: cc, in_loop: il)), false),
+  #while(e) -> (env, rest.push(#eval(eid: e, check_ctrl: cc, in_loop: il)), false),
+  #until(e) -> (env, rest.push(#eval(eid: e, check_ctrl: cc, in_loop: il)), false),
+  #indexedDef(ix) -> {
+    es = collect_indexed_exprs(ix.keys, ix.value, ix.boundaries);
+    (env, push_eff_exprs(es, cc, il, rest.push(#bindFlags(sym: ix.name, imp: false, unk: false))), false)
+  },
+  #decl(did) -> {
+    peeled = peel_annots(ast, did);
+    inner = peeled[1];
+    is_d = has_annot(peeled[0], it, "diagnostic") || has_annot(peeled[0], it, "log");
+    match arena_decl(ast, inner) {
+      #push(p) -> if !is_primed_loop_push(p.target, it) && !is_diag_push_target(p.target, env, it) {
+        (env, rest, true)
+      } else { (env, rest.push(#eval(eid: p.value, check_ctrl: cc, in_loop: il)), false) },
+      #function(f) -> (scoped_env_bind_nested_fn(env, it, f.name, inner, is_d, is_d)[0], rest, false),
+      #method(m) -> (scoped_env_bind_nested_fn(env, it, m.name, inner, is_d, is_d)[0], rest, false),
+      #struct(sd) -> (scoped_env_bind_struct(env, sd.name, inner), rest, false),
+      #bind(db) -> (env, rest.push(#eval(eid: db.value, check_ctrl: cc, in_loop: il)), false),
+      #expr(e) -> (env, rest.push(#eval(eid: e, check_ctrl: cc, in_loop: il)), false),
+      _ -> (env, rest, false),
+    }
+  },
+  _ -> (env, rest, false),
+};
+
+/// Steps an immediately-invoked lambda call inside `step_eff_expr`.
+local step_eff_iife(
+  lm_params: [Param],
+  lm_body: ExprId,
+  args: [CallArg],
+  cc: bool,
+  il: bool,
+  rest: [EffFrame],
+) -> [EffFrame] {
+  s1 = rest.push(#popScope).push(#eval(eid: lm_body, check_ctrl: false, in_loop: false));
+  s2 = loop i {
+    initial .s = s1;
+    while i < lm_params.len;
+    match lm_params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        s' = s.push(#bindFlags(sym: p.name, imp: false, unk: true));
+      },
+    };
+  }.s;
+  loop i {
+    initial .s = s2.push(#enterScope);
+    while i < args.len;
+    s' = match args[i] {
+      #outOfBounds -> s,
+      a -> match a.value { #none -> s, v -> s.push(#eval(eid: v, check_ctrl: cc, in_loop: il)) },
+    };
+  }.s
+}
+
+/// Steps one `#eval` expression frame, returning `(next_stk, hit_effect)`.
+local step_eff_expr(
+  ast: AstArena,
+  it: StringInterner,
+  env: ScopedDiagEnv,
+  eid: ExprId,
+  cc: bool,
+  il: bool,
+  rest: [EffFrame],
+) -> ([EffFrame], bool) = match arena_expr(ast, eid) {
+  #mutMethodCall(_) -> (rest, true),
+  #lambda(_) -> (rest, false),
+  #block(bl) -> {
+    s1 = match bl.tail {
+      #none -> rest.push(#popScope),
+      t -> rest.push(#popScope).push(#eval(eid: t, check_ctrl: cc, in_loop: il)),
+    };
+    s2 = loop {
+      initial i = bl.stmts.len - 1;
+      initial .s = s1;
+      while i >= 0;
+      s' = s.push(#evalStmt(sid: bl.stmts[i] else #outOfBounds -> -1, check_ctrl: cc, in_loop: il));
+      i' = i - 1;
+    }.s;
+    (s2.push(#enterScope), false)
+  },
+  #loop(lp) -> {
+    s1 = rest.push(#popScope).push(#eval(eid: lp.body, check_ctrl: cc, in_loop: true));
+    s2: [EffFrame] = match lp.step_var {
+      #none -> s1,
+      sv -> s1.push(#bindFlags(sym: sv, imp: false, unk: false)),
+    };
+    (s2.push(#enterScope), false)
+  },
+  #match(me) -> {
+    s1 = loop {
+      initial i = me.arms.len - 1;
+      initial .s = rest;
+      while i >= 0;
+      match me.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        arm -> {
+          sa = s.push(#popScope).push(#eval(eid: arm.body, check_ctrl: cc, in_loop: il));
+          sb = match arm.guard { #none -> sa, g -> sa.push(#eval(eid: g, check_ctrl: cc, in_loop: il)) };
+          s' = sb.push(#bindPat(arm.pat)).push(#enterScope);
+        },
+      };
+      i' = i - 1;
+    }.s;
+    (s1.push(#eval(eid: me.scrutinee, check_ctrl: cc, in_loop: il)), false)
+  },
+  #call(c) -> match arena_expr(ast, c.callee) {
+    #name(s) -> if scoped_env_is_effectful_call(env, it, s, c.args, true, false, true) { (rest, true) } else {
+      (push_eff_exprs(push_non_block_children(ast, eid, []), cc, il, rest), false)
+    },
+    #lambda(lm) -> (step_eff_iife(lm.params, lm.body, c.args, cc, il, rest), false),
+    _ -> (rest, true),
+  },
+  #methodCall(mc) -> if scoped_env_is_effectful_call(env, it, mc.method, mc.args, false, true, true) {
+    (rest, true)
+  } else { (push_eff_exprs(push_non_block_children(ast, eid, []), cc, il, rest), false) },
+  #infixCall(ic) -> if scoped_env_is_effectful_callee(env, it, ic.op, true) { (rest, true) } else {
+    s1 = rest.push(#eval(eid: ic.rhs, check_ctrl: cc, in_loop: il));
+    (s1.push(#eval(eid: ic.lhs, check_ctrl: cc, in_loop: il)), false)
+  },
+  _ -> (push_eff_exprs(push_non_block_children(ast, eid, []), cc, il, rest), false),
+};
+
+/// Evaluates whether [root] may execute a non-diagnostic external effect or escaping control flow.
+eval_non_diag_effect(
+  ast: AstArena,
+  it: StringInterner,
+  env0: ScopedDiagEnv,
+  root: ExprId,
+  root_check_ctrl: bool,
+) -> bool {
+  saved = env0.scope_stack.len;
+  st = loop {
+    initial stk: [EffFrame] = [#eval(eid: root, check_ctrl: root_check_ctrl, in_loop: false)];
+    initial env = env0;
+    initial .eff = false;
+    while stk.len > 0 && !eff;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, fr) -> match fr {
+        #enterScope -> {
+          stk' = rest;
+          env' = scoped_env_push_scope(env);
+        },
+        #popScope -> {
+          stk' = rest;
+          env' = scoped_env_pop_scope(env);
+        },
+        #bindFlags(s, imp, unk) -> {
+          stk' = rest;
+          env' = scoped_env_set_local_var(env, s, false, imp, unk);
+        },
+        #bindPat(pid) -> {
+          stk' = rest;
+          env' = bind_pat_unknown(ast, pid, env);
+        },
+        #evalStmt(sid, cc, il) -> {
+          r = step_eff_stmt(ast, it, env, sid, cc, il, rest);
+          env' = r[0];
+          stk' = r[1];
+          eff' = r[2];
+        },
+        #eval(eid, cc, il) -> {
+          r = step_eff_expr(ast, it, env, eid, cc, il, rest);
+          stk' = r[0];
+          eff' = r[1];
+        },
+      },
+    };
+  };
+  _ = scoped_env_pop_to(env0, saved);
+  st.eff
+}
+
+/// Evaluates whether a lambda body has a non-diagnostic external effect.
+eval_lambda_body_effect(
+  ast: AstArena,
+  it: StringInterner,
+  env0: ScopedDiagEnv,
+  params: [Param],
+  body: ExprId,
+) -> bool {
+  e1 = scoped_env_push_scope(env0);
+  st = loop i {
+    initial .e = e1;
+    initial .eff = false;
+    while i < params.len && !eff;
+    match params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        def_eff = match p.default { #none -> false, d -> eval_non_diag_effect(ast, it, e, d, false) };
+        if def_eff {
+          eff' = true;
+        } else {
+          is_unk = match p.ty { #none -> true, tid -> !is_scalar_type_id(ast, it, tid) };
+          e' = scoped_env_set_local_var(e, p.name, false, false, is_unk);
+        };
+      },
+    };
+  };
+  if st.eff then true else eval_non_diag_effect(ast, it, st.e, body, false)
+}
+
+/// Public entry point checking whether [root] has a non-diagnostic external effect.
+expr_has_non_diag_effect(ast: AstArena, it: StringInterner, env: ScopedDiagEnv, root: ExprId) -> bool {
+  eval_non_diag_effect(ast, it, env, root, true)
+}
+
+/// Classifies `(is_impure, is_unknown_callee)` of a local initializer [value].
+classify_local_rhs_callable(ast: AstArena, it: StringInterner, env: ScopedDiagEnv, value: ExprId) -> (
+  bool,
+  bool,
+) {
+  cur = loop {
+    initial .c = value;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, c) {
+      #annotated(ae) -> {
+        c' = ae.expr;
+      },
+      #withFacet(wf) -> {
+        c' = wf.base;
+      },
+      #without(wo) -> {
+        c' = wo.base;
+      },
+      #block(bl) -> if bl.stmts.len == 0 {
+        match bl.tail {
+          #none -> {
+            done' = true;
+          },
+          t -> {
+            c' = t;
+          },
+        }
+      } else {
+        done' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.c;
+  match arena_expr(ast, cur) {
+    #name(s) -> if scoped_env_is_effectful_fn(env, it, s) {
+      (true, false)
+    } else if scoped_env_is_effectful_callee(env, it, s, false) { (false, true) } else { (false, false) },
+    #lambda(lm) -> (eval_lambda_body_effect(ast, it, env, lm.params, lm.body), false),
+    _ -> if is_pure_non_callable_expr(ast, cur) then (false, false) else (false, true),
+  }
+}
+
+/// Checks if callback expression [root] may evaluate to an effectful/unknown callable.
+local expr_is_effectful_callback(
+  ast: AstArena,
+  it: StringInterner,
+  env0: ScopedDiagEnv,
+  root: ExprId,
+  strict: bool,
+  is_cb_pos: bool,
+) -> bool = loop {
+  initial stk: [CbFrame] = [#expr(root)];
+  initial env = env0;
+  initial .eff = false;
+  while stk.len > 0 && !eff;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, fr) -> match fr {
+      #popScope -> {
+        stk' = rest;
+        env' = scoped_env_pop_scope(env);
+      },
+      #bindPat(pid) -> {
+        stk' = rest;
+        env' = bind_pat_unknown(ast, pid, scoped_env_push_scope(env));
+      },
+      #expr(eid) -> {
+        p = push_match_else_cb_frames(ast, eid, rest);
+        if p[0] {
+          stk' = p[1];
+        } else {
+          (stk', eff') = match arena_expr(ast, eid) {
+            #name(s) -> (rest, if scoped_env_is_effectful_callee(env, it, s, strict) then true else eff),
+            #lambda(lm) -> (
+              rest,
+              if eval_lambda_body_effect(ast, it, env, lm.params, lm.body) then true else eff,
+            ),
+            #block(bl) -> if bl.stmts.len > 0 { (rest, true) } else {
+              (match bl.tail { #none -> rest, t -> rest.push(#expr(t)) }, eff)
+            },
+            #array(_) -> (rest, eff),
+            #tuple(_) -> (rest, eff),
+            #record(_) -> (rest, eff),
+            #display(_) -> (rest, eff),
+            _ -> (rest, if !is_pure_non_callable_expr(ast, eid) && is_cb_pos then true else eff),
+          };
+        };
+      },
+    },
+  };
+}.eff;
+
+/// Returns `true` iff calling named [sym] with [args] has a diagnostic-region effect.
+call_has_diag_effect(
+  ast: AstArena,
+  it: StringInterner,
+  env: ScopedDiagEnv,
+  sym: SymId,
+  args: [CallArg],
+  is_method_call: bool,
+) -> bool {
+  if scoped_env_is_effectful_call(env, it, sym, args, !is_method_call, is_method_call, false) { true } else {
+    nm = sym_str(it, sym);
+    if !is_hof_combinator_name(nm) { false } else {
+      last = if args.len > 0 then args.len - 1 else 0;
+      loop i {
+        initial .f = false;
+        while i < args.len && !f;
+        f' = match args[i] {
+          #outOfBounds -> f,
+          a -> match a.value {
+            #none -> match a.label {
+              #none -> f,
+              lbl -> if scoped_env_is_effectful_callee(env, it, lbl, false) then true else f,
+            },
+            v -> {
+              is_cb = is_hof_cb_arg_pos(it, nm, a, i, last);
+              if expr_is_effectful_callback(ast, it, env, v, false, is_cb) then true else f
+            },
+          },
+        };
+      }.f
+    }
+  }
+}

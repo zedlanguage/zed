@@ -1,0 +1,138 @@
+//! Shared termination catalog, BKN07 size-change graph, and verdict models (`design/05-02 §4.1–§4.4`).
+//!
+//! Mirrors: crates/zed-check/src/descent.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId};
+
+/// Stable diagnostic code: `@total` function could not be proved terminating.
+E_TOTAL_UNPROVED_TERMINATION = "E_TOTAL_UNPROVED_TERMINATION";
+
+/// Stable diagnostic code: invalid `@fuel(n)` bound (non-constant or `<= 0`).
+E_INVALID_FUEL = "E_INVALID_FUEL";
+
+/// Stable diagnostic code: mutually recursive SCC has partial or conflicting `@fuel(n)` annotations.
+E_FUEL_SCC_MISMATCH = "E_FUEL_SCC_MISMATCH";
+
+/// Stable diagnostic code: explicit `@measure(e)` / `@decreases(e)` invalid or unproved.
+E_INVALID_MEASURE = "E_INVALID_MEASURE";
+
+/// Stable diagnostic code: `@preallocated` function lacks a static constant memory verdict.
+E_PREALLOCATED_UNBOUNDED = "E_PREALLOCATED_UNBOUNDED";
+
+/// Parameter size relation recorded on a BKN07 size-change graph edge.
+type SizeRel = #strict | #weak;
+
+/// Semantic origin proving a [SizeChangeEdge].
+type DescentOrigin = #structuralSubterm | #numericDiff | #numericDiv(int) | #explicitMeasure;
+
+/// Single directed parameter relation `src_param -> dst_param` at a recursive call site.
+struct SizeChangeEdge { src_param: int, dst_param: int, rel: SizeRel, origin: DescentOrigin }
+
+/// BKN07 size-change graph recorded for one intra-SCC recursive call site.
+struct SizeChangeGraph {
+  call_expr: ExprId,
+  caller: int,
+  callee: int,
+  span: Span,
+  edges: [SizeChangeEdge],
+  is_tail_call: bool,
+}
+
+/// One function's chosen parameter slot within a lexicographic ranking level.
+struct LexRankSlot { def_id: int, param_index: int, param_name: SymId }
+
+/// Single component level of a BKN07 lexicographic ranking tuple across an SCC.
+struct LexRankLevel { def_params: [LexRankSlot] }
+
+/// Concrete reason why termination could not be established in the 6-entry catalog.
+type CycleWitnessReason = #noLexicographicRank
+  | #negativeRecursiveCall(call_expr: ExprId, span: Span)
+  | #unboundedLoop(loop_expr: ExprId, span: Span)
+  | #invalidMeasure
+  | #unprovedCallee(callee: int)
+  | #nonFiniteCombinator
+  | #indirectCall(call_expr: ExprId, span: Span);
+
+/// Deterministic failure witness attached to `#unproved`.
+struct CycleWitness { cycle_defs: [int], call_sites: [SizeChangeGraph], reason: CycleWitnessReason }
+
+/// Closed 6-entry termination proof kind (`design/05-02 §4.2`).
+type TerminationProofKind = #acyclic
+  | #structuralDescent(param_index: int, param_name: SymId)
+  | #numericDescent(param_index: int, param_name: SymId, lower_bound: int)
+  | #finiteCombinator(combinator_count: int)
+  | #boundedLoop(loop_count: int, fix_count: int)
+  | #lexicographic(levels: [LexRankLevel])
+  | #explicitMeasure(measure_expr: ExprId);
+
+/// Top-level termination verdict per definition (`design/05-02 §4.4`).
+type EndingVerdict = #alwaysEnds(TerminationProofKind)
+  | #fuelBounded(fuel: int, exhaust_atom: SymId)
+  | #unproved(CycleWitness);
+
+/// Closed-form call/step complexity bound synthesized alongside termination.
+type DescentCallBound = #constant(int)
+  | #logarithmic
+  | #linear
+  | #polynomial(int)
+  | #exponential
+  | #fuelCapped(int)
+  | #unbounded;
+
+/// Static memory usage verdict for `@preallocated` enforcement.
+type DescentMemoryVerdict = #staticBytes(int) | #dynamicHeap | #unboundedStack;
+
+/// Lightweight parameter descriptor for callable termination analysis.
+struct DescentParamSig { name: SymId, ty: TypeId }
+
+/// Lightweight callable signature descriptor used by `check.descent.*`.
+struct DescentFnSig {
+  def_id: int,
+  name: SymId,
+  params: [DescentParamSig],
+  ret_ty: TypeId,
+  is_prelude: bool,
+  span: Span,
+  ret_span: Span | #none,
+}
+
+/// Complete termination, call-bound, and memory verdict for one callable definition.
+struct DefTerminationVerdict {
+  def_id: int,
+  name: SymId,
+  span: Span,
+  is_total_annotated: bool,
+  is_preallocated: bool,
+  fuel_limit: int | #none,
+  fuel_exhaust_atom: SymId | #none,
+  ending: EndingVerdict,
+  call_bound: DescentCallBound,
+  memory: DescentMemoryVerdict,
+  size_change_graphs: [SizeChangeGraph],
+}
+
+/// Unit-level termination and resource verdict table.
+struct TerminationTable {
+  verdicts: Map(int, DefTerminationVerdict),
+  def_order: [int],
+  scc_graphs: [[SizeChangeGraph]],
+}
+
+/// Creates an empty [TerminationTable].
+termination_table_new() -> TerminationTable = TerminationTable(
+  verdicts: Map(),
+  def_order: [],
+  scc_graphs: [],
+);
+
+/// Returns `true` iff [def_id] is statically proved terminating in [tab].
+termination_is_proven_total(tab: TerminationTable, def_id: int) -> bool = match tab.verdicts.get(def_id) {
+  #notFound -> false,
+  v -> match v.ending { #alwaysEnds(_) -> true, #fuelBounded(_, _) -> true, #unproved(_) -> false },
+};

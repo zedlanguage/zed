@@ -1,0 +1,161 @@
+//! Executable probes for theories, ffi, ports, ports_consume, fix_check, rec, and descent.
+//!
+//! Mirrors: crates/zed-check/src/theories.rs
+
+import check.descent.bkn07.{infer_bkn07_ranking};
+
+import check.descent.bkn07_prune.{SccFnParams};
+
+import check.descent.model.{SizeChangeEdge, SizeChangeGraph};
+
+import check.ffi.unit.{check_unit_ffi};
+
+import check.fix_check.{classify_unit_loops};
+
+import check.ports.{commit_allows_collision_discharge, commit_allows_retry_or_hedge};
+
+import check.ports_consume.unit_check.{check_unit_ports};
+
+import check.rec.types.{lower_all_type_sccs};
+
+import check.rec.wto.{check_ordered_decl_sccs};
+
+import check.theories.catalog.{monoid_theory, semigroup_theory};
+
+import check.theories.registry.{
+  theory_registry_interface_digest,
+  theory_registry_new,
+  theory_registry_register,
+};
+
+import diag.text_util.{str_slice_bytes};
+
+import intern.interner.{interner_intern, interner_new};
+
+import span.types.{FileId, span_synthetic};
+
+import syntax.parser.{parse_module_with_mode};
+
+import types.arena.{ty_arena_new};
+
+/// Formats an integer into decimal text for deterministic probe output.
+local fmt_int(n: int) -> Utf8String = if n == 0 { "0" } else {
+  neg = n < 0;
+  mag = if neg then -n else n;
+  s = loop {
+    initial x = mag;
+    initial .acc = "";
+    while x > 0;
+    d = x mod 10;
+    ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
+    acc' = ch ++ acc;
+    x' = x div 10;
+  }.acc;
+  if neg then "-" ++ s else s
+};
+
+/// Parses [src] and runs `check_unit_ffi` on Linux x86_64 ABI, returning layout summary.
+probe_ffi_src(src: Utf8String) -> Utf8String {
+  (it, po) = parse_module_with_mode(FileId(raw: 0), src, interner_new(), #dotAssign);
+  if po.errors.len > 0 { "parse_err" } else {
+    rep = check_unit_ffi(po.arena, po.top_decls, it, #sysVAmd64);
+    sz = match rep.verified_structs[0] { #outOfBounds -> 0, vs -> vs.size };
+    al = match rep.verified_structs[0] { #outOfBounds -> 0, vs -> vs.align };
+    "structs="
+      ++ fmt_int(rep.verified_structs.len)
+      ++ ",size="
+      ++ fmt_int(sz)
+      ++ ",align="
+      ++ fmt_int(al)
+      ++ ",viols="
+      ++ fmt_int(rep.violations.len)
+  }
+}
+
+/// Parses [src] and runs `classify_unit_loops`, `lower_all_type_sccs`, and `check_ordered_decl_sccs`.
+probe_rec_fix_src(src: Utf8String) -> Utf8String {
+  (it, po) = parse_module_with_mode(FileId(raw: 0), src, interner_new(), #dotAssign);
+  if po.errors.len > 0 { "parse_err" } else {
+    a = ty_arena_new();
+    lps = classify_unit_loops(po.arena, it, a, po.top_decls, Map(), Map());
+    ts = lower_all_type_sccs(po.arena, a, po.top_decls);
+    fs = check_ordered_decl_sccs(po.arena, po.top_decls);
+    rec_fns = loop i {
+      initial .c = 0;
+      while i < fs.len;
+      c' = match fs[i] { #outOfBounds -> c, f -> if f.is_recursive then c + 1 else c };
+    }.c;
+    "loops="
+      ++ fmt_int(lps.keys().len)
+      ++ ",tsccs="
+      ++ fmt_int(ts[0].len)
+      ++ ",tdiags="
+      ++ fmt_int(ts[1].len)
+      ++ ",recfns="
+      ++ fmt_int(rec_fns)
+  }
+}
+
+/// Parses [src] and runs `check_unit_ports` for port/mustConsume diagnostics.
+probe_ports_src(src: Utf8String) -> Utf8String {
+  (it, po) = parse_module_with_mode(FileId(raw: 0), src, interner_new(), #dotAssign);
+  if po.errors.len > 0 { "parse_err" } else {
+    pr = check_unit_ports(po.arena, po.top_decls, it, Map(), Map());
+    ok_c = if commit_allows_retry_or_hedge(#idempotent) && !commit_allows_collision_discharge(#raw) {
+      "1"
+    } else { "0" };
+    "diags=" ++ fmt_int(pr[1].len) ++ ",commit=" ++ ok_c
+  }
+}
+
+/// Registers `Semigroup` and `Monoid` in a `TheoryRegistry` and returns their BLAKE3 digests.
+probe_theories_digest() -> Utf8String {
+  a = ty_arena_new();
+  sp = span_synthetic();
+  (it1, sg) = semigroup_theory(a.int_ty, interner_new(), sp);
+  (r1, sg_res) = theory_registry_register(theory_registry_new(), sg, a, it1);
+  match sg_res {
+    #err(_) -> "sg_err",
+    #ok(sg_id) -> {
+      (it2, mn) = monoid_theory(sg_id, a.int_ty, it1, sp);
+      (r2, mn_res) = theory_registry_register(r1, mn, a, it2);
+      match mn_res {
+        #err(_) -> "mn_err",
+        #ok(mn_id) -> {
+          d1 = match theory_registry_interface_digest(r2, sg_id) { #none -> "", d -> d.to_hex };
+          d2 = match theory_registry_interface_digest(r2, mn_id) { #none -> "", d -> d.to_hex };
+          "sg=" ++ str_slice_bytes(d1, 0, 16) ++ ",mn=" ++ str_slice_bytes(d2, 0, 16)
+        },
+      }
+    },
+  }
+}
+
+/// Exercises polynomial BKN07 lexicographic rank synthesis on a 2-param Ackermann-like SCC.
+probe_bkn07_ack() -> int {
+  (it1, m_s) = interner_intern(interner_new(), "m");
+  (it2, n_s) = interner_intern(it1, "n");
+  _ = it2;
+  sp = span_synthetic();
+  mem = SccFnParams(def_id: 1, param_names: [m_s, n_s]);
+  g1 = SizeChangeGraph(
+    call_expr: 1,
+    caller: 1,
+    callee: 1,
+    span: sp,
+    edges: [SizeChangeEdge(src_param: 0, dst_param: 0, rel: #strict, origin: #numericDiff)],
+    is_tail_call: false,
+  );
+  g2 = SizeChangeGraph(
+    call_expr: 2,
+    caller: 1,
+    callee: 1,
+    span: sp,
+    edges: [
+      SizeChangeEdge(src_param: 0, dst_param: 0, rel: #weak, origin: #numericDiff),
+      SizeChangeEdge(src_param: 1, dst_param: 1, rel: #strict, origin: #numericDiff),
+    ],
+    is_tail_call: false,
+  );
+  match infer_bkn07_ranking([mem], [g1, g2]) { #ok(r) -> r.levels.len, #err(_) -> -1 }
+}

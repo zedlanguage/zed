@@ -1,0 +1,288 @@
+//! Transparent comparison, congruence, length, float, and linear integer translators for `where_refine`.
+//!
+//! Mirrors: crates/zed-check/src/where_refine/normalize_cmp.rs
+
+import check.where_refine.normalize_float.{apply_polarity, try_apply_float_cmp};
+
+import check.where_refine.opaque.{OpaqueFormula, opaque_is_bottom, opaque_is_top};
+
+import check.where_refine.predicate.{
+  E_WHERE_INVALID_PREDICATE,
+  WhereBinOp,
+  WhereExpr,
+  where_binop_flip_cmp,
+  where_binop_negate_cmp,
+};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.congruence.{cong_new, cong_top};
+
+import domains.interval.{iv_at_least, iv_at_most, iv_closed, iv_singleton};
+
+import domains.product.{IntDomain, idom_reduce};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import types.arena.{
+  ty_array_len,
+  ty_arena_get,
+  ty_atom,
+  ty_bool_lit,
+  ty_int_congruence,
+  ty_int_interval,
+  ty_int_singleton,
+};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.subtype.{arena_try_is_empty};
+
+/// Canonical normalized form of a refined type `t where p`.
+struct RefinedType {
+  base: TypeId,
+  opaque: OpaqueFormula,
+  len_domain: IntDomain | #none,
+  derived_outer_bounds: [TypeId],
+}
+
+/// Constructs an unrefined [RefinedType] wrapping [base].
+refined_unrefined(base: TypeId) -> RefinedType = RefinedType(
+  base:,
+  opaque: #top,
+  len_domain: #none,
+  derived_outer_bounds: [],
+);
+
+/// Returns `true` iff no opaque predicate remains in [rt].
+refined_is_transparent(rt: RefinedType) -> bool = opaque_is_top(rt.opaque);
+
+/// Returns `true` iff [rt] is provably empty (`never` or contradictory opaque).
+refined_is_provably_empty(arena: TypeArena, rt: RefinedType) -> bool {
+  opaque_is_bottom(rt.opaque) || match arena_try_is_empty(arena, rt.base.raw) { #ok(v) -> v, _ -> false }
+}
+
+/// Bundled evaluation context for transparent comparison lowering.
+struct EvalCtx { base_ty: TypeId, binder: SymId, pol: bool, span: Span }
+
+/// Returns `true` iff [expr] is `#var(binder)`.
+is_binder_var(expr: WhereExpr, binder: SymId) -> bool = match expr {
+  #var(s) -> s.raw == binder.raw,
+  _ -> false,
+};
+
+/// Evaluates `x mod m == r` (or `!= r`) into an exact congruence domain refinement.
+local try_eval_mod_cmp(arena: TypeArena, ctx: EvalCtx, op: WhereBinOp, lhs: WhereExpr, rhs: WhereExpr) -> #ok(
+  (TypeArena, RefinedType | #none),
+)
+  | #err(DiagDoc) {
+  extracted: (int, int) | #none = match lhs {
+    #binary(mb) -> if mb.op is #modOp && is_binder_var(mb.lhs, ctx.binder) {
+      match mb.rhs { #intLit(m) -> match rhs { #intLit(r) -> (m, r), _ -> #none }, _ -> #none }
+    } else { #none },
+    #intLit(r) -> match rhs {
+      #binary(mb) -> if mb.op is #modOp && is_binder_var(mb.lhs, ctx.binder) {
+        match mb.rhs { #intLit(m) -> (m, r), _ -> #none }
+      } else { #none },
+      _ -> #none,
+    },
+    _ -> #none,
+  };
+  match extracted {
+    #none -> #ok((arena, #none)),
+    mr -> {
+      modulus = mr[0];
+      rem = mr[1];
+      if modulus <= 0 {
+        msg = "`mod` divisor in `where` refinement must be a positive integer (`>= 1`)";
+        #err(diag_error(E_WHERE_INVALID_PREDICATE, ctx.span, msg))
+      } else {
+        eff_pos = if op is #ne then !ctx.pol else ctx.pol;
+        if rem < 0 || rem >= modulus {
+          res = apply_polarity(arena, ctx.base_ty, arena.never, eff_pos);
+          #ok((res[0], refined_unrefined(res[1])))
+        } else {
+          cty = ty_int_congruence(arena, cong_new(modulus, rem));
+          res = apply_polarity(cty.arena, ctx.base_ty, cty.id, eff_pos);
+          #ok((res[0], refined_unrefined(res[1])))
+        }
+      }
+    },
+  }
+}
+
+/// Applies a length comparison `len(x) op k` onto array, string, or bytes base types.
+local apply_len_cmp(arena: TypeArena, base_ty: TypeId, op: WhereBinOp, k: int, pol: bool) -> (
+  TypeArena,
+  RefinedType | #none,
+) {
+  eff_op = if pol { op } else { match where_binop_negate_cmp(op) { #none -> op, n -> n } };
+  iv_opt = match eff_op {
+    #ge -> iv_at_least(if k > 0 then k else 0),
+    #gt -> iv_at_least(if k + 1 > 0 then k + 1 else 0),
+    #le -> if k < 0 then #empty else iv_closed(#finite(v: 0), #finite(v: k)),
+    #lt -> if k <= 0 then #empty else iv_closed(#finite(v: 0), #finite(v: k - 1)),
+    #eq -> if k < 0 then #empty else iv_singleton(k),
+    _ -> #empty,
+  };
+  if eff_op is #ne { (arena, #none) } else {
+    match idom_reduce(iv_opt, cong_top(), #none) {
+      #none -> (arena, refined_unrefined(arena.never)),
+      dom -> match ty_arena_get(arena, base_ty) {
+        #array(elem, _) -> {
+          ar = ty_array_len(arena, elem, dom);
+          res = apply_polarity(ar.arena, base_ty, ar.id, true);
+          (res[0], refined_unrefined(res[1]))
+        },
+        #utf8String -> (
+          arena,
+          RefinedType(base: base_ty, opaque: #top, len_domain: dom, derived_outer_bounds: []),
+        ),
+        #bytes -> (
+          arena,
+          RefinedType(base: base_ty, opaque: #top, len_domain: dom, derived_outer_bounds: []),
+        ),
+        _ -> (arena, #none),
+      },
+    }
+  }
+}
+
+/// Solves a simple integer comparison `binder op c` into a `TypeId` domain in [arena].
+local solve_int_cmp(arena: TypeArena, op: WhereBinOp, c: int) -> (TypeArena, TypeId) = match op {
+  #eq -> {
+    r = ty_int_singleton(arena, c);
+    (r.arena, r.id)
+  },
+  #ne -> {
+    s = ty_int_singleton(arena, c);
+    apply_polarity(s.arena, s.arena.int_ty, s.id, false)
+  },
+  #ge -> {
+    r = ty_int_interval(arena, iv_at_least(c));
+    (r.arena, r.id)
+  },
+  #gt -> {
+    r = ty_int_interval(arena, iv_at_least(c + 1));
+    (r.arena, r.id)
+  },
+  #le -> {
+    r = ty_int_interval(arena, iv_at_most(c));
+    (r.arena, r.id)
+  },
+  #lt -> {
+    r = ty_int_interval(arena, iv_at_most(c - 1));
+    (r.arena, r.id)
+  },
+  _ -> (arena, arena.int_ty),
+};
+
+/// Evaluates linear integer or scalar literal comparison when length/float do not match.
+local try_eval_int_or_scalar_cmp(
+  a1: TypeArena,
+  ctx: EvalCtx,
+  op: WhereBinOp,
+  lhs: WhereExpr,
+  rhs: WhereExpr,
+) -> (TypeArena, RefinedType | #none) {
+  int_match: (WhereBinOp, int) | #none = match lhs {
+    #var(s) -> if s.raw == ctx.binder.raw { match rhs { #intLit(k) -> (op, k), _ -> #none } } else { #none },
+    #intLit(k) -> match rhs {
+      #var(s) -> if s.raw == ctx.binder.raw {
+        match where_binop_flip_cmp(op) { #none -> #none, fop -> (fop, k) }
+      } else { #none },
+      _ -> #none,
+    },
+    _ -> #none,
+  };
+  match int_match {
+    #none -> if op is #eq || op is #ne {
+      eff_pos = if op is #ne then !ctx.pol else ctx.pol;
+      lit_opt: (TypeArena, TypeId | #none) = match lhs {
+        #var(s) -> if s.raw == ctx.binder.raw {
+          match rhs {
+            #boolLit(b) -> (a1, ty_bool_lit(a1, b)),
+            #atomLit(at) -> {
+              r = ty_atom(a1, at.raw);
+              (r.arena, r.id)
+            },
+            _ -> (a1, #none),
+          }
+        } else { (a1, #none) },
+        _ -> (a1, #none),
+      };
+      match lit_opt[1] {
+        #none -> (lit_opt[0], #none),
+        lty -> {
+          r = apply_polarity(lit_opt[0], ctx.base_ty, lty, eff_pos);
+          (r[0], refined_unrefined(r[1]))
+        },
+      }
+    } else { (a1, #none) },
+    im -> {
+      eff_op = if ctx.pol { im[0] } else { match where_binop_negate_cmp(im[0]) { #none -> im[0], n -> n } };
+      st = solve_int_cmp(a1, eff_op, im[1]);
+      res = apply_polarity(st[0], ctx.base_ty, st[1], true);
+      (res[0], refined_unrefined(res[1]))
+    },
+  }
+}
+
+/// Translates a comparison `lhs op rhs` into an exact transparent domain refinement when decidable.
+try_eval_transparent_cmp(
+  arena: TypeArena,
+  ctx: EvalCtx,
+  op: WhereBinOp,
+  lhs: WhereExpr,
+  rhs: WhereExpr,
+) -> #ok((TypeArena, RefinedType | #none)) | #err(DiagDoc) {
+  if where_binop_negate_cmp(op) is #none { #ok((arena, #none)) } else {
+    mod_res = if op is #eq || op is #ne { try_eval_mod_cmp(arena, ctx, op, lhs, rhs) } else {
+      #ok((arena, #none))
+    };
+    match mod_res {
+      #err(d) -> #err(d),
+      #ok(mp) -> if !(mp[1] is #none) { #ok(mp) } else {
+        a1 = mp[0];
+        len_match: (WhereBinOp, int) | #none = match lhs {
+          #len(in1) -> if is_binder_var(in1, ctx.binder) {
+            match rhs { #intLit(k) -> (op, k), _ -> #none }
+          } else { #none },
+          #intLit(k) -> match rhs {
+            #len(in2) -> if is_binder_var(in2, ctx.binder) {
+              match where_binop_flip_cmp(op) { #none -> #none, fop -> (fop, k) }
+            } else { #none },
+            _ -> #none,
+          },
+          _ -> #none,
+        };
+        match len_match {
+          #none -> {
+            flt_match: (WhereBinOp, int) | #none = match lhs {
+              #var(s) -> if s.raw == ctx.binder.raw {
+                match rhs { #floatBits(fb) -> (op, fb), _ -> #none }
+              } else { #none },
+              #floatBits(fb) -> match rhs {
+                #var(s) -> if s.raw == ctx.binder.raw {
+                  match where_binop_flip_cmp(op) { #none -> #none, fop -> (fop, fb) }
+                } else { #none },
+                _ -> #none,
+              },
+              _ -> #none,
+            };
+            match flt_match {
+              #none -> #ok(try_eval_int_or_scalar_cmp(a1, ctx, op, lhs, rhs)),
+              fm -> {
+                fr = try_apply_float_cmp(a1, ctx.base_ty, fm[0], fm[1], ctx.pol);
+                match fr[1] { #none -> #ok((fr[0], #none)), ft -> #ok((fr[0], refined_unrefined(ft))) }
+              },
+            }
+          },
+          lm -> #ok(apply_len_cmp(a1, ctx.base_ty, lm[0], lm[1], ctx.pol)),
+        }
+      },
+    }
+  }
+}

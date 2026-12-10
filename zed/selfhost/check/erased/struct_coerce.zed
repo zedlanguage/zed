@@ -1,0 +1,210 @@
+//! Structural-record width-subtyping coercion checks and `@erased(...)` struct-field annotation parsing.
+//!
+//! Mirrors: crates/zed-check/src/erased/struct_coerce.rs
+
+import check.erased.index.{ErasedIndex, WalkState, index_struct_name};
+
+import check.erased.model.{
+  ErasedDetailInfo,
+  ErasedRefusal,
+  ErasedRuntimeReadInfo,
+  SpecContext,
+  erased_sym_str,
+  spec_context_allows_erased_read,
+};
+
+import check.erased.recv.{infer_receiver_kind};
+
+import check.erased.type_scope.{RecvKind, ScopedTypeAliasMap, collect_structural_record_fields};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+/// Parses `@erased` / `@erased(field1, field2)` annotations on a struct declaration.
+parse_struct_erased_fields(
+  ast: AstArena,
+  interner: StringInterner,
+  struct_name: SymId,
+  annots: [Annot],
+  declared_fields: Map(int, bool),
+  refusals: [ErasedRefusal],
+) -> (Map(int, bool), [ErasedRefusal]) {
+  sname = erased_sym_str(interner, struct_name);
+  res = loop i {
+    initial .erased: Map(int, bool) = Map();
+    initial .refs = refusals;
+    while i < annots.len;
+    match annots[i] {
+      #outOfBounds -> {
+        break;
+      },
+      a -> if erased_sym_str(interner, a.name) == "erased" {
+        if a.args.len == 0 {
+          ks = declared_fields.keys();
+          erased' = loop j {
+            initial .m = erased;
+            while j < ks.len;
+            k = ks[j] else #outOfBounds -> -1;
+            m' = m.set(k, true);
+          }.m;
+        } else {
+          st = loop j {
+            initial .m = erased;
+            initial .r = refs;
+            while j < a.args.len;
+            match a.args[j] {
+              #outOfBounds -> {
+                break;
+              },
+              arg -> {
+                fsym_opt: SymId | #none = match arg.value {
+                  #none -> arg.label,
+                  ve -> match arena_expr(ast, ve) { #name(s) -> s, _ -> #none },
+                };
+                match fsym_opt {
+                  #none -> {
+                    det = "`@erased(...)` on struct `" ++ sname ++ "` requires field identifier arguments";
+                    r' = r.push(#invalidAnnot(ErasedDetailInfo(span: arg.span, detail: det)));
+                  },
+                  fsym -> if declared_fields.contains(fsym.raw) {
+                    m' = m.set(fsym.raw, true);
+                  } else {
+                    p1 = "`@erased(" ++ erased_sym_str(interner, fsym);
+                    det = p1 ++ ")` names unknown field on struct `" ++ sname ++ "`";
+                    r' = r.push(#invalidAnnot(ErasedDetailInfo(span: arg.span, detail: det)));
+                  },
+                };
+              },
+            };
+          };
+          erased' = st.m;
+          refs' = st.r;
+        };
+      },
+    };
+  };
+  (res.erased, res.refs)
+}
+
+/// Refuses coercing a struct carrying `@erased` fields into a structural `Type::Record` exposing them.
+check_struct_to_record_coercion(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  target_ty: int,
+  use_live_scope: bool,
+  value_kind: RecvKind | #none,
+  span: Span,
+  ctx: SpecContext,
+) -> WalkState {
+  if spec_context_allows_erased_read(ctx) { st } else {
+    match value_kind {
+      #struct(sd) -> if !idx.erased_struct_decls.contains(sd) { st } else {
+        live: #some(ScopedTypeAliasMap) | #none = if use_live_scope then #some(st.type_scope) else #none;
+        rec_fields = collect_structural_record_fields(
+          ast,
+          idx.top_type_targets,
+          idx.type_alias_rhs,
+          live,
+          target_ty,
+        );
+        if rec_fields.len == 0 { st } else {
+          owner_name = erased_sym_str(interner, index_struct_name(idx, sd));
+          refs = loop i {
+            initial emitted: Map(int, bool) = Map();
+            initial .acc = st.refusals;
+            while i < rec_fields.len;
+            fname = rec_fields[i] else #outOfBounds -> SymId(raw: 0);
+            if idx.erased_fields.contains((sd, fname.raw)) && !emitted.contains(fname.raw) {
+              emitted' = emitted.set(fname.raw, true);
+              r = #runtimeRead(
+                ErasedRuntimeReadInfo(
+                  span:,
+                  owner: owner_name,
+                  field: erased_sym_str(interner, fname),
+                  is_field: true,
+                ),
+              );
+              acc' = acc.push(r);
+            };
+          }.acc;
+          st with { refusals = refs }
+        }
+      },
+      _ -> st,
+    }
+  }
+}
+
+/// Checks call arguments against formal parameters for runtime struct-to-record coercions.
+check_param_arg_coercions(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  params: [Param],
+  args: [CallArg],
+  use_live_scope: bool,
+  ctx: SpecContext,
+) -> WalkState {
+  if spec_context_allows_erased_read(ctx) || args.len == 0 || params.len == 0 { st } else {
+    loop i {
+      initial .cur = st;
+      while i < args.len;
+      match args[i] {
+        #outOfBounds -> {
+          break;
+        },
+        arg -> {
+          ak: RecvKind | #none = match arg.value {
+            #none -> match arg.label {
+              #none -> #none,
+              lbl -> cur.var_structs.get(lbl.raw) else #notFound -> #none,
+            },
+            v -> infer_receiver_kind(ast, idx, cur, v),
+          };
+          p_opt: Param | #none = match arg.label {
+            #none -> params[i] else #outOfBounds -> #none,
+            lbl -> loop j {
+              initial .found: Param | #none = #none;
+              while j < params.len && found is #none;
+              match params[j] {
+                #outOfBounds -> {
+                  break;
+                },
+                p -> if p.name.raw == lbl.raw {
+                  found' = p;
+                },
+              };
+            }.found,
+          };
+          cur' = match p_opt {
+            #none -> cur,
+            p -> match p.ty {
+              #none -> cur,
+              pty -> check_struct_to_record_coercion(
+                ast,
+                interner,
+                idx,
+                cur,
+                pty,
+                use_live_scope,
+                ak,
+                arg.span,
+                ctx,
+              ),
+            },
+          };
+        },
+      };
+    }.cur
+  }
+}

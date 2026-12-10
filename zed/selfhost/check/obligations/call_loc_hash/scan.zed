@@ -1,0 +1,188 @@
+//! Single-pass strictly iterative `O(V + E)` diagnostic/effect/callLocation unit indexer.
+//!
+//! Mirrors: crates/zed-check/src/obligations/call_loc_hash/scan.rs
+
+import check.obligations.call_loc_hash.defaults.{fn_default_meta_from_params, has_annot, peel_annots};
+
+import check.obligations.call_loc_hash.effect_scope.{collect_indexed_exprs};
+
+import check.obligations.call_loc_hash.env.{DiagFnIndex};
+
+import check.obligations.call_loc_hash.scan_refs.{
+  FnOwner,
+  TopClass,
+  UnitScan,
+  build_diag_fn_index,
+  propagate_owner_set,
+  top_class_empty,
+  unit_scan_new,
+};
+
+import check.obligations.call_loc_hash.scan_step.{
+  ScanTask,
+  push_annot_arg_tasks,
+  push_fn_tasks,
+  push_struct_default_tasks,
+  run_scan,
+};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId};
+
+/// Registers one top-level callable (`function` or `method`) into [top].
+local classify_top_callable(
+  top: TopClass,
+  inner: DeclId,
+  name: SymId,
+  params: [Param],
+  is_method: bool,
+  is_diag: bool,
+  is_law: bool,
+) -> TopClass {
+  t1 = top with {
+    all_top_fns = top.all_top_fns.set(name.raw, true),
+    all_top_callables = top.all_top_callables.set(name.raw, true),
+    user_top_free_names = if is_method then top.user_top_free_names else top.user_top_free_names.set(
+      name.raw,
+      true,
+    ),
+  };
+  t2 = match fn_default_meta_from_params(params, is_method) {
+    #none -> t1,
+    meta -> {
+      prev: [DeclId] = t1.top_fn_decls_with_defaults.get(name.raw) else #notFound -> [];
+      t1 with {
+        fn_default_meta = t1.fn_default_meta.set(inner, meta),
+        top_fn_decls_with_defaults = t1.top_fn_decls_with_defaults.set(name.raw, prev.push(inner)),
+      }
+    },
+  };
+  if is_diag {
+    t2 with {
+      diag_fns = t2.diag_fns.set(name.raw, true),
+      top_can_observe_loc = t2.top_can_observe_loc.set(name.raw, true),
+    }
+  } else {
+    t3 = t2 with { non_diag_top = t2.non_diag_top.set(name.raw, true) };
+    if is_law { t3 with { top_can_observe_loc = t3.top_can_observe_loc.set(name.raw, true) } } else {
+      t3 with { plain_top = t3.plain_top.set(name.raw, true) }
+    }
+  }
+}
+
+/// Classifies one top-level declaration into [top].
+local classify_top_decl(ast: AstArena, did: DeclId, it: StringInterner, top: TopClass) -> TopClass {
+  peeled = peel_annots(ast, did);
+  annots = peeled[0];
+  inner = peeled[1];
+  is_diag = has_annot(annots, it, "diagnostic") || has_annot(annots, it, "log");
+  is_law = has_annot(annots, it, "law");
+  match arena_decl(ast, inner) {
+    #function(f) -> classify_top_callable(top, inner, f.name, f.params, false, is_diag, is_law),
+    #method(m) -> classify_top_callable(top, inner, m.name, m.params, true, is_diag, is_law),
+    #struct(sd) -> {
+      ord = loop i {
+        initial .a: [SymId] = [];
+        while i < sd.fields.len;
+        a' = match sd.fields[i] { #outOfBounds -> a, #import(_) -> a, #typed(tf) -> a.push(tf.name) };
+      }.a;
+      t1 = top with {
+        top_structs = top.top_structs.set(sd.name.raw, inner),
+        struct_field_order = top.struct_field_order.set(inner, ord),
+        user_top_free_names = top.user_top_free_names.set(sd.name.raw, true),
+      };
+      if !is_diag {
+        t1 with {
+          non_diag_top = t1.non_diag_top.set(sd.name.raw, true),
+          plain_top = t1.plain_top.set(sd.name.raw, true),
+        }
+      } else { t1 }
+    },
+    #bind(b) -> loop i {
+      initial .t = top;
+      while i < b.targets.len;
+      t' = match b.targets[i] {
+        #outOfBounds -> t,
+        #wild -> t,
+        #name(sym) -> {
+          t1 = t with {
+            all_top_callables = t.all_top_callables.set(sym.raw, true),
+            user_top_free_names = t.user_top_free_names.set(sym.raw, true),
+          };
+          if is_diag { t1 with { diag_fns = t1.diag_fns.set(sym.raw, true) } } else {
+            t1 with {
+              non_diag_top = t1.non_diag_top.set(sym.raw, true),
+              plain_top = t1.plain_top.set(sym.raw, true),
+            }
+          }
+        },
+      };
+    }.t,
+    _ -> top,
+  }
+}
+
+/// Scans [top_decls] in one iterative `O(V + E)` pass to construct [DiagFnIndex].
+collect_diag_fn_index(ast: AstArena, top_decls: [DeclId], it: StringInterner) -> DiagFnIndex {
+  top = loop i {
+    initial .t = top_class_empty();
+    while i < top_decls.len;
+    t' = classify_top_decl(ast, top_decls[i] else #outOfBounds -> -1, it, t);
+  }.t;
+  sc_done = loop i {
+    initial .sc = unit_scan_new(top);
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    peeled = peel_annots(ast, did);
+    annots = peeled[0];
+    inner = peeled[1];
+    can_obs = has_annot(annots, it, "diagnostic")
+      || has_annot(annots, it, "log")
+      || has_annot(annots, it, "law");
+    stk: [ScanTask] = match arena_decl(ast, inner) {
+      #function(f) -> {
+        bo: FnOwner = #top(f.name);
+        s0: [ScanTask] = if annots.len > 0 {
+          push_annot_arg_tasks([#popFrame], annots).push(#pushOwner(bo, can_obs))
+        } else { [] };
+        push_fn_tasks(ast, it, s0, (inner, bo, can_obs), f.params, f.body)
+      },
+      #method(m) -> {
+        bo: FnOwner = #top(m.name);
+        s0: [ScanTask] = if annots.len > 0 {
+          push_annot_arg_tasks([#popFrame], annots).push(#pushOwner(bo, can_obs))
+        } else { [] };
+        push_fn_tasks(ast, it, s0, (inner, bo, can_obs), m.params, m.body)
+      },
+      #struct(_) -> push_struct_default_tasks(ast, it, [], inner),
+      #bind(b) -> match b.targets[0] {
+        #outOfBounds -> [],
+        #wild -> [],
+        #name(sym) -> push_annot_arg_tasks([#popFrame, #expr(b.value)], annots).push(
+          #pushOwner(#top(sym), can_obs),
+        ),
+      },
+      #expr(e) -> push_annot_arg_tasks([], annots).push(#expr(e)),
+      #indexedDef(ix) -> {
+        es = collect_indexed_exprs(ix.keys, ix.value, ix.boundaries);
+        loop j {
+          initial .s = push_annot_arg_tasks([], annots);
+          while j < es.len;
+          s' = s.push(#expr(es[j] else #outOfBounds -> -1));
+        }.s
+      },
+      #push(p) -> push_annot_arg_tasks([], annots).push(#expr(p.value)),
+      _ -> [],
+    };
+    sc_step = run_scan(ast, it, sc with { frames = [] }, stk);
+    sc' = sc_step with { frames = [] };
+  }.sc;
+  eff_fin = propagate_owner_set(sc_done.effectful_owners, sc_done.all_callers_of);
+  loc_fin = propagate_owner_set(sc_done.loc_owners, sc_done.loc_callers_of);
+  build_diag_fn_index(sc_done with { effectful_owners = eff_fin, loc_owners = loc_fin })
+}

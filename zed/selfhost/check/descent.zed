@@ -1,0 +1,226 @@
+//! Closed 6-entry termination catalog, BKN07 size-change ranking, and resource verdicts.
+//!
+//! Mirrors: crates/zed-check/src/descent.rs
+
+import check.descent.annots.{DeclTermAnnots, UnitTermFlags, collect_unit_term_flags, extract_decl_annots};
+
+import check.descent.bkn07.{BknRankResult, infer_bkn07_ranking};
+
+import check.descent.bkn07_prune.{SccFnParams};
+
+import check.descent.catalog.{classify_scc};
+
+import check.descent.catalog.diag.{SccMemberData};
+
+import check.descent.facts.{analyze_fn_body};
+
+import check.descent.facts_step.{FnWalkSpec};
+
+import check.descent.model.{
+  DefTerminationVerdict,
+  DescentFnSig,
+  E_FUEL_SCC_MISMATCH,
+  E_INVALID_FUEL,
+  E_INVALID_MEASURE,
+  E_PREALLOCATED_UNBOUNDED,
+  E_TOTAL_UNPROVED_TERMINATION,
+  EndingVerdict,
+  SizeChangeGraph,
+  TerminationTable,
+  termination_is_proven_total,
+  termination_table_new,
+};
+
+import check.descent.numeric.{NumericSiteCtx, solve_numeric_site};
+
+import check.descent.numeric_expr.{AffineExpr, extract_affine_expr};
+
+import check.descent.scopes.{collect_all_callable_decls};
+
+import check.fix_check.guards.{FixClassification};
+
+import check.rec.calls.{NonTotalCallSite};
+
+import check.rec.wto.{check_ordered_decl_sccs};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Returns the body expression of a callable declaration (`Function` / `Method`).
+local callable_body(ast: AstArena, decl_id: DeclId) -> ExprId | #none = match arena_decl(ast, decl_id) {
+  #function(f) -> f.body,
+  #method(m) -> m.body,
+  _ -> #none,
+};
+
+/// Analyzes one callable SCC and merges its verdicts and diagnostics into `(ar, tab, diags)`.
+local analyze_one_scc(
+  ar: TypeArena,
+  tab: TerminationTable,
+  ast: AstArena,
+  it: StringInterner,
+  fn_sigs: Map(int, DescentFnSig),
+  expr_types: Map(int, TypeId),
+  selected_calls: Map(int, int),
+  fix_cls: Map(int, FixClassification),
+  nt_by_def: Map(int, [NonTotalCallSite]),
+  unit_flags: UnitTermFlags,
+  fuel_exhaust_sym: SymId,
+  scc_members: [int],
+  is_recursive: bool,
+  diags: [DiagDoc],
+) -> (TypeArena, TerminationTable, [DiagDoc]) {
+  ext = loop mi {
+    initial .scc_set: Map(int, bool) = Map();
+    initial .scc_meas: Map(int, AffineExpr) = Map();
+    initial .items: [(int, ExprId, DescentFnSig, DeclTermAnnots)] = [];
+    initial .ds = diags;
+    while mi < scc_members.len;
+    raw_d = scc_members[mi] else #outOfBounds -> -1;
+    ex = extract_decl_annots(ast, it, raw_d, unit_flags, fuel_exhaust_sym, ds);
+    ds' = ex[2];
+    inner_d = ex[0];
+    annots = ex[1];
+    body_e = callable_body(ast, inner_d);
+    if !(body_e is #none) {
+      sig = fn_sigs.get(inner_d);
+      if !(sig is #notFound) && !tab.verdicts.contains(inner_d) {
+        scc_set' = scc_set.set(inner_d, true);
+        scc_meas' = match annots.measure {
+          #none -> scc_meas,
+          mp -> match extract_affine_expr(ast, it, mp[0]) {
+            #none -> scc_meas,
+            aff -> scc_meas.set(inner_d, aff),
+          },
+        };
+        items' = items.push((inner_d, body_e, sig, annots));
+      };
+    };
+  };
+  if ext.items.len == 0 { (ar, tab, ext.ds) } else {
+    mems = loop mi {
+      initial .ms: [SccMemberData] = [];
+      while mi < ext.items.len;
+      match ext.items[mi] {
+        #outOfBounds -> {
+          break;
+        },
+        it_m -> {
+          did = it_m[0];
+          em: AffineExpr | #none = ext.scc_meas.get(did) else #notFound -> #none;
+          spec = FnWalkSpec(
+            def_id: did,
+            sig: it_m[2],
+            body: it_m[1],
+            scc_members: ext.scc_set,
+            fn_sigs:,
+            selected_calls:,
+            explicit_measure: em,
+            scc_measures: ext.scc_meas,
+          );
+          ana = analyze_fn_body(ast, it, ar, expr_types, spec);
+          nts = nt_by_def.get(did) else #notFound -> [];
+          md = SccMemberData(def_id: did, sig: it_m[2], annots: it_m[3], analysis: ana, neg_rec_calls: nts);
+          ms' = ms.push(md);
+        },
+      };
+    }.ms;
+    res = classify_scc(ar, tab, ast, it, expr_types, fix_cls, is_recursive, mems);
+    (res[0], res[1], ext.ds ++ res[2])
+  }
+}
+
+/// Runs the closed 6-entry termination catalog across [top_decls] in callee-first SCC order.
+analyze_unit_termination(
+  arena: TypeArena,
+  ast: AstArena,
+  it: StringInterner,
+  top_decls: [DeclId],
+  fn_sigs: Map(int, DescentFnSig),
+  expr_types: Map(int, TypeId),
+  selected_calls: Map(int, int),
+  fix_cls: Map(int, FixClassification),
+  non_total_calls: [NonTotalCallSite],
+  fuel_exhaust_sym: SymId,
+) -> (TypeArena, TerminationTable, [DiagDoc]) {
+  unit_flags = collect_unit_term_flags(ast, top_decls, it);
+  nt_by_def = loop i {
+    initial .m: Map(int, [NonTotalCallSite]) = Map();
+    while i < non_total_calls.len;
+    m' = match non_total_calls[i] {
+      #outOfBounds -> m,
+      site -> match site.enclosing_def {
+        #none -> m,
+        ow -> {
+          prev: [NonTotalCallSite] = m.get(ow) else #notFound -> [];
+          m.set(ow, prev.push(site))
+        },
+      },
+    };
+  }.m;
+  sccs = check_ordered_decl_sccs(ast, collect_all_callable_decls(ast, top_decls));
+  out = loop si {
+    initial .ar = arena;
+    initial .tab = termination_table_new();
+    initial .diags: [DiagDoc] = [];
+    while si < sccs.len;
+    match sccs[si] {
+      #outOfBounds -> {
+        break;
+      },
+      scc -> {
+        r = analyze_one_scc(
+          ar,
+          tab,
+          ast,
+          it,
+          fn_sigs,
+          expr_types,
+          selected_calls,
+          fix_cls,
+          nt_by_def,
+          unit_flags,
+          fuel_exhaust_sym,
+          scc.members,
+          scc.is_recursive,
+          diags,
+        );
+        ar' = r[0];
+        tab' = r[1];
+        diags' = r[2];
+      },
+    };
+  };
+  (out.ar, out.tab, out.diags)
+}
+
+/// Summary verifying every `check.descent.*` submodule is transitively linked.
+struct DescentModuleSummary { diag_codes: int, empty_table_proven: bool }
+
+/// Exercises core `descent` surfaces.
+descent_module_summary() -> DescentModuleSummary {
+  t = termination_table_new();
+  _codes = [
+    E_TOTAL_UNPROVED_TERMINATION,
+    E_INVALID_FUEL,
+    E_FUEL_SCC_MISMATCH,
+    E_INVALID_MEASURE,
+    E_PREALLOCATED_UNBOUNDED,
+  ];
+  _sol_ok = match solve_numeric_site(
+    NumericSiteCtx(param_names: [], param_intervals: [], local_defs: [], guards: []),
+  ) {
+    #sat(_) -> true,
+    #unsat -> false,
+    #refused -> false,
+  };
+  _ = _sol_ok;
+  DescentModuleSummary(diag_codes: _codes.len, empty_table_proven: termination_is_proven_total(t, 0))
+}

@@ -1,0 +1,441 @@
+//! Strictly iterative AST lowering for `@approx(...)` declarations (`R6-03/fptaylor-bounds`).
+//!
+//! Mirrors: crates/zed-check/src/error_bounds/lower.rs
+
+import check.descent.annots.{parse_int_lexeme};
+
+import check.error_bounds.annot.{
+  collect_approx_annots,
+  extract_param_bounds,
+  infer_fn_carrier,
+  parse_approx_annot,
+};
+
+import check.error_bounds.interval.{
+  ApproxSpec,
+  BoundInterval,
+  CheckedApproxSite,
+  EbDetailInfo,
+  EbUnboundedInfo,
+  ErrorBoundRefusal,
+  LoweredInputInfo,
+  LoweredNode,
+  LoweredNumericDag,
+  NumericCarrier,
+  carrier_label,
+  carrier_unit_roundoff,
+};
+
+import check.error_bounds.lower_util.{
+  compact_output_last,
+  finish_binary_op,
+  finish_call_op,
+  finish_unary_op,
+  parse_decimal_rat,
+};
+
+import check.error_bounds.plan.{check_lowered_dag};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import diag.text_util.{diag_int_dec};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import num.error.{ord_to_int};
+
+import num.int.{int_from_zed};
+
+import num.rat.{Rat, rat_cmp, rat_from_int, rat_is_positive, rat_to_string};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt};
+
+import syntax.ast.expr_ops.{BinOp, Param, UnaryOp};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Permanent diagnostic code for invalid/non-positive/sub-ULP `@approx` budgets.
+E_APPROX_INVALID_BUDGET = "E_APPROX_INVALID_BUDGET";
+
+/// Permanent diagnostic code for unbounded, infinite, or `may_nan` inputs under `@approx`.
+E_APPROX_UNBOUNDED_INPUT = "E_APPROX_UNBOUNDED_INPUT";
+
+/// Permanent diagnostic code for domain/derivative singularities under `@approx`.
+E_APPROX_SINGULARITY = "E_APPROX_SINGULARITY";
+
+/// Permanent diagnostic code when proved symbolic Taylor error exceeds `@approx` budget.
+E_APPROX_BUDGET_EXCEEDED = "E_APPROX_BUDGET_EXCEEDED";
+
+/// Permanent diagnostic code when `Fixed(m, n)` overflows or auto-integerization cannot fit.
+E_FIXED_OVERFLOW = "E_FIXED_OVERFLOW";
+
+/// Summary report emitted by [check_ast_approx_bounds].
+struct ErrorBoundReport {
+  verified: [CheckedApproxSite],
+  refusals: [ErrorBoundRefusal],
+  diagnostics: [DiagDoc],
+}
+
+/// Enforces `design/04-05 §4.1` rule 1: positive constant budget `>= u(carrier)`.
+validate_approx_budget(carrier: NumericCarrier, spec: ApproxSpec) -> #ok | #err(ErrorBoundRefusal) {
+  if spec.abs_err is #none && spec.rel_err is #none {
+    det = "`@approx(...)` requires at least one of `absErr:` or `relErr:`";
+    #err(#invalidBudget(EbDetailInfo(span: spec.span, detail: det)))
+  } else {
+    abs_err_check: #ok | #err(ErrorBoundRefusal) = match spec.abs_err {
+      #none -> #ok,
+      a -> if !rat_is_positive(a) {
+        det = "`@approx` `absErr` must be strictly positive, got " ++ rat_to_string(a);
+        #err(#invalidBudget(EbDetailInfo(span: spec.span, detail: det)))
+      } else { #ok },
+    };
+    match abs_err_check {
+      #err(e) -> #err(e),
+      #ok -> {
+        rel_err_check: #ok | #err(ErrorBoundRefusal) = match spec.rel_err {
+          #none -> #ok,
+          r -> if !rat_is_positive(r) {
+            det = "`@approx` `relErr` must be strictly positive, got " ++ rat_to_string(r);
+            #err(#invalidBudget(EbDetailInfo(span: spec.span, detail: det)))
+          } else {
+            u = carrier_unit_roundoff(carrier);
+            if ord_to_int(rat_cmp(r, u)) < 0 {
+              p1 = "`@approx` `relErr` (" ++ rat_to_string(r) ++ ") is smaller than `";
+              det = p1 ++ carrier_label(carrier) ++ "` unit roundoff (" ++ rat_to_string(u) ++ ")";
+              #err(#invalidBudget(EbDetailInfo(span: spec.span, detail: det)))
+            } else { #ok }
+          },
+        };
+        match rel_err_check {
+          #err(e) -> #err(e),
+          #ok -> if spec.prefer is #fixed && spec.abs_err is #none {
+            det = "`@approx(..., prefer: #fixed)` requires an explicit `absErr:` budget";
+            #err(#invalidBudget(EbDetailInfo(span: spec.span, detail: det)))
+          } else { #ok },
+        }
+      },
+    }
+  }
+}
+
+/// Formats worst-case corner witness pairs `(name, val)` into a comma-separated string.
+local format_witness(w: [(Utf8String, Rat)]) -> Utf8String = loop i {
+  initial .s = "";
+  while i < w.len;
+  match w[i] {
+    #outOfBounds -> {
+      break;
+    },
+    pair -> {
+      tok = pair[0] ++ " = " ++ rat_to_string(pair[1]);
+      s' = if i == 0 then tok else s ++ ", " ++ tok;
+    },
+  };
+}.s;
+
+/// Converts an [ErrorBoundRefusal] into a structured [DiagDoc].
+refusal_to_diag(refusal: ErrorBoundRefusal) -> DiagDoc = match refusal {
+  #invalidBudget(info) -> {
+    n1 = "budget must be a positive compile-time constant at least the carrier unit roundoff u ";
+    diag_with_note(diag_error(E_APPROX_INVALID_BUDGET, info.span, info.detail), n1 ++ "(`design/04-05 §4.1`)")
+  },
+  #unboundedInput(info) -> {
+    msg = "`@approx` input `" ++ info.param ++ "` lacks finite non-NaN static domain bounds";
+    note = "refine the parameter with a bounded interval such as `f32[-1.0..=1.0]`";
+    diag_with_note(diag_error(E_APPROX_UNBOUNDED_INPUT, info.span, msg), note)
+  },
+  #unsupportedExpr(info) -> diag_error(E_APPROX_INVALID_BUDGET, info.span, info.detail),
+  #singularity(info) -> {
+    p1 = "`@approx` encounters a singularity in `" ++ info.op ++ "` on interval [";
+    msg = p1 ++ rat_to_string(info.interval.lo) ++ ", " ++ rat_to_string(info.interval.hi) ++ "]";
+    note = "narrow the input domain away from the singularity or switch to `absErr:`";
+    diag_with_note(diag_error(E_APPROX_SINGULARITY, info.span, msg), note)
+  },
+  #budgetExceeded(info) -> {
+    p1 = "proved error bound " ++ rat_to_string(info.proved) ++ " exceeds declared `@approx` budget ";
+    d0 = diag_error(E_APPROX_BUDGET_EXCEEDED, info.span, p1 ++ rat_to_string(info.budget));
+    if info.witness.len > 0 {
+      diag_with_note(d0, "worst-case corner witness: " ++ format_witness(info.witness))
+    } else { d0 }
+  },
+  #fixedOverflow(info) -> {
+    msg = if info.declared_int_bits == 0 {
+      "cannot synthesize an overflow-free fixed-point container meeting `absErr:`"
+    } else {
+      p1 = "fixed-point overflow: requires " ++ diag_int_dec(info.required_int_bits);
+      p1 ++ " integer bits, declared " ++ diag_int_dec(info.declared_int_bits)
+    };
+    d0 = diag_error(E_FIXED_OVERFLOW, info.span, msg);
+    if info.witness.len > 0 {
+      diag_with_note(d0, "overflow corner witness: " ++ format_witness(info.witness))
+    } else { d0 }
+  },
+};
+
+/// Worklist step for iterative AST-to-DAG lowering.
+local type LowerStep = #eval(ExprId)
+  | #bindLocal(SymId)
+  | #exitScope(int)
+  | #finishUnary(UnaryOp, Span)
+  | #finishBinary(BinOp, Span)
+  | #finishCall(Utf8String, int, Span);
+
+/// Threaded state for lowering one function body into a [LoweredNumericDag].
+local struct LowerState {
+  env: Map(int, int),
+  undo: [(int, int | #none)],
+  nodes: [LoweredNode],
+  vals: [int],
+  stk: [LowerStep],
+  err: ErrorBoundRefusal | #none,
+}
+
+/// Evaluates a call or block expression during AST-to-DAG lowering.
+local step_lower_eval_compound(
+  ast: AstArena,
+  it: StringInterner,
+  eid: ExprId,
+  sp: Span,
+  st: LowerState,
+) -> LowerState = match arena_expr(ast, eid) {
+  #call(c) -> match arena_expr(ast, c.callee) {
+    #name(csym) -> {
+      cn = match interner_resolve(it, csym) { #none -> "", s -> s };
+      s1 = st.stk.push(#finishCall(cn, c.args.len, sp));
+      s2 = loop {
+        initial i = c.args.len - 1;
+        initial .s = s1;
+        while i >= 0;
+        s' = match c.args[i] { #outOfBounds -> s, a -> match a.value { #none -> s, v -> s.push(#eval(v)) } };
+        i' = i - 1;
+      }.s;
+      st with { stk = s2 }
+    },
+    _ -> st with { err = #unsupportedExpr(EbDetailInfo(span: sp, detail: "indirect call unsupported")) },
+  },
+  #block(b) -> match b.tail {
+    #none -> st with { err = #unsupportedExpr(EbDetailInfo(span: sp, detail: "block missing tail")) },
+    t -> {
+      s1 = st.stk.push(#exitScope(st.undo.len)).push(#eval(t));
+      s2 = loop {
+        initial i = b.stmts.len - 1;
+        initial .s = s1;
+        while i >= 0;
+        sid = b.stmts[i] else #outOfBounds -> -1;
+        s' = match arena_stmt(ast, sid) {
+          #bind(sb) -> match sb.targets[0] {
+            #outOfBounds -> s,
+            #wild -> s,
+            #name(nm) -> s.push(#bindLocal(nm)).push(#eval(sb.value)),
+          },
+          _ -> s,
+        };
+        i' = i - 1;
+      }.s;
+      st with { stk = s2 }
+    },
+  },
+  _ -> st with { err = #unsupportedExpr(EbDetailInfo(span: sp, detail: "unsupported `@approx` expr")) },
+};
+
+/// Evaluates one `#eval` step in [lower_fn_body].
+local step_lower_eval(
+  ast: AstArena,
+  it: StringInterner,
+  carrier: NumericCarrier,
+  eid: ExprId,
+  st: LowerState,
+) -> LowerState {
+  sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+  match arena_expr(ast, eid) {
+    #name(sym) -> match st.env.get(sym.raw) {
+      #notFound -> st with {
+        err = #unsupportedExpr(EbDetailInfo(span: sp, detail: "unbound variable in `@approx` body")),
+      },
+      nid -> st with { vals = st.vals.push(nid) },
+    },
+    #int(sym) -> {
+      raw = match interner_resolve(it, sym) { #none -> "", s -> s };
+      match parse_int_lexeme(raw) {
+        #none -> st with { err = #unsupportedExpr(EbDetailInfo(span: sp, detail: "bad int literal")) },
+        v -> {
+          nid = st.nodes.len;
+          st with {
+            nodes = st.nodes.push(LoweredNode(op: #const(rat_from_int(int_from_zed(v))), carrier:)),
+            vals = st.vals.push(nid),
+          }
+        },
+      }
+    },
+    #float(sym) -> {
+      raw = match interner_resolve(it, sym) { #none -> "", s -> s };
+      match parse_decimal_rat(raw) {
+        #none -> st with { err = #unsupportedExpr(EbDetailInfo(span: sp, detail: "bad float literal")) },
+        r -> {
+          nid = st.nodes.len;
+          st with { nodes = st.nodes.push(LoweredNode(op: #const(r), carrier:)), vals = st.vals.push(nid) }
+        },
+      }
+    },
+    #unary(u) -> st with { stk = st.stk.push(#finishUnary(u.op, sp)).push(#eval(u.operand)) },
+    #binary(b) -> st with {
+      stk = st.stk.push(#finishBinary(b.op, sp)).push(#eval(b.rhs)).push(#eval(b.lhs)),
+    },
+    _ -> step_lower_eval_compound(ast, it, eid, sp, st),
+  }
+}
+
+/// Executes one non-`#eval` step during AST-to-DAG lowering.
+local step_lower_finish(
+  step: LowerStep,
+  carrier: NumericCarrier,
+  base: LowerState,
+) -> LowerState = match step {
+  #eval(_) -> base,
+  #bindLocal(sym) -> match base.vals.pop() {
+    #empty -> base,
+    (vs, nid) -> {
+      prev: int | #none = base.env.get(sym.raw) else #notFound -> #none;
+      base with { env = base.env.set(sym.raw, nid), undo = base.undo.push((sym.raw, prev)), vals = vs }
+    },
+  },
+  #exitScope(mark) -> {
+    rb = loop {
+      initial .u = base.undo;
+      initial .ev = base.env;
+      while u.len > mark;
+      match u.pop() {
+        #empty -> {
+          break;
+        },
+        (ru, entry) -> {
+          u' = ru;
+          ev' = match entry[1] { #none -> ev.remove(entry[0]), pv -> ev.set(entry[0], pv) };
+        },
+      };
+    };
+    base with { undo = rb.u, env = rb.ev }
+  },
+  #finishUnary(op, sp) -> match base.vals.pop() {
+    #empty -> base,
+    (vs, a) -> match finish_unary_op(op, a, sp) {
+      #err(e) -> base with { err = e },
+      #ok(lop) -> {
+        nid = base.nodes.len;
+        base with { nodes = base.nodes.push(LoweredNode(op: lop, carrier:)), vals = vs.push(nid) }
+      },
+    },
+  },
+  #finishBinary(op, sp) -> match base.vals.pop() {
+    #empty -> base,
+    (v1, b) -> match v1.pop() {
+      #empty -> base,
+      (v0, a) -> match finish_binary_op(op, a, b, sp) {
+        #err(e) -> base with { err = e },
+        #ok(lop) -> {
+          nid = base.nodes.len;
+          base with { nodes = base.nodes.push(LoweredNode(op: lop, carrier:)), vals = v0.push(nid) }
+        },
+      },
+    },
+  },
+  #finishCall(cn, argc, sp) -> {
+    start = if base.vals.len >= argc then base.vals.len - argc else 0;
+    args = base.vals.slice(start, base.vals.len);
+    match finish_call_op(cn, args, sp) {
+      #err(e) -> base with { err = e },
+      #ok(lop) -> {
+        nid = base.nodes.len;
+        base with {
+          nodes = base.nodes.push(LoweredNode(op: lop, carrier:)),
+          vals = base.vals.slice(0, start).push(nid),
+        }
+      },
+    }
+  },
+};
+
+/// Lowers one function body into a [LoweredNumericDag] iteratively.
+lower_fn_body(
+  ast: AstArena,
+  it: StringInterner,
+  arena: TypeArena,
+  fn_name: Utf8String,
+  params: [Param],
+  body: ExprId,
+  param_tys: [TypeId],
+  carrier: NumericCarrier,
+  span: Span,
+) -> #ok(LoweredNumericDag) | #err(ErrorBoundRefusal) {
+  init = loop i {
+    initial .env: Map(int, int) = Map();
+    initial .nodes: [LoweredNode] = [];
+    initial .err: ErrorBoundRefusal | #none = #none;
+    while i < params.len && err is #none;
+    match params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        pname = match interner_resolve(it, p.name) { #none -> "arg", s -> s };
+        match param_tys[i] {
+          #outOfBounds -> {
+            err' = #unboundedInput(EbUnboundedInfo(span: p.span, param: pname));
+          },
+          tid -> match extract_param_bounds(arena, tid, pname, p.span) {
+            #err(e) -> {
+              err' = e;
+            },
+            #ok(dom) -> {
+              nid = nodes.len;
+              nodes' = nodes.push(
+                LoweredNode(op: #input(LoweredInputInfo(index: i, name: pname, domain: dom)), carrier:),
+              );
+              env' = env.set(p.name.raw, nid);
+            },
+          },
+        };
+      },
+    };
+  };
+  match init.err {
+    #none -> {
+      fin = loop {
+        initial .st = LowerState(
+          env: init.env,
+          undo: [],
+          nodes: init.nodes,
+          vals: [],
+          stk: [#eval(body)],
+          err: #none,
+        );
+        while st.stk.len > 0 && st.err is #none;
+        match st.stk.pop() {
+          #empty -> {
+            break;
+          },
+          (rest, step) -> {
+            base = st with { stk = rest };
+            st' = match step {
+              #eval(eid) -> step_lower_eval(ast, it, carrier, eid, base),
+              other -> step_lower_finish(other, carrier, base),
+            };
+          },
+        };
+      }.st;
+      match fin.err {
+        #none -> {
+          out_id = fin.vals[fin.vals.len - 1] else #outOfBounds -> 0;
+          nodes = compact_output_last(fin.nodes, out_id, carrier);
+          #ok(LoweredNumericDag(name: fn_name, span:, nodes:))
+        },
+        e -> #err(e),
+      }
+    },
+    e -> #err(e),
+  }
+}

@@ -1,0 +1,273 @@
+//! Receiver shape inference, return-kind indexing, and pattern checking for `@erased`.
+//!
+//! Mirrors: crates/zed-check/src/erased/recv.rs
+
+import check.erased.index.{ErasedIndex, WalkState, WalkTask, index_owner_for_erased_field};
+
+import check.erased.model.{
+  ErasedRuntimeReadInfo,
+  SpecContext,
+  erased_sym_str,
+  spec_context_allows_erased_read,
+};
+
+import check.erased.recv_block.{resolve_block_recv_kind};
+
+import check.erased.type_scope.{RecvKind, resolve_type_kind, scoped_struct_get};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr, arena_pat};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId};
+
+import syntax.ast.ty_pat.{PatField};
+
+/// Combines explicit annotation [RecvKind] with inferred RHS [RecvKind].
+merge_bind_recv_kind(explicit: RecvKind | #none, inferred: RecvKind | #none) -> RecvKind
+  | #none = match explicit {
+  #anonRecord -> match inferred { #none -> #anonRecord, inf -> inf },
+  #none -> inferred,
+  other -> other,
+};
+
+/// Resolves field, function-return, and method-return [RecvKind] entries in [idx].
+resolve_index_kinds(
+  ast: AstArena,
+  idx: ErasedIndex,
+  struct_fields: [(DeclId, DeclId, SymId, int)],
+  fn_rets: [(SymId, int | #none)],
+  method_rets: [(SymId, SymId, int | #none)],
+) -> ErasedIndex {
+  fk = loop i {
+    initial .m = idx.field_kinds;
+    while i < struct_fields.len;
+    m' = match struct_fields[i] {
+      #outOfBounds -> m,
+      row -> match resolve_type_kind(ast, idx.top_type_targets, idx.type_alias_rhs, #none, row[3]) {
+        #none -> m,
+        rk -> m.set((row[0], row[2].raw), rk),
+      },
+    };
+  }.m;
+  fr = loop i {
+    initial .m = idx.fn_return_kinds;
+    while i < fn_rets.len;
+    match fn_rets[i] {
+      #outOfBounds -> {
+        break;
+      },
+      row -> {
+        rk = match row[1] {
+          #none -> #none,
+          tid -> resolve_type_kind(ast, idx.top_type_targets, idx.type_alias_rhs, #none, tid),
+        };
+        m' = m.set(row[0].raw, rk);
+      },
+    };
+  }.m;
+  mr = loop i {
+    initial .m = idx.method_return_kinds;
+    while i < method_rets.len;
+    m' = match method_rets[i] {
+      #outOfBounds -> m,
+      row -> match idx.top_structs.get(row[0].raw) {
+        #notFound -> m,
+        sdid -> {
+          rk = match row[2] {
+            #none -> #none,
+            tid -> resolve_type_kind(ast, idx.top_type_targets, idx.type_alias_rhs, #none, tid),
+          };
+          m.set((sdid, row[1].raw), rk)
+        },
+      },
+    };
+  }.m;
+  idx with { field_kinds = fk, fn_return_kinds = fr, method_return_kinds = mr }
+}
+
+/// Infers the [RecvKind] of expression [eid] strictly iteratively.
+infer_receiver_kind(ast: AstArena, idx: ErasedIndex, st: WalkState, eid: ExprId) -> RecvKind | #none {
+  unw = loop {
+    initial .cur = eid;
+    initial .steps: [(int, SymId)] = [];
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #field(f) -> {
+        steps' = steps.push((0, f.field));
+        cur' = f.receiver;
+      },
+      #safeField(f) -> {
+        steps' = steps.push((0, f.field));
+        cur' = f.receiver;
+      },
+      #methodCall(mc) -> {
+        steps' = steps.push((1, mc.method));
+        cur' = mc.receiver;
+      },
+      #index(ix) -> {
+        steps' = steps.push((2, SymId(raw: 0)));
+        cur' = ix.receiver;
+      },
+      #with(w) -> {
+        cur' = w.base;
+      },
+      #withFacet(wf) -> {
+        cur' = wf.base;
+      },
+      #without(wo) -> {
+        cur' = wo.base;
+      },
+      #annotated(a) -> {
+        cur' = a.expr;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  base_kind = match arena_expr(ast, unw.cur) {
+    #this -> match st.this_struct { #none -> #none, d -> #struct(d) },
+    #name(sym) -> st.var_structs.get(sym.raw) else #notFound -> #none,
+    #record(_) -> #literalRecord,
+    #block(_) -> resolve_block_recv_kind(ast, idx, st, unw.cur),
+    #call(c) -> match arena_expr(ast, c.callee) {
+      #name(sym) -> if st.var_structs.contains(sym.raw) { #none } else {
+        match scoped_struct_get(st.struct_scope, sym) {
+          #none -> idx.fn_return_kinds.get(sym.raw) else #notFound -> #none,
+          d -> #struct(d),
+        }
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  };
+  loop {
+    initial i = unw.steps.len - 1;
+    initial .rk: RecvKind | #none = base_kind;
+    while i >= 0 && !(rk is #none);
+    match unw.steps[i] {
+      #outOfBounds -> {
+        break;
+      },
+      step -> {
+        rk' = match rk {
+          #struct(sd) -> if step[0] == 0 {
+            idx.field_kinds.get((sd, step[1].raw)) else #notFound -> #none
+          } else if step[0] == 1 {
+            idx.method_return_kinds.get((sd, step[1].raw)) else #notFound -> #none
+          } else { #none },
+          #arrayOf(sd) -> if step[0] == 2 then #struct(sd) else #none,
+          _ -> #none,
+        };
+      },
+    };
+    i' = i - 1;
+  }.rk
+}
+
+/// Checks a field projection `(receiver_kind, field)` against `@erased` read discipline.
+check_erased_field_read(
+  st: WalkState,
+  idx: ErasedIndex,
+  interner: StringInterner,
+  receiver_kind: RecvKind | #none,
+  field: SymId,
+  span: Span,
+  ctx: SpecContext,
+) -> WalkState = match index_owner_for_erased_field(idx, receiver_kind, field) {
+  #none -> st,
+  owner -> if spec_context_allows_erased_read(ctx) {
+    st with { spec_reads_verified = st.spec_reads_verified + 1 }
+  } else {
+    r = #runtimeRead(
+      ErasedRuntimeReadInfo(
+        span:,
+        owner: erased_sym_str(interner, owner),
+        field: erased_sym_str(interner, field),
+        is_field: true,
+      ),
+    );
+    st with { refusals = st.refusals.push(r) }
+  },
+};
+
+/// Checks destructured struct/record pattern fields [fields] against [rk].
+local step_pat_fields(
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  stack: [WalkTask],
+  fields: [PatField],
+  sd: DeclId | #none,
+  rk: RecvKind | #none,
+  ctx: SpecContext,
+) -> (WalkState, [WalkTask]) {
+  res = loop i {
+    initial .s = st;
+    initial .w = stack;
+    while i < fields.len;
+    match fields[i] {
+      #outOfBounds -> {
+        break;
+      },
+      f -> {
+        s' = check_erased_field_read(s, idx, interner, rk, f.name, f.span, ctx);
+        fk: RecvKind | #none = match sd {
+          #none -> #none,
+          d -> idx.field_kinds.get((d, f.name.raw)) else #notFound -> #none,
+        };
+        w' = match f.pat {
+          #none -> w.push(#bindLocal(f.name, fk, false, #knownPure)),
+          sub -> w.push(#pat(sub, fk, ctx)),
+        };
+      },
+    };
+  };
+  (res.s, res.w)
+}
+
+/// Checks a pattern [pid] against [scrut_kind] for runtime destructuring of `@erased` fields.
+step_pat(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  stack: [WalkTask],
+  pid: PatId,
+  scrut_kind: RecvKind | #none,
+  ctx: SpecContext,
+) -> (WalkState, [WalkTask]) = match arena_pat(ast, pid) {
+  #name(sym) -> (st, stack.push(#bindLocal(sym, scrut_kind, false, #knownPure))),
+  #ctor(ct) -> {
+    sd: DeclId | #none = if ct.path.len > 0 {
+      scoped_struct_get(st.struct_scope, ct.path[ct.path.len - 1] else #outOfBounds -> SymId(raw: 0))
+    } else { #none };
+    rk: RecvKind | #none = match sd { #none -> scrut_kind, d -> #struct(d) };
+    step_pat_fields(interner, idx, st, stack, ct.fields, sd, rk, ctx)
+  },
+  #record(fs) -> {
+    sd: DeclId | #none = match scrut_kind { #struct(d) -> d, _ -> #none };
+    step_pat_fields(interner, idx, st, stack, fs, sd, scrut_kind, ctx)
+  },
+  #tuple(ps) -> (
+    st,
+    loop i {
+      initial .w = stack;
+      while i < ps.len;
+      w' = w.push(#pat(ps[i] else #outOfBounds -> -1, #none, ctx));
+    }.w,
+  ),
+  #or(ps) -> (
+    st,
+    loop i {
+      initial .w = stack;
+      while i < ps.len;
+      w' = w.push(#pat(ps[i] else #outOfBounds -> -1, scrut_kind, ctx));
+    }.w,
+  ),
+  _ -> (st, stack),
+};

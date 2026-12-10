@@ -1,0 +1,144 @@
+//! Structural AST shape verification for relational [TheoryLawKind] tags and top-level dispatch.
+//!
+//! Mirrors: crates/zed-check/src/theories/law_shape.rs
+
+import check.theories.expr.{TheoryExpr, theory_bool_lit};
+
+import check.theories.law_shape.{
+  as_bin_call,
+  as_bound_var,
+  as_eq,
+  check_associative,
+  check_commutative,
+  check_distributive,
+  check_idempotent,
+  check_identity,
+  check_inverse,
+  is_bound_sym,
+};
+
+import check.theories.model.{TheoryLaw};
+
+import intern.interner.{SymId};
+
+/// Checks reflexivity law shape `rel(a, a)`.
+local check_reflexive(item: TheoryLaw, rel: SymId) -> bool {
+  if item.premises.len != 0 { false } else {
+    match as_bin_call(item.conclusion, rel) {
+      #none -> false,
+      cp -> match as_bound_var(cp[0], item.binders) {
+        #none -> false,
+        va -> is_bound_sym(cp[1], item.binders, va),
+      },
+    }
+  }
+}
+
+/// Tests whether [premises] contains `rel(x, y)`.
+local has_rel_premise(
+  premises: [TheoryExpr],
+  rel: SymId,
+  binders: [SymId],
+  vx: SymId,
+  vy: SymId,
+) -> bool = loop i {
+  initial .found = false;
+  while i < premises.len && !found;
+  p = premises[i] else #outOfBounds -> theory_bool_lit(false);
+  found' = match as_bin_call(p, rel) {
+    #none -> found,
+    cp -> if is_bound_sym(cp[0], binders, vx) && is_bound_sym(cp[1], binders, vy) then true else found,
+  };
+}.found;
+
+/// Checks antisymmetry law shape `rel(a, b) => rel(b, a) => a == b`.
+local check_antisymmetric(item: TheoryLaw, rel: SymId) -> bool {
+  if item.premises.len != 2 { false } else {
+    match as_eq(item.conclusion) {
+      #none -> false,
+      eqp -> match as_bound_var(eqp[0], item.binders) {
+        #none -> false,
+        va -> match as_bound_var(eqp[1], item.binders) {
+          #none -> false,
+          vb -> va.raw != vb.raw
+            && has_rel_premise(item.premises, rel, item.binders, va, vb)
+            && has_rel_premise(item.premises, rel, item.binders, vb, va),
+        },
+      },
+    }
+  }
+}
+
+/// Checks transitivity law shape `rel(a, b) => rel(b, c) => rel(a, c)`.
+local check_transitive(item: TheoryLaw, rel: SymId) -> bool {
+  if item.premises.len != 2 { false } else {
+    match as_bin_call(item.conclusion, rel) {
+      #none -> false,
+      cp -> match as_bound_var(cp[0], item.binders) {
+        #none -> false,
+        va -> match as_bound_var(cp[1], item.binders) {
+          #none -> false,
+          vc -> if va.raw == vc.raw { false } else {
+            loop i {
+              initial .ok = false;
+              while i < item.premises.len && !ok;
+              p1 = item.premises[i] else #outOfBounds -> theory_bool_lit(false);
+              ok' = match as_bin_call(p1, rel) {
+                #none -> ok,
+                p1c -> if is_bound_sym(p1c[0], item.binders, va) {
+                  match as_bound_var(p1c[1], item.binders) {
+                    #none -> ok,
+                    vb -> if vb.raw != va.raw
+                      && vb.raw != vc.raw
+                      && has_rel_premise(item.premises, rel, item.binders, vb, vc) { true } else { ok },
+                  }
+                } else { ok },
+              };
+            }.ok
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Checks totality law shape `rel(a, b) || rel(b, a)`.
+local check_total(item: TheoryLaw, rel: SymId) -> bool {
+  if item.premises.len != 0 { false } else {
+    match item.conclusion {
+      #binary(b) -> if b.op is #or {
+        match as_bin_call(b.lhs, rel) {
+          #none -> false,
+          lp -> match as_bin_call(b.rhs, rel) {
+            #none -> false,
+            rp -> match as_bound_var(lp[0], item.binders) {
+              #none -> false,
+              va -> match as_bound_var(lp[1], item.binders) {
+                #none -> false,
+                vb -> va.raw != vb.raw
+                  && is_bound_sym(rp[0], item.binders, vb)
+                  && is_bound_sym(rp[1], item.binders, va),
+              },
+            },
+          },
+        }
+      } else { false },
+      _ -> false,
+    }
+  }
+}
+
+/// Returns `true` iff [item]'s binders, premises, and conclusion structurally match its `kind`.
+law_kind_matches_ast(item: TheoryLaw) -> bool = match item.kind {
+  #custom -> true,
+  #associative(op) -> check_associative(item, op),
+  #commutative(op) -> check_commutative(item, op),
+  #identity(info) -> check_identity(item, info.op, info.identity),
+  #inverse(info) -> check_inverse(item, info.op, info.inv, info.identity),
+  #idempotent(op) -> check_idempotent(item, op),
+  #distributive(info) -> check_distributive(item, info.outer, info.inner),
+  #reflexive(rel) -> check_reflexive(item, rel),
+  #antisymmetric(rel) -> check_antisymmetric(item, rel),
+  #transitive(rel) -> check_transitive(item, rel),
+  #total(rel) -> check_total(item, rel),
+};

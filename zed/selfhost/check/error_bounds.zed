@@ -1,0 +1,81 @@
+//! Frontend static roundoff/quantization error-bound checking, `@approx`, and `prefer: #fixed` planning.
+//!
+//! Mirrors: crates/zed-check/src/error_bounds.rs
+
+import check.error_bounds.annot.{parse_approx_annot};
+
+import check.error_bounds.eval_run.{eval_dag};
+
+import check.error_bounds.interval.{
+  ApproxPrefer,
+  ApproxSpec,
+  BoundInterval,
+  CheckedApproxSite,
+  ErrorBoundRefusal,
+  FixedAutoPlan,
+  FixedContainer,
+  LoweredNode,
+  LoweredNumericDag,
+  LoweredOp,
+  NumericCarrier,
+  bound_interval_new,
+  carrier_abs_floor,
+  carrier_label,
+  carrier_max_finite,
+  carrier_unit_roundoff,
+  rat_inv_pow2,
+  rat_pow2,
+};
+
+import check.error_bounds.lower.{
+  E_APPROX_BUDGET_EXCEEDED,
+  E_APPROX_INVALID_BUDGET,
+  E_APPROX_SINGULARITY,
+  E_APPROX_UNBOUNDED_INPUT,
+  E_FIXED_OVERFLOW,
+  ErrorBoundReport,
+  refusal_to_diag,
+  validate_approx_budget,
+};
+
+import check.error_bounds.lower_unit.{check_ast_approx_bounds};
+
+import check.error_bounds.lower_util.{is_exact_const_in_carrier};
+
+import check.error_bounds.plan.{check_lowered_dag, plan_fixed_auto, verify_fixed_carrier};
+
+import intern.interner.{StringInterner};
+
+import num.rat.{rat_is_zero};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Convenience entry invoking [check_ast_approx_bounds] over parsed unit declarations.
+check_unit_approx_bounds(
+  ast: AstArena,
+  top_decls: [DeclId],
+  arena: TypeArena,
+  fn_sigs: Map(int, ([TypeId], TypeId)),
+  interner: StringInterner,
+) -> ErrorBoundReport = check_ast_approx_bounds(ast, top_decls, arena, fn_sigs, interner);
+
+/// Summary verifying core `check.error_bounds.*` surfaces are transitively linked.
+struct ErrorBoundsModuleSummary { diag_codes: int, f64_roundoff_ok: bool }
+
+/// Exercises core `error_bounds` diagnostic codes and carrier roundoff predicates.
+error_bounds_module_summary() -> ErrorBoundsModuleSummary {
+  codes = [
+    E_APPROX_INVALID_BUDGET,
+    E_APPROX_UNBOUNDED_INPUT,
+    E_APPROX_SINGULARITY,
+    E_APPROX_BUDGET_EXCEEDED,
+    E_FIXED_OVERFLOW,
+  ];
+  u = carrier_unit_roundoff(#exact);
+  ok = rat_is_zero(u) && carrier_label(#f64) == "f64";
+  ErrorBoundsModuleSummary(diag_codes: codes.len, f64_roundoff_ok: ok)
+}

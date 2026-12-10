@@ -1,0 +1,281 @@
+//! Morphism operation, predicate, and law verification helpers plus morphism BLAKE3 hashing.
+//!
+//! Mirrors: crates/zed-check/src/theories/ops_morph.rs
+
+import check.theories.error.{ErrInvalidMorphism, TheoryError};
+
+import check.theories.expr_rename.{alpha_equiv_law, morphism_arrows_compatible, rename_law};
+
+import check.theories.hash.{sym_str};
+
+import check.theories.model.{ExpandedTheory, TheoryId};
+
+import diag.text_util.{diag_int_dec, str_cmp_bytes};
+
+import hash.digest.{Digest, digest_eq};
+
+import hash.hasher.{Hasher};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+/// Specification of a theory morphism `f(src: SourceTheory(T)) -> TargetTheory(T)`.
+struct TheoryMorphismSpec {
+  name: SymId,
+  source: TheoryId,
+  target: TheoryId,
+  op_map: [(SymId, SymId)],
+  law_transport: [(SymId, SymId)],
+  span: Span,
+}
+
+/// Verified theory morphism allowing theorems over target to transport across models of source.
+struct VerifiedMorphism {
+  source_interface_digest: Digest,
+  target_interface_digest: Digest,
+  morphism_digest: Digest,
+}
+
+/// Helper building an `#invalidMorphism` error.
+mk_morph_err(
+  mname: Utf8String,
+  sname: Utf8String,
+  dname: Utf8String,
+  detail: Utf8String,
+  span: Span,
+) -> TheoryError = #invalidMorphism(
+  ErrInvalidMorphism(morphism: mname, source_theory: sname, target_theory: dname, detail:, span:),
+);
+
+/// Checks operation mappings, arities, and partial-arrow guards of a theory morphism.
+check_morphism_ops(
+  src: ExpandedTheory,
+  dst: ExpandedTheory,
+  morphism: TheoryMorphismSpec,
+  op_map: Map(int, SymId),
+  mname: Utf8String,
+  sname: Utf8String,
+  dname: Utf8String,
+  interner: StringInterner,
+  errs: [TheoryError],
+) -> [TheoryError] = loop i {
+  initial .acc = errs;
+  while i < dst.ops.len;
+  match dst.ops[i] {
+    #outOfBounds -> {
+      break;
+    },
+    dst_op -> {
+      doname = sym_str(interner, dst_op.name);
+      match op_map.get(dst_op.name.raw) {
+        #notFound -> {
+          det = "target operation `" ++ doname ++ "` has no source mapping";
+          acc' = acc.push(mk_morph_err(mname, sname, dname, det, morphism.span));
+        },
+        src_op_sym -> match src.op_index.get(src_op_sym.raw) {
+          #notFound -> {
+            p1 = "mapped source operation `" ++ sym_str(interner, src_op_sym);
+            det = p1 ++ "` does not exist in `" ++ sname ++ "`";
+            acc' = acc.push(mk_morph_err(mname, sname, dname, det, morphism.span));
+          },
+          src_idx -> {
+            src_op = src.ops[src_idx];
+            if !(src_op is #outOfBounds) {
+              if src_op.arity != dst_op.arity {
+                p1 = "arity mismatch for target op `" ++ doname ++ "` (expected ";
+                det = p1
+                  ++ diag_int_dec(dst_op.arity)
+                  ++ ", source has "
+                  ++ diag_int_dec(src_op.arity)
+                  ++ ")";
+                acc' = acc.push(mk_morph_err(mname, sname, dname, det, morphism.span));
+              } else if !morphism_arrows_compatible(src_op.arrows, dst_op.arrows, op_map) {
+                p1 = "arrow/guard signature mismatch for target op `" ++ doname;
+                det = p1 ++ "` mapped to `" ++ sym_str(interner, src_op_sym) ++ "`";
+                acc' = acc.push(mk_morph_err(mname, sname, dname, det, morphism.span));
+              };
+            };
+          },
+        },
+      };
+    },
+  };
+}.acc;
+
+/// Checks `@erased` predicate compatibility across a theory morphism.
+check_morphism_preds(
+  src: ExpandedTheory,
+  dst: ExpandedTheory,
+  morphism: TheoryMorphismSpec,
+  mname: Utf8String,
+  sname: Utf8String,
+  dname: Utf8String,
+  interner: StringInterner,
+  errs: [TheoryError],
+) -> [TheoryError] {
+  src_preds = loop i {
+    initial .m: Map(int, (int, Digest)) = Map();
+    while i < src.erased_predicates.len;
+    match src.erased_predicates[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        m' = m.set(p.name.raw, (p.arity, p.signature_digest));
+      },
+    };
+  }.m;
+  loop i {
+    initial .acc = errs;
+    while i < dst.erased_predicates.len;
+    match dst.erased_predicates[i] {
+      #outOfBounds -> {
+        break;
+      },
+      dp -> {
+        ok = match src_preds.get(dp.name.raw) {
+          #notFound -> false,
+          sp -> sp[0] == dp.arity && digest_eq(sp[1], dp.signature_digest),
+        };
+        if !ok {
+          p1 = "target `@erased` predicate `" ++ sym_str(interner, dp.name);
+          det = p1 ++ "` is missing or incompatible in `" ++ sname ++ "`";
+          acc' = acc.push(mk_morph_err(mname, sname, dname, det, morphism.span));
+        };
+      },
+    };
+  }.acc
+}
+
+/// Checks transported theory laws across a theory morphism.
+check_morphism_laws(
+  src: ExpandedTheory,
+  dst: ExpandedTheory,
+  morphism: TheoryMorphismSpec,
+  op_map: Map(int, SymId),
+  mname: Utf8String,
+  sname: Utf8String,
+  dname: Utf8String,
+  interner: StringInterner,
+  errs: [TheoryError],
+) -> [TheoryError] {
+  law_map = loop i {
+    initial .m: Map(int, SymId) = Map();
+    while i < morphism.law_transport.len;
+    m' = match morphism.law_transport[i] { #outOfBounds -> m, p -> m.set(p[0].raw, p[1]) };
+  }.m;
+  loop i {
+    initial .acc = errs;
+    while i < dst.laws.len;
+    match dst.laws[i] {
+      #outOfBounds -> {
+        break;
+      },
+      dl -> {
+        dlname = sym_str(interner, dl.name);
+        match law_map.get(dl.name.raw) {
+          #notFound -> {
+            det = "target law `" ++ dlname ++ "` is not transported from `" ++ sname ++ "`";
+            acc' = acc.push(mk_morph_err(mname, sname, dname, det, morphism.span));
+          },
+          sl_sym -> match src.law_index.get(sl_sym.raw) {
+            #notFound -> {
+              p1 = "source law `" ++ sym_str(interner, sl_sym);
+              det = p1 ++ "` does not exist in `" ++ sname ++ "`";
+              acc' = acc.push(mk_morph_err(mname, sname, dname, det, morphism.span));
+            },
+            sidx -> {
+              sl = src.laws[sidx];
+              if !(sl is #outOfBounds) {
+                renamed = rename_law(dl, op_map, Map());
+                if !alpha_equiv_law(sl, renamed) {
+                  p1 = "source law `" ++ sym_str(interner, sl_sym);
+                  det = p1 ++ "` does not match op-renamed target law `" ++ dlname ++ "`";
+                  acc' = acc.push(mk_morph_err(mname, sname, dname, det, morphism.span));
+                };
+              };
+            },
+          },
+        };
+      },
+    };
+  }.acc
+}
+
+/// Sorts `(Utf8String, Utf8String)` pairs lexicographically (`O(n log n)`).
+local sort_str_pairs(xs: [(Utf8String, Utf8String)]) -> [(Utf8String, Utf8String)] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .arr = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [(Utf8String, Utf8String)] = [];
+        while lo < n;
+        mid = min(lo + width, n);
+        hi = min(lo + width * 2, n);
+        merged = loop {
+          initial .i = lo;
+          initial .j = mid;
+          initial .acc = out;
+          while i < mid && j < hi;
+          ei = arr[i] else #outOfBounds -> ("", "");
+          ej = arr[j] else #outOfBounds -> ("", "");
+          c1 = str_cmp_bytes(ei[0], ej[0]);
+          ord = if c1 != 0 then c1 else str_cmp_bytes(ei[1], ej[1]);
+          if ord <= 0 {
+            acc' = acc.push(ei);
+            i' = i + 1;
+          } else {
+            acc' = acc.push(ej);
+            j' = j + 1;
+          };
+        };
+        t1 = loop {
+          initial i = merged.i;
+          initial .acc = merged.acc;
+          while i < mid;
+          acc' = acc.push(arr[i] else #outOfBounds -> ("", ""));
+          i' = i + 1;
+        }.acc;
+        t2 = loop {
+          initial j = merged.j;
+          initial .acc = t1;
+          while j < hi;
+          acc' = acc.push(arr[j] else #outOfBounds -> ("", ""));
+          j' = j + 1;
+        }.acc;
+        out' = t2;
+        lo' = hi;
+      }.out;
+      arr' = next;
+      width' = width * 2;
+    }.arr
+  }
+}
+
+/// Hashes sorted symbol pair mappings into [h].
+hash_sym_pairs(h: Hasher, pairs: [(SymId, SymId)], interner: StringInterner) -> Hasher {
+  raw = loop i {
+    initial .acc: [(Utf8String, Utf8String)] = [];
+    while i < pairs.len;
+    match pairs[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        acc' = acc.push((sym_str(interner, p[0]), sym_str(interner, p[1])));
+      },
+    };
+  }.acc;
+  sorted = sort_str_pairs(raw);
+  loop i {
+    initial .cur = h.write_u64(sorted.len);
+    while i < sorted.len;
+    p = sorted[i] else #outOfBounds -> ("", "");
+    cur' = cur.write_str(p[0]).write_str(p[1]);
+  }.cur
+}

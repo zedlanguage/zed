@@ -1,0 +1,69 @@
+//! Static `@foreign` / `@export("c")` FFI verification, C-ABI layout, linear handles, and secret checks.
+//!
+//! Mirrors: crates/zed-check/src/ffi.rs
+
+import check.ffi.diag.{
+  E_FFI_ALIGNMENT_MISMATCH,
+  E_FFI_INVALID_ATTR,
+  E_FFI_MISSING_LOST_ATOM,
+  E_FFI_MUST_CONSUME_HANDLE,
+  E_FFI_SECRET_LEAK,
+  E_FFI_SIZE_OVERFLOW,
+  E_FFI_UNREPRESENTABLE_TYPE,
+  FfiViolation,
+  ffi_violation_code,
+  ffi_violation_to_diag,
+};
+
+import check.ffi.handle_flow.{HandleFlowOp, verify_handle_flow};
+
+import check.ffi.handles.{FfiFinalizerSpec, FfiHandleContract, verify_ffi_handle_contract};
+
+import check.ffi.model.{
+  FFI_SIG_HASH_DOMAIN,
+  FFI_STRUCT_HASH_DOMAIN,
+  FfiDirection,
+  FfiExportMode,
+  FfiFieldSpec,
+  FfiOwnershipFacet,
+  FfiParamSpec,
+  FfiReturnSpec,
+  FfiSigSpec,
+  FfiStructSpec,
+  FfiTargetAbi,
+  ffi_target_ptr_size,
+};
+
+import check.ffi.represent.{check_type_c_representable, classify_int_domain, is_c_abi_scalar_prim};
+
+import check.ffi.represent_agg.{CReprKind, CReprSummary, align_up_checked};
+
+import check.ffi.sig.{VerifiedFfiSig, verify_ffi_signature};
+
+import check.ffi.struct_layout.{FfiRuntimeField, FfiStructLayoutReport, verify_ffi_struct};
+
+import check.ffi.unit.{FfiUnitReport, check_unit_ffi, ffi_report_is_ok};
+
+import check.ffi.unit_fields.{VerifiedAstFfiStruct};
+
+/// Summary verifying core `check.ffi.*` surfaces are transitively linked.
+struct FfiModuleSummary { diag_codes: int, tags_count: int, sysv_ptr_bytes: int }
+
+/// Exercises core `ffi` diagnostic codes and target ABI metrics.
+ffi_module_summary() -> FfiModuleSummary {
+  codes = [
+    E_FFI_UNREPRESENTABLE_TYPE,
+    E_FFI_MISSING_LOST_ATOM,
+    E_FFI_ALIGNMENT_MISMATCH,
+    E_FFI_SIZE_OVERFLOW,
+    E_FFI_MUST_CONSUME_HANDLE,
+    E_FFI_SECRET_LEAK,
+    E_FFI_INVALID_ATTR,
+  ];
+  tags = [FFI_SIG_HASH_DOMAIN, FFI_STRUCT_HASH_DOMAIN];
+  FfiModuleSummary(
+    diag_codes: codes.len,
+    tags_count: tags.len,
+    sysv_ptr_bytes: ffi_target_ptr_size(#sysVAmd64),
+  )
+}

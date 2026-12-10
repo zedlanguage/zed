@@ -1,0 +1,414 @@
+//! Statement quality analysis: vacuous premise detection and 1-/2-element trivial model probing.
+//!
+//! Mirrors: crates/zed-check/src/theories/quality.rs
+
+import check.theories.expr.{TheoryBinOp, TheoryExpr, TheoryUnOp, TheoryVal, theory_bool_lit, theory_unary};
+
+import check.theories.expr_traits.{theory_expr_eq, theory_val_eq};
+
+import check.theories.model.{TheoryLaw, TheoryOpSpec};
+
+import intern.interner.{SymId};
+
+/// Finding describing a vacuous law whose premises are statically unsatisfiable.
+///
+/// ## Fields
+/// - [law_name]: Law symbol.
+/// - [reason]: Explanation of why premises are unsatisfiable.
+struct VacuousLawFinding { law_name: SymId, reason: Utf8String }
+
+/// Statement quality analysis report (`design/04-01 §8.2(6)`).
+///
+/// ## Fields
+/// - [vacuous_laws]: Laws with statically unsatisfiable premises.
+/// - [admits_trivial_1_model]: `true` iff every law holds on `{0}`.
+/// - [admits_trivial_2_model]: `true` iff all laws hold on a 2-element `{0, 1}` model.
+struct StatementQualityReport {
+  vacuous_laws: [VacuousLawFinding],
+  admits_trivial_1_model: bool,
+  admits_trivial_2_model: bool,
+}
+
+/// Checks whether [target] appears in expression slice [xs].
+///
+/// ## Params
+/// - [xs]: Expression list.
+/// - [target]: Candidate expression.
+///
+/// ## Returns
+/// `true` when structurally present.
+local expr_list_contains(xs: [TheoryExpr], target: TheoryExpr) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  cur = xs[i] else #outOfBounds -> theory_bool_lit(false);
+  if theory_expr_eq(cur, target) {
+    found' = true;
+  };
+}.found;
+
+/// Detects statically unsatisfiable premises in [premises].
+///
+/// ## Params
+/// - [premises]: Law premises.
+///
+/// ## Returns
+/// Reason string or `#none` when not trivially vacuous.
+local detect_vacuous_premises(premises: [TheoryExpr]) -> Utf8String | #none {
+  scan = loop i {
+    initial .seen: [TheoryExpr] = [];
+    initial eq_const: Map(int, TheoryVal) = Map();
+    initial .reason: Utf8String | #none = #none;
+    while i < premises.len && reason is #none;
+    prem = premises[i] else #outOfBounds -> theory_bool_lit(true);
+    if theory_expr_eq(prem, theory_bool_lit(false)) {
+      reason' = "premise contains literal `false`";
+    } else {
+      (eq_const', reason') = match prem {
+        #unary(u) -> (
+          eq_const,
+          if u.op is #not && expr_list_contains(seen, u.arg) { "premises contain both `P` and `!P`" } else {
+            reason
+          },
+        ),
+        #binary(b) -> if b.op is #ne && theory_expr_eq(b.lhs, b.rhs) {
+          (eq_const, "premise asserts contradictory `x != x`")
+        } else if b.op is #eq {
+          match b.lhs {
+            #var(v) -> match b.rhs {
+              #val(val) -> match eq_const.get(v.raw) {
+                #notFound -> (eq_const.set(v.raw, val), reason),
+                prev -> (
+                  eq_const,
+                  if !theory_val_eq(prev, val) {
+                    "premises equate the same variable to two distinct values"
+                  } else { reason },
+                ),
+              },
+              _ -> (eq_const, reason),
+            },
+            _ -> (eq_const, reason),
+          }
+        } else { (eq_const, reason) },
+        _ -> (eq_const, reason),
+      };
+      seen' = seen.push(prem);
+    };
+  };
+  match scan.reason {
+    #none -> loop i {
+      initial .r: Utf8String | #none = #none;
+      while i < premises.len && r is #none;
+      prem = premises[i] else #outOfBounds -> theory_bool_lit(true);
+      if expr_list_contains(scan.seen, theory_unary(#not, prem)) {
+        r' = "premises contain both `P` and `!P`";
+      };
+    }.r,
+    found -> found,
+  }
+}
+
+/// Evaluates unary [op] modulo [card].
+///
+/// ## Params
+/// - [op]: Unary operator.
+/// - [a]: Operand integer.
+/// - [card]: Carrier cardinality `>= 1`.
+///
+/// ## Returns
+/// Modular result.
+local eval_small_unary(op: TheoryUnOp, a: int, card: int) -> int {
+  c = if card > 0 then card else 1;
+  match op {
+    #not -> if a == 0 then 1 else 0,
+    #neg -> {
+      r = (0 - a) mod c;
+      if r < 0 then r + c else r
+    },
+    #abs -> {
+      r = (if a < 0 then 0 - a else a) mod c;
+      if r < 0 then r + c else r
+    },
+  }
+}
+
+/// Evaluates binary [op] modulo [card].
+///
+/// ## Params
+/// - [op]: Binary operator.
+/// - [l]: Left operand.
+/// - [r]: Right operand.
+/// - [card]: Carrier cardinality `>= 1`.
+///
+/// ## Returns
+/// Modular or boolean integer result.
+local eval_small_binary(op: TheoryBinOp, l: int, r: int, card: int) -> int {
+  c = if card > 0 then card else 1;
+  match op {
+    #eq -> if l == r then 1 else 0,
+    #ne -> if l != r then 1 else 0,
+    #lt -> if l < r then 1 else 0,
+    #le -> if l <= r then 1 else 0,
+    #gt -> if l > r then 1 else 0,
+    #ge -> if l >= r then 1 else 0,
+    #and -> if l != 0 && r != 0 then 1 else 0,
+    #or -> if l != 0 || r != 0 then 1 else 0,
+    #implies -> if l == 0 || r != 0 then 1 else 0,
+    #add -> {
+      m = (l + r) mod c;
+      if m < 0 then m + c else m
+    },
+    #sub -> {
+      m = (l - r) mod c;
+      if m < 0 then m + c else m
+    },
+    #mul -> {
+      m = l * r mod c;
+      if m < 0 then m + c else m
+    },
+    #divEuclid -> 0,
+    #modEuclid -> 0,
+  }
+}
+
+/// Evaluates an uninterpreted call on a finite trivial carrier model.
+///
+/// ## Params
+/// - [mode]: Model mode `0..=3`.
+/// - [nullary_pos]: Assigned nullary constant index.
+/// - [args]: Evaluated integer arguments.
+/// - [card]: Carrier cardinality `>= 1`.
+///
+/// ## Returns
+/// Result in `0..<card`.
+local eval_small_call(mode: int, nullary_pos: int, args: [int], card: int) -> int {
+  c = if card > 0 then card else 1;
+  if args.len == 0 {
+    if mode == 0 { 0 } else {
+      m = nullary_pos mod c;
+      if m < 0 then m + c else m
+    }
+  } else if args.len == 1 {
+    a = args[0] else #outOfBounds -> 0;
+    m = a mod c;
+    if m < 0 then m + c else m
+  } else if args.len == 2 {
+    a = args[0] else #outOfBounds -> 0;
+    b = args[1] else #outOfBounds -> 0;
+    if mode == 0 { 0 } else if mode == 1 {
+      m = (a + b) mod c;
+      if m < 0 then m + c else m
+    } else if mode == 2 {
+      m = bitAnd(a, b) mod c;
+      if m < 0 then m + c else m
+    } else {
+      m = bitOr(a, b) mod c;
+      if m < 0 then m + c else m
+    }
+  } else { 0 }
+}
+
+/// Iterative evaluation worklist step for [eval_small].
+///
+/// ## Variants
+/// - [#visit]: Inspect an expression.
+/// - [#un]: Apply unary operator.
+/// - [#bin]: Apply binary operator.
+/// - [#call]: Apply call with `(func, arity)`.
+local type EvalStep = #visit(TheoryExpr) | #un(TheoryUnOp) | #bin(TheoryBinOp) | #call(SymId, int);
+
+/// Performs one evaluation step on a `#visit` node in [eval_small].
+local eval_small_visit(node: TheoryExpr, rest: [EvalStep], vals: [int], env: Map(int, int)) -> (
+  [EvalStep],
+  [int],
+  bool,
+) = match node {
+  #val(v) -> (rest, vals.push(match v { #bool(b) -> if b then 1 else 0, #int(n) -> n, _ -> 0 }), true),
+  #var(s) -> (rest, vals.push(env.get(s.raw) else #notFound -> 0), true),
+  #unary(u) -> (rest.push(#un(u.op)).push(#visit(u.arg)), vals, true),
+  #binary(b) -> (rest.push(#bin(b.op)).push(#visit(b.rhs)).push(#visit(b.lhs)), vals, true),
+  #call(c) -> {
+    s1 = rest.push(#call(c.func, c.args.len));
+    s2 = loop {
+      initial i = c.args.len - 1;
+      initial .acc = s1;
+      while i >= 0;
+      acc' = acc.push(#visit(c.args[i] else #outOfBounds -> theory_bool_lit(false)));
+      i' = i - 1;
+    }.acc;
+    (s2, vals, true)
+  },
+  _ -> (rest, vals, false),
+};
+
+/// Strictly iterative evaluation of [expr] on a finite carrier model.
+local eval_small(
+  expr: TheoryExpr,
+  env: Map(int, int),
+  nullary_pos: Map(int, int),
+  card: int,
+  mode: int,
+) -> int | #none {
+  st = loop {
+    initial stack: [EvalStep] = [#visit(expr)];
+    initial .vals: [int] = [];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    match stack.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, step) -> match step {
+        #visit(node) -> {
+          r = eval_small_visit(node, rest, vals, env);
+          stack' = r[0];
+          vals' = r[1];
+          ok' = r[2];
+        },
+        #un(op) -> {
+          stack' = rest;
+          match vals.pop() {
+            #empty -> {
+              ok' = false;
+            },
+            (r0, a) -> {
+              vals' = r0.push(eval_small_unary(op, a, card));
+            },
+          };
+        },
+        #bin(op) -> {
+          stack' = rest;
+          match vals.pop() {
+            #empty -> {
+              ok' = false;
+            },
+            (r1, rv) -> match r1.pop() {
+              #empty -> {
+                ok' = false;
+              },
+              (r0, lv) -> {
+                vals' = r0.push(eval_small_binary(op, lv, rv, card));
+              },
+            },
+          };
+        },
+        #call(func, argc) -> {
+          stack' = rest;
+          start = if vals.len >= argc then vals.len - argc else 0;
+          args = vals.slice(start, vals.len);
+          pos = nullary_pos.get(func.raw) else #notFound -> 0;
+          vals' = vals.slice(0, start).push(eval_small_call(mode, pos, args, card));
+        },
+      },
+    };
+  };
+  if !st.ok || st.vals.len == 0 then #none else st.vals[st.vals.len - 1] else #outOfBounds -> #none
+}
+
+/// Checks whether every law in [laws] holds on the finite model `(card, mode)`.
+///
+/// ## Params
+/// - [laws]: Theory laws.
+/// - [nullary_pos]: Nullary constant positions.
+/// - [card]: Carrier size (`1` or `2`).
+/// - [mode]: Operation table mode (`0..=3`).
+///
+/// ## Returns
+/// `true` iff all laws hold.
+local check_finite_carrier_model(
+  laws: [TheoryLaw],
+  nullary_pos: Map(int, int),
+  card: int,
+  mode: int,
+) -> bool = loop i {
+  initial .all_ok = true;
+  while i < laws.len && all_ok;
+  match laws[i] {
+    #outOfBounds -> {
+      break;
+    },
+    lw -> {
+      k = min(lw.binders.len, 3);
+      total = loop t {
+        initial .p = 1;
+        while t < k;
+        p' = p * card;
+      }.p;
+      law_ok = loop assign {
+        initial .ok = true;
+        while assign < total && ok;
+        env = loop bi {
+          initial .e: Map(int, int) = Map();
+          initial rem = assign;
+          while bi < k;
+          b = lw.binders[bi] else #outOfBounds -> SymId(raw: 0);
+          e' = e.set(b.raw, rem mod card else #divByZero -> 0);
+          rem' = rem div card else #divByZero -> 0;
+        }.e;
+        prems_hold = loop pi {
+          initial .ph = true;
+          while pi < lw.premises.len && ph;
+          pr = lw.premises[pi] else #outOfBounds -> theory_bool_lit(true);
+          ev = eval_small(pr, env, nullary_pos, card, mode);
+          if match ev { #none -> true, v -> v != 1 } {
+            ph' = false;
+          };
+        }.ph;
+        if prems_hold {
+          cv = eval_small(lw.conclusion, env, nullary_pos, card, mode);
+          if match cv { #none -> true, v -> v != 1 } {
+            ok' = false;
+          };
+        };
+      }.ok;
+      if !law_ok {
+        all_ok' = false;
+      };
+    },
+  };
+}.all_ok;
+
+/// Runs deterministic statement quality analysis on [laws] and [ops] (`design/04-01 §8.2(6)`).
+///
+/// ## Params
+/// - [laws]: Theory laws.
+/// - [ops]: Theory operation specifications.
+///
+/// ## Returns
+/// Populated [StatementQualityReport].
+analyze_statement_quality(laws: [TheoryLaw], ops: [TheoryOpSpec]) -> StatementQualityReport {
+  vacuous = loop i {
+    initial .acc: [VacuousLawFinding] = [];
+    while i < laws.len;
+    acc' = match laws[i] {
+      #outOfBounds -> acc,
+      lw -> match detect_vacuous_premises(lw.premises) {
+        #none -> acc,
+        r -> acc.push(VacuousLawFinding(law_name: lw.name, reason: r)),
+      },
+    };
+  }.acc;
+  nullary = loop i {
+    initial .m: Map(int, int) = Map();
+    initial nxt = 0;
+    while i < ops.len;
+    match ops[i] {
+      #outOfBounds -> {
+        break;
+      },
+      op -> if op.arity == 0 && !m.contains(op.name.raw) {
+        m' = m.set(op.name.raw, nxt);
+        nxt' = nxt + 1;
+      },
+    };
+  }.m;
+  m1 = check_finite_carrier_model(laws, nullary, 1, 0);
+  m2 = ops.len > 0
+    && loop mode {
+      initial .ok = false;
+      while mode < 4 && !ok;
+      if check_finite_carrier_model(laws, nullary, 2, mode) {
+        ok' = true;
+      };
+    }.ok;
+  StatementQualityReport(vacuous_laws: vacuous, admits_trivial_1_model: m1, admits_trivial_2_model: m2)
+}

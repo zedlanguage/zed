@@ -1,0 +1,203 @@
+//! Transitive `@erased` import propagation and nested declaration stepping for `@erased`.
+//!
+//! Mirrors: crates/zed-check/src/erased/nested_decls.rs
+
+import check.erased.index.{ErasedIndex, WalkState, WalkTask, body_spec_context};
+
+import check.erased.model.{
+  ErasedImpureInfo,
+  SpecContext,
+  spec_context_allows_erased_read,
+  spec_context_requires_pure,
+};
+
+import check.erased.purity.run.{is_primed_loop_push};
+
+import check.erased.recv_block.{collect_struct_default_tasks};
+
+import check.erased.type_scope.{
+  UnitStructTypeTable,
+  scoped_struct_bind,
+  scoped_ty_bind_alias,
+  scoped_ty_bind_struct,
+};
+
+import check.erased.walk.call_purity.{push_annot_tasks, push_scoped_params, step_bind_targets};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Propagates `@erased` fields from imported base structs to importing structs in `O(V + E)`.
+propagate_transitive_erased(tbl: UnitStructTypeTable, own_erased: Map(int, Map(int, bool))) -> Map(
+  int,
+  Map(int, bool),
+) {
+  loop i {
+    initial .cur = own_erased;
+    while i < tbl.struct_order.len;
+    did = tbl.struct_order[i] else #outOfBounds -> -1;
+    inherited = loop {
+      initial stk: [DeclId] = tbl.struct_imports.get(did) else #notFound -> [];
+      initial seen: Map(int, bool) = Map();
+      initial .acc = cur.get(did) else #notFound -> Map();
+      while stk.len > 0;
+      match stk.pop() {
+        #empty -> {
+          break;
+        },
+        (rest, b) -> if seen.contains(b) {
+          stk' = rest;
+        } else {
+          seen' = seen.set(b, true);
+          be = cur.get(b) else #notFound -> Map();
+          bks = be.keys();
+          acc' = loop j {
+            initial .m = acc;
+            while j < bks.len;
+            k = bks[j] else #outOfBounds -> -1;
+            m' = m.set(k, true);
+          }.m;
+          stk' = rest ++ (tbl.struct_imports.get(b) else #notFound -> []);
+        },
+      };
+    }.acc;
+    cur' = cur.set(did, inherited);
+  }.cur
+}
+
+/// Pushes push-statement purity checks and subexpression tasks onto [stack].
+push_push_stmt_tasks(
+  interner: StringInterner,
+  st: WalkState,
+  stack: [WalkTask],
+  target: PushTarget,
+  value: ExprId,
+  span: Span,
+  ctx: SpecContext,
+) -> (WalkState, [WalkTask]) {
+  st1 = if spec_context_requires_pure(ctx) && !is_primed_loop_push(target, interner) {
+    st with { refusals = st.refusals.push(#impureExpr(ErasedImpureInfo(span:, construct: "port push `<-`"))) }
+  } else { st };
+  w1 = stack.push(#expr(value, ctx, #none));
+  w2 = loop {
+    initial i = target.keys.len - 1;
+    initial .w = w1;
+    while i >= 0;
+    w' = w.push(#expr(target.keys[i] else #outOfBounds -> -1, ctx, #none));
+    i' = i - 1;
+  }.w;
+  (st1, w2)
+}
+
+/// Pushes indexed-definition key, value, and boundary tasks onto [stack].
+push_indexed_def_tasks(
+  stack: [WalkTask],
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  ctx: SpecContext,
+) -> [WalkTask] {
+  w1 = loop {
+    initial i = boundaries.len - 1;
+    initial .w = stack;
+    while i >= 0;
+    match boundaries[i] {
+      #outOfBounds -> {
+        break;
+      },
+      b -> {
+        w' = w.push(#expr(b.value, ctx, #none));
+      },
+    };
+    i' = i - 1;
+  }.w;
+  w2 = w1.push(#expr(value, ctx, #none));
+  loop {
+    initial i = keys.len - 1;
+    initial .w = w2;
+    while i >= 0;
+    match keys[i] {
+      #outOfBounds -> {
+        break;
+      },
+      #bound(kb) -> {
+        w' = w.push(#expr(kb.iter, ctx, #none));
+      },
+      #expr(ke) -> {
+        w' = w.push(#expr(ke.expr, ctx, #none));
+      },
+    };
+    i' = i - 1;
+  }.w
+}
+
+/// Steps one nested block-level declaration [id] during the `@erased` AST walk.
+step_nested_decl(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  stack: [WalkTask],
+  id: DeclId,
+  ctx: SpecContext,
+) -> (WalkState, [WalkTask]) {
+  sp = match arena_decl_span(ast, id) { #none -> span_synthetic(), s -> s };
+  match arena_decl(ast, id) {
+    #annotated(ann) -> {
+      inner_ctx = match body_spec_context(ann.annots, interner) { #none -> ctx, c -> c };
+      w1 = push_annot_tasks(stack, ann.annots, interner, ctx);
+      (st, w1.push(#decl(ann.decl, inner_ctx)))
+    },
+    #bind(b) -> step_bind_targets(
+      ast,
+      interner,
+      idx,
+      st,
+      stack,
+      b.targets,
+      b.ty,
+      b.value,
+      ctx,
+      spec_context_allows_erased_read(ctx),
+    ),
+    #expr(v) -> (st, stack.push(#expr(v, ctx, #none))),
+    #push(p) -> push_push_stmt_tasks(interner, st, stack, p.target, p.value, sp, ctx),
+    #indexedDef(ix) -> {
+      w1 = stack.push(#bindLocal(ix.name, #none, spec_context_allows_erased_read(ctx), #knownPure));
+      (st, push_indexed_def_tasks(w1, ix.keys, ix.value, ix.boundaries, ctx))
+    },
+    #struct(sd) -> {
+      st1 = st with {
+        struct_scope = scoped_struct_bind(st.struct_scope, sd.name, id),
+        type_scope = scoped_ty_bind_struct(st.type_scope, sd.name, id),
+      };
+      (st1, stack ++ collect_struct_default_tasks(idx, id))
+    },
+    #typeAlias(ta) -> (st with { type_scope = scoped_ty_bind_alias(st.type_scope, ta.name, id) }, stack),
+    #function(f) -> {
+      w1 = stack.push(#popScope).push(#expr(f.body, ctx, #none));
+      w2 = push_scoped_params(ast, idx, st, w1, f.params, ctx).push(#pushScope);
+      (st, w2)
+    },
+    #law(lw) -> {
+      w1 = stack.push(#popScope).push(#expr(lw.body, #law, #none));
+      w2 = push_scoped_params(ast, idx, st, w1, lw.params, #law).push(#pushScope);
+      (st, w2)
+    },
+    #proof(pr) -> {
+      w1 = stack.push(#popScope).push(#expr(pr.body, #proof, #none));
+      w2 = push_scoped_params(ast, idx, st, w1, pr.params, #proof).push(#pushScope);
+      (st, w2)
+    },
+    _ -> (st, stack),
+  }
+}

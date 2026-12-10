@@ -1,0 +1,163 @@
+//! Structured fail-closed [FfiViolation] diagnostics and verified [RepairOption] synthesis.
+//!
+//! Mirrors: crates/zed-check/src/ffi/diag.rs
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair, diag_with_secondary_label};
+
+import diag.repair.{repair_single, repair_with_safety};
+
+import span.types.{Span, span_new};
+
+/// Permanent diagnostic code for non-FFI-safe / unrepresentable Zed types crossing C FFI.
+E_FFI_UNREPRESENTABLE_TYPE = "E_FFI_UNREPRESENTABLE_TYPE";
+
+/// Permanent diagnostic code for `@foreign` handle/resource/isolated signatures missing `#lost`.
+E_FFI_MISSING_LOST_ATOM = "E_FFI_MISSING_LOST_ATOM";
+
+/// Permanent diagnostic code for invalid `@align`/`@packed` or misaligned/overlapping `at(...)`.
+E_FFI_ALIGNMENT_MISMATCH = "E_FFI_ALIGNMENT_MISMATCH";
+
+/// Permanent diagnostic code for checked `u64` size/offset overflow at FFI layout boundaries.
+E_FFI_SIZE_OVERFLOW = "E_FFI_SIZE_OVERFLOW";
+
+/// Permanent diagnostic code for linear `mustConsume` handle or fallible C finalizer violations.
+E_FFI_MUST_CONSUME_HANDLE = "E_FFI_MUST_CONSUME_HANDLE";
+
+/// Permanent diagnostic code for `#secret` / `@cryptosafe` data crossing FFI without declassification.
+E_FFI_SECRET_LEAK = "E_FFI_SECRET_LEAK";
+
+/// Permanent diagnostic code for malformed `@foreign`/`@export` attributes or opaque misuse.
+E_FFI_INVALID_ATTR = "E_FFI_INVALID_ATTR";
+
+/// Payload for `#unrepresentableType` in [FfiViolation].
+struct FfiUnrepInfo {
+  span: Span,
+  context: Utf8String,
+  reason: Utf8String,
+  repair_snippet: Utf8String | #none,
+  repair_label: Utf8String | #none,
+}
+
+/// Payload for `#missingLostAtom` in [FfiViolation].
+struct FfiMissingLostInfo { span: Span, fn_name: Utf8String, reason: Utf8String }
+
+/// Payload for `#alignmentMismatch`, `#sizeOverflow`, or `#invalidAttr`.
+struct FfiDetailInfo { span: Span, detail: Utf8String }
+
+/// Payload for `#mustConsumeHandle` in [FfiViolation].
+struct FfiMustConsumeInfo {
+  span: Span,
+  decl_span: Span | #none,
+  detail: Utf8String,
+  remediation: Utf8String | #none,
+  repair_consumers: [Utf8String],
+}
+
+/// Payload for `#secretLeak` in [FfiViolation].
+struct FfiSecretLeakInfo { span: Span, detail: Utf8String, repair_snippet: Utf8String | #none }
+
+/// Structured fail-closed FFI violation.
+type FfiViolation = #unrepresentableType(FfiUnrepInfo)
+  | #missingLostAtom(FfiMissingLostInfo)
+  | #alignmentMismatch(FfiDetailInfo)
+  | #sizeOverflow(FfiDetailInfo)
+  | #mustConsumeHandle(FfiMustConsumeInfo)
+  | #secretLeak(FfiSecretLeakInfo)
+  | #invalidAttr(FfiDetailInfo);
+
+/// Returns the permanent `E_FFI_*` diagnostic code for [v].
+ffi_violation_code(v: FfiViolation) -> Utf8String = match v {
+  #unrepresentableType(_) -> E_FFI_UNREPRESENTABLE_TYPE,
+  #missingLostAtom(_) -> E_FFI_MISSING_LOST_ATOM,
+  #alignmentMismatch(_) -> E_FFI_ALIGNMENT_MISMATCH,
+  #sizeOverflow(_) -> E_FFI_SIZE_OVERFLOW,
+  #mustConsumeHandle(_) -> E_FFI_MUST_CONSUME_HANDLE,
+  #secretLeak(_) -> E_FFI_SECRET_LEAK,
+  #invalidAttr(_) -> E_FFI_INVALID_ATTR,
+};
+
+/// Renders an `#unrepresentableType` violation.
+local diag_unrepresentable(info: FfiUnrepInfo) -> DiagDoc {
+  msg = "non-C-ABI type in " ++ info.context ++ ": " ++ info.reason;
+  n1 = "C FFI requires fixed-width scalars, closed structs/unions, fixed arrays, ";
+  note = n1 ++ "opaque handles behind `Ptr(T)`, or `--c-library` arena types";
+  d0 = diag_with_note(diag_error(E_FFI_UNREPRESENTABLE_TYPE, info.span, msg), note);
+  match info.repair_snippet {
+    #none -> d0,
+    snippet -> {
+      lbl = match info.repair_label { #none -> "replace with `" ++ snippet ++ "`", l -> l };
+      rep = repair_with_safety(repair_single(info.span, snippet, lbl), #apiChanging);
+      diag_with_repair(d0, rep)
+    },
+  }
+}
+
+/// Renders a `#missingLostAtom` violation.
+local diag_missing_lost(info: FfiMissingLostInfo) -> DiagDoc {
+  ins = span_new(info.span.file, info.span.end, info.span.end);
+  p1 = "`@foreign` signature `" ++ info.fn_name ++ "` must include `#lost` in its return type: ";
+  note = "`design/05-06 §1.1(3)`: `#lost` is mandatory on every target for portable FFI failure handling";
+  rep = repair_with_safety(
+    repair_single(ins, " | #lost", "add `| #lost` to the `@foreign` return union"),
+    #apiChanging,
+  );
+  d0 = diag_error(E_FFI_MISSING_LOST_ATOM, info.span, p1 ++ info.reason);
+  diag_with_repair(diag_with_note(d0, note), rep)
+}
+
+/// Renders a `#mustConsumeHandle` violation.
+local diag_must_consume(info: FfiMustConsumeInfo) -> DiagDoc {
+  d0 = diag_error(E_FFI_MUST_CONSUME_HANDLE, info.span, info.detail);
+  d1 = match info.decl_span {
+    #none -> d0,
+    dsp -> diag_with_secondary_label(d0, dsp, "linear FFI handle declared here"),
+  };
+  d2 = match info.remediation { #none -> d1, rem -> diag_with_note(d1, rem) };
+  ins = span_new(info.span.file, info.span.end, info.span.end);
+  loop i {
+    initial .doc = d2;
+    while i < info.repair_consumers.len;
+    c = info.repair_consumers[i] else #outOfBounds -> "close";
+    rep = repair_with_safety(
+      repair_single(ins, "; " ++ c ++ "(handle)", "consume handle with `" ++ c ++ "`"),
+      #localControlOrFallback,
+    );
+    doc' = diag_with_repair(doc, rep);
+  }.doc
+}
+
+/// Renders a `#secretLeak` violation.
+local diag_secret_leak(info: FfiSecretLeakInfo) -> DiagDoc {
+  n1 = "`@cryptosafe` `#secret` data cannot leave Zed's constant-time boundary into foreign C code ";
+  d0 = diag_with_note(
+    diag_error(E_FFI_SECRET_LEAK, info.span, info.detail),
+    n1 ++ "without explicit `@declassify`",
+  );
+  match info.repair_snippet {
+    #none -> d0,
+    snip -> {
+      rep = repair_with_safety(
+        repair_single(info.span, snip, "explicitly declassify verified public output before crossing FFI"),
+        #apiChanging,
+      );
+      diag_with_repair(d0, rep)
+    },
+  }
+}
+
+/// Renders [v] as a structured [DiagDoc] with verified repairs.
+ffi_violation_to_diag(v: FfiViolation) -> DiagDoc = match v {
+  #unrepresentableType(info) -> diag_unrepresentable(info),
+  #missingLostAtom(info) -> diag_missing_lost(info),
+  #alignmentMismatch(info) -> diag_with_note(
+    diag_error(E_FFI_ALIGNMENT_MISMATCH, info.span, info.detail),
+    "alignments and pack values must be positive powers of two and non-overlapping",
+  ),
+  #sizeOverflow(info) -> diag_with_note(
+    diag_error(E_FFI_SIZE_OVERFLOW, info.span, info.detail),
+    "all C ABI sizes and offsets must fit without overflow in `u64`",
+  ),
+  #mustConsumeHandle(info) -> diag_must_consume(info),
+  #secretLeak(info) -> diag_secret_leak(info),
+  #invalidAttr(info) -> diag_error(E_FFI_INVALID_ATTR, info.span, info.detail),
+};

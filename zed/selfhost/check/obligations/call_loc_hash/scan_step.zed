@@ -1,0 +1,433 @@
+//! Iterative AST transitions for single-pass unit scanning (`UnitScan`).
+//!
+//! Mirrors: crates/zed-check/src/obligations/call_loc_hash/scan_step.rs
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import check.erased.purity.scan.{push_non_block_children, push_stmt_body_exprs};
+
+import check.obligations.call_loc_hash.defaults.{
+  fn_default_meta_from_params,
+  has_annot,
+  is_hof_combinator_name,
+  is_pure_non_callable_expr,
+  is_scalar_type_id,
+  peel_annots,
+  sym_str,
+};
+
+import check.obligations.call_loc_hash.effect_scope.{collect_indexed_exprs};
+
+import check.obligations.call_loc_hash.env.{is_primed_loop_push};
+
+import check.obligations.call_loc_hash.scan_refs.{
+  FnOwner,
+  LocalKind,
+  OwnerFrame,
+  UnitScan,
+  unit_scan_bind_local,
+  unit_scan_enter_scope,
+  unit_scan_is_top_diag_port,
+  unit_scan_mark_effectful,
+  unit_scan_pop_scope,
+  unit_scan_record_struct_ctor,
+  unit_scan_record_sym_use,
+};
+
+import check.ports_consume.walk.{collect_pat_binders};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
+
+/// Worklist task for strictly iterative [UnitScan] traversal.
+type ScanTask = #expr(ExprId)
+  | #stmt(StmtId)
+  | #pat(PatId)
+  | #bindLocal(SymId, LocalKind)
+  | #enterScope
+  | #popScope
+  | #pushOwner(FnOwner, bool)
+  | #popFrame;
+
+/// Pushes annotation argument expressions onto [stk].
+push_annot_arg_tasks(stk: [ScanTask], annots: [Annot]) -> [ScanTask] = loop i {
+  initial .s = stk;
+  while i < annots.len;
+  match annots[i] {
+    #outOfBounds -> {
+      break;
+    },
+    a -> {
+      s' = loop j {
+        initial .s2 = s;
+        while j < a.args.len;
+        s2' = match a.args[j] {
+          #outOfBounds -> s2,
+          arg -> match arg.value { #none -> s2, v -> s2.push(#expr(v)) },
+        };
+      }.s2;
+    },
+  };
+}.s;
+
+/// Classifies local kind of a parameter from its optional AST type.
+local param_kind(ast: AstArena, it: StringInterner, ty_opt: int | #none) -> LocalKind = match ty_opt {
+  #none -> #unknownCallable,
+  tid -> if is_scalar_type_id(ast, it, tid) then #knownLocal else #unknownCallable,
+};
+
+/// Pushes function/method/lambda parameter-default and body tasks onto [stk].
+push_fn_tasks(
+  ast: AstArena,
+  it: StringInterner,
+  stk: [ScanTask],
+  owner_info: (DeclId, FnOwner, bool) | #none,
+  params: [Param],
+  body: ExprId,
+) -> [ScanTask] {
+  s1 = match owner_info {
+    #none -> stk.push(#popScope).push(#expr(body)),
+    oi -> stk.push(#popScope).push(#popFrame).push(#expr(body)).push(#pushOwner(oi[1], oi[2])),
+  };
+  s2 = loop {
+    initial i = params.len - 1;
+    initial .s = s1;
+    while i >= 0;
+    match params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        sa = s.push(#bindLocal(p.name, param_kind(ast, it, p.ty)));
+        s' = match p.default {
+          #none -> sa,
+          def -> match owner_info {
+            #none -> sa.push(#expr(def)),
+            oi -> sa.push(#popFrame).push(#expr(def)).push(#pushOwner(#paramDefault(oi[0], p.name), oi[2])),
+          },
+        };
+      },
+    };
+    i' = i - 1;
+  }.s;
+  s2.push(#enterScope)
+}
+
+/// Pushes struct field default tasks for [struct_decl].
+push_struct_default_tasks(
+  ast: AstArena,
+  it: StringInterner,
+  stk: [ScanTask],
+  struct_decl: DeclId,
+) -> [ScanTask] = match arena_decl(ast, struct_decl) {
+  #struct(sd) -> {
+    s1 = loop {
+      initial i = sd.fields.len - 1;
+      initial .s = stk.push(#popScope);
+      while i >= 0;
+      s' = match sd.fields[i] {
+        #outOfBounds -> s,
+        #import(_) -> s,
+        #typed(tf) -> {
+          sa = s.push(#bindLocal(tf.name, param_kind(ast, it, tf.ty)));
+          match tf.default {
+            #none -> sa,
+            def -> sa
+              .push(#popFrame)
+              .push(#expr(def))
+              .push(#pushOwner(#structDefault(struct_decl, tf.name), false)),
+          }
+        },
+      };
+      i' = i - 1;
+    }.s;
+    s1.push(#enterScope)
+  },
+  _ -> stk,
+};
+
+/// Checks if [sym] is currently bound as `#unknownCallable` in [sc].
+local is_local_unknown(sc: UnitScan, sym: SymId) -> bool = match sc.local_depth.get(sym.raw) {
+  #notFound -> false,
+  ent -> ent.kind is #unknownCallable,
+};
+
+/// Records punned call-argument symbol references on [sc].
+local record_punned(sc: UnitScan, it: StringInterner, args: [CallArg]) -> UnitScan = loop i {
+  initial .s = sc;
+  while i < args.len;
+  match args[i] {
+    #outOfBounds -> {
+      break;
+    },
+    a -> if a.value is #none {
+      s' = match a.label { #none -> s, lbl -> unit_scan_record_sym_use(s, it, lbl, #none) };
+    },
+  };
+}.s;
+
+/// Classifies local binding RHS kind conservatively.
+local rhs_local_kind(ast: AstArena, sc: UnitScan, value: ExprId) -> LocalKind = match arena_expr(ast, value) {
+  #name(s) -> if is_local_unknown(sc, s) then #unknownCallable else #knownLocal,
+  #lambda(_) -> #knownLocal,
+  _ -> if is_pure_non_callable_expr(ast, value) then #knownLocal else #unknownCallable,
+};
+
+/// Pushes a list of expression IDs as `#expr` tasks onto [stk].
+local push_scan_exprs(es: [ExprId], stk: [ScanTask]) -> [ScanTask] = loop i {
+  initial .s = stk;
+  while i < es.len;
+  s' = s.push(#expr(es[i] else #outOfBounds -> -1));
+}.s;
+
+/// Steps a nested `Stmt::Decl(did)` inside `UnitScan`.
+local step_scan_decl(ast: AstArena, it: StringInterner, sc: UnitScan, did: DeclId, rest: [ScanTask]) -> (
+  UnitScan,
+  [ScanTask],
+) {
+  peeled = peel_annots(ast, did);
+  inner = peeled[1];
+  s1 = push_annot_arg_tasks(rest, peeled[0]);
+  co = has_annot(peeled[0], it, "diagnostic")
+    || has_annot(peeled[0], it, "log")
+    || has_annot(peeled[0], it, "law");
+  match arena_decl(ast, inner) {
+    #bind(db) -> {
+      k = rhs_local_kind(ast, sc, db.value);
+      s2 = loop i {
+        initial .s = s1;
+        while i < db.targets.len;
+        s' = match db.targets[i] { #outOfBounds -> s, #wild -> s, #name(nm) -> s.push(#bindLocal(nm, k)) };
+      }.s;
+      (sc, s2.push(#expr(db.value)))
+    },
+    #expr(e) -> (sc, s1.push(#expr(e))),
+    #push(p) -> {
+      sc1 = if !is_primed_loop_push(p.target, it) && !unit_scan_is_top_diag_port(sc, it, p.target) {
+        unit_scan_mark_effectful(sc)
+      } else { sc };
+      (sc1, s1.push(#expr(p.value)))
+    },
+    #struct(sd) -> (
+      sc with {
+        local_structs = sc.local_structs.set(sd.name.raw, inner),
+        local_depth = sc.local_depth.remove(sd.name.raw),
+      },
+      push_struct_default_tasks(ast, it, s1, inner),
+    ),
+    #function(f) -> {
+      sc1 = match fn_default_meta_from_params(f.params, false) {
+        #none -> sc,
+        meta -> sc with { top = sc.top with { fn_default_meta = sc.top.fn_default_meta.set(inner, meta) } },
+      };
+      (
+        unit_scan_bind_local(sc1, f.name, #nestedFn(inner)),
+        push_fn_tasks(ast, it, s1, (inner, #nested(inner), co), f.params, f.body),
+      )
+    },
+    #method(m) -> {
+      sc1 = match fn_default_meta_from_params(m.params, true) {
+        #none -> sc,
+        meta -> sc with { top = sc.top with { fn_default_meta = sc.top.fn_default_meta.set(inner, meta) } },
+      };
+      (
+        unit_scan_bind_local(sc1, m.name, #nestedFn(inner)),
+        push_fn_tasks(ast, it, s1, (inner, #nested(inner), co), m.params, m.body),
+      )
+    },
+    _ -> (sc, s1),
+  }
+}
+
+/// Steps one `#stmt(sid)` task inside `UnitScan`.
+local step_scan_stmt(ast: AstArena, it: StringInterner, sc: UnitScan, sid: StmtId, rest: [ScanTask]) -> (
+  UnitScan,
+  [ScanTask],
+) = match arena_stmt(ast, sid) {
+  #bind(sb) -> {
+    k = rhs_local_kind(ast, sc, sb.value);
+    s1 = loop i {
+      initial .s = rest;
+      while i < sb.targets.len;
+      s' = match sb.targets[i] { #outOfBounds -> s, #wild -> s, #name(nm) -> s.push(#bindLocal(nm, k)) };
+    }.s;
+    (sc, s1.push(#expr(sb.value)))
+  },
+  #initial(ini) -> {
+    k = rhs_local_kind(ast, sc, ini.value);
+    s1 = match ini.target {
+      #typed(it_t) -> rest.push(#bindLocal(it_t.name, k)),
+      #names(ns) -> loop i {
+        initial .s = rest;
+        while i < ns.len;
+        s' = s.push(#bindLocal(ns[i] else #outOfBounds -> SymId(raw: 0), k));
+      }.s,
+      _ -> rest,
+    };
+    (sc, s1.push(#expr(ini.value)))
+  },
+  #push(p) -> {
+    sc1 = if !is_primed_loop_push(p.target, it) && !unit_scan_is_top_diag_port(sc, it, p.target) {
+      unit_scan_mark_effectful(sc)
+    } else { sc };
+    (sc1, push_scan_exprs(push_stmt_body_exprs(ast, sid, []), rest))
+  },
+  #emit(_) -> (unit_scan_mark_effectful(sc), push_scan_exprs(push_stmt_body_exprs(ast, sid, []), rest)),
+  #indexedDef(ix) -> (
+    sc,
+    push_scan_exprs(
+      collect_indexed_exprs(ix.keys, ix.value, ix.boundaries),
+      rest.push(#bindLocal(ix.name, #knownLocal)),
+    ),
+  ),
+  #decl(did) -> step_scan_decl(ast, it, sc, did, rest),
+  _ -> (sc, push_scan_exprs(push_stmt_body_exprs(ast, sid, []), rest)),
+};
+
+/// Steps one `#call` node inside `UnitScan`.
+local step_scan_call(
+  ast: AstArena,
+  it: StringInterner,
+  sc: UnitScan,
+  eid: ExprId,
+  callee: ExprId,
+  args: [CallArg],
+  rest: [ScanTask],
+) -> (UnitScan, [ScanTask]) = match arena_expr(ast, callee) {
+  #name(s) -> {
+    sc1 = if !sc.local_depth.contains(s.raw) && sc.local_structs.contains(s.raw) {
+      unit_scan_record_struct_ctor(sc, sc.local_structs.get(s.raw) else #notFound -> -1, args)
+    } else {
+      sa = if is_local_unknown(sc, s) then unit_scan_mark_effectful(sc) else sc;
+      _ = is_hof_combinator_name(sym_str(it, s));
+      unit_scan_record_sym_use(sa, it, s, (args, false))
+    };
+    s2 = loop i {
+      initial .st2 = rest;
+      while i < args.len;
+      st2' = match args[i] {
+        #outOfBounds -> st2,
+        a -> match a.value { #none -> st2, v -> st2.push(#expr(v)) },
+      };
+    }.st2;
+    (record_punned(sc1, it, args), s2)
+  },
+  #lambda(_) -> (record_punned(sc, it, args), push_scan_exprs(push_non_block_children(ast, eid, []), rest)),
+  _ -> (
+    record_punned(unit_scan_mark_effectful(sc), it, args),
+    push_scan_exprs(push_non_block_children(ast, eid, []), rest),
+  ),
+};
+
+/// Steps one `#expr(eid)` task inside `UnitScan`.
+local step_scan_expr(ast: AstArena, it: StringInterner, sc: UnitScan, eid: ExprId, rest: [ScanTask]) -> (
+  UnitScan,
+  [ScanTask],
+) = match arena_expr(ast, eid) {
+  #name(s) -> (unit_scan_record_sym_use(sc, it, s, #none), rest),
+  #call(c) -> step_scan_call(ast, it, sc, eid, c.callee, c.args, rest),
+  #methodCall(mc) -> {
+    sc1 = if is_local_unknown(sc, mc.method) then unit_scan_mark_effectful(sc) else sc;
+    sc2 = record_punned(unit_scan_record_sym_use(sc1, it, mc.method, (mc.args, true)), it, mc.args);
+    (sc2, push_scan_exprs(push_non_block_children(ast, eid, []), rest))
+  },
+  #mutMethodCall(mc) -> (
+    record_punned(unit_scan_mark_effectful(sc), it, mc.args),
+    push_scan_exprs(push_non_block_children(ast, eid, []), rest),
+  ),
+  #block(bl) -> {
+    s1 = match bl.tail { #none -> rest.push(#popScope), t -> rest.push(#popScope).push(#expr(t)) };
+    s2 = loop {
+      initial i = bl.stmts.len - 1;
+      initial .s = s1;
+      while i >= 0;
+      s' = s.push(#stmt(bl.stmts[i] else #outOfBounds -> -1));
+      i' = i - 1;
+    }.s;
+    (sc, s2.push(#enterScope))
+  },
+  #lambda(lm) -> (sc, push_fn_tasks(ast, it, rest, #none, lm.params, lm.body)),
+  #match(me) -> {
+    s1 = loop {
+      initial i = me.arms.len - 1;
+      initial .s = rest;
+      while i >= 0;
+      match me.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        arm -> {
+          sa = s.push(#popScope).push(#expr(arm.body));
+          sb = match arm.guard { #none -> sa, g -> sa.push(#expr(g)) };
+          s' = sb.push(#pat(arm.pat)).push(#enterScope);
+        },
+      };
+      i' = i - 1;
+    }.s;
+    (sc, s1.push(#expr(me.scrutinee)))
+  },
+  #loop(lp) -> {
+    s1 = rest.push(#popScope).push(#expr(lp.body));
+    s2: [ScanTask] = match lp.step_var { #none -> s1, sv -> s1.push(#bindLocal(sv, #knownLocal)) };
+    (sc, s2.push(#enterScope))
+  },
+  _ -> (sc, push_scan_exprs(push_non_block_children(ast, eid, []), rest)),
+};
+
+/// Executes the strictly iterative unit-scan worklist to completion.
+run_scan(ast: AstArena, it: StringInterner, sc0: UnitScan, stk0: [ScanTask]) -> UnitScan = loop {
+  initial .sc = sc0;
+  initial stk = stk0;
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, task) -> match task {
+      #enterScope -> {
+        stk' = rest;
+        sc' = unit_scan_enter_scope(sc);
+      },
+      #popScope -> {
+        stk' = rest;
+        sc' = unit_scan_pop_scope(sc);
+      },
+      #pushOwner(own, obs) -> {
+        stk' = rest;
+        fr = OwnerFrame(owner: own, can_observe_loc: obs, bind_depth: sc.scope_depth);
+        sc' = sc with { frames = sc.frames.push(fr) };
+      },
+      #popFrame -> {
+        stk' = rest;
+        sc' = match sc.frames.pop() { #empty -> sc, (fr_rest, _) -> sc with { frames = fr_rest } };
+      },
+      #bindLocal(sym, kind) -> {
+        stk' = rest;
+        sc' = unit_scan_bind_local(sc, sym, kind);
+      },
+      #pat(pid) -> {
+        syms = collect_pat_binders(ast, pid, []);
+        stk' = loop i {
+          initial .s = rest;
+          while i < syms.len;
+          s' = s.push(#bindLocal(syms[i] else #outOfBounds -> SymId(raw: 0), #unknownCallable));
+        }.s;
+      },
+      #stmt(sid) -> {
+        r = step_scan_stmt(ast, it, sc, sid, rest);
+        sc' = r[0];
+        stk' = r[1];
+      },
+      #expr(eid) -> {
+        r = step_scan_expr(ast, it, sc, eid, rest);
+        sc' = r[0];
+        stk' = r[1];
+      },
+    },
+  };
+}.sc;

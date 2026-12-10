@@ -1,0 +1,385 @@
+//! On-demand symbolic cost, critical-path depth, memory-contract, and `@equivalent` checker.
+//!
+//! Mirrors: crates/zed-check/src/cost_check.rs
+
+import check.cost_check.annot.{parse_fn_cost_claims, parse_unit_cost_required};
+
+import check.cost_check.annot_expr.{SizeScope, size_scope_new};
+
+import check.cost_check.derive.{derive_fn_cost};
+
+import check.cost_check.derive_call.{CalleeSummary};
+
+import check.cost_check.diag.{
+  CostClaim,
+  CostFacetSummary,
+  CostRefusal,
+  MemoryContract,
+  ParsedFnCostClaims,
+  cost_facets_zir_hint,
+  cost_refusal_is_warning,
+  validate_fn_contracts,
+};
+
+import check.cost_check.equiv.{
+  CheckedEquivalentSwitch,
+  EquivFnInfo,
+  check_unit_equivalents,
+  unit_has_equiv_annot,
+};
+
+import check.cost_check.expr_ops.{cost_asymptotic_normal_form};
+
+import check.cost_check.scc.{collect_callee_indices, cost_tarjan_sccs, fn_subject_digest};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import zir.facts.{CostHint};
+
+/// Configuration for [check_unit_cost_plan].
+struct CostCheckConfig { strict_mode: bool }
+
+/// Default [CostCheckConfig] (`strict_mode: false`).
+cost_check_config_default() -> CostCheckConfig = CostCheckConfig(strict_mode: false);
+
+/// Per-function checked cost plan result.
+struct CheckedCostFn {
+  name: Utf8String,
+  sym: SymId,
+  span: Span,
+  subject_digest: Digest,
+  work_claim: CostClaim | #none,
+  depth_claim: CostClaim | #none,
+  super_linearithmic_reason: Utf8String | #none,
+  memory_contract: MemoryContract,
+  facets: CostFacetSummary,
+  edge_cost_hint: CostHint,
+}
+
+/// Complete report emitted by [check_unit_cost_plan].
+struct CostCheckReport {
+  unit_cost_required: bool,
+  ran_analysis: bool,
+  functions: [CheckedCostFn],
+  equivalents: [CheckedEquivalentSwitch],
+  refusals: [CostRefusal],
+}
+
+/// Returns `true` iff zero error-level refusals occurred (warnings allowed).
+cost_report_is_ok(rep: CostCheckReport) -> bool = loop i {
+  initial .ok = true;
+  while i < rep.refusals.len && ok;
+  match rep.refusals[i] {
+    #outOfBounds -> {
+      break;
+    },
+    r -> if !cost_refusal_is_warning(r) {
+      ok' = false;
+    },
+  };
+}.ok;
+
+/// Looks up a checked function record by [name].
+cost_report_get_fn(rep: CostCheckReport, name: Utf8String) -> CheckedCostFn | #none = loop i {
+  initial .found: CheckedCostFn | #none = #none;
+  while i < rep.functions.len && found is #none;
+  found' = match rep.functions[i] { #outOfBounds -> found, f -> if f.name == name then f else found };
+}.found;
+
+/// Extracted function declaration item ready for SCC cost analysis.
+local struct FnDeclItem {
+  sym: SymId,
+  name: Utf8String,
+  span: Span,
+  params: [Param],
+  body: ExprId,
+  claims: ParsedFnCostClaims,
+  scope: SizeScope,
+}
+
+/// Returns `true` when AST type [tid] syntactically denotes a collection carrier.
+local is_collection_type_syntax(ast: AstArena, it: StringInterner, tid: int) -> bool = match arena_ty(
+  ast,
+  tid,
+) {
+  #array(_) -> true,
+  #name(path) -> if path.len == 0 { false } else {
+    s = match interner_resolve(it, path[path.len - 1] else #outOfBounds -> SymId(raw: 0)) {
+      #none -> "",
+      t -> t,
+    };
+    s == "Array"
+      || s == "Seq"
+      || s == "Map"
+      || s == "Set"
+      || s == "Vec"
+      || s == "Bytes"
+      || s == "String"
+      || s == "str"
+  },
+  #apply(ap) -> if ap.path.len == 0 { false } else {
+    s = match interner_resolve(it, ap.path[ap.path.len - 1] else #outOfBounds -> SymId(raw: 0)) {
+      #none -> "",
+      t -> t,
+    };
+    s == "Array" || s == "Seq" || s == "Map" || s == "Set" || s == "Vec"
+  },
+  _ -> false,
+};
+
+/// Returns `true` when [f] carries any cost or memory annotation triggering analysis.
+local fn_has_cost_trigger(f: FnDeclItem) -> bool {
+  mc = f.claims.memory_contract;
+  !(f.claims.cost_span is #none)
+    || !(f.claims.work_claim is #none)
+    || !(f.claims.depth_claim is #none)
+    || mc.noalloc
+    || mc.fused
+    || !(mc.preallocated_bytes is #none)
+    || !(mc.stack_bytes_limit is #none)
+}
+
+/// Collects function items and parses their cost/memory annotations.
+local collect_unit_fns(ast: AstArena, top_decls: [DeclId], it: StringInterner, refusals: [CostRefusal]) -> (
+  [FnDeclItem],
+  [CostRefusal],
+) {
+  res = loop i {
+    initial .out: [FnDeclItem] = [];
+    initial .refs = refusals;
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    unw = loop {
+      initial .cur = did;
+      initial .anns: [Annot] = [];
+      initial done = false;
+      while !done;
+      match arena_decl(ast, cur) {
+        #annotated(a) -> {
+          anns' = anns ++ a.annots;
+          cur' = a.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    };
+    sp = match arena_decl_span(ast, unw.cur) { #none -> span_synthetic(), s -> s };
+    fn_info: (SymId, [Param], ExprId) | #none = match arena_decl(ast, unw.cur) {
+      #function(f) -> (f.name, f.params, f.body),
+      #method(m) -> (m.name, m.params, m.body),
+      _ -> #none,
+    };
+    if !(fn_info is #none) {
+      fi = fn_info;
+      sc0 = loop j {
+        initial .sc = size_scope_new();
+        while j < fi[1].len;
+        sc' = match fi[1][j] {
+          #outOfBounds -> sc,
+          p -> {
+            is_c = match p.ty { #none -> false, tid -> is_collection_type_syntax(ast, it, tid) };
+            sc with {
+              param_names = sc.param_names.push(p.name),
+              param_idx = sc.param_idx.set(p.name.raw, j),
+              param_is_coll = sc.param_is_coll.set(j, is_c),
+            }
+          },
+        };
+      }.sc;
+      parsed = parse_fn_cost_claims(ast, it, unw.anns, fi[2], sc0, refs);
+      refs' = parsed[2];
+      nm = match interner_resolve(it, fi[0]) { #none -> "_", s -> s };
+      item = FnDeclItem(
+        sym: fi[0],
+        name: nm,
+        span: sp,
+        params: fi[1],
+        body: fi[2],
+        claims: parsed[0],
+        scope: parsed[1],
+      );
+      out' = out.push(item);
+    };
+  };
+  (res.out, res.refs)
+}
+
+/// Analyzes one function inside its SCC, returning `(updated_summaries, checked_fn, updated_refusals)`.
+local analyze_one_fn(
+  ast: AstArena,
+  it: StringInterner,
+  f: FnDeclItem,
+  in_mut: bool,
+  unit_cost_required: bool,
+  sm: Map(int, CalleeSummary),
+  rf: [CostRefusal],
+) -> (Map(int, CalleeSummary), CheckedCostFn, [CostRefusal]) {
+  dc = derive_fn_cost(ast, it, f.sym, in_mut, f.body, f.scope, sm);
+  facets = CostFacetSummary(
+    cost: cost_asymptotic_normal_form(dc.work_ub),
+    depth: cost_asymptotic_normal_form(dc.depth_ub),
+    cost_with_multipliers: dc.work_ub,
+    depth_with_multipliers: dc.depth_ub,
+    work_lb: dc.work_lb,
+    alloc_bytes_ub: dc.alloc_bytes_ub,
+    stack_bytes_ub: dc.stack_bytes_ub,
+    fused: dc.fused,
+    preallocated_bytes: f.claims.memory_contract.preallocated_bytes,
+  );
+  rf2 = validate_fn_contracts(f.name, f.span, f.claims, facets, unit_cost_required, rf);
+  sm2 = sm.set(
+    f.sym.raw,
+    CalleeSummary(
+      param_names: f.scope.param_names,
+      work_lb: dc.work_lb,
+      work_ub: dc.work_ub,
+      depth_ub: dc.depth_ub,
+      alloc_bytes_ub: dc.alloc_bytes_ub,
+      stack_bytes_ub: dc.stack_bytes_ub,
+      fused: dc.fused,
+    ),
+  );
+  cf = CheckedCostFn(
+    name: f.name,
+    sym: f.sym,
+    span: f.span,
+    subject_digest: fn_subject_digest(f.name, f.params, f.body, ast, it),
+    work_claim: f.claims.work_claim,
+    depth_claim: f.claims.depth_claim,
+    super_linearithmic_reason: f.claims.super_linearithmic_reason,
+    memory_contract: f.claims.memory_contract,
+    facets:,
+    edge_cost_hint: cost_facets_zir_hint(facets),
+  );
+  (sm2, cf, rf2)
+}
+
+/// Runs bottom-up SCC derivation and contract validation over all unit functions.
+local analyze_fn_sccs(
+  ast: AstArena,
+  it: StringInterner,
+  fns: [FnDeclItem],
+  unit_cost_required: bool,
+  refusals: [CostRefusal],
+) -> ([CheckedCostFn], [CostRefusal]) {
+  name_to_idx = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < fns.len;
+    m' = match fns[i] { #outOfBounds -> m, f -> m.set(f.sym.raw, i) };
+  }.m;
+  adj = loop i {
+    initial .a: [[int]] = [];
+    while i < fns.len;
+    match fns[i] {
+      #outOfBounds -> {
+        break;
+      },
+      f -> {
+        a' = a.push(collect_callee_indices(ast, f.body, name_to_idx));
+      },
+    };
+  }.a;
+  sccs = cost_tarjan_sccs(adj);
+  res = loop ci {
+    initial .sums: Map(int, CalleeSummary) = Map();
+    initial .by_idx: Map(int, CheckedCostFn) = Map();
+    initial .refs = refusals;
+    while ci < sccs.len;
+    comp: [int] = sccs[ci] else #outOfBounds -> [];
+    in_mut = comp.len > 1;
+    st = loop j {
+      initial .sm = sums;
+      initial .bi = by_idx;
+      initial .rf = refs;
+      while j < comp.len;
+      idx = comp[j] else #outOfBounds -> 0;
+      f = fns[idx];
+      if !(f is #outOfBounds) {
+        r = analyze_one_fn(ast, it, f, in_mut, unit_cost_required, sm, rf);
+        sm' = r[0];
+        bi' = bi.set(idx, r[1]);
+        rf' = r[2];
+      };
+    };
+    sums' = st.sm;
+    by_idx' = st.bi;
+    refs' = st.rf;
+  };
+  ordered = loop i {
+    initial .out: [CheckedCostFn] = [];
+    while i < fns.len;
+    out' = match res.by_idx.get(i) { #notFound -> out, cf -> out.push(cf) };
+  }.out;
+  (ordered, res.refs)
+}
+
+/// Runs on-demand symbolic cost, depth, memory-contract, and `@equivalent` checking (`O(V + E)`).
+check_unit_cost_plan(
+  ast: AstArena,
+  top_decls: [DeclId],
+  interner: StringInterner,
+  config: CostCheckConfig,
+) -> CostCheckReport {
+  req_res = parse_unit_cost_required(ast, top_decls, interner, []);
+  unit_req = req_res[0];
+  col = collect_unit_fns(ast, top_decls, interner, req_res[1]);
+  fns = col[0];
+  refs1 = col[1];
+  any_fn_trig = loop i {
+    initial .found = false;
+    while i < fns.len && !found;
+    found' = match fns[i] { #outOfBounds -> found, f -> if fn_has_cost_trigger(f) then true else found };
+  }.found;
+  triggered = unit_req || refs1.len > 0 || any_fn_trig || unit_has_equiv_annot(ast, top_decls, interner);
+  if !triggered {
+    CostCheckReport(
+      unit_cost_required: false,
+      ran_analysis: false,
+      functions: [],
+      equivalents: [],
+      refusals: [],
+    )
+  } else {
+    an = analyze_fn_sccs(ast, interner, fns, unit_req, refs1);
+    checked_fns = an[0];
+    refs2 = an[1];
+    eq_map = loop i {
+      initial .m: Map(int, EquivFnInfo) = Map();
+      while i < checked_fns.len;
+      match checked_fns[i] {
+        #outOfBounds -> {
+          break;
+        },
+        cf -> {
+          info = EquivFnInfo(
+            name: cf.name,
+            has_cost_annot: !(cf.work_claim is #none),
+            work_ub: cf.facets.cost_with_multipliers,
+          );
+          m' = m.set(cf.sym.raw, info);
+        },
+      };
+    }.m;
+    eq_res = check_unit_equivalents(ast, top_decls, interner, eq_map, config.strict_mode || unit_req, refs2);
+    CostCheckReport(
+      unit_cost_required: unit_req,
+      ran_analysis: true,
+      functions: checked_fns,
+      equivalents: eq_res[0],
+      refusals: eq_res[1],
+    )
+  }
+}

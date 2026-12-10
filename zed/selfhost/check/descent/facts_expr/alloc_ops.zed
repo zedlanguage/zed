@@ -1,0 +1,116 @@
+//! Built-in combinator, collection-primitive, and method heap-allocation classifiers.
+//!
+//! Mirrors: crates/zed-check/src/descent/facts_expr/alloc_ops.rs
+
+import intern.interner.{SymId};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import types.arena.{ty_arena_carriers, ty_arena_get};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.carrier.{carrier_mask_diff, carrier_mask_from_carrier, carrier_mask_is_empty};
+
+import types.coll_rules.{is_finite_type};
+
+import types.mu_analysis.{is_fold_eligible};
+
+/// Returns `true` iff [name] is a built-in finite combinator function.
+is_builtin_combinator_fn(name: Utf8String) -> bool {
+  name == "join3"
+    || name == "joinN"
+    || name == "zipN"
+    || name == "intervalJoin"
+    || name == "rangeUnion"
+    || name == "rangeIntersect"
+    || name == "rangeDiff"
+    || name == "diff"
+    || name == "classes"
+    || name == "reindex"
+    || name == "discard"
+    || name == "discardTopDown"
+}
+
+/// Returns `true` iff [ty] (or every member of a union) is fold-eligible or finite.
+is_fold_eligible_ty(arena: TypeArena, ty: TypeId) -> bool {
+  if is_fold_eligible(arena, ty.raw) { true } else {
+    match ty_arena_get(arena, ty) {
+      #union(items) -> items.len > 0
+        && loop i {
+          initial .ok = true;
+          while i < items.len && ok;
+          m = items[i] else #outOfBounds -> arena.never;
+          if !is_fold_eligible(arena, m.raw) && !is_finite_type(arena, m.raw) {
+            ok' = false;
+          };
+        }.ok,
+      _ -> false,
+    }
+  }
+}
+
+/// Returns `true` iff [name] is a built-in collection constructor allocating on the heap.
+is_builtin_coll_ctor_name(name: Utf8String) -> bool {
+  name == "Map" || name == "Set" || name == "Bytes" || name == "Array" || name == "Seq"
+}
+
+/// Returns `true` iff [name] is a method that allocates heap storage.
+is_heap_allocating_method_name(name: Utf8String) -> bool {
+  name == "map"
+    || name == "filter"
+    || name == "scan"
+    || name == "join"
+    || name == "push"
+    || name == "pop"
+    || name == "patch"
+    || name == "splice"
+    || name == "insert"
+    || name == "set"
+    || name == "put"
+    || name == "remove"
+    || name == "delete"
+    || name == "concat"
+    || name == "append"
+    || name == "slice"
+    || name == "union"
+    || name == "intersect"
+    || name == "diff"
+    || name == "keys"
+    || name == "values"
+    || name == "entries"
+    || name == "char_at"
+    || name == "bytes"
+    || name == "split"
+    || name == "lower"
+    || name == "upper"
+    || name == "trim"
+}
+
+/// Returns `true` iff [name] is an unconditional heap-allocating prelude function.
+is_heap_allocating_prelude_fn(name: Utf8String) -> bool = name == "from_codepoint"
+  || name == "str_from_bytes";
+
+/// Returns `true` when prelude cast call `name(arg)` may allocate on the heap (fail-closed).
+is_heap_allocating_prelude_call(arena: TypeArena, name: Utf8String, first_arg_ty: TypeId | #none) -> bool {
+  if is_heap_allocating_prelude_fn(name) { true } else {
+    match first_arg_ty {
+      #none -> name == "int" || name == "Utf8String",
+      ty -> {
+        non_atom = carrier_mask_diff(ty_arena_carriers(arena, ty), carrier_mask_from_carrier(#atom));
+        if name == "int" {
+          !carrier_mask_is_empty(carrier_mask_diff(non_atom, carrier_mask_from_carrier(#int)))
+        } else if name == "Utf8String" {
+          !carrier_mask_is_empty(carrier_mask_diff(non_atom, carrier_mask_from_carrier(#utf8String)))
+        } else { false }
+      },
+    }
+  }
+}
+
+/// Collects non-wildcard variable names from [targets].
+collect_bind_names(targets: [BindTarget]) -> [SymId] = loop i {
+  initial .out: [SymId] = [];
+  while i < targets.len;
+  out' = match targets[i] { #outOfBounds -> out, #wild -> out, #name(s) -> out.push(s) };
+}.out;

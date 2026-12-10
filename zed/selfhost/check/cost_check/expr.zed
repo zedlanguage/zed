@@ -1,0 +1,441 @@
+//! Portable canonical sum-of-monomials symbolic cost expressions for `check.cost_check`.
+//!
+//! Mirrors: crates/zed-check/src/cost_check/expr.rs
+
+import num.error.{ord_to_int};
+
+import num.int.{Int, int_bit_len, int_cmp, int_from_zed, int_mul, int_to_zed};
+
+import num.rat.{Rat, rat_add, rat_ceil, rat_floor, rat_from_int, rat_is_positive, rat_one};
+
+/// Maximum monomial terms permitted in one canonical [CostExpr].
+MAX_COST_TERMS = 256;
+
+/// Maximum distinct variable factors per factor list in one [CostMonomial].
+MAX_MONO_FACTORS = 32;
+
+/// Maximum polynomial exponent on one size variable.
+MAX_POLY_EXP = 64;
+
+/// Maximum base-2 logarithm exponent on one size variable.
+MAX_LOG_EXP = 32;
+
+/// Maximum exponent power in an exponential factor `base^(var^var_power)`.
+MAX_EXP_POWER = 8;
+
+/// Maximum bit-length of an exponential integer base (`base >= 2`).
+MAX_EXP_BASE_BITS = 128;
+
+/// Maximum `u64` constant (`2^64 - 1`).
+COST_U64_MAX = 18446744073709551615;
+
+/// Symbolic size parameter referenced by a cost monomial.
+type SizeVar = #param(int) | #len(int) | #card(int) | #shapeDim(int, int) | #fieldSize(int, int);
+
+/// Total ordering comparator on [SizeVar].
+size_var_cmp(a: SizeVar, b: SizeVar) -> int {
+  ra = match a { #param(_) -> 0, #len(_) -> 1, #card(_) -> 2, #shapeDim(_, _) -> 3, #fieldSize(_, _) -> 4 };
+  rb = match b { #param(_) -> 0, #len(_) -> 1, #card(_) -> 2, #shapeDim(_, _) -> 3, #fieldSize(_, _) -> 4 };
+  if ra != rb { if ra < rb then -1 else 1 } else {
+    match a {
+      #param(x) -> match b { #param(y) -> if x < y then -1 else if x > y then 1 else 0, _ -> 0 },
+      #len(x) -> match b { #len(y) -> if x < y then -1 else if x > y then 1 else 0, _ -> 0 },
+      #card(x) -> match b { #card(y) -> if x < y then -1 else if x > y then 1 else 0, _ -> 0 },
+      #shapeDim(x1, x2) -> match b {
+        #shapeDim(y1, y2) -> if x1 != y1 { if x1 < y1 then -1 else 1 } else if x2 < y2 { -1 } else if x2
+          > y2 { 1 } else { 0 },
+        _ -> 0,
+      },
+      #fieldSize(x1, x2) -> match b {
+        #fieldSize(y1, y2) -> if x1 != y1 { if x1 < y1 then -1 else 1 } else if x2 < y2 { -1 } else if x2
+          > y2 { 1 } else { 0 },
+        _ -> 0,
+      },
+    }
+  }
+}
+
+/// Structural equality on [SizeVar].
+size_var_eq(a: SizeVar, b: SizeVar) -> bool = size_var_cmp(a, b) == 0;
+
+/// Exponential growth factor `base^(var^var_power)` with integer `base >= 2`, `var_power >= 1`.
+struct ExpFactor { var: SizeVar, var_power: int, base: Int }
+
+/// Total ordering comparator on [ExpFactor].
+exp_factor_cmp(a: ExpFactor, b: ExpFactor) -> int {
+  c1 = size_var_cmp(a.var, b.var);
+  if c1 != 0 { c1 } else if a.var_power != b.var_power { if a.var_power < b.var_power then -1 else 1 } else {
+    ord_to_int(int_cmp(a.base, b.base))
+  }
+}
+
+/// Canonical symbolic monomial `prod v_i^{p_i} * prod log2(u_j)^{l_j} * prod b_k^{w_k^{d_k}}`.
+struct CostMonomial { poly: [(SizeVar, int)], logs: [(SizeVar, int)], exps: [ExpFactor] }
+
+/// Constant unit monomial `1`.
+mono_one() -> CostMonomial = CostMonomial(poly: [], logs: [], exps: []);
+
+/// Linear variable monomial `v`.
+mono_var(v: SizeVar) -> CostMonomial = CostMonomial(poly: [(v, 1)], logs: [], exps: []);
+
+/// Base-2 logarithm monomial `log2(v)`.
+mono_log_var(v: SizeVar) -> CostMonomial = CostMonomial(poly: [], logs: [(v, 1)], exps: []);
+
+/// Exponential monomial `base^(var^var_power)`, or `#none` when bounds are violated.
+mono_exp_var(var: SizeVar, base: Int, var_power: int) -> CostMonomial | #none {
+  if ord_to_int(int_cmp(base, int_from_zed(2))) < 0
+    || int_bit_len(base) > MAX_EXP_BASE_BITS
+    || var_power <= 0
+    || var_power > MAX_EXP_POWER { #none } else {
+    CostMonomial(poly: [], logs: [], exps: [ExpFactor(var:, var_power:, base:)])
+  }
+}
+
+/// Returns `true` iff [m] is constant `1`.
+mono_is_const(m: CostMonomial) -> bool = m.poly.len == 0 && m.logs.len == 0 && m.exps.len == 0;
+
+/// Total polynomial degree `sum p_i` of [m].
+mono_total_poly_degree(m: CostMonomial) -> int = loop i {
+  initial .s = 0;
+  while i < m.poly.len;
+  s' = match m.poly[i] { #outOfBounds -> s, p -> s + p[1] };
+}.s;
+
+/// Total logarithm degree `sum l_j` of [m].
+mono_total_log_degree(m: CostMonomial) -> int = loop i {
+  initial .s = 0;
+  while i < m.logs.len;
+  s' = match m.logs[i] { #outOfBounds -> s, p -> s + p[1] };
+}.s;
+
+/// Maximum exponential power (`0` if no exponential factor).
+mono_max_exp_power(m: CostMonomial) -> int = loop i {
+  initial .mx = 0;
+  while i < m.exps.len;
+  mx' = match m.exps[i] { #outOfBounds -> mx, e -> if e.var_power > mx then e.var_power else mx };
+}.mx;
+
+/// Returns `true` iff [m] exceeds `O(n log n)` when all variables collapse to `n`.
+mono_exceeds_n_log_n(m: CostMonomial) -> bool {
+  if m.exps.len > 0 { true } else {
+    pd = mono_total_poly_degree(m);
+    pd > 1 || pd == 1 && mono_total_log_degree(m) > 1
+  }
+}
+
+/// Compares two sorted `(SizeVar, int)` factor lists lexicographically.
+local cmp_var_pairs(a: [(SizeVar, int)], b: [(SizeVar, int)]) -> int {
+  n = min(a.len, b.len);
+  c = loop i {
+    initial .ord = 0;
+    while i < n && ord == 0;
+    pa = a[i] else #outOfBounds -> (#param(0), 0);
+    pb = b[i] else #outOfBounds -> (#param(0), 0);
+    vc = size_var_cmp(pa[0], pb[0]);
+    ord' = if vc != 0 then vc else if pa[1] < pb[1] then -1 else if pa[1] > pb[1] then 1 else 0;
+  }.ord;
+  if c != 0 then c else if a.len < b.len then -1 else if a.len > b.len then 1 else 0
+}
+
+/// Compares two sorted [ExpFactor] lists lexicographically.
+local cmp_exp_list(a: [ExpFactor], b: [ExpFactor]) -> int {
+  n = min(a.len, b.len);
+  def_e = ExpFactor(var: #param(0), var_power: 1, base: int_from_zed(2));
+  c = loop i {
+    initial .ord = 0;
+    while i < n && ord == 0;
+    ea = a[i] else #outOfBounds -> def_e;
+    eb = b[i] else #outOfBounds -> def_e;
+    ord' = exp_factor_cmp(ea, eb);
+  }.ord;
+  if c != 0 then c else if a.len < b.len then -1 else if a.len > b.len then 1 else 0
+}
+
+/// Total ordering comparator on [CostMonomial] matching Rust `Ord for CostMonomial`.
+mono_cmp(a: CostMonomial, b: CostMonomial) -> int {
+  e1 = mono_max_exp_power(a);
+  e2 = mono_max_exp_power(b);
+  if e1 != e2 { if e1 < e2 then -1 else 1 } else if a.exps.len != b.exps.len {
+    if a.exps.len < b.exps.len then -1 else 1
+  } else {
+    p1 = mono_total_poly_degree(a);
+    p2 = mono_total_poly_degree(b);
+    if p1 != p2 { if p1 < p2 then -1 else 1 } else {
+      l1 = mono_total_log_degree(a);
+      l2 = mono_total_log_degree(b);
+      if l1 != l2 { if l1 < l2 then -1 else 1 } else {
+        c1 = cmp_exp_list(a.exps, b.exps);
+        if c1 != 0 { c1 } else {
+          c2 = cmp_var_pairs(a.poly, b.poly);
+          if c2 != 0 then c2 else cmp_var_pairs(a.logs, b.logs)
+        }
+      }
+    }
+  }
+}
+
+/// Structural equality on [CostMonomial].
+mono_eq(a: CostMonomial, b: CostMonomial) -> bool = mono_cmp(a, b) == 0;
+
+/// Merges two strictly ascending `(SizeVar, int)` factor lists with exponent cap.
+local merge_pairs(a: [(SizeVar, int)], b: [(SizeVar, int)], cap: int) -> [(SizeVar, int)] | #none {
+  res = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [(SizeVar, int)] = [];
+    initial .ok = true;
+    while i < a.len && j < b.len && ok;
+    pa = a[i] else #outOfBounds -> (#param(0), 0);
+    pb = b[j] else #outOfBounds -> (#param(0), 0);
+    c = size_var_cmp(pa[0], pb[0]);
+    if c < 0 {
+      out' = out.push(pa);
+      i' = i + 1;
+    } else if c > 0 {
+      out' = out.push(pb);
+      j' = j + 1;
+    } else {
+      s = pa[1] + pb[1];
+      if s > cap {
+        ok' = false;
+      } else {
+        out' = out.push((pa[0], s));
+        i' = i + 1;
+        j' = j + 1;
+      };
+    };
+  };
+  if !res.ok { #none } else {
+    full = res.out ++ a.slice(res.i, a.len) ++ b.slice(res.j, b.len);
+    if full.len <= MAX_MONO_FACTORS then full else #none
+  }
+}
+
+/// Merges two strictly ascending [ExpFactor] lists.
+local merge_exps(a: [ExpFactor], b: [ExpFactor]) -> [ExpFactor] | #none {
+  def_e = ExpFactor(var: #param(0), var_power: 1, base: int_from_zed(2));
+  res = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [ExpFactor] = [];
+    initial .ok = true;
+    while i < a.len && j < b.len && ok;
+    ea = a[i] else #outOfBounds -> def_e;
+    eb = b[j] else #outOfBounds -> def_e;
+    vc = size_var_cmp(ea.var, eb.var);
+    pc = if ea.var_power < eb.var_power then -1 else if ea.var_power > eb.var_power then 1 else 0;
+    c = if vc != 0 then vc else pc;
+    if c < 0 {
+      out' = out.push(ea);
+      i' = i + 1;
+    } else if c > 0 {
+      out' = out.push(eb);
+      j' = j + 1;
+    } else {
+      prod = int_mul(ea.base, eb.base);
+      if int_bit_len(prod) > MAX_EXP_BASE_BITS {
+        ok' = false;
+      } else {
+        out' = out.push(ExpFactor(var: ea.var, var_power: ea.var_power, base: prod));
+        i' = i + 1;
+        j' = j + 1;
+      };
+    };
+  };
+  if !res.ok { #none } else {
+    full = res.out ++ a.slice(res.i, a.len) ++ b.slice(res.j, b.len);
+    if full.len <= MAX_MONO_FACTORS then full else #none
+  }
+}
+
+/// Multiplies two canonical [CostMonomial] values, returning `#none` on cap overflow.
+mono_mul(a: CostMonomial, b: CostMonomial) -> CostMonomial | #none = match merge_pairs(
+  a.poly,
+  b.poly,
+  MAX_POLY_EXP,
+) {
+  #none -> #none,
+  poly -> match merge_pairs(a.logs, b.logs, MAX_LOG_EXP) {
+    #none -> #none,
+    logs -> match merge_exps(a.exps, b.exps) { #none -> #none, exps -> CostMonomial(poly:, logs:, exps:) },
+  },
+};
+
+/// One positive term `coeff * monomial` in a canonical [CostExpr].
+struct CostTerm { coeff: Rat, monomial: CostMonomial }
+
+/// Canonical sum-of-monomials symbolic cost expression or `#unbounded`.
+type CostExpr = #sum([CostTerm]) | #unbounded;
+
+/// Exact zero cost `0`.
+cost_zero() -> CostExpr = #sum([]);
+
+/// Exact non-negative integer constant `c`.
+cost_constant(c: int) -> CostExpr = if c <= 0 { cost_zero() } else {
+  #sum([CostTerm(coeff: rat_from_int(int_from_zed(c)), monomial: mono_one())])
+};
+
+/// Single positive rational constant.
+cost_from_rat(r: Rat) -> CostExpr = if !rat_is_positive(r) { cost_zero() } else {
+  #sum([CostTerm(coeff: r, monomial: mono_one())])
+};
+
+/// Linear size variable `1 * v`.
+cost_var(v: SizeVar) -> CostExpr = #sum([CostTerm(coeff: rat_one(), monomial: mono_var(v))]);
+
+/// Base-2 logarithm `1 * log2(v)`.
+cost_log_var(v: SizeVar) -> CostExpr = #sum([CostTerm(coeff: rat_one(), monomial: mono_log_var(v))]);
+
+/// Exponential `1 * base^(var^var_power)`.
+cost_exp_var(var: SizeVar, base: Int, var_power: int) -> CostExpr = match mono_exp_var(var, base, var_power) {
+  #none -> #unbounded,
+  m -> #sum([CostTerm(coeff: rat_one(), monomial: m)]),
+};
+
+/// Sorts [CostTerm] entries in descending monomial order (`O(n log n)`).
+local sort_terms_desc(xs: [CostTerm]) -> [CostTerm] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    def_t = CostTerm(coeff: rat_one(), monomial: mono_one());
+    loop {
+      initial .arr = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [CostTerm] = [];
+        while lo < n;
+        mid = min(lo + width, n);
+        hi = min(lo + width * 2, n);
+        merged = loop {
+          initial .i = lo;
+          initial .j = mid;
+          initial .acc = out;
+          while i < mid && j < hi;
+          ei = arr[i] else #outOfBounds -> def_t;
+          ej = arr[j] else #outOfBounds -> def_t;
+          if mono_cmp(ei.monomial, ej.monomial) >= 0 {
+            acc' = acc.push(ei);
+            i' = i + 1;
+          } else {
+            acc' = acc.push(ej);
+            j' = j + 1;
+          };
+        };
+        t1 = loop {
+          initial i = merged.i;
+          initial .acc = merged.acc;
+          while i < mid;
+          acc' = acc.push(arr[i] else #outOfBounds -> def_t);
+          i' = i + 1;
+        }.acc;
+        t2 = loop {
+          initial j = merged.j;
+          initial .acc = t1;
+          while j < hi;
+          acc' = acc.push(arr[j] else #outOfBounds -> def_t);
+          j' = j + 1;
+        }.acc;
+        out' = t2;
+        lo' = hi;
+      }.out;
+      arr' = next;
+      width' = width * 2;
+    }.arr
+  }
+}
+
+/// Canonicalizes raw terms (dropping non-positive, merging identical monomials).
+cost_from_terms(raw: [CostTerm]) -> CostExpr {
+  pos = loop i {
+    initial .acc: [CostTerm] = [];
+    while i < raw.len;
+    acc' = match raw[i] { #outOfBounds -> acc, t -> if rat_is_positive(t.coeff) then acc.push(t) else acc };
+  }.acc;
+  sorted = sort_terms_desc(pos);
+  merged = loop i {
+    initial .acc: [CostTerm] = [];
+    while i < sorted.len;
+    match sorted[i] {
+      #outOfBounds -> {
+        break;
+      },
+      t -> if acc.len > 0 {
+        last = acc[acc.len - 1] else #outOfBounds -> t;
+        if mono_eq(last.monomial, t.monomial) {
+          idx = acc.len - 1;
+          upd = last with { coeff = rat_add(last.coeff, t.coeff) };
+          acc' = acc.set(idx, upd) else #outOfBounds -> [];
+        } else {
+          acc' = acc.push(t);
+        };
+      } else {
+        acc' = acc.push(t);
+      },
+    };
+  }.acc;
+  if merged.len > MAX_COST_TERMS then #unbounded else #sum(merged)
+}
+
+/// Returns `true` iff [e] is `#unbounded`.
+cost_is_unbounded(e: CostExpr) -> bool = e is #unbounded;
+
+/// Returns `true` iff [e] is exact `0`.
+cost_is_zero(e: CostExpr) -> bool = match e { #sum(ts) -> ts.len == 0, #unbounded -> false };
+
+/// Returns `true` iff growth of [e] is super-constant.
+cost_is_super_constant(e: CostExpr) -> bool = match e {
+  #unbounded -> true,
+  #sum(ts) -> loop i {
+    initial .found = false;
+    while i < ts.len && !found;
+    found' = match ts[i] { #outOfBounds -> found, t -> if !mono_is_const(t.monomial) then true else found };
+  }.found,
+};
+
+/// Returns `true` iff any monomial in [e] exceeds `O(n log n)` under collapsed size `n`.
+cost_exceeds_n_log_n(e: CostExpr) -> bool = match e {
+  #unbounded -> true,
+  #sum(ts) -> loop i {
+    initial .found = false;
+    while i < ts.len && !found;
+    found' = match ts[i] {
+      #outOfBounds -> found,
+      t -> if mono_exceeds_n_log_n(t.monomial) then true else found,
+    };
+  }.found,
+};
+
+/// Constant floor `u64` of the constant term (used for `W_lb` projection).
+cost_constant_floor_u64(e: CostExpr) -> int = match e {
+  #unbounded -> 0,
+  #sum(ts) -> loop i {
+    initial .val = 0;
+    initial found = false;
+    while i < ts.len && !found;
+    match ts[i] {
+      #outOfBounds -> {
+        break;
+      },
+      t -> if mono_is_const(t.monomial) {
+        fv = int_to_zed(rat_floor(t.coeff));
+        val' = if fv < 0 then 0 else if fv > COST_U64_MAX then COST_U64_MAX else fv;
+        found' = true;
+      },
+    };
+  }.val,
+};
+
+/// Evaluates purely constant expression as ceiling `u64`, or `#none`.
+cost_eval_const_u64(e: CostExpr) -> int | #none = match e {
+  #unbounded -> #none,
+  #sum(ts) -> if ts.len == 0 { 0 } else if ts.len == 1 {
+    match ts[0] {
+      #outOfBounds -> #none,
+      t -> if mono_is_const(t.monomial) {
+        cv = int_to_zed(rat_ceil(t.coeff));
+        if cv < 0 then 0 else if cv > COST_U64_MAX then COST_U64_MAX else cv
+      } else { #none },
+    }
+  } else { #none },
+};

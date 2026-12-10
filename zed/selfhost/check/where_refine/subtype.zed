@@ -1,0 +1,166 @@
+//! Refined subtyping, disjointness, coverage, and non-blocking repair menu synthesis.
+//!
+//! Mirrors: crates/zed-check/src/where_refine/subtype.rs
+
+import check.where_refine.normalize_cmp.{RefinedType, refined_is_provably_empty};
+
+import check.where_refine.opaque.{
+  ImplicationStore,
+  implication_store_implies_nominal,
+  opaque_and,
+  opaque_implies,
+  opaque_is_bottom,
+  opaque_is_top,
+  opaque_or,
+};
+
+import check.where_refine.predicate.{E_WHERE_REFINEMENT_UNPROVED};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.product.{idom_is_subset_of, idom_meet};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+import types.print.{format_type};
+
+import types.subtype.{arena_is_subtype, arena_try_is_disjoint};
+
+/// Actionable repair strategy offered whenever a refined subtype check cannot be discharged statically.
+type RepairKind = #runtimeGuard | #refineCoercion | #proofBlock;
+
+/// Single structured repair menu item attached to a [RefinementFailure].
+struct WhereRepairOption { kind: RepairKind, label: Utf8String, snippet: Utf8String }
+
+/// Structured failure returned when `sub <: sup` cannot be proved statically.
+struct RefinementFailure { diag: DiagDoc, repairs: [WhereRepairOption] }
+
+/// Builds a [RefinementFailure] with runtime-guard, `.refine(...)`, and optional proof repairs.
+local build_failure(
+  arena: TypeArena,
+  interner: StringInterner,
+  sub: RefinedType,
+  sup: RefinedType,
+  reason: Utf8String,
+  span: Span,
+) -> RefinementFailure {
+  s_sub = format_type(arena, interner, sub.base.raw);
+  s_sup = format_type(arena, interner, sup.base.raw);
+  msg = "cannot prove refined subtype `" ++ s_sub ++ "` <: `" ++ s_sup ++ "`: " ++ reason;
+  repairs = [
+    WhereRepairOption(
+      kind: #runtimeGuard,
+      label: "add an explicit runtime `if` guard before use",
+      snippet: "if pred(x) { ... } else { ... }",
+    ),
+    WhereRepairOption(
+      kind: #refineCoercion,
+      label: "use explicit checked coercion `x.refine(...)` and handle `#invalid`",
+      snippet: "x.refine(p) else #invalid -> ...",
+    ),
+    WhereRepairOption(
+      kind: #proofBlock,
+      label: "attach an optional `proof { ... }` block discharging the refinement",
+      snippet: "proof { ... }",
+    ),
+  ];
+  RefinementFailure(diag: diag_error(E_WHERE_REFINEMENT_UNPROVED, span, msg), repairs:)
+}
+
+/// Checks refined subtyping `sub <: sup` under [arena] and [store].
+check_refined_subtype(
+  arena: TypeArena,
+  interner: StringInterner,
+  store: ImplicationStore,
+  sub: RefinedType,
+  sup: RefinedType,
+  span: Span,
+) -> #ok | #err(RefinementFailure) {
+  if refined_is_provably_empty(arena, sub) { #ok } else {
+    base_ok = arena_is_subtype(arena, sub.base.raw, sup.base.raw)
+      || implication_store_implies_nominal(store, sub.base, sup.base);
+    if !base_ok {
+      #err(build_failure(arena, interner, sub, sup, "base domain does not entail target domain", span))
+    } else {
+      len_ok = match sup.len_domain {
+        #none -> true,
+        sup_len -> match sub.len_domain { #none -> false, sub_len -> idom_is_subset_of(sub_len, sup_len) },
+      };
+      if !len_ok {
+        r = "length refinement does not entail target length constraint";
+        #err(build_failure(arena, interner, sub, sup, r, span))
+      } else if !opaque_implies(sub.opaque, sup.opaque, store) {
+        r = "opaque `where` predicate is not statically entailed";
+        #err(build_failure(arena, interner, sub, sup, r, span))
+      } else { #ok }
+    }
+  }
+}
+
+/// Returns `true` iff [a] and [b] are provably disjoint under [arena] and [store].
+are_refined_disjoint(arena: TypeArena, store: ImplicationStore, a: RefinedType, b: RefinedType) -> bool {
+  if refined_is_provably_empty(arena, a) || refined_is_provably_empty(arena, b) {
+    true
+  } else if match arena_try_is_disjoint(arena, a.base.raw, b.base.raw) { #ok(v) -> v, _ -> false } {
+    true
+  } else {
+    len_disj = match a.len_domain {
+      #none -> false,
+      la -> match b.len_domain { #none -> false, lb -> idom_meet(la, lb, 256) is #none },
+    };
+    if len_disj { true } else {
+      both = opaque_and(a.opaque, b.opaque);
+      opaque_is_bottom(both) || opaque_implies(both, #bottom, store)
+    }
+  }
+}
+
+/// Returns `true` iff the union of refined arms [arms] covers [target_base].
+refined_cover_base(arena: TypeArena, arms: [RefinedType], target_base: TypeId) -> (TypeArena, bool) {
+  if arms.len == 0 { (arena, false) } else {
+    all_trans = loop i {
+      initial .ok = true;
+      initial .bases: [TypeId] = [];
+      while i < arms.len;
+      match arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        arm -> {
+          if !opaque_is_top(arm.opaque) {
+            ok' = false;
+          };
+          bases' = bases.push(arm.base);
+        },
+      };
+    };
+    if all_trans.ok {
+      u = ty_union(arena, all_trans.bases);
+      (u.arena, arena_is_subtype(u.arena, target_base.raw, u.id.raw))
+    } else {
+      cov = loop i {
+        initial .op = #bottom;
+        initial .all_cov_base = true;
+        while i < arms.len;
+        match arms[i] {
+          #outOfBounds -> {
+            break;
+          },
+          arm -> {
+            if !arena_is_subtype(arena, target_base.raw, arm.base.raw) {
+              all_cov_base' = false;
+            };
+            op' = opaque_or(op, arm.opaque);
+          },
+        };
+      };
+      (arena, cov.all_cov_base && opaque_is_top(cov.op))
+    }
+  }
+}

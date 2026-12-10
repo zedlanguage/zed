@@ -1,0 +1,494 @@
+//! Canonical allocation-order-independent interface-pinned BLAKE3 hashing for algebraic theories.
+//!
+//! Mirrors: crates/zed-check/src/theories/hash.rs
+
+import check.theories.expr.{theory_bool_lit};
+
+import check.theories.expr_subst.{expr_digest, theory_law_canonical_digest};
+
+import check.theories.model.{ArrowRequirement, TheoryLaw, TheoryOpSpec, TheoryPredicateSpec};
+
+import diag.text_util.{str_cmp_bytes};
+
+import hash.digest.{Digest, digest_cmp, digest_zero};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.print.{format_type};
+
+/// Framed `Domain::Type` BLAKE3 tag for interface-pinned theory signature digests.
+THEORY_INTERFACE_HASH_TAG = "zed.check.theories.interface.v1";
+
+/// Resolves [sym] in [interner], falling back to `"_"`.
+///
+/// ## Params
+/// - [interner]: String interner.
+/// - [sym]: Symbol to resolve.
+///
+/// ## Returns
+/// Symbol text or `"_"`.
+sym_str(interner: StringInterner, sym: SymId) -> Utf8String = match interner_resolve(interner, sym) {
+  #none -> "_",
+  s -> s,
+};
+
+/// Canonical formatted arrow key for sorting and hashing.
+///
+/// ## Fields
+/// - [params]: Formatted parameter types.
+/// - [ret]: Formatted return type.
+/// - [is_fail]: Failure-arrow flag.
+/// - [guard_dig]: Optional guard digest.
+local struct ArrowHashKey { params: [Utf8String], ret: Utf8String, is_fail: bool, guard_dig: Digest | #none }
+
+/// Formatted operation hash entry.
+///
+/// ## Fields
+/// - [name]: Operation spelling.
+/// - [arity]: Operation arity.
+/// - [arrows]: Arrow hash keys.
+local struct OpHashEntry { name: Utf8String, arity: int, arrows: [ArrowHashKey] }
+
+/// Compares two string lists lexicographically.
+///
+/// ## Params
+/// - [a]: Left string list.
+/// - [b]: Right string list.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_strs(a: [Utf8String], b: [Utf8String]) -> int {
+  n = min(a.len, b.len);
+  c = loop i {
+    initial .ord = 0;
+    while i < n && ord == 0;
+    sa = a[i] else #outOfBounds -> "";
+    sb = b[i] else #outOfBounds -> "";
+    ord' = str_cmp_bytes(sa, sb);
+  }.ord;
+  if c != 0 then c else if a.len < b.len then -1 else if a.len > b.len then 1 else 0
+}
+
+/// Compares two optional digests (`#none < Digest`).
+///
+/// ## Params
+/// - [a]: Left optional digest.
+/// - [b]: Right optional digest.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_opt_dig(a: Digest | #none, b: Digest | #none) -> int = match a {
+  #none -> match b { #none -> 0, _ -> -1 },
+  da -> match b { #none -> 1, db -> digest_cmp(da, db) },
+};
+
+/// Compares two [ArrowHashKey] values matching Rust tuple `Ord`.
+///
+/// ## Params
+/// - [a]: Left key.
+/// - [b]: Right key.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_arrow_key(a: ArrowHashKey, b: ArrowHashKey) -> int {
+  c1 = cmp_strs(a.params, b.params);
+  if c1 != 0 { c1 } else {
+    c2 = str_cmp_bytes(a.ret, b.ret);
+    if c2 != 0 { c2 } else if a.is_fail != b.is_fail { if a.is_fail then 1 else -1 } else {
+      cmp_opt_dig(a.guard_dig, b.guard_dig)
+    }
+  }
+}
+
+/// Compares two [OpHashEntry] values matching Rust tuple `Ord`.
+///
+/// ## Params
+/// - [a]: Left entry.
+/// - [b]: Right entry.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_op_entry(a: OpHashEntry, b: OpHashEntry) -> int {
+  c1 = str_cmp_bytes(a.name, b.name);
+  if c1 != 0 { c1 } else if a.arity != b.arity { if a.arity < b.arity then -1 else 1 } else {
+    def_k = ArrowHashKey(params: [], ret: "", is_fail: false, guard_dig: #none);
+    n = min(a.arrows.len, b.arrows.len);
+    c2 = loop i {
+      initial .ord = 0;
+      while i < n && ord == 0;
+      ka = a.arrows[i] else #outOfBounds -> def_k;
+      kb = b.arrows[i] else #outOfBounds -> def_k;
+      ord' = cmp_arrow_key(ka, kb);
+    }.ord;
+    if c2 != 0 { c2 } else if a.arrows.len < b.arrows.len { -1 } else if a.arrows.len > b.arrows.len {
+      1
+    } else { 0 }
+  }
+}
+
+/// Bottom-up iterative merge sort for [OpHashEntry] (`O(n log n)`).
+///
+/// ## Params
+/// - [xs]: Unsorted entries.
+///
+/// ## Returns
+/// Sorted entries.
+local sort_op_entries(xs: [OpHashEntry]) -> [OpHashEntry] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    def_e = OpHashEntry(name: "", arity: 0, arrows: []);
+    loop {
+      initial .arr = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [OpHashEntry] = [];
+        while lo < n;
+        mid = min(lo + width, n);
+        hi = min(lo + width * 2, n);
+        merged = loop {
+          initial .i = lo;
+          initial .j = mid;
+          initial .acc = out;
+          while i < mid && j < hi;
+          ei = arr[i] else #outOfBounds -> def_e;
+          ej = arr[j] else #outOfBounds -> def_e;
+          if cmp_op_entry(ei, ej) <= 0 {
+            acc' = acc.push(ei);
+            i' = i + 1;
+          } else {
+            acc' = acc.push(ej);
+            j' = j + 1;
+          };
+        };
+        t1 = loop {
+          initial i = merged.i;
+          initial .acc = merged.acc;
+          while i < mid;
+          acc' = acc.push(arr[i] else #outOfBounds -> def_e);
+          i' = i + 1;
+        }.acc;
+        t2 = loop {
+          initial j = merged.j;
+          initial .acc = t1;
+          while j < hi;
+          acc' = acc.push(arr[j] else #outOfBounds -> def_e);
+          j' = j + 1;
+        }.acc;
+        out' = t2;
+        lo' = hi;
+      }.out;
+      arr' = next;
+      width' = width * 2;
+    }.arr
+  }
+}
+
+/// Hashes sorted operation specifications into [h].
+///
+/// ## Params
+/// - [h]: Active hasher.
+/// - [ops]: Operation specs.
+/// - [arena]: Type arena.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Updated [Hasher].
+local hash_ops_sorted(h: Hasher, ops: [TheoryOpSpec], arena: TypeArena, interner: StringInterner) -> Hasher {
+  def_ar = ArrowRequirement(param_types: [], guard: #none, ret_type: TypeId(raw: 0), is_failure_arrow: false);
+  raw = loop i {
+    initial .acc: [OpHashEntry] = [];
+    while i < ops.len;
+    op: TheoryOpSpec = ops[i]
+      else #outOfBounds -> TheoryOpSpec(
+        name: SymId(raw: 0),
+        arity: 0,
+        arrows: [],
+        referenced_ops: [],
+        span: span_synthetic(),
+      );
+    arrows = loop j {
+      initial .ak: [ArrowHashKey] = [];
+      while j < op.arrows.len;
+      a: ArrowRequirement = op.arrows[j] else #outOfBounds -> def_ar;
+      ps = loop k {
+        initial .pacc: [Utf8String] = [];
+        while k < a.param_types.len;
+        pt = a.param_types[k] else #outOfBounds -> TypeId(raw: 0);
+        pacc' = pacc.push(format_type(arena, interner, pt.raw));
+      }.pacc;
+      ret = format_type(arena, interner, a.ret_type.raw);
+      gd: Digest | #none = match a.guard { #none -> #none, ge -> expr_digest(ge, interner) };
+      ak' = ak.push(ArrowHashKey(params: ps, ret:, is_fail: a.is_failure_arrow, guard_dig: gd));
+    }.ak;
+    acc' = acc.push(OpHashEntry(name: sym_str(interner, op.name), arity: op.arity, arrows:));
+  }.acc;
+  sorted = sort_op_entries(raw);
+  def_e = OpHashEntry(name: "", arity: 0, arrows: []);
+  def_k = ArrowHashKey(params: [], ret: "", is_fail: false, guard_dig: #none);
+  loop i {
+    initial .cur = h.write_u64(sorted.len);
+    while i < sorted.len;
+    e: OpHashEntry = sorted[i] else #outOfBounds -> def_e;
+    h1 = cur.write_str(e.name).write_u64(e.arity).write_u64(e.arrows.len);
+    cur' = loop j {
+      initial .ha = h1;
+      while j < e.arrows.len;
+      ak: ArrowHashKey = e.arrows[j] else #outOfBounds -> def_k;
+      hp = loop k {
+        initial .hb = ha.write_u64(ak.params.len);
+        while k < ak.params.len;
+        hb' = hb.write_str(ak.params[k] else #outOfBounds -> "");
+      }.hb;
+      hr = hp.write_str(ak.ret).write_tag(if ak.is_fail then 1 else 0);
+      ha' = match ak.guard_dig { #none -> hr.write_tag(0), d -> hr.write_tag(1).write_digest(d) };
+    }.ha;
+  }.cur
+}
+
+/// Predicate hash entry for sorting.
+///
+/// ## Fields
+/// - [name]: Predicate spelling.
+/// - [arity]: Parameter count.
+/// - [sig]: Signature digest.
+local struct PredHashEntry { name: Utf8String, arity: int, sig: Digest }
+
+/// Compares two [PredHashEntry] values.
+///
+/// ## Params
+/// - [a]: Left entry.
+/// - [b]: Right entry.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_pred_entry(a: PredHashEntry, b: PredHashEntry) -> int {
+  c1 = str_cmp_bytes(a.name, b.name);
+  if c1 != 0 { c1 } else if a.arity != b.arity { if a.arity < b.arity then -1 else 1 } else {
+    digest_cmp(a.sig, b.sig)
+  }
+}
+
+/// Iterative merge sort for [PredHashEntry] (`O(n log n)`).
+///
+/// ## Params
+/// - [xs]: Unsorted entries.
+///
+/// ## Returns
+/// Sorted entries.
+local sort_pred_entries(xs: [PredHashEntry]) -> [PredHashEntry] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    def_p = PredHashEntry(name: "", arity: 0, sig: digest_zero());
+    loop {
+      initial .arr = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [PredHashEntry] = [];
+        while lo < n;
+        mid = min(lo + width, n);
+        hi = min(lo + width * 2, n);
+        merged = loop {
+          initial .i = lo;
+          initial .j = mid;
+          initial .acc = out;
+          while i < mid && j < hi;
+          ei = arr[i] else #outOfBounds -> def_p;
+          ej = arr[j] else #outOfBounds -> def_p;
+          if cmp_pred_entry(ei, ej) <= 0 {
+            acc' = acc.push(ei);
+            i' = i + 1;
+          } else {
+            acc' = acc.push(ej);
+            j' = j + 1;
+          };
+        };
+        t1 = loop {
+          initial i = merged.i;
+          initial .acc = merged.acc;
+          while i < mid;
+          acc' = acc.push(arr[i] else #outOfBounds -> def_p);
+          i' = i + 1;
+        }.acc;
+        t2 = loop {
+          initial j = merged.j;
+          initial .acc = t1;
+          while j < hi;
+          acc' = acc.push(arr[j] else #outOfBounds -> def_p);
+          j' = j + 1;
+        }.acc;
+        out' = t2;
+        lo' = hi;
+      }.out;
+      arr' = next;
+      width' = width * 2;
+    }.arr
+  }
+}
+
+/// Law hash entry for sorting.
+///
+/// ## Fields
+/// - [name]: Law spelling.
+/// - [dig]: Canonical law digest.
+local struct LawHashEntry { name: Utf8String, dig: Digest }
+
+/// Compares two [LawHashEntry] values.
+///
+/// ## Params
+/// - [a]: Left entry.
+/// - [b]: Right entry.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_law_entry(a: LawHashEntry, b: LawHashEntry) -> int {
+  c1 = str_cmp_bytes(a.name, b.name);
+  if c1 != 0 then c1 else digest_cmp(a.dig, b.dig)
+}
+
+/// Iterative merge sort for [LawHashEntry] (`O(n log n)`).
+///
+/// ## Params
+/// - [xs]: Unsorted entries.
+///
+/// ## Returns
+/// Sorted entries.
+local sort_law_entries(xs: [LawHashEntry]) -> [LawHashEntry] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    def_l = LawHashEntry(name: "", dig: digest_zero());
+    loop {
+      initial .arr = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [LawHashEntry] = [];
+        while lo < n;
+        mid = min(lo + width, n);
+        hi = min(lo + width * 2, n);
+        merged = loop {
+          initial .i = lo;
+          initial .j = mid;
+          initial .acc = out;
+          while i < mid && j < hi;
+          ei = arr[i] else #outOfBounds -> def_l;
+          ej = arr[j] else #outOfBounds -> def_l;
+          if cmp_law_entry(ei, ej) <= 0 {
+            acc' = acc.push(ei);
+            i' = i + 1;
+          } else {
+            acc' = acc.push(ej);
+            j' = j + 1;
+          };
+        };
+        t1 = loop {
+          initial i = merged.i;
+          initial .acc = merged.acc;
+          while i < mid;
+          acc' = acc.push(arr[i] else #outOfBounds -> def_l);
+          i' = i + 1;
+        }.acc;
+        t2 = loop {
+          initial j = merged.j;
+          initial .acc = t1;
+          while j < hi;
+          acc' = acc.push(arr[j] else #outOfBounds -> def_l);
+          j' = j + 1;
+        }.acc;
+        out' = t2;
+        lo' = hi;
+      }.out;
+      arr' = next;
+      width' = width * 2;
+    }.arr
+  }
+}
+
+/// Computes the canonical interface-pinned BLAKE3 digest of a theory.
+///
+/// ## Params
+/// - [name]: Theory name.
+/// - [type_params]: Type parameter names.
+/// - [ops]: Operation specifications.
+/// - [preds]: `@erased` predicate specifications.
+/// - [laws]: Theory law declarations.
+/// - [arena]: Type arena.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Canonical 32-byte BLAKE3 [Digest].
+compute_theory_interface_digest(
+  name: SymId,
+  type_params: [SymId],
+  ops: [TheoryOpSpec],
+  preds: [TheoryPredicateSpec],
+  laws: [TheoryLaw],
+  arena: TypeArena,
+  interner: StringInterner,
+) -> Digest {
+  h0 = hasher_new(#type)
+    .write_str(THEORY_INTERFACE_HASH_TAG)
+    .write_str(sym_str(interner, name))
+    .write_u64(type_params.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < type_params.len;
+    tp = type_params[i] else #outOfBounds -> SymId(raw: 0);
+    h' = h.write_str(sym_str(interner, tp));
+  }.h;
+  h2 = hash_ops_sorted(h1, ops, arena, interner);
+  def_p = PredHashEntry(name: "", arity: 0, sig: digest_zero());
+  ps_raw = loop i {
+    initial .acc: [PredHashEntry] = [];
+    while i < preds.len;
+    p = preds[i]
+      else #outOfBounds -> TheoryPredicateSpec(
+        name: SymId(raw: 0),
+        arity: 0,
+        signature_digest: digest_zero(),
+        span: span_synthetic(),
+      );
+    acc' = acc.push(PredHashEntry(name: sym_str(interner, p.name), arity: p.arity, sig: p.signature_digest));
+  }.acc;
+  ps = sort_pred_entries(ps_raw);
+  h3 = loop i {
+    initial .h = h2.write_u64(ps.len);
+    while i < ps.len;
+    e = ps[i] else #outOfBounds -> def_p;
+    h' = h.write_str(e.name).write_u64(e.arity).write_digest(e.sig);
+  }.h;
+  def_l = LawHashEntry(name: "", dig: digest_zero());
+  def_law = TheoryLaw(
+    name: SymId(raw: 0),
+    kind: #custom,
+    binders: [],
+    premises: [],
+    conclusion: theory_bool_lit(false),
+    span: span_synthetic(),
+  );
+  ls_raw = loop i {
+    initial .acc: [LawHashEntry] = [];
+    while i < laws.len;
+    l = laws[i] else #outOfBounds -> def_law;
+    dig = theory_law_canonical_digest(l, interner);
+    acc' = acc.push(LawHashEntry(name: sym_str(interner, l.name), dig:));
+  }.acc;
+  ls = sort_law_entries(ls_raw);
+  h4 = loop i {
+    initial .h = h3.write_u64(ls.len);
+    while i < ls.len;
+    e = ls[i] else #outOfBounds -> def_l;
+    h' = h.write_str(e.name).write_digest(e.dig);
+  }.h;
+  h4.finish
+}

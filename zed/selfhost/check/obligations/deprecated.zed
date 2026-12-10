@@ -1,0 +1,388 @@
+//! Strictly iterative `O(V + E)` `@deprecated(use: ...)` reference detector (`design/04-07 §1.1`).
+//!
+//! Mirrors: crates/zed-check/src/obligations/deprecated.rs
+
+import syntax.ast.expr_ops.{CallArg};
+
+import check.obligations.call_loc_hash.defaults.{peel_annots, sym_str};
+
+import check.obligations.deprecated_repair.{
+  DeprecatedDeclInfo,
+  build_site_candidate,
+  collect_deprecated_decls,
+};
+
+import check.obligations.model.{DeprecatedSite};
+
+import check.ports_consume.walk.{collect_pat_binders};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
+
+/// Worklist task for strictly iterative deprecation reference scanning.
+local type DepTask = #expr(ExprId)
+  | #stmt(StmtId)
+  | #shadow(SymId)
+  | #shadowPat(PatId)
+  | #enterScope
+  | #popScope;
+
+/// Pushes a single call argument onto [stk] and records punned deprecated refs.
+local push_dep_arg(
+  it: StringInterner,
+  src: Utf8String | #none,
+  dep_map: Map(int, DeprecatedDeclInfo),
+  shadowed: Map(int, bool),
+  sh_names: Map(Utf8String, bool),
+  arg: CallArg,
+  stk: [DepTask],
+  sites: [DeprecatedSite],
+) -> ([DepTask], [DeprecatedSite]) = match arg.value {
+  #none -> match arg.label {
+    #none -> (stk, sites),
+    lbl -> if !shadowed.contains(lbl.raw) {
+      match dep_map.get(lbl.raw) {
+        #notFound -> (stk, sites),
+        info -> {
+          cap = match info.replacement { #none -> false, r -> sh_names.contains(r) };
+          (stk, sites.push(build_site_candidate(lbl, info, arg.span, true, cap, src, it)))
+        },
+      }
+    } else { (stk, sites) },
+  },
+  v -> (stk.push(#expr(v)), sites),
+};
+
+/// Steps one `#stmt(sid)` task during deprecation reference scanning.
+local step_dep_stmt(ast: AstArena, sid: StmtId, rest: [DepTask]) -> [DepTask] = match arena_stmt(ast, sid) {
+  #bind(sb) -> {
+    s1 = loop i {
+      initial .s = rest;
+      while i < sb.targets.len;
+      s' = match sb.targets[i] { #outOfBounds -> s, #wild -> s, #name(nm) -> s.push(#shadow(nm)) };
+    }.s;
+    s1.push(#expr(sb.value))
+  },
+  #initial(ini) -> {
+    s1 = match ini.target {
+      #typed(it_t) -> rest.push(#shadow(it_t.name)),
+      #names(ns) -> loop i {
+        initial .s = rest;
+        while i < ns.len;
+        s' = s.push(#shadow(ns[i] else #outOfBounds -> SymId(raw: 0)));
+      }.s,
+      _ -> rest,
+    };
+    s1.push(#expr(ini.value))
+  },
+  #expr(v) -> rest.push(#expr(v)),
+  #while(v) -> rest.push(#expr(v)),
+  #until(v) -> rest.push(#expr(v)),
+  #push(p) -> rest.push(#expr(p.value)),
+  #return(vs) -> loop {
+    initial i = vs.len - 1;
+    initial .s = rest;
+    while i >= 0;
+    s' = s.push(#expr(vs[i] else #outOfBounds -> -1));
+    i' = i - 1;
+  }.s,
+  #decl(cd) -> {
+    in2 = peel_annots(ast, cd)[1];
+    match arena_decl(ast, in2) {
+      #bind(db) -> {
+        s1 = loop i {
+          initial .s = rest;
+          while i < db.targets.len;
+          s' = match db.targets[i] { #outOfBounds -> s, #wild -> s, #name(nm) -> s.push(#shadow(nm)) };
+        }.s;
+        s1.push(#expr(db.value))
+      },
+      #function(f) -> {
+        s1 = loop i {
+          initial .s = rest.push(#popScope).push(#expr(f.body));
+          while i < f.params.len;
+          s' = match f.params[i] { #outOfBounds -> s, p -> s.push(#shadow(p.name)) };
+        }.s;
+        s1.push(#enterScope)
+      },
+      _ -> rest,
+    }
+  },
+  _ -> rest,
+};
+
+/// Pushes expression list [xs] in reverse order onto [rest].
+local push_dep_exprs_rev(xs: [ExprId], rest: [DepTask]) -> [DepTask] = loop {
+  initial i = xs.len - 1;
+  initial .s = rest;
+  while i >= 0;
+  s' = s.push(#expr(xs[i] else #outOfBounds -> -1));
+  i' = i - 1;
+}.s;
+
+/// Steps control-flow/aggregate `#expr(eid)` tasks during deprecation scanning.
+local step_dep_expr_ctrl(ast: AstArena, eid: ExprId, rest: [DepTask]) -> [DepTask] = match arena_expr(
+  ast,
+  eid,
+) {
+  #block(bl) -> {
+    s1 = match bl.tail { #none -> rest.push(#popScope), t -> rest.push(#popScope).push(#expr(t)) };
+    s2 = loop {
+      initial i = bl.stmts.len - 1;
+      initial .s = s1;
+      while i >= 0;
+      s' = s.push(#stmt(bl.stmts[i] else #outOfBounds -> -1));
+      i' = i - 1;
+    }.s;
+    s2.push(#enterScope)
+  },
+  #binary(b) -> rest.push(#expr(b.rhs)).push(#expr(b.lhs)),
+  #unary(u) -> rest.push(#expr(u.operand)),
+  #if(ie) -> {
+    s1 = match ie.else_branch { #none -> rest, eb -> rest.push(#expr(eb)) };
+    s1.push(#expr(ie.then_branch)).push(#expr(ie.cond))
+  },
+  #match(me) -> {
+    s1 = loop {
+      initial i = me.arms.len - 1;
+      initial .s = rest;
+      while i >= 0;
+      match me.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        a -> {
+          sa = s.push(#popScope).push(#expr(a.body));
+          sb = match a.guard { #none -> sa, g -> sa.push(#expr(g)) };
+          s' = sb.push(#shadowPat(a.pat)).push(#enterScope);
+        },
+      };
+      i' = i - 1;
+    }.s;
+    s1.push(#expr(me.scrutinee))
+  },
+  #lambda(lm) -> {
+    s1 = loop i {
+      initial .s = rest.push(#popScope).push(#expr(lm.body));
+      while i < lm.params.len;
+      s' = match lm.params[i] { #outOfBounds -> s, p -> s.push(#shadow(p.name)) };
+    }.s;
+    s1.push(#enterScope)
+  },
+  #tuple(xs) -> push_dep_exprs_rev(xs, rest),
+  #array(xs) -> push_dep_exprs_rev(xs, rest),
+  _ -> rest,
+};
+
+/// Steps one `#expr(eid)` task during deprecation reference scanning.
+local step_dep_expr(
+  ast: AstArena,
+  it: StringInterner,
+  source: Utf8String | #none,
+  dep_map: Map(int, DeprecatedDeclInfo),
+  sh: Map(int, bool),
+  sn: Map(Utf8String, bool),
+  eid: ExprId,
+  rest: [DepTask],
+  sites: [DeprecatedSite],
+) -> ([DepTask], [DeprecatedSite]) {
+  sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+  match arena_expr(ast, eid) {
+    #name(sym) -> if !sh.contains(sym.raw) {
+      match dep_map.get(sym.raw) {
+        #notFound -> (rest, sites),
+        info -> {
+          cap = match info.replacement { #none -> false, r -> sn.contains(r) };
+          (rest, sites.push(build_site_candidate(sym, info, sp, false, cap, source, it)))
+        },
+      }
+    } else { (rest, sites) },
+    #call(c) -> {
+      st_a = loop {
+        initial i = c.args.len - 1;
+        initial .s = rest;
+        initial .ss = sites;
+        while i >= 0;
+        match c.args[i] {
+          #outOfBounds -> {
+            break;
+          },
+          a -> {
+            r = push_dep_arg(it, source, dep_map, sh, sn, a, s, ss);
+            s' = r[0];
+            ss' = r[1];
+          },
+        };
+        i' = i - 1;
+      };
+      (st_a.s.push(#expr(c.callee)), st_a.ss)
+    },
+    #methodCall(mc) -> {
+      ss0 = match dep_map.get(mc.method.raw) {
+        #notFound -> sites,
+        info -> {
+          cap = match info.replacement { #none -> false, r -> sn.contains(r) };
+          sites.push(build_site_candidate(mc.method, info, sp, false, cap, source, it))
+        },
+      };
+      st_a = loop {
+        initial i = mc.args.len - 1;
+        initial .s = rest;
+        initial .ss = ss0;
+        while i >= 0;
+        match mc.args[i] {
+          #outOfBounds -> {
+            break;
+          },
+          a -> {
+            r = push_dep_arg(it, source, dep_map, sh, sn, a, s, ss);
+            s' = r[0];
+            ss' = r[1];
+          },
+        };
+        i' = i - 1;
+      };
+      (st_a.s.push(#expr(mc.receiver)), st_a.ss)
+    },
+    _ -> (step_dep_expr_ctrl(ast, eid, rest), sites),
+  }
+}
+
+/// Seeds initial parameter shadow maps and root task list for declaration [inner].
+local seed_dep_decl(ast: AstArena, it: StringInterner, inner: DeclId) -> (
+  Map(int, bool),
+  Map(Utf8String, bool),
+  [DepTask],
+) = match arena_decl(ast, inner) {
+  #function(f) -> {
+    st = loop i {
+      initial .sh: Map(int, bool) = Map();
+      initial .sn: Map(Utf8String, bool) = Map();
+      while i < f.params.len;
+      match f.params[i] {
+        #outOfBounds -> {
+          break;
+        },
+        p -> {
+          sh' = sh.set(p.name.raw, true);
+          sn' = sn.set(sym_str(it, p.name), true);
+        },
+      };
+    };
+    (st.sh, st.sn, [#expr(f.body)])
+  },
+  #method(m) -> {
+    st = loop i {
+      initial .sh: Map(int, bool) = Map();
+      initial .sn: Map(Utf8String, bool) = Map();
+      while i < m.params.len;
+      match m.params[i] {
+        #outOfBounds -> {
+          break;
+        },
+        p -> {
+          sh' = sh.set(p.name.raw, true);
+          sn' = sn.set(sym_str(it, p.name), true);
+        },
+      };
+    };
+    (st.sh, st.sn, [#expr(m.body)])
+  },
+  #bind(b) -> (Map(), Map(), [#expr(b.value)]),
+  #push(p) -> (Map(), Map(), [#expr(p.value)]),
+  #indexedDef(ix) -> (Map(), Map(), [#expr(ix.value)]),
+  _ -> (Map(), Map(), []),
+};
+
+/// Scans one top-level declaration [inner] for deprecated references.
+local scan_one_dep_decl(
+  ast: AstArena,
+  it: StringInterner,
+  source: Utf8String | #none,
+  dep_map: Map(int, DeprecatedDeclInfo),
+  inner: DeclId,
+) -> [DeprecatedSite] {
+  init_st = seed_dep_decl(ast, it, inner);
+  loop {
+    initial stk = init_st[2];
+    initial sh = init_st[0];
+    initial sn = init_st[1];
+    initial scopes: [(Map(int, bool), Map(Utf8String, bool))] = [];
+    initial .sites: [DeprecatedSite] = [];
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, task) -> match task {
+        #enterScope -> {
+          stk' = rest;
+          scopes' = scopes.push((sh, sn));
+        },
+        #popScope -> {
+          stk' = rest;
+          match scopes.pop() {
+            #empty -> {
+              break;
+            },
+            (sr, snap) -> {
+              scopes' = sr;
+              sh' = snap[0];
+              sn' = snap[1];
+            },
+          };
+        },
+        #shadow(sym) -> {
+          stk' = rest;
+          sh' = sh.set(sym.raw, true);
+          sn' = sn.set(sym_str(it, sym), true);
+        },
+        #shadowPat(pid) -> {
+          stk' = rest;
+          syms = collect_pat_binders(ast, pid, []);
+          st = loop i {
+            initial .m1 = sh;
+            initial .m2 = sn;
+            while i < syms.len;
+            s = syms[i] else #outOfBounds -> SymId(raw: 0);
+            m1' = m1.set(s.raw, true);
+            m2' = m2.set(sym_str(it, s), true);
+          };
+          sh' = st.m1;
+          sn' = st.m2;
+        },
+        #stmt(sid) -> {
+          stk' = step_dep_stmt(ast, sid, rest);
+        },
+        #expr(eid) -> {
+          r = step_dep_expr(ast, it, source, dep_map, sh, sn, eid, rest, sites);
+          stk' = r[0];
+          sites' = r[1];
+        },
+      },
+    };
+  }.sites
+}
+
+/// Scans [top_decls] for calls/references to `@deprecated` declarations in `O(V + E)` time.
+check_deprecated_uses(
+  ast: AstArena,
+  top_decls: [DeclId],
+  it: StringInterner,
+  source: Utf8String | #none,
+) -> [DeprecatedSite] {
+  dep_map = collect_deprecated_decls(ast, top_decls, it);
+  if dep_map.keys().len == 0 { [] } else {
+    loop di {
+      initial .all_sites: [DeprecatedSite] = [];
+      while di < top_decls.len;
+      inner = peel_annots(ast, top_decls[di] else #outOfBounds -> -1)[1];
+      all_sites' = all_sites ++ scan_one_dep_decl(ast, it, source, dep_map, inner);
+    }.all_sites
+  }
+}

@@ -1,0 +1,318 @@
+//! Iterative transparent-vs-opaque `where` refinement normalizer and checked `.refine(p)` evaluator.
+//!
+//! Mirrors: crates/zed-check/src/where_refine/normalize.rs
+
+import check.where_refine.normalize_cmp.{
+  EvalCtx,
+  RefinedType,
+  is_binder_var,
+  refined_is_provably_empty,
+  refined_unrefined,
+  try_eval_transparent_cmp,
+};
+
+import check.where_refine.normalize_float.{apply_polarity};
+
+import check.where_refine.opaque.{
+  OpaqueFormula,
+  opaque_and,
+  opaque_atom_positive_for,
+  opaque_formula_atom,
+  opaque_is_top,
+  opaque_or,
+};
+
+import check.where_refine.opaque_hash.{compute_opaque_atom_id};
+
+import check.where_refine.predicate.{E_WHERE_ALWAYS_FAILING, WhereExpr};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.finite_set.{fs_from_vec};
+
+import domains.interval.{iv_from_i64};
+
+import domains.product.{IntDomain, idom_join, idom_meet};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import types.arena.{ty_int_interval, ty_int_set};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops.{ty_inter, ty_union};
+
+import types.subtype.{arena_is_subtype};
+
+/// Compile-time outcome of `x.refine(p) : T | #invalid` (`design/04-02 §1.2`).
+type RefineCoercionOutcome = #staticallyEntailed(RefinedType)
+  | #alwaysFailing(DiagDoc)
+  | #runtimeChecked(RefinedType, TypeId);
+
+/// Builds an opaque fallback [RefinedType] for [expr] with polarity [pol].
+local mk_opaque_refined(
+  arena: TypeArena,
+  interner: StringInterner,
+  base_ty: TypeId,
+  binder: SymId,
+  expr: WhereExpr,
+  pol: bool,
+) -> (TypeArena, RefinedType) {
+  id = compute_opaque_atom_id(expr, binder, arena, interner);
+  rt = RefinedType(
+    base: base_ty,
+    opaque: opaque_formula_atom(id, pol),
+    len_domain: #none,
+    derived_outer_bounds: [],
+  );
+  (arena, rt)
+}
+
+/// Evaluates one leaf predicate expression [leaf] with polarity [pol].
+local eval_leaf(
+  arena: TypeArena,
+  interner: StringInterner,
+  base_ty: TypeId,
+  binder: SymId,
+  leaf: WhereExpr,
+  pol: bool,
+  span: Span,
+) -> #ok((TypeArena, RefinedType)) | #err(DiagDoc) = match leaf {
+  #boolLit(b) -> {
+    eff = if pol then b else !b;
+    #ok((arena, refined_unrefined(if eff then base_ty else arena.never)))
+  },
+  #inRange(ir) -> if is_binder_var(ir.target, binder) {
+    hi_inc = if ir.inclusive then ir.hi else ir.hi - 1;
+    rt = ty_int_interval(arena, iv_from_i64(ir.lo, hi_inc));
+    res = apply_polarity(rt.arena, base_ty, rt.id, pol);
+    #ok((res[0], refined_unrefined(res[1])))
+  } else { #ok(mk_opaque_refined(arena, interner, base_ty, binder, leaf, pol)) },
+  #inSet(is2) -> if is_binder_var(is2.target, binder) {
+    st = ty_int_set(arena, fs_from_vec(is2.elems));
+    res = apply_polarity(st.arena, base_ty, st.id, pol);
+    #ok((res[0], refined_unrefined(res[1])))
+  } else { #ok(mk_opaque_refined(arena, interner, base_ty, binder, leaf, pol)) },
+  #isType(it) -> if is_binder_var(it.target, binder) {
+    eff_pol = if it.negated then !pol else pol;
+    res = apply_polarity(arena, base_ty, it.ty, eff_pol);
+    #ok((res[0], refined_unrefined(res[1])))
+  } else { #ok(mk_opaque_refined(arena, interner, base_ty, binder, leaf, pol)) },
+  #binary(b) -> match try_eval_transparent_cmp(
+    arena,
+    EvalCtx(base_ty:, binder:, pol:, span:),
+    b.op,
+    b.lhs,
+    b.rhs,
+  ) {
+    #err(d) -> #err(d),
+    #ok(pair) -> match pair[1] {
+      #none -> {
+        a1 = pair[0];
+        if pol {
+          oa = opaque_atom_positive_for(a1, interner, binder, leaf);
+          at = oa[1];
+          r_base = match at.outer_bound {
+            #none -> (oa[0], base_ty, []),
+            ob -> {
+              i_res = ty_inter(oa[0], [base_ty, ob]);
+              (i_res.arena, i_res.id, [ob])
+            },
+          };
+          rt = RefinedType(
+            base: r_base[1],
+            opaque: opaque_formula_atom(at.id, true),
+            len_domain: #none,
+            derived_outer_bounds: r_base[2],
+          );
+          #ok((r_base[0], rt))
+        } else { #ok(mk_opaque_refined(a1, interner, base_ty, binder, leaf, false)) }
+      },
+      rt -> #ok((pair[0], rt)),
+    },
+  },
+  _ -> #ok(mk_opaque_refined(arena, interner, base_ty, binder, leaf, pol)),
+};
+
+/// Combines two [RefinedType]s conjunctively (`lhs && rhs`).
+local combine_and_refined(arena: TypeArena, lhs: RefinedType, rhs: RefinedType) -> (TypeArena, RefinedType) {
+  ib = ty_inter(arena, [lhs.base, rhs.base]);
+  op = opaque_and(lhs.opaque, rhs.opaque);
+  ld: IntDomain | #none = match lhs.len_domain {
+    #none -> rhs.len_domain,
+    la -> match rhs.len_domain { #none -> la, lb -> match idom_meet(la, lb, 256) { #some(m) -> m, _ -> la } },
+  };
+  rt = RefinedType(
+    base: ib.id,
+    opaque: op,
+    len_domain: ld,
+    derived_outer_bounds: lhs.derived_outer_bounds ++ rhs.derived_outer_bounds,
+  );
+  (ib.arena, rt)
+}
+
+/// Combines two [RefinedType]s disjunctively (`lhs || rhs`).
+local combine_or_refined(
+  arena: TypeArena,
+  interner: StringInterner,
+  binder: SymId,
+  orig_expr: WhereExpr,
+  pol: bool,
+  lhs: RefinedType,
+  rhs: RefinedType,
+) -> (TypeArena, RefinedType) {
+  ub = ty_union(arena, [lhs.base, rhs.base]);
+  ld: IntDomain | #none = match lhs.len_domain {
+    #none -> #none,
+    la -> match rhs.len_domain { #none -> #none, lb -> idom_join(la, lb) },
+  };
+  op: OpaqueFormula = if opaque_is_top(lhs.opaque) && opaque_is_top(rhs.opaque) { #top } else if lhs.base.raw
+    == rhs.base.raw { opaque_or(lhs.opaque, rhs.opaque) } else {
+    opaque_formula_atom(compute_opaque_atom_id(orig_expr, binder, ub.arena, interner), pol)
+  };
+  rt = RefinedType(base: ub.id, opaque: op, len_domain: ld, derived_outer_bounds: []);
+  (ub.arena, rt)
+}
+
+/// Worklist step for iterative `where` normalization.
+local type NormStep = #eval(WhereExpr, bool) | #combineAnd | #combineOr(WhereExpr, bool);
+
+/// Executes one `#eval` worklist step during [normalize_where_refinement].
+local step_norm_eval(
+  a: TypeArena,
+  interner: StringInterner,
+  base_ty: TypeId,
+  binder: SymId,
+  expr: WhereExpr,
+  pol: bool,
+  span: Span,
+  rest: [NormStep],
+  vals: [RefinedType],
+) -> (TypeArena, [NormStep], [RefinedType], DiagDoc | #none) = match expr {
+  #unary(u) -> if u.op is #not { (a, rest.push(#eval(u.arg, !pol)), vals, #none) } else {
+    match eval_leaf(a, interner, base_ty, binder, expr, pol, span) {
+      #err(d) -> (a, rest, vals, d),
+      #ok(p) -> (p[0], rest, vals.push(p[1]), #none),
+    }
+  },
+  #binary(b) -> if b.op is #and {
+    cs: NormStep = if pol then #combineAnd else #combineOr(expr, pol);
+    (a, rest.push(cs).push(#eval(b.rhs, pol)).push(#eval(b.lhs, pol)), vals, #none)
+  } else if b.op is #or {
+    cs: NormStep = if pol then #combineOr(expr, pol) else #combineAnd;
+    (a, rest.push(cs).push(#eval(b.rhs, pol)).push(#eval(b.lhs, pol)), vals, #none)
+  } else {
+    match eval_leaf(a, interner, base_ty, binder, expr, pol, span) {
+      #err(d) -> (a, rest, vals, d),
+      #ok(p) -> (p[0], rest, vals.push(p[1]), #none),
+    }
+  },
+  leaf -> match eval_leaf(a, interner, base_ty, binder, leaf, pol, span) {
+    #err(d) -> (a, rest, vals, d),
+    #ok(p) -> (p[0], rest, vals.push(p[1]), #none),
+  },
+};
+
+/// Normalizes `(binder: base_ty where pred)` iteratively into a canonical [RefinedType].
+normalize_where_refinement(
+  arena: TypeArena,
+  interner: StringInterner,
+  base_ty: TypeId,
+  binder: SymId,
+  pred: WhereExpr,
+  span: Span,
+) -> #ok((TypeArena, RefinedType)) | #err(DiagDoc) {
+  res = loop {
+    initial .a = arena;
+    initial work: [NormStep] = [#eval(pred, true)];
+    initial .vals: [RefinedType] = [];
+    initial .err: DiagDoc | #none = #none;
+    while work.len > 0 && err is #none;
+    match work.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, step) -> match step {
+        #eval(expr, pol) -> {
+          r = step_norm_eval(a, interner, base_ty, binder, expr, pol, span, rest, vals);
+          a' = r[0];
+          work' = r[1];
+          vals' = r[2];
+          err' = r[3];
+        },
+        #combineAnd -> {
+          work' = rest;
+          match vals.pop() {
+            #empty -> {
+              break;
+            },
+            (r1, rhs) -> match r1.pop() {
+              #empty -> {
+                break;
+              },
+              (r0, lhs) -> {
+                c = combine_and_refined(a, lhs, rhs);
+                a' = c[0];
+                vals' = r0.push(c[1]);
+              },
+            },
+          };
+        },
+        #combineOr(orig, pol) -> {
+          work' = rest;
+          match vals.pop() {
+            #empty -> {
+              break;
+            },
+            (r1, rhs) -> match r1.pop() {
+              #empty -> {
+                break;
+              },
+              (r0, lhs) -> {
+                c = combine_or_refined(a, interner, binder, orig, pol, lhs, rhs);
+                a' = c[0];
+                vals' = r0.push(c[1]);
+              },
+            },
+          };
+        },
+      },
+    };
+  };
+  match res.err {
+    #none -> #ok((res.a, res.vals[res.vals.len - 1] else #outOfBounds -> refined_unrefined(base_ty))),
+    d -> #err(d),
+  }
+}
+
+/// Evaluates checked runtime coercion `x.refine(pred)` yielding entailed, always-failing, or `T | #invalid`.
+check_refine_coercion(
+  arena: TypeArena,
+  interner: StringInterner,
+  src_ty: TypeId,
+  binder: SymId,
+  pred: WhereExpr,
+  invalid_atom_ty: TypeId,
+  span: Span,
+) -> #ok((TypeArena, RefineCoercionOutcome)) | #err(DiagDoc) {
+  match normalize_where_refinement(arena, interner, src_ty, binder, pred, span) {
+    #err(d) -> #err(d),
+    #ok(p) -> {
+      a1 = p[0];
+      narrowed = p[1];
+      if refined_is_provably_empty(a1, narrowed) {
+        msg = "`.refine(...)` predicate is statically refuted for every value of the input type";
+        #ok((a1, #alwaysFailing(diag_error(E_WHERE_ALWAYS_FAILING, span, msg))))
+      } else if opaque_is_top(narrowed.opaque)
+        && narrowed.len_domain is #none
+        && arena_is_subtype(a1, src_ty.raw, narrowed.base.raw) {
+        #ok((a1, #staticallyEntailed(narrowed)))
+      } else {
+        u = ty_union(a1, [narrowed.base, invalid_atom_ty]);
+        #ok((u.arena, #runtimeChecked(narrowed, u.id)))
+      }
+    },
+  }
+}

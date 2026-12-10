@@ -1,0 +1,349 @@
+//! Unit-level port descriptor, purity-region (`Law 23` / `T-Fold` / `T-Fix`), and `mustConsume` checks.
+//!
+//! Mirrors: crates/zed-check/src/ports_consume/unit_check.rs
+
+import check.ports.{PortSpec};
+
+import check.ports_consume.{MustConsumeDecl, parse_must_consume_facet};
+
+import check.ports_consume.unit_visit.{
+  check_port_read,
+  check_push_target,
+  enter_for_body,
+  visit_else_expr,
+  visit_for_expr,
+  visit_index_expr,
+  visit_match_expr,
+  visit_method_expr,
+  visit_with_facet,
+};
+
+import check.ports_consume.walk.{
+  PortStep,
+  PortWalkCtx,
+  PushStmtStep,
+  bind_target_syms,
+  must_consume_site_tag,
+  port_ctx_bind_port,
+  port_ctx_mark_scope,
+  port_ctx_rollback_scope,
+  port_ctx_shadow_name,
+  push_port_stmt,
+  push_punned_substeps,
+  unwrap_facet_chain,
+};
+
+import check.ports_consume.walk_exprs.{first_bind_sym, push_decl_root_exprs, push_expr_subexprs};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Collects valid `with mustConsume(by:, else:)` declarations across [top_decls].
+collect_unit_must_consume_decls(
+  ast: AstArena,
+  top_decls: [DeclId],
+  interner: StringInterner,
+) -> [MustConsumeDecl] {
+  work0 = loop i {
+    initial .w: [(ExprId, SymId | #none)] = [];
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    w' = push_decl_root_exprs(ast, did, w);
+  }.w;
+  loop {
+    initial work = work0;
+    initial seen: Map(int, bool) = Map();
+    initial .out: [MustConsumeDecl] = [];
+    while work.len > 0;
+    match work.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, pair) -> {
+        eid = pair[0];
+        match arena_expr(ast, eid) {
+          #withFacet(_) -> {
+            tag = must_consume_site_tag(eid);
+            res_mc = parse_must_consume_facet(ast, eid, tag, interner);
+            (seen', out') = match res_mc {
+              #ok(dopt) -> match dopt {
+                #none -> (seen, out),
+                decl -> if !seen.contains(decl.resource_tag.raw) {
+                  (seen.set(decl.resource_tag.raw, true), out.push(decl))
+                } else { (seen, out) },
+              },
+              #err(_) -> (seen, out),
+            };
+            unw = unwrap_facet_chain(ast, eid);
+            w1 = loop i {
+              initial .acc = rest;
+              while i < unw[1].len;
+              acc' = acc.push((unw[1][i] else #outOfBounds -> -1, #none));
+            }.acc;
+            work' = w1.push((unw[0], #none));
+          },
+          _ -> {
+            work' = push_expr_subexprs(ast, eid, rest);
+          },
+        };
+      },
+    };
+  }.out
+}
+
+/// Schedules a scoped callable/lambda body and its parameters onto [work].
+local enqueue_scoped_body(ctx: PortWalkCtx, params: [Param], body: ExprId, work: [PortStep]) -> [PortStep] {
+  marks = port_ctx_mark_scope(ctx);
+  w1 = work.push(#popScope(marks[0], marks[1])).push(#expr(body, #none));
+  pnames = loop i {
+    initial .acc: [SymId] = [];
+    while i < params.len;
+    acc' = match params[i] { #outOfBounds -> acc, p -> acc.push(p.name) };
+  }.acc;
+  w2 = if pnames.len > 0 then w1.push(#shadowNames(pnames)) else w1;
+  loop {
+    initial i = params.len - 1;
+    initial .acc = w2;
+    while i >= 0;
+    acc' = match params[i] {
+      #outOfBounds -> acc,
+      p -> match p.default { #none -> acc, d -> acc.push(#expr(d, #none)) },
+    };
+    i' = i - 1;
+  }.acc
+}
+
+/// Enqueues a declaration [decl_id] onto [work], returning `(enqueued, updated_work)`.
+local enqueue_decl(ast: AstArena, ctx: PortWalkCtx, decl_id: DeclId, work: [PortStep]) -> (bool, [PortStep]) {
+  inner = loop {
+    initial .cur = decl_id;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(ann) -> {
+        cur' = ann.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur;
+  match arena_decl(ast, inner) {
+    #function(f) -> (true, enqueue_scoped_body(ctx, f.params, f.body, work)),
+    #method(m) -> (true, enqueue_scoped_body(ctx, m.params, m.body, work)),
+    #expr(b) -> {
+      marks = port_ctx_mark_scope(ctx);
+      (true, work.push(#popScope(marks[0], marks[1])).push(#expr(b, #none)))
+    },
+    #indexedDef(ix) -> {
+      marks = port_ctx_mark_scope(ctx);
+      (true, work.push(#popScope(marks[0], marks[1])).push(#expr(ix.value, #none)))
+    },
+    #bind(b) -> {
+      names = bind_target_syms(b.targets);
+      is_facet = match arena_expr(ast, b.value) { #withFacet(_) -> true, _ -> false };
+      w1 = if !is_facet && names.len > 0 { work.push(#shadowNames(names)) } else if is_facet
+        && names.len > 1 { work.push(#shadowNames(names.slice(1, names.len))) } else { work };
+      (true, w1.push(#expr(b.value, first_bind_sym(b.targets))))
+    },
+    #push(p) -> {
+      sp = match arena_decl_span(ast, inner) { #none -> span_synthetic(), s -> s };
+      (true, work.push(#pushStmt(PushStmtStep(target: p.target, value: p.value, span: sp))))
+    },
+    _ -> (false, work),
+  }
+}
+
+/// Visits one expression step in [run_port_walk].
+local visit_port_expr(
+  ast: AstArena,
+  ctx: PortWalkCtx,
+  eid: ExprId,
+  bound_sym: SymId | #none,
+  work: [PortStep],
+) -> (PortWalkCtx, [PortStep]) {
+  sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+  match arena_expr(ast, eid) {
+    #withFacet(_) -> visit_with_facet(ast, ctx, eid, bound_sym, sp, work),
+    #name(sym) -> (check_port_read(ctx, sym, sp), work),
+    #index(_) -> visit_index_expr(ast, ctx, eid, sp, work),
+    #block(b) -> {
+      marks = port_ctx_mark_scope(ctx);
+      w1 = work.push(#popScope(marks[0], marks[1]));
+      w2 = match b.tail { #none -> w1, t -> w1.push(#expr(t, #none)) };
+      w3 = loop {
+        initial i = b.stmts.len - 1;
+        initial .acc = w2;
+        while i >= 0;
+        sid = b.stmts[i] else #outOfBounds -> -1;
+        acc' = push_port_stmt(ast, sid, acc);
+        i' = i - 1;
+      }.acc;
+      (ctx, w3)
+    },
+    #for(fe) -> (ctx, visit_for_expr(fe.gens, fe.guard, fe.body, work)),
+    #lambda(lm) -> (ctx, enqueue_scoped_body(ctx, lm.params, lm.body, work)),
+    #loop(lp) -> {
+      marks = port_ctx_mark_scope(ctx);
+      is_fix = ctx.fix_loops.contains(eid);
+      c1 = if is_fix then ctx with { regions = ctx.regions.push(#fix) } else ctx;
+      w1 = work.push(#popScope(marks[0], marks[1]));
+      w2 = if is_fix then w1.push(#popRegion) else w1;
+      w3 = w2.push(#expr(lp.body, #none));
+      w4 = match lp.step_var { #none -> w3, t -> w3.push(#shadowNames([t])) };
+      (c1, w4)
+    },
+    #match(m) -> (ctx, visit_match_expr(ast, ctx, m.scrutinee, m.arms, work)),
+    #else(el) -> visit_else_expr(ast, ctx, el.expr, el.arms, work),
+    #methodCall(mc) -> (ctx, visit_method_expr(ctx, mc.receiver, mc.method, mc.args, work)),
+    _ -> {
+      w1 = push_punned_substeps(ast, eid, work);
+      subs = push_expr_subexprs(ast, eid, []);
+      w2 = loop i {
+        initial .acc = w1;
+        while i < subs.len;
+        acc' = match subs[i] { #outOfBounds -> acc, pair -> acc.push(#expr(pair[0], pair[1])) };
+      }.acc;
+      (ctx, w2)
+    },
+  }
+}
+
+/// Runs one worklist step for [run_port_walk].
+local step_port_walk(ast: AstArena, ctx: PortWalkCtx, step: PortStep, rest: [PortStep]) -> (
+  PortWalkCtx,
+  [PortStep],
+) = match step {
+  #pushRegion(r) -> (ctx with { regions = ctx.regions.push(r) }, rest),
+  #popRegion -> (ctx with { regions = match ctx.regions.pop() { #empty -> [], (p, _) -> p } }, rest),
+  #popBinders(n) -> (
+    ctx with {
+      active_for_binders = if n <= ctx.active_for_binders.len { ctx.active_for_binders.slice(0, n) } else {
+        ctx.active_for_binders
+      },
+    },
+    rest,
+  ),
+  #popScope(pm, sm) -> (port_ctx_rollback_scope(ctx, pm, sm), rest),
+  #popHandled(n) -> {
+    ha = if n <= ctx.handled_atoms.len then ctx.handled_atoms.slice(0, n) else ctx.handled_atoms;
+    (ctx with { handled_atoms = ha }, rest)
+  },
+  #bindPort(sym, spec) -> (port_ctx_bind_port(ctx, sym, spec), rest),
+  #shadowNames(syms) -> {
+    c1 = loop i {
+      initial .c = ctx;
+      while i < syms.len;
+      c' = port_ctx_shadow_name(c, syms[i] else #outOfBounds -> SymId(raw: 0));
+    }.c;
+    (c1, rest)
+  },
+  #readSym(sym, span) -> (check_port_read(ctx, sym, span), rest),
+  #localDecl(did) -> (ctx, enqueue_decl(ast, ctx, did, rest)[1]),
+  #enterForBody(eb) -> enter_for_body(ctx, eb, rest),
+  #pushStmt(ps) -> {
+    c1 = check_push_target(ast, ctx, ps.target, ps.span);
+    w1 = rest.push(#expr(ps.value, #none));
+    w2 = loop {
+      initial i = ps.target.keys.len - 1;
+      initial .acc = w1;
+      while i >= 0;
+      acc' = acc.push(#expr(ps.target.keys[i] else #outOfBounds -> -1, #none));
+      i' = i - 1;
+    }.acc;
+    (c1, w2)
+  },
+  #expr(eid, bsym) -> visit_port_expr(ast, ctx, eid, bsym, rest),
+};
+
+/// Runs unit-wide port descriptor, purity-region, `retry`/`hedge`, push-ack bubbling, and `mustConsume`
+/// checks.
+check_unit_ports(
+  ast: AstArena,
+  top_decls: [DeclId],
+  interner: StringInterner,
+  decl_ret_atoms: Map(int, [SymId]),
+  fix_loops: Map(int, bool),
+) -> (StringInterner, [DiagDoc]) {
+  res = loop i {
+    initial .it = interner;
+    initial .ds: [DiagDoc] = [];
+    initial .ports: Map(int, PortSpec) = Map();
+    while i < top_decls.len;
+    raw_decl = top_decls[i] else #outOfBounds -> -1;
+    unw = loop {
+      initial .cur = raw_decl;
+      initial .nonblock = false;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, cur) {
+        #annotated(ann) -> {
+          has_nb = loop j {
+            initial .found = false;
+            while j < ann.annots.len && !found;
+            match ann.annots[j] {
+              #outOfBounds -> {
+                break;
+              },
+              a -> if match interner_resolve(it, a.name) { "nonblocking" -> true, _ -> false } {
+                found' = true;
+              },
+            };
+          }.found;
+          if has_nb {
+            nonblock' = true;
+          };
+          cur' = ann.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    };
+    ret_atoms = decl_ret_atoms.get(unw.cur) else #notFound -> [];
+    ctx0 = PortWalkCtx(
+      diags: ds,
+      interner: it,
+      ports:,
+      port_undo: [],
+      shadowed_binders: [],
+      in_nonblocking: unw.nonblock,
+      ret_atoms:,
+      regions: [],
+      active_for_binders: [],
+      handled_atoms: [],
+      fix_loops:,
+    );
+    enq = enqueue_decl(ast, ctx0, unw.cur, []);
+    if enq[0] {
+      fin = loop {
+        initial .c = ctx0;
+        initial w = enq[1];
+        while w.len > 0;
+        match w.pop() {
+          #empty -> {
+            break;
+          },
+          (rest, st) -> {
+            nxt = step_port_walk(ast, c, st, rest);
+            c' = nxt[0];
+            w' = nxt[1];
+          },
+        };
+      }.c;
+      it' = fin.interner;
+      ds' = fin.diags;
+      ports' = fin.ports;
+    };
+  };
+  (res.it, res.ds)
+}

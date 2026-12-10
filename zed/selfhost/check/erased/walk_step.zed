@@ -1,0 +1,233 @@
+//! Statement and expression stepping for the explicit-stack `@erased` AST audit.
+//!
+//! Mirrors: crates/zed-check/src/erased/walk_step.rs
+
+import check.erased.index.{ErasedIndex, WalkState, WalkTask};
+
+import check.erased.model.{SpecContext};
+
+import check.erased.nested_decls.{push_indexed_def_tasks, push_push_stmt_tasks};
+
+import check.erased.recv.{check_erased_field_read, infer_receiver_kind};
+
+import check.erased.struct_coerce.{check_struct_to_record_coercion};
+
+import check.erased.walk.arguments.{check_erased_name_read};
+
+import check.erased.walk.call_purity.{
+  push_annot_tasks,
+  push_scoped_params,
+  step_bind_targets,
+  step_call,
+  step_method_call,
+  step_record_fields,
+};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Steps one block statement [sid] during the `@erased` walk.
+step_stmt(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  stack: [WalkTask],
+  sid: StmtId,
+  ctx: SpecContext,
+) -> (WalkState, [WalkTask]) {
+  sp = match arena_stmt_span(ast, sid) { #none -> span_synthetic(), s -> s };
+  match arena_stmt(ast, sid) {
+    #bind(sb) -> step_bind_targets(ast, interner, idx, st, stack, sb.targets, sb.ty, sb.value, ctx, false),
+    #initial(si) -> (st, stack.push(#expr(si.value, ctx, #none))),
+    #while(e) -> (st, stack.push(#expr(e, ctx, #none))),
+    #until(e) -> (st, stack.push(#expr(e, ctx, #none))),
+    #expr(e) -> (st, stack.push(#expr(e, ctx, #none))),
+    #indexedDef(ix) -> (st, push_indexed_def_tasks(stack, ix.keys, ix.value, ix.boundaries, ctx)),
+    #return(vs) -> {
+      res = loop {
+        initial i = vs.len - 1;
+        initial .cur = st;
+        initial .w = stack;
+        while i >= 0;
+        v = vs[i] else #outOfBounds -> -1;
+        cur' = match cur.fn_ret_ty {
+          #none -> cur,
+          rt -> {
+            vsp = match arena_expr_span(ast, v) { #none -> sp, s -> s };
+            vk = infer_receiver_kind(ast, idx, cur, v);
+            check_struct_to_record_coercion(ast, interner, idx, cur, rt, true, vk, vsp, ctx)
+          },
+        };
+        w' = w.push(#expr(v, ctx, cur.fn_ret_struct));
+        i' = i - 1;
+      };
+      (res.cur, res.w)
+    },
+    #push(p) -> push_push_stmt_tasks(interner, st, stack, p.target, p.value, sp, ctx),
+    #emit(se) -> (st, stack.push(#expr(se.value, ctx, #none))),
+    #decl(did) -> (st, stack.push(#decl(did, ctx))),
+    _ -> (st, stack),
+  }
+}
+
+/// Steps compound control-flow expressions (`block`, `if`, `match`, `else`, `for`, `loop`, `lambda`).
+local step_expr_ctrl(
+  ast: AstArena,
+  idx: ErasedIndex,
+  st: WalkState,
+  stack: [WalkTask],
+  eid: ExprId,
+  ctx: SpecContext,
+  target_struct: DeclId | #none,
+) -> (WalkState, [WalkTask]) = match arena_expr(ast, eid) {
+  #block(b) -> {
+    w1 = stack.push(#popScope);
+    w2 = match b.tail { #none -> w1, t -> w1.push(#expr(t, ctx, target_struct)) };
+    w3 = loop {
+      initial i = b.stmts.len - 1;
+      initial .w = w2;
+      while i >= 0;
+      w' = w.push(#stmt(b.stmts[i] else #outOfBounds -> -1, ctx));
+      i' = i - 1;
+    }.w;
+    (st, w3.push(#pushScope))
+  },
+  #if(ie) -> {
+    w1 = match ie.else_branch { #none -> stack, eb -> stack.push(#expr(eb, ctx, target_struct)) };
+    (st, w1.push(#expr(ie.then_branch, ctx, target_struct)).push(#expr(ie.cond, ctx, #none)))
+  },
+  #match(m) -> {
+    sk = infer_receiver_kind(ast, idx, st, m.scrutinee);
+    w1 = loop {
+      initial i = m.arms.len - 1;
+      initial .w = stack;
+      while i >= 0;
+      match m.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        arm -> {
+          a1 = w.push(#popScope).push(#expr(arm.body, ctx, target_struct));
+          a2: [WalkTask] = match arm.guard { #none -> a1, g -> a1.push(#expr(g, ctx, #none)) };
+          w' = a2.push(#pat(arm.pat, sk, ctx)).push(#pushScope);
+        },
+      };
+      i' = i - 1;
+    }.w;
+    (st, w1.push(#expr(m.scrutinee, ctx, #none)))
+  },
+  #else(el) -> {
+    w1 = loop {
+      initial i = el.arms.len - 1;
+      initial .w = stack;
+      while i >= 0;
+      w' = match el.arms[i] { #outOfBounds -> w, arm -> w.push(#expr(arm.body, ctx, target_struct)) };
+      i' = i - 1;
+    }.w;
+    (st, w1.push(#expr(el.expr, ctx, target_struct)))
+  },
+  #for(fe) -> {
+    w1 = stack.push(#popScope).push(#expr(fe.body, ctx, #none));
+    w2 = match fe.guard { #none -> w1, g -> w1.push(#expr(g, ctx, #none)) };
+    w3 = loop {
+      initial i = fe.gens.len - 1;
+      initial .w = w2;
+      while i >= 0;
+      w' = match fe.gens[i] { #outOfBounds -> w, g -> w.push(#expr(g.iter, ctx, #none)) };
+      i' = i - 1;
+    }.w;
+    (st, w3.push(#pushScope))
+  },
+  #loop(lp) -> (st, stack.push(#popScope).push(#expr(lp.body, ctx, #none)).push(#pushScope)),
+  #lambda(lm) -> {
+    w1 = stack.push(#popScope).push(#expr(lm.body, ctx, #none));
+    w2 = push_scoped_params(ast, idx, st, w1, lm.params, ctx).push(#pushScope);
+    (st, w2)
+  },
+  _ -> (st, stack),
+};
+
+/// Pushes expression list [xs] onto [stack] in reverse order.
+local push_expr_list_rev(stack: [WalkTask], xs: [ExprId], ctx: SpecContext) -> [WalkTask] = loop {
+  initial i = xs.len - 1;
+  initial .w = stack;
+  while i >= 0;
+  w' = w.push(#expr(xs[i] else #outOfBounds -> -1, ctx, #none));
+  i' = i - 1;
+}.w;
+
+/// Steps one expression [eid] during the explicit-stack `@erased` AST walk.
+step_expr(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  stack: [WalkTask],
+  eid: ExprId,
+  ctx: SpecContext,
+  target_struct: DeclId | #none,
+) -> (WalkState, [WalkTask]) {
+  sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+  match arena_expr(ast, eid) {
+    #name(sym) -> (check_erased_name_read(st, idx, interner, sym, sp, ctx), stack),
+    #field(f) -> {
+      rk = infer_receiver_kind(ast, idx, st, f.receiver);
+      st1 = check_erased_field_read(st, idx, interner, rk, f.field, sp, ctx);
+      (st1, stack.push(#expr(f.receiver, ctx, #none)))
+    },
+    #safeField(f) -> {
+      rk = infer_receiver_kind(ast, idx, st, f.receiver);
+      st1 = check_erased_field_read(st, idx, interner, rk, f.field, sp, ctx);
+      (st1, stack.push(#expr(f.receiver, ctx, #none)))
+    },
+    #call(c) -> step_call(ast, interner, idx, st, stack, c.callee, c.args, sp, ctx),
+    #methodCall(mc) -> step_method_call(idx, interner, st, stack, mc.receiver, mc.method, mc.args, sp, ctx),
+    #mutMethodCall(mc) -> {
+      step_method_call(idx, interner, st, stack, mc.receiver, mc.method, mc.args, sp, ctx)
+    },
+    #record(fs) -> step_record_fields(st, idx, interner, stack, fs, ctx, target_struct),
+    #with(w) -> {
+      rk = infer_receiver_kind(ast, idx, st, w.base);
+      sd: DeclId | #none = match rk { #struct(d) -> d, _ -> target_struct };
+      w1 = loop {
+        initial i = w.updates.len - 1;
+        initial .acc = stack;
+        while i >= 0;
+        match w.updates[i] {
+          #outOfBounds -> {
+            break;
+          },
+          u -> {
+            uctx: SpecContext = if u.path.len == 1 {
+              f0 = u.path[0] else #outOfBounds -> SymId(raw: 0);
+              match sd {
+                #none -> ctx,
+                d -> if idx.erased_fields.contains((d, f0.raw)) then #erasedExpr else ctx,
+              }
+            } else { ctx };
+            acc' = acc.push(#expr(u.value, uctx, #none));
+          },
+        };
+        i' = i - 1;
+      }.acc;
+      (st, w1.push(#expr(w.base, ctx, target_struct)))
+    },
+    #annotated(a) -> {
+      w1 = push_annot_tasks(stack, a.annots, interner, ctx);
+      (st, w1.push(#expr(a.expr, ctx, target_struct)))
+    },
+    #unary(u) -> (st, stack.push(#expr(u.operand, ctx, #none))),
+    #binary(b) -> (st, stack.push(#expr(b.rhs, ctx, #none)).push(#expr(b.lhs, ctx, #none))),
+    #index(ix) -> (st, stack.push(#expr(ix.index, ctx, #none)).push(#expr(ix.receiver, ctx, #none))),
+    #is(x) -> (st, stack.push(#expr(x.expr, ctx, #none))),
+    #tuple(xs) -> (st, push_expr_list_rev(stack, xs, ctx)),
+    #array(xs) -> (st, push_expr_list_rev(stack, xs, ctx)),
+    _ -> step_expr_ctrl(ast, idx, st, stack, eid, ctx, target_struct),
+  }
+}

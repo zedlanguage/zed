@@ -1,0 +1,252 @@
+//! Step-local substitution and conditional-branch primed-update extraction (`F-10`).
+//!
+//! Mirrors: crates/zed-check/src/descent/loops/variant_extract.rs
+
+import check.descent.loops.variant_fp.{cond_fingerprint};
+
+import check.descent.loops.variant_linear.{StepVal, lin_sym_key, lin_var, parse_step_val};
+
+import check.ports_consume.walk.{collect_pat_binders};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.gen.{LoopSyntaxSummary, is_primed_name};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Maximum synchronized conditional paths explored per loop variant check.
+MAX_SYNC_PATHS = 32;
+
+/// Loop metadata shared across Entry 5 loop verification modules.
+struct LoopMeta {
+  summary: LoopSyntaxSummary,
+  initialized: Map(int, bool),
+  step_locals: Map(int, bool),
+  variant_syms: Map(int, bool),
+}
+
+/// Conditional update branch: conjunction of `(cond_key, polarity)` paired with [StepVal].
+struct GuardedVal { conds: [(Utf8String, bool)], val: StepVal }
+
+/// Collects generation variables declared with `carry_forward` in [meta].
+collect_carry_forward_vars(ast: AstArena, meta: LoopMeta) -> Map(int, bool) = loop i {
+  initial .out: Map(int, bool) = Map();
+  while i < meta.summary.initials.len;
+  out' = match meta.summary.initials[i] {
+    #outOfBounds -> out,
+    ini -> match arena_stmt(ast, ini.stmt) {
+      #initial(si) -> if si.carry_forward {
+        match si.target {
+          #typed(it_t) -> out.set(it_t.name.raw, true),
+          #names(ns) -> loop j {
+            initial .m = out;
+            while j < ns.len;
+            m' = m.set((ns[j] else #outOfBounds -> SymId(raw: 0)).raw, true);
+          }.m,
+          _ -> out,
+        }
+      } else { out },
+      _ -> out,
+    },
+  };
+}.out;
+
+/// Unwraps empty single-tail `{ tail }` blocks.
+local unwrap_empty_block(ast: AstArena, expr: ExprId) -> ExprId | #none = loop {
+  initial .cur: ExprId | #none = expr;
+  initial done = false;
+  while !done;
+  match cur {
+    #none -> {
+      done' = true;
+    },
+    c -> match arena_expr(ast, c) {
+      #block(bl) -> if bl.stmts.len == 0 {
+        match bl.tail {
+          #none -> {
+            cur' = #none;
+            done' = true;
+          },
+          t -> {
+            cur' = t;
+          },
+        }
+      } else {
+        cur' = #none;
+        done' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    },
+  };
+}.cur;
+
+/// Formats a non-negative integer for match-arm branch fingerprinting.
+local fmt_arm_idx(n: int) -> Utf8String = if n == 0 { "0" } else {
+  loop {
+    initial x = n;
+    initial .acc = "";
+    while x > 0;
+    d = x mod 10;
+    ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
+    acc' = ch ++ acc;
+    x' = x div 10;
+  }.acc
+};
+
+/// Extracts guarded step-value branches from a conditional/match RHS expression [root].
+local extract_expr_branches(
+  ast: AstArena,
+  it: StringInterner,
+  root: ExprId,
+  variant_syms: Map(int, bool),
+  step_env: Map(int, StepVal),
+) -> [GuardedVal] | #none {
+  st = loop {
+    initial work: [(ExprId, [(Utf8String, bool)])] = [(root, [])];
+    initial .out: [GuardedVal] = [];
+    initial .ok = true;
+    while work.len > 0 && ok;
+    if out.len >= MAX_SYNC_PATHS {
+      ok' = false;
+    } else {
+      match work.pop() {
+        #empty -> {
+          break;
+        },
+        (rest, item) -> match unwrap_empty_block(ast, item[0]) {
+          #none -> {
+            ok' = false;
+          },
+          inner -> match arena_expr(ast, inner) {
+            #if(ie) -> match ie.else_branch {
+              #none -> {
+                ok' = false;
+              },
+              eb -> {
+                ck = cond_fingerprint(ast, it, ie.cond);
+                work' = rest
+                  .push((eb, item[1].push((ck, false))))
+                  .push((ie.then_branch, item[1].push((ck, true))));
+              },
+            },
+            #match(me) -> if me.arms.len == 0 {
+              ok' = false;
+            } else {
+              sk = cond_fingerprint(ast, it, me.scrutinee);
+              st_m = loop {
+                initial i = me.arms.len - 1;
+                initial .w = rest;
+                initial .ok2 = true;
+                while i >= 0 && ok2;
+                match me.arms[i] {
+                  #outOfBounds -> {
+                    break;
+                  },
+                  arm -> if collect_pat_binders(ast, arm.pat, []).len > 0 {
+                    ok2' = false;
+                  } else {
+                    w' = w.push((arm.body, item[1].push(("match:" ++ sk ++ "#" ++ fmt_arm_idx(i), true))));
+                  },
+                };
+                i' = i - 1;
+              };
+              work' = st_m.w;
+              ok' = st_m.ok2;
+            },
+            _ -> {
+              work' = rest;
+              match parse_step_val(ast, it, inner, variant_syms, step_env) {
+                #none -> {
+                  ok' = false;
+                },
+                sv -> {
+                  out' = out.push(GuardedVal(conds: item[1], val: sv));
+                },
+              };
+            },
+          },
+        },
+      };
+    };
+  };
+  if st.ok && st.out.len > 0 then st.out else #none
+}
+
+/// Extracts primed variable updates and rolling step-local substitutions from [top_stmts].
+extract_var_updates(
+  ast: AstArena,
+  it: StringInterner,
+  top_stmts: [StmtId],
+  meta: LoopMeta,
+  carry_set: Map(int, bool),
+) -> Map(int, [GuardedVal]) {
+  _ = carry_set;
+  upd_counts = loop i {
+    initial .cnt: Map(int, int) = Map();
+    initial .non_b: Map(int, bool) = Map();
+    while i < meta.summary.gen_updates.len;
+    match meta.summary.gen_updates[i] {
+      #outOfBounds -> {
+        break;
+      },
+      u -> {
+        b = u.base_sym;
+        if !(b is #none) {
+          c = cnt.get(b.raw) else #notFound -> 0;
+          cnt' = cnt.set(b.raw, c + 1);
+          if !(u.kind is #primedBind) {
+            non_b' = non_b.set(b.raw, true);
+          };
+        };
+      },
+    };
+  };
+  gset = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < meta.summary.gen_vars.len;
+    m' = m.set((meta.summary.gen_vars[i] else #outOfBounds -> SymId(raw: 0)).raw, true);
+  }.m;
+  loop i {
+    initial step_env: Map(int, StepVal) = Map();
+    initial .out: Map(int, [GuardedVal]) = Map();
+    while i < top_stmts.len;
+    (step_env', out') = match arena_stmt(ast, top_stmts[i] else #outOfBounds -> -1) {
+      #bind(sb) -> if sb.targets.len == 1 {
+        match sb.targets[0] {
+          #outOfBounds -> (step_env, out),
+          #wild -> (step_env, out),
+          #name(sym) -> match is_primed_name(it, sym) {
+            #none -> if !gset.contains(sym.raw) {
+              se2 = match parse_step_val(ast, it, sb.value, meta.variant_syms, step_env) {
+                #none -> step_env.remove(sym.raw),
+                sv -> step_env.set(sym.raw, sv),
+              };
+              (se2, out)
+            } else { (step_env, out) },
+            base -> {
+              c = upd_counts.cnt.get(base.raw) else #notFound -> 0;
+              if c == 1
+                && !upd_counts.non_b.contains(base.raw)
+                && meta.initialized.contains(base.raw)
+                && !meta.step_locals.contains(base.raw) {
+                o2 = match extract_expr_branches(ast, it, sb.value, meta.variant_syms, step_env) {
+                  #none -> out,
+                  brs -> out.set(base.raw, brs),
+                };
+                (step_env, o2)
+              } else { (step_env, out) }
+            },
+          },
+        }
+      } else { (step_env, out) },
+      _ -> (step_env, out),
+    };
+  }.out
+}
+
+/// Builds a carry-forward identity [StepVal] for generation variable [var].
+carry_identity_step_val(var: SymId) -> StepVal = #linear(lin_var(lin_sym_key(var)));

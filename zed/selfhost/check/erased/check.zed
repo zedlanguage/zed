@@ -1,0 +1,462 @@
+//! Unit-level `@erased` ghost-field, specification-only read discipline, purity, and zero-byte layout audit.
+//!
+//! Mirrors: crates/zed-check/src/erased/check.rs
+
+import check.erased.arrow.{resolve_fn_type_aliases};
+
+import check.erased.index.{
+  ErasedIndex,
+  WalkState,
+  body_spec_context,
+  erased_field_key,
+  erased_index_new,
+  walk_state_bind_local,
+  walk_state_new,
+};
+
+import check.erased.layout.{
+  ErasedLayoutInput,
+  build_erased_layout_plan,
+  estimate_runtime_type_bytes,
+  render_type_brief,
+};
+
+import check.erased.model.{
+  ErasedFieldSpec,
+  ErasedLayoutPlan,
+  ErasedRefusal,
+  SpecContext,
+  erased_refusal_to_diag,
+  erased_sym_str,
+};
+
+import check.erased.nested_decls.{propagate_transitive_erased};
+
+import check.erased.purity.{analyze_unit_purity};
+
+import check.erased.recv.{infer_receiver_kind, resolve_index_kinds};
+
+import check.erased.recv_block.{collect_struct_default_tasks};
+
+import check.erased.struct_coerce.{check_struct_to_record_coercion, parse_struct_erased_fields};
+
+import check.erased.type_scope.{
+  FlattenedStructField,
+  RecvKind,
+  build_unit_struct_type_table,
+  expand_struct_fields,
+  peel_decl_annots_list,
+  resolve_type_kind,
+  scoped_struct_get,
+};
+
+import check.erased.walk.{
+  drain_walk_tasks,
+  walk_annots,
+  walk_expr_with_target,
+  walk_top_indexed_def,
+  walk_top_push,
+};
+
+import check.erased.walk.origin.{param_origin};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr_span};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Result of running [check_unit_erased] on a parsed Zed module.
+struct ErasedUnitReport {
+  layouts: [ErasedLayoutPlan],
+  erased_fields: [ErasedFieldSpec],
+  erased_decls: [(SymId, Span)],
+  spec_reads_verified: int,
+  refusals: [ErasedRefusal],
+  field_lookup: Map(int, bool),
+}
+
+/// Returns `true` iff zero `@erased` violations were detected.
+erased_report_is_ok(rep: ErasedUnitReport) -> bool = rep.refusals.len == 0;
+
+/// Renders all refusals in [rep] as structured [DiagDoc] values.
+erased_report_diagnostics(rep: ErasedUnitReport) -> [DiagDoc] = loop i {
+  initial .acc: [DiagDoc] = [];
+  while i < rep.refusals.len;
+  acc' = match rep.refusals[i] { #outOfBounds -> acc, r -> acc.push(erased_refusal_to_diag(r)) };
+}.acc;
+
+/// Checks in `O(1)` whether `(struct_name, field_name)` is marked `@erased`.
+erased_report_is_field_erased(rep: ErasedUnitReport, struct_name: SymId, field_name: SymId) -> bool {
+  rep.field_lookup.contains(erased_field_key(struct_name, field_name))
+}
+
+/// Finds the [ErasedLayoutPlan] for [struct_name], if declared in this unit.
+erased_report_layout_for(rep: ErasedUnitReport, struct_name: SymId) -> ErasedLayoutPlan | #none = loop i {
+  initial .found: ErasedLayoutPlan | #none = #none;
+  while i < rep.layouts.len && found is #none;
+  match rep.layouts[i] {
+    #outOfBounds -> {
+      break;
+    },
+    p -> if p.struct_name.raw == struct_name.raw {
+      found' = p;
+    },
+  };
+}.found;
+
+/// Returns `true` iff [annots] includes `@erased`.
+local has_erased_annot(annots: [Annot], interner: StringInterner) -> bool = loop i {
+  initial .found = false;
+  while i < annots.len && !found;
+  match annots[i] {
+    #outOfBounds -> {
+      break;
+    },
+    a -> if erased_sym_str(interner, a.name) == "erased" {
+      found' = true;
+    },
+  };
+}.found;
+
+/// Resolves optional AST type [ty] to a struct `DeclId` when it names a struct.
+local resolve_struct_ty(ast: AstArena, idx: ErasedIndex, st: WalkState, ty: int | #none) -> DeclId | #none {
+  match ty {
+    #none -> #none,
+    t -> match resolve_type_kind(ast, idx.top_type_targets, idx.type_alias_rhs, #some(st.type_scope), t) {
+      #struct(d) -> d,
+      _ -> #none,
+    },
+  }
+}
+
+/// Audits top-level callable parameters, defaults, annotations, return coercion, and body.
+local audit_top_callable(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  annots: [Annot],
+  params: [Param],
+  ret_ty: int | #none,
+  body: ExprId,
+  body_ctx: SpecContext,
+) -> WalkState {
+  st1 = loop i {
+    initial .cur = st;
+    while i < params.len;
+    match params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        cur1 = match p.default {
+          #none -> cur,
+          def -> {
+            c0 = match p.ty {
+              #none -> cur,
+              t -> {
+                dsp = match arena_expr_span(ast, def) { #none -> span_synthetic(), s -> s };
+                dk = infer_receiver_kind(ast, idx, cur, def);
+                check_struct_to_record_coercion(ast, interner, idx, cur, t, true, dk, dsp, body_ctx)
+              },
+            };
+            t_s = resolve_struct_ty(ast, idx, c0, p.ty);
+            walk_expr_with_target(ast, interner, idx, c0, def, body_ctx, t_s)
+          },
+        };
+        rk: RecvKind | #none = match p.ty {
+          #none -> #none,
+          t -> resolve_type_kind(ast, idx.top_type_targets, idx.type_alias_rhs, #some(cur1.type_scope), t),
+        };
+        orig = param_origin(ast, idx, cur1.type_scope, p);
+        cur' = walk_state_bind_local(cur1, p.name, rk, false, orig);
+      },
+    };
+  }.cur;
+  st2 = walk_annots(ast, interner, idx, st1, annots, #runtime);
+  tgt = resolve_struct_ty(ast, idx, st2, ret_ty);
+  st3 = st2 with { fn_ret_struct = tgt, fn_ret_ty = ret_ty };
+  st4 = match ret_ty {
+    #none -> st3,
+    rt -> {
+      bsp = match arena_expr_span(ast, body) { #none -> span_synthetic(), s -> s };
+      bk = infer_receiver_kind(ast, idx, st3, body);
+      check_struct_to_record_coercion(ast, interner, idx, st3, rt, true, bk, bsp, body_ctx)
+    },
+  };
+  walk_expr_with_target(ast, interner, idx, st4, body, body_ctx, tgt)
+}
+
+/// Audits one top-level declaration [decl_id].
+local audit_top_decl(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  decl_id: DeclId,
+  spec_reads: int,
+  refusals: [ErasedRefusal],
+) -> (int, [ErasedRefusal]) {
+  peeled = peel_decl_annots_list(ast, decl_id);
+  annots = peeled[0];
+  inner_id = peeled[1];
+  body_ctx = match body_spec_context(annots, interner) { #none -> #runtime, c -> c };
+  st0 = walk_state_new(idx, spec_reads, refusals) with { fn_ctx = body_ctx };
+  fin = match arena_decl(ast, inner_id) {
+    #struct(_) -> {
+      st1 = walk_annots(ast, interner, idx, st0 with { this_struct = inner_id }, annots, #runtime);
+      drain_walk_tasks(ast, interner, idx, st1, collect_struct_default_tasks(idx, inner_id))
+    },
+    #function(f) -> audit_top_callable(ast, interner, idx, st0, annots, f.params, f.ret_ty, f.body, body_ctx),
+    #method(m) -> {
+      ts = scoped_struct_get(st0.struct_scope, m.receiver);
+      st_m = st0 with { this_struct = ts };
+      audit_top_callable(ast, interner, idx, st_m, annots, m.params, m.ret_ty, m.body, body_ctx)
+    },
+    #bind(b) -> {
+      st1 = walk_annots(ast, interner, idx, st0, annots, #runtime);
+      tgt = resolve_struct_ty(ast, idx, st1, b.ty);
+      st2 = match b.ty {
+        #none -> st1,
+        t -> {
+          vsp = match arena_expr_span(ast, b.value) { #none -> span_synthetic(), s -> s };
+          vk = infer_receiver_kind(ast, idx, st1, b.value);
+          check_struct_to_record_coercion(ast, interner, idx, st1, t, true, vk, vsp, body_ctx)
+        },
+      };
+      walk_expr_with_target(ast, interner, idx, st2, b.value, body_ctx, tgt)
+    },
+    #expr(e) -> {
+      st1 = walk_annots(ast, interner, idx, st0, annots, #runtime);
+      walk_expr_with_target(ast, interner, idx, st1, e, #runtime, #none)
+    },
+    #push(p) -> {
+      st1 = walk_annots(ast, interner, idx, st0, annots, #runtime);
+      sp = match arena_decl_span(ast, inner_id) { #none -> span_synthetic(), s -> s };
+      walk_top_push(ast, interner, idx, st1, p.target, p.value, sp, body_ctx)
+    },
+    #indexedDef(ix) -> {
+      st1 = walk_annots(ast, interner, idx, st0, annots, #runtime);
+      walk_top_indexed_def(ast, interner, idx, st1, ix.keys, ix.value, ix.boundaries, body_ctx)
+    },
+    #law(lw) -> {
+      st1 = audit_top_callable(ast, interner, idx, st0, annots, lw.params, #none, lw.body, #law);
+      st1
+    },
+    #proof(pr) -> audit_top_callable(ast, interner, idx, st0, annots, pr.params, #none, pr.body, #proof),
+    _ -> st0,
+  };
+  (fin.spec_reads_verified, fin.refusals)
+}
+
+/// Pass-1 unit indexer result.
+local struct UnitIndexOut {
+  index: ErasedIndex,
+  layouts: [ErasedLayoutPlan],
+  erased_fields: [ErasedFieldSpec],
+  erased_decls: [(SymId, Span)],
+  refusals: [ErasedRefusal],
+}
+
+/// Finalizes struct erased sets, layout plans, and field specs in pass 1.
+local finalize_structs_pass(
+  ast: AstArena,
+  interner: StringInterner,
+  idx0: ErasedIndex,
+  rows: [(DeclId, SymId, [FlattenedStructField])],
+  prop_erased: Map(int, Map(int, bool)),
+) -> (ErasedIndex, [(DeclId, DeclId, SymId, int)], [ErasedLayoutPlan], [ErasedFieldSpec]) {
+  fin = loop i {
+    initial .idx = idx0;
+    initial .pfields: [(DeclId, DeclId, SymId, int)] = [];
+    initial .layouts: [ErasedLayoutPlan] = [];
+    initial .especs: [ErasedFieldSpec] = [];
+    while i < rows.len;
+    match rows[i] {
+      #outOfBounds -> {
+        break;
+      },
+      row -> {
+        did = row[0];
+        sname = row[1];
+        flat = row[2];
+        es = prop_erased.get(did) else #notFound -> Map();
+        built = loop j {
+          initial .ix = idx;
+          initial .pf = pfields;
+          initial .inputs: [ErasedLayoutInput] = [];
+          initial .esp = especs;
+          while j < flat.len;
+          match flat[j] {
+            #outOfBounds -> {
+              break;
+            },
+            ff -> {
+              pf' = pf.push((did, ff.owner_decl, ff.name, ff.ty));
+              is_er = es.contains(ff.name.raw);
+              sfo = ix.struct_field_owner.set((did, ff.name.raw), ff.owner_decl);
+              ix1 = ix with { struct_field_owner = sfo };
+              ix' = if is_er {
+                ao = if ix1.erased_field_any_owner.contains(ff.name.raw) { ix1.erased_field_any_owner } else {
+                  ix1.erased_field_any_owner.set(ff.name.raw, sname)
+                };
+                ix1 with {
+                  erased_struct_decls = ix1.erased_struct_decls.set(did, true),
+                  erased_fields = ix1.erased_fields.set((did, ff.name.raw), true),
+                  report_erased_fields = ix1.report_erased_fields.set(erased_field_key(sname, ff.name), true),
+                  erased_field_any_owner = ao,
+                }
+              } else { ix1 };
+              if is_er {
+                esp' = esp.push(
+                  ErasedFieldSpec(
+                    struct_name: sname,
+                    field_name: ff.name,
+                    is_local: ff.is_local,
+                    ty_name: render_type_brief(ast, ff.ty, interner),
+                    span: ff.span,
+                  ),
+                );
+              };
+              rb = estimate_runtime_type_bytes(ast, ff.ty, interner);
+              inputs' = inputs.push(
+                ErasedLayoutInput(name: ff.name, is_erased: is_er, is_local: ff.is_local, runtime_bytes: rb),
+              );
+            },
+          };
+        };
+        idx' = built.ix with { struct_flat_fields = built.ix.struct_flat_fields.set(did, flat) };
+        pfields' = built.pf;
+        especs' = built.esp;
+        layouts' = layouts.push(build_erased_layout_plan(sname, built.inputs, interner));
+      },
+    };
+  };
+  (fin.idx, fin.pfields, fin.layouts, fin.especs)
+}
+
+/// Indexes non-struct top-level declarations (functions, methods, bindings).
+local index_non_structs_pass(
+  ast: AstArena,
+  interner: StringInterner,
+  top_decls: [DeclId],
+  idx0: ErasedIndex,
+) -> (ErasedIndex, [(SymId, int | #none)], [(SymId, SymId, int | #none)], [(SymId, Span)]) {
+  non_s = loop i {
+    initial .idx = idx0;
+    initial .fn_rets: [(SymId, int | #none)] = [];
+    initial .m_rets: [(SymId, SymId, int | #none)] = [];
+    initial .edecls: [(SymId, Span)] = [];
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    peeled = peel_decl_annots_list(ast, did);
+    inner = peeled[1];
+    sp = match arena_decl_span(ast, inner) { #none -> span_synthetic(), s -> s };
+    is_spec = !(body_spec_context(peeled[0], interner) is #none);
+    is_er = has_erased_annot(peeled[0], interner);
+    (idx', fn_rets', m_rets', edecls') = match arena_decl(ast, inner) {
+      #function(f) -> {
+        tfd: DeclId | #none = if idx.top_fn_decls.contains(f.name.raw) then #none else inner;
+        ei = if is_spec then idx.erased_items.set(f.name.raw, true) else idx.erased_items;
+        idx1 = idx with { top_fn_decls = idx.top_fn_decls.set(f.name.raw, tfd), erased_items = ei };
+        ed1 = if is_er then edecls.push((f.name, sp)) else edecls;
+        (idx1, fn_rets.push((f.name, f.ret_ty)), m_rets, ed1)
+      },
+      #method(m) -> {
+        idx1 = if is_spec then idx with { erased_items = idx.erased_items.set(m.name.raw, true) } else idx;
+        ed1 = if is_er then edecls.push((m.name, sp)) else edecls;
+        (idx1, fn_rets, m_rets.push((m.receiver, m.name, m.ret_ty)), ed1)
+      },
+      #bind(b) -> if is_spec {
+        st = loop j {
+          initial .ei = idx.erased_items;
+          initial .ed = edecls;
+          while j < b.targets.len;
+          (ei', ed') = match b.targets[j] {
+            #outOfBounds -> (ei, ed),
+            #wild -> (ei, ed),
+            #name(sym) -> (ei.set(sym.raw, true), if is_er then ed.push((sym, sp)) else ed),
+          };
+        };
+        (idx with { erased_items = st.ei }, fn_rets, m_rets, st.ed)
+      } else { (idx, fn_rets, m_rets, edecls) },
+      _ -> (idx, fn_rets, m_rets, edecls),
+    };
+  };
+  (non_s.idx, non_s.fn_rets, non_s.m_rets, non_s.edecls)
+}
+
+/// Runs pass-1 indexing over all structs, type aliases, callables, and purity facts in [top_decls].
+local collect_unit_index(ast: AstArena, top_decls: [DeclId], interner: StringInterner) -> UnitIndexOut {
+  tbl = build_unit_struct_type_table(ast, top_decls);
+  s_pass = loop i {
+    initial .rows: [(DeclId, SymId, [FlattenedStructField])] = [];
+    initial .own: Map(int, Map(int, bool)) = Map();
+    initial .refs: [ErasedRefusal] = [];
+    while i < tbl.struct_order.len;
+    did = tbl.struct_order[i] else #outOfBounds -> -1;
+    sname = tbl.struct_names.get(did) else #notFound -> SymId(raw: 0);
+    flat = expand_struct_fields(ast, tbl, did);
+    decl_set = loop j {
+      initial .m: Map(int, bool) = Map();
+      while j < flat.len;
+      m' = match flat[j] { #outOfBounds -> m, ff -> m.set(ff.name.raw, true) };
+    }.m;
+    ann = tbl.struct_annots.get(did) else #notFound -> [];
+    pe = parse_struct_erased_fields(ast, interner, sname, ann, decl_set, refs);
+    own' = own.set(did, pe[0]);
+    refs' = pe[1];
+    rows' = rows.push((did, sname, flat));
+  };
+  prop_erased = propagate_transitive_erased(tbl, s_pass.own);
+  idx0 = erased_index_new() with {
+    top_structs = tbl.top_structs,
+    top_type_targets = tbl.top_targets,
+    type_alias_rhs = tbl.alias_rhs,
+    struct_decl_names = tbl.struct_names,
+  };
+  fs = finalize_structs_pass(ast, interner, idx0, s_pass.rows, prop_erased);
+  ns = index_non_structs_pass(ast, interner, top_decls, fs[0]);
+  idx1 = resolve_fn_type_aliases(ast, tbl, ns[0], fs[1]);
+  idx2 = resolve_index_kinds(ast, idx1, fs[1], ns[1], ns[2]);
+  pur = analyze_unit_purity(ast, top_decls, idx2.struct_flat_fields, interner);
+  idx3 = idx2 with {
+    user_top_free_names = pur.user_top_free_names,
+    impure_callables = pur.impure_callables,
+    impure_exprs = pur.impure_exprs,
+    impure_nested_decls = pur.impure_nested_decls,
+    struct_field_order = pur.struct_field_order,
+    impure_struct_defaults = pur.impure_struct_defaults,
+  };
+  UnitIndexOut(index: idx3, layouts: fs[2], erased_fields: fs[3], erased_decls: ns[3], refusals: s_pass.refs)
+}
+
+/// Runs the strictly iterative `O(V + E)` `@erased` ghost-field, purity, and layout audit over [top_decls].
+check_unit_erased(ast: AstArena, top_decls: [DeclId], interner: StringInterner) -> ErasedUnitReport {
+  indexed = collect_unit_index(ast, top_decls, interner);
+  audited = loop i {
+    initial .reads = 0;
+    initial .refs = indexed.refusals;
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    r = audit_top_decl(ast, interner, indexed.index, did, reads, refs);
+    reads' = r[0];
+    refs' = r[1];
+  };
+  ErasedUnitReport(
+    layouts: indexed.layouts,
+    erased_fields: indexed.erased_fields,
+    erased_decls: indexed.erased_decls,
+    spec_reads_verified: audited.reads,
+    refusals: audited.refs,
+    field_lookup: indexed.index.report_erased_fields,
+  )
+}

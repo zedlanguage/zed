@@ -1,0 +1,235 @@
+//! Sound direct self-recursion classification and Master-Theorem recurrence solver.
+//!
+//! Mirrors: crates/zed-check/src/cost_check/derive_rec.rs
+
+import check.cost_check.annot_expr.{SizeScope};
+
+import check.cost_check.derive_call.{bind_call_args_to_slots};
+
+import check.cost_check.derive_size.{DerivedCost, dc_unbounded};
+
+import check.cost_check.expr.{
+  COST_U64_MAX,
+  CostExpr,
+  SizeVar,
+  cost_constant,
+  cost_exp_var,
+  cost_log_var,
+  cost_var,
+};
+
+import check.cost_check.expr_ops.{cost_add, cost_mul};
+
+import check.cost_check.scc.{push_expr_children};
+
+import check.descent.annots.{const_eval_int};
+
+import intern.interner.{StringInterner, SymId};
+
+import num.int.{int_from_zed};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Collects direct self-calls to [self_name] in [body], returning `(ok, call_arg_lists)`.
+local collect_self_calls(ast: AstArena, body: ExprId, self_name: SymId) -> (bool, [[CallArg]]) {
+  res = loop {
+    initial stk: [(ExprId, bool)] = [(body, false)];
+    initial .calls: [[CallArg]] = [];
+    initial .ok = true;
+    while stk.len > 0 && ok;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, item) -> {
+        eid = item[0];
+        in_loop = item[1];
+        match arena_expr(ast, eid) {
+          #call(c) -> {
+            is_self = match arena_expr(ast, c.callee) { #name(s) -> s.raw == self_name.raw, _ -> false };
+            if is_self {
+              if in_loop {
+                ok' = false;
+              } else {
+                calls' = calls.push(c.args);
+                stk' = loop i {
+                  initial .s = rest;
+                  while i < c.args.len;
+                  s' = match c.args[i] {
+                    #outOfBounds -> s,
+                    a -> match a.value { #none -> s, v -> s.push((v, in_loop)) },
+                  };
+                }.s;
+              };
+            } else {
+              kids = push_expr_children(ast, eid, []);
+              stk' = loop i {
+                initial .s = rest;
+                while i < kids.len;
+                s' = s.push((kids[i] else #outOfBounds -> -1, in_loop));
+              }.s;
+            };
+          },
+          #for(fe) -> {
+            s1 = rest.push((fe.body, true));
+            stk' = loop i {
+              initial .s = s1;
+              while i < fe.gens.len;
+              s' = match fe.gens[i] { #outOfBounds -> s, g -> s.push((g.iter, in_loop)) };
+            }.s;
+          },
+          #loop(lp) -> {
+            stk' = rest.push((lp.body, true));
+          },
+          _ -> {
+            kids = push_expr_children(ast, eid, []);
+            stk' = loop i {
+              initial .s = rest;
+              while i < kids.len;
+              s' = s.push((kids[i] else #outOfBounds -> -1, in_loop));
+            }.s;
+          },
+        };
+      },
+    };
+  };
+  (res.ok, res.calls)
+}
+
+/// Classifies [arg_e] relative to [psym]: `1` dec (`p - k`), `2` halve (`p div d`), `0` none.
+local classify_rec_arg(ast: AstArena, it: StringInterner, psym: SymId, arg_e: ExprId) -> int {
+  match arena_expr(ast, arg_e) {
+    #binary(b) -> {
+      l_is_p = match arena_expr(ast, b.lhs) { #name(s) -> s.raw == psym.raw, _ -> false };
+      if !l_is_p { 0 } else {
+        match b.op {
+          #sub -> match const_eval_int(ast, it, b.rhs) { #none -> 0, k -> if k >= 1 then 1 else 0 },
+          #intDiv -> match const_eval_int(ast, it, b.rhs) { #none -> 0, d -> if d >= 2 then 2 else 0 },
+          _ -> 0,
+        }
+      }
+    },
+    _ -> 0,
+  }
+}
+
+/// Finds a uniform descending parameter `(slot, kind)` across all self-calls, or `#none`.
+local find_descending_param(ast: AstArena, it: StringInterner, calls: [[CallArg]], param_names: [SymId]) -> (
+  int,
+  int,
+)
+  | #none = loop slot {
+  initial .found: (int, int) | #none = #none;
+  while slot < param_names.len && found is #none;
+  psym = param_names[slot] else #outOfBounds -> SymId(raw: 0);
+  chk = loop ci {
+    initial .kind = 0;
+    initial .ok = true;
+    while ci < calls.len && ok;
+    args = calls[ci] else #outOfBounds -> [];
+    bound = bind_call_args_to_slots(param_names, args);
+    arg_opt = loop bi {
+      initial .ae: ExprId | #none = #none;
+      while bi < bound.len && ae is #none;
+      ae' = match bound[bi] { #outOfBounds -> ae, ba -> if ba.slot == slot then ba.expr else ae };
+    }.ae;
+    match arg_opt {
+      #none -> {
+        ok' = false;
+      },
+      ae -> {
+        k = classify_rec_arg(ast, it, psym, ae);
+        if k == 0 {
+          ok' = false;
+        } else if kind == 0 {
+          kind' = k;
+        } else if kind != k {
+          ok' = false;
+        };
+      },
+    };
+  };
+  if chk.ok && chk.kind > 0 {
+    found' = (slot, chk.kind);
+  };
+}.found;
+
+/// Lifts a single-step derived body cost [body_dc] over direct self-recursion using the Master Theorem.
+lift_self_recursion(
+  ast: AstArena,
+  it: StringInterner,
+  body: ExprId,
+  self_name: SymId,
+  in_mutual: bool,
+  scope: SizeScope,
+  body_dc: DerivedCost,
+) -> DerivedCost {
+  sc = collect_self_calls(ast, body, self_name);
+  if !sc[0] { dc_unbounded() } else if sc[1].len == 0 {
+    if in_mutual then dc_unbounded() else body_dc
+  } else if in_mutual { dc_unbounded() } else {
+    a = sc[1].len;
+    match find_descending_param(ast, it, sc[1], scope.param_names) {
+      #none -> dc_unbounded(),
+      desc_v -> {
+        slot = desc_v[0];
+        kind = desc_v[1];
+        is_c = scope.param_is_coll.get(slot) else #notFound -> false;
+        sv: SizeVar = if is_c then #len(slot) else #param(slot);
+        n_e = cost_var(sv);
+        log_n = cost_log_var(sv);
+        if kind == 1 {
+          if a == 1 {
+            DerivedCost(
+              work_lb: body_dc.work_lb,
+              work_ub: cost_mul(cost_add(n_e, cost_constant(1)), body_dc.work_ub),
+              depth_ub: cost_mul(cost_add(n_e, cost_constant(1)), body_dc.depth_ub),
+              alloc_bytes_ub: cost_mul(cost_add(n_e, cost_constant(1)), body_dc.alloc_bytes_ub),
+              stack_bytes_ub: COST_U64_MAX,
+              fused: body_dc.fused,
+              materialized: body_dc.materialized,
+            )
+          } else {
+            exp_e = cost_exp_var(sv, int_from_zed(a), 1);
+            DerivedCost(
+              work_lb: body_dc.work_lb,
+              work_ub: cost_mul(exp_e, body_dc.work_ub),
+              depth_ub: cost_mul(cost_add(n_e, cost_constant(1)), body_dc.depth_ub),
+              alloc_bytes_ub: cost_mul(exp_e, body_dc.alloc_bytes_ub),
+              stack_bytes_ub: COST_U64_MAX,
+              fused: false,
+              materialized: true,
+            )
+          }
+        } else if a == 1 {
+          steps = cost_add(log_n, cost_constant(1));
+          DerivedCost(
+            work_lb: body_dc.work_lb,
+            work_ub: cost_mul(steps, body_dc.work_ub),
+            depth_ub: cost_mul(steps, body_dc.depth_ub),
+            alloc_bytes_ub: cost_mul(steps, body_dc.alloc_bytes_ub),
+            stack_bytes_ub: COST_U64_MAX,
+            fused: body_dc.fused,
+            materialized: body_dc.materialized,
+          )
+        } else if a == 2 {
+          w = cost_mul(cost_mul(n_e, cost_add(log_n, cost_constant(1))), body_dc.work_ub);
+          d = cost_mul(cost_add(log_n, cost_constant(1)), body_dc.depth_ub);
+          DerivedCost(
+            work_lb: body_dc.work_lb,
+            work_ub: w,
+            depth_ub: d,
+            alloc_bytes_ub: cost_mul(n_e, body_dc.alloc_bytes_ub),
+            stack_bytes_ub: COST_U64_MAX,
+            fused: false,
+            materialized: true,
+          )
+        } else { dc_unbounded() }
+      },
+    }
+  }
+}

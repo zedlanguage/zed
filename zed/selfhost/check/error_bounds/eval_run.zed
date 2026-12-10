@@ -1,0 +1,182 @@
+//! Forward interval + reverse symbolic Taylor evaluation driver for `error_bounds`.
+//!
+//! Mirrors: crates/zed-check/src/error_bounds/eval.rs
+
+import check.error_bounds.eval.{
+  EvalSummary,
+  backprop,
+  check_node_bounds,
+  err_at,
+  eval_iv,
+  eval_pert,
+  iv_at,
+  validate_lowered_node,
+};
+
+import check.error_bounds.interval.{
+  BoundInterval,
+  EbDetailInfo,
+  ErrorBoundRefusal,
+  LoweredNumericDag,
+  add_nonneg_up,
+  carrier_abs_floor,
+  carrier_unit_roundoff,
+  iv_max_abs,
+  iv_min_abs,
+  iv_mul,
+  iv_pt,
+  mul_nonneg_up,
+  rat_or_none,
+  round_up,
+};
+
+import check.error_bounds.lower_util.{is_exact_const_in_carrier};
+
+import num.rat.{Rat, rat_add, rat_div, rat_is_positive, rat_one, rat_zero};
+
+/// Forward interval + perturbation pass result.
+local struct FwdPassOut { vals: [BoundInterval], errs: [Rat], rems: [Rat], ers: [Rat], eas: [Rat] }
+
+/// Runs the forward interval and perturbation pass over [dag].
+local run_fwd_pass(dag: LoweredNumericDag) -> #ok(FwdPassOut) | #err(ErrorBoundRefusal) {
+  n = dag.nodes.len;
+  fwd = loop idx {
+    initial .vals: [BoundInterval] = [];
+    initial .errs: [Rat] = [];
+    initial .rems: [Rat] = [];
+    initial .ers: [Rat] = [];
+    initial .eas: [Rat] = [];
+    initial .err: ErrorBoundRefusal | #none = #none;
+    while idx < n && err is #none;
+    match dag.nodes[idx] {
+      #outOfBounds -> {
+        break;
+      },
+      node -> match validate_lowered_node(idx, node, dag.span) {
+        #err(e) -> {
+          vals' = [];
+          errs' = [];
+          rems' = [];
+          ers' = [];
+          eas' = [];
+          err' = e;
+        },
+        #ok -> {
+          exact_op = match node.op {
+            #input(_) -> true,
+            #neg(_) -> true,
+            #abs(_) -> true,
+            #const(c) -> is_exact_const_in_carrier(c, node.carrier),
+            _ -> false,
+          };
+          er = if exact_op then rat_zero() else carrier_unit_roundoff(node.carrier);
+          ea = if exact_op then rat_zero() else carrier_abs_floor(node.carrier);
+          match eval_iv(node.op, vals, dag.span) {
+            #err(e) -> {
+              vals' = [];
+              errs' = [];
+              rems' = [];
+              ers' = [];
+              eas' = [];
+              err' = e;
+            },
+            #ok(iv) -> match eval_pert(node.op, vals, errs, iv, dag.span) {
+              #err(e) -> {
+                vals' = [];
+                errs' = [];
+                rems' = [];
+                ers' = [];
+                eas' = [];
+                err' = e;
+              },
+              #ok(pr) -> {
+                pmag = add_nonneg_up(iv_max_abs(iv), pr[0]);
+                er_tot = add_nonneg_up(add_nonneg_up(pr[0], mul_nonneg_up(pmag, er)), ea);
+                rho = add_nonneg_up(pr[1], mul_nonneg_up(pr[0], er));
+                vals' = vals.push(iv);
+                errs' = errs.push(er_tot);
+                rems' = rems.push(rho);
+                ers' = ers.push(er);
+                eas' = eas.push(ea);
+              },
+            },
+          };
+        },
+      },
+    };
+  };
+  match fwd.err {
+    #none -> #ok(FwdPassOut(vals: fwd.vals, errs: fwd.errs, rems: fwd.rems, ers: fwd.ers, eas: fwd.eas)),
+    e -> #err(e),
+  }
+}
+
+/// Runs strictly iterative forward interval + reverse Taylor sensitivity analysis over [dag].
+eval_dag(dag: LoweredNumericDag) -> #ok(EvalSummary) | #err(ErrorBoundRefusal) {
+  n = dag.nodes.len;
+  if n == 0 { #err(#unsupportedExpr(EbDetailInfo(span: dag.span, detail: "`@approx` DAG is empty"))) } else {
+    match run_fwd_pass(dag) {
+      #err(e) -> #err(e),
+      #ok(fwd) -> {
+        adjs0 = loop i {
+          initial .a: [BoundInterval] = [];
+          while i < n;
+          a' = a.push(if i == n - 1 then iv_pt(rat_one()) else iv_pt(rat_zero()));
+        }.a;
+        bwd = loop {
+          initial i = n - 1;
+          initial .adjs = adjs0;
+          initial .e1 = rat_zero();
+          initial .r2 = rat_zero();
+          initial .err: ErrorBoundRefusal | #none = #none;
+          while i >= 0 && err is #none;
+          adj = iv_at(adjs, i);
+          sr = iv_max_abs(iv_mul(adj, iv_at(fwd.vals, i)));
+          sa = iv_max_abs(adj);
+          t1 = add_nonneg_up(mul_nonneg_up(sr, err_at(fwd.ers, i)), mul_nonneg_up(sa, err_at(fwd.eas, i)));
+          e1' = add_nonneg_up(e1, t1);
+          r2' = add_nonneg_up(r2, mul_nonneg_up(sa, err_at(fwd.rems, i)));
+          match dag.nodes[i] {
+            #outOfBounds -> {
+              break;
+            },
+            node -> match backprop(node.op, i, fwd.vals, fwd.errs, adj, adjs, dag.span) {
+              #err(e) -> {
+                adjs' = [];
+                err' = e;
+              },
+              #ok(na) -> {
+                adjs' = na;
+              },
+            },
+          };
+          i' = i - 1;
+        };
+        match bwd.err {
+          #none -> match check_node_bounds(dag, fwd.vals, fwd.errs, bwd.adjs) {
+            #err(e) -> #err(e),
+            #ok -> {
+              tot_abs = round_up(rat_add(bwd.e1, bwd.r2));
+              min_out = iv_min_abs(iv_at(fwd.vals, n - 1));
+              tot_rel: Rat | #none = if rat_is_positive(min_out) {
+                match rat_or_none(rat_div(tot_abs, min_out)) { #none -> #none, r -> round_up(r) }
+              } else { #none };
+              #ok(
+                EvalSummary(
+                  vals: fwd.vals,
+                  errs: fwd.errs,
+                  adjs: bwd.adjs,
+                  first_order: bwd.e1,
+                  remainder: bwd.r2,
+                  total_abs: tot_abs,
+                  total_rel: tot_rel,
+                ),
+              )
+            },
+          },
+          e -> #err(e),
+        }
+      },
+    }
+  }
+}

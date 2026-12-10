@@ -1,0 +1,140 @@
+//! Iterative purity scan runner and struct-default impurity propagation for `@erased`.
+//!
+//! Mirrors: crates/zed-check/src/erased/purity/run.rs
+
+import check.erased.index.{is_builtin_impure_name};
+
+import check.erased.model.{erased_sym_str};
+
+import check.erased.purity.scan.{push_non_block_children, push_stmt_body_exprs};
+
+import check.erased.type_scope.{FlattenedStructField};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Returns `true` iff [target] is a primed loop-state push (`x' <- v;`), not an external port push.
+is_primed_loop_push(target: PushTarget, interner: StringInterner) -> bool {
+  if !(target.port is #none) || target.path.len != 1 { false } else {
+    s = target.path[0] else #outOfBounds -> SymId(raw: 0);
+    nm = erased_sym_str(interner, s);
+    n = nm.byte_len;
+    n > 0 && (nm.byte_at(n - 1) else #outOfBounds -> 0) == 39
+  }
+}
+
+/// Scans an expression subtree [root] iteratively for direct impurity and referenced top-level symbols.
+///
+/// ## Returns
+/// Pair `(directly_impure, referenced_top_sym_raws)`.
+scan_expr_impurity(
+  ast: AstArena,
+  interner: StringInterner,
+  root: ExprId,
+  user_top_free: Map(int, bool),
+  user_top_all: Map(int, bool),
+  bound_params: Map(int, bool),
+) -> (bool, [int]) {
+  res = loop {
+    initial stk: [ExprId] = [root];
+    initial .impure = false;
+    initial .refs: [int] = [];
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, eid) -> match arena_expr(ast, eid) {
+        #name(sym) -> {
+          stk' = rest;
+          if !bound_params.contains(sym.raw) {
+            if !user_top_free.contains(sym.raw) && is_builtin_impure_name(interner, sym) {
+              impure' = true;
+            } else if user_top_all.contains(sym.raw) {
+              refs' = refs.push(sym.raw);
+            };
+          };
+        },
+        #block(b) -> {
+          s1 = match b.tail { #none -> rest, t -> rest.push(t) };
+          st = loop i {
+            initial .s = s1;
+            initial .imp = impure;
+            while i < b.stmts.len;
+            sid = b.stmts[i] else #outOfBounds -> -1;
+            (imp', s') = match ast.stmts[sid] {
+              #outOfBounds -> (imp, s),
+              #push(p) -> (
+                if !is_primed_loop_push(p.target, interner) then true else imp,
+                push_stmt_body_exprs(ast, sid, s),
+              ),
+              _ -> (imp, push_stmt_body_exprs(ast, sid, s)),
+            };
+          };
+          stk' = st.s;
+          impure' = st.imp;
+        },
+        #methodCall(mc) -> {
+          if user_top_all.contains(mc.method.raw) {
+            refs' = refs.push(mc.method.raw);
+          };
+          stk' = push_non_block_children(ast, eid, rest);
+        },
+        _ -> {
+          stk' = push_non_block_children(ast, eid, rest);
+        },
+      },
+    };
+  };
+  (res.impure, res.refs)
+}
+
+/// Scans struct field defaults across [struct_flat_fields], returning `(impure_defaults, default_refs)`.
+scan_struct_defaults(
+  ast: AstArena,
+  interner: StringInterner,
+  struct_flat_fields: Map(int, [FlattenedStructField]),
+  user_top_free: Map(int, bool),
+  user_top_all: Map(int, bool),
+) -> (Map((int, int), bool), [((int, int), [int])]) {
+  sids = struct_flat_fields.keys();
+  res = loop i {
+    initial .imp_map: Map((int, int), bool) = Map();
+    initial .dep_rows: [((int, int), [int])] = [];
+    while i < sids.len;
+    sdid = sids[i] else #outOfBounds -> -1;
+    ffs: [FlattenedStructField] = struct_flat_fields.get(sdid) else #notFound -> [];
+    st = loop j {
+      initial .im = imp_map;
+      initial .dr = dep_rows;
+      initial earlier: Map(int, bool) = Map();
+      while j < ffs.len;
+      match ffs[j] {
+        #outOfBounds -> {
+          break;
+        },
+        ff -> {
+          def_e = ff.default_expr;
+          if !(def_e is #none) {
+            sc = scan_expr_impurity(ast, interner, def_e, user_top_free, user_top_all, earlier);
+            if sc[0] {
+              im' = im.set((sdid, ff.name.raw), true);
+            };
+            if sc[1].len > 0 {
+              dr' = dr.push(((sdid, ff.name.raw), sc[1]));
+            };
+          };
+          earlier' = earlier.set(ff.name.raw, true);
+        },
+      };
+    };
+    imp_map' = st.im;
+    dep_rows' = st.dr;
+  };
+  (res.imp_map, res.dep_rows)
+}

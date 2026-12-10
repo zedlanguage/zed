@@ -1,0 +1,50 @@
+//! Block-tail callable purity origin resolution for `@erased` specification checks.
+//!
+//! Mirrors: crates/zed-check/src/erased/walk/block_origin.rs
+
+import check.erased.index.{CallableOrigin, ErasedIndex, WalkState, index_is_top_impure_sym};
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Resolves the callable purity origin of a block expression's tail expression iteratively.
+resolve_block_tail_origin(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  root: ExprId,
+) -> CallableOrigin {
+  tail = loop {
+    initial .cur = root;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #block(b) -> match b.tail {
+        #none -> {
+          done' = true;
+        },
+        t -> {
+          cur' = t;
+        },
+      },
+      #annotated(a) -> {
+        cur' = a.expr;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur;
+  match arena_expr(ast, tail) {
+    #name(sym) -> match st.local_origins.get(sym.raw) {
+      #notFound -> if index_is_top_impure_sym(idx, interner, sym) then #knownImpure else #topSym(sym),
+      orig -> orig,
+    },
+    #lambda(_) -> if idx.impure_exprs.contains(tail) then #knownImpure else #knownPure,
+    _ -> #knownPure,
+  }
+}

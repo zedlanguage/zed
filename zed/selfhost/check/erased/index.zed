@@ -1,0 +1,389 @@
+//! Read-only pass-1 index, purity helpers, and iterative walk state for `@erased`.
+//!
+//! Mirrors: crates/zed-check/src/erased/index.rs
+
+import check.erased.model.{ErasedRefusal, SpecContext, erased_sym_str};
+
+import check.erased.type_scope.{
+  FlattenedStructField,
+  RecvKind,
+  ScopedStructMap,
+  ScopedTypeAliasMap,
+  TypeTarget,
+  scoped_struct_from_top,
+  scoped_ty_from_top,
+};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
+
+/// Canonical built-in void external write-sink names.
+is_builtin_write_sink_name(name: Utf8String) -> bool = name == "print"
+  || name == "println"
+  || name == "eprint"
+  || name == "eprintln"
+  || name == "write"
+  || name == "flush"
+  || name == "close"
+  || name == "writeFile"
+  || name == "deleteFile"
+  || name == "removeFile"
+  || name == "mkdir"
+  || name == "rmdir"
+  || name == "renameFile"
+  || name == "storeWrite"
+  || name == "storeDelete"
+  || name == "storeCommit"
+  || name == "storeRollback"
+  || name == "commit"
+  || name == "rollback";
+
+/// Returns `true` iff [sym] names an external-effect built-in forbidden inside `@erased` expressions.
+is_builtin_impure_name(interner: StringInterner, sym: SymId) -> bool {
+  name = erased_sym_str(interner, sym);
+  if is_builtin_write_sink_name(name) { true } else {
+    name == "readPort"
+      || name == "writePort"
+      || name == "send"
+      || name == "recv"
+      || name == "randomBytes"
+      || name == "rand"
+      || name == "random"
+      || name == "envVar"
+      || name == "getEnv"
+      || name == "now"
+      || name == "wallTime"
+      || name == "systemZone"
+      || name == "clock"
+      || name == "monoTime"
+      || name == "instant"
+      || name == "readFile"
+      || name == "readLine"
+      || name == "readDir"
+      || name == "storeRead"
+      || name == "storeGet"
+      || name == "spawn"
+      || name == "run"
+      || name == "osSpawn"
+      || name == "osWrite"
+      || name == "osEntropy"
+      || name == "osMonotonicTime"
+      || name == "sleep"
+      || name == "connect"
+      || name == "listen"
+  }
+}
+
+/// Returns the set of struct field `SymId.raw` explicitly supplied by [args].
+supplied_struct_fields(field_order: [SymId], args: [CallArg]) -> Map(int, bool) {
+  pass1 = loop i {
+    initial .sup: Map(int, bool) = Map();
+    initial .unlabeled = 0;
+    while i < args.len;
+    match args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      a -> match a.label {
+        #none -> {
+          unlabeled' = unlabeled + 1;
+        },
+        lbl -> {
+          sup' = sup.set(lbl.raw, true);
+        },
+      },
+    };
+  };
+  if pass1.unlabeled == 0 { pass1.sup } else {
+    loop i {
+      initial .sup = pass1.sup;
+      initial rem = pass1.unlabeled;
+      while i < field_order.len && rem > 0;
+      fn_sym = field_order[i] else #outOfBounds -> SymId(raw: 0);
+      if !sup.contains(fn_sym.raw) {
+        sup' = sup.set(fn_sym.raw, true);
+        rem' = rem - 1;
+      };
+    }.sup
+  }
+}
+
+/// Static purity origin of a callable or higher-order value.
+type CallableOrigin = #knownPure | #knownImpure | #opaque | #topSym(SymId);
+
+/// Read-only pass-1 index of `@erased` declarations, flattened struct fields, and purity summaries.
+struct ErasedIndex {
+  erased_struct_decls: Map(int, bool),
+  erased_fields: Map((int, int), bool),
+  report_erased_fields: Map(int, bool),
+  erased_field_any_owner: Map(int, SymId),
+  erased_items: Map(int, bool),
+  top_structs: Map(int, DeclId),
+  top_type_targets: Map(int, TypeTarget),
+  type_alias_rhs: Map(int, int),
+  top_fn_decls: Map(int, DeclId | #none),
+  struct_decl_names: Map(int, SymId),
+  struct_field_owner: Map((int, int), DeclId),
+  field_kinds: Map((int, int), RecvKind),
+  fn_return_kinds: Map(int, RecvKind | #none),
+  method_return_kinds: Map((int, int), RecvKind | #none),
+  arrow_alias_decls: Map(int, bool),
+  arrow_struct_decls: Map(int, bool),
+  user_top_free_names: Map(int, bool),
+  impure_callables: Map(int, bool),
+  impure_exprs: Map(int, bool),
+  impure_nested_decls: Map(int, bool),
+  struct_field_order: Map(int, [SymId]),
+  struct_flat_fields: Map(int, [FlattenedStructField]),
+  impure_struct_defaults: Map((int, int), bool),
+  struct_declared_fields: Map((int, int), bool),
+  arrow_fields: Map((int, int), bool),
+}
+
+/// Packs `(struct_sym, field_sym)` into a collision-free unboxed `int` key (`0` heap bytes).
+erased_field_key(struct_sym: SymId, field_sym: SymId) -> int = struct_sym.raw * 4294967296 + field_sym.raw;
+
+/// Creates an empty [ErasedIndex].
+erased_index_new() -> ErasedIndex = ErasedIndex(
+  erased_struct_decls: Map(),
+  erased_fields: Map(),
+  report_erased_fields: Map(),
+  erased_field_any_owner: Map(),
+  erased_items: Map(),
+  top_structs: Map(),
+  top_type_targets: Map(),
+  type_alias_rhs: Map(),
+  top_fn_decls: Map(),
+  struct_decl_names: Map(),
+  struct_field_owner: Map(),
+  field_kinds: Map(),
+  fn_return_kinds: Map(),
+  method_return_kinds: Map(),
+  arrow_alias_decls: Map(),
+  arrow_struct_decls: Map(),
+  user_top_free_names: Map(),
+  impure_callables: Map(),
+  impure_exprs: Map(),
+  impure_nested_decls: Map(),
+  struct_field_order: Map(),
+  struct_flat_fields: Map(),
+  impure_struct_defaults: Map(),
+  struct_declared_fields: Map(),
+  arrow_fields: Map(),
+);
+
+/// Returns the interned struct name for [decl_id].
+index_struct_name(idx: ErasedIndex, decl_id: DeclId) -> SymId = idx.struct_decl_names.get(decl_id)
+  else #notFound -> SymId(raw: 0);
+
+/// Returns the owning struct name when `(receiver_kind, field)` accesses an `@erased` field.
+index_owner_for_erased_field(idx: ErasedIndex, receiver_kind: RecvKind | #none, field: SymId) -> SymId
+  | #none = match receiver_kind {
+  #struct(sd) -> if idx.erased_fields.contains((sd, field.raw)) then index_struct_name(idx, sd) else #none,
+  #literalRecord -> #none,
+  _ -> idx.erased_field_any_owner.get(field.raw) else #notFound -> #none,
+};
+
+/// Returns `true` iff [target_struct] explicitly marks [field] as `@erased`.
+index_is_erased_record_field(
+  idx: ErasedIndex,
+  target_struct: DeclId | #none,
+  field: SymId,
+) -> bool = match target_struct { #none -> false, d -> idx.erased_fields.contains((d, field.raw)) };
+
+/// Returns `true` iff unshadowed top-level / built-in symbol [sym] is directly or transitively impure.
+index_is_top_impure_sym(idx: ErasedIndex, interner: StringInterner, sym: SymId) -> bool {
+  if idx.impure_callables.contains(sym.raw) { true } else {
+    !idx.user_top_free_names.contains(sym.raw) && is_builtin_impure_name(interner, sym)
+  }
+}
+
+/// Returns the [SpecContext] established by declaration annotations [annots], or `#none`.
+body_spec_context(annots: [Annot], interner: StringInterner) -> SpecContext | #none = loop i {
+  initial .found: SpecContext | #none = #none;
+  while i < annots.len && found is #none;
+  match annots[i] {
+    #outOfBounds -> {
+      break;
+    },
+    a -> {
+      nm = erased_sym_str(interner, a.name);
+      if nm == "erased" {
+        found' = #erasedExpr;
+      } else if nm == "law" {
+        found' = #law;
+      } else if nm == "ensure" {
+        found' = #ensure;
+      } else if nm == "invariant" {
+        found' = #invariant;
+      } else if nm == "proof" {
+        found' = #proof;
+      };
+    },
+  };
+}.found;
+
+/// Worklist task for the explicit-stack `@erased` AST audit.
+type WalkTask = #expr(ExprId, SpecContext, DeclId | #none)
+  | #stmt(StmtId, SpecContext)
+  | #decl(DeclId, SpecContext)
+  | #pat(PatId, RecvKind | #none, SpecContext)
+  | #bindLocal(SymId, RecvKind | #none, bool, CallableOrigin)
+  | #pushScope
+  | #popScope;
+
+/// Mutable state threaded through the explicit-stack `@erased` AST audit.
+struct WalkState {
+  struct_scope: ScopedStructMap,
+  type_scope: ScopedTypeAliasMap,
+  var_structs: Map(int, RecvKind | #none),
+  scope_undo: [(int, #absent | #present(RecvKind | #none))],
+  scope_marks: [int],
+  local_erased_items: Map(int, bool),
+  erased_undo: [(int, bool)],
+  erased_marks: [int],
+  local_origins: Map(int, CallableOrigin),
+  origin_undo: [(int, CallableOrigin | #none)],
+  origin_marks: [int],
+  fn_ctx: SpecContext,
+  fn_ret_struct: DeclId | #none,
+  fn_ret_ty: int | #none,
+  this_struct: DeclId | #none,
+  spec_reads_verified: int,
+  refusals: [ErasedRefusal],
+}
+
+/// Initializes a fresh [WalkState] from [index].
+walk_state_new(index: ErasedIndex, spec_reads: int, refusals: [ErasedRefusal]) -> WalkState = WalkState(
+  struct_scope: scoped_struct_from_top(index.top_structs),
+  type_scope: scoped_ty_from_top(index.top_type_targets),
+  var_structs: Map(),
+  scope_undo: [],
+  scope_marks: [],
+  local_erased_items: Map(),
+  erased_undo: [],
+  erased_marks: [],
+  local_origins: Map(),
+  origin_undo: [],
+  origin_marks: [],
+  fn_ctx: #runtime,
+  fn_ret_struct: #none,
+  fn_ret_ty: #none,
+  this_struct: #none,
+  spec_reads_verified: spec_reads,
+  refusals:,
+);
+
+/// Pushes a lexical scope frame on [st].
+walk_state_push_scope(st: WalkState) -> WalkState = st with {
+  scope_marks = st.scope_marks.push(st.scope_undo.len),
+  erased_marks = st.erased_marks.push(st.erased_undo.len),
+  origin_marks = st.origin_marks.push(st.origin_undo.len),
+};
+
+/// Pops a lexical scope frame on [st].
+walk_state_pop_scope(st: WalkState) -> WalkState {
+  r1 = match st.scope_marks.pop() {
+    #empty -> (st.scope_marks, st.scope_undo, st.var_structs),
+    (ms, mark) -> {
+      lp = loop {
+        initial .u = st.scope_undo;
+        initial .vs = st.var_structs;
+        while u.len > mark;
+        match u.pop() {
+          #empty -> {
+            break;
+          },
+          (rest, e) -> {
+            u' = rest;
+            vs' = match e[1] { #absent -> vs.remove(e[0]), #present(v) -> vs.set(e[0], v) };
+          },
+        };
+      };
+      (ms, lp.u, lp.vs)
+    },
+  };
+  r2 = match st.erased_marks.pop() {
+    #empty -> (st.erased_marks, st.erased_undo, st.local_erased_items),
+    (ms, mark) -> {
+      lp = loop {
+        initial .u = st.erased_undo;
+        initial .es = st.local_erased_items;
+        while u.len > mark;
+        match u.pop() {
+          #empty -> {
+            break;
+          },
+          (rest, e) -> {
+            u' = rest;
+            es' = if e[1] then es.set(e[0], true) else es.remove(e[0]);
+          },
+        };
+      };
+      (ms, lp.u, lp.es)
+    },
+  };
+  r3 = match st.origin_marks.pop() {
+    #empty -> (st.origin_marks, st.origin_undo, st.local_origins),
+    (ms, mark) -> {
+      lp = loop {
+        initial .u = st.origin_undo;
+        initial .os = st.local_origins;
+        while u.len > mark;
+        match u.pop() {
+          #empty -> {
+            break;
+          },
+          (rest, e) -> {
+            u' = rest;
+            os' = match e[1] { #none -> os.remove(e[0]), prev -> os.set(e[0], prev) };
+          },
+        };
+      };
+      (ms, lp.u, lp.os)
+    },
+  };
+  st with {
+    scope_marks = r1[0],
+    scope_undo = r1[1],
+    var_structs = r1[2],
+    erased_marks = r2[0],
+    erased_undo = r2[1],
+    local_erased_items = r2[2],
+    origin_marks = r3[0],
+    origin_undo = r3[1],
+    local_origins = r3[2],
+  }
+}
+
+/// Binds local variable [sym] in [st] with undo logging.
+walk_state_bind_local(
+  st: WalkState,
+  sym: SymId,
+  struct_ty: RecvKind | #none,
+  is_erased: bool,
+  origin: CallableOrigin,
+) -> WalkState {
+  prev_v: #absent | #present(RecvKind | #none) = match st.var_structs.get(sym.raw) {
+    #notFound -> #absent,
+    v -> #present(v),
+  };
+  prev_e = st.local_erased_items.contains(sym.raw);
+  prev_o: CallableOrigin | #none = st.local_origins.get(sym.raw) else #notFound -> #none;
+  le = if is_erased then st.local_erased_items.set(sym.raw, true) else st.local_erased_items.remove(sym.raw);
+  st with {
+    var_structs = st.var_structs.set(sym.raw, struct_ty),
+    scope_undo = st.scope_undo.push((sym.raw, prev_v)),
+    local_erased_items = le,
+    erased_undo = st.erased_undo.push((sym.raw, prev_e)),
+    local_origins = st.local_origins.set(sym.raw, origin),
+    origin_undo = st.origin_undo.push((sym.raw, prev_o)),
+  }
+}

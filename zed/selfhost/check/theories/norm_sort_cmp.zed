@@ -1,0 +1,243 @@
+//! Iterative 64-bit structural hashing and total structural ordering for [TheoryExpr].
+//!
+//! Mirrors: crates/zed-check/src/theories/norm_sort.rs
+
+import check.theories.expr.{TheoryExpr, TheoryVal, theory_binop_tag, theory_bool_lit, theory_unop_tag};
+
+import check.theories.expr_subst.{int_to_signed_bytes_le};
+
+/// Mask for 64-bit unsigned arithmetic (`2^64 - 1`).
+U64_MASK = 18446744073709551615;
+
+/// Unsigned 64-bit left rotation by [k] bits.
+rotl64(x: int, k: int[0..=64]) -> int {
+  u = bitAnd(x, U64_MASK);
+  bitOr(bitAnd(shl(u, k), U64_MASK), shr(u, 64 - k))
+}
+
+/// SplitMix64 avalanche mixer matching Rust `mix64` bit-for-bit.
+mix64(raw: int) -> int {
+  x0 = bitAnd(bitAnd(raw, U64_MASK) + 11400714819323198485, U64_MASK);
+  x1 = bitAnd(bitXor(x0, shr(x0, 30)) * 13787848793156543929, U64_MASK);
+  x2 = bitAnd(bitXor(x1, shr(x1, 27)) * 10723151780598845931, U64_MASK);
+  bitAnd(bitXor(x2, shr(x2, 31)), U64_MASK)
+}
+
+/// Integer three-way comparator.
+cmp_int_ord(a: int, b: int) -> int = if a < b then -1 else if a > b then 1 else 0;
+
+/// Computes an `O(|v|)` 64-bit structural hash of [v] iteratively.
+hash_val(v: TheoryVal) -> int = loop {
+  initial stack: [TheoryVal] = [v];
+  initial .h = 5;
+  while stack.len > 0;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, cur) -> match cur {
+      #bool(b) -> {
+        stack' = rest;
+        h' = mix64(bitXor(h, bitOr(256, if b then 1 else 0)));
+      },
+      #int(n) -> {
+        stack' = rest;
+        bs = int_to_signed_bytes_le(n);
+        h1 = mix64(bitXor(bitXor(rotl64(h, 7), 512), bs.len));
+        h' = loop i {
+          initial .hc = h1;
+          while i < bs.len;
+          b = bs[i] else #outOfBounds -> 0;
+          hc' = mix64(bitXor(rotl64(hc, 5), b));
+        }.hc;
+      },
+      #atom(s) -> {
+        stack' = rest;
+        h' = mix64(bitXor(bitXor(rotl64(h, 7), 768), s.raw));
+      },
+      #tuple(xs) -> {
+        h' = mix64(bitXor(bitXor(rotl64(h, 7), 1024), xs.len));
+        stack' = loop {
+          initial i = xs.len - 1;
+          initial .acc = rest;
+          while i >= 0;
+          acc' = acc.push(xs[i] else #outOfBounds -> #bool(false));
+          i' = i - 1;
+        }.acc;
+      },
+    },
+  };
+}.h;
+
+/// Rank tag for [TheoryVal] ordering.
+local val_rank(v: TheoryVal) -> int = match v { #bool(_) -> 0, #int(_) -> 1, #atom(_) -> 2, #tuple(_) -> 3 };
+
+/// Rank tag for [TheoryExpr] ordering.
+local expr_rank(e: TheoryExpr) -> int = match e {
+  #val(_) -> 0,
+  #var(_) -> 1,
+  #unary(_) -> 2,
+  #binary(_) -> 3,
+  #ifExpr(_) -> 4,
+  #tuple(_) -> 5,
+  #call(_) -> 6,
+  #letExpr(_) -> 7,
+};
+
+/// Iterative total structural ordering over [TheoryVal].
+local cmp_val_total(a: TheoryVal, b: TheoryVal) -> int = loop {
+  initial stack: [(TheoryVal, TheoryVal)] = [(a, b)];
+  initial .ord = 0;
+  while stack.len > 0 && ord == 0;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, pair) -> match pair[0] {
+      #bool(x) -> match pair[1] {
+        #bool(y) -> {
+          stack' = rest;
+          ord' = cmp_int_ord(if x then 1 else 0, if y then 1 else 0);
+        },
+        y -> {
+          ord' = cmp_int_ord(val_rank(pair[0]), val_rank(y));
+        },
+      },
+      #int(x) -> match pair[1] {
+        #int(y) -> {
+          stack' = rest;
+          ord' = cmp_int_ord(x, y);
+        },
+        y -> {
+          ord' = cmp_int_ord(val_rank(pair[0]), val_rank(y));
+        },
+      },
+      #atom(x) -> match pair[1] {
+        #atom(y) -> {
+          stack' = rest;
+          ord' = cmp_int_ord(x.raw, y.raw);
+        },
+        y -> {
+          ord' = cmp_int_ord(val_rank(pair[0]), val_rank(y));
+        },
+      },
+      #tuple(xs) -> match pair[1] {
+        #tuple(ys) -> {
+          lo = cmp_int_ord(xs.len, ys.len);
+          if lo != 0 {
+            ord' = lo;
+          } else {
+            stack' = loop {
+              initial i = xs.len - 1;
+              initial .acc = rest;
+              while i >= 0;
+              vx = xs[i] else #outOfBounds -> #bool(false);
+              vy = ys[i] else #outOfBounds -> #bool(false);
+              acc' = acc.push((vx, vy));
+              i' = i - 1;
+            }.acc;
+          };
+        },
+        y -> {
+          ord' = cmp_int_ord(val_rank(pair[0]), val_rank(y));
+        },
+      },
+    },
+  };
+}.ord;
+
+/// Pushes zipped expression pairs onto [stack] in reverse order.
+local push_cmp_rev(stack: [(TheoryExpr, TheoryExpr)], xs: [TheoryExpr], ys: [TheoryExpr]) -> (
+  int,
+  [(TheoryExpr, TheoryExpr)],
+) {
+  lo = cmp_int_ord(xs.len, ys.len);
+  if lo != 0 { (lo, stack) } else {
+    s = loop {
+      initial i = xs.len - 1;
+      initial .acc = stack;
+      while i >= 0;
+      ex = xs[i] else #outOfBounds -> theory_bool_lit(false);
+      ey = ys[i] else #outOfBounds -> theory_bool_lit(false);
+      acc' = acc.push((ex, ey));
+      i' = i - 1;
+    }.acc;
+    (0, s)
+  }
+}
+
+/// Performs one total-ordering step on compound expressions.
+local cmp_expr_compound(lhs: TheoryExpr, rhs: TheoryExpr, rest: [(TheoryExpr, TheoryExpr)]) -> (
+  int,
+  [(TheoryExpr, TheoryExpr)],
+) = match lhs {
+  #ifExpr(x) -> match rhs {
+    #ifExpr(y) -> (
+      0,
+      rest.push((x.else_branch, y.else_branch)).push((x.then_branch, y.then_branch)).push((x.cond, y.cond)),
+    ),
+    _ -> (cmp_int_ord(expr_rank(lhs), expr_rank(rhs)), rest),
+  },
+  #tuple(xs) -> match rhs {
+    #tuple(ys) -> push_cmp_rev(rest, xs, ys),
+    _ -> (cmp_int_ord(expr_rank(lhs), expr_rank(rhs)), rest),
+  },
+  #call(x) -> match rhs {
+    #call(y) -> {
+      fo = cmp_int_ord(x.func.raw, y.func.raw);
+      if fo != 0 then (fo, rest) else push_cmp_rev(rest, x.args, y.args)
+    },
+    _ -> (cmp_int_ord(expr_rank(lhs), expr_rank(rhs)), rest),
+  },
+  #letExpr(x) -> match rhs {
+    #letExpr(y) -> (
+      cmp_int_ord(x.name.raw, y.name.raw),
+      rest.push((x.body, y.body)).push((x.value, y.value)),
+    ),
+    _ -> (cmp_int_ord(expr_rank(lhs), expr_rank(rhs)), rest),
+  },
+  _ -> (cmp_int_ord(expr_rank(lhs), expr_rank(rhs)), rest),
+};
+
+/// Strictly iterative total structural ordering over [TheoryExpr].
+cmp_theory_expr_total(a: TheoryExpr, b: TheoryExpr) -> int = loop {
+  initial stack: [(TheoryExpr, TheoryExpr)] = [(a, b)];
+  initial .ord = 0;
+  while stack.len > 0 && ord == 0;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, pair) -> {
+      lhs = pair[0];
+      rhs = pair[1];
+      step = match lhs {
+        #val(va) -> match rhs {
+          #val(vb) -> (cmp_val_total(va, vb), rest),
+          _ -> (cmp_int_ord(expr_rank(lhs), expr_rank(rhs)), rest),
+        },
+        #var(sa) -> match rhs {
+          #var(sb) -> (cmp_int_ord(sa.raw, sb.raw), rest),
+          _ -> (cmp_int_ord(expr_rank(lhs), expr_rank(rhs)), rest),
+        },
+        #unary(ua) -> match rhs {
+          #unary(ub) -> (
+            cmp_int_ord(theory_unop_tag(ua.op), theory_unop_tag(ub.op)),
+            rest.push((ua.arg, ub.arg)),
+          ),
+          _ -> (cmp_int_ord(expr_rank(lhs), expr_rank(rhs)), rest),
+        },
+        #binary(ba) -> match rhs {
+          #binary(bb) -> (
+            cmp_int_ord(theory_binop_tag(ba.op), theory_binop_tag(bb.op)),
+            rest.push((ba.rhs, bb.rhs)).push((ba.lhs, bb.lhs)),
+          ),
+          _ -> (cmp_int_ord(expr_rank(lhs), expr_rank(rhs)), rest),
+        },
+        _ -> cmp_expr_compound(lhs, rhs, rest),
+      };
+      ord' = step[0];
+      stack' = step[1];
+    },
+  };
+}.ord;

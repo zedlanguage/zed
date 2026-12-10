@@ -1,0 +1,349 @@
+//! Iterative sparse integer polynomial arithmetic for surface obligation discharge.
+//!
+//! Mirrors: crates/zed-check/src/obligations/surface_poly.rs
+
+import check.descent.annots.{parse_int_lexeme};
+
+import check.obligations.model.{SurfaceGrade};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr, arena_ty};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+/// Outcome of lightweight surface discharge on an AST proposition.
+type SurfaceEvalOutcome = #proved(SurfaceGrade) | #refuted(witness: Utf8String) | #open;
+
+/// Canonical sparse multivariate integer polynomial (`Map(mono_key, coeff)`).
+struct Poly { terms: Map(Utf8String, int), vars: Map(int, bool) }
+
+/// Formats an integer into decimal string form.
+poly_fmt_int(n: int) -> Utf8String = if n == 0 { "0" } else {
+  neg = n < 0;
+  mag = if neg then -n else n;
+  s = loop {
+    initial x = mag;
+    initial .acc = "";
+    while x > 0;
+    d = x mod 10;
+    ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
+    acc' = ch ++ acc;
+    x' = x div 10;
+  }.acc;
+  if neg then "-" ++ s else s
+};
+
+/// Parses a monomial key into `(raw, exp)` pairs.
+poly_parse_mono(key: Utf8String) -> [(int, int)] = if key.byte_len == 0 { [] } else {
+  parts = key.split(";");
+  loop i {
+    initial .out: [(int, int)] = [];
+    while i < parts.len;
+    p = parts[i] else #outOfBounds -> "";
+    if p.byte_len > 0 {
+      kv = p.split("^");
+      if kv.len == 2 {
+        r = parse_int_lexeme(kv[0] else #outOfBounds -> "") else #none -> -1;
+        e = parse_int_lexeme(kv[1] else #outOfBounds -> "") else #none -> 0;
+        if r >= 0 && e > 0 {
+          out' = out.push((r, e));
+        };
+      };
+    };
+  }.out
+};
+
+/// Canonicalizes a sorted list of `(raw, exp)` pairs into a monomial key string.
+local encode_mono(pairs: [(int, int)]) -> Utf8String = loop i {
+  initial .s = "";
+  while i < pairs.len;
+  match pairs[i] {
+    #outOfBounds -> {
+      break;
+    },
+    pe -> {
+      s' = s ++ poly_fmt_int(pe[0]) ++ "^" ++ poly_fmt_int(pe[1]) ++ ";";
+    },
+  };
+}.s;
+
+/// Merges two sorted monomial `(raw, exp)` factor lists.
+local mul_monos(a: [(int, int)], b: [(int, int)]) -> [(int, int)] {
+  st = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [(int, int)] = [];
+    while i < a.len && j < b.len;
+    pa = a[i] else #outOfBounds -> (0, 0);
+    pb = b[j] else #outOfBounds -> (0, 0);
+    if pa[0] < pb[0] {
+      out' = out.push(pa);
+      i' = i + 1;
+    } else if pb[0] < pa[0] {
+      out' = out.push(pb);
+      j' = j + 1;
+    } else {
+      out' = out.push((pa[0], pa[1] + pb[1]));
+      i' = i + 1;
+      j' = j + 1;
+    };
+  };
+  o1 = loop {
+    initial i = st.i;
+    initial .out = st.out;
+    while i < a.len;
+    out' = out.push(a[i] else #outOfBounds -> (0, 0));
+    i' = i + 1;
+  }.out;
+  loop {
+    initial j = st.j;
+    initial .out = o1;
+    while j < b.len;
+    out' = out.push(b[j] else #outOfBounds -> (0, 0));
+    j' = j + 1;
+  }.out
+}
+
+/// Parses an integer symbol text into an `int`.
+parse_int_sym(sym: SymId, it: StringInterner) -> int | #none = parse_int_lexeme(
+  match interner_resolve(it, sym) { #none -> "", s -> s },
+);
+
+/// Adds two polynomials (`a + sign * b`).
+local poly_add_signed(a: Poly, b: Poly, sign: int) -> Poly {
+  ks = b.terms.keys();
+  ts = loop i {
+    initial .m = a.terms;
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> "";
+    delta = (b.terms.get(k) else #notFound -> 0) * sign;
+    nxt = (m.get(k) else #notFound -> 0) + delta;
+    m' = if nxt == 0 then m.remove(k) else m.set(k, nxt);
+  }.m;
+  vks = b.vars.keys();
+  vs = loop i {
+    initial .vm = a.vars;
+    while i < vks.len;
+    vm' = vm.set(vks[i] else #outOfBounds -> 0, true);
+  }.vm;
+  Poly(terms: ts, vars: vs)
+}
+
+/// Adds two polynomials `a + b`.
+poly_add(a: Poly, b: Poly) -> Poly = poly_add_signed(a, b, 1);
+
+/// Subtracts two polynomials `a - b`.
+poly_sub(a: Poly, b: Poly) -> Poly = poly_add_signed(a, b, -1);
+
+/// Multiplies two polynomials `a * b` (capped at 256 terms).
+local poly_mul(a: Poly, b: Poly) -> Poly | #none {
+  ka = a.terms.keys();
+  kb = b.terms.keys();
+  st = loop i {
+    initial .m: Map(Utf8String, int) = Map();
+    initial .ok = true;
+    while i < ka.len && ok;
+    k1 = ka[i] else #outOfBounds -> "";
+    c1 = a.terms.get(k1) else #notFound -> 0;
+    m1 = poly_parse_mono(k1);
+    st2 = loop j {
+      initial .m2 = m;
+      initial .ok2 = true;
+      while j < kb.len && ok2;
+      k2 = kb[j] else #outOfBounds -> "";
+      c2 = b.terms.get(k2) else #notFound -> 0;
+      mk = encode_mono(mul_monos(m1, poly_parse_mono(k2)));
+      nxt = (m2.get(mk) else #notFound -> 0) + c1 * c2;
+      next_m2 = if nxt == 0 then m2.remove(mk) else m2.set(mk, nxt);
+      m2' = next_m2;
+      if next_m2.keys().len > 256 {
+        ok2' = false;
+      };
+    };
+    m' = st2.m2;
+    ok' = st2.ok2;
+  };
+  if !st.ok { #none } else {
+    vks = b.vars.keys();
+    vs = loop i {
+      initial .vm = a.vars;
+      while i < vks.len;
+      vm' = vm.set(vks[i] else #outOfBounds -> 0, true);
+    }.vm;
+    Poly(terms: st.m, vars: vs)
+  }
+}
+
+/// Worklist step for iterative AST-to-polynomial lowering.
+local type PolyStep = #visit(ExprId) | #neg | #add | #sub | #mul;
+
+/// Applies one `#visit` step during polynomial lowering.
+local step_poly_visit(
+  ast: AstArena,
+  it: StringInterner,
+  allowed: Map(int, bool) | #none,
+  eid: ExprId,
+  rest: [PolyStep],
+  vals: [Poly],
+) -> ([PolyStep], [Poly], bool) = match arena_expr(ast, eid) {
+  #int(sym) -> match parse_int_sym(sym, it) {
+    #none -> (rest, vals, false),
+    n -> {
+      ts: Map(Utf8String, int) = if n == 0 then Map() else Map().set("", n);
+      (rest, vals.push(Poly(terms: ts, vars: Map())), true)
+    },
+  },
+  #name(sym) -> {
+    allow = match allowed { #none -> true, av -> av.contains(sym.raw) };
+    if !allow { (rest, vals, false) } else {
+      k = encode_mono([(sym.raw, 1)]);
+      (rest, vals.push(Poly(terms: Map().set(k, 1), vars: Map().set(sym.raw, true))), true)
+    }
+  },
+  #unary(u) -> if u.op is #neg then (rest.push(#neg).push(#visit(u.operand)), vals, true) else (
+    rest,
+    vals,
+    false,
+  ),
+  #binary(b) -> match b.op {
+    #add -> (rest.push(#add).push(#visit(b.rhs)).push(#visit(b.lhs)), vals, true),
+    #sub -> (rest.push(#sub).push(#visit(b.rhs)).push(#visit(b.lhs)), vals, true),
+    #mul -> (rest.push(#mul).push(#visit(b.rhs)).push(#visit(b.lhs)), vals, true),
+    _ -> (rest, vals, false),
+  },
+  _ -> (rest, vals, false),
+};
+
+/// Lowers integer arithmetic AST [root] into a canonical sparse [Poly].
+ast_to_poly_with_vars(
+  ast: AstArena,
+  root: ExprId,
+  it: StringInterner,
+  allowed_vars: Map(int, bool) | #none,
+) -> Poly | #none {
+  st = loop {
+    initial stk: [PolyStep] = [#visit(root)];
+    initial .vals: [Poly] = [];
+    initial .ok = true;
+    while stk.len > 0 && ok;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, step) -> match step {
+        #visit(eid) -> {
+          r = step_poly_visit(ast, it, allowed_vars, eid, rest, vals);
+          stk' = r[0];
+          vals' = r[1];
+          ok' = r[2];
+        },
+        #neg -> {
+          stk' = rest;
+          match vals.pop() {
+            #empty -> {
+              ok' = false;
+            },
+            (r0, p) -> {
+              vals' = r0.push(poly_sub(Poly(terms: Map(), vars: Map()), p));
+            },
+          };
+        },
+        op -> {
+          stk' = rest;
+          match vals.pop() {
+            #empty -> {
+              ok' = false;
+            },
+            (r1, b) -> match r1.pop() {
+              #empty -> {
+                ok' = false;
+              },
+              (r0, a) -> match op {
+                #add -> {
+                  vals' = r0.push(poly_add(a, b));
+                },
+                #sub -> {
+                  vals' = r0.push(poly_sub(a, b));
+                },
+                #mul -> match poly_mul(a, b) {
+                  #none -> {
+                    ok' = false;
+                  },
+                  pr -> {
+                    vals' = r0.push(pr);
+                  },
+                },
+              },
+            },
+          };
+        },
+      },
+    };
+  };
+  if st.ok && st.vals.len == 1 then (st.vals[0] else #outOfBounds -> #none) else #none
+}
+
+/// Lowers [root] into a [Poly] accepting any variable symbol.
+ast_to_poly(ast: AstArena, root: ExprId, it: StringInterner) -> Poly | #none = ast_to_poly_with_vars(
+  ast,
+  root,
+  it,
+  #none,
+);
+
+/// Returns `true` iff every variable in [p] appears in [bound].
+poly_vars_bound(p: Poly, bound: Map(int, bool)) -> bool {
+  ks = p.vars.keys();
+  loop i {
+    initial .ok = true;
+    while i < ks.len && ok;
+    if !bound.contains(ks[i] else #outOfBounds -> -1) {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Checks if [name] is an exact integer type name.
+is_exact_int_type_name(name: Utf8String) -> bool {
+  name == "int"
+    || name == "i8"
+    || name == "i16"
+    || name == "i32"
+    || name == "i64"
+    || name == "i128"
+    || name == "u8"
+    || name == "u16"
+    || name == "u32"
+    || name == "u64"
+    || name == "u128"
+}
+
+/// Checks if [name] is an unsigned integer type name.
+is_unsigned_int_type_name(name: Utf8String) -> bool {
+  name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "u128"
+}
+
+/// Checks if [name] is an exact numeric carrier (`rat` or exact integer).
+is_exact_numeric_carrier(name: Utf8String) -> bool = name == "rat" || is_exact_int_type_name(name);
+
+/// Checks if [name] is an IEEE floating-point type name.
+is_float_type_name(name: Utf8String) -> bool {
+  name == "f64" || name == "f32" || name == "f16" || name == "bf16"
+}
+
+/// Extracts the leaf identifier name of AST type [ty].
+type_name(ast: AstArena, ty: TypeId, it: StringInterner) -> Utf8String | #none = match arena_ty(ast, ty) {
+  #name(path) -> if path.len > 0 {
+    interner_resolve(it, path[path.len - 1] else #outOfBounds -> SymId(raw: 0))
+  } else { #none },
+  _ -> #none,
+};
+
+/// Extracts the leaf identifier name of parameter [p]'s type annotation.
+param_type_name(ast: AstArena, p: Param, it: StringInterner) -> Utf8String | #none = match p.ty {
+  #none -> #none,
+  tid -> type_name(ast, tid, it),
+};

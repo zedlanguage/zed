@@ -1,0 +1,243 @@
+//! Entry 5 bounded loop & generation verifier (`design/05-02 §4.2`).
+//!
+//! Mirrors: crates/zed-check/src/descent/loops.rs
+
+import check.descent.facts_step.{FnBodyAnalysis};
+
+import check.descent.facts_pat.{is_finite_collection_ty};
+
+import check.descent.loops.fix_height.{is_finite_height_fix_loop};
+
+import check.descent.loops.variant.{TopStopKind, verify_multi_var_loop_variant};
+
+import check.descent.loops.variant_extract.{LoopMeta};
+
+import check.descent.loops.variant_linear.{expr_is_loop_invariant};
+
+import check.fix_check.guards.{FixClassification};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_stmt};
+
+import syntax.ast.gen.{is_primed_name};
+
+import syntax.ast.gen_walk.{analyze_loop_syntax};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Loop verification summary for one callable (Entry 5).
+struct LoopBoundSummary {
+  bounded_loops: int,
+  fix_loops: int,
+  has_log_loop: bool,
+  unbounded: (ExprId, Span) | #none,
+}
+
+/// Builds [LoopMeta] for one `Expr::Loop`.
+local collect_loop_meta(ast: AstArena, it: StringInterner, loop_eid: ExprId) -> LoopMeta {
+  summary = analyze_loop_syntax(ast, it, loop_eid);
+  inits = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < summary.initials.len;
+    m' = match summary.initials[i] {
+      #outOfBounds -> m,
+      ini -> match arena_stmt(ast, ini.stmt) {
+        #initial(si) -> match si.target {
+          #typed(it_t) -> m.set(it_t.name.raw, true),
+          #names(ns) -> loop j {
+            initial .m2 = m;
+            while j < ns.len;
+            m2' = m2.set((ns[j] else #outOfBounds -> SymId(raw: 0)).raw, true);
+          }.m2,
+          _ -> m,
+        },
+        _ -> m,
+      },
+    };
+  }.m;
+  slocs = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < summary.step_locals.len;
+    m' = match summary.step_locals[i] { #outOfBounds -> m, sl -> m.set(sl.name.raw, true) };
+  }.m;
+  v0: Map(int, bool) = match arena_expr(ast, loop_eid) {
+    #loop(lp) -> match lp.step_var { #none -> slocs, tv -> slocs.set(tv.raw, true) },
+    _ -> slocs,
+  };
+  vsyms = loop i {
+    initial .m = v0;
+    while i < summary.gen_vars.len;
+    m' = m.set((summary.gen_vars[i] else #outOfBounds -> SymId(raw: 0)).raw, true);
+  }.m;
+  LoopMeta(summary:, initialized: inits, step_locals: slocs, variant_syms: vsyms)
+}
+
+/// Checks whether a `for` loop iterates strictly over finite ranges/collections.
+local is_finite_for_loop(
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  ast: AstArena,
+  for_eid: ExprId,
+) -> bool = match arena_expr(ast, for_eid) {
+  #for(fe) -> fe.gens.len > 0
+    && loop i {
+      initial .ok = true;
+      while i < fe.gens.len && ok;
+      match fe.gens[i] {
+        #outOfBounds -> {
+          ok' = false;
+        },
+        g -> {
+          fin = match arena_expr(ast, g.iter) {
+            #range(r) -> r.kind is #below || r.kind is #through,
+            #array(_) -> true,
+            #display(_) -> true,
+            _ -> match expr_types.get(g.iter) {
+              #notFound -> false,
+              ty -> is_finite_collection_ty(arena, ty),
+            },
+          };
+          if !fin {
+            ok' = false;
+          };
+        },
+      };
+    }.ok,
+  _ -> false,
+};
+
+/// Checks if a stop condition bounds [var] upward by a loop-invariant expression.
+local stop_bounds_upward(
+  ast: AstArena,
+  it: StringInterner,
+  cond: ExprId,
+  kind: TopStopKind,
+  var: SymId,
+  variant_syms: Map(int, bool),
+) -> bool = match arena_expr(ast, cond) {
+  #binary(b) -> {
+    is_v = (e: ExprId) -> match arena_expr(ast, e) {
+      #name(s) -> s.raw == var.raw || match is_primed_name(it, s) { #none -> false, b2 -> b2.raw == var.raw },
+      _ -> false,
+    };
+    if is_v(b.lhs) && expr_is_loop_invariant(ast, it, b.rhs, variant_syms) {
+      if kind is #whileStop then b.op is #lt || b.op is #le else b.op is #gt || b.op is #ge
+    } else if is_v(b.rhs) && expr_is_loop_invariant(ast, it, b.lhs, variant_syms) {
+      if kind is #whileStop then b.op is #gt || b.op is #ge else b.op is #lt || b.op is #le
+    } else { false }
+  },
+  _ -> false,
+};
+
+/// Checks whether a time-ordered `Gen` loop carries a verified Entry 5 variant.
+local check_gen_loop_variant(
+  ast: AstArena,
+  it: StringInterner,
+  loop_eid: ExprId,
+  meta: LoopMeta,
+  explicit_measure: ExprId | #none,
+) -> bool | #none = match arena_expr(ast, loop_eid) {
+  #loop(lp) -> {
+    top_stmts: [StmtId] = match arena_expr(ast, lp.body) { #block(bl) -> bl.stmts, _ -> [] };
+    top_stops = loop i {
+      initial .ss: [(TopStopKind, ExprId)] = [];
+      while i < top_stmts.len;
+      ss' = match arena_stmt(ast, top_stmts[i] else #outOfBounds -> -1) {
+        #while(c) -> ss.push((#whileStop, c)),
+        #until(c) -> ss.push((#untilStop, c)),
+        _ -> ss,
+      };
+    }.ss;
+    step_ok = explicit_measure is #none
+      && match lp.step_var {
+        #none -> false,
+        tv -> !meta.step_locals.contains(tv.raw)
+          && loop i {
+            initial .f = false;
+            while i < top_stops.len && !f;
+            match top_stops[i] {
+              #outOfBounds -> {
+                break;
+              },
+              st -> if stop_bounds_upward(ast, it, st[1], st[0], tv, meta.variant_syms) {
+                f' = true;
+              },
+            };
+          }.f,
+      };
+    if step_ok { false } else {
+      verify_multi_var_loop_variant(ast, it, top_stmts, top_stops, meta, explicit_measure)
+    }
+  },
+  _ -> #none,
+};
+
+/// Verifies every `Expr::Loop` and `Expr::For` inside one function body.
+verify_member_loops(
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  fix_cls: Map(int, FixClassification),
+  ast: AstArena,
+  it: StringInterner,
+  analysis: FnBodyAnalysis,
+  decl_measure: ExprId | #none,
+) -> LoopBoundSummary {
+  single_fb: ExprId | #none = if analysis.loop_exprs.len == 1 then decl_measure else #none;
+  st1 = loop i {
+    initial .bl = 0;
+    initial .fl = 0;
+    initial .log = false;
+    initial .unb: (ExprId, Span) | #none = #none;
+    while i < analysis.loop_exprs.len && unb is #none;
+    le = analysis.loop_exprs[i] else #outOfBounds -> -1;
+    sp = match arena_expr_span(ast, le) { #none -> span_synthetic(), s -> s };
+    meta = collect_loop_meta(ast, it, le);
+    em: ExprId | #none = analysis.loop_measures.get(le) else #notFound -> single_fb;
+    fix_ok = em is #none
+      && match fix_cls.get(le) {
+        #notFound -> false,
+        cls -> match cls.order {
+          #fix(dom) -> is_finite_height_fix_loop(arena, expr_types, ast, it, meta, dom),
+          #gen -> false,
+        },
+      };
+    if fix_ok {
+      bl' = bl + 1;
+      fl' = fl + 1;
+    } else {
+      match check_gen_loop_variant(ast, it, le, meta, em) {
+        #none -> {
+          unb' = (le, sp);
+        },
+        is_log -> {
+          bl' = bl + 1;
+          if is_log {
+            log' = true;
+          };
+        },
+      };
+    };
+  };
+  if !(st1.unb is #none) {
+    LoopBoundSummary(bounded_loops: st1.bl, fix_loops: st1.fl, has_log_loop: st1.log, unbounded: st1.unb)
+  } else {
+    st2 = loop i {
+      initial .bl = st1.bl;
+      initial .unb: (ExprId, Span) | #none = #none;
+      while i < analysis.for_exprs.len && unb is #none;
+      fe = analysis.for_exprs[i] else #outOfBounds -> -1;
+      sp = match arena_expr_span(ast, fe) { #none -> span_synthetic(), s -> s };
+      if is_finite_for_loop(arena, expr_types, ast, fe) {
+        bl' = bl + 1;
+      } else {
+        unb' = (fe, sp);
+      };
+    };
+    LoopBoundSummary(bounded_loops: st2.bl, fix_loops: st1.fl, has_log_loop: st1.log, unbounded: st2.unb)
+  }
+}

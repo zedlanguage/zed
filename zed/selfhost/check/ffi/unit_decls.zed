@@ -1,0 +1,226 @@
+//! `@foreign` signature and `@export("c")` declaration audit helpers for `ffi.unit`.
+//!
+//! Mirrors: crates/zed-check/src/ffi/unit_decls.rs
+
+import check.ffi.diag.{FfiDetailInfo, FfiMissingLostInfo, FfiSecretLeakInfo, FfiViolation};
+
+import check.ffi.unit_fields.{UnitAuditState};
+
+import check.ffi.unit_helpers.{
+  AstLayoutCtx,
+  ast_type_c_layout,
+  ast_type_has_atom,
+  ast_type_has_secret_iter,
+  ast_type_is_ptr_or_handle,
+  extract_bool_named_arg,
+  extract_string_arg,
+};
+
+import diag.text_util.{diag_int_dec};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_ty, arena_type_span};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ty_pat.{ArrowParam};
+
+import syntax.ast.ids.{DeclId};
+
+/// Audits `@foreign` arrow parameters, returning `(touches_handle, updated_violations)`.
+local audit_foreign_params(
+  ast: AstArena,
+  it: StringInterner,
+  st: UnitAuditState,
+  fn_name: Utf8String,
+  params: [ArrowParam],
+  fallback_span: Span,
+  is_declassified: bool,
+  init_touches: bool,
+  v2: [FfiViolation],
+) -> (bool, [FfiViolation]) {
+  p_ctx = AstLayoutCtx(
+    ast:,
+    target: st.target,
+    struct_layouts: st.struct_metrics,
+    opaque_structs: st.opaque_structs,
+    interner: it,
+    allow_lost_atom: false,
+  );
+  p_res = loop i {
+    initial .vs = v2;
+    initial .touches = init_touches;
+    while i < params.len;
+    match params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        psp = match arena_type_span(ast, p.ty) { #none -> fallback_span, s -> s };
+        pn = match p.name {
+          #none -> "arg" ++ diag_int_dec(i),
+          s -> match interner_resolve(it, s) { #none -> "arg", x -> x },
+        };
+        vs_a: [FfiViolation] = if ast_type_has_secret_iter(ast, p.ty, it) && !is_declassified {
+          p1 = "`#secret` parameter `" ++ pn ++ "` cannot cross `@foreign` boundary `" ++ fn_name;
+          sl = FfiSecretLeakInfo(
+            span: psp,
+            detail: p1 ++ "` without `@declassify`",
+            repair_snippet: "@declassify(" ++ pn ++ ")",
+          );
+          vs.push(#secretLeak(sl))
+        } else { vs };
+        if ast_type_is_ptr_or_handle(ast, p.ty, it, st.opaque_structs) {
+          touches' = true;
+        };
+        ctx_s = "parameter `" ++ pn ++ "` of `" ++ fn_name ++ "`";
+        vs' = match ast_type_c_layout(p_ctx, p.ty, ctx_s, psp) { #ok(_) -> vs_a, #err(v) -> vs_a.push(v) };
+      },
+    };
+  };
+  (p_res.touches, p_res.vs)
+}
+
+/// Audits a `@foreign("lib", "sym")` signature declaration.
+audit_foreign_decl(
+  ast: AstArena,
+  it: StringInterner,
+  st: UnitAuditState,
+  annot: Annot,
+  inner_id: DeclId,
+  is_cryptosafe: bool,
+  is_declassified: bool,
+) -> UnitAuditState = match arena_decl(ast, inner_id) {
+  #signature(sig) -> {
+    fn_name = match interner_resolve(it, sig.name) { #none -> "foreign_fn", s -> s };
+    before = st.violations.len;
+    lib = match extract_string_arg(ast, annot.args, 0, it) { #none -> "", s -> s };
+    sym = match extract_string_arg(ast, annot.args, 1, it) { #none -> "", s -> s };
+    v1: [FfiViolation] = if lib == "" || sym == "" {
+      det = "`@foreign` on `" ++ fn_name ++ "` requires `(\"library\", \"symbol\")`";
+      st.violations.push(#invalidAttr(FfiDetailInfo(span: annot.span, detail: det)))
+    } else { st.violations };
+    v2: [FfiViolation] = if is_cryptosafe {
+      det = "`@foreign` import `" ++ fn_name ++ "` cannot be declared `@cryptosafe`";
+      v1.push(#secretLeak(FfiSecretLeakInfo(span: annot.span, detail: det, repair_snippet: #none)))
+    } else { v1 };
+    match arena_ty(ast, sig.ty) {
+      #arrow(ar) -> {
+        is_iso = match extract_bool_named_arg(ast, annot.args, "isolate", it) { #none -> false, b -> b };
+        init_t = is_iso || ast_type_is_ptr_or_handle(ast, ar.ret, it, st.opaque_structs);
+        pr = audit_foreign_params(ast, it, st, fn_name, ar.params, annot.span, is_declassified, init_t, v2);
+        r_ctx = AstLayoutCtx(
+          ast:,
+          target: st.target,
+          struct_layouts: st.struct_metrics,
+          opaque_structs: st.opaque_structs,
+          interner: it,
+          allow_lost_atom: true,
+        );
+        rsp = match arena_type_span(ast, ar.ret) { #none -> annot.span, s -> s };
+        v3: [FfiViolation] = if pr[0] && !ast_type_has_atom(ast, ar.ret, it, "lost") {
+          ml = FfiMissingLostInfo(
+            span: rsp,
+            fn_name:,
+            reason: "signature receives or returns a foreign pointer/handle",
+          );
+          pr[1].push(#missingLostAtom(ml))
+        } else { pr[1] };
+        v4: [FfiViolation] = match ast_type_c_layout(
+          r_ctx,
+          ar.ret,
+          "return type of `" ++ fn_name ++ "`",
+          rsp,
+        ) {
+          #ok(_) -> v3,
+          #err(v) -> v3.push(v),
+        };
+        imps = if v4.len == before then st.verified_imports.push(sig.name) else st.verified_imports;
+        st with { violations = v4, verified_imports = imps }
+      },
+      _ -> {
+        dsp = match arena_decl_span(ast, inner_id) { #none -> annot.span, s -> s };
+        det = "`@foreign` declaration `" ++ fn_name ++ "` must have a function arrow signature";
+        st with { violations = v2.push(#invalidAttr(FfiDetailInfo(span: dsp, detail: det))) }
+      },
+    }
+  },
+  _ -> st,
+};
+
+/// Audits an `@export("c", ...)` function declaration.
+audit_export_decl(
+  ast: AstArena,
+  it: StringInterner,
+  st: UnitAuditState,
+  annot: Annot,
+  inner_id: DeclId,
+  is_declassified: bool,
+) -> UnitAuditState {
+  is_c = match extract_string_arg(ast, annot.args, 0, it) { "c" -> true, _ -> false };
+  if !is_c { st } else {
+    match arena_decl(ast, inner_id) {
+      #function(f) -> {
+        fn_name = match interner_resolve(it, f.name) { #none -> "export_fn", s -> s };
+        before = st.violations.len;
+        lctx = AstLayoutCtx(
+          ast:,
+          target: st.target,
+          struct_layouts: st.struct_metrics,
+          opaque_structs: st.opaque_structs,
+          interner: it,
+          allow_lost_atom: false,
+        );
+        v1 = loop i {
+          initial .vs = st.violations;
+          while i < f.params.len;
+          match f.params[i] {
+            #outOfBounds -> {
+              break;
+            },
+            p -> {
+              pn = match interner_resolve(it, p.name) { #none -> "arg", s -> s };
+              match p.ty {
+                #none -> {
+                  p1 = "`@export(\"c\")` parameter `" ++ pn ++ "` of `" ++ fn_name;
+                  det = p1 ++ "` requires explicit C ABI type";
+                  vs' = vs.push(#invalidAttr(FfiDetailInfo(span: p.span, detail: det)));
+                },
+                pty -> {
+                  psp = match arena_type_span(ast, pty) { #none -> p.span, s -> s };
+                  lbl = "parameter `" ++ pn ++ "` of `" ++ fn_name ++ "`";
+                  vs' = match ast_type_c_layout(lctx, pty, lbl, psp) { #ok(_) -> vs, #err(v) -> vs.push(v) };
+                },
+              };
+            },
+          };
+        }.vs;
+        v2 = match f.ret_ty {
+          #none -> v1,
+          rt -> {
+            rsp: Span = match arena_type_span(ast, rt) { #none -> annot.span, s -> s };
+            va: [FfiViolation] = if ast_type_has_secret_iter(ast, rt, it) && !is_declassified {
+              p1 = "`@export(\"c\")` function `" ++ fn_name ++ "` cannot return `#secret` data ";
+              sl = FfiSecretLeakInfo(
+                span: rsp,
+                detail: p1 ++ "without explicit `@declassify`",
+                repair_snippet: "@declassify(result)",
+              );
+              v1.push(#secretLeak(sl))
+            } else { v1 };
+            match ast_type_c_layout(lctx, rt, "return type of `" ++ fn_name ++ "`", rsp) {
+              #ok(_) -> va,
+              #err(v) -> va.push(v),
+            }
+          },
+        };
+        exps = if v2.len == before then st.verified_exports.push(f.name) else st.verified_exports;
+        st with { violations = v2, verified_exports = exps }
+      },
+      _ -> st,
+    }
+  }
+}

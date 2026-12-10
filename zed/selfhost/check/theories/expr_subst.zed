@@ -1,0 +1,431 @@
+//! Strictly iterative BLAKE3 hashing, free-variable collection, and capture-avoiding substitution.
+//!
+//! Mirrors: crates/zed-check/src/theories/expr_subst.rs
+
+import check.theories.error.{ErrChainStep, TheoryError};
+
+import check.theories.expr.{
+  TheoryBinOp,
+  TheoryCall,
+  TheoryExpr,
+  TheoryIf,
+  TheoryLet,
+  TheoryUnOp,
+  TheoryVal,
+  theory_binary,
+  theory_binop_tag,
+  theory_bool_lit,
+  theory_unary,
+  theory_unop_tag,
+};
+
+import check.theories.model.{TheoryLaw};
+
+import diag.text_util.{diag_int_dec};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+/// Framed `Domain::Cert` BLAKE3 tag for canonical theory expression digests.
+THEORY_EXPR_HASH_TAG = "zed.check.theories.expr.v1";
+
+/// Resolves [sym] in [interner], falling back to `"_"`.
+local sym_or_under(interner: StringInterner, sym: SymId) -> Utf8String = match interner_resolve(
+  interner,
+  sym,
+) {
+  #none -> "_",
+  s -> s,
+};
+
+/// Encodes exact integer [n] identically to `BigInt::to_signed_bytes_le()`.
+int_to_signed_bytes_le(n: int) -> [int] {
+  if n == 0 { [0] } else if n > 0 {
+    loop {
+      initial cur = n;
+      initial .out: [int] = [];
+      initial done = false;
+      while !done;
+      b = bitAnd(cur, 255);
+      nxt = cur div 256;
+      out1 = out.push(b);
+      if nxt == 0 {
+        out' = if b >= 128 then out1.push(0) else out1;
+        done' = true;
+      } else {
+        out' = out1;
+        cur' = nxt;
+      };
+    }.out
+  } else {
+    loop {
+      initial cur = n;
+      initial .out: [int] = [];
+      initial done = false;
+      while !done;
+      b = bitAnd(cur, 255);
+      nxt = (cur - b) div 256;
+      out1 = out.push(b);
+      if nxt == -1 {
+        out' = if b < 128 then out1.push(255) else out1;
+        done' = true;
+      } else {
+        out' = out1;
+        cur' = nxt;
+      };
+    }.out
+  }
+}
+
+/// Worklist item for strictly iterative BLAKE3 hashing.
+local type DigestItem = #expr(TheoryExpr) | #val(TheoryVal);
+
+/// Pushes child values onto [stack] in reverse order.
+local push_val_items_rev(stack: [DigestItem], xs: [TheoryVal]) -> [DigestItem] = loop {
+  initial i = xs.len - 1;
+  initial .acc = stack;
+  while i >= 0;
+  acc' = acc.push(#val(xs[i] else #outOfBounds -> #bool(false)));
+  i' = i - 1;
+}.acc;
+
+/// Pushes child expressions onto [stack] in reverse order.
+local push_expr_items_rev(stack: [DigestItem], xs: [TheoryExpr]) -> [DigestItem] = loop {
+  initial i = xs.len - 1;
+  initial .acc = stack;
+  while i >= 0;
+  acc' = acc.push(#expr(xs[i] else #outOfBounds -> theory_bool_lit(false)));
+  i' = i - 1;
+}.acc;
+
+/// Computes one hash step for a [TheoryVal].
+local hash_val_step(h: Hasher, v: TheoryVal, interner: StringInterner, rest: [DigestItem]) -> (
+  Hasher,
+  [DigestItem],
+) = match v {
+  #bool(b) -> (h.write_tag(0).write_tag(if b then 1 else 0), rest),
+  #int(n) -> (h.write_tag(1).write_bytes(int_to_signed_bytes_le(n)), rest),
+  #atom(a) -> (h.write_tag(2).write_str(sym_or_under(interner, a)), rest),
+  #tuple(xs) -> (h.write_tag(3).write_u64(xs.len), push_val_items_rev(rest, xs)),
+};
+
+/// Computes one hash step for a [TheoryExpr].
+local hash_expr_step(h: Hasher, node: TheoryExpr, interner: StringInterner, rest: [DigestItem]) -> (
+  Hasher,
+  [DigestItem],
+) = match node {
+  #val(v) -> (h.write_tag(10), rest.push(#val(v))),
+  #var(s) -> (h.write_tag(11).write_str(sym_or_under(interner, s)), rest),
+  #unary(u) -> (h.write_tag(12).write_tag(theory_unop_tag(u.op)), rest.push(#expr(u.arg))),
+  #binary(b) -> (
+    h.write_tag(13).write_tag(theory_binop_tag(b.op)),
+    rest.push(#expr(b.rhs)).push(#expr(b.lhs)),
+  ),
+  #ifExpr(ie) -> (
+    h.write_tag(14),
+    rest.push(#expr(ie.else_branch)).push(#expr(ie.then_branch)).push(#expr(ie.cond)),
+  ),
+  #tuple(xs) -> (h.write_tag(15).write_u64(xs.len), push_expr_items_rev(rest, xs)),
+  #call(c) -> (
+    h.write_tag(16).write_str(sym_or_under(interner, c.func)).write_u64(c.args.len),
+    push_expr_items_rev(rest, c.args),
+  ),
+  #letExpr(lt) -> (
+    h.write_tag(17).write_str(sym_or_under(interner, lt.name)),
+    rest.push(#expr(lt.body)).push(#expr(lt.value)),
+  ),
+};
+
+/// Computes a canonical interning-order-independent `Domain::Cert` BLAKE3 digest of [expr].
+expr_digest(expr: TheoryExpr, interner: StringInterner) -> Digest {
+  h0 = hasher_new(#cert).write_str(THEORY_EXPR_HASH_TAG);
+  st = loop {
+    initial .h = h0;
+    initial stack: [DigestItem] = [#expr(expr)];
+    while stack.len > 0;
+    match stack.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, item) -> {
+        step = match item {
+          #val(v) -> hash_val_step(h, v, interner, rest),
+          #expr(e) -> hash_expr_step(h, e, interner, rest),
+        };
+        h' = step[0];
+        stack' = step[1];
+      },
+    };
+  };
+  st.h.finish
+}
+
+/// Computes the canonical interning-order-independent `Domain::Cert` BLAKE3 digest of [item].
+theory_law_canonical_digest(item: TheoryLaw, interner: StringInterner) -> Digest {
+  h0 = hasher_new(#cert)
+    .write_str("zed.check.theories.law.v1")
+    .write_str(sym_or_under(interner, item.name))
+    .write_u64(item.binders.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < item.binders.len;
+    b = item.binders[i] else #outOfBounds -> SymId(raw: 0);
+    h' = h.write_str(sym_or_under(interner, b));
+  }.h;
+  h2 = h1.write_u64(item.premises.len);
+  h3 = loop i {
+    initial .h = h2;
+    while i < item.premises.len;
+    p = item.premises[i] else #outOfBounds -> theory_bool_lit(false);
+    h' = h.write_digest(expr_digest(p, interner));
+  }.h;
+  h3.write_digest(expr_digest(item.conclusion, interner)).finish
+}
+
+/// Decrements shadow depth for [sym_raw] in [bound].
+local dec_shadow(bound: Map(int, int), sym_raw: int) -> Map(int, int) = match bound.get(sym_raw) {
+  #notFound -> bound,
+  c -> if c <= 1 then bound.remove(sym_raw) else bound.set(sym_raw, c - 1),
+};
+
+/// Worklist action for [collect_free_vars].
+local type FvAct = #visit(TheoryExpr) | #push(int) | #pop(int);
+
+/// Pushes child visit actions onto [stack] in reverse order.
+local push_fv_rev(stack: [FvAct], xs: [TheoryExpr]) -> [FvAct] = loop {
+  initial i = xs.len - 1;
+  initial .acc = stack;
+  while i >= 0;
+  acc' = acc.push(#visit(xs[i] else #outOfBounds -> theory_bool_lit(false)));
+  i' = i - 1;
+}.acc;
+
+/// Collects all free variable `SymId.raw` keys in [expr] iteratively into [out].
+collect_free_vars(expr: TheoryExpr, out: Map(int, bool)) -> Map(int, bool) = loop {
+  initial stack: [FvAct] = [#visit(expr)];
+  initial bound: Map(int, int) = Map();
+  initial .res = out;
+  while stack.len > 0;
+  match stack.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, act) -> match act {
+      #push(s) -> {
+        stack' = rest;
+        prev = bound.get(s) else #notFound -> 0;
+        bound' = bound.set(s, prev + 1);
+      },
+      #pop(s) -> {
+        stack' = rest;
+        bound' = dec_shadow(bound, s);
+      },
+      #visit(node) -> match node {
+        #val(_) -> {
+          stack' = rest;
+        },
+        #var(s) -> {
+          stack' = rest;
+          if !bound.contains(s.raw) {
+            res' = res.set(s.raw, true);
+          };
+        },
+        #unary(u) -> {
+          stack' = rest.push(#visit(u.arg));
+        },
+        #binary(b) -> {
+          stack' = rest.push(#visit(b.rhs)).push(#visit(b.lhs));
+        },
+        #ifExpr(ie) -> {
+          stack' = rest.push(#visit(ie.else_branch)).push(#visit(ie.then_branch)).push(#visit(ie.cond));
+        },
+        #tuple(xs) -> {
+          stack' = push_fv_rev(rest, xs);
+        },
+        #call(c) -> {
+          stack' = push_fv_rev(rest, c.args);
+        },
+        #letExpr(lt) -> {
+          stack' = rest
+            .push(#pop(lt.name.raw))
+            .push(#visit(lt.body))
+            .push(#push(lt.name.raw))
+            .push(#visit(lt.value));
+        },
+      },
+    },
+  };
+}.res;
+
+/// Worklist task for strictly iterative capture-avoiding substitution.
+local type SubstTask = #visit(TheoryExpr)
+  | #buildUnary(TheoryUnOp)
+  | #buildBinary(TheoryBinOp)
+  | #buildIf
+  | #buildTuple(int)
+  | #buildCall(SymId, int)
+  | #enterLet(SymId, TheoryExpr)
+  | #finishLet(SymId);
+
+/// Threaded state for iterative capture-avoiding substitution.
+local struct SubstState {
+  tasks: [SubstTask],
+  out: [TheoryExpr],
+  shadowed: Map(int, int),
+  err: TheoryError | #none,
+}
+
+/// Pops the last [len] items from [out] preserving order.
+local split_tail(out: [TheoryExpr], len: int) -> ([TheoryExpr], [TheoryExpr]) {
+  start = if out.len >= len then out.len - len else 0;
+  (out.slice(0, start), out.slice(start, out.len))
+}
+
+/// Finds the smallest captured variable raw ID in [fvs] that is shadowed, or `-1`.
+find_captured(fvs: Map(int, bool), shadowed: Map(int, int)) -> int {
+  ks = fvs.keys();
+  loop i {
+    initial .best = -1;
+    while i < ks.len;
+    v = ks[i] else #outOfBounds -> -1;
+    if v >= 0 && shadowed.contains(v) && (best < 0 || v < best) {
+      best' = v;
+    };
+  }.best
+}
+
+/// Pushes child visit tasks onto [tasks] in reverse order.
+local push_subst_rev(tasks: [SubstTask], xs: [TheoryExpr]) -> [SubstTask] = loop {
+  initial i = xs.len - 1;
+  initial .acc = tasks;
+  while i >= 0;
+  acc' = acc.push(#visit(xs[i] else #outOfBounds -> theory_bool_lit(false)));
+  i' = i - 1;
+}.acc;
+
+/// Executes one `#visit` substitution step.
+local step_subst_visit(
+  node: TheoryExpr,
+  st: SubstState,
+  bindings: Map(int, TheoryExpr),
+  rhs_free: Map(int, Map(int, bool)),
+  span: Span,
+) -> SubstState = match node {
+  #val(v) -> st with { out = st.out.push(#val(v)) },
+  #var(s) -> if !st.shadowed.contains(s.raw) {
+    match bindings.get(s.raw) {
+      #notFound -> st with { out = st.out.push(#var(s)) },
+      repl -> {
+        fvs = rhs_free.get(s.raw) else #notFound -> Map();
+        cap = find_captured(fvs, st.shadowed);
+        if cap >= 0 {
+          msg = "binder capture detected for symbol SymId(" ++ diag_int_dec(cap) ++ ")";
+          st with { err = #chainInvalidStep(ErrChainStep(step: 0, detail: msg, span:)) }
+        } else { st with { out = st.out.push(repl) } }
+      },
+    }
+  } else { st with { out = st.out.push(#var(s)) } },
+  #unary(u) -> st with { tasks = st.tasks.push(#buildUnary(u.op)).push(#visit(u.arg)) },
+  #binary(b) -> st with { tasks = st.tasks.push(#buildBinary(b.op)).push(#visit(b.rhs)).push(#visit(b.lhs)) },
+  #ifExpr(ie) -> st with {
+    tasks = st.tasks
+      .push(#buildIf)
+      .push(#visit(ie.else_branch))
+      .push(#visit(ie.then_branch))
+      .push(#visit(ie.cond)),
+  },
+  #tuple(xs) -> st with { tasks = push_subst_rev(st.tasks.push(#buildTuple(xs.len)), xs) },
+  #call(c) -> st with { tasks = push_subst_rev(st.tasks.push(#buildCall(c.func, c.args.len)), c.args) },
+  #letExpr(lt) -> st with { tasks = st.tasks.push(#enterLet(lt.name, lt.body)).push(#visit(lt.value)) },
+};
+
+/// Executes one rebuild substitution step.
+local step_subst_build(task: SubstTask, st: SubstState) -> SubstState = match task {
+  #visit(_) -> st,
+  #buildUnary(op) -> match st.out.pop() {
+    #empty -> st,
+    (r0, arg) -> st with { out = r0.push(theory_unary(op, arg)) },
+  },
+  #buildBinary(op) -> match st.out.pop() {
+    #empty -> st,
+    (r1, rhs) -> match r1.pop() {
+      #empty -> st,
+      (r0, lhs) -> st with { out = r0.push(theory_binary(op, lhs, rhs)) },
+    },
+  },
+  #buildIf -> match st.out.pop() {
+    #empty -> st,
+    (r2, eb) -> match r2.pop() {
+      #empty -> st,
+      (r1, tb) -> match r1.pop() {
+        #empty -> st,
+        (r0, c) -> st with { out = r0.push(#ifExpr(TheoryIf(cond: c, then_branch: tb, else_branch: eb))) },
+      },
+    },
+  },
+  #buildTuple(n) -> {
+    sp = split_tail(st.out, n);
+    st with { out = sp[0].push(#tuple(sp[1])) }
+  },
+  #buildCall(func, n) -> {
+    sp = split_tail(st.out, n);
+    st with { out = sp[0].push(#call(TheoryCall(func:, args: sp[1]))) }
+  },
+  #enterLet(name, body) -> {
+    prev = st.shadowed.get(name.raw) else #notFound -> 0;
+    st with {
+      shadowed = st.shadowed.set(name.raw, prev + 1),
+      tasks = st.tasks.push(#finishLet(name)).push(#visit(body)),
+    }
+  },
+  #finishLet(name) -> {
+    sh = dec_shadow(st.shadowed, name.raw);
+    match st.out.pop() {
+      #empty -> st with { shadowed = sh },
+      (r1, body) -> match r1.pop() {
+        #empty -> st with { shadowed = sh },
+        (r0, value) -> st with { shadowed = sh, out = r0.push(#letExpr(TheoryLet(name:, value:, body:))) },
+      },
+    }
+  },
+};
+
+/// Strictly iterative capture-avoiding substitution of [bindings] into [expr].
+subst_expr(expr: TheoryExpr, bindings: Map(int, TheoryExpr), span: Span) -> #ok(TheoryExpr)
+  | #err(TheoryError) {
+  bkeys = bindings.keys();
+  if bkeys.len == 0 { #ok(expr) } else {
+    rhs_free = loop i {
+      initial .acc: Map(int, Map(int, bool)) = Map();
+      while i < bkeys.len;
+      k = bkeys[i] else #outOfBounds -> 0;
+      v = bindings.get(k) else #notFound -> theory_bool_lit(false);
+      acc' = acc.set(k, collect_free_vars(v, Map()));
+    }.acc;
+    res = loop {
+      initial .st = SubstState(tasks: [#visit(expr)], out: [], shadowed: Map(), err: #none);
+      while st.tasks.len > 0 && st.err is #none;
+      match st.tasks.pop() {
+        #empty -> {
+          break;
+        },
+        (rest, task) -> {
+          base = st with { tasks = rest };
+          st' = match task {
+            #visit(node) -> step_subst_visit(node, base, bindings, rhs_free, span),
+            other -> step_subst_build(other, base),
+          };
+        },
+      };
+    }.st;
+    match res.err {
+      #none -> #ok(res.out[res.out.len - 1] else #outOfBounds -> theory_bool_lit(false)),
+      e -> #err(e),
+    }
+  }
+}

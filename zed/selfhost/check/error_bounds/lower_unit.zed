@@ -1,0 +1,100 @@
+//! Unit-level `@approx(...)` AST audit driver (`R6-03/fptaylor-bounds`).
+//!
+//! Mirrors: crates/zed-check/src/error_bounds/lower.rs
+
+import check.error_bounds.annot.{collect_approx_annots, infer_fn_carrier, parse_approx_annot};
+
+import check.error_bounds.interval.{CheckedApproxSite, ErrorBoundRefusal};
+
+import check.error_bounds.lower.{ErrorBoundReport, lower_fn_body, refusal_to_diag, validate_approx_budget};
+
+import check.error_bounds.plan.{check_lowered_dag};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.ids.{DeclId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Audits all top-level `@approx(...)` declarations in [top_decls] using parameter intervals.
+check_ast_approx_bounds(
+  ast: AstArena,
+  top_decls: [DeclId],
+  arena: TypeArena,
+  fn_sigs: Map(int, ([TypeId], TypeId)),
+  interner: StringInterner,
+) -> ErrorBoundReport {
+  res = loop i {
+    initial .ver: [CheckedApproxSite] = [];
+    initial .refs: [ErrorBoundRefusal] = [];
+    initial .ds: [DiagDoc] = [];
+    while i < top_decls.len;
+    raw_did = top_decls[i] else #outOfBounds -> -1;
+    ca = collect_approx_annots(ast, interner, raw_did);
+    if ca[0].len > 0 {
+      (ver', refs', ds') = match arena_decl(ast, ca[1]) {
+        #function(f) -> {
+          fn_name = match interner_resolve(interner, f.name) { #none -> "anon", s -> s };
+          sig = fn_sigs.get(ca[1]) else #notFound -> ([], arena.never);
+          ret_opt: TypeId | #none = if fn_sigs.contains(ca[1]) then sig[1] else #none;
+          st = loop j {
+            initial .v = ver;
+            initial .r = refs;
+            initial .d = ds;
+            while j < ca[0].len;
+            match ca[0][j] {
+              #outOfBounds -> {
+                break;
+              },
+              annot -> {
+                chk: #ok(CheckedApproxSite) | #err(ErrorBoundRefusal) = match parse_approx_annot(
+                  ast,
+                  interner,
+                  annot,
+                ) {
+                  #err(e) -> #err(e),
+                  #ok(spec) -> match infer_fn_carrier(arena, ret_opt, spec.span) {
+                    #err(e) -> #err(e),
+                    #ok(carrier) -> match validate_approx_budget(carrier, spec) {
+                      #err(e) -> #err(e),
+                      #ok -> match lower_fn_body(
+                        ast,
+                        interner,
+                        arena,
+                        fn_name,
+                        f.params,
+                        f.body,
+                        sig[0],
+                        carrier,
+                        spec.span,
+                      ) {
+                        #err(e) -> #err(e),
+                        #ok(dag) -> check_lowered_dag(dag, carrier, spec),
+                      },
+                    },
+                  },
+                };
+                match chk {
+                  #ok(site) -> {
+                    v' = v.push(site);
+                  },
+                  #err(refusal) -> {
+                    d' = d.push(refusal_to_diag(refusal));
+                    r' = r.push(refusal);
+                  },
+                };
+              },
+            };
+          };
+          (st.v, st.r, st.d)
+        },
+        _ -> (ver, refs, ds),
+      };
+    };
+  };
+  ErrorBoundReport(verified: res.ver, refusals: res.refs, diagnostics: res.ds)
+}

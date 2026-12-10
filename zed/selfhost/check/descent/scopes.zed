@@ -1,0 +1,174 @@
+//! All-scope termination traversal for top-level and nested block-local callables/bindings (`F-10`).
+//!
+//! Mirrors: crates/zed-check/src/descent/scopes.rs
+
+import syntax.ast.gen_keys.{IndexKey};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import check.descent.facts_step.{FnBodyAnalysis};
+
+import check.rec.calls.{push_decl_exprs, push_expr_children_with_owner};
+
+import intern.interner.{SymId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Pushes child expressions of a non-decl statement [sid] for callable discovery.
+local push_stmt_scan_exprs(ast: AstArena, sid: StmtId, out: [(ExprId, int | #none)]) -> [(
+  ExprId,
+  int | #none,
+)] = match arena_stmt(ast, sid) {
+  #bind(b) -> out.push((b.value, #none)),
+  #expr(e) -> out.push((e, #none)),
+  #while(e) -> out.push((e, #none)),
+  #until(e) -> out.push((e, #none)),
+  #initial(ini) -> out.push((ini.value, #none)),
+  #indexedDef(ix) -> out.push((ix.value, #none)),
+  #push(p) -> {
+    o1 = out.push((p.value, #none));
+    loop {
+      initial i = p.target.keys.len - 1;
+      initial .a = o1;
+      while i >= 0;
+      a' = a.push((p.target.keys[i] else #outOfBounds -> -1, #none));
+      i' = i - 1;
+    }.a
+  },
+  #return(vs) -> loop {
+    initial i = vs.len - 1;
+    initial .a = out;
+    while i >= 0;
+    a' = a.push((vs[i] else #outOfBounds -> -1, #none));
+    i' = i - 1;
+  }.a,
+  _ -> out,
+};
+
+/// Iteratively collects all top-level and nested block-local callable declarations (`Function`/`Method`).
+collect_all_callable_decls(ast: AstArena, top_decls: [DeclId]) -> [DeclId] {
+  d0 = loop {
+    initial i = top_decls.len - 1;
+    initial .s: [DeclId] = [];
+    while i >= 0;
+    s' = s.push(top_decls[i] else #outOfBounds -> -1);
+    i' = i - 1;
+  }.s;
+  loop {
+    initial d_stk = d0;
+    initial seen: Map(int, bool) = Map();
+    initial .out: [DeclId] = [];
+    while d_stk.len > 0;
+    match d_stk.pop() {
+      #empty -> {
+        break;
+      },
+      (d_rest, raw_did) -> if seen.contains(raw_did) {
+        d_stk' = d_rest;
+      } else {
+        seen' = seen.set(raw_did, true);
+        inner = loop {
+          initial .c = raw_did;
+          initial done = false;
+          while !done;
+          match arena_decl(ast, c) {
+            #annotated(a) -> {
+              c' = a.decl;
+            },
+            _ -> {
+              done' = true;
+            },
+          };
+        }.c;
+        is_fn = match arena_decl(ast, inner) { #function(_) -> true, #method(_) -> true, _ -> false };
+        if is_fn {
+          out' = out.push(raw_did);
+        };
+        e0 = push_decl_exprs(ast, raw_did, #none, []);
+        sub = loop {
+          initial es = e0;
+          initial .ds = d_rest;
+          while es.len > 0;
+          match es.pop() {
+            #empty -> {
+              break;
+            },
+            (e_rest, item) -> match arena_expr(ast, item[0]) {
+              #block(bl) -> {
+                e1 = match bl.tail { #none -> e_rest, t -> e_rest.push((t, #none)) };
+                st = loop {
+                  initial i = bl.stmts.len - 1;
+                  initial .ew = e1;
+                  initial .dw = ds;
+                  while i >= 0;
+                  sid = bl.stmts[i] else #outOfBounds -> -1;
+                  match arena_stmt(ast, sid) {
+                    #decl(cd) -> {
+                      dw' = dw.push(cd);
+                    },
+                    _ -> {
+                      ew' = push_stmt_scan_exprs(ast, sid, ew);
+                    },
+                  };
+                  i' = i - 1;
+                };
+                es' = st.ew;
+                ds' = st.dw;
+              },
+              _ -> {
+                es' = push_expr_children_with_owner(ast, item[0], #none, e_rest);
+              },
+            },
+          };
+        };
+        d_stk' = sub.ds;
+      },
+    };
+  }.out
+}
+
+/// Collects index-key expressions from [keys].
+collect_index_key_exprs(keys: [IndexKey]) -> [ExprId] = loop i {
+  initial .out: [ExprId] = [];
+  while i < keys.len;
+  match keys[i] {
+    #outOfBounds -> {
+      break;
+    },
+    #bound(kb) -> {
+      out' = out.push(kb.iter);
+    },
+    #expr(ke) -> {
+      out' = out.push(ke.expr);
+    },
+  };
+}.out;
+
+/// Returns the first non-wildcard binding name in [targets].
+first_bind_name(targets: [BindTarget]) -> SymId = loop i {
+  initial .found: SymId = SymId(raw: 0);
+  initial done = false;
+  while i < targets.len && !done;
+  (found', done') = match targets[i] {
+    #outOfBounds -> (found, true),
+    #wild -> (found, done),
+    #name(s) -> (s, true),
+  };
+}.found;
+
+/// Merges secondary expression-scope [src] facts into [dst].
+merge_body_analysis(dst: FnBodyAnalysis, src: FnBodyAnalysis) -> FnBodyAnalysis = dst with {
+  external_callees = dst.external_callees ++ src.external_callees,
+  loop_exprs = dst.loop_exprs ++ src.loop_exprs,
+  for_exprs = dst.for_exprs ++ src.for_exprs,
+  finite_combinators = dst.finite_combinators + src.finite_combinators,
+  has_non_finite_combinator = dst.has_non_finite_combinator || src.has_non_finite_combinator,
+  has_heap_alloc = dst.has_heap_alloc || src.has_heap_alloc,
+  indirect_calls = dst.indirect_calls ++ src.indirect_calls,
+  local_rec_cycle = match dst.local_rec_cycle { #none -> src.local_rec_cycle, d -> d },
+  local_binding_count = dst.local_binding_count + src.local_binding_count,
+  max_loop_depth = if src.max_loop_depth > dst.max_loop_depth then src.max_loop_depth else dst.max_loop_depth,
+  annotated_local_decls = dst.annotated_local_decls ++ src.annotated_local_decls,
+};

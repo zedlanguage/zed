@@ -1,0 +1,353 @@
+//! Proof-grade model conformance checking and partial-arrow intersection checks.
+//!
+//! Mirrors: crates/zed-check/src/theories/conform.rs
+
+import check.theories.conform_topo.{carrier_args_digest, compute_law_proofs_digest};
+
+import check.theories.error.{
+  ErrDuplicateMember,
+  ErrMemberMismatch,
+  ErrMissingMember,
+  ErrUnknownBase,
+  ErrUnprovedLaw,
+  TheoryError,
+};
+
+import check.theories.expr_traits.{theory_opt_expr_eq};
+
+import check.theories.hash.{sym_str};
+
+import check.theories.model.{
+  ArrowRequirement,
+  CallerProofBoundary,
+  ConformanceReport,
+  ExpandedTheory,
+  ModelConformanceKey,
+  ModelDecl,
+  ModelErasedPred,
+  ModelLawProof,
+  ModelOpImpl,
+  TheoryEvidenceGrade,
+  TheoryId,
+  TheoryOpSpec,
+  TheoryPredicateSpec,
+  model_conformance_key_digest,
+  theory_grade_is_proof_grade,
+  theory_grade_meet,
+};
+
+import diag.text_util.{diag_int_dec};
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.subtype.{arena_is_subtype};
+
+/// Formats a [TheoryEvidenceGrade] identically to Rust `Debug`.
+local grade_debug_str(g: TheoryEvidenceGrade) -> Utf8String = match g {
+  #unknown -> "Unknown",
+  #obligated -> "Obligated",
+  #bounded -> "Bounded",
+  #assumed -> "Assumed",
+  #checkedExhaustive -> "CheckedExhaustive",
+  #proved -> "Proved",
+  #axiom -> "Axiom",
+};
+
+/// Checks carrier-level axiom validity for [model] against [theory].
+local check_carrier_axioms(
+  theory: ExpandedTheory,
+  model: ModelDecl,
+  tname: Utf8String,
+  mname: Utf8String,
+  errs: [TheoryError],
+) -> [TheoryError] = loop i {
+  initial .acc = errs;
+  while i < model.carrier_axioms.len;
+  st = model.carrier_axioms[i] else #outOfBounds -> #valid;
+  acc' = match st {
+    #valid -> acc,
+    #refuted(rf) -> {
+      suffix = if theory.has_inv_op { " (theories with `inv` forbid refuted carrier axioms)" } else { "" };
+      p1 = "carrier refutes axiom `" ++ rf.property ++ "` (witness: " ++ rf.witness;
+      detail = p1 ++ "); cannot satisfy `" ++ tname ++ "`" ++ suffix;
+      e = ErrUnprovedLaw(model: mname, theory: tname, law_name: rf.property, detail:, span: model.span);
+      acc.push(#unprovedLaw(e))
+    },
+  };
+}.acc;
+
+/// Returns `true` iff [got] satisfies [req] under [arena].
+local arrow_satisfies(arena: TypeArena, got: ArrowRequirement, req: ArrowRequirement) -> bool {
+  if got.param_types.len != req.param_types.len
+    || got.is_failure_arrow != req.is_failure_arrow
+    || !theory_opt_expr_eq(got.guard, req.guard) { false } else {
+    params_ok = loop i {
+      initial .ok = true;
+      while i < got.param_types.len && ok;
+      gp = got.param_types[i] else #outOfBounds -> TypeId(raw: 0);
+      rp = req.param_types[i] else #outOfBounds -> TypeId(raw: 0);
+      if !arena_is_subtype(arena, rp.raw, gp.raw) {
+        ok' = false;
+      };
+    }.ok;
+    params_ok && arena_is_subtype(arena, got.ret_type.raw, req.ret_type.raw)
+  }
+}
+
+/// Checks all required operations of [theory] against [model].
+local check_model_ops(
+  theory: ExpandedTheory,
+  model: ModelDecl,
+  arena: TypeArena,
+  interner: StringInterner,
+  tname: Utf8String,
+  mname: Utf8String,
+  errs: [TheoryError],
+) -> [TheoryError] {
+  def_impl = ModelOpImpl(
+    name: SymId(raw: 0),
+    arrows: [],
+    via_ufcs: false,
+    impl_digest: digest_zero(),
+    span: model.span,
+  );
+  prov_map = loop i {
+    initial .m: Map(int, ModelOpImpl) = Map();
+    while i < model.ops.len;
+    o = model.ops[i] else #outOfBounds -> def_impl;
+    m' = m.set(o.name.raw, o);
+  }.m;
+  def_req = TheoryOpSpec(name: SymId(raw: 0), arity: 0, arrows: [], referenced_ops: [], span: model.span);
+  def_ar = ArrowRequirement(param_types: [], guard: #none, ret_type: TypeId(raw: 0), is_failure_arrow: false);
+  loop i {
+    initial .acc = errs;
+    while i < theory.ops.len;
+    req: TheoryOpSpec = theory.ops[i] else #outOfBounds -> def_req;
+    oname = sym_str(interner, req.name);
+    match prov_map.get(req.name.raw) {
+      #notFound -> {
+        me = ErrMissingMember(
+          model: mname,
+          theory: tname,
+          kind: "operation",
+          member: oname,
+          span: model.span,
+        );
+        acc' = acc.push(#missingMember(me));
+      },
+      got -> {
+        acc' = loop j {
+          initial .a2 = acc;
+          while j < req.arrows.len;
+          req_arm = req.arrows[j] else #outOfBounds -> def_ar;
+          sat = loop k {
+            initial .ok = false;
+            while k < got.arrows.len && !ok;
+            ga = got.arrows[k] else #outOfBounds -> def_ar;
+            if arrow_satisfies(arena, ga, req_arm) {
+              ok' = true;
+            };
+          }.ok;
+          if !sat {
+            note = if req_arm.is_failure_arrow {
+              "required partial failure arrow is not satisfied (junk totalization rejected)"
+            } else { "required operation arrow signature is not satisfied" };
+            det = "arrow arm #" ++ diag_int_dec(j) ++ ": " ++ note;
+            mm = ErrMemberMismatch(model: mname, theory: tname, member: oname, detail: det, span: got.span);
+            a2' = a2.push(#memberMismatch(mm));
+          };
+        }.a2;
+      },
+    };
+  }.acc
+}
+
+/// Checks `@erased` predicate conformance for [model] against [theory].
+local check_model_erased_preds(
+  theory: ExpandedTheory,
+  model: ModelDecl,
+  interner: StringInterner,
+  tname: Utf8String,
+  mname: Utf8String,
+  errs: [TheoryError],
+) -> [TheoryError] {
+  def_ep = ModelErasedPred(name: SymId(raw: 0), is_pure: true, span: model.span);
+  built = loop i {
+    initial .pmap: Map(int, (bool, Span)) = Map();
+    initial .acc = errs;
+    while i < model.erased_preds.len;
+    ep = model.erased_preds[i] else #outOfBounds -> def_ep;
+    if pmap.contains(ep.name.raw) {
+      pname = sym_str(interner, ep.name);
+      det = "duplicate `@erased` predicate `" ++ pname ++ "` in model `" ++ mname ++ "`";
+      dm = ErrDuplicateMember(theory: tname, member: pname, detail: det, span: ep.span);
+      acc' = acc.push(#duplicateMember(dm));
+    };
+    pmap' = pmap.set(ep.name.raw, (ep.is_pure, ep.span));
+  };
+  def_req = TheoryPredicateSpec(
+    name: SymId(raw: 0),
+    arity: 0,
+    signature_digest: digest_zero(),
+    span: model.span,
+  );
+  loop i {
+    initial .acc = built.acc;
+    while i < theory.erased_predicates.len;
+    req = theory.erased_predicates[i] else #outOfBounds -> def_req;
+    pname = sym_str(interner, req.name);
+    match built.pmap.get(req.name.raw) {
+      #notFound -> {
+        me = ErrMissingMember(
+          model: mname,
+          theory: tname,
+          kind: "@erased predicate",
+          member: pname,
+          span: model.span,
+        );
+        acc' = acc.push(#missingMember(me));
+      },
+      entry -> if !entry[0] {
+        mm = ErrMemberMismatch(
+          model: mname,
+          theory: tname,
+          member: pname,
+          detail: "`@erased` predicate implementation must be pure",
+          span: entry[1],
+        );
+        acc' = acc.push(#memberMismatch(mm));
+      },
+    };
+  }.acc
+}
+
+/// Checks proof-grade discharge of every law in [theory] by [model].
+local check_model_laws(
+  theory: ExpandedTheory,
+  model: ModelDecl,
+  interner: StringInterner,
+  tname: Utf8String,
+  mname: Utf8String,
+  errs: [TheoryError],
+) -> (TheoryEvidenceGrade, [TheoryError]) {
+  def_lp = ModelLawProof(
+    law_name: SymId(raw: 0),
+    grade: #unknown,
+    waiver_reason: #none,
+    is_refuted: false,
+    counterexample: #none,
+    witness_digest: digest_zero(),
+    span: model.span,
+  );
+  indexed = loop i {
+    initial .pmap: Map(int, ModelLawProof) = Map();
+    initial .failed: Map(int, bool) = Map();
+    initial .acc = errs;
+    while i < model.law_proofs.len;
+    pr = model.law_proofs[i] else #outOfBounds -> def_lp;
+    lname = sym_str(interner, pr.law_name);
+    acc1: [TheoryError] = if pr.is_refuted {
+      wit = match pr.counterexample { #none -> "counterexample", s -> s };
+      det = "law refuted on model (" ++ wit ++ "); waivers cannot override refutation";
+      ul = ErrUnprovedLaw(model: mname, theory: tname, law_name: lname, detail: det, span: pr.span);
+      acc.push(#unprovedLaw(ul))
+    } else { acc };
+    f1 = if pr.is_refuted then failed.set(pr.law_name.raw, true) else failed;
+    if pmap.contains(pr.law_name.raw) {
+      det = "duplicate law proof `" ++ lname ++ "` in model `" ++ mname ++ "`";
+      dm = ErrDuplicateMember(theory: tname, member: lname, detail: det, span: pr.span);
+      acc' = acc1.push(#duplicateMember(dm));
+      failed' = f1.set(pr.law_name.raw, true);
+    } else {
+      acc' = acc1;
+      failed' = f1;
+    };
+    pmap' = pmap.set(pr.law_name.raw, pr);
+  };
+  res = loop i {
+    initial .min_g: TheoryEvidenceGrade = #proved;
+    initial .acc = indexed.acc;
+    while i < theory.laws.len;
+    match theory.laws[i] {
+      #outOfBounds -> {
+        break;
+      },
+      lw -> if !indexed.failed.contains(lw.name.raw) {
+        lname = sym_str(interner, lw.name);
+        match indexed.pmap.get(lw.name.raw) {
+          #notFound -> {
+            det = "no proof-grade discharge supplied for theory law";
+            ul = ErrUnprovedLaw(model: mname, theory: tname, law_name: lname, detail: det, span: model.span);
+            acc' = acc.push(#unprovedLaw(ul));
+          },
+          pr -> if !theory_grade_is_proof_grade(pr.grade) || pr.grade is #axiom {
+            p1 = "achieved grade `" ++ grade_debug_str(pr.grade) ++ "` is rejected (requires ";
+            det = p1 ++ "CheckedExhaustive or Proved; models may not self-assert `Axiom` per 04-04:31)";
+            ul = ErrUnprovedLaw(model: mname, theory: tname, law_name: lname, detail: det, span: pr.span);
+            acc' = acc.push(#unprovedLaw(ul));
+          } else {
+            min_g' = theory_grade_meet(min_g, pr.grade);
+          },
+        };
+      },
+    };
+  };
+  (res.min_g, res.acc)
+}
+
+/// Verifies model conformance against [theory_id] with cache lookup and update.
+check_model_conformance_impl(
+  expanded: [ExpandedTheory],
+  cache: Map(Utf8String, ConformanceReport),
+  theory_id: TheoryId,
+  model: ModelDecl,
+  arena: TypeArena,
+  interner: StringInterner,
+) -> (Map(Utf8String, ConformanceReport), #ok(ConformanceReport) | #err([TheoryError])) {
+  match expanded[theory_id.raw] {
+    #outOfBounds -> {
+      ub = ErrUnknownBase(theory: sym_str(interner, model.name), base: theory_id, span: model.span);
+      (cache, #err([#unknownBaseTheory(ub)]))
+    },
+    theory -> {
+      cache_key = ModelConformanceKey(
+        model_impl_digest: model.impl_digest,
+        theory_interface_digest: theory.interface_digest,
+        type_args_digest: carrier_args_digest(model.carrier_name, interner),
+        law_proofs_digest: compute_law_proofs_digest(model.law_proofs, interner),
+      );
+      key_dig = model_conformance_key_digest(cache_key);
+      key_hex = key_dig.to_hex;
+      match cache.get(key_hex) {
+        #notFound -> {
+          tname = sym_str(interner, theory.name);
+          mname = sym_str(interner, model.name);
+          e1 = check_carrier_axioms(theory, model, tname, mname, []);
+          e2 = check_model_ops(theory, model, arena, interner, tname, mname, e1);
+          e3 = check_model_erased_preds(theory, model, interner, tname, mname, e2);
+          lr = check_model_laws(theory, model, interner, tname, mname, e3);
+          if lr[1].len > 0 { (cache, #err(lr[1])) } else {
+            rep = ConformanceReport(
+              theory: theory_id,
+              caller_boundary: CallerProofBoundary(theory_interface_digest: theory.interface_digest),
+              model_cache_key_digest: key_dig,
+              verified_ops: theory.ops.len,
+              verified_erased_preds: theory.erased_predicates.len,
+              verified_laws: theory.laws.len,
+              min_law_grade: lr[0],
+              cache_hit: false,
+            );
+            (cache.set(key_hex, rep), #ok(rep))
+          }
+        },
+        cached -> (cache, #ok(cached with { cache_hit = true })),
+      }
+    },
+  }
+}

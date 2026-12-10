@@ -1,0 +1,120 @@
+//! Guard helpers, `FixClassification` model types, keyed-push analysis, and failure-atom checks.
+//!
+//! Mirrors: crates/zed-check/src/fix_check/guards.rs
+
+import check.descent.numeric_expr.{extract_affine_expr};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena.{ty_arena_get};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.atoms.{has_atoms};
+
+/// Information-ordered fixpoint domain kind (`design/03-01` `T-Fix`).
+type FixDomainKind = #lattice | #definedness;
+
+/// Kernel iteration order assigned to a `loop` expression (`design/03-04 §4.6`).
+type IterationOrder = #fix(FixDomainKind) | #gen;
+
+/// Structured reason explaining why a `loop` is forced onto time-ordered `gen`.
+type GenForceReason = #activeWhileStop
+  | #activeUntilStop
+  | #activeBreakStop
+  | #stepClockDependence
+  | #historyLookbackDepth(int)
+  | #nonMonotoneUpdate(SymId)
+  | #partialMapOverwriteOrDelete(SymId)
+  | #emptyLoopBody;
+
+/// Complete `fix` vs `gen` classification evidence for one `Expr::Loop`.
+struct FixClassification {
+  loop_expr: ExprId,
+  span: Span,
+  order: IterationOrder,
+  domain: FixDomainKind | #none,
+  reasons: [GenForceReason],
+  convergence_only_until: bool,
+}
+
+/// Key expression shape recognized for keyed definedness pushes `m'[k] <- v`.
+type PushKeyForm = #constInt(int) | #varKey(SymId) | #dynamicKey;
+
+/// Unwraps a zero-statement `{ tail }` block expression iteratively.
+unwrap_single_expr_block(ast: AstArena, eid: ExprId) -> ExprId = loop {
+  initial .cur = eid;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #block(b) -> if b.stmts.len == 0 {
+      match b.tail {
+        #none -> {
+          done' = true;
+        },
+        t -> {
+          cur' = t;
+        },
+      }
+    } else {
+      done' = true;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Returns `true` iff [ty] in [arena] is a partial map/morphism carrier.
+is_map_type(arena: TypeArena, ty: TypeId) -> bool = match ty_arena_get(arena, ty) {
+  #morphism(_, _, _, _) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [eid] may synthesize loose failure atoms (forbidden in `fix` steps).
+expr_yields_loose_failure_atoms(arena: TypeArena, expr_types: Map(int, TypeId), eid: ExprId) -> bool {
+  match expr_types.get(eid) { #notFound -> false, ty -> has_atoms(arena, ty) }
+}
+
+/// Parses an absence guard (`!(k in m)` or `k not in m` or `!m.contains(k)`), returning
+/// `(map_sym, key_expr)`.
+parse_membership_guard(ast: AstArena, it: StringInterner, cond: ExprId) -> (SymId, ExprId) | #none {
+  match arena_expr(ast, cond) {
+    #binary(b) -> if b.op is #notIn {
+      match arena_expr(ast, b.rhs) { #name(ms) -> (ms, b.lhs), _ -> #none }
+    } else { #none },
+    #unary(u) -> if u.op is #not {
+      match arena_expr(ast, u.operand) {
+        #binary(b) -> if b.op is #in {
+          match arena_expr(ast, b.rhs) { #name(ms) -> (ms, b.lhs), _ -> #none }
+        } else { #none },
+        #methodCall(mc) -> if match interner_resolve(it, mc.method) { "contains" -> true, _ -> false } {
+          match arena_expr(ast, mc.receiver) {
+            #name(ms) -> match mc.args[0] {
+              #outOfBounds -> #none,
+              a0 -> match a0.value { #none -> #none, ke -> (ms, ke) },
+            },
+            _ -> #none,
+          }
+        } else { #none },
+        _ -> #none,
+      }
+    } else { #none },
+    _ -> #none,
+  }
+}
+
+/// Classifies a keyed push `m'[k] <- v` key expression into a [PushKeyForm].
+classify_keyed_push(ast: AstArena, it: StringInterner, key_expr: ExprId) -> PushKeyForm {
+  match extract_affine_expr(ast, it, key_expr) {
+    #const(c) -> #constInt(c),
+    #varOffset(v) -> if v.offset == 0 then #varKey(v.var) else #dynamicKey,
+    _ -> #dynamicKey,
+  }
+}
