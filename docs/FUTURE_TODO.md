@@ -52,9 +52,10 @@ Reference: [`h5i-dev/NoCompiler`](https://github.com/h5i-dev/NoCompiler) (see [`
    - Follow `nocompiler-asm/src/x86.rs`'s rule in `zed/backend/native_x64.zed` and `zed/backend/native_arm64.zed`: compute REX (`W/R/X/B`), VEX/EVEX, ModRM, and SIB prefixes algorithmically from operand width and register numbers (never error-prone per-opcode REX tables), enforce canonical shortest round-trippable encodings (`decode(encode(i)) == i`), and test every encoded word plus every single-bit flip against `llvm-mc` and QEMU.
 5. **Opaque deterministic footprint (`unmodeledStep`) for complex register-only instructions:**
    - Model complex register-only instructions outside the verified kernel (e.g., FP/FMA/AVX-512/NEON instructions) as a deterministic black-box step whose *footprint* (zero memory accesses, fixed `pc += len`, no fault) is exact, allowing immediate formal verification of integer/memory/RC/control-flow lowering without blocking on full SIMD/FP ISA formalization.
-6. **1-bit `@cryptosafe` constant-time trace extension on `MOp` + dual proof mode (`native_decide` vs `--kernel-only`):**
+6. **1-bit `@cryptosafe` constant-time trace extension on `MOp` + dual proof mode (`native_decide` vs `--kernel-only`) + standalone zero-compiler-dep binary verifier (`aver-cert` ABC pattern):**
    - Extend `MOp`'s `access` + `branch` trace with a 1-bit `#secret` independence check (PC- and address-independence plus DOIT/DIT/`Zkt` instruction whitelist) to close the gap `NoCompiler` leaves for constant-time code.
    - Pair fast compiled checks for development with strict kernel-only Lean reduction (`propext`, `Classical.choice`, `Quot.sound` only; banning `sorryAx` and `@[implemented_by]`/`@[extern]` inside checkers) alongside Zed's `lean --trust=0` and `zed.proof.v2 --replay-only`.
+   - Ship the binary certificate verifier as an independently versioned standalone crate/binary with **zero dependency** on compiler/runtime crates that hashes and decodes the supplied `.wasm`/ELF bytes directly and supports optional multi-kernel replay (`leanchecker --fresh` / `lean4lean` / `nanoda`, following Aver's `aver-cert` ABC pattern).
 
 ### 2.1 x86-64 Real-Hardware Microarchitecture Tiers & ISA Gating (from Daniel Lemire)
 
