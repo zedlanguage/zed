@@ -1,0 +1,201 @@
+//! Offline diagnostic rule catalog (part 9: rules 344–383). Mirrors:
+//! crates/zed-diag/src/diag_catalog_part9.rs 1-to-1 with zero skipped rules and exact byte-for-byte text
+//! parity across every field.
+
+import diag.diag_catalog_decode.{decode_rule_blob};
+
+import diag.diag_catalog_types.{RuleExplain};
+
+/// Encoded catalog rows `E_UNIT_LOSSY_INT_SCALE` through `E_WHERE_FORWARD_REF` (11 rules).
+///
+/// ## Returns
+/// Newline-delimited tab-separated catalog shard chunk.
+local blob_part9_c1() -> Utf8String = "E_UNIT_LOSSY_INT_SCALE\tNon-integral unit scaling factor"
+  ++ " on `int` carrier\tE\tConverting or rescaling an `int` physical quantity by a non-integer factor ("
+  ++ "such as `cm` to `m` or `\u{00b0}C` to `\u{00b0}F`) would silently truncate.\tdesign/04-type-system"
+  ++ "-and-verification/04-facets-units-and-security.md \u{00a7}4.10\t(5 with units(\"cm\")).to(\"m\")\t"
+  ++ "Cast to exact `rat` first: `rat(5 with units(\"cm\")).to(\"m\")`.\tB\nE_UNIT_MISMATCH\tIncompatibl"
+  ++ "e physical units in operation\tE\tOperands carry incompatible physical dimensions, angle kinds, po"
+  ++ "int offsets, or logarithmic bases.\tdesign/04-type-system-and-verification/04-facets-units-and-sec"
+  ++ "urity.md \u{00a7}4.1\t(1.0 with units(\"m\")) + (2.0 with units(\"s\"))\tAlign dimensions or conve"
+  ++ "rt compatible units with `.to(...)`.\tL\nE_UNIT_POLYMORPHIC_ERROR\tPolymorphic unit unification or"
+  ++ " instantiation failure\tE\tDimension polymorphism could not unify inconsistent unit constraints ac"
+  ++ "ross a polymorphic function call.\tdesign/04-type-system-and-verification/04-facets-units-and-secu"
+  ++ "rity.md \u{00a7}4.1\tsame_unit(1.0 with units(\"m\"), 2.0 with units(\"s\"))\tPass arguments with "
+  ++ "unifying dimensions or convert explicitly with `.to(...)`.\tL\nE_UNIT_RESCALE_REJECTED\tImplicit a"
+  ++ "rgument unit rescaling rejected\tE\tImplicit argument rescaling applies only to exact lossless lin"
+  ++ "ear ratios; non-linear or lossy rescaling requires explicit `.to(...)`.\tdesign/04-type-system-and"
+  ++ "-verification/04-facets-units-and-security.md \u{00a7}4.7\tPassing an `int` in `mm` to a parameter"
+  ++ " expecting `int` in `m`.\tConvert explicitly via `rat(x).to(\"m\")` or match the parameter unit.\t"
+  ++ "B\nE_UNIT_USER_FACET_LAW\tUser unit facet violated law, kind-ceiling, or read-stage rule\tE\tA cus"
+  ++ "tom `UnitDef` or user unit facet violated dimensional linearity, kind constraints, or compile-time"
+  ++ " constancy.\tdesign/04-type-system-and-verification/04-facets-units-and-security.md \u{00a7}2.2\tN"
+  ++ "on-constant runtime factor in a `UnitDef` declaration.\tDefine `UnitDef` scaling factors as positi"
+  ++ "ve compile-time constants.\tA\nE_UNKNOWN_DIAG_CODE\tUnknown diagnostic rule code queried\tE\tThe d"
+  ++ "iagnostic rule identifier passed to `zedc explain` does not exist in the permanent catalog.\tdesig"
+  ++ "n/04-type-system-and-verification/07-diagnostics-and-repairs.md \u{00a7}7\tzedc explain E_NONEXIST"
+  ++ "ENT_SENTINEL\tRun `zedc explain list` to inspect all permanent diagnostic codes.\tB\nE_UNPROVED_KE"
+  ++ "Y_ORDER\t`sliceByKey` called without a statically proved compatible key order\tE\tRange-slicing a "
+  ++ "sequence by key requires a statically tracked compatible `order(...)` relation.\tdesign/03-core-ca"
+  ++ "lculus-and-semantics/03-collections-and-remapping.md \u{00a7}3.3\tunsorted_seq.sliceByKey(10..=20)"
+  ++ "\tSort first (`xs.sort(asc k).sliceByKey(10..=20)`) or attach a verified `order` facet.\tL\nE_VACU"
+  ++ "OUS_PRECONDITION\tContract precondition is statically unsatisfiable (vacuous)\tE\tContradictory bo"
+  ++ "unds on a contract or `@ensure` precondition have zero satisfying inputs, making the contract vacu"
+  ++ "ously true.\tdesign/04-type-system-and-verification/06-contracts-and-proofs.md \u{00a7}1.1\tPrecon"
+  ++ "dition requiring both `x > 10` and `x < 5`.\tRelax contradictory constraints so at least one concr"
+  ++ "ete witness satisfies the premise.\tA\nE_VALUE_CYCLE\tCyclic static Tier-1 value-declaration depen"
+  ++ "dency\tE\tTop-level or block-local non-function value bindings depend cyclically on one another (D"
+  ++ "DG Tier 1 forbids value cycles).\tdesign/06-tooling-and-architecture/04-consistency-and-invariants"
+  ++ ".md \u{00a7}4.3\ta = b + 1; b = a + 1;\tBreak the dependency cycle or model iterative transitions "
+  ++ "with `loop` generations.\tL\nE_WHERE_ALWAYS_FAILING\t`x.refine(p)` predicate is statically refuted"
+  ++ " for all inputs\tE\tThe refinement predicate in `.refine(p)` can never hold for any value in `x`'s"
+  ++ " domain.\tdesign/04-type-system-and-verification/02-domains-and-solvers.md \u{00a7}1.2\t(x: int[0."
+  ++ ".=5]).refine(v -> v > 10)\tFix the contradictory domain bound or refinement predicate.\tL\nE_WHERE"
+  ++ "_FORWARD_REF\tForward reference inside `where` refinement list\tE\tA `where` refinement on a param"
+  ++ "eter, struct field, or interface member may reference only earlier parameters or fields.\tdesign/0"
+  ++ "4-type-system-and-verification/02-domains-and-solvers.md \u{00a7}1.2\tf(a: int where a < b, b: int"
+  ++ ") -> int = a;\tf(a: int, b: int where a < b) -> int = a;\tB\n";
+
+/// Encoded catalog rows `E_WHERE_INVALID_PREDICATE` through `R_OPT_RETAINED_PORT` (11 rules).
+///
+/// ## Returns
+/// Newline-delimited tab-separated catalog shard chunk.
+local blob_part9_c2() -> Utf8String = "E_WHERE_INVALID_PREDICATE\tInvalid `where` refinement pr"
+  ++ "edicate\tE\tA `where` refinement predicate is non-boolean, impure, or uses an invalid divisor/modu"
+  ++ "lus.\tdesign/04-type-system-and-verification/02-domains-and-solvers.md \u{00a7}1.2\tx: int where x"
+  ++ " mod 0 == 0\tx: int where x mod 2 == 0\tL\nE_WHERE_REFINEMENT_UNPROVED\tRefined subtype predicate "
+  ++ "could not be statically proved\tE\tThe argument's domain constraints do not entail the target `whe"
+  ++ "re` refinement predicate.\tdesign/04-type-system-and-verification/02-domains-and-solvers.md "
+  ++ "\u{00a7}1.2\tPassing arbitrary `x: int` to `f(x: int where x mod 2 == 0)`.\tGuard with `if x mod 2"
+  ++ " == 0 { f(x) } else { ... }` or call `x.refine(v -> v mod 2 == 0)`.\tL\nR_OPT_BILINEAR\tOpt-in rem"
+  ++ "ark: bilinear loop/kernel fusion outcome\tR\tReports whether a bilinear reduction or kernel matche"
+  ++ "d specialized fusion lowering (advisory remark only).\tdesign/05-compilation-and-runtime/03-optimi"
+  ++ "zation-and-certs.md \u{00a7}4.1\tEnabled via `--remarks=all` or `--remarks=opt`.\tInspect the rema"
+  ++ "rk detail to verify whether bilinear fusion fired.\tB\nR_OPT_BOUNDS\tOpt-in remark: proof-driven b"
+  ++ "ounds-check elimination\tR\tReports how many array or slice bounds checks were statically discharg"
+  ++ "ed via domain proofs (advisory remark only).\tdesign/05-compilation-and-runtime/04-codegen-and-tar"
+  ++ "gets.md \u{00a7}1.2\tEnabled via `--remarks=all` or `--remarks=opt`.\tRefine index intervals (`int"
+  ++ "[0..<n]`) to discharge remaining bounds traps.\tB\nR_OPT_CONTIFY\tOpt-in remark: tail-lambda conti"
+  ++ "fication outcome\tR\tReports local tail-position lambdas contified into direct jumps without closu"
+  ++ "re allocation (advisory remark only).\tdesign/05-compilation-and-runtime/01-zir-and-memory.md "
+  ++ "\u{00a7}1.10\tEnabled via `--remarks=all` or `--remarks=opt`.\tKeep helper lambdas in tail positio"
+  ++ "n to enable zero-allocation contification.\tB\nR_OPT_PAR_FORK\tOpt-in remark: static operand-level"
+  ++ " fork-join planning\tR\tReports pure sub-DAG operand fork points admitted or coarsened by the stat"
+  ++ "ic parallel planner (advisory remark only).\tdesign/05-compilation-and-runtime/05-runtime-and-para"
+  ++ "llelism.md \u{00a7}3.5\tEnabled via `--remarks=all` or `--remarks=opt`.\tKeep independent sub-expr"
+  ++ "essions pure to enable automatic fork-join scheduling.\tB\nR_OPT_PLACEMENT\tOpt-in remark: determi"
+  ++ "nistic polynomial placement summary\tR\tReports the compiler's static placement and target-schedul"
+  ++ "e classification for a function (advisory remark only).\tdesign/05-compilation-and-runtime/05-runt"
+  ++ "ime-and-parallelism.md \u{00a7}3.1\tEnabled via `--remarks=all` or `--remarks=opt`.\tInspect place"
+  ++ "ment metadata to verify expected CPU/SIMD/GPU scheduling.\tB\nR_OPT_REACTIVE_HOIST\tOpt-in remark:"
+  ++ " trap-safe `InitOnce`/loop-invariant hoisting\tR\tReports invariant ZIR subgraphs safely hoisted o"
+  ++ "ut of reactive waves or loops (advisory remark only).\tdesign/05-compilation-and-runtime/07-reacti"
+  ++ "vity-and-staging-theory.md \u{00a7}5\tEnabled via `--remarks=all` or `--remarks=opt`.\tEnsure inva"
+  ++ "riant subexpressions are pure or proved `t_min >= 1` for unguarded hoisting.\tB\nR_OPT_REACTIVE_ST"
+  ++ "AGE\tOpt-in remark: five-tier `ChangeStratum` reactive staging plan\tR\tReports `ChangeStratum` cl"
+  ++ "assifications (`Static`, `InitOnce`, `LoopInvariant`, `WaveReactive`, `Dynamic`) for reactive node"
+  ++ "s.\tdesign/05-compilation-and-runtime/07-reactivity-and-staging-theory.md \u{00a7}2\tEnabled via `"
+  ++ "--remarks=all` or `--remarks=opt`.\tInspect stratum classifications to confirm hot wave expression"
+  ++ "s stay minimal.\tB\nR_OPT_REC_FUSE\tOpt-in remark: recursive fold/map fusion outcome\tR\tReports f"
+  ++ "used recursive `.map`/`.fold` pipelines eliminating intermediate heap structures (advisory remark "
+  ++ "only).\tdesign/05-compilation-and-runtime/03-optimization-and-certs.md \u{00a7}4.1\tEnabled via `-"
+  ++ "-remarks=all` or `--remarks=opt`.\tChain `.map` directly into `.fold` to deforest intermediate nod"
+  ++ "es.\tB\nR_OPT_RETAINED_PORT\tOpt-in remark: retained-mode cross-port staging outcome\tR\tReports p"
+  ++ "ort bindings admitted to retained handle-table patching vs. immediate mode (advisory remark only)."
+  ++ "\tdesign/05-compilation-and-runtime/07-reactivity-and-staging-theory.md \u{00a7}8.1\tEnabled via `"
+  ++ "--remarks=all` or `--remarks=opt`.\tKeep retained port handles clean and bounded for zero-allocati"
+  ++ "on warm waves.\tB\n";
+
+/// Encoded catalog rows `R_OPT_REUSE` through `W_INEXACT_ROUNDED_EQ` (11 rules).
+///
+/// ## Returns
+/// Newline-delimited tab-separated catalog shard chunk.
+local blob_part9_c3() -> Utf8String = "R_OPT_REUSE\tOpt-in remark: Perceus `RC=1` in-place reus"
+  ++ "e analysis\tR\tReports Perceus static/dynamic `TryReuse` hits and allocation sites eligible for in"
+  ++ "-place update (advisory remark only).\tdesign/05-compilation-and-runtime/01-zir-and-memory.md "
+  ++ "\u{00a7}2.4\tEnabled via `--remarks=reuse` or `--remarks=all`.\tAvoid aliasing collections in erro"
+  ++ "r fallbacks (`else #outOfBounds -> []`) so `RC=1` reuse fires.\tB\nR_OPT_TAILCALL\tOpt-in remark: "
+  ++ "tail-call elimination outcome\tR\tReports self- and mutual-tail-calls lowered into constant-stack "
+  ++ "loops or sibling tail jumps (advisory remark only).\tdesign/04-type-system-and-verification/07-dia"
+  ++ "gnostics-and-repairs.md \u{00a7}1.1\tEnabled via `--remarks=tailcall` or `--remarks=all`.\tPlace r"
+  ++ "ecursive calls in direct tail position for `O(1)` stack space.\tB\nR_OPT_TRMC\tOpt-in remark: tail"
+  ++ "-recursion-modulo-cons optimization\tR\tReports constructors rewritten via tail-recursion-modulo-c"
+  ++ "ons into constant-stack loops (advisory remark only).\tdesign/05-compilation-and-runtime/03-optimi"
+  ++ "zation-and-certs.md \u{00a7}4.1\tEnabled via `--remarks=all` or `--remarks=opt`.\tStructure recurs"
+  ++ "ive list/tree builders with a single trailing recursive constructor field.\tB\nR_OPT_VECTORIZE\tOp"
+  ++ "t-in remark: SIMD auto-vectorization and predicated-tail lowering\tR\tReports loops lowered into S"
+  ++ "IMD lanes with masked tails or explains why vectorization was skipped (advisory remark only).\tdes"
+  ++ "ign/05-compilation-and-runtime/03-optimization-and-certs.md \u{00a7}6.4\tEnabled via `--remarks=al"
+  ++ "l` or `--remarks=opt`.\tKeep inner numeric loops contiguous, pure, and free of loop-carried depend"
+  ++ "encies.\tB\nW_APPROX_BUDGET_UNVERIFIED\tDeclaration-level `@approx` budget could not be lowered st"
+  ++ "atically\tW\tAdvisory warning emitted when an `@approx` annotation could not be lowered into the s"
+  ++ "ymbolic error verifier in non-strict mode.\tdesign/04-type-system-and-verification/05-numerics-and"
+  ++ "-approx.md \u{00a7}4.1\t@approx(absErr: 1e-4) on a non-analytic helper function.\tRestrict `@appro"
+  ++ "x` to verifiable analytic kernels or narrow input domains.\tP\nW_APPROX_PREFER_UNSATISFIABLE\t`@ap"
+  ++ "prox` `prefer:` format cannot satisfy tolerance; fell back to strict carrier\tW\tThe requested `pr"
+  ++ "efer:` format exceeded the stated error bound, so the compiler preserved soundness by retaining th"
+  ++ "e wider carrier.\tdesign/04-type-system-and-verification/05-numerics-and-approx.md \u{00a7}4.1\t@a"
+  ++ "pprox(absErr: 1e-8, prefer: #f16) f(x: f64[0.0..=1.0]) -> f64 = sin(x);\tWiden the tolerance or se"
+  ++ "lect a wider `prefer:` format (`#f32`).\tP\nW_DEPRECATED\tReference to `@deprecated` declaration\t"
+  ++ "W\tCalling or referencing a `@deprecated(use: replacement)` item emits an advisory warning paired "
+  ++ "with a behavior-preserving migration repair.\tdesign/04-type-system-and-verification/07-diagnostic"
+  ++ "s-and-repairs.md \u{00a7}1.1\tCalling `old_fn(x)` when `@deprecated(use: new_fn)` is attached.\tMi"
+  ++ "grate to `new_fn(x)` (or apply `zedc check --fix-plan`).\tB\nW_EQUIV_MISSING_INPUTS\t`@equivalent`"
+  ++ " switch omits `inputs:` differential generator\tW\tIn non-strict mode, `@equivalent` without an `i"
+  ++ "nputs:` generator warns that runtime crossover verification is unconfigured.\tdesign/04-type-syste"
+  ++ "m-and-verification/06-contracts-and-proofs.md \u{00a7}6.2\t@equivalent if n < 32 { small(xs) } els"
+  ++ "e { big(xs) }\tAttach `inputs: gen_xs` or supply a formal equivalence proof.\tL\nW_INEXACT_EQ\tExa"
+  ++ "ct `==`/`!=` comparison on an inexact floating-point value\tW\tComparing values carrying `inexact`"
+  ++ ", `#approx`, or `#quantized` with `==` or `!=` is fragile under rounding drift.\tdesign/04-type-sy"
+  ++ "stem-and-verification/05-numerics-and-approx.md \u{00a7}3.2\t(0.1 + 0.2) == 0.3\tUse exact `rat` o"
+  ++ "r an explicit tolerance (`abs(a - b) <= tol`).\tL\nW_INEXACT_MAP_KEY\tInexact floating-point value"
+  ++ " used as collection key\tW\tKeying a `Map` or `Set` by a rounded or approximate floating-point val"
+  ++ "ue can split logically equal keys.\tdesign/04-type-system-and-verification/05-numerics-and-approx."
+  ++ "md \u{00a7}3.2\tMap((0.1 + 0.2, 1))\tKey collections by exact `int`, `rat`, or quantized integer b"
+  ++ "uckets.\tL\nW_INEXACT_ROUNDED_EQ\tExact equality on a rounded inexact expression\tW\tUpstream floa"
+  ++ "ting-point rounding can push a value across a halfway tie before `round(...) == k`.\tdesign/04-typ"
+  ++ "e-system-and-verification/05-numerics-and-approx.md \u{00a7}3.2\tround(x * 100.0) == 3\tCompute th"
+  ++ "e scaled value in exact `rat` before rounding or comparing.\tL\n";
+
+/// Encoded catalog rows `W_OBLIGATION_WAIVER` through `E_USER_GRAMMAR_INVALID` (7 rules).
+///
+/// ## Returns
+/// Newline-delimited tab-separated catalog shard chunk.
+local blob_part9_c4() -> Utf8String = "W_OBLIGATION_WAIVER\tUnchecked `@assume` trust waiver ac"
+  ++ "tive\tW\tAn `@assume(reason: \"...\")` discharges an obligation without proof (advisory warning in"
+  ++ " default mode, rejected under `--strict`).\tdesign/04-type-system-and-verification/06-contracts-an"
+  ++ "d-proofs.md \u{00a7}2.2\t@assume(reason: \"trusted\") p\tReplace `@assume` with a verified `proof "
+  ++ "{ ... }` or runtime refinement guard.\tW\nW_UNACCOUNTED_CHECK\tBinary contains runtime trap check "
+  ++ "with no matching unproved obligation\tW\tProof reconciliation detected a redundant or orphaned run"
+  ++ "time check that has no matching open obligation.\tdesign/04-type-system-and-verification/06-contra"
+  ++ "cts-and-proofs.md \u{00a7}4\tStale lowering retaining a bounds check already proved discharged.\tR"
+  ++ "econcile ZIR obligations against lowered traps and prune redundant checks.\tB\nE_EOP_NON_IDEMPOTEN"
+  ++ "T_COMBINATOR\tEOP retry/repeat/hedge combinator invoked on non-idempotent external write\tE\tEffec"
+  ++ "t-oriented retry, repeat, or hedge combinators require operations proved pure or `idempotentWrite "
+  ++ "== true`.\tdesign/05-compilation-and-runtime/09-perceus-resources-and-idempotency.md \u{00a7}4\tre"
+  ++ "try(schedule, () -> ledger.debit(id, amt))\tMark an idempotent port operation `@idempotent` or sup"
+  ++ "ply an explicit idempotency key.\tL\nE_ORIGIN_OPAQUE\tOpaque `Origin` token compared or matched di"
+  ++ "rectly\tE\tSequence `Origin` tokens preserve element provenance without exposing raw addresses to "
+  ++ "`==`, ordering, or `match`.\tdesign/03-core-calculus-and-semantics/03-collections-and-remapping.md"
+  ++ " \u{00a7}3.3\tif o1 == o2 { ... }\tKey collections by explicit semantic IDs or compare sequence in"
+  ++ "dices instead of `Origin`.\tL\nE_RT_COMPILE_REFUSED\tRuntime `compile` specialization refused\tE\t"
+  ++ "Dynamic `compile` failed pre-splice verification, capability containment, or work/memory budget li"
+  ++ "mits.\tdesign/05-compilation-and-runtime/08-inverse-futamura-and-live-evolution.md \u{00a7}1\tcomp"
+  ++ "ile(unverified_zir, workLimit: 0)\tGrant `EvalCap` and supply verified pure ZIR within the configu"
+  ++ "red work and memory limits.\tL\nE_SYM_FLOAT_LAWS\tSymbolic algebraic simplification requested on s"
+  ++ "trict IEEE float without opt-in\tE\tStrict IEEE 754 floating-point arithmetic is non-associative a"
+  ++ "nd forbids silent real-field algebraic rewrites.\tdesign/04-type-system-and-verification/05-numeri"
+  ++ "cs-and-approx.md \u{00a7}3.2\tsimplify(((x: f64) -> (x + 1.0) - 1.0)::zir)\tUse exact `rat` / `int"
+  ++ "` or explicitly opt into `@approx` error-bounded simplification.\tP\nE_USER_GRAMMAR_INVALID\tInval"
+  ++ "id or non-bijective user `grammar` declaration\tE\tA struct `grammar` failed static PEG well-forme"
+  ++ "dness, emission-disjointness, or round-trip bijectivity checks.\tdesign/02-lexical-and-syntax/02-g"
+  ++ "rammar-and-surface.md \u{00a7}1\tstruct Bad grammar { a: int b: int }\tSeparate adjacent fields wi"
+  ++ "th unambiguous literal delimiters so `parse(v.serialize) == v`.\tL\n";
+
+/// Returns all 40 offline `RuleExplain` entries in catalog part 9.
+///
+/// ## Returns
+/// 40-element array of `RuleExplain` records.
+rules_part9() -> [RuleExplain] = decode_rule_blob(
+  blob_part9_c1() ++ blob_part9_c2() ++ blob_part9_c3() ++ blob_part9_c4(),
+);

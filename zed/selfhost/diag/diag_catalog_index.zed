@@ -1,0 +1,332 @@
+//! Zero-allocation `O(1)` open-addressed ASCII-case-insensitive diagnostic code index (`RuleIndex`).
+//!
+//! Mirrors `crates/zed-diag/src/diag_catalog.rs::RuleIndex` and its open-addressed lookup table 1-to-1. All
+//! lookup helpers operate purely on raw byte reads and inline 64-bit integer arithmetic via tail-call
+//! eliminated descent so `rule_index_get` performs strictly zero heap allocations.
+
+import diag.diag_catalog_types.{RuleExplain};
+
+import diag.text_util.{is_unicode_whitespace};
+
+/// Open-addressed power-of-2 index over an arbitrary array of diagnostic rule codes.
+///
+/// Mirrors `crates/zed-diag/src/diag_catalog.rs::RuleIndex`: `slots` has power-of-2 capacity
+/// `>= max(2 * codes.len, 8)`, storing `0` for empty buckets and `idx + 1` for occupied entries.
+///
+/// ## Fields
+/// - [codes]: Indexed diagnostic rule codes.
+/// - [slots]: Power-of-2 open-addressed linear-probing table (`0` = empty, `idx + 1` = occupied).
+/// - [mask]: Bitmask `slots.len - 1` for fast bucket wraparound.
+struct RuleIndex { codes: [Utf8String], slots: [int], mask: int }
+
+/// Computes the UTF-8 byte width (`1..=3`) of the scalar at [pos] in [s] iff it is Unicode `White_Space`,
+/// returning `0` otherwise with zero heap allocations.
+///
+/// ## Params
+/// - [s]: Valid UTF-8 string.
+/// - [pos]: Valid UTF-8 character boundary byte offset.
+///
+/// ## Returns
+/// Byte width `1..=3` when Unicode whitespace, else `0`.
+local utf8_ws_width_at(s: Utf8String, pos: int) -> int {
+  b0 = s.byte_at(pos) else #outOfBounds -> 0;
+  if b0 < 128 { if b0 == 32 || b0 >= 9 && b0 <= 13 then 1 else 0 } else if b0 < 224 {
+    b1 = s.byte_at(pos + 1) else #outOfBounds -> 128;
+    cp = bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63));
+    if is_unicode_whitespace(cp) then 2 else 0
+  } else if b0 < 240 {
+    b1 = s.byte_at(pos + 1) else #outOfBounds -> 128;
+    b2 = s.byte_at(pos + 2) else #outOfBounds -> 128;
+    cp = bitOr(shl(bitAnd(b0, 15), 12), bitOr(shl(bitAnd(b1, 63), 6), bitAnd(b2, 63)));
+    if is_unicode_whitespace(cp) then 3 else 0
+  } else { 0 }
+}
+
+/// Tail-recursively advances [pos] past leading Unicode whitespace in [s] without allocating.
+///
+/// ## Params
+/// - [s]: Input UTF-8 string.
+/// - [pos]: Current byte offset.
+/// - [n]: Byte length of [s].
+/// - [rem]: Structurally descending step bound.
+///
+/// ## Returns
+/// First non-whitespace byte offset in `[0, n]`.
+local trim_start_step(s: Utf8String, pos: int, n: int, rem: int) -> int {
+  if rem <= 0 || pos >= n { pos } else {
+    w = utf8_ws_width_at(s, pos);
+    if w == 0 then pos else trim_start_step(s, pos + w, n, rem - 1)
+  }
+}
+
+/// Tail-recursively walks backward across at most 3 UTF-8 continuation bytes to find a scalar's lead byte.
+///
+/// ## Params
+/// - [s]: Input UTF-8 string.
+/// - [p]: Current candidate byte offset.
+/// - [start]: Lower bound byte offset.
+/// - [rem]: Structurally descending step bound (`0..=3`).
+///
+/// ## Returns
+/// Lead byte offset of the UTF-8 scalar covering [p].
+local find_char_start(s: Utf8String, p: int, start: int, rem: int) -> int {
+  if rem <= 0 || p <= start { p } else {
+    b = s.byte_at(p) else #outOfBounds -> 0;
+    if bitAnd(b, 192) == 128 then find_char_start(s, p - 1, start, rem - 1) else p
+  }
+}
+
+/// Tail-recursively retreats [end] past trailing Unicode whitespace in [s] without allocating.
+///
+/// ## Params
+/// - [s]: Input UTF-8 string.
+/// - [start]: Trimmed leading byte offset.
+/// - [end]: Current exclusive trailing byte offset.
+/// - [rem]: Structurally descending step bound.
+///
+/// ## Returns
+/// Exclusive end byte offset after stripping trailing Unicode whitespace.
+local trim_end_step(s: Utf8String, start: int, end: int, rem: int) -> int {
+  if rem <= 0 || end <= start { end } else {
+    b_last = s.byte_at(end - 1) else #outOfBounds -> 0;
+    if b_last < 128 {
+      if b_last == 32 || b_last >= 9 && b_last <= 13 then trim_end_step(s, start, end - 1, rem - 1) else end
+    } else {
+      prev = find_char_start(s, end - 1, start, 3);
+      w = utf8_ws_width_at(s, prev);
+      if w > 0 then trim_end_step(s, start, prev, rem - 1) else end
+    }
+  }
+}
+
+/// Tail-recursively hashes `s[pos .. pos + rem]` with inline ASCII uppercasing into a 31-bit avalanche hash.
+///
+/// All intermediate products remain strictly below `2^61 < i64::MAX`, guaranteeing zero `BigInt` allocations.
+///
+/// ## Params
+/// - [s]: Input UTF-8 string.
+/// - [pos]: Current byte offset.
+/// - [rem]: Remaining byte count.
+/// - [h]: Running 31-bit FNV-1a accumulator.
+///
+/// ## Returns
+/// Finalized 31-bit hash in `0..=2147483647`.
+local hash_ascii_upper_step(s: Utf8String, pos: int, rem: int, h: int) -> int = if rem <= 0 {
+  h1 = bitXor(h, shr(h, 15));
+  h2 = bitAnd(h1 * 739982445, 2147483647);
+  bitXor(h2, shr(h2, 12))
+} else {
+  raw = s.byte_at(pos) else #outOfBounds -> 0;
+  b = if raw >= 97 && raw <= 122 then raw - 32 else raw;
+  next_h = bitAnd(bitXor(h, b) * 16777619, 2147483647);
+  hash_ascii_upper_step(s, pos + 1, rem - 1, next_h)
+};
+
+/// Compares `a[0 .. rem]` against `b[b_off .. b_off + rem]` ASCII-case-insensitively with zero allocations.
+///
+/// ## Params
+/// - [a]: Indexed code string.
+/// - [b]: Query string.
+/// - [b_off]: Starting byte offset inside [b].
+/// - [pos]: Current byte index (`0 <= pos <= rem`).
+/// - [rem]: Remaining bytes to compare.
+///
+/// ## Returns
+/// `true` iff both byte ranges are ASCII-case-insensitively equal.
+local eq_ascii_upper_step(a: Utf8String, b: Utf8String, b_off: int, pos: int, rem: int) -> bool {
+  if rem <= 0 { true } else {
+    ba_raw = a.byte_at(pos) else #outOfBounds -> 0;
+    bb_raw = b.byte_at(b_off + pos) else #outOfBounds -> 0;
+    ba = if ba_raw >= 97 && ba_raw <= 122 then ba_raw - 32 else ba_raw;
+    bb = if bb_raw >= 97 && bb_raw <= 122 then bb_raw - 32 else bb_raw;
+    if ba != bb then false else eq_ascii_upper_step(a, b, b_off, pos + 1, rem - 1)
+  }
+}
+
+/// Tail-recursively probes [slots] for trimmed slice `query[q_start .. q_start + q_len]`.
+///
+/// ## Params
+/// - [codes]: Indexed code strings.
+/// - [slots]: Open-addressed slot array (`0` = empty, `idx + 1` = occupied).
+/// - [mask]: Bucket mask (`slots.len - 1`).
+/// - [query]: Full query string.
+/// - [q_start]: Trimmed start byte offset inside [query].
+/// - [q_len]: Trimmed byte length.
+/// - [slot]: Current bucket index.
+/// - [rem]: Remaining probe steps.
+///
+/// ## Returns
+/// Zero-based index into [codes], or `#notFound` when absent.
+local probe_slot(
+  codes: [Utf8String],
+  slots: [int],
+  mask: int,
+  query: Utf8String,
+  q_start: int,
+  q_len: int,
+  slot: int,
+  rem: int,
+) -> int | #notFound = if rem <= 0 { #notFound } else {
+  entry_plus = slots[slot] else #outOfBounds -> 0;
+  if entry_plus <= 0 { #notFound } else {
+    idx = entry_plus - 1;
+    cand = codes[idx] else #outOfBounds -> "";
+    if cand.byte_len == q_len && eq_ascii_upper_step(cand, query, q_start, 0, q_len) { idx } else {
+      probe_slot(codes, slots, mask, query, q_start, q_len, bitAnd(slot + 1, mask), rem - 1)
+    }
+  }
+};
+
+/// Updates `xs[idx]` in place while keeping Perceus `RC=1` (bounds-checked before `.set`).
+///
+/// ## Params
+/// - [xs]: Owned slot array.
+/// - [idx]: Target slot index.
+/// - [val]: Stored value (`code_idx + 1`).
+///
+/// ## Returns
+/// Updated slot array.
+local set_slot_rc1(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Allocates a zero-filled slot array of length [n].
+///
+/// ## Params
+/// - [n]: Table capacity.
+///
+/// ## Returns
+/// Length-[n] zero array.
+local zero_slots(n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(0);
+}.out;
+
+/// Computes the smallest power of two greater than or equal to `max(n, 8)`.
+///
+/// ## Params
+/// - [n]: Minimum required slot capacity.
+///
+/// ## Returns
+/// Power-of-two capacity (`>= 8`).
+local next_pow2_min8(n: int) -> int = loop {
+  initial .cap = 8;
+  while cap < n;
+  cap' = cap * 2;
+}.cap;
+
+/// Finds the first empty bucket (`slots[slot] == 0`) by linear probing.
+///
+/// ## Params
+/// - [slots]: Open-addressed slot array.
+/// - [mask]: Bucket mask (`slots.len - 1`).
+/// - [slot]: Starting bucket index.
+/// - [rem]: Structurally descending probe bound.
+///
+/// ## Returns
+/// Empty bucket index.
+local find_free_slot(slots: [int], mask: int, slot: int, rem: int) -> int {
+  if rem <= 0 || (slots[slot] else #outOfBounds -> 0) == 0 { slot } else {
+    find_free_slot(slots, mask, bitAnd(slot + 1, mask), rem - 1)
+  }
+}
+
+/// Builds a power-of-2 open-addressed [RuleIndex] over [codes] in `O(N)` time.
+///
+/// Mirrors `crates/zed-diag/src/diag_catalog.rs::RuleIndex::from_codes` 1-to-1.
+///
+/// ## Params
+/// - [codes]: Diagnostic rule code strings to index.
+///
+/// ## Returns
+/// Constructed [RuleIndex] supporting `O(1)` zero-allocation ASCII-case-insensitive lookup.
+rule_index_from_codes(codes: [Utf8String]) -> RuleIndex {
+  cap = next_pow2_min8(max(codes.len * 2, 8));
+  mask = cap - 1;
+  slots = loop i {
+    initial .tbl = zero_slots(cap);
+    while i < codes.len;
+    code = codes[i] else #outOfBounds -> "";
+    h = hash_ascii_upper_step(code, 0, code.byte_len, 18652613);
+    free = find_free_slot(tbl, mask, bitAnd(h, mask), cap);
+    tbl' = set_slot_rc1(tbl, free, i + 1);
+  }.tbl;
+  RuleIndex(codes:, slots:, mask:)
+}
+
+/// Builds a [RuleIndex] over the `.code` fields of catalog slice [rules] in `O(R)` time.
+///
+/// ## Params
+/// - [rules]: Catalog `RuleExplain` array.
+///
+/// ## Returns
+/// Constructed [RuleIndex] whose indices align 1-to-1 with [rules].
+rule_index_from_rules(rules: [RuleExplain]) -> RuleIndex {
+  codes = loop i {
+    initial .out: [Utf8String] = [];
+    while i < rules.len;
+    c = match rules[i] { #outOfBounds -> "", r -> r.code };
+    out' = out.push(c);
+  }.out;
+  rule_index_from_codes(codes)
+}
+
+/// Looks up [code] (trimmed, ASCII case-insensitive) in [idx] in `O(1)` time with zero heap allocations.
+///
+/// Mirrors `crates/zed-diag/src/diag_catalog.rs::RuleIndex::get` 1-to-1, failing closed with `#notFound` on
+/// empty, whitespace-only, or unknown codes.
+///
+/// ## Params
+/// - [idx]: Pre-built [RuleIndex].
+/// - [code]: Candidate diagnostic code string.
+///
+/// ## Returns
+/// Zero-based index into `idx.codes`, or `#notFound` when absent.
+rule_index_get(idx: RuleIndex, code: Utf8String) -> int | #notFound {
+  n = code.byte_len;
+  start = trim_start_step(code, 0, n, n);
+  end = trim_end_step(code, start, n, n);
+  if start >= end { #notFound } else {
+    q_len = end - start;
+    h = hash_ascii_upper_step(code, start, q_len, 18652613);
+    slot = bitAnd(h, idx.mask);
+    probe_slot(idx.codes, idx.slots, idx.mask, code, start, q_len, slot, idx.slots.len)
+  }
+}
+
+/// Looks up a `RuleExplain` entry in [rules] via pre-built [idx] in `O(1)` time, failing closed with
+/// `#notFound`.
+///
+/// ## Params
+/// - [idx]: Pre-built [RuleIndex] aligned with [rules].
+/// - [rules]: Catalog `RuleExplain` array.
+/// - [code]: Candidate diagnostic code string (trimmed, ASCII case-insensitive).
+///
+/// ## Returns
+/// Matching `RuleExplain`, or `#notFound` when absent.
+rule_index_lookup(idx: RuleIndex, rules: [RuleExplain], code: Utf8String) -> RuleExplain | #notFound {
+  match rule_index_get(idx, code) { #notFound -> #notFound, i -> rules[i] else #outOfBounds -> #notFound }
+}
+
+/// Returns the number of indexed diagnostic codes in [idx].
+///
+/// Mirrors `crates/zed-diag/src/diag_catalog.rs::RuleIndex::len`.
+///
+/// ## Params
+/// - [idx]: Pre-built [RuleIndex].
+///
+/// ## Returns
+/// Number of indexed codes.
+rule_index_len(idx: RuleIndex) -> int = idx.codes.len;
+
+/// Returns `true` when zero diagnostic codes are indexed in [idx].
+///
+/// Mirrors `crates/zed-diag/src/diag_catalog.rs::RuleIndex::is_empty`.
+///
+/// ## Params
+/// - [idx]: Pre-built [RuleIndex].
+///
+/// ## Returns
+/// `true` iff `idx.codes.len == 0`.
+rule_index_is_empty(idx: RuleIndex) -> bool = idx.codes.len == 0;

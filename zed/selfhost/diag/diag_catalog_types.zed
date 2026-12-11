@@ -1,8 +1,8 @@
 //! Offline diagnostic rule explanation record (`RuleExplain`) and plain/JSON renderers.
 //!
 //! Mirrors the `RuleExplain` struct and rendering methods of `crates/zed-diag/src/diag_catalog.rs` 1-to-1,
-//! separated so all catalog part modules (`diag_catalog_part{1a,1b,2a,2b,3}`) import `RuleExplain` cleanly
-//! without circular imports.
+//! separated so all catalog part modules (`diag_catalog_part{1a..9}`) import `RuleExplain` cleanly without
+//! circular imports.
 
 import diag.model.{Severity, severity_as_str};
 
@@ -17,12 +17,12 @@ import diag.text_util.{json_quote_str};
 /// ## Fields
 /// - [code]: Permanent diagnostic code (e.g. `"E_UNHANDLED_FAILURE"`).
 /// - [title]: Concise human-readable rule title.
-/// - [severity]: Default severity (`#error` or `#warning`).
+/// - [severity]: Default severity (`#error`, `#warning`, or `#remark`).
 /// - [summary]: Concise explanation of why the compiler emits this diagnostic.
 /// - [spec_ref]: Normative specification reference under `design/`.
 /// - [bad_example]: Minimal surface Zed snippet triggering this diagnostic.
-/// - [good_example]: Minimal surface Zed snippet satisfying the rule cleanly.
-/// - [typical_safety]: Typical [RepairSafety] tier of repairs resolving this diagnostic.
+/// - [good_example]: Minimal surface Zed snippet or actionable hint satisfying the rule cleanly.
+/// - [typical_safety]: Typical `RepairSafety` tier of repairs resolving this diagnostic.
 struct RuleExplain {
   code: Utf8String,
   title: Utf8String,
@@ -39,12 +39,12 @@ struct RuleExplain {
 /// ## Params
 /// - [code]: Permanent diagnostic code.
 /// - [title]: Human-readable rule title.
-/// - [severity]: Default [Severity].
+/// - [severity]: Default `Severity`.
 /// - [summary]: Rule summary sentence.
 /// - [spec_ref]: Specification reference path and section.
 /// - [bad_example]: Violating snippet.
 /// - [good_example]: Clean snippet.
-/// - [typical_safety]: Typical [RepairSafety] tier.
+/// - [typical_safety]: Typical `RepairSafety` tier.
 ///
 /// ## Returns
 /// Populated [RuleExplain] record.
@@ -67,6 +67,17 @@ rule_explain_new(
   good_example:,
   typical_safety:,
 );
+
+/// Returns the concise actionable repair hint for [rule].
+///
+/// Mirrors `crates/zed-diag/src/diag_catalog.rs::RuleExplain::repair_hint` 1-to-1.
+///
+/// ## Params
+/// - [rule]: Catalog [RuleExplain] entry.
+///
+/// ## Returns
+/// Concise actionable repair hint string (`rule.good_example`).
+rule_explain_repair_hint(rule: RuleExplain) -> Utf8String = rule.good_example;
 
 /// Renders [rule] as concise plain text matching `zedc explain <rule-id>` byte-for-byte.
 ///
@@ -114,6 +125,8 @@ rule_explain_render_json(rule: RuleExplain) -> Utf8String = "{\"code\":"
   ++ json_quote_str(severity_as_str(rule.severity))
   ++ ",\"summary\":"
   ++ json_quote_str(rule.summary)
+  ++ ",\"repair_hint\":"
+  ++ json_quote_str(rule_explain_repair_hint(rule))
   ++ ",\"spec_ref\":"
   ++ json_quote_str(rule.spec_ref)
   ++ ",\"bad_example\":"

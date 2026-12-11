@@ -4,7 +4,7 @@
 //! verified repairs (`diag.repair`, `diag.fix_plan`, `diag.dot_assign_repairs`), terminal-safe escaping and
 //! Unicode 17.0.0 display width (`diag.unicode_width`, `diag.sanitize`), plain/ANSI/JSON renderers
 //! (`diag.render_events`, `diag.render_sections`, `diag.render_text`, `diag.render_json`), target blockers
-//! (`diag.target_blocker`), and the complete 123-rule offline catalog (`diag.diag_catalog`).
+//! (`diag.target_blocker`), and the complete 383-rule `O(1)` offline catalog (`diag.diag_catalog`).
 
 import diag.bag.{
   DiagBag,
@@ -21,9 +21,32 @@ import diag.bag.{
   diag_bag_warning_count,
 };
 
-import diag.diag_catalog.{all_rules, lookup_rule, render_all_rules_json};
+import diag.diag_catalog.{
+  RuleCatalog,
+  all_rules,
+  lookup_rule,
+  render_all_rules_json,
+  rule_catalog_lookup,
+  rule_catalog_lookup_idx,
+  rule_catalog_new,
+};
 
-import diag.diag_catalog_types.{RuleExplain, rule_explain_render_json, rule_explain_render_plain};
+import diag.diag_catalog_index.{
+  RuleIndex,
+  rule_index_from_codes,
+  rule_index_from_rules,
+  rule_index_get,
+  rule_index_is_empty,
+  rule_index_len,
+  rule_index_lookup,
+};
+
+import diag.diag_catalog_types.{
+  RuleExplain,
+  rule_explain_render_json,
+  rule_explain_render_plain,
+  rule_explain_repair_hint,
+};
 
 import diag.dot_assign_repairs.{
   E_BLOCK_BARE_WITH_EXPOSED,
@@ -213,17 +236,25 @@ diag_model_self_check() -> int {
   if ok then 1 else 0
 }
 
-/// Self-check verifying the complete 123-rule catalog, case-insensitive lookup, and Unicode 17.0.0 widths.
+/// Self-check verifying the complete 383-rule `O(1)` catalog, `repair_hint`, fail-closed `#notFound`, and
+/// Unicode 17.0.0 display widths.
 ///
 /// ## Returns
 /// `1` when the catalog and width self-checks pass, `0` otherwise.
 diag_catalog_self_check() -> int {
-  rules = all_rules();
-  // Lookup trims surrounding whitespace and ignores ASCII case.
-  found = match lookup_rule(" e_type_mismatch ") { #none -> false, r -> r.code == "E_TYPE_MISMATCH" };
+  cat = rule_catalog_new();
+  // Lookup trims surrounding whitespace and ignores ASCII case in `O(1)` time.
+  found = match rule_catalog_lookup(cat, " e_type_mismatch ") {
+    #notFound -> false,
+    r -> r.code == "E_TYPE_MISMATCH" && rule_explain_repair_hint(r) == r.good_example,
+  };
+  missing = match rule_catalog_lookup(cat, "E_NONEXISTENT_SENTINEL") { #notFound -> true, _ -> false };
   // Emoji are wide (2 cells); combining marks take no cells.
-  ok = rules.len == 123
+  ok = cat.rules.len == 383
+    && rule_index_len(cat.index) == 383
+    && !rule_index_is_empty(cat.index)
     && found
+    && missing
     && UNICODE_WIDTH_VERSION == "17.0.0"
     && display_cell_width(0x1F600) == 2
     && display_cell_width(0x0301) == 0;

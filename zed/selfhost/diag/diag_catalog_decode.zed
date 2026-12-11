@@ -1,0 +1,75 @@
+//! Compact row decoder for offline diagnostic catalog shard blobs (`diag_catalog_part4..9`).
+//!
+//! Decodes newline-delimited, tab-separated rule rows into `RuleExplain` records in `O(N)` time using
+//! built-in UTF-8 `.split`, keeping standalone AOT ELF binaries well below the 1 MB budget while preserving
+//! exact byte-for-byte text parity with `crates/zed-diag/src/diag_catalog_part4..9.rs`.
+
+import diag.diag_catalog_types.{RuleExplain, rule_explain_new};
+
+import diag.model.{Severity};
+
+import diag.repair.{RepairSafety};
+
+/// Decodes a compact one-letter severity tag (`"E"`, `"W"`, `"R"`, `"N"`) into `Severity`.
+///
+/// ## Params
+/// - [tag]: Compact single-character severity tag.
+///
+/// ## Returns
+/// Corresponding `Severity` atom.
+local decode_severity(tag: Utf8String) -> Severity = if tag == "E" { #error } else if tag == "W" {
+  #warning
+} else if tag == "R" { #remark } else { #note };
+
+/// Decodes a compact one-letter repair-safety tag (`"F"`, `"B"`, `"L"`, `"A"`, `"C"`, `"P"`, `"W"`) into
+/// `RepairSafety`.
+///
+/// ## Params
+/// - [tag]: Compact single-character safety tier tag.
+///
+/// ## Returns
+/// Corresponding `RepairSafety` atom.
+local decode_safety(tag: Utf8String) -> RepairSafety = if tag == "F" { #formatOnly } else if tag == "B" {
+  #behaviorPreserving
+} else if tag == "L" { #localControlOrFallback } else if tag == "A" { #apiChanging } else if tag == "C" {
+  #capabilityOrTargetChanging
+} else if tag == "P" { #precisionOrOrderRelaxing } else { #proofWaiver };
+
+/// Decodes one tab-separated catalog row (`8` fields) into a `RuleExplain` record.
+///
+/// ## Params
+/// - [row]: Tab-separated rule row (`code\ttitle\tsev\tsummary\tspec\tbad\tgood\tsafety`).
+///
+/// ## Returns
+/// Decoded `RuleExplain` record.
+local decode_rule_row(row: Utf8String) -> RuleExplain {
+  fs = row.split("\t");
+  code = fs[0] else #outOfBounds -> "";
+  title = fs[1] else #outOfBounds -> "";
+  sev = decode_severity(fs[2] else #outOfBounds -> "E");
+  summary = fs[3] else #outOfBounds -> "";
+  spec_ref = fs[4] else #outOfBounds -> "";
+  bad_example = fs[5] else #outOfBounds -> "";
+  good_example = fs[6] else #outOfBounds -> "";
+  typical_safety = decode_safety(fs[7] else #outOfBounds -> "B");
+  rule_explain_new(code, title, sev, summary, spec_ref, bad_example, good_example, typical_safety)
+}
+
+/// Decodes a newline-delimited catalog shard [blob] into an array of `RuleExplain` entries in `O(N)` time.
+///
+/// ## Params
+/// - [blob]: Newline-delimited string of tab-separated rule rows.
+///
+/// ## Returns
+/// Decoded `RuleExplain` array preserving exact source order.
+decode_rule_blob(blob: Utf8String) -> [RuleExplain] {
+  rows = blob.split("\n");
+  loop i {
+    initial .out: [RuleExplain] = [];
+    while i < rows.len;
+    row = rows[i] else #outOfBounds -> "";
+    if row.byte_len > 0 {
+      out' = out.push(decode_rule_row(row));
+    };
+  }.out
+}

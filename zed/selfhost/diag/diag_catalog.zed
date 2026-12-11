@@ -1,9 +1,11 @@
 //! Offline diagnostic rule catalog (`design/04-07 §6–§7`) powering `zedc explain [--json] <rule-id>` and
 //! agent self-service rule lookup.
 //!
-//! Mirrors `crates/zed-diag/src/diag_catalog.rs` 1-to-1: merges all 123 rules across `part1a`, `part1b`,
-//! `part2a`, `part2b`, and `part3`, sorts them in strict ASCII `code` order, serves `O(log R)` binary-search
-//! lookup with trimmed ASCII-uppercase fallback, and renders deterministic JSON arrays.
+//! Mirrors `crates/zed-diag/src/diag_catalog.rs` 1-to-1: merges all 383 rules across `part1a`..`part9`, sorts
+//! them in strict ASCII `code` order, exposes an `O(1)` open-addressed ASCII-case-insensitive lookup index
+//! ([RuleCatalog] / `RuleIndex`), and renders deterministic RFC 8259 JSON arrays.
+
+import diag.diag_catalog_index.{RuleIndex, rule_index_from_rules, rule_index_get, rule_index_lookup};
 
 import diag.diag_catalog_part1a.{rules_part1a};
 
@@ -15,11 +17,30 @@ import diag.diag_catalog_part2b.{rules_part2b};
 
 import diag.diag_catalog_part3.{rules_part3};
 
+import diag.diag_catalog_part4.{rules_part4};
+
+import diag.diag_catalog_part5.{rules_part5};
+
+import diag.diag_catalog_part6.{rules_part6};
+
+import diag.diag_catalog_part7.{rules_part7};
+
+import diag.diag_catalog_part8.{rules_part8};
+
+import diag.diag_catalog_part9.{rules_part9};
+
 import diag.diag_catalog_types.{RuleExplain, rule_explain_new, rule_explain_render_json};
 
-import diag.text_util.{str_cmp_bytes, str_to_ascii_upper, str_trim};
+import diag.text_util.{str_cmp_bytes};
 
-/// Merges two adjacent sorted runs of [RuleExplain] by ascending ASCII `code`.
+/// Pre-built sorted 383-rule diagnostic catalog paired with its `O(1)` open-addressed `RuleIndex`.
+///
+/// ## Fields
+/// - [rules]: Strictly ASCII-sorted 383-element array of `RuleExplain` records.
+/// - [index]: Open-addressed power-of-2 ASCII-case-insensitive `RuleIndex` aligned with [rules].
+struct RuleCatalog { rules: [RuleExplain], index: RuleIndex }
+
+/// Merges two adjacent sorted runs of `RuleExplain` by ascending ASCII `code`.
 ///
 /// ## Params
 /// - [cur]: Source rule array.
@@ -45,14 +66,14 @@ local merge_rule_runs(
   while i < mid || j < end;
   // Drain whichever run remains once the other is exhausted.
   if i >= mid {
-    acc' = acc.push(cur[j] else _ -> def);
+    acc' = acc.push(cur[j] else #outOfBounds -> def);
     j' = j + 1;
   } else if j >= end {
-    acc' = acc.push(cur[i] else _ -> def);
+    acc' = acc.push(cur[i] else #outOfBounds -> def);
     i' = i + 1;
   } else {
-    ai = cur[i] else _ -> def;
-    bj = cur[j] else _ -> def;
+    ai = cur[i] else #outOfBounds -> def;
+    bj = cur[j] else #outOfBounds -> def;
     // Take the right-run head only when its code is strictly smaller, so equal codes keep input order.
     if str_cmp_bytes(ai.code, bj.code) > 0 {
       acc' = acc.push(bj);
@@ -64,10 +85,10 @@ local merge_rule_runs(
   };
 }.acc;
 
-/// Returns an empty sentinel [RuleExplain] for unreachable bounds-check fallbacks.
+/// Returns an empty sentinel `RuleExplain` for unreachable bounds-check fallbacks.
 ///
 /// ## Returns
-/// Placeholder [RuleExplain].
+/// Placeholder `RuleExplain`.
 local empty_rule_sentinel() -> RuleExplain = rule_explain_new(
   "",
   "",
@@ -85,7 +106,7 @@ local empty_rule_sentinel() -> RuleExplain = rule_explain_new(
 /// - [rules]: Combined catalog rule array.
 ///
 /// ## Returns
-/// Strictly ASCII-sorted [RuleExplain] array suitable for binary search.
+/// Strictly ASCII-sorted `RuleExplain` array.
 local sort_rules_by_code(rules: [RuleExplain]) -> [RuleExplain] {
   n = rules.len;
   if n <= 1 { rules } else {
@@ -110,71 +131,88 @@ local sort_rules_by_code(rules: [RuleExplain]) -> [RuleExplain] {
   }
 }
 
-/// Returns the complete statically sorted offline rule catalog (all 123 rules).
+/// Concatenates catalog shards `part1a`..`part4`.
+///
+/// ## Returns
+/// Unsorted rule prefix covering parts 1 through 4.
+local rules_parts_1_to_4() -> [RuleExplain] = rules_part1a()
+  ++ rules_part1b()
+  ++ rules_part2a()
+  ++ rules_part2b()
+  ++ rules_part3()
+  ++ rules_part4();
+
+/// Concatenates catalog shards `part5`..`part9`.
+///
+/// ## Returns
+/// Unsorted rule suffix covering parts 5 through 9.
+local rules_parts_5_to_9() -> [RuleExplain] = rules_part5()
+  ++ rules_part6()
+  ++ rules_part7()
+  ++ rules_part8()
+  ++ rules_part9();
+
+/// Returns the complete statically sorted offline rule catalog (all 383 rules).
 ///
 /// Mirrors `crates/zed-diag/src/diag_catalog.rs::all_rules`.
 ///
 /// ## Returns
-/// 123-element ASCII-sorted array of [RuleExplain] entries.
-all_rules() -> [RuleExplain] = sort_rules_by_code(
-  // Concatenate the catalog parts, then sort by code bytes so [bsearch_rules] can search it.
-  rules_part1a() ++ rules_part1b() ++ rules_part2a() ++ rules_part2b() ++ rules_part3(),
-);
+/// 383-element ASCII-sorted array of `RuleExplain` entries.
+all_rules() -> [RuleExplain] = sort_rules_by_code(rules_parts_1_to_4() ++ rules_parts_5_to_9());
 
-/// Binary-searches sorted catalog [rules] for exact ASCII [key] in `O(log R)` time.
-///
-/// ## Params
-/// - [rules]: Strictly ASCII-sorted [RuleExplain] array.
-/// - [key]: Exact canonical code string to find.
+/// Builds the complete sorted 383-rule [RuleCatalog] with its `O(1)` open-addressed `RuleIndex`.
 ///
 /// ## Returns
-/// Matching [RuleExplain], or `#none` when absent.
-local bsearch_rules(rules: [RuleExplain], key: Utf8String) -> RuleExplain | #none {
-  if rules.len == 0 { #none } else {
-    def = empty_rule_sentinel();
-    hit = loop {
-      initial lo = 0;
-      initial hi = rules.len;
-      initial .idx = -1;
-      // Binary search over `[lo, hi)` by code bytes; `idx` stays `-1` until an exact match stops the loop.
-      while lo < hi && idx < 0;
-      mid = lo + (hi - lo) div 2;
-      r = rules[mid] else #outOfBounds -> def;
-      c = str_cmp_bytes(r.code, key);
-      if c < 0 {
-        lo' = mid + 1;
-      } else if c > 0 {
-        hi' = mid;
-      } else {
-        idx' = mid;
-      };
-    }.idx;
-    if hit < 0 then #none else rules[hit] else #outOfBounds -> #none
-  }
+/// Pre-indexed [RuleCatalog] ready for zero-allocation `O(1)` rule lookups.
+rule_catalog_new() -> RuleCatalog {
+  rules = all_rules();
+  index = rule_index_from_rules(rules);
+  RuleCatalog(rules:, index:)
 }
 
-/// Looks up a diagnostic rule explanation by [code] in `O(log R)` time.
+/// Looks up the sorted catalog index of [code] in [cat] in `O(1)` time with zero heap allocations.
 ///
-/// Matches exact trimmed canonical codes first and falls back to trimmed ASCII uppercase lookup so CLI
-/// callers passing `e_type_mismatch` succeed deterministically. Mirrors
+/// ## Params
+/// - [cat]: Pre-built [RuleCatalog].
+/// - [code]: Candidate diagnostic code string (trimmed, ASCII case-insensitive).
+///
+/// ## Returns
+/// Zero-based index into `cat.rules`, or `#notFound` when unknown.
+rule_catalog_lookup_idx(cat: RuleCatalog, code: Utf8String) -> int | #notFound = rule_index_get(
+  cat.index,
+  code,
+);
+
+/// Looks up a `RuleExplain` entry in [cat] by [code] in `O(1)` time, failing closed with `#notFound`.
+///
+/// ## Params
+/// - [cat]: Pre-built [RuleCatalog].
+/// - [code]: Candidate diagnostic code string (trimmed, ASCII case-insensitive).
+///
+/// ## Returns
+/// Matching `RuleExplain`, or `#notFound` when unknown.
+rule_catalog_lookup(cat: RuleCatalog, code: Utf8String) -> RuleExplain | #notFound = rule_index_lookup(
+  cat.index,
+  cat.rules,
+  code,
+);
+
+/// Looks up a diagnostic rule explanation by [code] via the `O(1)` open-addressed catalog index.
+///
+/// Matches exact canonical codes and ASCII case-insensitive spellings (trimmed) deterministically. Mirrors
 /// `crates/zed-diag/src/diag_catalog.rs::lookup_rule` 1-to-1.
 ///
 /// ## Params
 /// - [code]: Diagnostic rule code string (case-insensitive with surrounding whitespace trimmed).
 ///
 /// ## Returns
-/// Matching [RuleExplain], or `#none` if unknown.
+/// Matching `RuleExplain`, or `#none` if unknown.
 lookup_rule(code: Utf8String) -> RuleExplain | #none {
-  rules = all_rules();
-  trimmed = str_trim(code);
-  // Try the trimmed code as given, then its ASCII-uppercase form.
-  match bsearch_rules(rules, trimmed) {
-    #none -> bsearch_rules(rules, str_to_ascii_upper(trimmed)),
-    found -> found,
-  }
+  cat = rule_catalog_new();
+  match rule_catalog_lookup(cat, code) { #notFound -> #none, found -> found }
 }
 
-/// Renders the entire 123-rule offline catalog as a deterministic RFC 8259 JSON array.
+/// Renders the entire 383-rule offline catalog as a deterministic RFC 8259 JSON array.
 ///
 /// Mirrors `crates/zed-diag/src/diag_catalog.rs::render_all_rules_json` byte-for-byte.
 ///
