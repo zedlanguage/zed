@@ -307,7 +307,7 @@ check_pin_graph_acyclic(node_count: int, edges: [DepEdge]) -> #ok | #err(Diamond
         || e.to_node < 0
         || e.to_node >= node_count
         || e.from_node == e.to_node {
-        bad' = e.from_node;
+        bad' = i;
       } else {
         out_deg' = bp_set(out_deg, e.from_node, bp_get(out_deg, e.from_node) + 1);
         in_deg' = bp_set(in_deg, e.to_node, bp_get(in_deg, e.to_node) + 1);

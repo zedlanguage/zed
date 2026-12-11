@@ -52,7 +52,7 @@ local push_le32(buf: [int], v: int) -> [int] = buf
   .push(bitAnd(shr(v, 16), 255))
   .push(bitAnd(shr(v, 24), 255));
 
-/// Computes canonical BLAKE3-256 publication seal for a contract-scoped `zed.proof` entry.
+/// Computes canonical length-prefixed BLAKE3-256 publication seal for a contract-scoped `zed.proof` entry.
 compute_contract_seal(
   pkg_id_hash: [int],
   interface_sig_digest: [int],
@@ -63,8 +63,11 @@ compute_contract_seal(
   grade: int,
 ) -> [int] {
   p0 = push_le32(push_le32([90, 80, 67, 49], kernel_version), grade);
-  p1 = p0.concat(pkg_id_hash).concat(interface_sig_digest).concat(decides_digest);
-  blake3_bytes(p1.concat(obligation_digest).concat(witness_digest))
+  p1 = push_le32(p0, pkg_id_hash.len).concat(pkg_id_hash);
+  p2 = push_le32(p1, interface_sig_digest.len).concat(interface_sig_digest);
+  p3 = push_le32(p2, decides_digest.len).concat(decides_digest);
+  p4 = push_le32(p3, obligation_digest.len).concat(obligation_digest);
+  blake3_bytes(push_le32(p4, witness_digest.len).concat(witness_digest))
 }
 
 /// Publishes a sealed contract-scoped `zed.proof` proof artifact for a provider package.
@@ -114,15 +117,21 @@ verify_caller_against_contract(
     pub_cert.witness_digest,
     pub_cert.grade,
   );
-  if !ct_bytes_eq(seal, pub_cert.publication_seal) { #declined(#contractSealMismatch) } else if pub_cert.grade
-    < 2 { #declined(#contractGradeTooLow) } else if pub_cert.kernel_version < 1
-    || pub_cert.kernel_version != query.kernel_version {
+  if pub_cert.pkg_id_hash.len == 0
+    || pub_cert.witness_digest.len == 0
+    || !ct_bytes_eq(seal, pub_cert.publication_seal) {
+    #declined(#contractSealMismatch)
+  } else if pub_cert.grade < 2 || pub_cert.grade > 3 {
+    #declined(#contractGradeTooLow)
+  } else if pub_cert.kernel_version < 1 || pub_cert.kernel_version != query.kernel_version {
     #declined(#contractKernelMismatch)
-  } else if !ct_bytes_eq(pub_cert.interface_sig_digest, query.interface_sig_digest) {
+  } else if pub_cert.interface_sig_digest.len == 0
+    || !ct_bytes_eq(pub_cert.interface_sig_digest, query.interface_sig_digest) {
     #declined(#contractInterfaceMismatch)
-  } else if !ct_bytes_eq(pub_cert.decides_digest, query.decides_digest) {
+  } else if pub_cert.decides_digest.len == 0 || !ct_bytes_eq(pub_cert.decides_digest, query.decides_digest) {
     #declined(#contractDecidesMismatch)
-  } else if !ct_bytes_eq(pub_cert.obligation_digest, query.obligation_digest) {
+  } else if pub_cert.obligation_digest.len == 0
+    || !ct_bytes_eq(pub_cert.obligation_digest, query.obligation_digest) {
     #declined(#contractObligationMismatch)
   } else { #certified(bitOr(byte_at(seal, 0), shl(byte_at(seal, 1), 8))) }
 }

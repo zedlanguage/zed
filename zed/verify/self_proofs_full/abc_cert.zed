@@ -133,10 +133,10 @@ verify_lean_axioms(axiom_lines: [int]) -> #ok(int) | #err(int) {
   if st.bad >= 0 { #err(st.bad) } else { #ok(st.count) }
 }
 
-/// Builds a size-[n] axiom-whitelist lookup table (`1` at slots `0, 1, 2`, `0` elsewhere).
+/// Builds a size-[n] axiom-whitelist lookup table (`1` when `i mod 4 < 3`, `0` otherwise).
 build_axiom_table_o1(n: int) -> [int] {
   k = if n < 4 then 4 else n;
-  for i in 0..<k { if i < 3 then 1 else 0 }
+  for i in 0..<k { if i mod 4 < 3 then 1 else 0 }
 }
 
 /// Zero-allocation `O(1)` Lean axiom-whitelist lookup over prebuilt [table].
@@ -174,7 +174,9 @@ compute_abc_envelope_digest(
     push_le32(push_le32([90, 69, 68, 45, 65, 66, 67, 45, 86, 50], pkg_version), schema_version),
     artifact_kind,
   );
-  h1 = push_le32(h0.concat(expected_blake3).concat(expected_sha256), wall_id.len).concat(wall_id);
+  h0b = push_le32(h0, expected_blake3.len).concat(expected_blake3);
+  h0s = push_le32(h0b, expected_sha256.len).concat(expected_sha256);
+  h1 = push_le32(h0s, wall_id.len).concat(wall_id);
   h2 = push_le32(h1, axiom_lines.len).concat(axiom_lines);
   blake3_bytes(push_le32(h2, contract_digest.len).concat(contract_digest))
 }
@@ -226,12 +228,16 @@ verify_abc_envelope(env: AbcEnvelope, artifact_bytes: [int], pinned_wall_id: [in
       env.axiom_lines,
       env.contract_digest,
     );
-    if !ct_bytes_eq(recomputed, env.envelope_digest) { #declined(#envelopeDigestMismatch) } else {
+    if env.contract_digest.len == 0 || !ct_bytes_eq(recomputed, env.envelope_digest) {
+      #declined(#envelopeDigestMismatch)
+    } else {
       match verify_lean_axioms(env.axiom_lines) {
         #err(bad_idx) -> #declined(#forbiddenAxiom(bad_idx)),
-        #ok(ax_cnt) -> if !ct_bytes_eq(blake3_bytes(artifact_bytes), env.expected_blake3) {
+        #ok(ax_cnt) -> if env.expected_blake3.len != 32
+          || !ct_bytes_eq(blake3_bytes(artifact_bytes), env.expected_blake3) {
           #declined(#blake3Mismatch)
-        } else if !ct_bytes_eq(sha256_bytes(artifact_bytes), env.expected_sha256) {
+        } else if env.expected_sha256.len != 32
+          || !ct_bytes_eq(sha256_bytes(artifact_bytes), env.expected_sha256) {
           #declined(#sha256Mismatch)
         } else {
           w0 = bitOr(

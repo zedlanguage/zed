@@ -1,9 +1,9 @@
-//! CSS rule parser and bucket-indexed stylesheet builder for the reactive browser layout engine.
+//! UTF-8-safe CSS rule parser and bucket-indexed stylesheet builder for the reactive browser layout engine.
 //!
 //! Property slots: `0=width`, `1=height`, `2=padding`, `3=margin`, `4=display` (`0=block,1=flex,2=none`),
 //! `5=flex-direction` (`0=row,1=column`), `6=gap`; `-2` marks an unset property and `-1` marks `auto`.
 
-import util.{byte_or0, find_byte, is_name_byte, parse_px_int, scan_name_end, set_int};
+import util.{b_get, b_str, find_byte, is_name_byte, parse_px_int, scan_name_end, scan_ws, set_int};
 
 /// Parsed CSS declaration block storing 7 property slots (`-2` = unset, `-1` = `auto`, `>= 0` = value).
 ///
@@ -16,7 +16,7 @@ struct DeclBlock { props: [int], errors: int }
 ///
 /// ## Fields
 /// - [sel_tag]: Selector tag component per rule (`""` if absent).
-/// - [sel_class]: Selector class component per rule (`""` if absent).
+/// - [sel_class]: Space-separated selector class components per rule (`""` if absent).
 /// - [sel_id]: Selector ID component per rule (`""` if absent).
 /// - [spec]: Packed specificity (`id_cnt * 10000 + cls_cnt * 100 + tag_cnt`).
 /// - [props]: Flat stride-7 property values (`rule_id * 7 + prop_slot`, `-2` = unset).
@@ -105,11 +105,12 @@ parse_decl_block(body: Utf8String) -> DeclBlock {
     while i < parts.len;
     item = (parts[i] else #outOfBounds -> "").trim();
     if item.byte_len > 0 {
-      n = item.byte_len;
-      colon = find_byte(item, 0, 58);
+      bs = item.bytes();
+      n = bs.len;
+      colon = find_byte(bs, 0, 58);
       if colon > 0 && colon + 1 < n {
-        k = item.slice(0, colon).trim().lower();
-        v_raw = item.slice(colon + 1, n).trim().lower();
+        k = b_str(bs, 0, colon).trim().lower();
+        v_raw = b_str(bs, colon + 1, n).trim().lower();
         (slot, v) = parse_prop_pair(k, v_raw);
         if slot >= 0 {
           props' = set_int(props, slot, v);
@@ -124,7 +125,9 @@ parse_decl_block(body: Utf8String) -> DeclBlock {
   DeclBlock(props: st.props, errors: st.errs)
 }
 
-/// Parses one simple or compound CSS selector (`tag`, `.class`, `#id`, `tag#id.class`, or `*`).
+/// Parses one simple or compound CSS selector (`tag`, `.a.b`, `#id`, `tag#id.a.b`, or `*`).
+///
+/// Lowercases HTML tag names while preserving exact case for `#id` and `.class` tokens.
 ///
 /// ## Params
 /// - [raw]: Trimmed selector token.
@@ -132,40 +135,47 @@ parse_decl_block(body: Utf8String) -> DeclBlock {
 /// ## Returns
 /// Tuple `(ok, tag, cls, id, spec)` describing the parsed selector and its W3C specificity.
 local parse_selector(raw: Utf8String) -> (bool, Utf8String, Utf8String, Utf8String, int) {
-  s = raw.trim().lower();
-  n = s.byte_len;
+  s = raw.trim();
+  bs = s.bytes();
+  n = bs.len;
   if n == 0 { (false, "", "", "", 0) } else if s == "*" { (true, "", "", "", 0) } else {
     st = loop {
       initial p = 0;
       initial .tag = "";
       initial .cls = "";
+      initial .cls_cnt = 0;
       initial .id = "";
       initial .ok = true;
       while p < n && ok;
-      b = byte_or0(s, p);
+      b = b_get(bs, p);
       if b == 35 || b == 46 {
-        e = scan_name_end(s, p + 1);
+        e = scan_name_end(bs, p + 1);
         if e == p + 1 {
           ok' = false;
         } else {
-          nm = s.slice(p + 1, e);
+          nm = b_str(bs, p + 1, e);
           if b == 35 {
-            id' = nm;
+            if id.byte_len > 0 {
+              ok' = false;
+            } else {
+              id' = nm;
+            };
           } else {
-            cls' = nm;
+            cls' = if cls.byte_len == 0 then nm else cls ++ " " ++ nm;
+            cls_cnt' = cls_cnt + 1;
           };
           p' = e;
         };
       } else if p == 0 && is_name_byte(b) {
-        e = scan_name_end(s, p);
-        tag' = s.slice(p, e);
+        e = scan_name_end(bs, p);
+        tag' = b_str(bs, p, e).lower();
         p' = e;
       } else {
         ok' = false;
       };
     };
     sp = (if st.id.byte_len > 0 then 10000 else 0)
-      + (if st.cls.byte_len > 0 then 100 else 0)
+      + st.cls_cnt * 100
       + (if st.tag.byte_len > 0 then 1 else 0);
     (st.ok, st.tag, st.cls, st.id, sp)
   }
@@ -176,7 +186,7 @@ local parse_selector(raw: Utf8String) -> (bool, Utf8String, Utf8String, Utf8Stri
 /// ## Params
 /// - [sheet]: Owned stylesheet builder.
 /// - [tag]: Selector tag component (`""` if absent).
-/// - [cls]: Selector class component (`""` if absent).
+/// - [cls]: Space-separated selector class components (`""` if absent).
 /// - [id]: Selector ID component (`""` if absent).
 /// - [spec]: Specificity score.
 /// - [blk]: Parsed property declarations.
@@ -200,8 +210,12 @@ local push_css_rule(
   has_id = id.byte_len > 0;
   has_cls = !has_id && cls.byte_len > 0;
   has_tag = !has_id && !has_cls && tag.byte_len > 0;
+  cls_key = if has_cls {
+    cbs = cls.bytes();
+    b_str(cbs, 0, scan_ws(cbs, 0, false))
+  } else { "" };
   prev = if has_id { sheet.id_heads.get(id) else #notFound -> -1 } else if has_cls {
-    sheet.class_heads.get(cls) else #notFound -> -1
+    sheet.class_heads.get(cls_key) else #notFound -> -1
   } else if has_tag { sheet.tag_heads.get(tag) else #notFound -> -1 } else { -1 };
   Stylesheet(
     sel_tag: sheet.sel_tag.push(tag),
@@ -210,7 +224,7 @@ local push_css_rule(
     spec: sheet.spec.push(spec),
     props: props1,
     id_heads: if has_id then sheet.id_heads.set(id, rid) else sheet.id_heads,
-    class_heads: if has_cls then sheet.class_heads.set(cls, rid) else sheet.class_heads,
+    class_heads: if has_cls then sheet.class_heads.set(cls_key, rid) else sheet.class_heads,
     tag_heads: if has_tag then sheet.tag_heads.set(tag, rid) else sheet.tag_heads,
     next_rule: sheet.next_rule.push(prev),
     univ_rules: if !has_id && !has_cls && !has_tag then sheet.univ_rules.push(rid) else sheet.univ_rules,
@@ -218,7 +232,7 @@ local push_css_rule(
   )
 }
 
-/// Strips `/* ... */` block comments from CSS source [src] in a single `$O(N)` pass.
+/// Strips `/* ... */` block comments from CSS source [src] in a single UTF-8-safe `$O(N)` pass.
 ///
 /// ## Params
 /// - [src]: Raw CSS stylesheet text.
@@ -226,20 +240,21 @@ local push_css_rule(
 /// ## Returns
 /// Pair `(clean_text, errs)` with comments replaced by spaces and `errs` counting unclosed comments.
 local strip_css_comments(src: Utf8String) -> (Utf8String, int) {
-  n = src.byte_len;
+  bs = src.bytes();
+  n = bs.len;
   st = loop {
     initial p = 0;
     initial seg_start = 0;
     initial .out = "";
     initial .errs = 0;
     while p < n;
-    if p + 1 < n && byte_or0(src, p) == 47 && byte_or0(src, p + 1) == 42 {
-      chunk = src.slice(seg_start, p);
+    if p + 1 < n && b_get(bs, p) == 47 && b_get(bs, p + 1) == 42 {
+      chunk = b_str(bs, seg_start, p);
       end_c = loop {
         initial .k = p + 2;
         initial .closed = false;
         while k + 1 < n && !closed;
-        if byte_or0(src, k) == 42 && byte_or0(src, k + 1) == 47 {
+        if b_get(bs, k) == 42 && b_get(bs, k + 1) == 47 {
           closed' = true;
           k' = k + 2;
         } else {
@@ -256,7 +271,7 @@ local strip_css_comments(src: Utf8String) -> (Utf8String, int) {
         seg_start' = end_c.k;
       };
     } else if p + 1 == n {
-      out' = out ++ src.slice(seg_start, n);
+      out' = out ++ b_str(bs, seg_start, n);
       p' = n;
     } else {
       p' = p + 1;
@@ -274,22 +289,23 @@ local strip_css_comments(src: Utf8String) -> (Utf8String, int) {
 /// Bucket-indexed [Stylesheet] with malformed rules/declarations counted in `recovered_errors`.
 parse_css(src: Utf8String) -> Stylesheet {
   (s, cm_errs) = strip_css_comments(src);
-  n = s.byte_len;
+  bs = s.bytes();
+  n = bs.len;
   st = loop {
     initial .sheet = stylesheet_empty();
     initial .errs = cm_errs;
     initial p = 0;
     while p < n;
-    open_b = find_byte(s, p, 123);
+    open_b = find_byte(bs, p, 123);
     if open_b >= n {
-      if s.slice(p, n).trim().byte_len > 0 {
+      if b_str(bs, p, n).trim().byte_len > 0 {
         errs' = errs + 1;
       };
       p' = n;
     } else {
-      close_b = find_byte(s, open_b + 1, 125);
-      blk = parse_decl_block(s.slice(open_b + 1, close_b));
-      sels = s.slice(p, open_b).trim().split(",");
+      close_b = find_byte(bs, open_b + 1, 125);
+      blk = parse_decl_block(b_str(bs, open_b + 1, close_b));
+      sels = b_str(bs, p, open_b).trim().split(",");
       added = loop j {
         initial .sh = sheet;
         initial .se = 0;

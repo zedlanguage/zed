@@ -151,7 +151,8 @@ local check_one_transfer(idx: int, tc: TransferCert) -> #ok | #err(SelfCertError
           #ok
         }
       },
-      #ivDiv -> if b.lo <= 0 && b.hi >= 0 { #err(#intervalDivByZero(idx)) } else {
+      #ivDiv -> if b.lo <= 0 && b.hi >= 0 { #err(#intervalDivByZero(idx)) } else if !cg_valid(tc.out_cg)
+        || tc.out_cg.modulus != 1 { #err(#unsoundCongruence(idx)) } else {
         q0 = a.lo div b.lo else #divByZero -> 0;
         q1 = a.lo div b.hi else #divByZero -> 0;
         q2 = a.hi div b.lo else #divByZero -> 0;
@@ -160,17 +161,21 @@ local check_one_transfer(idx: int, tc: TransferCert) -> #ok | #err(SelfCertError
           #err(#unsoundInterval(idx))
         } else { #ok }
       },
-      #ivMod -> if b.lo <= 0 { #err(#intervalDivByZero(idx)) } else if o.lo > 0 || o.hi < b.hi - 1 {
+      #ivMod -> if b.lo <= 0 { #err(#intervalDivByZero(idx)) } else if !cg_valid(tc.out_cg)
+        || tc.out_cg.modulus != 1 { #err(#unsoundCongruence(idx)) } else if o.lo > 0 || o.hi < b.hi - 1 {
         #err(#unsoundInterval(idx))
       } else { #ok },
       #ivShr -> {
         blo = b.lo;
         bhi = b.hi;
-        if a.lo < 0 || blo < 0 || bhi < 0 || bhi > 62 { #err(#invalidInterval(idx)) } else if o.lo
-          > shr(a.lo, bhi)
+        if a.lo < 0 || blo < 0 || bhi < 0 || bhi > 62 { #err(#invalidInterval(idx)) } else if !cg_valid(
+          tc.out_cg,
+        )
+          || tc.out_cg.modulus != 1 { #err(#unsoundCongruence(idx)) } else if o.lo > shr(a.lo, bhi)
           || o.hi < shr(a.hi, blo) { #err(#unsoundInterval(idx)) } else { #ok }
       },
-      #ivBitAnd -> if a.lo < 0 || b.lo < 0 { #err(#invalidInterval(idx)) } else if o.lo > 0
+      #ivBitAnd -> if a.lo < 0 || b.lo < 0 { #err(#invalidInterval(idx)) } else if !cg_valid(tc.out_cg)
+        || tc.out_cg.modulus != 1 { #err(#unsoundCongruence(idx)) } else if o.lo > 0
         || o.hi < imin(a.hi, b.hi) { #err(#unsoundInterval(idx)) } else { #ok },
     }
   }
@@ -225,7 +230,7 @@ local check_rc_exit_and_theta(
       while k < cert.theta_slots.len && bad < 0;
       s = sc_get(cert.theta_slots, k, -1);
       if s < 0 || s >= ns || sc_get(cert.gamma_in, s, -1) != sc_get(cert.gamma_out, s, -2) {
-        bad' = s;
+        bad' = k;
       };
     }.bad;
     if bad_th >= 0 { #err(#rcThetaImbalance(bad_th)) } else { #ok(cert.ops.len) }
@@ -319,6 +324,66 @@ verify_perceus_rc_cert(cert: PerceusRcCert) -> SelfCheckRes {
   }
 }
 
+/// Checks whether register index [r] is within `0..<nr`.
+local reg_ok(r: int, nr: int) -> bool = r >= 0 && r < nr;
+
+/// Executes one `@cryptosafe` instruction, returning updated `(taint, wiped, status)`.
+local step_crypto_op(op: CryptoOp, i: int, nr: int, taint: [int], wiped: [int]) -> (
+  [int],
+  [int],
+  #ok | #err(SelfCertError),
+) {
+  (ta, tb, tc) = (sc_get(taint, op.a, 0), sc_get(taint, op.b, 0), sc_get(taint, op.c, 0));
+  match op.kind {
+    #ctConstPub -> if !reg_ok(op.dst, nr) { (taint, wiped, #err(#cryptoMalformed)) } else {
+      (sc_set(taint, op.dst, 0), wiped, #ok)
+    },
+    #ctLoadSecret -> if !reg_ok(op.dst, nr) { (taint, wiped, #err(#cryptoMalformed)) } else {
+      (sc_set(taint, op.dst, 1), sc_set(wiped, op.dst, 0), #ok)
+    },
+    #ctAlu -> if !reg_ok(op.dst, nr) || !reg_ok(op.a, nr) || !reg_ok(op.b, nr) {
+      (taint, wiped, #err(#cryptoMalformed))
+    } else {
+      nt = imax(ta, tb);
+      (sc_set(taint, op.dst, nt), if nt != 0 then sc_set(wiped, op.dst, 0) else wiped, #ok)
+    },
+    #ctCmov -> if !reg_ok(op.dst, nr) || !reg_ok(op.a, nr) || !reg_ok(op.b, nr) || !reg_ok(op.c, nr) {
+      (taint, wiped, #err(#cryptoMalformed))
+    } else {
+      nt = imax(ta, imax(tb, tc));
+      (sc_set(taint, op.dst, nt), if nt != 0 then sc_set(wiped, op.dst, 0) else wiped, #ok)
+    },
+    #ctBranch -> if !reg_ok(op.a, nr) { (taint, wiped, #err(#cryptoMalformed)) } else if ta != 0 {
+      (taint, wiped, #err(#cryptoSecretBranch(i)))
+    } else { (taint, wiped, #ok) },
+    #ctMemIdx -> if !reg_ok(op.a, nr) { (taint, wiped, #err(#cryptoMalformed)) } else if ta != 0 {
+      (taint, wiped, #err(#cryptoSecretMemIndex(i)))
+    } else { (taint, wiped, #ok) },
+    #ctVarTimeDiv -> if !reg_ok(op.a, nr) || !reg_ok(op.b, nr) {
+      (taint, wiped, #err(#cryptoMalformed))
+    } else if ta != 0 || tb != 0 { (taint, wiped, #err(#cryptoVarTimeOp(i))) } else { (taint, wiped, #ok) },
+    #ctPubOut -> if !reg_ok(op.a, nr) { (taint, wiped, #err(#cryptoMalformed)) } else if ta != 0 {
+      (taint, wiped, #err(#cryptoSecretLeak(i)))
+    } else { (taint, wiped, #ok) },
+    #ctWipe -> if !reg_ok(op.a, nr) { (taint, wiped, #err(#cryptoMalformed)) } else {
+      (sc_set(taint, op.a, 0), sc_set(wiped, op.a, 1), #ok)
+    },
+  }
+}
+
+/// Validates that every declared ephemeral secret register was wiped and holds no residual taint.
+local check_crypto_wipes(ephemeral: [int], nr: int, wiped: [int], taint: [int], op_cnt: int) -> SelfCheckRes {
+  bad_w = loop k {
+    initial .bad = -1;
+    while k < ephemeral.len && bad < 0;
+    r = sc_get(ephemeral, k, -1);
+    if !reg_ok(r, nr) || sc_get(wiped, r, 0) != 1 || sc_get(taint, r, 0) != 0 {
+      bad' = k;
+    };
+  }.bad;
+  if bad_w >= 0 { #err(#cryptoMissingWipe(bad_w)) } else { #ok(op_cnt) }
+}
+
 /// Verifies `@cryptosafe` constant-time non-interference witness (`#public < #secret`, 1-bit `MOp` PC/address
 /// independence, DOIT/DIT/`Zkt` whitelist, and mandatory ephemeral secret wipes).
 verify_cryptosafe_cert(cert: CryptosafeCert) -> SelfCheckRes {
@@ -331,64 +396,14 @@ verify_cryptosafe_cert(cert: CryptosafeCert) -> SelfCheckRes {
       initial .err: #ok | #err(SelfCertError) = #ok;
       while i < cert.ops.len && match err { #ok -> true, _ -> false };
       op = cert.ops[i] else #outOfBounds -> CryptoOp(kind: #ctConstPub, dst: -1, a: 0, b: 0, c: 0);
-      ta = sc_get(taint, op.a, 0);
-      tb = sc_get(taint, op.b, 0);
-      tc = sc_get(taint, op.c, 0);
-      match op.kind {
-        #ctConstPub -> if op.dst < 0 || op.dst >= nr {
-          err' = #err(#cryptoMalformed);
-        } else {
-          taint' = sc_set(taint, op.dst, 0);
-        },
-        #ctLoadSecret -> if op.dst < 0 || op.dst >= nr {
-          err' = #err(#cryptoMalformed);
-        } else {
-          taint' = sc_set(taint, op.dst, 1);
-          wiped' = sc_set(wiped, op.dst, 0);
-        },
-        #ctAlu -> if op.dst < 0 || op.dst >= nr {
-          err' = #err(#cryptoMalformed);
-        } else {
-          taint' = sc_set(taint, op.dst, imax(ta, tb));
-        },
-        #ctCmov -> if op.dst < 0 || op.dst >= nr {
-          err' = #err(#cryptoMalformed);
-        } else {
-          taint' = sc_set(taint, op.dst, imax(ta, imax(tb, tc)));
-        },
-        #ctBranch -> if ta != 0 {
-          err' = #err(#cryptoSecretBranch(i));
-        },
-        #ctMemIdx -> if ta != 0 {
-          err' = #err(#cryptoSecretMemIndex(i));
-        },
-        #ctVarTimeDiv -> if ta != 0 || tb != 0 {
-          err' = #err(#cryptoVarTimeOp(i));
-        },
-        #ctPubOut -> if ta != 0 {
-          err' = #err(#cryptoSecretLeak(i));
-        },
-        #ctWipe -> if op.a < 0 || op.a >= nr {
-          err' = #err(#cryptoMalformed);
-        } else {
-          taint' = sc_set(taint, op.a, 0);
-          wiped' = sc_set(wiped, op.a, 1);
-        },
-      };
+      (nt, nw, st) = step_crypto_op(op, i, nr, taint, wiped);
+      taint' = nt;
+      wiped' = nw;
+      err' = st;
     };
     match sim.err {
       #err(e) -> #err(e),
-      #ok -> {
-        bad_w = loop k {
-          initial .bad = -1;
-          while k < cert.ephemeral_secret_regs.len && bad < 0;
-          r = sc_get(cert.ephemeral_secret_regs, k, -1);
-          if r < 0 || r >= nr || sc_get(sim.wiped, r, 0) != 1 {
-            bad' = r;
-          };
-        }.bad;
-        if bad_w >= 0 { #err(#cryptoMissingWipe(bad_w)) } else { #ok(cert.ops.len) }
-      },
+      #ok -> check_crypto_wipes(cert.ephemeral_secret_regs, nr, sim.wiped, sim.taint, cert.ops.len),
     }
   }
 }

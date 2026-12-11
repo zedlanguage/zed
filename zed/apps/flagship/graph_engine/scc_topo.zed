@@ -134,9 +134,10 @@ local tarjan_visit(g: CsrGraph, st0: TarjanSt, start: int) -> TarjanSt {
         dfs_e' = dfs_e1;
       };
     } else {
-      u_rest = dfs_u.slice(0, top);
+      u_rest = match dfs_u.pop() { #empty -> [], (r, _) -> r };
+      e_rest = match dfs_e.pop() { #empty -> [], (r, _) -> r };
       dfs_u' = u_rest;
-      dfs_e' = dfs_e.slice(0, top);
+      dfs_e' = e_rest;
       fin_low = get_int(st.lowlink, u, 0);
       st1 = if fin_low == get_int(st.index, u, 0) then tarjan_pop_scc(st, u) else st;
       if u_rest.len > 0 {
@@ -224,9 +225,9 @@ local int_heap_pop(heap: [int]) -> ([int], int) {
   root = get_int(heap, 0, 0);
   m = heap.len;
   if m <= 1 { ([], root) } else {
-    last = get_int(heap, m - 1, 0);
-    h0 = set_int(heap.slice(0, m - 1), 0, last);
-    n = m - 1;
+    (h_pop, last) = match heap.pop() { #empty -> ([], 0), (r, v) -> (r, v) };
+    h0 = set_int(h_pop, 0, last);
+    n = h0.len;
     h_fin = loop {
       initial .h = h0;
       initial idx = 0;

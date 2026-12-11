@@ -98,7 +98,19 @@ struct TwoWordFixture {
     w0: Option<OwnedWord>,
     w1: Option<OwnedWord>,
     scalar0: i64,
-    scalar1: i64,
+    probes: Vec<(i64, i64)>,
+}
+
+impl TwoWordFixture {
+    fn new(ctx: RtContext, w0: Option<OwnedWord>, w1: Option<OwnedWord>, scalar0: i64) -> Self {
+        Self {
+            ctx: RefCell::new(ctx),
+            w0,
+            w1,
+            scalar0,
+            probes: Vec::new(),
+        }
+    }
 }
 
 impl Drop for TwoWordFixture {
@@ -110,6 +122,7 @@ impl Drop for TwoWordFixture {
         if let Some(w) = self.w1.take() {
             let _ = ctx.heap.release(w);
         }
+        assert_eq!(ctx.heap.live_objects(), 0, "TwoWordFixture leaked RtHeap");
     }
 }
 
@@ -179,13 +192,7 @@ fn scaling_farkas_direct_replay_1x_8x() -> BenchRes {
             let w0 = bj.jit.call_by_name_owned(s_prob, &mut ctx, &[&nw]).ok();
             let w1 = bj.jit.call_by_name_owned(s_mult, &mut ctx, &[&nw]).ok();
             assert!(w0.is_some() && w1.is_some());
-            TwoWordFixture {
-                ctx: RefCell::new(ctx),
-                w0,
-                w1,
-                scalar0: 0,
-                scalar1: 0,
-            }
+            TwoWordFixture::new(ctx, w0, w1, 0)
         },
         |fx| {
             if let (Some(p), Some(m)) = (fx.w0.as_ref(), fx.w1.as_ref()) {
@@ -219,13 +226,7 @@ fn scaling_perceus_rc_and_trace_order_replay_1x_8x() -> BenchRes {
             let w0 = bj.jit.call_by_name_owned(s_rc_b, &mut ctx, &[&nw]).ok();
             let w1 = bj.jit.call_by_name_owned(s_to_b, &mut ctx, &[&nw]).ok();
             assert!(w0.is_some() && w1.is_some());
-            TwoWordFixture {
-                ctx: RefCell::new(ctx),
-                w0,
-                w1,
-                scalar0: 0,
-                scalar1: 0,
-            }
+            TwoWordFixture::new(ctx, w0, w1, 0)
         },
         |fx| {
             if let (Some(rc), Some(to)) = (fx.w0.as_ref(), fx.w1.as_ref()) {
@@ -261,13 +262,7 @@ fn scaling_abc_binary_cert_verify_1x_8x() -> BenchRes {
                 .as_ref()
                 .and_then(|p| bj.jit.call_by_name_owned(s_seal, &mut ctx, &[p]).ok());
             assert!(pay.is_some() && env.is_some());
-            TwoWordFixture {
-                ctx: RefCell::new(ctx),
-                w0: env,
-                w1: pay,
-                scalar0: 0,
-                scalar1: 0,
-            }
+            TwoWordFixture::new(ctx, env, pay, 0)
         },
         |fx| {
             if let (Some(env), Some(pay)) = (fx.w0.as_ref(), fx.w1.as_ref()) {
@@ -300,13 +295,7 @@ fn scaling_diamond_pins_resolution_1x_8x() -> BenchRes {
                 .as_ref()
                 .and_then(|p| bj.jit.call_by_name_owned(s_nodes, &mut ctx, &[p]).ok());
             assert!(pins.is_some() && nodes.is_some());
-            TwoWordFixture {
-                ctx: RefCell::new(ctx),
-                w0: pins,
-                w1: nodes,
-                scalar0: n as i64,
-                scalar1: 0,
-            }
+            TwoWordFixture::new(ctx, pins, nodes, n as i64)
         },
         |fx| {
             if let (Some(pins), Some(nodes)) = (fx.w0.as_ref(), fx.w1.as_ref()) {
@@ -343,20 +332,17 @@ fn scaling_o1_expect_zero_axiom_whitelist_and_pin_lookup() -> BenchRes {
                 .call_by_name_owned(s_ax_tbl, &mut ctx, &[&nw])
                 .ok();
             assert!(tbl.is_some());
-            TwoWordFixture {
-                ctx: RefCell::new(ctx),
-                w0: tbl,
-                w1: None,
-                scalar0: 2,
-                scalar1: 0,
-            }
+            TwoWordFixture::new(ctx, tbl, None, n as i64)
         },
         |fx| {
             if let Some(tbl) = fx.w0.as_ref() {
                 let mut ctx = fx.ctx.borrow_mut();
+                let n_sz = fx.scalar0;
+                let stride = n_sz / 64;
                 let mut acc = 0i64;
                 for i in 0..64 {
-                    let code = OwnedWord::int(i % 4);
+                    // Probe evenly across the full size-`n` table (`0..<n`), hitting every trie depth.
+                    let code = OwnedWord::int((i * stride + (i % 4)) % n_sz);
                     let v = call_i64(
                         &abc_bj.jit,
                         s_ax_get,
@@ -390,34 +376,34 @@ fn scaling_o1_expect_zero_axiom_whitelist_and_pin_lookup() -> BenchRes {
             let tbl = pins
                 .as_ref()
                 .and_then(|p| dp_bj.jit.call_by_name_owned(s_idx, &mut ctx, &[p]).ok());
-            let probe_idx = OwnedWord::int((n as i64) - 1);
-            let (khi, klo) = if let Some(p) = pins.as_ref() {
-                (
-                    call_i64(&dp_bj.jit, s_hi, &mut ctx, &[p, &probe_idx]),
-                    call_i64(&dp_bj.jit, s_lo, &mut ctx, &[p, &probe_idx]),
-                )
-            } else {
-                (0, 0)
-            };
+            let mut probes = Vec::with_capacity(64);
+            if let Some(p) = pins.as_ref() {
+                for k in 0..64 {
+                    let probe_idx = OwnedWord::int(((k * 2 * n) / 64) as i64);
+                    let khi = call_i64(&dp_bj.jit, s_hi, &mut ctx, &[p, &probe_idx]);
+                    let klo = call_i64(&dp_bj.jit, s_lo, &mut ctx, &[p, &probe_idx]);
+                    probes.push((khi, klo));
+                }
+            }
             if let Some(p) = pins {
                 let _ = ctx.heap.release(p);
             }
-            assert!(tbl.is_some());
+            assert!(tbl.is_some() && probes.len() == 64);
             TwoWordFixture {
                 ctx: RefCell::new(ctx),
                 w0: tbl,
                 w1: None,
-                scalar0: khi,
-                scalar1: klo,
+                scalar0: 0,
+                probes,
             }
         },
         |fx| {
             if let Some(tbl) = fx.w0.as_ref() {
                 let mut ctx = fx.ctx.borrow_mut();
-                let hi = OwnedWord::int(fx.scalar0);
-                let lo = OwnedWord::int(fx.scalar1);
                 let mut acc = 0i64;
-                for _ in 0..64 {
+                for &(khi, klo) in &fx.probes {
+                    let hi = OwnedWord::int(khi);
+                    let lo = OwnedWord::int(klo);
                     let slot = call_i64(
                         &dp_bj.jit,
                         s_get,

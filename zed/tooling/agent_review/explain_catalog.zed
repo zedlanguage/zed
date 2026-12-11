@@ -114,6 +114,31 @@ explain_code_probe_o1(code: Utf8String) -> int {
   id * 16 + explain_category_tag_o1(id)
 }
 
+/// Builds a dense size-[n] diagnostic ID lookup table for `$O(1)` zero-allocation table-lookup benchmarks.
+///
+/// ## Params
+/// - [n]: Requested table size (clamped to `>= 16`).
+///
+/// ## Returns
+/// Size-`max(n, 16)` array mapping slot `i` to catalog ID `(i mod 16) + 1`.
+build_explain_index_o1(n: int) -> [int] {
+  k = if n < 16 then 16 else n;
+  for i in 0..<k { i mod 16 + 1 }
+}
+
+/// Zero-allocation `$O(1)` lookup of packed `(id * 16 + category_tag)` at slot [idx] in [table].
+///
+/// ## Params
+/// - [table]: Prebuilt diagnostic ID table from [build_explain_index_o1].
+/// - [idx]: Zero-based slot index.
+///
+/// ## Returns
+/// Packed non-negative tag (`0` if out of bounds).
+lookup_explain_index_o1(table: [int], idx: int) -> int {
+  raw = table[idx] else #outOfBounds -> 0;
+  if raw >= 1 && raw <= 16 then raw * 16 + explain_category_tag_o1(raw) else 0
+}
+
 /// Materializes rules `1..=4` of the catalog via exhaustive bounded matching.
 ///
 /// ## Params

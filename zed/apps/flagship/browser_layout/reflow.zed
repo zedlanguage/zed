@@ -2,7 +2,7 @@
 //!
 //! Mutating a leaf node's text or inline style recomputes only its affected ancestor/sibling cone in
 //! `$O(\text{depth})$` (or `$O(1)` when a fixed-size container absorbs the change) while producing geometry
-//! bit-identical to full batch layout.
+//! bit-identical to full batch layout, including hidden-ancestor mutations and multi-level unhiding.
 
 import css_cascade.{compute_node_style, style_get, style_set_node};
 
@@ -12,23 +12,93 @@ import layout.{LayoutState, measure_node, position_children, subtree_bfs};
 
 import util.{get_int, get_str, set_int, set_str};
 
-/// Checks whether [target] appears in the short dirty ancestor [chain] (`$O(\text{depth})$`).
+/// Returns `true` iff any strict ancestor of [u] has `display: none` (`$O(\text{depth})$`).
 ///
 /// ## Params
-/// - [chain]: Dirty ancestor ID chain.
-/// - [target]: Candidate child node index.
+/// - [dom]: DOM tree.
+/// - [styles]: Flat stride-7 computed CSS styles.
+/// - [u]: Starting node index.
 ///
 /// ## Returns
-/// `true` iff [target] is in [chain].
-local in_chain(chain: [int], target: int) -> bool = loop i {
-  initial .found = false;
-  while i < chain.len && !found;
-  if get_int(chain, i, -1) == target {
-    found' = true;
+/// `true` when an enclosing ancestor hides [u].
+local has_hidden_ancestor(dom: DomTree, styles: [int], u: int) -> bool = loop {
+  initial cur = get_int(dom.parent, u, -1);
+  initial .hidden = false;
+  while cur >= 0 && !hidden;
+  if style_get(styles, cur, 4) == 2 {
+    hidden' = true;
+  } else {
+    cur' = get_int(dom.parent, cur, -1);
   };
-}.found;
+}.hidden;
 
-/// Top-down dirty-cone repositioning from [root_u], skipping subtrees whose origin and size are unchanged.
+/// Zeroes `(xs, ys, ws, hs)` for every node in the newly hidden subtree rooted at [node_id].
+///
+/// ## Params
+/// - [dom]: DOM tree.
+/// - [styles]: Updated computed styles.
+/// - [state]: Existing layout state.
+/// - [node_id]: Newly hidden subtree root.
+///
+/// ## Returns
+/// Tuple `(xs, ys, ws, hs, count)`.
+local zero_hidden_subtree(dom: DomTree, styles: [int], state: LayoutState, node_id: int) -> (
+  [int],
+  [int],
+  [int],
+  [int],
+  int,
+) {
+  sub = subtree_bfs(dom, styles, node_id, false);
+  z = loop i {
+    initial .xs = state.xs;
+    initial .ys = state.ys;
+    initial .ws = state.ws;
+    initial .hs = state.hs;
+    while i < sub.len;
+    v = get_int(sub, i, 0);
+    xs' = set_int(xs, v, 0);
+    ys' = set_int(ys, v, 0);
+    ws' = set_int(ws, v, 0);
+    hs' = set_int(hs, v, 0);
+  };
+  (z.xs, z.ys, z.ws, z.hs, sub.len)
+}
+
+/// Bottom-up re-measures every visible node in the newly shown subtree rooted at [node_id].
+///
+/// ## Params
+/// - [dom]: DOM tree.
+/// - [styles]: Updated computed styles.
+/// - [state]: Existing layout state.
+/// - [node_id]: Newly shown subtree root.
+///
+/// ## Returns
+/// Tuple `(ws, hs, count)`.
+local measure_shown_subtree(dom: DomTree, styles: [int], state: LayoutState, node_id: int) -> (
+  [int],
+  [int],
+  int,
+) {
+  sub = subtree_bfs(dom, styles, node_id, true);
+  m = sub.len;
+  ms = loop step {
+    initial .ws = state.ws;
+    initial .hs = state.hs;
+    while step < m;
+    v = get_int(sub, m - 1 - step, 0);
+    (nw, nh) = measure_node(dom, styles, ws, hs, state.viewport_w, v);
+    ws' = set_int(ws, v, nw);
+    hs' = set_int(hs, v, nh);
+  };
+  (ms.ws, ms.hs, m)
+}
+
+/// Top-down dirty-cone repositioning from [root_u] in `$O(\text{cone})$` without scanning [chain].
+///
+/// Encodes per-node traversal state in a single parallel tag `q_tag`: `>= 0` is the node's index in [chain]
+/// (giving `$O(1)` lookup of the sole dirty child `chain[ci - 1]`), `-1` is a moved non-chain container, and
+/// `-2` forces repositioning of the entire visible subtree (used when unhiding multi-level subtrees).
 ///
 /// ## Params
 /// - [dom]: DOM tree.
@@ -38,7 +108,8 @@ local in_chain(chain: [int], target: int) -> bool = loop i {
 /// - [ws]: Updated widths.
 /// - [hs]: Updated heights.
 /// - [root_u]: Highest container whose children may have moved.
-/// - [chain]: Dirty ancestor chain traversed even when its own origin did not shift.
+/// - [chain]: Dirty ancestor chain ordered `[start_u, ..., root_u]`.
+/// - [force_sub]: Node index whose entire visible subtree must be repositioned (`-1` if none).
 ///
 /// ## Returns
 /// Tuple `(xs, ys, touched)` with updated positions and count of visited containers.
@@ -51,29 +122,41 @@ local reposition_dirty_cone(
   hs: [int],
   root_u: int,
   chain: [int],
+  force_sub: int,
 ) -> ([int], [int], int) {
+  root_tag = if root_u == force_sub then -2 else chain.len - 1;
   st = loop {
     initial q: [int] = [root_u];
+    initial q_tag: [int] = [root_tag];
     initial head = 0;
     initial .xs = xs0;
     initial .ys = ys0;
     initial .touched = 0;
     while head < q.len;
     u = get_int(q, head, 0);
+    tag = get_int(q_tag, head, -1);
+    next_c = if tag > 0 then get_int(chain, tag - 1, -1) else -1;
     if style_get(styles, u, 4) != 2 && get_int(dom.first_child, u, -1) >= 0 {
       (nx, ny) = position_children(dom, styles, xs, ys, ws, hs, u);
-      q' = loop {
+      enq = loop {
         initial c = get_int(dom.first_child, u, -1);
         initial .q2 = q;
+        initial .t2 = q_tag;
         while c >= 0;
-        moved = get_int(nx, c, 0) != get_int(xs, c, 0)
-          || get_int(ny, c, 0) != get_int(ys, c, 0)
-          || in_chain(chain, c);
+        cf = tag == -2 || c == force_sub;
+        is_ch = c == next_c;
+        moved = cf
+          || is_ch
+          || get_int(nx, c, 0) != get_int(xs, c, 0)
+          || get_int(ny, c, 0) != get_int(ys, c, 0);
         if moved && style_get(styles, c, 4) != 2 && get_int(dom.first_child, c, -1) >= 0 {
           q2' = q2.push(c);
+          t2' = t2.push(if cf then -2 else if is_ch then tag - 1 else -1);
         };
         c' = get_int(dom.next_sibling, c, -1);
-      }.q2;
+      };
+      q' = enq.q2;
+      q_tag' = enq.t2;
       xs' = nx;
       ys' = ny;
       touched' = touched + 1;
@@ -97,6 +180,7 @@ local reposition_dirty_cone(
 /// - [parent_dirty]: `true` when [start_u]'s margin or visibility changed (parent must reposition).
 /// - [self_children_dirty]: `true` when [start_u]'s own children must be repositioned.
 /// - [extra_work]: Additional nodes touched by hiding/showing a subtree.
+/// - [force_sub]: Node index whose entire visible subtree must be repositioned (`-1` if none).
 ///
 /// ## Returns
 /// Updated [LayoutState] bit-identical to `layout_full(dom, state.sheet, state.viewport_w)`.
@@ -112,6 +196,7 @@ local propagate_dirty_cone(
   parent_dirty: bool,
   self_children_dirty: bool,
   extra_work: int,
+  force_sub: int,
 ) -> LayoutState {
   (w0, h0) = measure_node(dom, styles, ws0, hs0, state.viewport_w, start_u);
   same0 = w0 == get_int(ws0, start_u, 0) && h0 == get_int(hs0, start_u, 0);
@@ -140,7 +225,17 @@ local propagate_dirty_cone(
       cut' = if same then 1 else 0;
       cur' = if same then -1 else get_int(dom.parent, cur, -1);
     };
-    (rx, ry, touched) = reposition_dirty_cone(dom, styles, xs0, ys0, up.ws, up.hs, up.dirty_root, up.chain);
+    (rx, ry, touched) = reposition_dirty_cone(
+      dom,
+      styles,
+      xs0,
+      ys0,
+      up.ws,
+      up.hs,
+      up.dirty_root,
+      up.chain,
+      force_sub,
+    );
     state with {
       dom = dom,
       styles = styles,
@@ -168,59 +263,55 @@ reflow_inline_style(state: LayoutState, node_id: int, new_inline_style: Utf8Stri
   if node_id <= 0 || node_id >= n || get_str(state.dom.tags, node_id, "") == "#text" { state } else {
     dom1 = state.dom with { inline_styles = set_str(state.dom.inline_styles, node_id, new_inline_style) };
     ns = compute_node_style(dom1, state.sheet, node_id);
-    old_disp = style_get(state.styles, node_id, 4);
-    new_disp = get_int(ns, 4, 0);
     styles1 = style_set_node(state.styles, node_id, ns);
-    hid = old_disp != 2 && new_disp == 2;
-    shown = old_disp == 2 && new_disp != 2;
-    parent_dirty = style_get(state.styles, node_id, 3) != get_int(ns, 3, 0) || hid || shown;
-    kids_dirty = shown
-      || style_get(state.styles, node_id, 2) != get_int(ns, 2, 0)
-      || style_get(state.styles, node_id, 5) != get_int(ns, 5, 0)
-      || style_get(state.styles, node_id, 6) != get_int(ns, 6, 0)
-      || old_disp != new_disp;
-    if hid {
-      sub = subtree_bfs(dom1, styles1, node_id, false);
-      z = loop i {
-        initial .xs = state.xs;
-        initial .ys = state.ys;
-        initial .ws = state.ws;
-        initial .hs = state.hs;
-        while i < sub.len;
-        v = get_int(sub, i, 0);
-        xs' = set_int(xs, v, 0);
-        ys' = set_int(ys, v, 0);
-        ws' = set_int(ws, v, 0);
-        hs' = set_int(hs, v, 0);
-      };
-      propagate_dirty_cone(state, dom1, styles1, z.xs, z.ys, z.ws, z.hs, node_id, true, false, sub.len)
-    } else if shown {
-      sub = subtree_bfs(dom1, styles1, node_id, true);
-      m = sub.len;
-      ms = loop step {
-        initial .ws = state.ws;
-        initial .hs = state.hs;
-        while step < m;
-        v = get_int(sub, m - 1 - step, 0);
-        (nw, nh) = measure_node(dom1, styles1, ws, hs, state.viewport_w, v);
-        ws' = set_int(ws, v, nw);
-        hs' = set_int(hs, v, nh);
-      };
-      propagate_dirty_cone(state, dom1, styles1, state.xs, state.ys, ms.ws, ms.hs, node_id, true, true, m)
+    if has_hidden_ancestor(dom1, styles1, node_id) {
+      state with { dom = dom1, styles = styles1, recomputed = 1, early_cutoffs = state.early_cutoffs + 1 }
     } else {
-      propagate_dirty_cone(
-        state,
-        dom1,
-        styles1,
-        state.xs,
-        state.ys,
-        state.ws,
-        state.hs,
-        node_id,
-        parent_dirty,
-        kids_dirty,
-        0,
-      )
+      old_disp = style_get(state.styles, node_id, 4);
+      new_disp = get_int(ns, 4, 0);
+      hid = old_disp != 2 && new_disp == 2;
+      shown = old_disp == 2 && new_disp != 2;
+      parent_dirty = style_get(state.styles, node_id, 3) != get_int(ns, 3, 0) || hid || shown;
+      kids_dirty = shown
+        || style_get(state.styles, node_id, 2) != get_int(ns, 2, 0)
+        || style_get(state.styles, node_id, 5) != get_int(ns, 5, 0)
+        || style_get(state.styles, node_id, 6) != get_int(ns, 6, 0)
+        || old_disp != new_disp;
+      if hid {
+        (xs1, ys1, ws1, hs1, cnt) = zero_hidden_subtree(dom1, styles1, state, node_id);
+        propagate_dirty_cone(state, dom1, styles1, xs1, ys1, ws1, hs1, node_id, true, false, cnt, -1)
+      } else if shown {
+        (ws1, hs1, cnt) = measure_shown_subtree(dom1, styles1, state, node_id);
+        propagate_dirty_cone(
+          state,
+          dom1,
+          styles1,
+          state.xs,
+          state.ys,
+          ws1,
+          hs1,
+          node_id,
+          true,
+          true,
+          cnt,
+          node_id,
+        )
+      } else {
+        propagate_dirty_cone(
+          state,
+          dom1,
+          styles1,
+          state.xs,
+          state.ys,
+          state.ws,
+          state.hs,
+          node_id,
+          parent_dirty,
+          kids_dirty,
+          0,
+          -1,
+        )
+      }
     }
   }
 }
@@ -243,19 +334,24 @@ reflow_text(state: LayoutState, node_id: int, new_text: Utf8String) -> LayoutSta
     };
     if target < 0 { state } else {
       dom1 = state.dom with { texts = set_str(state.dom.texts, target, new_text.trim()) };
-      propagate_dirty_cone(
-        state,
-        dom1,
-        state.styles,
-        state.xs,
-        state.ys,
-        state.ws,
-        state.hs,
-        target,
-        false,
-        false,
-        0,
-      )
+      if style_get(state.styles, target, 4) == 2 || has_hidden_ancestor(dom1, state.styles, target) {
+        state with { dom = dom1, recomputed = 1, early_cutoffs = state.early_cutoffs + 1 }
+      } else {
+        propagate_dirty_cone(
+          state,
+          dom1,
+          state.styles,
+          state.xs,
+          state.ys,
+          state.ws,
+          state.hs,
+          target,
+          false,
+          false,
+          0,
+          -1,
+        )
+      }
     }
   }
 }

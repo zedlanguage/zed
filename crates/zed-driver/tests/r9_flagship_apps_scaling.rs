@@ -277,6 +277,23 @@ fn build_single_str_fixture(payload: &str) -> Result<HeapFixture, String> {
     Ok(HeapFixture::new(ctx, vec![w]))
 }
 
+fn gen_mismatched_html(n: usize) -> String {
+    let mut s = String::with_capacity(n * 12);
+    for _ in 0..n {
+        s.push_str("<div>");
+    }
+    for _ in 0..n {
+        s.push_str("</span>");
+    }
+    s
+}
+
+fn build_browser_mismatch_fixture(n: usize) -> Result<HeapFixture, String> {
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let h = alloc_str(&mut ctx, &gen_mismatched_html(n))?;
+    Ok(HeapFixture::new(ctx, vec![h]))
+}
+
 const BROWSER_GLUE: &str = r#"
 import css_parse.{parse_css};
 import html.{dom_find_by_id, parse_html};
@@ -287,6 +304,7 @@ bench_browser_full(h: Utf8String, c: Utf8String, vp: int) -> int {
   st = layout_full(parse_html(h), parse_css(c), vp);
   st.dom.tags.len + st.recomputed
 }
+bench_browser_mismatch(h: Utf8String) -> int = parse_html(h).recovered_errors;
 bench_prep_state(h: Utf8String, c: Utf8String, vp: int) -> LayoutState =
   layout_full(parse_html(h), parse_css(c), vp);
 bench_find_target(st: LayoutState, tid: Utf8String) -> int =
@@ -359,6 +377,22 @@ fn r9_flagship_apps_pmu_scaling_and_negative_controls() -> TestRes {
         BytesExpectation::MustAllocate,
         PREFERRED_RATIO,
         PREFERRED_RATIO,
+    )?;
+
+    let sym_br_mm = br_jit.sym("bench_browser_mismatch")?;
+    let r_br_mm = check_scaling(
+        "r9_flagship_browser_mismatch_64_to_512",
+        64,
+        3,
+        build_browser_mismatch_fixture,
+        |fx| invoke_expect_pos(&br_jit.jit, sym_br_mm, fx),
+    )?;
+    r_br_mm.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    assert_report(
+        &r_br_mm,
+        BytesExpectation::MustAllocate,
+        HARD_LIMIT_RATIO,
+        HARD_LIMIT_RATIO,
     )?;
 
     let sym_br_reflow = br_jit.sym("bench_browser_reflow")?;

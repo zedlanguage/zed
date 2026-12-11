@@ -18,11 +18,11 @@ struct DomainRange { lo: int, hi: int }
 /// - [bound]: Constant integer bound.
 struct IntervalAtom { var_id: int[0..], op: int[0..=5], bound: int }
 
-/// Returns the wide default integer domain `[-9007199254740991, 9007199254740991]`.
+/// Returns the full signed 64-bit default integer domain `[-2^63, 2^63 - 1]`.
 ///
 /// ## Returns
 /// Singleton wide [DomainRange] array.
-default_int_domain() -> [DomainRange] = [DomainRange(lo: -9007199254740991, hi: 9007199254740991)];
+default_int_domain() -> [DomainRange] = [DomainRange(lo: -9223372036854775807 - 1, hi: 9223372036854775807)];
 
 /// Intersects disjoint interval union [ranges] with `[q_lo, q_hi]`.
 ///
@@ -79,7 +79,39 @@ exclude_point(ranges: [DomainRange], val: int) -> [DomainRange] = loop i {
   };
 }.out;
 
-/// Applies a single [IntervalAtom] constraint to [ranges].
+/// Computes the exact `(min_lo, max_hi)` envelope of non-empty [ranges] without clipping large domains.
+///
+/// ## Params
+/// - [ranges]: Non-empty range union.
+///
+/// ## Returns
+/// Pair `(min_lo, max_hi)` spanning every interval in [ranges].
+local range_envelope(ranges: [DomainRange]) -> (int, int) = match ranges[0] {
+  #outOfBounds -> (0, -1),
+  r0 -> {
+    st = loop i {
+      initial .lo = r0.lo;
+      initial .hi = r0.hi;
+      while i < ranges.len;
+      match ranges[i] {
+        #outOfBounds -> {
+          break;
+        },
+        r -> {
+          if r.lo < lo {
+            lo' = r.lo;
+          };
+          if r.hi > hi {
+            hi' = r.hi;
+          };
+        },
+      };
+    };
+    (st.lo, st.hi)
+  },
+};
+
+/// Applies a single [IntervalAtom] constraint to [ranges] without artificial 53-bit clipping.
 ///
 /// ## Params
 /// - [ranges]: Current feasible range union.
@@ -87,9 +119,10 @@ exclude_point(ranges: [DomainRange], val: int) -> [DomainRange] = loop i {
 ///
 /// ## Returns
 /// Tightened feasible range union.
-apply_interval_atom(ranges: [DomainRange], atom: IntervalAtom) -> [DomainRange] {
-  min_b = -9007199254740991;
-  max_b = 9007199254740991;
+apply_interval_atom(ranges: [DomainRange], atom: IntervalAtom) -> [DomainRange] = if ranges.len == 0 {
+  []
+} else {
+  (min_b, max_b) = range_envelope(ranges);
   match atom.op {
     0 -> intersect_ranges(ranges, atom.bound, max_b),
     1 -> intersect_ranges(ranges, atom.bound + 1, max_b),
@@ -98,7 +131,7 @@ apply_interval_atom(ranges: [DomainRange], atom: IntervalAtom) -> [DomainRange] 
     4 -> intersect_ranges(ranges, atom.bound, atom.bound),
     5 -> exclude_point(ranges, atom.bound),
   }
-}
+};
 
 /// Filters valid non-empty ranges from [ds], falling back to [default_int_domain] when empty.
 ///

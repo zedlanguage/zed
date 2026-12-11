@@ -4,7 +4,8 @@
 //! directed and undirected weighted graphs with fail-closed validation (`#graphError(Utf8String)`).
 
 import util.{
-  byte_or0,
+  b_get,
+  b_str,
   fill_f64s,
   fill_ints,
   get_f64,
@@ -55,9 +56,10 @@ struct CsrGraph {
 /// ## Returns
 /// Constructed [CsrGraph] or `#graphError(msg)` on invalid endpoints or mismatched lengths.
 build_csr(n_verts: int, directed: bool, raw_u: [int], raw_v: [int], raw_w: [f64]) -> CsrGraph
-  | #graphError(Utf8String) = if n_verts < 0 || raw_u.len != raw_v.len || raw_u.len != raw_w.len {
-  #graphError("invalid vertex count or mismatched edge arrays")
-} else {
+  | #graphError(Utf8String) = if n_verts < 0
+  || n_verts > 1_000_000
+  || raw_u.len != raw_v.len
+  || raw_u.len != raw_w.len { #graphError("invalid vertex count or mismatched edge arrays") } else {
   m = raw_u.len;
   deg = loop i {
     initial .cnts = fill_ints(n_verts, 0);
@@ -138,13 +140,14 @@ local clean_graph_lines(src: Utf8String) -> [Utf8String] {
       initial .acc = out;
       while j < subs.len;
       raw = get_str(subs, j, "");
-      n = raw.byte_len;
+      bs = raw.bytes();
+      n = bs.len;
       hash = loop {
         initial .k = 0;
-        while k < n && byte_or0(raw, k) != 35;
+        while k < n && b_get(bs, k) != 35;
         k' = k + 1;
       }.k;
-      ln = raw.slice(0, hash).trim();
+      ln = b_str(bs, 0, hash).trim();
       if ln.byte_len > 0 {
         acc' = acc.push(ln);
       };
@@ -160,11 +163,12 @@ local clean_graph_lines(src: Utf8String) -> [Utf8String] {
 /// ## Returns
 /// `#header(n)` if a valid `V=<n>` header, `#badHeader` if malformed `V=...`, or `#notHeader`.
 local check_v_header(ln: Utf8String) -> #header(int) | #badHeader | #notHeader {
-  n = ln.byte_len;
-  if n >= 2 && (byte_or0(ln, 0) == 86 || byte_or0(ln, 0) == 118) && byte_or0(ln, 1) == 61 {
-    match parse_int_strict(ln.slice(2, n)) {
+  bs = ln.bytes();
+  n = bs.len;
+  if n >= 2 && (b_get(bs, 0) == 86 || b_get(bs, 0) == 118) && b_get(bs, 1) == 61 {
+    match parse_int_strict(b_str(bs, 2, n)) {
       #invalidNum -> #badHeader,
-      v -> if v >= 0 then #header(v) else #badHeader,
+      v -> if v >= 0 && v <= 1_000_000 then #header(v) else #badHeader,
     }
   } else { #notHeader }
 }
@@ -334,22 +338,24 @@ parse_adj_list(src: Utf8String, directed: bool) -> CsrGraph | #graphError(Utf8St
           err' = "invalid `V=<n>` header";
         },
         #notHeader -> {
+          bs = ln.bytes();
+          ln_b = bs.len;
           colon = loop {
             initial .k = 0;
-            while k < ln.byte_len && byte_or0(ln, k) != 58;
+            while k < ln_b && b_get(bs, k) != 58;
             k' = k + 1;
           }.k;
-          if colon >= ln.byte_len {
+          if colon >= ln_b {
             err' = "expected `u: nbrs` in `" ++ ln ++ "`";
           } else {
-            match parse_int_strict(ln.slice(0, colon)) {
+            match parse_int_strict(b_str(bs, 0, colon)) {
               #invalidNum -> {
                 err' = "invalid vertex id in `" ++ ln ++ "`";
               },
               u -> if u < 0 {
                 err' = "negative vertex id in `" ++ ln ++ "`";
               } else {
-                match parse_adj_rhs(u, ln.slice(colon + 1, ln.byte_len).trim(), acc) {
+                match parse_adj_rhs(u, b_str(bs, colon + 1, ln_b).trim(), acc) {
                   #graphError(m) -> {
                     err' = m;
                   },

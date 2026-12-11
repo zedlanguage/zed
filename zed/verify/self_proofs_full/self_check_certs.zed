@@ -87,7 +87,12 @@ local check_trace_tiers12(t: TraceOrderInput) -> #ok | #err(SelfCertError) {
         bad' = i;
       };
     }.bad;
-    if vr_bad >= 0 { #err(#traceSnapshotViolation(vr_bad)) } else {
+    if vr_bad >= 0 { #err(#traceSnapshotViolation(vr_bad)) } else if t.disj_keys.len > 0
+      && (t.disj_off.len < 2
+        || sc_get(t.disj_off, 0, -1) != 0
+        || sc_get(t.disj_off, t.disj_off.len - 1, -1) != t.disj_keys.len) {
+      #err(#traceDisjointViolation(0))
+    } else if t.disj_keys.len == 0 && t.disj_off.len > 0 { #err(#traceDisjointViolation(0)) } else {
       nsets = if t.disj_off.len > 0 then t.disj_off.len - 1 else 0;
       d_bad = loop s {
         initial .bad = -1;
@@ -117,7 +122,8 @@ local check_trace_tiers12(t: TraceOrderInput) -> #ok | #err(SelfCertError) {
 /// Verifies Tier 3A hyperplane wavefronts, 3B recursive SCC descent, and 3C stream scoping.
 local check_trace_tier3(t: TraceOrderInput) -> #ok | #err(SelfCertError) {
   dim = t.hp_dim;
-  hp_bad = if dim <= 0 { if t.hp_deps.len == 0 then -1 else 0 } else if t.hp_normal.len != dim
+  hp_bad = if dim < 0 { 0 } else if dim == 0 { if t.hp_deps.len == 0 then -1 else 0 } else if t.hp_normal.len
+    != dim
     || t.hp_deps.len mod dim != 0 { 0 } else {
     nvec = t.hp_deps.len div dim;
     loop v {
@@ -141,11 +147,9 @@ local check_trace_tier3(t: TraceOrderInput) -> #ok | #err(SelfCertError) {
       while i < t.rec_src.len && bad < 0;
       u = sc_get(t.rec_src, i, -1);
       v = sc_get(t.rec_dst, i, -1);
-      if u < 0
-        || u >= t.rec_rank.len
-        || v < 0
-        || v >= t.rec_rank.len
-        || sc_get(t.rec_rank, v, 0) >= sc_get(t.rec_rank, u, 0) {
+      ru = sc_get(t.rec_rank, u, -1);
+      rv = sc_get(t.rec_rank, v, -1);
+      if u < 0 || u >= t.rec_rank.len || v < 0 || v >= t.rec_rank.len || ru < 0 || rv < 0 || rv >= ru {
         bad' = i;
       };
     }.bad;
@@ -354,11 +358,33 @@ local self_test_iv_and_rc() -> int {
     #err(#rcAliasedReuse(1)) -> 1,
     _ -> 0,
   };
-  ok_iv + bad_iv + ok_rc + bad_rc
+  bad_cg = match verify_interval_congruence_cert(
+    [
+      TransferCert(
+        op: #ivDiv,
+        a_iv: Interval(lo: 4, hi: 8),
+        b_iv: Interval(lo: 2, hi: 2),
+        out_iv: Interval(lo: 2, hi: 4),
+        a_cg: Congruence(rem: 0, modulus: 1),
+        b_cg: Congruence(rem: 0, modulus: 1),
+        out_cg: Congruence(rem: 0, modulus: 0),
+      ),
+    ],
+  ) {
+    #err(#unsoundCongruence(0)) -> 1,
+    _ -> 0,
+  };
+  bad_th = match verify_perceus_rc_cert(
+    PerceusRcCert(num_slots: 1, gamma_in: [0], gamma_out: [0], theta_slots: [-5], ops: []),
+  ) {
+    #err(#rcThetaImbalance(0)) -> 1,
+    _ -> 0,
+  };
+  ok_iv + bad_iv + bad_cg + ok_rc + bad_rc + bad_th
 }
 
-/// Self-test helper covering `TraceOrderCert` stratification and `@cryptosafe` non-interference.
-local self_test_trace_and_crypto() -> int {
+/// Self-test helper covering `TraceOrderCert` stratification and adversarial negatives.
+local self_test_trace() -> int {
   ok_to = verify_trace_bench_status(build_trace_bench_cert(8));
   bad_to = match verify_trace_order_cert(
     TraceOrderInput(
@@ -387,6 +413,11 @@ local self_test_trace_and_crypto() -> int {
     #err(#traceRankViolation(0)) -> 1,
     _ -> 0,
   };
+  ok_to + bad_to
+}
+
+/// Self-test helper covering `@cryptosafe` non-interference, re-taint-after-wipe, and OOB rejections.
+local self_test_crypto() -> int {
   ok_ct = verify_crypto_status(
     CryptosafeCert(
       num_regs: 3,
@@ -413,13 +444,43 @@ local self_test_trace_and_crypto() -> int {
     #err(#cryptoSecretBranch(1)) -> 1,
     _ -> 0,
   };
-  ok_to + bad_to + ok_ct + bad_ct
+  bad_retaint = match verify_cryptosafe_cert(
+    CryptosafeCert(
+      num_regs: 3,
+      ephemeral_secret_regs: [1],
+      ops: [
+        CryptoOp(kind: #ctLoadSecret, dst: 1, a: 0, b: 0, c: 0),
+        CryptoOp(kind: #ctAlu, dst: 2, a: 1, b: 0, c: 0),
+        CryptoOp(kind: #ctWipe, dst: 0, a: 1, b: 0, c: 0),
+        CryptoOp(kind: #ctAlu, dst: 1, a: 2, b: 0, c: 0),
+      ],
+    ),
+  ) {
+    #err(#cryptoMissingWipe(0)) -> 1,
+    _ -> 0,
+  };
+  bad_neg_eph = match verify_cryptosafe_cert(
+    CryptosafeCert(num_regs: 2, ephemeral_secret_regs: [-5], ops: []),
+  ) {
+    #err(#cryptoMissingWipe(0)) -> 1,
+    _ -> 0,
+  };
+  bad_oob_reg = match verify_cryptosafe_cert(
+    CryptosafeCert(
+      num_regs: 2,
+      ephemeral_secret_regs: [],
+      ops: [CryptoOp(kind: #ctBranch, dst: 0, a: 99, b: 0, c: 0)],
+    ),
+  ) {
+    #err(#cryptoMalformed) -> 1,
+    _ -> 0,
+  };
+  ok_ct + bad_ct + bad_retaint + bad_neg_eph + bad_oob_reg
 }
 
 /// Self-check verifying all 4 checker self-proof domains plus fail-closed tamper rejections.
-self_check_certs_self_test() -> int = if self_test_iv_and_rc() + self_test_trace_and_crypto() == 8 {
-  404
-} else { 0 };
+self_check_certs_self_test() -> int = if self_test_iv_and_rc() + self_test_trace() + self_test_crypto()
+  == 13 { 404 } else { 0 };
 
 /// Entry point returning `404` when all 4 self-check certificate verifiers and negatives pass.
 main() -> int = self_check_certs_self_test();

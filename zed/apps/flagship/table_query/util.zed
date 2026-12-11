@@ -1,4 +1,5 @@
-//! Shared `RC=1` array helpers, numeric parsers, Neumaier summation, and string utilities for `table_query`.
+//! Shared `RC=1` array helpers, strict 64-bit numeric parsers, Neumaier summation, and `Bytes` utilities for
+//! `table_query`.
 //!
 //! Strictly pure (`PortCaps = []`) with bounds-checked `.set` helpers preserving `RC=1` in-place reuse.
 
@@ -155,15 +156,28 @@ fill_bools(n: int, val: bool) -> [bool] = loop i {
   out' = out.push(val);
 }.out;
 
-/// Reads raw UTF-8 byte at [pos] in [s], returning `0` when out of bounds.
+/// Reads raw byte at [pos] in [bs], returning `0` when out of bounds.
 ///
 /// ## Params
-/// - [s]: Source string.
+/// - [bs]: Source UTF-8 byte buffer.
 /// - [pos]: Zero-based byte offset.
 ///
 /// ## Returns
 /// Byte in `int[0..=255]`.
-byte_or0(s: Utf8String, pos: int) -> int[0..=255] = s.byte_at(pos) else #outOfBounds -> 0;
+b_get(bs: Bytes, pos: int) -> int[0..=255] = bs.get(pos) else #outOfBounds -> 0;
+
+/// Decodes valid UTF-8 byte slice `bs[lo..hi]` into a `Utf8String`.
+///
+/// ## Params
+/// - [bs]: Source UTF-8 byte buffer.
+/// - [lo]: Inclusive start byte offset.
+/// - [hi]: Exclusive end byte offset.
+///
+/// ## Returns
+/// Decoded `Utf8String` (`""` when `lo >= hi`).
+b_str(bs: Bytes, lo: int, hi: int) -> Utf8String = if lo >= hi { "" } else {
+  str_from_bytes(bs.slice(lo, hi)) else #badEncoding -> ""
+};
 
 /// Returns `true` iff [b] is ASCII whitespace (`space`, `tab`, `LF`, `CR`).
 ///
@@ -174,19 +188,19 @@ byte_or0(s: Utf8String, pos: int) -> int[0..=255] = s.byte_at(pos) else #outOfBo
 /// `true` for ASCII whitespace.
 is_ws(b: int[0..=255]) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
 
-/// Skips ASCII whitespace starting at [pos] in [s].
+/// Skips ASCII whitespace starting at byte offset [pos] in [bs].
 ///
 /// ## Params
-/// - [s]: Source string.
+/// - [bs]: Source byte buffer.
 /// - [pos]: Starting byte offset.
 ///
 /// ## Returns
-/// First non-whitespace byte offset `<= s.byte_len`.
-skip_ws(s: Utf8String, pos: int) -> int {
-  n = s.byte_len;
+/// First non-whitespace byte offset `<= bs.len`.
+skip_ws(bs: Bytes, pos: int) -> int {
+  n = bs.len;
   loop {
     initial .p = pos;
-    while p < n && is_ws(byte_or0(s, p));
+    while p < n && is_ws(b_get(bs, p));
     p' = p + 1;
   }.p
 }
@@ -200,17 +214,19 @@ skip_ws(s: Utf8String, pos: int) -> int {
 /// ## Returns
 /// `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
 cmp_str(a: Utf8String, b: Utf8String) -> int {
-  na = a.byte_len;
-  nb = b.byte_len;
+  ba = a.bytes();
+  bb = b.bytes();
+  na = ba.len;
+  nb = bb.len;
   lim = if na < nb then na else nb;
   diff = loop i {
     initial .d = 0;
     while i < lim && d == 0;
-    ba = byte_or0(a, i);
-    bb = byte_or0(b, i);
-    if ba < bb {
+    xa = b_get(ba, i);
+    xb = b_get(bb, i);
+    if xa < xb {
       d' = -1;
-    } else if ba > bb {
+    } else if xa > xb {
       d' = 1;
     };
   }.d;
@@ -260,40 +276,56 @@ local pow10_f64(exp: int) -> f64 = loop {
   cur' = cur div 2;
 }.acc;
 
-/// Parses a strict signed base-10 integer string [raw], failing with [#invalidNum] on malformed input.
+/// Parses a strict signed 64-bit base-10 integer from ASCII bytes `bs[lo..hi]` without trimming.
+///
+/// ## Params
+/// - [bs]: Source byte buffer.
+/// - [lo]: Inclusive start byte offset.
+/// - [hi]: Exclusive end byte offset.
+///
+/// ## Returns
+/// Signed 64-bit integer or [#invalidNum].
+local parse_int_span(bs: Bytes, lo: int, hi: int) -> int | #invalidNum = if lo >= hi { #invalidNum } else {
+  b0 = b_get(bs, lo);
+  neg = b0 == 45;
+  start = if neg || b0 == 43 then lo + 1 else lo;
+  if start >= hi { #invalidNum } else {
+    last_d = if neg then 8 else 7;
+    st = loop {
+      initial p = start;
+      initial .acc = 0;
+      initial .ok = true;
+      while p < hi && ok;
+      b = b_get(bs, p);
+      if b >= 48 && b <= 57 {
+        d = b - 48;
+        if acc > 922337203685477580 || acc == 922337203685477580 && d > last_d {
+          ok' = false;
+        } else {
+          acc' = acc * 10 + d;
+        };
+      } else {
+        ok' = false;
+      };
+      p' = p + 1;
+    };
+    if !st.ok then #invalidNum else if neg then 0 - st.acc else st.acc
+  }
+};
+
+/// Parses a strict signed 64-bit base-10 integer string [raw], failing with [#invalidNum] on overflow.
 ///
 /// ## Params
 /// - [raw]: Candidate integer text.
 ///
 /// ## Returns
-/// Parsed signed integer.
+/// Parsed signed 64-bit integer.
 ///
 /// ## Fails
-/// - [#invalidNum]: When [raw] is empty or contains non-digit characters.
+/// - [#invalidNum]: When [raw] is empty, contains non-digits, or overflows signed 64-bit range.
 parse_int_strict(raw: Utf8String) -> int | #invalidNum {
-  s = raw.trim();
-  n = s.byte_len;
-  if n == 0 { #invalidNum } else {
-    b0 = byte_or0(s, 0);
-    neg = b0 == 45;
-    start = if neg || b0 == 43 then 1 else 0;
-    if start >= n { #invalidNum } else {
-      st = loop {
-        initial p = start;
-        initial .acc = 0;
-        initial .ok = true;
-        while p < n && ok;
-        b = byte_or0(s, p);
-        if b >= 48 && b <= 57 {
-          acc' = acc * 10 + (b - 48);
-        } else {
-          ok' = false;
-        };
-        p' = p + 1;
-      };
-      if !st.ok then #invalidNum else if neg then 0 - st.acc else st.acc
-    }
-  }
+  bs = raw.trim().bytes();
+  parse_int_span(bs, 0, bs.len)
 }
 
 /// Parses a strict signed finite decimal/scientific `f64` string [raw], failing with [#invalidNum].
@@ -305,60 +337,78 @@ parse_int_strict(raw: Utf8String) -> int | #invalidNum {
 /// Parsed finite IEEE-754 `f64`.
 ///
 /// ## Fails
-/// - [#invalidNum]: When [raw] is malformed or non-finite.
+/// - [#invalidNum]: When [raw] is malformed, contains internal whitespace, or is non-finite.
 parse_f64_strict(raw: Utf8String) -> f64 | #invalidNum {
-  s = raw.trim();
-  n = s.byte_len;
+  bs = raw.trim().bytes();
+  n = bs.len;
   if n == 0 { #invalidNum } else {
     epos = loop i {
       initial .found = -1;
       while i < n && found < 0;
-      b = byte_or0(s, i);
+      b = b_get(bs, i);
       if b == 101 || b == 69 {
         found' = i;
       };
     }.found;
-    mant_str = if epos >= 0 then s.slice(0, epos) else s;
-    exp_part = if epos >= 0 then parse_int_strict(s.slice(epos + 1, n)) else 0;
+    mn = if epos >= 0 then epos else n;
+    exp_part = if epos >= 0 then parse_int_span(bs, epos + 1, n) else 0;
     match exp_part {
       #invalidNum -> #invalidNum,
-      ev -> {
-        mn = mant_str.byte_len;
-        if mn == 0 { #invalidNum } else {
-          b0 = byte_or0(mant_str, 0);
-          neg = b0 == 45;
-          start = if neg || b0 == 43 then 1 else 0;
-          if start >= mn { #invalidNum } else {
-            st = loop {
-              initial p = start;
-              initial .mant = 0.0;
-              initial .digs = 0;
-              initial .frac = 0;
-              initial .dot = false;
-              initial .ok = true;
-              while p < mn && ok;
-              b = byte_or0(mant_str, p);
-              if b >= 48 && b <= 57 {
-                mant' = mant * 10.0 + f64(b - 48);
-                digs' = digs + 1;
-                if dot {
-                  frac' = frac + 1;
-                };
-              } else if b == 46 && !dot {
-                dot' = true;
-              } else {
-                ok' = false;
+      ev -> if mn == 0 { #invalidNum } else {
+        b0 = b_get(bs, 0);
+        neg = b0 == 45;
+        start = if neg || b0 == 43 then 1 else 0;
+        if start >= mn { #invalidNum } else {
+          st = loop {
+            initial p = start;
+            initial .mant = 0.0;
+            initial .digs = 0;
+            initial .frac = 0;
+            initial .dot = false;
+            initial .ok = true;
+            while p < mn && ok;
+            b = b_get(bs, p);
+            if b >= 48 && b <= 57 {
+              mant' = mant * 10.0 + f64(b - 48);
+              digs' = digs + 1;
+              if dot {
+                frac' = frac + 1;
               };
-              p' = p + 1;
+            } else if b == 46 && !dot {
+              dot' = true;
+            } else {
+              ok' = false;
             };
-            exp10 = ev - st.frac;
-            if !st.ok || st.digs == 0 || exp10 > 300 || exp10 < -300 { #invalidNum } else {
-              mag = if exp10 >= 0 then st.mant * pow10_f64(exp10) else st.mant / pow10_f64(0 - exp10);
-              if mag != mag || mag - mag != 0.0 { #invalidNum } else if neg { 0.0 - mag } else { mag }
-            }
+            p' = p + 1;
+          };
+          exp10 = ev - st.frac;
+          if !st.ok || st.digs == 0 || exp10 > 300 || exp10 < -300 { #invalidNum } else {
+            mag = if exp10 >= 0 then st.mant * pow10_f64(exp10) else st.mant / pow10_f64(0 - exp10);
+            if mag != mag || mag - mag != 0.0 { #invalidNum } else if neg { 0.0 - mag } else { mag }
           }
         }
       },
+    }
+  }
+}
+
+/// Validates whether [tok] conforms strictly to RFC-8259 JSON number syntax and is finite in `f64`.
+///
+/// ## Params
+/// - [tok]: Unquoted JSON scalar token.
+///
+/// ## Returns
+/// `true` iff [tok] is a valid finite RFC-8259 JSON number.
+is_valid_json_number(tok: Utf8String) -> bool {
+  bs = tok.bytes();
+  n = bs.len;
+  if n == 0 || b_get(bs, 0) == 43 { false } else {
+    p0 = if b_get(bs, 0) == 45 then 1 else 0;
+    b0 = b_get(bs, p0);
+    b1 = b_get(bs, p0 + 1);
+    bad_lead0 = b0 == 48 && p0 + 1 < n && b1 >= 48 && b1 <= 57;
+    if p0 >= n || b0 < 48 || b0 > 57 || bad_lead0 || b_get(bs, n - 1) == 46 { false } else {
+      match parse_f64_strict(tok) { #invalidNum -> false, _ -> true }
     }
   }
 }
@@ -376,6 +426,43 @@ repeat_str(ch: Utf8String, n: int) -> Utf8String = loop i {
   while i < n;
   out' = out ++ ch;
 }.out;
+
+/// Scans an unquoted CSV/TSV field starting at [pos] until [delim], CR, LF, or EOF.
+///
+/// ## Params
+/// - [bs]: Source UTF-8 byte buffer.
+/// - [pos]: Start byte offset.
+/// - [delim]: Field delimiter byte.
+///
+/// ## Returns
+/// Byte offset of terminating delimiter, line break, or EOF.
+scan_unquoted_end(bs: Bytes, pos: int, delim: int[0..=255]) -> int {
+  n = bs.len;
+  loop {
+    initial .k = pos;
+    while k < n && b_get(bs, k) != delim && b_get(bs, k) != 10 && b_get(bs, k) != 13;
+    k' = k + 1;
+  }.k
+}
+
+/// Decodes one RFC-8259 escape byte following `\` into its replacement string (`""` if unsupported).
+///
+/// ## Params
+/// - [eb]: Escaped ASCII byte.
+///
+/// ## Returns
+/// Decoded replacement string or `""`.
+decode_json_escape(eb: int[0..=255]) -> Utf8String = match eb {
+  34 -> "\"",
+  92 -> "\\",
+  47 -> "/",
+  98 -> from_codepoint(8),
+  102 -> from_codepoint(12),
+  110 -> "\n",
+  116 -> "\t",
+  114 -> "\r",
+  _ -> "",
+};
 
 /// Pads [s] with ASCII spaces to at least [width] characters (left- or right-aligned).
 ///

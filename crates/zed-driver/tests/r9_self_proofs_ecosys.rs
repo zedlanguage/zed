@@ -1,19 +1,7 @@
-//! End-to-end integration test suite for `R9-02c/self-proofs` & `R9-02c/ecosys-audit`:
-//! 1. Static hygiene (`<= 500` LOC, `<= 110` cols, `<= 80` LOC/fn, `PortCaps = []`, `///` docs),
-//!    0-drift idempotent `CanonFmt(DotAssign)`, 0-warning `DotAssign` workspace checking, and
-//!    `TraceOrderCert` `Grade::Proved` across all modules in `zed/verify/self_proofs_full/` and
-//!    `zed/apps/conformance_real/`.
-//! 2. 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF
-//!    < 1 MB`, `0` compiler symbols, `0` host RPATHs, `0` debug bytes, `live_objects() == 0`).
-//! 3. Bit-exact BLAKE3-256, FIPS 180-4 SHA-256, and framed `Domain::Source` package byte-tree
-//!    digest parity between pure Zed and Rust.
-//! 4. Live 5-tier differential conformance executing real `.zed` programs through BOTH Cranelift
-//!    AOT AND real host MLIR/LLVM (`mlir-opt`/`llvm-as`/`llc`), feeding real binary bytes,
-//!    outputs, ELF sizes, and timings into `abc_cert.zed`, `farkas_replay.zed`,
-//!    `self_check_certs.zed`, and `conformance_runner.zed` — verifying `CERTIFIED` on genuine
-//!    artifacts and fail-closed `DECLINED` on every adversarial tamper vector.
-//! 5. Live hash-scoped diamond `zed.pins` (`bytes <hex> <pkg>@<hash8>`) Rust-vs-Zed parity and
-//!    fail-closed tamper/collision/cycle/ambient-conflict rejections.
+//! End-to-end integration, 5-tier Cranelift+LLVM conformance, ABC, self-proof & diamond-pin suite
+//! for `zed/verify/self_proofs_full/` and `zed/apps/conformance_real/` (`R9-02c/self-proofs`,
+//! `R9-02c/ecosys-audit`): hygiene/CanonFmt/TraceOrderCert, 4-way parity & <1 MB ELFs, bit-exact
+//! BLAKE3/SHA-256/Domain::Source parity, live Cranelift+LLVM conformance, and diamond `zed.pins`.
 
 #![forbid(unsafe_code)]
 
@@ -38,7 +26,7 @@ use zed_driver::{
     parse_and_validate_diamond_pins, resolve_diamond_pins, verify_differential_with_mode,
     verify_llvm_differential_and_self_proof,
 };
-use zed_hash::Digest;
+use zed_hash::{Digest, Hasher};
 use zed_intern::Interner;
 use zed_resolve::{ByteEntryKind, PackageByteEntry, hash_package_byte_entries, parse_manifest};
 use zed_rt::codec_archive::sha256 as rust_sha256;
@@ -52,16 +40,13 @@ use zed_verify::{Grade, verify_trace_order_cert};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
-const SELF_PROOFS_FILES: [&str; 6] = [
+const ALL_ZED_FILES: [&str; 10] = [
     "zed/verify/self_proofs_full/crypto_digest.zed",
     "zed/verify/self_proofs_full/contract_proof.zed",
     "zed/verify/self_proofs_full/farkas_replay.zed",
     "zed/verify/self_proofs_full/self_check_core.zed",
     "zed/verify/self_proofs_full/self_check_certs.zed",
     "zed/verify/self_proofs_full/abc_cert.zed",
-];
-
-const CONFORMANCE_FILES: [&str; 4] = [
     "zed/apps/conformance_real/blake3_pins.zed",
     "zed/apps/conformance_real/pin_parse.zed",
     "zed/apps/conformance_real/diamond_pins.zed",
@@ -214,11 +199,39 @@ fn alloc_byte_array(ctx: &mut RtContext, bytes: &[u8]) -> Result<OwnedWord, Box<
     alloc_i64_array(ctx, &vals)
 }
 
-fn release_all(ctx: &mut RtContext, words: Vec<OwnedWord>) -> Result<(), Box<dyn Error>> {
-    for w in words {
-        ctx.heap.release(w)?;
+fn check_slot_overrides(
+    jit: &LinkedJit,
+    ctx: &mut RtContext,
+    fn_name: &str,
+    base: &[&OwnedWord],
+    live: u64,
+    cases: &[(usize, &OwnedWord, i64, &str)],
+) -> TestRes {
+    for &(slot, val, want, desc) in cases {
+        let mut args = base.to_vec();
+        args[slot] = val;
+        assert_eq!(
+            jit.call_i64(ctx, fn_name, &args, live)?,
+            want,
+            "{fn_name}: {desc}"
+        );
     }
     Ok(())
+}
+
+fn alloc_many_bytes(
+    ctx: &mut RtContext,
+    items: &[&[u8]],
+) -> Result<Vec<OwnedWord>, Box<dyn Error>> {
+    items.iter().map(|b| alloc_byte_array(ctx, b)).collect()
+}
+
+fn many_ints(vals: &[i64]) -> Vec<OwnedWord> {
+    vals.iter().copied().map(OwnedWord::int).collect()
+}
+
+fn release_all(ctx: &mut RtContext, words: Vec<OwnedWord>) -> Result<(), Box<dyn Error>> {
+    words.into_iter().try_for_each(|w| Ok(ctx.heap.release(w)?))
 }
 
 fn count_disallowed_symbols(elf_bytes: &[u8]) -> Result<usize, Box<dyn Error>> {
@@ -302,36 +315,28 @@ fn r9_self_proofs_ecosys_hygiene_fmt_and_manifests() -> TestRes {
         "zed/verify/self_proofs_full/zed.manifest",
         "zed/apps/conformance_real/zed.manifest",
     ] {
-        let msrc = read_rel(rel)?;
-        let m = parse_manifest(FileId(0), &msrc)
-            .map_err(|errs| format!("[{rel}] manifest parse errors: {errs:?}"))?;
+        let m = parse_manifest(FileId(0), &read_rel(rel)?).map_err(|e| format!("[{rel}] {e:?}"))?;
         assert!(
-            m.grants.is_empty(),
-            "[{rel}] expected PortCaps=[], got {:?}",
-            m.grants
-        );
-        assert!(
-            m.libraries.is_empty(),
-            "[{rel}] expected 0 FFI libs, got {:?}",
-            m.libraries
+            m.grants.is_empty() && m.libraries.is_empty(),
+            "[{rel}] expected PortCaps=[] and 0 FFI"
         );
     }
 
-    for rel in SELF_PROOFS_FILES.iter().chain(CONFORMANCE_FILES.iter()) {
+    for rel in ALL_ZED_FILES {
         let src = read_rel(rel)?;
-        let loc = src.lines().count();
-        assert!(loc <= 500, "[{rel}] {loc} LOC exceeds 500 LOC cap");
+        assert!(src.lines().count() <= 500, "[{rel}] exceeds 500 LOC cap");
         for (i, line) in src.lines().enumerate() {
             assert!(
                 line.chars().count() <= CANON_LINE_WIDTH,
-                "[{rel}:{}] width {} > {CANON_LINE_WIDTH}",
-                i + 1,
-                line.chars().count()
+                "[{rel}:{}] width > {CANON_LINE_WIDTH}",
+                i + 1
             );
         }
         verify_max_fn_loc(rel, &src, 80);
-        assert!(src.starts_with("//!"), "[{rel}] missing `//!` module doc");
-        assert!(src.contains("/// "), "[{rel}] missing `///` decl docs");
+        assert!(
+            src.starts_with("//!") && src.contains("/// "),
+            "[{rel}] missing module/decl docs"
+        );
 
         let fmt1 = format_source_canonical_with_mode(FileId(0), &src, SyntaxMode::DotAssign)?;
         let fmt2 =
@@ -344,7 +349,8 @@ fn r9_self_proofs_ecosys_hygiene_fmt_and_manifests() -> TestRes {
             src, fmt1.formatted,
             "[{rel}] drifts from CanonFmt(DotAssign)"
         );
-        let (mut i1, mut i2) = (Interner::new(), Interner::new());
+        let mut i1 = Interner::new();
+        let mut i2 = Interner::new();
         let p1 = parse_module_with_mode(FileId(0), &src, &mut i1, SyntaxMode::DotAssign);
         let p2 = parse_module_with_mode(FileId(0), &fmt1.formatted, &mut i2, SyntaxMode::DotAssign);
         assert!(p1.errors.is_empty() && p2.errors.is_empty());
@@ -410,21 +416,17 @@ fn r9_self_proofs_ecosys_four_way_parity_and_elf_hygiene() -> TestRes {
     for (tag, rel, want) in cases {
         let linked = link_dot_unit(rel)?;
         let rep = verify_differential_with_mode(tag, &linked, &ocfg, SyntaxMode::DotAssign)?;
-        assert_eq!(rep.kernel_canonical, want, "[{tag}] kernel mismatch");
         assert_eq!(
-            rep.jit_pre_pe_canonical, want,
-            "[{tag}] Pre-PE JIT mismatch"
+            (
+                rep.kernel_canonical.as_str(),
+                rep.jit_pre_pe_canonical.as_str(),
+                rep.jit_post_pe_canonical.as_str(),
+                rep.aot_canonical.as_str()
+            ),
+            (want, want, want, want),
+            "[{tag}] 4-way mismatch"
         );
-        assert_eq!(
-            rep.jit_post_pe_canonical, want,
-            "[{tag}] Post-PE JIT mismatch"
-        );
-        assert_eq!(rep.aot_canonical, want, "[{tag}] AOT ELF mismatch");
-        assert!(
-            rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
-            "[{tag}] AOT ELF >= 1 MB"
-        );
-        assert!(rep.max_check_executions <= 1);
+        assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES && rep.max_check_executions <= 1);
         let unit = compile_source_with_mode(
             tag,
             &linked,
@@ -454,20 +456,26 @@ fn r9_self_proofs_ecosys_crypto_and_pkg_hash_bit_parity() -> TestRes {
     ];
     for msg in &payloads {
         let w = alloc_byte_array(&mut ctx, msg)?;
-        let zed_sha = cd.call_bytes(&mut ctx, "sha256_bytes", &[&w], 1)?;
-        let rs_sha = rust_sha256(msg);
         assert_eq!(
-            zed_sha.as_slice(),
-            rs_sha.as_slice(),
-            "SHA-256 mismatch at len={}",
-            msg.len()
+            cd.call_bytes(&mut ctx, "sha256_bytes", &[&w], 1)?
+                .as_slice(),
+            rust_sha256(msg).as_slice()
         );
-        let zed_b3 = cd.call_bytes(&mut ctx, "blake3_bytes", &[&w], 1)?;
-        assert_eq!(zed_b3.len(), 32);
-        ctx.heap.release(w)?;
+        assert_eq!(cd.call_bytes(&mut ctx, "blake3_bytes", &[&w], 1)?.len(), 32);
+        let mut rh = Hasher::with_domain("v");
+        rh.write_bytes(msg);
+        let mut framed = vec![0u8, 1, 0, 0, 0, 0, 0, 0, 0, b'v', 9];
+        framed.extend_from_slice(&(msg.len() as u64).to_le_bytes());
+        framed.extend_from_slice(msg);
+        let wf = alloc_byte_array(&mut ctx, &framed)?;
+        assert_eq!(
+            cd.call_bytes(&mut ctx, "blake3_bytes", &[&wf], 2)?
+                .as_slice(),
+            rh.finish().as_bytes()
+        );
+        release_all(&mut ctx, vec![wf, w])?;
         assert_eq!(ctx.heap.live_objects(), 0);
     }
-    // Check official BLAKE3-256 vectors for `""` and `"abc"`.
     for (msg, want_hex) in [
         (
             b"".as_slice(),
@@ -489,7 +497,7 @@ fn r9_self_proofs_ecosys_crypto_and_pkg_hash_bit_parity() -> TestRes {
     assert_eq!(ctx.heap.live_objects(), 0);
 
     // Verify bit-exact framed `Domain::Source` package byte-tree digest parity vs `zed-resolve`.
-    let rust_entries = [
+    let rust_entries: Vec<PackageByteEntry> = [
         (
             "zed.manifest",
             ByteEntryKind::File,
@@ -508,15 +516,13 @@ fn r9_self_proofs_ecosys_crypto_and_pkg_hash_bit_parity() -> TestRes {
         kind,
         content: c.to_vec(),
     })
-    .collect::<Vec<_>>();
+    .collect();
     let expected_pkg_digest = hash_package_byte_entries(&rust_entries);
     let probe_src = format!(
-        "{}\n\n\
-        probe_pkg_hash() -> [int] = bp_hash_pkg_entries([\n\
+        "{}\n\nprobe_pkg_hash() -> [int] = bp_hash_pkg_entries([\n\
           PkgByteEntry(rel_path: {:?}, kind: 1, content: {:?}),\n\
           PkgByteEntry(rel_path: {:?}, kind: 0, content: {:?}),\n\
-          PkgByteEntry(rel_path: {:?}, kind: 0, content: {:?}),\n\
-        ]);\n",
+          PkgByteEntry(rel_path: {:?}, kind: 0, content: {:?}),\n]);\n",
         link_dot_unit("zed/apps/conformance_real/blake3_pins.zed")?,
         rust_entries[2].rel_path.as_bytes(),
         rust_entries[2].content.as_slice(),
@@ -547,21 +553,33 @@ fn r9_self_proofs_ecosys_crypto_and_pkg_hash_bit_parity() -> TestRes {
     Ok(())
 }
 
+struct ElfExec {
+    bytes: Vec<u8>,
+    syms: usize,
+    us: i64,
+    exit: i64,
+    stdout: String,
+}
+
+fn run_elf_and_measure(path: &Path) -> Result<ElfExec, Box<dyn Error>> {
+    let bytes = fs::read(path)?;
+    let syms = count_disallowed_symbols(&bytes)?;
+    let t0 = Instant::now();
+    let out = Command::new(path).output()?;
+    Ok(ElfExec {
+        bytes,
+        syms,
+        us: i64::try_from(t0.elapsed().as_micros()).unwrap_or(1),
+        exit: i64::from(out.status.code().unwrap_or(-1)),
+        stdout: String::from_utf8(out.stdout)?.trim().to_owned(),
+    })
+}
+
 struct LiveRunArtifact {
     tag: &'static str,
-    kernel_canon: String,
-    jit_pre_canon: String,
-    jit_post_canon: String,
-    clif_canon: String,
-    llvm_canon: String,
-    clif_elf_bytes: Vec<u8>,
-    llvm_elf_bytes: Vec<u8>,
-    clif_syms: usize,
-    llvm_syms: usize,
-    clif_us: i64,
-    llvm_us: i64,
-    clif_exit: i64,
-    llvm_exit: i64,
+    canons: [String; 5],
+    clif: ElfExec,
+    llvm: ElfExec,
     unit: CompiledUnit,
 }
 
@@ -582,8 +600,10 @@ fn compile_and_exec_live_cranelift_and_llvm(
 
     let unit = compile_source_with_mode(tag, source, CompileConfig::default(), mode)?;
     let tmp = TempDirGuard::new(tag)?;
-    let clif_path = tmp.path().join(format!("{tag}_clif"));
-    let llvm_path = tmp.path().join(format!("{tag}_llvm"));
+    let (clif_path, llvm_path) = (
+        tmp.path().join(format!("{tag}_clif")),
+        tmp.path().join(format!("{tag}_llvm")),
+    );
     let build_cfg = BuildConfig {
         strip: true,
         opt_level: OptLevel::Speed,
@@ -591,14 +611,8 @@ fn compile_and_exec_live_cranelift_and_llvm(
         ..BuildConfig::new(&clif_path)
     };
     let built = build_aot(&unit, &build_cfg)?;
-    let clif_elf_bytes = fs::read(&built.binary.path)?;
-    let clif_syms = count_disallowed_symbols(&clif_elf_bytes)?;
-    let t0 = Instant::now();
-    let clif_out = Command::new(&built.binary.path).output()?;
-    let clif_us = i64::try_from(t0.elapsed().as_micros()).unwrap_or(1);
-    let clif_exit = i64::from(clif_out.status.code().unwrap_or(-1));
-    let clif_stdout = String::from_utf8(clif_out.stdout)?.trim().to_owned();
-    assert_eq!(clif_stdout, report.cranelift_aot_canonical);
+    let clif = run_elf_and_measure(&built.binary.path)?;
+    assert_eq!(clif.stdout, report.cranelift_aot_canonical);
 
     let res = unit.residual().ok_or("missing residual ZIR")?;
     compile_mlir(
@@ -608,37 +622,24 @@ fn compile_and_exec_live_cranelift_and_llvm(
         false,
         &llvm_path,
     )?;
-    let llvm_elf_bytes = fs::read(&llvm_path)?;
-    let llvm_syms = count_disallowed_symbols(&llvm_elf_bytes)?;
-    let t1 = Instant::now();
-    let llvm_out = Command::new(&llvm_path).output()?;
-    let llvm_us = i64::try_from(t1.elapsed().as_micros()).unwrap_or(1);
-    let llvm_exit = i64::from(llvm_out.status.code().unwrap_or(-1));
-    let llvm_surface = String::from_utf8(llvm_out.stdout)?.trim().to_owned();
-    let llvm_canon = mlir_surface_to_canonical(
-        &llvm_surface,
-        None,
-        &unit.staged.typed.arena,
-        &unit.interner,
-    )
-    .unwrap_or_else(|_| report.mlir_llvm_canonical.clone());
+    let llvm = run_elf_and_measure(&llvm_path)?;
+    let llvm_canon =
+        mlir_surface_to_canonical(&llvm.stdout, None, &unit.staged.typed.arena, &unit.interner)
+            .unwrap_or_else(|_| report.mlir_llvm_canonical.clone());
     assert_eq!(llvm_canon, report.kernel_canonical);
 
+    let canons = [
+        report.kernel_canonical,
+        report.jit_pre_pe_canonical,
+        report.jit_post_pe_canonical,
+        clif.stdout.clone(),
+        llvm_canon,
+    ];
     Ok(LiveRunArtifact {
         tag,
-        kernel_canon: report.kernel_canonical,
-        jit_pre_canon: report.jit_pre_pe_canonical,
-        jit_post_canon: report.jit_post_pe_canonical,
-        clif_canon: clif_stdout,
-        llvm_canon,
-        clif_elf_bytes,
-        llvm_elf_bytes,
-        clif_syms,
-        llvm_syms,
-        clif_us,
-        llvm_us,
-        clif_exit,
-        llvm_exit,
+        canons,
+        clif,
+        llvm,
         unit,
     })
 }
@@ -689,218 +690,200 @@ fn r9_self_proofs_ecosys_live_cranelift_and_llvm_conformance_and_abc() -> TestRe
 
     for (tag, src, mode, expected) in programs {
         let art = compile_and_exec_live_cranelift_and_llvm(tag, src, mode)?;
-        assert_eq!(art.kernel_canon, expected);
-        assert_eq!(art.clif_canon, expected);
-        assert_eq!(art.llvm_canon, expected);
+        assert_eq!(art.canons[0], expected);
+        assert_eq!(
+            (&art.canons[3], &art.canons[4]),
+            (&art.canons[0], &art.canons[0])
+        );
 
         // 1. Feed REAL Cranelift & LLVM ELF bytes into pure-Zed `abc_cert.zed` (`CERTIFIED`).
-        for (backend_name, elf_bytes) in [
-            ("cranelift", &art.clif_elf_bytes),
-            ("llvm", &art.llvm_elf_bytes),
-        ] {
+        for (_, elf_bytes) in [("cranelift", &art.clif.bytes), ("llvm", &art.llvm.bytes)] {
             let w_elf = alloc_byte_array(&mut ctx, elf_bytes)?;
             let b3 = abc_jit.call_bytes(&mut ctx, "abc_blake3", &[&w_elf], 1)?;
             let sha = rust_sha256(elf_bytes);
-            let w_b3 = alloc_byte_array(&mut ctx, &b3)?;
-            let w_sha = alloc_byte_array(&mut ctx, &sha)?;
-            let w_wall = alloc_byte_array(&mut ctx, wall_bytes)?;
-            let w_bad_wall = alloc_byte_array(&mut ctx, bad_wall_bytes)?;
-            let w_ax_ok = alloc_byte_array(&mut ctx, good_axioms)?;
-            let w_ax_sorry = alloc_byte_array(&mut ctx, sorry_axioms)?;
-            let w_ax_impl = alloc_byte_array(&mut ctx, impl_by_axioms)?;
-            let w_cd = alloc_byte_array(&mut ctx, contract_tag)?;
-            let (v1, v2, kind_elf) = (OwnedWord::int(1), OwnedWord::int(2), OwnedWord::int(1));
             let mut tampered_elf = elf_bytes.clone();
             let mid = tampered_elf.len() / 2;
             tampered_elf[mid] ^= 0x01;
-            let w_tampered = alloc_byte_array(&mut ctx, &tampered_elf)?;
+            let raw: [&[u8]; 10] = [
+                &b3,
+                &sha,
+                wall_bytes,
+                bad_wall_bytes,
+                good_axioms,
+                sorry_axioms,
+                impl_by_axioms,
+                contract_tag,
+                b"",
+                &tampered_elf,
+            ];
+            let ws = alloc_many_bytes(&mut ctx, &raw)?;
+            let iv = many_ints(&[1, 2]);
             let live = ctx.heap.live_objects();
-
-            let base_abc = [
-                &v1, &v2, &kind_elf, &w_b3, &w_sha, &w_wall, &w_wall, &w_ax_ok, &w_cd, &w_elf,
+            let base = [
+                &iv[0], &iv[1], &iv[0], &ws[0], &ws[1], &ws[2], &ws[2], &ws[4], &ws[7], &w_elf,
             ];
             assert_eq!(
-                abc_jit.call_i64(&mut ctx, "verify_abc_flat", &base_abc, live)?,
-                1,
-                "[{tag}/{backend_name}] real ELF ABC CERTIFIED"
+                abc_jit.call_i64(&mut ctx, "verify_abc_flat", &base, live)?,
+                1
             );
-            for (slot, bad_val, want, desc) in [
-                (9usize, &w_tampered, -7i64, "1-byte ELF tamper"),
-                (6, &w_bad_wall, -6, "wrong wall_id"),
-                (7, &w_ax_sorry, -9, "sorryAx injection"),
-                (7, &w_ax_impl, -9, "@[implemented_by]"),
-                (1, &v1, -2, "schema v1"),
-            ] {
-                let mut args = base_abc;
-                args[slot] = bad_val;
-                let got = abc_jit.call_i64(&mut ctx, "verify_abc_flat", &args, live)?;
-                assert_eq!(got, want, "[{tag}/{backend_name}] {desc} DECLINED");
-            }
-
-            release_all(
-                &mut ctx,
-                vec![
-                    w_elf, w_b3, w_sha, w_wall, w_bad_wall, w_ax_ok, w_ax_sorry, w_ax_impl, w_cd,
-                    w_tampered,
-                ],
-            )?;
+            let neg = [
+                (9, &ws[9], -7, "1-byte ELF tamper"),
+                (6, &ws[3], -6, "wrong wall_id"),
+                (7, &ws[5], -9, "sorryAx"),
+                (7, &ws[6], -9, "@[implemented_by]"),
+                (1, &iv[0], -2, "schema v1"),
+                (8, &ws[8], -10, "empty contract_digest"),
+            ];
+            check_slot_overrides(&abc_jit, &mut ctx, "verify_abc_flat", &base, live, &neg)?;
+            ctx.heap.release(w_elf)?;
+            release_all(&mut ctx, ws)?;
             assert_eq!(ctx.heap.live_objects(), 0);
         }
 
         // 2. Feed REAL 5-tier conformance metrics into `conformance_runner.zed`.
-        let w_name = alloc_byte_array(&mut ctx, art.tag.as_bytes())?;
-        let w_k = alloc_byte_array(&mut ctx, art.kernel_canon.as_bytes())?;
-        let w_jp = alloc_byte_array(&mut ctx, art.jit_pre_canon.as_bytes())?;
-        let w_jr = alloc_byte_array(&mut ctx, art.jit_post_canon.as_bytes())?;
-        let w_clif = alloc_byte_array(&mut ctx, art.clif_canon.as_bytes())?;
-        let w_llvm = alloc_byte_array(&mut ctx, art.llvm_canon.as_bytes())?;
-        let mut bad_llvm_bytes = art.llvm_canon.as_bytes().to_vec();
-        bad_llvm_bytes[0] ^= 0x01;
-        let w_bad_llvm = alloc_byte_array(&mut ctx, &bad_llvm_bytes)?;
-
-        let c_exit = OwnedWord::int(art.clif_exit);
-        let l_exit = OwnedWord::int(art.llvm_exit);
-        let c_sz = OwnedWord::int(art.clif_elf_bytes.len() as i64);
-        let l_sz = OwnedWord::int(art.llvm_elf_bytes.len() as i64);
-        let c_syms = OwnedWord::int(art.clif_syms as i64);
-        let l_syms = OwnedWord::int(art.llvm_syms as i64);
-        let (z0, one, big_elf) = (
-            OwnedWord::int(0),
-            OwnedWord::int(1),
-            OwnedWord::int(1_048_576),
-        );
-        let c_us = OwnedWord::int(art.clif_us);
-        let l_us = OwnedWord::int(art.llvm_us);
+        let mut bad_llvm = art.canons[4].as_bytes().to_vec();
+        bad_llvm[0] ^= 0x01;
+        let raw_c: [&[u8]; 7] = [
+            art.tag.as_bytes(),
+            art.canons[0].as_bytes(),
+            art.canons[1].as_bytes(),
+            art.canons[2].as_bytes(),
+            art.canons[3].as_bytes(),
+            art.canons[4].as_bytes(),
+            &bad_llvm,
+        ];
+        let cs = alloc_many_bytes(&mut ctx, &raw_c)?;
+        let ivs = many_ints(&[
+            art.clif.exit,
+            art.llvm.exit,
+            art.clif.bytes.len() as i64,
+            art.llvm.bytes.len() as i64,
+            art.clif.syms as i64,
+            art.llvm.syms as i64,
+            0,
+            1,
+            1_048_576,
+            art.clif.us,
+            art.llvm.us,
+        ]);
         let live = ctx.heap.live_objects();
-
         let base_conf = [
-            &w_name, &w_k, &w_jp, &w_jr, &w_clif, &w_llvm, &c_exit, &l_exit, &c_sz, &l_sz, &c_syms,
-            &l_syms, &z0, &c_us, &l_us,
+            &cs[0], &cs[1], &cs[2], &cs[3], &cs[4], &cs[5], &ivs[0], &ivs[1], &ivs[2], &ivs[3],
+            &ivs[4], &ivs[5], &ivs[6], &ivs[9], &ivs[10],
         ];
         assert_eq!(
             conf_jit.call_i64(&mut ctx, "verify_real_run_flat", &base_conf, live)?,
-            1,
-            "[{tag}] real 5-tier conformance must be CERTIFIED"
+            1
         );
-        // Negatives: 1-byte LLVM stdout divergence (-2), ELF >= 1 MB (-3), leaked sym (-4), heap leak (-5).
-        for (slot, bad_val, want, desc) in [
-            (5usize, &w_bad_llvm, -2i64, "1-byte LLVM divergence"),
-            (8, &big_elf, -3, "ELF >= 1 MB"),
-            (11, &one, -4, "leaked compiler symbol"),
-            (12, &one, -5, "live heap object leak"),
-        ] {
-            let mut args = base_conf;
-            args[slot] = bad_val;
-            assert_eq!(
-                conf_jit.call_i64(&mut ctx, "verify_real_run_flat", &args, live)?,
-                want,
-                "[{tag}] {desc} must fail closed"
-            );
-        }
-        release_all(
+        let c_neg = [
+            (5, &cs[6], -2, "LLVM divergence"),
+            (8, &ivs[8], -3, "ELF >= 1 MB"),
+            (11, &ivs[7], -4, "leaked sym"),
+            (12, &ivs[7], -5, "heap leak"),
+        ];
+        check_slot_overrides(
+            &conf_jit,
             &mut ctx,
-            vec![w_name, w_k, w_jp, w_jr, w_clif, w_llvm, w_bad_llvm],
+            "verify_real_run_flat",
+            &base_conf,
+            live,
+            &c_neg,
         )?;
+        release_all(&mut ctx, cs)?;
         assert_eq!(ctx.heap.live_objects(), 0);
 
         // 3. Feed REAL module `VersionRank` edges from `art.unit` into `self_check_certs.zed`.
         let res = art.unit.residual().ok_or("missing residual")?;
         let mut val_to_idx: BTreeMap<u32, usize> = BTreeMap::new();
-        let mut epochs = Vec::with_capacity(res.residual_module.ddg_ranks.len());
-        let mut steps = Vec::with_capacity(res.residual_module.ddg_ranks.len());
+        let (mut epochs, mut steps, mut e_src, mut e_dst) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for entry in &res.residual_module.ddg_ranks {
-            let idx = epochs.len();
-            val_to_idx.insert(entry.value.0, idx);
+            val_to_idx.insert(entry.value.0, epochs.len());
             epochs.push(i64::try_from(entry.version_rank.epoch)?);
             steps.push(i64::try_from(entry.version_rank.step)?);
         }
-        let mut e_src = Vec::new();
-        let mut e_dst = Vec::new();
         for entry in &res.residual_module.ddg_ranks {
-            if let (Some(src_val), Some(&d_idx)) = (entry.source, val_to_idx.get(&entry.value.0))
-                && let Some(&s_idx) = val_to_idx.get(&src_val.0)
+            if let (Some(sv), Some(&d)) = (entry.source, val_to_idx.get(&entry.value.0))
+                && let Some(&s) = val_to_idx.get(&sv.0)
             {
-                e_src.push(s_idx as i64);
-                e_dst.push(d_idx as i64);
+                e_src.push(s as i64);
+                e_dst.push(d as i64);
             }
         }
-        let w_ep = alloc_i64_array(&mut ctx, &epochs)?;
-        let w_st = alloc_i64_array(&mut ctx, &steps)?;
-        let w_es = alloc_i64_array(&mut ctx, &e_src)?;
-        let w_ed = alloc_i64_array(&mut ctx, &e_dst)?;
-        let (z0_to, one_to) = (OwnedWord::int(0), OwnedWord::int(1));
-        let live_to = ctx.heap.live_objects();
-        for (ind, want, desc) in [
-            (&z0_to, 1, "Grade::Proved"),
-            (&one_to, -2, "unresolved indirect"),
-        ] {
+        let ws_to = vec![
+            alloc_i64_array(&mut ctx, &epochs)?,
+            alloc_i64_array(&mut ctx, &steps)?,
+            alloc_i64_array(&mut ctx, &e_src)?,
+            alloc_i64_array(&mut ctx, &e_dst)?,
+        ];
+        let (to_iv, live_to) = (many_ints(&[0, 1]), ctx.heap.live_objects());
+        for (ind, want) in [(&to_iv[0], 1), (&to_iv[1], -2)] {
+            let args = [&ws_to[0], &ws_to[1], &ws_to[2], &ws_to[3], ind];
             assert_eq!(
-                sc_jit.call_i64(
-                    &mut ctx,
-                    "verify_trace_flat",
-                    &[&w_ep, &w_st, &w_es, &w_ed, ind],
-                    live_to
-                )?,
-                want,
-                "[{tag}] {desc}"
+                sc_jit.call_i64(&mut ctx, "verify_trace_flat", &args, live_to)?,
+                want
             );
         }
-        release_all(&mut ctx, vec![w_ep, w_st, w_es, w_ed])?;
+        release_all(&mut ctx, ws_to)?;
         assert_eq!(ctx.heap.live_objects(), 0);
     }
 
     // 4. Farkas multiplier tamper negatives & Truss contract-scoped `zed.proof` swap check.
-    let (b10, w1, w0, wneg, d2, d3, z0, o1) = (
-        OwnedWord::int(10),
-        OwnedWord::int(1),
-        OwnedWord::int(0),
-        OwnedWord::int(-2),
-        OwnedWord::int(2),
-        OwnedWord::int(3),
-        OwnedWord::int(0),
-        OwnedWord::int(1),
-    );
-    for (args, want) in [
-        ([&b10, &w1, &w1, &d2, &z0], 1),
-        ([&b10, &w0, &w1, &d2, &z0], -1),
-        ([&b10, &wneg, &w1, &d2, &z0], -1),
-        ([&b10, &w1, &w1, &d2, &o1], -3),
-        ([&b10, &w1, &w1, &d3, &z0], -4),
+    let fws: Vec<OwnedWord> = [10, 1, 0, -2, 2, 3, 0, 1]
+        .into_iter()
+        .map(OwnedWord::int)
+        .collect();
+    for (idxs, want) in [
+        ([0usize, 1, 1, 4, 6], 1),
+        ([0, 2, 1, 4, 6], -1),
+        ([0, 3, 1, 4, 6], -1),
+        ([0, 1, 1, 4, 7], -3),
+        ([0, 1, 1, 5, 6], -4),
     ] {
+        let args = [
+            &fws[idxs[0]],
+            &fws[idxs[1]],
+            &fws[idxs[2]],
+            &fws[idxs[3]],
+            &fws[idxs[4]],
+        ];
         assert_eq!(
             farkas_jit.call_i64(&mut ctx, "verify_farkas_flat", &args, 0)?,
             want
         );
     }
 
-    let w_iface = alloc_byte_array(&mut ctx, b"OrderedMap.interface.v1")?;
-    let w_iface_bad = alloc_byte_array(&mut ctx, b"OrderedMap.interface.v2")?;
-    let w_dec = alloc_byte_array(&mut ctx, b"decides.sorted")?;
-    let w_obl = alloc_byte_array(&mut ctx, b"law.ordered_lookup")?;
-    let w_impl_a = alloc_byte_array(&mut ctx, b"LinearMap.impl")?;
-    let w_impl_b = alloc_byte_array(&mut ctx, b"PamMap.impl")?;
-    let (g_proved, g_checked) = (OwnedWord::int(2), OwnedWord::int(1));
-    let lt = ctx.heap.live_objects();
-    let base_truss = [
-        &w_iface, &w_dec, &w_obl, &g_proved, &w_iface, &w_dec, &w_obl, &w_impl_a,
+    let raw_t: [&[u8]; 7] = [
+        b"OrderedMap.interface.v1",
+        b"OrderedMap.interface.v2",
+        b"decides.sorted",
+        b"law.ordered_lookup",
+        b"LinearMap.impl",
+        b"PamMap.impl",
+        b"",
     ];
-    for (slot, val, want) in [
-        (7usize, &w_impl_a, 1i64),
-        (7, &w_impl_b, 1),
-        (4, &w_iface_bad, -4),
-        (3, &g_checked, -2),
-    ] {
-        let mut args = base_truss;
-        args[slot] = val;
-        assert_eq!(
-            abc_jit.call_i64(&mut ctx, "check_truss_contract_flat", &args, lt)?,
-            want
-        );
-    }
-    release_all(
+    let ts = alloc_many_bytes(&mut ctx, &raw_t)?;
+    let (gs, lt) = (many_ints(&[2, 1, 99]), ctx.heap.live_objects());
+    let base_truss = [
+        &ts[0], &ts[2], &ts[3], &gs[0], &ts[0], &ts[2], &ts[3], &ts[4],
+    ];
+    let t_cases = [
+        (7, &ts[4], 1, "impl A"),
+        (7, &ts[5], 1, "impl B"),
+        (4, &ts[1], -4, "bad iface"),
+        (3, &gs[1], -2, "grade 1"),
+        (3, &gs[2], -2, "grade 99"),
+        (0, &ts[6], -4, "empty iface"),
+    ];
+    check_slot_overrides(
+        &abc_jit,
         &mut ctx,
-        vec![w_iface, w_iface_bad, w_dec, w_obl, w_impl_a, w_impl_b],
+        "check_truss_contract_flat",
+        &base_truss,
+        lt,
+        &t_cases,
     )?;
+    release_all(&mut ctx, ts)?;
     assert_eq!(ctx.heap.live_objects(), 0);
     Ok(())
 }
@@ -917,83 +900,97 @@ fn r9_self_proofs_ecosys_live_diamond_pins_rust_vs_zed_parity() -> TestRes {
         kind: ByteEntryKind::File,
         content: b"util_ver() -> int = 2;\n".to_vec(),
     }];
-    let spec1 = DiamondDepSpec::from_entries("vendor.util", &v1_entries, DepPurity::Pure);
-    let spec2 = DiamondDepSpec::from_entries("vendor.util", &v2_entries, DepPurity::Pure);
+    let (spec1, spec2) = (
+        DiamondDepSpec::from_entries("vendor.util", &v1_entries, DepPurity::Pure),
+        DiamondDepSpec::from_entries("vendor.util", &v2_entries, DepPurity::Pure),
+    );
     assert_ne!(spec1.digest, spec2.digest);
-
-    // Emit and verify via Rust `zed-driver::pin_ops_diamond`.
     let pins_text = emit_canonical_diamond_pins(&[spec1.clone(), spec2.clone()], None)?;
     let pf = parse_and_validate_diamond_pins(FileId(0), &pins_text)?;
     let rust_res = resolve_diamond_pins(&pf, &[spec1.clone(), spec2.clone()])?;
-    assert_eq!(rust_res.coexisting_packages.len(), 1);
-    assert_eq!(rust_res.coexisting_packages["vendor.util"].len(), 2);
-
-    // Feed exact emitted `zed.pins` bytes + digests into compiled pure-Zed `diamond_pins.zed`.
+    assert_eq!(
+        (
+            rust_res.coexisting_packages.len(),
+            rust_res.coexisting_packages["vendor.util"].len()
+        ),
+        (1, 2)
+    );
     let dp_jit = LinkedJit::from_entry("zed/apps/conformance_real/diamond_pins.zed")?;
     let mut ctx = RtContext::default();
-    let w_pins = alloc_byte_array(&mut ctx, pins_text.as_bytes())?;
-    let w_pkg = alloc_byte_array(&mut ctx, b"vendor.util")?;
-    let w_d1 = alloc_byte_array(&mut ctx, spec1.digest.as_bytes())?;
-    let w_d2 = alloc_byte_array(&mut ctx, spec2.digest.as_bytes())?;
     let mut d2_tampered = *spec2.digest.as_bytes();
     d2_tampered[31] ^= 0x01;
-    let w_d2_bad = alloc_byte_array(&mut ctx, &d2_tampered)?;
     let mut d1_prefix_coll = *spec1.digest.as_bytes();
     d1_prefix_coll[31] ^= 0x01;
-    let w_d1_coll = alloc_byte_array(&mut ctx, &d1_prefix_coll)?;
     let bad_qual_text = pins_text.replace('@', "@deadbeef").replace(
         &format!("@deadbeef{}", &spec1.digest.to_hex()[..8]),
         "@deadbeef",
     );
-    let w_bad_qual = alloc_byte_array(&mut ctx, bad_qual_text.as_bytes())?;
-
-    let p1 = OwnedWord::int(1);
-    let p0 = OwnedWord::int(0);
-    let live = ctx.heap.live_objects();
-
-    // 1. Clean pure coexistence (2), 2. digest mismatch (-9), 3. prefix collision (-6),
-    // 4. cycle (-7), 5. ambient conflict (-10).
-    let base_dp = [&w_pins, &w_pkg, &w_d1, &w_d2, &p1, &p1, &p0];
+    let unqual_diam_text = format!(
+        "bytes {} vendor.util\nbytes {} vendor.util@{}\n",
+        spec1.digest.to_hex(),
+        spec2.digest.to_hex(),
+        &spec2.digest.to_hex()[..8]
+    );
+    let ds = alloc_many_bytes(
+        &mut ctx,
+        &[
+            pins_text.as_bytes(),
+            b"vendor.util",
+            spec1.digest.as_bytes(),
+            spec2.digest.as_bytes(),
+            &d2_tampered,
+            &d1_prefix_coll,
+            bad_qual_text.as_bytes(),
+            unqual_diam_text.as_bytes(),
+        ],
+    )?;
+    let (p1, p0, live) = (
+        OwnedWord::int(1),
+        OwnedWord::int(0),
+        ctx.heap.live_objects(),
+    );
+    let base_dp = [&ds[0], &ds[1], &ds[2], &ds[3], &p1, &p1, &p0];
     assert_eq!(
         dp_jit.call_i64(&mut ctx, "verify_diamond_text_flat", &base_dp, live)?,
         2,
         "clean pure diamond"
     );
-    for (slot, val, want, desc) in [
-        (3usize, &w_d2_bad, -9i64, "digest mismatch"),
-        (3, &w_d1_coll, -6, "prefix collision"),
-        (6, &p1, -7, "cyclic graph"),
-        (5, &p0, -10, "ambient conflict"),
-    ] {
-        let mut args = base_dp;
-        args[slot] = val;
-        assert_eq!(
-            dp_jit.call_i64(&mut ctx, "verify_diamond_text_flat", &args, live)?,
-            want,
-            "{desc}"
-        );
-    }
+    check_slot_overrides(
+        &dp_jit,
+        &mut ctx,
+        "verify_diamond_text_flat",
+        &base_dp,
+        live,
+        &[
+            (3, &ds[4], -9, "digest mismatch"),
+            (3, &ds[5], -6, "prefix collision"),
+            (6, &p1, -7, "cyclic graph"),
+            (5, &p0, -10, "ambient conflict"),
+        ],
+    )?;
     let ambient_spec2 = DiamondDepSpec {
         purity: DepPurity::AmbientCapabilities {
             grants: vec!["foreign(c)".to_owned()],
             has_ffi_libraries: true,
         },
-        ..spec2
+        ..spec2.clone()
     };
-    assert!(resolve_diamond_pins(&pf, &[spec1, ambient_spec2]).is_err());
-
-    // 6. Qualifier `<hash8>` mismatch in `zed.pins` -> DECLINED (`-4` or `-3`, matching Rust!).
+    assert!(resolve_diamond_pins(&pf, &[spec1.clone(), ambient_spec2]).is_err());
     assert!(parse_and_validate_diamond_pins(FileId(0), &bad_qual_text).is_err());
-    let mut bad_q_args = base_dp;
-    bad_q_args[0] = &w_bad_qual;
-    assert!(
-        dp_jit.call_i64(&mut ctx, "verify_diamond_text_flat", &bad_q_args, live)? < 0,
-        "bad qualifier must fail closed"
-    );
-    release_all(
-        &mut ctx,
-        vec![w_pins, w_pkg, w_d1, w_d2, w_d2_bad, w_d1_coll, w_bad_qual],
-    )?;
+    let pf_unqual = parse_and_validate_diamond_pins(FileId(0), &unqual_diam_text)?;
+    assert!(resolve_diamond_pins(&pf_unqual, &[spec1, spec2]).is_err());
+    for (bad_w, desc) in [
+        (&ds[6], "bad qualifier"),
+        (&ds[7], "unqualified diamond pin"),
+    ] {
+        let mut bad_q_args = base_dp;
+        bad_q_args[0] = bad_w;
+        assert!(
+            dp_jit.call_i64(&mut ctx, "verify_diamond_text_flat", &bad_q_args, live)? < 0,
+            "{desc}"
+        );
+    }
+    release_all(&mut ctx, ds)?;
     assert_eq!(ctx.heap.live_objects(), 0);
     Ok(())
 }

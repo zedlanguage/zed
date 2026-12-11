@@ -138,25 +138,29 @@ probe_precondition_vacuity(spec: PreconditionSpec) -> VacuityReport {
   init_doms: [[DomainRange]] = for v in 0..<nv {
     match spec.var_domains[v] { #outOfBounds -> default_int_domain(), ds -> normalize_var_domain(ds) }
   };
-  final_doms = loop ai {
+  fold = loop ai {
     initial .doms = init_doms;
-    while ai < spec.atoms.len;
+    initial .oob_var = -1;
+    while ai < spec.atoms.len && oob_var < 0;
     match spec.atoms[ai] {
       #outOfBounds -> {
         break;
       },
       atom -> {
         vid = atom.var_id;
-        if vid >= 0 && vid < doms.len {
+        if vid >= doms.len {
+          oob_var' = vid;
+        } else {
           cur: [DomainRange] = doms[vid] else #outOfBounds -> empty_rs;
           next_r = apply_interval_atom(cur, atom);
           doms' = doms.set(vid, next_r) else #outOfBounds -> [];
         };
       },
     };
-  }.doms;
+  };
+  final_doms = fold.doms;
   chk = loop v {
-    initial .bad_v = -1;
+    initial .bad_v = fold.oob_var;
     initial .wit: [int] = [];
     while v < final_doms.len && bad_v < 0;
     rs: [DomainRange] = final_doms[v] else #outOfBounds -> empty_rs;
@@ -172,7 +176,9 @@ probe_precondition_vacuity(spec: PreconditionSpec) -> VacuityReport {
   is_vac = chk.bad_v >= 0;
   code = if is_vac then "E_VACUOUS_PRECONDITION" else "";
   final_wit: [int] = if is_vac then [] else chk.wit;
-  reason = if is_vac then "precondition has no satisfying assignment for variable" else "satisfiable";
+  reason = if fold.oob_var >= 0 { "atom references out-of-range variable" } else if is_vac {
+    "precondition has no satisfying assignment for variable"
+  } else { "satisfiable" };
   js = "{"
     ++ json_field_str("schema", "zed.vacuity.v1")
     ++ ","
@@ -281,6 +287,7 @@ evaluate_hostile_profiles(target_name: Utf8String, outcomes: [HostileOutcome]) -
   st = loop i {
     initial .passed: int[0..] = 0;
     initial .failed: int[0..] = 0;
+    initial .seen_mask = 0;
     initial .failing: [Utf8String] = [];
     initial .seen_stub_gap = false;
     while i < outcomes.len;
@@ -291,6 +298,7 @@ evaluate_hostile_profiles(target_name: Utf8String, outcomes: [HostileOutcome]) -
       o -> {
         if o.passed && !o.stub_only_pass {
           passed' = passed + 1;
+          seen_mask' = bitOr(seen_mask, shl(1, o.profile_id));
         } else {
           failed' = failed + 1;
           failing' = failing.push(hostile_profile_name(o.profile_id));
@@ -301,7 +309,7 @@ evaluate_hostile_profiles(target_name: Utf8String, outcomes: [HostileOutcome]) -
       },
     };
   };
-  univ = st.failed == 0 && st.passed >= 6 && !st.seen_stub_gap;
+  univ = st.failed == 0 && st.seen_mask == 63 && !st.seen_stub_gap;
   code = if univ then "" else "E_HOSTILE_PROFILE_FAILURE";
   js = "{"
     ++ json_field_str("schema", "zed.hostile.v1")

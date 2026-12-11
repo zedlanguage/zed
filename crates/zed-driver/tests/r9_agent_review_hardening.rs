@@ -1,28 +1,9 @@
 #![forbid(unsafe_code)]
-//! Comprehensive verification and 4-way differential parity suite for pure-Zed
-//! verification hardening (`R9-02c/verification-hardening`) and the agent/reviewer
-//! CLI core (`R9-04c/agent-review-surface`) under `zed/tooling/agent_review/`:
-//! 1. File hygiene (`<= 500` LOC, `<= 110` cols, `PortCaps = []`, 0-warning `DotAssign`
-//!    workspace check, byte-identical idempotent `format_source_canonical_with_mode`,
-//!    AST structural equality, and zero-error `ZedDoc` link/section verification).
-//! 2. Token-budgeted BFS context packing (`context_pack.zed`) + offline `$O(1)`
-//!    diagnostic catalog (`explain_catalog.zed`).
-//! 3. Compiler-extracted module spec renderer, semantic `capability_escalation` diff,
-//!    `--dry-run` effect-plan preview, and `relate_runs` schedule/secret/grant
-//!    invariance checks (`spec_and_diff.zed`).
-//! 4. Typed `?hole` goal extractor & fail-closed `build`/`cert` refusal (`typed_holes.zed`).
-//! 5. Proof-vs-binary check reconciliation (`E_CLAIMED_CHECK_MISSING` &
-//!    `W_UNACCOUNTED_CHECK`) + `--distrust` boundary generator (`proof_reconcile.zed`).
-//! 6. `@ensure`/`@invariant` precondition vacuity prober (`x > 10 && x < 5`),
-//!    `--hostile` randomness paradox (`universal: false` vs `true`), and `--fault-all`
-//!    exhaustive `$2^k$` / budgeted multi-fault branching (`vacuity_hostile.zed`).
-//! 7. Unified `@realtime` / `@bounded` call-graph verifier (`realtime_check.zed`).
-//! 8. Tamper-evident keyed BLAKE3 Merkle-chained `ZEDRLOG3` replay evidence writer,
-//!    official BLAKE3 vector parity, and exact single-bit tamper index detection
-//!    (`merkle_replay.zed`, `b3_compress.zed`).
-//! 9. Full 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT ==
-//!    stripped AOT ELF < 1 MB`, `0` debug bytes, `0` RPATH, `0` compiler symbols,
-//!    `live_objects() == 0`) across all 7 modules.
+//! Verification, adversarial hardening, and 4-way differential parity suite for pure-Zed
+//! `zed/tooling/agent_review/` (`R9-02c/verification-hardening` & `R9-04c/agent-review-surface`):
+//! hygiene/CanonFmt/ZedDoc, BFS context packing, offline O(1) explain catalog, authority diff &
+//! relate_runs, typed ?holes gate, proof-vs-binary check reconciliation & --distrust, vacuity /
+//! --hostile / --fault-all, Tarjan-SCC @realtime verifier, and keyed BLAKE3 ZEDRLOG3 Merkle replay.
 
 use std::error::Error;
 use std::fs;
@@ -38,6 +19,7 @@ use zed_driver::{
     link_workspace_to_source, load_workspace_from_file, render_diagnostics, run_jit,
     validate_workspace_links_and_sections, verify_differential_with_mode, word_to_kernel,
 };
+use zed_hash::Hasher;
 use zed_intern::Interner;
 use zed_kernel::Value;
 use zed_resolve::parse_manifest;
@@ -138,6 +120,16 @@ fn compile_dot_unit(tag: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>
     Ok(unit)
 }
 
+fn compile_driver_jit(
+    label: &str,
+    driver: &str,
+) -> Result<(String, CompiledUnit, JitModule), Box<dyn Error>> {
+    let src = link_with_driver(label, driver)?;
+    let unit = compile_dot_unit(label, &src)?;
+    let jit = compile_jit(&unit)?;
+    Ok((src, unit, jit))
+}
+
 fn compile_jit(unit: &CompiledUnit) -> Result<JitModule, Box<dyn Error>> {
     let res = unit.residual().ok_or("missing residual ZIR")?;
     Ok(JitModule::compile(
@@ -201,6 +193,16 @@ fn call_jit_int(
         Value::Int(n) => Ok(n.to_i64().ok_or("int out of i64 range")?),
         other => Err(format!("[{fn_name}] expected int, got {other:?}").into()),
     }
+}
+
+fn check_probes(unit: &CompiledUnit, jit: &JitModule, specs: &[(&str, &str)]) -> TestRes {
+    for &(fn_name, packed) in specs {
+        let js = call_jit_str(unit, jit, fn_name, &[])?;
+        for n in packed.split("||") {
+            assert!(js.contains(n), "[{fn_name}] missing `{n}` in: {js}");
+        }
+    }
+    Ok(())
 }
 
 fn audit_stripped_elf_strict(tag: &str, elf_bytes: &[u8]) -> TestRes {
@@ -399,28 +401,27 @@ main() -> int {
   if ok_full && ok_trunc && ok_tiny && ok_oob && ok_neg then 101 else 0
 }
 "##;
-    let src = link_with_driver("ctx_pack", driver)?;
-    let unit = compile_dot_unit("ctx_pack_test", &src)?;
-    let jit = compile_jit(&unit)?;
+    let (src, unit, jit) = compile_driver_jit("ctx_pack", driver)?;
 
-    let full_js = call_jit_str(&unit, &jit, "probe_full_json", &[])?;
-    assert!(full_js.contains(r#""schema":"zed.context.v1""#));
-    assert!(full_js.contains(r#""truncated":false"#));
-    assert!(full_js.contains(r#""included_ids":[0,1,2,3,4]"#));
-    assert!(full_js.contains(r#""capabilities":["fs.read","fs.write"]"#));
-    assert!(full_js.contains(r#""contracts":["@ensure(result >= 0)"]"#));
-
-    let trunc_js = call_jit_str(&unit, &jit, "probe_trunc_json", &[])?;
-    assert!(trunc_js.contains(r#""truncated":true"#));
-    assert!(trunc_js.contains(r#""tokens_used":20"#));
-    assert!(trunc_js.contains(r#""included_ids":[0,1]"#));
-    assert!(trunc_js.contains(r#""omitted_ids":[2,3]"#));
-
-    let trunc_md = call_jit_str(&unit, &jit, "probe_trunc_md", &[])?;
-    assert!(trunc_md.contains("# Zed Context Pack"));
-    assert!(trunc_md.contains("### app.entry (depth 0, 10 tokens)"));
-    assert!(trunc_md.contains("### app.left (depth 1, 10 tokens)"));
-    assert!(!trunc_md.contains("### app.right"));
+    check_probes(
+        &unit,
+        &jit,
+        &[
+            (
+                "probe_full_json",
+                r#""schema":"zed.context.v1"||"truncated":false||"included_ids":[0,1,2,3,4]||"capabilities":["fs.read","fs.write"]||"contracts":["@ensure(result >= 0)"]"#,
+            ),
+            (
+                "probe_trunc_json",
+                r#""truncated":true||"tokens_used":20||"included_ids":[0,1]||"omitted_ids":[2,3]"#,
+            ),
+            (
+                "probe_trunc_md",
+                "# Zed Context Pack||### app.entry (depth 0, 10 tokens)||### app.left (depth 1, 10 tokens)",
+            ),
+        ],
+    )?;
+    assert!(!call_jit_str(&unit, &jit, "probe_trunc_md", &[])?.contains("### app.right"));
 
     assert_4way_and_elf("context_pack_4way", &src, "int:101")
 }
@@ -450,43 +451,34 @@ main() -> int {
   then 102 else 0
 }
 "##;
-    let src = link_with_driver("explain_cat", driver)?;
-    let unit = compile_dot_unit("explain_cat_test", &src)?;
-    let jit = compile_jit(&unit)?;
+    let (src, unit, jit) = compile_driver_jit("explain_cat", driver)?;
 
-    let codes = [
-        (1, "E_CAPABILITY_DENIED", "capabilities"),
-        (2, "E_NON_IDEMPOTENT_RETRY", "effects"),
-        (3, "E_CONCURRENT_EXTERNAL_EFFECT", "effects"),
-        (4, "E_VACUOUS_PRECONDITION", "verification"),
-        (5, "E_HOLE_REMAINING", "holes"),
-        (6, "E_REALTIME_VIOLATION", "realtime"),
-        (7, "E_CLAIMED_CHECK_MISSING", "verification"),
-        (8, "W_UNACCOUNTED_CHECK", "verification"),
-        (9, "E_CAPABILITY_ESCALATION", "authority"),
-        (10, "E_REPLAY_CHAIN_TAMPERED", "replay"),
-        (11, "E_HOSTILE_PROFILE_FAILURE", "testing"),
-        (12, "E_FAULT_BRANCH_UNHANDLED", "testing"),
-        (13, "E_UNHANDLED_FAILURE", "types"),
-        (14, "E_NON_EXHAUSTIVE_MATCH", "types"),
-        (15, "E_DOT_EXPOSED_UNBOUND_BLOCK", "syntax"),
-        (16, "E_DUPLICATE_NEXT_STATE_ASSIGN", "generations"),
-    ];
+    let codes = "E_CAPABILITY_DENIED:capabilities|E_NON_IDEMPOTENT_RETRY:effects|\
+E_CONCURRENT_EXTERNAL_EFFECT:effects|E_VACUOUS_PRECONDITION:verification|\
+E_HOLE_REMAINING:holes|E_REALTIME_VIOLATION:realtime|E_CLAIMED_CHECK_MISSING:verification|\
+W_UNACCOUNTED_CHECK:verification|E_CAPABILITY_ESCALATION:authority|E_REPLAY_CHAIN_TAMPERED:replay|\
+E_HOSTILE_PROFILE_FAILURE:testing|E_FAULT_BRANCH_UNHANDLED:testing|E_UNHANDLED_FAILURE:types|\
+E_NON_EXHAUSTIVE_MATCH:types|E_DOT_EXPOSED_UNBOUND_BLOCK:syntax|E_DUPLICATE_NEXT_STATE_ASSIGN:generations";
     let all_js = call_jit_str(&unit, &jit, "probe_all", &[])?;
-    for (id, code, cat) in codes {
+    for (idx, pair) in codes.split('|').enumerate() {
+        let (code, cat) = pair.split_once(':').ok_or("bad pair")?;
         assert_eq!(
             call_jit_int(&unit, &jit, "probe_id", &[code])?,
-            id,
+            (idx + 1) as i64,
             "{code}"
         );
         let js = call_jit_str(&unit, &jit, "probe_json", &[code])?;
-        assert!(js.contains(r#""found":true"#), "{code}: {js}");
-        assert!(js.contains(&format!(r#""code":"{code}""#)));
-        assert!(js.contains(&format!(r#""category":"{cat}""#)));
-        assert!(js.contains(r#""summary":""#));
-        assert!(js.contains(r#""rationale":""#));
-        assert!(js.contains(r#""fix_plan":""#));
-        assert!(js.contains(r#""spec_ref":"design/"#));
+        for needle in [
+            r#""found":true"#,
+            &format!(r#""code":"{code}""#),
+            &format!(r#""category":"{cat}""#),
+            r#""summary":""#,
+            r#""rationale":""#,
+            r#""fix_plan":""#,
+            r#""spec_ref":"design/"#,
+        ] {
+            assert!(js.contains(needle), "{code} missing {needle}: {js}");
+        }
         assert!(all_js.contains(code));
     }
 
@@ -501,14 +493,8 @@ main() -> int {
 fn spec_and_diff_authority_escalation_dry_run_relate_runs_and_4way_parity() -> TestRes {
     let driver = r##"
 import spec_and_diff.{
-  DryRunStep,
-  FnSpec,
-  ModuleSpec,
-  RunObservation,
-  diff_authority,
-  relate_runs,
-  render_dry_run_plan_json,
-  render_module_spec_json,
+  DryRunStep, FnSpec, ModuleSpec, RunObservation, diff_authority, relate_runs,
+  render_dry_run_plan_json, render_module_spec_json,
 };
 mk_old_spec() -> ModuleSpec = ModuleSpec(module_name: "svc.ledger", version: "1.0.0", functions: [
   FnSpec(name: "read_balance", signature: "(id: int) -> int", capabilities: ["fs.read", "fs.write"],
@@ -544,6 +530,17 @@ main() -> int {
   esc = diff_authority(old_s, mk_escalated_spec());
   ren = diff_authority(old_s, mk_renamed_spec());
   nar = diff_authority(old_s, mk_narrowed_spec());
+  // Adversarial: idempotent_write true->false regression must escalate; rename+effect narrowing != renamed_only.
+  idemp_drop = diff_authority(old_s, ModuleSpec(module_name: "svc.ledger", version: "1.0.3", functions: [
+    FnSpec(name: "read_balance", signature: "(id: int) -> int", capabilities: ["fs.read", "fs.write"],
+      effects: ["readsExternal"], contracts: ["@ensure(result >= 0)"], foreign_calls: [],
+      assumptions: [], bug_markers: [], idempotent_write: false),
+  ]));
+  ren_nar_eff = diff_authority(old_s, ModuleSpec(module_name: "svc.ledger", version: "1.0.4", functions: [
+    FnSpec(name: "renamed_fn", signature: "(id: int) -> int", capabilities: ["fs.read", "fs.write"],
+      effects: [], contracts: ["@ensure(result >= 0)"], foreign_calls: [],
+      assumptions: [], bug_markers: [], idempotent_write: true),
+  ]));
   s0 = [DryRunStep(seq: 0, capability: "fs.read", target: "a", writes_external: false,
     idempotent: true, detail: "get")];
   s1 = [DryRunStep(seq: 0, capability: "fs.write", target: "b", writes_external: true,
@@ -566,38 +563,40 @@ main() -> int {
     && esc.widened_effects.len == 1 && esc.added_foreign.len == 1
     && esc.added_assume.len == 1 && esc.added_bug.len == 1;
   ok2 = !ren.capability_escalation && ren.renamed_only && !nar.capability_escalation
-    && nar.narrowed_capabilities.len == 1;
+    && nar.narrowed_capabilities.len == 1 && idemp_drop.capability_escalation && !ren_nar_eff.renamed_only;
   ok3 = rel_ok.schedule_invariant && rel_ok.secret_invariant && rel_ok.grant_invariant
     && !rel_sec.secret_invariant && !rel_sch.schedule_invariant && !rel_gr.grant_invariant;
   if ok1 && ok2 && ok3 then 103 else 0
 }
 "##;
-    let src = link_with_driver("spec_diff", driver)?;
-    let unit = compile_dot_unit("spec_diff_test", &src)?;
-    let jit = compile_jit(&unit)?;
+    let (src, unit, jit) = compile_driver_jit("spec_diff", driver)?;
 
-    let spec_js = call_jit_str(&unit, &jit, "probe_spec_json", &[])?;
-    assert!(spec_js.contains(r#""schema":"zed.spec.v1""#));
-    assert!(spec_js.contains(r#""capabilities":["fs.read","fs.write"]"#));
-
-    let esc_js = call_jit_str(&unit, &jit, "probe_esc_json", &[])?;
-    assert!(esc_js.contains(r#""capability_escalation":true"#));
-    assert!(esc_js.contains(r#""widened_capabilities":["net.send"]"#));
-    assert!(esc_js.contains(r#""added_foreign":["libc.send"]"#));
-    assert!(esc_js.contains(r#""added_assume":["assume_non_null"]"#));
-    assert!(esc_js.contains(r##""added_bug":["#bug:legacy_parse"]"##));
-
-    let ren_js = call_jit_str(&unit, &jit, "probe_ren_json", &[])?;
-    assert!(ren_js.contains(r#""capability_escalation":false"#));
-    assert!(ren_js.contains(r#""renamed_only":true"#));
-
-    let nar_js = call_jit_str(&unit, &jit, "probe_nar_json", &[])?;
-    assert!(nar_js.contains(r#""capability_escalation":false"#));
-    assert!(nar_js.contains(r#""narrowed_capabilities":["fs.write"]"#));
-
-    let dry_js = call_jit_str(&unit, &jit, "probe_dry_json", &[])?;
-    assert!(dry_js.contains(r#""has_external_writes":true"#));
-    assert!(dry_js.contains(r#""all_writes_idempotent":false"#));
+    check_probes(
+        &unit,
+        &jit,
+        &[
+            (
+                "probe_spec_json",
+                r#""schema":"zed.spec.v1"||"capabilities":["fs.read","fs.write"]"#,
+            ),
+            (
+                "probe_esc_json",
+                r##""capability_escalation":true||"widened_capabilities":["net.send"]||"added_foreign":["libc.send"]||"added_assume":["assume_non_null"]||"added_bug":["#bug:legacy_parse"]"##,
+            ),
+            (
+                "probe_ren_json",
+                r#""capability_escalation":false||"renamed_only":true"#,
+            ),
+            (
+                "probe_nar_json",
+                r#""capability_escalation":false||"narrowed_capabilities":["fs.write"]"#,
+            ),
+            (
+                "probe_dry_json",
+                r#""has_external_writes":true||"all_writes_idempotent":false"#,
+            ),
+        ],
+    )?;
 
     assert_4way_and_elf("spec_and_diff_4way", &src, "int:103")
 }
@@ -628,31 +627,30 @@ main() -> int {
   if ok then 104 else 0
 }
 "##;
-    let src = link_with_driver("typed_holes", driver)?;
-    let unit = compile_dot_unit("typed_holes_test", &src)?;
-    let jit = compile_jit(&unit)?;
+    let (src, unit, jit) = compile_driver_jit("typed_holes", driver)?;
 
     let goals_js = call_jit_str(&unit, &jit, "probe_goals_json", &[])?;
-    assert!(goals_js.contains(r#""schema":"zed.holes.v1""#));
-    assert!(goals_js.contains(r#""hole_count":2"#));
     let pos_a = goals_js.find("?step_a").ok_or("missing ?step_a")?;
     let pos_b = goals_js.find("?step_b").ok_or("missing ?step_b")?;
     assert!(pos_a < pos_b, "holes must be sorted canonically");
-    assert!(goals_js.contains(r#""expected_type":"int[0..=255]""#));
-    assert!(goals_js.contains(r#""refined_interval":"[0, 255]""#));
-    assert!(goals_js.contains(
-        r#""in_scope_bindings":[{"name":"a","type":"int[0..=15]"},{"name":"z","type":"bool"}]"#
-    ));
-    assert!(goals_js.contains(r#""allowed_effects":["pure","readsExternal"]"#));
-
-    let refused = call_jit_str(&unit, &jit, "probe_reject_holes", &[])?;
-    assert!(refused.contains(r#""allowed":false"#));
-    assert!(refused.contains(r#""error_code":"E_HOLE_REMAINING""#));
-    assert!(refused.contains(r#""blocking_ids":["?step_a","?step_b"]"#));
-
-    let allowed = call_jit_str(&unit, &jit, "probe_allow_empty_holes", &[])?;
-    assert!(allowed.contains(r#""allowed":true"#));
-    assert!(allowed.contains(r#""error_code":"""#));
+    check_probes(
+        &unit,
+        &jit,
+        &[
+            (
+                "probe_goals_json",
+                r#""schema":"zed.holes.v1"||"hole_count":2||"expected_type":"int[0..=255]"||"refined_interval":"[0, 255]"||"in_scope_bindings":[{"name":"a","type":"int[0..=15]"},{"name":"z","type":"bool"}]||"allowed_effects":["pure","readsExternal"]"#,
+            ),
+            (
+                "probe_reject_holes",
+                r#""allowed":false||"error_code":"E_HOLE_REMAINING"||"blocking_ids":["?step_a","?step_b"]"#,
+            ),
+            (
+                "probe_allow_empty_holes",
+                r#""allowed":true||"error_code":"""#,
+            ),
+        ],
+    )?;
 
     assert_4way_and_elf("typed_holes_4way", &src, "int:104")
 }
@@ -660,13 +658,7 @@ main() -> int {
 #[test]
 fn proof_reconcile_mismatch_distrust_gen_and_4way_parity() -> TestRes {
     let driver = r##"
-import proof_reconcile.{
-  CheckObligation,
-  EmittedCheck,
-  ParamDomainSpec,
-  generate_distrust_inputs_json,
-  reconcile_proof_checks,
-};
+import proof_reconcile.{CheckObligation, EmittedCheck, ParamDomainSpec, generate_distrust_inputs_json, reconcile_proof_checks};
 probe_mismatch_json() -> Utf8String {
   obs = [
     CheckObligation(site_id: 30, fn_name: "f_unproved_missing", kind: "div_zero",
@@ -706,32 +698,35 @@ main() -> int {
       has_verified_proof: false)],
     [EmittedCheck(site_id: 9, fn_name: "orphan", kind: "bounds", trap_opcode: "brk#1")],
   );
+  // Adversarial: same site_id with mismatched kind or fn_name MUST fail reconciliation.
+  spoof = reconcile_proof_checks(
+    [CheckObligation(site_id: 10, fn_name: "foo", kind: "div_zero", claimed_elided: false,
+      has_verified_proof: false)],
+    [EmittedCheck(site_id: 10, fn_name: "bar", kind: "bounds", trap_opcode: "ud2")],
+  );
   ok_clean = clean.ok && clean.proved_elisions == 1 && clean.emitted_verified == 1
     && clean.missing_check_errors == 0 && clean.unaccounted_warnings == 0;
-  ok_bad = !bad.ok && bad.missing_check_errors == 1 && bad.unaccounted_warnings == 1;
+  ok_bad = !bad.ok && bad.missing_check_errors == 1 && bad.unaccounted_warnings == 1
+    && !spoof.ok && spoof.missing_check_errors == 1 && spoof.unaccounted_warnings == 1;
   if ok_clean && ok_bad then 105 else 0
 }
 "##;
-    let src = link_with_driver("proof_reconcile", driver)?;
-    let unit = compile_dot_unit("proof_reconcile_test", &src)?;
-    let jit = compile_jit(&unit)?;
+    let (src, unit, jit) = compile_driver_jit("proof_reconcile", driver)?;
 
-    let mm = call_jit_str(&unit, &jit, "probe_mismatch_json", &[])?;
-    assert!(mm.contains(r#""ok":false"#));
-    assert!(mm.contains(r#""proved_elisions":1"#));
-    assert!(mm.contains(r#""missing_check_errors":2"#));
-    assert!(mm.contains(r#""unaccounted_warnings":2"#));
-    assert!(mm.contains(r#""code":"E_CLAIMED_CHECK_MISSING""#));
-    assert!(mm.contains(r#""code":"W_UNACCOUNTED_CHECK""#));
-
-    let dj = call_jit_str(&unit, &jit, "probe_distrust_json", &[])?;
-    assert!(dj.contains(r#""schema":"zed.distrust.v1""#));
-    assert!(dj.contains(r#""kind":"int""#));
-    assert!(dj.contains(r#""kind":"float""#));
-    assert!(dj.contains(r#""NaN""#));
-    assert!(dj.contains(r#""kind":"slice""#));
-    assert!(dj.contains(r#""kind":"union""#));
-    assert!(dj.contains(r##""#customErr""##));
+    check_probes(
+        &unit,
+        &jit,
+        &[
+            (
+                "probe_mismatch_json",
+                r#""ok":false||"proved_elisions":1||"missing_check_errors":2||"unaccounted_warnings":2||"code":"E_CLAIMED_CHECK_MISSING"||"code":"W_UNACCOUNTED_CHECK""#,
+            ),
+            (
+                "probe_distrust_json",
+                r##""schema":"zed.distrust.v1"||"kind":"int"||"kind":"float"||"NaN"||"kind":"slice"||"kind":"union"||"#customErr""##,
+            ),
+        ],
+    )?;
 
     assert_4way_and_elf("proof_reconcile_4way", &src, "int:105")
 }
@@ -740,14 +735,8 @@ main() -> int {
 fn vacuity_hostile_fault_all_and_4way_parity() -> TestRes {
     let driver = r##"
 import interval_probe.{DomainRange, IntervalAtom};
-import vacuity_hostile.{
-  FaultSite,
-  PreconditionSpec,
-  build_hostile_profile_outcomes,
-  evaluate_hostile_profiles,
-  explore_fault_all,
-  probe_precondition_vacuity,
-};
+import vacuity_hostile.{FaultSite, HostileOutcome, PreconditionSpec, build_hostile_profile_outcomes,
+  evaluate_hostile_profiles, explore_fault_all, probe_precondition_vacuity};
 probe_vacuous_json() -> Utf8String = probe_precondition_vacuity(PreconditionSpec(
   contract_name: "bad_ensure_contradiction", num_vars: 1, var_domains: [],
   atoms: [IntervalAtom(var_id: 0, op: 1, bound: 10), IntervalAtom(var_id: 0, op: 3, bound: 5)],
@@ -775,6 +764,14 @@ main() -> int {
     ]));
   h_univ = evaluate_hostile_profiles("pure_fn", build_hostile_profile_outcomes(true, true, true, true));
   h_stub = evaluate_hostile_profiles("stub_rng", build_hostile_profile_outcomes(false, true, true, true));
+  // Adversarial: 64-bit i64::MAX must be sat; OOB var_id must fail closed; 6x dup profile_id 0 != universal.
+  v_big = probe_precondition_vacuity(PreconditionSpec(contract_name: "c_i64max", num_vars: 1,
+    var_domains: [], atoms: [IntervalAtom(var_id: 0, op: 4, bound: 9223372036854775807)]));
+  v_oob = probe_precondition_vacuity(PreconditionSpec(contract_name: "c_oob", num_vars: 1,
+    var_domains: [], atoms: [IntervalAtom(var_id: 5, op: 0, bound: 0)]));
+  h_dup = evaluate_hostile_profiles("spoof", for _ in 0..<6 {
+    HostileOutcome(profile_id: 0, passed: true, stub_only_pass: false, detail: "dup")
+  });
   f_full = explore_fault_all([
     FaultSite(site_id: 0, label: "s0", atoms: ["#ok", "#ioError"]),
     FaultSite(site_id: 1, label: "s1", atoms: ["#ok", "#timeout"]),
@@ -788,34 +785,36 @@ main() -> int {
   ], 6);
   f_empty = explore_fault_all([], 8);
   ok_v = v_bad.vacuous && v_bad.unsat_var == 0 && v_disj.vacuous && !v_sat.vacuous
-    && (v_sat.witness[0] else #outOfBounds -> -1) == 3;
+    && (v_sat.witness[0] else #outOfBounds -> -1) == 3 && !v_big.vacuous
+    && (v_big.witness[0] else #outOfBounds -> 0) == 9223372036854775807 && v_oob.vacuous;
   ok_h = h_univ.universal && h_univ.passed_count == 6 && !h_stub.universal
-    && h_stub.failed_count == 2;
+    && h_stub.failed_count == 2 && !h_dup.universal;
   ok_f = f_full.total_combinations == 8 && f_full.explored_count == 8 && !f_full.truncated_by_budget
     && f_cap.total_combinations == 16 && f_cap.explored_count == 6 && f_cap.truncated_by_budget
     && f_empty.total_combinations == 1 && f_empty.explored_count == 1;
   if ok_v && ok_h && ok_f then 106 else 0
 }
 "##;
-    let src = link_with_driver("vacuity_hostile", driver)?;
-    let unit = compile_dot_unit("vacuity_hostile_test", &src)?;
-    let jit = compile_jit(&unit)?;
+    let (src, unit, jit) = compile_driver_jit("vacuity_hostile", driver)?;
 
-    let vac_js = call_jit_str(&unit, &jit, "probe_vacuous_json", &[])?;
-    assert!(vac_js.contains(r#""vacuous":true"#));
-    assert!(vac_js.contains(r#""error_code":"E_VACUOUS_PRECONDITION""#));
-    assert!(vac_js.contains(r#""witness":[]"#));
-
-    let hos_js = call_jit_str(&unit, &jit, "probe_hostile_paradox_json", &[])?;
-    assert!(hos_js.contains(r#""universal":false"#));
-    assert!(hos_js.contains(r#""error_code":"E_HOSTILE_PROFILE_FAILURE""#));
-    assert!(hos_js.contains(r#""failing_profiles":["rng_const_zero","rng_const_one"]"#));
-
-    let flt_js = call_jit_str(&unit, &jit, "probe_fault_all_json", &[])?;
-    assert!(flt_js.contains(r#""total_combinations":8"#));
-    assert!(flt_js.contains(r#""explored_count":8"#));
-    assert!(flt_js.contains(r##"["#ok","#ok","#ok"]"##));
-    assert!(flt_js.contains(r##"["#ioError","#timeout","#notFound"]"##));
+    check_probes(
+        &unit,
+        &jit,
+        &[
+            (
+                "probe_vacuous_json",
+                r#""vacuous":true||"error_code":"E_VACUOUS_PRECONDITION"||"witness":[]"#,
+            ),
+            (
+                "probe_hostile_paradox_json",
+                r#""universal":false||"error_code":"E_HOSTILE_PROFILE_FAILURE"||"failing_profiles":["rng_const_zero","rng_const_one"]"#,
+            ),
+            (
+                "probe_fault_all_json",
+                r##""total_combinations":8||"explored_count":8||["#ok","#ok","#ok"]||["#ioError","#timeout","#notFound"]"##,
+            ),
+        ],
+    )?;
 
     assert_4way_and_elf("vacuity_hostile_4way", &src, "int:106")
 }
@@ -854,26 +853,40 @@ main() -> int {
       allocates_heap: false, has_blocking_io: false, has_external_io: false,
       has_structural_termination: true, fuel_bound: 0, own_insns: 12, callees: [0]),
   ], 0, 20);
+  // Adversarial: mutual recursion 0(100,fuel=0)<->1(10,fuel=4) must cost >= 440; OOB callee rejected.
+  mut_ok = check_realtime_graph([
+    RtFnNode(id: 0, name: "a", is_realtime: true, is_preallocated: true, allocates_heap: false,
+      has_blocking_io: false, has_external_io: false, has_structural_termination: false,
+      fuel_bound: 0, own_insns: 100, callees: [1]),
+    RtFnNode(id: 1, name: "b", is_realtime: true, is_preallocated: true, allocates_heap: false,
+      has_blocking_io: false, has_external_io: false, has_structural_termination: false,
+      fuel_bound: 4, own_insns: 10, callees: [0]),
+  ], 0, 200);
+  unres = check_realtime_graph([
+    RtFnNode(id: 0, name: "a", is_realtime: true, is_preallocated: true, allocates_heap: false,
+      has_blocking_io: false, has_external_io: false, has_structural_termination: false,
+      fuel_bound: 0, own_insns: 10, callees: [99]),
+  ], 0, 200);
   // total_insns = 20 + (10 * 4) + 15 = 75
   ok1 = clean.ok && clean.total_insns == 75 && clean.reachable_count == 3
     && !clean.exceeded_insn_budget && struct_term.ok && struct_term.total_insns == 12;
-  ok2 = !over.ok && over.exceeded_insn_budget && over.total_insns == 75;
+  ok2 = !over.ok && over.exceeded_insn_budget && over.total_insns == 75
+    && !mut_ok.ok && mut_ok.total_insns >= 440 && mut_ok.exceeded_insn_budget && !unres.ok;
   ok3 = !bad.ok && bad.exceeded_insn_budget && bad.violations.len == 5;
   ok4 = !inv.ok && inv.violations.len == 1;
   if ok1 && ok2 && ok3 && ok4 then 107 else 0
 }
 "##;
-    let src = link_with_driver("realtime_check", driver)?;
-    let unit = compile_dot_unit("realtime_check_test", &src)?;
-    let jit = compile_jit(&unit)?;
+    let (src, unit, jit) = compile_driver_jit("realtime_check", driver)?;
 
-    let bad_js = call_jit_str(&unit, &jit, "probe_bad_json", &[])?;
-    assert!(bad_js.contains(r#""ok":false"#));
-    assert!(bad_js.contains(r#""reason":"heap_allocation_requires_preallocated""#));
-    assert!(bad_js.contains(r#""reason":"unbounded_recursion""#));
-    assert!(bad_js.contains(r#""reason":"blocking_io_forbidden""#));
-    assert!(bad_js.contains(r#""reason":"external_io_forbidden""#));
-    assert!(bad_js.contains(r#""reason":"instruction_budget_exceeded:130>100""#));
+    check_probes(
+        &unit,
+        &jit,
+        &[(
+            "probe_bad_json",
+            r#""ok":false||"reason":"heap_allocation_requires_preallocated"||"reason":"unbounded_recursion"||"reason":"blocking_io_forbidden"||"reason":"external_io_forbidden"||"reason":"instruction_budget_exceeded:130>100""#,
+        )],
+    )?;
 
     assert_4way_and_elf("realtime_check_4way", &src, "int:107")
 }
@@ -882,14 +895,10 @@ main() -> int {
 fn merkle_replay_blake3_vectors_tamper_detection_and_4way_parity() -> TestRes {
     let driver = r##"
 import b3_compress.{b3_digest_hex, b3_hash_bytes};
+import codec.{int_to_dec};
 import merkle_replay.{
-  ReplayEvidenceBundle,
-  ReplayStepEvent,
-  append_event,
-  finalize_bundle,
-  flip_event_bit,
-  new_replay_builder,
-  verify_chain,
+  ReplayEvidenceBundle, ReplayStepEvent, append_event, compute_merkle_root, finalize_bundle,
+  flip_event_bit, new_replay_builder, verify_chain,
 };
 mk_key32() -> [int] = for i in 0..<32 { (i * 7 + 13) mod 256 };
 mk_bundle5() -> ReplayEvidenceBundle {
@@ -907,6 +916,12 @@ mk_bundle5() -> ReplayEvidenceBundle {
 probe_b3_empty() -> Utf8String = b3_digest_hex(b3_hash_bytes([]));
 probe_b3_abc() -> Utf8String = b3_digest_hex(b3_hash_bytes([97, 98, 99]));
 probe_b3_2500() -> Utf8String = b3_digest_hex(b3_hash_bytes(for i in 0..<2500 { i mod 251 }));
+probe_b3_framed() -> Utf8String {
+  // Exact byte frame of `zed_hash::Hasher::with_domain("v") + write_bytes(2500 B)` (> 2 chunks).
+  p = [0, 1, 0, 0, 0, 0, 0, 0, 0, 118, 9, 196, 9, 0, 0, 0, 0, 0, 0]
+    .concat(for i in 0..<2500 { i mod 251 });
+  b3_digest_hex(b3_hash_bytes(p))
+}
 probe_ok_json() -> Utf8String = verify_chain(mk_bundle5()).json;
 probe_tamper2_json() -> Utf8String = verify_chain(flip_event_bit(mk_bundle5(), 2, 0, 1, 3)).json;
 main() -> int {
@@ -922,17 +937,29 @@ main() -> int {
   wrong_key = verify_chain(bun with { key32 = for i in 0..<32 { (i + 1) mod 256 } });
   emp_bun = finalize_bundle(new_replay_builder(mk_key32()));
   v_emp = verify_chain(emp_bun);
+  // Adversarial: CVE-2012-2459 odd-leaf duplication, leaf/node domain sep, short key, i64::MIN dec.
+  k32 = mk_key32();
+  l0 = b3_hash_bytes([1]);
+  l1 = b3_hash_bytes([2]);
+  l2 = b3_hash_bytes([3]);
+  r3 = b3_digest_hex(compute_merkle_root(k32, [l0, l1, l2]));
+  r4 = b3_digest_hex(compute_merkle_root(k32, [l0, l1, l2, l2]));
+  r1_raw = b3_digest_hex(l0);
+  r1_dom = b3_digest_hex(compute_merkle_root(k32, [l0]));
+  r2 = compute_merkle_root(k32, [l0, l1]);
+  r1_of_r2 = compute_merkle_root(k32, [r2]);
+  bad_klen = verify_chain(finalize_bundle(new_replay_builder([1, 2, 3])));
+  min_dec = int_to_dec(-9223372036854775807 - 1) == "-9223372036854775808";
   ok1 = v_ok.ok && v_ok.verified_count == 5 && v_ok.tampered_index == -1;
   ok2 = !v_t0.ok && v_t0.tampered_index == 0 && !v_t2.ok && v_t2.tampered_index == 2
     && !v_t3.ok && v_t3.tampered_index == 3 && !v_t4.ok && v_t4.tampered_index == 4;
   ok3 = !bad_magic.ok && !unfin.ok && !bad_root.ok && !wrong_key.ok && wrong_key.tampered_index == 0
-    && v_emp.ok && v_emp.verified_count == 0;
+    && v_emp.ok && v_emp.verified_count == 0 && r3 != r4 && r1_dom != r1_raw
+    && b3_digest_hex(r1_of_r2) != b3_digest_hex(r2) && !bad_klen.ok && min_dec;
   if ok1 && ok2 && ok3 then 108 else 0
 }
 "##;
-    let src = link_with_driver("merkle_replay", driver)?;
-    let unit = compile_dot_unit("merkle_replay_test", &src)?;
-    let jit = compile_jit(&unit)?;
+    let (src, unit, jit) = compile_driver_jit("merkle_replay", driver)?;
 
     assert_eq!(
         call_jit_str(&unit, &jit, "probe_b3_empty", &[])?,
@@ -944,22 +971,29 @@ main() -> int {
     );
     let h2500 = call_jit_str(&unit, &jit, "probe_b3_2500", &[])?;
     assert_eq!(h2500.len(), 64, "2500-byte multi-chunk BLAKE3 hex len");
+    let mut rh = Hasher::with_domain("v");
+    let pay: Vec<u8> = (0..2500).map(|i| (i % 251) as u8).collect();
+    rh.write_bytes(&pay);
     assert_eq!(
-        h2500,
-        call_jit_str(&unit, &jit, "probe_b3_2500", &[])?,
-        "multi-chunk BLAKE3 must be deterministic"
+        call_jit_str(&unit, &jit, "probe_b3_framed", &[])?,
+        rh.finish().to_hex(),
+        "2500-byte multi-chunk BLAKE3 must match Rust blake3 bit-for-bit"
     );
 
-    let ok_js = call_jit_str(&unit, &jit, "probe_ok_json", &[])?;
-    assert!(ok_js.contains(r#""magic":"ZEDRLOG3""#));
-    assert!(ok_js.contains(r#""ok":true"#));
-    assert!(ok_js.contains(r#""verified_count":5"#));
-    assert!(ok_js.contains(r#""tampered_index":-1"#));
-
-    let t2_js = call_jit_str(&unit, &jit, "probe_tamper2_json", &[])?;
-    assert!(t2_js.contains(r#""ok":false"#));
-    assert!(t2_js.contains(r#""tampered_index":2"#));
-    assert!(t2_js.contains(r#""error_code":"E_REPLAY_CHAIN_TAMPERED""#));
+    check_probes(
+        &unit,
+        &jit,
+        &[
+            (
+                "probe_ok_json",
+                r#""magic":"ZEDRLOG3"||"ok":true||"verified_count":5||"tampered_index":-1"#,
+            ),
+            (
+                "probe_tamper2_json",
+                r#""ok":false||"tampered_index":2||"error_code":"E_REPLAY_CHAIN_TAMPERED""#,
+            ),
+        ],
+    )?;
 
     assert_4way_and_elf("merkle_replay_4way", &src, "int:108")
 }

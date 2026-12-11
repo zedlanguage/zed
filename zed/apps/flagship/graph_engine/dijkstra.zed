@@ -80,11 +80,11 @@ local heap_pop(h: MinHeap) -> (MinHeap, f64, int) {
   top_u = get_int(h.nodes, 0, -1);
   m = h.dists.len;
   if m <= 1 { (MinHeap(dists: [], nodes: []), top_d, top_u) } else {
-    last_d = get_f64(h.dists, m - 1, 0.0);
-    last_u = get_int(h.nodes, m - 1, 0);
-    ds0 = set_f64(h.dists.slice(0, m - 1), 0, last_d);
-    ns0 = set_int(h.nodes.slice(0, m - 1), 0, last_u);
-    n = m - 1;
+    (ds_pop, last_d) = match h.dists.pop() { #empty -> ([], 0.0), (r, v) -> (r, v) };
+    (ns_pop, last_u) = match h.nodes.pop() { #empty -> ([], 0), (r, v) -> (r, v) };
+    ds0 = set_f64(ds_pop, 0, last_d);
+    ns0 = set_int(ns_pop, 0, last_u);
+    n = ds0.len;
     st = loop {
       initial .ds = ds0;
       initial .ns = ns0;

@@ -211,3 +211,112 @@ sort_indices_by_int_key(keys: [int]) -> [int] {
     }.cur
   }
 }
+
+/// Compares two reconciliation site keys `(site_id, fn_name, kind)` lexicographically (`-1`, `0`, or `1`).
+///
+/// ## Params
+/// - [id_a]: Left site ID.
+/// - [fn_a]: Left function name.
+/// - [k_a]: Left check kind.
+/// - [id_b]: Right site ID.
+/// - [fn_b]: Right function name.
+/// - [k_b]: Right check kind.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+cmp_site_triple(
+  id_a: int,
+  fn_a: Utf8String,
+  k_a: Utf8String,
+  id_b: int,
+  fn_b: Utf8String,
+  k_b: Utf8String,
+) -> int[-1..=1] = if id_a < id_b { -1 } else if id_a > id_b { 1 } else {
+  fc = str_cmp(fn_a, fn_b);
+  if fc != 0 then fc else str_cmp(k_a, k_b)
+};
+
+/// Merges two index runs `order[lo..mid]` and `order[mid..hi]` stably by `(ids[i], fns[i], kinds[i])`.
+///
+/// ## Params
+/// - [order]: Current index permutation.
+/// - [ids]: Site ID array.
+/// - [fns]: Function name array.
+/// - [kinds]: Check kind array.
+/// - [lo]: Left run start.
+/// - [mid]: Split index.
+/// - [hi]: Right run end.
+///
+/// ## Returns
+/// Merged sorted index slice.
+local merge_triple_run(
+  order: [int],
+  ids: [int],
+  fns: [Utf8String],
+  kinds: [Utf8String],
+  lo: int,
+  mid: int,
+  hi: int,
+) -> [int] = loop {
+  initial l = lo;
+  initial r = mid;
+  initial .out: [int] = [];
+  while l < mid || r < hi;
+  if l < mid && r < hi {
+    il = order[l] else #outOfBounds -> 0;
+    ir = order[r] else #outOfBounds -> 0;
+    c = cmp_site_triple(
+      ids[il] else #outOfBounds -> 0,
+      fns[il] else #outOfBounds -> "",
+      kinds[il] else #outOfBounds -> "",
+      ids[ir] else #outOfBounds -> 0,
+      fns[ir] else #outOfBounds -> "",
+      kinds[ir] else #outOfBounds -> "",
+    );
+    if c <= 0 {
+      out' = out.push(il);
+      l' = l + 1;
+    } else {
+      out' = out.push(ir);
+      r' = r + 1;
+    };
+  } else if l < mid {
+    out' = out.push(order[l] else #outOfBounds -> 0);
+    l' = l + 1;
+  } else {
+    out' = out.push(order[r] else #outOfBounds -> 0);
+    r' = r + 1;
+  };
+}.out;
+
+/// Computes the stable ascending index permutation of `(ids, fns, kinds)` in `$O(n \log n)$` time.
+///
+/// ## Params
+/// - [ids]: Site ID vector.
+/// - [fns]: Function name vector.
+/// - [kinds]: Check kind vector.
+///
+/// ## Returns
+/// Permutation of `0..<ids.len` sorted stably by `(site_id, fn_name, kind)`.
+sort_indices_by_site_triple(ids: [int], fns: [Utf8String], kinds: [Utf8String]) -> [int] {
+  n = ids.len;
+  init = for i in 0..<n { i };
+  if n <= 1 { init } else {
+    loop {
+      initial width = 1;
+      initial .cur = init;
+      while width < n;
+      next_arr = loop {
+        initial pos = 0;
+        initial .built: [int] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + width * 2 < n then pos + width * 2 else n;
+        built' = built.concat(merge_triple_run(cur, ids, fns, kinds, pos, mid, hi));
+        pos' = hi;
+      }.built;
+      cur' = next_arr;
+      width' = width * 2;
+    }.cur
+  }
+}

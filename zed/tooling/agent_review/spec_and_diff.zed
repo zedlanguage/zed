@@ -272,12 +272,6 @@ render_module_spec_json(spec: ModuleSpec) -> Utf8String {
 }
 
 /// Extracts sorted unique function names from [spec].
-///
-/// ## Params
-/// - [spec]: Module specification.
-///
-/// ## Returns
-/// Sorted unique list of function names.
 local collect_fn_names(spec: ModuleSpec) -> [Utf8String] {
   raw = loop i {
     initial .out: [Utf8String] = [];
@@ -294,18 +288,31 @@ local collect_fn_names(spec: ModuleSpec) -> [Utf8String] {
   canonical_str_set(raw)
 }
 
-/// Computes the semantic authority-escalation diff between [old_spec] and [new_spec] in `$O(n \log n)`.
-///
-/// Sets [AuthorityDiff::capability_escalation] to `true` iff the new spec widens capabilities, effects,
-/// `@foreign` calls, `@assume` waivers, or `#bug` markers. Pure function renames and capability narrowings
-/// report `capability_escalation: false`.
-///
-/// ## Params
-/// - [old_spec]: Baseline module specification.
-/// - [new_spec]: Candidate updated module specification.
-///
-/// ## Returns
-/// Complete [AuthorityDiff] with widened/narrowed items and JSON report.
+/// Returns `true` iff any function in [spec] declares `idempotent_write == false`.
+local has_non_idemp(spec: ModuleSpec) -> bool = loop i {
+  initial .bad = false;
+  while i < spec.functions.len && !bad;
+  match spec.functions[i] {
+    #outOfBounds -> {
+      break;
+    },
+    f -> if !f.idempotent_write {
+      bad' = true;
+    },
+  };
+}.bad;
+
+/// Returns `true` iff [old_spec] and [new_spec] have identical authority sets across all 5 dimensions.
+local same_authority_sets(old_spec: ModuleSpec, new_spec: ModuleSpec) -> bool = str_sets_equal(
+  collect_module_set(old_spec, 0),
+  collect_module_set(new_spec, 0),
+)
+  && str_sets_equal(collect_module_set(old_spec, 1), collect_module_set(new_spec, 1))
+  && str_sets_equal(collect_module_set(old_spec, 2), collect_module_set(new_spec, 2))
+  && str_sets_equal(collect_module_set(old_spec, 3), collect_module_set(new_spec, 3))
+  && str_sets_equal(collect_module_set(old_spec, 4), collect_module_set(new_spec, 4));
+
+/// Computes semantic authority-escalation diff between [old_spec] and [new_spec] in `$O(n \log n)`.
 diff_authority(old_spec: ModuleSpec, new_spec: ModuleSpec) -> AuthorityDiff {
   old_caps = collect_module_set(old_spec, 0);
   new_caps = collect_module_set(new_spec, 0);
@@ -315,13 +322,18 @@ diff_authority(old_spec: ModuleSpec, new_spec: ModuleSpec) -> AuthorityDiff {
   added_for = sorted_set_diff(collect_module_set(new_spec, 2), collect_module_set(old_spec, 2));
   added_asm = sorted_set_diff(collect_module_set(new_spec, 3), collect_module_set(old_spec, 3));
   added_bug = sorted_set_diff(collect_module_set(new_spec, 4), collect_module_set(old_spec, 4));
+  old_ni = has_non_idemp(old_spec);
+  new_ni = has_non_idemp(new_spec);
   esc = widened_caps.len > 0
     || widened_effs.len > 0
     || added_for.len > 0
     || added_asm.len > 0
-    || added_bug.len > 0;
-  names_same = str_sets_equal(collect_fn_names(old_spec), collect_fn_names(new_spec));
-  ren_only = !esc && narrowed_caps.len == 0 && !names_same;
+    || added_bug.len > 0
+    || !old_ni && new_ni;
+  ren_only = !esc
+    && old_ni == new_ni
+    && same_authority_sets(old_spec, new_spec)
+    && !str_sets_equal(collect_fn_names(old_spec), collect_fn_names(new_spec));
   js = json_obj(
     [
       json_field_str("schema", "zed.diff.authority.v1"),
@@ -349,12 +361,6 @@ diff_authority(old_spec: ModuleSpec, new_spec: ModuleSpec) -> AuthorityDiff {
 }
 
 /// Renders one [DryRunStep] as an RFC-8259 JSON object.
-///
-/// ## Params
-/// - [s]: Single effect-plan step.
-///
-/// ## Returns
-/// Serialized JSON object string.
 local render_dry_run_step_json(s: DryRunStep) -> Utf8String = json_obj(
   [
     json_field_int("seq", s.seq),
@@ -367,12 +373,6 @@ local render_dry_run_step_json(s: DryRunStep) -> Utf8String = json_obj(
 );
 
 /// Renders a `--dry-run` effect-plan preview as deterministic RFC-8259 JSON (`zed.dryrun.v1`).
-///
-/// ## Params
-/// - [steps]: Ordered planned effect steps.
-///
-/// ## Returns
-/// Deterministic JSON preview with write/idempotency summary flags.
 render_dry_run_plan_json(steps: [DryRunStep]) -> Utf8String {
   st = loop i {
     initial .has_ext = false;
@@ -406,13 +406,6 @@ render_dry_run_plan_json(steps: [DryRunStep]) -> Utf8String {
 }
 
 /// Checks exact structural equality of two [DryRunStep] plans in `$O(n)$` time.
-///
-/// ## Params
-/// - [a]: First effect plan.
-/// - [b]: Second effect plan.
-///
-/// ## Returns
-/// `true` iff both plans have identical length and step-by-step fields.
 local effect_plans_equal(a: [DryRunStep], b: [DryRunStep]) -> bool = if a.len != b.len { false } else {
   loop i {
     initial .eq = true;

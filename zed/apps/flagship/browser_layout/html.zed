@@ -1,10 +1,10 @@
-//! Iterative HTML tokenizer and flat-arena DOM tree builder with malformed-tag recovery.
+//! Iterative UTF-8-safe HTML tokenizer and flat-arena DOM tree builder with `$O(N \log K)` tag recovery.
 //!
 //! Parses standard elements (`div`, `p`, `section`, `span`, and arbitrary ASCII tag names), attributes (`id`,
-//! `class`, `style`), self-closing and void elements, comments (`<!-- ... -->`), and text nodes in a single
-//! `$O(N)` pass with zero native recursion.
+//! `class`, `style`), self-closing and void elements, comments (`<!-- ... -->`), and arbitrary UTF-8 text
+//! nodes in a single `Bytes`-backed `$O(N \log K)` pass with zero native recursion.
 
-import util.{byte_or0, find_byte, get_int, is_ascii_ws, scan_name_end, scan_ws, set_int};
+import util.{b_get, b_str, find_byte, get_int, is_ascii_ws, scan_name_end, scan_ws, set_int};
 
 /// Flat-arena DOM tree indexed by dense non-negative node IDs (`0` is always `#root`).
 ///
@@ -43,6 +43,7 @@ struct DomTree {
 /// - [self_closing]: `true` when the tag terminated with `/>`.
 /// - [next_pos]: Byte offset immediately past the closing `>` (or EOF).
 /// - [errors]: Count of syntax recoveries performed inside the tag attribute list.
+/// - [done]: Internal loop-termination flag set once `>` or `/>` or EOF is reached.
 local struct ParsedTagAttrs {
   dom_id: Utf8String,
   cls: Utf8String,
@@ -50,6 +51,7 @@ local struct ParsedTagAttrs {
   self_closing: bool,
   next_pos: int,
   errors: int,
+  done: bool,
 }
 
 /// Returns `true` when [tag] is an HTML void element that never takes children.
@@ -147,26 +149,63 @@ dom_find_by_id(dom: DomTree, dom_id: Utf8String) -> int | #notFound = dom.id_ind
 /// Parses one attribute value (double-quoted, single-quoted, or unquoted) after `=`.
 ///
 /// ## Params
-/// - [src]: HTML source text.
+/// - [bs]: HTML UTF-8 bytes.
 /// - [pos]: Byte offset immediately past `=`.
 ///
 /// ## Returns
 /// Tuple `(val, next_pos, err)`.
-local parse_attr_val(src: Utf8String, pos: int) -> (Utf8String, int, int) {
-  n = src.byte_len;
-  p0 = scan_ws(src, pos, true);
+local parse_attr_val(bs: Bytes, pos: int) -> (Utf8String, int, int) {
+  n = bs.len;
+  p0 = scan_ws(bs, pos, true);
   if p0 >= n { ("", n, 1) } else {
-    q = byte_or0(src, p0);
+    q = b_get(bs, p0);
     if q == 34 || q == 39 {
-      end_q = find_byte(src, p0 + 1, q);
-      if end_q < n then (src.slice(p0 + 1, end_q), end_q + 1, 0) else (src.slice(p0 + 1, n), n, 1)
+      end_q = find_byte(bs, p0 + 1, q);
+      if end_q < n then (b_str(bs, p0 + 1, end_q), end_q + 1, 0) else (b_str(bs, p0 + 1, n), n, 1)
     } else {
       end_u = loop {
         initial .k = p0;
-        while k < n && !is_ascii_ws(byte_or0(src, k)) && byte_or0(src, k) != 62 && byte_or0(src, k) != 47;
+        while k < n && !is_ascii_ws(b_get(bs, k)) && b_get(bs, k) != 62 && b_get(bs, k) != 47;
         k' = k + 1;
       }.k;
-      (src.slice(p0, end_u), end_u, 0)
+      (b_str(bs, p0, end_u), end_u, 0)
+    }
+  }
+}
+
+/// Advances [st] across one attribute or closing delimiter inside an opening tag.
+///
+/// ## Params
+/// - [bs]: HTML UTF-8 bytes.
+/// - [st]: Incoming [ParsedTagAttrs].
+///
+/// ## Returns
+/// Updated [ParsedTagAttrs].
+local step_tag_attr(bs: Bytes, st: ParsedTagAttrs) -> ParsedTagAttrs {
+  n = bs.len;
+  q = scan_ws(bs, st.next_pos, true);
+  if q >= n { st with { errors = st.errors + 1, next_pos = n, done = true } } else {
+    b = b_get(bs, q);
+    if b == 62 { st with { next_pos = q + 1, done = true } } else if b == 47 {
+      if q + 1 < n && b_get(bs, q + 1) == 62 {
+        st with { self_closing = true, next_pos = q + 2, done = true }
+      } else { st with { errors = st.errors + 1, next_pos = q + 1 } }
+    } else {
+      ne = scan_name_end(bs, q);
+      if ne == q { st with { errors = st.errors + 1, next_pos = q + 1 } } else {
+        attr = b_str(bs, q, ne).lower();
+        after_name = scan_ws(bs, ne, true);
+        if after_name < n && b_get(bs, after_name) == 61 {
+          (av, next_p, av_err) = parse_attr_val(bs, after_name + 1);
+          st with {
+            dom_id = if attr == "id" then av else st.dom_id,
+            cls = if attr == "class" then av else st.cls,
+            style = if attr == "style" then av else st.style,
+            errors = st.errors + av_err,
+            next_pos = next_p,
+          }
+        } else { st with { next_pos = after_name } }
+      }
     }
   }
 }
@@ -174,92 +213,44 @@ local parse_attr_val(src: Utf8String, pos: int) -> (Utf8String, int, int) {
 /// Parses the attribute list of an opening tag from byte offset [start] through its closing `>`.
 ///
 /// ## Params
-/// - [src]: HTML source text.
+/// - [bs]: HTML UTF-8 bytes.
 /// - [start]: Byte offset immediately after the element tag name.
 ///
 /// ## Returns
 /// [ParsedTagAttrs] containing extracted `id`, `class`, `style`, self-closing flag, cursor, and errors.
-local parse_tag_attrs(src: Utf8String, start: int) -> ParsedTagAttrs {
-  n = src.byte_len;
-  st = loop {
-    initial .p = start;
-    initial .dom_id = "";
-    initial .cls = "";
-    initial .style = "";
-    initial .self_closing = false;
-    initial .errs = 0;
-    initial done = false;
-    while !done && p < n;
-    q = scan_ws(src, p, true);
-    if q >= n {
-      errs' = errs + 1;
-      p' = n;
-      done' = true;
-    } else {
-      b = byte_or0(src, q);
-      if b == 62 {
-        p' = q + 1;
-        done' = true;
-      } else if b == 47 {
-        if q + 1 < n && byte_or0(src, q + 1) == 62 {
-          self_closing' = true;
-          p' = q + 2;
-          done' = true;
-        } else {
-          errs' = errs + 1;
-          p' = q + 1;
-        };
-      } else {
-        ne = scan_name_end(src, q);
-        if ne == q {
-          errs' = errs + 1;
-          p' = q + 1;
-        } else {
-          attr = src.slice(q, ne).lower();
-          after_name = scan_ws(src, ne, true);
-          if after_name < n && byte_or0(src, after_name) == 61 {
-            (av, next_p, av_err) = parse_attr_val(src, after_name + 1);
-            if attr == "id" {
-              dom_id' = av;
-            } else if attr == "class" {
-              cls' = av;
-            } else if attr == "style" {
-              style' = av;
-            };
-            errs' = errs + av_err;
-            p' = next_p;
-          } else {
-            p' = after_name;
-          };
-        };
-      };
-    };
-  };
-  ParsedTagAttrs(
-    dom_id: st.dom_id,
-    cls: st.cls,
-    style: st.style,
-    self_closing: st.self_closing,
-    next_pos: st.p,
-    errors: st.errs,
-  )
+local parse_tag_attrs(bs: Bytes, start: int) -> ParsedTagAttrs {
+  n = bs.len;
+  init_st = ParsedTagAttrs(
+    dom_id: "",
+    cls: "",
+    style: "",
+    self_closing: false,
+    next_pos: start,
+    errors: 0,
+    done: false,
+  );
+  loop {
+    initial .st = init_st;
+    while !st.done && st.next_pos < n;
+    st' = step_tag_attr(bs, st);
+  }.st
 }
 
 /// Advances past an HTML comment starting at `<!--` (byte offset [pos]).
 ///
 /// ## Params
-/// - [src]: HTML source text.
+/// - [bs]: HTML UTF-8 bytes.
 /// - [pos]: Byte offset of `<` starting `<!--`.
 ///
 /// ## Returns
 /// Pair `(next_pos, err)` with cursor past `-->` and `err = 1` if unclosed at EOF.
-local skip_comment(src: Utf8String, pos: int) -> (int, int) {
-  n = src.byte_len;
+local skip_comment(bs: Bytes, pos: int) -> (int, int) {
+  n = bs.len;
   st = loop {
     initial .k = pos + 4;
     initial .closed = false;
     while k + 2 < n && !closed;
-    if byte_or0(src, k) == 45 && byte_or0(src, k + 1) == 45 && byte_or0(src, k + 2) == 62 {
+    if b_get(bs, k) == 45 && b_get(bs, k + 1) == 45 && b_get(bs, k + 2) == 62 {
       closed' = true;
       k' = k + 3;
     } else {
@@ -269,94 +260,144 @@ local skip_comment(src: Utf8String, pos: int) -> (int, int) {
   if st.closed then (st.k, 0) else (n, 1)
 }
 
-/// Resolves a closing tag `</tag>` against the open-element [stack], recovering mismatched/unclosed tags.
+/// Adjusts the open-element occurrence count of [tag] in [counts] by [delta].
+///
+/// ## Params
+/// - [counts]: Active open-tag multiset.
+/// - [tag]: Lowercased tag name.
+/// - [delta]: `+1` on push, `-1` on pop.
+///
+/// ## Returns
+/// Updated open-tag count map.
+local bump_open_count(counts: Map(Utf8String, int), tag: Utf8String, delta: int) -> Map(Utf8String, int) {
+  cur = counts.get(tag) else #notFound -> 0;
+  nxt = cur + delta;
+  counts.set(tag, if nxt > 0 then nxt else 0)
+}
+
+/// Resolves closing tag `</tag>` against [stack] in amortized `$O(\log K)` time using [counts].
 ///
 /// ## Params
 /// - [dom]: DOM arena holding tag names.
 /// - [stack]: Open-element stack (`stack[0] == 0` is `#root`, never popped).
+/// - [counts]: Active open-tag multiset preventing `$O(D^2)` scans on stray closing tags.
 /// - [close_tag]: Lowercased closing tag name.
 ///
 /// ## Returns
-/// Pair `(next_stack, errs)` with updated stack and count of recovered unclosed/stray tags.
-local close_open_tag(dom: DomTree, stack: [int], close_tag: Utf8String) -> ([int], int) {
-  hit = loop {
-    initial idx = stack.len - 1;
-    initial .found = -1;
-    while idx > 0 && found < 0;
-    nid = get_int(stack, idx, 0);
-    if (dom.tags[nid] else #outOfBounds -> "") == close_tag {
-      found' = idx;
-    } else {
-      idx' = idx - 1;
+/// Triple `(next_stack, next_counts, errs)` with updated stack, counts, and recovery count.
+local close_open_tag(dom: DomTree, stack: [int], counts: Map(Utf8String, int), close_tag: Utf8String) -> (
+  [int],
+  Map(Utf8String, int),
+  int,
+) = if (counts.get(close_tag) else #notFound -> 0) <= 0 { (stack, counts, 1) } else {
+  st = loop {
+    initial .stk = stack;
+    initial .cnt = counts;
+    initial .popped = 0;
+    initial done = false;
+    while !done && stk.len > 1;
+    match stk.pop() {
+      #empty -> {
+        done' = true;
+      },
+      (rest, nid) -> {
+        t = dom.tags[nid] else #outOfBounds -> "";
+        stk' = rest;
+        cnt' = bump_open_count(cnt, t, -1);
+        if t == close_tag {
+          done' = true;
+        } else {
+          popped' = popped + 1;
+        };
+      },
     };
-  }.found;
-  if hit > 0 then (stack.slice(0, hit), stack.len - 1 - hit) else (stack, 1)
+  };
+  (st.stk, st.cnt, st.popped)
+};
+
+/// Mutable parser state threaded cleanly through [parse_html].
+///
+/// ## Fields
+/// - [dom]: DOM arena under construction.
+/// - [stack]: Active open-element stack (`stack[0] == 0` is `#root`).
+/// - [counts]: Open-tag multiset for amortized `$O(\log K)` closing recovery.
+/// - [errs]: Accumulated syntax recovery count.
+/// - [pos]: Current byte cursor.
+local struct HtmlParseSt { dom: DomTree, stack: [int], counts: Map(Utf8String, int), errs: int, pos: int }
+
+/// Processes one `<...>` markup construct starting at `st.pos` in [bs].
+///
+/// ## Params
+/// - [bs]: HTML UTF-8 byte buffer.
+/// - [st]: Incoming [HtmlParseSt].
+///
+/// ## Returns
+/// Updated [HtmlParseSt] advanced past the markup construct.
+local step_html_tag(bs: Bytes, st: HtmlParseSt) -> HtmlParseSt {
+  n = bs.len;
+  p = st.pos;
+  if p + 3 < n && b_get(bs, p + 1) == 33 && b_get(bs, p + 2) == 45 && b_get(bs, p + 3) == 45 {
+    (next_p, cm_err) = skip_comment(bs, p);
+    st with { errs = st.errs + cm_err, pos = next_p }
+  } else if p + 1 < n && b_get(bs, p + 1) == 47 {
+    ns = scan_ws(bs, p + 2, true);
+    ne = scan_name_end(bs, ns);
+    gt = find_byte(bs, ne, 62);
+    ctag = b_str(bs, ns, ne).lower();
+    np = if gt < n then gt + 1 else n;
+    if ctag.byte_len == 0 { st with { errs = st.errs + 1, pos = np } } else {
+      (st2, cnt2, cl_err) = close_open_tag(st.dom, st.stack, st.counts, ctag);
+      st with { stack = st2, counts = cnt2, errs = st.errs + cl_err + (if gt >= n then 1 else 0), pos = np }
+    }
+  } else {
+    ne = scan_name_end(bs, p + 1);
+    if ne == p + 1 { st with { errs = st.errs + 1, pos = p + 1 } } else {
+      tag = b_str(bs, p + 1, ne).lower();
+      attrs = parse_tag_attrs(bs, ne);
+      par = get_int(st.stack, st.stack.len - 1, 0);
+      new_id = st.dom.tags.len;
+      dom2 = dom_push_node(st.dom, par, tag, attrs.dom_id, attrs.cls, attrs.style, "");
+      push_open = !attrs.self_closing && !is_void_tag(tag);
+      HtmlParseSt(
+        dom: dom2,
+        stack: if push_open then st.stack.push(new_id) else st.stack,
+        counts: if push_open then bump_open_count(st.counts, tag, 1) else st.counts,
+        errs: st.errs + attrs.errors,
+        pos: attrs.next_pos,
+      )
+    }
+  }
 }
 
-/// Parses an HTML document string [src] into a flat-arena [DomTree] in `$O(N)` time.
+/// Parses an HTML document string [src] into a flat-arena [DomTree] in `$O(N \log K)` time.
 ///
 /// Recovers cleanly from unclosed tags, mismatched closing tags, stray `</tag>`, unclosed comments, and
 /// unclosed attribute quotes, recording the recovery count in `recovered_errors`.
 ///
 /// ## Params
-/// - [src]: Raw HTML markup string.
+/// - [src]: Raw HTML markup string (arbitrary valid UTF-8).
 ///
 /// ## Returns
 /// Parsed [DomTree] rooted at node `0` (`#root`).
 parse_html(src: Utf8String) -> DomTree {
-  n = src.byte_len;
-  st = loop {
-    initial .dom = dom_new();
-    initial .stack: [int] = [0];
-    initial .errs = 0;
-    initial p = 0;
-    while p < n;
-    if byte_or0(src, p) == 60 {
-      if p + 3 < n && byte_or0(src, p + 1) == 33 && byte_or0(src, p + 2) == 45 && byte_or0(src, p + 3) == 45 {
-        (next_p, cm_err) = skip_comment(src, p);
-        errs' = errs + cm_err;
-        p' = next_p;
-      } else if p + 1 < n && byte_or0(src, p + 1) == 47 {
-        ns = scan_ws(src, p + 2, true);
-        ne = scan_name_end(src, ns);
-        gt = find_byte(src, ne, 62);
-        ctag = src.slice(ns, ne).lower();
-        if ctag.byte_len == 0 {
-          errs' = errs + 1;
-        } else {
-          (st2, cl_err) = close_open_tag(dom, stack, ctag);
-          stack' = st2;
-          errs' = errs + cl_err + (if gt >= n then 1 else 0);
-        };
-        p' = if gt < n then gt + 1 else n;
-      } else {
-        ne = scan_name_end(src, p + 1);
-        if ne == p + 1 {
-          errs' = errs + 1;
-          p' = p + 1;
-        } else {
-          tag = src.slice(p + 1, ne).lower();
-          attrs = parse_tag_attrs(src, ne);
-          par = get_int(stack, stack.len - 1, 0);
-          new_id = dom.tags.len;
-          dom' = dom_push_node(dom, par, tag, attrs.dom_id, attrs.cls, attrs.style, "");
-          if !attrs.self_closing && !is_void_tag(tag) {
-            stack' = stack.push(new_id);
-          };
-          errs' = errs + attrs.errors;
-          p' = attrs.next_pos;
-        };
-      };
+  bs = src.bytes();
+  n = bs.len;
+  empty_cnt: Map(Utf8String, int) = Map();
+  init_st = HtmlParseSt(dom: dom_new(), stack: [0], counts: empty_cnt, errs: 0, pos: 0);
+  fin = loop {
+    initial .st = init_st;
+    while st.pos < n;
+    if b_get(bs, st.pos) == 60 {
+      st' = step_html_tag(bs, st);
     } else {
-      te = find_byte(src, p, 60);
-      txt = src.slice(p, te).trim();
-      if txt.byte_len > 0 {
-        par = get_int(stack, stack.len - 1, 0);
-        dom' = dom_push_node(dom, par, "#text", "", "", "", txt);
-      };
-      p' = te;
+      te = find_byte(bs, st.pos, 60);
+      txt = b_str(bs, st.pos, te).trim();
+      dom2 = if txt.byte_len > 0 {
+        dom_push_node(st.dom, get_int(st.stack, st.stack.len - 1, 0), "#text", "", "", "", txt)
+      } else { st.dom };
+      st' = st with { dom = dom2, pos = te };
     };
-  };
-  unclosed = if st.stack.len > 1 then st.stack.len - 1 else 0;
-  st.dom with { recovered_errors = st.errs + unclosed }
+  }.st;
+  unclosed = if fin.stack.len > 1 then fin.stack.len - 1 else 0;
+  fin.dom with { recovered_errors = fin.errs + unclosed }
 }

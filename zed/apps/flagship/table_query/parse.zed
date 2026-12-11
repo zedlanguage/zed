@@ -1,33 +1,48 @@
-//! RFC-4180 CSV/TSV parser and flat JSON-lines (NDJSON) parser producing typed columnar [Table]s.
+//! UTF-8-safe RFC-4180 CSV/TSV parser and flat RFC-8259 JSON-lines (NDJSON) parser producing typed [Table]s.
 //!
 //! Fails closed with `#parseError(Utf8String)` on unclosed quotes, trailing garbage after quoted fields,
-//! ragged row widths, malformed JSON objects, duplicate keys, or empty inputs.
+//! ragged row widths, malformed JSON objects/numbers, duplicate keys, or empty inputs.
 
 import table.{Table, table_build_typed};
 
-import util.{byte_or0, fill_bools, fill_strs, get_bool, get_int, get_str, is_ws, set_bool, set_str, skip_ws};
+import util.{
+  b_get,
+  b_str,
+  decode_json_escape,
+  fill_bools,
+  fill_strs,
+  get_bool,
+  get_int,
+  get_str,
+  is_valid_json_number,
+  is_ws,
+  scan_unquoted_end,
+  set_bool,
+  set_str,
+  skip_ws,
+};
 
 /// Parses one RFC-4180 quoted field starting at the opening `"` at byte offset [start].
 ///
 /// ## Params
-/// - [src]: Input delimited text.
+/// - [bs]: Input UTF-8 byte buffer.
 /// - [start]: Byte offset of opening `"`.
 /// - [delim]: Field delimiter byte (`44` for CSV, `9` for TSV).
 ///
 /// ## Returns
 /// `#ok((val, next_pos, row_end))` or `#parseError(msg)`.
-local parse_quoted_field(src: Utf8String, start: int, delim: int[0..=255]) -> #ok((Utf8String, int, bool))
+local parse_quoted_field(bs: Bytes, start: int, delim: int[0..=255]) -> #ok((Utf8String, int, bool))
   | #parseError(Utf8String) {
-  n = src.byte_len;
+  n = bs.len;
   st = loop {
     initial .p = start + 1;
     initial seg = start + 1;
     initial .out = "";
     initial .closed = false;
     while p < n && !closed;
-    if byte_or0(src, p) == 34 {
-      chunk = src.slice(seg, p);
-      if p + 1 < n && byte_or0(src, p + 1) == 34 {
+    if b_get(bs, p) == 34 {
+      chunk = b_str(bs, seg, p);
+      if p + 1 < n && b_get(bs, p + 1) == 34 {
         out' = out ++ chunk ++ "\"";
         p' = p + 2;
         seg' = p + 2;
@@ -43,90 +58,95 @@ local parse_quoted_field(src: Utf8String, start: int, delim: int[0..=255]) -> #o
   if !st.closed { #parseError("unclosed quoted CSV/TSV field") } else if st.p >= n {
     #ok((st.out, n, true))
   } else {
-    nxt = byte_or0(src, st.p);
+    nxt = b_get(bs, st.p);
     if nxt == delim { #ok((st.out, st.p + 1, false)) } else if nxt == 10 {
       #ok((st.out, st.p + 1, true))
     } else if nxt == 13 {
-      adv = if st.p + 1 < n && byte_or0(src, st.p + 1) == 10 then st.p + 2 else st.p + 1;
+      adv = if st.p + 1 < n && b_get(bs, st.p + 1) == 10 then st.p + 2 else st.p + 1;
       #ok((st.out, adv, true))
     } else { #parseError("unexpected character after closing quote in CSV/TSV field") }
+  }
+}
+
+/// Row-parsing state for [parse_delim_row].
+///
+/// ## Fields
+/// - [p]: Byte cursor.
+/// - [fields]: Parsed fields.
+/// - [err]: First parse error (`""` if ok).
+/// - [done]: Row termination flag.
+local struct DelimRowSt { p: int, fields: [Utf8String], err: Utf8String, done: bool }
+
+/// Processes one field in an RFC-4180 CSV/TSV row ([bs], [delim], [st]).
+local step_delim_row(bs: Bytes, delim: int[0..=255], st: DelimRowSt) -> DelimRowSt {
+  n = bs.len;
+  if st.p >= n { st with { fields = st.fields.push(""), done = true } } else if b_get(bs, st.p) == 34 {
+    match parse_quoted_field(bs, st.p, delim) {
+      #parseError(msg) -> st with { err = msg, done = true },
+      #ok((val, np, row_end)) -> st with { fields = st.fields.push(val), p = np, done = row_end },
+    }
+  } else {
+    end_f = scan_unquoted_end(bs, st.p, delim);
+    fs = st.fields.push(b_str(bs, st.p, end_f));
+    if end_f >= n { st with { fields = fs, p = n, done = true } } else {
+      sep = b_get(bs, end_f);
+      if sep == delim { st with { fields = fs, p = end_f + 1 } } else {
+        adv = if sep == 13 && end_f + 1 < n && b_get(bs, end_f + 1) == 10 then end_f + 2 else end_f + 1;
+        st with { fields = fs, p = adv, done = true }
+      }
+    }
   }
 }
 
 /// Parses one RFC-4180 row starting at byte offset [pos] into `[Utf8String]` fields.
 ///
 /// ## Params
-/// - [src]: Input delimited text.
+/// - [bs]: Input UTF-8 byte buffer.
 /// - [pos]: Starting byte offset of the row.
 /// - [delim]: Field delimiter byte (`44` = `,`, `9` = `\t`).
 ///
 /// ## Returns
 /// `#ok((fields, next_pos))` or `#parseError(msg)`.
-local parse_delim_row(src: Utf8String, pos: int, delim: int[0..=255]) -> #ok(([Utf8String], int))
+local parse_delim_row(bs: Bytes, pos: int, delim: int[0..=255]) -> #ok(([Utf8String], int))
   | #parseError(Utf8String) {
-  n = src.byte_len;
-  st = loop {
-    initial .p = pos;
-    initial .fields: [Utf8String] = [];
-    initial .err = "";
-    initial done = false;
-    while !done;
-    if p >= n {
-      fields' = fields.push("");
-      done' = true;
-    } else if byte_or0(src, p) == 34 {
-      match parse_quoted_field(src, p, delim) {
-        #parseError(msg) -> {
-          err' = msg;
-          done' = true;
-        },
-        #ok((val, np, row_end)) -> {
-          fields' = fields.push(val);
-          p' = np;
-          if row_end {
-            done' = true;
-          };
-        },
-      };
-    } else {
-      end_f = loop {
-        initial .k = p;
-        while k < n && byte_or0(src, k) != delim && byte_or0(src, k) != 10 && byte_or0(src, k) != 13;
-        k' = k + 1;
-      }.k;
-      fields' = fields.push(src.slice(p, end_f));
-      if end_f >= n {
-        p' = n;
-        done' = true;
-      } else {
-        sep = byte_or0(src, end_f);
-        if sep == delim {
-          p' = end_f + 1;
-        } else if sep == 13 {
-          p' = if end_f + 1 < n && byte_or0(src, end_f + 1) == 10 then end_f + 2 else end_f + 1;
-          done' = true;
-        } else {
-          p' = end_f + 1;
-          done' = true;
-        };
-      };
-    };
+  init_st = DelimRowSt(p: pos, fields: [], err: "", done: false);
+  fin = loop {
+    initial .st = init_st;
+    while !st.done;
+    st' = step_delim_row(bs, delim, st);
+  }.st;
+  if fin.err.byte_len > 0 then #parseError(fin.err) else #ok((fin.fields, fin.p))
+}
+
+/// Appends one parsed [row] of width [ncols] into flat [cells] and [valids].
+local append_delim_row(cells: [Utf8String], valids: [bool], row: [Utf8String], ncols: int) -> (
+  [Utf8String],
+  [bool],
+) {
+  app = loop c {
+    initial .cs = cells;
+    initial .vs = valids;
+    while c < ncols;
+    val = get_str(row, c, "");
+    cs' = cs.push(val);
+    vs' = vs.push(val.trim().byte_len > 0);
   };
-  if st.err.byte_len > 0 then #parseError(st.err) else #ok((st.fields, st.p))
+  (app.cs, app.vs)
 }
 
 /// Parses RFC-4180 CSV (`delim = 44`) or TSV (`delim = 9`) text into a typed columnar [Table].
 ///
 /// ## Params
-/// - [text]: Raw CSV or TSV document string.
+/// - [text]: Raw UTF-8 CSV or TSV document string.
 /// - [delim]: Delimiter byte (`44` for comma, `9` for tab).
 ///
 /// ## Returns
 /// Typed [Table] on success, or `#parseError(msg)` on syntax or ragged-row failure.
 parse_delimited(text: Utf8String, delim: int[0..=255]) -> Table | #parseError(Utf8String) {
-  n = text.byte_len;
+  bs = text.bytes();
+  n = bs.len;
   if text.trim().byte_len == 0 { #parseError("empty CSV/TSV input") } else {
-    match parse_delim_row(text, 0, delim) {
+    match parse_delim_row(bs, 0, delim) {
       #parseError(msg) -> #parseError(msg),
       #ok((headers, p1)) -> {
         ncols = headers.len;
@@ -137,7 +157,7 @@ parse_delimited(text: Utf8String, delim: int[0..=255]) -> Table | #parseError(Ut
           initial .nrows = 0;
           initial .err = "";
           while p < n && err.byte_len == 0;
-          match parse_delim_row(text, p, delim) {
+          match parse_delim_row(bs, p, delim) {
             #parseError(msg) -> {
               err' = msg;
             },
@@ -150,16 +170,9 @@ parse_delimited(text: Utf8String, delim: int[0..=255]) -> Table | #parseError(Ut
                   ++ " columns, got "
                   ++ Utf8String(row.len);
               } else {
-                app = loop c {
-                  initial .cs = cells;
-                  initial .vs = valids;
-                  while c < ncols;
-                  val = get_str(row, c, "");
-                  cs' = cs.push(val);
-                  vs' = vs.push(val.trim().byte_len > 0);
-                };
-                cells' = app.cs;
-                valids' = app.vs;
+                (cs2, vs2) = append_delim_row(cells, valids, row, ncols);
+                cells' = cs2;
+                valids' = vs2;
                 nrows' = nrows + 1;
                 p' = np;
               };
@@ -174,109 +187,158 @@ parse_delimited(text: Utf8String, delim: int[0..=255]) -> Table | #parseError(Ut
   }
 }
 
+/// String-scanner state for [parse_json_string].
+///
+/// ## Fields
+/// - [p]: Byte cursor.
+/// - [seg]: Start of unescaped run.
+/// - [out]: Decoded prefix.
+/// - [closed]: Closing `"` flag.
+/// - [err]: First parse error (`""` if ok).
+local struct JsonStrSt { p: int, seg: int, out: Utf8String, closed: bool, err: Utf8String }
+
+/// Advances [st] across one byte or escape sequence inside JSON string [bs].
+local step_json_str(bs: Bytes, st: JsonStrSt) -> JsonStrSt {
+  n = bs.len;
+  b = b_get(bs, st.p);
+  if b == 34 { st with { out = st.out ++ b_str(bs, st.seg, st.p), p = st.p + 1, closed = true } } else if b
+    == 92 {
+    if st.p + 1 >= n { st with { err = "unterminated JSON escape" } } else {
+      rep = decode_json_escape(b_get(bs, st.p + 1));
+      if rep.byte_len == 0 { st with { err = "unsupported JSON escape sequence" } } else {
+        st with { out = st.out ++ b_str(bs, st.seg, st.p) ++ rep, p = st.p + 2, seg = st.p + 2 }
+      }
+    }
+  } else if b < 32 { st with { err = "unescaped control character in JSON string" } } else {
+    st with { p = st.p + 1 }
+  }
+}
+
 /// Parses a JSON double-quoted string starting at `"` at byte offset [start].
 ///
 /// ## Params
-/// - [src]: JSON line text.
+/// - [bs]: JSON line UTF-8 bytes.
 /// - [start]: Byte offset of opening `"`.
 ///
 /// ## Returns
 /// `#ok((decoded, next_pos))` or `#parseError(msg)`.
-local parse_json_string(src: Utf8String, start: int) -> #ok((Utf8String, int)) | #parseError(Utf8String) {
-  n = src.byte_len;
-  if start >= n || byte_or0(src, start) != 34 { #parseError("expected JSON string") } else {
-    st = loop {
-      initial .p = start + 1;
-      initial seg = start + 1;
-      initial .out = "";
-      initial .closed = false;
-      initial .err = "";
-      while p < n && !closed && err.byte_len == 0;
-      b = byte_or0(src, p);
-      if b == 34 {
-        out' = out ++ src.slice(seg, p);
-        p' = p + 1;
-        closed' = true;
-      } else if b == 92 {
-        if p + 1 >= n {
-          err' = "unterminated JSON escape";
-        } else {
-          eb = byte_or0(src, p + 1);
-          rep = if eb == 34 then "\"" else if eb == 92 then "\\" else if eb == 47 then "/" else if eb
-            == 110 then "\n" else if eb == 116 then "\t" else if eb == 114 then "\r" else "";
-          if rep.byte_len == 0 {
-            err' = "unsupported JSON escape sequence";
-          } else {
-            out' = out ++ src.slice(seg, p) ++ rep;
-            p' = p + 2;
-            seg' = p + 2;
-          };
-        };
-      } else if b < 32 {
-        err' = "unescaped control character in JSON string";
-      } else {
-        p' = p + 1;
-      };
-    };
-    if st.err.byte_len > 0 then #parseError(st.err) else if !st.closed then #parseError(
+local parse_json_string(bs: Bytes, start: int) -> #ok((Utf8String, int)) | #parseError(Utf8String) {
+  n = bs.len;
+  if start >= n || b_get(bs, start) != 34 { #parseError("expected JSON string") } else {
+    init_st = JsonStrSt(p: start + 1, seg: start + 1, out: "", closed: false, err: "");
+    fin = loop {
+      initial .st = init_st;
+      while st.p < n && !st.closed && st.err.byte_len == 0;
+      st' = step_json_str(bs, st);
+    }.st;
+    if fin.err.byte_len > 0 then #parseError(fin.err) else if !fin.closed then #parseError(
       "unclosed JSON string",
-    ) else #ok((st.out, st.p))
+    ) else #ok((fin.out, fin.p))
   }
 }
 
-/// Parses one flat JSON scalar value (string, number, boolean, or `null`) at byte offset [pos].
+/// Parses one flat JSON scalar value (string, RFC-8259 number, boolean, or `null`) at byte offset [pos].
 ///
 /// ## Params
-/// - [src]: JSON line text.
+/// - [bs]: JSON line UTF-8 bytes.
 /// - [pos]: Starting byte offset (leading whitespace skipped).
 ///
 /// ## Returns
 /// `#ok((text, is_valid, next_pos))` (`is_valid == false` for `null`) or `#parseError(msg)`.
-local parse_json_scalar(src: Utf8String, pos: int) -> #ok((Utf8String, bool, int)) | #parseError(Utf8String) {
-  n = src.byte_len;
-  p0 = skip_ws(src, pos);
+local parse_json_scalar(bs: Bytes, pos: int) -> #ok((Utf8String, bool, int)) | #parseError(Utf8String) {
+  n = bs.len;
+  p0 = skip_ws(bs, pos);
   if p0 >= n { #parseError("expected JSON value") } else {
-    b0 = byte_or0(src, p0);
+    b0 = b_get(bs, p0);
     if b0 == 34 {
-      match parse_json_string(src, p0) {
-        #parseError(m) -> #parseError(m),
-        #ok((s, np)) -> #ok((s, true, np)),
-      }
+      match parse_json_string(bs, p0) { #parseError(m) -> #parseError(m), #ok((s, np)) -> #ok((s, true, np)) }
     } else if b0 == 123 || b0 == 91 {
       #parseError("nested objects/arrays not supported in flat JSONL")
     } else {
       end_v = loop {
         initial .k = p0;
-        while k < n && !is_ws(byte_or0(src, k)) && byte_or0(src, k) != 44 && byte_or0(src, k) != 125;
+        while k < n && !is_ws(b_get(bs, k)) && b_get(bs, k) != 44 && b_get(bs, k) != 125;
         k' = k + 1;
       }.k;
-      tok = src.slice(p0, end_v);
+      tok = b_str(bs, p0, end_v);
       if tok == "null" then #ok(("", false, end_v)) else if tok == "true" || tok == "false" then #ok(
         (tok, true, end_v),
-      ) else if tok.byte_len > 0 then #ok((tok, true, end_v)) else #parseError("empty JSON value")
+      ) else if is_valid_json_number(tok) then #ok((tok, true, end_v)) else #parseError(
+        "invalid JSON scalar `" ++ tok ++ "`",
+      )
     }
   }
 }
 
-/// Parses one `"key": scalar` entry starting at [pos] in a flat JSON object [line].
+/// Parses one `"key": scalar` entry starting at [pos] in a flat JSON object [bs].
 ///
 /// ## Params
-/// - [line]: JSON object line.
+/// - [bs]: JSON object line bytes.
 /// - [pos]: Starting byte offset.
 ///
 /// ## Returns
 /// `#ok((key, val, is_valid, sep_pos))` or `#parseError(msg)`.
-local parse_json_kv(line: Utf8String, pos: int) -> #ok((Utf8String, Utf8String, bool, int))
-  | #parseError(Utf8String) = match parse_json_string(line, skip_ws(line, pos)) {
+local parse_json_kv(bs: Bytes, pos: int) -> #ok((Utf8String, Utf8String, bool, int))
+  | #parseError(Utf8String) = match parse_json_string(bs, skip_ws(bs, pos)) {
   #parseError(m) -> #parseError(m),
   #ok((k, after_k)) -> {
-    col = skip_ws(line, after_k);
-    if col >= line.byte_len || byte_or0(line, col) != 58 { #parseError("expected `:` after JSON key") } else {
-      match parse_json_scalar(line, col + 1) {
+    col = skip_ws(bs, after_k);
+    if col >= bs.len || b_get(bs, col) != 58 { #parseError("expected `:` after JSON key") } else {
+      match parse_json_scalar(bs, col + 1) {
         #parseError(m) -> #parseError(m),
-        #ok((v, is_v, after_v)) -> #ok((k, v, is_v, skip_ws(line, after_v))),
+        #ok((v, is_v, after_v)) -> #ok((k, v, is_v, skip_ws(bs, after_v))),
       }
     }
+  },
+};
+
+/// Mutable accumulator for parsing one flat JSON object line `{ "k": v, ... }`.
+///
+/// ## Fields
+/// - [p]: Current byte cursor.
+/// - [seen]: Duplicate-key guard map.
+/// - [ks]: Parsed keys.
+/// - [vs]: Parsed scalar strings.
+/// - [okv]: Non-null flags.
+/// - [err]: First parse error message (`""` while valid).
+/// - [done]: `true` once closing `}` is verified.
+local struct JsonObjSt {
+  p: int,
+  seen: Map(Utf8String, int),
+  ks: [Utf8String],
+  vs: [Utf8String],
+  okv: [bool],
+  err: Utf8String,
+  done: bool,
+}
+
+/// Parses one `"key": scalar` member and trailing `,` or `}` inside [parse_json_object_line].
+///
+/// ## Params
+/// - [bs]: JSON line UTF-8 bytes.
+/// - [st]: Incoming [JsonObjSt].
+///
+/// ## Returns
+/// Updated [JsonObjSt].
+local step_json_obj(bs: Bytes, st: JsonObjSt) -> JsonObjSt = match parse_json_kv(bs, st.p) {
+  #parseError(m) -> st with { err = m },
+  #ok((k, v, is_v, sep)) -> if (st.seen.get(k) else #notFound -> -1) >= 0 {
+    st with { err = "duplicate JSON key `" ++ k ++ "`" }
+  } else {
+    n = bs.len;
+    st1 = st with {
+      seen = st.seen.set(k, 1),
+      ks = st.ks.push(k),
+      vs = st.vs.push(v),
+      okv = st.okv.push(is_v),
+    };
+    if sep >= n { st1 with { err = "unclosed JSON object" } } else if b_get(bs, sep) == 44 {
+      st1 with { p = sep + 1 }
+    } else if b_get(bs, sep) == 125 {
+      if skip_ws(bs, sep + 1) < n { st1 with { err = "trailing characters after JSON object" } } else {
+        st1 with { done = true }
+      }
+    } else { st1 with { err = "expected `,` or `}` in JSON object" } }
   },
 };
 
@@ -289,55 +351,24 @@ local parse_json_kv(line: Utf8String, pos: int) -> #ok((Utf8String, Utf8String, 
 /// `#ok((keys, vals, valids))` or `#parseError(msg)`.
 local parse_json_object_line(line: Utf8String) -> #ok(([Utf8String], [Utf8String], [bool]))
   | #parseError(Utf8String) {
-  n = line.byte_len;
-  p0 = skip_ws(line, 0);
-  if p0 >= n || byte_or0(line, p0) != 123 { #parseError("JSONL line must start with `{`") } else {
-    p1 = skip_ws(line, p0 + 1);
-    if p1 < n && byte_or0(line, p1) == 125 {
-      if skip_ws(line, p1 + 1) < n then #parseError("trailing characters after JSON object") else #ok(
+  bs = line.bytes();
+  n = bs.len;
+  p0 = skip_ws(bs, 0);
+  if p0 >= n || b_get(bs, p0) != 123 { #parseError("JSONL line must start with `{`") } else {
+    p1 = skip_ws(bs, p0 + 1);
+    if p1 < n && b_get(bs, p1) == 125 {
+      if skip_ws(bs, p1 + 1) < n then #parseError("trailing characters after JSON object") else #ok(
         ([], [], []),
       )
     } else {
       empty_seen: Map(Utf8String, int) = Map();
-      st = loop {
-        initial p = p1;
-        initial seen = empty_seen;
-        initial .ks: [Utf8String] = [];
-        initial .vs: [Utf8String] = [];
-        initial .okv: [bool] = [];
-        initial .err = "";
-        initial done = false;
-        while !done && err.byte_len == 0;
-        match parse_json_kv(line, p) {
-          #parseError(m) -> {
-            err' = m;
-          },
-          #ok((k, v, is_v, sep)) -> {
-            if (seen.get(k) else #notFound -> -1) >= 0 {
-              err' = "duplicate JSON key `" ++ k ++ "`";
-            } else {
-              seen' = seen.set(k, 1);
-              ks' = ks.push(k);
-              vs' = vs.push(v);
-              okv' = okv.push(is_v);
-              if sep >= n {
-                err' = "unclosed JSON object";
-              } else if byte_or0(line, sep) == 44 {
-                p' = sep + 1;
-              } else if byte_or0(line, sep) == 125 {
-                if skip_ws(line, sep + 1) < n {
-                  err' = "trailing characters after JSON object";
-                } else {
-                  done' = true;
-                };
-              } else {
-                err' = "expected `,` or `}` in JSON object";
-              };
-            };
-          },
-        };
-      };
-      if st.err.byte_len > 0 then #parseError(st.err) else #ok((st.ks, st.vs, st.okv))
+      init_st = JsonObjSt(p: p1, seen: empty_seen, ks: [], vs: [], okv: [], err: "", done: false);
+      fin = loop {
+        initial .st = init_st;
+        while !st.done && st.err.byte_len == 0;
+        st' = step_json_obj(bs, st);
+      }.st;
+      if fin.err.byte_len > 0 then #parseError(fin.err) else #ok((fin.ks, fin.vs, fin.okv))
     }
   }
 }

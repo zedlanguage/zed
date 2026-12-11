@@ -89,7 +89,8 @@ struct BenchJit {
     probe_rec: SymId,
     build_rep: SymId,
     probe_rep: SymId,
-    probe_exp_o1: SymId,
+    build_exp_tbl: SymId,
+    probe_exp_idx: SymId,
 }
 
 fn compile_bench_jit() -> Result<BenchJit, Box<dyn Error>> {
@@ -109,7 +110,7 @@ fn compile_bench_jit() -> Result<BenchJit, Box<dyn Error>> {
     }
     let driver = r##"
 import context_pack.{ContextGraph, ContextNode, pack_context_json};
-import explain_catalog.{explain_code_probe_o1};
+import explain_catalog.{build_explain_index_o1, lookup_explain_index_o1};
 import merkle_replay.{
   ReplayEvidenceBundle, ReplayStepEvent, append_event, finalize_bundle, new_replay_builder, verify_chain,
 };
@@ -171,7 +172,8 @@ bench_build_rep(n: int) -> ReplayEvidenceBundle {
   finalize_bundle(b)
 }
 bench_probe_rep(bun: ReplayEvidenceBundle) -> int = verify_chain(bun).verified_count;
-bench_probe_exp_o1(code: Utf8String) -> int = explain_code_probe_o1(code);
+bench_build_exp_tbl(n: int) -> [int] = build_explain_index_o1(n);
+bench_probe_exp_idx(tbl: [int], idx: int) -> int = lookup_explain_index_o1(tbl, idx);
 main() -> int = 0;
 "##;
     let entry = tmp.path().join("_bench_entry.zed");
@@ -226,7 +228,8 @@ main() -> int = 0;
         probe_rec: sym("bench_probe_rec")?,
         build_rep: sym("bench_build_rep")?,
         probe_rep: sym("bench_probe_rep")?,
-        probe_exp_o1: sym("bench_probe_exp_o1")?,
+        build_exp_tbl: sym("bench_build_exp_tbl")?,
+        probe_exp_idx: sym("bench_probe_exp_idx")?,
     })
 }
 
@@ -335,36 +338,37 @@ fn run_single_arg_bench(
 #[test]
 fn agent_review_o1_explain_lookup_expect_zero() -> BenchRes {
     let b = compile_bench_jit()?;
-    let codes = [
-        "E_CAPABILITY_DENIED",
-        "E_NON_IDEMPOTENT_RETRY",
-        "E_CONCURRENT_EXTERNAL_EFFECT",
-        "E_VACUOUS_PRECONDITION",
-        "E_HOLE_REMAINING",
-        "E_REALTIME_VIOLATION",
-        "E_CLAIMED_CHECK_MISSING",
-        "W_UNACCOUNTED_CHECK",
-    ];
     let rep = check_scaling(
-        "explain_catalog_o1_lookup_16_to_128",
-        16,
+        "explain_catalog_o1_table_lookup_64_to_512",
+        64,
         7,
         |n| {
             let mut ctx = RtContext::default();
-            let word = ctx.heap.alloc_rope_str_owned(codes[n % codes.len()]).ok();
-            assert!(word.is_some());
+            let nw = OwnedWord::int(n as i64);
+            let tbl = b
+                .jit
+                .call_by_name_owned(b.build_exp_tbl, &mut ctx, &[&nw])
+                .ok();
+            assert!(tbl.is_some());
             OwnedFixture {
                 ctx: RefCell::new(ctx),
-                words: word.into_iter().collect(),
+                words: tbl.into_iter().collect(),
                 n,
             }
         },
         |fx| {
             let mut ctx = fx.ctx.borrow_mut();
-            let w = &fx.words[0];
+            let tbl = &fx.words[0];
             let mut acc = 0_i64;
-            for _ in 0..128 {
-                acc = acc.wrapping_add(call_i64(&b.jit, b.probe_exp_o1, &mut ctx, &[w]));
+            for k in 0..128_usize {
+                // Probe indices spanning the full size-`n` table (including tail slots).
+                let slot = OwnedWord::int(((fx.n - 1) - (k * 7) % fx.n) as i64);
+                acc = acc.wrapping_add(call_i64(
+                    &b.jit,
+                    b.probe_exp_idx,
+                    &mut ctx,
+                    &[black_box(tbl), black_box(&slot)],
+                ));
             }
             assert!(acc > 0);
             black_box(acc);

@@ -1,12 +1,5 @@
-//! End-to-end verification of the three standalone flagship applications in
-//! `zed/apps/flagship/` (`R9-02c/flagship-apps`):
-//! 1. Hygiene, `<= 500` LOC, `<= 110` cols, idempotent 0-drift `DotAssign` canonical
-//!    formatting + AST equality, 0-warning `compile_workspace_file`, and strict `ZedDoc`.
-//! 2. 4-way CLI/stdio differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT ==
-//!    stripped AOT ELF < 1 MB`, `live_objects() == 0`, `max_check_executions <= 1`).
-//! 3. Standalone `< 1 MB` stripped native AOT ELF hygiene (`0` compiler symbols, `0` RPATHs)
-//!    and real OS subprocess execution verified against independent pure-Rust oracles plus
-//!    fail-closed malformed-input negative controls.
+//! End-to-end verification & adversarial hardening of `zed/apps/flagship/` (`R9-02c/flagship-apps`):
+//! hygiene/CanonFmt/ZedDoc, 4-way CLI parity, <1 MB stripped AOT ELFs, and pure-Rust oracles.
 
 #![forbid(unsafe_code)]
 
@@ -80,9 +73,7 @@ fn load_linked_source(app: &str) -> Result<String, Box<dyn Error>> {
 fn build_and_audit_elf(app: &str, out_dir: &Path) -> Result<(PathBuf, u64), Box<dyn Error>> {
     let exe = out_dir.join(app);
     let mut bcfg = BuildConfig::new(exe.clone());
-    bcfg.strip = true;
-    bcfg.emit_dwarf = false;
-    bcfg.opt_level = OptLevel::Speed;
+    (bcfg.strip, bcfg.emit_dwarf, bcfg.opt_level) = (true, false, OptLevel::Speed);
     bcfg.port_caps = PortCaps {
         stdout: true,
         stderr: true,
@@ -135,6 +126,23 @@ fn run_err(exe: &Path, args: &[&str], want_sub: &str) -> TestRes {
     Ok(())
 }
 
+fn run_ok_packed(exe: &Path, packed: &str, label: &str) -> Result<String, Box<dyn Error>> {
+    let args: Vec<&str> = packed.split('|').collect();
+    run_ok(exe, &args, label)
+}
+
+fn run_err_packed(exe: &Path, cases: &[(&str, &str)]) -> TestRes {
+    for &(packed, want) in cases {
+        let args: Vec<&str> = if packed.is_empty() {
+            Vec::new()
+        } else {
+            packed.split('|').collect()
+        };
+        run_err(exe, &args, want)?;
+    }
+    Ok(())
+}
+
 fn check_4way(
     tag: &str,
     src: &str,
@@ -158,10 +166,7 @@ fn check_4way(
     Ok(rep)
 }
 
-// ============================================================================
 // Independent pure-Rust reference oracles
-// ============================================================================
-
 struct BoxSpec {
     tag: &'static str,
     id: &'static str,
@@ -191,11 +196,8 @@ fn txt(text: &'static str) -> BoxSpec {
 }
 
 fn rust_layout_oracle(roots: &[BoxSpec], vp_w: i64) -> (Vec<String>, usize, usize) {
-    let mut tags = vec!["#root"];
-    let mut ids = vec!["-"];
-    let mut txts = vec![""];
-    let mut sts = vec![[-1, -1, 0, 0, 0, 0, 0]];
-    let mut kids: Vec<Vec<usize>> = vec![Vec::new()];
+    let (mut tags, mut ids, mut txts) = (vec!["#root"], vec!["-"], vec![""]);
+    let (mut sts, mut kids) = (vec![[-1, -1, 0, 0, 0, 0, 0]], vec![Vec::<usize>::new()]);
     let mut stk: Vec<(usize, &BoxSpec)> = roots.iter().rev().map(|s| (0, s)).collect();
     while let Some((par, s)) = stk.pop() {
         let idx = tags.len();
@@ -454,10 +456,7 @@ fn rust_kruskal_oracle(
     (picked, rust_neumaier_sum(&ws), comps)
 }
 
-// ============================================================================
 // Tests 1–3: Hygiene, 4-way CLI parity, standalone AOT ELF + Rust oracles
-// ============================================================================
-
 #[test]
 fn r9_flagship_all_modules_hygiene_canon_fmt_doc_and_check() -> TestRes {
     let mut total_zed_files = 0usize;
@@ -484,8 +483,7 @@ fn r9_flagship_all_modules_hygiene_canon_fmt_doc_and_check() -> TestRes {
                     ln + 1
                 );
             }
-            let fid = FileId(i as u32);
-            let (mut i1, mut i2) = (Interner::new(), Interner::new());
+            let (fid, mut i1, mut i2) = (FileId(i as u32), Interner::new(), Interner::new());
             let p1 = parse_module_with_mode(fid, &src, &mut i1, SyntaxMode::DotAssign);
             assert!(p1.errors.is_empty(), "{}: {:?}", path.display(), p1.errors);
             let f1 = format_source_canonical_with_mode(fid, &src, SyntaxMode::DotAssign)?;
@@ -516,11 +514,10 @@ fn r9_flagship_all_modules_hygiene_canon_fmt_doc_and_check() -> TestRes {
         }
         let cw = compile_workspace_file(&dir.join("main.zed"), dot_pkg_cfg())?;
         assert!(
-            !cw.has_errors(),
+            !cw.has_errors() && cw.diagnostics.warning_count() == 0,
             "[{app}] {}",
             cw.render_diagnostics(DiagFormat::Plain)
         );
-        assert_eq!(cw.diagnostics.warning_count(), 0, "[{app}] warnings found");
         assert!(cw.require_compiled()?.metrics().max_check_executions <= 1);
         let dcfg = DocSiteConfig {
             syntax_mode: SyntaxMode::DotAssign,
@@ -561,20 +558,16 @@ fn r9_flagship_four_way_cli_differential_parity() -> TestRes {
         &["browser_layout", lay_h, lay_c, "640"],
         0,
     )?;
-    let r_rf = check_4way(
-        "flagship_browser_reflow",
-        &lay_src,
-        &[
-            "browser_layout",
-            "--reflow",
-            lay_h,
-            lay_c,
-            "a",
-            "width: 75px;",
-            "640",
-        ],
-        0,
-    )?;
+    let rf_a = [
+        "browser_layout",
+        "--reflow",
+        lay_h,
+        lay_c,
+        "a",
+        "width: 75px;",
+        "640",
+    ];
+    let r_rf = check_4way("flagship_browser_reflow", &lay_src, &rf_a, 0)?;
     assert!(String::from_utf8(r_rf.aot_stdout)?.contains("parity=ok"));
     let _ = check_4way(
         "flagship_browser_err",
@@ -585,7 +578,7 @@ fn r9_flagship_four_way_cli_differential_parity() -> TestRes {
 
     let tq_src = load_linked_source("table_query")?;
     let csv_in = "dept,amount,note\neng,10,\"a,b\"\neng,25,\"q\"\"x\"\nsales,15,ok\n";
-    let tq_args = [
+    let tq_a = [
         "table_query",
         "csv",
         csv_in,
@@ -598,7 +591,7 @@ fn r9_flagship_four_way_cli_differential_parity() -> TestRes {
         "--out",
         "csv",
     ];
-    let r_tq = check_4way("flagship_table_csv", &tq_src, &tq_args, 0)?;
+    let r_tq = check_4way("flagship_table_csv", &tq_src, &tq_a, 0)?;
     let _ = check_4way(
         "flagship_table_err",
         &tq_src,
@@ -607,7 +600,7 @@ fn r9_flagship_four_way_cli_differential_parity() -> TestRes {
     )?;
 
     let ge_src = load_linked_source("graph_engine")?;
-    let ge_args = [
+    let ge_a = [
         "graph_engine",
         "all",
         "edges",
@@ -616,22 +609,17 @@ fn r9_flagship_four_way_cli_differential_parity() -> TestRes {
         "0",
         "3",
     ];
-    let r_ge = check_4way("flagship_graph_all", &ge_src, &ge_args, 0)?;
-    let _ = check_4way(
-        "flagship_graph_neg",
-        &ge_src,
-        &[
-            "graph_engine",
-            "dijkstra",
-            "edges",
-            "directed",
-            "0 1 -5\n",
-            "0",
-            "1",
-        ],
-        1,
-    )?;
-
+    let r_ge = check_4way("flagship_graph_all", &ge_src, &ge_a, 0)?;
+    let gn_a = [
+        "graph_engine",
+        "dijkstra",
+        "edges",
+        "directed",
+        "0 1 -5\n",
+        "0",
+        "1",
+    ];
+    let _ = check_4way("flagship_graph_neg", &ge_src, &gn_a, 1)?;
     println!(
         "FLAGSHIP_4WAY_OK:browser={}B:table={}B:graph={}B",
         r_lay.aot_size_bytes, r_tq.aot_size_bytes, r_ge.aot_size_bytes
@@ -706,34 +694,64 @@ fn verify_browser_layout_subprocess(exe: &Path) -> TestRes {
         "rf_cut",
     )?;
     assert!(rf_cut.starts_with("REFLOW target=3 recomputed=1 cutoffs=1 parity=ok\n"));
-    let rf_show = run_ok(
-        exe,
-        &[
-            "--reflow",
-            html,
-            css,
-            "hidden",
-            "display: block; width: 50px;",
-            "500",
-        ],
-        "rf_show",
-    )?;
+    let rf_show_a = [
+        "--reflow",
+        html,
+        css,
+        "hidden",
+        "display: block; width: 50px;",
+        "500",
+    ];
+    let rf_show = run_ok(exe, &rf_show_a, "rf_show")?;
     assert!(rf_show.contains("parity=ok") && rf_show.contains("w=50 h=24 display=block"));
-    let mal = run_ok(
+    let mal_a = [
+        "<div id=\"m\"><span>unclosed</div></orphan>",
+        ".x { width: nope; baddecl; height: 25px; } #m { height: 30px; }",
+        "400",
+    ];
+    assert!(run_ok(exe, &mal_a, "mal")?.contains("html_recovered=2 css_recovered=2"));
+
+    run_err_packed(
         exe,
         &[
-            "<div id=\"m\"><span>unclosed</div></orphan>",
-            ".x { width: nope; baddecl; height: 25px; } #m { height: 30px; }",
-            "400",
+            ("", "usage:"),
+            ("<div></div>||abc", "invalid viewport"),
+            ("<div></div>||99999999999999999999", "invalid viewport"),
         ],
-        "mal",
     )?;
-    assert!(mal.contains("html_recovered=2 css_recovered=2"));
-
-    run_err(exe, &[], "usage:")?;
-    run_err(exe, &["<div></div>", "", "abc"], "invalid viewport")?;
     let bad_rf = ["--reflow", html, css, "no_such_id", "width: 10px;", "500"];
-    run_err(exe, &bad_rf, "unknown target id")
+    run_err(exe, &bad_rf, "unknown target id")?;
+    // Adversarial: non-ASCII UTF-8 HTML/CSS, case-sensitive #id/.class, compound .a.b, reflow hidden/nested.
+    let u_html = "<!-- café --><div id=\"MyBox\" class=\"héllo Card Active\">café🚀</div><span id=\"After\" class=\"Card\">日本語</span>";
+    let u_css =
+        "/* café */ #MyBox { width: 88px; } .Card.Active { height: 44px; } .Card { padding: 3px; }";
+    let u_out = run_ok(exe, &[u_html, u_css, "400"], "browser_utf8_case")?;
+    assert!(
+        u_out.contains("html_recovered=0 css_recovered=0")
+            && u_out.contains("tag=div id=MyBox x=0 y=0 w=88 h=44")
+            && u_out.contains("tag=span id=After x=0 y=44 w=30 h=26"),
+        "utf8/case: {u_out}"
+    );
+    let hid_h = "<div id=\"P\" style=\"display: none;\"><div id=\"C\" style=\"padding: 5px;\"><span id=\"G\">hi</span></div></div>";
+    let rf1 = run_ok_packed(
+        exe,
+        &format!("--reflow|{hid_h}||G|width: 90px;|400"),
+        "rf_in_hid",
+    )?;
+    assert!(
+        rf1.contains("parity=ok") && rf1.contains("id=G x=0 y=0 w=0 h=0"),
+        "{rf1}"
+    );
+    let rf2 = run_ok_packed(
+        exe,
+        &format!("--reflow|{hid_h}||P|display: block;|400"),
+        "rf_unhide",
+    )?;
+    assert!(
+        rf2.contains("parity=ok") && rf2.contains("id=G x=5 y=5 w=16 h=20"),
+        "{rf2}"
+    );
+    Ok(())
 }
 
 fn verify_table_query_subprocess(exe: &Path) -> TestRes {
@@ -751,92 +769,87 @@ fn verify_table_query_subprocess(exe: &Path) -> TestRes {
     ]);
     let ((ec, es, emn, emx, emean), (oc, os, omn, omx, omean)) = (grp["eng"], grp["ops"]);
     assert_eq!((ec, es, emean), (4, 3.0, 0.75));
-    let out1 = run_ok(
-        exe,
-        &[
-            "csv",
-            csv,
-            "--filter",
-            "dept != drop",
-            "--group",
-            "dept:amount",
-            "--order",
-            "sum:desc",
-            "--out",
-            "csv",
-        ],
-        "tq_neumaier",
-    )?;
     assert_eq!(
-        out1,
+        run_ok_packed(
+            exe,
+            &format!(
+                "csv|{csv}|--filter|dept != drop|--group|dept:amount|--order|sum:desc|--out|csv"
+            ),
+            "tq_neumaier"
+        )?,
         format!(
             "dept,count,sum,min,max,mean\nops,{oc},{os},{omn},{omx},{omean}\neng,{ec},{es},{emn},{emx},{emean}\n"
         )
     );
-    let out2 = run_ok(
-        exe,
-        &[
-            "csv",
-            csv,
-            "--filter",
-            "dept == ops && amount >= 7.5",
-            "--select",
-            "note,amount",
-            "--order",
-            "amount:asc",
-            "--out",
-            "json",
-        ],
-        "tq_json",
-    )?;
     assert_eq!(
-        out2,
+        run_ok_packed(
+            exe,
+            &format!(
+                "csv|{csv}|--filter|dept == ops && amount >= 7.5|--select|note,amount|--order|amount:asc|--out|json"
+            ),
+            "tq_json"
+        )?,
         "{\"note\":\"keep\",\"amount\":7.5}\n{\"note\":\"keep\",\"amount\":12.5}\n"
     );
-    let out3 = run_ok(
-        exe,
-        &[
-            "tsv",
-            "team\tscore\nalpha\t42\nbeta\t7\n",
-            "--order",
-            "score:desc",
-            "--out",
-            "table",
-        ],
-        "tq_tsv",
-    )?;
     assert_eq!(
-        out3,
+        run_ok_packed(
+            exe,
+            "tsv|team\tscore\nalpha\t42\nbeta\t7\n|--order|score:desc|--out|table",
+            "tq_tsv"
+        )?,
         "+-------+-------+\n| team  | score |\n+-------+-------+\n| alpha |    42 |\n| beta  |     7 |\n+-------+-------+\n"
     );
     let jl = "{\"id\":2,\"name\":\"b,c\"}\n{\"id\":1,\"name\":\"a\",\"extra\":true}\n{\"id\":3,\"name\":null}\n";
     assert_eq!(
-        run_ok(
+        run_ok_packed(
             exe,
-            &["jsonl", jl, "--order", "id:asc", "--out", "csv"],
+            &format!("jsonl|{jl}|--order|id:asc|--out|csv"),
             "tq_jl"
         )?,
         "id,name,extra\n1,a,true\n2,\"b,c\",\n3,,\n"
     );
-
-    run_err(exe, &["csv", "a,b\n\"unclosed,2\n"], "parse error")?;
-    run_err(exe, &["csv", "a,b\n1\n"], "parse error")?;
-    run_err(exe, &["jsonl", "{\"a\":{\"nested\":1}}\n"], "parse error")?;
-    run_err(
+    run_err_packed(
         exe,
-        &["csv", "k,v\na,hello\n", "--group", "k:v"],
-        "must be numeric",
+        &[
+            ("csv|a,b\n\"unclosed,2\n", "parse error"),
+            ("csv|a,b\n1\n", "parse error"),
+            ("jsonl|{\"a\":{\"nested\":1}}\n", "parse error"),
+            ("jsonl|{\"a\":undefined}\n", "parse error"),
+            ("jsonl|{\"a\":NaN}\n", "parse error"),
+            ("csv|k,v\na,hello\n|--group|k:v", "must be numeric"),
+            ("csv|k,v\na,1e 2\n|--group|k:v", "must be numeric"),
+            (
+                "csv|k,v\na,1\n|--filter|v == 99999999999999999999",
+                "expected integer literal",
+            ),
+            ("csv|k,v\na,1\n|--filter|v >= 1 && ", "query error"),
+            (
+                "csv|k,v\na,1\n|--order|v:sideways",
+                "invalid sort direction",
+            ),
+            ("csv|k,v\na,1\n|--bogus|1", "unknown option"),
+        ],
     )?;
-    run_err(
-        exe,
-        &["csv", "k,v\na,1\n", "--order", "v:sideways"],
-        "invalid sort direction",
-    )?;
-    run_err(
-        exe,
-        &["csv", "k,v\na,1\n", "--bogus", "1"],
-        "unknown option",
-    )
+    // Adversarial: non-ASCII UTF-8 + CRLF in CSV/JSONL, quoted UTF-8 filter, RFC-8259 control escaping.
+    let u_csv = "name,note\r\n\"café,🚀\",\"quote \"\"é\"\"\"\r\n日本語,ok\r\n";
+    assert_eq!(
+        run_ok_packed(
+            exe,
+            &format!("csv|{u_csv}|--filter|note == \"quote \"é\"\"|--out|json"),
+            "tq_u_csv"
+        )?,
+        "{\"name\":\"café,🚀\",\"note\":\"quote \\\"é\\\"\"}\n"
+    );
+    let u_jl = "{\"k\":\"café\",\"v\":\"日本語\\b\\f\\n\"}\r\n";
+    assert_eq!(
+        run_ok_packed(
+            exe,
+            &format!("jsonl|{u_jl}|--filter|k == \"café\"|--out|json"),
+            "tq_u_jl"
+        )?,
+        "{\"k\":\"café\",\"v\":\"日本語\\b\\f\\n\"}\n"
+    );
+    Ok(())
 }
 
 fn verify_graph_engine_subprocess(exe: &Path) -> TestRes {
@@ -884,7 +897,6 @@ fn verify_graph_engine_subprocess(exe: &Path) -> TestRes {
         lines[2],
         format!("SCC count={} comps={want_sccs}", r_sccs.len())
     );
-
     let wit = lines[3]
         .strip_prefix("TOPO status=cycle witness=")
         .ok_or("missing cycle witness")?;
@@ -909,21 +921,14 @@ fn verify_graph_engine_subprocess(exe: &Path) -> TestRes {
     );
     assert!((r_pr.iter().sum::<i64>() - 1_000_000).abs() <= 7);
 
-    let dag_out = run_ok(
+    let dag_out = run_ok_packed(
         exe,
-        &[
-            "all",
-            "adj",
-            "directed",
-            "V=5\n0: 2:3, 1:1\n1: 2:1.5, 3:4\n2: 3:2\n",
-            "0",
-            "4",
-        ],
+        "all|adj|directed|V=5\n0: 2:3, 1:1\n1: 2:1.5, 3:4\n2: 3:2\n|0|4",
         "g_dag",
     )?;
-    assert!(dag_out.contains("DIJKSTRA src=0 dists=0:0,1:1,2:2.5,3:4.5,4:inf\n"));
     assert!(
-        dag_out.contains("PATH dst=4 dist=inf path=none\n")
+        dag_out.contains("DIJKSTRA src=0 dists=0:0,1:1,2:2.5,3:4.5,4:inf\n")
+            && dag_out.contains("PATH dst=4 dist=inf path=none\n")
             && dag_out.contains("TOPO status=ok order=0,1,2,3,4\n")
     );
 
@@ -936,14 +941,9 @@ fn verify_graph_engine_subprocess(exe: &Path) -> TestRes {
         (4, 5, 7.0),
     ];
     let (picked, tw, comps) = rust_kruskal_oracle(6, &msf_e);
-    let msf_out = run_ok(
+    let msf_out = run_ok_packed(
         exe,
-        &[
-            "mst",
-            "edges",
-            "undirected",
-            "V=6\n0 1 4\n0 2 1\n1 2 2\n1 3 5\n2 3 3\n4 5 7\n",
-        ],
+        "mst|edges|undirected|V=6\n0 1 4\n0 2 1\n1 2 2\n1 3 5\n2 3 3\n4 5 7\n",
         "g_msf",
     )?;
     let elist: String = picked
@@ -959,29 +959,37 @@ fn verify_graph_engine_subprocess(exe: &Path) -> TestRes {
         )
     );
 
-    run_err(
+    run_err_packed(
         exe,
-        &["dijkstra", "edges", "directed", "0 1 -2\n", "0", "1"],
-        "negative edge weight",
+        &[
+            (
+                "dijkstra|edges|directed|0 1 -2\n|0|1",
+                "negative edge weight",
+            ),
+            ("dijkstra|edges|directed|V=3\n0 1 1\n|9|1", "out of range"),
+            ("scc|edges|directed|0 bad_v 1\n", "parse error"),
+            ("scc|edges|directed|0 é 1\n", "parse error"),
+            (
+                "scc|edges|directed|99999999999999999999 0 1\n",
+                "parse error",
+            ),
+            ("scc|edges|directed|0 1 1e 2\n", "parse error"),
+            (
+                "scc|edges|bidirectional|0 1 1\n",
+                "expected `directed` or `undirected`",
+            ),
+            ("bellman|edges|directed|0 1 1\n", "unknown algorithm"),
+        ],
     )?;
-    run_err(
-        exe,
-        &["dijkstra", "edges", "directed", "V=3\n0 1 1\n", "9", "1"],
-        "out of range",
-    )?;
-    run_err(
-        exe,
-        &["scc", "edges", "directed", "0 bad_v 1\n"],
-        "parse error",
-    )?;
-    run_err(
-        exe,
-        &["scc", "edges", "bidirectional", "0 1 1\n"],
-        "expected `directed` or `undirected`",
-    )?;
-    run_err(
-        exe,
-        &["bellman", "edges", "directed", "0 1 1\n"],
-        "unknown algorithm",
-    )
+    let self_a = [
+        "topo",
+        "edges",
+        "directed",
+        "V=2\r\n0 0 1 # café\r\n0 1 1\r\n",
+    ];
+    assert_eq!(
+        run_ok(exe, &self_a, "g_self")?,
+        "TOPO status=cycle witness=0->0\n"
+    );
+    Ok(())
 }

@@ -13,7 +13,7 @@ import codec.{json_field_bool, json_field_int, json_field_raw, json_field_str, j
 
 import distrust_gen.{render_distrust_param_fields};
 
-import sort_util.{sort_indices_by_int_key};
+import sort_util.{cmp_site_triple, sort_indices_by_site_triple};
 
 /// One compile-time safety check obligation recorded in ZIR / verification metadata.
 ///
@@ -96,7 +96,7 @@ struct ParamDomainSpec {
   union_variants: [Utf8String],
 }
 
-/// Sorts [obs] by ascending `site_id` in `$O(O \log O)` time via [sort_util.sort_indices_by_int_key].
+/// Sorts [obs] by `(site_id, fn_name, kind)` in `$O(O \log O)` via [sort_util.sort_indices_by_site_triple].
 ///
 /// ## Params
 /// - [obs]: Unsorted [CheckObligation] array.
@@ -104,19 +104,23 @@ struct ParamDomainSpec {
 /// ## Returns
 /// Sorted [CheckObligation] array.
 local sort_obligations(obs: [CheckObligation]) -> [CheckObligation] {
-  keys = loop i {
-    initial .out: [int] = [];
+  st = loop i {
+    initial .ids: [int] = [];
+    initial .fns: [Utf8String] = [];
+    initial .kds: [Utf8String] = [];
     while i < obs.len;
     match obs[i] {
       #outOfBounds -> {
         break;
       },
       ob -> {
-        out' = out.push(ob.site_id);
+        ids' = ids.push(ob.site_id);
+        fns' = fns.push(ob.fn_name);
+        kds' = kds.push(ob.kind);
       },
     };
-  }.out;
-  order = sort_indices_by_int_key(keys);
+  };
+  order = sort_indices_by_site_triple(st.ids, st.fns, st.kds);
   loop i {
     initial .out: [CheckObligation] = [];
     while i < order.len;
@@ -132,7 +136,7 @@ local sort_obligations(obs: [CheckObligation]) -> [CheckObligation] {
   }.out
 }
 
-/// Sorts [checks] by ascending `site_id` in `$O(E \log E)` time.
+/// Sorts [checks] by `(site_id, fn_name, kind)` in `$O(E \log E)` time.
 ///
 /// ## Params
 /// - [checks]: Unsorted [EmittedCheck] array.
@@ -140,19 +144,23 @@ local sort_obligations(obs: [CheckObligation]) -> [CheckObligation] {
 /// ## Returns
 /// Sorted [EmittedCheck] array.
 local sort_emitted(checks: [EmittedCheck]) -> [EmittedCheck] {
-  keys = loop i {
-    initial .out: [int] = [];
+  st = loop i {
+    initial .ids: [int] = [];
+    initial .fns: [Utf8String] = [];
+    initial .kds: [Utf8String] = [];
     while i < checks.len;
     match checks[i] {
       #outOfBounds -> {
         break;
       },
       em -> {
-        out' = out.push(em.site_id);
+        ids' = ids.push(em.site_id);
+        fns' = fns.push(em.fn_name);
+        kds' = kds.push(em.kind);
       },
     };
-  }.out;
-  order = sort_indices_by_int_key(keys);
+  };
+  order = sort_indices_by_site_triple(st.ids, st.fns, st.kds);
   loop i {
     initial .out: [EmittedCheck] = [];
     while i < order.len;
@@ -316,7 +324,8 @@ local merge_reconcile_sorted(obs: [CheckObligation], ems: [EmittedCheck]) = loop
             ie' = ems.len;
           },
           em -> {
-            if ob.site_id == em.site_id {
+            cmp = cmp_site_triple(ob.site_id, ob.fn_name, ob.kind, em.site_id, em.fn_name, em.kind);
+            if cmp == 0 {
               (d_ok, d_err, d_warn, add) = classify_ob_with_emit(ob, em);
               em_ok' = em_ok + d_ok;
               errs' = errs + d_err;
@@ -324,7 +333,7 @@ local merge_reconcile_sorted(obs: [CheckObligation], ems: [EmittedCheck]) = loop
               issues' = issues.concat(add);
               io' = io + 1;
               ie' = ie + 1;
-            } else if ob.site_id < em.site_id {
+            } else if cmp < 0 {
               (d_el, d_err, add) = classify_ob_without_emit(ob);
               elided' = elided + d_el;
               errs' = errs + d_err;

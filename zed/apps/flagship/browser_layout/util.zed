@@ -1,4 +1,4 @@
-//! Shared `RC=1` flat-arena array helpers and bounded ASCII scanning primitives for the layout engine.
+//! Shared `RC=1` flat-arena array helpers and UTF-8-safe `Bytes` scanning primitives for the layout engine.
 //!
 //! All helpers stay strictly pure (`PortCaps = []`) and bounds-check before `.set` so Perceus reuses uniquely
 //! owned buffers in `$O(1)$` time without copy-on-write aliasing.
@@ -76,15 +76,28 @@ fill_ints(n: int, val: int) -> [int] = loop i {
 /// `a` when `a >= b`, else `b`.
 max_int(a: int, b: int) -> int = if a >= b then a else b;
 
-/// Reads UTF-8 byte at [pos] in [s], returning `0` when out of bounds.
+/// Reads raw byte at [pos] in [bs], returning `0` when out of bounds.
 ///
 /// ## Params
-/// - [s]: Source UTF-8 string.
+/// - [bs]: Source UTF-8 byte buffer.
 /// - [pos]: Zero-based byte index.
 ///
 /// ## Returns
 /// Byte in `int[0..=255]`.
-byte_or0(s: Utf8String, pos: int) -> int[0..=255] = s.byte_at(pos) else #outOfBounds -> 0;
+b_get(bs: Bytes, pos: int) -> int[0..=255] = bs.get(pos) else #outOfBounds -> 0;
+
+/// Decodes valid UTF-8 byte slice `bs[lo..hi]` into a `Utf8String` in `$O(1)` zero-copy slice + validation.
+///
+/// ## Params
+/// - [bs]: Source UTF-8 byte buffer.
+/// - [lo]: Inclusive start byte offset (UTF-8 boundary).
+/// - [hi]: Exclusive end byte offset (UTF-8 boundary).
+///
+/// ## Returns
+/// Decoded `Utf8String` (`""` when `lo >= hi`).
+b_str(bs: Bytes, lo: int, hi: int) -> Utf8String = if lo >= hi { "" } else {
+  str_from_bytes(bs.slice(lo, hi)) else #badEncoding -> ""
+};
 
 /// Returns `true` iff ASCII byte [b] is whitespace (`space`, `tab`, `LF`, `CR`, `FF`).
 ///
@@ -108,20 +121,20 @@ is_name_byte(b: int[0..=255]) -> bool = b >= 65 && b <= 90
   || b == 45
   || b == 95;
 
-/// Finds the first byte index `>= from` in [s] equal to [target], or `s.byte_len` if absent.
+/// Finds the first byte index `>= from` in [bs] equal to [target], or `bs.len` if absent.
 ///
 /// ## Params
-/// - [s]: Source string to scan.
+/// - [bs]: Source byte buffer.
 /// - [from]: Starting byte offset.
 /// - [target]: Target ASCII byte in `int[0..=255]`.
 ///
 /// ## Returns
-/// First index holding [target], or `s.byte_len`.
-find_byte(s: Utf8String, from: int, target: int[0..=255]) -> int {
-  n = s.byte_len;
+/// First index holding [target], or `bs.len`.
+find_byte(bs: Bytes, from: int, target: int[0..=255]) -> int {
+  n = bs.len;
   loop {
     initial .p = from;
-    while p < n && byte_or0(s, p) != target;
+    while p < n && b_get(bs, p) != target;
     p' = p + 1;
   }.p
 }
@@ -129,17 +142,17 @@ find_byte(s: Utf8String, from: int, target: int[0..=255]) -> int {
 /// Scans forward from [from] while bytes satisfy whitespace (`want_ws == true`) or non-whitespace (`false`).
 ///
 /// ## Params
-/// - [s]: Source string.
+/// - [bs]: Source byte buffer.
 /// - [from]: Starting byte offset.
 /// - [want_ws]: `true` to skip whitespace; `false` to scan a token until whitespace.
 ///
 /// ## Returns
-/// Stopping byte index `<= s.byte_len`.
-scan_ws(s: Utf8String, from: int, want_ws: bool) -> int {
-  n = s.byte_len;
+/// Stopping byte index `<= bs.len`.
+scan_ws(bs: Bytes, from: int, want_ws: bool) -> int {
+  n = bs.len;
   loop {
     initial .p = from;
-    while p < n && is_ascii_ws(byte_or0(s, p)) == want_ws;
+    while p < n && is_ascii_ws(b_get(bs, p)) == want_ws;
     p' = p + 1;
   }.p
 }
@@ -147,41 +160,47 @@ scan_ws(s: Utf8String, from: int, want_ws: bool) -> int {
 /// Scans an HTML/CSS identifier starting at byte offset [from].
 ///
 /// ## Params
-/// - [s]: Source string.
+/// - [bs]: Source byte buffer.
 /// - [from]: Starting byte offset.
 ///
 /// ## Returns
 /// End byte offset immediately past the identifier bytes.
-scan_name_end(s: Utf8String, from: int) -> int {
-  n = s.byte_len;
+scan_name_end(bs: Bytes, from: int) -> int {
+  n = bs.len;
   loop {
     initial .p = from;
-    while p < n && is_name_byte(byte_or0(s, p));
+    while p < n && is_name_byte(b_get(bs, p));
     p' = p + 1;
   }.p
 }
 
-/// Parses a non-negative base-10 integer string [raw], failing with [#invalidInt] on malformed input.
+/// Parses a bounded non-negative base-10 integer string [raw] (`<= 1_000_000_000`), failing closed with
+/// [#invalidInt] on empty, malformed, or overflowing inputs.
 ///
 /// ## Params
 /// - [raw]: Trimmed or untrimmed ASCII decimal string.
 ///
 /// ## Returns
-/// Non-negative integer value on success.
+/// Non-negative bounded integer value on success.
 ///
 /// ## Fails
-/// - [#invalidInt]: When [raw] is empty or contains non-digit characters.
+/// - [#invalidInt]: When [raw] is empty, contains non-digits, or exceeds `1_000_000_000`.
 parse_nonneg_int(raw: Utf8String) -> int | #invalidInt {
-  s = raw.trim();
-  n = s.byte_len;
-  if n == 0 { #invalidInt } else {
+  bs = raw.trim().bytes();
+  n = bs.len;
+  if n == 0 || n > 10 { #invalidInt } else {
     st = loop i {
       initial .acc = 0;
       initial .ok = true;
       while i < n && ok;
-      b = byte_or0(s, i);
+      b = b_get(bs, i);
       if b >= 48 && b <= 57 {
-        acc' = acc * 10 + (b - 48);
+        nxt = acc * 10 + (b - 48);
+        if nxt > 1_000_000_000 {
+          ok' = false;
+        } else {
+          acc' = nxt;
+        };
       } else {
         ok' = false;
       };
@@ -202,8 +221,9 @@ parse_nonneg_int(raw: Utf8String) -> int | #invalidInt {
 /// - [#invalidInt]: When [raw] is not a non-negative integer optionally suffixed by `"px"`.
 parse_px_int(raw: Utf8String) -> int | #invalidInt {
   s = raw.trim().lower();
-  n = s.byte_len;
-  body = if n >= 2 && byte_or0(s, n - 2) == 112 && byte_or0(s, n - 1) == 120 { s.slice(0, n - 2) } else { s };
+  bs = s.bytes();
+  n = bs.len;
+  body = if n >= 2 && b_get(bs, n - 2) == 112 && b_get(bs, n - 1) == 120 { b_str(bs, 0, n - 2) } else { s };
   parse_nonneg_int(body)
 }
 
@@ -216,23 +236,52 @@ parse_px_int(raw: Utf8String) -> int | #invalidInt {
 /// ## Returns
 /// `true` iff [needle] matches a complete whitespace-separated token in [classes].
 class_list_contains(classes: Utf8String, needle: Utf8String) -> bool {
-  n = classes.byte_len;
+  bs = classes.bytes();
+  n = bs.len;
   m = needle.byte_len;
   if m == 0 || n < m { false } else {
     loop {
       initial p = 0;
       initial .found = false;
       while p < n && !found;
-      s = scan_ws(classes, p, true);
+      s = scan_ws(bs, p, true);
       if s >= n {
         p' = n;
       } else {
-        e = scan_ws(classes, s, false);
-        if e - s == m && classes.slice(s, e) == needle {
+        e = scan_ws(bs, s, false);
+        if e - s == m && b_str(bs, s, e) == needle {
           found' = true;
         };
         p' = e;
       };
     }.found
   }
+}
+
+/// Returns `true` iff [classes] contains every whitespace-separated token listed in [required].
+///
+/// ## Params
+/// - [classes]: Space-separated HTML `class` attribute value.
+/// - [required]: Space-separated required CSS class tokens.
+///
+/// ## Returns
+/// `true` iff every token in [required] appears as a complete token in [classes].
+class_list_contains_all(classes: Utf8String, required: Utf8String) -> bool {
+  bs = required.bytes();
+  n = bs.len;
+  loop {
+    initial p = 0;
+    initial .ok = true;
+    while p < n && ok;
+    s = scan_ws(bs, p, true);
+    if s >= n {
+      p' = n;
+    } else {
+      e = scan_ws(bs, s, false);
+      if !class_list_contains(classes, b_str(bs, s, e)) {
+        ok' = false;
+      };
+      p' = e;
+    };
+  }.ok
 }

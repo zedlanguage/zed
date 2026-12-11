@@ -5,11 +5,12 @@
 import table.{Table, table_cell_str, table_col_index, table_gather_rows};
 
 import util.{
+  b_get,
+  b_str,
   cmp_str,
   fill_bools,
   fill_f64s,
   fill_ints,
-  fill_strs,
   get_bool,
   get_f64,
   get_int,
@@ -102,10 +103,11 @@ local apply_one_filter(t: Table, keep: [int], col: int, op: int, lit: Utf8String
       }.out,
     }
   } else {
-    n = lit.byte_len;
-    unq = if n >= 2
-      && (lit.byte_at(0) else #outOfBounds -> 0) == 34
-      && (lit.byte_at(n - 1) else #outOfBounds -> 0) == 34 { lit.slice(1, n - 1) } else { lit };
+    lbs = lit.bytes();
+    nb = lbs.len;
+    unq = if nb >= 2 && b_get(lbs, 0) == 34 && b_get(lbs, nb - 1) == 34 { b_str(lbs, 1, nb - 1) } else {
+      lit
+    };
     loop i {
       initial .out: [int] = [];
       while i < keep.len;
@@ -119,6 +121,26 @@ local apply_one_filter(t: Table, keep: [int], col: int, op: int, lit: Utf8String
     }.out
   }
 }
+
+/// Parses and applies one filter clause string [cl] over active rows [keep] of [t].
+///
+/// ## Params
+/// - [t]: Source table.
+/// - [keep]: Current matching row indices.
+/// - [cl]: Trimmed predicate clause.
+///
+/// ## Returns
+/// Filtered row indices or `#queryError(msg)`.
+local eval_filter_clause(t: Table, keep: [int], cl: Utf8String) -> [int]
+  | #queryError(Utf8String) = if cl.byte_len == 0 { #queryError("empty filter clause") } else {
+  match parse_filter_clause(cl) {
+    #queryError(m) -> #queryError(m),
+    #ok((col_nm, op, lit)) -> match table_col_index(t, col_nm) {
+      #notFound -> #queryError("unknown filter column `" ++ col_nm ++ "`"),
+      cidx -> apply_one_filter(t, keep, cidx, op, lit),
+    },
+  }
+};
 
 /// Filters [t] by a `&&`-conjunction of typed predicates `<col> <op> <lit>` in `$O(R \cdot P)` time.
 ///
@@ -139,26 +161,13 @@ table_filter(t: Table, expr: Utf8String) -> Table | #queryError(Utf8String) {
     initial .keep = init_rows;
     initial .err = "";
     while i < clauses.len && err.byte_len == 0;
-    cl = get_str(clauses, i, "").trim();
-    if cl.byte_len > 0 {
-      match parse_filter_clause(cl) {
-        #queryError(m) -> {
-          err' = m;
-        },
-        #ok((col_nm, op, lit)) -> match table_col_index(t, col_nm) {
-          #notFound -> {
-            err' = "unknown filter column `" ++ col_nm ++ "`";
-          },
-          cidx -> match apply_one_filter(t, keep, cidx, op, lit) {
-            #queryError(m) -> {
-              err' = m;
-            },
-            next_keep -> {
-              keep' = next_keep;
-            },
-          },
-        },
-      };
+    match eval_filter_clause(t, keep, get_str(clauses, i, "").trim()) {
+      #queryError(m) -> {
+        err' = m;
+      },
+      next_keep -> {
+        keep' = next_keep;
+      },
     };
   };
   if st.err.byte_len > 0 then #queryError(st.err) else table_gather_rows(t, st.keep)
@@ -200,9 +209,18 @@ table_project(t: Table, cols: [Utf8String]) -> Table | #queryError(Utf8String) =
       initial .vl: [bool] = [];
       while i < res.cids.len;
       b = get_int(res.cids, i, 0) * t.n_rows;
-      nc' = nc.concat(t.num_cells.slice(b, b + t.n_rows));
-      sc' = sc.concat(t.str_cells.slice(b, b + t.n_rows));
-      vl' = vl.concat(t.valid.slice(b, b + t.n_rows));
+      cp = loop r {
+        initial .an = nc;
+        initial .as_ = sc;
+        initial .av = vl;
+        while r < t.n_rows;
+        an' = an.push(get_f64(t.num_cells, b + r, 0.0));
+        as_' = as_.push(get_str(t.str_cells, b + r, ""));
+        av' = av.push(get_bool(t.valid, b + r, false));
+      };
+      nc' = cp.an;
+      sc' = cp.as_;
+      vl' = cp.av;
     };
     Table(
       col_names: res.names,
@@ -274,6 +292,34 @@ local group_acc_add(acc: GroupAcc, kstr: Utf8String, v: f64) -> GroupAcc {
   }
 }
 
+/// Appends all elements of [src] onto [dst] in `$O(|src|)` time without pulling in `ArrayConcat`.
+///
+/// ## Params
+/// - [dst]: Owned destination float array.
+/// - [src]: Source float array.
+///
+/// ## Returns
+/// Concatenated float array.
+local push_all_f64(dst: [f64], src: [f64]) -> [f64] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(get_f64(src, i, 0.0));
+}.out;
+
+/// Appends [n] empty strings onto [dst] in `$O(n)` time.
+///
+/// ## Params
+/// - [dst]: Owned destination string array.
+/// - [n]: Number of empty strings to append.
+///
+/// ## Returns
+/// Extended string array.
+local push_empty_strs(dst: [Utf8String], n: int) -> [Utf8String] = loop i {
+  initial .out = dst;
+  while i < n;
+  out' = out.push("");
+}.out;
+
 /// Groups [t] by [key_col] using `Map` indexing and aggregates numeric [val_col] via Neumaier summation.
 ///
 /// Produces `[key_col, "count", "sum", "min", "max", "mean"]` in `$O(R \log G)` time.
@@ -316,18 +362,15 @@ table_group_by(t: Table, key_col: Utf8String, val_col: Utf8String) -> Table
         fc_sum' = fc_sum.push(s_tot);
         fc_mean' = fc_mean.push(s_tot / f64(cnt));
       };
+      num0 = push_all_f64(push_all_f64(fill_f64s(g, 0.0), st.fc_cnt), st.fc_sum);
+      num1 = push_all_f64(push_all_f64(push_all_f64(num0, acc.mins), acc.maxs), st.fc_mean);
       Table(
         col_names: [key_col, "count", "sum", "min", "max", "mean"],
         col_types: [2, 0, 1, 1, 1, 1],
         n_rows: g,
         n_cols: 6,
-        num_cells: fill_f64s(g, 0.0)
-          .concat(st.fc_cnt)
-          .concat(st.fc_sum)
-          .concat(acc.mins)
-          .concat(acc.maxs)
-          .concat(st.fc_mean),
-        str_cells: acc.gkeys.concat(fill_strs(g * 5, "")),
+        num_cells: num1,
+        str_cells: push_empty_strs(acc.gkeys, g * 5),
         valid: fill_bools(g * 6, true),
       )
     },

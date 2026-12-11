@@ -8,7 +8,7 @@ import css_parse.{Stylesheet, parse_decl_block};
 
 import html.{DomTree};
 
-import util.{class_list_contains, get_int, get_str, scan_ws, set_int};
+import util.{b_str, class_list_contains_all, get_int, get_str, scan_ws, set_int};
 
 /// Running cascade priority accumulator over the 7 CSS property slots.
 ///
@@ -72,7 +72,7 @@ local apply_rule_if_match(
   rc = get_str(sheet.sel_class, rid, "");
   ok = (rt.byte_len == 0 || rt == tag)
     && (ri.byte_len == 0 || ri == dom_id)
-    && (rc.byte_len == 0 || class_list_contains(cls, rc));
+    && (rc.byte_len == 0 || class_list_contains_all(cls, rc));
   if !ok { acc } else {
     sp = get_int(sheet.spec, rid, 0);
     base = rid * 7;
@@ -141,17 +141,18 @@ local apply_class_buckets(
   dom_id: Utf8String,
   cls: Utf8String,
 ) -> CascadeAcc {
-  n_c = cls.byte_len;
+  bs = cls.bytes();
+  n_c = bs.len;
   loop {
     initial p = 0;
     initial .a = acc0;
     while p < n_c;
-    s = scan_ws(cls, p, true);
+    s = scan_ws(bs, p, true);
     if s >= n_c {
       p' = n_c;
     } else {
-      e = scan_ws(cls, s, false);
-      h = sheet.class_heads.get(cls.slice(s, e)) else #notFound -> -1;
+      e = scan_ws(bs, s, false);
+      h = sheet.class_heads.get(b_str(bs, s, e)) else #notFound -> -1;
       if h >= 0 {
         a' = apply_bucket(a, sheet, h, tag, dom_id, cls);
       };

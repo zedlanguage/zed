@@ -1,4 +1,5 @@
-//! Shared `RC=1` array helpers, strict numeric parsers, and tokenizers for `graph_engine`.
+//! Shared `RC=1` array helpers, strict 64-bit numeric parsers, and UTF-8-safe `Bytes` tokenizers for
+//! `graph_engine`.
 //!
 //! Strictly pure (`PortCaps = []`) with bounds-checked `.set` helpers preserving `RC=1` in-place reuse.
 
@@ -141,15 +142,28 @@ iota_ints(n: int) -> [int] = loop i {
   out' = out.push(i);
 }.out;
 
-/// Reads raw UTF-8 byte at [pos] in [s], returning `0` when out of bounds.
+/// Reads raw byte at [pos] in [bs], returning `0` when out of bounds.
 ///
 /// ## Params
-/// - [s]: Source string.
+/// - [bs]: Source UTF-8 byte buffer.
 /// - [pos]: Zero-based byte offset.
 ///
 /// ## Returns
 /// Byte in `int[0..=255]`.
-byte_or0(s: Utf8String, pos: int) -> int[0..=255] = s.byte_at(pos) else #outOfBounds -> 0;
+b_get(bs: Bytes, pos: int) -> int[0..=255] = bs.get(pos) else #outOfBounds -> 0;
+
+/// Decodes valid UTF-8 byte slice `bs[lo..hi]` into a `Utf8String`.
+///
+/// ## Params
+/// - [bs]: Source UTF-8 byte buffer.
+/// - [lo]: Inclusive start byte offset.
+/// - [hi]: Exclusive end byte offset.
+///
+/// ## Returns
+/// Decoded `Utf8String` (`""` when `lo >= hi`).
+b_str(bs: Bytes, lo: int, hi: int) -> Utf8String = if lo >= hi { "" } else {
+  str_from_bytes(bs.slice(lo, hi)) else #badEncoding -> ""
+};
 
 /// Returns `|x|` for finite `f64` [x].
 ///
@@ -194,37 +208,53 @@ local pow10_f64(exp: int) -> f64 = loop {
   cur' = cur div 2;
 }.acc;
 
-/// Parses a strict signed base-10 integer string [raw], failing with [#invalidNum].
+/// Parses a strict signed 64-bit base-10 integer from ASCII bytes `bs[lo..hi]` without trimming.
+///
+/// ## Params
+/// - [bs]: Source byte buffer.
+/// - [lo]: Inclusive start byte offset.
+/// - [hi]: Exclusive end byte offset.
+///
+/// ## Returns
+/// Signed 64-bit integer value or [#invalidNum].
+local parse_int_span(bs: Bytes, lo: int, hi: int) -> int | #invalidNum = if lo >= hi { #invalidNum } else {
+  b0 = b_get(bs, lo);
+  neg = b0 == 45;
+  start = if neg || b0 == 43 then lo + 1 else lo;
+  if start >= hi { #invalidNum } else {
+    last_d = if neg then 8 else 7;
+    st = loop {
+      initial p = start;
+      initial .acc = 0;
+      initial .ok = true;
+      while p < hi && ok;
+      b = b_get(bs, p);
+      if b >= 48 && b <= 57 {
+        d = b - 48;
+        if acc > 922337203685477580 || acc == 922337203685477580 && d > last_d {
+          ok' = false;
+        } else {
+          acc' = acc * 10 + d;
+        };
+      } else {
+        ok' = false;
+      };
+      p' = p + 1;
+    };
+    if !st.ok then #invalidNum else if neg then 0 - st.acc else st.acc
+  }
+};
+
+/// Parses a strict signed 64-bit base-10 integer string [raw], failing with [#invalidNum] on overflow.
 ///
 /// ## Params
 /// - [raw]: Candidate integer text.
 ///
 /// ## Returns
-/// Signed integer value or [#invalidNum].
+/// Signed 64-bit integer value or [#invalidNum].
 parse_int_strict(raw: Utf8String) -> int | #invalidNum {
-  s = raw.trim();
-  n = s.byte_len;
-  if n == 0 { #invalidNum } else {
-    b0 = byte_or0(s, 0);
-    neg = b0 == 45;
-    start = if neg || b0 == 43 then 1 else 0;
-    if start >= n { #invalidNum } else {
-      st = loop {
-        initial p = start;
-        initial .acc = 0;
-        initial .ok = true;
-        while p < n && ok;
-        b = byte_or0(s, p);
-        if b >= 48 && b <= 57 {
-          acc' = acc * 10 + (b - 48);
-        } else {
-          ok' = false;
-        };
-        p' = p + 1;
-      };
-      if !st.ok then #invalidNum else if neg then 0 - st.acc else st.acc
-    }
-  }
+  bs = raw.trim().bytes();
+  parse_int_span(bs, 0, bs.len)
 }
 
 /// Parses a strict signed finite decimal/scientific `f64` string [raw], failing with [#invalidNum].
@@ -235,55 +265,52 @@ parse_int_strict(raw: Utf8String) -> int | #invalidNum {
 /// ## Returns
 /// Finite `f64` value or [#invalidNum].
 parse_f64_strict(raw: Utf8String) -> f64 | #invalidNum {
-  s = raw.trim();
-  n = s.byte_len;
+  bs = raw.trim().bytes();
+  n = bs.len;
   if n == 0 { #invalidNum } else {
     epos = loop i {
       initial .found = -1;
       while i < n && found < 0;
-      b = byte_or0(s, i);
+      b = b_get(bs, i);
       if b == 101 || b == 69 {
         found' = i;
       };
     }.found;
-    mant_str = if epos >= 0 then s.slice(0, epos) else s;
-    exp_part = if epos >= 0 then parse_int_strict(s.slice(epos + 1, n)) else 0;
+    mn = if epos >= 0 then epos else n;
+    exp_part = if epos >= 0 then parse_int_span(bs, epos + 1, n) else 0;
     match exp_part {
       #invalidNum -> #invalidNum,
-      ev -> {
-        mn = mant_str.byte_len;
-        if mn == 0 { #invalidNum } else {
-          b0 = byte_or0(mant_str, 0);
-          neg = b0 == 45;
-          start = if neg || b0 == 43 then 1 else 0;
-          if start >= mn { #invalidNum } else {
-            st = loop {
-              initial p = start;
-              initial .mant = 0.0;
-              initial .digs = 0;
-              initial .frac = 0;
-              initial .dot = false;
-              initial .ok = true;
-              while p < mn && ok;
-              b = byte_or0(mant_str, p);
-              if b >= 48 && b <= 57 {
-                mant' = mant * 10.0 + f64(b - 48);
-                digs' = digs + 1;
-                if dot {
-                  frac' = frac + 1;
-                };
-              } else if b == 46 && !dot {
-                dot' = true;
-              } else {
-                ok' = false;
+      ev -> if mn == 0 { #invalidNum } else {
+        b0 = b_get(bs, 0);
+        neg = b0 == 45;
+        start = if neg || b0 == 43 then 1 else 0;
+        if start >= mn { #invalidNum } else {
+          st = loop {
+            initial p = start;
+            initial .mant = 0.0;
+            initial .digs = 0;
+            initial .frac = 0;
+            initial .dot = false;
+            initial .ok = true;
+            while p < mn && ok;
+            b = b_get(bs, p);
+            if b >= 48 && b <= 57 {
+              mant' = mant * 10.0 + f64(b - 48);
+              digs' = digs + 1;
+              if dot {
+                frac' = frac + 1;
               };
-              p' = p + 1;
+            } else if b == 46 && !dot {
+              dot' = true;
+            } else {
+              ok' = false;
             };
-            exp10 = ev - st.frac;
-            if !st.ok || st.digs == 0 || exp10 > 300 || exp10 < -300 { #invalidNum } else {
-              mag = if exp10 >= 0 then st.mant * pow10_f64(exp10) else st.mant / pow10_f64(0 - exp10);
-              if mag != mag || mag - mag != 0.0 { #invalidNum } else if neg { 0.0 - mag } else { mag }
-            }
+            p' = p + 1;
+          };
+          exp10 = ev - st.frac;
+          if !st.ok || st.digs == 0 || exp10 > 300 || exp10 < -300 { #invalidNum } else {
+            mag = if exp10 >= 0 then st.mant * pow10_f64(exp10) else st.mant / pow10_f64(0 - exp10);
+            if mag != mag || mag - mag != 0.0 { #invalidNum } else if neg { 0.0 - mag } else { mag }
           }
         }
       },
@@ -291,7 +318,7 @@ parse_f64_strict(raw: Utf8String) -> f64 | #invalidNum {
   }
 }
 
-/// Splits [s] on ASCII whitespace (spaces and tabs), discarding empty tokens.
+/// Splits [s] on ASCII whitespace (spaces, tabs, CR), discarding empty tokens safely over arbitrary UTF-8.
 ///
 /// ## Params
 /// - [s]: Line text.
@@ -299,14 +326,15 @@ parse_f64_strict(raw: Utf8String) -> f64 | #invalidNum {
 /// ## Returns
 /// Non-empty whitespace-delimited tokens.
 split_ws_tokens(s: Utf8String) -> [Utf8String] {
-  n = s.byte_len;
+  bs = s.bytes();
+  n = bs.len;
   loop {
     initial p = 0;
     initial .out: [Utf8String] = [];
     while p < n;
     lo = loop {
       initial .k = p;
-      while k < n && (byte_or0(s, k) == 32 || byte_or0(s, k) == 9 || byte_or0(s, k) == 13);
+      while k < n && (b_get(bs, k) == 32 || b_get(bs, k) == 9 || b_get(bs, k) == 13);
       k' = k + 1;
     }.k;
     if lo >= n {
@@ -314,10 +342,10 @@ split_ws_tokens(s: Utf8String) -> [Utf8String] {
     } else {
       hi = loop {
         initial .k = lo;
-        while k < n && byte_or0(s, k) != 32 && byte_or0(s, k) != 9 && byte_or0(s, k) != 13;
+        while k < n && b_get(bs, k) != 32 && b_get(bs, k) != 9 && b_get(bs, k) != 13;
         k' = k + 1;
       }.k;
-      out' = out.push(s.slice(lo, hi));
+      out' = out.push(b_str(bs, lo, hi));
       p' = hi;
     };
   }.out

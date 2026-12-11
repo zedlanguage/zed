@@ -64,12 +64,10 @@ type ReplayOutcome = #ok(FarkasConclusion) | #err(FarkasError);
 /// Internal row result carrying either a derived [LinearRow] or a [FarkasError].
 local type RowRes = #ok(LinearRow) | #err(FarkasError);
 
-/// Appends `(var, coeff)` to [out] iff [coeff] is nonzero.
 local push_nz(out: [SparseTerm], var: int, coeff: int) -> [SparseTerm] = if coeff != 0 {
   out.push(SparseTerm(var:, coeff:))
 } else { out };
 
-/// Returns absolute value of [x].
 local iabs(x: int) -> int = if x < 0 then -x else x;
 
 /// Computes exact non-negative greatest common divisor (`gcd(0, 0) == 0`).
@@ -97,16 +95,23 @@ scale_rat_row(terms: [RatTerm], bound: RatCoeff) -> RowRes {
   if bound.den <= 0 { #err(#invalidDenominator(-1)) } else {
     st = loop i {
       initial .lcm = bound.den;
-      initial .bad = -1;
-      while i < terms.len && bad < 0;
-      t = terms[i] else #outOfBounds -> RatTerm(var: 0, coeff: RatCoeff(num: 0, den: 1));
+      initial .prev = -1;
+      initial .bad_den = -1;
+      initial .bad_var = -1;
+      while i < terms.len && bad_den < 0 && bad_var < 0;
+      t = terms[i] else #outOfBounds -> RatTerm(var: -1, coeff: RatCoeff(num: 0, den: 1));
       if t.coeff.den <= 0 {
-        bad' = i;
+        bad_den' = i;
+      } else if t.var <= prev {
+        bad_var' = i;
       } else {
         lcm' = int_lcm_pos(lcm, t.coeff.den);
+        prev' = t.var;
       };
     };
-    if st.bad >= 0 { #err(#invalidDenominator(st.bad)) } else {
+    if st.bad_den >= 0 { #err(#invalidDenominator(st.bad_den)) } else if st.bad_var >= 0 {
+      #err(#malformedRow(st.bad_var))
+    } else {
       m = st.lcm;
       def_rt = RatTerm(var: 0, coeff: RatCoeff(num: 0, den: 1));
       int_terms = loop i {
@@ -257,7 +262,7 @@ local apply_omega_elim(step: int, lo_row: LinearRow, hi_row: LinearRow, elim_var
   }
 }
 
-/// Validates all premise rows and the optional goal row of [problem].
+/// Checks canonical row validity and goal of [problem].
 local check_problem_valid(problem: LinearProblem) -> #ok | #err(FarkasError) {
   nvars = problem.domains.len;
   prem_bad = loop i {
@@ -441,8 +446,7 @@ build_farkas_chain_mults(n: int) -> [FarkasMultiplier] {
 
 /// Replays a pre-built [LinearProblem] and [mults], returning `1` if `#ok`, else `0`.
 replay_direct_status(problem: LinearProblem, mults: [FarkasMultiplier]) -> int {
-  res = verify_farkas_direct(problem, mults);
-  match res { #ok(_) -> 1, #err(_) -> 0 }
+  match verify_farkas_direct(problem, mults) { #ok(_) -> 1, #err(_) -> 0 }
 }
 
 /// Flat JIT-callable Gomory-Chvatal / Farkas tamper probe (`2*x <= 2*bound + 1 => x <= bound`).
@@ -477,13 +481,19 @@ farkas_replay_self_check() -> int {
   p_om = LinearProblem(domains: [#intDom, #intDom], premises: [r0, r1], goal: #none);
   om_r = verify_farkas_cert(p_om, [#premise(0), #premise(1), #omegaElim(0, 1, 0)]);
   ok_om = match om_r { #ok(#infeasible) -> true, _ -> false };
-  rt = [RatTerm(var: 0, coeff: RatCoeff(num: 1, den: 2))];
-  rat_r = scale_rat_row(rt, RatCoeff(num: 1, den: 3));
-  ok_rat = match rat_r { #ok(r) -> r.bound == 2, #err(_) -> false };
+  rt0 = RatTerm(var: 0, coeff: RatCoeff(num: 1, den: 2));
+  c0 = RatCoeff(num: 1, den: 0);
+  c1 = RatCoeff(num: 1, den: 1);
+  ok_rat = match scale_rat_row([rt0], RatCoeff(num: 1, den: 3)) { #ok(r) -> r.bound == 2, _ -> false }
+    && match scale_rat_row([rt0, rt0], c1) { #err(#malformedRow(1)) -> true, _ -> false }
+    && match scale_rat_row([rt0], c0) { #err(#invalidDenominator(_)) -> true, _ -> false };
+  taut_p = LinearProblem(domains: [], premises: [LinearRow(terms: [], bound: 1)], goal: #none);
+  tm = [FarkasMultiplier(row_idx: 0, weight: 9223372036854775807), FarkasMultiplier(row_idx: 0, weight: 1)];
+  bad_taut = match verify_farkas_direct(taut_p, tm) { #err(#notContradiction) -> true, _ -> false };
   m01 = [FarkasMultiplier(row_idx: 0, weight: 1), FarkasMultiplier(row_idx: 1, weight: 1)];
   bad_res = match verify_farkas_direct(p_om, m01) { #err(#residualMismatch(_, _)) -> true, _ -> false };
   ok_ch = replay_direct_status(build_farkas_chain_problem(16), build_farkas_chain_mults(16)) == 1;
-  if flat_ok && ok_om && ok_rat && bad_res && ok_ch then 707 else 0
+  if flat_ok && ok_om && ok_rat && bad_taut && bad_res && ok_ch then 707 else 0
 }
 
 /// Entry point returning `707` when all positive and fail-closed replay checks pass.

@@ -1,12 +1,8 @@
 //! Unified `@realtime` / `@bounded` static call-graph verifier
 //! (`zed/tooling/agent_review/realtime_check.zed`, `PortCaps = []`).
 //!
-//! Runs a strictly iterative `$O(V + E)` three-color DFS and bottom-up postorder instruction tally over the
-//! call graph reachable from `entry_id`, enforcing:
-//! 1. Zero un-preallocated heap allocations (requires `@preallocated` when allocating).
-//! 2. Zero unbounded recursion (cycles require structural termination or `@fuel(n)`).
-//! 3. Zero blocking or external I/O on real-time paths.
-//! 4. Optional static instruction-count ceiling (`max_insns > 0`) with exact tally reporting.
+//! Runs an iterative `$O(V + E)` Tarjan SCC decomposition, global `$O(V + E)` un-fueled sub-cycle Kahn audit,
+//! and reverse-topological SCC-scaled instruction tally over the call graph reachable from `entry_id`.
 
 import codec.{int_to_dec, json_field_bool, json_field_int, json_field_raw, json_field_str, json_raw_array};
 
@@ -72,12 +68,6 @@ struct RtCheckReport {
 }
 
 /// Renders one [RtViolation] as an RFC-8259 JSON object.
-///
-/// ## Params
-/// - [v]: Violation record.
-///
-/// ## Returns
-/// Serialized JSON object string.
 local render_rt_violation_json(v: RtViolation) -> Utf8String = "{"
   ++ json_field_str("code", v.code)
   ++ ","
@@ -88,55 +78,26 @@ local render_rt_violation_json(v: RtViolation) -> Utf8String = "{"
   ++ json_field_str("reason", v.reason)
   ++ "}";
 
+/// Builds an `E_REALTIME_VIOLATION` record for function `(fn_id, fn_name)` and [reason].
+local mk_rt_viol(fn_id: int[0..], fn_name: Utf8String, reason: Utf8String) -> RtViolation = RtViolation(
+  code: "E_REALTIME_VIOLATION",
+  fn_id:,
+  fn_name:,
+  reason:,
+);
+
 /// Collects per-node static violations (`allocates_heap`, `has_blocking_io`, `has_external_io`) for [f].
-///
-/// ## Params
-/// - [f]: Reachable function node.
-///
-/// ## Returns
-/// Zero or more [RtViolation] entries for [f].
 local check_node_profile(f: RtFnNode) -> [RtViolation] {
   v1: [RtViolation] = if f.allocates_heap && !f.is_preallocated {
-    [
-      RtViolation(
-        code: "E_REALTIME_VIOLATION",
-        fn_id: f.id,
-        fn_name: f.name,
-        reason: "heap_allocation_requires_preallocated",
-      ),
-    ]
+    [mk_rt_viol(f.id, f.name, "heap_allocation_requires_preallocated")]
   } else { [] };
-  v2: [RtViolation] = if f.has_blocking_io {
-    v1.push(
-      RtViolation(
-        code: "E_REALTIME_VIOLATION",
-        fn_id: f.id,
-        fn_name: f.name,
-        reason: "blocking_io_forbidden",
-      ),
-    )
-  } else { v1 };
-  if f.has_external_io {
-    v2.push(
-      RtViolation(
-        code: "E_REALTIME_VIOLATION",
-        fn_id: f.id,
-        fn_name: f.name,
-        reason: "external_io_forbidden",
-      ),
-    )
-  } else { v2 }
+  v2 = if f.has_blocking_io then v1.push(mk_rt_viol(f.id, f.name, "blocking_io_forbidden")) else v1;
+  if f.has_external_io then v2.push(mk_rt_viol(f.id, f.name, "external_io_forbidden")) else v2
 }
 
 /// Builds a fail-closed [RtCheckReport] when `entry_id` is out of range.
-///
-/// ## Params
-/// - [cap]: Non-negative instruction budget.
-///
-/// ## Returns
-/// Rejected [RtCheckReport] flagging `"invalid_entry_id"`.
 local invalid_entry_report(cap: int[0..]) -> RtCheckReport {
-  v = RtViolation(code: "E_REALTIME_VIOLATION", fn_id: 0, fn_name: "<invalid>", reason: "invalid_entry_id");
+  v = mk_rt_viol(0, "<invalid>", "invalid_entry_id");
   js = "{"
     ++ json_field_str("schema", "zed.realtime.v1")
     ++ ","
@@ -169,55 +130,75 @@ local invalid_entry_report(cap: int[0..]) -> RtCheckReport {
 }
 
 /// Pops the last element from an integer stack in `$O(1)` time.
-///
-/// ## Params
-/// - [xs]: Owned integer stack.
-///
-/// ## Returns
-/// Stack with its top element removed, or `[]` when empty.
 local pop_int_stack(xs: [int]) -> [int] = match xs.pop() { #empty -> [], (rest, _top) -> rest };
 
-/// Records an unbounded-recursion violation when back-edge source [fn_u] lacks termination proof.
-///
-/// ## Params
-/// - [fn_u]: Back-edge caller function node.
-/// - [violations]: Existing violation list.
-///
-/// ## Returns
-/// Updated violation list.
-local check_cycle_violation(
-  fn_u: RtFnNode,
+/// Mutable iterative Tarjan SCC state over reachable functions.
+local struct TarjanAcc {
+  disc: [int],
+  low: [int],
+  on_stk: [int],
+  t_stk: [int],
+  comp_of: [int],
+  comp_offs: [int],
+  comp_nodes: [int],
+  next_disc: int,
   violations: [RtViolation],
-) -> [RtViolation] = if fn_u.has_structural_termination || fn_u.fuel_bound > 0 { violations } else {
-  violations.push(
-    RtViolation(
-      code: "E_REALTIME_VIOLATION",
-      fn_id: fn_u.id,
-      fn_name: fn_u.name,
-      reason: "unbounded_recursion",
-    ),
-  )
-};
+}
 
-/// Computes the iterative `$O(V + E)` DFS traversal, cycle check, and postorder list from [entry_id].
-///
-/// ## Params
-/// - [nodes]: Full call-graph node arena.
-/// - [entry_id]: Valid entry index in `0..<nodes.len`.
-///
-/// ## Returns
-/// Form 2 record exposing `.postorder`, `.in_cycle`, and `.violations`.
-local dfs_realtime_pass(nodes: [RtFnNode], entry_id: int[0..]) {
+/// Pops one completed SCC rooted at [root_u] off `acc.t_stk`.
+local pop_scc(acc: TarjanAcc, root_u: int) -> TarjanAcc {
+  cid = acc.comp_offs.len - 1;
+  popped = loop {
+    initial .stk = acc.t_stk;
+    initial .on = acc.on_stk;
+    initial .cof = acc.comp_of;
+    initial .cn = acc.comp_nodes;
+    initial done = false;
+    while !done;
+    match stk.pop() {
+      #empty -> {
+        done' = true;
+      },
+      (rest, w) -> {
+        stk' = rest;
+        on' = set_int(on, w, 0);
+        cof' = set_int(cof, w, cid);
+        cn' = cn.push(w);
+        if w == root_u {
+          done' = true;
+        };
+      },
+    };
+  };
+  acc with {
+    on_stk = popped.on,
+    t_stk = popped.stk,
+    comp_of = popped.cof,
+    comp_offs = acc.comp_offs.push(popped.cn.len),
+    comp_nodes = popped.cn,
+  }
+}
+
+/// Runs iterative `$O(V + E)` Tarjan SCC from [entry_id], collecting profile and unresolved-callee errors.
+local tarjan_realtime_pass(nodes: [RtFnNode], entry_id: int[0..]) -> TarjanAcc {
   n = nodes.len;
-  init_color = set_int(for _i in 0..<n { 0 }, entry_id, 1);
-  init_cyc = for _i in 0..<n { 0 };
-  dfs = loop {
-    initial color = init_color;
+  zeros = for _i in 0..<n { 0 };
+  neg1 = for _i in 0..<n { -1 };
+  acc0 = TarjanAcc(
+    disc: set_int(zeros, entry_id, 1),
+    low: set_int(zeros, entry_id, 1),
+    on_stk: set_int(zeros, entry_id, 1),
+    t_stk: [entry_id],
+    comp_of: neg1,
+    comp_offs: [0],
+    comp_nodes: [],
+    next_disc: 1,
+    violations: [],
+  );
+  loop {
+    initial .acc = acc0;
     initial stk_u: [int] = [entry_id];
     initial stk_e: [int] = [0];
-    initial .postorder: [int] = [];
-    initial .in_cycle = init_cyc;
-    initial .violations: [RtViolation] = [];
     while stk_u.len > 0;
     top = stk_u.len - 1;
     u = stk_u[top] else #outOfBounds -> 0;
@@ -227,102 +208,222 @@ local dfs_realtime_pass(nodes: [RtFnNode], entry_id: int[0..]) {
         stk_u' = pop_int_stack(stk_u);
         stk_e' = pop_int_stack(stk_e);
       },
-      fn_u -> {
-        if ei < fn_u.callees.len {
-          stk_e_next = set_int(stk_e, top, ei + 1);
-          dst = fn_u.callees[ei] else #outOfBounds -> -1;
-          if dst >= 0 && dst < n {
-            c = color[dst] else #outOfBounds -> 2;
-            if c == 0 {
-              color' = set_int(color, dst, 1);
-              stk_u' = stk_u.push(dst);
-              stk_e' = stk_e_next.push(0);
-            } else if c == 1 {
-              in_cycle' = set_int(in_cycle, u, 1);
-              violations' = check_cycle_violation(fn_u, violations);
-              stk_e' = stk_e_next;
-            } else {
-              stk_e' = stk_e_next;
+      fn_u -> if ei < fn_u.callees.len {
+        stk_e_next = set_int(stk_e, top, ei + 1);
+        dst = fn_u.callees[ei] else #outOfBounds -> -1;
+        if dst < 0 || dst >= n {
+          v = mk_rt_viol(fn_u.id, fn_u.name, "unresolved_callee");
+          acc' = acc with { violations = acc.violations.push(v) };
+          stk_e' = stk_e_next;
+        } else {
+          d_idx = acc.disc[dst] else #outOfBounds -> 0;
+          if d_idx == 0 {
+            nd = acc.next_disc + 1;
+            acc' = acc with {
+              disc = set_int(acc.disc, dst, nd),
+              low = set_int(acc.low, dst, nd),
+              on_stk = set_int(acc.on_stk, dst, 1),
+              t_stk = acc.t_stk.push(dst),
+              next_disc = nd,
             };
+            stk_u' = stk_u.push(dst);
+            stk_e' = stk_e_next.push(0);
           } else {
+            if (acc.on_stk[dst] else #outOfBounds -> 0) == 1 && d_idx < (acc.low[u] else #outOfBounds -> 0) {
+              acc' = acc with { low = set_int(acc.low, u, d_idx) };
+            };
             stk_e' = stk_e_next;
           };
+        };
+      } else {
+        u_rest = pop_int_stack(stk_u);
+        stk_u' = u_rest;
+        stk_e' = pop_int_stack(stk_e);
+        lu = acc.low[u] else #outOfBounds -> 0;
+        acc1 = acc with { violations = acc.violations.concat(check_node_profile(fn_u)) };
+        acc2 = if lu == (acc1.disc[u] else #outOfBounds -> 0) then pop_scc(acc1, u) else acc1;
+        if u_rest.len > 0 {
+          p = u_rest[u_rest.len - 1] else #outOfBounds -> 0;
+          if lu < (acc2.low[p] else #outOfBounds -> 0) {
+            acc' = acc2 with { low = set_int(acc2.low, p, lu) };
+          } else {
+            acc' = acc2;
+          };
         } else {
-          color' = set_int(color, u, 2);
-          postorder' = postorder.push(u);
-          violations' = violations.concat(check_node_profile(fn_u));
-          stk_u' = pop_int_stack(stk_u);
-          stk_e' = pop_int_stack(stk_e);
+          acc' = acc2;
         };
       },
     };
-  };
-  .postorder = dfs.postorder;
-  .in_cycle = dfs.in_cycle;
-  .violations = dfs.violations;
+  }.acc
 }
 
-/// Computes exact bottom-up static instruction counts over [postorder] in `$O(V + E)` time.
-///
-/// ## Params
-/// - [nodes]: Full call-graph node arena.
-/// - [postorder]: Reverse-topological ordering produced by [dfs_realtime_pass].
-/// - [in_cycle]: Per-node cycle flag (`1` when the node has a back-edge).
-/// - [entry_id]: Entry function index.
-///
-/// ## Returns
-/// Non-negative cumulative instruction count rooted at [entry_id].
-local tally_static_insns(
-  nodes: [RtFnNode],
-  postorder: [int],
-  in_cycle: [int],
-  entry_id: int[0..],
-) -> int[0..] {
+/// Returns `true` iff [v] is an un-fueled node belonging to the same SCC [cu].
+local in_same_unb_scc(acc: TarjanAcc, is_unb: [int], cu: int, v: int, n: int) -> bool = v >= 0
+  && v < n
+  && (acc.comp_of[v] else #outOfBounds -> -2) == cu
+  && (is_unb[v] else #outOfBounds -> 0) == 1;
+
+/// Global `$O(V + E)` Kahn peel on un-fueled, non-structural nodes returning residual in-degrees (`> 0` means
+/// node lies in or downstream of an unbounded un-fueled cycle inside its SCC).
+local unfueled_cycle_indegs(nodes: [RtFnNode], acc: TarjanAcc) -> [int] {
   n = nodes.len;
-  // Rank array records each node's postorder position so back-edges are skipped during DAG summation.
-  init_rank = for _i in 0..<n { -1 };
-  ranks = loop pi {
-    initial .rk = init_rank;
-    while pi < postorder.len;
-    u = postorder[pi] else #outOfBounds -> 0;
-    rk' = set_int(rk, u, pi);
-  }.rk;
-  init_tally = for _i in 0..<n { 0 };
-  tallies = loop pi {
-    initial .tl = init_tally;
-    while pi < postorder.len;
-    u = postorder[pi] else #outOfBounds -> 0;
+  is_unb = loop i {
+    initial .m = for _ in 0..<n { 0 };
+    while i < acc.comp_nodes.len;
+    u = acc.comp_nodes[i] else #outOfBounds -> 0;
     match nodes[u] {
       #outOfBounds -> {
         break;
       },
-      fn_u -> {
-        child_sum = loop ci {
-          initial .acc = 0;
-          while ci < fn_u.callees.len;
-          dst = fn_u.callees[ci] else #outOfBounds -> -1;
-          if dst >= 0 && dst < n {
-            dst_rk = ranks[dst] else #outOfBounds -> -1;
-            if dst_rk >= 0 && dst_rk < pi {
-              acc' = acc + (tl[dst] else #outOfBounds -> 0);
-            };
-          };
-        }.acc;
-        cyc = (in_cycle[u] else #outOfBounds -> 0) == 1;
-        mult = if cyc && fn_u.fuel_bound > 0 then fn_u.fuel_bound else 1;
-        node_total = (fn_u.own_insns + child_sum) * mult;
-        tl' = set_int(tl, u, node_total);
+      f -> if !f.has_structural_termination && f.fuel_bound == 0 {
+        m' = set_int(m, u, 1);
       },
     };
-  }.tl;
-  raw = tallies[entry_id] else #outOfBounds -> 0;
-  if raw < 0 then 0 else raw
+  }.m;
+  indeg0 = loop i {
+    initial .id = for _ in 0..<n { 0 };
+    while i < acc.comp_nodes.len;
+    u = acc.comp_nodes[i] else #outOfBounds -> 0;
+    if (is_unb[u] else #outOfBounds -> 0) == 1 {
+      cu = acc.comp_of[u] else #outOfBounds -> -1;
+      match nodes[u] {
+        #outOfBounds -> {
+          break;
+        },
+        f -> {
+          id' = loop ci {
+            initial .d = id;
+            while ci < f.callees.len;
+            v = f.callees[ci] else #outOfBounds -> -1;
+            if in_same_unb_scc(acc, is_unb, cu, v, n) {
+              d' = set_int(d, v, (d[v] else #outOfBounds -> 0) + 1);
+            };
+          }.d;
+        },
+      };
+    };
+  }.id;
+  q0 = loop i {
+    initial .q: [int] = [];
+    while i < acc.comp_nodes.len;
+    u = acc.comp_nodes[i] else #outOfBounds -> 0;
+    if (is_unb[u] else #outOfBounds -> 0) == 1 && (indeg0[u] else #outOfBounds -> 0) == 0 {
+      q' = q.push(u);
+    };
+  }.q;
+  loop {
+    initial q = q0;
+    initial .id = indeg0;
+    initial head = 0;
+    while head < q.len;
+    u = q[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    cu = acc.comp_of[u] else #outOfBounds -> -1;
+    match nodes[u] {
+      #outOfBounds -> {
+        break;
+      },
+      f -> {
+        st = loop ci {
+          initial .qq = q;
+          initial .dd = id;
+          while ci < f.callees.len;
+          v = f.callees[ci] else #outOfBounds -> -1;
+          if in_same_unb_scc(acc, is_unb, cu, v, n) {
+            nv = (dd[v] else #outOfBounds -> 0) - 1;
+            dd' = set_int(dd, v, nv);
+            if nv == 0 {
+              qq' = qq.push(v);
+            };
+          };
+        };
+        q' = st.qq;
+        id' = st.dd;
+      },
+    };
+  }.id
+}
+
+/// Audits cycle boundedness and computes exact SCC-scaled instruction tallies in reverse topological order.
+local tally_scc_insns_and_cycles(nodes: [RtFnNode], acc: TarjanAcc, entry_id: int[0..]) -> (
+  int[0..],
+  [RtViolation],
+) {
+  n_scc = acc.comp_offs.len - 1;
+  n = nodes.len;
+  unb_ind = unfueled_cycle_indegs(nodes, acc);
+  st = loop cid {
+    initial .ctally = for _ in 0..<n_scc { 0 };
+    initial .viols = acc.violations;
+    while cid < n_scc;
+    lo = acc.comp_offs[cid] else #outOfBounds -> 0;
+    hi = acc.comp_offs[cid + 1] else #outOfBounds -> lo;
+    sz = hi - lo;
+    scan = loop k {
+      initial .sum = 0;
+      initial .self_edge = false;
+      initial .all_struct = true;
+      initial .max_fuel = 0;
+      initial .unb_cyc_node = -1;
+      while k < sz;
+      u = acc.comp_nodes[lo + k] else #outOfBounds -> 0;
+      match nodes[u] {
+        #outOfBounds -> {
+          break;
+        },
+        f -> {
+          if !f.has_structural_termination {
+            all_struct' = false;
+          };
+          if f.fuel_bound > max_fuel {
+            max_fuel' = f.fuel_bound;
+          };
+          if (unb_ind[u] else #outOfBounds -> 0) > 0 && unb_cyc_node < 0 {
+            unb_cyc_node' = u;
+          };
+          ext = loop ci {
+            initial .a = 0;
+            initial .se = self_edge;
+            while ci < f.callees.len;
+            dst = f.callees[ci] else #outOfBounds -> -1;
+            if dst == u {
+              se' = true;
+            };
+            if dst >= 0 && dst < n {
+              dc = acc.comp_of[dst] else #outOfBounds -> -1;
+              if dc >= 0 && dc != cid {
+                a' = a + (ctally[dc] else #outOfBounds -> 0);
+              };
+            };
+          };
+          self_edge' = ext.se;
+          sum' = sum + f.own_insns + ext.a;
+        },
+      };
+    };
+    is_cyc = sz > 1 || scan.self_edge;
+    unbounded = is_cyc && !scan.all_struct && (scan.max_fuel == 0 || scan.unb_cyc_node >= 0);
+    if unbounded {
+      fb = acc.comp_nodes[lo] else #outOfBounds -> 0;
+      bad_u = if scan.unb_cyc_node >= 0 then scan.unb_cyc_node else fb;
+      viols' = match nodes[bad_u] {
+        #outOfBounds -> viols,
+        bf -> viols.push(mk_rt_viol(bf.id, bf.name, "unbounded_recursion")),
+      };
+    };
+    mult = if is_cyc && scan.max_fuel > 0 then scan.max_fuel else 1;
+    ctally' = set_int(ctally, cid, scan.sum * mult);
+  };
+  ec = acc.comp_of[entry_id] else #outOfBounds -> -1;
+  raw = if ec >= 0 then (st.ctally[ec] else #outOfBounds -> 0) else 0;
+  (if raw < 0 then 0 else raw, st.viols)
 }
 
 /// Checks the `@realtime` / `@bounded` profile over the call graph [nodes] starting at [entry_id].
 ///
-/// Runs in strictly `$O(V + E)` time and `$O(V)` space using iterative DFS and bottom-up postorder
-/// instruction tallying. Enforces `max_insns` whenever `max_insns > 0`.
+/// Runs in strictly `$O(V + E)` time and `$O(V)` space using iterative Tarjan SCC decomposition, global
+/// un-fueled sub-cycle verification, and exact reverse-topological SCC instruction tallying. Enforces
+/// `max_insns` whenever `max_insns > 0`.
 ///
 /// ## Params
 /// - [nodes]: Flat call-graph function arena (`0..<nodes.len`).
@@ -334,20 +435,14 @@ local tally_static_insns(
 check_realtime_graph(nodes: [RtFnNode], entry_id: int, max_insns: int) -> RtCheckReport {
   cap: int[0..] = if max_insns < 0 then 0 else max_insns;
   if entry_id < 0 || entry_id >= nodes.len { invalid_entry_report(cap) } else {
-    pass = dfs_realtime_pass(nodes, entry_id);
-    total_insns = tally_static_insns(nodes, pass.postorder, pass.in_cycle, entry_id);
+    acc = tarjan_realtime_pass(nodes, entry_id);
+    (total_insns, base_viols) = tally_scc_insns_and_cycles(nodes, acc, entry_id);
     exceeded = cap > 0 && total_insns > cap;
     entry_name = match nodes[entry_id] { #outOfBounds -> "<unknown>", f -> f.name };
     all_viols: [RtViolation] = if exceeded {
-      pass.violations.push(
-        RtViolation(
-          code: "E_REALTIME_VIOLATION",
-          fn_id: entry_id,
-          fn_name: entry_name,
-          reason: "instruction_budget_exceeded:" ++ int_to_dec(total_insns) ++ ">" ++ int_to_dec(cap),
-        ),
-      )
-    } else { pass.violations };
+      msg = "instruction_budget_exceeded:" ++ int_to_dec(total_insns) ++ ">" ++ int_to_dec(cap);
+      base_viols.push(mk_rt_viol(entry_id, entry_name, msg))
+    } else { base_viols };
     viol_js = loop i {
       initial .out: [Utf8String] = [];
       while i < all_viols.len;
@@ -361,7 +456,7 @@ check_realtime_graph(nodes: [RtFnNode], entry_id: int, max_insns: int) -> RtChec
       };
     }.out;
     ok = all_viols.len == 0;
-    reach_cnt: int[0..] = pass.postorder.len;
+    reach_cnt: int[0..] = acc.comp_nodes.len;
     js = "{"
       ++ json_field_str("schema", "zed.realtime.v1")
       ++ ","

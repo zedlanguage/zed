@@ -173,6 +173,9 @@ local compute_step_hash(key32: [int], prev_hash: [int], ev: ReplayStepEvent) -> 
 
 /// Computes the balanced binary Merkle root over [leaves] in strictly `$O(N)` keyed BLAKE3 hashes.
 ///
+/// Applies domain separation between leaves (`"ZEDRLOG3:LEAF:"`) and internal nodes (`"ZEDRLOG3:NODE:"`) and
+/// promotes odd trailing nodes without duplication (preventing CVE-2012-2459 second-preimage collisions).
+///
 /// ## Params
 /// - [key32]: 32-byte MAC key.
 /// - [leaves]: Ordered 32-byte leaf step hashes.
@@ -181,20 +184,30 @@ local compute_step_hash(key32: [int], prev_hash: [int], ev: ReplayStepEvent) -> 
 /// 32-byte Merkle root digest (`replay_genesis_hash(key32)` when [leaves] is empty).
 compute_merkle_root(key32: [int], leaves: [[int]]) -> [int] = if leaves.len == 0 {
   replay_genesis_hash(key32)
-} else if leaves.len == 1 { leaves[0] else #outOfBounds -> replay_genesis_hash(key32) } else {
+} else {
+  leaf_tag = str_to_byte_ints("ZEDRLOG3:LEAF:");
   node_tag = str_to_byte_ints("ZEDRLOG3:NODE:");
   empty_leaf: [int] = [];
+  hashed_leaves = loop i {
+    initial .out: [[int]] = [];
+    while i < leaves.len;
+    lf: [int] = leaves[i] else #outOfBounds -> empty_leaf;
+    out' = out.push(b3_keyed_hash_bytes(key32, leaf_tag.concat(lf)));
+  }.out;
   loop {
-    initial .level = leaves;
+    initial .level = hashed_leaves;
     while level.len > 1;
     next_lvl = loop {
       initial idx = 0;
       initial .out: [[int]] = [];
       while idx < level.len;
       left: [int] = level[idx] else #outOfBounds -> empty_leaf;
-      right: [int] = if idx + 1 < level.len then (level[idx + 1] else #outOfBounds -> left) else left;
-      frame = node_tag.concat(left).concat(right);
-      out' = out.push(b3_keyed_hash_bytes(key32, frame));
+      if idx + 1 < level.len {
+        right: [int] = level[idx + 1] else #outOfBounds -> empty_leaf;
+        out' = out.push(b3_keyed_hash_bytes(key32, node_tag.concat(left).concat(right)));
+      } else {
+        out' = out.push(left);
+      };
       idx' = idx + 2;
     }.out;
     level' = next_lvl;
@@ -371,6 +384,8 @@ local verify_events_scan(bundle: ReplayEvidenceBundle) = loop i {
 verify_chain(bundle: ReplayEvidenceBundle) -> ChainVerifyResult {
   if str_cmp(bundle.magic, replay_magic_v3()) != 0 {
     make_verify_result(false, 0, -1, "invalid_replay_magic", "")
+  } else if bundle.key32.len != 32 {
+    make_verify_result(false, 0, -1, "invalid_key_length", "")
   } else if !bundle.finalized {
     make_verify_result(false, 0, -1, "bundle_not_finalized", "")
   } else if bundle.event_count != bundle.events.len {
