@@ -1,0 +1,447 @@
+//! Helper routines for checking `@foreign("c", ...)` signatures, `Type.method` declarations, named atom
+//! payload fields, and struct field defaults in `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Keeps `check.zed` compact and strictly acyclic.
+
+import bytes_util.{gi};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import ir.{ra_sysv_gpr_arg};
+
+import syntax.ast.{AstArena, arena_expr, arena_ty};
+
+import syntax.ast.decl_item.{DeclFunction, DeclMethod, DeclSignature, DeclStruct};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+import stage1_driver.const_eval.{type_has_secret_facet};
+
+import stage1_driver.s1_type_res.{resolve_s1_type_with_names};
+
+import stage1_driver.s1_types.{S1Type, s1_type_is_tagged, s1_union_members};
+
+import stage1_driver.types.{CompileErr, FnSig, StructLayout, err_check};
+
+/// Returns `true` iff [ty] is a mixed tagged union carrying at least one atom and one non-atom member.
+local ty_is_mixed_union(ty: S1Type) -> bool = match ty {
+  #union(ms) -> {
+    st = loop k {
+      initial .has_a = false;
+      initial .has_v = false;
+      while k < ms.len;
+      is_a = match ms[k] { #outOfBounds -> false, #atom(_) -> true, #atomVal(_, _) -> true, _ -> false };
+      if is_a {
+        has_a' = true;
+      } else {
+        has_v' = true;
+      };
+    };
+    st.has_a && st.has_v
+  },
+  _ -> false,
+};
+
+/// Records per-atom payload slot bitmasks for every `#atomVal` in resolved [rty] whose slots are mixed tagged
+/// unions (e.g. `SymId | #none` in `#callPush`).
+extract_atom_tag_masks(rty: S1Type, acc: Map(Utf8String, int)) -> Map(Utf8String, int) {
+  ms = s1_union_members(rty);
+  loop i {
+    initial .out = acc;
+    while i < ms.len;
+    out' = match ms[i] {
+      #outOfBounds -> out,
+      #atomVal(anm, pty) -> match pty {
+        #tuple(ts) -> {
+          mask = loop k {
+            initial .m = 0;
+            while k < ts.len;
+            st = ts[k] else #outOfBounds -> #any;
+            if s1_type_is_tagged(st) && ty_is_mixed_union(st) {
+              m' = bitOr(m, shl(1, k));
+            };
+          }.m;
+          if mask != 0 then out.set(anm, mask) else out
+        },
+        _ -> if s1_type_is_tagged(pty) && ty_is_mixed_union(pty) then out.set(anm, 1) else out,
+      },
+      _ -> out,
+    };
+  }.out
+}
+
+/// Extracts named payload field lists from `#atomApply` members of type handle [tid] (e.g.
+/// `#fileTooLarge(name: Utf8String, len: int)`).
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner owning field and atom symbols.
+/// - [tid]: Surface `TypeId` of a `type` alias RHS.
+/// - [acc]: Existing `atom_fields` map to extend.
+///
+/// ## Returns
+/// Updated `atom_fields` map.
+extract_atom_fields_from_ty(
+  arena: AstArena,
+  it: StringInterner,
+  tid: TypeId,
+  acc: Map(Utf8String, [Utf8String]),
+) -> Map(Utf8String, [Utf8String]) {
+  tids = match arena_ty(arena, tid) { #or(ms) -> ms, _ -> [tid] };
+  loop i {
+    initial .out = acc;
+    while i < tids.len;
+    cur = gi(tids, i, -1);
+    out' = match arena_ty(arena, cur) {
+      #atomApply(aa) -> {
+        fnms = loop k {
+          initial .ns: [Utf8String] = [];
+          initial .any_named = false;
+          while k < aa.args.len;
+          step = match aa.args[k] {
+            #outOfBounds -> (ns, any_named),
+            a -> match a.name {
+              #none -> (ns.push(""), any_named),
+              lsym -> (ns.push(interner_resolve_or_empty(it, lsym)), true),
+            },
+          };
+          (ns', any_named') = step;
+        };
+        if fnms.any_named then out.set(interner_resolve_or_empty(it, aa.name), fnms.ns) else out
+      },
+      _ -> out,
+    };
+  }.out
+}
+
+/// Returns `true` iff type handle [tid] (or a union member of [tid]) names 32-bit signed `i32`.
+local ty_is_i32_ret(arena: AstArena, it: StringInterner, tid: TypeId) -> bool {
+  tids = match arena_ty(arena, tid) { #or(ms) -> ms, _ -> [tid] };
+  loop i {
+    initial .yes = false;
+    while i < tids.len && !yes;
+    hit = match arena_ty(arena, gi(tids, i, -1)) {
+      #name(segs) -> match segs[segs.len - 1] {
+        #outOfBounds -> false,
+        s -> interner_resolve_or_empty(it, s) == "i32",
+      },
+      _ -> false,
+    };
+    if hit {
+      yes' = true;
+    };
+  }.yes
+}
+
+/// Builds a [FnSig] for a `@foreign("c", c_name)` `#signature` declaration [ds].
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner owning symbols.
+/// - [struct_names]: In-scope struct names.
+/// - [aliases]: Resolved type aliases.
+/// - [alias_names]: Pre-collected alias names.
+/// - [unit_idx]: Owning unit index.
+/// - [inner_id]: Unwrapped declaration handle.
+/// - [ds]: `DeclSignature` payload.
+/// - [c_name]: External C symbol name.
+///
+/// ## Returns
+/// Populated foreign [FnSig] or fail-closed [CompileErr].
+build_foreign_sig(
+  arena: AstArena,
+  it: StringInterner,
+  struct_names: Set(Utf8String),
+  aliases: Map(Utf8String, S1Type),
+  alias_names: Set(Utf8String),
+  unit_idx: int,
+  inner_id: DeclId,
+  ds: DeclSignature,
+  c_name: Utf8String,
+) -> FnSig | CompileErr {
+  fname = interner_resolve_or_empty(it, ds.name);
+  match arena_ty(arena, ds.ty) {
+    #arrow(ta) -> {
+      ps = loop i {
+        initial .nms: [Utf8String] = [];
+        initial .pts: [S1Type] = [];
+        initial .secs: [int] = [];
+        initial .err: CompileErr | #none = #none;
+        while i < ta.params.len && match err { #none -> true, _ -> false };
+        step = match ta.params[i] {
+          #outOfBounds -> (nms, pts, secs, err),
+          ap -> match resolve_s1_type_with_names(arena, it, struct_names, aliases, alias_names, ap.ty) {
+            #unknownType(unm) -> (
+              nms,
+              pts,
+              secs,
+              err_check("unknown foreign parameter type `" ++ unm ++ "` on `" ++ fname ++ "`"),
+            ),
+            pty -> {
+              pnm = match ap.name { #none -> "_", s -> interner_resolve_or_empty(it, s) };
+              (nms.push(pnm), pts.push(pty), secs.push(0), err)
+            },
+          },
+        };
+        (nms', pts', secs', err') = step;
+      };
+      match ps.err {
+        #err(e) -> #err(e),
+        #none -> match resolve_s1_type_with_names(arena, it, struct_names, aliases, alias_names, ta.ret) {
+          #unknownType(unm) -> err_check("unknown foreign return type `" ++ unm ++ "` on `" ++ fname ++ "`"),
+          rty -> FnSig(
+            sym_idx: -1,
+            unit_idx:,
+            name: fname,
+            export_name: c_name,
+            decl_id: inner_id,
+            param_names: ps.nms,
+            param_types: ps.pts,
+            param_secret: ps.secs,
+            ret_type: rty,
+            arity: ps.nms.len,
+            is_local: ds.is_local,
+            is_cryptosafe: false,
+            init_sec_gpr: 0,
+            is_foreign: true,
+            foreign_c_name: c_name,
+            foreign_ret_i32: ty_is_i32_ret(arena, it, ta.ret),
+            is_method: false,
+          ),
+        },
+      }
+    },
+    _ -> err_check("`@foreign` signature `" ++ fname ++ "` must have arrow function type"),
+  }
+}
+
+/// Collects method parameters for `DeclMethod` [m], prepending implicit `this: #struct(recv_name)`.
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner owning symbols.
+/// - [struct_names]: In-scope struct names.
+/// - [aliases]: Resolved type aliases.
+/// - [alias_names]: Pre-collected alias names.
+/// - [recv_name]: Receiver struct type name.
+/// - [m]: `DeclMethod` node.
+///
+/// ## Returns
+/// Triple `(param_names, param_types, param_secret)` or fail-closed [CompileErr].
+collect_method_params(
+  arena: AstArena,
+  it: StringInterner,
+  struct_names: Set(Utf8String),
+  aliases: Map(Utf8String, S1Type),
+  alias_names: Set(Utf8String),
+  recv_name: Utf8String,
+  m: DeclMethod,
+) -> ([Utf8String], [S1Type], [int]) | CompileErr {
+  scan = loop i {
+    initial .nms: [Utf8String] = ["this"];
+    initial .pts: [S1Type] = [#struct(recv_name)];
+    initial .secs: [int] = [0];
+    initial .err: CompileErr | #none = #none;
+    while i < m.params.len && match err { #none -> true, _ -> false };
+    step = match m.params[i] {
+      #outOfBounds -> (nms, pts, secs, err),
+      p -> {
+        pname = interner_resolve_or_empty(it, p.name);
+        pt_res = match p.ty {
+          #none -> #int,
+          tid -> resolve_s1_type_with_names(arena, it, struct_names, aliases, alias_names, tid),
+        };
+        match pt_res {
+          #unknownType(unm) -> (nms, pts, secs, err_check("unknown method parameter type `" ++ unm ++ "`")),
+          pty -> (nms.push(pname), pts.push(pty), secs.push(0), err),
+        }
+      },
+    };
+    (nms', pts', secs', err') = step;
+  };
+  match scan.err { #none -> (scan.nms, scan.pts, scan.secs), e -> e }
+}
+
+/// Extracts `(has_default, default_atom_name)` from an optional struct field default expression [def_opt].
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner owning atom names.
+/// - [def_opt]: Optional default expression handle.
+///
+/// ## Returns
+/// Pair `(has_default, atom_name_or_empty)`.
+extract_struct_default_atom(arena: AstArena, it: StringInterner, def_opt: ExprId | #none) -> (
+  bool,
+  Utf8String,
+) = match def_opt {
+  #none -> (false, ""),
+  eid -> match arena_expr(arena, eid) {
+    #atom(sym) -> (true, interner_resolve_or_empty(it, sym)),
+    _ -> (true, ""),
+  },
+};
+
+/// Builds a [StructLayout] with resolved field types and defaults from one top-level `DeclStruct`.
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner owning symbols.
+/// - [snames]: In-scope struct names.
+/// - [aliases]: Resolved type aliases.
+/// - [anames]: Pre-collected alias names.
+/// - [st]: `DeclStruct` node.
+///
+/// ## Returns
+/// Populated [StructLayout] or fail-closed [CompileErr].
+build_struct_layout(
+  arena: AstArena,
+  it: StringInterner,
+  snames: Set(Utf8String),
+  aliases: Map(Utf8String, S1Type),
+  anames: Set(Utf8String),
+  st: DeclStruct,
+) -> StructLayout | CompileErr {
+  sname = interner_resolve_or_empty(it, st.name);
+  res = loop i {
+    initial .fields: [Utf8String] = [];
+    initial .ftys: [S1Type] = [];
+    initial .fidx: Map(Utf8String, int) = Map();
+    initial .hdefs: [bool] = [];
+    initial .datoms: [Utf8String] = [];
+    initial .err: CompileErr | #none = #none;
+    while i < st.fields.len && match err { #none -> true, _ -> false };
+    step = match st.fields[i] {
+      #outOfBounds -> (fields, ftys, fidx, hdefs, datoms, err),
+      #import(_) -> (
+        fields,
+        ftys,
+        fidx,
+        hdefs,
+        datoms,
+        err_check("struct import field not supported in stage1 `" ++ sname ++ "`"),
+      ),
+      #typed(tf) -> {
+        fname = interner_resolve_or_empty(it, tf.name);
+        if fidx.contains(fname) {
+          (
+            fields,
+            ftys,
+            fidx,
+            hdefs,
+            datoms,
+            err_check("duplicate field `" ++ fname ++ "` in struct `" ++ sname ++ "`"),
+          )
+        } else {
+          match resolve_s1_type_with_names(arena, it, snames, aliases, anames, tf.ty) {
+            #unknownType(unm) -> (
+              fields,
+              ftys,
+              fidx,
+              hdefs,
+              datoms,
+              err_check("unknown field type `" ++ unm ++ "` in struct `" ++ sname ++ "`"),
+            ),
+            ft -> {
+              (hd, da) = extract_struct_default_atom(arena, it, tf.default);
+              (
+                fields.push(fname),
+                ftys.push(ft),
+                fidx.set(fname, fields.len),
+                hdefs.push(hd),
+                datoms.push(da),
+                err,
+              )
+            },
+          }
+        }
+      },
+    };
+    (fields', ftys', fidx', hdefs', datoms', err') = step;
+  };
+  match res.err {
+    #none -> StructLayout(
+      name: sname,
+      fields: res.fields,
+      field_types: res.ftys,
+      field_index: res.fidx,
+      has_defaults: res.hdefs,
+      default_atoms: res.datoms,
+      is_local: st.is_local,
+    ),
+    e -> e,
+  }
+}
+
+/// Extracts validated parameter names, resolved [S1Type]s, `#secret` flags, and `init_sec_gpr` bitmask for a
+/// top-level `DeclFunction`.
+collect_fn_params_ext(
+  arena: AstArena,
+  it: StringInterner,
+  struct_names: Set(Utf8String),
+  aliases: Map(Utf8String, S1Type),
+  alias_names: Set(Utf8String),
+  fn_decl: DeclFunction,
+  is_cs: bool,
+) -> ([Utf8String], [S1Type], [int], int) | CompileErr {
+  scan = loop i {
+    initial .names: [Utf8String] = [];
+    initial .ptys: [S1Type] = [];
+    initial .seen: Set(Utf8String) = Set();
+    initial .raw_sec: [int] = [];
+    initial .any_explicit = false;
+    initial .err: CompileErr | #none = #none;
+    while i < fn_decl.params.len && match err { #none -> true, _ -> false };
+    step = match fn_decl.params[i] {
+      #outOfBounds -> (names, ptys, seen, raw_sec, any_explicit, err),
+      p -> {
+        pname = interner_resolve_or_empty(it, p.name);
+        if seen.contains(pname) {
+          (names, ptys, seen, raw_sec, any_explicit, err_check("duplicate parameter `" ++ pname ++ "`"))
+        } else {
+          psec = match p.ty { #none -> false, tid -> type_has_secret_facet(arena, it, tid) };
+          pt_res = match p.ty {
+            #none -> #int,
+            tid -> resolve_s1_type_with_names(arena, it, struct_names, aliases, alias_names, tid),
+          };
+          match pt_res {
+            #unknownType(unm) -> (
+              names,
+              ptys,
+              seen,
+              raw_sec,
+              any_explicit,
+              err_check("unknown parameter type `" ++ unm ++ "`"),
+            ),
+            pty -> (
+              names.push(pname),
+              ptys.push(pty),
+              seen.insert(pname),
+              raw_sec.push(if psec then 1 else 0),
+              any_explicit || psec,
+              err,
+            ),
+          }
+        }
+      },
+    };
+    (names', ptys', seen', raw_sec', any_explicit', err') = step;
+  };
+  match scan.err {
+    #none -> {
+      fin = loop i {
+        initial .secs: [int] = [];
+        initial .mask = 0;
+        while i < scan.names.len;
+        s = if scan.any_explicit then (scan.raw_sec[i] else #outOfBounds -> 0) else if is_cs then 1 else 0;
+        secs' = secs.push(s);
+        gpr = ra_sysv_gpr_arg(i);
+        if s != 0 && gpr >= 0 {
+          mask' = bitOr(mask, shl(1, gpr));
+        };
+      };
+      (scan.names, scan.ptys, fin.secs, fin.mask)
+    },
+    e -> e,
+  }
+}

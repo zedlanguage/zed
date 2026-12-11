@@ -11,11 +11,13 @@ import span.source_file.{utf8_byte_slice};
 
 import span.types.{Span, span_new, span_synthetic};
 
-import syntax.ast.{AstArena};
+import syntax.ast.{AstArena, arena_alloc_expr};
 
-import syntax.ast.expr_ops.{BinOp};
+import syntax.ast.expr_ops.{BinOp, CallArg};
 
-import syntax.token.{Token, TokenKind};
+import syntax.token.{Token, TokenKind, tok_describe};
+
+import stage1_driver.types.{CompileErr, err_parse};
 
 /// Linear cursor state over a lexed `[Token]` stream building a real `syntax.ast.AstArena`.
 ///
@@ -160,17 +162,17 @@ fp_tok_binop(k: TokenKind) -> (BinOp, int) | #none = match k {
   #ampAmp -> (#and, 2),
   #eqEq -> (#eq, 3),
   #notEq -> (#ne, 3),
-  #lt -> (#lt, 3),
-  #le -> (#le, 3),
-  #gt -> (#gt, 3),
-  #ge -> (#ge, 3),
-  #plus -> (#add, 4),
-  #minus -> (#sub, 4),
-  #plusPlus -> (#concat, 4),
-  #star -> (#mul, 5),
-  #slash -> (#div, 5),
-  #kw(#div) -> (#intDiv, 5),
-  #kw(#mod) -> (#mod, 5),
+  #lt -> (#lt, 4),
+  #le -> (#le, 4),
+  #gt -> (#gt, 4),
+  #ge -> (#ge, 4),
+  #plus -> (#add, 5),
+  #minus -> (#sub, 5),
+  #plusPlus -> (#concat, 5),
+  #star -> (#mul, 6),
+  #slash -> (#div, 6),
+  #kw(#div) -> (#intDiv, 6),
+  #kw(#mod) -> (#mod, 6),
   _ -> #none,
 };
 
@@ -271,3 +273,70 @@ fp_looks_like_bind(p: FastP) -> bool = match fp_cur(p) {
   },
   _ -> false,
 };
+
+/// Parses one simple facet or annotation argument (`#atom`, `#ident`, `#intLit`, or `#stringLit`).
+local fp_parse_simple_arg(p: FastP) -> (FastP, CallArg) | CompileErr {
+  sp = fp_span(p);
+  match fp_cur(p) {
+    #atom(sym) -> {
+      (a2, eid) = arena_alloc_expr(p.arena, #atom(sym), sp);
+      (fp_bump(p with { arena = a2 }), CallArg(label: #none, value: eid, span: sp))
+    },
+    #ident(sym) -> {
+      (a2, eid) = arena_alloc_expr(p.arena, #name(sym), sp);
+      (fp_bump(p with { arena = a2 }), CallArg(label: #none, value: eid, span: sp))
+    },
+    #intLit -> {
+      (p1, sym) = fp_intern_span(p, sp);
+      (a2, eid) = arena_alloc_expr(p1.arena, #int(sym), sp);
+      (fp_bump(p1 with { arena = a2 }), CallArg(label: #none, value: eid, span: sp))
+    },
+    #stringLit -> {
+      (p1, sym) = fp_intern_span(p, sp);
+      (a2, eid) = arena_alloc_expr(p1.arena, #string(sym), sp);
+      (fp_bump(p1 with { arena = a2 }), CallArg(label: #none, value: eid, span: sp))
+    },
+    k -> err_parse("unexpected token `" ++ tok_describe(k) ++ "` in facet/annotation argument"),
+  }
+}
+
+/// Parses a parenthesized list of simple arguments `(a1, a2, ...)` for annotations and type facets.
+///
+/// ## Params
+/// - [p]: Active [FastP] positioned at `#lParen`.
+///
+/// ## Returns
+/// Pair `(updated_parser, args)` or fail-closed [CompileErr].
+fp_parse_simple_arg_list(p: FastP) -> (FastP, [CallArg]) | CompileErr {
+  p1 = fp_bump(p);
+  st = loop {
+    initial .cur = p1;
+    initial .args: [CallArg] = [];
+    initial .err: CompileErr | #none = #none;
+    initial done = false;
+    while !done && match err { #none -> true, _ -> false };
+    match fp_cur(cur) {
+      #rParen -> {
+        cur' = fp_bump(cur);
+        done' = true;
+      },
+      #eof -> {
+        err' = err_parse("unclosed `(` in argument list");
+      },
+      _ -> {
+        ar = fp_parse_simple_arg(cur);
+        match ar {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          pair -> {
+            (p2, arg) = pair;
+            args' = args.push(arg);
+            cur' = match fp_cur(p2) { #comma -> fp_bump(p2), _ -> p2 };
+          },
+        };
+      },
+    };
+  };
+  match st.err { #none -> (st.cur, st.args), e -> e }
+}

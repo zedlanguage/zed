@@ -1,8 +1,9 @@
 //! Strictly non-recursive CFG branch-join and Form 2 block-field helpers for `if`/`else`, `match`, and
 //! `else #atom ->` lowering in `zed/selfhost/stage1_driver/`.
 //!
-//! Pure module (`PortCaps = []`). Joins scalars, tagged atoms/unions, structs/records, and `[int]` arrays
-//! uniformly across branches while enforcing branch-shape and exposed-field-set equality.
+//! Pure module (`PortCaps = []`). Joins scalars, tagged atoms/unions, scalarized & boxed structs/tuples,
+//! strings/bytes/maps/sets, and `[T]` arrays uniformly across branches while enforcing branch-shape and
+//! exposed-field-set equality.
 
 import bytes_util.{gi};
 
@@ -14,38 +15,28 @@ import syntax.ast.ids.{StmtId};
 
 import stage1_driver.ir_build.{IrBuilder, irb_emit_jmp_placeholder, irb_open_block, irb_patch_jmp_phi};
 
+import stage1_driver.lower_box.{
+  box_val_to_word,
+  coerce_and_box_word,
+  promote_to_tagged_box,
+  tuple_needs_elem_promo,
+  val_type_of,
+};
+
 import stage1_driver.lower_call.{emit_fn_return};
 
-import stage1_driver.lower_frames.{IfElseFrame, LowerRo, LowerSt, LowerVal};
+import stage1_driver.lower_frames.{Emit, IfElseFrame, LowerRo, LowerSt, LowerVal};
 
 import stage1_driver.lower_loop_util.{alloc_block_params};
 
-import stage1_driver.lower_util.{
-  flatten_lower_val,
-  lookup_loop_val,
-  lower_val_type,
-  promote_to_tagged,
-  unflatten_lower_val,
-};
+import stage1_driver.lower_util.{flatten_lower_val, lookup_loop_val, unflatten_lower_val};
 
 import stage1_driver.s1_types.{S1Type, s1_type_describe, s1_union_merge};
 
 import stage1_driver.types.{CompileErr, err_check};
 
-/// Records any dot-exposed scalar bindings of statement [sid] into the Form 2 block accumulator.
-///
-/// ## Params
-/// - [ro]: Read-only [LowerRo].
-/// - [st]: Active [LowerSt].
-/// - [sid]: Statement handle.
-/// - [exposed]: Existing Form 2 field map.
-/// - [exp_types]: Existing Form 2 field type map.
-/// - [exp_names]: Existing ordered field names.
-/// - [slots]: Existing ordered vreg slots.
-/// - [slot_types]: Existing ordered slot types.
-///
-/// ## Returns
-/// Updated 5-tuple `(exposed, exp_types, exp_names, slots, slot_types)`.
+/// Records any dot-exposed bindings of statement [sid] (boxing non-scalar values to 1 word) into the Form 2
+/// block accumulator.
 record_exposed_bind(
   ro: LowerRo,
   st: LowerSt,
@@ -55,41 +46,48 @@ record_exposed_bind(
   exp_names: [Utf8String],
   slots: [int],
   slot_types: [S1Type],
-) -> (Map(Utf8String, int), Map(Utf8String, S1Type), [Utf8String], [int], [S1Type]) {
+) -> (Emit, Map(Utf8String, int), Map(Utf8String, S1Type), [Utf8String], [int], [S1Type]) | CompileErr {
   exp_syms = arena_stmt_exposed_names(ro.arena, sid);
   res = loop k {
+    initial .cur = Emit(b: st.b, exts: st.exts);
     initial .em = exposed;
     initial .et = exp_types;
     initial .en = exp_names;
     initial .sl = slots;
     initial .stys = slot_types;
-    while k < exp_syms.len;
+    initial .err: CompileErr | #none = #none;
+    while k < exp_syms.len && match err { #none -> true, _ -> false };
     step = match exp_syms[k] {
-      #outOfBounds -> (em, et, en, sl, stys),
+      #outOfBounds -> (cur, em, et, en, sl, stys, err),
       sym -> {
         nm = interner_resolve_or_empty(ro.it, sym);
         match st.env.get(nm) {
-          #val(v, ty) -> (em.set(nm, v), et.set(nm, ty), en.push(nm), sl.push(v), stys.push(ty)),
-          _ -> (em, et, en, sl, stys),
+          #notFound -> (cur, em, et, en, sl, stys, err),
+          lv -> {
+            ty = val_type_of(lv);
+            match box_val_to_word(ro.mod_env.fns.len, cur, lv) {
+              #err(e) -> (cur, em, et, en, sl, stys, #err(e)),
+              (em1, wv) -> (
+                em1,
+                em.set(nm, wv),
+                et.set(nm, ty),
+                en.push(nm),
+                sl.push(wv),
+                stys.push(ty),
+                err,
+              ),
+            }
+          },
         }
       },
     };
-    (em', et', en', sl', stys') = step;
+    (cur', em', et', en', sl', stys', err') = step;
   };
-  (res.em, res.et, res.en, res.sl, res.stys)
+  match res.err { #none -> (res.cur, res.em, res.et, res.en, res.sl, res.stys), e -> e }
 }
 
 /// Finishes one `if`/`else` or `match` arm: emits function return when [in_tail], else emits a placeholder
 /// `IR_JMP`.
-///
-/// ## Params
-/// - [ro]: Read-only [LowerRo].
-/// - [st]: Active [LowerSt] at arm end.
-/// - [val]: Arm result [LowerVal].
-/// - [in_tail]: `true` when in tail-return position.
-///
-/// ## Returns
-/// `(updated_st, jmp_idx_or_neg1, arm_val)` or fail-closed [CompileErr].
 finish_branch_arm(ro: LowerRo, st: LowerSt, val: LowerVal, in_tail: bool) -> (LowerSt, int, LowerVal)
   | CompileErr = if st.terminated { (st, -1, #term) } else if in_tail {
   match emit_fn_return(ro, st, val) { #err(e) -> #err(e), st2 -> (st2, -1, #term) }
@@ -98,34 +96,46 @@ finish_branch_arm(ro: LowerRo, st: LowerSt, val: LowerVal, in_tail: bool) -> (Lo
   (st with { b = b2 }, jidx, val)
 };
 
-/// Unifies two branch [LowerVal] shapes, validating matching record/struct field sets.
+/// Unifies two branch [LowerVal] shapes, allowing scalar/boxed/array/agg promotion into `#tagged` unions and
+/// polymorphic container refinement (`[]`, `Map()`, `Set()`).
 local unify_branch_shapes(a: LowerVal, b: LowerVal) -> LowerVal | CompileErr = match a {
   #void -> match b { #void -> #void, _ -> err_check("branch shape mismatch: effect-only vs value") },
+  #term -> b,
+  #tagged(_, _, ta) -> match b {
+    #void -> err_check("branch shape mismatch: tagged value vs effect-only"),
+    #term -> a,
+    _ -> #tagged(0, 0, s1_union_merge(ta, val_type_of(b))),
+  },
   #val(_, ta) -> match b {
     #val(_, tb) -> #val(0, s1_union_merge(ta, tb)),
     #tagged(_, _, tb) -> #tagged(0, 0, s1_union_merge(ta, tb)),
+    #term -> a,
     _ -> err_check(
       "branch type mismatch: `"
         ++ s1_type_describe(ta)
         ++ "` vs `"
-        ++ s1_type_describe(lower_val_type(b))
-        ++ "`",
-    ),
-  },
-  #tagged(_, _, ta) -> match b {
-    #tagged(_, _, tb) -> #tagged(0, 0, s1_union_merge(ta, tb)),
-    #val(_, tb) -> #tagged(0, 0, s1_union_merge(ta, tb)),
-    _ -> err_check(
-      "branch type mismatch: `"
-        ++ s1_type_describe(ta)
-        ++ "` vs `"
-        ++ s1_type_describe(lower_val_type(b))
+        ++ s1_type_describe(val_type_of(b))
         ++ "`",
     ),
   },
   #arr(_, ea, _) -> match b {
-    #arr(_, _eb, _) -> #arr(0, ea, -1),
-    _ -> err_check("branch type mismatch: `[int]` vs `" ++ s1_type_describe(lower_val_type(b)) ++ "`"),
+    #arr(_, eb, _) -> #arr(0, s1_union_merge(ea, eb), -1),
+    #tagged(_, _, tb) -> #tagged(0, 0, s1_union_merge(#array(ea), tb)),
+    #term -> a,
+    _ -> err_check("branch type mismatch: `[..]` vs `" ++ s1_type_describe(val_type_of(b)) ++ "`"),
+  },
+  #boxed(_, ta) -> match b {
+    #boxed(_, tb) -> #boxed(0, s1_union_merge(ta, tb)),
+    #agg(agb) -> #boxed(0, s1_union_merge(ta, agb.ty)),
+    #tagged(_, _, tb) -> #tagged(0, 0, s1_union_merge(ta, tb)),
+    #term -> a,
+    _ -> err_check(
+      "branch type mismatch: `"
+        ++ s1_type_describe(ta)
+        ++ "` vs `"
+        ++ s1_type_describe(val_type_of(b))
+        ++ "`",
+    ),
   },
   #agg(aga) -> match b {
     #agg(agb) -> {
@@ -141,9 +151,11 @@ local unify_branch_shapes(a: LowerVal, b: LowerVal) -> LowerVal | CompileErr = m
         #agg(aga with { ty = s1_union_merge(aga.ty, agb.ty) })
       }
     },
-    _ -> err_check("branch shape mismatch: aggregate vs `" ++ s1_type_describe(lower_val_type(b)) ++ "`"),
+    #boxed(_, tb) -> #boxed(0, s1_union_merge(aga.ty, tb)),
+    #tagged(_, _, tb) -> #tagged(0, 0, s1_union_merge(aga.ty, tb)),
+    #term -> a,
+    _ -> err_check("branch shape mismatch: aggregate vs `" ++ s1_type_describe(val_type_of(b)) ++ "`"),
   },
-  #term -> b,
 };
 
 /// Unifies all surviving branch values [arm_vals] into one common join template.
@@ -170,34 +182,70 @@ local unify_all_arm_vals(arm_vals: [LowerVal]) -> LowerVal | CompileErr {
   match st.err { #none -> match st.acc { #none -> #void, t -> t }, e -> e }
 }
 
-/// Inserts promotion trampolines for arms that mix scalar `#val` with `#tagged` before opening `jblk`.
-local prep_arm_trampolines(b_in: IrBuilder, tmpl: LowerVal, arm_jmps: [int], arm_vals: [LowerVal]) -> (
-  IrBuilder,
-  [[int]],
-  [int],
-)
-  | CompileErr {
+/// Inserts promotion/boxing trampolines for arms that mix non-tagged with `#tagged` or `#agg` with `#boxed`.
+local prep_arm_trampolines(
+  ro: LowerRo,
+  em_in: Emit,
+  tmpl: LowerVal,
+  arm_jmps: [int],
+  arm_vals: [LowerVal],
+) -> (Emit, [[int]], [int]) | CompileErr {
   prep = loop a {
-    initial .b = b_in;
+    initial .cur = em_in;
     initial .srcs: [[int]] = [];
     initial .jmps: [int] = [];
     initial .err: CompileErr | #none = #none;
     while a < arm_jmps.len && match err { #none -> true, _ -> false };
     orig_j = gi(arm_jmps, a, -1);
     av = arm_vals[a] else #outOfBounds -> #void;
-    needs_promo = match tmpl { #tagged(_, _, _) -> match av { #val(_, _) -> true, _ -> false }, _ -> false };
-    if needs_promo {
-      tramp_blk = b.block_start.len;
-      b1 = irb_patch_jmp_phi(b, orig_j, tramp_blk, [], []);
+    needs_tag = match tmpl {
+      #tagged(_, _, _) -> match av { #tagged(_, _, _) -> false, _ -> true },
+      _ -> false,
+    };
+    needs_box = match tmpl {
+      #boxed(_, tty) -> match av {
+        #agg(_) -> true,
+        #boxed(_, aty) -> match tty {
+          #tuple(wt) -> match aty { #tuple(gt) -> tuple_needs_elem_promo(gt, wt), _ -> false },
+          _ -> false,
+        },
+        _ -> false,
+      },
+      _ -> false,
+    };
+    if needs_tag {
+      tramp_blk = cur.b.block_start.len;
+      b1 = irb_patch_jmp_phi(cur.b, orig_j, tramp_blk, [], []);
       (b2, _tb) = irb_open_block(b1);
-      match promote_to_tagged(b2, av) {
+      match promote_to_tagged_box(ro.mod_env.fns.len, Emit(b: b2, exts: cur.exts), av) {
         #err(e) -> {
           err' = #err(e);
         },
-        (b3, tv, pv, _t) -> {
-          (b4, nj) = irb_emit_jmp_placeholder(b3);
-          b' = b4;
+        (em3, tv, pv, _t) -> {
+          (b4, nj) = irb_emit_jmp_placeholder(em3.b);
+          cur' = Emit(b: b4, exts: em3.exts);
           srcs' = srcs.push([tv, pv]);
+          jmps' = jmps.push(nj);
+        },
+      };
+    } else if needs_box {
+      tramp_blk = cur.b.block_start.len;
+      b1 = irb_patch_jmp_phi(cur.b, orig_j, tramp_blk, [], []);
+      (b2, _tb) = irb_open_block(b1);
+      match coerce_and_box_word(
+        ro.mod_env.aliases,
+        ro.mod_env.fns.len,
+        Emit(b: b2, exts: cur.exts),
+        av,
+        val_type_of(tmpl),
+      ) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        (em3, wv) -> {
+          (b4, nj) = irb_emit_jmp_placeholder(em3.b);
+          cur' = Emit(b: b4, exts: em3.exts);
+          srcs' = srcs.push([wv]);
           jmps' = jmps.push(nj);
         },
       };
@@ -206,24 +254,45 @@ local prep_arm_trampolines(b_in: IrBuilder, tmpl: LowerVal, arm_jmps: [int], arm
       jmps' = jmps.push(orig_j);
     };
   };
-  match prep.err { #none -> (prep.b, prep.srcs, prep.jmps), e -> e }
+  match prep.err { #none -> (prep.cur, prep.srcs, prep.jmps), e -> e }
 }
+
+/// Patches all branch jump edges [jmps] into join block [jblk] with result + changed loop-var phi edges.
+local patch_join_edges(
+  b_in: IrBuilder,
+  loop_vars: [Utf8String],
+  base_env: Map(Utf8String, LowerVal),
+  jmps: [int],
+  srcs: [[int]],
+  arm_primeds: [Map(Utf8String, LowerVal)],
+  jblk: int,
+  phi_dsts: [int],
+  chg_lvs: [int],
+) -> IrBuilder = loop a {
+  initial .b = b_in;
+  while a < jmps.len;
+  jidx = gi(jmps, a, -1);
+  ap = arm_primeds[a] else #outOfBounds -> Map();
+  empty_ints: [int] = [];
+  base_s = srcs[a] else #outOfBounds -> empty_ints;
+  full_s = loop c {
+    initial .acc: [int] = base_s;
+    while c < chg_lvs.len;
+    lv_nm = loop_vars[gi(chg_lvs, c, 0)] else #outOfBounds -> "";
+    fvs = match lookup_loop_val(base_env, ap, lv_nm) { #none -> empty_ints, lv -> flatten_lower_val(lv) };
+    acc' = loop j {
+      initial .x: [int] = acc;
+      while j < fvs.len;
+      x' = x.push(gi(fvs, j, 0));
+    }.x;
+  }.acc;
+  b' = irb_patch_jmp_phi(b, jidx, jblk, phi_dsts, full_s);
+}.b;
 
 /// Joins 1 or more non-terminated branch arms `(arm_jmps, arm_vals, arm_primeds)` at a new join block with
 /// `IR_BLOCK_PARAM`s for both the branch result and any modified outer loop state variables.
-///
-/// ## Params
-/// - [st_in]: Active [LowerSt].
-/// - [base_env]: Lexical env before the branch.
-/// - [base_primed]: Primed loop-update map before the branch.
-/// - [merged_written]: Union of single-mutation write sets across arms.
-/// - [arm_jmps]: Placeholder `IR_JMP` indices of surviving arms.
-/// - [arm_vals]: Evaluated arm [LowerVal]s parallel to [arm_jmps].
-/// - [arm_primeds]: Per-arm primed maps parallel to [arm_jmps].
-///
-/// ## Returns
-/// Pair `(joined_st, joined_val)` or fail-closed [CompileErr].
 join_multi_arms(
+  ro: LowerRo,
   st_in: LowerSt,
   base_env: Map(Utf8String, LowerVal),
   base_primed: Map(Utf8String, LowerVal),
@@ -233,10 +302,10 @@ join_multi_arms(
   arm_primeds: [Map(Utf8String, LowerVal)],
 ) -> (LowerSt, LowerVal) | CompileErr = match unify_all_arm_vals(arm_vals) {
   #err(e) -> #err(e),
-  tmpl -> match prep_arm_trampolines(st_in.b, tmpl, arm_jmps, arm_vals) {
+  tmpl -> match prep_arm_trampolines(ro, Emit(b: st_in.b, exts: st_in.exts), tmpl, arm_jmps, arm_vals) {
     #err(e) -> #err(e),
-    (b_prep, srcs, jmps) -> {
-      (b0, jblk) = irb_open_block(b_prep);
+    (em_prep, srcs, jmps) -> {
+      (b0, jblk) = irb_open_block(em_prep.b);
       (b1, res_phis) = alloc_block_params(b0, flatten_lower_val(tmpl).len);
       (res_val, _off) = unflatten_lower_val(tmpl, res_phis, 0);
       lp = loop k {
@@ -267,32 +336,21 @@ join_multi_arms(
           chg_lvs' = chg_lvs.push(k);
         };
       };
-      b_done = loop a {
-        initial .b = lp.b;
-        while a < jmps.len;
-        jidx = gi(jmps, a, -1);
-        ap = arm_primeds[a] else #outOfBounds -> Map();
-        empty_ints: [int] = [];
-        base_s = srcs[a] else #outOfBounds -> empty_ints;
-        full_s = loop c {
-          initial .acc: [int] = base_s;
-          while c < lp.chg_lvs.len;
-          lv_nm = st_in.loop_vars[gi(lp.chg_lvs, c, 0)] else #outOfBounds -> "";
-          fvs = match lookup_loop_val(base_env, ap, lv_nm) {
-            #none -> empty_ints,
-            lv -> flatten_lower_val(lv),
-          };
-          acc' = loop j {
-            initial .x: [int] = acc;
-            while j < fvs.len;
-            x' = x.push(gi(fvs, j, 0));
-          }.x;
-        }.acc;
-        b' = irb_patch_jmp_phi(b, jidx, jblk, lp.pd, full_s);
-      }.b;
+      b_done = patch_join_edges(
+        lp.b,
+        st_in.loop_vars,
+        base_env,
+        jmps,
+        srcs,
+        arm_primeds,
+        jblk,
+        lp.pd,
+        lp.chg_lvs,
+      );
       (
         st_in with {
           b = b_done,
+          exts = em_prep.exts,
           env = base_env,
           primed = lp.pm,
           primed_written = merged_written,
@@ -305,14 +363,6 @@ join_multi_arms(
 };
 
 /// Unions two `Set(Utf8String)` write sets over active loop variable names [universe].
-///
-/// ## Params
-/// - [a]: First write set.
-/// - [b]: Second write set.
-/// - [universe]: Active loop variable names.
-///
-/// ## Returns
-/// Union of [a] and [b].
 union_str_sets(a: Set(Utf8String), b: Set(Utf8String), universe: [Utf8String]) -> Set(Utf8String) = loop k {
   initial .out = a;
   while k < universe.len;
@@ -323,16 +373,10 @@ union_str_sets(a: Set(Utf8String), b: Set(Utf8String), universe: [Utf8String]) -
 }.out;
 
 /// Merges open `then`/`else` branches at a new join block, rejecting one-armed value-returning `if`.
-///
-/// ## Params
-/// - [fr]: Saved [IfElseFrame].
-/// - [e_st]: Active [LowerSt] after `else`.
-/// - [e_jmp]: Placeholder `IR_JMP` from `else` (`-1` if terminated).
-/// - [e_val]: Evaluated [LowerVal] from `else`.
-///
-/// ## Returns
-/// Pair `(joined_st, joined_val)` or fail-closed [CompileErr].
-join_if_branches(fr: IfElseFrame, e_st: LowerSt, e_jmp: int, e_val: LowerVal) -> (LowerSt, LowerVal)
+join_if_branches(ro: LowerRo, fr: IfElseFrame, e_st: LowerSt, e_jmp: int, e_val: LowerVal) -> (
+  LowerSt,
+  LowerVal,
+)
   | CompileErr {
   if !fr.has_else && fr.t_jmp >= 0 && match fr.t_val { #void -> false, #term -> false, _ -> true } {
     err_check("one-armed `if` without `else` cannot produce a value")
@@ -346,6 +390,6 @@ join_if_branches(fr: IfElseFrame, e_st: LowerSt, e_jmp: int, e_val: LowerVal) ->
     vals2: [LowerVal] = if e_jmp >= 0 then vals1.push(ev_in) else vals1;
     pms2: [Map(Utf8String, LowerVal)] = if e_jmp >= 0 then pms1.push(e_st.primed) else pms1;
     wr2 = if e_jmp >= 0 then union_str_sets(wr1, e_st.primed_written, e_st.loop_vars) else wr1;
-    join_multi_arms(e_st, fr.base_env, fr.base_primed, wr2, jmps2, vals2, pms2)
+    join_multi_arms(ro, e_st, fr.base_env, fr.base_primed, wr2, jmps2, vals2, pms2)
   }
 }

@@ -139,15 +139,16 @@ struct CheckSummary {
   has_main: bool,
 }
 
-/// Resolved signature, static types, and `@cryptosafe` metadata for one compiled function.
+/// Resolved signature, static types, and `@cryptosafe` metadata for one compiled function, method, or
+/// `@foreign("c", ...)` declaration.
 ///
 /// ## Fields
-/// - [sym_idx]: Zero-based symbol index in `Elf64Input.fn_names`.
+/// - [sym_idx]: Zero-based symbol index in `Elf64Input.fn_names` (`-1` for `@foreign` externs).
 /// - [unit_idx]: Owning parsed unit index (`0` for single-file compilations).
-/// - [name]: Surface Zed function name.
+/// - [name]: Surface Zed function or method name.
 /// - [export_name]: Exported ELF64 symbol name (`"zed_main"` for entry `"main"`, else qualified/plain).
-/// - [decl_id]: Arena declaration handle for the unwrapped `#function` node.
-/// - [param_names]: Parameter names in declaration order.
+/// - [decl_id]: Arena declaration handle for the unwrapped `#function`/`#method`/`#signature` node.
+/// - [param_names]: Parameter names in declaration order (includes `"this"` first for methods).
 /// - [param_types]: Resolved static [S1Type] per parameter.
 /// - [param_secret]: Per-parameter `#secret` flags (`0` public, `1` secret).
 /// - [ret_type]: Resolved static return [S1Type].
@@ -155,6 +156,10 @@ struct CheckSummary {
 /// - [is_local]: `true` when marked `local` (private to owning module).
 /// - [is_cryptosafe]: `true` when `@cryptosafe` is attached to the function.
 /// - [init_sec_gpr]: 16-bit incoming SysV AMD64 GPR secret mask for `mop_verify`.
+/// - [is_foreign]: `true` for `@foreign("c", "sym")` external C declarations.
+/// - [foreign_c_name]: Target C symbol name when [is_foreign] is `true`.
+/// - [foreign_ret_i32]: `true` when the foreign C symbol returns 32-bit `i32` requiring sign extension.
+/// - [is_method]: `true` when lowered from a `#method` declaration (`Type.name`).
 struct FnSig {
   sym_idx: int,
   unit_idx: int,
@@ -169,40 +174,57 @@ struct FnSig {
   is_local: bool,
   is_cryptosafe: bool,
   init_sec_gpr: int,
+  is_foreign: bool,
+  foreign_c_name: Utf8String,
+  foreign_ret_i32: bool,
+  is_method: bool,
 }
 
-/// Scalarized field layout and static field types for one top-level `struct` definition.
+/// Scalarized or boxed field layout and static field types for one top-level `struct` definition.
 ///
 /// ## Fields
 /// - [name]: Surface struct type name.
 /// - [fields]: Ordered field names.
 /// - [field_types]: Parallel resolved [S1Type] per field.
 /// - [field_index]: `O(1)` lookup mapping each field name to its zero-based slot index.
+/// - [has_defaults]: Parallel flags indicating whether each field has a default initializer.
+/// - [default_atoms]: Parallel bare atom default names (`""` when non-atom or no default).
 /// - [is_local]: `true` when marked `local` (private to owning module).
 struct StructLayout {
   name: Utf8String,
   fields: [Utf8String],
   field_types: [S1Type],
   field_index: Map(Utf8String, int),
+  has_defaults: [bool],
+  default_atoms: [Utf8String],
   is_local: bool,
 }
 
 /// Resolved unit-level symbol tables shared across lowering of all functions in a module or linked workspace.
 ///
 /// ## Fields
-/// - [fns]: Ordered function signatures indexed by `sym_idx`.
+/// - [fns]: Ordered defined function and method signatures indexed by `sym_idx`.
 /// - [fn_by_name]: `O(1)` map from in-scope surface function name to `sym_idx`.
+/// - [foreigns]: `O(1)` map from in-scope `@foreign("c", ...)` function name to [FnSig].
+/// - [methods]: `O(1)` map from `"TypeName.methodName"` to `sym_idx`.
 /// - [structs]: Ordered struct layouts.
 /// - [struct_by_name]: `O(1)` map from in-scope struct name to index in [structs].
-/// - [consts]: `O(1)` map from in-scope constant name to folded integer value.
+/// - [consts]: `O(1)` map from in-scope integer/bool constant name to folded value.
+/// - [str_consts]: `O(1)` map from in-scope string constant name to decoded UTF-8 value.
 /// - [aliases]: `O(1)` map from in-scope `type` alias name to resolved [S1Type].
+/// - [atom_fields]: `O(1)` map from named-field atom tag to ordered payload field names.
 struct ModuleEnv {
   fns: [FnSig],
   fn_by_name: Map(Utf8String, int),
+  foreigns: Map(Utf8String, FnSig),
+  methods: Map(Utf8String, int),
   structs: [StructLayout],
   struct_by_name: Map(Utf8String, int),
   consts: Map(Utf8String, int),
+  str_consts: Map(Utf8String, Utf8String),
   aliases: Map(Utf8String, S1Type),
+  atom_fields: Map(Utf8String, [Utf8String]),
+  atom_tag_masks: Map(Utf8String, int),
 }
 
 /// Decodes one ASCII digit byte [ch] in [base] (`2`, `8`, `10`, or `16`), or `-1` if invalid.
@@ -299,6 +321,10 @@ empty_fn_sig() -> FnSig = FnSig(
   is_local: false,
   is_cryptosafe: false,
   init_sec_gpr: 0,
+  is_foreign: false,
+  foreign_c_name: "",
+  foreign_ret_i32: false,
+  is_method: false,
 );
 
 /// Safe fallback [StructLayout] used for out-of-bounds default arms.
@@ -310,5 +336,7 @@ empty_struct_layout() -> StructLayout = StructLayout(
   fields: [],
   field_types: [],
   field_index: Map(),
+  has_defaults: [],
+  default_atoms: [],
   is_local: false,
 );

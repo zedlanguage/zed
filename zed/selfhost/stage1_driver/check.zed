@@ -1,6 +1,6 @@
 //! Top-level declaration discovery, iterative constant folding, `@cryptosafe` / `#secret` taint extraction,
-//! static type resolution, struct layout indexing, and semantic signature checks for
-//! `zed/selfhost/stage1_driver/`.
+//! static type resolution, struct layout indexing, methods, `@foreign("c", ...)` signatures, and semantic
+//! signature checks for `zed/selfhost/stage1_driver/`.
 //!
 //! Pure module (`PortCaps = []`). Operates strictly in `O(D)` over parsed `syntax.ast.AstArena` declarations
 //! with zero recursion and `O(1)` map lookups.
@@ -9,40 +9,43 @@ import bytes_util.{gi};
 
 import intern.interner.{StringInterner, interner_resolve_or_empty};
 
-import ir.{ra_sysv_gpr_arg};
-
 import syntax.ast.{AstArena, arena_decl};
 
-import syntax.ast.decl_item.{DeclBind, DeclFunction, DeclStruct};
+import syntax.ast.decl_item.{DeclBind, DeclFunction, DeclMethod, DeclSignature};
 
 import syntax.ast.ids.{DeclId};
 
-import stage1_driver.const_eval.{eval_const_expr, type_has_secret_facet, unwrap_decl_annots};
+import stage1_driver.check_ext.{
+  build_foreign_sig,
+  build_struct_layout,
+  collect_fn_params_ext,
+  collect_method_params,
+  extract_atom_fields_from_ty,
+  extract_atom_tag_masks,
+};
 
-import stage1_driver.s1_types.{S1Type, resolve_s1_type};
+import stage1_driver.const_eval.{
+  eval_const_expr,
+  eval_str_const_expr,
+  extract_foreign_c_sym,
+  is_str_const_expr,
+  unwrap_decl_annots,
+};
+
+import stage1_driver.s1_type_res.{resolve_s1_type_with_names};
+
+import stage1_driver.s1_types.{S1Type};
 
 import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, StructLayout, err_check, err_parse};
 
 /// Accumulator state threaded through top-level declaration discovery in [check_unit_decls].
-///
-/// ## Fields
-/// - [fns]: Global function signature table.
-/// - [fn_by_name]: In-scope function name to symbol index map.
-/// - [pub_fns]: Public function exports of this unit (`name -> sym_idx`).
-/// - [local_names]: Names declared `local` in this unit (for private-import rejection).
-/// - [exports]: Global set of exported ELF64 symbol names to detect collisions.
-/// - [structs]: Global struct layout table.
-/// - [struct_by_name]: In-scope struct name to layout index map.
-/// - [struct_names]: Set of in-scope struct names for type resolution.
-/// - [pub_structs]: Public struct exports of this unit (`name -> struct_idx`).
-/// - [consts]: In-scope constant values.
-/// - [pub_consts]: Public constant exports of this unit.
-/// - [aliases]: In-scope type aliases.
-/// - [pub_aliases]: Public type alias exports of this unit.
 struct EnvAccum {
   fns: [FnSig],
   fn_by_name: Map(Utf8String, int),
   pub_fns: Map(Utf8String, int),
+  foreigns: Map(Utf8String, FnSig),
+  methods: Map(Utf8String, int),
+  pub_methods: Map(Utf8String, int),
   local_names: Set(Utf8String),
   exports: Set(Utf8String),
   structs: [StructLayout],
@@ -51,132 +54,14 @@ struct EnvAccum {
   pub_structs: Map(Utf8String, int),
   consts: Map(Utf8String, int),
   pub_consts: Map(Utf8String, int),
+  str_consts: Map(Utf8String, Utf8String),
+  pub_str_consts: Map(Utf8String, Utf8String),
   aliases: Map(Utf8String, S1Type),
   pub_aliases: Map(Utf8String, S1Type),
-}
-
-/// Extracts validated parameter names, resolved [S1Type]s, `#secret` flags, and `init_sec_gpr` bitmask.
-local collect_fn_params(
-  arena: AstArena,
-  it: StringInterner,
-  acc: EnvAccum,
-  fn_decl: DeclFunction,
-  is_cs: bool,
-) -> ([Utf8String], [S1Type], [int], int) | CompileErr {
-  scan = loop i {
-    initial .names: [Utf8String] = [];
-    initial .ptys: [S1Type] = [];
-    initial .seen: Set(Utf8String) = Set();
-    initial .raw_sec: [int] = [];
-    initial .any_explicit = false;
-    initial .err: CompileErr | #none = #none;
-    while i < fn_decl.params.len && match err { #none -> true, _ -> false };
-    step = match fn_decl.params[i] {
-      #outOfBounds -> (names, ptys, seen, raw_sec, any_explicit, err),
-      p -> {
-        pname = interner_resolve_or_empty(it, p.name);
-        if seen.contains(pname) {
-          (names, ptys, seen, raw_sec, any_explicit, err_check("duplicate parameter `" ++ pname ++ "`"))
-        } else {
-          psec = match p.ty { #none -> false, tid -> type_has_secret_facet(arena, it, tid) };
-          pt_res = match p.ty {
-            #none -> #int,
-            tid -> resolve_s1_type(arena, it, acc.struct_names, acc.aliases, tid),
-          };
-          match pt_res {
-            #unknownType(unm) -> (
-              names,
-              ptys,
-              seen,
-              raw_sec,
-              any_explicit,
-              err_check("unknown parameter type `" ++ unm ++ "`"),
-            ),
-            pty -> (
-              names.push(pname),
-              ptys.push(pty),
-              seen.insert(pname),
-              raw_sec.push(if psec then 1 else 0),
-              any_explicit || psec,
-              err,
-            ),
-          }
-        }
-      },
-    };
-    (names', ptys', seen', raw_sec', any_explicit', err') = step;
-  };
-  match scan.err {
-    #none -> {
-      fin = loop i {
-        initial .secs: [int] = [];
-        initial .mask = 0;
-        while i < scan.names.len;
-        s = if scan.any_explicit then (scan.raw_sec[i] else #outOfBounds -> 0) else if is_cs then 1 else 0;
-        secs' = secs.push(s);
-        gpr = ra_sysv_gpr_arg(i);
-        if s != 0 && gpr >= 0 {
-          mask' = bitOr(mask, shl(1, gpr));
-        };
-      };
-      (scan.names, scan.ptys, fin.secs, fin.mask)
-    },
-    e -> e,
-  }
-}
-
-/// Builds a [StructLayout] with resolved field types from one top-level `DeclStruct`.
-local build_struct_layout(
-  arena: AstArena,
-  it: StringInterner,
-  snames: Set(Utf8String),
-  aliases: Map(Utf8String, S1Type),
-  st: DeclStruct,
-) -> StructLayout | CompileErr {
-  sname = interner_resolve_or_empty(it, st.name);
-  res = loop i {
-    initial .fields: [Utf8String] = [];
-    initial .ftys: [S1Type] = [];
-    initial .fidx: Map(Utf8String, int) = Map();
-    initial .err: CompileErr | #none = #none;
-    while i < st.fields.len && match err { #none -> true, _ -> false };
-    step = match st.fields[i] {
-      #outOfBounds -> (fields, ftys, fidx, err),
-      #import(_) -> (
-        fields,
-        ftys,
-        fidx,
-        err_check("struct import field not supported in stage1 `" ++ sname ++ "`"),
-      ),
-      #typed(tf) -> {
-        fname = interner_resolve_or_empty(it, tf.name);
-        if fidx.contains(fname) {
-          (fields, ftys, fidx, err_check("duplicate field `" ++ fname ++ "` in struct `" ++ sname ++ "`"))
-        } else {
-          match resolve_s1_type(arena, it, snames, aliases, tf.ty) {
-            #unknownType(unm) -> (
-              fields,
-              ftys,
-              fidx,
-              err_check("unknown field type `" ++ unm ++ "` in struct `" ++ sname ++ "`"),
-            ),
-            ft -> (fields.push(fname), ftys.push(ft), fidx.set(fname, fields.len), err),
-          }
-        }
-      },
-    };
-    (fields', ftys', fidx', err') = step;
-  };
-  match res.err {
-    #none -> StructLayout(
-      name: sname,
-      fields: res.fields,
-      field_types: res.ftys,
-      field_index: res.fidx,
-      is_local: st.is_local,
-    ),
-    e -> e,
-  }
+  alias_names: Set(Utf8String),
+  atom_fields: Map(Utf8String, [Utf8String]),
+  pub_atom_fields: Map(Utf8String, [Utf8String]),
+  atom_tag_masks: Map(Utf8String, int),
 }
 
 /// Registers one top-level `DeclFunction` [f] into [acc].
@@ -200,11 +85,19 @@ local register_fn_decl(
   } else if acc.exports.contains(exp) { err_check("duplicate exported symbol `" ++ exp ++ "`") } else {
     ret_res = match f.ret_ty {
       #none -> #int,
-      tid -> resolve_s1_type(arena, it, acc.struct_names, acc.aliases, tid),
+      tid -> resolve_s1_type_with_names(arena, it, acc.struct_names, acc.aliases, acc.alias_names, tid),
     };
     match ret_res {
       #unknownType(unm) -> err_check("unknown return type `" ++ unm ++ "` on `" ++ fname ++ "`"),
-      rty -> match collect_fn_params(arena, it, acc, f, is_cs) {
+      rty -> match collect_fn_params_ext(
+        arena,
+        it,
+        acc.struct_names,
+        acc.aliases,
+        acc.alias_names,
+        f,
+        is_cs,
+      ) {
         #err(e) -> #err(e),
         (pnames, ptys, psecs, smask) -> {
           idx = acc.fns.len;
@@ -222,6 +115,10 @@ local register_fn_decl(
             is_local: f.is_local,
             is_cryptosafe: is_cs,
             init_sec_gpr: smask,
+            is_foreign: false,
+            foreign_c_name: "",
+            foreign_ret_i32: false,
+            is_method: false,
           );
           acc with {
             fns = acc.fns.push(sig),
@@ -236,7 +133,88 @@ local register_fn_decl(
   }
 }
 
-/// Registers one top-level `DeclBind` constant into [acc].
+/// Registers one top-level `DeclMethod` (`Type.name`) into [acc].
+local register_method_decl(
+  arena: AstArena,
+  it: StringInterner,
+  acc: EnvAccum,
+  unit_idx: int,
+  unit_prefix: Utf8String,
+  inner_id: DeclId,
+  m: DeclMethod,
+) -> EnvAccum | CompileErr {
+  rname = interner_resolve_or_empty(it, m.receiver);
+  mname = interner_resolve_or_empty(it, m.name);
+  key = rname ++ "." ++ mname;
+  exp = (if unit_prefix == "" then "" else unit_prefix ++ "__") ++ rname ++ "__" ++ mname;
+  ret_res = match m.ret_ty {
+    #none -> #int,
+    tid -> resolve_s1_type_with_names(arena, it, acc.struct_names, acc.aliases, acc.alias_names, tid),
+  };
+  match ret_res {
+    #unknownType(unm) -> err_check("unknown method return type `" ++ unm ++ "` on `" ++ key ++ "`"),
+    rty -> match collect_method_params(arena, it, acc.struct_names, acc.aliases, acc.alias_names, rname, m) {
+      #err(e) -> #err(e),
+      (pnames, ptys, psecs) -> {
+        idx = acc.fns.len;
+        sig = FnSig(
+          sym_idx: idx,
+          unit_idx:,
+          name: key,
+          export_name: exp,
+          decl_id: inner_id,
+          param_names: pnames,
+          param_types: ptys,
+          param_secret: psecs,
+          ret_type: rty,
+          arity: pnames.len,
+          is_local: m.is_local,
+          is_cryptosafe: false,
+          init_sec_gpr: 0,
+          is_foreign: false,
+          foreign_c_name: "",
+          foreign_ret_i32: false,
+          is_method: true,
+        );
+        acc with {
+          fns = acc.fns.push(sig),
+          methods = acc.methods.set(key, idx),
+          pub_methods = if m.is_local then acc.pub_methods else acc.pub_methods.set(key, idx),
+          exports = acc.exports.insert(exp),
+        }
+      },
+    },
+  }
+}
+
+/// Registers one top-level `DeclSignature` (`@foreign("c", ...)`) into [acc].
+local register_sig_decl(
+  arena: AstArena,
+  it: StringInterner,
+  acc: EnvAccum,
+  unit_idx: int,
+  raw_id: DeclId,
+  inner_id: DeclId,
+  ds: DeclSignature,
+) -> EnvAccum | CompileErr = match extract_foreign_c_sym(arena, it, raw_id) {
+  #none -> err_check("unsupported non-foreign signature declaration in stage1"),
+  c_sym -> match build_foreign_sig(
+    arena,
+    it,
+    acc.struct_names,
+    acc.aliases,
+    acc.alias_names,
+    unit_idx,
+    inner_id,
+    ds,
+    c_sym,
+  ) {
+    #err(e) -> #err(e),
+    sig -> acc with { foreigns = acc.foreigns.set(sig.name, sig) },
+  },
+};
+
+/// Registers one top-level `DeclBind` integer or string constant into [acc].
 local register_const_decl(arena: AstArena, it: StringInterner, acc: EnvAccum, db: DeclBind) -> EnvAccum
   | CompileErr = if db.targets.len != 1 { err_check("stage1 top-level binding must have one target") } else {
   match db.targets[0] {
@@ -244,8 +222,20 @@ local register_const_decl(arena: AstArena, it: StringInterner, acc: EnvAccum, db
     #wild -> acc,
     #name(sym) -> {
       nm = interner_resolve_or_empty(it, sym);
-      if acc.consts.contains(nm) || acc.fn_by_name.contains(nm) || acc.struct_by_name.contains(nm) {
+      if acc.consts.contains(nm)
+        || acc.str_consts.contains(nm)
+        || acc.fn_by_name.contains(nm)
+        || acc.struct_by_name.contains(nm) {
         err_check("duplicate top-level constant `" ++ nm ++ "`")
+      } else if is_str_const_expr(arena, it, acc.str_consts, db.value) {
+        match eval_str_const_expr(arena, it, acc.str_consts, db.value) {
+          #err(e) -> #err(e),
+          sv -> acc with {
+            str_consts = acc.str_consts.set(nm, sv),
+            pub_str_consts = if db.is_local then acc.pub_str_consts else acc.pub_str_consts.set(nm, sv),
+            local_names = if db.is_local then acc.local_names.insert(nm) else acc.local_names,
+          },
+        }
       } else {
         match eval_const_expr(arena, it, acc.consts, db.value) {
           #err(e) -> #err(e),
@@ -260,25 +250,24 @@ local register_const_decl(arena: AstArena, it: StringInterner, acc: EnvAccum, db
   }
 };
 
-/// Pass 1 over [top_decls]: registers all `struct` layouts and `type` aliases before checking functions.
-local pass1_types_and_structs(
-  arena: AstArena,
-  it: StringInterner,
-  init_acc: EnvAccum,
-  top_decls: [DeclId],
-) -> EnvAccum | CompileErr {
-  // First pre-collect all local struct names so struct fields and aliases can refer to them in any order.
-  pre_names = loop i {
+/// Pass 1a over [top_decls]: pre-collects struct/alias names and resolves all `#typeAlias` declarations.
+local pass1_aliases(arena: AstArena, it: StringInterner, init_acc: EnvAccum, top_decls: [DeclId]) -> EnvAccum
+  | CompileErr {
+  pre = loop i {
     initial .sn = init_acc.struct_names;
+    initial .an = init_acc.alias_names;
     while i < top_decls.len;
     (inner_id, _cs) = unwrap_decl_annots(arena, it, gi(top_decls, i, -1));
-    sn' = match arena_decl(arena, inner_id) {
-      #struct(sd) -> sn.insert(interner_resolve_or_empty(it, sd.name)),
-      _ -> sn,
+    (sn2, an2) = match arena_decl(arena, inner_id) {
+      #struct(sd) -> (sn.insert(interner_resolve_or_empty(it, sd.name)), an),
+      #typeAlias(ta) -> (sn, an.insert(interner_resolve_or_empty(it, ta.name))),
+      _ -> (sn, an),
     };
-  }.sn;
-  st = loop i {
-    initial .acc = init_acc with { struct_names = pre_names };
+    sn' = sn2;
+    an' = an2;
+  };
+  al_st = loop i {
+    initial .acc = init_acc with { struct_names = pre.sn, alias_names = pre.an };
     initial .err: CompileErr | #none = #none;
     while i < top_decls.len && match err { #none -> true, _ -> false };
     (inner_id, _cs) = unwrap_decl_annots(arena, it, gi(top_decls, i, -1));
@@ -286,59 +275,89 @@ local pass1_types_and_structs(
       #typeAlias(ta) -> {
         tnm = interner_resolve_or_empty(it, ta.name);
         if acc.aliases.contains(tnm) { (acc, err_check("duplicate type alias `" ++ tnm ++ "`")) } else {
-          match resolve_s1_type(arena, it, acc.struct_names, acc.aliases, ta.ty) {
+          match resolve_s1_type_with_names(arena, it, acc.struct_names, acc.aliases, acc.alias_names, ta.ty) {
             #unknownType(unm) -> (
               acc,
               err_check("unknown type `" ++ unm ++ "` in type alias `" ++ tnm ++ "`"),
             ),
-            rty -> (
-              acc with {
-                aliases = acc.aliases.set(tnm, rty),
-                pub_aliases = if ta.is_local then acc.pub_aliases else acc.pub_aliases.set(tnm, rty),
-                local_names = if ta.is_local then acc.local_names.insert(tnm) else acc.local_names,
-              },
-              err,
-            ),
+            rty -> {
+              af2 = extract_atom_fields_from_ty(arena, it, ta.ty, acc.atom_fields);
+              paf2 = if ta.is_local then acc.pub_atom_fields else extract_atom_fields_from_ty(
+                arena,
+                it,
+                ta.ty,
+                acc.pub_atom_fields,
+              );
+              (
+                acc with {
+                  aliases = acc.aliases.set(tnm, rty),
+                  pub_aliases = if ta.is_local then acc.pub_aliases else acc.pub_aliases.set(tnm, rty),
+                  local_names = if ta.is_local then acc.local_names.insert(tnm) else acc.local_names,
+                  atom_fields = af2,
+                  pub_atom_fields = paf2,
+                  atom_tag_masks = extract_atom_tag_masks(rty, acc.atom_tag_masks),
+                },
+                err,
+              )
+            },
           }
         }
-      },
-      #struct(sd) -> match build_struct_layout(arena, it, acc.struct_names, acc.aliases, sd) {
-        #err(e) -> (acc, #err(e)),
-        sl -> if acc.struct_by_name.contains(sl.name) {
-          (acc, err_check("duplicate struct `" ++ sl.name ++ "`"))
-        } else {
-          sidx = acc.structs.len;
-          (
-            acc with {
-              structs = acc.structs.push(sl),
-              struct_by_name = acc.struct_by_name.set(sl.name, sidx),
-              pub_structs = if sl.is_local then acc.pub_structs else acc.pub_structs.set(sl.name, sidx),
-              local_names = if sl.is_local then acc.local_names.insert(sl.name) else acc.local_names,
-            },
-            err,
-          )
-        },
       },
       _ -> (acc, err),
     };
     (acc', err') = step;
   };
-  match st.err { #none -> st.acc, e -> e }
+  match al_st.err { #none -> al_st.acc, e -> e }
 }
 
+/// Pass 1b over [top_decls]: resolves all `#struct` layouts after aliases are populated.
+local pass1_types_and_structs(
+  arena: AstArena,
+  it: StringInterner,
+  init_acc: EnvAccum,
+  top_decls: [DeclId],
+) -> EnvAccum | CompileErr = match pass1_aliases(arena, it, init_acc, top_decls) {
+  #err(e) -> #err(e),
+  acc0 -> {
+    st = loop i {
+      initial .acc = acc0;
+      initial .err: CompileErr | #none = #none;
+      while i < top_decls.len && match err { #none -> true, _ -> false };
+      (inner_id, _cs) = unwrap_decl_annots(arena, it, gi(top_decls, i, -1));
+      step = match arena_decl(arena, inner_id) {
+        #struct(sd) -> match build_struct_layout(
+          arena,
+          it,
+          acc.struct_names,
+          acc.aliases,
+          acc.alias_names,
+          sd,
+        ) {
+          #err(e) -> (acc, #err(e)),
+          sl -> if acc.struct_by_name.contains(sl.name) {
+            (acc, err_check("duplicate struct `" ++ sl.name ++ "`"))
+          } else {
+            sidx = acc.structs.len;
+            (
+              acc with {
+                structs = acc.structs.push(sl),
+                struct_by_name = acc.struct_by_name.set(sl.name, sidx),
+                pub_structs = if sl.is_local then acc.pub_structs else acc.pub_structs.set(sl.name, sidx),
+                local_names = if sl.is_local then acc.local_names.insert(sl.name) else acc.local_names,
+              },
+              err,
+            )
+          },
+        },
+        _ -> (acc, err),
+      };
+      (acc', err') = step;
+    };
+    match st.err { #none -> st.acc, e -> e }
+  },
+};
+
 /// Checks all top-level declarations [top_decls] for one compilation unit into [init_acc] in `O(D)`.
-///
-/// ## Params
-/// - [arena]: Parsed `AstArena`.
-/// - [it]: Interner owning all AST symbols.
-/// - [top_decls]: Top-level declaration handles in source order.
-/// - [unit_idx]: Unit index in `WorkspaceEnv`.
-/// - [unit_prefix]: Sanitized unit symbol prefix for non-entry units.
-/// - [is_entry]: `true` when checking the entry compilation unit.
-/// - [init_acc]: Pre-seeded [EnvAccum] containing imported symbols and prior units' tables.
-///
-/// ## Returns
-/// Updated [EnvAccum] or fail-closed [CompileErr].
 check_unit_decls(
   arena: AstArena,
   it: StringInterner,
@@ -354,11 +373,14 @@ check_unit_decls(
       initial .acc = acc1;
       initial .err: CompileErr | #none = #none;
       while i < top_decls.len && match err { #none -> true, _ -> false };
-      (inner_id, is_cs) = unwrap_decl_annots(arena, it, gi(top_decls, i, -1));
+      raw_id = gi(top_decls, i, -1);
+      (inner_id, is_cs) = unwrap_decl_annots(arena, it, raw_id);
       step = match arena_decl(arena, inner_id) {
         #none -> err_check("invalid declaration handle"),
         #error -> err_parse("malformed top-level declaration"),
         #function(f) -> register_fn_decl(arena, it, acc, unit_idx, unit_prefix, is_entry, inner_id, f, is_cs),
+        #method(m) -> register_method_decl(arena, it, acc, unit_idx, unit_prefix, inner_id, m),
+        #signature(ds) -> register_sig_decl(arena, it, acc, unit_idx, raw_id, inner_id, ds),
         #bind(db) -> register_const_decl(arena, it, acc, db),
         #struct(_) -> acc,
         #typeAlias(_) -> acc,
@@ -381,19 +403,14 @@ check_unit_decls(
 
 /// Scans all top-level declarations [top_decls] of a single module and constructs a validated [ModuleEnv] in
 /// `O(D)`.
-///
-/// ## Params
-/// - [arena]: Parsed `AstArena`.
-/// - [it]: Interner owning all AST symbols.
-/// - [top_decls]: Top-level declaration handles in source order.
-///
-/// ## Returns
-/// Populated [ModuleEnv] or fail-closed [CompileErr].
 build_module_env(arena: AstArena, it: StringInterner, top_decls: [DeclId]) -> ModuleEnv | CompileErr {
   init_acc = EnvAccum(
     fns: [],
     fn_by_name: Map(),
     pub_fns: Map(),
+    foreigns: Map(),
+    methods: Map(),
+    pub_methods: Map(),
     local_names: Set(),
     exports: Set(),
     structs: [],
@@ -402,8 +419,14 @@ build_module_env(arena: AstArena, it: StringInterner, top_decls: [DeclId]) -> Mo
     pub_structs: Map(),
     consts: Map(),
     pub_consts: Map(),
+    str_consts: Map(),
+    pub_str_consts: Map(),
     aliases: Map(),
     pub_aliases: Map(),
+    alias_names: Set(),
+    atom_fields: Map(),
+    pub_atom_fields: Map(),
+    atom_tag_masks: Map(),
   );
   match check_unit_decls(arena, it, top_decls, 0, "", true, init_acc) {
     #err(e) -> #err(e),
@@ -411,10 +434,15 @@ build_module_env(arena: AstArena, it: StringInterner, top_decls: [DeclId]) -> Mo
       ModuleEnv(
         fns: acc.fns,
         fn_by_name: acc.fn_by_name,
+        foreigns: acc.foreigns,
+        methods: acc.methods,
         structs: acc.structs,
         struct_by_name: acc.struct_by_name,
         consts: acc.consts,
+        str_consts: acc.str_consts,
         aliases: acc.aliases,
+        atom_fields: acc.atom_fields,
+        atom_tag_masks: acc.atom_tag_masks,
       )
     },
   }

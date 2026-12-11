@@ -57,6 +57,10 @@ local step_pat_start(pm: PatMach) -> PatMach | CompileErr {
       (p1, sym) = fp_intern_span(p, sp);
       emit_pat(pm with { p = fp_bump(p1) }, #int(PatInt(neg: false, text: sym)), sp)
     },
+    #stringLit -> {
+      (p1, sym) = fp_intern_span(p, sp);
+      emit_pat(pm with { p = fp_bump(p1) }, #string(sym), sp)
+    },
     #minus -> {
       p1 = fp_bump(p);
       match fp_cur(p1) {
@@ -241,8 +245,9 @@ local step_else_arm_body(m: PMach, sp: Span, base: ExprId, arms: [ElseArm], pid:
     match fp_cur(m.p) {
       #kw(#else) -> {
         p1 = fp_bump(m.p);
-        match fp_cur(p1) {
-          #atom(_) -> match fp_parse_pat(p1) {
+        is_else_arm = match fp_cur(p1) { #atom(_) -> true, #underscore -> true, _ -> false };
+        if is_else_arm {
+          match fp_parse_pat(p1) {
             #err(e) -> #err(e),
             (p2, pid2) -> match fp_cur(p2) {
               #arrow -> m with {
@@ -254,12 +259,13 @@ local step_else_arm_body(m: PMach, sp: Span, base: ExprId, arms: [ElseArm], pid:
               },
               k -> err_parse("expected `->` after `else` atom pattern, found `" ++ tok_describe(k) ++ "`"),
             },
-          },
-          _ -> emit_expr(
+          }
+        } else {
+          emit_expr(
             m with { exprs = es },
             #else(ExprElse(expr: base, arms: arms2)),
             fp_merge(sp, fp_span(m.p)),
-          ),
+          )
         }
       },
       _ -> emit_expr(

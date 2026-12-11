@@ -20,20 +20,23 @@ import pipeline.{compile_and_verify_fn};
 
 import stage1_driver.classify.{bench_o1_classify_probe};
 
-import stage1_driver.lower_expr.{lower_fn_to_ir_with_exts};
+import stage1_driver.lower_expr.{lower_fn_to_ir_full};
 
 import stage1_driver.lower_frames.{ExtPool, ext_pool_new};
 
 import stage1_driver.mod_graph.{WorkspaceEnv, build_workspace_env};
 
+import stage1_driver.rodata.{RodataPool, rodata_pool_new};
+
 import stage1_driver.types.{CheckSummary, CompileErr, FnSig, empty_fn_sig, err_backend, err_crypto};
 
 /// Lowers every function across all topologically ordered modules in [ws] to Low-ZIR `IrFunc` values,
-/// threading the lazy external runtime symbol table [ExtPool].
-local lower_workspace_fns(ws: WorkspaceEnv) -> ([IrFunc], ExtPool) | CompileErr {
+/// threading the lazy external runtime symbol table [ExtPool] and `.rodata` string pool [RodataPool].
+local lower_workspace_fns(ws: WorkspaceEnv) -> ([IrFunc], ExtPool, RodataPool) | CompileErr {
   st = loop i {
     initial .irs: [IrFunc] = [];
     initial .exts = ext_pool_new();
+    initial .rd = rodata_pool_new();
     initial .err: CompileErr | #none = #none;
     while i < ws.fns.len && match err { #none -> true, _ -> false };
     sig = ws.fns[i] else #outOfBounds -> empty_fn_sig();
@@ -41,18 +44,19 @@ local lower_workspace_fns(ws: WorkspaceEnv) -> ([IrFunc], ExtPool) | CompileErr 
       #outOfBounds -> {
         err' = err_backend("missing parsed unit for function `" ++ sig.name ++ "`");
       },
-      unit -> match lower_fn_to_ir_with_exts(unit.arena, unit.it, unit.scope, sig, exts) {
+      unit -> match lower_fn_to_ir_full(unit.arena, unit.it, unit.scope, sig, exts, rd) {
         #err(e) -> {
-          err' = #err(e);
+          err' = #err(e with { msg = "[" ++ unit.name ++ "::" ++ sig.name ++ "] " ++ e.msg });
         },
-        (irf, ex2) -> {
+        (irf, ex2, rd2) -> {
           irs' = irs.push(irf);
           exts' = ex2;
+          rd' = rd2;
         },
       },
     };
   };
-  match st.err { #none -> (st.irs, st.exts), e -> e }
+  match st.err { #none -> (st.irs, st.exts, st.rd), e -> e }
 }
 
 /// Compiles and independently verifies one lowered `IrFunc` via `x64_full`'s `compile_and_verify_fn`.
@@ -102,7 +106,8 @@ local validate_composed_relocs(comp: ComposedText, total_global_syms: int) -> bo
 }.ok;
 
 /// Compiles all lowered `IrFunc`s in [irs], composes them, validates relocations, and emits one ELF64 `.o`.
-local emit_units_elf64(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [int[0..=255]] | CompileErr {
+local emit_units_elf64(fns: [FnSig], irs: [IrFunc], exts: ExtPool, rd: RodataPool) -> [int[0..=255]]
+  | CompileErr {
   compiled = loop i {
     initial .units: [UnitImage] = [];
     initial .names: [Utf8String] = [];
@@ -133,7 +138,7 @@ local emit_units_elf64(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [int[0..=2
       } else {
         inp = Elf64Input(
           code: comp.code,
-          rodata: [],
+          rodata: rd.bytes,
           fn_offs: comp.fn_offs,
           fn_lens: comp.fn_lens,
           fn_names: compiled.names,
@@ -171,7 +176,7 @@ compile_workspace_to_elf64_obj(sources: Map(Utf8String, Utf8String), entry_name:
   #err(e) -> #err(e),
   ws -> match lower_workspace_fns(ws) {
     #err(e) -> #err(e),
-    (irs, exts) -> emit_units_elf64(ws.fns, irs, exts),
+    (irs, exts, rd) -> emit_units_elf64(ws.fns, irs, exts, rd),
   },
 };
 
@@ -189,7 +194,7 @@ check_workspace(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) ->
   #err(e) -> #err(e),
   ws -> match lower_workspace_fns(ws) {
     #err(e) -> #err(e),
-    (irs, _exts) -> {
+    (irs, _exts, _rd) -> {
       val_st = loop i {
         initial .blks = 0;
         initial .insts = 0;

@@ -139,7 +139,56 @@ local alloc_c_bytes(bytes: [int[0..=255]]) -> i64 {
   }
 }
 
-/// Reads a UTF-8 `.zed` file at [path] via C11 `fopen`/`fgetc`/`fclose` for multi-module loop loading.
+/// Returns `true` iff file [path] exists via `port(Fs)` (`fileExists`) or C `fopen` probe.
+local file_exists_c(path: Utf8String) -> bool {
+  if !path_is_c_safe(path) { false } else {
+    pbuf = alloc_c_string(path);
+    if pbuf == 0 { false } else {
+      mbuf = alloc_c_string("rb");
+      if mbuf == 0 {
+        _ = c_free(pbuf) else #lost -> ();
+        false
+      } else {
+        fp = c_fopen(pbuf, mbuf) else #lost -> 0;
+        _ = c_free(mbuf) else #lost -> ();
+        _ = c_free(pbuf) else #lost -> ();
+        if fp == 0 { false } else {
+          _ = c_fclose(fp) else #lost -> -1;
+          true
+        }
+      }
+    }
+  }
+}
+
+/// Walks ancestor directories of [start_dir] looking for `zed.manifest` to locate the workspace root and
+/// compute the dotted module name (e.g. `stage1_driver.main`) relative to it.
+local find_workspace_root_and_mod(start_dir: Utf8String, stem: Utf8String) -> (Utf8String, Utf8String) {
+  st = loop {
+    initial .cur_dir = start_dir;
+    initial .cur_mod = stem;
+    initial .found = false;
+    initial done = false;
+    while !done && !found;
+    manifest = join_dir_rel(cur_dir, "zed.manifest");
+    if file_exists_c(manifest) {
+      found' = true;
+    } else if cur_dir == "" || cur_dir == "/" {
+      done' = true;
+    } else {
+      (par_dir, leaf_dir) = split_path_dir_stem(cur_dir);
+      if leaf_dir == "" || par_dir == cur_dir {
+        done' = true;
+      } else {
+        cur_dir' = par_dir;
+        cur_mod' = leaf_dir ++ "." ++ cur_mod;
+      };
+    };
+  };
+  if st.found then (st.cur_dir, st.cur_mod) else (start_dir, stem)
+}
+
+/// Reads a UTF-8 `.zed` file at [path] in linear `O(N)` time via balanced chunked `Bytes` accumulation.
 local read_file_c_utf8(path: Utf8String) -> Utf8String | #ioErr(Utf8String) {
   if !path_is_c_safe(path) { #ioErr("invalid input path") } else {
     pbuf = alloc_c_string(path);
@@ -153,18 +202,51 @@ local read_file_c_utf8(path: Utf8String) -> Utf8String | #ioErr(Utf8String) {
         _ = c_free(mbuf) else #lost -> ();
         _ = c_free(pbuf) else #lost -> ();
         if fp == 0 { #ioErr("file not found: " ++ path) } else {
-          raw = loop {
-            initial .bs = Bytes();
+          // Accumulate into small 128-byte chunks then balance-join in O(N log N) (never O(N^2)!).
+          chunks = loop {
+            initial .out: [Bytes] = [];
+            initial .cur = Bytes();
             initial done = false;
             while !done;
             ch = c_fgetc(fp) else #lost -> -1;
             if ch >= 0 && ch <= 255 {
-              bs' = bs ++ Bytes(ch);
+              c2 = cur ++ Bytes(ch);
+              if c2.len >= 128 {
+                out' = out.push(c2);
+                cur' = Bytes();
+              } else {
+                cur' = c2;
+              };
             } else {
+              if cur.len > 0 {
+                out' = out.push(cur);
+              };
               done' = true;
             };
-          }.bs;
+          }.out;
           _ = c_fclose(fp) else #lost -> -1;
+          raw = if chunks.len == 0 { Bytes() } else {
+            fin = loop {
+              initial .cs = chunks;
+              while cs.len > 1;
+              nxt = loop {
+                initial i = 0;
+                initial .acc: [Bytes] = [];
+                while i < cs.len;
+                a = cs[i] else #outOfBounds -> Bytes();
+                if i + 1 < cs.len {
+                  b = cs[i + 1] else #outOfBounds -> Bytes();
+                  acc' = acc.push(a ++ b);
+                  i' = i + 2;
+                } else {
+                  acc' = acc.push(a);
+                  i' = i + 1;
+                };
+              }.acc;
+              cs' = nxt;
+            }.cs;
+            fin[0] else #outOfBounds -> Bytes()
+          };
           match str_from_bytes(raw) {
             #badEncoding -> #ioErr("invalid UTF-8 in source file: " ++ path),
             s -> s,
@@ -177,13 +259,14 @@ local read_file_c_utf8(path: Utf8String) -> Utf8String | #ioErr(Utf8String) {
 
 /// Enqueues unvisited imported modules from parsed [text] onto `(q_mods, q_paths)` purely.
 local enqueue_parsed_imports(
+  mname: Utf8String,
   text: Utf8String,
   base_dir: Utf8String,
   srcs: Map(Utf8String, Utf8String),
   q_mods: [Utf8String],
   q_paths: [Utf8String],
 ) -> ([Utf8String], [Utf8String], CompileErr | #none) = match parse_stage1_module(text) {
-  #err(e) -> (q_mods, q_paths, #err(e)),
+  #err(e) -> (q_mods, q_paths, #err(e with { msg = "[" ++ mname ++ "] " ++ e.msg })),
   (it, arena, decls) -> {
     imps = extract_imports(arena, it, decls);
     enq = loop k {
@@ -212,7 +295,8 @@ local enqueue_parsed_imports(
 /// ## Returns
 /// [DiskWorkspace] on success, or `#ioErr` / [CompileErr] fail-closed.
 load_workspace_from_disk(entry_path: Utf8String) -> DiskWorkspace | #ioErr(Utf8String) | CompileErr {
-  (base_dir, entry_mod) = split_path_dir_stem(entry_path);
+  (raw_dir, raw_stem) = split_path_dir_stem(entry_path);
+  (base_dir, entry_mod) = find_workspace_root_and_mod(raw_dir, raw_stem);
   st = loop {
     initial .q_mods: [Utf8String] = [entry_mod];
     initial .q_paths: [Utf8String] = [entry_path];
@@ -229,7 +313,7 @@ load_workspace_from_disk(entry_path: Utf8String) -> DiskWorkspace | #ioErr(Utf8S
         #ioErr(msg) -> (q_mods, q_paths, srcs, msg, cmp_err),
         text -> {
           srcs2 = srcs.set(mname, text);
-          (qm2, qp2, ce2) = enqueue_parsed_imports(text, base_dir, srcs2, q_mods, q_paths);
+          (qm2, qp2, ce2) = enqueue_parsed_imports(mname, text, base_dir, srcs2, q_mods, q_paths);
           (qm2, qp2, srcs2, io_err, ce2)
         },
       }

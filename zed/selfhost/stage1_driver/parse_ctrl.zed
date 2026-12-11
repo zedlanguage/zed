@@ -4,11 +4,13 @@
 //! Pure module (`PortCaps = []`). Enforces symmetric `if ... then ... else ...` vs `if ... { ... }` chains
 //! (`E_MIXED_IF_BRANCH_FORM`) and `DotAssign` single-binding blocks `{ .x = 1 }` with zero recursion.
 
+import intern.interner.{SymId};
+
 import span.types.{Span};
 
-import syntax.ast.{arena_alloc_expr, arena_alloc_stmt, arena_expr};
+import syntax.ast.{AstArena, arena_alloc_expr, arena_alloc_stmt, arena_expr};
 
-import syntax.ast.decl.{StmtBind, StmtInitial};
+import syntax.ast.decl.{PushTarget, StmtBind, StmtInitial, StmtPush};
 
 import syntax.ast.dot_assign.{dot_bind_meta_plain, dot_bind_meta_tuple};
 
@@ -184,7 +186,39 @@ local step_block_next(m: PMach, sp: Span, stmts: [StmtId]) -> PMach | CompileErr
   }
 }
 
-/// Steps `#mkWhile`, `#mkUntil`, and `#mkRet` completion frames.
+/// Extracts a dotted `PushTarget` from an expression chain `m.stdout` / `port`.
+local expr_to_push_target(arena: AstArena, root: ExprId) -> PushTarget | CompileErr {
+  walk = loop {
+    initial cur = root;
+    initial .rev: [SymId] = [];
+    initial .ok = true;
+    initial done = false;
+    while !done && ok;
+    match arena_expr(arena, cur) {
+      #name(sym) -> {
+        rev' = rev.push(sym);
+        done' = true;
+      },
+      #field(f) -> {
+        rev' = rev.push(f.field);
+        cur' = f.receiver;
+      },
+      _ -> {
+        ok' = false;
+      },
+    };
+  };
+  if !walk.ok { err_parse("invalid push target before `<-`") } else {
+    path = loop k {
+      initial .out: [SymId] = [];
+      while k < walk.rev.len;
+      out' = match walk.rev[walk.rev.len - 1 - k] { #outOfBounds -> out, s -> out.push(s) };
+    }.out;
+    PushTarget(path:, port: #none, keys: [])
+  }
+}
+
+/// Steps `#mkWhile`, `#mkUntil`, `#mkRet`, and `#mkPush` completion frames.
 local step_ctrl_stmt_done(m: PMach, frame: PFrame) -> PMach | CompileErr = match frame {
   #mkWhile(sp, stmts, ssp) -> match pop_expr(m) {
     #err(e) -> #err(e),
@@ -220,6 +254,24 @@ local step_ctrl_stmt_done(m: PMach, frame: PFrame) -> PMach | CompileErr = match
       #err(e) -> #err(e),
       p2 -> {
         (a2, sid) = arena_alloc_stmt(p2.arena, #return([rv]), fp_merge(ssp, fp_span(p2)));
+        m with {
+          p = p2 with { arena = a2 },
+          exprs = es,
+          frames = m.frames.push(#blockNext(sp, stmts.push(sid))),
+        }
+      },
+    },
+  },
+  #mkPush(sp, stmts, tgt, ssp) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, pv) -> match expect_semi(m.p, "`<-` push") {
+      #err(e) -> #err(e),
+      p2 -> {
+        (a2, sid) = arena_alloc_stmt(
+          p2.arena,
+          #push(StmtPush(target: tgt, value: pv)),
+          fp_merge(ssp, fp_span(p2)),
+        );
         m with {
           p = p2 with { arena = a2 },
           exprs = es,
@@ -289,6 +341,14 @@ step_ctrl_frames(m: PMach, frame: PFrame) -> PMach | CompileErr = match frame {
           exprs = es,
           frames = m.frames.push(#blockNext(sp, stmts.push(sid))),
         }
+      },
+      #leftArrow -> match expr_to_push_target(m.p.arena, eid) {
+        #err(e) -> #err(e),
+        tgt -> m with {
+          p = fp_bump(m.p),
+          exprs = es,
+          frames = m.frames.push(#mkPush(sp, stmts, tgt, fp_span(m.p))).push(#expr(0, false)),
+        },
       },
       #rBrace -> emit_expr(
         m with { p = fp_bump(m.p), exprs = es },

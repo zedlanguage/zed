@@ -23,11 +23,15 @@ import stage1_driver.ir_build.{
   irb_patch_jmp_phi,
 };
 
-import stage1_driver.lower_frames.{AggVal, LoopBodyFrame, LoopParts, LowerRo, LowerSt, LowerVal};
+import stage1_driver.lower_box.{box_val_to_word, val_type_of};
 
-import stage1_driver.lower_util.{flatten_lower_val, lookup_loop_val, lower_val_type, unflatten_lower_val};
+import stage1_driver.lower_frames.{AggVal, Emit, LoopBodyFrame, LoopParts, LowerRo, LowerSt, LowerVal};
+
+import stage1_driver.lower_util.{flatten_lower_val, lookup_loop_val, unflatten_lower_val};
 
 import stage1_driver.s1_types.{S1Type};
+
+import stage1_driver.types.{CompileErr};
 
 /// Allocates [count] `IR_BLOCK_PARAM` instructions in the currently open block of [b].
 ///
@@ -157,60 +161,67 @@ build_next_loop_vregs(
   (st with { b = b1 }, out)
 }
 
-/// Builds the Form 2 exposed loop record strictly from `initial .x` variables in [fr].
-local build_exposed_loop_agg(fr: LoopBodyFrame, final_vs: [int]) -> AggVal {
+/// Builds the Form 2 exposed loop record strictly from `initial .x` variables in [fr] over [Emit].
+local build_exposed_loop_agg(ro: LowerRo, em_in: Emit, fr: LoopBodyFrame, final_vs: [int]) -> (Emit, AggVal)
+  | CompileErr {
   ag_built = loop k {
+    initial .cur = em_in;
     initial .fm: Map(Utf8String, int) = Map();
     initial .ft: Map(Utf8String, S1Type) = Map();
     initial .sn: [Utf8String] = [];
     initial .sl: [int] = [];
     initial .stys: [S1Type] = [];
     initial off = 0;
-    while k < fr.names.len;
+    initial .err: CompileErr | #none = #none;
+    while k < fr.names.len && match err { #none -> true, _ -> false };
     nm = fr.names[k] else #outOfBounds -> "";
     sh = fr.shapes[k] else #outOfBounds -> #void;
-    cnt = flatten_lower_val(sh).len;
+    (lv, next_off) = unflatten_lower_val(sh, final_vs, off);
     is_exp = fr.exposed_flags[k] else #outOfBounds -> false;
-    if is_exp && cnt == 1 {
-      v = gi(final_vs, off, 0);
-      ty = lower_val_type(sh);
-      fm' = fm.set(nm, v);
-      ft' = ft.set(nm, ty);
-      sn' = sn.push(nm);
-      sl' = sl.push(v);
-      stys' = stys.push(ty);
+    if is_exp {
+      ty = val_type_of(sh);
+      match box_val_to_word(ro.mod_env.fns.len, cur, lv) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        (em1, wv) -> {
+          cur' = em1;
+          fm' = fm.set(nm, wv);
+          ft' = ft.set(nm, ty);
+          sn' = sn.push(nm);
+          sl' = sl.push(wv);
+          stys' = stys.push(ty);
+        },
+      };
     };
-    off' = off + cnt;
+    off' = next_off;
   };
-  AggVal(
-    fields: ag_built.fm,
-    field_types: ag_built.ft,
-    slot_names: ag_built.sn,
-    slots: ag_built.sl,
-    slot_types: ag_built.stys,
-    ty: #record(ag_built.sn),
-  )
+  match ag_built.err {
+    #err(e) -> #err(e),
+    #none -> (
+      ag_built.cur,
+      AggVal(
+        fields: ag_built.fm,
+        field_types: ag_built.ft,
+        slot_names: ag_built.sn,
+        slots: ag_built.sl,
+        slot_types: ag_built.stys,
+        ty: #record(ag_built.sn),
+      ),
+    ),
+  }
 }
 
 /// Wires loop exit block (`exit_blk` with `IR_BLOCK_PARAM`s when `until` or `break` is present), exposing
 /// strictly `initial .x` fields on the Form 2 loop result.
-///
-/// ## Params
-/// - [fr]: Saved [LoopBodyFrame].
-/// - [b_after]: [IrBuilder] after back-edge / `until` split.
-/// - [until_jmp]: Placeholder `IR_JMP` from `until` true-branch (`-1` if absent).
-/// - [next_vs]: Next-iteration flat vregs.
-/// - [st_end]: Active [LowerSt] at loop body completion.
-///
-/// ## Returns
-/// Pair `(exit_st, exposed_agg)`.
 close_loop_exit_block(
+  ro: LowerRo,
   fr: LoopBodyFrame,
   b_after: IrBuilder,
   until_jmp: int,
   next_vs: [int],
   st_end: LowerSt,
-) -> (LowerSt, AggVal) {
+) -> (LowerSt, AggVal) | CompileErr {
   need_phi = until_jmp >= 0 || st_end.break_jmps.len > 0;
   (b_fin, final_vs) = if !need_phi {
     (b_ex, exit_blk) = irb_open_block(b_after);
@@ -242,22 +253,28 @@ close_loop_exit_block(
     }.b;
     (b_ex4, exit_phis)
   };
-  exit_st = LowerSt(
-    b: b_fin,
-    env: bind_loop_vals(fr.outer_env, fr.names, fr.shapes, final_vs),
-    primed: fr.outer_primed,
-    primed_written: fr.outer_written,
-    loop_vars: fr.outer_lvs,
-    loop_shapes: fr.outer_shapes,
-    loop_step_var: fr.outer_step_var,
-    in_loop: fr.outer_in_loop,
-    break_jmps: fr.outer_bjs,
-    break_snaps: fr.outer_bsn,
-    consts: st_end.consts,
-    exts: st_end.exts,
-    terminated: false,
-  );
-  (exit_st, build_exposed_loop_agg(fr, final_vs))
+  match build_exposed_loop_agg(ro, Emit(b: b_fin, exts: st_end.exts), fr, final_vs) {
+    #err(e) -> #err(e),
+    (em2, ag) -> (
+      LowerSt(
+        b: em2.b,
+        env: bind_loop_vals(fr.outer_env, fr.names, fr.shapes, final_vs),
+        primed: fr.outer_primed,
+        primed_written: fr.outer_written,
+        loop_vars: fr.outer_lvs,
+        loop_shapes: fr.outer_shapes,
+        loop_step_var: fr.outer_step_var,
+        in_loop: fr.outer_in_loop,
+        break_jmps: fr.outer_bjs,
+        break_snaps: fr.outer_bsn,
+        consts: st_end.consts,
+        exts: em2.exts,
+        rodata: st_end.rodata,
+        terminated: false,
+      ),
+      ag,
+    ),
+  }
 }
 
 /// Emits the `until` branch split (`v_stop != 0 -> exit_tramp`, else `back_blk -> hdr_blk`).

@@ -120,14 +120,14 @@ local step_primary(m: PMach, min_prec: int, stop_brace: bool) -> PMach | Compile
       frames = m.frames
         .push(#afterAtom(min_prec, stop_brace))
         .push(#mkUnary(#neg, sp))
-        .push(#expr(6, stop_brace)),
+        .push(#expr(7, stop_brace)),
     },
     #bang -> m with {
       p = fp_bump(p),
       frames = m.frames
         .push(#afterAtom(min_prec, stop_brace))
         .push(#mkUnary(#not, sp))
-        .push(#expr(6, stop_brace)),
+        .push(#expr(7, stop_brace)),
     },
     #intLit -> {
       (p1, sym) = fp_intern_span(p, sp);
@@ -145,6 +145,10 @@ local step_primary(m: PMach, min_prec: int, stop_brace: bool) -> PMach | Compile
     },
     #kw(#false) -> {
       m1 = emit_expr(m with { p = fp_bump(p) }, #bool(false), sp);
+      m1 with { frames = m1.frames.push(#afterAtom(min_prec, stop_brace)) }
+    },
+    #kw(#this) -> {
+      m1 = emit_expr(m with { p = fp_bump(p) }, #this, sp);
       m1 with { frames = m1.frames.push(#afterAtom(min_prec, stop_brace)) }
     },
     #atom(sym) -> {
@@ -207,11 +211,17 @@ local step_dot_suffix(m: PMach, min_prec: int, stop_brace: bool) -> PMach | Comp
   }
 }
 
-/// Parses `else #atom -> fallback` when at `min_prec == 0` in `#afterAtom`.
+/// Parses `else #atom -> fallback` or wildcard `else` fallback when at `min_prec == 0` in `#afterAtom`.
 local step_else_tail(m: PMach, min_prec: int, stop_brace: bool) -> PMach | CompileErr {
   p = m.p;
   sp = fp_span(p);
-  if min_prec == 0 && match fp_tok_at(p, 1).kind { #atom(_) -> true, _ -> false } {
+  k1 = fp_tok_at(p, 1).kind;
+  is_atom_or_wild = match k1 {
+    #atom(_) -> true,
+    #underscore -> match fp_tok_at(p, 2).kind { #arrow -> true, _ -> false },
+    _ -> false,
+  };
+  if min_prec == 0 && is_atom_or_wild {
     match pop_expr(m) {
       #err(e) -> #err(e),
       (es, base) -> match fp_parse_pat(fp_bump(p)) {

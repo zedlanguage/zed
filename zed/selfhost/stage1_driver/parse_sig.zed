@@ -13,13 +13,15 @@ import syntax.ast.decl_item.{DeclStruct, StructField, StructFieldTyped};
 
 import syntax.ast.expr_ops.{Param};
 
-import syntax.ast.ids.{DeclId, TypeId};
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
 
 import syntax.token.{tok_describe};
 
-import stage1_driver.parse_core.{FastP, fp_bump, fp_cur, fp_merge, fp_span};
+import stage1_driver.parse_core.{FastP, fp_bump, fp_cur, fp_merge, fp_parse_simple_arg_list, fp_span};
 
-import stage1_driver.parse_types.{fp_parse_simple_arg_list, fp_parse_type};
+import stage1_driver.parse_expr.{parse_expr_iter};
+
+import stage1_driver.parse_types.{fp_parse_type};
 
 import stage1_driver.types.{CompileErr, err_parse};
 
@@ -113,7 +115,7 @@ fp_parse_params(p: FastP) -> (FastP, [Param]) | CompileErr {
   match st.err { #none -> (st.cur, st.ps), e -> e }
 }
 
-/// Parses one struct field `[local] name: Type[,]`.
+/// Parses one struct field `[local] name: Type [= default_expr][,]`.
 local fp_parse_one_struct_field(p: FastP) -> (FastP, StructField) | CompileErr {
   (floc, pf0) = match fp_cur(p) { #kw(#local) -> (true, fp_bump(p)), _ -> (false, p) };
   match fp_cur(pf0) {
@@ -124,8 +126,17 @@ local fp_parse_one_struct_field(p: FastP) -> (FastP, StructField) | CompileErr {
         #colon -> match fp_parse_type(fp_bump(pf1)) {
           #err(e) -> #err(e),
           (pf2, fty) -> {
-            sf = #typed(StructFieldTyped(is_local: floc, name: fsym, ty: fty, default: #none, span: fsp));
-            (match fp_cur(pf2) { #comma -> fp_bump(pf2), _ -> pf2 }, sf)
+            def_res = match fp_cur(pf2) { #eq -> parse_expr_iter(fp_bump(pf2)), _ -> (pf2, -1) };
+            match def_res {
+              #err(e) -> #err(e),
+              (pf3, deid) -> {
+                def_opt: ExprId | #none = if deid >= 0 then deid else #none;
+                sf = #typed(
+                  StructFieldTyped(is_local: floc, name: fsym, ty: fty, default: def_opt, span: fsp),
+                );
+                (match fp_cur(pf3) { #comma -> fp_bump(pf3), _ -> pf3 }, sf)
+              },
+            }
           },
         },
         k -> err_parse("expected `:` after struct field, found `" ++ tok_describe(k) ++ "`"),

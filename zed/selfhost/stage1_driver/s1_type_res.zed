@@ -1,0 +1,211 @@
+//! Strictly iterative `O(N)` AST `TypeId` to [S1Type] resolver supporting `[T]`, `(T1, T2)`, `{ f: T }`,
+//! `Map(K, V)`, `Set(T)`, `#atom(T1, T2)`, `int[lo..=hi]`, `T1 | T2`, and recursive union aliases (such as
+//! `S1Type` itself) for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Executes with `O(1)` native call stack and zero recursion.
+
+import bytes_util.{gi};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import syntax.ast.{AstArena, arena_ty};
+
+import syntax.ast.ids.{TypeId};
+
+import stage1_driver.s1_types.{S1Type, s1_type_is_tagged, s1_union_merge};
+
+/// Worklist frame for strictly iterative AST `TypeId` resolution (`O(1)` native stack).
+local type RFrame = #res(TypeId)
+  | #mkArr
+  | #mkTuple(int)
+  | #mkMap
+  | #mkSet
+  | #mkAtomVal(Utf8String, int)
+  | #mkUnion(int);
+
+/// Resolves a single named type identifier [nm] against primitive types, structs, and aliases.
+local resolve_named_ty(
+  nm: Utf8String,
+  struct_names: Set(Utf8String),
+  aliases: Map(Utf8String, S1Type),
+  alias_names: Set(Utf8String),
+) -> S1Type | #unknownType(Utf8String) = if nm == "int" || nm == "i64" || nm == "i32" || nm == "u8" {
+  #int
+} else if nm == "bool" { #bool } else if nm == "Utf8String" || nm == "String" { #str } else if nm == "Bytes" {
+  #bytes
+} else if nm == "MainArgs" { #mainArgs } else if aliases.contains(nm) {
+  t = aliases.get(nm) else #notFound -> #any;
+  if s1_type_is_tagged(t) then #alias(nm) else t
+} else if alias_names.contains(nm) { #alias(nm) } else if struct_names.contains(nm) { #struct(nm) } else {
+  #unknownType(nm)
+};
+
+/// Pops the last [n] resolved [S1Type]s from [vals] preserving original order.
+local pop_n_tys(vals: [S1Type], n: int) -> ([S1Type], [S1Type]) {
+  base = vals.len - n;
+  got = loop k {
+    initial .out: [S1Type] = [];
+    while k < n;
+    out' = out.push(vals[base + k] else #outOfBounds -> #any);
+  }.out;
+  (vals.slice(0, base), got)
+}
+
+/// Pushes [ids] in reverse onto worklist [fs] so they evaluate left-to-right.
+local push_rev_tids(fs: [RFrame], ids: [TypeId]) -> [RFrame] = loop k {
+  initial .out = fs;
+  while k < ids.len;
+  out' = out.push(#res(gi(ids, ids.len - 1 - k, -1)));
+}.out;
+
+/// Expands one `#res(tid)` frame onto `(fs, vs)`.
+local step_res_tid(
+  arena: AstArena,
+  it: StringInterner,
+  struct_names: Set(Utf8String),
+  aliases: Map(Utf8String, S1Type),
+  alias_names: Set(Utf8String),
+  fs: [RFrame],
+  vs: [S1Type],
+  tid: TypeId,
+) -> ([RFrame], [S1Type]) | #unknownType(Utf8String) = match arena_ty(arena, tid) {
+  #none -> (fs, vs.push(#any)),
+  #infer -> (fs, vs.push(#any)),
+  #name(segs) -> {
+    nm = match segs[segs.len - 1] { #outOfBounds -> "", s -> interner_resolve_or_empty(it, s) };
+    match resolve_named_ty(nm, struct_names, aliases, alias_names) {
+      #unknownType(u) -> #unknownType(u),
+      t -> (fs, vs.push(t)),
+    }
+  },
+  #apply(ap) -> {
+    nm = match ap.path[ap.path.len - 1] { #outOfBounds -> "", s -> interner_resolve_or_empty(it, s) };
+    if nm == "Map" && ap.args.len == 2 {
+      k_tid = match ap.args[0] { #outOfBounds -> -1, a -> a.ty };
+      v_tid = match ap.args[1] { #outOfBounds -> -1, a -> a.ty };
+      (fs.push(#mkMap).push(#res(v_tid)).push(#res(k_tid)), vs)
+    } else if nm == "Set" && ap.args.len == 1 {
+      e_tid = match ap.args[0] { #outOfBounds -> -1, a -> a.ty };
+      (fs.push(#mkSet).push(#res(e_tid)), vs)
+    } else {
+      match resolve_named_ty(nm, struct_names, aliases, alias_names) {
+        #unknownType(u) -> #unknownType(u),
+        t -> (fs, vs.push(t)),
+      }
+    }
+  },
+  #range(rg) -> (fs.push(#res(rg.base)), vs),
+  #atom(sym) -> (fs, vs.push(#atom(interner_resolve_or_empty(it, sym)))),
+  #atomApply(aa) -> {
+    anm = interner_resolve_or_empty(it, aa.name);
+    if aa.args.len == 0 { (fs, vs.push(#atom(anm))) } else {
+      atids = loop k {
+        initial .out: [TypeId] = [];
+        while k < aa.args.len;
+        out' = match aa.args[k] { #outOfBounds -> out, a -> out.push(a.ty) };
+      }.out;
+      (push_rev_tids(fs.push(#mkAtomVal(anm, atids.len)), atids), vs)
+    }
+  },
+  #array(etid) -> (fs.push(#mkArr).push(#res(etid)), vs),
+  #tuple(ts) -> if ts.len == 0 then (fs, vs.push(#unit)) else (
+    push_rev_tids(fs.push(#mkTuple(ts.len)), ts),
+    vs,
+  ),
+  #record(rfs) -> {
+    names = loop k {
+      initial .out: [Utf8String] = [];
+      while k < rfs.len;
+      out' = match rfs[k] { #outOfBounds -> out, tf -> out.push(interner_resolve_or_empty(it, tf.name)) };
+    }.out;
+    (fs, vs.push(#record(names)))
+  },
+  #or(ms) -> (push_rev_tids(fs.push(#mkUnion(ms.len)), ms), vs),
+  _ -> (fs, vs.push(#any)),
+};
+
+/// Iteratively resolves a surface AST `TypeId` [tid] against [struct_names], [aliases], and pre-collected
+/// [alias_names] (supporting recursive union aliases like `S1Type`) with `O(1)` call stack.
+resolve_s1_type_with_names(
+  arena: AstArena,
+  it: StringInterner,
+  struct_names: Set(Utf8String),
+  aliases: Map(Utf8String, S1Type),
+  alias_names: Set(Utf8String),
+  tid: TypeId,
+) -> S1Type | #unknownType(Utf8String) {
+  run = loop {
+    initial .fs: [RFrame] = [#res(tid)];
+    initial .vs: [S1Type] = [];
+    initial .bad: Utf8String = "";
+    while fs.len > 0 && bad == "";
+    empty_fs: [RFrame] = [];
+    empty_vs: [S1Type] = [];
+    (frest, fr) = match fs.pop() { #empty -> (empty_fs, #mkArr), pair -> pair };
+    match fr {
+      #res(cur_tid) -> match step_res_tid(arena, it, struct_names, aliases, alias_names, frest, vs, cur_tid) {
+        #unknownType(u) -> {
+          bad' = u;
+        },
+        (nf, nv) -> {
+          fs' = nf;
+          vs' = nv;
+        },
+      },
+      #mkArr -> {
+        (vr, et) = match vs.pop() { #empty -> (empty_vs, #any), p -> p };
+        fs' = frest;
+        vs' = vr.push(#array(et));
+      },
+      #mkSet -> {
+        (vr, et) = match vs.pop() { #empty -> (empty_vs, #any), p -> p };
+        fs' = frest;
+        vs' = vr.push(#set(et));
+      },
+      #mkMap -> {
+        (vr, kv) = pop_n_tys(vs, 2);
+        fs' = frest;
+        vs' = vr.push(#map(kv[0] else #outOfBounds -> #any, kv[1] else #outOfBounds -> #any));
+      },
+      #mkTuple(n) -> {
+        (vr, es) = pop_n_tys(vs, n);
+        fs' = frest;
+        vs' = vr.push(#tuple(es));
+      },
+      #mkAtomVal(anm, n) -> {
+        (vr, ps) = pop_n_tys(vs, n);
+        pay = if n == 1 then (ps[0] else #outOfBounds -> #any) else #tuple(ps);
+        fs' = frest;
+        vs' = vr.push(#atomVal(anm, pay));
+      },
+      #mkUnion(n) -> {
+        (vr, ms) = pop_n_tys(vs, n);
+        u = loop k {
+          initial .acc: S1Type | #none = #none;
+          while k < ms.len;
+          mt = ms[k] else #outOfBounds -> #any;
+          acc' = match acc { #none -> mt, prev -> s1_union_merge(prev, mt) };
+        }.acc;
+        fs' = frest;
+        vs' = vr.push(match u { #none -> #any, t -> t });
+      },
+    };
+  };
+  if run.bad != "" then #unknownType(run.bad) else (run.vs[0] else #outOfBounds -> #any)
+}
+
+/// Iteratively resolves a surface AST `TypeId` [tid] against [struct_names] and [aliases].
+resolve_s1_type(
+  arena: AstArena,
+  it: StringInterner,
+  struct_names: Set(Utf8String),
+  aliases: Map(Utf8String, S1Type),
+  tid: TypeId,
+) -> S1Type | #unknownType(Utf8String) = resolve_s1_type_with_names(
+  arena,
+  it,
+  struct_names,
+  aliases,
+  Set(),
+  tid,
+);

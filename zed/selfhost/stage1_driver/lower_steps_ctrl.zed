@@ -26,12 +26,15 @@ import stage1_driver.lower_frames.{
   AfterBindFrame,
   AggVal,
   BlockStepFrame,
+  Emit,
   IfElseFrame,
   IfThenFrame,
   LowerFrame,
   LowerRo,
   Machine,
 };
+
+import stage1_driver.lower_rt.{lower_port_push};
 
 import stage1_driver.lower_util.{
   bind_stmt_targets,
@@ -164,7 +167,7 @@ step_if_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileE
       (e_st, e_jmp, e_val) -> if ef.t_jmp < 0 && e_jmp < 0 {
         m with { st = e_st with { terminated = true }, vals = vs.push(#term) }
       } else {
-        match join_if_branches(ef, e_st, e_jmp, e_val) {
+        match join_if_branches(ro, ef, e_st, e_jmp, e_val) {
           #err(e) -> #err(e),
           (j_st, j_val) -> m with { st = j_st, vals = vs.push(j_val) },
         }
@@ -218,6 +221,9 @@ local step_block_advance(ro: LowerRo, m: Machine, bf: BlockStepFrame) -> Machine
       m with { st = st2, vals = m.vals.push(#term) }
     },
     #expr(eid) -> m with { frames = m.frames.push(#afterExprStmt(nxt)).push(#eval(eid, false)) },
+    #push(sp) -> m with {
+      frames = m.frames.push(#afterPushStmt(sp.target, nxt)).push(#eval(sp.value, false)),
+    },
     #initial(_) -> m with { frames = m.frames.push(#blockStep(nxt)) },
     #while(_) -> m with { frames = m.frames.push(#blockStep(nxt)) },
     #until(_) -> m with { frames = m.frames.push(#blockStep(nxt)) },
@@ -240,25 +246,31 @@ step_block_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | Compi
     #err(e) -> #err(e),
     (vs, lv) -> match bind_stmt_targets(ro, m.st, ab.targets, ab.ty, lv) {
       #err(e) -> #err(e),
-      st2 -> {
-        (em2, et2, en2, sl2, stys2) = record_exposed_bind(
-          ro,
-          st2,
-          ab.sid,
-          ab.rest.exposed,
-          ab.rest.exp_types,
-          ab.rest.exp_names,
-          ab.rest.exp_slots,
-          ab.rest.exp_slot_types,
-        );
-        bf2 = ab.rest with {
-          exposed = em2,
-          exp_types = et2,
-          exp_names = en2,
-          exp_slots = sl2,
-          exp_slot_types = stys2,
-        };
-        m with { st = st2, vals = vs, frames = m.frames.push(#blockStep(bf2)) }
+      st2 -> match record_exposed_bind(
+        ro,
+        st2,
+        ab.sid,
+        ab.rest.exposed,
+        ab.rest.exp_types,
+        ab.rest.exp_names,
+        ab.rest.exp_slots,
+        ab.rest.exp_slot_types,
+      ) {
+        #err(e) -> #err(e),
+        (em3, em2, et2, en2, sl2, stys2) -> {
+          bf2 = ab.rest with {
+            exposed = em2,
+            exp_types = et2,
+            exp_names = en2,
+            exp_slots = sl2,
+            exp_slot_types = stys2,
+          };
+          m with {
+            st = st2 with { b = em3.b, exts = em3.exts },
+            vals = vs,
+            frames = m.frames.push(#blockStep(bf2)),
+          }
+        },
       },
     },
   },
@@ -274,6 +286,17 @@ step_block_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | Compi
   #afterExprStmt(nxt) -> match pop_val(m) {
     #err(e) -> #err(e),
     (vs, _v) -> m with { vals = vs, frames = m.frames.push(#blockStep(nxt)) },
+  },
+  #afterPushStmt(tgt, nxt) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, pv) -> match lower_port_push(ro.it, ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), tgt, pv) {
+      #err(e) -> #err(e),
+      em2 -> m with {
+        st = m.st with { b = em2.b, exts = em2.exts },
+        vals = vs,
+        frames = m.frames.push(#blockStep(nxt)),
+      },
+    },
   },
   _ -> err_lower("internal block dispatch error"),
 };

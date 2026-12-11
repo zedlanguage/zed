@@ -60,12 +60,8 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
 fn stage1_driver_dir() -> PathBuf {
-    repo_root().join("zed/selfhost/stage1_driver")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../zed/selfhost/stage1_driver")
 }
 
 fn dot_pkg_config() -> PackageConfig {
@@ -103,8 +99,8 @@ fn copy_tree(src: &Path, dst: &Path) -> TestRes {
 
 fn stage_combined_workspace(tag: &str) -> Result<TempDirGuard, Box<dyn Error>> {
     let tmp = TempDirGuard::new(tag)?;
-    let selfhost = repo_root().join("zed/selfhost");
-    let x64_full = repo_root().join("zed/backend/x64_full");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let selfhost = root.join("zed/selfhost");
     fs::copy(
         selfhost.join("stage1_driver/zed.manifest"),
         tmp.path().join("zed.manifest"),
@@ -113,9 +109,11 @@ fn stage_combined_workspace(tag: &str) -> Result<TempDirGuard, Box<dyn Error>> {
         copy_tree(&selfhost.join(pkg), &tmp.path().join(pkg))?;
     }
     let _ = fs::remove_file(tmp.path().join("stage1_driver/zed.manifest"));
-    for file in sorted_zed_files(&x64_full)? {
-        let name = file.file_name().ok_or("missing x64_full filename")?;
-        fs::copy(&file, tmp.path().join(name))?;
+    for file in sorted_zed_files(&root.join("zed/backend/x64_full"))? {
+        fs::copy(
+            &file,
+            tmp.path().join(file.file_name().ok_or("missing name")?),
+        )?;
     }
     Ok(tmp)
 }
@@ -146,8 +144,7 @@ fn build_native_stage1_exe(ws_root: &Path, exe_path: &Path) -> Result<u64, Box<d
     let linked = link_executable(&obj, &lcfg)?;
     let elf_bytes = fs::read(&linked.path)?;
     let summary = check_standalone_elf(&elf_bytes, COMPILER_SYMBOL_DENYLIST, None)?;
-    assert_eq!(summary.debug_bytes, 0, "stripped stage1 has debug sections");
-    assert!(extract_elf_rpaths(&elf_bytes)?.is_empty());
+    assert!(summary.debug_bytes == 0 && extract_elf_rpaths(&elf_bytes)?.is_empty());
     eprintln!(
         "[r8_stage1_real_compiler] built standalone native stage1 ELF: {} B (text={} B, 0 compiler syms, 0 RPATHs)",
         linked.size_bytes, summary.text_bytes
@@ -155,45 +152,41 @@ fn build_native_stage1_exe(ws_root: &Path, exe_path: &Path) -> Result<u64, Box<d
     Ok(linked.size_bytes)
 }
 
-fn parse_canon_int(tag: &str, canonical: &str) -> Result<i64, Box<dyn Error>> {
-    let raw = canonical
+fn run_jit_i64(tag: &str, unit: &zed_driver::CompiledUnit) -> Result<i64, Box<dyn Error>> {
+    let out = run_jit(unit, &RunConfig::default(), None)?;
+    assert_eq!(out.live_objects, 0, "[{tag}] host zedc JIT leaked heap");
+    Ok(out
+        .canonical
         .strip_prefix("int:")
-        .ok_or_else(|| format!("[{tag}] expected int result, got `{canonical}`"))?;
-    Ok(raw.parse::<i64>()?)
+        .ok_or_else(|| format!("[{tag}] expected int result, got `{}`", out.canonical))?
+        .parse::<i64>()?)
 }
 
 fn eval_host_zedc_i64(tag: &str, src: &str) -> Result<i64, Box<dyn Error>> {
     let unit = compile_source_with_mode(tag, src, CompileConfig::default(), DotAssign)?;
     assert!(
         !unit.has_errors(),
-        "[{tag}] host zedc compile failed:\n{}",
+        "[{tag}] compile failed:\n{}",
         unit.render_diagnostics(DiagFormat::Plain)
     );
-    let out = run_jit(&unit, &RunConfig::default(), None)?;
-    assert_eq!(out.live_objects, 0, "[{tag}] host zedc JIT leaked heap");
-    parse_canon_int(tag, &out.canonical)
+    run_jit_i64(tag, &unit)
 }
 
 fn eval_host_zedc_workspace_i64(tag: &str, entry_file: &Path) -> Result<i64, Box<dyn Error>> {
     let cw = compile_workspace_file(entry_file, dot_pkg_config())?;
     assert!(
         !cw.has_errors(),
-        "[{tag}] host zedc ws compile failed:\n{}",
+        "[{tag}] ws compile failed:\n{}",
         cw.render_diagnostics(DiagFormat::Plain)
     );
-    let out = run_jit(cw.require_compiled()?, &RunConfig::default(), None)?;
-    assert_eq!(out.live_objects, 0, "[{tag}] host zedc JIT leaked heap");
-    parse_canon_int(tag, &out.canonical)
+    run_jit_i64(tag, cw.require_compiled()?)
 }
 
 fn sha256_hex(path: &Path) -> Result<String, Box<dyn Error>> {
     let out = Command::new("/usr/bin/sha256sum").arg(path).output()?;
     assert!(out.status.success());
-    let line = String::from_utf8(out.stdout)?;
-    let hex = line
-        .split_whitespace()
-        .next()
-        .ok_or("empty sha256sum output")?;
+    let s = String::from_utf8(out.stdout)?;
+    let hex = s.split_whitespace().next().ok_or("empty sha256sum")?;
     assert_eq!(hex.len(), 64);
     Ok(hex.to_owned())
 }
@@ -218,9 +211,18 @@ fn audit_four_way_cone(ws_root: &Path, tag: &str, fname: &str, src: &str, want: 
         DotAssign,
     )?;
     assert_eq!(rep.max_check_executions, 1, "[{tag}] duplicated check");
-    assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
-    assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
-    assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
+    assert_eq!(
+        (
+            &rep.kernel_canonical,
+            &rep.jit_pre_pe_canonical,
+            &rep.jit_post_pe_canonical
+        ),
+        (
+            &rep.jit_pre_pe_canonical,
+            &rep.jit_post_pe_canonical,
+            &rep.aot_canonical
+        )
+    );
     if !want.is_empty() {
         assert_eq!(rep.aot_canonical, want, "[{tag}] unexpected parity value");
     }
@@ -236,22 +238,6 @@ fn audit_four_way_cone(ws_root: &Path, tag: &str, fname: &str, src: &str, want: 
     Ok(())
 }
 
-const RUNTIME_C_SHIM: &str = "\
-#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n\
-static int64_t *s1_arena = NULL; static size_t s1_pos = 0;\n\
-static void s1_cleanup(void) { free(s1_arena); s1_arena = NULL; }\n\
-int64_t zed_s1_alloc(int64_t n) {\n\
-  if (n <= 0) n = 1;\n\
-  if (!s1_arena) { s1_arena = (int64_t *)calloc(65536, 8); atexit(s1_cleanup); }\n\
-  if (!s1_arena || s1_pos + (size_t)n > 65536) abort();\n\
-  int64_t *p = s1_arena + s1_pos; memset(p, 0, (size_t)n * 8); s1_pos += (size_t)n;\n\
-  return (int64_t)(uintptr_t)p;\n}\n\
-int64_t zed_s1_arr_push(int64_t a, int64_t v) {\n\
-  int64_t *o = (int64_t *)(uintptr_t)a; int64_t l = o ? o[0] : 0;\n\
-  int64_t *nw = (int64_t *)(uintptr_t)zed_s1_alloc(l + 2); nw[0] = l + 1;\n\
-  for (int64_t i = 0; i < l; ++i) nw[i + 1] = o[i + 1];\n\
-  nw[l + 1] = v; return (int64_t)(uintptr_t)nw;\n}\n";
-
 fn link_dual_and_run_hw(
     work: &Path,
     tag: &str,
@@ -260,23 +246,23 @@ fn link_dual_and_run_hw(
     include_rt_shim: bool,
     want: i64,
 ) -> TestRes {
-    let shim = if include_rt_shim { RUNTIME_C_SHIM } else { "" };
-    let c_src = format!(
-        "#include <stdint.h>\n#include <stdio.h>\n{shim}\nextern int64_t zed_main(void);\n\
-         int main(void) {{\n  {extra_c_checks}\n  int64_t r = zed_main();\n  \
-         printf(\"%lld\\n\", (long long)r);\n  return 0;\n}}\n"
-    );
     let c_path = work.join(format!("{tag}_harness.c"));
-    fs::write(&c_path, c_src)?;
+    fs::write(
+        &c_path,
+        format!(
+            "#include <stdint.h>\n#include <stdio.h>\nextern int64_t zed_main(void);\nint main(void) {{ {extra_c_checks} printf(\"%lld\\n\", (long long)zed_main()); return 0; }}\n"
+        ),
+    )?;
+    let shim = stage1_driver_dir().join("rt_shim.c");
     for (ld_tag, ld_flag) in [("gnu_ld", "-fuse-ld=bfd"), ("lld", "-fuse-ld=lld")] {
         let exe = work.join(format!("{tag}_{ld_tag}"));
-        let cc = Command::new("/usr/bin/cc")
-            .args(["-O2", "-no-pie", ld_flag])
-            .arg(&c_path)
-            .arg(obj_path)
-            .args(["-o"])
-            .arg(&exe)
-            .output()?;
+        let mut cmd = Command::new("/usr/bin/cc");
+        cmd.args(["-O2", "-no-pie", "-fno-strict-aliasing", ld_flag])
+            .arg(&c_path);
+        if include_rt_shim {
+            cmd.arg(&shim);
+        }
+        let cc = cmd.arg(obj_path).args(["-o"]).arg(&exe).output()?;
         assert!(
             cc.status.success(),
             "[{tag}/{ld_tag}] cc link failed: {}",
@@ -290,147 +276,168 @@ fn link_dual_and_run_hw(
     Ok(())
 }
 
-struct RealProgramCase {
-    name: &'static str,
-    source: &'static str,
-    expected: i64,
-    extra_c_checks: &'static str,
-    needs_rt_shim: bool,
+fn link_stage_cli_exe(work: &Path, tag: &str, obj_path: &Path, out_exe: &Path) -> TestRes {
+    let entry_c = work.join("s1_cli_entry.c");
+    if !entry_c.exists() {
+        fs::write(
+            &entry_c,
+            "#include <stdint.h>\nextern void s1_init_argv(int argc, char **argv);\nextern int64_t zed_main(int64_t m);\nint main(int argc, char **argv) { s1_init_argv(argc, argv); return (int)zed_main(0); }\n",
+        )?;
+    }
+    let cc = Command::new("/usr/bin/cc")
+        .args([
+            "-O2",
+            "-no-pie",
+            "-fno-strict-aliasing",
+            "-Wl,--build-id=none",
+        ])
+        .arg(&entry_c)
+        .arg(stage1_driver_dir().join("rt_shim.c"))
+        .arg(obj_path)
+        .args(["-o"])
+        .arg(out_exe)
+        .output()?;
+    assert!(
+        cc.status.success(),
+        "[{tag}] cc link failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    Ok(())
 }
 
-const SINGLE_FILE_PROGRAMS: &[RealProgramCase] = &[
-    RealProgramCase {
-        name: "01_arith_bitwise_const",
-        source: "SCALE = 7;\ncompute(a: int, b: int) -> int {\n  x = (a + b) * SCALE - (a div 2);\n  y = bitXor(bitOr(a, b), bitAnd(a, 15));\n  z = shl(1, 4) + shr(64, 2);\n  flag = if (a > 0) && (b != 0) then 1 else 0;\n  neg = -b + (if !false then 3 else 0);\n  x + y + z + flag + neg\n}\nmain() -> int = compute(19, 5);\n",
-        expected: 210,
-        extra_c_checks: "extern int64_t compute(int64_t, int64_t); if (compute(19, 5) != 210) return 10;",
-        needs_rt_shim: false,
-    },
-    RealProgramCase {
-        name: "02_recursive_fib",
-        source: "fib(n: int) -> int = if n <= 1 then n else fib(n - 1) + fib(n - 2);\nmain() -> int = fib(20);\n",
-        expected: 6765,
-        extra_c_checks: "extern int64_t fib(int64_t); if (fib(0) != 0 || fib(1) != 1 || fib(10) != 55) return 11;",
-        needs_rt_shim: false,
-    },
-    RealProgramCase {
-        name: "03_while_loop_sum",
-        source: "sum_to(n: int) -> int = loop {\n  initial i = 1;\n  initial acc = 0;\n  while i <= n;\n  acc' = acc + i;\n  i' = i + 1;\n  acc\n};\nsum_even_capped(n: int, cap: int) -> int {\n  r = loop i {\n    initial .acc = 0;\n    while i <= n;\n    if acc >= cap { break; };\n    if i mod 2 == 0 { acc' = acc + i; };\n  };\n  r.acc\n}\nmain() -> int = sum_to(100) + sum_even_capped(30, 50);\n",
-        expected: 5106,
-        extra_c_checks: "extern int64_t sum_to(int64_t); if (sum_to(10) != 55 || sum_to(100) != 5050) return 12;",
-        needs_rt_shim: false,
-    },
-    RealProgramCase {
-        name: "04_mutual_calls",
-        source: "is_even(n: int) -> int = if n == 0 then 1 else is_odd(n - 1);\nis_odd(n: int) -> int = if n == 0 then 0 else is_even(n - 1);\ncollatz(n: int) -> int = loop {\n  initial x = n;\n  initial steps = 0;\n  while x > 1;\n  if x mod 2 == 0 { x' = x div 2; } else { x' = x * 3 + 1; };\n  steps' = steps + 1;\n  steps\n};\nmain() -> int = is_even(42) * 1000 + is_odd(43) * 100 + collatz(27);\n",
-        expected: 1211,
-        extra_c_checks: "extern int64_t is_even(int64_t); extern int64_t is_odd(int64_t); if (is_even(100000) != 1 || is_odd(100001) != 1) return 13;",
-        needs_rt_shim: false,
-    },
-    RealProgramCase {
-        name: "05_tail_countdown",
-        source: "tail_sum(n: int, acc: int) -> int = if n <= 0 then acc else tail_sum(n - 1, acc + n);\nmain() -> int = tail_sum(200000, 0);\n",
-        expected: 20_000_100_000,
-        extra_c_checks: "extern int64_t tail_sum(int64_t, int64_t); if (tail_sum(200000, 0) != 20000100000LL) return 14;",
-        needs_rt_shim: false,
-    },
-    RealProgramCase {
-        name: "06_if_else_branching",
-        source: "classify(x: int) -> int {\n  if x < 0 { neg = -x; neg * 3 } else if x == 0 { 77 } else if x > 10 { x + 100 } else { x * 2 }\n}\nmain() -> int = classify(-5) + classify(0) + classify(6) + classify(25);\n",
-        expected: 229,
-        extra_c_checks: "extern int64_t classify(int64_t); if (classify(-5) != 15 || classify(0) != 77 || classify(6) != 12 || classify(25) != 125) return 15;",
-        needs_rt_shim: false,
-    },
-    RealProgramCase {
-        name: "07_cryptosafe_cmov_select",
-        source: "@cryptosafe\nct_select(cond: int with taint(#secret), a: int with taint(#secret), b: int with taint(#secret)) -> int = if cond != 0 then a else b;\nmain() -> int = ct_select(1, 1337, 9999) + ct_select(0, 1337, 42);\n",
-        expected: 1379,
-        extra_c_checks: "extern int64_t ct_select(int64_t, int64_t, int64_t); if (ct_select(1, 1337, 9999) != 1337 || ct_select(0, 1337, 9999) != 9999 || ct_select(-7, -55, 88) != -55) return 16;",
-        needs_rt_shim: false,
-    },
-    RealProgramCase {
-        name: "08_structs_and_tuples",
-        source: "struct Vec2 { x: int, y: int }\nnorm_sq_shifted(x: int, y: int) -> int {\n  p = Vec2(x:, y:);\n  q = p with { x = p.x + 1 };\n  pair = (q.x * q.x, q.y * q.y);\n  (dx, dy) = pair;\n  dx + dy + pair[0]\n}\nmain() -> int = norm_sq_shifted(3, 4);\n",
-        expected: 48,
-        extra_c_checks: "extern int64_t norm_sq_shifted(int64_t, int64_t); if (norm_sq_shifted(3, 4) != 48) return 17;",
-        needs_rt_shim: false,
-    },
-    RealProgramCase {
-        name: "09_multi_fn_pipeline",
-        source: "BASE = 10;\nsq(x: int) -> int = x * x;\nstep_mix(k: int, acc: int) -> int = if k mod 2 == 0 then acc + sq(k) else acc + k + BASE;\nrun_pipeline(n: int) -> int = loop {\n  initial i = 1;\n  initial acc = 0;\n  while i <= n;\n  acc' = step_mix(i, acc);\n  i' = i + 1;\n  acc\n};\nmain() -> int = run_pipeline(12);\n",
-        expected: 460,
-        extra_c_checks: "extern int64_t run_pipeline(int64_t); if (run_pipeline(12) != 460) return 18;",
-        needs_rt_shim: false,
-    },
-    RealProgramCase {
-        name: "11_dot_assign_loops_and_ifs",
-        source: "struct Pair { a: int, b: int }\nfib_pair(n: int) -> int = loop {\n  initial p: Pair = Pair(a: 1, b: 1);\n  initial i = 0;\n  while i < n;\n  p' = p with { a = p.b, b = p.a + p.b };\n  i' = i + 1;\n  p.a\n};\nstep_scan(n: int) -> int {\n  r = loop k {\n    initial .total = 0;\n    initial .hits = 0;\n    while k < n;\n    if k >= 12 { break; };\n    w = if k mod 3 == 0 then k * 2 else if k mod 2 == 0 then k + 1 else 0;\n    if w > 0 { total' = total + w; hits' = hits + 1; };\n  };\n  box_r = if r.hits > 5 { .lo = r.hits; .hi = r.total; } else { .lo = 0; .hi = r.total + 1; };\n  box_r.lo * 100 + box_r.hi\n}\nuntil_pow2(lim: int) -> int = loop {\n  initial v = 1;\n  v' = v * 2;\n  until v >= lim;\n  v\n};\nmain() -> int = fib_pair(10) + step_scan(20) + until_pow2(50);\n",
-        expected: 981,
-        extra_c_checks: "extern int64_t fib_pair(int64_t); extern int64_t until_pow2(int64_t); if (fib_pair(10) != 89 || until_pow2(50) != 128) return 21;",
-        needs_rt_shim: false,
-    },
-    RealProgramCase {
-        name: "12_tagged_atoms_and_match",
-        source: "type OptInt = #some(int) | #none;\ntype ResInt = #ok(int) | #err(int);\nsafe_div(a: int, b: int) -> ResInt = if b == 0 then #err(-1) else #ok(a div b);\nfind_pos(x: int) -> OptInt = if x > 0 then #some(x * 2) else #none;\nclassify_res(r: ResInt) -> int = match r { #ok(v) -> v + 100, #err(code) -> code * 7 };\nunwrap_opt(o: OptInt, dflt: int) -> int = match o { #some(v) -> v, #none -> dflt };\nguarded_match(n: int) -> int = match n { 0 -> 10, k where k < 0 -> -k, (1 | 2) -> 50, k -> k * 3 };\ndiv_else(a: int, b: int) -> int = a div b else #divByZero -> -99;\nmain() -> int {\n  a = classify_res(safe_div(84, 4));\n  b = classify_res(safe_div(84, 0));\n  c = unwrap_opt(find_pos(15), 9) + unwrap_opt(find_pos(-3), 9);\n  d = guarded_match(0) + guarded_match(-6) + guarded_match(2) + guarded_match(5);\n  e = div_else(35, 5) + div_else(35, 0);\n  a + b + c + d + e\n}\n",
-        expected: 142,
-        extra_c_checks: "extern int64_t guarded_match(int64_t); extern int64_t div_else(int64_t, int64_t); if (guarded_match(-9) != 9 || div_else(10, 0) != -99) return 22;",
-        needs_rt_shim: false,
-    },
-    RealProgramCase {
-        name: "13_structs_records_arrays_pipeline",
-        source: "struct Acc3 { sum: int, count: int, max_v: int }\nstep_acc(st: Acc3, v: int) -> Acc3 = st with {\n  sum = st.sum + v,\n  count = st.count + 1,\n  max_v = if v > st.max_v then v else st.max_v,\n};\nbuild_buf(n: int) -> [int] = loop i {\n  initial xs: [int] = [];\n  while i < n;\n  xs' = xs.push((i * 17 + 5) mod 256);\n  xs\n};\nfold_buf(buf: [int]) -> int {\n  st = loop i {\n    initial acc: Acc3 = Acc3(sum: 0, count: 0, max_v: -1);\n    initial oob_hits = 0;\n    while i < buf.len + 2;\n    v = buf[i] else #outOfBounds -> -1;\n    if v < 0 { oob_hits' = oob_hits + 1; } else { acc' = step_acc(acc, v); };\n    acc.sum + acc.count * 10 + acc.max_v + oob_hits * 100\n  };\n  neg_probe = buf[-1] else #outOfBounds -> 77;\n  st + neg_probe\n}\nmain() -> int {\n  base = [10, 20, 30];\n  ext = base.push(40);\n  rec0 = { lo: 3, hi: 9 };\n  rec1 = rec0 with { hi = rec0.hi + 3 };\n  buf = build_buf(6);\n  fold_buf(buf) + base.len * 1000 + ext.len * 100 + base[1] + rec1.lo + rec1.hi\n}\n",
-        expected: 4147,
-        extra_c_checks: "",
-        needs_rt_shim: true,
-    },
+/// `(name, source, expected, extra_c_checks, needs_rt_shim)`
+const SINGLE_FILE_PROGRAMS: &[(&str, &str, i64, &str, bool)] = &[
+    (
+        "01_arith_bitwise_const",
+        "SCALE = 7;\ncompute(a: int, b: int) -> int {\n  x = (a + b) * SCALE - (a div 2);\n  y = bitXor(bitOr(a, b), bitAnd(a, 15));\n  z = shl(1, 4) + shr(64, 2);\n  flag = if (a > 0) && (b != 0) then 1 else 0;\n  neg = -b + (if !false then 3 else 0);\n  x + y + z + flag + neg\n}\nmain() -> int = compute(19, 5);\n",
+        210,
+        "extern int64_t compute(int64_t, int64_t); if (compute(19, 5) != 210) return 10;",
+        false,
+    ),
+    (
+        "02_recursive_fib",
+        "fib(n: int) -> int = if n <= 1 then n else fib(n - 1) + fib(n - 2);\nmain() -> int = fib(20);\n",
+        6765,
+        "extern int64_t fib(int64_t); if (fib(0) != 0 || fib(1) != 1 || fib(10) != 55) return 11;",
+        false,
+    ),
+    (
+        "03_while_loop_sum",
+        "sum_to(n: int) -> int = loop {\n  initial i = 1;\n  initial acc = 0;\n  while i <= n;\n  acc' = acc + i;\n  i' = i + 1;\n  acc\n};\nsum_even_capped(n: int, cap: int) -> int {\n  r = loop i {\n    initial .acc = 0;\n    while i <= n;\n    if acc >= cap { break; };\n    if i mod 2 == 0 { acc' = acc + i; };\n  };\n  r.acc\n}\nmain() -> int = sum_to(100) + sum_even_capped(30, 50);\n",
+        5106,
+        "extern int64_t sum_to(int64_t); if (sum_to(10) != 55 || sum_to(100) != 5050) return 12;",
+        false,
+    ),
+    (
+        "04_mutual_calls",
+        "is_even(n: int) -> int = if n == 0 then 1 else is_odd(n - 1);\nis_odd(n: int) -> int = if n == 0 then 0 else is_even(n - 1);\ncollatz(n: int) -> int = loop {\n  initial x = n;\n  initial steps = 0;\n  while x > 1;\n  if x mod 2 == 0 { x' = x div 2; } else { x' = x * 3 + 1; };\n  steps' = steps + 1;\n  steps\n};\nmain() -> int = is_even(42) * 1000 + is_odd(43) * 100 + collatz(27);\n",
+        1211,
+        "extern int64_t is_even(int64_t); extern int64_t is_odd(int64_t); if (is_even(100000) != 1 || is_odd(100001) != 1) return 13;",
+        false,
+    ),
+    (
+        "05_tail_countdown",
+        "tail_sum(n: int, acc: int) -> int = if n <= 0 then acc else tail_sum(n - 1, acc + n);\nmain() -> int = tail_sum(200000, 0);\n",
+        20_000_100_000,
+        "extern int64_t tail_sum(int64_t, int64_t); if (tail_sum(200000, 0) != 20000100000LL) return 14;",
+        false,
+    ),
+    (
+        "06_if_else_branching",
+        "classify(x: int) -> int {\n  if x < 0 { neg = -x; neg * 3 } else if x == 0 { 77 } else if x > 10 { x + 100 } else { x * 2 }\n}\nmain() -> int = classify(-5) + classify(0) + classify(6) + classify(25);\n",
+        229,
+        "extern int64_t classify(int64_t); if (classify(-5) != 15 || classify(0) != 77 || classify(6) != 12 || classify(25) != 125) return 15;",
+        false,
+    ),
+    (
+        "07_cryptosafe_cmov_select",
+        "@cryptosafe\nct_select(cond: int with taint(#secret), a: int with taint(#secret), b: int with taint(#secret)) -> int = if cond != 0 then a else b;\nmain() -> int = ct_select(1, 1337, 9999) + ct_select(0, 1337, 42);\n",
+        1379,
+        "extern int64_t ct_select(int64_t, int64_t, int64_t); if (ct_select(1, 1337, 9999) != 1337 || ct_select(0, 1337, 9999) != 9999 || ct_select(-7, -55, 88) != -55) return 16;",
+        false,
+    ),
+    (
+        "08_structs_and_tuples",
+        "struct Vec2 { x: int, y: int }\nnorm_sq_shifted(x: int, y: int) -> int {\n  p = Vec2(x:, y:);\n  q = p with { x = p.x + 1 };\n  pair = (q.x * q.x, q.y * q.y);\n  (dx, dy) = pair;\n  dx + dy + pair[0]\n}\nmain() -> int = norm_sq_shifted(3, 4);\n",
+        48,
+        "extern int64_t norm_sq_shifted(int64_t, int64_t); if (norm_sq_shifted(3, 4) != 48) return 17;",
+        false,
+    ),
+    (
+        "09_multi_fn_pipeline",
+        "BASE = 10;\nsq(x: int) -> int = x * x;\nstep_mix(k: int, acc: int) -> int = if k mod 2 == 0 then acc + sq(k) else acc + k + BASE;\nrun_pipeline(n: int) -> int = loop {\n  initial i = 1;\n  initial acc = 0;\n  while i <= n;\n  acc' = step_mix(i, acc);\n  i' = i + 1;\n  acc\n};\nmain() -> int = run_pipeline(12);\n",
+        460,
+        "extern int64_t run_pipeline(int64_t); if (run_pipeline(12) != 460) return 18;",
+        false,
+    ),
+    (
+        "11_dot_assign_loops_and_ifs",
+        "struct Pair { a: int, b: int }\nfib_pair(n: int) -> int = loop {\n  initial p: Pair = Pair(a: 1, b: 1);\n  initial i = 0;\n  while i < n;\n  p' = p with { a = p.b, b = p.a + p.b };\n  i' = i + 1;\n  p.a\n};\nstep_scan(n: int) -> int {\n  r = loop k {\n    initial .total = 0;\n    initial .hits = 0;\n    while k < n;\n    if k >= 12 { break; };\n    w = if k mod 3 == 0 then k * 2 else if k mod 2 == 0 then k + 1 else 0;\n    if w > 0 { total' = total + w; hits' = hits + 1; };\n  };\n  box_r = if r.hits > 5 { .lo = r.hits; .hi = r.total; } else { .lo = 0; .hi = r.total + 1; };\n  box_r.lo * 100 + box_r.hi\n}\nuntil_pow2(lim: int) -> int = loop {\n  initial v = 1;\n  v' = v * 2;\n  until v >= lim;\n  v\n};\nmain() -> int = fib_pair(10) + step_scan(20) + until_pow2(50);\n",
+        981,
+        "extern int64_t fib_pair(int64_t); extern int64_t until_pow2(int64_t); if (fib_pair(10) != 89 || until_pow2(50) != 128) return 21;",
+        false,
+    ),
+    (
+        "12_tagged_atoms_and_match",
+        "type OptInt = #some(int) | #none;\ntype ResInt = #ok(int) | #err(int);\nsafe_div(a: int, b: int) -> ResInt = if b == 0 then #err(-1) else #ok(a div b);\nfind_pos(x: int) -> OptInt = if x > 0 then #some(x * 2) else #none;\nclassify_res(r: ResInt) -> int = match r { #ok(v) -> v + 100, #err(code) -> code * 7 };\nunwrap_opt(o: OptInt, dflt: int) -> int = match o { #some(v) -> v, #none -> dflt };\nguarded_match(n: int) -> int = match n { 0 -> 10, k where k < 0 -> -k, (1 | 2) -> 50, k -> k * 3 };\ndiv_else(a: int, b: int) -> int = a div b else #divByZero -> -99;\nmain() -> int {\n  a = classify_res(safe_div(84, 4));\n  b = classify_res(safe_div(84, 0));\n  c = unwrap_opt(find_pos(15), 9) + unwrap_opt(find_pos(-3), 9);\n  d = guarded_match(0) + guarded_match(-6) + guarded_match(2) + guarded_match(5);\n  e = div_else(35, 5) + div_else(35, 0);\n  a + b + c + d + e\n}\n",
+        142,
+        "extern int64_t guarded_match(int64_t); extern int64_t div_else(int64_t, int64_t); if (guarded_match(-9) != 9 || div_else(10, 0) != -99) return 22;",
+        false,
+    ),
+    (
+        "13_structs_records_arrays_pipeline",
+        "struct Acc3 { sum: int, count: int, max_v: int }\nstep_acc(st: Acc3, v: int) -> Acc3 = st with {\n  sum = st.sum + v,\n  count = st.count + 1,\n  max_v = if v > st.max_v then v else st.max_v,\n};\nbuild_buf(n: int) -> [int] = loop i {\n  initial xs: [int] = [];\n  while i < n;\n  xs' = xs.push((i * 17 + 5) mod 256);\n  xs\n};\nfold_buf(buf: [int]) -> int {\n  st = loop i {\n    initial acc: Acc3 = Acc3(sum: 0, count: 0, max_v: -1);\n    initial oob_hits = 0;\n    while i < buf.len + 2;\n    v = buf[i] else #outOfBounds -> -1;\n    if v < 0 { oob_hits' = oob_hits + 1; } else { acc' = step_acc(acc, v); };\n    acc.sum + acc.count * 10 + acc.max_v + oob_hits * 100\n  };\n  neg_probe = buf[-1] else #outOfBounds -> 77;\n  st + neg_probe\n}\nmain() -> int {\n  base = [10, 20, 30];\n  ext = base.push(40);\n  rec0 = { lo: 3, hi: 9 };\n  rec1 = rec0 with { hi = rec0.hi + 3 };\n  buf = build_buf(6);\n  fold_buf(buf) + base.len * 1000 + ext.len * 100 + base[1] + rec1.lo + rec1.hi\n}\n",
+        4147,
+        "",
+        true,
+    ),
 ];
 
 fn write_multimodule_program(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
-    fs::write(
-        dir.join("zed.manifest"),
-        "version = \"0.1.0\";\ncompiler = \"0.1.0\";\n",
-    )?;
-    fs::write(
-        dir.join("math_ops.zed"),
-        "FACTOR = 3;\nlocal hidden_bias(x: int) -> int = x + 1;\nscale_add(a: int, b: int) -> int = (a + b) * FACTOR + hidden_bias(a);\neuc_div_rem(a: int, b: int[1..]) -> int = (a div b) * 10 + (a mod b);\n",
-    )?;
-    fs::write(
-        dir.join("geom_ops.zed"),
-        "import math_ops.{FACTOR, scale_add};\nstruct Rect { w: int, h: int }\nrect_score(r: Rect) -> int = scale_add(r.w, r.h) + r.w * r.h * FACTOR;\ngrow_rect(r: Rect, dw: int) -> Rect = r with { w = r.w + dw };\n",
-    )?;
-    let main_p = dir.join("main.zed");
-    fs::write(
-        &main_p,
-        "import geom_ops.{Rect, grow_rect, rect_score};\nimport math_ops.{euc_div_rem, scale_add};\nlocal hidden_bias(x: int) -> int = x * 10;\nmain() -> int {\n  r0 = Rect(w: 4, h: 5);\n  r1 = grow_rect(r0, 2);\n  s = rect_score(r1);\n  d = euc_div_rem(-7, 3);\n  s + scale_add(2, 3) + d + hidden_bias(4)\n}\n",
-    )?;
-    Ok(main_p)
+    let files = [
+        (
+            "zed.manifest",
+            "version = \"0.1.0\";\ncompiler = \"0.1.0\";\n",
+        ),
+        (
+            "math_ops.zed",
+            "FACTOR = 3;\nlocal hidden_bias(x: int) -> int = x + 1;\nscale_add(a: int, b: int) -> int = (a + b) * FACTOR + hidden_bias(a);\neuc_div_rem(a: int, b: int[1..]) -> int = (a div b) * 10 + (a mod b);\n",
+        ),
+        (
+            "geom_ops.zed",
+            "import math_ops.{FACTOR, scale_add};\nstruct Rect { w: int, h: int }\nrect_score(r: Rect) -> int = scale_add(r.w, r.h) + r.w * r.h * FACTOR;\ngrow_rect(r: Rect, dw: int) -> Rect = r with { w = r.w + dw };\n",
+        ),
+        (
+            "main.zed",
+            "import geom_ops.{Rect, grow_rect, rect_score};\nimport math_ops.{euc_div_rem, scale_add};\nlocal hidden_bias(x: int) -> int = x * 10;\nmain() -> int {\n  r0 = Rect(w: 4, h: 5);\n  r1 = grow_rect(r0, 2);\n  s = rect_score(r1);\n  d = euc_div_rem(-7, 3);\n  s + scale_add(2, 3) + d + hidden_bias(4)\n}\n",
+        ),
+    ];
+    for (name, body) in files {
+        fs::write(dir.join(name), body)?;
+    }
+    Ok(dir.join("main.zed"))
 }
 
 #[test]
 fn stage1_driver_hygiene_canon_fmt_docs_and_four_way_parity() -> TestRes {
     let dir = stage1_driver_dir();
     let files = sorted_zed_files(&dir)?;
-    assert!(
-        files.len() >= 30,
-        "expected >= 30 modules, got {}",
-        files.len()
-    );
+    assert!(files.len() >= 30);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     for (idx, path) in files.iter().enumerate() {
         let src = fs::read_to_string(path)?;
-        let rel = path.strip_prefix(repo_root())?;
-        let loc = src.lines().count();
-        assert!(loc <= 500, "{rel:?} has {loc} lines > 500");
+        let rel = path.strip_prefix(&root)?;
+        assert!(src.lines().count() <= 500, "{rel:?} > 500 lines");
         for (lno, line) in src.lines().enumerate() {
             assert!(
                 line.chars().count() <= 110,
-                "{rel:?}:{} exceeds 110 cols ({})",
-                lno + 1,
-                line.chars().count()
+                "{rel:?}:{} > 110 cols",
+                lno + 1
             );
             assert!(
                 !line.contains("else _ ->")
                     && !(line.starts_with(' ') && line.trim_start().starts_with("local ")),
-                "{rel:?}:{} violates DotAssign hygiene: {line}",
+                "{rel:?}:{} DotAssign hygiene: {line}",
                 lno + 1
             );
         }
@@ -441,15 +448,18 @@ fn stage1_driver_hygiene_canon_fmt_docs_and_four_way_parity() -> TestRes {
         for decl_id in &p1.top_decls {
             if let Some(Decl::Function { name, .. }) = p1.arena.decl(*decl_id) {
                 let sp = p1.arena.decl_span(*decl_id).ok_or("missing span")?;
-                let fn_lines = src[sp.start.as_usize()..sp.end.as_usize()].lines().count();
-                let nm = int1.resolve(*name).unwrap_or("?");
-                assert!(fn_lines <= 80, "{rel:?}::{nm} has {fn_lines} lines > 80");
+                let n = src[sp.start.as_usize()..sp.end.as_usize()].lines().count();
+                assert!(
+                    n <= 80,
+                    "{rel:?}::{} has {n} lines > 80",
+                    int1.resolve(*name).unwrap_or("?")
+                );
             }
         }
         let fmt1 = format_source_canonical_with_mode(fid, &src, DotAssign)
-            .map_err(|e| format!("{rel:?} fmt error: {e:?}"))?;
+            .map_err(|e| format!("{rel:?} fmt: {e:?}"))?;
         let fmt2 = format_source_canonical_with_mode(fid, &fmt1.formatted, DotAssign)
-            .map_err(|e| format!("{rel:?} fmt2 error: {e:?}"))?;
+            .map_err(|e| format!("{rel:?} fmt2: {e:?}"))?;
         assert_eq!(fmt1.formatted, fmt2.formatted, "{rel:?} fmt not idempotent");
         let mut int2 = Interner::new();
         let p2 =
@@ -464,13 +474,12 @@ fn stage1_driver_hygiene_canon_fmt_docs_and_four_way_parity() -> TestRes {
             &p2.top_decls,
             DotAssign,
         )
-        .map_err(|m| format!("{rel:?} AST drift after CanonFmt: {m:?}"))?;
+        .map_err(|m| format!("{rel:?} AST drift: {m:?}"))?;
         assert_eq!(
             src, fmt1.formatted,
             "{rel:?} drifts from CanonFmt(DotAssign)"
         );
     }
-
     let doc_ws = extract_doc_workspace(
         &dir,
         DocSiteConfig {
@@ -482,7 +491,7 @@ fn stage1_driver_hygiene_canon_fmt_docs_and_four_way_parity() -> TestRes {
     let doc_rep = verify_doc_workspace(&doc_ws, DotAssign)?;
     assert!(
         doc_rep.errors.is_empty(),
-        "doc verification errors:\n{}",
+        "doc errors:\n{}",
         doc_rep
             .errors
             .iter()
@@ -519,24 +528,22 @@ fn stage1_driver_hygiene_canon_fmt_docs_and_four_way_parity() -> TestRes {
 }
 
 fn verify_disasm_invariants(case_name: &str, obj_path: &Path) -> TestRes {
-    if case_name != "05_tail_countdown" && case_name != "07_cryptosafe_cmov_select" {
-        return Ok(());
-    }
+    let (sym, is_tail) = match case_name {
+        "05_tail_countdown" => ("<tail_sum>:", true),
+        "07_cryptosafe_cmov_select" => ("<ct_select>:", false),
+        _ => return Ok(()),
+    };
     let dis = Command::new("/usr/bin/objdump")
         .args(["-d", "-M", "intel"])
         .arg(obj_path)
         .output()?;
     assert!(dis.status.success());
     let asm = String::from_utf8(dis.stdout)?;
-    if case_name == "05_tail_countdown" {
-        let s = asm.find("<tail_sum>:").ok_or("missing <tail_sum>:")?;
-        let e = asm[s..].find("<zed_main>:").unwrap_or(asm.len() - s);
-        let fn_asm = &asm[s..s + e];
+    let s = asm.find(sym).ok_or_else(|| format!("missing {sym}"))?;
+    let fn_asm = &asm[s..s + asm[s..].find("<zed_main>:").unwrap_or(asm.len() - s)];
+    if is_tail {
         assert!(fn_asm.contains("\tjmp ") && !fn_asm.contains("\tcall "));
     } else {
-        let s = asm.find("<ct_select>:").ok_or("missing <ct_select>:")?;
-        let e = asm[s..].find("<zed_main>:").unwrap_or(asm.len() - s);
-        let fn_asm = &asm[s..s + e];
         assert!(fn_asm.contains("cmovne") && fn_asm.contains("xor"));
         for bad in [
             "\tje ", "\tjne ", "\tjz ", "\tjnz ", "\tjl ", "\tjg ", "\tjle ", "\tjge ", "\tidiv ",
@@ -545,6 +552,64 @@ fn verify_disasm_invariants(case_name: &str, obj_path: &Path) -> TestRes {
             assert!(!fn_asm.contains(bad), "forbidden `{bad}` in ct_select");
         }
     }
+    Ok(())
+}
+
+fn assert_neg_emit(exe: &Path, tag: &str, in_p: &Path, out_p: &Path, want: &str) -> TestRes {
+    let res = Command::new(exe)
+        .arg("emit-obj")
+        .arg(in_p)
+        .arg(out_p)
+        .output()?;
+    assert!(!res.status.success(), "[{tag}] expected non-zero exit");
+    let stderr = String::from_utf8(res.stderr)?;
+    assert!(stderr.contains(want), "[{tag}] `{stderr}` missing `{want}`");
+    assert!(!out_p.exists(), "[{tag}] `.o` written on error");
+    Ok(())
+}
+
+fn run_mm_neg(exe: &Path, tag: &str, files: &[(&str, &str)], entry: &str, want: &str) -> TestRes {
+    let sub = TempDirGuard::new(tag)?;
+    for &(fname, body) in files {
+        fs::write(sub.path().join(fname), body)?;
+    }
+    assert_neg_emit(
+        exe,
+        tag,
+        &sub.path().join(entry),
+        &sub.path().join("out.o"),
+        want,
+    )
+}
+
+fn verify_cli_check_and_fmt(exe: &Path, src_path: &Path, tag: &str) -> TestRes {
+    let chk = Command::new(exe)
+        .env_clear()
+        .env("PATH", "/nonexistent")
+        .args(["check"])
+        .arg(src_path)
+        .output()?;
+    assert!(
+        chk.status.success(),
+        "[{tag}] check failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+    assert!(String::from_utf8(chk.stdout)?.starts_with("ok: functions="));
+    let fmt_out = Command::new(exe)
+        .env_clear()
+        .env("PATH", "/nonexistent")
+        .args(["fmt"])
+        .arg(src_path)
+        .output()?;
+    assert!(fmt_out.status.success());
+    let fmt_txt = String::from_utf8(fmt_out.stdout)?;
+    let mut fi = Interner::new();
+    assert!(
+        parse_module_with_mode(FileId(0), &fmt_txt, &mut fi, DotAssign)
+            .errors
+            .is_empty(),
+        "[{tag}] fmt output unparseable:\n{fmt_txt}"
+    );
     Ok(())
 }
 
@@ -623,143 +688,93 @@ fn verify_fail_closed_negatives(stage1_exe: &Path, work: &Path) -> TestRes {
     ];
     for &(tag, bad_src, want_err) in neg_single {
         let in_p = work.join(format!("{tag}.zed"));
-        let out_p = work.join(format!("{tag}.o"));
         fs::write(&in_p, bad_src)?;
-        let res = Command::new(stage1_exe)
-            .args(["emit-obj"])
-            .arg(&in_p)
-            .arg(&out_p)
-            .output()?;
-        assert!(!res.status.success(), "[{tag}] expected non-zero exit");
-        let stderr = String::from_utf8(res.stderr)?;
-        assert!(
-            stderr.contains(want_err),
-            "[{tag}] `{stderr}` missing `{want_err}`"
-        );
-        assert!(!out_p.exists(), "[{tag}] `.o` written on error");
+        assert_neg_emit(
+            stage1_exe,
+            tag,
+            &in_p,
+            &work.join(format!("{tag}.o")),
+            want_err,
+        )?;
     }
-
-    struct MultiModNeg {
-        tag: &'static str,
-        files: &'static [(&'static str, &'static str)],
-        entry: &'static str,
-        want_err: &'static str,
-    }
-    let mm_negs: &[MultiModNeg] = &[
-        MultiModNeg {
-            tag: "neg_import_cycle",
-            files: &[
-                (
-                    "a.zed",
-                    "import b.{fb};\nfa(x: int) -> int = fb(x) + 1;\nmain() -> int = fa(1);\n",
-                ),
-                ("b.zed", "import a.{fa};\nfb(x: int) -> int = fa(x) + 1;\n"),
-            ],
-            entry: "a.zed",
-            want_err: "#importCycle",
-        },
-        MultiModNeg {
-            tag: "neg_import_self_cycle",
-            files: &[(
-                "self_c.zed",
-                "import self_c.{f};\nf(x: int) -> int = x;\nmain() -> int = f(1);\n",
-            )],
-            entry: "self_c.zed",
-            want_err: "#importCycle",
-        },
-        MultiModNeg {
-            tag: "neg_import_unknown_sym",
-            files: &[
-                ("helper.zed", "pub_fn(x: int) -> int = x + 1;\n"),
-                (
-                    "entry.zed",
-                    "import helper.{does_not_exist};\nmain() -> int = does_not_exist(1);\n",
-                ),
-            ],
-            entry: "entry.zed",
-            want_err: "unknown imported symbol",
-        },
-        MultiModNeg {
-            tag: "neg_import_local_sym",
-            files: &[
-                (
-                    "helper.zed",
-                    "local secret_fn(x: int) -> int = x + 1;\npub_fn(x: int) -> int = secret_fn(x);\n",
-                ),
-                (
-                    "entry.zed",
-                    "import helper.{secret_fn};\nmain() -> int = secret_fn(1);\n",
-                ),
-            ],
-            entry: "entry.zed",
-            want_err: "cannot import local symbol",
-        },
-    ];
-    for case in mm_negs {
-        let sub = TempDirGuard::new(case.tag)?;
-        for &(fname, body) in case.files {
-            fs::write(sub.path().join(fname), body)?;
-        }
-        let out_p = sub.path().join("out.o");
-        let res = Command::new(stage1_exe)
-            .args(["emit-obj"])
-            .arg(sub.path().join(case.entry))
-            .arg(&out_p)
-            .output()?;
-        assert!(
-            !res.status.success(),
-            "[{}] expected non-zero exit",
-            case.tag
-        );
-        let stderr = String::from_utf8(res.stderr)?;
-        assert!(
-            stderr.contains(case.want_err),
-            "[{}] `{stderr}` missing `{}`",
-            case.tag,
-            case.want_err
-        );
-        assert!(!out_p.exists(), "[{}] `.o` written on error", case.tag);
-    }
+    run_mm_neg(
+        stage1_exe,
+        "neg_import_cycle",
+        &[
+            (
+                "a.zed",
+                "import b.{fb};\nfa(x: int) -> int = fb(x) + 1;\nmain() -> int = fa(1);\n",
+            ),
+            ("b.zed", "import a.{fa};\nfb(x: int) -> int = fa(x) + 1;\n"),
+        ],
+        "a.zed",
+        "#importCycle",
+    )?;
+    run_mm_neg(
+        stage1_exe,
+        "neg_import_self_cycle",
+        &[(
+            "self_c.zed",
+            "import self_c.{f};\nf(x: int) -> int = x;\nmain() -> int = f(1);\n",
+        )],
+        "self_c.zed",
+        "#importCycle",
+    )?;
+    run_mm_neg(
+        stage1_exe,
+        "neg_import_unknown_sym",
+        &[
+            ("helper.zed", "pub_fn(x: int) -> int = x + 1;\n"),
+            (
+                "entry.zed",
+                "import helper.{does_not_exist};\nmain() -> int = does_not_exist(1);\n",
+            ),
+        ],
+        "entry.zed",
+        "unknown imported symbol",
+    )?;
+    run_mm_neg(
+        stage1_exe,
+        "neg_import_local_sym",
+        &[
+            (
+                "helper.zed",
+                "local secret_fn(x: int) -> int = x + 1;\npub_fn(x: int) -> int = secret_fn(x);\n",
+            ),
+            (
+                "entry.zed",
+                "import helper.{secret_fn};\nmain() -> int = secret_fn(1);\n",
+            ),
+        ],
+        "entry.zed",
+        "cannot import local symbol",
+    )?;
 
     // Live runtime division-by-zero hardware trap guard (`ud2` on `b == 0`).
-    let div_src = work.join("rt_div_guard.zed");
-    let div_obj = work.join("rt_div_guard.o");
+    let (div_src, div_obj) = (work.join("rt_div_guard.zed"), work.join("rt_div_guard.o"));
     fs::write(
         &div_src,
         "div_rt(a: int, b: int) -> int = a div b;\nmain() -> int = div_rt(10, 2);\n",
     )?;
-    assert!(
-        Command::new(stage1_exe)
-            .args(["emit-obj"])
-            .arg(&div_src)
-            .arg(&div_obj)
-            .output()?
-            .status
-            .success()
-    );
+    run_hermetic_emit("rt_div_guard", stage1_exe, work, &div_src, &div_obj)?;
     let dis = Command::new("/usr/bin/objdump")
         .args(["-d", "-M", "intel"])
         .arg(&div_obj)
         .output()?;
     assert!(String::from_utf8(dis.stdout)?.contains("ud2"));
-    let trap_c = work.join("rt_div_trap.c");
-    let trap_exe = work.join("rt_div_trap");
+    let (trap_c, trap_exe) = (work.join("rt_div_trap.c"), work.join("rt_div_trap"));
     fs::write(
         &trap_c,
         "#include <stdint.h>\nextern int64_t div_rt(int64_t, int64_t);\nint main(void) { return (int)div_rt(10, 0); }\n",
     )?;
-    assert!(
-        Command::new("/usr/bin/cc")
-            .args(["-O2", "-no-pie"])
-            .arg(&trap_c)
-            .arg(&div_obj)
-            .args(["-o"])
-            .arg(&trap_exe)
-            .output()?
-            .status
-            .success()
-    );
-    assert!(!Command::new(&trap_exe).output()?.status.success());
+    let cc = Command::new("/usr/bin/cc")
+        .args(["-O2", "-no-pie"])
+        .arg(&trap_c)
+        .arg(&div_obj)
+        .args(["-o"])
+        .arg(&trap_exe)
+        .output()?;
+    assert!(cc.status.success() && !Command::new(&trap_exe).output()?.status.success());
     Ok(())
 }
 
@@ -769,123 +784,49 @@ fn stage1_native_elf_compiles_13_programs_executes_on_hardware_hermetic_and_fail
     let ws = stage_combined_workspace("hw_e2e")?;
     let bin_dir = TempDirGuard::new("bin")?;
     let stage1_exe = bin_dir.path().join("stage1");
-    let exe_size = build_native_stage1_exe(ws.path(), &stage1_exe)?;
-    assert!(exe_size > 100_000);
-
+    assert!(build_native_stage1_exe(ws.path(), &stage1_exe)? > 100_000);
     let ver = Command::new(&stage1_exe).arg("version").output()?;
     assert!(ver.status.success() && String::from_utf8(ver.stdout)?.contains("zed-stage1 0.1.0"));
 
     // All 12 single-file programs (`01`..`09`, `11`..`13`) linked via BOTH GNU `ld` and `lld`.
     let work = TempDirGuard::new("progs")?;
-    for case in SINGLE_FILE_PROGRAMS {
-        let host_val = eval_host_zedc_i64(case.name, case.source)?;
-        assert_eq!(
-            host_val, case.expected,
-            "[{}] host zedc mismatch",
-            case.name
+    for &(name, source, expected, extra_c, needs_rt) in SINGLE_FILE_PROGRAMS {
+        let host_val = eval_host_zedc_i64(name, source)?;
+        assert_eq!(host_val, expected, "[{name}] host zedc mismatch");
+        let (src_path, obj_path) = (
+            work.path().join(format!("{name}.zed")),
+            work.path().join(format!("{name}.o")),
         );
-        let src_path = work.path().join(format!("{}.zed", case.name));
-        let obj_path = work.path().join(format!("{}.o", case.name));
-        fs::write(&src_path, case.source)?;
-
-        let chk = Command::new(&stage1_exe)
-            .args(["check"])
-            .arg(&src_path)
-            .output()?;
-        assert!(
-            chk.status.success(),
-            "[{}] check failed: {}",
-            case.name,
-            String::from_utf8_lossy(&chk.stderr)
-        );
-        assert!(String::from_utf8(chk.stdout)?.starts_with("ok: functions="));
-
-        let fmt_out = Command::new(&stage1_exe)
-            .args(["fmt"])
-            .arg(&src_path)
-            .output()?;
-        assert!(fmt_out.status.success());
-        let fmt_txt = String::from_utf8(fmt_out.stdout)?;
-        let mut fi = Interner::new();
-        assert!(
-            parse_module_with_mode(FileId(0), &fmt_txt, &mut fi, DotAssign)
-                .errors
-                .is_empty(),
-            "[{}] stage1 fmt output unparseable:\n{fmt_txt}",
-            case.name
-        );
-
-        let emit = Command::new(&stage1_exe)
-            .args(["emit-obj"])
-            .arg(&src_path)
-            .arg(&obj_path)
-            .output()?;
-        assert!(
-            emit.status.success(),
-            "[{}] emit-obj failed: {}",
-            case.name,
-            String::from_utf8_lossy(&emit.stderr)
-        );
-        let obj_bytes = fs::read(&obj_path)?;
-        assert!(obj_bytes.len() > 256 && &obj_bytes[0..4] == b"\x7fELF");
-        assert_eq!((obj_bytes[4], obj_bytes[18]), (2, 62));
-        let elf_info = inspect_elf64(&obj_bytes)?;
+        fs::write(&src_path, source)?;
+        verify_cli_check_and_fmt(&stage1_exe, &src_path, name)?;
+        run_hermetic_emit(name, &stage1_exe, work.path(), &src_path, &obj_path)?;
+        let ob = fs::read(&obj_path)?;
+        assert!(ob.len() > 256 && &ob[..4] == b"\x7fELF" && (ob[4], ob[18]) == (2, 62));
+        let elf_info = inspect_elf64(&ob)?;
         assert!(elf_info.defined.iter().any(|s| s.name == "zed_main"));
-        if !case.needs_rt_shim {
-            assert!(elf_info.undefined.is_empty());
-        }
-        verify_disasm_invariants(case.name, &obj_path)?;
-        link_dual_and_run_hw(
-            work.path(),
-            case.name,
-            &obj_path,
-            case.extra_c_checks,
-            case.needs_rt_shim,
-            host_val,
-        )?;
+        assert!(needs_rt || elf_info.undefined.is_empty());
+        verify_disasm_invariants(name, &obj_path)?;
+        link_dual_and_run_hw(work.path(), name, &obj_path, extra_c, needs_rt, host_val)?;
         eprintln!(
-            "[r8_stage1_real_compiler] LIVE HW PARITY OK (ld+lld) `{}`: stage1_x64 == host_zedc == {host_val} ({} B .o)",
-            case.name,
-            obj_bytes.len()
+            "[r8_stage1_real_compiler] LIVE HW PARITY OK (ld+lld) `{name}`: stage1_x64 == host_zedc == {host_val} ({} B .o)",
+            ob.len()
         );
     }
 
-    // Program `10_multimodule_imports`: 3 sibling `.zed` files, hermetic `PATH=/nonexistent` SHA-256,
-    // linked via BOTH GNU `ld` and `lld`, matching host Rust `zedc` bit-for-bit.
+    // Program `10_multimodule_imports`: 3 sibling `.zed` files, hermetic `PATH=/nonexistent` SHA-256.
     let mm_dir_a = TempDirGuard::new("mm_alpha_dir")?;
     let mm_dir_b = TempDirGuard::new("mm_beta_different_path")?;
     let mm_entry_a = write_multimodule_program(mm_dir_a.path())?;
     let mm_entry_b = write_multimodule_program(mm_dir_b.path())?;
     let mm_host = eval_host_zedc_workspace_i64("10_multimodule_imports", &mm_entry_a)?;
     assert_eq!(mm_host, 160);
-    assert!(
-        Command::new(&stage1_exe)
-            .args(["check"])
-            .arg(&mm_entry_a)
-            .output()?
-            .status
-            .success()
+    verify_cli_check_and_fmt(&stage1_exe, &mm_entry_a, "10_multimodule_imports")?;
+    let (mm_obj_a, mm_obj_b) = (
+        mm_dir_a.path().join("mm_a.o"),
+        mm_dir_b.path().join("mm_b.o"),
     );
-    let mm_obj_a = mm_dir_a.path().join("mm_a.o");
-    let mm_obj_b = mm_dir_b.path().join("mm_b.o");
-    for (dir, inp, outp) in [
-        (mm_dir_a.path(), &mm_entry_a, &mm_obj_a),
-        (mm_dir_b.path(), &mm_entry_b, &mm_obj_b),
-    ] {
-        let r = Command::new(&stage1_exe)
-            .current_dir(dir)
-            .env_clear()
-            .env("PATH", "/nonexistent")
-            .args(["emit-obj"])
-            .arg(inp)
-            .arg(outp)
-            .output()?;
-        assert!(
-            r.status.success(),
-            "hermetic multi-module emit-obj failed: {}",
-            String::from_utf8_lossy(&r.stderr)
-        );
-    }
+    run_hermetic_emit("mm_a", &stage1_exe, mm_dir_a.path(), &mm_entry_a, &mm_obj_a)?;
+    run_hermetic_emit("mm_b", &stage1_exe, mm_dir_b.path(), &mm_entry_b, &mm_obj_b)?;
     let mm_bytes_a = fs::read(&mm_obj_a)?;
     assert_eq!(mm_bytes_a, fs::read(&mm_obj_b)?);
     let mm_sha = sha256_hex(&mm_obj_a)?;
@@ -902,24 +843,156 @@ fn stage1_native_elf_compiles_13_programs_executes_on_hardware_hermetic_and_fail
         "[r8_stage1_real_compiler] LIVE HW PARITY + HERMETIC OK (ld+lld, PATH=/nonexistent) `10_multimodule_imports`: stage1_x64 == host_zedc == {mm_host} (sha256={mm_sha}, {} B .o)",
         mm_bytes_a.len()
     );
-
     verify_fail_closed_negatives(&stage1_exe, work.path())?;
-    assert_eq!(
-        Command::new(&stage1_exe)
-            .args(["emit-obj"])
-            .output()?
-            .status
-            .code(),
-        Some(2)
+    let c1 = Command::new(&stage1_exe)
+        .arg("emit-obj")
+        .output()?
+        .status
+        .code();
+    let c2 = Command::new(&stage1_exe)
+        .arg("check")
+        .arg(work.path().join("no.zed"))
+        .output()?
+        .status
+        .code();
+    assert_eq!((c1, c2), (Some(2), Some(1)));
+    Ok(())
+}
+
+fn run_hermetic_emit(tag: &str, exe: &Path, cwd: &Path, entry: &Path, out_obj: &Path) -> TestRes {
+    let r = Command::new(exe)
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/nonexistent")
+        .arg("emit-obj")
+        .arg(entry)
+        .arg(out_obj)
+        .output()?;
+    assert!(
+        r.status.success(),
+        "[{tag}] emit-obj failed ({:?}):\n{}\n{}",
+        r.status,
+        String::from_utf8_lossy(&r.stdout),
+        String::from_utf8_lossy(&r.stderr)
     );
-    assert_eq!(
-        Command::new(&stage1_exe)
-            .args(["check"])
-            .arg(work.path().join("does_not_exist.zed"))
-            .output()?
-            .status
-            .code(),
-        Some(1)
+    Ok(())
+}
+
+type StageArtifact = (PathBuf, PathBuf, String, String, usize, f64);
+
+fn self_compile_stage(
+    tag: &str,
+    exe: &Path,
+    ws: &Path,
+    bins: &Path,
+    name: &str,
+) -> Result<StageArtifact, Box<dyn Error>> {
+    let t0 = std::time::Instant::now();
+    let obj = bins.join(format!("{name}.o"));
+    run_hermetic_emit(tag, exe, ws, &ws.join("stage1_driver/main.zed"), &obj)?;
+    let sec = t0.elapsed().as_secs_f64();
+    let info = inspect_elf64(&fs::read(&obj)?)?;
+    assert!(info.defined.iter().any(|s| s.name == "zed_main"));
+    let out_exe = bins.join(name);
+    link_stage_cli_exe(bins, name, &obj, &out_exe)?;
+    let (osha, esha) = (sha256_hex(&obj)?, sha256_hex(&out_exe)?);
+    Ok((obj, out_exe, osha, esha, info.defined.len(), sec))
+}
+
+fn emit_3stage_bit_exact(
+    stages: &[(&str, &Path); 3],
+    cwd: &Path,
+    tag: &str,
+    entry: &Path,
+) -> Result<(PathBuf, String), Box<dyn Error>> {
+    let mut shas = Vec::with_capacity(3);
+    let mut last_o = PathBuf::new();
+    for &(st, exe) in stages {
+        let out_o = cwd.join(format!("{tag}_{st}.o"));
+        run_hermetic_emit(&format!("{st}/{tag}"), exe, cwd, entry, &out_o)?;
+        shas.push(sha256_hex(&out_o)?);
+        last_o = out_o;
+    }
+    assert_eq!(shas[0], shas[1], "[{tag}] stage1(P) != stage2(P)");
+    assert_eq!(shas[1], shas[2], "[{tag}] stage2(P) != stage3(P)");
+    Ok((last_o, shas[2].clone()))
+}
+
+#[test]
+fn stage1_compiles_stage2_and_stage3_bit_identical_fixpoint_on_live_hardware() -> TestRes {
+    let t_start = std::time::Instant::now();
+    let ws_a = stage_combined_workspace("selfcompile_ws_alpha")?;
+    let ws_b = stage_combined_workspace("selfcompile_ws_beta_other_dir")?;
+    let bin_dir = TempDirGuard::new("selfcompile_bins")?;
+
+    // 1. Host Rust `zedc` builds standalone native Linux x86-64 `stage1`.
+    let stage1_exe = bin_dir.path().join("stage1");
+    assert!(build_native_stage1_exe(ws_a.path(), &stage1_exe)? > 100_000);
+
+    // 2. `stage1` compiles its own full pure-Zed compiler tree -> `stage2.o` -> `stage2`.
+    let (s2_obj, s2_exe, s2_osha, s2_esha, s2_fns, s2_sec) =
+        self_compile_stage("s1->s2", &stage1_exe, ws_a.path(), bin_dir.path(), "stage2")?;
+    eprintln!(
+        "[r8_stage1_real_compiler] STAGE1 -> STAGE2 OK in {s2_sec:.2}s: stage2.o={} B (sha256={s2_osha}), stage2={} B (sha256={s2_esha}), defined_fns={s2_fns}",
+        fs::metadata(&s2_obj)?.len(),
+        fs::metadata(&s2_exe)?.len()
+    );
+    let s2_ver = Command::new(&s2_exe)
+        .env_clear()
+        .env("PATH", "/nonexistent")
+        .arg("version")
+        .output()?;
+    assert!(s2_ver.status.success() && String::from_utf8(s2_ver.stdout)?.contains("zed-stage1"));
+
+    // 3. `stage2` compiles the exact same tree (different dir) -> `stage3.o` -> `stage3`.
+    let (s3_obj, s3_exe, s3_osha, s3_esha, _, s3_sec) =
+        self_compile_stage("s2->s3", &s2_exe, ws_b.path(), bin_dir.path(), "stage3")?;
+    eprintln!(
+        "[r8_stage1_real_compiler] STAGE2 -> STAGE3 OK in {s3_sec:.2}s: stage3.o={} B (sha256={s3_osha}), stage3={} B (sha256={s3_esha})",
+        fs::metadata(&s3_obj)?.len(),
+        fs::metadata(&s3_exe)?.len()
+    );
+
+    // 4. PROVE EXACT BIT-FOR-BIT SELF-COMPILATION FIXPOINT (`stage2.o == stage3.o` AND `stage2 == stage3`).
+    assert_eq!((&s2_osha, &s2_esha), (&s3_osha, &s3_esha));
+    assert_eq!(fs::read(&s2_obj)?, fs::read(&s3_obj)?);
+    assert_eq!(fs::read(&s2_exe)?, fs::read(&s3_exe)?);
+    eprintln!(
+        "[r8_stage1_real_compiler] BIT-IDENTICAL FIXPOINT PROVED: sha256(stage2.o)==sha256(stage3.o)=={s2_osha} AND sha256(stage2)==sha256(stage3)=={s2_esha}"
+    );
+
+    // 5. Prove `stage1`, `stage2`, AND `stage3` emit BIT-IDENTICAL `.o` on ALL 13 programs + HW parity!
+    let stages = [
+        ("s1", stage1_exe.as_path()),
+        ("s2", s2_exe.as_path()),
+        ("s3", s3_exe.as_path()),
+    ];
+    let work = TempDirGuard::new("selfcompile_13")?;
+    for &(name, source, expected, extra_c, needs_rt) in SINGLE_FILE_PROGRAMS {
+        let src = work.path().join(format!("{name}.zed"));
+        fs::write(&src, source)?;
+        let (o3, sha3) = emit_3stage_bit_exact(&stages, work.path(), name, &src)?;
+        link_dual_and_run_hw(
+            work.path(),
+            &format!("s3_{name}"),
+            &o3,
+            extra_c,
+            needs_rt,
+            expected,
+        )?;
+        eprintln!(
+            "[r8_stage1_real_compiler] 3-STAGE BIT-EXACT + HW OK `{name}`: sha256={sha3} ({} B, val={expected})",
+            fs::metadata(&o3)?.len()
+        );
+    }
+    let mm_dir = TempDirGuard::new("selfcompile_mm")?;
+    let mm_entry = write_multimodule_program(mm_dir.path())?;
+    let (mm_o3, msha3) = emit_3stage_bit_exact(&stages, mm_dir.path(), "10_mm", &mm_entry)?;
+    link_dual_and_run_hw(work.path(), "s3_10_multimodule", &mm_o3, "", false, 160)?;
+    verify_cli_check_and_fmt(&s2_exe, &mm_entry, "stage2_10_mm")?;
+    eprintln!(
+        "[r8_stage1_real_compiler] 3-STAGE BIT-EXACT + HW OK `10_multimodule_imports`: sha256={msha3} (total {:.2}s)",
+        t_start.elapsed().as_secs_f64()
     );
     Ok(())
 }

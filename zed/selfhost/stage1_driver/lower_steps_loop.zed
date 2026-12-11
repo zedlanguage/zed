@@ -16,13 +16,17 @@ import syntax.ast.ids.{TypeId};
 import stage1_driver.ir_build.{
   irb_emit_br_placeholder,
   irb_emit_jmp_placeholder,
+  irb_load_i64,
   irb_open_block,
   irb_patch_jmp_phi,
 };
 
+import stage1_driver.lower_box.{coerce_val_to_type, unbox_word_to_val};
+
 import stage1_driver.lower_frames.{
   AggVal,
   BlockStepFrame,
+  Emit,
   LoopBodyFrame,
   LoopInitFrame,
   LowerFrame,
@@ -40,16 +44,11 @@ import stage1_driver.lower_loop_util.{
   emit_until_split,
 };
 
-import stage1_driver.lower_util.{
-  expect_bool_vreg,
-  extract_init_target_info,
-  flatten_lower_val,
-  lower_val_type,
-  pop_val,
-  promote_to_tagged,
-};
+import stage1_driver.lower_util.{expect_bool_vreg, extract_init_target_info, flatten_lower_val, pop_val};
 
-import stage1_driver.s1_types.{resolve_s1_type, s1_assignable, s1_type_describe, s1_type_is_tagged};
+import stage1_driver.s1_type_res.{resolve_s1_type};
+
+import stage1_driver.s1_types.{S1Type};
 
 import stage1_driver.types.{CompileErr, err_check, err_lower};
 
@@ -128,6 +127,7 @@ local open_loop_header(m: Machine, lif: LoopInitFrame) -> Machine | CompileErr {
       break_snaps: [],
       consts: m.st.consts,
       exts: m.st.exts,
+      rodata: m.st.rodata,
       terminated: false,
     );
     match lif.parts.while_cond {
@@ -184,8 +184,8 @@ local step_loop_init_frame(ro: LowerRo, m: Machine, lif: LoopInitFrame) -> Machi
   }
 };
 
-/// Validates an optional declared type annotation [ty_opt] on a single `initial` variable [nm].
-local check_init_type(ro: LowerRo, st: LowerSt, nm: Utf8String, ty_opt: TypeId | #none, iv: LowerVal) -> (
+/// Validates an optional declared type annotation [ty_opt] on a single `initial` variable [_nm].
+local check_init_type(ro: LowerRo, st: LowerSt, _nm: Utf8String, ty_opt: TypeId | #none, iv: LowerVal) -> (
   LowerSt,
   LowerVal,
 )
@@ -199,48 +199,42 @@ local check_init_type(ro: LowerRo, st: LowerSt, nm: Utf8String, ty_opt: TypeId |
     }.s;
     match resolve_s1_type(ro.arena, ro.it, snames, ro.mod_env.aliases, tid) {
       #unknownType(unm) -> err_check("unknown `initial` type `" ++ unm ++ "`"),
-      want_ty -> {
-        got_ty = lower_val_type(iv);
-        if !s1_assignable(got_ty, want_ty) {
-          err_check(
-            "type mismatch in `initial "
-              ++ nm
-              ++ "`: expected `"
-              ++ s1_type_describe(want_ty)
-              ++ "`, got `"
-              ++ s1_type_describe(got_ty)
-              ++ "`",
-          )
-        } else if s1_type_is_tagged(want_ty) {
-          match promote_to_tagged(st.b, iv) {
-            #err(e) -> #err(e),
-            (b2, tv, pv, _t) -> (st with { b = b2 }, #tagged(tv, pv, want_ty)),
-          }
-        } else { (st, iv) }
+      want_ty -> match coerce_val_to_type(
+        ro.mod_env.aliases,
+        ro.mod_env.fns.len,
+        Emit(b: st.b, exts: st.exts),
+        iv,
+        want_ty,
+      ) {
+        #err(e) -> #err(e),
+        (em1, cv) -> (st with { b = em1.b, exts = em1.exts }, cv),
       },
     }
   },
 };
 
 /// Completes `#loopBodyDone` (emitting back-edge or scheduling `until` condition evaluation).
-local step_loop_body_done(m: Machine, lbf: LoopBodyFrame) -> Machine | CompileErr = match pop_val(m) {
+local step_loop_body_done(ro: LowerRo, m: Machine, lbf: LoopBodyFrame) -> Machine
+  | CompileErr = match pop_val(m) {
   #err(e) -> #err(e),
   (vs, _bv) -> {
     (st_nx, next_vs) = build_next_loop_vregs(m.st, lbf.names, lbf.shapes, lbf.hdr_vs, lbf.has_step);
     if st_nx.terminated {
-      (ex_st, ag) = close_loop_exit_block(lbf, st_nx.b, -1, next_vs, st_nx);
-      finish_loop_tail(lbf, ex_st, ag, m.frames, vs)
+      match close_loop_exit_block(ro, lbf, st_nx.b, -1, next_vs, st_nx) {
+        #err(e) -> #err(e),
+        (ex_st, ag) -> finish_loop_tail(lbf, ex_st, ag, m.frames, vs),
+      }
     } else {
       match lbf.parts.until_cond {
         #none -> {
           (b1, bj) = irb_emit_jmp_placeholder(st_nx.b);
           b2 = irb_patch_jmp_phi(b1, bj, lbf.hdr_blk, lbf.hdr_vs, next_vs);
-          (ex_st, ag) = close_loop_exit_block(lbf, b2, -1, next_vs, st_nx);
-          finish_loop_tail(lbf, ex_st, ag, m.frames, vs)
+          match close_loop_exit_block(ro, lbf, b2, -1, next_vs, st_nx) {
+            #err(e) -> #err(e),
+            (ex_st, ag) -> finish_loop_tail(lbf, ex_st, ag, m.frames, vs),
+          }
         },
         uc -> {
-          // Normative guard timing (`design/03-04 §4.1`): bare `x` reads frame `t - 1` (`hdr_vs`) while
-          // primed `x'` reads committed frame `t` (`next_vs`).
           p_names = loop k {
             initial .out: [Utf8String] = [];
             while k < lbf.names.len;
@@ -258,6 +252,68 @@ local step_loop_body_done(m: Machine, lbf: LoopBodyFrame) -> Machine | CompileEr
       }
     }
   },
+};
+
+/// Unpacks multi-target `initial` tuple initializer [iv] into [lif].
+local push_multi_init_tuple(
+  ro: LowerRo,
+  m: Machine,
+  vs: [LowerVal],
+  lif: LoopInitFrame,
+  tnames: [Utf8String],
+  eflags: [bool],
+  iv: LowerVal,
+) -> Machine | CompileErr = match iv {
+  #agg(ag) -> if ag.slots.len < tnames.len { err_check("multi-initial tuple arity mismatch") } else {
+    app = loop j {
+      initial .cb = m.st.b;
+      initial .ns = lif.names;
+      initial .iv_acc = lif.init_vals;
+      initial .efs = lif.exposed_flags;
+      while j < tnames.len;
+      (b1, lv_j) = unbox_word_to_val(
+        ro.mod_env,
+        cb,
+        gi(ag.slots, j, 0),
+        ag.slot_types[j] else #outOfBounds -> #int,
+      );
+      cb' = b1;
+      ns' = ns.push(tnames[j] else #outOfBounds -> "");
+      iv_acc' = iv_acc.push(lv_j);
+      efs' = efs.push(eflags[j] else #outOfBounds -> false);
+    };
+    m with {
+      st = m.st with { b = app.cb },
+      vals = vs,
+      frames = m.frames.push(
+        #loopInit(lif with { names = app.ns, init_vals = app.iv_acc, exposed_flags = app.efs }),
+      ),
+    }
+  },
+  #boxed(ptr, ty) -> {
+    etys: [S1Type] = match ty { #tuple(ts) -> ts, _ -> [] };
+    app = loop j {
+      initial .cb = m.st.b;
+      initial .ns = lif.names;
+      initial .iv_acc = lif.init_vals;
+      initial .efs = lif.exposed_flags;
+      while j < tnames.len;
+      (b1, wk) = irb_load_i64(cb, ptr, j * 8);
+      (b2, lv_j) = unbox_word_to_val(ro.mod_env, b1, wk, etys[j] else #outOfBounds -> #any);
+      cb' = b2;
+      ns' = ns.push(tnames[j] else #outOfBounds -> "");
+      iv_acc' = iv_acc.push(lv_j);
+      efs' = efs.push(eflags[j] else #outOfBounds -> false);
+    };
+    m with {
+      st = m.st with { b = app.cb },
+      vals = vs,
+      frames = m.frames.push(
+        #loopInit(lif with { names = app.ns, init_vals = app.iv_acc, exposed_flags = app.efs }),
+      ),
+    }
+  },
+  _ -> err_check("multi-initial requires tuple initializer"),
 };
 
 /// Records one evaluated `initial` initializer value into [lif].
@@ -284,28 +340,7 @@ local step_loop_init_push(
         m with { st = st2, vals = vs, frames = m.frames.push(#loopInit(lif2)) }
       },
     }
-  } else {
-    match iv {
-      #agg(ag) -> if ag.slots.len < tnames.len { err_check("multi-initial tuple arity mismatch") } else {
-        app = loop j {
-          initial .ns = lif.names;
-          initial .iv_acc = lif.init_vals;
-          initial .efs = lif.exposed_flags;
-          while j < tnames.len;
-          ns' = ns.push(tnames[j] else #outOfBounds -> "");
-          iv_acc' = iv_acc.push(#val(gi(ag.slots, j, 0), ag.slot_types[j] else #outOfBounds -> #int));
-          efs' = efs.push(eflags[j] else #outOfBounds -> false);
-        };
-        m with {
-          vals = vs,
-          frames = m.frames.push(
-            #loopInit(lif with { names = app.ns, init_vals = app.iv_acc, exposed_flags = app.efs }),
-          ),
-        }
-      },
-      _ -> err_check("multi-initial requires tuple initializer"),
-    }
-  },
+  } else { push_multi_init_tuple(ro, m, vs, lif, tnames, eflags, iv) },
 };
 
 /// Steps `loop` lifecycle frames (`#loopInit`, `#loopInitPush`, `#loopWhile`, `#loopBodyDone`,
@@ -348,15 +383,17 @@ step_loop_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | Compil
       },
     },
   },
-  #loopBodyDone(lbf) -> step_loop_body_done(m, lbf),
+  #loopBodyDone(lbf) -> step_loop_body_done(ro, m, lbf),
   #loopUntilDone(lbf, next_vs) -> match pop_val(m) {
     #err(e) -> #err(e),
     (vs, uv) -> match expect_bool_vreg(uv, "until condition") {
       #err(e) -> #err(e),
       v_stop -> {
         (b_after, u_jmp) = emit_until_split(m.st.b, v_stop, lbf.hdr_blk, lbf.hdr_vs, next_vs);
-        (ex_st, ag) = close_loop_exit_block(lbf, b_after, u_jmp, next_vs, m.st);
-        finish_loop_tail(lbf, ex_st, ag, m.frames, vs)
+        match close_loop_exit_block(ro, lbf, b_after, u_jmp, next_vs, m.st) {
+          #err(e) -> #err(e),
+          (ex_st, ag) -> finish_loop_tail(lbf, ex_st, ag, m.frames, vs),
+        }
       },
     },
   },

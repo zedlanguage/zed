@@ -41,21 +41,49 @@ local step_with_index(m: PMach, frame: PFrame) -> PMach | CompileErr = match fra
       fp_merge(sp, fp_span(m.p)),
     ),
     #ident(fnm) -> {
-      p1 = fp_bump(m.p);
-      match fp_cur(p1) {
-        #eq -> m with {
-          p = fp_bump(p1),
-          frames = m.frames.push(#withPush(recv, sp, acc, fnm)).push(#expr(0, false)),
+      path_st = loop {
+        initial .cur = fp_bump(m.p);
+        initial .segs: [SymId] = [fnm];
+        initial .err: CompileErr | #none = #none;
+        initial done = false;
+        while !done && match err { #none -> true, _ -> false };
+        match fp_cur(cur) {
+          #dot -> {
+            p1 = fp_bump(cur);
+            match fp_cur(p1) {
+              #ident(sn) -> {
+                segs' = segs.push(sn);
+                cur' = fp_bump(p1);
+              },
+              k -> {
+                err' = err_parse(
+                  "expected field name after `.` in `with`, found `" ++ tok_describe(k) ++ "`",
+                );
+              },
+            };
+          },
+          _ -> {
+            done' = true;
+          },
+        };
+      };
+      match path_st.err {
+        #err(e) -> #err(e),
+        #none -> match fp_cur(path_st.cur) {
+          #eq -> m with {
+            p = fp_bump(path_st.cur),
+            frames = m.frames.push(#withPush(recv, sp, acc, path_st.segs)).push(#expr(0, false)),
+          },
+          k -> err_parse("expected `=` in `with` update, found `" ++ tok_describe(k) ++ "`"),
         },
-        k -> err_parse("expected `=` in `with` update, found `" ++ tok_describe(k) ++ "`"),
       }
     },
     k -> err_parse("expected field name or `}` in `with`, found `" ++ tok_describe(k) ++ "`"),
   },
-  #withPush(recv, sp, acc, fnm) -> match pop_expr(m) {
+  #withPush(recv, sp, acc, path) -> match pop_expr(m) {
     #err(e) -> #err(e),
     (es, uv) -> {
-      acc2 = acc.push(FieldUpdate(path: [fnm], value: uv, span: sp));
+      acc2 = acc.push(FieldUpdate(path:, value: uv, span: sp));
       p1 = match fp_cur(m.p) { #comma -> fp_bump(m.p), _ -> m.p };
       m with { p = p1, exprs = es, frames = m.frames.push(#withNext(recv, sp, acc2)) }
     },

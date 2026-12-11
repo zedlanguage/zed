@@ -9,6 +9,8 @@ import span.types.{Span};
 
 import syntax.ast.{arena_alloc_expr};
 
+import syntax.ast.decl.{PushTarget};
+
 import syntax.ast.expr.{Expr};
 
 import syntax.ast.expr_ops.{BinOp, CallArg, ElseArm, FieldUpdate, MatchArm, RecordField, UnaryOp};
@@ -49,7 +51,7 @@ type PFrame = #expr(int, bool)
   | #mcallPush(ExprId, SymId, Span, [CallArg], SymId | #none, Span)
   | #mkIndex(ExprId, Span)
   | #withNext(ExprId, Span, [FieldUpdate])
-  | #withPush(ExprId, Span, [FieldUpdate], SymId)
+  | #withPush(ExprId, Span, [FieldUpdate], [SymId])
   | #ifCond(Span, int, bool)
   | #ifThen(Span, ExprId, bool)
   | #mkIf(Span, ExprId, ExprId, bool)
@@ -65,7 +67,8 @@ type PFrame = #expr(int, bool)
   | #mkInit(Span, [StmtId], ParsedInitLhs, Span)
   | #mkWhile(Span, [StmtId], Span)
   | #mkUntil(Span, [StmtId], Span)
-  | #mkRet(Span, [StmtId], Span);
+  | #mkRet(Span, [StmtId], Span)
+  | #mkPush(Span, [StmtId], PushTarget, Span);
 
 /// Iterative parser machine holding [FastP], worklist [frames], and expression stack [exprs].
 ///

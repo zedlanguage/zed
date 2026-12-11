@@ -8,6 +8,8 @@ import intern.interner.{StringInterner, SymId};
 
 import syntax.ast.{AstArena};
 
+import syntax.ast.decl.{PushTarget};
+
 import syntax.ast.decl_annot.{BindTarget};
 
 import syntax.ast.expr.{ExprIf};
@@ -17,6 +19,8 @@ import syntax.ast.expr_ops.{BinOp, CallArg, ElseArm, FieldUpdate, MatchArm, Reco
 import syntax.ast.ids.{ExprId, PatId, StmtId, TypeId};
 
 import stage1_driver.ir_build.{IrBuilder};
+
+import stage1_driver.rodata.{RodataPool};
 
 import stage1_driver.s1_types.{S1Type};
 
@@ -43,15 +47,18 @@ struct AggVal {
 /// Typed result of lowering one surface AST expression into Low-ZIR SSA values.
 ///
 /// ## Variants
-/// - `#val`: Single scalar `i64`/`bool` SSA vreg ID plus static [S1Type].
+/// - `#val`: Single 1-word SSA vreg ID (`int`, `bool`, `Utf8String`, `Bytes`, `Map`, `Set`, `()`,
+///   `MainArgs`).
 /// - `#tagged`: 2-word `(tag_vreg, pay_vreg)` tagged atom/union value plus static [S1Type].
-/// - `#agg`: Scalarized struct, record, or tuple ([AggVal]).
-/// - `#arr`: Heap-backed `[int]` array handle `(ptr_vreg, elem_ty, static_len_or_neg1)`.
+/// - `#agg`: Scalarized local struct (`<= 2` scalar fields), Form 2 record, or local scalar tuple ([AggVal]).
+/// - `#boxed`: 1-word heap-allocated struct, record, or tuple pointer plus static [S1Type].
+/// - `#arr`: Heap-backed persistent `[T]` array handle `(ptr_vreg, elem_ty, static_len_or_neg1)`.
 /// - `#void`: Form 0 effect-only expression result (unassignable in value position).
 /// - `#term`: Current basic block already terminated (`IR_RET`, `IR_RET_WORD`, `IR_TAIL_CALL`, or `break`).
 type LowerVal = #val(int, S1Type)
   | #tagged(int, int, S1Type)
   | #agg(AggVal)
+  | #boxed(int, S1Type)
   | #arr(int, S1Type, int)
   | #void
   | #term;
@@ -108,6 +115,10 @@ struct LowerRo {
   ret_type: S1Type,
 }
 
+/// Compact 2-field emission context `(b, exts)` passed into low-level boxing, runtime, aggregate, and call
+/// emitters without threading the 14-field [LowerSt].
+struct Emit { b: IrBuilder, exts: ExtPool }
+
 /// Compact mutable per-function lowering state threaded through the iterative worklist loop.
 ///
 /// ## Fields
@@ -137,6 +148,7 @@ struct LowerSt {
   break_snaps: [[int]],
   consts: Map(int, int),
   exts: ExtPool,
+  rodata: RodataPool,
   terminated: bool,
 }
 
@@ -218,6 +230,7 @@ struct MatchFrame {
   base_env: Map(Utf8String, LowerVal),
   base_primed: Map(Utf8String, LowerVal),
   base_written: Set(Utf8String),
+  covered_atoms: Set(Utf8String),
   next_brs: [int],
   arm_jmps: [int],
   arm_vals: [LowerVal],
@@ -227,28 +240,21 @@ struct MatchFrame {
 }
 
 /// Saved state for completing `expr else #atom -> fallback` lowering.
-///
-/// ## Fields
-/// - [arms]: `ElseArm` handler list.
-/// - [idx]: Current handler arm index.
-/// - [base_env]: Lexical environment before `else`.
-/// - [base_primed]: Primed map before `else`.
-/// - [base_written]: Single-mutation write set before `else`.
-/// - [br_idx]: Placeholder branch index targeting the normal (non-atom) path.
-/// - [fb_jmp]: Placeholder jump from fallback arm (`-1` if terminated).
-/// - [fb_val]: Fallback [LowerVal].
-/// - [ok_val]: Normal unwrapped [LowerVal] for the non-atom path.
-/// - [in_tail]: Whether in tail position.
 struct ElseFrame {
   arms: [ElseArm],
   idx: int,
   base_env: Map(Utf8String, LowerVal),
   base_primed: Map(Utf8String, LowerVal),
   base_written: Set(Utf8String),
-  br_idx: int,
-  fb_jmp: int,
-  fb_val: LowerVal,
-  ok_val: LowerVal,
+  cur_scrut: LowerVal,
+  next_br: int,
+  arm_jmps: [int],
+  arm_vals: [LowerVal],
+  arm_primeds: [Map(Utf8String, LowerVal)],
+  all_written: Set(Utf8String),
+  is_div_case: bool,
+  div_lhs: int,
+  div_rhs: int,
   in_tail: bool,
 }
 
@@ -313,7 +319,7 @@ struct RecFieldsFrame {
 }
 
 /// Saved state for evaluating `with { f = e, ... }` updates.
-struct WithUpdsFrame { updates: [FieldUpdate], idx: int, base_ag: AggVal }
+struct WithUpdsFrame { updates: [FieldUpdate], idx: int, base_val: LowerVal }
 
 /// Saved state while evaluating `initial` expressions of a `loop`.
 struct LoopInitFrame {
@@ -376,6 +382,7 @@ type LowerFrame = #eval(ExprId, bool)
   | #afterBind(AfterBindFrame)
   | #afterRet
   | #afterExprStmt(BlockStepFrame)
+  | #afterPushStmt(PushTarget, BlockStepFrame)
   | #callArgs(CallArgsFrame)
   | #callPush(CallArgsFrame)
   | #mcallRecv(Utf8String, [CallArg])
@@ -387,7 +394,7 @@ type LowerFrame = #eval(ExprId, bool)
   | #recPush(RecFieldsFrame, Utf8String)
   | #withBase([FieldUpdate])
   | #withUpds(WithUpdsFrame)
-  | #withPush(WithUpdsFrame, Utf8String)
+  | #withPush(WithUpdsFrame, [Utf8String])
   | #field(SymId)
   | #indexRecv(ExprId)
   | #indexDone(LowerVal, ExprId)

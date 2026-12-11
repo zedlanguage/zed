@@ -1,45 +1,45 @@
-//! Static type representation [S1Type], deterministic atom tag hashing, and `O(N)` iterative type resolution
-//! and assignability rules for `zed/selfhost/stage1_driver/`.
+//! Static type representation [S1Type], deterministic atom tag hashing, and strictly iterative `O(N)` type
+//! resolution and assignability rules for `zed/selfhost/stage1_driver/`.
 //!
 //! Pure module (`PortCaps = []`). Contains zero recursion and zero ambient capabilities.
-
-import bytes_util.{gi};
-
-import intern.interner.{StringInterner, interner_resolve_or_empty};
-
-import syntax.ast.{AstArena, arena_ty};
-
-import syntax.ast.ids.{TypeId};
 
 /// Static compile-time type tracked across function signatures, bindings, and lowering in `stage1_driver`.
 ///
 /// ## Variants
-/// - `#int`: Exact signed 64-bit integer scalar.
-/// - `#bool`: Boolean scalar (`0` or `1`).
+/// - `#int`, `#bool`, `#str`, `#bytes`, `#unit`, `#mainArgs`: Primitive / runtime scalar handle types.
 /// - `#struct`: Nominal top-level struct type by name.
-/// - `#record`: Structural closed record with sorted field names.
+/// - `#record`: Structural closed record with ordered field names.
 /// - `#tuple`: Positional tuple type with element types.
-/// - `#array`: Dynamic integer/value array `[T]` backed by heap handle.
-/// - `#atom`: Bare tagged atom singleton (`#none`, `#ok`, `#err`, `#outOfBounds`, `#divByZero`).
-/// - `#atomVal`: Payload-carrying tagged atom (`#some(int)`, `#ok(int)`, `#err(int)`).
-/// - `#union`: Flattened set-theoretic union of member types (`#some(int) | #none`, `int | #outOfBounds`).
+/// - `#array`: Dynamic persistent array `[T]`.
+/// - `#map`: Persistent ordered map `Map(K, V)`.
+/// - `#set`: Persistent ordered set `Set(T)`.
+/// - `#atom`, `#atomVal`: Bare and payload-carrying tagged atoms.
+/// - `#union`: Flattened set-theoretic union of member types.
+/// - `#alias`: Reference to a named `type` union alias (supports self-recursive types like `S1Type`).
 /// - `#void`: Effect-only Form 0 expression result.
-/// - `#any`: Unannotated / inferred wildcard type.
+/// - `#any`: Unannotated / polymorphic wildcard type (e.g. empty `[]`, `Map()`, `Set()`).
 type S1Type = #int
   | #bool
+  | #str
+  | #bytes
+  | #unit
+  | #mainArgs
   | #struct(Utf8String)
   | #record([Utf8String])
   | #tuple([S1Type])
   | #array(S1Type)
+  | #map(S1Type, S1Type)
+  | #set(S1Type)
   | #atom(Utf8String)
   | #atomVal(Utf8String, S1Type)
   | #union([S1Type])
+  | #alias(Utf8String)
   | #void
   | #any;
 
 /// Computes a deterministic positive 31-bit tag ID (`1..=2_147_483_647`) for atom name [name] using FNV-1a.
 ///
-/// Tag `0` is strictly reserved for non-atom scalar values inside unions (`int | #outOfBounds`).
+/// Tag `0` is strictly reserved for non-atom values inside unions (`T | #none`, `int | #outOfBounds`).
 ///
 /// ## Params
 /// - [name]: Atom identifier without leading `#`.
@@ -57,6 +57,39 @@ atom_tag_id(name: Utf8String) -> int {
   if h == 0 then 1 else h
 }
 
+/// Resolves outer `#alias(nm)` references iteratively against [aliases] (bounded by seen set).
+///
+/// ## Params
+/// - [aliases]: Active type alias map.
+/// - [ty]: Input [S1Type].
+///
+/// ## Returns
+/// Unwrapped [S1Type].
+s1_expand_alias(aliases: Map(Utf8String, S1Type), ty: S1Type) -> S1Type = loop {
+  initial .cur = ty;
+  initial seen: Set(Utf8String) = Set();
+  initial done = false;
+  while !done;
+  match cur {
+    #alias(nm) -> if seen.contains(nm) {
+      done' = true;
+    } else {
+      match aliases.get(nm) {
+        #notFound -> {
+          done' = true;
+        },
+        nxt -> {
+          seen' = seen.insert(nm);
+          cur' = nxt;
+        },
+      };
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
 /// Returns `true` iff [ty] is a bare atom, payload atom, or union carrying at least one atom variant.
 ///
 /// ## Params
@@ -67,10 +100,17 @@ atom_tag_id(name: Utf8String) -> int {
 s1_type_is_tagged(ty: S1Type) -> bool = match ty {
   #atom(_) -> true,
   #atomVal(_, _) -> true,
+  #alias(_) -> true,
   #union(ms) -> loop i {
     initial .yes = false;
     while i < ms.len && !yes;
-    hit = match ms[i] { #outOfBounds -> false, #atom(_) -> true, #atomVal(_, _) -> true, _ -> false };
+    hit = match ms[i] {
+      #outOfBounds -> false,
+      #atom(_) -> true,
+      #atomVal(_, _) -> true,
+      #alias(_) -> true,
+      _ -> false,
+    };
     if hit {
       yes' = true;
     };
@@ -79,40 +119,29 @@ s1_type_is_tagged(ty: S1Type) -> bool = match ty {
 };
 
 /// Returns `true` iff [ty] is `#int` or `#any`.
-///
-/// ## Params
-/// - [ty]: Candidate [S1Type].
-///
-/// ## Returns
-/// `true` when [ty] may be used as an integer operand.
 s1_is_int_compat(ty: S1Type) -> bool = match ty { #int -> true, #any -> true, _ -> false };
 
 /// Returns `true` iff [ty] is `#bool` or `#any`.
-///
-/// ## Params
-/// - [ty]: Candidate [S1Type].
-///
-/// ## Returns
-/// `true` when [ty] may be used as a boolean operand.
 s1_is_bool_compat(ty: S1Type) -> bool = match ty { #bool -> true, #any -> true, _ -> false };
 
 /// Renders a concise human-readable name for [ty] in type-mismatch diagnostics.
-///
-/// ## Params
-/// - [ty]: Type to describe.
-///
-/// ## Returns
-/// Printable type label.
 s1_type_describe(ty: S1Type) -> Utf8String = match ty {
   #int -> "int",
   #bool -> "bool",
+  #str -> "Utf8String",
+  #bytes -> "Bytes",
+  #unit -> "()",
+  #mainArgs -> "MainArgs",
   #struct(nm) -> nm,
   #record(_) -> "{..}",
   #tuple(_) -> "(..)",
-  #array(_) -> "[int]",
+  #array(_) -> "[..]",
+  #map(_, _) -> "Map(..)",
+  #set(_) -> "Set(..)",
   #atom(nm) -> "#" ++ nm,
   #atomVal(nm, _) -> "#" ++ nm ++ "(..)",
   #union(_) -> "union",
+  #alias(nm) -> nm,
   #void -> "void",
   #any -> "_",
 };
@@ -121,6 +150,10 @@ s1_type_describe(ty: S1Type) -> Utf8String = match ty {
 local s1_atom_eq(a: S1Type, b: S1Type) -> bool = match a {
   #int -> match b { #int -> true, _ -> false },
   #bool -> match b { #bool -> true, _ -> false },
+  #str -> match b { #str -> true, _ -> false },
+  #bytes -> match b { #bytes -> true, _ -> false },
+  #unit -> match b { #unit -> true, _ -> false },
+  #mainArgs -> match b { #mainArgs -> true, _ -> false },
   #struct(na) -> match b { #struct(nb) -> na == nb, _ -> false },
   #record(fa) -> match b {
     #record(fb) -> fa.len == fb.len
@@ -134,22 +167,54 @@ local s1_atom_eq(a: S1Type, b: S1Type) -> bool = match a {
     _ -> false,
   },
   #array(_) -> match b { #array(_) -> true, _ -> false },
+  #map(_, _) -> match b { #map(_, _) -> true, _ -> false },
+  #set(_) -> match b { #set(_) -> true, _ -> false },
   #tuple(ta) -> match b { #tuple(tb) -> ta.len == tb.len, _ -> false },
   #atom(na) -> match b { #atom(nb) -> na == nb, _ -> false },
   #atomVal(na, _) -> match b { #atomVal(nb, _) -> na == nb, _ -> false },
+  #alias(na) -> match b { #alias(nb) -> na == nb, _ -> false },
   #void -> match b { #void -> true, _ -> false },
   #any -> match b { #any -> true, _ -> false },
   #union(_) -> false,
 };
 
 /// Flattens [ty] into its top-level union member list.
-///
-/// ## Params
-/// - [ty]: Input [S1Type].
-///
-/// ## Returns
-/// Array of non-union member types.
 s1_union_members(ty: S1Type) -> [S1Type] = match ty { #union(ms) -> ms, other -> [other] };
+
+/// Flattens [ty] expanding any `#alias` union members against [aliases].
+s1_union_members_env(aliases: Map(Utf8String, S1Type), ty: S1Type) -> [S1Type] {
+  work0 = s1_union_members(s1_expand_alias(aliases, ty));
+  loop {
+    initial .out: [S1Type] = [];
+    initial q = work0;
+    initial head = 0;
+    initial seen: Set(Utf8String) = Set();
+    while head < q.len;
+    cur = q[head] else #outOfBounds -> #any;
+    head' = head + 1;
+    match cur {
+      #alias(nm) -> if !seen.contains(nm) {
+        seen' = seen.insert(nm);
+        exp = s1_union_members(s1_expand_alias(aliases, cur));
+        q' = loop j {
+          initial .qq = q;
+          while j < exp.len;
+          qq' = qq.push(exp[j] else #outOfBounds -> #any);
+        }.qq;
+      },
+      #union(ms) -> {
+        q' = loop j {
+          initial .qq = q;
+          while j < ms.len;
+          qq' = qq.push(ms[j] else #outOfBounds -> #any);
+        }.qq;
+      },
+      other -> {
+        out' = out.push(other);
+      },
+    };
+  }.out
+}
 
 /// Returns `true` iff non-union member [m] is present in [members].
 local s1_members_has(members: [S1Type], m: S1Type) -> bool = loop i {
@@ -161,43 +226,82 @@ local s1_members_has(members: [S1Type], m: S1Type) -> bool = loop i {
   };
 }.found;
 
-/// Returns `true` iff a value of type [got] is assignable to expected type [want].
-///
-/// ## Params
-/// - [got]: Inferred value type.
-/// - [want]: Expected target type.
-///
-/// ## Returns
-/// `true` iff [got] is a subtype of [want].
-s1_assignable(got: S1Type, want: S1Type) -> bool = match want {
-  #any -> true,
-  _ -> match got {
+/// Returns `true` iff [got] is assignable to [want], expanding `#alias` unions against [aliases].
+s1_assignable_env(aliases: Map(Utf8String, S1Type), got: S1Type, want: S1Type) -> bool = if s1_atom_eq(
+  got,
+  want,
+) { true } else {
+  match want {
     #any -> true,
-    #union(gms) -> {
-      wms = s1_union_members(want);
-      loop i {
-        initial .ok = true;
-        while i < gms.len && ok;
-        m = gms[i] else #outOfBounds -> #any;
-        if !s1_members_has(wms, m) {
-          ok' = false;
-        };
-      }.ok
+    _ -> match got {
+      #any -> true,
+      _ -> {
+        gms = s1_union_members_env(aliases, got);
+        wms = s1_union_members_env(aliases, want);
+        loop i {
+          initial .ok = true;
+          while i < gms.len && ok;
+          m = gms[i] else #outOfBounds -> #any;
+          if !s1_members_has(wms, m) {
+            ok' = false;
+          };
+        }.ok
+      },
     },
-    _ -> match want { #union(wms) -> s1_members_has(wms, got), _ -> s1_atom_eq(got, want) },
-  },
+  }
 };
 
-/// Computes the flattened set-theoretic union of [a] and [b], deduplicating equal members.
-///
-/// ## Params
-/// - [a]: Left branch type.
-/// - [b]: Right branch type.
-///
-/// ## Returns
-/// Canonical merged [S1Type].
-s1_union_merge(a: S1Type, b: S1Type) -> S1Type {
-  if s1_atom_eq(a, b) { a } else {
+/// Returns `true` iff a value of type [got] is assignable to expected type [want].
+s1_assignable(got: S1Type, want: S1Type) -> bool = s1_assignable_env(Map(), got, want);
+
+/// Refines polymorphic `#any` container types when merging two branch types.
+local refine_container_pair(a: S1Type, b: S1Type) -> S1Type | #none = match a {
+  #any -> b,
+  #array(ea) -> match b {
+    #array(eb) -> if match ea { #any -> true, _ -> false } then b else #array(ea),
+    _ -> #none,
+  },
+  #map(ka, _va) -> match b {
+    #map(_kb, _vb) -> if match ka { #any -> true, _ -> false } then b else a,
+    _ -> #none,
+  },
+  #set(ea) -> match b { #set(_eb) -> if match ea { #any -> true, _ -> false } then b else a, _ -> #none },
+  #tuple(ta) -> match b {
+    #tuple(tb) -> if ta.len == tb.len {
+      es = loop k {
+        initial .out: [S1Type] = [];
+        while k < ta.len;
+        ea = ta[k] else #outOfBounds -> #any;
+        eb = tb[k] else #outOfBounds -> #any;
+        // Merge non-tuple elements directly (handles `SymId` + `#none` -> `SymId | #none` inside tuples!).
+        merged = if s1_atom_eq(ea, eb) { ea } else if match ea { #any -> true, _ -> false } {
+          eb
+        } else if match eb { #any -> true, _ -> false } { ea } else {
+          ma = s1_union_members(ea);
+          mb = s1_union_members(eb);
+          ms = loop j {
+            initial .acc = ma;
+            while j < mb.len;
+            m = mb[j] else #outOfBounds -> #any;
+            if !s1_members_has(acc, m) {
+              acc' = acc.push(m);
+            };
+          }.acc;
+          if ms.len == 1 then (ms[0] else #outOfBounds -> #any) else #union(ms)
+        };
+        out' = out.push(merged);
+      }.out;
+      #tuple(es)
+    } else { #none },
+    _ -> #none,
+  },
+  _ -> match b { #any -> a, _ -> #none },
+};
+
+/// Computes the flattened set-theoretic union of [a] and [b], deduplicating equal members and refining
+/// `#any`.
+s1_union_merge(a: S1Type, b: S1Type) -> S1Type = match refine_container_pair(a, b) {
+  #none -> if s1_atom_eq(a, b) { a } else {
     ma = s1_union_members(a);
     mb = s1_union_members(b);
     merged = loop i {
@@ -209,106 +313,6 @@ s1_union_merge(a: S1Type, b: S1Type) -> S1Type {
       };
     }.out;
     if merged.len == 1 then (merged[0] else #outOfBounds -> #any) else #union(merged)
-  }
-}
-
-/// Resolves one atomic (non-union) AST `TypeId` [tid] against known [struct_names] and [aliases].
-local resolve_atom_type(
-  arena: AstArena,
-  it: StringInterner,
-  struct_names: Set(Utf8String),
-  aliases: Map(Utf8String, S1Type),
-  tid: TypeId,
-) -> S1Type | #unknownType(Utf8String) = match arena_ty(arena, tid) {
-  #none -> #any,
-  #infer -> #any,
-  #name(segs) -> {
-    nm = match segs[segs.len - 1] { #outOfBounds -> "", s -> interner_resolve_or_empty(it, s) };
-    if nm == "int" || nm == "i64" || nm == "i32" || nm == "u8" { #int } else if nm == "bool" {
-      #bool
-    } else if aliases.contains(nm) { aliases.get(nm) else #notFound -> #any } else if struct_names.contains(
-      nm,
-    ) { #struct(nm) } else { #unknownType(nm) }
   },
-  #range(rg) -> match arena_ty(arena, rg.base) {
-    #name(segs) -> {
-      nm = match segs[segs.len - 1] { #outOfBounds -> "", s -> interner_resolve_or_empty(it, s) };
-      if nm == "int" || nm == "i64" || nm == "i32" || nm == "u8" then #int else #unknownType(nm)
-    },
-    _ -> #int,
-  },
-  #atom(sym) -> #atom(interner_resolve_or_empty(it, sym)),
-  #atomApply(aa) -> {
-    anm = interner_resolve_or_empty(it, aa.name);
-    pay = if aa.args.len == 0 { #int } else {
-      match aa.args[0] {
-        #outOfBounds -> #int,
-        arg -> match arena_ty(arena, arg.ty) {
-          #name(segs) -> {
-            nm = match segs[segs.len - 1] { #outOfBounds -> "", s -> interner_resolve_or_empty(it, s) };
-            if nm == "bool" then #bool else if struct_names.contains(nm) then #struct(nm) else #int
-          },
-          _ -> #int,
-        },
-      }
-    };
-    #atomVal(anm, pay)
-  },
-  #array(_) -> #array(#int),
-  #tuple(ts) -> {
-    elems = loop i {
-      initial .out: [S1Type] = [];
-      while i < ts.len;
-      out' = out.push(#int);
-    }.out;
-    #tuple(elems)
-  },
-  #record(fs) -> {
-    names = loop i {
-      initial .out: [Utf8String] = [];
-      while i < fs.len;
-      out' = match fs[i] { #outOfBounds -> out, tf -> out.push(interner_resolve_or_empty(it, tf.name)) };
-    }.out;
-    #record(names)
-  },
-  _ -> #any,
-};
-
-/// Iteratively resolves a surface AST `TypeId` [tid] (including unions `A | B`) to an [S1Type].
-///
-/// ## Params
-/// - [arena]: Parsed `AstArena`.
-/// - [it]: Interner owning type symbol names.
-/// - [struct_names]: Set of in-scope struct names.
-/// - [aliases]: Map of resolved `type Name = ...;` aliases in scope.
-/// - [tid]: Surface `TypeId` to resolve.
-///
-/// ## Returns
-/// Resolved [S1Type], or `#unknownType(name)` fail-closed.
-resolve_s1_type(
-  arena: AstArena,
-  it: StringInterner,
-  struct_names: Set(Utf8String),
-  aliases: Map(Utf8String, S1Type),
-  tid: TypeId,
-) -> S1Type | #unknownType(Utf8String) = match arena_ty(arena, tid) {
-  #or(members) -> {
-    st = loop i {
-      initial .acc: S1Type | #none = #none;
-      initial .bad: Utf8String = "";
-      while i < members.len && bad == "";
-      mid = gi(members, i, -1);
-      r = resolve_atom_type(arena, it, struct_names, aliases, mid);
-      match r {
-        #unknownType(nm) -> {
-          bad' = nm;
-        },
-        mt -> {
-          acc' = match acc { #none -> mt, prev -> s1_union_merge(prev, mt) };
-        },
-      };
-    };
-    if st.bad != "" { #unknownType(st.bad) } else { match st.acc { #none -> #any, t -> t } }
-  },
-  _ -> resolve_atom_type(arena, it, struct_names, aliases, tid),
+  refined -> refined,
 };

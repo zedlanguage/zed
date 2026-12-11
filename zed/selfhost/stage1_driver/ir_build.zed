@@ -102,15 +102,23 @@ irb_new(cryptosafe: bool) -> IrBuilder = IrBuilder(
 /// Pair `(updated_builder, new_vreg_id)`.
 irb_emit(b: IrBuilder, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sec: int) -> (IrBuilder, int) {
   id = b.ops.len;
-  b2 = b with {
-    ops = b.ops.push(op),
-    types = b.types.push(ty),
-    a0 = b.a0.push(u0),
-    a1 = b.a1.push(u1),
-    a2 = b.a2.push(u2),
-    imm = b.imm.push(im),
-    secret = b.secret.push(sec),
-  };
+  b2 = IrBuilder(
+    cryptosafe: b.cryptosafe,
+    host_features: b.host_features,
+    block_start: b.block_start,
+    block_len: b.block_len,
+    cur_block: b.cur_block,
+    ops: b.ops.push(op),
+    types: b.types.push(ty),
+    a0: b.a0.push(u0),
+    a1: b.a1.push(u1),
+    a2: b.a2.push(u2),
+    imm: b.imm.push(im),
+    secret: b.secret.push(sec),
+    call_args: b.call_args,
+    phi_dsts: b.phi_dsts,
+    phi_srcs: b.phi_srcs,
+  );
   (b2, id)
 }
 
@@ -162,6 +170,25 @@ irb_param(b: IrBuilder, param_idx: int, sec: int) -> (IrBuilder, int) = irb_emit
 /// Pair `(updated_builder, vreg_id)`.
 irb_block_param(b: IrBuilder) -> (IrBuilder, int) = irb_emit(b, IR_BLOCK_PARAM, TY_I64, 0, 0, 0, 0, 0);
 
+/// Constructs an [IrBuilder] copying all fields except updated block arrays.
+local irb_set_blocks(b: IrBuilder, bs: [int], bl: [int], cur: int) -> IrBuilder = IrBuilder(
+  cryptosafe: b.cryptosafe,
+  host_features: b.host_features,
+  block_start: bs,
+  block_len: bl,
+  cur_block: cur,
+  ops: b.ops,
+  types: b.types,
+  a0: b.a0,
+  a1: b.a1,
+  a2: b.a2,
+  imm: b.imm,
+  secret: b.secret,
+  call_args: b.call_args,
+  phi_dsts: b.phi_dsts,
+  phi_srcs: b.phi_srcs,
+);
+
 /// Closes the currently open basic block by recording its exact instruction length in `O(1)`.
 ///
 /// ## Params
@@ -172,8 +199,7 @@ irb_block_param(b: IrBuilder) -> (IrBuilder, int) = irb_emit(b, IR_BLOCK_PARAM, 
 irb_close_block(b: IrBuilder) -> IrBuilder {
   cur = b.cur_block;
   start = gi(b.block_start, cur, 0);
-  len = b.ops.len - start;
-  b with { block_len = si(b.block_len, cur, len) }
+  irb_set_blocks(b, b.block_start, si(b.block_len, cur, b.ops.len - start), cur)
 }
 
 /// Opens a new sequential basic block immediately following the previously closed block.
@@ -185,12 +211,7 @@ irb_close_block(b: IrBuilder) -> IrBuilder {
 /// Pair `(updated_builder, new_block_id)`.
 irb_open_block(b: IrBuilder) -> (IrBuilder, int) {
   bid = b.block_start.len;
-  b2 = b with {
-    block_start = b.block_start.push(b.ops.len),
-    block_len = b.block_len.push(0),
-    cur_block = bid,
-  };
-  (b2, bid)
+  (irb_set_blocks(b, b.block_start.push(b.ops.len), b.block_len.push(0), bid), bid)
 }
 
 /// Emits a placeholder `IR_BR_IF(cond, then_blk, -1)`, closes the current block, and returns the branch
@@ -218,9 +239,23 @@ irb_emit_br_placeholder(b: IrBuilder, cond_vreg: int, then_blk: int) -> (IrBuild
 ///
 /// ## Returns
 /// Updated [IrBuilder].
-irb_patch_br_else(b: IrBuilder, br_idx: int, else_blk: int) -> IrBuilder = b with {
-  a2 = si(b.a2, br_idx, else_blk),
-};
+irb_patch_br_else(b: IrBuilder, br_idx: int, else_blk: int) -> IrBuilder = IrBuilder(
+  cryptosafe: b.cryptosafe,
+  host_features: b.host_features,
+  block_start: b.block_start,
+  block_len: b.block_len,
+  cur_block: b.cur_block,
+  ops: b.ops,
+  types: b.types,
+  a0: b.a0,
+  a1: b.a1,
+  a2: si(b.a2, br_idx, else_blk),
+  imm: b.imm,
+  secret: b.secret,
+  call_args: b.call_args,
+  phi_dsts: b.phi_dsts,
+  phi_srcs: b.phi_srcs,
+);
 
 /// Emits a placeholder `IR_JMP(-1, 0, 0)`, closes the current block, and returns the jump instruction index
 /// for later target and phi-slice patching.
@@ -257,13 +292,23 @@ irb_patch_jmp_phi(b: IrBuilder, jmp_idx: int, tgt_blk: int, dsts: [int], srcs: [
     pd' = pd.push(gi(dsts, k, 0));
     ps' = ps.push(gi(srcs, k, 0));
   };
-  b with {
-    a0 = si(b.a0, jmp_idx, tgt_blk),
-    a1 = si(b.a1, jmp_idx, pstart),
-    a2 = si(b.a2, jmp_idx, plen),
-    phi_dsts = app.pd,
-    phi_srcs = app.ps,
-  }
+  IrBuilder(
+    cryptosafe: b.cryptosafe,
+    host_features: b.host_features,
+    block_start: b.block_start,
+    block_len: b.block_len,
+    cur_block: b.cur_block,
+    ops: b.ops,
+    types: b.types,
+    a0: si(b.a0, jmp_idx, tgt_blk),
+    a1: si(b.a1, jmp_idx, pstart),
+    a2: si(b.a2, jmp_idx, plen),
+    imm: b.imm,
+    secret: b.secret,
+    call_args: b.call_args,
+    phi_dsts: app.pd,
+    phi_srcs: app.ps,
+  )
 }
 
 /// Appends [args] onto the flat `call_args` pool and returns `(updated_builder, start, len)`.
@@ -281,7 +326,24 @@ irb_push_call_args(b: IrBuilder, args: [int]) -> (IrBuilder, int, int) {
     while k < args.len;
     out' = out.push(gi(args, k, 0));
   }.out;
-  (b with { call_args = ca }, start, args.len)
+  b2 = IrBuilder(
+    cryptosafe: b.cryptosafe,
+    host_features: b.host_features,
+    block_start: b.block_start,
+    block_len: b.block_len,
+    cur_block: b.cur_block,
+    ops: b.ops,
+    types: b.types,
+    a0: b.a0,
+    a1: b.a1,
+    a2: b.a2,
+    imm: b.imm,
+    secret: b.secret,
+    call_args: ca,
+    phi_dsts: b.phi_dsts,
+    phi_srcs: b.phi_srcs,
+  );
+  (b2, start, args.len)
 }
 
 /// Emits `IR_WIPE` for every secret parameter vreg in [wipe_vregs], then emits `IR_RET(ret_vreg)` and closes

@@ -22,7 +22,9 @@ import stage1_driver.ir_build.{
   irb_patch_jmp_phi,
 };
 
-import stage1_driver.lower_frames.{LowerFrame, LowerRo, LowerVal, Machine};
+import stage1_driver.lower_box.{emit_rt_call};
+
+import stage1_driver.lower_frames.{Emit, LowerFrame, LowerRo, LowerVal, Machine};
 
 import stage1_driver.lower_pat.{emit_euc_div, emit_euc_mod};
 
@@ -153,13 +155,57 @@ local step_bin_arith(
   },
 };
 
+/// Emits runtime equality (`s1_str_eq` or `s1_arr_eq`) and optional negation for `!=`.
+local emit_rt_eq_cmp(
+  ro: LowerRo,
+  m: Machine,
+  vs: [LowerVal],
+  cname: Utf8String,
+  vl: int,
+  vr: int,
+  is_ne: bool,
+) -> Machine {
+  (em1, eq_v) = emit_rt_call(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), cname, [vl, vr]);
+  if is_ne {
+    (b1, z) = irb_const_i64(em1.b, 0);
+    (b2, ne_v) = irb_emit(b1, IR_CMP, TY_I64, eq_v, z, CC_E, 0, 0);
+    m with { st = m.st with { b = b2, exts = em1.exts }, vals = vs.push(#val(ne_v, #bool)) }
+  } else { m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#val(eq_v, #bool)) } }
+}
+
 /// Completes binary comparison `#binOp` (`==`, `!=`, `<`, `<=`, `>`, `>=`) with strict type checking.
-local step_bin_cmp(m: Machine, vs: [LowerVal], op: BinOp, cc: int, lhs_lv: LowerVal, rv: LowerVal) -> Machine
-  | CompileErr {
+local step_bin_cmp(
+  ro: LowerRo,
+  m: Machine,
+  vs: [LowerVal],
+  op: BinOp,
+  cc: int,
+  lhs_lv: LowerVal,
+  rv: LowerVal,
+) -> Machine | CompileErr {
   is_eq = match op { #eq -> true, #ne -> true, _ -> false };
+  is_ne = match op { #ne -> true, _ -> false };
   lt = lower_val_type(lhs_lv);
   rt = lower_val_type(rv);
-  if is_eq && s1_type_is_tagged(lt) && s1_type_is_tagged(rt) {
+  is_str = match lt { #str -> true, #bytes -> true, _ -> false }
+    || match rt { #str -> true, #bytes -> true, _ -> false };
+  if is_eq && is_str {
+    match lhs_lv {
+      #val(vl, _) -> match rv {
+        #val(vr, _) -> emit_rt_eq_cmp(ro, m, vs, "s1_str_eq", vl, vr, is_ne),
+        _ -> err_check("type mismatch in string equality comparison"),
+      },
+      _ -> err_check("type mismatch in string equality comparison"),
+    }
+  } else if is_eq && match lhs_lv { #arr(_, _, _) -> true, _ -> false } {
+    match lhs_lv {
+      #arr(pl, _, _) -> match rv {
+        #arr(pr, _, _) -> emit_rt_eq_cmp(ro, m, vs, "s1_arr_eq", pl, pr, is_ne),
+        _ -> err_check("type mismatch in array equality comparison"),
+      },
+      _ -> err_check("type mismatch in array equality comparison"),
+    }
+  } else if is_eq && s1_type_is_tagged(lt) && s1_type_is_tagged(rt) {
     match lhs_lv {
       #tagged(tl, _pl, _) -> match rv {
         #tagged(tr, _pr, _) -> {
@@ -245,17 +291,36 @@ step_ops(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = m
   },
   #binOp(op, lhs_lv) -> match pop_val(m) {
     #err(e) -> #err(e),
-    (vs, rv) -> {
-      ar = bin_op_to_arith_ir(op);
-      cc = bin_op_to_cmp_cc(op);
-      if ar >= 0 then step_bin_arith(m, vs, op, ar, lhs_lv, rv) else if cc >= 0 then step_bin_cmp(
-        m,
-        vs,
-        op,
-        cc,
-        lhs_lv,
-        rv,
-      ) else err_lower("unsupported binary operator in stage1")
+    (vs, rv) -> match op {
+      #concat -> match lhs_lv {
+        #val(vl, lt) -> match rv {
+          #val(vr, _) -> {
+            (em1, out) = emit_rt_call(
+              ro.mod_env.fns.len,
+              Emit(b: m.st.b, exts: m.st.exts),
+              "s1_str_concat",
+              [vl, vr],
+            );
+            rty = match lt { #bytes -> #bytes, _ -> #str };
+            m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#val(out, rty)) }
+          },
+          _ -> err_check("type mismatch in `++` concatenation rhs"),
+        },
+        _ -> err_check("type mismatch in `++` concatenation lhs"),
+      },
+      _ -> {
+        ar = bin_op_to_arith_ir(op);
+        cc = bin_op_to_cmp_cc(op);
+        if ar >= 0 then step_bin_arith(m, vs, op, ar, lhs_lv, rv) else if cc >= 0 then step_bin_cmp(
+          ro,
+          m,
+          vs,
+          op,
+          cc,
+          lhs_lv,
+          rv,
+        ) else err_lower("unsupported binary operator in stage1")
+      },
     },
   },
   _ -> step_log_done(m, frame),

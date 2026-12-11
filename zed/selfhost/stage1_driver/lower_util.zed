@@ -24,18 +24,15 @@ import syntax.ast.gen_keys.{InitTarget};
 
 import syntax.ast.ids.{ExprId, TypeId};
 
-import stage1_driver.ir_build.{IrBuilder, irb_const_i64};
+import stage1_driver.ir_build.{irb_load_i64};
 
-import stage1_driver.lower_frames.{AggVal, LowerRo, LowerSt, LowerVal, Machine};
+import stage1_driver.lower_box.{coerce_val_to_type, unbox_word_to_val, val_type_of};
 
-import stage1_driver.s1_types.{
-  S1Type,
-  resolve_s1_type,
-  s1_assignable,
-  s1_is_bool_compat,
-  s1_is_int_compat,
-  s1_type_describe,
-};
+import stage1_driver.lower_frames.{AggVal, Emit, LowerRo, LowerSt, LowerVal, Machine};
+
+import stage1_driver.s1_type_res.{resolve_s1_type};
+
+import stage1_driver.s1_types.{S1Type, s1_is_bool_compat, s1_is_int_compat, s1_type_describe};
 
 import stage1_driver.types.{CompileErr, err_check, err_lower};
 
@@ -46,23 +43,19 @@ pop_val(m: Machine) -> ([LowerVal], LowerVal) | CompileErr = match m.vals.pop() 
 };
 
 /// Returns the static [S1Type] carried by [lv].
-lower_val_type(lv: LowerVal) -> S1Type = match lv {
-  #val(_, ty) -> ty,
-  #tagged(_, _, ty) -> ty,
-  #agg(ag) -> ag.ty,
-  #arr(_, ety, _) -> #array(ety),
-  #void -> #void,
-  #term -> #any,
-};
+lower_val_type(lv: LowerVal) -> S1Type = val_type_of(lv);
 
 /// Extracts the scalar vreg ID from [val], failing closed on non-scalars.
 expect_scalar_vreg(val: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = match val {
   #val(v, _) -> v,
   #agg(_) -> err_check("type mismatch: expected scalar value in " ++ ctx_msg),
+  #boxed(_, ty) -> err_check(
+    "type mismatch: expected scalar value in " ++ ctx_msg ++ ", got `" ++ s1_type_describe(ty) ++ "`",
+  ),
   #tagged(_, _, ty) -> err_check(
     "type mismatch: expected scalar value in " ++ ctx_msg ++ ", got `" ++ s1_type_describe(ty) ++ "`",
   ),
-  #arr(_, _, _) -> err_check("type mismatch: expected scalar value in " ++ ctx_msg ++ ", got `[int]`"),
+  #arr(_, _, _) -> err_check("type mismatch: expected scalar value in " ++ ctx_msg ++ ", got `[..]`"),
   #void -> err_check("type mismatch: effect-only expression produces no value in " ++ ctx_msg),
   #term -> err_lower("unexpected terminated branch value in " ++ ctx_msg),
 };
@@ -83,24 +76,12 @@ expect_bool_vreg(val: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = match
   _ -> expect_scalar_vreg(val, ctx_msg),
 };
 
-/// Promotes a scalar `#val` or `#tagged` value to `(b, tag_vreg, pay_vreg, ty)` for tagged-union joins and
-/// returns.
-promote_to_tagged(b: IrBuilder, lv: LowerVal) -> (IrBuilder, int, int, S1Type) | CompileErr = match lv {
-  #tagged(tv, pv, ty) -> (b, tv, pv, ty),
-  #val(v, ty) -> {
-    (b1, z) = irb_const_i64(b, 0);
-    (b1, z, v, ty)
-  },
-  _ -> err_check(
-    "type mismatch: cannot promote `" ++ s1_type_describe(lower_val_type(lv)) ++ "` to tagged union",
-  ),
-};
-
 /// Flattens any [LowerVal] into its ordered SSA scalar vreg list for loop headers, breaks, and joins.
 flatten_lower_val(lv: LowerVal) -> [int] = match lv {
   #val(v, _) -> [v],
   #tagged(tv, pv, _) -> [tv, pv],
   #arr(ptr, _, _) -> [ptr],
+  #boxed(ptr, _) -> [ptr],
   #agg(ag) -> ag.slots,
   #void -> [],
   #term -> [],
@@ -112,6 +93,7 @@ unflatten_lower_val(tmpl: LowerVal, vregs: [int], off: int) -> (LowerVal, int) =
   #val(_, ty) -> (#val(gi(vregs, off, 0), ty), off + 1),
   #tagged(_, _, ty) -> (#tagged(gi(vregs, off, 0), gi(vregs, off + 1, 0), ty), off + 2),
   #arr(_, ety, _) -> (#arr(gi(vregs, off, 0), ety, -1), off + 1),
+  #boxed(_, ty) -> (#boxed(gi(vregs, off, 0), ty), off + 1),
   #agg(ag) -> {
     n = ag.slots.len;
     rebuilt = loop k {
@@ -240,7 +222,7 @@ snapshot_loop_vars(st: LowerSt) -> [int] = loop k {
   }.acc;
 }.out;
 
-/// Validates declared type [ty_opt] against lowered [val] and returns [val] (promoting tagged if needed).
+/// Validates declared type [ty_opt] against lowered [val] and coerces containers/tagged values.
 local check_bind_type(ro: LowerRo, st: LowerSt, ty_opt: TypeId | #none, val: LowerVal) -> (LowerSt, LowerVal)
   | CompileErr = match ty_opt {
   #none -> (st, val),
@@ -252,17 +234,15 @@ local check_bind_type(ro: LowerRo, st: LowerSt, ty_opt: TypeId | #none, val: Low
     }.s;
     match resolve_s1_type(ro.arena, ro.it, snames, ro.mod_env.aliases, tid) {
       #unknownType(unm) -> err_check("unknown binding type `" ++ unm ++ "`"),
-      want_ty -> {
-        got_ty = lower_val_type(val);
-        if !s1_assignable(got_ty, want_ty) {
-          err_check(
-            "type mismatch in binding: expected `"
-              ++ s1_type_describe(want_ty)
-              ++ "`, got `"
-              ++ s1_type_describe(got_ty)
-              ++ "`",
-          )
-        } else { (st, val) }
+      want_ty -> match coerce_val_to_type(
+        ro.mod_env.aliases,
+        ro.mod_env.fns.len,
+        Emit(b: st.b, exts: st.exts),
+        val,
+        want_ty,
+      ) {
+        #err(e) -> #err(e),
+        (em1, cv) -> (st with { b = em1.b, exts = em1.exts }, cv),
       },
     }
   },
@@ -270,7 +250,7 @@ local check_bind_type(ro: LowerRo, st: LowerSt, ty_opt: TypeId | #none, val: Low
 
 /// Records one single-variable primed update `base' = val`, enforcing loop-variable validity and
 /// single-mutation-per-iteration (`E_DUPLICATE_NEXT_STATE_ASSIGN`).
-local assign_primed_var(st: LowerSt, nm: Utf8String, base: Utf8String, val: LowerVal) -> LowerSt
+local assign_primed_var(ro: LowerRo, st: LowerSt, nm: Utf8String, base: Utf8String, val: LowerVal) -> LowerSt
   | CompileErr {
   if !st.in_loop { err_check("primed update `" ++ nm ++ "` outside loop") } else if base == st.loop_step_var {
     err_check("cannot assign to immutable loop step variable `" ++ nm ++ "`")
@@ -286,46 +266,87 @@ local assign_primed_var(st: LowerSt, nm: Utf8String, base: Utf8String, val: Lowe
     }.found;
     if shape_idx < 0 { err_check("unknown loop state variable `" ++ nm ++ "`") } else {
       tmpl = st.loop_shapes[shape_idx] else #outOfBounds -> #void;
-      want_ty = lower_val_type(tmpl);
-      got_ty = lower_val_type(val);
-      if !s1_assignable(got_ty, want_ty) {
-        err_check(
-          "type mismatch updating `"
-            ++ nm
-            ++ "`: expected `"
-            ++ s1_type_describe(want_ty)
-            ++ "`, got `"
-            ++ s1_type_describe(got_ty)
-            ++ "`",
-        )
-      } else {
-        match tmpl {
-          #tagged(_, _, _) -> match promote_to_tagged(st.b, val) {
-            #err(e) -> #err(e),
-            (b2, tv, pv, _t) -> st with {
-              b = b2,
-              primed = st.primed.set(base, #tagged(tv, pv, want_ty)),
-              primed_written = st.primed_written.insert(base),
-            },
-          },
-          _ -> st with { primed = st.primed.set(base, val), primed_written = st.primed_written.insert(base) },
-        }
+      want_ty = val_type_of(tmpl);
+      match coerce_val_to_type(
+        ro.mod_env.aliases,
+        ro.mod_env.fns.len,
+        Emit(b: st.b, exts: st.exts),
+        val,
+        want_ty,
+      ) {
+        #err(e) -> #err(e),
+        (em1, cv) -> st with {
+          b = em1.b,
+          exts = em1.exts,
+          primed = st.primed.set(base, cv),
+          primed_written = st.primed_written.insert(base),
+        },
       }
     }
   }
 }
 
+/// Binds one single target [bt] to [ev] in [st].
+local bind_one_target(ro: LowerRo, st: LowerSt, bt: BindTarget, ev: LowerVal) -> LowerSt
+  | CompileErr = match bt {
+  #wild -> st,
+  #name(sym) -> {
+    nm = interner_resolve_or_empty(ro.it, sym);
+    match primed_base_of(nm) {
+      #none -> st with { env = st.env.set(nm, ev) },
+      base -> assign_primed_var(ro, st, nm, base, ev),
+    }
+  },
+};
+
+/// Destructures multi-target tuple/aggregate binding [targets] against [val].
+local bind_multi_targets(ro: LowerRo, st1: LowerSt, targets: [BindTarget], val: LowerVal) -> LowerSt
+  | CompileErr = match val {
+  #agg(ag) -> if ag.slots.len < targets.len { err_check("tuple destructuring arity mismatch") } else {
+    res = loop k {
+      initial .cur = st1;
+      initial .err: CompileErr | #none = #none;
+      while k < targets.len && match err { #none -> true, _ -> false };
+      wk = gi(ag.slots, k, 0);
+      vt = ag.slot_types[k] else #outOfBounds -> #int;
+      (b1, ev) = unbox_word_to_val(ro.mod_env, cur.b, wk, vt);
+      match bind_one_target(ro, cur with { b = b1 }, targets[k] else #outOfBounds -> #wild, ev) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        s3 -> {
+          cur' = s3;
+        },
+      };
+    };
+    match res.err { #none -> res.cur, e -> e }
+  },
+  #boxed(ptr, ty) -> {
+    etys: [S1Type] = match ty { #tuple(ts) -> ts, _ -> [] };
+    if etys.len > 0 && etys.len < targets.len { err_check("tuple destructuring arity mismatch") } else {
+      res = loop k {
+        initial .cur = st1;
+        initial .err: CompileErr | #none = #none;
+        while k < targets.len && match err { #none -> true, _ -> false };
+        (b1, wk) = irb_load_i64(cur.b, ptr, k * 8);
+        vt = etys[k] else #outOfBounds -> #any;
+        (b2, ev) = unbox_word_to_val(ro.mod_env, b1, wk, vt);
+        match bind_one_target(ro, cur with { b = b2 }, targets[k] else #outOfBounds -> #wild, ev) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          s3 -> {
+            cur' = s3;
+          },
+        };
+      };
+      match res.err { #none -> res.cur, e -> e }
+    }
+  },
+  _ -> err_check("multi-target binding requires tuple or aggregate value"),
+};
+
 /// Binds statement binding [targets] against lowered [raw_val], checking [ty_opt] and single-mutation rules.
-///
-/// ## Params
-/// - [ro]: Read-only [LowerRo].
-/// - [st]: Active [LowerSt].
-/// - [targets]: Binding target list.
-/// - [ty_opt]: Optional declared type annotation handle.
-/// - [raw_val]: Lowered initializer [LowerVal].
-///
-/// ## Returns
-/// Updated [LowerSt] or fail-closed [CompileErr].
 bind_stmt_targets(
   ro: LowerRo,
   st: LowerSt,
@@ -338,52 +359,8 @@ bind_stmt_targets(
   _ -> match check_bind_type(ro, st, ty_opt, raw_val) {
     #err(e) -> #err(e),
     (st1, val) -> if targets.len == 1 {
-      match targets[0] {
-        #outOfBounds -> st1,
-        #wild -> st1,
-        #name(sym) -> {
-          nm = interner_resolve_or_empty(ro.it, sym);
-          match primed_base_of(nm) {
-            #none -> st1 with { env = st1.env.set(nm, val) },
-            base -> assign_primed_var(st1, nm, base, val),
-          }
-        },
-      }
-    } else {
-      match val {
-        #agg(ag) -> if ag.slots.len < targets.len { err_check("tuple destructuring arity mismatch") } else {
-          res = loop k {
-            initial .cur = st1;
-            initial .err: CompileErr | #none = #none;
-            while k < targets.len && match err { #none -> true, _ -> false };
-            v = gi(ag.slots, k, 0);
-            vt = ag.slot_types[k] else #outOfBounds -> #int;
-            ev = #val(v, vt);
-            step = match targets[k] {
-              #outOfBounds -> cur,
-              #wild -> cur,
-              #name(sym) -> {
-                nm = interner_resolve_or_empty(ro.it, sym);
-                match primed_base_of(nm) {
-                  #none -> cur with { env = cur.env.set(nm, ev) },
-                  base -> assign_primed_var(cur, nm, base, ev),
-                }
-              },
-            };
-            match step {
-              #err(e) -> {
-                err' = #err(e);
-              },
-              s2 -> {
-                cur' = s2;
-              },
-            };
-          };
-          match res.err { #none -> res.cur, e -> e }
-        },
-        _ -> err_check("multi-target binding requires tuple or aggregate value"),
-      }
-    },
+      bind_one_target(ro, st1, targets[0] else #outOfBounds -> #wild, val)
+    } else { bind_multi_targets(ro, st1, targets, val) },
   },
 };
 

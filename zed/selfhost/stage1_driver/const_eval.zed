@@ -17,6 +17,8 @@ import syntax.ast.ids.{DeclId, ExprId, TypeId};
 
 import syntax.ast.side.{arena_type_facets};
 
+import stage1_driver.rodata.{decode_str_lit, join_str_chunks};
+
 import stage1_driver.types.{CompileErr, err_check, parse_int_lit_signed};
 
 /// Returns `true` iff any annotation in [annots] matches [target_name].
@@ -108,7 +110,7 @@ type_has_secret_facet(arena: AstArena, it: StringInterner, tid: TypeId) -> bool 
 };
 
 /// Worklist frame for strictly iterative constant expression evaluation (`O(1)` call stack).
-local type ConstFrame = #ceEval(ExprId) | #ceUnary(UnaryOp) | #ceBin(BinOp);
+local type ConstFrame = #ceEval(ExprId) | #ceUnary(UnaryOp) | #ceBin(BinOp) | #ceCall(Utf8String);
 
 /// Mutable worklist machine for [eval_const_expr].
 local struct ConstMach { fs: [ConstFrame], vs: [int] }
@@ -164,6 +166,18 @@ local step_ce_eval(
     #not -> m with { fs = m.fs.push(#ceUnary(#not)).push(#ceEval(u.operand)) },
   },
   #binary(bin) -> m with { fs = m.fs.push(#ceBin(bin.op)).push(#ceEval(bin.rhs)).push(#ceEval(bin.lhs)) },
+  #call(c) -> match arena_expr(arena, c.callee) {
+    #name(sym) -> {
+      nm = interner_resolve_or_empty(it, sym);
+      is_bit = nm == "bitOr" || nm == "bitAnd" || nm == "bitXor" || nm == "shl" || nm == "shr";
+      if is_bit && c.args.len == 2 {
+        e0 = match c.args[0] { #outOfBounds -> -1, a -> match a.value { #none -> -1, e -> e } };
+        e1 = match c.args[1] { #outOfBounds -> -1, a -> match a.value { #none -> -1, e -> e } };
+        m with { fs = m.fs.push(#ceCall(nm)).push(#ceEval(e1)).push(#ceEval(e0)) }
+      } else { err_check("unsupported call `" ++ nm ++ "` in top-level constant") }
+    },
+    _ -> err_check("unsupported call in top-level constant"),
+  },
   _ -> err_check("unsupported top-level constant initializer"),
 };
 
@@ -187,7 +201,156 @@ local step_const_frame(
       (v2, a) -> match eval_const_binop(op, a, b) { #err(e) -> #err(e), res -> m with { vs = v2.push(res) } },
     },
   },
+  #ceCall(nm) -> match m.vs.pop() {
+    #empty -> err_check("internal const eval underflow"),
+    (v1, b) -> match v1.pop() {
+      #empty -> err_check("internal const eval underflow"),
+      (v2, a) -> {
+        sh = if b >= 0 then b else 0;
+        res = if nm == "bitOr" then bitOr(a, b) else if nm == "bitAnd" then bitAnd(a, b) else if nm
+          == "bitXor" then bitXor(a, b) else if nm == "shl" then shl(a, sh) else shr(a, sh);
+        m with { vs = v2.push(res) }
+      },
+    },
+  },
 };
+
+/// Returns the target C symbol name if [raw_id] carries `@foreign("c", "sym")`, else `#none`.
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner for annotation and string symbols.
+/// - [raw_id]: Top-level `DeclId`.
+///
+/// ## Returns
+/// Decoded C symbol name or `#none`.
+extract_foreign_c_sym(arena: AstArena, it: StringInterner, raw_id: DeclId) -> Utf8String | #none {
+  loop {
+    initial cur = raw_id;
+    initial .found: Utf8String | #none = #none;
+    initial done = false;
+    while !done && match found { #none -> true, _ -> false };
+    match arena_decl(arena, cur) {
+      #annotated(ann) -> {
+        hit = loop k {
+          initial .res: Utf8String | #none = #none;
+          while k < ann.annots.len && match res { #none -> true, _ -> false };
+          nxt = match ann.annots[k] {
+            #outOfBounds -> res,
+            a -> if interner_resolve_or_empty(it, a.name) == "foreign" && a.args.len >= 2 {
+              abi_ok = match a.args[0] {
+                #outOfBounds -> false,
+                arg0 -> match arg0.value {
+                  #none -> false,
+                  e0 -> match arena_expr(arena, e0) {
+                    #string(s0) -> decode_str_lit(interner_resolve_or_empty(it, s0)) == "c",
+                    _ -> false,
+                  },
+                },
+              };
+              if abi_ok {
+                match a.args[1] {
+                  #outOfBounds -> res,
+                  arg1 -> match arg1.value {
+                    #none -> res,
+                    e1 -> match arena_expr(arena, e1) {
+                      #string(s1) -> decode_str_lit(interner_resolve_or_empty(it, s1)),
+                      _ -> res,
+                    },
+                  },
+                }
+              } else { res }
+            } else { res },
+          };
+          res' = nxt;
+        }.res;
+        found' = hit;
+        cur' = ann.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.found
+}
+
+/// Returns `true` iff [eid] is a string constant expression (`"..."`, string const name, or `++`).
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner for identifiers.
+/// - [str_consts]: Previously bound string constants.
+/// - [eid]: Candidate constant initializer expression handle.
+///
+/// ## Returns
+/// `true` when [eid] should be folded as a UTF-8 string constant.
+is_str_const_expr(
+  arena: AstArena,
+  it: StringInterner,
+  str_consts: Map(Utf8String, Utf8String),
+  eid: ExprId,
+) -> bool = match arena_expr(arena, eid) {
+  #string(_) -> true,
+  #name(sym) -> str_consts.contains(interner_resolve_or_empty(it, sym)),
+  #binary(bin) -> match bin.op { #concat -> true, _ -> false },
+  _ -> false,
+};
+
+/// Strictly iteratively folds a string constant expression (`"..." ++ "..."`) in `O(N log N)`.
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner for string literals and names.
+/// - [str_consts]: Previously bound string constants.
+/// - [root]: Root constant expression handle.
+///
+/// ## Returns
+/// Decoded concatenated UTF-8 string, or fail-closed [CompileErr].
+eval_str_const_expr(
+  arena: AstArena,
+  it: StringInterner,
+  str_consts: Map(Utf8String, Utf8String),
+  root: ExprId,
+) -> Utf8String | CompileErr {
+  st = loop {
+    initial stk: [ExprId] = [root];
+    initial .chunks: [Utf8String] = [];
+    initial .err: CompileErr | #none = #none;
+    while stk.len > 0 && match err { #none -> true, _ -> false };
+    empty_stk: [ExprId] = [];
+    (rest, eid) = match stk.pop() { #empty -> (empty_stk, -1), p -> p };
+    match arena_expr(arena, eid) {
+      #string(sym) -> {
+        stk' = rest;
+        chunks' = chunks.push(decode_str_lit(interner_resolve_or_empty(it, sym)));
+      },
+      #name(sym) -> {
+        nm = interner_resolve_or_empty(it, sym);
+        match str_consts.get(nm) {
+          #notFound -> {
+            err' = err_check("unresolved string constant `" ++ nm ++ "`");
+          },
+          sv -> {
+            stk' = rest;
+            chunks' = chunks.push(sv);
+          },
+        };
+      },
+      #binary(bin) -> match bin.op {
+        #concat -> {
+          stk' = rest.push(bin.rhs).push(bin.lhs);
+        },
+        _ -> {
+          err' = err_check("unsupported operator in string constant");
+        },
+      },
+      _ -> {
+        err' = err_check("unsupported string constant initializer");
+      },
+    };
+  };
+  match st.err { #none -> join_str_chunks(st.chunks), e -> e }
+}
 
 /// Strictly iteratively evaluates a top-level constant expression [root] against [consts] (`O(1)` stack).
 ///

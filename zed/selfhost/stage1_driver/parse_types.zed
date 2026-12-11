@@ -10,17 +10,36 @@ import span.types.{Span};
 
 import syntax.ast.{arena_alloc_expr, arena_alloc_type};
 
-import syntax.ast.expr_ops.{CallArg, RangeKind};
+import syntax.ast.expr_ops.{RangeKind};
 
 import syntax.ast.ids.{ExprId, TypeId};
 
 import syntax.ast.side.{arena_set_type_facets};
 
-import syntax.ast.ty_pat.{TypeArg, TypeAtomApply, TypeFacet, TypeField, TypeRange};
+import syntax.ast.ty_pat.{
+  ArrowParam,
+  TypeApply,
+  TypeArg,
+  TypeArrow,
+  TypeAtomApply,
+  TypeFacet,
+  TypeField,
+  TypeRange,
+};
 
 import syntax.token.{tok_describe};
 
-import stage1_driver.parse_core.{FastP, fp_bump, fp_cur, fp_find_close, fp_intern_span, fp_merge, fp_span};
+import stage1_driver.parse_core.{
+  FastP,
+  fp_bump,
+  fp_cur,
+  fp_find_close,
+  fp_intern_span,
+  fp_merge,
+  fp_parse_simple_arg_list,
+  fp_span,
+  fp_tok_at,
+};
 
 import stage1_driver.types.{CompileErr, err_parse};
 
@@ -31,7 +50,9 @@ local type TFrame = #tyUnion(Span)
   | #tyFacets
   | #tyArrClose(Span)
   | #tyTupleItem(Span, [TypeId])
-  | #tyAtomArg(SymId, Span, [TypeArg])
+  | #tyArgList(SymId, Span, [TypeArg], SymId | #none, bool)
+  | #tyArrowParam(Span, [ArrowParam], SymId | #none)
+  | #tyArrowRet(Span, [ArrowParam])
   | #tyRecField(Span, [TypeField])
   | #tyRecPush(Span, [TypeField], SymId, Span);
 
@@ -50,72 +71,11 @@ local fp_skip_delim(p: FastP) -> FastP | CompileErr {
   if cl < 0 then err_parse("unclosed delimiter in type") else p with { pos = cl + 1 }
 }
 
-/// Parses one simple facet/annotation argument (`#atom`, `#ident`, `#intLit`, or `#stringLit`).
-local fp_parse_simple_arg(p: FastP) -> (FastP, CallArg) | CompileErr {
-  sp = fp_span(p);
-  match fp_cur(p) {
-    #atom(sym) -> {
-      (a2, eid) = arena_alloc_expr(p.arena, #atom(sym), sp);
-      (fp_bump(p with { arena = a2 }), CallArg(label: #none, value: eid, span: sp))
-    },
-    #ident(sym) -> {
-      (a2, eid) = arena_alloc_expr(p.arena, #name(sym), sp);
-      (fp_bump(p with { arena = a2 }), CallArg(label: #none, value: eid, span: sp))
-    },
-    #intLit -> {
-      (p1, sym) = fp_intern_span(p, sp);
-      (a2, eid) = arena_alloc_expr(p1.arena, #int(sym), sp);
-      (fp_bump(p1 with { arena = a2 }), CallArg(label: #none, value: eid, span: sp))
-    },
-    #stringLit -> {
-      (p1, sym) = fp_intern_span(p, sp);
-      (a2, eid) = arena_alloc_expr(p1.arena, #string(sym), sp);
-      (fp_bump(p1 with { arena = a2 }), CallArg(label: #none, value: eid, span: sp))
-    },
-    k -> err_parse("unexpected token `" ++ tok_describe(k) ++ "` in facet/annotation argument"),
-  }
-}
-
-/// Parses a parenthesized list of simple arguments `(a1, a2, ...)` for annotations and type facets.
-///
-/// ## Params
-/// - [p]: Active [FastP] positioned at `#lParen`.
-///
-/// ## Returns
-/// Pair `(updated_parser, args)` or fail-closed [CompileErr].
-fp_parse_simple_arg_list(p: FastP) -> (FastP, [CallArg]) | CompileErr {
-  p1 = fp_bump(p);
-  st = loop {
-    initial .cur = p1;
-    initial .args: [CallArg] = [];
-    initial .err: CompileErr | #none = #none;
-    initial done = false;
-    while !done && match err { #none -> true, _ -> false };
-    match fp_cur(cur) {
-      #rParen -> {
-        cur' = fp_bump(cur);
-        done' = true;
-      },
-      #eof -> {
-        err' = err_parse("unclosed `(` in argument list");
-      },
-      _ -> {
-        ar = fp_parse_simple_arg(cur);
-        match ar {
-          #err(e) -> {
-            err' = #err(e);
-          },
-          pair -> {
-            (p2, arg) = pair;
-            args' = args.push(arg);
-            cur' = match fp_cur(p2) { #comma -> fp_bump(p2), _ -> p2 };
-          },
-        };
-      },
-    };
-  };
-  match st.err { #none -> (st.cur, st.args), e -> e }
-}
+/// Peels an optional `label:` prefix at `p.pos` for named type arguments or arrow parameters.
+local peel_opt_ty_label(p: FastP) -> (FastP, SymId | #none) = match fp_cur(p) {
+  #ident(lsym) -> match fp_tok_at(p, 1).kind { #colon -> (fp_bump(fp_bump(p)), lsym), _ -> (p, #none) },
+  _ -> (p, #none),
+};
 
 /// Parses trailing `with facet(args...)` clauses on type [tid].
 local fp_parse_type_facets(p: FastP, tid: TypeId) -> (FastP, TypeId) | CompileErr {
@@ -206,6 +166,79 @@ local fp_parse_opt_range(p: FastP, base_tid: TypeId, sp: Span) -> (FastP, TypeId
   }
 }
 
+/// Allocates a finished `#apply` or `#atomApply` node onto [m].
+local finish_ty_arg_list(
+  m: TMach,
+  p_close: FastP,
+  ts: [TypeId],
+  sym: SymId,
+  sp: Span,
+  args: [TypeArg],
+  is_atom: bool,
+) -> TMach {
+  node = if is_atom then #atomApply(TypeAtomApply(name: sym, args:)) else #apply(
+    TypeApply(path: [sym], args:),
+  );
+  (a2, tid) = arena_alloc_type(p_close.arena, node, fp_merge(sp, fp_span(p_close)));
+  m with { p = fp_bump(p_close with { arena = a2 }), tys = ts.push(tid) }
+}
+
+/// Starts parsing a parenthesized type argument list for `#apply` or `#atomApply`.
+local start_ty_arg_list(m: TMach, p_lparen: FastP, sym: SymId, sp: Span, is_atom: bool) -> TMach {
+  p2 = fp_bump(p_lparen);
+  match fp_cur(p2) {
+    #rParen -> {
+      m1 = finish_ty_arg_list(m, p2, m.tys, sym, sp, [], is_atom);
+      m1 with { frames = m1.frames.push(#tyFacets) }
+    },
+    _ -> {
+      (p3, lbl) = peel_opt_ty_label(p2);
+      m with {
+        p = p3,
+        frames = m.frames
+          .push(#tyFacets)
+          .push(#tyArgList(sym, sp, [], lbl, is_atom))
+          .push(#tyUnion(fp_span(p3))),
+      }
+    },
+  }
+}
+
+/// Steps `#lParen` inside `#tyAtom` (either arrow type `(params) -> Ret` or tuple/grouped type).
+local step_ty_paren(m: TMach, sp: Span) -> TMach {
+  p = m.p;
+  cl = fp_find_close(p, p.pos);
+  is_arrow = cl >= 0 && match fp_tok_at(p, cl - p.pos + 1).kind { #arrow -> true, _ -> false };
+  p1 = fp_bump(p);
+  if is_arrow {
+    match fp_cur(p1) {
+      #rParen -> {
+        p_ret = fp_bump(fp_bump(p1));
+        m with { p = p_ret, frames = m.frames.push(#tyArrowRet(sp, [])).push(#tyUnion(fp_span(p_ret))) }
+      },
+      _ -> {
+        (p2, lbl) = peel_opt_ty_label(p1);
+        m with { p = p2, frames = m.frames.push(#tyArrowParam(sp, [], lbl)).push(#tyUnion(fp_span(p2))) }
+      },
+    }
+  } else {
+    match fp_cur(p1) {
+      #rParen -> {
+        (a2, tid) = arena_alloc_type(p1.arena, #tuple([]), fp_merge(sp, fp_span(p1)));
+        m with {
+          p = fp_bump(p1 with { arena = a2 }),
+          tys = m.tys.push(tid),
+          frames = m.frames.push(#tyFacets),
+        }
+      },
+      _ -> m with {
+        p = p1,
+        frames = m.frames.push(#tyFacets).push(#tyTupleItem(sp, [])).push(#tyUnion(fp_span(p1))),
+      },
+    }
+  }
+}
+
 /// Steps `#tyAtom` primary type dispatch in [TMach].
 local step_ty_atom(m: TMach) -> TMach | CompileErr {
   p = m.p;
@@ -215,40 +248,19 @@ local step_ty_atom(m: TMach) -> TMach | CompileErr {
       p1 = fp_bump(p);
       (a1, base_tid) = arena_alloc_type(p1.arena, #name([sym]), sp);
       p1a = p1 with { arena = a1 };
-      res = match fp_cur(p1a) {
-        #lBracket -> fp_parse_opt_range(p1a, base_tid, sp),
-        #lParen -> match fp_skip_delim(p1a) { #err(e) -> #err(e), p2 -> (p2, base_tid) },
-        _ -> (p1a, base_tid),
-      };
-      match res {
-        #err(e) -> #err(e),
-        (p2, tid) -> m with { p = p2, tys = m.tys.push(tid), frames = m.frames.push(#tyFacets) },
+      match fp_cur(p1a) {
+        #lBracket -> match fp_parse_opt_range(p1a, base_tid, sp) {
+          #err(e) -> #err(e),
+          (p2, tid) -> m with { p = p2, tys = m.tys.push(tid), frames = m.frames.push(#tyFacets) },
+        },
+        #lParen -> start_ty_arg_list(m, p1a, sym, sp, false),
+        _ -> m with { p = p1a, tys = m.tys.push(base_tid), frames = m.frames.push(#tyFacets) },
       }
     },
     #atom(sym) -> {
       p1 = fp_bump(p);
       match fp_cur(p1) {
-        #lParen -> {
-          p2 = fp_bump(p1);
-          match fp_cur(p2) {
-            #rParen -> {
-              (a2, tid) = arena_alloc_type(
-                p2.arena,
-                #atomApply(TypeAtomApply(name: sym, args: [])),
-                fp_merge(sp, fp_span(p2)),
-              );
-              m with {
-                p = fp_bump(p2 with { arena = a2 }),
-                tys = m.tys.push(tid),
-                frames = m.frames.push(#tyFacets),
-              }
-            },
-            _ -> m with {
-              p = p2,
-              frames = m.frames.push(#tyFacets).push(#tyAtomArg(sym, sp, [])).push(#tyUnion(fp_span(p2))),
-            },
-          }
-        },
+        #lParen -> start_ty_arg_list(m, p1, sym, sp, true),
         _ -> {
           (a2, tid) = arena_alloc_type(p1.arena, #atom(sym), sp);
           m with { p = p1 with { arena = a2 }, tys = m.tys.push(tid), frames = m.frames.push(#tyFacets) }
@@ -263,30 +275,63 @@ local step_ty_atom(m: TMach) -> TMach | CompileErr {
       p = fp_bump(p),
       frames = m.frames.push(#tyFacets).push(#tyArrClose(sp)).push(#tyUnion(fp_span(fp_bump(p)))),
     },
-    #lParen -> {
-      p1 = fp_bump(p);
-      match fp_cur(p1) {
-        #rParen -> {
-          (a2, tid) = arena_alloc_type(p1.arena, #tuple([]), fp_merge(sp, fp_span(p1)));
-          m with {
-            p = fp_bump(p1 with { arena = a2 }),
-            tys = m.tys.push(tid),
-            frames = m.frames.push(#tyFacets),
-          }
-        },
-        _ -> m with {
-          p = p1,
-          frames = m.frames.push(#tyFacets).push(#tyTupleItem(sp, [])).push(#tyUnion(fp_span(p1))),
-        },
-      }
-    },
+    #lParen -> step_ty_paren(m, sp),
     #lBrace -> m with { p = fp_bump(p), frames = m.frames.push(#tyFacets).push(#tyRecField(sp, [])) },
     k -> err_parse("expected type, found `" ++ tok_describe(k) ++ "`"),
   }
 }
 
-/// Steps `#tyRecField` and `#tyRecPush` record-type frames.
+/// Steps `#tyRecField`, `#tyRecPush`, `#tyArrowParam`, and `#tyArrowRet` frames.
 local step_ty_rec(m: TMach, frame: TFrame) -> TMach | CompileErr = match frame {
+  #tyArrowParam(sp, acc, lbl) -> match pop_ty(m) {
+    #err(e) -> #err(e),
+    (ts, pty) -> {
+      acc2 = acc.push(ArrowParam(name: lbl, ty: pty));
+      match fp_cur(m.p) {
+        #comma -> {
+          p1 = fp_bump(m.p);
+          match fp_cur(p1) {
+            #rParen -> {
+              p_ret = fp_bump(fp_bump(p1));
+              m with {
+                p = p_ret,
+                tys = ts,
+                frames = m.frames.push(#tyArrowRet(sp, acc2)).push(#tyUnion(fp_span(p_ret))),
+              }
+            },
+            _ -> {
+              (p2, nlbl) = peel_opt_ty_label(p1);
+              m with {
+                p = p2,
+                tys = ts,
+                frames = m.frames.push(#tyArrowParam(sp, acc2, nlbl)).push(#tyUnion(fp_span(p2))),
+              }
+            },
+          }
+        },
+        #rParen -> {
+          p_ret = fp_bump(fp_bump(m.p));
+          m with {
+            p = p_ret,
+            tys = ts,
+            frames = m.frames.push(#tyArrowRet(sp, acc2)).push(#tyUnion(fp_span(p_ret))),
+          }
+        },
+        k -> err_parse("expected `,` or `)` in arrow type, found `" ++ tok_describe(k) ++ "`"),
+      }
+    },
+  },
+  #tyArrowRet(sp, params) -> match pop_ty(m) {
+    #err(e) -> #err(e),
+    (ts, ret_ty) -> {
+      (a2, tid) = arena_alloc_type(
+        m.p.arena,
+        #arrow(TypeArrow(params:, partial: false, ret: ret_ty)),
+        fp_merge(sp, fp_span(m.p)),
+      );
+      m with { p = m.p with { arena = a2 }, tys = ts.push(tid) }
+    },
+  },
   #tyRecField(sp, acc) -> match fp_cur(m.p) {
     #rBrace -> {
       (a2, tid) = arena_alloc_type(m.p.arena, #record(acc), fp_merge(sp, fp_span(m.p)));
@@ -355,38 +400,27 @@ local step_ty_cont(m: TMach, frame: TFrame) -> TMach | CompileErr = match frame 
       }
     },
   },
-  #tyAtomArg(sym, sp, acc) -> match pop_ty(m) {
+  #tyArgList(sym, sp, acc, lbl, is_atom) -> match pop_ty(m) {
     #err(e) -> #err(e),
     (ts, arg_t) -> {
-      acc2 = acc.push(TypeArg(name: #none, ty: arg_t));
+      acc2 = acc.push(TypeArg(name: lbl, ty: arg_t));
       match fp_cur(m.p) {
         #comma -> {
           p1 = fp_bump(m.p);
           match fp_cur(p1) {
-            #rParen -> {
-              (a2, tid) = arena_alloc_type(
-                p1.arena,
-                #atomApply(TypeAtomApply(name: sym, args: acc2)),
-                fp_merge(sp, fp_span(p1)),
-              );
-              m with { p = fp_bump(p1 with { arena = a2 }), tys = ts.push(tid) }
-            },
-            _ -> m with {
-              p = p1,
-              tys = ts,
-              frames = m.frames.push(#tyAtomArg(sym, sp, acc2)).push(#tyUnion(fp_span(p1))),
+            #rParen -> finish_ty_arg_list(m, p1, ts, sym, sp, acc2, is_atom),
+            _ -> {
+              (p2, nlbl) = peel_opt_ty_label(p1);
+              m with {
+                p = p2,
+                tys = ts,
+                frames = m.frames.push(#tyArgList(sym, sp, acc2, nlbl, is_atom)).push(#tyUnion(fp_span(p2))),
+              }
             },
           }
         },
-        #rParen -> {
-          (a2, tid) = arena_alloc_type(
-            m.p.arena,
-            #atomApply(TypeAtomApply(name: sym, args: acc2)),
-            fp_merge(sp, fp_span(m.p)),
-          );
-          m with { p = fp_bump(m.p with { arena = a2 }), tys = ts.push(tid) }
-        },
-        k -> err_parse("expected `,` or `)` in atom payload type, found `" ++ tok_describe(k) ++ "`"),
+        #rParen -> finish_ty_arg_list(m, m.p, ts, sym, sp, acc2, is_atom),
+        k -> err_parse("expected `,` or `)` in type arguments, found `" ++ tok_describe(k) ++ "`"),
       }
     },
   },

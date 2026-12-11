@@ -16,6 +16,8 @@ import syntax.ast.decl_item.{
   DeclBind,
   DeclFunction,
   DeclImport,
+  DeclMethod,
+  DeclSignature,
   DeclTypeAlias,
   ImportKind,
   ImportKindSelective,
@@ -218,12 +220,67 @@ local parse_fn_decl(p: FastP, is_local: bool, fname: SymId, start_sp: Span) -> (
   },
 };
 
-/// Parses a top-level constant binding `NAME [: Type] = expr;`.
+/// Parses a top-level method declaration `Type.name[(params)] [-> Ret] (= expr; | { ... })`.
+local parse_method_decl(p: FastP, is_local: bool, recv: SymId, start_sp: Span) -> (FastP, DeclId)
+  | CompileErr = match fp_cur(p) {
+  #ident(mname) -> {
+    p0 = fp_bump(p);
+    p_res = match fp_cur(p0) { #lParen -> fp_parse_params(p0), _ -> (p0, []) };
+    match p_res {
+      #err(e) -> #err(e),
+      (p1, params) -> {
+        ret_res = match fp_cur(p1) { #arrow -> fp_parse_type(fp_bump(p1)), _ -> (p1, -1) };
+        match ret_res {
+          #err(e) -> #err(e),
+          (p2, rtid) -> {
+            ret_ty: TypeId | #none = if rtid >= 0 then rtid else #none;
+            match fp_cur(p2) {
+              #eq -> match parse_expr_iter(fp_bump(p2)) {
+                #err(e) -> #err(e),
+                (p3, body) -> match fp_cur(p3) {
+                  #semi -> {
+                    p4 = fp_bump(p3);
+                    decl = #method(
+                      DeclMethod(is_local:, receiver: recv, name: mname, params:, ret_ty:, body:, tests: []),
+                    );
+                    (a2, did) = arena_alloc_decl(p4.arena, decl, fp_merge(start_sp, fp_span(p3)));
+                    (p4 with { arena = a2 }, did)
+                  },
+                  k -> err_parse("expected `;` after method equation, found `" ++ tok_describe(k) ++ "`"),
+                },
+              },
+              #lBrace -> match parse_expr_iter(p2) {
+                #err(e) -> #err(e),
+                (p3, body) -> {
+                  decl = #method(
+                    DeclMethod(is_local:, receiver: recv, name: mname, params:, ret_ty:, body:, tests: []),
+                  );
+                  (a2, did) = arena_alloc_decl(p3.arena, decl, fp_merge(start_sp, fp_span(p3)));
+                  (p3 with { arena = a2 }, did)
+                },
+              },
+              k -> err_parse("expected `=` or `{` for method body, found `" ++ tok_describe(k) ++ "`"),
+            }
+          },
+        }
+      },
+    }
+  },
+  k -> err_parse("expected method name after `.`, found `" ++ tok_describe(k) ++ "`"),
+};
+
+/// Parses a top-level constant binding `NAME [: Type] = expr;` or signature `name: Type;`.
 local parse_top_bind(p: FastP, is_local: bool, bname: SymId, start_sp: Span) -> (FastP, DeclId) | CompileErr {
   ty_res = match fp_cur(p) { #colon -> fp_parse_type(fp_bump(p)), _ -> (p, -1) };
   match ty_res {
     #err(e) -> #err(e),
     (p1, tid) -> match fp_cur(p1) {
+      #semi -> if tid >= 0 {
+        p2 = fp_bump(p1);
+        decl = #signature(DeclSignature(is_local:, name: bname, ty: tid));
+        (a2, did) = arena_alloc_decl(p2.arena, decl, fp_merge(start_sp, fp_span(p1)));
+        (p2 with { arena = a2 }, did)
+      } else { err_parse("expected `=` in top-level binding, found `;`") },
       #eq -> match parse_expr_iter(fp_bump(p1)) {
         #err(e) -> #err(e),
         (p2, val) -> match fp_cur(p2) {
@@ -260,6 +317,7 @@ local parse_one_top_decl(p: FastP) -> (FastP, DeclId) | CompileErr {
           p3 = fp_bump(p2);
           match fp_cur(p3) {
             #lParen -> parse_fn_decl(p3, is_local, sym, start_sp),
+            #dot -> parse_method_decl(fp_bump(p3), is_local, sym, start_sp),
             _ -> parse_top_bind(p3, is_local, sym, start_sp),
           }
         },
