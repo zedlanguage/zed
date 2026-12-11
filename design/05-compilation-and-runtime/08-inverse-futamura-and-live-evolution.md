@@ -10,7 +10,7 @@ Classical partial evaluation derives a compiler from an interpreter via the firs
 
 $$\text{compile}(p) = \text{mix}(\text{interp}, p), \qquad \text{run}(\text{compile}(p), x) \equiv \text{interp}(p, x).$$
 
-Zed starts from a verified, deterministic, self-hosted compiler (`R8-01`/`R8-02`) whose front-end elaborates surface syntax into canonical, typed, RC-planned RVSDG ZIR (`zed-zir`) and whose back-end lowers ZIR into native machine code. Viewing that compiler through the **inverse-Futamura lens** means recognizing that the compiler's lowering pass is already the specialization of the canonical ZIR/kernel evaluator:
+Zed starts from a verified, deterministic, self-hosted compiler whose front-end elaborates surface syntax into canonical, typed, RC-planned RVSDG ZIR (`zed-zir`) and whose back-end lowers ZIR into native machine code. Viewing that compiler through the **inverse-Futamura lens** means recognizing that the compiler's lowering pass is already the specialization of the canonical ZIR/kernel evaluator:
 
 $$\text{compile\_zir} : \text{Source} \to \text{ZirModule}, \qquad \text{codegen} : \text{ZirModule} \to \text{NativeImage}, \qquad \text{eval\_zir} : \text{ZirModule} \times \text{Input} \to \text{Output}.$$
 
@@ -49,7 +49,7 @@ and promotes $f$ to `NativeCodePage` (`M4`) once observed invocations reach $N_{
 
 ## 2. Live-Evolving Binaries & Reactive `Source -> ZIR -> Native` Compilation
 
-Running Zed binaries—including the self-hosted compiler, the LSP server (`R9-01a`), the REPL/debugger (`R9-01b`), and long-lived services—support **live binary evolution**: dynamically adding new functions, replacing existing functions, or retiring removed functions while the process continues executing.
+Running Zed binaries—including the self-hosted compiler, the LSP server, the REPL/debugger, and long-lived services—support **live binary evolution**: dynamically adding new functions, replacing existing functions, or retiring removed functions while the process continues executing.
 
 ### 2.1 Indirect Slot Table & W^X Epoch-Reclaimed Code Pages (`LiveCodeTable`)
 
@@ -123,7 +123,7 @@ Patching code that is **currently executing on one or more call stacks** require
 
 ### 4.1 Phase 1 — Cooperative Perceus Safepoint Quiescence
 
-A live patch **must never** preempt a thread mid-RC update, mid-heap allocation, or inside an opaque `@foreign` C call. Instead, Zed reuses its existing heartbeat/fuel/wave safepoint machinery (`R3-04`/`R5-02a`):
+A live patch **must never** preempt a thread mid-RC update, mid-heap allocation, or inside an opaque `@foreign` C call. Instead, Zed reuses its existing heartbeat/fuel/wave safepoint machinery:
 
 1. Coordinator sets atomic `patch_requested = true` on the runtime epoch barrier.
 2. Every active worker / ZIR interpreter loop checks `patch_requested` at its next **clean Perceus safepoint** (function entry/return, loop back-edge, wave boundary, or cooperative port yield—strictly where all Perceus RCs are balanced and stack roots are exact).
@@ -161,14 +161,14 @@ For the overlapping suffix $k^* \ldots \text{top}$, `LivePatchEngine` applies a 
 
 #### Tier 2 — `PureEntryRewindAndReplay` (Default Robust Wind-Back & Wind-Forward)
 - **Precondition:** Tier 1 OSR cannot be proved (e.g., loop structure, control flow, or earlier computations in $f$ changed substantially), **AND** every frame in $k^* \ldots \text{top}$ satisfies:
-  - `has_committed_external_write == false` (statically proved pure `writesExternal == false` via `R6-00`, OR all writes were confined to an uncommitted `StoreTxn` / transactional buffer that can be rolled back cleanly), **AND**
-  - Any `readsExternal` calls performed since `frame[k*].port_log_cursor` are recorded in the deterministic `PortReplayLog` (`R1-03b` / `R5-01a`).
+  - `has_committed_external_write == false` (statically proved pure `writesExternal == false`, OR all writes were confined to an uncommitted `StoreTxn` / transactional buffer that can be rolled back cleanly), **AND**
+  - Any `readsExternal` calls performed since `frame[k*].port_log_cursor` are recorded in the deterministic `PortReplayLog` (`ZEDRLOG3` / `ZEDRLOG2`).
 - **Action (Wind-Back -> Patch -> Wind-Forward):**
   1. **Wind Back (`top` down to `k*`):** Pop frames `top ..= k*` in strict reverse order. For each popped frame, release all local variable RCs via Zed's iterative Perceus `DropQueue`, roll back any uncommitted `StoreTxn`, release any frame-local `RetainedHandle`s, and restore the runtime's `PortReplayLog` cursor to `frame[k*].port_log_cursor`. Preserve `frame[k*].entry_args_words` (which remain live and owned by caller `k* - 1`).
   2. **Patch:** Atomically install new `FnSlotId` entries for $\Delta F$ and run `ReconcileState` (preserving all `Clean` memo/reactive values outside $\Delta F$'s dirty cone!).
   3. **Wind Forward (Re-Execute from `k*` Entry):** Re-invoke `FnSlotId(frame[k*].fn_slot)` with `frame[k*].entry_args_words` in replay-then-live mode:
      - While newly executed port reads match the recorded `PortReplayLog` sequence from `port_log_cursor`, feed the exact recorded values deterministically (so prior user inputs / timestamps / packets are faithfully replayed without re-prompting!).
-     - On the first divergence from the recorded trace (or once caught up to the pre-pause frontier), seamlessly switch to live port I/O (`Replay/Continue`, integrating with `R9-01b/live-debug`).
+     - On the first divergence from the recorded trace (or once caught up to the pre-pause frontier), seamlessly switch to live port I/O (`Replay`/`Continue`, integrating with `zedc live-debug`).
      - Any unchanged pure sub-calls invoked during wind-forward hit the reconciled `Clean` memo cache in **$O(1)$** (reactive early cutoff!), so **only the truly modified code paths re-compute**.
   4. **Resume:** Continue normal execution seamlessly with exact caller continuation `k* - 1`.
 
@@ -196,7 +196,7 @@ Every live patch emits an immutable `LivePatchReport` (consumable by the LSP, ID
 
 ### 5.1 Live-Evolving LSP Server Protocol (`zed/tooling/lsp_core/live_evolve.zed`)
 
-The self-hosted LSP server (`R9-01a`) integrates directly with `LiveCodeTable` and `LivePatchEngine` so that editing source in an IDE or editor transparently evolves attached running binaries with zero full relink (`lld_invocations == 0`):
+The self-hosted LSP server integrates directly with `LiveCodeTable` and `LivePatchEngine` so that editing source in an IDE or editor transparently evolves attached running binaries with zero full relink (`lld_invocations == 0`):
 
 1. **Incremental Edit-to-Patch Dispatch (`textDocument/didChange` -> `zed/livePatch`):**
    - When an attached live process session is active (`LivePatchCap` granted), every `didChange` edit feeds directly through the reactive 3-checkpoint pipeline (Section 2.2):
@@ -211,7 +211,7 @@ The self-hosted LSP server (`R9-01a`) integrates directly with `LiveCodeTable` a
 
 ### 5.2 Inverse-Futamura Interactive REPL (`zed/tooling/repl/futamura.zed`)
 
-The self-hosted REPL and single-file script runner (`R9-01b`) executes directly atop the four-mode inverse-Futamura engine (Section 1):
+The self-hosted REPL and single-file script runner executes directly atop the four-mode inverse-Futamura engine (Section 1):
 
 1. **Adaptive Tiered Execution (`:mode auto`, default):**
    - One-shot expressions and cold interactive definitions run immediately via **`interpret_source`** (`M1`: `src -> compile_zir -> eval_zir`, zero native codegen latency).

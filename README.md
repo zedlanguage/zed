@@ -25,8 +25,37 @@ See the [motivations and design philosophy behind Zed](https://github.com/zedlan
 - **Compiler & Verification Status:** Rings `R0`–`R7` are **100% complete** across 22 modular Rust crates in a strictly acyclic DAG (Layers 0–4 + tooling), with all 31/31 falsification corpus programs passing 4-way differential parity (`zed-kernel` == pre-PE JIT == post-PE JIT == standalone stripped AOT ELF `< 1 MB`, `0` leaked compiler symbols, `0` host RPATHs, `live_objects() == 0`), `O(n log n)` hardware-PMU scaling (`zed-benchkit`), and Lean 4 (`--trust=0`) certificate soundness proofs.
 - **Self-Hosting Status (`R8`–`R9` Active):** The Rust bootstrap compiler (`crates/`) remains **active on `main`** while the full line-by-line pure-Zed self-hosting port (`zed/selfhost/`), delta-sync, and true self-hosted `stage1 -> stage2 == stage3` fixpoint are completed and verified. Live milestone progress is tracked in [`docs/plan_dag.md`](docs/plan_dag.md) (viewable interactively via [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mistakes)).
 - **Active vs. Planned Targets:** Active (`release`) targets are **`cpu`** (`cranelift` + `pthreads` multicore work-stealing), **`wasm`** (`wami`, `--wasi` / `--standalone`), **`gpu`** (`mlir-llvm` with `--gpu-backend cuda|spirv` for CUDA PTX & Vulkan SPIR-V), **`c-library`** (`--c-library`), and **`--backend mlir-llvm`**. Targets **`mcu`**, **`hdl`**, **`cluster`**, and backend **`pure-zed`** remain planned (failing closed via `TargetBlocker` on the bootstrap CLI).
-- **`zedc` CLI Surface:** Supports `check`, `run`, `build`, `test` (`--distrust`, `--hostile`, `--fault-all`, `--mutate`, `--bench`), `bench` (`--require-pmu`), `fmt` (`110`-col `CanonFmt(DotAssign)`), `doc` (`--test --strict-links`), `explain --json` (`384`-code offline catalog), `skill --full`, `skills`, `spec --json`, `context --budget`, `check-exe`, `diff --json --dry-run` (`capability_escalation`), `query` (`--holes --json`, `--type`, `--refs`, `--calls`, `--by-hash`, `--duplicates`), `view`, `edit`, `dev`, `rewrite`, `targets`, `inspect`, `mem`, `size`, `cover`, `ports`, `proof`, `abi`, `lsp`, `mcp`, `repl`, `live-debug`, `merge-driver`, `replay`, `pin`, `kernel`, and `info`.
+- **`zedc` CLI Surface:** Supports `check`, `run` (including binary `fs.readBytes`/`fs.writeBytes`), `build`, `test` (`--distrust`, `--hostile`, `--fault-all`, `--mutate`, `--bench`), `bench` (`--require-pmu`), `fmt` (`110`-col `CanonFmt(DotAssign)`), `doc` (`--out`, `--test`, `--strict-links`), `explain --json` (`384`-code offline catalog), `skill --full`, `skills`, `spec --json`, `context --budget`, `check-exe`, `diff --json --dry-run` (`capability_escalation`), `query` (`--holes --json`, `--type`, `--refs`, `--calls`, `--by-hash`, `--duplicates`), `view`, `edit`, `dev`, `rewrite`, `targets`, `inspect`, `mem`, `size`, `cover`, `ports`, `proof`, `abi`, `lsp`, `mcp`, `repl` (lexically hardened `MultiLineBuffer`), `live-debug`, `merge-driver`, `replay`, `pin`, `kernel`, and `info`.
 - **Engineering Standards:** Workspace architecture, build order (`R0`–`R9`), verification discipline, and coding rules are documented in [`RUST_STANDARDS.md`](RUST_STANDARDS.md) and the **[Engineering Zed](https://github.com/zedlanguage/zed/wiki/Engineering-Zed)** wiki page.
+
+---
+
+## Idiomatic `DotAssign` Example
+
+```zed
+// Bounded domains, default-local blocks, dot-exposed Form 2 records, and explicit failure atoms.
+type Nibble = int[0..=15];
+
+hex_digit(n: Nibble) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
+
+summarize(xs: [int]) {
+  total = loop i {
+    initial acc = 0;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    acc' = acc + v;
+    acc
+  };
+  .count = xs.len;
+  .sum = total;
+}
+
+main() -> int {
+  stats = summarize([1, 2, 3, 4]);
+  _ = hex_digit(10);
+  stats.count + stats.sum
+}
+```
 
 ---
 

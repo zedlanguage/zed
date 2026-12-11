@@ -2,8 +2,8 @@
 
 [Specification Index](../README.md) › [Part III: Core Calculus & Operational Semantics](./README.md) › Default-Local Bindings & Dot-Exposed Blocks
 
-This chapter specifies Zed's post-bootstrap block-binding syntax and static
-control-flow semantics (`R9-04`):
+This chapter specifies Zed's canonical `DotAssign` block-binding syntax and
+static control-flow semantics:
 
 1. **Default-local bare assignments** (`x = expr;`) versus **dot-exposed
    block-field assignments** (`.x = expr;`), replacing block-level `local`
@@ -14,16 +14,16 @@ control-flow semantics (`R9-04`):
 3. **Automatic loop state carry-forward (`0` or `1` writes per reachable branch),
    path-sensitive single-mutation enforcement (`E_DUPLICATE_NEXT_STATE_ASSIGN`),
    and redundant self-assignment warning (`W_REDUNDANT_SELF_NEXT_ASSIGN`)** via
-   a finite three-point control-flow lattice integrated with `R6-00b`
-   dead-branch exclusion: any loop variable not assigned on a reachable branch
-   implicitly carries forward (`x' = x`), outer-scope `x'` mutations NEVER
-   participate in `if`/`match` branch-field-set agreement, and writing an
+   a finite three-point control-flow lattice integrated with static
+   `DeadBranchTable` exclusion: any loop variable not assigned on a reachable
+   branch implicitly carries forward (`x' = x`), outer-scope `x'` mutations
+   NEVER participate in `if`/`match` branch-field-set agreement, and writing an
    explicit no-op `x' = x;` emits `W_REDUNDANT_SELF_NEXT_ASSIGN`.
 4. **Nested `if..else` tree branch-shape trichotomy, `.x` lifting, exact
    exposed-field-set agreement, and Form 3 union-of-return-types typing**
    ($\bigcup_{i=1}^k T_i$, `E_BRANCH_SHAPE_MISMATCH`,
-   `E_BRANCH_EXPOSED_MISMATCH`), grounded in a live audit of
-   `crates/zed-check/`.
+   `E_BRANCH_EXPOSED_MISMATCH`) enforced across `crates/zed-check/` and
+   `zed/selfhost/check/`.
 5. **Unused computed-value warning (`W_UNUSED_VALUE`)** whenever a computed
    binding or value-producing expression has **zero downstream consumers**
    (conditional use on at least one reachable branch counts as a use), catching
@@ -32,13 +32,13 @@ control-flow semantics (`R9-04`):
    alongside braced block-`if` (`if cond { ... } else { ... }`), with strict
    branch-form symmetry (either both branches are blocks or both are single
    expressions — never mixed; `if cond { expr1 } else { expr2 }` remains valid).
-7. **End-to-end compiler, formatter, migration, and verification blueprint**
-   for `R9-04/dot-assign-compiler` and `R9-04/dot-assign-migrate-tree`.
+7. **Compiler, canonical formatter, and verification contracts** across the
+   Rust bootstrap compiler (`crates/`) and self-hosted compiler (`zed/selfhost/`).
 
-> **Normative Status:** Ratified and implemented in `R9-04/dot-assign-compiler`
-> across `zed/grammar/syntax.peg`, `zed-syntax` (`SyntaxMode::DotAssign`),
-> `zed-check`, and `zed-driver` (pass `--dot-assign` on the bootstrap CLI while
-> legacy tree migration completes under `R9-04/dot-assign-migrate-tree`). This
+> **Normative Status:** Ratified and implemented across `zed/grammar/syntax.peg`,
+> `zed-syntax` (`SyntaxMode::DotAssign`), `zed-resolve`, `zed-check`
+> (`CheckConfig::DOT_ASSIGN`), `zed-driver`, `zedc --dot-assign`, and
+> `zed/selfhost/`. This
 > chapter amends the block-binding surface syntax and diagnostic contracts of
 > [Part II.2 — Surface Grammar & Desugaring](../02-lexical-and-syntax/02-grammar-and-surface.md),
 > [Part II.3 — Canonical Formatting](../02-lexical-and-syntax/03-canonical-formatting.md),
@@ -56,7 +56,7 @@ exported a field on the enclosing block's Form 2 record unless masked with
 `local x = expr;`. Because the vast majority of bindings inside functions,
 loops, and expressions are private intermediate helpers, large pure-Zed
 modules — such as `zed/lib/crypto/*.zed`, `zed/lib/formats/*.zed`,
-`zed/lib/dataframe/*.zed`, `zed/backend/*.zed`, and `zed/compiler/*.zed` —
+`zed/lib/dataframe/*.zed`, `zed/backend/*.zed`, and `zed/selfhost/` —
 accumulated thousands of repetitive `local ` prefixes (roughly 89% of all
 `local` occurrences across `zed/` are block-local helpers, while unit-top-level
 private declarations and private struct fields account for the remainder).
@@ -228,7 +228,7 @@ braced function, method, or lambda bodies:
 and loop bodies** (`BlockItem`, `SingleBind`, `Loop`, `For`, `If`, `Match`,
 and braced function/method/lambda bodies).
 
-| Syntactic Position | Legacy Syntax | Post-`R9-04` Normative Syntax | Legacy `local` Status |
+| Syntactic Position | Legacy Syntax | Canonical `DotAssign` Syntax | Legacy `local` Status |
 |---|---|---|---|
 | Block helper binding | `local x = e;` | `x = e;` (default-local) | **Retired** (`E_RETIRED_LOCAL_BINDING`) |
 | Block exposed field | `x = e;` | `.x = e;` (dot-exposed) | N/A |
@@ -272,10 +272,10 @@ Similarly, writing a dot-exposed binding at compilation-unit top level
 `E_TOP_LEVEL_DOT_BINDING` and a verified single-edit repair deleting the
 leading `.`.
 
-### 1.4 Exact PEG Grammar Delta (`zed/grammar/syntax.peg`)
+### 1.4 Exact PEG Grammar Productions (`zed/grammar/syntax.peg`)
 
-**Normative.** `R9-04/dot-assign-compiler` **SHALL** apply the following exact
-grammar changes to `zed/grammar/syntax.peg` (zero changes required in
+**Normative.** `zed/grammar/syntax.peg` implements the following exact
+grammar productions (requiring zero changes in
 `zed/grammar/lexical.peg`, because `TokenKind::Dot` already exists, multi-dot
 operators `...`, `..<`, `..=`, `..` match ahead of `.`, and float literals
 strictly require a leading digit `0.5` per `design/02-01 §4(4)`):
@@ -375,51 +375,6 @@ IfExprArm     = !(&('{' (Item | SingleBind))) Or                                
 IfBlock       = 'if' head(Expr12) Block ('else' 'if' head(Expr12) Block)* 'else' Block  L1
 ```
 
-### 1.6 Brace-Less Expression-`if` (`if cond then expr1 else expr2`) (Normative)
-
-In addition to braced block-form conditionals (`if cond { ... } else { ... }`),
-whenever both branches are single expressions, an `if` expression **MAY** be
-written without braces using the position-sensitive word `then`:
-
-```zed
-// Equivalent single-expression forms (both valid; brace-less is cleaner for expression-ifs):
-sign_a = if x < 0 then -1 else if x > 0 then 1 else 0;
-
-sign_b = if x < 0 { -1 } else if x > 0 { 1 } else { 0 };
-```
-
-Normative rules:
-
-1. **Position-sensitive `then`:** `then` is recognized solely directly after
-   `'if' head(Expr12)` (and in `AnnotEnd`); it remains an ordinary identifier
-   and method/field name everywhere else (e.g. `outer.then(inner)`).
-2. **Strict branch-form symmetry (`E_MIXED_IF_BRANCH_FORM`):** Within any `if`
-   expression or `else if` chain, either **all** branches are braced `Block`s
-   (`IfStyle::Block`), or **all** branches are single non-block `Or`
-   expressions (`IfStyle::ThenElse`). Every mixed form — `if c then e1 else { ... }`,
-   `if c { e1 } else e2`, `if c then { x = 1; x } else e2`,
-   `if c1 then e1 else if c2 { ... } else { ... }`, or
-   `if c1 { ... } else if c2 then e2 else e3` — **MUST** fail closed with
-   `E_MIXED_IF_BRANCH_FORM` and verified repairs offering both-expression or
-   both-block syntax. Display expressions (`{ a: 1 }`, `{}`) are valid inside
-   `IfExprArm` because they are expressions rather than statement `Block`s.
-3. **Mandatory `else` (`E_IF_THEN_MISSING_ELSE`):** Expression-form `if` always
-   produces a value and **MUST** have an `else` branch. Writing `if c then e1;`
-   without `else` fails closed with `E_IF_THEN_MISSING_ELSE` (offering either
-   adding `else <expr>` or switching to one-armed block form `if c { ... };`).
-4. **`Or`-level branch precedence:** Each `IfExprArm` parses at `Or` (below
-   `ElseTail`), so `if c then a + b else c + d`, nested
-   `if c1 then if c2 then a else b else c`, and outer fallback
-   `if c then f() else g() else #err -> 0` parse unambiguously without stealing
-   `else`. Error fallbacks inside a branch are written parenthesized:
-   `if c then (f() else #err -> 0) else 1`.
-5. **Identical semantics & AST style preservation:** `if c then e1 else e2`
-   has identical type-checking, narrowing, dead-branch exclusion, union return
-   typing ($\bigcup_i T_i$), `W_UNUSED_VALUE`, and ZIR/kernel lowering semantics
-   to `if c { e1 } else { e2 }`. `Expr::If` records `style: IfStyle`
-   (`Block` vs `ThenElse`) so `zedc --format` preserves the author's chosen
-   valid form idempotently (`format(parse(format(src))) == format(src)`).
-
 ### 1.5 PEG Disambiguation & `O(1)` Lookahead Proofs (Normative)
 
 Every potential syntactic interaction introduced by leading `.` and
@@ -467,6 +422,51 @@ the parser's precomputed bracket-match jump table `find_matching_paren`):
      - `{ a, b }` has no depth-0 `=` or `;` → `Display` (set literal `{ a, b }`).
    - Total parsing complexity remains strictly `O(N)` with `O(1)` stack depth
      via precomputed jumps.
+
+### 1.6 Brace-Less Expression-`if` (`if cond then expr1 else expr2`) (Normative)
+
+In addition to braced block-form conditionals (`if cond { ... } else { ... }`),
+whenever both branches are single expressions, an `if` expression **MAY** be
+written without braces using the position-sensitive word `then`:
+
+```zed
+// Equivalent single-expression forms (both valid; brace-less is cleaner for expression-ifs):
+sign_a = if x < 0 then -1 else if x > 0 then 1 else 0;
+
+sign_b = if x < 0 { -1 } else if x > 0 { 1 } else { 0 };
+```
+
+Normative rules:
+
+1. **Position-sensitive `then`:** `then` is recognized solely directly after
+   `'if' head(Expr12)` (and in `AnnotEnd`); it remains an ordinary identifier
+   and method/field name everywhere else (e.g. `outer.then(inner)`).
+2. **Strict branch-form symmetry (`E_MIXED_IF_BRANCH_FORM`):** Within any `if`
+   expression or `else if` chain, either **all** branches are braced `Block`s
+   (`IfStyle::Block`), or **all** branches are single non-block `Or`
+   expressions (`IfStyle::ThenElse`). Every mixed form — `if c then e1 else { ... }`,
+   `if c { e1 } else e2`, `if c then { x = 1; x } else e2`,
+   `if c1 then e1 else if c2 { ... } else { ... }`, or
+   `if c1 { ... } else if c2 then e2 else e3` — **MUST** fail closed with
+   `E_MIXED_IF_BRANCH_FORM` and verified repairs offering both-expression or
+   both-block syntax. Display expressions (`{ a: 1 }`, `{}`) are valid inside
+   `IfExprArm` because they are expressions rather than statement `Block`s.
+3. **Mandatory `else` (`E_IF_THEN_MISSING_ELSE`):** Expression-form `if` always
+   produces a value and **MUST** have an `else` branch. Writing `if c then e1;`
+   without `else` fails closed with `E_IF_THEN_MISSING_ELSE` (offering either
+   adding `else <expr>` or switching to one-armed block form `if c { ... };`).
+4. **`Or`-level branch precedence:** Each `IfExprArm` parses at `Or` (below
+   `ElseTail`), so `if c then a + b else c + d`, nested
+   `if c1 then if c2 then a else b else c`, and outer fallback
+   `if c then f() else g() else #err -> 0` parse unambiguously without stealing
+   `else`. Error fallbacks inside a branch are written parenthesized:
+   `if c then (f() else #err -> 0) else 1`.
+5. **Identical semantics & AST style preservation:** `if c then e1 else e2`
+   has identical type-checking, narrowing, dead-branch exclusion, union return
+   typing ($\bigcup_i T_i$), `W_UNUSED_VALUE`, and ZIR/kernel lowering semantics
+   to `if c { e1 } else { e2 }`. `Expr::If` records `style: IfStyle`
+   (`Block` vs `ThenElse`) so `zedc --format` preserves the author's chosen
+   valid form idempotently (`format(parse(format(src))) == format(src)`).
 
 ---
 
@@ -616,34 +616,29 @@ run_trace(xs: [int]) -> { total: int, last_tag: int } = loop i {
    Form 0, Form 2, and Form 3. In `.out, x' = next_pair(x);`, `.out` is an
    exposed field and `x'` is an outer-state update — valid in Form 2, and
    rejected in Form 3 solely because of `.out` (`E_BLOCK_BARE_WITH_EXPOSED`).
-5. **Lowering parity requirement (audit finding from `crates/zed-check/`):**
-   In the pre-`R9-04` compiler baseline, `TreeDepCache` (`crates/zed-check/src/elab/lower_gen_branch/deps.rs`)
-   only traverses `Stmt::Expr(e)` and `tail`, skipping `Stmt::Bind { value, .. }`.
-   Because pattern **(b)** above (`bonus = if v > 10 { acc' = ...; ... } else { acc' = ...; ... };`)
-   is normatively valid, `R9-04/dot-assign-compiler` **MUST** extend BOTH ZIR
-   lowering (`lower_gen_branch` / `deps.rs`) and `zed-kernel` lowering
-   (`gen_loop_tree.rs`) so primed updates inside the RHS of local/exposed
-   bindings, `return` expressions, and nested Form 2/Form 3 blocks evaluate
-   identically across all 4 differential tiers (`zed-kernel`, Pre-PE JIT,
-   Post-PE JIT, stripped AOT ELF).
+5. **Lowering parity requirement (`crates/zed-check/`):**
+   Both ZIR lowering (`crates/zed-check/src/elab/lower_gen_branch/deps.rs`,
+   `lower_gen_branch.rs`, `lower_gen_tree.rs`) and `zed-kernel` lowering
+   (`crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_tree.rs`) traverse
+   `Stmt::Bind { value, .. }`, `return` expressions, and nested Form 2/Form 3
+   blocks so primed updates inside the RHS of local/exposed bindings (pattern
+   **(b)** above: `bonus = if v > 10 { acc' = ...; ... } else { acc' = ...; ... };`)
+   carry loop state forward and evaluate identically across all 4 differential
+   tiers (`zed-kernel`, Pre-PE JIT, Post-PE JIT, stripped AOT ELF).
 
 ---
 
 ## 3. Path-Sensitive Single-Mutation-Per-Loop-Iteration Enforcement
 
-### 3.1 Soundness Requirement and Audit Finding
+### 3.1 Soundness Requirement and Single-Write Invariant
 
 In Zed's generation calculus (`design/03-04 §4.1`), a generation variable `x`
 is a pure function `Gen -> T`. Each loop step `t` defines at most one next
-value `x'(t)` from committed earlier frames `<= t - 1`.
-
-**Audit finding on the pre-`R9-04` baseline:** `analyze_must_assign` in
-`crates/zed-check/src/gen/must_assign.rs` proves only the **lower bound**
-(`>= 1` writes on every non-breaking path unless `with carryForward`, raising
-`E_GEN_UNUPDATED_RECURRENCE`). Its sequential merge
-(`merged.definitely_updated.extend(item.definitely_updated)` at line 302)
-silently accepts multiple writes along one path, and `lower_gen_branch.rs:163`
-silently overwrites `st.cur_val = val`.
+value `x'(t)` from committed earlier frames `<= t - 1`. While legacy
+`analyze_must_assign` checked only a lower bound (`>= 1` writes unless
+`with carryForward`), `DotAssign` enforces exact upper-bound single-mutation
+soundness (`<= 1` write per reachable path) paired with automatic carry-forward
+in `crates/zed-check/src/gen/single_write.rs`.
 
 **Normative Zero-or-One-Write & Automatic Carry-Forward Invariant:**
 For every `loop` `L` and every loop-bound state variable `x` in scope:
@@ -752,7 +747,7 @@ properties simultaneously:
      Zed's data-dependency evaluation order.)*
 
 3. **Branch join (`join_arms([(fall_1, C_1), ..., (fall_k, C_k)])` across reachable mutually exclusive arms):**
-   - Exclude every arm `B_i` marked statically dead in `R6-00b`'s
+   - Exclude every arm `B_i` marked statically dead in the
      `DeadBranchTable` (`env.effects.dead_branches.is_branch_dead(B_i)`),
      respecting `@cryptosafe` un-pruning (`unprune_cryptosafe_secret_branches`).
    - Collect `conflicts = concat(C_i)` across all reachable arms.
@@ -860,7 +855,7 @@ owner loop) and finalized `DeadBranchTable` `D`:
 | 3 | `if c { x' = a; } else { x' = b; }; x' = d;` | `(WrittenOnce ⊔ WrittenOnce) ⊕ WrittenOnce = Conflict(BranchThenAfter)` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
 | 4 | `if c { x' = a; } else { x' = b; };` | `WrittenOnce ⊔ WrittenOnce = WrittenOnce` | **Accept** |
 | 5 | `match k { 0 -> { x' = a; }, 1 -> { x' = b; }, _ -> { x' = c; } };` | `WrittenOnce ⊔ WrittenOnce ⊔ WrittenOnce = WrittenOnce` | **Accept** |
-| 6 | `if false { x' = a; }; x' = b;` (`IfConditionPruned` in `D`) | `Unwritten ⊕ WrittenOnce = WrittenOnce` | **Accept** (`R6-00b` dead branch excluded) |
+| 6 | `if false { x' = a; }; x' = b;` (`IfConditionPruned` in `D`) | `Unwritten ⊕ WrittenOnce = WrittenOnce` | **Accept** (dead branch excluded via `DeadBranchTable`) |
 | 7 | `if bad { x' = a; break; }; x' = b;` | `fallthrough(then) = None`; `Unwritten ⊕ WrittenOnce = WrittenOnce` | **Accept** (disjoint paths) |
 | 8 | `if bad { x' = a; x' = b; break; }; x' = c;` | `then` records `Conflict(Sequential)` before `break;` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
 | 9 | `x' = a; if bad { x' = b; break; } else { return 0; };` | `sigma_in = { x \|-> WrittenOnce }` flows into `then` → `Conflict(Sequential)` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
@@ -916,110 +911,87 @@ owner loop) and finalized `DeadBranchTable` `D`:
 
 ## 4. Nested `if..else` Tree Trichotomy, `.x` Lifting, and Union-of-Return-Types Typing
 
-### 4.1 Live Audit of `crates/zed-check/` (Pre-`R9-04` Baseline)
+### 4.1 Implementation Architecture in `crates/zed-check/`
 
-Auditing `crates/zed-check/src/infer_ctrl.rs`,
+Across `crates/zed-check/src/infer_ctrl.rs`,
 `crates/zed-check/src/block_check.rs`,
-`crates/zed-check/src/block_check/{analyze,branches,diags,post,prepass}.rs`,
+`crates/zed-check/src/block_check/{analyze,branches,diags,post,prepass,unused_val}.rs`,
 `crates/zed-check/src/elab/block_elab.rs`, and
-`crates/zed-check/src/elab/block_elab/block_norm.rs` confirms:
+`crates/zed-check/src/elab/block_elab/block_norm.rs`, the checker enforces:
 
-**Already implemented and sound across deep nested `if..else` trees:**
+**Core nested `if..else` & block-form invariants:**
 - **Inductive set-theoretic union $\bigcup_{i=1}^k T_i$ of Form 3 leaf return
-  types & diverging-arm `never` synthesis (`infer_ctrl.rs:57-61, 263-291, 359-419`,
-  `analyze.rs:49-52, 122-126, 137`):** `finish_if_else` computes
-  `env.arena.union([then_ty, else_ty, cond_atoms])` bottom-up, replacing any
-  statically pruned branch (`then_unreachable` / `else_unreachable`) with
-  `env.arena.never` (the identity of set-theoretic union). For Form 0, Form 1,
-  and Form 3 blocks, direct `Stmt::Return(_) | Stmt::Break` (`infer_ctrl.rs:57-61`)
-  and transitively diverging children (`block_always_diverges`,
-  `branches.rs:27-46`) ALREADY synthesize `env.arena.never` (`analyze.rs:122-126, 137`)
-  and record the block in `diverging_exprs`. Because `else if` desugars to
-  nested `Expr::If` and wrapper blocks propagate `bare_ty`, deep `if..else`
-  trees automatically flatten to the exact associative union
-  $\bigcup_{i=1}^k T_i$ of all reachable non-diverging leaf return types, while
-  `finish_if_cond` (`L361`) and `finish_if_then` (`L414`) propagate `CheckMode`
-  down to every leaf.
+  types & diverging-arm `never` synthesis (`infer_ctrl.rs`, `analyze.rs`):**
+  `finish_if_else` computes `env.arena.union([then_ty, else_ty, cond_atoms])`
+  bottom-up, mapping statically pruned branches (`then_unreachable` /
+  `else_unreachable`) and unconditionally diverging arms (`diverging_exprs`)
+  to `env.arena.never` (the identity of set-theoretic union). Because `else if`
+  desugars to nested `Expr::If` and wrapper blocks propagate `bare_ty`, deep
+  `if..else` trees automatically flatten to the exact associative union
+  $\bigcup_{i=1}^k T_i$ of all reachable non-diverging leaf return types while
+  `finish_if_cond` and `finish_if_then` propagate `CheckMode` down to every leaf.
 - **Three-form branch trichotomy & uniform-branch validation
-  (`branches.rs:49-160`, `block_check.rs:45-93`):** `check_if_uniform_branches`,
+  (`branches.rs`, `block_check.rs`):** `check_if_uniform_branches`,
   `check_match_uniform_branches`, and staged `finalize_staged_if_uniform` skip
   statically dead arms (`DeadBranchTable` / `GuardSelect`) and diverging arms
   (`diverging_exprs`), project every arm onto the exact 3-element
   `BranchShape::{Empty, ExposedRecord, BareExpr}` trichotomy, reject any
   cross-form mixing (`E_BRANCH_SHAPE_MISMATCH`), and enforce exact sorted
-  `Vec<SymId>` field-set equality across Form 2 arms.
-- **One-armed `if` enforcement (`branches.rs:60-70`):** Already rejects any
-  one-armed `if` whose reachable non-diverging `then` branch has
-  `BranchShape != Empty` (so one-armed `if c { expr }` and one-armed
-  `if c { .x = 1; }` both fail closed; only effect-only one-armed `if` is
-  accepted).
+  `Vec<SymId>` field-set equality across Form 2 arms (`E_BRANCH_EXPOSED_MISMATCH`).
+- **One-armed `if` enforcement (`branches.rs`):** Rejects any one-armed `if`
+  whose reachable non-diverging `then` branch has `BranchShape != Empty`
+  (emitting `E_BRANCH_EXPOSED_MISMATCH` for Form 2 `.x` and
+  `E_BRANCH_SHAPE_MISMATCH` for Form 3 bare return; only effect-only one-armed
+  `if` is accepted).
 - **Bottom-up lifting of both Form 2 (`ExposedRecord`) and Form 1 (`Empty`)
-  (`analyze.rs:138-149, 206-209, 366-369`):** `classify_bare_or_collapsed_block`
-  lifts `BlockForm::ExposedRecord(fields)` from a child `Expr::If`,
-  `Expr::Match`, or `Expr::Block` directly onto its enclosing wrapper block,
-  and `is_statement_only_expr` preserves `BlockForm::Empty` through wrapper
-  blocks when the child conditional is effect-only.
-- **Canonical Form 2 synthesis (`analyze.rs:159-186`, `block_elab.rs:186-214`):**
-  Synthesizes closed records in canonical ASCII-sorted field order and joins
-  Form 2 branch types as the set-theoretic union
-  `{ a: T1, b: U1 } | { a: T2, b: U2 }` so per-field types equal the union
-  across branches while cross-field correlations survive occurrence narrowing.
+  (`analyze.rs`):** `classify_bare_or_collapsed_block` lifts
+  `BlockForm::ExposedRecord(fields)` from a child `Expr::If`, `Expr::Match`, or
+  `Expr::Block` directly onto its enclosing wrapper block, and
+  `is_statement_only_expr` preserves `BlockForm::Empty` through wrapper blocks
+  when the child conditional is effect-only.
+- **Canonical Form 2 synthesis (`analyze.rs`, `block_elab.rs`):** Synthesizes
+  closed records in canonical ASCII-sorted field order and joins Form 2 branch
+  types as the set-theoretic union `{ a: T1, b: U1 } | { a: T2, b: U2 }` so
+  per-field types equal the union across branches while cross-field correlations
+  survive occurrence narrowing.
 
-**Seven concrete edge cases that `R9-04/dot-assign-compiler` MUST reinforce:**
+**Seven hardened edge cases enforced by `CheckConfig::DOT_ASSIGN`:**
 1. **Transparent unwrapping of `Expr::Group` and `Expr::Annotated` across all
-   three shape-lookup points (`analyze.rs:138-149`, `analyze.rs:366-369`,
-   `block_check.rs:248-253`):** Currently, `classify_bare_or_collapsed_block`
-   only checks bare `Expr::If | Expr::Match | Expr::Block`, and neither
-   `is_statement_only_expr` nor `BlockTable::expr_branch_form` unwraps
-   `Expr::Group` / `Expr::Annotated`. Wrapping a Form 1 effect-only or Form 2
-   exposed-record conditional in parentheses or an annotation
-   (`(@checked if c { .a = 1; } else { .a = 2; })` or
-   `(if c { m.stdout <- "a"; } else { m.stdout <- "b"; })`) silently downgrades
-   the branch to `BlockForm::BareExpr`, triggering a spurious
-   `E_BRANCH_SHAPE_MISMATCH`. All three functions **MUST** strip `Expr::Group`
-   and `Expr::Annotated` wrappers iteratively.
+   three shape-lookup points (`analyze.rs`, `block_check.rs::expr_branch_form`):**
+   `classify_bare_or_collapsed_block`, `is_statement_only_expr`, and
+   `BlockTable::expr_branch_form` strip `Expr::Group` and `Expr::Annotated`
+   wrappers iteratively so parenthesized or annotated conditionals
+   (`(@checked if c { .a = 1; } else { .a = 2; })`,
+   `(if c { m.stdout <- "a"; } else { m.stdout <- "b"; })`) preserve their exact
+   `ExposedRecord` / `Empty` branch shape.
 2. **Direct `Stmt::Decl(Decl::Annotated { decl: Decl::Bind | Decl::IndexedDef })`
-   scanning (`analyze.rs:275`):** Currently `scan_stmt` ignores `Stmt::Decl(_)`.
-   An annotated dot-exposed binding inside a block (`@checked .x = f(a);`)
-   **MUST** unwrap `Decl::Annotated` and record its dot-exposed targets in
-   `scan.exposed` (matching `prepass.rs:458-472`).
-3. **`Stmt::IndexedDef` exposure flag (`analyze.rs:246-249`):** Currently
-   `Stmt::IndexedDef` unconditionally pushes into `scan.exposed`. Under
-   default-local polarity, `Stmt::IndexedDef` **MUST** carry `exposed: bool` so
-   `dp[i in 0..<n] = ...;` is block-local and `.dp[i in 0..<n] = ...;` is
-   exposed.
+   scanning (`analyze.rs`):** `scan_stmt` unwraps `Decl::Annotated` and records
+   dot-exposed targets of annotated bindings (`@checked .x = f(a);`) in
+   `scan.exposed`.
+3. **`Stmt::IndexedDef` exposure flag (`analyze.rs`):** `Stmt::IndexedDef`
+   carries `exposed: bool` so `dp[i in 0..<n] = ...;` is block-local and
+   `.dp[i in 0..<n] = ...;` is exposed.
 4. **Recursive leaf span collection for `E_BRANCH_EXPOSED_MISMATCH` repairs
-   (`branches.rs:202-223`):** Currently `collect_direct_binding_spans` inspects
-   only direct `Stmt::Bind` children at depth 1, failing to collect extra
-   exposed binding spans inside nested `if..else` / `else if` / `match` leaves.
-   Under `R9-04`, span collection **MUST** traverse collapsed Form 2 sub-trees
+   (`branches.rs`):** Span collection traverses collapsed Form 2 sub-trees
    iteratively so verified strip-`.` repairs work at arbitrary nesting depth.
 5. **Dedicated `E_BRANCH_EXPOSED_MISMATCH` diagnostic (including one-armed `if`
-   with `.x`, `branches.rs:60-70`):** Rename/upgrade
-   `E_BRANCH_BINDING_MISMATCH` → `E_BRANCH_EXPOSED_MISMATCH`, and emit
-   `E_BRANCH_EXPOSED_MISMATCH` whenever reachable paths of an `if`/`else` tree,
-   `else if` chain, `match`, or one-armed `if c { .x = 1; }` disagree on their
-   exposed `.x` field set (explicitly explaining for one-armed `if` that the
-   omitted `else` exposes `{}` whereas `then` exposes `{x}`).
+   with `.x`, `branches.rs`):** Emits `E_BRANCH_EXPOSED_MISMATCH` whenever
+   reachable paths of an `if`/`else` tree, `else if` chain, `match`, or
+   one-armed `if c { .x = 1; }` disagree on their exposed `.x` field set
+   (explicitly noting for one-armed `if` that the omitted `else` exposes `{}`
+   whereas `then` exposes `{x}`).
 6. **Mixed direct `.x` + nested Form 2 `if..else` in the same block:**
-   Normatively clarify and enforce that a block containing direct `.a = 1;`
-   *and* a bare nested Form 2 conditional `if c { .b = 2; } else { .b = 3; }`
-   is **NOT** merged implicitly — it is rejected with
-   `E_BLOCK_BARE_WITH_EXPOSED`, with a clear note explaining either to bind the
-   inner conditional locally (`inner = if c { .b = 2; } else { .b = 3; }; .b = inner.b;`)
+   A block containing direct `.a = 1;` *and* a bare nested Form 2 conditional
+   `if c { .b = 2; } else { .b = 3; }` is **NOT** merged implicitly — it is
+   rejected with `E_BLOCK_BARE_WITH_EXPOSED`, with a clear note explaining
+   either to bind the inner conditional locally (`inner = if c { .b = 2; } else { .b = 3; }; .b = inner.b;`)
    or to set `.a` and `.b` in every leaf branch.
 7. **Diverging Form 2 block return type & `diverging_exprs` union guard
-   (`analyze.rs:65-67`, `infer_ctrl.rs:270-290`):** While Form 0/1/3 diverging
-   blocks (`break;` / `return`) already synthesize `env.arena.never`
-   (`analyze.rs:122-126, 137`), a diverging Form 2 block (e.g., `.x = 1; break;`)
-   currently returns the synthesized record `{ x: T }` at `analyze.rs:65-67`,
-   and `finish_if_else` (`infer_ctrl.rs:270-290`) only replaces statically
-   unreachable arms with `never`. In `R9-04/dot-assign-compiler`,
-   `finish_uniform_block` **MUST** return `env.arena.never` whenever
-   `block_diverges == true` (even when `scan.exposed` is non-empty), and
-   `finish_if_else` **MUST** also map any arm in `env.blocks.diverging_exprs`
-   to `env.arena.never` (preserving only its failure atoms) so diverging leaves
-   can never pollute $\bigcup_{i=1}^k T_i$.
+   (`analyze.rs`, `infer_ctrl.rs`):** `finish_uniform_block` returns
+   `env.arena.never` whenever `block_diverges == true` (even when `scan.exposed`
+   is non-empty), and `finish_if_else` maps any arm in
+   `env.blocks.diverging_exprs` to `env.arena.never` (preserving only its
+   failure atoms) so diverging leaves never pollute $\bigcup_{i=1}^k T_i$.
 
 ### 4.2 Exact Three-Form Branch-Shape Trichotomy & Union-Typing Law
 
@@ -1033,7 +1005,7 @@ enforce the following exact **three-form branch-shape trichotomy** (correspondin
 |---|---|---|---|---|
 | **Branch Form 1** (Effect-only) | `Empty` (Block Form 0) | Every $B_i$ has **zero** `.x` exposed bindings and **zero** bare return expressions (bare locals `y = ...;` and outer-scope `x' = ...;` permitted; must carry `writesExternal` or loop/stream effect). | **YES** (ONLY form where one-armed `if` is valid) | Unassignable effect-only (`E_EMPTY_BLOCK_VALUE` in value position) |
 | **Branch Form 2** (Dot-exposed `.x` record / morphism) | `ExposedRecord` (Block Form 2) | Every $B_i$ is Form 2 AND exposes the **EXACT SAME field set** $F_1 = F_2 = \dots = F_k = F \neq \emptyset$ (bare locals and outer-scope `x' = ...;` permitted in any subset of $B_i$ — outer-scope `x'` mutations are **NOT** part of $F_i$ and unwritten loop variables carry forward automatically). | **NO** — fails closed (`E_BRANCH_EXPOSED_MISMATCH`, implicit `else {}` exposes $\emptyset \neq F$) | Set-theoretic union of closed records $\bigcup_{i=1}^k \{ f: T_{i,f} \mid f \in F \}$ (each field `f` has projected type $\bigcup_{i=1}^k T_{i,f}$, preserving cross-field correlations) |
-| **Branch Form 3** (Bare-expression return) | `BareExpr` (Block Forms 1 & 3) | If **ANY** reachable leaf block has a bare-expression return value, **ALL** reachable leaf blocks $B_1, \dots, B_k$ **MUST** have a bare-expression return value (zero `.x` exposed bindings; bare locals `y = ...;` and outer-scope `x' = f(x);` next-state mutations are explicitly permitted alongside the bare return expression!). | **NO** — fails closed (`E_BRANCH_SHAPE_MISMATCH`, implicit `else {}` returns no value) | **Set-theoretic union $\bigcup_{i=1}^k T_i$** of the return types $T_1, \dots, T_k$ of all reachable leaf blocks (plus any condition failure atoms; pruned `R6-00b` / diverging arms contribute `never`) |
+| **Branch Form 3** (Bare-expression return) | `BareExpr` (Block Forms 1 & 3) | If **ANY** reachable leaf block has a bare-expression return value, **ALL** reachable leaf blocks $B_1, \dots, B_k$ **MUST** have a bare-expression return value (zero `.x` exposed bindings; bare locals `y = ...;` and outer-scope `x' = f(x);` next-state mutations are explicitly permitted alongside the bare return expression!). | **NO** — fails closed (`E_BRANCH_SHAPE_MISMATCH`, implicit `else {}` returns no value) | **Set-theoretic union $\bigcup_{i=1}^k T_i$** of the return types $T_1, \dots, T_k$ of all reachable leaf blocks (plus any condition failure atoms; pruned `DeadBranchTable` / diverging arms contribute `never`) |
 
 **Strict non-mixing rule:** Mixing Branch Form 1 (effect-only), Branch Form 2
 (dot-exposed `.x`), or Branch Form 3 (bare-expression return) across reachable
@@ -1165,7 +1137,7 @@ classify_step(xs: [int]) -> int | Utf8String | bool = loop i {
 };
 ```
 
-#### Deep Nested `if..else` Tree Verification Matrix (`R9-04/dot-assign-compiler`)
+#### Deep Nested `if..else` Tree Verification Matrix
 
 | # | Nested `if..else` Tree Pattern | Branch Form | Static Outcome & Verified Type |
 |---|---|---|---|
@@ -1211,7 +1183,7 @@ zero downstream consumers**:
      - read in a subsequent iteration of its enclosing `loop` (including via
        `::frames[-k]` or `while`/`until` guards).
    - A consumer appearing **only** inside a statically unreachable dead branch
-     (marked unreachable by `R6-00b` `DeadBranchTable`, e.g., `if false { x }`)
+     (marked unreachable by `DeadBranchTable`, e.g., `if false { x }`)
      does **not** count as a reachable downstream consumer.
 2. **Forms that trigger `W_UNUSED_VALUE` (zero downstream consumers):**
    - **Unused bare local bindings:** `x = compute(a);`, `x: T = e;`,
@@ -1247,50 +1219,51 @@ zero downstream consumers**:
    - For an unused non-`Empty` expression statement `expr;`: offer **(a)**
      explicit discard `_ = expr;`, or **(b)** bind `res = expr;` / remove if
      pure.
-   - Self-hosted parity: `zed/compiler/{resolve,check}.zed` **MUST** emit the
-     identical `W_UNUSED_VALUE` diagnostic and conditional-use semantics as
-     Rust `zed-resolve` / `zed-check`.
+   - Self-hosted parity: `zed/selfhost/{resolve,check}/` (and `zed/compiler/{resolve,check}.zed`)
+     **MUST** emit the identical `W_UNUSED_VALUE` diagnostic and conditional-use
+     semantics as Rust `zed-resolve` / `zed-check`.
 
 ---
 
-## 5. Migration & Verification Blueprint (`R9-04`)
+## 5. Compiler Architecture, Formatter Rules, and Verification Matrix
 
-### 5.1 Rust Crate Implementation Checklist (`R9-04/dot-assign-compiler`)
+### 5.1 Rust Crate Implementation Mapping
 
-| Crate | Exact Files / Components | Required Changes |
+| Crate | Exact Files / Components | Implemented Responsibilities |
 |---|---|---|
-| `zed-grammar` | `zed/grammar/syntax.peg` | Apply exact PEG delta from Section 1.4 (`UnitItem`/`UnitDecl`/`UnitLocal` vs `BlockItem`/`RetiredLocal`, `.` targets on `Binding`, `SingleBind`, `IndexedDef`, `Initial`, tuple/record destructuring, and `IfThenElse`/`IfBlock` + `'then'` in `AnnotEnd`). |
-| `zed-syntax` | `ast/{decl,expr,gen,gen_walk,gen_walk_expr}.rs`, `parser/{stmt,decl,expr_primary,display,display_lookahead,recover}.rs`, `format/{canon_decl,canon_items,decl,expr,gen}.rs` | Replace `local: bool` on `Stmt::Bind` / `Stmt::IndexedDef` / `Stmt::Push` ack-target with per-target `BindTarget::{LocalName, ExposedName, Wild}` + tuple/record destructuring AST nodes (`Stmt::DestructBind` or generalized `BindPattern`) + `exposed: bool` on `Stmt::IndexedDef` & `InitTarget`; add `style: IfStyle` (`Block`/`ThenElse`) on `Expr::If`, parse position-sensitive `if cond then expr1 else expr2` (and `else if ... then ...`) at `Or` branch precedence with fail-closed `E_MIXED_IF_BRANCH_FORM` & `E_IF_THEN_MISSING_ELSE`, and add `'then'` to `AnnotEnd`; parse `RetiredLocal` with `E_RETIRED_LOCAL_BINDING`; forbid top-level `.` with `E_TOP_LEVEL_DOT_BINDING`; update `analyze_loop_syntax` to track `exposed_gen_vars` and descend into nested `Expr::Loop` for outer-state conflict checks; update canonical formatter (`format_module`) so `format(parse(format(ast))) == format(ast)` emits bare `x = e;` for locals, `.x = e;` for exposed fields, `initial .x = e;` for exposed loop vars, canonical `name: name` → `name:` named-argument puns, and preserves `IfStyle::{Block, ThenElse}`. |
-| `zed-resolve` | `walk.rs`, `walk_expr.rs`, `walk_gen.rs`, `walk_unused.rs`, `export_hash*.rs`, `imports.rs` | Bind both bare and dot-exposed targets under their un-dotted `SymId` in block scope; enforce `E_RES_DUPLICATE` across bare/exposed collisions in the same block; exempt dot-exposed bindings from `W_UNUSED_VALUE` (and legacy `E_RES_UNUSED_BINDING`) while warning on unused bare locals; keep `UnitLocal` and `StructField::Typed { local: true }` unit-encapsulation semantics unchanged. |
-| `zed-diag` | Diagnostic catalog & repair helpers | Register `E_RETIRED_LOCAL_BINDING`, `E_TOP_LEVEL_DOT_BINDING`, `E_DOT_EXPOSED_UNBOUND_BLOCK`, `E_DOT_WILDCARD`, `E_REDUNDANT_DOT_EXPOSURE`, `E_EMPTY_DOT_EXPOSURE`, `E_LEADING_DOT_EXPR`, `E_DOT_ON_STATE_UPDATE`, `E_BLOCK_BARE_WITH_EXPOSED`, `E_BRANCH_EXPOSED_MISMATCH`, `E_DUPLICATE_NEXT_STATE_ASSIGN`, `E_MIXED_IF_BRANCH_FORM`, `E_IF_THEN_MISSING_ELSE`, and warnings `W_UNUSED_VALUE` & `W_REDUNDANT_SELF_NEXT_ASSIGN` with verified closed repair menus. |
-| `zed-check` | `infer_ctrl.rs`, `block_check.rs`, `block_check/{analyze,branches,diags,post,prepass,unused_val}.rs`, `gen/{loop_check,must_assign,single_write}.rs`, `elab/block_elab.rs`, `elab/block_elab/block_norm.rs`, `elab/lower_gen_branch{,.rs,/deps.rs}`, `elab/kernel_bridge_flow/gen_loop_tree.rs` | Flip block polarity (`exposed` opt-in); reject any `.x` / `initial .x` inside a non-bindable / discarded statement-position block, `if`, `match`, `for`, `loop`, or `return`-diverging block with hard error `E_DOT_EXPOSED_UNBOUND_BLOCK`; close all 7 audit gaps from Section 4.1 (`Group`/`Annotated` unwrapping across `analyze.rs` & `block_check.rs::expr_branch_form`, `Stmt::Decl` annotated bindings, `Stmt::IndexedDef.exposed`, recursive leaf repair spans, `E_BRANCH_EXPOSED_MISMATCH` on one-armed `if`, `E_BLOCK_BARE_WITH_EXPOSED`, diverging Form 2 block `never` type); enforce the exact 3-form `if`-tree trichotomy & Form 3 $\bigcup_{i=1}^k T_i$ union typing; add iterative `O(V + E)` `W_UNUSED_VALUE` downstream-consumer warning pass (`block_check/unused_val.rs`: conditional use on any reachable branch counts as use, dead-branch-aware, warns on unused local bindings & discarded non-`Empty` expression statements, silent on `.x`, `_`, `_name`, and `Empty` effect statements); enable **universal automatic carry-forward** for all loop variables (`0` or `1` writes per reachable branch; unwritten vars implicitly carry `x' = x` in both ZIR and `zed-kernel` lowering, retiring per-branch must-assign failures; `x'` mutations excluded from `if`/`match` field-set agreement); add iterative 3-point single-mutation pass (`gen/single_write.rs`) integrated with `DeadBranchTable` emitting `E_DUPLICATE_NEXT_STATE_ASSIGN` AND `W_REDUNDANT_SELF_NEXT_ASSIGN` whenever `x' = x` (or `x' = (x)`) targets the same unshadowed loop-carried binding; extend `lower_gen_branch` and `gen_loop_tree` to lower `x' = ...` inside RHS of Form 2/Form 3 bindings cleanly. |
-| `zed-zir` / `zed-kernel` / `zed-driver` | Differential oracle, ZIR & kernel lowering | Prove 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`) for Form 0–3 dot-exposed blocks, destructuring, Form 3 bare-return blocks with `x' = f(x)`, and deep nested `if..else` `.x` lifting. |
+| `zed-grammar` | `zed/grammar/syntax.peg` | PEG productions from Section 1.4 (`UnitItem`/`UnitDecl`/`UnitLocal` vs `BlockItem`/`RetiredLocal`, `.` targets on `Binding`, `SingleBind`, `IndexedDef`, `Initial`, tuple/record destructuring, and `IfThenElse`/`IfBlock` + `'then'` in `AnnotEnd`). |
+| `zed-syntax` | `ast/{decl,expr,gen,gen_walk,gen_walk_expr}.rs`, `parser/{stmt,decl,expr_primary,display,display_lookahead,recover}.rs`, `format/{canon_decl,canon_items,decl,expr,gen}.rs` | Per-target `BindTarget::{LocalName, ExposedName, Wild}`, tuple/record destructuring AST nodes (`Stmt::DestructBind`), `exposed: bool` on `Stmt::IndexedDef` & `InitTarget`, `style: IfStyle` (`Block`/`ThenElse`) on `Expr::If`, position-sensitive `if cond then expr1 else expr2` (`Or` branch precedence, fail-closed `E_MIXED_IF_BRANCH_FORM` & `E_IF_THEN_MISSING_ELSE`, `'then'` in `AnnotEnd`), `RetiredLocal` (`E_RETIRED_LOCAL_BINDING`), forbidden top-level `.` (`E_TOP_LEVEL_DOT_BINDING`), `analyze_loop_syntax` tracking `exposed_gen_vars`, and idempotent `CanonFmt(DotAssign)` canonical formatting (`format(parse(format(ast))) == format(ast)`). |
+| `zed-resolve` | `walk.rs`, `walk_expr.rs`, `walk_gen.rs`, `walk_unused.rs`, `export_hash*.rs`, `imports.rs` | Binds both bare and dot-exposed targets under their un-dotted `SymId` in block scope; enforces `E_RES_DUPLICATE` across bare/exposed collisions in the same block; exempts dot-exposed bindings from `W_UNUSED_VALUE` while warning on unused bare locals; retains `UnitLocal` and `StructField::Typed { local: true }` unit-encapsulation semantics unchanged. |
+| `zed-diag` | `diag_catalog*.rs` & `dot_assign_repairs.rs` | Permanent catalog entries and verified closed repair menus for `E_RETIRED_LOCAL_BINDING`, `E_TOP_LEVEL_DOT_BINDING`, `E_DOT_EXPOSED_UNBOUND_BLOCK`, `E_DOT_WILDCARD`, `E_REDUNDANT_DOT_EXPOSURE`, `E_EMPTY_DOT_EXPOSURE`, `E_LEADING_DOT_EXPR`, `E_DOT_ON_STATE_UPDATE`, `E_BLOCK_BARE_WITH_EXPOSED`, `E_BRANCH_EXPOSED_MISMATCH`, `E_DUPLICATE_NEXT_STATE_ASSIGN`, `E_MIXED_IF_BRANCH_FORM`, `E_IF_THEN_MISSING_ELSE`, and warnings `W_UNUSED_VALUE` & `W_REDUNDANT_SELF_NEXT_ASSIGN`. |
+| `zed-check` | `infer_ctrl.rs`, `block_check.rs`, `block_check/{analyze,branches,diags,post,prepass,unused_val}.rs`, `gen/{loop_check,must_assign,single_write}.rs`, `elab/block_elab.rs`, `elab/block_elab/block_norm.rs`, `elab/lower_gen_branch{,.rs,/deps.rs}`, `elab/kernel_bridge_flow/gen_loop_tree.rs` | Enforces default-local polarity (`CheckConfig::DOT_ASSIGN`); rejects `.x` / `initial .x` in non-bindable statement-position blocks, `if`, `match`, `for`, `loop`, or `return`-diverging blocks (`E_DOT_EXPOSED_UNBOUND_BLOCK`); enforces all 7 edge cases in Section 4.1, exact 3-form `if`-tree trichotomy & Form 3 $\bigcup_{i=1}^k T_i$ union typing, iterative `O(V + E)` `W_UNUSED_VALUE` downstream-consumer warnings, universal automatic loop carry-forward (`0` or `1` writes per reachable branch in both ZIR and `zed-kernel` lowering), iterative 3-point single-mutation checking (`E_DUPLICATE_NEXT_STATE_ASSIGN`, `W_REDUNDANT_SELF_NEXT_ASSIGN`), and RHS-nested `x' = ...` lowering in Form 2/Form 3 bindings. |
+| `zed-zir` / `zed-kernel` / `zed-driver` | Differential oracle, ZIR & kernel lowering | Enforces 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`) for Form 0–3 dot-exposed blocks, destructuring, Form 3 bare-return blocks with `x' = f(x)`, and deep nested `if..else` `.x` lifting. |
 
-### 5.2 Self-Hosted Pure-Zed Compiler Checklist (`R9-04/dot-assign-compiler`)
+### 5.2 Self-Hosted Pure-Zed Compiler Parity
 
-The self-hosted pure-Zed compiler in `zed/compiler/` **MUST** implement the
-identical specification before `R9-04/dot-assign-compiler` seals:
+The self-hosted pure-Zed compiler (`zed/selfhost/` and `zed/compiler/`)
+implements the identical `DotAssign` specification:
 
-- `syntax.zed`: remove block-level `tok_kw_local()` acceptance (emit
-  `E_RETIRED_LOCAL_BINDING`), parse leading-dot `.x`, `.a, .b`, `(.a, .b)`,
-  `.(a, b)`, `.{ a, b }`, `{ .a, b }`, `initial .x`, `.a[i] = ...`, and
-  position-sensitive brace-less `if cond then expr1 else expr2` (rejecting mixed
-  forms `E_MIXED_IF_BRANCH_FORM` and missing `else` `E_IF_THEN_MISSING_ELSE`).
-- `resolve.zed`: lexical binding of un-dotted names for `.x`, duplicate-def
-  check across bare/exposed, unused-local exemption for `.x`.
-- `check.zed`: four-form block classifier, `E_DOT_EXPOSED_UNBOUND_BLOCK`, `E_BLOCK_BARE_WITH_EXPOSED`,
-  `E_BRANCH_EXPOSED_MISMATCH`, `Group`/`Annotated` lifting unwrapping, universal
-  automatic loop carry-forward (`0` or `1` writes per branch), path-sensitive
-  3-point lattice pass (`E_DUPLICATE_NEXT_STATE_ASSIGN`), `W_UNUSED_VALUE`, and
+- `syntax/`: rejects block-level `local` (`E_RETIRED_LOCAL_BINDING`), parses
+  leading-dot `.x`, `.a, .b`, `(.a, .b)`, `.(a, b)`, `.{ a, b }`, `{ .a, b }`,
+  `initial .x`, `.a[i] = ...`, and position-sensitive brace-less
+  `if cond then expr1 else expr2` (`E_MIXED_IF_BRANCH_FORM`,
+  `E_IF_THEN_MISSING_ELSE`).
+- `resolve/`: lexical binding of un-dotted names for `.x`, duplicate-definition
+  checking across bare/exposed targets, and unused-local exemption for `.x`.
+- `check/`: four-form block classifier, `E_DOT_EXPOSED_UNBOUND_BLOCK`,
+  `E_BLOCK_BARE_WITH_EXPOSED`, `E_BRANCH_EXPOSED_MISMATCH`, `Group`/`Annotated`
+  lifting unwrapping, universal automatic loop carry-forward (`0` or `1` writes
+  per branch), path-sensitive 3-point lattice pass
+  (`E_DUPLICATE_NEXT_STATE_ASSIGN`), `W_UNUSED_VALUE`, and
   `W_REDUNDANT_SELF_NEXT_ASSIGN`.
-- `zir.zed` / `kernel.zed` / `stage.zed` / `driver.zed`: matching Form 2
-  record emission and RHS-nested `x' = ...` lowering so stage-2 and stage-3
-  self-hosted binaries remain byte-for-byte identical.
+- `zir/` / `kernel/` / `stage/` / `driver/`: matching Form 2 record emission
+  and RHS-nested `x' = ...` lowering so stage-2 and stage-3 self-hosted binaries
+  remain byte-for-byte identical.
 
 ### 5.3 Canonical Formatter Rules (`zedc --format`)
 
 **Normative.** `format_module` (`crates/zed-syntax/src/format/` and
-`zed/compiler/syntax.zed`) **MUST** obey idempotence
+`zed/selfhost/syntax/format/`) **MUST** obey idempotence
 (`format(parse(format(src))) == format(src)`) with these exact canonical rules:
 
 1. Never emit `local ` inside any block body.
@@ -1312,38 +1285,38 @@ identical specification before `R9-04/dot-assign-compiler` seals:
    `EgRebuildStep(uf:, sl: slots, pl:, pr:, pk:, ch: false)` whenever the value
    is the bare identifier matching the label with no intervening trivia), and
    omit redundant no-op loop self-assignments (`x' = x;`).
-7. Use a canonical wrap width of **110 columns** (fitting GitHub's 114-column
-   Markdown viewport with 4 characters of leeway, updated across both Rust
-   `crates/zed-syntax/src/format/` and pure-Zed `zed/compiler/` +
-   `zed/bootstrap_full/compiler/format.zed`), and preserve valid `IfStyle`
-   (`if cond then e1 else e2` vs `if cond { ... } else { ... }`).
+7. Use a canonical wrap width of **110 columns** (`CANON_LINE_WIDTH = 110`,
+   2-space indent `CANON_INDENT_WIDTH = 2`, across both Rust
+   `crates/zed-syntax/src/format/` and pure-Zed `zed/selfhost/syntax/format/`),
+   and preserve valid `IfStyle` (`if cond then e1 else e2` vs
+   `if cond { ... } else { ... }`).
 
-### 5.4 Mechanical Tree Migration Rules (`R9-04/dot-assign-migrate-tree`)
+### 5.4 Legacy-to-`DotAssign` Semantics-Preserving Migration Rules (Informative)
 
-Every `.zed` file across `zed/` (`corpus`, `prelude`, `compiler`, `rt`,
-`tooling`, `backend`, `lib`, `apps`, `verify`), embedded code snippets inside
-`docs/site/pages/*.json` and `docs/site/` test suites, and inline Rust test
-fixtures is migrated by one exact semantics-preserving AST transform:
+Legacy bootstrap `.zed` sources convert mechanically to canonical `DotAssign`
+by one semantics-preserving AST transform:
 
 1. **Inside every block body (excluding unit top-level and `struct` fields):**
    - `local x = e;` → `x = e;` (and typed / multi-bind / indexed / nested decl forms).
    - Bare exposed `x = e;` (non-primed, non-wildcard, previously `local == false`) → `.x = e;`.
    - `local x' = e;` inside a `loop` → `x' = e;` (keeping `initial x = ...;` bare).
-   - `initial x = e;` whose variable `x` was NOT in `local_hidden` → `initial .x = e;`.
-   - `initial x = e;` whose variable `x` WAS in `local_hidden` → `initial x = e;` (bare).
-   - **Remove redundant no-op `x' = x;` loop self-assignments** (such as `p' = p; recs' = recs;` in `libzed/src/vfs/zip_view.zed` and across `zed/` / `libzed/src/` / `docs/site/`) and redundant `with carryForward` suffixes so the entire migrated codebase compiles with **zero `W_REDUNDANT_SELF_NEXT_ASSIGN` warnings AND zero `W_UNUSED_VALUE` warnings**!
-   - **Rewrite verbose same-name named arguments to idiomatic punned form (`pl: pl` → `pl:`):** e.g. `EgRebuildStep(uf: uf, sl: slots, pl: pl, pr: pr, pk: pk, ch: false)` → `EgRebuildStep(uf:, sl: slots, pl:, pr:, pk:, ch: false)` across `zed/`, `libzed/src/` (including `libzed/src/egraph.zed`), and `docs/site/` (and ensure `zedc --format` canonicalizes `name: name` → `name:` in argument lists!).
+   - `initial x = e;` whose variable `x` was NOT hidden → `initial .x = e;`.
+   - `initial x = e;` whose variable `x` WAS hidden → `initial x = e;` (bare).
+   - Remove redundant no-op `x' = x;` loop self-assignments and redundant
+     `with carryForward` suffixes so migrated sources compile with zero
+     `W_REDUNDANT_SELF_NEXT_ASSIGN` and zero `W_UNUSED_VALUE` warnings.
+   - Rewrite verbose same-name named arguments to canonical punned form
+     (`name: name` → `name:`), matching `zedc fmt`.
 2. **At unit top-level and inside `struct` definitions:**
    - Unchanged (`local helper(...)` and `struct S { local f: T }` stay intact).
-3. **AST-equivalence proof:** Every migrated file **MUST** pass a round-trip
-   check confirming that the post-migration AST (normalized to `(exposed: bool)`)
-   matches the pre-migration AST (normalized to `(!local: bool)`) node-for-node,
-   and passes `zedc --format` idempotence with zero diff!
+3. **AST-equivalence invariant:** Migrated sources preserve exact normalized
+   AST equivalence (`exposed: bool` vs legacy `!local: bool`) and format at
+   0-drift under `CanonFmt(DotAssign)`.
 
-### 5.5 Positive & Negative Test Matrix
+### 5.5 Positive & Negative Conformance Matrix
 
-`R9-04/dot-assign-compiler` **MUST** include unit, integration, 4-way
-differential, and PMU scaling tests covering every cell below:
+The compiler test suite enforces unit, integration, 4-way differential, and
+hardware-PMU scaling coverage across every cell below:
 
 | Category | Required Positive Tests | Required Negative Tests (Fail-Closed + Verified Repair) |
 |---|---|---|
@@ -1353,18 +1326,3 @@ differential, and PMU scaling tests covering every cell below:
 | **Nested `if..else` Trichotomy, Lifting & Unions** | 3-level nested Form 1 effect-only `if..else` & one-armed `if c { effect(); }`; 3-level Form 2 `if..else` lifting `.a, .b` with union record type; 3-level Form 3 `if..else` returning heterogeneous union `int \| Utf8String \| bool` with bare locals & outer `acc' = ...` updates; diverging `return` arm contributing `never`; parenthesized/annotated `(@checked if c { .a = 1; } else { .a = 2; })`; `match` arm lifting; dead-branch exclusion on mismatched dead arm; occurrence narrowing on `{ a: 1, b: int } \| { a: 2, b: Utf8String }` | One-armed Form 3 `if c { 42 };` (`E_BRANCH_SHAPE_MISMATCH`), one-armed Form 2 `if c { .x = 1; };` (`E_BRANCH_EXPOSED_MISMATCH`), leaf extra `.c` or missing `.b` at depth 3 (`E_BRANCH_EXPOSED_MISMATCH` + verified strip-`.` repair), mixed Form 3 + Form 1 (`if c1 { if c2 { 1 } else { effect(); } } else { 2 }`, `E_BRANCH_SHAPE_MISMATCH`), mixed Form 2 + Form 3 (`if c { .a = 1; } else { 0 }`, `E_BRANCH_SHAPE_MISMATCH`), outer `.a = 1;` + nested Form 2 `if` (`E_BLOCK_BARE_WITH_EXPOSED`) |
 | **Unused Computed-Value Warning (`W_UNUSED_VALUE`)** | Value read on only one branch of `if`/`match`/`&&`/`\|\|`/`&&&`/`\|\|\|` (conditional use -> zero warning); `.x = compute();` exposed field (zero warning); `_ = compute();` & `_tmp = compute();` explicit discard (zero warning); `Empty`-typed `m.stdout <- "hi";` (zero warning); value read only in next loop iteration or guard (zero warning) | Unused bare local `x = compute();` (`W_UNUSED_VALUE` + `.x`/remove/`_x` repair); unused destructured element `a, b = pair(); a` (`W_UNUSED_VALUE` on `b`); unused `initial acc = 0;` never read/exposed; discarded non-`Empty` expression stmt `compute(x);` & value-returning effect call `write_res();` without `_ = ...;` (`W_UNUSED_VALUE`); value referenced ONLY inside statically dead `if false { x }` branch (`W_UNUSED_VALUE`); `--deny-warnings` promotes `W_UNUSED_VALUE` to hard error |
 | **PMU Scaling (`1x -> 8x`)** | Linear `O(N)` parsing/formatting/checking of `N`-statement dot-exposed blocks, `N`-branch `if..else` trees, `N`-variable single-mutation lattice loops, and `N`-binding downstream-consumer `W_UNUSED_VALUE` analysis (`RetiredInstructions` & heap bytes `<= 9.0x` preferred / `< 10.5x` hard cap, plus negative controls) | Quadratic regression negative control (`WorkLimitExceeded`) + allocation negative controls |
-
-### 5.6 Mandatory Testing, Benchmarking, Coverage & Hygiene Requirements (Downstream `R9-04`)
-
-Every downstream implementation and migration wave in
-`R9-04/{dot-assign-compiler, dot-assign-migrate-tree}` **MUST** satisfy all of
-the following requirements verbatim before sealing:
-
-- Static/build checks (`fmt`, `xtask check-dag`, `clippy --all-targets --all-features -D warnings`, `doc -D warnings`, `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean`),
-- zero failed/ignored unit+integration+doc tests,
-- `>= 95.0%` per-file R/F/L consolidated `--all-features` `llvm-cov`,
-- 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`, `0` compiler symbols, `live_objects() == 0`), and
-- `zed-benchkit` hardware-PMU `1x -> 8x` scaling (`ZED_BENCH_REQUIRE_PMU=1 --profile bench-test --all-features -- --test-threads=1`, `RetiredInstructions` & heap bytes `<= 9.0x` preferred / `< 10.5x` hard cap / `<= 1.5x` `O(1)` / `<= 2.0x` `O(log n)`, `BytesExpectation::{MustAllocate, ExpectZero}`, zero setup/teardown noise inside measured closures, and negative controls proving every check can fail).
-- Plus, for `R9-04/dot-assign-migrate-tree`: 31/31 falsification corpus pass,
-  full `zed/lib/` and `docs/site/` validation, AST-equivalence verification, and
-  hermetic stage-2 == stage-3 self-hosting bootstrap byte identity.

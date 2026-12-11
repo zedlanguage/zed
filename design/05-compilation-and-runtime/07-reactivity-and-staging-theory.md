@@ -148,7 +148,7 @@ The planner (`zed-stage::reactive`) assigns every node one of six deterministic 
 
 ## 6. Live Documentation Playground as the Flagship Reactive Workbench
 
-Zed's interactive breadth-first documentation site (`R9-01c`, `docs/site/`) directly exercises and visualizes this entire theory in the browser:
+Zed's interactive breadth-first documentation site (`docs/site/`) directly exercises and visualizes this entire theory in the browser:
 
 - Every editable code example compiles its pure dependency graph through the `ChangeStratum` partitioner and runs inside the reactive wave harness (`docs/site/runtime/`).
 - When a reader edits a literal, slider, or input binding in place, **only the hot-path transitive closure** from that edited input re-evaluates; static folds ($\mathbf{S}_0$), init-once hoisted bindings ($\mathbf{I}_1$), and narrow-waist early-cutoff checkpoints stay cached.

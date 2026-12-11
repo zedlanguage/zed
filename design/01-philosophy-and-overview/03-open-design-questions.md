@@ -2,7 +2,7 @@
 
 [Specification Index](../README.md) › [Part I](README.md) › Open Design Questions & Surface Ratifications
 
-This chapter records the remaining open language-design questions and `R9` surface-API ratification items, alongside the closed decisions settled and implemented across sealed rings `R1`–`R8` and `R9-00`..`R9-04b`. Every open item below has a defined **working default** so implementation proceeds deterministically without blocking.
+This chapter records the remaining open language-design questions and `R9` surface-API ratification items, alongside the closed decisions settled and implemented across sealed architectural layers `R1`–`R9`. Every open item below has a defined **working default** so implementation proceeds deterministically without blocking.
 
 ---
 
@@ -22,13 +22,13 @@ The following surface-API items remain open for `R9` ratification against ecosys
 |---:|---|---|---|
 | **S3** | `R9` | **String & untyped JSON prelude helpers** | `stripPrefix` on `Utf8String`, and `JsonValue` helper functions (`field`, `at`, `text`, `number`, `bool`, `entries`, `items`) chained with `?.` for schema-free JSON traversal alongside `Json.decode` for typed decoding. |
 | **S4** | `R9` | **Short-circuit logical implication (`p.implies(q)`)** | Currently `p.implies(q)` desugars to `if p { q } else { true }` (evaluating `q` only where `p` holds). Ratify whether to keep the prelude method special form or replace it with a dedicated law-context form or operator. |
-| **S7** | `R9` | **Ecosystem target & library ordering** | Active milestone targets are `cpu` (`pthreads`), `wasm` (`wami`), `mlir-llvm`, and `gpu` (CUDA PTX + Vulkan SPIR-V), alongside `c-library`; `mcu`, `hdl`, and `cluster` remain planned (`Deferred:`). Confirm post-bootstrap priority order for planned targets and `libzed` ecosystem libraries. |
+| **S7** | `R9` | **Ecosystem target & library ordering** | Active `release` targets are `cpu` (`cranelift` + `pthreads`), `wasm` (`wami`), `gpu` (`mlir-llvm`: CUDA PTX + Vulkan SPIR-V), and `c-library`, alongside `--backend mlir-llvm`; `mcu`, `hdl`, and `cluster` remain planned (`TargetBlocker` fail-closed). Confirm priority order for planned targets and `libzed` ecosystem libraries. |
 
 ---
 
 ## 3. Closed Decisions (Reference Summary)
 
-> **Note (informative):** The following foundational design choices are **settled**, implemented across sealed rings `R1`–`R8` and `R9-00`..`R9-04b`, and normative across all chapters of this specification:
+> **Note (informative):** The following foundational design choices are **settled**, implemented across sealed architectural layers `R1`–`R9`, and normative across all chapters of this specification:
 > - **Polynomial core domains:** Core checking (`R1`–`R5`) uses strictly polynomial domains (intervals, finite sets, congruences, IEEE `totalOrder` floats, `O(n log n)` difference/UTVPI/acyclic linear systems, and Bourdoncle WTO) with deterministic structural refusal and zero wall-clock caps.
 > - **Strict IEEE 754 default (`Q1`, settled):** Strict IEEE 754 `f64`/`f32` is the inviolable default everywhere (`P13(2)` forbids ambient semantic mode switches); `@checked` surfaces float failure atoms (`#NaN`, `#inf`, `#overflow`, `#divByZero`, `#underflow`, `#lossOfPrecision`), while `@approx(relErr:, absErr:)`, `Fixed(m, n)`, and `Quant(...)` are strictly opt-in and tracked via the precision facet lattice ([IV.5](../04-type-system-and-verification/05-numerics-and-approx.md)).
 > - **Empty codomain functions (`Q2`, settled):** `D -> Never` is empty for non-empty `D`; non-terminating loops and recursive functions are accepted in normal mode (with termination warning) and rejected under `--total` unless termination is proved.

@@ -134,16 +134,22 @@ ownership rule as foreign `with release(f)` handles):
 | `spawn(argv)` / `run(argv)` | `Process` / `{ stdout, stderr, status }` | Stops & reaps child | `port(Process)` |
 | `connect(address)` | `{ input: Stream(u8), output: Stream(u8) }` | Closes socket | `port(Socket)` |
 | `listen(address)` | `Stream({ input, output })` | Closes listener | `port(Socket)` |
-| `pmu_open()` | `int[1..] \| #pmuUnavailable` | Closes PMU FD on `RtContext` drop | `port(Pmu)` |
-| `pmu_start(h)` | `() \| #pmuUnavailable` | None (`O(1)`, zero-alloc) | `port(Pmu)` |
-| `pmu_stop_read(h)` | `int[0..] \| #pmuUnavailable \| #pmuMultiplexed` | None (fails closed on multiplexing) | `port(Pmu)` |
-| `pmu_close(h)` | `() \| #pmuUnavailable` | Idempotent handle close | `port(Pmu)` |
-| `heap_alloc_bytes()` | `int[0..] \| #pmuUnavailable` | None (cumulative `RtHeap` bytes) | `port(Pmu)` |
-| `heap_live_objects()` | `int[0..] \| #pmuUnavailable` | None (current live RC objects) | `port(Pmu)` |
+| `readLine()` | `Utf8String \| () \| #permissionDenied \| #invalidUtf8 \| #ioError \| #timeout` | None (`()` on EOF) | `stdio` |
+| `readStdinBytes(limit)` | `Bytes \| #permissionDenied \| #invalidLimit \| #ioError \| #timeout` | None (`limit >= 0` raw byte cap) | `stdio` |
+| `readFile(path)` / `writeFile(path, text)` | `Utf8String \| #notFound \| ...` / `() \| #permissionDenied \| ...` | Closes FD before return (`PortCaps` path-checked) | `port(Files)` (`fs`) |
+| `readBytes(path)` / `readFileBytes(path)` | `Bytes \| #notFound \| #permissionDenied \| #ioError \| #timeout` | Closes FD before return (raw binary, zero UTF-8 transcoding) | `port(Files)` (`fs`) |
+| `writeBytes(path, data)` / `writeFileBytes(path, data)` | `() \| #permissionDenied \| #ioError \| #timeout` | Closes FD before return (raw binary `Bytes`) | `port(Files)` (`fs`) |
+| `fileExists(path)` / `readDir(path)` | `bool \| ...` / `[Utf8String] \| #notFound \| ...` | Closes dir FD (`readDir` sorted canonically) | `port(Files)` (`fs`) |
+| `pmu_open()` | `int[1..] \| #pmuUnavailable` | Closes PMU FD on `RtContext` drop | `port(Pmu)` (`pmu`, `bench`) |
+| `pmu_start(h)` | `() \| #pmuUnavailable` | None (`O(1)`, zero-alloc) | `port(Pmu)` (`pmu`, `bench`) |
+| `pmu_stop_read(h)` | `int[0..] \| #pmuUnavailable \| #pmuMultiplexed` | None (fails closed on multiplexing) | `port(Pmu)` (`pmu`, `bench`) |
+| `pmu_close(h)` | `() \| #pmuUnavailable` | Idempotent handle close | `port(Pmu)` (`pmu`, `bench`) |
+| `heap_alloc_bytes()` | `int[0..] \| #pmuUnavailable` | None (cumulative `RtHeap` bytes) | `port(Pmu)` (`pmu`, `bench`) |
+| `heap_live_objects()` | `int[0..] \| #pmuUnavailable` | None (current live RC objects) | `port(Pmu)` (`pmu`, `bench`) |
 
 ### Capability-Gated Hardware PMU / Bench Port (`port(Pmu)`)
 
-**Normative.** Pure-Zed scaling benchmarks (`zedc bench` and `zedc test --bench [--require-pmu]`) measure hardware retired-instruction counts and exact `RtHeap` allocation counts through the six capability-gated `port(Pmu)` primitives above (`crates/zed-rt/src/pmu_port.rs`, `crates/zed-check/src/prelude_seed.rs`):
+**Normative.** Pure-Zed scaling benchmarks (`zedc bench` and `zedc test --bench [--require-pmu]`) measure hardware retired-instruction counts and exact `RtHeap` allocation counts through the six capability-gated `port(Pmu)` primitives above (`crates/zed-rt/src/pmu_port.rs`, `crates/zed-check/src/prelude_seed.rs`; manifest aliases `pmu` and `bench` canonicalize to `port(Pmu)` in `crates/zed-resolve/src/manifest.rs::Capability::canonical`):
 
 1. **Strict purity and `@cryptosafe` isolation:** Every `port(Pmu)` call carries `readsExternal`/`writesExternal` (with `pmu_close` carrying `idempotentWrite: true`) and is **statically rejected** inside `@pure`, `@cryptosafe`, or pure SCCs (`crates/zed-check/src/order_facet/scc_policy.rs`), ensuring user application code never observes ambient microarchitectural counters without an explicit `port(Pmu)` grant.
 2. **Linux `perf_event_open` & fail-closed multiplexing guard:** `pmu_open()` opens a hardware retired-instructions counter (`PERF_TYPE_HARDWARE` / `PERF_COUNT_HW_INSTRUCTIONS`, `exclude_kernel = 1`, `exclude_hv = 1`, `PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING`) behind a generational handle slot owned by `RtContext::pmu` (bounded at `MAX_OPEN_PMU_HANDLES = 64`; all open FDs close automatically on `RtContext` drop). `pmu_stop_read(h)` fails closed with `#pmuMultiplexed` whenever `time_running == 0 || time_running != time_enabled`, and any missing capability, invalid handle, or unsupported host returns `#pmuUnavailable`.
@@ -212,6 +218,8 @@ type IoReason = #notFound
     symlink-replacement TOCTOU races; fails `#notFound` if missing.
   - Ordered against operations on `path`, paths under `path`, and parent
     `fs::dir` (requiring `@after` or data dependency).
+- **Binary filesystem builtins (`fs.readBytes` / `fs.writeBytes`, `crates/zed-check/src/prelude_seed_ports.rs`, `crates/zed-rt/src/abi_ports.rs`):**
+  Alongside UTF-8 `readFile`/`writeFile` and the `fs::bytes[path]` view, the prelude port interface provides `readBytes(path)` / `readFileBytes(path)` (returning `Bytes | #notFound | #permissionDenied | #ioError | #timeout` via `OP_FS_READ_BYTES` / `zed_rt_port_file_read_bytes`) and `writeBytes(path, data)` / `writeFileBytes(path, data)` (returning `() | #permissionDenied | #ioError | #timeout` via `OP_FS_WRITE_BYTES` / `zed_rt_port_file_write_bytes`), enabling lossless ELF, object, archive, and wire-format I/O without UTF-8 transcoding. Both reuse `PortCaps.read_paths` / `PortCaps.write_paths` (`--allow-read` / `--allow-write` on `zedc run`, `port(Files)` in `zed.manifest`), enforce `RtHeap` memory budgets on reads, and preserve 4-way differential parity (`zed-kernel` == JIT == standalone AOT ELF) and `ZEDRLOG3` replay fidelity.
 - **File removal (`fs[path] <- #delete` / `fs::bytes[path] <- #delete`):**
   Removes a regular file or symlink (never its target; clears read-only
   attribute on Windows); returns `#notFound` if absent and `#notAFile` on a
@@ -507,7 +515,12 @@ store, or self-declared port (ports passed as call arguments need no grant).
   Grants are **transitive and intersectional**: every manifest along an import
   chain must grant a reached capability (`O(c + p log g)` reachability walk
   from `main` or library exports). Own-unit `foreign(lib)` entries also
-  authorize foreign assertions under `--strict`.
+  authorize foreign assertions under `--strict`. Short manifest aliases
+  canonicalize deterministically to their `port(...)` forms during grant
+  matching (`crates/zed-resolve/src/manifest.rs::Capability::canonical`):
+  `fs` → `port(Files)`, `clock` → `port(Clock)`, `rand` → `port(Random)`,
+  `proc` → `port(Process)`, `net` → `port(Socket)`, and `pmu` / `bench` →
+  `port(Pmu)`.
 - **`libraries` in `zed.manifest`:**
   `libraries = "sqlite: x86_64-linux = libsqlite3.so.0, x86_64-windows = sqlite3.dll;";`
   The **root package's** table alone maps `@foreign` library names per target

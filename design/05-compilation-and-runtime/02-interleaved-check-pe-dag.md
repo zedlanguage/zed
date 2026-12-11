@@ -106,7 +106,7 @@ The interleaved pipeline obeys Zed's strict acyclic 5-layer crate DAG ([RUST_STA
 
 ### 2.9 Deterministic Parallel Scheduling of Disjoint Ready `Once` Cones
 
-**Normative:** Because `CompileDag` fact nodes are pure and content-addressed, disjoint ready `Once` cones (independent `CheckType`, `PeEval`, `PeSpecialize`, `ElabBody`, and `Residualize` nodes whose upstream dependencies are finalized and `pe_dirty_preds == 0` where applicable) MAY execute concurrently across Zed's heartbeat work-stealing workers (`R3-04`):
+**Normative:** Because `CompileDag` fact nodes are pure and content-addressed, disjoint ready `Once` cones (independent `CheckType`, `PeEval`, `PeSpecialize`, `ElabBody`, and `Residualize` nodes whose upstream dependencies are finalized and `pe_dirty_preds == 0` where applicable) MAY execute concurrently across Zed's heartbeat work-stealing workers:
 
 1. **Deterministic waiter lists and cycle-waiter deadlock freedom:** Whenever a worker discovers a `DynamicDemand` edge to an in-flight `Once` node, it registers on that node's deterministic waiter list and yields back to the scheduler rather than blocking an OS thread. Any cycle across `Once` / `PePrecondition` / `PeOutcome` edges is detected cleanly without thread deadlock and reported via the exact Tarjan `CycleWitness` of §2.6.
 2. **Strict `1`-thread == `N`-thread bit-identity:** Worker results merge back into `CompileDag` in canonical topological `(unit_id, def_id, node_id)` order rather than worker completion order. Compiling with `1` worker thread and with `N` worker threads MUST yield **bit-for-bit identical** `PreSpecZir`, `ResidualZir`, BLAKE3 digests, and sorted `DiagBag` output.

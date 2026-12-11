@@ -674,7 +674,7 @@ To prevent downstream compiler passes from reintroducing secret-dependent branch
 
 | Feature Area | Architectural Layer | Primary Workspace Crates |
 |---|---|---|
-| Core `Facet`/`Lattice` structs, `::` dispatch, `order`, `units` algebra, `taint` lattice | `R3` (`order`), `R6` (`R6-01a`, `R6-01b`) | `zed-types`, `zed-domains`, `zed-check` |
-| `assumedUnits`, `.to(...)`, affine point units, log units, $O(d \log d)$ treap printer, `inexact` | `R6` (`R6-01a`, `R6-01b`) | `zed-types`, `zed-num`, `zed-ds`, `zed-diag` |
-| Capability/grant checking, provenance graph, `@sanitizer` accounting | `R2`/`R5` (grants/provenance), `R6` (`R6-01b`) | `zed-resolve`, `zed-check`, `zed-zir` |
+| Core `Facet`/`Lattice` structs, `::` dispatch, `order`, `units` algebra, `taint` lattice | `R3` (`order`), `R6` | `zed-types`, `zed-domains`, `zed-check` |
+| `assumedUnits`, `.to(...)`, affine point units, log units, $O(d \log d)$ treap printer, `inexact` | `R6` | `zed-types`, `zed-num`, `zed-ds`, `zed-diag` |
+| Capability/grant checking, provenance graph, `@sanitizer` accounting | `R2`/`R5` (grants/provenance), `R6` | `zed-resolve`, `zed-check`, `zed-zir` |
 | `@cryptosafe` branch-free rewrites, padded loops, ZIR/CLIF/machine-code DIT audit & wiping | `R6` (facet rules), `R7`–`R9` (backend audit & wiping) | `zed-check`, `zed-opt`, `zed-codegen`, `zed-verify` |

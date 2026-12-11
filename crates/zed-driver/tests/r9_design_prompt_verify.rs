@@ -8,12 +8,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use zed_diag::Severity;
-use zed_driver::{CompileConfig, CompiledUnit, compile_source_with_mode};
+use zed_check::{CheckConfig, check_module_source_with_config};
+use zed_diag::{Severity, all_rules, lookup_rule};
+use zed_driver::agent_targets::{BACKEND_SPECS, SEVEN_TARGETS};
+use zed_driver::{
+    CompileConfig, CompiledUnit, compile_source_with_mode, resolve_errors_to_docs,
+    syntax_errors_to_docs,
+};
 use zed_intern::Interner;
+use zed_resolve::{Capability, builtin_call_capability};
 use zed_span::FileId;
 use zed_syntax::format::{CANON_LINE_WIDTH, format_source_canonical_with_mode};
 use zed_syntax::{SyntaxMode, format_module_with_mode, parse_module_with_mode};
+use zed_types::{language_defined_facts, prelude_facet_defs};
+use zed_zir::cpu_feat;
 
 type TestRes = Result<(), String>;
 
@@ -168,6 +176,31 @@ fn check_positive(label: &str, src: &str) -> TestRes {
             return Err(format!("{label}: unexpected `{c}`: {}", d.headline));
         }
     }
+    let mut chk_interner = Interner::new();
+    let (parsed_chk, resolved_chk, typed_chk) =
+        check_module_source_with_config(FileId(0), src, &mut chk_interner, CheckConfig::DOT_ASSIGN);
+    if !parsed_chk.errors.is_empty()
+        || !resolved_chk.errors.is_empty()
+        || typed_chk.diags.has_errors()
+    {
+        return Err(format!(
+            "{label}: CheckConfig::DOT_ASSIGN rejected snippet (parse={}, res={}, check_err={})",
+            parsed_chk.errors.len(),
+            resolved_chk.errors.len(),
+            typed_chk.diags.has_errors()
+        ));
+    }
+    for d in typed_chk.diags.as_slice() {
+        let c = d.code.as_str();
+        if d.severity == Severity::Warning
+            && matches!(c, "W_UNUSED_VALUE" | "W_REDUNDANT_SELF_NEXT_ASSIGN")
+        {
+            return Err(format!(
+                "{label}: CheckConfig::DOT_ASSIGN warning `{c}`: {}",
+                d.headline
+            ));
+        }
+    }
     let mut interner = Interner::new();
     let p1 = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::DotAssign);
     if !p1.errors.is_empty() {
@@ -199,6 +232,21 @@ fn check_negative(line: usize, exp: &str, src: &str) -> TestRes {
         return Err(format!(
             "L{line}: expected `{exp}`, got {:?} on `{src}`",
             diags(&unit)
+        ));
+    }
+    let mut chk_interner = Interner::new();
+    let (parsed_chk, resolved_chk, typed_chk) =
+        check_module_source_with_config(FileId(0), src, &mut chk_interner, CheckConfig::DOT_ASSIGN);
+    let syn_docs = syntax_errors_to_docs(&parsed_chk.errors);
+    let res_docs = resolve_errors_to_docs(&resolved_chk.errors, &chk_interner);
+    let chk_hit = syn_docs
+        .iter()
+        .chain(res_docs.iter())
+        .chain(typed_chk.diags.as_slice().iter())
+        .any(|d| d.code.as_str() == exp && d.severity == sev);
+    if !chk_hit {
+        return Err(format!(
+            "L{line}: CheckConfig::DOT_ASSIGN missed `{exp}` on `{src}`"
         ));
     }
     Ok(())
@@ -425,6 +473,18 @@ fn t01_authoring_prompt_positive_and_negative_snippets_verify() -> TestRes {
     if check_negative(0, "E_RETIRED_LOCAL_BINDING", "main() -> int { x = 1; x }").is_ok() {
         return Err("negative control: clean DotAssign passed negative check".to_owned());
     }
+    let readme_path = repo_root()?.join("README.md");
+    let readme_md = fs::read_to_string(&readme_path).map_err(|e| format!("read README.md: {e}"))?;
+    let readme_fences = extract_zed_fences(&readme_md);
+    if readme_fences.is_empty() {
+        return Err("README.md expected >=1 verified DotAssign `zed` snippet".to_owned());
+    }
+    for (idx, (start, body, is_neg)) in readme_fences.iter().enumerate() {
+        if !*is_neg {
+            let lbl = format!("readme_pos_{:02}_L{start}.zed", idx + 1);
+            check_positive(&lbl, body)?;
+        }
+    }
     Ok(())
 }
 
@@ -442,6 +502,57 @@ fn collect_all_doc_md(root: &Path) -> Result<Vec<PathBuf>, String> {
         }
     }
     Ok(files)
+}
+
+fn check_links_in_file(
+    file: &Path,
+    design_dir: &Path,
+    cache: &mut BTreeMap<PathBuf, BTreeSet<String>>,
+    broken: &mut Vec<String>,
+) -> Result<usize, String> {
+    let txt = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+    cache
+        .entry(norm_path(file))
+        .or_insert_with(|| heading_slugs(&txt));
+    let (mut fence, mut checked) = (None, 0usize);
+    for (i, line) in txt.lines().enumerate() {
+        if step_fence(&mut fence, line.trim()) {
+            continue;
+        }
+        for target in extract_links(line) {
+            if ["http://", "https://", "mailto:", "file://"]
+                .iter()
+                .any(|s| target.starts_with(s))
+            {
+                continue;
+            }
+            checked += 1;
+            let (pp, anc) = target.split_once('#').unwrap_or((target.as_str(), ""));
+            let res = norm_path(&if pp.is_empty() {
+                file.to_path_buf()
+            } else {
+                file.parent().unwrap_or(design_dir).join(pp)
+            });
+            if !res.exists() {
+                broken.push(format!("{}:{}: missing `{target}`", file.display(), i + 1));
+            } else if !anc.is_empty() && res.extension().and_then(|e| e.to_str()) == Some("md") {
+                if !cache.contains_key(&res) {
+                    let t = fs::read_to_string(&res)
+                        .map_err(|e| format!("read {}: {e}", res.display()))?;
+                    cache.insert(res.clone(), heading_slugs(&t));
+                }
+                if !cache.get(&res).is_some_and(|s| s.contains(anc)) {
+                    broken.push(format!(
+                        "{}:{}: missing `#{anc}` in `{}`",
+                        file.display(),
+                        i + 1,
+                        res.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(checked)
 }
 
 #[test]
@@ -462,49 +573,7 @@ fn t02_all_design_markdown_links_and_anchors_resolve() -> TestRes {
         0usize,
     );
     for file in &files {
-        let txt = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
-        cache
-            .entry(norm_path(file))
-            .or_insert_with(|| heading_slugs(&txt));
-        let mut fence = None;
-        for (i, line) in txt.lines().enumerate() {
-            if step_fence(&mut fence, line.trim()) {
-                continue;
-            }
-            for target in extract_links(line) {
-                if ["http://", "https://", "mailto:", "file://"]
-                    .iter()
-                    .any(|s| target.starts_with(s))
-                {
-                    continue;
-                }
-                checked += 1;
-                let (pp, anc) = target.split_once('#').unwrap_or((target.as_str(), ""));
-                let res = norm_path(&if pp.is_empty() {
-                    file.clone()
-                } else {
-                    file.parent().unwrap_or(&design_dir).join(pp)
-                });
-                if !res.exists() {
-                    broken.push(format!("{}:{}: missing `{target}`", file.display(), i + 1));
-                } else if !anc.is_empty() && res.extension().and_then(|e| e.to_str()) == Some("md")
-                {
-                    if !cache.contains_key(&res) {
-                        let t = fs::read_to_string(&res)
-                            .map_err(|e| format!("read {}: {e}", res.display()))?;
-                        cache.insert(res.clone(), heading_slugs(&t));
-                    }
-                    if !cache.get(&res).is_some_and(|s| s.contains(anc)) {
-                        broken.push(format!(
-                            "{}:{}: missing `#{anc}` in `{}`",
-                            file.display(),
-                            i + 1,
-                            res.display()
-                        ));
-                    }
-                }
-            }
-        }
+        checked += check_links_in_file(file, &design_dir, &mut cache, &mut broken)?;
     }
     let readme =
         fs::read_to_string(root.join("README.md")).map_err(|e| format!("read README.md: {e}"))?;
@@ -527,6 +596,10 @@ fn t02_all_design_markdown_links_and_anchors_resolve() -> TestRes {
             broken.len(),
             broken.join("\n")
         ));
+    }
+    let sample_slugs = heading_slugs("# Real Heading\n");
+    if !sample_slugs.contains("real-heading") || sample_slugs.contains("missing-heading") {
+        return Err("negative control: heading_slugs misclassified anchor".to_owned());
     }
     Ok(())
 }
@@ -611,6 +684,71 @@ fn has_stale_positional_param_syntax(line: &str) -> bool {
     false
 }
 
+fn find_internal_milestone_jargon(line: &str, allow_patent_b2: bool) -> Option<&'static str> {
+    if line.contains("Deferred:") {
+        return Some("Deferred:");
+    }
+    let bytes = line.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_start = i == 0 || !is_word(bytes[i - 1]);
+        if at_start && bytes[i].is_ascii_uppercase() {
+            let rest = &line[i..];
+            if bytes[i] == b'R'
+                && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+                && let Some(dash) = rest[1..].find('-')
+                && dash >= 1
+                && rest[1..1 + dash].bytes().all(|b| b.is_ascii_digit())
+                && rest
+                    .as_bytes()
+                    .get(2 + dash)
+                    .is_some_and(u8::is_ascii_digit)
+            {
+                return Some("R<ring>-<task>");
+            }
+            if bytes[i] == b'B'
+                && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+                && let digits = rest[1..].bytes().take_while(u8::is_ascii_digit).count()
+                && (1..=2).contains(&digits)
+                && bytes.get(i + 1 + digits).is_none_or(|&b| !is_word(b))
+                && !(allow_patent_b2 && &rest[..1 + digits] == "B2")
+            {
+                return Some("B<batch>");
+            }
+            for (prefix, label, digit_only) in [
+                ("Wave ", "Wave N", true),
+                ("Round ", "Round N", true),
+                ("Pass-", "Pass-N", true),
+                ("CR", "CR<n>", true),
+                ("Shard-", "Shard-X", false),
+                ("Shard ", "Shard X", false),
+                ("Bucket ", "Bucket X", false),
+            ] {
+                if let Some(after) = rest.strip_prefix(prefix) {
+                    let b0 = after.as_bytes().first().copied();
+                    let matched = if digit_only {
+                        b0.is_some_and(|b| b.is_ascii_digit())
+                            && (prefix != "CR"
+                                || after
+                                    .bytes()
+                                    .find(|b| !b.is_ascii_digit())
+                                    .is_none_or(|b| !is_word(b)))
+                    } else {
+                        b0.is_some_and(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+                            && after.as_bytes().get(1).is_none_or(|&b| !is_word(b))
+                    };
+                    if matched {
+                        return Some(label);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 #[test]
 fn t03_design_public_hygiene_and_retired_syntax_checks() -> TestRes {
     const VENDORS: &[&str] = &[
@@ -630,6 +768,7 @@ fn t03_design_public_hygiene_and_retired_syntax_checks() -> TestRes {
     files.push(root.join("README.md"));
     let mut bad = Vec::new();
     for file in files {
+        let allow_b2 = file.file_name().and_then(|n| n.to_str()) == Some("bibliography.md");
         let txt = fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
         for (i, line) in txt.lines().enumerate() {
             let (n, lo) = (i + 1, line.to_ascii_lowercase());
@@ -657,6 +796,12 @@ fn t03_design_public_hygiene_and_retired_syntax_checks() -> TestRes {
                     file.display()
                 ));
             }
+            if let Some(tag) = find_internal_milestone_jargon(line, allow_b2) {
+                bad.push(format!(
+                    "{}:{n}: internal ring/batch jargon ({tag})",
+                    file.display()
+                ));
+            }
         }
     }
     if !bad.is_empty() {
@@ -670,6 +815,16 @@ fn t03_design_public_hygiene_and_retired_syntax_checks() -> TestRes {
     if !has_word(&format!("// {neg_m}: x"), neg_m, true)
         || !has_word(&format!("by {neg_v}"), neg_v, false)
         || !has_stale_positional_param_syntax("f(positional x: int) = x;")
+        || find_internal_milestone_jargon("sealed in R9-04c", false).is_none()
+        || find_internal_milestone_jargon("target Deferred: mcu", false).is_none()
+        || find_internal_milestone_jargon("B12 regression", false).is_none()
+        || find_internal_milestone_jargon("Wave 3 merge", false).is_none()
+        || find_internal_milestone_jargon("Round 2 findings", false).is_none()
+        || find_internal_milestone_jargon("Shard-A split", false).is_none()
+        || find_internal_milestone_jargon("CR3 gate", false).is_none()
+        || find_internal_milestone_jargon("US 11,481,208 B2", true).is_some()
+        || find_internal_milestone_jargon("Wave stamps and Round to integral", false).is_some()
+        || find_internal_milestone_jargon("Layers R0–R9", false).is_some()
     {
         return Err("negative control: hygiene detector missed known violation".to_owned());
     }
@@ -747,4 +902,118 @@ fn t04_all_doc_zed_fences_dot_assign_110_col_and_canon_fmt() -> TestRes {
         "[r9_design_prompt_verify] verified {canon_checked}/{total_fences} parseable `zed` fences at 0-drift CanonFmt(DotAssign) <= {CANON_LINE_WIDTH} cols"
     );
     Ok(())
+}
+
+fn check_cited_repo_paths(root: &Path) -> TestRes {
+    let mut files = collect_md(&root.join("design"))?;
+    files.push(root.join("README.md"));
+    let mut missing = Vec::new();
+    for file in files {
+        let txt = fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
+        for (idx, line) in txt.lines().enumerate() {
+            let mut rest = line;
+            while let Some(s) = rest.find('`') {
+                rest = &rest[s + 1..];
+                let Some(e) = rest.find('`') else { break };
+                let tok = &rest[..e];
+                rest = &rest[e + 1..];
+                let is_repo_file = (tok.starts_with("crates/") || tok.starts_with("zed/"))
+                    && [".rs", ".zed", ".peg", ".manifest"]
+                        .iter()
+                        .any(|ext| tok.ends_with(ext))
+                    && !tok.contains('*')
+                    && !tok.contains('<')
+                    && !tok.contains('{');
+                if is_repo_file && !root.join(tok).exists() {
+                    missing.push(format!("{}:{}: missing `{tok}`", file.display(), idx + 1));
+                }
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "{} stale cited repo path(s):\n{}",
+            missing.len(),
+            missing.join("\n")
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn t05_design_spec_impl_facts_match_crates() -> TestRes {
+    let root = repo_root()?;
+    let rule_count = all_rules().len();
+    if rule_count != 384 || lookup_rule("E_TYPED_HOLE").is_none() {
+        return Err(format!(
+            "diag catalog mismatch: count={rule_count}, E_TYPED_HOLE={}",
+            lookup_rule("E_TYPED_HOLE").is_some()
+        ));
+    }
+    let count_str = rule_count.to_string();
+    for rel in [
+        "README.md",
+        "design/ZED_AUTHORING_PROMPT.md",
+        "design/04-type-system-and-verification/07-diagnostics-and-repairs.md",
+        "design/06-tooling-and-architecture/01-tooling-and-ide.md",
+    ] {
+        let txt = fs::read_to_string(root.join(rel)).map_err(|e| format!("read {rel}: {e}"))?;
+        if !txt.contains(&count_str) {
+            return Err(format!("{rel} does not match catalog count {rule_count}"));
+        }
+    }
+    if prelude_facet_defs().len() != 25 || language_defined_facts().len() != 35 {
+        return Err(format!(
+            "facet/fact count drift: prelude={}, lang_facts={}",
+            prelude_facet_defs().len(),
+            language_defined_facts().len()
+        ));
+    }
+    if (cpu_feat::X86_V4 & cpu_feat::SHA) != 0
+        || (cpu_feat::X86_V4_PLUS & cpu_feat::SHA) != 0
+        || (cpu_feat::AARCH64_SVE2 & cpu_feat::ARM_SVE2) == 0
+    {
+        return Err("SIMD tier mask drift (X86_V4/SHA or AARCH64_SVE2/ARM_SVE2)".to_owned());
+    }
+    for alias in ["pmu", "bench"] {
+        let cap = Capability::parse(alias)
+            .map_err(|e| format!("Capability::parse({alias}): {e}"))?
+            .canonical();
+        if cap != Capability::Port("Pmu".to_owned()) {
+            return Err(format!("expected `{alias}` -> port(Pmu), got {cap}"));
+        }
+    }
+    for builtin in ["readBytes", "writeBytes", "readFileBytes", "writeFileBytes"] {
+        if builtin_call_capability(builtin) != Some(Capability::Port("Files".to_owned())) {
+            return Err(format!("expected `{builtin}` -> port(Files)"));
+        }
+    }
+    let active_targets: Vec<&str> = SEVEN_TARGETS
+        .iter()
+        .filter(|t| t.lifecycle == "release")
+        .map(|t| t.id)
+        .collect();
+    let planned_targets: Vec<&str> = SEVEN_TARGETS
+        .iter()
+        .filter(|t| t.lifecycle == "planned")
+        .map(|t| t.id)
+        .collect();
+    if active_targets != ["cpu", "wasm", "gpu", "c-library"]
+        || planned_targets != ["cluster", "hdl", "mcu"]
+    {
+        return Err(format!(
+            "target lifecycle drift: active={active_targets:?}, planned={planned_targets:?}"
+        ));
+    }
+    let active_backends: Vec<&str> = BACKEND_SPECS
+        .iter()
+        .filter(|b| b.lifecycle == "release")
+        .map(|b| b.id)
+        .collect();
+    if active_backends != ["cranelift", "mlir-llvm", "wami"] {
+        return Err(format!(
+            "backend lifecycle drift: active={active_backends:?}"
+        ));
+    }
+    check_cited_repo_paths(&root)
 }
