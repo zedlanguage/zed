@@ -299,6 +299,16 @@ bp_bytes_cmp(a: [int], b: [int]) -> int {
 /// Exact equality of byte arrays [a] and [b].
 bp_bytes_eq(a: [int], b: [int]) -> bool = bp_bytes_cmp(a, b) == 0;
 
+/// Returns `true` iff every element of [xs] lies strictly within the unsigned byte range `0..=255`.
+bp_all_bytes_u8(xs: [int]) -> bool = loop i {
+  initial .ok = true;
+  while i < xs.len && ok;
+  b = bp_get(xs, i);
+  if b < 0 || b > 255 {
+    ok' = false;
+  };
+}.ok;
+
 /// Maps nibble `n` in `0..=15` to its lowercase ASCII hex byte (`'0'..'9'` or `'a'..'f'`).
 bp_nibble_ascii(n: int[0..=15]) -> int = if n < 10 then 48 + n else 87 + n;
 

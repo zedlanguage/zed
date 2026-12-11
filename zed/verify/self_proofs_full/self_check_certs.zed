@@ -52,69 +52,81 @@ type TraceOrderRes = #proved(TraceOrderProved) | #err(SelfCertError);
 /// Checks strict lexicographic `(epoch, step)` ordering for two `VersionRank` entries.
 local rank_lt(se: int, ss: int, de: int, ds: int) -> bool = se < de || se == de && ss < ds;
 
-/// Verifies Tier 1/2 rank edges, snapshot reads, and disjoint-write partitions of [t].
-local check_trace_tiers12(t: TraceOrderInput) -> #ok | #err(SelfCertError) {
-  nr = t.node_count;
-  e_bad = loop i {
+/// Verifies disjoint-write partition offsets and strictly ascending keys of [t].
+local check_trace_disjoint(t: TraceOrderInput) -> #ok | #err(SelfCertError) = if t.disj_keys.len > 0
+  && (t.disj_off.len < 2
+    || sc_get(t.disj_off, 0, -1) != 0
+    || sc_get(t.disj_off, t.disj_off.len - 1, -1) != t.disj_keys.len) {
+  #err(#traceDisjointViolation(0))
+} else if t.disj_keys.len == 0 && t.disj_off.len > 0 { #err(#traceDisjointViolation(0)) } else {
+  nsets = if t.disj_off.len > 0 then t.disj_off.len - 1 else 0;
+  d_bad = loop s {
     initial .bad = -1;
-    while i < t.edge_src.len && bad < 0;
-    u = sc_get(t.edge_src, i, -1);
-    v = sc_get(t.edge_dst, i, -1);
-    if u < 0 || u >= nr || v < 0 || v >= nr {
-      bad' = i;
+    while s < nsets && bad < 0;
+    a = sc_get(t.disj_off, s, 0);
+    b = sc_get(t.disj_off, s + 1, 0);
+    if a < 0 || b > t.disj_keys.len || b - a < 2 {
+      bad' = s;
     } else {
-      se = sc_get(t.rank_epochs, u, -1);
-      ss = sc_get(t.rank_steps, u, -1);
-      de = sc_get(t.rank_epochs, v, -1);
-      ds = sc_get(t.rank_steps, v, -1);
-      if se < 0 || ss < 0 || de < 0 || ds < 0 || !rank_lt(se, ss, de, ds) {
-        bad' = i;
+      is_asc = loop k {
+        initial .ok = true;
+        while k < b - a - 1 && ok;
+        if sc_get(t.disj_keys, a + k, 0) >= sc_get(t.disj_keys, a + k + 1, 0) {
+          ok' = false;
+        };
+      }.ok;
+      if !is_asc {
+        bad' = s;
       };
     };
   }.bad;
-  if e_bad >= 0 { #err(#traceRankViolation(e_bad)) } else {
-    vr_bad = loop i {
+  if d_bad >= 0 then #err(#traceDisjointViolation(d_bad)) else #ok
+};
+
+/// Verifies Tier 1/2 rank edges, non-negative ranks, snapshot reads, and disjoint-write partitions of [t].
+local check_trace_tiers12(t: TraceOrderInput) -> #ok | #err(SelfCertError) {
+  nr = t.node_count;
+  n_bad = loop u {
+    initial .bad = -1;
+    while u < nr && bad < 0;
+    if sc_get(t.rank_epochs, u, -1) < 0 || sc_get(t.rank_steps, u, -1) < 0 {
+      bad' = u;
+    };
+  }.bad;
+  if n_bad >= 0 { #err(#traceRankViolation(n_bad)) } else {
+    e_bad = loop i {
       initial .bad = -1;
-      while i < t.vr_src.len && bad < 0;
-      u = sc_get(t.vr_src, i, -1);
-      v = sc_get(t.vr_dst, i, -1);
-      ep = sc_get(t.vr_epoch, i, -1);
-      se = sc_get(t.rank_epochs, u, -1);
-      ss = sc_get(t.rank_steps, u, -1);
-      de = sc_get(t.rank_epochs, v, -1);
-      ds = sc_get(t.rank_steps, v, -1);
-      if u < 0 || u >= nr || v < 0 || v >= nr || ep < 0 || se != ep || ep > de || !rank_lt(se, ss, de, ds) {
+      while i < t.edge_src.len && bad < 0;
+      u = sc_get(t.edge_src, i, -1);
+      v = sc_get(t.edge_dst, i, -1);
+      if u < 0 || u >= nr || v < 0 || v >= nr {
         bad' = i;
+      } else {
+        se = sc_get(t.rank_epochs, u, -1);
+        ss = sc_get(t.rank_steps, u, -1);
+        de = sc_get(t.rank_epochs, v, -1);
+        ds = sc_get(t.rank_steps, v, -1);
+        if !rank_lt(se, ss, de, ds) {
+          bad' = i;
+        };
       };
     }.bad;
-    if vr_bad >= 0 { #err(#traceSnapshotViolation(vr_bad)) } else if t.disj_keys.len > 0
-      && (t.disj_off.len < 2
-        || sc_get(t.disj_off, 0, -1) != 0
-        || sc_get(t.disj_off, t.disj_off.len - 1, -1) != t.disj_keys.len) {
-      #err(#traceDisjointViolation(0))
-    } else if t.disj_keys.len == 0 && t.disj_off.len > 0 { #err(#traceDisjointViolation(0)) } else {
-      nsets = if t.disj_off.len > 0 then t.disj_off.len - 1 else 0;
-      d_bad = loop s {
+    if e_bad >= 0 { #err(#traceRankViolation(e_bad)) } else {
+      vr_bad = loop i {
         initial .bad = -1;
-        while s < nsets && bad < 0;
-        a = sc_get(t.disj_off, s, 0);
-        b = sc_get(t.disj_off, s + 1, 0);
-        if a < 0 || b > t.disj_keys.len || b - a < 2 {
-          bad' = s;
-        } else {
-          is_asc = loop k {
-            initial .ok = true;
-            while k < b - a - 1 && ok;
-            if sc_get(t.disj_keys, a + k, 0) >= sc_get(t.disj_keys, a + k + 1, 0) {
-              ok' = false;
-            };
-          }.ok;
-          if !is_asc {
-            bad' = s;
-          };
+        while i < t.vr_src.len && bad < 0;
+        u = sc_get(t.vr_src, i, -1);
+        v = sc_get(t.vr_dst, i, -1);
+        ep = sc_get(t.vr_epoch, i, -1);
+        se = sc_get(t.rank_epochs, u, -1);
+        ss = sc_get(t.rank_steps, u, -1);
+        de = sc_get(t.rank_epochs, v, -1);
+        ds = sc_get(t.rank_steps, v, -1);
+        if u < 0 || u >= nr || v < 0 || v >= nr || ep < 0 || se != ep || ep > de || !rank_lt(se, ss, de, ds) {
+          bad' = i;
         };
       }.bad;
-      if d_bad >= 0 { #err(#traceDisjointViolation(d_bad)) } else { #ok }
+      if vr_bad >= 0 then #err(#traceSnapshotViolation(vr_bad)) else check_trace_disjoint(t)
     }
   }
 }
@@ -122,9 +134,16 @@ local check_trace_tiers12(t: TraceOrderInput) -> #ok | #err(SelfCertError) {
 /// Verifies Tier 3A hyperplane wavefronts, 3B recursive SCC descent, and 3C stream scoping.
 local check_trace_tier3(t: TraceOrderInput) -> #ok | #err(SelfCertError) {
   dim = t.hp_dim;
-  hp_bad = if dim < 0 { 0 } else if dim == 0 { if t.hp_deps.len == 0 then -1 else 0 } else if t.hp_normal.len
-    != dim
-    || t.hp_deps.len mod dim != 0 { 0 } else {
+  hp_nz = loop d {
+    initial .nz = false;
+    while d < t.hp_normal.len && !nz;
+    if sc_get(t.hp_normal, d, 0) != 0 {
+      nz' = true;
+    };
+  }.nz;
+  hp_bad = if dim < 0 { 0 } else if dim == 0 {
+    if t.hp_deps.len == 0 && t.hp_normal.len == 0 then -1 else 0
+  } else if t.hp_normal.len != dim || !hp_nz || t.hp_deps.len mod dim != 0 { 0 } else {
     nvec = t.hp_deps.len div dim;
     loop v {
       initial .bad = -1;
@@ -142,17 +161,26 @@ local check_trace_tier3(t: TraceOrderInput) -> #ok | #err(SelfCertError) {
   if hp_bad >= 0 { #err(#traceHyperplaneViolation(hp_bad)) } else if t.unresolved_indirect != 0 {
     #err(#traceUnresolvedIndirect)
   } else {
-    r_bad = loop i {
+    rr_bad = loop i {
       initial .bad = -1;
-      while i < t.rec_src.len && bad < 0;
-      u = sc_get(t.rec_src, i, -1);
-      v = sc_get(t.rec_dst, i, -1);
-      ru = sc_get(t.rec_rank, u, -1);
-      rv = sc_get(t.rec_rank, v, -1);
-      if u < 0 || u >= t.rec_rank.len || v < 0 || v >= t.rec_rank.len || ru < 0 || rv < 0 || rv >= ru {
+      while i < t.rec_rank.len && bad < 0;
+      if sc_get(t.rec_rank, i, -1) < 0 {
         bad' = i;
       };
     }.bad;
+    r_bad = if rr_bad >= 0 { rr_bad } else {
+      loop i {
+        initial .bad = -1;
+        while i < t.rec_src.len && bad < 0;
+        u = sc_get(t.rec_src, i, -1);
+        v = sc_get(t.rec_dst, i, -1);
+        ru = sc_get(t.rec_rank, u, -1);
+        rv = sc_get(t.rec_rank, v, -1);
+        if u < 0 || u >= t.rec_rank.len || v < 0 || v >= t.rec_rank.len || rv >= ru {
+          bad' = i;
+        };
+      }.bad
+    };
     if r_bad >= 0 { #err(#traceRecViolation(r_bad)) } else {
       sc = loop i {
         initial .depth = 0;
@@ -316,33 +344,35 @@ verify_trace_flat(
 
 /// Self-test helper covering interval/congruence transfer and Perceus RC certificates.
 local self_test_iv_and_rc() -> int {
-  ok_iv = verify_iv_status(
-    [
-      TransferCert(
-        op: #ivAdd,
-        a_iv: Interval(lo: 2, hi: 6),
-        b_iv: Interval(lo: 4, hi: 8),
-        out_iv: Interval(lo: 6, hi: 14),
-        a_cg: Congruence(rem: 0, modulus: 2),
-        b_cg: Congruence(rem: 0, modulus: 4),
-        out_cg: Congruence(rem: 0, modulus: 2),
-      ),
-    ],
+  cg1 = Congruence(rem: 0, modulus: 1);
+  tc0 = TransferCert(
+    op: #ivAdd,
+    a_iv: Interval(lo: 2, hi: 6),
+    b_iv: Interval(lo: 4, hi: 8),
+    out_iv: Interval(lo: 6, hi: 14),
+    a_cg: Congruence(rem: 0, modulus: 2),
+    b_cg: Congruence(rem: 0, modulus: 4),
+    out_cg: Congruence(rem: 0, modulus: 2),
   );
-  bad_iv = match verify_interval_congruence_cert(
+  ok_iv = verify_iv_status([tc0]);
+  bad_iv = match verify_interval_congruence_cert([tc0 with { out_iv = Interval(lo: 7, hi: 14) }]) {
+    #err(#unsoundInterval(0)) -> 1,
+    _ -> 0,
+  };
+  bad_cg = match verify_interval_congruence_cert(
     [
-      TransferCert(
-        op: #ivAdd,
-        a_iv: Interval(lo: 2, hi: 6),
-        b_iv: Interval(lo: 4, hi: 8),
-        out_iv: Interval(lo: 7, hi: 14),
-        a_cg: Congruence(rem: 0, modulus: 1),
-        b_cg: Congruence(rem: 0, modulus: 1),
-        out_cg: Congruence(rem: 0, modulus: 1),
-      ),
+      tc0 with {
+        op = #ivDiv,
+        a_iv = Interval(lo: 4, hi: 8),
+        b_iv = Interval(lo: 2, hi: 2),
+        out_iv = Interval(lo: 2, hi: 4),
+        a_cg = cg1,
+        b_cg = cg1,
+        out_cg = Congruence(rem: 0, modulus: 0),
+      },
     ],
   ) {
-    #err(#unsoundInterval(0)) -> 1,
+    #err(#unsoundCongruence(0)) -> 1,
     _ -> 0,
   };
   ok_rc = verify_rc_bench_status(build_rc_bench_cert(8));
@@ -358,22 +388,6 @@ local self_test_iv_and_rc() -> int {
     #err(#rcAliasedReuse(1)) -> 1,
     _ -> 0,
   };
-  bad_cg = match verify_interval_congruence_cert(
-    [
-      TransferCert(
-        op: #ivDiv,
-        a_iv: Interval(lo: 4, hi: 8),
-        b_iv: Interval(lo: 2, hi: 2),
-        out_iv: Interval(lo: 2, hi: 4),
-        a_cg: Congruence(rem: 0, modulus: 1),
-        b_cg: Congruence(rem: 0, modulus: 1),
-        out_cg: Congruence(rem: 0, modulus: 0),
-      ),
-    ],
-  ) {
-    #err(#unsoundCongruence(0)) -> 1,
-    _ -> 0,
-  };
   bad_th = match verify_perceus_rc_cert(
     PerceusRcCert(num_slots: 1, gamma_in: [0], gamma_out: [0], theta_slots: [-5], ops: []),
   ) {
@@ -385,35 +399,27 @@ local self_test_iv_and_rc() -> int {
 
 /// Self-test helper covering `TraceOrderCert` stratification and adversarial negatives.
 local self_test_trace() -> int {
-  ok_to = verify_trace_bench_status(build_trace_bench_cert(8));
-  bad_to = match verify_trace_order_cert(
-    TraceOrderInput(
-      schema_version: 1,
-      node_count: 2,
-      rank_epochs: [0, 0],
-      rank_steps: [2, 1],
-      edge_src: [0],
-      edge_dst: [1],
-      vr_src: [],
-      vr_dst: [],
-      vr_epoch: [],
-      disj_off: [],
-      disj_keys: [],
-      hp_dim: 0,
-      hp_normal: [],
-      hp_deps: [],
-      rec_src: [],
-      rec_dst: [],
-      rec_rank: [],
-      unresolved_indirect: 0,
-      stream_scope_ops: [],
-      stream_cycle_deltas: [],
-    ),
+  base = build_trace_bench_cert(4);
+  ok_to = verify_trace_bench_status(base);
+  bad_to = match verify_trace_order_cert(base with { rank_steps = [2, 1, 2, 3] }) {
+    #err(#traceRankViolation(0)) -> 1,
+    _ -> 0,
+  };
+  bad_neg_iso = match verify_trace_order_cert(
+    base with { rank_epochs = [-1, 0, 0, 0], edge_src = [], edge_dst = [] },
   ) {
     #err(#traceRankViolation(0)) -> 1,
     _ -> 0,
   };
-  ok_to + bad_to
+  bad_hp0 = match verify_trace_order_cert(base with { hp_normal = [0, 0], hp_deps = [] }) {
+    #err(#traceHyperplaneViolation(0)) -> 1,
+    _ -> 0,
+  };
+  bad_rec_iso = match verify_trace_order_cert(base with { rec_src = [], rec_dst = [], rec_rank = [-1] }) {
+    #err(#traceRecViolation(0)) -> 1,
+    _ -> 0,
+  };
+  ok_to + bad_to + bad_neg_iso + bad_hp0 + bad_rec_iso
 }
 
 /// Self-test helper covering `@cryptosafe` non-interference, re-taint-after-wipe, and OOB rejections.
@@ -469,7 +475,7 @@ local self_test_crypto() -> int {
     CryptosafeCert(
       num_regs: 2,
       ephemeral_secret_regs: [],
-      ops: [CryptoOp(kind: #ctBranch, dst: 0, a: 99, b: 0, c: 0)],
+      ops: [CryptoOp(kind: #ctVarTimeDiv, dst: 99, a: 0, b: 0, c: 0)],
     ),
   ) {
     #err(#cryptoMalformed) -> 1,
@@ -480,7 +486,7 @@ local self_test_crypto() -> int {
 
 /// Self-check verifying all 4 checker self-proof domains plus fail-closed tamper rejections.
 self_check_certs_self_test() -> int = if self_test_iv_and_rc() + self_test_trace() + self_test_crypto()
-  == 13 { 404 } else { 0 };
+  == 16 { 404 } else { 0 };
 
 /// Entry point returning `404` when all 4 self-check certificate verifiers and negatives pass.
 main() -> int = self_check_certs_self_test();

@@ -1,8 +1,8 @@
 //! Unified `@realtime` / `@bounded` static call-graph verifier
 //! (`zed/tooling/agent_review/realtime_check.zed`, `PortCaps = []`).
 //!
-//! Runs an iterative `$O(V + E)` Tarjan SCC decomposition, global `$O(V + E)` un-fueled sub-cycle Kahn audit,
-//! and reverse-topological SCC-scaled instruction tally over the call graph reachable from `entry_id`.
+//! Runs an iterative `$O(V + E)$` Tarjan SCC decomposition, exact `$O(V + E)$` un-fueled sub-SCC soundness
+//! audit, and reverse-topological SCC-scaled instruction tally over the call graph reachable from `entry_id`.
 
 import codec.{int_to_dec, json_field_bool, json_field_int, json_field_raw, json_field_str, json_raw_array};
 
@@ -129,7 +129,7 @@ local invalid_entry_report(cap: int[0..]) -> RtCheckReport {
   )
 }
 
-/// Pops the last element from an integer stack in `$O(1)` time.
+/// Pops the last element from an integer stack in `$O(1)$` time.
 local pop_int_stack(xs: [int]) -> [int] = match xs.pop() { #empty -> [], (rest, _top) -> rest };
 
 /// Mutable iterative Tarjan SCC state over reachable functions.
@@ -179,25 +179,27 @@ local pop_scc(acc: TarjanAcc, root_u: int) -> TarjanAcc {
   }
 }
 
-/// Runs iterative `$O(V + E)` Tarjan SCC from [entry_id], collecting profile and unresolved-callee errors.
-local tarjan_realtime_pass(nodes: [RtFnNode], entry_id: int[0..]) -> TarjanAcc {
+/// Shared iterative `$O(V + E)$` Tarjan DFS from [root]. When [audit_prof] is `true`, audits node profiles
+/// and unresolved callees across all nodes; otherwise restricts traversal to nodes with `filter[u] == 1`.
+local tarjan_dfs_visit(
+  nodes: [RtFnNode],
+  acc0: TarjanAcc,
+  root: int,
+  audit_prof: bool,
+  filter: [int],
+) -> TarjanAcc {
   n = nodes.len;
-  zeros = for _i in 0..<n { 0 };
-  neg1 = for _i in 0..<n { -1 };
-  acc0 = TarjanAcc(
-    disc: set_int(zeros, entry_id, 1),
-    low: set_int(zeros, entry_id, 1),
-    on_stk: set_int(zeros, entry_id, 1),
-    t_stk: [entry_id],
-    comp_of: neg1,
-    comp_offs: [0],
-    comp_nodes: [],
-    next_disc: 1,
-    violations: [],
-  );
+  nd0 = acc0.next_disc + 1;
+  init_acc = acc0 with {
+    disc = set_int(acc0.disc, root, nd0),
+    low = set_int(acc0.low, root, nd0),
+    on_stk = set_int(acc0.on_stk, root, 1),
+    t_stk = acc0.t_stk.push(root),
+    next_disc = nd0,
+  };
   loop {
-    initial .acc = acc0;
-    initial stk_u: [int] = [entry_id];
+    initial .acc = init_acc;
+    initial stk_u: [int] = [root];
     initial stk_e: [int] = [0];
     while stk_u.len > 0;
     top = stk_u.len - 1;
@@ -209,15 +211,17 @@ local tarjan_realtime_pass(nodes: [RtFnNode], entry_id: int[0..]) -> TarjanAcc {
         stk_e' = pop_int_stack(stk_e);
       },
       fn_u -> if ei < fn_u.callees.len {
-        stk_e_next = set_int(stk_e, top, ei + 1);
+        stk_e1 = set_int(stk_e, top, ei + 1);
         dst = fn_u.callees[ei] else #outOfBounds -> -1;
         if dst < 0 || dst >= n {
-          v = mk_rt_viol(fn_u.id, fn_u.name, "unresolved_callee");
-          acc' = acc with { violations = acc.violations.push(v) };
-          stk_e' = stk_e_next;
-        } else {
-          d_idx = acc.disc[dst] else #outOfBounds -> 0;
-          if d_idx == 0 {
+          if audit_prof {
+            v = mk_rt_viol(fn_u.id, fn_u.name, "unresolved_callee");
+            acc' = acc with { violations = acc.violations.push(v) };
+          };
+          stk_e' = stk_e1;
+        } else if audit_prof || (filter[dst] else #outOfBounds -> 0) == 1 {
+          di = acc.disc[dst] else #outOfBounds -> 0;
+          if di == 0 {
             nd = acc.next_disc + 1;
             acc' = acc with {
               disc = set_int(acc.disc, dst, nd),
@@ -227,121 +231,118 @@ local tarjan_realtime_pass(nodes: [RtFnNode], entry_id: int[0..]) -> TarjanAcc {
               next_disc = nd,
             };
             stk_u' = stk_u.push(dst);
-            stk_e' = stk_e_next.push(0);
+            stk_e' = stk_e1.push(0);
           } else {
-            if (acc.on_stk[dst] else #outOfBounds -> 0) == 1 && d_idx < (acc.low[u] else #outOfBounds -> 0) {
-              acc' = acc with { low = set_int(acc.low, u, d_idx) };
+            if (acc.on_stk[dst] else #outOfBounds -> 0) == 1 && di < (acc.low[u] else #outOfBounds -> 0) {
+              acc' = acc with { low = set_int(acc.low, u, di) };
             };
-            stk_e' = stk_e_next;
+            stk_e' = stk_e1;
           };
+        } else {
+          stk_e' = stk_e1;
         };
       } else {
         u_rest = pop_int_stack(stk_u);
         stk_u' = u_rest;
         stk_e' = pop_int_stack(stk_e);
         lu = acc.low[u] else #outOfBounds -> 0;
-        acc1 = acc with { violations = acc.violations.concat(check_node_profile(fn_u)) };
+        acc1 = if audit_prof {
+          acc with { violations = acc.violations.concat(check_node_profile(fn_u)) }
+        } else { acc };
         acc2 = if lu == (acc1.disc[u] else #outOfBounds -> 0) then pop_scc(acc1, u) else acc1;
-        if u_rest.len > 0 {
-          p = u_rest[u_rest.len - 1] else #outOfBounds -> 0;
-          if lu < (acc2.low[p] else #outOfBounds -> 0) {
-            acc' = acc2 with { low = set_int(acc2.low, p, lu) };
-          } else {
-            acc' = acc2;
-          };
-        } else {
-          acc' = acc2;
-        };
+        p = if u_rest.len > 0 then (u_rest[u_rest.len - 1] else #outOfBounds -> -1) else -1;
+        acc' = if p >= 0 && lu < (acc2.low[p] else #outOfBounds -> 0) then acc2 with {
+          low = set_int(acc2.low, p, lu),
+        } else acc2;
       },
     };
   }.acc
 }
 
-/// Returns `true` iff [v] is an un-fueled node belonging to the same SCC [cu].
-local in_same_unb_scc(acc: TarjanAcc, is_unb: [int], cu: int, v: int, n: int) -> bool = v >= 0
-  && v < n
-  && (acc.comp_of[v] else #outOfBounds -> -2) == cu
-  && (is_unb[v] else #outOfBounds -> 0) == 1;
+/// Allocates a fresh empty [TarjanAcc] for a call graph of [n] nodes.
+local empty_tarjan(n: int) -> TarjanAcc {
+  zeros = for _ in 0..<n { 0 };
+  TarjanAcc(
+    disc: zeros,
+    low: zeros,
+    on_stk: zeros,
+    t_stk: [],
+    comp_of: for _ in 0..<n { -1 },
+    comp_offs: [0],
+    comp_nodes: [],
+    next_disc: 0,
+    violations: [],
+  )
+}
 
-/// Global `$O(V + E)` Kahn peel on un-fueled, non-structural nodes returning residual in-degrees (`> 0` means
-/// node lies in or downstream of an unbounded un-fueled cycle inside its SCC).
-local unfueled_cycle_indegs(nodes: [RtFnNode], acc: TarjanAcc) -> [int] {
+/// Runs iterative `$O(V + E)$` Tarjan SCC from [entry_id], collecting profile and unresolved-callee errors.
+local tarjan_realtime_pass(nodes: [RtFnNode], entry_id: int[0..]) -> TarjanAcc = tarjan_dfs_visit(
+  nodes,
+  empty_tarjan(nodes.len),
+  entry_id,
+  true,
+  [],
+);
+
+/// Exact `$O(V + E)$` Tarjan SCC audit over the `fuel_bound == 0` subgraph marking nodes (`1`) that lie on an
+/// un-fueled cycle containing at least one non-structurally-terminating node.
+local unfueled_unbounded_marks(nodes: [RtFnNode], acc: TarjanAcc) -> [int] {
   n = nodes.len;
-  is_unb = loop i {
-    initial .m = for _ in 0..<n { 0 };
+  zeros = for _ in 0..<n { 0 };
+  is_nf = loop i {
+    initial .m = zeros;
     while i < acc.comp_nodes.len;
     u = acc.comp_nodes[i] else #outOfBounds -> 0;
     match nodes[u] {
       #outOfBounds -> {
         break;
       },
-      f -> if !f.has_structural_termination && f.fuel_bound == 0 {
+      f -> if f.fuel_bound == 0 {
         m' = set_int(m, u, 1);
       },
     };
   }.m;
-  indeg0 = loop i {
-    initial .id = for _ in 0..<n { 0 };
+  nf = loop i {
+    initial .a = empty_tarjan(n);
     while i < acc.comp_nodes.len;
     u = acc.comp_nodes[i] else #outOfBounds -> 0;
-    if (is_unb[u] else #outOfBounds -> 0) == 1 {
-      cu = acc.comp_of[u] else #outOfBounds -> -1;
+    if (is_nf[u] else #outOfBounds -> 0) == 1 && (a.disc[u] else #outOfBounds -> 0) == 0 {
+      a' = tarjan_dfs_visit(nodes, a, u, false, is_nf);
+    };
+  }.a;
+  n_scc = nf.comp_offs.len - 1;
+  loop cid {
+    initial .marks = zeros;
+    while cid < n_scc;
+    lo = nf.comp_offs[cid] else #outOfBounds -> 0;
+    hi = nf.comp_offs[cid + 1] else #outOfBounds -> lo;
+    chk = loop k {
+      initial .self_e = false;
+      initial .bad_u = -1;
+      while k < hi - lo;
+      u = nf.comp_nodes[lo + k] else #outOfBounds -> 0;
       match nodes[u] {
         #outOfBounds -> {
           break;
         },
         f -> {
-          id' = loop ci {
-            initial .d = id;
-            while ci < f.callees.len;
-            v = f.callees[ci] else #outOfBounds -> -1;
-            if in_same_unb_scc(acc, is_unb, cu, v, n) {
-              d' = set_int(d, v, (d[v] else #outOfBounds -> 0) + 1);
+          if !f.has_structural_termination && bad_u < 0 {
+            bad_u' = u;
+          };
+          self_e' = loop ci {
+            initial .se = self_e;
+            while ci < f.callees.len && !se;
+            if (f.callees[ci] else #outOfBounds -> -1) == u {
+              se' = true;
             };
-          }.d;
+          }.se;
         },
       };
     };
-  }.id;
-  q0 = loop i {
-    initial .q: [int] = [];
-    while i < acc.comp_nodes.len;
-    u = acc.comp_nodes[i] else #outOfBounds -> 0;
-    if (is_unb[u] else #outOfBounds -> 0) == 1 && (indeg0[u] else #outOfBounds -> 0) == 0 {
-      q' = q.push(u);
+    if (hi - lo > 1 || chk.self_e) && chk.bad_u >= 0 {
+      marks' = set_int(marks, chk.bad_u, 1);
     };
-  }.q;
-  loop {
-    initial q = q0;
-    initial .id = indeg0;
-    initial head = 0;
-    while head < q.len;
-    u = q[head] else #outOfBounds -> 0;
-    head' = head + 1;
-    cu = acc.comp_of[u] else #outOfBounds -> -1;
-    match nodes[u] {
-      #outOfBounds -> {
-        break;
-      },
-      f -> {
-        st = loop ci {
-          initial .qq = q;
-          initial .dd = id;
-          while ci < f.callees.len;
-          v = f.callees[ci] else #outOfBounds -> -1;
-          if in_same_unb_scc(acc, is_unb, cu, v, n) {
-            nv = (dd[v] else #outOfBounds -> 0) - 1;
-            dd' = set_int(dd, v, nv);
-            if nv == 0 {
-              qq' = qq.push(v);
-            };
-          };
-        };
-        q' = st.qq;
-        id' = st.dd;
-      },
-    };
-  }.id
+  }.marks
 }
 
 /// Audits cycle boundedness and computes exact SCC-scaled instruction tallies in reverse topological order.
@@ -351,7 +352,7 @@ local tally_scc_insns_and_cycles(nodes: [RtFnNode], acc: TarjanAcc, entry_id: in
 ) {
   n_scc = acc.comp_offs.len - 1;
   n = nodes.len;
-  unb_ind = unfueled_cycle_indegs(nodes, acc);
+  unb_ind = unfueled_unbounded_marks(nodes, acc);
   st = loop cid {
     initial .ctally = for _ in 0..<n_scc { 0 };
     initial .viols = acc.violations;

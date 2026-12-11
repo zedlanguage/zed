@@ -1,6 +1,6 @@
 //! Compact Compressed-Sparse-Row (CSR) weighted graph builder and edge-list / adjacency-list parsers.
 //!
-//! Builds CSR adjacency structures in strictly `$O(V + E)` counting-sort prefix sums, supporting both
+//! Builds CSR adjacency structures in strictly `$O(V + E)$` counting-sort prefix sums, supporting both
 //! directed and undirected weighted graphs with fail-closed validation (`#graphError(Utf8String)`).
 
 import util.{
@@ -44,7 +44,7 @@ struct CsrGraph {
   raw_w: [f64],
 }
 
-/// Builds a compact [CsrGraph] from parallel edge arrays in `$O(V + E)` time.
+/// Builds a compact [CsrGraph] from parallel edge arrays in `$O(V + E)$` time.
 ///
 /// ## Params
 /// - [n_verts]: Vertex count (`>= 0`).
@@ -219,7 +219,9 @@ parse_edge_list(src: Utf8String, directed: bool) -> CsrGraph | #graphError(Utf8S
       while i < lines.len && err.byte_len == 0;
       ln = get_str(lines, i, "");
       match check_v_header(ln) {
-        #header(nv) -> {
+        #header(nv) -> if decl_v >= 0 {
+          err' = "duplicate `V=<n>` header";
+        } else {
           decl_v' = nv;
         },
         #badHeader -> {
@@ -331,7 +333,9 @@ parse_adj_list(src: Utf8String, directed: bool) -> CsrGraph | #graphError(Utf8St
       while i < lines.len && err.byte_len == 0;
       ln = get_str(lines, i, "");
       match check_v_header(ln) {
-        #header(nv) -> {
+        #header(nv) -> if acc.decl_v >= 0 {
+          err' = "duplicate `V=<n>` header";
+        } else {
           acc' = acc with { decl_v = nv };
         },
         #badHeader -> {

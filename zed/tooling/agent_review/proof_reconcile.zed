@@ -2,7 +2,7 @@
 //! (`zed/tooling/agent_review/proof_reconcile.zed`, `PortCaps = []`).
 //!
 //! Reconciles compile-time safety obligations against emitted binary runtime checks in strictly
-//! `$O((O + E) \log(O + E))` time via index merge sort and linear two-pointer matching:
+//! `$O((O + E) \log(O + E))$` time via index merge sort and linear two-pointer matching:
 //! - Emits `E_CLAIMED_CHECK_MISSING` whenever a check was claimed elided without a verified proof or an
 //!   unproved obligation has no emitted runtime trap in the binary.
 //! - Emits `W_UNACCOUNTED_CHECK` whenever the binary retains an orphan or redundant trap. Also generates
@@ -96,7 +96,7 @@ struct ParamDomainSpec {
   union_variants: [Utf8String],
 }
 
-/// Sorts [obs] by `(site_id, fn_name, kind)` in `$O(O \log O)` via [sort_util.sort_indices_by_site_triple].
+/// Sorts [obs] by `(site_id, fn_name, kind)` in `$O(O \log O)$` via [sort_util.sort_indices_by_site_triple].
 ///
 /// ## Params
 /// - [obs]: Unsorted [CheckObligation] array.
@@ -136,7 +136,7 @@ local sort_obligations(obs: [CheckObligation]) -> [CheckObligation] {
   }.out
 }
 
-/// Sorts [checks] by `(site_id, fn_name, kind)` in `$O(E \log E)` time.
+/// Sorts [checks] by `(site_id, fn_name, kind)` in `$O(E \log E)$` time.
 ///
 /// ## Params
 /// - [checks]: Unsorted [EmittedCheck] array.
@@ -296,7 +296,7 @@ local orphan_issue(em: EmittedCheck) -> ReconcileIssue = ReconcileIssue(
   detail: "orphan runtime trap " ++ em.trap_opcode ++ " with no obligation",
 );
 
-/// Runs the sorted two-pointer merge scan matching [obs] against [ems] in `$O(O + E)` time.
+/// Runs the sorted two-pointer merge scan matching [obs] against [ems] in `$O(O + E)$` time.
 ///
 /// ## Params
 /// - [obs]: Sorted [CheckObligation] list.
@@ -375,7 +375,7 @@ local merge_reconcile_sorted(obs: [CheckObligation], ems: [EmittedCheck]) = loop
   };
 };
 
-/// Reconciles all compile-time [obligations] against [emitted_checks] in `$O((O + E) \log(O + E))`.
+/// Reconciles all compile-time [obligations] against [emitted_checks] in `$O((O + E) \log(O + E))$`.
 ///
 /// ## Params
 /// - [obligations]: Compile-time safety check obligations.

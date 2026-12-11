@@ -277,9 +277,27 @@ fn agent_review_hygiene_manifest_canon_fmt_and_doc_links() -> TestRes {
         let src = fs::read_to_string(&abs)?;
         let loc = src.lines().count();
         assert!(loc <= 500, "{rel} exceeds 500 LOC ({loc})");
+        let (mut in_fn, mut fstart) = (false, 0usize);
         for (ln, line) in src.lines().enumerate() {
             let cols = line.chars().count();
             assert!(cols <= 110, "{rel}:{} exceeds 110 cols ({cols})", ln + 1);
+            let skip = [
+                " ",
+                "/",
+                "import ",
+                "struct ",
+                "local struct ",
+                "type ",
+                "local type ",
+            ]
+            .iter()
+            .any(|p| line.starts_with(p));
+            if !skip && line.contains('(') && !line.ends_with(';') && !line.ends_with('}') {
+                (in_fn, fstart) = (true, ln + 1);
+            } else if in_fn && (line == "}" || line == "};") {
+                assert!((ln + 1) - fstart < 80, "{rel}:{fstart} fn > 80 LOC");
+                in_fn = false;
+            }
         }
 
         let fid = FileId(idx as u32);
@@ -305,13 +323,13 @@ fn agent_review_hygiene_manifest_canon_fmt_and_doc_links() -> TestRes {
             fmt1.formatted, fmt2.formatted,
             "{rel} format not idempotent"
         );
-
-        let mut i1 = Interner::new();
+        let (mut i1, mut i2) = (Interner::new(), Interner::new());
         let p1 = parse_module_with_mode(fid, &src, &mut i1, SyntaxMode::DotAssign);
-        assert!(p1.errors.is_empty(), "{rel} parse1: {:?}", p1.errors);
-        let mut i2 = Interner::new();
         let p2 = parse_module_with_mode(fid, &fmt1.formatted, &mut i2, SyntaxMode::DotAssign);
-        assert!(p2.errors.is_empty(), "{rel} parse2: {:?}", p2.errors);
+        assert!(
+            p1.errors.is_empty() && p2.errors.is_empty(),
+            "{rel} parse err"
+        );
         check_modules_structurally_equal_with_mode(
             &p1.arena,
             &i1,
@@ -320,19 +338,17 @@ fn agent_review_hygiene_manifest_canon_fmt_and_doc_links() -> TestRes {
             &i2,
             &p2.top_decls,
             SyntaxMode::DotAssign,
-        )
-        .map_err(|e| format!("{rel} AST mismatch after fmt: {e}"))?;
-
+        )?;
         let cw = compile_workspace_file(&abs, dot_pkg_cfg())?;
         assert!(
             !cw.has_errors() && cw.diagnostics.warning_count() == 0,
-            "{rel} check errors/warnings:\n{}",
+            "{rel}:\n{}",
             cw.render_diagnostics(DiagFormat::Plain)
         );
     }
     assert!(
         fmt_drifts.is_empty(),
-        "DotAssign canonical format drift in {} file(s):\n{}",
+        "DotAssign drift in {} file(s):\n{}",
         fmt_drifts.len(),
         fmt_drifts.join("\n")
     );
@@ -496,27 +512,23 @@ import spec_and_diff.{
   DryRunStep, FnSpec, ModuleSpec, RunObservation, diff_authority, relate_runs,
   render_dry_run_plan_json, render_module_spec_json,
 };
-mk_old_spec() -> ModuleSpec = ModuleSpec(module_name: "svc.ledger", version: "1.0.0", functions: [
-  FnSpec(name: "read_balance", signature: "(id: int) -> int", capabilities: ["fs.read", "fs.write"],
-    effects: ["readsExternal"], contracts: ["@ensure(result >= 0)"], foreign_calls: [],
-    assumptions: [], bug_markers: [], idempotent_write: true),
-]);
+mk_fn(n: Utf8String, caps: [Utf8String], effs: [Utf8String], idemp: bool) -> FnSpec = FnSpec(
+  name: n, signature: "(id: int) -> int", capabilities: caps, effects: effs,
+  contracts: ["@ensure(result >= 0)"], foreign_calls: [], assumptions: [], bug_markers: [],
+  idempotent_write: idemp,
+);
+mk_old_spec() -> ModuleSpec = ModuleSpec(module_name: "svc.ledger", version: "1.0.0",
+  functions: [mk_fn("read_balance", ["fs.read", "fs.write"], ["readsExternal"], true)]);
 mk_escalated_spec() -> ModuleSpec = ModuleSpec(module_name: "svc.ledger", version: "1.1.0", functions: [
   FnSpec(name: "read_balance", signature: "(id: int) -> int",
     capabilities: ["fs.read", "fs.write", "net.send"], effects: ["readsExternal", "writesExternal"],
     contracts: ["@ensure(result >= 0)"], foreign_calls: ["libc.send"],
     assumptions: ["assume_non_null"], bug_markers: ["#bug:legacy_parse"], idempotent_write: false),
 ]);
-mk_renamed_spec() -> ModuleSpec = ModuleSpec(module_name: "svc.ledger", version: "1.0.1", functions: [
-  FnSpec(name: "fetch_balance_v2", signature: "(id: int) -> int", capabilities: ["fs.write", "fs.read"],
-    effects: ["readsExternal"], contracts: ["@ensure(result >= 0)"], foreign_calls: [],
-    assumptions: [], bug_markers: [], idempotent_write: true),
-]);
-mk_narrowed_spec() -> ModuleSpec = ModuleSpec(module_name: "svc.ledger", version: "1.0.2", functions: [
-  FnSpec(name: "read_balance", signature: "(id: int) -> int", capabilities: ["fs.read"],
-    effects: ["readsExternal"], contracts: ["@ensure(result >= 0)"], foreign_calls: [],
-    assumptions: [], bug_markers: [], idempotent_write: true),
-]);
+mk_renamed_spec() -> ModuleSpec = ModuleSpec(module_name: "svc.ledger", version: "1.0.1",
+  functions: [mk_fn("fetch_balance_v2", ["fs.write", "fs.read"], ["readsExternal"], true)]);
+mk_narrowed_spec() -> ModuleSpec = ModuleSpec(module_name: "svc.ledger", version: "1.0.2",
+  functions: [mk_fn("read_balance", ["fs.read"], ["readsExternal"], true)]);
 probe_spec_json() -> Utf8String = render_module_spec_json(mk_old_spec());
 probe_esc_json() -> Utf8String = diff_authority(mk_old_spec(), mk_escalated_spec()).json;
 probe_ren_json() -> Utf8String = diff_authority(mk_old_spec(), mk_renamed_spec()).json;
@@ -530,40 +542,30 @@ main() -> int {
   esc = diff_authority(old_s, mk_escalated_spec());
   ren = diff_authority(old_s, mk_renamed_spec());
   nar = diff_authority(old_s, mk_narrowed_spec());
-  // Adversarial: idempotent_write true->false regression must escalate; rename+effect narrowing != renamed_only.
-  idemp_drop = diff_authority(old_s, ModuleSpec(module_name: "svc.ledger", version: "1.0.3", functions: [
-    FnSpec(name: "read_balance", signature: "(id: int) -> int", capabilities: ["fs.read", "fs.write"],
-      effects: ["readsExternal"], contracts: ["@ensure(result >= 0)"], foreign_calls: [],
-      assumptions: [], bug_markers: [], idempotent_write: false),
-  ]));
-  ren_nar_eff = diff_authority(old_s, ModuleSpec(module_name: "svc.ledger", version: "1.0.4", functions: [
-    FnSpec(name: "renamed_fn", signature: "(id: int) -> int", capabilities: ["fs.read", "fs.write"],
-      effects: [], contracts: ["@ensure(result >= 0)"], foreign_calls: [],
-      assumptions: [], bug_markers: [], idempotent_write: true),
-  ]));
-  s0 = [DryRunStep(seq: 0, capability: "fs.read", target: "a", writes_external: false,
-    idempotent: true, detail: "get")];
-  s1 = [DryRunStep(seq: 0, capability: "fs.write", target: "b", writes_external: true,
-    idempotent: true, detail: "put")];
-  r_a = RunObservation(run_label: "r1", schedule_id: 1, secret_tag: 10, grants: ["fs.read"],
-    output_digest: "deadbeef", effect_plan: s0);
-  r_same = RunObservation(run_label: "r2", schedule_id: 2, secret_tag: 20,
-    grants: ["fs.read", "clock"], output_digest: "deadbeef", effect_plan: s0);
-  r_secret = RunObservation(run_label: "r3", schedule_id: 1, secret_tag: 99, grants: ["fs.read"],
-    output_digest: "cafebabe", effect_plan: s0);
-  r_sched = RunObservation(run_label: "r4", schedule_id: 7, secret_tag: 10, grants: ["fs.read"],
-    output_digest: "deadbeef", effect_plan: s1);
-  r_grant = RunObservation(run_label: "r5", schedule_id: 1, secret_tag: 10,
-    grants: ["fs.read", "net.send"], output_digest: "00112233", effect_plan: s0);
+  idemp_drop = diff_authority(old_s, ModuleSpec(module_name: "svc.ledger", version: "1.0.3",
+    functions: [mk_fn("read_balance", ["fs.read", "fs.write"], ["readsExternal"], false)]));
+  multi_old = ModuleSpec(module_name: "m", version: "1",
+    functions: [mk_fn("w", [], [], false), mk_fn("p", [], [], true)]);
+  multi_reg = diff_authority(multi_old, ModuleSpec(module_name: "m", version: "2",
+    functions: [mk_fn("w", [], [], true), mk_fn("p", [], [], false)]));
+  ren_nar_eff = diff_authority(old_s, ModuleSpec(module_name: "svc.ledger", version: "1.0.4",
+    functions: [mk_fn("renamed_fn", ["fs.read", "fs.write"], [], true)]));
+  s0 = [DryRunStep(seq: 0, capability: "fs.read", target: "a", writes_external: false, idempotent: true, detail: "get")];
+  s1 = [DryRunStep(seq: 0, capability: "fs.write", target: "b", writes_external: true, idempotent: true, detail: "put")];
+  r_a = RunObservation(run_label: "r1", schedule_id: 1, secret_tag: 10, grants: ["fs.read"], output_digest: "deadbeef", effect_plan: s0);
+  r_same = RunObservation(run_label: "r2", schedule_id: 2, secret_tag: 20, grants: ["fs.read", "clock"], output_digest: "deadbeef", effect_plan: s0);
+  r_secret = RunObservation(run_label: "r3", schedule_id: 1, secret_tag: 99, grants: ["fs.read"], output_digest: "cafebabe", effect_plan: s0);
+  r_sched = RunObservation(run_label: "r4", schedule_id: 7, secret_tag: 10, grants: ["fs.read"], output_digest: "deadbeef", effect_plan: s1);
+  r_grant = RunObservation(run_label: "r5", schedule_id: 1, secret_tag: 10, grants: ["fs.read", "net.send"], output_digest: "00112233", effect_plan: s0);
   rel_ok = relate_runs(r_a, r_same);
   rel_sec = relate_runs(r_a, r_secret);
   rel_sch = relate_runs(r_a, r_sched);
   rel_gr = relate_runs(r_a, r_grant);
-  ok1 = esc.capability_escalation && esc.widened_capabilities.len == 1
-    && esc.widened_effects.len == 1 && esc.added_foreign.len == 1
-    && esc.added_assume.len == 1 && esc.added_bug.len == 1;
+  ok1 = esc.capability_escalation && esc.widened_capabilities.len == 1 && esc.widened_effects.len == 1
+    && esc.added_foreign.len == 1 && esc.added_assume.len == 1 && esc.added_bug.len == 1;
   ok2 = !ren.capability_escalation && ren.renamed_only && !nar.capability_escalation
-    && nar.narrowed_capabilities.len == 1 && idemp_drop.capability_escalation && !ren_nar_eff.renamed_only;
+    && nar.narrowed_capabilities.len == 1 && idemp_drop.capability_escalation
+    && multi_reg.capability_escalation && !ren_nar_eff.renamed_only;
   ok3 = rel_ok.schedule_invariant && rel_ok.secret_invariant && rel_ok.grant_invariant
     && !rel_sec.secret_invariant && !rel_sch.schedule_invariant && !rel_gr.grant_invariant;
   if ok1 && ok2 && ok3 then 103 else 0
@@ -772,6 +774,11 @@ main() -> int {
   h_dup = evaluate_hostile_profiles("spoof", for _ in 0..<6 {
     HostileOutcome(profile_id: 0, passed: true, stub_only_pass: false, detail: "dup")
   });
+  h_conf = evaluate_hostile_profiles("conf", [
+    HostileOutcome(profile_id: 0, passed: true, stub_only_pass: false, detail: "p"),
+    HostileOutcome(profile_id: 0, passed: false, stub_only_pass: false, detail: "f"),
+    HostileOutcome(profile_id: 0, passed: false, stub_only_pass: false, detail: "f2"),
+  ]);
   f_full = explore_fault_all([
     FaultSite(site_id: 0, label: "s0", atoms: ["#ok", "#ioError"]),
     FaultSite(site_id: 1, label: "s1", atoms: ["#ok", "#timeout"]),
@@ -787,8 +794,9 @@ main() -> int {
   ok_v = v_bad.vacuous && v_bad.unsat_var == 0 && v_disj.vacuous && !v_sat.vacuous
     && (v_sat.witness[0] else #outOfBounds -> -1) == 3 && !v_big.vacuous
     && (v_big.witness[0] else #outOfBounds -> 0) == 9223372036854775807 && v_oob.vacuous;
-  ok_h = h_univ.universal && h_univ.passed_count == 6 && !h_stub.universal
-    && h_stub.failed_count == 2 && !h_dup.universal;
+  ok_h = h_univ.universal && h_univ.passed_count == 6 && !h_stub.universal && h_stub.failed_count == 2
+    && !h_dup.universal && h_dup.passed_count == 1 && !h_conf.universal && h_conf.passed_count == 0
+    && h_conf.failed_count == 1 && h_conf.failing_profiles.len == 1;
   ok_f = f_full.total_combinations == 8 && f_full.explored_count == 8 && !f_full.truncated_by_budget
     && f_cap.total_combinations == 16 && f_cap.explored_count == 6 && f_cap.truncated_by_budget
     && f_empty.total_combinations == 1 && f_empty.explored_count == 1;
@@ -823,16 +831,14 @@ main() -> int {
 fn realtime_check_profile_violations_budget_and_4way_parity() -> TestRes {
     let driver = r##"
 import realtime_check.{RtFnNode, check_realtime_graph};
+mk_rt(id: int[0..], nm: Utf8String, st: bool, fuel: int[0..], ins: int[0..], cs: [int]) -> RtFnNode =
+  RtFnNode(id:, name: nm, is_realtime: true, is_preallocated: true, allocates_heap: false,
+    has_blocking_io: false, has_external_io: false, has_structural_termination: st,
+    fuel_bound: fuel, own_insns: ins, callees: cs);
 mk_clean_rt_graph() -> [RtFnNode] = [
-  RtFnNode(id: 0, name: "ctrl_loop", is_realtime: true, is_preallocated: true, allocates_heap: true,
-    has_blocking_io: false, has_external_io: false, has_structural_termination: false,
-    fuel_bound: 0, own_insns: 20, callees: [1, 2]),
-  RtFnNode(id: 1, name: "filter_step", is_realtime: true, is_preallocated: true, allocates_heap: false,
-    has_blocking_io: false, has_external_io: false, has_structural_termination: false,
-    fuel_bound: 4, own_insns: 10, callees: [1]),
-  RtFnNode(id: 2, name: "clamp_pwm", is_realtime: true, is_preallocated: true, allocates_heap: false,
-    has_blocking_io: false, has_external_io: false, has_structural_termination: false,
-    fuel_bound: 0, own_insns: 15, callees: []),
+  mk_rt(0, "ctrl_loop", false, 0, 20, [1, 2]) with { allocates_heap = true },
+  mk_rt(1, "filter_step", false, 4, 10, [1]),
+  mk_rt(2, "clamp_pwm", false, 0, 15, []),
 ];
 mk_bad_rt_graph() -> [RtFnNode] = [
   RtFnNode(id: 0, name: "bad_entry", is_realtime: true, is_preallocated: false, allocates_heap: true,
@@ -848,30 +854,17 @@ main() -> int {
   over = check_realtime_graph(mk_clean_rt_graph(), 0, 50);
   bad = check_realtime_graph(mk_bad_rt_graph(), 0, 100);
   inv = check_realtime_graph(mk_clean_rt_graph(), -1, 100);
-  struct_term = check_realtime_graph([
-    RtFnNode(id: 0, name: "struct_rec", is_realtime: true, is_preallocated: true,
-      allocates_heap: false, has_blocking_io: false, has_external_io: false,
-      has_structural_termination: true, fuel_bound: 0, own_insns: 12, callees: [0]),
-  ], 0, 20);
-  // Adversarial: mutual recursion 0(100,fuel=0)<->1(10,fuel=4) must cost >= 440; OOB callee rejected.
-  mut_ok = check_realtime_graph([
-    RtFnNode(id: 0, name: "a", is_realtime: true, is_preallocated: true, allocates_heap: false,
-      has_blocking_io: false, has_external_io: false, has_structural_termination: false,
-      fuel_bound: 0, own_insns: 100, callees: [1]),
-    RtFnNode(id: 1, name: "b", is_realtime: true, is_preallocated: true, allocates_heap: false,
-      has_blocking_io: false, has_external_io: false, has_structural_termination: false,
-      fuel_bound: 4, own_insns: 10, callees: [0]),
-  ], 0, 200);
-  unres = check_realtime_graph([
-    RtFnNode(id: 0, name: "a", is_realtime: true, is_preallocated: true, allocates_heap: false,
-      has_blocking_io: false, has_external_io: false, has_structural_termination: false,
-      fuel_bound: 0, own_insns: 10, callees: [99]),
-  ], 0, 200);
-  // total_insns = 20 + (10 * 4) + 15 = 75
+  struct_term = check_realtime_graph([mk_rt(0, "struct_rec", true, 0, 12, [0])], 0, 20);
+  mut_ok = check_realtime_graph([mk_rt(0, "a", false, 0, 100, [1]), mk_rt(1, "b", false, 4, 10, [0])], 0, 200);
+  unres = check_realtime_graph([mk_rt(0, "a", false, 0, 10, [99])], 0, 200);
+  // Round-8 regression: mixed SCC `0(fuel=10)->1(struct)->2(unstruct)->1,0` has unbounded `1<->2` sub-cycle,
+  // while `0(fuel=10)->1(struct)->2(struct)->1,0` is sound.
+  mix_bad = check_realtime_graph([mk_rt(0, "a", false, 10, 5, [1]), mk_rt(1, "b", true, 0, 5, [2]), mk_rt(2, "c", false, 0, 5, [1, 0])], 0, 500);
+  mix_ok = check_realtime_graph([mk_rt(0, "a", false, 10, 5, [1]), mk_rt(1, "b", true, 0, 5, [2]), mk_rt(2, "c", true, 0, 5, [1, 0])], 0, 500);
   ok1 = clean.ok && clean.total_insns == 75 && clean.reachable_count == 3
-    && !clean.exceeded_insn_budget && struct_term.ok && struct_term.total_insns == 12;
+    && !clean.exceeded_insn_budget && struct_term.ok && struct_term.total_insns == 12 && mix_ok.ok;
   ok2 = !over.ok && over.exceeded_insn_budget && over.total_insns == 75
-    && !mut_ok.ok && mut_ok.total_insns >= 440 && mut_ok.exceeded_insn_budget && !unres.ok;
+    && !mut_ok.ok && mut_ok.total_insns >= 440 && mut_ok.exceeded_insn_budget && !unres.ok && !mix_bad.ok;
   ok3 = !bad.ok && bad.exceeded_insn_budget && bad.violations.len == 5;
   ok4 = !inv.ok && inv.violations.len == 1;
   if ok1 && ok2 && ok3 && ok4 then 107 else 0
@@ -949,13 +942,20 @@ main() -> int {
   r2 = compute_merkle_root(k32, [l0, l1]);
   r1_of_r2 = compute_merkle_root(k32, [r2]);
   bad_klen = verify_chain(finalize_bundle(new_replay_builder([1, 2, 3])));
+  bad_u8_k = verify_chain(bun with { key32 = for i in 0..<32 { (i * 7 + 13) mod 256 + (if i == 0 then 256 else 0) } });
+  ev2_bad = match bun.events[2] {
+    #outOfBounds -> bun,
+    r -> bun with { events = bun.events.set(2, r with { event = r.event with { inputs_payload = [259, 4, 5, 6] } }) else #outOfBounds -> [] },
+  };
+  v_u8_p = verify_chain(ev2_bad);
   min_dec = int_to_dec(-9223372036854775807 - 1) == "-9223372036854775808";
   ok1 = v_ok.ok && v_ok.verified_count == 5 && v_ok.tampered_index == -1;
   ok2 = !v_t0.ok && v_t0.tampered_index == 0 && !v_t2.ok && v_t2.tampered_index == 2
-    && !v_t3.ok && v_t3.tampered_index == 3 && !v_t4.ok && v_t4.tampered_index == 4;
+    && !v_t3.ok && v_t3.tampered_index == 3 && !v_t4.ok && v_t4.tampered_index == 4
+    && !v_u8_p.ok && v_u8_p.tampered_index == 2;
   ok3 = !bad_magic.ok && !unfin.ok && !bad_root.ok && !wrong_key.ok && wrong_key.tampered_index == 0
     && v_emp.ok && v_emp.verified_count == 0 && r3 != r4 && r1_dom != r1_raw
-    && b3_digest_hex(r1_of_r2) != b3_digest_hex(r2) && !bad_klen.ok && min_dec;
+    && b3_digest_hex(r1_of_r2) != b3_digest_hex(r2) && !bad_klen.ok && !bad_u8_k.ok && min_dec;
   if ok1 && ok2 && ok3 then 108 else 0
 }
 "##;

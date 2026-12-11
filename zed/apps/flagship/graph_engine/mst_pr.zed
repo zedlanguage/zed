@@ -51,7 +51,7 @@ local edge_leq(g: CsrGraph, ea: int, eb: int) -> bool {
   }
 }
 
-/// Iteratively sorts edge indices `0..<E` in `$O(E \log E)` worst-case time via bottom-up merge sort.
+/// Iteratively sorts edge indices `0..<E` in `$O(E \log E)$` worst-case time via bottom-up merge sort.
 ///
 /// ## Params
 /// - [g]: Graph whose input edges are sorted.

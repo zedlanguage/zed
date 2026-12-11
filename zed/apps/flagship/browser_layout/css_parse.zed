@@ -12,7 +12,7 @@ import util.{b_get, b_str, find_byte, is_name_byte, parse_px_int, scan_name_end,
 /// - [errors]: Count of malformed or unknown declarations recovered.
 struct DeclBlock { props: [int], errors: int }
 
-/// Bucket-indexed flat CSS stylesheet (`$O(1)` bucket lookup by `#id`, `.class`, or `tag`).
+/// Bucket-indexed flat CSS stylesheet (`$O(1)$` bucket lookup by `#id`, `.class`, or `tag`).
 ///
 /// ## Fields
 /// - [sel_tag]: Selector tag component per rule (`""` if absent).
@@ -232,7 +232,7 @@ local push_css_rule(
   )
 }
 
-/// Strips `/* ... */` block comments from CSS source [src] in a single UTF-8-safe `$O(N)` pass.
+/// Strips `/* ... */` block comments from CSS source [src] in a single flat UTF-8-safe `$O(N)$` pass.
 ///
 /// ## Params
 /// - [src]: Raw CSS stylesheet text.
@@ -244,43 +244,27 @@ local strip_css_comments(src: Utf8String) -> (Utf8String, int) {
   n = bs.len;
   st = loop {
     initial p = 0;
-    initial seg_start = 0;
+    initial .seg = 0;
+    initial .in_cm = false;
     initial .out = "";
-    initial .errs = 0;
     while p < n;
-    if p + 1 < n && b_get(bs, p) == 47 && b_get(bs, p + 1) == 42 {
-      chunk = b_str(bs, seg_start, p);
-      end_c = loop {
-        initial .k = p + 2;
-        initial .closed = false;
-        while k + 1 < n && !closed;
-        if b_get(bs, k) == 42 && b_get(bs, k + 1) == 47 {
-          closed' = true;
-          k' = k + 2;
-        } else {
-          k' = k + 1;
-        };
-      };
-      out' = out ++ chunk ++ " ";
-      if !end_c.closed {
-        errs' = errs + 1;
-        p' = n;
-        seg_start' = n;
-      } else {
-        p' = end_c.k;
-        seg_start' = end_c.k;
-      };
-    } else if p + 1 == n {
-      out' = out ++ b_str(bs, seg_start, n);
-      p' = n;
+    b = b_get(bs, p);
+    if !in_cm && b == 47 && p + 1 < n && b_get(bs, p + 1) == 42 {
+      out' = out ++ b_str(bs, seg, p) ++ " ";
+      in_cm' = true;
+      p' = p + 2;
+    } else if in_cm && b == 42 && p + 1 < n && b_get(bs, p + 1) == 47 {
+      in_cm' = false;
+      seg' = p + 2;
+      p' = p + 2;
     } else {
       p' = p + 1;
     };
   };
-  (st.out, st.errs)
+  if st.in_cm then (st.out, 1) else (st.out ++ b_str(bs, st.seg, n), 0)
 }
 
-/// Parses a CSS stylesheet [src] into a bucket-indexed [Stylesheet] in `$O(N)` time.
+/// Parses a CSS stylesheet [src] into a bucket-indexed [Stylesheet] in `$O(N)$` time.
 ///
 /// ## Params
 /// - [src]: Raw CSS stylesheet text.

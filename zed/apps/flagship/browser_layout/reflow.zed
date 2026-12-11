@@ -1,7 +1,7 @@
 //! Incremental dirty-subtree reflow engine with narrow-waist early cutoff.
 //!
 //! Mutating a leaf node's text or inline style recomputes only its affected ancestor/sibling cone in
-//! `$O(\text{depth})$` (or `$O(1)` when a fixed-size container absorbs the change) while producing geometry
+//! `$O(\text{depth})$` (or `$O(1)$` when a fixed-size container absorbs the change) while producing geometry
 //! bit-identical to full batch layout, including hidden-ancestor mutations and multi-level unhiding.
 
 import css_cascade.{compute_node_style, style_get, style_set_node};
@@ -97,7 +97,7 @@ local measure_shown_subtree(dom: DomTree, styles: [int], state: LayoutState, nod
 /// Top-down dirty-cone repositioning from [root_u] in `$O(\text{cone})$` without scanning [chain].
 ///
 /// Encodes per-node traversal state in a single parallel tag `q_tag`: `>= 0` is the node's index in [chain]
-/// (giving `$O(1)` lookup of the sole dirty child `chain[ci - 1]`), `-1` is a moved non-chain container, and
+/// (giving `$O(1)$` lookup of the sole dirty child `chain[ci - 1]`), `-1` is a moved non-chain container, and
 /// `-2` forces repositioning of the entire visible subtree (used when unhiding multi-level subtrees).
 ///
 /// ## Params
@@ -166,7 +166,16 @@ local reposition_dirty_cone(
   (st.xs, st.ys, st.touched)
 }
 
-/// Propagates size/position changes upward from [start_u] with narrow-waist early cutoff.
+/// Packed dirty-cone propagation parameters keeping one shared compiled body across all reflow paths.
+local struct DirtyConeSpec {
+  start_u: int,
+  parent_dirty: bool,
+  self_children_dirty: bool,
+  extra_work: int,
+  force_sub: int,
+}
+
+/// Propagates size/position changes upward from `spec.start_u` with narrow-waist early cutoff.
 ///
 /// ## Params
 /// - [state]: Incoming layout state.
@@ -176,11 +185,7 @@ local reposition_dirty_cone(
 /// - [ys0]: Incoming Y coordinates.
 /// - [ws0]: Incoming widths.
 /// - [hs0]: Incoming heights.
-/// - [start_u]: Mutated node index.
-/// - [parent_dirty]: `true` when [start_u]'s margin or visibility changed (parent must reposition).
-/// - [self_children_dirty]: `true` when [start_u]'s own children must be repositioned.
-/// - [extra_work]: Additional nodes touched by hiding/showing a subtree.
-/// - [force_sub]: Node index whose entire visible subtree must be repositioned (`-1` if none).
+/// - [spec]: Packed [DirtyConeSpec] flags and node targets.
 ///
 /// ## Returns
 /// Updated [LayoutState] bit-identical to `layout_full(dom, state.sheet, state.viewport_w)`.
@@ -192,27 +197,24 @@ local propagate_dirty_cone(
   ys0: [int],
   ws0: [int],
   hs0: [int],
-  start_u: int,
-  parent_dirty: bool,
-  self_children_dirty: bool,
-  extra_work: int,
-  force_sub: int,
+  spec: DirtyConeSpec,
 ) -> LayoutState {
+  start_u = spec.start_u;
   (w0, h0) = measure_node(dom, styles, ws0, hs0, state.viewport_w, start_u);
   same0 = w0 == get_int(ws0, start_u, 0) && h0 == get_int(hs0, start_u, 0);
-  if same0 && !parent_dirty && !self_children_dirty && extra_work == 0 {
+  if same0 && !spec.parent_dirty && !spec.self_children_dirty && spec.extra_work == 0 {
     state with { dom = dom, styles = styles, recomputed = 1, early_cutoffs = state.early_cutoffs + 1 }
   } else {
     ws1 = set_int(ws0, start_u, w0);
     hs1 = set_int(hs0, start_u, h0);
-    need_up = !same0 || parent_dirty;
+    need_up = !same0 || spec.parent_dirty;
     up = loop {
       initial cur = if need_up then get_int(dom.parent, start_u, -1) else -1;
       initial .ws = ws1;
       initial .hs = hs1;
       initial .dirty_root = start_u;
       initial .chain: [int] = [start_u];
-      initial .steps = 1 + extra_work;
+      initial .steps = 1 + spec.extra_work;
       initial .cut = if !need_up then 1 else 0;
       while cur >= 0;
       (nw, nh) = measure_node(dom, styles, ws, hs, state.viewport_w, cur);
@@ -234,7 +236,7 @@ local propagate_dirty_cone(
       up.hs,
       up.dirty_root,
       up.chain,
-      force_sub,
+      spec.force_sub,
     );
     state with {
       dom = dom,
@@ -277,41 +279,46 @@ reflow_inline_style(state: LayoutState, node_id: int, new_inline_style: Utf8Stri
         || style_get(state.styles, node_id, 5) != get_int(ns, 5, 0)
         || style_get(state.styles, node_id, 6) != get_int(ns, 6, 0)
         || old_disp != new_disp;
-      if hid {
+      prep = if hid {
         (xs1, ys1, ws1, hs1, cnt) = zero_hidden_subtree(dom1, styles1, state, node_id);
-        propagate_dirty_cone(state, dom1, styles1, xs1, ys1, ws1, hs1, node_id, true, false, cnt, -1)
+        .xs = xs1;
+        .ys = ys1;
+        .ws = ws1;
+        .hs = hs1;
+        .spec = DirtyConeSpec(
+          start_u: node_id,
+          parent_dirty: true,
+          self_children_dirty: false,
+          extra_work: cnt,
+          force_sub: -1,
+        );
       } else if shown {
         (ws1, hs1, cnt) = measure_shown_subtree(dom1, styles1, state, node_id);
-        propagate_dirty_cone(
-          state,
-          dom1,
-          styles1,
-          state.xs,
-          state.ys,
-          ws1,
-          hs1,
-          node_id,
-          true,
-          true,
-          cnt,
-          node_id,
-        )
+        .xs = state.xs;
+        .ys = state.ys;
+        .ws = ws1;
+        .hs = hs1;
+        .spec = DirtyConeSpec(
+          start_u: node_id,
+          parent_dirty: true,
+          self_children_dirty: true,
+          extra_work: cnt,
+          force_sub: node_id,
+        );
       } else {
-        propagate_dirty_cone(
-          state,
-          dom1,
-          styles1,
-          state.xs,
-          state.ys,
-          state.ws,
-          state.hs,
-          node_id,
-          parent_dirty,
-          kids_dirty,
-          0,
-          -1,
-        )
-      }
+        .xs = state.xs;
+        .ys = state.ys;
+        .ws = state.ws;
+        .hs = state.hs;
+        .spec = DirtyConeSpec(
+          start_u: node_id,
+          parent_dirty:,
+          self_children_dirty: kids_dirty,
+          extra_work: 0,
+          force_sub: -1,
+        );
+      };
+      propagate_dirty_cone(state, dom1, styles1, prep.xs, prep.ys, prep.ws, prep.hs, prep.spec)
     }
   }
 }
@@ -337,20 +344,14 @@ reflow_text(state: LayoutState, node_id: int, new_text: Utf8String) -> LayoutSta
       if style_get(state.styles, target, 4) == 2 || has_hidden_ancestor(dom1, state.styles, target) {
         state with { dom = dom1, recomputed = 1, early_cutoffs = state.early_cutoffs + 1 }
       } else {
-        propagate_dirty_cone(
-          state,
-          dom1,
-          state.styles,
-          state.xs,
-          state.ys,
-          state.ws,
-          state.hs,
-          target,
-          false,
-          false,
-          0,
-          -1,
-        )
+        spec = DirtyConeSpec(
+          start_u: target,
+          parent_dirty: false,
+          self_children_dirty: false,
+          extra_work: 0,
+          force_sub: -1,
+        );
+        propagate_dirty_cone(state, dom1, state.styles, state.xs, state.ys, state.ws, state.hs, spec)
       }
     }
   }

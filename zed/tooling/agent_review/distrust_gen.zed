@@ -5,6 +5,50 @@ import codec.{int_to_dec, json_field_raw, json_field_str, json_int_array, json_s
 
 import sort_util.{canonical_str_set};
 
+/// Renders `--distrust` integer boundary probes for parameter [name] over `[lo, hi]`.
+local render_distrust_int(name: Utf8String, lo: int, hi: int) -> Utf8String {
+  lo_b = if lo <= hi then lo else hi;
+  hi_b = if lo <= hi then hi else lo;
+  mid = lo_b + (hi_b - lo_b) div 2;
+  in_dom = [lo_b, if lo_b < hi_b then lo_b + 1 else lo_b, mid, if hi_b > lo_b then hi_b - 1 else hi_b, hi_b];
+  edges = [lo_b - 1, hi_b + 1, 0, -1, 1];
+  "{"
+    ++ json_field_str("name", name)
+    ++ ","
+    ++ json_field_str("kind", "int")
+    ++ ","
+    ++ json_field_raw("in_domain", json_int_array(in_dom))
+    ++ ","
+    ++ json_field_raw("boundary_probes", json_int_array(edges))
+    ++ "}"
+}
+
+/// Renders `--distrust` slice boundary probes for parameter [name] up to [max_len].
+local render_distrust_slice(name: Utf8String, lo: int, hi: int, max_len: int[0..]) -> Utf8String {
+  lens = [
+    0,
+    if max_len >= 1 then 1 else 0,
+    if max_len >= 2 then 2 else max_len,
+    if max_len > 0 then max_len - 1 else 0,
+    max_len,
+  ];
+  samples = [
+    "[]",
+    "[" ++ int_to_dec(lo) ++ "]",
+    "[" ++ int_to_dec(hi) ++ "]",
+    "[" ++ int_to_dec(lo) ++ "," ++ int_to_dec(hi) ++ "]",
+  ];
+  "{"
+    ++ json_field_str("name", name)
+    ++ ","
+    ++ json_field_str("kind", "slice")
+    ++ ","
+    ++ json_field_raw("lengths", json_int_array(lens))
+    ++ ","
+    ++ json_field_raw("boundary_probes", json_str_array(samples))
+    ++ "}"
+}
+
 /// Renders adversarial `--distrust` boundary probes for a single parameter domain descriptor.
 ///
 /// `domain_kind`: `0 = int`, `1 = float`, `2 = slice`, `3 = union`.
@@ -27,28 +71,7 @@ render_distrust_param_fields(
   max_len: int[0..],
   union_variants: [Utf8String],
 ) -> Utf8String = match domain_kind {
-  0 -> {
-    lo_b = if lo <= hi then lo else hi;
-    hi_b = if lo <= hi then hi else lo;
-    mid = lo_b + (hi_b - lo_b) div 2;
-    in_dom = [
-      lo_b,
-      if lo_b < hi_b then lo_b + 1 else lo_b,
-      mid,
-      if hi_b > lo_b then hi_b - 1 else hi_b,
-      hi_b,
-    ];
-    edges = [lo_b - 1, hi_b + 1, 0, -1, 1];
-    "{"
-      ++ json_field_str("name", name)
-      ++ ","
-      ++ json_field_str("kind", "int")
-      ++ ","
-      ++ json_field_raw("in_domain", json_int_array(in_dom))
-      ++ ","
-      ++ json_field_raw("boundary_probes", json_int_array(edges))
-      ++ "}"
-  },
+  0 -> render_distrust_int(name, lo, hi),
   1 -> {
     floats = [
       "0.0",
@@ -71,30 +94,7 @@ render_distrust_param_fields(
       ++ json_field_raw("boundary_probes", json_str_array(floats))
       ++ "}"
   },
-  2 -> {
-    lens = [
-      0,
-      if max_len >= 1 then 1 else 0,
-      if max_len >= 2 then 2 else max_len,
-      if max_len > 0 then max_len - 1 else 0,
-      max_len,
-    ];
-    samples = [
-      "[]",
-      "[" ++ int_to_dec(lo) ++ "]",
-      "[" ++ int_to_dec(hi) ++ "]",
-      "[" ++ int_to_dec(lo) ++ "," ++ int_to_dec(hi) ++ "]",
-    ];
-    "{"
-      ++ json_field_str("name", name)
-      ++ ","
-      ++ json_field_str("kind", "slice")
-      ++ ","
-      ++ json_field_raw("lengths", json_int_array(lens))
-      ++ ","
-      ++ json_field_raw("boundary_probes", json_str_array(samples))
-      ++ "}"
-  },
+  2 -> render_distrust_slice(name, lo, hi, max_len),
   3 -> {
     base = union_variants.concat(["#outOfBounds", "#divByZero", "#notFound", "#empty"]);
     "{"

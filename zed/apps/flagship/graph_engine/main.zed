@@ -18,35 +18,40 @@ import util.{get_bool, get_f64, get_int, get_str, join_ints, parse_int_strict};
 /// ## Params
 /// - [g]: Weighted CSR graph.
 /// - [src]: Source vertex index.
-/// - [dst]: Destination vertex index (`-1` to omit single-target path line).
+/// - [dst]: Destination vertex index (`-1` when omitted via CLI; out-of-range explicit `dst` fails closed).
+/// - [has_dst]: `true` when [dst] was explicitly supplied on the CLI.
 ///
 /// ## Returns
 /// `#ok(report)` or `#err(msg)`.
-local format_dijkstra(g: CsrGraph, src: int, dst: int) -> #ok(Utf8String)
-  | #err(Utf8String) = match dijkstra_shortest_paths(g, src) {
-  #graphError(m) -> #err("dijkstra error: " ++ m ++ "\n"),
-  res -> {
-    dists = loop u {
-      initial .s = "";
-      while u < g.n_verts;
-      pre = if u > 0 then "," else "";
-      tok = if get_bool(res.reachable, u, false) then Utf8String(get_f64(res.dist, u, 0.0)) else "inf";
-      s' = s ++ pre ++ Utf8String(u) ++ ":" ++ tok;
-    }.s;
-    path_line = if dst >= 0 && dst < g.n_verts {
-      match reconstruct_path(res, dst) {
-        #unreachable -> "PATH dst=" ++ Utf8String(dst) ++ " dist=inf path=none\n",
-        p -> "PATH dst="
-          ++ Utf8String(dst)
-          ++ " dist="
-          ++ Utf8String(get_f64(res.dist, dst, 0.0))
-          ++ " path="
-          ++ join_ints(p, "->")
-          ++ "\n",
-      }
-    } else { "" };
-    #ok("DIJKSTRA src=" ++ Utf8String(src) ++ " dists=" ++ dists ++ "\n" ++ path_line)
-  },
+local format_dijkstra(g: CsrGraph, src: int, dst: int, has_dst: bool) -> #ok(Utf8String)
+  | #err(Utf8String) = if has_dst && (dst < 0 || dst >= g.n_verts) {
+  #err("dijkstra error: destination vertex out of range\n")
+} else {
+  match dijkstra_shortest_paths(g, src) {
+    #graphError(m) -> #err("dijkstra error: " ++ m ++ "\n"),
+    res -> {
+      dists = loop u {
+        initial .s = "";
+        while u < g.n_verts;
+        pre = if u > 0 then "," else "";
+        tok = if get_bool(res.reachable, u, false) then Utf8String(get_f64(res.dist, u, 0.0)) else "inf";
+        s' = s ++ pre ++ Utf8String(u) ++ ":" ++ tok;
+      }.s;
+      path_line = if has_dst {
+        match reconstruct_path(res, dst) {
+          #unreachable -> "PATH dst=" ++ Utf8String(dst) ++ " dist=inf path=none\n",
+          p -> "PATH dst="
+            ++ Utf8String(dst)
+            ++ " dist="
+            ++ Utf8String(get_f64(res.dist, dst, 0.0))
+            ++ " path="
+            ++ join_ints(p, "->")
+            ++ "\n",
+        }
+      } else { "" };
+      #ok("DIJKSTRA src=" ++ Utf8String(src) ++ " dists=" ++ dists ++ "\n" ++ path_line)
+    },
+  }
 };
 
 /// Formats Tarjan SCC decomposition of [g].
@@ -182,18 +187,21 @@ dispatch_cli(args: [Utf8String]) -> #ok(Utf8String) | #err(Utf8String) = if args
         #invalidArg -> #err("error: invalid src vertex argument\n"),
         src -> match opt_int_arg(args, 6, -1) {
           #invalidArg -> #err("error: invalid dst vertex argument\n"),
-          dst -> if algo == "dijkstra" { format_dijkstra(g, src, dst) } else if algo == "scc" {
-            #ok(format_scc(g))
-          } else if algo == "topo" { #ok(format_topo(g)) } else if algo == "mst" {
-            #ok(format_mst(g))
-          } else if algo == "pagerank" { #ok(format_pagerank(g)) } else if algo == "all" {
-            match format_dijkstra(g, src, dst) {
-              #err(m) -> #err(m),
-              #ok(d_out) -> #ok(
-                d_out ++ format_scc(g) ++ format_topo(g) ++ format_mst(g) ++ format_pagerank(g),
-              ),
-            }
-          } else { #err("error: unknown algorithm `" ++ algo ++ "`\n") },
+          dst -> {
+            has_dst = args.len > 6;
+            if algo == "dijkstra" { format_dijkstra(g, src, dst, has_dst) } else if algo == "scc" {
+              #ok(format_scc(g))
+            } else if algo == "topo" { #ok(format_topo(g)) } else if algo == "mst" {
+              #ok(format_mst(g))
+            } else if algo == "pagerank" { #ok(format_pagerank(g)) } else if algo == "all" {
+              match format_dijkstra(g, src, dst, has_dst) {
+                #err(m) -> #err(m),
+                #ok(d_out) -> #ok(
+                  d_out ++ format_scc(g) ++ format_topo(g) ++ format_mst(g) ++ format_pagerank(g),
+                ),
+              }
+            } else { #err("error: unknown algorithm `" ++ algo ++ "`\n") }
+          },
         },
       },
     }

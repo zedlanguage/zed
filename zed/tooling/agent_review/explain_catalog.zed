@@ -1,6 +1,6 @@
 //! Stable offline diagnostic catalog (`zed/tooling/agent_review/explain_catalog.zed`, `PortCaps = []`).
 //!
-//! Provides `$O(1)` zero-allocation diagnostic code lookup via precomputed 31-bit polynomial hashes and
+//! Provides `$O(1)$` zero-allocation diagnostic code lookup via precomputed 31-bit polynomial hashes and
 //! collision-proof RFC-8259 JSON rendering (`{code, category, summary, rationale, fix_plan, spec_ref}`)
 //! covering Zed's core capability, effect, verification, hole, real-time, and replay rules.
 
@@ -37,7 +37,7 @@ struct ExplainEntry {
 explain_catalog_count() -> int = 16;
 
 /// Maps a diagnostic [code] string to its 1-based catalog identifier (`1..=16`) or `0` if unknown, executing
-/// in strict `$O(1)` time with zero heap allocations.
+/// in strict `$O(1)$` time with zero heap allocations.
 ///
 /// Verifies both the 31-bit polynomial hash and exact byte length without constructing any string literals on
 /// the lookup path.
@@ -102,7 +102,7 @@ explain_category_tag_o1(id: int[0..=16]) -> int[0..=8] = match id {
   16 -> 8,
 };
 
-/// Performs a complete zero-allocation `$O(1)` lookup returning `id * 16 + category_tag` for [code].
+/// Performs a complete zero-allocation `$O(1)$` lookup returning `id * 16 + category_tag` for [code].
 ///
 /// ## Params
 /// - [code]: Pre-allocated diagnostic code string.
@@ -114,7 +114,7 @@ explain_code_probe_o1(code: Utf8String) -> int {
   id * 16 + explain_category_tag_o1(id)
 }
 
-/// Builds a dense size-[n] diagnostic ID lookup table for `$O(1)` zero-allocation table-lookup benchmarks.
+/// Builds a dense size-[n] diagnostic ID lookup table for `$O(1)$` zero-allocation table-lookup benchmarks.
 ///
 /// ## Params
 /// - [n]: Requested table size (clamped to `>= 16`).
@@ -126,7 +126,7 @@ build_explain_index_o1(n: int) -> [int] {
   for i in 0..<k { i mod 16 + 1 }
 }
 
-/// Zero-allocation `$O(1)` lookup of packed `(id * 16 + category_tag)` at slot [idx] in [table].
+/// Zero-allocation `$O(1)$` lookup of packed `(id * 16 + category_tag)` at slot [idx] in [table].
 ///
 /// ## Params
 /// - [table]: Prebuilt diagnostic ID table from [build_explain_index_o1].
@@ -366,7 +366,7 @@ local entry_hi(id: int[9..=16]) -> ExplainEntry = if id <= 12 then entry_q3(id) 
 /// Corresponding [ExplainEntry].
 explain_entry_by_id(id: int[1..=16]) -> ExplainEntry = if id <= 8 then entry_lo(id) else entry_hi(id);
 
-/// Looks up [code] in `$O(1)` time with exact collision-proof byte verification.
+/// Looks up [code] in `$O(1)$` time with exact collision-proof byte verification.
 ///
 /// ## Params
 /// - [code]: Diagnostic code string (e.g. `"E_CAPABILITY_DENIED"`).

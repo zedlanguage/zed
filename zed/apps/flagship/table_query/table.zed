@@ -1,10 +1,13 @@
 //! Columnar typed table representation (`int`, `f64`, `Utf8String`) and row-gather builder.
 //!
-//! Stores cell data column-major (`col * n_rows + row`) across compact numeric (`f64`, exact for all 53-bit
-//! integers and IEEE floats), string, and validity slabs while preserving distinct `0=int`, `1=float`,
-//! `2=str` column types for strict filtering and formatting.
+//! Stores cell data column-major (`col * n_rows + row`) in a single algebraic [CellVal] slab (`#null`, `#i`,
+//! `#f`, `#s`), preserving exact 64-bit integer precision (`i64::MIN..=i64::MAX`, `|x| > 2^53`) with zero
+//! floating-point rounding loss and minimal allocation overhead.
 
-import util.{get_bool, get_f64, get_int, get_str, parse_f64_strict, parse_int_strict};
+import util.{get_bool, get_int, get_str, parse_f64_strict, parse_int_strict};
+
+/// Tagged value stored inside a columnar [Table] cell.
+type CellVal = #null | #i(int) | #f(f64) | #s(Utf8String);
 
 /// Columnar typed table (`col_types`: `0 = int`, `1 = float`, `2 = str`).
 ///
@@ -13,18 +16,18 @@ import util.{get_bool, get_f64, get_int, get_str, parse_f64_strict, parse_int_st
 /// - [col_types]: Inferred or declared column type tag per column (`0=int, 1=float, 2=str`).
 /// - [n_rows]: Number of rows.
 /// - [n_cols]: Number of columns.
-/// - [num_cells]: Column-major numeric storage (`col * n_rows + row`, exact for `int` and `float` cols).
-/// - [str_cells]: Column-major string storage (`col * n_rows + row`, valid for `col_types[c] == 2`).
-/// - [valid]: Column-major non-null validity bitmap (`col * n_rows + row`).
-struct Table {
-  col_names: [Utf8String],
-  col_types: [int],
-  n_rows: int,
-  n_cols: int,
-  num_cells: [f64],
-  str_cells: [Utf8String],
-  valid: [bool],
-}
+/// - [cells]: Column-major tagged cell storage (`col * n_rows + row`).
+struct Table { col_names: [Utf8String], col_types: [int], n_rows: int, n_cols: int, cells: [CellVal] }
+
+/// Reads cell at flat index [pos] in [cells], defaulting to `#null` when out of bounds.
+///
+/// ## Params
+/// - [cells]: Flat column-major cell array.
+/// - [pos]: Zero-based flat cell index.
+///
+/// ## Returns
+/// [CellVal] at [pos], or `#null`.
+get_cell(cells: [CellVal], pos: int) -> CellVal = cells[pos] else #outOfBounds -> #null;
 
 /// Finds the column index of [name] inside [t], or [#notFound].
 ///
@@ -45,7 +48,7 @@ table_col_index(t: Table, name: Utf8String) -> int | #notFound {
   if hit >= 0 then hit else #notFound
 }
 
-/// Renders cell `(col, row)` of [t] as its canonical display string (`""` for null cells).
+/// Renders cell `(col, row)` of [t] as its canonical display string (`""` for `#null` cells).
 ///
 /// ## Params
 /// - [t]: Source table.
@@ -54,17 +57,14 @@ table_col_index(t: Table, name: Utf8String) -> int | #notFound {
 ///
 /// ## Returns
 /// Canonical string representation of the cell.
-table_cell_str(t: Table, col: int, row: int) -> Utf8String {
-  pos = col * t.n_rows + row;
-  if !get_bool(t.valid, pos, false) { "" } else {
-    ct = get_int(t.col_types, col, 2);
-    if ct == 0 { Utf8String(int(get_f64(t.num_cells, pos, 0.0)) else #notFinite -> 0) } else if ct == 1 {
-      Utf8String(get_f64(t.num_cells, pos, 0.0))
-    } else { get_str(t.str_cells, pos, "") }
-  }
-}
+table_cell_str(t: Table, col: int, row: int) -> Utf8String = match get_cell(t.cells, col * t.n_rows + row) {
+  #null -> "",
+  #i(v) -> Utf8String(v),
+  #f(v) -> Utf8String(v),
+  #s(v) -> v,
+};
 
-/// Validates non-empty unique header names in `$O(C \log C)` time.
+/// Validates non-empty unique header names in `$O(C \log C)$` time.
 ///
 /// ## Params
 /// - [headers]: Candidate column header names.
@@ -144,44 +144,24 @@ table_build_typed(headers: [Utf8String], raw_cells: [Utf8String], raw_valid: [bo
     }.out;
     built = loop c {
       initial .types: [int] = [];
-      initial .nc: [f64] = [];
-      initial .sc: [Utf8String] = [];
-      initial .vl: [bool] = [];
+      initial .cs: [CellVal] = [];
       while c < n_cols;
       ct = infer_col_type(raw_cells, raw_valid, n_rows, n_cols, c);
       types' = types.push(ct);
-      pack = loop r {
-        initial .cn = nc;
-        initial .cs = sc;
-        initial .cv = vl;
+      cs' = loop r {
+        initial .acc = cs;
         while r < n_rows;
         src = r * n_cols + c;
-        ok = get_bool(raw_valid, src, false);
-        cell = get_str(raw_cells, src, "");
-        cv' = cv.push(ok);
-        if ok && ct < 2 {
-          fv = if ct == 0 then f64(parse_int_strict(cell) else #invalidNum -> 0) else (parse_f64_strict(cell)
-            else #invalidNum -> 0.0);
-          cn' = cn.push(fv);
-          cs' = cs.push("");
-        } else {
-          cn' = cn.push(0.0);
-          cs' = cs.push(if ok then cell else "");
+        cell_v: CellVal = if !get_bool(raw_valid, src, false) { #null } else {
+          raw = get_str(raw_cells, src, "");
+          if ct == 0 then #i(parse_int_strict(raw) else #invalidNum -> 0) else if ct == 1 then #f(
+            parse_f64_strict(raw) else #invalidNum -> 0.0,
+          ) else #s(raw)
         };
-      };
-      nc' = pack.cn;
-      sc' = pack.cs;
-      vl' = pack.cv;
+        acc' = acc.push(cell_v);
+      }.acc;
     };
-    Table(
-      col_names: clean_names,
-      col_types: built.types,
-      n_rows:,
-      n_cols:,
-      num_cells: built.nc,
-      str_cells: built.sc,
-      valid: built.vl,
-    )
+    Table(col_names: clean_names, col_types: built.types, n_rows:, n_cols:, cells: built.cs)
   },
 };
 
@@ -195,33 +175,15 @@ table_build_typed(headers: [Utf8String], raw_cells: [Utf8String], raw_valid: [bo
 /// Compact [Table] with `row_ids.len` rows and identical schema.
 table_gather_rows(t: Table, row_ids: [int]) -> Table {
   m = row_ids.len;
-  st = loop c {
-    initial .nc: [f64] = [];
-    initial .sc: [Utf8String] = [];
-    initial .vl: [bool] = [];
+  cs = loop c {
+    initial .out: [CellVal] = [];
     while c < t.n_cols;
     base = c * t.n_rows;
-    pack = loop i {
-      initial .cn = nc;
-      initial .cs = sc;
-      initial .cv = vl;
+    out' = loop i {
+      initial .acc = out;
       while i < m;
-      src = base + get_int(row_ids, i, 0);
-      cn' = cn.push(get_f64(t.num_cells, src, 0.0));
-      cs' = cs.push(get_str(t.str_cells, src, ""));
-      cv' = cv.push(get_bool(t.valid, src, false));
-    };
-    nc' = pack.cn;
-    sc' = pack.cs;
-    vl' = pack.cv;
-  };
-  Table(
-    col_names: t.col_names,
-    col_types: t.col_types,
-    n_rows: m,
-    n_cols: t.n_cols,
-    num_cells: st.nc,
-    str_cells: st.sc,
-    valid: st.vl,
-  )
+      acc' = acc.push(get_cell(t.cells, base + get_int(row_ids, i, 0)));
+    }.acc;
+  }.out;
+  Table(col_names: t.col_names, col_types: t.col_types, n_rows: m, n_cols: t.n_cols, cells: cs)
 }

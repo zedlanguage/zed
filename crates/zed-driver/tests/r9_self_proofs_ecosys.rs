@@ -19,11 +19,12 @@ use zed_codegen::{
     AotOutputMode, COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel, check_standalone_elf,
 };
 use zed_driver::{
-    BuildConfig, CompileConfig, CompiledUnit, DepPurity, DiagFormat, DiamondDepSpec,
+    BuildConfig, CompileConfig, CompiledUnit, DepPurity, DiagFormat, DiamondDepSpec, DocSiteConfig,
     LlvmOracleConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig, build_aot,
-    compile_source_with_mode, compile_workspace_file, emit_canonical_diamond_pins, inspect_elf64,
-    link_workspace_to_source, load_workspace_from_file, mlir_surface_to_canonical,
-    parse_and_validate_diamond_pins, resolve_diamond_pins, verify_differential_with_mode,
+    compile_source_with_mode, compile_workspace_file, emit_canonical_diamond_pins,
+    extract_doc_workspace, format_doc_issue, inspect_elf64, link_workspace_to_source,
+    load_workspace_from_file, mlir_surface_to_canonical, parse_and_validate_diamond_pins,
+    resolve_diamond_pins, verify_differential_with_mode, verify_doc_workspace,
     verify_llvm_differential_and_self_proof,
 };
 use zed_hash::{Digest, Hasher};
@@ -59,15 +60,12 @@ struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
     fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
-        let dir = std::env::temp_dir().join(format!(
-            "zed_r9_sp_eco_{tag}_{}_{}",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("zed_r9_sp_eco_{tag}_{}_{seq}", std::process::id()));
         fs::create_dir_all(&dir)?;
         Ok(Self(fs::canonicalize(&dir)?))
     }
-
     fn path(&self) -> &Path {
         &self.0
     }
@@ -82,11 +80,9 @@ impl Drop for TempDirGuard {
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
-
 fn read_rel(rel: &str) -> Result<String, Box<dyn Error>> {
     Ok(fs::read_to_string(repo_root().join(rel))?)
 }
-
 fn dot_pkg_cfg() -> PackageConfig {
     PackageConfig {
         syntax_mode: SyntaxMode::DotAssign,
@@ -95,8 +91,7 @@ fn dot_pkg_cfg() -> PackageConfig {
 }
 
 fn link_dot_unit(rel: &str) -> Result<String, Box<dyn Error>> {
-    let entry = repo_root().join(rel);
-    let ws = load_workspace_from_file(&entry, &dot_pkg_cfg())?;
+    let ws = load_workspace_from_file(&repo_root().join(rel), &dot_pkg_cfg())?;
     if ws.has_errors() {
         return Err(format!("workspace errors in `{rel}`: {:?}", ws.diagnostics).into());
     }
@@ -225,11 +220,9 @@ fn alloc_many_bytes(
 ) -> Result<Vec<OwnedWord>, Box<dyn Error>> {
     items.iter().map(|b| alloc_byte_array(ctx, b)).collect()
 }
-
 fn many_ints(vals: &[i64]) -> Vec<OwnedWord> {
     vals.iter().copied().map(OwnedWord::int).collect()
 }
-
 fn release_all(ctx: &mut RtContext, words: Vec<OwnedWord>) -> Result<(), Box<dyn Error>> {
     words.into_iter().try_for_each(|w| Ok(ctx.heap.release(w)?))
 }
@@ -249,21 +242,22 @@ fn count_disallowed_symbols(elf_bytes: &[u8]) -> Result<usize, Box<dyn Error>> {
 }
 
 fn verify_max_fn_loc(rel: &str, src: &str, max_loc: usize) {
+    const SKIPS: [&str; 7] = [
+        " ",
+        "/",
+        "import ",
+        "struct ",
+        "local struct ",
+        "type ",
+        "local type ",
+    ];
     let (mut in_fn, mut start, mut head) = (false, 0usize, "");
     for (idx, line) in src.lines().enumerate() {
         let trimmed = line.trim_end();
-        let skip = [
-            " ",
-            "/",
-            "import ",
-            "struct ",
-            "local struct ",
-            "type ",
-            "local type ",
-        ]
-        .iter()
-        .any(|p| line.starts_with(p));
-        if !skip && trimmed.contains('(') && (trimmed.ends_with('{') || trimmed.contains("->")) {
+        if !SKIPS.iter().any(|p| line.starts_with(p))
+            && trimmed.contains('(')
+            && (trimmed.ends_with('{') || trimmed.contains("->"))
+        {
             (in_fn, start, head) = (true, idx + 1, trimmed);
         }
         if in_fn && line == "}" {
@@ -324,33 +318,22 @@ fn r9_self_proofs_ecosys_hygiene_fmt_and_manifests() -> TestRes {
 
     for rel in ALL_ZED_FILES {
         let src = read_rel(rel)?;
-        assert!(src.lines().count() <= 500, "[{rel}] exceeds 500 LOC cap");
-        for (i, line) in src.lines().enumerate() {
-            assert!(
-                line.chars().count() <= CANON_LINE_WIDTH,
-                "[{rel}:{}] width > {CANON_LINE_WIDTH}",
-                i + 1
-            );
-        }
+        assert!(src.lines().count() <= 500, "[{rel}] > 500 LOC");
+        assert!(
+            src.lines().all(|l| l.chars().count() <= CANON_LINE_WIDTH),
+            "[{rel}] > {CANON_LINE_WIDTH} cols"
+        );
         verify_max_fn_loc(rel, &src, 80);
         assert!(
             src.starts_with("//!") && src.contains("/// "),
-            "[{rel}] missing module/decl docs"
+            "[{rel}] docs"
         );
-
         let fmt1 = format_source_canonical_with_mode(FileId(0), &src, SyntaxMode::DotAssign)?;
         let fmt2 =
             format_source_canonical_with_mode(FileId(0), &fmt1.formatted, SyntaxMode::DotAssign)?;
-        assert_eq!(
-            fmt1.formatted, fmt2.formatted,
-            "[{rel}] CanonFmt not idempotent"
-        );
-        assert_eq!(
-            src, fmt1.formatted,
-            "[{rel}] drifts from CanonFmt(DotAssign)"
-        );
-        let mut i1 = Interner::new();
-        let mut i2 = Interner::new();
+        assert_eq!(fmt1.formatted, fmt2.formatted, "[{rel}] not idemp");
+        assert_eq!(src, fmt1.formatted, "[{rel}] DotAssign drift");
+        let (mut i1, mut i2) = (Interner::new(), Interner::new());
         let p1 = parse_module_with_mode(FileId(0), &src, &mut i1, SyntaxMode::DotAssign);
         let p2 = parse_module_with_mode(FileId(0), &fmt1.formatted, &mut i2, SyntaxMode::DotAssign);
         assert!(p1.errors.is_empty() && p2.errors.is_empty());
@@ -363,22 +346,37 @@ fn r9_self_proofs_ecosys_hygiene_fmt_and_manifests() -> TestRes {
             &p2.top_decls,
             SyntaxMode::DotAssign,
         )?;
-
         let cw = compile_workspace_file(&repo_root().join(rel), dot_pkg_cfg())?;
-        assert!(
-            !cw.has_errors() && cw.diagnostics.as_slice().is_empty(),
-            "[{rel}] warnings/errors:\n{}",
-            cw.render_diagnostics(DiagFormat::Plain)
-        );
+        assert!(!cw.has_errors() && cw.diagnostics.as_slice().is_empty());
         let unit = cw.require_compiled()?;
         assert!(unit.metrics().max_check_executions <= 1);
         let res = unit.residual().ok_or("missing residual ZIR")?;
-        let cert = unit
-            .trace_order_cert
-            .as_ref()
-            .ok_or("missing TraceOrderCert")?;
-        let rep = verify_trace_order_cert(&res.residual_module, cert, &unit.interner)?;
-        assert_eq!(rep.grade, Grade::Proved, "[{rel}] expected Grade::Proved");
+        let cert = unit.trace_order_cert.as_ref().ok_or("missing cert")?;
+        assert_eq!(
+            verify_trace_order_cert(&res.residual_module, cert, &unit.interner)?.grade,
+            Grade::Proved
+        );
+    }
+    let dcfg = DocSiteConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        document_private: true,
+        strict_links: true,
+    };
+    for pkg in ["zed/verify/self_proofs_full", "zed/apps/conformance_real"] {
+        let doc_rep = verify_doc_workspace(
+            &extract_doc_workspace(&repo_root().join(pkg), dcfg)?,
+            SyntaxMode::DotAssign,
+        )?;
+        assert!(
+            doc_rep.errors.is_empty(),
+            "[{pkg}] {}",
+            doc_rep
+                .errors
+                .iter()
+                .map(format_doc_issue)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
     }
     Ok(())
 }
@@ -386,6 +384,11 @@ fn r9_self_proofs_ecosys_hygiene_fmt_and_manifests() -> TestRes {
 #[test]
 fn r9_self_proofs_ecosys_four_way_parity_and_elf_hygiene() -> TestRes {
     let cases = [
+        (
+            "sp_contract_proof",
+            "zed/verify/self_proofs_full/contract_proof.zed",
+            "int:808",
+        ),
         (
             "sp_farkas_replay",
             "zed/verify/self_proofs_full/farkas_replay.zed",
@@ -840,15 +843,9 @@ fn r9_self_proofs_ecosys_live_cranelift_and_llvm_conformance_and_abc() -> TestRe
         ([0, 1, 1, 4, 7], -3),
         ([0, 1, 1, 5, 6], -4),
     ] {
-        let args = [
-            &fws[idxs[0]],
-            &fws[idxs[1]],
-            &fws[idxs[2]],
-            &fws[idxs[3]],
-            &fws[idxs[4]],
-        ];
+        let a = idxs.map(|k| &fws[k]);
         assert_eq!(
-            farkas_jit.call_i64(&mut ctx, "verify_farkas_flat", &args, 0)?,
+            farkas_jit.call_i64(&mut ctx, "verify_farkas_flat", &a, 0)?,
             want
         );
     }

@@ -287,7 +287,8 @@ evaluate_hostile_profiles(target_name: Utf8String, outcomes: [HostileOutcome]) -
   st = loop i {
     initial .passed: int[0..] = 0;
     initial .failed: int[0..] = 0;
-    initial .seen_mask = 0;
+    initial .pass_mask = 0;
+    initial .fail_mask = 0;
     initial .failing: [Utf8String] = [];
     initial .seen_stub_gap = false;
     while i < outcomes.len;
@@ -296,12 +297,22 @@ evaluate_hostile_profiles(target_name: Utf8String, outcomes: [HostileOutcome]) -
         break;
       },
       o -> {
+        bit = shl(1, o.profile_id);
         if o.passed && !o.stub_only_pass {
-          passed' = passed + 1;
-          seen_mask' = bitOr(seen_mask, shl(1, o.profile_id));
+          if bitAnd(pass_mask, bit) == 0 && bitAnd(fail_mask, bit) == 0 {
+            passed' = passed + 1;
+            pass_mask' = bitOr(pass_mask, bit);
+          };
         } else {
-          failed' = failed + 1;
-          failing' = failing.push(hostile_profile_name(o.profile_id));
+          if bitAnd(fail_mask, bit) == 0 {
+            failed' = failed + 1;
+            fail_mask' = bitOr(fail_mask, bit);
+            failing' = failing.push(hostile_profile_name(o.profile_id));
+            if bitAnd(pass_mask, bit) != 0 {
+              pass_mask' = bitXor(pass_mask, bit);
+              passed' = if passed > 0 then passed - 1 else 0;
+            };
+          };
           if o.stub_only_pass {
             seen_stub_gap' = true;
           };
@@ -309,7 +320,7 @@ evaluate_hostile_profiles(target_name: Utf8String, outcomes: [HostileOutcome]) -
       },
     };
   };
-  univ = st.failed == 0 && st.seen_mask == 63 && !st.seen_stub_gap;
+  univ = st.failed == 0 && st.pass_mask == 63 && !st.seen_stub_gap;
   code = if univ then "" else "E_HOSTILE_PROFILE_FAILURE";
   js = "{"
     ++ json_field_str("schema", "zed.hostile.v1")

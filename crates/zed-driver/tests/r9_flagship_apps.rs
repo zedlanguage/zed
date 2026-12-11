@@ -15,7 +15,7 @@ use zed_codegen::ffi_call::extract_elf_rpaths;
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, check_standalone_elf};
 use zed_driver::{
     AotOutputMode, BuildConfig, CliOracleReport, DiagFormat, DocSiteConfig,
-    MAX_STANDALONE_AOT_BYTES, OptLevel, OracleConfig, PackageConfig, PortCaps, SyntaxMode,
+    MAX_STANDALONE_AOT_BYTES, OptLevel, OracleConfig, PackageConfig, SyntaxMode,
     build_workspace_aot, compile_workspace_file, extract_doc_workspace, format_doc_issue,
     inspect_elf64, link_workspace_to_source, load_workspace_from_file, render_diagnostics,
     verify_cli_differential_with_mode, verify_doc_workspace,
@@ -74,11 +74,7 @@ fn build_and_audit_elf(app: &str, out_dir: &Path) -> Result<(PathBuf, u64), Box<
     let exe = out_dir.join(app);
     let mut bcfg = BuildConfig::new(exe.clone());
     (bcfg.strip, bcfg.emit_dwarf, bcfg.opt_level) = (true, false, OptLevel::Speed);
-    bcfg.port_caps = PortCaps {
-        stdout: true,
-        stderr: true,
-        ..PortCaps::default()
-    };
+    (bcfg.port_caps.stdout, bcfg.port_caps.stderr) = (true, true);
     bcfg.output_mode = AotOutputMode::PrintResult;
     let built = build_workspace_aot(&app_dir(app).join("main.zed"), dot_pkg_cfg(), &bcfg)?;
     let elf_bytes = fs::read(&built.binary.path)?;
@@ -89,16 +85,17 @@ fn build_and_audit_elf(app: &str, out_dir: &Path) -> Result<(PathBuf, u64), Box<
         Some(MAX_STANDALONE_AOT_BYTES),
     )?;
     let info = inspect_elf64(&elf_bytes)?;
-    for sym in info
+    let syms = info
         .defined
         .iter()
         .map(|s| s.name.as_str())
-        .chain(info.undefined.iter().map(String::as_str))
-    {
-        for deny in COMPILER_SYMBOL_DENYLIST {
-            assert!(!sym.contains(deny), "[{app}] compiler sym `{sym}` leaked");
-        }
-    }
+        .chain(info.undefined.iter().map(String::as_str));
+    assert!(
+        !syms
+            .into_iter()
+            .any(|s| COMPILER_SYMBOL_DENYLIST.iter().any(|d| s.contains(d))),
+        "[{app}] compiler sym leaked"
+    );
     assert!(extract_elf_rpaths(&elf_bytes)?.is_empty());
     Ok((exe, built.binary.size_bytes))
 }
@@ -106,8 +103,10 @@ fn build_and_audit_elf(app: &str, out_dir: &Path) -> Result<(PathBuf, u64), Box<
 fn run_ok(exe: &Path, args: &[&str], label: &str) -> Result<String, Box<dyn Error>> {
     let out = Command::new(exe).args(args).output()?;
     let stderr = String::from_utf8(out.stderr)?;
-    assert_eq!(out.status.code(), Some(0), "[{label}] stderr={stderr}");
-    assert!(stderr.is_empty(), "[{label}] unexpected stderr: {stderr}");
+    assert!(
+        out.status.code() == Some(0) && stderr.is_empty(),
+        "[{label}] stderr={stderr}"
+    );
     Ok(String::from_utf8(out.stdout)?)
 }
 
@@ -117,11 +116,9 @@ fn run_err(exe: &Path, args: &[&str], want_sub: &str) -> TestRes {
         String::from_utf8(out.stdout)?,
         String::from_utf8(out.stderr)?,
     );
-    assert_eq!(out.status.code(), Some(1), "stdout={stdout}");
-    assert!(stdout.is_empty(), "non-empty stdout: {stdout}");
     assert!(
-        stderr.contains(want_sub),
-        "want `{want_sub}`, got: {stderr}"
+        out.status.code() == Some(1) && stdout.is_empty() && stderr.contains(want_sub),
+        "want `{want_sub}`, out={stdout}, err={stderr}"
     );
     Ok(())
 }
@@ -129,6 +126,13 @@ fn run_err(exe: &Path, args: &[&str], want_sub: &str) -> TestRes {
 fn run_ok_packed(exe: &Path, packed: &str, label: &str) -> Result<String, Box<dyn Error>> {
     let args: Vec<&str> = packed.split('|').collect();
     run_ok(exe, &args, label)
+}
+
+fn check_ok_eq(exe: &Path, cases: &[(&str, &str, &str)]) -> TestRes {
+    for &(packed, want, lbl) in cases {
+        assert_eq!(run_ok_packed(exe, packed, lbl)?, want, "[{lbl}]");
+    }
+    Ok(())
 }
 
 fn run_err_packed(exe: &Path, cases: &[(&str, &str)]) -> TestRes {
@@ -156,13 +160,19 @@ fn check_4way(
         &OracleConfig::default(),
         SyntaxMode::DotAssign,
     )?;
-    assert_eq!(rep.exit_code, want_exit, "[{tag}] exit_code");
-    assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES && rep.max_check_executions <= 1);
-    if want_exit == 0 {
-        assert!(rep.aot_stderr.is_empty(), "[{tag}] unexpected stderr");
-    } else {
-        assert!(rep.aot_stdout.is_empty(), "[{tag}] unexpected stdout");
-    }
+    assert!(
+        rep.exit_code == want_exit
+            && rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES
+            && rep.max_check_executions <= 1
+            && (if want_exit == 0 {
+                rep.aot_stderr.is_empty()
+            } else {
+                rep.aot_stdout.is_empty()
+            }),
+        "[{tag}] exit={} err={:?}",
+        rep.exit_code,
+        rep.aot_stderr
+    );
     Ok(rep)
 }
 
@@ -475,33 +485,19 @@ fn r9_flagship_all_modules_hygiene_canon_fmt_doc_and_check() -> TestRes {
             total_zed_files += 1;
             let src = fs::read_to_string(path)?;
             assert!(src.lines().count() <= 500, "{} > 500 LOC", path.display());
-            for (ln, line) in src.lines().enumerate() {
-                assert!(
-                    line.chars().count() <= CANON_LINE_WIDTH,
-                    "{}:{} > 110 cols",
-                    path.display(),
-                    ln + 1
-                );
-            }
+            assert!(
+                src.lines().all(|l| l.chars().count() <= CANON_LINE_WIDTH),
+                "{} > 110 cols",
+                path.display()
+            );
             let (fid, mut i1, mut i2) = (FileId(i as u32), Interner::new(), Interner::new());
             let p1 = parse_module_with_mode(fid, &src, &mut i1, SyntaxMode::DotAssign);
-            assert!(p1.errors.is_empty(), "{}: {:?}", path.display(), p1.errors);
             let f1 = format_source_canonical_with_mode(fid, &src, SyntaxMode::DotAssign)?;
             let f2 = format_source_canonical_with_mode(fid, &f1.formatted, SyntaxMode::DotAssign)?;
-            assert_eq!(
-                f1.formatted,
-                f2.formatted,
-                "{}: fmt not idempotent",
-                path.display()
-            );
-            assert_eq!(
-                f1.formatted,
-                src,
-                "{}: canonical DotAssign drift",
-                path.display()
-            );
             let p2 = parse_module_with_mode(fid, &f1.formatted, &mut i2, SyntaxMode::DotAssign);
-            assert!(p2.errors.is_empty());
+            assert!(p1.errors.is_empty() && p2.errors.is_empty());
+            assert_eq!(f1.formatted, f2.formatted, "{}: not idemp", path.display());
+            assert_eq!(f1.formatted, src, "{}: DotAssign drift", path.display());
             check_modules_structurally_equal_with_mode(
                 &p1.arena,
                 &i1,
@@ -513,11 +509,7 @@ fn r9_flagship_all_modules_hygiene_canon_fmt_doc_and_check() -> TestRes {
             )?;
         }
         let cw = compile_workspace_file(&dir.join("main.zed"), dot_pkg_cfg())?;
-        assert!(
-            !cw.has_errors() && cw.diagnostics.warning_count() == 0,
-            "[{app}] {}",
-            cw.render_diagnostics(DiagFormat::Plain)
-        );
+        assert!(!cw.has_errors() && cw.diagnostics.warning_count() == 0);
         assert!(cw.require_compiled()?.metrics().max_check_executions <= 1);
         let dcfg = DocSiteConfig {
             syntax_mode: SyntaxMode::DotAssign,
@@ -535,12 +527,6 @@ fn r9_flagship_all_modules_hygiene_canon_fmt_doc_and_check() -> TestRes {
                 .map(format_doc_issue)
                 .collect::<Vec<_>>()
                 .join("\n")
-        );
-        println!(
-            "FLAGSHIP_HYGIENE_OK:{app}:files={}:doc_items={}:links={}",
-            files.len(),
-            doc_rep.items,
-            doc_rep.links_checked
         );
     }
     assert_eq!(total_zed_files, 19);
@@ -610,16 +596,20 @@ fn r9_flagship_four_way_cli_differential_parity() -> TestRes {
         "3",
     ];
     let r_ge = check_4way("flagship_graph_all", &ge_src, &ge_a, 0)?;
-    let gn_a = [
-        "graph_engine",
-        "dijkstra",
-        "edges",
-        "directed",
-        "0 1 -5\n",
-        "0",
-        "1",
-    ];
-    let _ = check_4way("flagship_graph_neg", &ge_src, &gn_a, 1)?;
+    let _ = check_4way(
+        "flagship_graph_neg",
+        &ge_src,
+        &[
+            "graph_engine",
+            "dijkstra",
+            "edges",
+            "directed",
+            "0 1 -5\n",
+            "0",
+            "1",
+        ],
+        1,
+    )?;
     println!(
         "FLAGSHIP_4WAY_OK:browser={}B:table={}B:graph={}B",
         r_lay.aot_size_bytes, r_tq.aot_size_bytes, r_ge.aot_size_bytes
@@ -633,6 +623,10 @@ fn r9_flagship_standalone_aot_elf_subprocesses_and_rust_oracles() -> TestRes {
     let (browser_exe, b_sz) = build_and_audit_elf("browser_layout", &tmp.0)?;
     let (table_exe, t_sz) = build_and_audit_elf("table_query", &tmp.0)?;
     let (graph_exe, g_sz) = build_and_audit_elf("graph_engine", &tmp.0)?;
+    assert!(
+        b_sz < 950_000 && t_sz < 980_000 && g_sz < 975_000,
+        "ELF headroom regression: browser={b_sz}B table={t_sz}B graph={g_sz}B"
+    );
     println!("FLAGSHIP_ELF_OK:browser={b_sz}B:table={t_sz}B:graph={g_sz}B");
     verify_browser_layout_subprocess(&browser_exe)?;
     verify_table_query_subprocess(&table_exe)?;
@@ -688,28 +682,23 @@ fn verify_browser_layout_subprocess(exe: &Path) -> TestRes {
     );
     assert_eq!(out, want, "browser_layout stdout != Rust layout oracle");
 
-    let rf_cut = run_ok(
+    let rf_cut = run_ok_packed(
         exe,
-        &["--reflow-text", html, css, "logo", "App", "500"],
+        &format!("--reflow-text|{html}|{css}|logo|App|500"),
         "rf_cut",
     )?;
     assert!(rf_cut.starts_with("REFLOW target=3 recomputed=1 cutoffs=1 parity=ok\n"));
-    let rf_show_a = [
-        "--reflow",
-        html,
-        css,
-        "hidden",
-        "display: block; width: 50px;",
-        "500",
-    ];
-    let rf_show = run_ok(exe, &rf_show_a, "rf_show")?;
+    let rf_show = run_ok_packed(
+        exe,
+        &format!("--reflow|{html}|{css}|hidden|display: block; width: 50px;|500"),
+        "rf_show",
+    )?;
     assert!(rf_show.contains("parity=ok") && rf_show.contains("w=50 h=24 display=block"));
-    let mal_a = [
-        "<div id=\"m\"><span>unclosed</div></orphan>",
-        ".x { width: nope; baddecl; height: 25px; } #m { height: 30px; }",
-        "400",
-    ];
-    assert!(run_ok(exe, &mal_a, "mal")?.contains("html_recovered=2 css_recovered=2"));
+    assert!(run_ok_packed(exe, "<div id=\"m\"><span>unclosed</div></orphan>|.x { width: nope; baddecl; height: 25px; } #m { height: 30px; }|400", "mal")?.contains("html_recovered=2 css_recovered=2"));
+    assert!(
+        run_ok_packed(exe, "<div id=\"x\"|div { width: 10 px; }|400", "eof_px")?
+            .contains("html_recovered=2 css_recovered=1")
+    );
 
     run_err_packed(
         exe,
@@ -717,10 +706,12 @@ fn verify_browser_layout_subprocess(exe: &Path) -> TestRes {
             ("", "usage:"),
             ("<div></div>||abc", "invalid viewport"),
             ("<div></div>||99999999999999999999", "invalid viewport"),
+            (
+                &format!("--reflow|{html}|{css}|no_such_id|width: 10px;|500"),
+                "unknown target id",
+            ),
         ],
     )?;
-    let bad_rf = ["--reflow", html, css, "no_such_id", "width: 10px;", "500"];
-    run_err(exe, &bad_rf, "unknown target id")?;
     // Adversarial: non-ASCII UTF-8 HTML/CSS, case-sensitive #id/.class, compound .a.b, reflow hidden/nested.
     let u_html = "<!-- café --><div id=\"MyBox\" class=\"héllo Card Active\">café🚀</div><span id=\"After\" class=\"Card\">日本語</span>";
     let u_css =
@@ -730,13 +721,13 @@ fn verify_browser_layout_subprocess(exe: &Path) -> TestRes {
         u_out.contains("html_recovered=0 css_recovered=0")
             && u_out.contains("tag=div id=MyBox x=0 y=0 w=88 h=44")
             && u_out.contains("tag=span id=After x=0 y=44 w=30 h=26"),
-        "utf8/case: {u_out}"
+        "{u_out}"
     );
     let hid_h = "<div id=\"P\" style=\"display: none;\"><div id=\"C\" style=\"padding: 5px;\"><span id=\"G\">hi</span></div></div>";
     let rf1 = run_ok_packed(
         exe,
         &format!("--reflow|{hid_h}||G|width: 90px;|400"),
-        "rf_in_hid",
+        "rf_hid",
     )?;
     assert!(
         rf1.contains("parity=ok") && rf1.contains("id=G x=0 y=0 w=0 h=0"),
@@ -745,7 +736,7 @@ fn verify_browser_layout_subprocess(exe: &Path) -> TestRes {
     let rf2 = run_ok_packed(
         exe,
         &format!("--reflow|{hid_h}||P|display: block;|400"),
-        "rf_unhide",
+        "rf_show2",
     )?;
     assert!(
         rf2.contains("parity=ok") && rf2.contains("id=G x=5 y=5 w=16 h=20"),
@@ -769,53 +760,66 @@ fn verify_table_query_subprocess(exe: &Path) -> TestRes {
     ]);
     let ((ec, es, emn, emx, emean), (oc, os, omn, omx, omean)) = (grp["eng"], grp["ops"]);
     assert_eq!((ec, es, emean), (4, 3.0, 0.75));
-    assert_eq!(
-        run_ok_packed(
-            exe,
-            &format!(
-                "csv|{csv}|--filter|dept != drop|--group|dept:amount|--order|sum:desc|--out|csv"
-            ),
-            "tq_neumaier"
-        )?,
-        format!(
-            "dept,count,sum,min,max,mean\nops,{oc},{os},{omn},{omx},{omean}\neng,{ec},{es},{emn},{emx},{emean}\n"
-        )
-    );
-    assert_eq!(
-        run_ok_packed(
-            exe,
-            &format!(
-                "csv|{csv}|--filter|dept == ops && amount >= 7.5|--select|note,amount|--order|amount:asc|--out|json"
-            ),
-            "tq_json"
-        )?,
-        "{\"note\":\"keep\",\"amount\":7.5}\n{\"note\":\"keep\",\"amount\":12.5}\n"
-    );
-    assert_eq!(
-        run_ok_packed(
-            exe,
-            "tsv|team\tscore\nalpha\t42\nbeta\t7\n|--order|score:desc|--out|table",
-            "tq_tsv"
-        )?,
-        "+-------+-------+\n| team  | score |\n+-------+-------+\n| alpha |    42 |\n| beta  |     7 |\n+-------+-------+\n"
-    );
     let jl = "{\"id\":2,\"name\":\"b,c\"}\n{\"id\":1,\"name\":\"a\",\"extra\":true}\n{\"id\":3,\"name\":null}\n";
-    assert_eq!(
-        run_ok_packed(
-            exe,
-            &format!("jsonl|{jl}|--order|id:asc|--out|csv"),
-            "tq_jl"
-        )?,
-        "id,name,extra\n1,a,true\n2,\"b,c\",\n3,,\n"
+    let i64_csv = "id,tag\n9007199254740993,\"a==b\"\n9007199254740992,ok\n-9223372036854775808,min\n9223372036854775807,max\n";
+    let u_csv = "name,note\r\n\"café,🚀\",\"quote \"\"é\"\"\"\r\n日本語,ok\r\n";
+    let u_jl = "{\"k\":\"café\",\"v\":\"日本語\\b\\f\\n\"}\r\n";
+    let want_grp = format!(
+        "dept,count,sum,min,max,mean\nops,{oc},{os},{omn},{omx},{omean}\neng,{ec},{es},{emn},{emx},{emean}\n"
     );
+    let a_grp =
+        format!("csv|{csv}|--filter|dept != drop|--group|dept:amount|--order|sum:desc|--out|csv");
+    let a_js = format!(
+        "csv|{csv}|--filter|dept == ops && amount >= 7.5|--select|note,amount|--order|amount:asc|--out|json"
+    );
+    let a_jl = format!("jsonl|{jl}|--order|id:asc|--out|csv");
+    let a_i64 = format!(
+        "csv|{i64_csv}|--filter|tag != \"a==b\" && id != 9007199254740993|--order|id:asc|--out|csv"
+    );
+    let a_ucsv = format!("csv|{u_csv}|--filter|note == \"quote \"é\"\"|--out|json");
+    let a_ujl = format!("jsonl|{u_jl}|--filter|k == \"café\"|--out|json");
+    check_ok_eq(
+        exe,
+        &[
+            (&a_grp, &want_grp, "tq_neumaier"),
+            (
+                &a_js,
+                "{\"note\":\"keep\",\"amount\":7.5}\n{\"note\":\"keep\",\"amount\":12.5}\n",
+                "tq_json",
+            ),
+            (
+                "tsv|team\tscore\nalpha\t42\nbeta\t7\n|--order|score:desc|--out|table",
+                "+-------+-------+\n| team  | score |\n+-------+-------+\n| alpha |    42 |\n| beta  |     7 |\n+-------+-------+\n",
+                "tq_tsv",
+            ),
+            (&a_jl, "id,name,extra\n1,a,true\n2,\"b,c\",\n3,,\n", "tq_jl"),
+            (
+                &a_i64,
+                "id,tag\n-9223372036854775808,min\n9007199254740992,ok\n9223372036854775807,max\n",
+                "tq_i64",
+            ),
+            (
+                &a_ucsv,
+                "{\"name\":\"café,🚀\",\"note\":\"quote \\\"é\\\"\"}\n",
+                "tq_u_csv",
+            ),
+            (
+                &a_ujl,
+                "{\"k\":\"café\",\"v\":\"日本語\\b\\f\\n\"}\n",
+                "tq_u_jl",
+            ),
+        ],
+    )?;
     run_err_packed(
         exe,
         &[
             ("csv|a,b\n\"unclosed,2\n", "parse error"),
             ("csv|a,b\n1\n", "parse error"),
+            ("csv|a,b\n1,x\"y\n", "unexpected quote"),
             ("jsonl|{\"a\":{\"nested\":1}}\n", "parse error"),
             ("jsonl|{\"a\":undefined}\n", "parse error"),
             ("jsonl|{\"a\":NaN}\n", "parse error"),
+            ("jsonl|{\"a\":1.e5}\n", "parse error"),
             ("csv|k,v\na,hello\n|--group|k:v", "must be numeric"),
             ("csv|k,v\na,1e 2\n|--group|k:v", "must be numeric"),
             (
@@ -823,33 +827,15 @@ fn verify_table_query_subprocess(exe: &Path) -> TestRes {
                 "expected integer literal",
             ),
             ("csv|k,v\na,1\n|--filter|v >= 1 && ", "query error"),
+            ("csv|k,v\na,1\n|--select|k,k", "duplicate select"),
+            ("csv|k,v\na,1\n|--order|v:asc:extra", "expected --order"),
             (
                 "csv|k,v\na,1\n|--order|v:sideways",
                 "invalid sort direction",
             ),
             ("csv|k,v\na,1\n|--bogus|1", "unknown option"),
         ],
-    )?;
-    // Adversarial: non-ASCII UTF-8 + CRLF in CSV/JSONL, quoted UTF-8 filter, RFC-8259 control escaping.
-    let u_csv = "name,note\r\n\"café,🚀\",\"quote \"\"é\"\"\"\r\n日本語,ok\r\n";
-    assert_eq!(
-        run_ok_packed(
-            exe,
-            &format!("csv|{u_csv}|--filter|note == \"quote \"é\"\"|--out|json"),
-            "tq_u_csv"
-        )?,
-        "{\"name\":\"café,🚀\",\"note\":\"quote \\\"é\\\"\"}\n"
-    );
-    let u_jl = "{\"k\":\"café\",\"v\":\"日本語\\b\\f\\n\"}\r\n";
-    assert_eq!(
-        run_ok_packed(
-            exe,
-            &format!("jsonl|{u_jl}|--filter|k == \"café\"|--out|json"),
-            "tq_u_jl"
-        )?,
-        "{\"k\":\"café\",\"v\":\"日本語\\b\\f\\n\"}\n"
-    );
-    Ok(())
+    )
 }
 
 fn verify_graph_engine_subprocess(exe: &Path) -> TestRes {
@@ -967,6 +953,11 @@ fn verify_graph_engine_subprocess(exe: &Path) -> TestRes {
                 "negative edge weight",
             ),
             ("dijkstra|edges|directed|V=3\n0 1 1\n|9|1", "out of range"),
+            (
+                "dijkstra|edges|directed|V=3\n0 1 1\n|0|99",
+                "destination vertex out of range",
+            ),
+            ("scc|edges|directed|V=3\nV=2\n0 1 1\n", "duplicate"),
             ("scc|edges|directed|0 bad_v 1\n", "parse error"),
             ("scc|edges|directed|0 é 1\n", "parse error"),
             (
@@ -981,14 +972,17 @@ fn verify_graph_engine_subprocess(exe: &Path) -> TestRes {
             ("bellman|edges|directed|0 1 1\n", "unknown algorithm"),
         ],
     )?;
-    let self_a = [
-        "topo",
-        "edges",
-        "directed",
-        "V=2\r\n0 0 1 # café\r\n0 1 1\r\n",
-    ];
     assert_eq!(
-        run_ok(exe, &self_a, "g_self")?,
+        run_ok(
+            exe,
+            &[
+                "topo",
+                "edges",
+                "directed",
+                "V=2\r\n0 0 1 # café\r\n0 1 1\r\n"
+            ],
+            "g_self"
+        )?,
         "TOPO status=cycle witness=0->0\n"
     );
     Ok(())

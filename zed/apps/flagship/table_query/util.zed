@@ -108,11 +108,7 @@ set_bool(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.le
 ///
 /// ## Returns
 /// Filled `[int]` array.
-fill_ints(n: int, val: int) -> [int] = loop i {
-  initial .out: [int] = [];
-  while i < n;
-  out' = out.push(val);
-}.out;
+fill_ints(n: int, val: int) -> [int] = if n <= 0 then [] else for _ in 0..<n { val };
 
 /// Allocates a float array of length `max(n, 0)` filled with [val].
 ///
@@ -122,11 +118,7 @@ fill_ints(n: int, val: int) -> [int] = loop i {
 ///
 /// ## Returns
 /// Filled `[f64]` array.
-fill_f64s(n: int, val: f64) -> [f64] = loop i {
-  initial .out: [f64] = [];
-  while i < n;
-  out' = out.push(val);
-}.out;
+fill_f64s(n: int, val: f64) -> [f64] = if n <= 0 then [] else for _ in 0..<n { val };
 
 /// Allocates a string array of length `max(n, 0)` filled with [val].
 ///
@@ -136,11 +128,7 @@ fill_f64s(n: int, val: f64) -> [f64] = loop i {
 ///
 /// ## Returns
 /// Filled `[Utf8String]` array.
-fill_strs(n: int, val: Utf8String) -> [Utf8String] = loop i {
-  initial .out: [Utf8String] = [];
-  while i < n;
-  out' = out.push(val);
-}.out;
+fill_strs(n: int, val: Utf8String) -> [Utf8String] = if n <= 0 then [] else for _ in 0..<n { val };
 
 /// Allocates a boolean array of length `max(n, 0)` filled with [val].
 ///
@@ -150,11 +138,7 @@ fill_strs(n: int, val: Utf8String) -> [Utf8String] = loop i {
 ///
 /// ## Returns
 /// Filled `[bool]` array.
-fill_bools(n: int, val: bool) -> [bool] = loop i {
-  initial .out: [bool] = [];
-  while i < n;
-  out' = out.push(val);
-}.out;
+fill_bools(n: int, val: bool) -> [bool] = if n <= 0 then [] else for _ in 0..<n { val };
 
 /// Reads raw byte at [pos] in [bs], returning `0` when out of bounds.
 ///
@@ -276,42 +260,43 @@ local pow10_f64(exp: int) -> f64 = loop {
   cur' = cur div 2;
 }.acc;
 
-/// Parses a strict signed 64-bit base-10 integer from ASCII bytes `bs[lo..hi]` without trimming.
+/// Parses a strict signed 64-bit base-10 integer from untrimmed ASCII [bs], failing with [#invalidNum].
 ///
 /// ## Params
-/// - [bs]: Source byte buffer.
-/// - [lo]: Inclusive start byte offset.
-/// - [hi]: Exclusive end byte offset.
+/// - [bs]: Source byte buffer slice.
 ///
 /// ## Returns
 /// Signed 64-bit integer or [#invalidNum].
-local parse_int_span(bs: Bytes, lo: int, hi: int) -> int | #invalidNum = if lo >= hi { #invalidNum } else {
-  b0 = b_get(bs, lo);
-  neg = b0 == 45;
-  start = if neg || b0 == 43 then lo + 1 else lo;
-  if start >= hi { #invalidNum } else {
-    last_d = if neg then 8 else 7;
-    st = loop {
-      initial p = start;
-      initial .acc = 0;
-      initial .ok = true;
-      while p < hi && ok;
-      b = b_get(bs, p);
-      if b >= 48 && b <= 57 {
-        d = b - 48;
-        if acc > 922337203685477580 || acc == 922337203685477580 && d > last_d {
-          ok' = false;
+local parse_int_bytes(bs: Bytes) -> int | #invalidNum {
+  hi = bs.len;
+  if hi == 0 { #invalidNum } else {
+    b0 = b_get(bs, 0);
+    neg = b0 == 45;
+    start = if neg || b0 == 43 then 1 else 0;
+    if start >= hi { #invalidNum } else {
+      last_d = if neg then 8 else 7;
+      st = loop {
+        initial p = start;
+        initial .acc = 0;
+        initial .ok = true;
+        while p < hi && ok;
+        b = b_get(bs, p);
+        if b >= 48 && b <= 57 {
+          d = b - 48;
+          if acc > 922337203685477580 || acc == 922337203685477580 && d > last_d {
+            ok' = false;
+          } else {
+            acc' = acc * 10 + d;
+          };
         } else {
-          acc' = acc * 10 + d;
+          ok' = false;
         };
-      } else {
-        ok' = false;
+        p' = p + 1;
       };
-      p' = p + 1;
-    };
-    if !st.ok then #invalidNum else if neg then 0 - st.acc else st.acc
+      if !st.ok then #invalidNum else if neg then 0 - st.acc else st.acc
+    }
   }
-};
+}
 
 /// Parses a strict signed 64-bit base-10 integer string [raw], failing with [#invalidNum] on overflow.
 ///
@@ -323,9 +308,33 @@ local parse_int_span(bs: Bytes, lo: int, hi: int) -> int | #invalidNum = if lo >
 ///
 /// ## Fails
 /// - [#invalidNum]: When [raw] is empty, contains non-digits, or overflows signed 64-bit range.
-parse_int_strict(raw: Utf8String) -> int | #invalidNum {
-  bs = raw.trim().bytes();
-  parse_int_span(bs, 0, bs.len)
+parse_int_strict(raw: Utf8String) -> int | #invalidNum = parse_int_bytes(raw.trim().bytes());
+
+/// Scans mantissa bytes `bs[start..mn]` into `(ok, mant, digs, frac)`.
+local scan_mantissa(bs: Bytes, start: int, mn: int) -> (bool, f64, int, int) {
+  st = loop {
+    initial p = start;
+    initial .mant = 0.0;
+    initial .digs = 0;
+    initial .frac = 0;
+    initial .dot = false;
+    initial .ok = true;
+    while p < mn && ok;
+    b = b_get(bs, p);
+    if b >= 48 && b <= 57 {
+      mant' = mant * 10.0 + f64(b - 48);
+      digs' = digs + 1;
+      if dot {
+        frac' = frac + 1;
+      };
+    } else if b == 46 && !dot {
+      dot' = true;
+    } else {
+      ok' = false;
+    };
+    p' = p + 1;
+  };
+  (st.ok, st.mant, st.digs, st.frac)
 }
 
 /// Parses a strict signed finite decimal/scientific `f64` string [raw], failing with [#invalidNum].
@@ -351,39 +360,17 @@ parse_f64_strict(raw: Utf8String) -> f64 | #invalidNum {
       };
     }.found;
     mn = if epos >= 0 then epos else n;
-    exp_part = if epos >= 0 then parse_int_span(bs, epos + 1, n) else 0;
-    match exp_part {
+    match if epos >= 0 then parse_int_bytes(bs.slice(epos + 1, n)) else 0 {
       #invalidNum -> #invalidNum,
       ev -> if mn == 0 { #invalidNum } else {
         b0 = b_get(bs, 0);
         neg = b0 == 45;
         start = if neg || b0 == 43 then 1 else 0;
         if start >= mn { #invalidNum } else {
-          st = loop {
-            initial p = start;
-            initial .mant = 0.0;
-            initial .digs = 0;
-            initial .frac = 0;
-            initial .dot = false;
-            initial .ok = true;
-            while p < mn && ok;
-            b = b_get(bs, p);
-            if b >= 48 && b <= 57 {
-              mant' = mant * 10.0 + f64(b - 48);
-              digs' = digs + 1;
-              if dot {
-                frac' = frac + 1;
-              };
-            } else if b == 46 && !dot {
-              dot' = true;
-            } else {
-              ok' = false;
-            };
-            p' = p + 1;
-          };
-          exp10 = ev - st.frac;
-          if !st.ok || st.digs == 0 || exp10 > 300 || exp10 < -300 { #invalidNum } else {
-            mag = if exp10 >= 0 then st.mant * pow10_f64(exp10) else st.mant / pow10_f64(0 - exp10);
+          (ok, mant, digs, frac) = scan_mantissa(bs, start, mn);
+          exp10 = ev - frac;
+          if !ok || digs == 0 || exp10 > 300 || exp10 < -300 { #invalidNum } else {
+            mag = if exp10 >= 0 then mant * pow10_f64(exp10) else mant / pow10_f64(0 - exp10);
             if mag != mag || mag - mag != 0.0 { #invalidNum } else if neg { 0.0 - mag } else { mag }
           }
         }
@@ -393,6 +380,8 @@ parse_f64_strict(raw: Utf8String) -> f64 | #invalidNum {
 }
 
 /// Validates whether [tok] conforms strictly to RFC-8259 JSON number syntax and is finite in `f64`.
+///
+/// Rejects leading `+`, leading zeros (`01`), trailing `.`, and empty fractions before exponents (`1.e5`).
 ///
 /// ## Params
 /// - [tok]: Unquoted JSON scalar token.
@@ -407,7 +396,17 @@ is_valid_json_number(tok: Utf8String) -> bool {
     b0 = b_get(bs, p0);
     b1 = b_get(bs, p0 + 1);
     bad_lead0 = b0 == 48 && p0 + 1 < n && b1 >= 48 && b1 <= 57;
-    if p0 >= n || b0 < 48 || b0 > 57 || bad_lead0 || b_get(bs, n - 1) == 46 { false } else {
+    bad_dot = loop i {
+      initial .bad = false;
+      while i < n && !bad;
+      if b_get(bs, i) == 46 {
+        nd = if i + 1 < n then b_get(bs, i + 1) else 0;
+        if nd < 48 || nd > 57 {
+          bad' = true;
+        };
+      };
+    }.bad;
+    if p0 >= n || b0 < 48 || b0 > 57 || bad_lead0 || bad_dot { false } else {
       match parse_f64_strict(tok) { #invalidNum -> false, _ -> true }
     }
   }
@@ -444,6 +443,17 @@ scan_unquoted_end(bs: Bytes, pos: int, delim: int[0..=255]) -> int {
     k' = k + 1;
   }.k
 }
+
+/// Returns `true` iff `bs[start..end_f]` contains an illegal `"` byte inside an unquoted CSV/TSV field.
+has_quote_in_span(bs: Bytes, start: int, end_f: int) -> bool = loop {
+  initial k = start;
+  initial .q = false;
+  while k < end_f && !q;
+  if b_get(bs, k) == 34 {
+    q' = true;
+  };
+  k' = k + 1;
+}.q;
 
 /// Decodes one RFC-8259 escape byte following `\` into its replacement string (`""` if unsupported).
 ///

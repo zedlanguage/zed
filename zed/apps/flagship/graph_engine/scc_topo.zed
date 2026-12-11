@@ -154,7 +154,7 @@ local tarjan_visit(g: CsrGraph, st0: TarjanSt, start: int) -> TarjanSt {
   }.st
 }
 
-/// Computes strongly connected components of [g] iteratively in `$O(V + E)` time.
+/// Computes strongly connected components of [g] iteratively in `$O(V + E)$` time.
 ///
 /// ## Params
 /// - [g]: Directed CSR graph.
@@ -188,7 +188,7 @@ tarjan_scc(g: CsrGraph) -> SccResult {
   )
 }
 
-/// Pushes integer [val] into binary min-heap [heap] in `$O(\log H)` time (`RC=1`).
+/// Pushes integer [val] into binary min-heap [heap] in `$O(\log H)$` time (`RC=1`).
 ///
 /// ## Params
 /// - [heap]: Owned min-heap of vertex IDs.
@@ -214,7 +214,7 @@ local int_heap_push(heap: [int], val: int) -> [int] {
   }.h
 }
 
-/// Pops minimum integer from non-empty binary min-heap [heap] in `$O(\log H)` time (`RC=1`).
+/// Pops minimum integer from non-empty binary min-heap [heap] in `$O(\log H)$` time (`RC=1`).
 ///
 /// ## Params
 /// - [heap]: Owned non-empty min-heap.

@@ -14,7 +14,7 @@ import contract_proof.{
   verify_truss_flat,
 };
 
-import crypto_digest.{blake3_bytes, ct_bytes_eq, sha256_bytes};
+import crypto_digest.{all_valid_bytes, blake3_bytes, ct_bytes_eq, sha256_bytes};
 
 /// Target binary format bound by an [AbcEnvelope] (`1` = ELF `\x7fELF`, `2` = WASM `\x00asm`).
 type ArtifactKind = int[1..=2];
@@ -212,12 +212,13 @@ verify_abc_envelope(env: AbcEnvelope, artifact_bytes: [int], pinned_wall_id: [in
     #declined(#badSchemaVersion)
   } else if env.artifact_kind != 1 && env.artifact_kind != 2 {
     #declined(#badArtifactKind)
-  } else if !has_valid_artifact_magic(env.artifact_kind, artifact_bytes) {
+  } else if !has_valid_artifact_magic(env.artifact_kind, artifact_bytes) || !all_valid_bytes(artifact_bytes) {
     #declined(#badArtifactMagic)
-  } else if pinned_wall_id.len == 0 || env.wall_id.len == 0 { #declined(#emptyWallId) } else if !ct_bytes_eq(
-    env.wall_id,
-    pinned_wall_id,
-  ) { #declined(#wallIdMismatch) } else {
+  } else if pinned_wall_id.len == 0 || env.wall_id.len == 0 {
+    #declined(#emptyWallId)
+  } else if !all_valid_bytes(env.wall_id)
+    || !all_valid_bytes(pinned_wall_id)
+    || !ct_bytes_eq(env.wall_id, pinned_wall_id) { #declined(#wallIdMismatch) } else {
     recomputed = compute_abc_envelope_digest(
       env.pkg_version,
       env.schema_version,
@@ -228,9 +229,13 @@ verify_abc_envelope(env: AbcEnvelope, artifact_bytes: [int], pinned_wall_id: [in
       env.axiom_lines,
       env.contract_digest,
     );
-    if env.contract_digest.len == 0 || !ct_bytes_eq(recomputed, env.envelope_digest) {
-      #declined(#envelopeDigestMismatch)
-    } else {
+    if env.contract_digest.len == 0
+      || !all_valid_bytes(env.contract_digest)
+      || !all_valid_bytes(env.envelope_digest)
+      || !all_valid_bytes(env.expected_blake3)
+      || !all_valid_bytes(env.expected_sha256)
+      || !all_valid_bytes(env.axiom_lines)
+      || !ct_bytes_eq(recomputed, env.envelope_digest) { #declined(#envelopeDigestMismatch) } else {
       match verify_lean_axioms(env.axiom_lines) {
         #err(bad_idx) -> #declined(#forbiddenAxiom(bad_idx)),
         #ok(ax_cnt) -> if env.expected_blake3.len != 32
@@ -377,8 +382,28 @@ abc_cert_self_check() -> int {
     #certified(_) -> 1,
     _ -> 0,
   };
+  bad_cd = match verify_abc_envelope(
+    env_elf with {
+      contract_digest = pub_p.publication_seal.set(0, byte_at(pub_p.publication_seal, 0) + 256)
+        else #outOfBounds -> [],
+    },
+    elf,
+    wall,
+  ) {
+    #declined(#envelopeDigestMismatch) -> 1,
+    _ -> 0,
+  };
+  bad_ab = match verify_abc_envelope(env_elf, [0x7F, 0x45, 0x4C, 0x46, 258, 1, 1, 0], wall) {
+    #declined(#badArtifactMagic) -> 1,
+    _ -> 0,
+  };
+  bad_seal = match verify_abc_envelope(env_elf with { envelope_digest = blake3_bytes([0]) }, elf, wall) {
+    #declined(#envelopeDigestMismatch) -> 1,
+    _ -> 0,
+  };
   ok_o1 = lookup_axiom_whitelist_o1(build_axiom_table_o1(8), 2);
-  if ok_elf + ok_wasm + bad_b + bad_w + bad_s + bad_ib + ok_t1 + ok_t2 + ok_o1 == 9 then 909 else 0
+  if ok_elf + ok_wasm + bad_b + bad_w + bad_s + bad_ib + ok_t1 + ok_t2 + bad_cd + bad_ab + bad_seal + ok_o1
+    == 12 { 909 } else { 0 }
 }
 
 /// Entry point returning `909` when all ABC & contract-scoped `zed.proof` checks pass.

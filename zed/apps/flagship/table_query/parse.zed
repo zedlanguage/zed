@@ -14,6 +14,7 @@ import util.{
   get_bool,
   get_int,
   get_str,
+  has_quote_in_span,
   is_valid_json_number,
   is_ws,
   scan_unquoted_end,
@@ -87,12 +88,16 @@ local step_delim_row(bs: Bytes, delim: int[0..=255], st: DelimRowSt) -> DelimRow
     }
   } else {
     end_f = scan_unquoted_end(bs, st.p, delim);
-    fs = st.fields.push(b_str(bs, st.p, end_f));
-    if end_f >= n { st with { fields = fs, p = n, done = true } } else {
-      sep = b_get(bs, end_f);
-      if sep == delim { st with { fields = fs, p = end_f + 1 } } else {
-        adv = if sep == 13 && end_f + 1 < n && b_get(bs, end_f + 1) == 10 then end_f + 2 else end_f + 1;
-        st with { fields = fs, p = adv, done = true }
+    if has_quote_in_span(bs, st.p, end_f) {
+      st with { err = "unexpected quote in unquoted CSV/TSV field", done = true }
+    } else {
+      fs = st.fields.push(b_str(bs, st.p, end_f));
+      if end_f >= n { st with { fields = fs, p = n, done = true } } else {
+        sep = b_get(bs, end_f);
+        if sep == delim { st with { fields = fs, p = end_f + 1 } } else {
+          adv = if sep == 13 && end_f + 1 < n && b_get(bs, end_f + 1) == 10 then end_f + 2 else end_f + 1;
+          st with { fields = fs, p = adv, done = true }
+        }
       }
     }
   }
@@ -430,7 +435,7 @@ local jsonl_acc_push(acc: JsonlAcc, ks: [Utf8String], vs: [Utf8String], okv: [bo
   )
 }
 
-/// Parses flat JSON-lines (NDJSON) text into a typed columnar [Table] in `$O(N \log C)` time.
+/// Parses flat JSON-lines (NDJSON) text into a typed columnar [Table] in `$O(N \log C)$` time.
 ///
 /// ## Params
 /// - [text]: Multi-line JSON-lines input (one flat JSON object per non-empty line).

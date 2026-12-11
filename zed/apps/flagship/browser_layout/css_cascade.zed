@@ -208,7 +208,7 @@ compute_node_style(dom: DomTree, sheet: Stylesheet, nid: int) -> [int] {
   }
 }
 
-/// Computes the flat stride-7 computed styles table for every node in [dom] in `$O(N)` time.
+/// Computes the flat stride-7 computed styles table for every node in [dom] in `$O(N)$` time.
 ///
 /// ## Params
 /// - [dom]: Parsed DOM tree.

@@ -7,7 +7,15 @@
 //! (`live_objects() == 0`), and Cranelift-vs-LLVM timing parity, paired with hash-scoped diamond `zed.pins`
 //! verification.
 
-import blake3_pins.{PkgByteEntry, bp_blake3, bp_bytes_eq, bp_digest_prefix8, bp_get, bp_hash_pkg_entries};
+import blake3_pins.{
+  PkgByteEntry,
+  bp_all_bytes_u8,
+  bp_blake3,
+  bp_bytes_eq,
+  bp_digest_prefix8,
+  bp_get,
+  bp_hash_pkg_entries,
+};
 
 import diamond_pins.{DepNode, DiamondCertified, resolve_diamond_graph};
 
@@ -75,11 +83,18 @@ local imax(a: int, b: int) -> int = if a > b then a else b;
 /// Returns the smaller of [a] and [b].
 local imin(a: int, b: int) -> int = if a < b then a else b;
 
-/// Validates one [TierObservation] against exit code, reference canonical stdout, heap leaks, ELF size
-/// ceiling, and compiler symbol hygiene.
-local check_one_tier(obs: TierObservation, ref_stdout: [int], require_elf: bool, max_elf_bytes: int) -> #ok
-  | #err(ConformanceReject) {
-  if obs.exit_code != 0 { #err(#nonZeroExit(obs.tier, obs.exit_code)) } else if !bp_bytes_eq(
+/// Validates one [TierObservation] against expected [want_tier], exit code, reference canonical stdout, byte
+/// range, heap leaks, ELF size ceiling, and compiler symbol hygiene.
+local check_one_tier(
+  obs: TierObservation,
+  want_tier: ExecTier,
+  ref_stdout: [int],
+  require_elf: bool,
+  max_elf_bytes: int,
+) -> #ok | #err(ConformanceReject) {
+  if obs.tier != want_tier || !bp_all_bytes_u8(obs.stdout_bytes) {
+    #err(#stdoutMismatch(obs.tier))
+  } else if obs.exit_code != 0 { #err(#nonZeroExit(obs.tier, obs.exit_code)) } else if !bp_bytes_eq(
     obs.stdout_bytes,
     ref_stdout,
   ) { #err(#stdoutMismatch(obs.tier)) } else if obs.live_objects != 0 {
@@ -108,16 +123,18 @@ local check_timing_parity(clif_us: int, llvm_us: int, max_ratio_x100: int) -> #o
 /// Audits all 5 execution tiers and Cranelift-vs-LLVM timing parity for one real `.zed` program.
 verify_program_conformance(p: ProgramConformanceInput) -> #ok | #err(ConformanceReject) {
   ref_out = p.kernel_obs.stdout_bytes;
-  if p.max_elf_bytes <= 0 { #err(#elfSizeInvalid(3, p.cranelift_aot_obs.elf_size_bytes)) } else {
-    match check_one_tier(p.kernel_obs, ref_out, false, p.max_elf_bytes) {
+  if p.program_name.len == 0 || !bp_all_bytes_u8(p.program_name) {
+    #err(#stdoutMismatch(0))
+  } else if p.max_elf_bytes <= 0 { #err(#elfSizeInvalid(3, p.cranelift_aot_obs.elf_size_bytes)) } else {
+    match check_one_tier(p.kernel_obs, 0, ref_out, false, p.max_elf_bytes) {
       #err(e) -> #err(e),
-      #ok -> match check_one_tier(p.jit_pre_obs, ref_out, false, p.max_elf_bytes) {
+      #ok -> match check_one_tier(p.jit_pre_obs, 1, ref_out, false, p.max_elf_bytes) {
         #err(e) -> #err(e),
-        #ok -> match check_one_tier(p.jit_post_obs, ref_out, false, p.max_elf_bytes) {
+        #ok -> match check_one_tier(p.jit_post_obs, 2, ref_out, false, p.max_elf_bytes) {
           #err(e) -> #err(e),
-          #ok -> match check_one_tier(p.cranelift_aot_obs, ref_out, true, p.max_elf_bytes) {
+          #ok -> match check_one_tier(p.cranelift_aot_obs, 3, ref_out, true, p.max_elf_bytes) {
             #err(e) -> #err(e),
-            #ok -> match check_one_tier(p.llvm_aot_obs, ref_out, true, p.max_elf_bytes) {
+            #ok -> match check_one_tier(p.llvm_aot_obs, 4, ref_out, true, p.max_elf_bytes) {
               #err(e) -> #err(e),
               #ok -> check_timing_parity(
                 p.cranelift_aot_obs.exec_time_us,
@@ -137,7 +154,9 @@ evaluate_corpus_conformance(
   programs: [ProgramConformanceInput],
   coexisting_diamond_pkgs: int,
 ) -> ConformanceVerdict {
-  if programs.len == 0 { #declined(#emptyCorpus) } else {
+  if programs.len == 0 { #declined(#emptyCorpus) } else if coexisting_diamond_pkgs < 0 {
+    #declined(#diamondPinFailed)
+  } else {
     empty_bs: [int] = [];
     z_obs = TierObservation(
       tier: 0,

@@ -152,11 +152,20 @@ position_children(dom: DomTree, styles: [int], xs0: [int], ys0: [int], ws: [int]
 ///
 /// ## Returns
 /// Array of node IDs in parent-before-child BFS order.
-subtree_bfs(dom: DomTree, styles: [int], root_u: int, only_vis: bool) -> [int] = if root_u < 0
-  || root_u >= dom.tags.len
-  || only_vis && style_get(styles, root_u, 4) == 2 { [] } else {
+subtree_bfs(dom: DomTree, styles: [int], root_u: int, only_vis: bool) -> [int] {
+  req = BfsReq(root: root_u, only_vis:);
+  subtree_bfs_req(dom, styles, req)
+}
+
+/// Packed BFS query preventing duplicate partial-evaluation specializations of [subtree_bfs_req].
+local struct BfsReq { root: int, only_vis: bool }
+
+/// Single shared BFS implementation over [dom] and [styles] configured by [req].
+local subtree_bfs_req(dom: DomTree, styles: [int], req: BfsReq) -> [int] = if req.root < 0
+  || req.root >= dom.tags.len
+  || req.only_vis && style_get(styles, req.root, 4) == 2 { [] } else {
   loop {
-    initial .q: [int] = [root_u];
+    initial .q: [int] = [req.root];
     initial head = 0;
     while head < q.len;
     u = get_int(q, head, 0);
@@ -164,7 +173,7 @@ subtree_bfs(dom: DomTree, styles: [int], root_u: int, only_vis: bool) -> [int] =
       initial c = get_int(dom.first_child, u, -1);
       initial .q2 = q;
       while c >= 0;
-      if !only_vis || style_get(styles, c, 4) != 2 {
+      if !req.only_vis || style_get(styles, c, 4) != 2 {
         q2' = q2.push(c);
       };
       c' = get_int(dom.next_sibling, c, -1);
@@ -173,7 +182,7 @@ subtree_bfs(dom: DomTree, styles: [int], root_u: int, only_vis: bool) -> [int] =
   }.q
 };
 
-/// Performs a full iterative `$O(N)` style cascade and box-model layout pass over [dom] and [sheet].
+/// Performs a full iterative `$O(N)$` style cascade and box-model layout pass over [dom] and [sheet].
 ///
 /// ## Params
 /// - [dom]: Parsed DOM tree.

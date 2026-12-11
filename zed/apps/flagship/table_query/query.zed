@@ -1,17 +1,14 @@
-//! Columnar query pipeline: `filter`, `project`, `group_by` (Neumaier compensated), and `$O(n \log n)` sort.
+//! Columnar query pipeline: `filter`, `project`, `group_by` (Neumaier compensated), and `$O(n \log n)$` sort.
 //!
 //! All operators are strictly iterative (`<= O(n log n)` worst-case) and preserve deterministic ordering.
 
-import table.{Table, table_cell_str, table_col_index, table_gather_rows};
+import table.{CellVal, Table, get_cell, table_cell_str, table_col_index, table_gather_rows};
 
 import util.{
   b_get,
   b_str,
   cmp_str,
-  fill_bools,
-  fill_f64s,
   fill_ints,
-  get_bool,
   get_f64,
   get_int,
   get_str,
@@ -33,7 +30,19 @@ import util.{
 local eval_op(op: int, cmp: int) -> bool = if op == 0 then cmp == 0 else if op == 1 then cmp != 0 else if op
   == 2 then cmp <= 0 else if op == 3 then cmp >= 0 else if op == 4 then cmp < 0 else cmp > 0;
 
+/// Matches comparison operator starting at [p] in [bs], returning `(op_code, op_len)` or `(-1, 0)`.
+local match_filter_op(bs: Bytes, p: int, n: int) -> (int, int) {
+  b = b_get(bs, p);
+  b1 = if p + 1 < n then b_get(bs, p + 1) else 0;
+  if b == 61 && b1 == 61 then (0, 2) else if b == 33 && b1 == 61 then (1, 2) else if b == 60
+    && b1 == 61 then (2, 2) else if b == 62 && b1 == 61 then (3, 2) else if b == 60 then (4, 1) else if b
+    == 62 then (5, 1) else (-1, 0)
+}
+
 /// Parses a single filter clause `<col> <op> <lit>` into `(col, op_code, lit)` or `#queryError(msg)`.
+///
+/// Scans left-to-right outside double-quoted string literals so operators inside quoted values (such as
+/// `name != "a==b"`) never hijack the split.
 ///
 /// ## Params
 /// - [clause]: Trimmed predicate clause string.
@@ -42,23 +51,47 @@ local eval_op(op: int, cmp: int) -> bool = if op == 0 then cmp == 0 else if op =
 /// `#ok((col_name, op_code, literal))` or `#queryError(msg)`.
 local parse_filter_clause(clause: Utf8String) -> #ok((Utf8String, int, Utf8String))
   | #queryError(Utf8String) {
-  ops = ["==", "!=", "<=", ">=", "<", ">"];
-  st = loop oi {
-    initial .found_op = -1;
-    initial .lhs = "";
-    initial .rhs = "";
-    while oi < 6 && found_op < 0;
-    parts = clause.split(get_str(ops, oi, ""));
-    if parts.len == 2 {
-      found_op' = oi;
-      lhs' = get_str(parts, 0, "").trim();
-      rhs' = get_str(parts, 1, "").trim();
+  bs = clause.bytes();
+  n = bs.len;
+  st = loop {
+    initial p = 0;
+    initial in_q = false;
+    initial .op = -1;
+    initial .pos = -1;
+    initial .olen = 0;
+    while p < n && op < 0;
+    if b_get(bs, p) == 34 {
+      in_q' = !in_q;
+      p' = p + 1;
+    } else if !in_q {
+      (mo, ml) = match_filter_op(bs, p, n);
+      if mo >= 0 {
+        op' = mo;
+        pos' = p;
+        olen' = ml;
+      } else {
+        p' = p + 1;
+      };
+    } else {
+      p' = p + 1;
     };
   };
-  if st.found_op < 0 || st.lhs.byte_len == 0 || st.rhs.byte_len == 0 {
-    #queryError("invalid filter clause `" ++ clause ++ "`")
-  } else { #ok((st.lhs, st.found_op, st.rhs)) }
+  if st.op < 0 { #queryError("invalid filter clause `" ++ clause ++ "`") } else {
+    lhs = b_str(bs, 0, st.pos).trim();
+    rhs = b_str(bs, st.pos + st.olen, n).trim();
+    if lhs.byte_len == 0 || rhs.byte_len == 0 {
+      #queryError("invalid filter clause `" ++ clause ++ "`")
+    } else { #ok((lhs, st.op, rhs)) }
+  }
 }
+
+/// Compares non-null [cell] against typed literal [rhs] returning `-1`, `0`, or `1`.
+local cmp_cell_val(cell: CellVal, rhs: CellVal) -> int = match cell {
+  #i(a) -> match rhs { #i(b) -> if a < b then -1 else if a > b then 1 else 0, _ -> 0 },
+  #f(a) -> match rhs { #f(b) -> if a < b then -1 else if a > b then 1 else 0, _ -> 0 },
+  #s(a) -> match rhs { #s(b) -> cmp_str(a, b), _ -> 0 },
+  #null -> 0,
+};
 
 /// Applies a single parsed predicate `(col, op, lit)` over active rows [keep] of [t].
 ///
@@ -74,33 +107,15 @@ local parse_filter_clause(clause: Utf8String) -> #ok((Utf8String, int, Utf8Strin
 local apply_one_filter(t: Table, keep: [int], col: int, op: int, lit: Utf8String) -> [int]
   | #queryError(Utf8String) {
   ct = get_int(t.col_types, col, 2);
-  base = col * t.n_rows;
-  if ct < 2 {
-    rhs_opt = if ct == 0 {
-      match parse_int_strict(lit) {
-        #invalidNum -> #queryError("expected integer literal for int column, got `" ++ lit ++ "`"),
-        iv -> #ok(f64(iv)),
-      }
-    } else {
-      match parse_f64_strict(lit) {
-        #invalidNum -> #queryError("expected float literal for float column, got `" ++ lit ++ "`"),
-        fv -> #ok(fv),
-      }
-    };
-    match rhs_opt {
-      #queryError(m) -> #queryError(m),
-      #ok(rhs) -> loop i {
-        initial .out: [int] = [];
-        while i < keep.len;
-        r = get_int(keep, i, 0);
-        if get_bool(t.valid, base + r, false) {
-          v = get_f64(t.num_cells, base + r, 0.0);
-          c = if v < rhs then -1 else if v > rhs then 1 else 0;
-          if eval_op(op, c) {
-            out' = out.push(r);
-          };
-        };
-      }.out,
+  parsed: #ok(CellVal) | #queryError(Utf8String) = if ct == 0 {
+    match parse_int_strict(lit) {
+      #invalidNum -> #queryError("expected integer literal for int column, got `" ++ lit ++ "`"),
+      iv -> #ok(#i(iv)),
+    }
+  } else if ct == 1 {
+    match parse_f64_strict(lit) {
+      #invalidNum -> #queryError("expected float literal for float column, got `" ++ lit ++ "`"),
+      fv -> #ok(#f(fv)),
     }
   } else {
     lbs = lit.bytes();
@@ -108,17 +123,22 @@ local apply_one_filter(t: Table, keep: [int], col: int, op: int, lit: Utf8String
     unq = if nb >= 2 && b_get(lbs, 0) == 34 && b_get(lbs, nb - 1) == 34 { b_str(lbs, 1, nb - 1) } else {
       lit
     };
-    loop i {
-      initial .out: [int] = [];
-      while i < keep.len;
-      r = get_int(keep, i, 0);
-      if get_bool(t.valid, base + r, false) {
-        c = cmp_str(get_str(t.str_cells, base + r, ""), unq);
-        if eval_op(op, c) {
+    #ok(#s(unq))
+  };
+  match parsed {
+    #queryError(m) -> #queryError(m),
+    #ok(rhs) -> {
+      base = col * t.n_rows;
+      loop i {
+        initial .out: [int] = [];
+        while i < keep.len;
+        r = get_int(keep, i, 0);
+        cv = get_cell(t.cells, base + r);
+        if match cv { #null -> false, _ -> eval_op(op, cmp_cell_val(cv, rhs)) } {
           out' = out.push(r);
         };
-      };
-    }.out
+      }.out
+    },
   }
 }
 
@@ -142,7 +162,7 @@ local eval_filter_clause(t: Table, keep: [int], cl: Utf8String) -> [int]
   }
 };
 
-/// Filters [t] by a `&&`-conjunction of typed predicates `<col> <op> <lit>` in `$O(R \cdot P)` time.
+/// Filters [t] by a `&&`-conjunction of typed predicates `<col> <op> <lit>` in `$O(R \cdot P)$` time.
 ///
 /// ## Params
 /// - [t]: Source table.
@@ -173,68 +193,67 @@ table_filter(t: Table, expr: Utf8String) -> Table | #queryError(Utf8String) {
   if st.err.byte_len > 0 then #queryError(st.err) else table_gather_rows(t, st.keep)
 }
 
-/// Projects and reorders columns [cols] from [t] in `$O(R \cdot K)` time.
+/// Projects and reorders unique columns [cols] from [t] in `$O(R \cdot K)$` time.
 ///
 /// ## Params
 /// - [t]: Source table.
-/// - [cols]: Ordered list of column names to retain.
+/// - [cols]: Ordered list of distinct column names to retain.
 ///
 /// ## Returns
-/// Projected [Table] or `#queryError(msg)` if any column is missing.
+/// Projected [Table] or `#queryError(msg)` if any column is missing or duplicated.
 table_project(t: Table, cols: [Utf8String]) -> Table | #queryError(Utf8String) = if cols.len == 0 {
   #queryError("projection requires at least one column")
 } else {
+  empty_m: Map(Utf8String, int) = Map();
   res = loop i {
+    initial seen = empty_m;
     initial .cids: [int] = [];
     initial .names: [Utf8String] = [];
     initial .types: [int] = [];
     initial .err = "";
     while i < cols.len && err.byte_len == 0;
     nm = get_str(cols, i, "").trim();
-    match table_col_index(t, nm) {
-      #notFound -> {
-        err' = "unknown select column `" ++ nm ++ "`";
-      },
-      cidx -> {
-        cids' = cids.push(cidx);
-        names' = names.push(nm);
-        types' = types.push(get_int(t.col_types, cidx, 2));
-      },
+    if (seen.get(nm) else #notFound -> -1) >= 0 {
+      err' = "duplicate select column `" ++ nm ++ "`";
+    } else {
+      match table_col_index(t, nm) {
+        #notFound -> {
+          err' = "unknown select column `" ++ nm ++ "`";
+        },
+        cidx -> {
+          seen' = seen.set(nm, 1);
+          cids' = cids.push(cidx);
+          names' = names.push(nm);
+          types' = types.push(get_int(t.col_types, cidx, 2));
+        },
+      };
     };
   };
   if res.err.byte_len > 0 { #queryError(res.err) } else {
-    packed = loop i {
-      initial .nc: [f64] = [];
-      initial .sc: [Utf8String] = [];
-      initial .vl: [bool] = [];
-      while i < res.cids.len;
-      b = get_int(res.cids, i, 0) * t.n_rows;
-      cp = loop r {
-        initial .an = nc;
-        initial .as_ = sc;
-        initial .av = vl;
-        while r < t.n_rows;
-        an' = an.push(get_f64(t.num_cells, b + r, 0.0));
-        as_' = as_.push(get_str(t.str_cells, b + r, ""));
-        av' = av.push(get_bool(t.valid, b + r, false));
-      };
-      nc' = cp.an;
-      sc' = cp.as_;
-      vl' = cp.av;
-    };
     Table(
       col_names: res.names,
       col_types: res.types,
       n_rows: t.n_rows,
       n_cols: res.cids.len,
-      num_cells: packed.nc,
-      str_cells: packed.sc,
-      valid: packed.vl,
+      cells: gather_projected_cells(t, res.cids),
     )
   }
 };
 
 /// Accumulator holding per-group Neumaier aggregates during `table_group_by`.
+
+/// Copies columns [cids] from [t] into a compact column-major [CellVal] slab.
+local gather_projected_cells(t: Table, cids: [int]) -> [CellVal] {
+  nr = t.n_rows;
+  if nr <= 0 { [] } else {
+    for k in 0..<cids.len * nr {
+      ci = k div nr;
+      r = k mod nr;
+      get_cell(t.cells, get_int(cids, ci, 0) * nr + r)
+    }
+  }
+}
+
 ///
 /// ## Fields
 /// - [gmap]: Map from group key string to dense group index.
@@ -292,37 +311,31 @@ local group_acc_add(acc: GroupAcc, kstr: Utf8String, v: f64) -> GroupAcc {
   }
 }
 
-/// Appends all elements of [src] onto [dst] in `$O(|src|)` time without pulling in `ArrayConcat`.
-///
-/// ## Params
-/// - [dst]: Owned destination float array.
-/// - [src]: Source float array.
-///
-/// ## Returns
-/// Concatenated float array.
-local push_all_f64(dst: [f64], src: [f64]) -> [f64] = loop i {
-  initial .out = dst;
-  while i < src.len;
-  out' = out.push(get_f64(src, i, 0.0));
-}.out;
-
-/// Appends [n] empty strings onto [dst] in `$O(n)` time.
-///
-/// ## Params
-/// - [dst]: Owned destination string array.
-/// - [n]: Number of empty strings to append.
-///
-/// ## Returns
-/// Extended string array.
-local push_empty_strs(dst: [Utf8String], n: int) -> [Utf8String] = loop i {
-  initial .out = dst;
-  while i < n;
-  out' = out.push("");
-}.out;
+/// Materializes the 6-column `[key, count, sum, min, max, mean]` [CellVal] slab from [acc].
+local build_group_cells(acc: GroupAcc) -> [CellVal] {
+  g = acc.gkeys.len;
+  if g <= 0 { [] } else {
+    for k in 0..<g * 6 {
+      col = k div g;
+      j = k mod g;
+      match col {
+        0 -> #s(get_str(acc.gkeys, j, "")),
+        1 -> #i(get_int(acc.cnts, j, 0)),
+        2 -> #f(get_f64(acc.sums, j, 0.0) + get_f64(acc.comps, j, 0.0)),
+        3 -> #f(get_f64(acc.mins, j, 0.0)),
+        4 -> #f(get_f64(acc.maxs, j, 0.0)),
+        _ -> {
+          cnt = get_int(acc.cnts, j, 1);
+          #f((get_f64(acc.sums, j, 0.0) + get_f64(acc.comps, j, 0.0)) / f64(cnt))
+        },
+      }
+    }
+  }
+}
 
 /// Groups [t] by [key_col] using `Map` indexing and aggregates numeric [val_col] via Neumaier summation.
 ///
-/// Produces `[key_col, "count", "sum", "min", "max", "mean"]` in `$O(R \log G)` time.
+/// Produces `[key_col, "count", "sum", "min", "max", "mean"]` in `$O(R \log G)$` time.
 ///
 /// ## Params
 /// - [t]: Source table.
@@ -346,32 +359,19 @@ table_group_by(t: Table, key_col: Utf8String, val_col: Utf8String) -> Table
       acc = loop r {
         initial .a = acc0;
         while r < t.n_rows;
-        if get_bool(t.valid, kbase + r, false) && get_bool(t.valid, vbase + r, false) {
-          a' = group_acc_add(a, table_cell_str(t, kc, r), get_f64(t.num_cells, vbase + r, 0.0));
+        kv = get_cell(t.cells, kbase + r);
+        vv = get_cell(t.cells, vbase + r);
+        if match kv { #null -> false, _ -> true } && match vv { #i(_) -> true, #f(_) -> true, _ -> false } {
+          fv = match vv { #i(iv) -> f64(iv), #f(x) -> x, _ -> 0.0 };
+          a' = group_acc_add(a, table_cell_str(t, kc, r), fv);
         };
       }.a;
-      g = acc.gkeys.len;
-      st = loop j {
-        initial .fc_cnt: [f64] = [];
-        initial .fc_sum: [f64] = [];
-        initial .fc_mean: [f64] = [];
-        while j < g;
-        cnt = get_int(acc.cnts, j, 1);
-        s_tot = get_f64(acc.sums, j, 0.0) + get_f64(acc.comps, j, 0.0);
-        fc_cnt' = fc_cnt.push(f64(cnt));
-        fc_sum' = fc_sum.push(s_tot);
-        fc_mean' = fc_mean.push(s_tot / f64(cnt));
-      };
-      num0 = push_all_f64(push_all_f64(fill_f64s(g, 0.0), st.fc_cnt), st.fc_sum);
-      num1 = push_all_f64(push_all_f64(push_all_f64(num0, acc.mins), acc.maxs), st.fc_mean);
       Table(
         col_names: [key_col, "count", "sum", "min", "max", "mean"],
         col_types: [2, 0, 1, 1, 1, 1],
-        n_rows: g,
+        n_rows: acc.gkeys.len,
         n_cols: 6,
-        num_cells: num1,
-        str_cells: push_empty_strs(acc.gkeys, g * 5),
-        valid: fill_bools(g * 6, true),
+        cells: build_group_cells(acc),
       )
     },
   },
@@ -390,14 +390,12 @@ table_group_by(t: Table, key_col: Utf8String, val_col: Utf8String) -> Table
 /// `true` iff [ra] should appear before [rb] (preserving stability on equal keys).
 local row_leq(t: Table, col: int, descending: bool, ra: int, rb: int) -> bool {
   base = col * t.n_rows;
-  va = get_bool(t.valid, base + ra, false);
-  vb = get_bool(t.valid, base + rb, false);
-  if !va && !vb { true } else if !va { false } else if !vb { true } else {
-    cmp = if get_int(t.col_types, col, 2) < 2 {
-      a = get_f64(t.num_cells, base + ra, 0.0);
-      b = get_f64(t.num_cells, base + rb, 0.0);
-      if a < b then -1 else if a > b then 1 else 0
-    } else { cmp_str(get_str(t.str_cells, base + ra, ""), get_str(t.str_cells, base + rb, "")) };
+  ca = get_cell(t.cells, base + ra);
+  cb = get_cell(t.cells, base + rb);
+  na = match ca { #null -> true, _ -> false };
+  nb = match cb { #null -> true, _ -> false };
+  if na && nb { true } else if na { false } else if nb { true } else {
+    cmp = cmp_cell_val(ca, cb);
     if descending then cmp >= 0 else cmp <= 0
   }
 }

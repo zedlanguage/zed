@@ -33,6 +33,15 @@ local struct CliPlan {
   out_fmt: Utf8String,
 }
 
+/// Applies one parsed CLI option `(flag, val)` onto [plan], rejecting unknown flags fail-closed.
+local apply_cli_flag(plan: CliPlan, flag: Utf8String, val: Utf8String) -> #ok(CliPlan)
+  | #err(Utf8String) = if flag == "--filter" { #ok(plan with { filter_expr = val }) } else if flag
+  == "--group" { #ok(plan with { group_spec = val }) } else if flag == "--select" {
+  #ok(plan with { select_spec = val })
+} else if flag == "--order" { #ok(plan with { order_spec = val }) } else if flag == "--out" {
+  #ok(plan with { out_fmt = val })
+} else { #err("unknown option `" ++ flag ++ "`\n") };
+
 /// Parses CLI arguments [args] into a [CliPlan], rejecting unknown or incomplete flags.
 ///
 /// ## Params
@@ -44,51 +53,36 @@ local parse_cli_args(args: [Utf8String]) -> #ok(CliPlan) | #err(Utf8String) = if
   u1 = "usage: table_query <csv|tsv|jsonl> <input> [--filter ...] [--group k:v] ";
   #err(u1 ++ "[--select ...] [--order col:asc] [--out csv|json|table]\n")
 } else {
-  fmt = get_str(args, 1, "");
-  data = get_str(args, 2, "");
+  plan0 = CliPlan(
+    fmt: get_str(args, 1, ""),
+    data: get_str(args, 2, ""),
+    filter_expr: "",
+    group_spec: "",
+    select_spec: "",
+    order_spec: "",
+    out_fmt: "csv",
+  );
   st = loop {
     initial i = 3;
-    initial .flt = "";
-    initial .grp = "";
-    initial .sel = "";
-    initial .ord = "";
-    initial .outf = "csv";
+    initial .plan = plan0;
     initial .err = "";
     while i < args.len && err.byte_len == 0;
     flag = get_str(args, i, "");
     if i + 1 >= args.len {
       err' = "missing value for option `" ++ flag ++ "`\n";
     } else {
-      val = get_str(args, i + 1, "");
-      if flag == "--filter" {
-        flt' = val;
-      } else if flag == "--group" {
-        grp' = val;
-      } else if flag == "--select" {
-        sel' = val;
-      } else if flag == "--order" {
-        ord' = val;
-      } else if flag == "--out" {
-        outf' = val;
-      } else {
-        err' = "unknown option `" ++ flag ++ "`\n";
+      match apply_cli_flag(plan, flag, get_str(args, i + 1, "")) {
+        #err(m) -> {
+          err' = m;
+        },
+        #ok(np) -> {
+          plan' = np;
+          i' = i + 2;
+        },
       };
-      i' = i + 2;
     };
   };
-  if st.err.byte_len > 0 { #err(st.err) } else {
-    #ok(
-      CliPlan(
-        fmt:,
-        data:,
-        filter_expr: st.flt,
-        group_spec: st.grp,
-        select_spec: st.sel,
-        order_spec: st.ord,
-        out_fmt: st.outf,
-      ),
-    )
-  }
+  if st.err.byte_len > 0 then #err(st.err) else #ok(st.plan)
 };
 
 /// Executes all optional query stages (`filter -> group_by -> select -> order_by`) over [t0].
@@ -120,11 +114,13 @@ local run_pipeline(t0: Table, p: CliPlan) -> Table | #queryError(Utf8String) {
             #queryError(m) -> #queryError(m),
             t3 -> if p.order_spec.byte_len > 0 {
               op = p.order_spec.split(":");
-              col = get_str(op, 0, "").trim();
-              dir = if op.len >= 2 then get_str(op, 1, "asc").trim().lower() else "asc";
-              if dir != "asc" && dir != "desc" then #queryError(
-                "invalid sort direction `" ++ dir ++ "`",
-              ) else table_order_by(t3, col, dir == "desc")
+              if op.len > 2 { #queryError("expected --order <col>[:asc|:desc]") } else {
+                col = get_str(op, 0, "").trim();
+                dir = if op.len == 2 then get_str(op, 1, "asc").trim().lower() else "asc";
+                if dir != "asc" && dir != "desc" then #queryError(
+                  "invalid sort direction `" ++ dir ++ "`",
+                ) else table_order_by(t3, col, dir == "desc")
+              }
             } else { t3 },
           }
         },

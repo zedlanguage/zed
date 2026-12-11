@@ -2,9 +2,9 @@
 //!
 //! Pure formatting module (`PortCaps = []`) emitting deterministic, byte-identical output across all tiers.
 
-import table.{Table, table_cell_str};
+import table.{Table, get_cell, table_cell_str};
 
-import util.{b_get, b_str, get_bool, get_int, get_str, pad_cell, repeat_str};
+import util.{b_get, b_str, get_int, get_str, pad_cell, repeat_str};
 
 /// Formats a control byte `0..=31` as a 6-character JSON `\u00XX` escape sequence.
 ///
@@ -144,15 +144,43 @@ format_json(t: Table) -> Utf8String = loop r {
     while c < t.n_cols;
     sep = if c > 0 then "," else "";
     key = json_escape(get_str(t.col_names, c, ""));
-    pos = c * t.n_rows + r;
-    val = if !get_bool(t.valid, pos, false) { "null" } else {
-      ct = get_int(t.col_types, c, 2);
-      if ct == 0 || ct == 1 then table_cell_str(t, c, r) else json_escape(table_cell_str(t, c, r))
+    val = match get_cell(t.cells, c * t.n_rows + r) {
+      #null -> "null",
+      #i(v) -> Utf8String(v),
+      #f(v) -> Utf8String(v),
+      #s(v) -> json_escape(v),
     };
     ln' = ln ++ sep ++ key ++ ":" ++ val;
   }.ln;
   out' = out ++ line ++ "}\n";
 }.out;
+
+/// Computes maximum display width per column of [t].
+local compute_col_widths(t: Table) -> [int] = loop c {
+  initial .ws: [int] = [];
+  while c < t.n_cols;
+  w0 = get_str(t.col_names, c, "").len;
+  wmax = loop r {
+    initial .w = w0;
+    while r < t.n_rows;
+    clen = table_cell_str(t, c, r).len;
+    if clen > w {
+      w' = clen;
+    };
+  }.w;
+  ws' = ws.push(wmax);
+}.ws;
+
+/// Formats one ASCII table row (header when `row < 0`, data row otherwise).
+local format_ascii_row(t: Table, widths: [int], row: int) -> Utf8String = loop c {
+  initial .ln = "|";
+  while c < t.n_cols;
+  w = get_int(widths, c, 0);
+  txt = if row < 0 then get_str(t.col_names, c, "") else table_cell_str(t, c, row);
+  right = row >= 0 && get_int(t.col_types, c, 2) != 2;
+  ln' = ln ++ " " ++ pad_cell(txt, w, right) ++ " |";
+}.ln
+  ++ "\n";
 
 /// Formats [t] as an aligned ASCII box table with right-aligned numeric columns and left-aligned strings.
 ///
@@ -162,44 +190,18 @@ format_json(t: Table) -> Utf8String = loop r {
 /// ## Returns
 /// Multi-line ASCII table string.
 format_ascii_table(t: Table) -> Utf8String {
-  widths = loop c {
-    initial .ws: [int] = [];
-    while c < t.n_cols;
-    w0 = get_str(t.col_names, c, "").len;
-    wmax = loop r {
-      initial .w = w0;
-      while r < t.n_rows;
-      clen = table_cell_str(t, c, r).len;
-      if clen > w {
-        w' = clen;
-      };
-    }.w;
-    ws' = ws.push(wmax);
-  }.ws;
+  widths = compute_col_widths(t);
   border = loop c {
     initial .b = "+";
     while c < t.n_cols;
     b' = b ++ repeat_str("-", get_int(widths, c, 0) + 2) ++ "+";
   }.b
     ++ "\n";
-  hdr = loop c {
-    initial .h = "|";
-    while c < t.n_cols;
-    w = get_int(widths, c, 0);
-    h' = h ++ " " ++ pad_cell(get_str(t.col_names, c, ""), w, false) ++ " |";
-  }.h
-    ++ "\n";
+  hdr = format_ascii_row(t, widths, -1);
   body = loop r {
     initial .out = border ++ hdr ++ border;
     while r < t.n_rows;
-    row_ln = loop c {
-      initial .ln = "|";
-      while c < t.n_cols;
-      w = get_int(widths, c, 0);
-      right = get_int(t.col_types, c, 2) != 2;
-      ln' = ln ++ " " ++ pad_cell(table_cell_str(t, c, r), w, right) ++ " |";
-    }.ln;
-    out' = out ++ row_ln ++ "\n";
+    out' = out ++ format_ascii_row(t, widths, r);
   }.out;
   body ++ border
 }

@@ -1,7 +1,15 @@
 //! Strict `zed.pins` parser and canonical emitter supporting `bytes <hex> <pkg>@<hash8>` hash-scoped
 //! dependency pins (`zed/apps/conformance_real/pin_parse.zed`, `PortCaps = []`).
 
-import blake3_pins.{bp_bytes_cmp, bp_bytes_eq, bp_digest_prefix8, bp_digest_to_hex64, bp_get, bp_set};
+import blake3_pins.{
+  bp_all_bytes_u8,
+  bp_bytes_cmp,
+  bp_bytes_eq,
+  bp_digest_prefix8,
+  bp_digest_to_hex64,
+  bp_get,
+  bp_set,
+};
 
 /// One validated `bytes` pin entry parsed from `zed.pins`.
 struct PinRecord { pkg_name: [int], hash8: [int], has_qualifier: bool, digest: [int] }
@@ -137,9 +145,9 @@ local parse_one_pin_line(buf: [int], start: int, end_pos: int, line_no: int) -> 
   }
 }
 
-/// Parses complete `zed.pins` UTF-8 bytes in `O(text.len)` time, failing closed on any syntax, hex,
+/// Parses complete `zed.pins` UTF-8 bytes in `O(text.len)` time, failing closed on any syntax, hex, non-byte,
 /// package-name, or `<hash8>` qualifier mismatch error.
-parse_zed_pins(text: [int]) -> ParsePinsRes {
+parse_zed_pins(text: [int]) -> ParsePinsRes = if !bp_all_bytes_u8(text) { #err(#malformedPinLine(1)) } else {
   n = text.len;
   st = loop i {
     initial start = 0;
@@ -164,7 +172,7 @@ parse_zed_pins(text: [int]) -> ParsePinsRes {
     };
   };
   match st.err { #ok -> #ok(st.out), #err(e) -> #err(e) }
-}
+};
 
 /// Canonical lexicographic ordering of two [PinRecord]s by `(pkg_name, hash8, digest)`.
 cmp_pin_record(a: PinRecord, b: PinRecord) -> int {

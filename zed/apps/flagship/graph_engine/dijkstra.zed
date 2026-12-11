@@ -35,7 +35,7 @@ local struct MinHeap { dists: [f64], nodes: [int] }
 /// `true` iff `(d1, u1) < (d2, u2)` lexicographically.
 local heap_lt(d1: f64, u1: int, d2: f64, u2: int) -> bool = d1 < d2 || d1 == d2 && u1 < u2;
 
-/// Pushes `(d, u)` onto binary min-heap [h] in `$O(\log H)` time (`RC=1`).
+/// Pushes `(d, u)` onto binary min-heap [h] in `$O(\log H)$` time (`RC=1`).
 ///
 /// ## Params
 /// - [h]: Owned min-heap.
@@ -68,7 +68,7 @@ local heap_push(h: MinHeap, d: f64, u: int) -> MinHeap {
   MinHeap(dists: st.ds, nodes: st.ns)
 }
 
-/// Pops the minimum `(dist, node)` pair from non-empty binary min-heap [h] in `$O(\log H)` time (`RC=1`).
+/// Pops the minimum `(dist, node)` pair from non-empty binary min-heap [h] in `$O(\log H)$` time (`RC=1`).
 ///
 /// ## Params
 /// - [h]: Owned non-empty min-heap.
@@ -167,7 +167,7 @@ local relax_neighbors(g: CsrGraph, st0: DijkState, u: int, du: f64) -> DijkState
 
 /// Computes single-source shortest paths from [src] on non-negative weighted [CsrGraph] [g].
 ///
-/// Runs in `$O((V + E) \log V)` time with zero native recursion and rejects negative edge weights.
+/// Runs in `$O((V + E) \log V)$` time with zero native recursion and rejects negative edge weights.
 ///
 /// ## Params
 /// - [g]: Weighted CSR graph.
@@ -209,7 +209,7 @@ dijkstra_shortest_paths(g: CsrGraph, src: int) -> DijkstraResult | #graphError(U
   }
 }
 
-/// Reconstructs the shortest path `[src, ..., dst]` from [res] iteratively in `$O(V)` time.
+/// Reconstructs the shortest path `[src, ..., dst]` from [res] iteratively in `$O(V)$` time.
 ///
 /// ## Params
 /// - [res]: Completed [DijkstraResult].

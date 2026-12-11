@@ -5,7 +5,7 @@
 //! kernel version, and obligation witness seal — never provider private implementation bytes — so swapping
 //! verified providers reuses caller proofs cleanly.
 
-import crypto_digest.{blake3_bytes, ct_bytes_eq};
+import crypto_digest.{all_valid_bytes, blake3_bytes, ct_bytes_eq};
 
 /// Verification grade (`0=Assumed`, `1=Checked`, `2=Proved`, `3=Axiom`).
 type ProofGrade = int[0..=3];
@@ -52,6 +52,9 @@ local push_le32(buf: [int], v: int) -> [int] = buf
   .push(bitAnd(shr(v, 16), 255))
   .push(bitAnd(shr(v, 24), 255));
 
+/// Appends little-endian 64-bit integer [v] to [buf], preventing 32-bit truncation aliasing.
+local push_le64(buf: [int], v: int) -> [int] = push_le32(push_le32(buf, v), shr(v, 32));
+
 /// Computes canonical length-prefixed BLAKE3-256 publication seal for a contract-scoped `zed.proof` entry.
 compute_contract_seal(
   pkg_id_hash: [int],
@@ -62,7 +65,7 @@ compute_contract_seal(
   witness_digest: [int],
   grade: int,
 ) -> [int] {
-  p0 = push_le32(push_le32([90, 80, 67, 49], kernel_version), grade);
+  p0 = push_le32(push_le64([90, 80, 67, 49], kernel_version), grade);
   p1 = push_le32(p0, pkg_id_hash.len).concat(pkg_id_hash);
   p2 = push_le32(p1, interface_sig_digest.len).concat(interface_sig_digest);
   p3 = push_le32(p2, decides_digest.len).concat(decides_digest);
@@ -119,18 +122,27 @@ verify_caller_against_contract(
   );
   if pub_cert.pkg_id_hash.len == 0
     || pub_cert.witness_digest.len == 0
+    || !all_valid_bytes(pub_cert.pkg_id_hash)
+    || !all_valid_bytes(pub_cert.witness_digest)
+    || !all_valid_bytes(pub_cert.publication_seal)
     || !ct_bytes_eq(seal, pub_cert.publication_seal) {
     #declined(#contractSealMismatch)
   } else if pub_cert.grade < 2 || pub_cert.grade > 3 {
     #declined(#contractGradeTooLow)
-  } else if pub_cert.kernel_version < 1 || pub_cert.kernel_version != query.kernel_version {
+  } else if pub_cert.kernel_version < 1
+    || pub_cert.kernel_version > 0x7FFF_FFFF
+    || pub_cert.kernel_version != query.kernel_version {
     #declined(#contractKernelMismatch)
   } else if pub_cert.interface_sig_digest.len == 0
+    || !all_valid_bytes(pub_cert.interface_sig_digest)
     || !ct_bytes_eq(pub_cert.interface_sig_digest, query.interface_sig_digest) {
     #declined(#contractInterfaceMismatch)
-  } else if pub_cert.decides_digest.len == 0 || !ct_bytes_eq(pub_cert.decides_digest, query.decides_digest) {
+  } else if pub_cert.decides_digest.len == 0
+    || !all_valid_bytes(pub_cert.decides_digest)
+    || !ct_bytes_eq(pub_cert.decides_digest, query.decides_digest) {
     #declined(#contractDecidesMismatch)
   } else if pub_cert.obligation_digest.len == 0
+    || !all_valid_bytes(pub_cert.obligation_digest)
     || !ct_bytes_eq(pub_cert.obligation_digest, query.obligation_digest) {
     #declined(#contractObligationMismatch)
   } else { #certified(bitOr(byte_at(seal, 0), shl(byte_at(seal, 1), 8))) }
@@ -178,15 +190,41 @@ verify_truss_flat(
   }
 }
 
-/// Self-check verifying Truss provider-swap proof reuse and fail-closed interface mismatch.
+/// Self-check verifying Truss provider-swap proof reuse, `kernel_version` forgery rejection, non-byte digest
+/// rejection, and fail-closed interface mismatch.
 main() -> int {
   iface = blake3_bytes([73, 102, 97, 99, 101]);
   dec = blake3_bytes([68, 101, 99]);
   obl = blake3_bytes([79, 98, 108]);
+  pkg = blake3_bytes([112, 114, 111, 118]);
+  wit = blake3_bytes([119, 105, 116]);
   ok1 = if verify_truss_flat(iface, dec, obl, 2, iface, dec, obl, blake3_bytes([1])) == 1 then 1 else 0;
   ok2 = if verify_truss_flat(iface, dec, obl, 2, iface, dec, obl, blake3_bytes([2])) == 1 then 1 else 0;
   bad = if verify_truss_flat(iface, dec, obl, 2, blake3_bytes([9]), dec, obl, blake3_bytes([2])) == -4 {
     1
   } else { 0 };
-  if ok1 + ok2 + bad == 3 then 808 else 0
+  pub_p = publish_contract_proof(pkg, iface, dec, 1, obl, wit, 2);
+  q_ok = CallerContractQuery(
+    interface_sig_digest: iface,
+    decides_digest: dec,
+    kernel_version: 1,
+    obligation_digest: obl,
+    provider_impl_digest: blake3_bytes([1]),
+  );
+  // Forged kernel_version `1 + 2^32` must be rejected (cannot alias 32-bit version `1`).
+  v_hi = 1 + 4294967296;
+  bad_kv = match verify_caller_against_contract(
+    pub_p with { kernel_version = v_hi },
+    q_ok with { kernel_version = v_hi },
+  ) {
+    #declined(#contractSealMismatch) -> 1,
+    _ -> 0,
+  };
+  // Non-byte `+256` tamper in `witness_digest` must fail closed despite BLAKE3 low-8-bit masking.
+  wit_tamper = wit.set(0, byte_at(wit, 0) + 256) else #outOfBounds -> [];
+  bad_u8 = match verify_caller_against_contract(pub_p with { witness_digest = wit_tamper }, q_ok) {
+    #declined(#contractSealMismatch) -> 1,
+    _ -> 0,
+  };
+  if ok1 + ok2 + bad + bad_kv + bad_u8 == 5 then 808 else 0
 }

@@ -448,6 +448,18 @@ sha256_bytes(msg: [int]) -> [int] {
   push_be32(push_be32(push_be32(push_be32(o0, fin.e), fin.f), fin.g), fin.h)
 }
 
+/// Returns `true` iff every element in [xs] lies strictly within the unsigned byte range `0..=255`.
+///
+/// Prevents `mod 256` hash-masking forgery where out-of-range integers hash identically to valid bytes.
+all_valid_bytes(xs: [int]) -> bool = loop i {
+  initial .ok = true;
+  while i < xs.len && ok;
+  b = get_i(xs, i);
+  if b < 0 || b > 255 {
+    ok' = false;
+  };
+}.ok;
+
 /// Constant-time byte-array equality check (never short-circuits on matching-length inputs).
 ct_bytes_eq(a: [int], b: [int]) -> bool {
   if a.len != b.len { false } else {

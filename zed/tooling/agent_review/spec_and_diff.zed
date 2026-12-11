@@ -271,36 +271,37 @@ render_module_spec_json(spec: ModuleSpec) -> Utf8String {
   )
 }
 
-/// Extracts sorted unique function names from [spec].
-local collect_fn_names(spec: ModuleSpec) -> [Utf8String] {
-  raw = loop i {
+/// Collects canonical sorted unique function names from [spec] (`0=all`, `1=idemp`, `2=non-idemp`).
+local collect_fn_names_by(spec: ModuleSpec, mode: int[0..=2]) -> [Utf8String] = canonical_str_set(
+  loop i {
     initial .out: [Utf8String] = [];
     while i < spec.functions.len;
     match spec.functions[i] {
       #outOfBounds -> {
         break;
       },
-      f -> {
+      f -> if mode == 0 || mode == 1 && f.idempotent_write || mode == 2 && !f.idempotent_write {
         out' = out.push(f.name);
       },
     };
-  }.out;
-  canonical_str_set(raw)
-}
+  }.out,
+);
 
-/// Returns `true` iff any function in [spec] declares `idempotent_write == false`.
-local has_non_idemp(spec: ModuleSpec) -> bool = loop i {
-  initial .bad = false;
-  while i < spec.functions.len && !bad;
-  match spec.functions[i] {
-    #outOfBounds -> {
-      break;
-    },
-    f -> if !f.idempotent_write {
-      bad' = true;
-    },
+/// Returns `true` iff two sorted unique string arrays [a] and [b] share at least one element (`$O(n+m)$`).
+local sorted_sets_intersect(a: [Utf8String], b: [Utf8String]) -> bool = loop {
+  initial ia = 0;
+  initial ib = 0;
+  initial .hit = false;
+  while ia < a.len && ib < b.len && !hit;
+  c = str_cmp(a[ia] else #outOfBounds -> "", b[ib] else #outOfBounds -> "");
+  if c == 0 {
+    hit' = true;
+  } else if c < 0 {
+    ia' = ia + 1;
+  } else {
+    ib' = ib + 1;
   };
-}.bad;
+}.hit;
 
 /// Returns `true` iff [old_spec] and [new_spec] have identical authority sets across all 5 dimensions.
 local same_authority_sets(old_spec: ModuleSpec, new_spec: ModuleSpec) -> bool = str_sets_equal(
@@ -312,7 +313,7 @@ local same_authority_sets(old_spec: ModuleSpec, new_spec: ModuleSpec) -> bool = 
   && str_sets_equal(collect_module_set(old_spec, 3), collect_module_set(new_spec, 3))
   && str_sets_equal(collect_module_set(old_spec, 4), collect_module_set(new_spec, 4));
 
-/// Computes semantic authority-escalation diff between [old_spec] and [new_spec] in `$O(n \log n)`.
+/// Computes semantic authority-escalation diff between [old_spec] and [new_spec] in `$O(n \log n)$`.
 diff_authority(old_spec: ModuleSpec, new_spec: ModuleSpec) -> AuthorityDiff {
   old_caps = collect_module_set(old_spec, 0);
   new_caps = collect_module_set(new_spec, 0);
@@ -322,18 +323,20 @@ diff_authority(old_spec: ModuleSpec, new_spec: ModuleSpec) -> AuthorityDiff {
   added_for = sorted_set_diff(collect_module_set(new_spec, 2), collect_module_set(old_spec, 2));
   added_asm = sorted_set_diff(collect_module_set(new_spec, 3), collect_module_set(old_spec, 3));
   added_bug = sorted_set_diff(collect_module_set(new_spec, 4), collect_module_set(old_spec, 4));
-  old_ni = has_non_idemp(old_spec);
-  new_ni = has_non_idemp(new_spec);
+  old_ni = collect_fn_names_by(old_spec, 2);
+  new_ni = collect_fn_names_by(new_spec, 2);
+  idemp_regressed = new_ni.len > old_ni.len
+    || sorted_sets_intersect(collect_fn_names_by(old_spec, 1), new_ni);
   esc = widened_caps.len > 0
     || widened_effs.len > 0
     || added_for.len > 0
     || added_asm.len > 0
     || added_bug.len > 0
-    || !old_ni && new_ni;
+    || idemp_regressed;
   ren_only = !esc
-    && old_ni == new_ni
+    && old_ni.len == new_ni.len
     && same_authority_sets(old_spec, new_spec)
-    && !str_sets_equal(collect_fn_names(old_spec), collect_fn_names(new_spec));
+    && !str_sets_equal(collect_fn_names_by(old_spec, 0), collect_fn_names_by(new_spec, 0));
   js = json_obj(
     [
       json_field_str("schema", "zed.diff.authority.v1"),

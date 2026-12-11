@@ -3,8 +3,8 @@
 //!
 //! Cryptographically chains every recorded step's sequence index, capability, input bytes, output bytes, and
 //! outcome atom via keyed BLAKE3 (`b3_keyed_hash_bytes`), and binds all step hashes under a balanced binary
-//! Merkle root in strictly `$O(N)` time. Flipping any single bit in any historical event, chain link, or root
-//! digest fails closed with the exact tampered index.
+//! Merkle root in strictly `$O(N)$` time. Flipping any single bit in any historical event, chain link, or
+//! root digest fails closed with the exact tampered index.
 
 import b3_compress.{b3_digest_hex, b3_keyed_hash_bytes};
 
@@ -111,21 +111,37 @@ local push_len_bytes(buf: [int], xs: [int]) -> [int] = push_u32_le(buf, xs.len).
 /// Extended byte buffer.
 local push_len_str(buf: [int], s: Utf8String) -> [int] = push_len_bytes(buf, str_to_byte_ints(s));
 
-/// Checks exact byte-for-byte equality of two byte arrays in `$O(n)` time.
+/// Returns `true` iff every element in [xs] lies strictly within the unsigned byte range `0..=255`.
+///
+/// ## Params
+/// - [xs]: Candidate byte array.
+///
+/// ## Returns
+/// `true` iff all elements satisfy `0 <= b <= 255`.
+local all_u8(xs: [int]) -> bool = loop i {
+  initial .ok = true;
+  while i < xs.len && ok;
+  b = xs[i] else #outOfBounds -> -1;
+  if b < 0 || b > 255 {
+    ok' = false;
+  };
+}.ok;
+
+/// Checks exact byte-for-byte equality of two byte arrays in `$O(n)$` time, rejecting non-byte integers.
 ///
 /// ## Params
 /// - [a]: First byte array.
 /// - [b]: Second byte array.
 ///
 /// ## Returns
-/// `true` iff lengths and every byte (`0..=255`) match identically.
+/// `true` iff lengths match, all elements are in `0..=255`, and every byte matches identically.
 local bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
   loop i {
     initial .eq = true;
     while i < a.len && eq;
-    ba = bitAnd(a[i] else #outOfBounds -> 0, 0xFF);
-    bb = bitAnd(b[i] else #outOfBounds -> 0, 0xFF);
-    if ba != bb {
+    ba = a[i] else #outOfBounds -> -1;
+    bb = b[i] else #outOfBounds -> -1;
+    if ba < 0 || ba > 255 || bb < 0 || bb > 255 || ba != bb {
       eq' = false;
     };
   }.eq
@@ -171,7 +187,7 @@ local compute_step_hash(key32: [int], prev_hash: [int], ev: ReplayStepEvent) -> 
   encode_event_frame(prev_hash, ev),
 );
 
-/// Computes the balanced binary Merkle root over [leaves] in strictly `$O(N)` keyed BLAKE3 hashes.
+/// Computes the balanced binary Merkle root over [leaves] in strictly `$O(N)$` keyed BLAKE3 hashes.
 ///
 /// Applies domain separation between leaves (`"ZEDRLOG3:LEAF:"`) and internal nodes (`"ZEDRLOG3:NODE:"`) and
 /// promotes odd trailing nodes without duplication (preventing CVE-2012-2459 second-preimage collisions).
@@ -229,7 +245,7 @@ new_replay_builder(key32: [int]) -> ReplayBundleBuilder = ReplayBundleBuilder(
   events: [],
 );
 
-/// Appends [ev] onto [builder], chaining its keyed BLAKE3 hash onto `builder.chain_tip` in `$O(|ev|)`.
+/// Appends [ev] onto [builder], chaining its keyed BLAKE3 hash onto `builder.chain_tip` in `$O(|ev|)$`.
 ///
 /// ## Params
 /// - [builder]: Active [ReplayBundleBuilder].
@@ -249,7 +265,7 @@ append_event(builder: ReplayBundleBuilder, ev: ReplayStepEvent) -> ReplayBundleB
   )
 }
 
-/// Seals [builder] into a finalized [ReplayEvidenceBundle] with its exact `$O(N)` Merkle root.
+/// Seals [builder] into a finalized [ReplayEvidenceBundle] with its exact `$O(N)$` Merkle root.
 ///
 /// ## Params
 /// - [builder]: Populated [ReplayBundleBuilder].
@@ -329,7 +345,7 @@ local make_verify_result(
   )
 }
 
-/// Scans all chained events of [bundle] in `$O(N)` time, stopping at the first tampered index.
+/// Scans all chained events of [bundle] in `$O(N)$` time, stopping at the first tampered index.
 ///
 /// ## Params
 /// - [bundle]: Finalized [ReplayEvidenceBundle].
@@ -352,6 +368,9 @@ local verify_events_scan(bundle: ReplayEvidenceBundle) = loop i {
       if rec.event.seq != i {
         bad_idx' = i;
         bad_detail' = "sequence_index_mismatch";
+      } else if !all_u8(rec.event.inputs_payload) || !all_u8(rec.event.outputs_payload) {
+        bad_idx' = i;
+        bad_detail' = "non_byte_payload";
       } else if !bytes_eq(rec.prev_hash, expected_prev) {
         bad_idx' = i;
         bad_detail' = "prev_hash_chain_break";
@@ -371,7 +390,7 @@ local verify_events_scan(bundle: ReplayEvidenceBundle) = loop i {
 };
 
 /// Verifies every hash link, payload MAC, sequence index, chain tip, and Merkle root of [bundle] in strictly
-/// `$O(N)` time.
+/// `$O(N)$` time.
 ///
 /// Flipping any single bit in any historical event fails closed and reports the exact zero-based
 /// `tampered_index`.
@@ -384,8 +403,8 @@ local verify_events_scan(bundle: ReplayEvidenceBundle) = loop i {
 verify_chain(bundle: ReplayEvidenceBundle) -> ChainVerifyResult {
   if str_cmp(bundle.magic, replay_magic_v3()) != 0 {
     make_verify_result(false, 0, -1, "invalid_replay_magic", "")
-  } else if bundle.key32.len != 32 {
-    make_verify_result(false, 0, -1, "invalid_key_length", "")
+  } else if bundle.key32.len != 32 || !all_u8(bundle.key32) {
+    make_verify_result(false, 0, -1, "invalid_key_length_or_bytes", "")
   } else if !bundle.finalized {
     make_verify_result(false, 0, -1, "bundle_not_finalized", "")
   } else if bundle.event_count != bundle.events.len {

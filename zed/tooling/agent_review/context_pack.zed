@@ -1,7 +1,7 @@
 //! Token-budgeted dependency-graph context packer (`zed/tooling/agent_review/context_pack.zed`,
 //! `PortCaps = []`).
 //!
-//! Performs an iterative `$O(V + E)` breadth-first search from `entry` across module/function import edges,
+//! Performs an iterative `$O(V + E)$` breadth-first search from `entry` across module/function import edges,
 //! emitting a deterministic RFC-8259 JSON and Markdown digest of public signatures, inferred effects and
 //! capabilities, and `@ensure`/`@invariant` contracts while strictly halting before exceeding `max_tokens`.
 
@@ -218,7 +218,7 @@ local empty_pack_result(entry: int, budget: int[0..]) -> ContextPackResult {
   )
 }
 
-/// Enqueues all unvisited direct import targets of [imports] onto the BFS frontier in `$O(\deg(u))`.
+/// Enqueues all unvisited direct import targets of [imports] onto the BFS frontier in `$O(\deg(u))$`.
 ///
 /// ## Params
 /// - [vis]: Owned visited bitmap (`RC=1`).
@@ -251,7 +251,60 @@ local enqueue_bfs_neighbors(vis: [bool], q_ids: [int], q_depths: [int], imports:
   .q_depths = enq.qd;
 }
 
-/// Runs `$O(V + E)` BFS from [entry] across [graph], packing public signatures, inferred
+/// Finalizes BFS accumulators into a [ContextPackResult] with deterministic JSON and Markdown.
+local build_pack_result(
+  entry: int,
+  budget: int[0..],
+  used: int[0..],
+  trunc: bool,
+  inc_ids: [int],
+  omit_ids: [int],
+  items_js: [Utf8String],
+  md_acc: Utf8String,
+) -> ContextPackResult {
+  md_hdr = "# Zed Context Pack\n- entry: "
+    ++ int_to_dec(entry)
+    ++ "\n- tokens: "
+    ++ int_to_dec(used)
+    ++ "/"
+    ++ int_to_dec(budget)
+    ++ "\n\n";
+  full_md = md_hdr ++ md_acc;
+  js = "{"
+    ++ json_field_str("schema", "zed.context.v1")
+    ++ ","
+    ++ json_field_int("entry", entry)
+    ++ ","
+    ++ json_field_int("max_tokens", budget)
+    ++ ","
+    ++ json_field_int("tokens_used", used)
+    ++ ","
+    ++ json_field_bool("truncated", trunc)
+    ++ ","
+    ++ json_field_int("included_count", inc_ids.len)
+    ++ ","
+    ++ json_field_int("omitted_count", omit_ids.len)
+    ++ ","
+    ++ json_field_raw("included_ids", json_int_array(inc_ids))
+    ++ ","
+    ++ json_field_raw("omitted_ids", json_int_array(omit_ids))
+    ++ ","
+    ++ json_field_raw("items", json_raw_array(items_js))
+    ++ ","
+    ++ json_field_str("markdown", full_md)
+    ++ "}";
+  ContextPackResult(
+    included_ids: inc_ids,
+    omitted_ids: omit_ids,
+    tokens_used: used,
+    max_tokens: budget,
+    truncated: trunc,
+    json: js,
+    markdown: full_md,
+  )
+}
+
+/// Runs `$O(V + E)$` BFS from [entry] across [graph], packing public signatures, inferred
 /// effects/capabilities, and `@ensure`/`@invariant` contracts strictly within [max_tokens].
 ///
 /// Once admitting the next reachable node in BFS order would exceed [max_tokens], traversal stops admitting
@@ -285,72 +338,31 @@ pack_context(graph: ContextGraph, entry: int, max_tokens: int) -> ContextPackRes
       u = q_ids[head] else #outOfBounds -> 0;
       d = q_depths[head] else #outOfBounds -> 0;
       head' = head + 1;
-      if trunc {
-        omit_ids' = omit_ids.push(u);
-      } else {
-        match graph.nodes[u] {
-          #outOfBounds -> {
-            break;
-          },
-          node -> {
-            cost = effective_node_tokens(node);
-            if used + cost > budget {
-              trunc' = true;
-              omit_ids' = omit_ids.push(u);
-            } else {
-              used' = used + cost;
-              inc_ids' = inc_ids.push(node.id);
-              items_js' = items_js.push(render_context_item_json(node, d, cost));
-              md_acc' = md_acc ++ render_context_item_md(node, d, cost);
-              enq = enqueue_bfs_neighbors(vis, q_ids, q_depths, node.imports, d, n);
-              vis' = enq.vis;
-              q_ids' = enq.q_ids;
-              q_depths' = enq.q_depths;
-            };
-          },
-        };
+      match graph.nodes[u] {
+        #outOfBounds -> {
+          break;
+        },
+        node -> if trunc {
+          omit_ids' = omit_ids.push(node.id);
+        } else {
+          cost = effective_node_tokens(node);
+          if used + cost > budget {
+            trunc' = true;
+            omit_ids' = omit_ids.push(node.id);
+          } else {
+            used' = used + cost;
+            inc_ids' = inc_ids.push(node.id);
+            items_js' = items_js.push(render_context_item_json(node, d, cost));
+            md_acc' = md_acc ++ render_context_item_md(node, d, cost);
+            enq = enqueue_bfs_neighbors(vis, q_ids, q_depths, node.imports, d, n);
+            vis' = enq.vis;
+            q_ids' = enq.q_ids;
+            q_depths' = enq.q_depths;
+          };
+        },
       };
     };
-    md_hdr = "# Zed Context Pack\n- entry: "
-      ++ int_to_dec(entry)
-      ++ "\n- tokens: "
-      ++ int_to_dec(bfs.used)
-      ++ "/"
-      ++ int_to_dec(budget)
-      ++ "\n\n";
-    full_md = md_hdr ++ bfs.md_acc;
-    js = "{"
-      ++ json_field_str("schema", "zed.context.v1")
-      ++ ","
-      ++ json_field_int("entry", entry)
-      ++ ","
-      ++ json_field_int("max_tokens", budget)
-      ++ ","
-      ++ json_field_int("tokens_used", bfs.used)
-      ++ ","
-      ++ json_field_bool("truncated", bfs.trunc)
-      ++ ","
-      ++ json_field_int("included_count", bfs.inc_ids.len)
-      ++ ","
-      ++ json_field_int("omitted_count", bfs.omit_ids.len)
-      ++ ","
-      ++ json_field_raw("included_ids", json_int_array(bfs.inc_ids))
-      ++ ","
-      ++ json_field_raw("omitted_ids", json_int_array(bfs.omit_ids))
-      ++ ","
-      ++ json_field_raw("items", json_raw_array(bfs.items_js))
-      ++ ","
-      ++ json_field_str("markdown", full_md)
-      ++ "}";
-    ContextPackResult(
-      included_ids: bfs.inc_ids,
-      omitted_ids: bfs.omit_ids,
-      tokens_used: bfs.used,
-      max_tokens: budget,
-      truncated: bfs.trunc,
-      json: js,
-      markdown: full_md,
-    )
+    build_pack_result(entry, budget, bfs.used, bfs.trunc, bfs.inc_ids, bfs.omit_ids, bfs.items_js, bfs.md_acc)
   }
 }
 

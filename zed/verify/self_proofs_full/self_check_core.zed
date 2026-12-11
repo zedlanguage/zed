@@ -242,6 +242,16 @@ local step_rc_vec(rc: [int], slot: int, next_val: int) -> [int] = if next_val >=
   && slot >= 0
   && slot < rc.len { rc.set(slot, next_val) else #outOfBounds -> [] } else { rc };
 
+/// Computes next RC value for one [RcOp] (`>= 0` updated count, `-10` unchanged reuse, `-1..-5` error codes).
+local eval_rc_next(op: RcOp, ns: int, cur: int) -> int = if op.slot < 0 || op.slot >= ns { -5 } else {
+  match op.kind {
+    #rcAlloc -> if cur == 0 then 1 else -1,
+    #rcDup -> if cur >= 1 then cur + 1 else -2,
+    #rcDrop -> if cur >= 1 then cur - 1 else -3,
+    #rcReuse -> if cur == 1 then -10 else -4,
+  }
+};
+
 /// Verifies Perceus RC linear conservation across `Gamma` (entry/exit) and loop-carried `Theta`.
 verify_perceus_rc_cert(cert: PerceusRcCert) -> SelfCheckRes {
   ns = cert.num_slots;
@@ -270,16 +280,7 @@ verify_perceus_rc_cert(cert: PerceusRcCert) -> SelfCheckRes {
         initial .err: #ok | #err(SelfCertError) = #ok;
         while i < cert.ops.len && match err { #ok -> true, _ -> false };
         op = cert.ops[i] else #outOfBounds -> RcOp(kind: #rcDrop, slot: -1);
-        valid_slot = op.slot >= 0 && op.slot < ns;
-        cur = rc[op.slot] else #outOfBounds -> -1;
-        next_val = if !valid_slot { -5 } else {
-          match op.kind {
-            #rcAlloc -> if cur == 0 then 1 else -1,
-            #rcDup -> if cur >= 1 then cur + 1 else -2,
-            #rcDrop -> if cur >= 1 then cur - 1 else -3,
-            #rcReuse -> if cur == 1 then -10 else -4,
-          }
-        };
+        next_val = eval_rc_next(op, ns, rc[op.slot] else #outOfBounds -> -1);
         rc' = step_rc_vec(rc, op.slot, next_val);
         if next_val >= 0 {
           match op.kind {
@@ -356,12 +357,14 @@ local step_crypto_op(op: CryptoOp, i: int, nr: int, taint: [int], wiped: [int]) 
     #ctBranch -> if !reg_ok(op.a, nr) { (taint, wiped, #err(#cryptoMalformed)) } else if ta != 0 {
       (taint, wiped, #err(#cryptoSecretBranch(i)))
     } else { (taint, wiped, #ok) },
-    #ctMemIdx -> if !reg_ok(op.a, nr) { (taint, wiped, #err(#cryptoMalformed)) } else if ta != 0 {
-      (taint, wiped, #err(#cryptoSecretMemIndex(i)))
-    } else { (taint, wiped, #ok) },
-    #ctVarTimeDiv -> if !reg_ok(op.a, nr) || !reg_ok(op.b, nr) {
+    #ctMemIdx -> if !reg_ok(op.dst, nr) || !reg_ok(op.a, nr) {
       (taint, wiped, #err(#cryptoMalformed))
-    } else if ta != 0 || tb != 0 { (taint, wiped, #err(#cryptoVarTimeOp(i))) } else { (taint, wiped, #ok) },
+    } else if ta != 0 { (taint, wiped, #err(#cryptoSecretMemIndex(i))) } else { (taint, wiped, #ok) },
+    #ctVarTimeDiv -> if !reg_ok(op.dst, nr) || !reg_ok(op.a, nr) || !reg_ok(op.b, nr) {
+      (taint, wiped, #err(#cryptoMalformed))
+    } else if ta != 0 || tb != 0 { (taint, wiped, #err(#cryptoVarTimeOp(i))) } else {
+      (sc_set(taint, op.dst, 0), wiped, #ok)
+    },
     #ctPubOut -> if !reg_ok(op.a, nr) { (taint, wiped, #err(#cryptoMalformed)) } else if ta != 0 {
       (taint, wiped, #err(#cryptoSecretLeak(i)))
     } else { (taint, wiped, #ok) },

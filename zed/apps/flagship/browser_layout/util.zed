@@ -86,7 +86,7 @@ max_int(a: int, b: int) -> int = if a >= b then a else b;
 /// Byte in `int[0..=255]`.
 b_get(bs: Bytes, pos: int) -> int[0..=255] = bs.get(pos) else #outOfBounds -> 0;
 
-/// Decodes valid UTF-8 byte slice `bs[lo..hi]` into a `Utf8String` in `$O(1)` zero-copy slice + validation.
+/// Decodes valid UTF-8 byte slice `bs[lo..hi]` into a `Utf8String` in `$O(1)$` zero-copy slice + validation.
 ///
 /// ## Params
 /// - [bs]: Source UTF-8 byte buffer.
@@ -223,8 +223,11 @@ parse_px_int(raw: Utf8String) -> int | #invalidInt {
   s = raw.trim().lower();
   bs = s.bytes();
   n = bs.len;
-  body = if n >= 2 && b_get(bs, n - 2) == 112 && b_get(bs, n - 1) == 120 { b_str(bs, 0, n - 2) } else { s };
-  parse_nonneg_int(body)
+  has_px = n >= 2 && b_get(bs, n - 2) == 112 && b_get(bs, n - 1) == 120;
+  if has_px && n >= 3 && is_ascii_ws(b_get(bs, n - 3)) { #invalidInt } else {
+    body = if has_px then b_str(bs, 0, n - 2) else s;
+    parse_nonneg_int(body)
+  }
 }
 
 /// Returns `true` iff whitespace-delimited class list [classes] contains exact token [needle].

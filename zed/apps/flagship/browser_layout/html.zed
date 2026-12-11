@@ -1,8 +1,8 @@
-//! Iterative UTF-8-safe HTML tokenizer and flat-arena DOM tree builder with `$O(N \log K)` tag recovery.
+//! Iterative UTF-8-safe HTML tokenizer and flat-arena DOM tree builder with `$O(N \log K)$` tag recovery.
 //!
 //! Parses standard elements (`div`, `p`, `section`, `span`, and arbitrary ASCII tag names), attributes (`id`,
 //! `class`, `style`), self-closing and void elements, comments (`<!-- ... -->`), and arbitrary UTF-8 text
-//! nodes in a single `Bytes`-backed `$O(N \log K)` pass with zero native recursion.
+//! nodes in a single `Bytes`-backed `$O(N \log K)$` pass with zero native recursion.
 
 import util.{b_get, b_str, find_byte, get_int, is_ascii_ws, scan_name_end, scan_ws, set_int};
 
@@ -89,7 +89,7 @@ dom_new() -> DomTree {
   )
 }
 
-/// Appends one child node under [par] in `$O(1)` time using intrusive sibling links.
+/// Appends one child node under [par] in `$O(1)$` time using intrusive sibling links.
 ///
 /// ## Params
 /// - [dom]: Owned DOM arena.
@@ -229,11 +229,12 @@ local parse_tag_attrs(bs: Bytes, start: int) -> ParsedTagAttrs {
     errors: 0,
     done: false,
   );
-  loop {
+  fin = loop {
     initial .st = init_st;
     while !st.done && st.next_pos < n;
     st' = step_tag_attr(bs, st);
-  }.st
+  }.st;
+  if !fin.done then fin with { errors = fin.errors + 1, done = true } else fin
 }
 
 /// Advances past an HTML comment starting at `<!--` (byte offset [pos]).
@@ -275,12 +276,12 @@ local bump_open_count(counts: Map(Utf8String, int), tag: Utf8String, delta: int)
   counts.set(tag, if nxt > 0 then nxt else 0)
 }
 
-/// Resolves closing tag `</tag>` against [stack] in amortized `$O(\log K)` time using [counts].
+/// Resolves closing tag `</tag>` against [stack] in amortized `$O(\log K)$` time using [counts].
 ///
 /// ## Params
 /// - [dom]: DOM arena holding tag names.
 /// - [stack]: Open-element stack (`stack[0] == 0` is `#root`, never popped).
-/// - [counts]: Active open-tag multiset preventing `$O(D^2)` scans on stray closing tags.
+/// - [counts]: Active open-tag multiset preventing `$O(D^2)$` scans on stray closing tags.
 /// - [close_tag]: Lowercased closing tag name.
 ///
 /// ## Returns
@@ -320,7 +321,7 @@ local close_open_tag(dom: DomTree, stack: [int], counts: Map(Utf8String, int), c
 /// ## Fields
 /// - [dom]: DOM arena under construction.
 /// - [stack]: Active open-element stack (`stack[0] == 0` is `#root`).
-/// - [counts]: Open-tag multiset for amortized `$O(\log K)` closing recovery.
+/// - [counts]: Open-tag multiset for amortized `$O(\log K)$` closing recovery.
 /// - [errs]: Accumulated syntax recovery count.
 /// - [pos]: Current byte cursor.
 local struct HtmlParseSt { dom: DomTree, stack: [int], counts: Map(Utf8String, int), errs: int, pos: int }
@@ -369,7 +370,7 @@ local step_html_tag(bs: Bytes, st: HtmlParseSt) -> HtmlParseSt {
   }
 }
 
-/// Parses an HTML document string [src] into a flat-arena [DomTree] in `$O(N \log K)` time.
+/// Parses an HTML document string [src] into a flat-arena [DomTree] in `$O(N \log K)$` time.
 ///
 /// Recovers cleanly from unclosed tags, mismatched closing tags, stray `</tag>`, unclosed comments, and
 /// unclosed attribute quotes, recording the recovery count in `recovered_errors`.

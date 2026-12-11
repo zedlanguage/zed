@@ -110,9 +110,9 @@ dispatch_cli(args: [Utf8String]) -> #ok(Utf8String) | #err(Utf8String) = if args
   #err("usage: browser_layout [--reflow|--reflow-text] <html> <css> ...\n")
 } else {
   mode = args[1] else #outOfBounds -> "";
-  if mode == "--reflow" { dispatch_reflow(args, false) } else if mode == "--reflow-text" {
-    dispatch_reflow(args, true)
-  } else { dispatch_full(args) }
+  if mode == "--reflow" || mode == "--reflow-text" { dispatch_reflow(args, mode == "--reflow-text") } else {
+    dispatch_full(args)
+  }
 };
 
 /// Standalone CLI entry point for the reactive HTML/CSS browser layout engine.
