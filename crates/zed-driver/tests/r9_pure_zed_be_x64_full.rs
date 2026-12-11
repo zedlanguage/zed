@@ -869,7 +869,7 @@ import encode.{encode_inst_into};
 import inst.{
   CC_AE, CC_E, CC_G, CC_NP, CC_P, OP_ADD_RI, OP_ADD_RR, OP_CALL_REG, OP_CALL_REL32, OP_CMOVCC, OP_CMP_RR,
   OP_IMUL_RR, OP_JCC_REL32, OP_JMP_REG, OP_JMP_REL32, OP_LEA_MEM, OP_LEA_RIP, OP_LOAD_MEM, OP_LOAD_SIB,
-  OP_LZCNT, OP_MOV_RI32, OP_MOV_RR, OP_NEG_R, OP_NOP, OP_PCLMULQDQ, OP_POPCNT, OP_POP_R, OP_PSHUFB,
+  OP_LZCNT, OP_MOVQ_GPR_XMM, OP_MOVSD_LOAD, OP_MOVSD_RIP, OP_MOV_RI32, OP_MOV_RR, OP_NEG_R, OP_NOP, OP_PCLMULQDQ, OP_POPCNT, OP_POP_R, OP_PSHUFB,
   OP_PUSH_R, OP_RET, OP_SETCC, OP_SHL_CL, OP_SHL_RI, OP_STORE_MEM, OP_STORE_ZERO_MEM, OP_SUB_RI,
   OP_SUB_RR, OP_TEST_RR, OP_TZCNT, OP_XOR_RR, REG_R10, REG_R11, REG_R12, REG_R14, REG_R8, REG_RAX,
   REG_RBP, REG_RBX, REG_RCX, REG_RDI, REG_RDX, REG_RSI, REG_RSP, X64Inst, inst_mem, inst_ri, inst_rr,
@@ -1710,6 +1710,65 @@ check_r6_soundness_regressions() -> int {
     + (if r6_3c == 3 then 1 else 0) + (if r6_3d == 3 then 1 else 0) + (if r6_3e == 3 then 1 else 0)
 }
 
+// Verifies all 7 Round-7 Meets regressions (R7-B1 saved-RBP/ret-addr/red-zone loads & R7-B2 MOVSD_RIP).
+check_r7_soundness_regressions() -> int {
+  p16 = [
+    mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0),
+    inst_rr(OP_MOV_RR, REG_RBP, REG_RSP),
+    inst_ri(OP_SUB_RI, REG_RSP, 16),
+  ];
+  e16 = [
+    inst_ri(OP_ADD_RI, REG_RSP, 16),
+    mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0),
+    inst_zero(OP_RET),
+  ];
+  // R7-B1a/b/c: Meets saved-RBP load -> caller ret-addr hijack via [rbp+0], [rsp+16], or XMM movsd/movq
+  r7_1a = ct_code(
+    p16.concat([
+      inst_mem(OP_LOAD_MEM, REG_R10, REG_RBP, 0),
+      inst_mem(OP_STORE_MEM, REG_R10, REG_RDI, 8),
+    ]).concat(e16),
+    [], TIER_V3_PLUS_MASK, false, 0, 0,
+  );
+  r7_1b = ct_code(
+    p16.concat([
+      inst_mem(OP_LOAD_MEM, REG_R10, REG_RSP, 16),
+      inst_mem(OP_STORE_MEM, REG_R10, REG_RDI, 8),
+    ]).concat(e16),
+    [], TIER_V3_PLUS_MASK, false, 0, 0,
+  );
+  r7_1c = ct_code(
+    p16.concat([
+      inst_mem(OP_MOVSD_LOAD, 0, REG_RBP, 0),
+      inst_rr(OP_MOVQ_GPR_XMM, REG_R10, 0),
+      inst_mem(OP_STORE_MEM, REG_R10, REG_RDI, 8),
+    ]).concat(e16),
+    [], TIER_V3_PLUS_MASK, false, 0, 0,
+  );
+  // R7-B1d/e: Meets red-zone loads below RSP ([rbp-24], [rsp-8]) -> #meetsViolation (3)
+  r7_1d = ct_code(
+    p16.concat([inst_mem(OP_LOAD_MEM, REG_RAX, REG_RBP, -24)]).concat(e16),
+    [], TIER_V3_PLUS_MASK, false, 0, 0,
+  );
+  r7_1e = ct_code(
+    p16.concat([inst_mem(OP_LOAD_MEM, REG_RAX, REG_RSP, -8)]).concat(e16),
+    [], TIER_V3_PLUS_MASK, false, 0, 0,
+  );
+  // R7-B2a/b: unrelocated OP_MOVSD_RIP rejected (#meetsViolation=3); relocated OP_MOVSD_RIP accepted (0)
+  r7_2a = ct_code([
+    inst_mem(OP_MOVSD_RIP, 0, 0, 123456),
+    inst_zero(OP_RET),
+  ], [], TIER_V3_PLUS_MASK, false, 0, 0);
+  m_pre = enc_seq([inst_mem(OP_MOVSD_RIP, 0, 0, 0)]);
+  r7_2b = ct_code([
+    inst_mem(OP_MOVSD_RIP, 0, 0, 0),
+    inst_zero(OP_RET),
+  ], [m_pre.len - 4], TIER_V3_PLUS_MASK, false, 0, 0);
+  (if r7_1a == 3 then 1 else 0) + (if r7_1b == 3 then 1 else 0) + (if r7_1c == 3 then 1 else 0)
+    + (if r7_1d == 3 then 1 else 0) + (if r7_1e == 3 then 1 else 0) + (if r7_2a == 3 then 1 else 0)
+    + (if r7_2b == 0 then 1 else 0)
+}
+
 local unwrap_u(fn: IrFunc, mc: int, mclr: int) -> UnitImage = match compile_and_verify_fn(fn, mc, mclr, 13, 0, 0) {
   #invalidIr -> UnitImage(code: [], reloc_offs: [], reloc_kinds: [], reloc_syms: [], reloc_addends: [], callee_count: 0, spill_slots: 0, sub_rsp: 0, cryptosafe: false, host_features: 0),
   #cryptoViolation -> UnitImage(code: [], reloc_offs: [], reloc_kinds: [], reloc_syms: [], reloc_addends: [], callee_count: 0, spill_slots: 0, sub_rsp: 0, cryptosafe: false, host_features: 0),
@@ -1819,6 +1878,11 @@ main() -> int = check_ct_probes() * 100 + check_ir_and_enc_regressions();
         call_jit_int(&jit, &unit, &mut ctx, "check_r6_soundness_regressions", &[])?,
         15,
         "all 15 CR6 SIB-load/red-zone/post-call+entry-RFLAGS/Meets-frame+escape probes must fail closed"
+    );
+    assert_eq!(
+        call_jit_int(&jit, &unit, &mut ctx, "check_r7_soundness_regressions", &[])?,
+        7,
+        "all 7 CR7 Meets saved-RBP/ret-addr/red-zone loads & OP_MOVSD_RIP reloc probes must pass"
     );
 
     let elf_bytes = call_jit_bytes(&jit, &unit, &mut ctx, "emit_cr1_hw_elf", &[])?;

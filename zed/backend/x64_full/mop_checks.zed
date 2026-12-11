@@ -18,6 +18,7 @@ import inst.{
   OP_JMP_REL32,
   OP_LEA_MEM,
   OP_LEA_RIP,
+  OP_MOVSD_RIP,
   OP_NOP,
   OP_POP_R,
   OP_PUSH_R,
@@ -216,7 +217,7 @@ meets_inst_ok(
     && call_ok
     && rbp_slot_ok
     && term_ok
-    && (op != OP_LEA_RIP || fl.is_rel_lea)
+    && (op != OP_LEA_RIP && op != OP_MOVSD_RIP || fl.is_rel_lea)
     && (op != OP_IDIV_R || guard_count > 0)
 }
 

@@ -17,6 +17,7 @@ import inst.{
   OP_JMP_REG,
   OP_JMP_REL32,
   OP_LEA_RIP,
+  OP_MOVSD_RIP,
   OP_MOV_RR,
   OP_NOP,
   OP_POP_R,
@@ -116,10 +117,8 @@ local struct VerifySt {
 }
 
 /// Updates `#secret` taint and saved-`RBP`/return-address read guards for one `MOP_LOAD`.
-local step_ct_load(st: VerifySt, op: int, m: MOp, local_f: int) -> VerifySt {
+local step_ct_load(st: VerifySt, m: MOp, bad_fp_ld: bool) -> VerifySt {
   bad_addr = bit_is_set(st.gpr_sec, m.src1) || bit_is_set(st.gpr_sec, m.src2);
-  bad_fp_ld = m.src1 == REG_RBP && (m.disp < -local_f || m.disp > -8 && m.disp < 16)
-    || m.src1 == REG_RSP && op != OP_POP_R && (m.disp < 0 || m.disp + 8 > local_f && m.disp < local_f + 16);
   is_slot = m.src1 == REG_RBP && m.src2 < 0 && bitAnd(m.disp, 7) == 0;
   t = if is_slot { (st.slot_sec.get(m.disp) else #notFound -> 0) != 0 || st.mem_sec } else if m.src1 < 0
     && m.src2 < 0 { false } else { st.mem_sec || st.any_slot_sec };
@@ -206,8 +205,14 @@ local step_ct_mop(
   bad_rbp_c = writes_gpr && !m.is_xmm && m.dst == REG_RBP && !(fl.rbp_init || allow_rbp_pop_ct);
   local_f = -st.rsp_delta - (if st.rbp_pushed then 8 else 0);
   fp_ok = ct_fp_mop_ok(op, inst_dst, m, fl, prev_rbp_set, prev_rbp_popped);
+  bad_fp_ld = m.kind == MOP_LOAD
+    && (m.src1 == REG_RBP && (m.disp < -local_f || m.disp > -8 && m.disp < 16)
+      || m.src1 == REG_RSP
+        && op != OP_POP_R
+        && (m.disp < 0 || m.disp + 8 > local_f && m.disp < local_f + 16));
   bad_fst_m = !cryptosafe
     && (!fp_ok
+      || bad_fp_ld
       || m.kind == MOP_STORE
         && (m.src1 == REG_RBP && (m.disp > -8 || m.disp < -local_f || bitAnd(m.disp, 7) != 0)
           || m.src1 == REG_RSP
@@ -217,7 +222,7 @@ local step_ct_mop(
   if !cryptosafe { st_m } else {
     st_r = if bad_rbp_c || !fp_ok { st_m with { ok_ct = false } } else { st_m };
     if m.kind == MOP_BRANCH && m.flag == 1 { st_r with { ok_ct = false } } else if m.kind == MOP_LOAD {
-      step_ct_load(st_r, op, m, local_f)
+      step_ct_load(st_r, m, bad_fp_ld)
     } else if m.kind == MOP_STORE { step_ct_store(st_r, op, m) } else if m.kind == MOP_OPAQUE {
       sm = if m.is_xmm then st_r.xmm_sec else st_r.gpr_sec;
       bad_ctrl = m.flag == 1 && bit_is_set(sm, m.src1);
@@ -338,7 +343,7 @@ local step_verify_inst(
   fl = InstFlags(
     is_rel_jmp:,
     is_rel_call: op == OP_CALL_REL32 && has_rel,
-    is_rel_lea: op == OP_LEA_RIP && has_rel,
+    is_rel_lea: (op == OP_LEA_RIP || op == OP_MOVSD_RIP) && has_rel,
     is_term: op == OP_RET || op == OP_JMP_REG || is_rel_jmp,
     in_ep:,
     new_rsp:,
