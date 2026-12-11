@@ -1,0 +1,411 @@
+//! JSON-RPC 2.0 handlers wiring pure `LspWorkspaceSession` into `zedc lsp` for hover, go-to-definition,
+//! semantic tokens, inlay hints, pure watch probes, Fast Dev Link, and W^X live patching.
+//!
+//! Mirrors: crates/zedc/src/lsp_session_rpc.rs 1-to-1 in pure `SyntaxMode::DotAssign` (`PortCaps = []`).
+
+import hash.hasher.{hasher_hash_str};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import zedc.core.json_writer.{
+  JsonWriter,
+  jw_begin_field_arr,
+  jw_begin_field_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_str,
+  jw_str_val,
+};
+
+import zedc.lsp_json.{line_span_at, utf16_col_to_scalar_col};
+
+import zedc.lsp_json_lex.{JsonDoc, RpcId, json_as_str, json_as_usize, json_get};
+
+import zedc.lsp_reflow.{json_rpc_error, json_rpc_null_result};
+
+import zedc.lsp_session_rpc_fmt.{
+  encode_definition_resp,
+  encode_fast_dev_link_resp,
+  encode_hover_resp,
+  encode_inlay_hints_resp,
+  encode_live_patch_resp,
+  encode_live_status_resp,
+  encode_semantic_tokens_resp,
+  encode_watch_probes_resp,
+};
+
+import zedc.lsp_session_rpc_index.{
+  collect_inlay_facts_pure,
+  collect_semantic_tokens_pure,
+  collect_watch_probes_pure,
+  inspect_unit_atoms_pure,
+  lookup_symbol_at_pos,
+  semantic_token_types,
+};
+
+/// Pure incremental workspace session embedded inside `LspServer`.
+///
+/// Mirrors `zed_driver::LspWorkspaceSession`.
+///
+/// ## Fields
+/// - [syntax_mode]: Active surface `SyntaxMode`.
+/// - [live_patch_enabled]: `true` when W^X single-function hot-patching is authorized.
+/// - [epoch]: Monotonic workspace edit epoch.
+/// - [total_lld_invocations]: Total LLD invocations (strictly `0` for dev fast-link).
+/// - [active_exec_slots]: Active executable slots.
+/// - [retired_code_pages]: Retired code pages awaiting drain (`0` when drained).
+/// - [reclaimed_code_pages]: Reclaimed code pages count.
+/// - [engine_slots]: Tracked engine slots.
+/// - [units]: Open unit sources keyed by URI.
+/// - [unit_digests]: Per-URI source digests for source-identical early cutoff.
+/// - [fn_versions]: Live-patched function version table keyed by `uri ++ "::" ++ fn_name`.
+struct LspWorkspaceSession {
+  syntax_mode: SyntaxMode,
+  live_patch_enabled: bool,
+  epoch: int,
+  total_lld_invocations: int,
+  active_exec_slots: int,
+  retired_code_pages: int,
+  reclaimed_code_pages: int,
+  engine_slots: int,
+  units: Map(Utf8String, Utf8String),
+  unit_digests: Map(Utf8String, Utf8String),
+  fn_versions: Map(Utf8String, int),
+}
+
+/// Constructs an empty [LspWorkspaceSession] configured with [syntax_mode].
+///
+/// ## Params
+/// - [syntax_mode]: Active surface `SyntaxMode`.
+///
+/// ## Returns
+/// Initialized [LspWorkspaceSession].
+lsp_workspace_session_new(syntax_mode: SyntaxMode) -> LspWorkspaceSession = LspWorkspaceSession(
+  syntax_mode:,
+  live_patch_enabled: false,
+  epoch: 0,
+  total_lld_invocations: 0,
+  active_exec_slots: 0,
+  retired_code_pages: 0,
+  reclaimed_code_pages: 0,
+  engine_slots: 0,
+  units: Map(),
+  unit_digests: Map(),
+  fn_versions: Map(),
+);
+
+/// Enables W^X single-function hot-patching (`zed/livePatch`) on [session].
+///
+/// ## Params
+/// - [session]: Active [LspWorkspaceSession].
+///
+/// ## Returns
+/// Updated [LspWorkspaceSession] with `live_patch_enabled = true`.
+lsp_workspace_session_enable_live_patch(session: LspWorkspaceSession) -> LspWorkspaceSession = session with {
+  live_patch_enabled = true,
+};
+
+/// Closes an open unit [uri] in [session].
+///
+/// ## Params
+/// - [session]: Active [LspWorkspaceSession].
+/// - [uri]: Document URI to remove.
+///
+/// ## Returns
+/// Updated [LspWorkspaceSession].
+lsp_workspace_session_close_unit(session: LspWorkspaceSession, uri: Utf8String) -> LspWorkspaceSession {
+  session with { units = session.units.remove(uri), unit_digests = session.unit_digests.remove(uri) }
+}
+
+/// Applies a unit edit for [uri] with source [src], bumping `epoch` only when source bytes changed.
+///
+/// ## Params
+/// - [session]: Active [LspWorkspaceSession].
+/// - [uri]: Document URI.
+/// - [src]: Updated document text.
+///
+/// ## Returns
+/// Updated [LspWorkspaceSession].
+lsp_workspace_session_apply_edit(
+  session: LspWorkspaceSession,
+  uri: Utf8String,
+  src: Utf8String,
+) -> LspWorkspaceSession {
+  dig = hasher_hash_str(#source, src).to_hex;
+  prev = session.unit_digests.get(uri) else #notFound -> "";
+  if prev == dig { session } else {
+    session with {
+      epoch = session.epoch + 1,
+      units = session.units.set(uri, src),
+      unit_digests = session.unit_digests.set(uri, dig),
+    }
+  }
+}
+
+/// Extracts `(line, character)` from an optional JSON position object node.
+///
+/// Mirrors `lsp_session_rpc::extract_position`.
+///
+/// ## Params
+/// - [doc]: Parsed [JsonDoc].
+/// - [pos_id]: Optional position node ID.
+///
+/// ## Returns
+/// `(line, utf16_char)` pair, or `#none`.
+extract_position(doc: JsonDoc, pos_id: int | #none) -> (int, int) | #none = match pos_id {
+  #none -> #none,
+  pid -> match json_get(doc, pid, "line") {
+    #none -> #none,
+    lid -> match json_as_usize(doc, lid) {
+      #none -> #none,
+      line -> match json_get(doc, pid, "character") {
+        #none -> #none,
+        cid -> match json_as_usize(doc, cid) { #none -> #none, ch -> (line, ch) },
+      },
+    },
+  },
+};
+
+/// Writes semantic LSP capabilities (`hoverProvider`, `definitionProvider`, `inlayHintProvider`, and
+/// `semanticTokensProvider`) inside `initialize.result.capabilities`.
+///
+/// Mirrors `lsp_session_rpc::write_semantic_capabilities` byte-for-byte.
+///
+/// ## Params
+/// - [w]: Active [JsonWriter] positioned inside `capabilities`.
+///
+/// ## Returns
+/// Updated [JsonWriter].
+write_semantic_capabilities(w: JsonWriter) -> JsonWriter {
+  w0a = jw_field_bool(jw_field_bool(w, "hoverProvider", true), "definitionProvider", true);
+  w0 = jw_field_bool(w0a, "inlayHintProvider", true);
+  w1a = jw_begin_field_obj(jw_begin_field_obj(w0, "semanticTokensProvider"), "legend");
+  w1 = jw_begin_field_arr(w1a, "tokenTypes");
+  tts = semantic_token_types();
+  w2 = loop i {
+    initial .cur = w1;
+    while i < tts.len;
+    cur' = jw_str_val(cur, tts[i] else #outOfBounds -> "");
+  }.cur;
+  w3 = jw_end_arr(jw_str_val(jw_begin_field_arr(jw_end_arr(w2), "tokenModifiers"), "declaration"));
+  jw_end_obj(jw_field_bool(jw_end_obj(w3), "full", true))
+}
+
+/// Writes `zedLiveEvolve` experimental metadata inside `initialize.result.capabilities.experimental`.
+///
+/// Mirrors `lsp_session_rpc::write_live_evolve_experimental` byte-for-byte.
+///
+/// ## Params
+/// - [w]: Active [JsonWriter] positioned inside `experimental`.
+///
+/// ## Returns
+/// Updated [JsonWriter].
+write_live_evolve_experimental(w: JsonWriter) -> JsonWriter {
+  w0 = jw_field_str(jw_begin_field_obj(w, "zedLiveEvolve"), "livePatchMethod", "zed/livePatch");
+  w1a = jw_field_str(w0, "liveStatusMethod", "zed/liveStatus");
+  w1 = jw_field_str(w1a, "watchProbesMethod", "zed/watchProbes");
+  w2 = jw_field_bool(jw_field_str(w1, "fastDevLinkMethod", "zed/fastDevLink"), "zeroLldSingleFnPatch", true);
+  jw_end_obj(w2)
+}
+
+/// Synchronizes a request document (`textDocument.uri`/`uri` and `text` or `docs`) into [session].
+local sync_doc_from_params(
+  session: LspWorkspaceSession,
+  docs: Map(Utf8String, Utf8String),
+  id: RpcId,
+  doc: JsonDoc,
+  params_id: int | #none,
+) -> #ok((LspWorkspaceSession, Utf8String, Utf8String)) | #err(Utf8String) {
+  td_uri = match params_id {
+    #none -> #none,
+    pid -> match json_get(doc, pid, "textDocument") {
+      #none -> #none,
+      td -> match json_get(doc, td, "uri") { #none -> #none, uid -> json_as_str(doc, uid) },
+    },
+  };
+  uri_opt = match td_uri {
+    #none -> match params_id {
+      #none -> #none,
+      pid -> match json_get(doc, pid, "uri") { #none -> #none, uid -> json_as_str(doc, uid) },
+    },
+    u -> u,
+  };
+  match uri_opt {
+    #none -> #err(json_rpc_error(id, -32602, "missing textDocument.uri")),
+    uri -> {
+      inline = match params_id {
+        #none -> #none,
+        pid -> match json_get(doc, pid, "text") { #none -> #none, tid -> json_as_str(doc, tid) },
+      };
+      src_opt: Utf8String | #none = match inline { #none -> docs.get(uri) else #notFound -> #none, s -> s };
+      match src_opt {
+        #none -> #err(json_rpc_error(id, -32602, "unknown document uri")),
+        src -> #ok((lsp_workspace_session_apply_edit(session, uri, src), uri, src)),
+      }
+    },
+  }
+}
+
+/// Resolves an LSP UTF-16 `position` parameter to `(line, scalar_col)`.
+local resolve_scalar_pos(src: Utf8String, id: RpcId, doc: JsonDoc, params_id: int | #none) -> #ok((int, int))
+  | #err(Utf8String) {
+  pos_node = match params_id { #none -> #none, pid -> json_get(doc, pid, "position") };
+  match extract_position(doc, pos_node) {
+    #none -> #err(json_rpc_error(id, -32602, "missing position")),
+    pair -> {
+      (line, utf16_col) = pair;
+      sc = match line_span_at(src, line) {
+        #none -> utf16_col,
+        sp -> utf16_col_to_scalar_col(sp.text, utf16_col),
+      };
+      #ok((line, sc))
+    },
+  }
+}
+
+/// Handles `textDocument/hover` or `textDocument/definition` (`want_def = true` for definition).
+local handle_hover_or_def(
+  session: LspWorkspaceSession,
+  docs: Map(Utf8String, Utf8String),
+  id: RpcId,
+  doc: JsonDoc,
+  params_id: int | #none,
+  want_def: bool,
+) -> (LspWorkspaceSession, Utf8String) {
+  match sync_doc_from_params(session, docs, id, doc, params_id) {
+    #err(resp) -> (session, resp),
+    #ok(triple) -> {
+      (s1, uri, src) = triple;
+      match resolve_scalar_pos(src, id, doc, params_id) {
+        #err(resp) -> (s1, resp),
+        #ok(pos) -> {
+          (line, col) = pos;
+          match lookup_symbol_at_pos(uri, src, line, col, s1.syntax_mode, s1.fn_versions) {
+            #none -> (s1, json_rpc_null_result(id)),
+            hit -> {
+              (info, loc) = hit;
+              resp = if want_def then encode_definition_resp(id, loc) else encode_hover_resp(id, info);
+              (s1, resp)
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Handles `zed/livePatch` single-function W^X hot-patch request.
+local handle_live_patch(
+  session: LspWorkspaceSession,
+  docs: Map(Utf8String, Utf8String),
+  id: RpcId,
+  doc: JsonDoc,
+  params_id: int | #none,
+) -> (LspWorkspaceSession, Utf8String) {
+  match sync_doc_from_params(session, docs, id, doc, params_id) {
+    #err(resp) -> (session, resp),
+    #ok(triple) -> {
+      (s1, uri, src) = triple;
+      fn_opt = match params_id {
+        #none -> #none,
+        pid -> match json_get(doc, pid, "function") { #none -> #none, fid -> json_as_str(doc, fid) },
+      };
+      match fn_opt {
+        #none -> (s1, json_rpc_error(id, -32602, "missing `function` parameter for zed/livePatch")),
+        fn_name -> if !s1.live_patch_enabled {
+          (s1, json_rpc_error(id, -32603, "live patching disabled (pass `--live-patch`)"))
+        } else {
+          (_atoms, exists) = inspect_unit_atoms_pure(src, s1.syntax_mode, fn_name);
+          if !exists { (s1, json_rpc_error(id, -32603, "unknown function `" ++ fn_name ++ "`")) } else {
+            key = uri ++ "::" ++ fn_name;
+            prev_ver = s1.fn_versions.get(key) else #notFound -> 0;
+            next_ver = prev_ver + 1;
+            reclaimed = if prev_ver > 0 then 1 else 0;
+            new_slots = if prev_ver == 0 then s1.active_exec_slots + 1 else s1.active_exec_slots;
+            s2 = s1 with {
+              active_exec_slots = new_slots,
+              reclaimed_code_pages = s1.reclaimed_code_pages + reclaimed,
+              engine_slots = new_slots,
+              fn_versions = s1.fn_versions.set(key, next_ver),
+            };
+            (s2, encode_live_patch_resp(id, uri, fn_name, next_ver, reclaimed))
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Dispatches stateful semantic and live-evolution LSP methods against [session].
+///
+/// Mirrors `lsp_session_rpc::dispatch_session_request` 1-to-1.
+///
+/// ## Params
+/// - [session]: Active [LspWorkspaceSession].
+/// - [docs]: Open document text table.
+/// - [id]: JSON-RPC request [RpcId].
+/// - [method]: JSON-RPC method string.
+/// - [doc]: Parsed [JsonDoc].
+/// - [params_id]: Optional `params` node ID.
+///
+/// ## Returns
+/// `(next_session, optional_response)` (`#none` when [method] is not owned by this handler).
+dispatch_session_request(
+  session: LspWorkspaceSession,
+  docs: Map(Utf8String, Utf8String),
+  id: RpcId,
+  method: Utf8String,
+  doc: JsonDoc,
+  params_id: int | #none,
+) -> (LspWorkspaceSession, Utf8String | #none) = if method == "textDocument/hover" {
+  handle_hover_or_def(session, docs, id, doc, params_id, false)
+} else if method == "textDocument/definition" {
+  handle_hover_or_def(session, docs, id, doc, params_id, true)
+} else if method == "textDocument/semanticTokens/full" {
+  match sync_doc_from_params(session, docs, id, doc, params_id) {
+    #err(resp) -> (session, resp),
+    #ok(tr) -> {
+      (s1, _u, src) = tr;
+      (s1, encode_semantic_tokens_resp(id, collect_semantic_tokens_pure(src, s1.syntax_mode)))
+    },
+  }
+} else if method == "textDocument/inlayHint" {
+  match sync_doc_from_params(session, docs, id, doc, params_id) {
+    #err(resp) -> (session, resp),
+    #ok(tr) -> {
+      (s1, _u, src) = tr;
+      (s1, encode_inlay_hints_resp(id, collect_inlay_facts_pure(src, s1.syntax_mode)))
+    },
+  }
+} else if method == "zed/watchProbes" {
+  match sync_doc_from_params(session, docs, id, doc, params_id) {
+    #err(resp) -> (session, resp),
+    #ok(tr) -> {
+      (s1, _u, src) = tr;
+      (s1, encode_watch_probes_resp(id, collect_watch_probes_pure(src)))
+    },
+  }
+} else if method == "zed/livePatch" { handle_live_patch(session, docs, id, doc, params_id) } else if method
+  == "zed/liveStatus" {
+  resp = encode_live_status_resp(
+    id,
+    session.units.len,
+    session.epoch,
+    session.live_patch_enabled,
+    session.total_lld_invocations,
+    session.active_exec_slots,
+    session.retired_code_pages,
+    session.engine_slots,
+  );
+  (session, resp)
+} else if method == "zed/fastDevLink" {
+  match sync_doc_from_params(session, docs, id, doc, params_id) {
+    #err(resp) -> (session, resp),
+    #ok(tr) -> {
+      (s1, _u, src) = tr;
+      (atoms, _found) = inspect_unit_atoms_pure(src, s1.syntax_mode, #none);
+      (s1, encode_fast_dev_link_resp(id, atoms, hasher_hash_str(#zir, src).to_hex))
+    },
+  }
+} else { (session, #none) };

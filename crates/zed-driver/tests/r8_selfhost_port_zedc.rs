@@ -2,7 +2,7 @@
 //! (`zed/selfhost/zedc/`):
 //! 1. Per-file hygiene (`<= 500` LOC, `<= 80` LOC/fn, `<= 110` cols, `DotAssign`, docs).
 //! 2. `CanonFmt(DotAssign)` idempotence, zero drift, and structural AST equality.
-//! 3. 100% 32-file `Mirrors:` coverage of every non-test file in `crates/zedc/src/`.
+//! 3. 100% 49-file `Mirrors:` coverage of every non-test file in `crates/zedc/src/`.
 //! 4. 100% transitive reachability of every `.zed` module under `zed/selfhost/zedc/`.
 //! 5. Grouped zero-diagnostic typechecks across all ported modules.
 //! 6. Live Rust-vs-Zed differential parity against `zedc::*` (CLI flag parsing, `lsp_json` /
@@ -43,7 +43,11 @@ fn rust_prod_files(dir: &Path, out: &mut BTreeSet<String>) -> TestRes {
             rust_prod_files(&path, out)?;
         } else if path.extension().is_some_and(|e| e == "rs") {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name == "tests.rs" || name.ends_with("_tests.rs") {
+            if name == "tests.rs"
+                || name.ends_with("_tests.rs")
+                || name.starts_with("tests_")
+                || name == "cov_tests.rs"
+            {
                 continue;
             }
             let rel = path.strip_prefix(zedc_src_dir())?;
@@ -105,8 +109,8 @@ fn every_zedc_file_meets_hygiene_rules_and_has_zero_canon_fmt_drift() -> TestRes
     let base = zedc_dir();
     let files = zed_files(&base)?;
     assert!(
-        files.len() >= 32,
-        "expected >= 32 .zed files under zed/selfhost/zedc/, found {}",
+        files.len() >= 49,
+        "expected >= 49 .zed files under zed/selfhost/zedc/, found {}",
         files.len()
     );
     for path in &files {
@@ -119,13 +123,13 @@ fn every_zedc_file_meets_hygiene_rules_and_has_zero_canon_fmt_drift() -> TestRes
 }
 
 #[test]
-fn all_32_zedc_rust_prod_files_are_mirrored_1_to_1() -> TestRes {
+fn all_49_zedc_rust_prod_files_are_mirrored_1_to_1() -> TestRes {
     let mut rust = BTreeSet::new();
     rust_prod_files(&zedc_src_dir(), &mut rust)?;
     assert_eq!(
         rust.len(),
-        32,
-        "expected exactly 32 non-test crates/zedc/src/*.rs files"
+        49,
+        "expected exactly 49 non-test crates/zedc/src/*.rs files"
     );
     let mut mirrored = BTreeSet::new();
     for path in zed_files(&zedc_dir())? {

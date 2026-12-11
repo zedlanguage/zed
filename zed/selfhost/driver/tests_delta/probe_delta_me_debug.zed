@@ -1,0 +1,24 @@
+//! Focused pure-Zed delta-sync probe covering `middle_end`, `live_debug`, and `llvm_oracle`.
+//!
+//! Shard F4 pure-Zed middle-end/live-debug/llvm-oracle probe suite.
+
+import driver.live_debug.{live_debug_self_check};
+
+import driver.llvm_oracle.{check_aot_size, check_symbol_hygiene, verify_tier_parity};
+
+import driver.middle_end.{middle_end_level_name, middle_end_report_new, middle_end_report_rewrites};
+
+/// Probes `middle_end`, `live_debug`, and `llvm_oracle` (`3` on pass).
+probe_delta_me_debug_all() -> int {
+  me_ok = if middle_end_level_name(#meRelease) == "Release"
+    && middle_end_report_rewrites(middle_end_report_new(#meRelease, 4)) == 0 { 1 } else { 0 };
+  dbg_ok = if live_debug_self_check() > 0 then 1 else 0;
+  ora_ok = match verify_tier_parity("t", "42", "42") {
+    #err(_) -> 0,
+    #ok -> match check_aot_size("llvm", 1024) {
+      #err(_) -> 0,
+      #ok -> match check_symbol_hygiene("llvm", "zed_user_entry") { #ok -> 1, #err(_) -> 0 },
+    },
+  };
+  me_ok + dbg_ok + ora_ok
+}

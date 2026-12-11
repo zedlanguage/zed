@@ -8,6 +8,16 @@ import ds.id.{node_id};
 
 import ds.scc.{tarjan_scc};
 
+import intern.interner.{SymId};
+
+import kernel.eval_types.{FuncMemoTable, func_memo_table_is_empty, func_memo_table_new};
+
+import kernel.term.{TermArena, term_get};
+
+import kernel.value_types.{TermId, ValArena, val_get};
+
+import num.int.{int_as_small};
+
 import zir.arr.{get_int};
 
 import zir.ir.{ZirModule, zir_region_pool_slice};
@@ -17,7 +27,7 @@ import zir.ir_ids.{FuncId, RegionId};
 /// Per-function `@fuel(n)` budget entry attached to one SCC.
 ///
 /// ## Fields
-/// - [func_id]: Target ZIR [FuncId].
+/// - [func_id]: Target ZIR `FuncId`.
 /// - [scc_id]: Strongly connected component identifier.
 /// - [limit]: Effective fuel budget for this SCC.
 /// - [exhaust_atom]: Interned atom ID emitted when fuel runs out.
@@ -50,7 +60,7 @@ fuel_limits_is_empty(fl: FuelLimits) -> bool = fl.limits.len == 0;
 ///
 /// ## Params
 /// - [fl]: Fuel table.
-/// - [fid]: Target [FuncId].
+/// - [fid]: Target `FuncId`.
 /// - [limit]: Maximum call/step count (`>= 0`).
 ///
 /// ## Returns
@@ -63,7 +73,7 @@ fuel_limits_insert(fl: FuelLimits, fid: FuncId, limit: int) -> FuelLimits = fl w
 ///
 /// ## Params
 /// - [fl]: Fuel table.
-/// - [fid]: Target [FuncId].
+/// - [fid]: Target `FuncId`.
 ///
 /// ## Returns
 /// `#some(limit)` or `#none`.
@@ -105,6 +115,13 @@ local collect_direct_call_edges(zir_mod: ZirModule) -> [(int, int)] {
   }.edges
 }
 
+/// Appends all child `RegionId`s from [src] onto [dst] in amortized `O(src.len)` time.
+local push_all_regions(dst: [RegionId], src: [RegionId]) -> [RegionId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(get_int(src, i, -1));
+}.out;
+
 /// Scans one region's nodes for direct call edges and nested child regions.
 local scan_region_calls(
   zir_mod: ZirModule,
@@ -126,19 +143,19 @@ local scan_region_calls(
         #theta(b) -> (w.push(b), es),
         #gamma(brs) -> match zir_region_pool_slice(zir_mod, brs) {
           #none -> (w, es),
-          #some(rs) -> (w.concat(rs), es),
+          #some(rs) -> (push_all_regions(w, rs), es),
         },
         #parBool(_, _, brs) -> match zir_region_pool_slice(zir_mod, brs) {
           #none -> (w, es),
-          #some(rs) -> (w.concat(rs), es),
+          #some(rs) -> (push_all_regions(w, rs), es),
         },
         #parFork(_, _, _, brs) -> match zir_region_pool_slice(zir_mod, brs) {
           #none -> (w, es),
-          #some(rs) -> (w.concat(rs), es),
+          #some(rs) -> (push_all_regions(w, rs), es),
         },
         #dagSchedule(_, brs, _) -> match zir_region_pool_slice(zir_mod, brs) {
           #none -> (w, es),
-          #some(rs) -> (w.concat(rs), es),
+          #some(rs) -> (push_all_regions(w, rs), es),
         },
         #elseHandle(b, _, def_r) -> {
           w1 = w.push(b);
@@ -249,3 +266,169 @@ extract_kernel_fuel_entries(fl: FuelLimits, default_exhaust_atom: int) -> [FuncF
     out' = out.push(FuncFuelEntry(func_id: fid, scc_id:, limit: lim, exhaust_atom: default_exhaust_atom));
   }.out
 }
+
+/// Extracts the inner body `TermId` of a Z-combinator generator `|rec| |args...| body`.
+local extract_z_combinator_body(arena: TermArena, gen_tid: TermId) -> TermId | #none {
+  match term_get(arena, gen_tid) {
+    #lambda(params, body) -> if params.len == 1 {
+      match term_get(arena, body) { #lambda(_, inner) -> inner, _ -> #none }
+    } else { #none },
+    _ -> #none,
+  }
+}
+
+/// Extracts the body `TermId` of one member of a mutually-recursive SCC tuple packing term.
+local extract_scc_tuple_member_body(
+  arena: TermArena,
+  va: ValArena,
+  preamble_map: Map(int, TermId),
+  scc_arg: TermId,
+  idx_arg: TermId,
+) -> TermId | #none {
+  scc_sym = match term_get(arena, scc_arg) { #var(s) -> s.raw, _ -> -1 };
+  slot = match term_get(arena, idx_arg) {
+    #lit(vid) -> match val_get(va, vid) { #int(n) -> match int_as_small(n) { #none -> -1, v -> v }, _ -> -1 },
+    _ -> -1,
+  };
+  if scc_sym < 0 || slot < 0 { #none } else {
+    match preamble_map.get(scc_sym) {
+      #notFound -> #none,
+      scc_tid -> match term_get(arena, scc_tid) {
+        #letBind(_, pack, _) -> match term_get(arena, pack) {
+          #lambda(_, tup) -> match term_get(arena, tup) {
+            #tuple(elems) -> match elems[slot] {
+              #outOfBounds -> #none,
+              lam -> match term_get(arena, lam) { #lambda(_, body) -> body, _ -> #none },
+            },
+            _ -> #none,
+          },
+          _ -> #none,
+        },
+        _ -> #none,
+      },
+    }
+  }
+}
+
+/// Extracts the closure body `TermId` bound by a kernel preamble entry [val_tid].
+///
+/// Mirrors `fuel_bridge::extract_fn_body_term`.
+///
+/// ## Params
+/// - [arena]: Kernel `TermArena`.
+/// - [va]: Kernel `ValArena` for tuple-index literal inspection.
+/// - [preamble_map]: Map from `SymId.raw` to preamble `TermId`.
+/// - [val_tid]: Preamble binding value `TermId`.
+///
+/// ## Returns
+/// Body `TermId`, or `#none` if [val_tid] is not a function binding.
+extract_fn_body_term(
+  arena: TermArena,
+  va: ValArena,
+  preamble_map: Map(int, TermId),
+  val_tid: TermId,
+) -> TermId | #none {
+  match term_get(arena, val_tid) {
+    #lambda(_, body) -> body,
+    #letBind(_, value, _) -> extract_z_combinator_body(arena, value),
+    #prim(#tupleGet, args) -> if args.len == 2 {
+      match args[0] {
+        #outOfBounds -> #none,
+        a0 -> match args[1] {
+          #outOfBounds -> #none,
+          a1 -> extract_scc_tuple_member_body(arena, va, preamble_map, a0, a1),
+        },
+      }
+    } else { #none },
+    _ -> #none,
+  }
+}
+
+/// Extracts a `FuncMemoTable` mapping `@memoized` function body `TermId.raw` to dense `FuncId`.
+///
+/// Mirrors `fuel_bridge::extract_kernel_func_memo`.
+///
+/// ## Params
+/// - [zir_mod]: Elaborated `ZirModule` carrying `memoized_funcs`.
+/// - [func_ids]: Pairs `(def_id_raw, func_id)`.
+/// - [fn_syms]: Pairs `(def_id_raw, kernel_fn_sym)`.
+/// - [preamble]: Ordered kernel preamble pairs `(sym, term_id)`.
+/// - [arena]: Kernel `TermArena`.
+/// - [va]: Kernel `ValArena`.
+///
+/// ## Returns
+/// Populated `FuncMemoTable`.
+extract_kernel_func_memo(
+  zir_mod: ZirModule,
+  func_ids: [(int, FuncId)],
+  fn_syms: [(int, SymId)],
+  preamble: [(SymId, TermId)],
+  arena: TermArena,
+  va: ValArena,
+) -> FuncMemoTable {
+  if zir_mod.memoized_funcs.len == 0 { func_memo_table_new() } else {
+    memo_set = loop i {
+      initial .s: Set(int) = Set();
+      while i < zir_mod.memoized_funcs.len;
+      s' = s.insert(get_int(zir_mod.memoized_funcs, i, -1));
+    }.s;
+    pre_map = loop i {
+      initial .m: Map(int, TermId) = Map();
+      while i < preamble.len;
+      m' = match preamble[i] {
+        #outOfBounds -> m,
+        pair -> {
+          (sym, tid) = pair;
+          m.set(sym.raw, tid)
+        },
+      };
+    }.m;
+    sym_by_def = loop i {
+      initial .m: Map(int, int) = Map();
+      while i < fn_syms.len;
+      m' = match fn_syms[i] {
+        #outOfBounds -> m,
+        pair -> {
+          (def_id, sym) = pair;
+          m.set(def_id, sym.raw)
+        },
+      };
+    }.m;
+    bodies = loop i {
+      initial .m: Map(int, int) = Map();
+      while i < func_ids.len;
+      m' = match func_ids[i] {
+        #outOfBounds -> m,
+        pair -> {
+          (def_id, fid) = pair;
+          if !memo_set.contains(fid) { m } else {
+            match sym_by_def.get(def_id) {
+              #notFound -> m,
+              sym_raw -> match pre_map.get(sym_raw) {
+                #notFound -> m,
+                val_tid -> match extract_fn_body_term(arena, va, pre_map, val_tid) {
+                  #none -> m,
+                  body_tid -> m.set(body_tid.raw, fid),
+                },
+              },
+            }
+          }
+        },
+      };
+    }.m;
+    FuncMemoTable(fn_bodies: bodies)
+  }
+}
+
+/// Returns `true` when kernel evaluation requires an explicit `EvalSession` for `@fuel` or `@memoized`.
+///
+/// Mirrors the fast-path dispatch guard in `fuel_bridge::eval_kernel_main_with_policy`.
+///
+/// ## Params
+/// - [fl]: Extracted [FuelLimits].
+/// - [memo]: Extracted `FuncMemoTable`.
+///
+/// ## Returns
+/// `true` iff either [fl] or [memo] is non-empty.
+kernel_eval_needs_session(fl: FuelLimits, memo: FuncMemoTable) -> bool = !fuel_limits_is_empty(fl)
+  || !func_memo_table_is_empty(memo);

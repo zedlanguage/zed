@@ -1,0 +1,379 @@
+//! Sealed W^X [WxBackedCodePage] descriptors unified onto `driver.live_eval` executable code pages
+//! (`design/05-08 §2.1`, pure Zed with `PortCaps = []`).
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/wx_page.rs
+
+import driver.live_eval.cap.{
+  EpochPin,
+  ExecutionTier,
+  FnSlotId,
+  LiveEvalError,
+  LivePatchCap,
+  LiveTableConfig,
+  WxPageId,
+  eval_cap_pure,
+  eval_cap_with_port,
+  eval_cap_with_secret_access,
+  eval_cap_with_source_taint,
+  live_patch_cap_new,
+  live_patch_cap_with_eval,
+  live_patch_cap_with_mutation,
+  live_patch_cap_with_native,
+};
+
+import driver.live_eval.table.promote.{LiveCodeTable, LiveFnSlot, RetiredCodePage};
+
+import driver.live_eval.types.{LiveSlotSnapshot};
+
+import driver.live_eval.wx_page.{LiveFnHandle, WxCodePage};
+
+import driver.live_patch.digest.{compute_code_page_digest};
+
+import driver.live_patch.types.{CodeTier, Epoch, HandleId, LivePatchError};
+
+import driver.s1_core.types.{InputTaint};
+
+import driver.s2_core.types.{PortCaps};
+
+import hash.digest.{Digest};
+
+/// Unambiguous alias for `driver.live_eval.cap.FnSlotId` inside `driver.live_patch.*`.
+type EvalFnSlotId = FnSlotId;
+
+/// Unambiguous alias for `driver.live_eval.table.promote.LiveCodeTable` inside `driver.live_patch.*`.
+type EvalCodeTable = LiveCodeTable;
+
+/// Unambiguous alias for `driver.live_eval.table.promote.LiveFnSlot` inside `driver.live_patch.*`.
+type EvalFnSlot = LiveFnSlot;
+
+/// Unambiguous alias for `driver.live_eval.table.promote.RetiredCodePage` inside `driver.live_patch.*`.
+type EvalRetiredPage = RetiredCodePage;
+
+/// Unambiguous alias for `driver.live_eval.cap.LivePatchCap` inside `driver.live_patch.*`.
+type EvalPatchCap = LivePatchCap;
+
+/// Unambiguous alias for `driver.live_eval.cap.EpochPin` inside `driver.live_patch.*`.
+type EvalEpochPin = EpochPin;
+
+/// Unambiguous alias for `driver.live_eval.cap.ExecutionTier` inside `driver.live_patch.*`.
+type EvalExecutionTier = ExecutionTier;
+
+/// Unambiguous alias for `driver.live_eval.cap.LiveEvalError` inside `driver.live_patch.*`.
+type EvalError = LiveEvalError;
+
+/// Unambiguous alias for `driver.live_eval.cap.LiveTableConfig` inside `driver.live_patch.*`.
+type EvalTableConfig = LiveTableConfig;
+
+/// Unambiguous alias for `driver.live_eval.types.LiveSlotSnapshot` inside `driver.live_patch.*`.
+type EvalSlotSnapshot = LiveSlotSnapshot;
+
+/// Unambiguous alias for `driver.live_eval.wx_page.WxCodePage` inside `driver.live_patch.*`.
+type EvalWxCodePage = WxCodePage;
+
+/// Bound `live_eval` W^X code-page metadata carried inside `#wxLiveEval`.
+///
+/// ## Fields
+/// - [eval_slot]: Bound slot inside the embedded `EvalCodeTable`.
+/// - [page_id]: Unique monotonic `WxPageId` of the mapped RX page.
+/// - [handle]: Copyable native `LiveFnHandle` for `O(1)` verified execution.
+/// - [eval_epoch]: Publication epoch inside `EvalCodeTable` for QSBR pinning.
+struct WxLiveEvalBacking { eval_slot: EvalFnSlotId, page_id: WxPageId, handle: LiveFnHandle, eval_epoch: int }
+
+/// Authoritative backing descriptor for a sealed [WxBackedCodePage] entry.
+///
+/// Mirrors `live_patch::WxPageBacking`.
+///
+/// ## Variants
+/// - `#wxLiveEval`: Real immutable RX page owned by `EvalCodeTable`.
+/// - `#wxAbstractSpec`: Abstract digest-only slot without Zed source or verified ZIR backing.
+type WxPageBacking = #wxLiveEval(WxLiveEvalBacking) | #wxAbstractSpec;
+
+/// Strict W^X lifecycle state of a code page (`#wxWritable -> #wxExecutable -> #wxRetired`).
+///
+/// ## Variants
+/// - `#wxWritable`: Unsealed private RW staging page (never executable).
+/// - `#wxExecutable`: Sealed immutable RX page eligible for execution (never writable).
+/// - `#wxRetired`: Superseded page awaiting QSBR epoch drain.
+type WxPageState = #wxWritable | #wxExecutable | #wxRetired;
+
+/// Sealed immutable RX code page descriptor unified onto `driver.live_eval.table`.
+///
+/// Mirrors `live_patch::WxCodePage`.
+///
+/// ## Fields
+/// - [slot]: Owning logical function slot identifier.
+/// - [version]: Strictly monotonic per-slot version number.
+/// - [published_epoch]: Epoch at which this code page was published.
+/// - [code_digest]: BLAKE3 integrity digest of this compiled page.
+/// - [code_bytes]: Compiled code footprint in bytes (at least `16`).
+/// - [sealed_rx]: `true` once W^X sealing transitioned private RW memory to immutable RX.
+/// - [state]: Current strict W^X lifecycle state (`#wxWritable`, `#wxExecutable`, or `#wxRetired`).
+/// - [backing]: Real `EvalCodeTable` W^X backing handle or `#wxAbstractSpec`.
+struct WxBackedCodePage {
+  slot: int,
+  version: int,
+  published_epoch: Epoch,
+  code_digest: Digest,
+  code_bytes: int,
+  sealed_rx: bool,
+  state: WxPageState,
+  backing: WxPageBacking,
+}
+
+/// Projects `live_patch` capability grants into a `live_eval` [EvalPatchCap].
+///
+/// Mirrors `LivePatchCap::to_eval_patch_cap`.
+///
+/// ## Params
+/// - [granted_caps]: Allowed runtime port capabilities.
+/// - [allow_splice]: Whether slot mutation and native codegen are authorized.
+/// - [allow_secret]: Whether `#secret`/`@cryptosafe` functions are authorized.
+/// - [taint]: Security taint classification of incoming source or ZIR.
+///
+/// ## Returns
+/// Configured [EvalPatchCap].
+wx_build_eval_patch_cap(
+  granted_caps: PortCaps,
+  allow_splice: bool,
+  allow_secret: bool,
+  taint: InputTaint,
+) -> EvalPatchCap {
+  e0 = eval_cap_with_source_taint(
+    eval_cap_with_secret_access(eval_cap_pure(1, "live_patch"), allow_secret),
+    taint,
+  );
+  e1 = if granted_caps.stdin then eval_cap_with_port(e0, "stdin") else e0;
+  e2 = if granted_caps.stdout then eval_cap_with_port(e1, "stdout") else e1;
+  e3 = if granted_caps.stderr then eval_cap_with_port(e2, "stderr") else e2;
+  e4 = if granted_caps.clock then eval_cap_with_port(e3, "clock") else e3;
+  e5 = if granted_caps.log then eval_cap_with_port(e4, "log") else e4;
+  c0 = live_patch_cap_with_eval(live_patch_cap_new(1, "live_patch"), e5);
+  live_patch_cap_with_mutation(live_patch_cap_with_native(c0, allow_splice), allow_splice)
+}
+
+/// Stages a fresh private `#wxWritable` (non-executable) page prior to W^X RX sealing.
+///
+/// ## Params
+/// - [slot]: Logical function slot ID.
+/// - [version]: Strictly monotonic slot version.
+/// - [epoch]: Publication epoch.
+/// - [alpha_hash]: Alpha-invariant ZIR body digest.
+/// - [code_bytes]: Estimated compiled code footprint in bytes.
+///
+/// ## Returns
+/// Unsealed `#wxWritable` [WxBackedCodePage] (`sealed_rx = false`).
+wx_page_stage_writable(
+  slot: int,
+  version: int,
+  epoch: Epoch,
+  alpha_hash: Digest,
+  code_bytes: int,
+) -> WxBackedCodePage = WxBackedCodePage(
+  slot:,
+  version:,
+  published_epoch: epoch,
+  code_digest: compute_code_page_digest(slot, version, alpha_hash),
+  code_bytes: if code_bytes < 16 then 16 else code_bytes,
+  sealed_rx: false,
+  state: #wxWritable,
+  backing: #wxAbstractSpec,
+);
+
+/// Seals a `#wxWritable` page into an immutable `#wxExecutable` RX page, failing closed if already sealed or
+/// retired.
+///
+/// ## Params
+/// - [page]: Staged `#wxWritable` page.
+/// - [backing]: Authoritative [WxPageBacking] bound to the sealed page.
+///
+/// ## Returns
+/// `#ok(WxBackedCodePage)` in `#wxExecutable` state, or `#err(LivePatchError)`.
+wx_page_seal_rx(page: WxBackedCodePage, backing: WxPageBacking) -> #ok(WxBackedCodePage)
+  | #err(LivePatchError) = match page.state {
+  #wxWritable -> if page.sealed_rx { #err(#lpIntegrityViolation("W^X page already marked sealed_rx")) } else {
+    #ok(page with { sealed_rx = true, state = #wxExecutable, backing = backing })
+  },
+  #wxExecutable -> #err(#lpIntegrityViolation("W^X page cannot be re-sealed once executable")),
+  #wxRetired -> #err(#lpIntegrityViolation("W^X page cannot be sealed after retirement")),
+};
+
+/// Transitions [page] into `#wxRetired`, preserving its immutable digest and code footprint.
+///
+/// ## Params
+/// - [page]: Active [WxBackedCodePage] being superseded.
+///
+/// ## Returns
+/// Retired [WxBackedCodePage].
+wx_page_retire(page: WxBackedCodePage) -> WxBackedCodePage = page with { state = #wxRetired };
+
+/// Wraps a real sealed W^X `LiveFnHandle` published in `EvalCodeTable`.
+///
+/// Mirrors `WxCodePage::from_live_handle`.
+///
+/// ## Params
+/// - [slot]: Logical function slot ID.
+/// - [version]: Strictly monotonic slot version.
+/// - [epoch]: Publication epoch.
+/// - [handle]: Sealed native `LiveFnHandle`.
+/// - [code_bytes]: Compiled code size in bytes.
+///
+/// ## Returns
+/// Sealed `#wxExecutable` [WxBackedCodePage].
+wx_page_from_live_handle(
+  slot: int,
+  version: int,
+  epoch: Epoch,
+  handle: LiveFnHandle,
+  code_bytes: int,
+) -> WxBackedCodePage = WxBackedCodePage(
+  slot:,
+  version:,
+  published_epoch: epoch,
+  code_digest: compute_code_page_digest(slot, version, handle.alpha_hash),
+  code_bytes: if code_bytes < 16 then 16 else code_bytes,
+  sealed_rx: true,
+  state: #wxExecutable,
+  backing: #wxLiveEval(
+    WxLiveEvalBacking(eval_slot: handle.slot, page_id: handle.page_id, handle:, eval_epoch: handle.epoch),
+  ),
+);
+
+/// Creates a non-executable descriptor for raw digest-only `FnPatchSpec` callers.
+///
+/// Mirrors `WxCodePage::from_abstract_spec`.
+///
+/// ## Params
+/// - [slot]: Logical function slot ID.
+/// - [version]: Strictly monotonic slot version.
+/// - [epoch]: Publication epoch.
+/// - [alpha_hash]: Alpha-invariant ZIR body digest.
+/// - [code_bytes]: Estimated compiled code size in bytes.
+///
+/// ## Returns
+/// Abstract [WxBackedCodePage] (`wx_page_is_executable == false`).
+wx_page_from_abstract_spec(
+  slot: int,
+  version: int,
+  epoch: Epoch,
+  alpha_hash: Digest,
+  code_bytes: int,
+) -> WxBackedCodePage = WxBackedCodePage(
+  slot:,
+  version:,
+  published_epoch: epoch,
+  code_digest: compute_code_page_digest(slot, version, alpha_hash),
+  code_bytes: if code_bytes < 16 then 16 else code_bytes,
+  sealed_rx: true,
+  state: #wxExecutable,
+  backing: #wxAbstractSpec,
+);
+
+/// Returns `true` iff [page] is sealed RX, active (`#wxExecutable`), and backed by `EvalCodeTable`.
+///
+/// Mirrors `WxCodePage::is_executable`.
+///
+/// ## Params
+/// - [page]: Target [WxBackedCodePage].
+///
+/// ## Returns
+/// `true` when executable against `EvalCodeTable`.
+wx_page_is_executable(page: WxBackedCodePage) -> bool = page.sealed_rx
+  && page.state is #wxExecutable
+  && match page.backing { #wxLiveEval(_) -> true, #wxAbstractSpec -> false };
+
+/// Returns the bound [EvalFnSlotId] when [page] is backed by `EvalCodeTable`.
+///
+/// Mirrors `WxCodePage::eval_slot`.
+///
+/// ## Params
+/// - [page]: Target [WxBackedCodePage].
+///
+/// ## Returns
+/// `#some(EvalFnSlotId)` or `#none`.
+wx_page_eval_slot(page: WxBackedCodePage) -> #none | #some(EvalFnSlotId) = match page.backing {
+  #wxLiveEval(b) -> #some(b.eval_slot),
+  #wxAbstractSpec -> #none,
+};
+
+/// Returns the real `WxPageId` when [page] is backed by `EvalCodeTable`.
+///
+/// Mirrors `WxCodePage::wx_page_id`.
+///
+/// ## Params
+/// - [page]: Target [WxBackedCodePage].
+///
+/// ## Returns
+/// `#some(WxPageId)` or `#none`.
+wx_page_id(page: WxBackedCodePage) -> #none | #some(WxPageId) = match page.backing {
+  #wxLiveEval(b) -> #some(b.page_id),
+  #wxAbstractSpec -> #none,
+};
+
+/// Returns the copyable native `LiveFnHandle` when [page] is backed by `EvalCodeTable`.
+///
+/// Mirrors `WxCodePage::live_handle`.
+///
+/// ## Params
+/// - [page]: Target [WxBackedCodePage].
+///
+/// ## Returns
+/// `#some(LiveFnHandle)` or `#none`.
+wx_page_live_handle(page: WxBackedCodePage) -> #none | #some(LiveFnHandle) = match page.backing {
+  #wxLiveEval(b) -> #some(b.handle),
+  #wxAbstractSpec -> #none,
+};
+
+/// Atomic versioned entry backing a stable logical slot unified with `EvalCodeTable`.
+///
+/// Mirrors `live_patch::wx_page::LiveFnSlot`.
+///
+/// ## Fields
+/// - [slot]: Logical slot identifier.
+/// - [name]: Function name.
+/// - [version]: Strictly monotonic per-slot version.
+/// - [sig_hash]: Canonical signature, layout, effect, and capability hash.
+/// - [alpha_hash]: Alpha-invariant ZIR body hash.
+/// - [tier]: Current execution tier.
+/// - [zir_digest]: Verified ZIR digest.
+/// - [code_page]: Sealed immutable RX [WxBackedCodePage] when promoted to native.
+/// - [epoch]: Publication epoch for QSBR reclamation.
+/// - [tombstoned]: `true` after `live_remove_fn` tombstones this slot.
+/// - [required_caps]: Required port capabilities enforced on splice and dirty-cone recompile.
+/// - [reads_external]: Whether this function reads external ports.
+/// - [writes_external]: Whether this function writes irreversible external ports.
+/// - [callees]: Direct callees of this function.
+/// - [callers]: Reverse-dependency set of direct callers.
+/// - [dependent_specializations]: Dependent `PeSpecialize`/`MixResidual` instance IDs.
+/// - [dependent_retained_ports]: Dependent `RetainedPort` handle IDs.
+/// - [eval_slot]: Bound executable slot in `EvalCodeTable`.
+/// - [uses_secret_or_cryptosafe]: `true` when executing `#secret`/`@cryptosafe` code.
+struct WxLiveFnSlot {
+  slot: int,
+  name: Utf8String,
+  version: int,
+  sig_hash: Digest,
+  alpha_hash: Digest,
+  tier: CodeTier,
+  zir_digest: Digest,
+  code_page: #none | #some(WxBackedCodePage),
+  epoch: Epoch,
+  tombstoned: bool,
+  required_caps: PortCaps,
+  reads_external: bool,
+  writes_external: bool,
+  callees: [int],
+  callers: Set(int),
+  dependent_specializations: Set(int),
+  dependent_retained_ports: Set(HandleId),
+  eval_slot: #none | #some(EvalFnSlotId),
+  uses_secret_or_cryptosafe: bool,
+}
+
+/// Retired W^X code page waiting for all epochs `<= retired_at` to drain.
+///
+/// Mirrors `live_patch::wx_page::RetiredPage`.
+///
+/// ## Fields
+/// - [retired_at]: Epoch at which the code page was superseded.
+/// - [page]: Retired [WxBackedCodePage] descriptor.
+struct WxRetiredPage { retired_at: Epoch, page: WxBackedCodePage }

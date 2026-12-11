@@ -1,0 +1,459 @@
+//! Compiler-extracted specification surface backing `zedc spec`, `zedc context`, and `zedc diff`.
+//!
+//! Mirrors: crates/zedc/src/agent_review_extract.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.hasher.{hasher_hash_str};
+
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+
+import span.types.{file_id_new};
+
+import syntax.ast.{
+  AstArena,
+  arena_decl,
+  arena_decl_span,
+  arena_expr,
+  arena_expr_count,
+  arena_expr_span,
+  arena_stmt,
+  arena_stmt_count,
+  arena_stmt_span,
+};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, TypeId};
+
+import syntax.format.{format_type};
+
+import syntax.parser.{parse_module_with_mode};
+
+import zedc.abi_and_proof.c_spec_types.{unwrap_decl_annots};
+
+import zedc.agent_review_extract_types.{
+  FnEffectFacts,
+  FnSpecSurface,
+  ModuleSpecSurface,
+  ParamSpec,
+  ZirFuncInfo,
+  classify_annots,
+  collect_zir_func_info,
+  is_known_port_name,
+  push_all_strings,
+  record_push_target,
+  sort_dedup_strings,
+};
+
+import zedc.core.text.{str_join};
+
+import zir.ir.{ZirModule};
+
+/// Span-indexed slot holding one function's extracted spec before AST body attribution.
+local struct FnSlot { lo: int, hi: int, spec: FnSpecSurface }
+
+/// Sorts [slots] by ascending start byte offset `lo` in `O(n log n)` time.
+local sort_fn_slots(slots: [FnSlot]) -> [FnSlot] {
+  n = slots.len;
+  if n <= 1 { slots } else {
+    def = FnSlot(
+      lo: 0,
+      hi: 0,
+      spec: FnSpecSurface(
+        name: "",
+        is_local: false,
+        params: [],
+        ret_ty: "",
+        signature: "",
+        effects: [],
+        capabilities: [],
+        contracts: [],
+        foreign_calls: [],
+        assumptions: [],
+        bug_markers: [],
+        idempotent_write: false,
+        callees: [],
+      ),
+    );
+    loop {
+      initial .cur = slots;
+      initial width = 1;
+      while width < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [FnSlot] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        out' = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> def);
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> def);
+            i' = i + 1;
+          } else {
+            ai = cur[i] else #outOfBounds -> def;
+            bj = cur[j] else #outOfBounds -> def;
+            if ai.lo > bj.lo {
+              acc' = acc.push(bj);
+              j' = j + 1;
+            } else {
+              acc' = acc.push(ai);
+              i' = i + 1;
+            };
+          };
+        }.acc;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Finds the owning function slot for [byte_pos] using a cached hint and binary search.
+local find_owner_slot_cached(slots: [FnSlot], byte_pos: int, hint: int) -> (int | #none, int) {
+  h_ok = match slots[hint] { #outOfBounds -> false, s -> byte_pos >= s.lo && byte_pos < s.hi };
+  if h_ok { (hint, hint) } else {
+    h1_ok = match slots[hint + 1] { #outOfBounds -> false, s -> byte_pos >= s.lo && byte_pos < s.hi };
+    if h1_ok { (hint + 1, hint + 1) } else {
+      lo_idx = loop {
+        initial .l = 0;
+        initial r = slots.len;
+        while l < r;
+        m = (l + r) div 2;
+        mlo = match slots[m] { #outOfBounds -> 0, s -> s.lo };
+        if mlo <= byte_pos {
+          l' = m + 1;
+        } else {
+          r' = m;
+        };
+      }.l;
+      cand = lo_idx - 1;
+      if cand < 0 { (#none, hint) } else {
+        hit = match slots[cand] { #outOfBounds -> false, s -> byte_pos < s.hi };
+        if hit then (cand, cand) else (#none, hint)
+      }
+    }
+  }
+}
+
+/// Appends [val] onto the list stored at key [k] inside map [m].
+local map_push_str(m: Map(int, [Utf8String]), k: int, val: Utf8String) -> Map(int, [Utf8String]) {
+  empty_s: [Utf8String] = [];
+  cur = m.get(k) else #notFound -> empty_s;
+  m.set(k, cur.push(val))
+}
+
+/// Merges two string lists into a sorted deduplicated list.
+local merge_str_lists(a: [Utf8String], b: [Utf8String]) -> [Utf8String] {
+  if b.len == 0 then a else sort_dedup_strings(push_all_strings(a, b))
+}
+
+/// Scans all AST expressions attributing `#bug`, direct callees, and known port field reads to [slots].
+local scan_expr_body_facts(ast: AstArena, it: StringInterner, source_len: int, slots: [FnSlot]) -> (
+  Map(int, [Utf8String]),
+  Map(int, [Utf8String]),
+  Map(int, [Utf8String]),
+) {
+  ec = arena_expr_count(ast);
+  st = loop raw {
+    initial .caps: Map(int, [Utf8String]) = Map();
+    initial .callees: Map(int, [Utf8String]) = Map();
+    initial .bugs: Map(int, [Utf8String]) = Map();
+    initial hint = 0;
+    while raw < ec;
+    (caps', callees', bugs', hint') = match arena_expr_span(ast, raw) {
+      #none -> (caps, callees, bugs, hint),
+      sp -> if sp.start.raw >= source_len { (caps, callees, bugs, hint) } else {
+        (own_opt, h2) = find_owner_slot_cached(slots, sp.start.raw, hint);
+        match own_opt {
+          #none -> (caps, callees, bugs, h2),
+          owner -> match arena_expr(ast, raw) {
+            #atom(sym) -> if interner_resolve_or_empty(it, sym) == "bug" {
+              (caps, callees, map_push_str(bugs, owner, "#bug"), h2)
+            } else { (caps, callees, bugs, h2) },
+            #call(ecall) -> match arena_expr(ast, ecall.callee) {
+              #name(sym) -> (
+                caps,
+                map_push_str(callees, owner, interner_resolve_or_empty(it, sym)),
+                bugs,
+                h2,
+              ),
+              _ -> (caps, callees, bugs, h2),
+            },
+            #field(ef) -> {
+              fnm = interner_resolve_or_empty(it, ef.field);
+              if is_known_port_name(fnm) then (map_push_str(caps, owner, fnm), callees, bugs, h2) else (
+                caps,
+                callees,
+                bugs,
+                h2,
+              )
+            },
+            #safeField(sf) -> {
+              fnm = interner_resolve_or_empty(it, sf.field);
+              if is_known_port_name(fnm) then (map_push_str(caps, owner, fnm), callees, bugs, h2) else (
+                caps,
+                callees,
+                bugs,
+                h2,
+              )
+            },
+            _ -> (caps, callees, bugs, h2),
+          },
+        }
+      },
+    };
+  };
+  (st.caps, st.callees, st.bugs)
+}
+
+/// Scans all AST statements attributing port `#push` and `#emit` targets into [caps_in].
+local scan_stmt_body_caps(
+  ast: AstArena,
+  it: StringInterner,
+  source_len: int,
+  slots: [FnSlot],
+  caps_in: Map(int, [Utf8String]),
+) -> Map(int, [Utf8String]) {
+  sc = arena_stmt_count(ast);
+  loop raw {
+    initial .caps = caps_in;
+    initial hint = 0;
+    while raw < sc;
+    (caps', hint') = match arena_stmt_span(ast, raw) {
+      #none -> (caps, hint),
+      sp -> if sp.start.raw >= source_len { (caps, hint) } else {
+        (own_opt, h2) = find_owner_slot_cached(slots, sp.start.raw, hint);
+        match own_opt {
+          #none -> (caps, h2),
+          owner -> match arena_stmt(ast, raw) {
+            #push(ps) -> {
+              empty_c: [Utf8String] = [];
+              cur = caps.get(owner) else #notFound -> empty_c;
+              (caps.set(owner, record_push_target(ps.target, it, cur)), h2)
+            },
+            #emit(em) -> match em.target {
+              #none -> (caps, h2),
+              tgt -> {
+                empty_c: [Utf8String] = [];
+                cur = caps.get(owner) else #notFound -> empty_c;
+                (caps.set(owner, record_push_target(tgt, it, cur)), h2)
+              },
+            },
+            _ -> (caps, h2),
+          },
+        }
+      },
+    };
+  }.caps
+}
+
+/// Attributes AST body facts onto sorted function [slots] in `O(n log n)` time.
+local attribute_ast_body_facts(
+  ast: AstArena,
+  it: StringInterner,
+  source_len: int,
+  slots: [FnSlot],
+) -> [FnSpecSurface] {
+  if slots.len == 0 { [] } else {
+    (ecaps, ecallees, ebugs) = scan_expr_body_facts(ast, it, source_len, slots);
+    scaps = scan_stmt_body_caps(ast, it, source_len, slots, ecaps);
+    loop i {
+      initial .out: [FnSpecSurface] = [];
+      while i < slots.len;
+      out' = match slots[i] {
+        #outOfBounds -> out,
+        sl -> {
+          empty_x: [Utf8String] = [];
+          ecap = scaps.get(i) else #notFound -> empty_x;
+          ecal = ecallees.get(i) else #notFound -> empty_x;
+          ebug = ebugs.get(i) else #notFound -> empty_x;
+          f = sl.spec with {
+            capabilities = merge_str_lists(sl.spec.capabilities, ecap),
+            callees = merge_str_lists(sl.spec.callees, ecal),
+            bug_markers = merge_str_lists(sl.spec.bug_markers, ebug),
+          };
+          out.push(f)
+        },
+      };
+    }.out
+  }
+}
+
+/// Extracts one [FnSpecSurface] from top-level declaration [raw_id], or `#none` if not a function/method.
+local extract_decl_fn_spec(
+  ast: AstArena,
+  it: StringInterner,
+  raw_id: DeclId,
+  zir_info: Map(int, ZirFuncInfo),
+  effect_map: Map(Utf8String, FnEffectFacts),
+) -> FnSpecSurface | #none {
+  (annots, inner_id) = unwrap_decl_annots(ast, raw_id);
+  head_opt: (int, Utf8String, bool, [Param], TypeId | #none) | #none = match arena_decl(ast, inner_id) {
+    #function(fd) -> (fd.name.raw, interner_resolve_or_empty(it, fd.name), fd.is_local, fd.params, fd.ret_ty),
+    #method(md) -> (
+      md.name.raw,
+      interner_resolve_or_empty(it, md.receiver) ++ "." ++ interner_resolve_or_empty(it, md.name),
+      md.is_local,
+      md.params,
+      md.ret_ty,
+    ),
+    _ -> #none,
+  };
+  match head_opt {
+    #none -> #none,
+    h -> {
+      (name_raw, name, is_local, params, ret_ast) = h;
+      ps = loop i {
+        initial .specs: [ParamSpec] = [];
+        initial .sig_parts: [Utf8String] = [];
+        while i < params.len;
+        (specs', sig_parts') = match params[i] {
+          #outOfBounds -> (specs, sig_parts),
+          p -> {
+            pn = interner_resolve_or_empty(it, p.name);
+            pt = match p.ty { #none -> "", tid -> format_type(ast, it, tid) };
+            (specs.push(ParamSpec(name: pn, ty: pt)), sig_parts.push(pn ++ ": " ++ pt))
+          },
+        };
+      };
+      ret_ty = match ret_ast { #none -> "", tid -> format_type(ast, it, tid) };
+      signature = "(" ++ str_join(ps.sig_parts, ", ") ++ ") -> " ++ ret_ty;
+      (contracts, foreign_calls, assumptions) = classify_annots(ast, it, annots);
+      ef = effect_map.get(name) else #notFound -> FnEffectFacts();
+      eff0: [Utf8String] = [];
+      eff1 = if ef.reads_external then eff0.push("readsExternal") else eff0;
+      eff2 = if ef.writes_external then eff1.push("writesExternal") else eff1;
+      eff3 = if ef.idempotent_write && ef.writes_external then eff2.push("idempotentWrite") else eff2;
+      zi = zir_info.get(name_raw) else #notFound -> ZirFuncInfo(ports: [], callees: []);
+      caps = merge_str_lists(sort_dedup_strings(ef.capability_grants), zi.ports);
+      FnSpecSurface(
+        name:,
+        is_local:,
+        params: ps.specs,
+        ret_ty:,
+        signature:,
+        effects: sort_dedup_strings(eff3),
+        capabilities: caps,
+        contracts:,
+        foreign_calls:,
+        assumptions:,
+        bug_markers: [],
+        idempotent_write: ef.idempotent_write,
+        callees: zi.callees,
+      )
+    },
+  }
+}
+
+/// Extracts a complete [ModuleSpecSurface] from parsed AST, optional ZIR module, and effect facts.
+///
+/// Mirrors `extract_module_spec_from_unit`.
+///
+/// ## Params
+/// - [file_label]: File path label.
+/// - [source_len]: Source byte length (filters synthetic prelude spans).
+/// - [unit_hash]: Source BLAKE3 hex digest.
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [it]: Symbol interner.
+/// - [zir_opt]: Optional lowered `ZirModule`.
+/// - [effect_map]: Optional per-function effect facts.
+///
+/// ## Returns
+/// Complete deterministic [ModuleSpecSurface].
+extract_module_spec_from_ast(
+  file_label: Utf8String,
+  source_len: int,
+  unit_hash: Utf8String,
+  ast: AstArena,
+  top_decls: [DeclId],
+  it: StringInterner,
+  zir_opt: ZirModule | #none,
+  effect_map: Map(Utf8String, FnEffectFacts),
+) -> ModuleSpecSurface {
+  zir_info: Map(int, ZirFuncInfo) = match zir_opt { #none -> Map(), m -> collect_zir_func_info(m, it) };
+  raw_slots = loop i {
+    initial .acc: [FnSlot] = [];
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    acc' = match arena_decl_span(ast, raw_id) {
+      #none -> acc,
+      sp -> if sp.start.raw >= source_len { acc } else {
+        match extract_decl_fn_spec(ast, it, raw_id, zir_info, effect_map) {
+          #none -> acc,
+          spec -> acc.push(FnSlot(lo: sp.start.raw, hi: sp.end.raw, spec:)),
+        }
+      },
+    };
+  }.acc;
+  functions = attribute_ast_body_facts(ast, it, source_len, sort_fn_slots(raw_slots));
+  all = loop i {
+    initial .caps: [Utf8String] = [];
+    initial .effs: [Utf8String] = [];
+    initial .forgn: [Utf8String] = [];
+    initial .assumes: [Utf8String] = [];
+    initial .bugs: [Utf8String] = [];
+    while i < functions.len;
+    (caps', effs', forgn', assumes', bugs') = match functions[i] {
+      #outOfBounds -> (caps, effs, forgn, assumes, bugs),
+      f -> (
+        push_all_strings(caps, f.capabilities),
+        push_all_strings(effs, f.effects),
+        push_all_strings(forgn, f.foreign_calls),
+        push_all_strings(assumes, f.assumptions),
+        push_all_strings(bugs, f.bug_markers),
+      ),
+    };
+  };
+  ModuleSpecSurface(
+    file: file_label,
+    unit_hash:,
+    functions:,
+    capabilities: sort_dedup_strings(all.caps),
+    effects: sort_dedup_strings(all.effs),
+    foreign_calls: sort_dedup_strings(all.forgn),
+    assumptions: sort_dedup_strings(all.assumes),
+    bug_markers: sort_dedup_strings(all.bugs),
+  )
+}
+
+/// Parses [source] under [mode] and extracts its [ModuleSpecSurface].
+///
+/// Mirrors `extract_module_spec`.
+///
+/// ## Params
+/// - [file_label]: File path label.
+/// - [source]: Canonical `.zed` source text.
+/// - [mode]: Active `SyntaxMode`.
+///
+/// ## Returns
+/// `#ok(ModuleSpecSurface)` or `#err(reason)`.
+extract_module_spec(file_label: Utf8String, source: Utf8String, mode: SyntaxMode) -> #ok(ModuleSpecSurface)
+  | #err(Utf8String) {
+  (it, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
+  if parsed.errors.len > 0 { #err("failed to parse source `" ++ file_label ++ "`") } else {
+    uhash = hasher_hash_str(#source, source).to_hex;
+    empty_eff: Map(Utf8String, FnEffectFacts) = Map();
+    #ok(
+      extract_module_spec_from_ast(
+        file_label,
+        source.byte_len,
+        uhash,
+        parsed.arena,
+        parsed.top_decls,
+        it,
+        #none,
+        empty_eff,
+      ),
+    )
+  }
+}

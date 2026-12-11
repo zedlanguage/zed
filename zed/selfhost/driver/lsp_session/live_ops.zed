@@ -1,0 +1,475 @@
+//! Live W^X hot-patching, single-atom image patching, and dirty-cone propagation helpers for
+//! `driver.lsp_session`.
+//!
+//! Mirrors: crates/zed-driver/src/lsp_session/live_ops.rs
+
+import driver.live_eval.cap as exec_cap;
+
+import driver.live_eval.interp_cast_str.{LiveVal};
+
+import driver.live_eval.table.{live_add_fn, live_invoke, live_replace_fn, live_slot_snapshot};
+
+import driver.live_eval.table.promote as exec_tbl;
+
+import driver.live_eval.types.{VerifiedZirArtifact};
+
+import driver.live_patch.code_table.{code_table_drain_retired, code_table_live_add_fn};
+
+import driver.live_patch.diff.{SlotEdit, apply_reactive_specs};
+
+import driver.live_patch.engine.{LivePatchEngine};
+
+import driver.live_patch.types.{ChangeCheckpoint, LivePatchCap};
+
+import driver.live_patch.zir_extract.{extract_validated_zir_specs};
+
+import driver.lsp_session.state.{LspWorkspaceSession, WorkspaceUnitSlot, compile_unit_state};
+
+import driver.lsp_session.types.{
+  LiveFunctionPatchReport,
+  LspSessionError,
+  PrelinkedHostImage,
+  UnitPatchResult,
+  UnitReloc,
+};
+
+import driver.lsp_session.unit_image.{
+  PatchableUnitImage,
+  unit_atom_sentinel,
+  unit_image_atom_index_by_name,
+  unit_image_hot_patch_atom,
+};
+
+import hash.digest.{Digest, digest_eq};
+
+import resolve.deps.sort.{sort_dedup_ints};
+
+/// Checks structural equality between two [UnitReloc] lists.
+///
+/// ## Params
+/// - [a]: First relocation list.
+/// - [b]: Second relocation list.
+///
+/// ## Returns
+/// `true` iff both lists are element-wise identical.
+local relocs_eq(a: [UnitReloc], b: [UnitReloc]) -> bool {
+  if a.len != b.len { false } else {
+    def_r = UnitReloc(offset: 0, kind: #x86Pc32, target: #localAtom(0), addend: 0);
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      ra = a[i] else #outOfBounds -> def_r;
+      rb = b[i] else #outOfBounds -> def_r;
+      teq = match ra.target {
+        #localAtom(x) -> match rb.target { #localAtom(y) -> x == y, #hostRtSym(_) -> false },
+        #hostRtSym(x) -> match rb.target { #hostRtSym(y) -> x == y, #localAtom(_) -> false },
+      };
+      if ra.offset != rb.offset || ra.kind != rb.kind || ra.addend != rb.addend || !teq {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Attempts an `O(k)` single-atom in-place hot patch on `sess.units[idx].unit_image`.
+///
+/// Mirrors `LspWorkspaceSession::try_hot_patch_slot_image`.
+///
+/// ## Params
+/// - [sess]: Current [LspWorkspaceSession].
+/// - [idx]: Edited unit slot index.
+/// - [new_image]: Freshly compiled [PatchableUnitImage] candidate.
+///
+/// ## Returns
+/// `(updated_session, UnitPatchResult | #none)`.
+try_hot_patch_slot_image(sess: LspWorkspaceSession, idx: int, new_image: PatchableUnitImage | #none) -> (
+  LspWorkspaceSession,
+  UnitPatchResult | #none,
+) = if idx < 0 || idx >= sess.units.len { (sess, #none) } else {
+  match sess.units[idx] {
+    #outOfBounds -> (sess, #none),
+    slot -> match slot.unit_image {
+      #none -> (sess, #none),
+      old_img -> match new_image {
+        #none -> (sess, #none),
+        next_img -> if old_img.atoms.len != next_img.atoms.len { (sess, #none) } else {
+          def_a = unit_atom_sentinel();
+          scan = loop i {
+            initial .changed: int | #none = #none;
+            initial .abort = false;
+            while i < old_img.atoms.len && !abort;
+            a = old_img.atoms[i] else #outOfBounds -> def_a;
+            b = next_img.atoms[i] else #outOfBounds -> def_a;
+            if a.name != b.name {
+              abort' = true;
+            } else if !digest_eq(a.alpha_hash, b.alpha_hash)
+              || a.size != b.size
+              || !relocs_eq(a.relocs, b.relocs) {
+              if changed is not #none {
+                abort' = true;
+              } else {
+                changed' = i;
+              };
+            };
+          };
+          if scan.abort { (sess, #none) } else {
+            match scan.changed {
+              #none -> (sess, #none),
+              cidx -> {
+                target = next_img.atoms[cidx] else #outOfBounds -> def_a;
+                match unit_image_hot_patch_atom(
+                  old_img,
+                  sess.host,
+                  target.name,
+                  target.size,
+                  target.alpha_hash,
+                  #some(target.relocs),
+                ) {
+                  #err(_) -> (sess, #none),
+                  #ok(pair) -> {
+                    (patched_img, res) = pair;
+                    upd_slot = slot with { unit_image = patched_img };
+                    units1 = sess.units.set(idx, upd_slot) else #outOfBounds -> [];
+                    (sess with { units = units1 }, res)
+                  },
+                }
+              },
+            }
+          }
+        },
+      },
+    },
+  }
+};
+
+/// Enqueues sorted unvisited reverse dependencies of [rev_deps] onto [queue].
+///
+/// ## Params
+/// - [rev_deps]: Reverse dependent slot index set.
+/// - [visited]: Already visited slot indices.
+/// - [queue]: BFS queue array.
+///
+/// ## Returns
+/// `(updated_visited, updated_queue)`.
+local enqueue_rev_deps(rev_deps: Set(int), visited: Set(int), queue: [int]) -> (Set(int), [int]) {
+  sorted = sort_dedup_ints(for d in rev_deps { d });
+  st = loop i {
+    initial .v = visited;
+    initial .q = queue;
+    while i < sorted.len;
+    dep = sorted[i] else #outOfBounds -> -1;
+    if dep >= 0 && !v.contains(dep) {
+      v' = v.insert(dep);
+      q' = q.push(dep);
+    };
+  };
+  (st.v, st.q)
+}
+
+/// Propagates downstream recompilation across the reverse-dependency dirty cone of [root_idx] in BFS order
+/// with interface early cutoff (`O(c log c)`).
+///
+/// Mirrors `LspWorkspaceSession::propagate_dirty_cone`.
+///
+/// ## Params
+/// - [sess]: Current [LspWorkspaceSession].
+/// - [root_idx]: Edited root unit slot index.
+///
+/// ## Returns
+/// `#ok((updated_session, recompiled_uris))` or `#err(LspSessionError)`.
+propagate_dirty_cone(sess: LspWorkspaceSession, root_idx: int) -> #ok((LspWorkspaceSession, [Utf8String]))
+  | #err(LspSessionError) {
+  init_rev = match sess.units[root_idx] { #outOfBounds -> Set(), sl -> sl.rev_deps };
+  (vis0, q0) = enqueue_rev_deps(init_rev, Set().insert(root_idx), []);
+  st = loop {
+    initial .cur = sess;
+    initial vis = vis0;
+    initial q = q0;
+    initial head = 0;
+    initial .recompiled: [Utf8String] = [];
+    initial .err: LspSessionError | #none = #none;
+    while head < q.len && err is #none;
+    uidx = q[head] else #outOfBounds -> -1;
+    head' = head + 1;
+    if uidx >= 0 && uidx < cur.units.len {
+      (nc, nrec, nv, nq, nerr) = match cur.units[uidx] {
+        #outOfBounds -> (cur, recompiled, vis, q, err),
+        slot -> if !slot.closed {
+          match compile_unit_state(cur.config, slot.uri, slot.source) {
+            #err(e) -> (cur, recompiled, vis, q, e),
+            #ok(b) -> {
+              upd = slot with {
+                source_file = b.source_file,
+                diagnostics = b.diagnostics,
+                decls = b.decls,
+                def_types = b.def_types,
+                interface_fingerprint = b.interface_fingerprint,
+                span_index = b.span_index,
+                unit_image = b.unit_image,
+                version = slot.version + 1,
+                watch_cache = Map(),
+              };
+              units1 = cur.units.set(uidx, upd) else #outOfBounds -> [];
+              c2 = cur with { units = units1 };
+              r2 = recompiled.push(slot.uri);
+              if b.interface_fingerprint != slot.interface_fingerprint {
+                (v2, q2) = enqueue_rev_deps(slot.rev_deps, vis, q);
+                (c2, r2, v2, q2, err)
+              } else { (c2, r2, vis, q, err) }
+            },
+          }
+        } else { (cur, recompiled, vis, q, err) },
+      };
+      cur' = nc;
+      recompiled' = nrec;
+      vis' = nv;
+      q' = nq;
+      err' = nerr;
+    };
+  };
+  match st.err { #none -> #ok((st.cur, st.recompiled)), e -> #err(e) }
+}
+
+/// Applies extracted ZIR function specs from [artifact] through `LivePatchEngine` and drains retired pages.
+///
+/// ## Params
+/// - [engine]: Current [LivePatchEngine].
+/// - [cap]: Active [LivePatchCap].
+/// - [artifact]: Verified ZIR artifact.
+///
+/// ## Returns
+/// `#ok((updated_engine, checkpoint, recompiled_count))` or `#err(LspSessionError)`.
+local apply_engine_zir_patch(
+  engine: LivePatchEngine,
+  cap: LivePatchCap,
+  artifact: VerifiedZirArtifact,
+) -> #ok((LivePatchEngine, ChangeCheckpoint, int)) | #err(LspSessionError) {
+  match extract_validated_zir_specs(artifact.module, artifact.interner) {
+    #err(e) -> #err(#livePatch(e)),
+    #ok(extracted) -> {
+      st = loop i {
+        initial .tbl = engine.code;
+        initial .edits: [SlotEdit] = [];
+        initial .added = 0;
+        initial .err: LspSessionError | #none = #none;
+        while i < extracted.len && err is #none;
+        (nt, ne, na, nerr) = match extracted[i] {
+          #outOfBounds -> (tbl, edits, added, err),
+          ex -> match tbl.by_name.get(ex.spec.name) {
+            #notFound -> match code_table_live_add_fn(tbl, cap, ex.spec) {
+              #err(e) -> (tbl, edits, added, #livePatch(e)),
+              #ok(pair) -> {
+                (t1, _) = pair;
+                (t1, edits, added + 1, err)
+              },
+            },
+            sid -> (tbl, edits.push(SlotEdit(slot: sid, spec: ex.spec)), added, err),
+          },
+        };
+        tbl' = nt;
+        edits' = ne;
+        added' = na;
+        err' = nerr;
+      };
+      match st.err {
+        #none -> if st.edits.len == 0 {
+          (t2, _) = code_table_drain_retired(st.tbl);
+          #ok((engine with { code = t2 }, #bodyOnlyCutoff, st.added))
+        } else {
+          match apply_reactive_specs(st.tbl, cap, st.edits, Map()) {
+            #err(e) -> #err(#livePatch(e)),
+            #ok(pair) -> {
+              (t2, diff) = pair;
+              (t3, _) = code_table_drain_retired(t2);
+              #ok((engine with { code = t3 }, diff.checkpoint, diff.changed_slots.len + st.added))
+            },
+          }
+        },
+        e -> #err(e),
+      }
+    },
+  }
+}
+
+/// Hot-patches atom [fn_name] on `units[idx].unit_image` with [alpha] if present.
+///
+/// ## Params
+/// - [units]: Workspace unit slot array.
+/// - [host]: Prelinked host base image.
+/// - [idx]: Target unit index.
+/// - [fn_name]: Atom symbol name.
+/// - [alpha]: New alpha-invariant `Digest`.
+///
+/// ## Returns
+/// `(updated_units, UnitPatchResult | #none)`.
+local patch_slot_atom_alpha(
+  units: [WorkspaceUnitSlot],
+  host: PrelinkedHostImage,
+  idx: int,
+  fn_name: Utf8String,
+  alpha: Digest,
+) -> ([WorkspaceUnitSlot], UnitPatchResult | #none) = if idx < 0 || idx >= units.len { (units, #none) } else {
+  match units[idx] {
+    #outOfBounds -> (units, #none),
+    slot -> match slot.unit_image {
+      #none -> (units, #none),
+      img -> {
+        sz = match unit_image_atom_index_by_name(img, fn_name) {
+          #none -> 64,
+          ai -> (img.atoms[ai] else #outOfBounds -> unit_atom_sentinel()).size,
+        };
+        match unit_image_hot_patch_atom(img, host, fn_name, sz, alpha, #none) {
+          #err(_) -> (units, #none),
+          #ok(pair) -> {
+            (img1, res) = pair;
+            (units.set(idx, slot with { unit_image = img1 }) else #outOfBounds -> [], res)
+          },
+        }
+      },
+    },
+  }
+};
+
+/// Splices [artifact] into `exec_table` under [fn_name] (`live_add_fn` or `live_replace_fn`), drains epochs,
+/// and returns `(table, slots_map, exec_slot, exec_version, reclaimed_pages)`.
+///
+/// ## Params
+/// - [table]: Executable W^X table.
+/// - [slots]: Existing name-to-slot map.
+/// - [eval_cap]: Executable W^X capability token.
+/// - [fn_name]: Target function name.
+/// - [artifact]: Verified ZIR artifact.
+///
+/// ## Returns
+/// `#ok((table, slots_map, exec_slot, exec_version, reclaimed_pages))` or `#err(LspSessionError)`.
+local splice_exec_table_artifact(
+  table: exec_tbl.LiveCodeTable,
+  slots: Map(Utf8String, exec_cap.FnSlotId),
+  eval_cap: exec_cap.LivePatchCap,
+  fn_name: Utf8String,
+  artifact: VerifiedZirArtifact,
+) -> #ok((exec_tbl.LiveCodeTable, Map(Utf8String, exec_cap.FnSlotId), exec_cap.FnSlotId, int, int))
+  | #err(LspSessionError) {
+  res: #ok((exec_tbl.LiveCodeTable, Map(Utf8String, exec_cap.FnSlotId), exec_cap.FnSlotId, int))
+    | #err(LspSessionError) = match slots.get(fn_name) {
+    #notFound -> match live_add_fn(table, eval_cap, artifact, #nativeCodePage) {
+      #err(e) -> #err(#liveEval(e)),
+      #ok(pair) -> {
+        (t1, slot) = pair;
+        #ok((t1, slots.set(fn_name, slot), slot, 1))
+      },
+    },
+    existing -> match live_replace_fn(table, eval_cap, existing, artifact, #some(#nativeCodePage)) {
+      #err(e) -> #err(#liveEval(e)),
+      #ok(pair) -> {
+        (t1, ver) = pair;
+        #ok((t1, slots, existing, ver))
+      },
+    },
+  };
+  match res {
+    #err(e) -> #err(e),
+    #ok(quad) -> {
+      (tbl1, slots1, slot, ver) = quad;
+      (tbl2, reclaimed) = exec_tbl.table_drain_epochs(tbl1);
+      #ok((tbl2, slots1, slot, ver, reclaimed))
+    },
+  }
+}
+
+/// Hot-patches a single function [fn_name] from open unit [uri] using verified [artifact] through BOTH
+/// `LivePatchEngine` AND executable W^X `LiveCodeTable` (`lld_invocations == 0`).
+///
+/// Mirrors `LspWorkspaceSession::live_patch_function`.
+///
+/// ## Params
+/// - [sess]: Current [LspWorkspaceSession].
+/// - [uri]: Open document URI.
+/// - [fn_name]: Patched function symbol name.
+/// - [artifact]: Pre-verified [VerifiedZirArtifact] targeting [fn_name].
+///
+/// ## Returns
+/// `#ok((updated_session, LiveFunctionPatchReport))` or `#err(LspSessionError)`.
+live_patch_function_with_artifact(
+  sess: LspWorkspaceSession,
+  uri: Utf8String,
+  fn_name: Utf8String,
+  artifact: VerifiedZirArtifact,
+) -> #ok((LspWorkspaceSession, LiveFunctionPatchReport))
+  | #err(LspSessionError) = match sess.config.live_patch_cap {
+  #none -> #err(#capabilityDenied("LivePatchCap not granted on LSP session")),
+  patch_cap -> match sess.config.live_eval_cap {
+    #none -> #err(#capabilityDenied("executable W^X LivePatchCap not granted on LSP session")),
+    eval_cap -> match sess.by_uri.get(uri) {
+      #notFound -> #err(#unknownUri(uri)),
+      idx -> match apply_engine_zir_patch(sess.live_engine, patch_cap, artifact) {
+        #err(e) -> #err(e),
+        #ok(eng_t) -> {
+          (eng1, checkpoint, recompiled_count) = eng_t;
+          match splice_exec_table_artifact(sess.exec_table, sess.exec_slots, eval_cap, fn_name, artifact) {
+            #err(e) -> #err(e),
+            #ok(er) -> {
+              (tbl2, slots_map, exec_slot, exec_version, reclaimed_code_pages) = er;
+              match live_slot_snapshot(tbl2, exec_slot) {
+                #err(e) -> #err(#liveEval(e)),
+                #ok(snap) -> {
+                  (units1, unit_patch) = patch_slot_atom_alpha(
+                    sess.units,
+                    sess.host,
+                    idx,
+                    fn_name,
+                    artifact.alpha_hash,
+                  );
+                  next_sess = sess with {
+                    units = units1,
+                    live_engine = eng1,
+                    exec_table = tbl2,
+                    exec_slots = slots_map,
+                  };
+                  rep = LiveFunctionPatchReport(
+                    uri:,
+                    fn_name:,
+                    checkpoint:,
+                    recompiled_count:,
+                    exec_version:,
+                    exec_tier: snap.tier,
+                    reclaimed_code_pages:,
+                    retired_code_pages: tbl2.retired_page_count,
+                    lld_invocations: 0,
+                    unit_patch:,
+                  );
+                  #ok((next_sess, rep))
+                },
+              }
+            },
+          }
+        },
+      },
+    },
+  },
+};
+
+/// Invokes a live W^X hot-patched function natively (`O(1)` lookup, `live_objects == 0`).
+///
+/// Mirrors `LspWorkspaceSession::invoke_live_function`.
+///
+/// ## Params
+/// - [sess]: Current [LspWorkspaceSession].
+/// - [fn_name]: Registered live function symbol name.
+/// - [args]: Concrete [LiveVal] arguments.
+///
+/// ## Returns
+/// `#ok((updated_session, LiveVal))` or `#err(LspSessionError)`.
+invoke_live_function(sess: LspWorkspaceSession, fn_name: Utf8String, args: [LiveVal]) -> #ok(
+  (LspWorkspaceSession, LiveVal),
+)
+  | #err(LspSessionError) = match sess.exec_slots.get(fn_name) {
+  #notFound -> #err(#unknownLiveFunction(fn_name)),
+  slot -> match live_invoke(sess.exec_table, slot, args) {
+    #err(e) -> #err(#liveEval(e)),
+    #ok(pair) -> {
+      (tbl1, val) = pair;
+      #ok((sess with { exec_table = tbl1 }, val))
+    },
+  },
+};

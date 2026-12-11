@@ -54,15 +54,15 @@ local hash_value_type_list(h: Hasher, vals: [int], zir_mod: ZirModule, interner:
 ///
 /// ## Params
 /// - [name]: Function name.
-/// - [reg]: Entry [Region].
-/// - [zir_mod]: Enclosing [ZirModule].
+/// - [reg]: Entry `Region`.
+/// - [zir_mod]: Enclosing `ZirModule`.
 /// - [interner]: Symbol interner.
 /// - [reads_external]: Whether external port reads occur.
 /// - [writes_external]: Whether external port writes occur.
 /// - [caps]: Required [PortCaps].
 ///
 /// ## Returns
-/// 256-bit signature [Digest].
+/// 256-bit signature `Digest`.
 compute_zir_sig_hash(
   name: Utf8String,
   reg: Region,
@@ -79,25 +79,39 @@ compute_zir_sig_hash(
   compute_sig_hash(canon_sig, reads_external, writes_external, caps)
 }
 
+/// Appends all region handles from [src] onto [dst] in amortized `O(src.len)` time.
+///
+/// ## Params
+/// - [dst]: Destination worklist.
+/// - [src]: Child region handles to append.
+///
+/// ## Returns
+/// Extended worklist.
+local push_all_regions(dst: [RegionId], src: [RegionId]) -> [RegionId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(get_int(src, i, -1));
+}.out;
+
 /// Pushes child regions owned by [kind] onto [work].
 local push_child_regions(zir_mod: ZirModule, kind: NodeKind, work: [RegionId]) -> [RegionId] = match kind {
   #lambda(body, _, _) -> work.push(body),
   #theta(body) -> work.push(body),
   #gamma(branches) -> match zir_region_pool_slice(zir_mod, branches) {
     #none -> work,
-    #some(rs) -> work.concat(rs),
+    #some(rs) -> push_all_regions(work, rs),
   },
   #parBool(_, _, branches) -> match zir_region_pool_slice(zir_mod, branches) {
     #none -> work,
-    #some(rs) -> work.concat(rs),
+    #some(rs) -> push_all_regions(work, rs),
   },
   #parFork(_, _, _, branches) -> match zir_region_pool_slice(zir_mod, branches) {
     #none -> work,
-    #some(rs) -> work.concat(rs),
+    #some(rs) -> push_all_regions(work, rs),
   },
   #dagSchedule(_, chunks, _) -> match zir_region_pool_slice(zir_mod, chunks) {
     #none -> work,
-    #some(rs) -> work.concat(rs),
+    #some(rs) -> push_all_regions(work, rs),
   },
   #elseHandle(body, arms, default_arm) -> {
     arms_slice: [ElseArm] = match zir_else_arms(zir_mod, arms) { #none -> [], #some(as_) -> as_ };
@@ -190,8 +204,8 @@ local scan_region_effects(
 /// Iteratively scans [body] for external port effects, required [PortCaps], and direct callees.
 ///
 /// ## Params
-/// - [zir_mod]: Enclosing [ZirModule].
-/// - [body]: Entry [RegionId].
+/// - [zir_mod]: Enclosing `ZirModule`.
+/// - [body]: Entry `RegionId`.
 /// - [func_names]: Resolved function names indexed by `FuncId`.
 /// - [interner]: Symbol interner.
 ///
@@ -246,10 +260,10 @@ scan_func_effects_and_callees(
   }
 }
 
-/// Extracts canonical per-function [ExtractedFnSpec] records from a validated [ZirModule].
+/// Extracts canonical per-function [ExtractedFnSpec] records from a validated `ZirModule`.
 ///
 /// ## Params
-/// - [zir_mod]: Validated [ZirModule].
+/// - [zir_mod]: Validated `ZirModule`.
 /// - [interner]: Symbol interner.
 ///
 /// ## Returns

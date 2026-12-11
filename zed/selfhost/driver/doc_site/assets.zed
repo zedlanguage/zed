@@ -167,22 +167,20 @@ local sort_search_rows(xs: [SearchRow]) -> [SearchRow] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + width * 2 < n then lo + width * 2 else n;
-        a = cur.slice(lo, mid);
-        b = cur.slice(mid, hi);
-        merged = loop {
-          initial i = 0;
-          initial j = 0;
-          initial out: [SearchRow] = [];
-          while i < a.len || j < b.len;
-          if i >= a.len {
-            out' = out.push(b[j] else #outOfBounds -> def_r);
+        acc' = loop {
+          initial i = lo;
+          initial j = mid;
+          initial out = acc;
+          while i < mid || j < hi;
+          if i >= mid {
+            out' = out.push(cur[j] else #outOfBounds -> def_r);
             j' = j + 1;
-          } else if j >= b.len {
-            out' = out.push(a[i] else #outOfBounds -> def_r);
+          } else if j >= hi {
+            out' = out.push(cur[i] else #outOfBounds -> def_r);
             i' = i + 1;
           } else {
-            ae = a[i] else #outOfBounds -> def_r;
-            be = b[j] else #outOfBounds -> def_r;
+            ae = cur[i] else #outOfBounds -> def_r;
+            be = cur[j] else #outOfBounds -> def_r;
             if row_le(ae, be) {
               out' = out.push(ae);
               i' = i + 1;
@@ -193,7 +191,6 @@ local sort_search_rows(xs: [SearchRow]) -> [SearchRow] {
           };
           out
         };
-        acc' = acc.concat(merged);
         lo' = hi;
       }.acc;
       cur' = next;

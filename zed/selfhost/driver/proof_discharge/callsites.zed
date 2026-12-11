@@ -6,7 +6,7 @@ import diag.bag.{DiagBag, diag_bag_push};
 
 import diag.model.{diag_error};
 
-import driver.proof_discharge.linear_ast.{LinAstArena, ast_conj_to_linear_rows};
+import driver.proof_discharge.linear_ast.{LinAstArena, ast_conj_to_linear_rows, extend_linear_rows};
 
 import driver.proof_discharge.solver.{ParamIntDomain, build_param_domain_rows, subst_lin_ast};
 
@@ -120,7 +120,7 @@ admit_relational_callee(
             #none -> (rows, false),
             #some(rp) -> {
               (rs, used) = rp;
-              if used then (rows.concat(rs), true) else (rows, false)
+              if used then (extend_linear_rows(rows, rs), true) else (rows, false)
             },
           }
         },
@@ -182,11 +182,11 @@ instantiate_callsite_requires(arena: LinAstArena, callee: RelationalCallee, arg_
 ///
 /// ## Params
 /// - [callee]: Escaped [RelationalCallee].
-/// - [sp]: Source [Span] of the escaping identifier reference.
-/// - [bag]: Active [DiagBag].
+/// - [sp]: Source `Span` of the escaping identifier reference.
+/// - [bag]: Active `DiagBag`.
 ///
 /// ## Returns
-/// Updated [DiagBag].
+/// Updated `DiagBag`.
 report_first_class_escape(callee: RelationalCallee, sp: Span, bag: DiagBag) -> DiagBag = diag_bag_push(
   bag,
   diag_error(

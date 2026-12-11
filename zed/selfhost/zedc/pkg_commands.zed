@@ -22,6 +22,15 @@ import zedc.commands.{
 
 import zedc.core.text.{str_contains, str_join, str_replace_range, str_to_ascii_lower};
 
+import zedc.port_cli_log.{
+  MainLimits,
+  RunPortArgs,
+  RuntimePolicy,
+  main_limits_default,
+  resolve_build_policy,
+  resolve_run_policy,
+};
+
 /// Single pin mismatch or missing-pin record reported by `zedc pin`.
 ///
 /// Mirrors `zed_driver::PinMismatch`.
@@ -29,8 +38,8 @@ import zedc.core.text.{str_contains, str_join, str_replace_range, str_to_ascii_l
 /// ## Fields
 /// - [kind]: Pin entry kind (`"import"`, `"proof"`, `"lock"`).
 /// - [key]: Pinned module or package key.
-/// - [expected]: Expected digest, or `#none` when unpinned.
-/// - [actual]: Computed live BLAKE3 digest.
+/// - [expected]: Expected `Digest`, or `#none` when unpinned.
+/// - [actual]: Computed live BLAKE3 `Digest`.
 struct PinMismatch { kind: Utf8String, key: Utf8String, expected: Digest | #none, actual: Digest }
 
 /// Summary report returned by workspace pinning (`zedc pin`).
@@ -51,10 +60,18 @@ struct PinReport {
   mismatches: [PinMismatch],
 }
 
-/// Optimization remarks filter parsed from `--remarks=<none|all|opt|reuse|tailcall>`.
+/// Optimization remarks filter parsed from `--remarks=<none|all|opt|reuse|tailcall|reactive>`.
 ///
 /// Mirrors `zed_driver::RemarkFilter`.
-type RemarkFilter = #remNone | #remAll | #remOpt | #remReuse | #remTailcall;
+///
+/// ## Variants
+/// - `#remNone`: Suppress optimization remarks.
+/// - `#remAll`: Emit all optimization and middle-end remarks.
+/// - `#remOpt`: Emit optimization and middle-end remarks.
+/// - `#remReuse`: Emit reuse-analysis remarks only.
+/// - `#remTailcall`: Emit tail-call remarks only.
+/// - `#remReactive`: Emit reactive-middle-end remarks.
+type RemarkFilter = #remNone | #remAll | #remOpt | #remReuse | #remTailcall | #remReactive;
 
 /// Options for `zedc check`.
 ///
@@ -71,7 +88,8 @@ type RemarkFilter = #remNone | #remAll | #remOpt | #remReuse | #remTailcall;
 /// - [middle_end]: Middle-end optimization level.
 /// - [remarks]: Optional remarks filter string.
 /// - [deny_warnings]: Fail when warnings are emitted.
-/// - [syntax_mode]: Active surface syntax polarity.
+/// - [syntax_mode]: Active surface `SyntaxMode`.
+/// - [incremental]: Enable incremental wave verification (`--incremental`).
 struct CheckOpts {
   file: Utf8String,
   format: CliDiagFormat,
@@ -84,6 +102,7 @@ struct CheckOpts {
   remarks: Utf8String | #none,
   deny_warnings: bool,
   syntax_mode: SyntaxMode,
+  incremental: bool = false,
 }
 
 /// Effective AOT build configuration derived from [BuildArgs].
@@ -98,7 +117,9 @@ struct CheckOpts {
 /// - [enable_proof_opts]: Whether proof-driven opts run (`false` when `--debug`).
 /// - [stack_limit]: Configured recursion frame cap.
 /// - [port_caps]: Enabled runtime port capabilities.
+/// - [main_limits]: Resolved [MainLimits] resource quotas.
 /// - [output_mode]: Result presentation mode.
+/// - [syntax_mode]: Surface `SyntaxMode` polarity propagated to `--cpu-tiers` compilation.
 struct BuildPlanConfig {
   output: Utf8String,
   strip: bool,
@@ -107,10 +128,12 @@ struct BuildPlanConfig {
   enable_proof_opts: bool,
   stack_limit: int,
   port_caps: PortCaps,
+  main_limits: MainLimits = main_limits_default(),
   output_mode: CliOutputMode,
+  syntax_mode: SyntaxMode = #legacy,
 }
 
-/// Parses `--remarks=<none|all|opt|reuse|tailcall>`.
+/// Parses `--remarks=<none|all|opt|reuse|tailcall|reactive>`.
 ///
 /// Mirrors `RemarkFilter::parse`.
 ///
@@ -125,6 +148,7 @@ parse_remark_filter(raw: Utf8String) -> #ok(RemarkFilter) | #err(Utf8String) = m
   "opt" -> #ok(#remOpt),
   "reuse" -> #ok(#remReuse),
   "tailcall" -> #ok(#remTailcall),
+  "reactive" -> #ok(#remReactive),
   _ -> #err("unknown `--remarks` filter `" ++ raw ++ "`"),
 };
 
@@ -136,6 +160,20 @@ parse_remark_filter(raw: Utf8String) -> #ok(RemarkFilter) | #err(Utf8String) = m
 /// ## Returns
 /// `true` iff [f] is not `#remNone`.
 remark_filter_enabled(f: RemarkFilter) -> bool = match f { #remNone -> false, _ -> true };
+
+/// Returns `true` when [f] emits the middle-end counter line (`all`, `opt`, or `reactive`).
+///
+/// Mirrors `middle_end_line`.
+///
+/// ## Params
+/// - [f]: Parsed [RemarkFilter].
+///
+/// ## Returns
+/// `true` iff [f] is `#remAll`, `#remOpt`, or `#remReactive`.
+should_emit_middle_end_line(f: RemarkFilter) -> bool = match f {
+  (#remAll | #remOpt | #remReactive) -> true,
+  _ -> false,
+};
 
 /// Renders the CLI output or mismatch error for `zedc pin`.
 ///
@@ -212,6 +250,27 @@ resolve_build_target(c_library: bool, target: Utf8String | #none) -> #ok(Utf8Str
   }
 }
 
+/// Rejects `--cpu-tiers` combined with `--c-library` (`eff_target == "c-library"`).
+///
+/// Mirrors the conflict guard in `cmd_build_pkg`.
+///
+/// ## Params
+/// - [cpu_tiers]: Optional `--cpu-tiers` specification string.
+/// - [eff_target]: Resolved target from [resolve_build_target].
+///
+/// ## Returns
+/// `#ok(true)` when valid, or `#err(conflict_message)`.
+validate_cpu_tiers_target(cpu_tiers: Utf8String | #none, eff_target: Utf8String | #none) -> #ok(bool)
+  | #err(Utf8String) = match cpu_tiers {
+  #none -> #ok(true),
+  _ -> match eff_target {
+    #none -> #ok(true),
+    t -> if t == "c-library" {
+      #err("conflicting flags: `--cpu-tiers` cannot be combined with `--c-library`")
+    } else { #ok(true) },
+  },
+};
+
 /// Derives an effective [BuildPlanConfig] from [args], validating `--debug-info` vs `--no-dwarf`.
 ///
 /// Mirrors `make_build_config` and the conflict check in `cmd_build_pkg`.
@@ -229,16 +288,59 @@ make_build_plan(args: BuildArgs) -> #ok(BuildPlanConfig) | #err(Utf8String) {
       BuildPlanConfig(
         output: args.output,
         strip: if args.debug then false else args.strip,
-        emit_dwarf: if args.debug || args.debug_info then true else args.emit_dwarf,
+        emit_dwarf: args.debug || args.debug_info || args.emit_dwarf,
         opt_level: if args.debug then #optFast else args.opt,
-        enable_proof_opts: if args.debug then false else args.enable_proof_opts,
+        enable_proof_opts: !args.debug && args.enable_proof_opts,
         stack_limit: args.stack_limit,
         port_caps: default_cli_caps(),
+        main_limits: main_limits_default(),
         output_mode: args.output_mode,
+        syntax_mode: args.syntax_mode,
       ),
     )
   }
 }
+
+/// Applies manifest-resolved [RuntimePolicy] onto [BuildPlanConfig] produced by [make_build_plan].
+///
+/// Mirrors policy overlay in `cmd_build_pkg`.
+///
+/// ## Params
+/// - [args]: Parsed [BuildArgs].
+/// - [base_policy]: Manifest-derived base [RuntimePolicy].
+///
+/// ## Returns
+/// `#ok(BuildPlanConfig)` with resolved port capabilities and stack limits, or `#err(reason)`.
+make_build_plan_with_policy(args: BuildArgs, base_policy: RuntimePolicy) -> #ok(BuildPlanConfig)
+  | #err(Utf8String) {
+  match make_build_plan(args) {
+    #err(e) -> #err(e),
+    #ok(plan) -> {
+      policy = resolve_build_policy(base_policy, args.stack_limit);
+      eff_stack = match policy.main_limits.max_stack_depth { #none -> args.stack_limit, d -> d };
+      #ok(
+        plan with { port_caps = policy.port_caps, main_limits = policy.main_limits, stack_limit = eff_stack },
+      )
+    },
+  }
+}
+
+/// Resolves the effective [RuntimePolicy] for `zedc run` from manifest policy and [port] overrides.
+///
+/// Mirrors `resolve_run_policy` invocation in `cmd_run_pkg`.
+///
+/// ## Params
+/// - [base_policy]: Manifest-derived base [RuntimePolicy].
+/// - [stack_limit]: CLI `--stack-limit`.
+/// - [port]: Parsed [RunPortArgs].
+///
+/// ## Returns
+/// Effective [RuntimePolicy] for execution.
+resolve_pkg_run_policy(
+  base_policy: RuntimePolicy,
+  stack_limit: int,
+  port: RunPortArgs,
+) -> RuntimePolicy = resolve_run_policy(base_policy, stack_limit, port);
 
 /// Replaces a leading `#!` shebang prefix with `//` matching `run_workspace` script support.
 ///
@@ -299,7 +401,7 @@ format_build_summary(path: Utf8String, size_bytes: int, stripped: bool, dwarf_li
 
 /// Produces the `--debug-nan-origin` diagnostic line for [file] and observed surface [value].
 ///
-/// Mirrors `report_nan_origin`.
+/// Mirrors `report_nan_origin` fallback branch.
 ///
 /// ## Params
 /// - [file]: Executed file label.

@@ -1,0 +1,201 @@
+//! Request, edit-spec, outcome, and session types plus JSON parsing for `zedc mcp` `patch_apply`.
+//!
+//! Mirrors: crates/zedc/src/mcp_patch_rpc.rs (`PatchEditSpec`, `PatchApplyRequest`, `PatchApplyOutcome`,
+//! `McpPatchSession`, and JSON-RPC request decoding).
+
+import diag.repair.{RepairSafety, repair_safety_parse};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import zedc.lsp_json_lex.{JsonDoc, json_as_arr, json_as_str, json_as_usize, json_get, json_node};
+
+import zedc.lsp_json_parse.{parse_json};
+
+/// Single byte-span text replacement edit supplied to `patch_apply`.
+///
+/// Mirrors `mcp_patch_rpc::PatchEditSpec`.
+///
+/// ## Fields
+/// - [start]: Inclusive UTF-8 start byte offset.
+/// - [end]: Exclusive UTF-8 end byte offset.
+/// - [replacement]: Replacement UTF-8 text.
+struct PatchEditSpec { start: int, end: int, replacement: Utf8String }
+
+/// Structured request parameters for the `zedc mcp` `patch_apply` RPC.
+///
+/// Mirrors `mcp_patch_rpc::PatchApplyRequest`.
+///
+/// ## Fields
+/// - [file]: Optional path to a `.zed` file.
+/// - [source]: Optional inline `.zed` source buffer.
+/// - [expect_hash]: Optional BLAKE3 hex digest guard (fail-closed on drift).
+/// - [repair_index]: Optional zero-based index into eligible closed compiler repairs.
+/// - [max_safety]: Maximum `RepairSafety` tier admitted for closed repairs.
+/// - [edits]: Explicit byte-span edits (takes precedence over automatic repair selection).
+/// - [dry_run]: Preview patched source without updating virtual files.
+/// - [force]: Permit committing even when post-patch checking still has errors.
+/// - [syntax_mode]: Surface `SyntaxMode`.
+struct PatchApplyRequest {
+  file: Utf8String | #none,
+  source: Utf8String | #none,
+  expect_hash: Utf8String | #none,
+  repair_index: int | #none,
+  max_safety: RepairSafety,
+  edits: [PatchEditSpec],
+  dry_run: bool,
+  force: bool,
+  syntax_mode: SyntaxMode,
+}
+
+/// Structured verified result emitted by `apply_verified_patch`.
+///
+/// Mirrors `mcp_patch_rpc::PatchApplyOutcome`.
+///
+/// ## Fields
+/// - [applied]: Whether the patch was applied and accepted.
+/// - [written]: Whether the patched file was committed to the virtual file map.
+/// - [dry_run]: Whether `dry_run` suppressed writes.
+/// - [old_hash]: Pre-patch BLAKE3 hex digest of the source buffer.
+/// - [new_hash]: Post-patch BLAKE3 hex digest of the verified source buffer.
+/// - [dag_nodes]: Total fact nodes recorded in the live session DAG.
+/// - [dag_edges]: Total dependency edges recorded in the live session DAG.
+/// - [edits_applied]: Number of text edits applied.
+/// - [repair_safety]: `RepairSafety` tier of the applied repair.
+/// - [before_errors]: Error diagnostic count prior to patching.
+/// - [after_errors]: Error diagnostic count after patching.
+/// - [after_warnings]: Warning diagnostic count after patching.
+/// - [diagnostics_json]: Structured RFC-8259 JSON diagnostics array.
+/// - [source]: Verified post-patch `.zed` source text.
+struct PatchApplyOutcome {
+  applied: bool,
+  written: bool,
+  dry_run: bool,
+  old_hash: Utf8String,
+  new_hash: Utf8String,
+  dag_nodes: int,
+  dag_edges: int,
+  edits_applied: int,
+  repair_safety: RepairSafety,
+  before_errors: int,
+  after_errors: int,
+  after_warnings: int,
+  diagnostics_json: Utf8String,
+  source: Utf8String,
+}
+
+/// Stateful `zedc mcp` session tracking revision DAG nodes and edges across `patch_apply` RPCs.
+///
+/// Mirrors `mcp_patch_rpc::McpPatchSession`.
+///
+/// ## Fields
+/// - [dag_nodes]: Cumulative revision and checked-declaration nodes recorded.
+/// - [dag_edges]: Cumulative hard dependency edges recorded.
+/// - [has_last_root]: `true` once at least one revision root exists.
+/// - [revisions_applied]: Number of verified patch revisions committed.
+struct McpPatchSession { dag_nodes: int, dag_edges: int, has_last_root: bool, revisions_applied: int }
+
+/// Reads an optional boolean JSON property [key] on object [obj_id] with fallback [def].
+local json_opt_bool(doc: JsonDoc, obj_id: int, key: Utf8String, def: bool) -> bool = match json_get(
+  doc,
+  obj_id,
+  key,
+) {
+  #none -> def,
+  nid -> match json_node(doc, nid) { #jBool(b) -> b, _ -> def },
+};
+
+/// Parses the optional `"edits"` JSON array on [args_id] (`parse_edits_array`).
+local parse_edits_array(doc: JsonDoc, args_id: int) -> #ok([PatchEditSpec]) | #err(Utf8String) {
+  match json_get(doc, args_id, "edits") {
+    #none -> #ok([]),
+    eid -> match json_as_arr(doc, eid) {
+      #none -> #err("`edits` field must be a JSON array"),
+      items -> {
+        st = loop i {
+          initial .out: [PatchEditSpec] = [];
+          initial .err: Utf8String | #none = #none;
+          while i < items.len && match err { #none -> true, _ -> false };
+          nid = items[i] else #outOfBounds -> -1;
+          s_opt = match json_get(doc, nid, "start") { #none -> #none, x -> json_as_usize(doc, x) };
+          e_opt = match json_get(doc, nid, "end") { #none -> #none, x -> json_as_usize(doc, x) };
+          r_opt = match json_get(doc, nid, "replacement") { #none -> #none, x -> json_as_str(doc, x) };
+          match s_opt {
+            #none -> {
+              err' = "edit entry missing non-negative integer `start`";
+            },
+            sv -> match e_opt {
+              #none -> {
+                err' = "edit entry missing non-negative integer `end`";
+              },
+              ev -> match r_opt {
+                #none -> {
+                  err' = "edit entry missing string `replacement`";
+                },
+                rv -> {
+                  out' = out.push(PatchEditSpec(start: sv, end: ev, replacement: rv));
+                },
+              },
+            },
+          };
+        };
+        match st.err { #none -> #ok(st.out), e -> #err(e) }
+      },
+    },
+  }
+}
+
+/// Decodes a raw JSON-RPC `patch_apply` payload into a structured [PatchApplyRequest].
+///
+/// ## Params
+/// - [req_json]: Raw JSON-RPC request string.
+///
+/// ## Returns
+/// `#ok(PatchApplyRequest)` or `#err(reason)`.
+parse_patch_apply_request_json(req_json: Utf8String) -> #ok(PatchApplyRequest) | #err(Utf8String) {
+  match parse_json(req_json) {
+    #err(e) -> #err("invalid JSON-RPC payload for patch_apply: " ++ e),
+    #ok(doc) -> {
+      args_id = match json_get(doc, doc.root, "params") {
+        #none -> doc.root,
+        pid -> match json_get(doc, pid, "arguments") { #none -> pid, aid -> aid },
+      };
+      file_opt = match json_get(doc, args_id, "file") { #none -> #none, x -> json_as_str(doc, x) };
+      src_opt = match json_get(doc, args_id, "source") { #none -> #none, x -> json_as_str(doc, x) };
+      hash_opt = match json_get(doc, args_id, "expect_hash") { #none -> #none, x -> json_as_str(doc, x) };
+      ridx_opt = match json_get(doc, args_id, "repair_index") { #none -> #none, x -> json_as_usize(doc, x) };
+      safety_res: #ok(RepairSafety) | #err(Utf8String) = match json_get(doc, args_id, "max_safety") {
+        #none -> #ok(#behaviorPreserving),
+        x -> match json_as_str(doc, x) {
+          #none -> #ok(#behaviorPreserving),
+          raw -> match repair_safety_parse(raw) {
+            #none -> #err("unknown `--max-safety` tier `" ++ raw ++ "`"),
+            tier -> #ok(tier),
+          },
+        },
+      };
+      match safety_res {
+        #err(e) -> #err(e),
+        #ok(max_safety) -> match parse_edits_array(doc, args_id) {
+          #err(e) -> #err(e),
+          #ok(edits) -> {
+            dot = json_opt_bool(doc, args_id, "dot_assign", false);
+            mode: SyntaxMode = if dot then #dotAssign else #legacy;
+            #ok(
+              PatchApplyRequest(
+                file: file_opt,
+                source: src_opt,
+                expect_hash: hash_opt,
+                repair_index: ridx_opt,
+                max_safety:,
+                edits:,
+                dry_run: json_opt_bool(doc, args_id, "dry_run", false),
+                force: json_opt_bool(doc, args_id, "force", false),
+                syntax_mode: mode,
+              ),
+            )
+          },
+        },
+      }
+    },
+  }
+}

@@ -1,0 +1,461 @@
+//! Unified bridge binding [WxCodeTable] directly onto real sealed W^X executable `EvalCodeTable` code pages
+//! (`design/05-08 §2.1`).
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/wx_bridge.rs
+
+import driver.live_eval.{compile_zir_to_native};
+
+import driver.live_eval.table.{
+  live_add_fn,
+  live_remove_fn,
+  live_replace_fn,
+  live_slot_page_id,
+  live_slot_snapshot,
+};
+
+import driver.live_eval.table.promote.{table_stats};
+
+import driver.live_eval.types.{VerifiedZirArtifact};
+
+import driver.live_eval.wx_page.{LiveFnHandle};
+
+import driver.live_patch.code_table.{FnPatchSpec, verify_patch_authority};
+
+import driver.live_patch.diff.{ReactiveDiffPlan};
+
+import driver.live_patch.types.{CodeTier, Epoch, FnSlotId, LivePatchError};
+
+import driver.live_patch.wx_bridge_ops.{
+  WxCodeTable,
+  wx_code_table_resolve_callable,
+  wx_code_table_set_callees,
+  wx_eval_live_handle_for_slot,
+};
+
+import driver.live_patch.wx_bridge_undo.{
+  EvalUndoOp,
+  WxPatchCap,
+  check_secret_slot_policy,
+  map_eval_err,
+  port_caps_from_names,
+  to_eval_tier,
+  wx_patch_cap_to_eval,
+};
+
+import driver.live_patch.wx_page.{
+  EvalCodeTable,
+  EvalFnSlotId,
+  WxBackedCodePage,
+  WxLiveFnSlot,
+  WxRetiredPage,
+  wx_page_from_live_handle,
+  wx_page_retire,
+};
+
+import resolve.deps.sort.{sort_dedup_ints};
+
+import zir.arr.{get_int};
+
+/// Inserts all integer IDs from [items] into [target].
+local set_insert_ints(target: Set(int), items: [int]) -> Set(int) = loop i {
+  initial .s = target;
+  while i < items.len;
+  s' = s.insert(get_int(items, i, 0));
+}.s;
+
+/// Installs a new verified function into [eval_table] according to `spec.tier`.
+local install_new_eval_slot(
+  eval_table: EvalCodeTable,
+  cap: WxPatchCap,
+  slot: FnSlotId,
+  patch_epoch: Epoch,
+  spec: FnPatchSpec,
+  artifact: VerifiedZirArtifact,
+) -> #ok((EvalCodeTable, EvalFnSlotId, int, #none | #some(WxBackedCodePage))) | #err(LivePatchError) {
+  eval_cap = wx_patch_cap_to_eval(cap);
+  match spec.tier {
+    #nativeCodePage -> match compile_zir_to_native(eval_cap, artifact, eval_table) {
+      #err(e) -> #err(map_eval_err(spec.name, e)),
+      #ok(pair) -> {
+        (et1, handle) = pair;
+        page = wx_page_from_live_handle(slot, 1, patch_epoch, handle, spec.code_bytes);
+        #ok((et1, handle.slot, handle.epoch, #some(page)))
+      },
+    },
+    #interpretedZir -> match live_add_fn(eval_table, eval_cap, artifact, #interpretedZir) {
+      #err(e) -> #err(map_eval_err(spec.name, e)),
+      #ok(pair) -> {
+        (et1, es) = pair;
+        #ok((et1, es, table_stats(et1).current_epoch, #none))
+      },
+    },
+  }
+}
+
+/// Inserts the new [WxLiveFnSlot] record into [tbl] and wires reverse caller edges.
+local commit_added_slot(
+  tbl: WxCodeTable,
+  slot: FnSlotId,
+  next_ep: Epoch,
+  spec: FnPatchSpec,
+  et1: EvalCodeTable,
+  es: EvalFnSlotId,
+  eval_ep: int,
+  code_page: #none | #some(WxBackedCodePage),
+  uses_secret: bool,
+) -> WxCodeTable {
+  slots1 = loop i {
+    initial .m = tbl.slots;
+    while i < spec.callees.len;
+    callee = get_int(spec.callees, i, -1);
+    m' = match m.get(callee) {
+      #notFound -> m,
+      t -> m.set(callee, t with { callers = t.callers.insert(slot) }),
+    };
+  }.m;
+  entry = WxLiveFnSlot(
+    slot:,
+    name: spec.name,
+    version: 1,
+    sig_hash: spec.sig_hash,
+    alpha_hash: spec.alpha_hash,
+    tier: spec.tier,
+    zir_digest: spec.verified_zir_digest,
+    code_page:,
+    epoch: next_ep,
+    tombstoned: false,
+    required_caps: spec.required_caps,
+    reads_external: spec.reads_external,
+    writes_external: spec.writes_external,
+    callees: spec.callees,
+    callers: Set(),
+    dependent_specializations: Set(),
+    dependent_retained_ports: Set(),
+    eval_slot: #some(es),
+    uses_secret_or_cryptosafe: uses_secret,
+  );
+  tbl with {
+    next_slot_id = slot + 1,
+    current_epoch = next_ep,
+    slots = slots1.set(slot, entry),
+    by_name = tbl.by_name.set(spec.name, slot),
+    eval_table = et1,
+    patch_epoch_to_eval_epoch = tbl.patch_epoch_to_eval_epoch.set(next_ep, eval_ep),
+  }
+}
+
+/// Compiles and installs a verified ZIR function into `tbl.eval_table` and binds it to a new logical
+/// [FnSlotId], returning `(updated_table, slot, undo_ops)`.
+///
+/// Mirrors `LiveCodeTable::live_add_verified_fn`.
+///
+/// ## Params
+/// - [tbl]: Target [WxCodeTable].
+/// - [cap]: Active [WxPatchCap].
+/// - [spec]: Candidate [FnPatchSpec].
+/// - [artifact]: Pre-verified [VerifiedZirArtifact].
+///
+/// ## Returns
+/// `#ok((WxCodeTable, FnSlotId, [EvalUndoOp]))` or `#err(LivePatchError)`.
+wx_live_add_verified_fn(
+  tbl: WxCodeTable,
+  cap: WxPatchCap,
+  spec: FnPatchSpec,
+  artifact: VerifiedZirArtifact,
+) -> #ok((WxCodeTable, FnSlotId, [EvalUndoOp])) | #err(LivePatchError) = match verify_patch_authority(
+  cap.base,
+  spec,
+) {
+  #err(e) -> #err(e),
+  #ok -> if tbl.by_name.contains(spec.name) { #err(#lpDuplicateSlot(spec.name)) } else {
+    uses_secret = artifact.uses_secret_or_cryptosafe;
+    match check_secret_slot_policy(cap, spec.name, uses_secret, spec.tier) {
+      #err(e) -> #err(e),
+      #ok -> {
+        slot = tbl.next_slot_id;
+        next_ep = tbl.current_epoch + 1;
+        match install_new_eval_slot(tbl.eval_table, cap, slot, next_ep, spec, artifact) {
+          #err(e) -> #err(e),
+          #ok(q) -> {
+            (et1, es, eval_ep, code_page) = q;
+            next_tbl = commit_added_slot(tbl, slot, next_ep, spec, et1, es, eval_ep, code_page, uses_secret);
+            #ok((next_tbl, slot, [#euAddedSlot(es)]))
+          },
+        }
+      },
+    }
+  },
+};
+
+/// Installs a verified [VerifiedZirArtifact] directly as a native W^X slot in [tbl], deriving its
+/// [FnPatchSpec] automatically.
+///
+/// Mirrors `LiveCodeTable::live_add_source_fn`.
+///
+/// ## Params
+/// - [tbl]: Target [WxCodeTable].
+/// - [cap]: Active [WxPatchCap].
+/// - [artifact]: Pre-verified [VerifiedZirArtifact].
+///
+/// ## Returns
+/// `#ok((WxCodeTable, FnSlotId, [EvalUndoOp]))` or `#err(LivePatchError)`.
+wx_live_add_artifact_fn(tbl: WxCodeTable, cap: WxPatchCap, artifact: VerifiedZirArtifact) -> #ok(
+  (WxCodeTable, FnSlotId, [EvalUndoOp]),
+)
+  | #err(LivePatchError) {
+  req_caps = port_caps_from_names(artifact.used_ports);
+  spec = FnPatchSpec(
+    name: artifact.entry_name,
+    sig_hash: artifact.sig_hash,
+    alpha_hash: artifact.alpha_hash,
+    verified_zir_digest: artifact.alpha_hash,
+    tier: #nativeCodePage,
+    required_caps: req_caps,
+    reads_external: artifact.used_ports.len > 0,
+    writes_external: false,
+    code_bytes: artifact.module.nodes.len * 16 + 64,
+    callees: [],
+  );
+  wx_live_add_verified_fn(tbl, cap, spec, artifact)
+}
+
+/// Replaces an existing slot or adds a new slot inside [eval_table], emitting an [EvalUndoOp].
+local replace_or_add_eval_slot(
+  eval_table: EvalCodeTable,
+  cap: WxPatchCap,
+  existing: #none | #some(EvalFnSlotId),
+  name: Utf8String,
+  tier: CodeTier,
+  artifact: VerifiedZirArtifact,
+) -> #ok((EvalCodeTable, EvalFnSlotId, int, #none | #some(LiveFnHandle), EvalUndoOp)) | #err(LivePatchError) {
+  eval_cap = wx_patch_cap_to_eval(cap);
+  target_tier = to_eval_tier(tier);
+  prev_ep = table_stats(eval_table).current_epoch;
+  match existing {
+    #some(es) -> if es.raw < 0 || es.raw >= eval_table.slots.len { #err(#lpUnknownSlot(es.raw)) } else {
+      match eval_table.slots[es.raw] {
+        #outOfBounds -> #err(#lpUnknownSlot(es.raw)),
+        prev_slot -> {
+          had_old = match prev_slot.code_page { #none -> false, #some(_) -> true };
+          match live_replace_fn(eval_table, eval_cap, es, artifact, #some(target_tier)) {
+            #err(e) -> #err(map_eval_err(name, e)),
+            #ok(pair) -> {
+              (et1, _) = pair;
+              handle = wx_eval_live_handle_for_slot(et1, es);
+              op = #euReplacedSlot(es, prev_slot, prev_ep, had_old);
+              #ok((et1, es, table_stats(et1).current_epoch, handle, op))
+            },
+          }
+        },
+      }
+    },
+    #none -> match live_add_fn(eval_table, eval_cap, artifact, target_tier) {
+      #err(e) -> #err(map_eval_err(name, e)),
+      #ok(pair) -> {
+        (et1, es) = pair;
+        handle = wx_eval_live_handle_for_slot(et1, es);
+        #ok((et1, es, table_stats(et1).current_epoch, handle, #euAddedSlot(es)))
+      },
+    },
+  }
+}
+
+/// Applies the metadata version bump, page retirement, and provenance invalidations for one swapped slot.
+local commit_slot_swap(
+  tbl1: WxCodeTable,
+  slot: FnSlotId,
+  spec: FnPatchSpec,
+  es: EvalFnSlotId,
+  new_eval_ep: int,
+  maybe_h: #none | #some(LiveFnHandle),
+  uses_secret: bool,
+  plan: ReactiveDiffPlan,
+) -> (WxCodeTable, ReactiveDiffPlan, [FnSlotId]) {
+  retired_at = tbl1.current_epoch;
+  next_ep = retired_at + 1;
+  match tbl1.slots.get(slot) {
+    #notFound -> (tbl1, plan, []),
+    entry -> {
+      next_ver = entry.version + 1;
+      next_page: #none | #some(WxBackedCodePage) = match maybe_h {
+        #none -> #none,
+        #some(h) -> #some(wx_page_from_live_handle(slot, next_ver, next_ep, h, spec.code_bytes)),
+      };
+      next_retired = match entry.code_page {
+        #none -> tbl1.retired_pages,
+        #some(old_pg) -> tbl1.retired_pages.push(WxRetiredPage(retired_at:, page: wx_page_retire(old_pg))),
+      };
+      upd = entry with {
+        version = next_ver,
+        sig_hash = spec.sig_hash,
+        alpha_hash = spec.alpha_hash,
+        tier = spec.tier,
+        zir_digest = spec.verified_zir_digest,
+        code_page = next_page,
+        epoch = next_ep,
+        required_caps = spec.required_caps,
+        reads_external = spec.reads_external,
+        writes_external = spec.writes_external,
+        eval_slot = #some(es),
+        uses_secret_or_cryptosafe = uses_secret,
+      };
+      callers = sort_dedup_ints(for c in entry.callers { c });
+      specs = sort_dedup_ints(for s in entry.dependent_specializations { s });
+      ports = sort_dedup_ints(for p in entry.dependent_retained_ports { p });
+      next_plan = plan with {
+        changed_slots = plan.changed_slots.insert(slot),
+        invalidated_specializations = set_insert_ints(plan.invalidated_specializations, specs),
+        invalidated_retained_ports = set_insert_ints(plan.invalidated_retained_ports, ports),
+      };
+      next_tbl = tbl1 with {
+        current_epoch = next_ep,
+        slots = tbl1.slots.set(slot, upd),
+        retired_pages = next_retired,
+        patch_epoch_to_eval_epoch = tbl1.patch_epoch_to_eval_epoch.set(next_ep, new_eval_ep),
+      };
+      (next_tbl, next_plan, callers)
+    },
+  }
+}
+
+/// Swaps [slot] onto a newly compiled W^X page inside `tbl.eval_table`, updating [plan] and moving any
+/// superseded code page to epoch retirement.
+///
+/// Mirrors `LiveCodeTable::swap_slot_with_artifact`.
+///
+/// ## Params
+/// - [tbl]: Target [WxCodeTable].
+/// - [cap]: Active [WxPatchCap].
+/// - [slot]: Target logical slot ID.
+/// - [spec]: Replacement [FnPatchSpec].
+/// - [artifact]: Pre-verified [VerifiedZirArtifact].
+/// - [plan]: Accumulating [ReactiveDiffPlan].
+///
+/// ## Returns
+/// `#ok((WxCodeTable, ReactiveDiffPlan, [FnSlotId], [EvalUndoOp]))` or `#err(LivePatchError)`.
+wx_swap_slot_with_artifact(
+  tbl: WxCodeTable,
+  cap: WxPatchCap,
+  slot: FnSlotId,
+  spec: FnPatchSpec,
+  artifact: VerifiedZirArtifact,
+  plan: ReactiveDiffPlan,
+) -> #ok((WxCodeTable, ReactiveDiffPlan, [FnSlotId], [EvalUndoOp]))
+  | #err(LivePatchError) = match wx_code_table_resolve_callable(tbl, slot) {
+  #err(e) -> #err(e),
+  #ok(cur) -> {
+    uses_secret = artifact.uses_secret_or_cryptosafe || cur.uses_secret_or_cryptosafe;
+    match check_secret_slot_policy(cap, spec.name, uses_secret, spec.tier) {
+      #err(e) -> #err(e),
+      #ok -> match replace_or_add_eval_slot(
+        tbl.eval_table,
+        cap,
+        cur.eval_slot,
+        spec.name,
+        spec.tier,
+        artifact,
+      ) {
+        #err(e) -> #err(e),
+        #ok(r5) -> {
+          (et1, es, new_eval_ep, maybe_h, undo_op) = r5;
+          tbl1 = wx_code_table_set_callees(tbl with { eval_table = et1 }, slot, spec.callees);
+          (next_tbl, next_plan, callers) = commit_slot_swap(
+            tbl1,
+            slot,
+            spec,
+            es,
+            new_eval_ep,
+            maybe_h,
+            uses_secret,
+            plan,
+          );
+          #ok((next_tbl, next_plan, callers, [undo_op]))
+        },
+      },
+    }
+  },
+};
+
+/// Removes [eval_slot] from [eval_table] and records an [EvalUndoOp] for transactional rollback.
+///
+/// Mirrors `LiveCodeTable::live_remove_eval_slot_with_undo`.
+///
+/// ## Params
+/// - [eval_table]: Target `EvalCodeTable`.
+/// - [cap]: Active [WxPatchCap].
+/// - [eval_slot]: Target `EvalFnSlotId`.
+///
+/// ## Returns
+/// `#ok((EvalCodeTable, EvalUndoOp))` or `#err(LivePatchError)`.
+wx_remove_eval_slot(eval_table: EvalCodeTable, cap: WxPatchCap, eval_slot: EvalFnSlotId) -> #ok(
+  (EvalCodeTable, EvalUndoOp),
+)
+  | #err(LivePatchError) {
+  eval_cap = wx_patch_cap_to_eval(cap);
+  prev_ep = table_stats(eval_table).current_epoch;
+  prev_slot_ep = match live_slot_snapshot(eval_table, eval_slot) { #err(_) -> prev_ep, #ok(sn) -> sn.epoch };
+  had_page = match live_slot_page_id(eval_table, eval_slot) { #none -> false, #some(_) -> true };
+  match live_remove_fn(eval_table, eval_cap, eval_slot) {
+    #err(e) -> #err(map_eval_err("remove_slot", e)),
+    #ok(et1) -> #ok((et1, #euRemovedSlot(eval_slot, prev_ep, prev_slot_ep, had_page))),
+  }
+}
+
+/// Tombstones logical [slot] in [tbl] (retiring both its metadata page and bound `eval_table` slot).
+///
+/// ## Params
+/// - [tbl]: Target [WxCodeTable].
+/// - [cap]: Active [WxPatchCap].
+/// - [slot]: Target logical slot ID.
+///
+/// ## Returns
+/// `#ok((WxCodeTable, [EvalUndoOp]))` or `#err(LivePatchError)`.
+wx_tombstone_slot(tbl: WxCodeTable, cap: WxPatchCap, slot: FnSlotId) -> #ok((WxCodeTable, [EvalUndoOp]))
+  | #err(LivePatchError) = if !cap.base.allow_splice {
+  #err(#lpCapabilityDenied("splice authority required for live_remove_fn"))
+} else {
+  match tbl.slots.get(slot) {
+    #notFound -> #err(#lpUnknownSlot(slot)),
+    entry -> if entry.uses_secret_or_cryptosafe
+      && (cap.source_taint == #untrusted || !cap.allow_secret_access) {
+      #err(#lpCapabilityDenied("cannot remove #secret/@cryptosafe slot `" ++ entry.name ++ "`"))
+    } else {
+      ev_res: #ok((EvalCodeTable, [EvalUndoOp])) | #err(LivePatchError) = if !entry.tombstoned {
+        match entry.eval_slot {
+          #none -> #ok((tbl.eval_table, [])),
+          #some(es) -> match wx_remove_eval_slot(tbl.eval_table, cap, es) {
+            #err(e) -> #err(e),
+            #ok(p) -> {
+              (et1, op) = p;
+              #ok((et1, [op]))
+            },
+          },
+        }
+      } else { #ok((tbl.eval_table, [])) };
+      match ev_res {
+        #err(e) -> #err(e),
+        #ok(ep) -> {
+          (et1, ops) = ep;
+          tbl1 = wx_code_table_set_callees(tbl with { eval_table = et1 }, slot, []);
+          retired_at = tbl1.current_epoch;
+          next_ep = retired_at + 1;
+          cur = match tbl1.slots.get(slot) { #notFound -> entry, e -> e };
+          next_retired = match cur.code_page {
+            #none -> tbl1.retired_pages,
+            #some(old_pg) -> tbl1.retired_pages.push(
+              WxRetiredPage(retired_at:, page: wx_page_retire(old_pg)),
+            ),
+          };
+          tomb = cur with { tombstoned = true, code_page = #none };
+          next_tbl = tbl1 with {
+            current_epoch = next_ep,
+            slots = tbl1.slots.set(slot, tomb),
+            by_name = tbl1.by_name.remove(cur.name),
+            retired_pages = next_retired,
+          };
+          #ok((next_tbl, ops))
+        },
+      }
+    },
+  }
+};

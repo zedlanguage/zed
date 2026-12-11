@@ -38,7 +38,7 @@ size_elf_bytes(label: Utf8String, bytes: [int]) -> #ok(SizeReport) | #err(Driver
   #ok(elf) -> #ok(report_from_elf_only(label, elf)),
 };
 
-/// Combines an emitted AOT object's [ElfInspect] with its compiled [ZirModule] to produce per-function byte
+/// Combines an emitted AOT object's [ElfInspect] with its compiled `ZirModule` to produce per-function byte
 /// sizes and shortest-path ZIR retention chains.
 ///
 /// Mirrors `agent_size::size_compiled_unit`.

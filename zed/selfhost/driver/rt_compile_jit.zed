@@ -1,6 +1,7 @@
 //! Layer-4 runtime Futamura JIT engine pairing content-addressed caching with lockstep eviction telemetry.
 //!
-//! Mirrors: crates/zed-driver/src/rt_compile_jit.rs (`R7-01/rt-compile`, `design/05-02 §3.6(3)`).
+//! Mirrors: crates/zed-driver/src/rt_compile_jit.rs (`R7-01/rt-compile`, `design/05-02 §3.6(3)`). Companion
+//! Layer-4 `RtCompileHost` bridge lives in `driver.rt_compile_jit.host_bridge`.
 
 import driver.rt_compile_jit.invoke.{
   CompileTargetSpec,
@@ -25,10 +26,10 @@ import zir.ir_ids.{FuncId};
 /// Fail-closed errors returned by [RtJitEngine] (`zed_driver::RtJitError`).
 ///
 /// ## Variants
-/// - [#rjeTargetMismatch(Utf8String, Utf8String)]: `(target_id, host_id)` cross-target refusal.
-/// - [#rjeMissingHandle(Digest)]: Requested key not resident in JIT table.
-/// - [#rjeAdmissionDenied(Utf8String)]: Security, taint, capability, or surface projection refusal.
-/// - [#rjeArityMismatch(int, int)]: `(expected, got)` argument count mismatch.
+/// - [#rjeTargetMismatch]: `(target_id, host_id)` cross-target refusal.
+/// - [#rjeMissingHandle]: Requested `Digest` key not resident in JIT table.
+/// - [#rjeAdmissionDenied]: Security, taint, capability, or surface projection refusal.
+/// - [#rjeArityMismatch]: `(expected, got)` argument count mismatch.
 type RtJitError = #rjeTargetMismatch(Utf8String, Utf8String)
   | #rjeMissingHandle(Digest)
   | #rjeAdmissionDenied(Utf8String)
@@ -72,7 +73,7 @@ rt_jit_telemetry_zero() -> RtJitTelemetry = RtJitTelemetry(
 ///
 /// ## Variants
 /// - [#rjoCompiled]: `(key, residual_hash, target, surviving_params, rt_hit, jit_hit, cached_in_table)`.
-/// - [#rjoFallback(Digest, Utf8String, #none | #some(FuncId))]: `(key, reason, unspecialized_target)`.
+/// - [#rjoFallback]: `(key, reason, unspecialized_target)`.
 type RtJitCompileOutcome = #rjoCompiled(Digest, Digest, #none | #some(FuncId), [int], bool, bool, bool)
   | #rjoFallback(Digest, Utf8String, #none | #some(FuncId));
 
@@ -80,8 +81,8 @@ type RtJitCompileOutcome = #rjoCompiled(Digest, Digest, #none | #some(FuncId), [
 ///
 /// ## Fields
 /// - [key_hex]: 64-char hex content address key.
-/// - [residual_hash]: Specialized residual module digest.
-/// - [target_func]: Optional specialized [FuncId].
+/// - [residual_hash]: Specialized residual module `Digest`.
+/// - [target_func]: Optional specialized `FuncId`.
 /// - [surviving_params]: Original parameter indices surviving specialization.
 /// - [code_bytes]: Estimated native footprint for bounded eviction.
 struct ResidentJitHandle {
@@ -95,7 +96,7 @@ struct ResidentJitHandle {
 /// Bounded lockstep-evicting Layer-4 runtime Futamura JIT engine (`RtJitEngine`).
 ///
 /// ## Fields
-/// - [host_target]: Active host [CompileTargetSpec].
+/// - [host_target]: Active host `CompileTargetSpec`.
 /// - [max_entries]: Maximum cached resident handles before FIFO/bounded eviction.
 /// - [handles]: Map `key_hex -> ResidentJitHandle`.
 /// - [insertion_order]: Ordered FIFO queue of resident keys for deterministic bounded eviction.
@@ -123,16 +124,27 @@ rt_jit_engine_new(max_entries: int) -> RtJitEngine = RtJitEngine(
   telemetry: rt_jit_telemetry_zero(),
 );
 
+/// Looks up a resident [ResidentJitHandle] by 64-char hex key [key_hex] in [eng].
+///
+/// ## Params
+/// - [eng]: Active [RtJitEngine].
+/// - [key_hex]: 64-char lowercase hex content address.
+///
+/// ## Returns
+/// Resident [ResidentJitHandle] or `#none` when absent/evicted.
+rt_jit_lookup_handle(eng: RtJitEngine, key_hex: Utf8String) -> ResidentJitHandle
+  | #none = match eng.handles.get(key_hex) { #notFound -> #none, h -> h };
+
 /// Computes a content-addressed projection key over `(pre_spec_hash, target, static_slots, target_id)`.
 ///
 /// ## Params
-/// - [pre_spec_hash]: Pre-specialization module digest.
-/// - [target_func]: Optional target [FuncId].
-/// - [static_slots]: Static/dynamic slot specifications.
-/// - [target]: Target specification.
+/// - [pre_spec_hash]: Pre-specialization module `Digest`.
+/// - [target_func]: Optional target `FuncId`.
+/// - [static_slots]: Static/dynamic slot specifications (`StaticSlot`).
+/// - [target]: Target specification (`CompileTargetSpec`).
 ///
 /// ## Returns
-/// 256-bit projection key [Digest].
+/// 256-bit projection key `Digest`.
 compute_rt_compile_key(
   pre_spec_hash: Digest,
   target_func: #none | #some(FuncId),
@@ -251,7 +263,7 @@ rt_jit_compile_or_fetch(
 ///
 /// ## Params
 /// - [outcome]: Result from [rt_jit_compile_or_fetch].
-/// - [static_slots]: Static/dynamic slot specifications.
+/// - [static_slots]: Static/dynamic slot specifications (`StaticSlot`).
 /// - [dynamic_args]: Runtime dynamic arguments.
 ///
 /// ## Returns

@@ -3,7 +3,11 @@
 //!
 //! Mirrors: crates/zed-driver/src/ddg_emit.rs
 
+import driver.ddg_emit_disjoint.{ddg_classify_node_edge, ddg_is_branch_region};
+
 import driver.ddg_emit_rec.{collect_verified_rec_certs};
+
+import driver.ddg_emit_tier3.{apply_tier2_and_tier3_witnesses};
 
 import driver.s1_core.error.{DriverError, rt_err};
 
@@ -15,7 +19,7 @@ import intern.interner.{StringInterner, SymId};
 
 import span.types.{span_synthetic};
 
-import verify.trace_order.{trace_order_new_cert, verify_trace_order_cert};
+import verify.trace_order.{trace_order_new_cert_with_bindings, verify_trace_order_cert};
 
 import verify.trace_order_types.{TraceOrderCert, TraceOrderReport};
 
@@ -61,13 +65,13 @@ local struct EmitState {
 struct DdgEmitOutput { module: ZirModule, cert: TraceOrderCert }
 
 /// Populates `module.ddg_ranks` in a single `O(V + E)` iterative topological sweep and builds a module-bound
-/// [TraceOrderCert] without attached recursion effects.
+/// `TraceOrderCert` without attached recursion effects.
 ///
 /// Mirrors `ddg_emit::emit_module_ddg_ranks`.
 emit_module_ddg_ranks(module: ZirModule, interner: StringInterner) -> #ok(DdgEmitOutput)
   | #err(DriverError) = emit_module_ddg_ranks_with_effects(module, #none, interner);
 
-/// Populates `module.ddg_ranks` in `O(V + E)` and builds a module-bound [TraceOrderCert], attaching verified
+/// Populates `module.ddg_ranks` in `O(V + E)` and builds a module-bound `TraceOrderCert`, attaching verified
 /// callee-first termination certificates from [rec_effects] for every recursive SCC in [module].
 ///
 /// Mirrors `ddg_emit::emit_module_ddg_ranks_with_effects`.
@@ -84,11 +88,19 @@ emit_module_ddg_ranks_with_effects(
       (sel.certs, sel.rec_func_scc)
     },
   };
-  updated = populate_topological_ddg_ranks(module, rec_func_scc);
+  ranked = populate_topological_ddg_ranks(module, rec_func_scc);
+  (updated, wit) = apply_tier2_and_tier3_witnesses(ranked);
   match alpha_hash_module(updated, interner) {
     #err(e) -> #err(rt_err(zir_error_show(e))),
     alpha -> {
-      cert = trace_order_new_cert(alpha, [], [], term_certs);
+      cert = trace_order_new_cert_with_bindings(
+        alpha,
+        wit.disjoint,
+        wit.hyperplanes,
+        wit.gen_lags,
+        wit.wave_delays,
+        term_certs,
+      );
       #ok(DdgEmitOutput(module: updated, cert:))
     },
   }
@@ -163,7 +175,7 @@ local emit_func_ranks(
   }.st
 }
 
-/// Emits ranks for parameters of [rid] and pushes its nodes in reverse onto [stk].
+/// Emits ranks for parameters of [rid] and pushes its nodes in reverse onto `stk`.
 local emit_region_entry(
   module: ZirModule,
   rid: RegionId,
@@ -176,7 +188,7 @@ local emit_region_entry(
     def_r: Region = Region(kind: #function, params: empty_ints, nodes: empty_ints, results: empty_ints);
     reg: Region = module.regions[rid] else #outOfBounds -> def_r;
     rk = reg.kind;
-    param_edge: DdgEdgeRank = if is_branch_region(rk) then #tier2BranchInduced else #tier1Static;
+    param_edge: DdgEdgeRank = if ddg_is_branch_region(rk) then #tier2BranchInduced else #tier1Static;
     st1 = loop p_idx {
       initial .st = st0;
       while p_idx < reg.params.len;
@@ -207,7 +219,7 @@ local emit_region_entry(
   }
 }
 
-/// Resolves the upstream [OptValueId] feeding region parameter [p_idx] if ranked.
+/// Resolves the upstream `OptValueId` feeding region parameter [p_idx] if ranked.
 local resolve_param_source(
   module: ZirModule,
   psrc: #none | #some(ParamSource),
@@ -283,7 +295,7 @@ local push_node_children(module: ZirModule, nid: NodeId, rk: RegionKind, stk0: [
   }
 }
 
-/// Pushes regions in [xs] in reverse order onto [stk].
+/// Pushes regions in [xs] in reverse order onto `stk`.
 local push_regions_rev(xs: [RegionId], ps: ParamSource, stk: [EmitWork]) -> [EmitWork] = loop {
   initial i = xs.len - 1;
   initial .cur = stk;
@@ -314,7 +326,7 @@ local emit_node_outputs(
     outputs: [ValueId] = match zir_node_outputs(module, nid) { #none -> empty_vids, #some(xs) -> xs };
     if outputs.len == 0 { st0 } else {
       max_dep = latest_dependency(module, nd.kind, inputs, st0.rank_by_val);
-      cls = classify_node_edge(nd.kind, rk, inputs, max_dep, rec_func_scc, st0.rank_by_val);
+      cls = ddg_classify_node_edge(nd.kind, rk, inputs, max_dep, rec_func_scc, st0.rank_by_val);
       (edge_rank, src_opt) = cls;
       loop i {
         initial .st = st0;
@@ -422,61 +434,3 @@ local absorb_regions(
   while i < rids.len;
   cur' = absorb_region(module, rids[i] else #outOfBounds -> -1, rank_by_val, cur);
 }.cur;
-
-/// Classifies the [DdgEdgeRank] and source [OptValueId] for node outputs.
-local classify_node_edge(
-  kind: NodeKind,
-  rk: RegionKind,
-  inputs: [ValueId],
-  max_dep: #none | #some((VersionRank, ValueId)),
-  rec_func_scc: int ->? int,
-  rank_by_val: [VersionRank | #none],
-) -> (DdgEdgeRank, OptValueId) {
-  dep_val: OptValueId = match max_dep {
-    #none -> #none,
-    #some(pair) -> {
-      (_, v) = pair;
-      #some(v)
-    },
-  };
-  match kind {
-    #apply(#direct(callee)) -> if rec_func_scc.contains(callee) {
-      scc_id = rec_func_scc.get(callee) else #notFound -> 0;
-      (#tier3RecCall(scc_id), dep_val)
-    } else if is_branch_region(rk) { (#tier2BranchInduced, dep_val) } else { (#tier1Static, dep_val) },
-    #prim(op) -> {
-      is_read = match op {
-        #arrayGet -> true,
-        #mapGet -> true,
-        #bytesGet -> true,
-        #rangeGet -> true,
-        #strCharAt -> true,
-        #strByteAt -> true,
-        _ -> false,
-      };
-      if is_read && inputs.len > 0 {
-        cv = inputs[0] else #outOfBounds -> -1;
-        if cv >= 0 && cv < rank_by_val.len {
-          match rank_by_val[cv] {
-            #outOfBounds -> (#tier1Static, dep_val),
-            #none -> (#tier1Static, dep_val),
-            cr -> (#tier2VersionedRead(cr.epoch), #some(cv)),
-          }
-        } else { (#tier1Static, dep_val) }
-      } else if is_branch_region(rk) { (#tier2BranchInduced, dep_val) } else { (#tier1Static, dep_val) }
-    },
-    #gamma(_) -> (#tier2BranchInduced, dep_val),
-    #elseHandle(_, _, _) -> (#tier2BranchInduced, dep_val),
-    #parBool(_, _, _) -> (#tier2BranchInduced, dep_val),
-    _ -> if is_branch_region(rk) then (#tier2BranchInduced, dep_val) else (#tier1Static, dep_val),
-  }
-}
-
-/// Returns `true` for branch-induced region kinds.
-local is_branch_region(kind: RegionKind) -> bool = match kind {
-  #gammaBranch -> true,
-  #elseBody -> true,
-  #elseHandler -> true,
-  #parBoolBranch -> true,
-  _ -> false,
-};

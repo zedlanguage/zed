@@ -162,7 +162,7 @@ local parse_heading(line: Utf8String) -> #none | #some((int, Utf8String)) {
   } else { #none }
 }
 
-/// Checks if [heading] matches lowercased [needle] by prefix, slug prefix, or substring.
+/// Checks if [heading] matches lowercased `needle` by prefix, slug prefix, or substring.
 local heading_matches(heading: Utf8String, needle_lower: Utf8String) -> bool {
   if needle_lower.byte_len == 0 { true } else {
     lower = str_to_ascii_lower(heading);

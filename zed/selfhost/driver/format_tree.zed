@@ -91,11 +91,21 @@ format_tree_render_summary(rep: FormatTreeReport, check: bool) -> Utf8String {
   }
 }
 
-/// Formats [source] using the non-configurable 110-column canonical Zed formatter with lossless comment
-/// trivia preservation and fail-closed structural AST equality verification.
+/// Formats [source] under explicit `SyntaxMode` [mode] with lossless comment trivia preservation and
+/// fail-closed structural AST equality verification.
 ///
-/// Mirrors `format_tree::format_source_verified`.
-format_source_verified(file_name: Utf8String, source: Utf8String, mode: SyntaxMode) -> #ok(FormatOutput)
+/// Mirrors `format_tree::format_source_verified_with_mode`.
+///
+/// ## Params
+/// - [file_name]: Display filename used for diagnostic rendering.
+/// - [source]: Raw Zed source text.
+/// - [mode]: Target `SyntaxMode` (`#legacy` or `#dotAssign`).
+///
+/// ## Returns
+/// `#ok(FormatOutput)` on verified canonical formatting, or `#err(DriverError)`.
+format_source_verified_with_mode(file_name: Utf8String, source: Utf8String, mode: SyntaxMode) -> #ok(
+  FormatOutput,
+)
   | #err(DriverError) = match source_map_new().add_file(file_name, source) {
   #fileTooLarge(_, _) -> #err(io_err("source file too large")),
   #tooManyFiles -> #err(io_err("too many source files")),
@@ -108,7 +118,14 @@ format_source_verified(file_name: Utf8String, source: Utf8String, mode: SyntaxMo
   },
 };
 
-/// Maps a [CanonicalFormatError] into a structured `#compileFailed` [DriverError].
+/// Formats [source] using the non-configurable 110-column canonical Zed formatter with lossless comment
+/// trivia preservation and fail-closed structural AST equality verification.
+///
+/// Mirrors `format_tree::format_source_verified`.
+format_source_verified(file_name: Utf8String, source: Utf8String, mode: SyntaxMode) -> #ok(FormatOutput)
+  | #err(DriverError) = format_source_verified_with_mode(file_name, source, mode);
+
+/// Maps a `CanonicalFormatError` into a structured `#compileFailed` [DriverError].
 local map_canonical_format_error(
   file_name: Utf8String,
   sources: SourceMap,

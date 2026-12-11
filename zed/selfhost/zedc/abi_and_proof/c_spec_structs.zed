@@ -1,0 +1,384 @@
+//! Topological C ABI struct-layout lowering and field facet decoding for `zedc.abi_and_proof.c_spec`.
+//!
+//! Mirrors: crates/zedc/src/abi_and_proof/c_spec_types.rs (struct lowering & layout attributes half).
+
+import ds.id.{fill_ints, set_int, u32_max};
+
+import intern.interner.{StringInterner, interner_resolve, interner_resolve_or_empty};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{StructField};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, TypeId};
+
+import syntax.ast.side.{arena_type_facets};
+
+import zedc.abi_and_proof.c_export.{CFieldDef, LayoutAttr, c_arena_opaque, c_arena_struct};
+
+import zedc.abi_and_proof.c_spec_types.{
+  LowerSpecCtx,
+  lower_surface_to_c_checked,
+  strip_underscores,
+  unwrap_decl_annots,
+};
+
+import zedc.core.text.{parse_uint_dec};
+
+/// Raw non-empty struct declaration queued for topological C ABI lowering.
+local struct RawStruct { name: Utf8String, fields: [StructField], annots: [Annot], erased: Set(int) }
+
+/// Returns `true` iff [v] is a positive power of two fitting in `u32`.
+local is_pow2_u32(v: int) -> bool = v > 0 && v <= u32_max() && bitAnd(v, v - 1) == 0;
+
+/// Collects symbol IDs named in `@erased(...)` annotations.
+local collect_erased_syms(ast: AstArena, annots: [Annot], it: StringInterner) -> Set(int) {
+  loop i {
+    initial .out: Set(int) = Set();
+    while i < annots.len;
+    out' = match annots[i] {
+      #outOfBounds -> out,
+      a -> match interner_resolve(it, a.name) {
+        #none -> out,
+        nm -> if nm != "erased" { out } else {
+          loop k {
+            initial .s = out;
+            while k < a.args.len;
+            s' = match a.args[k] {
+              #outOfBounds -> s,
+              arg -> match arg.value {
+                #none -> s,
+                eid -> match arena_expr(ast, eid) { #name(sym) -> s.insert(sym.raw), _ -> s },
+              },
+            };
+          }.s
+        },
+      },
+    };
+  }.out
+}
+
+/// Parses a positive power-of-two `u32` integer argument for `@packed(n)` or `@align(n)`.
+local parse_u32_annot(ast: AstArena, annot: Annot, it: StringInterner, kind: Utf8String) -> #ok(int)
+  | #err(Utf8String) {
+  err = "`@" ++ kind ++ "(n)` requires a positive power-of-two integer literal";
+  match annot.args[0] {
+    #outOfBounds -> #err(err),
+    a0 -> match a0.value {
+      #none -> #err(err),
+      eid -> match arena_expr(ast, eid) {
+        #int(sym) -> match interner_resolve(it, sym) {
+          #none -> #err(err),
+          txt -> match parse_uint_dec(strip_underscores(txt)) {
+            #none -> #err(err),
+            val -> if is_pow2_u32(val) then #ok(val) else #err(err),
+          },
+        },
+        _ -> #err(err),
+      },
+    },
+  }
+}
+
+/// Parses `@packed(n)` and `@align(n)` struct layout attributes from [annots].
+local parse_layout_attr(ast: AstArena, annots: [Annot], it: StringInterner) -> #ok(LayoutAttr)
+  | #err(Utf8String) {
+  st = loop i {
+    initial .attr = LayoutAttr();
+    initial .err: Utf8String | #none = #none;
+    while i < annots.len && match err { #none -> true, _ -> false };
+    (attr', err') = match annots[i] {
+      #outOfBounds -> (attr, err),
+      a -> {
+        nm = interner_resolve_or_empty(it, a.name);
+        if nm == "packed" {
+          match parse_u32_annot(ast, a, it, "packed") {
+            #err(e) -> (attr, e),
+            #ok(v) -> (attr with { pack = v }, err),
+          }
+        } else if nm == "align" {
+          match parse_u32_annot(ast, a, it, "align") {
+            #err(e) -> (attr, e),
+            #ok(v) -> (attr with { min_align = v }, err),
+          }
+        } else { (attr, err) }
+      },
+    };
+  };
+  match st.err { #none -> #ok(st.attr), e -> #err(e) }
+}
+
+/// Collects direct value-embedded struct indices referenced by surface type [root].
+local collect_value_struct_deps(
+  ast: AstArena,
+  root: TypeId,
+  it: StringInterner,
+  idx_of: Map(Utf8String, int),
+  deps_in: Set(int),
+) -> Set(int) {
+  loop {
+    initial stk: [TypeId] = [root];
+    initial .deps = deps_in;
+    while stk.len > 0;
+    empty_stk: [TypeId] = [];
+    (stk', deps') = match stk.pop() {
+      #empty -> (empty_stk, deps),
+      (rest, tid) -> match arena_ty(ast, tid) {
+        #name(path) -> {
+          nm = if path.len == 0 { "" } else {
+            match path[path.len - 1] { #outOfBounds -> "", s -> interner_resolve_or_empty(it, s) }
+          };
+          match idx_of.get(nm) { #notFound -> (rest, deps), i -> (rest, deps.insert(i)) }
+        },
+        #array(elem) -> (rest.push(elem), deps),
+        _ -> (rest, deps),
+      },
+    };
+  }.deps
+}
+
+/// Builds `(in_deg, dependents_map)` for value-embedded struct dependencies.
+local build_struct_dep_graph(ast: AstArena, it: StringInterner, raw_structs: [RawStruct]) -> (
+  [int],
+  Map(int, [int]),
+) {
+  n = raw_structs.len;
+  idx_of = loop i {
+    initial .m: Map(Utf8String, int) = Map();
+    while i < n;
+    m' = match raw_structs[i] { #outOfBounds -> m, rs -> m.set(rs.name, i) };
+  }.m;
+  g = loop idx {
+    initial .in_deg = fill_ints(n, 0);
+    initial .adj: Map(int, [int]) = Map();
+    while idx < n;
+    (in_deg', adj') = match raw_structs[idx] {
+      #outOfBounds -> (in_deg, adj),
+      rs -> {
+        deps0 = loop fi {
+          initial .ds: Set(int) = Set();
+          while fi < rs.fields.len;
+          ds' = match rs.fields[fi] {
+            #typed(tf) -> if rs.erased.contains(tf.name.raw) { ds } else {
+              collect_value_struct_deps(ast, tf.ty, it, idx_of, ds)
+            },
+            _ -> ds,
+          };
+        }.ds;
+        deps = deps0.remove(idx);
+        deg1 = set_int(in_deg, idx, deps.len);
+        adj1 = loop k {
+          initial .a = adj;
+          while k < n;
+          a' = if deps.contains(k) {
+            cur: [int] = a.get(k) else #notFound -> [];
+            a.set(k, cur.push(idx))
+          } else { a };
+        }.a;
+        (deg1, adj1)
+      },
+    };
+  };
+  (g.in_deg, g.adj)
+}
+
+/// Topologically orders value-embedded structs via Kahn's algorithm in `O(V + E)` time.
+local topo_order_structs(ast: AstArena, it: StringInterner, raw_structs: [RawStruct]) -> #ok([int])
+  | #err(Utf8String) {
+  n = raw_structs.len;
+  (in_deg0, adj) = build_struct_dep_graph(ast, it, raw_structs);
+  ready0 = loop i {
+    initial .q: [int] = [];
+    while i < n;
+    d = in_deg0[i] else #outOfBounds -> 1;
+    q' = if d == 0 then q.push(i) else q;
+  }.q;
+  res = loop {
+    initial .q = ready0;
+    initial head = 0;
+    initial .deg = in_deg0;
+    initial .ordered: [int] = [];
+    while head < q.len;
+    u = q[head] else #outOfBounds -> -1;
+    ordered' = ordered.push(u);
+    empty_ns: [int] = [];
+    ns = adj.get(u) else #notFound -> empty_ns;
+    step = loop j {
+      initial .qq = q;
+      initial .dd = deg;
+      while j < ns.len;
+      nxt = ns[j] else #outOfBounds -> -1;
+      nd = (dd[nxt] else #outOfBounds -> 1) - 1;
+      dd' = set_int(dd, nxt, nd);
+      qq' = if nd == 0 then qq.push(nxt) else qq;
+    };
+    q' = step.qq;
+    deg' = step.dd;
+    head' = head + 1;
+  }.ordered;
+  if res.len != n { #err("cyclic value-embedded struct layout cannot be lowered to C ABI") } else { #ok(res) }
+}
+
+/// Extracts a `u64` integer literal from a facet's first argument.
+local facet_first_uint(ast: AstArena, args: [CallArg], it: StringInterner) -> int | #none = match args[0] {
+  #outOfBounds -> #none,
+  a0 -> match a0.value {
+    #none -> #none,
+    eid -> match arena_expr(ast, eid) {
+      #int(sym) -> match interner_resolve(it, sym) {
+        #none -> #none,
+        txt -> parse_uint_dec(strip_underscores(txt)),
+      },
+      _ -> #none,
+    },
+  },
+};
+
+/// Applies `with at(...)`, `with align(...)`, and `with bits(...)` field layout facets onto [fdef_in].
+local apply_field_facets(ast: AstArena, ty: TypeId, it: StringInterner, fdef_in: CFieldDef) -> #ok(CFieldDef)
+  | #err(Utf8String) = match arena_type_facets(ast, ty) {
+  #none -> #ok(fdef_in),
+  facets -> {
+    st = loop i {
+      initial .fdef = fdef_in;
+      initial .err: Utf8String | #none = #none;
+      while i < facets.len && match err { #none -> true, _ -> false };
+      (fdef', err') = match facets[i] {
+        #outOfBounds -> (fdef, err),
+        f -> {
+          nm = interner_resolve_or_empty(it, f.facet);
+          val = facet_first_uint(ast, f.args, it);
+          if nm == "at" {
+            match val {
+              #none -> (fdef, "`with at(...)` requires a non-negative integer offset"),
+              off -> (fdef with { offset = off }, err),
+            }
+          } else if nm == "align" {
+            match val {
+              #none -> (fdef, "`with align(...)` requires a positive power-of-two alignment"),
+              al -> if al <= u32_max() { (fdef with { align = al }, err) } else {
+                (fdef, "`with align(...)` requires a positive power-of-two alignment")
+              },
+            }
+          } else if nm == "bits" {
+            match val {
+              #none -> (fdef, "`with bits(...)` requires an integer bit width"),
+              bits -> if bits <= 255 { (fdef with { bits = bits }, err) } else {
+                (fdef, "`with bits(...)` requires an integer bit width")
+              },
+            }
+          } else { (fdef, err) }
+        },
+      };
+    };
+    match st.err { #none -> #ok(st.fdef), e -> #err(e) }
+  },
+};
+
+/// Lowers all non-erased typed fields of one struct [rs].
+local lower_struct_fields(ctx_in: LowerSpecCtx, ast: AstArena, it: StringInterner, rs: RawStruct) -> #ok(
+  (LowerSpecCtx, [CFieldDef]),
+)
+  | #err(Utf8String) {
+  st = loop fi {
+    initial .ctx = ctx_in;
+    initial .c_fields: [CFieldDef] = [];
+    initial .err: Utf8String | #none = #none;
+    while fi < rs.fields.len && match err { #none -> true, _ -> false };
+    (ctx', c_fields', err') = match rs.fields[fi] {
+      #typed(tf) -> if !rs.erased.contains(tf.name.raw) {
+        fname = interner_resolve_or_empty(it, tf.name);
+        match lower_surface_to_c_checked(ctx, ast, tf.ty, it, false) {
+          #err(e) -> (ctx, c_fields, e),
+          #ok(pair) -> {
+            (c2, fty) = pair;
+            match apply_field_facets(ast, tf.ty, it, CFieldDef(name: fname, ty: fty)) {
+              #err(e) -> (ctx, c_fields, e),
+              #ok(fdef) -> (c2, c_fields.push(fdef), err),
+            }
+          },
+        }
+      } else { (ctx, c_fields, err) },
+      _ -> (ctx, c_fields, err),
+    };
+  };
+  match st.err { #none -> #ok((st.ctx, st.c_fields)), e -> #err(e) }
+}
+
+/// Lowers structs in already-computed topological index order [ordered].
+local lower_ordered_structs(
+  ctx_in: LowerSpecCtx,
+  ast: AstArena,
+  it: StringInterner,
+  raws: [RawStruct],
+  ordered: [int],
+) -> #ok((LowerSpecCtx, [int])) | #err(Utf8String) {
+  st = loop oi {
+    initial .ctx = ctx_in;
+    initial .exported: [int] = [];
+    initial .err: Utf8String | #none = #none;
+    while oi < ordered.len && match err { #none -> true, _ -> false };
+    idx = ordered[oi] else #outOfBounds -> -1;
+    (ctx', exported', err') = match raws[idx] {
+      #outOfBounds -> (ctx, exported, err),
+      rs -> match parse_layout_attr(ast, rs.annots, it) {
+        #err(e) -> (ctx, exported, e),
+        #ok(attr) -> match lower_struct_fields(ctx, ast, it, rs) {
+          #err(e) -> (ctx, exported, e),
+          #ok(pair) -> {
+            (c2, c_fields) = pair;
+            (a2, tid) = c_arena_struct(c2.arena, rs.name, c_fields, attr);
+            (c2 with { arena = a2, structs = c2.structs.set(rs.name, tid) }, exported.push(tid), err)
+          },
+        },
+      },
+    };
+  };
+  match st.err { #none -> #ok((st.ctx, st.exported)), e -> #err(e) }
+}
+
+/// Lowers all public struct declarations in [top_decls] in topological value-dependency order.
+///
+/// Mirrors `lower_all_structs_topo`.
+///
+/// ## Params
+/// - [ctx_in]: Initial [LowerSpecCtx].
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declaration handles.
+/// - [it]: Symbol interner.
+///
+/// ## Returns
+/// `#ok((updated_ctx, exported_type_ids))` or `#err(reason)`.
+lower_all_structs_topo(ctx_in: LowerSpecCtx, ast: AstArena, top_decls: [DeclId], it: StringInterner) -> #ok(
+  (LowerSpecCtx, [int]),
+)
+  | #err(Utf8String) {
+  scan = loop i {
+    initial .ctx = ctx_in;
+    initial .raws: [RawStruct] = [];
+    while i < top_decls.len;
+    raw = top_decls[i] else #outOfBounds -> -1;
+    (annots, id) = unwrap_decl_annots(ast, raw);
+    (ctx', raws') = match arena_decl(ast, id) {
+      #struct(sd) -> if sd.is_local { (ctx, raws) } else {
+        sname = interner_resolve_or_empty(it, sd.name);
+        if sd.fields.len == 0 {
+          (a1, tid) = c_arena_opaque(ctx.arena, sname);
+          (ctx with { arena = a1, structs = ctx.structs.set(sname, tid) }, raws)
+        } else {
+          erased = collect_erased_syms(ast, annots, it);
+          (ctx, raws.push(RawStruct(name: sname, fields: sd.fields, annots:, erased:)))
+        }
+      },
+      _ -> (ctx, raws),
+    };
+  };
+  match topo_order_structs(ast, it, scan.raws) {
+    #err(e) -> #err(e),
+    #ok(ordered) -> lower_ordered_structs(scan.ctx, ast, it, scan.raws, ordered),
+  }
+}

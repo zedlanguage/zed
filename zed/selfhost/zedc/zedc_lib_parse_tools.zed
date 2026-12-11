@@ -23,6 +23,8 @@ import zedc.merge_driver.{MergeDriverArgs};
 
 import zedc.protocol_commands.{KernelArgs, McpArgs};
 
+import zedc.zedc_lib_parse_review.{parse_review_tooling_subcommand};
+
 import zedc.zedc_lib_types.{ToolingCommand};
 
 /// Reads the next CLI value at `args[i]` or returns a missing-value error.
@@ -222,6 +224,7 @@ local parse_lsp_args(args: [Utf8String]) -> #ok(LspArgs) | #err(Utf8String) {
     initial .max_w = canon_line_width();
     initial .dot = false;
     initial .once = false;
+    initial .live_patch = false;
     initial .err: Utf8String | #none = #none;
     while i < args.len && match err { #none -> true, _ -> false };
     tok = args[i] else #outOfBounds -> "";
@@ -246,11 +249,17 @@ local parse_lsp_args(args: [Utf8String]) -> #ok(LspArgs) | #err(Utf8String) {
     } else if tok == "--once" {
       once' = true;
       i' = i + 1;
+    } else if tok == "--live-patch" {
+      live_patch' = true;
+      i' = i + 1;
     } else {
       err' = "unknown `lsp` flag `" ++ tok ++ "`";
     };
   };
-  match st.err { #none -> #ok(LspArgs(max_width: st.max_w, dot_assign: st.dot, once: st.once)), e -> #err(e) }
+  match st.err {
+    #none -> #ok(LspArgs(max_width: st.max_w, dot_assign: st.dot, once: st.once, live_patch: st.live_patch)),
+    e -> #err(e),
+  }
 }
 
 /// Parses `zedc proof update|check|inspect` flags in `O(n)` time.
@@ -441,5 +450,5 @@ parse_tooling_subcommand(name: Utf8String, rest: [Utf8String]) -> #ok(ToolingCom
   "mcp" -> parse_proto_or_info("mcp", rest),
   "kernel" -> parse_proto_or_info("kernel", rest),
   "info" -> parse_proto_or_info("info", rest),
-  _ -> #err("unknown tooling subcommand `" ++ name ++ "`"),
+  _ -> parse_review_tooling_subcommand(name, rest),
 };

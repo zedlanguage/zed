@@ -1,0 +1,417 @@
+//! Bounded iterative pure AST probe evaluator shared by `driver.watch_probe` and `driver.lsp_session.watch`.
+//!
+//! Mirrors: crates/zed-driver/src/watch_probe.rs
+
+import driver.agent_handles.{unwrap_annotated};
+
+import driver.live_eval.interp_cast_str.{LiveAtomVal, LiveVal};
+
+import driver.watch_probe_fmt.{
+  apply_probe_binary,
+  apply_probe_unary,
+  decode_probe_str_lit,
+  parse_probe_int_lit,
+};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_item.{DeclFunction};
+
+import syntax.ast.expr.{ExprCall};
+
+import syntax.ast.expr_ops.{BinOp, UnaryOp};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Explicit continuation frame for the iterative pure AST probe evaluator.
+///
+/// ## Variants
+/// - `#efEval`: Evaluate `(expr, env)` and push its value onto the value stack.
+/// - `#efUnary`: Pop 1 value and apply `UnaryOp`.
+/// - `#efBinRhs`: Evaluate `rhs` under `env`, then apply `BinOp`.
+/// - `#efBinApply`: Pop `(rhs, lhs)` and apply `BinOp`.
+/// - `#efIfBranch`: Pop condition bool and schedule `then_branch` or `else_branch`.
+/// - `#efCollectTuple`: Pop `n` values into `#vTuple`.
+/// - `#efBlockStmts`: Execute remaining block statements starting at index `idx` then optional `tail`.
+/// - `#efBindLocal`: Pop value, bind local name in env, and resume `#efBlockStmts`.
+/// - `#efCallApply`: Pop `n` evaluated arguments and invoke pure top-level function `DeclFunction`.
+local type EvalFrame = #efEval(ExprId, Map(Utf8String, LiveVal))
+  | #efUnary(UnaryOp)
+  | #efBinRhs(BinOp, ExprId, Map(Utf8String, LiveVal))
+  | #efBinApply(BinOp)
+  | #efIfBranch(ExprId, ExprId | #none, Map(Utf8String, LiveVal))
+  | #efCollectTuple(int)
+  | #efBlockStmts([StmtId], int, ExprId | #none, Map(Utf8String, LiveVal))
+  | #efBindLocal(Utf8String, [StmtId], int, ExprId | #none, Map(Utf8String, LiveVal))
+  | #efCallApply(DeclFunction, int);
+
+/// Indexes top-level `#function` declarations by name for `O(1)` lookup during pure probe evaluation.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [top_decls]: Top-level declaration IDs.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// Map from function name to `DeclFunction`.
+local index_top_funcs(arena: AstArena, top_decls: [DeclId], interner: StringInterner) -> Map(
+  Utf8String,
+  DeclFunction,
+) = loop i {
+  initial .m: Map(Utf8String, DeclFunction) = Map();
+  while i < top_decls.len;
+  did = top_decls[i] else #outOfBounds -> -1;
+  inner = unwrap_annotated(arena, did);
+  m' = match arena_decl(arena, inner) {
+    #function(f) -> m.set(interner_resolve_or_empty(interner, f.name), f),
+    _ -> m,
+  };
+}.m;
+
+/// Pops [n] elements from [vals] in original left-to-right order.
+///
+/// ## Params
+/// - [vals]: Evaluator value stack.
+/// - [n]: Argument count.
+///
+/// ## Returns
+/// `(remaining_stack, popped_in_order)`.
+local pop_n_vals(vals: [LiveVal], n: int) -> ([LiveVal], [LiveVal]) {
+  rev_st = loop i {
+    initial .st = vals;
+    initial .rev: [LiveVal] = [];
+    while i < n;
+    popped = st.pop();
+    (rest, v) = match popped { #empty -> ([], #vUnit), p -> p };
+    st' = rest;
+    rev' = rev.push(v);
+  };
+  ordered = loop {
+    initial idx = rev_st.rev.len - 1;
+    initial .out: [LiveVal] = [];
+    while idx >= 0;
+    out' = out.push(rev_st.rev[idx] else #outOfBounds -> #vUnit);
+    idx' = idx - 1;
+  }.out;
+  (rev_st.st, ordered)
+}
+
+/// Schedules a sequence of expressions [items] left-to-right onto [frames].
+///
+/// ## Params
+/// - [items]: Expression handles.
+/// - [env]: Active variable environment.
+/// - [frames]: Continuation stack with collector frame on top.
+/// - [vals]: Value stack.
+///
+/// ## Returns
+/// `#ok((frames, vals))`.
+local push_seq_eval(
+  items: [ExprId],
+  env: Map(Utf8String, LiveVal),
+  frames: [EvalFrame],
+  vals: [LiveVal],
+) -> #ok(([EvalFrame], [LiveVal])) | #err(Utf8String) {
+  next_f = loop {
+    initial idx = items.len - 1;
+    initial .fs = frames;
+    while idx >= 0;
+    fs' = fs.push(#efEval(items[idx] else #outOfBounds -> -1, env));
+    idx' = idx - 1;
+  }.fs;
+  #ok((next_f, vals))
+}
+
+/// Expands one `#efEval(eid, env)` step onto `(frames, vals)`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [funcs]: Indexed top-level pure functions.
+/// - [interner]: Symbol interner.
+/// - [eid]: Expression to evaluate.
+/// - [env]: Active variable environment.
+/// - [frames]: Remaining continuation frames.
+/// - [vals]: Value stack.
+///
+/// ## Returns
+/// `#ok((frames, vals))` or `#err(Utf8String)`.
+local step_eval_expr(
+  arena: AstArena,
+  funcs: Map(Utf8String, DeclFunction),
+  interner: StringInterner,
+  eid: ExprId,
+  env: Map(Utf8String, LiveVal),
+  frames: [EvalFrame],
+  vals: [LiveVal],
+) -> #ok(([EvalFrame], [LiveVal])) | #err(Utf8String) = match arena_expr(arena, eid) {
+  #none -> #err("missing AST expression"),
+  #int(sym) -> match parse_probe_int_lit(interner_resolve_or_empty(interner, sym)) {
+    #err(e) -> #err(e),
+    #ok(n) -> #ok((frames, vals.push(#vInt(n)))),
+  },
+  #bool(b) -> #ok((frames, vals.push(#vBool(b)))),
+  #string(sym) -> {
+    decoded = decode_probe_str_lit(interner_resolve_or_empty(interner, sym));
+    #ok((frames, vals.push(#vStr(decoded))))
+  },
+  #atom(sym) -> #ok((frames, vals.push(#vAtom(LiveAtomVal(name: sym, payload: []))))),
+  #name(sym) -> {
+    nm = interner_resolve_or_empty(interner, sym);
+    match env.get(nm) {
+      #notFound -> #err("unbound identifier `" ++ nm ++ "`"),
+      v -> #ok((frames, vals.push(v))),
+    }
+  },
+  #unary(u) -> #ok((frames.push(#efUnary(u.op)).push(#efEval(u.operand, env)), vals)),
+  #binary(b) -> #ok((frames.push(#efBinRhs(b.op, b.rhs, env)).push(#efEval(b.lhs, env)), vals)),
+  #if(ix) -> {
+    f1 = frames.push(#efIfBranch(ix.then_branch, ix.else_branch, env)).push(#efEval(ix.cond, env));
+    #ok((f1, vals))
+  },
+  #tuple(items) -> push_seq_eval(items, env, frames.push(#efCollectTuple(items.len)), vals),
+  #array(items) -> push_seq_eval(items, env, frames.push(#efCollectTuple(items.len)), vals),
+  #block(blk) -> #ok((frames.push(#efBlockStmts(blk.stmts, 0, blk.tail, env)), vals)),
+  #call(c) -> step_eval_call(arena, funcs, interner, c, env, frames, vals),
+  #annotated(an) -> #ok((frames.push(#efEval(an.expr, env)), vals)),
+  _ -> #err("unsupported expression in pure probe evaluator"),
+};
+
+/// Schedules a pure top-level function call [c] onto [frames].
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [funcs]: Top-level function table.
+/// - [interner]: Symbol interner.
+/// - [c]: Call expression payload.
+/// - [env]: Active environment.
+/// - [frames]: Continuation stack.
+/// - [vals]: Value stack.
+///
+/// ## Returns
+/// `#ok((frames, vals))` or `#err(Utf8String)`.
+local step_eval_call(
+  arena: AstArena,
+  funcs: Map(Utf8String, DeclFunction),
+  interner: StringInterner,
+  c: ExprCall,
+  env: Map(Utf8String, LiveVal),
+  frames: [EvalFrame],
+  vals: [LiveVal],
+) -> #ok(([EvalFrame], [LiveVal])) | #err(Utf8String) = match arena_expr(arena, c.callee) {
+  #name(sym) -> {
+    fname = interner_resolve_or_empty(interner, sym);
+    match funcs.get(fname) {
+      #notFound -> #err("unknown pure function `" ++ fname ++ "`"),
+      fn_decl -> if fn_decl.params.len != c.args.len {
+        #err("arity mismatch calling `" ++ fname ++ "`")
+      } else {
+        arg_res = loop i {
+          initial .eids: [ExprId] = [];
+          initial .err: Utf8String | #none = #none;
+          while i < c.args.len && err is #none;
+          match c.args[i] {
+            #outOfBounds -> {
+              err' = "missing call argument";
+            },
+            arg -> match arg.value {
+              #none -> {
+                err' = "punned call argument unsupported in pure probe";
+              },
+              v_eid -> {
+                eids' = eids.push(v_eid);
+              },
+            },
+          };
+        };
+        match arg_res.err {
+          #none -> push_seq_eval(arg_res.eids, env, frames.push(#efCallApply(fn_decl, c.args.len)), vals),
+          e -> #err(e),
+        }
+      },
+    }
+  },
+  _ -> #err("callee must be a direct top-level function name"),
+};
+
+/// Advances one block-statement sequence frame (`#efBlockStmts`).
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [interner]: Symbol interner.
+/// - [stmts]: Block statement IDs.
+/// - [idx]: Current statement index.
+/// - [tail]: Optional tail expression.
+/// - [env]: Active environment.
+/// - [frames]: Remaining continuation stack.
+/// - [vals]: Value stack.
+///
+/// ## Returns
+/// `#ok((frames, vals))` or `#err(Utf8String)`.
+local step_block_stmts(
+  arena: AstArena,
+  interner: StringInterner,
+  stmts: [StmtId],
+  idx: int,
+  tail: ExprId | #none,
+  env: Map(Utf8String, LiveVal),
+  frames: [EvalFrame],
+  vals: [LiveVal],
+) -> #ok(([EvalFrame], [LiveVal])) | #err(Utf8String) = if idx >= stmts.len {
+  match tail { #none -> #ok((frames, vals.push(#vUnit))), te -> #ok((frames.push(#efEval(te, env)), vals)) }
+} else {
+  sid = stmts[idx] else #outOfBounds -> -1;
+  match arena_stmt(arena, sid) {
+    #bind(b) -> if b.targets.len == 1 {
+      nm = match b.targets[0] {
+        #outOfBounds -> "_",
+        #name(sym) -> interner_resolve_or_empty(interner, sym),
+        #wild -> "_",
+      };
+      nxt_f = frames.push(#efBindLocal(nm, stmts, idx + 1, tail, env)).push(#efEval(b.value, env));
+      #ok((nxt_f, vals))
+    } else { #err("multi-target bind unsupported in pure probe") },
+    #push(_) -> #err("#capDenied: port push rejected in pure probe"),
+    _ -> #err("unsupported statement in pure probe"),
+  }
+};
+
+/// Dispatches one popped [EvalFrame] in the iterative pure AST evaluator.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [funcs]: Top-level function table.
+/// - [interner]: Symbol interner.
+/// - [frame]: Popped frame.
+/// - [rest]: Remaining frames.
+/// - [vals]: Value stack.
+///
+/// ## Returns
+/// `#ok((frames, vals))` or `#err(Utf8String)`.
+local dispatch_eval_frame(
+  arena: AstArena,
+  funcs: Map(Utf8String, DeclFunction),
+  interner: StringInterner,
+  frame: EvalFrame,
+  rest: [EvalFrame],
+  vals: [LiveVal],
+) -> #ok(([EvalFrame], [LiveVal])) | #err(Utf8String) = match frame {
+  #efEval(eid, env) -> step_eval_expr(arena, funcs, interner, eid, env, rest, vals),
+  #efUnary(op) -> match vals.pop() {
+    #empty -> #err("evaluator stack underflow"),
+    (vrest, v) -> match apply_probe_unary(op, v) {
+      #err(e) -> #err(e),
+      #ok(res) -> #ok((rest, vrest.push(res))),
+    },
+  },
+  #efBinRhs(op, rhs, env) -> #ok((rest.push(#efBinApply(op)).push(#efEval(rhs, env)), vals)),
+  #efBinApply(op) -> match vals.pop() {
+    #empty -> #err("evaluator stack underflow"),
+    (v1, rhs) -> match v1.pop() {
+      #empty -> #err("evaluator stack underflow"),
+      (v2, lhs) -> match apply_probe_binary(op, lhs, rhs) {
+        #err(e) -> #err(e),
+        #ok(res) -> #ok((rest, v2.push(res))),
+      },
+    },
+  },
+  #efIfBranch(th, el, env) -> match vals.pop() {
+    #empty -> #err("evaluator stack underflow"),
+    (vrest, cond) -> match cond {
+      #vBool(true) -> #ok((rest.push(#efEval(th, env)), vrest)),
+      #vBool(false) -> match el {
+        #none -> #ok((rest, vrest.push(#vUnit))),
+        eb -> #ok((rest.push(#efEval(eb, env)), vrest)),
+      },
+      _ -> #err("`if` condition must be bool"),
+    },
+  },
+  #efCollectTuple(n) -> {
+    (vrest, elems) = pop_n_vals(vals, n);
+    #ok((rest, vrest.push(#vTuple(elems))))
+  },
+  #efBlockStmts(stmts, idx, tail, env) -> step_block_stmts(
+    arena,
+    interner,
+    stmts,
+    idx,
+    tail,
+    env,
+    rest,
+    vals,
+  ),
+  #efBindLocal(nm, stmts, next_idx, tail, env) -> match vals.pop() {
+    #empty -> #err("evaluator stack underflow"),
+    (vrest, v) -> {
+      env1 = if nm == "_" then env else env.set(nm, v);
+      #ok((rest.push(#efBlockStmts(stmts, next_idx, tail, env1)), vrest))
+    },
+  },
+  #efCallApply(fn_decl, argc) -> {
+    (vrest, argv) = pop_n_vals(vals, argc);
+    fenv = loop i {
+      initial .m: Map(Utf8String, LiveVal) = Map();
+      while i < fn_decl.params.len && i < argv.len;
+      m' = match fn_decl.params[i] {
+        #outOfBounds -> m,
+        p -> m.set(interner_resolve_or_empty(interner, p.name), argv[i] else #outOfBounds -> #vUnit),
+      };
+    }.m;
+    #ok((rest.push(#efEval(fn_decl.body, fenv)), vrest))
+  },
+};
+
+/// Evaluates pure probe expression [root] iteratively against top-level functions in [top_decls], bounded by
+/// [max_steps].
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [top_decls]: Top-level declaration IDs in scope.
+/// - [root]: Probe expression handle.
+/// - [interner]: Symbol interner.
+/// - [max_steps]: Maximum evaluation steps (`> 0`).
+///
+/// ## Returns
+/// `#ok(LiveVal)` or `#err(Utf8String)`.
+eval_pure_ast_expr(
+  arena: AstArena,
+  top_decls: [DeclId],
+  root: ExprId,
+  interner: StringInterner,
+  max_steps: int,
+) -> #ok(LiveVal) | #err(Utf8String) {
+  funcs = index_top_funcs(arena, top_decls, interner);
+  st = loop {
+    initial frames: [EvalFrame] = [#efEval(root, Map())];
+    initial .vals: [LiveVal] = [];
+    initial steps = 0;
+    initial .err: Utf8String | #none = #none;
+    while frames.len > 0 && err is #none;
+    if steps >= max_steps {
+      err' = "pure probe step limit exceeded";
+    } else {
+      steps' = steps + 1;
+      popped = frames.pop();
+      match popped {
+        #empty -> {
+          frames' = [];
+        },
+        (rest, fr) -> match dispatch_eval_frame(arena, funcs, interner, fr, rest, vals) {
+          #err(e) -> {
+            err' = e;
+          },
+          #ok(pair) -> {
+            (nf, nv) = pair;
+            frames' = nf;
+            vals' = nv;
+          },
+        },
+      };
+    };
+  };
+  match st.err {
+    #none -> match st.vals.pop() { #empty -> #err("empty probe result"), (_, v) -> #ok(v) },
+    e -> #err(e),
+  }
+}

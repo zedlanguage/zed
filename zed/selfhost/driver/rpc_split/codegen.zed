@@ -209,10 +209,9 @@ local render_one_server_route(r: CompiledRouteCodec) -> Utf8String {
     ++ "\" { \"#rpcSchemaMismatch\" } else if cap != \""
     ++ rcap
     ++ "\" { \"#rpcCapabilityDenied\" } else if nonce <= 0 || nonce <= last_nonce "
-    ++ "{ \"#rpcReplayDetected\" } else { clean = server_sanitize_"
+    ++ "{ \"#rpcReplayDetected\" } else { match server_sanitize_"
     ++ id
-    ++ "(payload); if clean == \"#rpcUntrustedPayload\" { \"#rpcUntrustedPayload\" } "
-    ++ "else { server_handle_"
+    ++ "(payload) { \"#rpcUntrustedPayload\" -> \"#rpcUntrustedPayload\", clean -> server_handle_"
     ++ id
     ++ "(clean) } };\n";
   l1 ++ l2 ++ l3
@@ -288,13 +287,13 @@ local render_server_dispatch_zed(
   disp_body ++ " else { \"#rpcUnknownRoute\" };\n"
 }
 
-/// Emits deterministic [ClientStubArtifact] and [ServerDispatchArtifact] for a certified split plan.
+/// Emits deterministic `ClientStubArtifact` and `ServerDispatchArtifact` for a certified split plan.
 ///
 /// ## Params
 /// - [service_name]: Logical service identifier.
 /// - [routes]: Sorted compiled route codecs.
-/// - [wire_schema_digest]: Global pinned [RpcWireSchemaDigest].
-/// - [handshake_digest]: Cut handshake [Digest].
+/// - [wire_schema_digest]: Global pinned `RpcWireSchemaDigest`.
+/// - [handshake_digest]: Cut handshake `Digest`.
 /// - [client_caps]: Validated client capabilities.
 /// - [server_caps]: Validated server capabilities.
 /// - [store_pins]: Validated server store pins.
@@ -353,7 +352,7 @@ emit_corpus_30_monolithic_zed() -> Utf8String = "lookup_price(item: Utf8String) 
 /// Emits the compilable auto-split Corpus `#30` Zed program pinned to `plan.wire_schema_digest`.
 ///
 /// ## Params
-/// - [plan]: Certified [RpcSplitPlan].
+/// - [plan]: Certified `RpcSplitPlan`.
 ///
 /// ## Returns
 /// Compilable Zed program string with schema digest pin embedded.

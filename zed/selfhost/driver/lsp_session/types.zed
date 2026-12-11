@@ -1,0 +1,450 @@
+//! Configuration, prelinked host image, relocation types, reports, and fail-closed errors for
+//! `driver.lsp_session`.
+//!
+//! Mirrors: crates/zed-driver/src/lsp_session/types.rs
+
+import driver.live_eval.cap as exec_cap;
+
+import driver.live_eval.types.{LiveTableStats};
+
+import driver.live_patch.types.{ChangeCheckpoint, LivePatchCap, LivePatchError};
+
+import driver.middle_end.{MiddleEndLevel};
+
+import driver.s1_core.text.{dec_str};
+
+import driver.s2_core.types.{DriverError, driver_error_display};
+
+import hash.digest.{Digest};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+/// Canonical 20-symbol `libzed_rt` prelinked host runtime manifest (`0` compiler symbols).
+///
+/// Mirrors `lsp_session::types::HOST_RT_MANIFEST`.
+///
+/// ## Returns
+/// Ordered list of 20 runtime symbol names.
+host_rt_manifest() -> [Utf8String] = [
+  "zed_rt_inc_rc",
+  "zed_rt_dec_rc",
+  "zed_rt_promote_rc_atomic",
+  "zed_rt_inc_rc_atomic",
+  "zed_rt_dec_rc_atomic",
+  "zed_rt_stack_enter",
+  "zed_rt_stack_leave",
+  "zed_rt_fuel_enter",
+  "zed_rt_fuel_exit",
+  "zed_rt_str_new",
+  "zed_rt_str_concat",
+  "zed_rt_closure_fn_ptr",
+  "zed_rt_closure_capture",
+  "zed_rt_port_stdout_write",
+  "zed_rt_port_stderr_write",
+  "zed_rt_port_stdin_read_line",
+  "zed_rt_port_clock_monotonic_ns",
+  "zed_rt_par_bool_run",
+  "zed_rt_par_bool_combine_full_scan",
+  "zed_rt_ctx_is_cancelled",
+];
+
+/// Relocatable atom section kind inside a `PatchableUnitImage`.
+///
+/// Mirrors `lsp_session::unit_image::AtomKind`.
+///
+/// ## Variants
+/// - `#code`: Executable machine-code function atom.
+/// - `#rodata`: Read-only static data / LUT atom.
+/// - `#data`: Writable data atom.
+type AtomKind = #code | #rodata | #data;
+
+/// Relocation encoding kind supported by Fast Dev Link.
+///
+/// Mirrors `lsp_session::unit_image::RelocKind`.
+///
+/// ## Variants
+/// - `#x86Pc32`: x86-64 signed 32-bit PC-relative displacement (4 bytes).
+/// - `#x86Abs64`: x86-64 absolute 64-bit pointer (8 bytes).
+/// - `#armCall26`: AArch64 26-bit aligned branch displacement (4 bytes).
+/// - `#pltStub`: Prelinked PLT jump-table slot displacement (4 bytes).
+type RelocKind = #x86Pc32 | #x86Abs64 | #armCall26 | #pltStub;
+
+/// Byte width written by patching relocation encoding [kind].
+///
+/// Mirrors `RelocKind::patch_width`.
+///
+/// ## Params
+/// - [kind]: Relocation encoding kind.
+///
+/// ## Returns
+/// Patch width in bytes (`4` or `8`).
+reloc_kind_patch_width(kind: RelocKind) -> int = match kind {
+  #x86Pc32 -> 4,
+  #armCall26 -> 4,
+  #pltStub -> 4,
+  #x86Abs64 -> 8,
+};
+
+/// Returns the debug name of [kind] matching Rust `Debug for RelocKind`.
+///
+/// ## Params
+/// - [kind]: Relocation encoding kind.
+///
+/// ## Returns
+/// Variant name string.
+reloc_kind_name(kind: RelocKind) -> Utf8String = match kind {
+  #x86Pc32 -> "X86Pc32",
+  #x86Abs64 -> "X86Abs64",
+  #armCall26 -> "ArmCall26",
+  #pltStub -> "PltStub",
+};
+
+/// Target resolved by one [UnitReloc].
+///
+/// Mirrors `lsp_session::unit_image::RelocTarget`.
+///
+/// ## Variants
+/// - `#localAtom`: Another atom inside the same `PatchableUnitImage`.
+/// - `#hostRtSym`: Prelinked `libzed_rt` host symbol index (`0..20`).
+type RelocTarget = #localAtom(int) | #hostRtSym(int);
+
+/// Single relocation site inside a `UnitAtom`.
+///
+/// Mirrors `lsp_session::unit_image::UnitReloc`.
+///
+/// ## Fields
+/// - [offset]: Byte offset inside the owning atom.
+/// - [kind]: Encoding kind (`#x86Pc32`, `#x86Abs64`, `#armCall26`, `#pltStub`).
+/// - [target]: Local atom or prelinked host runtime target.
+/// - [addend]: Signed relocation addend.
+struct UnitReloc { offset: int, kind: RelocKind, target: RelocTarget, addend: int }
+
+/// Deterministic report from `unit_image_hot_patch_atom`.
+///
+/// Mirrors `lsp_session::unit_image::UnitPatchResult`.
+///
+/// ## Fields
+/// - [atom_index]: Patched atom index.
+/// - [new_epoch]: New per-atom patch epoch.
+/// - [patched_relocs]: Relocations re-resolved during this patch (`O(k)`).
+/// - [lld_invocations]: Number of LLD invocations performed (guaranteed `0`).
+/// - [patch_digest]: Canonical BLAKE3 digest of the patched atom + resolved relocations.
+struct UnitPatchResult {
+  atom_index: int,
+  new_epoch: int,
+  patched_relocs: int,
+  lld_invocations: int,
+  patch_digest: Digest,
+}
+
+/// Prelinked host base image anchored to `libzed_rt` (`compiler_sym_count == 0`).
+///
+/// Mirrors `lsp_session::types::PrelinkedHostImage`.
+///
+/// ## Fields
+/// - [base_addr]: Virtual base address of the prelinked runtime jump table.
+/// - [code_region_size]: Reserved executable code region size in bytes.
+/// - [data_region_size]: Reserved read-write data region size in bytes.
+/// - [rt_sym_count]: Number of runtime symbols exported by the host base image.
+/// - [compiler_sym_count]: Must always remain `0` (zero compiler symbols linked into dev host).
+struct PrelinkedHostImage {
+  base_addr: int,
+  code_region_size: int,
+  data_region_size: int,
+  rt_sym_count: int,
+  compiler_sym_count: int,
+}
+
+/// Constructs the default [PrelinkedHostImage] (`base_addr = 0x0040_0000`, `20` runtime symbols).
+///
+/// Mirrors `Default for PrelinkedHostImage`.
+///
+/// ## Returns
+/// Default [PrelinkedHostImage].
+prelinked_host_image_default() -> PrelinkedHostImage = PrelinkedHostImage(
+  base_addr: 4194304,
+  code_region_size: 16777216,
+  data_region_size: 4194304,
+  rt_sym_count: host_rt_manifest().len,
+  compiler_sym_count: 0,
+);
+
+/// Resolves host runtime symbol [sym_id] in [host] to its prelinked address in `O(1)`.
+///
+/// Mirrors `PrelinkedHostImage::rt_sym_addr`.
+///
+/// ## Params
+/// - [host]: Prelinked host base image.
+/// - [sym_id]: Zero-based runtime symbol index.
+///
+/// ## Returns
+/// Prelinked virtual address or `#none`.
+host_rt_sym_addr(host: PrelinkedHostImage, sym_id: int) -> int | #none = if sym_id < 0
+  || sym_id >= host.rt_sym_count { #none } else { host.base_addr + sym_id * 64 };
+
+/// Payload for `#slotOverflow` in [UnitImageError].
+///
+/// ## Fields
+/// - [name]: Overflowing atom name.
+/// - [size]: New code byte size.
+/// - [capacity]: Reserved slot capacity.
+struct SlotOverflowInfo { name: Utf8String, size: int, capacity: int }
+
+/// Payload for `#relocOutOfBounds` in [UnitImageError].
+///
+/// ## Fields
+/// - [offset]: Relocation byte offset.
+/// - [width]: Patch byte width.
+/// - [size]: Current atom byte size.
+struct RelocOobInfo { offset: int, width: int, size: int }
+
+/// Payload for `#relocRangeOverflow` in [UnitImageError].
+///
+/// ## Fields
+/// - [kind]: Encoding kind.
+/// - [disp]: Computed signed displacement.
+struct RelocRangeInfo { kind: RelocKind, disp: int }
+
+/// Fail-closed validation and hot-patch errors for `PatchableUnitImage`.
+///
+/// Mirrors `lsp_session::types::UnitImageError`.
+///
+/// ## Variants
+/// - `#compilerSymbolLeak`: Prelinked host image reported non-zero compiler symbols.
+/// - `#invalidHostImage`: Prelinked host geometry or manifest is invalid.
+/// - `#unknownAtom`: Referenced atom name does not exist in this unit image.
+/// - `#slotOverflow`: Hot-patched code size exceeded the atom's reserved capacity ([SlotOverflowInfo]).
+/// - `#relocOutOfBounds`: Relocation offset+width fell outside the atom's size ([RelocOobInfo]).
+/// - `#invalidRelocTarget`: Relocation referenced an unknown local atom or host runtime symbol.
+/// - `#relocRangeOverflow`: Signed displacement exceeded target ISA range/alignment ([RelocRangeInfo]).
+type UnitImageError = #compilerSymbolLeak(int)
+  | #invalidHostImage
+  | #unknownAtom(Utf8String)
+  | #slotOverflow(SlotOverflowInfo)
+  | #relocOutOfBounds(RelocOobInfo)
+  | #invalidRelocTarget(RelocTarget)
+  | #relocRangeOverflow(RelocRangeInfo);
+
+/// Validates that [host] carries zero compiler symbols and valid geometry.
+///
+/// Mirrors `PrelinkedHostImage::validate`.
+///
+/// ## Params
+/// - [host]: Host image to validate.
+///
+/// ## Returns
+/// `#ok` or `#err(UnitImageError)`.
+host_image_validate(host: PrelinkedHostImage) -> #ok | #err(UnitImageError) = if host.compiler_sym_count
+  != 0 { #err(#compilerSymbolLeak(host.compiler_sym_count)) } else if host.code_region_size < 4096
+  || host.rt_sym_count == 0 { #err(#invalidHostImage) } else { #ok };
+
+/// Formats a [UnitImageError] matching Rust `Display for UnitImageError`.
+///
+/// ## Params
+/// - [err]: Unit image error.
+///
+/// ## Returns
+/// Human-readable error message.
+unit_image_error_display(err: UnitImageError) -> Utf8String = match err {
+  #compilerSymbolLeak(c) -> "prelinked host image leaked " ++ dec_str(c) ++ " compiler symbol(s)",
+  #invalidHostImage -> "invalid prelinked host base image",
+  #unknownAtom(name) -> "unknown unit image atom `" ++ name ++ "`",
+  #slotOverflow(s) -> "atom `"
+    ++ s.name
+    ++ "` patch size "
+    ++ dec_str(s.size)
+    ++ " exceeds reserved capacity "
+    ++ dec_str(s.capacity),
+  #relocOutOfBounds(r) -> "relocation offset "
+    ++ dec_str(r.offset)
+    ++ "+"
+    ++ dec_str(r.width)
+    ++ " out of bounds for atom size "
+    ++ dec_str(r.size),
+  #invalidRelocTarget(t) -> match t {
+    #localAtom(i) -> "invalid relocation target LocalAtom(" ++ dec_str(i) ++ ")",
+    #hostRtSym(i) -> "invalid relocation target HostRtSym(" ++ dec_str(i) ++ ")",
+  },
+  #relocRangeOverflow(r) -> "relocation displacement "
+    ++ dec_str(r.disp)
+    ++ " out of range for "
+    ++ reloc_kind_name(r.kind),
+};
+
+/// Configuration for `LspWorkspaceSession`.
+///
+/// Mirrors `lsp_session::types::LspSessionConfig`.
+///
+/// ## Fields
+/// - [syntax_mode]: Active surface syntax mode (`#legacy` or `#dotAssign`).
+/// - [middle_end]: Middle-end level used during incremental workspace checking.
+/// - [live_patch_cap]: Optional capability granting `LivePatchEngine` diff & reconciliation patching.
+/// - [live_eval_cap]: Optional capability granting executable W^X `LiveCodeTable` hot-swapping.
+/// - [live_table_config]: Table configuration for the executable W^X `LiveCodeTable`.
+struct LspSessionConfig {
+  syntax_mode: SyntaxMode,
+  middle_end: MiddleEndLevel,
+  live_patch_cap: LivePatchCap | #none,
+  live_eval_cap: exec_cap.LivePatchCap | #none,
+  live_table_config: exec_cap.LiveTableConfig,
+}
+
+/// Constructs default [LspSessionConfig] (`#legacy`, `#meDebug`, no live capabilities granted).
+///
+/// Mirrors `Default for LspSessionConfig`.
+///
+/// ## Returns
+/// Default [LspSessionConfig].
+lsp_session_config_default() -> LspSessionConfig = LspSessionConfig(
+  syntax_mode: #legacy,
+  middle_end: #meDebug,
+  live_patch_cap: #none,
+  live_eval_cap: #none,
+  live_table_config: exec_cap.live_table_config_default(),
+);
+
+/// Which incremental early-cutoff tier governed an edit in `LspWorkspaceSession`.
+///
+/// Mirrors `lsp_session::types::EditCutoffKind`.
+///
+/// ## Variants
+/// - `#initialOpen`: Initial unit open & compile.
+/// - `#sourceIdentical`: Identical source digest: `0` units recompiled, `0` LLD invocations.
+/// - `#interfaceEarlyCutoff`: Exported interface fingerprint unchanged: only edited unit recompiled.
+/// - `#dirtyConePropagated`: Exported interface changed: reverse-dependency dirty cone recompiled.
+type EditCutoffKind = #initialOpen | #sourceIdentical | #interfaceEarlyCutoff | #dirtyConePropagated;
+
+/// Deterministic report produced by `lsp_session_open_unit` or `lsp_session_apply_unit_edit`.
+///
+/// Mirrors `lsp_session::types::LspEditReport`.
+///
+/// ## Fields
+/// - [uri]: Edited unit URI.
+/// - [epoch]: Monotonic workspace epoch after this edit.
+/// - [cutoff]: Early-cutoff vs dirty-cone propagation outcome.
+/// - [units_recompiled]: Number of units actually recompiled.
+/// - [downstream_recompiled]: URIs of downstream units recompiled via dirty-cone propagation.
+/// - [error_count]: Number of error diagnostics on the edited unit.
+/// - [warning_count]: Number of warning diagnostics on the edited unit.
+/// - [unit_patch]: Single-atom hot-patch result when an in-place unit-image patch succeeded.
+/// - [lld_invocations]: LLD invocations triggered by this edit (strictly `0`).
+/// - [interface_fingerprint]: Updated alpha-normalized interface fingerprint of the edited unit.
+struct LspEditReport {
+  uri: Utf8String,
+  epoch: int,
+  cutoff: EditCutoffKind,
+  units_recompiled: int,
+  downstream_recompiled: [Utf8String],
+  error_count: int,
+  warning_count: int,
+  unit_patch: UnitPatchResult | #none,
+  lld_invocations: int,
+  interface_fingerprint: Utf8String,
+}
+
+/// Deterministic report produced by `lsp_session_live_patch_function`.
+///
+/// Mirrors `lsp_session::types::LiveFunctionPatchReport`.
+///
+/// ## Fields
+/// - [uri]: Unit URI containing the hot-patched function.
+/// - [fn_name]: Patched function symbol name.
+/// - [checkpoint]: Reactive diff checkpoint (`#alphaCutoff`, `#bodyOnlyCutoff`, `#interfaceDirtyCone`).
+/// - [recompiled_count]: Number of functions recompiled in `LivePatchEngine`.
+/// - [exec_version]: Active W^X slot version in executable `LiveCodeTable`.
+/// - [exec_tier]: Active execution tier (`#interpretedZir` or `#nativeCodePage`).
+/// - [reclaimed_code_pages]: Superseded W^X code pages reclaimed immediately on epoch drain.
+/// - [retired_code_pages]: Remaining retired W^X code pages awaiting drain (`0` when unpinned).
+/// - [lld_invocations]: LLD invocations performed (guaranteed `0`).
+/// - [unit_patch]: Optional `PatchableUnitImage` hot-patch summary.
+struct LiveFunctionPatchReport {
+  uri: Utf8String,
+  fn_name: Utf8String,
+  checkpoint: ChangeCheckpoint,
+  recompiled_count: int,
+  exec_version: int,
+  exec_tier: exec_cap.ExecutionTier,
+  reclaimed_code_pages: int,
+  retired_code_pages: int,
+  lld_invocations: int,
+  unit_patch: UnitPatchResult | #none,
+}
+
+/// Aggregate live-evolution status returned by `zed/liveStatus`.
+///
+/// Mirrors `lsp_session::types::LspLiveStatus`.
+///
+/// ## Fields
+/// - [open_units]: Total open units tracked by the incremental session.
+/// - [epoch]: Current workspace epoch.
+/// - [live_patch_enabled]: Whether live W^X hot-patching capabilities are active.
+/// - [total_lld_invocations]: Total LLD invocations performed across the session (`0`).
+/// - [exec_stats]: Executable W^X table statistics.
+/// - [engine_slots]: Tracked slot count in `LivePatchEngine`.
+/// - [engine_retired_pages]: Active retired code pages in `LivePatchEngine`.
+struct LspLiveStatus {
+  open_units: int,
+  epoch: int,
+  live_patch_enabled: bool,
+  total_lld_invocations: int,
+  exec_stats: LiveTableStats,
+  engine_slots: int,
+  engine_retired_pages: int,
+}
+
+/// Fail-closed errors returned by `LspWorkspaceSession`.
+///
+/// Mirrors `lsp_session::types::LspSessionError`.
+///
+/// ## Variants
+/// - `#unknownUri`: Requested URI is not currently open in this workspace session.
+/// - `#capabilityDenied`: Live patching or invocation lacked required capability authority.
+/// - `#unknownLiveFunction`: Requested function does not exist in the executable W^X table.
+/// - `#driver`: Underlying compiler [DriverError].
+/// - `#unitImage`: Patchable unit image [UnitImageError].
+/// - `#livePatch`: `LivePatchEngine` [LivePatchError].
+/// - `#liveEval`: Executable W^X `LiveCodeTable` error.
+type LspSessionError = #unknownUri(Utf8String)
+  | #capabilityDenied(Utf8String)
+  | #unknownLiveFunction(Utf8String)
+  | #driver(DriverError)
+  | #unitImage(UnitImageError)
+  | #livePatch(LivePatchError)
+  | #liveEval(exec_cap.LiveEvalError);
+
+/// Formats a [LivePatchError] into a concise string.
+///
+/// ## Params
+/// - [err]: Live patch error.
+///
+/// ## Returns
+/// Error text.
+local live_patch_error_brief(err: LivePatchError) -> Utf8String = match err {
+  #lpCapabilityDenied(m) -> "capability denied: " ++ m,
+  #lpInvalidZir(n, r) -> "invalid ZIR for `" ++ n ++ "`: " ++ r,
+  #lpDuplicateSlot(n) -> "duplicate live function slot `" ++ n ++ "`",
+  #lpUnknownSlot(id) -> "unknown live function slot " ++ dec_str(id),
+  #lpFunctionRemoved(id) -> "live function slot " ++ dec_str(id) ++ " removed",
+  #lpIncompatibleMigration(f, r) -> "incompatible migration `" ++ f ++ "`: " ++ r,
+  #lpHeapError(m) -> "heap error: " ++ m,
+  #lpCompileError(m) -> "compile error: " ++ m,
+  #lpNoWaveCheckpoint(e) -> "missing wave checkpoint for epoch " ++ dec_str(e),
+  #lpIntegrityViolation(m) -> "integrity violation: " ++ m,
+};
+
+/// Formats an [LspSessionError] matching Rust `Display for LspSessionError`.
+///
+/// ## Params
+/// - [err]: LSP session error.
+///
+/// ## Returns
+/// Human-readable error message.
+lsp_session_error_display(err: LspSessionError) -> Utf8String = match err {
+  #unknownUri(uri) -> "unknown LSP document uri `" ++ uri ++ "`",
+  #capabilityDenied(reason) -> "live patch capability denied: " ++ reason,
+  #unknownLiveFunction(name) -> "live function `" ++ name ++ "` is not registered",
+  #driver(e) -> "compiler driver error: " ++ driver_error_display(e),
+  #unitImage(e) -> "unit image error: " ++ unit_image_error_display(e),
+  #livePatch(e) -> "live patch engine error: " ++ live_patch_error_brief(e),
+  #liveEval(e) -> "live eval W^X error: " ++ exec_cap.live_eval_error_atom(e),
+};

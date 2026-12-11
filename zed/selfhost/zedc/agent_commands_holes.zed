@@ -1,0 +1,366 @@
+//! Typed `?` expression and type-annotation hole discovery and rendering for `zedc query --holes`.
+//!
+//! Mirrors: crates/zedc/src/agent_commands.rs (`--holes` dispatch) and `zed_driver::agent_query_holes`.
+
+import diag.text_util.{diag_int_dec};
+
+import hash.hasher.{hasher_hash_str};
+
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+
+import span.types.{file_id_new};
+
+import syntax.ast.{
+  AstArena,
+  arena_decl,
+  arena_decl_span,
+  arena_expr,
+  arena_expr_count,
+  arena_expr_span,
+  arena_ty,
+  arena_type_count,
+  arena_type_span,
+};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.format.text_util.{join_balanced};
+
+import syntax.parser.{parse_module_with_mode};
+
+import zedc.core.json_writer.{
+  JsonWriter,
+  jw_begin_field_arr,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+};
+
+import zedc.core.text.{str_join};
+
+import zedc.doc_commands.{unwrap_annotated_id};
+
+/// One candidate replacement binding for a typed `?` hole.
+///
+/// Mirrors `HoleCandidate`.
+///
+/// ## Fields
+/// - [name]: Candidate binding name.
+/// - [ty]: Candidate type text.
+/// - [replacement]: Replacement expression snippet.
+struct HoleCandidate { name: Utf8String, ty: Utf8String, replacement: Utf8String }
+
+/// One suggested repair edit for a typed `?` hole.
+///
+/// Mirrors `HoleRepair`.
+///
+/// ## Fields
+/// - [description]: Repair description.
+/// - [replacement]: Replacement text.
+/// - [safety]: Safety tier label.
+/// - [span_start]: Byte start offset.
+/// - [span_end]: Byte end offset.
+struct HoleRepair {
+  description: Utf8String,
+  replacement: Utf8String,
+  safety: Utf8String,
+  span_start: int,
+  span_end: int,
+}
+
+/// One typed `?` expression or type-annotation hole entry for `zedc query --holes`.
+///
+/// Mirrors `HoleQueryEntry`.
+///
+/// ## Fields
+/// - [file]: Source file path label.
+/// - [line]: 1-based line number.
+/// - [col]: 1-based column number.
+/// - [span_start]: Start byte offset.
+/// - [span_end]: End byte offset.
+/// - [kind]: `"expr"` or `"type"`.
+/// - [enclosing]: Enclosing declaration name (`""` at top level).
+/// - [expected_type]: Expected type text.
+/// - [candidates]: Matching local candidates.
+/// - [repairs]: Suggested repairs.
+struct TypedHoleEntry {
+  file: Utf8String,
+  line: int,
+  col: int,
+  span_start: int,
+  span_end: int,
+  kind: Utf8String,
+  enclosing: Utf8String,
+  expected_type: Utf8String,
+  candidates: [HoleCandidate] = [],
+  repairs: [HoleRepair] = [],
+}
+
+/// Output payload for `zedc query --holes`.
+///
+/// Mirrors `TypedHolesOutput`.
+///
+/// ## Fields
+/// - [file]: File path label.
+/// - [unit_hash]: Source BLAKE3 hex digest.
+/// - [holes]: Ordered [TypedHoleEntry] list.
+struct TypedHolesOutput { file: Utf8String, unit_hash: Utf8String, holes: [TypedHoleEntry] }
+
+/// Computes 1-based `(line, col)` for byte offset [offset] inside [source].
+local line_col_of(source: Utf8String, offset: int) -> (int, int) {
+  bs = source.bytes();
+  lim = min(max(offset, 0), bs.len);
+  st = loop i {
+    initial .line = 1;
+    initial .col = 1;
+    while i < lim;
+    if (bs[i] else #outOfBounds -> 0) == 10 {
+      line' = line + 1;
+      col' = 1;
+    } else {
+      col' = col + 1;
+    };
+  };
+  (st.line, st.col)
+}
+
+/// Finds the enclosing top-level declaration name containing [pos], or `""`.
+local find_enclosing_decl(decls: [(int, int, Utf8String)], pos: int) -> Utf8String {
+  loop i {
+    initial .hit = "";
+    while i < decls.len && hit == "";
+    hit' = match decls[i] {
+      #outOfBounds -> "",
+      d -> {
+        (lo, hi, nm) = d;
+        if pos >= lo && pos < hi then nm else ""
+      },
+    };
+  }.hit
+}
+
+/// Collects `(start, end, name)` ranges for all top-level declarations in [top_decls].
+local collect_decl_ranges(ast: AstArena, top_decls: [DeclId], it: StringInterner) -> [(
+  int,
+  int,
+  Utf8String,
+)] {
+  loop i {
+    initial .acc: [(int, int, Utf8String)] = [];
+    while i < top_decls.len;
+    raw = top_decls[i] else #outOfBounds -> -1;
+    acc' = match arena_decl_span(ast, raw) {
+      #none -> acc,
+      sp -> {
+        id = unwrap_annotated_id(ast, raw);
+        nm = match arena_decl(ast, id) {
+          #function(f) -> interner_resolve_or_empty(it, f.name),
+          #method(m) -> interner_resolve_or_empty(it, m.receiver)
+            ++ "."
+            ++ interner_resolve_or_empty(it, m.name),
+          #struct(s) -> interner_resolve_or_empty(it, s.name),
+          #typeAlias(t) -> interner_resolve_or_empty(it, t.name),
+          _ -> "",
+        };
+        acc.push((sp.start.raw, sp.end.raw, nm))
+      },
+    };
+  }.acc
+}
+
+/// Scans [source] under [mode] and reports all `?` expression and type-annotation holes.
+///
+/// Mirrors `query_typed_holes_file` purely over in-memory source.
+///
+/// ## Params
+/// - [file]: Source file path label.
+/// - [source]: Canonical `.zed` source text.
+/// - [mode]: Active `SyntaxMode`.
+///
+/// ## Returns
+/// Deterministic [TypedHolesOutput].
+query_typed_holes_pure(file: Utf8String, source: Utf8String, mode: SyntaxMode) -> TypedHolesOutput {
+  uhash = hasher_hash_str(#source, source).to_hex;
+  (it, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
+  ast = parsed.arena;
+  decls = collect_decl_ranges(ast, parsed.top_decls, it);
+  ec = arena_expr_count(ast);
+  h_expr = loop raw {
+    initial .out: [TypedHoleEntry] = [];
+    while raw < ec;
+    out' = match arena_expr(ast, raw) {
+      #hole -> match arena_expr_span(ast, raw) {
+        #none -> out,
+        sp -> {
+          (line, col) = line_col_of(source, sp.start.raw);
+          enc = find_enclosing_decl(decls, sp.start.raw);
+          out.push(
+            TypedHoleEntry(
+              file:,
+              line:,
+              col:,
+              span_start: sp.start.raw,
+              span_end: sp.end.raw,
+              kind: "expr",
+              enclosing: enc,
+              expected_type: "_",
+            ),
+          )
+        },
+      },
+      _ -> out,
+    };
+  }.out;
+  tc = arena_type_count(ast);
+  holes = loop raw {
+    initial .out = h_expr;
+    while raw < tc;
+    out' = match arena_ty(ast, raw) {
+      #hole -> match arena_type_span(ast, raw) {
+        #none -> out,
+        sp -> {
+          (line, col) = line_col_of(source, sp.start.raw);
+          enc = find_enclosing_decl(decls, sp.start.raw);
+          out.push(
+            TypedHoleEntry(
+              file:,
+              line:,
+              col:,
+              span_start: sp.start.raw,
+              span_end: sp.end.raw,
+              kind: "type",
+              enclosing: enc,
+              expected_type: "Type",
+            ),
+          )
+        },
+      },
+      _ -> out,
+    };
+  }.out;
+  TypedHolesOutput(file:, unit_hash: uhash, holes:)
+}
+
+/// Writes one [TypedHoleEntry] JSON object into [w].
+local write_hole_json(w: JsonWriter, h: TypedHoleEntry) -> JsonWriter {
+  a0 = jw_field_int(jw_field_str(jw_begin_obj(w), "file", h.file), "line", h.line);
+  a1 = jw_field_int(jw_field_int(a0, "col", h.col), "span_start", h.span_start);
+  a2 = jw_field_str(jw_field_int(a1, "span_end", h.span_end), "kind", h.kind);
+  a3 = jw_field_str(jw_field_str(a2, "enclosing", h.enclosing), "expected_type", h.expected_type);
+  a4 = jw_begin_field_arr(a3, "candidates");
+  a5 = loop ci {
+    initial .cw = a4;
+    while ci < h.candidates.len;
+    cw' = match h.candidates[ci] {
+      #outOfBounds -> cw,
+      c -> {
+        c0 = jw_field_str(jw_field_str(jw_begin_obj(cw), "name", c.name), "ty", c.ty);
+        jw_end_obj(jw_field_str(c0, "replacement", c.replacement))
+      },
+    };
+  }.cw;
+  a6 = jw_begin_field_arr(jw_end_arr(a5), "repairs");
+  a7 = loop ri {
+    initial .rw = a6;
+    while ri < h.repairs.len;
+    rw' = match h.repairs[ri] {
+      #outOfBounds -> rw,
+      r -> {
+        r0 = jw_field_str(jw_begin_obj(rw), "description", r.description);
+        r1 = jw_field_str(jw_field_str(r0, "replacement", r.replacement), "safety", r.safety);
+        jw_end_obj(jw_field_int(jw_field_int(r1, "span_start", r.span_start), "span_end", r.span_end))
+      },
+    };
+  }.rw;
+  jw_end_obj(jw_end_arr(a7))
+}
+
+/// Renders [out] as deterministic RFC 8259 JSON.
+///
+/// ## Params
+/// - [out]: Computed [TypedHolesOutput].
+///
+/// ## Returns
+/// JSON string.
+render_typed_holes_json(out: TypedHolesOutput) -> Utf8String {
+  w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "file", out.file), "unit_hash", out.unit_hash);
+  w1 = jw_begin_field_arr(w0, "holes");
+  w2 = loop i {
+    initial .w = w1;
+    while i < out.holes.len;
+    w' = match out.holes[i] { #outOfBounds -> w, h -> write_hole_json(w, h) };
+  }.w;
+  jw_finish(jw_end_obj(jw_end_arr(w2)))
+}
+
+/// Renders [out] as concise human-readable plain text.
+///
+/// ## Params
+/// - [out]: Computed [TypedHolesOutput].
+///
+/// ## Returns
+/// Plain text string.
+render_typed_holes_plain(out: TypedHolesOutput) -> Utf8String {
+  head = "holes: " ++ diag_int_dec(out.holes.len) ++ " (" ++ out.file ++ ")\n";
+  parts = loop i {
+    initial .acc: [Utf8String] = [head];
+    while i < out.holes.len;
+    acc' = match out.holes[i] {
+      #outOfBounds -> acc,
+      h -> {
+        enc = if h.enclosing == "" then "<top>" else h.enclosing;
+        l0 = "  "
+          ++ h.file
+          ++ ":"
+          ++ diag_int_dec(h.line)
+          ++ ":"
+          ++ diag_int_dec(h.col)
+          ++ " ["
+          ++ h.kind
+          ++ "] in `"
+          ++ enc
+          ++ "`: expected `"
+          ++ h.expected_type
+          ++ "`\n";
+        p1 = acc.push(l0);
+        p2 = if h.candidates.len > 0 {
+          cnames = loop ci {
+            initial .cs: [Utf8String] = [];
+            while ci < h.candidates.len;
+            cs' = match h.candidates[ci] { #outOfBounds -> cs, c -> cs.push(c.name ++ ": " ++ c.ty) };
+          }.cs;
+          p1.push("    candidates: " ++ str_join(cnames, ", ") ++ "\n")
+        } else { p1 };
+        if h.repairs.len > 0 {
+          reps = loop ri {
+            initial .rs: [Utf8String] = [];
+            while ri < h.repairs.len;
+            rs' = match h.repairs[ri] { #outOfBounds -> rs, r -> rs.push(r.replacement) };
+          }.rs;
+          p2.push("    repairs: " ++ str_join(reps, " | ") ++ "\n")
+        } else { p2 }
+      },
+    };
+  }.acc;
+  join_balanced(parts)
+}
+
+/// Renders [out] as RFC 8259 JSON or concise human-readable plain text.
+///
+/// Mirrors `render_typed_holes` byte-for-byte.
+///
+/// ## Params
+/// - [out]: Computed [TypedHolesOutput].
+/// - [json]: Emit JSON when `true`.
+///
+/// ## Returns
+/// Formatted string.
+render_typed_holes_pure(out: TypedHolesOutput, json: bool) -> Utf8String = if json {
+  render_typed_holes_json(out)
+} else { render_typed_holes_plain(out) };

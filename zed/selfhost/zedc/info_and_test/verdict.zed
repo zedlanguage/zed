@@ -1,8 +1,9 @@
-//! Content-addressed α-invariant test verdict keys and checksummed pass records for `zedc test` / `zedc doc`.
+//! Content-addressed alpha-invariant test and mutant verdict keys and checksummed pass records for
+//! `zedc test` / `zedc doc`.
 //!
 //! Mirrors: crates/zedc/src/info_and_test/verdict.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
-import hash.digest.{Digest};
+import hash.digest.{Digest, digest_cmp, digest_zero};
 
 import hash.hasher.{hasher_new};
 
@@ -22,9 +23,7 @@ import zir.hash.{alpha_hash_funcs, alpha_hash_module};
 
 import zir.ir.{ZirModule};
 
-/// Cache control options shared by `zedc test` and `zedc doc`.
-///
-/// Mirrors `CacheOptions`.
+/// Cache control options shared by `zedc test` and `zedc doc` (`CacheOptions`).
 ///
 /// ## Fields
 /// - [no_cache]: Re-execute pure cases and refresh saved verdicts when `true`.
@@ -32,14 +31,9 @@ import zir.ir.{ZirModule};
 struct CacheOptions { no_cache: bool, cache_dir: Utf8String | #none }
 
 /// Returns default [CacheOptions] (`no_cache = false`, `cache_dir = #none`).
-///
-/// ## Returns
-/// Default [CacheOptions].
 cache_options_default() -> CacheOptions = CacheOptions(no_cache: false, cache_dir: #none);
 
-/// In-memory model of the persistent content-addressed verdict cache.
-///
-/// Mirrors `verdict::Cache`.
+/// In-memory model of the persistent content-addressed verdict cache (`verdict::Cache`).
 ///
 /// ## Fields
 /// - [records]: Map from 64-character key hex to serialized JSON verdict record.
@@ -47,17 +41,9 @@ cache_options_default() -> CacheOptions = CacheOptions(no_cache: false, cache_di
 struct VerdictCache { records: Map(Utf8String, Utf8String), bypass: bool }
 
 /// Creates an empty [VerdictCache] honoring [opts].
-///
-/// ## Params
-/// - [opts]: Cache options.
-///
-/// ## Returns
-/// Empty [VerdictCache].
 verdict_cache_new(opts: CacheOptions) -> VerdictCache = VerdictCache(records: Map(), bypass: opts.no_cache);
 
 /// Computes the framed `Domain::Cert` BLAKE3 checksum for `(key_hex, actual, expected)`.
-///
-/// Mirrors `verdict::checksum_for` bit-for-bit.
 ///
 /// ## Params
 /// - [key_hex]: 64-char hex verdict key.
@@ -72,8 +58,6 @@ verdict_checksum_for(key_hex: Utf8String, actual: Utf8String, expected: Utf8Stri
 }
 
 /// Encodes a checksummed 4-tuple verdict record JSON array `[key, actual, expected, checksum]`.
-///
-/// Mirrors the payload written by `Cache::write`.
 ///
 /// ## Params
 /// - [key_hex]: 64-char hex verdict key.
@@ -90,8 +74,6 @@ verdict_encode_record(key_hex: Utf8String, actual: Utf8String, expected: Utf8Str
 }
 
 /// Decodes and cryptographically verifies a JSON verdict record for [key_hex].
-///
-/// Mirrors `Cache::read` validation.
 ///
 /// ## Params
 /// - [key_hex]: Expected 64-char hex verdict key.
@@ -117,9 +99,8 @@ verdict_decode_and_verify(key_hex: Utf8String, payload: Utf8String) -> (Utf8Stri
               #none -> #none,
               b -> match c0 {
                 #none -> #none,
-                chk -> {
-                  ok = saved == key_hex && chk == verdict_checksum_for(key_hex, a, b);
-                  if ok then (a, b) else #none
+                chk -> if saved == key_hex && chk == verdict_checksum_for(key_hex, a, b) { (a, b) } else {
+                  #none
                 },
               },
             },
@@ -130,13 +111,11 @@ verdict_decode_and_verify(key_hex: Utf8String, payload: Utf8String) -> (Utf8Stri
   }
 }
 
-/// Reads and verifies a verdict entry for [key] from [cache].
-///
-/// Mirrors `Cache::read`.
+/// Reads and verifies a verdict entry for [key] from [cache] (`Cache::read`).
 ///
 /// ## Params
 /// - [cache]: Active verdict cache.
-/// - [key]: Content-addressed digest key.
+/// - [key]: Content-addressed `Digest` key.
 ///
 /// ## Returns
 /// `(actual, expected)` on verified hit, else `#none`.
@@ -147,13 +126,11 @@ verdict_cache_read(cache: VerdictCache, key: Digest) -> (Utf8String, Utf8String)
   }
 }
 
-/// Inserts a checksummed verdict entry for [key] into [cache].
-///
-/// Mirrors `Cache::write`.
+/// Inserts a checksummed verdict entry for [key] into [cache] (`Cache::write`).
 ///
 /// ## Params
 /// - [cache]: Active verdict cache.
-/// - [key]: Content-addressed digest key.
+/// - [key]: Content-addressed `Digest` key.
 /// - [actual]: Recorded actual output.
 /// - [expected]: Recorded expected output.
 ///
@@ -170,21 +147,153 @@ verdict_cache_write(
   cache with { records = cache.records.set(kh, payload) }
 }
 
-/// Per-unit α-invariant ZIR key table used to key pure test rows and property trials.
+/// Persisted outcome of evaluating one boundary mutant against a pure test suite (`MutantVerdict`).
 ///
-/// Mirrors `UnitKeys`.
+/// ## Variants
+/// - `#killed`: At least one selected test row or property failed on the mutant.
+/// - `#survived`: All selected test rows and properties passed on the mutant.
+/// - `#skipped`: The mutant failed front-end checking or type-checking and was skipped.
+type MutantVerdict = #killed | #survived | #skipped;
+
+/// Encodes [v] as its canonical persisted verdict tag (`"killed"`, `"survived"`, or `"skipped"`).
+mutant_verdict_as_tag(v: MutantVerdict) -> Utf8String = match v {
+  #killed -> "killed",
+  #survived -> "survived",
+  #skipped -> "skipped",
+};
+
+/// Decodes persisted verdict tag [raw] into [MutantVerdict], or `#none`.
+mutant_verdict_from_tag(raw: Utf8String) -> MutantVerdict | #none = match raw {
+  "killed" -> #killed,
+  "survived" -> #survived,
+  "skipped" -> #skipped,
+  _ -> #none,
+};
+
+/// One surviving boundary mutant descriptor `(rule, offset, replacement)`.
 ///
 /// ## Fields
-/// - [module_digest]: Domain-separated unit key digest.
-/// - [pure]: Map from `SymId.raw` to per-function α-ZIR [Digest] for pure functions only.
+/// - [rule]: Mutation rule ID (`"H1"`, `"H7"`, or `"H10"`).
+/// - [offset]: Byte offset of the mutated operator token.
+/// - [replacement]: Replacement operator text.
+struct SurvivingSite { rule: Utf8String, offset: int, replacement: Utf8String }
+
+/// Summary counters produced by cached mutation testing (`zedc test --mutate`, `MutantSummary`).
+///
+/// ## Fields
+/// - [total]: Total candidate mutation sites.
+/// - [killed]: Killed mutants.
+/// - [survived]: Surviving mutants.
+/// - [skipped]: Uncheckable skipped mutants.
+/// - [cached_hits]: Mutant verdict cache hits.
+/// - [jit_compiles]: Cold JIT compilations performed.
+/// - [surviving_sites]: Surviving site descriptors.
+struct MutantSummary {
+  total: int = 0,
+  killed: int = 0,
+  survived: int = 0,
+  skipped: int = 0,
+  cached_hits: int = 0,
+  jit_compiles: int = 0,
+  surviving_sites: [SurvivingSite] = [],
+}
+
+/// Returns an empty zeroed [MutantSummary].
+mutant_summary_default() -> MutantSummary = MutantSummary();
+
+/// Increments the matching verdict counter on [sum] for [verdict] (`MutantSummary::record`).
+mutant_summary_record(sum: MutantSummary, verdict: MutantVerdict) -> MutantSummary = match verdict {
+  #killed -> sum with { killed = sum.killed + 1 },
+  #survived -> sum with { survived = sum.survived + 1 },
+  #skipped -> sum with { skipped = sum.skipped + 1 },
+};
+
+/// Computes the domain-separated alpha-invariant cache key for one compiled mutant (`mutant_verdict_key`).
+///
+/// ## Params
+/// - [mutant_zir_alpha_hash]: Mutated module alpha-ZIR `Digest`.
+/// - [test_suite_alpha_hash]: Selected pure test suite `Digest`.
+/// - [mode]: Active `SyntaxMode`.
+/// - [stack_limit]: Recursion stack limit.
+/// - [seed]: Property test seed.
+/// - [trials]: Property test trial count.
+///
+/// ## Returns
+/// 32-byte `Digest` cache key.
+mutant_verdict_key(
+  mutant_zir_alpha_hash: Digest,
+  test_suite_alpha_hash: Digest,
+  mode: SyntaxMode,
+  stack_limit: int,
+  seed: int,
+  trials: int,
+) -> Digest {
+  h0 = hasher_new(#cert).write_str("zedc.mutate.verdict.v1").write_str(zedc_version());
+  h1 = h0.write_digest(mutant_zir_alpha_hash).write_digest(test_suite_alpha_hash);
+  h1.write_bool(mode == #dotAssign).write_u32(stack_limit).write_u64(seed).write_u64(trials).finish
+}
+
+/// Reads a cached [MutantVerdict] from [mem] or persistent [cache] (`Cache::read_mutant`).
+///
+/// ## Params
+/// - [cache]: Active [VerdictCache].
+/// - [key]: Mutant verdict `Digest` key.
+/// - [mem]: In-memory per-run cache keyed by `key.to_hex`.
+///
+/// ## Returns
+/// `(verdict_or_none, updated_mem)`.
+verdict_cache_read_mutant(cache: VerdictCache, key: Digest, mem: Map(Utf8String, MutantVerdict)) -> (
+  MutantVerdict | #none,
+  Map(Utf8String, MutantVerdict),
+) {
+  if cache.bypass { (#none, mem) } else {
+    kh = key.to_hex;
+    match mem.get(kh) {
+      #notFound -> match verdict_cache_read(cache, key) {
+        #none -> (#none, mem),
+        pair -> {
+          (tag, _) = pair;
+          match mutant_verdict_from_tag(tag) { #none -> (#none, mem), v -> (v, mem.set(kh, v)) }
+        },
+      },
+      v -> (v, mem),
+    }
+  }
+}
+
+/// Writes a [MutantVerdict] into both persistent [cache] and in-memory [mem] (`Cache::write_mutant`).
+///
+/// ## Params
+/// - [cache]: Active [VerdictCache].
+/// - [key]: Mutant verdict `Digest` key.
+/// - [verdict]: Computed [MutantVerdict].
+/// - [detail]: Rule tag detail string.
+/// - [mem]: In-memory per-run cache.
+///
+/// ## Returns
+/// `(updated_cache, updated_mem)`.
+verdict_cache_write_mutant(
+  cache: VerdictCache,
+  key: Digest,
+  verdict: MutantVerdict,
+  detail: Utf8String,
+  mem: Map(Utf8String, MutantVerdict),
+) -> (VerdictCache, Map(Utf8String, MutantVerdict)) {
+  c2 = verdict_cache_write(cache, key, mutant_verdict_as_tag(verdict), detail);
+  (c2, mem.set(key.to_hex, verdict))
+}
+
+/// Per-unit alpha-invariant ZIR key table used to key pure test rows and property trials (`UnitKeys`).
+///
+/// ## Fields
+/// - [module_digest]: Domain-separated unit key `Digest`.
+/// - [pure]: Map from `SymId.raw` to per-function alpha-ZIR `Digest` for pure functions only.
 struct UnitKeys { module_digest: Digest, pure: Map(int, Digest) }
 
 /// Builds a [UnitKeys] index directly from [mod_alpha], [mode], [stack_limit], and [pure_entries].
 ///
-/// Mirrors `UnitKeys::new` digest framing bit-for-bit.
-///
 /// ## Params
-/// - [mod_alpha]: Module α-ZIR digest.
+/// - [mod_alpha]: Module alpha-ZIR `Digest`.
 /// - [mode]: Active syntax polarity.
 /// - [stack_limit]: Configured stack limit.
 /// - [pure_entries]: `(SymId, func_alpha_digest)` pairs for pure functions.
@@ -213,10 +322,10 @@ unit_keys_build(
   UnitKeys(module_digest: h1.finish, pure: pure_map)
 }
 
-/// Builds a [UnitKeys] index directly from a ZIR [module] and pure `(SymId, FuncId)` mappings.
+/// Builds a [UnitKeys] index directly from a ZIR module [m] and pure `(SymId, FuncId)` mappings.
 ///
 /// ## Params
-/// - [m]: Elaborated ZIR module.
+/// - [m]: Elaborated `ZirModule`.
 /// - [it]: Symbol interner.
 /// - [mode]: Syntax mode.
 /// - [stack_limit]: Stack limit.
@@ -253,10 +362,8 @@ unit_keys_from_zir(
   }
 }
 
-/// Computes the deterministic verdict cache digest for `(tag, names, salt)`, returning `#none` if any
+/// Computes the deterministic verdict cache `Digest` for `(tag, names, salt)`, returning `#none` if any
 /// referenced symbol is impure (not present in `keys.pure`).
-///
-/// Mirrors `UnitKeys::key` bit-for-bit.
 ///
 /// ## Params
 /// - [keys]: Prebuilt [UnitKeys].
@@ -265,7 +372,7 @@ unit_keys_from_zir(
 /// - [salt]: Additional `u64` salt words (e.g. `[seed, trials]`).
 ///
 /// ## Returns
-/// 32-byte [Digest], or `#none` when uncacheable.
+/// 32-byte `Digest`, or `#none` when uncacheable.
 unit_keys_compute(keys: UnitKeys, tag: Utf8String, names: [SymId], salt: [int]) -> Digest | #none {
   h0 = hasher_new(#cert).write_digest(keys.module_digest).write_str(tag);
   s1 = loop i {
@@ -291,6 +398,92 @@ unit_keys_compute(keys: UnitKeys, tag: Utf8String, names: [SymId], salt: [int]) 
       initial .h = s1.h;
       while j < salt.len;
       h' = h.write_u64(salt[j] else #outOfBounds -> 0);
+    }.h;
+    h_end.finish
+  }
+}
+
+/// Sorts an array of `Digest` values in ascending byte order via `O(n log n)` iterative merge sort.
+local sort_digests(xs: [Digest]) -> [Digest] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    z = digest_zero();
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [Digest] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        out' = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> z);
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> z);
+            i' = i + 1;
+          } else {
+            ai = cur[i] else #outOfBounds -> z;
+            bj = cur[j] else #outOfBounds -> z;
+            if digest_cmp(ai, bj) > 0 {
+              acc' = acc.push(bj);
+              j' = j + 1;
+            } else {
+              acc' = acc.push(ai);
+              i' = i + 1;
+            };
+          };
+        }.acc;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Computes a deterministic alpha-invariant `Digest` over selected pure test symbols.
+///
+/// ## Params
+/// - [keys]: Prebuilt [UnitKeys].
+/// - [names]: Selected test wrapper and property symbols.
+///
+/// ## Returns
+/// 32-byte `Digest`, or `#none` when any selected test is impure or missing.
+unit_keys_suite_alpha_hash(keys: UnitKeys, names: [SymId]) -> Digest | #none {
+  s1 = loop i {
+    initial .ds: [Digest] = [];
+    initial .ok = true;
+    while i < names.len && ok;
+    match names[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      sym -> match keys.pure.get(sym.raw) {
+        #notFound -> {
+          ok' = false;
+        },
+        dig -> {
+          ds' = ds.push(dig);
+        },
+      },
+    };
+  };
+  if !s1.ok { #none } else {
+    sorted = sort_digests(s1.ds);
+    h0 = hasher_new(#cert).write_str("zedc.mutate.suite.v1").write_u64(sorted.len);
+    z = digest_zero();
+    h_end = loop i {
+      initial .h = h0;
+      while i < sorted.len;
+      h' = h.write_digest(sorted[i] else #outOfBounds -> z);
     }.h;
     h_end.finish
   }

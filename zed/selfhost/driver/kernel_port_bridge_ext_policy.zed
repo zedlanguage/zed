@@ -1,0 +1,294 @@
+//! Resilience policy (`timeout`, `retry`, `hedge`, `breaker`, `rate`, `bound`) dispatch for
+//! `KernelRtPortBridge` (`R5-01a/resilience`).
+//!
+//! Mirrors: crates/zed-driver/src/kernel_port_bridge_ext.rs (`dispatch_policy_sync`).
+
+import driver.kernel_port_bridge_state.{
+  KernelRtPortBridge,
+  SyncStepRes,
+  bridge_arg_bool,
+  bridge_arg_i64,
+  bridge_arg_u64,
+  bridge_check_limits,
+  bridge_map_policy_err,
+  bridge_u64_val,
+  sync_admit_fail,
+  sync_arg_fail,
+};
+
+import driver.kernel_port_bridge_tables.{
+  rt_policy_bound_pop,
+  rt_policy_bound_push,
+  rt_policy_breaker_call,
+  rt_policy_check_timeout,
+  rt_policy_new_bound,
+  rt_policy_new_breaker,
+  rt_policy_new_rate,
+  rt_policy_rate_allow,
+  rt_policy_run_hedge,
+  rt_policy_run_retry,
+};
+
+import kernel.value_types.{ValArena, ValId, val_atom, val_i64, val_tuple};
+
+import rt.port_policy.{PolicyErr};
+
+import zir.port_ops.{
+  op_policy_bound_new,
+  op_policy_bound_pop,
+  op_policy_bound_push,
+  op_policy_breaker_call,
+  op_policy_breaker_new,
+  op_policy_hedge,
+  op_policy_rate_allow,
+  op_policy_rate_new,
+  op_policy_retry,
+  op_policy_timeout,
+};
+
+/// Wraps a `PolicyErr` into a handled `SyncStepRes`.
+local pol_fail(br: KernelRtPortBridge, va: ValArena, err: PolicyErr) -> SyncStepRes {
+  (va1, ev) = bridge_map_policy_err(br, va, err);
+  #syncHandled(br, va1, ev)
+}
+
+/// Dispatches `OP_POLICY_TIMEOUT` (`70`) and `OP_POLICY_RETRY` (`71`).
+local dispatch_timeout_retry(
+  br: KernelRtPortBridge,
+  va: ValArena,
+  op: int,
+  args: [ValId],
+) -> SyncStepRes = if op == op_policy_timeout() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_i64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(budget) -> match bridge_arg_i64(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(elapsed) -> match rt_policy_check_timeout(budget, elapsed) {
+          #err(e) -> pol_fail(b1, va1, e),
+          #ok -> {
+            (va2, okv) = val_atom(va1, b1.atoms.ok);
+            #syncHandled(b1, va2, okv)
+          },
+        },
+      },
+    },
+  }
+} else if op == op_policy_retry() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_i64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(mr) -> match bridge_arg_i64(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(bd) -> match bridge_arg_i64(b1, va1, args, 2) {
+          #err(p) -> sync_arg_fail(b1, p),
+          #ok(fc) -> match bridge_arg_bool(b1, va1, args, 3) {
+            #err(p) -> sync_arg_fail(b1, p),
+            #ok(idem) -> match rt_policy_run_retry(mr, bd, fc, idem) {
+              #err(e) -> pol_fail(b1, va1, e),
+              #ok((att, back)) -> {
+                (va2, v0) = val_i64(va1, att);
+                (va3, v1) = bridge_u64_val(b1, va2, back);
+                (va4, tv) = val_tuple(va3, [v0, v1]);
+                #syncHandled(b1, va4, tv)
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Dispatches `OP_POLICY_HEDGE` (`72`).
+local dispatch_hedge(br: KernelRtPortBridge, va: ValArena, op: int, args: [ValId]) -> SyncStepRes = if op
+  == op_policy_hedge() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_i64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(ha) -> match bridge_arg_i64(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(p_ns) -> match bridge_arg_i64(b1, va1, args, 2) {
+          #err(p) -> sync_arg_fail(b1, p),
+          #ok(s_ns) -> match bridge_arg_bool(b1, va1, args, 3) {
+            #err(p) -> sync_arg_fail(b1, p),
+            #ok(idem) -> match rt_policy_run_hedge(ha, p_ns, s_ns, idem) {
+              #err(e) -> pol_fail(b1, va1, e),
+              #ok((w, el)) -> {
+                (va2, v0) = val_i64(va1, w);
+                (va3, v1) = bridge_u64_val(b1, va2, el);
+                (va4, tv) = val_tuple(va3, [v0, v1]);
+                #syncHandled(b1, va4, tv)
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Dispatches `OP_POLICY_BREAKER_NEW` (`73`) and `OP_POLICY_BREAKER_CALL` (`74`).
+local dispatch_breaker(br: KernelRtPortBridge, va: ValArena, op: int, args: [ValId]) -> SyncStepRes = if op
+  == op_policy_breaker_new() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_i64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(thr) -> match bridge_arg_i64(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(cd) -> match rt_policy_new_breaker(b1.policies, thr, cd) {
+          #err(e) -> pol_fail(b1, va1, e),
+          #ok((p1, id)) -> {
+            (va2, rv) = bridge_u64_val(b1, va1, id);
+            #syncHandled(b1 with { policies = p1 }, va2, rv)
+          },
+        },
+      },
+    },
+  }
+} else if op == op_policy_breaker_call() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(id) -> match bridge_arg_bool(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(ok) -> match bridge_arg_i64(b1, va1, args, 2) {
+          #err(p) -> sync_arg_fail(b1, p),
+          #ok(now) -> match rt_policy_breaker_call(b1.policies, id, ok, now) {
+            #err(e) -> pol_fail(b1, va1, e),
+            #ok((p1, pass)) -> {
+              sym = if pass then b1.atoms.ok else b1.atoms.io_error;
+              (va2, rv) = val_atom(va1, sym);
+              #syncHandled(b1 with { policies = p1 }, va2, rv)
+            },
+          },
+        },
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Dispatches `OP_POLICY_RATE_NEW` (`75`) and `OP_POLICY_RATE_ALLOW` (`76`).
+local dispatch_rate(br: KernelRtPortBridge, va: ValArena, op: int, args: [ValId]) -> SyncStepRes = if op
+  == op_policy_rate_new() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_i64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(burst) -> match bridge_arg_i64(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(per) -> match bridge_arg_i64(b1, va1, args, 2) {
+          #err(p) -> sync_arg_fail(b1, p),
+          #ok(st_ns) -> match rt_policy_new_rate(b1.policies, burst, per, st_ns) {
+            #err(e) -> pol_fail(b1, va1, e),
+            #ok((p1, id)) -> {
+              (va2, rv) = bridge_u64_val(b1, va1, id);
+              #syncHandled(b1 with { policies = p1 }, va2, rv)
+            },
+          },
+        },
+      },
+    },
+  }
+} else if op == op_policy_rate_allow() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(id) -> match bridge_arg_i64(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(now) -> match rt_policy_rate_allow(b1.policies, id, now) {
+          #err(e) -> pol_fail(b1, va1, e),
+          #ok(p1) -> {
+            (va2, okv) = val_atom(va1, b1.atoms.ok);
+            #syncHandled(b1 with { policies = p1 }, va2, okv)
+          },
+        },
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Dispatches `OP_POLICY_BOUND_NEW`, `OP_POLICY_BOUND_PUSH`, and `OP_POLICY_BOUND_POP` (`77..=79`).
+local dispatch_bound(br: KernelRtPortBridge, va: ValArena, op: int, args: [ValId]) -> SyncStepRes = if op
+  == op_policy_bound_new() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_i64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(cap) -> match bridge_arg_i64(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(mode) -> match rt_policy_new_bound(b1.policies, cap, mode) {
+          #err(e) -> pol_fail(b1, va1, e),
+          #ok((p1, id)) -> {
+            (va2, rv) = bridge_u64_val(b1, va1, id);
+            #syncHandled(b1 with { policies = p1 }, va2, rv)
+          },
+        },
+      },
+    },
+  }
+} else if op == op_policy_bound_push() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(id) -> match bridge_arg_i64(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(item) -> match rt_policy_bound_push(b1.policies, id, item) {
+          #err(e) -> pol_fail(b1, va1, e),
+          #ok((p1, out)) -> {
+            sym = match out {
+              #enqueued -> b1.atoms.ok,
+              #droppedOldest(_) -> b1.atoms.ok,
+              #full(_) -> b1.atoms.full,
+              #droppedNewest(_) -> b1.atoms.full,
+              #blocked(_) -> b1.atoms.full,
+            };
+            (va2, rv) = val_atom(va1, sym);
+            #syncHandled(b1 with { policies = p1 }, va2, rv)
+          },
+        },
+      },
+    },
+  }
+} else if op == op_policy_bound_pop() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(id) -> match rt_policy_bound_pop(b1.policies, id) {
+        #err(e) -> pol_fail(b1, va1, e),
+        #ok((p1, opt_v)) -> {
+          (va2, rv) = match opt_v { #none -> val_atom(va1, b1.atoms.empty), v -> val_i64(va1, v) };
+          #syncHandled(b1 with { policies = p1 }, va2, rv)
+        },
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Dispatches all 10 `OP_POLICY_*` sync operations (`70..=79`).
+dispatch_policy_sync_impl(
+  br: KernelRtPortBridge,
+  va: ValArena,
+  op: int,
+  args: [ValId],
+) -> SyncStepRes = match dispatch_timeout_retry(br, va, op, args) {
+  #syncUnhandled -> match dispatch_hedge(br, va, op, args) {
+    #syncUnhandled -> match dispatch_breaker(br, va, op, args) {
+      #syncUnhandled -> match dispatch_rate(br, va, op, args) {
+        #syncUnhandled -> dispatch_bound(br, va, op, args),
+        h -> h,
+      },
+      h -> h,
+    },
+    h -> h,
+  },
+  h -> h,
+};

@@ -67,7 +67,7 @@ struct SiblingPlanCtx {
   selected_map: Map((int, int), OrigDefSpan | #none),
 }
 
-/// Plans rename edits inside one sibling unit importing [target_dotted].
+/// Plans rename edits inside one sibling unit importing `target_dotted`.
 ///
 /// Mirrors `agent_edit_sib::plan_sibling_rename`.
 plan_sibling_rename(
@@ -87,7 +87,7 @@ plan_sibling_rename(
   }
 }
 
-/// Plans `--add-param` call-site default insertions inside one sibling unit importing [target_dotted].
+/// Plans `--add-param` call-site default insertions inside one sibling unit importing `target_dotted`.
 ///
 /// Mirrors `agent_edit_sib::plan_sibling_add_param`.
 plan_sibling_add_param(
@@ -146,7 +146,7 @@ local selected_matches_targets(sctx: SiblingPlanCtx, target_spans: [OrigDefSpan]
   }.hit,
 };
 
-/// Rewrites selective import list items matching [old_ident] for [target_dotted].
+/// Rewrites selective import list items matching [old_ident] for `target_dotted`.
 local collect_selective_import_renames(
   sctx: SiblingPlanCtx,
   target_dotted: Utf8String,

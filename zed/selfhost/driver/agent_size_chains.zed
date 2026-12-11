@@ -27,7 +27,7 @@ local max_verbatim_hops() -> int = 6;
 /// Shortest-path BFS metadata for one reachable function.
 local struct HopMeta { root: FuncId, root_kind: Utf8String, first_hop: int, parent: int, depth: int }
 
-/// Computes shortest BFS reachability chains from `entry` and exported functions to every reachable [FuncId]
+/// Computes shortest BFS reachability chains from `entry` and exported functions to every reachable `FuncId`
 /// in [module] in `O(V + E)` time and `O(V)` output size.
 ///
 /// Mirrors `agent_size_chains::compute_zir_retention_chains`.
@@ -280,7 +280,7 @@ local record_node_helper(
   _ -> (m, ks),
 };
 
-/// Maps a [PrimOp] to its runtime archive helper family name, or `#none`.
+/// Maps a `PrimOp` to its runtime archive helper family name, or `#none`.
 local prim_runtime_family(op: PrimOp) -> Utf8String | #none = match op {
   #arrayMake -> "zed_jit_array_new_owned",
   #arrayPush -> "zed_jit_array_new_owned",
@@ -315,7 +315,7 @@ local prim_runtime_family(op: PrimOp) -> Utf8String | #none = match op {
   _ -> #none,
 };
 
-/// Concise label for a [PrimOp] in retention chains.
+/// Concise label for a `PrimOp` in retention chains.
 local prim_op_label(op: PrimOp) -> Utf8String = match op {
   #arrayMake -> "ArrayMake",
   #arrayPush -> "ArrayPush",

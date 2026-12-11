@@ -1,27 +1,28 @@
-//! Type-directed value classification, bit-exact value comparison, and surface formatting helpers.
+//! Type-directed iterative value classification, exact-tag planning, bit-exact comparison, and surface
+//! formatting helpers.
 //!
-//! Mirrors: crates/zed-driver/src/value_codec_typed.rs 1-to-1 over live `types.arena_node` and
-//! `kernel.value_types`.
+//! Mirrors: crates/zed-driver/src/value_codec_typed.rs 1-to-1 over live `types.arena_node`,
+//! `kernel.value_types`, and `rt.heap_coll`.
 
-import driver.s2_core.text.{bytes_list_eq};
+import driver.s2_core.types.{DriverError};
 
-import intern.interner.{SymId};
+import driver.value_codec_typed_rt.{
+  decode_range_body_impl,
+  values_bit_identical_impl,
+  write_bytes_surface_impl,
+  write_interval_set_surface_impl,
+  write_range_surface_impl,
+};
 
-import kernel.value_types.{ClosedI64, FamilyEntry, IntRange, RecordEntry, ValArena, ValId, val_get};
+import kernel.value_ord_traits.{val_eq};
 
-import num.float.{canon_f64_to_bits};
+import kernel.value_types.{ClosedI64, FamilyEntry, IntRange, ValArena, ValId, val_get, val_is_atom};
 
-import num.int.{int_eq};
-
-import num.rat.{rat_eq};
-
-import resolve.deps.text.{int_to_str};
+import rt.heap_coll.{RangeBody};
 
 import types.arena_node.{TypeArena, TypeId, TypeNode, arena_get, record_type_field, type_id_eq};
 
-import zir.arr.{get_int};
-
-/// Sequence container classification derived from a static [TypeId].
+/// Sequence container classification derived from a static `TypeId`.
 ///
 /// ## Variants
 /// - [#seqArray(TypeId | #none)]: Unambiguously an array with optional unique element type.
@@ -29,7 +30,7 @@ import zir.arr.{get_int};
 /// - [#seqAmbiguous]: Mixed array/tuple, `Any`, or unknown.
 type SeqKind = #seqArray(TypeId | #none) | #seqTuple([TypeId | #none]) | #seqAmbiguous;
 
-/// Family container classification derived from a static [TypeId].
+/// Family container classification derived from a static `TypeId`.
 ///
 /// ## Variants
 /// - [#famSet(TypeId | #none)]: Unambiguously a `Set(T)`.
@@ -38,35 +39,24 @@ type SeqKind = #seqArray(TypeId | #none) | #seqTuple([TypeId | #none]) | #seqAmb
 type FamilyKind = #famSet(TypeId | #none) | #famMap(TypeId | #none, TypeId | #none) | #famAmbiguous;
 
 /// Optional-slot state for merging candidate element/field types across union arms.
-///
-/// ## Variants
-/// - [#msUnset]: No candidate seen yet.
-/// - [#msUnique(TypeId)]: Single unique type observed so far.
-/// - [#msConflict]: Two distinct types observed.
 local type MergeSlot = #msUnset | #msUnique(TypeId) | #msConflict;
 
 /// Merges [ty] into a [MergeSlot].
-///
-/// ## Params
-/// - [slot]: Current merge state.
-/// - [ty]: Observed type handle.
-///
-/// ## Returns
-/// Updated [MergeSlot].
 local merge_slot_ty(slot: MergeSlot, ty: TypeId) -> MergeSlot = match slot {
   #msUnset -> #msUnique(ty),
   #msUnique(prev) -> if type_id_eq(prev, ty) then #msUnique(prev) else #msConflict,
   #msConflict -> #msConflict,
 };
 
-/// Projects a [MergeSlot] to an optional unique [TypeId].
-///
-/// ## Params
-/// - [slot]: Final merge state.
-///
-/// ## Returns
-/// Unique [TypeId] or `#none`.
+/// Projects a [MergeSlot] to an optional unique `TypeId`.
 local merge_slot_finish(slot: MergeSlot) -> TypeId | #none = match slot { #msUnique(t) -> t, _ -> #none };
+
+/// Appends all union member `TypeId`s from [src] onto [dst] in amortized `O(src.len)` time.
+local push_all_type_ids(dst: [TypeId], src: [TypeId], fallback: TypeId) -> [TypeId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> fallback);
+}.out;
 
 /// Returns `true` when [node] is `Any` or an unexpanded boolean/mu-var connective.
 ///
@@ -87,8 +77,8 @@ is_wildcard_or_bool(node: TypeNode) -> bool = match node {
 /// Returns `true` when [ty] contains `Any` or an unexpanded boolean connective across unions/`Mu`.
 ///
 /// ## Params
-/// - [ty]: Optional root [TypeId].
-/// - [arena]: Owning [TypeArena].
+/// - [ty]: Optional root `TypeId`.
+/// - [arena]: Owning `TypeArena`.
 ///
 /// ## Returns
 /// `true` when [ty] is `#none` or reaches a wildcard/boolean node.
@@ -102,7 +92,7 @@ type_contains_any(ty: TypeId | #none, arena: TypeArena) -> bool = match ty {
     (rest, cur) = stack.pop() else #empty -> (empty_st, root);
     (ns, nf) = match arena_get(arena, cur) {
       #none -> (rest, found),
-      #union(members) -> (rest.concat(members), found),
+      #union(members) -> (push_all_type_ids(rest, members, root), found),
       #mu(_, body) -> (rest.push(body), found),
       node -> (rest, if is_wildcard_or_bool(node) then true else found),
     };
@@ -125,9 +115,9 @@ local grow_merge_slots(slots: [MergeSlot], target_len: int) -> [MergeSlot] = loo
 /// Classifies a static type for sequence conversion and canonical wire normalization.
 ///
 /// ## Params
-/// - [ty]: Optional root [TypeId].
+/// - [ty]: Optional root `TypeId`.
 /// - [exact_len]: Optional runtime sequence arity to filter tuple union branches.
-/// - [arena]: Owning [TypeArena].
+/// - [arena]: Owning `TypeArena`.
 ///
 /// ## Returns
 /// [SeqKind].
@@ -146,7 +136,14 @@ classify_seq_type(ty: TypeId | #none, exact_len: #none | #some(int), arena: Type
       (rest, cur) = stack.pop() else #empty -> (empty_st, root);
       (ns, nha, nae, nht, nsl, nsa) = match arena_get(arena, cur) {
         #none -> (rest, has_arr, arr_elem, has_tup, slots, saw_any),
-        #union(members) -> (rest.concat(members), has_arr, arr_elem, has_tup, slots, saw_any),
+        #union(members) -> (
+          push_all_type_ids(rest, members, root),
+          has_arr,
+          arr_elem,
+          has_tup,
+          slots,
+          saw_any,
+        ),
         #mu(_, body) -> (rest.push(body), has_arr, arr_elem, has_tup, slots, saw_any),
         #array(elem, _) -> (rest, true, merge_slot_ty(arr_elem, elem), has_tup, slots, saw_any),
         #tuple(elems) -> {
@@ -193,8 +190,8 @@ classify_seq_type(ty: TypeId | #none, exact_len: #none | #some(int), arena: Type
 /// Classifies a static type as `Set`, `Map`, or `Ambiguous` for canonical wire normalization.
 ///
 /// ## Params
-/// - [ty]: Optional root [TypeId].
-/// - [arena]: Owning [TypeArena].
+/// - [ty]: Optional root `TypeId`.
+/// - [arena]: Owning `TypeArena`.
 ///
 /// ## Returns
 /// [FamilyKind].
@@ -214,7 +211,15 @@ classify_family_type(ty: TypeId | #none, arena: TypeArena) -> FamilyKind = match
       (rest, cur) = stack.pop() else #empty -> (empty_st, root);
       (ns, nhs, nse, nhm, nmk, nmv, nsa) = match arena_get(arena, cur) {
         #none -> (rest, has_set, set_elem, has_map, map_k, map_v, saw_any),
-        #union(members) -> (rest.concat(members), has_set, set_elem, has_map, map_k, map_v, saw_any),
+        #union(members) -> (
+          push_all_type_ids(rest, members, root),
+          has_set,
+          set_elem,
+          has_map,
+          map_k,
+          map_v,
+          saw_any,
+        ),
         #mu(_, body) -> (rest.push(body), has_set, set_elem, has_map, map_k, map_v, saw_any),
         #set(elem) -> (rest, true, merge_slot_ty(set_elem, elem), has_map, map_k, map_v, saw_any),
         #morphism(_, perm, val, _) -> (
@@ -247,12 +252,12 @@ classify_family_type(ty: TypeId | #none, arena: TypeArena) -> FamilyKind = match
 /// Resolves the unique type of record field [field_sym] across unions/`Mu` of [root].
 ///
 /// ## Params
-/// - [arena]: Owning [TypeArena].
-/// - [root]: Record or union [TypeId].
+/// - [arena]: Owning `TypeArena`.
+/// - [root]: Record or union `TypeId`.
 /// - [field_sym]: Interned field name `SymId.raw`.
 ///
 /// ## Returns
-/// Unique field [TypeId] or `#none` when missing/ambiguous/open.
+/// Unique field `TypeId` or `#none` when missing/ambiguous/open.
 lookup_record_field_ty(arena: TypeArena, root: TypeId, field_sym: int) -> TypeId | #none {
   st = loop {
     initial stack: [TypeId] = [root];
@@ -262,7 +267,7 @@ lookup_record_field_ty(arena: TypeArena, root: TypeId, field_sym: int) -> TypeId
     (rest, cur) = stack.pop() else #empty -> (empty_st, root);
     (ns, nsl) = match arena_get(arena, cur) {
       #none -> (rest, slot),
-      #union(members) -> (rest.concat(members), slot),
+      #union(members) -> (push_all_type_ids(rest, members, root), slot),
       #mu(_, body) -> (rest.push(body), slot),
       #record(rec) -> match record_type_field(rec, field_sym) {
         #none -> (rest, if rec.open then #msConflict else slot),
@@ -279,12 +284,12 @@ lookup_record_field_ty(arena: TypeArena, root: TypeId, field_sym: int) -> TypeId
 /// Resolves the unique payload type of atom tag [tag_sym] across unions/`Mu` of [root].
 ///
 /// ## Params
-/// - [arena]: Owning [TypeArena].
-/// - [root]: Union or atom [TypeId].
+/// - [arena]: Owning `TypeArena`.
+/// - [root]: Union or atom `TypeId`.
 /// - [tag_sym]: Interned atom tag `SymId.raw`.
 ///
 /// ## Returns
-/// Unique payload [TypeId] or `#none` when absent/ambiguous.
+/// Unique payload `TypeId` or `#none` when absent/ambiguous.
 lookup_atom_payload_ty(arena: TypeArena, root: TypeId, tag_sym: int) -> TypeId | #none {
   st = loop {
     initial stack: [TypeId] = [root];
@@ -294,7 +299,7 @@ lookup_atom_payload_ty(arena: TypeArena, root: TypeId, tag_sym: int) -> TypeId |
     (rest, cur) = stack.pop() else #empty -> (empty_st, root);
     (ns, nsl) = match arena_get(arena, cur) {
       #none -> (rest, slot),
-      #union(members) -> (rest.concat(members), slot),
+      #union(members) -> (push_all_type_ids(rest, members, root), slot),
       #mu(_, body) -> (rest.push(body), slot),
       #atomPayload(t, payload) -> (rest, if t == tag_sym then merge_slot_ty(slot, payload) else slot),
       #anyAtom -> (rest, #msConflict),
@@ -306,135 +311,123 @@ lookup_atom_payload_ty(arena: TypeArena, root: TypeId, tag_sym: int) -> TypeId |
   merge_slot_finish(st.slot)
 }
 
-/// Returns `true` iff two [IntRange] values are structurally identical.
-local int_range_eq_exact(a: IntRange, b: IntRange) -> bool {
-  end_ok = match a.end {
-    #none -> match b.end { #none -> true, _ -> false },
-    ae -> match b.end { #none -> false, be -> int_eq(ae, be) },
-  };
-  a.inclusive == b.inclusive && int_eq(a.start, b.start) && end_ok
-}
+/// Checks whether any family entry maps a key to a distinct atom value (blocking `PSet` encoding).
+local family_has_non_self_atom(va: ValArena, entries: [FamilyEntry]) -> bool = loop i {
+  initial .bad = false;
+  while i < entries.len && !bad;
+  bad' = match entries[i] { #outOfBounds -> bad, e -> val_is_atom(va, e.val) && !val_eq(va, e.key, e.val) };
+}.bad;
 
-/// Returns `true` iff two closed interval arrays are equal element-by-element.
-local interval_list_eq(a: [ClosedI64], b: [ClosedI64]) -> bool = if a.len != b.len { false } else {
-  loop i {
-    initial .ok = true;
-    while i < a.len && ok;
-    ia = a[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0);
-    ib = b[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0);
-    if ia.lo != ib.lo || ia.hi != ib.hi {
-      ok' = false;
-    };
-  }.ok
-};
-
-/// Returns `true` iff two `ValArena` values are bit-for-bit identical (`-0.0 != +0.0`, canonical NaN equal)
-/// using an explicit iterative pair stack.
+/// Explicitly checks whether every container inside [root] admits an unambiguous runtime carrier tag under
+/// static type [ty] using a strictly iterative worklist mirroring `kernel_to_word_typed`.
 ///
 /// ## Params
-/// - [va]: Owning [ValArena].
-/// - [lhs]: Left [ValId].
-/// - [rhs]: Right [ValId].
+/// - [va]: Owning `ValArena`.
+/// - [root]: Root `ValId`.
+/// - [ty]: Optional checked `TypeId`.
+/// - [arena]: Owning `TypeArena`.
+///
+/// ## Returns
+/// `true` iff every container carrier tag (`PVecRoot` vs `Tuple`, `PSet` vs `PMap`) is uniquely determined.
+check_typed_container_exactness(va: ValArena, root: ValId, ty: TypeId | #none, arena: TypeArena) -> bool {
+  loop {
+    initial stack: [(ValId, TypeId | #none)] = [(root, ty)];
+    initial .exact = true;
+    while stack.len > 0 && exact;
+    empty_s: [(ValId, TypeId | #none)] = [];
+    (rest, item) = stack.pop() else #empty -> (empty_s, (root, #none));
+    (vid, tid) = item;
+    (ns, nex) = step_typed_exactness(va, vid, tid, arena, rest);
+    stack' = ns;
+    exact' = nex;
+  }.exact
+}
+
+/// Pushes sequence items paired with per-slot optional types onto [rest].
+local push_typed_seq_items(
+  rest: [(ValId, TypeId | #none)],
+  xs: [ValId],
+  elem_tys: [TypeId | #none],
+  uniform: TypeId | #none,
+  is_uniform: bool,
+) -> [(ValId, TypeId | #none)] = loop i {
+  initial .s = rest;
+  while i < xs.len;
+  et = if is_uniform { uniform } else { elem_tys[i] else #outOfBounds -> #none };
+  s' = match xs[i] { #outOfBounds -> s, x -> s.push((x, et)) };
+}.s;
+
+/// Pushes family entry keys (and values when [push_vals] is `true`) onto [rest].
+local push_typed_fam_entries(
+  rest: [(ValId, TypeId | #none)],
+  es: [FamilyEntry],
+  k_ty: TypeId | #none,
+  v_ty: TypeId | #none,
+  push_vals: bool,
+) -> [(ValId, TypeId | #none)] = loop i {
+  initial .s = rest;
+  while i < es.len;
+  s' = match es[i] {
+    #outOfBounds -> s,
+    e -> if push_vals then s.push((e.key, k_ty)).push((e.val, v_ty)) else s.push((e.key, k_ty)),
+  };
+}.s;
+
+/// Single worklist expansion step for [check_typed_container_exactness].
+local step_typed_exactness(
+  va: ValArena,
+  vid: ValId,
+  tid: TypeId | #none,
+  arena: TypeArena,
+  rest: [(ValId, TypeId | #none)],
+) -> ([(ValId, TypeId | #none)], bool) = match val_get(va, vid) {
+  #tuple(xs) -> match classify_seq_type(tid, #some(xs.len), arena) {
+    #seqArray(elem_ty) -> (push_typed_seq_items(rest, xs, [], elem_ty, true), true),
+    #seqTuple(elem_tys) -> (push_typed_seq_items(rest, xs, elem_tys, #none, false), true),
+    #seqAmbiguous -> (rest, false),
+  },
+  #family(es) -> match classify_family_type(tid, arena) {
+    #famSet(elem_ty) -> {
+      as_map = family_has_non_self_atom(va, es);
+      (push_typed_fam_entries(rest, es, elem_ty, #none, as_map), true)
+    },
+    #famMap(k_ty, v_ty) -> (push_typed_fam_entries(rest, es, k_ty, v_ty, true), true),
+    #famAmbiguous -> (rest, false),
+  },
+  #record(fs) -> (
+    loop i {
+      initial .s = rest;
+      while i < fs.len;
+      s' = match fs[i] {
+        #outOfBounds -> s,
+        f -> {
+          fty = match tid { #none -> #none, t -> lookup_record_field_ty(arena, t, f.key.raw) };
+          s.push((f.val, fty))
+        },
+      };
+    }.s,
+    true,
+  ),
+  #atom(name, payload) -> if payload.len == 0 { (rest, true) } else {
+    pty = match tid { #none -> #none, t -> lookup_atom_payload_ty(arena, t, name.raw) };
+    elem_tys: [TypeId | #none] = if payload.len == 1 { [pty] } else {
+      match classify_seq_type(pty, #some(payload.len), arena) { #seqTuple(es) -> es, _ -> [] }
+    };
+    (push_typed_seq_items(rest, payload, elem_tys, #none, false), true)
+  },
+  _ -> (rest, true),
+};
+
+/// Returns `true` iff two `ValArena` values are bit-for-bit identical (`-0.0 != +0.0`, canonical NaN equal).
+///
+/// ## Params
+/// - [va]: Owning `ValArena`.
+/// - [lhs]: Left `ValId`.
+/// - [rhs]: Right `ValId`.
 ///
 /// ## Returns
 /// `true` iff [lhs] and [rhs] are bit-for-bit identical.
-values_bit_identical(va: ValArena, lhs: ValId, rhs: ValId) -> bool {
-  loop {
-    initial stack: [(ValId, ValId)] = [(lhs, rhs)];
-    initial .ok = true;
-    while stack.len > 0 && ok;
-    empty_ps: [(ValId, ValId)] = [];
-    (rest, pair) = stack.pop() else #empty -> (empty_ps, (lhs, rhs));
-    (a, b) = pair;
-    (ns, nok) = match val_get(va, a) {
-      #unit -> (rest, match val_get(va, b) { #unit -> true, _ -> false }),
-      #bool(ba) -> (rest, match val_get(va, b) { #bool(bb) -> ba == bb, _ -> false }),
-      #int(ia) -> (rest, match val_get(va, b) { #int(ib) -> int_eq(ia, ib), _ -> false }),
-      #rat(ra) -> (rest, match val_get(va, b) { #rat(rb) -> rat_eq(ra, rb), _ -> false }),
-      #f64(fa) -> (
-        rest,
-        match val_get(va, b) { #f64(fb) -> canon_f64_to_bits(fa) == canon_f64_to_bits(fb), _ -> false },
-      ),
-      #str(sa) -> (rest, match val_get(va, b) { #str(sb) -> sa == sb, _ -> false }),
-      #bytes(ba) -> (rest, match val_get(va, b) { #bytes(bb) -> bytes_list_eq(ba, bb), _ -> false }),
-      #range(ra) -> (rest, match val_get(va, b) { #range(rb) -> int_range_eq_exact(ra, rb), _ -> false }),
-      #intervalSet(ia) -> (
-        rest,
-        match val_get(va, b) { #intervalSet(ib) -> interval_list_eq(ia, ib), _ -> false },
-      ),
-      #unboundKey -> (rest, match val_get(va, b) { #unboundKey -> true, _ -> false }),
-      #atom(na, pa) -> match val_get(va, b) {
-        #atom(nb, pb) -> if na.raw != nb.raw || pa.len != pb.len { (rest, false) } else {
-          (push_val_pairs(rest, pa, pb), true)
-        },
-        _ -> (rest, false),
-      },
-      #tuple(xa) -> match val_get(va, b) {
-        #tuple(xb) -> if xa.len != xb.len then (rest, false) else (push_val_pairs(rest, xa, xb), true),
-        _ -> (rest, false),
-      },
-      #keyPath(xa) -> match val_get(va, b) {
-        #keyPath(xb) -> if xa.len != xb.len then (rest, false) else (push_val_pairs(rest, xa, xb), true),
-        _ -> (rest, false),
-      },
-      #record(ra) -> match val_get(va, b) {
-        #record(rb) -> push_record_pairs(rest, ra, rb),
-        _ -> (rest, false),
-      },
-      #family(fa) -> match val_get(va, b) {
-        #family(fb) -> push_family_pairs(rest, fa, fb),
-        _ -> (rest, false),
-      },
-      _ -> (rest, a.raw == b.raw),
-    };
-    stack' = ns;
-    ok' = nok;
-  }.ok
-}
-
-/// Pushes zipped `(xs[i], ys[i])` pairs onto [stack].
-local push_val_pairs(stack: [(ValId, ValId)], xs: [ValId], ys: [ValId]) -> [(ValId, ValId)] = loop i {
-  initial .s = stack;
-  while i < xs.len;
-  x = xs[i] else #outOfBounds -> ValId(raw: 0);
-  y = ys[i] else #outOfBounds -> ValId(raw: 0);
-  s' = s.push((x, y));
-}.s;
-
-/// Checks record keys match and pushes value pairs onto [stack].
-local push_record_pairs(stack: [(ValId, ValId)], ra: [RecordEntry], rb: [RecordEntry]) -> (
-  [(ValId, ValId)],
-  bool,
-) = if ra.len != rb.len { (stack, false) } else {
-  st = loop i {
-    initial .s = stack;
-    initial .ok = true;
-    while i < ra.len && ok;
-    ea = ra[i] else #outOfBounds -> RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
-    eb = rb[i] else #outOfBounds -> RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
-    if ea.key.raw != eb.key.raw {
-      ok' = false;
-    } else {
-      s' = s.push((ea.val, eb.val));
-    };
-  };
-  (st.s, st.ok)
-};
-
-/// Pushes family `(key, key)` and `(val, val)` pairs onto [stack].
-local push_family_pairs(stack: [(ValId, ValId)], fa: [FamilyEntry], fb: [FamilyEntry]) -> (
-  [(ValId, ValId)],
-  bool,
-) = if fa.len != fb.len { (stack, false) } else {
-  s1 = loop i {
-    initial .s = stack;
-    while i < fa.len;
-    ea = fa[i] else #outOfBounds -> FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
-    eb = fb[i] else #outOfBounds -> FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
-    s' = s.push((ea.key, eb.key)).push((ea.val, eb.val));
-  }.s;
-  (s1, true)
-};
+values_bit_identical(va: ValArena, lhs: ValId, rhs: ValId) -> bool = values_bit_identical_impl(va, lhs, rhs);
 
 /// Formats a closed interval list as `IntervalSet([lo..=hi, ...])` (`write_interval_set_surface`).
 ///
@@ -443,16 +436,7 @@ local push_family_pairs(stack: [(ValId, ValId)], fa: [FamilyEntry], fb: [FamilyE
 ///
 /// ## Returns
 /// Surface representation string.
-write_interval_set_surface(ivs: [ClosedI64]) -> Utf8String {
-  body = loop i {
-    initial .out = "";
-    while i < ivs.len;
-    iv = ivs[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0);
-    piece = int_to_str(iv.lo) ++ "..=" ++ int_to_str(iv.hi);
-    out' = if i == 0 then piece else out ++ ", " ++ piece;
-  }.out;
-  "IntervalSet([" ++ body ++ "])"
-}
+write_interval_set_surface(ivs: [ClosedI64]) -> Utf8String = write_interval_set_surface_impl(ivs);
 
 /// Formats raw unsigned bytes as `Bytes(b0, b1, ...)` matching Rust `write_bytes_surface`.
 ///
@@ -461,13 +445,26 @@ write_interval_set_surface(ivs: [ClosedI64]) -> Utf8String {
 ///
 /// ## Returns
 /// Surface representation string.
-write_bytes_surface(bs: [int]) -> Utf8String {
-  body = loop i {
-    initial .out = "";
-    while i < bs.len;
-    b = bitAnd(get_int(bs, i, 0), 255);
-    piece = int_to_str(b);
-    out' = if i == 0 then piece else out ++ ", " ++ piece;
-  }.out;
-  "Bytes(" ++ body ++ ")"
-}
+write_bytes_surface(bs: [int]) -> Utf8String = write_bytes_surface_impl(bs);
+
+/// Formats a runtime `RangeBody` as Zed surface syntax (`a..`, `a..=b`, `a..<b`, plus ` by step`).
+///
+/// Mirrors `value_codec_typed::write_range_surface`.
+///
+/// ## Params
+/// - [b]: Runtime `RangeBody`.
+///
+/// ## Returns
+/// Surface range string.
+write_range_surface(b: RangeBody) -> Utf8String = write_range_surface_impl(b);
+
+/// Decodes a unit-step runtime `RangeBody` into a kernel `IntRange`, failing closed when `step != 1`.
+///
+/// Mirrors `value_codec_typed::decode_range_body`.
+///
+/// ## Params
+/// - [b]: Runtime `RangeBody`.
+///
+/// ## Returns
+/// `#ok(IntRange)` or `#err(DriverError)`.
+decode_range_body(b: RangeBody) -> #ok(IntRange) | #err(DriverError) = decode_range_body_impl(b);

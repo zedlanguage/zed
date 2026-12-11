@@ -1,0 +1,350 @@
+//! Semantic structural queries (`--type`, `--by-hash`, `--duplicates`) for `zedc query` in `<= O(N log N)`
+//! worst-case time (`R9-01a/agent-api`, `design/06-01 §§1.1, 1.5`).
+//!
+//! Mirrors: crates/zed-driver/src/agent_query_sem.rs
+
+import driver.agent_handles.{DeclEntry, decl_entry_sentinel, extract_decl_entries, unwrap_annotated};
+
+import driver.agent_json.{hash_source_hex};
+
+import driver.agent_query_ast_hash.{alpha_hash_ast_decl_iter};
+
+import driver.agent_query_render.{QueryHit, QueryMode, QueryOutput, sort_hits};
+
+import driver.agent_query_sem_dup.{
+  DeclAlphaHash,
+  DuplicateGroup,
+  find_alpha_duplicate_groups,
+  find_zir_duplicate_groups,
+  query_by_hash_entries,
+  query_duplicate_hits,
+};
+
+import driver.s1_core.error.{DriverError, io_err, rt_err};
+
+import driver.s1_core.text.{str_trim};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, SymId, interner_new, interner_resolve_or_empty};
+
+import span.source.{source_map_get, source_map_new};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl_span};
+
+import syntax.parser.{parse_module};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers};
+
+import types.carrier.{CarrierMask, carrier_mask_intersects, carrier_mask_is_empty};
+
+import types.print.{arena_format_type};
+
+import types.subtype.{arena_is_subtype};
+
+import zir.hash.{alpha_hash_module_with_funcs};
+
+import zir.ir.{FuncDef, ZirModule};
+
+/// Effect flags summarized per checked definition for `--pure` and `--no-writes` filtering.
+///
+/// ## Fields
+/// - [reads_external]: `true` when the definition reads external ports or stores.
+/// - [writes_external]: `true` when the definition writes external ports or stores.
+struct DefEffectFlags { reads_external: bool, writes_external: bool }
+
+/// Pre-checked type and effect tables supplied to [collect_type_hits].
+///
+/// ## Fields
+/// - [arena]: Parsed `AstArena`.
+/// - [decls]: Extracted top-level user [DeclEntry] items.
+/// - [decl_defs]: Map from inner `DeclId` to `DefId`.
+/// - [def_types]: Map from `DefId` to checked `TypeId`.
+/// - [def_effects]: Map from `DefId` to [DefEffectFlags].
+/// - [type_arena]: Semantic `TypeArena` owning `def_types` and query type.
+/// - [interner]: Symbol interner.
+/// - [raw_lines]: Source lines split for snippet formatting.
+struct SemTypeEnv {
+  arena: AstArena,
+  decls: [DeclEntry],
+  decl_defs: int ->? int,
+  def_types: int ->? TypeId,
+  def_effects: int ->? DefEffectFlags,
+  type_arena: TypeArena,
+  interner: StringInterner,
+  raw_lines: [Utf8String],
+}
+
+/// Returns `true` when [eff] neither reads nor writes external state.
+def_effects_is_pure(eff: DefEffectFlags) -> bool = !eff.reads_external && !eff.writes_external;
+
+/// `O(1)` `CarrierMask` prefilter checking whether candidate carriers intersect [query] (or are empty).
+///
+/// Mirrors `agent_query_sem::carrier_prefilter_compatible`.
+carrier_prefilter_compatible(cand: CarrierMask, query: CarrierMask) -> bool = carrier_mask_is_empty(cand)
+  || carrier_mask_intersects(cand, query);
+
+/// Dispatches semantic queries (`--type`, `--by-hash`, `--duplicates`) over raw [source] without checker
+/// tables, returning `#none` for non-semantic modes.
+///
+/// Mirrors `agent_query_sem::try_query_semantic_source` (parse-only path).
+try_query_semantic_parsed(file_name: Utf8String, source: Utf8String, mode: QueryMode) -> #none
+  | #some(#ok(QueryOutput) | #err(DriverError)) = match mode {
+  #typeSig(ts) -> {
+    trimmed = str_trim(ts.sig);
+    if trimmed.byte_len == 0 { #some(#err(rt_err("empty `--type` signature query"))) } else {
+      #some(#err(rt_err("could not resolve `--type` signature `" ++ trimmed ++ "`")))
+    }
+  },
+  #byHash(hex) -> #some(query_alpha_with_zir(file_name, source, #none, hex)),
+  #duplicates -> #some(query_alpha_with_zir(file_name, source, #none, #none)),
+  #refs(_) -> #none,
+  #calls(_) -> #none,
+  #usesPort(_) -> #none,
+  #handle(_) -> #none,
+};
+
+/// Dispatches semantic queries (`--type`, `--by-hash`, `--duplicates`) using optional pre-checked [sem_env],
+/// resolved [query_ty], and elaborated [zir_mod].
+///
+/// Mirrors `agent_query_sem::try_query_semantic_source`.
+try_query_semantic_source(
+  file_name: Utf8String,
+  source: Utf8String,
+  mode: QueryMode,
+  sem_env: SemTypeEnv | #none,
+  query_ty: TypeId | #none,
+  zir_mod: ZirModule | #none,
+) -> #none | #some(#ok(QueryOutput) | #err(DriverError)) = match mode {
+  #typeSig(ts) -> {
+    trimmed = str_trim(ts.sig);
+    if trimmed.byte_len == 0 { #some(#err(rt_err("empty `--type` signature query"))) } else {
+      match sem_env {
+        #none -> #some(#err(rt_err("could not resolve `--type` signature `" ++ trimmed ++ "`"))),
+        env -> match query_ty {
+          #none -> #some(#err(rt_err("could not resolve `--type` signature `" ++ trimmed ++ "`"))),
+          q_ty -> {
+            hits = collect_type_hits(env, q_ty, ts.pure_only, ts.no_writes);
+            out: QueryOutput = QueryOutput(
+              file: file_name,
+              unit_hash: hash_source_hex(source),
+              mode: "type",
+              target: ts.sig,
+              matched_decl: #none,
+              hits:,
+            );
+            #some(#ok(out))
+          },
+        },
+      }
+    }
+  },
+  #byHash(hex) -> #some(query_alpha_with_zir(file_name, source, zir_mod, hex)),
+  #duplicates -> #some(query_alpha_with_zir(file_name, source, zir_mod, #none)),
+  #refs(_) -> #none,
+  #calls(_) -> #none,
+  #usesPort(_) -> #none,
+  #handle(_) -> #none,
+};
+
+/// Runs α-hash (`--by-hash`) or duplicate (`--duplicates`) query on [source] with optional [zir_mod].
+local query_alpha_with_zir(
+  file_name: Utf8String,
+  source: Utf8String,
+  zir_mod: ZirModule | #none,
+  by_hash: Utf8String | #none,
+) -> #ok(QueryOutput) | #err(DriverError) = match source_map_new().add_file(file_name, source) {
+  #fileTooLarge(_, _) -> #err(io_err("source file too large")),
+  #tooManyFiles -> #err(io_err("too many source files")),
+  (sources, file_id) -> {
+    (interner, parsed) = parse_module(file_id, source, interner_new());
+    match source_map_get(sources, file_id) {
+      #none -> #err(rt_err("missing source file entry")),
+      sf -> {
+        decls = extract_decl_entries(parsed.arena, parsed.top_decls, interner, sf, source.byte_len);
+        entries = compute_unit_alpha_hashes(parsed.arena, decls, zir_mod, interner, source.byte_len);
+        match by_hash {
+          #none -> #ok(
+            QueryOutput(
+              file: file_name,
+              unit_hash: hash_source_hex(source),
+              mode: "duplicates",
+              target: "*",
+              matched_decl: #none,
+              hits: query_duplicate_hits(entries),
+            ),
+          ),
+          hex -> match query_by_hash_entries(entries, hex) {
+            #err(e) -> #err(e),
+            #ok(hits) -> #ok(
+              QueryOutput(
+                file: file_name,
+                unit_hash: hash_source_hex(source),
+                mode: "by-hash",
+                target: hex,
+                matched_decl: #none,
+                hits:,
+              ),
+            ),
+          },
+        }
+      },
+    }
+  },
+};
+
+/// Filters declarations in [env] by set-theoretic subtyping (`F <: query_ty`) prefiltered by `O(1)`
+/// `CarrierMask` bitsets and optional effect flags (`pure_only`, `no_writes`).
+///
+/// Mirrors `agent_query_sem::collect_type_hits`.
+collect_type_hits(env: SemTypeEnv, query_ty: TypeId, pure_only: bool, no_writes: bool) -> [QueryHit] {
+  q_carriers = arena_carriers(env.type_arena, query_ty);
+  def_e = decl_entry_sentinel();
+  def_eff = DefEffectFlags(reads_external: false, writes_external: false);
+  raw = loop i {
+    initial .hits: [QueryHit] = [];
+    while i < env.decls.len;
+    d = env.decls[i] else #outOfBounds -> def_e;
+    skip_kind = d.kind == "import"
+      || d.kind == "type"
+      || d.kind == "struct"
+      || d.kind == "annot"
+      || d.kind == "expr";
+    if !skip_kind {
+      inner = unwrap_annotated(env.arena, d.decl_id);
+      hits' = match env.decl_defs.get(inner) {
+        #notFound -> hits,
+        def_id -> match env.def_types.get(def_id) {
+          #notFound -> hits,
+          cand_ty -> {
+            eff = env.def_effects.get(def_id) else #notFound -> def_eff;
+            eff_bad = pure_only && !def_effects_is_pure(eff) || no_writes && eff.writes_external;
+            if eff_bad
+              || !carrier_prefilter_compatible(arena_carriers(env.type_arena, cand_ty), q_carriers)
+              || !arena_is_subtype(env.type_arena, cand_ty.raw, query_ty.raw) { hits } else {
+              fmt_ty = arena_format_type(env.type_arena, cand_ty.raw, env.interner);
+              line_idx = if d.line_start > 0 then d.line_start - 1 else 0;
+              src_line = str_trim(env.raw_lines[line_idx] else #outOfBounds -> "");
+              hits.push(
+                QueryHit(
+                  kind: "type_match",
+                  name: d.name,
+                  enclosing_decl: d.name,
+                  line: d.line_start,
+                  col: 1,
+                  span_start: d.span.start.raw,
+                  span_end: d.span.end.raw,
+                  snippet: src_line ++ " :: " ++ fmt_ty,
+                ),
+              )
+            }
+          },
+        },
+      };
+    };
+  }.hits;
+  sort_hits(raw)
+}
+
+/// Computes canonical α-invariant BLAKE3 hashes for all user declarations using one `O(V + E)`
+/// `alpha_hash_module_with_funcs` pass plus iterative de Bruijn AST fallback.
+///
+/// Mirrors `agent_query_sem::compute_unit_alpha_hashes`.
+compute_unit_alpha_hashes(
+  arena: AstArena,
+  decls: [DeclEntry],
+  zir_mod: ZirModule | #none,
+  interner: StringInterner,
+  user_len: int,
+) -> [DeclAlphaHash] {
+  empty_span_m: Map((int, int), Digest) = Map();
+  empty_name_m: Map(Utf8String, Digest) = Map();
+  (zir_by_span, zir_by_name) = match zir_mod {
+    #none -> (empty_span_m, empty_name_m),
+    m -> index_zir_func_hashes(m, interner, user_len),
+  };
+  def_e = decl_entry_sentinel();
+  loop i {
+    initial .out: [DeclAlphaHash] = [];
+    while i < decls.len;
+    d = decls[i] else #outOfBounds -> def_e;
+    if d.kind != "import" && d.kind != "annot" {
+      inner = unwrap_annotated(arena, d.decl_id);
+      inner_sp = match arena_decl_span(arena, inner) { #none -> d.span, s -> s };
+      d0 = match zir_by_span.get((d.span.start.raw, d.span.end.raw)) {
+        #notFound -> match zir_by_span.get((inner_sp.start.raw, inner_sp.end.raw)) {
+          #notFound -> if d.kind == "function" || d.kind == "method" {
+            match zir_by_name.get(d.name) {
+              #notFound -> alpha_hash_ast_decl_iter(arena, inner, interner),
+              dg -> dg,
+            }
+          } else { alpha_hash_ast_decl_iter(arena, inner, interner) },
+          dg -> dg,
+        },
+        dg -> dg,
+      };
+      out' = out.push(
+        DeclAlphaHash(
+          name: d.name,
+          kind: d.kind,
+          line: d.line_start,
+          span_start: d.span.start.raw,
+          span_end: d.span.end.raw,
+          signature: d.signature,
+          digest: d0,
+        ),
+      );
+    };
+  }.out
+}
+
+/// Indexes user ZIR function α-hashes by `(span_start, span_end)` and function name in one `O(V + E)` pass.
+local index_zir_func_hashes(m: ZirModule, interner: StringInterner, user_len: int) -> (
+  Map((int, int), Digest),
+  Map(Utf8String, Digest),
+) {
+  empty_sm: Map((int, int), Digest) = Map();
+  empty_nm: Map(Utf8String, Digest) = Map();
+  match alpha_hash_module_with_funcs(m, interner) {
+    #err(_) -> (empty_sm, empty_nm),
+    (_, func_hashes) -> {
+      def_f = FuncDef(name: SymId(raw: 0), body: 0, exported: false, span: span_synthetic());
+      st = loop fid {
+        initial .by_span = empty_sm;
+        initial .by_name = empty_nm;
+        while fid < m.funcs.len;
+        f = m.funcs[fid] else #outOfBounds -> def_f;
+        (ns, nn) = if !f.span.is_synthetic && f.span.start.raw < user_len {
+          match func_hashes.get(fid) {
+            #notFound -> (by_span, by_name),
+            dg -> (
+              by_span.set((f.span.start.raw, f.span.end.raw), dg),
+              by_name.set(interner_resolve_or_empty(interner, f.name), dg),
+            ),
+          }
+        } else { (by_span, by_name) };
+        by_span' = ns;
+        by_name' = nn;
+      };
+      (st.by_span, st.by_name)
+    },
+  }
+}
+
+/// Forwarding wrapper for `agent_query_sem_dup::find_alpha_duplicate_groups`.
+sem_find_alpha_duplicate_groups(entries: [DeclAlphaHash]) -> [DuplicateGroup] = find_alpha_duplicate_groups(
+  entries,
+);
+
+/// Forwarding wrapper for `agent_query_sem_dup::find_zir_duplicate_groups`.
+sem_find_zir_duplicate_groups(module: ZirModule, interner: StringInterner) -> #ok([DuplicateGroup])
+  | #err(DriverError) = find_zir_duplicate_groups(module, interner);
+
+/// Forwarding wrapper for `agent_query_sem_dup::query_by_hash_entries`.
+sem_query_by_hash_entries(entries: [DeclAlphaHash], raw_prefix: Utf8String) -> #ok([QueryHit])
+  | #err(DriverError) = query_by_hash_entries(entries, raw_prefix);
+
+/// Forwarding wrapper for `agent_query_sem_dup::query_duplicate_hits`.
+sem_query_duplicate_hits(entries: [DeclAlphaHash]) -> [QueryHit] = query_duplicate_hits(entries);

@@ -1,0 +1,483 @@
+//! Compiler-backed IDE features for `driver.lsp_session`:
+//! - `O(log M)` sorted span-index hover and go-to-definition,
+//! - `O(M log M)` span fact construction over declarations and identifier references,
+//! - Typed inlay facts (inferred types, `↑ #atom` failure propagation, live slot version, watch probes).
+//!
+//! Mirrors: crates/zed-driver/src/lsp_session/features.rs
+
+import driver.agent_ast_walk.{WalkItem, push_decl_children, push_expr_children, push_stmt_children};
+
+import driver.agent_handles.{DeclEntry, decl_entry_sentinel};
+
+import driver.live_patch.engine.{LivePatchEngine};
+
+import driver.live_patch.types.{CodeTier};
+
+import driver.lsp_session.features_sort.{
+  InlayFact,
+  SpanFactEntry,
+  count_str_scalars,
+  line_col_to_byte_offset_impl,
+  sort_inlay_facts,
+  sort_span_facts,
+  span_fact_sentinel,
+};
+
+import driver.lsp_session.watch.{WatchProbeResult};
+
+import driver.s1_core.text.{dec_str, str_join, str_slice_byte, str_trim_end};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import span.source_file.{SourceFile};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{DeclId};
+
+/// Structured hover card returned by `textDocument/hover`.
+///
+/// Mirrors `lsp_session::features::LspHoverInfo`.
+///
+/// ## Fields
+/// - [name]: Resolved symbol name.
+/// - [kind]: Symbol kind tag.
+/// - [inferred_type]: Checked semantic type string, if known.
+/// - [failure_atoms]: Failure atoms propagated by this symbol, if any.
+/// - [live_version]: Active live slot version when registered in [LivePatchEngine].
+/// - [live_tier]: Active live execution tier (`#interpretedZir` or `#nativeCodePage`).
+/// - [line]: 0-based start line.
+/// - [col]: 0-based start column.
+/// - [markdown]: Formatted Markdown hover body.
+struct LspHoverInfo {
+  name: Utf8String,
+  kind: Utf8String,
+  inferred_type: Utf8String | #none,
+  failure_atoms: [Utf8String],
+  live_version: int | #none,
+  live_tier: CodeTier | #none,
+  line: int,
+  col: int,
+  markdown: Utf8String,
+}
+
+/// Resolved target location returned by `textDocument/definition`.
+///
+/// Mirrors `lsp_session::features::LspLocation`.
+///
+/// ## Fields
+/// - [uri]: Target document URI.
+/// - [line]: 0-based target line.
+/// - [col]: 0-based target column.
+/// - [start_byte]: Inclusive UTF-8 byte start offset.
+/// - [end_byte]: Exclusive UTF-8 byte end offset.
+struct LspLocation { uri: Utf8String, line: int, col: int, start_byte: int, end_byte: int }
+
+/// Formats a [CodeTier] matching Rust `Debug for CodeTier`.
+///
+/// ## Params
+/// - [tier]: Code execution tier.
+///
+/// ## Returns
+/// `"InterpretedZir"` or `"NativeCodePage"`.
+local code_tier_debug_str(tier: CodeTier) -> Utf8String = match tier {
+  #interpretedZir -> "InterpretedZir",
+  #nativeCodePage -> "NativeCodePage",
+};
+
+/// Returns `true` when ASCII byte [b] is alphanumeric or `_`.
+///
+/// ## Params
+/// - [b]: Unsigned byte value.
+///
+/// ## Returns
+/// `true` iff `[0-9A-Za-z_]`.
+local is_atom_ident_byte(b: int) -> bool = b >= 48 && b <= 57
+  || b >= 65 && b <= 90
+  || b >= 97 && b <= 122
+  || b == 95;
+
+/// Extracts unique failure atoms (`#divByZero`, `#notFound`, ...) appearing in type string [ty] in `O(|ty|)`.
+///
+/// Mirrors `lsp_session::features::extract_failure_atoms_from_type_str`.
+///
+/// ## Params
+/// - [ty]: Formatted type string.
+///
+/// ## Returns
+/// Deduplicated failure atom strings in first-occurrence order.
+extract_failure_atoms_from_type_str(ty: Utf8String) -> [Utf8String] {
+  bs = ty.bytes();
+  loop {
+    initial i = 0;
+    initial .atoms: [Utf8String] = [];
+    initial seen: Set(Utf8String) = Set();
+    while i < bs.len;
+    if (bs[i] else #outOfBounds -> 0) == 35 {
+      start = i;
+      end = loop {
+        initial .j = i + 1;
+        while j < bs.len && is_atom_ident_byte(bs[j] else #outOfBounds -> 0);
+        j' = j + 1;
+      }.j;
+      if end > start + 1 {
+        atom = str_slice_byte(ty, start, end);
+        if !seen.contains(atom) {
+          seen' = seen.insert(atom);
+          atoms' = atoms.push(atom);
+        };
+      };
+      i' = end;
+    } else {
+      i' = i + 1;
+    };
+  }.atoms
+}
+
+/// Normalizes a resolver/AST declaration kind tag into a canonical LSP hover kind label.
+///
+/// Mirrors `lsp_session::features::def_kind_label`.
+///
+/// ## Params
+/// - [kind]: Raw kind string.
+///
+/// ## Returns
+/// Canonical kind tag (`"function"`, `"method"`, `"struct"`, `"type"`, `"value"`, etc.).
+def_kind_label(kind: Utf8String) -> Utf8String = match kind {
+  "value" -> "value",
+  "function" -> "function",
+  "method" -> "method",
+  "struct" -> "struct",
+  "field" -> "field",
+  "type" -> "type",
+  "type_param" -> "type_param",
+  "param" -> "param",
+  "local" -> "local",
+  "import" -> "import",
+  "prelude" -> "prelude",
+  other -> other,
+};
+
+/// Collects declaration-site [SpanFactEntry] rows and builds an `O(1)` name-to-entry lookup map.
+///
+/// ## Params
+/// - [decls]: Extracted top-level [DeclEntry] list.
+/// - [sf]: Owning `SourceFile`.
+/// - [user_byte_len]: User source byte length excluding prelude.
+/// - [def_types]: Optional inferred type strings keyed by declaration name.
+///
+/// ## Returns
+/// `(def_entries, def_by_name)`.
+local collect_def_spans(
+  decls: [DeclEntry],
+  sf: SourceFile,
+  user_byte_len: int,
+  def_types: Map(Utf8String, Utf8String),
+) -> ([SpanFactEntry], Map(Utf8String, SpanFactEntry)) {
+  def_d = decl_entry_sentinel();
+  st = loop i {
+    initial .entries: [SpanFactEntry] = [];
+    initial .by_name: Map(Utf8String, SpanFactEntry) = Map();
+    while i < decls.len;
+    d = decls[i] else #outOfBounds -> def_d;
+    if !d.span.is_synthetic && d.span.start.raw < user_byte_len {
+      lc = sf.line_col(d.span.start);
+      line = if lc.line > 0 then lc.line - 1 else 0;
+      col = if lc.col > 0 then lc.col - 1 else 0;
+      ty_opt: Utf8String | #none = match def_types.get(d.name) {
+        #notFound -> if d.signature.byte_len > 0 then d.signature else #none,
+        t -> t,
+      };
+      fatoms = match ty_opt { #none -> [], t -> extract_failure_atoms_from_type_str(t) };
+      ent = SpanFactEntry(
+        start_byte: d.span.start.raw,
+        end_byte: d.span.end.raw,
+        line:,
+        col:,
+        name: d.name,
+        kind: def_kind_label(d.kind),
+        inferred_type: ty_opt,
+        failure_atoms: fatoms,
+        def_line: line,
+        def_col: col,
+        def_start_byte: d.span.start.raw,
+        def_end_byte: d.span.end.raw,
+        is_def: true,
+      );
+      entries' = entries.push(ent);
+      by_name' = by_name.set(d.name, ent);
+    };
+  };
+  (st.entries, st.by_name)
+}
+
+/// Builds a sorted `O(M log M)` span index from parsed AST declarations and identifier references.
+///
+/// Mirrors `lsp_session::features::build_span_index`.
+///
+/// ## Params
+/// - [arena]: Parsed module `AstArena`.
+/// - [top_decls]: Top-level declaration IDs.
+/// - [interner]: Module `StringInterner`.
+/// - [sf]: Indexed `SourceFile`.
+/// - [decls]: Extracted [DeclEntry] list.
+/// - [user_byte_len]: User source byte length.
+/// - [def_types]: Optional inferred type strings keyed by declaration name.
+///
+/// ## Returns
+/// Sorted [SpanFactEntry] array.
+build_span_index(
+  arena: AstArena,
+  top_decls: [DeclId],
+  interner: StringInterner,
+  sf: SourceFile,
+  decls: [DeclEntry],
+  user_byte_len: int,
+  def_types: Map(Utf8String, Utf8String),
+) -> [SpanFactEntry] {
+  (def_entries, by_name) = collect_def_spans(decls, sf, user_byte_len, def_types);
+  seed_work = loop i {
+    initial .w: [WalkItem] = [];
+    while i < top_decls.len;
+    w' = w.push(#decl(top_decls[i] else #outOfBounds -> -1));
+  }.w;
+  all_entries = loop {
+    initial work = seed_work;
+    initial .out = def_entries;
+    while work.len > 0;
+    popped = work.pop();
+    match popped {
+      #empty -> {
+        work' = [];
+      },
+      (rest, item) -> match item {
+        #decl(did) -> {
+          work' = push_decl_children(arena, did, rest);
+        },
+        #stmt(sid) -> {
+          work' = push_stmt_children(arena, sid, rest);
+        },
+        #expr(eid) -> {
+          out' = match arena_expr(arena, eid) {
+            #name(sym) -> match arena_expr_span(arena, eid) {
+              #none -> out,
+              sp -> if !sp.is_synthetic && sp.start.raw < user_byte_len {
+                nm = interner_resolve_or_empty(interner, sym);
+                match by_name.get(nm) {
+                  #notFound -> out,
+                  def_e -> {
+                    lc = sf.line_col(sp.start);
+                    out.push(
+                      SpanFactEntry(
+                        start_byte: sp.start.raw,
+                        end_byte: sp.end.raw,
+                        line: if lc.line > 0 then lc.line - 1 else 0,
+                        col: if lc.col > 0 then lc.col - 1 else 0,
+                        name: def_e.name,
+                        kind: def_e.kind,
+                        inferred_type: def_e.inferred_type,
+                        failure_atoms: def_e.failure_atoms,
+                        def_line: def_e.def_line,
+                        def_col: def_e.def_col,
+                        def_start_byte: def_e.def_start_byte,
+                        def_end_byte: def_e.def_end_byte,
+                        is_def: false,
+                      ),
+                    )
+                  },
+                }
+              } else { out },
+            },
+            _ -> out,
+          };
+          work' = push_expr_children(arena, eid, rest);
+        },
+      },
+    };
+  }.out;
+  sort_span_facts(all_entries)
+}
+
+/// Locates the narrowest [SpanFactEntry] covering [byte_offset] in `O(log M)` time.
+///
+/// Mirrors `lsp_session::features::lookup_span_at`.
+///
+/// ## Params
+/// - [entries]: Sorted span index produced by [build_span_index].
+/// - [byte_offset]: UTF-8 byte offset within the document.
+///
+/// ## Returns
+/// Narrowest covering [SpanFactEntry], or `#none`.
+lookup_span_at(entries: [SpanFactEntry], byte_offset: int) -> SpanFactEntry | #none {
+  def_s = span_fact_sentinel();
+  idx = loop {
+    initial .lo = 0;
+    initial .hi = entries.len;
+    while lo < hi;
+    mid = (lo + hi) div 2;
+    e = entries[mid] else #outOfBounds -> def_s;
+    if e.start_byte <= byte_offset {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo;
+  scan_lo = if idx > 16 then idx - 16 else 0;
+  loop {
+    initial k = idx - 1;
+    initial .best: SpanFactEntry | #none = #none;
+    while k >= scan_lo;
+    entry = entries[k] else #outOfBounds -> def_s;
+    if entry.start_byte <= byte_offset && byte_offset <= entry.end_byte {
+      elen = if entry.end_byte >= entry.start_byte then entry.end_byte - entry.start_byte else 0;
+      better = match best {
+        #none -> true,
+        b -> {
+          blen = if b.end_byte >= b.start_byte then b.end_byte - b.start_byte else 0;
+          elen < blen || elen == blen && !entry.is_def && b.is_def
+        },
+      };
+      if better {
+        best' = entry;
+      };
+    };
+    k' = k - 1;
+  }.best
+}
+
+/// Converts a 0-based `(target_line, target_col)` (UTF-8 scalar column) into a byte offset in [source].
+///
+/// Mirrors `lsp_session::features::line_col_to_byte_offset`.
+///
+/// ## Params
+/// - [source]: Full UTF-8 document text.
+/// - [target_line]: 0-based line number.
+/// - [target_col]: 0-based Unicode scalar column.
+///
+/// ## Returns
+/// UTF-8 byte offset clamped to `source.byte_len`.
+line_col_to_byte_offset(
+  source: Utf8String,
+  target_line: int,
+  target_col: int,
+) -> int = line_col_to_byte_offset_impl(source, target_line, target_col);
+
+/// Builds a rich hover card from a [SpanFactEntry] and optional [LivePatchEngine] telemetry.
+///
+/// Mirrors `lsp_session::features::build_hover_info`.
+///
+/// ## Params
+/// - [entry]: Matched span fact entry.
+/// - [live]: Active [LivePatchEngine].
+/// - [decls]: Extracted unit declarations for doc-comment lookup.
+///
+/// ## Returns
+/// Structured [LspHoverInfo].
+build_hover_info(entry: SpanFactEntry, live: LivePatchEngine, decls: [DeclEntry]) -> LspHoverInfo {
+  slot_opt = match live.code.by_name.get(entry.name) {
+    #notFound -> #none,
+    sid -> match live.code.slots.get(sid) { #notFound -> #none, sl -> sl },
+  };
+  live_version: int | #none = match slot_opt { #none -> #none, sl -> sl.version };
+  live_tier: CodeTier | #none = match slot_opt { #none -> #none, sl -> sl.tier };
+  doc_line = loop i {
+    initial .hit: Utf8String | #none = #none;
+    while i < decls.len && hit is #none;
+    hit' = match decls[i] {
+      #outOfBounds -> #none,
+      d -> if d.name == entry.name then d.doc_first_line else #none,
+    };
+  }.hit;
+  ty_str = match entry.inferred_type { #none -> "<inferred>", t -> t };
+  md0 = "```zed\n(" ++ entry.kind ++ ") " ++ entry.name ++ ": " ++ ty_str ++ "\n```\n";
+  md1 = if entry.failure_atoms.len > 0 {
+    md0 ++ "Fails with: " ++ str_join(entry.failure_atoms, ", ") ++ "\n"
+  } else { md0 };
+  md2 = match slot_opt {
+    #none -> md1,
+    sl -> md1 ++ "Live slot: v" ++ dec_str(sl.version) ++ " (" ++ code_tier_debug_str(sl.tier) ++ ")\n",
+  };
+  md3 = match doc_line { #none -> md2, doc -> md2 ++ "\n" ++ doc ++ "\n" };
+  LspHoverInfo(
+    name: entry.name,
+    kind: entry.kind,
+    inferred_type: entry.inferred_type,
+    failure_atoms: entry.failure_atoms,
+    live_version:,
+    live_tier:,
+    line: entry.line,
+    col: entry.col,
+    markdown: str_trim_end(md3),
+  )
+}
+
+/// Computes typed inlay hints (`#type`, `↑ #atom`, `#liveSlot`, and `#watchProbe`).
+///
+/// Mirrors `lsp_session::features::collect_inlay_facts`.
+///
+/// ## Params
+/// - [decls]: Extracted unit declarations.
+/// - [def_types]: Inferred type strings keyed by declaration name.
+/// - [live]: Active [LivePatchEngine].
+/// - [watches]: Evaluated [WatchProbeResult] entries.
+///
+/// ## Returns
+/// Deterministically sorted [InlayFact] array.
+collect_inlay_facts(
+  decls: [DeclEntry],
+  def_types: Map(Utf8String, Utf8String),
+  live: LivePatchEngine,
+  watches: [WatchProbeResult],
+) -> [InlayFact] {
+  def_d = decl_entry_sentinel();
+  h1 = loop i {
+    initial .acc: [InlayFact] = [];
+    while i < decls.len;
+    d = decls[i] else #outOfBounds -> def_d;
+    line = if d.line_start > 0 then d.line_start - 1 else 0;
+    col = count_str_scalars(d.signature);
+    acc1: [InlayFact] = match def_types.get(d.name) {
+      #notFound -> acc,
+      ty -> {
+        a0 = acc.push(InlayFact(line:, col:, kind: #type, label: ": " ++ ty));
+        atoms = extract_failure_atoms_from_type_str(ty);
+        loop ai {
+          initial .aa = a0;
+          while ai < atoms.len;
+          atom = atoms[ai] else #outOfBounds -> "";
+          aa' = aa.push(InlayFact(line:, col:, kind: #failProp, label: "↑ " ++ atom));
+        }.aa
+      },
+    };
+    acc' = match live.code.by_name.get(d.name) {
+      #notFound -> acc1,
+      sid -> match live.code.slots.get(sid) {
+        #notFound -> acc1,
+        sl -> acc1.push(
+          InlayFact(
+            line:,
+            col:,
+            kind: #liveSlot,
+            label: "[live v" ++ dec_str(sl.version) ++ " · " ++ code_tier_debug_str(sl.tier) ++ "]",
+          ),
+        ),
+      },
+    };
+  }.acc;
+  h2 = loop i {
+    initial .acc = h1;
+    while i < watches.len;
+    acc' = match watches[i] {
+      #outOfBounds -> acc,
+      wp -> {
+        label = match wp.status {
+          #ok(okv) -> "=> " ++ okv.surface,
+          #rejectedImpure(reason) -> "=> [rejected: " ++ reason ++ "]",
+          #evalError(reason) -> "=> [error: " ++ reason ++ "]",
+        };
+        acc.push(InlayFact(line: wp.line, col: 4 + count_str_scalars(wp.expr), kind: #watchProbe, label:))
+      },
+    };
+  }.acc;
+  sort_inlay_facts(h2)
+}

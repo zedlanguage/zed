@@ -1,0 +1,321 @@
+//! Iterative bidirectional `RtGrammarVal` <-> `kernel.value_types` conversion codecs supporting
+//! `driver.r7_wire_eval` (`R7-03b/user-grammar`).
+//!
+//! Mirrors: crates/zed-driver/src/r7_wire_eval.rs
+
+import intern.interner.{SymId, sym_id};
+
+import kernel.value_types.{
+  RecordEntry,
+  ValArena,
+  ValId,
+  val_atom,
+  val_bool,
+  val_bytes,
+  val_f64,
+  val_get,
+  val_i64,
+  val_record_raw,
+  val_str,
+  val_tuple,
+  val_unit,
+};
+
+import num.float.{CanonF64};
+
+import num.int.{int_as_small};
+
+import zir.arr.{get_int};
+
+/// Neutral grammar AST value mirroring `zed_rt::RtGrammarVal`.
+type RtGrammarVal = #gvStr(Utf8String)
+  | #gvBytes([int])
+  | #gvInt(int)
+  | #gvF64(CanonF64)
+  | #gvBool(bool)
+  | #gvNoneAtom
+  | #gvList([RtGrammarVal])
+  | #gvRecord([(int, RtGrammarVal)]);
+
+/// Iterative stack frame mirroring `r7_wire_eval::ToKTask`.
+local type ToKTask = #tkEnter(RtGrammarVal) | #tkFinishList(int) | #tkFinishRec([SymId]);
+
+/// Iterative stack frame mirroring `r7_wire_eval::FromKTask`.
+local type FromKTask = #fkEnter(ValId) | #fkFinishList(int) | #fkFinishRec([int]);
+
+/// Pops [count] `ValId`s from the top of [vals] in original order.
+local pop_kvals(vals: [ValId], count: int) -> ([ValId], [ValId]) {
+  start = if vals.len > count then vals.len - count else 0;
+  items = loop {
+    initial i = start;
+    initial .out: [ValId] = [];
+    while i < vals.len;
+    out' = match vals[i] { #outOfBounds -> out, v -> out.push(v) };
+    i' = i + 1;
+  }.out;
+  rem = loop i {
+    initial .out: [ValId] = [];
+    while i < start;
+    out' = match vals[i] { #outOfBounds -> out, v -> out.push(v) };
+  }.out;
+  (rem, items)
+}
+
+/// Pops [count] [RtGrammarVal]s from the top of [vals] in original order.
+local pop_gvals(vals: [RtGrammarVal], count: int) -> ([RtGrammarVal], [RtGrammarVal]) {
+  start = if vals.len > count then vals.len - count else 0;
+  items = loop {
+    initial i = start;
+    initial .out: [RtGrammarVal] = [];
+    while i < vals.len;
+    out' = match vals[i] { #outOfBounds -> out, v -> out.push(v) };
+    i' = i + 1;
+  }.out;
+  rem = loop i {
+    initial .out: [RtGrammarVal] = [];
+    while i < start;
+    out' = match vals[i] { #outOfBounds -> out, v -> out.push(v) };
+  }.out;
+  (rem, items)
+}
+
+/// Sorts `(int, RtGrammarVal)` fields ascending by symbol ID (`O(n log n)`).
+local sort_gfields(xs: [(int, RtGrammarVal)]) -> [(int, RtGrammarVal)] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [(int, RtGrammarVal)] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        out' = loop {
+          initial i = lo;
+          initial j = mid;
+          initial .m = out;
+          while i < mid || j < hi;
+          pa = cur[i] else #outOfBounds -> (0, #gvNoneAtom);
+          pb = cur[j] else #outOfBounds -> (0, #gvNoneAtom);
+          if i < mid && (j >= hi || pa[0] <= pb[0]) {
+            m' = m.push(pa);
+            i' = i + 1;
+          } else {
+            m' = m.push(pb);
+            j' = j + 1;
+          };
+        }.m;
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Processes one `#tkEnter` step converting [v] into `ValArena` entries or child frames.
+local step_enter_to_k(arena: ValArena, v: RtGrammarVal, none_sym: int, rest: [ToKTask], vals: [ValId]) -> (
+  ValArena,
+  [ToKTask],
+  [ValId],
+) = match v {
+  #gvStr(s) -> {
+    (a1, id) = val_str(arena, s);
+    (a1, rest, vals.push(id))
+  },
+  #gvBytes(bs) -> {
+    (a1, id) = val_bytes(arena, bs);
+    (a1, rest, vals.push(id))
+  },
+  #gvInt(n) -> {
+    (a1, id) = val_i64(arena, n);
+    (a1, rest, vals.push(id))
+  },
+  #gvF64(f) -> {
+    (a1, id) = val_f64(arena, f);
+    (a1, rest, vals.push(id))
+  },
+  #gvBool(b) -> {
+    (a1, id) = val_bool(arena, b);
+    (a1, rest, vals.push(id))
+  },
+  #gvNoneAtom -> {
+    (a1, id) = val_atom(arena, sym_id(none_sym));
+    (a1, rest, vals.push(id))
+  },
+  #gvList(items) -> {
+    s1 = rest.push(#tkFinishList(items.len));
+    s2 = loop {
+      initial i = items.len - 1;
+      initial .acc = s1;
+      while i >= 0;
+      acc' = match items[i] { #outOfBounds -> acc, it -> acc.push(#tkEnter(it)) };
+      i' = i - 1;
+    }.acc;
+    (arena, s2, vals)
+  },
+  #gvRecord(fields) -> {
+    ks = loop i {
+      initial .out: [SymId] = [];
+      while i < fields.len;
+      out' = match fields[i] { #outOfBounds -> out, f -> out.push(sym_id(f[0])) };
+    }.out;
+    s1 = rest.push(#tkFinishRec(ks));
+    s2 = loop {
+      initial i = fields.len - 1;
+      initial .acc = s1;
+      while i >= 0;
+      acc' = match fields[i] { #outOfBounds -> acc, f -> acc.push(#tkEnter(f[1])) };
+      i' = i - 1;
+    }.acc;
+    (arena, s2, vals)
+  },
+};
+
+/// Converts [root] into a `ValArena` value iteratively (`r7_wire_eval::grammar_val_to_kernel_iter`).
+///
+/// ## Params
+/// - [va]: Target `ValArena`.
+/// - [root]: [RtGrammarVal] tree.
+/// - [none_sym]: Interned `#none` symbol ID.
+///
+/// ## Returns
+/// Pair `(updated_arena, root_val_id)`.
+grammar_val_to_kernel_iter(va: ValArena, root: RtGrammarVal, none_sym: int) -> (ValArena, ValId) {
+  empty_t: [ToKTask] = [];
+  st = loop {
+    initial .arena = va;
+    initial stk: [ToKTask] = [#tkEnter(root)];
+    initial .vals: [ValId] = [];
+    while stk.len > 0;
+    (rest, task) = stk.pop() else #empty -> (empty_t, #tkFinishList(0));
+    match task {
+      #tkEnter(v) -> {
+        (a1, s1, v1) = step_enter_to_k(arena, v, none_sym, rest, vals);
+        arena' = a1;
+        stk' = s1;
+        vals' = v1;
+      },
+      #tkFinishList(n) -> {
+        (rem, items) = pop_kvals(vals, n);
+        (a1, tid) = val_tuple(arena, items);
+        arena' = a1;
+        vals' = rem.push(tid);
+        stk' = rest;
+      },
+      #tkFinishRec(ks) -> {
+        (rem, items) = pop_kvals(vals, ks.len);
+        ents = loop i {
+          initial .out: [RecordEntry] = [];
+          while i < ks.len;
+          out' = out.push(
+            RecordEntry(
+              key: ks[i] else #outOfBounds -> sym_id(0),
+              val: items[i] else #outOfBounds -> ValId(raw: 0),
+            ),
+          );
+        }.out;
+        (a1, rid) = val_record_raw(arena, ents);
+        arena' = a1;
+        vals' = rem.push(rid);
+        stk' = rest;
+      },
+    };
+  };
+  if st.vals.len == 0 { val_unit(st.arena) } else {
+    (st.arena, st.vals[st.vals.len - 1] else #outOfBounds -> ValId(raw: 0))
+  }
+}
+
+/// Processes one `#fkEnter` step decoding `ValId` [vid] into [RtGrammarVal] or child frames.
+local step_enter_from_k(va: ValArena, vid: ValId, none_sym: int, rest: [FromKTask], vals: [RtGrammarVal]) -> (
+  bool,
+  [FromKTask],
+  [RtGrammarVal],
+) = match val_get(va, vid) {
+  #str(s) -> (true, rest, vals.push(#gvStr(s))),
+  #bytes(bs) -> (true, rest, vals.push(#gvBytes(bs))),
+  #int(n) -> match int_as_small(n) { #none -> (false, [], vals), i -> (true, rest, vals.push(#gvInt(i))) },
+  #f64(f) -> (true, rest, vals.push(#gvF64(f))),
+  #bool(b) -> (true, rest, vals.push(#gvBool(b))),
+  #atom(nm, pay) -> if pay.len == 0 && nm.raw == none_sym { (true, rest, vals.push(#gvNoneAtom)) } else {
+    (false, [], vals)
+  },
+  #tuple(xs) -> {
+    s1 = rest.push(#fkFinishList(xs.len));
+    s2 = loop {
+      initial i = xs.len - 1;
+      initial .acc = s1;
+      while i >= 0;
+      acc' = match xs[i] { #outOfBounds -> acc, x -> acc.push(#fkEnter(x)) };
+      i' = i - 1;
+    }.acc;
+    (true, s2, vals)
+  },
+  #record(fields) -> {
+    ks = loop i {
+      initial .out: [int] = [];
+      while i < fields.len;
+      out' = match fields[i] { #outOfBounds -> out, fe -> out.push(fe.key.raw) };
+    }.out;
+    s1 = rest.push(#fkFinishRec(ks));
+    s2 = loop {
+      initial i = fields.len - 1;
+      initial .acc = s1;
+      while i >= 0;
+      acc' = match fields[i] { #outOfBounds -> acc, fe -> acc.push(#fkEnter(fe.val)) };
+      i' = i - 1;
+    }.acc;
+    (true, s2, vals)
+  },
+  _ -> (false, [], vals),
+};
+
+/// Converts a kernel `ValId` back into [RtGrammarVal] iteratively (`r7_wire_eval::kernel_to_grammar_val`).
+///
+/// ## Params
+/// - [va]: Source `ValArena`.
+/// - [root]: Root `ValId`.
+/// - [none_sym]: Interned `#none` symbol ID.
+///
+/// ## Returns
+/// `#some(RtGrammarVal)` or `#none` on unsupported value variant or oversized integer.
+kernel_to_grammar_val(va: ValArena, root: ValId, none_sym: int) -> #some(RtGrammarVal) | #none {
+  empty_t: [FromKTask] = [];
+  st = loop {
+    initial stk: [FromKTask] = [#fkEnter(root)];
+    initial .vals: [RtGrammarVal] = [];
+    initial .ok = true;
+    while stk.len > 0 && ok;
+    (rest, task) = stk.pop() else #empty -> (empty_t, #fkFinishList(0));
+    match task {
+      #fkEnter(vid) -> {
+        (ok1, s1, v1) = step_enter_from_k(va, vid, none_sym, rest, vals);
+        ok' = ok1;
+        stk' = s1;
+        vals' = v1;
+      },
+      #fkFinishList(n) -> {
+        (rem, items) = pop_gvals(vals, n);
+        vals' = rem.push(#gvList(items));
+        stk' = rest;
+      },
+      #fkFinishRec(ks) -> {
+        (rem, items) = pop_gvals(vals, ks.len);
+        raw_fs = loop i {
+          initial .out: [(int, RtGrammarVal)] = [];
+          while i < ks.len;
+          out' = out.push((get_int(ks, i, 0), items[i] else #outOfBounds -> #gvNoneAtom));
+        }.out;
+        vals' = rem.push(#gvRecord(sort_gfields(raw_fs)));
+        stk' = rest;
+      },
+    };
+  };
+  if !st.ok || st.vals.len == 0 { #none } else {
+    match st.vals[st.vals.len - 1] { #outOfBounds -> #none, v -> #some(v) }
+  }
+}

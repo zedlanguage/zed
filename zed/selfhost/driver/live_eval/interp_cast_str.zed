@@ -34,7 +34,7 @@ struct LiveAtoms {
   stack_overflow: SymId,
 }
 
-/// Interns all canonical failure atoms into [it] and returns `(updated_interner, LiveAtoms)`.
+/// Interns all canonical failure atoms into `it` and returns `(updated_interner, LiveAtoms)`.
 live_atoms_from_interner(it0: StringInterner) -> (StringInterner, LiveAtoms) {
   (it1, div_by_zero) = interner_intern(it0, "divByZero");
   (it2, out_of_bounds) = interner_intern(it1, "outOfBounds");
@@ -107,7 +107,7 @@ try_eval_cast_or_str_ext(op: PrimOp, args: [LiveVal], atoms: LiveAtoms, remainin
   _ -> #none,
 };
 
-/// Truncates a finite [CanonF64] toward zero into an exact integer (`#notFinite` on NaN/Inf).
+/// Truncates a finite `CanonF64` toward zero into an exact integer (`#notFinite` on NaN/Inf).
 local trunc_canon_f64_to_int(f: CanonF64, atoms: LiveAtoms) -> LiveVal {
   if !canon_f64_is_finite(f) { live_val_atom(atoms.not_finite) } else {
     neg = bitAnd(f.bits, F64_SIGN_MASK) != 0;

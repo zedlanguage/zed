@@ -1,4 +1,5 @@
-//! Agent-facing source inspection, skills, query, edit, and stateless dev subcommands for `zedc`.
+//! Agent-facing source inspection, skills, query (including `--holes`), edit, and stateless dev subcommands
+//! for `zedc`.
 //!
 //! Mirrors: crates/zedc/src/agent_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
@@ -12,7 +13,11 @@ import span.types.{file_id_new};
 
 import syntax.ast.{arena_decl};
 
+import syntax.ast.dot_assign.{SyntaxMode};
+
 import syntax.parser.{parse_module};
+
+import zedc.agent_commands_holes.{TypedHolesOutput, query_typed_holes_pure, render_typed_holes_pure};
 
 import zedc.commands.{zedc_version};
 
@@ -85,7 +90,8 @@ type ViewMode = #full | #outline | #decl(Utf8String) | #around(Utf8String, int);
 
 /// CLI arguments for `zedc query`.
 ///
-/// Mirrors `QueryArgs`.
+/// Mirrors `QueryArgs` (including `--type`, `--pure`, `--no-writes`, `--by-hash`, `--duplicates`, `--holes`,
+/// and `--dot-assign`).
 ///
 /// ## Fields
 /// - [file]: Canonical `.zed` file path.
@@ -94,6 +100,13 @@ type ViewMode = #full | #outline | #decl(Utf8String) | #around(Utf8String, int);
 /// - [uses_port]: Optional port name for `--uses-port`.
 /// - [handle]: Optional structural handle (`#a3f1`) for `--handle`.
 /// - [json]: Emit deterministic JSON.
+/// - [type_sig]: Optional type signature query for `--type <SIG>`.
+/// - [pure_only]: Restrict `--type` matches to pure declarations (`--pure`).
+/// - [no_writes]: Restrict `--type` matches to non-writing declarations (`--no-writes`).
+/// - [by_hash]: Optional alpha-hash prefix for `--by-hash <HEX>`.
+/// - [duplicates]: Detect structurally duplicate declarations (`--duplicates`).
+/// - [holes]: Report typed `?` expression and type holes (`--holes`).
+/// - [dot_assign]: Parse input using `#dotAssign` (`--dot-assign`).
 struct QueryArgs {
   file: Utf8String,
   refs: Utf8String | #none,
@@ -101,12 +114,26 @@ struct QueryArgs {
   uses_port: Utf8String | #none,
   handle: Utf8String | #none,
   json: bool,
+  type_sig: Utf8String | #none = #none,
+  pure_only: bool = false,
+  no_writes: bool = false,
+  by_hash: Utf8String | #none = #none,
+  duplicates: bool = false,
+  holes: bool = false,
+  dot_assign: bool = false,
 }
 
 /// Resolved mode for `zedc query`.
 ///
-/// Mirrors `zed_driver::QueryMode`.
-type QueryMode = #refs(Utf8String) | #calls(Utf8String) | #usesPort(Utf8String) | #handle(Utf8String);
+/// Mirrors `zed_driver::QueryMode` plus `#holes(SyntaxMode)`.
+type QueryMode = #refs(Utf8String)
+  | #calls(Utf8String)
+  | #usesPort(Utf8String)
+  | #handle(Utf8String)
+  | #typeSig(Utf8String, bool, bool)
+  | #byHash(Utf8String)
+  | #duplicates
+  | #holes(SyntaxMode);
 
 /// CLI arguments for `zedc edit`.
 ///
@@ -195,26 +222,58 @@ resolve_view_mode(args: ViewArgs) -> ViewMode = if args.outline { #outline } els
 
 /// Resolves [QueryArgs] into a [QueryMode] or returns the exact missing-flag error.
 ///
-/// Mirrors `cmd_query`.
+/// Mirrors `cmd_query` 1-to-1.
 ///
 /// ## Params
 /// - [args]: Parsed [QueryArgs].
 ///
 /// ## Returns
 /// `#ok(QueryMode)` or `#err(reason)`.
-resolve_query_mode(args: QueryArgs) -> #ok(QueryMode) | #err(Utf8String) = match args.refs {
-  #none -> match args.calls {
-    #none -> match args.uses_port {
-      #none -> match args.handle {
-        #none -> #err("specify one of --refs <name>, --calls <name>, --uses-port <port>, or --handle <id>"),
-        h -> #ok(#handle(h)),
+resolve_query_mode(args: QueryArgs) -> #ok(QueryMode) | #err(Utf8String) {
+  if args.holes {
+    mode: SyntaxMode = if args.dot_assign then #dotAssign else #legacy;
+    #ok(#holes(mode))
+  } else {
+    match args.refs {
+      #none -> match args.calls {
+        #none -> match args.uses_port {
+          #none -> match args.handle {
+            #none -> match args.type_sig {
+              #none -> match args.by_hash {
+                #none -> if args.duplicates { #ok(#duplicates) } else {
+                  #err(
+                    "specify one of --refs, --calls, --uses-port, --handle, "
+                      ++ "--type, --by-hash, --duplicates, or --holes",
+                  )
+                },
+                hex -> #ok(#byHash(hex)),
+              },
+              sig -> #ok(#typeSig(sig, args.pure_only, args.no_writes)),
+            },
+            h -> #ok(#handle(h)),
+          },
+          p -> #ok(#usesPort(p)),
+        },
+        c -> #ok(#calls(c)),
       },
-      p -> #ok(#usesPort(p)),
-    },
-    c -> #ok(#calls(c)),
-  },
-  r -> #ok(#refs(r)),
-};
+      r -> #ok(#refs(r)),
+    }
+  }
+}
+
+/// Executes `zedc query --holes` purely over [source] and renders JSON or plain text.
+///
+/// ## Params
+/// - [args]: Parsed [QueryArgs].
+/// - [source]: Canonical `.zed` source text.
+///
+/// ## Returns
+/// Rendered holes output string.
+cmd_query_holes_pure(args: QueryArgs, source: Utf8String) -> Utf8String {
+  mode: SyntaxMode = if args.dot_assign then #dotAssign else #legacy;
+  out: TypedHolesOutput = query_typed_holes_pure(args.file, source, mode);
+  render_typed_holes_pure(out, args.json)
+}
 
 /// Resolves [EditArgs] (with optional pre-loaded [body_file_text]) into a checked [EditOp].
 ///

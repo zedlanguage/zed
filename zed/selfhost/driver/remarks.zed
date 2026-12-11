@@ -4,6 +4,10 @@
 
 import diag.model.{DiagDoc, diag_remark, diag_with_note};
 
+import driver.middle_end.reactive_pass.{ReactivePassStats, reactive_stats_has_remarks};
+
+import driver.middle_end.reactive_remarks.{reactive_stats_to_diag_docs};
+
 import driver.s2_core.json.{
   json_begin_field_arr,
   json_begin_field_obj,
@@ -33,9 +37,10 @@ import span.types.{Span};
 /// - [#rfOpt]: Emit general optimization remarks (`reuse`, `tailcall`/`contify`, `bounds`).
 /// - [#rfReuse]: Emit Perceus in-place reuse remarks (`R_OPT_REUSE`).
 /// - [#rfTailCall]: Emit tail-call lowering and contification remarks (`R_OPT_TAILCALL`, `R_OPT_CONTIFY`).
-type RemarkFilter = #rfNone | #rfAll | #rfOpt | #rfReuse | #rfTailCall;
+/// - [#rfReactive]: Emit reactive staging, hoisting, and retained-port remarks (`R_OPT_REACTIVE_*`).
+type RemarkFilter = #rfNone | #rfAll | #rfOpt | #rfReuse | #rfTailCall | #rfReactive;
 
-/// Parses a CLI `--remarks=<none|all|opt|reuse|tailcall>` flag value.
+/// Parses a CLI `--remarks=<none|all|opt|reuse|tailcall|reactive>` flag value.
 ///
 /// ## Params
 /// - [raw]: Raw CLI flag string.
@@ -46,9 +51,11 @@ remark_filter_parse(raw: Utf8String) -> #ok(RemarkFilter) | #err(DriverError) = 
   #ok(#rfNone)
 } else if raw == "all" { #ok(#rfAll) } else if raw == "opt" { #ok(#rfOpt) } else if raw == "reuse" {
   #ok(#rfReuse)
-} else if raw == "tailcall" { #ok(#rfTailCall) } else {
+} else if raw == "tailcall" { #ok(#rfTailCall) } else if raw == "reactive" { #ok(#rfReactive) } else {
   #err(
-    #errRuntime("invalid --remarks value `" ++ raw ++ "`: expected one of none, all, opt, reuse, tailcall"),
+    #errRuntime(
+      "invalid --remarks value `" ++ raw ++ "`: expected one of none, all, opt, reuse, tailcall, reactive",
+    ),
   )
 };
 
@@ -65,6 +72,7 @@ remark_filter_as_str(filter: RemarkFilter) -> Utf8String = match filter {
   #rfOpt -> "opt",
   #rfReuse -> "reuse",
   #rfTailCall -> "tailcall",
+  #rfReactive -> "reactive",
 };
 
 /// Returns `true` when any remark category is active.
@@ -76,7 +84,37 @@ remark_filter_as_str(filter: RemarkFilter) -> Utf8String = match filter {
 /// `true` iff `filter != #rfNone`.
 remark_filter_is_enabled(filter: RemarkFilter) -> bool = match filter { #rfNone -> false, _ -> true };
 
-/// Builds a single optimization remark [DiagDoc] tagged with [category] and [opt_str].
+/// Returns `true` when [filter] permits reactive staging and retained-port remarks.
+///
+/// ## Params
+/// - [filter]: Active [RemarkFilter].
+///
+/// ## Returns
+/// `true` for `#rfAll`, `#rfOpt`, and `#rfReactive`.
+remark_filter_allows_reactive(filter: RemarkFilter) -> bool = match filter {
+  #rfAll -> true,
+  #rfOpt -> true,
+  #rfReactive -> true,
+  _ -> false,
+};
+
+/// Collects structured reactive middle-end remarks when [filter] allows reactive output and [reactive] has
+/// remarks (`collect_unit_opt_remarks` reactive branch).
+///
+/// ## Params
+/// - [sp]: Module anchor `Span`.
+/// - [reactive]: Reactive middle-end `ReactivePassStats`.
+/// - [filter]: Active [RemarkFilter].
+///
+/// ## Returns
+/// Emitted `DiagDoc` array (empty when disabled or no remarks present).
+collect_reactive_opt_remarks(sp: Span, reactive: ReactivePassStats, filter: RemarkFilter) -> [DiagDoc] {
+  if remark_filter_allows_reactive(filter) && reactive_stats_has_remarks(reactive) {
+    reactive_stats_to_diag_docs(sp, reactive, "balanced")
+  } else { [] }
+}
+
+/// Builds a single optimization remark `DiagDoc` tagged with [category] and [opt_str].
 local make_opt_remark(
   code: Utf8String,
   sp: Span,

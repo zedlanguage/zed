@@ -1,0 +1,219 @@
+//! Iterative activation-frame stack helpers for `--debug-nan-origin` tracing (`R9-01b/live-debug`).
+//!
+//! Mirrors: crates/zed-driver/src/live_debug/nan_trace.rs
+
+import driver.live_debug.nan_ops.{TraceVal, topo_sort_region};
+
+import driver.live_debug.nan_origin.{NanStageOrigin};
+
+import zir.arr.{get_int};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Continuation action executed when a [TraceFrame] finishes its region.
+///
+/// ## Variants
+/// - `#faRoot`: Root entry frame whose first result becomes `root_res`.
+/// - `#faWriteOutputs`: Write region results into enclosing parent frame outputs.
+/// - `#faThetaStep`: Loop continuation checking predicate and forwarding carried values.
+type FrameAction = #faRoot | #faWriteOutputs([ValueId]) | #faThetaStep(RegionId, [ValueId]);
+
+/// Iterative activation frame for `--debug-nan-origin` topological ZIR tracing.
+///
+/// ## Fields
+/// - [func_name]: Active function display name.
+/// - [region]: Region currently being traced.
+/// - [order]: Topologically sorted `[NodeId]` execution order.
+/// - [cursor]: Current index inside `order`.
+/// - [locals]: Bound `[ValueId]` to [TraceVal] map for this frame.
+/// - [action]: Completion continuation [FrameAction].
+/// - [is_call]: `true` when this frame begins a new function call lexical boundary.
+struct TraceFrame {
+  func_name: Utf8String,
+  region: RegionId,
+  order: [NodeId],
+  cursor: int,
+  locals: Map(int, TraceVal),
+  action: FrameAction,
+  is_call: bool,
+}
+
+/// Accumulator state threaded through the iterative tracer loop.
+///
+/// ## Fields
+/// - [stack]: Active [TraceFrame] stack.
+/// - [stages]: Total floating-point stages evaluated.
+/// - [first_nan]: First non-NaN-to-NaN origin observed, if any.
+/// - [first_anomaly]: First `Inf` or `Subnormal` anomaly observed, if any.
+/// - [root_res]: Final value returned by the root frame.
+struct TraceState {
+  stack: [TraceFrame],
+  stages: int,
+  first_nan: #none | #some(NanStageOrigin),
+  first_anomaly: #none | #some(NanStageOrigin),
+  root_res: TraceVal,
+}
+
+/// Constructs a fresh [TraceFrame] binding region parameters to [args].
+///
+/// ## Params
+/// - [module]: Owning `ZirModule`.
+/// - [func_name]: Display function name.
+/// - [region]: Target `RegionId`.
+/// - [args]: Positional parameter values.
+/// - [action]: Frame exit continuation [FrameAction].
+/// - [is_call]: `true` for function call frames, `false` for nested regions.
+///
+/// ## Returns
+/// Initialized [TraceFrame].
+make_frame(
+  module: ZirModule,
+  func_name: Utf8String,
+  region: RegionId,
+  args: [TraceVal],
+  action: FrameAction,
+  is_call: bool,
+) -> TraceFrame {
+  locs = if region >= 0 && region < module.regions.len {
+    empty_ints: [int] = [];
+    def_r: Region = Region(kind: #function, params: empty_ints, nodes: empty_ints, results: empty_ints);
+    reg: Region = module.regions[region] else #outOfBounds -> def_r;
+    n = if reg.params.len < args.len then reg.params.len else args.len;
+    loop i {
+      initial .m: Map(int, TraceVal) = Map();
+      while i < n;
+      pvid = get_int(reg.params, i, -1);
+      m' = m.set(pvid, args[i] else #outOfBounds -> #tvUnit);
+    }.m
+  } else { Map() };
+  TraceFrame(
+    func_name:,
+    region:,
+    order: topo_sort_region(module, region),
+    cursor: 0,
+    locals: locs,
+    action:,
+    is_call:,
+  )
+}
+
+/// Resolves [vid] in `frame.locals` or enclosing non-call ancestor frames on [stack].
+///
+/// ## Params
+/// - [frame]: Active [TraceFrame].
+/// - [stack]: Enclosing [TraceFrame] stack.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Bound [TraceVal] or `#tvUnit`.
+lookup_trace_val(frame: TraceFrame, stack: [TraceFrame], vid: ValueId) -> TraceVal {
+  match frame.locals.get(vid) {
+    #notFound -> if frame.is_call { #tvUnit } else {
+      hit = loop {
+        initial i = stack.len - 1;
+        initial .found: #none | #some(TraceVal) = #none;
+        initial stop = false;
+        while !stop && i >= 0;
+        match stack[i] {
+          #outOfBounds -> {
+            stop' = true;
+          },
+          anc -> match anc.locals.get(vid) {
+            #notFound -> if anc.is_call {
+              stop' = true;
+            } else {
+              i' = i - 1;
+            },
+            v -> {
+              found' = #some(v);
+              stop' = true;
+            },
+          },
+        };
+      }.found;
+      match hit { #none -> #tvUnit, #some(v) -> v }
+    },
+    v -> v,
+  }
+}
+
+/// Collects region output [TraceVal]s for exiting [frame].
+///
+/// ## Params
+/// - [module]: Owning `ZirModule`.
+/// - [frame]: Exiting [TraceFrame].
+/// - [stack]: Remaining enclosing frames.
+///
+/// ## Returns
+/// Ordered list of region result [TraceVal]s.
+collect_region_results(module: ZirModule, frame: TraceFrame, stack: [TraceFrame]) -> [TraceVal] {
+  if frame.region < 0 || frame.region >= module.regions.len { [] } else {
+    empty_ints: [int] = [];
+    def_r: Region = Region(kind: #function, params: empty_ints, nodes: empty_ints, results: empty_ints);
+    reg: Region = module.regions[frame.region] else #outOfBounds -> def_r;
+    loop i {
+      initial .out: [TraceVal] = [];
+      while i < reg.results.len;
+      out' = out.push(lookup_trace_val(frame, stack, get_int(reg.results, i, -1)));
+    }.out
+  }
+}
+
+/// Writes zipped `(parent_outs, vals)` into the top frame of [stack].
+///
+/// ## Params
+/// - [stack]: Enclosing [TraceFrame] stack.
+/// - [parent_outs]: Parent node output `ValueId`s.
+/// - [vals]: Result values produced by child region.
+///
+/// ## Returns
+/// Updated [TraceFrame] stack.
+write_parent_outputs(stack: [TraceFrame], parent_outs: [ValueId], vals: [TraceVal]) -> [TraceFrame] {
+  match stack.pop() {
+    #empty -> [],
+    (rest, par) -> {
+      n = if parent_outs.len < vals.len then parent_outs.len else vals.len;
+      locs = loop i {
+        initial .m = par.locals;
+        while i < n;
+        m' = m.set(get_int(parent_outs, i, -1), vals[i] else #outOfBounds -> #tvUnit);
+      }.m;
+      rest.push(par with { locals = locs })
+    },
+  }
+}
+
+/// Completes an exited frame according to [action] and updates [st].
+///
+/// ## Params
+/// - [module]: Owning `ZirModule`.
+/// - [st]: Current [TraceState].
+/// - [func_name]: Function display name of exiting frame.
+/// - [action]: Frame exit [FrameAction].
+/// - [results]: Collected region output values.
+///
+/// ## Returns
+/// Updated [TraceState].
+finish_trace_frame(
+  module: ZirModule,
+  st: TraceState,
+  func_name: Utf8String,
+  action: FrameAction,
+  results: [TraceVal],
+) -> TraceState = match action {
+  #faRoot -> {
+    rr = if results.len > 0 then (results[0] else #outOfBounds -> #tvUnit) else #tvUnit;
+    st with { root_res = rr }
+  },
+  #faWriteOutputs(parent_outs) -> st with { stack = write_parent_outputs(st.stack, parent_outs, results) },
+  #faThetaStep(body, parent_outs) -> {
+    cont = results.len > 0 && match results[0] { #tvBool(true) -> true, _ -> false };
+    carried = if results.len > 1 then results.slice(1, results.len) else [];
+    if cont {
+      nf = make_frame(module, func_name, body, carried, #faThetaStep(body, parent_outs), false);
+      st with { stack = st.stack.push(nf) }
+    } else { st with { stack = write_parent_outputs(st.stack, parent_outs, carried) } }
+  },
+};

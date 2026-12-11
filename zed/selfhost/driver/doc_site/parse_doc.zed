@@ -23,9 +23,7 @@ import driver.s1_core.text.{
   str_trim_start,
 };
 
-/// Extracted struct or interface field metadata shared with `doc_site.extract`.
-///
-/// Mirrors `doc_site::extract::DocField`.
+/// Extracted struct or interface field metadata (`doc_site::extract::DocField`).
 struct DocField {
   name: Utf8String,
   ty: Utf8String,
@@ -34,19 +32,13 @@ struct DocField {
   doc_lines: [Utf8String],
 }
 
-/// One structured bullet definition `- [name]: description`.
-///
-/// Mirrors `doc_site::parse_doc::DocEntry`.
+/// One structured bullet definition `- [name]: description` (`doc_site::parse_doc::DocEntry`).
 struct DocEntry { name: Utf8String, description: [MdInline], extra_blocks: [MdBlock] }
 
-/// Legacy inline directive `{@link sym}` / `{@sig sym}` / `{@type T}` / `{@source sym}` / `{@eval expr}`.
-///
-/// Mirrors `doc_site::parse_doc::DocDirective`.
+/// Legacy inline directive (`{@link}`, `{@sig}`, `{@type}`, `{@source}`, `{@eval}`; `DocDirective`).
 struct DocDirective { tag: Utf8String, arg: Utf8String }
 
-/// Extracted fenced code block from a `ZedDoc` comment.
-///
-/// Mirrors `doc_site::parse_doc::CodeFenceSpec`.
+/// Extracted fenced code block from a `ZedDoc` comment (`doc_site::parse_doc::CodeFenceSpec`).
 struct CodeFenceSpec { lang: Utf8String, flags: [Utf8String], code: Utf8String }
 
 /// Returns `true` when [f] defaults to or explicitly specifies Zed.
@@ -67,9 +59,7 @@ fence_is_pseudo(f: CodeFenceSpec) -> bool = fence_has_flag(f, "pseudo");
 /// Returns `true` when [f] is marked `no-run`.
 fence_is_no_run(f: CodeFenceSpec) -> bool = fence_has_flag(f, "no-run");
 
-/// Recognized structured sections in a `ZedDoc` comment.
-///
-/// Mirrors `doc_site::parse_doc::DocSections`.
+/// Recognized structured sections in a `ZedDoc` comment (`doc_site::parse_doc::DocSections`).
 struct DocSections {
   type_params: [DocEntry],
   params: [DocEntry],
@@ -97,9 +87,7 @@ doc_sections_empty() -> DocSections = DocSections(
   notes: [],
 );
 
-/// Complete parsed representation of a declaration or module `ZedDoc` comment.
-///
-/// Mirrors `doc_site::parse_doc::ParsedDoc`.
+/// Complete parsed representation of a declaration or module `ZedDoc` comment (`ParsedDoc`).
 struct ParsedDoc {
   summary: [MdInline],
   summary_text: Utf8String,
@@ -137,26 +125,25 @@ local type SectionKind = #secTypeParams
 
 /// Classifies a level-2 heading title into [SectionKind] or `#none`.
 local classify_section(title: Utf8String) -> SectionKind | #none = match str_to_lower_ascii(str_trim(title)) {
-  "type params" -> #secTypeParams,
-  "type parameters" -> #secTypeParams,
-  "params" -> #secParams,
-  "parameters" -> #secParams,
+  ("type params" | "type parameters") -> #secTypeParams,
+  ("params" | "parameters") -> #secParams,
   "fields" -> #secFields,
   "variants" -> #secVariants,
-  "returns" -> #secReturns,
-  "return" -> #secReturns,
-  "fails" -> #secFails,
-  "errors" -> #secFails,
-  "invariants" -> #secInvariants,
-  "invariant" -> #secInvariants,
-  "laws" -> #secLaws,
-  "law" -> #secLaws,
-  "example" -> #secExamples,
-  "examples" -> #secExamples,
-  "notes" -> #secNotes,
-  "note" -> #secNotes,
+  ("returns" | "return") -> #secReturns,
+  ("fails" | "errors") -> #secFails,
+  ("invariants" | "invariant") -> #secInvariants,
+  ("laws" | "law") -> #secLaws,
+  ("example" | "examples") -> #secExamples,
+  ("notes" | "note") -> #secNotes,
   _ -> #none,
 };
+
+/// Appends string slice [src] onto [dst] in-place at `RC = 1`.
+local push_strs(dst: [Utf8String], src: [Utf8String]) -> [Utf8String] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> "");
+}.out;
 
 /// Parses raw doc comment lines (with leading `///`/`//!` already stripped) into a structured [ParsedDoc].
 ///
@@ -219,11 +206,21 @@ merge_inline_field_docs(doc0: ParsedDoc, fields: [DocField]) -> ParsedDoc {
     f = fields[i] else #outOfBounds -> def_f;
     if f.doc_lines.len > 0 {
       parsed = parse_zed_doc(f.doc_lines);
+      cf1 = loop j {
+        initial .a = doc.code_fences;
+        while j < parsed.code_fences.len;
+        a' = match parsed.code_fences[j] { #outOfBounds -> a, x -> a.push(x) };
+      }.a;
+      dr1 = loop j {
+        initial .a = doc.directives;
+        while j < parsed.directives.len;
+        a' = match parsed.directives[j] { #outOfBounds -> a, x -> a.push(x) };
+      }.a;
       d1 = doc with {
-        code_fences = doc.code_fences.concat(parsed.code_fences),
-        directives = doc.directives.concat(parsed.directives),
-        unclosed_directives = doc.unclosed_directives.concat(parsed.unclosed_directives),
-        cross_links = doc.cross_links.concat(parsed.cross_links),
+        code_fences = cf1,
+        directives = dr1,
+        unclosed_directives = push_strs(doc.unclosed_directives, parsed.unclosed_directives),
+        cross_links = push_strs(doc.cross_links, parsed.cross_links),
       };
       if existing.contains(f.name) {
         doc' = d1;
@@ -465,22 +462,6 @@ local collect_inline_metadata(inlines: [MdInline], doc0: ParsedDoc) -> ParsedDoc
           };
           cur_idx' = ci1;
         },
-        #emph(c) -> {
-          stk' = stk.push(c);
-          cur_idx' = ci1.push(0);
-        },
-        #strong(c) -> {
-          stk' = stk.push(c);
-          cur_idx' = ci1.push(0);
-        },
-        #strike(c) -> {
-          stk' = stk.push(c);
-          cur_idx' = ci1.push(0);
-        },
-        #link(lk) -> {
-          stk' = stk.push(lk.label);
-          cur_idx' = ci1.push(0);
-        },
         #crossLink(cl) -> {
           doc' = doc with { cross_links = doc.cross_links.push(cl.target) };
           cur_idx' = ci1;
@@ -489,8 +470,23 @@ local collect_inline_metadata(inlines: [MdInline], doc0: ParsedDoc) -> ParsedDoc
           doc' = doc with { directives = doc.directives.push(DocDirective(tag: d.tag, arg: d.arg)) };
           cur_idx' = ci1;
         },
-        _ -> {
-          cur_idx' = ci1;
+        other -> {
+          child: [MdInline] | #none = match other {
+            #emph(c) -> c,
+            #strong(c) -> c,
+            #strike(c) -> c,
+            #link(lk) -> lk.label,
+            _ -> #none,
+          };
+          match child {
+            #none -> {
+              cur_idx' = ci1;
+            },
+            c -> {
+              stk' = stk.push(c);
+              cur_idx' = ci1.push(0);
+            },
+          };
         },
       };
     };

@@ -1,0 +1,377 @@
+//! Primitive numerical evaluation, IEEE-754 canonicalization, and `O(V + E)` intra-region topological sorting
+//! for `driver.live_debug.nan_trace` (`R9-01b/live-debug`).
+//!
+//! Mirrors: crates/zed-driver/src/live_debug/nan_ops.rs
+
+import driver.live_eval.interp_ctrl.{topo_pack_csr_edges, topo_run_kahn_csr};
+
+import ds.id.{fill_ints, set_int};
+
+import num.convert_cast.{f64_to_int_trunc, int_to_f32_round_bits, int_to_f64_round};
+
+import num.float.{
+  CANON_F32_NAN_BITS,
+  F32_POS_INF_BITS,
+  F32_SIGN_MASK,
+  F64_FRAC_MASK,
+  f32_bits_to_f64,
+  f64_scale_pow2,
+  f64_to_bits,
+};
+
+import num.float.pow.{float_pow_int};
+
+import num.int.{int_from_zed, int_to_zed};
+
+import rt.word_atoms.{canon_nan_bits, mask_u64, u64_bits_to_i64};
+
+import zir.arr.{get_int};
+
+import zir.ir.{Region, ValueDef, ZirModule, zir_node_inputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Lightweight numerical value carrier tracked by the `--debug-nan-origin` ZIR tracer.
+///
+/// Mirrors `nan_ops::TraceVal`.
+///
+/// ## Variants
+/// - `#tvUnit`: Unit value `()`.
+/// - `#tvBool`: Boolean scalar.
+/// - `#tvInt`: Signed 64-bit wrapping integer.
+/// - `#tvF64`: IEEE-754 binary64 floating-point value.
+/// - `#tvOther`: Non-numerical opaque value.
+type TraceVal = #tvUnit | #tvBool(bool) | #tvInt(int) | #tvF64(f64) | #tvOther;
+
+/// Extracts an `f64` payload from [v] when `#tvF64`, else `#none`.
+///
+/// Mirrors `TraceVal::as_f64`.
+///
+/// ## Params
+/// - [v]: Candidate [TraceVal].
+///
+/// ## Returns
+/// `#some(f64)` or `#none`.
+trace_val_as_f64(v: TraceVal) -> #none | #some(f64) = match v { #tvF64(x) -> #some(x), _ -> #none };
+
+/// Returns the canonical 64-bit IEEE-754 bit pattern of [x], collapsing every NaN to `CANON_NAN_BITS`.
+///
+/// Mirrors `nan_ops::canon_f64_bits`.
+///
+/// ## Params
+/// - [x]: IEEE-754 `f64` value.
+///
+/// ## Returns
+/// Unsigned 64-bit IEEE bit pattern.
+canon_f64_bits(x: f64) -> int = if x != x then canon_nan_bits() else f64_to_bits(x);
+
+/// Returns the canonical lowercase operation label for [op].
+///
+/// Mirrors `nan_ops::prim_op_label`.
+///
+/// ## Params
+/// - [op]: ZIR `PrimOp`.
+///
+/// ## Returns
+/// Lowercase operator tag string.
+prim_op_label(op: PrimOp) -> Utf8String = match op {
+  #add -> "add",
+  #sub -> "sub",
+  #mul -> "mul",
+  #div -> "div",
+  #mod -> "mod",
+  #pow -> "pow",
+  #neg -> "neg",
+  #abs -> "abs",
+  #castToF64 -> "cast_f64",
+  #castToF32 -> "cast_f32",
+  _ -> "prim",
+};
+
+/// Rounds IEEE-754 `f64` [x] to raw 32-bit IEEE-754 `f32` bits with single round-to-nearest-ties-to-even.
+local f64_round_to_f32_bits(x: f64) -> int {
+  bits = f64_to_bits(x);
+  sign = if shr(bits, 63) != 0 then F32_SIGN_MASK else 0;
+  exp = bitAnd(shr(bits, 52), 2047);
+  frac = bitAnd(bits, F64_FRAC_MASK);
+  if exp == 2047 { if frac != 0 then CANON_F32_NAN_BITS else bitOr(sign, F32_POS_INF_BITS) } else if exp == 0
+    && frac == 0 { sign } else {
+    unb = exp - 1023;
+    if unb > 127 { bitOr(sign, F32_POS_INF_BITS) } else if unb >= -126 {
+      q0 = shr(frac, 29);
+      guard = bitAnd(shr(frac, 28), 1) != 0;
+      sticky = bitAnd(frac, 268435455) != 0;
+      up = guard && (sticky || bitAnd(q0, 1) != 0);
+      q1 = if up then q0 + 1 else q0;
+      if q1 == 8388608 {
+        e1 = unb + 128;
+        if e1 >= 255 then bitOr(sign, F32_POS_INF_BITS) else bitOr(sign, shl(e1, 23))
+      } else { bitOr(sign, bitOr(shl(unb + 127, 23), q1)) }
+    } else if unb >= -150 {
+      sig = bitOr(shl(1, 52), frac);
+      sh = -97 - unb;
+      q0 = shr(sig, sh);
+      guard = bitAnd(shr(sig, sh - 1), 1) != 0;
+      sticky = bitAnd(sig, shl(1, sh - 1) - 1) != 0;
+      up = guard && (sticky || bitAnd(q0, 1) != 0);
+      q1 = if up then q0 + 1 else q0;
+      if q1 == 8388608 then bitOr(sign, shl(1, 23)) else bitOr(sign, q1)
+    } else { sign }
+  }
+}
+
+/// Normalizes a finite positive `f64` into `(sig_53bit, unbiased_lsb_exp)` such that `x = sig * 2^exp`.
+local f64_pos_sig_exp(x: f64) -> (int, int) {
+  bits = f64_to_bits(x);
+  exp = bitAnd(shr(bits, 52), 2047);
+  frac = bitAnd(bits, F64_FRAC_MASK);
+  if exp == 0 {
+    st = loop {
+      initial .s = frac;
+      initial .e = -1074;
+      while s < shl(1, 52);
+      s' = shl(s, 1);
+      e' = e - 1;
+    };
+    (st.s, st.e)
+  } else { (bitOr(shl(1, 52), frac), exp - 1075) }
+}
+
+/// Computes exact IEEE-754 floating-point remainder `a % b` (`libm::fmod`).
+local f64_rem_ieee(a: f64, b: f64) -> f64 {
+  pos_inf = 1.0 / 0.0;
+  if a != a || b != b || a == pos_inf || a == -pos_inf || b == 0.0 { 0.0 / 0.0 } else if b == pos_inf
+    || b == -pos_inf { a } else {
+    neg = shr(f64_to_bits(a), 63) != 0;
+    ax = if a < 0.0 then -a else a;
+    ay = if b < 0.0 then -b else b;
+    if ax < ay { a } else if ax == ay { if neg then -0.0 else 0.0 } else {
+      (sa, ea) = f64_pos_sig_exp(ax);
+      (sb, eb) = f64_pos_sig_exp(ay);
+      rem = loop {
+        initial .r = sa;
+        initial k = ea - eb;
+        while k >= 0;
+        r1 = if r >= sb then r - sb else r;
+        r' = if k > 0 then shl(r1, 1) else r1;
+        k' = k - 1;
+      }.r;
+      if rem == 0 { if neg then -0.0 else 0.0 } else {
+        mag = f64_scale_pow2(int_to_f64_round(int_from_zed(rem)), eb);
+        if neg then -mag else mag
+      }
+    }
+  }
+}
+
+/// Natural logarithm `ln(a)` for finite `a > 0.0` via exponent extraction and `atanh` series.
+local f64_ln_pos(a: f64) -> f64 {
+  bits = f64_to_bits(a);
+  exp0 = bitAnd(shr(bits, 52), 2047) - 1023;
+  m0 = f64_scale_pow2(a, -exp0);
+  norm = loop {
+    initial .m = m0;
+    initial .e = exp0;
+    while m >= 2.0 || m < 1.0;
+    if m >= 2.0 {
+      m' = m * 0.5;
+      e' = e + 1;
+    } else {
+      m' = m * 2.0;
+      e' = e - 1;
+    };
+  };
+  (m1, e1) = if norm.m > 1.4142135623730951 then (norm.m * 0.5, norm.e + 1) else (norm.m, norm.e);
+  t = (m1 - 1.0) / (m1 + 1.0);
+  t2 = t * t;
+  series = loop k {
+    initial .acc = 0.0;
+    initial term = t;
+    while k < 14;
+    denom = int_to_f64_round(int_from_zed(2 * k + 1));
+    acc' = acc + term / denom;
+    term' = term * t2;
+  }.acc;
+  2.0 * series + int_to_f64_round(int_from_zed(e1)) * 0.6931471805599453
+}
+
+/// Exponential `exp(y)` for finite `y` via range reduction `y = k * ln(2) + r` and Taylor series.
+local f64_exp_finite(y: f64) -> f64 {
+  if y > 709.782712893384 { 1.0 / 0.0 } else if y < -745.1332191019412 { 0.0 } else {
+    inv_ln2 = 1.4426950408889634;
+    k_int = match f64_to_int_trunc(y * inv_ln2) { #none -> 0, ki -> int_to_zed(ki) };
+    r = y - int_to_f64_round(int_from_zed(k_int)) * 0.6931471805599453;
+    poly = loop n {
+      initial .acc = 1.0;
+      initial term = 1.0;
+      while n < 20;
+      d = int_to_f64_round(int_from_zed(n + 1));
+      nxt = term * r / d;
+      acc' = acc + nxt;
+      term' = nxt;
+    }.acc;
+    f64_scale_pow2(poly, k_int)
+  }
+}
+
+/// Computes IEEE-754 `a.powf(b)` matching Rust `f64::powf` special cases and NaN generation.
+local f64_powf_trace(a: f64, b: f64) -> f64 {
+  pos_inf = 1.0 / 0.0;
+  if b == 0.0 || a == 1.0 { 1.0 } else if a != a || b != b { 0.0 / 0.0 } else if b == pos_inf
+    || b == -pos_inf {
+    ax = if a < 0.0 then -a else a;
+    if ax == 1.0 { 1.0 } else if ax > 1.0 == b > 0.0 { pos_inf } else { 0.0 }
+  } else {
+    is_int_exp = match f64_to_int_trunc(b) { #none -> false, bi -> int_to_f64_round(bi) == b };
+    if is_int_exp { match f64_to_int_trunc(b) { #none -> 0.0 / 0.0, bi -> float_pow_int(a, bi) } } else if a
+      < 0.0 { 0.0 / 0.0 } else if a == 0.0 { if b > 0.0 then 0.0 else pos_inf } else if a == pos_inf {
+      if b > 0.0 then pos_inf else 0.0
+    } else { f64_exp_finite(b * f64_ln_pos(a)) }
+  }
+}
+
+/// Evaluates unary floating-point, cast, or boolean primitive [op] on [a].
+local eval_trace_unary(op: PrimOp, a: TraceVal) -> TraceVal = match op {
+  #neg -> match a { #tvF64(x) -> #tvF64(-x), _ -> #tvOther },
+  #abs -> match a {
+    #tvF64(x) -> #tvF64(if x != x then x else if x < 0.0 then -x else if x == 0.0 then 0.0 else x),
+    _ -> #tvOther,
+  },
+  #castToF64 -> match a {
+    #tvInt(n) -> #tvF64(int_to_f64_round(int_from_zed(n))),
+    #tvF64(x) -> #tvF64(x),
+    _ -> #tvOther,
+  },
+  #castToF32 -> match a {
+    #tvF64(x) -> #tvF64(f32_bits_to_f64(f64_round_to_f32_bits(x))),
+    #tvInt(n) -> #tvF64(f32_bits_to_f64(int_to_f32_round_bits(int_from_zed(n)))),
+    _ -> #tvOther,
+  },
+  #not -> match a { #tvBool(b) -> #tvBool(!b), _ -> #tvOther },
+  _ -> #tvOther,
+};
+
+/// Evaluates binary primitive [op] on `(a, b)` matching `nan_ops.rs::eval_trace_prim`.
+local eval_trace_binary(op: PrimOp, a: TraceVal, b: TraceVal) -> TraceVal = match a {
+  #tvF64(fa) -> match b {
+    #tvF64(fb) -> match op {
+      #add -> #tvF64(fa + fb),
+      #sub -> #tvF64(fa - fb),
+      #mul -> #tvF64(fa * fb),
+      #div -> #tvF64(fa / fb),
+      #mod -> #tvF64(f64_rem_ieee(fa, fb)),
+      #pow -> #tvF64(f64_powf_trace(fa, fb)),
+      #eq -> #tvBool(fa == fb),
+      #ne -> #tvBool(fa != fb),
+      #lt -> #tvBool(fa < fb),
+      #le -> #tvBool(fa <= fb),
+      #gt -> #tvBool(fa > fb),
+      #ge -> #tvBool(fa >= fb),
+      _ -> #tvOther,
+    },
+    _ -> #tvOther,
+  },
+  #tvInt(ia) -> match b {
+    #tvInt(ib) -> match op {
+      #add -> #tvInt(u64_bits_to_i64(mask_u64(ia + ib))),
+      #sub -> #tvInt(u64_bits_to_i64(mask_u64(ia - ib))),
+      #mul -> #tvInt(u64_bits_to_i64(mask_u64(ia * ib))),
+      #eq -> #tvBool(ia == ib),
+      #lt -> #tvBool(ia < ib),
+      #le -> #tvBool(ia <= ib),
+      #gt -> #tvBool(ia > ib),
+      #ge -> #tvBool(ia >= ib),
+      _ -> #tvOther,
+    },
+    _ -> #tvOther,
+  },
+  #tvBool(ba) -> match b {
+    #tvBool(bb) -> match op { #and -> #tvBool(ba && bb), #or -> #tvBool(ba || bb), _ -> #tvOther },
+    _ -> #tvOther,
+  },
+  _ -> #tvOther,
+};
+
+/// Evaluates one ZIR `PrimOp` over concrete [TraceVal] arguments for numerical NaN-origin tracing.
+///
+/// Mirrors `nan_ops::eval_trace_prim`.
+///
+/// ## Params
+/// - [op]: Primitive operator.
+/// - [args]: Concrete operand list.
+///
+/// ## Returns
+/// Evaluated [TraceVal] (or `#tvOther` when unsupported).
+eval_trace_prim(op: PrimOp, args: [TraceVal]) -> TraceVal = if args.len == 1 {
+  eval_trace_unary(op, args[0] else #outOfBounds -> #tvOther)
+} else if args.len == 2 {
+  eval_trace_binary(op, args[0] else #outOfBounds -> #tvOther, args[1] else #outOfBounds -> #tvOther)
+} else { #tvOther };
+
+/// Computes an `O(V + E)` intra-region Kahn topological node order for [rid] inside [module].
+///
+/// Mirrors `nan_ops::topo_sort_region`.
+///
+/// ## Params
+/// - [module]: Owning `ZirModule`.
+/// - [rid]: Target region identifier.
+///
+/// ## Returns
+/// Topologically sorted `[NodeId]` order (falling back to region node order on cycle).
+topo_sort_region(module: ZirModule, rid: RegionId) -> [NodeId] {
+  if rid < 0 || rid >= module.regions.len { [] } else {
+    empty_ints: [int] = [];
+    def_r: Region = Region(kind: #function, params: empty_ints, nodes: empty_ints, results: empty_ints);
+    reg: Region = module.regions[rid] else #outOfBounds -> def_r;
+    nodes = reg.nodes;
+    n = nodes.len;
+    if n <= 1 { nodes } else {
+      pos = loop i {
+        initial .m: Map(int, int) = Map();
+        while i < n;
+        m' = m.set(get_int(nodes, i, -1), i);
+      }.m;
+      def_vd = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+      st = loop dst {
+        initial .indeg = fill_ints(n, 0);
+        initial .esrc: [int] = [];
+        initial .edst: [int] = [];
+        initial .last_dst = fill_ints(n, -1);
+        while dst < n;
+        nid = get_int(nodes, dst, -1);
+        ins: [ValueId] = match zir_node_inputs(module, nid) { #none -> empty_ints, #some(xs) -> xs };
+        inner = loop ii {
+          initial .ind = indeg;
+          initial .es = esrc;
+          initial .ed = edst;
+          initial .ld = last_dst;
+          while ii < ins.len;
+          vid = get_int(ins, ii, -1);
+          if vid >= 0 && vid < module.values.len {
+            vd = module.values[vid] else #outOfBounds -> def_vd;
+            if vd.region == rid {
+              src = match vd.origin {
+                #nodeOutput(src_nid, _) -> pos.get(src_nid) else #notFound -> -1,
+                _ -> -1,
+              };
+              if src >= 0 && src != dst && (ld[src] else #outOfBounds -> -1) != dst {
+                ld' = set_int(ld, src, dst);
+                es' = es.push(src);
+                ed' = ed.push(dst);
+                ind' = set_int(ind, dst, (ind[dst] else #outOfBounds -> 0) + 1);
+              };
+            };
+          };
+        };
+        indeg' = inner.ind;
+        esrc' = inner.es;
+        edst' = inner.ed;
+        last_dst' = inner.ld;
+      };
+      (offsets, targets) = topo_pack_csr_edges(n, st.esrc, st.edst);
+      topo_run_kahn_csr(nodes, st.indeg, offsets, targets)
+    }
+  }
+}

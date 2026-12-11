@@ -82,7 +82,7 @@ alias_counts_add(a: AliasCounts, b: AliasCounts) -> AliasCounts = AliasCounts(
   unknown: a.unknown + b.unknown,
 );
 
-/// Collects every [RegionId] reachable from [root] inside [module] iteratively (zero native recursion).
+/// Collects every `RegionId` reachable from [root] inside [module] iteratively (zero native recursion).
 ///
 /// Mirrors `agent_mem::collect_func_regions_iter`.
 collect_func_regions_iter(module: ZirModule, root: RegionId) -> [RegionId] {
@@ -122,17 +122,24 @@ collect_func_regions_iter(module: ZirModule, root: RegionId) -> [RegionId] {
   }.out
 }
 
+/// Pushes every `RegionId` in [xs] onto [stk] using an element-push loop.
+local push_region_ids(xs: [RegionId], stk: [RegionId]) -> [RegionId] = loop i {
+  initial .acc = stk;
+  while i < xs.len;
+  acc' = match xs[i] { #outOfBounds -> acc, rid -> acc.push(rid) };
+}.acc;
+
 /// Pushes child regions owned by [nd] onto [stk].
 local push_node_subregions(module: ZirModule, nd: Node, stk: [RegionId]) -> [RegionId] = match nd.kind {
   #lambda(body, _, _) -> stk.push(body),
   #theta(body) -> stk.push(body),
   #gamma(branches) -> match zir_region_pool_slice(module, branches) {
     #none -> stk,
-    #some(xs) -> stk.concat(xs),
+    #some(xs) -> push_region_ids(xs, stk),
   },
   #parBool(_, _, branches) -> match zir_region_pool_slice(module, branches) {
     #none -> stk,
-    #some(xs) -> stk.concat(xs),
+    #some(xs) -> push_region_ids(xs, stk),
   },
   #elseHandle(body, arms, default_arm) -> {
     s1 = stk.push(body);
@@ -149,7 +156,7 @@ local push_node_subregions(module: ZirModule, nd: Node, stk: [RegionId]) -> [Reg
   _ -> stk,
 };
 
-/// Pure projection from an already-compiled [ZirModule] and [ModuleRcPlan].
+/// Pure projection from an already-compiled `ZirModule` and `ModuleRcPlan`.
 ///
 /// Mirrors `agent_mem::project_module_rc_plan`.
 project_module_rc_plan(
@@ -184,7 +191,7 @@ project_module_rc_plan(
   )
 }
 
-/// Projects memory, alias, and Perceus RC counts for one [FuncDef].
+/// Projects memory, alias, and Perceus RC counts for one `FuncDef`.
 local project_func(
   module: ZirModule,
   rc_plan: ModuleRcPlan,
@@ -263,7 +270,7 @@ local project_func(
   )
 }
 
-/// Tallies value representation and alias counts for every [ValueId] in [vids].
+/// Tallies value representation and alias counts for every `ValueId` in [vids].
 local tally_values(
   module: ZirModule,
   rc_plan: ModuleRcPlan,

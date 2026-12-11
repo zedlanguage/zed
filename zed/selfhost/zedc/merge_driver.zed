@@ -79,9 +79,9 @@ format_conflict(ours: Utf8String, theirs: Utf8String) -> Utf8String {
 /// Mirrors `decl_merge_key`.
 ///
 /// ## Params
-/// - [ast]: Parsed AST arena.
-/// - [id]: Declaration handle.
-/// - [it]: Symbol interner.
+/// - [ast]: Parsed `AstArena`.
+/// - [id]: Declaration `DeclId` handle.
+/// - [it]: Symbol `StringInterner`.
 /// - [idx]: Source declaration index fallback.
 ///
 /// ## Returns
@@ -112,13 +112,14 @@ decl_merge_key(ast: AstArena, id: DeclId, it: StringInterner, idx: int) -> Utf8S
   }
 }
 
-/// Parses [source] into `(declaration_order, key_to_text)` in `O(n)` time.
+/// Parses [source] into `(declaration_order, key_to_text)` in `O(n)` time, canonicalizing before slicing so
+/// pure formatting/whitespace differences never trigger spurious 3-way merge conflicts.
 ///
 /// Mirrors `parse_decl_map`.
 ///
 /// ## Params
 /// - [source]: Input `.zed` source text.
-/// - [mode]: Active syntax mode.
+/// - [mode]: Active `SyntaxMode`.
 ///
 /// ## Returns
 /// `#ok((order, decl_map))` or `#err(reason)` on parse failure.
@@ -128,19 +129,30 @@ parse_decl_map(source: Utf8String, mode: SyntaxMode) -> #ok(([Utf8String], Map(U
   if parsed.errors.len > 0 {
     #err("cannot structurally merge file with " ++ diag_int_dec(parsed.errors.len) ++ " parse error(s)")
   } else {
+    canonical = match format_source_canonical_with_mode(file_id_new(0), source, mode) {
+      #parseFailed(_) -> source,
+      #reparseFailed(_) -> source,
+      #astMismatch(_) -> source,
+      #commentRelocated(_) -> source,
+      out -> out.formatted,
+    };
+    (canon_it, canon_parsed) = parse_module_with_mode(file_id_new(0), canonical, interner_new(), mode);
+    (src_text, active_parsed, active_it) = if canon_parsed.errors.len == 0 {
+      (canonical, canon_parsed, canon_it)
+    } else { (source, parsed, it) };
     st = loop idx {
       initial .order: [Utf8String] = [];
       initial .tbl: Map(Utf8String, Utf8String) = Map();
-      while idx < parsed.top_decls.len;
-      raw = parsed.top_decls[idx] else #outOfBounds -> -1;
-      (order', tbl') = match arena_decl_span(parsed.arena, raw) {
+      while idx < active_parsed.top_decls.len;
+      raw = active_parsed.top_decls[idx] else #outOfBounds -> -1;
+      (order', tbl') = match arena_decl_span(active_parsed.arena, raw) {
         #none -> (order, tbl),
         sp -> {
-          lo = min(sp.start.raw, source.byte_len);
-          hi = min(sp.end.raw, source.byte_len);
+          lo = min(sp.start.raw, src_text.byte_len);
+          hi = min(sp.end.raw, src_text.byte_len);
           if lo < hi {
-            key = decl_merge_key(parsed.arena, raw, it, idx);
-            text = str_trim(str_slice_bytes_safe(source, lo, hi));
+            key = decl_merge_key(active_parsed.arena, raw, active_it, idx);
+            text = str_trim(str_slice_bytes_safe(src_text, lo, hi));
             next_order = if tbl.contains(key) then order else order.push(key);
             (next_order, tbl.set(key, text))
           } else { (order, tbl) }
@@ -200,7 +212,7 @@ local resolve_one_decl(b: Utf8String | #none, o: Utf8String | #none, t: Utf8Stri
 /// - [base_src]: Common ancestor `.zed` source.
 /// - [ours_src]: Current branch `.zed` source.
 /// - [theirs_src]: Incoming branch `.zed` source.
-/// - [mode]: Surface syntax polarity.
+/// - [mode]: Surface `SyntaxMode` polarity.
 ///
 /// ## Returns
 /// `#ok(MergeResult)` or `#err(reason)` on parse failure.

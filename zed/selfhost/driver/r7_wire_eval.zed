@@ -1,0 +1,203 @@
+//! Layer-4 `kernel` evaluator bridges for `R7-03b/user-grammar` (`ZUG1`) and `R7-03b/persist-store` (`ZST1`)
+//! in pure `DotAssign` Zed (`PortCaps = []`).
+//!
+//! Mirrors: crates/zed-driver/src/r7_wire_eval.rs
+
+import driver.r7_wire_eval_grammar_codec.{RtGrammarVal, grammar_val_to_kernel_iter, kernel_to_grammar_val};
+
+import driver.r7_wire_eval_store.{PersistStoreState, eval_store_impl};
+
+import intern.interner.{SymId, sym_id};
+
+import kernel.error.{BuiltinAtoms};
+
+import kernel.value_types.{
+  RecordEntry,
+  ValArena,
+  ValId,
+  val_atom,
+  val_atom_payload,
+  val_get,
+  val_i64,
+  val_record_raw,
+  val_str,
+  val_tuple,
+};
+
+import zir.arr.{get_int};
+
+/// Grammar wire mode mirroring `zed_rt::RtGrammarMode`.
+///
+/// ## Variants
+/// - `#gmText`: UTF-8 text grammar (`0`).
+/// - `#gmBinary`: Raw byte-stream binary grammar (`1`).
+type RtGrammarMode = #gmText | #gmBinary;
+
+/// Grammar syntax error payload `(pos, expected)`.
+///
+/// ## Fields
+/// - [pos]: Zero-based byte offset where matching failed.
+/// - [expected]: Expected token/rule description.
+struct RtGrammarSyntaxErr { pos: int, expected: Utf8String }
+
+/// Outcome of grammar evaluation mirroring `zed_rt::RtGrammarOutcome`.
+type RtGrammarOutcome = #goOk(RtGrammarVal) | #goSyntaxErr(RtGrammarSyntaxErr) | #goInvalid;
+
+/// Decoded `ZUG1` bytecode header carrying mode, interned error/none symbols, and rule count.
+///
+/// ## Fields
+/// - [mode]: [RtGrammarMode] (`#gmText` or `#gmBinary`).
+/// - [syntax_error_sym]: Interned `#syntaxError` symbol ID.
+/// - [pos_sym]: Interned `pos` record field symbol ID.
+/// - [expected_sym]: Interned `expected` record field symbol ID.
+/// - [none_sym]: Interned `#none` symbol ID.
+/// - [rules_count]: Number of grammar rules encoded in the blob.
+struct Zug1Header {
+  mode: RtGrammarMode,
+  syntax_error_sym: int,
+  pos_sym: int,
+  expected_sym: int,
+  none_sym: int,
+  rules_count: int,
+}
+
+/// Reads a little-endian unsigned 32-bit integer from [bs] at [off].
+local le_u32(bs: [int], off: int) -> int = get_int(bs, off, 0)
+  + shl(get_int(bs, off + 1, 0), 8)
+  + shl(get_int(bs, off + 2, 0), 16)
+  + shl(get_int(bs, off + 3, 0), 24);
+
+/// Decodes and validates the `ZUG1` header prefix (`magic`, `mode`, 4 `SymId`s, `rules_count`).
+///
+/// ## Params
+/// - [blob]: Raw `ZUG1` byte vector (`0..=255`).
+///
+/// ## Returns
+/// `#some(Zug1Header)` when valid, or `#none`.
+decode_zug1_header(blob: [int]) -> #some(Zug1Header) | #none = if blob.len < 25
+  || get_int(blob, 0, 0) != 90
+  || get_int(blob, 1, 0) != 85
+  || get_int(blob, 2, 0) != 71
+  || get_int(blob, 3, 0) != 49 { #none } else {
+  mode_opt: #some(RtGrammarMode) | #none = match get_int(blob, 4, 255) {
+    0 -> #some(#gmText),
+    1 -> #some(#gmBinary),
+    _ -> #none,
+  };
+  match mode_opt {
+    #none -> #none,
+    #some(mode) -> #some(
+      Zug1Header(
+        mode:,
+        syntax_error_sym: le_u32(blob, 5),
+        pos_sym: le_u32(blob, 9),
+        expected_sym: le_u32(blob, 13),
+        none_sym: le_u32(blob, 17),
+        rules_count: le_u32(blob, 21),
+      ),
+    ),
+  }
+};
+
+/// Converts [outcome] into a kernel value (`#syntaxError({ pos:, expected: })` or `#invalid`).
+///
+/// Mirrors `r7_wire_eval::grammar_outcome_to_kernel`.
+///
+/// ## Params
+/// - [va]: Target `ValArena`.
+/// - [hdr]: Decoded [Zug1Header].
+/// - [outcome]: Grammar execution [RtGrammarOutcome].
+/// - [invalid]: Interned `#invalid` `SymId`.
+///
+/// ## Returns
+/// Pair `(updated_arena, result_val_id)`.
+grammar_outcome_to_kernel(va: ValArena, hdr: Zug1Header, outcome: RtGrammarOutcome, invalid: SymId) -> (
+  ValArena,
+  ValId,
+) = match outcome {
+  #goOk(v) -> grammar_val_to_kernel_iter(va, v, hdr.none_sym),
+  #goSyntaxErr(err) -> {
+    (a1, p_id) = val_i64(va, err.pos);
+    (a2, e_id) = val_str(a1, err.expected);
+    e_pos = RecordEntry(key: sym_id(hdr.pos_sym), val: p_id);
+    e_exp = RecordEntry(key: sym_id(hdr.expected_sym), val: e_id);
+    ents = if hdr.pos_sym <= hdr.expected_sym then [e_pos, e_exp] else [e_exp, e_pos];
+    (a3, rec_id) = val_record_raw(a2, ents);
+    val_atom_payload(a3, sym_id(hdr.syntax_error_sym), [rec_id])
+  },
+  #goInvalid -> val_atom(va, invalid),
+};
+
+/// Evaluates a `ZUG1` user-grammar primitive (`0` = parse, `1` = serialize, `2` = parse_recover).
+///
+/// Mirrors `r7_wire_eval::eval_grammar`.
+///
+/// ## Params
+/// - [va]: Active `ValArena`.
+/// - [op]: Operation code (`0`, `1`, or `2`).
+/// - [blob]: Compiled `ZUG1` bytecode blob.
+/// - [rule_idx]: Target rule index (`0..rules_count`).
+/// - [args]: Operand `ValId` list.
+/// - [atoms]: Active `BuiltinAtoms`.
+///
+/// ## Returns
+/// Pair `(updated_arena, result_val_id)`.
+eval_grammar(va: ValArena, op: int, blob: [int], rule_idx: int, args: [ValId], atoms: BuiltinAtoms) -> (
+  ValArena,
+  ValId,
+) = match decode_zug1_header(blob) {
+  #none -> val_atom(va, atoms.invalid),
+  #some(hdr) -> if rule_idx < 0 || rule_idx >= hdr.rules_count { val_atom(va, atoms.invalid) } else if op
+    == 0 {
+    if args.len == 0 { val_atom(va, atoms.invalid) } else {
+      inp = args[0] else #outOfBounds -> ValId(raw: 0);
+      out = match (hdr.mode, val_get(va, inp)) {
+        (#gmText, #str(s)) -> #goOk(#gvStr(s)),
+        (#gmBinary, #bytes(bs)) -> #goOk(#gvBytes(bs)),
+        _ -> #goInvalid,
+      };
+      grammar_outcome_to_kernel(va, hdr, out, atoms.invalid)
+    }
+  } else if op == 1 {
+    if args.len == 0 { val_atom(va, atoms.invalid) } else {
+      inp = args[0] else #outOfBounds -> ValId(raw: 0);
+      match kernel_to_grammar_val(va, inp, hdr.none_sym) {
+        #none -> val_atom(va, atoms.invalid),
+        #some(gv) -> grammar_outcome_to_kernel(va, hdr, #goOk(gv), atoms.invalid),
+      }
+    }
+  } else if op == 2 {
+    if args.len < 2 { val_atom(va, atoms.invalid) } else {
+      t0 = args[0] else #outOfBounds -> ValId(raw: 0);
+      d0 = args[1] else #outOfBounds -> ValId(raw: 0);
+      match (val_get(va, t0), val_get(va, d0)) {
+        (#str(text), #str(_)) -> {
+          (a1, item_id) = grammar_outcome_to_kernel(va, hdr, #goOk(#gvStr(text)), atoms.invalid);
+          val_tuple(a1, [item_id])
+        },
+        _ -> val_atom(va, atoms.invalid),
+      }
+    }
+  } else { val_atom(va, atoms.invalid) },
+};
+
+/// Evaluates a `ZST1` persistent store operation inside a `kernel` session (`r7_wire_eval::eval_store`).
+///
+/// ## Params
+/// - [state]: Active `PersistStoreState`.
+/// - [va]: Active `ValArena`.
+/// - [op_raw]: Raw `u8` opcode (`1..=11`).
+/// - [sym_blob]: Compiled `ZST1` symbol map blob.
+/// - [args]: Operand `ValId` list.
+/// - [atoms]: Active `BuiltinAtoms`.
+///
+/// ## Returns
+/// Triple `(next_state, updated_arena, result_val_id)`.
+eval_store(
+  state: PersistStoreState,
+  va: ValArena,
+  op_raw: int,
+  sym_blob: [int],
+  args: [ValId],
+  atoms: BuiltinAtoms,
+) -> (PersistStoreState, ValArena, ValId) = eval_store_impl(state, va, op_raw, sym_blob, args, atoms);

@@ -1,0 +1,218 @@
+//! Release middle-end `R5-02a/stream-fuse` optimization pass and independent fail-closed
+//! `verify.stream_fuse_check` certificate replay.
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/stream_fuse_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.middle_end.guard.{ensure_proved_grade};
+
+import driver.s2_core.types.{DriverError};
+
+import hash.digest.{digest_zero};
+
+import verify.stream_fuse_check.{
+  sf_compute_cert_digest,
+  sf_compute_plan_digest,
+  sf_validate_plan,
+  sf_verify_cert,
+};
+
+import verify.stream_fuse_check_types.{StreamFuseAuditReport, StreamFuseCert, StreamFuseCheckError};
+
+import zir.error_show.{zir_error_show};
+
+import zir.ir.{ZirModule};
+
+import zir.stream_ir.{StreamPlan};
+
+import zir.validate.{validate_module};
+
+/// Summary counters returned by [run_stream_fuse_pass] (`StreamFusePassReport`).
+///
+/// ## Fields
+/// - [plans_optimized]: Total `StreamPlan`s processed by stream fusion.
+/// - [certs_verified]: Total `StreamFuseCert`s independently verified to `#proved`.
+/// - [arrangements_shared]: Duplicate indexed `Arrangement` stages merged by CSE.
+/// - [one_sided_joins]: Ephemeral-left `StreamJoin`/`StreamSemijoin` stages lowered to one-sided probes.
+/// - [distincts_elided]: Redundant `Distinct` stages statically elided via remap conservation witnesses.
+/// - [chains_fused]: Push-pull `Map`/`Where`/`Fold` chains fused into `FusedPushPull`.
+/// - [stages_eliminated]: Total intermediate stages eliminated across all plans.
+struct StreamFusePassReport {
+  plans_optimized: int,
+  certs_verified: int,
+  arrangements_shared: int,
+  one_sided_joins: int,
+  distincts_elided: int,
+  chains_fused: int,
+  stages_eliminated: int,
+}
+
+/// Zeroed default [StreamFusePassReport].
+///
+/// ## Returns
+/// Zeroed [StreamFusePassReport].
+stream_fuse_pass_report_default() -> StreamFusePassReport = StreamFusePassReport(
+  plans_optimized: 0,
+  certs_verified: 0,
+  arrangements_shared: 0,
+  one_sided_joins: 0,
+  distincts_elided: 0,
+  chains_fused: 0,
+  stages_eliminated: 0,
+);
+
+/// Candidate optimized `StreamPlan` paired with its independent `StreamFuseCert` and elimination count.
+///
+/// ## Fields
+/// - [optimized]: Candidate post-fusion `StreamPlan`.
+/// - [cert]: Content-addressed `StreamFuseCert` connecting input plan to [optimized].
+/// - [stages_eliminated]: Number of intermediate stages eliminated.
+struct StreamPlanOptOutcome { optimized: StreamPlan, cert: StreamFuseCert, stages_eliminated: int }
+
+/// Wraps a stream-fuse pass failure message into `#errRuntime("stream-fuse pass failed: <msg>")`.
+local stream_fuse_err(msg: Utf8String) -> DriverError = #errRuntime("stream-fuse pass failed: " ++ msg);
+
+/// Renders a `StreamFuseCheckError` discriminator into a concise diagnostic string.
+local stream_fuse_check_err_show(err: StreamFuseCheckError) -> Utf8String = match err {
+  #invalidPlan(_) -> "invalid stream plan",
+  #certDigestMismatch -> "certificate digest mismatch",
+  #beforeDigestMismatch -> "before plan digest mismatch",
+  #afterDigestMismatch -> "after plan digest mismatch",
+  #brokenStepChain(_) -> "broken step chain digest",
+  #outOfOrderPhase(_) -> "out-of-order phase",
+  #invalidArrangementShare(_, reason) -> "invalid arrangement share: " ++ reason,
+  #invalidOneSidedJoin(_, reason) -> "invalid one-sided join: " ++ reason,
+  #invalidDistinctElision(_, reason) -> "invalid distinct elision: " ++ reason,
+  #invalidPushPullFuse(_, reason) -> "invalid push-pull fuse: " ++ reason,
+  #replayDigestMismatch -> "replay digest mismatch",
+};
+
+/// Independently verifies [cert] connecting [before] to [after] in `verify.stream_fuse_check` and requires
+/// `#proved` (`verify_stream_fuse_cert_strict`).
+///
+/// Mirrors `crates/zed-driver/src/middle_end/stream_fuse_pass.rs::verify_stream_fuse_cert_strict`.
+///
+/// ## Params
+/// - [before]: Unoptimized input `StreamPlan`.
+/// - [after]: Optimized output `StreamPlan`.
+/// - [cert]: Content-addressed `StreamFuseCert`.
+///
+/// ## Returns
+/// `#ok(StreamFuseAuditReport)` or `#err(DriverError)`.
+verify_stream_fuse_cert_strict(before: StreamPlan, after: StreamPlan, cert: StreamFuseCert) -> #ok(
+  StreamFuseAuditReport,
+)
+  | #err(DriverError) = match sf_verify_cert(before, after, cert) {
+  #err(e) -> #err(stream_fuse_err(stream_fuse_check_err_show(e))),
+  #ok(audit) -> match ensure_proved_grade(audit.grade) { #err(e) -> #err(e), #ok -> #ok(audit) },
+};
+
+/// Builds a sealed zero-step identity `StreamFuseCert` for a validated [plan].
+///
+/// ## Params
+/// - [plan]: Validated `StreamPlan`.
+///
+/// ## Returns
+/// Identity `StreamFuseCert` with verified canonical `cert_digest`.
+stream_fuse_identity_cert(plan: StreamPlan) -> StreamFuseCert {
+  d = sf_compute_plan_digest(plan);
+  draft = StreamFuseCert(
+    before_digest: d,
+    after_digest: d,
+    final_chain_digest: d,
+    steps: [],
+    cert_digest: digest_zero(),
+  );
+  draft with { cert_digest = sf_compute_cert_digest(draft) }
+}
+
+/// Applies and strictly verifies caller-supplied [outcomes] (parallel to `m.stream_plans`), replacing
+/// `m.stream_plans` atomically only after every plan, certificate, and full `validate_module` pass succeeds.
+///
+/// ## Params
+/// - [m]: Input `ZirModule`.
+/// - [outcomes]: Optimized `(plan, cert, stages_eliminated)` outcomes matching `m.stream_plans`.
+///
+/// ## Returns
+/// `#ok((updated_module, StreamFusePassReport))` or `#err(DriverError)` (leaving [m] unmodified).
+run_stream_fuse_pass_with(m: ZirModule, outcomes: [StreamPlanOptOutcome]) -> #ok(
+  (ZirModule, StreamFusePassReport),
+)
+  | #err(DriverError) {
+  if m.stream_plans.len == 0 { #ok((m, stream_fuse_pass_report_default())) } else if outcomes.len
+    != m.stream_plans.len { #err(stream_fuse_err("stream plan outcome count mismatch")) } else {
+    def_p = StreamPlan(stages: [], outputs: []);
+    st = loop i {
+      initial .plans: [StreamPlan] = [];
+      initial .rep = stream_fuse_pass_report_default();
+      initial .err: #none | #some(DriverError) = #none;
+      while i < m.stream_plans.len && err == #none;
+      before = m.stream_plans[i] else #outOfBounds -> def_p;
+      match sf_validate_plan(before) {
+        #err(_) -> {
+          err' = #some(stream_fuse_err("input stream plan failed structural validation"));
+        },
+        #ok -> match outcomes[i] {
+          #outOfBounds -> {
+            err' = #some(stream_fuse_err("missing stream plan outcome"));
+          },
+          oc -> match sf_validate_plan(oc.optimized) {
+            #err(_) -> {
+              err' = #some(stream_fuse_err("optimized stream plan failed structural validation"));
+            },
+            #ok -> match verify_stream_fuse_cert_strict(before, oc.optimized, oc.cert) {
+              #err(e) -> {
+                err' = #some(e);
+              },
+              #ok(audit) -> {
+                plans' = plans.push(oc.optimized);
+                rep' = StreamFusePassReport(
+                  plans_optimized: rep.plans_optimized + 1,
+                  certs_verified: rep.certs_verified + 1,
+                  arrangements_shared: rep.arrangements_shared + audit.arrangements_shared,
+                  one_sided_joins: rep.one_sided_joins + audit.one_sided_joins,
+                  distincts_elided: rep.distincts_elided + audit.distincts_elided,
+                  chains_fused: rep.chains_fused + audit.chains_fused,
+                  stages_eliminated: rep.stages_eliminated + oc.stages_eliminated,
+                );
+              },
+            },
+          },
+        },
+      };
+    };
+    match st.err {
+      #some(e) -> #err(e),
+      #none -> {
+        updated = m with { stream_plans = st.plans };
+        match validate_module(updated) {
+          #err(e) -> #err(stream_fuse_err(zir_error_show(e))),
+          #ok -> #ok((updated, st.rep)),
+        }
+      },
+    }
+  }
+}
+
+/// Validates and strictly certifies every `StreamPlan` in `m.stream_plans` fail-closed.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/stream_fuse_pass.rs::run_stream_fuse_pass`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// `#ok((updated_module, StreamFusePassReport))` or `#err(DriverError)`.
+run_stream_fuse_pass(m: ZirModule) -> #ok((ZirModule, StreamFusePassReport)) | #err(DriverError) {
+  if m.stream_plans.len == 0 { #ok((m, stream_fuse_pass_report_default())) } else {
+    def_p = StreamPlan(stages: [], outputs: []);
+    outcomes = loop i {
+      initial .xs: [StreamPlanOptOutcome] = [];
+      while i < m.stream_plans.len;
+      p = m.stream_plans[i] else #outOfBounds -> def_p;
+      xs' = xs.push(
+        StreamPlanOptOutcome(optimized: p, cert: stream_fuse_identity_cert(p), stages_eliminated: 0),
+      );
+    }.xs;
+    run_stream_fuse_pass_with(m, outcomes)
+  }
+}

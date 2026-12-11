@@ -135,7 +135,7 @@ struct CheckedCostFn {
   memory_contract: CheckMemoryContract,
 }
 
-/// Bridges a [CheckSizeVar] into a verifier [SizeVar].
+/// Bridges a [CheckSizeVar] into a verifier `SizeVar`.
 ///
 /// Mirrors `bridge_var`.
 ///
@@ -143,7 +143,7 @@ struct CheckedCostFn {
 /// - [v]: Checker size variable.
 ///
 /// ## Returns
-/// Matching verifier [SizeVar].
+/// Matching verifier `SizeVar`.
 bridge_var(v: CheckSizeVar) -> SizeVar = match v {
   #param(i) -> #param(i),
   #len(i) -> #len(i),
@@ -152,7 +152,7 @@ bridge_var(v: CheckSizeVar) -> SizeVar = match v {
   #fieldSize(i, s) -> #fieldSize(i, s),
 };
 
-/// Bridges an array of [CheckVarFactor] into verifier [VarFactor] entries.
+/// Bridges an array of [CheckVarFactor] into verifier `VarFactor` entries.
 local bridge_var_factors(xs: [CheckVarFactor]) -> [VarFactor] {
   loop i {
     initial .out: [VarFactor] = [];
@@ -161,7 +161,7 @@ local bridge_var_factors(xs: [CheckVarFactor]) -> [VarFactor] {
   }.out
 }
 
-/// Bridges a [CheckCostMono] into a verifier [CostMonomial].
+/// Bridges a [CheckCostMono] into a verifier `CostMonomial`.
 ///
 /// Mirrors `bridge_mono`.
 ///
@@ -169,7 +169,7 @@ local bridge_var_factors(xs: [CheckVarFactor]) -> [VarFactor] {
 /// - [m]: Checker monomial.
 ///
 /// ## Returns
-/// Matching verifier [CostMonomial].
+/// Matching verifier `CostMonomial`.
 bridge_mono(m: CheckCostMono) -> CostMonomial {
   poly = bridge_var_factors(m.poly);
   logs = bridge_var_factors(m.logs);
@@ -184,7 +184,7 @@ bridge_mono(m: CheckCostMono) -> CostMonomial {
   CostMonomial(poly:, logs:, exps:)
 }
 
-/// Bridges a [CheckCostExpr] into a verifier [CostExpr].
+/// Bridges a [CheckCostExpr] into a verifier `CostExpr`.
 ///
 /// Mirrors `bridge_expr`.
 ///
@@ -192,7 +192,7 @@ bridge_mono(m: CheckCostMono) -> CostMonomial {
 /// - [e]: Checker cost expression.
 ///
 /// ## Returns
-/// Matching verifier [CostExpr].
+/// Matching verifier `CostExpr`.
 bridge_expr(e: CheckCostExpr) -> CostExpr = match e {
   #unbounded -> #unbounded,
   #sum(ts) -> {
@@ -208,7 +208,7 @@ bridge_expr(e: CheckCostExpr) -> CostExpr = match e {
   },
 };
 
-/// Bridges a [CheckCostClaim] into a verifier [CostClaim].
+/// Bridges a [CheckCostClaim] into a verifier `CostClaim`.
 ///
 /// Mirrors `bridge_claim`.
 ///
@@ -216,13 +216,13 @@ bridge_expr(e: CheckCostExpr) -> CostExpr = match e {
 /// - [c]: Checker claim.
 ///
 /// ## Returns
-/// Matching verifier [CostClaim].
+/// Matching verifier `CostClaim`.
 bridge_claim(c: CheckCostClaim) -> CostClaim {
   kind: CostClaimKind = match c.kind { #bigO -> #bigO, #littleO -> #littleO, #atMost -> #atMost };
   CostClaim(kind:, bound: bridge_expr(c.bound))
 }
 
-/// Bridges a [CheckMemoryContract] into a verifier [MemoryContract].
+/// Bridges a [CheckMemoryContract] into a verifier `MemoryContract`.
 ///
 /// Mirrors `bridge_mem`.
 ///
@@ -230,7 +230,7 @@ bridge_claim(c: CheckCostClaim) -> CostClaim {
 /// - [m]: Checker memory contract.
 ///
 /// ## Returns
-/// Matching verifier [MemoryContract].
+/// Matching verifier `MemoryContract`.
 bridge_mem(m: CheckMemoryContract) -> MemoryContract {
   MemoryContract(
     noalloc: m.noalloc,
@@ -240,7 +240,7 @@ bridge_mem(m: CheckMemoryContract) -> MemoryContract {
   )
 }
 
-/// Converts a checked function cost summary [cf] into an independent verifier [CostCert].
+/// Converts a checked function cost summary [cf] into an independent verifier `CostCert`.
 ///
 /// Mirrors `checked_fn_to_cert`.
 ///
@@ -249,7 +249,7 @@ bridge_mem(m: CheckMemoryContract) -> MemoryContract {
 /// - [unit_cost_required]: `true` when the enclosing unit declared `@cost(#required);`.
 ///
 /// ## Returns
-/// Independent [CostCert] ready for `verify.cost_cert.cost_verify`.
+/// Independent `CostCert` ready for `verify.cost_cert.cost_verify`.
 checked_fn_to_cert(cf: CheckedCostFn, unit_cost_required: bool) -> CostCert {
   wc: OptCostClaim = match cf.work_claim { #none -> #none, #some(c) -> #some(bridge_claim(c)) };
   dc: OptCostClaim = match cf.depth_claim { #none -> #none, #some(c) -> #some(bridge_claim(c)) };

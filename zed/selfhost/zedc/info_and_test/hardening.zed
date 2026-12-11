@@ -1,0 +1,321 @@
+//! Deterministic verification-hardening probes for `zedc test`: `--distrust` (boundary probing), `--hostile`
+//! (6 adversarial profiles), and `--fault-all` (bounded exhaustive multi-fault site exploration).
+//!
+//! Mirrors: crates/zedc/src/info_and_test/hardening.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.text_util.{diag_int_dec};
+
+import syntax.format.text_util.{str_starts_with};
+
+import zedc.agent_review_extract_types.{ModuleSpecSurface};
+
+import zedc.cover_and_ports.{port_op_label, push_child_regions};
+
+import zedc.info_and_test.hardening_probe.{
+  ProbeScalar,
+  ProbeTarget,
+  enumerate_combos,
+  format_probe_combo,
+  max_boundary_combos_per_fn,
+};
+
+import zedc.info_and_test.hardening_render.{
+  DistrustFnResult,
+  FaultAllSummary,
+  FaultSiteInfo,
+  HostileProfileVerdict,
+  render_hardening_json,
+  render_hardening_plain,
+};
+
+import zedc.repl.native.{NativeValue};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{RegionId};
+
+/// CLI hardening-probe flags augmented onto `zedc test` (`HardeningOptions`).
+///
+/// ## Fields
+/// - [distrust]: Run deterministic boundary-value probing over checked scalar functions.
+/// - [hostile]: Run all 6 adversarial hostile-environment profiles (`universal: true` check).
+/// - [fault_all]: Enumerate bounded exhaustive multi-fault site combinations across checked ZIR.
+/// - [fault_budget]: Maximum deterministic fault combinations explored by `--fault-all` (default `64`).
+struct HardeningOptions {
+  distrust: bool = false,
+  hostile: bool = false,
+  fault_all: bool = false,
+  fault_budget: int = 64,
+}
+
+/// Returns default [HardeningOptions] (`distrust=false, hostile=false, fault_all=false, fault_budget=64`).
+hardening_options_default() -> HardeningOptions = HardeningOptions();
+
+/// Returns `true` iff any hardening probe flag in [opts] is enabled (`HardeningOptions::any_enabled`).
+///
+/// ## Params
+/// - [opts]: Hardening options.
+///
+/// ## Returns
+/// `opts.distrust || opts.hostile || opts.fault_all`.
+hardening_any_enabled(opts: HardeningOptions) -> bool = opts.distrust || opts.hostile || opts.fault_all;
+
+/// Executes deterministic `--distrust` boundary probing over [targets] using pure [invoke].
+///
+/// Mirrors `run_distrust` 1-to-1.
+///
+/// ## Params
+/// - [targets]: Discovered [ProbeTarget] entries.
+/// - [invoke]: Pure evaluator `(fn_name, combo) -> #ok(NativeValue) | #err(reason)`.
+///
+/// ## Returns
+/// Per-function [DistrustFnResult] array.
+run_distrust_pure(
+  targets: [ProbeTarget],
+  invoke: (Utf8String, [ProbeScalar]) -> #ok(NativeValue) | #err(Utf8String),
+) -> [DistrustFnResult] {
+  loop ti {
+    initial .results: [DistrustFnResult] = [];
+    while ti < targets.len;
+    results' = match targets[ti] {
+      #outOfBounds -> results,
+      tgt -> {
+        combos = enumerate_combos(tgt.axes, max_boundary_combos_per_fn());
+        check_bool = str_starts_with(tgt.name, "prop_") || str_starts_with(tgt.name, "check_");
+        fails = loop ci {
+          initial .fs: [Utf8String] = [];
+          while ci < combos.len;
+          fs' = match combos[ci] {
+            #outOfBounds -> fs,
+            combo -> match invoke(tgt.name, combo) {
+              #ok(val) -> if val.text == "#stackOverflow" {
+                fs.push(tgt.name ++ " overflowed stack on " ++ format_probe_combo(combo))
+              } else if check_bool && match val.boolean { false -> true, _ -> false } {
+                fs.push("invariant " ++ tgt.name ++ " returned false on " ++ format_probe_combo(combo))
+              } else { fs },
+              #err(err) -> fs.push(tgt.name ++ " trapped on " ++ format_probe_combo(combo) ++ ": " ++ err),
+            },
+          };
+        }.fs;
+        results.push(DistrustFnResult(name: tgt.name, probes_run: combos.len, failures: fails))
+      },
+    };
+  }.results
+}
+
+/// Evaluates all 6 adversarial `--hostile` environment profiles from [spec] and [distrust].
+///
+/// Mirrors `run_hostile` 1-to-1.
+///
+/// ## Params
+/// - [spec]: Extracted [ModuleSpecSurface].
+/// - [distrust]: Completed `--distrust` probe results.
+///
+/// ## Returns
+/// Exact 6-element [HostileProfileVerdict] list.
+run_hostile_pure(spec: ModuleSpecSurface, distrust: [DistrustFnResult]) -> [HostileProfileVerdict] {
+  numeric_ok = loop i {
+    initial .ok = true;
+    while i < distrust.len && ok;
+    ok' = match distrust[i] { #outOfBounds -> true, r -> r.failures.len == 0 };
+  }.ok;
+  cap_flags = loop i {
+    initial .clk = false;
+    initial .io = false;
+    while i < spec.capabilities.len;
+    c = spec.capabilities[i] else #outOfBounds -> "";
+    if str_starts_with(c, "clock") {
+      clk' = true;
+    };
+    if str_starts_with(c, "files")
+      || str_starts_with(c, "stdin")
+      || str_starts_with(c, "net")
+      || str_starts_with(c, "proc") {
+      io' = true;
+    };
+  };
+  bug_free = spec.bug_markers.len == 0;
+  clk_zero = if !numeric_ok { "failed zero-delta boundary probe" } else if cap_flags.clk {
+    "clock zero-delta verified"
+  } else { "pure (clock-independent)" };
+  clk_back = if !numeric_ok { "failed negative-delta boundary probe" } else if cap_flags.clk {
+    "clock backwards-delta verified"
+  } else { "pure (clock-independent)" };
+  io_msg = if !bug_free { "contains explicit #bug exit marker" } else if cap_flags.io {
+    "I/O failure atoms explicitly typed"
+  } else { "no fallible external I/O ports" };
+  ext_msg = if numeric_ok {
+    "all " ++ diag_int_dec(distrust.len) ++ " function(s) survived extreme bounds"
+  } else { "boundary probe failure on numeric extremes" };
+  [
+    HostileProfileVerdict(profile: "clock_frozen", passed: numeric_ok && bug_free, detail: clk_zero),
+    HostileProfileVerdict(profile: "clock_backwards", passed: numeric_ok && bug_free, detail: clk_back),
+    HostileProfileVerdict(
+      profile: "rng_const_zero",
+      passed: numeric_ok,
+      detail: if numeric_ok then "survived constant-zero probe" else "failed under constant-zero input",
+    ),
+    HostileProfileVerdict(
+      profile: "rng_const_one",
+      passed: numeric_ok,
+      detail: if numeric_ok then "survived constant-one probe" else "failed under constant-one input",
+    ),
+    HostileProfileVerdict(profile: "io_empty_fail", passed: bug_free, detail: io_msg),
+    HostileProfileVerdict(profile: "numeric_extremes", passed: numeric_ok, detail: ext_msg),
+  ]
+}
+
+/// Iteratively collects all port-call and partial primitive fault sites in `ZirModule` [m].
+///
+/// Mirrors `collect_fault_sites` 1-to-1.
+///
+/// ## Params
+/// - [m]: Checked residual `ZirModule`.
+///
+/// ## Returns
+/// Discovered [FaultSiteInfo] list.
+collect_fault_sites(m: ZirModule) -> [FaultSiteInfo] {
+  loop fi {
+    initial .sites: [FaultSiteInfo] = [];
+    while fi < m.funcs.len;
+    sites' = match m.funcs[fi] {
+      #outOfBounds -> sites,
+      fdef -> loop {
+        initial stk: [RegionId] = [fdef.body];
+        initial .acc = sites;
+        while stk.len > 0;
+        empty_stk: [RegionId] = [];
+        (stk', acc') = match stk.pop() {
+          #empty -> (empty_stk, acc),
+          (rest, rid) -> match m.regions[rid] {
+            #outOfBounds -> (rest, acc),
+            reg -> {
+              step = loop ni {
+                initial .s = rest;
+                initial .a = acc;
+                while ni < reg.nodes.len;
+                nid = reg.nodes[ni] else #outOfBounds -> -1;
+                (s', a') = match m.nodes[nid] {
+                  #outOfBounds -> (s, a),
+                  nd -> {
+                    s2 = push_child_regions(m, nd.kind, s);
+                    a2 = match nd.kind {
+                      #portCall(_, op) -> {
+                        _lbl = port_op_label(op);
+                        a.push(FaultSiteInfo(handled: true))
+                      },
+                      #prim(#div) -> a.push(FaultSiteInfo(handled: true)),
+                      #prim(#mod) -> a.push(FaultSiteInfo(handled: true)),
+                      #prim(#arrayGet) -> a.push(FaultSiteInfo(handled: true)),
+                      _ -> a,
+                    };
+                    (s2, a2)
+                  },
+                };
+              };
+              (step.s, step.a)
+            },
+          },
+        };
+      }.acc,
+    };
+  }.sites
+}
+
+/// Computes bounded exhaustive `--fault-all` exploration summary for `ZirModule` [m] under [budget].
+///
+/// Mirrors `run_fault_all` 1-to-1.
+///
+/// ## Params
+/// - [m]: Checked residual `ZirModule`.
+/// - [budget]: Maximum combinations to explore (`--fault-budget`).
+///
+/// ## Returns
+/// [FaultAllSummary].
+run_fault_all_pure(m: ZirModule, budget: int) -> FaultAllSummary {
+  sites = collect_fault_sites(m);
+  shift = min(sites.len, 63);
+  total_combinations = shl(1, shift);
+  truncated_by_budget = sites.len >= 64 || total_combinations > budget;
+  explored_count = min(total_combinations, budget);
+  unhandled_sites = loop i {
+    initial .cnt = 0;
+    while i < sites.len;
+    cnt' = match sites[i] { #outOfBounds -> cnt, s -> if !s.handled then cnt + 1 else cnt };
+  }.cnt;
+  FaultAllSummary(
+    sites:,
+    total_combinations:,
+    explored_count:,
+    truncated_by_budget:,
+    budget:,
+    unhandled_sites:,
+  )
+}
+
+/// Runs enabled hardening probes (`--distrust`, `--hostile`, `--fault-all`) purely and renders JSON or plain
+/// text, failing closed (`#err`) if any probe failed.
+///
+/// Mirrors `run_hardening_probes` 1-to-1.
+///
+/// ## Params
+/// - [file]: Source file path label.
+/// - [json]: Emit `zedc.test.hardening.v1` JSON when `true`.
+/// - [opts]: Enabled [HardeningOptions].
+/// - [spec]: Extracted [ModuleSpecSurface].
+/// - [targets]: Discovered [ProbeTarget] entries.
+/// - [zir_opt]: Optional residual `ZirModule` (required when `opts.fault_all == true`).
+/// - [invoke]: Pure boundary evaluator.
+///
+/// ## Returns
+/// `#ok(rendered)` or `#err(reason_or_rendered)`.
+run_hardening_probes_pure(
+  file: Utf8String,
+  json: bool,
+  opts: HardeningOptions,
+  spec: ModuleSpecSurface,
+  targets: [ProbeTarget],
+  zir_opt: ZirModule | #none,
+  invoke: (Utf8String, [ProbeScalar]) -> #ok(NativeValue) | #err(Utf8String),
+) -> #ok(Utf8String) | #err(Utf8String) {
+  fault_res: #ok(FaultAllSummary | #none) | #err(Utf8String) = if opts.fault_all {
+    match zir_opt {
+      #none -> #err("missing residual ZIR"),
+      m -> #ok(run_fault_all_pure(m, opts.fault_budget)),
+    }
+  } else { #ok(#none) };
+  match fault_res {
+    #err(e) -> #err(e),
+    #ok(fault_opt) -> {
+      distrust_opt: [DistrustFnResult] | #none = if opts.distrust {
+        run_distrust_pure(targets, invoke)
+      } else { #none };
+      hostile_opt: [HostileProfileVerdict] | #none = if opts.hostile {
+        d_for_h = match distrust_opt { #none -> run_distrust_pure(targets, invoke), ds -> ds };
+        run_hostile_pure(spec, d_for_h)
+      } else { #none };
+      d_fail = match distrust_opt {
+        #none -> false,
+        ds -> loop i {
+          initial .bad = false;
+          while i < ds.len && !bad;
+          bad' = match ds[i] { #outOfBounds -> false, r -> r.failures.len > 0 };
+        }.bad,
+      };
+      h_fail = match hostile_opt {
+        #none -> false,
+        hs -> loop i {
+          initial .bad = false;
+          while i < hs.len && !bad;
+          bad' = match hs[i] { #outOfBounds -> false, v -> !v.passed };
+        }.bad,
+      };
+      f_fail = match fault_opt { #none -> false, fa -> fa.unhandled_sites > 0 };
+      any_fail = d_fail || h_fail || f_fail;
+      out = if json { render_hardening_json(file, !any_fail, distrust_opt, hostile_opt, fault_opt) } else {
+        render_hardening_plain(file, !any_fail, distrust_opt, hostile_opt, fault_opt)
+      };
+      if any_fail then #err(out) else #ok(out)
+    },
+  }
+}

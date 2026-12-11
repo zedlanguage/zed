@@ -1,0 +1,324 @@
+//! Typed `?` hole query engine (`zedc query --holes`, `R9-04c`, `design/04-01 §1.1`).
+//!
+//! Mirrors: crates/zed-driver/src/agent_query_holes.rs
+
+import diag.repair.{RepairOption, repair_safety_as_str};
+
+import driver.agent_handles.{DeclEntry, extract_decl_entries};
+
+import driver.agent_json.{hash_source_hex};
+
+import driver.agent_query_holes_render.{
+  HoleQueryCandidate,
+  HoleQueryEntry,
+  HoleQueryRepair,
+  TypedHoleKind,
+  TypedHolesOutput,
+  hole_entry_sentinel,
+  render_typed_holes,
+  render_typed_holes_json,
+  render_typed_holes_plain,
+  typed_hole_kind_as_str,
+};
+
+import driver.agent_query_render.{enclosing_decl_name};
+
+import driver.s1_core.error.{DriverError, io_err, rt_err};
+
+import driver.s1_core.text.{str_cmp};
+
+import intern.interner.{interner_new};
+
+import span.source.{source_map_get, source_map_new};
+
+import span.source_file.{SourceFile};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_ty, arena_type_span};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.parser.{parse_module_with_mode};
+
+/// Checker-produced typed hole record input mirroring `zed_check::TypedHoleRecord`.
+///
+/// ## Fields
+/// - [span]: Byte span of the `?` hole token.
+/// - [kind]: Canonical hole kind (`#expr` or `#typeHole`).
+/// - [enclosing_fn]: Enclosing function, method, or binding declaration name.
+/// - [expected_type]: Canonical printed expected or inferred surface type.
+/// - [in_scope_candidates]: Subtype-compatible in-scope candidates.
+/// - [repairs]: Verified surface repair options.
+struct TypedHoleRecordInput {
+  span: Span,
+  kind: TypedHoleKind,
+  enclosing_fn: Utf8String,
+  expected_type: Utf8String,
+  in_scope_candidates: [HoleQueryCandidate],
+  repairs: [RepairOption],
+}
+
+/// Projects checked [records] into deterministic source-ordered [TypedHolesOutput].
+///
+/// Mirrors `agent_query_holes::query_typed_holes` over pre-checked hole records (`PortCaps = []`).
+///
+/// ## Params
+/// - [file_name]: Logical source file path or label.
+/// - [source]: Raw `.zed` source text.
+/// - [sf]: Indexed `SourceFile` for line/column resolution.
+/// - [records]: Checker-emitted [TypedHoleRecordInput] array.
+///
+/// ## Returns
+/// Deterministic sorted and deduplicated [TypedHolesOutput].
+query_typed_holes_from_records(
+  file_name: Utf8String,
+  source: Utf8String,
+  sf: SourceFile,
+  records: [TypedHoleRecordInput],
+) -> TypedHolesOutput {
+  user_len = source.byte_len;
+  raw = loop i {
+    initial .acc: [HoleQueryEntry] = [];
+    while i < records.len;
+    acc' = match records[i] {
+      #outOfBounds -> acc,
+      rec -> if !rec.span.is_synthetic && rec.span.start.raw <= user_len {
+        acc.push(convert_hole_record(file_name, sf, rec))
+      } else { acc },
+    };
+  }.acc;
+  TypedHolesOutput(file: file_name, unit_hash: hash_source_hex(source), holes: sort_dedup_holes(raw))
+}
+
+/// Scans [source] parsed under [mode] for all syntactic `?` expression and type holes.
+///
+/// Pure parse-only entry point (`PortCaps = []`) matching `agent_query_holes::query_typed_holes` ordering.
+///
+/// ## Params
+/// - [file_name]: Logical source file path or label.
+/// - [source]: Raw `.zed` source text.
+/// - [mode]: Surface `SyntaxMode` (`#legacy` or `#dotAssign`).
+///
+/// ## Returns
+/// `#ok(TypedHolesOutput)` or `#err(DriverError)`.
+query_typed_holes_parsed(file_name: Utf8String, source: Utf8String, mode: SyntaxMode) -> #ok(TypedHolesOutput)
+  | #err(DriverError) = match source_map_new().add_file(file_name, source) {
+  #fileTooLarge(_, _) -> #err(io_err("source file too large")),
+  #tooManyFiles -> #err(io_err("too many source files")),
+  (sources, file_id) -> {
+    (interner, parsed) = parse_module_with_mode(file_id, source, interner_new(), mode);
+    match source_map_get(sources, file_id) {
+      #none -> #err(rt_err("missing source file entry")),
+      sf -> {
+        user_len = source.byte_len;
+        decls = extract_decl_entries(parsed.arena, parsed.top_decls, interner, sf, user_len);
+        h1 = scan_expr_holes(file_name, parsed.arena, decls, sf, user_len);
+        h2 = scan_type_holes(file_name, parsed.arena, decls, sf, user_len, h1);
+        #ok(
+          TypedHolesOutput(file: file_name, unit_hash: hash_source_hex(source), holes: sort_dedup_holes(h2)),
+        )
+      },
+    }
+  },
+};
+
+/// Collects expression-position `#hole` nodes within `[0, user_len]`.
+local scan_expr_holes(
+  file_name: Utf8String,
+  arena: AstArena,
+  decls: [DeclEntry],
+  sf: SourceFile,
+  user_len: int,
+) -> [HoleQueryEntry] = loop eid {
+  initial .acc: [HoleQueryEntry] = [];
+  while eid < arena.exprs.len;
+  acc' = match arena_expr(arena, eid) {
+    #hole -> match arena_expr_span(arena, eid) {
+      #none -> acc,
+      sp -> if !sp.is_synthetic && sp.start.raw <= user_len {
+        acc.push(make_parsed_hole(file_name, sf, decls, sp, "expr"))
+      } else { acc },
+    },
+    _ -> acc,
+  };
+}.acc;
+
+/// Collects type-position `#hole` nodes within `[0, user_len]`, appending onto [seed].
+local scan_type_holes(
+  file_name: Utf8String,
+  arena: AstArena,
+  decls: [DeclEntry],
+  sf: SourceFile,
+  user_len: int,
+  seed: [HoleQueryEntry],
+) -> [HoleQueryEntry] = loop tid {
+  initial .acc = seed;
+  while tid < arena.types.len;
+  acc' = match arena_ty(arena, tid) {
+    #hole -> match arena_type_span(arena, tid) {
+      #none -> acc,
+      sp -> if !sp.is_synthetic && sp.start.raw <= user_len {
+        acc.push(make_parsed_hole(file_name, sf, decls, sp, "type"))
+      } else { acc },
+    },
+    _ -> acc,
+  };
+}.acc;
+
+/// Builds one syntactic [HoleQueryEntry] at [sp] with hole kind [kind].
+local make_parsed_hole(
+  file_name: Utf8String,
+  sf: SourceFile,
+  decls: [DeclEntry],
+  sp: Span,
+  kind: Utf8String,
+) -> HoleQueryEntry {
+  lc = sf.line_col(sp.start);
+  enc = match enclosing_decl_name(decls, sp) { #none -> "", s -> s };
+  HoleQueryEntry(
+    file: file_name,
+    line: lc.line,
+    col: lc.col,
+    span_start: sp.start.raw,
+    span_end: sp.end.raw,
+    kind:,
+    enclosing: enc,
+    expected_type: "any",
+    candidates: [],
+    repairs: [],
+  )
+}
+
+/// Converts one [TypedHoleRecordInput] into a [HoleQueryEntry].
+local convert_hole_record(
+  file_name: Utf8String,
+  sf: SourceFile,
+  rec: TypedHoleRecordInput,
+) -> HoleQueryEntry {
+  lc = sf.line_col(rec.span.start);
+  repairs = loop i {
+    initial .acc: [HoleQueryRepair] = [];
+    while i < rec.repairs.len;
+    acc' = match rec.repairs[i] {
+      #outOfBounds -> acc,
+      r -> match r.edits[0] {
+        #outOfBounds -> acc,
+        ed -> acc.push(
+          HoleQueryRepair(
+            description: r.description,
+            replacement: ed.replacement,
+            safety: repair_safety_as_str(r.safety),
+            span_start: ed.span.start.raw,
+            span_end: ed.span.end.raw,
+          ),
+        ),
+      },
+    };
+  }.acc;
+  HoleQueryEntry(
+    file: file_name,
+    line: lc.line,
+    col: lc.col,
+    span_start: rec.span.start.raw,
+    span_end: rec.span.end.raw,
+    kind: typed_hole_kind_as_str(rec.kind),
+    enclosing: rec.enclosing_fn,
+    expected_type: rec.expected_type,
+    candidates: rec.in_scope_candidates,
+    repairs:,
+  )
+}
+
+/// Compares two [HoleQueryEntry] values by `(span_start, span_end, kind)`.
+local hole_le(a: HoleQueryEntry, b: HoleQueryEntry) -> bool {
+  if a.span_start != b.span_start { a.span_start < b.span_start } else if a.span_end != b.span_end {
+    a.span_end < b.span_end
+  } else { str_cmp(a.kind, b.kind) <= 0 }
+}
+
+/// Merges sorted runs `cur[lo..mid]` and `cur[mid..hi]` directly into [acc].
+local merge_holes_into(
+  cur: [HoleQueryEntry],
+  lo: int,
+  mid: int,
+  hi: int,
+  acc: [HoleQueryEntry],
+) -> [HoleQueryEntry] {
+  def_h = hole_entry_sentinel();
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out = acc;
+    while i < mid || j < hi;
+    if i >= mid {
+      out' = out.push(cur[j] else #outOfBounds -> def_h);
+      j' = j + 1;
+    } else if j >= hi {
+      out' = out.push(cur[i] else #outOfBounds -> def_h);
+      i' = i + 1;
+    } else {
+      ae = cur[i] else #outOfBounds -> def_h;
+      be = cur[j] else #outOfBounds -> def_h;
+      if hole_le(ae, be) {
+        out' = out.push(ae);
+        i' = i + 1;
+      } else {
+        out' = out.push(be);
+        j' = j + 1;
+      };
+    };
+  }.out
+}
+
+/// Sorts [holes] by `(span_start, span_end, kind)` in `O(n log n)` and removes consecutive duplicates.
+local sort_dedup_holes(holes: [HoleQueryEntry]) -> [HoleQueryEntry] {
+  n = holes.len;
+  sorted = if n <= 1 { holes } else {
+    loop {
+      initial .cur = holes;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .acc: [HoleQueryEntry] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        acc' = merge_holes_into(cur, lo, mid, hi, acc);
+        lo' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  };
+  def_h = hole_entry_sentinel();
+  loop i {
+    initial .out: [HoleQueryEntry] = [];
+    while i < sorted.len;
+    h = sorted[i] else #outOfBounds -> def_h;
+    dup = i > 0
+      && {
+        prev = sorted[i - 1] else #outOfBounds -> def_h;
+        prev.span_start == h.span_start && prev.span_end == h.span_end && prev.kind == h.kind
+      };
+    if !dup {
+      out' = out.push(h);
+    };
+  }.out
+}
+
+/// Renders [out] as deterministic RFC 8259 JSON or concise plain text (forwarding wrapper).
+///
+/// Mirrors `agent_query_holes::render_typed_holes`.
+format_typed_holes(out: TypedHolesOutput, json: bool) -> Utf8String = render_typed_holes(out, json);
+
+/// Renders [out] as deterministic RFC 8259 JSON (forwarding wrapper).
+///
+/// Mirrors `agent_query_holes::render_typed_holes_json`.
+format_typed_holes_json(out: TypedHolesOutput) -> Utf8String = render_typed_holes_json(out);
+
+/// Renders [out] as concise plain text (forwarding wrapper).
+///
+/// Mirrors `agent_query_holes::render_typed_holes_plain`.
+format_typed_holes_plain(out: TypedHolesOutput) -> Utf8String = render_typed_holes_plain(out);

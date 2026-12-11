@@ -7,7 +7,15 @@ import diag.text_util.{json_quote_str};
 
 import driver.s2_core.text.{uint_to_hex_padded};
 
-import driver.value_codec_typed.{values_bit_identical, write_bytes_surface, write_interval_set_surface};
+import driver.s2_core.types.{DriverError};
+
+import driver.value_codec_typed.{
+  decode_range_body,
+  values_bit_identical,
+  write_bytes_surface,
+  write_interval_set_surface,
+  write_range_surface,
+};
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
 
@@ -17,11 +25,15 @@ import num.float.{canon_f64_to_bits};
 
 import num.float.display.{canon_f64_to_string};
 
-import num.int.{int_to_string};
+import num.int.{int_as_small, int_to_string};
 
 import num.rat.{rat_den, rat_num};
 
 import resolve.deps.text.{byte_hex, int_to_str};
+
+import rt.heap_coll.{RangeBody, range_flag_inclusive, range_flag_open};
+
+import rt.heap_tags.{obj_tag_array, obj_tag_pam_seq, obj_tag_pvec_root, obj_tag_tuple};
 
 import zir.arr.{get_int};
 
@@ -35,19 +47,55 @@ import zir.arr.{get_int};
 /// - [open]: True for open-ended `..`.
 struct RangeBodySpec { start: int, end: int, step: int, inclusive: bool, open: bool }
 
+/// Converts a [RangeBodySpec] into a runtime `RangeBody` bitmask struct.
+///
+/// ## Params
+/// - [b]: Range descriptor.
+///
+/// ## Returns
+/// Equivalent runtime `RangeBody`.
+range_body_spec_to_rt(b: RangeBodySpec) -> RangeBody {
+  f0 = if b.inclusive then range_flag_inclusive() else 0;
+  flags = if b.open then bitOr(f0, range_flag_open()) else f0;
+  RangeBody(start: b.start, end: b.end, step: b.step, flags:)
+}
+
 /// Formats a [RangeBodySpec] as Zed surface syntax (`a..`, `a..=b`, `a..<b`, plus ` by step`).
+///
+/// Delegates to `value_codec_typed::write_range_surface`.
 ///
 /// ## Params
 /// - [b]: Range descriptor.
 ///
 /// ## Returns
 /// Surface range string.
-format_range_surface(b: RangeBodySpec) -> Utf8String {
-  core = if b.open { int_to_str(b.start) ++ ".." } else if b.inclusive {
-    int_to_str(b.start) ++ "..=" ++ int_to_str(b.end)
-  } else { int_to_str(b.start) ++ "..<" ++ int_to_str(b.end) };
-  if b.step != 1 then core ++ " by " ++ int_to_str(b.step) else core
-}
+format_range_surface(b: RangeBodySpec) -> Utf8String = write_range_surface(range_body_spec_to_rt(b));
+
+/// Decodes a [RangeBodySpec] into a unit-step kernel `IntRange` via `value_codec_typed::decode_range_body`.
+///
+/// ## Params
+/// - [b]: Range descriptor.
+///
+/// ## Returns
+/// `#ok(IntRange)` or `#err(DriverError)` when `step != 1`.
+decode_range_spec(b: RangeBodySpec) -> #ok(IntRange) | #err(DriverError) = decode_range_body(
+  range_body_spec_to_rt(b),
+);
+
+/// Returns `true` iff runtime heap tag [tag] denotes a sequence container (`Tuple`, `Array`, `PVecRoot`, or
+/// `PamSeq`).
+///
+/// Mirrors the sequence tag arm in `value_codec::enter_heap_word_to_kernel`.
+///
+/// ## Params
+/// - [tag]: Runtime `ObjTag` integer.
+///
+/// ## Returns
+/// `true` for sequence heap tags.
+is_seq_heap_tag(tag: int) -> bool = tag == obj_tag_tuple()
+  || tag == obj_tag_array()
+  || tag == obj_tag_pvec_root()
+  || tag == obj_tag_pam_seq();
 
 /// Formats an atom name via [interner] (`#name` or `#<id>` fallback).
 ///
@@ -71,8 +119,8 @@ local type FmtStep = #fsVal(ValId) | #fsText(Utf8String);
 /// Formats a `ValArena` value [root] in canonical wire syntax (`int:...`, `f64:0x...`, `tuple:(...)`, etc.).
 ///
 /// ## Params
-/// - [va]: Owning [ValArena].
-/// - [root]: Target [ValId].
+/// - [va]: Owning `ValArena`.
+/// - [root]: Target `ValId`.
 ///
 /// ## Returns
 /// Canonical wire string matching `zed_driver::format_word_canonical`.
@@ -182,8 +230,8 @@ local push_canon_map(stack: [FmtStep], es: [FamilyEntry]) -> [FmtStep] {
 /// Formats a `ValArena` value [root] in human-readable Zed surface syntax using [interner].
 ///
 /// ## Params
-/// - [va]: Owning [ValArena].
-/// - [root]: Target [ValId].
+/// - [va]: Owning `ValArena`.
+/// - [root]: Target `ValId`.
 /// - [interner]: String interner for atom and record field names.
 ///
 /// ## Returns
@@ -257,9 +305,9 @@ local push_surface_map(stack: [FmtStep], es: [FamilyEntry]) -> [FmtStep] {
 /// Compares [lhs] and [rhs] for exact bit identity and returns `(eq, surface_lhs, surface_rhs)`.
 ///
 /// ## Params
-/// - [va]: Owning [ValArena].
-/// - [lhs]: Left [ValId].
-/// - [rhs]: Right [ValId].
+/// - [va]: Owning `ValArena`.
+/// - [lhs]: Left `ValId`.
+/// - [rhs]: Right `ValId`.
 /// - [interner]: String interner.
 ///
 /// ## Returns
@@ -273,3 +321,79 @@ surface_eq_and_format(va: ValArena, lhs: ValId, rhs: ValId, interner: StringInte
   format_val_surface(va, lhs, interner),
   format_val_surface(va, rhs, interner),
 );
+
+/// Validates an `IntRange` fits inside signed 64-bit runtime bounds (`range_to_word`).
+local check_range_i64_bounds(r: IntRange) -> #ok | #err(DriverError) = match int_as_small(r.start) {
+  #none -> #err(#errRuntime("range start exceeds i64")),
+  _ -> match r.end {
+    #none -> #ok,
+    hi -> match int_as_small(hi) { #none -> #err(#errRuntime("range end exceeds i64")), _ -> #ok },
+  },
+};
+
+/// Pushes all `ValId` elements of [xs] in reverse order onto [stack].
+local push_vals_rev(stack: [ValId], xs: [ValId]) -> [ValId] = loop {
+  initial i = xs.len - 1;
+  initial .s = stack;
+  while i >= 0;
+  s' = match xs[i] { #outOfBounds -> s, v -> s.push(v) };
+  i' = i - 1;
+}.s;
+
+/// Pushes record field values in reverse order onto [stack].
+local push_rec_vals_rev(stack: [ValId], fs: [RecordEntry]) -> [ValId] = loop {
+  initial i = fs.len - 1;
+  initial .s = stack;
+  while i >= 0;
+  s' = match fs[i] { #outOfBounds -> s, e -> s.push(e.val) };
+  i' = i - 1;
+}.s;
+
+/// Pushes family `(val, key)` pairs in reverse order onto [stack].
+local push_fam_vals_rev(stack: [ValId], es: [FamilyEntry]) -> [ValId] = loop {
+  initial i = es.len - 1;
+  initial .s = stack;
+  while i >= 0;
+  s' = match es[i] { #outOfBounds -> s, e -> s.push(e.val).push(e.key) };
+  i' = i - 1;
+}.s;
+
+/// Strictly iterative validation mirroring `value_codec::kernel_to_word` (explicit stack, zero native
+/// recursion), verifying convertibility and `i64` range bounds across every reachable node of [root].
+///
+/// ## Params
+/// - [va]: Owning `ValArena`.
+/// - [root]: Root `ValId`.
+///
+/// ## Returns
+/// `#ok(node_count)` or `#err(DriverError)` on unsupported values or out-of-range `IntRange` bounds.
+validate_kernel_to_word_value(va: ValArena, root: ValId) -> #ok(int) | #err(DriverError) {
+  st = loop {
+    initial stack: [ValId] = [root];
+    initial .count = 0;
+    initial .err: DriverError | #none = #none;
+    while stack.len > 0 && match err { #none -> true, _ -> false };
+    empty_v: [ValId] = [];
+    (rest, vid) = stack.pop() else #empty -> (empty_v, root);
+    (ns, nerr) = match val_get(va, vid) {
+      #unit -> (rest, #none),
+      #bool(_) -> (rest, #none),
+      #int(_) -> (rest, #none),
+      #rat(_) -> (rest, #none),
+      #f64(_) -> (rest, #none),
+      #str(_) -> (rest, #none),
+      #bytes(_) -> (rest, #none),
+      #intervalSet(_) -> (rest, #none),
+      #range(r) -> match check_range_i64_bounds(r) { #ok -> (rest, #none), #err(e) -> (rest, e) },
+      #atom(_, payload) -> (push_vals_rev(rest, payload), #none),
+      #tuple(xs) -> (push_vals_rev(rest, xs), #none),
+      #record(fs) -> (push_rec_vals_rev(rest, fs), #none),
+      #family(es) -> (push_fam_vals_rev(rest, es), #none),
+      _ -> (rest, #errRuntime("unsupported kernel value conversion")),
+    };
+    stack' = ns;
+    count' = count + 1;
+    err' = nerr;
+  };
+  match st.err { #none -> #ok(st.count), e -> #err(e) }
+}

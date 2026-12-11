@@ -20,6 +20,18 @@ import zedc.zedc_lib_parse_tools.{cli_need_val, parse_tooling_subcommand};
 
 import zedc.zedc_lib_types.{Cli, Command, FmtCliArgs, PinCliArgs, ReplayCliArgs, lookup_subcommand_kind};
 
+/// Returns `true` iff [tok] is an auxiliary boolean flag accepted by `zedc test`.
+local is_aux_test_flag(tok: Utf8String) -> bool = match tok {
+  ("--no-cache" | "--bench" | "--require-pmu" | "--distrust" | "--hostile" | "--fault-all") -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [tok] is an auxiliary value-taking option accepted by `zedc test`.
+local is_aux_test_kv(tok: Utf8String) -> bool = match tok {
+  ("--cache-dir" | "--seed" | "--trials" | "--fault-budget" | "--size" | "--runs") -> true,
+  _ -> false,
+};
+
 /// Parses `zedc test` flags in `O(n)` time.
 local parse_test_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
   st = loop {
@@ -47,33 +59,20 @@ local parse_test_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
     } else if tok == "--dot-assign" {
       dot' = true;
       i' = i + 1;
-    } else if tok == "--no-cache" {
+    } else if is_aux_test_flag(tok) {
       i' = i + 1;
-    } else if tok == "--cache-dir" || tok == "--seed" || tok == "--trials" {
+    } else if is_aux_test_kv(tok) {
       i' = i + 2;
     } else if tok == "--only" || tok == "--skip" || tok == "--stack-limit" {
-      match cli_need_val(args, i + 1, tok) {
-        #err(e) -> {
-          err' = e;
-        },
-        #ok(v) -> {
-          if tok == "--only" {
-            only' = v;
-            i' = i + 2;
-          } else if tok == "--skip" {
-            skip' = v;
-            i' = i + 2;
-          } else {
-            match parse_uint_dec(v) {
-              #none -> {
-                err' = "invalid `--stack-limit`";
-              },
-              n -> {
-                sl' = n;
-                i' = i + 2;
-              },
-            };
-          };
+      (only', skip', sl', i', err') = match cli_need_val(args, i + 1, tok) {
+        #err(e) -> (only, skip, sl, i, e),
+        #ok(v) -> if tok == "--only" { (v, skip, sl, i + 2, err) } else if tok == "--skip" {
+          (only, v, sl, i + 2, err)
+        } else {
+          match parse_uint_dec(v) {
+            #none -> (only, skip, sl, i, "invalid `--stack-limit`"),
+            n -> (only, skip, n, i + 2, err),
+          }
         },
       };
     } else {
@@ -84,19 +83,20 @@ local parse_test_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
   match st.err {
     #none -> match st.file {
       #none -> #err("`zedc test` requires `<FILE>`"),
-      f -> {
-        ta = TestArgs(
-          file: f,
-          stack_limit: st.sl,
-          only: st.only,
-          skip: st.skip,
-          replay_only: st.rep_only,
-          mutate: st.mut_flag,
-          json: st.json,
-          dot_assign: st.dot,
-        );
-        #ok(#testCmd(ta))
-      },
+      f -> #ok(
+        #testCmd(
+          TestArgs(
+            file: f,
+            stack_limit: st.sl,
+            only: st.only,
+            skip: st.skip,
+            replay_only: st.rep_only,
+            mutate: st.mut_flag,
+            json: st.json,
+            dot_assign: st.dot,
+          ),
+        ),
+      ),
     },
     e -> #err(e),
   }
@@ -198,6 +198,7 @@ local dispatch_subcommand_parse(
   #cmdExplain -> parse_inspect_subcommand(name, rest),
   #cmdInspect -> parse_inspect_subcommand(name, rest),
   #cmdRewrite -> parse_inspect_subcommand(name, rest),
+  #cmdBench -> #err("`bench` is dispatched via `repl.cli`"),
   #cmdRepl -> #err("`repl` is dispatched via `repl.cli`"),
   _ -> match parse_tooling_subcommand(name, rest) { #err(e) -> #err(e), #ok(tc) -> #ok(#tooling(tc)) },
 };

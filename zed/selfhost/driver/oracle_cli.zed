@@ -2,7 +2,7 @@
 //!
 //! Mirrors: crates/zed-driver/src/oracle_cli.rs (`R9-05/aot-cli-stdio`, `design/03-06 §6.4`).
 
-import driver.oracle.{assert_parity, check_standalone_aot_size};
+import driver.oracle.{MainLimits, assert_parity, check_standalone_aot_size, main_limits_effective};
 
 import driver.s2_core.types.{DriverError, OptStats, PortCaps};
 
@@ -65,7 +65,7 @@ struct CliOracleReport {
 /// Returns the parameter count of [zir_mod]'s entry function (`0` for `main()`, `1` for `main(m: MainArgs)`).
 ///
 /// ## Params
-/// - [zir_mod]: Compiled [ZirModule].
+/// - [zir_mod]: Compiled `ZirModule`.
 ///
 /// ## Returns
 /// `#some(arity)` or `#none` when no compiled entry exists.
@@ -126,6 +126,21 @@ cli_exit_code_o1(tag: int, int_val: int, cli_entry: bool) -> int = if !cli_entry
 /// ## Returns
 /// Updated [PortCaps] with `stdout = true` and `stderr = true`.
 stdio_caps(base: PortCaps) -> PortCaps = base with { stdout = true, stderr = true };
+
+/// Resolves effective `MainLimits` for CLI JIT execution defaulting `max_stack_depth` to [stack_limit].
+///
+/// Mirrors the `eff_limits` resolution in `oracle_cli::run_jit_with_cli_args`.
+///
+/// ## Params
+/// - [limits]: Configured `MainLimits`.
+/// - [stack_limit]: Fallback stack depth from `RunConfig`.
+///
+/// ## Returns
+/// Effective `MainLimits` with `max_stack_depth` populated.
+effective_cli_main_limits(limits: MainLimits, stack_limit: int) -> MainLimits = main_limits_effective(
+  limits,
+  stack_limit,
+);
 
 /// Constructs a `ValArena` `MainArgs` record matching Rust `build_kernel_main_args`.
 ///

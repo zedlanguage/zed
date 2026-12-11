@@ -23,6 +23,7 @@ import driver.dirty_cone.evict.{
   evict_state_clear,
   evict_state_new,
   evict_sweep_older_epochs,
+  push_cone_ids,
   evict_sync_missing,
 };
 
@@ -87,7 +88,7 @@ dirty_cone_engine_new(graph: DirtyConeGraph) -> DirtyConeEngine = dirty_cone_eng
   memo_limits_unbounded(),
 );
 
-/// Creates a [DirtyConeEngine] with explicit [MemoLimits].
+/// Creates a [DirtyConeEngine] with explicit `MemoLimits`.
 ///
 /// Mirrors `DirtyConeEngine::with_config`.
 dirty_cone_engine_with_limits(graph: DirtyConeGraph, limits: MemoLimits) -> DirtyConeEngine {
@@ -117,7 +118,7 @@ dirty_cone_engine_with_limits(graph: DirtyConeGraph, limits: MemoLimits) -> Dirt
   )
 }
 
-/// Computes canonical BLAKE3 [FactAddr] digest for an integer value.
+/// Computes canonical BLAKE3 `FactAddr` digest for an integer value.
 cone_hash_int_val(v: int) -> FactAddr = stage_hash_int_val(v);
 
 /// Zero-allocation `O(1)` read of the latest cached `(value, digest)` for [id].
@@ -275,7 +276,7 @@ local prequeue_evicted_cones(eng0: DirtyConeEngine, ctx0: WaveCtx) -> (DirtyCone
       while i < ctx0.input_digests.len;
       (in_id, _) = ctx0.input_digests[i] else #outOfBounds -> (cone_node_id(0), fact_addr_zero());
       if (ev1.evicted_ancestors_gen[in_id.raw] else #outOfBounds -> 0) == cur_gen {
-        w' = w.concat(ev1.evicted_succs.get(in_id.raw) else #notFound -> empty_ns);
+        w' = push_cone_ids(w, ev1.evicted_succs.get(in_id.raw) else #notFound -> empty_ns);
       };
     }.w;
     st = loop {
@@ -310,7 +311,7 @@ local prequeue_evicted_cones(eng0: DirtyConeEngine, ctx0: WaveCtx) -> (DirtyCone
             } else { (e1, ctx) };
             eng' = e2;
             ctx' = c2;
-            work' = rest.concat(ev1.evicted_succs.get(idx) else #notFound -> empty_ns);
+            work' = push_cone_ids(rest, ev1.evicted_succs.get(idx) else #notFound -> empty_ns);
           };
         },
       };

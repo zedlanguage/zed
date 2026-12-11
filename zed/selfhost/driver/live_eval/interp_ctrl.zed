@@ -52,7 +52,7 @@ struct InterpFrame {
   charged: int,
 }
 
-/// Decodes a ZIR [ConstVal] literal into a concrete [LiveVal].
+/// Decodes a ZIR `ConstVal` literal into a concrete [LiveVal].
 ///
 /// Mirrors `live_eval::interp_ctrl::const_to_value`.
 const_to_live_val(cv: ConstVal) -> LiveVal = match cv {
@@ -80,10 +80,10 @@ select_gamma_branch(sel: LiveVal, count: int) -> #ok(int) | #err(LiveEvalError) 
   _ -> #err(#runtimeError("Gamma selector was neither bool nor integer index")),
 };
 
-/// Returns the identity boolean of a [ParBoolOp] (`true` for `#and`, `false` for `#or`).
+/// Returns the identity boolean of a `ParBoolOp` (`true` for `#and`, `false` for `#or`).
 par_bool_identity(op: ParBoolOp) -> bool = match op { #and -> true, #or -> false };
 
-/// Returns the absorbing boolean of a [ParBoolOp] (`false` for `#and`, `true` for `#or`).
+/// Returns the absorbing boolean of a `ParBoolOp` (`false` for `#and`, `true` for `#or`).
 par_bool_absorbing(op: ParBoolOp) -> bool = match op { #and -> false, #or -> true };
 
 /// Inserts [val] into [locals] for the first output handle in [outs] (if any).

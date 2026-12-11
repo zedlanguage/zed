@@ -7,7 +7,7 @@ import driver.agent_handles.{DeclEntry, resolve_handle};
 
 import driver.agent_json.{hash_source_hex};
 
-import driver.agent_query.{resolution_matches_defs};
+import driver.agent_query.{query_source_parsed, resolution_matches_defs};
 
 import driver.agent_query_render.{
   QueryHit,
@@ -177,6 +177,9 @@ query_workspace_env(label: Utf8String, source: Utf8String, wenv: WsQueryEnv, mod
       hits: [],
     ),
   ),
+  #typeSig(_) -> query_source_parsed(label, source, mode),
+  #byHash(_) -> query_source_parsed(label, source, mode),
+  #duplicates -> query_source_parsed(label, source, mode),
 };
 
 /// Collects mapped def/expr/type/pat reference hits inside `wenv.entry_fid`.

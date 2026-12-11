@@ -1,0 +1,337 @@
+//! Token-budgeted `O(V + E)` BFS context packing, authority-escalation diffing, and `--dry-run` effect-plan
+//! preview.
+//!
+//! Mirrors: crates/zedc/src/agent_review_pack.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.text_util.{str_cmp_bytes};
+
+import ds.id.{fill_bools, set_bool};
+
+import syntax.format.text_util.{str_ends_with};
+
+import zedc.agent_review_extract_types.{FnSpecSurface, ModuleSpecSurface};
+
+/// One admitted dependency-graph function in a token-budgeted context pack.
+///
+/// Mirrors `ContextItem`.
+///
+/// ## Fields
+/// - [name]: Function name.
+/// - [depth]: BFS hop depth from entry function.
+/// - [tokens]: Estimated deterministic token cost.
+/// - [signature]: Formatted function signature.
+/// - [effects]: Function effect tags.
+/// - [capabilities]: Function capabilities/ports.
+/// - [contracts]: Function contract annotations.
+struct ContextItem {
+  name: Utf8String,
+  depth: int,
+  tokens: int,
+  signature: Utf8String,
+  effects: [Utf8String],
+  capabilities: [Utf8String],
+  contracts: [Utf8String],
+}
+
+/// Deterministic `O(V + E)` BFS context digest bounded strictly by [max_tokens].
+///
+/// Mirrors `ContextDigest`.
+///
+/// ## Fields
+/// - [file]: Source file label.
+/// - [entry]: Resolved entry function name.
+/// - [max_tokens]: Configured token budget ceiling.
+/// - [tokens_used]: Total tokens consumed by [items].
+/// - [truncated]: `true` when at least one reachable function exceeded remaining budget.
+/// - [items]: Admitted [ContextItem] list in BFS order.
+/// - [omitted]: Reachable function names omitted due to budget cap.
+struct ContextDigest {
+  file: Utf8String,
+  entry: Utf8String,
+  max_tokens: int,
+  tokens_used: int,
+  truncated: bool,
+  items: [ContextItem],
+  omitted: [Utf8String],
+}
+
+/// Authority-escalation diff comparing an old vs. new [ModuleSpecSurface].
+///
+/// Mirrors `AuthorityDiffSummary`.
+///
+/// ## Fields
+/// - [capability_escalation]: `true` when any authority/effect/foreign/assume/bug surface widened.
+/// - [widened_capabilities]: Capabilities added in `new`.
+/// - [narrowed_capabilities]: Capabilities removed from `old`.
+/// - [widened_effects]: Effect flags added in `new`.
+/// - [added_foreign]: New `@foreign` annotations.
+/// - [added_assume]: New `@assume` annotations.
+/// - [added_bug]: New `#bug` markers.
+struct AuthorityDiffSummary {
+  capability_escalation: bool = false,
+  widened_capabilities: [Utf8String] = [],
+  narrowed_capabilities: [Utf8String] = [],
+  widened_effects: [Utf8String] = [],
+  added_foreign: [Utf8String] = [],
+  added_assume: [Utf8String] = [],
+  added_bug: [Utf8String] = [],
+}
+
+/// One statically planned external effect step for `--dry-run` preview.
+///
+/// Mirrors `DryRunEffectStep`.
+///
+/// ## Fields
+/// - [seq]: Zero-based sequential step index.
+/// - [function]: Function name.
+/// - [capability]: Port or capability label.
+/// - [writes_external]: `true` when step mutates external state.
+/// - [idempotent]: `true` when marked `@idempotentWrite`.
+struct DryRunEffectStep {
+  seq: int,
+  function: Utf8String,
+  capability: Utf8String,
+  writes_external: bool,
+  idempotent: bool,
+}
+
+/// Estimates deterministic token cost of one [FnSpecSurface] entry (`>= 1`).
+///
+/// Mirrors `estimate_fn_tokens` 1-to-1.
+///
+/// ## Params
+/// - [f]: Extracted function spec.
+///
+/// ## Returns
+/// Positive estimated token count.
+estimate_fn_tokens(f: FnSpecSurface) -> int {
+  base = (f.name.byte_len + f.signature.byte_len) div 4 + 6;
+  extra = (f.effects.len + f.capabilities.len + f.contracts.len) * 4;
+  max(base + extra, 1)
+}
+
+/// Builds the first-occurrence function index map and resolves the BFS starting index.
+local resolve_bfs_entry(spec: ModuleSpecSurface, entry: Utf8String | #none) -> (
+  Map(Utf8String, int),
+  int,
+  Utf8String,
+) {
+  name_to_idx = loop i {
+    initial .m: Map(Utf8String, int) = Map();
+    while i < spec.functions.len;
+    m' = match spec.functions[i] {
+      #outOfBounds -> m,
+      f -> match m.get(f.name) { #notFound -> m.set(f.name, i), _ -> m },
+    };
+  }.m;
+  from_entry: int | #none = match entry {
+    #none -> #none,
+    e -> match name_to_idx.get(e) { #notFound -> #none, idx -> idx },
+  };
+  start_idx = match from_entry { #none -> name_to_idx.get("main") else #notFound -> 0, idx -> idx };
+  entry_name = match spec.functions[start_idx] { #outOfBounds -> "", f -> f.name };
+  (name_to_idx, start_idx, entry_name)
+}
+
+/// Enqueues unvisited direct [callees] at depth [next_depth].
+local enqueue_callees(
+  callees: [Utf8String],
+  name_to_idx: Map(Utf8String, int),
+  next_depth: int,
+  q_idx: [int],
+  q_dep: [int],
+  vis: [bool],
+) -> ([int], [int], [bool]) {
+  enq = loop ci {
+    initial .qi = q_idx;
+    initial .qd = q_dep;
+    initial .vv = vis;
+    while ci < callees.len;
+    cname = callees[ci] else #outOfBounds -> "";
+    (qi', qd', vv') = match name_to_idx.get(cname) {
+      #notFound -> (qi, qd, vv),
+      dst -> if !(vv[dst] else #outOfBounds -> true) {
+        (qi.push(dst), qd.push(next_depth), set_bool(vv, dst, true))
+      } else { (qi, qd, vv) },
+    };
+  };
+  (enq.qi, enq.qd, enq.vv)
+}
+
+/// Performs an iterative `O(V + E)` BFS over function call edges from [entry] and packs items strictly within
+/// [max_tokens].
+///
+/// Mirrors `pack_context_bfs` 1-to-1.
+///
+/// ## Params
+/// - [spec]: Extracted [ModuleSpecSurface].
+/// - [entry]: Optional entry function name (defaults to `"main"` or index `0`).
+/// - [max_tokens]: Maximum token budget.
+///
+/// ## Returns
+/// Deterministic [ContextDigest].
+pack_context_bfs(spec: ModuleSpecSurface, entry: Utf8String | #none, max_tokens: int) -> ContextDigest {
+  n = spec.functions.len;
+  if n == 0 {
+    e_str = match entry { #none -> "", s -> s };
+    ContextDigest(
+      file: spec.file,
+      entry: e_str,
+      max_tokens:,
+      tokens_used: 0,
+      truncated: false,
+      items: [],
+      omitted: [],
+    )
+  } else {
+    (name_to_idx, start_idx, entry_name) = resolve_bfs_entry(spec, entry);
+    vis0 = set_bool(fill_bools(n, false), start_idx, true);
+    res = loop {
+      initial .q_idx: [int] = [start_idx];
+      initial .q_dep: [int] = [0];
+      initial head = 0;
+      initial .vis = vis0;
+      initial .items: [ContextItem] = [];
+      initial .omitted: [Utf8String] = [];
+      initial .used = 0;
+      initial .trunc = false;
+      while head < q_idx.len;
+      idx = q_idx[head] else #outOfBounds -> -1;
+      depth = q_dep[head] else #outOfBounds -> 0;
+      (used', items', trunc', omitted', q_idx', q_dep', vis') = match spec.functions[idx] {
+        #outOfBounds -> (used, items, trunc, omitted, q_idx, q_dep, vis),
+        f -> {
+          cost = estimate_fn_tokens(f);
+          (qi2, qd2, vis2) = enqueue_callees(f.callees, name_to_idx, depth + 1, q_idx, q_dep, vis);
+          if used + cost <= max_tokens {
+            ci = ContextItem(
+              name: f.name,
+              depth:,
+              tokens: cost,
+              signature: f.signature,
+              effects: f.effects,
+              capabilities: f.capabilities,
+              contracts: f.contracts,
+            );
+            (used + cost, items.push(ci), trunc, omitted, qi2, qd2, vis2)
+          } else { (used, items, true, omitted.push(f.name), qi2, qd2, vis2) }
+        },
+      };
+      head' = head + 1;
+    };
+    ContextDigest(
+      file: spec.file,
+      entry: entry_name,
+      max_tokens:,
+      tokens_used: res.used,
+      truncated: res.trunc,
+      items: res.items,
+      omitted: res.omitted,
+    )
+  }
+}
+
+/// Computes sorted set difference `a \ b` in `O(|a| + |b|)` time.
+local sorted_diff(a: [Utf8String], b: [Utf8String]) -> [Utf8String] {
+  loop {
+    initial ia = 0;
+    initial ib = 0;
+    initial .out: [Utf8String] = [];
+    while ia < a.len;
+    sa = a[ia] else #outOfBounds -> "";
+    if ib >= b.len {
+      out' = out.push(sa);
+      ia' = ia + 1;
+    } else {
+      sb = b[ib] else #outOfBounds -> "";
+      c = str_cmp_bytes(sa, sb);
+      if c < 0 {
+        out' = out.push(sa);
+        ia' = ia + 1;
+      } else if c == 0 {
+        ia' = ia + 1;
+        ib' = ib + 1;
+      } else {
+        ib' = ib + 1;
+      };
+    };
+  }.out
+}
+
+/// Computes authority escalation between [old] and [new] in `O(N)` over sorted sets.
+///
+/// Mirrors `compute_authority_diff` 1-to-1.
+///
+/// ## Params
+/// - [old]: Baseline [ModuleSpecSurface].
+/// - [new]: Candidate [ModuleSpecSurface].
+///
+/// ## Returns
+/// Deterministic [AuthorityDiffSummary].
+compute_authority_diff(old: ModuleSpecSurface, new: ModuleSpecSurface) -> AuthorityDiffSummary {
+  widened_capabilities = sorted_diff(new.capabilities, old.capabilities);
+  narrowed_capabilities = sorted_diff(old.capabilities, new.capabilities);
+  widened_effects = sorted_diff(new.effects, old.effects);
+  added_foreign = sorted_diff(new.foreign_calls, old.foreign_calls);
+  added_assume = sorted_diff(new.assumptions, old.assumptions);
+  added_bug = sorted_diff(new.bug_markers, old.bug_markers);
+  capability_escalation = widened_capabilities.len > 0
+    || widened_effects.len > 0
+    || added_foreign.len > 0
+    || added_assume.len > 0
+    || added_bug.len > 0;
+  AuthorityDiffSummary(
+    capability_escalation:,
+    widened_capabilities:,
+    narrowed_capabilities:,
+    widened_effects:,
+    added_foreign:,
+    added_assume:,
+    added_bug:,
+  )
+}
+
+/// Returns `true` iff string [needle] occurs in [xs].
+local list_has_str(xs: [Utf8String], needle: Utf8String) -> bool {
+  loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    hit' = (xs[i] else #outOfBounds -> "") == needle;
+  }.hit
+}
+
+/// Builds a deterministic `--dry-run` external effect plan preview from [spec].
+///
+/// Mirrors `preview_dry_run_effects` 1-to-1.
+///
+/// ## Params
+/// - [spec]: Extracted [ModuleSpecSurface].
+///
+/// ## Returns
+/// Ordered [DryRunEffectStep] list.
+preview_dry_run_effects(spec: ModuleSpecSurface) -> [DryRunEffectStep] {
+  loop fi {
+    initial .steps: [DryRunEffectStep] = [];
+    while fi < spec.functions.len;
+    steps' = match spec.functions[fi] {
+      #outOfBounds -> steps,
+      f -> {
+        writes = list_has_str(f.effects, "writesExternal");
+        loop ci {
+          initial .acc = steps;
+          while ci < f.capabilities.len;
+          cap = f.capabilities[ci] else #outOfBounds -> "";
+          acc' = acc.push(
+            DryRunEffectStep(
+              seq: acc.len,
+              function: f.name,
+              capability: cap,
+              writes_external: writes || str_ends_with(cap, ":push"),
+              idempotent: f.idempotent_write,
+            ),
+          );
+        }.acc
+      },
+    };
+  }.steps
+}

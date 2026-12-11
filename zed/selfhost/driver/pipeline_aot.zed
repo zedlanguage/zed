@@ -1,0 +1,283 @@
+//! Standalone native ELF AOT build configuration, hygiene audit, and linking helpers for `pipeline`.
+//!
+//! Mirrors: crates/zed-driver/src/pipeline_aot.rs
+
+import driver.agent_elf.{verify_standalone_aot_hygiene_bytes};
+
+import driver.manifest_caps.{MainLimits, main_limits_unbounded};
+
+import driver.s1_core.error as s1_err;
+
+import driver.s2_core.types.{
+  AotOutputMode,
+  DriverError,
+  OptLevel,
+  OptStats,
+  PortCaps,
+  default_stack_limit,
+  opt_stats_zero,
+  port_caps_deny_all,
+};
+
+/// Normal-exit heap reclamation policy mirroring `zed_rt::ExitReclaimPolicy`.
+///
+/// ## Variants
+/// - [#fullTeardownVerify]: Tear down every live object and verify `live_objects() == 0`.
+/// - [#exitNoFreePure]: Fast process-exit reclaim for pure binaries with zero external side effects.
+type ExitReclaimPolicy = #fullTeardownVerify | #exitNoFreePure;
+
+/// Native ELF linker driver selection mirroring `zed_codegen::LinkerKind`.
+///
+/// ## Variants
+/// - [#lld]: LLVM LLD linker (`ld.lld`).
+/// - [#mold]: Mold high-speed ELF linker.
+/// - [#cc]: System C compiler linker driver (`cc`).
+type LinkerKind = #lld | #mold | #cc;
+
+/// Emitted DWARF5 debug-line section summary mirroring `zed_codegen::DwarfSummary`.
+///
+/// ## Fields
+/// - [line_entries]: Number of emitted DWARF5 line-program entries.
+/// - [debug_bytes]: Total byte size of `.debug_*` sections in the relocatable object.
+/// - [comp_dir]: Compilation directory (`DW_AT_comp_dir`).
+struct DwarfSummary { line_entries: int, debug_bytes: int, comp_dir: Utf8String }
+
+/// Returns an empty [DwarfSummary] anchored at [comp_dir].
+dwarf_summary_empty(comp_dir: Utf8String) -> DwarfSummary = DwarfSummary(
+  line_entries: 0,
+  debug_bytes: 0,
+  comp_dir:,
+);
+
+/// Standalone runtime static archive configuration mirroring `zed_codegen::RuntimeArchiveConfig`.
+///
+/// ## Fields
+/// - [cache_dir]: Optional archive cache directory path (`""` for default).
+/// - [enable_lto]: Whether thin LTO is requested for the static runtime archive.
+struct RuntimeArchiveConfig { cache_dir: Utf8String, enable_lto: bool }
+
+/// Returns the default [RuntimeArchiveConfig].
+runtime_archive_config_default() -> RuntimeArchiveConfig = RuntimeArchiveConfig(
+  cache_dir: "",
+  enable_lto: false,
+);
+
+/// Configuration for standalone native ELF AOT builds (`zed_driver::pipeline_aot::BuildConfig`).
+///
+/// ## Fields
+/// - [output_path]: Destination executable path.
+/// - [strip]: Strips symbol and debug sections (`--strip-all`) for minimal `< 1 MB` binaries.
+/// - [emit_dwarf]: Emits DWARF5 line-program debug sections into the intermediate ELF object.
+/// - [opt_level]: Backend optimization level (`OptLevel`).
+/// - [enable_proof_opts]: Enables proof-driven lowering optimizations.
+/// - [stack_limit]: Maximum runtime recursion depth baked into `zed_aot_run`.
+/// - [port_caps]: Runtime port capabilities (`PortCaps`) baked into the executable.
+/// - [main_limits]: Deterministic resource limits (`MainLimits`) baked into the executable grant table.
+/// - [output_mode]: Output/exit-code protocol (`AotOutputMode`) for the generated C `main` wrapper.
+/// - [exit_reclaim]: Normal-exit heap reclamation policy ([ExitReclaimPolicy]).
+/// - [comp_dir]: DWARF5 compilation directory (`DW_AT_comp_dir`).
+/// - [linker]: Native linker driver ([LinkerKind]).
+/// - [archive]: Standalone runtime static archive configuration ([RuntimeArchiveConfig]).
+struct BuildConfig {
+  output_path: Utf8String,
+  strip: bool,
+  emit_dwarf: bool,
+  opt_level: OptLevel,
+  enable_proof_opts: bool,
+  stack_limit: int,
+  port_caps: PortCaps,
+  main_limits: MainLimits,
+  output_mode: AotOutputMode,
+  exit_reclaim: ExitReclaimPolicy,
+  comp_dir: Utf8String,
+  linker: LinkerKind,
+  archive: RuntimeArchiveConfig,
+}
+
+/// Creates a default stripped LLD [BuildConfig] targeting [output_path] (`BuildConfig::new`).
+///
+/// ## Params
+/// - [output_path]: Destination executable path string.
+///
+/// ## Returns
+/// Default stripped [BuildConfig].
+aot_build_config_new(output_path: Utf8String) -> BuildConfig = BuildConfig(
+  output_path:,
+  strip: true,
+  emit_dwarf: true,
+  opt_level: #optSpeed,
+  enable_proof_opts: true,
+  stack_limit: default_stack_limit(),
+  port_caps: port_caps_deny_all(),
+  main_limits: main_limits_unbounded(),
+  output_mode: #aotPrintResult,
+  exit_reclaim: #fullTeardownVerify,
+  comp_dir: ".",
+  linker: #lld,
+  archive: runtime_archive_config_default(),
+);
+
+/// Relocatable ELF object metadata produced by [emit_aot_object_raw] (`zed_codegen::AotObject`).
+///
+/// ## Fields
+/// - [bytes]: Raw ELF64 relocatable object bytes (`0..=255`).
+/// - [opt_stats]: Proof-driven optimization counters (`OptStats`).
+/// - [debug_summary]: Emitted [DwarfSummary].
+struct AotObject { bytes: [int], opt_stats: OptStats, debug_summary: DwarfSummary }
+
+/// Linked standalone native executable metadata (`zed_codegen::LinkedBinary`).
+///
+/// ## Fields
+/// - [path]: Linked executable output path.
+/// - [size_bytes]: Linked binary byte size.
+/// - [stripped]: `true` when stripped with `--strip-all`.
+/// - [archive_cache_hit]: `true` when the runtime static archive was served from cache.
+struct LinkedBinary { path: Utf8String, size_bytes: int, stripped: bool, archive_cache_hit: bool }
+
+/// Metadata produced by [link_aot_object] and `build_aot` (`zed_driver::pipeline_aot::BuildOutput`).
+///
+/// ## Fields
+/// - [binary_path]: Linked executable path (retained for backward compatibility).
+/// - [size_bytes]: Linked binary byte size on disk.
+/// - [stripped]: Whether binary was stripped.
+/// - [binary]: Structured [LinkedBinary] metadata.
+/// - [object_bytes]: Size of the intermediate relocatable `.o` object in bytes.
+/// - [opt_stats]: Proof-driven optimization counters (`OptStats`).
+/// - [debug_summary]: Emitted [DwarfSummary].
+struct BuildOutput {
+  binary_path: Utf8String,
+  size_bytes: int,
+  stripped: bool,
+  binary: LinkedBinary,
+  object_bytes: int,
+  opt_stats: OptStats,
+  debug_summary: DwarfSummary,
+}
+
+/// Canonical compiler/kernel symbol prefixes forbidden in standalone AOT ELF binaries.
+///
+/// ## Returns
+/// Forbidden compiler symbol prefix denylist.
+aot_compiler_symbol_denylist() -> [Utf8String] = [
+  "zed_syntax",
+  "zed_check",
+  "zed_stage",
+  "zed_opt",
+  "zed_codegen",
+  "zed_kernel",
+  "zed_driver",
+  "cranelift_",
+];
+
+/// Verifies standalone AOT ELF hygiene for [obj_bytes] and [linked_bytes] under [strip].
+///
+/// Delegates to `driver.agent_elf.verify_standalone_aot_hygiene_bytes` and lifts errors into Shard 2
+/// `DriverError`.
+///
+/// ## Params
+/// - [obj_bytes]: Relocatable `.o` ELF64 bytes.
+/// - [linked_bytes]: Linked standalone ELF64 executable bytes.
+/// - [strip]: When `true`, enforces the strict `< 1 MB` stripped size budget.
+///
+/// ## Returns
+/// `#ok` when clean, or `#err(DriverError)` on symbol denylist or size violation.
+verify_aot_hygiene_for_build(obj_bytes: [int], linked_bytes: [int], strip: bool) -> #ok
+  | #err(DriverError) = match verify_standalone_aot_hygiene_bytes(
+  obj_bytes,
+  linked_bytes,
+  aot_compiler_symbol_denylist(),
+  strip,
+) {
+  #ok -> #ok,
+  #err(e) -> #err(#errRuntime(s1_err.driver_error_display(e))),
+};
+
+/// Validates [config] and packages emitted relocatable ELF object bytes into an [AotObject].
+///
+/// ## Params
+/// - [has_errors]: `true` when compilation diagnostics contain errors.
+/// - [error_count]: Diagnostic error count.
+/// - [has_residual]: `true` when `ResidualZir` is present.
+/// - [obj_bytes]: Emitted relocatable ELF64 object bytes.
+/// - [opt_stats]: Proof-driven lowering counters (`OptStats`).
+/// - [config]: Active [BuildConfig].
+///
+/// ## Returns
+/// `#ok(AotObject)` or `#err(DriverError)`.
+emit_aot_object_raw(
+  has_errors: bool,
+  error_count: int,
+  has_residual: bool,
+  obj_bytes: [int],
+  opt_stats: OptStats,
+  config: BuildConfig,
+) -> #ok(AotObject) | #err(DriverError) = if has_errors {
+  #err(#errCompileFailed(error_count, "compilation failed"))
+} else if !has_residual { #err(#errMissingEntry) } else if config.output_path.byte_len == 0 {
+  #err(#errCodegen("AOT build output_path must be non-empty"))
+} else {
+  dbg = DwarfSummary(
+    line_entries: if config.emit_dwarf then 1 else 0,
+    debug_bytes: 0,
+    comp_dir: config.comp_dir,
+  );
+  #ok(AotObject(bytes: obj_bytes, opt_stats:, debug_summary: dbg))
+};
+
+/// Verifies standalone ELF hygiene on [obj] and [linked_bytes] and constructs [BuildOutput]
+/// (`link_aot_object`).
+///
+/// ## Params
+/// - [obj]: Intermediate relocatable [AotObject].
+/// - [linked_bytes]: Linked standalone ELF64 executable bytes.
+/// - [archive_cache_hit]: Whether the static runtime archive came from cache.
+/// - [config]: Active [BuildConfig].
+///
+/// ## Returns
+/// `#ok(BuildOutput)` or `#err(DriverError)`.
+link_aot_object(obj: AotObject, linked_bytes: [int], archive_cache_hit: bool, config: BuildConfig) -> #ok(
+  BuildOutput,
+)
+  | #err(DriverError) = match verify_aot_hygiene_for_build(obj.bytes, linked_bytes, config.strip) {
+  #err(e) -> #err(e),
+  #ok -> {
+    bin = LinkedBinary(
+      path: config.output_path,
+      size_bytes: linked_bytes.len,
+      stripped: config.strip,
+      archive_cache_hit:,
+    );
+    #ok(
+      BuildOutput(
+        binary_path: bin.path,
+        size_bytes: bin.size_bytes,
+        stripped: bin.stripped,
+        binary: bin,
+        object_bytes: obj.bytes.len,
+        opt_stats: obj.opt_stats,
+        debug_summary: obj.debug_summary,
+      ),
+    )
+  },
+};
+
+/// End-to-end pure AOT build pipeline combining [emit_aot_object_raw] and [link_aot_object].
+build_aot_raw(
+  has_errors: bool,
+  error_count: int,
+  has_residual: bool,
+  obj_bytes: [int],
+  linked_bytes: [int],
+  archive_cache_hit: bool,
+  config: BuildConfig,
+) -> #ok(BuildOutput) | #err(DriverError) = match emit_aot_object_raw(
+  has_errors,
+  error_count,
+  has_residual,
+  obj_bytes,
+  opt_stats_zero(),
+  config,
+) {
+  #err(e) -> #err(e),
+  #ok(obj) -> link_aot_object(obj, linked_bytes, archive_cache_hit, config),
+};

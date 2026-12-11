@@ -1,0 +1,429 @@
+//! End-to-end 4-tier cooperative safepoint ZIR patching, native `ReconcileState`, `@cryptosafe` secret frame
+//! isolation, and live W^X native resume (`design/05-08`, `05-09`).
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/live_resume.rs
+
+import driver.live_eval.cap.{WxPageId};
+
+import driver.live_eval.interp_cast_str.{LiveVal};
+
+import driver.live_eval.types.{VerifiedZirArtifact};
+
+import driver.live_patch.live_exec.{WxLivePatchEngine, wx_engine_apply_reactive_zir_edits};
+
+import driver.live_patch.live_exec_zir.{ExtractedZirModule, extract_zir_module_entries};
+
+import driver.live_patch.live_resume_helpers.{
+  check_active_secret_frames,
+  reconcile_source_values,
+  snapshot_frame_wx_pages,
+  tombstone_removed_names,
+  wx_code_to_summary_table,
+};
+
+import driver.live_patch.recovery.{RecoveryContext, recover_paused_stack};
+
+import driver.live_patch.stack_osr.{
+  LiveFrame,
+  LiveStackSnapshot,
+  OsrTargetSpec,
+  PortReplayEntry,
+  WaveCheckpoint,
+  safepoint_cancel_speculative_lanes,
+  safepoint_clear_request,
+  safepoint_request_patch,
+};
+
+import driver.live_patch.txn.{RecordMigrateReq};
+
+import driver.live_patch.types.{
+  FnSlotId,
+  IrreversibleEffectPolicy,
+  LiveHeapState,
+  LivePatchError,
+  LivePatchReport,
+  RecoveryTier,
+  SandboxedReplayHost,
+  ValId,
+  live_patch_report_new,
+};
+
+import driver.live_patch.wx_bridge_ops.{WxCodeTable, wx_code_table_drain_retired, wx_code_table_pin_epoch};
+
+import driver.live_patch.wx_bridge_undo.{WxPatchCap};
+
+import driver.live_patch.wx_invoke.{
+  wx_invoke_native_slot_ref,
+  wx_live_word_to_val,
+  wx_pack_live_record_for_slot,
+};
+
+import driver.s1_core.text.{dec_str};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import zir.arr.{get_str};
+
+import zir.ir.{ZirModule};
+
+/// Options controlling real source/ZIR-to-W^X live patching, reconciliation, and 4-tier native resume.
+///
+/// Mirrors `live_resume::LiveSourcePatchOptions`.
+///
+/// ## Fields
+/// - [mode]: Surface syntax mode (`#legacy` or `#dotAssign`).
+/// - [removed_names]: Function names explicitly tombstoned by this patch.
+/// - [schema_migrations]: Structural record schema migrations.
+/// - [new_capture_layouts]: Updated closure capture layout digests keyed by slot.
+/// - [new_handle_descriptors]: Updated static descriptors for diffable handles.
+/// - [osr_targets]: Static Tier-1 OSR target proofs keyed by function slot.
+/// - [osr_init_artifacts]: Pure verified ZIR initializers keyed by `"<slot>:<local>"`.
+/// - [osr_resume_locals]: Ordered local names handed from a Tier-1 OSR frame into the resumed native slot.
+/// - [preserved_idempotent_writes]: Preserved `idempotentWrite` key sets per slot.
+/// - [effect_policy]: Policy governing Tier-3 frames with committed irreversible external writes.
+/// - [wave_checkpoint]: Optional wave checkpoint for Tier-3 Policy-B sandboxed replay.
+/// - [policy_b_sandbox]: Optional sandbox witness authorizing Policy-B replay.
+/// - [replay_log]: Deterministic port replay log for Tier-2 / Policy-B wind-forward.
+/// - [speculative_lane_counts]: Speculative `ParFork` cancellation group lane counts.
+/// - [memo_eval_args]: Argument lists keyed by `args_digest.to_hex` for native `MemoCell` re-evaluation.
+/// - [resume_slot]: Optional target slot to resume natively after patch commit.
+/// - [resume_record_id]: Optional live structural record ID packed into the resumed native W^X function.
+/// - [resume_args]: Fallback argument list when resuming a frame with empty `entry_args`.
+struct LiveSourcePatchOptions {
+  mode: SyntaxMode,
+  removed_names: [Utf8String],
+  schema_migrations: [RecordMigrateReq],
+  new_capture_layouts: Map(int, Digest),
+  new_handle_descriptors: Map(int, Digest),
+  osr_targets: Map(int, OsrTargetSpec),
+  osr_init_artifacts: Map(Utf8String, VerifiedZirArtifact),
+  osr_resume_locals: [Utf8String],
+  preserved_idempotent_writes: Map(int, Set(Utf8String)),
+  effect_policy: IrreversibleEffectPolicy,
+  wave_checkpoint: WaveCheckpoint | #none,
+  policy_b_sandbox: SandboxedReplayHost | #none,
+  replay_log: [PortReplayEntry],
+  speculative_lane_counts: [int],
+  memo_eval_args: Map(Utf8String, [LiveVal]),
+  resume_slot: #none | #some(FnSlotId),
+  resume_record_id: #none | #some(ValId),
+  resume_args: [LiveVal],
+}
+
+/// Returns empty default [LiveSourcePatchOptions] in `#dotAssign` mode with Policy-A deferral.
+///
+/// ## Returns
+/// Default [LiveSourcePatchOptions].
+live_source_patch_options_default() -> LiveSourcePatchOptions = LiveSourcePatchOptions(
+  mode: #dotAssign,
+  removed_names: [],
+  schema_migrations: [],
+  new_capture_layouts: Map(),
+  new_handle_descriptors: Map(),
+  osr_targets: Map(),
+  osr_init_artifacts: Map(),
+  osr_resume_locals: [],
+  preserved_idempotent_writes: Map(),
+  effect_policy: #deferToSafepointBoundary,
+  wave_checkpoint: #none,
+  policy_b_sandbox: #none,
+  replay_log: [],
+  speculative_lane_counts: [],
+  memo_eval_args: Map(),
+  resume_slot: #none,
+  resume_record_id: #none,
+  resume_args: [],
+);
+
+/// Complete outcome of a real ZIR-to-W^X live patch and native resume cycle.
+///
+/// Mirrors `live_resume::NativeResumeOutcome`.
+///
+/// ## Fields
+/// - [report]: Structured post-patch telemetry and conservation proof (`design/05-08 §4.4`).
+/// - [resumed_output]: Native output returned when resuming execution in the newly published W^X page.
+/// - [deferred_pinned_pages]: Pre-patch `WxPageId`s pinned for in-flight Tier-3 Policy-A deferred frames.
+struct NativeResumeOutcome {
+  report: LivePatchReport,
+  resumed_output: #none | #some(LiveVal),
+  deferred_pinned_pages: [(FnSlotId, WxPageId)],
+}
+
+/// Synchronizes newly added Policy-A deferred epoch pins from [stack] onto [code].
+local sync_deferred_pins(code: WxCodeTable, prev_len: int, stack: LiveStackSnapshot) -> WxCodeTable = loop {
+  initial i = prev_len;
+  initial .c = code;
+  while i < stack.deferred_epochs.len;
+  c' = match stack.deferred_epochs[i] {
+    #outOfBounds -> c,
+    pair -> {
+      (_, ep) = pair;
+      wx_code_table_pin_epoch(c, ep)
+    },
+  };
+  i' = i + 1;
+}.c;
+
+/// Finds the innermost active frame matching [slot] (and optionally requiring non-empty `entry_args`).
+local find_frame_for_slot(frames: [LiveFrame], slot: FnSlotId, need_args: bool) -> #none
+  | #some(LiveFrame) = loop {
+  initial i = frames.len - 1;
+  initial .hit: #none | #some(LiveFrame) = #none;
+  while i >= 0 && hit is #none;
+  hit' = match frames[i] {
+    #outOfBounds -> hit,
+    f -> if f.fn_slot == slot && (!need_args || f.entry_args.len > 0) then #some(f) else hit,
+  };
+  i' = i - 1;
+}.hit;
+
+/// Invokes the resumed target [slot] using packed record, Tier-1 OSR locals, frame `entry_args`, or fallback
+/// `opts.resume_args`.
+///
+/// Mirrors `LivePatchEngine::invoke_resumed_target`.
+local invoke_resumed_target(
+  eng: WxLivePatchEngine,
+  stack: LiveStackSnapshot,
+  opts: LiveSourcePatchOptions,
+  tier: RecoveryTier,
+  slot: FnSlotId,
+) -> #ok(LiveVal) | #err(LivePatchError) = match opts.resume_record_id {
+  #some(rec_id) -> match eng.values.records.get(rec_id) {
+    #notFound -> #err(#lpIncompatibleMigration("<record>", "unknown resume record " ++ dec_str(rec_id))),
+    rec -> match wx_pack_live_record_for_slot(eng.code, slot, rec) {
+      #err(e) -> #err(e),
+      #ok(packed) -> wx_invoke_native_slot_ref(eng.code, slot, [packed]),
+    },
+  },
+  #none -> if tier == #tier1StructuralOsr && opts.osr_resume_locals.len > 0 {
+    match find_frame_for_slot(stack.frames, slot, false) {
+      #none -> invoke_from_entry_or_fallback(eng, stack, opts, slot),
+      #some(frame) -> {
+        st = loop i {
+          initial .args: [LiveVal] = [];
+          initial .err: LivePatchError | #none = #none;
+          while i < opts.osr_resume_locals.len && err is #none;
+          lname = get_str(opts.osr_resume_locals, i, "");
+          (na, ne) = match frame.live_locals.get(lname) {
+            #notFound -> (args, #lpIntegrityViolation("missing OSR resume local `" ++ lname ++ "` on frame")),
+            binding -> (args.push(wx_live_word_to_val(binding.value)), err),
+          };
+          args' = na;
+          err' = ne;
+        };
+        match st.err { #none -> wx_invoke_native_slot_ref(eng.code, slot, st.args), e -> #err(e) }
+      },
+    }
+  } else { invoke_from_entry_or_fallback(eng, stack, opts, slot) },
+};
+
+/// Resumes [slot] from the matching frame's `entry_args` or falls back to `opts.resume_args`.
+local invoke_from_entry_or_fallback(
+  eng: WxLivePatchEngine,
+  stack: LiveStackSnapshot,
+  opts: LiveSourcePatchOptions,
+  slot: FnSlotId,
+) -> #ok(LiveVal) | #err(LivePatchError) = match find_frame_for_slot(stack.frames, slot, true) {
+  #some(frame) -> {
+    args = loop i {
+      initial .out: [LiveVal] = [];
+      while i < frame.entry_args.len;
+      out' = match frame.entry_args[i] { #outOfBounds -> out, w -> out.push(wx_live_word_to_val(w)) };
+    }.out;
+    wx_invoke_native_slot_ref(eng.code, slot, args)
+  },
+  #none -> wx_invoke_native_slot_ref(eng.code, slot, opts.resume_args),
+};
+
+/// Executes post-recovery native resume or returns pinned pre-patch `WxPageId`s for Tier-3 Policy-A frames.
+///
+/// Mirrors `LivePatchEngine::resume_after_recovery`.
+local resume_after_recovery(
+  eng: WxLivePatchEngine,
+  stack: LiveStackSnapshot,
+  opts: LiveSourcePatchOptions,
+  tier: RecoveryTier,
+  pre_pages: Map(int, WxPageId),
+) -> #ok((#none | #some(LiveVal), [(FnSlotId, WxPageId)])) | #err(LivePatchError) = match tier {
+  #tier3DeferToBoundary -> {
+    pinned = loop i {
+      initial .out: [(FnSlotId, WxPageId)] = [];
+      while i < stack.deferred_epochs.len;
+      out' = match stack.deferred_epochs[i] {
+        #outOfBounds -> out,
+        pair -> {
+          (slot, _) = pair;
+          match pre_pages.get(slot) { #notFound -> out, pid -> out.push((slot, pid)) }
+        },
+      };
+    }.out;
+    #ok((#none, pinned))
+  },
+  _ -> {
+    target_slot: #none | #some(FnSlotId) = match opts.resume_slot {
+      #some(s) -> #some(s),
+      #none -> if stack.frames.len > 0 {
+        match stack.frames[stack.frames.len - 1] { #outOfBounds -> #none, f -> #some(f.fn_slot) }
+      } else { #none },
+    };
+    match target_slot {
+      #none -> #ok((#none, [])),
+      #some(slot) -> match invoke_resumed_target(eng, stack, opts, tier, slot) {
+        #err(e) -> #err(e),
+        #ok(val) -> #ok((#some(val), [])),
+      },
+    }
+  },
+};
+
+/// Consumes a [RecoveryTier] atom exhaustively so it does not bubble as an unhandled failure.
+local tier_tag_code(tier: RecoveryTier) -> int = match tier {
+  #tier0ZeroRewind -> 0,
+  #tier1StructuralOsr -> 1,
+  #tier2PureRewindReplay -> 2,
+  #tier3WaveCheckpoint -> 3,
+  #tier3DeferToBoundary -> 4,
+};
+
+/// Runs splice, reconciliation, and 4-tier recovery stages under one atomic transactional scope.
+local run_source_patch_stages(
+  eng: WxLivePatchEngine,
+  heap: LiveHeapState,
+  stack: LiveStackSnapshot,
+  cap: WxPatchCap,
+  emod: ExtractedZirModule,
+  opts: LiveSourcePatchOptions,
+  has_active_secret: bool,
+  cancelled: int,
+) -> #ok((WxLivePatchEngine, LiveHeapState, LiveStackSnapshot, LivePatchReport))
+  | #err(LivePatchError) = match tombstone_removed_names(eng.code, cap, emod, opts.removed_names) {
+  #err(e) -> #err(e),
+  #ok(tr) -> {
+    (c1, removed_set) = tr;
+    match wx_engine_apply_reactive_zir_edits(eng with { code = c1 }, cap, emod) {
+      #err(e) -> #err(e),
+      #ok(dp) -> {
+        (e2, diff) = dp;
+        rep0 = live_patch_report_new(diff.checkpoint, #tier0ZeroRewind) with {
+          cancelled_speculative_lanes = cancelled,
+          alpha_cutoff_count = diff.alpha_cutoff.len + diff.downstream_alpha_cutoffs.len,
+          sig_cutoff_count = diff.body_only_changed.len,
+          recompiled_count = diff.changed_slots.len,
+          invalidated_specializations = diff.invalidated_specializations.len,
+          invalidated_retained_ports = diff.invalidated_retained_ports.len,
+        };
+        match reconcile_source_values(
+          e2.code,
+          e2.values,
+          heap,
+          diff,
+          removed_set,
+          opts.schema_migrations,
+          opts.new_capture_layouts,
+          opts.new_handle_descriptors,
+          opts.memo_eval_args,
+          rep0,
+        ) {
+          #err(e) -> #err(e),
+          #ok(rec5) -> {
+            (v1, h1, rep1, stale_cl, incompat_sch) = rec5;
+            rec_ctx = RecoveryContext(
+              changed_slots: diff.changed_slots.union(removed_set),
+              stale_closures: stale_cl,
+              incompatible_schemas: incompat_sch,
+              osr_targets: opts.osr_targets,
+              preserved_idempotent_writes: opts.preserved_idempotent_writes,
+              replay_log: opts.replay_log,
+              policy: opts.effect_policy,
+              wave_checkpoint: opts.wave_checkpoint,
+              policy_b_sandbox: opts.policy_b_sandbox,
+              has_wind_forward: true,
+              has_osr_init: !has_active_secret,
+            );
+            prev_def = stack.deferred_epochs.len;
+            match recover_paused_stack(h1, wx_code_to_summary_table(e2.code), stack, rec_ctx, rep1) {
+              #err(e) -> #err(e),
+              #ok(r5) -> {
+                (h2, _, s2, rep2, tier) = r5;
+                _ = tier_tag_code(tier);
+                c_pin = sync_deferred_pins(e2.code, prev_def, s2);
+                rep3 = if rep2.recompiled_count == 0
+                  && rep2.selected_tier == #tier0ZeroRewind
+                  && rep2.checkpoint == #alphaCutoff { rep2 with { values_reused_o1 = v1.cells.len } } else {
+                  rep2
+                };
+                #ok((e2 with { code = c_pin, values = v1 }, h2, s2, rep3))
+              },
+            }
+          },
+        }
+      },
+    }
+  },
+};
+
+/// End-to-end cooperative safepoint live-patch, sealed W^X splice, Perceus `ReconcileState`, 4-tier stack
+/// recovery, epoch drain, and native W^X resume (`design/05-08`, `design/05-09`).
+///
+/// Mirrors `LivePatchEngine::apply_source_patch_and_resume`.
+///
+/// ## Params
+/// - [eng]: Active [WxLivePatchEngine].
+/// - [heap]: Live heap tracker.
+/// - [stack]: Paused [LiveStackSnapshot].
+/// - [cap]: Active [WxPatchCap].
+/// - [zir_mod]: Elaborated replacement `ZirModule`.
+/// - [interner]: Symbol interner.
+/// - [opts]: Patch and resume [LiveSourcePatchOptions].
+///
+/// ## Returns
+/// `#ok((WxLivePatchEngine, LiveHeapState, LiveStackSnapshot, NativeResumeOutcome))` or `#err`.
+wx_apply_zir_patch_and_resume(
+  eng: WxLivePatchEngine,
+  heap: LiveHeapState,
+  stack: LiveStackSnapshot,
+  cap: WxPatchCap,
+  zir_mod: ZirModule,
+  interner: StringInterner,
+  opts: LiveSourcePatchOptions,
+) -> #ok((WxLivePatchEngine, LiveHeapState, LiveStackSnapshot, NativeResumeOutcome))
+  | #err(LivePatchError) = match extract_zir_module_entries(zir_mod, interner) {
+  #err(e) -> #err(e),
+  #ok(emod) -> match check_active_secret_frames(eng.code, stack, cap) {
+    #err(e) -> #err(e),
+    #ok(has_secret) -> {
+      pre_pages = snapshot_frame_wx_pages(eng.code, stack);
+      b1 = safepoint_request_patch(eng.barrier);
+      cancelled = safepoint_cancel_speculative_lanes(opts.speculative_lane_counts);
+      e_req = eng with { barrier = b1 };
+      match run_source_patch_stages(e_req, heap, stack, cap, emod, opts, has_secret, cancelled) {
+        #err(e) -> #err(e),
+        #ok(q4) -> {
+          (e3, h3, s3, rep3) = q4;
+          (c_dr, reclaimed) = wx_code_table_drain_retired(e3.code);
+          retained = c_dr.retired_pages.len;
+          leaked_pages = if s3.deferred_epochs.len == 0 then retained else 0;
+          rep4 = rep3 with {
+            reclaimed_code_pages = reclaimed,
+            old_versions_retained = retained,
+            live_objects_after = h3.live_objects,
+            leaked_code_pages = leaked_pages,
+          };
+          e_fin = e3 with { code = c_dr, barrier = safepoint_clear_request(e3.barrier) };
+          match resume_after_recovery(e_fin, s3, opts, rep4.selected_tier, pre_pages) {
+            #err(e) -> #err(e),
+            #ok(r2) -> {
+              (resumed_output, deferred_pinned_pages) = r2;
+              out = NativeResumeOutcome(report: rep4, resumed_output:, deferred_pinned_pages:);
+              #ok((e_fin, h3, s3, out))
+            },
+          }
+        },
+      }
+    },
+  },
+};

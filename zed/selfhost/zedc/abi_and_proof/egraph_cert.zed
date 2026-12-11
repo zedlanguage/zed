@@ -1,0 +1,302 @@
+//! `EGraphCert` emission, canonical sibling proof persistence, and cold-cache `--replay-only` independent
+//! `verify.egraph_verify` verification for `zedc proof`.
+//!
+//! Mirrors: crates/zedc/src/abi_and_proof/egraph_cert.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.text_util.{diag_int_dec, str_cmp_bytes};
+
+import verify.egraph_verify.codec.{encode_egraph_cert, verify_egraph_cert_digest};
+
+import verify.egraph_verify.decode.{decode_egraph_cert};
+
+import verify.egraph_verify.error.{EGraphVerifyReport};
+
+import verify.egraph_verify.policy.{verify_policy_strict_default, verify_policy_with_secret_vars};
+
+import verify.egraph_verify.replay.{verify_egraph_cert};
+
+import zedc.abi_and_proof.egraph_cert_codec.{
+  EGraphCertEntry,
+  EGraphCertRecord,
+  EGraphProofFile,
+  compute_egraph_bundle_digest,
+  decode_egraph_proof_json,
+  decode_hex_bytes,
+  egraph_proof_schema,
+  encode_egraph_proof_json,
+  encode_hex_bytes,
+  splice_json_fields,
+};
+
+/// Computes the deterministic sibling `EGraphCert` file path for [proof_path] (e.g. `zed.proof.egraph`).
+///
+/// ## Params
+/// - [proof_path]: Primary `zed.proof` path.
+///
+/// ## Returns
+/// `proof_path ++ ".egraph"`.
+egraph_proof_path(proof_path: Utf8String) -> Utf8String = proof_path ++ ".egraph";
+
+/// Independently decodes and replays one [EGraphCertRecord] through `verify.egraph_verify`.
+///
+/// Mirrors `replay_single_record` 1-to-1.
+///
+/// ## Params
+/// - [rec]: Serialized certificate record.
+///
+/// ## Returns
+/// `#ok(EGraphVerifyReport)` or `#err(reason)`.
+replay_egraph_record(rec: EGraphCertRecord) -> #ok(EGraphVerifyReport) | #err(Utf8String) {
+  match decode_hex_bytes(rec.cert_hex) {
+    #err(e) -> #err("invalid EGraphCert hex payload: " ++ e),
+    #ok(raw) -> match decode_egraph_cert(raw) {
+      #err(_) -> #err("failed to decode EGraphCert bytes"),
+      #ok(cert) -> if !verify_egraph_cert_digest(cert) {
+        #err("EGraphCert internal digest mismatch")
+      } else if cert.cert_digest.to_hex != rec.cert_digest {
+        #err("EGraphCert record digest mismatch")
+      } else {
+        base_pol = verify_policy_strict_default();
+        pol = if rec.is_cryptosafe { verify_policy_with_secret_vars(base_pol, cert.secret_vars) } else {
+          base_pol
+        };
+        match verify_egraph_cert(cert, pol) {
+          #err(_) -> #err("independent EGraphCert replay rejected"),
+          #ok(rep) -> if rep.grade != #proved {
+            #err("EGraphCert did not verify to Grade::Proved")
+          } else if rec.is_cryptosafe && cert.secret_vars.len > 0 && !rep.root_is_secret {
+            #err("cryptosafe EGraphCert dropped secret taint on root")
+          } else { #ok(rep) },
+        }
+      },
+    },
+  }
+}
+
+/// Compares two [EGraphCertRecord] values by `(func_name, cert_digest)`.
+local cmp_cert_records(a: EGraphCertRecord, b: EGraphCertRecord) -> int {
+  c1 = str_cmp_bytes(a.func_name, b.func_name);
+  if c1 != 0 then c1 else str_cmp_bytes(a.cert_digest, b.cert_digest)
+}
+
+/// Sorts [records] deterministically by `(func_name, cert_digest)` in `O(n log n)` time.
+local sort_cert_records(records: [EGraphCertRecord]) -> [EGraphCertRecord] {
+  n = records.len;
+  if n <= 1 { records } else {
+    def = EGraphCertRecord(
+      func_name: "",
+      is_cryptosafe: false,
+      rule_merges: 0,
+      total_merges: 0,
+      newton_sccs: 0,
+      root_tree_cost: 0,
+      root_dag_cost: 0,
+      canonical_digest: "",
+      cert_digest: "",
+      cert_hex: "",
+    );
+    loop {
+      initial .cur = records;
+      initial width = 1;
+      while width < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [EGraphCertRecord] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        out' = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> def);
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> def);
+            i' = i + 1;
+          } else {
+            ai = cur[i] else #outOfBounds -> def;
+            bj = cur[j] else #outOfBounds -> def;
+            if cmp_cert_records(ai, bj) > 0 {
+              acc' = acc.push(bj);
+              j' = j + 1;
+            } else {
+              acc' = acc.push(ai);
+              i' = i + 1;
+            };
+          };
+        }.acc;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Encodes, self-replays, and sorts all [entries] into canonical [EGraphCertRecord] items.
+///
+/// Mirrors `build_egraph_records`.
+///
+/// ## Params
+/// - [entries]: Compiled function `EGraphCert` entries.
+///
+/// ## Returns
+/// `#ok(records)` or `#err(reason)`.
+build_egraph_records(entries: [EGraphCertEntry]) -> #ok([EGraphCertRecord]) | #err(Utf8String) {
+  st = loop i {
+    initial .recs: [EGraphCertRecord] = [];
+    initial .err: Utf8String | #none = #none;
+    while i < entries.len && match err { #none -> true, _ -> false };
+    (recs', err') = match entries[i] {
+      #outOfBounds -> (recs, err),
+      e -> {
+        encoded = encode_egraph_cert(e.cert);
+        rec = EGraphCertRecord(
+          func_name: e.func_name,
+          is_cryptosafe: e.is_cryptosafe,
+          rule_merges: e.rule_merges,
+          total_merges: e.total_merges,
+          newton_sccs: e.newton_sccs,
+          root_tree_cost: e.root_tree_cost,
+          root_dag_cost: e.root_dag_cost,
+          canonical_digest: e.canonical_digest.to_hex,
+          cert_digest: e.cert.cert_digest.to_hex,
+          cert_hex: encode_hex_bytes(encoded),
+        );
+        match replay_egraph_record(rec) { #err(msg) -> (recs, msg), #ok(_) -> (recs.push(rec), err) }
+      },
+    };
+  };
+  match st.err { #none -> #ok(sort_cert_records(st.recs)), e -> #err(e) }
+}
+
+/// Pure `zedc proof update` helper emitting the sibling `zed.proof.egraph` payload and final CLI output.
+///
+/// Mirrors `update_proof_with_egraph`.
+///
+/// ## Params
+/// - [base_out]: Output from base `update_proof_artifact_pure`.
+/// - [source_blake3]: Entry source BLAKE3 hex digest.
+/// - [zir_blake3]: Alpha-ZIR BLAKE3 hex digest.
+/// - [entries]: Compiled function `EGraphCert` entries.
+/// - [json]: Emit JSON when `true`.
+///
+/// ## Returns
+/// `#ok((egraph_proof_json, cli_output))` or `#err(reason)`.
+update_egraph_proof_pure(
+  base_out: Utf8String,
+  source_blake3: Utf8String,
+  zir_blake3: Utf8String,
+  entries: [EGraphCertEntry],
+  json: bool,
+) -> #ok((Utf8String, Utf8String)) | #err(Utf8String) {
+  match build_egraph_records(entries) {
+    #err(e) -> #err(e),
+    #ok(recs) -> {
+      cnt = recs.len;
+      bd = compute_egraph_bundle_digest(egraph_proof_schema(), source_blake3, zir_blake3, recs);
+      pf = EGraphProofFile(
+        schema: egraph_proof_schema(),
+        source_blake3:,
+        zir_blake3:,
+        bundle_digest: bd,
+        entries: recs,
+      );
+      file_json = encode_egraph_proof_json(pf);
+      out = if json { splice_json_fields(base_out, ",\"egraph_certs\":" ++ diag_int_dec(cnt)) } else {
+        base_out ++ " [egraph_certs=" ++ diag_int_dec(cnt) ++ "]"
+      };
+      #ok((file_json, out))
+    },
+  }
+}
+
+/// Pure cold-cache verifier checking sibling [egraph_json] against live digests and replaying every cert.
+///
+/// Mirrors `verify_proof_with_egraph`.
+///
+/// ## Params
+/// - [base_out]: Output from base `verify_proof_artifact_pure`.
+/// - [proof_path]: Primary `zed.proof` path for error diagnostics.
+/// - [egraph_json]: Contents of `zed.proof.egraph`, or `#none` when missing.
+/// - [expected_source]: Expected entry source BLAKE3 hex digest.
+/// - [expected_zir]: Expected residual ZIR BLAKE3 hex digest.
+/// - [json]: Emit JSON when `true`.
+/// - [replay_only]: Whether `--replay-only` was requested.
+///
+/// ## Returns
+/// `#ok(cli_output)` or `#err(reason)`.
+verify_egraph_proof_pure(
+  base_out: Utf8String,
+  proof_path: Utf8String,
+  egraph_json: Utf8String | #none,
+  expected_source: Utf8String,
+  expected_zir: Utf8String,
+  json: bool,
+  replay_only: bool,
+) -> #ok(Utf8String) | #err(Utf8String) = match egraph_json {
+  #none -> #err("missing e-graph proof artifact `" ++ egraph_proof_path(proof_path) ++ "`"),
+  raw -> match decode_egraph_proof_json(raw) {
+    #err(e) -> #err(e),
+    #ok(pf) -> if pf.schema != egraph_proof_schema() {
+      #err("unsupported e-graph proof schema")
+    } else if pf.source_blake3 != expected_source {
+      #err("e-graph proof source digest mismatch")
+    } else if pf.zir_blake3 != expected_zir { #err("e-graph proof ZIR digest mismatch") } else {
+      recomputed = compute_egraph_bundle_digest(pf.schema, pf.source_blake3, pf.zir_blake3, pf.entries);
+      if pf.bundle_digest != recomputed { #err("e-graph proof bundle digest mismatch") } else {
+        st = loop i {
+          initial .err: Utf8String | #none = #none;
+          while i < pf.entries.len && match err { #none -> true, _ -> false };
+          err' = match pf.entries[i] {
+            #outOfBounds -> err,
+            rec -> match replay_egraph_record(rec) { #err(e) -> e, #ok(_) -> err },
+          };
+        };
+        match st.err {
+          #none -> {
+            cnt = diag_int_dec(pf.entries.len);
+            ro = if replay_only then "true" else "false";
+            if json {
+              #ok(splice_json_fields(base_out, ",\"egraph_certs\":" ++ cnt ++ ",\"replay_only\":" ++ ro))
+            } else { #ok(base_out ++ " [egraph_certs=" ++ cnt ++ ", replay_only=" ++ ro ++ "]") }
+          },
+          e -> #err(e),
+        }
+      }
+    },
+  },
+};
+
+/// Pure `zedc proof inspect` helper combining base inspect output with sibling `EGraphCert` metadata.
+///
+/// Mirrors `inspect_proof_with_egraph`.
+///
+/// ## Params
+/// - [base_out]: Output from base `render_proof_inspect`.
+/// - [proof_path]: Primary `zed.proof` path.
+/// - [egraph_json]: Contents of `zed.proof.egraph`, or `#none` when absent.
+/// - [json]: Emit JSON when `true`.
+///
+/// ## Returns
+/// Rendered inspect string.
+inspect_egraph_proof_pure(
+  base_out: Utf8String,
+  proof_path: Utf8String,
+  egraph_json: Utf8String | #none,
+  json: bool,
+) -> Utf8String {
+  epath = egraph_proof_path(proof_path);
+  (present, count) = match egraph_json {
+    #none -> (false, 0),
+    raw -> match decode_egraph_proof_json(raw) { #err(_) -> (true, 0), #ok(pf) -> (true, pf.entries.len) },
+  };
+  pres_s = if present then "true" else "false";
+  cnt_s = diag_int_dec(count);
+  if json {
+    splice_json_fields(base_out, ",\"egraph_proof_present\":" ++ pres_s ++ ",\"egraph_certs\":" ++ cnt_s)
+  } else { base_out ++ "\n  egraph_proof: " ++ epath ++ " (present=" ++ pres_s ++ ", certs=" ++ cnt_s ++ ")" }
+}

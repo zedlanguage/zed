@@ -4,7 +4,9 @@
 
 import diag.text_util.{diag_int_dec};
 
-import intern.interner.{StringInterner, interner_contains, interner_resolve_or_empty};
+import intern.interner.{StringInterner, interner_contains, interner_new, interner_resolve_or_empty};
+
+import span.types.{file_id_new};
 
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
 
@@ -17,6 +19,8 @@ import syntax.ast.ids.{DeclId};
 import syntax.format.{format_expr_with_mode};
 
 import syntax.format.text_util.{str_starts_with};
+
+import syntax.parser.{parse_module_with_mode};
 
 import zedc.core.text.{str_join};
 
@@ -74,7 +78,7 @@ local append_planned(
   (chunks.push(snippet), cases.push(PlannedCase(label:, actual:, expected:)), next_ser)
 }
 
-/// Formats argument expressions for one inline [TestCase] row given callable [arity].
+/// Formats argument expressions for one inline `TestCase` row given callable [arity].
 local format_row_args(
   ast: AstArena,
   it: StringInterner,
@@ -145,7 +149,7 @@ local expand_callable_tests(
 /// Mirrors `harness::plan` 1-to-1.
 ///
 /// ## Params
-/// - [ast]: Parsed AST arena.
+/// - [ast]: Parsed `AstArena`.
 /// - [top_decls]: Top-level declaration handles.
 /// - [it]: Symbol interner.
 /// - [source]: Original source text.
@@ -189,4 +193,19 @@ plan_test_harness(
     };
   };
   HarnessPlan(source_text: str_join(st.chunks, ""), cases: st.cases)
+}
+
+/// Parses [source] under [mode] and builds its executable [HarnessPlan] (`harness::build`).
+///
+/// ## Params
+/// - [source]: Canonical `.zed` source text.
+/// - [mode]: Active `SyntaxMode`.
+///
+/// ## Returns
+/// `#ok(HarnessPlan)` or `#err(reason)`.
+build_test_harness(source: Utf8String, mode: SyntaxMode) -> #ok(HarnessPlan) | #err(Utf8String) {
+  (it, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
+  if parsed.errors.len > 0 { #err("failed to parse test source for harness build") } else {
+    #ok(plan_test_harness(parsed.arena, parsed.top_decls, it, source, mode))
+  }
 }

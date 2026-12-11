@@ -1,0 +1,330 @@
+//! Hash-scoped coexisting pure transitive dependency pins (`bytes <hex> <pkg>@<hash8>`) for `zed.pins`
+//! parsing, canonical emission, verification, and diamond coexistence resolution.
+//!
+//! Mirrors: crates/zed-driver/src/pin_ops_diamond.rs (`R9-02c/ecosys-audit`, `design/03-06`).
+
+import diag.model.{DiagDoc, diag_error};
+
+import driver.pin_ops_diamond_group.{
+  GroupedPkg,
+  PkgVersion,
+  group_and_validate_diamond_deps,
+  sort_resolved_pins,
+};
+
+import driver.pin_ops_diamond_model.{
+  DiamondDepSpec,
+  DiamondPinError,
+  DiamondPinIndex,
+  DiamondPinResolution,
+  HashScopedPinKey,
+  ResolvedDiamondPin,
+  diamond_pin_error_display,
+  diamond_pin_index_from_pin_file,
+  diamond_pin_index_lookup_bytes,
+  digest_prefix8,
+  hash_scoped_pin_key_canonical,
+  hash_scoped_pin_key_from_package_and_digest,
+  hash_scoped_pin_key_matches_digest,
+  hash_scoped_pin_key_parse,
+  sort_str_list,
+};
+
+import driver.s2_core.text.{str_find_byte_from};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import resolve.pins.{pin_file_format_canonical, pin_file_new, pin_file_parse, pin_file_upsert_many};
+
+import resolve.pins_model.{PinEntry, PinFile, PinKind, PinMismatch};
+
+import span.types.{FileId};
+
+/// Validates a single `PinEntry` if its key contains `'@'`.
+///
+/// ## Params
+/// - [entry]: Lockfile entry to validate.
+///
+/// ## Returns
+/// `#ok(HashScopedPinKey | #none)` or `#err(DiamondPinError)`.
+validate_hash_scoped_entry(entry: PinEntry) -> #ok(HashScopedPinKey | #none) | #err(DiamondPinError) {
+  if str_find_byte_from(entry.key, 0, 64) < 0 { #ok(#none) } else {
+    match hash_scoped_pin_key_parse(entry.key) {
+      #err(e) -> #err(e),
+      #ok(scoped) -> if !hash_scoped_pin_key_matches_digest(scoped, entry.digest) {
+        #err(#qualifierDigestMismatch(entry.key, digest_prefix8(entry.digest), scoped.hash8))
+      } else { #ok(scoped) },
+    }
+  }
+}
+
+/// Parses `zed.pins` text in `O(N)` and validates every `<pkg>@<hash8>` `bytes` entry fail-closed.
+///
+/// ## Params
+/// - [file_id]: Source `FileId` of `zed.pins`.
+/// - [text]: Raw `zed.pins` text.
+///
+/// ## Returns
+/// `#ok(PinFile)` or `#err(DiamondPinError)`.
+parse_and_validate_diamond_pins(file_id: FileId, text: Utf8String) -> #ok(PinFile)
+  | #err(DiamondPinError) = match pin_file_parse(file_id, text) {
+  #pinsErr(errs) -> #err(#pinParse(errs)),
+  #pinsOk(pf) -> {
+    v_err = loop i {
+      initial .err: DiamondPinError | #none = #none;
+      while i < pf.entries.len && err is #none;
+      err' = match pf.entries[i] {
+        #outOfBounds -> err,
+        e -> if e.kind is #pinBytes {
+          match validate_hash_scoped_entry(e) { #ok(_) -> err, #err(de) -> de }
+        } else { err },
+      };
+    }.err;
+    match v_err { #none -> #ok(pf), e -> #err(e) }
+  },
+};
+
+/// Validates diamond purity constraints and emits canonical `zed.pins` text in `O(N log N)`.
+///
+/// ## Params
+/// - [deps]: Transitive dependency specs.
+/// - [existing]: Optional existing `PinFile` to upsert into.
+///
+/// ## Returns
+/// `#ok(Utf8String)` canonical `zed.pins` text, or `#err(DiamondPinError)`.
+emit_canonical_diamond_pins(deps: [DiamondDepSpec], existing: PinFile | #none) -> #ok(Utf8String)
+  | #err(DiamondPinError) = match group_and_validate_diamond_deps(deps) {
+  #err(e) -> #err(e),
+  #ok(grouped) -> {
+    dg: GroupedPkg = GroupedPkg(package: "", versions: []);
+    dv = PkgVersion(digest: digest_zero(), purity: #pure);
+    st = loop i {
+      initial .updates: [(PinKind, Utf8String, Digest)] = [];
+      initial .err: DiamondPinError | #none = #none;
+      while i < grouped.len && err is #none;
+      g = grouped[i] else #outOfBounds -> dg;
+      inner = loop j {
+        initial .ups = updates;
+        initial .e2: DiamondPinError | #none = #none;
+        while j < g.versions.len && e2 is #none;
+        v = g.versions[j] else #outOfBounds -> dv;
+        (nu, ne) = match hash_scoped_pin_key_from_package_and_digest(g.package, v.digest) {
+          #err(de) -> (ups, de),
+          #ok(scoped) -> (ups.push((#pinBytes, hash_scoped_pin_key_canonical(scoped), v.digest)), #none),
+        };
+        ups' = nu;
+        e2' = ne;
+      };
+      updates' = inner.ups;
+      err' = inner.e2;
+    };
+    match st.err {
+      #none -> {
+        base_pf = match existing { #none -> pin_file_new(), pf -> pf };
+        #ok(pin_file_format_canonical(pin_file_upsert_many(base_pf, st.updates)))
+      },
+      e -> #err(e),
+    }
+  },
+};
+
+/// Resolves one grouped package [g] against [idx], returning updated `(resolved, coexisting_packages)`.
+///
+/// ## Params
+/// - [g]: Grouped package with one or more distinct digests.
+/// - [idx]: Pre-indexed `bytes` entries from `zed.pins`.
+/// - [resolved]: Accumulated verified pins.
+/// - [coexisting]: Accumulated map of multi-version packages.
+///
+/// ## Returns
+/// `#ok(([ResolvedDiamondPin], Map(Utf8String, [Utf8String])))` or `#err(DiamondPinError)`.
+local resolve_one_group(
+  g: GroupedPkg,
+  idx: DiamondPinIndex,
+  resolved: [ResolvedDiamondPin],
+  coexisting: Map(Utf8String, [Utf8String]),
+) -> #ok(([ResolvedDiamondPin], Map(Utf8String, [Utf8String]))) | #err(DiamondPinError) {
+  is_diamond = g.versions.len >= 2;
+  dv = PkgVersion(digest: digest_zero(), purity: #pure);
+  st = loop j {
+    initial .res = resolved;
+    initial .keys: [Utf8String] = [];
+    initial .err: DiamondPinError | #none = #none;
+    while j < g.versions.len && err is #none;
+    v = g.versions[j] else #outOfBounds -> dv;
+    (nr, nk, ne) = match hash_scoped_pin_key_from_package_and_digest(g.package, v.digest) {
+      #err(e) -> (res, keys, e),
+      #ok(scoped) -> {
+        ckey = hash_scoped_pin_key_canonical(scoped);
+        matched: (Utf8String, Digest) | #none = match diamond_pin_index_lookup_bytes(idx, ckey) {
+          #none -> if !is_diamond {
+            match diamond_pin_index_lookup_bytes(idx, g.package) { #none -> #none, d -> (g.package, d) }
+          } else { #none },
+          d -> (ckey, d),
+        };
+        match matched {
+          #none -> (res, keys, #unpinnedDependency(ckey)),
+          pair -> {
+            (mkey, expected) = pair;
+            if !digest_eq(expected, v.digest) {
+              (res, keys, #digestMismatch(mkey, expected, v.digest))
+            } else {
+              pin = ResolvedDiamondPin(
+                scoped_key: scoped,
+                digest: v.digest,
+                matched_lockfile_key: mkey,
+                is_coexisting_diamond: is_diamond,
+              );
+              (res.push(pin), keys.push(ckey), #none)
+            }
+          },
+        }
+      },
+    };
+    res' = nr;
+    keys' = nk;
+    err' = ne;
+  };
+  match st.err {
+    #none -> {
+      coex2 = if is_diamond then coexisting.set(g.package, sort_str_list(st.keys)) else coexisting;
+      #ok((st.res, coex2))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Verifies all transitive dependencies against [pins], allowing coexisting pure diamond versions while
+/// failing closed on mismatch or ambient-capability conflicts.
+///
+/// ## Params
+/// - [pins]: Parsed `zed.pins` file.
+/// - [deps]: Transitive dependency specs to resolve.
+///
+/// ## Returns
+/// `#ok(DiamondPinResolution)` or `#err(DiamondPinError)`.
+resolve_diamond_pins(pins: PinFile, deps: [DiamondDepSpec]) -> #ok(DiamondPinResolution)
+  | #err(DiamondPinError) {
+  v_err = loop i {
+    initial .err: DiamondPinError | #none = #none;
+    while i < pins.entries.len && err is #none;
+    err' = match pins.entries[i] {
+      #outOfBounds -> err,
+      e -> if e.kind is #pinBytes {
+        match validate_hash_scoped_entry(e) { #ok(_) -> err, #err(de) -> de }
+      } else { err },
+    };
+  }.err;
+  match v_err {
+    #none -> match group_and_validate_diamond_deps(deps) {
+      #err(e) -> #err(e),
+      #ok(grouped) -> {
+        idx = diamond_pin_index_from_pin_file(pins);
+        dg: GroupedPkg = GroupedPkg(package: "", versions: []);
+        st = loop i {
+          initial .res: [ResolvedDiamondPin] = [];
+          initial .coex: Map(Utf8String, [Utf8String]) = Map();
+          initial .err: DiamondPinError | #none = #none;
+          while i < grouped.len && err is #none;
+          g = grouped[i] else #outOfBounds -> dg;
+          (nr, nc, ne) = match resolve_one_group(g, idx, res, coex) {
+            #err(e) -> (res, coex, e),
+            #ok(pair) -> {
+              (r2, c2) = pair;
+              (r2, c2, #none)
+            },
+          };
+          res' = nr;
+          coex' = nc;
+          err' = ne;
+        };
+        match st.err {
+          #none -> #ok(
+            DiamondPinResolution(resolved: sort_resolved_pins(st.res), coexisting_packages: st.coex),
+          ),
+          e -> #err(e),
+        }
+      },
+    },
+    e -> #err(e),
+  }
+}
+
+/// Validates hash-scoped `bytes <hex> <pkg>@<hash8>` entries in [pf] against [dep_byte_hashes].
+///
+/// Returns updated `(tampered_deps, mismatches, diags)` for downstream unit/inline pin verification.
+///
+/// ## Params
+/// - [pf]: Parsed `zed.pins` file.
+/// - [dep_byte_hashes]: Map of computed dependency package digests.
+/// - [tampered_deps]: Existing set of tampered dependency package names.
+/// - [mismatches]: Existing pin mismatch list.
+/// - [diags]: Existing diagnostic list.
+///
+/// ## Returns
+/// Updated `(tampered_deps, mismatches, diags)`.
+verify_hash_scoped_lockfile_entries(
+  pf: PinFile,
+  dep_byte_hashes: Map(Utf8String, Digest),
+  tampered_deps: Set(Utf8String),
+  mismatches: [PinMismatch],
+  diags: [DiagDoc],
+) -> (Set(Utf8String), [PinMismatch], [DiagDoc]) {
+  st = loop i {
+    initial .tamp = tampered_deps;
+    initial .mms = mismatches;
+    initial .ds = diags;
+    while i < pf.entries.len;
+    (nt, nm, nd) = match pf.entries[i] {
+      #outOfBounds -> (tamp, mms, ds),
+      entry -> if !(entry.kind is #pinBytes) || str_find_byte_from(entry.key, 0, 64) < 0 {
+        (tamp, mms, ds)
+      } else {
+        match validate_hash_scoped_entry(entry) {
+          #err(err) -> {
+            doc = diag_error("E_PIN_DIGEST", entry.span, diamond_pin_error_display(err));
+            (tamp, mms, ds.push(doc))
+          },
+          #ok(scoped_opt) -> match scoped_opt {
+            #none -> (tamp, mms, ds),
+            scoped -> if dep_byte_hashes.contains(entry.key) { (tamp, mms, ds) } else {
+              match dep_byte_hashes.get(scoped.package) {
+                #notFound -> (tamp, mms, ds),
+                actual -> if digest_eq(actual, entry.digest) { (tamp, mms, ds) } else {
+                  mm = PinMismatch(
+                    kind: #pinBytes,
+                    key: entry.key,
+                    has_expected: true,
+                    expected: entry.digest,
+                    actual:,
+                    span: entry.span,
+                    source: #pinSourceFile,
+                  );
+                  (tamp.insert(scoped.package), mms.push(mm), ds)
+                },
+              }
+            },
+          },
+        }
+      },
+    };
+    tamp' = nt;
+    mms' = nm;
+    ds' = nd;
+  };
+  (st.tamp, st.mms, st.ds)
+}
+
+/// Appends every `PinMismatch` in [src] onto [dst] element-by-element.
+push_mismatches(dst: [PinMismatch], src: [PinMismatch]) -> [PinMismatch] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = match src[i] { #outOfBounds -> out, mm -> out.push(mm) };
+}.out;
+
+/// Appends every `DiagDoc` in [src] onto [dst] element-by-element.
+push_diags(dst: [DiagDoc], src: [DiagDoc]) -> [DiagDoc] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = match src[i] { #outOfBounds -> out, d -> out.push(d) };
+}.out;

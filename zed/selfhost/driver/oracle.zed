@@ -27,6 +27,44 @@ import resolve.deps.text.{int_to_str, is_ascii_alnum, str_byte, str_slice_bytes}
 
 import types.arena_node.{TypeArena, TypeId};
 
+/// Explicit per-invocation deterministic resource bounds (`zed_rt::MainLimits`).
+///
+/// ## Fields
+/// - [max_wall_ns]: Optional wall-clock / monotonic elapsed nanosecond budget.
+/// - [max_steps]: Optional evaluation / loop step budget.
+/// - [max_heap_bytes]: Optional live RC heap byte budget.
+/// - [max_stack_depth]: Optional call-frame recursion depth budget.
+struct MainLimits {
+  max_wall_ns: int | #none,
+  max_steps: int | #none,
+  max_heap_bytes: int | #none,
+  max_stack_depth: int | #none,
+}
+
+/// Creates an unbounded [MainLimits] matching `MainLimits::unbounded()`.
+///
+/// ## Returns
+/// Unbounded [MainLimits].
+main_limits_unbounded() -> MainLimits = MainLimits(
+  max_wall_ns: #none,
+  max_steps: #none,
+  max_heap_bytes: #none,
+  max_stack_depth: #none,
+);
+
+/// Resolves effective [MainLimits] by defaulting `#none` `max_stack_depth` to [fallback_stack].
+///
+/// ## Params
+/// - [limits]: Configured [MainLimits].
+/// - [fallback_stack]: Default recursion depth limit when `limits.max_stack_depth` is `#none`.
+///
+/// ## Returns
+/// [MainLimits] with `max_stack_depth` populated.
+main_limits_effective(limits: MainLimits, fallback_stack: int) -> MainLimits {
+  depth = match limits.max_stack_depth { #none -> fallback_stack, d -> d };
+  limits with { max_stack_depth = depth }
+}
+
 /// Configuration for 4-way differential verification (`zed_driver::OracleConfig`).
 ///
 /// ## Fields
@@ -35,6 +73,7 @@ import types.arena_node.{TypeArena, TypeId};
 /// - [enable_proof_opts]: Enables proof-driven lowering optimizations.
 /// - [strip_aot]: Strips the linked AOT executable and enforces `< 1 MB`.
 /// - [port_caps]: Port capabilities granted to JIT and AOT runs.
+/// - [main_limits]: Deterministic resource limits ([MainLimits]) enforced across kernel, JIT, and AOT.
 /// - [middle_end]: Middle-end optimization level.
 struct OracleConfig {
   stack_limit: int,
@@ -42,6 +81,7 @@ struct OracleConfig {
   enable_proof_opts: bool,
   strip_aot: bool,
   port_caps: PortCaps,
+  main_limits: MainLimits,
   middle_end: MiddleEndLevel,
 }
 
@@ -55,6 +95,7 @@ oracle_config_default() -> OracleConfig = OracleConfig(
   enable_proof_opts: true,
   strip_aot: true,
   port_caps: port_caps_deny_all(),
+  main_limits: main_limits_unbounded(),
   middle_end: #meRelease,
 );
 
@@ -130,8 +171,8 @@ assert_parity(stage: Utf8String, expected: Utf8String, actual: Utf8String) -> #o
 /// - [kernel_canonical]: Kernel canonical wire string.
 /// - [post_pe]: Post-PE JIT canonical wire string.
 /// - [exact_wire_tags]: `true` when every container carrier was uniquely typed.
-/// - [ret_ty]: Optional return [TypeId].
-/// - [arena]: Owning [TypeArena].
+/// - [ret_ty]: Optional return `TypeId`.
+/// - [arena]: Owning `TypeArena`.
 ///
 /// ## Returns
 /// `#ok(Utf8String)` canonical output or `#err(DriverError)`.
@@ -196,9 +237,9 @@ verify_kernel_wire_parity_untyped(
 ///
 /// ## Params
 /// - [max_check]: Maximum per-node checker execution count.
-/// - [va]: Owning [ValArena].
-/// - [kernel_val]: Optional kernel [ValId].
-/// - [jit_val]: Optional decoded JIT [ValId].
+/// - [va]: Owning `ValArena`.
+/// - [kernel_val]: Optional kernel `ValId`.
+/// - [jit_val]: Optional decoded JIT `ValId`.
 /// - [pre_pe]: Pre-PE canonical string.
 /// - [post_pe]: Post-PE canonical string.
 /// - [aot]: AOT canonical string.

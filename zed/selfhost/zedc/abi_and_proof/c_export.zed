@@ -1,24 +1,13 @@
-//! C11 ABI type lowering, export planning, JSON metadata, and header emission for `zedc abi`.
+//! C ABI type arena, export specification records, JSON metadata, and C11/C++11 header emission for
+//! `zedc abi`.
 //!
-//! Mirrors: crates/zedc/src/abi_and_proof.rs (`build_export_spec`, `lower_surface_to_c`).
+//! Mirrors: crates/zedc/src/abi_and_proof.rs (`sanitize_c_prefix`, `emit_abi_dump_json`, `emit_c_header`).
+
+import diag.text_util.{diag_int_dec};
 
 import hash.hasher.{hasher_hash_str};
 
-import intern.interner.{StringInterner, interner_new, interner_resolve, interner_resolve_or_empty};
-
-import span.types.{file_id_new};
-
-import syntax.ast.{AstArena, arena_decl, arena_ty};
-
-import syntax.ast.dot_assign.{SyntaxMode};
-
-import syntax.ast.ids.{DeclId, TypeId};
-
-import syntax.format.text_util.{join_balanced, str_starts_with};
-
-import syntax.parser.{parse_module_with_mode};
-
-import zedc.commands.{zedc_version};
+import syntax.format.text_util.{join_balanced};
 
 import zedc.core.json_writer.{
   jw_begin_field_arr,
@@ -33,71 +22,191 @@ import zedc.core.json_writer.{
 
 import zedc.core.text.{path_stem, str_join};
 
-/// Primitive C11 scalar types targeted by `lower_surface_to_c`.
+/// Target C psABI profile selectable via `--target-abi`.
 ///
-/// Mirrors `CPrim`.
-type CPrim = #cVoid | #cBool | #cI8 | #cU8 | #cI16 | #cU16 | #cI32 | #cU32 | #cI64 | #cU64 | #cF32 | #cF64;
+/// Mirrors `zed_codegen::c_abi::CAbiTarget`.
+///
+/// ## Variants
+/// - `#sysvAmd64`: System V AMD64 ABI (`x86_64` Unix/Linux).
+/// - `#aarch64Aapcs64`: ARM64 AAPCS64 ABI.
+/// - `#win64`: Windows x64 MSVC ABI.
+/// - `#wasm32`: WebAssembly 32-bit C ABI.
+/// - `#rv32Im`: RISC-V 32-bit `RV32IM` ABI.
+/// - `#cortexM`: ARM Cortex-M embedded EABI.
+type CAbiTarget = #sysvAmd64 | #aarch64Aapcs64 | #win64 | #wasm32 | #rv32Im | #cortexM;
 
-/// Named field in a lowered C struct definition.
+/// Target emitted header language standard selectable via `--std`.
+///
+/// Mirrors `zed_codegen::c_abi::AbiStandard`.
+///
+/// ## Variants
+/// - `#c11`: ISO C11 header output.
+/// - `#cpp11`: ISO C++11 (`extern "C"`) header output.
+type AbiStandard = #c11 | #cpp11;
+
+/// Primitive C ABI scalar types targeted by surface-to-C lowering.
+///
+/// Mirrors `zed_codegen::c_abi::CPrim`.
+type CPrim = #cVoid
+  | #cBool
+  | #cI8
+  | #cU8
+  | #cI16
+  | #cU16
+  | #cI32
+  | #cU32
+  | #cI64
+  | #cU64
+  | #cSSizeT
+  | #cSizeT
+  | #cF32
+  | #cF64;
+
+/// Struct-level packing and minimum-alignment layout attributes (`@packed(n)`, `@align(n)`).
+///
+/// Mirrors `zed_codegen::c_abi::LayoutAttr`.
+///
+/// ## Fields
+/// - [pack]: Optional power-of-two maximum field packing alignment.
+/// - [min_align]: Optional power-of-two minimum struct alignment.
+struct LayoutAttr { pack: int | #none = #none, min_align: int | #none = #none }
+
+/// Named field in a lowered C struct definition with optional layout facets.
+///
+/// Mirrors `zed_codegen::c_abi::CFieldDef`.
 ///
 /// ## Fields
 /// - [name]: C field name.
 /// - [ty]: Handle into [CTypeArena].
-struct CFieldDef { name: Utf8String, ty: int }
+/// - [offset]: Optional explicit byte offset from `with at(...)`.
+/// - [align]: Optional minimum field alignment from `with align(...)`.
+/// - [bits]: Optional bit-field width from `with bits(...)`.
+struct CFieldDef {
+  name: Utf8String,
+  ty: int,
+  offset: int | #none = #none,
+  align: int | #none = #none,
+  bits: int | #none = #none,
+}
 
 /// Lowered C type node stored inside [CTypeArena].
-type CTypeNode = #cPrim(CPrim) | #cPtr(int, bool, bool) | #cStruct(Utf8String, [CFieldDef]);
+///
+/// Mirrors `zed_codegen::c_abi::CType`.
+///
+/// ## Variants
+/// - `#cPrim(CPrim)`: Primitive C scalar type.
+/// - `#cPtr(int, bool, bool)`: Pointer `(pointee, is_const, nullable)`.
+/// - `#cArray(int, int)`: Fixed-length array `(elem_ty, len)`.
+/// - `#cOpaque(Utf8String)`: Forward-declared opaque struct handle.
+/// - `#cStruct(Utf8String, [CFieldDef], LayoutAttr)`: Concrete lowered C struct.
+type CTypeNode = #cPrim(CPrim)
+  | #cPtr(int, bool, bool)
+  | #cArray(int, int)
+  | #cOpaque(Utf8String)
+  | #cStruct(Utf8String, [CFieldDef], LayoutAttr);
 
 /// Flat owning arena of lowered C ABI types.
 ///
-/// Mirrors `CTypeArena`.
+/// Mirrors `zed_codegen::c_abi::CTypeArena`.
 ///
 /// ## Fields
 /// - [types]: Allocated [CTypeNode] entries.
 struct CTypeArena { types: [CTypeNode] }
 
-/// Parameter ABI contract tag.
+/// Parameter ABI ownership/borrowing contract tag.
 ///
-/// Mirrors `ExportParamContract`.
+/// Mirrors `zed_codegen::ffi_export::ExportParamContract`.
 type ExportParamContract = #plain | #lentUtf8String;
+
+/// Exported return calling convention mode.
+///
+/// Mirrors `zed_codegen::ffi_export::ExportReturnMode`.
+///
+/// ## Variants
+/// - `#directValue`: Return scalar/struct directly by C ABI value.
+/// - `#contiguousDagArena`: Return heap/DAG payload into a caller-managed contiguous arena.
+type ExportReturnMode = #directValue | #contiguousDagArena;
 
 /// One exported C function parameter.
 ///
-/// Mirrors `ExportParam`.
+/// Mirrors `zed_codegen::ffi_export::ExportParam`.
 ///
 /// ## Fields
 /// - [name]: Parameter name.
 /// - [ty]: C type handle in [CTypeArena].
 /// - [has_default]: `true` when the Zed parameter has a default expression.
 /// - [contract]: Ownership/borrowing ABI contract.
-struct ExportParam { name: Utf8String, ty: int, has_default: bool, contract: ExportParamContract }
+struct ExportParam {
+  name: Utf8String,
+  ty: int,
+  has_default: bool = false,
+  contract: ExportParamContract = #plain,
+}
 
 /// Exported C function specification.
 ///
-/// Mirrors `ExportFnSpec`.
+/// Mirrors `zed_codegen::ffi_export::ExportFnSpec`.
 ///
 /// ## Fields
-/// - [c_symbol]: Exported C symbol (`<prefix>_<zed_name>`).
+/// - [c_symbol]: Exported C symbol (`<prefix>_<zed_name>` or `@export(..., name: ...)`).
 /// - [zed_name]: Source Zed function name.
 /// - [params]: Lowered C parameters.
 /// - [ret_c_ty]: Lowered return C type handle.
-struct ExportFnSpec { c_symbol: Utf8String, zed_name: Utf8String, params: [ExportParam], ret_c_ty: int }
+/// - [ret_mode]: Direct value or contiguous DAG arena return mode.
+/// - [failure_atoms]: Declared failure atom names for arena-returning exports.
+struct ExportFnSpec {
+  c_symbol: Utf8String,
+  zed_name: Utf8String,
+  params: [ExportParam],
+  ret_c_ty: int,
+  ret_mode: ExportReturnMode = #directValue,
+  failure_atoms: [Utf8String] = [],
+}
 
 /// Complete C ABI export module specification.
 ///
-/// Mirrors `ExportModuleSpec`.
+/// Mirrors `zed_codegen::ffi_export::ExportModuleSpec`.
 ///
 /// ## Fields
 /// - [prefix]: Sanitized C symbol/type prefix.
 /// - [version]: Compiler version string.
+/// - [target]: Target C psABI profile.
+/// - [standard]: Target emitted header language standard.
 /// - [exported_types]: Exported struct type handles in [CTypeArena].
 /// - [functions]: Exported C function specifications.
 struct ExportModuleSpec {
   prefix: Utf8String,
   version: Utf8String,
+  target: CAbiTarget = #sysvAmd64,
+  standard: AbiStandard = #c11,
   exported_types: [int],
   functions: [ExportFnSpec],
 }
+
+/// Returns the canonical lowercase slug for [target].
+///
+/// ## Params
+/// - [target]: Selected [CAbiTarget].
+///
+/// ## Returns
+/// Canonical target ABI name.
+c_abi_target_label(target: CAbiTarget) -> Utf8String = match target {
+  #sysvAmd64 -> "sysv-amd64",
+  #aarch64Aapcs64 -> "aarch64-aapcs64",
+  #win64 -> "win64",
+  #wasm32 -> "wasm32",
+  #rv32Im -> "rv32im",
+  #cortexM -> "cortex-m",
+};
+
+/// Returns the canonical display label for [standard].
+///
+/// ## Params
+/// - [standard]: Selected [AbiStandard].
+///
+/// ## Returns
+/// `"C11"` or `"C++11"`.
+abi_standard_label(standard: AbiStandard) -> Utf8String = match standard { #c11 -> "C11", #cpp11 -> "C++11" };
 
 /// Creates an empty [CTypeArena].
 ///
@@ -105,11 +214,85 @@ struct ExportModuleSpec {
 /// Empty [CTypeArena].
 c_type_arena_new() -> CTypeArena = CTypeArena(types: []);
 
-/// Allocates a [CTypeNode] in [arena], returning `(updated_arena, type_id)`.
+/// Appends one [CTypeNode] to [arena], returning `(updated_arena, type_id)`.
 local c_arena_push(arena: CTypeArena, node: CTypeNode) -> (CTypeArena, int) {
   id = arena.types.len;
   (CTypeArena(types: arena.types.push(node)), id)
 }
+
+/// Allocates a primitive [CPrim] node inside [arena].
+///
+/// ## Params
+/// - [arena]: Active [CTypeArena].
+/// - [prim]: Primitive scalar kind.
+///
+/// ## Returns
+/// `(updated_arena, type_id)`.
+c_arena_prim(arena: CTypeArena, prim: CPrim) -> (CTypeArena, int) = c_arena_push(arena, #cPrim(prim));
+
+/// Allocates a pointer node `(pointee, is_const, nullable)` inside [arena].
+///
+/// ## Params
+/// - [arena]: Active [CTypeArena].
+/// - [pointee]: Pointee type handle.
+/// - [is_const]: Whether the pointee is `const`.
+/// - [nullable]: Whether `NULL` is permitted.
+///
+/// ## Returns
+/// `(updated_arena, type_id)`.
+c_arena_ptr(arena: CTypeArena, pointee: int, is_const: bool, nullable: bool) -> (CTypeArena, int) {
+  c_arena_push(arena, #cPtr(pointee, is_const, nullable))
+}
+
+/// Allocates a fixed-length C array node `(elem_ty, len)` inside [arena].
+///
+/// ## Params
+/// - [arena]: Active [CTypeArena].
+/// - [elem_ty]: Element type handle.
+/// - [len]: Positive constant array extent.
+///
+/// ## Returns
+/// `(updated_arena, type_id)`.
+c_arena_array(arena: CTypeArena, elem_ty: int, len: int) -> (CTypeArena, int) {
+  c_arena_push(arena, #cArray(elem_ty, len))
+}
+
+/// Allocates a forward-declared opaque struct handle inside [arena].
+///
+/// ## Params
+/// - [arena]: Active [CTypeArena].
+/// - [name]: Opaque struct tag name.
+///
+/// ## Returns
+/// `(updated_arena, type_id)`.
+c_arena_opaque(arena: CTypeArena, name: Utf8String) -> (CTypeArena, int) {
+  c_arena_push(arena, #cOpaque(name))
+}
+
+/// Allocates a concrete C struct definition inside [arena].
+///
+/// ## Params
+/// - [arena]: Active [CTypeArena].
+/// - [name]: Struct tag name.
+/// - [fields]: Ordered lowered fields.
+/// - [attr]: Packing and alignment attributes.
+///
+/// ## Returns
+/// `(updated_arena, type_id)`.
+c_arena_struct(arena: CTypeArena, name: Utf8String, fields: [CFieldDef], attr: LayoutAttr) -> (
+  CTypeArena,
+  int,
+) = c_arena_push(arena, #cStruct(name, fields, attr));
+
+/// Reads the [CTypeNode] at handle [tid], or `#none` when out of bounds.
+///
+/// ## Params
+/// - [arena]: Active [CTypeArena].
+/// - [tid]: Type handle.
+///
+/// ## Returns
+/// Stored [CTypeNode], or `#none`.
+c_arena_get(arena: CTypeArena, tid: int) -> CTypeNode | #none = arena.types[tid] else #outOfBounds -> #none;
 
 /// Sanitizes [file] into a valid lowercase C identifier prefix.
 ///
@@ -140,239 +323,78 @@ sanitize_c_prefix(file: Utf8String) -> Utf8String {
   }
 }
 
-/// Strips outer `#annotated` wrappers from declaration handle [id].
-local unwrap_decl(ast: AstArena, id: DeclId) -> DeclId {
-  loop {
-    initial .cur = id;
+/// Formats a primitive [CPrim] type name in C11 syntax.
+local c_prim_spelling(p: CPrim) -> Utf8String = match p {
+  #cVoid -> "void",
+  #cBool -> "bool",
+  #cI8 -> "int8_t",
+  #cU8 -> "uint8_t",
+  #cI16 -> "int16_t",
+  #cU16 -> "uint16_t",
+  #cI32 -> "int32_t",
+  #cU32 -> "uint32_t",
+  #cI64 -> "int64_t",
+  #cU64 -> "uint64_t",
+  #cSSizeT -> "ssize_t",
+  #cSizeT -> "size_t",
+  #cF32 -> "float",
+  #cF64 -> "double",
+};
+
+/// Formats a C type spelling for [tid] inside [arena] iteratively.
+///
+/// ## Params
+/// - [arena]: Lowered C type arena.
+/// - [tid]: Target type handle.
+///
+/// ## Returns
+/// Canonical C type spelling.
+c_type_spelling(arena: CTypeArena, tid: int) -> Utf8String {
+  st = loop {
+    initial cur = tid;
+    initial .is_const_ptr = false;
+    initial .ptrs = 0;
+    initial .arr_suffix = "";
+    initial .base = "int64_t";
     initial done = false;
-    while !done;
-    match arena_decl(ast, cur) {
-      #annotated(ad) -> {
-        cur' = ad.decl;
+    initial steps = 0;
+    while !done && steps <= arena.types.len;
+    match c_arena_get(arena, cur) {
+      #none -> {
+        done' = true;
       },
-      _ -> {
+      #cPrim(p) -> {
+        base' = c_prim_spelling(p);
+        done' = true;
+      },
+      #cPtr(pt, ic, _) -> {
+        cur' = pt;
+        is_const_ptr' = is_const_ptr || ic;
+        ptrs' = ptrs + 1;
+      },
+      #cArray(el, len) -> {
+        cur' = el;
+        arr_suffix' = arr_suffix ++ "[" ++ diag_int_dec(len) ++ "]";
+      },
+      #cOpaque(name) -> {
+        base' = "struct " ++ name;
+        done' = true;
+      },
+      #cStruct(name, _, _) -> {
+        base' = "struct " ++ name;
         done' = true;
       },
     };
-  }.cur
-}
-
-/// Lowers surface type handle [tid] into [arena], consulting already-lowered [structs].
-local lower_surface_to_c(
-  arena: CTypeArena,
-  ast: AstArena,
-  tid: TypeId,
-  it: StringInterner,
-  structs: Map(Utf8String, int),
-) -> (CTypeArena, int) = match arena_ty(ast, tid) {
-  #name(path) -> {
-    nm = if path.len == 0 { "" } else {
-      match path[path.len - 1] { #outOfBounds -> "", s -> interner_resolve_or_empty(it, s) }
-    };
-    match structs.get(nm) {
-      #notFound -> if nm == "Utf8String" {
-        (a1, u8_ty) = c_arena_push(arena, #cPrim(#cU8));
-        c_arena_push(a1, #cPtr(u8_ty, true, false))
-      } else {
-        prim: CPrim = match nm {
-          "bool" -> #cBool,
-          "i8" -> #cI8,
-          "u8" -> #cU8,
-          "i16" -> #cI16,
-          "u16" -> #cU16,
-          "i32" -> #cI32,
-          "u32" -> #cU32,
-          "u64" -> #cU64,
-          "f32" -> #cF32,
-          "f64" -> #cF64,
-          _ -> #cI64,
-        };
-        c_arena_push(arena, #cPrim(prim))
-      },
-      sid -> (arena, sid),
-    }
-  },
-  #tuple(items) -> if items.len == 0 { c_arena_push(arena, #cPrim(#cVoid)) } else {
-    c_arena_push(arena, #cPrim(#cI64))
-  },
-  _ -> c_arena_push(arena, #cPrim(#cI64)),
-};
-
-/// Returns `true` when surface type [tid] names `Utf8String`.
-local is_utf8_string_ty(ast: AstArena, tid: TypeId | #none, it: StringInterner) -> bool = match tid {
-  #none -> false,
-  t -> match arena_ty(ast, t) {
-    #name(path) -> if path.len == 0 { false } else {
-      match path[path.len - 1] {
-        #outOfBounds -> false,
-        s -> match interner_resolve(it, s) { #none -> false, nm -> nm == "Utf8String" },
-      }
-    },
-    _ -> false,
-  },
-};
-
-/// Lowers all public struct declarations in [top_decls] into [arena_in].
-local lower_exported_structs(
-  arena_in: CTypeArena,
-  ast: AstArena,
-  top_decls: [DeclId],
-  it: StringInterner,
-) -> (CTypeArena, [int], Map(Utf8String, int)) {
-  s1 = loop i {
-    initial .arena = arena_in;
-    initial .exported_types: [int] = [];
-    initial .struct_map: Map(Utf8String, int) = Map();
-    while i < top_decls.len;
-    raw = top_decls[i] else #outOfBounds -> -1;
-    id = unwrap_decl(ast, raw);
-    (arena', exported_types', struct_map') = match arena_decl(ast, id) {
-      #struct(sd) -> if !sd.is_local {
-        sname = interner_resolve_or_empty(it, sd.name);
-        fs = loop fi {
-          initial .a = arena;
-          initial .c_fields: [CFieldDef] = [];
-          while fi < sd.fields.len;
-          (a', c_fields') = match sd.fields[fi] {
-            #typed(tf) -> {
-              fname = interner_resolve_or_empty(it, tf.name);
-              res = lower_surface_to_c(a, ast, tf.ty, it, struct_map);
-              (a2, fty) = res;
-              (a2, c_fields.push(CFieldDef(name: fname, ty: fty)))
-            },
-            _ -> (a, c_fields),
-          };
-        };
-        res = c_arena_push(fs.a, #cStruct(sname, fs.c_fields));
-        (a3, tid) = res;
-        (a3, exported_types.push(tid), struct_map.set(sname, tid))
-      } else { (arena, exported_types, struct_map) },
-      _ -> (arena, exported_types, struct_map),
-    };
+    steps' = steps + 1;
   };
-  (s1.arena, s1.exported_types, s1.struct_map)
+  stars = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < st.ptrs;
+    acc' = acc.push("*");
+  }.acc;
+  prefix = if st.is_const_ptr && st.ptrs > 0 then "const " else "";
+  prefix ++ st.base ++ join_balanced(stars) ++ st.arr_suffix
 }
-
-/// Lowers one public non-`main` function declaration into an [ExportFnSpec].
-local build_exported_fn_spec(
-  arena_in: CTypeArena,
-  ast: AstArena,
-  id: DeclId,
-  it: StringInterner,
-  prefix: Utf8String,
-  struct_map: Map(Utf8String, int),
-) -> (CTypeArena, ExportFnSpec | #none) = match arena_decl(ast, id) {
-  #function(fd) -> {
-    fname = interner_resolve_or_empty(it, fd.name);
-    if fd.is_local || fname == "main" || str_starts_with(fname, "__") { (arena_in, #none) } else {
-      ps = loop pi {
-        initial .a = arena_in;
-        initial .c_params: [ExportParam] = [];
-        while pi < fd.params.len;
-        (a', c_params') = match fd.params[pi] {
-          #outOfBounds -> (a, c_params),
-          p -> {
-            pname = interner_resolve_or_empty(it, p.name);
-            res = match p.ty {
-              #none -> c_arena_push(a, #cPrim(#cI64)),
-              t -> lower_surface_to_c(a, ast, t, it, struct_map),
-            };
-            (a2, pty) = res;
-            has_def = match p.default { #none -> false, _ -> true };
-            is_u8 = is_utf8_string_ty(ast, p.ty, it);
-            ct: ExportParamContract = if is_u8 then #lentUtf8String else #plain;
-            ep = ExportParam(name: pname, ty: pty, has_default: has_def, contract: ct);
-            (a2, c_params.push(ep))
-          },
-        };
-      };
-      rres = match fd.ret_ty {
-        #none -> c_arena_push(ps.a, #cPrim(#cVoid)),
-        t -> lower_surface_to_c(ps.a, ast, t, it, struct_map),
-      };
-      (a3, ret_c_ty) = rres;
-      spec = ExportFnSpec(c_symbol: prefix ++ "_" ++ fname, zed_name: fname, params: ps.c_params, ret_c_ty:);
-      (a3, spec)
-    }
-  },
-  _ -> (arena_in, #none),
-};
-
-/// Builds a C export specification for all public structs and non-`main` functions in [top_decls].
-///
-/// Mirrors `build_export_spec` 1-to-1.
-///
-/// ## Params
-/// - [arena_in]: Initial [CTypeArena].
-/// - [ast]: Parsed AST arena.
-/// - [top_decls]: Top-level declaration handles.
-/// - [it]: Symbol interner.
-/// - [prefix]: C symbol/type prefix.
-///
-/// ## Returns
-/// `(updated_arena, ExportModuleSpec)` pair.
-build_export_spec(
-  arena_in: CTypeArena,
-  ast: AstArena,
-  top_decls: [DeclId],
-  it: StringInterner,
-  prefix: Utf8String,
-) -> (CTypeArena, ExportModuleSpec) {
-  (a1, exported_types, struct_map) = lower_exported_structs(arena_in, ast, top_decls, it);
-  s2 = loop i {
-    initial .arena = a1;
-    initial .functions: [ExportFnSpec] = [];
-    while i < top_decls.len;
-    raw = top_decls[i] else #outOfBounds -> -1;
-    id = unwrap_decl(ast, raw);
-    res = build_exported_fn_spec(arena, ast, id, it, prefix, struct_map);
-    (a2, opt_fn) = res;
-    arena' = a2;
-    functions' = match opt_fn { #none -> functions, f -> functions.push(f) };
-  };
-  spec = ExportModuleSpec(prefix:, version: zedc_version(), exported_types:, functions: s2.functions);
-  (s2.arena, spec)
-}
-
-/// Parses [source] and builds its [ExportModuleSpec] directly.
-///
-/// ## Params
-/// - [source]: Canonical `.zed` source.
-/// - [prefix]: C symbol/type prefix.
-/// - [mode]: Surface syntax polarity.
-///
-/// ## Returns
-/// `#ok((CTypeArena, ExportModuleSpec))` or `#err(reason)`.
-build_export_spec_from_source(source: Utf8String, prefix: Utf8String, mode: SyntaxMode) -> #ok(
-  (CTypeArena, ExportModuleSpec),
-)
-  | #err(Utf8String) {
-  (it, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
-  if parsed.errors.len > 0 { #err("failed to parse source for ABI export") } else {
-    #ok(build_export_spec(c_type_arena_new(), parsed.arena, parsed.top_decls, it, prefix))
-  }
-}
-
-/// Formats a C11 type name for [tid] inside [arena].
-local c_type_spelling(arena: CTypeArena, tid: int) -> Utf8String = match arena.types[tid] {
-  #outOfBounds -> "int64_t",
-  #cPrim(p) -> match p {
-    #cVoid -> "void",
-    #cBool -> "bool",
-    #cI8 -> "int8_t",
-    #cU8 -> "uint8_t",
-    #cI16 -> "int16_t",
-    #cU16 -> "uint16_t",
-    #cI32 -> "int32_t",
-    #cU32 -> "uint32_t",
-    #cI64 -> "int64_t",
-    #cU64 -> "uint64_t",
-    #cF32 -> "float",
-    #cF64 -> "double",
-  },
-  #cPtr(_, is_const, _) -> if is_const then "const uint8_t*" else "uint8_t*",
-  #cStruct(name, _) -> "struct " ++ name,
-};
 
 /// Emits deterministic ABI dump JSON metadata (`zedc abi dump --json`) for [spec].
 ///
@@ -383,9 +405,11 @@ local c_type_spelling(arena: CTypeArena, tid: int) -> Utf8String = match arena.t
 /// ## Returns
 /// Deterministic RFC-8259 JSON string including `abi_hash`.
 emit_abi_dump_json_spec(arena: CTypeArena, spec: ExportModuleSpec) -> Utf8String {
+  std_lbl = abi_standard_label(spec.standard);
+  tgt_lbl = c_abi_target_label(spec.target);
   w0 = jw_field_str(jw_begin_obj(jw_new()), "prefix", spec.prefix);
-  w1 = jw_field_str(jw_field_str(w0, "version", spec.version), "standard", "C11");
-  w2 = jw_begin_field_arr(w1, "functions");
+  w1 = jw_field_str(jw_field_str(w0, "version", spec.version), "standard", std_lbl);
+  w2 = jw_begin_field_arr(jw_field_str(w1, "target", tgt_lbl), "functions");
   w3 = loop i {
     initial .w = w2;
     while i < spec.functions.len;
@@ -404,21 +428,30 @@ emit_abi_dump_json_spec(arena: CTypeArena, spec: ExportModuleSpec) -> Utf8String
   abi_hash = hasher_hash_str(#module, body).to_hex;
   o0 = jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.abi.v1");
   o1 = jw_field_str(jw_field_str(o0, "prefix", spec.prefix), "abi_hash", abi_hash);
-  o1a = jw_field_int(o1, "exported_types", spec.exported_types.len);
-  o2 = jw_field_int(o1a, "functions", spec.functions.len);
+  o1a = jw_field_str(jw_field_str(o1, "target", tgt_lbl), "standard", std_lbl);
+  o1b = jw_field_int(o1a, "exported_types", spec.exported_types.len);
+  o2 = jw_field_int(o1b, "functions", spec.functions.len);
   jw_finish(jw_end_obj(o2))
 }
 
-/// Emits a clean C11 header declaration list for [spec].
+/// Emits a clean C11/C++11 header declaration list for [spec].
 ///
 /// ## Params
 /// - [arena]: Lowered C type arena.
 /// - [spec]: Export module specification.
 ///
 /// ## Returns
-/// C11 header text.
+/// C11 or C++11 header text.
 emit_c_header_spec(arena: CTypeArena, spec: ExportModuleSpec) -> Utf8String {
-  hdr = ["/* Generated by zedc abi dump --header */", "#include <stdint.h>", "#include <stdbool.h>"];
+  hdr = match spec.standard {
+    #c11 -> ["/* Generated by zedc abi dump --header */", "#include <stdint.h>", "#include <stdbool.h>"],
+    #cpp11 -> [
+      "/* Generated by zedc abi dump --header */",
+      "#include <cstdint>",
+      "#include <cstddef>",
+      "extern \"C\" {",
+    ],
+  };
   decls = loop i {
     initial .lines: [Utf8String] = hdr;
     while i < spec.functions.len;
@@ -439,5 +472,6 @@ emit_c_header_spec(arena: CTypeArena, spec: ExportModuleSpec) -> Utf8String {
       },
     };
   }.lines;
-  str_join(decls, "\n") ++ "\n"
+  final_lines = match spec.standard { #c11 -> decls, #cpp11 -> decls.push("}") };
+  str_join(final_lines, "\n") ++ "\n"
 }

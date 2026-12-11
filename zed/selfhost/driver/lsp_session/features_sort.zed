@@ -1,0 +1,358 @@
+//! Span-fact and inlay-fact data types plus iterative `O(n log n)` bottom-up merge sorters backing
+//! `driver.lsp_session.features`.
+//!
+//! Mirrors: crates/zed-driver/src/lsp_session/features.rs
+
+/// Indexed source span fact used for `O(log M)` hover and go-to-definition queries.
+///
+/// Mirrors `lsp_session::features::SpanFactEntry`.
+///
+/// ## Fields
+/// - [start_byte]: Inclusive UTF-8 byte start offset in the unit source.
+/// - [end_byte]: Exclusive UTF-8 byte end offset in the unit source.
+/// - [line]: 0-based line number of this occurrence.
+/// - [col]: 0-based UTF-8 scalar column of this occurrence.
+/// - [name]: Surface identifier name.
+/// - [kind]: Symbol kind tag (`function`, `method`, `struct`, `type`, `param`, `local`, `value`).
+/// - [inferred_type]: Checked semantic type string, if available.
+/// - [failure_atoms]: Failure atoms present in [inferred_type] (e.g. `["#divByZero"]`).
+/// - [def_line]: 0-based target definition line for go-to-definition.
+/// - [def_col]: 0-based target definition column for go-to-definition.
+/// - [def_start_byte]: Target definition start byte offset.
+/// - [def_end_byte]: Target definition end byte offset.
+/// - [is_def]: `true` when this span is a declaration site rather than a reference.
+struct SpanFactEntry {
+  start_byte: int,
+  end_byte: int,
+  line: int,
+  col: int,
+  name: Utf8String,
+  kind: Utf8String,
+  inferred_type: Utf8String | #none,
+  failure_atoms: [Utf8String],
+  def_line: int,
+  def_col: int,
+  def_start_byte: int,
+  def_end_byte: int,
+  is_def: bool,
+}
+
+/// Sentinel [SpanFactEntry] for unreachable array-index fallbacks.
+///
+/// ## Returns
+/// Default zeroed [SpanFactEntry].
+span_fact_sentinel() -> SpanFactEntry = SpanFactEntry(
+  start_byte: 0,
+  end_byte: 0,
+  line: 0,
+  col: 0,
+  name: "",
+  kind: "value",
+  inferred_type: #none,
+  failure_atoms: [],
+  def_line: 0,
+  def_col: 0,
+  def_start_byte: 0,
+  def_end_byte: 0,
+  is_def: false,
+);
+
+/// Category of an inline compiler fact hint (`textDocument/inlayHint`).
+///
+/// Mirrors `lsp_session::features::InlayFactKind`.
+///
+/// ## Variants
+/// - `#type`: Inferred type annotation (`: int`).
+/// - `#failProp`: Failure propagation badge (`↑ #divByZero`).
+/// - `#liveSlot`: Attached live-patch slot status (`[live v2 · NativeCodePage]`).
+/// - `#watchProbe`: Pure inline watch probe result (`=> 42`).
+type InlayFactKind = #type | #failProp | #liveSlot | #watchProbe;
+
+/// Returns the stable lowercase label for JSON serialization of [kind].
+///
+/// Mirrors `InlayFactKind::as_str`.
+///
+/// ## Params
+/// - [kind]: Inlay fact category.
+///
+/// ## Returns
+/// Stable lowercase category string.
+inlay_fact_kind_as_str(kind: InlayFactKind) -> Utf8String = match kind {
+  #type -> "type",
+  #failProp -> "fail_prop",
+  #liveSlot -> "live_slot",
+  #watchProbe -> "watch_probe",
+};
+
+/// Returns the deterministic sort rank (`0..4`) of [kind].
+///
+/// ## Params
+/// - [kind]: Inlay fact category.
+///
+/// ## Returns
+/// Ordinal rank `0`, `1`, `2`, or `3`.
+inlay_fact_kind_rank(kind: InlayFactKind) -> int = match kind {
+  #type -> 0,
+  #failProp -> 1,
+  #liveSlot -> 2,
+  #watchProbe -> 3,
+};
+
+/// Single inline fact hint emitted at `(line, col)`.
+///
+/// Mirrors `lsp_session::features::InlayFact`.
+///
+/// ## Fields
+/// - [line]: 0-based source line.
+/// - [col]: 0-based source column.
+/// - [kind]: Fact category.
+/// - [label]: Rendered hint text.
+struct InlayFact { line: int, col: int, kind: InlayFactKind, label: Utf8String }
+
+/// Sentinel [InlayFact] for unreachable array-index fallbacks.
+///
+/// ## Returns
+/// Default empty [InlayFact].
+inlay_fact_sentinel() -> InlayFact = InlayFact(line: 0, col: 0, kind: #type, label: "");
+
+/// Counts UTF-8 Unicode scalars in [s] in `O(s.byte_len)` time.
+///
+/// ## Params
+/// - [s]: UTF-8 string.
+///
+/// ## Returns
+/// Number of Unicode scalar values (`str::chars().count()`).
+count_str_scalars(s: Utf8String) -> int {
+  bs = s.bytes();
+  loop i {
+    initial .cnt = 0;
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    if b < 128 || b >= 192 {
+      cnt' = cnt + 1;
+    };
+  }.cnt
+}
+
+/// Returns `true` iff [a] orders `<=` [b] by `(start_byte, end_byte, !is_def)`.
+///
+/// ## Params
+/// - [a]: Left [SpanFactEntry].
+/// - [b]: Right [SpanFactEntry].
+///
+/// ## Returns
+/// `true` iff `a <= b`.
+local span_fact_le(a: SpanFactEntry, b: SpanFactEntry) -> bool {
+  if a.start_byte != b.start_byte { a.start_byte < b.start_byte } else if a.end_byte != b.end_byte {
+    a.end_byte < b.end_byte
+  } else {
+    ar = if a.is_def then 0 else 1;
+    br = if b.is_def then 0 else 1;
+    ar <= br
+  }
+}
+
+/// Merges two adjacent sorted runs `[lo, mid)` and `[mid, hi)` of [src] into [dst].
+///
+/// ## Params
+/// - [src]: Source array.
+/// - [lo]: Left run start.
+/// - [mid]: Left run end / right run start.
+/// - [hi]: Right run end.
+/// - [dst]: Output accumulator.
+///
+/// ## Returns
+/// Extended output array.
+local merge_span_run(
+  src: [SpanFactEntry],
+  lo: int,
+  mid: int,
+  hi: int,
+  dst: [SpanFactEntry],
+) -> [SpanFactEntry] {
+  def_s = span_fact_sentinel();
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out = dst;
+    while i < mid || j < hi;
+    if i < mid && j < hi {
+      a = src[i] else #outOfBounds -> def_s;
+      b = src[j] else #outOfBounds -> def_s;
+      if span_fact_le(a, b) {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
+    } else if i < mid {
+      out' = out.push(src[i] else #outOfBounds -> def_s);
+      i' = i + 1;
+    } else {
+      out' = out.push(src[j] else #outOfBounds -> def_s);
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Stable iterative `O(M log M)` bottom-up merge sort for [SpanFactEntry] by
+/// `(start_byte, end_byte, !is_def)`.
+///
+/// ## Params
+/// - [xs]: Unsorted span fact entries.
+///
+/// ## Returns
+/// Sorted [SpanFactEntry] array.
+sort_span_facts(xs: [SpanFactEntry]) -> [SpanFactEntry] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .dst: [SpanFactEntry] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        dst' = merge_span_run(cur, lo, mid, hi, dst);
+        lo' = hi;
+      }.dst;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Returns `true` iff [a] orders `<=` [b] by `(line, col, kind_rank)`.
+///
+/// ## Params
+/// - [a]: Left [InlayFact].
+/// - [b]: Right [InlayFact].
+///
+/// ## Returns
+/// `true` iff `a <= b`.
+local inlay_fact_le(a: InlayFact, b: InlayFact) -> bool {
+  if a.line != b.line { a.line < b.line } else if a.col != b.col { a.col < b.col } else {
+    inlay_fact_kind_rank(a.kind) <= inlay_fact_kind_rank(b.kind)
+  }
+}
+
+/// Merges two adjacent sorted runs `[lo, mid)` and `[mid, hi)` of [src] into [dst].
+///
+/// ## Params
+/// - [src]: Source array.
+/// - [lo]: Left run start.
+/// - [mid]: Left run end / right run start.
+/// - [hi]: Right run end.
+/// - [dst]: Output accumulator.
+///
+/// ## Returns
+/// Extended output array.
+local merge_inlay_run(src: [InlayFact], lo: int, mid: int, hi: int, dst: [InlayFact]) -> [InlayFact] {
+  def_h = inlay_fact_sentinel();
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out = dst;
+    while i < mid || j < hi;
+    if i < mid && j < hi {
+      a = src[i] else #outOfBounds -> def_h;
+      b = src[j] else #outOfBounds -> def_h;
+      if inlay_fact_le(a, b) {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
+    } else if i < mid {
+      out' = out.push(src[i] else #outOfBounds -> def_h);
+      i' = i + 1;
+    } else {
+      out' = out.push(src[j] else #outOfBounds -> def_h);
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Stable iterative `O(H log H)` bottom-up merge sort for [InlayFact] by `(line, col, kind_rank)`.
+///
+/// ## Params
+/// - [xs]: Unsorted inlay facts.
+///
+/// ## Returns
+/// Sorted [InlayFact] array.
+sort_inlay_facts(xs: [InlayFact]) -> [InlayFact] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .dst: [InlayFact] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        dst' = merge_inlay_run(cur, lo, mid, hi, dst);
+        lo' = hi;
+      }.dst;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Converts a 0-based `(target_line, target_col)` (UTF-8 scalar column) into a byte offset in [source].
+///
+/// Mirrors `lsp_session::features::line_col_to_byte_offset`.
+///
+/// ## Params
+/// - [source]: Full UTF-8 document text.
+/// - [target_line]: 0-based line number.
+/// - [target_col]: 0-based Unicode scalar column.
+///
+/// ## Returns
+/// UTF-8 byte offset clamped to `source.byte_len`.
+line_col_to_byte_offset_impl(source: Utf8String, target_line: int, target_col: int) -> int {
+  bs = source.bytes();
+  n = bs.len;
+  loc = loop i {
+    initial .line = 0;
+    initial .start = 0;
+    while i < n && line < target_line;
+    if (bs[i] else #outOfBounds -> 0) == 10 {
+      line' = line + 1;
+      start' = i + 1;
+    };
+  };
+  if loc.line < target_line { n } else {
+    nl = loop {
+      initial .j = loc.start;
+      while j < n && (bs[j] else #outOfBounds -> 0) != 10;
+      j' = j + 1;
+    }.j;
+    line_end = if nl > loc.start && (bs[nl - 1] else #outOfBounds -> 0) == 13 then nl - 1 else nl;
+    loop {
+      initial pos = loc.start;
+      initial col = 0;
+      initial .res = line_end;
+      initial found = false;
+      while pos < line_end && !found;
+      b = bs[pos] else #outOfBounds -> 0;
+      if b < 128 || b >= 192 {
+        if col == target_col {
+          res' = pos;
+          found' = true;
+        } else {
+          col' = col + 1;
+        };
+      };
+      pos' = pos + 1;
+    }.res
+  }
+}

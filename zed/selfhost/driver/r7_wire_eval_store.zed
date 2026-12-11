@@ -1,0 +1,319 @@
+//! Pure persistent MVCC store state transitions and `eval_store_impl` backing `driver.r7_wire_eval`
+//! (`R7-03b/persist-store`).
+//!
+//! Mirrors: crates/zed-driver/src/r7_wire_eval.rs
+
+import driver.r7_wire_eval_store_codec.{
+  PersistOpCode,
+  RtStoreVal,
+  kernel_to_store_val,
+  persist_op_from_u8,
+  store_sym_table_decode,
+  store_val_to_kernel,
+};
+
+import kernel.error.{BuiltinAtoms};
+
+import kernel.value_types.{ValArena, ValId, val_atom};
+
+/// One staged write or deletion recorded inside an open [StoreTxnState].
+///
+/// ## Variants
+/// - `#stPut`: Stage `(key, row)` upsert.
+/// - `#stDel`: Stage `key` deletion.
+local type StoreTxnOp = #stPut(Utf8String, RtStoreVal) | #stDel(Utf8String);
+
+/// Pure in-memory transactional store instance tracked by [PersistStoreState].
+///
+/// ## Fields
+/// - [generation]: Committed store generation counter.
+/// - [rows]: Committed `key -> RtStoreVal` map.
+/// - [open_txns]: Number of currently open linear transactions on this store.
+/// - [closed]: `true` after clean `#poClose`.
+struct StoreInstance { generation: int, rows: Map(Utf8String, RtStoreVal), open_txns: int, closed: bool }
+
+/// Active linear MVCC transaction snapshot inside [PersistStoreState].
+///
+/// ## Fields
+/// - [store_id]: Owning store handle.
+/// - [snapshot]: Base committed rows captured at `#poBegin`.
+/// - [staged_puts]: Staged row writes.
+/// - [staged_dels]: Staged deleted keys.
+/// - [ops]: Ordered staged mutations for deterministic commit replay.
+/// - [active]: `true` until consumed by `#poCommit` or `#poRollback`.
+struct StoreTxnState {
+  store_id: int,
+  snapshot: Map(Utf8String, RtStoreVal),
+  staged_puts: Map(Utf8String, RtStoreVal),
+  staged_dels: Set(Utf8String),
+  ops: [StoreTxnOp],
+  active: bool,
+}
+
+/// Pure explicit state replacing `Option<Box<dyn Any>>` (`PersistStoreRegistry`) with zero globals.
+///
+/// ## Fields
+/// - [stores]: Map `store_id -> StoreInstance`.
+/// - [txns]: Map `txn_id -> StoreTxnState`.
+/// - [next_store_id]: Next monotonic store handle (`>= 1`).
+/// - [next_txn_id]: Next monotonic transaction handle (`>= 1`).
+struct PersistStoreState {
+  stores: Map(int, StoreInstance),
+  txns: Map(int, StoreTxnState),
+  next_store_id: int,
+  next_txn_id: int,
+}
+
+/// Creates an empty [PersistStoreState].
+///
+/// ## Returns
+/// Fresh store registry state.
+persist_store_state_new() -> PersistStoreState = PersistStoreState(
+  stores: Map(),
+  txns: Map(),
+  next_store_id: 1,
+  next_txn_id: 1,
+);
+
+/// Reads argument [idx] from [args], returning `#svAtom(#saInvalid)` when out of bounds.
+local arg_sv(args: [RtStoreVal], idx: int) -> RtStoreVal = args[idx] else #outOfBounds -> #svAtom(#saInvalid);
+
+/// Executes `#poOpen`, `#poBegin`, `#poGet`, `#poCheckpoint`, `#poMigrate`, and `#poClose`.
+local exec_store_handle_op(state: PersistStoreState, op: PersistOpCode, args: [RtStoreVal]) -> (
+  PersistStoreState,
+  RtStoreVal,
+) = match op {
+  #poOpen -> {
+    sid = state.next_store_id;
+    inst = StoreInstance(generation: 0, rows: Map(), open_txns: 0, closed: false);
+    (state with { stores = state.stores.set(sid, inst), next_store_id = sid + 1 }, #svInt(sid))
+  },
+  #poBegin -> match arg_sv(args, 0) {
+    #svInt(sid) -> match state.stores.get(sid) {
+      #notFound -> (state, #svAtom(#saInvalid)),
+      inst -> if inst.closed { (state, #svAtom(#saInvalid)) } else {
+        tid = state.next_txn_id;
+        tx = StoreTxnState(
+          store_id: sid,
+          snapshot: inst.rows,
+          staged_puts: Map(),
+          staged_dels: Set(),
+          ops: [],
+          active: true,
+        );
+        s1 = state with {
+          stores = state.stores.set(sid, inst with { open_txns = inst.open_txns + 1 }),
+          txns = state.txns.set(tid, tx),
+          next_txn_id = tid + 1,
+        };
+        (s1, #svInt(tid))
+      },
+    },
+    _ -> (state, #svAtom(#saInvalid)),
+  },
+  #poGet -> match (arg_sv(args, 0), arg_sv(args, 1)) {
+    (#svInt(sid), #svStr(k)) -> match state.stores.get(sid) {
+      #notFound -> (state, #svAtom(#saInvalid)),
+      inst -> if inst.closed { (state, #svAtom(#saInvalid)) } else {
+        match inst.rows.get(k) { #notFound -> (state, #svAtom(#saNotFound)), v -> (state, v) }
+      },
+    },
+    _ -> (state, #svAtom(#saInvalid)),
+  },
+  #poCheckpoint -> match arg_sv(args, 0) {
+    #svInt(sid) -> match state.stores.get(sid) {
+      #notFound -> (state, #svAtom(#saInvalid)),
+      inst -> if inst.closed then (state, #svAtom(#saInvalid)) else (state, #svInt(1)),
+    },
+    _ -> (state, #svAtom(#saInvalid)),
+  },
+  #poMigrate -> match arg_sv(args, 0) {
+    #svInt(sid) -> match state.stores.get(sid) {
+      #notFound -> (state, #svAtom(#saInvalid)),
+      inst -> if inst.closed || inst.open_txns > 0 { (state, #svAtom(#saInvalid)) } else {
+        (state, #svInt(inst.rows.len))
+      },
+    },
+    _ -> (state, #svAtom(#saInvalid)),
+  },
+  #poClose -> match arg_sv(args, 0) {
+    #svInt(sid) -> match state.stores.get(sid) {
+      #notFound -> (state, #svAtom(#saInvalid)),
+      inst -> if inst.closed || inst.open_txns > 0 { (state, #svAtom(#saInvalid)) } else {
+        s1 = state with { stores = state.stores.set(sid, inst with { closed = true }) };
+        (s1, #svInt(inst.rows.len))
+      },
+    },
+    _ -> (state, #svAtom(#saInvalid)),
+  },
+  _ -> (state, #svAtom(#saInvalid)),
+};
+
+/// Executes `#poPut`, `#poDelete`, `#poTxnGet`, `#poCommit`, and `#poRollback`.
+local exec_store_txn_op(state: PersistStoreState, op: PersistOpCode, args: [RtStoreVal]) -> (
+  PersistStoreState,
+  RtStoreVal,
+) = match op {
+  #poPut -> match (arg_sv(args, 0), arg_sv(args, 1), arg_sv(args, 2)) {
+    (#svInt(tid), #svStr(k), row) -> match state.txns.get(tid) {
+      #notFound -> (state, #svAtom(#saInvalid)),
+      tx -> if !tx.active { (state, #svAtom(#saInvalid)) } else {
+        tx1 = tx with {
+          staged_puts = tx.staged_puts.set(k, row),
+          staged_dels = tx.staged_dels.remove(k),
+          ops = tx.ops.push(#stPut(k, row)),
+        };
+        (state with { txns = state.txns.set(tid, tx1) }, #svInt(tid))
+      },
+    },
+    _ -> (state, #svAtom(#saInvalid)),
+  },
+  #poDelete -> match (arg_sv(args, 0), arg_sv(args, 1)) {
+    (#svInt(tid), #svStr(k)) -> match state.txns.get(tid) {
+      #notFound -> (state, #svAtom(#saInvalid)),
+      tx -> if !tx.active { (state, #svAtom(#saInvalid)) } else {
+        tx1 = tx with {
+          staged_puts = tx.staged_puts.remove(k),
+          staged_dels = tx.staged_dels.insert(k),
+          ops = tx.ops.push(#stDel(k)),
+        };
+        (state with { txns = state.txns.set(tid, tx1) }, #svInt(tid))
+      },
+    },
+    _ -> (state, #svAtom(#saInvalid)),
+  },
+  #poTxnGet -> match (arg_sv(args, 0), arg_sv(args, 1)) {
+    (#svInt(tid), #svStr(k)) -> match state.txns.get(tid) {
+      #notFound -> (state, #svAtom(#saInvalid)),
+      tx -> if !tx.active { (state, #svAtom(#saInvalid)) } else if tx.staged_dels.contains(k) {
+        (state, #svAtom(#saNotFound))
+      } else {
+        match tx.staged_puts.get(k) {
+          #notFound -> match tx.snapshot.get(k) {
+            #notFound -> (state, #svAtom(#saNotFound)),
+            v -> (state, v),
+          },
+          v -> (state, v),
+        }
+      },
+    },
+    _ -> (state, #svAtom(#saInvalid)),
+  },
+  #poCommit -> exec_persist_commit(state, args),
+  #poRollback -> exec_persist_rollback(state, args),
+  _ -> exec_store_handle_op(state, op, args),
+};
+
+/// Atomically commits a linear transaction inside [state].
+local exec_persist_commit(state: PersistStoreState, args: [RtStoreVal]) -> (
+  PersistStoreState,
+  RtStoreVal,
+) = match arg_sv(args, 0) {
+  #svInt(tid) -> match state.txns.get(tid) {
+    #notFound -> (state, #svAtom(#saInvalid)),
+    tx -> if !tx.active { (state, #svAtom(#saInvalid)) } else {
+      match state.stores.get(tx.store_id) {
+        #notFound -> (state, #svAtom(#saInvalid)),
+        inst -> {
+          rows1 = loop i {
+            initial .m = inst.rows;
+            while i < tx.ops.len;
+            m' = match tx.ops[i] { #outOfBounds -> m, #stPut(k, v) -> m.set(k, v), #stDel(k) -> m.remove(k) };
+          }.m;
+          ng = inst.generation + 1;
+          inst1 = inst with {
+            generation = ng,
+            rows = rows1,
+            open_txns = if inst.open_txns > 0 then inst.open_txns - 1 else 0,
+          };
+          s1 = state with {
+            stores = state.stores.set(tx.store_id, inst1),
+            txns = state.txns.set(tid, tx with { active = false }),
+          };
+          (s1, #svInt(ng))
+        },
+      }
+    },
+  },
+  _ -> (state, #svAtom(#saInvalid)),
+};
+
+/// Rolls back and consumes an active linear transaction inside [state].
+local exec_persist_rollback(state: PersistStoreState, args: [RtStoreVal]) -> (
+  PersistStoreState,
+  RtStoreVal,
+) = match arg_sv(args, 0) {
+  #svInt(tid) -> match state.txns.get(tid) {
+    #notFound -> (state, #svAtom(#saInvalid)),
+    tx -> if !tx.active { (state, #svAtom(#saInvalid)) } else {
+      match state.stores.get(tx.store_id) {
+        #notFound -> (state, #svAtom(#saInvalid)),
+        inst -> {
+          inst1 = inst with { open_txns = if inst.open_txns > 0 then inst.open_txns - 1 else 0 };
+          s1 = state with {
+            stores = state.stores.set(tx.store_id, inst1),
+            txns = state.txns.set(tid, tx with { active = false }),
+          };
+          (s1, #svAtom(#saOk))
+        },
+      }
+    },
+  },
+  _ -> (state, #svAtom(#saInvalid)),
+};
+
+/// Evaluates a persistent store operation inside a `kernel` session (`r7_wire_eval::eval_store`).
+///
+/// ## Params
+/// - [state]: Current [PersistStoreState].
+/// - [va]: Active `ValArena`.
+/// - [op_raw]: Raw `u8` opcode (`1..=11`).
+/// - [sym_blob]: Compiled `ZST1` symbol map blob.
+/// - [args]: Operand `ValId`s.
+/// - [atoms]: Active `BuiltinAtoms`.
+///
+/// ## Returns
+/// Triple `(next_state, updated_arena, result_val_id)`.
+eval_store_impl(
+  state: PersistStoreState,
+  va: ValArena,
+  op_raw: int,
+  sym_blob: [int],
+  args: [ValId],
+  atoms: BuiltinAtoms,
+) -> (PersistStoreState, ValArena, ValId) = match persist_op_from_u8(op_raw) {
+  #none -> {
+    (a1, id) = val_atom(va, atoms.invalid);
+    (state, a1, id)
+  },
+  #some(op) -> match store_sym_table_decode(sym_blob) {
+    #none -> {
+      (a1, id) = val_atom(va, atoms.invalid);
+      (state, a1, id)
+    },
+    #some(syms) -> {
+      conv = loop i {
+        initial .out: [RtStoreVal] = [];
+        initial .ok = true;
+        while i < args.len && ok;
+        (no, nok) = match args[i] {
+          #outOfBounds -> (out, false),
+          vid -> match kernel_to_store_val(va, vid, atoms.none) {
+            #none -> (out, false),
+            #some(sv) -> (out.push(sv), ok),
+          },
+        };
+        out' = no;
+        ok' = nok;
+      };
+      if !conv.ok {
+        (a1, id) = val_atom(va, atoms.invalid);
+        (state, a1, id)
+      } else {
+        (st1, out_v) = exec_store_txn_op(state, op, conv.out);
+        (a1, id) = store_val_to_kernel(va, out_v, syms, atoms);
+        (st1, a1, id)
+      }
+    },
+  },
+};

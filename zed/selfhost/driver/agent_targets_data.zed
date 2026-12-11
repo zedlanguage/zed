@@ -143,7 +143,7 @@ local targets_tail() -> [TargetSpec] = [
     id: "c-library",
     atom: "#c_library",
     default_backend: "cranelift",
-    lifecycle: "planned",
+    lifecycle: "release",
     required_mode: "--c-library",
     ports: TargetPortMatrix(
       stdio: "Host Callback",
@@ -176,7 +176,15 @@ local targets_tail() -> [TargetSpec] = [
 ];
 
 /// Authoritative 7-target matrix from `design/05-04 §5`.
-seven_targets_table() -> [TargetSpec] = targets_head().concat(targets_tail());
+seven_targets_table() -> [TargetSpec] {
+  hd = targets_head();
+  tl = targets_tail();
+  loop i {
+    initial .out = hd;
+    while i < tl.len;
+    out' = match tl[i] { #outOfBounds -> out, item -> out.push(item) };
+  }.out
+}
 
 /// Authoritative 4-backend table (`design/05-04 §3`).
 backend_specs_table() -> [BackendSpec] = [

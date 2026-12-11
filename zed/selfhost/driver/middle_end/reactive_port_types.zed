@@ -1,0 +1,357 @@
+//! Rule-6 cross-port retention strata, profiles, candidate/decision records, and remark formatting for
+//! `driver.middle_end.reactive_pass`.
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/reactive_pass.rs (`design/05-07 §8.3`) in pure `DotAssign` Zed.
+
+import hash.digest.{Digest};
+
+import resolve.deps.text.{int_to_str};
+
+/// Five-tier variability stratum lattice for retained port payloads (`zed_rt::retained_port::PortStratum`).
+///
+/// ## Variants
+/// - [#psStatic]: Compile-time constant / stored-mode artifact.
+/// - [#psInitOnce]: Established once per session/run before waves begin.
+/// - [#psLoopInvariant]: Invariant across inner loop/wave iterations at outer depth `d`.
+/// - [#psWaveReactive]: Inside the hot-path transitive closure at wave depth `d`.
+/// - [#psHotTransient]: Uncacheable hot-transient ceiling.
+type PortStratum = #psStatic | #psInitOnce | #psLoopInvariant(int) | #psWaveReactive(int) | #psHotTransient;
+
+/// Returns the canonical `(tier, depth)` ordering key for [s].
+///
+/// ## Params
+/// - [s]: Port variability stratum.
+///
+/// ## Returns
+/// Canonical `(tier, depth)` pair.
+port_stratum_sort_key(s: PortStratum) -> (int, int) = match s {
+  #psStatic -> (0, 0),
+  #psInitOnce -> (1, 0),
+  #psLoopInvariant(d) -> (2, d),
+  #psWaveReactive(d) -> (3, d),
+  #psHotTransient -> (4, 0),
+};
+
+/// Compares two [PortStratum] values in total lattice order (`-1`, `0`, or `1`).
+///
+/// ## Params
+/// - [a]: Left stratum.
+/// - [b]: Right stratum.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+port_stratum_cmp(a: PortStratum, b: PortStratum) -> int {
+  (ta, da) = port_stratum_sort_key(a);
+  (tb, db) = port_stratum_sort_key(b);
+  if ta != tb { if ta < tb then -1 else 1 } else if da != db { if da < db then -1 else 1 } else { 0 }
+}
+
+/// Returns the lower (minimum) of [a] and [b] in [PortStratum] lattice order.
+///
+/// ## Params
+/// - [a]: Left stratum.
+/// - [b]: Right stratum.
+///
+/// ## Returns
+/// Smaller of [a] and [b].
+port_stratum_min(a: PortStratum, b: PortStratum) -> PortStratum = if port_stratum_cmp(a, b)
+  <= 0 then a else b;
+
+/// Returns the join (maximum) of [a] and [b] in [PortStratum] lattice order.
+///
+/// ## Params
+/// - [a]: Left stratum.
+/// - [b]: Right stratum.
+///
+/// ## Returns
+/// Larger of [a] and [b].
+port_stratum_join(a: PortStratum, b: PortStratum) -> PortStratum = if port_stratum_cmp(a, b)
+  >= 0 then a else b;
+
+/// Returns the canonical remark tag name for [s].
+///
+/// ## Params
+/// - [s]: Port variability stratum.
+///
+/// ## Returns
+/// `"Static"`, `"InitOnce"`, `"LoopInvariant"`, `"WaveReactive"`, or `"HotTransient"`.
+port_stratum_tag_name(s: PortStratum) -> Utf8String = match s {
+  #psStatic -> "Static",
+  #psInitOnce -> "InitOnce",
+  #psLoopInvariant(_) -> "LoopInvariant",
+  #psWaveReactive(_) -> "WaveReactive",
+  #psHotTransient -> "HotTransient",
+};
+
+/// Non-overridable security and taint classification for a static port payload (`PortSafety`).
+///
+/// ## Variants
+/// - [#psClean]: Clean, pure, trusted payload eligible for retention up to budget.
+/// - [#psUntrusted]: Untrusted-tainted payload bounded strictly by `max_untrusted_handles`.
+/// - [#psSecretOrCryptosafe]: Secret or `@cryptosafe` payload; never retained.
+type PortSafety = #psClean | #psUntrusted | #psSecretOrCryptosafe;
+
+/// Named profile preset for cross-port retention (`PortRetentionProfileKind`).
+///
+/// ## Variants
+/// - [#prpTiny]: Size- and memory-constrained microcontrollers / minimal ELFs.
+/// - [#prpBalanced]: Default balanced native deployment.
+/// - [#prpThroughput]: High-throughput server / numerical / GPU pipelines.
+/// - [#prpPlayground]: Interactive documentation playground / IDE / REPL.
+/// - [#prpCustom]: User-supplied custom resource budget and tradeoff weights.
+type PortRetentionProfileKind = #prpTiny | #prpBalanced | #prpThroughput | #prpPlayground | #prpCustom;
+
+/// Resource-bounded cross-port retention tradeoff profile (`PortRetentionProfile`).
+///
+/// ## Fields
+/// - [kind]: Profile preset tag.
+/// - [port_resource_budget]: Hard external device/host resource capacity cap.
+/// - [mem_weight]: Marginal cycles saved required per external resource unit.
+/// - [max_untrusted_handles]: Deterministic cap on simultaneously retained untrusted handles.
+struct PortRetentionProfile {
+  kind: PortRetentionProfileKind,
+  port_resource_budget: int,
+  mem_weight: int,
+  max_untrusted_handles: int,
+}
+
+/// Constructs the `#tiny` [PortRetentionProfile] preset.
+///
+/// ## Returns
+/// `#tiny` preset profile.
+port_retention_profile_tiny() -> PortRetentionProfile = PortRetentionProfile(
+  kind: #prpTiny,
+  port_resource_budget: 1024,
+  mem_weight: 64,
+  max_untrusted_handles: 4,
+);
+
+/// Constructs the `#balanced` [PortRetentionProfile] preset (default).
+///
+/// ## Returns
+/// `#balanced` preset profile.
+port_retention_profile_balanced() -> PortRetentionProfile = PortRetentionProfile(
+  kind: #prpBalanced,
+  port_resource_budget: 65536,
+  mem_weight: 2,
+  max_untrusted_handles: 32,
+);
+
+/// Constructs the `#throughput` [PortRetentionProfile] preset.
+///
+/// ## Returns
+/// `#throughput` preset profile.
+port_retention_profile_throughput() -> PortRetentionProfile = PortRetentionProfile(
+  kind: #prpThroughput,
+  port_resource_budget: 1048576,
+  mem_weight: 1,
+  max_untrusted_handles: 128,
+);
+
+/// Constructs the `#playground` [PortRetentionProfile] preset.
+///
+/// ## Returns
+/// `#playground` preset profile.
+port_retention_profile_playground() -> PortRetentionProfile = PortRetentionProfile(
+  kind: #prpPlayground,
+  port_resource_budget: 262144,
+  mem_weight: 1,
+  max_untrusted_handles: 64,
+);
+
+/// Constructs a custom [PortRetentionProfile].
+///
+/// ## Params
+/// - [port_resource_budget]: Hard external resource capacity cap.
+/// - [mem_weight]: Marginal cycles saved per resource unit.
+/// - [max_untrusted_handles]: Deterministic cap on untrusted handles.
+///
+/// ## Returns
+/// Custom [PortRetentionProfile].
+port_retention_profile_custom(
+  port_resource_budget: int,
+  mem_weight: int,
+  max_untrusted_handles: int,
+) -> PortRetentionProfile = PortRetentionProfile(
+  kind: #prpCustom,
+  port_resource_budget:,
+  mem_weight:,
+  max_untrusted_handles:,
+);
+
+/// Static cost and stratum metadata describing one port-submission call site (`PortSiteCandidate`).
+///
+/// ## Fields
+/// - [site_id]: Stable call-site identifier (`NodeId`).
+/// - [port_id]: Target capability port identifier (`SymId.raw`).
+/// - [adapter_verified]: Whether the target port declares a verified commutation-law adapter.
+/// - [static_stratum]: Variability stratum of static payload `S`.
+/// - [dynamic_stratum]: Variability stratum of dynamic payload `D`.
+/// - [hot_stratum]: Variability stratum of hot-transient payload `H`.
+/// - [safety]: Non-overridable security/taint classification.
+/// - [expected_waves]: Expected number of waves over the handle lifetime.
+/// - [change_prob_ppm]: Dynamic-change probability in parts per million (`0..=1_000_000`).
+/// - [cost_immediate]: Immediate submission work cost per wave.
+/// - [cost_retain]: One-time handle creation/upload cost.
+/// - [cost_patch]: Incremental patch work cost.
+/// - [cost_invoke]: Retained handle invoke work cost.
+/// - [resource_cost]: External device/host resource footprint (`>= 1`).
+struct PortSiteCandidate {
+  site_id: int,
+  port_id: int,
+  adapter_verified: bool,
+  static_stratum: PortStratum,
+  dynamic_stratum: PortStratum,
+  hot_stratum: PortStratum,
+  safety: PortSafety,
+  expected_waves: int,
+  change_prob_ppm: int,
+  cost_immediate: int,
+  cost_retain: int,
+  cost_patch: int,
+  cost_invoke: int,
+  resource_cost: int,
+}
+
+/// Chosen lowering action for a port call site (`PortRetentionAction`).
+///
+/// ## Variants
+/// - [#praRetainStatic]: Retain static payload once across all invocations.
+/// - [#praRetainInitOnce]: Retain `InitOnce` payload once per session.
+/// - [#praRetainLoop]: Retain loop-invariant payload at enclosing loop depth `d`.
+/// - [#praSubmitImmediate]: Execute immediately with zero handle caching.
+type PortRetentionAction = #praRetainStatic | #praRetainInitOnce | #praRetainLoop(int) | #praSubmitImmediate;
+
+/// Returns the canonical remark label for [action].
+///
+/// ## Params
+/// - [action]: Retention action.
+///
+/// ## Returns
+/// Canonical string tag.
+port_retention_action_tag_name(action: PortRetentionAction) -> Utf8String = match action {
+  #praRetainStatic -> "RetainPortStatic",
+  #praRetainInitOnce -> "RetainPortInitOnce",
+  #praRetainLoop(_) -> "RetainPortLoop",
+  #praSubmitImmediate -> "SubmitImmediate",
+};
+
+/// Fail-closed reason why a port site remained `#praSubmitImmediate` (`PortRetentionRejectReason`).
+///
+/// ## Variants
+/// - [#prrUnverifiedAdapter]: Port adapter is not verified.
+/// - [#prrSecretOrCryptosafeRefused]: Secret or `@cryptosafe` payload refused.
+/// - [#prrNonRetainableStaticStratum]: Static stratum is not retainable.
+/// - [#prrInsufficientStratumSeparation]: Static stratum is not strictly below dynamic/hot strata.
+/// - [#prrZeroResourceCost]: Candidate supplied zero resource cost.
+/// - [#prrInvalidChangeProbability]: Candidate supplied `change_prob_ppm > 1_000_000`.
+/// - [#prrUnprofitable]: Failed Rule-6 profitability inequality.
+/// - [#prrUntrustedHandleCapExceeded]: Exceeded `max_untrusted_handles` cap.
+/// - [#prrBudgetCapacitySpill]: Spilled due to hard `port_resource_budget` cap.
+type PortRetentionRejectReason = #prrUnverifiedAdapter
+  | #prrSecretOrCryptosafeRefused
+  | #prrNonRetainableStaticStratum
+  | #prrInsufficientStratumSeparation
+  | #prrZeroResourceCost
+  | #prrInvalidChangeProbability
+  | #prrUnprofitable
+  | #prrUntrustedHandleCapExceeded
+  | #prrBudgetCapacitySpill;
+
+/// Returns the Rust `Debug` name for [reason].
+///
+/// ## Params
+/// - [reason]: Rejection reason.
+///
+/// ## Returns
+/// Exact Rust variant name string.
+port_reject_reason_name(reason: PortRetentionRejectReason) -> Utf8String = match reason {
+  #prrUnverifiedAdapter -> "UnverifiedAdapter",
+  #prrSecretOrCryptosafeRefused -> "SecretOrCryptosafeRefused",
+  #prrNonRetainableStaticStratum -> "NonRetainableStaticStratum",
+  #prrInsufficientStratumSeparation -> "InsufficientStratumSeparation",
+  #prrZeroResourceCost -> "ZeroResourceCost",
+  #prrInvalidChangeProbability -> "InvalidChangeProbability",
+  #prrUnprofitable -> "Unprofitable",
+  #prrUntrustedHandleCapExceeded -> "UntrustedHandleCapExceeded",
+  #prrBudgetCapacitySpill -> "BudgetCapacitySpill",
+};
+
+/// Admission decision for one port call site (`PortRetentionDecision`).
+///
+/// ## Fields
+/// - [site_id]: Call-site identifier.
+/// - [port_id]: Target capability port identifier.
+/// - [action]: Chosen lowering action.
+/// - [reject_reason]: Optional rejection reason when `#praSubmitImmediate`.
+/// - [net_cycles_saved]: Estimated net cycles saved across `expected_waves`.
+/// - [resources_allocated]: External resource units allocated if admitted.
+struct PortRetentionDecision {
+  site_id: int,
+  port_id: int,
+  action: PortRetentionAction,
+  reject_reason: #none | #some(PortRetentionRejectReason),
+  net_cycles_saved: int,
+  resources_allocated: int,
+}
+
+/// Structured `--remarks=reactive` record for one port call site (`PortRetentionRemark`).
+///
+/// ## Fields
+/// - [site_id]: Call-site identifier.
+/// - [port_id]: Target capability port identifier.
+/// - [static_stratum]: Static payload stratum.
+/// - [action]: Chosen lowering action.
+/// - [reject_reason]: Optional rejection reason.
+/// - [net_cycles_saved]: Net estimated cycles saved.
+/// - [resources_allocated]: External resource units reserved.
+struct PortRetentionRemark {
+  site_id: int,
+  port_id: int,
+  static_stratum: PortStratum,
+  action: PortRetentionAction,
+  reject_reason: #none | #some(PortRetentionRejectReason),
+  net_cycles_saved: int,
+  resources_allocated: int,
+}
+
+/// Formats [r] identically to Rust `PortRetentionRemark::render_remark`.
+///
+/// ## Params
+/// - [r]: Port retention remark.
+///
+/// ## Returns
+/// Canonical single-line remark string.
+render_port_retention_remark(r: PortRetentionRemark) -> Utf8String {
+  head = "reactive-port site="
+    ++ int_to_str(r.site_id)
+    ++ " port="
+    ++ int_to_str(r.port_id)
+    ++ " stratum="
+    ++ port_stratum_tag_name(r.static_stratum)
+    ++ " action="
+    ++ port_retention_action_tag_name(r.action);
+  tail = " saved=" ++ int_to_str(r.net_cycles_saved) ++ " res=" ++ int_to_str(r.resources_allocated);
+  match r.reject_reason {
+    #none -> head ++ tail,
+    #some(reason) -> head ++ " reason=" ++ port_reject_reason_name(reason) ++ tail,
+  }
+}
+
+/// Complete deterministic output of the Rule-6 cross-port retention planner (`PortRetentionPlan`).
+///
+/// ## Fields
+/// - [profile]: Active retention profile.
+/// - [decisions]: Per-site admission decisions in input order.
+/// - [remarks]: Structured `--remarks=reactive` records in input order.
+/// - [total_resources_allocated]: Total external resource units admitted.
+/// - [retained_site_count]: Total number of sites admitted to retained mode.
+/// - [plan_digest]: Canonical BLAKE3 digest over profile and sorted decisions.
+struct PortRetentionPlan {
+  profile: PortRetentionProfile,
+  decisions: [PortRetentionDecision],
+  remarks: [PortRetentionRemark],
+  total_resources_allocated: int,
+  retained_site_count: int,
+  plan_digest: Digest,
+}

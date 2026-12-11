@@ -52,13 +52,13 @@ verify_host_target(target: CompileTargetSpec, host: CompileTargetSpec) -> #ok
   #err((target.target_id, host.target_id))
 };
 
-/// Maps integer optimization level tag (`0` = Fast, else Speed) to [OptLevel].
+/// Maps integer optimization level tag (`0` = Fast, else Speed) to `OptLevel`.
 ///
 /// ## Params
 /// - [level]: Raw level integer.
 ///
 /// ## Returns
-/// [OptLevel].
+/// `OptLevel`.
 map_rt_opt_level(level: int) -> OptLevel = if level == 0 then #optFast else #optSpeed;
 
 /// Static input slot descriptor for runtime Futamura specialization (`StaticInput`).
@@ -109,7 +109,11 @@ splice_unspecialized_args(static_slots: [StaticSlot], dynamic_args: [int]) -> [i
     while i < slots.len;
     out' = match slots[i] { #outOfBounds -> out, #none -> out, #some(v) -> out.push(v) };
   }.out;
-  head.concat(trailing)
+  loop i {
+    initial .out = head;
+    while i < trailing.len;
+    out' = out.push(get_int(trailing, i, 0));
+  }.out
 }
 
 /// Projects runtime arguments onto [surviving_params] for a specialized function (`project_surviving_args`).
@@ -167,10 +171,24 @@ type ZirSeqKind = #zsArray(ZirType | #none) | #zsTuple([ZirType | #none]) | #zsA
 /// - [#zfAmbiguous]: Mixed set/map, `#unknown`, or non-family.
 type ZirFamilyKind = #zfSet(ZirType | #none) | #zfMap(ZirType | #none, ZirType | #none) | #zfAmbiguous;
 
-/// Classifies a [ZirType] for sequence marshaling (`classify_zir_seq_type`).
+/// Pushes all elements of [src] onto worklist [dst] in `O(src.len)` via a push loop.
 ///
 /// ## Params
-/// - [ty]: Optional [ZirType].
+/// - [dst]: Worklist stack.
+/// - [src]: Union alternatives to push.
+///
+/// ## Returns
+/// Extended worklist stack.
+local push_zir_types(dst: [ZirType], src: [ZirType]) -> [ZirType] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = match src[i] { #outOfBounds -> acc, t -> acc.push(t) };
+}.acc;
+
+/// Classifies a `ZirType` for sequence marshaling (`classify_zir_seq_type`).
+///
+/// ## Params
+/// - [ty]: Optional `ZirType`.
 /// - [len]: Expected runtime sequence length.
 ///
 /// ## Returns
@@ -189,7 +207,7 @@ classify_zir_seq_type(ty: ZirType | #none, len: int) -> ZirSeqKind = match ty {
       empty_zt: [ZirType] = [];
       (rest, cur) = stack.pop() else #empty -> (empty_zt, #unknown);
       (ns, nha, nht, nsu, nat, ntt) = match cur {
-        #union(alts) -> (rest.concat(alts), has_arr, has_tup, saw_unk, arr_ty, tup_tys),
+        #union(alts) -> (push_zir_types(rest, alts), has_arr, has_tup, saw_unk, arr_ty, tup_tys),
         #unknown -> (rest, has_arr, has_tup, true, arr_ty, tup_tys),
         #array(elem) -> (rest, true, has_tup, saw_unk, elem, tup_tys),
         #tuple(elems) -> if elems.len == len {
@@ -215,10 +233,10 @@ classify_zir_seq_type(ty: ZirType | #none, len: int) -> ZirSeqKind = match ty {
   },
 };
 
-/// Classifies a [ZirType] for family marshaling (`classify_zir_family_type`).
+/// Classifies a `ZirType` for family marshaling (`classify_zir_family_type`).
 ///
 /// ## Params
-/// - [ty]: Optional [ZirType].
+/// - [ty]: Optional `ZirType`.
 ///
 /// ## Returns
 /// [ZirFamilyKind].
@@ -237,7 +255,7 @@ classify_zir_family_type(ty: ZirType | #none) -> ZirFamilyKind = match ty {
       empty_zt: [ZirType] = [];
       (rest, cur) = stack.pop() else #empty -> (empty_zt, #unknown);
       (ns, nhs, nhm, nsu, nst, nmk, nmv) = match cur {
-        #union(alts) -> (rest.concat(alts), has_set, has_map, saw_unk, set_ty, mk, mv),
+        #union(alts) -> (push_zir_types(rest, alts), has_set, has_map, saw_unk, set_ty, mk, mv),
         #unknown -> (rest, has_set, has_map, true, set_ty, mk, mv),
         #set(e) -> (rest, true, has_map, saw_unk, e, mk, mv),
         #map(k, v) -> (rest, has_set, true, saw_unk, set_ty, k, v),
@@ -257,10 +275,10 @@ classify_zir_family_type(ty: ZirType | #none) -> ZirFamilyKind = match ty {
   },
 };
 
-/// Extracts per-function parameter [ZirType] vectors from [zir_mod] (`extract_module_param_types`).
+/// Extracts per-function parameter `ZirType` vectors from [zir_mod] (`extract_module_param_types`).
 ///
 /// ## Params
-/// - [zir_mod]: Compiled [ZirModule].
+/// - [zir_mod]: Compiled `ZirModule`.
 ///
 /// ## Returns
 /// Per-function parameter `[ZirType]` arrays indexed by `FuncId`.

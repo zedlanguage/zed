@@ -100,7 +100,7 @@ render_rule_catalog(json: bool) -> Utf8String {
   }
 }
 
-/// Parses a CLI `--max-safety` tier string into [RepairSafety].
+/// Parses a CLI `--max-safety` tier string into `RepairSafety`.
 ///
 /// Mirrors `agent_explain::parse_max_safety`.
 ///
@@ -108,7 +108,7 @@ render_rule_catalog(json: bool) -> Utf8String {
 /// - [raw]: Safety tier name.
 ///
 /// ## Returns
-/// Parsed [RepairSafety], or [DriverError] listing all valid tiers.
+/// Parsed `RepairSafety`, or [DriverError] listing all valid tiers.
 parse_max_safety(raw: Utf8String) -> #ok(RepairSafety) | #err(DriverError) = match repair_safety_parse(raw) {
   #none -> {
     all = repair_safety_all();
@@ -128,20 +128,20 @@ parse_max_safety(raw: Utf8String) -> #ok(RepairSafety) | #err(DriverError) = mat
 /// Mirrors `agent_explain::FixPlanReport`.
 ///
 /// ## Fields
-/// - [plan]: Projected non-mutating [DiagnosticFixPlan].
+/// - [plan]: Projected non-mutating `DiagnosticFixPlan`.
 /// - [error_count]: Number of error diagnostics observed.
 /// - [warning_count]: Number of warning diagnostics observed.
 /// - [rendered]: Rendered plain-text or JSON fix plan output.
 struct FixPlanReport { plan: DiagnosticFixPlan, error_count: int, warning_count: int, rendered: Utf8String }
 
-/// Projects a non-mutating [DiagnosticFixPlan] directly from a diagnostic bag and source map.
+/// Projects a non-mutating `DiagnosticFixPlan` directly from a diagnostic bag and source map.
 ///
 /// Mirrors `agent_explain::fix_plan_source` and `agent_explain::fix_plan_workspace`.
 ///
 /// ## Params
 /// - [bag]: Diagnostic bag collected for the unit or workspace.
 /// - [sources]: Source map for rendering line/column spans.
-/// - [max_safety]: Maximum [RepairSafety] tier admitted into the plan.
+/// - [max_safety]: Maximum `RepairSafety` tier admitted into the plan.
 /// - [json]: Emit JSON when `true`, else plain text.
 ///
 /// ## Returns
@@ -157,7 +157,7 @@ fix_plan_from_bag(bag: DiagBag, sources: SourceMap, max_safety: RepairSafety, js
   )
 }
 
-/// Projects a non-mutating [DiagnosticFixPlan] directly from raw [DiagDoc] entries.
+/// Projects a non-mutating `DiagnosticFixPlan` directly from raw `DiagDoc` entries.
 ///
 /// ## Params
 /// - [diags]: Diagnostic documents.

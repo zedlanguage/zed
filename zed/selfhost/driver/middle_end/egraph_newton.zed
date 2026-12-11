@@ -1,0 +1,385 @@
+//! Newtonian semiring cost extraction (`zed_opt::newton_fix`) and `BoundaryRepr` + `DomainSummary`-preserving
+//! ZIR splicing for `driver.middle_end.egraph_pass` (`R7-02a`).
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/egraph_newton.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.middle_end.egraph_splice as splice;
+
+import driver.s2_core.types.{DriverError};
+
+import ds.graph.{digraph_from_edges};
+
+import ds.id.{NodeId, fill_bools, fill_ints, set_bool, set_int};
+
+import ds.scc.{tarjan_scc};
+
+import num.int.convert.{U64_MAX};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+/// Re-exported pre-splice function boundary snapshot record.
+type FuncBoundarySnapshot = splice.FuncBoundarySnapshot;
+
+/// Formats an e-graph middle-end integrity failure as `#errOpt("e-graph pass: <msg>")`.
+///
+/// ## Params
+/// - [msg]: Human-readable diagnostic message.
+///
+/// ## Returns
+/// Wrapped `DriverError`.
+egraph_err(msg: Utf8String) -> DriverError = splice.egraph_err(msg);
+
+/// Configuration for Tarjan-SCC Newtonian tropical cost extraction (`zed_opt::newton_fix::NewtonConfig`).
+///
+/// ## Fields
+/// - [max_iters]: Maximum fixpoint rounds per SCC before selective-superior fallback.
+/// - [max_scc_dim]: Maximum SCC vertex count solved directly before Knuth-Dijkstra fallback.
+struct NewtonConfig { max_iters: int, max_scc_dim: int }
+
+/// Default [NewtonConfig] (`max_iters = 64`, `max_scc_dim = 256`).
+///
+/// ## Returns
+/// Default [NewtonConfig].
+newton_config_default() -> NewtonConfig = NewtonConfig(max_iters: 64, max_scc_dim: 256);
+
+/// Tropical min-plus semiring cost (`zed_opt::newton_fix::TropicalU64`).
+///
+/// ## Variants
+/// - [#tInf]: Additive identity (`+infinity`, unreachable class).
+/// - [#tFinite]: Non-negative finite cost saturated at `U64_MAX`.
+type TropicalCost = #tInf | #tFinite(int);
+
+/// Tropical addition (`min`) over [TropicalCost].
+///
+/// ## Params
+/// - [a]: Left cost.
+/// - [b]: Right cost.
+///
+/// ## Returns
+/// Minimum of [a] and [b].
+tropical_min(a: TropicalCost, b: TropicalCost) -> TropicalCost = match a {
+  #tInf -> b,
+  #tFinite(x) -> match b { #tInf -> #tFinite(x), #tFinite(y) -> if x <= y then #tFinite(x) else #tFinite(y) },
+};
+
+/// Tropical multiplication (saturating integer addition) over [TropicalCost].
+///
+/// ## Params
+/// - [a]: Left cost.
+/// - [b]: Right cost.
+///
+/// ## Returns
+/// Saturating sum, or `#tInf` if either operand is `#tInf`.
+tropical_add(a: TropicalCost, b: TropicalCost) -> TropicalCost = match a {
+  #tInf -> #tInf,
+  #tFinite(x) -> match b {
+    #tInf -> #tInf,
+    #tFinite(y) -> if x >= U64_MAX - y then #tFinite(U64_MAX) else #tFinite(x + y),
+  },
+};
+
+/// Single monomial term `coeff * prod(vars)` in a tropical min-plus polynomial system.
+///
+/// ## Fields
+/// - [coeff]: Operation base cost.
+/// - [vars]: Dense variable indices of child e-classes.
+struct PolyTerm { coeff: TropicalCost, vars: [int] }
+
+/// System of tropical min-plus equations indexed by dense live e-class index `0..num_vars`.
+///
+/// ## Fields
+/// - [num_vars]: Number of live canonical e-classes.
+/// - [equations]: Per-variable list of [PolyTerm] alternatives.
+struct PolySystem { num_vars: int, equations: [[PolyTerm]] }
+
+/// Single e-node snapshot entry exported from an e-graph before Newton extraction.
+///
+/// ## Fields
+/// - [class_id]: Owning canonical e-class id.
+/// - [op_cost]: Cost-model weight for this e-node.
+/// - [is_wipe]: `true` when this e-node is a cryptosafe wipe barrier.
+/// - [children]: Child e-class ids.
+struct EGraphNodeSpec { class_id: int, op_cost: int, is_wipe: bool, children: [int] }
+
+/// Compact e-graph snapshot for tropical min-plus cost system construction.
+///
+/// ## Fields
+/// - [total_classes]: Total class arena length (`0..total_classes`).
+/// - [leaders]: Canonical union-find leader per class id.
+/// - [nodes]: E-nodes across all classes.
+struct EGraphSnapshot { total_classes: int, leaders: [int], nodes: [EGraphNodeSpec] }
+
+/// Reads `xs[idx]` safely with `#tInf` fallback.
+local get_cost(xs: [TropicalCost], idx: int) -> TropicalCost = if idx >= 0 && idx < xs.len {
+  xs[idx] else #outOfBounds -> #tInf
+} else { #tInf };
+
+/// Updates `xs[idx]` at `RC=1` after explicit bounds check.
+local set_cost(xs: [TropicalCost], idx: int, v: TropicalCost) -> [TropicalCost] = if idx >= 0
+  && idx < xs.len { xs.set(idx, v) else #outOfBounds -> [] } else { xs };
+
+/// Updates `eqs[idx]` by appending [term] at `RC=1` after explicit bounds check.
+local push_term_at(eqs: [[PolyTerm]], idx: int, term: PolyTerm) -> [[PolyTerm]] = if idx >= 0
+  && idx < eqs.len {
+  empty_t: [PolyTerm] = [];
+  cur = eqs[idx] else #outOfBounds -> empty_t;
+  eqs.set(idx, cur.push(term)) else #outOfBounds -> []
+} else { eqs };
+
+/// Builds dense class index mapping `(class_to_dense, live_has_wipe, num_live)` for [snap].
+local compact_live_classes(snap: EGraphSnapshot) -> ([int], [bool], int) {
+  st = loop raw {
+    initial .c2d = fill_ints(snap.total_classes, -1);
+    initial .live = 0;
+    while raw < snap.total_classes;
+    leader = get_int(snap.leaders, raw, raw);
+    if leader == raw {
+      c2d' = set_int(c2d, raw, live);
+      live' = live + 1;
+    };
+  };
+  c2d2 = loop raw {
+    initial .m = st.c2d;
+    while raw < snap.total_classes;
+    leader = get_int(snap.leaders, raw, raw);
+    d = get_int(st.c2d, leader, -1);
+    if d >= 0 {
+      m' = set_int(m, raw, d);
+    };
+  }.m;
+  def_ns = EGraphNodeSpec(class_id: -1, op_cost: 0, is_wipe: false, children: []);
+  wipes = loop i {
+    initial .w = fill_bools(st.live, false);
+    while i < snap.nodes.len;
+    ns = snap.nodes[i] else #outOfBounds -> def_ns;
+    if ns.is_wipe {
+      d = get_int(c2d2, ns.class_id, -1);
+      if d >= 0 {
+        w' = set_bool(w, d, true);
+      };
+    };
+  }.w;
+  (c2d2, wipes, st.live)
+}
+
+/// Builds the exact tropical min-plus [PolySystem] over [snap]'s live canonical classes, enforcing cryptosafe
+/// wipe-barrier retention on classes with any `#wipe` e-node.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/egraph_newton.rs::build_egraph_cost_system`.
+///
+/// ## Params
+/// - [snap]: Compact e-graph snapshot.
+/// - [root]: Root e-class id.
+///
+/// ## Returns
+/// `#ok((sys, root_dense, num_live))` or `#err(DriverError)`.
+build_egraph_cost_system(snap: EGraphSnapshot, root: int) -> #ok((PolySystem, int, int)) | #err(DriverError) {
+  (c2d, live_has_wipe, num_live) = compact_live_classes(snap);
+  root_dense = get_int(c2d, root, -1);
+  if root_dense < 0 { #err(egraph_err("root class is not a live canonical class")) } else {
+    eqs0 = loop i {
+      initial .es: [[PolyTerm]] = [];
+      while i < num_live;
+      es' = es.push([]);
+    }.es;
+    def_ns = EGraphNodeSpec(class_id: -1, op_cost: 0, is_wipe: false, children: []);
+    eqs = loop i {
+      initial .es = eqs0;
+      while i < snap.nodes.len;
+      ns = snap.nodes[i] else #outOfBounds -> def_ns;
+      dense = get_int(c2d, ns.class_id, -1);
+      if dense >= 0 {
+        ch_st = loop k {
+          initial .cv: [int] = [];
+          initial .cw = false;
+          while k < ns.children.len;
+          cd = get_int(c2d, get_int(ns.children, k, -1), -1);
+          if cd >= 0 {
+            cv' = cv.push(cd);
+            if get_bool(live_has_wipe, cd, false) {
+              cw' = true;
+            };
+          };
+        };
+        skip = get_bool(live_has_wipe, dense, false) && !ns.is_wipe && !ch_st.cw;
+        if !skip {
+          es' = push_term_at(es, dense, PolyTerm(coeff: #tFinite(ns.op_cost), vars: ch_st.cv));
+        };
+      };
+    }.es;
+    #ok((PolySystem(num_vars: num_live, equations: eqs), root_dense, num_live))
+  }
+}
+
+/// Evaluates the minimum tropical cost of equation [terms] under current assignment [vals].
+local eval_terms(terms: [PolyTerm], vals: [TropicalCost]) -> TropicalCost {
+  def_t = PolyTerm(coeff: #tInf, vars: []);
+  loop i {
+    initial .best: TropicalCost = #tInf;
+    while i < terms.len;
+    t = terms[i] else #outOfBounds -> def_t;
+    tc = loop k {
+      initial .acc = t.coeff;
+      while k < t.vars.len;
+      acc' = tropical_add(acc, get_cost(vals, get_int(t.vars, k, -1)));
+    }.acc;
+    best' = tropical_min(best, tc);
+  }.best
+}
+
+/// Runs global monotone selective-superior relaxation over [sys] (Knuth-Dijkstra fallback).
+local solve_selective_superior_sys(sys: PolySystem) -> [TropicalCost] {
+  v0 = loop i {
+    initial .xs: [TropicalCost] = [];
+    while i < sys.num_vars;
+    xs' = xs.push(#tInf);
+  }.xs;
+  loop round {
+    initial .vals = v0;
+    initial changed = true;
+    while round < sys.num_vars && changed;
+    step = loop v {
+      initial .cur = vals;
+      initial .ch = false;
+      while v < sys.num_vars;
+      empty_t: [PolyTerm] = [];
+      terms = sys.equations[v] else #outOfBounds -> empty_t;
+      nv = tropical_min(get_cost(cur, v), eval_terms(terms, cur));
+      if nv != get_cost(cur, v) {
+        cur' = set_cost(cur, v, nv);
+        ch' = true;
+      };
+    };
+    vals' = step.cur;
+    changed' = step.ch;
+  }.vals
+}
+
+/// Relaxes one SCC [comp] inside [sys] up to [max_iters] rounds, returning `(vals', converged)`.
+local relax_scc(sys: PolySystem, comp: [NodeId], vals0: [TropicalCost], max_iters: int) -> (
+  [TropicalCost],
+  bool,
+) {
+  st = loop round {
+    initial .vals = vals0;
+    initial .done = false;
+    while round < max_iters && !done;
+    step = loop k {
+      initial .cur = vals;
+      initial .ch = false;
+      while k < comp.len;
+      v = (comp[k] else #outOfBounds -> NodeId(raw: -1)).raw;
+      if v >= 0 && v < sys.num_vars {
+        empty_t: [PolyTerm] = [];
+        terms = sys.equations[v] else #outOfBounds -> empty_t;
+        nv = tropical_min(get_cost(cur, v), eval_terms(terms, cur));
+        if nv != get_cost(cur, v) {
+          cur' = set_cost(cur, v, nv);
+          ch' = true;
+        };
+      };
+    };
+    vals' = step.cur;
+    done' = !step.ch;
+  };
+  (st.vals, st.done)
+}
+
+/// Solves optimal tropical tree costs over [snap] via Tarjan-SCC Newtonian iteration, falling back to
+/// selective-superior relaxation when an SCC exceeds `cfg.max_scc_dim` or fails to converge.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/egraph_newton.rs::solve_egraph_newton_costs`.
+///
+/// ## Params
+/// - [snap]: Compact e-graph snapshot.
+/// - [root]: Root e-class id.
+/// - [cfg]: [NewtonConfig] iteration and SCC dimension caps.
+///
+/// ## Returns
+/// `#ok((root_cost, scc_count))` or `#err(DriverError)`.
+solve_egraph_newton_costs(snap: EGraphSnapshot, root: int, cfg: NewtonConfig) -> #ok((int, int))
+  | #err(DriverError) = match build_egraph_cost_system(snap, root) {
+  #err(e) -> #err(e),
+  #ok((sys, root_dense, num_live)) -> {
+    edges = loop v {
+      initial .es: [(NodeId, NodeId)] = [];
+      while v < num_live;
+      empty_t: [PolyTerm] = [];
+      terms = sys.equations[v] else #outOfBounds -> empty_t;
+      es' = loop ti {
+        initial .acc = es;
+        while ti < terms.len;
+        t = terms[ti] else #outOfBounds -> PolyTerm(coeff: #tInf, vars: []);
+        acc' = loop k {
+          initial .a2 = acc;
+          while k < t.vars.len;
+          a2' = a2.push((NodeId(raw: v), NodeId(raw: get_int(t.vars, k, 0))));
+        }.a2;
+      }.acc;
+    }.es;
+    scc = tarjan_scc(digraph_from_edges(num_live, edges));
+    v0 = loop i {
+      initial .xs: [TropicalCost] = [];
+      while i < num_live;
+      xs' = xs.push(#tInf);
+    }.xs;
+    solve_st = loop ci {
+      initial .vals = v0;
+      initial .ok = true;
+      while ci < scc.components.len && ok;
+      comp = scc.components[ci] else #outOfBounds -> [];
+      if comp.len > cfg.max_scc_dim {
+        ok' = false;
+      } else {
+        (next_v, conv) = relax_scc(sys, comp, vals, cfg.max_iters);
+        vals' = next_v;
+        ok' = conv;
+      };
+    };
+    (final_costs, scc_count) = if solve_st.ok { (solve_st.vals, scc.components.len) } else {
+      (solve_selective_superior_sys(sys), num_live)
+    };
+    match get_cost(final_costs, root_dense) {
+      #tFinite(c) -> #ok((c, scc_count)),
+      #tInf -> #err(egraph_err("newtonian semiring cost extraction found no finite representative")),
+    }
+  },
+};
+
+/// Snapshots pre-splice function boundaries for [fids] in [m].
+///
+/// ## Params
+/// - [m]: Pre-splice `ZirModule`.
+/// - [fids]: Functions scheduled for replacement.
+///
+/// ## Returns
+/// `#ok([FuncBoundarySnapshot])` or `#err(DriverError)`.
+snapshot_boundaries(m: ZirModule, fids: [FuncId]) -> #ok([FuncBoundarySnapshot])
+  | #err(DriverError) = splice.snapshot_boundaries(m, fids);
+
+/// Verifies boundary representation preservation and restores domain summaries on [spliced].
+///
+/// ## Params
+/// - [spliced]: Post-splice `ZirModule`.
+/// - [snapshots]: Pre-splice [FuncBoundarySnapshot] array.
+///
+/// ## Returns
+/// `#ok(verified_module)` or `#err(DriverError)`.
+verify_spliced_boundaries(spliced: ZirModule, snapshots: [FuncBoundarySnapshot]) -> #ok(ZirModule)
+  | #err(DriverError) = splice.verify_spliced_boundaries(spliced, snapshots);
+
+/// Snapshots [before] boundaries for [fids] and validates [spliced] against them.
+///
+/// ## Params
+/// - [before]: Pre-splice `ZirModule`.
+/// - [spliced]: Post-splice `ZirModule`.
+/// - [fids]: Replaced `FuncId`s.
+///
+/// ## Returns
+/// `#ok(verified_module)` or `#err(DriverError)`.
+splice_and_verify_boundaries(before: ZirModule, spliced: ZirModule, fids: [FuncId]) -> #ok(ZirModule)
+  | #err(DriverError) = splice.splice_and_verify_boundaries(before, spliced, fids);

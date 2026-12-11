@@ -88,6 +88,20 @@ struct RpcWireFrame {
   payload: [int],
 }
 
+/// Appends all bytes of [src] onto [dst] in `O(src.len)` via a push loop.
+///
+/// ## Params
+/// - [dst]: Destination byte buffer.
+/// - [src]: Source byte array to append.
+///
+/// ## Returns
+/// Extended byte buffer.
+local push_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = acc.push(get_int(src, i, 0));
+}.acc;
+
 /// Computes the 32-byte trailing BLAKE3-256 checksum over frame body bytes (`dom_rpc_frame_wire`).
 local compute_frame_checksum(body: [int]) -> [int] = hasher_with_domain(dom_rpc_frame_wire()).write_bytes(
   body,
@@ -108,15 +122,15 @@ encode_wire_frame(frame: RpcWireFrame) -> #ok([int]) | #err(RpcSplitError) {
     if route_bytes.len > 65535 || frame.payload.len > max_rpc_wire_frame_bytes() {
       #err(#rpcFrameMalformed("wire frame route_id or payload exceeds protocol length limit"))
     } else {
-      body = [90, 82, 80, 67, rpc_wire_version(), rpc_frame_kind_tag(frame.kind)]
-        .concat(uint_to_be_bytes(route_bytes.len, 2))
-        .concat(uint_to_be_bytes(frame.payload.len, 4))
-        .concat(uint_to_be_bytes(frame.nonce, 8))
-        .concat(frame.schema_digest.digest.as_bytes)
-        .concat(route_bytes)
-        .concat(frame.payload);
+      b0: [int] = [90, 82, 80, 67, rpc_wire_version(), rpc_frame_kind_tag(frame.kind)];
+      b1 = push_bytes(b0, uint_to_be_bytes(route_bytes.len, 2));
+      b2 = push_bytes(b1, uint_to_be_bytes(frame.payload.len, 4));
+      b3 = push_bytes(b2, uint_to_be_bytes(frame.nonce, 8));
+      b4 = push_bytes(b3, frame.schema_digest.digest.as_bytes);
+      b5 = push_bytes(b4, route_bytes);
+      body = push_bytes(b5, frame.payload);
       checksum = compute_frame_checksum(body);
-      #ok(body.concat(checksum))
+      #ok(push_bytes(body, checksum))
     }
   }
 }

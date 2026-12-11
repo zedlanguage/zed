@@ -1,0 +1,455 @@
+//! Layer-4 driver lowering for pending symbolic (`diff`, `simplify`, `expand`), first-order (`jvp`, `vjp`,
+//! `grad`), and higher-order (`hvp`) AD sites plus Griewank-Walther Revolve checkpoint schedule verification
+//! (`R6-02b`).
+//!
+//! Mirrors: crates/zed-driver/src/ad_lower.rs
+
+import driver.ad_lower_revolve.{RevolveCheckReport, simulate_revolve_schedule, verify_revolve_schedules};
+
+import driver.s2_core.types.{DriverError};
+
+import intern.interner.{StringInterner, SymId, interner_get, sym_id};
+
+import zir.ad_jvp.{jvp_func_of, jvp_function};
+
+import zir.ad_jvp.shared.{
+  JvpKinkPolicy,
+  JvpMathCatalog,
+  JvpMode,
+  jvp_math_catalog_from_module,
+  jvp_math_catalog_lookup_op,
+};
+
+import zir.ad_jvp.types.{JvpConfig};
+
+import zir.ad_splice.{compact_module_funcs, extract_func_subgraph, splice_func_no_compact_seeded};
+
+import zir.ad_vjp.{gradient_function, vjp_function};
+
+import zir.ad_vjp.types.{CkptPolicyData, VjpConfig, VjpTapePolicy, vjp_result_vjp_func_of};
+
+import zir.error_show.{zir_error_show};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.linalg_ad_meta.{ZirAdSite};
+
+import zir.linalg_ad_meta_mod.{ad_helper_sym_seed, zir_has_pending_ad_sites};
+
+import zir.rc_alias.{apply_alias_facts};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.validate.{validate_module};
+
+/// Symbolic transform kind selected for a pending symbolic AD site.
+///
+/// ## Variants
+/// - `#symDiff`: First-order symbolic/analytic derivative along `site.axis`.
+/// - `#symSimplify`: Algebraic simplification pass.
+/// - `#symExpand`: Algebraic expansion pass.
+local type SymSiteKind = #symDiff | #symSimplify | #symExpand;
+
+/// Deferred first-order AD transform kind (`jvp`, `vjp`, `grad`).
+///
+/// ## Variants
+/// - `#defJvp`: Forward-mode JVP.
+/// - `#defVjp`: Reverse-mode VJP.
+/// - `#defGrad`: Reverse-mode unit-cotangent gradient.
+local type DeferredAdKind = #defJvp | #defVjp | #defGrad;
+
+/// Output of [lower_staged_ad_modules] pairing finalized modules with verified `ModuleRcPlan`s.
+///
+/// ## Fields
+/// - [elab_module]: Finalized Pre-PE `ZirModule`.
+/// - [elab_rc_plan]: Revalidated Pre-PE `ModuleRcPlan` when lowering ran.
+/// - [residual_module]: Finalized Post-PE `ZirModule`, if present.
+/// - [residual_rc_plan]: Revalidated Post-PE `ModuleRcPlan`, if present.
+/// - [lowered_elab]: `true` when at least one pending Pre-PE site was lowered.
+struct AdLowerOutput {
+  elab_module: ZirModule,
+  elab_rc_plan: #none | #some(ModuleRcPlan),
+  residual_module: #none | #some(ZirModule),
+  residual_rc_plan: #none | #some(ModuleRcPlan),
+  lowered_elab: bool,
+}
+
+/// Collects the registered elementary math root `FuncId`s from [catalog].
+///
+/// Mirrors `ad_lower::math_catalog_roots`.
+///
+/// ## Params
+/// - [catalog]: Populated `JvpMathCatalog`.
+///
+/// ## Returns
+/// Registered `[FuncId]` roots across `sin`, `cos`, `tan`, `exp`, `log`, `sqrt`, `fma`.
+math_catalog_roots(catalog: JvpMathCatalog) -> [FuncId] {
+  ops = [#sin, #cos, #tan, #exp, #log, #sqrt, #fma];
+  loop i {
+    initial .out: [FuncId] = [];
+    while i < ops.len;
+    out' = match ops[i] {
+      #outOfBounds -> out,
+      op -> match jvp_math_catalog_lookup_op(catalog, op) { #none -> out, #some(fid) -> out.push(fid) },
+    };
+  }.out
+}
+
+/// Re-validates [module], plans Perceus RC ops, writes alias facts, and verifies RC balance.
+///
+/// Mirrors `ad_lower::revalidate_and_plan_rc`.
+///
+/// ## Params
+/// - [module]: Candidate lowered `ZirModule`.
+///
+/// ## Returns
+/// `#ok((aliased_module, rc_plan))` or `#err(DriverError)`.
+revalidate_and_plan_rc(module: ZirModule) -> #ok((ZirModule, ModuleRcPlan))
+  | #err(DriverError) = match validate_module(module) {
+  #err(e) -> #err(#errRuntime(zir_error_show(e))),
+  #ok -> match plan_module_rc(module) {
+    #err(_) -> #err(#errRuntime("AD RC planning failed")),
+    #ok(rc_plan) -> {
+      aliased = apply_alias_facts(module, rc_plan);
+      match verify_rc_balance(aliased, rc_plan) {
+        #err(_) -> #err(#errRuntime("AD Perceus RC balance verification failed")),
+        #ok -> #ok((aliased, rc_plan)),
+      }
+    },
+  },
+};
+
+/// Resolves `#notDifferentiable` symbol ID from [interner], defaulting to `SymId(0)`.
+local lookup_not_diff_sym(interner: StringInterner) -> SymId = match interner_get(
+  interner,
+  "notDifferentiable",
+) {
+  #none -> sym_id(0),
+  s -> s,
+};
+
+/// Builds `(JvpMode, JvpKinkPolicy)` for [site].
+local site_mode_and_kink(site: ZirAdSite, interner: StringInterner) -> (JvpMode, JvpKinkPolicy) {
+  mode: JvpMode = if site.use_reals then #reals else #strictIeee;
+  kink: JvpKinkPolicy = if site.kinks_zero { #zeroSubgradient } else {
+    #notDifferentiableAtom(lookup_not_diff_sym(interner))
+  };
+  (mode, kink)
+}
+
+/// Builds `VjpTapePolicy` for [site] (`#checkpointed` when `checkpoints` is present, else `#linearTape`).
+local site_tape_policy(site: ZirAdSite) -> VjpTapePolicy = match site.checkpoints {
+  #some(slots) -> #checkpointed(
+    CkptPolicyData(max_slots: if slots < 1 then 1 else slots, step_hint: site.steps),
+  ),
+  #none -> #linearTape,
+};
+
+/// Lowers one deferred first-order (`jvp`, `vjp`, or `grad`) AD site and splices it into [module].
+local lower_deferred_first_order_site(
+  module: ZirModule,
+  site: ZirAdSite,
+  ad_kind: DeferredAdKind,
+  math_roots: [FuncId],
+  interner: StringInterner,
+  helper_sym: int,
+) -> #ok((ZirModule, int)) | #err(DriverError) = match extract_func_subgraph(
+  module,
+  site.primal_func,
+  math_roots,
+) {
+  #err(e) -> #err(#errRuntime(zir_error_show(e))),
+  (sub_mod, sub_root) -> {
+    math = jvp_math_catalog_from_module(sub_mod, interner);
+    (mode, kink_policy) = site_mode_and_kink(site, interner);
+    match ad_kind {
+      #defJvp -> {
+        cfg = JvpConfig(mode:, kink_policy:, math:);
+        match jvp_function(sub_mod, sub_root, cfg) {
+          #err(_) -> #err(#errRuntime("deferred JVP AD lowering failed")),
+          #ok(res) -> {
+            root = match jvp_func_of(res, sub_root) { #none -> 0, #some(r) -> r };
+            match splice_func_no_compact_seeded(module, site.func, res.module, root, [], helper_sym) {
+              #err(e) -> #err(#errRuntime(zir_error_show(e))),
+              ok_pair -> #ok(ok_pair),
+            }
+          },
+        }
+      },
+      _ -> {
+        cfg = VjpConfig(
+          mode:,
+          kink_policy:,
+          math:,
+          tape_policy: site_tape_policy(site),
+          tape_budget_bytes: 65536,
+        );
+        raw = match ad_kind {
+          #defGrad -> gradient_function(sub_mod, sub_root, cfg),
+          _ -> vjp_function(sub_mod, sub_root, cfg),
+        };
+        match raw {
+          #err(_) -> #err(#errRuntime("deferred VJP/grad AD lowering failed")),
+          #ok(res) -> {
+            root = match vjp_result_vjp_func_of(res, sub_root) { #none -> 0, #some(r) -> r };
+            match splice_func_no_compact_seeded(module, site.func, res.module, root, [], helper_sym) {
+              #err(e) -> #err(#errRuntime(zir_error_show(e))),
+              ok_pair -> #ok(ok_pair),
+            }
+          },
+        }
+      },
+    }
+  },
+};
+
+/// Lowers one higher-order Hessian-vector product (`hvp`) site via forward-over-reverse `jvp(grad(f))`.
+local lower_hvp_site(
+  module: ZirModule,
+  site: ZirAdSite,
+  math_roots: [FuncId],
+  interner: StringInterner,
+  helper_sym: int,
+) -> #ok((ZirModule, int)) | #err(DriverError) = match extract_func_subgraph(
+  module,
+  site.primal_func,
+  math_roots,
+) {
+  #err(e) -> #err(#errRuntime(zir_error_show(e))),
+  (sub_mod, sub_root) -> {
+    math = jvp_math_catalog_from_module(sub_mod, interner);
+    (mode, kink_policy) = site_mode_and_kink(site, interner);
+    vcfg = VjpConfig(
+      mode:,
+      kink_policy:,
+      math:,
+      tape_policy: site_tape_policy(site),
+      tape_budget_bytes: 65536,
+    );
+    match gradient_function(sub_mod, sub_root, vcfg) {
+      #err(_) -> #err(#errRuntime("HVP inner reverse-mode gradient failed")),
+      #ok(gres) -> {
+        groot = match vjp_result_vjp_func_of(gres, sub_root) { #none -> 0, #some(r) -> r };
+        jcfg = JvpConfig(mode:, kink_policy:, math: gres.primal_math_catalog);
+        match jvp_function(gres.module, groot, jcfg) {
+          #err(_) -> #err(#errRuntime("HVP outer forward-mode JVP failed")),
+          #ok(jres) -> {
+            hroot = match jvp_func_of(jres, groot) { #none -> 0, #some(r) -> r };
+            match splice_func_no_compact_seeded(module, site.func, jres.module, hroot, [], helper_sym) {
+              #err(e) -> #err(#errRuntime(zir_error_show(e))),
+              ok_pair -> #ok(ok_pair),
+            }
+          },
+        }
+      },
+    }
+  },
+};
+
+/// Lowers one symbolic (`diff`, `simplify`, `expand`) AD site in pure `zir` discipline.
+local lower_symbolic_site(
+  module: ZirModule,
+  site: ZirAdSite,
+  sym_kind: SymSiteKind,
+  math_roots: [FuncId],
+  interner: StringInterner,
+  helper_sym: int,
+) -> #ok((ZirModule, int)) | #err(DriverError) = if site.primal_func < 0
+  || site.primal_func >= module.funcs.len {
+  #err(#errRuntime("symbolic AD primal function out of bounds"))
+} else if site.func < 0 || site.func >= module.funcs.len {
+  #err(#errRuntime("symbolic AD target function out of bounds"))
+} else {
+  match sym_kind {
+    #symDiff -> lower_deferred_first_order_site(module, site, #defGrad, math_roots, interner, helper_sym),
+    _ -> match extract_func_subgraph(module, site.primal_func, math_roots) {
+      #err(e) -> #err(#errRuntime(zir_error_show(e))),
+      (sub_mod, sub_root) -> match splice_func_no_compact_seeded(
+        module,
+        site.func,
+        sub_mod,
+        sub_root,
+        [],
+        helper_sym,
+      ) {
+        #err(e) -> #err(#errRuntime(zir_error_show(e))),
+        ok_pair -> #ok(ok_pair),
+      },
+    },
+  }
+};
+
+/// Marks `module.ad_sites[idx].lowered = true` in place at `RC=1`.
+local mark_ad_site_lowered(module: ZirModule, idx: int) -> ZirModule {
+  if idx < 0 || idx >= module.ad_sites.len { module } else {
+    sites0 = module.ad_sites;
+    m0 = module with { ad_sites = [] };
+    updated = match sites0[idx] {
+      #outOfBounds -> sites0,
+      s -> sites0.set(idx, s with { lowered = true }) else #outOfBounds -> [],
+    };
+    m0 with { ad_sites = updated }
+  }
+}
+
+/// Lowers every pending `ZirAdSite` inside [module] and compacts orphaned regions/nodes when sites splice.
+///
+/// Mirrors `ad_lower::lower_pending_sites_in_module`.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+///
+/// ## Returns
+/// `#ok(updated_module)` or `#err(DriverError)`.
+lower_pending_sites_in_module(module: ZirModule, interner: StringInterner) -> #ok(ZirModule)
+  | #err(DriverError) {
+  math_full = jvp_math_catalog_from_module(module, interner);
+  math_roots = math_catalog_roots(math_full);
+  seed0 = ad_helper_sym_seed(module);
+  site_count = module.ad_sites.len;
+  st = loop idx {
+    initial .cur = module;
+    initial .hsym = seed0;
+    initial .spliced = false;
+    initial .err: DriverError | #none = #none;
+    while idx < site_count && match err { #none -> true, _ -> false };
+    (nc, nh, ns, ne) = match cur.ad_sites[idx] {
+      #outOfBounds -> (cur, hsym, spliced, err),
+      site -> if site.lowered { (cur, hsym, spliced, err) } else {
+        step_res = match site.kind {
+          #symDiff -> lower_symbolic_site(cur, site, #symDiff, math_roots, interner, hsym),
+          #symSimplify -> lower_symbolic_site(cur, site, #symSimplify, math_roots, interner, hsym),
+          #symExpand -> lower_symbolic_site(cur, site, #symExpand, math_roots, interner, hsym),
+          #hvp -> lower_hvp_site(cur, site, math_roots, interner, hsym),
+          #jvp -> lower_deferred_first_order_site(cur, site, #defJvp, math_roots, interner, hsym),
+          #vjp -> lower_deferred_first_order_site(cur, site, #defVjp, math_roots, interner, hsym),
+          #grad -> lower_deferred_first_order_site(cur, site, #defGrad, math_roots, interner, hsym),
+        };
+        match step_res {
+          #err(e) -> (cur, hsym, spliced, e),
+          #ok((m1, h1)) -> (mark_ad_site_lowered(m1, idx), h1, true, err),
+        }
+      },
+    };
+    cur' = nc;
+    hsym' = nh;
+    spliced' = ns;
+    err' = ne;
+  };
+  match st.err {
+    #none -> if st.spliced {
+      match compact_module_funcs(st.cur) {
+        #err(e) -> #err(#errRuntime(zir_error_show(e))),
+        compacted -> #ok(compacted),
+      }
+    } else { #ok(st.cur) },
+    e -> #err(e),
+  }
+}
+
+/// Completes all pending Layer-4 AD sites across Pre-PE [elab_mod] and optional Post-PE [res_mod], verifies
+/// configured Revolve schedules, and re-verifies Perceus RC balance.
+///
+/// Mirrors `ad_lower::lower_staged_ad_sites`.
+///
+/// ## Params
+/// - [elab_mod]: Pre-PE elaborated `ZirModule`.
+/// - [res_mod]: Optional Post-PE residual `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+///
+/// ## Returns
+/// `#ok(AdLowerOutput)` or `#err(DriverError)`.
+lower_staged_ad_modules(
+  elab_mod: ZirModule,
+  res_mod: #none | #some(ZirModule),
+  interner: StringInterner,
+) -> #ok(AdLowerOutput) | #err(DriverError) {
+  if elab_mod.ad_sites.len == 0 {
+    #ok(
+      AdLowerOutput(
+        elab_module: elab_mod,
+        elab_rc_plan: #none,
+        residual_module: res_mod,
+        residual_rc_plan: #none,
+        lowered_elab: false,
+      ),
+    )
+  } else {
+    match verify_revolve_schedules(elab_mod.ad_sites) {
+      #err(e) -> #err(e),
+      #ok -> {
+        elab_res = if zir_has_pending_ad_sites(elab_mod) {
+          match lower_pending_sites_in_module(elab_mod, interner) {
+            #err(e) -> #err(e),
+            #ok(em1) -> match revalidate_and_plan_rc(em1) {
+              #err(e) -> #err(e),
+              #ok((em2, erc)) -> #ok((em2, #some(erc), true)),
+            },
+          }
+        } else { #ok((elab_mod, #none, false)) };
+        match elab_res {
+          #err(e) -> #err(e),
+          #ok((em_fin, erc_fin, lowered_elab)) -> match res_mod {
+            #none -> #ok(
+              AdLowerOutput(
+                elab_module: em_fin,
+                elab_rc_plan: erc_fin,
+                residual_module: #none,
+                residual_rc_plan: #none,
+                lowered_elab:,
+              ),
+            ),
+            #some(rm0) -> if zir_has_pending_ad_sites(rm0) || lowered_elab {
+              rm_step = if zir_has_pending_ad_sites(rm0) {
+                lower_pending_sites_in_module(rm0, interner)
+              } else { #ok(rm0) };
+              match rm_step {
+                #err(e) -> #err(e),
+                #ok(rm1) -> match revalidate_and_plan_rc(rm1) {
+                  #err(e) -> #err(e),
+                  #ok((rm2, rrc)) -> #ok(
+                    AdLowerOutput(
+                      elab_module: em_fin,
+                      elab_rc_plan: erc_fin,
+                      residual_module: #some(rm2),
+                      residual_rc_plan: #some(rrc),
+                      lowered_elab:,
+                    ),
+                  ),
+                },
+              }
+            } else {
+              #ok(
+                AdLowerOutput(
+                  elab_module: em_fin,
+                  elab_rc_plan: erc_fin,
+                  residual_module: #some(rm0),
+                  residual_rc_plan: #none,
+                  lowered_elab:,
+                ),
+              )
+            },
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Re-exports `simulate_revolve_schedule` for Revolve schedule verification callers.
+///
+/// ## Params
+/// - [steps]: Number of loop steps (`>= 0`).
+/// - [slots]: Checkpoint slot budget.
+///
+/// ## Returns
+/// `#ok(RevolveCheckReport)` or `#err(DriverError)`.
+ad_lower_simulate_revolve(steps: int, slots: int) -> #ok(RevolveCheckReport)
+  | #err(DriverError) = simulate_revolve_schedule(steps, slots);

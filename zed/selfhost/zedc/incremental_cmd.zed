@@ -1,0 +1,284 @@
+//! Pure `zedc check --incremental` dirty-cone session wiring and fail-closed `TraceOrderCert` verification.
+//!
+//! Mirrors: crates/zedc/src/incremental_cmd.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec};
+
+import intern.interner.{interner_new};
+
+import span.types.{file_id_new};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.parser.{parse_module_with_mode};
+
+/// Early-cutoff digest granularity for incremental workspace checking.
+///
+/// Mirrors `zed_driver::CutoffGranularity`.
+///
+/// ## Variants
+/// - `#exportAddress`: Cut off propagation when a unit's exported interface digest is unchanged.
+/// - `#bodyDigest`: Cut off propagation only when full body digests match.
+/// - `#fullUnit`: Re-evaluate whenever raw unit bytes change.
+type CutoffGranularity = #exportAddress | #bodyDigest | #fullUnit;
+
+/// Storage teardown policy for the incremental memo arena.
+///
+/// Mirrors `zed_driver::ArenaPolicy`.
+///
+/// ## Variants
+/// - `#standard`: Normal arena deallocation.
+/// - `#cryptoWipeOnDrop`: Zeroize memo storage upon session close.
+type ArenaPolicy = #standard | #cryptoWipeOnDrop;
+
+/// Configuration for a pure incremental workspace checking session.
+///
+/// Mirrors `zed_driver::IncrementalSessionConfig`.
+///
+/// ## Fields
+/// - [syntax_mode]: Surface `SyntaxMode` (`#legacy` or `#dotAssign`).
+/// - [cutoff]: Early-cutoff [CutoffGranularity].
+/// - [max_memo_entries]: Optional cap on memoized entries (`#none` = unbounded).
+/// - [arena_policy]: Memo [ArenaPolicy].
+struct IncrementalSessionConfig {
+  syntax_mode: SyntaxMode,
+  cutoff: CutoffGranularity,
+  max_memo_entries: int | #none,
+  arena_policy: ArenaPolicy,
+}
+
+/// Returns the default [IncrementalSessionConfig] for [syntax_mode].
+///
+/// Mirrors `IncrementalSessionConfig::default` with overridden `syntax_mode`.
+///
+/// ## Params
+/// - [syntax_mode]: Active surface `SyntaxMode`.
+///
+/// ## Returns
+/// Default [IncrementalSessionConfig].
+incremental_session_config_default(syntax_mode: SyntaxMode) -> IncrementalSessionConfig {
+  IncrementalSessionConfig(
+    syntax_mode:,
+    cutoff: #exportAddress,
+    max_memo_entries: #none,
+    arena_policy: #standard,
+  )
+}
+
+/// Summary of one committed incremental dirty-cone evaluation wave.
+///
+/// Mirrors `zed_driver::IncrementalWaveSummary`.
+///
+/// ## Fields
+/// - [epoch]: Monotonic wave epoch committed.
+/// - [dirty_cone_size]: Number of graph nodes entering the dirty cone.
+/// - [evaluated_units]: Unit names evaluated in ascending `(VersionRank, ConeNodeId)` order.
+/// - [cutoff_units]: Unit names stopped by early-cutoff digest match.
+/// - [calm_barriers_fired]: Entry/sink CALM barrier unit names fired in this wave.
+/// - [total_syntax_errors]: Incremental workspace-wide syntax error count.
+struct IncrementalWaveSummary {
+  epoch: int,
+  dirty_cone_size: int,
+  evaluated_units: [Utf8String],
+  cutoff_units: [Utf8String],
+  calm_barriers_fired: [Utf8String],
+  total_syntax_errors: int,
+}
+
+/// Pure multi-unit incremental session tracking topological `VersionRank` invariants.
+///
+/// Mirrors `zed_driver::IncrementalWorkspaceSession`.
+///
+/// ## Fields
+/// - [config]: Active [IncrementalSessionConfig].
+/// - [unit_names]: Ordered workspace unit names.
+/// - [ranks]: Per-unit topological `VersionRank` values (`ranks.len == unit_names.len`).
+/// - [edges]: Directed dependency edges `(from_idx, to_idx)` where `ranks[from] < ranks[to]`.
+/// - [epoch]: Current wave epoch.
+/// - [closed]: `true` after [incremental_session_close] releases all units.
+struct IncrementalWorkspaceSession {
+  config: IncrementalSessionConfig,
+  unit_names: [Utf8String],
+  ranks: [int],
+  edges: [(int, int)],
+  epoch: int,
+  closed: bool,
+}
+
+/// Enforces that the incremental dirty-cone graph passed `VersionRank` topological consistency.
+///
+/// Mirrors `incremental_cmd::ensure_rank_consistent` byte-for-byte.
+///
+/// ## Params
+/// - [ok]: `true` when every edge satisfies `rank(from) < rank(to)`.
+/// - [file]: Workspace entry file path label.
+///
+/// ## Returns
+/// `#ok` when consistent, else `#err(message)`.
+ensure_rank_consistent(ok: bool, file: Utf8String) -> #ok | #err(Utf8String) = if ok { #ok } else {
+  #err("incremental dirty-cone graph for `" ++ file ++ "` failed VersionRank consistency check")
+};
+
+/// Verifies `VersionRank` monotonicity (`ranks[u] < ranks[v]`) across all dependency edges of [session].
+///
+/// Mirrors `IncrementalWorkspaceSession::verify_rank_consistency`.
+///
+/// ## Params
+/// - [session]: Active [IncrementalWorkspaceSession].
+///
+/// ## Returns
+/// `true` iff every edge is in bounds and strictly ascending in rank.
+incremental_session_verify_rank_consistency(session: IncrementalWorkspaceSession) -> bool {
+  n = session.ranks.len;
+  if n != session.unit_names.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < session.edges.len && ok;
+      edge = session.edges[i] else #outOfBounds -> (-1, -1);
+      (u, v) = edge;
+      if u < 0 || u >= n || v < 0 || v >= n {
+        ok' = false;
+      } else {
+        ru = session.ranks[u] else #outOfBounds -> 0;
+        rv = session.ranks[v] else #outOfBounds -> 0;
+        if ru >= rv {
+          ok' = false;
+        };
+      };
+    }.ok
+  }
+}
+
+/// Returns the number of tracked workspace units in [session].
+///
+/// Mirrors `IncrementalWorkspaceSession::unit_count`.
+///
+/// ## Params
+/// - [session]: Active [IncrementalWorkspaceSession].
+///
+/// ## Returns
+/// Unit count (`session.unit_names.len`).
+incremental_session_unit_count(session: IncrementalWorkspaceSession) -> int = session.unit_names.len;
+
+/// Closes [session] and releases all memoized unit handles.
+///
+/// Mirrors `IncrementalWorkspaceSession::close`.
+///
+/// ## Params
+/// - [session]: Active [IncrementalWorkspaceSession].
+///
+/// ## Returns
+/// `#ok((closed_session, released_count))` or `#err(reason)`.
+incremental_session_close(session: IncrementalWorkspaceSession) -> #ok((IncrementalWorkspaceSession, int))
+  | #err(Utf8String) {
+  released = if session.closed then 0 else session.unit_names.len;
+  #ok((session with { closed = true }, released))
+}
+
+/// Finalizes incremental validation by checking rank consistency, optional `TraceOrderCert` validity, and
+/// session release, returning the canonical summary fragment.
+///
+/// Mirrors `incremental_cmd::finalize_incremental_check` byte-for-byte.
+///
+/// ## Params
+/// - [file]: Workspace entry file path label.
+/// - [has_compiled]: `true` when the workspace produced a compiled entry unit.
+/// - [trace_cert_ok]: `true` when `verify_compiled_trace_order` succeeded on the compiled unit.
+/// - [rank_ok]: Result of [incremental_session_verify_rank_consistency].
+/// - [session]: Active [IncrementalWorkspaceSession].
+/// - [wave]: Committed [IncrementalWaveSummary].
+///
+/// ## Returns
+/// `#ok(summary_fragment)` or `#err(reason)`.
+finalize_incremental_check(
+  file: Utf8String,
+  has_compiled: bool,
+  trace_cert_ok: bool,
+  rank_ok: bool,
+  session: IncrementalWorkspaceSession,
+  wave: IncrementalWaveSummary,
+) -> #ok(Utf8String) | #err(Utf8String) {
+  match ensure_rank_consistent(rank_ok, file) {
+    #err(e) -> #err(e),
+    #ok -> if has_compiled && !trace_cert_ok {
+      #err("missing or invalid TraceOrderCert for `" ++ file ++ "`")
+    } else {
+      unit_count = incremental_session_unit_count(session);
+      eval_count = wave.evaluated_units.len;
+      match incremental_session_close(session) {
+        #err(e) -> #err(e),
+        #ok(pair) -> {
+          (_closed, released) = pair;
+          #ok(
+            "dirty_cone_units="
+              ++ diag_int_dec(unit_count)
+              ++ ", evaluated="
+              ++ diag_int_dec(eval_count)
+              ++ ", rank_consistent=true, epoch="
+              ++ diag_int_dec(wave.epoch)
+              ++ ", released="
+              ++ diag_int_dec(released),
+          )
+        },
+      }
+    },
+  }
+}
+
+/// Runs pure `DirtyConeEngine` incremental workspace validation and `TraceOrderCert` verification over an
+/// ordered unit table [units], returning the concise summary fragment.
+///
+/// Mirrors `incremental_cmd::run_incremental_check`.
+///
+/// ## Params
+/// - [file]: Workspace entry file path label.
+/// - [syntax_mode]: Active surface `SyntaxMode`.
+/// - [units]: Ordered `(unit_name, source_text)` pairs for the workspace.
+/// - [has_compiled]: `true` when the workspace has a compiled entry unit.
+/// - [trace_cert_ok]: `true` when `TraceOrderCert` verification succeeded.
+///
+/// ## Returns
+/// `#ok(summary_fragment)` or `#err(reason)`.
+run_incremental_check_pure(
+  file: Utf8String,
+  syntax_mode: SyntaxMode,
+  units: [(Utf8String, Utf8String)],
+  has_compiled: bool,
+  trace_cert_ok: bool,
+) -> #ok(Utf8String) | #err(Utf8String) {
+  if units.len == 0 { #err("failed to load incremental workspace `" ++ file ++ "`") } else {
+    st = loop i {
+      initial .names: [Utf8String] = [];
+      initial .ranks: [int] = [];
+      initial .edges: [(int, int)] = [];
+      initial .syn_errs = 0;
+      while i < units.len;
+      pair = units[i] else #outOfBounds -> ("", "");
+      (uname, src) = pair;
+      (_it, parsed) = parse_module_with_mode(file_id_new(i), src, interner_new(), syntax_mode);
+      names' = names.push(uname);
+      ranks' = ranks.push(i);
+      edges' = if i > 0 then edges.push((i - 1, i)) else edges;
+      syn_errs' = syn_errs + parsed.errors.len;
+    };
+    cfg = incremental_session_config_default(syntax_mode);
+    session = IncrementalWorkspaceSession(
+      config: cfg,
+      unit_names: st.names,
+      ranks: st.ranks,
+      edges: st.edges,
+      epoch: 1,
+      closed: false,
+    );
+    wave = IncrementalWaveSummary(
+      epoch: 1,
+      dirty_cone_size: st.names.len,
+      evaluated_units: st.names,
+      cutoff_units: [],
+      calm_barriers_fired: [file],
+      total_syntax_errors: st.syn_errs,
+    );
+    rank_ok = incremental_session_verify_rank_consistency(session);
+    finalize_incremental_check(file, has_compiled, trace_cert_ok, rank_ok, session, wave)
+  }
+}

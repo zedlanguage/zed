@@ -1,0 +1,381 @@
+//! Real MLIR/LLVM native differential oracle and machine-checked `--replay-only` self-proof verifier.
+//!
+//! Mirrors: crates/zed-driver/src/llvm_oracle.rs (`R9-02c/self-proofs`, `design/04-06`, `design/05-04`),
+//! composing tier parity, standalone `< 1 MB` / zero-compiler-symbol ELF hygiene auditing, type-directed MLIR
+//! surface canonicalization, and cold-cache `--replay-only` self-proof bundle verification.
+
+import driver.agent_elf.{ElfSymEntry, inspect_elf64};
+
+import driver.llvm_oracle.bundle.{
+  SelfProofBundle,
+  audit_self_proof_bundle,
+  build_module_farkas_witness,
+  build_self_proof_bundle,
+  verify_farkas_witness,
+};
+
+import driver.llvm_oracle.surface.{mlir_surface_to_canonical};
+
+import driver.llvm_oracle.types.{
+  LlvmOracleConfig,
+  LlvmOracleError,
+  compiler_symbol_denylist,
+  llvm_oracle_config_default,
+  llvm_oracle_error_display,
+};
+
+import driver.oracle.{OracleReport};
+
+import driver.s1_core.error.{driver_error_display};
+
+import driver.s2_core.text.{str_contains_substr, str_to_ascii_lower};
+
+import driver.s2_core.types.{SyntaxMode, max_standalone_aot_bytes};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import verify.cert.{LinearWitness};
+
+import verify.farkas.{FarkasConclusion};
+
+import verify.grade.{Grade};
+
+import verify.proof_replay.{replay_artifact_digest};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import zir.ir.{ZirModule};
+
+/// Complete audit report returned by `verify_llvm_differential_and_self_proof_pure`.
+///
+/// Mirrors all 18 fields of Rust `zed_driver::LlvmOracleReport`.
+///
+/// ## Fields
+/// - [tag]: Program tag audited by the oracle.
+/// - [syntax_mode]: Surface syntax mode compiled.
+/// - [kernel_canonical]: Canonical output from `zed-kernel`.
+/// - [jit_pre_pe_canonical]: Canonical output from Cranelift Pre-PE JIT.
+/// - [jit_post_pe_canonical]: Canonical output from Cranelift Post-PE JIT.
+/// - [cranelift_aot_canonical]: Canonical output from stripped Cranelift AOT ELF.
+/// - [mlir_llvm_surface]: Raw surface stdout emitted by the MLIR/LLVM native executable.
+/// - [mlir_llvm_canonical]: Type-directed canonical output converted from [mlir_llvm_surface].
+/// - [cranelift_aot_size_bytes]: Stripped Cranelift AOT ELF byte size (`< 1 MB`).
+/// - [mlir_llvm_size_bytes]: Stripped MLIR/LLVM native ELF byte size.
+/// - [mlir_text_bytes]: Emitted MLIR textual IR byte count.
+/// - [max_check_executions]: Maximum per-node checker execution count (`<= 1`).
+/// - [module_alpha_hash]: Verified `ResidualZir` alpha-invariant BLAKE3 digest.
+/// - [proof_artifact_digest]: Verified canonical BLAKE3 digest of `bundle.proof_artifact`.
+/// - [trace_order_grade]: Independent `TraceOrderCert` verification grade.
+/// - [replay_grade]: Minimum `--replay-only` verification grade across all bundled witnesses.
+/// - [verified_subjects]: Number of independently verified witness subjects in `bundle.proof_artifact`.
+/// - [bundle]: Machine-checked [SelfProofBundle] suitable for offline `--replay-only` auditing.
+struct LlvmOracleReport {
+  tag: Utf8String,
+  syntax_mode: SyntaxMode,
+  kernel_canonical: Utf8String,
+  jit_pre_pe_canonical: Utf8String,
+  jit_post_pe_canonical: Utf8String,
+  cranelift_aot_canonical: Utf8String,
+  mlir_llvm_surface: Utf8String,
+  mlir_llvm_canonical: Utf8String,
+  cranelift_aot_size_bytes: int,
+  mlir_llvm_size_bytes: int,
+  mlir_text_bytes: int,
+  max_check_executions: int,
+  module_alpha_hash: Digest,
+  proof_artifact_digest: Digest,
+  trace_order_grade: Grade,
+  replay_grade: Grade,
+  verified_subjects: int,
+  bundle: SelfProofBundle,
+}
+
+/// Checks bit-exact equality between two execution-tier canonical strings, failing closed.
+///
+/// ## Params
+/// - [tier]: Tier comparison label.
+/// - [expected]: Reference canonical output.
+/// - [actual]: Divergent candidate output.
+///
+/// ## Returns
+/// `#ok` or `#err(#backendDivergence(...))`.
+verify_tier_parity(tier: Utf8String, expected: Utf8String, actual: Utf8String) -> #ok
+  | #err(LlvmOracleError) = if expected == actual { #ok } else {
+  #err(#backendDivergence(tier, expected, actual))
+};
+
+/// Enforces the strict `< 1 MB` standalone AOT ELF size budget for [backend].
+///
+/// ## Params
+/// - [backend]: Backend label (e.g. `"cranelift-aot"` or `"mlir-llvm"`).
+/// - [size_bytes]: Measured binary byte length.
+///
+/// ## Returns
+/// `#ok` or `#err(#elfSizeExceeded(...))`.
+check_aot_size(backend: Utf8String, size_bytes: int) -> #ok | #err(LlvmOracleError) {
+  limit = max_standalone_aot_bytes();
+  if size_bytes >= limit { #err(#elfSizeExceeded(backend, size_bytes, limit)) } else { #ok }
+}
+
+/// Checks one ELF symbol name [sym] against the lowercase compiler-symbol denylist.
+///
+/// ## Params
+/// - [backend]: Backend label for error reporting.
+/// - [sym]: ELF symbol name to inspect.
+///
+/// ## Returns
+/// `#ok` or `#err(#compilerSymbolLeaked(...))`.
+check_symbol_hygiene(backend: Utf8String, sym: Utf8String) -> #ok | #err(LlvmOracleError) {
+  lower = str_to_ascii_lower(sym);
+  deny = compiler_symbol_denylist();
+  leaked = loop i {
+    initial .hit = false;
+    while i < deny.len && !hit;
+    bad = deny[i] else #outOfBounds -> "";
+    if bad.byte_len > 0 && str_contains_substr(lower, bad) {
+      hit' = true;
+    };
+  }.hit;
+  if leaked { #err(#compilerSymbolLeaked(backend, sym)) } else { #ok }
+}
+
+/// Audits [elf_bytes] for strict `< 1 MB` standalone size and zero leaked compiler symbols.
+///
+/// ## Params
+/// - [backend]: Backend label (e.g. `"mlir-llvm"`).
+/// - [elf_bytes]: Raw ELF64 image bytes (`0..=255`).
+/// - [size_bytes]: Measured byte size of the ELF image.
+///
+/// ## Returns
+/// `#ok` or `#err(LlvmOracleError)`.
+audit_elf_hygiene(backend: Utf8String, elf_bytes: [int], size_bytes: int) -> #ok
+  | #err(LlvmOracleError) = match check_aot_size(backend, size_bytes) {
+  #err(e) -> #err(e),
+  #ok -> match inspect_elf64(elf_bytes) {
+    #err(e) -> #err(#driver(#errRuntime(driver_error_display(e)))),
+    #ok(info) -> {
+      d_sym = ElfSymEntry(name: "", size: 0, sym_type: 0, section: "");
+      err1 = loop i {
+        initial .err: LlvmOracleError | #none = #none;
+        while i < info.defined.len && err is #none;
+        s = info.defined[i] else #outOfBounds -> d_sym;
+        err' = match check_symbol_hygiene(backend, s.name) { #ok -> err, #err(e) -> e };
+      }.err;
+      match err1 {
+        #none -> {
+          err2 = loop i {
+            initial .err: LlvmOracleError | #none = #none;
+            while i < info.undefined.len && err is #none;
+            nm = info.undefined[i] else #outOfBounds -> "";
+            err' = match check_symbol_hygiene(backend, nm) { #ok -> err, #err(e) -> e };
+          }.err;
+          match err2 { #none -> #ok, e -> #err(e) }
+        },
+        e -> #err(e),
+      }
+    },
+  },
+};
+
+/// Assembles a verified [LlvmOracleReport] after tier parity and `--replay-only` self-proof audit succeed.
+///
+/// ## Params
+/// - [tag]: Program tag.
+/// - [config]: Active [LlvmOracleConfig].
+/// - [rep]: Upstream 4-way [OracleReport].
+/// - [mlir_surface]: Raw MLIR stdout string.
+/// - [mlir_canonical]: Canonicalized MLIR output string.
+/// - [mlir_size]: MLIR ELF byte length.
+/// - [mlir_text_bytes]: MLIR textual IR byte length.
+/// - [bundle]: Audited [SelfProofBundle].
+/// - [audit]: `(trace_order_grade, replay_grade, verified_subjects)` tuple.
+///
+/// ## Returns
+/// Populated [LlvmOracleReport].
+local build_oracle_report(
+  tag: Utf8String,
+  config: LlvmOracleConfig,
+  rep: OracleReport,
+  mlir_surface: Utf8String,
+  mlir_canonical: Utf8String,
+  mlir_size: int,
+  mlir_text_bytes: int,
+  bundle: SelfProofBundle,
+  audit: (Grade, Grade, int),
+) -> LlvmOracleReport {
+  (trace_order_grade, replay_grade, verified_subjects) = audit;
+  LlvmOracleReport(
+    tag:,
+    syntax_mode: config.syntax_mode,
+    kernel_canonical: rep.kernel_canonical,
+    jit_pre_pe_canonical: rep.jit_pre_pe_canonical,
+    jit_post_pe_canonical: rep.jit_post_pe_canonical,
+    cranelift_aot_canonical: rep.aot_canonical,
+    mlir_llvm_surface: mlir_surface,
+    mlir_llvm_canonical: mlir_canonical,
+    cranelift_aot_size_bytes: rep.aot_size_bytes,
+    mlir_llvm_size_bytes: mlir_size,
+    mlir_text_bytes:,
+    max_check_executions: rep.max_check_executions,
+    module_alpha_hash: bundle.module_alpha_hash,
+    proof_artifact_digest: replay_artifact_digest(bundle.proof_artifact),
+    trace_order_grade:,
+    replay_grade:,
+    verified_subjects:,
+    bundle:,
+  )
+}
+
+/// Pure 5-tier differential oracle and cold-cache `--replay-only` self-proof auditor.
+///
+/// Verifies Cranelift AOT size, optional MLIR/LLVM ELF hygiene, type-directed MLIR surface canonicalization,
+/// bit-exact parity against `zed-kernel` and Cranelift AOT, and full `--replay-only` self-proof bundle
+/// verification without host filesystem or subprocess I/O.
+///
+/// ## Params
+/// - [tag]: Program tag audited by the oracle.
+/// - [config]: Active [LlvmOracleConfig].
+/// - [rep]: Upstream 4-way [OracleReport].
+/// - [pre_spec_module]: Pre-specialization ZIR module.
+/// - [residual_module]: Residual post-staging ZIR module.
+/// - [trace_cert]: Emitted `TraceOrderCert` bound to [residual_module].
+/// - [ret_ty]: Optional static entry return `TypeId`.
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Symbol interner.
+/// - [mlir_surface]: Raw stdout captured from the MLIR/LLVM native executable.
+/// - [mlir_elf_bytes]: Raw MLIR/LLVM ELF64 image bytes.
+/// - [mlir_text_bytes]: Byte length of lowered MLIR textual IR.
+///
+/// ## Returns
+/// `#ok(LlvmOracleReport)` or `#err(LlvmOracleError)`.
+verify_llvm_differential_and_self_proof_pure(
+  tag: Utf8String,
+  config: LlvmOracleConfig,
+  rep: OracleReport,
+  pre_spec_module: ZirModule,
+  residual_module: ZirModule,
+  trace_cert: TraceOrderCert,
+  ret_ty: TypeId | #none,
+  arena: TypeArena,
+  interner: StringInterner,
+  mlir_surface: Utf8String,
+  mlir_elf_bytes: [int],
+  mlir_text_bytes: int,
+) -> #ok(LlvmOracleReport) | #err(LlvmOracleError) {
+  match check_aot_size("cranelift-aot", rep.aot_size_bytes) {
+    #err(e) -> #err(e),
+    #ok -> {
+      mlir_size = mlir_elf_bytes.len;
+      hygiene = if config.verify_elf_hygiene {
+        audit_elf_hygiene("mlir-llvm", mlir_elf_bytes, mlir_size)
+      } else { #ok };
+      match hygiene {
+        #err(e) -> #err(e),
+        #ok -> match mlir_surface_to_canonical(mlir_surface, ret_ty, arena, interner) {
+          #err(e) -> #err(e),
+          #ok(mlir_canonical) -> match verify_tier_parity(
+            "mlir-llvm vs zed-kernel",
+            rep.kernel_canonical,
+            mlir_canonical,
+          ) {
+            #err(e) -> #err(e),
+            #ok -> match verify_tier_parity("mlir-llvm vs cranelift-aot", rep.aot_canonical, mlir_canonical) {
+              #err(e) -> #err(e),
+              #ok -> match build_self_proof_bundle(
+                pre_spec_module,
+                residual_module,
+                trace_cert,
+                interner,
+                tag,
+              ) {
+                #err(e) -> #err(e),
+                #ok(bundle) -> match audit_self_proof_bundle(
+                  residual_module,
+                  interner,
+                  bundle,
+                  config.require_proof_grade,
+                ) {
+                  #err(e) -> #err(e),
+                  #ok(audit) -> #ok(
+                    build_oracle_report(
+                      tag,
+                      config,
+                      rep,
+                      mlir_surface,
+                      mlir_canonical,
+                      mlir_size,
+                      mlir_text_bytes,
+                      bundle,
+                      audit,
+                    ),
+                  ),
+                },
+              },
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Forwarding facade returning the default [LlvmOracleConfig].
+///
+/// ## Returns
+/// Default [LlvmOracleConfig].
+llvm_oracle_default_config() -> LlvmOracleConfig = llvm_oracle_config_default();
+
+/// Forwarding facade formatting [err] as human-readable text.
+///
+/// ## Params
+/// - [err]: Oracle error.
+///
+/// ## Returns
+/// Formatted error message.
+llvm_oracle_format_error(err: LlvmOracleError) -> Utf8String = llvm_oracle_error_display(err);
+
+/// Forwarding facade returning the canonical lowercase compiler-symbol denylist.
+///
+/// ## Returns
+/// Disallowed lowercase symbol substrings.
+llvm_oracle_symbol_denylist() -> [Utf8String] = compiler_symbol_denylist();
+
+/// Forwarding facade constructing the module Farkas linear witness for [bound].
+///
+/// ## Params
+/// - [bound]: Integer upper bound.
+///
+/// ## Returns
+/// Canonical `LinearWitness`.
+llvm_oracle_build_farkas_witness(bound: int) -> LinearWitness = build_module_farkas_witness(bound);
+
+/// Forwarding facade verifying [witness] via `verify_farkas`.
+///
+/// ## Params
+/// - [witness]: Linear witness.
+///
+/// ## Returns
+/// `#ok(FarkasConclusion)` or `#err(LlvmOracleError)`.
+llvm_oracle_verify_farkas_witness(witness: LinearWitness) -> #ok(FarkasConclusion)
+  | #err(LlvmOracleError) = verify_farkas_witness(witness);
+
+/// Forwarding facade converting MLIR surface stdout [surface] into canonical wire format.
+///
+/// ## Params
+/// - [surface]: Raw MLIR stdout string.
+/// - [ret_ty]: Optional static return `TypeId`.
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#ok(Utf8String)` or `#err(LlvmOracleError)`.
+llvm_oracle_surface_to_canonical(
+  surface: Utf8String,
+  ret_ty: TypeId | #none,
+  arena: TypeArena,
+  interner: StringInterner,
+) -> #ok(Utf8String) | #err(LlvmOracleError) = mlir_surface_to_canonical(surface, ret_ty, arena, interner);

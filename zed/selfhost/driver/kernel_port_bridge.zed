@@ -1,0 +1,285 @@
+//! Safe `zed-kernel` `PortHost` bridge backed by `VirtualPortHost`, `RtStoreTable`, `RtPolicyTable`, and
+//! `LimitTracker` for 4-way differential parity (`R5-01a`).
+//!
+//! Mirrors: crates/zed-driver/src/kernel_port_bridge.rs
+
+import driver.kernel_port_bridge_ext.{dispatch_net_sync, dispatch_policy_sync, dispatch_store_sync};
+
+import driver.kernel_port_bridge_host.{
+  VirtualPortHost,
+  host_file_read_bytes,
+  host_file_write_bytes,
+  host_log_write,
+  host_monotonic_ns_unchecked,
+  virtual_host_new,
+};
+
+import driver.kernel_port_bridge_io.{dispatch_fs_clock_sync, dispatch_stdio_proc_sync};
+
+import driver.kernel_port_bridge_state.{
+  BridgeAtomTable,
+  KernelRtPortBridge,
+  bridge_admit,
+  limit_tracker_new,
+  limit_tracker_set_start_ns,
+  sync_atom_fail,
+};
+
+import driver.kernel_port_bridge_tables.{rt_policy_table_new, rt_store_table_new};
+
+import driver.manifest_caps.{MainLimits};
+
+import driver.s2_core.text.{str_to_byte_list};
+
+import driver.s2_core.types.{PortCaps};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import kernel.error.{BuiltinAtoms, KernelError, OptInterner, OptVal, opt_interner_none};
+
+import kernel.port.{
+  BufferedPush,
+  OptCommutes,
+  PortEntry,
+  PortTxMark,
+  memory_ports_new,
+  ports_add_log,
+  ports_add_output,
+  ports_commutes,
+  ports_is_log,
+  ports_lookup_with_interner,
+  ports_output_entries,
+  ports_read,
+};
+
+import kernel.port_tx.{ports_apply_committed, ports_begin_tx, ports_push, ports_rollback_tx, ports_take_tx};
+
+import kernel.value_types.{ValArena, ValId, val_atom, val_bytes, val_get, val_unit};
+
+import zir.arr.{get_int};
+
+/// Result of a fallible port operation on `KernelRtPortBridge` returning `(bridge, va, val)`.
+///
+/// ## Variants
+/// - [#ok]: Operation succeeded with updated `(bridge, va, val)`.
+/// - [#err]: Kernel-level port error (`KernelError`).
+type BridgeValRes = #ok(KernelRtPortBridge, ValArena, ValId) | #err(KernelError);
+
+/// Result of committing buffered pushes through `KernelRtPortBridge`.
+///
+/// ## Variants
+/// - [#ok]: Commit succeeded with updated `(bridge, va)`.
+/// - [#err]: Kernel-level port error (`KernelError`).
+type BridgeCommitRes = #ok(KernelRtPortBridge, ValArena) | #err(KernelError);
+
+/// Creates a `KernelRtPortBridge` backed by a custom `VirtualPortHost` and `MainLimits`, registering
+/// `stdout`, `stderr`, and `log` output ports into its `MemoryPorts`.
+kernel_port_bridge_with_host(
+  host: VirtualPortHost,
+  limits: MainLimits,
+  atoms: BridgeAtomTable,
+  interner: StringInterner,
+) -> (StringInterner, KernelRtPortBridge) {
+  (it1, out_sym) = interner_intern(interner, "stdout");
+  (it2, err_sym) = interner_intern(it1, "stderr");
+  (it3, log_sym) = interner_intern(it2, "log");
+  m0 = memory_ports_new();
+  m1 = ports_add_output(m0, out_sym, #none, false, 0);
+  m2 = ports_add_output(m1, err_sym, #none, false, 0);
+  m3 = ports_add_log(m2, log_sym);
+  tracker = limit_tracker_set_start_ns(limit_tracker_new(limits), host_monotonic_ns_unchecked(host));
+  br = KernelRtPortBridge(
+    mem: m3,
+    host:,
+    stores: rt_store_table_new(),
+    policies: rt_policy_table_new(),
+    limits: tracker,
+    atoms:,
+  );
+  (it3, br)
+}
+
+/// Creates a `KernelRtPortBridge` backed by a fresh `VirtualPortHost` configured with [caps] and [limits].
+kernel_port_bridge_new(
+  caps: PortCaps,
+  limits: MainLimits,
+  atoms: BridgeAtomTable,
+  interner: StringInterner,
+) -> (StringInterner, KernelRtPortBridge) = kernel_port_bridge_with_host(
+  virtual_host_new(caps),
+  limits,
+  atoms,
+  interner,
+);
+
+/// Returns all UTF-8 bytes pushed to [port_sym] (`stdout` or `stderr`) during kernel evaluation.
+bridge_collect_output_bytes(br: KernelRtPortBridge, va: ValArena, port_sym: SymId) -> [int] {
+  entries = ports_output_entries(br.mem, port_sym);
+  def_e = PortEntry(keypath: [], key: OptVal(valid: false, val: ValId(raw: 0)), value: ValId(raw: 0));
+  loop i {
+    initial .out: [int] = [];
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_e;
+    out' = match val_get(va, e.value) {
+      #str(s) -> {
+        bs = str_to_byte_list(s);
+        loop j {
+          initial .acc = out;
+          while j < bs.len;
+          acc' = acc.push(get_int(bs, j, 0));
+        }.acc
+      },
+      _ -> out,
+    };
+  }.out
+}
+
+/// Direct raw-byte file read helper (`readBytes`) enforcing `read_paths` capability and `MainLimits`.
+bridge_fs_read_bytes(br: KernelRtPortBridge, va: ValArena, path: Utf8String) -> (
+  KernelRtPortBridge,
+  ValArena,
+  ValId,
+) = match bridge_admit(br, va, br.host.caps.read_paths.len > 0) {
+  #err((b1, va1, av)) -> (b1, va1, av),
+  #ok((b1, va1)) -> match host_file_read_bytes(b1.host, path) {
+    #err(e) -> {
+      (va2, av) = match sync_atom_fail(b1, va1, e) {
+        #syncHandled(_, va_f, v_f) -> (va_f, v_f),
+        #syncUnhandled -> val_atom(va1, b1.atoms.io_error),
+      };
+      (b1, va2, av)
+    },
+    #ok(bs) -> {
+      (va2, bv) = val_bytes(va1, bs);
+      (b1, va2, bv)
+    },
+  },
+};
+
+/// Direct raw-byte file write helper (`writeBytes`) enforcing `write_paths` capability and `MainLimits`.
+bridge_fs_write_bytes(br: KernelRtPortBridge, va: ValArena, path: Utf8String, data: [int]) -> (
+  KernelRtPortBridge,
+  ValArena,
+  ValId,
+) = match bridge_admit(br, va, br.host.caps.write_paths.len > 0) {
+  #err((b1, va1, av)) -> (b1, va1, av),
+  #ok((b1, va1)) -> match host_file_write_bytes(b1.host, path, data) {
+    #err(e) -> {
+      (va2, av) = match sync_atom_fail(b1, va1, e) {
+        #syncHandled(_, va_f, v_f) -> (va_f, v_f),
+        #syncUnhandled -> val_atom(va1, b1.atoms.io_error),
+      };
+      (b1, va2, av)
+    },
+    #ok(h1) -> {
+      (va2, uv) = val_unit(va1);
+      (b1 with { host = h1 }, va2, uv)
+    },
+  },
+};
+
+/// Returns the declared commutation class of [port] (`PortHost::commutes`).
+bridge_commutes(br: KernelRtPortBridge, port: SymId) -> OptCommutes = ports_commutes(br.mem, port);
+
+/// Returns `true` iff [port] is the diagnostic `log` port (`PortHost::is_log`).
+bridge_is_log(br: KernelRtPortBridge, port: SymId) -> bool = ports_is_log(br.mem, port);
+
+/// Reads an input port through `br.mem` (`PortHost::read`).
+bridge_read(
+  br: KernelRtPortBridge,
+  va: ValArena,
+  port: SymId,
+  keypath: [ValId],
+) -> BridgeValRes = match ports_read(br.mem, va, port, keypath) {
+  #err(e) -> #err(e),
+  #ok(va1, m1, v) -> #ok(br with { mem = m1 }, va1, v),
+};
+
+/// Looks up [key] in a lookup or `#interchangeable` port (`PortHost::lookup`).
+bridge_lookup(
+  br: KernelRtPortBridge,
+  va: ValArena,
+  port: SymId,
+  key: ValId,
+  keypath: [ValId],
+  atoms: BuiltinAtoms,
+) -> BridgeValRes {
+  no_it: OptInterner = opt_interner_none();
+  match ports_lookup_with_interner(br.mem, va, port, key, keypath, atoms, no_it) {
+    #err(e) -> #err(e),
+    #ok(va1, m1, v) -> #ok(br with { mem = m1 }, va1, v),
+  }
+}
+
+/// Pushes `(key, value)` to output [port], mirroring `log` writes into `br.host` (`PortHost::push`).
+bridge_push(
+  br: KernelRtPortBridge,
+  va: ValArena,
+  port: SymId,
+  key: OptVal,
+  value: ValId,
+  keypath: [ValId],
+  atoms: BuiltinAtoms,
+) -> BridgeValRes {
+  h1 = if port.raw == br.atoms.log_port.raw && br.host.caps.log {
+    match val_get(va, value) {
+      #str(s) -> match host_log_write(br.host, s) { #ok(hn) -> hn, #err(_) -> br.host },
+      _ -> br.host,
+    }
+  } else { br.host };
+  match ports_push(br.mem, va, port, key, value, keypath, atoms) {
+    #err(e) -> #err(e),
+    #ok(va1, m1, v) -> #ok(br with { mem = m1, host = h1 }, va1, v),
+  }
+}
+
+/// Starts a rollback-capable port transaction (`PortHost::begin_tx`).
+bridge_begin_tx(br: KernelRtPortBridge) -> (KernelRtPortBridge, PortTxMark) {
+  (m1, mark) = ports_begin_tx(br.mem);
+  (br with { mem = m1 }, mark)
+}
+
+/// Discards buffered pushes back to [mark] (`PortHost::rollback_tx`).
+bridge_rollback_tx(br: KernelRtPortBridge, mark: PortTxMark) -> KernelRtPortBridge = br with {
+  mem = ports_rollback_tx(br.mem, mark),
+};
+
+/// Pops buffered pushes since [mark] (`PortHost::take_tx`).
+bridge_take_tx(br: KernelRtPortBridge, mark: PortTxMark) -> (KernelRtPortBridge, [BufferedPush]) {
+  (m1, pushes) = ports_take_tx(br.mem, mark);
+  (br with { mem = m1 }, pushes)
+}
+
+/// Replays committed [pushes] (`PortHost::apply_committed`).
+bridge_apply_committed(
+  br: KernelRtPortBridge,
+  va: ValArena,
+  pushes: [BufferedPush],
+  atoms: BuiltinAtoms,
+) -> BridgeCommitRes = match ports_apply_committed(br.mem, va, pushes, atoms) {
+  #err(e) -> #err(e),
+  #ok(va1, m1) -> #ok(br with { mem = m1 }, va1),
+};
+
+/// Dispatches synchronous `#portCall(_, #sync)` opcodes across filesystem, clock, stdio, process, net,
+/// transactional store, and resilience policy engines (`PortHost::sync`).
+bridge_sync(br: KernelRtPortBridge, va: ValArena, port: SymId, op: int, args: [ValId]) -> BridgeValRes = if op
+  == 0 {
+  (va1, uv) = val_unit(va);
+  #ok(br, va1, uv)
+} else {
+  res = match dispatch_fs_clock_sync(br, va, op, args) {
+    #syncUnhandled -> match dispatch_stdio_proc_sync(br, va, op, args) {
+      #syncUnhandled -> match dispatch_net_sync(br, va, op, args) {
+        #syncUnhandled -> match dispatch_store_sync(br, va, op, args) {
+          #syncUnhandled -> dispatch_policy_sync(br, va, op, args),
+          h -> h,
+        },
+        h -> h,
+      },
+      h -> h,
+    },
+    h -> h,
+  };
+  match res { #syncHandled(b1, va1, v1) -> #ok(b1, va1, v1), #syncUnhandled -> #err(#unknownPort(port)) }
+};

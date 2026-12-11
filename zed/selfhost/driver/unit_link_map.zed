@@ -21,7 +21,7 @@ import zir.arr.{get_int};
 /// ## Fields
 /// - [linked_start]: Inclusive byte start in linked source.
 /// - [linked_end]: Exclusive byte end in linked source.
-/// - [orig_file]: Originating unit [FileId].
+/// - [orig_file]: Originating unit `FileId`.
 /// - [orig_start]: Inclusive byte start in originating unit.
 /// - [orig_end]: Exclusive byte end in originating unit.
 /// - [is_edit]: `true` when segment came from a synthetic replacement edit.
@@ -37,7 +37,7 @@ struct LinkedSegment {
 /// Sorted, non-overlapping origin map translating linked spans back to original unit files in `O(log S)`.
 ///
 /// ## Fields
-/// - [linked_file]: Synthetic linked [FileId].
+/// - [linked_file]: Synthetic linked `FileId`.
 /// - [segments]: Sorted non-overlapping [LinkedSegment] entries.
 struct LinkedSpanMap { linked_file: FileId, segments: [LinkedSegment] }
 
@@ -87,17 +87,17 @@ local map_pos_in_seg(seg: LinkedSegment, pos: int, is_end: bool) -> int = if seg
   if cand < seg.orig_end then cand else seg.orig_end
 };
 
-/// Maps a linked-source [Span] belonging to [linked_file] back to its originating unit file and byte range.
+/// Maps a linked-source `Span` belonging to [linked_file] back to its originating unit file and byte range.
 ///
 /// Mirrors `crates/zed-driver/src/unit_link_map.rs::LinkedSpanMap::remap_span` 1-to-1.
 ///
 /// ## Params
 /// - [map]: Populated [LinkedSpanMap].
-/// - [sp]: Linked-source [Span].
-/// - [linked_file]: Synthetic linked [FileId].
+/// - [sp]: Linked-source `Span`.
+/// - [linked_file]: Synthetic linked `FileId`.
 ///
 /// ## Returns
-/// Originating [Span] or `#none` when synthetic/unmapped.
+/// Originating `Span` or `#none` when synthetic/unmapped.
 linked_span_map_remap_span(map: LinkedSpanMap, sp: Span, linked_file: FileId) -> Span | #none {
   is_synth = sp.file.raw == file_id_synthetic().raw;
   if is_synth || sp.file.raw != linked_file.raw || map.segments.len == 0 { #none } else {
@@ -185,11 +185,11 @@ demangle_linker_text(text: Utf8String) -> Utf8String = if !str_contains_substr(t
 ///
 /// ## Params
 /// - [map]: Origin [LinkedSpanMap].
-/// - [doc]: Linked-unit [DiagDoc].
-/// - [linked_file]: Synthetic linked [FileId].
+/// - [doc]: Linked-unit `DiagDoc`.
+/// - [linked_file]: Synthetic linked `FileId`.
 ///
 /// ## Returns
-/// Remapped [DiagDoc].
+/// Remapped `DiagDoc`.
 linked_span_map_remap_diag(map: LinkedSpanMap, doc: DiagDoc, linked_file: FileId) -> DiagDoc {
   lbls = loop i {
     initial .out: [Label] = [];
@@ -235,7 +235,7 @@ linked_span_map_remap_diag(map: LinkedSpanMap, doc: DiagDoc, linked_file: FileId
   }
 }
 
-/// Remaps a [RepairOption], dropping any repair whose replacement leaks `__zed_u` or `__zed_ov`.
+/// Remaps a `RepairOption`, dropping any repair whose replacement leaks `__zed_u` or `__zed_ov`.
 local remap_repair_option(map: LinkedSpanMap, opt: RepairOption, linked_file: FileId) -> RepairOption
   | #none {
   st = loop i {
@@ -268,7 +268,7 @@ local remap_repair_option(map: LinkedSpanMap, opt: RepairOption, linked_file: Fi
 /// - [is_edit]: `true` when produced by a replacement edit.
 struct AppliedRun { orig_start: int, orig_end: int, out_start: int, out_end: int, is_edit: bool }
 
-/// Sorts [edits] by `(start asc, end asc)` via iterative bottom-up merge sort (`O(n log n)`).
+/// Sorts `edits` by `(start asc, end asc)` via iterative bottom-up merge sort (`O(n log n)`).
 local sort_edits_asc(xs: [TextSpanEdit]) -> [TextSpanEdit] {
   n = xs.len;
   if n <= 1 { xs } else {
@@ -283,10 +283,10 @@ local sort_edits_asc(xs: [TextSpanEdit]) -> [TextSpanEdit] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + 2 * width < n then lo + 2 * width else n;
-        merged = loop {
+        out' = loop {
           initial i = lo;
           initial j = mid;
-          initial .m: [TextSpanEdit] = [];
+          initial .m = out;
           while i < mid || j < hi;
           ea = cur[i] else #outOfBounds -> dummy;
           eb = cur[j] else #outOfBounds -> dummy;
@@ -299,7 +299,6 @@ local sort_edits_asc(xs: [TextSpanEdit]) -> [TextSpanEdit] {
             j' = j + 1;
           };
         }.m;
-        out' = out.concat(merged);
         lo' = lo + 2 * width;
       }.out;
       cur' = next;
@@ -344,7 +343,7 @@ local map_probe_offsets(prefix: [(int, int)], probes: [int]) -> [int] = loop pi 
   ms' = ms.push(if shifted < 0 then 0 else shifted);
 }.ms;
 
-/// Applies non-overlapping [edits] to [source], returning `(rewritten, mapped_probes, runs)`.
+/// Applies non-overlapping `edits` to [source], returning `(rewritten, mapped_probes, runs)`.
 apply_edits_tracked(source: Utf8String, edits: [TextSpanEdit], probes: [int]) -> (
   Utf8String,
   [int],
@@ -415,7 +414,7 @@ apply_edits_tracked(source: Utf8String, edits: [TextSpanEdit], probes: [int]) ->
 ///
 /// ## Params
 /// - [runs]: Tracked [AppliedRun]s from [apply_edits_tracked].
-/// - [orig_file]: Originating unit [FileId].
+/// - [orig_file]: Originating unit `FileId`.
 /// - [leading_trim]: Leading whitespace byte count trimmed from rewritten unit.
 /// - [trimmed_len]: Byte length of trimmed rewritten unit.
 /// - [base_offset]: Insertion byte offset inside combined linked source.

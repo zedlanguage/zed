@@ -16,7 +16,9 @@ import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
 
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
-/// Worklist item for iterative traversal of [AstArena] nodes.
+import syntax.ast.remap.{remap_child_exprs};
+
+/// Worklist item for iterative traversal of `AstArena` nodes.
 ///
 /// Mirrors `agent_ast_walk::WalkItem`.
 ///
@@ -26,7 +28,7 @@ import syntax.ast.ids.{DeclId, ExprId, StmtId};
 /// - `#expr`: Expression handle.
 type WalkItem = #decl(DeclId) | #stmt(StmtId) | #expr(ExprId);
 
-/// Collects every [ExprId] reachable from [root] using an explicit heap stack (`O(V + E)`).
+/// Collects every `ExprId` reachable from [root] using an explicit heap stack (`O(V + E)`).
 ///
 /// Mirrors `agent_ast_walk::collect_decl_exprs_iter`.
 ///
@@ -234,7 +236,7 @@ local push_call_args(args: [CallArg], stack: [WalkItem]) -> [WalkItem] = loop i 
 }.st;
 
 /// Pushes child items for control-flow expressions (`block`, `lambda`, `if`, `else`, `match`, `with`, `for`,
-/// `loop`, `parBool`, `annotated`).
+/// `loop`, `remap`, `parBool`, `annotated`).
 local push_ctrl_expr_children(expr: Expr, stack: [WalkItem]) -> [WalkItem] = match expr {
   #block(b) -> {
     s1 = loop i {
@@ -290,6 +292,7 @@ local push_ctrl_expr_children(expr: Expr, stack: [WalkItem]) -> [WalkItem] = mat
     s2.push(#expr(f.body))
   },
   #loop(lp) -> stack.push(#expr(lp.body)),
+  #remap(r) -> push_expr_ids(remap_child_exprs(r), stack),
   #parBool(pb) -> push_expr_ids(pb.operands, stack),
   #annotated(an) -> stack.push(#expr(an.expr)),
   _ -> stack,

@@ -20,7 +20,7 @@ import span.types.{Span};
 /// - [failure]: `true` when the result is a runtime failure atom.
 struct NativeValue { text: Utf8String, boolean: bool | #none, failure: bool }
 
-/// Compact table of all 23 runtime failure atom IDs matching `zed_codegen::AtomTable`.
+/// Compact table of all 25 runtime failure atom IDs matching `zed_codegen::AtomTable`.
 ///
 /// ## Fields
 /// - [div_by_zero]: `#divByZero` atom ID.
@@ -46,6 +46,8 @@ struct NativeValue { text: Utf8String, boolean: bool | #none, failure: bool }
 /// - [fuel_exhausted]: `#fuelExhausted` atom ID.
 /// - [bad_encoding]: `#badEncoding` atom ID.
 /// - [not_finite]: `#notFinite` atom ID.
+/// - [pmu_unavailable]: `#pmuUnavailable` atom ID.
+/// - [pmu_multiplexed]: `#pmuMultiplexed` atom ID.
 struct RuntimeFailureAtoms {
   div_by_zero: int,
   int_overflow: int,
@@ -70,9 +72,11 @@ struct RuntimeFailureAtoms {
   fuel_exhausted: int,
   bad_encoding: int,
   not_finite: int,
+  pmu_unavailable: int = 0,
+  pmu_multiplexed: int = 0,
 }
 
-/// Returns `true` iff atom ID [id] matches any of the 23 runtime failure atoms in [a].
+/// Returns `true` iff atom ID [id] matches any of the 25 runtime failure atoms in [a].
 ///
 /// Mirrors `native::is_runtime_failure` 1-to-1.
 ///
@@ -105,11 +109,13 @@ is_runtime_failure_atom(a: RuntimeFailureAtoms, id: int) -> bool {
     || id == a.invalid_limit
     || id == a.fuel_exhausted
     || id == a.bad_encoding
-    || id == a.not_finite;
+    || id == a.not_finite
+    || id == a.pmu_unavailable
+    || id == a.pmu_multiplexed;
   g1 || g2 || g3
 }
 
-/// Returns `true` iff atom name [name] (without leading `#`) is one of the 23 runtime failure atoms.
+/// Returns `true` iff atom name [name] (without leading `#`) is one of the 25 runtime failure atoms.
 ///
 /// ## Params
 /// - [name]: Atom name string.
@@ -140,6 +146,8 @@ is_runtime_failure_name(name: Utf8String) -> bool = match name {
   "fuelExhausted" -> true,
   "badEncoding" -> true,
   "notFinite" -> true,
+  "pmuUnavailable" -> true,
+  "pmuMultiplexed" -> true,
   _ -> false,
 };
 
@@ -159,9 +167,9 @@ check_heap_zero(live_objects: int) -> #ok | #err(Utf8String) {
 /// Mirrors `native::evaluate` error formatting.
 ///
 /// ## Params
-/// - [span]: Failing query expression span.
+/// - [span]: Failing query expression `Span`.
 /// - [failure]: Failure text or atom surface spelling.
-/// - [sources]: Session [SourceMap].
+/// - [sources]: Session `SourceMap`.
 ///
 /// ## Returns
 /// Rendered plain-text diagnostic string.
@@ -176,8 +184,8 @@ format_repl_runtime_error(span: Span, failure: Utf8String, sources: SourceMap) -
 ///
 /// ## Params
 /// - [val_res]: Native call outcome.
-/// - [span]: Source span of the evaluated expression.
-/// - [sources]: Session [SourceMap].
+/// - [span]: Source `Span` of the evaluated expression.
+/// - [sources]: Session `SourceMap`.
 ///
 /// ## Returns
 /// `#ok(text)` on non-failure value, else `#err(rendered_diag)`.

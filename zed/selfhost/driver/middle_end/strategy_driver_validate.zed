@@ -1,0 +1,389 @@
+//! Bit-for-bit BLAKE3 optimization/codegen plan validators and DDG unlock summary helpers for
+//! `driver.middle_end.strategy_driver` (`R7-00/zed-opt-strategy`).
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/strategy_driver.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.middle_end.strategy_driver_tables.{
+  LoweringPassId,
+  OptStageId,
+  OptStrategyMode,
+  TargetKind,
+  lowering_pass_descriptor,
+  opt_stage_descriptor,
+  opt_strategy_mode_tag,
+  target_has_hw_fpu,
+  target_kind_tag,
+  unlock_cryptosafe_admissible,
+};
+
+import driver.s2_core.types.{DriverError};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import zir.arr.{get_int};
+
+import zir.ddg_rank.{ValueDdgRank, VersionRank};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.theta.{theta_retention_frames, theta_step_count_min_steps};
+
+/// Returns `1 << shift` when `shift >= 0`, else `0`.
+local bit_mask(shift: int) -> int = if shift >= 0 then shl(1, shift) else 0;
+
+/// Wraps a strategy validation failure message into `#errRuntime`.
+///
+/// ## Params
+/// - [msg]: Diagnostic failure text.
+///
+/// ## Returns
+/// Formatted `DriverError`.
+strat_err(msg: Utf8String) -> DriverError = #errRuntime("strategy validation failed: " ++ msg);
+
+/// Validates [stages] under [mode] and computes the exact `zed.opt.strategy_plan.v1` BLAKE3 digest.
+///
+/// ## Params
+/// - [mode]: Active `OptStrategyMode`.
+/// - [stages]: Ordered stage sequence.
+///
+/// ## Returns
+/// `#ok(Digest)` or `#err(DriverError)`.
+validate_opt_strategy_plan(mode: OptStrategyMode, stages: [OptStageId]) -> #ok(Digest) | #err(DriverError) {
+  h0 = hasher_with_domain("zed.opt.strategy_plan.v1")
+    .write_u8(opt_strategy_mode_tag(mode))
+    .write_u64(stages.len);
+  st = loop i {
+    initial .h = h0;
+    initial seen = 0;
+    initial prev_phase = -1;
+    initial .err: #none | #some(Utf8String) = #none;
+    while i < stages.len && err == #none;
+    d = opt_stage_descriptor(stages[i] else #outOfBounds -> #osZedVerifyCertEmit);
+    if mode == #osmCryptosafe && !d.cryptosafe_safe {
+      err' = #some("cryptosafe stage failed safety check");
+    } else if mode == #osmDebug && !d.debug_safe {
+      err' = #some("debug stage failed safety check");
+    } else if prev_phase >= 0 && d.phase < prev_phase {
+      err' = #some("stage phase order violated");
+    } else {
+      req_ok = loop k {
+        initial .ok = true;
+        while k < d.requires.len && ok;
+        if bitAnd(seen, bit_mask(get_int(d.requires, k, 0))) == 0 {
+          ok' = false;
+        };
+      }.ok;
+      if !req_ok {
+        err' = #some("stage missing prerequisite");
+      } else {
+        seen' = bitOr(seen, bit_mask(d.index));
+        prev_phase' = d.phase;
+        h' = h.write_bytes([d.index, d.phase]);
+      };
+    };
+  };
+  match st.err {
+    #some(msg) -> #err(strat_err(msg)),
+    #none -> {
+      ends_cert = stages.len > 0
+        && (stages[stages.len - 1] else #outOfBounds -> #osTier1LinearCanonicalizer) == #osZedVerifyCertEmit;
+      if !ends_cert { #err(strat_err("plan must end with ZedVerifyCertEmit")) } else {
+        h_final = match mode {
+          #osmR7EGraphSpeed -> st.h.write_u64(2).write_u8(2).write_u8(5).write_u32(64).write_bool(true),
+          #osmR9PureZedBackend -> st.h.write_u64(2).write_u8(2).write_u8(5).write_u32(64).write_bool(true),
+          _ -> st.h.write_u64(1).write_u8(2),
+        };
+        #ok(h_final.finish)
+      }
+    },
+  }
+}
+
+/// Validates the classical phase pipeline for [mode] and computes the exact `zed.opt.phase_pipeline.v1`
+/// BLAKE3 digest.
+///
+/// ## Params
+/// - [mode]: Active `OptStrategyMode`.
+///
+/// ## Returns
+/// Canonical phase-pipeline `Digest`.
+validate_phase_pipeline_digest(mode: OptStrategyMode) -> Digest {
+  dbg = if mode == #osmDebug then 1 else 0;
+  cs = if mode == #osmCryptosafe then 1 else 0;
+  pairs: [(int, int)] = if mode == #osmDebug {
+    [(5, 1), (7, 1), (9, 1), (10, 1), (33, 6), (35, 6), (36, 6)]
+  } else {
+    [
+      (3, 0),
+      (5, 1),
+      (7, 1),
+      (9, 1),
+      (10, 1),
+      (11, 1),
+      (13, 2),
+      (16, 2),
+      (20, 3),
+      (22, 3),
+      (27, 4),
+      (33, 6),
+      (35, 6),
+      (36, 6),
+    ]
+  };
+  h0 = hasher_with_domain("zed.opt.phase_pipeline.v1").write_bytes([dbg, cs, 1, 2]).write_u64(pairs.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < pairs.len;
+    (idx, ph) = pairs[i] else #outOfBounds -> (0, 0);
+    h' = h.write_bytes([idx, ph]);
+  }.h;
+  h1.write_u64(0).finish
+}
+
+/// Validates [passes] on [target] under [is_cryptosafe] and returns the exact `zed.codegen.lowering_plan.v1`
+/// BLAKE3 digest (`validate_codegen_passes_zero_alloc`).
+///
+/// ## Params
+/// - [target]: Target architecture kind.
+/// - [passes]: Ordered Cranelift lowering pass sequence.
+/// - [is_cryptosafe]: Whether `@cryptosafe` rules apply.
+///
+/// ## Returns
+/// `#ok(Digest)` or `#err(DriverError)`.
+validate_codegen_passes_zero_alloc(target: TargetKind, passes: [LoweringPassId], is_cryptosafe: bool) -> #ok(
+  Digest,
+)
+  | #err(DriverError) {
+  if passes.len == 0 { #err(strat_err("empty lowering pipeline")) } else {
+    has_fpu = target_has_hw_fpu(target);
+    h0 = hasher_with_domain("zed.codegen.lowering_plan.v1")
+      .write_u8(target_kind_tag(target))
+      .write_bool(is_cryptosafe);
+    st = loop i {
+      initial .h = h0;
+      initial prev_phase = -1;
+      initial .err: #none | #some(Utf8String) = #none;
+      while i < passes.len && err == #none;
+      d = lowering_pass_descriptor(passes[i] else #outOfBounds -> #lpClifPreopt);
+      if is_cryptosafe && !d.secret_safe {
+        err' = #some("secret-unsafe lowering pass under @cryptosafe");
+      } else if d.requires_fpu && !has_fpu {
+        err' = #some("FPU required on FPU-less target");
+      } else if prev_phase >= 0 && d.phase < prev_phase {
+        err' = #some("illegal lowering pass phase order");
+      } else {
+        prev_phase' = d.phase;
+        h' = h.write_bytes([d.phase, d.backend_tag]).write_u32(d.payload_u32).write_str(d.name);
+      };
+    };
+    match st.err { #some(msg) -> #err(strat_err(msg)), #none -> #ok(st.h.finish) }
+  }
+}
+
+/// Counts distinct validated catalog proof-unlock entries across [stages], rejecting any non-cryptosafe
+/// unlock when [cryptosafe] is `true`.
+///
+/// ## Params
+/// - [stages]: Validated optimization stages.
+/// - [cryptosafe]: Whether `@cryptosafe` admissibility is enforced.
+///
+/// ## Returns
+/// `#ok(distinct_unlock_count)` or `#err(DriverError)`.
+count_validated_stage_unlocks(stages: [OptStageId], cryptosafe: bool) -> #ok(int) | #err(DriverError) {
+  st = loop i {
+    initial .mask = 0;
+    initial .err = false;
+    while i < stages.len && !err;
+    d = opt_stage_descriptor(stages[i] else #outOfBounds -> #osZedVerifyCertEmit);
+    inner = loop k {
+      initial .m = mask;
+      initial .bad = false;
+      while k < d.unlocks.len && !bad;
+      uid = get_int(d.unlocks, k, 0);
+      if cryptosafe && !unlock_cryptosafe_admissible(uid) {
+        bad' = true;
+      } else {
+        m' = bitOr(m, bit_mask(uid));
+      };
+    };
+    mask' = inner.m;
+    err' = inner.bad;
+  };
+  if st.err { #err(strat_err("non-cryptosafe proof unlock in @cryptosafe plan")) } else {
+    cnt = loop b {
+      initial .c = 0;
+      while b < 24;
+      if bitAnd(st.mask, shl(1, b)) != 0 {
+        c' = c + 1;
+      };
+    }.c;
+    #ok(cnt)
+  }
+}
+
+/// Combines `(opt, phase, codegen)` digests under `zed.driver.strategy_bundle.v1`.
+///
+/// ## Params
+/// - [opt]: Validated optimization strategy digest.
+/// - [phase]: Validated classical phase pipeline digest.
+/// - [codegen]: Validated codegen lowering plan digest.
+///
+/// ## Returns
+/// Combined 32-byte `Digest`.
+combine_strategy_digests(opt: Digest, phase: Digest, codegen: Digest) -> Digest = hasher_with_domain(
+  "zed.driver.strategy_bundle.v1",
+)
+  .write_bytes(opt.as_bytes)
+  .write_bytes(phase.as_bytes)
+  .write_bytes(codegen.as_bytes).finish;
+
+/// Returns `true` iff [val] originates inside a `#parBoolBranch` region or from a `#parBool` node.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [val]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff [val] belongs to a `#parBool` region or node output.
+is_par_bool_value(m: ZirModule, val: ValueId) -> bool {
+  def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  def_r = Region(kind: #function, params: [], nodes: [], results: []);
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  if val < 0 || val >= m.values.len { false } else {
+    vdef = m.values[val] else #outOfBounds -> def_v;
+    in_pb = vdef.region >= 0
+      && vdef.region < m.regions.len
+      && (m.regions[vdef.region] else #outOfBounds -> def_r).kind == #parBoolBranch;
+    from_pb = match vdef.origin {
+      #regionParam(_, _) -> false,
+      #nodeOutput(nid, _) -> nid >= 0
+        && nid < m.nodes.len
+        && match (m.nodes[nid] else #outOfBounds -> def_n).kind { #parBool(_, _, _) -> true, _ -> false },
+    };
+    in_pb || from_pb
+  }
+}
+
+/// Counts statically proved zero-check bounded lookback unlocks across `m.frame_plans`.
+local count_bounded_lookbacks(m: ZirModule) -> int = loop pi {
+  initial .cnt = 0;
+  while pi < m.frame_plans.len;
+  cnt' = match m.frame_plans[pi] {
+    #outOfBounds -> cnt,
+    plan -> if plan.has_break_checkpoints { cnt } else {
+      gmin = theta_step_count_min_steps(plan.step_count);
+      loop si {
+        initial .c = cnt;
+        while si < plan.access_sites.len;
+        c' = match plan.access_sites[si] {
+          #outOfBounds -> c,
+          site -> if site.bounds == #staticallyProved
+            && site.min_step_at_site <= gmin
+            && site.var_slot >= 0
+            && site.var_slot < plan.vars.len {
+            match plan.vars[site.var_slot] {
+              #outOfBounds -> c,
+              vs -> if !vs.may_carry_skipped_sentinel && vs.slot == site.var_slot {
+                match theta_retention_frames(vs.retention) {
+                  #none -> c,
+                  #some(cap) -> if cap > 0 {
+                    avail = site.min_step_at_site + vs.sentinel_depth;
+                    ok = match site.kind {
+                      #sliceLastK(k) -> k >= 1 && k <= cap && site.min_step_at_site >= k,
+                      #dynamicLookback(w) -> w >= 1 && w <= cap && avail >= w,
+                      #relativeLookback(d) -> d >= 1 && d <= cap && avail >= d,
+                      #absoluteIndex(_) -> false,
+                    };
+                    if ok then c + 1 else c
+                  } else { c },
+                }
+              } else { c },
+            }
+          } else { c },
+        };
+      }.c
+    },
+  };
+}.cnt;
+
+/// Counts vectorizable DDG edges, hyperplane unlocks, bounded lookbacks, and computes the DDG unlock digest.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [cert]: Optional `TraceOrderCert`.
+///
+/// ## Returns
+/// `(vectorizable, non_affine_guards, hyperplanes, bounded_lookbacks, report_digest)`.
+summarize_ddg_ranks(m: ZirModule, cert: #none | #some(TraceOrderCert)) -> (int, int, int, int, Digest) {
+  def_r = ValueDdgRank(
+    value: -1,
+    source: #none,
+    edge_rank: #tier1Static,
+    version_rank: VersionRank(epoch: 0, step: 0),
+  );
+  st = loop i {
+    initial .t1 = 0;
+    initial .t2 = 0;
+    initial .t3 = 0;
+    initial .vec_vals: [int] = [];
+    while i < m.ddg_ranks.len;
+    r = m.ddg_ranks[i] else #outOfBounds -> def_r;
+    match r.edge_rank {
+      #tier1Static -> {
+        t1' = t1 + 1;
+      },
+      #tier2BranchInduced -> {
+        t2' = t2 + 1;
+      },
+      #tier2VersionedRead(_) -> {
+        t2' = t2 + 1;
+      },
+      #tier2DisjointWrite(_) -> {
+        t2' = t2 + 1;
+      },
+      _ -> {
+        t3' = t3 + 1;
+      },
+    };
+    pure_ok = match zir_edge_fact(m, r.value) { #none -> true, #some(f) -> f.purity != #impure };
+    rank_ok = match r.edge_rank {
+      #tier1Static -> true,
+      #tier2VersionedRead(_) -> true,
+      #tier2BranchInduced -> true,
+      #tier2DisjointWrite(_) -> true,
+      _ -> false,
+    };
+    if pure_ok && rank_ok {
+      vec_vals' = vec_vals.push(r.value);
+    };
+  };
+  hp_cnt = match cert { #none -> 0, #some(c) -> c.hyperplane_witnesses.len };
+  lb_cnt = count_bounded_lookbacks(m);
+  h0 = hasher_with_domain("zed.opt.ddg_unlock_report.v1")
+    .write_u64(st.t1)
+    .write_u64(st.t2)
+    .write_u64(st.t3)
+    .write_bool(st.vec_vals.len > 0)
+    .write_u64(0)
+    .write_u64(st.vec_vals.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < st.vec_vals.len;
+    h' = h.write_u32(get_int(st.vec_vals, i, 0));
+  }.h;
+  rep_d = h1.write_u64(hp_cnt).write_u64(lb_cnt).write_u64(0).finish;
+  (st.vec_vals.len, 0, hp_cnt, lb_cnt, rep_d)
+}

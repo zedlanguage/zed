@@ -1,0 +1,483 @@
+//! Patchable [PatchableUnitImage] and `PrelinkedHostImage` Fast Dev Linker (`R9-01a/lsp-core`, zero LLD
+//! invocations on single-function edits).
+//!
+//! Mirrors: crates/zed-driver/src/lsp_session/unit_image.rs
+
+import driver.lsp_session.types.{
+  AtomKind,
+  PrelinkedHostImage,
+  RelocOobInfo,
+  RelocRangeInfo,
+  SlotOverflowInfo,
+  UnitImageError,
+  UnitPatchResult,
+  UnitReloc,
+  host_image_validate,
+  host_rt_sym_addr,
+  reloc_kind_patch_width,
+};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import span.source_file.{SourceFile};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{RegionId};
+
+/// Single relocatable function/data atom inside a [PatchableUnitImage].
+///
+/// Mirrors `lsp_session::unit_image::UnitAtom`.
+///
+/// ## Fields
+/// - [name]: Logical function or data symbol name.
+/// - [kind]: Section classification.
+/// - [offset]: Byte offset within the unit's code/data arena.
+/// - [size]: Current populated byte length (`<= capacity`).
+/// - [capacity]: Reserved patchable slot capacity in bytes.
+/// - [alpha_hash]: Alpha-invariant BLAKE3 content digest of this atom.
+/// - [epoch]: Monotonic hot-patch epoch for this atom.
+/// - [line]: Out-of-hash 1-based source line.
+/// - [col]: Out-of-hash 1-based source column.
+/// - [relocs]: Relocations belonging to this atom.
+struct UnitAtom {
+  name: Utf8String,
+  kind: AtomKind,
+  offset: int,
+  size: int,
+  capacity: int,
+  alpha_hash: Digest,
+  epoch: int,
+  line: int,
+  col: int,
+  relocs: [UnitReloc],
+}
+
+/// Sentinel [UnitAtom] for unreachable array-index fallbacks.
+///
+/// ## Returns
+/// Default empty [UnitAtom].
+unit_atom_sentinel() -> UnitAtom = UnitAtom(
+  name: "",
+  kind: #code,
+  offset: 0,
+  size: 0,
+  capacity: 0,
+  alpha_hash: digest_zero(),
+  epoch: 0,
+  line: 1,
+  col: 1,
+  relocs: [],
+);
+
+/// Patchable per-unit relocatable image supporting `O(k)` single-function hot patches with zero LLD calls.
+///
+/// Mirrors `lsp_session::unit_image::PatchableUnitImage`.
+///
+/// ## Fields
+/// - [uri]: Stable URI of the owning compilation unit.
+/// - [atoms]: Ordered relocatable atoms (`0..atoms.len`).
+/// - [by_name]: `O(1)` lookup table mapping function name to atom index.
+/// - [hot_patch_count]: Cumulative single-function hot-patch count on this image.
+struct PatchableUnitImage {
+  uri: Utf8String,
+  atoms: [UnitAtom],
+  by_name: Map(Utf8String, int),
+  hot_patch_count: int,
+}
+
+/// Deterministic report from [unit_image_fast_dev_link].
+///
+/// Mirrors `lsp_session::unit_image::FastDevLinkResult`.
+///
+/// ## Fields
+/// - [linked_atoms]: Number of atoms linked into the prelinked host address space.
+/// - [resolved_relocs]: Total relocations resolved across all atoms.
+/// - [lld_invocations]: Number of LLD invocations performed (guaranteed `0`).
+/// - [compiler_syms]: Compiler symbols linked into the dev host (guaranteed `0`).
+/// - [image_digest]: Canonical BLAKE3 digest over the linked image.
+struct FastDevLinkResult {
+  linked_atoms: int,
+  resolved_relocs: int,
+  lld_invocations: int,
+  compiler_syms: int,
+  image_digest: Digest,
+}
+
+/// Rounds non-negative [v] up to the next multiple of `64`.
+///
+/// ## Params
+/// - [v]: Non-negative byte size.
+///
+/// ## Returns
+/// Smallest multiple of `64` greater than or equal to [v].
+local next_multiple_64(v: int) -> int = (v + 63) div 64 * 64;
+
+/// Computes deterministic BLAKE3 atom seed matching Rust `hash_atom_seed`.
+///
+/// Mirrors `lsp_session::unit_image::hash_atom_seed`.
+///
+/// ## Params
+/// - [name]: Atom symbol name.
+/// - [nodes]: ZIR node count.
+/// - [relocs]: Relocation count.
+///
+/// ## Returns
+/// 256-bit BLAKE3 `Digest`.
+hash_atom_seed(name: Utf8String, nodes: int, relocs: int) -> Digest = hasher_new(#module)
+  .write_str("zed.lsp.atom.v1")
+  .write_str(name)
+  .write_u64(nodes)
+  .write_u64(relocs).finish;
+
+/// Collects direct-call and host-stack-enter relocations for ZIR function body [body].
+///
+/// ## Params
+/// - [module]: Compiled `ZirModule`.
+/// - [body]: Entry `RegionId`.
+/// - [size]: Populated atom byte length.
+///
+/// ## Returns
+/// Relocation list for the atom.
+local collect_zir_atom_relocs(module: ZirModule, body: RegionId, size: int) -> [UnitReloc] {
+  empty_r: [UnitReloc] = [];
+  (relocs0, roff_end) = match module.regions[body] {
+    #outOfBounds -> (empty_r, 8),
+    r -> {
+      rs = loop ni {
+        initial .acc: [UnitReloc] = [];
+        initial .roff = 8;
+        while ni < r.nodes.len;
+        nid = r.nodes[ni] else #outOfBounds -> -1;
+        (na, nr) = match module.nodes[nid] {
+          #outOfBounds -> (acc, roff),
+          node -> match node.kind {
+            #apply(#direct(target_fid)) -> if roff + 4 <= size {
+              reloc = UnitReloc(offset: roff, kind: #x86Pc32, target: #localAtom(target_fid), addend: 0);
+              (acc.push(reloc), roff + 8)
+            } else { (acc, roff) },
+            _ -> (acc, roff),
+          },
+        };
+        acc' = na;
+        roff' = nr;
+      };
+      (rs.acc, rs.roff)
+    },
+  };
+  if roff_end + 4 <= size {
+    relocs0.push(UnitReloc(offset: roff_end, kind: #pltStub, target: #hostRtSym(5), addend: 0))
+  } else { relocs0 }
+}
+
+/// Builds a [PatchableUnitImage] from a compiled `ZirModule` in `O(V + E)` time, reserving 2x aligned
+/// patchable slot capacity per function for in-place hot-patching.
+///
+/// Mirrors `PatchableUnitImage::from_zir`.
+///
+/// ## Params
+/// - [uri]: Stable unit URI.
+/// - [module]: Compiled `ZirModule`.
+/// - [interner]: Module `StringInterner`.
+/// - [source_file]: Optional `SourceFile` for out-of-hash `(line, col)`.
+///
+/// ## Returns
+/// Constructed [PatchableUnitImage].
+unit_image_from_zir(
+  uri: Utf8String,
+  module: ZirModule,
+  interner: StringInterner,
+  source_file: SourceFile | #none,
+) -> PatchableUnitImage {
+  st = loop idx {
+    initial .atoms: [UnitAtom] = [];
+    initial .by_name: Map(Utf8String, int) = Map();
+    initial cursor = 0;
+    while idx < module.funcs.len;
+    (na, nbn, nc) = match module.funcs[idx] {
+      #outOfBounds -> (atoms, by_name, cursor),
+      func -> {
+        name = match interner_resolve(interner, func.name) { #none -> "<anon>", s -> s };
+        node_count = match module.regions[func.body] { #outOfBounds -> 0, r -> r.nodes.len };
+        raw_sz = node_count * 16 + 32;
+        size = if raw_sz > 32 then raw_sz else 32;
+        cap0 = next_multiple_64(size * 2);
+        capacity = if cap0 > 256 then cap0 else 256;
+        (line, col) = match source_file {
+          #none -> (1, 1),
+          sf -> if func.span.is_synthetic { (1, 1) } else {
+            lc = sf.line_col(func.span.start);
+            (lc.line, lc.col)
+          },
+        };
+        relocs = collect_zir_atom_relocs(module, func.body, size);
+        alpha_hash = hash_atom_seed(name, node_count, relocs.len);
+        atom = UnitAtom(
+          name:,
+          kind: #code,
+          offset: cursor,
+          size:,
+          capacity:,
+          alpha_hash:,
+          epoch: 1,
+          line:,
+          col:,
+          relocs:,
+        );
+        (atoms.push(atom), by_name.set(name, idx), cursor + capacity)
+      },
+    };
+    atoms' = na;
+    by_name' = nbn;
+    cursor' = nc;
+  };
+  PatchableUnitImage(uri:, atoms: st.atoms, by_name: st.by_name, hot_patch_count: 0)
+}
+
+/// Looks up a relocatable atom's prelinked virtual address in `O(1)`.
+///
+/// Mirrors `PatchableUnitImage::atom_addr`.
+///
+/// ## Params
+/// - [img]: Patchable unit image.
+/// - [host]: Prelinked host base image.
+/// - [atom_idx]: Zero-based atom index.
+///
+/// ## Returns
+/// Virtual address or `#none`.
+unit_image_atom_addr(img: PatchableUnitImage, host: PrelinkedHostImage, atom_idx: int) -> int
+  | #none = if atom_idx < 0 || atom_idx >= img.atoms.len { #none } else {
+  match img.atoms[atom_idx] { #outOfBounds -> #none, atom -> host.base_addr + 4096 + atom.offset }
+};
+
+/// Looks up an atom index by function name in `O(1)`.
+///
+/// Mirrors `PatchableUnitImage::atom_index_by_name`.
+///
+/// ## Params
+/// - [img]: Patchable unit image.
+/// - [name]: Function or atom symbol name.
+///
+/// ## Returns
+/// Atom index or `#none`.
+unit_image_atom_index_by_name(img: PatchableUnitImage, name: Utf8String) -> int
+  | #none = match img.by_name.get(name) { #notFound -> #none, idx -> idx };
+
+/// Evaluates one [UnitReloc] against [host] and [img], validating bounds, targets, and ISA range.
+///
+/// Mirrors `PatchableUnitImage::eval_reloc`.
+///
+/// ## Params
+/// - [img]: Patchable unit image.
+/// - [host]: Prelinked host base image.
+/// - [atom_idx]: Owning atom index.
+/// - [cur_size]: Active atom byte length.
+/// - [rel]: Relocation entry to resolve.
+///
+/// ## Returns
+/// `#ok(signed_i64_value)` or `#err(UnitImageError)`.
+local eval_reloc(
+  img: PatchableUnitImage,
+  host: PrelinkedHostImage,
+  atom_idx: int,
+  cur_size: int,
+  rel: UnitReloc,
+) -> #ok(int) | #err(UnitImageError) {
+  width = reloc_kind_patch_width(rel.kind);
+  if rel.offset < 0 || rel.offset + width > cur_size {
+    #err(#relocOutOfBounds(RelocOobInfo(offset: rel.offset, width:, size: cur_size)))
+  } else {
+    target_opt = match rel.target {
+      #localAtom(tid) -> unit_image_atom_addr(img, host, tid),
+      #hostRtSym(sid) -> host_rt_sym_addr(host, sid),
+    };
+    match target_opt {
+      #none -> #err(#invalidRelocTarget(rel.target)),
+      target_addr -> match unit_image_atom_addr(img, host, atom_idx) {
+        #none -> #err(#invalidHostImage),
+        base -> {
+          site = base + rel.offset;
+          match rel.kind {
+            #x86Pc32 -> {
+              disp = target_addr + rel.addend - (site + 4);
+              if disp < -2147483648 || disp > 2147483647 {
+                #err(#relocRangeOverflow(RelocRangeInfo(kind: rel.kind, disp:)))
+              } else { #ok(disp) }
+            },
+            #pltStub -> {
+              disp = target_addr + rel.addend - (site + 4);
+              if disp < -2147483648 || disp > 2147483647 {
+                #err(#relocRangeOverflow(RelocRangeInfo(kind: rel.kind, disp:)))
+              } else { #ok(disp) }
+            },
+            #armCall26 -> {
+              disp = target_addr + rel.addend - site;
+              misaligned = disp mod 4 != 0;
+              if disp < -134217728 || disp > 134217724 || misaligned {
+                #err(#relocRangeOverflow(RelocRangeInfo(kind: rel.kind, disp:)))
+              } else { #ok(disp) }
+            },
+            #x86Abs64 -> {
+              u64_mod = 18446744073709551616;
+              raw = (target_addr + rel.addend) mod u64_mod;
+              u = if raw < 0 then raw + u64_mod else raw;
+              val = if u >= 9223372036854775808 then u - u64_mod else u;
+              #ok(val)
+            },
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Hot-patches a single function atom in place in `O(k)` time (`k = atom.relocs.len`, independent of total
+/// unit/workspace size) with `lld_invocations == 0`.
+///
+/// Mirrors `PatchableUnitImage::hot_patch_atom`.
+///
+/// ## Params
+/// - [img]: Current [PatchableUnitImage].
+/// - [host]: Prelinked host base image.
+/// - [atom_name]: Target atom name.
+/// - [new_size]: Replacement code byte size.
+/// - [new_alpha_hash]: Replacement alpha-invariant `Digest`.
+/// - [new_relocs]: Optional replacement relocation list.
+///
+/// ## Returns
+/// `#ok((updated_image, UnitPatchResult))` or `#err(UnitImageError)`.
+unit_image_hot_patch_atom(
+  img: PatchableUnitImage,
+  host: PrelinkedHostImage,
+  atom_name: Utf8String,
+  new_size: int,
+  new_alpha_hash: Digest,
+  new_relocs: #none | #some([UnitReloc]),
+) -> #ok((PatchableUnitImage, UnitPatchResult)) | #err(UnitImageError) = match host_image_validate(host) {
+  #err(e) -> #err(e),
+  #ok -> match img.by_name.get(atom_name) {
+    #notFound -> #err(#unknownAtom(atom_name)),
+    idx -> {
+      atom = img.atoms[idx] else #outOfBounds -> unit_atom_sentinel();
+      if new_size > atom.capacity {
+        #err(#slotOverflow(SlotOverflowInfo(name: atom_name, size: new_size, capacity: atom.capacity)))
+      } else {
+        check_relocs = match new_relocs { #none -> atom.relocs, #some(rs) -> rs };
+        h0 = hasher_new(#module)
+          .write_str("zed.lsp.unit_patch.v1")
+          .write_u64(idx)
+          .write_bytes(new_alpha_hash.as_bytes);
+        def_r = UnitReloc(offset: 0, kind: #x86Pc32, target: #localAtom(0), addend: 0);
+        st = loop i {
+          initial .h = h0;
+          initial .err: UnitImageError | #none = #none;
+          while i < check_relocs.len && err is #none;
+          rel = check_relocs[i] else #outOfBounds -> def_r;
+          match eval_reloc(img, host, idx, new_size, rel) {
+            #err(e) -> {
+              err' = e;
+            },
+            #ok(val) -> {
+              h' = h.write_i64(val);
+            },
+          };
+        };
+        match st.err {
+          #none -> {
+            new_epoch = atom.epoch + 1;
+            upd = atom with {
+              size = new_size,
+              alpha_hash = new_alpha_hash,
+              epoch = new_epoch,
+              relocs = check_relocs,
+            };
+            atoms1 = if idx >= 0 && idx < img.atoms.len {
+              img.atoms.set(idx, upd) else #outOfBounds -> []
+            } else { img.atoms };
+            next_img = img with { atoms = atoms1, hot_patch_count = img.hot_patch_count + 1 };
+            res = UnitPatchResult(
+              atom_index: idx,
+              new_epoch:,
+              patched_relocs: check_relocs.len,
+              lld_invocations: 0,
+              patch_digest: st.h.finish,
+            );
+            #ok((next_img, res))
+          },
+          e -> #err(e),
+        }
+      }
+    },
+  },
+};
+
+/// Performs a complete Prelinked-Host Fast Dev Link (`lld_invocations == 0`, `compiler_syms == 0`).
+///
+/// Mirrors `PatchableUnitImage::fast_dev_link`.
+///
+/// ## Params
+/// - [img]: Patchable unit image.
+/// - [host]: Prelinked host base image.
+///
+/// ## Returns
+/// `#ok(FastDevLinkResult)` or `#err(UnitImageError)`.
+unit_image_fast_dev_link(img: PatchableUnitImage, host: PrelinkedHostImage) -> #ok(FastDevLinkResult)
+  | #err(UnitImageError) = match host_image_validate(host) {
+  #err(e) -> #err(e),
+  #ok -> {
+    h0 = hasher_new(#module)
+      .write_str("zed.lsp.fast_dev_link.v1")
+      .write_str(img.uri)
+      .write_u64(img.atoms.len);
+    def_r = UnitReloc(offset: 0, kind: #x86Pc32, target: #localAtom(0), addend: 0);
+    st = loop idx {
+      initial .h = h0;
+      initial .resolved = 0;
+      initial .err: UnitImageError | #none = #none;
+      while idx < img.atoms.len && err is #none;
+      atom = img.atoms[idx] else #outOfBounds -> unit_atom_sentinel();
+      if atom.size > atom.capacity {
+        err' = #slotOverflow(SlotOverflowInfo(name: atom.name, size: atom.size, capacity: atom.capacity));
+      } else {
+        ha = h.write_str(atom.name).write_bytes(atom.alpha_hash.as_bytes);
+        rst = loop ri {
+          initial .rh = ha;
+          initial .rc = resolved;
+          initial .rerr: UnitImageError | #none = #none;
+          while ri < atom.relocs.len && rerr is #none;
+          rel = atom.relocs[ri] else #outOfBounds -> def_r;
+          match eval_reloc(img, host, idx, atom.size, rel) {
+            #err(e) -> {
+              rerr' = e;
+            },
+            #ok(val) -> {
+              rh' = rh.write_i64(val);
+              rc' = rc + 1;
+            },
+          };
+        };
+        h' = rst.rh;
+        resolved' = rst.rc;
+        if rst.rerr is not #none {
+          err' = rst.rerr;
+        };
+      };
+    };
+    match st.err {
+      #none -> #ok(
+        FastDevLinkResult(
+          linked_atoms: img.atoms.len,
+          resolved_relocs: st.resolved,
+          lld_invocations: 0,
+          compiler_syms: host.compiler_sym_count,
+          image_digest: st.h.finish,
+        ),
+      ),
+      e -> #err(e),
+    }
+  },
+};

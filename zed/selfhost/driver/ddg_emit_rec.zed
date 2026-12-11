@@ -3,6 +3,8 @@
 //!
 //! Mirrors: crates/zed-driver/src/ddg_emit_rec.rs
 
+import driver.ddg_emit_disjoint.{DisjointExtractResult, extract_disjoint_write_witnesses_impl};
+
 import driver.s1_core.types.{RecEffectScc, RecEffectsTable};
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
@@ -12,6 +14,10 @@ import intern.interner.{StringInterner, SymId, interner_resolve};
 import span.types.{span_synthetic};
 
 import verify.termination.{TerminationCert, TerminationMemberSpec};
+
+import verify.trace_order_types.{DisjointWriteWitness};
+
+import zir.arr.{concat_ints};
 
 import zir.ir.{FuncDef, Node, Region, ZirModule, zir_else_arms, zir_region_pool_slice};
 
@@ -25,8 +31,8 @@ local type NameEntry = #unique(int, int) | #ambiguous;
 /// Result of [collect_verified_rec_certs]: callee-first termination certs plus `FuncId -> scc_id` map.
 struct RecCertSelection { certs: [TerminationCert], rec_func_scc: int ->? int }
 
-/// Collects callee-first verified [TerminationCert]s covering every recursive SCC in [module] (plus
-/// transitive external callees) and maps each certified recursive [FuncId] to its `scc_id`.
+/// Collects callee-first verified `TerminationCert` entries covering every recursive SCC in [module] (plus
+/// transitive external callees) and maps each certified recursive `FuncId` to its `scc_id`.
 ///
 /// Mirrors `ddg_emit_rec::collect_verified_rec_certs`.
 collect_verified_rec_certs(
@@ -166,7 +172,7 @@ local scc_is_needed_and_matches(
   }
 }
 
-/// Adds external callee names of all [members] into [needed].
+/// Adds external callee names of all [members] into `needed`.
 local add_external_callees(members: [TerminationMemberSpec], needed0: Set(Utf8String)) -> Set(
   Utf8String,
 ) = loop i {
@@ -375,11 +381,11 @@ local scan_func_calls(module: ZirModule, src: int, root: RegionId, func_count: i
               } else { (w, es, sh) },
               #gamma(brs) -> match zir_region_pool_slice(module, brs) {
                 #none -> (w, es, sh),
-                #some(xs) -> (w.concat(xs), es, sh),
+                #some(xs) -> (concat_ints(w, xs), es, sh),
               },
               #parBool(_, _, brs) -> match zir_region_pool_slice(module, brs) {
                 #none -> (w, es, sh),
-                #some(xs) -> (w.concat(xs), es, sh),
+                #some(xs) -> (concat_ints(w, xs), es, sh),
               },
               #theta(body) -> (w.push(body), es, sh),
               #lambda(body, _, _) -> (w.push(body), es, sh),
@@ -408,3 +414,31 @@ local scan_func_calls(module: ZirModule, src: int, root: RegionId, func_count: i
   };
   (st.edges, st.self_hit)
 }
+
+/// Extracts Tier-2 disjoint-write witnesses strictly for live reachable `#thetaBody` regions whose keyed
+/// collection updates target distinct constant keys.
+///
+/// Mirrors `ddg_emit_rec::extract_disjoint_write_witnesses`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule` whose `ddg_ranks` entries are upgraded in place.
+/// - [theta_bodies]: Reachable `Theta` body region IDs.
+/// - [rank_idx]: Map from `ValueId` to index in `module.ddg_ranks`.
+/// - [claimed]: Already-claimed `ValueId` set.
+/// - [out]: Initial `DisjointWriteWitness` list.
+///
+/// ## Returns
+/// `DisjointExtractResult` with updated module, claimed set, and witnesses.
+extract_disjoint_write_witnesses(
+  module: ZirModule,
+  theta_bodies: [RegionId],
+  rank_idx: Map(int, int),
+  claimed: Set(int),
+  out: [DisjointWriteWitness],
+) -> DisjointExtractResult = extract_disjoint_write_witnesses_impl(
+  module,
+  theta_bodies,
+  rank_idx,
+  claimed,
+  out,
+);

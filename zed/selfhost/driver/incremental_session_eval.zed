@@ -1,0 +1,386 @@
+//! Source/export/interface hashing, bijective digest encoding, and per-unit syntax evaluation helpers backing
+//! `driver.incremental_session_graph` and `driver.incremental_session`.
+//!
+//! Mirrors: crates/zed-driver/src/incremental_session_graph.rs
+
+import driver.agent_ast_walk.{WalkItem, push_decl_children, push_expr_children, push_stmt_children};
+
+import driver.agent_handles.{extract_decl_entries, module_interface_fingerprint, unwrap_annotated};
+
+import driver.agent_handles_fmt.{describe_decl};
+
+import driver.dirty_cone.{DirtyConeError};
+
+import driver.dirty_cone.graph.{fh_write_u8};
+
+import driver.dirty_cone.stage.{stage_hash_int_val};
+
+import driver.s1_core.sort.{sort_strs};
+
+import driver.s1_core.text.{dec_str};
+
+import hash.digest.{Digest, digest_from_bytes};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+
+import rt.memo.{FactAddr};
+
+import rt.memo.framing.{framing_tags, str_to_utf8_bytes};
+
+import rt.memo.hasher.{FactDomain, fact_hasher_finish, fact_hasher_new, fact_hasher_write_len};
+
+import span.source.{source_map_get, source_map_new};
+
+import span.types.{file_id_new};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.format.{format_module};
+
+import syntax.parser.{parse_module_with_mode};
+
+/// One unit registered in an `IncrementalWorkspaceSession`.
+///
+/// Mirrors `incremental_session::IncrementalUnitInput`.
+///
+/// ## Fields
+/// - [name]: Canonical dotted unit name (e.g. `"math.vec"`, `"app"`).
+/// - [source]: Raw UTF-8 `.zed` source text for this unit.
+/// - [deps]: Direct upstream unit names this unit imports or depends on.
+struct IncrementalUnitInput { name: Utf8String, source: Utf8String, deps: [Utf8String] }
+
+/// Early-cutoff equivalence granularity governing downstream dirty-cone propagation.
+///
+/// Mirrors `incremental_session::CutoffGranularity`.
+///
+/// ## Variants
+/// - `#exportAddress`: Canonical export surface (cuts off on comments, whitespace, reordering, and
+///   unreferenced `local` helpers while propagating semantic export body edits).
+/// - `#interfaceOnly`: Exported signature/type interface fingerprint (`module_interface_fingerprint`).
+type CutoffGranularity = #exportAddress | #interfaceOnly;
+
+/// Parsed and hashed per-unit evaluation record.
+///
+/// Mirrors `incremental_session_graph::EvaluatedUnit`.
+///
+/// ## Fields
+/// - [source_digest]: BLAKE3 digest of raw UTF-8 source text.
+/// - [export_digest]: Canonical export surface digest.
+/// - [interface_digest]: Exported interface fingerprint digest.
+/// - [cutoff_digest]: Active early-cutoff digest selected by [CutoffGranularity].
+/// - [syntax_errors]: Number of syntax errors observed on parse.
+/// - [decl_count]: Number of top-level declarations parsed.
+struct EvaluatedUnit {
+  source_digest: Digest,
+  export_digest: Digest,
+  interface_digest: Digest,
+  cutoff_digest: Digest,
+  syntax_errors: int,
+  decl_count: int,
+}
+
+/// Formats a [DirtyConeError] into a concise runtime diagnostic message.
+///
+/// ## Params
+/// - [err]: Dirty cone error.
+///
+/// ## Returns
+/// Human-readable error text.
+dirty_cone_error_brief(err: DirtyConeError) -> Utf8String = match err {
+  #duplicateNode(id) -> "duplicate cone node " ++ dec_str(id.raw),
+  #outOfBoundsNode(e) -> "node " ++ dec_str(e.id.raw) ++ " out of bounds (" ++ dec_str(e.node_count) ++ ")",
+  #duplicateFactAddr(e) -> "duplicate fact addr between "
+    ++ dec_str(e.first.raw)
+    ++ " and "
+    ++ dec_str(e.second.raw),
+  #selfEdge(id) -> "self-edge on node " ++ dec_str(id.raw),
+  #duplicateEdge(e) -> "duplicate edge " ++ dec_str(e.src.raw) ++ " -> " ++ dec_str(e.dst.raw),
+  #rankViolation(e) -> "rank violation on edge " ++ dec_str(e.src.raw) ++ " -> " ++ dec_str(e.dst.raw),
+  #nonMonotonicEpoch(e) -> "non-monotonic epoch " ++ dec_str(e.given_epoch),
+  #deltaTargetsDerivedNode(id) -> "delta targets derived node " ++ dec_str(id.raw),
+  #duplicateDelta(id) -> "duplicate delta for node " ++ dec_str(id.raw),
+  #missingInputValue(id) -> "missing input value for node " ++ dec_str(id.raw),
+  #traceOrder(m) -> m,
+  #certRankMismatch(e) -> "cert rank mismatch on node " ++ dec_str(e.id.raw),
+  #memo(m) -> m,
+  #evalFailed(e) -> e.detail,
+  #replayDivergence(e) -> e.detail,
+};
+
+/// Bijectively encodes a 32-byte `Digest` into a non-negative 256-bit `int` for `DirtyConeEngine`.
+///
+/// ## Params
+/// - [d]: 32-byte `Digest`.
+///
+/// ## Returns
+/// Non-negative 256-bit big-endian integer encoding.
+digest_to_int(d: Digest) -> int {
+  bs = d.as_bytes;
+  loop i {
+    initial .acc = 0;
+    while i < bs.len;
+    acc' = acc * 256 + (bs[i] else #outOfBounds -> 0);
+  }.acc
+}
+
+/// Bijectively decodes a 256-bit non-negative `int` back into a 32-byte `Digest`.
+///
+/// ## Params
+/// - [v]: Non-negative integer produced by [digest_to_int].
+///
+/// ## Returns
+/// Reconstructed 32-byte `Digest`.
+int_to_digest(v: int) -> Digest {
+  rev = loop i {
+    initial cur = v;
+    initial .bs: [int] = [];
+    while i < 32;
+    rem = cur mod 256;
+    bs' = bs.push(if rem < 0 then rem + 256 else rem);
+    cur' = cur div 256;
+  }.bs;
+  fwd = loop i {
+    initial .out: [int] = [];
+    while i < 32;
+    out' = out.push(rev[31 - i] else #outOfBounds -> 0);
+  }.out;
+  digest_from_bytes(fwd)
+}
+
+/// Computes the framed `Domain::Ast` BLAKE3 digest of raw UTF-8 [source].
+///
+/// Mirrors `incremental_session_graph::hash_source_bytes`.
+///
+/// ## Params
+/// - [source]: Raw `.zed` source text.
+///
+/// ## Returns
+/// 256-bit BLAKE3 `Digest`.
+hash_source_bytes(source: Utf8String) -> Digest = hasher_new(#ast).write_tag(0xD0).write_str(source).finish;
+
+/// Computes the framed `FactAddr` for a unit node (`role = 0` feeder, `role = 1` unit).
+///
+/// Mirrors `incremental_session_graph::unit_fact_addr`.
+///
+/// ## Params
+/// - [role]: Node role byte (`0` or `1`).
+/// - [name]: Canonical unit name.
+///
+/// ## Returns
+/// Canonical 256-bit `FactAddr`.
+unit_fact_addr(role: int, name: Utf8String) -> FactAddr {
+  h0 = fh_write_u8(fact_hasher_new(FactDomain(kind: 2, custom_tag: "")), role);
+  bs = str_to_utf8_bytes(name);
+  h1 = fact_hasher_write_len(h0 with { buf = h0.buf.push(framing_tags().str_tag) }, bs.len);
+  buf2 = loop i {
+    initial .b = h1.buf;
+    while i < bs.len;
+    b' = b.push(bs[i] else #outOfBounds -> 0);
+  }.b;
+  fact_hasher_finish(h1 with { buf = buf2 })
+}
+
+/// Iteratively collects all exported declarations plus transitively referenced `local` declarations.
+///
+/// ## Params
+/// - [arena]: Parsed module `AstArena`.
+/// - [exp_decls]: Exported top-level declaration handles.
+/// - [locs]: Map from `local` declaration name to matching `DeclId`s.
+/// - [interner]: Module `StringInterner`.
+///
+/// ## Returns
+/// Reachable `DeclId` list.
+local collect_reachable_export_decls(
+  arena: AstArena,
+  exp_decls: [DeclId],
+  locs: Map(Utf8String, [DeclId]),
+  interner: StringInterner,
+) -> [DeclId] {
+  seed = loop i {
+    initial .w: [WalkItem] = [];
+    initial .vis: Set(int) = Set();
+    initial .kept: [DeclId] = [];
+    while i < exp_decls.len;
+    did = exp_decls[i] else #outOfBounds -> -1;
+    if !vis.contains(did) {
+      vis' = vis.insert(did);
+      kept' = kept.push(did);
+      w' = w.push(#decl(did));
+    };
+  };
+  loop {
+    initial work = seed.w;
+    initial vis = seed.vis;
+    initial .kept = seed.kept;
+    while work.len > 0;
+    popped = work.pop();
+    match popped {
+      #empty -> {
+        work' = [];
+      },
+      (rest, item) -> match item {
+        #decl(did) -> {
+          work' = push_decl_children(arena, did, rest);
+        },
+        #stmt(sid) -> {
+          work' = push_stmt_children(arena, sid, rest);
+        },
+        #expr(eid) -> {
+          w1 = push_expr_children(arena, eid, rest);
+          match arena_expr(arena, eid) {
+            #name(sym) -> {
+              cands: [DeclId] = locs.get(interner_resolve_or_empty(interner, sym)) else #notFound -> [];
+              enq = loop ci {
+                initial .cw = w1;
+                initial .cv = vis;
+                initial .ck = kept;
+                while ci < cands.len;
+                cdid = cands[ci] else #outOfBounds -> -1;
+                if !cv.contains(cdid) {
+                  cv' = cv.insert(cdid);
+                  ck' = ck.push(cdid);
+                  cw' = cw.push(#decl(cdid));
+                };
+              };
+              work' = enq.cw;
+              vis' = enq.cv;
+              kept' = enq.ck;
+            },
+            _ -> {
+              work' = w1;
+            },
+          };
+        },
+      },
+    };
+  }.kept
+}
+
+/// Computes the canonical export surface digest over [top_decls] (including transitively referenced `local`
+/// helpers while excluding comments, whitespace, reordering, imports, and unreferenced `local` items).
+///
+/// ## Params
+/// - [arena]: Parsed module `AstArena`.
+/// - [top_decls]: Top-level declaration handles.
+/// - [interner]: Module `StringInterner`.
+///
+/// ## Returns
+/// Canonical export surface `Digest`.
+local compute_syntax_export_address(
+  arena: AstArena,
+  top_decls: [DeclId],
+  interner: StringInterner,
+) -> Digest {
+  part = loop i {
+    initial .exp: [DeclId] = [];
+    initial .locs: Map(Utf8String, [DeclId]) = Map();
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    inner = unwrap_annotated(arena, did);
+    dinfo = describe_decl(arena, inner, interner);
+    (kind, nm, is_loc, _) = dinfo;
+    if kind != "import" && kind != "expr" {
+      if is_loc {
+        prev: [DeclId] = locs.get(nm) else #notFound -> [];
+        locs' = locs.set(nm, prev.push(did));
+      } else {
+        exp' = exp.push(did);
+      };
+    };
+  };
+  kept_all = collect_reachable_export_decls(arena, part.exp, part.locs, interner);
+  formatted = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < kept_all.len;
+    did = kept_all[i] else #outOfBounds -> -1;
+    acc' = acc.push(format_module(arena, interner, [did]));
+  }.acc;
+  sorted = sort_strs(formatted);
+  h0 = hasher_new(#module).write_tag(0xE1).write_u64(sorted.len);
+  loop i {
+    initial .h = h0;
+    while i < sorted.len;
+    h' = h.write_str(sorted[i] else #outOfBounds -> "");
+  }.h.finish
+}
+
+/// Parses and hashes [source] for unit [name] under [mode] and [cutoff].
+///
+/// Mirrors `incremental_session_graph::evaluate_unit_source`.
+///
+/// ## Params
+/// - [name]: Canonical unit name.
+/// - [source]: Raw `.zed` source buffer.
+/// - [mode]: Active `SyntaxMode`.
+/// - [cutoff]: Active [CutoffGranularity].
+///
+/// ## Returns
+/// Populated [EvaluatedUnit].
+evaluate_unit_source(
+  name: Utf8String,
+  source: Utf8String,
+  mode: SyntaxMode,
+  cutoff: CutoffGranularity,
+) -> EvaluatedUnit {
+  source_digest = hash_source_bytes(source);
+  (it, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
+  export_digest = compute_syntax_export_address(parsed.arena, parsed.top_decls, it);
+  interface_digest = match cutoff {
+    #exportAddress -> export_digest,
+    #interfaceOnly -> {
+      iface_str = match source_map_new().add_file_raw(name, source) {
+        #fileTooLarge(name:, len:) -> {
+          _ = (name, len);
+          ""
+        },
+        #tooManyFiles -> "",
+        (sm, fid) -> match source_map_get(sm, fid) {
+          #none -> "",
+          sf -> module_interface_fingerprint(
+            extract_decl_entries(parsed.arena, parsed.top_decls, it, sf, source.byte_len),
+          ),
+        },
+      };
+      hasher_new(#module).write_tag(0xD2).write_str(iface_str).finish
+    },
+  };
+  cutoff_digest = match cutoff { #exportAddress -> export_digest, #interfaceOnly -> interface_digest };
+  EvaluatedUnit(
+    source_digest:,
+    export_digest:,
+    interface_digest:,
+    cutoff_digest:,
+    syntax_errors: parsed.errors.len,
+    decl_count: parsed.top_decls.len,
+  )
+}
+
+/// Combines [local_digest] with upstream unit-node predecessor digests (`preds[1..]`, skipping the source
+/// feeder at `preds[0]`).
+///
+/// Mirrors `incremental_session_graph::combine_unit_wave_digest`.
+///
+/// ## Params
+/// - [local_digest]: Cutoff digest of the unit being evaluated.
+/// - [preds]: Ordered predecessor integer values (`preds[0]` is source feeder; `preds[1..]` upstream units).
+///
+/// ## Returns
+/// Combined wave `Digest`.
+combine_unit_wave_digest(local_digest: Digest, preds: [int]) -> Digest {
+  h0 = hasher_new(#module).write_tag(0xD1).write_digest(local_digest);
+  loop {
+    initial i = 1;
+    initial .h = h0;
+    while i < preds.len;
+    pv = preds[i] else #outOfBounds -> 0;
+    addr = stage_hash_int_val(pv);
+    h' = h.write_bytes(addr.bytes);
+    i' = i + 1;
+  }.h.finish
+}

@@ -181,6 +181,13 @@ local lookup_rec_field(fs: [LiveRecField], sym_raw: int) -> LiveVal | #none {
   if hit < 0 then #none else (fs[hit] else #outOfBounds -> def_f).val
 }
 
+/// Appends all byte integers in [src] onto [dst] in amortized `O(src.len)` time.
+local push_all_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
 /// Evaluates `BytesMake`, `BytesLen`, `BytesGet`, and `BytesConcat`.
 eval_bytes_prim(op: PrimOp, args: [LiveVal], atoms: LiveAtoms, rem: int) -> #ok(LiveVal)
   | #err(LiveEvalError) = match op {
@@ -243,7 +250,7 @@ eval_bytes_prim(op: PrimOp, args: [LiveVal], atoms: LiveAtoms, rem: int) -> #ok(
         #vBytes(lhs) -> match b {
           #vBytes(rhs) -> match check_prim_mem(lhs.len + rhs.len, rem) {
             #err(e) -> #err(e),
-            #ok -> #ok(#vBytes(lhs.concat(rhs))),
+            #ok -> #ok(#vBytes(push_all_bytes(lhs, rhs))),
           },
           _ -> #err(#runtimeError("BytesConcat expects bytes")),
         },

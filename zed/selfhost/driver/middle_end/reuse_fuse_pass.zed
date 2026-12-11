@@ -1,0 +1,424 @@
+//! Certified `R4-02b` middle-end pass wiring recursive fusion (`verify.rec_fuse_check`), Value-Hole TRMC
+//! (`zir.reuse_loop_trmc.lower_trmc_module`), and whole-loop/recursive Perceus reuse
+//! (`zir.reuse_loop_plan.plan_reuse_loop_with_trmc`) with independent fail-closed `verify` replay.
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/reuse_fuse_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.middle_end.guard.{MiddleEndReport, ensure_proved_grade, unsupported_table};
+
+import driver.s2_core.types.{DriverError};
+
+import intern.interner.{StringInterner};
+
+import resolve.deps.text.{int_to_str};
+
+import verify.fuse_check.unique_alias.{downgrade_shared_container_aliases};
+
+import verify.rec_fuse_check.{verify_rec_fuse_cert};
+
+import verify.rec_fuse_check_types.{RecFuseAuditReport, RecFuseCert};
+
+import verify.reuse_check.{
+  ReuseAuditReport,
+  ReuseOptCert,
+  compute_reuse_opt_cert_digest,
+  verify_reuse_opt_cert,
+};
+
+import zir.error_show.{zir_error_show};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{Node, ZirModule};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.rc_alias.{apply_alias_facts};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.rc_model_show.{rc_plan_error_show};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.reuse_loop_plan.{plan_reuse_loop_with_trmc};
+
+import zir.reuse_loop_trmc.{lower_trmc_module};
+
+import zir.reuse_loop_types.{ReuseLoopPlan, TrmcLoweredFunc};
+
+import zir.validate.{validate_module};
+
+/// Summary counters emitted by [run_reuse_fuse_pass] (`ReuseFuseStats`).
+///
+/// ## Fields
+/// - [reuse_tokens_paired]: Total Perceus reuse tokens paired across acyclic, `Theta`, and recursive scopes.
+/// - [static_unique_reuses]: Static `#unique` reuse sites with elided `rc == 1` branch.
+/// - [trmc_lowered]: Functions lowered via Value-Hole TRMC into `O(1)`-stack `Theta` loops.
+/// - [rec_fusions_verified]: Recursive/container fusion steps verified by `verify.rec_fuse_check`.
+/// - [frame_callables]: Non-escaping closures specialized to `REFCOUNT_FRAME` stack callables.
+/// - [skipped_isolated]: `true` when rewriting was skipped for `@cryptosafe` or attached-table isolation.
+struct ReuseFuseStats {
+  reuse_tokens_paired: int,
+  static_unique_reuses: int,
+  trmc_lowered: int,
+  rec_fusions_verified: int,
+  frame_callables: int,
+  skipped_isolated: bool,
+}
+
+/// Zeroed default [ReuseFuseStats].
+///
+/// ## Returns
+/// Default [ReuseFuseStats].
+reuse_fuse_stats_default() -> ReuseFuseStats = ReuseFuseStats(
+  reuse_tokens_paired: 0,
+  static_unique_reuses: 0,
+  trmc_lowered: 0,
+  rec_fusions_verified: 0,
+  frame_callables: 0,
+  skipped_isolated: false,
+);
+
+/// Output bundle returned by [run_reuse_fuse_pass] (`ReuseFuseOutcome`).
+///
+/// ## Fields
+/// - [stats]: Counters surfaced onto `MiddleEndReport` and `--remarks=opt`.
+/// - [replaced]: Verified optimized `(ZirModule, ModuleRcPlan)` replacing the input residual, if applied.
+struct ReuseFuseOutcome { stats: ReuseFuseStats, replaced: #none | #some((ZirModule, ModuleRcPlan)) }
+
+/// Candidate recursive-fusion result verified by [verify_rec_fuse_result] (`RecFuseResult`).
+///
+/// ## Fields
+/// - [module]: Fused candidate `ZirModule`.
+/// - [cert]: Independent `RecFuseCert` connecting input to [module].
+/// - [steps_applied]: Number of recursive/container fusion steps claimed by the optimizer.
+struct RecFuseResult { module: ZirModule, cert: RecFuseCert, steps_applied: int }
+
+/// Candidate Perceus reuse + TRMC result verified by [verify_reuse_opt_result] (`ReuseOptResult`).
+///
+/// ## Fields
+/// - [module]: Optimized `ZirModule`.
+/// - [rc_plan]: Accompanied Perceus `ModuleRcPlan`.
+/// - [plan]: Verified whole-loop `ReuseLoopPlan`.
+/// - [cert]: Framed `ReuseOptCert`.
+/// - [static_unique_reuses]: Count of static `#unique` reuse sites.
+struct ReuseOptResult {
+  module: ZirModule,
+  rc_plan: ModuleRcPlan,
+  plan: ReuseLoopPlan,
+  cert: ReuseOptCert,
+  static_unique_reuses: int,
+}
+
+/// Per-definition fuel-bound summary used by [staged_has_fuel_bounds].
+///
+/// ## Fields
+/// - [is_fuel_bounded]: `true` when ending verdict is `FuelBounded`.
+/// - [has_fuel_limit]: `true` when termination verdict declares an explicit `@fuel(n)` limit.
+struct FuelDefSummary { is_fuel_bounded: bool, has_fuel_limit: bool }
+
+/// Records [stats] onto [report] for `--remarks=opt` display and telemetry (`record_report`).
+///
+/// ## Params
+/// - [report]: Incoming `MiddleEndReport`.
+/// - [stats]: Completed [ReuseFuseStats].
+///
+/// ## Returns
+/// Updated `MiddleEndReport`.
+record_report(report: MiddleEndReport, stats: ReuseFuseStats) -> MiddleEndReport = report with {
+  reuse_tokens_paired = stats.reuse_tokens_paired,
+  trmc_lowered = stats.trmc_lowered,
+  rec_fusions_verified = stats.rec_fusions_verified,
+};
+
+/// Returns `true` when any definition in [defs] declares a `@fuel(n)` bound forbidding cross-function fusion
+/// or TRMC reshaping (`staged_has_fuel_bounds`).
+///
+/// ## Params
+/// - [defs]: Per-definition [FuelDefSummary] list from staged recursion analysis.
+///
+/// ## Returns
+/// `true` iff any definition carries a fuel bound.
+staged_has_fuel_bounds(defs: [FuelDefSummary]) -> bool = loop i {
+  initial .found = false;
+  while i < defs.len && !found;
+  found' = match defs[i] { #outOfBounds -> false, d -> d.is_fuel_bounded || d.has_fuel_limit };
+}.found;
+
+/// Returns `true` when [m] must be isolated untouched by recursive fusion and TRMC lowering.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/reuse_fuse_pass.rs::is_isolated_module`.
+///
+/// ## Params
+/// - [m]: Candidate `ZirModule`.
+///
+/// ## Returns
+/// `true` iff `@cryptosafe`, attached plans, `par_fork_plans`, or unsupported compaction tables exist.
+is_isolated_module(m: ZirModule) -> bool {
+  has_attached = m.theta_plans.len > 0
+    || m.frame_plans.len > 0
+    || m.patch_plans.len > 0
+    || m.splice_plans.len > 0
+    || m.stream_plans.len > 0;
+  has_unsup = match unsupported_table(m) { #none -> false, _ -> true };
+  m.cryptosafe_funcs.len > 0 || has_attached || m.par_fork_plans.len > 0 || has_unsup
+}
+
+/// Returns `true` iff [m] contains any `#parBool`, `#parFork`, or `#dagSchedule` parallel node.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/reuse_fuse_pass.rs::has_unclonable_parallel_nodes`.
+///
+/// ## Params
+/// - [m]: Candidate `ZirModule`.
+///
+/// ## Returns
+/// `true` iff any unclonable parallel node exists.
+has_unclonable_parallel_nodes(m: ZirModule) -> bool {
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  loop i {
+    initial .found = false;
+    while i < m.nodes.len && !found;
+    nd = m.nodes[i] else #outOfBounds -> def_n;
+    found' = match nd.kind {
+      #parBool(_, _, _) -> true,
+      #parFork(_, _, _, _) -> true,
+      #dagSchedule(_, _, _) -> true,
+      _ -> false,
+    };
+  }.found
+}
+
+/// Independently verifies `result.cert` against `(before -> result.module)` via `verify_rec_fuse_cert`,
+/// enforcing `#proved` and exact step counts (`verify_rec_fuse_result`).
+///
+/// ## Params
+/// - [before]: Pre-fusion `ZirModule`.
+/// - [result]: Candidate [RecFuseResult].
+/// - [interner]: String interner used for alpha-invariant ZIR hashing.
+///
+/// ## Returns
+/// `#ok(RecFuseAuditReport)` or `#err(DriverError)`.
+verify_rec_fuse_result(before: ZirModule, result: RecFuseResult, interner: StringInterner) -> #ok(
+  RecFuseAuditReport,
+)
+  | #err(DriverError) = match verify_rec_fuse_cert(before, result.module, result.cert, interner) {
+  #err(_) -> #err(#errRuntime("rec-fuse cert check failed")),
+  #ok(audit) -> match ensure_proved_grade(audit.grade) {
+    #err(e) -> #err(e),
+    #ok -> if audit.steps_verified != result.steps_applied {
+      #err(
+        #errRuntime(
+          "rec-fuse cert step count mismatch: verified "
+            ++ int_to_str(audit.steps_verified)
+            ++ " != applied "
+            ++ int_to_str(result.steps_applied),
+        ),
+      )
+    } else { #ok(audit) },
+  },
+};
+
+/// Independently verifies `result.cert` against `(before -> result.module)` via `verify_reuse_opt_cert`,
+/// enforcing `#proved` (`verify_reuse_opt_result`).
+///
+/// ## Params
+/// - [before]: Pre-reuse `ZirModule`.
+/// - [result]: Candidate [ReuseOptResult].
+/// - [interner]: String interner used for alpha-invariant ZIR hashing.
+///
+/// ## Returns
+/// `#ok(ReuseAuditReport)` or `#err(DriverError)`.
+verify_reuse_opt_result(before: ZirModule, result: ReuseOptResult, interner: StringInterner) -> #ok(
+  ReuseAuditReport,
+)
+  | #err(DriverError) = match verify_reuse_opt_cert(
+  before,
+  result.module,
+  result.rc_plan,
+  result.plan,
+  result.cert,
+  interner,
+) {
+  #err(_) -> #err(#errRuntime("reuse cert check failed")),
+  #ok(audit) -> match ensure_proved_grade(audit.grade) { #err(e) -> #err(e), #ok -> #ok(audit) },
+};
+
+/// Executes live Value-Hole TRMC lowering (when [enable_trmc]) and whole-loop Perceus reuse planning over
+/// [before], returning a sealed [ReuseOptResult] ready for independent verification.
+local plan_live_reuse_opt(before: ZirModule, interner: StringInterner, enable_trmc: bool) -> #ok(
+  ReuseOptResult,
+)
+  | #err(DriverError) {
+  trmc_res: #ok((ZirModule, [TrmcLoweredFunc])) | #err(DriverError) = if enable_trmc {
+    match lower_trmc_module(before) {
+      #err(_) -> #err(#errRuntime("reuse optimization failed: TRMC lowering rejected")),
+      pair -> #ok(pair),
+    }
+  } else { #ok((before, [])) };
+  match trmc_res {
+    #err(e) -> #err(e),
+    #ok((trmc_mod, trmc_funcs)) -> match plan_reuse_loop_with_trmc(trmc_mod, trmc_funcs, interner) {
+      #err(_) -> #err(#errRuntime("reuse optimization failed: reuse loop planning rejected")),
+      (plan, rc_plan) -> {
+        final_mod = apply_alias_facts(trmc_mod, rc_plan);
+        match alpha_hash_module(before, interner) {
+          #err(e) -> #err(#errOpt(zir_error_show(e))),
+          before_d -> match alpha_hash_module(final_mod, interner) {
+            #err(e) -> #err(#errOpt(zir_error_show(e))),
+            after_d -> {
+              cert = ReuseOptCert(
+                before_digest: before_d,
+                after_digest: after_d,
+                plan_digest: plan.digest,
+                plan_bytes: #none,
+                cert_digest: compute_reuse_opt_cert_digest(before_d, after_d, plan.digest),
+              );
+              #ok(
+                ReuseOptResult(
+                  module: final_mod,
+                  rc_plan:,
+                  plan:,
+                  cert:,
+                  static_unique_reuses: plan.stats.static_unique_reuses,
+                ),
+              )
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Verifies optional caller-supplied recursive fusion result [rec_fuse_opt] when [can_reshape].
+local apply_verified_rec_fuse(
+  clean_in: ZirModule,
+  interner: StringInterner,
+  can_reshape: bool,
+  rec_fuse_opt: #none | #some(RecFuseResult),
+) -> #ok((ZirModule, int)) | #err(DriverError) = if !can_reshape { #ok((clean_in, 0)) } else {
+  match rec_fuse_opt {
+    #none -> #ok((clean_in, 0)),
+    #some(fused) -> match verify_rec_fuse_result(clean_in, fused, interner) {
+      #err(e) -> #err(e),
+      #ok(audit) -> if audit.steps_verified == 0 { #ok((clean_in, 0)) } else {
+        match validate_module(fused.module) {
+          #err(e) -> #err(#errOpt(zir_error_show(e))),
+          #ok -> #ok((fused.module, audit.steps_verified)),
+        }
+      },
+    },
+  }
+};
+
+/// Audits [reused] against [working], downgrades multi-use unique edges, and verifies ZIR + Perceus RC.
+local finalize_reuse_outcome(
+  working: ZirModule,
+  reused: ReuseOptResult,
+  rec_fusions_verified: int,
+  interner: StringInterner,
+) -> #ok(ReuseFuseOutcome) | #err(DriverError) = match verify_reuse_opt_result(working, reused, interner) {
+  #err(e) -> #err(e),
+  #ok(reuse_audit) -> {
+    final_mod = downgrade_shared_container_aliases(reused.module);
+    match validate_module(final_mod) {
+      #err(e) -> #err(#errOpt(zir_error_show(e))),
+      #ok -> match verify_rc_balance(final_mod, reused.rc_plan) {
+        #err(e) -> #err(#errCodegen(rc_plan_error_show(e))),
+        #ok -> {
+          stats = ReuseFuseStats(
+            reuse_tokens_paired: reuse_audit.reuse_sites_verified,
+            static_unique_reuses: reused.static_unique_reuses,
+            trmc_lowered: reuse_audit.trmc_funcs_verified,
+            rec_fusions_verified:,
+            frame_callables: reuse_audit.frame_callables_verified,
+            skipped_isolated: false,
+          );
+          #ok(ReuseFuseOutcome(stats:, replaced: #some((final_mod, reused.rc_plan))))
+        },
+      },
+    }
+  },
+};
+
+/// Runs certified recursive-fusion verification (when supplied via [rec_fuse_opt]) followed by whole-loop
+/// Perceus reuse + TRMC verification over [m] (`run_reuse_fuse_pass_with`).
+///
+/// Mirrors `crates/zed-driver/src/middle_end/reuse_fuse_pass.rs::run_reuse_fuse_pass_with`.
+///
+/// ## Params
+/// - [m]: Candidate `ZirModule`.
+/// - [interner]: String interner.
+/// - [allow_rec_transform]: `false` when `@fuel(n)` bounds forbid cross-function fusion / TRMC.
+/// - [rec_fuse_opt]: Optional caller-supplied [RecFuseResult] to audit fail-closed.
+/// - [reuse_opt]: Optional caller-supplied [ReuseOptResult] to audit fail-closed (live planner when `#none`).
+///
+/// ## Returns
+/// `#ok(ReuseFuseOutcome)` or `#err(DriverError)`.
+run_reuse_fuse_pass_with(
+  m: ZirModule,
+  interner: StringInterner,
+  allow_rec_transform: bool,
+  rec_fuse_opt: #none | #some(RecFuseResult),
+  reuse_opt: #none | #some(ReuseOptResult),
+) -> #ok(ReuseFuseOutcome) | #err(DriverError) {
+  if is_isolated_module(m) {
+    #ok(ReuseFuseOutcome(stats: reuse_fuse_stats_default() with { skipped_isolated = true }, replaced: #none))
+  } else {
+    match validate_module(m) {
+      #err(e) -> #err(#errOpt(zir_error_show(e))),
+      #ok -> {
+        can_reshape = allow_rec_transform && !has_unclonable_parallel_nodes(m);
+        clean_in = downgrade_shared_container_aliases(m);
+        match apply_verified_rec_fuse(clean_in, interner, can_reshape, rec_fuse_opt) {
+          #err(e) -> #err(e),
+          #ok((working, rec_fusions_verified)) -> {
+            reused_res: #ok(ReuseOptResult) | #err(DriverError) = match reuse_opt {
+              #some(r) -> #ok(r),
+              #none -> plan_live_reuse_opt(working, interner, can_reshape),
+            };
+            match reused_res {
+              #err(e) -> #err(e),
+              #ok(reused) -> finalize_reuse_outcome(working, reused, rec_fusions_verified, interner),
+            }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Runs certified reuse + TRMC optimization with explicit [allow_rec_transform] control.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/reuse_fuse_pass.rs::run_reuse_fuse_pass_opts`.
+///
+/// ## Params
+/// - [m]: Candidate `ZirModule`.
+/// - [interner]: String interner.
+/// - [allow_rec_transform]: `false` when `@fuel(n)` bounds prohibit reshaping.
+///
+/// ## Returns
+/// `#ok(ReuseFuseOutcome)` or `#err(DriverError)`.
+run_reuse_fuse_pass_opts(m: ZirModule, interner: StringInterner, allow_rec_transform: bool) -> #ok(
+  ReuseFuseOutcome,
+)
+  | #err(DriverError) = run_reuse_fuse_pass_with(m, interner, allow_rec_transform, #none, #none);
+
+/// Runs certified recursive reuse + Value-Hole TRMC optimization over [m] with reshaping enabled.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/reuse_fuse_pass.rs::run_reuse_fuse_pass`.
+///
+/// ## Params
+/// - [m]: Candidate `ZirModule`.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `#ok(ReuseFuseOutcome)` or `#err(DriverError)`.
+run_reuse_fuse_pass(m: ZirModule, interner: StringInterner) -> #ok(ReuseFuseOutcome)
+  | #err(DriverError) = run_reuse_fuse_pass_opts(m, interner, true);

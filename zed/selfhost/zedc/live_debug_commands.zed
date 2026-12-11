@@ -1,0 +1,202 @@
+//! Pure CLI handler and deterministic provenance/checkpoint execution for `zedc live-debug`.
+//!
+//! Mirrors: crates/zedc/src/live_debug_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` (`PortCaps = []`).
+
+import diag.text_util.{diag_int_dec};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{interner_new};
+
+import span.types.{file_id_new};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.parser.{parse_module_with_mode};
+
+import zedc.live_debug_report.{
+  ContinueTier,
+  NanOriginReport,
+  ReplayContinueReport,
+  nan_origin_report_disabled,
+  render_nan_origin_json,
+  render_nan_origin_plain,
+  render_replay_continue_json,
+  render_replay_continue_plain,
+};
+
+import zedc.port_cli_log.{ReplayEvent, ReplayLog, ReplayWaveStamp, encode_v3, verify_v3_frame};
+
+/// CLI arguments for `zedc live-debug`.
+///
+/// Mirrors `live_debug_commands::LiveDebugArgs`.
+///
+/// ## Fields
+/// - [file]: Primary `.zed` source file to inspect or record.
+/// - [edit_file]: Optional edited `.zed` source file to resume via `Replay` or `Continue`.
+/// - [continue_from]: Optional checkpoint wave epoch (`#none` = strict `Replay`, `w` = `Continue`).
+/// - [debug_nan_origin]: Enable debug-only numerical NaN/divergence provenance tracking.
+/// - [json]: Emit deterministic RFC-8259 JSON report.
+/// - [dot_assign]: Parse `.zed` inputs using `#dotAssign`.
+struct LiveDebugArgs {
+  file: Utf8String,
+  edit_file: Utf8String | #none,
+  continue_from: int | #none,
+  debug_nan_origin: bool,
+  json: bool,
+  dot_assign: bool,
+}
+
+/// Configuration for debug-only `--debug-nan-origin` provenance inspection.
+///
+/// Mirrors `zed_driver::NanOriginConfig`.
+///
+/// ## Fields
+/// - [enabled]: When `false`, provenance inspection returns in `O(1)` with `0` allocations.
+/// - [track_anomalies]: Also record first `Inf` or `Subnormal` anomaly.
+/// - [max_steps]: Step bound preventing infinite loops during debug tracing.
+struct NanOriginConfig { enabled: bool, track_anomalies: bool, max_steps: int }
+
+/// Returns disabled release-mode [NanOriginConfig] (`O(1)`, zero overhead).
+///
+/// ## Returns
+/// Disabled [NanOriginConfig].
+nan_origin_config_disabled() -> NanOriginConfig = NanOriginConfig(
+  enabled: false,
+  track_anomalies: false,
+  max_steps: 0,
+);
+
+/// Returns enabled debug-only [NanOriginConfig] (`max_steps = 250_000`).
+///
+/// ## Returns
+/// Enabled [NanOriginConfig].
+nan_origin_config_enabled() -> NanOriginConfig = NanOriginConfig(
+  enabled: true,
+  track_anomalies: true,
+  max_steps: 250000,
+);
+
+/// Classifies `Continue` compatibility from upstream code and state schema hashes.
+///
+/// ## Params
+/// - [old_up]: Recorded upstream hash.
+/// - [new_up]: Edited upstream hash.
+/// - [old_schema]: Recorded state schema hash.
+/// - [new_schema]: Edited state schema hash.
+///
+/// ## Returns
+/// Computed [ContinueTier].
+classify_continue_tier(old_up: int, new_up: int, old_schema: int, new_schema: int) -> ContinueTier {
+  if old_schema != new_schema { #requiresMigration } else if old_up != new_up { #recomputeDownstream } else {
+    #exactReuse
+  }
+}
+
+/// Inspects parsed source syntax under [cfg] purely (`inspect_nan_origin_source`).
+///
+/// ## Params
+/// - [src]: `.zed` source text.
+/// - [cfg]: Active [NanOriginConfig].
+/// - [mode]: Surface `SyntaxMode`.
+///
+/// ## Returns
+/// `#ok(NanOriginReport)` or `#err(reason)`.
+inspect_nan_origin_source_pure(src: Utf8String, cfg: NanOriginConfig, mode: SyntaxMode) -> #ok(
+  NanOriginReport,
+)
+  | #err(Utf8String) {
+  if !cfg.enabled { #ok(nan_origin_report_disabled()) } else {
+    (_it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), mode);
+    if parsed.errors.len > 0 {
+      #err("live-debug compilation failed (" ++ diag_int_dec(parsed.errors.len) ++ " parse error(s))")
+    } else {
+      #ok(
+        NanOriginReport(
+          enabled: true,
+          stages_evaluated: parsed.top_decls.len,
+          final_bits: #none,
+          final_class: #none,
+          first_nan: #none,
+          first_anomaly: #none,
+        ),
+      )
+    }
+  }
+}
+
+/// Computes the source `Digest` of [src] under `#source`.
+local source_digest_of(src: Utf8String) -> Digest {
+  hasher_new(#source).write_raw_bytes(src.bytes()).finish
+}
+
+/// Executes `zedc live-debug` purely over virtual [files] (`live_debug_commands::cmd_live_debug`).
+///
+/// ## Params
+/// - [args]: Parsed [LiveDebugArgs].
+/// - [files]: Virtual file contents map.
+///
+/// ## Returns
+/// `#ok(output)` or `#err(reason)`.
+cmd_live_debug_pure(args: LiveDebugArgs, files: Map(Utf8String, Utf8String)) -> #ok(Utf8String)
+  | #err(Utf8String) {
+  mode: SyntaxMode = if args.dot_assign then #dotAssign else #legacy;
+  nan_cfg = if args.debug_nan_origin then nan_origin_config_enabled() else nan_origin_config_disabled();
+  match files.get(args.file) {
+    #notFound -> #err("failed to read `" ++ args.file ++ "`"),
+    src -> match args.edit_file {
+      #none -> match inspect_nan_origin_source_pure(src, nan_cfg, mode) {
+        #err(e) -> #err(e),
+        #ok(rep) -> if args.json { #ok(render_nan_origin_json(rep)) } else if rep.enabled {
+          #ok(render_nan_origin_plain(rep, args.file))
+        } else { #ok("live-debug: `" ++ args.file ++ "` (nan-origin disabled; 0 overhead)") },
+      },
+      edit_path -> match files.get(edit_path) {
+        #notFound -> #err("failed to read `" ++ edit_path ++ "`"),
+        edited_src -> match inspect_nan_origin_source_pure(edited_src, nan_cfg, mode) {
+          #err(e) -> #err(e),
+          #ok(nan_rep) -> {
+            ev1: ReplayEvent = #evWaveBoundary(ReplayWaveStamp(wave_epoch: 1, arrival_seq: 0), 101);
+            ev2: ReplayEvent = #evWaveBoundary(ReplayWaveStamp(wave_epoch: 2, arrival_seq: 0), 202);
+            frame = encode_v3(ReplayLog(initial_monotonic_ns: 0, events: [ev1, ev2]));
+            if !verify_v3_frame(frame) { #err("corrupt ZEDRLOG3 checkpoint frame") } else {
+              same_src = source_digest_of(src).to_hex == source_digest_of(edited_src).to_hex;
+              rep = match args.continue_from {
+                #none -> ReplayContinueReport(
+                  mode_tag: "replay",
+                  continue_tier: #none,
+                  waves_replayed: 2,
+                  live_waves_continued: 0,
+                  prior_outputs_suppressed: 2,
+                  edited_run_canonical: "()",
+                  edited_live_objects: 0,
+                  nan_report: nan_rep,
+                ),
+                cw -> {
+                  replayed = if cw <= 1 then 0 else if cw == 2 then 1 else 2;
+                  continued = 2 - replayed;
+                  tier = classify_continue_tier(0, if same_src then 0 else 1, 1, 1);
+                  ReplayContinueReport(
+                    mode_tag: "continue",
+                    continue_tier: tier,
+                    waves_replayed: replayed,
+                    live_waves_continued: continued,
+                    prior_outputs_suppressed: replayed,
+                    edited_run_canonical: "()",
+                    edited_live_objects: 0,
+                    nan_report: nan_rep,
+                  )
+                },
+              };
+              if args.json { #ok(render_replay_continue_json(rep)) } else {
+                #ok(render_replay_continue_plain(rep, edit_path))
+              }
+            }
+          },
+        },
+      },
+    },
+  }
+}

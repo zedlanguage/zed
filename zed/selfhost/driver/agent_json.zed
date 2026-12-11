@@ -21,7 +21,7 @@ import hash.hasher.{hasher_new};
 /// - [source]: Raw `.zed` source text.
 ///
 /// ## Returns
-/// Framed `Domain::Source` BLAKE3-256 [Digest].
+/// Framed `Domain::Source` BLAKE3-256 `Digest`.
 hash_source(source: Utf8String) -> Digest = hasher_new(#source).write_raw_bytes(source.bytes()).finish;
 
 /// Computes the lowercase 64-character BLAKE3 hex digest of raw `.zed` source text.
@@ -45,7 +45,7 @@ hash_source_hex(source: Utf8String) -> Utf8String = hash_source(source).to_hex;
 /// - [payload]: Payload string.
 ///
 /// ## Returns
-/// Framed BLAKE3-256 [Digest].
+/// Framed BLAKE3-256 `Digest`.
 hash_framed_str(domain: Domain, tag: Utf8String, payload: Utf8String) -> Digest = hasher_new(domain)
   .write_str(tag)
   .write_str(payload).finish;

@@ -1,37 +1,95 @@
-//! Driver middle end: optimization level configuration, unsupported-table gating, alias reset, and reports.
+//! Driver middle end: strategy-driven optimization scheduling, safe niche + DDG proof-unlock accounting,
+//! certified algebraic/fusion guards, e-graph saturation + Newtonian cost extraction + `EGraphCert` replay,
+//! Value-Hole TRMC + Perceus reuse, reactive staging + retained ports, DBSP stream fusion, and
+//! vector/parallel orchestration (`R3`, `R4-02b`, `R5-02a`, `R7-00`, `R7-02a`, `R7-02b`, `R9-01c`).
 //!
 //! Mirrors: crates/zed-driver/src/middle_end.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
+import diag.model.{DiagDoc};
+
+import driver.middle_end.egraph_newton as eg_newton;
+
+import driver.middle_end.egraph_pass as eg_pass;
+
+import driver.middle_end.guard as me_guard;
+
+import driver.middle_end.reactive_pass as re_pass;
+
+import driver.middle_end.reactive_remarks as re_rem;
+
+import driver.middle_end.reuse_fuse_pass as rf_pass;
+
+import driver.middle_end.runner as runner;
+
+import driver.middle_end.strategy_driver as strat;
+
+import driver.middle_end.stream_fuse_pass as sf_pass;
+
+import driver.middle_end.vector_par_helpers as vp_helpers;
+
+import driver.middle_end.vector_par_pass as vp_pass;
+
+import driver.remarks.{RemarkFilter};
+
 import driver.s2_core.types.{DriverError, StageLimits, stage_limits_default};
 
-import resolve.deps.text.{int_to_str};
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import verify.egraph_verify.error.{EGraphVerifyReport};
+
+import verify.egraph_verify.policy.{VerifyPolicy};
+
+import verify.egraph_verify.types.{EGraphCert};
 
 import verify.grade.{Grade};
 
-import zir.facts.{EdgeFact};
+import verify.trace_order_types.{TraceOrderCert};
 
 import zir.ir.{ZirModule};
 
-/// Optimization level of the driver middle end (`zed_driver::MiddleEndLevel`).
-///
-/// ## Variants
-/// - [#meOff]: Skip the middle end; codegen sees the unoptimized residual module.
-/// - [#meDebug]: Location-preserving laws only, fusion and e-graph suppressed (`--debug`).
-/// - [#meRelease]: Full law catalog, fusion, fold plans, and e-graph extraction.
-type MiddleEndLevel = #meOff | #meDebug | #meRelease;
+/// Re-exported optimization level of the driver middle end (`zed_driver::MiddleEndLevel`).
+type MiddleEndLevel = me_guard.MiddleEndLevel;
 
-/// Returns Rust-matching debug label for [level].
-///
-/// ## Params
-/// - [level]: Middle-end level.
-///
-/// ## Returns
-/// `"Off"`, `"Debug"`, or `"Release"`.
-middle_end_level_name(level: MiddleEndLevel) -> Utf8String = match level {
-  #meOff -> "Off",
-  #meDebug -> "Debug",
-  #meRelease -> "Release",
-};
+/// Re-exported middle-end telemetry report (`zed_driver::MiddleEndReport`).
+type MiddleEndReport = me_guard.MiddleEndReport;
+
+/// Re-exported e-graph bridge error classification.
+type EGraphBridgeErrKind = eg_pass.EGraphBridgeErrKind;
+
+/// Re-exported per-function verified e-graph certificate entry.
+type EGraphCertEntry = eg_pass.EGraphCertEntry;
+
+/// Re-exported e-graph pass configuration.
+type EGraphPassConfig = eg_pass.EGraphPassConfig;
+
+/// Re-exported e-graph pass output bundle.
+type EGraphPassOutput = eg_pass.EGraphPassOutput;
+
+/// Re-exported strategy mode enum.
+type OptStrategyMode = strat.OptStrategyMode;
+
+/// Re-exported target kind enum.
+type TargetKind = strat.TargetKind;
+
+/// Re-exported validated strategy schedule.
+type StrategySchedule = strat.StrategySchedule;
+
+/// Re-exported module-derived proof-unlock summary.
+type ProofUnlockSummary = strat.ProofUnlockSummary;
+
+/// Re-exported zero-allocation `@cryptosafe` strategy fast plan.
+type CryptosafeFastPlan = strat.CryptosafeFastPlan;
+
+/// Re-exported optimized `(ZirModule, ModuleRcPlan)` pair.
+type OptimizedModule = runner.OptimizedModule;
+
+/// Re-exported combined output of [optimize_residual_with_certs].
+type MiddleEndOutput = runner.MiddleEndOutput;
+
+/// Re-exported combined output of [run_middle_end_and_ddg].
+type MiddleEndDdgOutput = runner.MiddleEndDdgOutput;
 
 /// Compilation configuration mirroring `zed_driver::CompileConfig`.
 ///
@@ -41,13 +99,10 @@ middle_end_level_name(level: MiddleEndLevel) -> Utf8String = match level {
 /// - [middle_end]: Middle-end optimization level (`#meRelease` by default).
 struct CompileConfig { stage_limits: StageLimits, use_prelude: bool, middle_end: MiddleEndLevel }
 
+/// Returns Rust-matching debug label (`"Off"`, `"Debug"`, or `"Release"`) for [level].
+middle_end_level_name(level: MiddleEndLevel) -> Utf8String = me_guard.middle_end_level_name(level);
+
 /// Constructs default [CompileConfig] at [level].
-///
-/// ## Params
-/// - [level]: Middle-end level.
-///
-/// ## Returns
-/// Configured [CompileConfig].
 compile_config_at(level: MiddleEndLevel) -> CompileConfig = CompileConfig(
   stage_limits: stage_limits_default(),
   use_prelude: true,
@@ -55,40 +110,7 @@ compile_config_at(level: MiddleEndLevel) -> CompileConfig = CompileConfig(
 );
 
 /// Constructs default release [CompileConfig].
-///
-/// ## Returns
-/// Default release [CompileConfig].
 compile_config_default() -> CompileConfig = compile_config_at(#meRelease);
-
-/// Counters describing one middle-end run over a compiled unit (`zed_driver::MiddleEndReport`).
-///
-/// ## Fields
-/// - [level]: Active [MiddleEndLevel].
-/// - [skipped]: Reason optimization was skipped, or `#none`.
-/// - [applied]: Whether the residual module was replaced by the optimized module.
-/// - [law_rewrites]: Algebraic-law rewrites applied.
-/// - [fusions]: Weld fusions applied.
-/// - [deforested]: Intermediate collections removed by fusion.
-/// - [cert_steps]: Steps in the combined certificate replayed by `zed-verify`.
-/// - [fold_plans]: Fold plans extracted from the optimized module.
-/// - [egraph_funcs]: Functions saturated and extracted through the e-graph.
-/// - [egraph_merges]: E-graph rule merges across all saturated functions.
-/// - [nodes_before]: Node count of residual module before optimization.
-/// - [nodes_after]: Node count of residual module after optimization.
-struct MiddleEndReport {
-  level: MiddleEndLevel,
-  skipped: Utf8String | #none,
-  applied: bool,
-  law_rewrites: int,
-  fusions: int,
-  deforested: int,
-  cert_steps: int,
-  fold_plans: int,
-  egraph_funcs: int,
-  egraph_merges: int,
-  nodes_before: int,
-  nodes_after: int,
-}
 
 /// Creates a default zeroed [MiddleEndReport] for [level] and initial node count [nodes_before].
 ///
@@ -98,138 +120,27 @@ struct MiddleEndReport {
 ///
 /// ## Returns
 /// Baseline [MiddleEndReport].
-middle_end_report_new(level: MiddleEndLevel, nodes_before: int) -> MiddleEndReport = MiddleEndReport(
-  level:,
-  skipped: #none,
-  applied: false,
-  law_rewrites: 0,
-  fusions: 0,
-  deforested: 0,
-  cert_steps: 0,
-  fold_plans: 0,
-  egraph_funcs: 0,
-  egraph_merges: 0,
-  nodes_before:,
-  nodes_after: nodes_before,
-);
+middle_end_report_new(
+  level: MiddleEndLevel,
+  nodes_before: int,
+) -> MiddleEndReport = me_guard.middle_end_report_new(level, nodes_before);
 
-/// Total algebraic law rewrites plus Weld fusions applied.
-///
-/// ## Params
-/// - [rep]: Middle-end report.
-///
-/// ## Returns
-/// `rep.law_rewrites + rep.fusions`.
-middle_end_report_rewrites(rep: MiddleEndReport) -> int = rep.law_rewrites + rep.fusions;
+/// Total algebraic law rewrites plus Weld fusions applied on [rep].
+middle_end_report_rewrites(rep: MiddleEndReport) -> int = me_guard.middle_end_report_rewrites(rep);
 
 /// Formats [rep] identically to Rust `Display for MiddleEndReport`.
-///
-/// ## Params
-/// - [rep]: Middle-end report.
-///
-/// ## Returns
-/// Formatted telemetry summary line.
-middle_end_report_display(rep: MiddleEndReport) -> Utf8String {
-  base = "middle-end: level="
-    ++ middle_end_level_name(rep.level)
-    ++ " applied="
-    ++ (if rep.applied then "true" else "false")
-    ++ " law_rewrites="
-    ++ int_to_str(rep.law_rewrites)
-    ++ " fusions="
-    ++ int_to_str(rep.fusions)
-    ++ " deforested="
-    ++ int_to_str(rep.deforested)
-    ++ " cert_steps="
-    ++ int_to_str(rep.cert_steps)
-    ++ " fold_plans="
-    ++ int_to_str(rep.fold_plans)
-    ++ " egraph_funcs="
-    ++ int_to_str(rep.egraph_funcs)
-    ++ " egraph_merges="
-    ++ int_to_str(rep.egraph_merges)
-    ++ " nodes="
-    ++ int_to_str(rep.nodes_before)
-    ++ "->"
-    ++ int_to_str(rep.nodes_after);
-  match rep.skipped { #none -> base, reason -> base ++ " skipped=" ++ reason }
-}
+middle_end_report_display(rep: MiddleEndReport) -> Utf8String = me_guard.middle_end_report_display(rep);
 
-/// Returns the name of the first attached [ZirModule] table compaction does not carry across, or `#none`.
-///
-/// Mirrors `crates/zed-driver/src/middle_end.rs::unsupported_table` in exact precedence order.
-///
-/// ## Params
-/// - [m]: Candidate [ZirModule].
-///
-/// ## Returns
-/// Table name string or `#none` when safe to optimize.
-unsupported_table(m: ZirModule) -> Utf8String | #none {
-  if m.ddg_ranks.len > 0 { "ddg_ranks" } else if m.theta_plans.len > 0 {
-    "theta_plans"
-  } else if m.frame_plans.len > 0 { "frame_plans" } else if m.patch_plans.len > 0 {
-    "patch_plans"
-  } else if m.splice_plans.len > 0 { "splice_plans" } else if m.stream_plans.len > 0 {
-    "stream_plans"
-  } else if m.dag_schedules.len > 0 { "dag_schedules" } else if m.intrinsics.len > 0 {
-    "intrinsics"
-  } else if m.cryptosafe_funcs.len > 0 { "cryptosafe_funcs" } else if m.cpu_tiers.len > 0 {
-    "cpu_tiers"
-  } else if m.tier_variants.len > 0 { "tier_variants" } else { #none }
-}
+/// Returns the name of the first attached `ZirModule` table in [m] skipped by compaction, or `#none`.
+unsupported_table(m: ZirModule) -> Utf8String | #none = me_guard.unsupported_table(m);
 
 /// Resets every input `#unique` alias edge fact in [m] to `#unknown` (`untrusted_unique`).
-///
-/// ## Params
-/// - [m]: Input [ZirModule].
-///
-/// ## Returns
-/// Sanitized [ZirModule] with zero unproved `#unique` alias claims.
-untrusted_unique(m: ZirModule) -> ZirModule {
-  next_facts = loop i {
-    initial .out: [EdgeFact] = [];
-    while i < m.edge_facts.len;
-    out' = match m.edge_facts[i] {
-      #outOfBounds -> out,
-      fact -> {
-        sanitized = match fact.alias { #unique -> fact with { alias = #unknown }, _ -> fact };
-        out.push(sanitized)
-      },
-    };
-  }.out;
-  m with { edge_facts = next_facts }
-}
+untrusted_unique(m: ZirModule) -> ZirModule = me_guard.untrusted_unique(m);
 
-/// Classification of e-graph bridge error kinds for fail-closed middle-end admission.
-///
-/// ## Variants
-/// - [#egInvalidFunction]: Non-single-result or unsupported function shape (skippable).
-/// - [#egUnsupportedNode]: Unsupported ZIR op/type/region (skippable).
-/// - [#egBudgetExceeded]: Arena node/class/rebuild/AC-arity budget cap reached (skippable).
-/// - [#egIntegrityFailure]: Cert emission, reconstruction, secret invariant, or ZIR error (fatal).
-type EGraphBridgeErrKind = #egInvalidFunction | #egUnsupportedNode | #egBudgetExceeded | #egIntegrityFailure;
+/// Returns `true` strictly for explicitly non-fatal e-graph skip [kind] (`is_skippable_egraph_err`).
+is_skippable_egraph_err(kind: EGraphBridgeErrKind) -> bool = eg_pass.is_skippable_egraph_err(kind);
 
-/// Returns `true` strictly for explicitly non-fatal e-graph skip reasons (`is_skippable_egraph_err`).
-///
-/// ## Params
-/// - [kind]: Classified e-graph bridge error kind.
-///
-/// ## Returns
-/// `true` iff skippable; `false` forces fail-closed compilation error.
-is_skippable_egraph_err(kind: EGraphBridgeErrKind) -> bool = match kind {
-  #egInvalidFunction -> true,
-  #egUnsupportedNode -> true,
-  #egBudgetExceeded -> true,
-  #egIntegrityFailure -> false,
-};
-
-/// Enforces `Grade::Proved` on an independently verified e-graph or combined certificate.
-///
-/// ## Params
-/// - [grade]: Evidence [Grade] returned by `verify`.
-///
-/// ## Returns
-/// `#ok` when `#proved`, else `#err(DriverError)`.
+/// Enforces `#proved` on an independently verified certificate [grade].
 check_middle_end_proved_grade(grade: Grade) -> #ok | #err(DriverError) = match grade {
   #proved -> #ok,
   #assumed -> #err(#errOracleMismatch("r3-opt verify grade", "Proved", "Assumed")),
@@ -237,10 +148,189 @@ check_middle_end_proved_grade(grade: Grade) -> #ok | #err(DriverError) = match g
   #axiom -> #err(#errOracleMismatch("r3-opt verify grade", "Proved", "Axiom")),
 };
 
-/// Plans middle-end execution gating for [m] at [level], returning either a skip report or ready status.
+/// Replays [cert] under strict default policy and requires `#proved`.
+check_egraph_cert(cert: EGraphCert) -> #ok | #err(DriverError) = eg_pass.check_egraph_cert(cert);
+
+/// Replays [cert] under explicit [policy] and requires `#proved`.
 ///
 /// ## Params
-/// - [m]: Candidate residual [ZirModule].
+/// - [cert]: E-graph equivalence certificate.
+/// - [policy]: Caller `VerifyPolicy`.
+///
+/// ## Returns
+/// `#ok(EGraphVerifyReport)` or `#err(DriverError)`.
+check_egraph_cert_with_policy(cert: EGraphCert, policy: VerifyPolicy) -> #ok(EGraphVerifyReport)
+  | #err(DriverError) = eg_pass.check_egraph_cert_with_policy(cert, policy);
+
+/// Solves optimal tropical costs over an e-graph snapshot via Tarjan-SCC Newtonian iteration.
+///
+/// ## Params
+/// - [snap]: Compact e-graph snapshot.
+/// - [root]: Root canonical e-class id.
+/// - [cfg]: Newtonian iteration and SCC dimension caps.
+///
+/// ## Returns
+/// `#ok((root_cost, scc_count))` or `#err(DriverError)`.
+solve_egraph_newton_costs(snap: eg_newton.EGraphSnapshot, root: int, cfg: eg_newton.NewtonConfig) -> #ok(
+  (int, int),
+)
+  | #err(DriverError) = eg_newton.solve_egraph_newton_costs(snap, root, cfg);
+
+/// Returns the host native [TargetKind].
+host_target_kind() -> TargetKind = strat.host_target_kind();
+
+/// Maps `(level, has_cryptosafe)` onto the authoritative [OptStrategyMode].
+///
+/// ## Params
+/// - [level]: Active [MiddleEndLevel].
+/// - [has_cryptosafe]: Whether `@cryptosafe` functions are present.
+///
+/// ## Returns
+/// `#none` for `#meOff`, else `#some(OptStrategyMode)`.
+select_strategy_mode(level: MiddleEndLevel, has_cryptosafe: bool) -> #none
+  | #some(OptStrategyMode) = strat.select_strategy_mode(level, has_cryptosafe);
+
+/// Selects and validates optimization and codegen lowering plans.
+///
+/// ## Params
+/// - [level]: Requested [MiddleEndLevel].
+/// - [has_cryptosafe]: Whether `@cryptosafe` applies.
+/// - [target]: Target [TargetKind].
+///
+/// ## Returns
+/// `#ok(#none | #some(StrategySchedule))` or `#err(DriverError)`.
+select_and_validate_strategy(level: MiddleEndLevel, has_cryptosafe: bool, target: TargetKind) -> #ok(
+  #none | #some(StrategySchedule),
+)
+  | #err(DriverError) = strat.select_and_validate_strategy(level, has_cryptosafe, target);
+
+/// Validates the concrete optimization and codegen plans for a non-`Off` [mode].
+///
+/// ## Params
+/// - [mode]: Active [OptStrategyMode].
+/// - [level]: Requested [MiddleEndLevel].
+/// - [target]: Target [TargetKind].
+///
+/// ## Returns
+/// `#ok(StrategySchedule)` or `#err(DriverError)`.
+validate_strategy_for_mode(mode: OptStrategyMode, level: MiddleEndLevel, target: TargetKind) -> #ok(
+  StrategySchedule,
+)
+  | #err(DriverError) = strat.validate_strategy_for_mode(mode, level, target);
+
+/// Fast-path `@cryptosafe` strategy and lowering-plan validator for [target].
+validate_cryptosafe_fast_path(target: TargetKind) -> #ok(CryptosafeFastPlan)
+  | #err(DriverError) = strat.validate_cryptosafe_fast_path(target);
+
+/// Computes module-level safe niche unboxing and DDG proof unlocks.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [trace_cert]: Optional `TraceOrderCert`.
+/// - [schedule]: Active validated [StrategySchedule].
+///
+/// ## Returns
+/// `#ok(ProofUnlockSummary)` or `#err(DriverError)`.
+compute_module_proof_unlocks(
+  m: ZirModule,
+  trace_cert: #none | #some(TraceOrderCert),
+  schedule: StrategySchedule,
+) -> #ok(ProofUnlockSummary) | #err(DriverError) = strat.compute_module_proof_unlocks(
+  m,
+  trace_cert,
+  schedule,
+);
+
+/// Enriches [report] with module-bound DDG unlocks after DDG attachment.
+///
+/// ## Params
+/// - [report]: Incoming [MiddleEndReport].
+/// - [m_opt]: Optional residual `ZirModule`.
+/// - [trace_cert]: Optional `TraceOrderCert`.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `#ok(updated_report)` or `#err(DriverError)`.
+enrich_report_with_ddg_unlocks(
+  report: MiddleEndReport,
+  m_opt: #none | #some(ZirModule),
+  trace_cert: #none | #some(TraceOrderCert),
+  interner: StringInterner,
+) -> #ok(MiddleEndReport) | #err(DriverError) = strat.enrich_report_with_ddg_unlocks(
+  report,
+  m_opt,
+  trace_cert,
+  interner,
+);
+
+/// Formats `--remarks=opt` / `--remarks=reactive` diagnostics for [rep]'s reactive counters.
+///
+/// ## Params
+/// - [sp]: Source diagnostic span.
+/// - [rep]: Completed [MiddleEndReport].
+/// - [profile_tag]: Lowercase profile tag (`"balanced"`, etc.).
+///
+/// ## Returns
+/// Structured `DiagDoc` remarks array.
+middle_end_reactive_remarks(
+  sp: Span,
+  rep: MiddleEndReport,
+  profile_tag: Utf8String,
+) -> [DiagDoc] = re_rem.reactive_stats_to_diag_docs(sp, rep.reactive, profile_tag);
+
+/// Renders the plain-text `--remarks=reactive` table from [output].
+middle_end_render_reactive_table(
+  output: re_pass.ReactivePassOutput,
+) -> Utf8String = re_rem.render_reactive_explain_table(output);
+
+/// Formats `--remarks=opt` diagnostics for vector/parallel counters in [rep] under [filter].
+///
+/// ## Params
+/// - [sp]: Source diagnostic span.
+/// - [rep]: Completed [MiddleEndReport].
+/// - [filter]: Active `RemarkFilter`.
+///
+/// ## Returns
+/// Structured `DiagDoc` remarks array.
+middle_end_vector_par_remarks(
+  sp: Span,
+  rep: MiddleEndReport,
+  filter: RemarkFilter,
+) -> [DiagDoc] = vp_pass.remarks_from_vector_par_stats(
+  sp,
+  vp_pass.VectorParStats(
+    vectorized_loops: rep.vectorized_loops,
+    tier_vector_plans: rep.tier_vector_plans,
+    intrinsic_vec_rewrites: rep.intrinsic_vec_rewrites,
+    bilinear_lowerings: rep.bilinear_lowerings,
+    par_fork_chunks: rep.par_fork_chunks,
+    placement_decisions: rep.placement_decisions,
+  ),
+  filter,
+);
+
+/// Runs certified DBSP stream fusion directly over [m].
+run_stream_fuse_pass(m: ZirModule) -> #ok((ZirModule, sf_pass.StreamFusePassReport))
+  | #err(DriverError) = sf_pass.run_stream_fuse_pass(m);
+
+/// Runs certified recursive reuse + Value-Hole TRMC directly over [m].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `#ok(ReuseFuseOutcome)` or `#err(DriverError)`.
+run_reuse_fuse_pass(m: ZirModule, interner: StringInterner) -> #ok(rf_pass.ReuseFuseOutcome)
+  | #err(DriverError) = rf_pass.run_reuse_fuse_pass(m, interner);
+
+/// Returns the minimum parallel fork work-quantum threshold in microseconds (`30`).
+middle_end_min_tau_fork_us() -> int = vp_helpers.min_tau_fork_us();
+
+/// Plans middle-end execution dispatch for [m] at [level], returning either a skip report or ready status.
+///
+/// ## Params
+/// - [m]: Candidate residual `ZirModule`.
 /// - [level]: Requested [MiddleEndLevel].
 ///
 /// ## Returns
@@ -256,3 +346,79 @@ plan_middle_end_run(m: ZirModule, level: MiddleEndLevel) -> #skip(MiddleEndRepor
     },
   }
 }
+
+/// Core middle-end pipeline runner mirroring `crates/zed-driver/src/middle_end.rs::optimize_residual_inner`.
+///
+/// ## Params
+/// - [m]: Residual input `ZirModule`.
+/// - [interner]: String interner.
+/// - [level]: Requested [MiddleEndLevel].
+/// - [allow_rec_transform]: `false` when `@fuel(n)` bounds prohibit cross-function reshaping.
+///
+/// ## Returns
+/// `#ok(MiddleEndOutput)` or `#err(DriverError)`.
+optimize_residual_inner(
+  m: ZirModule,
+  interner: StringInterner,
+  level: MiddleEndLevel,
+  allow_rec_transform: bool,
+) -> #ok(MiddleEndOutput) | #err(DriverError) = runner.optimize_residual_inner(
+  m,
+  interner,
+  level,
+  allow_rec_transform,
+);
+
+/// Optimizes [m] at [level] and returns the complete [MiddleEndOutput] with verified e-graph certificates.
+///
+/// ## Params
+/// - [m]: Residual `ZirModule`.
+/// - [interner]: String interner.
+/// - [level]: Requested [MiddleEndLevel].
+///
+/// ## Returns
+/// `#ok(MiddleEndOutput)` or `#err(DriverError)`.
+optimize_residual_with_certs(m: ZirModule, interner: StringInterner, level: MiddleEndLevel) -> #ok(
+  MiddleEndOutput,
+)
+  | #err(DriverError) = runner.optimize_residual_with_certs(m, interner, level);
+
+/// Optimizes [m] at [level], returning `(optimized_opt, MiddleEndReport)`.
+///
+/// ## Params
+/// - [m]: Residual `ZirModule`.
+/// - [interner]: String interner.
+/// - [level]: Requested [MiddleEndLevel].
+///
+/// ## Returns
+/// `#ok((optimized_opt, MiddleEndReport))` or `#err(DriverError)`.
+optimize_residual(m: ZirModule, interner: StringInterner, level: MiddleEndLevel) -> #ok(
+  (#none | #some(OptimizedModule), MiddleEndReport),
+)
+  | #err(DriverError) = runner.optimize_residual(m, interner, level);
+
+/// Runs the middle end (when `!has_errors`), emits module-bound DDG ranks + `TraceOrderCert`, and enriches
+/// the middle-end report with DDG proof unlocks (`run_middle_end_and_ddg`).
+///
+/// ## Params
+/// - [m]: Residual `ZirModule`.
+/// - [has_errors]: `true` when front-end diagnostics reported errors.
+/// - [fuel_defs]: Per-definition fuel summaries controlling recursive reshaping.
+/// - [interner]: String interner.
+/// - [level]: Requested [MiddleEndLevel].
+///
+/// ## Returns
+/// `#ok(MiddleEndDdgOutput)` or `#err(DriverError)`.
+run_middle_end_and_ddg(
+  m: ZirModule,
+  has_errors: bool,
+  fuel_defs: [rf_pass.FuelDefSummary],
+  interner: StringInterner,
+  level: MiddleEndLevel,
+) -> #ok(MiddleEndDdgOutput) | #err(DriverError) = runner.run_middle_end_and_ddg(
+  m,
+  has_errors,
+  fuel_defs,
+  interner,
+  level,
+);

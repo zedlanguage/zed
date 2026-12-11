@@ -151,13 +151,13 @@ lin_form_add(a: LinForm, b: LinForm) -> LinForm {
   LinForm(coeffs: nc, constant: a.constant + b.constant)
 }
 
-/// Converts `f <= 0` (`sum c_i * x_i <= -constant`) into a canonical sorted [LinearIneq].
+/// Converts `f <= 0` (`sum c_i * x_i <= -constant`) into a canonical sorted `LinearIneq`.
 ///
 /// ## Params
 /// - [f]: Sparse affine form.
 ///
 /// ## Returns
-/// Canonical [LinearIneq] with strictly ascending variable indices.
+/// Canonical `LinearIneq` with strictly ascending variable indices.
 lin_form_into_le_zero(f: LinForm) -> LinearIneq {
   ks = sort_dedup_ints(f.coeffs.keys());
   terms = loop i {
@@ -170,13 +170,13 @@ lin_form_into_le_zero(f: LinForm) -> LinearIneq {
   LinearIneq(terms:, bound: -f.constant)
 }
 
-/// Converts `f < 0` (`sum c_i * x_i <= -constant - 1`) into a canonical sorted [LinearIneq].
+/// Converts `f < 0` (`sum c_i * x_i <= -constant - 1`) into a canonical sorted `LinearIneq`.
 ///
 /// ## Params
 /// - [f]: Sparse affine form.
 ///
 /// ## Returns
-/// Canonical strict integer [LinearIneq].
+/// Canonical strict integer `LinearIneq`.
 lin_form_into_lt_zero(f: LinForm) -> LinearIneq {
   row = lin_form_into_le_zero(f);
   row with { bound = row.bound - 1 }
@@ -266,7 +266,7 @@ ast_to_lin_form(arena: LinAstArena, root: int, var_idx: Map(int, int)) -> #none 
   }
 }
 
-/// Lowers comparison `lhs <op> rhs` (`diff = lhs - rhs`) into canonical [LinearIneq] rows.
+/// Lowers comparison `lhs <op> rhs` (`diff = lhs - rhs`) into canonical `LinearIneq` rows.
 ///
 /// ## Params
 /// - [op]: Comparison operator (`#laLe`, `#laLt`, `#laGe`, `#laGt`, `#laEq`).
@@ -283,7 +283,7 @@ cmp_to_rows(op: LinAstOp, diff: LinForm) -> #none | #some([LinearIneq]) = match 
   _ -> #none,
 };
 
-/// Lowers negated comparison `!(lhs <op> rhs)` (`diff = lhs - rhs`) into canonical [LinearIneq] rows.
+/// Lowers negated comparison `!(lhs <op> rhs)` (`diff = lhs - rhs`) into canonical `LinearIneq` rows.
 ///
 /// ## Params
 /// - [op]: Comparison operator (`#laLe`, `#laLt`, `#laGe`, `#laGt`, `#laNe`).
@@ -300,7 +300,7 @@ negated_cmp_to_rows(op: LinAstOp, diff: LinForm) -> #none | #some([LinearIneq]) 
   _ -> #none,
 };
 
-/// Lowers a conjunction of linear integer comparisons into canonical [LinearIneq] rows.
+/// Lowers a conjunction of linear integer comparisons into canonical `LinearIneq` rows.
 ///
 /// ## Params
 /// - [arena]: Expression arena.
@@ -332,7 +332,7 @@ ast_conj_to_linear_rows(arena: LinAstArena, root: int, var_idx: Map(int, int)) -
               (rf, ru) = rp;
               match cmp_to_rows(op, lin_form_add(lf, lin_form_neg(rf))) {
                 #none -> (rest, rows, used, false),
-                #some(rs) -> (rest, rows.concat(rs), used || lu || ru, true),
+                #some(rs) -> (rest, extend_linear_rows(rows, rs), used || lu || ru, true),
               }
             },
           }
@@ -347,6 +347,13 @@ ast_conj_to_linear_rows(arena: LinAstArena, root: int, var_idx: Map(int, int)) -
   };
   if st.ok then #some((st.rows, st.used)) else #none
 }
+
+/// Appends all inequality rows in [src] onto [dst] in-place at `RC = 1`.
+extend_linear_rows(dst: [LinearIneq], src: [LinearIneq]) -> [LinearIneq] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = match src[i] { #outOfBounds -> out, row -> out.push(row) };
+}.out;
 
 /// Extracts linear inequalities whose infeasibility proves [root] (`!(C_1 && ...)` or `L_1 || ...`).
 ///
@@ -374,7 +381,7 @@ extract_negated_contradiction_rows(arena: LinAstArena, root: int, var_idx: Map(i
         #none -> (rest, rows, saw_disj, false),
         #some(p) -> {
           (rs, _) = p;
-          (rest, rows.concat(rs), saw_disj, true)
+          (rest, extend_linear_rows(rows, rs), saw_disj, true)
         },
       },
       #leBin(op, lhs, rhs) -> if !saw_disj { (rest, rows, saw_disj, false) } else {
@@ -388,7 +395,7 @@ extract_negated_contradiction_rows(arena: LinAstArena, root: int, var_idx: Map(i
                 (rf, _) = rp;
                 match negated_cmp_to_rows(op, lin_form_add(lf, lin_form_neg(rf))) {
                   #none -> (rest, rows, saw_disj, false),
-                  #some(rs) -> (rest, rows.concat(rs), saw_disj, true),
+                  #some(rs) -> (rest, extend_linear_rows(rows, rs), saw_disj, true),
                 }
               },
             }

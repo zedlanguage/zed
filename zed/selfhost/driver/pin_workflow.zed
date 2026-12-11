@@ -64,13 +64,13 @@ check_blocking_pin_errors(diags: [DiagDoc]) -> #ok | #err(DriverError) {
 /// dependency entries while preserving `#pinFile` and `#pinUnknown` entries verbatim.
 ///
 /// ## Params
-/// - [pin_file]: Existing parsed [PinFile].
+/// - [pin_file]: Existing parsed `PinFile`.
 /// - [units]: Active loaded unit pin metadata.
 /// - [active_prelude]: Optional active prelude dotted path.
 /// - [dep_byte_hashes]: Computed dependency byte-tree digests.
 ///
 /// ## Returns
-/// Updated canonical [PinFile].
+/// Updated canonical `PinFile`.
 refresh_pin_entries(
   pin_file: PinFile,
   units: [UnitPinMeta],
@@ -123,7 +123,7 @@ refresh_pin_entries(
 ///
 /// ## Params
 /// - [pins_path]: Lockfile path string (`"<root>/zed.pins"`).
-/// - [existing_pins]: Existing parsed [PinFile].
+/// - [existing_pins]: Existing parsed `PinFile`.
 /// - [old_pins_text]: Existing raw `zed.pins` text, or `#none` when absent.
 /// - [units]: Active loaded unit pin metadata.
 /// - [active_prelude]: Optional active prelude dotted name.

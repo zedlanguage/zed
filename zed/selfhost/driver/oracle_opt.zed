@@ -2,7 +2,7 @@
 //!
 //! Mirrors: crates/zed-driver/src/oracle_opt.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
-import driver.oracle.{OracleConfig, assert_parity, oracle_config_default};
+import driver.oracle.{MainLimits, OracleConfig, assert_parity, oracle_config_default};
 
 import driver.s2_core.types.{DriverError};
 
@@ -32,6 +32,15 @@ r3_opt_oracle_config_default() -> R3OptOracleConfig = R3OptOracleConfig(
   strict_replay: true,
 );
 
+/// Returns `MainLimits` propagated to pre-opt and post-opt JIT runs in `run_r3_opt_differential_oracle`.
+///
+/// ## Params
+/// - [cfg]: Active [R3OptOracleConfig].
+///
+/// ## Returns
+/// Configured `MainLimits` from `cfg.oracle.main_limits`.
+r3_opt_main_limits(cfg: R3OptOracleConfig) -> MainLimits = cfg.oracle.main_limits;
+
 /// Verified parity report returned by the R3-optimized differential oracle (`zed_driver::R3OptOracleReport`).
 ///
 /// ## Fields
@@ -43,7 +52,7 @@ r3_opt_oracle_config_default() -> R3OptOracleConfig = R3OptOracleConfig(
 /// - [steps_applied]: Total verified rewrite + fusion certificate steps applied.
 /// - [law_steps]: Independently replayed algebraic 28-law steps.
 /// - [fusion_steps]: Independently audited Weld fusion steps.
-/// - [verify_grade]: Evidence [Grade] returned by `verify` (`#proved`).
+/// - [verify_grade]: Evidence `Grade` returned by `verify` (`#proved`).
 /// - [max_check_executions]: Maximum per-node checker execution count (`<= 1`).
 struct R3OptOracleReport {
   kernel_canonical: Utf8String,
@@ -61,7 +70,7 @@ struct R3OptOracleReport {
 /// Requires `grade == #proved`, failing closed on weaker or mismatched grades (`ensure_proved_grade`).
 ///
 /// ## Params
-/// - [grade]: Evidence [Grade].
+/// - [grade]: Evidence `Grade`.
 ///
 /// ## Returns
 /// `#ok` or `#err(DriverError)`.
@@ -96,9 +105,9 @@ check_r3_opt_min_steps(steps_applied: int, min_steps_applied: int) -> #ok | #err
 ///
 /// ## Params
 /// - [max_check]: Maximum per-node checker execution count (`<= 1`).
-/// - [va]: Owning [ValArena].
-/// - [kernel_val]: Unoptimized kernel [ValId].
-/// - [post_opt_kernel]: Decoded post-opt JIT [ValId].
+/// - [va]: Owning `ValArena`.
+/// - [kernel_val]: Unoptimized kernel `ValId`.
+/// - [post_opt_kernel]: Decoded post-opt JIT `ValId`.
 /// - [pre_opt_jit]: Pre-opt JIT canonical string.
 /// - [post_opt_jit]: Post-opt JIT canonical string.
 /// - [post_opt_aot]: Post-opt AOT canonical string.

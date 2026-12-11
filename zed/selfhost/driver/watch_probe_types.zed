@@ -1,0 +1,423 @@
+//! Shared error, site, outcome, cache, and promotion types plus lossless `test { ... }` splicing for
+//! `driver.watch_probe`.
+//!
+//! Mirrors: crates/zed-driver/src/watch_probe.rs
+
+import driver.agent_handles.{unwrap_annotated};
+
+import driver.s1_core.text.{dec_str, str_ends_with, str_join, str_slice_byte, str_trim, str_trim_end};
+
+import driver.s2_core.text.{str_rfind_byte, str_starts_with_at};
+
+import driver.workspace_fs.{TextSpanEdit, apply_non_overlapping_edits};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+
+import span.types.{Span, file_id_new};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_expr_span};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.parser.{parse_expr_with_mode, parse_module_with_mode};
+
+/// Synthetic function name prefix for lowered watch probe declarations (`"__zed_watch_probe_"`).
+///
+/// Mirrors `watch_probe::PROBE_PREFIX`.
+///
+/// ## Returns
+/// Probe prefix string.
+probe_prefix() -> Utf8String = "__zed_watch_probe_";
+
+/// Payload for `#wpImpureProbe` in [WatchProbeError].
+///
+/// ## Fields
+/// - [line]: 1-based line number of the watch comment.
+/// - [expr]: Raw probe expression text.
+/// - [reads_external]: Whether the probe reads external state.
+/// - [writes_external]: Whether the probe writes external state.
+struct WatchImpureInfo { line: int, expr: Utf8String, reads_external: bool, writes_external: bool }
+
+/// Fail-closed error emitted when extracting, checking, evaluating, or promoting a watch probe.
+///
+/// Mirrors `watch_probe::WatchProbeError`.
+///
+/// ## Variants
+/// - `#wpEmptyProbe`: Comment `//>` had an empty expression body (`line`).
+/// - `#wpParseError`: Probe expression failed surface syntax parsing (`line`, `detail`).
+/// - `#wpImpureProbe`: Probe reads/writes external ports or impure builtins ([WatchImpureInfo]).
+/// - `#wpCompileError`: Probe failed checking or elaboration (`line`, `detail`).
+/// - `#wpEvalError`: Pure execution failed or leaked heap objects (`line`, `detail`).
+/// - `#wpNotPromotable`: Probe cannot be promoted into an inline `test { ... }` row (`line`, `reason`).
+type WatchProbeError = #wpEmptyProbe(int)
+  | #wpParseError(int, Utf8String)
+  | #wpImpureProbe(WatchImpureInfo)
+  | #wpCompileError(int, Utf8String)
+  | #wpEvalError(int, Utf8String)
+  | #wpNotPromotable(int, Utf8String);
+
+/// Formats a [WatchProbeError] matching Rust `Display for WatchProbeError`.
+///
+/// ## Params
+/// - [err]: Watch probe error to render.
+///
+/// ## Returns
+/// Deterministic error diagnostic string.
+watch_probe_error_display(err: WatchProbeError) -> Utf8String = match err {
+  #wpEmptyProbe(line) -> "line " ++ dec_str(line) ++ ": empty watch probe expression after `//>`",
+  #wpParseError(line, detail) -> "line " ++ dec_str(line) ++ ": watch probe parse error: " ++ detail,
+  #wpImpureProbe(info) -> "line "
+    ++ dec_str(info.line)
+    ++ ": impure watch probe `"
+    ++ info.expr
+    ++ "` rejected (reads_external="
+    ++ (if info.reads_external then "true" else "false")
+    ++ ", writes_external="
+    ++ (if info.writes_external then "true" else "false")
+    ++ ")",
+  #wpCompileError(line, detail) -> "line " ++ dec_str(line) ++ ": watch probe compile error: " ++ detail,
+  #wpEvalError(line, detail) -> "line " ++ dec_str(line) ++ ": watch probe runtime error: " ++ detail,
+  #wpNotPromotable(line, reason) -> "line "
+    ++ dec_str(line)
+    ++ ": watch probe cannot be promoted to test row: "
+    ++ reason,
+};
+
+/// Extracted `//> <expr>` watch probe location inside a `.zed` source buffer.
+///
+/// Mirrors `watch_probe::WatchProbeSite`.
+///
+/// ## Fields
+/// - [line]: 1-based source line number.
+/// - [col]: 1-based column where `//>` begins.
+/// - [line_span]: Exact byte range `(start, end)` of the line including trailing newline if present.
+/// - [expr]: Trimmed Zed expression text following `//>`.
+struct WatchProbeSite { line: int, col: int, line_span: (int, int), expr: Utf8String }
+
+/// Deterministic 1-click code action promoting a pure watch probe into a `test { ... }` row.
+///
+/// Mirrors `watch_probe::PromotedTestRow`.
+///
+/// ## Fields
+/// - [target_fn]: Name of the top-level target function receiving the promoted test row.
+/// - [row_text]: Canonical single test row text (e.g. `5 -> 10,`).
+/// - [test_block_text]: Standalone formatted `test { ... }` trailer snippet.
+/// - [patched_source]: Updated `.zed` source with the row inserted and the `//>` line removed.
+struct PromotedTestRow {
+  target_fn: Utf8String,
+  row_text: Utf8String,
+  test_block_text: Utf8String,
+  patched_source: Utf8String,
+}
+
+/// Evaluated result for a single pure watch probe.
+///
+/// Mirrors `watch_probe::WatchProbeOutcome`.
+///
+/// ## Fields
+/// - [site]: Source site of the watch probe.
+/// - [value]: Surface-formatted observed value (e.g. `"42"`).
+/// - [canonical_value]: Canonical oracle wire value (e.g. `"int:42"`).
+/// - [inferred_type]: Semantic type of the probe expression.
+/// - [alpha_hash]: Alpha-invariant BLAKE3 digest of the probe function.
+/// - [cache_hit]: `true` when served from [WatchProbeCache] without re-execution.
+/// - [promoted_test_row]: Optional deterministic 1-click promote-to-test code action.
+struct WatchProbeOutcome {
+  site: WatchProbeSite,
+  value: Utf8String,
+  canonical_value: Utf8String,
+  inferred_type: Utf8String,
+  alpha_hash: Digest,
+  cache_hit: bool,
+  promoted_test_row: PromotedTestRow | #none,
+}
+
+/// Complete batch report produced by `evaluate_watch_probes`.
+///
+/// Mirrors `watch_probe::WatchProbeBatchReport`.
+///
+/// ## Fields
+/// - [outcomes]: Successfully evaluated pure watch probes in source order.
+/// - [rejected]: Rejected empty, malformed, impure, or ill-typed probes.
+struct WatchProbeBatchReport { outcomes: [WatchProbeOutcome], rejected: [WatchProbeError] }
+
+/// Cached formatted value pair stored in [WatchProbeCache].
+///
+/// Mirrors `watch_probe::CachedProbeVal`.
+///
+/// ## Fields
+/// - [value]: Surface-formatted observed value.
+/// - [canonical_value]: Canonical wire-formatted value.
+struct CachedProbeVal { value: Utf8String, canonical_value: Utf8String }
+
+/// Lookup-only `O(1)` alpha-invariant ZIR/AST-hash cache for pure watch probe values.
+///
+/// Mirrors `watch_probe::WatchProbeCache`.
+///
+/// ## Fields
+/// - [entries]: Map from lowercase hex `Digest` to [CachedProbeVal].
+struct WatchProbeCache { entries: Map(Utf8String, CachedProbeVal) }
+
+/// Per-probe effect and type metadata supplied to `evaluate_watch_probes_on_zir`.
+///
+/// ## Fields
+/// - [reads_external]: Whether type checking observed external reads.
+/// - [writes_external]: Whether type checking observed external writes.
+/// - [inferred_type]: Checked semantic type string.
+struct WatchProbeDeclEffects { reads_external: bool, writes_external: bool, inferred_type: Utf8String }
+
+/// Constructs an empty [WatchProbeCache].
+///
+/// Mirrors `WatchProbeCache::default`.
+///
+/// ## Returns
+/// Empty [WatchProbeCache].
+watch_probe_cache_new() -> WatchProbeCache = WatchProbeCache(entries: Map());
+
+/// Returns the number of cached pure probe verdicts in [cache].
+///
+/// Mirrors `WatchProbeCache::len`.
+///
+/// ## Params
+/// - [cache]: Cache instance.
+///
+/// ## Returns
+/// Number of entries.
+watch_probe_cache_len(cache: WatchProbeCache) -> int = cache.entries.len;
+
+/// Returns `true` when [cache] holds zero entries.
+///
+/// Mirrors `WatchProbeCache::is_empty`.
+///
+/// ## Params
+/// - [cache]: Cache instance.
+///
+/// ## Returns
+/// `true` iff `cache.entries.len == 0`.
+watch_probe_cache_is_empty(cache: WatchProbeCache) -> bool = cache.entries.len == 0;
+
+/// Clears all cached probe entries in [cache].
+///
+/// Mirrors `WatchProbeCache::clear`.
+///
+/// ## Params
+/// - [cache]: Cache instance.
+///
+/// ## Returns
+/// Cleared empty [WatchProbeCache].
+watch_probe_cache_clear(cache: WatchProbeCache) -> WatchProbeCache {
+  _ = cache;
+  WatchProbeCache(entries: Map())
+}
+
+/// Looks up [alpha_hash] in [cache] in `O(1)`.
+///
+/// ## Params
+/// - [cache]: Probe cache.
+/// - [alpha_hash]: Alpha-invariant BLAKE3 digest.
+///
+/// ## Returns
+/// Cached [CachedProbeVal] or `#none`.
+watch_probe_cache_get(cache: WatchProbeCache, alpha_hash: Digest) -> CachedProbeVal
+  | #none = match cache.entries.get(alpha_hash.to_hex) { #notFound -> #none, v -> v };
+
+/// Inserts `(alpha_hash, val)` into [cache] in `O(1)`.
+///
+/// ## Params
+/// - [cache]: Probe cache.
+/// - [alpha_hash]: Alpha-invariant BLAKE3 digest.
+/// - [val]: Observed value pair.
+///
+/// ## Returns
+/// Updated [WatchProbeCache].
+watch_probe_cache_insert(
+  cache: WatchProbeCache,
+  alpha_hash: Digest,
+  val: CachedProbeVal,
+) -> WatchProbeCache = WatchProbeCache(entries: cache.entries.set(alpha_hash.to_hex, val));
+
+/// Formats call arguments of a promoted probe as `()`, `arg`, or `(a, b, ...)`.
+///
+/// Mirrors `watch_probe_purity::format_promoted_args`.
+///
+/// ## Params
+/// - [expr_src]: Trimmed probe expression text.
+/// - [arena]: Expression `AstArena`.
+/// - [args]: Parsed call arguments.
+///
+/// ## Returns
+/// Formatted test-row input column string.
+local format_promoted_args(expr_src: Utf8String, arena: AstArena, args: [CallArg]) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < args.len;
+    acc' = match args[i] {
+      #outOfBounds -> acc,
+      a -> {
+        sp = match a.value {
+          #none -> a.span,
+          v -> match arena_expr_span(arena, v) { #none -> a.span, s -> s },
+        };
+        if sp.start.raw >= 0 && sp.end.raw <= expr_src.byte_len && sp.start.raw <= sp.end.raw {
+          acc.push(str_trim(str_slice_byte(expr_src, sp.start.raw, sp.end.raw)))
+        } else { acc }
+      },
+    };
+  }.acc;
+  if parts.len == 0 { "()" } else if parts.len == 1 { parts[0] else #outOfBounds -> "()" } else {
+    "(" ++ str_join(parts, ", ") ++ ")"
+  }
+}
+
+/// Finds the last byte offset of [needle] in [hay], or `-1`.
+///
+/// ## Params
+/// - [hay]: Haystack string.
+/// - [needle]: Substring to search for.
+///
+/// ## Returns
+/// Last starting byte offset, or `-1`.
+local str_rfind_sub(hay: Utf8String, needle: Utf8String) -> int {
+  nlen = needle.byte_len;
+  if nlen == 0 || nlen > hay.byte_len { -1 } else {
+    loop {
+      initial i = hay.byte_len - nlen;
+      initial .hit = -1;
+      while i >= 0 && hit < 0;
+      if str_starts_with_at(hay, i, needle) {
+        hit' = i;
+      };
+      i' = i - 1;
+    }.hit
+  }
+}
+
+/// Locates a top-level function named [target_fn] inside [top_decls], returning `(decl_span, has_tests)`.
+///
+/// ## Params
+/// - [arena]: Module `AstArena`.
+/// - [top_decls]: Top-level declaration handles.
+/// - [mod_it]: Module `StringInterner`.
+/// - [target_fn]: Function identifier to find.
+///
+/// ## Returns
+/// `(Span, bool)` or `#none`.
+local find_top_fn_decl(
+  arena: AstArena,
+  top_decls: [DeclId],
+  mod_it: StringInterner,
+  target_fn: Utf8String,
+) -> (Span, bool) | #none = loop i {
+  initial .hit: (Span, bool) | #none = #none;
+  while i < top_decls.len && hit is #none;
+  did = top_decls[i] else #outOfBounds -> -1;
+  inner = unwrap_annotated(arena, did);
+  hit' = match arena_decl(arena, inner) {
+    #function(f) -> if interner_resolve_or_empty(mod_it, f.name) == target_fn {
+      match arena_decl_span(arena, did) { #none -> #none, sp -> (sp, f.tests.len > 0) }
+    } else { #none },
+    _ -> #none,
+  };
+}.hit;
+
+/// Losslessly splices [row_text] into [decl_span]'s `test { ... }` trailer and deletes [probe_span].
+///
+/// Mirrors `watch_probe_purity::splice_promoted_row`.
+///
+/// ## Params
+/// - [source]: Full `.zed` source buffer.
+/// - [decl_span]: Byte span of the target top-level function declaration.
+/// - [has_existing_tests]: Whether the function already has a `test { ... }` block.
+/// - [probe_span]: Byte range `(start, end)` of the `//>` comment line to remove.
+/// - [row_text]: Formatted `input -> expected,` test row.
+///
+/// ## Returns
+/// Updated `.zed` source text.
+splice_promoted_row_impl(
+  source: Utf8String,
+  decl_span: Span,
+  has_existing_tests: bool,
+  probe_span: (int, int),
+  row_text: Utf8String,
+) -> Utf8String {
+  ds = decl_span.start.as_usize;
+  de = if decl_span.end.as_usize < source.byte_len then decl_span.end.as_usize else source.byte_len;
+  decl_slice = str_slice_byte(source, ds, de);
+  trimmed = str_trim_end(decl_slice);
+  trim_end_abs = ds + trimmed.byte_len;
+  test_rel = if has_existing_tests then str_rfind_sub(decl_slice, "test") else -1;
+  close_rel = if test_rel >= 0 {
+    str_rfind_byte(str_slice_byte(decl_slice, test_rel, decl_slice.byte_len), 125)
+  } else { -1 };
+  (edit_s, edit_e, ins_text) = if has_existing_tests && test_rel >= 0 && close_rel >= 0 {
+    pos = ds + test_rel + close_rel;
+    prefix = if str_ends_with(str_slice_byte(source, 0, pos), "\n") then "" else "\n";
+    (pos, pos, prefix ++ "    " ++ row_text ++ "\n")
+  } else if str_ends_with(trimmed, ";") {
+    (trim_end_abs - 1, trim_end_abs, " test {\n    " ++ row_text ++ "\n}")
+  } else { (trim_end_abs, trim_end_abs, " test {\n    " ++ row_text ++ "\n}") };
+  (ps, pe) = probe_span;
+  edits = [
+    TextSpanEdit(start: edit_s, end: edit_e, replacement: ins_text),
+    TextSpanEdit(start: ps, end: pe, replacement: ""),
+  ];
+  apply_non_overlapping_edits(source, edits)
+}
+
+/// Deterministically promotes a pure watch probe `//> f(args...)` into a `test { ... }` row on `f`.
+///
+/// Mirrors `watch_probe_purity::promote_probe_to_test_row`.
+///
+/// ## Params
+/// - [source]: Full `.zed` source buffer.
+/// - [site]: Extracted watch probe site.
+/// - [observed_value]: Surface-formatted observed value.
+/// - [mode]: Active `SyntaxMode`.
+///
+/// ## Returns
+/// `#ok(PromotedTestRow)` or `#err(WatchProbeError)`.
+promote_probe_to_test_row_impl(
+  source: Utf8String,
+  site: WatchProbeSite,
+  observed_value: Utf8String,
+  mode: SyntaxMode,
+) -> #ok(PromotedTestRow) | #err(WatchProbeError) {
+  (expr_it, expr_arena, root, errs) = parse_expr_with_mode(file_id_new(0), site.expr, interner_new(), mode);
+  if errs.len > 0 { #err(#wpNotPromotable(site.line, "probe expression did not parse")) } else {
+    match arena_expr(expr_arena, root) {
+      #call(c) -> match arena_expr(expr_arena, c.callee) {
+        #name(fn_sym) -> {
+          target_fn = interner_resolve_or_empty(expr_it, fn_sym);
+          row_text = format_promoted_args(site.expr, expr_arena, c.args) ++ " -> " ++ observed_value ++ ",";
+          test_block_text = "test {\n    " ++ row_text ++ "\n}";
+          (mod_it, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
+          match find_top_fn_decl(parsed.arena, parsed.top_decls, mod_it, target_fn) {
+            #none -> #err(
+              #wpNotPromotable(site.line, "function `" ++ target_fn ++ "` is not declared at top level"),
+            ),
+            (decl_span, has_tests) -> {
+              patched_source = splice_promoted_row_impl(
+                source,
+                decl_span,
+                has_tests,
+                site.line_span,
+                row_text,
+              );
+              #ok(PromotedTestRow(target_fn:, row_text:, test_block_text:, patched_source:))
+            },
+          }
+        },
+        _ -> #err(#wpNotPromotable(site.line, "callee must be a top-level function identifier")),
+      },
+      _ -> #err(
+        #wpNotPromotable(site.line, "only direct top-level function calls `f(args...)` can be promoted"),
+      ),
+    }
+  }
+}

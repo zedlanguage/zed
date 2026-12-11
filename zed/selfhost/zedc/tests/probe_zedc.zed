@@ -282,7 +282,7 @@ probe_test_and_repl() -> Utf8String {
 /// ## Returns
 /// Deterministic pipe-delimited summary string.
 probe_abi_cover_gpu() -> Utf8String {
-  src = "add(a: int, b: int) -> int = a + b;\n";
+  src = "add(a: i64, b: i64) -> i64 = a + b;\n";
   (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
   dump_args = AbiDumpArgs(file: "math.zed", prefix: #none, header: false, json: true, dot_assign: true);
   abi_ok = match cmd_abi_pure(AbiArgs(action: #abiDump(dump_args)), src) {

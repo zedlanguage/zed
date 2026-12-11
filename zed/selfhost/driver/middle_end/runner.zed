@@ -1,0 +1,401 @@
+//! Core middle-end pipeline orchestration (`optimize_residual_inner`, `optimize_residual_with_certs`,
+//! `optimize_residual`, and `run_middle_end_and_ddg`) for `driver.middle_end`.
+//!
+//! Mirrors: crates/zed-driver/src/middle_end.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.ddg_emit.{emit_module_ddg_ranks};
+
+import driver.middle_end.egraph_newton as eg_newton;
+
+import driver.middle_end.egraph_pass as eg_pass;
+
+import driver.middle_end.guard as me_guard;
+
+import driver.middle_end.reactive_pass as re_pass;
+
+import driver.middle_end.reactive_plan.{reactivity_profile_balanced};
+
+import driver.middle_end.reactive_port_types.{port_retention_profile_balanced};
+
+import driver.middle_end.reuse_fuse_pass as rf_pass;
+
+import driver.middle_end.strategy_driver as strat;
+
+import driver.middle_end.stream_fuse_pass as sf_pass;
+
+import driver.middle_end.vector_par_pass as vp_pass;
+
+import driver.s1_core.error.{driver_error_display};
+
+import driver.s2_core.types.{DriverError};
+
+import intern.interner.{StringInterner};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import zir.error_show.{zir_error_show};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.validate.{validate_module};
+
+/// Optimized residual module paired with its re-planned, balanced refcount plan (`OptimizedModule`).
+type OptimizedModule = (ZirModule, ModuleRcPlan);
+
+/// Combined output of [optimize_residual_with_certs] (`MiddleEndOutput`).
+///
+/// ## Fields
+/// - [optimized]: Optimized residual module + balanced RC plan, or `#none` when skipped.
+/// - [report]: Counters, strategy digests, and proof-unlock telemetry.
+/// - [egraph_certs]: Independently verified per-function `EGraphCertEntry` list.
+struct MiddleEndOutput {
+  optimized: #none | #some(OptimizedModule),
+  report: me_guard.MiddleEndReport,
+  egraph_certs: [eg_pass.EGraphCertEntry],
+}
+
+/// Combined output of [run_middle_end_and_ddg] (`MiddleEndDdgOutput`).
+///
+/// ## Fields
+/// - [module]: Updated residual `ZirModule` (with DDG ranks attached when present).
+/// - [rc_plan]: Optional updated `ModuleRcPlan`.
+/// - [middle_end]: Optional `MiddleEndReport` (`#none` when front-end had errors).
+/// - [egraph_certs]: Independently verified per-function `EGraphCertEntry` list.
+/// - [pre_spec_trace_order_cert]: Optional pre-specialization `TraceOrderCert`.
+/// - [trace_order_cert]: Optional post-middle-end `TraceOrderCert`.
+struct MiddleEndDdgOutput {
+  module: ZirModule,
+  rc_plan: #none | #some(ModuleRcPlan),
+  middle_end: #none | #some(me_guard.MiddleEndReport),
+  egraph_certs: [eg_pass.EGraphCertEntry],
+  pre_spec_trace_order_cert: #none | #some(TraceOrderCert),
+  trace_order_cert: #none | #some(TraceOrderCert),
+}
+
+/// Validates [m] and computes a verified Perceus RC plan (`validate_and_plan_rc`).
+local validate_and_plan_rc(m: ZirModule) -> #ok(OptimizedModule) | #err(DriverError) = match validate_module(
+  m,
+) {
+  #err(e) -> #err(#errOpt(zir_error_show(e))),
+  #ok -> me_guard.plan_and_verify_opt_rc(m),
+};
+
+/// Handles modules carrying an unsupported compaction table (`cryptosafe_funcs`, `cpu_tiers`, etc.).
+local handle_skipped_table(
+  m: ZirModule,
+  ad_cleaned: #none | #some(ZirModule),
+  table: Utf8String,
+  level: me_guard.MiddleEndLevel,
+  rep0: me_guard.MiddleEndReport,
+) -> #ok(MiddleEndOutput) | #err(DriverError) {
+  rep1_res: #ok(me_guard.MiddleEndReport) | #err(DriverError) = if table == "cryptosafe_funcs" {
+    match strat.validate_cryptosafe_fast_path(strat.host_target_kind()) {
+      #err(e) -> #err(e),
+      #ok(fast) -> #ok(
+        rep0 with {
+          strategy_digest = fast.strategy_digest,
+          codegen_strategy_digest = fast.codegen_strategy_digest,
+          proof_unlocks = fast.catalog_unlocks,
+          skipped = table,
+        },
+      ),
+    }
+  } else { #ok(rep0 with { skipped = table }) };
+  match rep1_res {
+    #err(e) -> #err(e),
+    #ok(rep1) -> {
+      plan_mod = match ad_cleaned { #some(am) -> am, #none -> m };
+      rep2_res: #ok(me_guard.MiddleEndReport) | #err(DriverError) = if level == #meRelease {
+        vp_pass.run_tier_vector_plan_only(plan_mod, rep1)
+      } else { #ok(rep1) };
+      match rep2_res {
+        #err(e) -> #err(e),
+        #ok(rep2) -> match ad_cleaned {
+          #none -> #ok(MiddleEndOutput(optimized: #none, report: rep2, egraph_certs: [])),
+          #some(early) -> match validate_and_plan_rc(early) {
+            #err(e) -> #err(e),
+            #ok((m_fin, rc)) -> #ok(
+              MiddleEndOutput(
+                optimized: #some((m_fin, rc)),
+                report: rep2 with { nodes_after = m_fin.nodes.len, applied = true },
+                egraph_certs: [],
+              ),
+            ),
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Runs reactive, stream-fuse, and vector/parallel subpasses over `(opt2, rc2)`.
+local run_post_reuse_subpasses(
+  opt2: ZirModule,
+  rc2: ModuleRcPlan,
+  interner: StringInterner,
+  needs_rc1: bool,
+  certs: [eg_pass.EGraphCertEntry],
+  rep2: me_guard.MiddleEndReport,
+) -> #ok((ZirModule, ModuleRcPlan, [eg_pass.EGraphCertEntry], me_guard.MiddleEndReport)) | #err(DriverError) {
+  match re_pass.run_reactive_middle_end_pass(
+    opt2,
+    interner,
+    #none,
+    reactivity_profile_balanced(),
+    port_retention_profile_balanced(),
+    [],
+  ) {
+    #err(e) -> #err(e),
+    #ok(rout) -> {
+      (opt3, rc3) = match rout.rewritten { #some(p) -> p, #none -> (opt2, rc2) };
+      rep3 = rep2 with { reactive = rout.stats };
+      match sf_pass.run_stream_fuse_pass(opt3) {
+        #err(e) -> #err(e),
+        #ok((opt4, sf)) -> {
+          rep4 = rep3 with {
+            stream_plans_fused = sf.plans_optimized,
+            stream_fuse_certs_verified = sf.certs_verified,
+            stream_stages_eliminated = sf.stages_eliminated,
+          };
+          match vp_pass.run_vector_par_passes(opt4, interner, rep4) {
+            #err(e) -> #err(e),
+            #ok((opt5, promoted, rep5)) -> if needs_rc1 || promoted {
+              match validate_and_plan_rc(opt5) {
+                #err(e) -> #err(e),
+                #ok((opt6, rc6)) -> #ok((opt6, rc6, certs, rep5)),
+              }
+            } else { #ok((opt5, rc3, certs, rep5)) },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Runs release-only e-graph, reuse/TRMC, reactive/port, stream-fuse, and vector/parallel subpasses.
+local run_release_subpasses(
+  opt0: ZirModule,
+  rc0: ModuleRcPlan,
+  interner: StringInterner,
+  schedule: strat.StrategySchedule,
+  allow_rec_transform: bool,
+  rep0: me_guard.MiddleEndReport,
+) -> #ok((ZirModule, ModuleRcPlan, [eg_pass.EGraphCertEntry], me_guard.MiddleEndReport)) | #err(DriverError) {
+  eg_cfg = eg_pass.egraph_pass_config_default() with {
+    run_newton_cost_check = schedule.run_newton_fix,
+    newton = eg_newton.newton_config_default(),
+  };
+  match eg_pass.egraph_pass_with_config(opt0, interner, eg_cfg) {
+    #err(e) -> #err(e),
+    #ok(eg) -> {
+      (opt1, needs_rc1) = match eg.module { #some(sp) -> (sp, true), #none -> (opt0, false) };
+      rep1 = rep0 with {
+        egraph_funcs = eg.funcs,
+        egraph_merges = eg.merges,
+        egraph_certs_verified = eg.certs.len,
+        egraph_newton_sccs = eg.newton_sccs,
+      };
+      match rf_pass.run_reuse_fuse_pass_opts(opt1, interner, allow_rec_transform) {
+        #err(e) -> #err(e),
+        #ok(rf) -> {
+          rep2 = rf_pass.record_report(rep1, rf.stats);
+          (opt2, rc2) = match rf.replaced { #some(p) -> p, #none -> (opt1, rc0) };
+          run_post_reuse_subpasses(opt2, rc2, interner, needs_rc1, eg.certs, rep2)
+        },
+      }
+    },
+  }
+}
+
+/// Finalizes strategy digests and module proof unlocks onto [rep_f].
+local finalize_middle_end_output(
+  opt_f: ZirModule,
+  rc_f: ModuleRcPlan,
+  certs: [eg_pass.EGraphCertEntry],
+  rep_f: me_guard.MiddleEndReport,
+  schedule: strat.StrategySchedule,
+) -> #ok(MiddleEndOutput) | #err(DriverError) = match strat.compute_module_proof_unlocks(
+  opt_f,
+  #none,
+  schedule,
+) {
+  #err(e) -> #err(e),
+  #ok(unlocks) -> {
+    fin_rep = rep_f with {
+      strategy_digest = unlocks.strategy_digest,
+      codegen_strategy_digest = unlocks.codegen_plan_digest,
+      proof_unlocks = unlocks.unlocked_proof_count,
+      niche_unboxed = unlocks.niche_unboxed,
+      ddg_vectorizable = unlocks.ddg_vectorizable,
+      nodes_after = opt_f.nodes.len,
+      applied = true,
+    };
+    #ok(MiddleEndOutput(optimized: #some((opt_f, rc_f)), report: fin_rep, egraph_certs: certs))
+  },
+};
+
+/// Core middle-end pipeline runner mirroring `crates/zed-driver/src/middle_end.rs::optimize_residual_inner`.
+///
+/// ## Params
+/// - [m]: Residual input `ZirModule`.
+/// - [interner]: String interner.
+/// - [level]: Requested `MiddleEndLevel`.
+/// - [allow_rec_transform]: `false` when `@fuel(n)` bounds prohibit cross-function reshaping.
+///
+/// ## Returns
+/// `#ok(MiddleEndOutput)` or `#err(DriverError)`.
+optimize_residual_inner(
+  m: ZirModule,
+  interner: StringInterner,
+  level: me_guard.MiddleEndLevel,
+  allow_rec_transform: bool,
+) -> #ok(MiddleEndOutput) | #err(DriverError) {
+  base_rep = me_guard.middle_end_report_new(level, m.nodes.len);
+  match level {
+    #meOff -> #ok(
+      MiddleEndOutput(optimized: #none, report: base_rep with { skipped = "disabled" }, egraph_certs: []),
+    ),
+    _ -> match me_guard.run_ad_opt_pass(m, base_rep) {
+      #err(e) -> #err(e),
+      #ok((ad_cleaned, rep_ad)) -> match me_guard.unsupported_table(m) {
+        #none -> {
+          mode: strat.OptStrategyMode = if level == #meDebug then #osmDebug else #osmR7EGraphSpeed;
+          match strat.validate_strategy_for_mode(mode, level, strat.host_target_kind()) {
+            #err(e) -> #err(e),
+            #ok(schedule) -> {
+              opt_in = match ad_cleaned { #some(am) -> am, #none -> m };
+              cand = me_guard.PipelineOptResult(
+                module: opt_in,
+                law_rewrites: 0,
+                fusions: 0,
+                deforested: 0,
+                cert_steps: 0,
+              );
+              match me_guard.optimize_and_check(opt_in, cand, rep_ad) {
+                #err(e) -> #err(e),
+                #ok(((opt0, rc0), rep0)) -> if schedule.run_egraph {
+                  match run_release_subpasses(opt0, rc0, interner, schedule, allow_rec_transform, rep0) {
+                    #err(e) -> #err(e),
+                    #ok((opt_f, rc_f, certs, rep_f)) -> finalize_middle_end_output(
+                      opt_f,
+                      rc_f,
+                      certs,
+                      rep_f,
+                      schedule,
+                    ),
+                  }
+                } else { finalize_middle_end_output(opt0, rc0, [], rep0, schedule) },
+              }
+            },
+          }
+        },
+        tbl_name -> handle_skipped_table(m, ad_cleaned, tbl_name, level, rep_ad),
+      },
+    },
+  }
+}
+
+/// Optimizes [m] at [level] and returns the complete [MiddleEndOutput] with verified e-graph certificates.
+///
+/// ## Params
+/// - [m]: Residual `ZirModule`.
+/// - [interner]: String interner.
+/// - [level]: Requested `MiddleEndLevel`.
+///
+/// ## Returns
+/// `#ok(MiddleEndOutput)` or `#err(DriverError)`.
+optimize_residual_with_certs(m: ZirModule, interner: StringInterner, level: me_guard.MiddleEndLevel) -> #ok(
+  MiddleEndOutput,
+)
+  | #err(DriverError) = optimize_residual_inner(m, interner, level, true);
+
+/// Optimizes [m] at [level], returning `(optimized_opt, MiddleEndReport)`.
+///
+/// ## Params
+/// - [m]: Residual `ZirModule`.
+/// - [interner]: String interner.
+/// - [level]: Requested `MiddleEndLevel`.
+///
+/// ## Returns
+/// `#ok((optimized_opt, MiddleEndReport))` or `#err(DriverError)`.
+optimize_residual(m: ZirModule, interner: StringInterner, level: me_guard.MiddleEndLevel) -> #ok(
+  (#none | #some(OptimizedModule), me_guard.MiddleEndReport),
+)
+  | #err(DriverError) = match optimize_residual_with_certs(m, interner, level) {
+  #err(e) -> #err(e),
+  #ok(out) -> #ok((out.optimized, out.report)),
+};
+
+/// Runs the middle end (when `!has_errors`), emits module-bound DDG ranks + `TraceOrderCert`, and enriches
+/// the middle-end report with DDG proof unlocks (`run_middle_end_and_ddg`).
+///
+/// ## Params
+/// - [m]: Residual `ZirModule`.
+/// - [has_errors]: `true` when front-end diagnostics reported errors.
+/// - [fuel_defs]: Per-definition fuel summaries controlling recursive reshaping.
+/// - [interner]: String interner.
+/// - [level]: Requested `MiddleEndLevel`.
+///
+/// ## Returns
+/// `#ok(MiddleEndDdgOutput)` or `#err(DriverError)`.
+run_middle_end_and_ddg(
+  m: ZirModule,
+  has_errors: bool,
+  fuel_defs: [rf_pass.FuelDefSummary],
+  interner: StringInterner,
+  level: me_guard.MiddleEndLevel,
+) -> #ok(MiddleEndDdgOutput) | #err(DriverError) {
+  allow_rec = !rf_pass.staged_has_fuel_bounds(fuel_defs);
+  me_res: #ok(
+    (
+      ZirModule,
+      #none | #some(ModuleRcPlan),
+      #none | #some(me_guard.MiddleEndReport),
+      [eg_pass.EGraphCertEntry],
+    ),
+  )
+    | #err(DriverError) = if has_errors { #ok((m, #none, #none, [])) } else {
+    match optimize_residual_inner(m, interner, level, allow_rec) {
+      #err(e) -> #err(e),
+      #ok(out) -> match out.optimized {
+        #none -> #ok((m, #none, #some(out.report), out.egraph_certs)),
+        #some((opt_m, rc)) -> #ok((opt_m, #some(rc), #some(out.report), out.egraph_certs)),
+      },
+    }
+  };
+  match me_res {
+    #err(e) -> #err(e),
+    #ok((m1, rc1, rep_opt, certs)) -> match emit_module_ddg_ranks(m1, interner) {
+      #err(e) -> #err(#errRuntime(driver_error_display(e))),
+      #ok(ddg) -> {
+        final_rep_res: #ok(#none | #some(me_guard.MiddleEndReport)) | #err(DriverError) = match rep_opt {
+          #none -> #ok(#none),
+          #some(rep) -> match strat.enrich_report_with_ddg_unlocks(
+            rep,
+            #some(ddg.module),
+            #some(ddg.cert),
+            interner,
+          ) {
+            #err(e) -> #err(e),
+            #ok(r2) -> #ok(#some(r2)),
+          },
+        };
+        match final_rep_res {
+          #err(e) -> #err(e),
+          #ok(final_rep) -> #ok(
+            MiddleEndDdgOutput(
+              module: ddg.module,
+              rc_plan: rc1,
+              middle_end: final_rep,
+              egraph_certs: certs,
+              pre_spec_trace_order_cert: #none,
+              trace_order_cert: #some(ddg.cert),
+            ),
+          ),
+        }
+      },
+    },
+  }
+}

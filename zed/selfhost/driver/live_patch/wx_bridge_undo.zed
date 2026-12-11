@@ -1,0 +1,311 @@
+//! Extended W^X capability wrappers, LIFO `EvalCodeTable` rollback, error mapping, and `#secret` policy
+//! checks backing `driver.live_patch.wx_bridge` (`design/05-08 §2.1`).
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/wx_bridge.rs
+
+import driver.live_eval.cap.{live_eval_error_atom};
+
+import driver.live_patch.types.{CodeTier, LivePatchCap, LivePatchError, live_patch_cap_new};
+
+import driver.live_patch.wx_page.{
+  EvalCodeTable,
+  EvalError,
+  EvalExecutionTier,
+  EvalFnSlot,
+  EvalFnSlotId,
+  EvalPatchCap,
+  wx_build_eval_patch_cap,
+};
+
+import driver.s1_core.text.{dec_str};
+
+import driver.s1_core.types.{InputTaint};
+
+import driver.s2_core.types.{PortCaps, port_caps_deny_all};
+
+import zir.arr.{get_str};
+
+/// Extended live-patch capability carrying `#secret`/`@cryptosafe` access and source taint alongside
+/// [LivePatchCap] (`design/05-08 §2.1`).
+///
+/// Mirrors `live_patch::LivePatchCap` security extensions.
+///
+/// ## Fields
+/// - [base]: Base [LivePatchCap] port grants and splice authority.
+/// - [allow_secret_access]: Whether `#secret`/`@cryptosafe` functions may be compiled and spliced.
+/// - [source_taint]: Security taint classification (`#clean` or `#untrusted`).
+struct WxPatchCap { base: LivePatchCap, allow_secret_access: bool, source_taint: InputTaint }
+
+/// Constructs a clean [WxPatchCap] with explicit port capability grants and splice authority.
+///
+/// ## Params
+/// - [granted_caps]: Allowed runtime port capabilities.
+/// - [allow_splice]: Whether slot mutation and splicing are authorized.
+///
+/// ## Returns
+/// Configured [WxPatchCap].
+wx_patch_cap_new(granted_caps: PortCaps, allow_splice: bool) -> WxPatchCap = WxPatchCap(
+  base: live_patch_cap_new(granted_caps, allow_splice),
+  allow_secret_access: false,
+  source_taint: #clean,
+);
+
+/// Wraps an existing [LivePatchCap] as a clean, non-secret [WxPatchCap].
+///
+/// ## Params
+/// - [base]: Base [LivePatchCap].
+///
+/// ## Returns
+/// Wrapped [WxPatchCap].
+wx_patch_cap_from_base(base: LivePatchCap) -> WxPatchCap = WxPatchCap(
+  base:,
+  allow_secret_access: false,
+  source_taint: #clean,
+);
+
+/// Configures whether `#secret`/`@cryptosafe` functions may be compiled and spliced under [cap].
+///
+/// ## Params
+/// - [cap]: Target [WxPatchCap].
+/// - [allow]: Secret authorization flag.
+///
+/// ## Returns
+/// Updated [WxPatchCap].
+wx_patch_cap_with_secret(cap: WxPatchCap, allow: bool) -> WxPatchCap = cap with {
+  allow_secret_access = allow,
+};
+
+/// Sets the security taint classification inherited by code patched under [cap].
+///
+/// ## Params
+/// - [cap]: Target [WxPatchCap].
+/// - [taint]: Input taint classification.
+///
+/// ## Returns
+/// Updated [WxPatchCap].
+wx_patch_cap_with_taint(cap: WxPatchCap, taint: InputTaint) -> WxPatchCap = cap with { source_taint = taint };
+
+/// Projects [cap] into the corresponding `live_eval` [EvalPatchCap].
+///
+/// ## Params
+/// - [cap]: Active [WxPatchCap].
+///
+/// ## Returns
+/// Equivalent [EvalPatchCap].
+wx_patch_cap_to_eval(cap: WxPatchCap) -> EvalPatchCap = wx_build_eval_patch_cap(
+  cap.base.granted_caps,
+  cap.base.allow_splice,
+  cap.allow_secret_access,
+  cap.source_taint,
+);
+
+/// Recorded mutation on the embedded [EvalCodeTable] for strict LIFO rollback during transactional abort.
+///
+/// Mirrors `wx_bridge::EvalUndoOp`.
+///
+/// ## Variants
+/// - `#euAddedSlot`: Newly pushed slot at `eval_slot`.
+/// - `#euReplacedSlot`: Replaced slot `(eval_slot, prev_slot, prev_table_epoch, had_old_page)`.
+/// - `#euRemovedSlot`: Tombstoned slot `(eval_slot, prev_table_epoch, prev_slot_epoch, had_page)`.
+type EvalUndoOp = #euAddedSlot(EvalFnSlotId)
+  | #euReplacedSlot(EvalFnSlotId, EvalFnSlot, int, bool)
+  | #euRemovedSlot(EvalFnSlotId, int, int, bool);
+
+/// Undoes one `#euAddedSlot` mutation on [eval_table].
+local rollback_one_add(eval_table: EvalCodeTable, es: EvalFnSlotId) -> EvalCodeTable {
+  if eval_table.slots.len != es.raw + 1 { eval_table } else {
+    match eval_table.slots.pop() {
+      #empty -> eval_table,
+      (rest, popped) -> {
+        res1 = match popped.code_page {
+          #none -> eval_table.resident_pages,
+          #some(pg) -> eval_table.resident_pages.remove(pg.page_id.raw),
+        };
+        eval_table with { slots = rest, resident_pages = res1 }
+      },
+    }
+  }
+}
+
+/// Undoes one `#euReplacedSlot` mutation on [eval_table].
+local rollback_one_replace(
+  eval_table: EvalCodeTable,
+  es: EvalFnSlotId,
+  prev_slot: EvalFnSlot,
+  prev_table_ep: int,
+  had_old_page: bool,
+) -> EvalCodeTable {
+  if es.raw < 0 || es.raw >= eval_table.slots.len { eval_table } else {
+    res1 = match eval_table.slots[es.raw] {
+      #outOfBounds -> eval_table.resident_pages,
+      cur -> match cur.code_page {
+        #none -> eval_table.resident_pages,
+        #some(pg) -> eval_table.resident_pages.remove(pg.page_id.raw),
+      },
+    };
+    (ret_q, ret_cnt) = match eval_table.retired_pages.pop() {
+      #empty -> (eval_table.retired_pages, eval_table.retired_page_count),
+      (rest_q, _) -> (
+        rest_q,
+        if had_old_page && eval_table.retired_page_count > 0 { eval_table.retired_page_count - 1 } else {
+          eval_table.retired_page_count
+        },
+      ),
+    };
+    slots1 = eval_table.slots.set(es.raw, prev_slot) else #outOfBounds -> [];
+    eval_table with {
+      slots = slots1,
+      resident_pages = res1,
+      current_epoch = prev_table_ep,
+      retired_pages = ret_q,
+      retired_page_count = ret_cnt,
+    }
+  }
+}
+
+/// Undoes one `#euRemovedSlot` mutation on [eval_table].
+local rollback_one_remove(
+  eval_table: EvalCodeTable,
+  es: EvalFnSlotId,
+  prev_table_ep: int,
+  prev_slot_ep: int,
+  had_page: bool,
+) -> EvalCodeTable {
+  if es.raw < 0 || es.raw >= eval_table.slots.len { eval_table } else {
+    match eval_table.slots[es.raw] {
+      #outOfBounds -> eval_table,
+      cur -> {
+        (restored_pg, ret_q, ret_cnt) = if had_page {
+          match eval_table.retired_pages.pop() {
+            #empty -> (cur.code_page, eval_table.retired_pages, eval_table.retired_page_count),
+            (rest_q, item) -> (
+              item.page,
+              rest_q,
+              if eval_table.retired_page_count > 0 then eval_table.retired_page_count - 1 else 0,
+            ),
+          }
+        } else { (cur.code_page, eval_table.retired_pages, eval_table.retired_page_count) };
+        upd = cur with { removed = false, epoch = prev_slot_ep, code_page = restored_pg };
+        slots1 = eval_table.slots.set(es.raw, upd) else #outOfBounds -> [];
+        eval_table with {
+          slots = slots1,
+          current_epoch = prev_table_ep,
+          retired_pages = ret_q,
+          retired_page_count = ret_cnt,
+        }
+      },
+    }
+  }
+}
+
+/// Replays [ops] in strict reverse LIFO order on [eval_table] during transactional abort.
+///
+/// Mirrors `wx_bridge::rollback_eval_ops`.
+///
+/// ## Params
+/// - [eval_table]: Embedded `EvalCodeTable` to restore.
+/// - [ops]: Recorded undo operations in forward order.
+///
+/// ## Returns
+/// Restored [EvalCodeTable].
+rollback_eval_ops(eval_table: EvalCodeTable, ops: [EvalUndoOp]) -> EvalCodeTable = loop {
+  initial i = ops.len - 1;
+  initial .tbl = eval_table;
+  while i >= 0;
+  tbl' = match ops[i] {
+    #outOfBounds -> tbl,
+    #euAddedSlot(es) -> rollback_one_add(tbl, es),
+    #euReplacedSlot(es, prev_slot, prev_ep, had_old) -> rollback_one_replace(
+      tbl,
+      es,
+      prev_slot,
+      prev_ep,
+      had_old,
+    ),
+    #euRemovedSlot(es, prev_ep, prev_slot_ep, had_pg) -> rollback_one_remove(
+      tbl,
+      es,
+      prev_ep,
+      prev_slot_ep,
+      had_pg,
+    ),
+  };
+  i' = i - 1;
+}.tbl;
+
+/// Exhaustively translates a `live_eval` [EvalError] into a [LivePatchError].
+///
+/// Mirrors `wx_bridge::map_eval_err`.
+///
+/// ## Params
+/// - [name]: Target function or operation name for diagnostic context.
+/// - [err]: Underlying `live_eval` error.
+///
+/// ## Returns
+/// Mapped [LivePatchError].
+map_eval_err(name: Utf8String, err: EvalError) -> LivePatchError = match err {
+  #capDenied(reason) -> #lpCapabilityDenied(reason),
+  #invalidZir(reason) -> #lpInvalidZir(name, reason),
+  #compileFailed(ce) -> #lpCompileError(ce.rendered),
+  #fnRemoved(slot) -> #lpFunctionRemoved(slot.raw),
+  #slotNotFound(slot) -> #lpUnknownSlot(slot.raw),
+  #heapLeak(n) -> #lpHeapError("Perceus heap leak (" ++ dec_str(n) ++ " live object(s))"),
+  _ -> #lpIntegrityViolation(
+    "native W^X execution error (" ++ live_eval_error_atom(err) ++ ") in `" ++ name ++ "`",
+  ),
+};
+
+/// Enforces constant-time and clean-authority rules for `#secret`/`@cryptosafe` slots.
+///
+/// Mirrors `wx_bridge::check_secret_slot_policy`.
+///
+/// ## Params
+/// - [cap]: Active [WxPatchCap].
+/// - [name]: Function name.
+/// - [uses_secret]: `true` when the slot touches `#secret` or `@cryptosafe`.
+/// - [tier]: Requested execution tier.
+///
+/// ## Returns
+/// `#ok` or `#err(LivePatchError)`.
+check_secret_slot_policy(cap: WxPatchCap, name: Utf8String, uses_secret: bool, tier: CodeTier) -> #ok
+  | #err(LivePatchError) = if !uses_secret { #ok } else if cap.source_taint == #untrusted
+  || !cap.allow_secret_access {
+  #err(#lpCapabilityDenied("secret/@cryptosafe slot `" ++ name ++ "` requires clean secret-authorized cap"))
+} else if tier == #interpretedZir {
+  #err(#lpCapabilityDenied("constant-time: #secret/@cryptosafe slot `" ++ name ++ "` forbids InterpretedZir"))
+} else { #ok };
+
+/// Converts a `live_patch` [CodeTier] into a `live_eval` [EvalExecutionTier].
+///
+/// Mirrors `wx_bridge::to_eval_tier`.
+///
+/// ## Params
+/// - [tier]: Target [CodeTier].
+///
+/// ## Returns
+/// Matching [EvalExecutionTier].
+to_eval_tier(tier: CodeTier) -> EvalExecutionTier = match tier {
+  #interpretedZir -> #interpretedZir,
+  #nativeCodePage -> #nativeCodePage,
+};
+
+/// Builds a [PortCaps] bitmask from a list of standard port names (`stdin`, `stdout`, `stderr`, `clock`,
+/// `log`).
+///
+/// Mirrors `wx_bridge::port_caps_from_names`.
+///
+/// ## Params
+/// - [ports]: Port name list.
+///
+/// ## Returns
+/// Derived [PortCaps].
+port_caps_from_names(ports: [Utf8String]) -> PortCaps = loop i {
+  initial .caps = port_caps_deny_all();
+  while i < ports.len;
+  p = get_str(ports, i, "");
+  caps' = if p == "stdin" { caps with { stdin = true } } else if p == "stdout" {
+    caps with { stdout = true }
+  } else if p == "stderr" { caps with { stderr = true } } else if p == "clock" {
+    caps with { clock = true }
+  } else if p == "log" { caps with { log = true } } else { caps };
+}.caps;

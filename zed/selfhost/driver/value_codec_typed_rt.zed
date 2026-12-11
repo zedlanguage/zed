@@ -1,0 +1,249 @@
+//! Bit-exact kernel value comparison, surface formatting, and `RangeBody` decoding helpers.
+//!
+//! Mirrors: crates/zed-driver/src/value_codec_typed.rs (`values_bit_identical`, `write_interval_set_surface`,
+//! `write_bytes_surface`, `write_range_surface`, `decode_range_body`).
+
+import driver.s2_core.text.{bytes_list_eq};
+
+import driver.s2_core.types.{DriverError};
+
+import intern.interner.{SymId};
+
+import kernel.value_types.{
+  ClosedI64,
+  FamilyEntry,
+  IntRange,
+  RecordEntry,
+  ValArena,
+  ValId,
+  int_range_closed,
+  int_range_half_open,
+  int_range_open,
+  val_get,
+};
+
+import num.float.{canon_f64_to_bits};
+
+import num.int.{int_eq, int_from_zed};
+
+import num.rat.{rat_eq};
+
+import resolve.deps.text.{int_to_str};
+
+import rt.heap_coll.{RangeBody, range_flag_inclusive, range_flag_open};
+
+import zir.arr.{get_int};
+
+/// Returns `true` iff two `IntRange` values are structurally identical.
+local int_range_eq_exact(a: IntRange, b: IntRange) -> bool {
+  end_ok = match a.end {
+    #none -> match b.end { #none -> true, _ -> false },
+    ae -> match b.end { #none -> false, be -> int_eq(ae, be) },
+  };
+  a.inclusive == b.inclusive && int_eq(a.start, b.start) && end_ok
+}
+
+/// Returns `true` iff two closed interval arrays are equal element-by-element.
+local interval_list_eq(a: [ClosedI64], b: [ClosedI64]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    ia = a[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0);
+    ib = b[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0);
+    if ia.lo != ib.lo || ia.hi != ib.hi {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Pushes zipped `(xs[i], ys[i])` pairs onto [stack].
+local push_val_pairs(stack: [(ValId, ValId)], xs: [ValId], ys: [ValId]) -> [(ValId, ValId)] = loop i {
+  initial .s = stack;
+  while i < xs.len;
+  x = xs[i] else #outOfBounds -> ValId(raw: 0);
+  y = ys[i] else #outOfBounds -> ValId(raw: 0);
+  s' = s.push((x, y));
+}.s;
+
+/// Checks record keys match and pushes value pairs onto [stack].
+local push_record_pairs(stack: [(ValId, ValId)], ra: [RecordEntry], rb: [RecordEntry]) -> (
+  [(ValId, ValId)],
+  bool,
+) = if ra.len != rb.len { (stack, false) } else {
+  st = loop i {
+    initial .s = stack;
+    initial .ok = true;
+    while i < ra.len && ok;
+    ea = ra[i] else #outOfBounds -> RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+    eb = rb[i] else #outOfBounds -> RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+    if ea.key.raw != eb.key.raw {
+      ok' = false;
+    } else {
+      s' = s.push((ea.val, eb.val));
+    };
+  };
+  (st.s, st.ok)
+};
+
+/// Pushes family `(key, key)` and `(val, val)` pairs onto [stack].
+local push_family_pairs(stack: [(ValId, ValId)], fa: [FamilyEntry], fb: [FamilyEntry]) -> (
+  [(ValId, ValId)],
+  bool,
+) = if fa.len != fb.len { (stack, false) } else {
+  s1 = loop i {
+    initial .s = stack;
+    while i < fa.len;
+    ea = fa[i] else #outOfBounds -> FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    eb = fb[i] else #outOfBounds -> FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    s' = s.push((ea.key, eb.key)).push((ea.val, eb.val));
+  }.s;
+  (s1, true)
+};
+
+/// Returns `true` iff two `ValArena` values are bit-for-bit identical (`-0.0 != +0.0`, canonical NaN equal)
+/// using an explicit iterative pair stack.
+///
+/// Mirrors `value_codec_typed::values_bit_identical`.
+///
+/// ## Params
+/// - [va]: Owning `ValArena`.
+/// - [lhs]: Left `ValId`.
+/// - [rhs]: Right `ValId`.
+///
+/// ## Returns
+/// `true` iff [lhs] and [rhs] are bit-for-bit identical.
+values_bit_identical_impl(va: ValArena, lhs: ValId, rhs: ValId) -> bool {
+  loop {
+    initial stack: [(ValId, ValId)] = [(lhs, rhs)];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    empty_ps: [(ValId, ValId)] = [];
+    (rest, pair) = stack.pop() else #empty -> (empty_ps, (lhs, rhs));
+    (a, b) = pair;
+    (ns, nok) = match val_get(va, a) {
+      #unit -> (rest, match val_get(va, b) { #unit -> true, _ -> false }),
+      #bool(ba) -> (rest, match val_get(va, b) { #bool(bb) -> ba == bb, _ -> false }),
+      #int(ia) -> (rest, match val_get(va, b) { #int(ib) -> int_eq(ia, ib), _ -> false }),
+      #rat(ra) -> (rest, match val_get(va, b) { #rat(rb) -> rat_eq(ra, rb), _ -> false }),
+      #f64(fa) -> (
+        rest,
+        match val_get(va, b) { #f64(fb) -> canon_f64_to_bits(fa) == canon_f64_to_bits(fb), _ -> false },
+      ),
+      #str(sa) -> (rest, match val_get(va, b) { #str(sb) -> sa == sb, _ -> false }),
+      #bytes(ba) -> (rest, match val_get(va, b) { #bytes(bb) -> bytes_list_eq(ba, bb), _ -> false }),
+      #range(ra) -> (rest, match val_get(va, b) { #range(rb) -> int_range_eq_exact(ra, rb), _ -> false }),
+      #intervalSet(ia) -> (
+        rest,
+        match val_get(va, b) { #intervalSet(ib) -> interval_list_eq(ia, ib), _ -> false },
+      ),
+      #unboundKey -> (rest, match val_get(va, b) { #unboundKey -> true, _ -> false }),
+      #atom(na, pa) -> match val_get(va, b) {
+        #atom(nb, pb) -> if na.raw != nb.raw || pa.len != pb.len { (rest, false) } else {
+          (push_val_pairs(rest, pa, pb), true)
+        },
+        _ -> (rest, false),
+      },
+      #tuple(xa) -> match val_get(va, b) {
+        #tuple(xb) -> if xa.len != xb.len then (rest, false) else (push_val_pairs(rest, xa, xb), true),
+        _ -> (rest, false),
+      },
+      #keyPath(xa) -> match val_get(va, b) {
+        #keyPath(xb) -> if xa.len != xb.len then (rest, false) else (push_val_pairs(rest, xa, xb), true),
+        _ -> (rest, false),
+      },
+      #record(ra) -> match val_get(va, b) {
+        #record(rb) -> push_record_pairs(rest, ra, rb),
+        _ -> (rest, false),
+      },
+      #family(fa) -> match val_get(va, b) {
+        #family(fb) -> push_family_pairs(rest, fa, fb),
+        _ -> (rest, false),
+      },
+      _ -> (rest, a.raw == b.raw),
+    };
+    stack' = ns;
+    ok' = nok;
+  }.ok
+}
+
+/// Formats a closed interval list as `IntervalSet([lo..=hi, ...])` (`write_interval_set_surface`).
+///
+/// ## Params
+/// - [ivs]: Sorted closed intervals.
+///
+/// ## Returns
+/// Surface representation string.
+write_interval_set_surface_impl(ivs: [ClosedI64]) -> Utf8String {
+  body = loop i {
+    initial .out = "";
+    while i < ivs.len;
+    iv = ivs[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0);
+    piece = int_to_str(iv.lo) ++ "..=" ++ int_to_str(iv.hi);
+    out' = if i == 0 then piece else out ++ ", " ++ piece;
+  }.out;
+  "IntervalSet([" ++ body ++ "])"
+}
+
+/// Formats raw unsigned bytes as `Bytes(b0, b1, ...)` matching Rust `write_bytes_surface`.
+///
+/// ## Params
+/// - [bs]: Unsigned byte array (`0..=255`).
+///
+/// ## Returns
+/// Surface representation string.
+write_bytes_surface_impl(bs: [int]) -> Utf8String {
+  body = loop i {
+    initial .out = "";
+    while i < bs.len;
+    b = bitAnd(get_int(bs, i, 0), 255);
+    piece = int_to_str(b);
+    out' = if i == 0 then piece else out ++ ", " ++ piece;
+  }.out;
+  "Bytes(" ++ body ++ ")"
+}
+
+/// Formats a runtime `RangeBody` as Zed surface syntax (`a..`, `a..=b`, `a..<b`, plus ` by step`).
+///
+/// Mirrors `value_codec_typed::write_range_surface`.
+///
+/// ## Params
+/// - [b]: Runtime `RangeBody`.
+///
+/// ## Returns
+/// Surface range string.
+write_range_surface_impl(b: RangeBody) -> Utf8String {
+  is_open = bitAnd(b.flags, range_flag_open()) != 0;
+  is_inc = bitAnd(b.flags, range_flag_inclusive()) != 0;
+  core = if is_open { int_to_str(b.start) ++ ".." } else if is_inc {
+    int_to_str(b.start) ++ "..=" ++ int_to_str(b.end)
+  } else { int_to_str(b.start) ++ "..<" ++ int_to_str(b.end) };
+  if b.step != 1 then core ++ " by " ++ int_to_str(b.step) else core
+}
+
+/// Decodes a unit-step runtime `RangeBody` into a kernel `IntRange`, failing closed when `step != 1`.
+///
+/// Mirrors `value_codec_typed::decode_range_body`.
+///
+/// ## Params
+/// - [b]: Runtime `RangeBody`.
+///
+/// ## Returns
+/// `#ok(IntRange)` or `#err(DriverError)`.
+decode_range_body_impl(b: RangeBody) -> #ok(IntRange) | #err(DriverError) {
+  if b.step != 1 {
+    #err(
+      #errRuntime(
+        "cannot decode stepped runtime range (step="
+          ++ int_to_str(b.step)
+          ++ ") into unit-step kernel IntRange",
+      ),
+    )
+  } else {
+    s = int_from_zed(b.start);
+    is_open = bitAnd(b.flags, range_flag_open()) != 0;
+    is_inc = bitAnd(b.flags, range_flag_inclusive()) != 0;
+    if is_open { #ok(int_range_open(s)) } else if is_inc {
+      #ok(int_range_closed(s, int_from_zed(b.end)))
+    } else { #ok(int_range_half_open(s, int_from_zed(b.end))) }
+  }
+}

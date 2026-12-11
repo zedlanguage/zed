@@ -1,0 +1,219 @@
+//! Deterministic RFC-8259 JSON-RPC 2.0 response encoders for stateful `zedc lsp` session methods.
+//!
+//! Mirrors: crates/zedc/src/lsp_session_rpc.rs (JSON response formatting for hover, definition, tokens, inlay
+//! hints, watch probes, livePatch, liveStatus, and fastDevLink).
+
+import diag.text_util.{diag_int_dec};
+
+import zedc.core.json_writer.{
+  jw_begin_field_arr,
+  jw_begin_field_obj,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_raw,
+  jw_field_str,
+  jw_finish,
+  jw_raw_val,
+};
+
+import zedc.lsp_json_lex.{RpcId};
+
+import zedc.lsp_reflow.{begin_rpc_response};
+
+import zedc.lsp_session_rpc_index.{InlayFact, LspHoverInfo, LspLocation, SemanticTokenEntry, WatchProbeEntry};
+
+/// Encodes a `textDocument/hover` response envelope for [info].
+///
+/// ## Params
+/// - [id]: Request [RpcId].
+/// - [info]: Resolved [LspHoverInfo].
+///
+/// ## Returns
+/// JSON-RPC 2.0 response string.
+encode_hover_resp(id: RpcId, info: LspHoverInfo) -> Utf8String {
+  w0 = jw_begin_field_obj(jw_begin_field_obj(begin_rpc_response(id), "result"), "contents");
+  w1 = jw_end_obj(jw_field_str(jw_field_str(w0, "kind", "markdown"), "value", info.markdown));
+  w2 = jw_field_str(jw_field_str(w1, "symbol", info.name), "symbolKind", info.kind);
+  w3 = match info.inferred_type {
+    #none -> jw_field_raw(w2, "inferredType", "null"),
+    ty -> jw_field_str(w2, "inferredType", ty),
+  };
+  w4 = match info.live_version { #none -> w3, ver -> jw_field_int(w3, "liveVersion", ver) };
+  jw_finish(jw_end_obj(jw_end_obj(w4)))
+}
+
+/// Encodes a `textDocument/definition` response envelope for [loc].
+///
+/// ## Params
+/// - [id]: Request [RpcId].
+/// - [loc]: Target [LspLocation].
+///
+/// ## Returns
+/// JSON-RPC 2.0 response string.
+encode_definition_resp(id: RpcId, loc: LspLocation) -> Utf8String {
+  span_len = if loc.end_byte > loc.start_byte then loc.end_byte - loc.start_byte else 0;
+  r0 = jw_field_str(jw_begin_field_obj(begin_rpc_response(id), "result"), "uri", loc.uri);
+  r1 = jw_begin_field_obj(r0, "range");
+  s0 = jw_field_int(jw_field_int(jw_begin_field_obj(r1, "start"), "line", loc.line), "character", loc.col);
+  e0 = jw_field_int(jw_begin_field_obj(jw_end_obj(s0), "end"), "line", loc.line);
+  e1 = jw_end_obj(jw_field_int(e0, "character", loc.col + span_len));
+  jw_finish(jw_end_obj(jw_end_obj(jw_end_obj(e1))))
+}
+
+/// Encodes a `textDocument/semanticTokens/full` response envelope for [toks].
+///
+/// ## Params
+/// - [id]: Request [RpcId].
+/// - [toks]: Delta-encoded semantic tokens.
+///
+/// ## Returns
+/// JSON-RPC 2.0 response string.
+encode_semantic_tokens_resp(id: RpcId, toks: [SemanticTokenEntry]) -> Utf8String {
+  w0 = jw_begin_field_arr(jw_begin_field_obj(begin_rpc_response(id), "result"), "data");
+  w1 = loop i {
+    initial .w = w0;
+    while i < toks.len;
+    w' = match toks[i] {
+      #outOfBounds -> w,
+      t -> {
+        a = jw_raw_val(jw_raw_val(w, diag_int_dec(t.delta_line)), diag_int_dec(t.delta_start));
+        b = jw_raw_val(jw_raw_val(a, diag_int_dec(t.length)), diag_int_dec(t.token_type));
+        jw_raw_val(b, diag_int_dec(t.modifiers))
+      },
+    };
+  }.w;
+  jw_finish(jw_end_obj(jw_end_obj(jw_end_arr(w1))))
+}
+
+/// Encodes a `textDocument/inlayHint` response envelope for [hints].
+///
+/// ## Params
+/// - [id]: Request [RpcId].
+/// - [hints]: Collected [InlayFact] entries.
+///
+/// ## Returns
+/// JSON-RPC 2.0 response string.
+encode_inlay_hints_resp(id: RpcId, hints: [InlayFact]) -> Utf8String {
+  w0 = jw_begin_field_arr(begin_rpc_response(id), "result");
+  w1 = loop i {
+    initial .w = w0;
+    while i < hints.len;
+    w' = match hints[i] {
+      #outOfBounds -> w,
+      h -> {
+        p0 = jw_field_int(jw_begin_field_obj(jw_begin_obj(w), "position"), "line", h.line);
+        p1 = jw_end_obj(jw_field_int(p0, "character", h.col));
+        jw_end_obj(jw_field_str(jw_field_str(p1, "label", h.label), "kind", h.kind))
+      },
+    };
+  }.w;
+  jw_finish(jw_end_obj(jw_end_arr(w1)))
+}
+
+/// Encodes a `zed/watchProbes` response envelope for [probes].
+///
+/// ## Params
+/// - [id]: Request [RpcId].
+/// - [probes]: Collected [WatchProbeEntry] items.
+///
+/// ## Returns
+/// JSON-RPC 2.0 response string.
+encode_watch_probes_resp(id: RpcId, probes: [WatchProbeEntry]) -> Utf8String {
+  w0 = jw_begin_field_arr(begin_rpc_response(id), "result");
+  w1 = loop i {
+    initial .w = w0;
+    while i < probes.len;
+    w' = match probes[i] {
+      #outOfBounds -> w,
+      p -> {
+        a0 = jw_field_str(jw_field_int(jw_begin_obj(w), "line", p.line), "expr", p.expr);
+        a = jw_field_bool(a0, "cacheHit", p.cache_hit);
+        b = match p.status {
+          #watchOk(can, surf) -> {
+            s0 = jw_field_str(jw_field_str(a, "status", "ok"), "canonical", can);
+            jw_field_str(s0, "surface", surf)
+          },
+          #watchRejectedImpure(r) -> jw_field_str(jw_field_str(a, "status", "rejected_impure"), "reason", r),
+          #watchEvalError(r) -> jw_field_str(jw_field_str(a, "status", "eval_error"), "reason", r),
+        };
+        jw_end_obj(b)
+      },
+    };
+  }.w;
+  jw_finish(jw_end_obj(jw_end_arr(w1)))
+}
+
+/// Encodes a `zed/livePatch` response envelope.
+///
+/// ## Params
+/// - [id]: Request [RpcId].
+/// - [uri]: Patched unit URI.
+/// - [fn_name]: Patched function name.
+/// - [exec_ver]: New executable slot version.
+/// - [reclaimed]: Reclaimed code pages count.
+///
+/// ## Returns
+/// JSON-RPC 2.0 response string.
+encode_live_patch_resp(
+  id: RpcId,
+  uri: Utf8String,
+  fn_name: Utf8String,
+  exec_ver: int,
+  reclaimed: int,
+) -> Utf8String {
+  r0 = jw_field_str(jw_begin_field_obj(begin_rpc_response(id), "result"), "uri", uri);
+  r1 = jw_field_str(jw_field_str(r0, "function", fn_name), "checkpoint", "BodyOnlyCutoff");
+  r2 = jw_field_int(jw_field_int(r1, "recompiledCount", 1), "execVersion", exec_ver);
+  r3 = jw_field_int(jw_field_int(r2, "reclaimedCodePages", reclaimed), "retiredCodePages", 0);
+  jw_finish(jw_end_obj(jw_end_obj(jw_field_int(r3, "lldInvocations", 0))))
+}
+
+/// Encodes a `zed/liveStatus` response envelope.
+///
+/// ## Params
+/// - [id]: Request [RpcId].
+/// - [open_units]: Number of tracked open units.
+/// - [epoch]: Workspace edit epoch.
+/// - [live_enabled]: Whether W^X live patching is authorized.
+/// - [lld_count]: Total LLD invocations (`0`).
+/// - [active_slots]: Active executable slots.
+/// - [retired_pages]: Retired code pages awaiting drain.
+/// - [engine_slots]: Engine slot count.
+///
+/// ## Returns
+/// JSON-RPC 2.0 response string.
+encode_live_status_resp(
+  id: RpcId,
+  open_units: int,
+  epoch: int,
+  live_enabled: bool,
+  lld_count: int,
+  active_slots: int,
+  retired_pages: int,
+  engine_slots: int,
+) -> Utf8String {
+  r0 = jw_field_int(jw_begin_field_obj(begin_rpc_response(id), "result"), "openUnits", open_units);
+  r1 = jw_field_bool(jw_field_int(r0, "epoch", epoch), "livePatchEnabled", live_enabled);
+  r2 = jw_field_int(jw_field_int(r1, "totalLldInvocations", lld_count), "activeExecSlots", active_slots);
+  r3 = jw_field_int(jw_field_int(r2, "retiredCodePages", retired_pages), "engineSlots", engine_slots);
+  jw_finish(jw_end_obj(jw_end_obj(r3)))
+}
+
+/// Encodes a `zed/fastDevLink` response envelope.
+///
+/// ## Params
+/// - [id]: Request [RpcId].
+/// - [atoms]: Linked declaration atom count.
+/// - [digest_hex]: Hex digest of linked unit image.
+///
+/// ## Returns
+/// JSON-RPC 2.0 response string.
+encode_fast_dev_link_resp(id: RpcId, atoms: int, digest_hex: Utf8String) -> Utf8String {
+  r0 = jw_field_int(jw_begin_field_obj(begin_rpc_response(id), "result"), "linkedAtoms", atoms);
+  r1 = jw_field_int(jw_field_int(r0, "resolvedRelocs", 0), "lldInvocations", 0);
+  r2 = jw_field_str(jw_field_int(r1, "compilerSyms", 0), "imageDigest", digest_hex);
+  jw_finish(jw_end_obj(jw_end_obj(r2)))
+}

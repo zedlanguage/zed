@@ -118,7 +118,7 @@ sandbox_from_recording_host() -> SandboxedReplayHost = SandboxedReplayHost(sandb
 /// - [#ftFloat]: IEEE-754 float (`f64`).
 /// - [#ftStr]: UTF-8 string (`Utf8String`).
 /// - [#ftRecord(Digest)]: Structural record identified by its canonical schema digest.
-/// - [#ftUnion([Utf8String])]: Closed tagged union with sorted active variant tags.
+/// - [#ftUnion(`Utf8String`)]: Closed tagged union with sorted active variant tags.
 /// - [#ftAny]: Top type (`Any`), supertype of all types.
 type FieldTypeTag = #ftNever
   | #ftInt
@@ -206,7 +206,7 @@ field_type_is_subtype(sub: FieldTypeTag, target: FieldTypeTag) -> bool {
 /// - [#lwInt(int)]: Immediate unboxed integer (`0` heap objects).
 /// - [#lwBool(bool)]: Immediate unboxed boolean (`0` heap objects).
 /// - [#lwStr(Utf8String)]: Heap-allocated UTF-8 rope (`1` live heap object).
-/// - [#lwBytes([int])]: Heap-allocated raw byte buffer (`1` live heap object).
+/// - [#lwBytes(`int`)]: Heap-allocated raw byte buffer (`1` live heap object).
 /// - [#lwAtom(int)]: Immediate unboxed atom (`0` heap objects).
 type LiveWord = #lwInt(int) | #lwBool(bool) | #lwStr(Utf8String) | #lwBytes([int]) | #lwAtom(int);
 

@@ -1,0 +1,477 @@
+//! Version-pinned agent-review and standalone-binary verification subcommands (`skill`, `spec`, `context`,
+//! `check-exe`) for `zedc`.
+//!
+//! Mirrors: crates/zedc/src/agent_review_cmd.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec, str_trim};
+
+import hash.hasher.{hasher_hash_str};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.format.text_util.{join_balanced, str_ends_with, str_strip_prefix};
+
+import zedc.agent_review_extract.{extract_module_spec};
+
+import zedc.agent_review_extract_types.{ModuleSpecSurface};
+
+import zedc.agent_review_pack.{ContextDigest, pack_context_bfs};
+
+import zedc.commands.{zedc_version};
+
+import zedc.core.json_writer.{
+  JsonWriter,
+  jw_begin_field_arr,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+  jw_str_val,
+};
+
+import zedc.core.text.{str_join, str_slice_bytes_safe, str_split_lines};
+
+/// Default token budget for `zedc context` (`512`).
+///
+/// ## Returns
+/// `512`.
+default_context_budget() -> int = 512;
+
+/// Strict default standalone AOT ELF size ceiling in bytes (`1_000_000`, `MAX_STANDALONE_AOT_BYTES`).
+///
+/// ## Returns
+/// `1_000_000`.
+max_standalone_aot_bytes() -> int = 1000000;
+
+/// CLI arguments for `zedc skill`.
+///
+/// Mirrors `SkillArgs`.
+///
+/// ## Fields
+/// - [full]: Print the complete verbatim authoring prompt (`design/ZED_AUTHORING_PROMPT.md`).
+/// - [json]: Emit deterministic `zedc.skill.v1` JSON instead of plain text.
+struct SkillArgs { full: bool = false, json: bool = false }
+
+/// CLI arguments for `zedc spec`.
+///
+/// Mirrors `SpecArgs`.
+///
+/// ## Fields
+/// - [file]: Path to the `.zed` source file.
+/// - [dot_assign]: Parse using `#dotAssign`.
+/// - [json]: Emit deterministic `zedc.spec.v1` JSON instead of plain text.
+struct SpecArgs { file: Utf8String, dot_assign: bool = false, json: bool = false }
+
+/// CLI arguments for `zedc context`.
+///
+/// Mirrors `ContextArgs`.
+///
+/// ## Fields
+/// - [file]: Path to the `.zed` source file.
+/// - [budget]: Maximum deterministic token budget (default `512`).
+/// - [entry]: Optional entry function name (defaults to `main` or first declaration).
+/// - [dot_assign]: Parse using `#dotAssign`.
+/// - [json]: Emit deterministic `zedc.context.v1` JSON instead of plain text.
+struct ContextArgs {
+  file: Utf8String,
+  budget: int = 512,
+  entry: Utf8String | #none = #none,
+  dot_assign: bool = false,
+  json: bool = false,
+}
+
+/// CLI arguments for `zedc check-exe`.
+///
+/// Mirrors `CheckExeArgs`.
+///
+/// ## Fields
+/// - [binary]: Path to the standalone AOT ELF binary to audit.
+/// - [source_or_zir]: Path to the corresponding `.zed` source or `.zir` artifact.
+/// - [max_bytes]: Strict maximum ELF size ceiling in bytes (default `1_000_000`).
+/// - [dot_assign]: Parse `.zed` input using `#dotAssign`.
+/// - [json]: Emit deterministic `zedc.check_exe.v1` JSON instead of plain text.
+struct CheckExeArgs {
+  binary: Utf8String,
+  source_or_zir: Utf8String,
+  max_bytes: int = 1000000,
+  dot_assign: bool = false,
+  json: bool = false,
+}
+
+/// Pure ELF64 section, symbol-denylist, and RPATH audit summary supplied to [cmd_check_exe_pure].
+///
+/// ## Fields
+/// - [total_bytes]: Total binary file size in bytes.
+/// - [text_bytes]: `.text` section size in bytes.
+/// - [rodata_bytes]: `.rodata` section size in bytes.
+/// - [debug_bytes]: `.debug_*` sections total size in bytes.
+/// - [symbol_count]: Number of symbols present.
+/// - [disallowed_symbols]: Any compiler-internal symbols found on the denylist.
+/// - [rpaths]: Any `DT_RPATH` / `DT_RUNPATH` entries found.
+struct ElfAuditSummary {
+  total_bytes: int,
+  text_bytes: int,
+  rodata_bytes: int,
+  debug_bytes: int,
+  symbol_count: int,
+  disallowed_symbols: [Utf8String] = [],
+  rpaths: [Utf8String] = [],
+}
+
+/// Maps `--dot-assign` boolean flag to `SyntaxMode`.
+local review_syntax_mode(dot_assign: bool) -> SyntaxMode = if dot_assign then #dotAssign else #legacy;
+
+/// Appends a JSON string array field [field] with elements [items] onto [w_in].
+local write_str_arr(w_in: JsonWriter, field: Utf8String, items: [Utf8String]) -> JsonWriter {
+  w0 = jw_begin_field_arr(w_in, field);
+  w1 = loop i {
+    initial .w = w0;
+    while i < items.len;
+    w' = jw_str_val(w, items[i] else #outOfBounds -> "");
+  }.w;
+  jw_end_arr(w1)
+}
+
+/// Strips trailing `\n` bytes from [s] matching `trim_end_matches('\n')`.
+local trim_end_lf(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  end = loop {
+    initial .e = bs.len;
+    while e > 0 && (bs[e - 1] else #outOfBounds -> 0) == 10;
+    e' = e - 1;
+  }.e;
+  if end == bs.len then s else str_slice_bytes_safe(s, 0, end)
+}
+
+/// Renders the concise `zedc skill` summary header and section index.
+local render_skill_summary(
+  version: Utf8String,
+  digest: Utf8String,
+  prompt_bytes: int,
+  sections: [Utf8String],
+) -> Utf8String {
+  approx = (prompt_bytes + 3) div 4;
+  short_dig = str_slice_bytes_safe(digest, 0, 12);
+  head = "zedc skill v"
+    ++ version
+    ++ " (prompt_blake3="
+    ++ short_dig
+    ++ ", "
+    ++ diag_int_dec(prompt_bytes)
+    ++ " bytes, ~"
+    ++ diag_int_dec(approx)
+    ++ " tokens)\nsections:\n";
+  parts = loop i {
+    initial .acc: [Utf8String] = [head];
+    while i < sections.len;
+    sec = sections[i] else #outOfBounds -> "";
+    acc' = acc.push("  - " ++ sec ++ "\n");
+  }.acc;
+  tail = "hint: run `zedc skill --full` for the complete verified authoring prompt.";
+  join_balanced(parts.push(tail))
+}
+
+/// Executes `zedc skill [--full] [--json]` purely over [authoring_prompt].
+///
+/// Mirrors `cmd_skill` byte-for-byte.
+///
+/// ## Params
+/// - [args]: Parsed [SkillArgs].
+/// - [authoring_prompt]: Complete authoring reference text (`design/ZED_AUTHORING_PROMPT.md`).
+///
+/// ## Returns
+/// Rendered plain text or `zedc.skill.v1` JSON.
+cmd_skill_pure(args: SkillArgs, authoring_prompt: Utf8String) -> Utf8String {
+  version = zedc_version();
+  digest = hasher_hash_str(#source, authoring_prompt).to_hex;
+  lines = str_split_lines(authoring_prompt);
+  sections = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < lines.len;
+    ln = lines[i] else #outOfBounds -> "";
+    acc' = match str_strip_prefix(ln, "## ") { #none -> acc, rest -> acc.push(str_trim(rest)) };
+  }.acc;
+  pbytes = authoring_prompt.byte_len;
+  content = if args.full { trim_end_lf(authoring_prompt) } else {
+    render_skill_summary(version, digest, pbytes, sections)
+  };
+  if args.json {
+    w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.skill.v1"), "version", version);
+    w1 = jw_field_bool(jw_field_str(w0, "prompt_blake3", digest), "full", args.full);
+    w2 = jw_field_int(jw_field_int(w1, "bytes", pbytes), "approx_tokens", (pbytes + 3) div 4);
+    w3 = jw_field_str(write_str_arr(w2, "sections", sections), "content", content);
+    jw_finish(jw_end_obj(w3))
+  } else { content }
+}
+
+/// Renders a [ModuleSpecSurface] as `zedc.spec.v1` JSON.
+///
+/// ## Params
+/// - [spec]: Extracted [ModuleSpecSurface].
+///
+/// ## Returns
+/// Deterministic JSON string.
+render_spec_json(spec: ModuleSpecSurface) -> Utf8String {
+  w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.spec.v1"), "file", spec.file);
+  w1 = write_str_arr(jw_field_str(w0, "unit_hash", spec.unit_hash), "capabilities", spec.capabilities);
+  w2 = write_str_arr(write_str_arr(w1, "effects", spec.effects), "foreign_calls", spec.foreign_calls);
+  w3 = jw_begin_field_arr(
+    write_str_arr(write_str_arr(w2, "assumptions", spec.assumptions), "bug_markers", spec.bug_markers),
+    "functions",
+  );
+  w4 = loop i {
+    initial .w = w3;
+    while i < spec.functions.len;
+    w' = match spec.functions[i] {
+      #outOfBounds -> w,
+      f -> {
+        a0 = jw_field_bool(jw_field_str(jw_begin_obj(w), "name", f.name), "local", f.is_local);
+        a1 = jw_begin_field_arr(a0, "params");
+        a2 = loop pi {
+          initial .pw = a1;
+          while pi < f.params.len;
+          pw' = match f.params[pi] {
+            #outOfBounds -> pw,
+            p -> jw_end_obj(jw_field_str(jw_field_str(jw_begin_obj(pw), "name", p.name), "type", p.ty)),
+          };
+        }.pw;
+        a3 = jw_field_str(jw_field_str(jw_end_arr(a2), "return_type", f.ret_ty), "signature", f.signature);
+        a4 = write_str_arr(write_str_arr(a3, "effects", f.effects), "capabilities", f.capabilities);
+        a5 = write_str_arr(write_str_arr(a4, "contracts", f.contracts), "foreign_calls", f.foreign_calls);
+        a6 = write_str_arr(write_str_arr(a5, "assumptions", f.assumptions), "bug_markers", f.bug_markers);
+        jw_end_obj(jw_field_bool(a6, "idempotent_write", f.idempotent_write))
+      },
+    };
+  }.w;
+  jw_finish(jw_end_obj(jw_end_arr(w4)))
+}
+
+/// Renders a [ModuleSpecSurface] as concise human-readable plain text.
+///
+/// ## Params
+/// - [spec]: Extracted [ModuleSpecSurface].
+///
+/// ## Returns
+/// Plain text summary.
+render_spec_plain(spec: ModuleSpecSurface) -> Utf8String {
+  head = "spec "
+    ++ spec.file
+    ++ " ("
+    ++ diag_int_dec(spec.functions.len)
+    ++ " function(s), capabilities=["
+    ++ str_join(spec.capabilities, ", ")
+    ++ "], effects=["
+    ++ str_join(spec.effects, ", ")
+    ++ "])";
+  parts = loop i {
+    initial .acc: [Utf8String] = [head];
+    while i < spec.functions.len;
+    acc' = match spec.functions[i] {
+      #outOfBounds -> acc,
+      f -> {
+        vis = if f.is_local then "local " else "";
+        l0 = "\n  " ++ vis ++ f.name ++ " " ++ f.signature;
+        l1 = if f.effects.len > 0 then l0 ++ " effects=[" ++ str_join(f.effects, ", ") ++ "]" else l0;
+        l2 = if f.capabilities.len > 0 then l1 ++ " caps=[" ++ str_join(f.capabilities, ", ") ++ "]" else l1;
+        l3 = if f.contracts.len > 0 then l2 ++ " contracts=[" ++ str_join(f.contracts, ", ") ++ "]" else l2;
+        acc.push(l3)
+      },
+    };
+  }.acc;
+  join_balanced(parts)
+}
+
+/// Executes `zedc spec <FILE> [--dot-assign] [--json]` purely over [source].
+///
+/// ## Params
+/// - [args]: Parsed [SpecArgs].
+/// - [source]: Canonical `.zed` source text.
+///
+/// ## Returns
+/// `#ok(rendered)` or `#err(reason)`.
+cmd_spec_pure(args: SpecArgs, source: Utf8String) -> #ok(Utf8String) | #err(Utf8String) {
+  match extract_module_spec(args.file, source, review_syntax_mode(args.dot_assign)) {
+    #err(e) -> #err(e),
+    #ok(spec) -> #ok(if args.json then render_spec_json(spec) else render_spec_plain(spec)),
+  }
+}
+
+/// Renders a [ContextDigest] as `zedc.context.v1` JSON.
+///
+/// ## Params
+/// - [digest]: Packed [ContextDigest].
+///
+/// ## Returns
+/// Deterministic JSON string.
+render_context_json(digest: ContextDigest) -> Utf8String {
+  w0a = jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.context.v1");
+  w0 = jw_field_str(w0a, "file", digest.file);
+  w1 = jw_field_int(jw_field_str(w0, "entry", digest.entry), "budget", digest.max_tokens);
+  w2 = jw_field_bool(jw_field_int(w1, "tokens_used", digest.tokens_used), "truncated", digest.truncated);
+  w3a = jw_field_int(w2, "included_count", digest.items.len);
+  w3 = jw_field_int(w3a, "omitted_count", digest.omitted.len);
+  w4 = jw_begin_field_arr(write_str_arr(w3, "omitted", digest.omitted), "items");
+  w5 = loop i {
+    initial .w = w4;
+    while i < digest.items.len;
+    w' = match digest.items[i] {
+      #outOfBounds -> w,
+      it -> {
+        a0 = jw_field_int(jw_field_str(jw_begin_obj(w), "name", it.name), "depth", it.depth);
+        a1 = jw_field_str(jw_field_int(a0, "tokens", it.tokens), "signature", it.signature);
+        a2 = write_str_arr(write_str_arr(a1, "effects", it.effects), "capabilities", it.capabilities);
+        jw_end_obj(write_str_arr(a2, "contracts", it.contracts))
+      },
+    };
+  }.w;
+  jw_finish(jw_end_obj(jw_end_arr(w5)))
+}
+
+/// Renders a [ContextDigest] as concise plain text.
+///
+/// ## Params
+/// - [digest]: Packed [ContextDigest].
+///
+/// ## Returns
+/// Plain text digest.
+render_context_plain(digest: ContextDigest) -> Utf8String {
+  tr_s = if digest.truncated then "true" else "false";
+  head = "context "
+    ++ digest.file
+    ++ " (entry="
+    ++ digest.entry
+    ++ ", tokens="
+    ++ diag_int_dec(digest.tokens_used)
+    ++ "/"
+    ++ diag_int_dec(digest.max_tokens)
+    ++ ", truncated="
+    ++ tr_s
+    ++ ", included="
+    ++ diag_int_dec(digest.items.len)
+    ++ ", omitted="
+    ++ diag_int_dec(digest.omitted.len)
+    ++ ")";
+  parts = loop i {
+    initial .acc: [Utf8String] = [head];
+    while i < digest.items.len;
+    acc' = match digest.items[i] {
+      #outOfBounds -> acc,
+      it -> {
+        l0 = "\n  [d="
+          ++ diag_int_dec(it.depth)
+          ++ " tok="
+          ++ diag_int_dec(it.tokens)
+          ++ "] "
+          ++ it.name
+          ++ " "
+          ++ it.signature;
+        l1 = if it.contracts.len > 0 then l0 ++ " contracts=[" ++ str_join(it.contracts, ", ") ++ "]" else l0;
+        acc.push(l1)
+      },
+    };
+  }.acc;
+  join_balanced(parts)
+}
+
+/// Executes `zedc context <FILE> --budget <N> [--entry <fn>] [--dot-assign] [--json]` purely over [source].
+///
+/// ## Params
+/// - [args]: Parsed [ContextArgs].
+/// - [source]: Canonical `.zed` source text.
+///
+/// ## Returns
+/// `#ok(rendered)` or `#err(reason)`.
+cmd_context_pure(args: ContextArgs, source: Utf8String) -> #ok(Utf8String) | #err(Utf8String) {
+  match extract_module_spec(args.file, source, review_syntax_mode(args.dot_assign)) {
+    #err(e) -> #err(e),
+    #ok(spec) -> {
+      digest = pack_context_bfs(spec, args.entry, args.budget);
+      #ok(if args.json then render_context_json(digest) else render_context_plain(digest))
+    },
+  }
+}
+
+/// Renders a passing `zedc check-exe` result in JSON or plain text.
+local render_check_exe_ok(args: CheckExeArgs, s: ElfAuditSummary, source_kind: Utf8String) -> Utf8String {
+  if args.json {
+    w0 = jw_field_bool(jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.check_exe.v1"), "ok", true);
+    w1 = jw_field_str(jw_field_str(w0, "binary", args.binary), "source_or_zir", args.source_or_zir);
+    w2 = jw_field_int(jw_field_str(w1, "source_kind", source_kind), "total_bytes", s.total_bytes);
+    w3 = jw_field_int(jw_field_int(w2, "max_bytes", args.max_bytes), "text_bytes", s.text_bytes);
+    w4 = jw_field_int(jw_field_int(w3, "rodata_bytes", s.rodata_bytes), "debug_bytes", s.debug_bytes);
+    w5 = jw_field_int(jw_field_int(w4, "symbol_count", s.symbol_count), "disallowed_symbols", 0);
+    jw_finish(jw_end_obj(jw_field_int(w5, "rpath_count", 0)))
+  } else {
+    "check-exe OK: "
+      ++ args.binary
+      ++ " ("
+      ++ diag_int_dec(s.total_bytes)
+      ++ " bytes < "
+      ++ diag_int_dec(args.max_bytes)
+      ++ ", text="
+      ++ diag_int_dec(s.text_bytes)
+      ++ ", rodata="
+      ++ diag_int_dec(s.rodata_bytes)
+      ++ ", debug="
+      ++ diag_int_dec(s.debug_bytes)
+      ++ ", symbols="
+      ++ diag_int_dec(s.symbol_count)
+      ++ ", compiler_symbols=0, rpaths=0, source_kind="
+      ++ source_kind
+      ++ ")"
+  }
+}
+
+/// Audits [elf_summary] and [source_or_zir_text] for `zedc check-exe` without host I/O.
+///
+/// Mirrors `cmd_check_exe` checks and formatting byte-for-byte.
+///
+/// ## Params
+/// - [args]: Parsed [CheckExeArgs].
+/// - [elf_summary]: Parsed ELF64 section, symbol, and RPATH audit summary.
+/// - [source_or_zir_text]: Contents of `args.source_or_zir`.
+///
+/// ## Returns
+/// `#ok(rendered)` or `#err(reason)`.
+cmd_check_exe_pure(args: CheckExeArgs, elf_summary: ElfAuditSummary, source_or_zir_text: Utf8String) -> #ok(
+  Utf8String,
+)
+  | #err(Utf8String) {
+  if source_or_zir_text.byte_len == 0 {
+    #err("source/ZIR input `" ++ args.source_or_zir ++ "` is empty")
+  } else {
+    kind_res: #ok(Utf8String) | #err(Utf8String) = if str_ends_with(args.source_or_zir, ".zed") {
+      match extract_module_spec(args.source_or_zir, source_or_zir_text, review_syntax_mode(args.dot_assign)) {
+        #err(e) -> #err(e),
+        #ok(_) -> #ok("zed-source"),
+      }
+    } else { #ok("zir-artifact") };
+    match kind_res {
+      #err(e) -> #err(e),
+      #ok(source_kind) -> if elf_summary.total_bytes >= args.max_bytes {
+        #err(
+          "ELF size "
+            ++ diag_int_dec(elf_summary.total_bytes)
+            ++ " bytes reaches or exceeds budget "
+            ++ diag_int_dec(args.max_bytes)
+            ++ " bytes",
+        )
+      } else if elf_summary.disallowed_symbols.len > 0 {
+        #err(
+          "disallowed symbols linked into standalone ELF: " ++ str_join(elf_summary.disallowed_symbols, ", "),
+        )
+      } else if elf_summary.rpaths.len > 0 {
+        #err(
+          "standalone ELF `"
+            ++ args.binary
+            ++ "` contains disallowed RPATH/RUNPATH entries: "
+            ++ str_join(elf_summary.rpaths, ", "),
+        )
+      } else { #ok(render_check_exe_ok(args, elf_summary, source_kind)) },
+    }
+  }
+}

@@ -180,22 +180,20 @@ sort_deltas_by_node(xs: [(ConeNodeId, int)]) -> [(ConeNodeId, int)] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + width * 2 < n then lo + width * 2 else n;
-        a = cur.slice(lo, mid);
-        b = cur.slice(mid, hi);
-        merged = loop {
-          initial i = 0;
-          initial j = 0;
-          initial out: [(ConeNodeId, int)] = [];
-          while i < a.len || j < b.len;
-          if i >= a.len {
-            out' = out.push(b[j] else #outOfBounds -> def_p);
+        acc' = loop {
+          initial i = lo;
+          initial j = mid;
+          initial out = acc;
+          while i < mid || j < hi;
+          if i >= mid {
+            out' = out.push(cur[j] else #outOfBounds -> def_p);
             j' = j + 1;
-          } else if j >= b.len {
-            out' = out.push(a[i] else #outOfBounds -> def_p);
+          } else if j >= hi {
+            out' = out.push(cur[i] else #outOfBounds -> def_p);
             i' = i + 1;
           } else {
-            ap = a[i] else #outOfBounds -> def_p;
-            bp = b[j] else #outOfBounds -> def_p;
+            ap = cur[i] else #outOfBounds -> def_p;
+            bp = cur[j] else #outOfBounds -> def_p;
             (aid, _) = ap;
             (bid, _) = bp;
             if aid.raw <= bid.raw {
@@ -208,7 +206,6 @@ sort_deltas_by_node(xs: [(ConeNodeId, int)]) -> [(ConeNodeId, int)] {
           };
           out
         };
-        acc' = acc.concat(merged);
         lo' = hi;
       }.acc;
       cur' = next;
@@ -218,7 +215,7 @@ sort_deltas_by_node(xs: [(ConeNodeId, int)]) -> [(ConeNodeId, int)] {
   }
 }
 
-/// Computes canonical BLAKE3 [FactAddr] digest for an integer value.
+/// Computes canonical BLAKE3 `FactAddr` digest for an integer value.
 stage_hash_int_val(v: int) -> FactAddr = fact_hasher_finish(
   fh_write_u64(fact_hasher_new(fact_domain_value()), v),
 );
@@ -299,7 +296,7 @@ init_engine_stats(graph: DirtyConeGraph) -> DirtyConeStats {
   )
 }
 
-/// Initializes an array of [n] zero [FactAddr] digests.
+/// Initializes an array of [n] zero `FactAddr` digests.
 init_zero_digests(n: int) -> [FactAddr] = loop i {
   initial .acc: [FactAddr] = [];
   while i < n;
@@ -321,22 +318,20 @@ sort_digest_pairs(xs: [(ConeNodeId, FactAddr)]) -> [(ConeNodeId, FactAddr)] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + width * 2 < n then lo + width * 2 else n;
-        a = cur.slice(lo, mid);
-        b = cur.slice(mid, hi);
-        merged = loop {
-          initial i = 0;
-          initial j = 0;
-          initial out: [(ConeNodeId, FactAddr)] = [];
-          while i < a.len || j < b.len;
-          if i >= a.len {
-            out' = out.push(b[j] else #outOfBounds -> def_p);
+        acc' = loop {
+          initial i = lo;
+          initial j = mid;
+          initial out = acc;
+          while i < mid || j < hi;
+          if i >= mid {
+            out' = out.push(cur[j] else #outOfBounds -> def_p);
             j' = j + 1;
-          } else if j >= b.len {
-            out' = out.push(a[i] else #outOfBounds -> def_p);
+          } else if j >= hi {
+            out' = out.push(cur[i] else #outOfBounds -> def_p);
             i' = i + 1;
           } else {
-            ap = a[i] else #outOfBounds -> def_p;
-            bp = b[j] else #outOfBounds -> def_p;
+            ap = cur[i] else #outOfBounds -> def_p;
+            bp = cur[j] else #outOfBounds -> def_p;
             (aid, _) = ap;
             (bid, _) = bp;
             if aid.raw <= bid.raw {
@@ -349,7 +344,6 @@ sort_digest_pairs(xs: [(ConeNodeId, FactAddr)]) -> [(ConeNodeId, FactAddr)] {
           };
           out
         };
-        acc' = acc.concat(merged);
         lo' = hi;
       }.acc;
       cur' = next;

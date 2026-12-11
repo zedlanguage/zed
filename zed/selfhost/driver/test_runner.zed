@@ -2,9 +2,21 @@
 //!
 //! Mirrors: crates/zed-driver/src/test_runner.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
+import intern.interner.{StringInterner, interner_resolve};
+
 import resolve.deps.text.{int_to_str, str_join, str_strip_prefix};
 
-import zir.arr.{get_str};
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.decl_item.{TestCase};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.format.{format_expr_with_mode};
+
+import zir.arr.{get_int, get_str};
 
 /// Outcome of executing a single Zed test case (`zed_driver::TestCaseOutcome`).
 ///
@@ -243,4 +255,208 @@ summarize_test_outcomes(cases: [TestCaseOutcome]) -> TestSuiteReport {
     f' = nf;
   };
   TestSuiteReport(cases:, passed: st.p, failed: st.f)
+}
+
+/// Unwraps `#annotated` wrappers from a top-level `DeclId` iteratively.
+local unwrap_annotated_decl(arena: AstArena, id: DeclId) -> DeclId {
+  loop {
+    initial .cur = id;
+    initial done = false;
+    while !done;
+    (nc, nd) = match arena_decl(arena, cur) { #annotated(ann) -> (ann.decl, false), _ -> (cur, true) };
+    cur' = nc;
+    done' = nd;
+  }.cur
+}
+
+/// Formats AST [input] as positional function call arguments under explicit `SyntaxMode` [mode].
+///
+/// Mirrors `test_runner::format_test_args` with `format_expr_with_mode`.
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [input]: Inline test input `ExprId`.
+/// - [param_count]: Declared parameter count.
+/// - [mode]: Active `SyntaxMode`.
+///
+/// ## Returns
+/// Formatted call argument list text.
+format_test_args_with_mode(
+  arena: AstArena,
+  interner: StringInterner,
+  input: ExprId,
+  param_count: int,
+  mode: SyntaxMode,
+) -> Utf8String {
+  if param_count == 0 { "" } else {
+    match arena_expr(arena, input) {
+      #tuple(items) -> if param_count > 1 && items.len == param_count {
+        parts = loop i {
+          initial .out: [Utf8String] = [];
+          while i < items.len;
+          eid = get_int(items, i, -1);
+          out' = out.push(format_expr_with_mode(arena, interner, eid, mode));
+        }.out;
+        str_join(parts, ", ")
+      } else { format_expr_with_mode(arena, interner, input, mode) },
+      _ -> format_expr_with_mode(arena, interner, input, mode),
+    }
+  }
+}
+
+/// Formats AST [input] as a method call `(recv).mname(...)` under explicit `SyntaxMode` [mode].
+///
+/// Mirrors `test_runner::format_method_test_call` with `format_expr_with_mode`.
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [mname]: Method name.
+/// - [input]: Inline test input `ExprId`.
+/// - [extra_param_count]: Declared method parameter count excluding `this`.
+/// - [mode]: Active `SyntaxMode`.
+///
+/// ## Returns
+/// Formatted method invocation expression.
+format_method_test_call_with_mode(
+  arena: AstArena,
+  interner: StringInterner,
+  mname: Utf8String,
+  input: ExprId,
+  extra_param_count: int,
+  mode: SyntaxMode,
+) -> Utf8String {
+  if extra_param_count == 0 {
+    recv = format_expr_with_mode(arena, interner, input, mode);
+    "(" ++ recv ++ ")." ++ mname ++ "()"
+  } else {
+    match arena_expr(arena, input) {
+      #tuple(items) -> if items.len == extra_param_count + 1 {
+        recv = format_expr_with_mode(arena, interner, get_int(items, 0, -1), mode);
+        rest = loop {
+          initial i = 1;
+          initial .out: [Utf8String] = [];
+          while i < items.len;
+          out' = out.push(format_expr_with_mode(arena, interner, get_int(items, i, -1), mode));
+          i' = i + 1;
+        }.out;
+        "(" ++ recv ++ ")." ++ mname ++ "(" ++ str_join(rest, ", ") ++ ")"
+      } else {
+        recv = format_expr_with_mode(arena, interner, input, mode);
+        "(" ++ recv ++ ")." ++ mname ++ "()"
+      },
+      _ -> {
+        recv = format_expr_with_mode(arena, interner, input, mode);
+        "(" ++ recv ++ ")." ++ mname ++ "()"
+      },
+    }
+  }
+}
+
+/// Extracts [TestDeclSpec] descriptors from parsed AST [top_decls] formatting expressions under [mode].
+///
+/// Mirrors `test_runner::append_decl_tests` under explicit `SyntaxMode`.
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [top_decls]: Top-level `DeclId` list.
+/// - [interner]: Symbol `StringInterner`.
+/// - [mode]: Active `SyntaxMode`.
+///
+/// ## Returns
+/// Extracted `[TestDeclSpec]` list ready for [build_test_harness].
+extract_test_decls_with_mode(
+  arena: AstArena,
+  top_decls: [DeclId],
+  interner: StringInterner,
+  mode: SyntaxMode,
+) -> [TestDeclSpec] {
+  loop i {
+    initial .out: [TestDeclSpec] = [];
+    while i < top_decls.len;
+    did = unwrap_annotated_decl(arena, get_int(top_decls, i, -1));
+    out' = match arena_decl(arena, did) {
+      #function(fn_d) -> match interner_resolve(interner, fn_d.name) {
+        #none -> out,
+        fname -> {
+          rows = format_ast_test_rows(arena, interner, fn_d.tests, fn_d.params.len, false, mode);
+          out.push(TestDeclSpec(receiver_name: #none, name: fname, param_count: fn_d.params.len, rows:))
+        },
+      },
+      #method(m_d) -> match interner_resolve(interner, m_d.receiver) {
+        #none -> out,
+        rname -> match interner_resolve(interner, m_d.name) {
+          #none -> out,
+          mname -> {
+            rows = format_ast_test_rows(arena, interner, m_d.tests, m_d.params.len, true, mode);
+            out.push(TestDeclSpec(receiver_name: rname, name: mname, param_count: m_d.params.len, rows:))
+          },
+        },
+      },
+      _ -> out,
+    };
+  }.out
+}
+
+/// Formats inline AST `TestCase` rows into [TestRowSpec] entries under explicit `SyntaxMode` [mode].
+local format_ast_test_rows(
+  arena: AstArena,
+  interner: StringInterner,
+  tests: [TestCase],
+  param_count: int,
+  is_method: bool,
+  mode: SyntaxMode,
+) -> [TestRowSpec] {
+  want_tuple = if is_method then param_count + 1 else param_count;
+  loop i {
+    initial .out: [TestRowSpec] = [];
+    while i < tests.len;
+    out' = match tests[i] {
+      #outOfBounds -> out,
+      tc -> {
+        inp_items = match arena_expr(arena, tc.input) {
+          #tuple(items) -> if want_tuple > 1 && items.len == want_tuple {
+            loop j {
+              initial .ps: [Utf8String] = [];
+              while j < items.len;
+              ps' = ps.push(format_expr_with_mode(arena, interner, get_int(items, j, -1), mode));
+            }.ps
+          } else { [format_expr_with_mode(arena, interner, tc.input, mode)] },
+          _ -> [format_expr_with_mode(arena, interner, tc.input, mode)],
+        };
+        exp_str = format_expr_with_mode(arena, interner, tc.expected, mode);
+        out.push(TestRowSpec(input_items: inp_items, expected_expr: exp_str))
+      },
+    };
+  }.out
+}
+
+/// Generates synthetic zero-arg test wrapper functions from parsed AST [top_decls] under `SyntaxMode` [mode].
+///
+/// Mirrors `test_runner::build_test_harness` with `SyntaxMode` propagation.
+///
+/// ## Params
+/// - [source]: Original unit source text.
+/// - [arena]: Parsed `AstArena`.
+/// - [top_decls]: Top-level `DeclId` list.
+/// - [interner]: Symbol `StringInterner`.
+/// - [mode]: Effective `SyntaxMode`.
+///
+/// ## Returns
+/// `(harness_source, [PlannedTest])`.
+build_test_harness_with_mode(
+  source: Utf8String,
+  arena: AstArena,
+  top_decls: [DeclId],
+  interner: StringInterner,
+  mode: SyntaxMode,
+) -> (Utf8String, [PlannedTest]) {
+  existing = loop i {
+    initial .s: Set(Utf8String) = Set();
+    while i < interner.strings.len;
+    s' = s.insert(get_str(interner.strings, i, ""));
+  }.s;
+  decls = extract_test_decls_with_mode(arena, top_decls, interner, mode);
+  build_test_harness(source, decls, existing)
 }

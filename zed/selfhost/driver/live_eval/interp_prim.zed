@@ -33,6 +33,13 @@ import zir.ir_ops.{PrimOp};
 /// Maximum permitted shift distance matching `MAX_SHIFT_BITS`.
 local max_shift_bits() -> int = 1048576;
 
+/// Appends every element of [src] onto worklist [dst] in amortized `O(src.len)` time.
+local push_all_vals(dst: [LiveVal], src: [LiveVal]) -> [LiveVal] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> #vUnit);
+}.out;
+
 /// Estimates deterministic memory bytes held by [val] iteratively for `StageLimits.mem_limit_bytes`.
 ///
 /// Mirrors `live_eval::interp_prim::estimate_value_bytes`.
@@ -75,7 +82,7 @@ estimate_live_val_bytes(val: LiveVal) -> int = loop {
       },
       #vTuple(xs) -> {
         total' = total + 24 + xs.len * 8;
-        stk' = rest.concat(xs);
+        stk' = push_all_vals(rest, xs);
       },
       #vRecord(fs) -> {
         total' = total + 32 + fs.len * 16;
@@ -87,17 +94,17 @@ estimate_live_val_bytes(val: LiveVal) -> int = loop {
       },
       #vAtom(av) -> {
         total' = total + 24 + av.payload.len * 8;
-        stk' = rest.concat(av.payload);
+        stk' = push_all_vals(rest, av.payload);
       },
       #vClosure(cl) -> {
         total' = total + 32 + cl.env.len * 8;
-        stk' = rest.concat(cl.env);
+        stk' = push_all_vals(rest, cl.env);
       },
     },
   };
 }.total;
 
-/// Evaluates one ZIR [PrimOp] over concrete [LiveVal] operands under exact `zed-kernel` semantics.
+/// Evaluates one ZIR `PrimOp` over concrete [LiveVal] operands under exact `zed-kernel` semantics.
 ///
 /// Mirrors `live_eval::interp_prim::eval_zir_prim`.
 eval_zir_prim(op: PrimOp, args: [LiveVal], atoms: LiveAtoms, remaining_mem: int) -> #ok(LiveVal)

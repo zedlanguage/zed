@@ -1,0 +1,240 @@
+//! ZIR-level watch probe evaluation (`alpha_hash_module_with_funcs`, `zir_func_is_impure`,
+//! `verify_external_zir`, `invoke_probe_zir`) and impure-callee scanning backing `driver.watch_probe`.
+//!
+//! Mirrors: crates/zed-driver/src/watch_probe.rs
+
+import driver.live_eval.{verify_external_zir};
+
+import driver.live_eval.cap.{eval_cap_pure, live_eval_error_atom};
+
+import driver.s1_core.text.{dec_str, str_slice_byte};
+
+import driver.watch_probe_purity.{invoke_probe_zir, promote_probe_to_test_row, zir_func_is_impure};
+
+import driver.watch_probe_types.{
+  CachedProbeVal,
+  WatchImpureInfo,
+  WatchProbeBatchReport,
+  WatchProbeCache,
+  WatchProbeDeclEffects,
+  WatchProbeError,
+  WatchProbeOutcome,
+  WatchProbeSite,
+  probe_prefix,
+  watch_probe_cache_get,
+  watch_probe_cache_insert,
+};
+
+import hash.digest.{Digest, digest_zero};
+
+import intern.interner.{StringInterner, SymId, interner_get};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import zir.hash.{alpha_hash_module_with_funcs};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+/// Returns `true` if [expr] mentions any impure function name in [names].
+///
+/// ## Params
+/// - [expr]: Probe expression text.
+/// - [names]: Set of impure top-level function names.
+///
+/// ## Returns
+/// `true` iff an identifier in [expr] belongs to [names].
+site_calls_any_impure(expr: Utf8String, names: Set(Utf8String)) -> bool {
+  bs = expr.bytes();
+  loop {
+    initial i = 0;
+    initial .hit = false;
+    while i < bs.len && !hit;
+    b = bs[i] else #outOfBounds -> 0;
+    if b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95 {
+      end = loop {
+        initial .j = i + 1;
+        while j < bs.len;
+        c = bs[j] else #outOfBounds -> 0;
+        if c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95 {
+          j' = j + 1;
+        } else {
+          break;
+        };
+      }.j;
+      if names.contains(str_slice_byte(expr, i, end)) {
+        hit' = true;
+      };
+      i' = end;
+    } else {
+      i' = i + 1;
+    };
+  }.hit
+}
+
+/// Finds the `FuncId` in [module] whose interned name matches [sym].
+///
+/// Mirrors `watch_probe::find_zir_func_id`.
+///
+/// ## Params
+/// - [module]: Enclosing `ZirModule`.
+/// - [sym]: Function symbol ID.
+///
+/// ## Returns
+/// Matching `FuncId` or `#none`.
+find_zir_func_id_impl(module: ZirModule, sym: SymId) -> FuncId | #none = loop i {
+  initial .hit: FuncId | #none = #none;
+  while i < module.funcs.len && hit is #none;
+  hit' = match module.funcs[i] { #outOfBounds -> #none, f -> if f.name.raw == sym.raw then i else #none };
+}.hit;
+
+/// Evaluates one checked ZIR probe function [fid] through `verify_external_zir` + `invoke_probe_zir`.
+///
+/// ## Params
+/// - [source]: Original `.zed` source.
+/// - [site]: Watch probe site.
+/// - [zir]: Residual `ZirModule`.
+/// - [interner]: Module `StringInterner`.
+/// - [fid]: Target `FuncId`.
+/// - [ah]: Precomputed alpha-invariant `Digest`.
+/// - [inferred_type]: Checked semantic type string.
+/// - [mode]: Active `SyntaxMode`.
+/// - [cache]: Current cache.
+///
+/// ## Returns
+/// `(#ok(WatchProbeOutcome) | #err(WatchProbeError), WatchProbeCache)`.
+local eval_one_zir_probe(
+  source: Utf8String,
+  site: WatchProbeSite,
+  zir: ZirModule,
+  interner: StringInterner,
+  fid: FuncId,
+  ah: Digest,
+  inferred_type: Utf8String,
+  mode: SyntaxMode,
+  cache: WatchProbeCache,
+) -> (#ok(WatchProbeOutcome) | #err(WatchProbeError), WatchProbeCache) = match watch_probe_cache_get(
+  cache,
+  ah,
+) {
+  #none -> match verify_external_zir(
+    eval_cap_pure(1, "watch-probe"),
+    zir,
+    #none,
+    #none,
+    interner,
+    #some(fid),
+    #clean,
+  ) {
+    #err(e) -> (#err(#wpEvalError(site.line, live_eval_error_atom(e))), cache),
+    #ok(art) -> match invoke_probe_zir(art, site.line) {
+      #err(e) -> (#err(e), cache),
+      #ok(res) -> {
+        (val, canon) = res;
+        c1 = watch_probe_cache_insert(cache, ah, CachedProbeVal(value: val, canonical_value: canon));
+        prom = match promote_probe_to_test_row(source, site, val, mode) { #err(_) -> #none, #ok(r) -> r };
+        oc = WatchProbeOutcome(
+          site:,
+          value: val,
+          canonical_value: canon,
+          inferred_type:,
+          alpha_hash: ah,
+          cache_hit: false,
+          promoted_test_row: prom,
+        );
+        (#ok(oc), c1)
+      },
+    },
+  },
+  hit -> {
+    prom = match promote_probe_to_test_row(source, site, hit.value, mode) { #err(_) -> #none, #ok(r) -> r };
+    oc = WatchProbeOutcome(
+      site:,
+      value: hit.value,
+      canonical_value: hit.canonical_value,
+      inferred_type:,
+      alpha_hash: ah,
+      cache_hit: true,
+      promoted_test_row: prom,
+    );
+    (#ok(oc), cache)
+  },
+};
+
+/// Evaluates checked watch probe sites directly over a compiled `ZirModule` via
+/// `alpha_hash_module_with_funcs`, `zir_func_is_impure`, `verify_external_zir`, and `invoke_probe_zir`.
+///
+/// Mirrors `watch_probe::eval_compiled_probe_unit` and `eval_one_checked_probe`.
+///
+/// ## Params
+/// - [source]: Original `.zed` source buffer.
+/// - [sites]: Validated watch probe sites matching `__zed_watch_probe_{idx}`.
+/// - [zir]: Compiled residual `ZirModule`.
+/// - [interner]: Module `StringInterner`.
+/// - [effects]: Optional per-probe [WatchProbeDeclEffects] keyed by probe name.
+/// - [mode]: Active `SyntaxMode`.
+/// - [cache]: Persistent [WatchProbeCache].
+///
+/// ## Returns
+/// `(WatchProbeBatchReport, WatchProbeCache)`.
+evaluate_watch_probes_on_zir_impl(
+  source: Utf8String,
+  sites: [WatchProbeSite],
+  zir: ZirModule,
+  interner: StringInterner,
+  effects: Map(Utf8String, WatchProbeDeclEffects),
+  mode: SyntaxMode,
+  cache: WatchProbeCache,
+) -> (WatchProbeBatchReport, WatchProbeCache) {
+  func_hashes: int ->? Digest = match alpha_hash_module_with_funcs(zir, interner) {
+    #err(_) -> Map(),
+    pair -> {
+      (_, fh) = pair;
+      fh
+    },
+  };
+  def_s = WatchProbeSite(line: 0, col: 0, line_span: (0, 0), expr: "");
+  def_eff = WatchProbeDeclEffects(reads_external: false, writes_external: false, inferred_type: "unknown");
+  st = loop i {
+    initial .outcomes: [WatchProbeOutcome] = [];
+    initial .rejected: [WatchProbeError] = [];
+    initial .c = cache;
+    while i < sites.len;
+    site = sites[i] else #outOfBounds -> def_s;
+    pname = probe_prefix() ++ dec_str(i);
+    fid_opt = match interner_get(interner, pname) { #none -> #none, sym -> find_zir_func_id_impl(zir, sym) };
+    eff = effects.get(pname) else #notFound -> def_eff;
+    zir_imp = match fid_opt { #none -> false, fid -> zir_func_is_impure(zir, fid) };
+    if eff.reads_external || eff.writes_external || zir_imp {
+      info = WatchImpureInfo(
+        line: site.line,
+        expr: site.expr,
+        reads_external: eff.reads_external,
+        writes_external: eff.writes_external || zir_imp,
+      );
+      rejected' = rejected.push(#wpImpureProbe(info));
+    } else {
+      match fid_opt {
+        #none -> {
+          rejected' = rejected.push(#wpCompileError(site.line, "probe `" ++ pname ++ "` missing in ZIR"));
+        },
+        fid -> {
+          ah = func_hashes.get(fid) else #notFound -> digest_zero();
+          step = eval_one_zir_probe(source, site, zir, interner, fid, ah, eff.inferred_type, mode, c);
+          (res, nc) = step;
+          c' = nc;
+          match res {
+            #err(e) -> {
+              rejected' = rejected.push(e);
+            },
+            #ok(oc) -> {
+              outcomes' = outcomes.push(oc);
+            },
+          };
+        },
+      };
+    };
+  };
+  (WatchProbeBatchReport(outcomes: st.outcomes, rejected: st.rejected), st.c)
+}

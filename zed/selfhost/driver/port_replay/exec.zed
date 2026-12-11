@@ -35,12 +35,12 @@ wave_stamp_cmp(a: ReplayWaveStamp, b: ReplayWaveStamp) -> int {
 /// One deterministic port interaction step executed inside a wave batch (`WaveScriptStep`).
 ///
 /// ## Variants
-/// - [#wsStdout([int])]: Write bytes to `stdout`.
-/// - [#wsStderr([int])]: Write bytes to `stderr`.
+/// - [#wsStdout(`int`)]: Write bytes to `stdout`.
+/// - [#wsStderr(`int`)]: Write bytes to `stderr`.
 /// - [#wsFileRead(Utf8String)]: Read regular file at path.
-/// - [#wsFileWrite(Utf8String, [int])]: Write regular file at path.
+/// - [#wsFileWrite(Utf8String, `int`)]: Write regular file at path.
 /// - [#wsClock]: Read virtual deterministic clock.
-/// - [#wsRandom([int], int)]: Draw deterministic bytes for `(keypath, len)`.
+/// - [#wsRandom(`int`, int)]: Draw deterministic bytes for `(keypath, len)`.
 /// - [#wsPolicyCheck(Utf8String, Utf8String, int)]: `(kind, target, outcome_code)`.
 type WaveScriptStep = #wsStdout([int])
   | #wsStderr([int])
@@ -54,12 +54,12 @@ type WaveScriptStep = #wsStdout([int])
 ///
 /// ## Variants
 /// - [#weBoundary(ReplayWaveStamp, int)]: Wave boundary marker `(stamp, input_digest)`.
-/// - [#weStdout([int])]: Recorded stdout bytes.
-/// - [#weStderr([int])]: Recorded stderr bytes.
-/// - [#weFileRead(Utf8String, [int], bool)]: `(path, bytes, found)`.
-/// - [#weFileWrite(Utf8String, [int])]: `(path, bytes)`.
+/// - [#weStdout(`int`)]: Recorded stdout bytes.
+/// - [#weStderr(`int`)]: Recorded stderr bytes.
+/// - [#weFileRead(Utf8String, `int`, bool)]: `(path, bytes, found)`.
+/// - [#weFileWrite(Utf8String, `int`)]: `(path, bytes)`.
 /// - [#weClock(int)]: Recorded monotonic clock timestamp.
-/// - [#weRandom([int], int, [int])]: `(keypath, draw_index, bytes)`.
+/// - [#weRandom(`int`, int, `int`)]: `(keypath, draw_index, bytes)`.
 /// - [#wePolicy(Utf8String, Utf8String, int, int)]: `(kind, target, clock_ns, outcome_code)`.
 type WaveLogEvent = #weBoundary(ReplayWaveStamp, int)
   | #weStdout([int])
@@ -167,6 +167,13 @@ local draw_deterministic_bytes(seed: int, kp: [int], draw_idx: int, len: int) ->
   }.out
 }
 
+/// Appends all bytes from [src] onto [dst] in amortized `O(src.len)` time.
+local push_all_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(get_int(src, i, 0));
+}.out;
+
 /// Executes one [WaveScriptStep] on [host], appending to [log] and updating [out].
 ///
 /// ## Params
@@ -182,8 +189,8 @@ execute_recorded_step(host: MockHostState, log: [WaveLogEvent], step: WaveScript
   [WaveLogEvent],
   WaveOutcome,
 ) = match step {
-  #wsStdout(bs) -> (host, log.push(#weStdout(bs)), out with { stdout = out.stdout.concat(bs) }),
-  #wsStderr(bs) -> (host, log.push(#weStderr(bs)), out with { stderr = out.stderr.concat(bs) }),
+  #wsStdout(bs) -> (host, log.push(#weStdout(bs)), out with { stdout = push_all_bytes(out.stdout, bs) }),
+  #wsStderr(bs) -> (host, log.push(#weStderr(bs)), out with { stderr = push_all_bytes(out.stderr, bs) }),
   #wsFileRead(path) -> match host.files.get(path) {
     #notFound -> (
       host,
@@ -241,13 +248,13 @@ execute_replayed_step(log: [WaveLogEvent], cursor: int, step: WaveScriptStep, ou
   ev -> match step {
     #wsStdout(bs) -> match ev {
       #weStdout(rec_bs) -> if bytes_list_eq(bs, rec_bs) {
-        #ok((cursor + 1, out with { stdout = out.stdout.concat(bs) }))
+        #ok((cursor + 1, out with { stdout = push_all_bytes(out.stdout, bs) }))
       } else { #err(#errPort("stdout mismatch at cursor " ++ int_to_str(cursor))) },
       _ -> #err(#errPort("expected stdout event at cursor " ++ int_to_str(cursor))),
     },
     #wsStderr(bs) -> match ev {
       #weStderr(rec_bs) -> if bytes_list_eq(bs, rec_bs) {
-        #ok((cursor + 1, out with { stderr = out.stderr.concat(bs) }))
+        #ok((cursor + 1, out with { stderr = push_all_bytes(out.stderr, bs) }))
       } else { #err(#errPort("stderr mismatch at cursor " ++ int_to_str(cursor))) },
       _ -> #err(#errPort("expected stderr event at cursor " ++ int_to_str(cursor))),
     },

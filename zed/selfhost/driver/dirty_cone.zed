@@ -131,13 +131,13 @@ type DirtyConeError = #duplicateNode(ConeNodeId)
   | #evalFailed(ConeEvalErr)
   | #replayDivergence(ConeReplayErr);
 
-/// `O(1)` zero-allocation lexicographic [VersionRank] strict precedence check delegating directly to
+/// `O(1)` zero-allocation lexicographic `VersionRank` strict precedence check delegating directly to
 /// `verify.trace_order_types.check_version_rank_order`.
 ///
 /// Mirrors `dirty_cone::check_edge_version_rank`.
 check_edge_version_rank(src: VersionRank, dst: VersionRank) -> bool = check_version_rank_order(src, dst);
 
-/// Zero-allocation `O(|E|)` check verifying every edge in [edges] obeys strict lexicographic [VersionRank]
+/// Zero-allocation `O(|E|)` check verifying every edge in [edges] obeys strict lexicographic `VersionRank`
 /// precedence against dense [nodes] (`nodes[i].id == ConeNodeId(i)`).
 ///
 /// Mirrors `dirty_cone::check_all_ranks_consistent`.

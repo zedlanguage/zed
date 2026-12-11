@@ -1,0 +1,136 @@
+//! Griewank-Walther Revolve binomial checkpoint schedule planning and verification supporting
+//! `driver.ad_lower` (`R6-02b`).
+//!
+//! Mirrors: crates/zed-driver/src/ad_lower.rs
+
+import driver.s2_core.types.{DriverError};
+
+import zir.ad_vjp.theta_revolve.{revolve_beta, revolve_min_reps, revolve_opt_split};
+
+import zir.linalg_ad_meta.{ZirAdSite};
+
+/// Griewank-Walther Revolve checkpoint schedule verification summary.
+///
+/// ## Fields
+/// - [steps]: Total loop steps simulated (`>= 0`).
+/// - [max_slots]: Configured checkpoint slot capacity (`>= 1`).
+/// - [min_reps]: Optimal recomputation sweep bound from `revolve_min_reps`.
+/// - [peak_live_slots]: Peak live slots observed during deterministic simulation (`<= max_slots`).
+/// - [exact_reverse_order]: `true` iff every reverse step `steps - 1 .. 0` was reached in exact order.
+struct RevolveCheckReport {
+  steps: int,
+  max_slots: int,
+  min_reps: int,
+  peak_live_slots: int,
+  exact_reverse_order: bool,
+}
+
+/// Simulates a binomial Griewank-Walther Revolve checkpoint plan over `(steps, slots)` iteratively.
+///
+/// ## Params
+/// - [steps]: Number of loop steps (`>= 0`).
+/// - [slots]: Checkpoint slot budget (clamped to `>= 1`).
+///
+/// ## Returns
+/// `#ok(RevolveCheckReport)` or `#err(DriverError)` on invalid bounds.
+simulate_revolve_schedule(steps: int, slots: int) -> #ok(RevolveCheckReport) | #err(DriverError) {
+  if steps < 0 { #err(#errRuntime("Revolve step count must be non-negative")) } else {
+    max_slots = if slots < 1 then 1 else slots;
+    min_reps = revolve_min_reps(steps, max_slots);
+    cap = revolve_beta(max_slots, min_reps);
+    if steps <= 1 {
+      #ok(
+        RevolveCheckReport(
+          steps:,
+          max_slots:,
+          min_reps:,
+          peak_live_slots: if steps == 1 then 1 else 0,
+          exact_reverse_order: true,
+        ),
+      )
+    } else if cap < steps { #err(#errRuntime("Revolve binomial capacity failed to cover steps")) } else {
+      empty_seg: [(int, int, int)] = [];
+      sim = loop {
+        initial stk: [(int, int, int)] = [(0, steps, max_slots)];
+        initial .live = 0;
+        initial .peak = 0;
+        initial .next_rev = steps - 1;
+        initial .ok = true;
+        while stk.len > 0 && ok;
+        (rest, seg) = stk.pop() else #empty -> (empty_seg, (0, 0, 1));
+        (s_lo, s_hi, c) = seg;
+        len = s_hi - s_lo;
+        if len <= 1 {
+          if len == 1 {
+            if s_lo != next_rev {
+              ok' = false;
+              stk' = [];
+            } else {
+              next_rev' = next_rev - 1;
+              live' = if live > 0 then live - 1 else 0;
+              stk' = rest;
+            };
+          } else {
+            stk' = rest;
+          };
+        } else if c <= 1 {
+          l1 = if live + 1 > max_slots then max_slots else live + 1;
+          peak' = if l1 > peak then l1 else peak;
+          if s_hi - 1 != next_rev {
+            ok' = false;
+            stk' = [];
+          } else {
+            next_rev' = s_lo - 1;
+            stk' = rest;
+          };
+        } else {
+          delta = revolve_opt_split(len, c);
+          mid = s_lo + delta;
+          l1 = live + 1;
+          peak' = if l1 > peak then l1 else peak;
+          live' = l1;
+          stk' = rest.push((s_lo, mid, c)).push((mid, s_hi, c - 1));
+        };
+      };
+      exact = sim.ok && sim.next_rev == -1 && sim.peak <= max_slots;
+      #ok(
+        RevolveCheckReport(
+          steps:,
+          max_slots:,
+          min_reps:,
+          peak_live_slots: sim.peak,
+          exact_reverse_order: exact,
+        ),
+      )
+    }
+  }
+}
+
+/// Validates any configured Griewank-Walther Revolve checkpoint schedules across [sites].
+///
+/// Mirrors `ad_lower::verify_revolve_schedules`.
+///
+/// ## Params
+/// - [sites]: Attached `ZirAdSite` table.
+///
+/// ## Returns
+/// `#ok` when all configured schedules verify cleanly, or `#err(DriverError)`.
+verify_revolve_schedules(sites: [ZirAdSite]) -> #ok | #err(DriverError) {
+  st = loop i {
+    initial .err: DriverError | #none = #none;
+    while i < sites.len && match err { #none -> true, _ -> false };
+    err' = match sites[i] {
+      #outOfBounds -> err,
+      site -> match (site.checkpoints, site.steps) {
+        (#some(slots), #some(steps)) -> match simulate_revolve_schedule(steps, slots) {
+          #err(e) -> e,
+          #ok(sim) -> if !sim.exact_reverse_order || sim.peak_live_slots > sim.max_slots {
+            #errRuntime("Revolve checkpoint simulation invariant violated")
+          } else { err },
+        },
+        _ -> err,
+      },
+    };
+  };
+  match st.err { #none -> #ok, e -> #err(e) }
+}

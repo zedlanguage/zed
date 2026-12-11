@@ -1,5 +1,5 @@
 //! Authoritative 7-target capability matrix validation, host toolchain checks, and no-silent-fallback
-//! [TargetBlocker] enforcement (`design/05-04 §5`, `zedc targets`).
+//! `TargetBlocker` enforcement (`design/05-04 §5`, `zedc targets`).
 //!
 //! Mirrors: crates/zed-driver/src/agent_targets.rs
 
@@ -182,13 +182,13 @@ validate_target_with_toolchain(
 
 /// Verifies host linker / compiler tool availability for `(spec, bspec)`.
 local check_host_tools(spec: TargetSpec, bspec: BackendSpec, tc: ToolchainReadiness) -> #ok(TargetSpec)
-  | #err(TargetBlocker) = if spec.id == "cpu" && !tc.cc {
+  | #err(TargetBlocker) = if (spec.id == "cpu" || spec.id == "c-library") && !tc.cc {
   #err(target_blocker_new(spec.atom, bspec.id, #toolchain, "native C linker driver (`cc`) not found on PATH"))
 } else if spec.id == "cpu" && bspec.id == "mlir-llvm" && !tc.mlir_opt {
   #err(target_blocker_new(spec.atom, bspec.id, #toolchain, "mlir-opt not found on PATH"))
 } else { #ok(spec) };
 
-/// Renders a [TargetBlocker] via canonical `diag` plain text or RFC 8259 JSON.
+/// Renders a `TargetBlocker` via canonical `diag` plain text or RFC 8259 JSON.
 ///
 /// Mirrors `agent_targets::render_target_blocker`.
 render_target_blocker(blocker: TargetBlocker, json: bool) -> Utf8String {

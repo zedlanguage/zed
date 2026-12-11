@@ -89,7 +89,7 @@ proof_discharge_report_default() -> ProofDischargeReport = ProofDischargeReport(
 /// Fast-path `O(n)` check whether [bag] contains any `E_OBLIGATION_UNPROVED` error diagnostic.
 ///
 /// ## Params
-/// - [bag]: Checked unit [DiagBag].
+/// - [bag]: Checked unit `DiagBag`.
 ///
 /// ## Returns
 /// `true` iff at least one unproved obligation error exists.
@@ -102,7 +102,7 @@ has_unproved_obligation_error(bag: DiagBag) -> bool = loop i {
   };
 }.found;
 
-/// Encodes a primary [Span] into a canonical lookup key `(file, start, end)`.
+/// Encodes a primary `Span` into a canonical lookup key `(file, start, end)`.
 local span_key(sp: Span) -> (int, int, int) = (sp.file.raw, sp.start.raw, sp.end.raw);
 
 /// Extracts the primary span of [doc] (first primary label span), or `#none`.
@@ -116,7 +116,7 @@ local doc_primary_span(doc: DiagDoc) -> Span | #none = loop i {
 /// explanatory notes to rejected spans (`apply_diag_updates`).
 ///
 /// ## Params
-/// - [bag]: Original [DiagBag].
+/// - [bag]: Original `DiagBag`.
 /// - [cleared_spans]: Spans of independently verified obligations.
 /// - [notes]: Map `(file, start, end) -> note` for rejected obligations.
 ///
@@ -163,13 +163,13 @@ apply_diag_updates(bag: DiagBag, cleared_spans: [Span], notes: Map((int, int, in
   }
 }
 
-/// Verifies a candidate [LinearWitness] for an obligation at [sp], recording it in [report] when valid.
+/// Verifies a candidate `LinearWitness` for an obligation at [sp], recording it in [report] when valid.
 ///
 /// ## Params
 /// - [name]: Obligation label.
-/// - [sp]: Obligation [Span].
+/// - [sp]: Obligation `Span`.
 /// - [subject_digest]: Canonical witness digest.
-/// - [witness]: Candidate [LinearWitness].
+/// - [witness]: Candidate `LinearWitness`.
 /// - [require_infeasible]: Require `#infeasible` contradiction conclusion.
 /// - [report]: Current [ProofDischargeReport].
 ///

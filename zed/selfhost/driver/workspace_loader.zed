@@ -17,9 +17,19 @@ import driver.workspace_diags.{
   missing_unit_file_doc,
 };
 
-import driver.workspace_ext.{canonicalize_import_segs, expected_dep_display, resolve_dep_unit_file_virtual};
+import driver.workspace_ext.{
+  canonicalize_import_segs,
+  expected_dep_display,
+  libzed_pkg_name,
+  resolve_dep_unit_file_virtual,
+};
 
-import driver.workspace_fs.{compute_entry_unit_path, discover_package_root_virtual, join_unit_path};
+import driver.workspace_fs.{
+  compute_entry_unit_path,
+  discover_package_root_virtual,
+  effective_workspace_mode,
+  join_unit_path,
+};
 
 import hash.digest.{Digest};
 
@@ -36,6 +46,8 @@ import resolve.model.{UnitId};
 import resolve.pins_model.{PinMismatch};
 
 import span.types.{FileId, Span};
+
+import syntax.ast.dot_assign as ast_da;
 
 import zir.arr.{get_str};
 
@@ -104,12 +116,13 @@ struct LoadedUnit {
 ///
 /// ## Fields
 /// - [package_root]: Nearest `zed.manifest` package root directory, or `#none`.
-/// - [manifest]: Parsed root [PackageManifest], or `#none`.
-/// - [entry_unit]: Entry [UnitId].
+/// - [manifest]: Parsed root `PackageManifest`, or `#none`.
+/// - [entry_unit]: Entry `UnitId`.
 /// - [units]: All transitively loaded units.
 /// - [compile_order]: Dependency-first topological compilation order.
 /// - [pin_mismatches]: Recorded pin mismatches.
-/// - [diagnostics]: Sorted, deduplicated [DiagBag].
+/// - [syntax_mode]: Surface syntax mode used to parse and link units in this workspace.
+/// - [diagnostics]: Sorted, deduplicated `DiagBag`.
 struct LoadedWorkspace {
   package_root: Utf8String | #none,
   manifest: PackageManifest | #none,
@@ -117,6 +130,7 @@ struct LoadedWorkspace {
   units: [LoadedUnit],
   compile_order: [UnitId],
   pin_mismatches: [PinMismatch],
+  syntax_mode: SyntaxMode,
   diagnostics: DiagBag,
 }
 
@@ -129,12 +143,12 @@ struct LoadedWorkspace {
 /// `true` if `ws.diagnostics` has errors.
 loaded_workspace_has_errors(ws: LoadedWorkspace) -> bool = diag_bag_has_errors(ws.diagnostics);
 
-/// Parses a root `zed.manifest` text if present, recording any [ManifestError] into [bag].
+/// Parses a root `zed.manifest` text if present, recording any `ManifestError` into [bag].
 ///
 /// ## Params
 /// - [manifest_text]: Optional manifest UTF-8 source.
-/// - [file_id]: Manifest [FileId].
-/// - [bag]: Existing [DiagBag].
+/// - [file_id]: Manifest `FileId`.
+/// - [bag]: Existing `DiagBag`.
 ///
 /// ## Returns
 /// `(PackageManifest | #none, DiagBag)`.
@@ -237,8 +251,54 @@ load_virtual_workspace(
     units:,
     compile_order: order,
     pin_mismatches: mismatches,
+    syntax_mode: cfg.syntax_mode,
     diagnostics: diag_bag_sort_and_dedup(bag2),
   )
+}
+
+/// Returns `true` when root [manifest] declares `cprefix = "libzed"`.
+///
+/// Mirrors `st.root_is_libzed` in `workspace_loader::load_workspace_with_overlays_opts`.
+///
+/// ## Params
+/// - [manifest]: Optional parsed root `PackageManifest`.
+///
+/// ## Returns
+/// `true` iff root package is `libzed`.
+manifest_is_libzed_root(manifest: PackageManifest | #none) -> bool = match manifest {
+  #none -> false,
+  m -> m.has_cprefix && m.cprefix == libzed_pkg_name(),
+};
+
+/// Returns `true` iff a unit with path [segs] belongs to `libzed` under [root_is_libzed].
+///
+/// Mirrors `is_lz` in `workspace_loader::register_and_load_unit`.
+///
+/// ## Params
+/// - [root_is_libzed]: Whether the root workspace manifest declares `cprefix = "libzed"`.
+/// - [segs]: Unit dotted path segments.
+///
+/// ## Returns
+/// `true` iff the unit should receive `libzed` `DotAssign` compatibility parsing.
+unit_is_libzed_compat(root_is_libzed: bool, segs: [Utf8String]) -> bool = root_is_libzed
+  || get_str(segs, 0, "") == libzed_pkg_name();
+
+/// Resolves the effective workspace `SyntaxMode` from configured [configured] and per-unit parsed AST modes.
+///
+/// Mirrors `effective_workspace_mode` call in `workspace_loader::load_workspace_with_overlays_opts`.
+///
+/// ## Params
+/// - [configured]: Configured `PackageConfig.syntax_mode`.
+/// - [unit_modes]: Parsed AST `SyntaxMode` values (`syntax.ast.dot_assign.SyntaxMode`) for all units.
+///
+/// ## Returns
+/// Effective workspace `SyntaxMode`.
+resolve_loaded_workspace_syntax_mode(configured: SyntaxMode, unit_modes: [ast_da.SyntaxMode]) -> SyntaxMode {
+  cfg_ast: ast_da.SyntaxMode = match configured { #syntaxLegacy -> #legacy, #syntaxDotAssign -> #dotAssign };
+  match effective_workspace_mode(cfg_ast, unit_modes) {
+    #legacy -> #syntaxLegacy,
+    #dotAssign -> #syntaxDotAssign,
+  }
 }
 
 /// Checks missing manifest, missing imported unit files, and reserved `__zed_*` names across [units].

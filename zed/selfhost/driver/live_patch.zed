@@ -1,6 +1,8 @@
 //! Reactive `Source -> ZIR -> Native` live patching, provenance-coned reconciliation, and 4-tier recovery.
 //!
-//! Mirrors: crates/zed-driver/src/live_patch.rs (`design/05-08`), unifying all 13 `live_patch.*` submodules.
+//! Mirrors: crates/zed-driver/src/live_patch.rs (`design/05-08`), unifying all `live_patch.*` submodules.
+
+import driver.live_eval.cap.{live_table_config_default};
 
 import driver.live_patch.code_table.{
   FnPatchSpec,
@@ -28,6 +30,19 @@ import driver.live_patch.engine.{
   engine_shutdown_and_verify_zero_leaks,
   live_patch_engine_new,
 };
+
+import driver.live_patch.live_exec.{CooperativeFrameState, WxLivePatchEngine, wx_live_patch_engine_new};
+
+import driver.live_patch.live_exec_zir.{ExtractedZirEntry, ExtractedZirModule};
+
+import driver.live_patch.live_resume.{
+  LiveSourcePatchOptions,
+  NativeResumeOutcome,
+  live_source_patch_options_default,
+  wx_apply_zir_patch_and_resume,
+};
+
+import driver.live_patch.live_resume_helpers.{check_active_secret_frames, snapshot_frame_wx_pages};
 
 import driver.live_patch.migrate.{
   LiveRecordValue,
@@ -87,13 +102,66 @@ import driver.live_patch.types.{
   live_patch_cap_new,
 };
 
+import driver.live_patch.wx_bridge.{
+  wx_live_add_artifact_fn,
+  wx_live_add_verified_fn,
+  wx_swap_slot_with_artifact,
+  wx_tombstone_slot,
+};
+
+import driver.live_patch.wx_bridge_ops.{WxCodeTable, wx_code_table_default};
+
+import driver.live_patch.wx_bridge_undo.{WxPatchCap, to_eval_tier, wx_patch_cap_new};
+
+import driver.live_patch.wx_invoke.{wx_invoke_native_slot_ref, wx_live_word_to_val, wx_val_to_live_word};
+
+import driver.live_patch.wx_page.{
+  WxBackedCodePage,
+  WxLiveFnSlot,
+  WxPageBacking,
+  WxPageState,
+  wx_page_is_executable,
+  wx_page_retire,
+  wx_page_seal_rx,
+  wx_page_stage_writable,
+};
+
 import driver.live_patch.zir_extract.{ExtractedFnSpec, extract_validated_zir_specs};
 
 import driver.live_patch.zir_hash.{compute_local_func_alpha_hash};
 
 import driver.s2_core.types.{port_caps_deny_all};
 
-/// Runs a compact self-check exercising core `live_patch` digest, slot-table, and diff invariants.
+import hash.digest.{Digest};
+
+/// Verifies W^X page sealing, bridge tier mapping, word/val conversion, and engine defaults.
+local wx_subsystem_self_check(slot: FnSlotId, alpha: Digest) -> bool {
+  caps = port_caps_deny_all();
+  staged = wx_page_stage_writable(slot, 1, 1, alpha, 64);
+  seal_ok = !staged.sealed_rx
+    && match wx_page_seal_rx(staged, #wxAbstractSpec) {
+      #err(_) -> false,
+      #ok(sealed) -> sealed.sealed_rx
+        && !wx_page_is_executable(sealed)
+        && match wx_page_seal_rx(sealed, #wxAbstractSpec) { #err(_) -> true, #ok(_) -> false }
+        && wx_page_retire(sealed).state is #wxRetired,
+    };
+  w_ok = match wx_val_to_live_word(wx_live_word_to_val(#lwInt(7))) { #ok(#lwInt(7)) -> true, _ -> false };
+  tbl = wx_code_table_default();
+  eng = wx_live_patch_engine_new(live_table_config_default());
+  opts = live_source_patch_options_default();
+  wcap = wx_patch_cap_new(caps, true);
+  sec_ok = match check_active_secret_frames(tbl, live_stack_new(), wcap) { #ok(false) -> true, _ -> false };
+  seal_ok
+    && w_ok
+    && sec_ok
+    && to_eval_tier(#nativeCodePage) is #nativeCodePage
+    && eng.code.next_slot_id == 0
+    && snapshot_frame_wx_pages(tbl, live_stack_new()).len == 0
+    && opts.removed_names.len == 0
+}
+
+/// Runs a compact self-check exercising core `live_patch` digest, slot-table, diff, and W^X invariants.
 ///
 /// ## Returns
 /// `1` when all checks pass, `0` otherwise.
@@ -132,7 +200,8 @@ live_patch_self_check() -> int {
             && live_value_store_new().next_val_id == 0
             && live_stack_new().frames.len == 0
             && live_heap_new().live_objects == 0;
-          if cp_ok && sub_ok && w_ok && p_ok && eng_ok then 1 else 0
+          wx_ok = wx_subsystem_self_check(s0, a1);
+          if cp_ok && sub_ok && w_ok && p_ok && eng_ok && wx_ok then 1 else 0
         },
       }
     },

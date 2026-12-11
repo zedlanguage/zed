@@ -6,6 +6,7 @@ import driver.proof_discharge.linear_ast.{
   LinAstArena,
   LinAstOp,
   ast_conj_to_linear_rows,
+  extend_linear_rows,
   extract_negated_contradiction_rows,
 };
 
@@ -25,7 +26,7 @@ import zir.arr.{get_int};
 /// - [hi]: Optional finite inclusive upper bound.
 struct ParamIntDomain { sym_id: int, lo: #none | #some(int), hi: #none | #some(int) }
 
-/// Builds variable index map and [LinearIneq] lower/upper domain rows from [params].
+/// Builds variable index map and `LinearIneq` lower/upper domain rows from [params].
 ///
 /// ## Params
 /// - [params]: Integer parameter domains.
@@ -60,7 +61,7 @@ build_param_domain_rows(params: [ParamIntDomain]) -> (Map(int, int), [VarDomain]
   (st.vidx, st.doms, st.rows)
 }
 
-/// Extracts a canonical Farkas linear-contradiction [LinearProblem] (`goal: #none`) from integer [params],
+/// Extracts a canonical Farkas linear-contradiction `LinearProblem` (`goal: #none`) from integer [params],
 /// `@require` predicate node IDs [require_nodes], and target obligation [target_node].
 ///
 /// Mirrors `crates/zed-driver/src/proof_discharge/solver.rs::extract_contradiction_problem`.
@@ -93,7 +94,7 @@ extract_contradiction_problem(
           #none -> (rows, false),
           #some(p) -> {
             (rs, _) = p;
-            (rows.concat(rs), true)
+            (extend_linear_rows(rows, rs), true)
           },
         },
       };
@@ -109,7 +110,7 @@ extract_contradiction_problem(
         _ -> match extract_negated_contradiction_rows(arena, target_node, var_idx) {
           #none -> #none,
           #some(neg_rows) -> #some(
-            LinearProblem(domains:, premises: req_st.rows.concat(neg_rows), goal: #none),
+            LinearProblem(domains:, premises: extend_linear_rows(req_st.rows, neg_rows), goal: #none),
           ),
         },
       }
@@ -157,7 +158,7 @@ split_linear_goals(arena: LinAstArena, root: int) -> (LinAstArena, [int]) {
 /// Mirrors `crates/zed-driver/src/proof_discharge.rs::verify_linear_certificate` 1-to-1.
 ///
 /// ## Params
-/// - [witness]: Self-contained [LinearWitness] (`problem` + 3-opcode `FarkasCert`).
+/// - [witness]: Self-contained `LinearWitness` (`problem` + 3-opcode `FarkasCert`).
 /// - [require_infeasible]: When `true`, rejects any certificate whose conclusion is not `#infeasible`.
 ///
 /// ## Returns

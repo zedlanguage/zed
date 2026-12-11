@@ -1,0 +1,429 @@
+//! Incremental `CompileDag` workspace LSP server session (`R9-01a/lsp-core` & `R9-00b/reactive-live-patch`)
+//! with Patchable `UnitImage`s, Prelinked-Host Fast Dev Link (zero LLD on single-function edits),
+//! compiler-backed hover, go-to-definition, semantic tokens, inlay facts, pure watch probes (`//> expr`), and
+//! live single-function `LivePatchEngine` + W^X `LiveCodeTable` hot-patching.
+//!
+//! Mirrors: crates/zed-driver/src/lsp_session.rs
+
+import driver.live_eval.cap as exec_cap;
+
+import driver.live_eval.interp_cast_str.{LiveVal};
+
+import driver.live_eval.table.{live_table_new};
+
+import driver.live_eval.table.promote as exec_tbl;
+
+import driver.live_eval.types.{VerifiedZirArtifact};
+
+import driver.live_patch.engine.{LivePatchEngine, live_patch_engine_new};
+
+import driver.live_patch.types.{LivePatchCap};
+
+import driver.lsp_session.edit_ops.{apply_unit_edit_impl, close_unit_impl, open_unit_impl};
+
+import driver.lsp_session.features.{
+  LspHoverInfo,
+  LspLocation,
+  build_hover_info,
+  collect_inlay_facts,
+  line_col_to_byte_offset,
+  lookup_span_at,
+};
+
+import driver.lsp_session.features_sort.{InlayFact};
+
+import driver.lsp_session.live_ops.{invoke_live_function, live_patch_function_with_artifact};
+
+import driver.lsp_session.state.{LspWorkspaceSession};
+
+import driver.lsp_session.tokens.{SemanticTokenEntry, collect_semantic_tokens_from_decls};
+
+import driver.lsp_session.types.{
+  LiveFunctionPatchReport,
+  LspEditReport,
+  LspLiveStatus,
+  LspSessionConfig,
+  LspSessionError,
+  PrelinkedHostImage,
+  prelinked_host_image_default,
+};
+
+import driver.lsp_session.unit_image.{FastDevLinkResult, unit_image_fast_dev_link, unit_image_from_zir};
+
+import driver.lsp_session.watch.{WatchProbeResult, eval_pure_watch_probes};
+
+import intern.interner.{StringInterner};
+
+import zir.ir.{ZirModule};
+
+/// Creates a new incremental workspace LSP session configured by [config].
+///
+/// Mirrors `LspWorkspaceSession::new`.
+///
+/// ## Params
+/// - [config]: Session [LspSessionConfig].
+///
+/// ## Returns
+/// Initialized empty [LspWorkspaceSession].
+lsp_session_new(config: LspSessionConfig) -> LspWorkspaceSession = LspWorkspaceSession(
+  config:,
+  host: prelinked_host_image_default(),
+  units: [],
+  by_uri: Map(),
+  live_engine: live_patch_engine_new(),
+  exec_table: live_table_new(config.live_table_config),
+  exec_slots: Map(),
+  epoch: 0,
+  total_lld_invocations: 0,
+);
+
+/// Grants live-patching and executable W^X hot-swap capabilities to [sess].
+///
+/// Mirrors `LspWorkspaceSession::enable_live_patch`.
+///
+/// ## Params
+/// - [sess]: Current [LspWorkspaceSession].
+/// - [patch_cap]: `LivePatchEngine` splice capability.
+/// - [eval_cap]: Executable W^X `LiveCodeTable` capability.
+///
+/// ## Returns
+/// Updated [LspWorkspaceSession].
+lsp_session_enable_live_patch(
+  sess: LspWorkspaceSession,
+  patch_cap: LivePatchCap,
+  eval_cap: exec_cap.LivePatchCap,
+) -> LspWorkspaceSession = sess with {
+  config = sess.config with { live_patch_cap = patch_cap, live_eval_cap = eval_cap },
+};
+
+/// Returns the prelinked host base image (`compiler_sym_count == 0`).
+///
+/// Mirrors `LspWorkspaceSession::host_image`.
+///
+/// ## Params
+/// - [sess]: Active [LspWorkspaceSession].
+///
+/// ## Returns
+/// [PrelinkedHostImage].
+lsp_session_host_image(sess: LspWorkspaceSession) -> PrelinkedHostImage = sess.host;
+
+/// Returns the live-patch engine for direct inspection.
+///
+/// Mirrors `LspWorkspaceSession::live_engine`.
+///
+/// ## Params
+/// - [sess]: Active [LspWorkspaceSession].
+///
+/// ## Returns
+/// [LivePatchEngine].
+lsp_session_live_engine(sess: LspWorkspaceSession) -> LivePatchEngine = sess.live_engine;
+
+/// Returns the number of currently open workspace units.
+///
+/// Mirrors `LspWorkspaceSession::open_unit_count`.
+///
+/// ## Params
+/// - [sess]: Active [LspWorkspaceSession].
+///
+/// ## Returns
+/// Open document count.
+lsp_session_open_unit_count(sess: LspWorkspaceSession) -> int = sess.by_uri.len;
+
+/// Opens (or replaces) a workspace unit [uri] with explicit upstream [deps] URIs.
+///
+/// Mirrors `LspWorkspaceSession::open_unit`.
+///
+/// ## Params
+/// - [sess]: Current [LspWorkspaceSession].
+/// - [uri]: Document URI.
+/// - [source]: Raw UTF-8 document text.
+/// - [deps]: Upstream dependency URIs.
+///
+/// ## Returns
+/// `#ok((updated_session, LspEditReport))` or `#err(LspSessionError)`.
+lsp_session_open_unit(
+  sess: LspWorkspaceSession,
+  uri: Utf8String,
+  source: Utf8String,
+  deps: [Utf8String],
+) -> #ok((LspWorkspaceSession, LspEditReport)) | #err(LspSessionError) = open_unit_impl(
+  sess,
+  uri,
+  source,
+  deps,
+);
+
+/// Applies an incremental edit to [uri] with BLAKE3 source & interface early cutoff and `O(c log c)`
+/// reverse-dependency dirty-cone propagation (`0` LLD invocations).
+///
+/// Mirrors `LspWorkspaceSession::apply_unit_edit`.
+///
+/// ## Params
+/// - [sess]: Current [LspWorkspaceSession].
+/// - [uri]: Document URI.
+/// - [new_source]: Updated UTF-8 source buffer.
+///
+/// ## Returns
+/// `#ok((updated_session, LspEditReport))` or `#err(LspSessionError)`.
+lsp_session_apply_unit_edit(sess: LspWorkspaceSession, uri: Utf8String, new_source: Utf8String) -> #ok(
+  (LspWorkspaceSession, LspEditReport),
+)
+  | #err(LspSessionError) = apply_unit_edit_impl(sess, uri, new_source);
+
+/// Attaches a `PatchableUnitImage` constructed directly from compiled [zir] onto open unit [uri].
+///
+/// ## Params
+/// - [sess]: Current [LspWorkspaceSession].
+/// - [uri]: Open document URI.
+/// - [zir]: Compiled residual `ZirModule`.
+/// - [interner]: Module `StringInterner`.
+///
+/// ## Returns
+/// `#ok(updated_session)` or `#err(LspSessionError)`.
+lsp_session_attach_zir_image(
+  sess: LspWorkspaceSession,
+  uri: Utf8String,
+  zir: ZirModule,
+  interner: StringInterner,
+) -> #ok(LspWorkspaceSession) | #err(LspSessionError) = match sess.by_uri.get(uri) {
+  #notFound -> #err(#unknownUri(uri)),
+  idx -> match sess.units[idx] {
+    #outOfBounds -> #err(#unknownUri(uri)),
+    slot -> {
+      img = unit_image_from_zir(uri, zir, interner, slot.source_file);
+      units1 = if idx >= 0 && idx < sess.units.len {
+        sess.units.set(idx, slot with { unit_image = img }) else #outOfBounds -> []
+      } else { sess.units };
+      #ok(sess with { units = units1 })
+    },
+  },
+};
+
+/// Links [uri]'s `PatchableUnitImage` against `PrelinkedHostImage` with `0` LLD invocations.
+///
+/// Mirrors `LspWorkspaceSession::fast_dev_link_unit`.
+///
+/// ## Params
+/// - [sess]: Active [LspWorkspaceSession].
+/// - [uri]: Open document URI.
+///
+/// ## Returns
+/// `#ok(FastDevLinkResult)` or `#err(LspSessionError)`.
+lsp_session_fast_dev_link_unit(sess: LspWorkspaceSession, uri: Utf8String) -> #ok(FastDevLinkResult)
+  | #err(LspSessionError) = match sess.by_uri.get(uri) {
+  #notFound -> #err(#unknownUri(uri)),
+  idx -> match sess.units[idx] {
+    #outOfBounds -> #err(#unknownUri(uri)),
+    slot -> match slot.unit_image {
+      #none -> #err(#unitImage(#invalidHostImage)),
+      img -> match unit_image_fast_dev_link(img, sess.host) {
+        #err(e) -> #err(#unitImage(e)),
+        #ok(res) -> #ok(res),
+      },
+    },
+  },
+};
+
+/// `O(log M)` compiler-backed hover query at 0-based `(line, col)` in [uri].
+///
+/// Mirrors `LspWorkspaceSession::hover`.
+///
+/// ## Params
+/// - [sess]: Active [LspWorkspaceSession].
+/// - [uri]: Document URI.
+/// - [line]: 0-based line number.
+/// - [col]: 0-based Unicode scalar column.
+///
+/// ## Returns
+/// [LspHoverInfo] or `#none`.
+lsp_session_hover(sess: LspWorkspaceSession, uri: Utf8String, line: int, col: int) -> LspHoverInfo
+  | #none = match sess.by_uri.get(uri) {
+  #notFound -> #none,
+  idx -> match sess.units[idx] {
+    #outOfBounds -> #none,
+    slot -> {
+      byte_off = line_col_to_byte_offset(slot.source, line, col);
+      match lookup_span_at(slot.span_index, byte_off) {
+        #none -> #none,
+        entry -> build_hover_info(entry, sess.live_engine, slot.decls),
+      }
+    },
+  },
+};
+
+/// `O(log M)` compiler-backed go-to-definition query at 0-based `(line, col)` in [uri].
+///
+/// Mirrors `LspWorkspaceSession::goto_definition`.
+///
+/// ## Params
+/// - [sess]: Active [LspWorkspaceSession].
+/// - [uri]: Document URI.
+/// - [line]: 0-based line number.
+/// - [col]: 0-based Unicode scalar column.
+///
+/// ## Returns
+/// [LspLocation] or `#none`.
+lsp_session_goto_definition(sess: LspWorkspaceSession, uri: Utf8String, line: int, col: int) -> LspLocation
+  | #none = match sess.by_uri.get(uri) {
+  #notFound -> #none,
+  idx -> match sess.units[idx] {
+    #outOfBounds -> #none,
+    slot -> {
+      byte_off = line_col_to_byte_offset(slot.source, line, col);
+      match lookup_span_at(slot.span_index, byte_off) {
+        #none -> #none,
+        entry -> LspLocation(
+          uri:,
+          line: entry.def_line,
+          col: entry.def_col,
+          start_byte: entry.def_start_byte,
+          end_byte: entry.def_end_byte,
+        ),
+      }
+    },
+  },
+};
+
+/// `O(T)` delta-encoded LSP semantic tokens for [uri].
+///
+/// Mirrors `LspWorkspaceSession::semantic_tokens`.
+///
+/// ## Params
+/// - [sess]: Active [LspWorkspaceSession].
+/// - [uri]: Document URI.
+///
+/// ## Returns
+/// Delta-encoded [SemanticTokenEntry] list.
+lsp_session_semantic_tokens(
+  sess: LspWorkspaceSession,
+  uri: Utf8String,
+) -> [SemanticTokenEntry] = match sess.by_uri.get(uri) {
+  #notFound -> [],
+  idx -> match sess.units[idx] {
+    #outOfBounds -> [],
+    slot -> collect_semantic_tokens_from_decls(slot.source, slot.source_file, slot.decls),
+  },
+};
+
+/// Evaluates cached pure `//> expr` watch probes in [uri] (rejecting impure ports fail-closed).
+///
+/// Mirrors `LspWorkspaceSession::watch_probes`.
+///
+/// ## Params
+/// - [sess]: Current [LspWorkspaceSession].
+/// - [uri]: Document URI.
+///
+/// ## Returns
+/// `(updated_session, [WatchProbeResult])`.
+lsp_session_watch_probes(sess: LspWorkspaceSession, uri: Utf8String) -> (
+  LspWorkspaceSession,
+  [WatchProbeResult],
+) = match sess.by_uri.get(uri) {
+  #notFound -> (sess, []),
+  idx -> match sess.units[idx] {
+    #outOfBounds -> (sess, []),
+    slot -> {
+      (res, next_cache) = eval_pure_watch_probes(
+        slot.source,
+        slot.source_hash,
+        slot.watch_cache,
+        sess.config.syntax_mode,
+      );
+      units1 = if idx >= 0 && idx < sess.units.len {
+        sess.units.set(idx, slot with { watch_cache = next_cache }) else #outOfBounds -> []
+      } else { sess.units };
+      (sess with { units = units1 }, res)
+    },
+  },
+};
+
+/// Collects typed inlay facts (`#type`, `↑ #atom`, `#liveSlot`, and `//> expr` watch probes).
+///
+/// Mirrors `LspWorkspaceSession::inlay_facts`.
+///
+/// ## Params
+/// - [sess]: Current [LspWorkspaceSession].
+/// - [uri]: Document URI.
+///
+/// ## Returns
+/// `(updated_session, [InlayFact])`.
+lsp_session_inlay_facts(sess: LspWorkspaceSession, uri: Utf8String) -> (LspWorkspaceSession, [InlayFact]) {
+  (sess1, watches) = lsp_session_watch_probes(sess, uri);
+  match sess1.by_uri.get(uri) {
+    #notFound -> (sess1, []),
+    idx -> match sess1.units[idx] {
+      #outOfBounds -> (sess1, []),
+      slot -> (sess1, collect_inlay_facts(slot.decls, slot.def_types, sess1.live_engine, watches)),
+    },
+  }
+}
+
+/// Returns aggregate live-evolution status (`zed/liveStatus`).
+///
+/// Mirrors `LspWorkspaceSession::live_status`.
+///
+/// ## Params
+/// - [sess]: Active [LspWorkspaceSession].
+///
+/// ## Returns
+/// Structured [LspLiveStatus].
+lsp_session_live_status(sess: LspWorkspaceSession) -> LspLiveStatus = LspLiveStatus(
+  open_units: sess.by_uri.len,
+  epoch: sess.epoch,
+  live_patch_enabled: sess.config.live_patch_cap is not #none && sess.config.live_eval_cap is not #none,
+  total_lld_invocations: sess.total_lld_invocations,
+  exec_stats: exec_tbl.table_stats(sess.exec_table),
+  engine_slots: sess.live_engine.code.slots.len,
+  engine_retired_pages: sess.live_engine.code.retired_pages.len,
+);
+
+/// Closes [uri], detaching reverse dependency edges deterministically (zero-threshold eviction).
+///
+/// Mirrors `LspWorkspaceSession::close_unit`.
+///
+/// ## Params
+/// - [sess]: Current [LspWorkspaceSession].
+/// - [uri]: Document URI to close.
+///
+/// ## Returns
+/// `(updated_session, was_open)`.
+lsp_session_close_unit(sess: LspWorkspaceSession, uri: Utf8String) -> (
+  LspWorkspaceSession,
+  bool,
+) = close_unit_impl(sess, uri);
+
+/// Hot-patches a single function [fn_name] from open unit [uri] using verified [artifact].
+///
+/// Mirrors `LspWorkspaceSession::live_patch_function`.
+///
+/// ## Params
+/// - [sess]: Current [LspWorkspaceSession].
+/// - [uri]: Open document URI.
+/// - [fn_name]: Patched function symbol name.
+/// - [artifact]: Pre-verified [VerifiedZirArtifact] targeting [fn_name].
+///
+/// ## Returns
+/// `#ok((updated_session, LiveFunctionPatchReport))` or `#err(LspSessionError)`.
+lsp_session_live_patch_function(
+  sess: LspWorkspaceSession,
+  uri: Utf8String,
+  fn_name: Utf8String,
+  artifact: VerifiedZirArtifact,
+) -> #ok((LspWorkspaceSession, LiveFunctionPatchReport))
+  | #err(LspSessionError) = live_patch_function_with_artifact(sess, uri, fn_name, artifact);
+
+/// Invokes a live W^X hot-patched function natively (`O(1)` lookup, `live_objects == 0`).
+///
+/// Mirrors `LspWorkspaceSession::invoke_live_function`.
+///
+/// ## Params
+/// - [sess]: Current [LspWorkspaceSession].
+/// - [fn_name]: Registered live function symbol name.
+/// - [args]: Concrete [LiveVal] arguments.
+///
+/// ## Returns
+/// `#ok((updated_session, LiveVal))` or `#err(LspSessionError)`.
+lsp_session_invoke_live_function(sess: LspWorkspaceSession, fn_name: Utf8String, args: [LiveVal]) -> #ok(
+  (LspWorkspaceSession, LiveVal),
+)
+  | #err(LspSessionError) = invoke_live_function(sess, fn_name, args);

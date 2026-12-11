@@ -1,0 +1,476 @@
+//! Native `zedc bench` and `zedc test --bench [--require-pmu]` discovery, sampling, and pure suite driver.
+//!
+//! Mirrors: crates/zedc/src/bench_cmd.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+
+import span.types.{file_id_new};
+
+import syntax.ast.{AstArena, arena_decl, arena_ty};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.ids.{DeclId, TypeId};
+
+import syntax.format.text_util.{str_starts_with};
+
+import syntax.parser.{parse_module_with_mode};
+
+import zedc.abi_and_proof.c_spec_types.{unwrap_decl_annots};
+
+import zedc.bench_eval.{
+  BenchBytesPolicy,
+  BenchCaseReport,
+  BenchFailReason,
+  BenchMetric,
+  BenchSuiteReport,
+  ScalingClass,
+  bench_factor,
+  bench_verdict_is_pass,
+  check_zero_live_objects,
+  classify_bench_name,
+  evaluate_bench_scaling,
+  parse_require_pmu_flag,
+  render_bench_report,
+};
+
+import zedc.core.text.{sort_strings, str_contains};
+
+/// CLI arguments for `zedc bench`.
+///
+/// Mirrors `BenchArgs` 1-to-1 (defaults match `size = 64`, `runs = 5`, `stack_limit = 4096`).
+///
+/// ## Fields
+/// - [file]: Path to the `.zed` source file containing `bench*(n: int)` functions.
+/// - [require_pmu]: Fail closed if Linux hardware PMU counters are unavailable or multiplexed.
+/// - [size]: Base small input size `n` (compared against `8 * n`).
+/// - [runs]: Number of measured repetitions per size (minimum work sample chosen).
+/// - [stack_limit]: Maximum recursion call depth per benchmark invocation.
+/// - [only]: Run only benchmarks whose name contains this substring.
+/// - [skip]: Skip benchmarks whose name contains this substring.
+/// - [json]: Emit deterministic `zedc.bench.v1` JSON instead of plain text.
+/// - [dot_assign]: Parse using `#dotAssign`.
+struct BenchArgs {
+  file: Utf8String,
+  require_pmu: bool = false,
+  size: int = 64,
+  runs: int = 5,
+  stack_limit: int = 4096,
+  only: Utf8String | #none = #none,
+  skip: Utf8String | #none = #none,
+  json: bool = false,
+  dot_assign: bool = false,
+}
+
+/// Optional scaling-benchmark flags attached to `zedc test`.
+///
+/// Mirrors `TestBenchOptions` 1-to-1.
+///
+/// ## Fields
+/// - [bench]: Run `1x -> 8x` hardware-PMU and heap-allocation scaling benchmarks (`bench_*`).
+/// - [require_pmu]: Fail closed if hardware PMU counters are unavailable or multiplexed.
+/// - [bench_size]: Base small input size `n` for `--bench` (default `64`).
+/// - [bench_runs]: Measured repetitions per size for `--bench` (default `5`).
+struct TestBenchOptions {
+  bench: bool = false,
+  require_pmu: bool = false,
+  bench_size: int = 64,
+  bench_runs: int = 5,
+}
+
+/// Returns default [TestBenchOptions] (`bench = false`, `bench_size = 64`, `bench_runs = 5`).
+///
+/// Mirrors `TestBenchOptions::default`.
+///
+/// ## Returns
+/// Default [TestBenchOptions].
+test_bench_options_default() -> TestBenchOptions = TestBenchOptions();
+
+/// Builds a [BenchArgs] from `zedc test` options [opts] and shared test flags.
+///
+/// ## Params
+/// - [file]: Source file path.
+/// - [opts]: Parsed [TestBenchOptions].
+/// - [stack_limit]: Recursion stack limit.
+/// - [only]: Optional `--only` filter.
+/// - [skip]: Optional `--skip` filter.
+/// - [json]: JSON output flag.
+/// - [dot_assign]: Dot-assign syntax flag.
+///
+/// ## Returns
+/// Constructed [BenchArgs].
+bench_args_from_test(
+  file: Utf8String,
+  opts: TestBenchOptions,
+  stack_limit: int,
+  only: Utf8String | #none,
+  skip: Utf8String | #none,
+  json: bool,
+  dot_assign: bool,
+) -> BenchArgs = BenchArgs(
+  file:,
+  require_pmu: opts.require_pmu,
+  size: opts.bench_size,
+  runs: opts.bench_runs,
+  stack_limit:,
+  only:,
+  skip:,
+  json:,
+  dot_assign:,
+);
+
+/// Pure result of opening the hardware PMU counter for a benchmark case.
+///
+/// ## Variants
+/// - `#pmuHandle(int)`: Opened PMU counter handle.
+/// - `#pmuUnavailable`: Hardware PMU unavailable (`PmuError::Unavailable`).
+/// - `#pmuOtherErr`: Other non-fatal open error (falls back to `#wallNanos`).
+type PmuOpenResult = #pmuHandle(int) | #pmuUnavailable | #pmuOtherErr;
+
+/// One pure measured repetition of a benchmark invocation.
+///
+/// ## Fields
+/// - [work]: Measured retired instructions or wall-clock nanoseconds.
+/// - [alloc_bytes]: Heap bytes allocated during the repetition.
+/// - [live_objects]: Live RC heap objects remaining after releasing the result.
+/// - [failure_atom]: Runtime failure atom string when invocation failed.
+/// - [pmu_multiplexed]: `true` when PMU reported `time_running != time_enabled`.
+/// - [pmu_error]: `true` when PMU start/stop read errored.
+struct BenchSample {
+  work: int,
+  alloc_bytes: int,
+  live_objects: int = 0,
+  failure_atom: Utf8String | #none = #none,
+  pmu_multiplexed: bool = false,
+  pmu_error: bool = false,
+}
+
+/// Configuration for measuring a single discovered benchmark function.
+///
+/// Mirrors `BenchCaseSpec`.
+///
+/// ## Fields
+/// - [name]: Benchmark function name.
+/// - [class]: Expected [ScalingClass].
+/// - [bytes_policy]: Heap allocation [BenchBytesPolicy].
+/// - [small_n]: Small size `n`.
+/// - [large_n]: Large size `8 * n`.
+/// - [reps]: Repetition count (`>= 1`).
+/// - [stack_limit]: Recursion call depth limit.
+/// - [require_pmu]: Fail closed on PMU unavailability.
+struct BenchCaseSpec {
+  name: Utf8String,
+  class: ScalingClass,
+  bytes_policy: BenchBytesPolicy,
+  small_n: int,
+  large_n: int,
+  reps: int,
+  stack_limit: int,
+  require_pmu: bool,
+}
+
+/// Checks whether benchmark [name] passes optional `--only` and `--skip` substring filters.
+///
+/// Mirrors `matches_filter`.
+///
+/// ## Params
+/// - [name]: Benchmark function name.
+/// - [only]: Optional inclusion substring.
+/// - [skip]: Optional exclusion substring.
+///
+/// ## Returns
+/// `true` iff [name] is selected.
+bench_matches_filter(name: Utf8String, only: Utf8String | #none, skip: Utf8String | #none) -> bool {
+  pass_only = match only { #none -> true, p -> str_contains(name, p) };
+  pass_skip = match skip { #none -> true, p -> !str_contains(name, p) };
+  pass_only && pass_skip
+}
+
+/// Validates `--size` is positive and computes `8 * size` without overflowing signed 64-bit integer range.
+///
+/// Mirrors `run_bench_file` size validation 1-to-1.
+///
+/// ## Params
+/// - [size]: Requested base input size `n`.
+///
+/// ## Returns
+/// `#ok(8 * size)` or `#err(reason)`.
+validate_bench_size(size: int) -> #ok(int) | #err(Utf8String) {
+  if size <= 0 { #err("--size must be positive") } else {
+    large_n = size * bench_factor();
+    if large_n > 9223372036854775807 { #err("--size overflowed 8x scaling factor") } else { #ok(large_n) }
+  }
+}
+
+/// Returns `true` iff AST type [tid] is `int` (or a range refinement over `int`), iteratively.
+local is_int_surface_type(ast: AstArena, tid: TypeId, it: StringInterner) -> bool {
+  loop {
+    initial cur = tid;
+    initial done = false;
+    initial .ok = false;
+    while !done;
+    match arena_ty(ast, cur) {
+      #range(tr) -> {
+        cur' = tr.base;
+      },
+      #name(path) -> {
+        ok' = if path.len == 0 { false } else {
+          match path[path.len - 1] { #outOfBounds -> false, s -> interner_resolve_or_empty(it, s) == "int" }
+        };
+        done' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.ok
+}
+
+/// Discovers sorted single-`int`-parameter `bench_*` (or fallback `bench`) functions from parsed AST.
+///
+/// Mirrors `discover_bench_functions` 1-to-1.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [it]: Symbol interner.
+/// - [only]: Optional inclusion substring.
+/// - [skip]: Optional exclusion substring.
+///
+/// ## Returns
+/// `#ok(sorted_names)` or `#err(reason)`.
+discover_bench_functions_ast(
+  ast: AstArena,
+  top_decls: [DeclId],
+  it: StringInterner,
+  only: Utf8String | #none,
+  skip: Utf8String | #none,
+) -> #ok([Utf8String]) | #err(Utf8String) {
+  scan = loop i {
+    initial .found: [Utf8String] = [];
+    initial .fallback: Utf8String | #none = #none;
+    while i < top_decls.len;
+    raw = top_decls[i] else #outOfBounds -> -1;
+    (_, id) = unwrap_decl_annots(ast, raw);
+    (found', fallback') = match arena_decl(ast, id) {
+      #function(fd) -> if fd.params.len != 1 { (found, fallback) } else {
+        is_int = match fd.params[0] {
+          #outOfBounds -> false,
+          p0 -> match p0.ty { #none -> false, tid -> is_int_surface_type(ast, tid, it) },
+        };
+        if !is_int { (found, fallback) } else {
+          nm = interner_resolve_or_empty(it, fd.name);
+          fb2 = if nm == "bench" then nm else fallback;
+          f2 = if str_starts_with(nm, "bench_") && bench_matches_filter(nm, only, skip) {
+            found.push(nm)
+          } else { found };
+          (f2, fb2)
+        }
+      },
+      _ -> (found, fallback),
+    };
+  };
+  final_found = if scan.found.len == 0 {
+    match scan.fallback {
+      #none -> scan.found,
+      fb -> if bench_matches_filter(fb, only, skip) then scan.found.push(fb) else scan.found,
+    }
+  } else { scan.found };
+  if final_found.len == 0 {
+    #err("no benchmark functions found (expected `bench_*(n: int) -> T` or `bench(n: int) -> T`)")
+  } else { #ok(sort_strings(final_found)) }
+}
+
+/// Constructs a failed [BenchCaseReport] with zeroed measurements.
+local fail_bench_case(spec: BenchCaseSpec, metric: BenchMetric, reason: BenchFailReason) -> BenchCaseReport {
+  BenchCaseReport(
+    name: spec.name,
+    class: spec.class,
+    metric:,
+    small_n: spec.small_n,
+    large_n: spec.large_n,
+    work_small: 0,
+    work_large: 0,
+    work_ratio: #ratio(0, 1),
+    bytes_small: 0,
+    bytes_large: 0,
+    bytes_ratio: #none,
+    status: #fail(reason),
+  )
+}
+
+/// Validates every repetition in [samples] and selects the `(work, alloc_bytes)` pair with minimum `work`.
+local select_min_work_sample(samples: [BenchSample]) -> #ok((int, int)) | #err(BenchFailReason) {
+  st = loop i {
+    initial .has_best = false;
+    initial .best_w = 0;
+    initial .best_b = 0;
+    initial .err: BenchFailReason | #none = #none;
+    while i < samples.len && match err { #none -> true, _ -> false };
+    (has_best', best_w', best_b', err') = match samples[i] {
+      #outOfBounds -> (has_best, best_w, best_b, err),
+      s -> if s.pmu_multiplexed { (has_best, best_w, best_b, #pmuMultiplexed) } else if s.pmu_error {
+        (has_best, best_w, best_b, #pmuUnavailable)
+      } else {
+        match s.failure_atom {
+          #none -> match check_zero_live_objects(s.live_objects) {
+            #err(leak) -> (has_best, best_w, best_b, leak),
+            #ok -> if !has_best || s.work < best_w { (true, s.work, s.alloc_bytes, err) } else {
+              (has_best, best_w, best_b, err)
+            },
+          },
+          atom -> (has_best, best_w, best_b, #runtimeFailure(atom)),
+        }
+      },
+    };
+  };
+  match st.err { #none -> #ok((st.best_w, st.best_b)), e -> #err(e) }
+}
+
+/// Evaluates one benchmark [spec] from pure [pmu_open] and repetition samples at `small_n` and `large_n`.
+///
+/// Mirrors `measure_bench_case` and `sample_size` 1-to-1.
+///
+/// ## Params
+/// - [spec]: Benchmark case specification.
+/// - [pmu_open]: Pure PMU counter open result.
+/// - [small_samples]: Repetition samples at `spec.small_n`.
+/// - [large_samples]: Repetition samples at `spec.large_n`.
+///
+/// ## Returns
+/// Evaluated [BenchCaseReport].
+measure_bench_case_pure(
+  spec: BenchCaseSpec,
+  pmu_open: PmuOpenResult,
+  small_samples: [BenchSample],
+  large_samples: [BenchSample],
+) -> BenchCaseReport {
+  match pmu_open {
+    #pmuUnavailable -> if spec.require_pmu {
+      fail_bench_case(spec, #retiredInstructions, #pmuUnavailable)
+    } else { eval_bench_samples(spec, #wallNanos, small_samples, large_samples) },
+    #pmuOtherErr -> eval_bench_samples(spec, #wallNanos, small_samples, large_samples),
+    #pmuHandle(_) -> eval_bench_samples(spec, #retiredInstructions, small_samples, large_samples),
+  }
+}
+
+/// Evaluates validated small/large samples into a [BenchCaseReport] under [metric].
+local eval_bench_samples(
+  spec: BenchCaseSpec,
+  metric: BenchMetric,
+  small_samples: [BenchSample],
+  large_samples: [BenchSample],
+) -> BenchCaseReport {
+  match select_min_work_sample(small_samples) {
+    #err(reason) -> fail_bench_case(spec, metric, reason),
+    #ok(s) -> match select_min_work_sample(large_samples) {
+      #err(reason) -> fail_bench_case(spec, metric, reason),
+      #ok(l) -> {
+        (work_ratio, bytes_ratio, status) = evaluate_bench_scaling(s, l, spec.class, spec.bytes_policy);
+        (ws, bs) = s;
+        (wl, bl) = l;
+        BenchCaseReport(
+          name: spec.name,
+          class: spec.class,
+          metric:,
+          small_n: spec.small_n,
+          large_n: spec.large_n,
+          work_small: ws,
+          work_large: wl,
+          work_ratio:,
+          bytes_small: bs,
+          bytes_large: bl,
+          bytes_ratio:,
+          status:,
+        )
+      },
+    },
+  }
+}
+
+/// Runs the pure `zedc bench` suite over [source] using supplied per-function sample streams.
+///
+/// Mirrors `run_bench_file` and `run_bench_unit`.
+///
+/// ## Params
+/// - [source]: Canonical `.zed` source text.
+/// - [args]: Parsed [BenchArgs].
+/// - [env_require_pmu_val]: Optional `ZED_BENCH_REQUIRE_PMU` environment value.
+/// - [pmu_open]: Pure PMU open outcome.
+/// - [samples_by_fn]: Map from benchmark name to `(small_samples, large_samples)`.
+///
+/// ## Returns
+/// `#ok(BenchSuiteReport)` or `#err(reason)`.
+run_bench_suite_pure(
+  source: Utf8String,
+  args: BenchArgs,
+  env_require_pmu_val: Utf8String | #none,
+  pmu_open: PmuOpenResult,
+  samples_by_fn: Map(Utf8String, ([BenchSample], [BenchSample])),
+) -> #ok(BenchSuiteReport) | #err(Utf8String) {
+  match validate_bench_size(args.size) {
+    #err(e) -> #err(e),
+    #ok(large_n) -> {
+      mode: SyntaxMode = if args.dot_assign then #dotAssign else #legacy;
+      (it, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
+      if parsed.errors.len > 0 { #err("failed to parse benchmark source `" ++ args.file ++ "`") } else {
+        match discover_bench_functions_ast(parsed.arena, parsed.top_decls, it, args.only, args.skip) {
+          #err(e) -> #err(e),
+          #ok(targets) -> {
+            req_pmu = args.require_pmu || parse_require_pmu_flag(env_require_pmu_val);
+            reps = max(args.runs, 1);
+            res = loop i {
+              initial .cases: [BenchCaseReport] = [];
+              initial .passed = 0;
+              while i < targets.len;
+              name = targets[i] else #outOfBounds -> "";
+              (class, bytes_policy) = classify_bench_name(name);
+              spec = BenchCaseSpec(
+                name:,
+                class:,
+                bytes_policy:,
+                small_n: args.size,
+                large_n:,
+                reps:,
+                stack_limit: args.stack_limit,
+                require_pmu: req_pmu,
+              );
+              empty_pair: ([BenchSample], [BenchSample]) = ([], []);
+              (ss, ls) = samples_by_fn.get(name) else #notFound -> empty_pair;
+              c = measure_bench_case_pure(spec, pmu_open, ss, ls);
+              cases' = cases.push(c);
+              passed' = if bench_verdict_is_pass(c.status) then passed + 1 else passed;
+            };
+            #ok(BenchSuiteReport(passed: res.passed, failed: res.cases.len - res.passed, cases: res.cases))
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Executes `zedc bench` end-to-end purely and renders JSON or plain text (failing closed on failure).
+///
+/// Mirrors `cmd_bench`.
+///
+/// ## Params
+/// - [source]: Canonical `.zed` source text.
+/// - [args]: Parsed [BenchArgs].
+/// - [env_require_pmu_val]: Optional `ZED_BENCH_REQUIRE_PMU` environment value.
+/// - [pmu_open]: Pure PMU open outcome.
+/// - [samples_by_fn]: Map from benchmark name to `(small_samples, large_samples)`.
+///
+/// ## Returns
+/// `#ok(rendered)` or `#err(reason_or_report)`.
+cmd_bench_pure(
+  source: Utf8String,
+  args: BenchArgs,
+  env_require_pmu_val: Utf8String | #none,
+  pmu_open: PmuOpenResult,
+  samples_by_fn: Map(Utf8String, ([BenchSample], [BenchSample])),
+) -> #ok(Utf8String) | #err(Utf8String) {
+  match run_bench_suite_pure(source, args, env_require_pmu_val, pmu_open, samples_by_fn) {
+    #err(e) -> #err(e),
+    #ok(rep) -> render_bench_report(rep, args.json),
+  }
+}

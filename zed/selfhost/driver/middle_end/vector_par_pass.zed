@@ -1,0 +1,463 @@
+//! Release middle-end orchestration pass wiring tier-aware auto-vectorization, exact-ring & opt-in `@approx`
+//! `BilinearCert` verification, `ParFork` work-quantum planning + `ParBool` promotion, and antichain CPU/GPU
+//! placement into `driver.middle_end` (`R7-02b` + `R9-04b`).
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/vector_par_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import diag.model.{DiagDoc, diag_remark, diag_with_note};
+
+import driver.ddg_emit.{emit_module_ddg_ranks};
+
+import driver.middle_end.guard.{MiddleEndReport, ensure_proved_grade};
+
+import driver.middle_end.vector_par_helpers as helpers;
+
+import driver.middle_end.vector_par_types.{
+  AlgebraicCarrier,
+  BilinearLoweringDecision,
+  BilinearLoweringPolicy,
+  BilinearSchemeKind,
+  CoarsenedDagSchedule,
+  DeviceAssignment,
+  FloatStrassenSpec,
+  ForkPlanConfig,
+  ForkPlanReport,
+  GpuPlacementMetadata,
+  PlacementConfig,
+  PlacementPlan,
+  PlacementProfile,
+  TierVectorPlan,
+  ValuePlacement,
+  fork_plan_config_default,
+  placement_profile_multicore_cpu,
+};
+
+import driver.remarks.{RemarkFilter};
+
+import driver.s1_core.error.{driver_error_display};
+
+import driver.s2_core.types.{DriverError};
+
+import hash.hasher.{hasher_with_domain};
+
+import intern.interner.{StringInterner};
+
+import resolve.deps.text.{int_to_str};
+
+import span.types.{Span};
+
+import verify.bilinear.{verify_bilinear_cert};
+
+import verify.bilinear.types.{BilinearCert};
+
+import zir.arr.{sort_dedup_ints};
+
+import zir.ir.{ZirModule};
+
+/// Summary counters recorded on `MiddleEndReport` from one vector/parallel pass run (`VectorParStats`).
+///
+/// ## Fields
+/// - [vectorized_loops]: Certified vectorized `Theta` loops plus bottom-up SLP packs.
+/// - [tier_vector_plans]: Per-tier `TierVectorPlan`s computed.
+/// - [intrinsic_vec_rewrites]: Tier-aware intrinsic vector rewrites and vectorized tier-wrapper plans.
+/// - [bilinear_lowerings]: Certified `BilinearCert` lowerings verified by `verify.bilinear`.
+/// - [par_fork_chunks]: Admitted `ParFork` parallel lanes and coarsened `DagSchedule` chunks.
+/// - [placement_decisions]: Verified antichain multicore/GPU placement decisions.
+struct VectorParStats {
+  vectorized_loops: int,
+  tier_vector_plans: int,
+  intrinsic_vec_rewrites: int,
+  bilinear_lowerings: int,
+  par_fork_chunks: int,
+  placement_decisions: int,
+}
+
+/// Zeroed default [VectorParStats].
+///
+/// ## Returns
+/// Default [VectorParStats].
+vector_par_stats_default() -> VectorParStats = VectorParStats(
+  vectorized_loops: 0,
+  tier_vector_plans: 0,
+  intrinsic_vec_rewrites: 0,
+  bilinear_lowerings: 0,
+  par_fork_chunks: 0,
+  placement_decisions: 0,
+);
+
+/// Caller-supplied custom `BilinearCert` verification check entry.
+///
+/// ## Fields
+/// - [cert]: Sparse exact-integer `BilinearCert`.
+/// - [scheme]: Expected `BilinearSchemeKind`.
+/// - [carrier]: Expected `AlgebraicCarrier`.
+struct CustomBilinearCheck { cert: BilinearCert, scheme: BilinearSchemeKind, carrier: AlgebraicCarrier }
+
+/// Configuration for [analyze_module_vector_par] (`VectorParConfig`).
+///
+/// ## Fields
+/// - [placement_profile]: Calibrated target profile for multicore CPU / hybrid GPU placement.
+/// - [fork_config]: Parallel-fork and speculation planning configuration (`tau_fork_us >= 30`).
+/// - [approx_float_strassen]: Optional explicit `@approx` float Strassen specification (opt-in only).
+/// - [custom_bilinear_certs]: Optional custom `BilinearCert`s to verify fail-closed.
+/// - [strassen_crossover_n]: `@equivalent` Strassen crossover dimension (`>= 2`, default `64`).
+struct VectorParConfig {
+  placement_profile: PlacementProfile,
+  fork_config: ForkPlanConfig,
+  approx_float_strassen: #none | #some(FloatStrassenSpec),
+  custom_bilinear_certs: [CustomBilinearCheck],
+  strassen_crossover_n: int,
+}
+
+/// Constructs default [VectorParConfig] (`4` CPU workers, `tau_fork_us = 30`, `strassen_crossover_n = 64`).
+///
+/// ## Returns
+/// Default [VectorParConfig].
+vector_par_config_default() -> VectorParConfig = VectorParConfig(
+  placement_profile: placement_profile_multicore_cpu(4),
+  fork_config: fork_plan_config_default(),
+  approx_float_strassen: #none,
+  custom_bilinear_certs: [],
+  strassen_crossover_n: 64,
+);
+
+/// Full verified output bundle produced by [analyze_module_vector_par] (`VectorParPlanBundle`).
+///
+/// ## Fields
+/// - [tier_plans]: Per-tier vectorization plans.
+/// - [bilinear_decisions]: Certified `BilinearLoweringDecision` array.
+/// - [fork_report]: Static `ParFork` / `ParBool` planning report.
+/// - [dag_schedule]: Optional coarsened sub-DAG schedule when `>= 2` parallel sites exist.
+/// - [placement_plan]: Verified antichain CPU / GPU placement plan.
+/// - [gpu_metadata]: GPU placement metadata bridged for codegen.
+/// - [stats]: Aggregate [VectorParStats] counters propagated to `MiddleEndReport`.
+struct VectorParPlanBundle {
+  tier_plans: [TierVectorPlan],
+  bilinear_decisions: [BilinearLoweringDecision],
+  fork_report: ForkPlanReport,
+  dag_schedule: #none | #some(CoarsenedDagSchedule),
+  placement_plan: PlacementPlan,
+  gpu_metadata: GpuPlacementMetadata,
+  stats: VectorParStats,
+}
+
+/// Promotes admitted non-cryptosafe `#parBool` nodes into `#parFork` with live `verify_par_fork_module`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [cfg]: Effective `ForkPlanConfig`.
+///
+/// ## Returns
+/// `#ok((updated_module, promoted_count))` or `#err(DriverError)`.
+promote_admitted_par_forks(m: ZirModule, cfg: ForkPlanConfig) -> #ok((ZirModule, int))
+  | #err(DriverError) = helpers.promote_admitted_par_forks(m, cfg);
+
+/// Converts a verified `PlacementPlan` into `GpuPlacementMetadata` with sorted deduplicated wavefront ids.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/vector_par_pass.rs::placement_to_gpu_metadata`.
+///
+/// ## Params
+/// - [plan]: Verified `PlacementPlan`.
+///
+/// ## Returns
+/// Bridged `GpuPlacementMetadata`.
+placement_to_gpu_metadata(plan: PlacementPlan) -> GpuPlacementMetadata {
+  raw_ids = loop i {
+    initial .ids: [int] = [];
+    while i < plan.placements.len;
+    ids' = match plan.placements[i] {
+      #outOfBounds -> ids,
+      vp -> match vp.device { #daGpuKernel(_, #some(wid)) -> ids.push(wid), _ -> ids },
+    };
+  }.ids;
+  GpuPlacementMetadata(
+    gpu_offloaded_values: plan.gpu_offloaded_count,
+    max_antichain_width: plan.max_antichain_width,
+    estimated_makespan_us: plan.estimated_makespan_us,
+    wavefront_schedule_ids: sort_dedup_ints(raw_ids),
+    plan_digest: plan.plan_digest,
+  )
+}
+
+/// Formats structured `DiagDoc` remarks for [stats] under [filter], returning `[]` when disabled.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/vector_par_pass.rs::remarks_from_vector_par_stats`.
+///
+/// ## Params
+/// - [sp]: Source diagnostic span.
+/// - [stats]: Completed [VectorParStats].
+/// - [filter]: Active `RemarkFilter`.
+///
+/// ## Returns
+/// Structured `DiagDoc` remarks array.
+remarks_from_vector_par_stats(sp: Span, stats: VectorParStats, filter: RemarkFilter) -> [DiagDoc] {
+  enabled = match filter { #rfAll -> true, #rfOpt -> true, _ -> false };
+  if !enabled { [] } else {
+    o0: [DiagDoc] = [];
+    o1 = if stats.vectorized_loops > 0 {
+      o0.push(
+        diag_with_note(
+          diag_remark(
+            "R_OPT_VECTORIZE",
+            sp,
+            "planned " ++ int_to_str(stats.vectorized_loops) ++ " vectorized loop/SLP pack(s)",
+          ),
+          "category: opt.vectorize",
+        ),
+      )
+    } else { o0 };
+    o2 = if stats.bilinear_lowerings > 0 {
+      o1.push(
+        diag_with_note(
+          diag_remark(
+            "R_OPT_BILINEAR",
+            sp,
+            "verified " ++ int_to_str(stats.bilinear_lowerings) ++ " BilinearCert exact/approx lowering(s)",
+          ),
+          "category: opt.bilinear",
+        ),
+      )
+    } else { o1 };
+    o3 = if stats.par_fork_chunks > 0 {
+      o2.push(
+        diag_with_note(
+          diag_remark(
+            "R_OPT_PAR_FORK",
+            sp,
+            "planned " ++ int_to_str(stats.par_fork_chunks) ++ " ParFork/DagSchedule parallel chunk(s)",
+          ),
+          "category: opt.par_fork",
+        ),
+      )
+    } else { o2 };
+    if stats.placement_decisions > 0 {
+      o3.push(
+        diag_with_note(
+          diag_remark(
+            "R_OPT_PLACEMENT",
+            sp,
+            "verified "
+              ++ int_to_str(stats.placement_decisions)
+              ++ " antichain CPU/GPU placement decision(s)",
+          ),
+          "category: opt.placement",
+        ),
+      )
+    } else { o3 }
+  }
+}
+
+/// Verifies a custom `BilinearCert` strictly via `verify.bilinear.verify_bilinear_cert` at `#proved`.
+local verify_custom_bilinear_strict(chk: CustomBilinearCheck, policy: BilinearLoweringPolicy) -> #ok
+  | #err(DriverError) {
+  is_approx = match chk.carrier { #acApproxFloat(_) -> true, #acExactInt -> false };
+  if policy.cryptosafe && is_approx {
+    #err(#errRuntime("approximate float bilinear cert rejected under @cryptosafe"))
+  } else {
+    match verify_bilinear_cert(chk.cert) {
+      #err(_) -> #err(#errRuntime("custom BilinearCert verification failed")),
+      #ok(rep) -> ensure_proved_grade(rep.grade),
+    }
+  }
+}
+
+/// Evaluates bilinear lowering policy admission for a detected candidate site.
+local evaluate_bilinear_candidate(
+  scheme: BilinearSchemeKind,
+  carrier: AlgebraicCarrier,
+  size: int,
+  policy: BilinearLoweringPolicy,
+) -> BilinearLoweringDecision = match carrier {
+  #acExactInt -> match scheme {
+    #bskStrassenWinograd2x2 -> if size >= policy.strassen_crossover_n {
+      #bldLowerToScheme(scheme, size)
+    } else { #bldKeepClassical("below strassen crossover dimension") },
+    _ -> #bldLowerToScheme(scheme, size),
+  },
+  #acApproxFloat(spec) -> if policy.cryptosafe {
+    #bldKeepClassical("@cryptosafe forbids approximate float bilinear lowering")
+  } else if size >= spec.min_crossover_n && size >= policy.strassen_crossover_n {
+    #bldLowerToScheme(scheme, size)
+  } else { #bldKeepClassical("below approx float crossover dimension") },
+};
+
+/// Computes deterministic antichain multicore CPU / GPU placement over [m] under [cfg].
+local solve_placement(m: ZirModule, cfg: PlacementConfig) -> PlacementPlan {
+  workers = if cfg.profile.worker_count >= 1 then cfg.profile.worker_count else 1;
+  st = loop vid {
+    initial .ps: [ValuePlacement] = [];
+    initial .h = hasher_with_domain("zed.opt.placement_plan.v1")
+      .write_bool(cfg.cryptosafe_mode)
+      .write_u64(m.values.len);
+    while vid < m.values.len;
+    lane = if cfg.cryptosafe_mode then 0 else (vid mod workers else #divByZero -> 0);
+    ps' = ps.push(ValuePlacement(value: vid, device: #daCpuCore(lane)));
+    h' = h.write_u32(vid).write_u32(lane);
+  };
+  width = if m.values.len == 0 then 0 else if cfg.cryptosafe_mode then 1 else if m.values.len
+    < workers then m.values.len else workers;
+  PlacementPlan(
+    placements: st.ps,
+    gpu_offloaded_count: 0,
+    max_antichain_width: width,
+    estimated_makespan_us: if width > 0 then (m.values.len + width - 1) div width else 0,
+    plan_digest: st.h.finish,
+  )
+}
+
+/// Runs all 5 vector/parallel passes on [m] assuming DDG ranks have been populated when absent.
+local analyze_with_populated_ddg(m: ZirModule, cfg: VectorParConfig) -> #ok(VectorParPlanBundle)
+  | #err(DriverError) {
+  is_cs = m.cryptosafe_funcs.len > 0;
+  elem = helpers.detect_simd_elem_kind(m, is_cs);
+  tv = helpers.plan_tier_vectors(m, elem, is_cs);
+  bpol = BilinearLoweringPolicy(strassen_crossover_n: cfg.strassen_crossover_n, cryptosafe: is_cs);
+  custom_err = loop i {
+    initial .err: #none | #some(DriverError) = #none;
+    while i < cfg.custom_bilinear_certs.len && err == #none;
+    err' = match cfg.custom_bilinear_certs[i] {
+      #outOfBounds -> err,
+      chk -> match verify_custom_bilinear_strict(chk, bpol) { #err(e) -> #some(e), #ok -> err },
+    };
+  }.err;
+  match custom_err {
+    #some(e) -> #err(e),
+    #none -> {
+      cands = helpers.detect_bilinear_candidates(m, cfg.strassen_crossover_n, cfg.approx_float_strassen);
+      b_st = loop i {
+        initial .decs: [BilinearLoweringDecision] = [];
+        initial .lowered = 0;
+        while i < cands.len;
+        (nd, nl) = match cands[i] {
+          #outOfBounds -> (decs, lowered),
+          c -> {
+            dec = evaluate_bilinear_candidate(c.scheme, c.carrier, c.size, bpol);
+            hit = match dec { #bldLowerToScheme(_, _) -> 1, #bldKeepClassical(_) -> 0 };
+            (decs.push(dec), lowered + hit)
+          },
+        };
+        decs' = nd;
+        lowered' = nl;
+      };
+      cs_regs = helpers.collect_cryptosafe_regions(m);
+      pf = helpers.plan_par_forks_and_dag(m, cfg.fork_config, cs_regs);
+      place_cfg = PlacementConfig(profile: cfg.placement_profile, cryptosafe_mode: is_cs);
+      place_plan = solve_placement(m, place_cfg);
+      gpu_meta = placement_to_gpu_metadata(place_plan);
+      stats = VectorParStats(
+        vectorized_loops: tv.vectorized_loops,
+        tier_vector_plans: tv.plans.len,
+        intrinsic_vec_rewrites: tv.intrinsic_vec_rewrites,
+        bilinear_lowerings: b_st.lowered,
+        par_fork_chunks: pf.chunks,
+        placement_decisions: place_plan.placements.len,
+      );
+      #ok(
+        VectorParPlanBundle(
+          tier_plans: tv.plans,
+          bilinear_decisions: b_st.decs,
+          fork_report: pf.report,
+          dag_schedule: pf.dag_schedule,
+          placement_plan: place_plan,
+          gpu_metadata: gpu_meta,
+          stats:,
+        ),
+      )
+    },
+  }
+}
+
+/// Runs all 5 vector/parallel passes (`vectorize`, `intrinsic_vec`, `bilinear_lower`, `par_fork_plan`,
+/// `placement`) over [m] under [cfg] with independent certificate verification.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/vector_par_pass.rs::analyze_module_vector_par`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [interner]: String interner.
+/// - [cfg]: Active [VectorParConfig].
+///
+/// ## Returns
+/// `#ok(VectorParPlanBundle)` or `#err(DriverError)`.
+analyze_module_vector_par(m: ZirModule, interner: StringInterner, cfg: VectorParConfig) -> #ok(
+  VectorParPlanBundle,
+)
+  | #err(DriverError) = if m.ddg_ranks.len == 0 {
+  match emit_module_ddg_ranks(m, interner) {
+    #err(e) -> #err(#errRuntime(driver_error_display(e))),
+    #ok(ddg_out) -> analyze_with_populated_ddg(ddg_out.module, cfg),
+  }
+} else { analyze_with_populated_ddg(m, cfg) };
+
+/// Release middle-end hook promoting admitted `#parBool` nodes to `#parFork`, running vector/parallel passes,
+/// clearing transiently emitted DDG ranks, and recording all 6 counters onto [report].
+///
+/// Mirrors `crates/zed-driver/src/middle_end/vector_par_pass.rs::run_vector_par_passes`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [interner]: String interner.
+/// - [report]: Incoming `MiddleEndReport`.
+///
+/// ## Returns
+/// `#ok((updated_module, any_promoted, updated_report))` or `#err(DriverError)`.
+run_vector_par_passes(m: ZirModule, interner: StringInterner, report: MiddleEndReport) -> #ok(
+  (ZirModule, bool, MiddleEndReport),
+)
+  | #err(DriverError) {
+  cfg = vector_par_config_default();
+  match promote_admitted_par_forks(m, cfg.fork_config) {
+    #err(e) -> #err(e),
+    #ok((m1, promoted)) -> {
+      had_ddg = m1.ddg_ranks.len > 0;
+      ddg_res: #ok(ZirModule) | #err(DriverError) = if !had_ddg {
+        match emit_module_ddg_ranks(m1, interner) {
+          #err(e) -> #err(#errRuntime(driver_error_display(e))),
+          #ok(out) -> #ok(out.module),
+        }
+      } else { #ok(m1) };
+      match ddg_res {
+        #err(e) -> #err(e),
+        #ok(m_ddg) -> match analyze_with_populated_ddg(m_ddg, cfg) {
+          #err(e) -> #err(e),
+          #ok(bundle) -> {
+            m_final = if !had_ddg then m_ddg with { ddg_ranks = [] } else m_ddg;
+            rep2 = report with {
+              vectorized_loops = bundle.stats.vectorized_loops,
+              tier_vector_plans = bundle.stats.tier_vector_plans,
+              intrinsic_vec_rewrites = bundle.stats.intrinsic_vec_rewrites,
+              bilinear_lowerings = bundle.stats.bilinear_lowerings,
+              par_fork_chunks = bundle.stats.par_fork_chunks,
+              placement_decisions = bundle.stats.placement_decisions,
+            };
+            #ok((m_final, promoted > 0, rep2))
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Computes read-only multi-tier vectorization plans directly for skipped modules (`--cpu-tiers`,
+/// `@intrinsic`, `@cryptosafe`) and updates [report].
+///
+/// Mirrors `crates/zed-driver/src/middle_end/vector_par_pass.rs::run_tier_vector_plan_only`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [report]: Incoming `MiddleEndReport`.
+///
+/// ## Returns
+/// `#ok(updated_report)`.
+run_tier_vector_plan_only(m: ZirModule, report: MiddleEndReport) -> #ok(MiddleEndReport) | #err(DriverError) {
+  is_cs = m.cryptosafe_funcs.len > 0;
+  elem = helpers.detect_simd_elem_kind(m, is_cs);
+  tv = helpers.plan_tier_vectors(m, elem, is_cs);
+  #ok(
+    report with {
+      tier_vector_plans = tv.plans.len,
+      vectorized_loops = tv.vectorized_loops,
+      intrinsic_vec_rewrites = tv.intrinsic_vec_rewrites,
+    },
+  )
+}

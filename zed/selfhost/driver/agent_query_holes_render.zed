@@ -1,0 +1,281 @@
+//! Data model and deterministic RFC 8259 JSON / plain-text renderers for typed `?` hole queries
+//! (`driver.agent_query_holes`).
+//!
+//! Mirrors: crates/zed-driver/src/agent_query_holes.rs
+
+import driver.agent_json.{
+  JsonWriter,
+  json_begin_field_arr,
+  json_begin_obj,
+  json_end_arr,
+  json_end_obj,
+  json_field_int,
+  json_field_str,
+  json_finish,
+  json_writer_new,
+};
+
+import driver.s1_core.text.{dec_str, str_join};
+
+/// Canonical hole kind discriminant (`"expr"` or `"type"`).
+///
+/// Mirrors `zed_check::HoleKind`.
+///
+/// ## Variants
+/// - `#expr`: Expression-position `?` hole.
+/// - `#typeHole`: Type-position `?` hole.
+type TypedHoleKind = #expr | #typeHole;
+
+/// Returns the canonical lowercase string label (`"expr"` or `"type"`) for [kind].
+///
+/// ## Params
+/// - [kind]: Hole kind discriminant.
+///
+/// ## Returns
+/// `"expr"` or `"type"`.
+typed_hole_kind_as_str(kind: TypedHoleKind) -> Utf8String = match kind {
+  #expr -> "expr",
+  #typeHole -> "type",
+};
+
+/// One subtype-compatible in-scope candidate returned by typed-hole queries.
+///
+/// Mirrors `agent_query_holes::HoleQueryCandidate`.
+///
+/// ## Fields
+/// - [name]: Surface identifier or zero-arg call name (`x` or `helper()`).
+/// - [ty]: Canonical printed surface type.
+/// - [replacement]: Exact surface replacement expression.
+struct HoleQueryCandidate { name: Utf8String, ty: Utf8String, replacement: Utf8String }
+
+/// One verified machine-applicable repair returned by typed-hole queries.
+///
+/// Mirrors `agent_query_holes::HoleQueryRepair`.
+///
+/// ## Fields
+/// - [description]: Human-readable repair summary.
+/// - [replacement]: Replacement surface text for the `?` span.
+/// - [safety]: Closed `RepairSafety` classification slug.
+/// - [span_start]: Inclusive byte start offset of the replaced span.
+/// - [span_end]: Exclusive byte end offset of the replaced span.
+struct HoleQueryRepair {
+  description: Utf8String,
+  replacement: Utf8String,
+  safety: Utf8String,
+  span_start: int,
+  span_end: int,
+}
+
+/// Complete structured query record for one typed `?` hole in a source file.
+///
+/// Mirrors `agent_query_holes::HoleQueryEntry`.
+///
+/// ## Fields
+/// - [file]: Source file path or logical name.
+/// - [line]: 1-based UTF-8 line number.
+/// - [col]: 1-based UTF-8 scalar column number.
+/// - [span_start]: Inclusive byte start offset of `?`.
+/// - [span_end]: Exclusive byte end offset of `?`.
+/// - [kind]: Canonical hole kind (`"expr"` or `"type"`).
+/// - [enclosing]: Enclosing function, method, or binding declaration name.
+/// - [expected_type]: Canonical printed expected (or inferred) surface type.
+/// - [candidates]: Deterministic sorted subtype-compatible in-scope candidates.
+/// - [repairs]: Verified surface repairs replacing `?`.
+struct HoleQueryEntry {
+  file: Utf8String,
+  line: int,
+  col: int,
+  span_start: int,
+  span_end: int,
+  kind: Utf8String,
+  enclosing: Utf8String,
+  expected_type: Utf8String,
+  candidates: [HoleQueryCandidate],
+  repairs: [HoleQueryRepair],
+}
+
+/// Top-level output of typed `?` hole queries.
+///
+/// Mirrors `agent_query_holes::TypedHolesOutput`.
+///
+/// ## Fields
+/// - [file]: Source file path or logical name.
+/// - [unit_hash]: Canonical 64-hex BLAKE3 digest of raw source text.
+/// - [holes]: Deterministic source-ordered typed `?` hole entries.
+struct TypedHolesOutput { file: Utf8String, unit_hash: Utf8String, holes: [HoleQueryEntry] }
+
+/// Sentinel [HoleQueryEntry] for unreachable array-index fallbacks.
+hole_entry_sentinel() -> HoleQueryEntry = HoleQueryEntry(
+  file: "",
+  line: 1,
+  col: 1,
+  span_start: 0,
+  span_end: 0,
+  kind: "expr",
+  enclosing: "",
+  expected_type: "",
+  candidates: [],
+  repairs: [],
+);
+
+/// Renders [out] as deterministic RFC 8259 JSON or concise plain text.
+///
+/// Mirrors `agent_query_holes::render_typed_holes`.
+///
+/// ## Params
+/// - [out]: Structured typed-holes query output.
+/// - [json]: Emit RFC 8259 JSON when `true`, plain text when `false`.
+///
+/// ## Returns
+/// Deterministic rendered report.
+render_typed_holes(out: TypedHolesOutput, json: bool) -> Utf8String = if json then render_typed_holes_json(
+  out,
+) else render_typed_holes_plain(out);
+
+/// Renders [out] as deterministic RFC 8259 JSON.
+///
+/// Mirrors `agent_query_holes::render_typed_holes_json`.
+///
+/// ## Params
+/// - [out]: Structured typed-holes query output.
+///
+/// ## Returns
+/// Deterministic RFC 8259 JSON string.
+render_typed_holes_json(out: TypedHolesOutput) -> Utf8String {
+  w0 = json_field_str(
+    json_field_str(json_begin_obj(json_writer_new(128 + out.holes.len * 192)), "file", out.file),
+    "unit_hash",
+    out.unit_hash,
+  );
+  def_h = hole_entry_sentinel();
+  w1 = loop i {
+    initial .cur = json_begin_field_arr(w0, "holes");
+    while i < out.holes.len;
+    cur' = write_hole_json(cur, out.holes[i] else #outOfBounds -> def_h);
+  }.cur;
+  json_finish(json_end_obj(json_end_arr(w1)))
+}
+
+/// Writes one [HoleQueryEntry] JSON object into [w].
+local write_hole_json(w: JsonWriter, h: HoleQueryEntry) -> JsonWriter {
+  w1 = json_field_str(
+    json_field_str(
+      json_field_str(
+        json_field_int(
+          json_field_int(
+            json_field_int(
+              json_field_int(json_field_str(json_begin_obj(w), "file", h.file), "line", h.line),
+              "col",
+              h.col,
+            ),
+            "span_start",
+            h.span_start,
+          ),
+          "span_end",
+          h.span_end,
+        ),
+        "kind",
+        h.kind,
+      ),
+      "enclosing",
+      h.enclosing,
+    ),
+    "expected_type",
+    h.expected_type,
+  );
+  def_c = HoleQueryCandidate(name: "", ty: "", replacement: "");
+  w2 = loop i {
+    initial .cur = json_begin_field_arr(w1, "candidates");
+    while i < h.candidates.len;
+    c = h.candidates[i] else #outOfBounds -> def_c;
+    cur' = json_end_obj(
+      json_field_str(
+        json_field_str(json_field_str(json_begin_obj(cur), "name", c.name), "ty", c.ty),
+        "replacement",
+        c.replacement,
+      ),
+    );
+  }.cur;
+  def_r = HoleQueryRepair(description: "", replacement: "", safety: "", span_start: 0, span_end: 0);
+  w3 = loop i {
+    initial .cur = json_begin_field_arr(json_end_arr(w2), "repairs");
+    while i < h.repairs.len;
+    r = h.repairs[i] else #outOfBounds -> def_r;
+    cur' = json_end_obj(
+      json_field_int(
+        json_field_int(
+          json_field_str(
+            json_field_str(
+              json_field_str(json_begin_obj(cur), "description", r.description),
+              "replacement",
+              r.replacement,
+            ),
+            "safety",
+            r.safety,
+          ),
+          "span_start",
+          r.span_start,
+        ),
+        "span_end",
+        r.span_end,
+      ),
+    );
+  }.cur;
+  json_end_obj(json_end_arr(w3))
+}
+
+/// Renders [out] as concise human-readable plain text.
+///
+/// Mirrors `agent_query_holes::render_typed_holes_plain`.
+///
+/// ## Params
+/// - [out]: Structured typed-holes query output.
+///
+/// ## Returns
+/// Deterministic plain-text report ending with a trailing newline.
+render_typed_holes_plain(out: TypedHolesOutput) -> Utf8String {
+  if out.holes.len == 0 { "holes: 0 (" ++ out.file ++ ")\n" } else {
+    hdr = "holes: " ++ dec_str(out.holes.len) ++ " (" ++ out.file ++ ")\n";
+    def_h = hole_entry_sentinel();
+    def_c = HoleQueryCandidate(name: "", ty: "", replacement: "");
+    def_r = HoleQueryRepair(description: "", replacement: "", safety: "", span_start: 0, span_end: 0);
+    loop i {
+      initial .acc = hdr;
+      while i < out.holes.len;
+      h = out.holes[i] else #outOfBounds -> def_h;
+      enc = if h.enclosing.byte_len == 0 then "<top>" else h.enclosing;
+      l0 = acc
+        ++ "  "
+        ++ h.file
+        ++ ":"
+        ++ dec_str(h.line)
+        ++ ":"
+        ++ dec_str(h.col)
+        ++ " ["
+        ++ h.kind
+        ++ "] in `"
+        ++ enc
+        ++ "`: expected `"
+        ++ h.expected_type
+        ++ "`\n";
+      l1 = if h.candidates.len > 0 {
+        names = loop ci {
+          initial .ns: [Utf8String] = [];
+          while ci < h.candidates.len;
+          c = h.candidates[ci] else #outOfBounds -> def_c;
+          ns' = ns.push(c.name ++ ": " ++ c.ty);
+        }.ns;
+        l0 ++ "    candidates: " ++ str_join(names, ", ") ++ "\n"
+      } else { l0 };
+      acc' = if h.repairs.len > 0 {
+        reps = loop ri {
+          initial .rs: [Utf8String] = [];
+          while ri < h.repairs.len;
+          r = h.repairs[ri] else #outOfBounds -> def_r;
+          rs' = rs.push(r.replacement);
+        }.rs;
+        l1 ++ "    repairs: " ++ str_join(reps, " | ") ++ "\n"
+      } else { l1 };
+    }.acc
+  }
+}

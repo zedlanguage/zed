@@ -10,6 +10,8 @@ import resolve.deps.sort.{sort_dedup_strs};
 
 import resolve.deps.text.{str_byte, str_slice_bytes};
 
+import syntax.ast.dot_assign.{SyntaxMode};
+
 import zir.arr.{get_str};
 
 /// Accumulated extra `Utf8String` identity and `Never` shims required by cross-unit interpolated strings.
@@ -163,6 +165,44 @@ emit_inter_hole_edits(
   };
   suffix = if st.pending.byte_len == 0 { "))" } else { ") ++ " ++ format_zed_str_lit(st.pending) ++ ")" };
   push_valid_edit(source, st.cur_pos, expr_end, suffix, st.eds)
+}
+
+/// Returns the syntax-mode-aware opening wrapper for non-entry builtin-only string interpolation.
+///
+/// Mirrors `collect_unit_string_interp_edits` in `crates/zed-driver/src/unit_link/interp.rs`.
+///
+/// ## Params
+/// - [mode]: Effective workspace `SyntaxMode`.
+///
+/// ## Returns
+/// Opening shim block prefix (`DotAssign` omits retired in-block `local`).
+builtin_interp_open_shim(mode: SyntaxMode) -> Utf8String = match mode {
+  #dotAssign -> "({ Utf8String(__zed_s: Utf8String) -> Utf8String = __zed_s; ",
+  #legacy -> "({ local Utf8String(__zed_s: Utf8String) -> Utf8String = __zed_s; ",
+};
+
+/// Emits the opening and closing wrapper edits around a builtin-only non-entry string interpolation.
+///
+/// Mirrors the `!is_entry && all_builtin` branch in `unit_link/interp.rs`.
+///
+/// ## Params
+/// - [source]: Unit source text.
+/// - [expr_start]: Inclusive byte start of the interpolation expression.
+/// - [expr_end]: Exclusive byte end of the interpolation expression.
+/// - [mode]: Effective workspace `SyntaxMode`.
+/// - [edits]: Existing edit buffer.
+///
+/// ## Returns
+/// Updated edit buffer.
+emit_builtin_interp_wrap_edits(
+  source: Utf8String,
+  expr_start: int,
+  expr_end: int,
+  mode: SyntaxMode,
+  edits: [TextSpanEdit],
+) -> [TextSpanEdit] {
+  e1 = push_valid_edit(source, expr_start, expr_start, builtin_interp_open_shim(mode), edits);
+  push_valid_edit(source, expr_end, expr_end, " })", e1)
 }
 
 /// Produces import-erasure edits replacing top-level imports with `""` and block imports with `"_ = ();"`.

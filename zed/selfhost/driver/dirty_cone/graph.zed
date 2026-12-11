@@ -45,8 +45,8 @@ import zir.ddg_rank.{ValueDdgRank, VersionRank, version_rank_new};
 
 import zir.ir.{ZirModule};
 
-/// Immutable validated incremental dependency DAG with strict lexicographic [VersionRank] ordering on every
-/// edge and optional [TraceOrderReport] certification.
+/// Immutable validated incremental dependency DAG with strict lexicographic `VersionRank` ordering on every
+/// edge and optional `TraceOrderReport` certification.
 ///
 /// Mirrors `dirty_cone::DirtyConeGraph`.
 struct DirtyConeGraph {
@@ -86,7 +86,13 @@ fh_write_u64(h: FactHasher, v: int) -> FactHasher {
 /// Framed `FactHasher` `write_addr` helper matching Rust `FactHasher::write_addr`.
 fh_write_addr(h: FactHasher, addr: FactAddr) -> FactHasher {
   ft = framing_tags();
-  h with { buf = h.buf.push(ft.digest_tag).concat(addr.bytes) }
+  b0 = h.buf.push(ft.digest_tag);
+  b1 = loop i {
+    initial .out = b0;
+    while i < addr.bytes.len;
+    out' = out.push(addr.bytes[i] else #outOfBounds -> 0);
+  }.out;
+  h with { buf = b1 }
 }
 
 /// Builds and validates a [DirtyConeGraph] from dense node and edge specs (`O(V log V + E log E)`).
@@ -316,7 +322,7 @@ graph_check_pair_rank(
   dst: ConeNodeId,
 ) -> bool = graph_check_pair_rank_raw(g, src.raw, dst.raw);
 
-/// Zero-allocation `O(V + E)` check verifying every CSR edge obeys strict [VersionRank] precedence.
+/// Zero-allocation `O(V + E)` check verifying every CSR edge obeys strict `VersionRank` precedence.
 graph_verify_all_edge_ranks(g: DirtyConeGraph) -> bool {
   def_n = cone_node_spec_sentinel();
   loop src_idx {

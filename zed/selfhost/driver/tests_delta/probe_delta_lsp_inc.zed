@@ -1,0 +1,78 @@
+//! Focused pure-Zed delta-sync probe covering `lsp_session`, `watch_probe`, `incremental_session`,
+//! `dirty_cone.replay`, `agent_query_holes`, `agent_query_sem`, and `agent_query_ws`.
+//!
+//! Shard F4 pure-Zed LSP/incremental/query probe suite.
+
+import driver.agent_query_holes.{format_typed_holes_json, query_typed_holes_parsed};
+
+import driver.agent_query_sem.{DefEffectFlags, def_effects_is_pure};
+
+import driver.agent_query_ws.{strip_unit_mangle};
+
+import driver.dirty_cone.{cone_node_spec_sentinel};
+
+import driver.dirty_cone.graph.{dirty_cone_graph_new};
+
+import driver.dirty_cone.replay.{replay_log_new, replay_log_verify_chain};
+
+import driver.incremental_session.{
+  incremental_session_apply_edits,
+  incremental_session_from_units,
+  incremental_session_unit_count,
+};
+
+import driver.incremental_session_eval.{IncrementalUnitInput};
+
+import driver.incremental_session_graph.{incremental_session_config_default};
+
+import driver.lsp_session.{
+  lsp_session_apply_unit_edit,
+  lsp_session_new,
+  lsp_session_open_unit,
+  lsp_session_open_unit_count,
+};
+
+import driver.lsp_session.types.{lsp_session_config_default};
+
+import driver.watch_probe.{evaluate_watch_probes, extract_watch_probes};
+
+import driver.watch_probe_types.{watch_probe_cache_new};
+
+/// Probes `lsp_session`, `watch_probe`, `incremental_session`, `dirty_cone.replay`, `agent_query_holes`,
+/// `agent_query_sem`, and `agent_query_ws` (`7` on pass).
+probe_delta_lsp_inc_all() -> int {
+  s0 = lsp_session_new(lsp_session_config_default());
+  lsp_ok = match lsp_session_open_unit(s0, "file:///a.zed", "f(x: int) -> int = x + 1;\n", []) {
+    #err(_) -> 0,
+    #ok((s1, _)) -> match lsp_session_apply_unit_edit(s1, "file:///a.zed", "f(x: int) -> int = x + 2;\n") {
+      #err(_) -> 0,
+      #ok((s2, _)) -> if lsp_session_open_unit_count(s2) == 1 then 1 else 0,
+    },
+  };
+  wp_src = "f(x: int) -> int = x + 1;\n//> f(41)\n";
+  sites = extract_watch_probes(wp_src);
+  (wp_rep, _) = evaluate_watch_probes(wp_src, #dotAssign, watch_probe_cache_new());
+  wp_ok = if sites.len == 1 && wp_rep.outcomes.len + wp_rep.rejected.len == 1 then 1 else 0;
+  u0 = IncrementalUnitInput(name: "a", source: "a() -> int = 1;\n", deps: []);
+  u1 = IncrementalUnitInput(name: "b", source: "import a.{a};\nb() -> int = a() + 1;\n", deps: ["a"]);
+  inc_ok = match incremental_session_from_units([u0, u1], incremental_session_config_default()) {
+    #err(_) -> 0,
+    #ok((isess, _)) -> match incremental_session_apply_edits(isess, [("a", "a() -> int = 2;\n")]) {
+      #err(_) -> 0,
+      #ok((isess2, _)) -> if incremental_session_unit_count(isess2) == 2 then 1 else 0,
+    },
+  };
+  dc_ok = match dirty_cone_graph_new([cone_node_spec_sentinel()], []) {
+    #err(_) -> 0,
+    #ok(g) -> match replay_log_verify_chain(replay_log_new(g)) { #ok(_) -> 1, #err(_) -> 0 },
+  };
+  holes_ok = match query_typed_holes_parsed("a.zed", "f(x: int) -> int = ?;\n", #dotAssign) {
+    #err(_) -> 0,
+    #ok(out) -> if out.holes.len == 1 && format_typed_holes_json(out).byte_len > 10 then 1 else 0,
+  };
+  ws_ok = if strip_unit_mangle("__zed_u0_pub_foo") == "foo" then 1 else 0;
+  sem_ok = if def_effects_is_pure(
+    DefEffectFlags(reads_external: false, writes_external: false),
+  ) then 1 else 0;
+  lsp_ok + wp_ok + inc_ok + dc_ok + holes_ok + ws_ok + sem_ok
+}

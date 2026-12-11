@@ -1,0 +1,69 @@
+//! Incremental check summary and `--debug-nan-origin` reporting bridges for `zedc.pkg_commands`.
+//!
+//! Mirrors: crates/zedc/src/pkg_commands.rs (`cmd_check_pkg --incremental`, `report_nan_origin`).
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import zedc.incremental_cmd.{run_incremental_check_pure};
+
+import zedc.live_debug_commands.{inspect_nan_origin_source_pure, nan_origin_config_enabled};
+
+import zedc.live_debug_report.{NanOriginReport, render_nan_origin_plain};
+
+import zedc.pkg_commands.{CheckOpts, detect_nan_origin_msg, format_check_summary};
+
+/// Formats the `zedc check` summary with an optional `[incremental ...]` suffix when `--incremental` ran.
+///
+/// Mirrors `cmd_check_pkg` incremental summary formatting.
+///
+/// ## Params
+/// - [opts]: Active `CheckOpts`.
+/// - [units]: Ordered `(unit_name, source_text)` pairs in the workspace.
+/// - [max_exec]: `max_check_executions` metric.
+/// - [has_compiled]: `true` when compilation succeeded.
+/// - [trace_cert_ok]: `true` when `TraceOrderCert` verified cleanly.
+///
+/// ## Returns
+/// `#ok(summary_line)` or `#err(reason)`.
+format_check_summary_incremental(
+  opts: CheckOpts,
+  units: [(Utf8String, Utf8String)],
+  max_exec: int,
+  has_compiled: bool,
+  trace_cert_ok: bool,
+) -> #ok(Utf8String) | #err(Utf8String) {
+  base = format_check_summary(opts.file, units.len, max_exec);
+  if !opts.incremental { #ok(base) } else {
+    match run_incremental_check_pure(opts.file, opts.syntax_mode, units, has_compiled, trace_cert_ok) {
+      #err(e) -> #err(e),
+      #ok(inc) -> #ok(base ++ " [" ++ inc ++ "]"),
+    }
+  }
+}
+
+/// Formats the `--debug-nan-origin` diagnostic line using [report_opt] or source inspection fallback.
+///
+/// Mirrors `report_nan_origin`.
+///
+/// ## Params
+/// - [file]: Executed file label.
+/// - [source]: Entry `.zed` source text.
+/// - [mode]: Active `SyntaxMode`.
+/// - [report_opt]: Precomputed `NanOriginReport`, or `#none` to inspect [source].
+/// - [value]: Observed surface result value.
+///
+/// ## Returns
+/// Rendered plain-text NaN origin report line.
+report_nan_origin_pure(
+  file: Utf8String,
+  source: Utf8String,
+  mode: SyntaxMode,
+  report_opt: NanOriginReport | #none,
+  value: Utf8String,
+) -> Utf8String = match report_opt {
+  #none -> match inspect_nan_origin_source_pure(source, nan_origin_config_enabled(), mode) {
+    #ok(rep) -> render_nan_origin_plain(rep, file),
+    #err(_) -> detect_nan_origin_msg(file, value),
+  },
+  rep -> render_nan_origin_plain(rep, file),
+};

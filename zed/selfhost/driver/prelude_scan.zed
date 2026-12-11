@@ -189,7 +189,7 @@ might_reference_embedded_prelude(source: Utf8String) -> bool {
 ///
 /// ## Params
 /// - [source]: Source text.
-/// - [sp]: Byte [Span].
+/// - [sp]: Byte `Span`.
 ///
 /// ## Returns
 /// Substring slice.

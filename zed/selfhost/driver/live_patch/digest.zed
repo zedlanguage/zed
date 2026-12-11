@@ -18,11 +18,11 @@ import zir.arr.{get_str};
 /// Hashes a sorted string set as `u64(len)` followed by each string via `write_str`.
 ///
 /// ## Params
-/// - [h]: Active framed [Hasher].
+/// - [h]: Active framed `Hasher`.
 /// - [items]: String array (sorted and deduplicated to mirror `BTreeSet<String>`).
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 local hash_str_set(h: Hasher, items: [Utf8String]) -> Hasher {
   sorted = sort_dedup_strs(items);
   h0 = h.write_u64(sorted.len);
@@ -36,11 +36,11 @@ local hash_str_set(h: Hasher, items: [Utf8String]) -> Hasher {
 /// Hashes an ordered array of [NetGrant]s matching Rust `hash_net_grants`.
 ///
 /// ## Params
-/// - [h]: Active framed [Hasher].
+/// - [h]: Active framed `Hasher`.
 /// - [grants]: Network grants.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 local hash_net_grants(h: Hasher, grants: [NetGrant]) -> Hasher {
   h0 = h.write_u64(grants.len);
   loop i {
@@ -54,11 +54,11 @@ local hash_net_grants(h: Hasher, grants: [NetGrant]) -> Hasher {
 /// Hashes an ordered array of [ProcSpawnGrant]s matching Rust `compute_sig_hash`.
 ///
 /// ## Params
-/// - [h]: Active framed [Hasher].
+/// - [h]: Active framed `Hasher`.
 /// - [grants]: Process spawn grants.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 local hash_proc_grants(h: Hasher, grants: [ProcSpawnGrant]) -> Hasher {
   h0 = h.write_u64(grants.len);
   loop i {
@@ -79,7 +79,7 @@ local hash_proc_grants(h: Hasher, grants: [ProcSpawnGrant]) -> Hasher {
 /// - [caps]: Required [PortCaps].
 ///
 /// ## Returns
-/// 256-bit signature [Digest].
+/// 256-bit signature `Digest`.
 compute_sig_hash(
   canonical_sig: Utf8String,
   reads_external: bool,
@@ -112,7 +112,7 @@ compute_sig_hash(
 /// - [canonical_ir]: Canonical IR byte array (`0..=255`).
 ///
 /// ## Returns
-/// 256-bit body [Digest].
+/// 256-bit body `Digest`.
 compute_body_alpha_hash(canonical_ir: [int]) -> Digest = hasher_with_domain(
   "zed.live_patch.alpha.v1",
 ).write_bytes(canonical_ir).finish;
@@ -122,10 +122,10 @@ compute_body_alpha_hash(canonical_ir: [int]) -> Digest = hasher_with_domain(
 /// ## Params
 /// - [slot]: Logical [FnSlotId].
 /// - [version]: Strictly monotonic slot version.
-/// - [alpha_hash]: Body alpha-invariant [Digest].
+/// - [alpha_hash]: Body alpha-invariant `Digest`.
 ///
 /// ## Returns
-/// 256-bit W^X code page [Digest].
+/// 256-bit W^X code page `Digest`.
 compute_code_page_digest(slot: FnSlotId, version: int, alpha_hash: Digest) -> Digest = hasher_with_domain(
   "zed.live_patch.wx_page.v1",
 )
@@ -139,7 +139,7 @@ compute_code_page_digest(slot: FnSlotId, version: int, alpha_hash: Digest) -> Di
 /// - [word]: Live runtime word.
 ///
 /// ## Returns
-/// 256-bit value-content [Digest].
+/// 256-bit value-content `Digest`.
 compute_word_digest(word: LiveWord) -> Digest {
   h0 = hasher_with_domain("zed.live_patch.word.v1");
   match word {

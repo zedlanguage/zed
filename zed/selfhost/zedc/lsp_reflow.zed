@@ -10,8 +10,10 @@ import syntax.format.text_util.{trim_end_hs};
 
 import zedc.core.json_writer.{
   JsonWriter,
+  jw_begin_field_arr,
   jw_begin_field_obj,
   jw_begin_obj,
+  jw_end_arr,
   jw_end_obj,
   jw_field_int,
   jw_field_raw,
@@ -207,3 +209,57 @@ reflow_comment_for_lsp(
     },
   }
 }
+
+/// Encodes a `textDocument/onTypeFormatting` JSON-RPC response for [source] at `(line, u16)`.
+///
+/// ## Params
+/// - [id]: Request [RpcId].
+/// - [source]: Source document text.
+/// - [line]: Zero-based cursor line.
+/// - [u16]: Zero-based UTF-16 cursor character offset.
+/// - [max_width]: Effective maximum column width.
+///
+/// ## Returns
+/// JSON-RPC 2.0 response string containing zero or one `TextEdit`.
+render_on_type_formatting_resp(
+  id: RpcId,
+  source: Utf8String,
+  line: int,
+  u16: int,
+  max_width: int,
+) -> Utf8String {
+  w0 = jw_begin_field_arr(begin_rpc_response(id), "result");
+  w1 = match reflow_comment_for_lsp(source, line, u16, max_width) {
+    #none -> w0,
+    res -> write_text_edit(w0, res.start_line, res.end_line, res.end_utf16_char, res.new_text),
+  };
+  jw_finish(jw_end_obj(jw_end_arr(w1)))
+}
+
+/// Encodes a `zed/reflowComment` JSON-RPC response for [source] at `(line, u16)`.
+///
+/// ## Params
+/// - [id]: Request [RpcId].
+/// - [source]: Source document text.
+/// - [line]: Zero-based cursor line.
+/// - [u16]: Zero-based UTF-16 cursor character offset.
+/// - [max_width]: Effective maximum column width.
+///
+/// ## Returns
+/// JSON-RPC 2.0 response string with `{ edits, cursor }` or `null`.
+render_reflow_comment_resp(
+  id: RpcId,
+  source: Utf8String,
+  line: int,
+  u16: int,
+  max_width: int,
+) -> Utf8String = match reflow_comment_for_lsp(source, line, u16, max_width) {
+  #none -> json_rpc_null_result(id),
+  res -> {
+    w0 = jw_begin_field_arr(jw_begin_field_obj(begin_rpc_response(id), "result"), "edits");
+    w1 = jw_end_arr(write_text_edit(w0, res.start_line, res.end_line, res.end_utf16_char, res.new_text));
+    w2 = jw_field_int(jw_begin_field_obj(w1, "cursor"), "line", res.cursor_line);
+    w3 = jw_field_int(w2, "character", res.cursor_utf16_char);
+    jw_finish(jw_end_obj(jw_end_obj(jw_end_obj(w3))))
+  },
+};

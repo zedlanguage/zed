@@ -33,7 +33,7 @@ dom_rpc_artifact() -> Utf8String = "zed.driver.rpc_split_artifact.v1";
 /// Canonical 32-byte BLAKE3 digest pinning an auto-split RPC wire protocol schema (`RpcWireSchemaDigest`).
 ///
 /// ## Fields
-/// - [digest]: Underlying 256-bit [Digest].
+/// - [digest]: Underlying 256-bit `Digest`.
 struct RpcWireSchemaDigest { digest: Digest }
 
 /// Constructs an [RpcWireSchemaDigest] from 32 raw bytes (`0..=255`).
@@ -206,7 +206,7 @@ struct RpcRouteBinding {
 /// - [client_capabilities]: Capabilities permitted on the client side.
 /// - [server_capabilities]: Capabilities granted on the server side.
 /// - [wire_mode]: Bijective grammar wire mode.
-/// - [grammar_combined_digest]: Staged grammar combined BLAKE3 [Digest].
+/// - [grammar_combined_digest]: Staged grammar combined BLAKE3 `Digest`.
 /// - [defined_rules]: Set of grammar rule names defined in the staged grammar.
 /// - [routes]: Cut-crossing RPC routes.
 /// - [stage_limits]: Compile-time staging work/memory limits.
@@ -257,9 +257,9 @@ struct CompiledRouteCodec {
 /// - [route_ids]: Sorted route identifiers exposed to the client.
 /// - [client_capabilities]: Client-side capabilities.
 /// - [wire_schema_digest]: Global pinned [RpcWireSchemaDigest].
-/// - [handshake_digest]: Underlying cut handshake [Digest].
+/// - [handshake_digest]: Underlying cut handshake `Digest`.
 /// - [zed_source]: Generated deterministic client stub Zed source.
-/// - [artifact_digest]: Canonical BLAKE3 [Digest] of this client artifact.
+/// - [artifact_digest]: Canonical BLAKE3 `Digest` of this client artifact.
 struct ClientStubArtifact {
   service_name: Utf8String,
   route_ids: [Utf8String],
@@ -278,10 +278,10 @@ struct ClientStubArtifact {
 /// - [server_capabilities]: Server-side capabilities granted to handlers.
 /// - [store_pins]: Server-pinned `store(...)` tables.
 /// - [wire_schema_digest]: Global pinned [RpcWireSchemaDigest].
-/// - [handshake_digest]: Underlying cut handshake [Digest].
+/// - [handshake_digest]: Underlying cut handshake `Digest`.
 /// - [taint_boundary_enforced]: `true` when every inbound payload enters as `#rpcUntrusted`.
 /// - [zed_source]: Generated deterministic server dispatcher Zed source.
-/// - [artifact_digest]: Canonical BLAKE3 [Digest] of this server artifact.
+/// - [artifact_digest]: Canonical BLAKE3 `Digest` of this server artifact.
 struct ServerDispatchArtifact {
   service_name: Utf8String,
   route_ids: [Utf8String],
@@ -304,7 +304,7 @@ struct ServerDispatchArtifact {
 /// - [route_index]: `O(1)` lookup map `route_id -> index`.
 /// - [client_stub]: Generated [ClientStubArtifact].
 /// - [server_dispatch]: Generated [ServerDispatchArtifact].
-/// - [split_digest]: Canonical framed BLAKE3 [Digest] over the complete split plan.
+/// - [split_digest]: Canonical framed BLAKE3 `Digest` over the complete split plan.
 struct RpcSplitPlan {
   service_name: Utf8String,
   cut_plan: RpcCutPlanSummary,

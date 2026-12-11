@@ -1,0 +1,395 @@
+//! Pure transactional `RtStoreTable` and resilience `RtPolicyTable` backing `kernel_port_bridge_ext`.
+//!
+//! Mirrors: crates/zed-rt/src/rt_state_ext.rs (for `crates/zed-driver/src/kernel_port_bridge_ext.rs`).
+
+import driver.kernel_port_bridge_ring.{
+  BridgePortQueue,
+  QueuePushOutcome,
+  bridge_queue_new,
+  bridge_queue_pop,
+  bridge_queue_push,
+  bridge_run_exp_retry,
+};
+
+import rt.port_policy.{PolicyErr, deadline_at_ns, deadline_check, manual_clock_new, policy_sat_sub_u64};
+
+import rt.port_policy_breaker.{
+  CircuitBreaker,
+  circuit_breaker_allow_request,
+  circuit_breaker_new,
+  circuit_breaker_record_failure,
+  circuit_breaker_record_success,
+};
+
+import rt.port_policy_hedge.{HedgeLegResult, HedgePolicy, hedge_policy_execute_raced};
+
+import rt.port_types.{CommitStrength, OverflowPolicy};
+
+import rt.word.{word_as_int, word_int};
+
+import rt.word_atoms.{u32_max, u64_max};
+
+/// One staged write inside an open KV [RtStoreTxn].
+///
+/// ## Variants
+/// - [#txPut(Utf8String, Utf8String)]: Stage `(key, value)` upsert.
+/// - [#txDel(Utf8String)]: Stage `key` deletion.
+type RtStoreTxnOp = #txPut(Utf8String, Utf8String) | #txDel(Utf8String);
+
+/// Open snapshot-isolated KV transaction inside [RtStoreSlot].
+///
+/// ## Fields
+/// - [txn_id]: Monotonic transaction handle ID.
+/// - [base_gen]: Store generation pinned when `begin` executed.
+/// - [snapshot]: Committed KV map pinned at [base_gen].
+/// - [staged]: Staged writes overlay (`#some(v)` for put, `#none` for delete).
+/// - [ops]: Ordered staged mutation log replayed atomically on commit.
+struct RtStoreTxn {
+  txn_id: int,
+  base_gen: int,
+  snapshot: Map(Utf8String, Utf8String),
+  staged: Map(Utf8String, Utf8String | #none),
+  ops: [RtStoreTxnOp],
+}
+
+/// One in-memory transactional KV store instance inside [RtStoreTable].
+///
+/// ## Fields
+/// - [generation]: Monotonically increasing committed generation counter.
+/// - [rows]: Committed KV map (`key -> value`).
+/// - [next_txn_id]: Next monotonic transaction ID (`>= 1`).
+/// - [txns]: Open linear transactions keyed by `txn_id`.
+struct RtStoreSlot {
+  generation: int,
+  rows: Map(Utf8String, Utf8String),
+  next_txn_id: int,
+  txns: Map(int, RtStoreTxn),
+}
+
+/// Per-execution transactional KV store table (`zed_rt::rt_state_ext::RtStoreTable`).
+///
+/// ## Fields
+/// - [next_id]: Next store handle ID (`>= 1`).
+/// - [stores]: Open stores keyed by `store_id`.
+struct RtStoreTable { next_id: int, stores: Map(int, RtStoreSlot) }
+
+/// Creates an empty [RtStoreTable].
+rt_store_table_new() -> RtStoreTable = RtStoreTable(next_id: 0, stores: Map());
+
+/// Opens a fresh KV store starting at [initial_gen], returning `(next_table, store_id)`.
+rt_store_open(tbl: RtStoreTable, initial_gen: int) -> (RtStoreTable, int) {
+  id = tbl.next_id + 1;
+  slot = RtStoreSlot(generation: initial_gen, rows: Map(), next_txn_id: 1, txns: Map());
+  (RtStoreTable(next_id: id, stores: tbl.stores.set(id, slot)), id)
+}
+
+/// Begins a linear snapshot-isolated transaction on [store_id].
+///
+/// Returns builtin atom error `4` (`#notFound`) if `store_id` does not exist.
+rt_store_begin(tbl: RtStoreTable, store_id: int) -> #ok((RtStoreTable, int))
+  | #err(int) = match tbl.stores.get(store_id) {
+  #notFound -> #err(4),
+  slot -> {
+    tid = slot.next_txn_id;
+    txn = RtStoreTxn(txn_id: tid, base_gen: slot.generation, snapshot: slot.rows, staged: Map(), ops: []);
+    slot1 = slot with { next_txn_id = tid + 1, txns = slot.txns.set(tid, txn) };
+    #ok((tbl with { stores = tbl.stores.set(store_id, slot1) }, tid))
+  },
+};
+
+/// Reads [key] from open transaction `(store_id, txn_id)`, overlaying staged writes on its snapshot.
+///
+/// Returns builtin atom error `4` (`#notFound`) or `18` (`#contractMismatch` if txn already consumed).
+rt_store_get(tbl: RtStoreTable, store_id: int, txn_id: int, key: Utf8String) -> #ok(Utf8String)
+  | #err(int) = match tbl.stores.get(store_id) {
+  #notFound -> #err(4),
+  slot -> match slot.txns.get(txn_id) {
+    #notFound -> #err(18),
+    txn -> match txn.staged.get(key) {
+      #notFound -> match txn.snapshot.get(key) { #notFound -> #err(4), v -> #ok(v) },
+      #none -> #err(4),
+      v -> #ok(v),
+    },
+  },
+};
+
+/// Stages a put `(key, value)` inside open transaction `(store_id, txn_id)`.
+rt_store_put(tbl: RtStoreTable, store_id: int, txn_id: int, key: Utf8String, value: Utf8String) -> #ok(
+  RtStoreTable,
+)
+  | #err(int) = match tbl.stores.get(store_id) {
+  #notFound -> #err(4),
+  slot -> match slot.txns.get(txn_id) {
+    #notFound -> #err(18),
+    txn -> {
+      txn1 = txn with { staged = txn.staged.set(key, value), ops = txn.ops.push(#txPut(key, value)) };
+      slot1 = slot with { txns = slot.txns.set(txn_id, txn1) };
+      #ok(tbl with { stores = tbl.stores.set(store_id, slot1) })
+    },
+  },
+};
+
+/// Stages a deletion of [key] inside open transaction `(store_id, txn_id)`.
+rt_store_delete(tbl: RtStoreTable, store_id: int, txn_id: int, key: Utf8String) -> #ok(RtStoreTable)
+  | #err(int) = match tbl.stores.get(store_id) {
+  #notFound -> #err(4),
+  slot -> match slot.txns.get(txn_id) {
+    #notFound -> #err(18),
+    txn -> {
+      txn1 = txn with { staged = txn.staged.set(key, #none), ops = txn.ops.push(#txDel(key)) };
+      slot1 = slot with { txns = slot.txns.set(txn_id, txn1) };
+      #ok(tbl with { stores = tbl.stores.set(store_id, slot1) })
+    },
+  },
+};
+
+/// Atomically commits and consumes `(store_id, txn_id)`, enforcing concurrency (`19` = `#collision`) and
+/// `u64` generation overflow (`2` = `#intOverflow`).
+rt_store_commit(tbl: RtStoreTable, store_id: int, txn_id: int) -> #ok((RtStoreTable, int))
+  | #err(int) = match tbl.stores.get(store_id) {
+  #notFound -> #err(4),
+  slot -> match slot.txns.get(txn_id) {
+    #notFound -> #err(18),
+    txn -> {
+      rem_txns = slot.txns.remove(txn_id);
+      if txn.ops.len == 0 {
+        slot1 = slot with { txns = rem_txns };
+        #ok((tbl with { stores = tbl.stores.set(store_id, slot1) }, slot.generation))
+      } else if txn.base_gen != slot.generation { #err(19) } else if slot.generation >= u64_max() {
+        #err(2)
+      } else {
+        rows1 = loop i {
+          initial .m = slot.rows;
+          while i < txn.ops.len;
+          m' = match txn.ops[i] { #outOfBounds -> m, #txPut(k, v) -> m.set(k, v), #txDel(k) -> m.remove(k) };
+        }.m;
+        next_gen = slot.generation + 1;
+        slot1 = slot with { generation = next_gen, rows = rows1, txns = rem_txns };
+        #ok((tbl with { stores = tbl.stores.set(store_id, slot1) }, next_gen))
+      }
+    },
+  },
+};
+
+/// Explicitly rolls back and consumes `(store_id, txn_id)`.
+rt_store_rollback(tbl: RtStoreTable, store_id: int, txn_id: int) -> #ok(RtStoreTable)
+  | #err(int) = match tbl.stores.get(store_id) {
+  #notFound -> #err(4),
+  slot -> if !slot.txns.contains(txn_id) { #err(18) } else {
+    slot1 = slot with { txns = slot.txns.remove(txn_id) };
+    #ok(tbl with { stores = tbl.stores.set(store_id, slot1) })
+  },
+};
+
+/// Returns the current generation counter of [store_id].
+rt_store_generation(tbl: RtStoreTable, store_id: int) -> #ok(int) | #err(int) = match tbl.stores.get(
+  store_id,
+) {
+  #notFound -> #err(4),
+  slot -> #ok(slot.generation),
+};
+
+/// Deterministic token-bucket rate limiter mirroring `zed_rt::port_policy::RateLimiter`.
+///
+/// ## Fields
+/// - [burst]: Burst capacity (`>= 1`).
+/// - [period_ns]: Refill period in nanoseconds (`>= 1`).
+/// - [tokens_scaled]: Current tokens scaled by `period_ns`.
+/// - [last_refill_ns]: Monotonic timestamp of the last refill.
+struct RtRateLimiter { burst: int, period_ns: int, tokens_scaled: int, last_refill_ns: int }
+
+/// Per-execution resilience policy state table (`zed_rt::rt_state_ext::RtPolicyTable`).
+///
+/// ## Fields
+/// - [next_id]: Next policy handle ID (`>= 1`).
+/// - [breakers]: Active `CircuitBreaker` handles.
+/// - [rates]: Active [RtRateLimiter] handles.
+/// - [queues]: Active [BridgePortQueue] handles.
+struct RtPolicyTable {
+  next_id: int,
+  breakers: Map(int, CircuitBreaker),
+  rates: Map(int, RtRateLimiter),
+  queues: Map(int, BridgePortQueue),
+}
+
+/// Creates an empty [RtPolicyTable].
+rt_policy_table_new() -> RtPolicyTable = RtPolicyTable(
+  next_id: 0,
+  breakers: Map(),
+  rates: Map(),
+  queues: Map(),
+);
+
+/// Maps a `PolicyErr` variant to its canonical `zed_rt::builtin_atom` integer code.
+policy_err_to_builtin_atom(err: PolicyErr) -> int = match err {
+  #contractMismatch(_) -> 18,
+  #breakerOpen(_) -> 17,
+  #timeout(_) -> 10,
+  #full(_) -> 16,
+  #rateLimited(_) -> 38,
+  #invalidConfig(_) -> 14,
+  #noPeers -> 4,
+  #nonIdempotentRetry(_) -> 18,
+  #io(r) -> match r { #notFound -> 4, #busy -> 24, _ -> 12 },
+};
+
+/// Checks `@timeout(budget_ns)` against [elapsed_ns] (`RtPolicyTable::check_timeout`).
+rt_policy_check_timeout(budget_ns: int, elapsed_ns: int) -> #ok | #err(PolicyErr) {
+  if budget_ns <= 0 || elapsed_ns < 0 {
+    #err(#invalidConfig("timeout budget must be > 0 and elapsed >= 0"))
+  } else {
+    match deadline_check(deadline_at_ns(budget_ns), elapsed_ns) { #policyErr(e) -> #err(e), _ -> #ok }
+  }
+}
+
+/// Runs deterministic `retry` policy (`RtPolicyTable::run_retry`), returning `(attempts, total_backoff_ns)`.
+rt_policy_run_retry(max_retries: int, base_delay_ns: int, fail_count: int, idempotent: bool) -> #ok(
+  (int, int),
+)
+  | #err(PolicyErr) {
+  if max_retries < 0
+    || max_retries > u32_max()
+    || base_delay_ns < 0
+    || fail_count < 0
+    || fail_count > u32_max() { #err(#invalidConfig("retry parameters must be non-negative")) } else {
+    commit: CommitStrength = if idempotent then #idempotent else #raw;
+    scaled = base_delay_ns * 64;
+    cap_ns = if scaled > u64_max() { u64_max() } else if scaled > base_delay_ns { scaled } else {
+      base_delay_ns
+    };
+    bridge_run_exp_retry(max_retries, base_delay_ns, cap_ns, fail_count, commit)
+  }
+}
+
+/// Runs deterministic `hedge` policy (`RtPolicyTable::run_hedge`), returning `(winner_code, elapsed_ns)`.
+rt_policy_run_hedge(hedge_after_ns: int, primary_ns: int, secondary_ns: int, idempotent: bool) -> #ok(
+  (int, int),
+)
+  | #err(PolicyErr) {
+  if hedge_after_ns <= 0 || primary_ns < 0 || secondary_ns < 0 {
+    #err(#invalidConfig("hedge durations must be valid"))
+  } else {
+    commit: CommitStrength = if idempotent then #idempotent else #raw;
+    (_, res) = hedge_policy_execute_raced(
+      HedgePolicy(hedge_after_ns:),
+      commit,
+      manual_clock_new(0),
+      false,
+      deadline_at_ns(0),
+      () -> HedgeLegResult(duration_ns: primary_ns, outcome: word_int(1)),
+      () -> HedgeLegResult(duration_ns: secondary_ns, outcome: word_int(2)),
+    );
+    match res {
+      #policyErr(e) -> #err(e),
+      out -> {
+        winner = match out.winner { #primary -> 1, #secondary -> 2 };
+        #ok((winner, out.elapsed_ns))
+      },
+    }
+  }
+}
+
+/// Allocates a `CircuitBreaker` handle inside [tbl] (`RtPolicyTable::new_breaker`).
+rt_policy_new_breaker(tbl: RtPolicyTable, failure_threshold: int, cooldown_ns: int) -> #ok(
+  (RtPolicyTable, int),
+)
+  | #err(PolicyErr) {
+  if failure_threshold <= 0 || failure_threshold > u32_max() || cooldown_ns <= 0 {
+    #err(#invalidConfig("breaker threshold and cooldown must be positive"))
+  } else {
+    match circuit_breaker_new(failure_threshold, cooldown_ns) {
+      #policyErr(e) -> #err(e),
+      cb -> {
+        id = tbl.next_id + 1;
+        #ok((tbl with { next_id = id, breakers = tbl.breakers.set(id, cb) }, id))
+      },
+    }
+  }
+}
+
+/// Executes one call through circuit breaker [handle] at [now_ns] (`RtPolicyTable::breaker_call`).
+rt_policy_breaker_call(tbl: RtPolicyTable, handle: int, ok: bool, now_ns: int) -> #ok((RtPolicyTable, bool))
+  | #err(PolicyErr) = if now_ns < 0 { #err(#invalidConfig("now_ns must be non-negative")) } else {
+  match tbl.breakers.get(handle) {
+    #notFound -> #err(#io(#notFound)),
+    cb -> match circuit_breaker_allow_request(cb, now_ns) {
+      #policyErr(e) -> #err(e),
+      cb1 -> {
+        cb2 = if ok then circuit_breaker_record_success(cb1) else circuit_breaker_record_failure(cb1, now_ns);
+        #ok((tbl with { breakers = tbl.breakers.set(handle, cb2) }, ok))
+      },
+    },
+  }
+};
+
+/// Allocates a token-bucket [RtRateLimiter] handle inside [tbl] (`RtPolicyTable::new_rate`).
+rt_policy_new_rate(tbl: RtPolicyTable, burst: int, period_ns: int, start_ns: int) -> #ok((RtPolicyTable, int))
+  | #err(PolicyErr) = if burst <= 0 || period_ns <= 0 || start_ns < 0 {
+  #err(#invalidConfig("rate limiter burst and period must be positive"))
+} else {
+  id = tbl.next_id + 1;
+  lim = RtRateLimiter(burst:, period_ns:, tokens_scaled: burst * period_ns, last_refill_ns: start_ns);
+  #ok((tbl with { next_id = id, rates = tbl.rates.set(id, lim) }, id))
+};
+
+/// Attempts to acquire one token from rate limiter [handle] at [now_ns] (`RtPolicyTable::rate_allow`).
+rt_policy_rate_allow(tbl: RtPolicyTable, handle: int, now_ns: int) -> #ok(RtPolicyTable)
+  | #err(PolicyErr) = if now_ns < 0 { #err(#invalidConfig("now_ns must be non-negative")) } else {
+  match tbl.rates.get(handle) {
+    #notFound -> #err(#io(#notFound)),
+    lim -> {
+      max_scaled = lim.burst * lim.period_ns;
+      (tok0, lr0) = if now_ns > lim.last_refill_ns {
+        elapsed = policy_sat_sub_u64(now_ns, lim.last_refill_ns);
+        sum = lim.tokens_scaled + elapsed * lim.burst;
+        (if sum > max_scaled then max_scaled else sum, now_ns)
+      } else { (lim.tokens_scaled, lim.last_refill_ns) };
+      if tok0 >= lim.period_ns {
+        lim1 = lim with { tokens_scaled = tok0 - lim.period_ns, last_refill_ns = lr0 };
+        #ok(tbl with { rates = tbl.rates.set(handle, lim1) })
+      } else {
+        deficit = lim.period_ns - tok0;
+        retry_after = (deficit + lim.burst - 1) div lim.burst else #divByZero -> 0;
+        #err(#rateLimited(retry_after))
+      }
+    },
+  }
+};
+
+/// Allocates a [BridgePortQueue] handle inside [tbl] (`mode`: `0..=3`).
+rt_policy_new_bound(tbl: RtPolicyTable, capacity: int, mode: int) -> #ok((RtPolicyTable, int))
+  | #err(PolicyErr) {
+  pol_opt: OverflowPolicy | #none = if mode == 0 { #full } else if mode == 1 { #dropOldest } else if mode
+    == 2 { #dropNewest } else if mode == 3 { #block } else { #none };
+  match pol_opt {
+    #none -> #err(#invalidConfig("overflow mode must be 0..=3")),
+    pol -> match bridge_queue_new(capacity, pol) {
+      #err(e) -> #err(e),
+      #ok(q) -> {
+        id = tbl.next_id + 1;
+        #ok((tbl with { next_id = id, queues = tbl.queues.set(id, q) }, id))
+      },
+    },
+  }
+}
+
+/// Pushes [item] into bounded queue [handle] (`RtPolicyTable::bound_push`).
+rt_policy_bound_push(tbl: RtPolicyTable, handle: int, item: int) -> #ok((RtPolicyTable, QueuePushOutcome))
+  | #err(PolicyErr) = match tbl.queues.get(handle) {
+  #notFound -> #err(#io(#notFound)),
+  q -> {
+    (q1, out) = bridge_queue_push(q, word_int(item));
+    #ok((tbl with { queues = tbl.queues.set(handle, q1) }, out))
+  },
+};
+
+/// Pops the oldest integer item from bounded queue [handle] (`RtPolicyTable::bound_pop`).
+rt_policy_bound_pop(tbl: RtPolicyTable, handle: int) -> #ok((RtPolicyTable, int | #none))
+  | #err(PolicyErr) = match tbl.queues.get(handle) {
+  #notFound -> #err(#io(#notFound)),
+  q -> {
+    (q1, popped) = bridge_queue_pop(q);
+    val_opt: int | #none = match popped { #none -> #none, w -> word_as_int(w) };
+    #ok((tbl with { queues = tbl.queues.set(handle, q1) }, val_opt))
+  },
+};

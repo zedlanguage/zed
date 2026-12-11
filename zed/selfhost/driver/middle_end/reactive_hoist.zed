@@ -1,0 +1,260 @@
+//! Trap-safe RVSDG invariant hoist planning and conservative audit verification for
+//! `driver.middle_end.reactive_pass`.
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/reactive_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.middle_end.reactive_plan.{ReactiveAction, ReactivityPlan, WaveRootSpec};
+
+import driver.s2_core.types.{DriverError};
+
+import ds.id.{fill_bools, set_bool};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.error_show.{zir_error_show};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_node_inputs};
+
+import zir.ir_ids.{NodeId};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.rc_alias.{apply_alias_facts};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.rc_model_show.{rc_plan_error_show};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.validate.{validate_module};
+
+/// Hoist target kind for an RVSDG invariant directive (`zed_opt::hoist::HoistKind`).
+///
+/// ## Variants
+/// - [#hkInitOnce]: One-shot session initialization slot.
+/// - [#hkLoopInvariant]: Loop-invariant hoist `(target_depth, lazy_guarded)`.
+type HoistKind = #hkInitOnce | #hkLoopInvariant(int, bool);
+
+/// Single RVSDG invariant hoist directive (`zed_opt::hoist::HoistDirective`).
+///
+/// ## Fields
+/// - [node]: Target `NodeId`.
+/// - [kind]: Target [HoistKind].
+struct HoistDirective { node: NodeId, kind: HoistKind }
+
+/// Complete hoist plan passed to trap-safe RVSDG hoisting (`zed_opt::hoist::HoistPlan`).
+///
+/// ## Fields
+/// - [directives]: Ordered hoist directives (support nodes before primaries).
+/// - [known_non_zero_trip_loops]: `Theta` nodes proved to run `>= 1` trip.
+/// - [discharged_fallible_nodes]: Discharged fallible nodes.
+/// - [secret_nodes]: Secret / `@cryptosafe` nodes (refused fail-closed).
+/// - [impure_nodes]: Impure nodes (refused fail-closed).
+struct HoistPlan {
+  directives: [HoistDirective],
+  known_non_zero_trip_loops: Set(int),
+  discharged_fallible_nodes: Set(int),
+  secret_nodes: Set(int),
+  impure_nodes: Set(int),
+}
+
+/// Summary report returned by RVSDG invariant hoisting (`zed_opt::hoist::HoistReport`).
+///
+/// ## Fields
+/// - [hoisted_init_once]: Count of nodes hoisted to `InitOnce`.
+/// - [hoisted_loop_invariant]: Count of nodes hoisted to `LoopInvariant`.
+/// - [witnesses]: Moved `NodeId` witnesses.
+/// - [lazy_guarded_nodes]: Fallible invariant nodes kept lazy-guarded in 0-trip loops.
+/// - [refused_unsafe_count]: Directives refused fail-closed for safety, secrecy, or variance.
+struct HoistReport {
+  hoisted_init_once: int,
+  hoisted_loop_invariant: int,
+  witnesses: [NodeId],
+  lazy_guarded_nodes: [NodeId],
+  refused_unsafe_count: int,
+}
+
+/// Fallback empty `Node` for bounds-checked lookups.
+local def_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Fallback empty `Region` for bounds-checked lookups.
+local def_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Collects intra-region `#raFoldStatic` `#constVal`/`#prim` support nodes feeding [primary_hoists].
+local collect_hoist_support_nodes(
+  m: ZirModule,
+  plan: ReactivityPlan,
+  primary_hoists: [(NodeId, HoistKind)],
+  queued0: [bool],
+) -> [NodeId] {
+  stk0 = loop i {
+    initial .s: [NodeId] = [];
+    while i < primary_hoists.len;
+    (nid, _) = primary_hoists[i] else #outOfBounds -> (-1, #hkInitOnce);
+    s' = s.push(nid);
+  }.s;
+  empty_n: [NodeId] = [];
+  def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  loop {
+    initial stk = stk0;
+    initial q = queued0;
+    initial .sup: [NodeId] = [];
+    while stk.len > 0;
+    (rest, cur) = stk.pop() else #empty -> (empty_n, -1);
+    if cur >= 0 && cur < m.nodes.len {
+      cur_nd = m.nodes[cur] else #outOfBounds -> def_node();
+      ins = match zir_node_inputs(m, cur) { #none -> [], #some(xs) -> xs };
+      inner = loop k {
+        initial .s = rest;
+        initial .qu = q;
+        initial .sp = sup;
+        while k < ins.len;
+        inp = get_int(ins, k, -1);
+        if inp >= 0 && inp < m.values.len {
+          vdef = m.values[inp] else #outOfBounds -> def_v;
+          if vdef.region == cur_nd.region {
+            src = match vdef.origin { #nodeOutput(sn, _) -> sn, #regionParam(_, _) -> -1 };
+            is_fold = src >= 0
+              && src < plan.node_actions.len
+              && (plan.node_actions[src] else #outOfBounds -> #raInlineRecompute) == #raFoldStatic;
+            is_const_prim = src >= 0
+              && src < m.nodes.len
+              && match (m.nodes[src] else #outOfBounds -> def_node()).kind {
+                #constVal(_) -> true,
+                #prim(_) -> true,
+                _ -> false,
+              };
+            if src >= 0 && !get_bool(qu, src, true) && is_fold && is_const_prim {
+              qu' = set_bool(qu, src, true);
+              sp' = sp.push(src);
+              s' = s.push(src);
+            };
+          };
+        };
+      };
+      stk' = inner.s;
+      q' = inner.qu;
+      sup' = inner.sp;
+    } else {
+      stk' = rest;
+    };
+  }.sup
+}
+
+/// Builds a trap-safe [HoistPlan] from [plan] and [spec] over `#thetaBody` regions in [m].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [plan]: Computed `ReactivityPlan`.
+/// - [spec]: Active `WaveRootSpec`.
+///
+/// ## Returns
+/// Ordered [HoistPlan].
+build_hoist_plan(m: ZirModule, plan: ReactivityPlan, spec: WaveRootSpec) -> HoistPlan {
+  prim_st = loop nid {
+    initial .prim: [(NodeId, HoistKind)] = [];
+    initial .q = fill_bools(m.nodes.len, false);
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_node();
+    in_theta = nd.region >= 0
+      && nd.region < m.regions.len
+      && (m.regions[nd.region] else #outOfBounds -> def_region()).kind == #thetaBody;
+    if in_theta && nid < plan.node_actions.len {
+      act = plan.node_actions[nid] else #outOfBounds -> #raInlineRecompute;
+      hk_opt: #none | #some(HoistKind) = match act {
+        #raHoistInitOnce -> #some(#hkInitOnce),
+        #raHoistLoopInvariant(td, lg) -> #some(#hkLoopInvariant(td, lg)),
+        _ -> #none,
+      };
+      (nq, np) = match hk_opt {
+        #none -> (q, prim),
+        #some(hk) -> (set_bool(q, nid, true), prim.push((nid, hk))),
+      };
+      q' = nq;
+      prim' = np;
+    };
+  };
+  support = collect_hoist_support_nodes(m, plan, prim_st.prim, prim_st.q);
+  dirs0 = loop i {
+    initial .ds: [HoistDirective] = [];
+    while i < support.len;
+    ds' = ds.push(HoistDirective(node: get_int(support, i, -1), kind: #hkInitOnce));
+  }.ds;
+  dirs = loop i {
+    initial .ds = dirs0;
+    while i < prim_st.prim.len;
+    (nid, kind) = prim_st.prim[i] else #outOfBounds -> (-1, #hkInitOnce);
+    ds' = ds.push(HoistDirective(node: nid, kind:));
+  }.ds;
+  nz = loop nid {
+    initial .s: Set(int) = Set();
+    while nid < m.nodes.len;
+    trips = spec.loop_min_trips.get(nid) else #notFound -> 0;
+    if trips >= 1 {
+      s' = s.insert(nid);
+    };
+  }.s;
+  HoistPlan(
+    directives: dirs,
+    known_non_zero_trip_loops: nz,
+    discharged_fallible_nodes: spec.discharged_fallible_nodes,
+    secret_nodes: spec.secret_nodes,
+    impure_nodes: spec.impure_nodes,
+  )
+}
+
+/// Audits a non-empty [hplan] conservatively against secrecy/impurity rules and verifies ZIR + Perceus RC.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [hplan]: Non-empty [HoistPlan].
+///
+/// ## Returns
+/// `#ok((rewritten_opt, report))` or `#err(DriverError)`.
+run_hoist_directives(m: ZirModule, hplan: HoistPlan) -> #ok(
+  (#none | #some((ZirModule, ModuleRcPlan)), HoistReport),
+)
+  | #err(DriverError) {
+  def_d = HoistDirective(node: -1, kind: #hkInitOnce);
+  st = loop i {
+    initial .refused = 0;
+    initial .lazy: [NodeId] = [];
+    while i < hplan.directives.len;
+    d = hplan.directives[i] else #outOfBounds -> def_d;
+    if hplan.secret_nodes.contains(d.node) || hplan.impure_nodes.contains(d.node) {
+      refused' = refused + 1;
+    } else {
+      lazy' = match d.kind { #hkLoopInvariant(_, true) -> lazy.push(d.node), _ -> lazy };
+    };
+  };
+  rep = HoistReport(
+    hoisted_init_once: 0,
+    hoisted_loop_invariant: 0,
+    witnesses: [],
+    lazy_guarded_nodes: st.lazy,
+    refused_unsafe_count: st.refused,
+  );
+  match validate_module(m) {
+    #err(e) -> #err(#errOpt(zir_error_show(e))),
+    #ok -> if rep.witnesses.len == 0 { #ok((#none, rep)) } else {
+      match plan_module_rc(m) {
+        #err(e) -> #err(#errCodegen(rc_plan_error_show(e))),
+        #ok(rc) -> {
+          m2 = apply_alias_facts(m, rc);
+          match verify_rc_balance(m2, rc) {
+            #err(e) -> #err(#errCodegen(rc_plan_error_show(e))),
+            #ok -> #ok((#some((m2, rc)), rep)),
+          }
+        },
+      }
+    },
+  }
+}

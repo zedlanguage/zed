@@ -1,0 +1,362 @@
+//! Scalar parsers, delimiter splitting, and canonical `SymId` record sorting for MLIR surface output.
+//!
+//! Mirrors: crates/zed-driver/src/llvm_oracle/surface.rs (`split_top_level`, `RecEntry` sorting, and
+//! bit-exact single-step RNE `f64` / `i64` scalar parsing via `num.rat.float_conv.pack_ieee_from_ratio`).
+
+import driver.llvm_oracle.types.{LlvmOracleError};
+
+import driver.s2_core.text.{parse_dec_uint, str_to_ascii_lower};
+
+import num.float.{F64_POS_INF_BITS, F64_SIGN_MASK};
+
+import num.int.{Int, int_add, int_from_zed, int_mul, int_one, int_zero};
+
+import num.rat.float_conv.{pack_ieee_from_ratio};
+
+import resolve.deps.text.{is_ascii_digit, str_byte, str_slice_bytes, str_trim};
+
+import rt.word_atoms.{canon_nan_bits, i64_max, i64_min};
+
+import types.arena_node.{TypeId};
+
+/// Parsed record entry awaiting canonical `SymId`-ascending sort.
+///
+/// ## Fields
+/// - [sym_id]: Interned field `SymId.raw`.
+/// - [val_tok]: Trimmed field value token.
+/// - [field_ty]: Optional static field `TypeId`.
+struct RecEntry { sym_id: int, val_tok: Utf8String, field_ty: TypeId | #none }
+
+/// Maximum decimal significand digits retained before collapsing remaining digits into a sticky digit.
+///
+/// Exact binary64 tie-breaking requires at most 768 decimal digits; 775 provides full margin.
+local max_sig_digits() -> int = 775;
+
+/// Computes exact `10^exp` as an arbitrary-precision `Int` via binary exponentiation.
+///
+/// ## Params
+/// - [exp]: Non-negative base-10 exponent.
+///
+/// ## Returns
+/// Exact integer value `10^exp`.
+local int_pow10(exp: int) -> Int {
+  loop {
+    initial e = if exp > 0 then exp else 0;
+    initial base = int_from_zed(10);
+    initial .acc = int_one();
+    while e > 0;
+    acc' = if bitAnd(e, 1) == 1 then int_mul(acc, base) else acc;
+    base' = int_mul(base, base);
+    e' = shr(e, 1);
+  }.acc
+}
+
+/// Parses a signed decimal `i64` literal (matching Rust `i64::from_str`, optional `+`/`-` and range check).
+///
+/// ## Params
+/// - [tok]: Candidate decimal integer string.
+///
+/// ## Returns
+/// `#some(int)` in `i64` range, or `#none` on syntax or overflow error.
+parse_i64_literal(tok: Utf8String) -> #some(int) | #none {
+  if tok.byte_len == 0 { #none } else {
+    b0 = str_byte(tok, 0);
+    (neg, body) = if b0 == 45 { (true, str_slice_bytes(tok, 1, tok.byte_len)) } else if b0 == 43 {
+      (false, str_slice_bytes(tok, 1, tok.byte_len))
+    } else { (false, tok) };
+    match parse_dec_uint(body) {
+      #none -> #none,
+      #some(mag) -> {
+        val = if neg then -mag else mag;
+        if val >= i64_min() && val <= i64_max() then #some(val) else #none
+      },
+    }
+  }
+}
+
+/// Parsed decimal mantissa fields before exponent combination.
+///
+/// ## Fields
+/// - [ok]: `true` when mantissa syntax was valid.
+/// - [pos]: Byte index immediately after the mantissa (`'e'`/`'E'` or end of string).
+/// - [mant]: Retained exact significand integer.
+/// - [sig_cnt]: Count of retained significant digits (`0` iff value is zero).
+/// - [frac_digits]: Number of digits appearing after `'.'`.
+/// - [dropped]: Number of trailing digits dropped past [max_sig_digits].
+/// - [sticky]: `true` when any dropped digit was non-zero.
+local struct MantissaScan {
+  ok: bool,
+  pos: int,
+  mant: Int,
+  sig_cnt: int,
+  frac_digits: int,
+  dropped: int,
+  sticky: bool,
+}
+
+/// Scans the mantissa portion `[start..)` of a decimal float literal up to `'e'`/`'E'` or end.
+///
+/// ## Params
+/// - [tok]: Full literal string.
+/// - [start]: Byte offset after optional leading sign.
+///
+/// ## Returns
+/// Populated [MantissaScan].
+local scan_decimal_mantissa(tok: Utf8String, start: int) -> MantissaScan {
+  ten = int_from_zed(10);
+  cap = max_sig_digits();
+  st = loop {
+    initial .pos = start;
+    initial .ok = true;
+    initial seen_dot = false;
+    initial .total_digits = 0;
+    initial .mant = int_zero();
+    initial .sig_cnt = 0;
+    initial .frac_digits = 0;
+    initial .dropped = 0;
+    initial .sticky = false;
+    initial done = false;
+    while pos < tok.byte_len && ok && !done;
+    b = str_byte(tok, pos);
+    if b == 101 || b == 69 {
+      done' = true;
+    } else if b == 46 {
+      if seen_dot {
+        ok' = false;
+      } else {
+        seen_dot' = true;
+        pos' = pos + 1;
+      };
+    } else if is_ascii_digit(b) {
+      d = b - 48;
+      total_digits' = total_digits + 1;
+      if seen_dot {
+        frac_digits' = frac_digits + 1;
+      };
+      if sig_cnt == 0 && d == 0 {
+        pos' = pos + 1;
+      } else if sig_cnt < cap {
+        mant' = int_add(int_mul(mant, ten), int_from_zed(d));
+        sig_cnt' = sig_cnt + 1;
+        pos' = pos + 1;
+      } else {
+        dropped' = dropped + 1;
+        if d != 0 {
+          sticky' = true;
+        };
+        pos' = pos + 1;
+      };
+    } else {
+      ok' = false;
+    };
+  };
+  MantissaScan(
+    ok: st.ok && st.total_digits > 0,
+    pos: st.pos,
+    mant: st.mant,
+    sig_cnt: st.sig_cnt,
+    frac_digits: st.frac_digits,
+    dropped: st.dropped,
+    sticky: st.sticky,
+  )
+}
+
+/// Parses an optional `[eE][+-]?[0-9]+` exponent suffix starting at [pos], clamped to `[-1000000, 1000000]`.
+///
+/// ## Params
+/// - [tok]: Full literal string.
+/// - [pos]: Start offset of optional exponent.
+///
+/// ## Returns
+/// `#some(int)` exponent value, or `#none` on invalid syntax.
+local parse_decimal_exponent(tok: Utf8String, pos: int) -> #some(int) | #none {
+  if pos >= tok.byte_len { #some(0) } else {
+    b = str_byte(tok, pos);
+    if b != 101 && b != 69 { #none } else {
+      p1 = pos + 1;
+      (exp_neg, p2) = if p1 < tok.byte_len && str_byte(tok, p1) == 45 { (true, p1 + 1) } else if p1
+        < tok.byte_len
+        && str_byte(tok, p1) == 43 { (false, p1 + 1) } else { (false, p1) };
+      st = loop {
+        initial p = p2;
+        initial .ok = true;
+        initial .digits = 0;
+        initial .mag = 0;
+        while p < tok.byte_len && ok;
+        db = str_byte(tok, p);
+        if is_ascii_digit(db) {
+          digits' = digits + 1;
+          mag' = if mag < 1000000 then mag * 10 + (db - 48) else 1000000;
+          p' = p + 1;
+        } else {
+          ok' = false;
+        };
+      };
+      if st.ok && st.digits > 0 { #some(if exp_neg then -st.mag else st.mag) } else { #none }
+    }
+  }
+}
+
+/// Rounds a non-zero decimal significand `mant * 10^e10` to exact canonical IEEE-754 `f64` bits.
+///
+/// ## Params
+/// - [neg]: Sign bit flag.
+/// - [mant]: Positive significand integer.
+/// - [sig_cnt]: Decimal digit count of [mant].
+/// - [e10]: Effective base-10 exponent.
+/// - [sticky]: Whether dropped trailing digits were non-zero.
+///
+/// ## Returns
+/// Unsigned 64-bit IEEE-754 bit pattern.
+local decimal_to_f64_bits(neg: bool, mant: Int, sig_cnt: int, e10: int, sticky: bool) -> int {
+  (m2, d2, e2) = if sticky {
+    (int_add(int_mul(mant, int_from_zed(10)), int_one()), sig_cnt + 1, e10 - 1)
+  } else { (mant, sig_cnt, e10) };
+  dec_hi = e2 + d2;
+  dec_lo = dec_hi - 1;
+  mag = if dec_lo > 309 { F64_POS_INF_BITS } else if dec_hi < -325 { 0 } else if e2 >= 0 {
+    pack_ieee_from_ratio(int_mul(m2, int_pow10(e2)), int_one(), 53, -1022, 1023, 1023)
+  } else { pack_ieee_from_ratio(m2, int_pow10(-e2), 53, -1022, 1023, 1023) };
+  if neg then bitOr(F64_SIGN_MASK, mag) else mag
+}
+
+/// Parses an MLIR/Rust decimal or special (`NaN`/`inf`/`-inf`) float token into canonical `f64` bits.
+///
+/// Every NaN token canonicalizes to `canon_nan_bits()` (`0x7ff8_0000_0000_0000`), and all finite decimal
+/// literals round in a single exact RNE step matching Rust `f64::from_str`.
+///
+/// ## Params
+/// - [tok]: Trimmed scalar token.
+///
+/// ## Returns
+/// `#some(int)` unsigned 64-bit IEEE-754 bit pattern, or `#none` on invalid literal.
+parse_f64_canonical_bits(tok: Utf8String) -> #some(int) | #none {
+  if tok.byte_len == 0 { #none } else {
+    low = str_to_ascii_lower(tok);
+    if low == "nan" || low == "+nan" || low == "-nan" { #some(canon_nan_bits()) } else if low == "inf"
+      || low == "+inf"
+      || low == "infinity"
+      || low == "+infinity" { #some(F64_POS_INF_BITS) } else if low == "-inf" || low == "-infinity" {
+      #some(bitOr(F64_SIGN_MASK, F64_POS_INF_BITS))
+    } else {
+      b0 = str_byte(tok, 0);
+      (neg, start) = if b0 == 45 { (true, 1) } else if b0 == 43 { (false, 1) } else { (false, 0) };
+      ms = scan_decimal_mantissa(tok, start);
+      if !ms.ok { #none } else {
+        match parse_decimal_exponent(tok, ms.pos) {
+          #none -> #none,
+          #some(raw_exp) -> if ms.sig_cnt == 0 { #some(if neg then F64_SIGN_MASK else 0) } else {
+            e10 = raw_exp - ms.frac_digits + ms.dropped;
+            #some(decimal_to_f64_bits(neg, ms.mant, ms.sig_cnt, e10, ms.sticky))
+          },
+        }
+      }
+    }
+  }
+}
+
+/// Merges sorted runs `[lo..mid)` and `[mid..hi)` of [cur] directly into [acc] by `sym_id` ascending.
+///
+/// ## Params
+/// - [cur]: Source array of [RecEntry].
+/// - [lo]: Start index of left run.
+/// - [mid]: End of left run / start of right run.
+/// - [hi]: End index of right run.
+/// - [acc]: Destination array appended in-place.
+///
+/// ## Returns
+/// Updated [acc].
+local merge_rec_entries_into(cur: [RecEntry], lo: int, mid: int, hi: int, acc: [RecEntry]) -> [RecEntry] {
+  d = RecEntry(sym_id: 0, val_tok: "", field_ty: #none);
+  loop {
+    initial l = lo;
+    initial r = mid;
+    initial .out = acc;
+    while l < mid || r < hi;
+    if r >= hi {
+      out' = out.push(cur[l] else #outOfBounds -> d);
+      l' = l + 1;
+    } else if l >= mid {
+      out' = out.push(cur[r] else #outOfBounds -> d);
+      r' = r + 1;
+    } else {
+      lv = cur[l] else #outOfBounds -> d;
+      rv = cur[r] else #outOfBounds -> d;
+      if lv.sym_id <= rv.sym_id {
+        out' = out.push(lv);
+        l' = l + 1;
+      } else {
+        out' = out.push(rv);
+        r' = r + 1;
+      };
+    };
+  }.out
+}
+
+/// Iterative bottom-up `O(n log n)` merge sort of [xs] by `RecEntry.sym_id` ascending.
+///
+/// ## Params
+/// - [xs]: Unsorted record field entries.
+///
+/// ## Returns
+/// Sorted record field entries.
+sort_rec_entries(xs: [RecEntry]) -> [RecEntry] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .acc: [RecEntry] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        acc' = merge_rec_entries_into(cur, lo, mid, hi, acc);
+        lo' = lo + width * 2;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Splits comma-separated container elements at top-level delimiter depth `0`.
+///
+/// ## Params
+/// - [inner]: Substring inside outer `(...)`, `[...]`, or `{...}`.
+///
+/// ## Returns
+/// `#ok([Utf8String])` trimmed element slices, or `#err(LlvmOracleError)` on unbalanced delimiters.
+split_top_level(inner: Utf8String) -> #ok([Utf8String]) | #err(LlvmOracleError) {
+  trimmed = str_trim(inner);
+  if trimmed.byte_len == 0 { #ok([]) } else {
+    st = loop i {
+      initial .parts: [Utf8String] = [];
+      initial .depth = 0;
+      initial .start = 0;
+      initial .err: LlvmOracleError | #none = #none;
+      while i < trimmed.byte_len && err is #none;
+      b = str_byte(trimmed, i);
+      if b == 40 || b == 91 || b == 123 {
+        depth' = depth + 1;
+      } else if b == 41 || b == 93 || b == 125 {
+        if depth == 0 {
+          err' = #mlirOutputParse(trimmed, "unbalanced closing delimiter");
+        } else {
+          depth' = depth - 1;
+        };
+      } else if b == 44 && depth == 0 {
+        parts' = parts.push(str_trim(str_slice_bytes(trimmed, start, i)));
+        start' = i + 1;
+      };
+    };
+    match st.err {
+      #none -> if st.depth != 0 { #err(#mlirOutputParse(trimmed, "unbalanced opening delimiter")) } else {
+        #ok(st.parts.push(str_trim(str_slice_bytes(trimmed, st.start, trimmed.byte_len))))
+      },
+      e -> #err(e),
+    }
+  }
+}

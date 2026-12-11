@@ -1,0 +1,130 @@
+//! Fail-closed error, configuration, and symbol-denylist types for the MLIR/LLVM differential oracle.
+//!
+//! Mirrors: crates/zed-driver/src/llvm_oracle.rs (`LlvmOracleError`, `LlvmOracleConfig`, and the
+//! `COMPILER_SYMBOL_DENYLIST` shared with standalone ELF hygiene checks).
+
+import driver.oracle.{OracleConfig, oracle_config_default};
+
+import driver.s2_core.types.{DriverError, SyntaxMode, driver_error_display};
+
+import hash.digest.{Digest};
+
+import resolve.deps.text.{int_to_str};
+
+/// Fail-closed error union for the MLIR/LLVM differential oracle and `--replay-only` self-proof verifier.
+///
+/// ## Variants
+/// - [#driver]: Upstream frontend, staging, Cranelift, or kernel pipeline error.
+/// - [#mlirBackend]: MLIR/LLVM backend lowering, optimization, translation, or linking failure.
+/// - [#mlirOutputParse]: Invalid MLIR/LLVM stdout `(raw, detail)`.
+/// - [#backendDivergence]: Tier mismatch `(tier, expected, actual)`.
+/// - [#elfSizeExceeded]: Oversized ELF `(backend, size_bytes, limit_bytes)`.
+/// - [#compilerSymbolLeaked]: Disallowed ELF symbol `(backend, symbol)`.
+/// - [#alphaHashMismatch]: ZIR alpha-hash mismatch `(expected, actual)`.
+/// - [#traceOrderRejected]: Independent `TraceOrderCert` verification failure.
+/// - [#proofReplayRejected]: Cold-cache `--replay-only` `zed.proof` verification failure.
+/// - [#farkasRejected]: Independent 3-opcode Farkas linear witness replay failure.
+/// - [#io]: Filesystem or child-process I/O failure.
+type LlvmOracleError = #driver(DriverError)
+  | #mlirBackend(Utf8String)
+  | #mlirOutputParse(Utf8String, Utf8String)
+  | #backendDivergence(Utf8String, Utf8String, Utf8String)
+  | #elfSizeExceeded(Utf8String, int, int)
+  | #compilerSymbolLeaked(Utf8String, Utf8String)
+  | #alphaHashMismatch(Digest, Digest)
+  | #traceOrderRejected(Utf8String)
+  | #proofReplayRejected(Utf8String)
+  | #farkasRejected(Utf8String)
+  | #io(Utf8String);
+
+/// Formats [err] into a deterministic human-readable message matching Rust `Display` for `LlvmOracleError`.
+///
+/// ## Params
+/// - [err]: Oracle error value.
+///
+/// ## Returns
+/// Formatted error message string.
+llvm_oracle_error_display(err: LlvmOracleError) -> Utf8String = match err {
+  #driver(e) -> driver_error_display(e),
+  #mlirBackend(m) -> "MLIR/LLVM backend error: " ++ m,
+  #mlirOutputParse(raw, detail) -> "invalid MLIR/LLVM output `" ++ raw ++ "`: " ++ detail,
+  #backendDivergence(tier, expected, actual) -> "differential divergence at "
+    ++ tier
+    ++ ": expected `"
+    ++ expected
+    ++ "`, got `"
+    ++ actual
+    ++ "`",
+  #elfSizeExceeded(backend, size_bytes, limit_bytes) -> backend
+    ++ " ELF size "
+    ++ int_to_str(size_bytes)
+    ++ " B exceeds limit "
+    ++ int_to_str(limit_bytes)
+    ++ " B",
+  #compilerSymbolLeaked(backend, symbol) -> "disallowed compiler symbol `"
+    ++ symbol
+    ++ "` leaked into "
+    ++ backend
+    ++ " ELF",
+  #alphaHashMismatch(expected, actual) -> "ZIR alpha-hash mismatch: expected "
+    ++ expected.to_hex
+    ++ ", actual "
+    ++ actual.to_hex,
+  #traceOrderRejected(m) -> "TraceOrderCert verification failed: " ++ m,
+  #proofReplayRejected(m) -> "proof artifact --replay-only verification failed: " ++ m,
+  #farkasRejected(m) -> "Farkas linear witness replay failed: " ++ m,
+  #io(m) -> "oracle I/O error: " ++ m,
+};
+
+/// Configuration for `verify_llvm_differential_and_self_proof` mirroring `zed_driver::LlvmOracleConfig`.
+///
+/// ## Fields
+/// - [oracle]: Cranelift + kernel 4-way differential oracle configuration.
+/// - [syntax_mode]: Surface syntax mode (`#syntaxLegacy` or `#syntaxDotAssign`).
+/// - [debug_nan_origin]: Enables dynamic NaN provenance instrumentation in MLIR lowering.
+/// - [require_proof_grade]: Requires every replayed subject in `zed.proof` to reach `>= #checked`.
+/// - [verify_elf_hygiene]: Enforces `< 1 MB` stripped ELF size and zero compiler symbols on native ELFs.
+struct LlvmOracleConfig {
+  oracle: OracleConfig,
+  syntax_mode: SyntaxMode,
+  debug_nan_origin: bool,
+  require_proof_grade: bool,
+  verify_elf_hygiene: bool,
+}
+
+/// Returns the default [LlvmOracleConfig] matching `LlvmOracleConfig::default()`.
+///
+/// ## Returns
+/// Default fail-closed [LlvmOracleConfig].
+llvm_oracle_config_default() -> LlvmOracleConfig = LlvmOracleConfig(
+  oracle: oracle_config_default(),
+  syntax_mode: #syntaxLegacy,
+  debug_nan_origin: false,
+  require_proof_grade: true,
+  verify_elf_hygiene: true,
+);
+
+/// Returns the canonical lowercase compiler-symbol denylist checked against stripped standalone ELFs.
+///
+/// Mirrors `zed_codegen::COMPILER_SYMBOL_DENYLIST` (16 lowercase substrings).
+///
+/// ## Returns
+/// Array of disallowed lowercase symbol substrings.
+compiler_symbol_denylist() -> [Utf8String] = [
+  "cranelift",
+  "zed_kernel",
+  "zed_check",
+  "zed_zir",
+  "zed_syntax",
+  "zed_types",
+  "zed_stage",
+  "zed_opt",
+  "zed_verify",
+  "zed_domains",
+  "zed_resolve",
+  "zed_parser",
+  "zed_codegen",
+  "gimli5write",
+  "gimli::write",
+  "emit_dwarf5",
+];

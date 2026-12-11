@@ -1,0 +1,256 @@
+//! Bridge error classification, convergence configuration, carrier-sort derivation, and strict `VerifyPolicy`
+//! construction for `driver.middle_end.egraph_pass` (`R7-02a`).
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/egraph_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.middle_end.egraph_newton.{NewtonConfig, newton_config_default};
+
+import verify.egraph_verify.{egraph_strict_policy};
+
+import verify.egraph_verify.policy.{
+  VerifiedCustomRule,
+  VerifyPolicy,
+  verify_policy_allow_distributive,
+  verify_policy_with_custom_rules,
+  verify_policy_with_secret_vars,
+  verify_policy_with_var_sorts,
+};
+
+import verify.egraph_verify.term.{CertSort};
+
+import verify.egraph_verify.types.{
+  CertLawFlags,
+  VarSortEntry,
+  flag_approx_or_reals_bit,
+  flag_distributive_bit,
+  law_flags_exact_default,
+  law_flags_from_bits,
+  law_flags_with_bits,
+};
+
+import zir.arr.{get_int, sort_dedup_ints};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{Node, Region, ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.ir_ops.{IdSpan};
+
+/// Classification of e-graph bridge error kinds for fail-closed middle-end admission.
+///
+/// ## Variants
+/// - [#egInvalidFunction]: Non-single-result or unsupported function shape (skippable).
+/// - [#egUnsupportedNode]: Unsupported ZIR op/type/region (skippable).
+/// - [#egBudgetExceeded]: Arena node/class/rebuild/AC-arity budget cap reached (skippable).
+/// - [#egIntegrityFailure]: Cert emission, reconstruction, secret invariant, or ZIR error (fatal).
+type EGraphBridgeErrKind = #egInvalidFunction | #egUnsupportedNode | #egBudgetExceeded | #egIntegrityFailure;
+
+/// Returns `true` strictly for explicitly non-fatal e-graph skip reasons (`is_skippable_egraph_err`).
+///
+/// Mirrors `crates/zed-driver/src/middle_end/egraph_pass.rs::is_skippable_egraph_err`.
+///
+/// ## Params
+/// - [kind]: Classified e-graph bridge error kind.
+///
+/// ## Returns
+/// `true` iff skippable; `false` forces fail-closed compilation error.
+is_skippable_egraph_err(kind: EGraphBridgeErrKind) -> bool = match kind {
+  #egInvalidFunction -> true,
+  #egUnsupportedNode -> true,
+  #egBudgetExceeded -> true,
+  #egIntegrityFailure -> false,
+};
+
+/// Underlying ZIR <-> E-Graph bridge configuration (`zed_opt::egraph::zir_bridge::ZirConvergeConfig`).
+///
+/// ## Fields
+/// - [include_distributive]: Enables distributive expansion rule when `true`.
+/// - [secret_params]: Caller-specified secret parameter slot indices.
+/// - [active_flags]: Requested `CertLawFlags` bitmask (approx bit is always stripped in release).
+/// - [extra_rules]: Caller-verified custom `Grade::Proved` rules.
+/// - [node_limit]: Maximum e-node arena capacity.
+/// - [class_limit]: Maximum e-class arena capacity.
+struct ZirConvergeConfig {
+  include_distributive: bool,
+  secret_params: [int],
+  active_flags: CertLawFlags,
+  extra_rules: [VerifiedCustomRule],
+  node_limit: int,
+  class_limit: int,
+}
+
+/// Constructs default [ZirConvergeConfig].
+///
+/// ## Returns
+/// Strict exact default [ZirConvergeConfig].
+zir_converge_config_default() -> ZirConvergeConfig = ZirConvergeConfig(
+  include_distributive: false,
+  secret_params: [],
+  active_flags: law_flags_exact_default(),
+  extra_rules: [],
+  node_limit: 16384,
+  class_limit: 4096,
+);
+
+/// Configuration for `egraph_pass_with_config` (`EGraphPassConfig`).
+///
+/// ## Fields
+/// - [converge]: Underlying bridge limits, law flags, and custom rules.
+/// - [use_dag_aware_extract]: Use DAG-sharing-aware bottom-up refinement (`true` by default).
+/// - [run_newton_cost_check]: Cross-check optimal costs with Newtonian fixpoint (`true` by default).
+/// - [skip_cryptosafe]: Skip `@cryptosafe` functions completely when `true`.
+/// - [newton]: Newtonian Tarjan-SCC fixpoint solver caps.
+struct EGraphPassConfig {
+  converge: ZirConvergeConfig,
+  use_dag_aware_extract: bool,
+  run_newton_cost_check: bool,
+  skip_cryptosafe: bool,
+  newton: NewtonConfig,
+}
+
+/// Constructs default [EGraphPassConfig].
+///
+/// ## Returns
+/// Default release [EGraphPassConfig].
+egraph_pass_config_default() -> EGraphPassConfig = EGraphPassConfig(
+  converge: zir_converge_config_default(),
+  use_dag_aware_extract: true,
+  run_newton_cost_check: true,
+  skip_cryptosafe: false,
+  newton: newton_config_default(),
+);
+
+/// Returns `true` iff [fid] is listed in `m.cryptosafe_funcs`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [fid]: Candidate `FuncId`.
+///
+/// ## Returns
+/// `true` iff [fid] carries `@cryptosafe`.
+module_is_cryptosafe_func(m: ZirModule, fid: FuncId) -> bool = loop i {
+  initial .found = false;
+  while i < m.cryptosafe_funcs.len && !found;
+  if get_int(m.cryptosafe_funcs, i, -1) == fid {
+    found' = true;
+  };
+}.found;
+
+/// Collects sorted deduplicated secret parameter indices for a function under [cfg].
+///
+/// Mirrors `crates/zed-driver/src/middle_end/egraph_pass.rs::collect_secret_params`.
+///
+/// ## Params
+/// - [is_cryptosafe]: `true` when the function carries `@cryptosafe`.
+/// - [param_count]: Number of region parameters.
+/// - [cfg]: Active [EGraphPassConfig].
+///
+/// ## Returns
+/// Strictly ascending deduplicated secret parameter slot indices.
+collect_secret_params(is_cryptosafe: bool, param_count: int, cfg: EGraphPassConfig) -> [int] {
+  raw = if !is_cryptosafe { cfg.converge.secret_params } else {
+    loop idx {
+      initial .acc = cfg.converge.secret_params;
+      while idx < param_count;
+      acc' = acc.push(idx);
+    }.acc
+  };
+  sort_dedup_ints(raw)
+}
+
+/// Derives canonical `(var_id, CertSort)` declarations from function [param_types].
+///
+/// Mirrors `crates/zed-driver/src/middle_end/egraph_pass.rs::derive_var_sorts`.
+///
+/// ## Params
+/// - [param_types]: Function parameter `ZirType` array in slot order.
+///
+/// ## Returns
+/// Strictly ascending `[VarSortEntry]` declarations.
+derive_var_sorts(param_types: [ZirType]) -> [VarSortEntry] = loop i {
+  initial .out: [VarSortEntry] = [];
+  while i < param_types.len;
+  s_opt: #none | #some(CertSort) = match param_types[i] {
+    #outOfBounds -> #none,
+    #int -> #some(#csInt),
+    #rat -> #some(#csRat),
+    #f64 -> #some(#csF64),
+    #f32 -> #some(#csF32),
+    #bool -> #some(#csBool),
+    _ -> #none,
+  };
+  out' = match s_opt { #none -> out, #some(sort) -> out.push(VarSortEntry(var_id: i, sort:)) };
+}.out;
+
+/// Builds sanitized exact `CertLawFlags`, deduplicated secret vars, variable sorts, and fail-closed
+/// `VerifyPolicy` with the approx/reals flag bit stripped unconditionally.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/egraph_pass.rs::build_cert_and_policy`.
+///
+/// ## Params
+/// - [cfg]: Active [EGraphPassConfig].
+/// - [param_types]: Function parameter `ZirType` array.
+/// - [secret_params]: Sorted secret parameter indices.
+///
+/// ## Returns
+/// `(clean_flags, secret_vars, var_sorts, policy)`.
+build_cert_flags_and_policy(cfg: EGraphPassConfig, param_types: [ZirType], secret_params: [int]) -> (
+  CertLawFlags,
+  [int],
+  [VarSortEntry],
+  VerifyPolicy,
+) {
+  approx_bit = flag_approx_or_reals_bit();
+  clean_bits = bitAnd(cfg.converge.active_flags.bits, 15 - approx_bit);
+  base_flags = match law_flags_from_bits(clean_bits) { #none -> law_flags_exact_default(), #some(f) -> f };
+  flags = if cfg.converge.include_distributive {
+    law_flags_with_bits(base_flags, flag_distributive_bit())
+  } else { base_flags };
+  sec_vars = sort_dedup_ints(secret_params);
+  vsorts = derive_var_sorts(param_types);
+  p0 = verify_policy_with_var_sorts(verify_policy_with_secret_vars(egraph_strict_policy(), sec_vars), vsorts);
+  p1 = if cfg.converge.include_distributive then verify_policy_allow_distributive(p0) else p0;
+  p2 = if cfg.converge.extra_rules.len > 0 {
+    verify_policy_with_custom_rules(p1, cfg.converge.extra_rules)
+  } else { p1 };
+  (flags, sec_vars, vsorts, p2)
+}
+
+/// Returns `true` iff [reg] inside [m] contains an associative-commutative scalar primitive node.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/egraph_pass.rs::region_has_ac_op`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [reg]: Function body `Region`.
+///
+/// ## Returns
+/// `true` iff any node is `#add`, `#mul`, `#bitAnd`, `#bitOr`, `#bitXor`, `#and`, or `#or`.
+region_has_ac_op(m: ZirModule, reg: Region) -> bool {
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  loop i {
+    initial .found = false;
+    while i < reg.nodes.len && !found;
+    nid = get_int(reg.nodes, i, -1);
+    if nid >= 0 && nid < m.nodes.len {
+      nd = m.nodes[nid] else #outOfBounds -> def_n;
+      found' = match nd.kind {
+        #prim(#add) -> true,
+        #prim(#mul) -> true,
+        #prim(#bitAnd) -> true,
+        #prim(#bitOr) -> true,
+        #prim(#bitXor) -> true,
+        #prim(#and) -> true,
+        #prim(#or) -> true,
+        _ -> false,
+      };
+    };
+  }.found
+}

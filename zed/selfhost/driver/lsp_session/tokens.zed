@@ -1,0 +1,215 @@
+//! Delta-encoded LSP semantic token classification (`textDocument/semanticTokens/full`).
+//!
+//! Mirrors: crates/zed-driver/src/lsp_session/tokens.rs
+
+import driver.agent_handles.{DeclEntry};
+
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+
+import span.source_file.{SourceFile};
+
+import span.types.{byte_pos_new, file_id_new};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.token.{TokenKind};
+
+/// Canonical LSP semantic-token legend aligned with VS Code / LSP 3.17.
+///
+/// Mirrors `lsp_session::tokens::SEMANTIC_TOKEN_TYPES`.
+///
+/// ## Returns
+/// Ordered list of 10 LSP semantic token type names.
+semantic_token_types() -> [Utf8String] = [
+  "keyword",
+  "function",
+  "type",
+  "parameter",
+  "variable",
+  "number",
+  "string",
+  "operator",
+  "enumMember",
+  "decorator",
+];
+
+/// Delta-encoded LSP semantic token tuple (`textDocument/semanticTokens/full`).
+///
+/// Mirrors `lsp_session::tokens::SemanticTokenEntry`.
+///
+/// ## Fields
+/// - [delta_line]: Line delta from the previous token (0-based for first token).
+/// - [delta_start]: Column delta from previous token on same line (or 0-based col on new line).
+/// - [length]: Token length in UTF-8 scalars.
+/// - [token_type]: Index into [semantic_token_types].
+/// - [modifiers]: Bitmask of LSP semantic token modifiers (`bit 0 = declaration`).
+struct SemanticTokenEntry { delta_line: int, delta_start: int, length: int, token_type: int, modifiers: int }
+
+/// Counts UTF-8 Unicode scalars in byte slice `[start, end)` of [bs] in `O(end - start)` with zero allocs.
+///
+/// ## Params
+/// - [bs]: Raw UTF-8 bytes of the source buffer.
+/// - [start]: Inclusive starting byte offset.
+/// - [end]: Exclusive ending byte offset.
+///
+/// ## Returns
+/// Number of UTF-8 Unicode scalar values in `[start, end)`.
+local count_utf8_scalars(bs: Bytes, start: int, end: int) -> int {
+  if start < 0 || end <= start || end > bs.len { 0 } else {
+    loop {
+      initial i = start;
+      initial .cnt = 0;
+      while i < end;
+      b = bs[i] else #outOfBounds -> 0;
+      if b < 128 || b >= 192 {
+        cnt' = cnt + 1;
+      };
+      i' = i + 1;
+    }.cnt
+  }
+}
+
+/// Maps a single `TokenKind` to its index in [semantic_token_types], or `#none` for punctuation/EOF.
+///
+/// Mirrors `lsp_session::tokens::classify_token_type`.
+///
+/// ## Params
+/// - [kind]: Lexed token discriminant.
+/// - [interner]: Lexer `StringInterner`.
+/// - [def_kinds]: Symbol name to semantic token type index map.
+///
+/// ## Returns
+/// Semantic token type index (`0..10`) or `#none`.
+classify_token_type(kind: TokenKind, interner: StringInterner, def_kinds: Map(Utf8String, int)) -> int
+  | #none = match kind {
+  #kw(_) -> 0,
+  #ident(sym) -> def_kinds.get(interner_resolve_or_empty(interner, sym)) else #notFound -> 4,
+  #intLit -> 5,
+  #ratLit -> 5,
+  #floatLit -> 5,
+  #stringLit -> 6,
+  #atom(_) -> 8,
+  #wildAtom -> 8,
+  #annot(_) -> 9,
+  #plus -> 7,
+  #plusPlus -> 7,
+  #minus -> 7,
+  #star -> 7,
+  #starDot -> 7,
+  #slash -> 7,
+  #caret -> 7,
+  #eq -> 7,
+  #eqEq -> 7,
+  #notEq -> 7,
+  #lt -> 7,
+  #le -> 7,
+  #gt -> 7,
+  #ge -> 7,
+  #amp -> 7,
+  #ampAmp -> 7,
+  #ampAmpAmp -> 7,
+  #pipe -> 7,
+  #pipePipe -> 7,
+  #pipePipePipe -> 7,
+  #bang -> 7,
+  #leftArrow -> 7,
+  #arrow -> 7,
+  #partialArrow -> 7,
+  #infix(_) -> 7,
+  _ -> #none,
+};
+
+/// Builds a symbol-kind semantic-token map from extracted top-level [decls].
+///
+/// ## Params
+/// - [decls]: Extracted [DeclEntry] list.
+///
+/// ## Returns
+/// Map from identifier name to semantic token type index (`1 = function`, `2 = type`, `4 = variable`).
+def_kinds_from_decls(decls: [DeclEntry]) -> Map(Utf8String, int) = loop i {
+  initial .m: Map(Utf8String, int) = Map();
+  while i < decls.len;
+  m' = match decls[i] {
+    #outOfBounds -> m,
+    d -> {
+      tt = if d.kind == "function" || d.kind == "method" then 1 else if d.kind == "struct"
+        || d.kind == "type"
+        || d.kind == "interface" then 2 else 4;
+      m.set(d.name, tt)
+    },
+  };
+}.m;
+
+/// Computes delta-encoded semantic tokens over [source] in `O(T)` time using [sf] and [def_kinds].
+///
+/// Mirrors `lsp_session::tokens::collect_semantic_tokens`.
+///
+/// ## Params
+/// - [source]: Raw UTF-8 document text.
+/// - [sf]: Indexed `SourceFile` for `O(1)` `line_col` lookup.
+/// - [def_kinds]: Symbol name to semantic token type index map.
+///
+/// ## Returns
+/// Delta-encoded [SemanticTokenEntry] array.
+collect_semantic_tokens(
+  source: Utf8String,
+  sf: SourceFile,
+  def_kinds: Map(Utf8String, int),
+) -> [SemanticTokenEntry] {
+  (lex_it, lexed) = lex_recovering(file_id_new(0), source, interner_new());
+  if lexed.errors.len > 0 { [] } else {
+    bs = source.bytes();
+    loop i {
+      initial .out: [SemanticTokenEntry] = [];
+      initial prev_line = 0;
+      initial prev_col = 0;
+      while i < lexed.tokens.len;
+      (no, npl, npc) = match lexed.tokens[i] {
+        #outOfBounds -> (out, prev_line, prev_col),
+        tok -> if tok.kind is not #eof && tok.span.start.raw < source.byte_len {
+          match classify_token_type(tok.kind, lex_it, def_kinds) {
+            #none -> (out, prev_line, prev_col),
+            tt -> {
+              len = count_utf8_scalars(bs, tok.span.start.raw, tok.span.end.raw);
+              if len > 0 {
+                lc = sf.line_col(byte_pos_new(tok.span.start.raw));
+                line = if lc.line > 0 then lc.line - 1 else 0;
+                col = if lc.col > 0 then lc.col - 1 else 0;
+                delta_line = if line >= prev_line then line - prev_line else 0;
+                delta_start = if delta_line == 0 { if col >= prev_col then col - prev_col else 0 } else {
+                  col
+                };
+                entry = SemanticTokenEntry(
+                  delta_line:,
+                  delta_start:,
+                  length: len,
+                  token_type: tt,
+                  modifiers: 0,
+                );
+                (out.push(entry), line, col)
+              } else { (out, prev_line, prev_col) }
+            },
+          }
+        } else { (out, prev_line, prev_col) },
+      };
+      out' = no;
+      prev_line' = npl;
+      prev_col' = npc;
+    }.out
+  }
+}
+
+/// Convenience wrapper classifying semantic tokens over [source] directly from [decls].
+///
+/// ## Params
+/// - [source]: Raw UTF-8 document text.
+/// - [sf]: Indexed `SourceFile`.
+/// - [decls]: Extracted [DeclEntry] list.
+///
+/// ## Returns
+/// Delta-encoded [SemanticTokenEntry] array.
+collect_semantic_tokens_from_decls(
+  source: Utf8String,
+  sf: SourceFile,
+  decls: [DeclEntry],
+) -> [SemanticTokenEntry] = collect_semantic_tokens(source, sf, def_kinds_from_decls(decls));

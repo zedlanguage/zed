@@ -1,0 +1,235 @@
+//! Core workspace state structures (`CompiledUnitBundle`, `WorkspaceUnitSlot`, `LspWorkspaceSession`) and
+//! unit compilation helpers backing `driver.lsp_session` and `driver.lsp_session.live_ops`.
+//!
+//! Mirrors: crates/zed-driver/src/lsp_session.rs
+
+import diag.bag.{DiagBag, diag_bag_has_errors};
+
+import driver.agent_handles.{DeclEntry, extract_decl_entries, module_interface_fingerprint};
+
+import driver.diag_bridge.{collect_unit_diagnostics};
+
+import driver.live_eval.cap as exec_cap;
+
+import driver.live_eval.table.promote as exec_tbl;
+
+import driver.live_patch.engine.{LivePatchEngine};
+
+import driver.lsp_session.features.{build_span_index};
+
+import driver.lsp_session.features_sort.{SpanFactEntry};
+
+import driver.lsp_session.types.{LspSessionConfig, LspSessionError, PrelinkedHostImage, UnitReloc};
+
+import driver.lsp_session.unit_image.{PatchableUnitImage, UnitAtom};
+
+import driver.lsp_session.watch.{WatchProbeStatus};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{interner_new};
+
+import span.source.{source_map_get, source_map_new};
+
+import span.source_file.{SourceFile};
+
+import syntax.parser.{parse_module_with_mode};
+
+/// Compiled frontend and patchable image bundle produced for one workspace unit.
+///
+/// Mirrors `lsp_session::CompiledUnitBundle`.
+///
+/// ## Fields
+/// - [source_file]: Indexed `SourceFile`.
+/// - [diagnostics]: Sorted, deduplicated `DiagBag`.
+/// - [decls]: Extracted top-level [DeclEntry] list.
+/// - [def_types]: Inferred/signature type strings keyed by declaration name.
+/// - [interface_fingerprint]: Combined exported BLAKE3 interface fingerprint.
+/// - [span_index]: Sorted `O(log M)` [SpanFactEntry] array.
+/// - [unit_image]: Optional [PatchableUnitImage].
+struct CompiledUnitBundle {
+  source_file: SourceFile,
+  diagnostics: DiagBag,
+  decls: [DeclEntry],
+  def_types: Map(Utf8String, Utf8String),
+  interface_fingerprint: Utf8String,
+  span_index: [SpanFactEntry],
+  unit_image: PatchableUnitImage | #none,
+}
+
+/// Per-document state stored in [LspWorkspaceSession].
+///
+/// Mirrors `lsp_session::WorkspaceUnitSlot`.
+///
+/// ## Fields
+/// - [uri]: Document URI.
+/// - [source]: Current UTF-8 source buffer.
+/// - [source_hash]: BLAKE3 source content digest.
+/// - [interface_fingerprint]: Exported interface fingerprint.
+/// - [version]: Monotonic per-unit edit version.
+/// - [source_file]: Indexed `SourceFile`.
+/// - [diagnostics]: Sorted unit `DiagBag`.
+/// - [decls]: Extracted top-level declarations.
+/// - [def_types]: Inferred type strings keyed by declaration name.
+/// - [span_index]: Sorted `O(log M)` span index.
+/// - [unit_image]: Optional [PatchableUnitImage].
+/// - [deps]: Upstream dependency slot indices.
+/// - [rev_deps]: Downstream dependent slot indices.
+/// - [watch_cache]: Content-addressed pure watch probe cache.
+/// - [closed]: `true` after `lsp_session_close_unit`.
+struct WorkspaceUnitSlot {
+  uri: Utf8String,
+  source: Utf8String,
+  source_hash: Digest,
+  interface_fingerprint: Utf8String,
+  version: int,
+  source_file: SourceFile,
+  diagnostics: DiagBag,
+  decls: [DeclEntry],
+  def_types: Map(Utf8String, Utf8String),
+  span_index: [SpanFactEntry],
+  unit_image: PatchableUnitImage | #none,
+  deps: Set(int),
+  rev_deps: Set(int),
+  watch_cache: Map(Utf8String, WatchProbeStatus),
+  closed: bool,
+}
+
+/// Incremental `CompileDag` workspace LSP server session.
+///
+/// Mirrors `lsp_session::LspWorkspaceSession`.
+///
+/// ## Fields
+/// - [config]: Session [LspSessionConfig].
+/// - [host]: Prelinked host base image (`compiler_sym_count == 0`).
+/// - [units]: Dense array of [WorkspaceUnitSlot] entries.
+/// - [by_uri]: `O(1)` lookup map from open URI to slot index.
+/// - [live_engine]: Reactive [LivePatchEngine].
+/// - [exec_table]: Executable W^X `LiveCodeTable`.
+/// - [exec_slots]: `O(1)` map from live function name to executable `FnSlotId`.
+/// - [epoch]: Monotonic workspace epoch.
+/// - [total_lld_invocations]: Cumulative LLD invocations (`0` on incremental/dev fast-link).
+struct LspWorkspaceSession {
+  config: LspSessionConfig,
+  host: PrelinkedHostImage,
+  units: [WorkspaceUnitSlot],
+  by_uri: Map(Utf8String, int),
+  live_engine: LivePatchEngine,
+  exec_table: exec_tbl.LiveCodeTable,
+  exec_slots: Map(Utf8String, exec_cap.FnSlotId),
+  epoch: int,
+  total_lld_invocations: int,
+}
+
+/// Builds a [PatchableUnitImage] from extracted top-level function/method [decls].
+///
+/// ## Params
+/// - [uri]: Owning unit URI.
+/// - [decls]: Extracted [DeclEntry] list.
+///
+/// ## Returns
+/// Constructed [PatchableUnitImage] with 2x aligned slot capacity.
+unit_image_from_decls(uri: Utf8String, decls: [DeclEntry]) -> PatchableUnitImage {
+  st = loop i {
+    initial .atoms: [UnitAtom] = [];
+    initial .by_name: Map(Utf8String, int) = Map();
+    initial cursor = 0;
+    while i < decls.len;
+    (na, nbn, nc) = match decls[i] {
+      #outOfBounds -> (atoms, by_name, cursor),
+      d -> if d.kind == "function" || d.kind == "method" {
+        idx = atoms.len;
+        span_len = d.span.end.raw - d.span.start.raw;
+        est_nodes = if span_len > 0 then span_len div 8 + 1 else 1;
+        raw_sz = est_nodes * 16 + 32;
+        size = if raw_sz > 32 then raw_sz else 32;
+        cap0 = (size * 2 + 63) div 64 * 64;
+        capacity = if cap0 > 256 then cap0 else 256;
+        relocs = [UnitReloc(offset: 8, kind: #pltStub, target: #hostRtSym(5), addend: 0)];
+        alpha_hash = hasher_new(#module)
+          .write_str("zed.lsp.atom.decl.v1")
+          .write_str(d.name)
+          .write_str(d.full_hash).finish;
+        atom = UnitAtom(
+          name: d.name,
+          kind: #code,
+          offset: cursor,
+          size:,
+          capacity:,
+          alpha_hash:,
+          epoch: 1,
+          line: d.line_start,
+          col: 1,
+          relocs:,
+        );
+        (atoms.push(atom), by_name.set(d.name, idx), cursor + capacity)
+      } else { (atoms, by_name, cursor) },
+    };
+    atoms' = na;
+    by_name' = nbn;
+    cursor' = nc;
+  };
+  PatchableUnitImage(uri:, atoms: st.atoms, by_name: st.by_name, hot_patch_count: 0)
+}
+
+/// Compiles [source] for [uri] into a [CompiledUnitBundle] under [cfg].
+///
+/// Mirrors `LspWorkspaceSession::compile_unit_state`.
+///
+/// ## Params
+/// - [cfg]: Session [LspSessionConfig].
+/// - [uri]: Document URI.
+/// - [source]: Raw UTF-8 document source.
+///
+/// ## Returns
+/// `#ok(CompiledUnitBundle)` or `#err(LspSessionError)`.
+compile_unit_state(cfg: LspSessionConfig, uri: Utf8String, source: Utf8String) -> #ok(CompiledUnitBundle)
+  | #err(LspSessionError) = match source_map_new().add_file_raw(uri, source) {
+  #fileTooLarge(name:, len:) -> {
+    _ = len;
+    #err(#driver(#errSyntax("source file too large: " ++ name)))
+  },
+  #tooManyFiles -> #err(#driver(#errSyntax("source map file limit exceeded"))),
+  (sm, fid) -> match source_map_get(sm, fid) {
+    #none -> #err(#driver(#errRuntime("missing source file after registration"))),
+    sf -> {
+      (it, parsed) = parse_module_with_mode(fid, source, interner_new(), cfg.syntax_mode);
+      diagnostics = collect_unit_diagnostics(parsed.errors, [], [], [], it);
+      decls = extract_decl_entries(parsed.arena, parsed.top_decls, it, sf, source.byte_len);
+      def_types = loop i {
+        initial .m: Map(Utf8String, Utf8String) = Map();
+        while i < decls.len;
+        m' = match decls[i] {
+          #outOfBounds -> m,
+          d -> if d.signature.byte_len > 0 then m.set(d.name, d.signature) else m,
+        };
+      }.m;
+      interface_fingerprint = module_interface_fingerprint(decls);
+      span_index = build_span_index(
+        parsed.arena,
+        parsed.top_decls,
+        it,
+        sf,
+        decls,
+        source.byte_len,
+        def_types,
+      );
+      unit_image: PatchableUnitImage | #none = if diag_bag_has_errors(diagnostics) { #none } else {
+        unit_image_from_decls(uri, decls)
+      };
+      #ok(
+        CompiledUnitBundle(
+          source_file: sf,
+          diagnostics:,
+          decls:,
+          def_types:,
+          interface_fingerprint:,
+          span_index:,
+          unit_image:,
+        ),
+      )
+    },
+  },
+};

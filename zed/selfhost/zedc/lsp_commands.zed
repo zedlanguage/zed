@@ -1,4 +1,5 @@
-//! Language Server Protocol session state machine (`zedc lsp`) backed by `zedc.lsp_reflow`.
+//! Language Server Protocol session state machine (`zedc lsp`) backed by `zedc.lsp_reflow` and
+//! `zedc.lsp_session_rpc`.
 //!
 //! Mirrors: crates/zedc/src/lsp_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
@@ -45,7 +46,20 @@ import zedc.lsp_reflow.{
   json_rpc_error,
   json_rpc_null_result,
   reflow_comment_for_lsp,
+  render_on_type_formatting_resp,
+  render_reflow_comment_resp,
   write_text_edit,
+};
+
+import zedc.lsp_session_rpc.{
+  LspWorkspaceSession,
+  dispatch_session_request,
+  extract_position,
+  lsp_workspace_session_close_unit,
+  lsp_workspace_session_enable_live_patch,
+  lsp_workspace_session_new,
+  write_live_evolve_experimental,
+  write_semantic_capabilities,
 };
 
 /// CLI arguments for `zedc lsp`.
@@ -56,7 +70,8 @@ import zedc.lsp_reflow.{
 /// - [max_width]: Target maximum rendered line width for comment reflow (default `110`).
 /// - [dot_assign]: Format documents using `#dotAssign`.
 /// - [once]: Exit cleanly after handling a single framed message.
-struct LspArgs { max_width: int, dot_assign: bool, once: bool }
+/// - [live_patch]: Authorize W^X single-function live patching (`zed/livePatch`).
+struct LspArgs { max_width: int, dot_assign: bool, once: bool, live_patch: bool = false }
 
 /// Stateful LSP session handling framed JSON-RPC 2.0 requests and notifications.
 ///
@@ -64,12 +79,14 @@ struct LspArgs { max_width: int, dot_assign: bool, once: bool }
 ///
 /// ## Fields
 /// - [docs]: Open documents keyed by URI.
+/// - [session]: Incremental [LspWorkspaceSession] backing semantic and live-evolve RPCs.
 /// - [default_max_width]: Configured comment reflow column cap (`>= 20`).
-/// - [syntax_mode]: Active syntax polarity (`#legacy` or `#dotAssign`).
+/// - [syntax_mode]: Active `SyntaxMode` polarity (`#legacy` or `#dotAssign`).
 /// - [shutdown_requested]: `true` after receiving `shutdown`.
 /// - [exited]: `true` after receiving `exit`.
 struct LspServer {
   docs: Map(Utf8String, Utf8String),
+  session: LspWorkspaceSession,
   default_max_width: int,
   syntax_mode: SyntaxMode,
   shutdown_requested: bool,
@@ -82,14 +99,34 @@ struct LspServer {
 ///
 /// ## Params
 /// - [default_max_width]: Desired maximum comment column width (clamped to `>= 20`).
-/// - [syntax_mode]: Active surface syntax polarity.
+/// - [syntax_mode]: Active surface `SyntaxMode` polarity.
 ///
 /// ## Returns
 /// Initialized [LspServer].
 lsp_server_new(default_max_width: int, syntax_mode: SyntaxMode) -> LspServer {
   w = if default_max_width < 20 then 20 else default_max_width;
-  LspServer(docs: Map(), default_max_width: w, syntax_mode:, shutdown_requested: false, exited: false)
+  LspServer(
+    docs: Map(),
+    session: lsp_workspace_session_new(syntax_mode),
+    default_max_width: w,
+    syntax_mode:,
+    shutdown_requested: false,
+    exited: false,
+  )
 }
+
+/// Enables live W^X single-function hot-patching (`zed/livePatch`) on [srv].
+///
+/// Mirrors `LspServer::enable_live_patch`.
+///
+/// ## Params
+/// - [srv]: Active [LspServer].
+///
+/// ## Returns
+/// Updated [LspServer] with live-patching authorized.
+lsp_server_enable_live_patch(srv: LspServer) -> LspServer = srv with {
+  session = lsp_workspace_session_enable_live_patch(srv.session),
+};
 
 /// Re-exports `reflow_comment_for_lsp` from `zedc.lsp_reflow`.
 ///
@@ -107,21 +144,6 @@ lsp_reflow_comment(
   cursor_utf16_char: int,
   max_width: int,
 ) -> LspReflowResult | #none = reflow_comment_for_lsp(source, cursor_line, cursor_utf16_char, max_width);
-
-/// Extracts `(line, character)` from an optional JSON position object node.
-local extract_position(doc: JsonDoc, pos_id: int | #none) -> (int, int) | #none = match pos_id {
-  #none -> #none,
-  pid -> match json_get(doc, pid, "line") {
-    #none -> #none,
-    lid -> match json_as_usize(doc, lid) {
-      #none -> #none,
-      line -> match json_get(doc, pid, "character") {
-        #none -> #none,
-        cid -> match json_as_usize(doc, cid) { #none -> #none, ch -> (line, ch) },
-      },
-    },
-  },
-};
 
 /// Extracts nested `"textDocument"."uri"` string from [params_id].
 local extract_doc_uri(doc: JsonDoc, params_id: int | #none) -> Utf8String | #none = match params_id {
@@ -186,8 +208,7 @@ local apply_did_change(srv: LspServer, doc: JsonDoc, params_id: int | #none) -> 
                 (el, ec) = epair;
                 sb = lsp_pos_to_byte_offset(txt, sl, sc);
                 eb_raw = lsp_pos_to_byte_offset(txt, el, ec);
-                eb = if eb_raw < sb then sb else eb_raw;
-                str_replace_range(txt, sb, eb, nt)
+                str_replace_range(txt, sb, if eb_raw < sb then sb else eb_raw, nt)
               },
             }
           },
@@ -217,14 +238,19 @@ local handle_notification(
     match uri { #none -> srv, u -> match txt { #none -> srv, t -> srv with { docs = srv.docs.set(u, t) } } }
   } else if method == "textDocument/didChange" { apply_did_change(srv, doc, params_id) } else if method
     == "textDocument/didClose" {
-    match extract_doc_uri(doc, params_id) { #none -> srv, u -> srv with { docs = srv.docs.remove(u) } }
+    match extract_doc_uri(doc, params_id) {
+      #none -> srv,
+      u -> srv with { docs = srv.docs.remove(u), session = lsp_workspace_session_close_unit(srv.session, u) },
+    }
   } else { srv }
 }
 
-/// Builds the LSP `initialize` capability response payload.
+/// Builds the LSP `initialize` capability response payload matching Rust `LspServer` bit-for-bit.
 local build_initialize_response(srv: LspServer, id: RpcId) -> Utf8String {
   w0 = jw_begin_field_obj(jw_begin_field_obj(begin_rpc_response(id), "result"), "capabilities");
-  w1 = jw_field_bool(jw_field_int(w0, "textDocumentSync", 1), "documentFormattingProvider", true);
+  w1 = write_semantic_capabilities(
+    jw_field_bool(jw_field_int(w0, "textDocumentSync", 1), "documentFormattingProvider", true),
+  );
   w2 = jw_field_str(jw_begin_field_obj(w1, "documentOnTypeFormattingProvider"), "firstTriggerCharacter", " ");
   w3 = jw_begin_field_arr(w2, "moreTriggerCharacter");
   triggers = ["\n", ".", ",", ";", ":", ")", "]", "}", "/"];
@@ -237,7 +263,7 @@ local build_initialize_response(srv: LspServer, id: RpcId) -> Utf8String {
   w6 = jw_begin_field_obj(jw_begin_field_obj(w5, "experimental"), "zedCommentReflow");
   w6a = jw_field_str(w6, "method", "zed/reflowComment");
   w7 = jw_field_int(w6a, "defaultMaxWidth", srv.default_max_width);
-  w8 = jw_end_obj(jw_end_obj(jw_end_obj(w7)));
+  w8 = jw_end_obj(jw_end_obj(write_live_evolve_experimental(jw_end_obj(w7))));
   w8a = jw_field_str(jw_begin_field_obj(w8, "serverInfo"), "name", "zedc-lsp");
   w9 = jw_field_str(w8a, "version", zedc_version());
   jw_finish(jw_end_obj(jw_end_obj(jw_end_obj(w9))))
@@ -264,46 +290,24 @@ local handle_formatting(srv: LspServer, id: RpcId, doc: JsonDoc, params_id: int 
   }
 }
 
-/// Handles `textDocument/onTypeFormatting` for live comment auto-reflow.
-local handle_on_type_formatting(
+/// Handles `textDocument/onTypeFormatting` or `zed/reflowComment` comment reflow requests.
+local handle_reflow_request(
   srv: LspServer,
   id: RpcId,
   doc: JsonDoc,
   params_id: int | #none,
+  custom_method: bool,
 ) -> Utf8String {
   opt_w = match params_id {
     #none -> #none,
-    pid -> match json_get(doc, pid, "options") {
-      #none -> #none,
-      oid -> match json_get(doc, oid, "maxWidth") { #none -> #none, wid -> json_as_usize(doc, wid) },
-    },
-  };
-  match resolve_doc_text(srv, doc, params_id) {
-    #none -> json_rpc_error(id, -32602, "unknown document uri"),
-    src -> {
-      pos_node = match params_id { #none -> #none, pid -> json_get(doc, pid, "position") };
-      match extract_position(doc, pos_node) {
-        #none -> json_rpc_error(id, -32602, "missing position"),
-        pair -> {
-          (line, u16) = pair;
-          w_lim = match opt_w { #none -> srv.default_max_width, v -> v };
-          w0 = jw_begin_field_arr(begin_rpc_response(id), "result");
-          w1 = match reflow_comment_for_lsp(src, line, u16, w_lim) {
-            #none -> w0,
-            res -> write_text_edit(w0, res.start_line, res.end_line, res.end_utf16_char, res.new_text),
-          };
-          jw_finish(jw_end_obj(jw_end_arr(w1)))
-        },
+    pid -> if custom_method {
+      match json_get(doc, pid, "maxWidth") { #none -> #none, wid -> json_as_usize(doc, wid) }
+    } else {
+      match json_get(doc, pid, "options") {
+        #none -> #none,
+        oid -> match json_get(doc, oid, "maxWidth") { #none -> #none, wid -> json_as_usize(doc, wid) },
       }
     },
-  }
-}
-
-/// Handles custom `zed/reflowComment` request returning `{ edits, cursor }` or `null`.
-local handle_reflow_comment(srv: LspServer, id: RpcId, doc: JsonDoc, params_id: int | #none) -> Utf8String {
-  opt_w = match params_id {
-    #none -> #none,
-    pid -> match json_get(doc, pid, "maxWidth") { #none -> #none, wid -> json_as_usize(doc, wid) },
   };
   match resolve_doc_text(srv, doc, params_id) {
     #none -> json_rpc_error(id, -32602, "unknown document uri"),
@@ -314,17 +318,8 @@ local handle_reflow_comment(srv: LspServer, id: RpcId, doc: JsonDoc, params_id: 
         pair -> {
           (line, u16) = pair;
           w_lim = match opt_w { #none -> srv.default_max_width, v -> v };
-          match reflow_comment_for_lsp(src, line, u16, w_lim) {
-            #none -> json_rpc_null_result(id),
-            res -> {
-              w0 = jw_begin_field_arr(jw_begin_field_obj(begin_rpc_response(id), "result"), "edits");
-              w1 = jw_end_arr(
-                write_text_edit(w0, res.start_line, res.end_line, res.end_utf16_char, res.new_text),
-              );
-              w2 = jw_field_int(jw_begin_field_obj(w1, "cursor"), "line", res.cursor_line);
-              w3 = jw_field_int(w2, "character", res.cursor_utf16_char);
-              jw_finish(jw_end_obj(jw_end_obj(jw_end_obj(w3))))
-            },
+          if custom_method { render_reflow_comment_resp(id, src, line, u16, w_lim) } else {
+            render_on_type_formatting_resp(id, src, line, u16, w_lim)
           }
         },
       }
@@ -341,8 +336,8 @@ local dispatch_readonly(
   params_id: int | #none,
 ) -> Utf8String = if method == "initialize" { build_initialize_response(srv, id) } else if method
   == "textDocument/formatting" { handle_formatting(srv, id, doc, params_id) } else if method
-  == "textDocument/onTypeFormatting" { handle_on_type_formatting(srv, id, doc, params_id) } else if method
-  == "zed/reflowComment" { handle_reflow_comment(srv, id, doc, params_id) } else {
+  == "textDocument/onTypeFormatting" { handle_reflow_request(srv, id, doc, params_id, false) } else if method
+  == "zed/reflowComment" { handle_reflow_request(srv, id, doc, params_id, true) } else {
   json_rpc_error(id, -32601, "method not found")
 };
 
@@ -372,7 +367,20 @@ lsp_handle_message(srv: LspServer, payload: Utf8String) -> (LspServer, Utf8Strin
         #none -> (handle_notification(srv, method, doc, params_id), #none),
         req_id -> if method == "shutdown" {
           (srv with { shutdown_requested = true }, json_rpc_null_result(req_id))
-        } else { (srv, dispatch_readonly(srv, req_id, method, doc, params_id)) },
+        } else {
+          (sess2, sess_resp) = dispatch_session_request(
+            srv.session,
+            srv.docs,
+            req_id,
+            method,
+            doc,
+            params_id,
+          );
+          match sess_resp {
+            #none -> (srv with { session = sess2 }, dispatch_readonly(srv, req_id, method, doc, params_id)),
+            r -> (srv with { session = sess2 }, r),
+          }
+        },
       }
     },
   }
@@ -405,21 +413,30 @@ lsp_handle_readonly_request(srv: LspServer, payload: Utf8String) -> Utf8String {
   }
 }
 
-/// Processes a framed LSP stdio transcript purely, returning `(framed_output, clean_exit)`.
+/// Processes a framed LSP stdio transcript purely with optional W^X live-patch authorization.
 ///
 /// Mirrors `serve_lsp_io`.
 ///
 /// ## Params
 /// - [stream]: Concatenated `Content-Length` framed input messages.
 /// - [max_width]: Default reflow column width.
-/// - [mode]: Syntax mode.
+/// - [mode]: Active `SyntaxMode`.
 /// - [once]: Exit after the first frame when `true`.
+/// - [enable_live_patch]: Authorize `zed/livePatch` when `true`.
 ///
 /// ## Returns
 /// `(framed_responses, clean_exit)` pair.
-lsp_serve_transcript(stream: Utf8String, max_width: int, mode: SyntaxMode, once: bool) -> (Utf8String, bool) {
+lsp_serve_transcript_with_live_patch(
+  stream: Utf8String,
+  max_width: int,
+  mode: SyntaxMode,
+  once: bool,
+  enable_live_patch: bool,
+) -> (Utf8String, bool) {
+  init_raw = lsp_server_new(max_width, mode);
+  init_srv = if enable_live_patch then lsp_server_enable_live_patch(init_raw) else init_raw;
   st = loop {
-    initial .srv = lsp_server_new(max_width, mode);
+    initial .srv = init_srv;
     initial .off = 0;
     initial .out = "";
     initial .clean = true;
@@ -430,15 +447,13 @@ lsp_serve_transcript(stream: Utf8String, max_width: int, mode: SyntaxMode, once:
         done' = true;
       },
       #err(msg) -> {
-        resp = json_rpc_error(#rpcNull, -32700, msg);
-        out' = out ++ write_lsp_frame_str(resp);
+        out' = out ++ write_lsp_frame_str(json_rpc_error(#rpcNull, -32700, msg));
         clean' = false;
         done' = true;
       },
       #ok(frame) -> {
         (body, next_off) = frame;
-        res = lsp_handle_message(srv, body);
-        (srv2, opt_resp) = res;
+        (srv2, opt_resp) = lsp_handle_message(srv, body);
         srv' = srv2;
         off' = next_off;
         out' = match opt_resp { #none -> out, r -> out ++ write_lsp_frame_str(r) };
@@ -453,3 +468,20 @@ lsp_serve_transcript(stream: Utf8String, max_width: int, mode: SyntaxMode, once:
   };
   (st.out, st.clean)
 }
+
+/// Processes a framed LSP stdio transcript purely with `enable_live_patch: false`.
+///
+/// Mirrors `serve_lsp_io` with default live-patch disabled.
+///
+/// ## Params
+/// - [stream]: Concatenated `Content-Length` framed input messages.
+/// - [max_width]: Default reflow column width.
+/// - [mode]: Active `SyntaxMode`.
+/// - [once]: Exit after the first frame when `true`.
+///
+/// ## Returns
+/// `(framed_responses, clean_exit)` pair.
+lsp_serve_transcript(stream: Utf8String, max_width: int, mode: SyntaxMode, once: bool) -> (
+  Utf8String,
+  bool,
+) = lsp_serve_transcript_with_live_patch(stream, max_width, mode, once, false);

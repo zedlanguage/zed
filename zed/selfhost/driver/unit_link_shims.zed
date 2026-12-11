@@ -127,7 +127,7 @@ map_orig_to_out(runs: [AppliedRun], pos: int, is_end: bool) -> #none | #some(int
 /// ## Params
 /// - [rewritten]: Rewritten unit source text.
 /// - [runs]: Tracked [AppliedRun] array.
-/// - [sp]: Original [Span].
+/// - [sp]: Original `Span`.
 ///
 /// ## Returns
 /// Trimmed mapped slice or `#none`.

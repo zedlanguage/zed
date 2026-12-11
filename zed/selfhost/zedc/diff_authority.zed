@@ -1,0 +1,467 @@
+//! Authority-escalation diffing, declaration indexing, and `--dry-run` preview for `zedc diff`.
+//!
+//! Mirrors: crates/zedc/src/diff_commands.rs
+
+import diag.text_util.{diag_int_dec};
+
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+
+import span.types.{file_id_new};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.decl_item.{StructField};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.format.{format_expr, format_type};
+
+import syntax.format.text_util.{str_ends_with};
+
+import syntax.parser.{parse_module_with_mode};
+
+import zedc.core.json_writer.{
+  JsonWriter,
+  jw_begin_field_arr,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_str,
+  jw_str_val,
+};
+
+import zedc.core.text.{sort_strings, str_join};
+
+import zedc.diff_authority_scan.{
+  FnAuthorityFacts,
+  append_strings,
+  collect_fn_slots,
+  scan_expr_authority,
+  scan_stmt_authority,
+  sort_dedup_strings,
+  sorted_str_diff,
+};
+
+import zedc.doc_commands.{unwrap_annotated_id};
+
+/// Indexed canonical signature and body for one public top-level declaration.
+///
+/// ## Fields
+/// - [kind]: Declaration kind (`"fn"`, `"struct"`, `"type"`).
+/// - [sig]: Canonical signature string.
+/// - [body]: Canonical body string.
+struct DeclSigEntry { kind: Utf8String, sig: Utf8String, body: Utf8String }
+
+/// Authority-escalation diff comparing an old vs. new parsed module surface.
+///
+/// Mirrors `AuthorityDiffSummary`.
+///
+/// ## Fields
+/// - [capability_escalation]: `true` when any capability, effect, foreign, assume, or `#bug` widened.
+/// - [widened_capabilities]: Sorted capabilities present only in the revised module.
+/// - [narrowed_capabilities]: Sorted capabilities removed from the base module.
+/// - [widened_effects]: Sorted effect tags present only in the revised module.
+/// - [added_foreign]: Sorted `@foreign` annotations present only in the revised module.
+/// - [added_assume]: Sorted `@assume` annotations present only in the revised module.
+/// - [added_bug]: Sorted `#bug` markers present only in the revised module.
+struct AuthorityDiffSummary {
+  capability_escalation: bool,
+  widened_capabilities: [Utf8String],
+  narrowed_capabilities: [Utf8String],
+  widened_effects: [Utf8String],
+  added_foreign: [Utf8String],
+  added_assume: [Utf8String],
+  added_bug: [Utf8String],
+}
+
+/// Returns an empty [AuthorityDiffSummary] with no authority escalations.
+///
+/// Mirrors `AuthorityDiffSummary::default`.
+///
+/// ## Returns
+/// Default [AuthorityDiffSummary] with `capability_escalation: false`.
+authority_diff_summary_default() -> AuthorityDiffSummary = AuthorityDiffSummary(
+  capability_escalation: false,
+  widened_capabilities: [],
+  narrowed_capabilities: [],
+  widened_effects: [],
+  added_foreign: [],
+  added_assume: [],
+  added_bug: [],
+);
+
+/// One statically planned external effect step for `--dry-run` preview.
+///
+/// Mirrors `DryRunEffectStep`.
+///
+/// ## Fields
+/// - [seq]: Zero-based sequential step index.
+/// - [function]: Enclosing function or method name.
+/// - [capability]: Port capability label.
+/// - [writes_external]: `true` when the step writes externally.
+/// - [idempotent]: `true` when the enclosing function carries `@idempotentWrite`.
+struct DryRunEffectStep {
+  seq: int,
+  function: Utf8String,
+  capability: Utf8String,
+  writes_external: bool,
+  idempotent: bool,
+}
+
+/// Module-wide authority facts aggregated across all functions and methods.
+///
+/// ## Fields
+/// - [functions]: Per-function facts sorted by declaration start byte.
+/// - [capabilities]: Module-wide sorted unique capabilities.
+/// - [effects]: Module-wide sorted unique effects.
+/// - [foreign_calls]: Module-wide sorted unique `@foreign` annotations.
+/// - [assumptions]: Module-wide sorted unique `@assume` annotations.
+/// - [bug_markers]: Module-wide sorted unique `#bug` markers.
+struct ModuleAuthorityFacts {
+  functions: [FnAuthorityFacts],
+  capabilities: [Utf8String],
+  effects: [Utf8String],
+  foreign_calls: [Utf8String],
+  assumptions: [Utf8String],
+  bug_markers: [Utf8String],
+}
+
+/// Formats the parameter type list of a function declaration for signature comparison.
+local format_fn_param_types(ast: AstArena, it: StringInterner, params: [Param]) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < params.len;
+    t_str = match params[i] {
+      #outOfBounds -> "_",
+      p -> match p.ty { #none -> "_", tid -> format_type(ast, it, tid) },
+    };
+    acc' = acc.push(t_str);
+  }.acc;
+  str_join(parts, ",")
+}
+
+/// Formats typed fields of a struct declaration for signature comparison.
+local format_struct_fields_sig(ast: AstArena, it: StringInterner, fields: [StructField]) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < fields.len;
+    acc' = match fields[i] {
+      #outOfBounds -> acc,
+      #typed(tf) -> acc.push(interner_resolve_or_empty(it, tf.name) ++ ":" ++ format_type(ast, it, tf.ty)),
+      #import(_) -> acc,
+    };
+  }.acc;
+  str_join(parts, ",")
+}
+
+/// Indexes every public `fn`, `struct`, and `type` declaration in [source] into a sorted-key map.
+///
+/// Mirrors `index_canonical_decls`.
+///
+/// ## Params
+/// - [source]: Input `.zed` source.
+/// - [mode]: Active syntax mode (`SyntaxMode`).
+///
+/// ## Returns
+/// `#ok((sorted_names, decl_map))` or `#err(reason)`.
+index_canonical_decls_impl(source: Utf8String, mode: SyntaxMode) -> #ok(
+  ([Utf8String], Map(Utf8String, DeclSigEntry)),
+)
+  | #err(Utf8String) {
+  (it, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
+  if parsed.errors.len > 0 {
+    #err("failed to parse source for semantic diff (" ++ diag_int_dec(parsed.errors.len) ++ " error(s))")
+  } else {
+    st = loop i {
+      initial .names: [Utf8String] = [];
+      initial .tbl: Map(Utf8String, DeclSigEntry) = Map();
+      while i < parsed.top_decls.len;
+      raw = parsed.top_decls[i] else #outOfBounds -> -1;
+      id = unwrap_annotated_id(parsed.arena, raw);
+      entry = match arena_decl(parsed.arena, id) {
+        #function(f) -> if f.is_local { #none } else {
+          nm = interner_resolve_or_empty(it, f.name);
+          ps = format_fn_param_types(parsed.arena, it, f.params);
+          rs = match f.ret_ty { #none -> "()", t -> format_type(parsed.arena, it, t) };
+          bs = format_expr(parsed.arena, it, f.body);
+          (nm, DeclSigEntry(kind: "fn", sig: "(" ++ ps ++ ")->" ++ rs, body: bs))
+        },
+        #struct(s) -> if s.is_local { #none } else {
+          nm = interner_resolve_or_empty(it, s.name);
+          fs = format_struct_fields_sig(parsed.arena, it, s.fields);
+          (nm, DeclSigEntry(kind: "struct", sig: fs, body: fs))
+        },
+        #typeAlias(ta) -> if ta.is_local { #none } else {
+          nm = interner_resolve_or_empty(it, ta.name);
+          ts = format_type(parsed.arena, it, ta.ty);
+          (nm, DeclSigEntry(kind: "type", sig: ts, body: ts))
+        },
+        _ -> #none,
+      };
+      (names', tbl') = match entry {
+        #none -> (names, tbl),
+        pair -> {
+          (nm, rec) = pair;
+          next_names = if tbl.contains(nm) then names else names.push(nm);
+          (next_names, tbl.set(nm, rec))
+        },
+      };
+    };
+    #ok((sort_strings(st.names), st.tbl))
+  }
+}
+
+/// Extracts module-level and per-function authority facts from raw Zed [source].
+///
+/// ## Params
+/// - [source]: Input `.zed` source text.
+/// - [mode]: Active syntax polarity (`SyntaxMode`).
+///
+/// ## Returns
+/// `#ok(ModuleAuthorityFacts)` or `#err(reason)` on parse error.
+extract_module_authority(source: Utf8String, mode: SyntaxMode) -> #ok(ModuleAuthorityFacts)
+  | #err(Utf8String) {
+  (it, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
+  if parsed.errors.len > 0 { #err("failed to parse source for authority diff") } else {
+    slots = collect_fn_slots(parsed.arena, it, parsed.top_decls, source.byte_len);
+    (expr_caps, bugs_map) = scan_expr_authority(parsed.arena, it, source.byte_len, slots);
+    (caps_map, effs_map) = scan_stmt_authority(parsed.arena, it, source.byte_len, slots, expr_caps);
+    agg = loop i {
+      initial .fns: [FnAuthorityFacts] = [];
+      initial .all_caps: [Utf8String] = [];
+      initial .all_effs: [Utf8String] = [];
+      initial .all_for: [Utf8String] = [];
+      initial .all_asm: [Utf8String] = [];
+      initial .all_bug: [Utf8String] = [];
+      while i < slots.len;
+      (fns', all_caps', all_effs', all_for', all_asm', all_bug') = match slots[i] {
+        #outOfBounds -> (fns, all_caps, all_effs, all_for, all_asm, all_bug),
+        f -> {
+          fc = sort_dedup_strings(match caps_map.get(i) { #notFound -> [], xs -> xs });
+          raw_fe: [Utf8String] = match effs_map.get(i) { #notFound -> [], xs -> xs };
+          fe_ext = if f.idempotent_write && raw_fe.len > 0 { raw_fe.push("idempotentWrite") } else { raw_fe };
+          fe = sort_dedup_strings(fe_ext);
+          fb = sort_dedup_strings(match bugs_map.get(i) { #notFound -> [], xs -> xs });
+          nf = f with { capabilities = fc, effects = fe, bug_markers = fb };
+          (
+            fns.push(nf),
+            append_strings(all_caps, fc),
+            append_strings(all_effs, fe),
+            append_strings(all_for, nf.foreign_calls),
+            append_strings(all_asm, nf.assumptions),
+            append_strings(all_bug, fb),
+          )
+        },
+      };
+    };
+    #ok(
+      ModuleAuthorityFacts(
+        functions: agg.fns,
+        capabilities: sort_dedup_strings(agg.all_caps),
+        effects: sort_dedup_strings(agg.all_effs),
+        foreign_calls: sort_dedup_strings(agg.all_for),
+        assumptions: sort_dedup_strings(agg.all_asm),
+        bug_markers: sort_dedup_strings(agg.all_bug),
+      ),
+    )
+  }
+}
+
+/// Computes authority escalation between [old_facts] and [new_facts] in `O(N)` over sorted sets.
+///
+/// Mirrors `compute_authority_diff`.
+///
+/// ## Params
+/// - [old_facts]: Extracted base module authority facts.
+/// - [new_facts]: Extracted revised module authority facts.
+///
+/// ## Returns
+/// Computed [AuthorityDiffSummary].
+compute_authority_diff(
+  old_facts: ModuleAuthorityFacts,
+  new_facts: ModuleAuthorityFacts,
+) -> AuthorityDiffSummary {
+  widened_caps = sorted_str_diff(new_facts.capabilities, old_facts.capabilities);
+  narrowed_caps = sorted_str_diff(old_facts.capabilities, new_facts.capabilities);
+  widened_effs = sorted_str_diff(new_facts.effects, old_facts.effects);
+  added_for = sorted_str_diff(new_facts.foreign_calls, old_facts.foreign_calls);
+  added_asm = sorted_str_diff(new_facts.assumptions, old_facts.assumptions);
+  added_bug = sorted_str_diff(new_facts.bug_markers, old_facts.bug_markers);
+  esc = widened_caps.len > 0
+    || widened_effs.len > 0
+    || added_for.len > 0
+    || added_asm.len > 0
+    || added_bug.len > 0;
+  AuthorityDiffSummary(
+    capability_escalation: esc,
+    widened_capabilities: widened_caps,
+    narrowed_capabilities: narrowed_caps,
+    widened_effects: widened_effs,
+    added_foreign: added_for,
+    added_assume: added_asm,
+    added_bug:,
+  )
+}
+
+/// Builds a deterministic `--dry-run` external effect-plan preview from [mod_facts].
+///
+/// Mirrors `preview_dry_run_effects`.
+///
+/// ## Params
+/// - [mod_facts]: Extracted revised module authority facts.
+///
+/// ## Returns
+/// Ordered list of [DryRunEffectStep] entries.
+preview_dry_run_effects(mod_facts: ModuleAuthorityFacts) -> [DryRunEffectStep] {
+  loop i {
+    initial .steps: [DryRunEffectStep] = [];
+    while i < mod_facts.functions.len;
+    steps' = match mod_facts.functions[i] {
+      #outOfBounds -> steps,
+      f -> {
+        writes = loop k {
+          initial .found = false;
+          while k < f.effects.len && !found;
+          found' = match f.effects[k] { #outOfBounds -> false, e -> e == "writesExternal" };
+        }.found;
+        loop j {
+          initial .acc = steps;
+          while j < f.capabilities.len;
+          acc' = match f.capabilities[j] {
+            #outOfBounds -> acc,
+            cap -> acc.push(
+              DryRunEffectStep(
+                seq: acc.len,
+                function: f.name,
+                capability: cap,
+                writes_external: writes || str_ends_with(cap, ":push"),
+                idempotent: f.idempotent_write,
+              ),
+            ),
+          };
+        }.acc
+      },
+    };
+  }.steps
+}
+
+/// Computes authority diff and optional `--dry-run` effect preview directly from source texts.
+///
+/// ## Params
+/// - [old_src]: Base `.zed` source.
+/// - [new_src]: Revised `.zed` source.
+/// - [mode]: Active syntax mode (`SyntaxMode`).
+/// - [dry_run]: Whether to also populate the `--dry-run` effect plan.
+///
+/// ## Returns
+/// Pair `(AuthorityDiffSummary, [DryRunEffectStep])`.
+compute_authority_and_plan_sources(
+  old_src: Utf8String,
+  new_src: Utf8String,
+  mode: SyntaxMode,
+  dry_run: bool,
+) -> (AuthorityDiffSummary, [DryRunEffectStep]) {
+  old_res = extract_module_authority(old_src, mode);
+  new_res = extract_module_authority(new_src, mode);
+  auth = match (old_res, new_res) {
+    (#ok(o), #ok(n)) -> compute_authority_diff(o, n),
+    _ -> authority_diff_summary_default(),
+  };
+  plan = if !dry_run { [] } else { match new_res { #ok(n) -> preview_dry_run_effects(n), #err(_) -> [] } };
+  (auth, plan)
+}
+
+/// Appends plain-text `--dry-run` effect-plan lines onto [lines].
+///
+/// ## Params
+/// - [lines]: Accumulated output lines.
+/// - [effect_plan]: Planned [DryRunEffectStep] items.
+///
+/// ## Returns
+/// Extended line list.
+append_dry_run_plain_lines(lines: [Utf8String], effect_plan: [DryRunEffectStep]) -> [Utf8String] {
+  base_dry = lines.push("  dry-run effect plan: " ++ diag_int_dec(effect_plan.len) ++ " step(s)");
+  loop j {
+    initial .acc = base_dry;
+    while j < effect_plan.len;
+    acc' = match effect_plan[j] {
+      #outOfBounds -> acc,
+      s -> {
+        ws = if s.writes_external then "true" else "false";
+        is_id = if s.idempotent then "true" else "false";
+        acc.push(
+          "    #"
+            ++ diag_int_dec(s.seq)
+            ++ ": "
+            ++ s.function
+            ++ " -> "
+            ++ s.capability
+            ++ " (writes="
+            ++ ws
+            ++ ", idempotent="
+            ++ is_id
+            ++ ")",
+        )
+      },
+    };
+  }.acc
+}
+
+/// Writes a JSON string array field [field] containing [items] into [w].
+local write_str_arr(w: JsonWriter, field: Utf8String, items: [Utf8String]) -> JsonWriter {
+  w0 = jw_begin_field_arr(w, field);
+  w1 = loop i {
+    initial .cur = w0;
+    while i < items.len;
+    cur' = match items[i] { #outOfBounds -> cur, s -> jw_str_val(cur, s) };
+  }.cur;
+  jw_end_arr(w1)
+}
+
+/// Writes authority-escalation JSON fields from [authority] into [w].
+///
+/// ## Params
+/// - [w]: Open JSON object writer ([JsonWriter]).
+/// - [authority]: Computed [AuthorityDiffSummary].
+///
+/// ## Returns
+/// Updated [JsonWriter].
+write_authority_diff_json(w: JsonWriter, authority: AuthorityDiffSummary) -> JsonWriter {
+  w0 = jw_field_bool(w, "capability_escalation", authority.capability_escalation);
+  w1 = write_str_arr(w0, "widened_capabilities", authority.widened_capabilities);
+  w2 = write_str_arr(w1, "narrowed_capabilities", authority.narrowed_capabilities);
+  w3 = write_str_arr(w2, "widened_effects", authority.widened_effects);
+  w4 = write_str_arr(w3, "added_foreign", authority.added_foreign);
+  w5 = write_str_arr(w4, "added_assume", authority.added_assume);
+  write_str_arr(w5, "added_bug", authority.added_bug)
+}
+
+/// Writes the `"effect_plan"` JSON array for `--dry-run` into [w].
+///
+/// ## Params
+/// - [w]: Open JSON object writer ([JsonWriter]).
+/// - [effect_plan]: Planned [DryRunEffectStep] items.
+///
+/// ## Returns
+/// Updated [JsonWriter].
+write_effect_plan_json(w: JsonWriter, effect_plan: [DryRunEffectStep]) -> JsonWriter {
+  w0 = jw_begin_field_arr(w, "effect_plan");
+  w1 = loop j {
+    initial .cur = w0;
+    while j < effect_plan.len;
+    cur' = match effect_plan[j] {
+      #outOfBounds -> cur,
+      s -> {
+        e0 = jw_field_str(jw_field_int(jw_begin_obj(cur), "seq", s.seq), "function", s.function);
+        e1 = jw_field_str(e0, "capability", s.capability);
+        e2 = jw_field_bool(e1, "writes_external", s.writes_external);
+        jw_end_obj(jw_field_bool(e2, "idempotent", s.idempotent))
+      },
+    };
+  }.cur;
+  jw_end_arr(w1)
+}

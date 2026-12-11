@@ -1,0 +1,345 @@
+//! Verified closed-repair `patch_apply` RPC handler for `zedc mcp` backed by `diag.fix_plan`.
+//!
+//! Mirrors: crates/zedc/src/mcp_patch_rpc.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.fix_plan.{fix_plan_from_diagnostics};
+
+import diag.model.{DiagDoc, diag_error};
+
+import diag.render_json.{render_json_batch};
+
+import diag.repair.{
+  RepairOption,
+  RepairSafety,
+  TextEdit,
+  repair_apply,
+  repair_multi,
+  repair_safety_as_str,
+  repair_with_safety,
+};
+
+import diag.text_util.{diag_int_dec, str_trim};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{interner_new};
+
+import span.source.{source_map_new};
+
+import span.types.{byte_pos_new, file_id_new, span_new, span_synthetic};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.format.canon.{format_source_canonical_with_mode};
+
+import syntax.parser.{parse_module_with_mode};
+
+import zedc.core.json_writer.{
+  jw_begin_obj,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_raw,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+};
+
+import zedc.core.text.{str_to_ascii_lower};
+
+import zedc.mcp_patch_rpc_types.{
+  McpPatchSession,
+  PatchApplyOutcome,
+  PatchApplyRequest,
+  parse_patch_apply_request_json,
+};
+
+/// Creates an empty [McpPatchSession] (`McpPatchSession::new`).
+///
+/// ## Returns
+/// Fresh [McpPatchSession].
+mcp_patch_session_new() -> McpPatchSession = McpPatchSession(
+  dag_nodes: 0,
+  dag_edges: 0,
+  has_last_root: false,
+  revisions_applied: 0,
+);
+
+/// Computes the lowercase 64-char BLAKE3 hex digest of [source] matching `zed_driver::hash_source_hex`.
+///
+/// ## Params
+/// - [source]: Raw `.zed` source text.
+///
+/// ## Returns
+/// 64-character lowercase hex digest string.
+mcp_hash_source_hex(source: Utf8String) -> Utf8String {
+  hasher_new(#source).write_raw_bytes(source.bytes()).finish.to_hex
+}
+
+/// Loads `(label, source)` from inline `req.source` or virtual [files] (`load_patch_source`).
+local load_patch_source(req: PatchApplyRequest, files: Map(Utf8String, Utf8String)) -> #ok(
+  (Utf8String, Utf8String),
+)
+  | #err(Utf8String) = match req.source {
+  #none -> match req.file {
+    #none -> #err("patch_apply requires either `file` or `source`"),
+    path -> match files.get(path) {
+      #notFound -> #err("failed to read `" ++ path ++ "`"),
+      src -> #ok((path, src)),
+    },
+  },
+  src -> {
+    lbl = match req.file { #none -> "<mcp-patch>", p -> p };
+    #ok((lbl, src))
+  },
+};
+
+/// Selects explicit edits or an eligible closed repair from [before_diags] (`select_verified_repair`).
+local select_verified_repair(req: PatchApplyRequest, before_diags: [DiagDoc]) -> #ok(
+  (RepairOption, RepairSafety),
+)
+  | #err(Utf8String) {
+  if req.edits.len > 0 {
+    fid = file_id_new(0);
+    tedits = loop i {
+      initial .acc: [TextEdit] = [];
+      while i < req.edits.len;
+      acc' = match req.edits[i] {
+        #outOfBounds -> acc,
+        e -> acc.push(
+          TextEdit(
+            span: span_new(fid, byte_pos_new(e.start), byte_pos_new(e.end)),
+            replacement: e.replacement,
+          ),
+        ),
+      };
+    }.acc;
+    #ok((repair_with_safety(repair_multi("mcp patch_apply edit", tedits), req.max_safety), req.max_safety))
+  } else {
+    plan = fix_plan_from_diagnostics(before_diags, req.max_safety);
+    idx = match req.repair_index { #none -> 0, n -> n };
+    match plan.entries[idx] {
+      #outOfBounds -> #err(
+        "no eligible closed repair at index "
+          ++ diag_int_dec(idx)
+          ++ " under max_safety="
+          ++ repair_safety_as_str(req.max_safety)
+          ++ " (eligible="
+          ++ diag_int_dec(plan.entries.len)
+          ++ ", skipped="
+          ++ diag_int_dec(plan.skipped_repairs)
+          ++ ")",
+      ),
+      entry -> #ok((entry.repair, entry.repair.safety)),
+    }
+  }
+}
+
+/// Applies [repair] to [source] via `diag.repair.repair_apply` and canonically formats the result.
+local apply_and_format_repair(repair: RepairOption, source: Utf8String, mode: SyntaxMode) -> #ok(Utf8String)
+  | #err(Utf8String) {
+  fid = file_id_new(0);
+  raw_res = match repair_apply(repair, source, fid) {
+    #fileMismatch(_, _) -> #err("failed to apply verified edit(s): file mismatch"),
+    #invertedSpan(_) -> #err("failed to apply verified edit(s): inverted span"),
+    #outOfBounds(_, _) -> #err("failed to apply verified edit(s): span out of bounds"),
+    #invalidCharBoundary(_) -> #err("failed to apply verified edit(s): invalid UTF-8 boundary"),
+    #overlappingEdits(_, _) -> #err("failed to apply verified edit(s): overlapping edits"),
+    patched -> #ok(patched),
+  };
+  match raw_res {
+    #err(e) -> #err(e),
+    #ok(raw_patched) -> match format_source_canonical_with_mode(fid, raw_patched, mode) {
+      #parseFailed(_) -> #ok(raw_patched),
+      #reparseFailed(_) -> #ok(raw_patched),
+      #astMismatch(_) -> #ok(raw_patched),
+      #commentRelocated(_) -> #ok(raw_patched),
+      out -> #ok(out.formatted),
+    },
+  }
+}
+
+/// Renders post-patch syntax error diagnostics as an RFC-8259 JSON array.
+local render_post_patch_diags_json(label: Utf8String, patched: Utf8String, err_cnt: int) -> Utf8String {
+  if err_cnt == 0 { "[]" } else {
+    diags = loop i {
+      initial .acc: [DiagDoc] = [];
+      while i < err_cnt;
+      acc' = acc.push(diag_error("E_SYNTAX", span_synthetic(), "syntax error after patch_apply"));
+    }.acc;
+    sm = match source_map_new().add_file_raw(label, patched) {
+      #fileTooLarge(_, _) -> source_map_new(),
+      #tooManyFiles -> source_map_new(),
+      pair -> {
+        (m, _fid) = pair;
+        m
+      },
+    };
+    render_json_batch(diags, sm)
+  }
+}
+
+/// Validates post-patch parse errors, updates DAG counters, commits virtual [files], and builds outcome.
+local finalize_verified_patch(
+  sess: McpPatchSession,
+  req: PatchApplyRequest,
+  files: Map(Utf8String, Utf8String),
+  label: Utf8String,
+  old_hash: Utf8String,
+  before_errors: int,
+  edits_applied: int,
+  safety: RepairSafety,
+  patched: Utf8String,
+) -> #ok((McpPatchSession, PatchApplyOutcome, Map(Utf8String, Utf8String))) | #err(Utf8String) {
+  (_it1, p1) = parse_module_with_mode(file_id_new(0), patched, interner_new(), req.syntax_mode);
+  after_errors = p1.errors.len;
+  if !req.force && after_errors > 0 && (before_errors == 0 || after_errors >= before_errors) {
+    #err("patch_apply rejected fail-closed (" ++ diag_int_dec(after_errors) ++ " post-patch error(s))")
+  } else {
+    decl_cnt = p1.top_decls.len;
+    prev_edge = if sess.has_last_root then 1 else 0;
+    next_nodes = sess.dag_nodes + 1 + decl_cnt;
+    next_edges = sess.dag_edges + prev_edge + decl_cnt;
+    s2 = McpPatchSession(
+      dag_nodes: next_nodes,
+      dag_edges: next_edges,
+      has_last_root: true,
+      revisions_applied: sess.revisions_applied + 1,
+    );
+    (written, next_files) = if !req.dry_run {
+      match req.file { #none -> (false, files), path -> (true, files.set(path, patched)) }
+    } else { (false, files) };
+    out = PatchApplyOutcome(
+      applied: true,
+      written:,
+      dry_run: req.dry_run,
+      old_hash:,
+      new_hash: mcp_hash_source_hex(patched),
+      dag_nodes: next_nodes,
+      dag_edges: next_edges,
+      edits_applied:,
+      repair_safety: safety,
+      before_errors:,
+      after_errors:,
+      after_warnings: 0,
+      diagnostics_json: render_post_patch_diags_json(label, patched, after_errors),
+      source: patched,
+    );
+    #ok((s2, out, next_files))
+  }
+}
+
+/// Verifies and applies a closed compiler repair or explicit span edit set against [sess] and [files].
+///
+/// Mirrors `McpPatchSession::apply_verified_patch` fail-closed semantics 1-to-1.
+///
+/// ## Params
+/// - [sess]: Active [McpPatchSession].
+/// - [req]: Structured [PatchApplyRequest].
+/// - [files]: Virtual in-memory file contents map.
+/// - [before_diags]: Optional precomputed `DiagDoc` batch supplying closed repairs.
+///
+/// ## Returns
+/// `#ok((next_session, outcome, next_files))` or `#err(reason)`.
+apply_verified_patch(
+  sess: McpPatchSession,
+  req: PatchApplyRequest,
+  files: Map(Utf8String, Utf8String),
+  before_diags: [DiagDoc],
+) -> #ok((McpPatchSession, PatchApplyOutcome, Map(Utf8String, Utf8String))) | #err(Utf8String) {
+  match load_patch_source(req, files) {
+    #err(e) -> #err(e),
+    #ok(src_pair) -> {
+      (label, source) = src_pair;
+      old_hash = mcp_hash_source_hex(source);
+      hash_err = match req.expect_hash {
+        #none -> #none,
+        exp -> {
+          norm = str_to_ascii_lower(str_trim(exp));
+          if norm != old_hash {
+            "stale buffer hash for `" ++ label ++ "`: expected " ++ norm ++ ", actual " ++ old_hash
+          } else { #none }
+        },
+      };
+      match hash_err {
+        #none -> {
+          (_it0, p0) = parse_module_with_mode(file_id_new(0), source, interner_new(), req.syntax_mode);
+          before_errors = p0.errors.len + before_diags.len;
+          match select_verified_repair(req, before_diags) {
+            #err(e) -> #err(e),
+            #ok(rs) -> {
+              (repair, safety) = rs;
+              match apply_and_format_repair(repair, source, req.syntax_mode) {
+                #err(e) -> #err(e),
+                #ok(patched) -> finalize_verified_patch(
+                  sess,
+                  req,
+                  files,
+                  label,
+                  old_hash,
+                  before_errors,
+                  repair.edits.len,
+                  safety,
+                  patched,
+                ),
+              }
+            },
+          }
+        },
+        msg -> #err(msg),
+      }
+    },
+  }
+}
+
+/// Renders [out] as deterministic RFC-8259 JSON (`schema = "zedc.mcp.patch_apply.v1"`).
+///
+/// Mirrors `mcp_patch_rpc::render_patch_apply_json` byte-for-byte.
+///
+/// ## Params
+/// - [out]: Verified [PatchApplyOutcome].
+///
+/// ## Returns
+/// Deterministic JSON string.
+render_patch_apply_json(out: PatchApplyOutcome) -> Utf8String {
+  w0a = jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.mcp.patch_apply.v1");
+  w0 = jw_field_bool(w0a, "applied", out.applied);
+  w1 = jw_field_bool(jw_field_bool(w0, "written", out.written), "dry_run", out.dry_run);
+  w2 = jw_field_str(jw_field_str(w1, "old_hash", out.old_hash), "new_hash", out.new_hash);
+  w3 = jw_field_int(jw_field_int(w2, "dag_nodes", out.dag_nodes), "dag_edges", out.dag_edges);
+  w4a = jw_field_int(w3, "edits_applied", out.edits_applied);
+  w4 = jw_field_str(w4a, "repair_safety", repair_safety_as_str(out.repair_safety));
+  w5 = jw_field_int(jw_field_int(w4, "before_errors", out.before_errors), "after_errors", out.after_errors);
+  w6a = jw_field_int(w5, "after_warnings", out.after_warnings);
+  w6 = jw_field_raw(w6a, "diagnostics", out.diagnostics_json);
+  jw_finish(jw_end_obj(jw_field_str(w6, "source", out.source)))
+}
+
+/// Parses a JSON-RPC `tools/call` payload targeting `patch_apply`, executes it against [sess] and [files],
+/// and returns its RFC-8259 JSON payload.
+///
+/// Mirrors `mcp_patch_rpc::handle_mcp_patch_apply` 1-to-1.
+///
+/// ## Params
+/// - [req_json]: Raw JSON-RPC request text.
+/// - [sess]: Active [McpPatchSession].
+/// - [files]: Virtual file contents map.
+///
+/// ## Returns
+/// `#ok((next_session, json_payload, next_files))` or `#err(reason)`.
+handle_mcp_patch_apply(
+  req_json: Utf8String,
+  sess: McpPatchSession,
+  files: Map(Utf8String, Utf8String),
+) -> #ok((McpPatchSession, Utf8String, Map(Utf8String, Utf8String))) | #err(Utf8String) {
+  match parse_patch_apply_request_json(req_json) {
+    #err(e) -> #err(e),
+    #ok(req) -> match apply_verified_patch(sess, req, files, []) {
+      #err(e) -> #err(e),
+      #ok(tr) -> {
+        (s2, outcome, f2) = tr;
+        #ok((s2, render_patch_apply_json(outcome), f2))
+      },
+    },
+  }
+}

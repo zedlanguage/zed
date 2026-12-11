@@ -2,27 +2,43 @@
 //!
 //! Mirrors: crates/zed-driver/src/replay_host.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
+import driver.pipeline.{ReplayOutput, RunOutput};
+
 import driver.s2_core.text.{bytes_list_eq};
 
-import driver.s2_core.types.{PortCaps};
+import driver.s2_core.types.{DriverError, PortCaps};
 
 import resolve.deps.text.{int_to_str};
+
+import zir.arr.{get_int};
 
 /// One recorded runtime port interaction event inside a deterministic replay stream.
 ///
 /// ## Variants
 /// - [#reStdinLine(Utf8String | #none)]: Observed line (or EOF) read from `stdin`.
-/// - [#reStdout([int])]: Bytes written to `stdout`.
-/// - [#reStderr([int])]: Bytes written to `stderr`.
-/// - [#reFileRead(Utf8String, [int])]: `(path, payload)` read from a file.
-/// - [#reFileWrite(Utf8String, [int])]: `(path, payload)` written to a file.
+/// - [#reStdout(`int`)]: Bytes written to `stdout`.
+/// - [#reStderr(`int`)]: Bytes written to `stderr`.
+/// - [#reFileRead(Utf8String, `int`)]: `(path, payload)` read from a file.
+/// - [#reFileWrite(Utf8String, `int`)]: `(path, payload)` written to a file.
 /// - [#reClock(int, int)]: `(wall_ns, monotonic_ns)` clock reading.
+/// - `#reStdinBytes([int])`: Bounded raw bytes read from `stdin`.
+/// - `#reFileExists(Utf8String, bool)`: `(path, exists)` query result.
+/// - `#reFileList(Utf8String, [Utf8String])`: `(path, entries)` directory listing.
+/// - `#reLogWrite(Utf8String)`: Structured log write message.
+/// - `#reNetOp(Utf8String, int, [int])`: `(op_name, handle_or_status, payload)` network port call.
+/// - `#reProcRun(Utf8String, [Utf8String], int, [int], [int])`: `(exe, args, code, stdout, stderr)`.
 type RecordedPortEvent = #reStdinLine(Utf8String | #none)
   | #reStdout([int])
   | #reStderr([int])
   | #reFileRead(Utf8String, [int])
   | #reFileWrite(Utf8String, [int])
-  | #reClock(int, int);
+  | #reClock(int, int)
+  | #reStdinBytes([int])
+  | #reFileExists(Utf8String, bool)
+  | #reFileList(Utf8String, [Utf8String])
+  | #reLogWrite(Utf8String)
+  | #reNetOp(Utf8String, int, [int])
+  | #reProcRun(Utf8String, [Utf8String], int, [int], [int]);
 
 /// Captured outcome emitted when a replay host finishes executing (`ReplayVerdict`).
 ///
@@ -79,6 +95,16 @@ port_recorder_push(rec: PortRecorderState, ev: RecordedPortEvent) -> #ok(PortRec
   #reClock(_, mono) -> if rec.caps.clock {
     #ok(rec with { events = rec.events.push(ev), monotonic_ns = mono })
   } else { #err("clock denied") },
+  #reStdinBytes(_) -> if rec.caps.stdin { #ok(rec with { events = rec.events.push(ev) }) } else {
+    #err("stdin denied")
+  },
+  #reFileExists(_, _) -> #ok(rec with { events = rec.events.push(ev) }),
+  #reFileList(_, _) -> #ok(rec with { events = rec.events.push(ev) }),
+  #reLogWrite(_) -> if rec.caps.log { #ok(rec with { events = rec.events.push(ev) }) } else {
+    #err("log denied")
+  },
+  #reNetOp(_, _, _) -> #ok(rec with { events = rec.events.push(ev) }),
+  #reProcRun(_, _, _, _, _) -> #ok(rec with { events = rec.events.push(ev) }),
 };
 
 /// Pure offline replay verifier state mirroring `DroppingReplayer`.
@@ -122,6 +148,13 @@ local record_first_err(
   err_msg: Utf8String,
 ) -> PortReplayerState = match st.first_error { #none -> st with { first_error = err_msg }, _ -> st };
 
+/// Appends all bytes from [src] onto [dst] in amortized `O(src.len)` time.
+local push_all_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(get_int(src, i, 0));
+}.out;
+
 /// Verifies one `stdout_write` call against the next event in [st].
 ///
 /// ## Params
@@ -133,7 +166,7 @@ local record_first_err(
 port_replayer_stdout(st: PortReplayerState, bytes: [int]) -> PortReplayerState = match st.events[st.cursor] {
   #outOfBounds -> record_first_err(st, "replay EOF at stdout event " ++ int_to_str(st.cursor)),
   #reStdout(exp) -> if bytes_list_eq(exp, bytes) {
-    st with { cursor = st.cursor + 1, stdout = st.stdout.concat(bytes) }
+    st with { cursor = st.cursor + 1, stdout = push_all_bytes(st.stdout, bytes) }
   } else { record_first_err(st, "stdout byte mismatch at cursor " ++ int_to_str(st.cursor)) },
   _ -> record_first_err(st, "expected stdout event at cursor " ++ int_to_str(st.cursor)),
 };
@@ -149,9 +182,62 @@ port_replayer_stdout(st: PortReplayerState, bytes: [int]) -> PortReplayerState =
 port_replayer_stderr(st: PortReplayerState, bytes: [int]) -> PortReplayerState = match st.events[st.cursor] {
   #outOfBounds -> record_first_err(st, "replay EOF at stderr event " ++ int_to_str(st.cursor)),
   #reStderr(exp) -> if bytes_list_eq(exp, bytes) {
-    st with { cursor = st.cursor + 1, stderr = st.stderr.concat(bytes) }
+    st with { cursor = st.cursor + 1, stderr = push_all_bytes(st.stderr, bytes) }
   } else { record_first_err(st, "stderr byte mismatch at cursor " ++ int_to_str(st.cursor)) },
   _ -> record_first_err(st, "expected stderr event at cursor " ++ int_to_str(st.cursor)),
+};
+
+/// Verifies one `stdin_read_bytes_bounded` call against the next event in [st].
+///
+/// ## Params
+/// - [st]: Current replayer state.
+///
+/// ## Returns
+/// `(updated_state, [int] | #none)`.
+port_replayer_stdin_bytes(st: PortReplayerState) -> (
+  PortReplayerState,
+  [int] | #none,
+) = match st.events[st.cursor] {
+  #outOfBounds -> (record_first_err(st, "replay EOF at stdin_bytes event " ++ int_to_str(st.cursor)), #none),
+  #reStdinBytes(bs) -> (st with { cursor = st.cursor + 1 }, bs),
+  _ -> (record_first_err(st, "expected stdin_bytes event at cursor " ++ int_to_str(st.cursor)), #none),
+};
+
+/// Verifies one `log_write` call against the next event in [st].
+///
+/// ## Params
+/// - [st]: Current replayer state.
+/// - [msg]: Observed log message.
+///
+/// ## Returns
+/// Updated [PortReplayerState].
+port_replayer_log_write(st: PortReplayerState, msg: Utf8String) -> PortReplayerState {
+  match st.events[st.cursor] {
+    #outOfBounds -> record_first_err(st, "replay EOF at log_write event " ++ int_to_str(st.cursor)),
+    #reLogWrite(exp) -> if exp == msg { st with { cursor = st.cursor + 1 } } else {
+      record_first_err(st, "log_write mismatch at cursor " ++ int_to_str(st.cursor))
+    },
+    _ -> record_first_err(st, "expected log_write event at cursor " ++ int_to_str(st.cursor)),
+  }
+}
+
+/// Verifies one `file_exists` call against the next event in [st].
+///
+/// ## Params
+/// - [st]: Current replayer state.
+/// - [path]: Queried file path.
+///
+/// ## Returns
+/// `(updated_state, bool | #none)`.
+port_replayer_file_exists(st: PortReplayerState, path: Utf8String) -> (
+  PortReplayerState,
+  bool | #none,
+) = match st.events[st.cursor] {
+  #outOfBounds -> (record_first_err(st, "replay EOF at file_exists event " ++ int_to_str(st.cursor)), #none),
+  #reFileExists(exp_path, found) -> if exp_path == path { (st with { cursor = st.cursor + 1 }, found) } else {
+    (record_first_err(st, "file_exists path mismatch at cursor " ++ int_to_str(st.cursor)), #none)
+  },
+  _ -> (record_first_err(st, "expected file_exists event at cursor " ++ int_to_str(st.cursor)), #none),
 };
 
 /// Verifies one `clock_now` call against the next event in [st].
@@ -186,3 +272,111 @@ port_replayer_finish(st: PortReplayerState) -> ReplayVerdict {
   };
   ReplayVerdict(error: err, stdout: st.stdout, stderr: st.stderr, events_consumed: st.cursor)
 }
+
+/// Joins [run] with a finalized [ReplayVerdict], failing closed on any replay mismatch.
+///
+/// Mirrors `replay_host::finish_replay`.
+///
+/// ## Params
+/// - [run]: Completed `RunOutput`.
+/// - [verdict]: Final [ReplayVerdict].
+///
+/// ## Returns
+/// `#ok(ReplayOutput)` or `#err(DriverError)`.
+finish_replay(run: RunOutput, verdict: ReplayVerdict) -> #ok(ReplayOutput) | #err(DriverError) {
+  match verdict.error {
+    #none -> #ok(
+      ReplayOutput(
+        run:,
+        stdout: verdict.stdout,
+        stderr: verdict.stderr,
+        events_verified: verdict.events_consumed,
+      ),
+    ),
+    msg -> #err(#errPort(msg)),
+  }
+}
+
+/// Pure-Zed model of `CapturingPortHost` capturing `stdout`/`stderr` while treating `stdin` as empty.
+///
+/// Mirrors `replay_host::CapturingPortHost`.
+///
+/// ## Fields
+/// - [caps]: Active `PortCaps`.
+/// - [stdout]: Captured `stdout` bytes.
+/// - [stderr]: Captured `stderr` bytes.
+struct CapturingPortHostState { caps: PortCaps, stdout: [int], stderr: [int] }
+
+/// Creates an empty [CapturingPortHostState] enforcing [caps].
+///
+/// ## Params
+/// - [caps]: Granted `PortCaps`.
+///
+/// ## Returns
+/// Fresh [CapturingPortHostState].
+capturing_port_host_new(caps: PortCaps) -> CapturingPortHostState = CapturingPortHostState(
+  caps:,
+  stdout: [],
+  stderr: [],
+);
+
+/// Handles `stdin_read_line` / `stdin_read_line_bounded` on [st], returning `#ok(#none)` when permitted.
+///
+/// ## Params
+/// - [st]: Capturing host state.
+///
+/// ## Returns
+/// `#ok(#none)` if `stdin` granted, or `#err("stdin denied")`.
+capturing_port_host_stdin_line(st: CapturingPortHostState) -> #ok(Utf8String | #none) | #err(Utf8String) {
+  if st.caps.stdin then #ok(#none) else #err("stdin denied")
+}
+
+/// Handles `stdin_read_bytes_bounded` on [st], returning empty bytes when permitted.
+///
+/// ## Params
+/// - [st]: Capturing host state.
+///
+/// ## Returns
+/// `#ok([])` if `stdin` granted, or `#err("stdin denied")`.
+capturing_port_host_stdin_bytes(st: CapturingPortHostState) -> #ok([int]) | #err(Utf8String) {
+  if st.caps.stdin then #ok([]) else #err("stdin denied")
+}
+
+/// Appends [bytes] to captured `stdout` on [st] after checking `caps.stdout`.
+///
+/// ## Params
+/// - [st]: Capturing host state.
+/// - [bytes]: Output bytes.
+///
+/// ## Returns
+/// `#ok(CapturingPortHostState)` or `#err("stdout denied")`.
+capturing_port_host_stdout(st: CapturingPortHostState, bytes: [int]) -> #ok(CapturingPortHostState)
+  | #err(Utf8String) {
+  if st.caps.stdout { #ok(st with { stdout = push_all_bytes(st.stdout, bytes) }) } else {
+    #err("stdout denied")
+  }
+}
+
+/// Appends [bytes] to captured `stderr` on [st] after checking `caps.stderr`.
+///
+/// ## Params
+/// - [st]: Capturing host state.
+/// - [bytes]: Error output bytes.
+///
+/// ## Returns
+/// `#ok(CapturingPortHostState)` or `#err("stderr denied")`.
+capturing_port_host_stderr(st: CapturingPortHostState, bytes: [int]) -> #ok(CapturingPortHostState)
+  | #err(Utf8String) {
+  if st.caps.stderr { #ok(st with { stderr = push_all_bytes(st.stderr, bytes) }) } else {
+    #err("stderr denied")
+  }
+}
+
+/// Returns the captured `(stdout, stderr)` byte buffers from [st].
+///
+/// ## Params
+/// - [st]: Final capturing host state.
+///
+/// ## Returns
+/// `(stdout, stderr)` tuple.
+capturing_port_host_finish(st: CapturingPortHostState) -> ([int], [int]) = (st.stdout, st.stderr);

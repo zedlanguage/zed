@@ -1,0 +1,436 @@
+//! Time-travel `Replay` / `Continue` checkpoint resume and debug-only `--debug-nan-origin` numerical
+//! provenance session (`R9-01b/live-debug`, `design/06-01 §§1.4, 1.6`).
+//!
+//! Mirrors: crates/zed-driver/src/live_debug.rs
+
+import driver.agent_json.{hash_source};
+
+import driver.live_debug.checkpoints.{
+  LiveDebugTimeline,
+  ReplayContinueMode,
+  ReplayContinueReport,
+  build_checkpoints,
+  digest_prefix_u64,
+  replay_continue_render_json,
+  timeline_find_checkpoint_by_epoch,
+};
+
+import driver.live_debug.nan_origin.{
+  NanOriginConfig,
+  NanOriginReport,
+  NanTraceError,
+  float_class_as_str,
+  float_class_classify,
+  nan_origin_config_disabled,
+  nan_origin_config_enabled,
+  nan_origin_fast_bypass,
+  nan_origin_render_json,
+  nan_origin_render_plain,
+  nan_origin_report_disabled,
+};
+
+import driver.live_debug.nan_trace.{inspect_nan_origin_zir};
+
+import driver.pipeline.{check_zero_leaks};
+
+import driver.port_replay.{
+  ContinueTier,
+  ReplayBoundaryMode,
+  WaveBatch,
+  classify_continue_tier,
+  record_waves,
+  replay_waves,
+};
+
+import driver.port_replay.exec.{MockHostState, ReplayWaveStamp, mock_host_new};
+
+import driver.s2_core.types.{DriverError, PortCaps, driver_error_display, port_caps_deny_all};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, interner_new};
+
+import span.source.{SourceMap, source_map_new};
+
+import span.types.{file_id_new};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.error.{syntax_error_display};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.parser.{parse_module_with_mode};
+
+import zir.ir.{ZirModule};
+
+/// Configuration for [LiveDebugSession].
+///
+/// Mirrors `live_debug::LiveDebugConfig`.
+///
+/// ## Fields
+/// - [nan_origin]: Debug-only `--debug-nan-origin` configuration (disabled by default = zero overhead).
+/// - [syntax_mode]: Active surface syntax mode (`#legacy` or `#dotAssign`).
+/// - [port_caps]: Capability ceiling enforced during recorded and continued port runs.
+struct LiveDebugConfig { nan_origin: NanOriginConfig, syntax_mode: SyntaxMode, port_caps: PortCaps }
+
+/// Returns the default [LiveDebugConfig] (`nan_origin` disabled, `#legacy` syntax, stdio port caps).
+///
+/// Mirrors `Default for LiveDebugConfig`.
+///
+/// ## Returns
+/// Default [LiveDebugConfig].
+live_debug_config_default() -> LiveDebugConfig = LiveDebugConfig(
+  nan_origin: nan_origin_config_disabled(),
+  syntax_mode: #legacy,
+  port_caps: port_caps_deny_all() with { stdin = true, stdout = true, stderr = true },
+);
+
+/// Fail-closed errors returned by [LiveDebugSession] and `--debug-nan-origin`.
+///
+/// Mirrors `live_debug::LiveDebugError`.
+///
+/// ## Variants
+/// - `#ldCompileFailed`: Source unit failed front-end parsing, resolution, or type checking.
+/// - `#ldMissingZir`: Compiled unit lacked elaborated ZIR.
+/// - `#ldMissingEntry`: Compiled unit lacked a runnable `main` entry function.
+/// - `#ldTraceBudgetExceeded`: Debug-only numerical trace exceeded configured step budget.
+/// - `#ldEmptyTimeline`: Session has no recorded timeline yet.
+/// - `#ldUnknownCheckpoint`: Requested checkpoint index or wave epoch is out of bounds.
+/// - `#ldMigrationRejected`: Atomic `Continue` state migration failed or was missing.
+/// - `#ldNonDeterministicReplay`: Replay log verification detected non-deterministic divergence.
+/// - `#ldDriver`: Underlying driver pipeline or port/replay error.
+type LiveDebugError = #ldCompileFailed(Utf8String)
+  | #ldMissingZir
+  | #ldMissingEntry
+  | #ldTraceBudgetExceeded(int)
+  | #ldEmptyTimeline
+  | #ldUnknownCheckpoint(int)
+  | #ldMigrationRejected(Utf8String)
+  | #ldNonDeterministicReplay(Utf8String)
+  | #ldDriver(DriverError);
+
+/// Pure compiled-unit payload supplied to [LiveDebugSession] in `PortCaps = []` self-host mode.
+///
+/// ## Fields
+/// - [file_name]: Display file name.
+/// - [source]: Raw Zed source text.
+/// - [zir]: Optional elaborated `ZirModule`.
+/// - [interner]: Synchronized `StringInterner`.
+/// - [sources]: Source map for 1-based diagnostic coordinates.
+/// - [run_canonical]: Canonical runtime output string.
+/// - [run_live_objects]: Observed teardown live heap objects (`0` required).
+struct LiveDebugUnit {
+  file_name: Utf8String,
+  source: Utf8String,
+  zir: #none | #some(ZirModule),
+  interner: StringInterner,
+  sources: SourceMap,
+  run_canonical: Utf8String,
+  run_live_objects: int,
+}
+
+/// Interactive live-debugging session combining time-travel `Replay`/`Continue` checkpoints and debug-only
+/// `--debug-nan-origin` numerical provenance.
+///
+/// Mirrors `live_debug::LiveDebugSession`.
+///
+/// ## Fields
+/// - [config]: Active [LiveDebugConfig].
+/// - [timeline]: Currently recorded [LiveDebugTimeline], if any.
+struct LiveDebugSession { config: LiveDebugConfig, timeline: #none | #some(LiveDebugTimeline) }
+
+/// Creates a new [LiveDebugSession] with [config].
+///
+/// Mirrors `LiveDebugSession::new`.
+///
+/// ## Params
+/// - [config]: Session [LiveDebugConfig].
+///
+/// ## Returns
+/// Empty [LiveDebugSession].
+live_debug_session_new(config: LiveDebugConfig) -> LiveDebugSession = LiveDebugSession(
+  config:,
+  timeline: #none,
+);
+
+/// Maps a [NanTraceError] into a [LiveDebugError].
+local map_nan_err(err: NanTraceError) -> LiveDebugError = match err {
+  #ntMissingZir -> #ldMissingZir,
+  #ntMissingEntry -> #ldMissingEntry,
+  #ntTraceBudgetExceeded(max_steps) -> #ldTraceBudgetExceeded(max_steps),
+};
+
+/// Runs `--debug-nan-origin` numerical provenance inspection on [unit] (`O(1)` zero-alloc when disabled).
+///
+/// Mirrors `live_debug::inspect_nan_origin_unit`.
+///
+/// ## Params
+/// - [unit]: Target [LiveDebugUnit].
+/// - [config]: Active [NanOriginConfig].
+///
+/// ## Returns
+/// `#ok(NanOriginReport)` or `#err(LiveDebugError)`.
+inspect_nan_origin_unit(unit: LiveDebugUnit, config: NanOriginConfig) -> #ok(NanOriginReport)
+  | #err(LiveDebugError) = match inspect_nan_origin_zir(unit.zir, unit.interner, unit.sources, config) {
+  #err(e) -> #err(map_nan_err(e)),
+  #ok(rep) -> #ok(rep),
+};
+
+/// Validates front-end lexing and parsing of [source] under [mode], failing closed on syntax errors.
+///
+/// ## Params
+/// - [source]: Raw Zed source text.
+/// - [mode]: Surface `SyntaxMode`.
+///
+/// ## Returns
+/// `#ok` or `#err(LiveDebugError)`.
+live_debug_check_source(source: Utf8String, mode: SyntaxMode) -> #ok | #err(LiveDebugError) {
+  (it1, lexed) = lex_recovering(file_id_new(0), source, interner_new());
+  if lexed.errors.len > 0 {
+    msg = match lexed.errors[0] { #outOfBounds -> "lexical error", err -> syntax_error_display(err) };
+    #err(#ldCompileFailed(msg))
+  } else {
+    (_, parsed) = parse_module_with_mode(file_id_new(0), source, it1, mode);
+    if parsed.errors.len > 0 {
+      msg = match parsed.errors[0] { #outOfBounds -> "parse error", err -> syntax_error_display(err) };
+      #err(#ldCompileFailed(msg))
+    } else { #ok }
+  }
+}
+
+/// Resolved resume plan pairing mode tag, wave boundary, compatibility tier, and target schema.
+local struct ResumePlan {
+  mode_tag: Utf8String,
+  boundary: ReplayBoundaryMode,
+  tier: ContinueTier | #none,
+  effective_schema: int,
+  replay_tier_arg: ContinueTier | #none,
+}
+
+/// Validates and resolves `Replay` vs `Continue` handoff semantics against [prev].
+local resolve_resume_plan(
+  prev: LiveDebugTimeline,
+  edited_digest: Digest,
+  mode: ReplayContinueMode,
+  waves: [WaveBatch],
+) -> #ok(ResumePlan) | #err(LiveDebugError) = match mode {
+  #rcReplay -> #ok(
+    ResumePlan(
+      mode_tag: "replay",
+      boundary: #rbmReplay,
+      tier: #none,
+      effective_schema: prev.schema_hash,
+      replay_tier_arg: #none,
+    ),
+  ),
+  #rcContinue(ckpt_wave, new_schema_hash, mig_ok) -> {
+    has_ge = loop i {
+      initial .ok = false;
+      while i < waves.len && !ok;
+      ok' = match waves[i] { #outOfBounds -> ok, w -> w.stamp.wave_epoch >= ckpt_wave };
+    }.ok;
+    has_ckpt = has_ge
+      || match timeline_find_checkpoint_by_epoch(prev, ckpt_wave) { #none -> false, #some(_) -> true };
+    if !has_ckpt { #err(#ldUnknownCheckpoint(ckpt_wave)) } else {
+      tier = classify_continue_tier(
+        digest_prefix_u64(prev.source_digest),
+        digest_prefix_u64(edited_digest),
+        prev.schema_hash,
+        new_schema_hash,
+      );
+      pass_res: #ok(ContinueTier | #none) | #err(LiveDebugError) = match tier {
+        #ctRequiresMigration -> match mig_ok {
+          #some(true) -> #ok(#ctRecomputeDownstream),
+          #some(false) -> #err(#ldMigrationRejected("user --migrate conversion returned failure atom")),
+          #none -> #err(#ldMigrationRejected("schema hash changed without --migrate conversion")),
+        },
+        other -> #ok(other),
+      };
+      match pass_res {
+        #err(e) -> #err(e),
+        #ok(pass_tier) -> #ok(
+          ResumePlan(
+            mode_tag: "continue",
+            boundary: #rbmContinue(#some(ckpt_wave)),
+            tier:,
+            effective_schema: new_schema_hash,
+            replay_tier_arg: pass_tier,
+          ),
+        ),
+      }
+    }
+  },
+};
+
+/// Validates [unit], records [waves] into a lossless timeline with dense `O(1)` checkpoints, and runs
+/// `--debug-nan-origin` when enabled.
+///
+/// Mirrors `LiveDebugSession::record_run`.
+///
+/// ## Params
+/// - [sess]: Active [LiveDebugSession].
+/// - [unit]: Compiled [LiveDebugUnit].
+/// - [schema_hash]: Active persisted state schema hash.
+/// - [waves]: Ordered wave batches.
+/// - [host]: Deterministic [MockHostState].
+///
+/// ## Returns
+/// `#ok((LiveDebugSession, LiveDebugTimeline))` or `#err(LiveDebugError)`.
+live_debug_record_run(
+  sess: LiveDebugSession,
+  unit: LiveDebugUnit,
+  schema_hash: int,
+  waves: [WaveBatch],
+  host: MockHostState,
+) -> #ok((LiveDebugSession, LiveDebugTimeline)) | #err(LiveDebugError) = match live_debug_check_source(
+  unit.source,
+  sess.config.syntax_mode,
+) {
+  #err(e) -> #err(e),
+  #ok -> match check_zero_leaks(unit.run_live_objects) {
+    #err(de) -> #err(#ldDriver(de)),
+    #ok(_) -> match inspect_nan_origin_unit(unit, sess.config.nan_origin) {
+      #err(e) -> #err(e),
+      #ok(nan_report) -> match record_waves(host, waves) {
+        #err(de) -> #err(#ldDriver(de)),
+        #ok(rec3) -> {
+          (_, recorded_log, recorded_outcomes) = rec3;
+          source_digest = hash_source(unit.source);
+          checkpoints = build_checkpoints(source_digest, schema_hash, waves, recorded_outcomes);
+          tl = LiveDebugTimeline(
+            source: unit.source,
+            source_digest:,
+            schema_hash:,
+            run_canonical: unit.run_canonical,
+            recorded_log:,
+            checkpoints:,
+            recorded_outcomes:,
+            nan_report:,
+          );
+          #ok((sess with { timeline = #some(tl) }, tl))
+        },
+      },
+    },
+  },
+};
+
+/// Applies an edited program under `Replay` or `Continue` semantics atomically, preserving the prior
+/// [LiveDebugTimeline] untouched on any failure.
+///
+/// Mirrors `LiveDebugSession::apply_live_edit_and_resume`.
+///
+/// ## Params
+/// - [sess]: Active [LiveDebugSession].
+/// - [unit]: Edited [LiveDebugUnit].
+/// - [mode]: Target [ReplayContinueMode].
+/// - [waves]: Wave batches to replay/continue.
+/// - [live_host]: Optional live [MockHostState] for post-checkpoint waves.
+///
+/// ## Returns
+/// `#ok((LiveDebugSession, ReplayContinueReport))` or `#err(LiveDebugError)`.
+live_debug_apply_edit_and_resume(
+  sess: LiveDebugSession,
+  unit: LiveDebugUnit,
+  mode: ReplayContinueMode,
+  waves: [WaveBatch],
+  live_host: #none | #some(MockHostState),
+) -> #ok((LiveDebugSession, ReplayContinueReport)) | #err(LiveDebugError) = match sess.timeline {
+  #none -> #err(#ldEmptyTimeline),
+  #some(prev) -> match live_debug_check_source(unit.source, sess.config.syntax_mode) {
+    #err(e) -> #err(e),
+    #ok -> match check_zero_leaks(unit.run_live_objects) {
+      #err(de) -> #err(#ldDriver(de)),
+      #ok(_) -> {
+        edited_digest = hash_source(unit.source);
+        match resolve_resume_plan(prev, edited_digest, mode, waves) {
+          #err(e) -> #err(e),
+          #ok(plan) -> match replay_waves(
+            prev.recorded_log,
+            waves,
+            plan.boundary,
+            live_host,
+            plan.replay_tier_arg,
+          ) {
+            #err(de) -> #err(#ldNonDeterministicReplay(driver_error_display(de))),
+            #ok(replay_report) -> match inspect_nan_origin_unit(unit, sess.config.nan_origin) {
+              #err(e) -> #err(e),
+              #ok(nan_report) -> {
+                next_ckpts = build_checkpoints(
+                  edited_digest,
+                  plan.effective_schema,
+                  waves,
+                  replay_report.outcomes,
+                );
+                next_tl = prev with {
+                  source = unit.source,
+                  source_digest = edited_digest,
+                  schema_hash = plan.effective_schema,
+                  run_canonical = unit.run_canonical,
+                  checkpoints = next_ckpts,
+                  recorded_outcomes = replay_report.outcomes,
+                  nan_report = nan_report,
+                };
+                rep = ReplayContinueReport(
+                  mode_tag: plan.mode_tag,
+                  continue_tier: plan.tier,
+                  waves_replayed: replay_report.waves_replayed,
+                  live_waves_continued: replay_report.live_waves_continued,
+                  prior_outputs_suppressed: replay_report.waves_replayed,
+                  edited_run_canonical: unit.run_canonical,
+                  edited_live_objects: unit.run_live_objects,
+                  nan_report:,
+                  replay_report:,
+                );
+                #ok((sess with { timeline = #some(next_tl) }, rep))
+              },
+            },
+          },
+        }
+      },
+    },
+  },
+};
+
+/// Runs a compact self-check exercising `nan_origin`, `nan_trace`, checkpoints, and `Replay`/`Continue`.
+///
+/// ## Returns
+/// `1` when all checks succeed, `0` otherwise.
+live_debug_self_check() -> int {
+  cfg = live_debug_config_default() with { syntax_mode = #dotAssign };
+  bypass_ok = nan_origin_fast_bypass(nan_origin_config_disabled(), 100)
+    && !nan_origin_fast_bypass(nan_origin_config_enabled(), 100);
+  cls_ok = float_class_as_str(float_class_classify(0.0 / 0.0)) == "nan"
+    && float_class_as_str(float_class_classify(1.0 / 0.0)) == "inf"
+    && float_class_as_str(float_class_classify(0.0)) == "zero";
+  dis = nan_origin_report_disabled();
+  fmt_ok = nan_origin_render_plain(dis, "t").byte_len == 0 && nan_origin_render_json(dis).byte_len > 0;
+  u = LiveDebugUnit(
+    file_name: "m.zed",
+    source: "main() -> int = 1;\n",
+    zir: #none,
+    interner: interner_new(),
+    sources: source_map_new(),
+    run_canonical: "int:1",
+    run_live_objects: 0,
+  );
+  w0 = WaveBatch(stamp: ReplayWaveStamp(wave_epoch: 1, arrival_seq: 0), input_digest: 7, steps: []);
+  sess_ok = match live_debug_record_run(live_debug_session_new(cfg), u, 42, [w0], mock_host_new(0, 10, 1)) {
+    #err(_) -> false,
+    #ok(p) -> {
+      (s1, tl) = p;
+      ck_ok = match timeline_find_checkpoint_by_epoch(tl, 1) {
+        #some(c) -> c.wave_index == 0,
+        #none -> false,
+      };
+      match live_debug_apply_edit_and_resume(s1, u, #rcReplay, [w0], #none) {
+        #err(_) -> false,
+        #ok(r2) -> {
+          (_, rep) = r2;
+          ck_ok && rep.waves_replayed == 1 && replay_continue_render_json(rep).byte_len > 0
+        },
+      }
+    },
+  };
+  if bypass_ok && cls_ok && fmt_ok && sess_ok then 1 else 0
+}

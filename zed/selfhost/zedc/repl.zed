@@ -1,4 +1,5 @@
-//! Transactional interactive REPL CLI arguments, response renderers, and pure transcript loop (`zedc repl`).
+//! Transactional interactive REPL CLI arguments, response renderers, and pure multi-line transcript loop
+//! (`zedc repl`).
 //!
 //! Mirrors: crates/zedc/src/repl.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
@@ -13,6 +14,14 @@ import zedc.core.json_writer.{jw_begin_obj, jw_end_obj, jw_field_bool, jw_field_
 import zedc.core.text.{str_join, str_split_lines};
 
 import zedc.repl.session.{ReplQueryEntry, ReplReply, ReplSession, repl_session_new, repl_session_submit};
+
+import zedc.repl_multiline.{
+  MultiLineBuffer,
+  multi_line_buffer_flush_eof,
+  multi_line_buffer_is_pending,
+  multi_line_buffer_new,
+  multi_line_buffer_push_line,
+};
 
 /// CLI arguments for `zedc repl`.
 ///
@@ -32,6 +41,24 @@ struct ReplArgs { batch: bool, json: bool, dot_assign: bool, stack_limit: int }
 repl_args_default() -> ReplArgs {
   ReplArgs(batch: false, json: false, dot_assign: false, stack_limit: default_stack_limit())
 }
+
+/// Constructs non-interactive batch [ReplArgs] for scripted transcripts.
+///
+/// Mirrors `ReplArgs::scripted`.
+///
+/// ## Params
+/// - [dot_assign]: Parse using `#dotAssign`.
+/// - [json]: Emit one JSON object per response line.
+/// - [stack_limit]: Maximum recursion depth.
+///
+/// ## Returns
+/// Configured batch [ReplArgs] (`batch: true`).
+repl_args_scripted(dot_assign: bool, json: bool, stack_limit: int) -> ReplArgs = ReplArgs(
+  batch: true,
+  json:,
+  dot_assign:,
+  stack_limit:,
+);
 
 /// Formats one successful [ReplReply] as JSON (`{"ok":true,"result":...,"cached":...}`).
 ///
@@ -61,9 +88,33 @@ format_repl_error_json(msg: Utf8String) -> Utf8String {
   jw_finish(jw_end_obj(w0))
 }
 
-/// Executes a multi-line REPL transcript purely, returning `(final_session, stdout_text, prompt_count)`.
+/// Renders one REPL submission result according to `args.json`.
+local render_repl_step_out(
+  json: bool,
+  reply_res: #ok(ReplReply) | #err(Utf8String),
+) -> Utf8String = match reply_res {
+  #ok(rep) -> if json then format_repl_reply_json(rep) else rep.text,
+  #err(e) -> if json then format_repl_error_json(e) else "error: " ++ e,
+};
+
+/// Returns the interactive prompt string (`"... "` when pending, else `"zed> "`).
 ///
-/// Mirrors `repl::run_io` (`:q` / `:quit` stop cleanly, empty lines are skipped).
+/// Mirrors prompt selection in `repl::run_io`.
+///
+/// ## Params
+/// - [buf]: Active [MultiLineBuffer].
+///
+/// ## Returns
+/// Prompt prefix string.
+repl_prompt_label(buf: MultiLineBuffer) -> Utf8String = if multi_line_buffer_is_pending(
+  buf,
+) then "... " else "zed> ";
+
+/// Executes a multi-line REPL transcript purely using [MultiLineBuffer], returning
+/// `(final_session, stdout_text, prompt_count)`.
+///
+/// Mirrors `repl::run_io` (`:q` / `:quit` stop cleanly, incomplete delimiters accumulate across lines, empty
+/// lines are skipped, and trailing buffered input is flushed on EOF).
 ///
 /// ## Params
 /// - [args]: Parsed [ReplArgs].
@@ -87,27 +138,74 @@ repl_run_transcript(
   lines = str_split_lines(input);
   st = loop i {
     initial .sess = repl_session_new(mode, args.stack_limit);
+    initial .multi = multi_line_buffer_new();
     initial .out: [Utf8String] = [];
     initial .prompts = 0;
-    initial done = false;
+    initial .done = false;
     while i < lines.len && !done;
     if prompt {
       prompts' = prompts + 1;
     };
-    raw = str_trim(lines[i] else #outOfBounds -> "");
-    if raw == ":q" || raw == ":quit" {
-      done' = true;
-    } else if raw != "" {
-      res = repl_session_submit(sess, raw, files, check_fn, eval_fn);
-      (sess2, reply_res) = res;
-      sess' = sess2;
-      line_out = match reply_res {
-        #ok(rep) -> if args.json then format_repl_reply_json(rep) else rep.text,
-        #err(e) -> if args.json then format_repl_error_json(e) else "error: " ++ e,
-      };
-      out' = out.push(line_out);
+    raw_line = lines[i] else #outOfBounds -> "";
+    (m2, status) = multi_line_buffer_push_line(multi, raw_line);
+    multi' = m2;
+    (sess', out', done') = match status {
+      #incomplete -> (sess, out, done),
+      #complete(chunk) -> {
+        trimmed = str_trim(chunk);
+        if trimmed == ":q" || trimmed == ":quit" { (sess, out, true) } else if trimmed != "" {
+          (sess2, reply_res) = repl_session_submit(sess, trimmed, files, check_fn, eval_fn);
+          (sess2, out.push(render_repl_step_out(args.json, reply_res)), done)
+        } else { (sess, out, done) }
+      },
     };
   };
-  stdout_text = if st.out.len == 0 then "" else str_join(st.out, "\n") ++ "\n";
-  (st.sess, stdout_text, st.prompts)
+  (final_sess, final_out) = if st.done { (st.sess, st.out) } else {
+    (_m_end, eof_chunk) = multi_line_buffer_flush_eof(st.multi);
+    match eof_chunk {
+      #none -> (st.sess, st.out),
+      chunk -> {
+        trimmed = str_trim(chunk);
+        if trimmed == "" || trimmed == ":q" || trimmed == ":quit" { (st.sess, st.out) } else {
+          (s2, r2) = repl_session_submit(st.sess, trimmed, files, check_fn, eval_fn);
+          (s2, st.out.push(render_repl_step_out(args.json, r2)))
+        }
+      },
+    }
+  };
+  stdout_text = if final_out.len == 0 then "" else str_join(final_out, "\n") ++ "\n";
+  (final_sess, stdout_text, st.prompts)
+}
+
+/// Runs a scripted non-interactive REPL transcript using [repl_args_scripted].
+///
+/// ## Params
+/// - [dot_assign]: Parse using `#dotAssign`.
+/// - [json]: Emit one JSON object per response line.
+/// - [stack_limit]: Maximum recursion depth.
+/// - [input]: Scripted multi-line transcript.
+/// - [files]: Virtual file map for `:load`.
+/// - [check_fn]: Pure combined-source checker callback.
+/// - [eval_fn]: Pure expression evaluator callback.
+///
+/// ## Returns
+/// `(final_session, rendered_stdout)` pair.
+repl_run_script(
+  dot_assign: bool,
+  json: bool,
+  stack_limit: int,
+  input: Utf8String,
+  files: Map(Utf8String, Utf8String),
+  check_fn: Utf8String -> #ok(int) | #err(Utf8String),
+  eval_fn: (Utf8String, Utf8String) -> #ok(ReplQueryEntry) | #err(Utf8String),
+) -> (ReplSession, Utf8String) {
+  (sess, out, _prompts) = repl_run_transcript(
+    repl_args_scripted(dot_assign, json, stack_limit),
+    false,
+    input,
+    files,
+    check_fn,
+    eval_fn,
+  );
+  (sess, out)
 }

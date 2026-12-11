@@ -62,7 +62,7 @@ render_diagnostics(diags: [DiagDoc], sources: SourceMap, format: DiagFormat) -> 
 };
 
 /// Collects and canonically sorts all syntax, resolution, type-checking, and staging cycle diagnostics into
-/// one [DiagBag].
+/// one `DiagBag`.
 ///
 /// Mirrors `diag_bridge::collect_unit_diagnostics`.
 collect_unit_diagnostics(
@@ -86,7 +86,7 @@ local push_docs(bag: DiagBag, docs: [DiagDoc]) -> DiagBag = loop i {
   cur' = match docs[i] { #outOfBounds -> cur, d -> diag_bag_push(cur, d) };
 }.cur;
 
-/// Converts [SyntaxError]s into structured [DiagDoc]s preserving verified repairs.
+/// Converts `SyntaxError`s into structured `DiagDoc`s preserving verified repairs.
 ///
 /// Mirrors `diag_bridge::syntax_errors_to_docs`.
 syntax_errors_to_docs(errors: [SyntaxError]) -> [DiagDoc] {
@@ -98,7 +98,7 @@ syntax_errors_to_docs(errors: [SyntaxError]) -> [DiagDoc] {
   }.out
 }
 
-/// Converts a single [SyntaxDiag] into a canonical [DiagDoc].
+/// Converts a single `SyntaxDiag` into a canonical `DiagDoc`.
 local syntax_diag_to_doc(d: SyntaxDiag) -> DiagDoc {
   sev: Severity = match d.severity { #error -> #error, #warning -> #warning, #note -> #note };
   def_l = SyntaxLabel(span: span_synthetic(), message: "", primary: false);
@@ -136,7 +136,7 @@ local syntax_diag_to_doc(d: SyntaxDiag) -> DiagDoc {
   )
 }
 
-/// Maps every one of the 7 [SyntaxRepairSafety] tiers to [RepairSafety].
+/// Maps every one of the 7 `SyntaxRepairSafety` tiers to `RepairSafety`.
 ///
 /// Mirrors `diag_bridge::map_syntax_safety`.
 map_syntax_safety(safety: SyntaxRepairSafety) -> RepairSafety = match safety {
@@ -149,7 +149,7 @@ map_syntax_safety(safety: SyntaxRepairSafety) -> RepairSafety = match safety {
   #proofWaiver -> #proofWaiver,
 };
 
-/// Converts [ResolveError]s into structured [DiagDoc]s with resolved names and typo repairs.
+/// Converts `ResolveError`s into structured `DiagDoc`s with resolved names and typo repairs.
 ///
 /// Mirrors `diag_bridge::resolve_errors_to_docs`.
 resolve_errors_to_docs(errors: [ResolveError], interner: StringInterner) -> [DiagDoc] = loop i {
@@ -167,7 +167,7 @@ local sym_str(interner: StringInterner, raw_sym: int) -> Utf8String = match inte
   s -> s,
 };
 
-/// Formats a [Namespace] label matching Rust `Display for Namespace`.
+/// Formats a `Namespace` label matching Rust `Display for Namespace`.
 local ns_str(ns: Namespace) -> Utf8String = match ns {
   #nsValue -> "value",
   #nsType -> "type",
@@ -195,7 +195,7 @@ local push_typo_repairs(
   };
 }.cur;
 
-/// Converts one [ResolveError] into a structured [DiagDoc].
+/// Converts one `ResolveError` into a structured `DiagDoc`.
 local resolve_error_to_doc(err: ResolveError, interner: StringInterner) -> DiagDoc = match err {
   #errUnresolvedName(e) -> {
     n = sym_str(interner, e.name.raw);
@@ -229,7 +229,7 @@ local resolve_error_to_doc(err: ResolveError, interner: StringInterner) -> DiagD
   other -> resolve_unit_error_to_doc(other, interner),
 };
 
-/// Converts unit/import/capability/scope [ResolveError] variants into a [DiagDoc].
+/// Converts unit/import/capability/scope `ResolveError` variants into a `DiagDoc`.
 local resolve_unit_error_to_doc(err: ResolveError, interner: StringInterner) -> DiagDoc = match err {
   #errPrivateItem(e) -> {
     n = sym_str(interner, e.name.raw);
@@ -282,7 +282,7 @@ local resolve_unit_error_to_doc(err: ResolveError, interner: StringInterner) -> 
   _ -> diag_error("E_RES_OTHER", resolve_error_span(err), "resolution error"),
 };
 
-/// Converts refused compilation-DAG `Once` cycle witnesses into [DiagDoc]s.
+/// Converts refused compilation-DAG `Once` cycle witnesses into `DiagDoc`s.
 ///
 /// Mirrors `diag_bridge::cycle_witnesses_to_docs`.
 cycle_witnesses_to_docs(cycles: [CycleWitness]) -> [DiagDoc] {

@@ -1,0 +1,415 @@
+//! Canonical JSON/hex codec and framed bundle digest helpers for sibling `EGraphCert` proofs.
+//!
+//! Mirrors: crates/zedc/src/abi_and_proof/egraph_cert.rs (envelope, hex codec, bundle digest, JSON I/O).
+
+import diag.text_util.{hex_nibble_lower};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+import syntax.format.text_util.{join_balanced, str_strip_suffix};
+
+import verify.egraph_verify.types.{EGraphCert};
+
+import zedc.core.json_writer.{
+  jw_begin_field_arr,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+};
+
+import zedc.lsp_json_lex.{JsonDoc, json_as_arr, json_as_str, json_as_usize, json_get, json_node};
+
+import zedc.lsp_json_parse.{parse_json};
+
+/// Canonical schema version for the sibling `EGraphCert` proof artifact.
+///
+/// Mirrors `EGRAPH_PROOF_SCHEMA`.
+///
+/// ## Returns
+/// `"zed.egraph_cert.v1"`.
+egraph_proof_schema() -> Utf8String = "zed.egraph_cert.v1";
+
+/// Framed BLAKE3 hash domain for the sibling `EGraphCert` proof bundle.
+///
+/// Mirrors `EGRAPH_BUNDLE_HASH_DOMAIN`.
+///
+/// ## Returns
+/// `"zedc.egraph_proof_bundle.v1"`.
+egraph_bundle_hash_domain() -> Utf8String = "zedc.egraph_proof_bundle.v1";
+
+/// Compiled per-function `EGraphCert` metadata ready for canonical encoding and self-replay.
+///
+/// ## Fields
+/// - [func_name]: Function name.
+/// - [is_cryptosafe]: Whether `@cryptosafe` secret taint constraints apply.
+/// - [rule_merges]: Count of equational rule merges applied.
+/// - [total_merges]: Total union-find merges performed.
+/// - [newton_sccs]: Number of strongly connected components solved.
+/// - [root_tree_cost]: Extracted tree cost at root.
+/// - [root_dag_cost]: Extracted DAG cost at root.
+/// - [canonical_digest]: Canonical `Digest` of extracted term.
+/// - [cert]: Underlying `EGraphCert`.
+struct EGraphCertEntry {
+  func_name: Utf8String,
+  is_cryptosafe: bool,
+  rule_merges: int,
+  total_merges: int,
+  newton_sccs: int,
+  root_tree_cost: int,
+  root_dag_cost: int,
+  canonical_digest: Digest,
+  cert: EGraphCert,
+}
+
+/// Serialized JSON record for one function's `EGraphCert`.
+///
+/// Mirrors `EGraphCertRecord`.
+///
+/// ## Fields
+/// - [func_name]: Function name.
+/// - [is_cryptosafe]: Whether `@cryptosafe` taint enforcement applies.
+/// - [rule_merges]: Equational rule merge count.
+/// - [total_merges]: Total merge count.
+/// - [newton_sccs]: SCC count.
+/// - [root_tree_cost]: Root tree cost.
+/// - [root_dag_cost]: Root DAG cost.
+/// - [canonical_digest]: Lowercase hex canonical term digest.
+/// - [cert_digest]: Lowercase hex `EGraphCert` digest.
+/// - [cert_hex]: Lowercase hex-encoded canonical `EGraphCert` binary payload.
+struct EGraphCertRecord {
+  func_name: Utf8String,
+  is_cryptosafe: bool,
+  rule_merges: int,
+  total_merges: int,
+  newton_sccs: int,
+  root_tree_cost: int,
+  root_dag_cost: int,
+  canonical_digest: Utf8String,
+  cert_digest: Utf8String,
+  cert_hex: Utf8String,
+}
+
+/// Complete serialized sibling `zed.proof.egraph` JSON envelope.
+///
+/// Mirrors `EGraphProofFile`.
+///
+/// ## Fields
+/// - [schema]: Must equal `"zed.egraph_cert.v1"`.
+/// - [source_blake3]: Hex BLAKE3 digest of entry source.
+/// - [zir_blake3]: Hex alpha-ZIR digest.
+/// - [bundle_digest]: Domain-separated BLAKE3 bundle digest over all fields and [entries].
+/// - [entries]: Deterministically sorted [EGraphCertRecord] list.
+struct EGraphProofFile {
+  schema: Utf8String,
+  source_blake3: Utf8String,
+  zir_blake3: Utf8String,
+  bundle_digest: Utf8String,
+  entries: [EGraphCertRecord],
+}
+
+/// Encodes raw byte array [bytes] into lowercase hexadecimal text in `O(n)` time.
+///
+/// Mirrors `encode_hex`.
+///
+/// ## Params
+/// - [bytes]: Raw unsigned byte values (`0..=255`).
+///
+/// ## Returns
+/// Lowercase hex string of length `2 * bytes.len`.
+encode_hex_bytes(bytes: [int]) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < bytes.len;
+    b = bitAnd(bytes[i] else #outOfBounds -> 0, 255);
+    acc' = acc.push(hex_nibble_lower(shr(b, 4)) ++ hex_nibble_lower(bitAnd(b, 15)));
+  }.acc;
+  join_balanced(parts)
+}
+
+/// Decodes one lowercase hex ASCII byte into `0..=15`, or `-1` when invalid.
+local hex_nibble_byte(b: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 {
+  b - 87
+} else { -1 };
+
+/// Decodes strict lowercase hexadecimal string [raw] into an unsigned byte array.
+///
+/// Mirrors `decode_hex` 1-to-1.
+///
+/// ## Params
+/// - [raw]: Lowercase hexadecimal text.
+///
+/// ## Returns
+/// `#ok(bytes)` or `#err(reason)`.
+decode_hex_bytes(raw: Utf8String) -> #ok([int]) | #err(Utf8String) {
+  bs = raw.bytes();
+  if bs.len mod 2 != 0 { #err("odd-length hex payload") } else {
+    st = loop {
+      initial i = 0;
+      initial .out: [int] = [];
+      initial .ok = true;
+      while i < bs.len && ok;
+      hi = hex_nibble_byte(bs[i] else #outOfBounds -> 0);
+      lo = hex_nibble_byte(bs[i + 1] else #outOfBounds -> 0);
+      if hi < 0 || lo < 0 {
+        ok' = false;
+      } else {
+        out' = out.push(bitOr(shl(hi, 4), lo));
+        i' = i + 2;
+      };
+    };
+    if st.ok then #ok(st.out) else #err("invalid lowercase hex character")
+  }
+}
+
+/// Computes the domain-separated BLAKE3 bundle digest over [schema], [source_blake3], [zir_blake3], and
+/// [entries].
+///
+/// Mirrors `compute_bundle_digest` bit-for-bit.
+///
+/// ## Params
+/// - [schema]: Proof schema tag.
+/// - [source_blake3]: Entry source digest hex.
+/// - [zir_blake3]: Residual ZIR digest hex.
+/// - [entries]: Ordered [EGraphCertRecord] entries.
+///
+/// ## Returns
+/// 64-character lowercase hex digest.
+compute_egraph_bundle_digest(
+  schema: Utf8String,
+  source_blake3: Utf8String,
+  zir_blake3: Utf8String,
+  entries: [EGraphCertRecord],
+) -> Utf8String {
+  h0 = hasher_with_domain(egraph_bundle_hash_domain())
+    .write_str(schema)
+    .write_str(source_blake3)
+    .write_str(zir_blake3)
+    .write_u64(entries.len);
+  h_end = loop i {
+    initial .h = h0;
+    while i < entries.len;
+    h' = match entries[i] {
+      #outOfBounds -> h,
+      e -> h
+        .write_str(e.func_name)
+        .write_bool(e.is_cryptosafe)
+        .write_u64(e.rule_merges)
+        .write_u64(e.total_merges)
+        .write_u64(e.newton_sccs)
+        .write_u64(e.root_tree_cost)
+        .write_u64(e.root_dag_cost)
+        .write_str(e.canonical_digest)
+        .write_str(e.cert_digest)
+        .write_str(e.cert_hex),
+    };
+  }.h;
+  h_end.finish.to_hex
+}
+
+/// Encodes an [EGraphProofFile] to deterministic RFC-8259 JSON.
+///
+/// ## Params
+/// - [pf]: Proof file envelope.
+///
+/// ## Returns
+/// Canonical JSON text.
+encode_egraph_proof_json(pf: EGraphProofFile) -> Utf8String {
+  w0 = jw_field_str(jw_begin_obj(jw_new()), "schema", pf.schema);
+  w1 = jw_field_str(jw_field_str(w0, "source_blake3", pf.source_blake3), "zir_blake3", pf.zir_blake3);
+  w2 = jw_begin_field_arr(jw_field_str(w1, "bundle_digest", pf.bundle_digest), "entries");
+  w3 = loop i {
+    initial .w = w2;
+    while i < pf.entries.len;
+    w' = match pf.entries[i] {
+      #outOfBounds -> w,
+      e -> {
+        a0a = jw_field_str(jw_begin_obj(w), "func_name", e.func_name);
+        a0 = jw_field_bool(a0a, "is_cryptosafe", e.is_cryptosafe);
+        a1 = jw_field_int(jw_field_int(a0, "rule_merges", e.rule_merges), "total_merges", e.total_merges);
+        a2 = jw_field_int(jw_field_int(a1, "newton_sccs", e.newton_sccs), "root_tree_cost", e.root_tree_cost);
+        a2b = jw_field_int(a2, "root_dag_cost", e.root_dag_cost);
+        a3 = jw_field_str(a2b, "canonical_digest", e.canonical_digest);
+        a4 = jw_field_str(jw_field_str(a3, "cert_digest", e.cert_digest), "cert_hex", e.cert_hex);
+        jw_end_obj(a4)
+      },
+    };
+  }.w;
+  jw_finish(jw_end_obj(jw_end_arr(w3)))
+}
+
+/// Extracts a boolean field from JSON object node [id].
+local json_field_bool(doc: JsonDoc, id: int, key: Utf8String) -> bool | #none = match json_get(doc, id, key) {
+  #none -> #none,
+  cid -> match json_node(doc, cid) { #jBool(b) -> b, _ -> #none },
+};
+
+/// Extracts a string field from JSON object node [id].
+local json_field_str(doc: JsonDoc, id: int, key: Utf8String) -> Utf8String | #none = match json_get(
+  doc,
+  id,
+  key,
+) {
+  #none -> #none,
+  cid -> json_as_str(doc, cid),
+};
+
+/// Extracts a non-negative integer field from JSON object node [id].
+local json_field_uint(doc: JsonDoc, id: int, key: Utf8String) -> int | #none = match json_get(doc, id, key) {
+  #none -> #none,
+  cid -> json_as_usize(doc, cid),
+};
+
+/// Decodes one strict 10-field [EGraphCertRecord] JSON object (rejecting unknown fields).
+local decode_cert_record_node(doc: JsonDoc, id: int) -> #ok(EGraphCertRecord) | #err(Utf8String) {
+  bad = #err("invalid e-graph proof artifact");
+  match json_node(doc, id) {
+    #jObj(m) -> if m.len != 10 { bad } else {
+      fn_opt = json_field_str(doc, id, "func_name");
+      cs_opt = json_field_bool(doc, id, "is_cryptosafe");
+      rm_opt = json_field_uint(doc, id, "rule_merges");
+      tm_opt = json_field_uint(doc, id, "total_merges");
+      ns_opt = json_field_uint(doc, id, "newton_sccs");
+      tc_opt = json_field_uint(doc, id, "root_tree_cost");
+      dc_opt = json_field_uint(doc, id, "root_dag_cost");
+      cd_opt = json_field_str(doc, id, "canonical_digest");
+      ed_opt = json_field_str(doc, id, "cert_digest");
+      ch_opt = json_field_str(doc, id, "cert_hex");
+      match fn_opt {
+        #none -> bad,
+        func_name -> match cs_opt {
+          #none -> bad,
+          is_cryptosafe -> match rm_opt {
+            #none -> bad,
+            rule_merges -> match tm_opt {
+              #none -> bad,
+              total_merges -> match ns_opt {
+                #none -> bad,
+                newton_sccs -> match tc_opt {
+                  #none -> bad,
+                  root_tree_cost -> match dc_opt {
+                    #none -> bad,
+                    root_dag_cost -> match cd_opt {
+                      #none -> bad,
+                      canonical_digest -> match ed_opt {
+                        #none -> bad,
+                        cert_digest -> match ch_opt {
+                          #none -> bad,
+                          cert_hex -> #ok(
+                            EGraphCertRecord(
+                              func_name:,
+                              is_cryptosafe:,
+                              rule_merges:,
+                              total_merges:,
+                              newton_sccs:,
+                              root_tree_cost:,
+                              root_dag_cost:,
+                              canonical_digest:,
+                              cert_digest:,
+                              cert_hex:,
+                            ),
+                          ),
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }
+    },
+    _ -> bad,
+  }
+}
+
+/// Decodes an [EGraphProofFile] from JSON text, rejecting missing or unknown fields.
+///
+/// ## Params
+/// - [raw]: JSON contents of `zed.proof.egraph`.
+///
+/// ## Returns
+/// `#ok(EGraphProofFile)` or `#err(reason)`.
+decode_egraph_proof_json(raw: Utf8String) -> #ok(EGraphProofFile) | #err(Utf8String) {
+  bad = #err("invalid e-graph proof artifact");
+  match parse_json(raw) {
+    #err(_) -> bad,
+    #ok(doc) -> match json_node(doc, doc.root) {
+      #jObj(m) -> if m.len != 5 { bad } else {
+        sc = json_field_str(doc, doc.root, "schema");
+        sb = json_field_str(doc, doc.root, "source_blake3");
+        zb = json_field_str(doc, doc.root, "zir_blake3");
+        bd = json_field_str(doc, doc.root, "bundle_digest");
+        ent_id = json_get(doc, doc.root, "entries");
+        match sc {
+          #none -> bad,
+          schema -> match sb {
+            #none -> bad,
+            source_blake3 -> match zb {
+              #none -> bad,
+              zir_blake3 -> match bd {
+                #none -> bad,
+                bundle_digest -> match ent_id {
+                  #none -> bad,
+                  eid -> match json_as_arr(doc, eid) {
+                    #none -> bad,
+                    ids -> {
+                      st = loop i {
+                        initial .out: [EGraphCertRecord] = [];
+                        initial .err: Utf8String | #none = #none;
+                        while i < ids.len && match err { #none -> true, _ -> false };
+                        cid = ids[i] else #outOfBounds -> -1;
+                        (out', err') = match decode_cert_record_node(doc, cid) {
+                          #err(e) -> (out, e),
+                          #ok(rec) -> (out.push(rec), err),
+                        };
+                      };
+                      match st.err {
+                        #none -> #ok(
+                          EGraphProofFile(
+                            schema:,
+                            source_blake3:,
+                            zir_blake3:,
+                            bundle_digest:,
+                            entries: st.out,
+                          ),
+                        ),
+                        e -> #err(e),
+                      }
+                    },
+                  },
+                },
+              },
+            },
+          },
+        }
+      },
+      _ -> bad,
+    },
+  }
+}
+
+/// Splices comma-prefixed [extra_fields] immediately before the closing `}` of [base_json].
+///
+/// Mirrors `splice_json_fields`.
+///
+/// ## Params
+/// - [base_json]: Base JSON object string.
+/// - [extra_fields]: Leading-comma JSON fields fragment.
+///
+/// ## Returns
+/// Updated JSON string.
+splice_json_fields(base_json: Utf8String, extra_fields: Utf8String) -> Utf8String = match str_strip_suffix(
+  base_json,
+  "}",
+) {
+  #none -> base_json,
+  prefix -> prefix ++ extra_fields ++ "}",
+};

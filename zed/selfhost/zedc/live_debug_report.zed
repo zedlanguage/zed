@@ -1,0 +1,299 @@
+//! Deterministic NaN-origin and time-travel `Replay`/`Continue` report types and formatters for
+//! `zedc live-debug`.
+//!
+//! Mirrors: crates/zedc/src/live_debug_commands.rs
+
+import diag.text_util.{diag_int_dec};
+
+import syntax.format.text_util.{join_balanced};
+
+import zedc.core.json_writer.{
+  JsonWriter,
+  jw_begin_field_obj,
+  jw_begin_obj,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_raw,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+};
+
+/// IEEE-754 binary64 classification (`zed_driver::FloatClass`).
+///
+/// ## Variants
+/// - `#fcNormal`: Finite normal non-zero value.
+/// - `#fcZero`: Signed or unsigned zero.
+/// - `#fcSubnormal`: Non-zero subnormal value.
+/// - `#fcInf`: Positive or negative infinity.
+/// - `#fcNan`: Canonicalized NaN.
+type FloatClass = #fcNormal | #fcZero | #fcSubnormal | #fcInf | #fcNan;
+
+/// Returns the canonical lowercase label for [fc].
+///
+/// ## Params
+/// - [fc]: Classification tag.
+///
+/// ## Returns
+/// Lowercase label (`"normal"`, `"zero"`, `"subnormal"`, `"inf"`, `"nan"`).
+float_class_as_str(fc: FloatClass) -> Utf8String = match fc {
+  #fcNormal -> "normal",
+  #fcZero -> "zero",
+  #fcSubnormal -> "subnormal",
+  #fcInf -> "inf",
+  #fcNan -> "nan",
+};
+
+/// Pinpointed origin record of the first NaN or numerical anomaly stage (`zed_driver::NanStageOrigin`).
+///
+/// ## Fields
+/// - [stage_index]: Zero-based dynamic numerical stage counter.
+/// - [func_name]: Enclosing Zed function name.
+/// - [node_id]: Originating ZIR node handle ID.
+/// - [op_label]: Canonical operation label (`"add"`, `"div"`, etc.).
+/// - [line]: 1-based source line (`0` if synthetic).
+/// - [col]: 1-based source column (`0` if synthetic).
+/// - [keypath]: Canonical keypath address (`fn:<name>/r<rid>/n<nid>`).
+/// - [in_a_bits]: IEEE-754 bits of operand A.
+/// - [in_b_bits]: IEEE-754 bits of operand B (`0` for unary ops).
+/// - [out_bits]: IEEE-754 bits of output.
+/// - [in_a_class]: [FloatClass] of operand A.
+/// - [in_b_class]: [FloatClass] of operand B.
+/// - [out_class]: [FloatClass] of output.
+struct NanStageOrigin {
+  stage_index: int,
+  func_name: Utf8String,
+  node_id: int,
+  op_label: Utf8String,
+  line: int,
+  col: int,
+  keypath: Utf8String,
+  in_a_bits: int,
+  in_b_bits: int,
+  out_bits: int,
+  in_a_class: FloatClass,
+  in_b_class: FloatClass,
+  out_class: FloatClass,
+}
+
+/// Complete output of `--debug-nan-origin` numerical provenance inspection (`zed_driver::NanOriginReport`).
+///
+/// ## Fields
+/// - [enabled]: `true` iff `--debug-nan-origin` tracing was active.
+/// - [stages_evaluated]: Total dynamic numerical stages evaluated (`0` when disabled).
+/// - [final_bits]: Optional IEEE-754 bits of the entry return value.
+/// - [final_class]: Optional [FloatClass] of the entry return value.
+/// - [first_nan]: Optional first stage originating a `NaN`.
+/// - [first_anomaly]: Optional first stage originating `Inf` or `Subnormal`.
+struct NanOriginReport {
+  enabled: bool,
+  stages_evaluated: int,
+  final_bits: int | #none,
+  final_class: FloatClass | #none,
+  first_nan: NanStageOrigin | #none,
+  first_anomaly: NanStageOrigin | #none,
+}
+
+/// Returns a disabled zero-stage [NanOriginReport].
+///
+/// ## Returns
+/// Disabled [NanOriginReport].
+nan_origin_report_disabled() -> NanOriginReport = NanOriginReport(
+  enabled: false,
+  stages_evaluated: 0,
+  final_bits: #none,
+  final_class: #none,
+  first_nan: #none,
+  first_anomaly: #none,
+);
+
+/// Three-tier live-edit `Continue` compatibility classification (`zed_driver::ContinueTier`).
+///
+/// ## Variants
+/// - `#exactReuse`: Upstream code and schema match.
+/// - `#recomputeDownstream`: Schema matches while upstream code changed.
+/// - `#requiresMigration`: Persisted state schema changed.
+type ContinueTier = #exactReuse | #recomputeDownstream | #requiresMigration;
+
+/// Returns the canonical lowercase label for [t].
+///
+/// ## Params
+/// - [t]: Classification [ContinueTier].
+///
+/// ## Returns
+/// `"exact_reuse"`, `"recompute_downstream"`, or `"requires_migration"`.
+continue_tier_label(t: ContinueTier) -> Utf8String = match t {
+  #exactReuse -> "exact_reuse",
+  #recomputeDownstream -> "recompute_downstream",
+  #requiresMigration -> "requires_migration",
+};
+
+/// Deterministic report returned by time-travel `Replay`/`Continue` resume (`ReplayContinueReport`).
+///
+/// ## Fields
+/// - [mode_tag]: `"replay"` or `"continue"`.
+/// - [continue_tier]: Optional [ContinueTier] classification.
+/// - [waves_replayed]: Waves strictly replayed from `ZEDRLOG3`.
+/// - [live_waves_continued]: Waves executed live after checkpoint handoff.
+/// - [prior_outputs_suppressed]: Count of pre-edit output waves suppressed.
+/// - [edited_run_canonical]: Canonical output summary of the edited program.
+/// - [edited_live_objects]: Live Perceus heap objects after run (`0`).
+/// - [nan_report]: Associated [NanOriginReport].
+struct ReplayContinueReport {
+  mode_tag: Utf8String,
+  continue_tier: ContinueTier | #none,
+  waves_replayed: int,
+  live_waves_continued: int,
+  prior_outputs_suppressed: int,
+  edited_run_canonical: Utf8String,
+  edited_live_objects: int,
+  nan_report: NanOriginReport,
+}
+
+/// Formats a 64-bit unsigned integer [v] as lowercase `"0x0000000000000000"`.
+local fmt_u64_hex16(v: int) -> Utf8String {
+  u = bitAnd(v, 0xFFFF_FFFF_FFFF_FFFF);
+  parts = loop i {
+    initial .acc: [Utf8String] = ["0x"];
+    while i < 16;
+    shift = if i < 16 then (15 - i) * 4 else 0;
+    nib = bitAnd(shr(u, shift), 15);
+    cp = if nib < 10 then 48 + nib else 87 + nib;
+    acc' = acc.push(from_codepoint(cp));
+  }.acc;
+  join_balanced(parts)
+}
+
+/// Renders [rep] as a concise plain-text diagnostic line (`NanOriginReport::render_plain`).
+///
+/// ## Params
+/// - [rep]: Provenance [NanOriginReport].
+/// - [label]: Source file label.
+///
+/// ## Returns
+/// Plain-text diagnostic string (`""` when disabled).
+render_nan_origin_plain(rep: NanOriginReport, label: Utf8String) -> Utf8String {
+  if !rep.enabled { "" } else {
+    match rep.first_nan {
+      #none -> "nan-origin[debug]: clean finite result in `"
+        ++ label
+        ++ "` (stages="
+        ++ diag_int_dec(rep.stages_evaluated)
+        ++ ", nan-origins=0)",
+      nan -> "nan-origin[debug]: first NaN in `"
+        ++ label
+        ++ "` at "
+        ++ nan.keypath
+        ++ " ("
+        ++ diag_int_dec(nan.line)
+        ++ ":"
+        ++ diag_int_dec(nan.col)
+        ++ ") op="
+        ++ nan.op_label
+        ++ " stage="
+        ++ diag_int_dec(nan.stage_index)
+        ++ " in_a="
+        ++ fmt_u64_hex16(nan.in_a_bits)
+        ++ "("
+        ++ float_class_as_str(nan.in_a_class)
+        ++ ") in_b="
+        ++ fmt_u64_hex16(nan.in_b_bits)
+        ++ "("
+        ++ float_class_as_str(nan.in_b_class)
+        ++ ") out="
+        ++ fmt_u64_hex16(nan.out_bits)
+        ++ "("
+        ++ float_class_as_str(nan.out_class)
+        ++ ")",
+    }
+  }
+}
+
+/// Writes an optional [NanStageOrigin] field onto [w].
+local write_nan_origin_opt(w: JsonWriter, field: Utf8String, opt: NanStageOrigin | #none) -> JsonWriter {
+  match opt {
+    #none -> jw_field_raw(w, field, "null"),
+    o -> {
+      w0a = jw_field_int(jw_begin_field_obj(w, field), "stage_index", o.stage_index);
+      w0 = jw_field_str(w0a, "func", o.func_name);
+      w1 = jw_field_str(jw_field_int(w0, "node_id", o.node_id), "op", o.op_label);
+      w2 = jw_field_str(jw_field_int(jw_field_int(w1, "line", o.line), "col", o.col), "keypath", o.keypath);
+      w3a = jw_field_str(w2, "in_a_class", float_class_as_str(o.in_a_class));
+      w3 = jw_field_str(w3a, "in_b_class", float_class_as_str(o.in_b_class));
+      w4a = jw_field_str(w3, "out_class", float_class_as_str(o.out_class));
+      w4 = jw_field_str(w4a, "in_a_hex", fmt_u64_hex16(o.in_a_bits));
+      w5a = jw_field_str(w4, "in_b_hex", fmt_u64_hex16(o.in_b_bits));
+      w5 = jw_field_str(w5a, "out_hex", fmt_u64_hex16(o.out_bits));
+      jw_end_obj(w5)
+    },
+  }
+}
+
+/// Renders [rep] as deterministic RFC-8259 JSON (`schema = "zed.debug.nan_origin.v1"`).
+///
+/// ## Params
+/// - [rep]: Provenance [NanOriginReport].
+///
+/// ## Returns
+/// Deterministic JSON string.
+render_nan_origin_json(rep: NanOriginReport) -> Utf8String {
+  has_nan = match rep.first_nan { #none -> false, _ -> true };
+  w0a = jw_field_str(jw_begin_obj(jw_new()), "schema", "zed.debug.nan_origin.v1");
+  w0 = jw_field_bool(w0a, "enabled", rep.enabled);
+  w1 = jw_field_bool(jw_field_int(w0, "stages_evaluated", rep.stages_evaluated), "nan_detected", has_nan);
+  w2 = match rep.final_class {
+    #none -> jw_field_raw(w1, "final_class", "null"),
+    fc -> jw_field_str(w1, "final_class", float_class_as_str(fc)),
+  };
+  w3a = write_nan_origin_opt(w2, "first_nan", rep.first_nan);
+  w3 = write_nan_origin_opt(w3a, "first_anomaly", rep.first_anomaly);
+  jw_finish(jw_end_obj(w3))
+}
+
+/// Renders [rep] as deterministic RFC-8259 JSON (`schema = "zed.debug.replay_continue.v1"`).
+///
+/// ## Params
+/// - [rep]: Resume [ReplayContinueReport].
+///
+/// ## Returns
+/// Deterministic JSON string.
+render_replay_continue_json(rep: ReplayContinueReport) -> Utf8String {
+  w0a = jw_field_str(jw_begin_obj(jw_new()), "schema", "zed.debug.replay_continue.v1");
+  w0 = jw_field_str(w0a, "mode", rep.mode_tag);
+  w1 = match rep.continue_tier {
+    #none -> jw_field_raw(w0, "continue_tier", "null"),
+    t -> jw_field_str(w0, "continue_tier", continue_tier_label(t)),
+  };
+  w2a = jw_field_int(w1, "waves_replayed", rep.waves_replayed);
+  w2 = jw_field_int(w2a, "live_waves_continued", rep.live_waves_continued);
+  w3a = jw_field_int(w2, "prior_outputs_suppressed", rep.prior_outputs_suppressed);
+  w3 = jw_field_str(w3a, "edited_run_canonical", rep.edited_run_canonical);
+  w4a = jw_field_int(w3, "edited_live_objects", rep.edited_live_objects);
+  w4 = jw_field_raw(w4a, "nan_origin", render_nan_origin_json(rep.nan_report));
+  jw_finish(jw_end_obj(w4))
+}
+
+/// Renders [rep] as plain-text output matching `live_debug_commands::run_live_debug_edit_resume`.
+///
+/// ## Params
+/// - [rep]: Resume [ReplayContinueReport].
+/// - [edit_label]: Edited file path label.
+///
+/// ## Returns
+/// Formatted plain-text summary.
+render_replay_continue_plain(rep: ReplayContinueReport, edit_label: Utf8String) -> Utf8String {
+  base = "live-debug "
+    ++ rep.mode_tag
+    ++ ": replayed="
+    ++ diag_int_dec(rep.waves_replayed)
+    ++ " continued="
+    ++ diag_int_dec(rep.live_waves_continued)
+    ++ " suppressed="
+    ++ diag_int_dec(rep.prior_outputs_suppressed)
+    ++ " output="
+    ++ rep.edited_run_canonical
+    ++ " live_objects="
+    ++ diag_int_dec(rep.edited_live_objects);
+  if rep.nan_report.enabled then base ++ "\n" ++ render_nan_origin_plain(rep.nan_report, edit_label) else base
+}

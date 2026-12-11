@@ -69,7 +69,7 @@ import span.types.{file_id_new};
 
 import zir.ddg_rank.{version_rank_new};
 
-/// Computes deterministic [FactAddr] for integer node index [idx].
+/// Computes deterministic `FactAddr` for integer node index [idx].
 local node_addr(idx: int) -> FactAddr = fact_hasher_finish(
   fh_write_u64(fact_hasher_new(FactDomain(kind: 2, custom_tag: "")), idx + 1),
 );

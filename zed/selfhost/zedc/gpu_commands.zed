@@ -1,4 +1,5 @@
-//! Device/MLIR target dispatch, option validation, NaN-origin float detection, and bilinear cert admission.
+//! Device/MLIR target dispatch, option validation, NaN-origin float detection, Vulkan SPIR-V runner/launcher
+//! selection, and bilinear cert admission.
 //!
 //! Mirrors: crates/zedc/src/gpu_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
@@ -43,6 +44,27 @@ struct DeviceArgs { backend: Utf8String | #none, gpu_backend: DeviceKind | #none
 /// - `#reject(Utf8String)`: Fail closed with an error message.
 type GpuDispatchDecision = #delegateDefault | #routeDevice(bool) | #reject(Utf8String);
 
+/// Codegen artifact builder selected for `zedc build` on MLIR/GPU targets.
+///
+/// Mirrors `build_or_run` output branch (`compile_spirv_with_launcher`, `compile_gpu`, `compile_mlir`).
+///
+/// ## Variants
+/// - `#planSpirvLauncher`: Compile validated SPIR-V paired with a Vulkan host launcher.
+/// - `#planGpu`: Compile device GPU artifact (`CUDA`).
+/// - `#planMlir`: Compile CPU MLIR/LLVM artifact.
+type GpuBuildPlan = #planSpirvLauncher | #planGpu | #planMlir;
+
+/// Execution runner selected for `zedc run` on MLIR/GPU targets.
+///
+/// Mirrors `build_or_run` temp-artifact execution branch (`compile_zir_vulkan_runner`, `compile_gpu`,
+/// `compile_mlir`), where all three produce an executable checked for exit status.
+///
+/// ## Variants
+/// - `#runVulkanRunner`: Compile and execute the Vulkan SPIR-V runner binary.
+/// - `#runGpu`: Compile and execute the GPU binary (`CUDA`).
+/// - `#runMlir`: Compile and execute the CPU MLIR/LLVM binary.
+type GpuRunPlan = #runVulkanRunner | #runGpu | #runMlir;
+
 /// Parses a `--gpu-backend` token (`cuda` or `spirv`).
 ///
 /// ## Params
@@ -55,6 +77,30 @@ device_kind_parse(raw: Utf8String) -> DeviceKind | #none = match str_to_ascii_lo
   "spirv" -> #spirv,
   _ -> #none,
 };
+
+/// Selects the [GpuBuildPlan] for `(gpu, device)` matching `gpu_commands::build_or_run`.
+///
+/// ## Params
+/// - [gpu]: `true` when `--target gpu` is active.
+/// - [device]: Selected [DeviceKind].
+///
+/// ## Returns
+/// Corresponding [GpuBuildPlan].
+select_gpu_build_plan(gpu: bool, device: DeviceKind) -> GpuBuildPlan = if gpu {
+  match device { #spirv -> #planSpirvLauncher, #cuda -> #planGpu }
+} else { #planMlir };
+
+/// Selects the [GpuRunPlan] for `(gpu, device)` matching `gpu_commands::build_or_run`.
+///
+/// ## Params
+/// - [gpu]: `true` when `--target gpu` is active.
+/// - [device]: Selected [DeviceKind].
+///
+/// ## Returns
+/// Corresponding [GpuRunPlan].
+select_gpu_run_plan(gpu: bool, device: DeviceKind) -> GpuRunPlan = if gpu {
+  match device { #spirv -> #runVulkanRunner, #cuda -> #runGpu }
+} else { #runMlir };
 
 /// Canonicalizes a target slug (`cpu`, `gpu`, `wasm`, `c-library`, `cluster`, `mcu`, `browser`) or `#none`.
 ///
@@ -179,7 +225,7 @@ validate_gpu_run_opts(args: RunArgs) -> #ok | #err(Utf8String) {
 /// Mirrors `gpu_commands::admit` (used to validate GPU bilinear contraction admission).
 ///
 /// ## Params
-/// - [cert]: Candidate [BilinearCert].
+/// - [cert]: Candidate `BilinearCert`.
 ///
 /// ## Returns
 /// `#ok(encoded_bytes)` when verified, else `#err(reason)`.
@@ -199,7 +245,7 @@ admit_karatsuba_cert() -> #ok([int]) | #err(Utf8String) = admit_bilinear_cert(ta
 /// Mirrors the `numeric` float check in `gpu_commands::run_cpu`.
 ///
 /// ## Params
-/// - [m]: Elaborated ZIR module.
+/// - [m]: Elaborated `ZirModule`.
 ///
 /// ## Returns
 /// `true` when `F64` or `F32` facts or constants are present.

@@ -1,0 +1,111 @@
+//! Partition leak audit, syntax validation, and authority/secrecy cut verification for `rpc_split_wire`.
+//!
+//! Mirrors: crates/zed-driver/src/rpc_split_wire.rs (`compile_split_partitions`, `check_rpc_cut_boundary`).
+
+import driver.rpc_split.types.{RpcCutPlanSummary, RpcGraphNode, RpcSide, RpcSplitPlan, RpcWireSchemaDigest};
+
+import driver.s2_core.text.{str_contains_substr};
+
+import driver.s2_core.types.{DriverError, OptLevel, SyntaxMode};
+
+import intern.interner.{interner_new};
+
+import span.types.{file_id_new};
+
+import syntax.error.{syntax_error_display};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.parser.{parse_module_with_mode};
+
+/// Compiled client and server partition summary produced from an `RpcSplitPlan`.
+///
+/// ## Fields
+/// - [client_source]: Verified client partition Zed source (guaranteed zero server capabilities).
+/// - [server_source]: Verified server dispatcher Zed source (enforcing taint boundary).
+/// - [opt_level]: Requested `OptLevel`.
+/// - [syntax_mode]: Active `SyntaxMode`.
+/// - [wire_schema_digest]: Pinned 32-byte `RpcWireSchemaDigest` shared by both partitions.
+/// - [route_count]: Number of compiled RPC routes.
+struct CompiledSplitPartitions {
+  client_source: Utf8String,
+  server_source: Utf8String,
+  opt_level: OptLevel,
+  syntax_mode: SyntaxMode,
+  wire_schema_digest: RpcWireSchemaDigest,
+  route_count: int,
+}
+
+/// Lexes and parses one generated partition `.zed` source under [mode], failing closed on syntax errors.
+local check_partition_syntax(source: Utf8String, mode: SyntaxMode) -> #ok | #err(DriverError) {
+  (it1, lexed) = lex_recovering(file_id_new(0), source, interner_new());
+  if lexed.errors.len > 0 {
+    first = lexed.errors[0] else #outOfBounds -> #none;
+    msg = match first { #none -> "lexical error in RPC partition", e -> syntax_error_display(e) };
+    #err(#errCompileFailed(lexed.errors.len, msg))
+  } else {
+    pmode = match mode { #syntaxLegacy -> #legacy, #syntaxDotAssign -> #dotAssign };
+    (_, parsed) = parse_module_with_mode(file_id_new(0), source, it1, pmode);
+    if parsed.errors.len > 0 {
+      first = parsed.errors[0] else #outOfBounds -> #none;
+      msg = match first { #none -> "syntax error in RPC partition", e -> syntax_error_display(e) };
+      #err(#errCompileFailed(parsed.errors.len, msg))
+    } else { #ok }
+  }
+}
+
+/// Audits and syntax-checks partitioned client and server `.zed` artifacts produced from [plan].
+///
+/// Rejects any client partition leaking `"store:"` or `"#secret"` markers, and rejects any server partition
+/// missing `#untrusted` taint boundary enforcement.
+compile_split_partitions_impl(
+  plan: RpcSplitPlan,
+  client_source: Utf8String,
+  mode: SyntaxMode,
+  opt: OptLevel,
+) -> #ok(CompiledSplitPartitions) | #err(DriverError) = if str_contains_substr(client_source, "store:")
+  || str_contains_substr(client_source, "#secret") {
+  #err(#errRuntime("client split partition leaked server store capability or #secret marker"))
+} else if !plan.server_dispatch.taint_boundary_enforced {
+  #err(#errRuntime("server split partition is missing `#untrusted` taint boundary enforcement"))
+} else {
+  match check_partition_syntax(client_source, mode) {
+    #err(e) -> #err(e),
+    #ok -> match check_partition_syntax(plan.server_dispatch.zed_source, mode) {
+      #err(e) -> #err(e),
+      #ok -> #ok(
+        CompiledSplitPartitions(
+          client_source:,
+          server_source: plan.server_dispatch.zed_source,
+          opt_level: opt,
+          syntax_mode: mode,
+          wire_schema_digest: plan.wire_schema_digest,
+          route_count: plan.routes.len,
+        ),
+      ),
+    },
+  }
+};
+
+/// Fail-closed audit rejecting any RPC partition cut that violates authority pins or crosses `#secret` data
+/// to the client side (`check_rpc_cut_boundary`).
+check_rpc_cut_boundary_impl(nodes: [RpcGraphNode], cut_plan: RpcCutPlanSummary) -> #ok
+  | #err(Utf8String) = if cut_plan.sides.len != nodes.len {
+  #err("RPC cut plan side assignments do not match graph node count")
+} else {
+  def_n = RpcGraphNode(id: 0, name: "", authority: #pinFlexible, secret: false, capability_bearing: false);
+  node_err = loop i {
+    initial .err: Utf8String | #none = #none;
+    while i < nodes.len && match err { #none -> true, _ -> false };
+    nd = nodes[i] else #outOfBounds -> def_n;
+    side: RpcSide = cut_plan.sides[i] else #outOfBounds -> #sideClient;
+    err' = match (nd.authority, side) {
+      (#pinServerOnly, #sideClient) -> "server-pinned node `" ++ nd.name ++ "` placed on client partition",
+      (#pinClientOnly, #sideServer) -> "client-pinned node `" ++ nd.name ++ "` placed on server partition",
+      _ -> if nd.secret && match side { #sideClient -> true, #sideServer -> false } {
+        "secret node `" ++ nd.name ++ "` cannot cross onto client partition"
+      } else { err },
+    };
+  }.err;
+  match node_err { #none -> #ok, msg -> #err(msg) }
+};

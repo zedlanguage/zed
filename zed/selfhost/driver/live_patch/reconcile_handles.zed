@@ -322,7 +322,7 @@ local release_record_words(rec: LiveRecordValue, heap: LiveHeapState) -> (
   (fs.fh, fs.ferr)
 }
 
-/// Releases every owned [LiveWord] across cells, records, and closures in [store].
+/// Releases every owned `LiveWord` across cells, records, and closures in [store].
 ///
 /// ## Params
 /// - [store]: Value store to clear.

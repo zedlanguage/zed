@@ -1,0 +1,429 @@
+//! Machine-checked `--replay-only` self-proof bundle builder and auditor.
+//!
+//! Mirrors: crates/zed-driver/src/llvm_oracle/bundle.rs (`TraceOrderCert` + `ProofKernel` LCF term + 3-opcode
+//! Farkas/Gomory-Chvatal linear witness + `zed.proof` + `zed.pins` proof pin + ZIR alpha-hash).
+
+import driver.llvm_oracle.types.{LlvmOracleError};
+
+import driver.s2_core.text.{utf8_width_at};
+
+import hash.digest.{Digest, digest_eq};
+
+import intern.interner.{StringInterner};
+
+import resolve.deps.text.{int_to_str, is_ascii_alnum, str_byte, str_slice_bytes};
+
+import verify.cert.{LinearWitness};
+
+import verify.cert_codec.{codec_encode_linear_witness, codec_linear_witness_digest};
+
+import verify.farkas.{FarkasConclusion, FarkasError, verify_farkas};
+
+import verify.grade.{Grade};
+
+import verify.linear.{
+  FarkasCert,
+  IntVarPair,
+  LinearProblem,
+  farkas_step_add_scaled,
+  farkas_step_gomory_cut,
+  linear_ineq_from_pairs,
+};
+
+import verify.proof_kernel.{kernel_encode_proof_term, kernel_expr_digest, kernel_law_context_new};
+
+import verify.proof_kernel.expr.{ProofExpr, expr_eq, expr_int};
+
+import verify.proof_kernel.term.{EvalTerm, ProofTerm};
+
+import verify.proof_replay.{
+  replay_artifact_digest,
+  replay_build_artifact,
+  replay_format_pin,
+  replay_verify_only,
+};
+
+import verify.proof_replay.cache_key.{proof_cache_key_new};
+
+import verify.proof_replay.context.{
+  ProofKernelReplayInput,
+  TraceOrderReplayInput,
+  replay_context_new,
+  replay_context_with_expected_subject,
+  replay_context_with_proof_kernel_input,
+  replay_context_with_required_pin,
+  replay_context_with_trace_order_input,
+};
+
+import verify.proof_replay.types.{
+  ReplayError,
+  ZedProofArtifact,
+  proof_kernel_version,
+  witness_block_new,
+  witness_kind_as_str,
+};
+
+import verify.trace_order.{trace_order_encode_cert, verify_trace_order_cert};
+
+import verify.trace_order_error.{TraceOrderError};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import zir.error_show.{zir_error_show};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+/// Self-contained machine-checked proof bundle bound to a compiled ZIR module.
+///
+/// ## Fields
+/// - [module_alpha_hash]: Independently computed alpha-invariant BLAKE3 digest of `ResidualZir`.
+/// - [pre_spec_alpha_hash]: Independently computed alpha-invariant BLAKE3 digest of `PreSpecZir`.
+/// - [trace_order_cert]: Compiler-emitted `TraceOrderCert` bound to `ResidualZir`.
+/// - [proof_artifact]: Canonical `zed.proof` artifact bundling `TraceOrderCert`, `ProofKernel`, and linear.
+/// - [proof_pin]: Canonical `zed.pins` `proof <blake3> <pkg>` pin line for [proof_artifact].
+/// - [goal_expr]: Closed `ProofKernel` proposition verified by the bundled `ProofTerm`.
+/// - [linear_witness]: 3-opcode Farkas/Gomory-Chvatal linear witness bundled into [proof_artifact].
+struct SelfProofBundle {
+  module_alpha_hash: Digest,
+  pre_spec_alpha_hash: Digest,
+  trace_order_cert: TraceOrderCert,
+  proof_artifact: ZedProofArtifact,
+  proof_pin: Utf8String,
+  goal_expr: ProofExpr,
+  linear_witness: LinearWitness,
+}
+
+/// Formats a `FarkasError` into a concise diagnostic string.
+///
+/// ## Params
+/// - [err]: Farkas verifier rejection reason.
+///
+/// ## Returns
+/// Diagnostic detail string.
+local farkas_error_show(err: FarkasError) -> Utf8String = match err {
+  #emptyCertificate -> "empty certificate",
+  #malformedPremise(i, _) -> "malformed premise " ++ int_to_str(i),
+  #malformedGoal(_) -> "malformed goal",
+  #premiseOutOfRange(s, p) -> "premise " ++ int_to_str(p) ++ " out of range at step " ++ int_to_str(s),
+  #stepRefOutOfRange(s, r) -> "step ref " ++ int_to_str(r) ++ " out of range at step " ++ int_to_str(s),
+  #nonPositiveWeight(s) -> "non-positive weight at step " ++ int_to_str(s),
+  #nonPositiveDivisor(s) -> "non-positive divisor at step " ++ int_to_str(s),
+  #missingGoal(s) -> "missing goal at step " ++ int_to_str(s),
+  #nonIntegerGoal(s, v) -> "non-integer goal var " ++ int_to_str(v) ++ " at step " ++ int_to_str(s),
+  #cutOnRationalVar(s, v) -> "cut on rational var " ++ int_to_str(v) ++ " at step " ++ int_to_str(s),
+  #cutNotDivisible(s, v) -> "cut not divisible var " ++ int_to_str(v) ++ " at step " ++ int_to_str(s),
+  #notContradiction -> "final row is not a contradiction",
+};
+
+/// Formats a `TraceOrderError` into a concise diagnostic string.
+///
+/// ## Params
+/// - [err]: Trace-order verifier rejection reason.
+///
+/// ## Returns
+/// Diagnostic detail string.
+local trace_order_error_show(err: TraceOrderError) -> Utf8String = match err {
+  #toDigestMismatch -> "certificate digest mismatch",
+  #toModuleAlphaHashMismatch(p) -> "module alpha-hash mismatch: expected "
+    ++ p.expected.to_hex
+    ++ ", found "
+    ++ p.found.to_hex,
+  #toInvalidZirModule(m) -> "invalid ZIR module: " ++ m,
+  #toEmptyDdgRanks(n) -> "empty DDG ranks for " ++ int_to_str(n) ++ " values",
+  #toOutOfBoundsValue(vc) -> "out of bounds value " ++ int_to_str(vc.value),
+  #toDuplicateValueRank(v) -> "duplicate value rank " ++ int_to_str(v),
+  #toSelfReferentialRank(v) -> "self-referential rank " ++ int_to_str(v),
+  #toUnrankedSource(vp) -> "unranked source " ++ int_to_str(vp.other) ++ " for " ++ int_to_str(vp.value),
+  #toNonIncreasingVersionRank(vp) -> "non-increasing version rank for " ++ int_to_str(vp.value),
+  #toUngroundedBranchInduced(v) -> "ungrounded branch-induced value " ++ int_to_str(v),
+  #toFutureVersionedRead(vr) -> "future versioned read on value " ++ int_to_str(vr.value),
+  #toVersionedReadWithoutRankedSource(v) -> "versioned read without ranked source " ++ int_to_str(v),
+  #toVersionedReadSourceEpochMismatch(vr) -> "versioned read epoch mismatch on " ++ int_to_str(vr.value),
+  #toDuplicateDisjointWitness(id) -> "duplicate disjoint witness " ++ int_to_str(id),
+  #toInvalidDisjointWitness(e) -> "invalid disjoint witness " ++ int_to_str(e.id) ++ ": " ++ e.detail,
+  #toMissingDisjointWitness(v, id) -> "missing disjoint " ++ int_to_str(id) ++ " for " ++ int_to_str(v),
+  #toUngroundedDisjointWrite(e) -> "ungrounded disjoint write " ++ int_to_str(e.value) ++ ": " ++ e.detail,
+  #toDuplicateGenLagWitness(v) -> "duplicate gen-lag witness " ++ int_to_str(v),
+  #toInvalidGenLag(e) -> "invalid gen-lag on value " ++ int_to_str(e.value),
+  #toUngroundedGenLag(e) -> "ungrounded gen-lag on value " ++ int_to_str(e.value),
+  #toDuplicateHyperplaneWitness(id) -> "duplicate hyperplane witness " ++ int_to_str(id),
+  #toInvalidHyperplaneWitness(e) -> "invalid hyperplane witness " ++ int_to_str(e.id) ++ ": " ++ e.detail,
+  #toNonPositiveHyperplaneDot(e) -> "non-positive hyperplane dot for " ++ int_to_str(e.schedule_id),
+  #toMissingHyperplaneWitness(v, id) -> "missing hyperplane " ++ int_to_str(id) ++ " for " ++ int_to_str(v),
+  #toUngroundedHyperplane(e) -> "ungrounded hyperplane " ++ int_to_str(e.value) ++ ": " ++ e.detail,
+  #toDuplicateTerminationCert(id) -> "duplicate termination cert " ++ int_to_str(id),
+  #toMissingTerminationCert(v, id) -> "missing term cert " ++ int_to_str(id) ++ " for " ++ int_to_str(v),
+  #toUngroundedRecCall(v, id) -> "ungrounded rec call " ++ int_to_str(v) ++ " for scc " ++ int_to_str(id),
+  #toUncertifiedRecursiveScc(id) -> "uncertified recursive scc " ++ int_to_str(id),
+  #toTerminationVerificationFailed(e) -> "termination verification failed for scc " ++ int_to_str(e.scc_id),
+  #toDuplicateWaveDelayWitness(v) -> "duplicate wave-delay witness " ++ int_to_str(v),
+  #toInvalidWaveDelay(e) -> "invalid wave-delay on value " ++ int_to_str(e.value),
+  #toUngroundedWaveDelay(e) -> "ungrounded wave-delay on value " ++ int_to_str(e.value),
+  #toInvalidStreamScope(e) -> "invalid stream scope " ++ int_to_str(e.plan_index) ++ ": " ++ e.detail,
+  #toZeroDelayStreamCycle(e) -> "zero-delay stream cycle in plan " ++ int_to_str(e.plan_index),
+  #toCodec(_) -> "trace-order certificate codec error",
+};
+
+/// Formats a `ReplayError` into a concise diagnostic string.
+///
+/// ## Params
+/// - [err]: Cold-cache replay verifier rejection reason.
+///
+/// ## Returns
+/// Diagnostic detail string.
+local replay_error_show(err: ReplayError) -> Utf8String = match err {
+  #unsupportedKernelVersion(exp, found) -> "unsupported kernel version: expected "
+    ++ int_to_str(exp)
+    ++ ", found "
+    ++ int_to_str(found),
+  #unsortedSubjects(idx) -> "unsorted subjects at index " ++ int_to_str(idx),
+  #duplicateSubject(d) -> "duplicate subject " ++ d.to_hex,
+  #unsortedWitnesses(idx) -> "unsorted witnesses at index " ++ int_to_str(idx),
+  #duplicateWitness(d) -> "duplicate witness " ++ d.to_hex,
+  #nonCanonicalCacheKey(d) -> "non-canonical cache key for " ++ d.to_hex,
+  #witnessDigestMismatch(exp, found) -> "witness digest mismatch: " ++ exp.to_hex ++ " != " ++ found.to_hex,
+  #missingWitness(s, w) -> "missing witness " ++ w.to_hex ++ " for subject " ++ s.to_hex,
+  #unreferencedWitness(w) -> "unreferenced witness " ++ w.to_hex,
+  #missingExpectedSubject(s) -> "missing expected subject " ++ s.to_hex,
+  #pinMismatch(pkg, exp, found) -> "pin mismatch for `"
+    ++ pkg
+    ++ "`: "
+    ++ exp.to_hex
+    ++ " != "
+    ++ found.to_hex,
+  #invalidPinFormat(detail) -> "invalid proof pin format: " ++ detail,
+  #missingReplayContext(s, k) -> "missing replay context for " ++ witness_kind_as_str(k) ++ " " ++ s.to_hex,
+  #subjectMismatch(s, k, detail) -> "subject mismatch for "
+    ++ witness_kind_as_str(k)
+    ++ " "
+    ++ s.to_hex
+    ++ ": "
+    ++ detail,
+  #witnessDecode(w, k, detail) -> "witness decode failed for "
+    ++ witness_kind_as_str(k)
+    ++ " "
+    ++ w.to_hex
+    ++ ": "
+    ++ detail,
+  #witnessVerifyFailed(s, k, detail) -> "witness verify failed for "
+    ++ witness_kind_as_str(k)
+    ++ " "
+    ++ s.to_hex
+    ++ ": "
+    ++ detail,
+  #codec(_) -> "proof artifact codec error",
+  #textParse(line, detail) -> "proof artifact text parse error at line "
+    ++ int_to_str(line)
+    ++ ": "
+    ++ detail,
+};
+
+/// Builds a canonical 3-opcode Farkas + Gomory-Chvatal linear contradiction witness proving
+/// `2 * x <= 2 * bound + 1 => x <= bound` over integer variable `x`.
+///
+/// ## Params
+/// - [bound]: Integer upper bound proved by the witness.
+///
+/// ## Returns
+/// Self-contained `LinearWitness`.
+build_module_farkas_witness(bound: int) -> LinearWitness {
+  problem = LinearProblem(
+    domains: [#intDom],
+    premises: [linear_ineq_from_pairs([IntVarPair(var: 0, coeff: 2)], 2 * bound + 1)],
+    goal: #some(linear_ineq_from_pairs([IntVarPair(var: 0, coeff: 1)], bound)),
+  );
+  cert = FarkasCert(
+    steps: [#premise(0), farkas_step_gomory_cut(0, 2), #negatedGoal, farkas_step_add_scaled(1, 1, 1, 2)],
+  );
+  LinearWitness(problem:, cert:)
+}
+
+/// Independently replays a `LinearWitness` via `verify_farkas`.
+///
+/// ## Params
+/// - [witness]: Linear witness to verify.
+///
+/// ## Returns
+/// `#ok(FarkasConclusion)` or `#err(#farkasRejected(...))`.
+verify_farkas_witness(witness: LinearWitness) -> #ok(FarkasConclusion)
+  | #err(LlvmOracleError) = match verify_farkas(witness.problem, witness.cert) {
+  #ok(c) -> #ok(c),
+  #err(e) -> #err(#farkasRejected(farkas_error_show(e))),
+};
+
+/// Sanitizes [raw] into a valid `zed.pins` package identifier (up to 64 ASCII alphanumeric/`_`/`-` scalars).
+///
+/// Mirrors Rust `sanitize_pin_pkg`, returning `"zed_self_proof"` when [raw] is empty.
+///
+/// ## Params
+/// - [raw]: Candidate package or tag string.
+///
+/// ## Returns
+/// Sanitized non-empty package identifier.
+sanitize_pin_pkg(raw: Utf8String) -> Utf8String {
+  cleaned = loop {
+    initial pos = 0;
+    initial chars = 0;
+    initial .out = "";
+    while pos < raw.byte_len && chars < 64;
+    w = utf8_width_at(raw, pos);
+    step = if w > 0 then w else 1;
+    b = str_byte(raw, pos);
+    ch = if step == 1 && (is_ascii_alnum(b) || b == 95 || b == 45) {
+      str_slice_bytes(raw, pos, pos + 1)
+    } else { "_" };
+    out' = out ++ ch;
+    pos' = pos + step;
+    chars' = chars + 1;
+  }.out;
+  if cleaned.byte_len == 0 then "zed_self_proof" else cleaned
+}
+
+/// Builds the canonical `zed.proof` artifact and `zed.pins` proof pin for verified alpha hashes.
+///
+/// ## Params
+/// - [pre_spec_alpha]: Alpha-invariant digest of `PreSpecZir`.
+/// - [module_alpha]: Alpha-invariant digest of `ResidualZir`.
+/// - [val_count]: Value count in `ResidualZir`.
+/// - [trace_cert]: Verified `TraceOrderCert`.
+/// - [package_name]: Package or tag name for the proof pin line.
+///
+/// ## Returns
+/// `#ok(SelfProofBundle)` or `#err(LlvmOracleError)`.
+local assemble_self_proof_bundle(
+  pre_spec_alpha: Digest,
+  module_alpha: Digest,
+  val_count: int,
+  trace_cert: TraceOrderCert,
+  package_name: Utf8String,
+) -> #ok(SelfProofBundle) | #err(LlvmOracleError) {
+  ver = proof_kernel_version();
+  goal_expr = expr_eq(expr_int(val_count), expr_int(val_count));
+  proof_term: ProofTerm = #eval(EvalTerm(domains: [], max_points: 1));
+  linear_witness = build_module_farkas_witness(val_count);
+  trace_block = witness_block_new(#traceOrderCert, trace_order_encode_cert(trace_cert));
+  trace_key = proof_cache_key_new(module_alpha, ver, [], []);
+  goal_subj = kernel_expr_digest(goal_expr);
+  pk_block = witness_block_new(#proofKernel, kernel_encode_proof_term(proof_term));
+  pk_key = proof_cache_key_new(goal_subj, ver, [], []);
+  lin_subj = codec_linear_witness_digest(linear_witness);
+  lin_block = witness_block_new(#linearCert, codec_encode_linear_witness(linear_witness));
+  lin_key = proof_cache_key_new(lin_subj, ver, [], []);
+  match replay_build_artifact(
+    ver,
+    [(module_alpha, trace_key, trace_block), (goal_subj, pk_key, pk_block), (lin_subj, lin_key, lin_block)],
+  ) {
+    #err(e) -> #err(#proofReplayRejected(replay_error_show(e))),
+    #ok(proof_artifact) -> {
+      safe_pkg = sanitize_pin_pkg(package_name);
+      match replay_format_pin(replay_artifact_digest(proof_artifact), safe_pkg) {
+        #err(e) -> #err(#proofReplayRejected(replay_error_show(e))),
+        #ok(proof_pin) -> #ok(
+          SelfProofBundle(
+            module_alpha_hash: module_alpha,
+            pre_spec_alpha_hash: pre_spec_alpha,
+            trace_order_cert: trace_cert,
+            proof_artifact:,
+            proof_pin:,
+            goal_expr:,
+            linear_witness:,
+          ),
+        ),
+      }
+    },
+  }
+}
+
+/// Builds a self-contained [SelfProofBundle] bound to [pre_spec_module], [residual_module], and [trace_cert].
+///
+/// ## Params
+/// - [pre_spec_module]: Pre-specialization ZIR module.
+/// - [residual_module]: Residual post-staging ZIR module.
+/// - [trace_cert]: Emitted `TraceOrderCert` bound to [residual_module].
+/// - [interner]: Symbol interner shared by the ZIR modules.
+/// - [package_name]: Package or tag identifier for the `zed.pins` proof pin line.
+///
+/// ## Returns
+/// `#ok(SelfProofBundle)` or `#err(LlvmOracleError)`.
+build_self_proof_bundle(
+  pre_spec_module: ZirModule,
+  residual_module: ZirModule,
+  trace_cert: TraceOrderCert,
+  interner: StringInterner,
+  package_name: Utf8String,
+) -> #ok(SelfProofBundle) | #err(LlvmOracleError) = match alpha_hash_module(pre_spec_module, interner) {
+  #err(e) -> #err(#traceOrderRejected(zir_error_show(e))),
+  pre_spec_alpha -> match alpha_hash_module(residual_module, interner) {
+    #err(e) -> #err(#traceOrderRejected(zir_error_show(e))),
+    module_alpha -> if !digest_eq(trace_cert.module_alpha_hash, module_alpha) {
+      #err(#alphaHashMismatch(trace_cert.module_alpha_hash, module_alpha))
+    } else {
+      assemble_self_proof_bundle(
+        pre_spec_alpha,
+        module_alpha,
+        residual_module.values.len,
+        trace_cert,
+        package_name,
+      )
+    },
+  },
+};
+
+/// Independently audits [bundle] against [residual_module] in strict cold-cache `--replay-only` mode.
+///
+/// Verifies ZIR alpha-hash binding, `TraceOrderCert`, `ProofKernel` LCF term, 3-opcode Farkas linear witness,
+/// and `zed.pins` proof pin, returning `(trace_order_grade, replay_grade, verified_subject_count)`.
+///
+/// ## Params
+/// - [residual_module]: Target `ResidualZir` module.
+/// - [interner]: Symbol interner matching [residual_module].
+/// - [bundle]: Candidate [SelfProofBundle].
+/// - [require_proof_grade]: When `true`, rejects `#assumed` grades fail-closed.
+///
+/// ## Returns
+/// `#ok((Grade, Grade, int))` or `#err(LlvmOracleError)`.
+audit_self_proof_bundle(
+  residual_module: ZirModule,
+  interner: StringInterner,
+  bundle: SelfProofBundle,
+  require_proof_grade: bool,
+) -> #ok((Grade, Grade, int)) | #err(LlvmOracleError) = match alpha_hash_module(residual_module, interner) {
+  #err(e) -> #err(#traceOrderRejected(zir_error_show(e))),
+  actual_alpha -> if !digest_eq(actual_alpha, bundle.module_alpha_hash) {
+    #err(#alphaHashMismatch(bundle.module_alpha_hash, actual_alpha))
+  } else {
+    match verify_trace_order_cert(residual_module, bundle.trace_order_cert, interner) {
+      #err(e) -> #err(#traceOrderRejected(trace_order_error_show(e))),
+      #ok(trace_rep) -> match verify_farkas_witness(bundle.linear_witness) {
+        #err(e) -> #err(e),
+        #ok(_) -> {
+          law_ctx = kernel_law_context_new();
+          goal_subj = kernel_expr_digest(bundle.goal_expr);
+          lin_subj = codec_linear_witness_digest(bundle.linear_witness);
+          c0 = replay_context_new();
+          c1 = replay_context_with_expected_subject(c0, bundle.module_alpha_hash);
+          c2 = replay_context_with_expected_subject(c1, goal_subj);
+          c3 = replay_context_with_expected_subject(c2, lin_subj);
+          c4 = replay_context_with_required_pin(c3, bundle.proof_pin);
+          c5 = replay_context_with_trace_order_input(
+            c4,
+            bundle.module_alpha_hash,
+            TraceOrderReplayInput(module: residual_module, interner:),
+          );
+          c6 = replay_context_with_proof_kernel_input(
+            c5,
+            goal_subj,
+            ProofKernelReplayInput(ctx: law_ctx, goal: bundle.goal_expr),
+          );
+          replay_ctx = c6 with { allow_assumed = !require_proof_grade };
+          match replay_verify_only(bundle.proof_artifact, replay_ctx) {
+            #err(e) -> #err(#proofReplayRejected(replay_error_show(e))),
+            #ok(replay_rep) -> #ok((trace_rep.grade, replay_rep.grade, replay_rep.verified_subjects.len)),
+          }
+        },
+      },
+    }
+  },
+};

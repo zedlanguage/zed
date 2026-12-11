@@ -1,0 +1,451 @@
+//! Production incremental multi-unit compilation session backed by `driver.dirty_cone.engine.DirtyConeEngine`
+//! (`R5-02b/dirty-cone`, `design/05-02 §4.5`, `design/05-05 §5.1`–`§5.2`).
+//!
+//! Mirrors: crates/zed-driver/src/incremental_session.rs
+
+import diag.bag.{diag_bag_error_count};
+
+import driver.diag_bridge.{render_diagnostics};
+
+import driver.dirty_cone.{ConeEvalErr, ConeNodeId, DirtyConeError, DirtyConeStats, WaveReport, cone_node_id};
+
+import driver.dirty_cone.engine.{
+  ConeEvalFn,
+  DirtyConeEngine,
+  dirty_cone_engine_with_limits,
+  engine_commit_wave,
+  engine_release_all,
+};
+
+import driver.dirty_cone.graph.{
+  DirtyConeGraph,
+  dirty_cone_graph_from_certified_zir,
+  graph_verify_all_edge_ranks,
+};
+
+import driver.incremental_session_eval.{
+  IncrementalUnitInput,
+  combine_unit_wave_digest,
+  digest_to_int,
+  dirty_cone_error_brief,
+  evaluate_unit_source,
+  hash_source_bytes,
+};
+
+import driver.incremental_session_graph.{
+  IncrementalSessionConfig,
+  UnitCheckSnapshot,
+  build_unit_cone_graph,
+  map_cone_node_names,
+  unit_snapshot_sentinel,
+  workspace_to_unit_inputs,
+};
+
+import driver.s2_core.types.{DriverError};
+
+import driver.workspace_loader.{LoadedWorkspace, loaded_workspace_has_errors};
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{StringInterner};
+
+import span.source.{SourceMap};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import zir.ddg_rank.{version_rank_new};
+
+import zir.ir.{ZirModule};
+
+/// Summary returned by each wave committed in [IncrementalWorkspaceSession].
+///
+/// Mirrors `incremental_session::IncrementalWaveSummary`.
+///
+/// ## Fields
+/// - [epoch]: Monotonic wave epoch committed.
+/// - [dirty_cone_size]: Number of graph nodes entering the dirty cone in this wave.
+/// - [evaluated_units]: Names of units actually re-evaluated in ascending `(VersionRank, ConeNodeId)` order.
+/// - [cutoff_units]: Names of units (or source feeders) whose early-cutoff check matched.
+/// - [calm_barriers_fired]: Names of sink/entry CALM barrier units fired in this wave.
+/// - [total_syntax_errors]: Incremental workspace-wide syntax error count (`O(1)` maintained).
+/// - [wave_report]: Underlying [WaveReport] from `DirtyConeEngine`.
+struct IncrementalWaveSummary {
+  epoch: int,
+  dirty_cone_size: int,
+  evaluated_units: [Utf8String],
+  cutoff_units: [Utf8String],
+  calm_barriers_fired: [Utf8String],
+  total_syntax_errors: int,
+  wave_report: WaveReport,
+}
+
+/// Stateful multi-unit incremental compilation session driving `DirtyConeEngine`.
+///
+/// Mirrors `incremental_session::IncrementalWorkspaceSession`.
+///
+/// ## Fields
+/// - [config]: Session [IncrementalSessionConfig].
+/// - [unit_names]: Canonical unit names in registration order (`0..N`).
+/// - [name_to_idx]: `O(1)` lookup map from unit name to index.
+/// - [sources]: Current UTF-8 source text per unit.
+/// - [snapshots]: Latest [UnitCheckSnapshot] per unit.
+/// - [total_syntax_errors]: Incrementally maintained total syntax error count across all units.
+/// - [engine]: Backing [DirtyConeEngine].
+/// - [epoch]: Most recently committed monotonic wave epoch.
+struct IncrementalWorkspaceSession {
+  config: IncrementalSessionConfig,
+  unit_names: [Utf8String],
+  name_to_idx: Map(Utf8String, int),
+  sources: [Utf8String],
+  snapshots: [UnitCheckSnapshot],
+  total_syntax_errors: int,
+  engine: DirtyConeEngine,
+  epoch: int,
+}
+
+/// Refreshes [sess]'s snapshots and `total_syntax_errors` strictly for [evaluated_nodes] (`O(c)`).
+///
+/// ## Params
+/// - [sess]: Current session.
+/// - [evaluated_nodes]: Unit node IDs actually evaluated in this committed wave.
+/// - [next_epoch]: Committed wave epoch.
+///
+/// ## Returns
+/// `(updated_snapshots, updated_total_syntax_errors)`.
+local refresh_evaluated_snapshots(
+  sess: IncrementalWorkspaceSession,
+  evaluated_nodes: [ConeNodeId],
+  next_epoch: int,
+) -> ([UnitCheckSnapshot], int) {
+  n = sess.unit_names.len;
+  def_s = unit_snapshot_sentinel();
+  st = loop i {
+    initial .snaps = sess.snapshots;
+    initial .tot_err = sess.total_syntax_errors;
+    while i < evaluated_nodes.len;
+    cid = evaluated_nodes[i] else #outOfBounds -> cone_node_id(0);
+    if cid.raw >= n && cid.raw - n < snaps.len {
+      uidx = cid.raw - n;
+      uname = sess.unit_names[uidx] else #outOfBounds -> "";
+      usrc = sess.sources[uidx] else #outOfBounds -> "";
+      ev = evaluate_unit_source(uname, usrc, sess.config.syntax_mode, sess.config.cutoff);
+      old_s = snaps[uidx] else #outOfBounds -> def_s;
+      tot_err' = (if tot_err >= old_s.syntax_errors then tot_err - old_s.syntax_errors else 0)
+        + ev.syntax_errors;
+      new_s = old_s with {
+        source_digest = ev.source_digest,
+        export_digest = ev.export_digest,
+        interface_digest = ev.interface_digest,
+        syntax_errors = ev.syntax_errors,
+        decl_count = ev.decl_count,
+        eval_count = old_s.eval_count + 1,
+        last_epoch = next_epoch,
+      };
+      snaps' = snaps.set(uidx, new_s) else #outOfBounds -> [];
+    };
+  };
+  (st.snaps, st.tot_err)
+}
+
+/// Atomically commits one wave over [edited] unit indices, refreshing only `report.evaluated_nodes` snapshots
+/// (`O(|edited| + c log c)`, zero `O(N)` workspace scans, zero partial mutation on failure).
+///
+/// Mirrors `IncrementalWorkspaceSession::commit_indices`.
+///
+/// ## Params
+/// - [sess]: Current [IncrementalWorkspaceSession].
+/// - [edited]: Unit indices whose source text changed in this wave.
+///
+/// ## Returns
+/// `#ok((updated_session, IncrementalWaveSummary))` or `#err(DirtyConeError)`.
+local commit_indices(sess: IncrementalWorkspaceSession, edited: [int]) -> #ok(
+  (IncrementalWorkspaceSession, IncrementalWaveSummary),
+)
+  | #err(DirtyConeError) {
+  next_epoch = sess.epoch + 1;
+  n = sess.unit_names.len;
+  deltas = loop i {
+    initial .acc: [(ConeNodeId, int)] = [];
+    while i < edited.len;
+    idx = edited[i] else #outOfBounds -> 0;
+    dig = hash_source_bytes(sess.sources[idx] else #outOfBounds -> "");
+    acc' = acc.push((cone_node_id(idx), digest_to_int(dig)));
+  }.acc;
+  eval_cb: ConeEvalFn = (node_id: ConeNodeId, preds: [int]) -> {
+    uidx = if node_id.raw >= n then node_id.raw - n else 0;
+    uname = sess.unit_names[uidx] else #outOfBounds -> "";
+    usrc = sess.sources[uidx] else #outOfBounds -> "";
+    ev = evaluate_unit_source(uname, usrc, sess.config.syntax_mode, sess.config.cutoff);
+    combined = combine_unit_wave_digest(ev.cutoff_digest, preds);
+    #ok(digest_to_int(combined))
+  };
+  match engine_commit_wave(sess.engine, next_epoch, deltas, eval_cb) {
+    #err(e) -> #err(e),
+    #ok(pair) -> {
+      (eng1, report) = pair;
+      (snaps1, tot_err1) = refresh_evaluated_snapshots(sess, report.evaluated_nodes, next_epoch);
+      next_sess = sess with {
+        snapshots = snaps1,
+        total_syntax_errors = tot_err1,
+        engine = eng1,
+        epoch = next_epoch,
+      };
+      summary = IncrementalWaveSummary(
+        epoch: report.epoch,
+        dirty_cone_size: report.dirty_cone_size,
+        evaluated_units: map_cone_node_names(sess.unit_names, report.evaluated_nodes),
+        cutoff_units: map_cone_node_names(sess.unit_names, report.cutoff_nodes),
+        calm_barriers_fired: map_cone_node_names(sess.unit_names, report.calm_barriers_fired),
+        total_syntax_errors: tot_err1,
+        wave_report: report,
+      );
+      #ok((next_sess, summary))
+    },
+  }
+}
+
+/// Builds a validated [IncrementalWorkspaceSession] from explicit unit specs and commits wave `1`.
+///
+/// Mirrors `IncrementalWorkspaceSession::from_units`.
+///
+/// ## Params
+/// - [units]: Registered workspace units.
+/// - [config]: Session [IncrementalSessionConfig].
+///
+/// ## Returns
+/// `#ok((session, wave_1_summary))` or `#err(DirtyConeError)`.
+incremental_session_from_units(units: [IncrementalUnitInput], config: IncrementalSessionConfig) -> #ok(
+  (IncrementalWorkspaceSession, IncrementalWaveSummary),
+)
+  | #err(DirtyConeError) {
+  match build_unit_cone_graph(units) {
+    #err(e) -> #err(e),
+    #ok(built) -> {
+      n = built.unit_names.len;
+      snaps = loop idx {
+        initial .acc: [UnitCheckSnapshot] = [];
+        while idx < n;
+        acc' = acc.push(
+          UnitCheckSnapshot(
+            name: built.unit_names[idx] else #outOfBounds -> "",
+            node_id: cone_node_id(n + idx),
+            rank: built.ranks[idx] else #outOfBounds -> version_rank_new(1, idx),
+            source_digest: digest_zero(),
+            export_digest: digest_zero(),
+            interface_digest: digest_zero(),
+            syntax_errors: 0,
+            decl_count: 0,
+            eval_count: 0,
+            last_epoch: 0,
+          ),
+        );
+      }.acc;
+      sess0 = IncrementalWorkspaceSession(
+        config:,
+        unit_names: built.unit_names,
+        name_to_idx: built.name_to_idx,
+        sources: built.sources,
+        snapshots: snaps,
+        total_syntax_errors: 0,
+        engine: dirty_cone_engine_with_limits(built.graph, config.memo_limits),
+        epoch: 0,
+      );
+      init_indices = loop i {
+        initial .acc: [int] = [];
+        while i < n;
+        acc' = acc.push(i);
+      }.acc;
+      commit_indices(sess0, init_indices)
+    },
+  }
+}
+
+/// Initializes an [IncrementalWorkspaceSession] directly over a pure loaded multi-unit [LoadedWorkspace].
+///
+/// Mirrors `IncrementalWorkspaceSession::from_workspace_file` in pure `PortCaps = []` form.
+///
+/// ## Params
+/// - [ws]: Loaded multi-unit workspace.
+/// - [sources]: Owning `SourceMap` for diagnostic rendering.
+/// - [session_config]: Session [IncrementalSessionConfig].
+///
+/// ## Returns
+/// `#ok((session, wave_1_summary))` or `#err(DriverError)`.
+incremental_session_from_loaded_workspace(
+  ws: LoadedWorkspace,
+  sources: SourceMap,
+  session_config: IncrementalSessionConfig,
+) -> #ok((IncrementalWorkspaceSession, IncrementalWaveSummary))
+  | #err(DriverError) = if loaded_workspace_has_errors(ws) {
+  #err(
+    #errCompileFailed(
+      diag_bag_error_count(ws.diagnostics),
+      render_diagnostics(ws.diagnostics.items, sources, #plain),
+    ),
+  )
+} else {
+  inputs = workspace_to_unit_inputs(ws);
+  match incremental_session_from_units(inputs, session_config) {
+    #err(e) -> #err(#errRuntime(dirty_cone_error_brief(e))),
+    #ok(pair) -> #ok(pair),
+  }
+};
+
+/// Applies one atomic batch of `(unit_name, new_source)` edits through `DirtyConeEngine` in
+/// `O(|edits| + c log c)` time with Adapton early cutoff.
+///
+/// Mirrors `IncrementalWorkspaceSession::apply_edits`.
+///
+/// ## Params
+/// - [sess]: Current [IncrementalWorkspaceSession].
+/// - [edits]: Array of `(unit_name, new_source)` edits.
+///
+/// ## Returns
+/// `#ok((updated_session, IncrementalWaveSummary))` or `#err(DirtyConeError)`.
+incremental_session_apply_edits(sess: IncrementalWorkspaceSession, edits: [(Utf8String, Utf8String)]) -> #ok(
+  (IncrementalWorkspaceSession, IncrementalWaveSummary),
+)
+  | #err(DirtyConeError) {
+  val_st = loop i {
+    initial .seen: Set(int) = Set();
+    initial .indices: [int] = [];
+    initial .next_sources = sess.sources;
+    initial .err: DirtyConeError | #none = #none;
+    while i < edits.len && err is #none;
+    pair = edits[i] else #outOfBounds -> ("", "");
+    (name, new_src) = pair;
+    match sess.name_to_idx.get(name) {
+      #notFound -> {
+        err' = #evalFailed(
+          ConeEvalErr(id: cone_node_id(4294967295), detail: "unknown workspace unit `" ++ name ++ "`"),
+        );
+      },
+      idx -> if seen.contains(idx) {
+        err' = #duplicateDelta(cone_node_id(idx));
+      } else {
+        seen' = seen.insert(idx);
+        indices' = indices.push(idx);
+        if idx >= 0 && idx < next_sources.len {
+          next_sources' = next_sources.set(idx, new_src) else #outOfBounds -> [];
+        };
+      },
+    };
+  };
+  match val_st.err {
+    #none -> commit_indices(sess with { sources = val_st.next_sources }, val_st.indices),
+    e -> #err(e),
+  }
+}
+
+/// Zero-allocation `O(V + E)` check verifying every edge obeys strict lexicographic `VersionRank` order.
+///
+/// Mirrors `IncrementalWorkspaceSession::verify_rank_consistency`.
+///
+/// ## Params
+/// - [sess]: Active [IncrementalWorkspaceSession].
+///
+/// ## Returns
+/// `true` iff every dependency edge respects strict `VersionRank` ordering.
+incremental_session_verify_rank_consistency(
+  sess: IncrementalWorkspaceSession,
+) -> bool = graph_verify_all_edge_ranks(sess.engine.graph);
+
+/// Returns cumulative [DirtyConeStats] from the backing engine.
+///
+/// Mirrors `IncrementalWorkspaceSession::stats`.
+///
+/// ## Params
+/// - [sess]: Active [IncrementalWorkspaceSession].
+///
+/// ## Returns
+/// Current [DirtyConeStats].
+incremental_session_stats(sess: IncrementalWorkspaceSession) -> DirtyConeStats = sess.engine.stats;
+
+/// Returns the number of registered workspace units.
+///
+/// Mirrors `IncrementalWorkspaceSession::unit_count`.
+///
+/// ## Params
+/// - [sess]: Active [IncrementalWorkspaceSession].
+///
+/// ## Returns
+/// Registered unit count.
+incremental_session_unit_count(sess: IncrementalWorkspaceSession) -> int = sess.unit_names.len;
+
+/// Looks up the latest [UnitCheckSnapshot] for [unit_name] in `O(1)`.
+///
+/// Mirrors `IncrementalWorkspaceSession::snapshot`.
+///
+/// ## Params
+/// - [sess]: Active [IncrementalWorkspaceSession].
+/// - [unit_name]: Canonical dotted unit name.
+///
+/// ## Returns
+/// Matching [UnitCheckSnapshot] or `#none`.
+incremental_session_snapshot(sess: IncrementalWorkspaceSession, unit_name: Utf8String) -> UnitCheckSnapshot
+  | #none = match sess.name_to_idx.get(unit_name) {
+  #notFound -> #none,
+  idx -> sess.snapshots[idx] else #outOfBounds -> #none,
+};
+
+/// Returns all unit snapshots in deterministic registration order.
+///
+/// Mirrors `IncrementalWorkspaceSession::snapshots`.
+///
+/// ## Params
+/// - [sess]: Active [IncrementalWorkspaceSession].
+///
+/// ## Returns
+/// Array of [UnitCheckSnapshot] entries.
+incremental_session_snapshots(sess: IncrementalWorkspaceSession) -> [UnitCheckSnapshot] = sess.snapshots;
+
+/// Returns the count of live cached node values currently retained by the session engine.
+///
+/// Mirrors `IncrementalWorkspaceSession::live_heap_objects`.
+///
+/// ## Params
+/// - [sess]: Active [IncrementalWorkspaceSession].
+///
+/// ## Returns
+/// Live cached value count (`0` after [incremental_session_close]).
+incremental_session_live_heap_objects(sess: IncrementalWorkspaceSession) -> int = sess.engine.cached_len;
+
+/// Deterministic single-point teardown releasing all cached node entries (`live_heap_objects == 0`).
+///
+/// Mirrors `IncrementalWorkspaceSession::close`.
+///
+/// ## Params
+/// - [sess]: Session to close.
+///
+/// ## Returns
+/// `(closed_session, released_count)`.
+incremental_session_close(sess: IncrementalWorkspaceSession) -> (IncrementalWorkspaceSession, int) {
+  (eng1, released) = engine_release_all(sess.engine);
+  (sess with { engine = eng1 }, released)
+}
+
+/// Fail-closed `TraceOrderCert` + `VersionRank` certification bridge building a validated [DirtyConeGraph]
+/// directly from a compiled `ZirModule`.
+///
+/// Mirrors `incremental_session::verify_certified_zir_cone`.
+///
+/// ## Params
+/// - [module]: Compiled `ZirModule`.
+/// - [cert]: Independent `TraceOrderCert`.
+/// - [interner]: Module `StringInterner`.
+///
+/// ## Returns
+/// `#ok(DirtyConeGraph)` or `#err(DirtyConeError)`.
+verify_certified_zir_cone(module: ZirModule, cert: TraceOrderCert, interner: StringInterner) -> #ok(
+  DirtyConeGraph,
+)
+  | #err(DirtyConeError) = match dirty_cone_graph_from_certified_zir(module, cert, interner) {
+  #err(e) -> #err(e),
+  #ok(graph) -> if !graph_verify_all_edge_ranks(graph) {
+    #err(
+      #evalFailed(
+        ConeEvalErr(id: cone_node_id(0), detail: "certified ZIR graph failed VersionRank consistency check"),
+      ),
+    )
+  } else { #ok(graph) },
+};

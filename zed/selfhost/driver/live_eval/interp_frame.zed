@@ -89,6 +89,13 @@ charge_and_bind(vm: VmState, limits: StageLimits, fr: InterpFrame, outs: [ValueI
   }
 }
 
+/// Prepends [head] before every element of [tail] in amortized `O(tail.len)` time.
+local prepend_live_val(head: LiveVal, tail: [LiveVal]) -> [LiveVal] = loop i {
+  initial .out: [LiveVal] = [head];
+  while i < tail.len;
+  out' = out.push(tail[i] else #outOfBounds -> #vUnit);
+}.out;
+
 /// Finishes an exited frame according to its [FrameKind].
 vm_finish_frame(
   module: ZirModule,
@@ -130,7 +137,7 @@ vm_finish_frame(
         vm,
         limits,
         hrid,
-        [#vAtom(av)].concat(fwd),
+        prepend_live_val(#vAtom(av), fwd),
         #writeOutputs(parent_outs),
         false,
       ),
@@ -185,7 +192,7 @@ local advance_par_bool(module: ZirModule, limits: StageLimits, vm: VmState, st: 
   bind_parent_outs(vm, limits, st.parent_outs, [out])
 };
 
-/// Looks up [vid] in [fr.locals] or enclosing non-call lexical ancestor frames on [stack].
+/// Looks up [vid] in `fr.locals` or enclosing non-call lexical ancestor frames on [stack].
 lookup_val(stack: [InterpFrame], fr: InterpFrame, vid: ValueId) -> #ok(LiveVal) | #err(LiveEvalError) {
   if fr.locals.contains(vid) { #ok(fr.locals.get(vid) else #notFound -> #vUnit) } else if fr.is_call {
     #err(#invalidZir("unbound SSA value v" ++ dec_str(vid)))

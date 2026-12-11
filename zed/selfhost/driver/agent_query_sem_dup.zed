@@ -1,0 +1,396 @@
+//! α-invariant BLAKE3 hash lookup (`--by-hash`) and `O(N log N)` duplicate grouping (`--duplicates`) backing
+//! `driver.agent_query_sem`.
+//!
+//! Mirrors: crates/zed-driver/src/agent_query_sem.rs
+
+import driver.agent_query_render.{QueryHit, sort_hits};
+
+import driver.s1_core.error.{DriverError, rt_err};
+
+import driver.s1_core.text.{
+  dec_str,
+  is_ascii_digit,
+  str_cmp,
+  str_slice_byte,
+  str_starts_with,
+  str_strip_prefix,
+  str_to_lower_ascii,
+  str_trim,
+};
+
+import hash.digest.{Digest, digest_cmp, digest_eq, digest_hex_len, digest_zero};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import span.types.{span_synthetic};
+
+import zir.error_show.{zir_error_show};
+
+import zir.hash.{alpha_hash_module_with_funcs};
+
+import zir.ir.{FuncDef, ZirModule};
+
+/// One α-invariant structural duplicate group (`members.len >= 2`).
+///
+/// Mirrors `agent_query_sem::DuplicateGroup`.
+///
+/// ## Fields
+/// - [digest]: Shared canonical α-invariant BLAKE3 `Digest`.
+/// - [members]: Member `(name, line)` pairs in canonical source order.
+struct DuplicateGroup { digest: Digest, members: [(Utf8String, int)] }
+
+/// Entry pairing a declaration with its α-invariant BLAKE3 digest.
+///
+/// Mirrors `agent_query_sem::DeclAlphaHash`.
+///
+/// ## Fields
+/// - [name]: Declaration name.
+/// - [kind]: Declaration kind tag.
+/// - [line]: 1-based start line.
+/// - [span_start]: Byte span start in source.
+/// - [span_end]: Byte span end in source.
+/// - [signature]: Signature summary.
+/// - [digest]: Canonical α-invariant BLAKE3 `Digest`.
+struct DeclAlphaHash {
+  name: Utf8String,
+  kind: Utf8String,
+  line: int,
+  span_start: int,
+  span_end: int,
+  signature: Utf8String,
+  digest: Digest,
+}
+
+/// Sort key pairing a `Digest` with `(line, name, orig_idx)` for `O(N log N)` duplicate grouping.
+local struct AlphaSortKey { digest: Digest, line: int, name: Utf8String, idx: int }
+
+/// Sentinel [DeclAlphaHash] for unreachable bounds fallbacks.
+decl_alpha_sentinel() -> DeclAlphaHash = DeclAlphaHash(
+  name: "",
+  kind: "",
+  line: 0,
+  span_start: 0,
+  span_end: 0,
+  signature: "",
+  digest: digest_zero(),
+);
+
+/// Executes `--by-hash <hex>` against precomputed α-invariant declaration hashes.
+///
+/// Mirrors `agent_query_sem::query_by_hash_entries`.
+query_by_hash_entries(entries: [DeclAlphaHash], raw_prefix: Utf8String) -> #ok([QueryHit])
+  | #err(DriverError) {
+  t = str_trim(raw_prefix);
+  stripped = match str_strip_prefix(t, "#") { #none -> t, rest -> rest };
+  prefix = str_to_lower_ascii(stripped);
+  pb = prefix.bytes();
+  valid = pb.len > 0
+    && pb.len <= digest_hex_len()
+    && loop i {
+      initial .ok = true;
+      while i < pb.len && ok;
+      b = pb[i] else #outOfBounds -> 0;
+      if !(is_ascii_digit(b) || b >= 97 && b <= 102) {
+        ok' = false;
+      };
+    }.ok;
+  if !valid {
+    #err(rt_err("invalid `--by-hash` prefix `" ++ raw_prefix ++ "`: expected 1..=64 hex characters"))
+  } else {
+    def_e = decl_alpha_sentinel();
+    raw = loop i {
+      initial .hits: [QueryHit] = [];
+      while i < entries.len;
+      e = entries[i] else #outOfBounds -> def_e;
+      hex = e.digest.to_hex;
+      if str_starts_with(hex, prefix) {
+        hits' = hits.push(
+          QueryHit(
+            kind: "by_hash",
+            name: e.name,
+            enclosing_decl: e.name,
+            line: e.line,
+            col: 1,
+            span_start: e.span_start,
+            span_end: e.span_end,
+            snippet: "alpha_hash=" ++ hex ++ " | " ++ e.signature,
+          ),
+        );
+      };
+    }.hits;
+    #ok(sort_hits(raw))
+  }
+}
+
+/// Compares two [AlphaSortKey] items by `(digest, line, name, idx)`.
+local alpha_key_le(a: AlphaSortKey, b: AlphaSortKey) -> bool {
+  dc = digest_cmp(a.digest, b.digest);
+  if dc != 0 { dc < 0 } else if a.line != b.line { a.line < b.line } else {
+    nc = str_cmp(a.name, b.name);
+    if nc != 0 then nc < 0 else a.idx <= b.idx
+  }
+}
+
+/// Merges sorted runs `cur[lo..mid]` and `cur[mid..hi]` directly into [acc].
+local merge_alpha_keys_into(
+  cur: [AlphaSortKey],
+  lo: int,
+  mid: int,
+  hi: int,
+  acc: [AlphaSortKey],
+) -> [AlphaSortKey] {
+  def_k = AlphaSortKey(digest: digest_zero(), line: 0, name: "", idx: 0);
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out = acc;
+    while i < mid || j < hi;
+    if i >= mid {
+      out' = out.push(cur[j] else #outOfBounds -> def_k);
+      j' = j + 1;
+    } else if j >= hi {
+      out' = out.push(cur[i] else #outOfBounds -> def_k);
+      i' = i + 1;
+    } else {
+      ae = cur[i] else #outOfBounds -> def_k;
+      be = cur[j] else #outOfBounds -> def_k;
+      if alpha_key_le(ae, be) {
+        out' = out.push(ae);
+        i' = i + 1;
+      } else {
+        out' = out.push(be);
+        j' = j + 1;
+      };
+    };
+  }.out
+}
+
+/// Sorts [keys] in `O(N log N)` using zero-concat iterative bottom-up merge sort.
+local sort_alpha_keys(keys: [AlphaSortKey]) -> [AlphaSortKey] {
+  n = keys.len;
+  if n <= 1 { keys } else {
+    loop {
+      initial .cur = keys;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .acc: [AlphaSortKey] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        acc' = merge_alpha_keys_into(cur, lo, mid, hi, acc);
+        lo' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Compares two [DuplicateGroup] records by `(first_member_line, digest)`.
+local dup_group_le(a: DuplicateGroup, b: DuplicateGroup) -> bool {
+  la = match a.members[0] { #outOfBounds -> 2147483647, (_, l) -> l };
+  lb = match b.members[0] { #outOfBounds -> 2147483647, (_, l) -> l };
+  if la != lb then la < lb else digest_cmp(a.digest, b.digest) <= 0
+}
+
+/// Merges sorted [DuplicateGroup] runs directly into [acc].
+local merge_dup_groups_into(
+  cur: [DuplicateGroup],
+  lo: int,
+  mid: int,
+  hi: int,
+  acc: [DuplicateGroup],
+) -> [DuplicateGroup] {
+  def_g = DuplicateGroup(digest: digest_zero(), members: []);
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out = acc;
+    while i < mid || j < hi;
+    if i >= mid {
+      out' = out.push(cur[j] else #outOfBounds -> def_g);
+      j' = j + 1;
+    } else if j >= hi {
+      out' = out.push(cur[i] else #outOfBounds -> def_g);
+      i' = i + 1;
+    } else {
+      ae = cur[i] else #outOfBounds -> def_g;
+      be = cur[j] else #outOfBounds -> def_g;
+      if dup_group_le(ae, be) {
+        out' = out.push(ae);
+        i' = i + 1;
+      } else {
+        out' = out.push(be);
+        j' = j + 1;
+      };
+    };
+  }.out
+}
+
+/// Sorts [groups] by `(first_member_line, digest)` in `O(G log G)`.
+local sort_dup_groups(groups: [DuplicateGroup]) -> [DuplicateGroup] {
+  n = groups.len;
+  if n <= 1 { groups } else {
+    loop {
+      initial .cur = groups;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .acc: [DuplicateGroup] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        acc' = merge_dup_groups_into(cur, lo, mid, hi, acc);
+        lo' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Groups sorted [AlphaSortKey] runs (`>= 2`) into canonical [DuplicateGroup] entries in `O(N log N)`.
+local group_alpha_keys(keys: [AlphaSortKey], sort_by_line: bool) -> [DuplicateGroup] {
+  sorted = sort_alpha_keys(keys);
+  def_k = AlphaSortKey(digest: digest_zero(), line: 0, name: "", idx: 0);
+  groups = loop {
+    initial pos = 0;
+    initial .out: [DuplicateGroup] = [];
+    while pos < sorted.len;
+    k0 = sorted[pos] else #outOfBounds -> def_k;
+    run = loop {
+      initial .j = pos;
+      initial .members: [(Utf8String, int)] = [];
+      while j < sorted.len && digest_eq((sorted[j] else #outOfBounds -> def_k).digest, k0.digest);
+      kj = sorted[j] else #outOfBounds -> def_k;
+      members' = members.push((kj.name, kj.line));
+      j' = j + 1;
+    };
+    if run.members.len >= 2 {
+      out' = out.push(DuplicateGroup(digest: k0.digest, members: run.members));
+    };
+    pos' = run.j;
+  }.out;
+  if sort_by_line then sort_dup_groups(groups) else groups
+}
+
+/// Groups α-invariant duplicate declarations (`count >= 2`) in `O(N log N)` time.
+///
+/// Mirrors `agent_query_sem::find_alpha_duplicate_groups`.
+find_alpha_duplicate_groups(entries: [DeclAlphaHash]) -> [DuplicateGroup] {
+  def_e = decl_alpha_sentinel();
+  keys = loop i {
+    initial .acc: [AlphaSortKey] = [];
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_e;
+    acc' = acc.push(AlphaSortKey(digest: e.digest, line: e.line, name: e.name, idx: i));
+  }.acc;
+  group_alpha_keys(keys, true)
+}
+
+/// Directly finds α-invariant duplicate ZIR functions in [module] in `O(V + E + F log F)` time.
+///
+/// Mirrors `agent_query_sem::find_zir_duplicate_groups`.
+find_zir_duplicate_groups(module: ZirModule, interner: StringInterner) -> #ok([DuplicateGroup])
+  | #err(DriverError) = match alpha_hash_module_with_funcs(module, interner) {
+  #err(e) -> #err(rt_err("alpha_hash_module_with_funcs failed: " ++ zir_error_show(e))),
+  (_, hashes) -> {
+    def_f = FuncDef(name: SymId(raw: 0), body: 0, exported: false, span: span_synthetic());
+    keys = loop fid {
+      initial .acc: [AlphaSortKey] = [];
+      while fid < module.funcs.len;
+      f = module.funcs[fid] else #outOfBounds -> def_f;
+      acc' = match hashes.get(fid) {
+        #notFound -> acc,
+        dg -> acc.push(
+          AlphaSortKey(
+            digest: dg,
+            line: f.span.start.raw,
+            name: interner_resolve_or_empty(interner, f.name),
+            idx: fid,
+          ),
+        ),
+      };
+    }.acc;
+    #ok(group_alpha_keys(keys, false))
+  },
+};
+
+/// Executes `--duplicates` against precomputed α-invariant declaration hashes in `O(N log N)`.
+///
+/// Mirrors `agent_query_sem::query_duplicate_hits`.
+query_duplicate_hits(entries: [DeclAlphaHash]) -> [QueryHit] {
+  def_e = decl_alpha_sentinel();
+  keys = loop i {
+    initial .acc: [AlphaSortKey] = [];
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_e;
+    acc' = acc.push(AlphaSortKey(digest: e.digest, line: e.line, name: e.name, idx: i));
+  }.acc;
+  sorted = sort_alpha_keys(keys);
+  def_k = AlphaSortKey(digest: digest_zero(), line: 0, name: "", idx: 0);
+  raw = loop {
+    initial pos = 0;
+    initial .hits: [QueryHit] = [];
+    initial emitted: Set((int, int)) = Set();
+    while pos < sorted.len;
+    k0 = sorted[pos] else #outOfBounds -> def_k;
+    end = loop {
+      initial .j = pos;
+      while j < sorted.len && digest_eq((sorted[j] else #outOfBounds -> def_k).digest, k0.digest);
+      j' = j + 1;
+    }.j;
+    count = end - pos;
+    if count >= 2 {
+      short = str_slice_byte(k0.digest.to_hex, 0, 12);
+      st = emit_dup_run(entries, sorted, pos, end, short, count, hits, emitted);
+      hits' = st.hs;
+      emitted' = st.em;
+    };
+    pos' = end;
+  }.hits;
+  sort_hits(raw)
+}
+
+/// Emits deduplicated `"duplicate"` hits for sorted run `[pos, end)`.
+local emit_dup_run(
+  entries: [DeclAlphaHash],
+  sorted: [AlphaSortKey],
+  pos: int,
+  end: int,
+  short: Utf8String,
+  count: int,
+  hits0: [QueryHit],
+  emitted0: Set((int, int)),
+) -> { hs: [QueryHit], em: Set((int, int)) } {
+  def_k = AlphaSortKey(digest: digest_zero(), line: 0, name: "", idx: 0);
+  def_e = decl_alpha_sentinel();
+  loop {
+    initial j = pos;
+    initial .hs = hits0;
+    initial .em = emitted0;
+    while j < end;
+    idx = (sorted[j] else #outOfBounds -> def_k).idx;
+    e = entries[idx] else #outOfBounds -> def_e;
+    sp_key = (e.span_start, e.span_end);
+    if !em.contains(sp_key) {
+      em' = em.insert(sp_key);
+      hs' = hs.push(
+        QueryHit(
+          kind: "duplicate",
+          name: e.name,
+          enclosing_decl: e.name,
+          line: e.line,
+          col: 1,
+          span_start: e.span_start,
+          span_end: e.span_end,
+          snippet: "dup_group=" ++ short ++ " count=" ++ dec_str(count) ++ " | " ++ e.signature,
+        ),
+      );
+    };
+    j' = j + 1;
+  }
+}

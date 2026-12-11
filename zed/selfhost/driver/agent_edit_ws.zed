@@ -94,7 +94,7 @@ extract_import_dotted_paths(source: Utf8String) -> [Utf8String] {
   }.out
 }
 
-/// Identifies virtual sibling units in [pkg_files] (keyed by path -> source) that import [target_dotted].
+/// Identifies virtual sibling units in `pkg_files` (keyed by path -> source) that import [target_dotted].
 ///
 /// Mirrors `agent_edit_ws::find_importing_siblings`.
 find_importing_siblings_mem(

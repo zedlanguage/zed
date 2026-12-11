@@ -1,0 +1,454 @@
+//! Pure AST authority scanner helpers backing `zedc diff` escalation and `--dry-run` preview.
+//!
+//! Mirrors: crates/zedc/src/diff_commands.rs
+
+import diag.text_util.{str_cmp_bytes};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import syntax.ast.{
+  AstArena,
+  arena_decl,
+  arena_decl_span,
+  arena_expr,
+  arena_expr_count,
+  arena_expr_span,
+  arena_stmt,
+  arena_stmt_count,
+  arena_stmt_span,
+};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.format.{format_expr};
+
+import zedc.core.text.{sort_strings, str_join};
+
+/// Per-function authority facts extracted purely from a parsed AST.
+///
+/// ## Fields
+/// - [name]: Function or `Type.method` name.
+/// - [start]: Inclusive UTF-8 start byte offset of the declaration.
+/// - [end]: Exclusive UTF-8 end byte offset of the declaration.
+/// - [capabilities]: Sorted unique capability labels.
+/// - [effects]: Sorted unique effect labels.
+/// - [foreign_calls]: Sorted unique `@foreign` annotations.
+/// - [assumptions]: Sorted unique `@assume` annotations.
+/// - [bug_markers]: Sorted unique `#bug` markers.
+/// - [idempotent_write]: `true` when annotated with `@idempotentWrite`.
+struct FnAuthorityFacts {
+  name: Utf8String,
+  start: int,
+  end: int,
+  capabilities: [Utf8String],
+  effects: [Utf8String],
+  foreign_calls: [Utf8String],
+  assumptions: [Utf8String],
+  bug_markers: [Utf8String],
+  idempotent_write: bool,
+}
+
+/// Returns `true` when [name] is one of the ten standard Zed runtime port names.
+///
+/// ## Params
+/// - [name]: Candidate port identifier.
+///
+/// ## Returns
+/// `true` iff [name] names a built-in port capability.
+is_known_port_name(name: Utf8String) -> bool = match name {
+  ("stdout" | "stderr" | "stdin" | "files" | "clock" | "net" | "env" | "proc" | "pmu" | "log") -> true,
+  _ -> false,
+};
+
+/// Returns sorted unique strings from [xs] in `O(n log n)`.
+///
+/// ## Params
+/// - [xs]: Unsorted string array possibly containing duplicates.
+///
+/// ## Returns
+/// Ascending deduplicated string array.
+sort_dedup_strings(xs: [Utf8String]) -> [Utf8String] {
+  if xs.len <= 1 { xs } else {
+    sorted = sort_strings(xs);
+    loop i {
+      initial .out: [Utf8String] = [];
+      initial prev = "";
+      initial has_prev = false;
+      while i < sorted.len;
+      cur = sorted[i] else #outOfBounds -> "";
+      keep = !has_prev || cur != prev;
+      out' = if keep then out.push(cur) else out;
+      prev' = cur;
+      has_prev' = true;
+    }.out
+  }
+}
+
+/// Computes sorted set difference `a \ b` over two ascending string arrays in `O(|a| + |b|)`.
+///
+/// ## Params
+/// - [a]: Sorted left set.
+/// - [b]: Sorted right set.
+///
+/// ## Returns
+/// Sorted strings present in [a] and absent from [b].
+sorted_str_diff(a: [Utf8String], b: [Utf8String]) -> [Utf8String] {
+  loop {
+    initial ia = 0;
+    initial ib = 0;
+    initial .out: [Utf8String] = [];
+    while ia < a.len;
+    ai = a[ia] else #outOfBounds -> "";
+    if ib >= b.len {
+      out' = out.push(ai);
+      ia' = ia + 1;
+    } else {
+      bj = b[ib] else #outOfBounds -> "";
+      cmp = str_cmp_bytes(ai, bj);
+      if cmp < 0 {
+        out' = out.push(ai);
+        ia' = ia + 1;
+      } else if cmp == 0 {
+        ia' = ia + 1;
+        ib' = ib + 1;
+      } else {
+        ib' = ib + 1;
+      };
+    };
+  }.out
+}
+
+/// Appends every element of [src] onto [dst].
+///
+/// ## Params
+/// - [dst]: Destination array.
+/// - [src]: Elements to append.
+///
+/// ## Returns
+/// Extended array containing [dst] followed by [src].
+append_strings(dst: [Utf8String], src: [Utf8String]) -> [Utf8String] {
+  loop i {
+    initial .acc = dst;
+    while i < src.len;
+    acc' = match src[i] { #outOfBounds -> acc, s -> acc.push(s) };
+  }.acc
+}
+
+/// Appends [val] onto the list stored at key [key] in [tbl].
+local map_push_str(tbl: Map(int, [Utf8String]), key: int, val: Utf8String) -> Map(int, [Utf8String]) {
+  prev: [Utf8String] = match tbl.get(key) { #notFound -> [], xs -> xs };
+  tbl.set(key, prev.push(val))
+}
+
+/// Appends annotations from [src] onto [dst].
+local append_annots(dst: [Annot], src: [Annot]) -> [Annot] {
+  loop i {
+    initial .acc = dst;
+    while i < src.len;
+    acc' = match src[i] { #outOfBounds -> acc, a -> acc.push(a) };
+  }.acc
+}
+
+/// Unwraps nested `#annotated` declaration wrappers and collects all annotations in source order.
+local unwrap_decl_annots(arena: AstArena, raw_id: DeclId) -> (DeclId, [Annot]) {
+  st = loop {
+    initial .id = raw_id;
+    initial .acc: [Annot] = [];
+    while match arena_decl(arena, id) { #annotated(_) -> true, _ -> false };
+    (id', acc') = match arena_decl(arena, id) {
+      #annotated(ann) -> (ann.decl, append_annots(acc, ann.annots)),
+      _ -> (id, acc),
+    };
+  };
+  (st.id, st.acc)
+}
+
+/// Formats a single annotation call argument identically to `agent_review_pack::format_call_arg`.
+local format_annot_arg(arena: AstArena, it: StringInterner, arg: CallArg) -> Utf8String = match arg.label {
+  #none -> match arg.value { #none -> "..", v -> format_expr(arena, it, v) },
+  lbl -> {
+    lname = interner_resolve_or_empty(it, lbl);
+    match arg.value { #none -> lname ++ ":", v -> lname ++ ": " ++ format_expr(arena, it, v) }
+  },
+};
+
+/// Formats an annotation identically to `agent_review_pack::format_annot`.
+local format_annot(arena: AstArena, it: StringInterner, annot: Annot) -> Utf8String {
+  name = interner_resolve_or_empty(it, annot.name);
+  if !annot.has_parens && annot.args.len == 0 { "@" ++ name } else {
+    parts = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < annot.args.len;
+      acc' = match annot.args[i] { #outOfBounds -> acc, a -> acc.push(format_annot_arg(arena, it, a)) };
+    }.acc;
+    "@" ++ name ++ "(" ++ str_join(parts, ", ") ++ ")"
+  }
+}
+
+/// Extracts `@foreign`, `@assume`, and `@idempotentWrite` flags from [annots].
+local classify_decl_annots(arena: AstArena, it: StringInterner, annots: [Annot]) -> (
+  [Utf8String],
+  [Utf8String],
+  bool,
+) {
+  st = loop i {
+    initial .foreign: [Utf8String] = [];
+    initial .assumes: [Utf8String] = [];
+    initial .idem = false;
+    while i < annots.len;
+    (foreign', assumes', idem') = match annots[i] {
+      #outOfBounds -> (foreign, assumes, idem),
+      a -> {
+        nm = interner_resolve_or_empty(it, a.name);
+        if nm == "foreign" { (foreign.push(format_annot(arena, it, a)), assumes, idem) } else if nm
+          == "assume" { (foreign, assumes.push(format_annot(arena, it, a)), idem) } else if nm
+          == "idempotentWrite" { (foreign, assumes, true) } else { (foreign, assumes, idem) }
+      },
+    };
+  };
+  (st.foreign, st.assumes, st.idem)
+}
+
+/// Sorts [slots] in ascending order of declaration start byte offset via iterative merge sort.
+local sort_fn_slots(slots: [FnAuthorityFacts]) -> [FnAuthorityFacts] {
+  n = slots.len;
+  if n <= 1 { slots } else {
+    loop {
+      initial .cur = slots;
+      initial width = 1;
+      while width < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [FnAuthorityFacts] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        merged = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = match cur[j] { #outOfBounds -> acc, x -> acc.push(x) };
+            j' = j + 1;
+          } else if j >= end {
+            acc' = match cur[i] { #outOfBounds -> acc, x -> acc.push(x) };
+            i' = i + 1;
+          } else {
+            (acc', i', j') = match cur[i] {
+              #outOfBounds -> (acc, i + 1, j),
+              a -> match cur[j] {
+                #outOfBounds -> (acc, i, j + 1),
+                b -> if a.start > b.start { (acc.push(b), i, j + 1) } else { (acc.push(a), i + 1, j) },
+              },
+            };
+          };
+        }.acc;
+        out' = merged;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Finds the owning function slot index containing [byte_pos] using a cached hint plus binary search.
+local find_owner_slot(slots: [FnAuthorityFacts], byte_pos: int, hint: int) -> (int | #none, int) {
+  hit_cur = match slots[hint] { #outOfBounds -> false, s -> byte_pos >= s.start && byte_pos < s.end };
+  if hit_cur { (hint, hint) } else {
+    hit_nxt = match slots[hint + 1] { #outOfBounds -> false, s -> byte_pos >= s.start && byte_pos < s.end };
+    if hit_nxt { (hint + 1, hint + 1) } else {
+      lo = loop {
+        initial .l = 0;
+        initial .r = slots.len;
+        while l < r;
+        m = l + (r - l) div 2;
+        less_eq = match slots[m] { #outOfBounds -> false, s -> s.start <= byte_pos };
+        (l', r') = if less_eq then (m + 1, r) else (l, m);
+      }.l;
+      if lo == 0 { (#none, hint) } else {
+        cand = lo - 1;
+        in_span = match slots[cand] { #outOfBounds -> false, s -> byte_pos < s.end };
+        if in_span then (cand, cand) else (#none, hint)
+      }
+    }
+  }
+}
+
+/// Resolves the port capability label for a push/emit target if it references a known port.
+local push_target_port_label(target: PushTarget, it: StringInterner) -> Utf8String | #none {
+  base = match target.port {
+    #none -> if target.path.len == 0 { "" } else {
+      match target.path[target.path.len - 1] { #outOfBounds -> "", sym -> interner_resolve_or_empty(it, sym) }
+    },
+    p -> interner_resolve_or_empty(it, p),
+  };
+  if is_known_port_name(base) then base ++ ":push" else #none
+}
+
+/// Collects per-function initial authority slots from top-level declarations sorted by byte span.
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner (`StringInterner`) matching [arena].
+/// - [top_decls]: Top-level declaration handles.
+/// - [source_len]: UTF-8 byte length of the parsed source.
+///
+/// ## Returns
+/// Ascending span-sorted [FnAuthorityFacts] array.
+collect_fn_slots(
+  arena: AstArena,
+  it: StringInterner,
+  top_decls: [DeclId],
+  source_len: int,
+) -> [FnAuthorityFacts] {
+  raw = loop i {
+    initial .acc: [FnAuthorityFacts] = [];
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    acc' = match arena_decl_span(arena, did) {
+      #none -> acc,
+      sp -> if sp.start.raw >= source_len { acc } else {
+        (inner_id, annots) = unwrap_decl_annots(arena, did);
+        nm_opt = match arena_decl(arena, inner_id) {
+          #function(f) -> interner_resolve_or_empty(it, f.name),
+          #method(m) -> interner_resolve_or_empty(it, m.receiver)
+            ++ "."
+            ++ interner_resolve_or_empty(it, m.name),
+          _ -> #none,
+        };
+        match nm_opt {
+          #none -> acc,
+          nm -> {
+            (f_calls, assumes, idem) = classify_decl_annots(arena, it, annots);
+            acc.push(
+              FnAuthorityFacts(
+                name: nm,
+                start: sp.start.raw,
+                end: sp.end.raw,
+                capabilities: [],
+                effects: [],
+                foreign_calls: sort_dedup_strings(f_calls),
+                assumptions: sort_dedup_strings(assumes),
+                bug_markers: [],
+                idempotent_write: idem,
+              ),
+            )
+          },
+        }
+      },
+    };
+  }.acc;
+  sort_fn_slots(raw)
+}
+
+/// Scans AST expressions to attribute port field accesses and `#bug` markers to owning slots.
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner (`StringInterner`).
+/// - [source_len]: UTF-8 source byte length.
+/// - [slots]: Span-sorted [FnAuthorityFacts] slots.
+///
+/// ## Returns
+/// Pair `(caps_map, bugs_map)` indexed by slot position.
+scan_expr_authority(arena: AstArena, it: StringInterner, source_len: int, slots: [FnAuthorityFacts]) -> (
+  Map(int, [Utf8String]),
+  Map(int, [Utf8String]),
+) {
+  es = loop i {
+    initial .caps: Map(int, [Utf8String]) = Map();
+    initial .bugs: Map(int, [Utf8String]) = Map();
+    initial hint = 0;
+    while i < arena_expr_count(arena);
+    (caps', bugs', hint') = match arena_expr_span(arena, i) {
+      #none -> (caps, bugs, hint),
+      sp -> if sp.start.raw >= source_len { (caps, bugs, hint) } else {
+        (owner_opt, next_hint) = find_owner_slot(slots, sp.start.raw, hint);
+        match owner_opt {
+          #none -> (caps, bugs, next_hint),
+          owner -> match arena_expr(arena, i) {
+            #atom(sym) -> if interner_resolve_or_empty(it, sym) == "bug" {
+              (caps, map_push_str(bugs, owner, "#bug"), next_hint)
+            } else { (caps, bugs, next_hint) },
+            #field(f) -> {
+              fname = interner_resolve_or_empty(it, f.field);
+              if is_known_port_name(fname) { (map_push_str(caps, owner, fname), bugs, next_hint) } else {
+                (caps, bugs, next_hint)
+              }
+            },
+            #safeField(sf) -> {
+              fname = interner_resolve_or_empty(it, sf.field);
+              if is_known_port_name(fname) { (map_push_str(caps, owner, fname), bugs, next_hint) } else {
+                (caps, bugs, next_hint)
+              }
+            },
+            _ -> (caps, bugs, next_hint),
+          },
+        }
+      },
+    };
+  };
+  (es.caps, es.bugs)
+}
+
+/// Scans AST statements to attribute push/emit port writes to owning slots.
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner (`StringInterner`).
+/// - [source_len]: UTF-8 source byte length.
+/// - [slots]: Span-sorted [FnAuthorityFacts] slots.
+/// - [caps_init]: Initial capability map produced by [scan_expr_authority].
+///
+/// ## Returns
+/// Pair `(caps_map, effs_map)` indexed by slot position.
+scan_stmt_authority(
+  arena: AstArena,
+  it: StringInterner,
+  source_len: int,
+  slots: [FnAuthorityFacts],
+  caps_init: Map(int, [Utf8String]),
+) -> (Map(int, [Utf8String]), Map(int, [Utf8String])) {
+  ss = loop i {
+    initial .caps = caps_init;
+    initial .effs: Map(int, [Utf8String]) = Map();
+    initial hint = 0;
+    while i < arena_stmt_count(arena);
+    (caps', effs', hint') = match arena_stmt_span(arena, i) {
+      #none -> (caps, effs, hint),
+      sp -> if sp.start.raw >= source_len { (caps, effs, hint) } else {
+        (owner_opt, next_hint) = find_owner_slot(slots, sp.start.raw, hint);
+        match owner_opt {
+          #none -> (caps, effs, next_hint),
+          owner -> {
+            target_opt = match arena_stmt(arena, i) {
+              #push(p) -> p.target,
+              #emit(e) -> e.target,
+              _ -> #none,
+            };
+            match target_opt {
+              #none -> (caps, effs, next_hint),
+              tgt -> match push_target_port_label(tgt, it) {
+                #none -> (caps, effs, next_hint),
+                lbl -> (
+                  map_push_str(caps, owner, lbl),
+                  map_push_str(effs, owner, "writesExternal"),
+                  next_hint,
+                ),
+              },
+            }
+          },
+        }
+      },
+    };
+  };
+  (ss.caps, ss.effs)
+}

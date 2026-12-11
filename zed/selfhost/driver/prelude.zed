@@ -10,6 +10,8 @@ import driver.prelude_scan.{
   scan_code_ident_tokens,
 };
 
+import driver.s2_core.text.{str_contains_substr};
+
 import hash.digest.{Digest};
 
 import resolve.deps.sort.{sort_dedup_ints};
@@ -59,7 +61,7 @@ struct PreludeDeclItem { name: Utf8String, kind: PreludeDeclKind, is_local: bool
 /// - [sources]: Embedded prelude unit source strings in canonical order.
 ///
 /// ## Returns
-/// 256-bit prelude [Digest].
+/// 256-bit prelude `Digest`.
 embedded_prelude_hash(sources: [Utf8String]) -> Digest = compute_embedded_prelude_hash(sources);
 
 /// Returns the sorted canonical public export names exposed by the embedded standard Zed prelude.
@@ -182,6 +184,55 @@ emit_transitive_prelude(
   (rendered ++ "\n", selected.len)
 }
 
+/// Expands trig AD companion exports (`sin` <-> `cos`, `tan` -> `cos`/`sin`) when [source] calls AD ops.
+///
+/// Mirrors `prelude::expand_ad_math_companions`.
+///
+/// ## Params
+/// - [source]: Raw user Zed source text.
+/// - [exports]: Public prelude export name set.
+/// - [needed]: Initial referenced prelude export names.
+///
+/// ## Returns
+/// Extended prelude name list with required AD trig companions appended.
+expand_ad_math_companions(
+  source: Utf8String,
+  exports: Set(Utf8String),
+  needed: [Utf8String],
+) -> [Utf8String] {
+  mentions_ad = str_contains_substr(source, "jvp(")
+    || str_contains_substr(source, "vjp(")
+    || str_contains_substr(source, "grad(")
+    || str_contains_substr(source, "gradient(")
+    || str_contains_substr(source, "hvp(")
+    || str_contains_substr(source, "diff(")
+    || str_contains_substr(source, "derivative(");
+  if !mentions_ad { needed } else {
+    init_seen = loop i {
+      initial .s: Set(Utf8String) = Set();
+      while i < needed.len;
+      s' = s.insert(get_str(needed, i, ""));
+    }.s;
+    pairs = [("sin", "cos"), ("cos", "sin"), ("tan", "cos"), ("tan", "sin")];
+    loop i {
+      initial .out = needed;
+      initial seen = init_seen;
+      while i < pairs.len;
+      (no, ns) = match pairs[i] {
+        #outOfBounds -> (out, seen),
+        pair -> {
+          (src_name, comp) = pair;
+          if seen.contains(src_name) && exports.contains(comp) && !seen.contains(comp) {
+            (out.push(comp), seen.insert(comp))
+          } else { (out, seen) }
+        },
+      };
+      out' = no;
+      seen' = ns;
+    }.out
+  }
+}
+
 /// Combines user [source] with demand-linked prelude [items], preserving user byte offsets unchanged.
 ///
 /// ## Params
@@ -205,9 +256,15 @@ prepare_source_with_prelude_items(
   if !use_prelude || !might_reference_embedded_prelude(source) || needed_public.len == 0 {
     PreparedPreludeSource(source:, prelude_used: false, included_decls: 0, trusted_prelude_start: #none)
   } else {
+    exports = loop i {
+      initial .es: Set(Utf8String) = Set();
+      while i < items.len;
+      es' = match items[i] { #outOfBounds -> es, it -> if !it.is_local then es.insert(it.name) else es };
+    }.es;
+    eff_needed = expand_ad_math_companions(source, exports, needed_public);
     (emitted, count) = emit_transitive_prelude(
       items,
-      needed_public,
+      eff_needed,
       user_top_vals,
       user_top_types,
       Set(),

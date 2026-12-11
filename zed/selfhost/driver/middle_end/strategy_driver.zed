@@ -1,0 +1,397 @@
+//! Strategy-driven middle-end pass scheduling, safe niche classification + `DdgEdgeRank` / `TraceOrderCert`
+//! proof-unlock computation, and codegen lowering-plan validation (`R7-00/zed-trivial-proofs`,
+//! `R7-00/zed-opt-strategy`).
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/strategy_driver.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.middle_end.guard.{MiddleEndLevel, MiddleEndReport};
+
+import driver.middle_end.strategy_driver_tables as tbl;
+
+import driver.middle_end.strategy_driver_validate as val;
+
+import driver.s2_core.types.{DriverError};
+
+import hash.digest.{Digest, digest_zero};
+
+import intern.interner.{StringInterner};
+
+import verify.trace_order.{verify_trace_order_cert};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{ValueId};
+
+import zir.niche.{classify_canonical_niche, niche_context_default};
+
+/// Re-exported optimization strategy mode enum.
+type OptStrategyMode = tbl.OptStrategyMode;
+
+/// Re-exported optimization stage identifier enum.
+type OptStageId = tbl.OptStageId;
+
+/// Re-exported backend target kind enum.
+type TargetKind = tbl.TargetKind;
+
+/// Re-exported Cranelift lowering pass identifier enum.
+type LoweringPassId = tbl.LoweringPassId;
+
+/// Returns the host native [TargetKind].
+///
+/// ## Returns
+/// Host [TargetKind].
+host_target_kind() -> TargetKind = tbl.host_target_kind();
+
+/// Returns `true` iff [v] originates inside a `#parBoolBranch` region or `#parBool` node.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [v]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff `#parBool`-originated.
+is_par_bool_value(m: ZirModule, v: ValueId) -> bool = val.is_par_bool_value(m, v);
+
+/// Validated middle-end and backend pass schedule produced by [select_and_validate_strategy].
+///
+/// ## Fields
+/// - [mode]: Active [OptStrategyMode] driving this schedule.
+/// - [target]: Validated target architecture [TargetKind].
+/// - [cryptosafe]: Whether `@cryptosafe` constant-time rules were enforced.
+/// - [run_laws]: Execute Tier-1 algebraic laws.
+/// - [run_fusion]: Execute Weld loop/builder fusion.
+/// - [run_egraph]: Execute Tier-2 e-graph saturation and extraction.
+/// - [run_newton_fix]: Execute Newtonian semiring cost/fixpoint checks.
+/// - [run_niche_unlocks]: Compute safe niche unboxing unlocks.
+/// - [run_ddg_unlocks]: Compute `DdgEdgeRank` / `TraceOrderCert` unlocks.
+/// - [active_stage_count]: Number of validated optimization stages in the plan.
+/// - [catalog_unlock_count]: Distinct proof-catalog unlock entries backing the active stages.
+/// - [opt_plan_digest]: Canonical BLAKE3 digest from `validate_opt_strategy_plan`.
+/// - [phase_pipeline_digest]: Canonical BLAKE3 digest from `validate_phase_pipeline`.
+/// - [codegen_plan_digest]: Canonical BLAKE3 digest from `validate_codegen_passes_zero_alloc`.
+struct StrategySchedule {
+  mode: OptStrategyMode,
+  target: TargetKind,
+  cryptosafe: bool,
+  run_laws: bool,
+  run_fusion: bool,
+  run_egraph: bool,
+  run_newton_fix: bool,
+  run_niche_unlocks: bool,
+  run_ddg_unlocks: bool,
+  active_stage_count: int,
+  catalog_unlock_count: int,
+  opt_plan_digest: Digest,
+  phase_pipeline_digest: Digest,
+  codegen_plan_digest: Digest,
+}
+
+/// Real module-derived proof-unlock metrics computed by [compute_module_proof_unlocks].
+///
+/// ## Fields
+/// - [strategy_digest]: Combined strategy digest (`opt` + `phase` + `codegen`).
+/// - [codegen_plan_digest]: Codegen lowering-plan digest.
+/// - [unlocked_proof_count]: Total proof-driven optimization unlocks (catalog + niche + DDG).
+/// - [catalog_unlocks]: Distinct catalog proof-unlock entries active in the schedule.
+/// - [niche_unboxed]: Values classified into 8-byte unboxed/niched registers.
+/// - [niche_tag_elided]: Values whose union tag bits or singleton wrappers were eliminated.
+/// - [ddg_vectorizable]: Values certified eligible for alias-free affine vectorization.
+/// - [ddg_non_affine_guards]: Values guarded by a non-affine swizzle (`is_affine == false`).
+/// - [ddg_hyperplanes]: Certified `d`-D hyperplane wavefront tiling unlocks.
+/// - [ddg_bounded_lookbacks]: Certified zero-check bounded frame lookback unlocks.
+/// - [ddg_report_digest]: Canonical BLAKE3 digest of the DDG unlock report (`digest_zero()` if none).
+struct ProofUnlockSummary {
+  strategy_digest: Digest,
+  codegen_plan_digest: Digest,
+  unlocked_proof_count: int,
+  catalog_unlocks: int,
+  niche_unboxed: int,
+  niche_tag_elided: int,
+  ddg_vectorizable: int,
+  ddg_non_affine_guards: int,
+  ddg_hyperplanes: int,
+  ddg_bounded_lookbacks: int,
+  ddg_report_digest: Digest,
+}
+
+/// Zeroed default [ProofUnlockSummary].
+///
+/// ## Returns
+/// Default [ProofUnlockSummary].
+proof_unlock_summary_default() -> ProofUnlockSummary = ProofUnlockSummary(
+  strategy_digest: digest_zero(),
+  codegen_plan_digest: digest_zero(),
+  unlocked_proof_count: 0,
+  catalog_unlocks: 0,
+  niche_unboxed: 0,
+  niche_tag_elided: 0,
+  ddg_vectorizable: 0,
+  ddg_non_affine_guards: 0,
+  ddg_hyperplanes: 0,
+  ddg_bounded_lookbacks: 0,
+  ddg_report_digest: digest_zero(),
+);
+
+/// Zero-allocation `@cryptosafe` strategy validation result returned by [validate_cryptosafe_fast_path].
+///
+/// ## Fields
+/// - [strategy_digest]: Validated optimization plan digest for `#osmCryptosafe`.
+/// - [codegen_strategy_digest]: Validated codegen lowering-plan digest under `@cryptosafe`.
+/// - [catalog_unlocks]: Distinct `@cryptosafe`-admissible proof-unlock entries.
+struct CryptosafeFastPlan { strategy_digest: Digest, codegen_strategy_digest: Digest, catalog_unlocks: int }
+
+/// Maps `(level, has_cryptosafe)` onto the authoritative [OptStrategyMode] (`select_strategy_mode`).
+///
+/// ## Params
+/// - [level]: Active `MiddleEndLevel`.
+/// - [has_cryptosafe]: `true` when the module declares any `@cryptosafe` function.
+///
+/// ## Returns
+/// `#none` for `#meOff`, otherwise `#some(OptStrategyMode)`.
+select_strategy_mode(level: MiddleEndLevel, has_cryptosafe: bool) -> #none
+  | #some(OptStrategyMode) = match level {
+  #meOff -> #none,
+  #meDebug -> if has_cryptosafe then #some(#osmCryptosafe) else #some(#osmDebug),
+  #meRelease -> if has_cryptosafe then #some(#osmCryptosafe) else #some(#osmR7EGraphSpeed),
+};
+
+/// Returns `true` iff [stages] contains [target].
+local stages_contain(stages: [OptStageId], target: OptStageId) -> bool = loop i {
+  initial .found = false;
+  while i < stages.len && !found;
+  if (stages[i] else #outOfBounds -> #osZedVerifyCertEmit) == target {
+    found' = true;
+  };
+}.found;
+
+/// Validates the concrete optimization and codegen lowering plans for a non-`Off` [mode].
+///
+/// Mirrors `crates/zed-driver/src/middle_end/strategy_driver.rs::validate_strategy_for_mode`.
+///
+/// ## Params
+/// - [mode]: Non-`Off` [OptStrategyMode].
+/// - [level]: Requested `MiddleEndLevel`.
+/// - [target]: Target architecture [TargetKind].
+///
+/// ## Returns
+/// `#ok(StrategySchedule)` or `#err(DriverError)`.
+validate_strategy_for_mode(mode: OptStrategyMode, level: MiddleEndLevel, target: TargetKind) -> #ok(
+  StrategySchedule,
+)
+  | #err(DriverError) {
+  has_cs = mode == #osmCryptosafe;
+  stages = tbl.opt_pipeline_for_mode(mode);
+  match val.validate_opt_strategy_plan(mode, stages) {
+    #err(e) -> #err(e),
+    #ok(opt_plan_digest) -> {
+      phase_pipeline_digest = val.validate_phase_pipeline_digest(mode);
+      clif_passes = if level == #meDebug && !has_cs { tbl.clif_debug_passes() } else {
+        tbl.cranelift_default_pipeline()
+      };
+      match val.validate_codegen_passes_zero_alloc(target, clif_passes, has_cs) {
+        #err(e) -> #err(e),
+        #ok(codegen_plan_digest) -> match val.count_validated_stage_unlocks(stages, has_cs) {
+          #err(e) -> #err(e),
+          #ok(catalog_unlock_count) -> #ok(
+            StrategySchedule(
+              mode:,
+              target:,
+              cryptosafe: has_cs,
+              run_laws: stages_contain(stages, #osTier1LinearCanonicalizer),
+              run_fusion: stages_contain(stages, #osWeldBuilderFusion),
+              run_egraph: stages_contain(stages, #osTier2AcEGraphSaturation),
+              run_newton_fix: stages_contain(stages, #osNewtonSemiringFixpoint),
+              run_niche_unlocks: stages_contain(stages, #osSafeNicheUnboxing),
+              run_ddg_unlocks: stages_contain(stages, #osDdgHyperplaneAndLookback),
+              active_stage_count: stages.len,
+              catalog_unlock_count:,
+              opt_plan_digest:,
+              phase_pipeline_digest:,
+              codegen_plan_digest:,
+            ),
+          ),
+        },
+      }
+    },
+  }
+}
+
+/// Selects and validates both optimization and codegen lowering plans for `(level, has_cryptosafe, target)`.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/strategy_driver.rs::select_and_validate_strategy`.
+///
+/// ## Params
+/// - [level]: Requested `MiddleEndLevel`.
+/// - [has_cryptosafe]: Whether module declares `@cryptosafe`.
+/// - [target]: Target architecture [TargetKind].
+///
+/// ## Returns
+/// `#ok(#none)` for `#meOff`, `#ok(#some(StrategySchedule))`, or `#err(DriverError)`.
+select_and_validate_strategy(level: MiddleEndLevel, has_cryptosafe: bool, target: TargetKind) -> #ok(
+  #none | #some(StrategySchedule),
+)
+  | #err(DriverError) = match select_strategy_mode(level, has_cryptosafe) {
+  #none -> #ok(#none),
+  #some(mode) -> match validate_strategy_for_mode(mode, level, target) {
+    #err(e) -> #err(e),
+    #ok(sched) -> #ok(#some(sched)),
+  },
+};
+
+/// Validates [stages] under `#osmCryptosafe` rules (`validate_cryptosafe_stages_zero_alloc`).
+///
+/// ## Params
+/// - [stages]: Candidate `@cryptosafe` stage sequence.
+///
+/// ## Returns
+/// `#ok(Digest)` or `#err(DriverError)`.
+validate_cryptosafe_stages_zero_alloc(stages: [OptStageId]) -> #ok(Digest)
+  | #err(DriverError) = val.validate_opt_strategy_plan(#osmCryptosafe, stages);
+
+/// Validates [passes] on [target] under [is_cryptosafe] (`validate_codegen_passes_zero_alloc`).
+///
+/// ## Params
+/// - [target]: Target architecture.
+/// - [passes]: Lowering pass sequence.
+/// - [is_cryptosafe]: Whether `@cryptosafe` applies.
+///
+/// ## Returns
+/// `#ok(Digest)` or `#err(DriverError)`.
+validate_codegen_passes_zero_alloc(target: TargetKind, passes: [LoweringPassId], is_cryptosafe: bool) -> #ok(
+  Digest,
+)
+  | #err(DriverError) = val.validate_codegen_passes_zero_alloc(target, passes, is_cryptosafe);
+
+/// Fast-path `@cryptosafe` strategy and lowering-plan validator (`validate_cryptosafe_fast_path`).
+///
+/// Mirrors `crates/zed-driver/src/middle_end/strategy_driver.rs::validate_cryptosafe_fast_path`.
+///
+/// ## Params
+/// - [target]: Target architecture [TargetKind].
+///
+/// ## Returns
+/// `#ok(CryptosafeFastPlan)` or `#err(DriverError)`.
+validate_cryptosafe_fast_path(target: TargetKind) -> #ok(CryptosafeFastPlan) | #err(DriverError) {
+  stages = tbl.opt_pipeline_for_mode(#osmCryptosafe);
+  match validate_cryptosafe_stages_zero_alloc(stages) {
+    #err(e) -> #err(e),
+    #ok(strategy_digest) -> match validate_codegen_passes_zero_alloc(
+      target,
+      tbl.cranelift_default_pipeline(),
+      true,
+    ) {
+      #err(e) -> #err(e),
+      #ok(codegen_strategy_digest) -> match val.count_validated_stage_unlocks(stages, true) {
+        #err(e) -> #err(e),
+        #ok(catalog_unlocks) -> #ok(
+          CryptosafeFastPlan(strategy_digest:, codegen_strategy_digest:, catalog_unlocks:),
+        ),
+      },
+    },
+  }
+}
+
+/// Computes module-level safe niche unboxing and `DdgEdgeRank`/`TraceOrderCert` unlocks in `O(V + E)`.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/strategy_driver.rs::compute_module_proof_unlocks`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [trace_cert]: Optional `TraceOrderCert`.
+/// - [schedule]: Active validated [StrategySchedule].
+///
+/// ## Returns
+/// `#ok(ProofUnlockSummary)` or `#err(DriverError)`.
+compute_module_proof_unlocks(
+  m: ZirModule,
+  trace_cert: #none | #some(TraceOrderCert),
+  schedule: StrategySchedule,
+) -> #ok(ProofUnlockSummary) | #err(DriverError) {
+  niche_st = if !schedule.run_niche_unlocks { (0, 0) } else {
+    ctx = niche_context_default();
+    st = loop i {
+      initial .unboxed = 0;
+      initial .elided = 0;
+      while i < m.edge_facts.len;
+      ef = m.edge_facts[i] else #outOfBounds -> edge_fact_unknown();
+      plan = classify_canonical_niche(ef.ty, ef.domain, ctx);
+      if plan.register_bytes == 8 {
+        unboxed' = unboxed + 1;
+      };
+      if plan.tag_bits_eliminated {
+        elided' = elided + 1;
+      };
+    };
+    (st.unboxed, st.elided)
+  };
+  (niche_unboxed, niche_tag_elided) = niche_st;
+  has_cert = match trace_cert { #none -> false, #some(_) -> true };
+  run_ddg = schedule.run_ddg_unlocks && (m.ddg_ranks.len > 0 || m.frame_plans.len > 0 || has_cert);
+  (ddg_vec, ddg_na, ddg_hp, ddg_lb, ddg_digest) = if run_ddg { val.summarize_ddg_ranks(m, trace_cert) } else {
+    (0, 0, 0, 0, digest_zero())
+  };
+  strategy_digest = val.combine_strategy_digests(
+    schedule.opt_plan_digest,
+    schedule.phase_pipeline_digest,
+    schedule.codegen_plan_digest,
+  );
+  unlocked = schedule.catalog_unlock_count + niche_unboxed + ddg_vec + ddg_hp + ddg_lb;
+  #ok(
+    ProofUnlockSummary(
+      strategy_digest:,
+      codegen_plan_digest: schedule.codegen_plan_digest,
+      unlocked_proof_count: unlocked,
+      catalog_unlocks: schedule.catalog_unlock_count,
+      niche_unboxed:,
+      niche_tag_elided:,
+      ddg_vectorizable: ddg_vec,
+      ddg_non_affine_guards: ddg_na,
+      ddg_hyperplanes: ddg_hp,
+      ddg_bounded_lookbacks: ddg_lb,
+      ddg_report_digest: ddg_digest,
+    ),
+  )
+}
+
+/// Enriches [report] after DDG rank and module-bound [trace_cert] attachment on [m_opt].
+///
+/// Mirrors `crates/zed-driver/src/middle_end/strategy_driver.rs::enrich_report_with_ddg_unlocks`, returning
+/// [report] unchanged on non-`--total` recursive SCCs (`#toUncertifiedRecursiveScc`) or `#parBool`-originated
+/// `#toUngroundedBranchInduced`, while failing closed on all digest/structural errors.
+///
+/// ## Params
+/// - [report]: Incoming `MiddleEndReport`.
+/// - [m_opt]: Optional residual `ZirModule`.
+/// - [trace_cert]: Optional module-bound `TraceOrderCert`.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `#ok(updated_report)` or `#err(DriverError)`.
+enrich_report_with_ddg_unlocks(
+  report: MiddleEndReport,
+  m_opt: #none | #some(ZirModule),
+  trace_cert: #none | #some(TraceOrderCert),
+  interner: StringInterner,
+) -> #ok(MiddleEndReport) | #err(DriverError) {
+  if !report.applied || report.level != #meRelease { #ok(report) } else {
+    match (m_opt, trace_cert) {
+      (#some(m), #some(cert)) -> match verify_trace_order_cert(m, cert, interner) {
+        #err(#toUncertifiedRecursiveScc(_)) -> #ok(report),
+        #err(#toUngroundedBranchInduced(val_id)) -> if val.is_par_bool_value(m, val_id) { #ok(report) } else {
+          #err(val.strat_err("ungrounded branch-induced DDG rank"))
+        },
+        #err(_) -> #err(val.strat_err("trace-order certificate verification failed")),
+        #ok(_) -> {
+          (vec_cnt, _, hp_cnt, lb_cnt, _) = val.summarize_ddg_ranks(m, #some(cert));
+          extra = vec_cnt + hp_cnt + lb_cnt;
+          #ok(report with { ddg_vectorizable = vec_cnt, proof_unlocks = report.proof_unlocks + extra })
+        },
+      },
+      _ -> #ok(report),
+    }
+  }
+}

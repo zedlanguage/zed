@@ -1,0 +1,387 @@
+//! Secret-frame isolation, pre-patch W^X page snapshots, summary projection, tombstoning, and native value
+//! reconciliation helpers backing `driver.live_patch.live_resume` (`design/05-08`, `05-09`).
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/live_resume.rs
+
+import driver.live_eval.cap.{WxPageId};
+
+import driver.live_eval.interp_cast_str.{LiveVal};
+
+import driver.live_patch.code_table.{LiveCodeTable, LiveFnSlot, WxCodePage, live_code_table_new};
+
+import driver.live_patch.diff.{ReactiveDiffPlan};
+
+import driver.live_patch.live_exec.{live_val_to_heap_word};
+
+import driver.live_patch.live_exec_zir.{ExtractedZirModule};
+
+import driver.live_patch.reconcile.{LiveValueStore, value_store_migrate_record, value_store_reconcile_cells};
+
+import driver.live_patch.reconcile_handles.{value_store_reconcile_closures, value_store_reconcile_handles};
+
+import driver.live_patch.stack_osr.{LiveStackSnapshot};
+
+import driver.live_patch.txn.{RecordMigrateReq};
+
+import driver.live_patch.types.{LiveHeapState, LivePatchError, LivePatchReport, LiveWord, live_heap_release};
+
+import driver.live_patch.wx_bridge.{wx_tombstone_slot};
+
+import driver.live_patch.wx_bridge_ops.{
+  WxCodeTable,
+  wx_code_table_slot_by_name,
+  wx_code_table_slot_wx_page_id,
+};
+
+import driver.live_patch.wx_bridge_undo.{WxPatchCap};
+
+import driver.live_patch.wx_invoke.{wx_invoke_native_slot_ref};
+
+import driver.s1_core.text.{dec_str};
+
+import hash.digest.{Digest};
+
+import zir.arr.{get_int, get_str};
+
+/// Checks all active stack frames for `#secret`/`@cryptosafe` functions, refusing untrusted or unauthorized
+/// live patches fail-closed.
+///
+/// Mirrors `live_resume::check_active_secret_frames`.
+///
+/// ## Params
+/// - [code]: Active [WxCodeTable].
+/// - [stack]: Captured [LiveStackSnapshot].
+/// - [cap]: Active [WxPatchCap].
+///
+/// ## Returns
+/// `#ok(bool)` indicating whether any active secret frame was present, or `#err(LivePatchError)`.
+check_active_secret_frames(code: WxCodeTable, stack: LiveStackSnapshot, cap: WxPatchCap) -> #ok(bool)
+  | #err(LivePatchError) {
+  st = loop i {
+    initial .has_secret = false;
+    initial .err: LivePatchError | #none = #none;
+    while i < stack.frames.len && err is #none;
+    (nh, ne) = match stack.frames[i] {
+      #outOfBounds -> (has_secret, err),
+      frame -> match code.slots.get(frame.fn_slot) {
+        #notFound -> (has_secret, err),
+        sl -> if !sl.uses_secret_or_cryptosafe { (has_secret, err) } else if cap.source_taint == #untrusted
+          || !cap.allow_secret_access {
+          (
+            true,
+            #lpCapabilityDenied(
+              "active #secret/@cryptosafe frame "
+                ++ dec_str(frame.fn_slot)
+                ++ " forbids untrusted or unauthorized patch",
+            ),
+          )
+        } else { (true, err) },
+      },
+    };
+    has_secret' = nh;
+    err' = ne;
+  };
+  match st.err { #none -> #ok(st.has_secret), e -> #err(e) }
+}
+
+/// Captures a pre-patch map `FnSlotId -> WxPageId` for every active stack frame backed by a live W^X page.
+///
+/// Mirrors `live_resume::snapshot_frame_wx_pages`.
+///
+/// ## Params
+/// - [code]: Active [WxCodeTable].
+/// - [stack]: Captured [LiveStackSnapshot].
+///
+/// ## Returns
+/// Map from active `FnSlotId` to its pre-patch `WxPageId`.
+snapshot_frame_wx_pages(code: WxCodeTable, stack: LiveStackSnapshot) -> Map(int, WxPageId) = loop i {
+  initial .m: Map(int, WxPageId) = Map();
+  while i < stack.frames.len;
+  m' = match stack.frames[i] {
+    #outOfBounds -> m,
+    frame -> match wx_code_table_slot_wx_page_id(code, frame.fn_slot) {
+      #none -> m,
+      #some(pid) -> m.set(frame.fn_slot, pid),
+    },
+  };
+}.m;
+
+/// Projects a [WxCodeTable] onto a summary [LiveCodeTable] for shared reconciliation and recovery stages.
+///
+/// ## Params
+/// - [wx]: Source [WxCodeTable].
+///
+/// ## Returns
+/// Projected [LiveCodeTable] carrying matching slot versions, hashes, epochs, and tombstones.
+wx_code_to_summary_table(wx: WxCodeTable) -> LiveCodeTable {
+  skeys = wx.slots.keys();
+  proj_slots = loop i {
+    initial .m: Map(int, LiveFnSlot) = Map();
+    while i < skeys.len;
+    sid = get_int(skeys, i, -1);
+    m' = match wx.slots.get(sid) {
+      #notFound -> m,
+      s -> {
+        cp: WxCodePage | #none = match s.code_page {
+          #none -> #none,
+          #some(bp) -> WxCodePage(
+            slot: bp.slot,
+            version: bp.version,
+            published_epoch: bp.published_epoch,
+            code_digest: bp.code_digest,
+            code_bytes: bp.code_bytes,
+            sealed_rx: bp.sealed_rx,
+          ),
+        };
+        m.set(
+          sid,
+          LiveFnSlot(
+            slot: s.slot,
+            name: s.name,
+            version: s.version,
+            sig_hash: s.sig_hash,
+            alpha_hash: s.alpha_hash,
+            tier: s.tier,
+            zir_digest: s.zir_digest,
+            code_page: cp,
+            epoch: s.epoch,
+            tombstoned: s.tombstoned,
+            required_caps: s.required_caps,
+            reads_external: s.reads_external,
+            writes_external: s.writes_external,
+            callees: s.callees,
+            callers: s.callers,
+            dependent_specializations: s.dependent_specializations,
+            dependent_retained_ports: s.dependent_retained_ports,
+          ),
+        )
+      },
+    };
+  }.m;
+  live_code_table_new() with {
+    next_slot_id = wx.next_slot_id,
+    current_epoch = wx.current_epoch,
+    slots = proj_slots,
+    by_name = wx.by_name,
+    pinned_epochs = wx.pinned_epochs,
+  }
+}
+
+/// Tombstones every function listed in [removed_names], failing closed if a name also appears in [emod] or
+/// does not exist in [code].
+///
+/// Mirrors `LivePatchEngine::tombstone_removed_names`.
+///
+/// ## Params
+/// - [code]: Active [WxCodeTable].
+/// - [cap]: Active [WxPatchCap].
+/// - [emod]: Replacement [ExtractedZirModule].
+/// - [removed_names]: Names requested for removal.
+///
+/// ## Returns
+/// `#ok((WxCodeTable, Set(int)))` or `#err(LivePatchError)`.
+tombstone_removed_names(
+  code: WxCodeTable,
+  cap: WxPatchCap,
+  emod: ExtractedZirModule,
+  removed_names: [Utf8String],
+) -> #ok((WxCodeTable, Set(int))) | #err(LivePatchError) {
+  new_names = loop i {
+    initial .s: Set(Utf8String) = Set();
+    while i < emod.entries.len;
+    s' = match emod.entries[i] { #outOfBounds -> s, ent -> s.insert(ent.spec.name) };
+  }.s;
+  st = loop i {
+    initial .c = code;
+    initial .rset: Set(int) = Set();
+    initial .err: LivePatchError | #none = #none;
+    while i < removed_names.len && err is #none;
+    name = get_str(removed_names, i, "");
+    (nc, nr, ne) = if new_names.contains(name) {
+      (
+        c,
+        rset,
+        #lpIntegrityViolation("function `" ++ name ++ "` cannot appear in both removed_names and new_source"),
+      )
+    } else {
+      match wx_code_table_slot_by_name(c, name) {
+        #none -> (c, rset, #lpIntegrityViolation("cannot remove unknown function `" ++ name ++ "`")),
+        #some(slot) -> match wx_tombstone_slot(c, cap, slot) {
+          #err(e) -> (c, rset, e),
+          #ok(p) -> {
+            (c2, _) = p;
+            (c2, rset.insert(slot), err)
+          },
+        },
+      }
+    };
+    c' = nc;
+    rset' = nr;
+    err' = ne;
+  };
+  match st.err { #none -> #ok((st.c, st.rset)), e -> #err(e) }
+}
+
+/// Evaluates dirty memo cells natively through [code] using [memo_eval_args] to produce updated words.
+local build_native_reeval_words(
+  code: WxCodeTable,
+  values: LiveValueStore,
+  changed_slots: Set(int),
+  removed_set: Set(int),
+  memo_eval_args: Map(Utf8String, [LiveVal]),
+) -> #ok(Map(int, LiveWord)) | #err(LivePatchError) {
+  ckeys = values.cells.keys();
+  st = loop i {
+    initial .out: Map(int, LiveWord) = Map();
+    initial .err: LivePatchError | #none = #none;
+    while i < ckeys.len && err is #none;
+    vid = get_int(ckeys, i, -1);
+    (no, ne) = match values.cells.get(vid) {
+      #notFound -> (out, err),
+      cell -> if changed_slots.contains(cell.producer) && !removed_set.contains(cell.producer) {
+        args: [LiveVal] = memo_eval_args.get(cell.args_digest.to_hex) else #notFound -> [];
+        match wx_invoke_native_slot_ref(code, cell.producer, args) {
+          #err(e) -> (out, e),
+          #ok(val) -> match live_val_to_heap_word(LiveHeapState(live_objects: 0), val) {
+            #err(e) -> (out, e),
+            #ok(pair) -> {
+              (tmp_h, w) = pair;
+              match live_heap_release(tmp_h, w) { #err(e) -> (out, e), #ok(_) -> (out.set(vid, w), err) }
+            },
+          },
+        }
+      } else { (out, err) },
+    };
+    out' = no;
+    err' = ne;
+  };
+  match st.err { #none -> #ok(st.out), e -> #err(e) }
+}
+
+/// Result alias for [reconcile_source_values].
+type SourceReconcileRes = #ok((LiveValueStore, LiveHeapState, LivePatchReport, Set(int), Set(int)))
+  | #err(LivePatchError);
+
+/// Applies ordered record schema migrations, collecting incompatible schema IDs.
+local apply_record_migrations(
+  values: LiveValueStore,
+  heap: LiveHeapState,
+  schema_migrations: [RecordMigrateReq],
+  report: LivePatchReport,
+) -> #ok((LiveValueStore, LiveHeapState, LivePatchReport, Set(int))) | #err(LivePatchError) {
+  mig = loop i {
+    initial .cv = values;
+    initial .ch = heap;
+    initial .cr = report;
+    initial .inc: Set(int) = Set();
+    initial .err: LivePatchError | #none = #none;
+    while i < schema_migrations.len && err is #none;
+    (nv, nh, nr, ninc, ne) = match schema_migrations[i] {
+      #outOfBounds -> (cv, ch, cr, inc, err),
+      mr -> match value_store_migrate_record(cv, ch, mr.val_id, mr.plan, cr) {
+        #err(e) -> (cv, ch, cr, inc, e),
+        #ok(q) -> {
+          (v2, h2, r2, out) = q;
+          inc2 = match out { #incompatible(_, _) -> inc.insert(mr.plan.old_schema_id), _ -> inc };
+          (v2, h2, r2, inc2, err)
+        },
+      },
+    };
+    cv' = nv;
+    ch' = nh;
+    cr' = nr;
+    inc' = ninc;
+    err' = ne;
+  };
+  match mig.err { #none -> #ok((mig.cv, mig.ch, mig.cr, mig.inc)), e -> #err(e) }
+}
+
+/// Reconciles memo cells (via native W^X re-evaluation), structural record migrations, live closures, and
+/// retained handles against updated [code].
+///
+/// Mirrors `LivePatchEngine::reconcile_source_values`.
+///
+/// ## Params
+/// - [code]: Updated [WxCodeTable].
+/// - [values]: Live value store.
+/// - [heap]: Live heap tracker.
+/// - [diff]: Computed [ReactiveDiffPlan].
+/// - [removed_set]: Tombstoned function slots.
+/// - [schema_migrations]: Structural record schema migrations.
+/// - [new_capture_layouts]: Updated closure capture layouts keyed by slot.
+/// - [new_handle_descriptors]: Updated handle descriptors keyed by handle ID.
+/// - [memo_eval_args]: Argument arrays keyed by `args_digest.to_hex`.
+/// - [report]: Accumulating [LivePatchReport].
+///
+/// ## Returns
+/// [SourceReconcileRes].
+reconcile_source_values(
+  code: WxCodeTable,
+  values: LiveValueStore,
+  heap: LiveHeapState,
+  diff: ReactiveDiffPlan,
+  removed_set: Set(int),
+  schema_migrations: [RecordMigrateReq],
+  new_capture_layouts: Map(int, Digest),
+  new_handle_descriptors: Map(int, Digest),
+  memo_eval_args: Map(Utf8String, [LiveVal]),
+  report: LivePatchReport,
+) -> SourceReconcileRes = match build_native_reeval_words(
+  code,
+  values,
+  diff.changed_slots,
+  removed_set,
+  memo_eval_args,
+) {
+  #err(e) -> #err(e),
+  #ok(reeval_words) -> {
+    summary = wx_code_to_summary_table(code);
+    match value_store_reconcile_cells(
+      values,
+      heap,
+      summary,
+      diff.changed_slots,
+      removed_set,
+      reeval_words,
+      report,
+    ) {
+      #err(e) -> #err(e),
+      #ok(t3) -> {
+        (v1, h1, r1) = t3;
+        match apply_record_migrations(v1, h1, schema_migrations, r1) {
+          #err(e) -> #err(e),
+          #ok(q1) -> {
+            (vm, hm, rm, inc_set) = q1;
+            match value_store_reconcile_closures(
+              vm,
+              hm,
+              summary,
+              diff.changed_slots,
+              removed_set,
+              new_capture_layouts,
+              rm,
+            ) {
+              #err(e) -> #err(e),
+              #ok(q2) -> {
+                (v3, h3, r3, stale_list) = q2;
+                stale_set = loop i {
+                  initial .s: Set(int) = Set();
+                  while i < stale_list.len;
+                  s' = s.insert(get_int(stale_list, i, -1));
+                }.s;
+                (v4, r4) = value_store_reconcile_handles(
+                  v3,
+                  diff.invalidated_retained_ports,
+                  removed_set,
+                  new_handle_descriptors,
+                  r3,
+                );
+                #ok((v4, h3, r4, stale_set, inc_set))
+              },
+            }
+          },
+        }
+      },
+    }
+  },
+};

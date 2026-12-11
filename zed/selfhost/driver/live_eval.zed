@@ -34,7 +34,7 @@ import zir.ir_ids.{FuncId};
 
 import zir.rc_model.{ModuleRcPlan};
 
-/// Verifies an externally constructed, `mix`-specialized, or runtime-assembled [ZirModule] fail-closed before
+/// Verifies an externally constructed, `mix`-specialized, or runtime-assembled `ZirModule` fail-closed before
 /// interpretation or W^X splicing.
 ///
 /// Mirrors `live_eval::verify_external_zir`.

@@ -1,10 +1,56 @@
-//! Thin pure entrypoint for the `zedc` compiler CLI.
+//! Thin pure entrypoint for the `zedc` compiler CLI including FFI isolate child-worker dispatch.
 //!
 //! Mirrors: crates/zedc/src/main.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import zedc.repl.cli.{dispatch_cli_pure};
 
 import zedc.zedc_lib.{CliRunOutcome, finalize_cli_outcome};
+
+/// Reserved CLI sentinel argument activating the out-of-process FFI isolate child worker.
+///
+/// Mirrors `zed_rt::ZED_ISOLATE_WORKER_ARG`.
+///
+/// ## Returns
+/// Exact sentinel `"--zed-isolate-worker"`.
+zed_isolate_worker_arg() -> Utf8String = "--zed-isolate-worker";
+
+/// Returns `true` iff `argv[1]` equals [zed_isolate_worker_arg].
+///
+/// ## Params
+/// - [argv]: Command-line arguments including program name.
+///
+/// ## Returns
+/// `true` when invoked as an FFI isolate child worker.
+is_isolate_worker_invocation(argv: [Utf8String]) -> bool {
+  argv.len >= 2 && (argv[1] else #outOfBounds -> "") == zed_isolate_worker_arg()
+}
+
+/// Runs the `zedc` CLI entrypoint purely with an injectable FFI isolate child-worker callback [run_worker].
+///
+/// Mirrors `crates/zedc/src/main.rs::main` 1-to-1.
+///
+/// ## Params
+/// - [argv]: Command-line arguments including program name (`["zedc", ...]`).
+/// - [files]: Virtual in-memory file map for pure CLI invocations.
+/// - [run_worker]: Pure callback invoked when [is_isolate_worker_invocation] is `true`.
+///
+/// ## Returns
+/// [CliRunOutcome] carrying exit code (`0..=255`), `stdout`, and `stderr`.
+zedc_main_run_with_worker(
+  argv: [Utf8String],
+  files: Map(Utf8String, Utf8String),
+  run_worker: () -> int[0..=255],
+) -> CliRunOutcome {
+  if is_isolate_worker_invocation(argv) {
+    CliRunOutcome(exit_code: run_worker(), stdout: "", stderr: "")
+  } else {
+    (res, wants_json) = dispatch_cli_pure(argv, files);
+    match res {
+      #ok(out) -> finalize_cli_outcome(#ok(out), wants_json),
+      #err(msg) -> finalize_cli_outcome(#err(msg), wants_json),
+    }
+  }
+}
 
 /// Runs the `zedc` CLI entrypoint purely against command-line tokens [argv] and virtual [files].
 ///
@@ -17,9 +63,5 @@ import zedc.zedc_lib.{CliRunOutcome, finalize_cli_outcome};
 /// ## Returns
 /// [CliRunOutcome] carrying exit code (`0..=255`), `stdout`, and `stderr`.
 zedc_main_run(argv: [Utf8String], files: Map(Utf8String, Utf8String)) -> CliRunOutcome {
-  (res, wants_json) = dispatch_cli_pure(argv, files);
-  match res {
-    #ok(out) -> finalize_cli_outcome(#ok(out), wants_json),
-    #err(msg) -> finalize_cli_outcome(#err(msg), wants_json),
-  }
+  zedc_main_run_with_worker(argv, files, () -> 0)
 }

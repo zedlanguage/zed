@@ -121,22 +121,20 @@ local sort_doc_modules(xs: [DocModule]) -> [DocModule] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + width * 2 < n then lo + width * 2 else n;
-        a = cur.slice(lo, mid);
-        b = cur.slice(mid, hi);
-        merged = loop {
-          initial i = 0;
-          initial j = 0;
-          initial out: [DocModule] = [];
-          while i < a.len || j < b.len;
-          if i >= a.len {
-            out' = out.push(b[j] else #outOfBounds -> def_m);
+        acc' = loop {
+          initial i = lo;
+          initial j = mid;
+          initial .out = acc;
+          while i < mid || j < hi;
+          if i >= mid {
+            out' = out.push(cur[j] else #outOfBounds -> def_m);
             j' = j + 1;
-          } else if j >= b.len {
-            out' = out.push(a[i] else #outOfBounds -> def_m);
+          } else if j >= hi {
+            out' = out.push(cur[i] else #outOfBounds -> def_m);
             i' = i + 1;
           } else {
-            ae = a[i] else #outOfBounds -> def_m;
-            be = b[j] else #outOfBounds -> def_m;
+            ae = cur[i] else #outOfBounds -> def_m;
+            be = cur[j] else #outOfBounds -> def_m;
             if doc_mod_le(ae, be) {
               out' = out.push(ae);
               i' = i + 1;
@@ -145,9 +143,7 @@ local sort_doc_modules(xs: [DocModule]) -> [DocModule] {
               j' = j + 1;
             };
           };
-          out
-        };
-        acc' = acc.concat(merged);
+        }.out;
         lo' = hi;
       }.acc;
       cur' = next;

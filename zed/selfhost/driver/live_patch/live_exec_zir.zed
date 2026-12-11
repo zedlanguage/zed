@@ -1,0 +1,136 @@
+//! Extracted validated ZIR module descriptors, artifact verification, and callee-slot wiring backing
+//! `driver.live_patch.live_exec` and `driver.live_patch.live_resume` (`design/05-08`).
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/live_exec.rs
+
+import driver.live_eval.{verify_external_zir};
+
+import driver.live_eval.types.{VerifiedZirArtifact};
+
+import driver.live_patch.code_table.{FnPatchSpec};
+
+import driver.live_patch.types.{FnSlotId, LivePatchError};
+
+import driver.live_patch.wx_bridge_ops.{WxCodeTable, wx_code_table_set_callees, wx_code_table_slot_by_name};
+
+import driver.live_patch.wx_bridge_undo.{WxPatchCap, map_eval_err, wx_patch_cap_to_eval};
+
+import driver.live_patch.zir_extract.{extract_validated_zir_specs};
+
+import intern.interner.{StringInterner};
+
+import zir.arr.{get_str};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+/// Single extracted function descriptor pairing its `FuncId`, [FnPatchSpec], and callee names.
+///
+/// ## Fields
+/// - [func_id]: Dense function index inside [ExtractedZirModule].
+/// - [spec]: Extracted [FnPatchSpec].
+/// - [callee_names]: Direct callee names.
+struct ExtractedZirEntry { func_id: FuncId, spec: FnPatchSpec, callee_names: [Utf8String] }
+
+/// Validated ZIR module paired with its interner and extracted per-function patch specifications.
+///
+/// Mirrors `zir_extract::ExtractedSourceModule`.
+///
+/// ## Fields
+/// - [zir_mod]: Elaborated `ZirModule`.
+/// - [interner]: Synchronized `StringInterner`.
+/// - [entries]: Ordered per-function [ExtractedZirEntry] list.
+struct ExtractedZirModule { zir_mod: ZirModule, interner: StringInterner, entries: [ExtractedZirEntry] }
+
+/// Extracts all per-function patch entries from a validated `ZirModule`.
+///
+/// ## Params
+/// - [zir_mod]: Elaborated `ZirModule`.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#ok(ExtractedZirModule)` or `#err(LivePatchError)`.
+extract_zir_module_entries(zir_mod: ZirModule, interner: StringInterner) -> #ok(ExtractedZirModule)
+  | #err(LivePatchError) = match extract_validated_zir_specs(zir_mod, interner) {
+  #err(e) -> #err(e),
+  #ok(specs) -> {
+    entries = loop i {
+      initial .out: [ExtractedZirEntry] = [];
+      while i < specs.len;
+      out' = match specs[i] {
+        #outOfBounds -> out,
+        ef -> out.push(ExtractedZirEntry(func_id: i, spec: ef.spec, callee_names: ef.callee_names)),
+      };
+    }.out;
+    #ok(ExtractedZirModule(zir_mod:, interner:, entries:))
+  },
+};
+
+/// Builds a pre-verified [VerifiedZirArtifact] targeting [func_id] inside [emod].
+///
+/// ## Params
+/// - [cap]: Active [WxPatchCap].
+/// - [emod]: Extracted [ExtractedZirModule].
+/// - [func_id]: Target function index.
+/// - [name]: Logical function name for diagnostics.
+///
+/// ## Returns
+/// `#ok(VerifiedZirArtifact)` or `#err(LivePatchError)`.
+build_entry_verified_artifact(
+  cap: WxPatchCap,
+  emod: ExtractedZirModule,
+  func_id: FuncId,
+  name: Utf8String,
+) -> #ok(VerifiedZirArtifact) | #err(LivePatchError) {
+  eval_cap = wx_patch_cap_to_eval(cap).eval_cap;
+  match verify_external_zir(
+    eval_cap,
+    emod.zir_mod,
+    #none,
+    #none,
+    emod.interner,
+    #some(func_id),
+    cap.source_taint,
+  ) {
+    #err(e) -> #err(map_eval_err(name, e)),
+    #ok(art) -> #ok(art),
+  }
+}
+
+/// Resolves direct callee names [cnames] to registered [FnSlotId]s inside [code].
+///
+/// ## Params
+/// - [code]: Active [WxCodeTable].
+/// - [cnames]: Direct callee function names.
+///
+/// ## Returns
+/// Resolved `[FnSlotId]` list.
+wx_resolve_callee_slots(code: WxCodeTable, cnames: [Utf8String]) -> [FnSlotId] = loop i {
+  initial .out: [FnSlotId] = [];
+  while i < cnames.len;
+  out' = match wx_code_table_slot_by_name(code, get_str(cnames, i, "")) {
+    #none -> out,
+    #some(sid) -> out.push(sid),
+  };
+}.out;
+
+/// Wires resolved callee edges for every `(slot, callee_names)` entry in [pending] on [code0].
+///
+/// ## Params
+/// - [code0]: Target [WxCodeTable].
+/// - [pending]: Pairs of `(caller_slot, callee_names)`.
+///
+/// ## Returns
+/// Updated [WxCodeTable] with reverse caller sets synchronized.
+wx_wire_pending_callees(code0: WxCodeTable, pending: [(FnSlotId, [Utf8String])]) -> WxCodeTable = loop i {
+  initial .c = code0;
+  while i < pending.len;
+  c' = match pending[i] {
+    #outOfBounds -> c,
+    pair -> {
+      (sid, cnames) = pair;
+      wx_code_table_set_callees(c, sid, wx_resolve_callee_slots(c, cnames))
+    },
+  };
+}.c;

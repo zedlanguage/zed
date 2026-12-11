@@ -192,7 +192,7 @@ port_caps_empty() -> PortCaps {
 
 /// Returns the default CLI [PortCaps] (`stdin`, `stdout`, `stderr`, `clock` enabled).
 ///
-/// Mirrors `default_cli_caps`.
+/// Mirrors `zed_driver::default_cli_caps`.
 ///
 /// ## Returns
 /// Default interactive [PortCaps].
@@ -280,13 +280,13 @@ local normalize_check_then_format(raw: [Utf8String], prog: Utf8String, first: Ut
 /// ## Fields
 /// - [file]: Entry `.zed` path.
 /// - [stack_limit]: Maximum recursion depth.
-/// - [replay_record]: Optional replay recording path.
+/// - [replay_record]: Optional replay recording path (`--replay-record` / `--record-log`).
 /// - [opt]: Backend optimization level.
 /// - [middle_end]: Middle-end optimization level.
 /// - [enable_proof_opts]: Whether proof-driven optimizations are active.
 /// - [remarks]: Optional remarks filter string.
 /// - [deny_warnings]: Whether warnings fail compilation.
-/// - [syntax_mode]: Surface syntax polarity.
+/// - [syntax_mode]: Surface `SyntaxMode` polarity.
 /// - [interp]: Execute via kernel interpreter.
 /// - [diff_interp]: Run 4-way differential verification.
 /// - [debug_nan_origin]: Emit debug NaN provenance trace.
@@ -325,7 +325,7 @@ struct RunArgs {
 /// - [remarks]: Optional remarks filter string.
 /// - [deny_warnings]: Whether warnings fail compilation.
 /// - [cpu_tiers]: Optional multi-tier CPU dispatch spec.
-/// - [syntax_mode]: Surface syntax polarity.
+/// - [syntax_mode]: Surface `SyntaxMode` polarity.
 /// - [c_library]: Whether `--c-library` was requested.
 /// - [debug]: Whether `--debug` build mode is active.
 /// - [debug_info]: Whether `--debug-info` was requested.
@@ -350,6 +350,17 @@ struct BuildArgs {
   debug_info: bool,
   strict: bool,
 }
+
+/// Structured replay command configuration including explicit `SyntaxMode`.
+///
+/// Mirrors `cmd_replay(file, log_path, stack_limit, syntax_mode)`.
+///
+/// ## Fields
+/// - [file]: Entry `.zed` file path.
+/// - [log_path]: Recorded `ZEDRLOG3` / `ZEDRLOG2` file path.
+/// - [stack_limit]: Maximum recursion frame limit.
+/// - [syntax_mode]: Surface `SyntaxMode` polarity (`#legacy` or `#dotAssign`).
+struct ReplayPlan { file: Utf8String, log_path: Utf8String, stack_limit: int, syntax_mode: SyntaxMode }
 
 /// Per-file outcome of canonical formatting (`zedc fmt`).
 ///
@@ -403,27 +414,41 @@ validate_wasm_build_options(b: BuildArgs) -> #ok | #err(Utf8String) {
   if ok then #ok else #err("unsupported build option for --target wasm")
 }
 
-/// Validates Wasm run flag combinations against `run_wasm` rules.
+/// Validates Wasm run flag combinations including port test-double/limit overrides (`!port.has_any()`).
 ///
 /// Mirrors `run_wasm` option guard in `crates/zedc/src/commands.rs`.
 ///
 /// ## Params
 /// - [args]: Run arguments.
+/// - [port_has_any]: `true` when any `RunPortArgs` flag is active.
 ///
 /// ## Returns
 /// `#ok` when supported for WASI command host, else `#err(reason)`.
-validate_wasm_run_options(args: RunArgs) -> #ok | #err(Utf8String) {
+validate_wasm_run_options_with_port(args: RunArgs, port_has_any: bool) -> #ok | #err(Utf8String) {
   no_rec = match args.replay_record { #none -> true, _ -> false };
   no_rem = match args.remarks { #none -> true, _ -> false };
   ok = !args.interp
     && !args.diff_interp
     && no_rec
+    && !port_has_any
     && no_rem
     && !args.debug_nan_origin
     && args.enable_proof_opts
     && args.stack_limit == default_stack_limit();
   if ok then #ok else #err("unsupported run option for the WASI command host")
 }
+
+/// Validates Wasm run flag combinations with default empty port options.
+///
+/// ## Params
+/// - [args]: Run arguments.
+///
+/// ## Returns
+/// `#ok` when supported for WASI command host, else `#err(reason)`.
+validate_wasm_run_options(args: RunArgs) -> #ok | #err(Utf8String) = validate_wasm_run_options_with_port(
+  args,
+  false,
+);
 
 /// Validates global `--wasi` / `--standalone` flags against target selection.
 ///

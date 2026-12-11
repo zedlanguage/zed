@@ -84,7 +84,7 @@ struct ApproxSpec { abs_err: OptRat, rel_err: OptRat }
 /// - [c]: Numeric carrier.
 ///
 /// ## Returns
-/// Matching [FpFormat].
+/// Matching `FpFormat`.
 to_fp_format(c: NumericCarrier) -> FpFormat = match c {
   #ncExact -> #fmtExact,
   #ncF16 -> #fmtF16,
@@ -94,7 +94,7 @@ to_fp_format(c: NumericCarrier) -> FpFormat = match c {
   #ncFixed(int_bits, frac_bits, signed) -> #fmtFixed(FixedFormat(int_bits:, frac_bits:, signed:)),
 };
 
-/// Translates a single [LoweredOp] into a verifier [FpOp].
+/// Translates a single [LoweredOp] into a verifier `FpOp`.
 local to_fp_op(op: LoweredOp) -> FpOp = match op {
   #loInput(index, domain) -> #opInput(FpInputOp(index:, domain:)),
   #loConst(c) -> #opConst(c),
@@ -112,7 +112,7 @@ local to_fp_op(op: LoweredOp) -> FpOp = match op {
   #loCos(a) -> #opCos(a),
 };
 
-/// Lowers a [LoweredNumericDag] into a verifier [FpTaylorDag] in `O(n)` time.
+/// Lowers a [LoweredNumericDag] into a verifier `FpTaylorDag` in `O(n)` time.
 ///
 /// Mirrors `lowered_to_fptaylor`.
 ///
@@ -120,7 +120,7 @@ local to_fp_op(op: LoweredOp) -> FpOp = match op {
 /// - [dag]: Checked numeric DAG.
 ///
 /// ## Returns
-/// Equivalent [FpTaylorDag].
+/// Equivalent `FpTaylorDag`.
 lowered_to_fptaylor(dag: LoweredNumericDag) -> FpTaylorDag {
   nodes = loop i {
     initial .out: [FpNode] = [];
@@ -133,7 +133,7 @@ lowered_to_fptaylor(dag: LoweredNumericDag) -> FpTaylorDag {
   FpTaylorDag(nodes:)
 }
 
-/// Converts an [ApproxSpec] into an [ErrorBudget], failing closed when both ceilings are omitted.
+/// Converts an [ApproxSpec] into an `ErrorBudget`, failing closed when both ceilings are omitted.
 ///
 /// Mirrors `spec_to_budget`.
 ///

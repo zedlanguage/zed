@@ -112,10 +112,10 @@ local sort_store_pins(pins: [RpcStorePin]) -> [RpcStorePin] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + 2 * width < n then lo + 2 * width else n;
-        merged = loop {
+        out' = loop {
           initial i = lo;
           initial j = mid;
-          initial .m: [RpcStorePin] = [];
+          initial .m = out;
           while i < mid || j < hi;
           pa = cur[i] else #outOfBounds -> dummy;
           pb = cur[j] else #outOfBounds -> dummy;
@@ -128,7 +128,6 @@ local sort_store_pins(pins: [RpcStorePin]) -> [RpcStorePin] {
             j' = j + 1;
           };
         }.m;
-        out' = out.concat(merged);
         lo' = lo + 2 * width;
       }.out;
       cur' = next;

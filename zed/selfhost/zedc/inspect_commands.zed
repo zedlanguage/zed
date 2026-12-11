@@ -181,7 +181,7 @@ find_target_spec(raw: Utf8String) -> TargetSpec | #none {
   }.hit
 }
 
-/// Validates a `(target, optional_backend)` request, returning a structured [TargetBlocker] when refused.
+/// Validates a `(target, optional_backend)` request, returning a structured `TargetBlocker` when refused.
 ///
 /// Mirrors `zed_driver::validate_target_request`.
 ///
@@ -211,7 +211,7 @@ validate_target_request(target: Utf8String, backend: Utf8String | #none) -> #ok(
   }
 }
 
-/// Renders a [TargetBlocker] as plain text or JSON.
+/// Renders a `TargetBlocker` as plain text or JSON.
 ///
 /// ## Params
 /// - [tb]: Structured blocker payload.

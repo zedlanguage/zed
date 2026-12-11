@@ -1,0 +1,342 @@
+//! Runtime `zed.manifest` capability grant and `MainLimits` derivation (`R2-03/cap-grants`) plus
+//! deterministic CLI mock port fixture entry point (`R5-01a/test-doubles`).
+//!
+//! Mirrors: crates/zed-driver/src/manifest_caps.rs
+
+import driver.manifest_caps_mock.{MockPortSpec, build_mock_port_host_spec};
+
+import driver.s2_core.text.{parse_dec_uint};
+
+import driver.s2_core.types.{DriverError, NetGrant, PortCaps, ProcSpawnGrant, port_caps_deny_all};
+
+import resolve.deps.sort.{sort_dedup_strs};
+
+import resolve.deps.text.{str_strip_prefix};
+
+import resolve.manifest.{manifest_granted_for_unit};
+
+import resolve.manifest_model.{Capability, PackageManifest, cap_set_insert, capability_canonical};
+
+import rt.word_atoms.{u32_max, u64_max};
+
+import zir.arr.{get_str};
+
+/// Explicit per-invocation resource bounds for a Zed program (`zed_rt::MainLimits`).
+///
+/// ## Fields
+/// - [max_wall_ns]: Optional maximum monotonic elapsed time in nanoseconds.
+/// - [max_steps]: Optional maximum evaluation step count.
+/// - [max_heap_bytes]: Optional maximum live RC heap bytes.
+/// - [max_stack_depth]: Optional maximum call-frame recursion depth (`u32`).
+struct MainLimits {
+  max_wall_ns: int | #none,
+  max_steps: int | #none,
+  max_heap_bytes: int | #none,
+  max_stack_depth: int | #none,
+}
+
+/// Creates an unbounded [MainLimits] configuration (`MainLimits::unbounded`).
+///
+/// ## Returns
+/// Unbounded [MainLimits].
+main_limits_unbounded() -> MainLimits = MainLimits(
+  max_wall_ns: #none,
+  max_steps: #none,
+  max_heap_bytes: #none,
+  max_stack_depth: #none,
+);
+
+/// Sets `max_wall_ns` on [limits].
+///
+/// ## Params
+/// - [limits]: Existing [MainLimits].
+/// - [wall_ns]: Nanosecond time limit (`>= 0`).
+///
+/// ## Returns
+/// Updated [MainLimits].
+main_limits_with_wall_ns(limits: MainLimits, wall_ns: int) -> MainLimits = limits with {
+  max_wall_ns = wall_ns,
+};
+
+/// Sets `max_steps` on [limits].
+///
+/// ## Params
+/// - [limits]: Existing [MainLimits].
+/// - [steps]: Step count limit (`>= 0`).
+///
+/// ## Returns
+/// Updated [MainLimits].
+main_limits_with_steps(limits: MainLimits, steps: int) -> MainLimits = limits with { max_steps = steps };
+
+/// Sets `max_heap_bytes` on [limits].
+///
+/// ## Params
+/// - [limits]: Existing [MainLimits].
+/// - [bytes]: Heap byte budget (`>= 0`).
+///
+/// ## Returns
+/// Updated [MainLimits].
+main_limits_with_heap_bytes(limits: MainLimits, bytes: int) -> MainLimits = limits with {
+  max_heap_bytes = bytes,
+};
+
+/// Sets `max_stack_depth` on [limits].
+///
+/// ## Params
+/// - [limits]: Existing [MainLimits].
+/// - [depth]: Call-frame depth limit (`0..=u32_max`).
+///
+/// ## Returns
+/// Updated [MainLimits].
+main_limits_with_stack_depth(limits: MainLimits, depth: int) -> MainLimits = limits with {
+  max_stack_depth = depth,
+};
+
+/// Runtime capability grants and resource limits derived from `zed.manifest` or default CLI policy.
+///
+/// ## Fields
+/// - [port_caps]: Capability set (`PortCaps`) attached to the runtime port host and AOT grant table.
+/// - [main_limits]: Deterministic resource bounds ([MainLimits]).
+/// - [pmu_enabled]: `true` when `port(Pmu)` (or alias `pmu`/`bench`) was granted.
+/// - [from_manifest]: `true` iff derived fail-closed from a package `zed.manifest`.
+struct RuntimePolicy { port_caps: PortCaps, main_limits: MainLimits, pmu_enabled: bool, from_manifest: bool }
+
+/// Default allowlisted direct executables enabled when a `zed.manifest` grants `proc`.
+///
+/// ## Returns
+/// Exact 8-element allowlist matching `MANIFEST_SAFE_PROCS`.
+manifest_safe_procs() -> [Utf8String] = [
+  "/bin/echo",
+  "/bin/true",
+  "/bin/false",
+  "/bin/cat",
+  "/usr/bin/echo",
+  "/usr/bin/true",
+  "/usr/bin/false",
+  "/usr/bin/cat",
+];
+
+/// Default safe read-only environment variables enabled when a `zed.manifest` grants `env`.
+///
+/// ## Returns
+/// Exact 3-element allowlist matching `MANIFEST_SAFE_ENV`.
+manifest_safe_env() -> [Utf8String] = ["LANG", "TZ", "NO_COLOR"];
+
+/// Default single-file CLI capability grants (`stdin`, `stdout`, `stderr`, `clock`).
+///
+/// Used only when no `zed.manifest` governs the entry file.
+///
+/// ## Returns
+/// Default single-file `PortCaps`.
+default_cli_caps() -> PortCaps = port_caps_deny_all() with {
+  stdin = true,
+  stdout = true,
+  stderr = true,
+  clock = true,
+};
+
+/// Appends [item] to sorted deduplicated string list [xs].
+local push_dedup_str(xs: [Utf8String], item: Utf8String) -> [Utf8String] = sort_dedup_strs(xs.push(item));
+
+/// Appends [grant] to [xs] if no identical `(host, port_start, port_end)` entry already exists.
+local push_dedup_net(xs: [NetGrant], grant: NetGrant) -> [NetGrant] {
+  def_g = NetGrant(host: "", port_start: 0, port_end: 0);
+  exists = loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    g = xs[i] else #outOfBounds -> def_g;
+    if g.host == grant.host && g.port_start == grant.port_start && g.port_end == grant.port_end {
+      hit' = true;
+    };
+  }.hit;
+  if exists then xs else xs.push(grant)
+}
+
+/// Appends [grant] to [xs] if no identical `executable` entry already exists.
+local push_dedup_proc(xs: [ProcSpawnGrant], grant: ProcSpawnGrant) -> [ProcSpawnGrant] {
+  def_p = ProcSpawnGrant(executable: "", allowed_env: []);
+  exists = loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    g = xs[i] else #outOfBounds -> def_p;
+    if g.executable == grant.executable {
+      hit' = true;
+    };
+  }.hit;
+  if exists then xs else xs.push(grant)
+}
+
+/// Applies one canonical `Capability` grant onto `(caps, pmu_enabled)` for [package_root].
+local apply_capability_grant(
+  caps: PortCaps,
+  pmu_enabled: bool,
+  cap: Capability,
+  package_root: Utf8String,
+) -> (PortCaps, bool) = match cap {
+  #capNamed(name) -> if name == "stdio" {
+    (caps with { stdin = true, stdout = true, stderr = true }, pmu_enabled)
+  } else if name == "log" { (caps with { log = true }, pmu_enabled) } else if name == "env" {
+    safe_env = manifest_safe_env();
+    envs = loop i {
+      initial .acc = caps.env_vars;
+      while i < safe_env.len;
+      acc' = push_dedup_str(acc, get_str(safe_env, i, ""));
+    }.acc;
+    (caps with { env_vars = envs }, pmu_enabled)
+  } else { (caps, pmu_enabled) },
+  #capPort(kind) -> if kind == "MainArgs" {
+    (caps with { stdin = true, stdout = true, stderr = true }, pmu_enabled)
+  } else if kind == "Clock" { (caps with { clock = true }, pmu_enabled) } else if kind == "Pmu" {
+    (caps, true)
+  } else if kind == "Log" { (caps with { log = true }, pmu_enabled) } else if kind == "Files" {
+    if package_root.byte_len == 0 { (caps, pmu_enabled) } else {
+      rp = push_dedup_str(caps.read_paths, package_root);
+      wp = push_dedup_str(caps.write_paths, package_root);
+      (caps with { read_paths = rp, write_paths = wp }, pmu_enabled)
+    }
+  } else if kind == "Socket" {
+    v4 = NetGrant(host: "127.0.0.1", port_start: 0, port_end: 65535);
+    v6 = NetGrant(host: "::1", port_start: 0, port_end: 65535);
+    nc = push_dedup_net(push_dedup_net(caps.net_connect, v4), v6);
+    nl = push_dedup_net(push_dedup_net(caps.net_listen, v4), v6);
+    (caps with { net_connect = nc, net_listen = nl }, pmu_enabled)
+  } else if kind == "Process" {
+    exes = manifest_safe_procs();
+    ps = loop i {
+      initial .acc = caps.proc_spawn;
+      while i < exes.len;
+      exe = get_str(exes, i, "");
+      acc' = push_dedup_proc(acc, ProcSpawnGrant(executable: exe, allowed_env: []));
+    }.acc;
+    (caps with { proc_spawn = ps }, pmu_enabled)
+  } else { (caps, pmu_enabled) },
+  _ -> (caps, pmu_enabled),
+};
+
+/// Parses manifest `options` entries (`max_steps_*`, `max_wall_ms_*`, `max_heap_bytes_*`,
+/// `max_stack_depth_*`) into [MainLimits].
+///
+/// ## Params
+/// - [options]: Manifest option names.
+///
+/// ## Returns
+/// Derived [MainLimits].
+parse_manifest_limits(options: [Utf8String]) -> MainLimits = loop i {
+  initial .lim = main_limits_unbounded();
+  while i < options.len;
+  opt = get_str(options, i, "");
+  lim' = match str_strip_prefix(opt, "max_steps_") {
+    #none -> match str_strip_prefix(opt, "max_wall_ms_") {
+      #none -> match str_strip_prefix(opt, "max_heap_bytes_") {
+        #none -> match str_strip_prefix(opt, "max_stack_depth_") {
+          #none -> lim,
+          raw -> match parse_dec_uint(raw) {
+            #none -> lim,
+            #some(n) -> if n <= u32_max() then main_limits_with_stack_depth(lim, n) else lim,
+          },
+        },
+        raw -> match parse_dec_uint(raw) {
+          #none -> lim,
+          #some(n) -> if n <= u64_max() then main_limits_with_heap_bytes(lim, n) else lim,
+        },
+      },
+      raw -> match parse_dec_uint(raw) {
+        #none -> lim,
+        #some(n) -> if n <= u64_max() {
+          scaled = n * 1000000;
+          ns = if scaled > u64_max() then u64_max() else scaled;
+          main_limits_with_wall_ns(lim, ns)
+        } else { lim },
+      },
+    },
+    raw -> match parse_dec_uint(raw) {
+      #none -> lim,
+      #some(n) -> if n <= u64_max() then main_limits_with_steps(lim, n) else lim,
+    },
+  };
+}.lim;
+
+/// Derives fail-closed runtime `PortCaps` and [MainLimits] directly from [manifest] across all loaded
+/// [unit_paths] rooted at [package_root].
+///
+/// ## Params
+/// - [manifest]: Parsed `PackageManifest`.
+/// - [unit_paths]: Loaded workspace unit path segments.
+/// - [package_root]: Canonical workspace package root path string.
+///
+/// ## Returns
+/// Derived fail-closed [RuntimePolicy] with `from_manifest = true`.
+derive_manifest_runtime_policy(
+  manifest: PackageManifest,
+  unit_paths: [[Utf8String]],
+  package_root: Utf8String,
+) -> RuntimePolicy {
+  empty_u: [Utf8String] = [];
+  granted = loop i {
+    initial .acc: [Capability] = [];
+    while i < unit_paths.len;
+    path = unit_paths[i] else #outOfBounds -> empty_u;
+    unit_caps = manifest_granted_for_unit(manifest, path);
+    acc' = loop j {
+      initial .g = acc;
+      while j < unit_caps.len;
+      c = unit_caps[j] else #outOfBounds -> #capNamed("");
+      g' = cap_set_insert(g, capability_canonical(c));
+    }.g;
+  }.acc;
+  applied = loop i {
+    initial .caps = port_caps_deny_all();
+    initial .pmu = false;
+    while i < granted.len;
+    c = granted[i] else #outOfBounds -> #capNamed("");
+    (c1, p1) = apply_capability_grant(caps, pmu, c, package_root);
+    caps' = c1;
+    pmu' = p1;
+  };
+  RuntimePolicy(
+    port_caps: applied.caps,
+    main_limits: parse_manifest_limits(manifest.options),
+    pmu_enabled: applied.pmu,
+    from_manifest: true,
+  )
+}
+
+/// Derives the effective [RuntimePolicy] for a workspace: fail-closed from [manifest_opt] when present, or
+/// default single-file CLI grants otherwise.
+///
+/// ## Params
+/// - [manifest_opt]: Optional `PackageManifest`.
+/// - [unit_paths]: Loaded unit path segments.
+/// - [package_root]: Package root path string (defaults to `"."` if empty).
+///
+/// ## Returns
+/// Effective [RuntimePolicy].
+derive_workspace_runtime_policy(
+  manifest_opt: PackageManifest | #none,
+  unit_paths: [[Utf8String]],
+  package_root: Utf8String,
+) -> RuntimePolicy = match manifest_opt {
+  #none -> RuntimePolicy(
+    port_caps: default_cli_caps(),
+    main_limits: main_limits_unbounded(),
+    pmu_enabled: false,
+    from_manifest: false,
+  ),
+  manifest -> {
+    root = if package_root.byte_len == 0 then "." else package_root;
+    derive_manifest_runtime_policy(manifest, unit_paths, root)
+  },
+};
+
+/// Builds a deterministic `MockPortSpec` from [caps] and optional line-based [spec_text].
+///
+/// Delegates to `manifest_caps_mock.build_mock_port_host_spec`.
+///
+/// ## Params
+/// - [caps]: Capability grants (`PortCaps`).
+/// - [spec_text]: Optional fixture specification text.
+///
+/// ## Returns
+/// `#ok(MockPortSpec)` or `#err(DriverError)`.
+build_mock_port_host(caps: PortCaps, spec_text: Utf8String | #none) -> #ok(MockPortSpec)
+  | #err(DriverError) = build_mock_port_host_spec(caps, spec_text);

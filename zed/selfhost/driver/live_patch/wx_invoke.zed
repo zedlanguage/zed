@@ -1,0 +1,352 @@
+//! Sealed W^X slot invocation, pinned retired-page execution, and Perceus record packing/unpacking
+//! (`design/05-08 §§2-4`, pure Zed with `PortCaps = []`).
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/wx_invoke.rs
+
+import driver.live_eval.cap.{WxPageId};
+
+import driver.live_eval.interp_cast_str.{LiveRecField, LiveVal, live_val_atom};
+
+import driver.live_eval.table.{live_invoke, live_is_page_resident};
+
+import driver.live_eval.wx_page.{wx_page_invoke_i64, wx_page_invoke_values};
+
+import driver.live_patch.migrate.{LiveRecordValue, TypedFieldWord};
+
+import driver.live_patch.types.{
+  FieldTypeTag,
+  FnSlotId,
+  LiveHeapState,
+  LivePatchError,
+  LiveWord,
+  live_heap_retain,
+};
+
+import driver.live_patch.wx_bridge_ops.{
+  WxCodeTable,
+  wx_code_table_resolve_callable,
+  wx_code_table_slot_artifact,
+};
+
+import driver.live_patch.wx_bridge_undo.{map_eval_err};
+
+import driver.live_patch.wx_page.{EvalCodeTable, EvalFnSlotId, EvalWxCodePage, wx_page_is_executable};
+
+import driver.s1_core.text.{dec_str};
+
+import intern.interner.{SymId, interner_get, interner_resolve};
+
+import zir.arr.{get_str};
+
+/// Resolves [slot] in [tbl] to its bound `(EvalFnSlotId, function_name)`, failing closed if unknown,
+/// tombstoned, or lacking executable `EvalCodeTable` backing.
+///
+/// Mirrors `LiveCodeTable::require_eval_slot`.
+///
+/// ## Params
+/// - [tbl]: Target [WxCodeTable].
+/// - [slot]: Logical function slot ID.
+///
+/// ## Returns
+/// `#ok((EvalFnSlotId, Utf8String))` or `#err(LivePatchError)`.
+wx_require_eval_slot(tbl: WxCodeTable, slot: FnSlotId) -> #ok((EvalFnSlotId, Utf8String))
+  | #err(LivePatchError) = match wx_code_table_resolve_callable(tbl, slot) {
+  #err(e) -> #err(e),
+  #ok(entry) -> match entry.eval_slot {
+    #none -> #err(
+      #lpIntegrityViolation(
+        "slot `" ++ entry.name ++ "` (" ++ dec_str(slot) ++ ") has no executable live_eval W^X backing",
+      ),
+    ),
+    #some(es) -> #ok((es, entry.name)),
+  },
+};
+
+/// Resolves the resident sealed `EvalWxCodePage` backing [slot] for read-only native execution.
+local require_resident_native_page(tbl: WxCodeTable, slot: FnSlotId) -> #ok((EvalWxCodePage, Utf8String))
+  | #err(LivePatchError) = match wx_code_table_resolve_callable(tbl, slot) {
+  #err(e) -> #err(e),
+  #ok(entry) -> {
+    page_ok = match entry.code_page { #none -> false, #some(bp) -> wx_page_is_executable(bp) };
+    if !page_ok {
+      #err(#lpIntegrityViolation("slot `" ++ entry.name ++ "` is not sealed executable RX"))
+    } else {
+      match entry.eval_slot {
+        #none -> #err(#lpIntegrityViolation("slot `" ++ entry.name ++ "` has no live_eval backing")),
+        #some(es) -> if es.raw < 0 || es.raw >= tbl.eval_table.slots.len { #err(#lpUnknownSlot(slot)) } else {
+          match tbl.eval_table.slots[es.raw] {
+            #outOfBounds -> #err(#lpUnknownSlot(slot)),
+            ef -> if ef.removed { #err(#lpFunctionRemoved(slot)) } else {
+              match ef.code_page {
+                #none -> #err(#lpIntegrityViolation("slot `" ++ entry.name ++ "` lacks native W^X page")),
+                #some(pg) -> if !live_is_page_resident(tbl.eval_table, pg.page_id) {
+                  #err(#lpIntegrityViolation("slot `" ++ entry.name ++ "` W^X page is no longer resident"))
+                } else { #ok((pg, entry.name)) },
+              }
+            },
+          }
+        },
+      }
+    }
+  },
+};
+
+/// Executes [slot] via adaptive tiering in `tbl.eval_table`, returning `(updated_table, result)`.
+///
+/// Mirrors `LiveCodeTable::invoke_slot`.
+///
+/// ## Params
+/// - [tbl]: Active [WxCodeTable].
+/// - [slot]: Logical function slot ID.
+/// - [args]: Concrete `LiveVal` arguments.
+///
+/// ## Returns
+/// `#ok((WxCodeTable, LiveVal))` or `#err(LivePatchError)`.
+wx_invoke_slot(tbl: WxCodeTable, slot: FnSlotId, args: [LiveVal]) -> #ok((WxCodeTable, LiveVal))
+  | #err(LivePatchError) = match wx_require_eval_slot(tbl, slot) {
+  #err(e) -> #err(e),
+  #ok(pair) -> {
+    (es, name) = pair;
+    match live_invoke(tbl.eval_table, es, args) {
+      #err(e) -> #err(map_eval_err(name, e)),
+      #ok(res) -> {
+        (et1, val) = res;
+        #ok((tbl with { eval_table = et1 }, val))
+      },
+    }
+  },
+};
+
+/// Executes a resident sealed native W^X [slot] via read-only borrow of [tbl].
+///
+/// Mirrors `LiveCodeTable::invoke_native_slot_ref` and `invoke_native_slot_owned_ref`.
+///
+/// ## Params
+/// - [tbl]: Active [WxCodeTable].
+/// - [slot]: Logical function slot ID.
+/// - [args]: Concrete `LiveVal` arguments.
+///
+/// ## Returns
+/// `#ok(LiveVal)` or `#err(LivePatchError)`.
+wx_invoke_native_slot_ref(tbl: WxCodeTable, slot: FnSlotId, args: [LiveVal]) -> #ok(LiveVal)
+  | #err(LivePatchError) = match require_resident_native_page(tbl, slot) {
+  #err(e) -> #err(e),
+  #ok(pair) -> {
+    (pg, name) = pair;
+    match wx_page_invoke_values(pg, args) { #err(e) -> #err(map_eval_err(name, e)), #ok(v) -> #ok(v) }
+  },
+};
+
+/// Strictly `O(1)` native `i64 -> i64` invocation on a resident sealed W^X [slot].
+///
+/// Mirrors `LiveCodeTable::invoke_slot_i64_zero_alloc`.
+///
+/// ## Params
+/// - [tbl]: Active [WxCodeTable].
+/// - [slot]: Logical function slot ID.
+/// - [arg]: Integer argument.
+///
+/// ## Returns
+/// `#ok(int)` or `#err(LivePatchError)`.
+wx_invoke_slot_i64_zero_alloc(tbl: WxCodeTable, slot: FnSlotId, arg: int) -> #ok(int)
+  | #err(LivePatchError) = match require_resident_native_page(tbl, slot) {
+  #err(e) -> #err(e),
+  #ok(pair) -> {
+    (pg, name) = pair;
+    match wx_page_invoke_i64(pg, arg) { #err(e) -> #err(map_eval_err(name, e)), #ok(v) -> #ok(v) }
+  },
+};
+
+/// Locates a still-resident `EvalWxCodePage` by [page_id] across active slots and retired pages.
+local find_resident_page(eval_table: EvalCodeTable, page_id: WxPageId) -> #none | #some(EvalWxCodePage) {
+  active = loop i {
+    initial .hit: #none | #some(EvalWxCodePage) = #none;
+    while i < eval_table.slots.len && hit is #none;
+    hit' = match eval_table.slots[i] {
+      #outOfBounds -> hit,
+      ef -> match ef.code_page {
+        #none -> hit,
+        #some(pg) -> if pg.page_id.raw == page_id.raw then #some(pg) else hit,
+      },
+    };
+  }.hit;
+  match active {
+    #some(_) -> active,
+    #none -> loop {
+      initial i = eval_table.retired_head;
+      initial .hit: #none | #some(EvalWxCodePage) = #none;
+      while i < eval_table.retired_pages.len && hit is #none;
+      hit' = match eval_table.retired_pages[i] {
+        #outOfBounds -> hit,
+        rp -> match rp.page {
+          #none -> hit,
+          #some(pg) -> if pg.page_id.raw == page_id.raw then #some(pg) else hit,
+        },
+      };
+      i' = i + 1;
+    }.hit,
+  }
+}
+
+/// Executes a still-pinned retired W^X page ([page_id]) to its return boundary during Tier-3 Policy-A
+/// deferred completion (`design/05-08 §4.3`), failing closed if already reclaimed.
+///
+/// Mirrors `LiveCodeTable::invoke_pinned_wx_page` and `invoke_pinned_wx_page_owned`.
+///
+/// ## Params
+/// - [tbl]: Active [WxCodeTable].
+/// - [page_id]: Pinned `WxPageId`.
+/// - [args]: Concrete `LiveVal` arguments.
+///
+/// ## Returns
+/// `#ok(LiveVal)` or `#err(LivePatchError)`.
+wx_invoke_pinned_page(tbl: WxCodeTable, page_id: WxPageId, args: [LiveVal]) -> #ok(LiveVal)
+  | #err(LivePatchError) = if !live_is_page_resident(tbl.eval_table, page_id) {
+  #err(#lpIntegrityViolation("pinned W^X page #" ++ dec_str(page_id.raw) ++ " was already reclaimed"))
+} else {
+  match find_resident_page(tbl.eval_table, page_id) {
+    #none -> #err(#lpIntegrityViolation("pinned W^X page #" ++ dec_str(page_id.raw) ++ " not found")),
+    #some(pg) -> match wx_page_invoke_values(pg, args) {
+      #err(e) -> #err(map_eval_err("pinned_wx_page", e)),
+      #ok(v) -> #ok(v),
+    },
+  }
+};
+
+/// Converts a pure-Zed [LiveWord] into a concrete `LiveVal`.
+///
+/// ## Params
+/// - [word]: Live runtime word.
+///
+/// ## Returns
+/// Equivalent `LiveVal`.
+wx_live_word_to_val(word: LiveWord) -> LiveVal = match word {
+  #lwInt(n) -> #vInt(n),
+  #lwBool(b) -> #vBool(b),
+  #lwStr(s) -> #vStr(s),
+  #lwBytes(bs) -> #vBytes(bs),
+  #lwAtom(id) -> live_val_atom(SymId(raw: id)),
+};
+
+/// Converts a scalar or heap-buffer `LiveVal` into a [LiveWord], failing closed on unsupported variants.
+///
+/// ## Params
+/// - [val]: Concrete `LiveVal`.
+///
+/// ## Returns
+/// `#ok(LiveWord)` or `#err(LivePatchError)`.
+wx_val_to_live_word(val: LiveVal) -> #ok(LiveWord) | #err(LivePatchError) = match val {
+  #vInt(n) -> #ok(#lwInt(n)),
+  #vBool(b) -> #ok(#lwBool(b)),
+  #vStr(s) -> #ok(#lwStr(s)),
+  #vBytes(bs) -> #ok(#lwBytes(bs)),
+  #vAtom(av) -> if av.payload.len == 0 { #ok(#lwAtom(av.name.raw)) } else {
+    #err(#lpIntegrityViolation("atom with non-empty payload cannot map to LiveWord"))
+  },
+  _ -> #err(#lpIntegrityViolation("unsupported LiveVal variant for LiveWord conversion")),
+};
+
+/// Packs a reconciled [LiveRecordValue] into a `LiveVal` `#vRecord` using the exact `SymId` field mapping of
+/// [slot]'s compiled `StringInterner`, failing closed on uninterned fields.
+///
+/// Mirrors `LiveCodeTable::pack_live_record_for_slot`.
+///
+/// ## Params
+/// - [tbl]: Active [WxCodeTable].
+/// - [slot]: Target logical function slot ID.
+/// - [record]: Reconciled structural [LiveRecordValue].
+///
+/// ## Returns
+/// `#ok(LiveVal)` (`#vRecord`) or `#err(LivePatchError)`.
+wx_pack_live_record_for_slot(tbl: WxCodeTable, slot: FnSlotId, record: LiveRecordValue) -> #ok(LiveVal)
+  | #err(LivePatchError) = match wx_code_table_slot_artifact(tbl, slot) {
+  #none -> #err(#lpUnknownSlot(slot)),
+  #some(art) -> {
+    fkeys = record.fields.keys();
+    st = loop i {
+      initial .pairs: [LiveRecField] = [];
+      initial .err: LivePatchError | #none = #none;
+      while i < fkeys.len && err is #none;
+      fname = get_str(fkeys, i, "");
+      (np, ne) = match record.fields.get(fname) {
+        #notFound -> (pairs, err),
+        tfw -> match interner_get(art.interner, fname) {
+          #none -> (
+            pairs,
+            #lpIncompatibleMigration(
+              fname,
+              "field `" ++ fname ++ "` not interned in compiled slot " ++ dec_str(slot),
+            ),
+          ),
+          sym -> (pairs.push(LiveRecField(sym_raw: sym.raw, val: wx_live_word_to_val(tfw.word))), err),
+        },
+      };
+      pairs' = np;
+      err' = ne;
+    };
+    match st.err { #none -> #ok(#vRecord(st.pairs)), e -> #err(e) }
+  },
+};
+
+/// Unpacks a `#vRecord` `LiveVal` produced by [slot] back into a named [LiveRecordValue] while retaining
+/// field words in [heap] (zero leaks on error).
+///
+/// Mirrors `LiveCodeTable::unpack_record_word_for_slot`.
+///
+/// ## Params
+/// - [tbl]: Active [WxCodeTable].
+/// - [heap]: Live heap tracker.
+/// - [slot]: Producing logical function slot ID.
+/// - [val]: Candidate `#vRecord` value.
+/// - [schema_id]: Target structural schema identifier.
+/// - [field_types]: Declared field type tags (`#ftAny` fallback).
+///
+/// ## Returns
+/// `#ok((LiveHeapState, LiveRecordValue))` or `#err(LivePatchError)`.
+wx_unpack_record_val_for_slot(
+  tbl: WxCodeTable,
+  heap: LiveHeapState,
+  slot: FnSlotId,
+  val: LiveVal,
+  schema_id: int,
+  field_types: Map(Utf8String, FieldTypeTag),
+) -> #ok((LiveHeapState, LiveRecordValue)) | #err(LivePatchError) = match wx_code_table_slot_artifact(
+  tbl,
+  slot,
+) {
+  #none -> #err(#lpUnknownSlot(slot)),
+  #some(art) -> match val {
+    #vRecord(raw_fields) -> {
+      st = loop i {
+        initial .h = heap;
+        initial .out: Map(Utf8String, TypedFieldWord) = Map();
+        initial .err: LivePatchError | #none = #none;
+        while i < raw_fields.len && err is #none;
+        (nh, nout, nerr) = match raw_fields[i] {
+          #outOfBounds -> (h, out, err),
+          rf -> match interner_resolve(art.interner, SymId(raw: rf.sym_raw)) {
+            #none -> (
+              h,
+              out,
+              #lpIntegrityViolation(
+                "record field SymId(" ++ dec_str(rf.sym_raw) ++ ") missing in slot interner",
+              ),
+            ),
+            fname -> match wx_val_to_live_word(rf.val) {
+              #err(e) -> (h, out, e),
+              #ok(word) -> {
+                ty = field_types.get(fname) else #notFound -> #ftAny;
+                (live_heap_retain(h, word), out.set(fname, TypedFieldWord(ty:, word:)), err)
+              },
+            },
+          },
+        };
+        h' = nh;
+        out' = nout;
+        err' = nerr;
+      };
+      match st.err { #none -> #ok((st.h, LiveRecordValue(schema_id:, fields: st.out))), e -> #err(e) }
+    },
+    _ -> #err(#lpIntegrityViolation("expected Record value when unpacking live record")),
+  },
+};

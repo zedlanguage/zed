@@ -1,0 +1,412 @@
+//! Pure virtual `RtPortHost` backing `kernel_port_bridge` (`PortCaps = []`) for deterministic 4-way
+//! differential execution across filesystem, clock, stdio, process, log, and socket capabilities.
+//!
+//! Mirrors: crates/zed-driver/src/kernel_port_bridge.rs
+
+import driver.manifest_caps_mock.{MockPortSpec, MockProcScript};
+
+import driver.s2_core.text.{str_find_byte_from, str_starts_with_at, str_to_byte_list};
+
+import driver.s2_core.types.{NetGrant, PortCaps, ProcSpawnGrant};
+
+import resolve.deps.sort.{sort_dedup_strs};
+
+import resolve.deps.text.{str_byte, str_slice_bytes};
+
+import rt.port_policy.{policy_sat_add_u64};
+
+import zir.arr.{get_int, get_str};
+
+import zir.bytes.{byte_list_to_str};
+
+/// Socket transport kind stored inside [VirtualPortHost].
+///
+/// ## Variants
+/// - [#vsTcpListener]: Listening TCP socket handle.
+/// - [#vsTcpStream]: Connected TCP stream handle.
+/// - [#vsUdp]: Bound UDP datagram socket handle.
+type VirtualSocketKind = #vsTcpListener | #vsTcpStream | #vsUdp;
+
+/// In-memory virtual socket entry tracked by [VirtualPortHost].
+///
+/// ## Fields
+/// - [id]: Monotonic positive socket handle ID.
+/// - [kind]: [VirtualSocketKind].
+/// - [local_addr]: Bound local `host:port` string.
+/// - [peer_addr]: Connected or default peer address string.
+/// - [inbox]: Queued inbound bytes (`0..=255`).
+/// - [udp_from]: Sender address for the queued UDP datagram.
+/// - [open]: `true` until closed by `host_net_close`.
+struct VirtualSocket {
+  id: int,
+  kind: VirtualSocketKind,
+  local_addr: Utf8String,
+  peer_addr: Utf8String,
+  inbox: [int],
+  udp_from: Utf8String,
+  open: bool,
+}
+
+/// Pure deterministic virtual port host implementing all `zed_rt::RtPortHost` capabilities.
+///
+/// ## Fields
+/// - [caps]: Capability grants (`PortCaps`).
+/// - [files]: Virtual file contents indexed by path (`path -> bytes`).
+/// - [file_paths]: Known virtual file paths for deterministic directory listings.
+/// - [clock_wall_ns]: Current virtual wall-clock timestamp in nanoseconds.
+/// - [clock_mono_ns]: Current virtual monotonic timestamp in nanoseconds.
+/// - [clock_step_ns]: Nanosecond advance applied on each `host_clock_now` read.
+/// - [stdin_bytes]: Buffered raw `stdin` bytes.
+/// - [stdin_cursor]: Current byte cursor into [stdin_bytes].
+/// - [logs]: Captured structured log lines in emission order.
+/// - [procs]: Scripted child process outcomes (`MockProcScript`).
+/// - [sockets]: Active virtual TCP/UDP sockets keyed by handle ID.
+/// - [next_sock_id]: Next monotonic socket handle ID (`>= 1`).
+struct VirtualPortHost {
+  caps: PortCaps,
+  files: Map(Utf8String, [int]),
+  file_paths: [Utf8String],
+  clock_wall_ns: int,
+  clock_mono_ns: int,
+  clock_step_ns: int,
+  stdin_bytes: [int],
+  stdin_cursor: int,
+  logs: [Utf8String],
+  procs: [MockProcScript],
+  sockets: Map(int, VirtualSocket),
+  next_sock_id: int,
+}
+
+/// Creates a fresh empty [VirtualPortHost] governed by [caps].
+///
+/// ## Params
+/// - [caps]: Enforced capability set (`PortCaps`).
+///
+/// ## Returns
+/// Initialized [VirtualPortHost].
+virtual_host_new(caps: PortCaps) -> VirtualPortHost = VirtualPortHost(
+  caps:,
+  files: Map(),
+  file_paths: [],
+  clock_wall_ns: 0,
+  clock_mono_ns: 0,
+  clock_step_ns: 1000,
+  stdin_bytes: [],
+  stdin_cursor: 0,
+  logs: [],
+  procs: [],
+  sockets: Map(),
+  next_sock_id: 1,
+);
+
+/// Builds a [VirtualPortHost] directly from a parsed `MockPortSpec` and explicit initial [paths].
+///
+/// ## Params
+/// - [spec]: Deterministic mock fixture specification (`MockPortSpec`).
+/// - [paths]: Known virtual file paths present in `spec.files`.
+///
+/// ## Returns
+/// Seeded [VirtualPortHost].
+virtual_host_from_mock(spec: MockPortSpec, paths: [Utf8String]) -> VirtualPortHost = VirtualPortHost(
+  caps: spec.caps,
+  files: spec.files,
+  file_paths: sort_dedup_strs(paths),
+  clock_wall_ns: spec.clock_wall_ns,
+  clock_mono_ns: spec.clock_mono_ns,
+  clock_step_ns: spec.clock_step_ns,
+  stdin_bytes: str_to_byte_list(spec.stdin_text),
+  stdin_cursor: 0,
+  logs: [],
+  procs: spec.procs,
+  sockets: Map(),
+  next_sock_id: 1,
+);
+
+/// Returns `true` iff [path] is permitted under [allowed_prefixes] (exact or directory prefix).
+local path_is_allowed(path: Utf8String, allowed_prefixes: [Utf8String]) -> bool = if path.byte_len == 0 {
+  false
+} else {
+  loop i {
+    initial .ok = false;
+    while i < allowed_prefixes.len && !ok;
+    pref = get_str(allowed_prefixes, i, "");
+    if pref == "." || pref == "/" || path == pref {
+      ok' = true;
+    } else if pref.byte_len > 0 && str_starts_with_at(path, 0, pref) {
+      last_b = str_byte(pref, pref.byte_len - 1);
+      if last_b == 47 || str_byte(path, pref.byte_len) == 47 {
+        ok' = true;
+      };
+    };
+  }.ok
+};
+
+/// Reads raw bytes from virtual file [path] after verifying `read_paths` capability.
+///
+/// Returns builtin atom error codes: `11` (`#permissionDenied`), `4` (`#notFound`).
+host_file_read_bytes(host: VirtualPortHost, path: Utf8String) -> #ok([int]) | #err(int) = if !path_is_allowed(
+  path,
+  host.caps.read_paths,
+) { #err(11) } else { match host.files.get(path) { #notFound -> #err(4), bs -> #ok(bs) } };
+
+/// Writes raw bytes [data] to virtual file [path] after verifying `write_paths` capability.
+///
+/// Returns builtin atom error code `11` (`#permissionDenied`) if not allowed.
+host_file_write_bytes(host: VirtualPortHost, path: Utf8String, data: [int]) -> #ok(VirtualPortHost)
+  | #err(int) = if !path_is_allowed(path, host.caps.write_paths) { #err(11) } else {
+  paths = sort_dedup_strs(host.file_paths.push(path));
+  #ok(host with { files = host.files.set(path, data), file_paths = paths })
+};
+
+/// Checks whether virtual file [path] exists after verifying `read_paths` capability.
+host_file_exists(host: VirtualPortHost, path: Utf8String) -> #ok(bool) | #err(int) = if !path_is_allowed(
+  path,
+  host.caps.read_paths,
+) { #err(11) } else { #ok(host.files.contains(path)) };
+
+/// Lists sorted immediate virtual entries under directory prefix [dir] after verifying `read_paths`.
+host_file_list(host: VirtualPortHost, dir: Utf8String) -> #ok([Utf8String]) | #err(int) = if !path_is_allowed(
+  dir,
+  host.caps.read_paths,
+) { #err(11) } else {
+  prefix = if dir == "." || dir.byte_len == 0 { "" } else if str_byte(dir, dir.byte_len - 1) == 47 {
+    dir
+  } else { dir ++ "/" };
+  found = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < host.file_paths.len;
+    p = get_str(host.file_paths, i, "");
+    if prefix.byte_len == 0 {
+      slash = str_find_byte_from(p, 0, 47);
+      entry = if slash < 0 then p else str_slice_bytes(p, 0, slash);
+      if entry.byte_len > 0 {
+        acc' = acc.push(entry);
+      };
+    } else if str_starts_with_at(p, 0, prefix) && p.byte_len > prefix.byte_len {
+      rest = str_slice_bytes(p, prefix.byte_len, p.byte_len);
+      slash = str_find_byte_from(rest, 0, 47);
+      entry = if slash < 0 then rest else str_slice_bytes(rest, 0, slash);
+      if entry.byte_len > 0 {
+        acc' = acc.push(entry);
+      };
+    };
+  }.acc;
+  #ok(sort_dedup_strs(found))
+};
+
+/// Returns the current unchecked monotonic timestamp in nanoseconds (`monotonic_ns_unchecked`).
+host_monotonic_ns_unchecked(host: VirtualPortHost) -> int = host.clock_mono_ns;
+
+/// Reads `(wall_ns, monotonic_ns)` and advances the deterministic virtual clock by `clock_step_ns`.
+host_clock_now(host: VirtualPortHost) -> #ok((VirtualPortHost, int, int)) | #err(int) = if !host.caps.clock {
+  #err(11)
+} else {
+  w = host.clock_wall_ns;
+  m = host.clock_mono_ns;
+  nxt = host with {
+    clock_wall_ns = policy_sat_add_u64(w, host.clock_step_ns),
+    clock_mono_ns = policy_sat_add_u64(m, host.clock_step_ns),
+  };
+  #ok((nxt, w, m))
+};
+
+/// Reads one UTF-8 line from `stdin_bytes` (stripping trailing `\n` and `\r\n`), or `#none` at EOF.
+host_stdin_read_line(host: VirtualPortHost) -> #ok((VirtualPortHost, Utf8String | #none))
+  | #err(int) = if !host.caps.stdin { #err(11) } else if host.stdin_cursor >= host.stdin_bytes.len {
+  #ok((host, #none))
+} else {
+  st = loop {
+    initial .p = host.stdin_cursor;
+    initial .saw_nl = false;
+    while p < host.stdin_bytes.len && !saw_nl;
+    if get_int(host.stdin_bytes, p, 0) == 10 {
+      saw_nl' = true;
+    } else {
+      p' = p + 1;
+    };
+  };
+  raw_end = if st.p > host.stdin_cursor && get_int(host.stdin_bytes, st.p - 1, 0) == 13 { st.p - 1 } else {
+    st.p
+  };
+  line_bs = host.stdin_bytes.slice(host.stdin_cursor, raw_end);
+  next_cur = if st.saw_nl then st.p + 1 else st.p;
+  match byte_list_to_str(line_bs) {
+    #badEncoding -> #err(8),
+    s -> #ok((host with { stdin_cursor = next_cur }, s)),
+  }
+};
+
+/// Reads up to [max_bytes] raw bytes from `stdin_bytes`.
+host_stdin_read_bytes_bounded(host: VirtualPortHost, max_bytes: int) -> #ok((VirtualPortHost, [int]))
+  | #err(int) = if !host.caps.stdin { #err(11) } else if max_bytes < 0 { #err(14) } else {
+  rem = host.stdin_bytes.len - host.stdin_cursor;
+  take = if max_bytes < rem then max_bytes else if rem > 0 then rem else 0;
+  chunk = host.stdin_bytes.slice(host.stdin_cursor, host.stdin_cursor + take);
+  #ok((host with { stdin_cursor = host.stdin_cursor + take }, chunk))
+};
+
+/// Appends one structured log message [msg] to `host.logs` when `caps.log` is granted.
+host_log_write(host: VirtualPortHost, msg: Utf8String) -> #ok(VirtualPortHost)
+  | #err(int) = if !host.caps.log { #err(11) } else { #ok(host with { logs = host.logs.push(msg) }) };
+
+/// Returns `true` iff two string arrays are equal.
+local str_arr_eq(a: [Utf8String], b: [Utf8String]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    if get_str(a, i, "") != get_str(b, i, "") {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Runs a scripted child process `(exe, argv)` after verifying `proc_spawn` allowlist.
+host_proc_run(host: VirtualPortHost, exe: Utf8String, argv: [Utf8String]) -> #ok((int, [int], [int]))
+  | #err(int) {
+  def_g = ProcSpawnGrant(executable: "", allowed_env: []);
+  allowed = loop i {
+    initial .ok = false;
+    while i < host.caps.proc_spawn.len && !ok;
+    g = host.caps.proc_spawn[i] else #outOfBounds -> def_g;
+    if g.executable == exe {
+      ok' = true;
+    };
+  }.ok;
+  if !allowed { #err(11) } else {
+    def_p = MockProcScript(executable: "", args: [], exit_code: 1, stdout: [], stderr: []);
+    hit = loop i {
+      initial .idx = -1;
+      while i < host.procs.len && idx < 0;
+      p = host.procs[i] else #outOfBounds -> def_p;
+      if p.executable == exe && str_arr_eq(p.args, argv) {
+        idx' = i;
+      };
+    }.idx;
+    if hit < 0 { #err(4) } else {
+      p = host.procs[hit] else #outOfBounds -> def_p;
+      #ok((p.exit_code, p.stdout, p.stderr))
+    }
+  }
+}
+
+/// Checks whether `addr` is permitted under non-empty [grants].
+local net_grant_allows(grants: [NetGrant], addr: Utf8String) -> bool = grants.len > 0 && addr.byte_len > 0;
+
+/// Allocates a new [VirtualSocket] in [host].
+local alloc_socket(
+  host: VirtualPortHost,
+  kind: VirtualSocketKind,
+  local_addr: Utf8String,
+  peer_addr: Utf8String,
+) -> (VirtualPortHost, int) {
+  id = host.next_sock_id;
+  sock = VirtualSocket(id:, kind:, local_addr:, peer_addr:, inbox: [], udp_from: "", open: true);
+  (host with { sockets = host.sockets.set(id, sock), next_sock_id = id + 1 }, id)
+}
+
+/// Binds a virtual TCP listener on [addr].
+host_net_tcp_listen(host: VirtualPortHost, addr: Utf8String) -> #ok((VirtualPortHost, int))
+  | #err(int) = if !net_grant_allows(host.caps.net_listen, addr) { #err(11) } else {
+  #ok(alloc_socket(host, #vsTcpListener, addr, ""))
+};
+
+/// Connects a virtual TCP stream to [addr].
+host_net_tcp_connect(host: VirtualPortHost, addr: Utf8String) -> #ok((VirtualPortHost, int))
+  | #err(int) = if !net_grant_allows(host.caps.net_connect, addr) { #err(11) } else {
+  #ok(alloc_socket(host, #vsTcpStream, "127.0.0.1:0", addr))
+};
+
+/// Accepts an inbound stream handle from virtual TCP listener [id].
+host_net_tcp_accept(host: VirtualPortHost, id: int) -> #ok((VirtualPortHost, int))
+  | #err(int) = if host.caps.net_listen.len == 0 { #err(11) } else {
+  match host.sockets.get(id) {
+    #notFound -> #err(4),
+    s -> match s.kind {
+      #vsTcpListener -> if s.open {
+        #ok(alloc_socket(host, #vsTcpStream, s.local_addr, "127.0.0.1:0"))
+      } else { #err(12) },
+      _ -> #err(12),
+    },
+  }
+};
+
+/// Sends [data] bytes onto virtual TCP stream [id], appending into its loopback inbox.
+host_net_tcp_send(host: VirtualPortHost, id: int, data: [int]) -> #ok((VirtualPortHost, int))
+  | #err(int) = if host.caps.net_connect.len == 0 && host.caps.net_listen.len == 0 { #err(11) } else {
+  match host.sockets.get(id) {
+    #notFound -> #err(4),
+    s -> if !s.open { #err(12) } else {
+      merged = loop i {
+        initial .acc = s.inbox;
+        while i < data.len;
+        acc' = acc.push(get_int(data, i, 0));
+      }.acc;
+      #ok((host with { sockets = host.sockets.set(id, s with { inbox = merged }) }, data.len))
+    },
+  }
+};
+
+/// Receives up to [max_bytes] from virtual TCP stream [id].
+host_net_tcp_recv(host: VirtualPortHost, id: int, max_bytes: int) -> #ok((VirtualPortHost, [int]))
+  | #err(int) = if host.caps.net_connect.len == 0 && host.caps.net_listen.len == 0 { #err(11) } else {
+  match host.sockets.get(id) {
+    #notFound -> #err(4),
+    s -> if !s.open { #err(12) } else {
+      take = if max_bytes < s.inbox.len then max_bytes else s.inbox.len;
+      chunk = s.inbox.slice(0, take);
+      rest = s.inbox.slice(take, s.inbox.len);
+      #ok((host with { sockets = host.sockets.set(id, s with { inbox = rest }) }, chunk))
+    },
+  }
+};
+
+/// Returns the local bound `host:port` string of virtual socket [id].
+host_net_local_addr(host: VirtualPortHost, id: int) -> #ok(Utf8String)
+  | #err(int) = if host.caps.net_connect.len == 0 && host.caps.net_listen.len == 0 { #err(11) } else {
+  match host.sockets.get(id) { #notFound -> #err(4), s -> if s.open then #ok(s.local_addr) else #err(12) }
+};
+
+/// Binds a virtual UDP socket on [addr].
+host_net_udp_bind(host: VirtualPortHost, addr: Utf8String) -> #ok((VirtualPortHost, int))
+  | #err(int) = if !net_grant_allows(host.caps.net_listen, addr) { #err(11) } else {
+  #ok(alloc_socket(host, #vsUdp, addr, ""))
+};
+
+/// Sends a UDP datagram [data] to [peer_addr] on virtual UDP socket [id].
+host_net_udp_send_to(host: VirtualPortHost, id: int, peer_addr: Utf8String, data: [int]) -> #ok(
+  (VirtualPortHost, int),
+)
+  | #err(int) = if !net_grant_allows(host.caps.net_connect, peer_addr) { #err(11) } else {
+  match host.sockets.get(id) {
+    #notFound -> #err(4),
+    s -> if !s.open { #err(12) } else {
+      nxt_s = s with { inbox = data, udp_from = peer_addr };
+      #ok((host with { sockets = host.sockets.set(id, nxt_s) }, data.len))
+    },
+  }
+};
+
+/// Receives up to [max_bytes] from virtual UDP socket [id], returning `(next_host, peer, bytes)`.
+host_net_udp_recv_from(host: VirtualPortHost, id: int, max_bytes: int) -> #ok(
+  (VirtualPortHost, Utf8String, [int]),
+)
+  | #err(int) = if host.caps.net_listen.len == 0 { #err(11) } else {
+  match host.sockets.get(id) {
+    #notFound -> #err(4),
+    s -> if !s.open { #err(12) } else {
+      take = if max_bytes < s.inbox.len then max_bytes else s.inbox.len;
+      chunk = s.inbox.slice(0, take);
+      peer = if s.udp_from.byte_len > 0 then s.udp_from else s.local_addr;
+      nxt_s = s with { inbox = [], udp_from = "" };
+      #ok((host with { sockets = host.sockets.set(id, nxt_s) }, peer, chunk))
+    },
+  }
+};
+
+/// Closes an open virtual socket handle [id].
+host_net_close(host: VirtualPortHost, id: int) -> #ok(VirtualPortHost) | #err(int) = match host.sockets.get(
+  id,
+) {
+  #notFound -> #err(4),
+  s -> #ok(host with { sockets = host.sockets.set(id, s with { open = false }) }),
+};

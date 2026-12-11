@@ -1,0 +1,477 @@
+//! Purity verification (AST + ZIR), lexical comment scanning, pure ZIR probe invocation, and lossless
+//! `test { ... }` row splicing for `driver.watch_probe`.
+//!
+//! Mirrors: crates/zed-driver/src/watch_probe_purity.rs
+
+import driver.agent_ast_walk.{WalkItem, push_decl_children, push_expr_children, push_stmt_children};
+
+import driver.live_eval.{interpret_zir};
+
+import driver.live_eval.cap.{LiveEvalError, eval_cap_pure, live_eval_error_atom};
+
+import driver.live_eval.interp_cast_str.{LiveVal};
+
+import driver.live_eval.types.{VerifiedZirArtifact};
+
+import driver.s1_core.text.{dec_str};
+
+import driver.watch_probe_fmt.{format_live_val_canonical, format_live_val_surface};
+
+import driver.watch_probe_types.{
+  PromotedTestRow,
+  WatchProbeError,
+  WatchProbeSite,
+  promote_probe_to_test_row_impl,
+  splice_promoted_row_impl,
+};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_else_arms, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+import zir.ir_ops.{NodeKind};
+
+/// Checks whether [bytes] at [pos] matches ASCII bytes `(b0, b1)`.
+///
+/// ## Params
+/// - [bytes]: Raw UTF-8 line bytes.
+/// - [pos]: Byte index.
+/// - [b0]: First expected byte.
+/// - [b1]: Second expected byte.
+///
+/// ## Returns
+/// `true` iff both bytes match.
+local bytes_match2(bytes: Bytes, pos: int, b0: int, b1: int) -> bool = pos + 1 < bytes.len
+  && (bytes[pos] else #outOfBounds -> -1) == b0
+  && (bytes[pos + 1] else #outOfBounds -> -1) == b1;
+
+/// Checks whether [bytes] at [pos] begins with `"""`.
+///
+/// ## Params
+/// - [bytes]: Raw UTF-8 line bytes.
+/// - [pos]: Byte index.
+///
+/// ## Returns
+/// `true` iff three double quotes start at [pos].
+local bytes_match_triple_quote(bytes: Bytes, pos: int) -> bool = pos + 2 < bytes.len
+  && (bytes[pos] else #outOfBounds -> -1) == 34
+  && (bytes[pos + 1] else #outOfBounds -> -1) == 34
+  && (bytes[pos + 2] else #outOfBounds -> -1) == 34;
+
+/// Advances single-line string cursor past closing `"` (handling escapes).
+///
+/// Mirrors `watch_probe_purity::skip_single_line_string`.
+///
+/// ## Params
+/// - [bytes]: Line bytes.
+/// - [start]: Byte offset after opening `"`.
+///
+/// ## Returns
+/// Byte offset after closing `"`, or `bytes.len`.
+local skip_single_line_string(bytes: Bytes, start: int) -> int = loop {
+  initial .i = start;
+  initial done = false;
+  while i < bytes.len && !done;
+  b = bytes[i] else #outOfBounds -> 0;
+  if b == 92 {
+    i' = i + 2;
+  } else if b == 34 {
+    i' = i + 1;
+    done' = true;
+  } else {
+    i' = i + 1;
+  };
+}.i;
+
+/// Advances lexical block-comment nesting and triple-quoted string state across one source line.
+///
+/// Mirrors `watch_probe_purity::advance_lexical_state`.
+///
+/// ## Params
+/// - [bytes]: Line bytes without trailing CR/LF.
+/// - [block_depth]: Current nested `/*` block-comment depth.
+/// - [in_triple]: Whether currently inside a `"""..."""` string literal.
+///
+/// ## Returns
+/// Updated `(block_depth, in_triple)` state at end of line.
+advance_lexical_state(bytes: Bytes, block_depth: int, in_triple: bool) -> (int, bool) {
+  st = loop {
+    initial i = 0;
+    initial .bd = block_depth;
+    initial .tr = in_triple;
+    initial done = false;
+    while i < bytes.len && !done;
+    if tr {
+      if bytes_match_triple_quote(bytes, i) {
+        tr' = false;
+        i' = i + 3;
+      } else {
+        b = bytes[i] else #outOfBounds -> 0;
+        i' = i + (if b == 92 then 2 else 1);
+      };
+    } else if bd > 0 {
+      if bytes_match2(bytes, i, 47, 42) {
+        bd' = bd + 1;
+        i' = i + 2;
+      } else if bytes_match2(bytes, i, 42, 47) {
+        bd' = bd - 1;
+        i' = i + 2;
+      } else {
+        i' = i + 1;
+      };
+    } else if bytes_match2(bytes, i, 47, 47) {
+      done' = true;
+    } else if bytes_match2(bytes, i, 47, 42) {
+      bd' = bd + 1;
+      i' = i + 2;
+    } else if bytes_match_triple_quote(bytes, i) {
+      tr' = true;
+      i' = i + 3;
+    } else if (bytes[i] else #outOfBounds -> 0) == 34 {
+      i' = skip_single_line_string(bytes, i + 1);
+    } else {
+      i' = i + 1;
+    };
+  };
+  (st.bd, st.tr)
+}
+
+/// Formats a [LiveEvalError] into a concise runtime diagnostic string.
+///
+/// ## Params
+/// - [err]: Live evaluation error.
+///
+/// ## Returns
+/// Human-readable error text.
+local live_eval_err_detail(err: LiveEvalError) -> Utf8String = match err {
+  #capDenied(m) -> "#capDenied: " ++ m,
+  #invalidZir(m) -> m,
+  #compileFailed(c) -> c.rendered,
+  #evalLimitExceeded(m) -> m,
+  #codegenFailed(m) -> m,
+  #runtimeError(m) -> m,
+  #heapLeak(n) -> "heap leak: " ++ dec_str(n) ++ " live object(s)",
+  other -> live_eval_error_atom(other),
+};
+
+/// Evaluates a verified pure ZIR probe [artifact] through M3 `interpret_zir` and verifies zero leaks.
+///
+/// Mirrors `watch_probe_purity::invoke_probe_jit`.
+///
+/// ## Params
+/// - [artifact]: Verified pure ZIR artifact targeting the probe function.
+/// - [line]: 1-based probe line number.
+///
+/// ## Returns
+/// `#ok((surface, canonical))` or `#err(WatchProbeError)`.
+invoke_probe_zir(artifact: VerifiedZirArtifact, line: int) -> #ok((Utf8String, Utf8String))
+  | #err(WatchProbeError) {
+  cap = eval_cap_pure(1, "watch-probe");
+  match interpret_zir(cap, artifact, []) {
+    #err(e) -> #err(#wpEvalError(line, live_eval_err_detail(e))),
+    #ok(val) -> finalize_probe_result(val, 0, artifact.interner, line),
+  }
+}
+
+/// Formats a probe result into `(surface, canonical)` and enforces zero live heap objects.
+///
+/// Mirrors `watch_probe_purity::finalize_probe_result`.
+///
+/// ## Params
+/// - [val]: Observed concrete [LiveVal].
+/// - [live_objects]: Remaining live Perceus RC heap object count after release.
+/// - [interner]: Symbol interner.
+/// - [line]: 1-based probe line number.
+///
+/// ## Returns
+/// `#ok((surface, canonical))` or `#err(WatchProbeError)`.
+finalize_probe_result(val: LiveVal, live_objects: int, interner: StringInterner, line: int) -> #ok(
+  (Utf8String, Utf8String),
+)
+  | #err(WatchProbeError) = if live_objects != 0 {
+  #err(#wpEvalError(line, "heap leak: " ++ dec_str(live_objects) ++ " live object(s)"))
+} else { #ok((format_live_val_surface(val, interner), format_live_val_canonical(val))) };
+
+/// Losslessly splices [row_text] into [decl_span]'s `test { ... }` trailer and deletes [probe_span].
+///
+/// Mirrors `watch_probe_purity::splice_promoted_row`.
+///
+/// ## Params
+/// - [source]: Full `.zed` source buffer.
+/// - [decl_span]: Byte span of the target top-level function declaration.
+/// - [has_existing_tests]: Whether the function already has a `test { ... }` block.
+/// - [probe_span]: Byte range `(start, end)` of the `//>` comment line to remove.
+/// - [row_text]: Formatted `input -> expected,` test row.
+///
+/// ## Returns
+/// Updated `.zed` source text.
+splice_promoted_row(
+  source: Utf8String,
+  decl_span: Span,
+  has_existing_tests: bool,
+  probe_span: (int, int),
+  row_text: Utf8String,
+) -> Utf8String = splice_promoted_row_impl(source, decl_span, has_existing_tests, probe_span, row_text);
+
+/// Deterministically promotes a pure watch probe `//> f(args...)` into a `test { ... }` row on `f`.
+///
+/// Mirrors `watch_probe_purity::promote_probe_to_test_row`.
+///
+/// ## Params
+/// - [source]: Full `.zed` source buffer.
+/// - [site]: Extracted watch probe site.
+/// - [observed_value]: Surface-formatted observed value.
+/// - [mode]: Active `SyntaxMode`.
+///
+/// ## Returns
+/// `#ok(PromotedTestRow)` or `#err(WatchProbeError)`.
+promote_probe_to_test_row(
+  source: Utf8String,
+  site: WatchProbeSite,
+  observed_value: Utf8String,
+  mode: SyntaxMode,
+) -> #ok(PromotedTestRow) | #err(WatchProbeError) = promote_probe_to_test_row_impl(
+  source,
+  site,
+  observed_value,
+  mode,
+);
+
+/// Appends every `RegionId` from [extra] onto [work] in `O(|extra|)`.
+///
+/// ## Params
+/// - [work]: Target region work stack.
+/// - [extra]: Regions to append.
+///
+/// ## Returns
+/// Extended region work stack.
+local push_regions(work: [RegionId], extra: [RegionId]) -> [RegionId] = loop i {
+  initial .acc = work;
+  while i < extra.len;
+  acc' = acc.push(extra[i] else #outOfBounds -> -1);
+}.acc;
+
+/// Enqueues child functions and nested regions referenced by [kind] onto worklists.
+///
+/// ## Params
+/// - [module]: Enclosing `ZirModule`.
+/// - [kind]: ZIR node kind.
+/// - [func_work]: Pending function worklist.
+/// - [region_work]: Pending region worklist.
+///
+/// ## Returns
+/// `(next_func_work, next_region_work)`.
+local enqueue_node_children(
+  module: ZirModule,
+  kind: NodeKind,
+  func_work: [FuncId],
+  region_work: [RegionId],
+) -> ([FuncId], [RegionId]) = match kind {
+  #apply(#direct(callee)) -> (func_work.push(callee), region_work),
+  #lambda(body, _, _) -> (func_work, region_work.push(body)),
+  #theta(body) -> (func_work, region_work.push(body)),
+  #gamma(branches) -> match zir_region_pool_slice(module, branches) {
+    #none -> (func_work, region_work),
+    #some(bs) -> (func_work, push_regions(region_work, bs)),
+  },
+  #parBool(_, _, branches) -> match zir_region_pool_slice(module, branches) {
+    #none -> (func_work, region_work),
+    #some(bs) -> (func_work, push_regions(region_work, bs)),
+  },
+  #parFork(_, _, _, branches) -> match zir_region_pool_slice(module, branches) {
+    #none -> (func_work, region_work),
+    #some(bs) -> (func_work, push_regions(region_work, bs)),
+  },
+  #dagSchedule(_, branches, _) -> match zir_region_pool_slice(module, branches) {
+    #none -> (func_work, region_work),
+    #some(bs) -> (func_work, push_regions(region_work, bs)),
+  },
+  #elseHandle(body, arms, default_arm) -> {
+    r1 = region_work.push(body);
+    r2 = match zir_else_arms(module, arms) {
+      #none -> r1,
+      #some(as_) -> loop ai {
+        initial .rw = r1;
+        while ai < as_.len;
+        rw' = match as_[ai] { #outOfBounds -> rw, arm -> rw.push(arm.handler) };
+      }.rw,
+    };
+    r3 = match default_arm { #none -> r2, #some(d) -> r2.push(d) };
+    (func_work, r3)
+  },
+  _ -> (func_work, region_work),
+};
+
+/// Checks whether ZIR node [nid] is impure and appends its child functions/regions to worklists.
+///
+/// Mirrors `watch_probe_purity::node_is_impure`.
+///
+/// ## Params
+/// - [module]: Enclosing `ZirModule`.
+/// - [nid]: Node handle to inspect.
+/// - [func_work]: Pending function worklist.
+/// - [region_work]: Pending region worklist.
+///
+/// ## Returns
+/// `(is_impure, next_func_work, next_region_work)`.
+local node_is_impure(module: ZirModule, nid: NodeId, func_work: [FuncId], region_work: [RegionId]) -> (
+  bool,
+  [FuncId],
+  [RegionId],
+) = match module.nodes[nid] {
+  #outOfBounds -> (false, func_work, region_work),
+  node -> match node.kind {
+    #portCall(_, _) -> (true, func_work, region_work),
+    kind -> {
+      outs: [int] = match zir_node_outputs(module, nid) { #none -> [], #some(vs) -> vs };
+      out_impure = loop i {
+        initial .imp = false;
+        while i < outs.len && !imp;
+        vid = outs[i] else #outOfBounds -> -1;
+        imp' = match zir_edge_fact(module, vid) { #none -> false, #some(ef) -> ef.purity == #impure };
+      }.imp;
+      if out_impure { (true, func_work, region_work) } else {
+        (nfw, nrw) = enqueue_node_children(module, kind, func_work, region_work);
+        (false, nfw, nrw)
+      }
+    },
+  },
+};
+
+/// Transitively scans ZIR function [root] and direct callees for port calls or `#impure` edge facts.
+///
+/// Mirrors `watch_probe_purity::zir_func_is_impure`.
+///
+/// ## Params
+/// - [module]: Enclosing `ZirModule`.
+/// - [root]: Entry `FuncId` to scan.
+///
+/// ## Returns
+/// `true` iff any reachable node is impure.
+zir_func_is_impure(module: ZirModule, root: FuncId) -> bool = loop {
+  initial visited: Set(int) = Set();
+  initial fwork: [FuncId] = [root];
+  initial rwork: [RegionId] = [];
+  initial .impure = false;
+  while !impure && (rwork.len > 0 || fwork.len > 0);
+  if rwork.len > 0 {
+    popped = rwork.pop();
+    match popped {
+      #empty -> {
+        rwork' = [];
+      },
+      (rrest, rid) -> match module.regions[rid] {
+        #outOfBounds -> {
+          rwork' = rrest;
+        },
+        reg -> {
+          nst = loop ni {
+            initial .fw = fwork;
+            initial .rw = rrest;
+            initial .imp = false;
+            while ni < reg.nodes.len && !imp;
+            nid = reg.nodes[ni] else #outOfBounds -> -1;
+            step = node_is_impure(module, nid, fw, rw);
+            (is_imp, nfw, nrw) = step;
+            imp' = is_imp;
+            fw' = nfw;
+            rw' = nrw;
+          };
+          impure' = nst.imp;
+          fwork' = nst.fw;
+          rwork' = nst.rw;
+        },
+      },
+    };
+  } else {
+    popped = fwork.pop();
+    match popped {
+      #empty -> {
+        fwork' = [];
+      },
+      (frest, fid) -> if visited.contains(fid) {
+        fwork' = frest;
+      } else {
+        visited' = visited.insert(fid);
+        fwork' = frest;
+        rwork' = match module.funcs[fid] { #outOfBounds -> rwork, func -> rwork.push(func.body) };
+      },
+    };
+  };
+}.impure;
+
+/// Checks whether [name] is one of the 8 impure builtin functions rejected in pure watch probes.
+///
+/// ## Params
+/// - [name]: Callee identifier text.
+///
+/// ## Returns
+/// `true` iff [name] is an impure builtin.
+local is_impure_builtin_name(name: Utf8String) -> bool = name == "print"
+  || name == "now"
+  || name == "wallTime"
+  || name == "randomBytes"
+  || name == "spawn"
+  || name == "run"
+  || name == "connect"
+  || name == "listen";
+
+/// Iteratively checks whether AST expression [root] invokes an impure builtin or contains `#push`.
+///
+/// Mirrors `watch_probe_purity::expr_uses_impure_builtin_ast`.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [root]: Probe expression handle.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `true` iff an impure call or push is present.
+expr_uses_impure_builtin_ast(arena: AstArena, root: ExprId, interner: StringInterner) -> bool = loop {
+  initial work: [WalkItem] = [#expr(root)];
+  initial .impure = false;
+  while work.len > 0 && !impure;
+  popped = work.pop();
+  match popped {
+    #empty -> {
+      work' = [];
+    },
+    (rest, item) -> match item {
+      #expr(eid) -> {
+        hit = match arena_expr(arena, eid) {
+          #call(c) -> match arena_expr(arena, c.callee) {
+            #name(sym) -> is_impure_builtin_name(interner_resolve_or_empty(interner, sym)),
+            _ -> false,
+          },
+          _ -> false,
+        };
+        if hit {
+          impure' = true;
+        } else {
+          work' = push_expr_children(arena, eid, rest);
+        };
+      },
+      #stmt(sid) -> match arena_stmt(arena, sid) {
+        #push(_) -> {
+          impure' = true;
+        },
+        _ -> {
+          work' = push_stmt_children(arena, sid, rest);
+        },
+      },
+      #decl(did) -> {
+        work' = push_decl_children(arena, did, rest);
+      },
+    },
+  };
+}.impure;

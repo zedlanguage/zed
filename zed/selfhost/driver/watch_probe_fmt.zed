@@ -1,0 +1,393 @@
+//! Pure iterative `LiveVal` formatters, literal parsers, operator helpers, and alpha-normalized expression
+//! hashing shared by `driver.watch_probe`, `driver.watch_probe_eval`, `driver.watch_probe_purity`, and
+//! `driver.lsp_session.watch`.
+//!
+//! Mirrors: crates/zed-driver/src/watch_probe.rs
+
+import diag.text_util.{json_quote_str};
+
+import driver.live_eval.interp_cast_str.{LiveRecField, LiveVal};
+
+import driver.s1_core.text.{dec_str, str_slice_byte};
+
+import driver.s2_core.text.{uint_to_hex_padded};
+
+import driver.value_codec_typed.{write_bytes_surface};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import num.float.{canon_f64_to_bits};
+
+import num.float.display.{canon_f64_to_string};
+
+import num.int.{int_to_string};
+
+import num.rat.{rat_den, rat_num};
+
+import resolve.deps.text.{byte_hex, int_to_str};
+
+import resolve.manifest_parse.{unescape_zed_string};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.expr_ops.{BinOp, UnaryOp};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.format.{format_expr};
+
+import zir.arr.{get_int};
+
+/// Iterative emission step for formatting [LiveVal] without recursion.
+///
+/// ## Variants
+/// - `#lvStepVal`: Concrete [LiveVal] to expand.
+/// - `#lvStepText`: Literal separator or closing delimiter text.
+local type LvFmtStep = #lvStepVal(LiveVal) | #lvStepText(Utf8String);
+
+/// Formats raw unsigned bytes as lowercase hex pairs.
+///
+/// ## Params
+/// - [bs]: Unsigned byte array (`0..=255`).
+///
+/// ## Returns
+/// Lowercase hexadecimal string.
+local format_hex_bytes(bs: [int]) -> Utf8String = loop i {
+  initial .out = "";
+  while i < bs.len;
+  out' = out ++ byte_hex(get_int(bs, i, 0));
+}.out;
+
+/// Pushes delimited [LiveVal] elements onto [stack] in reverse order followed by [close].
+///
+/// ## Params
+/// - [stack]: Active formatter work stack.
+/// - [xs]: Elements to format.
+/// - [close]: Closing delimiter text.
+/// - [sep]: Element separator text.
+///
+/// ## Returns
+/// Updated work stack.
+local push_delimited_live(
+  stack: [LvFmtStep],
+  xs: [LiveVal],
+  close: Utf8String,
+  sep: Utf8String,
+) -> [LvFmtStep] {
+  s0 = stack.push(#lvStepText(close));
+  loop {
+    initial i = xs.len - 1;
+    initial .s = s0;
+    while i >= 0;
+    v = xs[i] else #outOfBounds -> #vUnit;
+    s1 = s.push(#lvStepVal(v));
+    s' = if i > 0 then s1.push(#lvStepText(sep)) else s1;
+    i' = i - 1;
+  }.s
+}
+
+/// Pushes canonical record field steps onto [stack] (`id=val,...}`).
+///
+/// ## Params
+/// - [stack]: Active formatter work stack.
+/// - [fs]: Record field entries.
+///
+/// ## Returns
+/// Updated work stack.
+local push_canon_live_rec(stack: [LvFmtStep], fs: [LiveRecField]) -> [LvFmtStep] {
+  def_f = LiveRecField(sym_raw: 0, val: #vUnit);
+  s0 = stack.push(#lvStepText("}"));
+  loop {
+    initial i = fs.len - 1;
+    initial .s = s0;
+    while i >= 0;
+    e = fs[i] else #outOfBounds -> def_f;
+    s1 = s.push(#lvStepVal(e.val)).push(#lvStepText(int_to_str(e.sym_raw) ++ "="));
+    s' = if i > 0 then s1.push(#lvStepText(",")) else s1;
+    i' = i - 1;
+  }.s
+}
+
+/// Pushes surface record field steps onto [stack] (`name: val, ... }`).
+///
+/// ## Params
+/// - [stack]: Active formatter work stack.
+/// - [fs]: Record field entries.
+/// - [interner]: Symbol interner for field names.
+///
+/// ## Returns
+/// Updated work stack.
+local push_surface_live_rec(stack: [LvFmtStep], fs: [LiveRecField], interner: StringInterner) -> [LvFmtStep] {
+  def_f = LiveRecField(sym_raw: 0, val: #vUnit);
+  s0 = stack.push(#lvStepText(" }"));
+  loop {
+    initial i = fs.len - 1;
+    initial .s = s0;
+    while i >= 0;
+    e = fs[i] else #outOfBounds -> def_f;
+    fname = match interner_resolve(interner, SymId(raw: e.sym_raw)) {
+      #none -> "f" ++ int_to_str(e.sym_raw),
+      nm -> nm,
+    };
+    s1 = s.push(#lvStepVal(e.val)).push(#lvStepText(fname ++ ": "));
+    s' = if i > 0 then s1.push(#lvStepText(", ")) else s1;
+    i' = i - 1;
+  }.s
+}
+
+/// Formats a [LiveVal] in canonical wire syntax (`int:42`, `bool:true`, `str:"hi"`, `tuple:(...)`).
+///
+/// ## Params
+/// - [root]: Value to format.
+///
+/// ## Returns
+/// Canonical wire representation string.
+format_live_val_canonical(root: LiveVal) -> Utf8String = loop {
+  initial stack: [LvFmtStep] = [#lvStepVal(root)];
+  initial .out = "";
+  while stack.len > 0;
+  popped = stack.pop();
+  (rest, step) = match popped { #empty -> ([], #lvStepText("")), pair -> pair };
+  (ns, nout) = match step {
+    #lvStepText(t) -> (rest, out ++ t),
+    #lvStepVal(val) -> match val {
+      #vUnit -> (rest, out ++ "unit"),
+      #vBool(b) -> (rest, out ++ (if b then "bool:true" else "bool:false")),
+      #vInt(n) -> (rest, out ++ "int:" ++ dec_str(n)),
+      #vRat(r) -> (rest, out ++ "rat:" ++ int_to_string(rat_num(r)) ++ "/" ++ int_to_string(rat_den(r))),
+      #vF64(f) -> (rest, out ++ "f64:0x" ++ uint_to_hex_padded(canon_f64_to_bits(f), 16)),
+      #vStr(s) -> (rest, out ++ "str:" ++ json_quote_str(s)),
+      #vBytes(bs) -> (rest, out ++ "bytes:" ++ format_hex_bytes(bs)),
+      #vAtom(av) -> {
+        head = out ++ "atom:" ++ int_to_str(av.name.raw);
+        if av.payload.len == 0 { (rest, head) } else {
+          (push_delimited_live(rest, av.payload, ")", ","), head ++ "(")
+        }
+      },
+      #vTuple(xs) -> (push_delimited_live(rest, xs, ")", ","), out ++ "tuple:("),
+      #vRecord(fs) -> (push_canon_live_rec(rest, fs), out ++ "record:{"),
+      #vClosure(_) -> (rest, out ++ "<fn>"),
+    },
+  };
+  stack' = ns;
+  out' = nout;
+}.out;
+
+/// Formats a [LiveVal] in human-readable Zed surface syntax (`42`, `true`, `"hi"`, `()`).
+///
+/// ## Params
+/// - [root]: Value to format.
+/// - [interner]: Symbol interner for atoms and record field names.
+///
+/// ## Returns
+/// Surface representation string.
+format_live_val_surface(root: LiveVal, interner: StringInterner) -> Utf8String = loop {
+  initial stack: [LvFmtStep] = [#lvStepVal(root)];
+  initial .out = "";
+  while stack.len > 0;
+  popped = stack.pop();
+  (rest, step) = match popped { #empty -> ([], #lvStepText("")), pair -> pair };
+  (ns, nout) = match step {
+    #lvStepText(t) -> (rest, out ++ t),
+    #lvStepVal(val) -> match val {
+      #vUnit -> (rest, out ++ "()"),
+      #vBool(b) -> (rest, out ++ (if b then "true" else "false")),
+      #vInt(n) -> (rest, out ++ dec_str(n)),
+      #vRat(r) -> (rest, out ++ int_to_string(rat_num(r)) ++ "/" ++ int_to_string(rat_den(r)) ++ "r"),
+      #vF64(f) -> (rest, out ++ canon_f64_to_string(f)),
+      #vStr(s) -> (rest, out ++ json_quote_str(s)),
+      #vBytes(bs) -> (rest, out ++ write_bytes_surface(bs)),
+      #vAtom(av) -> {
+        aname = match interner_resolve(interner, av.name) {
+          #none -> "#" ++ int_to_str(av.name.raw),
+          nm -> "#" ++ nm,
+        };
+        head = out ++ aname;
+        if av.payload.len == 0 { (rest, head) } else {
+          (push_delimited_live(rest, av.payload, ")", ", "), head ++ "(")
+        }
+      },
+      #vTuple(xs) -> (push_delimited_live(rest, xs, ")", ", "), out ++ "("),
+      #vRecord(fs) -> if fs.len == 0 { (rest, out ++ "{}") } else {
+        (push_surface_live_rec(rest, fs, interner), out ++ "{ ")
+      },
+      #vClosure(_) -> (rest, out ++ "<fn>"),
+    },
+  };
+  stack' = ns;
+  out' = nout;
+}.out;
+
+/// Returns a concise Zed type label describing concrete [val].
+///
+/// ## Params
+/// - [val]: Evaluated [LiveVal].
+///
+/// ## Returns
+/// Type label string (`"int"`, `"bool"`, `"Utf8String"`, etc.).
+live_val_type_name(val: LiveVal) -> Utf8String = match val {
+  #vUnit -> "()",
+  #vBool(_) -> "bool",
+  #vInt(_) -> "int",
+  #vRat(_) -> "rat",
+  #vF64(_) -> "f64",
+  #vStr(_) -> "Utf8String",
+  #vBytes(_) -> "Bytes",
+  #vTuple(_) -> "tuple",
+  #vRecord(_) -> "record",
+  #vAtom(_) -> "atom",
+  #vClosure(_) -> "fn",
+};
+
+/// Computes a deterministic BLAKE3 digest over the canonical formatted AST of [root].
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [root]: Probe expression handle.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// 256-bit `Digest` stable across comments and whitespace.
+hash_probe_expr_alpha(arena: AstArena, root: ExprId, interner: StringInterner) -> Digest {
+  canon = format_expr(arena, interner, root);
+  hasher_new(#zir).write_str("zed.watch_probe.ast.v1").write_str(canon).finish
+}
+
+/// Parses a decimal integer literal token text (allowing `_` separators).
+///
+/// ## Params
+/// - [raw]: Integer literal spelling.
+///
+/// ## Returns
+/// `#ok(int)` or `#err(Utf8String)`.
+parse_probe_int_lit(raw: Utf8String) -> #ok(int) | #err(Utf8String) {
+  bs = raw.bytes();
+  st = loop i {
+    initial .acc = 0;
+    initial .digits = 0;
+    initial .ok = true;
+    while i < bs.len && ok;
+    b = bs[i] else #outOfBounds -> 0;
+    if b >= 48 && b <= 57 {
+      acc' = acc * 10 + (b - 48);
+      digits' = digits + 1;
+    } else if b != 95 {
+      ok' = false;
+    };
+  };
+  if st.ok && st.digits > 0 then #ok(st.acc) else #err("unsupported integer literal `" ++ raw ++ "`")
+}
+
+/// Decodes a raw quoted Zed string literal spelling into its unquoted UTF-8 payload.
+///
+/// ## Params
+/// - [raw]: Raw quoted token spelling.
+///
+/// ## Returns
+/// Decoded `Utf8String`.
+decode_probe_str_lit(raw: Utf8String) -> Utf8String {
+  if raw.byte_len >= 2 {
+    inner = str_slice_byte(raw, 1, raw.byte_len - 1);
+    match unescape_zed_string(inner) { #strOk(s) -> s, #strErr(_) -> inner }
+  } else { raw }
+}
+
+/// Evaluates a unary operator [op] on concrete operand [v].
+///
+/// ## Params
+/// - [op]: Unary operator.
+/// - [v]: Evaluated operand.
+///
+/// ## Returns
+/// `#ok(LiveVal)` or `#err(Utf8String)`.
+apply_probe_unary(op: UnaryOp, v: LiveVal) -> #ok(LiveVal) | #err(Utf8String) = match op {
+  #neg -> match v { #vInt(n) -> #ok(#vInt(0 - n)), _ -> #err("unary `-` expects int") },
+  #not -> match v { #vBool(b) -> #ok(#vBool(!b)), _ -> #err("unary `!` expects bool") },
+};
+
+/// Evaluates an arithmetic or string-concatenation binary operator [op] on [lhs] and [rhs].
+///
+/// ## Params
+/// - [op]: Binary operator.
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+///
+/// ## Returns
+/// `#ok(LiveVal)` or `#err(Utf8String)`.
+apply_probe_binary(op: BinOp, lhs: LiveVal, rhs: LiveVal) -> #ok(LiveVal) | #err(Utf8String) = match op {
+  #add -> match lhs {
+    #vInt(a) -> match rhs { #vInt(b) -> #ok(#vInt(a + b)), _ -> #err("`+` expects int") },
+    _ -> #err("`+` expects int"),
+  },
+  #sub -> match lhs {
+    #vInt(a) -> match rhs { #vInt(b) -> #ok(#vInt(a - b)), _ -> #err("`-` expects int") },
+    _ -> #err("`-` expects int"),
+  },
+  #mul -> match lhs {
+    #vInt(a) -> match rhs { #vInt(b) -> #ok(#vInt(a * b)), _ -> #err("`*` expects int") },
+    _ -> #err("`*` expects int"),
+  },
+  #intDiv -> match lhs {
+    #vInt(a) -> match rhs {
+      #vInt(b) -> if b == 0 then #err("#divByZero") else #ok(#vInt(a div b)),
+      _ -> #err("`div` expects int"),
+    },
+    _ -> #err("`div` expects int"),
+  },
+  #mod -> match lhs {
+    #vInt(a) -> match rhs {
+      #vInt(b) -> if b <= 0 then #err("#divByZero") else #ok(#vInt(a mod b)),
+      _ -> #err("`mod` expects int"),
+    },
+    _ -> #err("`mod` expects int"),
+  },
+  #concat -> match lhs {
+    #vStr(a) -> match rhs { #vStr(b) -> #ok(#vStr(a ++ b)), _ -> #err("`++` expects Utf8String") },
+    _ -> #err("`++` expects Utf8String"),
+  },
+  other -> apply_probe_cmp_bool(other, lhs, rhs),
+};
+
+/// Evaluates comparison and boolean binary operators on concrete operands [lhs] and [rhs].
+///
+/// ## Params
+/// - [op]: Comparison or boolean operator.
+/// - [lhs]: Left operand.
+/// - [rhs]: Right operand.
+///
+/// ## Returns
+/// `#ok(LiveVal)` or `#err(Utf8String)`.
+local apply_probe_cmp_bool(op: BinOp, lhs: LiveVal, rhs: LiveVal) -> #ok(LiveVal)
+  | #err(Utf8String) = match op {
+  #eq -> #ok(#vBool(format_live_val_canonical(lhs) == format_live_val_canonical(rhs))),
+  #ne -> #ok(#vBool(format_live_val_canonical(lhs) != format_live_val_canonical(rhs))),
+  #lt -> match lhs {
+    #vInt(a) -> match rhs { #vInt(b) -> #ok(#vBool(a < b)), _ -> #err("`<` expects int") },
+    _ -> #err("`<` expects int"),
+  },
+  #le -> match lhs {
+    #vInt(a) -> match rhs { #vInt(b) -> #ok(#vBool(a <= b)), _ -> #err("`<=` expects int") },
+    _ -> #err("`<=` expects int"),
+  },
+  #gt -> match lhs {
+    #vInt(a) -> match rhs { #vInt(b) -> #ok(#vBool(a > b)), _ -> #err("`>` expects int") },
+    _ -> #err("`>` expects int"),
+  },
+  #ge -> match lhs {
+    #vInt(a) -> match rhs { #vInt(b) -> #ok(#vBool(a >= b)), _ -> #err("`>=` expects int") },
+    _ -> #err("`>=` expects int"),
+  },
+  #and -> match lhs {
+    #vBool(a) -> match rhs { #vBool(b) -> #ok(#vBool(a && b)), _ -> #err("`&&` expects bool") },
+    _ -> #err("`&&` expects bool"),
+  },
+  #or -> match lhs {
+    #vBool(a) -> match rhs { #vBool(b) -> #ok(#vBool(a || b)), _ -> #err("`||` expects bool") },
+    _ -> #err("`||` expects bool"),
+  },
+  _ -> #err("unsupported binary operator in pure probe"),
+};

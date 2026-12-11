@@ -1,0 +1,97 @@
+//! Explainability `--remarks=opt` and `--remarks=reactive` formatting for `ReactivePassOutput` and
+//! `ReactivePassStats`.
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/reactive_remarks.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import diag.model.{DiagDoc, diag_remark, diag_with_note};
+
+import driver.middle_end.reactive_pass.{ReactivePassOutput, ReactivePassStats, reactive_stats_has_remarks};
+
+import driver.middle_end.reactive_plan.{format_remarks_table};
+
+import driver.middle_end.reactive_port_types.{PortRetentionRemark, render_port_retention_remark};
+
+import resolve.deps.text.{int_to_str};
+
+import span.types.{Span};
+
+/// Builds a single `opt.reactive` remark tagged with profile [profile_tag].
+local make_reactive_remark(
+  code: Utf8String,
+  sp: Span,
+  msg: Utf8String,
+  profile_tag: Utf8String,
+) -> DiagDoc = diag_with_note(
+  diag_with_note(diag_remark(code, sp, msg), "category: opt.reactive"),
+  "profile: #" ++ profile_tag,
+);
+
+/// Formats explainability `DiagDoc` remarks for `--remarks=opt` / `--remarks=reactive` from [stats],
+/// returning an empty array when no reactive actions fired.
+///
+/// ## Params
+/// - [sp]: Source diagnostic span.
+/// - [stats]: Summary counters from `run_reactive_middle_end_pass`.
+/// - [profile_tag]: Lowercase profile tag (`"tiny"`, `"balanced"`, `"throughput"`, `"playground"`, or
+///   `"custom"`).
+///
+/// ## Returns
+/// Structured `DiagDoc` remarks array.
+reactive_stats_to_diag_docs(sp: Span, stats: ReactivePassStats, profile_tag: Utf8String) -> [DiagDoc] {
+  if !reactive_stats_has_remarks(stats) { [] } else {
+    o0: [DiagDoc] = [];
+    o1 = if stats.hoisted_nodes > 0 {
+      msg = "soft-reactive hoister lifted "
+        ++ int_to_str(stats.hoisted_nodes)
+        ++ " invariant node(s) out of loops (lazy_guarded="
+        ++ int_to_str(stats.lazy_guarded_nodes)
+        ++ ", refused="
+        ++ int_to_str(stats.hoist_refusals)
+        ++ ")";
+      o0.push(make_reactive_remark("R_OPT_REACTIVE_HOIST", sp, msg, profile_tag))
+    } else { o0 };
+    o2 = if stats.static_luts > 0 || stats.memo_checkpoints > 0 {
+      msg = "reactive planner admitted "
+        ++ int_to_str(stats.static_luts)
+        ++ " static LUT(s) and "
+        ++ int_to_str(stats.memo_checkpoints)
+        ++ " memo checkpoint(s) (hot_path_nodes="
+        ++ int_to_str(stats.hot_path_nodes)
+        ++ ")";
+      o1.push(make_reactive_remark("R_OPT_REACTIVE_STAGE", sp, msg, profile_tag))
+    } else { o1 };
+    if stats.retained_ports_admitted > 0 {
+      msg = "Rule-6 cross-port solver promoted "
+        ++ int_to_str(stats.retained_ports_admitted)
+        ++ " port site(s) to retained mode";
+      o2.push(make_reactive_remark("R_OPT_RETAINED_PORT", sp, msg, profile_tag))
+    } else { o2 }
+  }
+}
+
+/// Renders a complete plain-text `--remarks=reactive` table combining `ChangeStratum` node remarks and Rule-6
+/// retained-port remarks.
+///
+/// ## Params
+/// - [output]: Complete `ReactivePassOutput`.
+///
+/// ## Returns
+/// Rendered multi-line plain-text remark table matching Rust byte-for-byte.
+render_reactive_explain_table(output: ReactivePassOutput) -> Utf8String {
+  base = format_remarks_table(output.reactivity_plan);
+  def_r = PortRetentionRemark(
+    site_id: 0,
+    port_id: 0,
+    static_stratum: #psHotTransient,
+    action: #praSubmitImmediate,
+    reject_reason: #none,
+    net_cycles_saved: 0,
+    resources_allocated: 0,
+  );
+  loop i {
+    initial .buf = base;
+    while i < output.port_plan.remarks.len;
+    r = output.port_plan.remarks[i] else #outOfBounds -> def_r;
+    buf' = buf ++ "  " ++ render_port_retention_remark(r) ++ "\n";
+  }.buf
+}

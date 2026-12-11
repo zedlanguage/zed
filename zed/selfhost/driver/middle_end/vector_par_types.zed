@@ -1,0 +1,297 @@
+//! Shared SIMD vectorization, bilinear lowering, `ParFork`/DAG coarsening, and antichain CPU/GPU placement
+//! data types for `driver.middle_end.vector_par_helpers` and `driver.middle_end.vector_par_pass` (`R7-02b`).
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/vector_par_helpers.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import hash.digest.{Digest};
+
+import zir.intrinsics.{IntrinsicId, cpu_feat_avx2, cpu_feat_avx512f, cpu_feat_sse2};
+
+import zir.intrinsics_tiers.{CpuTierSpec};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.ir_ops.{ForkMode};
+
+import zir.par_fork.{WorkQuantum};
+
+/// Target SIMD lane scalar element kind (`zed_opt::vectorize::SimdElemKind`).
+///
+/// ## Variants
+/// - [#sekI64]: 64-bit integer lane.
+/// - [#sekF64]: IEEE-754 binary64 lane.
+/// - [#sekF32]: IEEE-754 binary32 lane.
+/// - [#sekI32]: 32-bit integer lane.
+type SimdElemKind = #sekI64 | #sekF64 | #sekF32 | #sekI32;
+
+/// Active x86-64 vector ISA tier (`zed_codegen::ssa_vec_backends::X86IsaTier`).
+///
+/// ## Variants
+/// - [#x86Sse2]: Baseline 128-bit SSE2.
+/// - [#x86Avx2]: 256-bit AVX2.
+/// - [#x86Avx512]: 512-bit AVX-512F.
+type X86IsaTier = #x86Sse2 | #x86Avx2 | #x86Avx512;
+
+/// Selects the highest x86-64 ISA tier satisfied by feature bitmask [mask].
+///
+/// ## Params
+/// - [mask]: Active CPU feature bitmask.
+///
+/// ## Returns
+/// Selected [X86IsaTier].
+active_x86_isa_tier(mask: int) -> X86IsaTier = if bitAnd(mask, cpu_feat_avx512f()) != 0 {
+  #x86Avx512
+} else if bitAnd(mask, cpu_feat_avx2()) != 0 { #x86Avx2 } else { #x86Sse2 };
+
+/// Converts [tier] and constant-time DIT flag [ct_dit_active] into a `CpuTierSpec`.
+///
+/// ## Params
+/// - [tier]: Active x86 ISA tier.
+/// - [ct_dit_active]: Whether hardware DIT/DOIT is active.
+///
+/// ## Returns
+/// Matching `CpuTierSpec`.
+x86_tier_to_cpu_tier_spec(tier: X86IsaTier, ct_dit_active: bool) -> CpuTierSpec = match tier {
+  #x86Sse2 -> CpuTierSpec(
+    name: "baseline",
+    arch: #x86_64,
+    req_mask: cpu_feat_sse2(),
+    vector_width_bits: 128,
+    ct_dit_active:,
+  ),
+  #x86Avx2 -> CpuTierSpec(
+    name: "v3",
+    arch: #x86_64,
+    req_mask: bitOr(cpu_feat_sse2(), cpu_feat_avx2()),
+    vector_width_bits: 256,
+    ct_dit_active:,
+  ),
+  #x86Avx512 -> CpuTierSpec(
+    name: "v4",
+    arch: #x86_64,
+    req_mask: bitOr(bitOr(cpu_feat_sse2(), cpu_feat_avx2()), cpu_feat_avx512f()),
+    vector_width_bits: 512,
+    ct_dit_active:,
+  ),
+};
+
+/// Certified bilinear contraction scheme kind (`zed_opt::bilinear_lower::BilinearSchemeKind`).
+///
+/// ## Variants
+/// - [#bskGaussComplex3Mul]: Gauss 3-multiply complex product (`rank = 3`).
+/// - [#bskKaratsuba2Limb]: Karatsuba 2-limb integer product (`rank = 3`).
+/// - [#bskStrassenWinograd2x2]: Strassen-Winograd 2x2 block matrix product (`rank = 7`).
+/// - [#bskDeGrooteQuat8Mul]: De Groote 8-multiply quaternion product (`rank = 8`).
+type BilinearSchemeKind = #bskGaussComplex3Mul
+  | #bskKaratsuba2Limb
+  | #bskStrassenWinograd2x2
+  | #bskDeGrooteQuat8Mul;
+
+/// Explicit opt-in `@approx` floating-point Strassen accuracy budget (`FloatStrassenSpec`).
+///
+/// ## Fields
+/// - [max_ulp_error]: Maximum caller-authorized ULP deviation budget.
+/// - [min_crossover_n]: Minimum matrix dimension for approximate Strassen lowering.
+struct FloatStrassenSpec { max_ulp_error: int, min_crossover_n: int }
+
+/// Algebraic ring carrier checked before bilinear contraction lowering (`AlgebraicCarrier`).
+///
+/// ## Variants
+/// - [#acExactInt]: Exact integer / commutative ring carrier (`D = 1`).
+/// - [#acApproxFloat]: Explicit opt-in `@approx` float carrier with [FloatStrassenSpec].
+type AlgebraicCarrier = #acExactInt | #acApproxFloat(FloatStrassenSpec);
+
+/// Candidate bilinear contraction site discovered in a ZIR module.
+///
+/// ## Fields
+/// - [scheme]: Candidate [BilinearSchemeKind].
+/// - [carrier]: Target [AlgebraicCarrier].
+/// - [size]: Detected matrix/limb dimension.
+struct BilinearCandidate { scheme: BilinearSchemeKind, carrier: AlgebraicCarrier, size: int }
+
+/// Bilinear contraction admission policy (`BilinearLoweringPolicy`).
+///
+/// ## Fields
+/// - [strassen_crossover_n]: Minimum dimension (`>= 2`) admitting Strassen-Winograd 2x2 lowering.
+/// - [cryptosafe]: When `true`, forces classical constant-time lowering on float/secret paths.
+struct BilinearLoweringPolicy { strassen_crossover_n: int, cryptosafe: bool }
+
+/// Decision emitted for one bilinear candidate site (`BilinearLoweringDecision`).
+///
+/// ## Variants
+/// - [#bldLowerToScheme]: Lower to `(scheme, effective_size)`.
+/// - [#bldKeepClassical]: Retain classical multiplication with diagnostic reason.
+type BilinearLoweringDecision = #bldLowerToScheme(BilinearSchemeKind, int) | #bldKeepClassical(Utf8String);
+
+/// Per-tier auto-vectorization and intrinsic dispatch plan (`zed_opt::intrinsic_vec::TierVectorPlan`).
+///
+/// ## Fields
+/// - [tier]: Target `CpuTierSpec`.
+/// - [elem]: Selected [SimdElemKind].
+/// - [tile_bytes]: Active SIMD register width in bytes (`tier.vector_width_bits / 8`).
+/// - [active_intrinsics]: Canonical `IntrinsicId`s supported natively on [tier].
+/// - [vectorized_loops]: Count of certified vectorizable `Theta` loops on [tier].
+/// - [slp_packs]: Count of bottom-up SLP vector packs on [tier].
+struct TierVectorPlan {
+  tier: CpuTierSpec,
+  elem: SimdElemKind,
+  tile_bytes: int,
+  active_intrinsics: [IntrinsicId],
+  vectorized_loops: int,
+  slp_packs: int,
+}
+
+/// Aggregated multi-tier vectorization summary returned by `plan_tier_vectors`.
+///
+/// ## Fields
+/// - [plans]: Per-tier [TierVectorPlan] array.
+/// - [vectorized_loops]: Primary tier vectorized loops plus SLP packs.
+/// - [intrinsic_vec_rewrites]: Intrinsic dispatch and vectorized tier-wrapper rewrites.
+struct TierVectorSummary { plans: [TierVectorPlan], vectorized_loops: int, intrinsic_vec_rewrites: int }
+
+/// Target calibration parameters for `ParFork` and DAG chunk coarsening (`ForkPlanTarget`).
+///
+/// ## Fields
+/// - [tau_fork_us]: Minimum work-quantum threshold in microseconds (`>= 30`).
+/// - [worker_count]: Number of multicore worker lanes.
+/// - [max_dag_chunks]: Maximum coarsened sub-DAG chunks permitted.
+struct ForkPlanTarget { tau_fork_us: int, worker_count: int, max_dag_chunks: int }
+
+/// Configuration for `plan_module_par_forks` and `promote_admitted_par_forks` (`ForkPlanConfig`).
+///
+/// ## Fields
+/// - [target]: Calibrated [ForkPlanTarget].
+/// - [cryptosafe_regions]: Regions isolated under `@cryptosafe` (always `#inline`).
+struct ForkPlanConfig { target: ForkPlanTarget, cryptosafe_regions: Set(int) }
+
+/// Default [ForkPlanConfig] (`tau_fork_us = 30`, `worker_count = 4`, `max_dag_chunks = 64`).
+///
+/// ## Returns
+/// Default [ForkPlanConfig].
+fork_plan_config_default() -> ForkPlanConfig = ForkPlanConfig(
+  target: ForkPlanTarget(tau_fork_us: 30, worker_count: 4, max_dag_chunks: 64),
+  cryptosafe_regions: Set(),
+);
+
+/// Per-node parallel fork admission decision (`ForkDecision`).
+///
+/// ## Fields
+/// - [node]: Target `NodeId`.
+/// - [fork_mode]: Admitted `ForkMode` (`#always`, `#guarded`, or `#inline`).
+/// - [work_lb_us]: Estimated lower-bound CPU work in microseconds.
+struct ForkDecision { node: NodeId, fork_mode: ForkMode, work_lb_us: int }
+
+/// Module-wide parallel fork planning report (`ForkPlanReport`).
+///
+/// ## Fields
+/// - [decisions]: Per-node [ForkDecision] list.
+/// - [region_quanta]: Per-region `WorkQuantum` estimates indexed by `RegionId`.
+struct ForkPlanReport { decisions: [ForkDecision], region_quanta: [WorkQuantum] }
+
+/// Single task node entering HEFT/LPT DAG coarsening (`DagTaskNode`).
+///
+/// ## Fields
+/// - [id]: Task node identifier.
+/// - [quantum]: Estimated `WorkQuantum`.
+/// - [comm_cost_us]: Inter-lane communication overhead in microseconds.
+struct DagTaskNode { id: int, quantum: WorkQuantum, comm_cost_us: int }
+
+/// One coarsened sub-DAG chunk assigned to a worker lane.
+///
+/// ## Fields
+/// - [task_ids]: Ordered task ids merged into this chunk.
+/// - [total_work_us]: Aggregate estimated work in microseconds.
+struct CoarsenedChunk { task_ids: [int], total_work_us: int }
+
+/// Coarsened sub-DAG schedule returned when `>= 2` parallel sites exist (`CoarsenedDagSchedule`).
+///
+/// ## Fields
+/// - [chunks]: Coarsened [CoarsenedChunk] list.
+/// - [makespan_us]: Estimated critical-path makespan in microseconds.
+struct CoarsenedDagSchedule { chunks: [CoarsenedChunk], makespan_us: int }
+
+/// Combined parallel fork and DAG coarsening summary returned by `plan_par_forks_and_dag`.
+///
+/// ## Fields
+/// - [report]: Per-node [ForkPlanReport].
+/// - [dag_schedule]: Optional [CoarsenedDagSchedule] when `>= 2` parallel tasks exist.
+/// - [chunks]: Total admitted parallel lanes plus coarsened DAG chunks.
+struct ParForkPlanSummary {
+  report: ForkPlanReport,
+  dag_schedule: #none | #some(CoarsenedDagSchedule),
+  chunks: int,
+}
+
+/// Calibrated hardware profile for multicore CPU / hybrid GPU placement (`PlacementProfile`).
+///
+/// ## Fields
+/// - [worker_count]: Number of CPU cores available.
+/// - [has_gpu]: `true` when GPU kernel offload is available.
+/// - [min_gpu_offload_us]: Minimum work threshold in microseconds to offload to GPU.
+struct PlacementProfile { worker_count: int, has_gpu: bool, min_gpu_offload_us: int }
+
+/// Constructs a CPU-only multicore [PlacementProfile] with [workers] cores.
+///
+/// ## Params
+/// - [workers]: CPU core count (`>= 1`).
+///
+/// ## Returns
+/// Multicore CPU [PlacementProfile].
+placement_profile_multicore_cpu(workers: int) -> PlacementProfile = PlacementProfile(
+  worker_count: if workers >= 1 then workers else 1,
+  has_gpu: false,
+  min_gpu_offload_us: 1000,
+);
+
+/// Placement solver configuration (`PlacementConfig`).
+///
+/// ## Fields
+/// - [profile]: Active [PlacementProfile].
+/// - [cryptosafe_mode]: When `true`, pins all values to deterministic CPU core `0` (zero GPU offload).
+struct PlacementConfig { profile: PlacementProfile, cryptosafe_mode: bool }
+
+/// Target execution device assigned to one value (`DeviceAssignment`).
+///
+/// ## Variants
+/// - [#daCpuCore]: Assigned CPU worker lane id.
+/// - [#daGpuKernel]: Assigned `(gpu_device_id, optional_wavefront_schedule_id)`.
+type DeviceAssignment = #daCpuCore(int) | #daGpuKernel(int, #none | #some(int));
+
+/// Single value-to-device placement record (`ValuePlacement`).
+///
+/// ## Fields
+/// - [value]: Target `ValueId`.
+/// - [device]: Assigned [DeviceAssignment].
+struct ValuePlacement { value: ValueId, device: DeviceAssignment }
+
+/// Verified antichain multicore CPU / GPU placement plan (`PlacementPlan`).
+///
+/// ## Fields
+/// - [placements]: Per-value [ValuePlacement] decisions.
+/// - [gpu_offloaded_count]: Number of values assigned to GPU kernels.
+/// - [max_antichain_width]: Maximum concurrent antichain width observed.
+/// - [estimated_makespan_us]: Estimated end-to-end execution makespan in microseconds.
+/// - [plan_digest]: Canonical BLAKE3 digest of the placement plan.
+struct PlacementPlan {
+  placements: [ValuePlacement],
+  gpu_offloaded_count: int,
+  max_antichain_width: int,
+  estimated_makespan_us: int,
+  plan_digest: Digest,
+}
+
+/// GPU offload metadata bridged to `zed_codegen::gpu::GpuPlacementMetadata`.
+///
+/// ## Fields
+/// - [gpu_offloaded_values]: Number of GPU-offloaded values.
+/// - [max_antichain_width]: Maximum antichain width.
+/// - [estimated_makespan_us]: Estimated makespan in microseconds.
+/// - [wavefront_schedule_ids]: Strictly ascending deduplicated hyperplane wavefront schedule ids.
+/// - [plan_digest]: Placement plan `Digest`.
+struct GpuPlacementMetadata {
+  gpu_offloaded_values: int,
+  max_antichain_width: int,
+  estimated_makespan_us: int,
+  wavefront_schedule_ids: [int],
+  plan_digest: Digest,
+}

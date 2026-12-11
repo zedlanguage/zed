@@ -1,0 +1,360 @@
+//! Unified [WxCodeTable] container, read-only telemetry accessors, callee-graph updates, and lockstep QSBR
+//! epoch pinning (`design/05-08 §2.1`).
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/wx_bridge.rs
+
+import driver.live_eval.cap.{EpochPin, WxPageId, live_table_config_default};
+
+import driver.live_eval.table.{live_is_page_resident, live_table_new};
+
+import driver.live_eval.table.promote.{table_drain_epochs, table_unpin_epoch};
+
+import driver.live_eval.types.{VerifiedZirArtifact};
+
+import driver.live_eval.wx_page.{LiveFnHandle};
+
+import driver.live_patch.types.{Epoch, FnSlotId, LivePatchError};
+
+import driver.live_patch.wx_page.{
+  EvalCodeTable,
+  EvalEpochPin,
+  EvalFnSlotId,
+  EvalTableConfig,
+  WxLiveFnSlot,
+  WxRetiredPage,
+  wx_page_id,
+};
+
+import zir.arr.{get_int};
+
+/// Unified live code table binding `live_patch` slots directly onto an executable `EvalCodeTable` with
+/// lockstep QSBR epoch pinning (`design/05-08 §2.1`).
+///
+/// Mirrors `live_patch::LiveCodeTable` with real W^X backing.
+///
+/// ## Fields
+/// - [next_slot_id]: Next monotonic logical slot ID.
+/// - [current_epoch]: Current monotonic patch epoch.
+/// - [slots]: Logical slots keyed by `FnSlotId`.
+/// - [by_name]: Function name to logical slot index.
+/// - [pinned_epochs]: Active QSBR reference count per patch epoch.
+/// - [retired_pages]: Superseded W^X page descriptors awaiting epoch drain.
+/// - [eval_table]: Underlying executable `EvalCodeTable`.
+/// - [patch_epoch_to_eval_epoch]: Mapping from patch epoch to `eval_table` publication epoch.
+/// - [eval_pins]: Active `EvalEpochPin` handles held per patch epoch.
+struct WxCodeTable {
+  next_slot_id: int,
+  current_epoch: Epoch,
+  slots: Map(int, WxLiveFnSlot),
+  by_name: Map(Utf8String, int),
+  pinned_epochs: Map(int, int),
+  retired_pages: [WxRetiredPage],
+  eval_table: EvalCodeTable,
+  patch_epoch_to_eval_epoch: Map(int, int),
+  eval_pins: Map(int, [EvalEpochPin]),
+}
+
+/// Creates an empty [WxCodeTable] backed by an `EvalCodeTable` configured with [config].
+///
+/// Mirrors `LiveCodeTable::new_with_config`.
+///
+/// ## Params
+/// - [config]: Underlying `EvalTableConfig`.
+///
+/// ## Returns
+/// Empty [WxCodeTable].
+wx_code_table_new(config: EvalTableConfig) -> WxCodeTable = WxCodeTable(
+  next_slot_id: 0,
+  current_epoch: 0,
+  slots: Map(),
+  by_name: Map(),
+  pinned_epochs: Map(),
+  retired_pages: [],
+  eval_table: live_table_new(config),
+  patch_epoch_to_eval_epoch: Map(),
+  eval_pins: Map(),
+);
+
+/// Creates an empty [WxCodeTable] with the default balanced reactivity profile.
+///
+/// ## Returns
+/// Default empty [WxCodeTable].
+wx_code_table_default() -> WxCodeTable = wx_code_table_new(live_table_config_default());
+
+/// Looks up a logical slot ID by function [name].
+///
+/// ## Params
+/// - [tbl]: Target [WxCodeTable].
+/// - [name]: Logical function name.
+///
+/// ## Returns
+/// `#some(FnSlotId)` or `#none`.
+wx_code_table_slot_by_name(tbl: WxCodeTable, name: Utf8String) -> #none
+  | #some(FnSlotId) = match tbl.by_name.get(name) { #notFound -> #none, sid -> #some(sid) };
+
+/// Resolves a callable slot in [tbl], failing closed on unknown or tombstoned slots.
+///
+/// ## Params
+/// - [tbl]: Target [WxCodeTable].
+/// - [slot]: Logical function slot ID.
+///
+/// ## Returns
+/// `#ok(WxLiveFnSlot)` or `#err(LivePatchError)`.
+wx_code_table_resolve_callable(tbl: WxCodeTable, slot: FnSlotId) -> #ok(WxLiveFnSlot)
+  | #err(LivePatchError) = match tbl.slots.get(slot) {
+  #notFound -> #err(#lpUnknownSlot(slot)),
+  entry -> if entry.tombstoned then #err(#lpFunctionRemoved(slot)) else #ok(entry),
+};
+
+/// Returns the active `WxPageId` installed for [slot], if live and backed by `EvalCodeTable`.
+///
+/// Mirrors `LiveCodeTable::slot_wx_page_id`.
+///
+/// ## Params
+/// - [tbl]: Target [WxCodeTable].
+/// - [slot]: Logical function slot ID.
+///
+/// ## Returns
+/// `#some(WxPageId)` or `#none`.
+wx_code_table_slot_wx_page_id(tbl: WxCodeTable, slot: FnSlotId) -> #none
+  | #some(WxPageId) = match tbl.slots.get(slot) {
+  #notFound -> #none,
+  s -> if s.tombstoned { #none } else { match s.code_page { #none -> #none, #some(p) -> wx_page_id(p) } },
+};
+
+/// Returns `true` iff [page_id] is still mapped in the underlying `EvalCodeTable`.
+///
+/// Mirrors `LiveCodeTable::is_wx_page_resident`.
+///
+/// ## Params
+/// - [tbl]: Target [WxCodeTable].
+/// - [page_id]: Target W^X page handle.
+///
+/// ## Returns
+/// `true` when mapped or queued awaiting drain.
+wx_code_table_is_wx_page_resident(tbl: WxCodeTable, page_id: WxPageId) -> bool = live_is_page_resident(
+  tbl.eval_table,
+  page_id,
+);
+
+/// Returns the number of superseded W^X pages awaiting epoch drain in `tbl.eval_table`.
+///
+/// Mirrors `LiveCodeTable::eval_retired_code_pages`.
+///
+/// ## Params
+/// - [tbl]: Target [WxCodeTable].
+///
+/// ## Returns
+/// Retired code page count.
+wx_code_table_eval_retired_pages(tbl: WxCodeTable) -> int = tbl.eval_table.retired_page_count;
+
+/// Returns the cumulative count of W^X pages reclaimed and dropped in `tbl.eval_table`.
+///
+/// Mirrors `LiveCodeTable::eval_reclaimed_code_pages`.
+///
+/// ## Params
+/// - [tbl]: Target [WxCodeTable].
+///
+/// ## Returns
+/// Cumulative reclaimed code page count.
+wx_code_table_eval_reclaimed_pages(tbl: WxCodeTable) -> int = tbl.eval_table.reclaimed_pages;
+
+/// Returns the verified ZIR artifact backing a live executable [slot].
+///
+/// Mirrors `LiveCodeTable::slot_artifact`.
+///
+/// ## Params
+/// - [tbl]: Target [WxCodeTable].
+/// - [slot]: Logical function slot ID.
+///
+/// ## Returns
+/// `#some(VerifiedZirArtifact)` or `#none`.
+wx_code_table_slot_artifact(tbl: WxCodeTable, slot: FnSlotId) -> #none
+  | #some(VerifiedZirArtifact) = match tbl.slots.get(slot) {
+  #notFound -> #none,
+  entry -> if entry.tombstoned { #none } else {
+    match entry.eval_slot {
+      #none -> #none,
+      #some(es) -> if es.raw < 0 || es.raw >= tbl.eval_table.slots.len { #none } else {
+        match tbl.eval_table.slots[es.raw] {
+          #outOfBounds -> #none,
+          ef -> if ef.removed then #none else #some(ef.zir_handle),
+        }
+      },
+    }
+  },
+};
+
+/// Returns a copyable native `LiveFnHandle` for an active native slot inside [eval_table].
+///
+/// ## Params
+/// - [eval_table]: Embedded `EvalCodeTable`.
+/// - [es]: Target `EvalFnSlotId`.
+///
+/// ## Returns
+/// `#some(LiveFnHandle)` or `#none`.
+wx_eval_live_handle_for_slot(eval_table: EvalCodeTable, es: EvalFnSlotId) -> #none
+  | #some(LiveFnHandle) = if es.raw < 0 || es.raw >= eval_table.slots.len { #none } else {
+  match eval_table.slots[es.raw] {
+    #outOfBounds -> #none,
+    ef -> if ef.removed { #none } else {
+      match ef.code_page {
+        #none -> #none,
+        #some(pg) -> #some(
+          LiveFnHandle(
+            slot: es,
+            version: ef.version,
+            page_id: pg.page_id,
+            sig_hash: ef.sig_hash,
+            alpha_hash: ef.alpha_hash,
+            tier: ef.tier,
+            epoch: ef.epoch,
+          ),
+        ),
+      }
+    },
+  }
+};
+
+/// Pins an explicit epoch [eval_ep] directly on [eval_table].
+local eval_pin_epoch_at(eval_table: EvalCodeTable, eval_ep: int) -> (EvalCodeTable, EvalEpochPin) {
+  prev = eval_table.pinned_epochs.get(eval_ep) else #notFound -> 0;
+  ks = if prev == 0 then eval_table.pinned_epoch_keys.push(eval_ep) else eval_table.pinned_epoch_keys;
+  t1 = eval_table with {
+    pinned_epochs = eval_table.pinned_epochs.set(eval_ep, prev + 1),
+    pinned_epoch_keys = ks,
+  };
+  (t1, EpochPin(epoch: eval_ep))
+}
+
+/// Pins [epoch] on [tbl], synchronizing the underlying `EvalCodeTable` QSBR pin in lockstep.
+///
+/// Mirrors `LiveCodeTable::pin_epoch`.
+///
+/// ## Params
+/// - [tbl]: Target [WxCodeTable].
+/// - [epoch]: Patch epoch to pin.
+///
+/// ## Returns
+/// Updated [WxCodeTable].
+wx_code_table_pin_epoch(tbl: WxCodeTable, epoch: Epoch) -> WxCodeTable {
+  cnt = tbl.pinned_epochs.get(epoch) else #notFound -> 0;
+  ep_keys = tbl.patch_epoch_to_eval_epoch.keys();
+  best_k = loop i {
+    initial .best = -1;
+    while i < ep_keys.len;
+    k = get_int(ep_keys, i, -1);
+    if k <= epoch && k > best {
+      best' = k;
+    };
+  }.best;
+  (et1, epins1) = if best_k < 0 { (tbl.eval_table, tbl.eval_pins) } else {
+    eval_ep = tbl.patch_epoch_to_eval_epoch.get(best_k) else #notFound -> 0;
+    (et_next, pin) = eval_pin_epoch_at(tbl.eval_table, eval_ep);
+    prev_pins: [EvalEpochPin] = tbl.eval_pins.get(epoch) else #notFound -> [];
+    (et_next, tbl.eval_pins.set(epoch, prev_pins.push(pin)))
+  };
+  tbl with { pinned_epochs = tbl.pinned_epochs.set(epoch, cnt + 1), eval_table = et1, eval_pins = epins1 }
+}
+
+/// Reclaims every retired W^X page strictly older than the minimum pinned epoch across both [tbl] and
+/// `tbl.eval_table`.
+///
+/// Mirrors `LiveCodeTable::drain_retired_pages`.
+///
+/// ## Params
+/// - [tbl]: Target [WxCodeTable].
+///
+/// ## Returns
+/// `(updated_table, reclaimed_count)`.
+wx_code_table_drain_retired(tbl: WxCodeTable) -> (WxCodeTable, int) {
+  pkeys = tbl.pinned_epochs.keys();
+  has_pin = pkeys.len > 0;
+  min_pin = loop i {
+    initial .mp = get_int(pkeys, 0, 0);
+    while i < pkeys.len;
+    k = get_int(pkeys, i, 0);
+    if k < mp {
+      mp' = k;
+    };
+  }.mp;
+  kept = loop i {
+    initial .out: [WxRetiredPage] = [];
+    while i < tbl.retired_pages.len;
+    out' = match tbl.retired_pages[i] {
+      #outOfBounds -> out,
+      rp -> if has_pin && rp.retired_at >= min_pin then out.push(rp) else out,
+    };
+  }.out;
+  reclaimed = tbl.retired_pages.len - kept.len;
+  (et1, _) = table_drain_epochs(tbl.eval_table);
+  (tbl with { retired_pages = kept, eval_table = et1 }, reclaimed)
+}
+
+/// Unpins [epoch] on [tbl] (releasing its synchronized `EvalEpochPin`) and drains newly reclaimable pages.
+///
+/// Mirrors `LiveCodeTable::unpin_epoch`.
+///
+/// ## Params
+/// - [tbl]: Target [WxCodeTable].
+/// - [epoch]: Patch epoch to unpin.
+///
+/// ## Returns
+/// `(updated_table, reclaimed_count)`.
+wx_code_table_unpin_epoch(tbl: WxCodeTable, epoch: Epoch) -> (WxCodeTable, int) {
+  next_pins = match tbl.pinned_epochs.get(epoch) {
+    #notFound -> tbl.pinned_epochs,
+    cnt -> if cnt <= 1 then tbl.pinned_epochs.remove(epoch) else tbl.pinned_epochs.set(epoch, cnt - 1),
+  };
+  (et1, epins1) = match tbl.eval_pins.get(epoch) {
+    #notFound -> (tbl.eval_table, tbl.eval_pins),
+    pins -> match pins.pop() {
+      #empty -> (tbl.eval_table, tbl.eval_pins.remove(epoch)),
+      (rest, pin) -> {
+        (et_next, _) = table_unpin_epoch(tbl.eval_table, pin);
+        next_ep = if rest.len == 0 then tbl.eval_pins.remove(epoch) else tbl.eval_pins.set(epoch, rest);
+        (et_next, next_ep)
+      },
+    },
+  };
+  wx_code_table_drain_retired(tbl with { pinned_epochs = next_pins, eval_table = et1, eval_pins = epins1 })
+}
+
+/// Updates direct callee edges for [slot] and maintains reverse caller sets on [tbl].
+///
+/// ## Params
+/// - [tbl]: Target [WxCodeTable].
+/// - [slot]: Caller function slot ID.
+/// - [callees]: Replacement direct callee slot IDs.
+///
+/// ## Returns
+/// Updated [WxCodeTable].
+wx_code_table_set_callees(
+  tbl: WxCodeTable,
+  slot: FnSlotId,
+  callees: [FnSlotId],
+) -> WxCodeTable = match tbl.slots.get(slot) {
+  #notFound -> tbl,
+  entry -> {
+    slots1 = loop i {
+      initial .m = tbl.slots;
+      while i < entry.callees.len;
+      old_c = get_int(entry.callees, i, -1);
+      m' = match m.get(old_c) {
+        #notFound -> m,
+        t -> m.set(old_c, t with { callers = t.callers.remove(slot) }),
+      };
+    }.m;
+    slots2 = loop i {
+      initial .m = slots1;
+      while i < callees.len;
+      new_c = get_int(callees, i, -1);
+      m' = match m.get(new_c) {
+        #notFound -> m,
+        t -> m.set(new_c, t with { callers = t.callers.insert(slot) }),
+      };
+    }.m;
+    updated = match slots2.get(slot) { #notFound -> entry, cur -> cur };
+    tbl with { slots = slots2.set(slot, updated with { callees = callees }) }
+  },
+};

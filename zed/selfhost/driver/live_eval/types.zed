@@ -121,6 +121,13 @@ struct VerifiedZirArtifact {
   source_taint: InputTaint,
 }
 
+/// Appends all bytes from [src] onto [dst] in amortized `O(src.len)` time.
+local push_all_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
 /// Encodes [artifact] wrapped in a versioned, BLAKE3-authenticated `ZEDLIVE` binary envelope preserving
 /// `@cryptosafe`/`#secret` and `#untrusted` metadata.
 ///
@@ -133,7 +140,7 @@ artifact_to_binary_bytes(artifact: VerifiedZirArtifact) -> #ok([int]) | #err(Liv
       flags = if artifact.source_taint == #untrusted then bitOr(f0, flag_untrusted()) else f0;
       digest = compute_envelope_digest(flags, raw_zir);
       hdr = live_bin_magic().push(live_bin_version()).push(flags).push(0).push(0).push(0);
-      #ok(hdr.concat(digest).concat(raw_zir))
+      #ok(push_all_bytes(push_all_bytes(hdr, digest), raw_zir))
     },
   }
 }

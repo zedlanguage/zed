@@ -1,0 +1,257 @@
+//! Legacy-to-`DotAssign` block/loop bridge rewriter for mixed-mode multi-unit linking.
+//!
+//! Mirrors: crates/zed-driver/src/workspace_diags.rs (`collect_legacy_block_local_strip_edits` and
+//! `push_dot_prefixes`) iteratively in `O(|AST|)` time (`PortCaps = []`).
+
+import driver.workspace_fs.{TextSpanEdit, is_ident_byte, push_valid_edit};
+
+import resolve.deps.text.{is_ascii_alpha, str_byte};
+
+import span.types.{Span};
+
+import syntax.ast.{
+  AstArena,
+  arena_decl,
+  arena_decl_span,
+  arena_expr,
+  arena_expr_count,
+  arena_stmt,
+  arena_stmt_span,
+};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.gen_keys.{init_target_is_unkeyed};
+
+import syntax.ast.ids.{DeclId};
+
+import zir.arr.{get_int};
+
+/// Matches Rust `u8::is_ascii_whitespace` (`' '`, `'\t'`, `'\n'`, `'\x0C'`, `'\r'`).
+local is_rust_ascii_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 12 || b == 13;
+
+/// Returns `true` iff [targets] is `[#wild]`.
+local is_single_wild(targets: [BindTarget]) -> bool = if targets.len != 1 { false } else {
+  match targets[0] { #wild -> true, _ -> false }
+};
+
+/// Unwraps `#annotated` declaration wrappers iteratively.
+local unwrap_decl_id(arena: AstArena, id: DeclId) -> DeclId {
+  loop {
+    initial .cur = id;
+    initial done = false;
+    while !done;
+    (nc, nd) = match arena_decl(arena, cur) { #annotated(ann) -> (ann.decl, false), _ -> (cur, true) };
+    cur' = nc;
+    done' = nd;
+  }.cur
+}
+
+/// Returns `true` iff [did] is a nested `local` bind, function, method, type alias, or struct decl.
+local is_local_nested_decl(arena: AstArena, did: DeclId) -> bool = match arena_decl(arena, did) {
+  #bind(d) -> d.is_local,
+  #function(d) -> d.is_local,
+  #method(d) -> d.is_local,
+  #typeAlias(d) -> d.is_local,
+  #struct(d) -> d.is_local,
+  _ -> false,
+};
+
+/// Inserts leading `.` edits before exposed legacy identifiers in `source[start..end]`.
+local push_dot_prefixes(source: Utf8String, start: int, end: int, edits: [TextSpanEdit]) -> [TextSpanEdit] {
+  lim = if end < source.byte_len then end else source.byte_len;
+  loop {
+    initial i = start;
+    initial .eds = edits;
+    initial done = false;
+    while !done;
+    i1 = loop {
+      initial .p = i;
+      while p < lim && is_rust_ascii_ws(str_byte(source, p));
+      p' = p + 1;
+    }.p;
+    b0 = if i1 < lim then str_byte(source, i1) else 0;
+    if i1 >= lim || !(is_ascii_alpha(b0) || b0 == 95) {
+      done' = true;
+    } else {
+      i2 = loop {
+        initial .p = i1;
+        while p < lim && is_ident_byte(str_byte(source, p));
+        p' = p + 1;
+      }.p;
+      is_wild = i2 - i1 == 1 && str_byte(source, i1) == 95;
+      is_prime = i2 < source.byte_len && str_byte(source, i2) == 39;
+      eds1 = if !is_wild && !is_prime { push_valid_edit(source, i1, i1, ".", eds) } else { eds };
+      i3 = loop {
+        initial .p = i2;
+        while p < lim && is_rust_ascii_ws(str_byte(source, p));
+        p' = p + 1;
+      }.p;
+      eds' = eds1;
+      if i3 < lim && str_byte(source, i3) == 44 {
+        i' = i3 + 1;
+      } else {
+        done' = true;
+      };
+    };
+  }.eds
+}
+
+/// Returns `true` iff `source[pos..pos+5] == "local"` in `O(1)` with zero heap allocations.
+local matches_local_at(source: Utf8String, pos: int) -> bool = pos >= 0
+  && pos + 5 <= source.byte_len
+  && str_byte(source, pos) == 108
+  && str_byte(source, pos + 1) == 111
+  && str_byte(source, pos + 2) == 99
+  && str_byte(source, pos + 3) == 97
+  && str_byte(source, pos + 4) == 108;
+
+/// Returns `true` iff `source[pos..pos+3] == "let"` in `O(1)` with zero heap allocations.
+local matches_let_at(source: Utf8String, pos: int) -> bool = pos >= 0
+  && pos + 3 <= source.byte_len
+  && str_byte(source, pos) == 108
+  && str_byte(source, pos + 1) == 101
+  && str_byte(source, pos + 2) == 116;
+
+/// Returns `true` iff `source[pos..pos+7] == "initial"` in `O(1)` with zero heap allocations.
+local matches_initial_at(source: Utf8String, pos: int) -> bool = pos >= 0
+  && pos + 7 <= source.byte_len
+  && str_byte(source, pos) == 105
+  && str_byte(source, pos + 1) == 110
+  && str_byte(source, pos + 2) == 105
+  && str_byte(source, pos + 3) == 116
+  && str_byte(source, pos + 4) == 105
+  && str_byte(source, pos + 5) == 97
+  && str_byte(source, pos + 6) == 108;
+
+/// Scans `source[lo..hi]` in `O(hi - lo)` with zero allocations for whole-word `local`, returning its byte
+/// offset or `lo` if absent.
+local find_local_ident_at(source: Utf8String, lo: int, hi: int) -> int {
+  lim = if hi < source.byte_len then hi else source.byte_len;
+  loop {
+    initial p = lo;
+    initial .hit = -1;
+    while p + 5 <= lim && hit < 0;
+    before_ok = p == lo || !is_ident_byte(str_byte(source, p - 1));
+    after_ok = p + 5 == lim || !is_ident_byte(str_byte(source, p + 5));
+    if before_ok && after_ok && matches_local_at(source, p) {
+      hit' = p;
+    };
+    p' = p + 1;
+  }.hit
+}
+
+/// Emits an edit stripping `local ` + trailing ASCII whitespace at a legacy local statement/decl.
+local strip_local_keyword_edit(
+  source: Utf8String,
+  stmt_sp: Span | #none,
+  decl_sp: Span | #none,
+  edits: [TextSpanEdit],
+) -> [TextSpanEdit] {
+  start_opt = match stmt_sp {
+    #none -> match decl_sp { #none -> -1, dsp -> dsp.start.raw },
+    ssp -> ssp.start.raw,
+  };
+  if start_opt < 0 { edits } else {
+    probe = if matches_local_at(source, start_opt) { start_opt } else {
+      match decl_sp {
+        #none -> start_opt,
+        dsp -> if start_opt <= dsp.end.raw && dsp.end.raw <= source.byte_len {
+          found = find_local_ident_at(source, start_opt, dsp.end.raw);
+          if found >= 0 then found else start_opt
+        } else { start_opt },
+      }
+    };
+    if matches_local_at(source, probe)
+      && probe + 5 < source.byte_len
+      && is_rust_ascii_ws(str_byte(source, probe + 5)) {
+      end_pos = loop {
+        initial .e = probe + 5;
+        while e < source.byte_len && is_rust_ascii_ws(str_byte(source, e));
+        e' = e + 1;
+      }.e;
+      push_valid_edit(source, probe, end_pos, "", edits)
+    } else { edits }
+  }
+}
+
+/// Collects edits for one statement inside a `Legacy`-parsed block expression.
+local collect_block_stmt_bridge_edits(
+  source: Utf8String,
+  arena: AstArena,
+  stmt_id: int,
+  has_tail: bool,
+  edits: [TextSpanEdit],
+) -> [TextSpanEdit] {
+  stmt_sp = arena_stmt_span(arena, stmt_id);
+  match arena_stmt(arena, stmt_id) {
+    #bind(b) -> {
+      is_exp = !has_tail && !is_single_wild(b.targets);
+      if b.is_local { strip_local_keyword_edit(source, stmt_sp, #none, edits) } else if is_exp {
+        match stmt_sp {
+          #none -> edits,
+          sp -> {
+            s = sp.start.raw;
+            is_let = matches_let_at(source, s)
+              && s + 3 < source.byte_len
+              && is_rust_ascii_ws(str_byte(source, s + 3));
+            if is_let then edits else push_dot_prefixes(source, s, sp.end.raw, edits)
+          },
+        }
+      } else { edits }
+    },
+    #initial(init) -> if init_target_is_unkeyed(init.target) {
+      match stmt_sp {
+        #none -> edits,
+        sp -> {
+          s = sp.start.raw;
+          if matches_initial_at(source, s) { push_dot_prefixes(source, s + 7, sp.end.raw, edits) } else {
+            edits
+          }
+        },
+      }
+    } else { edits },
+    #decl(raw_did) -> {
+      did = unwrap_decl_id(arena, raw_did);
+      if is_local_nested_decl(arena, did) {
+        strip_local_keyword_edit(source, stmt_sp, arena_decl_span(arena, did), edits)
+      } else { edits }
+    },
+    _ -> edits,
+  }
+}
+
+/// Rewrites retired `Legacy` block/loop syntax (`local` prefix, un-dotted exposed `initial` and Form-2
+/// bindings) when linking a `Legacy`-parsed unit into a `DotAssign` workspace (`O(|AST|)` iterative).
+///
+/// Mirrors `workspace_diags::collect_legacy_block_local_strip_edits`.
+///
+/// ## Params
+/// - [source]: Raw unit source text.
+/// - [arena]: `Legacy`-parsed `AstArena`.
+/// - [edits]: Existing edit buffer.
+///
+/// ## Returns
+/// Updated edit buffer with legacy-to-`DotAssign` bridge edits appended.
+collect_legacy_block_local_strip_edits_impl(
+  source: Utf8String,
+  arena: AstArena,
+  edits: [TextSpanEdit],
+) -> [TextSpanEdit] {
+  expr_n = arena_expr_count(arena);
+  loop raw {
+    initial .eds = edits;
+    while raw < expr_n;
+    eds' = match arena_expr(arena, raw) {
+      #block(blk) -> {
+        has_tail = match blk.tail { #none -> false, _ -> true };
+        loop si {
+          initial .cur = eds;
+          while si < blk.stmts.len;
+          cur' = collect_block_stmt_bridge_edits(source, arena, get_int(blk.stmts, si, -1), has_tail, cur);
+        }.cur
+      },
+      _ -> eds,
+    };
+  }.eds
+}

@@ -61,7 +61,7 @@ struct PortsArgs { file: Utf8String, json: bool, dot_assign: bool }
 /// - [shortest_path]: Shortest function call chain from entry/root to the invoking function.
 struct PortAuditEntry { port: Utf8String, op: Utf8String, shortest_path: [Utf8String] }
 
-/// Maps a ZIR [PortOp] to its canonical audit label.
+/// Maps a ZIR `PortOp` to its canonical audit label.
 ///
 /// Mirrors `port_op_label`.
 ///

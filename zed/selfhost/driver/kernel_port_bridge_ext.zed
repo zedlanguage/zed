@@ -1,0 +1,455 @@
+//! Net, transactional `Store`/`StoreTxn`, and resilience policy dispatch for `KernelRtPortBridge`
+//! (`R5-01a/net-proc`, `R5-01a/resilience`).
+//!
+//! Mirrors: crates/zed-driver/src/kernel_port_bridge_ext.rs
+
+import driver.kernel_port_bridge_ext_policy.{dispatch_policy_sync_impl};
+
+import driver.kernel_port_bridge_host.{
+  host_net_close,
+  host_net_local_addr,
+  host_net_tcp_accept,
+  host_net_tcp_connect,
+  host_net_tcp_listen,
+  host_net_tcp_recv,
+  host_net_tcp_send,
+  host_net_udp_bind,
+  host_net_udp_recv_from,
+  host_net_udp_send_to,
+};
+
+import driver.kernel_port_bridge_state.{
+  KernelRtPortBridge,
+  SyncStepRes,
+  bridge_admit,
+  bridge_arg_i64,
+  bridge_arg_max_bytes,
+  bridge_arg_str,
+  bridge_arg_u64,
+  bridge_bytes_to_str_val,
+  bridge_check_limits,
+  bridge_u64_val,
+  sync_admit_fail,
+  sync_arg_fail,
+  sync_atom_fail,
+};
+
+import driver.kernel_port_bridge_tables.{
+  rt_store_begin,
+  rt_store_commit,
+  rt_store_delete,
+  rt_store_generation,
+  rt_store_get,
+  rt_store_open,
+  rt_store_put,
+  rt_store_rollback,
+};
+
+import driver.s2_core.text.{str_to_byte_list};
+
+import kernel.value_types.{ValArena, ValId, val_atom, val_is_atom, val_str, val_tuple};
+
+import rt.word_atoms.{u64_max};
+
+import zir.port_ops.{
+  op_net_close,
+  op_net_local_addr,
+  op_net_tcp_accept,
+  op_net_tcp_connect,
+  op_net_tcp_listen,
+  op_net_tcp_recv,
+  op_net_tcp_send,
+  op_net_udp_bind,
+  op_net_udp_recv_from,
+  op_net_udp_send_to,
+  op_store_begin,
+  op_store_commit,
+  op_store_delete,
+  op_store_gen,
+  op_store_get,
+  op_store_new,
+  op_store_put,
+  op_store_rollback,
+};
+
+/// Dispatches TCP listen/connect/accept (`30..=32`).
+local dispatch_tcp_open(br: KernelRtPortBridge, va: ValArena, op: int, args: [ValId]) -> SyncStepRes = if op
+  == op_net_tcp_listen() {
+  match bridge_admit(br, va, br.host.caps.net_listen.len > 0) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_str(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(addr) -> match host_net_tcp_listen(b1.host, addr) {
+        #err(e) -> sync_atom_fail(b1, va1, e),
+        #ok((h1, id)) -> {
+          (va2, rv) = bridge_u64_val(b1, va1, id);
+          #syncHandled(b1 with { host = h1 }, va2, rv)
+        },
+      },
+    },
+  }
+} else if op == op_net_tcp_connect() {
+  match bridge_admit(br, va, br.host.caps.net_connect.len > 0) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_str(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(addr) -> match host_net_tcp_connect(b1.host, addr) {
+        #err(e) -> sync_atom_fail(b1, va1, e),
+        #ok((h1, id)) -> {
+          (va2, rv) = bridge_u64_val(b1, va1, id);
+          #syncHandled(b1 with { host = h1 }, va2, rv)
+        },
+      },
+    },
+  }
+} else if op == op_net_tcp_accept() {
+  match bridge_admit(br, va, br.host.caps.net_listen.len > 0) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(id) -> match host_net_tcp_accept(b1.host, id) {
+        #err(e) -> sync_atom_fail(b1, va1, e),
+        #ok((h1, ch)) -> {
+          (va2, rv) = bridge_u64_val(b1, va1, ch);
+          #syncHandled(b1 with { host = h1 }, va2, rv)
+        },
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Dispatches TCP send/recv/local_addr (`33..=35`).
+local dispatch_tcp_io(br: KernelRtPortBridge, va: ValArena, op: int, args: [ValId]) -> SyncStepRes {
+  has_net = br.host.caps.net_connect.len > 0 || br.host.caps.net_listen.len > 0;
+  if op == op_net_tcp_send() {
+    match bridge_admit(br, va, has_net) {
+      #err(t) -> sync_admit_fail(t),
+      #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(id) -> match bridge_arg_str(b1, va1, args, 1) {
+          #err(p) -> sync_arg_fail(b1, p),
+          #ok(data) -> match host_net_tcp_send(b1.host, id, str_to_byte_list(data)) {
+            #err(e) -> sync_atom_fail(b1, va1, e),
+            #ok((h1, n)) -> {
+              (va2, rv) = bridge_u64_val(b1, va1, n);
+              #syncHandled(b1 with { host = h1 }, va2, rv)
+            },
+          },
+        },
+      },
+    }
+  } else if op == op_net_tcp_recv() {
+    match bridge_admit(br, va, has_net) {
+      #err(t) -> sync_admit_fail(t),
+      #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(id) -> match bridge_arg_max_bytes(b1, va1, args, 1) {
+          #err(p) -> sync_arg_fail(b1, p),
+          #ok(lim) -> match host_net_tcp_recv(b1.host, id, lim) {
+            #err(e) -> sync_atom_fail(b1, va1, e),
+            #ok((h1, bs)) -> {
+              (va2, rv) = bridge_bytes_to_str_val(b1, va1, bs);
+              #syncHandled(b1 with { host = h1 }, va2, rv)
+            },
+          },
+        },
+      },
+    }
+  } else if op == op_net_local_addr() {
+    match bridge_admit(br, va, has_net) {
+      #err(t) -> sync_admit_fail(t),
+      #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(id) -> match host_net_local_addr(b1.host, id) {
+          #err(e) -> sync_atom_fail(b1, va1, e),
+          #ok(addr) -> {
+            (va2, rv) = val_str(va1, addr);
+            #syncHandled(b1, va2, rv)
+          },
+        },
+      },
+    }
+  } else { #syncUnhandled }
+}
+
+/// Dispatches UDP bind/send_to (`36..=37`).
+local dispatch_udp_send(br: KernelRtPortBridge, va: ValArena, op: int, args: [ValId]) -> SyncStepRes = if op
+  == op_net_udp_bind() {
+  match bridge_admit(br, va, br.host.caps.net_listen.len > 0) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_str(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(addr) -> match host_net_udp_bind(b1.host, addr) {
+        #err(e) -> sync_atom_fail(b1, va1, e),
+        #ok((h1, id)) -> {
+          (va2, rv) = bridge_u64_val(b1, va1, id);
+          #syncHandled(b1 with { host = h1 }, va2, rv)
+        },
+      },
+    },
+  }
+} else if op == op_net_udp_send_to() {
+  match bridge_admit(br, va, br.host.caps.net_connect.len > 0) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(id) -> match bridge_arg_str(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(addr) -> match bridge_arg_str(b1, va1, args, 2) {
+          #err(p) -> sync_arg_fail(b1, p),
+          #ok(data) -> match host_net_udp_send_to(b1.host, id, addr, str_to_byte_list(data)) {
+            #err(e) -> sync_atom_fail(b1, va1, e),
+            #ok((h1, n)) -> {
+              (va2, rv) = bridge_u64_val(b1, va1, n);
+              #syncHandled(b1 with { host = h1 }, va2, rv)
+            },
+          },
+        },
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Dispatches UDP recv_from and socket close (`38..=39`).
+local dispatch_udp_recv_close(
+  br: KernelRtPortBridge,
+  va: ValArena,
+  op: int,
+  args: [ValId],
+) -> SyncStepRes = if op == op_net_udp_recv_from() {
+  match bridge_admit(br, va, br.host.caps.net_listen.len > 0) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(id) -> match bridge_arg_max_bytes(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(lim) -> match host_net_udp_recv_from(b1.host, id, lim) {
+          #err(e) -> sync_atom_fail(b1, va1, e),
+          #ok((h1, peer, bs)) -> {
+            (va2, body) = bridge_bytes_to_str_val(b1, va1, bs);
+            if val_is_atom(va2, body) { #syncHandled(b1 with { host = h1 }, va2, body) } else {
+              (va3, pv) = val_str(va2, peer);
+              (va4, tv) = val_tuple(va3, [pv, body]);
+              #syncHandled(b1 with { host = h1 }, va4, tv)
+            }
+          },
+        },
+      },
+    },
+  }
+} else if op == op_net_close() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(id) -> match host_net_close(b1.host, id) {
+        #err(e) -> sync_atom_fail(b1, va1, e),
+        #ok(h1) -> {
+          (va2, okv) = val_atom(va1, b1.atoms.ok);
+          #syncHandled(b1 with { host = h1 }, va2, okv)
+        },
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Dispatches all 10 `OP_NET_*` sync operations (`30..=39`).
+dispatch_net_sync(
+  br: KernelRtPortBridge,
+  va: ValArena,
+  op: int,
+  args: [ValId],
+) -> SyncStepRes = match dispatch_tcp_open(br, va, op, args) {
+  #syncUnhandled -> match dispatch_tcp_io(br, va, op, args) {
+    #syncUnhandled -> match dispatch_udp_send(br, va, op, args) {
+      #syncUnhandled -> dispatch_udp_recv_close(br, va, op, args),
+      h -> h,
+    },
+    h -> h,
+  },
+  h -> h,
+};
+
+/// Dispatches `OP_STORE_NEW` (`60`) and `OP_STORE_BEGIN` (`61`).
+local dispatch_store_open_begin(
+  br: KernelRtPortBridge,
+  va: ValArena,
+  op: int,
+  args: [ValId],
+) -> SyncStepRes = if op == op_store_new() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_i64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(raw) -> if raw < -1 {
+        (va2, iv) = val_atom(va1, b1.atoms.invalid_limit);
+        #syncHandled(b1, va2, iv)
+      } else {
+        start_gen = if raw == -1 then u64_max() else raw;
+        (st1, id) = rt_store_open(b1.stores, start_gen);
+        (va2, rv) = bridge_u64_val(b1, va1, id);
+        #syncHandled(b1 with { stores = st1 }, va2, rv)
+      },
+    },
+  }
+} else if op == op_store_begin() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(sid) -> match rt_store_begin(b1.stores, sid) {
+        #err(e) -> sync_atom_fail(b1, va1, e),
+        #ok((st1, tid)) -> {
+          (va2, rv) = bridge_u64_val(b1, va1, tid);
+          #syncHandled(b1 with { stores = st1 }, va2, rv)
+        },
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Dispatches `OP_STORE_GET` (`62`), `OP_STORE_PUT` (`63`), and `OP_STORE_DELETE` (`64`).
+local dispatch_store_rw(br: KernelRtPortBridge, va: ValArena, op: int, args: [ValId]) -> SyncStepRes = if op
+  == op_store_get() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(sid) -> match bridge_arg_u64(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(tid) -> match bridge_arg_str(b1, va1, args, 2) {
+          #err(p) -> sync_arg_fail(b1, p),
+          #ok(k) -> match rt_store_get(b1.stores, sid, tid, k) {
+            #err(e) -> sync_atom_fail(b1, va1, e),
+            #ok(v) -> {
+              (va2, sv) = val_str(va1, v);
+              #syncHandled(b1, va2, sv)
+            },
+          },
+        },
+      },
+    },
+  }
+} else if op == op_store_put() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(sid) -> match bridge_arg_u64(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(tid) -> match bridge_arg_str(b1, va1, args, 2) {
+          #err(p) -> sync_arg_fail(b1, p),
+          #ok(k) -> match bridge_arg_str(b1, va1, args, 3) {
+            #err(p) -> sync_arg_fail(b1, p),
+            #ok(v) -> match rt_store_put(b1.stores, sid, tid, k, v) {
+              #err(e) -> sync_atom_fail(b1, va1, e),
+              #ok(st1) -> {
+                (va2, okv) = val_atom(va1, b1.atoms.ok);
+                #syncHandled(b1 with { stores = st1 }, va2, okv)
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+} else if op == op_store_delete() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(sid) -> match bridge_arg_u64(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(tid) -> match bridge_arg_str(b1, va1, args, 2) {
+          #err(p) -> sync_arg_fail(b1, p),
+          #ok(k) -> match rt_store_delete(b1.stores, sid, tid, k) {
+            #err(e) -> sync_atom_fail(b1, va1, e),
+            #ok(st1) -> {
+              (va2, okv) = val_atom(va1, b1.atoms.ok);
+              #syncHandled(b1 with { stores = st1 }, va2, okv)
+            },
+          },
+        },
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Dispatches `OP_STORE_COMMIT`, `OP_STORE_ROLLBACK`, and `OP_STORE_GEN` (`65..=67`).
+local dispatch_store_finish(
+  br: KernelRtPortBridge,
+  va: ValArena,
+  op: int,
+  args: [ValId],
+) -> SyncStepRes = if op == op_store_commit() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(sid) -> match bridge_arg_u64(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(tid) -> match rt_store_commit(b1.stores, sid, tid) {
+          #err(e) -> sync_atom_fail(b1, va1, e),
+          #ok((st1, g)) -> {
+            (va2, rv) = bridge_u64_val(b1, va1, g);
+            #syncHandled(b1 with { stores = st1 }, va2, rv)
+          },
+        },
+      },
+    },
+  }
+} else if op == op_store_rollback() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(sid) -> match bridge_arg_u64(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(tid) -> match rt_store_rollback(b1.stores, sid, tid) {
+          #err(e) -> sync_atom_fail(b1, va1, e),
+          #ok(st1) -> {
+            (va2, okv) = val_atom(va1, b1.atoms.ok);
+            #syncHandled(b1 with { stores = st1 }, va2, okv)
+          },
+        },
+      },
+    },
+  }
+} else if op == op_store_gen() {
+  match bridge_check_limits(br, va) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(sid) -> match rt_store_generation(b1.stores, sid) {
+        #err(e) -> sync_atom_fail(b1, va1, e),
+        #ok(g) -> {
+          (va2, rv) = bridge_u64_val(b1, va1, g);
+          #syncHandled(b1, va2, rv)
+        },
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Dispatches all 8 `OP_STORE_*` sync operations (`60..=67`).
+dispatch_store_sync(
+  br: KernelRtPortBridge,
+  va: ValArena,
+  op: int,
+  args: [ValId],
+) -> SyncStepRes = match dispatch_store_open_begin(br, va, op, args) {
+  #syncUnhandled -> match dispatch_store_rw(br, va, op, args) {
+    #syncUnhandled -> dispatch_store_finish(br, va, op, args),
+    h -> h,
+  },
+  h -> h,
+};
+
+/// Dispatches all 10 `OP_POLICY_*` sync operations (`70..=79`), delegating to
+/// `kernel_port_bridge_ext_policy.dispatch_policy_sync_impl`.
+dispatch_policy_sync(
+  br: KernelRtPortBridge,
+  va: ValArena,
+  op: int,
+  args: [ValId],
+) -> SyncStepRes = dispatch_policy_sync_impl(br, va, op, args);

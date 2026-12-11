@@ -51,7 +51,7 @@ struct CoverSite {
 /// Owned declaration span and name entry inside [OwnersIndex].
 ///
 /// ## Fields
-/// - [span]: Byte span of the declaration.
+/// - `span`: Byte span of the declaration.
 /// - [name]: Qualified function or `Type.method` name.
 struct DeclOwner { span: Span, name: Utf8String }
 
@@ -191,7 +191,7 @@ local wrap_edge(
   (ps1, term_id(first + 2))
 }
 
-/// Instruments a single kernel [Term] at [span] if it is a function entry, `if`, `match`, or `else`.
+/// Instruments a single kernel `Term` at `span` if it is a function entry, `if`, `match`, or `else`.
 local instrument_term(
   ps: ProbeState,
   file: SourceFile,
@@ -241,7 +241,7 @@ local instrument_term(
 /// ## Params
 /// - [va]: Kernel value arena for allocating probe site index integers.
 /// - [arena]: Original kernel term arena.
-/// - [file]: Entry [SourceFile] for line/column mapping.
+/// - [file]: Entry `SourceFile` for line/column mapping.
 /// - [owners]: Precomputed [OwnersIndex].
 /// - [port]: Isolated coverage output port symbol.
 ///

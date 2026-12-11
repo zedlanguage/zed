@@ -1,0 +1,288 @@
+//! Strictly iterative `O(nodes)` de Bruijn α-invariant AST structural hasher supporting `--by-hash` and
+//! `--duplicates` on declarations without ZIR bodies.
+//!
+//! Mirrors: crates/zed-driver/src/agent_query_ast_hash.rs
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg, Param, bin_op_as_str};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
+
+import syntax.format.{format_type};
+
+/// Worklist frame for iterative de Bruijn α-invariant AST hashing.
+///
+/// Mirrors `agent_query_ast_hash::HashFrame`.
+///
+/// ## Variants
+/// - `#expr`: Expression handle to hash.
+/// - `#stmt`: Statement handle to hash.
+/// - `#pushBinders`: Newly bound local symbols entering scope.
+/// - `#popScope`: Restore lexical binder stack to saved length.
+local type HashFrame = #expr(ExprId) | #stmt(StmtId) | #pushBinders([SymId]) | #popScope(int);
+
+/// Strictly iterative `O(nodes)` de Bruijn α-invariant AST structural hasher.
+///
+/// Mirrors `agent_query_ast_hash::alpha_hash_ast_decl_iter`.
+///
+/// ## Params
+/// - [arena]: AST arena containing [decl_id].
+/// - [decl_id]: Declaration handle to hash.
+/// - [interner]: String interner for resolving free identifiers and literals.
+///
+/// ## Returns
+/// Canonical `Domain::Ast` BLAKE3-256 `Digest`.
+alpha_hash_ast_decl_iter(arena: AstArena, decl_id: DeclId, interner: StringInterner) -> Digest {
+  h0 = hasher_new(#ast).write_str("alpha_ast_decl_v1");
+  (h1, env1, work1) = seed_decl_hash(arena, decl_id, interner, h0, [], []);
+  st = loop {
+    initial .h = h1;
+    initial env: [SymId] = env1;
+    initial work: [HashFrame] = work1;
+    while work.len > 0;
+    match work.pop() {
+      #empty -> {
+        work' = [];
+      },
+      (rest, frame) -> match frame {
+        #popScope(saved) -> {
+          env' = truncate_syms(env, saved);
+          work' = rest;
+        },
+        #pushBinders(syms) -> {
+          env' = push_syms(env, syms);
+          work' = rest;
+        },
+        #stmt(sid) -> {
+          (nh, nw) = hash_stmt_step(arena, sid, interner, h, rest);
+          h' = nh;
+          work' = nw;
+        },
+        #expr(eid) -> {
+          (nh, nw) = hash_expr_step(arena, eid, interner, h, env, rest);
+          h' = nh;
+          work' = nw;
+        },
+      },
+    };
+  };
+  st.h.finish
+}
+
+/// Truncates lexical binder stack [env] down to length [saved] via in-place pops.
+local truncate_syms(env: [SymId], saved: int) -> [SymId] = loop {
+  initial .cur = env;
+  while cur.len > saved;
+  cur' = match cur.pop() { #empty -> [], (rest, _) -> rest };
+}.cur;
+
+/// Appends every symbol in [syms] onto [env] via an element-push loop.
+local push_syms(env: [SymId], syms: [SymId]) -> [SymId] = loop i {
+  initial .acc = env;
+  while i < syms.len;
+  acc' = match syms[i] { #outOfBounds -> acc, s -> acc.push(s) };
+}.acc;
+
+/// Pushes expression handles from [ids] in reverse onto [work] so LIFO pops visit them forward.
+local push_exprs_rev(ids: [ExprId], work: [HashFrame]) -> [HashFrame] = loop {
+  initial i = ids.len - 1;
+  initial .acc = work;
+  while i >= 0;
+  acc' = match ids[i] { #outOfBounds -> acc, eid -> acc.push(#expr(eid)) };
+  i' = i - 1;
+}.acc;
+
+/// Pushes statement handles from [ids] in reverse onto [work] so LIFO pops visit them forward.
+local push_stmts_rev(ids: [StmtId], work: [HashFrame]) -> [HashFrame] = loop {
+  initial i = ids.len - 1;
+  initial .acc = work;
+  while i >= 0;
+  acc' = match ids[i] { #outOfBounds -> acc, sid -> acc.push(#stmt(sid)) };
+  i' = i - 1;
+}.acc;
+
+/// Pushes present argument value expressions from [args] in reverse onto [work].
+local push_call_args_rev(args: [CallArg], work: [HashFrame]) -> [HashFrame] = loop {
+  initial i = args.len - 1;
+  initial .acc = work;
+  while i >= 0;
+  acc' = match args[i] {
+    #outOfBounds -> acc,
+    a -> match a.value { #none -> acc, eid -> acc.push(#expr(eid)) },
+  };
+  i' = i - 1;
+}.acc;
+
+/// Searches lexical stack [env] from top to bottom for [sym], returning its de Bruijn index or `-1`.
+local find_binder_rev(env: [SymId], sym: SymId) -> int = loop {
+  initial i = env.len - 1;
+  initial .found = -1;
+  while i >= 0 && found < 0;
+  if (env[i] else #outOfBounds -> SymId(raw: -1)).raw == sym.raw {
+    found' = env.len - 1 - i;
+  };
+  i' = i - 1;
+}.found;
+
+/// Seeds [h], [env], and [work] from top-level declaration [decl_id].
+local seed_decl_hash(
+  arena: AstArena,
+  decl_id: DeclId,
+  interner: StringInterner,
+  h: Hasher,
+  env: [SymId],
+  work: [HashFrame],
+) -> (Hasher, [SymId], [HashFrame]) = match arena_decl(arena, decl_id) {
+  #function(f) -> {
+    (h1, env1) = hash_params_and_ret(arena, interner, f.params, f.ret_ty, h.write_tag(0x01), env);
+    (h1, env1, work.push(#expr(f.body)))
+  },
+  #method(m) -> {
+    h0 = h.write_tag(0x02).write_str(interner_resolve_or_empty(interner, m.receiver));
+    (h1, env1) = hash_params_and_ret(arena, interner, m.params, m.ret_ty, h0, env);
+    (h1, env1, work.push(#expr(m.body)))
+  },
+  #bind(b) -> {
+    h0 = h.write_tag(0x03);
+    h1 = match b.ty { #none -> h0, tid -> h0.write_str(format_type(arena, interner, tid)) };
+    (h1, env, work.push(#expr(b.value)))
+  },
+  #typeAlias(ta) -> (h.write_tag(0x04).write_str(format_type(arena, interner, ta.ty)), env, work),
+  _ -> (h.write_tag(0x0F), env, work),
+};
+
+/// Hashes parameter count, types, and optional return type while pushing parameter names into [env].
+local hash_params_and_ret(
+  arena: AstArena,
+  interner: StringInterner,
+  params: [Param],
+  ret_ty: TypeId | #none,
+  h: Hasher,
+  env: [SymId],
+) -> (Hasher, [SymId]) {
+  st = loop i {
+    initial .cur_h = h.write_u64(params.len);
+    initial .cur_env = env;
+    while i < params.len;
+    (nh, ne) = match params[i] {
+      #outOfBounds -> (cur_h, cur_env),
+      p -> {
+        h1 = match p.ty { #none -> cur_h, tid -> cur_h.write_str(format_type(arena, interner, tid)) };
+        (h1, cur_env.push(p.name))
+      },
+    };
+    cur_h' = nh;
+    cur_env' = ne;
+  };
+  h_fin = match ret_ty { #none -> st.cur_h, rt -> st.cur_h.write_str(format_type(arena, interner, rt)) };
+  (h_fin, st.cur_env)
+}
+
+/// Processes one statement frame [sid] in the AST hash walk.
+local hash_stmt_step(
+  arena: AstArena,
+  sid: StmtId,
+  interner: StringInterner,
+  h: Hasher,
+  work: [HashFrame],
+) -> (Hasher, [HashFrame]) = match arena_stmt(arena, sid) {
+  #bind(b) -> {
+    h0 = h.write_tag(0x20);
+    h1 = match b.ty { #none -> h0, tid -> h0.write_str(format_type(arena, interner, tid)) };
+    syms = loop i {
+      initial .acc: [SymId] = [];
+      while i < b.targets.len;
+      acc' = match b.targets[i] { #outOfBounds -> acc, #name(sym) -> acc.push(sym), #wild -> acc };
+    }.acc;
+    w1 = if syms.len > 0 then work.push(#pushBinders(syms)) else work;
+    (h1, w1.push(#expr(b.value)))
+  },
+  #expr(e) -> (h.write_tag(0x21), work.push(#expr(e))),
+  #while(e) -> (h.write_tag(0x21), work.push(#expr(e))),
+  #until(e) -> (h.write_tag(0x21), work.push(#expr(e))),
+  #return(es) -> (h.write_tag(0x22), push_exprs_rev(es, work)),
+  #break -> (h.write_tag(0x23), work),
+  _ -> (h.write_tag(0x2F), work),
+};
+
+/// Processes one expression frame [eid] in the AST hash walk.
+local hash_expr_step(
+  arena: AstArena,
+  eid: ExprId,
+  interner: StringInterner,
+  h: Hasher,
+  env: [SymId],
+  work: [HashFrame],
+) -> (Hasher, [HashFrame]) = match arena_expr(arena, eid) {
+  #name(sym) -> {
+    idx = find_binder_rev(env, sym);
+    if idx >= 0 { (h.write_tag(0x30).write_u64(idx), work) } else {
+      (h.write_tag(0x31).write_str(interner_resolve_or_empty(interner, sym)), work)
+    }
+  },
+  #int(s) -> (h.write_tag(0x32).write_str(interner_resolve_or_empty(interner, s)), work),
+  #float(s) -> (h.write_tag(0x33).write_str(interner_resolve_or_empty(interner, s)), work),
+  #string(s) -> (h.write_tag(0x34).write_str(interner_resolve_or_empty(interner, s)), work),
+  #bool(b) -> (h.write_tag(0x35).write_bool(b), work),
+  #atom(s) -> (h.write_tag(0x36).write_str(interner_resolve_or_empty(interner, s)), work),
+  #rat(s) -> (h.write_tag(0x40).write_str(interner_resolve_or_empty(interner, s)), work),
+  #none -> (h.write_tag(0x3F), work),
+  other -> hash_expr_compound(other, interner, h, env, work),
+};
+
+/// Processes compound expression forms (`unary`, `binary`, `call`, `if`, `block`, `tuple`, `array`, `field`,
+/// `methodCall`, `index`).
+local hash_expr_compound(
+  expr: Expr,
+  interner: StringInterner,
+  h: Hasher,
+  env: [SymId],
+  work: [HashFrame],
+) -> (Hasher, [HashFrame]) = match expr {
+  #unary(u) -> {
+    op_b = match u.op { #neg -> 0, #not -> 1 };
+    (h.write_tag(0x37).write_u8(op_b), work.push(#expr(u.operand)))
+  },
+  #binary(b) -> (
+    h.write_tag(0x38).write_str(bin_op_as_str(b.op)),
+    work.push(#expr(b.rhs)).push(#expr(b.lhs)),
+  ),
+  #call(c) -> (
+    h.write_tag(0x39).write_u64(c.args.len),
+    push_call_args_rev(c.args, work).push(#expr(c.callee)),
+  ),
+  #if(ix) -> {
+    w1 = match ix.else_branch { #none -> work, eb -> work.push(#expr(eb)) };
+    (h.write_tag(0x3A), w1.push(#expr(ix.then_branch)).push(#expr(ix.cond)))
+  },
+  #block(bl) -> {
+    w1 = work.push(#popScope(env.len));
+    w2 = match bl.tail { #none -> w1, t -> w1.push(#expr(t)) };
+    (h.write_tag(0x3B), push_stmts_rev(bl.stmts, w2))
+  },
+  #tuple(items) -> (h.write_tag(0x3C).write_u64(items.len), push_exprs_rev(items, work)),
+  #array(items) -> (h.write_tag(0x3E).write_u64(items.len), push_exprs_rev(items, work)),
+  #field(f) -> (
+    h.write_tag(0x3D).write_str(interner_resolve_or_empty(interner, f.field)),
+    work.push(#expr(f.receiver)),
+  ),
+  #safeField(f) -> (
+    h.write_tag(0x3D).write_str(interner_resolve_or_empty(interner, f.field)),
+    work.push(#expr(f.receiver)),
+  ),
+  #methodCall(m) -> {
+    h1 = h.write_tag(0x41).write_str(interner_resolve_or_empty(interner, m.method)).write_u64(m.args.len);
+    (h1, push_call_args_rev(m.args, work).push(#expr(m.receiver)))
+  },
+  #index(ix) -> (h.write_tag(0x42), work.push(#expr(ix.index)).push(#expr(ix.receiver))),
+  _ -> (h.write_tag(0x3F), work),
+};

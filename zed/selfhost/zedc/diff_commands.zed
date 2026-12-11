@@ -1,24 +1,10 @@
-//! Alpha-invariant semantic revision diff (`zedc diff [--impact]`).
+//! Alpha-invariant semantic revision diff (`zedc diff [--impact] [--dry-run]`).
 //!
 //! Mirrors: crates/zedc/src/diff_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.text_util.{diag_int_dec};
 
-import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
-
-import span.types.{file_id_new};
-
-import syntax.ast.{AstArena, arena_decl};
-
-import syntax.ast.decl_item.{StructField};
-
 import syntax.ast.dot_assign.{SyntaxMode};
-
-import syntax.ast.expr_ops.{Param};
-
-import syntax.format.{format_expr, format_type};
-
-import syntax.parser.{parse_module_with_mode};
 
 import zedc.core.json_writer.{
   jw_begin_field_arr,
@@ -32,9 +18,35 @@ import zedc.core.json_writer.{
   jw_new,
 };
 
-import zedc.core.text.{sort_strings, str_join, str_split_once};
+import zedc.core.text.{str_join, str_split_once};
 
-import zedc.doc_commands.{unwrap_annotated_id};
+import zedc.diff_authority.{
+  AuthorityDiffSummary,
+  DeclSigEntry,
+  DryRunEffectStep,
+  append_dry_run_plain_lines,
+  authority_diff_summary_default,
+  compute_authority_and_plan_sources,
+  index_canonical_decls_impl,
+  write_authority_diff_json,
+  write_effect_plan_json,
+};
+
+/// Extra CLI options augmented onto `zedc diff`.
+///
+/// Mirrors `DiffExtraOptions`.
+///
+/// ## Fields
+/// - [dry_run]: Emit a deterministic `--dry-run` external effect plan preview for `<new>`.
+struct DiffExtraOptions { dry_run: bool }
+
+/// Returns default [DiffExtraOptions] with `dry_run: false`.
+///
+/// Mirrors `DiffExtraOptions::default`.
+///
+/// ## Returns
+/// Default [DiffExtraOptions].
+diff_extra_options_default() -> DiffExtraOptions = DiffExtraOptions(dry_run: false);
 
 /// CLI arguments for `zedc diff`.
 ///
@@ -66,14 +78,6 @@ struct SemanticChange {
   repair_safety: Utf8String,
 }
 
-/// Indexed canonical signature and body for one public top-level declaration.
-///
-/// ## Fields
-/// - [kind]: Declaration kind (`"fn"`, `"struct"`, `"type"`).
-/// - [sig]: Canonical signature string.
-/// - [body]: Canonical body string.
-struct DeclSigEntry { kind: Utf8String, sig: Utf8String, body: Utf8String }
-
 /// Resolves `<old> <new>` or `<old>..<new>` diff path arguments.
 ///
 /// Mirrors `resolve_diff_paths`.
@@ -93,41 +97,13 @@ resolve_diff_paths(old: Utf8String, new_opt: Utf8String | #none) -> #ok((Utf8Str
   n -> #ok((old, n)),
 };
 
-/// Formats the parameter type list of a function declaration for signature comparison.
-local format_fn_param_types(ast: AstArena, it: StringInterner, params: [Param]) -> Utf8String {
-  parts = loop i {
-    initial .acc: [Utf8String] = [];
-    while i < params.len;
-    t_str = match params[i] {
-      #outOfBounds -> "_",
-      p -> match p.ty { #none -> "_", tid -> format_type(ast, it, tid) },
-    };
-    acc' = acc.push(t_str);
-  }.acc;
-  str_join(parts, ",")
-}
-
-/// Formats typed fields of a struct declaration for signature comparison.
-local format_struct_fields_sig(ast: AstArena, it: StringInterner, fields: [StructField]) -> Utf8String {
-  parts = loop i {
-    initial .acc: [Utf8String] = [];
-    while i < fields.len;
-    acc' = match fields[i] {
-      #outOfBounds -> acc,
-      #typed(tf) -> acc.push(interner_resolve_or_empty(it, tf.name) ++ ":" ++ format_type(ast, it, tf.ty)),
-      #import(_) -> acc,
-    };
-  }.acc;
-  str_join(parts, ",")
-}
-
 /// Indexes every public `fn`, `struct`, and `type` declaration in [source] into a sorted-key map.
 ///
 /// Mirrors `index_canonical_decls`.
 ///
 /// ## Params
 /// - [source]: Input `.zed` source.
-/// - [mode]: Active syntax mode.
+/// - [mode]: Active syntax mode (`SyntaxMode`).
 ///
 /// ## Returns
 /// `#ok((sorted_names, decl_map))` or `#err(reason)`.
@@ -135,50 +111,10 @@ index_canonical_decls(source: Utf8String, mode: SyntaxMode) -> #ok(
   ([Utf8String], Map(Utf8String, DeclSigEntry)),
 )
   | #err(Utf8String) {
-  (it, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
-  if parsed.errors.len > 0 {
-    #err("failed to parse source for semantic diff (" ++ diag_int_dec(parsed.errors.len) ++ " error(s))")
-  } else {
-    st = loop i {
-      initial .names: [Utf8String] = [];
-      initial .tbl: Map(Utf8String, DeclSigEntry) = Map();
-      while i < parsed.top_decls.len;
-      raw = parsed.top_decls[i] else #outOfBounds -> -1;
-      id = unwrap_annotated_id(parsed.arena, raw);
-      entry = match arena_decl(parsed.arena, id) {
-        #function(f) -> if f.is_local { #none } else {
-          nm = interner_resolve_or_empty(it, f.name);
-          ps = format_fn_param_types(parsed.arena, it, f.params);
-          rs = match f.ret_ty { #none -> "()", t -> format_type(parsed.arena, it, t) };
-          bs = format_expr(parsed.arena, it, f.body);
-          (nm, DeclSigEntry(kind: "fn", sig: "(" ++ ps ++ ")->" ++ rs, body: bs))
-        },
-        #struct(s) -> if s.is_local { #none } else {
-          nm = interner_resolve_or_empty(it, s.name);
-          fs = format_struct_fields_sig(parsed.arena, it, s.fields);
-          (nm, DeclSigEntry(kind: "struct", sig: fs, body: fs))
-        },
-        #typeAlias(ta) -> if ta.is_local { #none } else {
-          nm = interner_resolve_or_empty(it, ta.name);
-          ts = format_type(parsed.arena, it, ta.ty);
-          (nm, DeclSigEntry(kind: "type", sig: ts, body: ts))
-        },
-        _ -> #none,
-      };
-      (names', tbl') = match entry {
-        #none -> (names, tbl),
-        pair -> {
-          (nm, rec) = pair;
-          next_names = if tbl.contains(nm) then names else names.push(nm);
-          (next_names, tbl.set(nm, rec))
-        },
-      };
-    };
-    #ok((sort_strings(st.names), st.tbl))
-  }
+  index_canonical_decls_impl(source, mode)
 }
 
-/// Classifies one existing declaration [nm] present in [old_map] against [new_map] and ZIR hashes.
+/// Classifies one existing declaration [nm] described by [o_ent] against [new_map] and ZIR hashes.
 local diff_existing_decl(
   nm: Utf8String,
   o_ent: DeclSigEntry,
@@ -226,7 +162,7 @@ local diff_existing_decl(
 /// ## Params
 /// - [old_src]: Base `.zed` source.
 /// - [new_src]: Revised `.zed` source.
-/// - [mode]: Syntax mode.
+/// - [mode]: Syntax mode (`SyntaxMode`).
 /// - [old_zir]: Optional base alpha-ZIR function hashes keyed by name.
 /// - [new_zir]: Optional revised alpha-ZIR function hashes keyed by name.
 ///
@@ -290,7 +226,7 @@ compute_semantic_diff_with_hashes(
 /// ## Params
 /// - [old_src]: Base `.zed` source.
 /// - [new_src]: Revised `.zed` source.
-/// - [mode]: Syntax mode.
+/// - [mode]: Syntax mode (`SyntaxMode`).
 ///
 /// ## Returns
 /// `#ok([SemanticChange])` or `#err(reason)`.
@@ -299,7 +235,64 @@ compute_semantic_diff(old_src: Utf8String, new_src: Utf8String, mode: SyntaxMode
   compute_semantic_diff_with_hashes(old_src, new_src, mode, Map(), Map())
 }
 
-/// Renders plain-text output for `zedc diff`.
+/// Renders plain-text output for `zedc diff` including authority escalation and optional `--dry-run` plan.
+///
+/// Mirrors `cmd_diff_with_options` plain rendering.
+///
+/// ## Params
+/// - [old_path]: Base path label.
+/// - [new_path]: Revised path label.
+/// - [changes]: Computed semantic changes.
+/// - [impact]: Whether `--impact` details are included.
+/// - [authority]: Computed [AuthorityDiffSummary].
+/// - [dry_run]: Whether `--dry-run` effect preview is included.
+/// - [effect_plan]: Planned external effect steps.
+///
+/// ## Returns
+/// Formatted plain-text report.
+render_diff_plain_with_options(
+  old_path: Utf8String,
+  new_path: Utf8String,
+  changes: [SemanticChange],
+  impact: bool,
+  authority: AuthorityDiffSummary,
+  dry_run: bool,
+  effect_plan: [DryRunEffectStep],
+) -> Utf8String {
+  if changes.len == 0 && !authority.capability_escalation && !dry_run {
+    "diff " ++ old_path ++ ".." ++ new_path ++ ": 0 semantic changes"
+  } else {
+    esc = if authority.capability_escalation then "true" else "false";
+    hdr = "diff "
+      ++ old_path
+      ++ ".."
+      ++ new_path
+      ++ ": "
+      ++ diag_int_dec(changes.len)
+      ++ " semantic change(s) (capability_escalation="
+      ++ esc
+      ++ ")";
+    lines1 = loop i {
+      initial .acc: [Utf8String] = [hdr];
+      while i < changes.len;
+      line = match changes[i] {
+        #outOfBounds -> "",
+        c -> {
+          base = "  [" ++ c.change ++ "] " ++ c.kind ++ " " ++ c.name;
+          if impact {
+            brk = if c.breaking then "true" else "false";
+            base ++ " (breaking=" ++ brk ++ ", safety=" ++ c.repair_safety ++ ")"
+          } else { base }
+        },
+      };
+      acc' = acc.push(line);
+    }.acc;
+    lines2 = if dry_run then append_dry_run_plain_lines(lines1, effect_plan) else lines1;
+    str_join(lines2, "\n")
+  }
+}
+
+/// Renders plain-text output for `zedc diff` with default authority summary and `dry_run: false`.
 ///
 /// ## Params
 /// - [old_path]: Base path label.
@@ -315,34 +308,73 @@ render_diff_plain(
   changes: [SemanticChange],
   impact: bool,
 ) -> Utf8String {
-  if changes.len == 0 { "diff " ++ old_path ++ ".." ++ new_path ++ ": 0 semantic changes" } else {
-    hdr = "diff "
-      ++ old_path
-      ++ ".."
-      ++ new_path
-      ++ ": "
-      ++ diag_int_dec(changes.len)
-      ++ " semantic change(s)";
-    lines = loop i {
-      initial .acc: [Utf8String] = [hdr];
-      while i < changes.len;
-      line = match changes[i] {
-        #outOfBounds -> "",
-        c -> {
-          base = "  [" ++ c.change ++ "] " ++ c.kind ++ " " ++ c.name;
-          if impact {
-            brk = if c.breaking then "true" else "false";
-            base ++ " (breaking=" ++ brk ++ ", safety=" ++ c.repair_safety ++ ")"
-          } else { base }
-        },
-      };
-      acc' = acc.push(line);
-    }.acc;
-    str_join(lines, "\n")
-  }
+  render_diff_plain_with_options(
+    old_path,
+    new_path,
+    changes,
+    impact,
+    authority_diff_summary_default(),
+    false,
+    [],
+  )
 }
 
-/// Renders deterministic `zedc.diff.v1` JSON output for `zedc diff --json`.
+/// Renders deterministic `zedc.diff.v1` JSON output with authority diff and optional `--dry-run` plan.
+///
+/// Mirrors `render_diff_json`.
+///
+/// ## Params
+/// - [old_path]: Base path label.
+/// - [new_path]: Revised path label.
+/// - [changes]: Computed semantic changes.
+/// - [impact]: Whether `--impact` was enabled.
+/// - [authority]: Computed [AuthorityDiffSummary].
+/// - [dry_run]: Whether `--dry-run` effect preview is included.
+/// - [effect_plan]: Planned external effect steps.
+///
+/// ## Returns
+/// Deterministic JSON string.
+render_diff_json_with_options(
+  old_path: Utf8String,
+  new_path: Utf8String,
+  changes: [SemanticChange],
+  impact: bool,
+  authority: AuthorityDiffSummary,
+  dry_run: bool,
+  effect_plan: [DryRunEffectStep],
+) -> Utf8String {
+  brk_cnt = loop i {
+    initial .acc = 0;
+    while i < changes.len;
+    inc = match changes[i] { #outOfBounds -> 0, c -> if c.breaking then 1 else 0 };
+    acc' = acc + inc;
+  }.acc;
+  w0 = jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.diff.v1");
+  w1 = jw_field_str(jw_field_str(w0, "old", old_path), "new", new_path);
+  w2 = write_authority_diff_json(
+    jw_field_bool(jw_field_bool(w1, "impact", impact), "dry_run", dry_run),
+    authority,
+  );
+  w3 = jw_begin_field_arr(jw_field_int(w2, "breaking_count", brk_cnt), "changes");
+  w4 = jw_end_arr(
+    loop i {
+      initial .w = w3;
+      while i < changes.len;
+      w' = match changes[i] {
+        #outOfBounds -> w,
+        c -> {
+          a0 = jw_field_str(jw_field_str(jw_begin_obj(w), "name", c.name), "kind", c.kind);
+          a1 = jw_field_bool(jw_field_str(a0, "change", c.change), "breaking", c.breaking);
+          jw_end_obj(jw_field_str(a1, "repair_safety", c.repair_safety))
+        },
+      };
+    }.w,
+  );
+  w5 = if dry_run then write_effect_plan_json(w4, effect_plan) else w4;
+  jw_finish(jw_end_obj(w5))
+}
+
+/// Renders deterministic `zedc.diff.v1` JSON output with default authority summary and `dry_run: false`.
 ///
 /// Mirrors `render_diff_json`.
 ///
@@ -360,27 +392,51 @@ render_diff_json(
   changes: [SemanticChange],
   impact: bool,
 ) -> Utf8String {
-  brk_cnt = loop i {
-    initial .acc = 0;
-    while i < changes.len;
-    inc = match changes[i] { #outOfBounds -> 0, c -> if c.breaking then 1 else 0 };
-    acc' = acc + inc;
-  }.acc;
-  w0 = jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.diff.v1");
-  w1 = jw_field_str(jw_field_str(w0, "old", old_path), "new", new_path);
-  w2 = jw_field_int(jw_field_bool(w1, "impact", impact), "breaking_count", brk_cnt);
-  w3 = jw_begin_field_arr(w2, "changes");
-  w4 = loop i {
-    initial .w = w3;
-    while i < changes.len;
-    w' = match changes[i] {
-      #outOfBounds -> w,
-      c -> {
-        a0 = jw_field_str(jw_field_str(jw_begin_obj(w), "name", c.name), "kind", c.kind);
-        a1 = jw_field_bool(jw_field_str(a0, "change", c.change), "breaking", c.breaking);
-        jw_end_obj(jw_field_str(a1, "repair_safety", c.repair_safety))
-      },
-    };
-  }.w;
-  jw_finish(jw_end_obj(jw_end_arr(w4)))
+  render_diff_json_with_options(
+    old_path,
+    new_path,
+    changes,
+    impact,
+    authority_diff_summary_default(),
+    false,
+    [],
+  )
+}
+
+/// Pure end-to-end execution of `zedc diff` with authority auditing and optional `--dry-run` preview.
+///
+/// Mirrors `cmd_diff_with_options`.
+///
+/// ## Params
+/// - [args]: Parsed [DiffArgs].
+/// - [extra]: Extra [DiffExtraOptions] (`dry_run`).
+/// - [old_src]: Base `.zed` source text.
+/// - [new_src]: Revised `.zed` source text.
+///
+/// ## Returns
+/// `#ok(rendered_output)` or `#err(reason)`.
+cmd_diff_pure_with_options(
+  args: DiffArgs,
+  extra: DiffExtraOptions,
+  old_src: Utf8String,
+  new_src: Utf8String,
+) -> #ok(Utf8String) | #err(Utf8String) {
+  match resolve_diff_paths(args.old, args.new_path) {
+    #err(e) -> #err(e),
+    #ok(paths) -> {
+      (old_p, new_p) = paths;
+      mode: SyntaxMode = if args.dot_assign then #dotAssign else #legacy;
+      match compute_semantic_diff(old_src, new_src, mode) {
+        #err(e) -> #err(e),
+        #ok(chs) -> {
+          (auth, plan) = compute_authority_and_plan_sources(old_src, new_src, mode, extra.dry_run);
+          if args.json {
+            #ok(render_diff_json_with_options(old_p, new_p, chs, args.impact, auth, extra.dry_run, plan))
+          } else {
+            #ok(render_diff_plain_with_options(old_p, new_p, chs, args.impact, auth, extra.dry_run, plan))
+          }
+        },
+      }
+    },
+  }
 }

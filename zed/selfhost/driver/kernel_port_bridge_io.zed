@@ -1,0 +1,324 @@
+//! Filesystem, clock, stdio, log, and child-process `#sync` dispatchers for `KernelRtPortBridge`.
+//!
+//! Mirrors: crates/zed-driver/src/kernel_port_bridge.rs (`dispatch_fs_clock_sync`,
+//! `dispatch_stdio_proc_sync`).
+
+import driver.kernel_port_bridge_host.{
+  host_clock_now,
+  host_file_exists,
+  host_file_list,
+  host_file_read_bytes,
+  host_file_write_bytes,
+  host_log_write,
+  host_proc_run,
+  host_stdin_read_bytes_bounded,
+  host_stdin_read_line,
+};
+
+import driver.kernel_port_bridge_state.{
+  KernelRtPortBridge,
+  SyncStepRes,
+  bridge_admit,
+  bridge_arg_bytes,
+  bridge_arg_max_bytes,
+  bridge_arg_str,
+  bridge_arg_str_list,
+  bridge_bytes_to_str_val,
+  bridge_u64_val,
+  sync_admit_fail,
+  sync_arg_fail,
+  sync_atom_fail,
+};
+
+import driver.s2_core.text.{str_to_byte_list};
+
+import kernel.value_types.{
+  ValArena,
+  ValId,
+  val_atom,
+  val_bool,
+  val_bytes,
+  val_i64,
+  val_is_atom,
+  val_str,
+  val_tuple,
+  val_unit,
+};
+
+import rt.word_atoms.{i64_max};
+
+import zir.arr.{get_str};
+
+import zir.port_ops.{
+  op_clock_monotonic_ns,
+  op_clock_now,
+  op_clock_wall_ns,
+  op_fs_exists,
+  op_fs_list,
+  op_fs_read,
+  op_fs_write,
+  op_log_write,
+  op_proc_run,
+  op_stdin_read_bytes,
+  op_stdin_read_line,
+};
+
+/// Dispatches `OP_FS_READ` (`1`) and `OP_FS_WRITE` (`2`).
+local dispatch_fs_rw(br: KernelRtPortBridge, va: ValArena, op: int, args: [ValId]) -> SyncStepRes = if op
+  == op_fs_read() {
+  match bridge_admit(br, va, br.host.caps.read_paths.len > 0) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_str(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(path) -> match host_file_read_bytes(b1.host, path) {
+        #err(e) -> sync_atom_fail(b1, va1, e),
+        #ok(bs) -> {
+          (va2, sv) = bridge_bytes_to_str_val(b1, va1, bs);
+          #syncHandled(b1, va2, sv)
+        },
+      },
+    },
+  }
+} else if op == op_fs_write() {
+  match bridge_admit(br, va, br.host.caps.write_paths.len > 0) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_str(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(path) -> match bridge_arg_str(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(body) -> match host_file_write_bytes(b1.host, path, str_to_byte_list(body)) {
+          #err(e) -> sync_atom_fail(b1, va1, e),
+          #ok(h1) -> {
+            (va2, uv) = val_unit(va1);
+            #syncHandled(b1 with { host = h1 }, va2, uv)
+          },
+        },
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Sync opcode for raw binary file read (`OP_FS_READ_BYTES = 5`).
+op_fs_read_bytes() -> int = 5;
+
+/// Sync opcode for raw binary file write (`OP_FS_WRITE_BYTES = 6`).
+op_fs_write_bytes() -> int = 6;
+
+/// Dispatches `OP_FS_READ_BYTES` (`5`) and `OP_FS_WRITE_BYTES` (`6`).
+local dispatch_fs_rw_bytes(
+  br: KernelRtPortBridge,
+  va: ValArena,
+  op: int,
+  args: [ValId],
+) -> SyncStepRes = if op == op_fs_read_bytes() {
+  match bridge_admit(br, va, br.host.caps.read_paths.len > 0) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_str(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(path) -> match host_file_read_bytes(b1.host, path) {
+        #err(e) -> sync_atom_fail(b1, va1, e),
+        #ok(bs) -> {
+          (va2, bv) = val_bytes(va1, bs);
+          #syncHandled(b1, va2, bv)
+        },
+      },
+    },
+  }
+} else if op == op_fs_write_bytes() {
+  match bridge_admit(br, va, br.host.caps.write_paths.len > 0) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_str(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(path) -> match bridge_arg_bytes(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(body) -> match host_file_write_bytes(b1.host, path, body) {
+          #err(e) -> sync_atom_fail(b1, va1, e),
+          #ok(h1) -> {
+            (va2, uv) = val_unit(va1);
+            #syncHandled(b1 with { host = h1 }, va2, uv)
+          },
+        },
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Dispatches `OP_FS_EXISTS` (`3`) and `OP_FS_LIST` (`4`).
+local dispatch_fs_meta(br: KernelRtPortBridge, va: ValArena, op: int, args: [ValId]) -> SyncStepRes = if op
+  == op_fs_exists() {
+  match bridge_admit(br, va, br.host.caps.read_paths.len > 0) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_str(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(path) -> match host_file_exists(b1.host, path) {
+        #err(e) -> sync_atom_fail(b1, va1, e),
+        #ok(ex) -> {
+          (va2, bv) = val_bool(va1, ex);
+          #syncHandled(b1, va2, bv)
+        },
+      },
+    },
+  }
+} else if op == op_fs_list() {
+  match bridge_admit(br, va, br.host.caps.read_paths.len > 0) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_str(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(dir) -> match host_file_list(b1.host, dir) {
+        #err(e) -> sync_atom_fail(b1, va1, e),
+        #ok(xs) -> {
+          st = loop i {
+            initial .cva = va1;
+            initial .ids: [ValId] = [];
+            while i < xs.len;
+            (va_n, sid) = val_str(cva, get_str(xs, i, ""));
+            cva' = va_n;
+            ids' = ids.push(sid);
+          };
+          (va2, tv) = val_tuple(st.cva, st.ids);
+          #syncHandled(b1, va2, tv)
+        },
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Dispatches clock sync operations (`OP_CLOCK_NOW`, `OP_CLOCK_WALL_NS`, `OP_CLOCK_MONOTONIC_NS`, `10..=12`).
+local dispatch_clock(br: KernelRtPortBridge, va: ValArena, op: int) -> SyncStepRes = if op == op_clock_now() {
+  match bridge_admit(br, va, br.host.caps.clock) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match host_clock_now(b1.host) {
+      #err(e) -> sync_atom_fail(b1, va1, e),
+      #ok((h1, w, m)) -> if w > i64_max() || m > i64_max() {
+        (va2, ov) = val_atom(va1, b1.atoms.int_overflow);
+        #syncHandled(b1 with { host = h1 }, va2, ov)
+      } else {
+        (va2, vw) = val_i64(va1, w);
+        (va3, vm) = val_i64(va2, m);
+        (va4, tv) = val_tuple(va3, [vw, vm]);
+        #syncHandled(b1 with { host = h1 }, va4, tv)
+      },
+    },
+  }
+} else if op == op_clock_wall_ns() {
+  match bridge_admit(br, va, br.host.caps.clock) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match host_clock_now(b1.host) {
+      #err(e) -> sync_atom_fail(b1, va1, e),
+      #ok((h1, w, _)) -> {
+        (va2, vw) = bridge_u64_val(b1, va1, w);
+        #syncHandled(b1 with { host = h1 }, va2, vw)
+      },
+    },
+  }
+} else if op == op_clock_monotonic_ns() {
+  match bridge_admit(br, va, br.host.caps.clock) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match host_clock_now(b1.host) {
+      #err(e) -> sync_atom_fail(b1, va1, e),
+      #ok((h1, _, m)) -> {
+        (va2, vm) = bridge_u64_val(b1, va1, m);
+        #syncHandled(b1 with { host = h1 }, va2, vm)
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Dispatches filesystem and clock sync operations (`1..=6`, `10..=12`).
+dispatch_fs_clock_sync(
+  br: KernelRtPortBridge,
+  va: ValArena,
+  op: int,
+  args: [ValId],
+) -> SyncStepRes = match dispatch_fs_rw(br, va, op, args) {
+  #syncUnhandled -> match dispatch_fs_rw_bytes(br, va, op, args) {
+    #syncUnhandled -> match dispatch_fs_meta(br, va, op, args) {
+      #syncUnhandled -> dispatch_clock(br, va, op),
+      h -> h,
+    },
+    h -> h,
+  },
+  h -> h,
+};
+
+/// Dispatches `OP_STDIN_READ_LINE` (`20`) and `OP_STDIN_READ_BYTES` (`21`).
+local dispatch_stdin(br: KernelRtPortBridge, va: ValArena, op: int, args: [ValId]) -> SyncStepRes = if op
+  == op_stdin_read_line() {
+  match bridge_admit(br, va, br.host.caps.stdin) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match host_stdin_read_line(b1.host) {
+      #err(e) -> sync_atom_fail(b1, va1, e),
+      #ok((h1, line_opt)) -> {
+        (va2, rv) = match line_opt { #none -> val_unit(va1), s -> val_str(va1, s) };
+        #syncHandled(b1 with { host = h1 }, va2, rv)
+      },
+    },
+  }
+} else if op == op_stdin_read_bytes() {
+  match bridge_admit(br, va, br.host.caps.stdin) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_max_bytes(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(lim) -> match host_stdin_read_bytes_bounded(b1.host, lim) {
+        #err(e) -> sync_atom_fail(b1, va1, e),
+        #ok((h1, bs)) -> {
+          (va2, bv) = val_bytes(va1, bs);
+          #syncHandled(b1 with { host = h1 }, va2, bv)
+        },
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Dispatches `OP_LOG_WRITE` (`50`) and `OP_PROC_RUN` (`40`).
+local dispatch_log_proc(br: KernelRtPortBridge, va: ValArena, op: int, args: [ValId]) -> SyncStepRes = if op
+  == op_log_write() {
+  match bridge_admit(br, va, br.host.caps.log) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_str(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(msg) -> match host_log_write(b1.host, msg) {
+        #err(e) -> sync_atom_fail(b1, va1, e),
+        #ok(h1) -> {
+          (va2, okv) = val_atom(va1, b1.atoms.ok);
+          #syncHandled(b1 with { host = h1 }, va2, okv)
+        },
+      },
+    },
+  }
+} else if op == op_proc_run() {
+  match bridge_admit(br, va, br.host.caps.proc_spawn.len > 0) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_str(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(exe) -> match bridge_arg_str_list(b1, va1, args, 1) {
+        #err(p) -> sync_arg_fail(b1, p),
+        #ok(argv) -> match host_proc_run(b1.host, exe, argv) {
+          #err(e) -> sync_atom_fail(b1, va1, e),
+          #ok((code, out_b, err_b)) -> {
+            (va2, out_v) = bridge_bytes_to_str_val(b1, va1, out_b);
+            if val_is_atom(va2, out_v) { #syncHandled(b1, va2, out_v) } else {
+              (va3, err_v) = bridge_bytes_to_str_val(b1, va2, err_b);
+              if val_is_atom(va3, err_v) { #syncHandled(b1, va3, err_v) } else {
+                (va4, cv) = val_i64(va3, code);
+                (va5, tv) = val_tuple(va4, [cv, out_v, err_v]);
+                #syncHandled(b1, va5, tv)
+              }
+            }
+          },
+        },
+      },
+    },
+  }
+} else { #syncUnhandled };
+
+/// Dispatches stdio, log, and process sync operations (`20`, `21`, `40`, `50`).
+dispatch_stdio_proc_sync(
+  br: KernelRtPortBridge,
+  va: ValArena,
+  op: int,
+  args: [ValId],
+) -> SyncStepRes = match dispatch_stdin(br, va, op, args) {
+  #syncUnhandled -> dispatch_log_proc(br, va, op, args),
+  h -> h,
+};

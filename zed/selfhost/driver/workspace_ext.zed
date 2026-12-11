@@ -140,14 +140,14 @@ expected_dep_display(
   } else { resolve_unit_file(package_root, dep_segs) }
 }
 
-/// Prefixes grant target paths inside an external [PackageManifest] with [dep_key].
+/// Prefixes grant target paths inside an external `PackageManifest` with [dep_key].
 ///
 /// ## Params
 /// - [dep_key]: External package prefix (e.g. `"libzed"`).
 /// - [manifest]: Parsed external package manifest.
 ///
 /// ## Returns
-/// Prefixed [PackageManifest].
+/// Prefixed `PackageManifest`.
 prefix_external_manifest(dep_key: Utf8String, manifest: PackageManifest) -> PackageManifest {
   next_grants = loop i {
     initial .out: [GrantEntry] = [];
@@ -189,12 +189,12 @@ struct ExternalUnitGrantInfo {
 ///
 /// ## Params
 /// - [entry_dotted]: Entry unit dotted path.
-/// - [root_manifest]: Optional root [PackageManifest].
+/// - [root_manifest]: Optional root `PackageManifest`.
 /// - [units]: External unit descriptors.
 /// - [dep_manifests]: Dependency manifests keyed by `package_root`.
 ///
 /// ## Returns
-/// Array of [GrantViolation]s for capabilities declared by `libzed` not granted by root manifest.
+/// Array of `GrantViolation`s for capabilities declared by `libzed` not granted by root manifest.
 check_external_manifest_grants(
   entry_dotted: Utf8String,
   root_manifest: PackageManifest | #none,

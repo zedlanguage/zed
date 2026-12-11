@@ -5,7 +5,15 @@
 
 import zedc.abi_and_proof.{cmd_abi_pure};
 
-import zedc.agent_commands.{render_dev_snapshot_pure, render_skills_list_pure};
+import zedc.agent_commands.{cmd_query_holes_pure, render_dev_snapshot_pure, render_skills_list_pure};
+
+import zedc.agent_review_cmd.{
+  ElfAuditSummary,
+  cmd_check_exe_pure,
+  cmd_context_pure,
+  cmd_skill_pure,
+  cmd_spec_pure,
+};
 
 import zedc.commands.{CliExitCode, format_json_error_payload, validate_wasm_host_flags};
 
@@ -24,6 +32,8 @@ import zedc.inspect_commands.{
   render_target_blocker_str,
   validate_target_request,
 };
+
+import zedc.live_debug_commands.{cmd_live_debug_pure};
 
 import zedc.merge_driver.{merge_three_way_sources, render_merge_json, render_merge_plain};
 
@@ -76,6 +86,11 @@ command_wants_json(command: Command) -> bool = match command {
     #toolCover(a) -> a.json,
     #toolPorts(a) -> a.json,
     #toolInfo(a) -> a.json,
+    #toolLiveDebug(a) -> a.json,
+    #toolSkill(a) -> a.json,
+    #toolSpec(a) -> a.json,
+    #toolContext(a) -> a.json,
+    #toolCheckExe(a) -> a.json,
     #toolMcp(_) -> false,
     #toolLsp(_) -> false,
     #toolKernel(_) -> false,
@@ -118,6 +133,30 @@ validate_cli_target_routing(cli: Cli) -> #ok | #err(Utf8String) {
     },
   }
 }
+
+/// Executes review and live-debug tooling subcommands against [files].
+local execute_review_tooling(t: ToolingCommand, files: Map(Utf8String, Utf8String)) -> #ok(Utf8String)
+  | #err(Utf8String) = match t {
+  #toolLiveDebug(a) -> cmd_live_debug_pure(a, files),
+  #toolSkill(a) -> #ok(cmd_skill_pure(a, "Zed Authoring Prompt")),
+  #toolSpec(a) -> match files.get(a.file) {
+    #notFound -> #err("failed to read `" ++ a.file ++ "`"),
+    src -> cmd_spec_pure(a, src),
+  },
+  #toolContext(a) -> match files.get(a.file) {
+    #notFound -> #err("failed to read `" ++ a.file ++ "`"),
+    src -> cmd_context_pure(a, src),
+  },
+  #toolCheckExe(a) -> match files.get(a.source_or_zir) {
+    #notFound -> #err("failed to read `" ++ a.source_or_zir ++ "`"),
+    src -> cmd_check_exe_pure(
+      a,
+      ElfAuditSummary(total_bytes: 0, text_bytes: 0, rodata_bytes: 0, debug_bytes: 0, symbol_count: 0),
+      src,
+    ),
+  },
+  _ -> #ok("ok"),
+};
 
 /// Executes pure tooling subcommands directly against an in-memory [files] map.
 local execute_tooling_pure(t: ToolingCommand, files: Map(Utf8String, Utf8String)) -> #ok(Utf8String)
@@ -182,7 +221,7 @@ local execute_tooling_pure(t: ToolingCommand, files: Map(Utf8String, Utf8String)
       src -> cmd_abi_pure(a, src),
     },
   },
-  _ -> #ok("ok"),
+  other -> execute_review_tooling(other, files),
 };
 
 /// Executes a parsed [Cli] purely against virtual file contents [files].
@@ -202,6 +241,12 @@ execute_cli_pure(cli: Cli, files: Map(Utf8String, Utf8String)) -> #ok(Utf8String
       #explain(a) -> cmd_explain_pure(a),
       #targets(a) -> cmd_targets_pure(a),
       #skills(a) -> #ok(render_skills_list_pure(a.json)),
+      #query(a) -> if a.holes {
+        match files.get(a.file) {
+          #notFound -> #err("failed to read `" ++ a.file ++ "`"),
+          src -> #ok(cmd_query_holes_pure(a, src)),
+        }
+      } else { #ok("ok") },
       #dev(a) -> match files.get(a.file) {
         #notFound -> #err("failed to read `" ++ a.file ++ "`"),
         src -> #ok(render_dev_snapshot_pure(a.file, src, a.json)),

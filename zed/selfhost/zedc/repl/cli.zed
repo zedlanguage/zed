@@ -1,10 +1,18 @@
-//! Augmented CLI dispatcher composing interactive `repl`, cached `test`/`doc`, and `zedc_lib`.
+//! Augmented CLI dispatcher composing interactive `repl`, `bench`, `--dry-run` `diff`, cached `test`/`doc`,
+//! and `zedc_lib`.
 //!
 //! Mirrors: crates/zedc/src/repl/cli.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import zedc.commands.{default_stack_limit, normalize_top_level_format_args};
 
 import zedc.core.text.{parse_uint_dec};
+
+import zedc.diff_commands.{
+  DiffExtraOptions,
+  cmd_diff_pure_with_options,
+  diff_extra_options_default,
+  resolve_diff_paths,
+};
 
 import zedc.info_and_test.property.{PropertyOptions, property_options_default};
 
@@ -24,11 +32,15 @@ import zedc.zedc_lib_types.{Cli};
 ///
 /// ## Variants
 /// - `#routeRepl(ReplArgs)`: Interactive/batch `zedc repl` session.
+/// - `#routeBench([Utf8String])`: `zedc bench` scaling benchmark invocation with raw flags.
 /// - `#routeTest(Cli, CacheOptions, PropertyOptions)`: `zedc test` with cache and property flags.
+/// - `#routeDiff(Cli, DiffExtraOptions)`: `zedc diff` with augmented `--dry-run` option.
 /// - `#routeDoc(Cli, CacheOptions)`: `zedc doc` with verdict cache flags.
 /// - `#routeStandard(Cli)`: Standard target/subcommand execution.
 type CliRoute = #routeRepl(ReplArgs)
+  | #routeBench([Utf8String])
   | #routeTest(Cli, CacheOptions, PropertyOptions)
+  | #routeDiff(Cli, DiffExtraOptions)
   | #routeDoc(Cli, CacheOptions)
   | #routeStandard(Cli);
 
@@ -75,6 +87,33 @@ local parse_repl_args(args: [Utf8String]) -> #ok(ReplArgs) | #err(Utf8String) {
     #none -> #ok(ReplArgs(batch: st.batch, json: st.json, dot_assign: st.dot, stack_limit: st.sl)),
     e -> #err(e),
   }
+}
+
+/// Checks whether [args] contains an exact flag token [flag].
+local args_contain_flag(args: [Utf8String], flag: Utf8String) -> bool {
+  loop i {
+    initial .found = false;
+    while i < args.len && !found;
+    found' = (args[i] else #outOfBounds -> "") == flag;
+  }.found
+}
+
+/// Strips augmented `--dry-run` from a `zedc diff` argument vector before core CLI parsing.
+local extract_diff_extra_opts(argv: [Utf8String]) -> ([Utf8String], DiffExtraOptions) {
+  if argv.len >= 2 && (argv[1] else #outOfBounds -> "") == "diff" {
+    st = loop i {
+      initial .filtered: [Utf8String] = [];
+      initial .dry = false;
+      while i < argv.len;
+      tok = argv[i] else #outOfBounds -> "";
+      if i >= 2 && tok == "--dry-run" {
+        dry' = true;
+      } else {
+        filtered' = filtered.push(tok);
+      };
+    };
+    (st.filtered, DiffExtraOptions(dry_run: st.dry))
+  } else { (argv, diff_extra_options_default()) }
 }
 
 /// Extracts augmented `CacheOptions` and `PropertyOptions` from a `test` or `doc` argument slice.
@@ -137,7 +176,8 @@ local extract_cache_and_prop_opts(args: [Utf8String]) -> #ok((CacheOptions, Prop
   }
 }
 
-/// Parses and routes `raw_argv` across `repl`, augmented `test`/`doc`, and standard `zedc` commands.
+/// Parses and routes [raw_argv] across `repl`, `bench`, augmented `test`/`diff`/`doc`, and standard `zedc`
+/// commands.
 ///
 /// Mirrors `repl::cli::execute` routing logic 1-to-1.
 ///
@@ -148,25 +188,31 @@ local extract_cache_and_prop_opts(args: [Utf8String]) -> #ok((CacheOptions, Prop
 /// `#ok((CliRoute, wants_json))` or `#err(reason)`.
 route_augmented_cli(raw_argv: [Utf8String]) -> #ok((CliRoute, bool)) | #err(Utf8String) {
   argv = normalize_top_level_format_args(raw_argv);
-  if argv.len >= 2 && (argv[1] else #outOfBounds -> "") == "repl" {
+  sub = argv[1] else #outOfBounds -> "";
+  if argv.len >= 2 && sub == "repl" {
     rest = argv.slice(2, argv.len);
     match parse_repl_args(rest) { #err(e) -> #err(e), #ok(opts) -> #ok((#routeRepl(opts), opts.json)) }
+  } else if argv.len >= 2 && sub == "bench" {
+    rest = argv.slice(2, argv.len);
+    #ok((#routeBench(rest), args_contain_flag(rest, "--json")))
   } else {
-    match parse_cli_args(argv) {
+    (clean_argv, diff_extra) = extract_diff_extra_opts(argv);
+    match parse_cli_args(clean_argv) {
       #err(e) -> #err(e),
       #ok(cli) -> {
         wants_json = command_wants_json(cli.command);
         no_target = match cli.target { #none -> true, _ -> false } && !cli.wasi && !cli.standalone;
         if no_target {
           match cli.command {
-            #testCmd(_) -> match extract_cache_and_prop_opts(argv.slice(2, argv.len)) {
+            #testCmd(_) -> match extract_cache_and_prop_opts(clean_argv.slice(2, clean_argv.len)) {
               #err(e) -> #err(e),
               #ok(pair) -> {
                 (cache, props) = pair;
                 #ok((#routeTest(cli, cache, props), wants_json))
               },
             },
-            #tooling(#toolDoc(_)) -> match extract_cache_and_prop_opts(argv.slice(2, argv.len)) {
+            #tooling(#toolDiff(_)) -> #ok((#routeDiff(cli, diff_extra), wants_json)),
+            #tooling(#toolDoc(_)) -> match extract_cache_and_prop_opts(clean_argv.slice(2, clean_argv.len)) {
               #err(e) -> #err(e),
               #ok(pair) -> {
                 (cache, _props) = pair;
@@ -181,7 +227,28 @@ route_augmented_cli(raw_argv: [Utf8String]) -> #ok((CliRoute, bool)) | #err(Utf8
   }
 }
 
-/// Dispatches `raw_argv` purely against virtual [files], returning `(#ok(out) | #err(msg), wants_json)`.
+/// Executes a routed `#routeDiff` command purely against virtual [files].
+local execute_routed_diff(cli: Cli, extra: DiffExtraOptions, files: Map(Utf8String, Utf8String)) -> #ok(
+  Utf8String,
+)
+  | #err(Utf8String) = match cli.command {
+  #tooling(#toolDiff(da)) -> match resolve_diff_paths(da.old, da.new_path) {
+    #err(e) -> #err(e),
+    #ok(paths) -> {
+      (op, np) = paths;
+      match files.get(op) {
+        #notFound -> #err("file not found: " ++ op),
+        osrc -> match files.get(np) {
+          #notFound -> #err("file not found: " ++ np),
+          nsrc -> cmd_diff_pure_with_options(da, extra, osrc, nsrc),
+        },
+      }
+    },
+  },
+  _ -> execute_cli_pure(cli, files),
+};
+
+/// Dispatches [raw_argv] purely against virtual [files], returning `(#ok(out) | #err(msg), wants_json)`.
 ///
 /// Mirrors `repl::cli::dispatch`.
 ///
@@ -200,7 +267,9 @@ dispatch_cli_pure(raw_argv: [Utf8String], files: Map(Utf8String, Utf8String)) ->
     (route, wants_json) = pair;
     res = match route {
       #routeRepl(_) -> #ok(""),
+      #routeBench(_) -> #ok(""),
       #routeTest(cli, _c, _p) -> execute_cli_pure(cli, files),
+      #routeDiff(cli, extra) -> execute_routed_diff(cli, extra, files),
       #routeDoc(cli, _c) -> execute_cli_pure(cli, files),
       #routeStandard(cli) -> execute_cli_pure(cli, files),
     };

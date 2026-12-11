@@ -1,0 +1,469 @@
+//! Tool-only pure watch probes (`//> expr`): extraction, fail-closed purity enforcement, alpha-invariant
+//! ZIR/AST hash caching, batched evaluation, and deterministic 1-click promote-to-`test { ... }` generation.
+//!
+//! Mirrors: crates/zed-driver/src/watch_probe.rs
+
+import driver.agent_handles.{unwrap_annotated};
+
+import driver.s1_core.text.{
+  bytes_slice_str,
+  dec_str,
+  str_ends_with,
+  str_strip_prefix,
+  str_trim,
+  str_trim_start,
+};
+
+import driver.watch_probe_eval.{eval_pure_ast_expr};
+
+import driver.watch_probe_fmt.{
+  format_live_val_canonical,
+  format_live_val_surface,
+  hash_probe_expr_alpha,
+  live_val_type_name,
+};
+
+import driver.watch_probe_purity as wp_purity;
+
+import driver.watch_probe_types.{
+  CachedProbeVal,
+  PromotedTestRow,
+  WatchImpureInfo,
+  WatchProbeBatchReport,
+  WatchProbeCache,
+  WatchProbeDeclEffects,
+  WatchProbeError,
+  WatchProbeOutcome,
+  WatchProbeSite,
+  probe_prefix,
+  watch_probe_cache_get,
+  watch_probe_cache_insert,
+};
+
+import driver.watch_probe_zir.{
+  evaluate_watch_probes_on_zir_impl,
+  find_zir_func_id_impl,
+  site_calls_any_impure,
+};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_new, interner_resolve_or_empty};
+
+import span.types.{file_id_new};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.error.{syntax_error_display};
+
+import syntax.format.{format_module};
+
+import syntax.parser.{parse_expr_with_mode, parse_module_with_mode};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+/// Deterministically promotes a pure watch probe into a `test { ... }` row attached to its target function.
+///
+/// Mirrors `pub use watch_probe_purity::promote_probe_to_test_row`.
+///
+/// ## Params
+/// - [source]: Full `.zed` source buffer.
+/// - [site]: Watch probe site.
+/// - [observed_value]: Surface-formatted observed value.
+/// - [mode]: Active `SyntaxMode`.
+///
+/// ## Returns
+/// `#ok(PromotedTestRow)` or `#err(WatchProbeError)`.
+promote_probe_to_test_row(
+  source: Utf8String,
+  site: WatchProbeSite,
+  observed_value: Utf8String,
+  mode: SyntaxMode,
+) -> #ok(PromotedTestRow) | #err(WatchProbeError) = wp_purity.promote_probe_to_test_row(
+  source,
+  site,
+  observed_value,
+  mode,
+);
+
+/// Finds the `FuncId` in [module] whose interned name matches [sym].
+///
+/// Mirrors `watch_probe::find_zir_func_id`.
+///
+/// ## Params
+/// - [module]: Enclosing `ZirModule`.
+/// - [sym]: Function symbol ID.
+///
+/// ## Returns
+/// Matching `FuncId` or `#none`.
+find_zir_func_id(module: ZirModule, sym: SymId) -> FuncId | #none = find_zir_func_id_impl(module, sym);
+
+/// Evaluates checked watch probe sites directly over a compiled `ZirModule`.
+///
+/// Mirrors `watch_probe::eval_compiled_probe_unit`.
+///
+/// ## Params
+/// - [source]: Original `.zed` source buffer.
+/// - [sites]: Validated watch probe sites matching `__zed_watch_probe_{idx}`.
+/// - [zir]: Compiled residual `ZirModule`.
+/// - [interner]: Module `StringInterner`.
+/// - [effects]: Optional per-probe [WatchProbeDeclEffects] keyed by probe name.
+/// - [mode]: Active `SyntaxMode`.
+/// - [cache]: Persistent [WatchProbeCache].
+///
+/// ## Returns
+/// `(WatchProbeBatchReport, WatchProbeCache)`.
+evaluate_watch_probes_on_zir(
+  source: Utf8String,
+  sites: [WatchProbeSite],
+  zir: ZirModule,
+  interner: StringInterner,
+  effects: Map(Utf8String, WatchProbeDeclEffects),
+  mode: SyntaxMode,
+  cache: WatchProbeCache,
+) -> (WatchProbeBatchReport, WatchProbeCache) = evaluate_watch_probes_on_zir_impl(
+  source,
+  sites,
+  zir,
+  interner,
+  effects,
+  mode,
+  cache,
+);
+
+/// Extracts all tool-only `//> <expr>` watch probes in a single `O(|source|)` scan, ignoring `//>` text
+/// inside `/* ... */` block comments and `"""..."""` strings.
+///
+/// Mirrors `watch_probe::extract_watch_probes`.
+///
+/// ## Params
+/// - [source]: Full `.zed` source text.
+///
+/// ## Returns
+/// Extracted [WatchProbeSite] records in source order.
+extract_watch_probes(source: Utf8String) -> [WatchProbeSite] {
+  bs = source.bytes();
+  n = bs.len;
+  loop {
+    initial pos = 0;
+    initial idx = 0;
+    initial bd = 0;
+    initial tr = false;
+    initial .sites: [WatchProbeSite] = [];
+    while pos < n;
+    nl = loop {
+      initial .j = pos;
+      while j < n && (bs[j] else #outOfBounds -> 0) != 10;
+      j' = j + 1;
+    }.j;
+    line_end = if nl < n then nl + 1 else n;
+    trim_end = loop {
+      initial .e = nl;
+      while e > pos && ((bs[e - 1] else #outOfBounds -> 0) == 10 || (bs[e - 1] else #outOfBounds -> 0) == 13);
+      e' = e - 1;
+    }.e;
+    line = bytes_slice_str(bs, pos, trim_end);
+    matched = if bd == 0 && !tr {
+      trimmed = str_trim_start(line);
+      match str_strip_prefix(trimmed, "//>") {
+        #none -> #none,
+        rest -> WatchProbeSite(
+          line: idx + 1,
+          col: line.byte_len - trimmed.byte_len + 1,
+          line_span: (pos, line_end),
+          expr: str_trim(rest),
+        ),
+      }
+    } else { #none };
+    match matched {
+      #none -> {
+        st = wp_purity.advance_lexical_state(line.bytes(), bd, tr);
+        (nbd, ntr) = st;
+        bd' = nbd;
+        tr' = ntr;
+      },
+      site -> {
+        sites' = sites.push(site);
+      },
+    };
+    pos' = line_end;
+    idx' = idx + 1;
+  }.sites
+}
+
+/// Locates a synthetic probe function declaration named [name] in [top_decls].
+///
+/// Mirrors `watch_probe::find_probe_decl`.
+///
+/// ## Params
+/// - [arena]: Module `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [interner]: Module `StringInterner`.
+/// - [name]: Synthetic probe function name.
+///
+/// ## Returns
+/// `(SymId, DeclId, ExprId)` or `#none`.
+find_probe_decl(arena: AstArena, top_decls: [DeclId], interner: StringInterner, name: Utf8String) -> (
+  SymId,
+  DeclId,
+  ExprId,
+)
+  | #none = match interner_get(interner, name) {
+  #none -> #none,
+  sym -> loop i {
+    initial .hit: (SymId, DeclId, ExprId) | #none = #none;
+    while i < top_decls.len && hit is #none;
+    did = top_decls[i] else #outOfBounds -> -1;
+    inner = unwrap_annotated(arena, did);
+    hit' = match arena_decl(arena, inner) {
+      #function(f) -> if f.name.raw == sym.raw then (sym, did, f.body) else #none,
+      _ -> #none,
+    };
+  }.hit,
+};
+
+/// Collects top-level function names in [top_decls] whose bodies contain impure builtins or `#push`.
+///
+/// ## Params
+/// - [arena]: Module `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// Set of top-level impure function names.
+local impure_top_fn_names(arena: AstArena, top_decls: [DeclId], interner: StringInterner) -> Set(
+  Utf8String,
+) = loop i {
+  initial .bad: Set(Utf8String) = Set();
+  while i < top_decls.len;
+  did = top_decls[i] else #outOfBounds -> -1;
+  inner = unwrap_annotated(arena, did);
+  nm: Utf8String = match arena_decl(arena, inner) {
+    #function(f) -> if wp_purity.expr_uses_impure_builtin_ast(arena, f.body, interner) {
+      interner_resolve_or_empty(interner, f.name)
+    } else { "" },
+    _ -> "",
+  };
+  if nm.byte_len > 0 {
+    bad' = bad.insert(nm);
+  };
+}.bad;
+
+/// Evaluates one validated AST probe [site] inside a parsed batch module and updates [cache]/[report].
+///
+/// ## Params
+/// - [source]: Original `.zed` source.
+/// - [site]: Probe site.
+/// - [pname]: Synthetic probe declaration name.
+/// - [arena]: Combined module `AstArena`.
+/// - [top_decls]: Combined module declarations.
+/// - [it]: Combined `StringInterner`.
+/// - [mod_hash]: Canonical module digest.
+/// - [impure_fns]: Top-level impure function names.
+/// - [mode]: Active `SyntaxMode`.
+/// - [cache]: Current cache.
+/// - [report]: Current batch report.
+///
+/// ## Returns
+/// `(updated_report, updated_cache)`.
+local eval_one_ast_probe(
+  source: Utf8String,
+  site: WatchProbeSite,
+  pname: Utf8String,
+  arena: AstArena,
+  top_decls: [DeclId],
+  it: StringInterner,
+  mod_hash: Digest,
+  impure_fns: Set(Utf8String),
+  mode: SyntaxMode,
+  cache: WatchProbeCache,
+  report: WatchProbeBatchReport,
+) -> (WatchProbeBatchReport, WatchProbeCache) = match find_probe_decl(arena, top_decls, it, pname) {
+  #none -> (
+    report with {
+      rejected = report.rejected.push(#wpCompileError(site.line, "probe `" ++ pname ++ "` missing")),
+    },
+    cache,
+  ),
+  (_, _, body_eid) -> if wp_purity.expr_uses_impure_builtin_ast(arena, body_eid, it)
+    || impure_fns.len > 0 && site_calls_any_impure(site.expr, impure_fns) {
+    info = WatchImpureInfo(line: site.line, expr: site.expr, reads_external: false, writes_external: true);
+    (report with { rejected = report.rejected.push(#wpImpureProbe(info)) }, cache)
+  } else {
+    eh = hash_probe_expr_alpha(arena, body_eid, it);
+    alpha_hash = hasher_new(#zir).write_digest(mod_hash).write_digest(eh).finish;
+    match watch_probe_cache_get(cache, alpha_hash) {
+      #none -> match eval_pure_ast_expr(arena, top_decls, body_eid, it, 50000) {
+        #err(msg) -> (report with { rejected = report.rejected.push(#wpEvalError(site.line, msg)) }, cache),
+        #ok(val) -> {
+          value = format_live_val_surface(val, it);
+          canonical_value = format_live_val_canonical(val);
+          cache1 = watch_probe_cache_insert(cache, alpha_hash, CachedProbeVal(value:, canonical_value:));
+          prom = match promote_probe_to_test_row(source, site, value, mode) { #err(_) -> #none, #ok(r) -> r };
+          oc = WatchProbeOutcome(
+            site:,
+            value:,
+            canonical_value:,
+            inferred_type: live_val_type_name(val),
+            alpha_hash:,
+            cache_hit: false,
+            promoted_test_row: prom,
+          );
+          (report with { outcomes = report.outcomes.push(oc) }, cache1)
+        },
+      },
+      hit -> {
+        prom = match promote_probe_to_test_row(source, site, hit.value, mode) {
+          #err(_) -> #none,
+          #ok(r) -> r,
+        };
+        oc = WatchProbeOutcome(
+          site:,
+          value: hit.value,
+          canonical_value: hit.canonical_value,
+          inferred_type: "cached",
+          alpha_hash:,
+          cache_hit: true,
+          promoted_test_row: prom,
+        );
+        (report with { outcomes = report.outcomes.push(oc) }, cache)
+      },
+    }
+  },
+};
+
+/// Evaluates one parsed batch of [sites] against [source], returning `(ok, report, cache)`.
+///
+/// ## Params
+/// - [source]: Full `.zed` source buffer.
+/// - [sites]: Validated probe sites to evaluate in one pass.
+/// - [mode]: Active `SyntaxMode`.
+/// - [cache]: Probe value cache.
+/// - [report]: Accumulating batch report.
+///
+/// ## Returns
+/// `(batch_succeeded, updated_report, updated_cache)`.
+local eval_probe_batch(
+  source: Utf8String,
+  sites: [WatchProbeSite],
+  mode: SyntaxMode,
+  cache: WatchProbeCache,
+  report: WatchProbeBatchReport,
+) -> (bool, WatchProbeBatchReport, WatchProbeCache) {
+  sep = if str_ends_with(source, "\n") then "" else "\n";
+  def_s = WatchProbeSite(line: 0, col: 0, line_span: (0, 0), expr: "");
+  combined = loop i {
+    initial .acc = source ++ sep;
+    while i < sites.len;
+    s = sites[i] else #outOfBounds -> def_s;
+    acc' = acc ++ probe_prefix() ++ dec_str(i) ++ "() = " ++ s.expr ++ ";\n";
+  }.acc;
+  (it, parsed) = parse_module_with_mode(file_id_new(0), combined, interner_new(), mode);
+  if parsed.errors.len > 0 {
+    rep1 = if sites.len == 1 {
+      s0 = sites[0] else #outOfBounds -> def_s;
+      detail = match parsed.errors[0] { #outOfBounds -> "syntax error", e -> syntax_error_display(e) };
+      report with { rejected = report.rejected.push(#wpCompileError(s0.line, detail)) }
+    } else { report };
+    (false, rep1, cache)
+  } else {
+    mod_canon = format_module(parsed.arena, it, parsed.top_decls);
+    mod_hash = hasher_new(#module).write_str("zed.watch_probe.mod.v1").write_str(mod_canon).finish;
+    impure_fns = impure_top_fn_names(parsed.arena, parsed.top_decls, it);
+    st = loop i {
+      initial .rep = report;
+      initial .c = cache;
+      while i < sites.len;
+      site = sites[i] else #outOfBounds -> def_s;
+      pname = probe_prefix() ++ dec_str(i);
+      step = eval_one_ast_probe(
+        source,
+        site,
+        pname,
+        parsed.arena,
+        parsed.top_decls,
+        it,
+        mod_hash,
+        impure_fns,
+        mode,
+        c,
+        rep,
+      );
+      (nrep, nc) = step;
+      rep' = nrep;
+      c' = nc;
+    };
+    (true, st.rep, st.c)
+  }
+}
+
+/// Evaluates all `//> expr` watch probes in [source] in a single batched pass with fail-closed purity
+/// enforcement, alpha-invariant caching, and per-site fallback isolation.
+///
+/// Mirrors `watch_probe::evaluate_watch_probes`.
+///
+/// ## Params
+/// - [source]: Full `.zed` source buffer.
+/// - [mode]: Active `SyntaxMode`.
+/// - [cache]: Persistent [WatchProbeCache].
+///
+/// ## Returns
+/// `(WatchProbeBatchReport, WatchProbeCache)`.
+evaluate_watch_probes(source: Utf8String, mode: SyntaxMode, cache: WatchProbeCache) -> (
+  WatchProbeBatchReport,
+  WatchProbeCache,
+) {
+  sites = extract_watch_probes(source);
+  def_s = WatchProbeSite(line: 0, col: 0, line_span: (0, 0), expr: "");
+  pre = loop i {
+    initial .valid: [WatchProbeSite] = [];
+    initial .rej: [WatchProbeError] = [];
+    while i < sites.len;
+    site = sites[i] else #outOfBounds -> def_s;
+    if site.expr.byte_len == 0 {
+      rej' = rej.push(#wpEmptyProbe(site.line));
+    } else {
+      pe = parse_expr_with_mode(file_id_new(0), site.expr, interner_new(), mode);
+      (pit, arena, root, errs) = pe;
+      if errs.len > 0 {
+        detail = match errs[0] { #outOfBounds -> "parse error", e -> syntax_error_display(e) };
+        rej' = rej.push(#wpParseError(site.line, detail));
+      } else if wp_purity.expr_uses_impure_builtin_ast(arena, root, pit) {
+        info = WatchImpureInfo(
+          line: site.line,
+          expr: site.expr,
+          reads_external: false,
+          writes_external: true,
+        );
+        rej' = rej.push(#wpImpureProbe(info));
+      } else {
+        valid' = valid.push(site);
+      };
+    };
+  };
+  rep0 = WatchProbeBatchReport(outcomes: [], rejected: pre.rej);
+  if pre.valid.len == 0 { (rep0, cache) } else {
+    (ok, rep1, c1) = eval_probe_batch(source, pre.valid, mode, cache, rep0);
+    if ok { (rep1, c1) } else {
+      st = loop i {
+        initial .rep = rep1;
+        initial .c = c1;
+        while i < pre.valid.len;
+        s = pre.valid[i] else #outOfBounds -> def_s;
+        step = eval_probe_batch(source, [s], mode, c, rep);
+        (_, nrep, nc) = step;
+        rep' = nrep;
+        c' = nc;
+      };
+      (st.rep, st.c)
+    }
+  }
+}

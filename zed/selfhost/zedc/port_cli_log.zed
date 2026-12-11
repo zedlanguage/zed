@@ -1,0 +1,390 @@
+//! Pure CLI capability policy resolution, deterministic `--mock-ports`/`--record-log`/`--replay-log` mode
+//! selection, and lossless `ZEDRLOG3` (`encode_v3`) binary replay codec for `zedc`.
+//!
+//! Mirrors: crates/zedc/src/port_cli.rs (policy & `ZEDRLOG3` codec subset, zero `syntax.parser`/`zir` deps).
+
+import syntax.format.text_util.{str_strip_prefix};
+
+import zedc.commands.{PortCaps, default_cli_caps, default_stack_limit};
+
+import zedc.core.text.{parse_uint_dec};
+
+/// Optional port test-double, replay, and resource-limit flags for `zedc run`.
+///
+/// Mirrors `port_cli::RunPortArgs`.
+///
+/// ## Fields
+/// - [mock_ports]: Run against a deterministic in-memory mock port host instead of ambient OS ports.
+/// - [mock_spec]: Optional fixture file configuring mock ports (`stdin=`, `clock=`, `file:`, `proc:`).
+/// - [replay_log]: Optional `ZEDRLOG3`/`ZEDRLOG2` file path for offline replay.
+/// - [max_steps]: Optional override for deterministic `MainLimits.max_steps`.
+/// - [max_wall_ms]: Optional override for `MainLimits.max_wall_ns` in milliseconds.
+/// - [max_heap_bytes]: Optional override for `MainLimits.max_heap_bytes`.
+struct RunPortArgs {
+  mock_ports: bool,
+  mock_spec: Utf8String | #none,
+  replay_log: Utf8String | #none,
+  max_steps: int | #none,
+  max_wall_ms: int | #none,
+  max_heap_bytes: int | #none,
+}
+
+/// Returns default empty [RunPortArgs] with every flag unset.
+///
+/// ## Returns
+/// Default [RunPortArgs].
+run_port_args_default() -> RunPortArgs = RunPortArgs(
+  mock_ports: false,
+  mock_spec: #none,
+  replay_log: #none,
+  max_steps: #none,
+  max_wall_ms: #none,
+  max_heap_bytes: #none,
+);
+
+/// Returns `true` iff any port test-double, replay, or limit override is active on [p].
+///
+/// Mirrors `RunPortArgs::has_any`.
+///
+/// ## Params
+/// - [p]: Parsed [RunPortArgs].
+///
+/// ## Returns
+/// `true` when at least one option is configured.
+run_port_args_has_any(p: RunPortArgs) -> bool {
+  has_spec = match p.mock_spec { #none -> false, _ -> true };
+  has_rep = match p.replay_log { #none -> false, _ -> true };
+  has_steps = match p.max_steps { #none -> false, _ -> true };
+  has_wall = match p.max_wall_ms { #none -> false, _ -> true };
+  has_heap = match p.max_heap_bytes { #none -> false, _ -> true };
+  p.mock_ports || has_spec || has_rep || has_steps || has_wall || has_heap
+}
+
+/// Runtime resource budgets enforced during `zedc run` and AOT execution.
+///
+/// Mirrors `zed_driver::MainLimits`.
+///
+/// ## Fields
+/// - [max_steps]: Optional deterministic step budget.
+/// - [max_wall_ns]: Optional wall-clock budget in nanoseconds.
+/// - [max_heap_bytes]: Optional live heap allocation ceiling in bytes.
+/// - [max_stack_depth]: Optional recursion frame cap.
+struct MainLimits {
+  max_steps: int | #none,
+  max_wall_ns: int | #none,
+  max_heap_bytes: int | #none,
+  max_stack_depth: int | #none,
+}
+
+/// Returns unbounded default [MainLimits].
+///
+/// ## Returns
+/// Empty [MainLimits].
+main_limits_default() -> MainLimits = MainLimits(
+  max_steps: #none,
+  max_wall_ns: #none,
+  max_heap_bytes: #none,
+  max_stack_depth: #none,
+);
+
+/// Combined port capability grants and execution resource budgets (`zed_driver::RuntimePolicy`).
+///
+/// ## Fields
+/// - [port_caps]: Enabled [PortCaps].
+/// - [main_limits]: Effective [MainLimits].
+struct RuntimePolicy { port_caps: PortCaps, main_limits: MainLimits }
+
+/// Returns the default CLI [RuntimePolicy] (`default_cli_caps()` + unbounded [MainLimits]).
+///
+/// ## Returns
+/// Default [RuntimePolicy].
+runtime_policy_default() -> RuntimePolicy = RuntimePolicy(
+  port_caps: default_cli_caps(),
+  main_limits: main_limits_default(),
+);
+
+/// Derives a workspace [RuntimePolicy] from manifest option strings (e.g. `"max_stack_depth_128"`).
+///
+/// ## Params
+/// - [options]: Manifest option tokens from `zed.manifest`.
+///
+/// ## Returns
+/// Derived [RuntimePolicy].
+derive_manifest_runtime_policy(options: [Utf8String]) -> RuntimePolicy {
+  st = loop i {
+    initial .caps = default_cli_caps();
+    initial .lim = main_limits_default();
+    while i < options.len;
+    opt = options[i] else #outOfBounds -> "";
+    (caps', lim') = match str_strip_prefix(opt, "max_stack_depth_") {
+      #none -> if opt == "cap_fs" { (caps with { fs = true }, lim) } else if opt == "cap_net" {
+        (caps with { net = true }, lim)
+      } else if opt == "cap_proc" { (caps with { proc_cap = true }, lim) } else { (caps, lim) },
+      num_s -> match parse_uint_dec(num_s) {
+        #none -> (caps, lim),
+        depth -> (caps, lim with { max_stack_depth = depth }),
+      },
+    };
+  };
+  RuntimePolicy(port_caps: st.caps, main_limits: st.lim)
+}
+
+/// Applies CLI limit overrides from [port] and [stack_limit] onto [base_policy], preserving a manifest
+/// `max_stack_depth` when [stack_limit] equals [default_stack_limit].
+///
+/// Mirrors `port_cli::resolve_run_policy` 1-to-1.
+///
+/// ## Params
+/// - [base_policy]: Base workspace [RuntimePolicy].
+/// - [stack_limit]: CLI `--stack-limit` value.
+/// - [port]: Parsed [RunPortArgs].
+///
+/// ## Returns
+/// Effective [RuntimePolicy].
+resolve_run_policy(base_policy: RuntimePolicy, stack_limit: int, port: RunPortArgs) -> RuntimePolicy {
+  l0 = base_policy.main_limits;
+  l1 = match port.max_steps { #none -> l0, steps -> l0 with { max_steps = steps } };
+  l2 = match port.max_wall_ms { #none -> l1, ms -> l1 with { max_wall_ns = ms * 1000000 } };
+  l3 = match port.max_heap_bytes { #none -> l2, b -> l2 with { max_heap_bytes = b } };
+  no_manifest_stack = match l3.max_stack_depth { #none -> true, _ -> false };
+  l4 = if stack_limit != default_stack_limit() || no_manifest_stack {
+    l3 with { max_stack_depth = stack_limit }
+  } else { l3 };
+  base_policy with { main_limits = l4 }
+}
+
+/// Derives AOT build [RuntimePolicy] from [base_policy] and [stack_limit] (`port_cli::resolve_build_policy`).
+///
+/// ## Params
+/// - [base_policy]: Base workspace [RuntimePolicy].
+/// - [stack_limit]: CLI `--stack-limit` value.
+///
+/// ## Returns
+/// Effective build [RuntimePolicy].
+resolve_build_policy(base_policy: RuntimePolicy, stack_limit: int) -> RuntimePolicy = resolve_run_policy(
+  base_policy,
+  stack_limit,
+  run_port_args_default(),
+);
+
+/// Execution mode selected by `run_with_port_mode_inner`.
+///
+/// ## Variants
+/// - `#portModeReplay(Utf8String)`: Offline deterministic replay from `ZEDRLOG3`/`ZEDRLOG2` path.
+/// - `#portModeRecord(Utf8String, bool)`: Execute and record replay log (`(log_path, use_mock)`).
+/// - `#portModeLive(bool)`: Execute live or with deterministic mock ports (`use_mock`).
+type PortExecMode = #portModeReplay(Utf8String) | #portModeRecord(Utf8String, bool) | #portModeLive(bool);
+
+/// Selects the active [PortExecMode] matching `port_cli::run_with_port_mode_inner` precedence.
+///
+/// ## Params
+/// - [replay_record]: Optional `--replay-record` / `--record-log` destination path.
+/// - [port]: Parsed [RunPortArgs].
+///
+/// ## Returns
+/// Selected [PortExecMode].
+select_port_exec_mode(replay_record: Utf8String | #none, port: RunPortArgs) -> PortExecMode {
+  match port.replay_log {
+    #none -> {
+      use_mock = port.mock_ports || match port.mock_spec { #none -> false, _ -> true };
+      match replay_record {
+        #none -> #portModeLive(use_mock),
+        rec_path -> #portModeRecord(rec_path, use_mock),
+      }
+    },
+    rep_path -> #portModeReplay(rep_path),
+  }
+}
+
+/// Wire framing version of a binary replay log (`#replayV1`, `#replayV2`, or `#replayV3`).
+type ReplayFormatVersion = #replayV1 | #replayV2 | #replayV3;
+
+/// Deterministic wave-boundary stamp `(wave_epoch, arrival_seq)` recorded in `ZEDRLOG3`.
+///
+/// ## Fields
+/// - [wave_epoch]: Monotonically increasing wave epoch identifier.
+/// - [arrival_seq]: Deterministic arrival sequence within [wave_epoch].
+struct ReplayWaveStamp { wave_epoch: int, arrival_seq: int }
+
+/// Single recorded port or wave-boundary event serialized by `ZEDRLOG2`/`ZEDRLOG3`.
+///
+/// ## Variants
+/// - `#evStdinRead`: Stdin line read (`tag = 1`).
+/// - `#evFileRead`: File read (`tag = 2`).
+/// - `#evClockNow`: Clock reading `(wall_ns, monotonic_ns)` (`tag = 3`).
+/// - `#evStdoutWrite`: Stdout write payload (`tag = 4`).
+/// - `#evStderrWrite`: Stderr write payload (`tag = 5`).
+/// - `#evFileWrite`: File write (`tag = 6`).
+/// - `#evWaveBoundary`: Wave boundary `(stamp, input_digest)` (`tag = 11`, V3).
+type ReplayEvent = #evStdinRead(Utf8String | #none)
+  | #evFileRead(Utf8String, [int] | #none)
+  | #evClockNow(int, int)
+  | #evStdoutWrite([int])
+  | #evStderrWrite([int])
+  | #evFileWrite(Utf8String, [int])
+  | #evWaveBoundary(ReplayWaveStamp, int);
+
+/// Ordered sequence of [ReplayEvent] entries with lossless binary `ZEDRLOG2`/`ZEDRLOG3` encoding.
+///
+/// ## Fields
+/// - [initial_monotonic_ns]: Optional session-start monotonic clock anchor.
+/// - [events]: Recorded [ReplayEvent] stream.
+struct ReplayLog { initial_monotonic_ns: int | #none, events: [ReplayEvent] }
+
+/// Constructs an empty [ReplayLog].
+///
+/// ## Returns
+/// Empty [ReplayLog].
+replay_log_new() -> ReplayLog = ReplayLog(initial_monotonic_ns: #none, events: []);
+
+/// Appends an unsigned 64-bit integer [val] as 8 little-endian bytes onto [dst].
+local push_u64_le(dst: [int], val: int) -> [int] {
+  loop i {
+    initial cur = bitAnd(val, 0xFFFF_FFFF_FFFF_FFFF);
+    initial .out = dst;
+    while i < 8;
+    out' = out.push(bitAnd(cur, 0xFF));
+    cur' = shr(cur, 8);
+  }.out
+}
+
+/// Appends every byte in [src] onto [dst] in `O(|src|)` time.
+local push_byte_slice(dst: [int], src: [int]) -> [int] {
+  loop i {
+    initial .out = dst;
+    while i < src.len;
+    out' = out.push(bitAnd(src[i] else #outOfBounds -> 0, 0xFF));
+  }.out
+}
+
+/// Appends the raw UTF-8 bytes of [text] prefixed with its 64-bit LE byte length onto [dst].
+local push_len_str(dst: [int], text: Utf8String) -> [int] {
+  bs = text.bytes();
+  n = bs.len;
+  d1 = push_u64_le(dst, n);
+  loop i {
+    initial .out = d1;
+    while i < n;
+    out' = out.push(bitAnd(bs[i] else #outOfBounds -> 0, 0xFF));
+  }.out
+}
+
+/// Appends `[u64_le(data.len), data...]` onto [dst].
+local push_len_bytes(dst: [int], data: [int]) -> [int] = push_byte_slice(push_u64_le(dst, data.len), data);
+
+/// Encodes one [ReplayEvent] onto [dst] matching `zed_rt::replay_codec::encode_event`.
+local encode_replay_event(dst: [int], ev: ReplayEvent) -> [int] = match ev {
+  #evStdinRead(opt) -> match opt {
+    #none -> dst.push(1).push(0),
+    line -> push_len_str(dst.push(1).push(1), line),
+  },
+  #evFileRead(path, content) -> {
+    d1 = push_len_str(dst.push(2), path);
+    match content { #none -> d1.push(0), bs -> push_len_bytes(d1.push(1), bs) }
+  },
+  #evClockNow(wall_ns, mono_ns) -> push_u64_le(push_u64_le(dst.push(3), wall_ns), mono_ns),
+  #evStdoutWrite(bs) -> push_len_bytes(dst.push(4), bs),
+  #evStderrWrite(bs) -> push_len_bytes(dst.push(5), bs),
+  #evFileWrite(path, bs) -> push_len_bytes(push_len_str(dst.push(6), path), bs),
+  #evWaveBoundary(stamp, digest) -> {
+    d1 = push_u64_le(dst.push(11), stamp.wave_epoch);
+    push_u64_le(push_u64_le(d1, stamp.arrival_seq), digest)
+  },
+};
+
+/// Computes the deterministic 64-bit `ZEDRLOG3` FNV-1a + SplitMix64 integrity checksum over [bytes].
+///
+/// ## Params
+/// - [bytes]: Encoded `ZEDRLOG3` frame prefix prior to the 8-byte checksum trailer.
+///
+/// ## Returns
+/// Unsigned 64-bit checksum integer in `0..=0xFFFF_FFFF_FFFF_FFFF`.
+zedrlog3_checksum(bytes: [int]) -> int {
+  mask = 0xFFFF_FFFF_FFFF_FFFF;
+  h0 = loop i {
+    initial .h = 0xCBF2_9CE4_8422_2325;
+    while i < bytes.len;
+    b = bitAnd(bytes[i] else #outOfBounds -> 0, 0xFF);
+    h' = bitAnd(bitXor(h, b) * 0x0000_0100_0000_01B3, mask);
+  }.h;
+  h1 = bitAnd(bitXor(h0, shr(h0, 30)) * 0xBF58_476D_1CE4_E5B9, mask);
+  h2 = bitAnd(bitXor(h1, shr(h1, 27)) * 0x94D0_49BB_1331_11EB, mask);
+  bitAnd(bitXor(h2, shr(h2, 31)), mask)
+}
+
+/// Returns `true` iff [log] contains any V3 wave-boundary event requiring `ZEDRLOG3` framing.
+///
+/// ## Params
+/// - [log]: Replay log to inspect.
+///
+/// ## Returns
+/// `true` when `ZEDRLOG3` framing is required.
+replay_log_requires_v3(log: ReplayLog) -> bool = loop i {
+  initial .need = false;
+  while i < log.events.len && !need;
+  is_v3 = match log.events[i] { #evWaveBoundary(_, _) -> true, _ -> false };
+  if is_v3 {
+    need' = true;
+  };
+}.need;
+
+/// Encodes [log] with the given 8-byte [header] (`ZEDRLOG2` or `ZEDRLOG3`) and optional V3 checksum.
+local encode_replay_with_header(log: ReplayLog, header: [int], append_checksum: bool) -> [int] {
+  d1 = match log.initial_monotonic_ns { #none -> header.push(0), ns -> push_u64_le(header.push(1), ns) };
+  d2 = push_u64_le(d1, log.events.len);
+  d3 = loop i {
+    initial .out = d2;
+    while i < log.events.len;
+    out' = match log.events[i] { #outOfBounds -> out, ev -> encode_replay_event(out, ev) };
+  }.out;
+  if append_checksum then push_u64_le(d3, zedrlog3_checksum(d3)) else d3
+}
+
+/// Serializes [log] unconditionally into a lossless `ZEDRLOG3` frame (`ReplayLog::encode_v3`).
+///
+/// ## Params
+/// - [log]: Recorded [ReplayLog].
+///
+/// ## Returns
+/// Encoded `ZEDRLOG3` byte array (`0..=255`).
+encode_v3(log: ReplayLog) -> [int] = encode_replay_with_header(log, [90, 69, 68, 82, 76, 79, 71, 51], true);
+
+/// Serializes [log] using `ZEDRLOG3` when V3 events are present, else `ZEDRLOG2` (`ReplayLog::encode`).
+///
+/// ## Params
+/// - [log]: Recorded [ReplayLog].
+///
+/// ## Returns
+/// Encoded `ZEDRLOG2` or `ZEDRLOG3` byte array.
+encode_replay_log(log: ReplayLog) -> [int] = if replay_log_requires_v3(log) { encode_v3(log) } else {
+  encode_replay_with_header(log, [90, 69, 68, 82, 76, 79, 71, 50], false)
+};
+
+/// Verifies the `ZEDRLOG3` magic header and trailing 64-bit integrity checksum of [raw].
+///
+/// ## Params
+/// - [raw]: Encoded `ZEDRLOG3` byte array.
+///
+/// ## Returns
+/// `true` iff header matches `ZEDRLOG3` and the checksum matches bit-for-bit.
+verify_v3_frame(raw: [int]) -> bool {
+  if raw.len < 25 { false } else {
+    magic = [90, 69, 68, 82, 76, 79, 71, 51];
+    hdr_ok = loop i {
+      initial .ok = true;
+      while i < 8 && ok;
+      ok' = (raw[i] else #outOfBounds -> -1) == (magic[i] else #outOfBounds -> -2);
+    }.ok;
+    if !hdr_ok { false } else {
+      body_len = raw.len - 8;
+      prefix = raw.slice(0, body_len);
+      stored = loop i {
+        initial .acc = 0;
+        while i < 8;
+        b = bitAnd(raw[body_len + i] else #outOfBounds -> 0, 0xFF);
+        acc' = bitOr(acc, shl(b, i * 8));
+      }.acc;
+      stored == zedrlog3_checksum(prefix)
+    }
+  }
+}

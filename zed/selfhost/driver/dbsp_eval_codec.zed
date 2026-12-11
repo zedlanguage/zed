@@ -1,0 +1,205 @@
+//! Iterative depth-bounded kernel `ValId` <-> `DbspVal` codec for `dbsp_eval`.
+//!
+//! Mirrors: crates/zed-driver/src/dbsp_eval.rs (`read_dbsp_val`, `write_dbsp_val`, `DbspVal`).
+
+import kernel.value_types.{ValArena, ValId, val_bool, val_get, val_i64, val_tuple, val_unit};
+
+import num.int.{int_as_small};
+
+/// Pure carrier tree mirroring `zed_rt::abi_dbsp_word::DbspVal`.
+///
+/// ## Variants
+/// - `#dbUnit`: Unit sentinel `()`.
+/// - `#dbBool`: Boolean scalar.
+/// - `#dbInt`: Signed 64-bit integer scalar.
+/// - `#dbTuple`: Fixed-arity tuple payload.
+/// - `#dbList`: Sequence payload.
+type DbspVal = #dbUnit | #dbBool(bool) | #dbInt(int) | #dbTuple([DbspVal]) | #dbList([DbspVal]);
+
+/// Deterministic failure category mirroring `zed_rt::abi_dbsp_word::DbspFail`.
+///
+/// ## Variants
+/// - `#dbInvalid`: Malformed input or invalid operator parameters (`#invalid`).
+/// - `#dbOverflow`: Checked 64-bit weight or arithmetic overflow (`#outOfBounds` in kernel adapter).
+/// - `#dbFuelExhausted`: Explicit step budget exhausted (`#boundary`).
+type DbspFail = #dbInvalid | #dbOverflow | #dbFuelExhausted;
+
+/// Iterative stack frame for [read_dbsp_val].
+local type ReadFrame = #rfEnter(ValId, int) | #rfFinish(int);
+
+/// Iterative stack frame for [write_dbsp_val].
+local type WriteFrame = #wfEnter(DbspVal) | #wfFinish(int);
+
+/// Pops [count] elements from the top of [vals] in original order.
+local pop_dbsp_vals(vals: [DbspVal], count: int) -> ([DbspVal], [DbspVal]) {
+  start = if vals.len > count then vals.len - count else 0;
+  items = loop {
+    initial i = start;
+    initial .out: [DbspVal] = [];
+    while i < vals.len;
+    out' = match vals[i] { #outOfBounds -> out, v -> out.push(v) };
+    i' = i + 1;
+  }.out;
+  rem = loop i {
+    initial .out: [DbspVal] = [];
+    while i < start;
+    out' = match vals[i] { #outOfBounds -> out, v -> out.push(v) };
+  }.out;
+  (rem, items)
+}
+
+/// Converts a kernel `ValId` into [DbspVal] iteratively with depth cap `<= 5` (`dbsp_eval::read`).
+///
+/// ## Params
+/// - [va]: Source `ValArena`.
+/// - [root]: Root `ValId`.
+///
+/// ## Returns
+/// `#some(DbspVal)` or `#none` on unsupported tag, depth `> 5`, or out-of-range integer.
+read_dbsp_val(va: ValArena, root: ValId) -> #some(DbspVal) | #none {
+  empty_f: [ReadFrame] = [];
+  st = loop {
+    initial stk: [ReadFrame] = [#rfEnter(root, 0)];
+    initial .vals: [DbspVal] = [];
+    initial .ok = true;
+    while stk.len > 0 && ok;
+    (rest, frame) = stk.pop() else #empty -> (empty_f, #rfFinish(0));
+    match frame {
+      #rfEnter(vid, depth) -> if depth > 5 {
+        ok' = false;
+        stk' = [];
+      } else {
+        match val_get(va, vid) {
+          #unit -> {
+            vals' = vals.push(#dbUnit);
+            stk' = rest;
+          },
+          #bool(b) -> {
+            vals' = vals.push(#dbBool(b));
+            stk' = rest;
+          },
+          #int(n) -> match int_as_small(n) {
+            #none -> {
+              ok' = false;
+              stk' = [];
+            },
+            i -> {
+              vals' = vals.push(#dbInt(i));
+              stk' = rest;
+            },
+          },
+          #tuple(xs) -> {
+            s1 = rest.push(#rfFinish(xs.len));
+            stk' = loop {
+              initial i = xs.len - 1;
+              initial .acc = s1;
+              while i >= 0;
+              acc' = match xs[i] { #outOfBounds -> acc, x -> acc.push(#rfEnter(x, depth + 1)) };
+              i' = i - 1;
+            }.acc;
+          },
+          _ -> {
+            ok' = false;
+            stk' = [];
+          },
+        };
+      },
+      #rfFinish(count) -> {
+        (rem, items) = pop_dbsp_vals(vals, count);
+        vals' = rem.push(#dbTuple(items));
+        stk' = rest;
+      },
+    };
+  };
+  if !st.ok || st.vals.len == 0 { #none } else {
+    match st.vals[st.vals.len - 1] { #outOfBounds -> #none, v -> #some(v) }
+  }
+}
+
+/// Pops [count] `ValId`s from the top of [vals] preserving order.
+local pop_val_ids(vals: [ValId], count: int) -> ([ValId], [ValId]) {
+  start = if vals.len > count then vals.len - count else 0;
+  items = loop {
+    initial i = start;
+    initial .out: [ValId] = [];
+    while i < vals.len;
+    out' = match vals[i] { #outOfBounds -> out, v -> out.push(v) };
+    i' = i + 1;
+  }.out;
+  rem = loop i {
+    initial .out: [ValId] = [];
+    while i < start;
+    out' = match vals[i] { #outOfBounds -> out, v -> out.push(v) };
+  }.out;
+  (rem, items)
+}
+
+/// Materializes a [DbspVal] into [va] iteratively (`dbsp_eval::write`).
+///
+/// ## Params
+/// - [va]: Target `ValArena`.
+/// - [root]: [DbspVal] to encode.
+///
+/// ## Returns
+/// Pair `(updated_arena, root_val_id)`.
+write_dbsp_val(va: ValArena, root: DbspVal) -> (ValArena, ValId) {
+  empty_f: [WriteFrame] = [];
+  st = loop {
+    initial .arena = va;
+    initial stk: [WriteFrame] = [#wfEnter(root)];
+    initial .out: [ValId] = [];
+    while stk.len > 0;
+    (rest, frame) = stk.pop() else #empty -> (empty_f, #wfFinish(0));
+    match frame {
+      #wfEnter(v) -> match v {
+        #dbUnit -> {
+          (a1, id) = val_unit(arena);
+          arena' = a1;
+          out' = out.push(id);
+          stk' = rest;
+        },
+        #dbBool(b) -> {
+          (a1, id) = val_bool(arena, b);
+          arena' = a1;
+          out' = out.push(id);
+          stk' = rest;
+        },
+        #dbInt(n) -> {
+          (a1, id) = val_i64(arena, n);
+          arena' = a1;
+          out' = out.push(id);
+          stk' = rest;
+        },
+        #dbTuple(xs) -> {
+          s1 = rest.push(#wfFinish(xs.len));
+          stk' = loop {
+            initial i = xs.len - 1;
+            initial .acc = s1;
+            while i >= 0;
+            acc' = match xs[i] { #outOfBounds -> acc, item -> acc.push(#wfEnter(item)) };
+            i' = i - 1;
+          }.acc;
+        },
+        #dbList(xs) -> {
+          s1 = rest.push(#wfFinish(xs.len));
+          stk' = loop {
+            initial i = xs.len - 1;
+            initial .acc = s1;
+            while i >= 0;
+            acc' = match xs[i] { #outOfBounds -> acc, item -> acc.push(#wfEnter(item)) };
+            i' = i - 1;
+          }.acc;
+        },
+      },
+      #wfFinish(count) -> {
+        (rem, items) = pop_val_ids(out, count);
+        (a1, tid) = val_tuple(arena, items);
+        arena' = a1;
+        out' = rem.push(tid);
+        stk' = rest;
+      },
+    };
+  };
+  last = st.out[st.out.len - 1] else #outOfBounds -> ValId(raw: 0);
+  (st.arena, last)
+}

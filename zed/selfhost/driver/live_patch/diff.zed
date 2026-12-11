@@ -75,6 +75,20 @@ local set_insert_all(target: Set(int), items: [int]) -> Set(int) = loop i {
   s' = s.insert(get_int(items, i, 0));
 }.s;
 
+/// Appends all slot IDs from [src] onto [dst] in amortized `O(src.len)` time.
+///
+/// ## Params
+/// - [dst]: Destination slot array.
+/// - [src]: Slot IDs to append.
+///
+/// ## Returns
+/// Extended slot array.
+local push_all_slots(dst: [FnSlotId], src: [FnSlotId]) -> [FnSlotId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(get_int(src, i, -1));
+}.out;
+
 /// Validated pre-edit record pairing [slot], prior hashes, and replacement [spec].
 local struct ValidatedEdit { slot: FnSlotId, old_sig: Digest, old_alpha: Digest, spec: FnPatchSpec }
 
@@ -179,7 +193,7 @@ local propagate_interface_cone(
                   invalidated_specializations = set_insert_all(cur_plan.invalidated_specializations, specs),
                   invalidated_retained_ports = set_insert_all(cur_plan.invalidated_retained_ports, ports),
                 };
-                (t2, p2, queue.concat(next_callers), err)
+                (t2, p2, push_all_slots(queue, next_callers), err)
               },
             }
           }
@@ -241,7 +255,7 @@ apply_reactive_specs(
               checkpoint = #interfaceDirtyCone,
               interface_dirty_cone = base_plan.interface_dirty_cone.push(ve.slot),
             };
-            (t2, p2, seeds.concat(callers))
+            (t2, p2, push_all_slots(seeds, callers))
           }
         },
       };

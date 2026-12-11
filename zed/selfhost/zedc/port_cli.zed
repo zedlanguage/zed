@@ -1,0 +1,117 @@
+//! CLI capability policy facade, `ZEDRLOG3` (`encode_v3`) delegation, and scaling-harness wrappers for
+//! `zedc`.
+//!
+//! Mirrors: crates/zedc/src/port_cli.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.ids.{DeclId};
+
+import zedc.cover_and_ports.{audit_zir_ports};
+
+import zedc.doc_commands.{collect_public_doc_items, has_doc_hidden};
+
+import zedc.lsp_reflow.{reflow_comment_for_lsp};
+
+import zedc.merge_driver.{merge_three_way_sources};
+
+import zedc.port_cli_log as log_mod;
+
+import zedc.port_cli_log.{ReplayLog, RunPortArgs};
+
+import zir.ir.{ZirModule};
+
+/// Returns default empty `RunPortArgs` (`port_cli::RunPortArgs::default`).
+///
+/// ## Returns
+/// Default `RunPortArgs`.
+run_port_args_default() -> RunPortArgs = log_mod.run_port_args_default();
+
+/// Serializes [log] unconditionally into a lossless `ZEDRLOG3` frame (`ReplayLog::encode_v3`).
+///
+/// ## Params
+/// - [log]: Recorded `ReplayLog`.
+///
+/// ## Returns
+/// Encoded `ZEDRLOG3` byte array (`0..=255`).
+encode_v3(log: ReplayLog) -> [int] = log_mod.encode_v3(log);
+
+/// Verifies the `ZEDRLOG3` magic header and trailing 64-bit integrity checksum of [raw].
+///
+/// ## Params
+/// - [raw]: Encoded `ZEDRLOG3` byte array.
+///
+/// ## Returns
+/// `true` iff header matches `ZEDRLOG3` and the checksum matches bit-for-bit.
+verify_v3_frame(raw: [int]) -> bool = log_mod.verify_v3_frame(raw);
+
+/// Scaling-harness entrypoint for `zedc doc` `@docHidden` check (`O(1)`).
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [id]: Declaration `DeclId`.
+/// - [it]: Symbol `StringInterner`.
+///
+/// ## Returns
+/// `true` iff `@docHidden` annotates [id].
+bench_a9_has_doc_hidden(ast: AstArena, id: DeclId, it: StringInterner) -> bool = has_doc_hidden(ast, id, it);
+
+/// Scaling-harness entrypoint for `zedc ports` `O(|V| + |E|)` call-graph BFS.
+///
+/// ## Params
+/// - [m]: Elaborated `ZirModule`.
+/// - [it]: Symbol `StringInterner`.
+///
+/// ## Returns
+/// Count of audited port entries.
+bench_a9_audit_zir_ports(m: ZirModule, it: StringInterner) -> int = audit_zir_ports(m, it).len;
+
+/// Scaling-harness entrypoint for `zedc doc` public declaration + doc-comment indexing.
+///
+/// ## Params
+/// - [unit_name]: Unit label.
+/// - [source]: Input `.zed` source.
+/// - [mode]: Active `SyntaxMode`.
+///
+/// ## Returns
+/// Count of extracted public doc items.
+bench_a9_collect_public_doc_items(
+  unit_name: Utf8String,
+  source: Utf8String,
+  mode: SyntaxMode,
+) -> int = collect_public_doc_items(unit_name, source, mode, false).len;
+
+/// Scaling-harness entrypoint for `zedc merge-driver` 3-way structural merge.
+///
+/// ## Params
+/// - [base]: Ancestor `.zed` source.
+/// - [ours]: Current branch source.
+/// - [theirs]: Incoming branch source.
+/// - [mode]: Active `SyntaxMode`.
+///
+/// ## Returns
+/// Merged declaration count, or `0` on parse error.
+bench_a9_merge_three_way(base: Utf8String, ours: Utf8String, theirs: Utf8String, mode: SyntaxMode) -> int {
+  match merge_three_way_sources(base, ours, theirs, mode) { #ok(res) -> res.merged_decls, #err(_) -> 0 }
+}
+
+/// Scaling-harness entrypoint for zero-allocation non-comment LSP reflow rejection (`O(1)`).
+///
+/// ## Params
+/// - [source]: Document text.
+/// - [line]: Zero-based cursor line.
+/// - [utf16_char]: Zero-based UTF-16 cursor character offset.
+/// - [max_width]: Column cap.
+///
+/// ## Returns
+/// `true` iff a comment reflow edit was produced.
+bench_lsp_non_comment_reflow_check(
+  source: Utf8String,
+  line: int,
+  utf16_char: int,
+  max_width: int,
+) -> bool = match reflow_comment_for_lsp(source, line, utf16_char, max_width) { #none -> false, _ -> true };

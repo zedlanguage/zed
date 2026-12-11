@@ -76,7 +76,7 @@ local hash_edge_sig(
   },
 };
 
-/// Iteratively hashes a [ZirType] tree matching `hash_zir_type_iter` byte-for-byte.
+/// Iteratively hashes a `ZirType` tree matching `hash_zir_type_iter` byte-for-byte.
 local hash_zir_type_iter(h0: FramedHasher, root: ZirType, interner: StringInterner) -> FramedHasher {
   loop {
     initial .h = h0;
@@ -159,7 +159,7 @@ local push_tys_rev(stk: [ZirType], xs: [ZirType]) -> [ZirType] = loop {
   i' = i - 1;
 }.s;
 
-/// Maps [ZirType] to its exact Rust `zir_type_discriminant` tag (`0..=18`).
+/// Maps `ZirType` to its exact Rust `zir_type_discriminant` tag (`0..=18`).
 local zir_type_discriminant(ty: ZirType) -> int = match ty {
   #unknown -> 0,
   #unit -> 1,

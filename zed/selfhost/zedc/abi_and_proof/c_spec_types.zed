@@ -1,0 +1,488 @@
+//! AST surface-type lowering and annotation argument extraction for `zedc.abi_and_proof.c_spec`.
+//!
+//! Mirrors: crates/zedc/src/abi_and_proof/c_spec_types.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, interner_resolve, interner_resolve_or_empty};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, TypeId};
+
+import syntax.ast.side.{arena_array_type_dims};
+
+import syntax.format.text_util.{join_balanced};
+
+import syntax.lexer.scanner.{bytes_text};
+
+import zedc.abi_and_proof.c_export.{
+  CFieldDef,
+  CTypeArena,
+  LayoutAttr,
+  c_arena_array,
+  c_arena_get,
+  c_arena_prim,
+  c_arena_ptr,
+  c_arena_struct,
+};
+
+import zedc.core.text.{parse_uint_dec};
+
+/// Mutable-by-value state threaded across strict surface-to-C ABI lowering.
+///
+/// Mirrors `LowerSpecCtx`.
+///
+/// ## Fields
+/// - [arena]: Lowered [CTypeArena].
+/// - [prefix]: C symbol/type prefix.
+/// - [structs]: Map from struct name to lowered type handle.
+/// - [str_struct_tid]: Cached `<prefix>_str` slice struct handle when emitted.
+struct LowerSpecCtx {
+  arena: CTypeArena,
+  prefix: Utf8String,
+  structs: Map(Utf8String, int),
+  str_struct_tid: int | #none,
+}
+
+/// Creates a fresh [LowerSpecCtx] initialized with [arena] and [prefix].
+///
+/// ## Params
+/// - [arena]: Initial [CTypeArena].
+/// - [prefix]: C symbol/type prefix.
+///
+/// ## Returns
+/// Initialized [LowerSpecCtx].
+lower_spec_ctx_new(arena: CTypeArena, prefix: Utf8String) -> LowerSpecCtx {
+  LowerSpecCtx(arena:, prefix:, structs: Map(), str_struct_tid: #none)
+}
+
+/// Ensures the `<prefix>_str` (`{ size_t len; const uint8_t* ptr; }`) struct exists in [ctx].
+///
+/// Mirrors `LowerSpecCtx::ensure_str_struct`.
+///
+/// ## Params
+/// - [ctx]: Active lowering context.
+///
+/// ## Returns
+/// `(updated_ctx, str_struct_tid)`.
+ensure_str_struct(ctx: LowerSpecCtx) -> (LowerSpecCtx, int) = match ctx.str_struct_tid {
+  #none -> {
+    (a1, len_ty) = c_arena_prim(ctx.arena, #cSizeT);
+    (a2, u8_ty) = c_arena_prim(a1, #cU8);
+    (a3, ptr_ty) = c_arena_ptr(a2, u8_ty, true, true);
+    fields = [CFieldDef(name: "len", ty: len_ty), CFieldDef(name: "ptr", ty: ptr_ty)];
+    (a4, tid) = c_arena_struct(a3, ctx.prefix ++ "_str", fields, LayoutAttr());
+    (ctx with { arena = a4, str_struct_tid = tid }, tid)
+  },
+  tid -> (ctx, tid),
+};
+
+/// Unwraps all outer `#annotated` layers on [id], collecting annotations in outer-to-inner order.
+///
+/// Mirrors `unwrap_decl_annots`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [id]: Outer declaration handle.
+///
+/// ## Returns
+/// `(annots, inner_decl_id)`.
+unwrap_decl_annots(ast: AstArena, id: DeclId) -> ([Annot], DeclId) {
+  st = loop {
+    initial .cur = id;
+    initial .annots: [Annot] = [];
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(ad) -> {
+        annots' = loop k {
+          initial .acc = annots;
+          while k < ad.annots.len;
+          acc' = match ad.annots[k] { #outOfBounds -> acc, a -> acc.push(a) };
+        }.acc;
+        cur' = ad.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (st.annots, st.cur)
+}
+
+/// Removes ASCII underscore digit separators from integer literal text [s].
+///
+/// ## Params
+/// - [s]: Raw integer literal text.
+///
+/// ## Returns
+/// Text with `_` separators removed.
+strip_underscores(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    acc' = if b == 95 then acc else acc.push(from_codepoint(b));
+  }.acc;
+  join_balanced(parts)
+}
+
+/// Strips leading and trailing `"` quote bytes from [s].
+local trim_quotes(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  lo = loop {
+    initial .p = 0;
+    while p < bs.len && (bs[p] else #outOfBounds -> 0) == 34;
+    p' = p + 1;
+  }.p;
+  hi = loop {
+    initial .q = bs.len;
+    while q > lo && (bs[q - 1] else #outOfBounds -> 0) == 34;
+    q' = q - 1;
+  }.q;
+  if lo == 0 && hi == bs.len then s else bytes_text(bs, lo, hi)
+}
+
+/// Pending wrapper peeled while lowering a surface type iteratively.
+local type CWrap = #wPtr | #wArray(int) | #wNullablePtr;
+
+/// Lowers a single named scalar, struct, or arena-lent `Utf8String` type into [ctx].
+local lower_named_c_type(ctx: LowerSpecCtx, name: Utf8String, allow_arena: bool) -> #ok((LowerSpecCtx, int))
+  | #err(Utf8String) = match ctx.structs.get(name) {
+  #notFound -> if name == "Utf8String" && allow_arena { #ok(ensure_str_struct(ctx)) } else if name == "int" {
+    #err("unbounded `int` has no fixed C ABI width; use `i32`/`i64`/`u32`/`u64`")
+  } else {
+    prim_opt = match name {
+      "bool" -> #cBool,
+      "i8" -> #cI8,
+      "u8" -> #cU8,
+      "i16" -> #cI16,
+      "u16" -> #cU16,
+      "i32" -> #cI32,
+      "Fd" -> #cI32,
+      "u32" -> #cU32,
+      "i64" -> #cI64,
+      "u64" -> #cU64,
+      "isize" -> #cSSizeT,
+      "usize" -> #cSizeT,
+      "f32" -> #cF32,
+      "f64" -> #cF64,
+      "Unit" -> #cVoid,
+      _ -> #none,
+    };
+    match prim_opt {
+      #none -> #err("type `" ++ name ++ "` is not a valid C ABI type"),
+      p -> {
+        (a1, tid) = c_arena_prim(ctx.arena, p);
+        #ok((ctx with { arena = a1 }, tid))
+      },
+    }
+  },
+  sid -> #ok((ctx, sid)),
+};
+
+/// Flattens a `#or` union into either `#none` (pure atom enum -> `i32`) or `#some(inner)` (nullable pointer).
+local peel_or_to_c(ast: AstArena, arms: [TypeId], it: StringInterner) -> #ok(#none | #some(TypeId))
+  | #err(Utf8String) {
+  init_stk = loop {
+    initial i = arms.len - 1;
+    initial .acc: [TypeId] = [];
+    while i >= 0;
+    acc' = acc.push(arms[i] else #outOfBounds -> -1);
+    i' = i - 1;
+  }.acc;
+  st = loop {
+    initial stk = init_stk;
+    initial .non_atoms: [TypeId] = [];
+    initial .atoms: [Utf8String] = [];
+    while stk.len > 0;
+    empty_stk: [TypeId] = [];
+    (stk', non_atoms', atoms') = match stk.pop() {
+      #empty -> (empty_stk, non_atoms, atoms),
+      (rest, a) -> match arena_ty(ast, a) {
+        #or(nested) -> {
+          pushed = loop {
+            initial j = nested.len - 1;
+            initial .s = rest;
+            while j >= 0;
+            s' = s.push(nested[j] else #outOfBounds -> -1);
+            j' = j - 1;
+          }.s;
+          (pushed, non_atoms, atoms)
+        },
+        #atom(sym) -> (rest, non_atoms, atoms.push(interner_resolve_or_empty(it, sym))),
+        _ -> (rest, non_atoms.push(a), atoms),
+      },
+    };
+  };
+  if st.non_atoms.len == 0 { #ok(#none) } else if st.non_atoms.len == 1
+    && st.atoms.len == 1
+    && (st.atoms[0] else #outOfBounds -> "") == "none" {
+    #ok(#some(st.non_atoms[0] else #outOfBounds -> -1))
+  } else { #err("untagged union has no unambiguous raw C11 ABI layout") }
+}
+
+/// Re-wraps lowered inner type [cty_in] with peeled [wrappers] in inner-to-outer order.
+local apply_c_wrappers(ctx_in: LowerSpecCtx, cty_in: int, wrappers: [CWrap]) -> #ok((LowerSpecCtx, int))
+  | #err(Utf8String) {
+  st = loop {
+    initial .ctx = ctx_in;
+    initial .cty = cty_in;
+    initial idx = wrappers.len - 1;
+    initial .err: Utf8String | #none = #none;
+    while idx >= 0 && match err { #none -> true, _ -> false };
+    (ctx', cty', err') = match wrappers[idx] {
+      #outOfBounds -> (ctx, cty, err),
+      #wPtr -> {
+        (a1, nt) = c_arena_ptr(ctx.arena, cty, false, false);
+        (ctx with { arena = a1 }, nt, err)
+      },
+      #wArray(len) -> {
+        (a1, nt) = c_arena_array(ctx.arena, cty, len);
+        (ctx with { arena = a1 }, nt, err)
+      },
+      #wNullablePtr -> match c_arena_get(ctx.arena, cty) {
+        #cPtr(pointee, is_const, _) -> {
+          (a1, nt) = c_arena_ptr(ctx.arena, pointee, is_const, true);
+          (ctx with { arena = a1 }, nt, err)
+        },
+        _ -> (ctx, cty, "untagged union has no unambiguous raw C11 ABI layout"),
+      },
+    };
+    idx' = idx - 1;
+  };
+  match st.err { #none -> #ok((st.ctx, st.cty)), e -> #err(e) }
+}
+
+/// One step of peeling a surface type wrapper or resolving the leaf C type.
+local type PeelStep = #stepWrap(CWrap, TypeId) | #stepLeaf(LowerSpecCtx, int);
+
+/// Inspects surface type [cur] for one peel step.
+local step_peel_surface_ty(
+  ctx: LowerSpecCtx,
+  ast: AstArena,
+  cur: TypeId,
+  it: StringInterner,
+  arena_ok: bool,
+) -> #ok(PeelStep) | #err(Utf8String) = match arena_ty(ast, cur) {
+  #name(path) -> {
+    nm = if path.len == 0 { "" } else {
+      match path[path.len - 1] { #outOfBounds -> "", s -> interner_resolve_or_empty(it, s) }
+    };
+    match lower_named_c_type(ctx, nm, arena_ok) {
+      #err(e) -> #err(e),
+      #ok(pair) -> {
+        (c2, tid) = pair;
+        #ok(#stepLeaf(c2, tid))
+      },
+    }
+  },
+  #apply(ta) -> {
+    head = if ta.path.len == 0 { "" } else {
+      match ta.path[ta.path.len - 1] { #outOfBounds -> "", s -> interner_resolve_or_empty(it, s) }
+    };
+    if head == "Ptr" && ta.args.len == 1 {
+      match ta.args[0] {
+        #outOfBounds -> #err("generic type `" ++ head ++ "(...)` is not a valid C ABI type"),
+        a0 -> #ok(#stepWrap(#wPtr, a0.ty)),
+      }
+    } else { #err("generic type `" ++ head ++ "(...)` is not a valid C ABI type") }
+  },
+  #array(elem) -> match extract_fixed_array_len(ast, cur, it) {
+    #none -> #err("dynamic `[T]` array requires constant length `[T; N]` for raw C ABI"),
+    len -> #ok(#stepWrap(#wArray(len), elem)),
+  },
+  #tuple(items) -> if items.len == 0 {
+    (a1, tid) = c_arena_prim(ctx.arena, #cVoid);
+    #ok(#stepLeaf(ctx with { arena = a1 }, tid))
+  } else { #err("surface type is not C ABI representable") },
+  #or(arms) -> match peel_or_to_c(ast, arms, it) {
+    #err(e) -> #err(e),
+    #ok(#some(inner)) -> #ok(#stepWrap(#wNullablePtr, inner)),
+    #ok(#none) -> {
+      (a1, tid) = c_arena_prim(ctx.arena, #cI32);
+      #ok(#stepLeaf(ctx with { arena = a1 }, tid))
+    },
+  },
+  _ -> #err("surface type is not C ABI representable"),
+};
+
+/// Strictly lowers surface type [root] into [ctx_in], failing closed on non-C-ABI types.
+///
+/// Mirrors `lower_surface_to_c_checked`.
+///
+/// ## Params
+/// - [ctx_in]: Active [LowerSpecCtx].
+/// - [ast]: Parsed `AstArena`.
+/// - [root]: Surface `TypeId`.
+/// - [it]: Symbol interner.
+/// - [allow_arena]: Allow `Utf8String` lowering to `<prefix>_str`.
+///
+/// ## Returns
+/// `#ok((updated_ctx, c_type_id))` or `#err(reason)`.
+lower_surface_to_c_checked(
+  ctx_in: LowerSpecCtx,
+  ast: AstArena,
+  root: TypeId,
+  it: StringInterner,
+  allow_arena: bool,
+) -> #ok((LowerSpecCtx, int)) | #err(Utf8String) {
+  st = loop {
+    initial .ctx = ctx_in;
+    initial cur = root;
+    initial arena_ok = allow_arena;
+    initial .wrappers: [CWrap] = [];
+    initial .base_tid = -1;
+    initial done = false;
+    initial .err: Utf8String | #none = #none;
+    while !done && match err { #none -> true, _ -> false };
+    match step_peel_surface_ty(ctx, ast, cur, it, arena_ok) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(#stepWrap(w, nxt)) -> {
+        wrappers' = wrappers.push(w);
+        cur' = nxt;
+        arena_ok' = false;
+      },
+      #ok(#stepLeaf(c2, tid)) -> {
+        ctx' = c2;
+        base_tid' = tid;
+        done' = true;
+      },
+    };
+  };
+  match st.err { #none -> apply_c_wrappers(st.ctx, st.base_tid, st.wrappers), e -> #err(e) }
+}
+
+/// Extracts the positive constant extent `N` from a 1-D fixed-shape array type `[T; N]`.
+///
+/// Mirrors `extract_fixed_array_len`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [tid]: Array `TypeId`.
+/// - [it]: Symbol interner.
+///
+/// ## Returns
+/// Positive length `N`, or `#none`.
+extract_fixed_array_len(ast: AstArena, tid: TypeId, it: StringInterner) -> int | #none {
+  match arena_array_type_dims(ast, tid) {
+    #none -> #none,
+    dims -> if dims.len != 1 { #none } else {
+      match dims[0] {
+        #outOfBounds -> #none,
+        d0 -> match d0.extent {
+          #none -> #none,
+          ext -> match arena_expr(ast, ext) {
+            #int(sym) -> match interner_resolve(it, sym) {
+              #none -> #none,
+              txt -> match parse_uint_dec(strip_underscores(txt)) {
+                #none -> #none,
+                len -> if len > 0 then len else #none,
+              },
+            },
+            _ -> #none,
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Extracts a positional string literal argument at index [idx] from annotation [args].
+///
+/// Mirrors `extract_str_arg`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [args]: Annotation call arguments.
+/// - [idx]: Positional index.
+/// - [it]: Symbol interner.
+///
+/// ## Returns
+/// Unquoted string argument, or `#none`.
+extract_str_arg(ast: AstArena, args: [CallArg], idx: int, it: StringInterner) -> Utf8String | #none {
+  match args[idx] {
+    #outOfBounds -> #none,
+    a -> match a.value {
+      #none -> #none,
+      eid -> match arena_expr(ast, eid) {
+        #string(sym) -> match interner_resolve(it, sym) { #none -> #none, txt -> trim_quotes(txt) },
+        _ -> #none,
+      },
+    },
+  }
+}
+
+/// Extracts a named string literal argument `key: "..."` from annotation [args].
+///
+/// Mirrors `extract_str_named`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [args]: Annotation call arguments.
+/// - [key]: Target argument label.
+/// - [it]: Symbol interner.
+///
+/// ## Returns
+/// Unquoted string argument, or `#none`.
+extract_str_named(ast: AstArena, args: [CallArg], key: Utf8String, it: StringInterner) -> Utf8String | #none {
+  loop i {
+    initial .hit: Utf8String | #none = #none;
+    while i < args.len && match hit { #none -> true, _ -> false };
+    hit' = match args[i] {
+      #outOfBounds -> hit,
+      arg -> match arg.label {
+        #none -> hit,
+        lbl -> match interner_resolve(it, lbl) {
+          #none -> hit,
+          nm -> if nm != key { hit } else {
+            match arg.value {
+              #none -> hit,
+              eid -> match arena_expr(ast, eid) {
+                #string(sym) -> match interner_resolve(it, sym) { #none -> hit, txt -> trim_quotes(txt) },
+                _ -> hit,
+              },
+            }
+          },
+        },
+      },
+    };
+  }.hit
+}
+
+/// Extracts a named boolean literal argument `key: true|false` from annotation [args].
+///
+/// Mirrors `extract_bool_named`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [args]: Annotation call arguments.
+/// - [key]: Target argument label.
+/// - [it]: Symbol interner.
+///
+/// ## Returns
+/// Boolean value, or `#none`.
+extract_bool_named(ast: AstArena, args: [CallArg], key: Utf8String, it: StringInterner) -> bool | #none {
+  loop i {
+    initial .hit: bool | #none = #none;
+    while i < args.len && match hit { #none -> true, _ -> false };
+    hit' = match args[i] {
+      #outOfBounds -> hit,
+      arg -> match arg.label {
+        #none -> hit,
+        lbl -> match interner_resolve(it, lbl) {
+          #none -> hit,
+          nm -> if nm != key { hit } else {
+            match arg.value { #none -> hit, eid -> match arena_expr(ast, eid) { #bool(b) -> b, _ -> hit } }
+          },
+        },
+      },
+    };
+  }.hit
+}

@@ -1,0 +1,311 @@
+//! Canonical `O(N log N)` sorting, grouping, and pure-only diamond validation helpers for `pin_ops_diamond`.
+//!
+//! Mirrors: crates/zed-driver/src/pin_ops_diamond.rs (`group_and_validate_diamond_deps` and canonical
+//! `ResolvedDiamondPin` sorting via direct run merges.
+
+import driver.pin_ops_diamond_model.{
+  DepPurity,
+  DiamondDepSpec,
+  DiamondPinError,
+  HashScopedPinKey,
+  ResolvedDiamondPin,
+  dep_purity_capability_labels,
+  dep_purity_is_pure,
+  dep_purity_merge,
+  digest_prefix8,
+  hash_scoped_pin_key_cmp,
+  sort_dedup_str_list,
+  sort_str_list,
+  validate_package_name,
+};
+
+import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
+
+/// Single grouped `(digest, purity)` version inside a logical package group.
+///
+/// ## Fields
+/// - [digest]: Distinct 256-bit package byte-tree digest.
+/// - [purity]: Merged [DepPurity] across all occurrences of `(package, digest)`.
+struct PkgVersion { digest: Digest, purity: DepPurity }
+
+/// Canonically grouped dependency package with strictly ascending deduplicated [PkgVersion] entries.
+///
+/// ## Fields
+/// - [package]: Validated logical dotted package name.
+/// - [versions]: Distinct digests sorted by `digest_cmp`.
+struct GroupedPkg { package: Utf8String, versions: [PkgVersion] }
+
+/// Compares two [DiamondDepSpec] values by `(package asc, digest_cmp asc)`.
+///
+/// ## Params
+/// - [a]: Left dependency spec.
+/// - [b]: Right dependency spec.
+///
+/// ## Returns
+/// `true` iff `a <= b`.
+local dep_spec_le(a: DiamondDepSpec, b: DiamondDepSpec) -> bool {
+  if a.package < b.package { true } else if a.package > b.package { false } else {
+    digest_cmp(a.digest, b.digest) <= 0
+  }
+}
+
+/// Merges two sorted runs `[lo..mid)` and `[mid..hi)` of [cur] directly into [acc].
+///
+/// ## Params
+/// - [cur]: Source [DiamondDepSpec] array.
+/// - [lo]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [hi]: End of right run.
+/// - [acc]: Destination array appended in-place.
+///
+/// ## Returns
+/// Updated [acc].
+local merge_deps_into(
+  cur: [DiamondDepSpec],
+  lo: int,
+  mid: int,
+  hi: int,
+  acc: [DiamondDepSpec],
+) -> [DiamondDepSpec] {
+  d = DiamondDepSpec(package: "", digest: digest_zero(), purity: #pure);
+  loop {
+    initial l = lo;
+    initial r = mid;
+    initial .out = acc;
+    while l < mid || r < hi;
+    if r >= hi {
+      out' = out.push(cur[l] else #outOfBounds -> d);
+      l' = l + 1;
+    } else if l >= mid {
+      out' = out.push(cur[r] else #outOfBounds -> d);
+      r' = r + 1;
+    } else {
+      lv = cur[l] else #outOfBounds -> d;
+      rv = cur[r] else #outOfBounds -> d;
+      if dep_spec_le(lv, rv) {
+        out' = out.push(lv);
+        l' = l + 1;
+      } else {
+        out' = out.push(rv);
+        r' = r + 1;
+      };
+    };
+  }.out
+}
+
+/// Iterative bottom-up `O(n log n)` merge sort of [deps] by `(package asc, digest asc)`.
+///
+/// ## Params
+/// - [deps]: Unsorted dependency specifications.
+///
+/// ## Returns
+/// Sorted dependency specifications.
+local sort_dep_specs(deps: [DiamondDepSpec]) -> [DiamondDepSpec] {
+  n = deps.len;
+  if n <= 1 { deps } else {
+    loop {
+      initial .cur = deps;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .acc: [DiamondDepSpec] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        acc' = merge_deps_into(cur, lo, mid, hi, acc);
+        lo' = lo + width * 2;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Merges sorted runs `[lo..mid)` and `[mid..hi)` of [ResolvedDiamondPin] into [acc] by `scoped_key`.
+///
+/// ## Params
+/// - [cur]: Source array.
+/// - [lo]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [hi]: End of right run.
+/// - [acc]: Destination array appended in-place.
+///
+/// ## Returns
+/// Updated [acc].
+local merge_resolved_into(
+  cur: [ResolvedDiamondPin],
+  lo: int,
+  mid: int,
+  hi: int,
+  acc: [ResolvedDiamondPin],
+) -> [ResolvedDiamondPin] {
+  d = ResolvedDiamondPin(
+    scoped_key: HashScopedPinKey(package: "", hash8: ""),
+    digest: digest_zero(),
+    matched_lockfile_key: "",
+    is_coexisting_diamond: false,
+  );
+  loop {
+    initial l = lo;
+    initial r = mid;
+    initial .out = acc;
+    while l < mid || r < hi;
+    if r >= hi {
+      out' = out.push(cur[l] else #outOfBounds -> d);
+      l' = l + 1;
+    } else if l >= mid {
+      out' = out.push(cur[r] else #outOfBounds -> d);
+      r' = r + 1;
+    } else {
+      lv = cur[l] else #outOfBounds -> d;
+      rv = cur[r] else #outOfBounds -> d;
+      if hash_scoped_pin_key_cmp(lv.scoped_key, rv.scoped_key) <= 0 {
+        out' = out.push(lv);
+        l' = l + 1;
+      } else {
+        out' = out.push(rv);
+        r' = r + 1;
+      };
+    };
+  }.out
+}
+
+/// Iterative bottom-up `O(n log n)` merge sort of [xs] by `ResolvedDiamondPin.scoped_key`.
+///
+/// ## Params
+/// - [xs]: Unsorted resolved pins.
+///
+/// ## Returns
+/// Canonically sorted resolved pins.
+sort_resolved_pins(xs: [ResolvedDiamondPin]) -> [ResolvedDiamondPin] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .acc: [ResolvedDiamondPin] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        acc' = merge_resolved_into(cur, lo, mid, hi, acc);
+        lo' = lo + width * 2;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Appends every string in [src] onto [dst] in order element-by-element.
+///
+/// ## Params
+/// - [dst]: Destination array.
+/// - [src]: Source array.
+///
+/// ## Returns
+/// Extended array.
+local push_strs(dst: [Utf8String], src: [Utf8String]) -> [Utf8String] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> "");
+}.out;
+
+/// Groups [sorted] specs in one linear `O(N)` pass into canonical [GroupedPkg] entries with merged purities.
+///
+/// ## Params
+/// - [sorted]: Dependency specs sorted by `(package asc, digest asc)`.
+///
+/// ## Returns
+/// Canonically grouped packages and deduplicated versions.
+local group_sorted_deps(sorted: [DiamondDepSpec]) -> [GroupedPkg] {
+  d = DiamondDepSpec(package: "", digest: digest_zero(), purity: #pure);
+  loop {
+    initial pos = 0;
+    initial .groups: [GroupedPkg] = [];
+    while pos < sorted.len;
+    first = sorted[pos] else #outOfBounds -> d;
+    pkg = first.package;
+    inner = loop {
+      initial .j = pos;
+      initial .vers: [PkgVersion] = [];
+      while j < sorted.len && (sorted[j] else #outOfBounds -> d).package == pkg;
+      cur_d = (sorted[j] else #outOfBounds -> d).digest;
+      merged = loop {
+        initial .k = j;
+        initial .pur: DepPurity = #pure;
+        while k < sorted.len
+          && (sorted[k] else #outOfBounds -> d).package == pkg
+          && digest_eq((sorted[k] else #outOfBounds -> d).digest, cur_d);
+        pur' = dep_purity_merge(pur, (sorted[k] else #outOfBounds -> d).purity);
+        k' = k + 1;
+      };
+      vers' = vers.push(PkgVersion(digest: cur_d, purity: merged.pur));
+      j' = merged.k;
+    };
+    groups' = groups.push(GroupedPkg(package: pkg, versions: inner.vers));
+    pos' = inner.j;
+  }.groups
+}
+
+/// Validates that no multi-version package in [groups] requires ambient capabilities or C-FFI libraries.
+///
+/// ## Params
+/// - [groups]: Grouped dependency packages.
+///
+/// ## Returns
+/// `#ok([GroupedPkg])` or `#err(#ambientCapabilityDiamondConflict(...))`.
+local validate_diamond_purity(groups: [GroupedPkg]) -> #ok([GroupedPkg]) | #err(DiamondPinError) {
+  dg: GroupedPkg = GroupedPkg(package: "", versions: []);
+  dv = PkgVersion(digest: digest_zero(), purity: #pure);
+  err_opt = loop i {
+    initial .err: DiamondPinError | #none = #none;
+    while i < groups.len && err is #none;
+    g = groups[i] else #outOfBounds -> dg;
+    if g.versions.len >= 2 {
+      caps = loop j {
+        initial .acc: [Utf8String] = [];
+        while j < g.versions.len;
+        v = g.versions[j] else #outOfBounds -> dv;
+        acc' = if dep_purity_is_pure(v.purity) { acc } else {
+          push_strs(acc, dep_purity_capability_labels(v.purity))
+        };
+      }.acc;
+      if caps.len > 0 {
+        ver_keys = loop j {
+          initial .ks: [Utf8String] = [];
+          while j < g.versions.len;
+          v = g.versions[j] else #outOfBounds -> dv;
+          ks' = ks.push(g.package ++ "@" ++ digest_prefix8(v.digest));
+        }.ks;
+        err' = #ambientCapabilityDiamondConflict(
+          g.package,
+          sort_str_list(ver_keys),
+          sort_dedup_str_list(caps),
+        );
+      };
+    };
+  }.err;
+  match err_opt { #none -> #ok(groups), e -> #err(e) }
+}
+
+/// Validates package names, groups by `(package, digest)`, and enforces pure-only diamond coexistence.
+///
+/// ## Params
+/// - [deps]: Transitive dependency specs.
+///
+/// ## Returns
+/// `#ok([GroupedPkg])` or `#err(DiamondPinError)`.
+group_and_validate_diamond_deps(deps: [DiamondDepSpec]) -> #ok([GroupedPkg]) | #err(DiamondPinError) {
+  d = DiamondDepSpec(package: "", digest: digest_zero(), purity: #pure);
+  name_err = loop i {
+    initial .err: DiamondPinError | #none = #none;
+    while i < deps.len && err is #none;
+    dep = deps[i] else #outOfBounds -> d;
+    err' = match validate_package_name(dep.package, dep.package) { #ok -> err, #err(e) -> e };
+  }.err;
+  match name_err { #none -> validate_diamond_purity(group_sorted_deps(sort_dep_specs(deps))), e -> #err(e) }
+}

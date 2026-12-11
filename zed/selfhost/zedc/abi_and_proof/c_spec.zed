@@ -1,0 +1,474 @@
+//! Strict target- and standard-aware AST -> [ExportModuleSpec] lowering shared by `zedc abi dump` and
+//! `zedc build --c-library`.
+//!
+//! Mirrors: crates/zedc/src/abi_and_proof/c_spec.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.text_util.{str_trim};
+
+import intern.interner.{StringInterner, interner_new, interner_resolve, interner_resolve_or_empty};
+
+import span.types.{file_id_new};
+
+import syntax.ast.{AstArena, arena_decl, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, TypeId};
+
+import syntax.format.text_util.{str_starts_with};
+
+import syntax.parser.{parse_module_with_mode};
+
+import zedc.abi_and_proof.c_export.{
+  AbiStandard,
+  CAbiTarget,
+  CTypeArena,
+  ExportFnSpec,
+  ExportModuleSpec,
+  ExportParam,
+  ExportParamContract,
+  ExportReturnMode,
+  c_arena_prim,
+  c_type_arena_new,
+};
+
+import zedc.abi_and_proof.c_spec_structs.{lower_all_structs_topo};
+
+import zedc.abi_and_proof.c_spec_types.{
+  LowerSpecCtx,
+  extract_bool_named,
+  extract_fixed_array_len,
+  extract_str_arg,
+  extract_str_named,
+  lower_spec_ctx_new,
+  lower_surface_to_c_checked,
+  unwrap_decl_annots,
+};
+
+import zedc.commands.{zedc_version};
+
+import zedc.core.text.{str_to_ascii_lower};
+
+/// Returns the default pure compile-host [CAbiTarget] (`#sysvAmd64`).
+///
+/// Mirrors `host_c_abi_target`.
+///
+/// ## Returns
+/// Host [CAbiTarget].
+host_c_abi_target() -> CAbiTarget = #sysvAmd64;
+
+/// Parses a CLI `--target-abi` selector into [CAbiTarget].
+///
+/// Mirrors `parse_target_abi` 1-to-1.
+///
+/// ## Params
+/// - [raw]: Raw `--target-abi` argument string.
+///
+/// ## Returns
+/// `#ok(CAbiTarget)` or `#err(reason)`.
+parse_target_abi(raw: Utf8String) -> #ok(CAbiTarget) | #err(Utf8String) {
+  key = str_to_ascii_lower(str_trim(raw));
+  match key {
+    "sysv-amd64" -> #ok(#sysvAmd64),
+    "sysv" -> #ok(#sysvAmd64),
+    "x86_64" -> #ok(#sysvAmd64),
+    "aarch64-aapcs64" -> #ok(#aarch64Aapcs64),
+    "aarch64" -> #ok(#aarch64Aapcs64),
+    "arm64" -> #ok(#aarch64Aapcs64),
+    "win64" -> #ok(#win64),
+    "msvc" -> #ok(#win64),
+    "wasm32" -> #ok(#wasm32),
+    "wasm" -> #ok(#wasm32),
+    "rv32im" -> #ok(#rv32Im),
+    "riscv32" -> #ok(#rv32Im),
+    "cortex-m" -> #ok(#cortexM),
+    "cortexm" -> #ok(#cortexM),
+    other -> #err(
+      "unsupported `--target-abi` `"
+        ++ other
+        ++ "`; expected one of: sysv-amd64, aarch64-aapcs64, win64, wasm32, rv32im, cortex-m",
+    ),
+  }
+}
+
+/// Parses a CLI `--std` selector into [AbiStandard].
+///
+/// Mirrors `parse_abi_standard` 1-to-1.
+///
+/// ## Params
+/// - [raw]: Raw `--std` argument string.
+///
+/// ## Returns
+/// `#ok(AbiStandard)` or `#err(reason)`.
+parse_abi_standard(raw: Utf8String) -> #ok(AbiStandard) | #err(Utf8String) {
+  key = str_to_ascii_lower(str_trim(raw));
+  match key {
+    "c11" -> #ok(#c11),
+    "cpp11" -> #ok(#cpp11),
+    "c++11" -> #ok(#cpp11),
+    other -> #err("unsupported `--std` `" ++ other ++ "`; expected `c11` or `cpp11`"),
+  }
+}
+
+/// Finds the first `@export("c" | "dlpack", ...)` annotation attached to declaration [raw].
+local find_c_export_annot(ast: AstArena, raw: DeclId, it: StringInterner) -> Annot | #none {
+  (annots, _) = unwrap_decl_annots(ast, raw);
+  loop i {
+    initial .hit: Annot | #none = #none;
+    while i < annots.len && match hit { #none -> true, _ -> false };
+    hit' = match annots[i] {
+      #outOfBounds -> hit,
+      a -> match interner_resolve(it, a.name) {
+        #none -> hit,
+        nm -> if nm != "export" { hit } else {
+          match extract_str_arg(ast, a.args, 0, it) {
+            #none -> hit,
+            arg0 -> if arg0 == "c" || arg0 == "dlpack" then a else hit,
+          }
+        },
+      },
+    };
+  }.hit
+}
+
+/// Returns `true` iff [tid] names `Utf8String`.
+local is_utf8_name_ty(ast: AstArena, tid: TypeId, it: StringInterner) -> bool = match arena_ty(ast, tid) {
+  #name(path) -> if path.len == 0 { false } else {
+    match path[path.len - 1] {
+      #outOfBounds -> false,
+      s -> match interner_resolve(it, s) { #none -> false, nm -> nm == "Utf8String" },
+    }
+  },
+  _ -> false,
+};
+
+/// Returns `true` when [tid] requires contiguous DAG arena return marshalling under `arena: true`.
+local is_arena_heap_return(ast: AstArena, tid: TypeId, it: StringInterner) -> bool {
+  match arena_ty(ast, tid) {
+    #name(path) -> if path.len == 0 { false } else {
+      match path[path.len - 1] {
+        #outOfBounds -> false,
+        s -> match interner_resolve(it, s) { #none -> false, nm -> nm == "Utf8String" || nm == "Bytes" },
+      }
+    },
+    #array(_) -> match extract_fixed_array_len(ast, tid, it) { #none -> true, _ -> false },
+    #apply(ta) -> if ta.path.len == 0 { false } else {
+      match ta.path[ta.path.len - 1] {
+        #outOfBounds -> false,
+        s -> match interner_resolve(it, s) { #none -> false, nm -> nm == "Set" || nm == "Map" },
+      }
+    },
+    #tuple(xs) -> xs.len > 0,
+    #record(_) -> true,
+    _ -> false,
+  }
+}
+
+/// Returns `true` iff string [needle] already appears in [xs].
+local str_in_list(xs: [Utf8String], needle: Utf8String) -> bool {
+  loop i {
+    initial .found = false;
+    while i < xs.len && !found;
+    found' = (xs[i] else #outOfBounds -> "") == needle;
+  }.found
+}
+
+/// Lowers the return type of an exported function, handling `arena: true` failure-atom unions.
+local lower_export_return(
+  ctx: LowerSpecCtx,
+  ast: AstArena,
+  ret_tid: TypeId,
+  it: StringInterner,
+  is_arena: bool,
+  fname: Utf8String,
+) -> #ok((LowerSpecCtx, int, ExportReturnMode, [Utf8String])) | #err(Utf8String) {
+  if !is_arena {
+    match lower_surface_to_c_checked(ctx, ast, ret_tid, it, false) {
+      #err(e) -> #err(e),
+      #ok(pair) -> {
+        (c2, c_ty) = pair;
+        #ok((c2, c_ty, #directValue, []))
+      },
+    }
+  } else {
+    st = loop {
+      initial stk: [TypeId] = [ret_tid];
+      initial .atoms: [Utf8String] = [];
+      initial .payloads: [TypeId] = [];
+      while stk.len > 0;
+      empty_stk: [TypeId] = [];
+      (stk', atoms', payloads') = match stk.pop() {
+        #empty -> (empty_stk, atoms, payloads),
+        (rest, tid) -> match arena_ty(ast, tid) {
+          #or(arms) -> {
+            pushed = loop {
+              initial j = arms.len - 1;
+              initial .s = rest;
+              while j >= 0;
+              s' = s.push(arms[j] else #outOfBounds -> -1);
+              j' = j - 1;
+            }.s;
+            (pushed, atoms, payloads)
+          },
+          #atom(sym) -> {
+            aname = interner_resolve_or_empty(it, sym);
+            next_atoms = if str_in_list(atoms, aname) then atoms else atoms.push(aname);
+            (rest, next_atoms, payloads)
+          },
+          _ -> (rest, atoms, payloads.push(tid)),
+        },
+      };
+    };
+    if st.payloads.len > 1 {
+      #err("exported function `" ++ fname ++ "` returns an untagged multi-payload union")
+    } else if st.payloads.len == 1 {
+      payload = st.payloads[0] else #outOfBounds -> -1;
+      if is_arena_heap_return(ast, payload, it) {
+        (a1, vt) = c_arena_prim(ctx.arena, #cVoid);
+        #ok((ctx with { arena = a1 }, vt, #contiguousDagArena, st.atoms))
+      } else {
+        match lower_surface_to_c_checked(ctx, ast, payload, it, false) {
+          #err(e) -> #err(e),
+          #ok(pair) -> {
+            (c2, c_ty) = pair;
+            #ok((c2, c_ty, #directValue, st.atoms))
+          },
+        }
+      }
+    } else {
+      (a1, i32_t) = c_arena_prim(ctx.arena, #cI32);
+      #ok((ctx with { arena = a1 }, i32_t, #directValue, st.atoms))
+    }
+  }
+}
+
+/// Strictly lowers all parameters of exported function [fname].
+local lower_export_params(
+  ctx_in: LowerSpecCtx,
+  ast: AstArena,
+  params: [Param],
+  it: StringInterner,
+  fname: Utf8String,
+  is_arena: bool,
+) -> #ok((LowerSpecCtx, [ExportParam])) | #err(Utf8String) {
+  st = loop pi {
+    initial .ctx = ctx_in;
+    initial .c_params: [ExportParam] = [];
+    initial .err: Utf8String | #none = #none;
+    while pi < params.len && match err { #none -> true, _ -> false };
+    (ctx', c_params', err') = match params[pi] {
+      #outOfBounds -> (ctx, c_params, err),
+      p -> {
+        pname = interner_resolve_or_empty(it, p.name);
+        match p.ty {
+          #none -> (
+            ctx,
+            c_params,
+            "exported function `" ++ fname ++ "` parameter `" ++ pname ++ "` requires an explicit C ABI type",
+          ),
+          t -> {
+            is_u8 = is_utf8_name_ty(ast, t, it);
+            match lower_surface_to_c_checked(ctx, ast, t, it, is_arena) {
+              #err(e) -> (ctx, c_params, e),
+              #ok(pair) -> {
+                (c2, pty) = pair;
+                has_def = match p.default { #none -> false, _ -> true };
+                ct: ExportParamContract = if is_u8 then #lentUtf8String else #plain;
+                ep = ExportParam(name: pname, ty: pty, has_default: has_def, contract: ct);
+                (c2, c_params.push(ep), err)
+              },
+            }
+          },
+        }
+      },
+    };
+  };
+  match st.err { #none -> #ok((st.ctx, st.c_params)), e -> #err(e) }
+}
+
+/// Strictly lowers one public non-`main` function declaration into an [ExportFnSpec].
+local build_exported_fn_spec_checked(
+  ctx_in: LowerSpecCtx,
+  ast: AstArena,
+  raw_id: DeclId,
+  it: StringInterner,
+  export_annot: Annot | #none,
+) -> #ok((LowerSpecCtx, ExportFnSpec | #none)) | #err(Utf8String) {
+  (_, id) = unwrap_decl_annots(ast, raw_id);
+  match arena_decl(ast, id) {
+    #function(fd) -> {
+      fname = interner_resolve_or_empty(it, fd.name);
+      if fd.is_local || fname == "main" || str_starts_with(fname, "__") { #ok((ctx_in, #none)) } else {
+        is_arena = match export_annot {
+          #none -> false,
+          a -> match extract_bool_named(ast, a.args, "arena", it) { #none -> false, b -> b },
+        };
+        c_symbol = match export_annot {
+          #none -> ctx_in.prefix ++ "_" ++ fname,
+          a -> match extract_str_named(ast, a.args, "name", it) {
+            #none -> ctx_in.prefix ++ "_" ++ fname,
+            cn -> cn,
+          },
+        };
+        match lower_export_params(ctx_in, ast, fd.params, it, fname, is_arena) {
+          #err(e) -> #err(e),
+          #ok(pp) -> {
+            (c2, c_params) = pp;
+            match fd.ret_ty {
+              #none -> match export_annot {
+                #none -> {
+                  (a1, vt) = c_arena_prim(c2.arena, #cVoid);
+                  sp = ExportFnSpec(
+                    c_symbol:,
+                    zed_name: fname,
+                    params: c_params,
+                    ret_c_ty: vt,
+                    ret_mode: #directValue,
+                    failure_atoms: [],
+                  );
+                  #ok((c2 with { arena = a1 }, sp))
+                },
+                _ -> #err("`@export(\"c\")` function `" ++ fname ++ "` requires an explicit return type"),
+              },
+              rt -> match lower_export_return(c2, ast, rt, it, is_arena, fname) {
+                #err(e) -> #err(e),
+                #ok(quad) -> {
+                  (c3, ret_c_ty, ret_mode, failure_atoms) = quad;
+                  sp = ExportFnSpec(
+                    c_symbol:,
+                    zed_name: fname,
+                    params: c_params,
+                    ret_c_ty:,
+                    ret_mode:,
+                    failure_atoms:,
+                  );
+                  #ok((c3, sp))
+                },
+              },
+            }
+          },
+        }
+      }
+    },
+    _ -> #ok((ctx_in, #none)),
+  }
+}
+
+/// Strictly lowers parsed AST structs and exported functions into an [ExportModuleSpec], failing closed on
+/// any unknown or non-C-ABI type.
+///
+/// Mirrors `build_export_spec_checked` 1-to-1.
+///
+/// ## Params
+/// - [arena_in]: Initial [CTypeArena].
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declaration handles.
+/// - [it]: Symbol interner.
+/// - [prefix]: C symbol/type prefix.
+/// - [target]: Target [CAbiTarget].
+/// - [standard]: Target [AbiStandard].
+/// - [only_annotated_exports]: Require `@export("c")` annotations when `true`.
+///
+/// ## Returns
+/// `#ok((updated_arena, ExportModuleSpec))` or `#err(reason)`.
+build_export_spec_checked(
+  arena_in: CTypeArena,
+  ast: AstArena,
+  top_decls: [DeclId],
+  it: StringInterner,
+  prefix: Utf8String,
+  target: CAbiTarget,
+  standard: AbiStandard,
+  only_annotated_exports: bool,
+) -> #ok((CTypeArena, ExportModuleSpec)) | #err(Utf8String) {
+  ctx0 = lower_spec_ctx_new(arena_in, prefix);
+  match lower_all_structs_topo(ctx0, ast, top_decls, it) {
+    #err(e) -> #err(e),
+    #ok(spair) -> {
+      (ctx1, exported_types) = spair;
+      has_explicit = loop i {
+        initial .hit = false;
+        while i < top_decls.len && !hit;
+        raw = top_decls[i] else #outOfBounds -> -1;
+        hit' = match find_c_export_annot(ast, raw, it) { #none -> false, _ -> true };
+      }.hit;
+      filter_annot = only_annotated_exports || has_explicit;
+      fs = loop i {
+        initial .ctx = ctx1;
+        initial .fns: [ExportFnSpec] = [];
+        initial .err: Utf8String | #none = #none;
+        while i < top_decls.len && match err { #none -> true, _ -> false };
+        raw = top_decls[i] else #outOfBounds -> -1;
+        ex_annot = find_c_export_annot(ast, raw, it);
+        skip = filter_annot && match ex_annot { #none -> true, _ -> false };
+        if !skip {
+          match build_exported_fn_spec_checked(ctx, ast, raw, it, ex_annot) {
+            #err(e) -> {
+              err' = e;
+            },
+            #ok(pair) -> {
+              (c2, opt_fn) = pair;
+              ctx' = c2;
+              fns' = match opt_fn { #none -> fns, f -> fns.push(f) };
+            },
+          };
+        };
+      };
+      match fs.err {
+        #none -> if only_annotated_exports && fs.fns.len == 0 {
+          #err("no `@export(\"c\")` functions found in module for `--c-library` build")
+        } else {
+          spec = ExportModuleSpec(
+            prefix:,
+            version: zedc_version(),
+            target:,
+            standard:,
+            exported_types:,
+            functions: fs.fns,
+          );
+          #ok((fs.ctx.arena, spec))
+        },
+        e -> #err(e),
+      }
+    },
+  }
+}
+
+/// Parses [source] under [mode] and runs strict [build_export_spec_checked].
+///
+/// ## Params
+/// - [source]: Canonical `.zed` source text.
+/// - [prefix]: C symbol/type prefix.
+/// - [mode]: Active `SyntaxMode`.
+/// - [target]: Target [CAbiTarget].
+/// - [standard]: Target [AbiStandard].
+/// - [only_annotated_exports]: Require `@export("c")` annotations when `true`.
+///
+/// ## Returns
+/// `#ok((CTypeArena, ExportModuleSpec))` or `#err(reason)`.
+build_export_spec_checked_from_source(
+  source: Utf8String,
+  prefix: Utf8String,
+  mode: SyntaxMode,
+  target: CAbiTarget,
+  standard: AbiStandard,
+  only_annotated_exports: bool,
+) -> #ok((CTypeArena, ExportModuleSpec)) | #err(Utf8String) {
+  (it, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
+  if parsed.errors.len > 0 { #err("failed to parse source for ABI export") } else {
+    build_export_spec_checked(
+      c_type_arena_new(),
+      parsed.arena,
+      parsed.top_decls,
+      it,
+      prefix,
+      target,
+      standard,
+      only_annotated_exports,
+    )
+  }
+}

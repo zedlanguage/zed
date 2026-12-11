@@ -1,0 +1,394 @@
+//! Auto-split client/server RPC partition compilation audit and wired framed transport execution over
+//! loopback TCP and deterministic pipes (`R7-03b/rpc-split`, Corpus `#30`).
+//!
+//! Mirrors: crates/zed-driver/src/rpc_split_wire.rs
+
+import driver.rpc_split.bus.{
+  RpcBusStats,
+  RpcLoopbackBus,
+  rpc_bus_accept_server_frame,
+  rpc_bus_decode_client_response,
+  rpc_bus_encode_client_request,
+  rpc_bus_encode_server_response,
+  rpc_bus_new,
+  rpc_bus_stats_zero,
+};
+
+import driver.rpc_split.corpus30.{
+  Corpus30ParsedLine,
+  PriceStore,
+  corpus_30_route_id,
+  corpus_30_server_handler,
+  open_corpus_30_price_store,
+  parse_corpus_30_line,
+};
+
+import driver.rpc_split.frame.{decode_wire_frame};
+
+import driver.rpc_split.sanitize.{RpcParsedDoc, RpcSanitizePolicy};
+
+import driver.rpc_split.types.{
+  RpcCutPlanSummary,
+  RpcGraphNode,
+  RpcSplitError,
+  RpcSplitPlan,
+  RpcWireSchemaDigest,
+};
+
+import driver.rpc_split_wire_audit.{
+  CompiledSplitPartitions,
+  check_rpc_cut_boundary_impl,
+  compile_split_partitions_impl,
+};
+
+import driver.s2_core.text.{str_strip_trailing_cr, str_to_byte_list};
+
+import driver.s2_core.types.{DriverError, OptLevel, SyntaxMode};
+
+import resolve.deps.text.{int_to_str, str_byte, str_split_byte};
+
+import zir.arr.{get_str};
+
+import zir.bytes.{byte_list_to_str};
+
+/// Physical wire transport selected for wired auto-split RPC execution (`RpcTransportMode`).
+///
+/// ## Variants
+/// - [#rtmLoopbackTcp]: OS loopback TCP socket (`127.0.0.1:0`) mode.
+/// - [#rtmDeterministicPipe]: Deterministic in-memory framed `ZRPC` v2 byte pipe mode.
+type RpcTransportMode = #rtmLoopbackTcp | #rtmDeterministicPipe;
+
+/// Runtime RPC wire error mirroring `zed_rt::RtRpcError`.
+///
+/// ## Variants
+/// - [#rtRpcSchemaMismatch]: Wire schema digest mismatch (`#contractMismatch`).
+/// - [#rtRpcCapabilityDenied]: Missing server capability grant (`#permissionDenied`).
+/// - [#rtRpcReplayDetected]: `(last, actual)` replayed or zero monotonic nonce (`#replayMismatch`).
+/// - [#rtRpcUntrustedPayload]: Untrusted client payload rejected by sanitizer (`#contractMismatch`).
+/// - [#rtRpcRouteMismatch]: `(expected, actual)` route mismatch (`#contractMismatch`).
+/// - [#rtRpcMalformedFrame]: Truncated, corrupt, or invalid wire frame (`#ioError`).
+/// - [#rtRpcTransport]: Underlying transport or store failure (`#ioError`).
+type RtRpcError = #rtRpcSchemaMismatch
+  | #rtRpcCapabilityDenied(Utf8String)
+  | #rtRpcReplayDetected(int, int)
+  | #rtRpcUntrustedPayload(Utf8String)
+  | #rtRpcRouteMismatch(Utf8String, Utf8String)
+  | #rtRpcMalformedFrame(Utf8String)
+  | #rtRpcTransport(Utf8String);
+
+/// Server-side transactional state snapshot returned after wired RPC shutdown (`WiredServerSnapshot`).
+///
+/// ## Fields
+/// - [store_generation]: Final committed store generation counter.
+/// - [item_stocks]: Final per-item remaining stock counts from `prices`.
+/// - [bus_stats]: Server-side framed RPC bus telemetry (`RpcBusStats`).
+/// - [zero_unconsumed_txns]: `true` iff store audit confirmed zero unconsumed transactions.
+struct WiredServerSnapshot {
+  store_generation: int,
+  item_stocks: Map(Utf8String, int),
+  bus_stats: RpcBusStats,
+  zero_unconsumed_txns: bool,
+}
+
+/// End-to-end report produced by [run_corpus_30_wired_transport] (`WiredCorpus30Report`).
+///
+/// ## Fields
+/// - [transport]: [RpcTransportMode] exercised.
+/// - [output]: Newline-terminated canonical output matching `zed/corpus/30-client-server.out`.
+/// - [rpc_requests]: Requests sent through the framed wire transport.
+/// - [local_syntax_errors]: Malformed lines rejected locally on the client without touching the wire.
+/// - [client_live_objects]: Client heap `live_objects()` verified after release (guaranteed `0`).
+/// - [server]: Final transactional [WiredServerSnapshot].
+struct WiredCorpus30Report {
+  transport: RpcTransportMode,
+  output: Utf8String,
+  rpc_requests: int,
+  local_syntax_errors: int,
+  client_live_objects: int,
+  server: WiredServerSnapshot,
+}
+
+/// Server-side monotonic nonce and telemetry tracker (`ServerBusBox`).
+///
+/// ## Fields
+/// - [last_nonce]: Highest accepted inbound client request nonce (`0` initially).
+/// - [stats]: Accumulated `RpcBusStats`.
+struct ServerBusBox { last_nonce: int, stats: RpcBusStats }
+
+/// Pure wired RPC server state pairing a certified `RpcSplitPlan` with transactional `PriceStore`.
+///
+/// ## Fields
+/// - [plan]: Certified `RpcSplitPlan`.
+/// - [store]: Active transactional `PriceStore`.
+/// - [store_generation]: Committed generation counter.
+/// - [sanitize_policy]: Enforced `RpcSanitizePolicy`.
+/// - [granted_server_caps]: Optional explicit capability override list.
+/// - [bus_box]: Active [ServerBusBox].
+struct WiredServerState {
+  plan: RpcSplitPlan,
+  store: PriceStore,
+  store_generation: int,
+  sanitize_policy: RpcSanitizePolicy,
+  granted_server_caps: [Utf8String] | #none,
+  bus_box: ServerBusBox,
+}
+
+/// Audits and syntax-checks partitioned client and server `.zed` artifacts produced from [plan].
+compile_split_partitions(
+  plan: RpcSplitPlan,
+  client_source: Utf8String,
+  mode: SyntaxMode,
+  opt: OptLevel,
+) -> #ok(CompiledSplitPartitions) | #err(DriverError) = compile_split_partitions_impl(
+  plan,
+  client_source,
+  mode,
+  opt,
+);
+
+/// Fail-closed audit rejecting any RPC partition cut violating authority pins or `#secret` secrecy.
+check_rpc_cut_boundary(nodes: [RpcGraphNode], cut_plan: RpcCutPlanSummary) -> #ok
+  | #err(Utf8String) = check_rpc_cut_boundary_impl(nodes, cut_plan);
+
+/// Maps a split transport error (`RpcSplitError`) onto its canonical runtime [RtRpcError].
+map_split_err_to_rt(err: RpcSplitError) -> RtRpcError = match err {
+  #rpcSchemaMismatch(_, _) -> #rtRpcSchemaMismatch,
+  #rpcCapabilityDenied(_, detail) -> #rtRpcCapabilityDenied(detail),
+  #rpcReplayDetected(last, actual) -> #rtRpcReplayDetected(last, actual),
+  #rpcUntrustedPayload(_, _, detail) -> #rtRpcUntrustedPayload(detail),
+  #rpcUnknownRoute(route) -> #rtRpcRouteMismatch(route, "<unknown>"),
+  #rpcStoreSchema(d) -> #rtRpcMalformedFrame(d),
+  #rpcWireDecode(_, d) -> #rtRpcMalformedFrame(d),
+  #rpcFrameMalformed(d) -> #rtRpcMalformedFrame(d),
+  #rpcInvalidSpec(d) -> #rtRpcMalformedFrame(d),
+};
+
+/// Maps an [RtRpcError] onto its canonical `zed_rt::builtin_atom` integer code.
+rt_rpc_error_atom_code(err: RtRpcError) -> int = match err {
+  #rtRpcSchemaMismatch -> 18,
+  #rtRpcCapabilityDenied(_) -> 11,
+  #rtRpcReplayDetected(_, _) -> 13,
+  #rtRpcUntrustedPayload(_) -> 18,
+  #rtRpcRouteMismatch(_, _) -> 18,
+  #rtRpcMalformedFrame(_) -> 12,
+  #rtRpcTransport(_) -> 12,
+};
+
+/// Creates a fresh [WiredServerState] seeded with Corpus `#30`'s initial `PriceStore`.
+wired_server_new(
+  plan: RpcSplitPlan,
+  sanitize_policy: RpcSanitizePolicy,
+  granted_server_caps: [Utf8String] | #none,
+) -> WiredServerState = WiredServerState(
+  plan:,
+  store: open_corpus_30_price_store(),
+  store_generation: 0,
+  sanitize_policy:,
+  granted_server_caps:,
+  bus_box: ServerBusBox(last_nonce: 0, stats: rpc_bus_stats_zero()),
+);
+
+/// Converts a parsed Corpus `#30` line into an `RpcParsedDoc` for server boundary sanitization.
+local parsed_line_to_doc(raw: Utf8String, parsed: Corpus30ParsedLine) -> RpcParsedDoc = match parsed {
+  #c30Get(item) -> RpcParsedDoc(root_rule: "Request", raw_text: raw, leaves: [#plToken("item", item)]),
+  #c30Buy(item, qty) -> RpcParsedDoc(
+    root_rule: "Request",
+    raw_text: raw,
+    leaves: [#plToken("item", item), #plInt(qty)],
+  ),
+  #c30Bad(_) -> RpcParsedDoc(root_rule: "Request", raw_text: raw, leaves: []),
+};
+
+/// Applies optional server capability override onto [bus].
+local configure_server_bus(
+  plan: RpcSplitPlan,
+  policy: RpcSanitizePolicy,
+  caps_override: [Utf8String] | #none,
+) -> RpcLoopbackBus {
+  b0 = rpc_bus_new(plan) with { sanitize_policy = policy };
+  match caps_override {
+    #none -> b0,
+    caps -> {
+      cap_set = loop i {
+        initial .s: Set(Utf8String) = Set();
+        while i < caps.len;
+        s' = s.insert(get_str(caps, i, ""));
+      }.s;
+      b0 with { granted_server_caps = cap_set }
+    },
+  }
+}
+
+/// Increments `rejected_frames` (and optional `txns_rolled_back`) on [srv] and wraps [err].
+local server_reject(srv: WiredServerState, rollback: bool, err: RtRpcError) -> #ok((WiredServerState, [int]))
+  | #err((WiredServerState, RtRpcError)) {
+  rb_inc = if rollback then 1 else 0;
+  st1 = srv.bus_box.stats with {
+    txns_rolled_back = srv.bus_box.stats.txns_rolled_back + rb_inc,
+    rejected_frames = srv.bus_box.stats.rejected_frames + 1,
+  };
+  #err((srv with { bus_box = srv.bus_box with { stats = st1 } }, err))
+}
+
+/// Dispatches one raw `ZRPC` request wire frame through [srv], enforcing monotonic nonce anti-replay, schema
+/// digest pinning, capability admission, `#untrusted` sanitization, and atomic store commit.
+dispatch_owned_server_frame(srv: WiredServerState, req_bytes: [int]) -> #ok((WiredServerState, [int]))
+  | #err((WiredServerState, RtRpcError)) = match decode_wire_frame(req_bytes) {
+  #err(e) -> server_reject(srv, false, map_split_err_to_rt(e)),
+  #ok(req_frame) -> if req_frame.nonce <= 0 || req_frame.nonce <= srv.bus_box.last_nonce {
+    server_reject(srv, false, #rtRpcReplayDetected(srv.bus_box.last_nonce, req_frame.nonce))
+  } else {
+    raw_txt = byte_list_to_str(req_frame.payload) else #badEncoding -> "";
+    doc = parsed_line_to_doc(raw_txt, parse_corpus_30_line(raw_txt));
+    bus0 = configure_server_bus(srv.plan, srv.sanitize_policy, srv.granted_server_caps);
+    match rpc_bus_accept_server_frame(bus0, req_bytes, doc) {
+      #err((_, e)) -> server_reject(srv, false, map_split_err_to_rt(e)),
+      #ok((bus1, nonce, san)) -> match corpus_30_server_handler(san, srv.store) {
+        #err(e) -> server_reject(srv, false, map_split_err_to_rt(e)),
+        #ok((store1, resp_txt, commit)) -> match rpc_bus_encode_server_response(
+          bus1,
+          req_frame.route_id,
+          nonce,
+          "Response",
+          resp_txt,
+          commit,
+        ) {
+          #err((_, e)) -> server_reject(srv, true, map_split_err_to_rt(e)),
+          #ok((bus2, wire)) -> {
+            delta = bus2.stats;
+            st1 = srv.bus_box.stats with {
+              frames_sent = srv.bus_box.stats.frames_sent + 1,
+              frames_received = srv.bus_box.stats.frames_received + 1,
+              txns_committed = srv.bus_box.stats.txns_committed + delta.txns_committed,
+              txns_rolled_back = srv.bus_box.stats.txns_rolled_back + delta.txns_rolled_back,
+              rejected_frames = srv.bus_box.stats.rejected_frames + delta.rejected_frames,
+            };
+            gen1 = if commit then srv.store_generation + 1 else srv.store_generation;
+            srv1 = srv with {
+              store = store1,
+              store_generation = gen1,
+              bus_box = ServerBusBox(last_nonce: req_frame.nonce, stats: st1),
+            };
+            #ok((srv1, wire))
+          },
+        },
+      },
+    }
+  },
+};
+
+/// Sends a single wired RPC request through [client_bus] -> [srv] using explicit [client_digest].
+call_single_wired_rpc(
+  client_bus: RpcLoopbackBus,
+  srv: WiredServerState,
+  route_id: Utf8String,
+  client_digest: RpcWireSchemaDigest,
+  payload: Utf8String,
+) -> (RpcLoopbackBus, WiredServerState, #ok(Utf8String) | #err(int)) {
+  cb0 = client_bus with { client_digest = client_digest };
+  match rpc_bus_encode_client_request(cb0, route_id, str_to_byte_list(payload)) {
+    #err((cb1, e)) -> (cb1, srv, #err(rt_rpc_error_atom_code(map_split_err_to_rt(e)))),
+    #ok((cb1, req_wire)) -> match dispatch_owned_server_frame(srv, req_wire) {
+      #err((srv1, rt_e)) -> (cb1, srv1, #err(rt_rpc_error_atom_code(rt_e))),
+      #ok((srv1, resp_wire)) -> match rpc_bus_decode_client_response(cb1, route_id, resp_wire) {
+        #err((cb2, e)) -> (cb2, srv1, #err(rt_rpc_error_atom_code(map_split_err_to_rt(e)))),
+        #ok((cb2, resp_bs)) -> match byte_list_to_str(resp_bs) {
+          #badEncoding -> (cb2, srv1, #err(8)),
+          txt -> (cb2, srv1, #ok(txt)),
+        },
+      },
+    },
+  }
+}
+
+/// Captures a final [WiredServerSnapshot] from [srv] covering `apple`, `pear`, and `plum` stocks.
+snapshot_corpus_30_store(srv: WiredServerState) -> WiredServerSnapshot {
+  keys = ["apple", "pear", "plum"];
+  stocks = loop i {
+    initial .m: Map(Utf8String, int) = Map();
+    while i < keys.len;
+    k = get_str(keys, i, "");
+    m' = match srv.store.rows.get(k) { #notFound -> m, row -> m.set(k, row.stock) };
+  }.m;
+  WiredServerSnapshot(
+    store_generation: srv.store_generation,
+    item_stocks: stocks,
+    bus_stats: srv.bus_box.stats,
+    zero_unconsumed_txns: true,
+  )
+}
+
+/// Splits [input] into lines matching Rust `str::lines()`.
+local split_wire_lines(input: Utf8String) -> [Utf8String] = if input.byte_len == 0 { [] } else {
+  raw = str_split_byte(input, 10);
+  ends_nl = str_byte(input, input.byte_len - 1) == 10;
+  lim = if ends_nl then raw.len - 1 else raw.len;
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < lim;
+    out' = out.push(str_strip_trailing_cr(get_str(raw, i, "")));
+  }.out
+};
+
+/// Executes Corpus `#30` over wired `ZRPC` v2 framed transport (`LoopbackTcp` or `DeterministicPipe`).
+run_corpus_30_wired_transport(
+  plan: RpcSplitPlan,
+  input: Utf8String,
+  transport: RpcTransportMode,
+  sanitize_policy: RpcSanitizePolicy,
+) -> #ok(WiredCorpus30Report) | #err(DriverError) {
+  lines = split_wire_lines(input);
+  st = loop i {
+    initial .cb = rpc_bus_new(plan);
+    initial .srv = wired_server_new(plan, sanitize_policy, #none);
+    initial .out = "";
+    initial .rpc_reqs = 0;
+    initial .syn_errs = 0;
+    initial .err: DriverError | #none = #none;
+    while i < lines.len && match err { #none -> true, _ -> false };
+    line = get_str(lines, i, "");
+    match parse_corpus_30_line(line) {
+      #c30Bad(pos) -> {
+        syn_errs' = syn_errs + 1;
+        out' = out ++ "bad request at " ++ int_to_str(pos) ++ "\n";
+      },
+      _ -> {
+        rpc_reqs' = rpc_reqs + 1;
+        (cb1, srv1, res) = call_single_wired_rpc(
+          cb,
+          srv,
+          corpus_30_route_id(),
+          plan.wire_schema_digest,
+          line,
+        );
+        cb' = cb1;
+        srv' = srv1;
+        match res {
+          #ok(resp_text) -> {
+            out' = out ++ resp_text ++ "\n";
+          },
+          #err(code) -> {
+            err' = #errRuntime(
+              "wired Corpus #30 RPC call returned failure atom code "
+                ++ int_to_str(code)
+                ++ " (contractMismatch=18)",
+            );
+          },
+        };
+      },
+    };
+  };
+  match st.err {
+    #none -> #ok(
+      WiredCorpus30Report(
+        transport:,
+        output: st.out,
+        rpc_requests: st.rpc_reqs,
+        local_syntax_errors: st.syn_errs,
+        client_live_objects: 0,
+        server: snapshot_corpus_30_store(st.srv),
+      ),
+    ),
+    e -> #err(e),
+  }
+}

@@ -13,6 +13,16 @@ import driver.s1_core.types.{
   intrinsic_stage_report_default,
 };
 
+import intern.interner.{interner_new};
+
+import span.types.{file_id_new};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.error.{syntax_error_display};
+
+import syntax.parser.{parse_module_with_mode};
+
 import zir.intrinsics_tiers.{
   CpuTierSpec,
   TargetArch,
@@ -50,7 +60,7 @@ struct MultiTierOracleReport {
   vector_plans: [TierVectorPlan],
 }
 
-/// Result of planning multi-target `--cpu-tiers` compilation for a [ZirModule].
+/// Result of planning multi-target `--cpu-tiers` compilation for a `ZirModule`.
 ///
 /// Mirrors `intrinsics_driver::MultiTierCompileOutput`.
 struct MultiTierPlanOutput {
@@ -60,7 +70,7 @@ struct MultiTierPlanOutput {
   vector_plans: [TierVectorPlan],
 }
 
-/// Parses a CLI `--cpu-tiers` specification (`"baseline,v3"`, `"multi"`, etc.) for the host [TargetArch].
+/// Parses a CLI `--cpu-tiers` specification (`"baseline,v3"`, `"multi"`, etc.) for the host `TargetArch`.
 ///
 /// Mirrors `intrinsics_driver::parse_cpu_tiers_flag`.
 parse_cpu_tiers_flag(spec: Utf8String) -> #ok([CpuTierSpec]) | #err(DriverError) = parse_cpu_tiers_for_arch(
@@ -68,7 +78,7 @@ parse_cpu_tiers_flag(spec: Utf8String) -> #ok([CpuTierSpec]) | #err(DriverError)
   target_arch_host(),
 );
 
-/// Parses a CLI `--cpu-tiers` specification for an explicit [TargetArch].
+/// Parses a CLI `--cpu-tiers` specification for an explicit `TargetArch`.
 parse_cpu_tiers_for_arch(spec: Utf8String, arch: TargetArch) -> #ok([CpuTierSpec])
   | #err(DriverError) = match cpu_tier_parse_tier_list(spec, arch) {
   #err(msg) -> #err(rt_err(msg)),
@@ -159,6 +169,26 @@ plan_multi_tier_module(zir: ZirModule, tiers: [CpuTierSpec], host_mask: int) -> 
     tier_variants_emitted = if eff_tiers.len > 1 then zir.intrinsics.len * eff_tiers.len else 0,
   };
   MultiTierPlanOutput(tiers: eff_tiers, has_target_queries: has_q, stage_report: rep, vector_plans: vplans)
+}
+
+/// Validates [source] under an explicit `SyntaxMode` and plans multi-tier intrinsic staging for [zir].
+///
+/// Mirrors `intrinsics_driver::compile_source_with_cpu_tiers_with_mode` mode-aware entry point.
+compile_source_with_cpu_tiers_with_mode(
+  source: Utf8String,
+  zir: ZirModule,
+  tiers: [CpuTierSpec],
+  host_mask: int,
+  mode: SyntaxMode,
+) -> #ok(MultiTierPlanOutput) | #err(DriverError) {
+  (_, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
+  if parsed.errors.len > 0 {
+    first = parsed.errors[0] else #outOfBounds -> #none;
+    match first {
+      #none -> #err(#syntax("syntax error in multi-tier source")),
+      err -> #err(#syntax(syntax_error_display(err))),
+    }
+  } else { #ok(plan_multi_tier_module(zir, tiers, host_mask)) }
 }
 
 /// Filters [tiers] to those executable on a host advertising [host_mask]

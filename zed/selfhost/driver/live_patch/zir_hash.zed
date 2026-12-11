@@ -47,7 +47,7 @@ local push_region_pool(h: Hasher, zir_mod: ZirModule, sp: IdSpan, work: [RegionI
   (h1, next_work)
 }
 
-/// Hashes a single ZIR [NodeKind] under indirect-slot-local alpha-invariant rules.
+/// Hashes a single ZIR `NodeKind` under indirect-slot-local alpha-invariant rules.
 local hash_local_node_kind(
   h: Hasher,
   zir_mod: ZirModule,
@@ -157,7 +157,7 @@ local hash_node_io(
   (st.cur_h, st.cur_r, st.nr)
 }
 
-/// Hashes all parameters, nodes, and results of one [Region], pushing nested child regions onto [work].
+/// Hashes all parameters, nodes, and results of one `Region`, pushing nested child regions onto [work].
 local hash_one_region(
   h: Hasher,
   zir_mod: ZirModule,
@@ -225,9 +225,9 @@ local hash_one_region(
 /// Computes an iterative, alpha-invariant, indirect-slot-local BLAKE3 digest for one ZIR function body.
 ///
 /// ## Params
-/// - [zir_mod]: Enclosing [ZirModule].
+/// - [zir_mod]: Enclosing `ZirModule`.
 /// - [interner]: Symbol interner.
-/// - [body]: Function entry [RegionId].
+/// - [body]: Function entry `RegionId`.
 /// - [func_names]: Resolved function names indexed by `FuncId`.
 /// - [func_sig_hashes]: Precomputed function signature hashes indexed by `FuncId`.
 ///

@@ -224,7 +224,7 @@ local resolve_same_module(idx: LinkIndex, m: DocModule, target: Utf8String) -> S
   match idx.exact.get(key) { #notFound -> #none, e -> e }
 }
 
-/// Resolves [target] through [m.imports] (selective imports, unit aliases, and last-segment prefixes).
+/// Resolves [target] through `m.imports` (selective imports, unit aliases, and last-segment prefixes).
 local resolve_via_imports(idx: LinkIndex, m: DocModule, target: Utf8String) -> SymbolEntry | #none {
   base_sym = match str_split_once(target, "::") {
     #none -> match str_split_once(target, ".") { #none -> target, (b, _) -> b },

@@ -1,0 +1,365 @@
+//! Layer-4 live `RtCompileHost` bridge connecting in-language `.zed` `compile(target, static_args...)`
+//! expressions directly to `RtJitEngine`, capability grants, `StageLimits`, and zero-leak teardown.
+//!
+//! Mirrors: crates/zed-driver/src/rt_compile_jit/host_bridge.rs
+
+import driver.rt_compile_jit.{
+  RtJitCompileOutcome,
+  RtJitEngine,
+  RtJitError,
+  rt_jit_compile_or_fetch,
+  rt_jit_engine_new,
+};
+
+import driver.rt_compile_jit.invoke.{
+  CompileTargetSpec,
+  StaticSlot,
+  host_default_target,
+  project_surviving_args,
+};
+
+import driver.s2_core.types.{StageLimits, stage_limits_default};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+import rt.word.{Word, word_as_bool, word_as_int, word_is_unit};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+/// Refusal reason from Layer-3 runtime compilation admission (`zed_stage::rt_compile::RtCompileRefusal`).
+///
+/// ## Variants
+/// - [#rcrMissingCompilerCapability]: No active `Compiler` capability grant.
+/// - [#rcrRevokedCompilerCapability]: Capability grant was revoked.
+/// - [#rcrCapabilityLimitsExceeded]: Requested `(W, M)` exceeds grant ceiling.
+/// - [#rcrSelfApplicationNotGranted]: Self-application requested without grant.
+/// - [#rcrTaintedStaticInput]: Static argument index carried `#untrusted` taint.
+/// - [#rcrSecretInputForbidden]: Static argument index carried `#secret` taint.
+/// - [#rcrInvalidLimits]: Non-positive or invalid `StageLimits`.
+/// - [#rcrInvalidCacheBounds]: Invalid cache bound configuration.
+/// - [#rcrStaticArgArityMismatch]: `(expected_max, got)` static argument arity violation.
+/// - [#rcrInvalidTarget]: Unknown or non-host target specification.
+type RtCompileRefusal = #rcrMissingCompilerCapability
+  | #rcrRevokedCompilerCapability(Utf8String)
+  | #rcrCapabilityLimitsExceeded(Utf8String)
+  | #rcrSelfApplicationNotGranted
+  | #rcrTaintedStaticInput(int)
+  | #rcrSecretInputForbidden(int)
+  | #rcrInvalidLimits(Utf8String)
+  | #rcrInvalidCacheBounds(Utf8String)
+  | #rcrStaticArgArityMismatch(int, int)
+  | #rcrInvalidTarget(Utf8String);
+
+/// Maps an [RtCompileRefusal] to its canonical `zed_rt::builtin_atom` integer code (`map_refusal`).
+///
+/// ## Params
+/// - [r]: Refusal variant.
+///
+/// ## Returns
+/// `11` (`PERMISSION_DENIED`), `14` (`INVALID_LIMIT`), `9` (`ARITY_MISMATCH`), or `6` (`TYPE_MISMATCH`).
+map_refusal(r: RtCompileRefusal) -> int = match r {
+  #rcrMissingCompilerCapability -> 11,
+  #rcrRevokedCompilerCapability(_) -> 11,
+  #rcrCapabilityLimitsExceeded(_) -> 11,
+  #rcrSelfApplicationNotGranted -> 11,
+  #rcrTaintedStaticInput(_) -> 11,
+  #rcrSecretInputForbidden(_) -> 11,
+  #rcrInvalidLimits(_) -> 14,
+  #rcrInvalidCacheBounds(_) -> 14,
+  #rcrStaticArgArityMismatch(_, _) -> 9,
+  #rcrInvalidTarget(_) -> 6,
+};
+
+/// Result returned by `RtCompileHost::compile_target` (`zed_rt::RtCompileHookResult`).
+///
+/// ## Variants
+/// - [#rchCompiledHandle]: `(handle_id, remaining_arity)` resident compiled handle.
+/// - [#rchFallback]: Graceful non-security fallback to unspecialized execution.
+/// - [#rchRefused]: Fail-closed security/limit/arity refusal carrying builtin atom code.
+type RtCompileHookResult = #rchCompiledHandle(int, int) | #rchFallback | #rchRefused(int);
+
+/// Runtime `Compiler` capability grant governing in-language `compile(...)` expressions.
+///
+/// ## Fields
+/// - [granted]: `true` when `Compiler` capability is active.
+/// - [revoked]: `true` if the capability token was revoked.
+/// - [allow_self_apply]: `true` when self-application is permitted.
+/// - [max_work_limit]: Maximum permitted staging work budget `W`.
+/// - [max_mem_limit_bytes]: Maximum permitted staging memory budget `M` in bytes.
+struct CompileCapabilityGrant {
+  granted: bool,
+  revoked: bool,
+  allow_self_apply: bool,
+  max_work_limit: int,
+  max_mem_limit_bytes: int,
+}
+
+/// Configuration for runtime specialization requests (`zed_stage::rt_compile::RtCompileConfig`).
+///
+/// ## Fields
+/// - [target]: Target platform specification (`CompileTargetSpec`).
+/// - [limits]: Default staging work/memory limits (`StageLimits`).
+/// - [oversized_for_cache]: When `true`, compiled handle bypasses resident cache table.
+struct RtCompileConfig { target: CompileTargetSpec, limits: StageLimits, oversized_for_cache: bool }
+
+/// Returns default host [RtCompileConfig].
+rt_compile_config_default() -> RtCompileConfig = RtCompileConfig(
+  target: host_default_target(),
+  limits: stage_limits_default(),
+  oversized_for_cache: false,
+);
+
+/// Resident compiled handle record stored inside [RtJitCompileHost] (`CompiledHandleRecord`).
+///
+/// ## Fields
+/// - [key]: 256-bit content-addressed projection key (`Digest`).
+/// - [key_hex]: 64-char hex representation of [key].
+/// - [target_func]: Target `FuncId` inside the specialized residual module.
+/// - [surviving_params]: Original parameter indices surviving specialization.
+/// - [static_slots]: Static/dynamic argument slots (`StaticSlot`) used during specialization.
+struct CompiledHandleRecord {
+  key: Digest,
+  key_hex: Utf8String,
+  target_func: FuncId,
+  surviving_params: [int],
+  static_slots: [StaticSlot],
+}
+
+/// Pure `RtCompileHost` state bridging runtime `compile(...)` hooks onto `RtJitEngine`.
+///
+/// ## Fields
+/// - [engine]: Bounded lockstep-evicting `RtJitEngine`.
+/// - [pre_spec_hash]: Pre-specialization module `Digest`.
+/// - [param_counts]: Per-function parameter counts indexed by `FuncId`.
+/// - [grant]: Optional [CompileCapabilityGrant].
+/// - [config]: Active [RtCompileConfig].
+/// - [handles]: Issued [CompiledHandleRecord] table indexed by `handle_id`.
+struct RtJitCompileHost {
+  engine: RtJitEngine,
+  pre_spec_hash: Digest,
+  param_counts: [int],
+  grant: CompileCapabilityGrant | #none,
+  config: RtCompileConfig,
+  handles: [CompiledHandleRecord],
+}
+
+/// Converts an inline scalar `Word` into a constant integer slot payload (`word_to_const_with_heap`).
+///
+/// ## Params
+/// - [w]: Runtime `Word`.
+///
+/// ## Returns
+/// `#some(int)` for inline `Int`, `Bool` (`0`/`1`), or `Unit` (`0`), or `#none` otherwise.
+word_to_const_scalar(w: Word) -> #some(int) | #none = match word_as_int(w) {
+  #none -> match word_as_bool(w) {
+    #none -> if word_is_unit(w) then #some(0) else #none,
+    b -> #some(if b then 1 else 0),
+  },
+  n -> #some(n),
+};
+
+/// Extracts per-function parameter counts from [pre_spec] (`ZirModule`).
+extract_param_counts(pre_spec: ZirModule) -> [int] = loop fi {
+  initial .out: [int] = [];
+  while fi < pre_spec.funcs.len;
+  cnt = match pre_spec.funcs[fi] {
+    #outOfBounds -> 0,
+    fd -> match pre_spec.regions[fd.body] { #outOfBounds -> 0, reg -> reg.params.len },
+  };
+  out' = out.push(cnt);
+}.out;
+
+/// Constructs an [RtJitCompileHost] over [engine] and [pre_spec].
+rt_jit_compile_host_new(
+  engine: RtJitEngine,
+  pre_spec: ZirModule,
+  pre_spec_hash: Digest,
+  grant: CompileCapabilityGrant | #none,
+  config: RtCompileConfig,
+) -> RtJitCompileHost = RtJitCompileHost(
+  engine:,
+  pre_spec_hash:,
+  param_counts: extract_param_counts(pre_spec),
+  grant:,
+  config:,
+  handles: [],
+);
+
+/// Validates capability grant, resource bounds, and static input taint/secrecy before specialization.
+local validate_compile_admission(
+  grant: CompileCapabilityGrant | #none,
+  work_limit: int,
+  mem_limit: int,
+  total_params: int,
+  static_count: int,
+  tainted_idx: int,
+  secret_idx: int,
+) -> #ok | #err(RtCompileRefusal) = if work_limit <= 0 || mem_limit <= 0 {
+  #err(#rcrInvalidLimits("StageLimits work_limit and mem_limit_bytes must be positive"))
+} else {
+  match grant {
+    #none -> #err(#rcrMissingCompilerCapability),
+    g -> if !g.granted { #err(#rcrMissingCompilerCapability) } else if g.revoked {
+      #err(#rcrRevokedCompilerCapability("compiler capability grant was revoked"))
+    } else if work_limit > g.max_work_limit || mem_limit > g.max_mem_limit_bytes {
+      #err(#rcrCapabilityLimitsExceeded("requested StageLimits exceed capability ceiling"))
+    } else if secret_idx >= 0 { #err(#rcrSecretInputForbidden(secret_idx)) } else if tainted_idx >= 0 {
+      #err(#rcrTaintedStaticInput(tainted_idx))
+    } else if static_count > total_params {
+      #err(#rcrStaticArgArityMismatch(total_params, static_count))
+    } else { #ok },
+  }
+};
+
+/// Computes deterministic residual hash for a specialized target call.
+local compute_residual_digest(pre_spec_hash: Digest, fid: FuncId, slots: [StaticSlot]) -> Digest {
+  h0 = hasher_with_domain("zed.rt_compile.residual.v1").write_digest(pre_spec_hash).write_u32(fid);
+  loop i {
+    initial .h = h0.write_u64(slots.len);
+    while i < slots.len;
+    h' = match slots[i] {
+      #outOfBounds -> h,
+      #siDynamic -> h.write_tag(0),
+      #siConst(v) -> h.write_tag(1).write_i64(v),
+    };
+  }.h.finish
+}
+
+/// Converts [static_words] into `(static_slots, surviving_params)`, failing to `#none` on non-const words.
+local build_slots_and_surviving(static_words: [Word], total_params: int) -> ([StaticSlot], [int]) | #none {
+  st = loop i {
+    initial .slots: [StaticSlot] = [];
+    initial .ok = true;
+    while i < static_words.len && ok;
+    match static_words[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      w -> match word_to_const_scalar(w) {
+        #none -> {
+          ok' = false;
+        },
+        #some(cv) -> {
+          slots' = slots.push(#siConst(cv));
+        },
+      },
+    };
+  };
+  if !st.ok { #none } else {
+    padded = loop {
+      initial idx = static_words.len;
+      initial .slots = st.slots;
+      initial .surv: [int] = [];
+      while idx < total_params;
+      slots' = slots.push(#siDynamic);
+      surv' = surv.push(idx);
+      idx' = idx + 1;
+    };
+    (padded.slots, padded.surv)
+  }
+}
+
+/// Compiles or fetches a specialized handle for [target_func_id] under `(work_limit, mem_limit)` and
+/// [static_words] (`RtCompileHost::compile_target`).
+rt_host_compile_target(
+  host: RtJitCompileHost,
+  target_func_id: int,
+  work_limit: int,
+  mem_limit: int,
+  static_words: [Word],
+  tainted_idx: int,
+  secret_idx: int,
+) -> (RtJitCompileHost, RtCompileHookResult) = if target_func_id < 0
+  || target_func_id >= host.param_counts.len { (host, #rchFallback) } else {
+  total_params = get_int(host.param_counts, target_func_id, 0);
+  match validate_compile_admission(
+    host.grant,
+    work_limit,
+    mem_limit,
+    total_params,
+    static_words.len,
+    tainted_idx,
+    secret_idx,
+  ) {
+    #err(refusal) -> (host, #rchRefused(map_refusal(refusal))),
+    #ok -> match build_slots_and_surviving(static_words, total_params) {
+      #none -> (host, #rchFallback),
+      (static_slots, surviving_params) -> {
+        res_hash = compute_residual_digest(host.pre_spec_hash, target_func_id, static_slots);
+        match rt_jit_compile_or_fetch(
+          host.engine,
+          host.pre_spec_hash,
+          res_hash,
+          #some(target_func_id),
+          static_slots,
+          surviving_params,
+          host.config.target,
+          #none,
+          host.config.oversized_for_cache,
+        ) {
+          #err(_) -> (host, #rchRefused(6)),
+          #ok((eng1, outcome)) -> match outcome {
+            #rjoCompiled(key, _, #some(tfid), surv, _, _, true) -> {
+              rem_arity = if total_params > static_words.len then total_params - static_words.len else 0;
+              handle_id = host.handles.len;
+              rec = CompiledHandleRecord(
+                key:,
+                key_hex: key.to_hex,
+                target_func: tfid,
+                surviving_params: surv,
+                static_slots:,
+              );
+              (
+                host with { engine = eng1, handles = host.handles.push(rec) },
+                #rchCompiledHandle(handle_id, rem_arity),
+              )
+            },
+            _ -> {
+              tel = eng1.telemetry with { fallback_executions = eng1.telemetry.fallback_executions + 1 };
+              (host with { engine = eng1 with { telemetry = tel } }, #rchFallback)
+            },
+          },
+        }
+      },
+    },
+  }
+};
+
+/// Resolves and verifies resident handle [handle_id] for invocation with [dynamic_args]
+/// (`RtCompileHost::invoke_handle`).
+///
+/// Returns `#ok((target_func, effective_args))`, `#err(6)` (`TYPE_MISMATCH`) for an unknown handle ID, or
+/// `#err(11)` (`PERMISSION_DENIED`) if the compiled handle was evicted from `host.engine`.
+rt_host_invoke_handle(host: RtJitCompileHost, handle_id: int, dynamic_args: [int]) -> #ok((FuncId, [int]))
+  | #err(int) = if handle_id < 0 || handle_id >= host.handles.len { #err(6) } else {
+  match host.handles[handle_id] {
+    #outOfBounds -> #err(6),
+    rec -> match host.engine.handles.get(rec.key_hex) {
+      #notFound -> #err(11),
+      _ -> {
+        eff_args = if rec.surviving_params.len != dynamic_args.len {
+          project_surviving_args(rec.static_slots, dynamic_args, rec.surviving_params)
+        } else { dynamic_args };
+        #ok((rec.target_func, eff_args))
+      },
+    },
+  }
+};
+
+/// Reclaims [engine] from [host] while resetting the host's engine slot cleanly (`run_unit_with_rt_compile`).
+///
+/// ## Params
+/// - [host]: Completed [RtJitCompileHost].
+///
+/// ## Returns
+/// Pair `(reclaimed_engine, reset_host)`.
+rt_host_reclaim_engine(host: RtJitCompileHost) -> (RtJitEngine, RtJitCompileHost) {
+  empty_eng = rt_jit_engine_new(1);
+  (host.engine, host with { engine = empty_eng })
+}

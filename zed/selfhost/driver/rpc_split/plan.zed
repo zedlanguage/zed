@@ -38,7 +38,7 @@ import hash.hasher.{hasher_with_domain};
 
 import zir.arr.{get_str};
 
-/// Computes the route-specific BLAKE3 [RpcWireSchemaDigest] matching Rust `compute_route_wire_digest`.
+/// Computes the route-specific BLAKE3 `RpcWireSchemaDigest` matching Rust `compute_route_wire_digest`.
 ///
 /// ## Params
 /// - [handshake_digest]: Underlying cut handshake digest.
@@ -47,7 +47,7 @@ import zir.arr.{get_str};
 /// - [wire_mode]: Bijective wire codec mode.
 ///
 /// ## Returns
-/// Route-specific [RpcWireSchemaDigest].
+/// Route-specific `RpcWireSchemaDigest`.
 compute_route_wire_digest(
   handshake_digest: Digest,
   grammar_combined_digest: Digest,
@@ -69,7 +69,7 @@ compute_route_wire_digest(
   RpcWireSchemaDigest(digest: d)
 }
 
-/// Computes the global BLAKE3 [RpcWireSchemaDigest] matching Rust `compute_global_wire_digest`.
+/// Computes the global BLAKE3 `RpcWireSchemaDigest` matching Rust `compute_global_wire_digest`.
 ///
 /// ## Params
 /// - [handshake_digest]: Cut handshake digest.
@@ -78,7 +78,7 @@ compute_route_wire_digest(
 /// - [store_pins]: Sorted server store pins.
 ///
 /// ## Returns
-/// Global [RpcWireSchemaDigest].
+/// Global `RpcWireSchemaDigest`.
 compute_global_wire_digest(
   handshake_digest: Digest,
   grammar_combined_digest: Digest,
@@ -120,7 +120,7 @@ compute_global_wire_digest(
 /// - [server_art_digest]: Server dispatch artifact digest.
 ///
 /// ## Returns
-/// 256-bit split-plan [Digest].
+/// 256-bit split-plan `Digest`.
 compute_split_digest(
   service_name: Utf8String,
   cut_plan_digest: Digest,
@@ -157,10 +157,10 @@ local sort_routes(routes: [RpcRouteBinding]) -> [RpcRouteBinding] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + 2 * width < n then lo + 2 * width else n;
-        merged = loop {
+        out' = loop {
           initial i = lo;
           initial j = mid;
-          initial .m: [RpcRouteBinding] = [];
+          initial .m = out;
           while i < mid || j < hi;
           ra = cur[i] else #outOfBounds -> dummy;
           rb = cur[j] else #outOfBounds -> dummy;
@@ -172,7 +172,6 @@ local sort_routes(routes: [RpcRouteBinding]) -> [RpcRouteBinding] {
             j' = j + 1;
           };
         }.m;
-        out' = out.concat(merged);
         lo' = lo + 2 * width;
       }.out;
       cur' = next;

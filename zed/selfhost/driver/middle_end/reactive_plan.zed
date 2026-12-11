@@ -1,0 +1,490 @@
+//! Five-tier `ChangeStratum` lattice, four-axis `ReactivityProfile`, `WaveRootSpec`, and iterative
+//! `plan_reactivity` solver for `driver.middle_end.reactive_pass`.
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/reactive_pass.rs (`design/05-07 §§2–8`) in pure `DotAssign` Zed.
+
+import ds.id.{fill_ints, set_int};
+
+import num.int.convert.{U64_MAX};
+
+import resolve.deps.text.{int_to_str};
+
+import zir.arr.{get_int};
+
+import zir.ir.{Node, Region, ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.ir_ops.{IdSpan};
+
+/// Five-tier totally ordered variability stratum lattice (`zed_stage::reactive::ChangeStratum`).
+///
+/// ## Variants
+/// - [#csStatic]: Known completely at compile time.
+/// - [#csInitOnce]: Established once at runtime before waves or loops begin.
+/// - [#csLoopInvariant]: Varies at enclosing loop depth `d`, invariant inside deeper loops.
+/// - [#csWaveReactive]: Inside the forward hot-path transitive closure at wave depth `d`.
+/// - [#csHotTransient]: Uncacheable ceiling (impure effects, `@cryptosafe`/secret, or transients).
+type ChangeStratum = #csStatic | #csInitOnce | #csLoopInvariant(int) | #csWaveReactive(int) | #csHotTransient;
+
+/// Returns the canonical `(tier, depth)` total-order rank pair for [s].
+///
+/// ## Params
+/// - [s]: Variability stratum.
+///
+/// ## Returns
+/// Rank pair `(tier, depth)`.
+change_stratum_order_key(s: ChangeStratum) -> (int, int) = match s {
+  #csStatic -> (0, 0),
+  #csInitOnce -> (1, 0),
+  #csLoopInvariant(d) -> (2, d),
+  #csWaveReactive(d) -> (3, d),
+  #csHotTransient -> (4, 65535),
+};
+
+/// Returns the lattice join (supremum) of [a] and [b].
+///
+/// ## Params
+/// - [a]: Left stratum.
+/// - [b]: Right stratum.
+///
+/// ## Returns
+/// Greater of [a] and [b].
+change_stratum_join(a: ChangeStratum, b: ChangeStratum) -> ChangeStratum {
+  (ta, da) = change_stratum_order_key(a);
+  (tb, db) = change_stratum_order_key(b);
+  if ta > tb || ta == tb && da >= db then a else b
+}
+
+/// Returns `true` iff [s] lies inside the hot-path closure `>= WaveReactive(wave_depth)`.
+///
+/// ## Params
+/// - [s]: Variability stratum.
+/// - [wave_depth]: Active reactive wave depth.
+///
+/// ## Returns
+/// `true` iff hot-path.
+change_stratum_is_hot_path(s: ChangeStratum, wave_depth: int) -> bool {
+  (ts, ds) = change_stratum_order_key(s);
+  ts > 3 || ts == 3 && ds >= wave_depth
+}
+
+/// Returns the canonical remark label for [s].
+///
+/// ## Params
+/// - [s]: Variability stratum.
+///
+/// ## Returns
+/// `"Static"`, `"InitOnce"`, `"LoopInvariant"`, `"WaveReactive"`, or `"HotTransient"`.
+change_stratum_label(s: ChangeStratum) -> Utf8String = match s {
+  #csStatic -> "Static",
+  #csInitOnce -> "InitOnce",
+  #csLoopInvariant(_) -> "LoopInvariant",
+  #csWaveReactive(_) -> "WaveReactive",
+  #csHotTransient -> "HotTransient",
+};
+
+/// Named preset category for [ReactivityProfile] (`ReactivityProfileKind`).
+///
+/// ## Variants
+/// - [#rpkTiny]: Size-constrained microcontrollers / minimal ELFs (`#tiny`).
+/// - [#rpkBalanced]: General `< 1 MB` native binaries (`#balanced`, default).
+/// - [#rpkThroughput]: Long-running servers and numerical pipelines (`#throughput`).
+/// - [#rpkPlayground]: Interactive documentation playground, IDE/LSP, and REPL (`#playground`).
+/// - [#rpkCustom]: Explicit user-customized profile.
+type ReactivityProfileKind = #rpkTiny | #rpkBalanced | #rpkThroughput | #rpkPlayground | #rpkCustom;
+
+/// Returns the canonical lowercase profile tag for [kind].
+///
+/// ## Params
+/// - [kind]: Reactivity profile kind.
+///
+/// ## Returns
+/// `"tiny"`, `"balanced"`, `"throughput"`, `"playground"`, or `"custom"`.
+reactivity_profile_kind_as_str(kind: ReactivityProfileKind) -> Utf8String = match kind {
+  #rpkTiny -> "tiny",
+  #rpkBalanced -> "balanced",
+  #rpkThroughput -> "throughput",
+  #rpkPlayground -> "playground",
+  #rpkCustom -> "custom",
+};
+
+/// Four-axis explicit resource tradeoff profile (`ReactivityProfile`).
+///
+/// ## Fields
+/// - [kind]: Named profile category.
+/// - [compile_work_budget]: Maximum compile-time PE / LUT synthesis steps.
+/// - [compile_weight]: Compile-time weight per saved runtime cycle.
+/// - [lut_code_budget_bytes]: Hard byte cap on static LUTs and specialized `.rodata`.
+/// - [code_size_weight]: Cycles saved required per byte of `.rodata`/code.
+/// - [memo_budget_bytes]: Hard byte cap on runtime `@reactive` / `@memoized` state.
+/// - [mem_weight]: Cycles saved required per byte of runtime memo state.
+/// - [max_untrusted_entries]: Deterministic entry cap for untrusted memo tables.
+/// - [reactive_enabled]: Whether opt-in `@reactive` Rule-4 memoization is active.
+/// - [expected_runs]: Expected dynamic executions for static LUT amortization.
+/// - [expected_waves]: Expected reactive waves for checkpoint amortization.
+struct ReactivityProfile {
+  kind: ReactivityProfileKind,
+  compile_work_budget: int,
+  compile_weight: int,
+  lut_code_budget_bytes: int,
+  code_size_weight: int,
+  memo_budget_bytes: int,
+  mem_weight: int,
+  max_untrusted_entries: int,
+  reactive_enabled: bool,
+  expected_runs: int,
+  expected_waves: int,
+}
+
+/// Built-in `#tiny` [ReactivityProfile] preset.
+///
+/// ## Returns
+/// `#tiny` preset profile.
+reactivity_profile_tiny() -> ReactivityProfile = ReactivityProfile(
+  kind: #rpkTiny,
+  compile_work_budget: 100000,
+  compile_weight: 4,
+  lut_code_budget_bytes: 4096,
+  code_size_weight: 16,
+  memo_budget_bytes: 0,
+  mem_weight: U64_MAX,
+  max_untrusted_entries: 0,
+  reactive_enabled: false,
+  expected_runs: 64,
+  expected_waves: 0,
+);
+
+/// Built-in `#balanced` [ReactivityProfile] preset (default).
+///
+/// ## Returns
+/// `#balanced` preset profile.
+reactivity_profile_balanced() -> ReactivityProfile = ReactivityProfile(
+  kind: #rpkBalanced,
+  compile_work_budget: 10000000,
+  compile_weight: 2,
+  lut_code_budget_bytes: 65536,
+  code_size_weight: 4,
+  memo_budget_bytes: 4194304,
+  mem_weight: 2,
+  max_untrusted_entries: 1024,
+  reactive_enabled: true,
+  expected_runs: 256,
+  expected_waves: 64,
+);
+
+/// Built-in `#throughput` [ReactivityProfile] preset.
+///
+/// ## Returns
+/// `#throughput` preset profile.
+reactivity_profile_throughput() -> ReactivityProfile = ReactivityProfile(
+  kind: #rpkThroughput,
+  compile_work_budget: 100000000,
+  compile_weight: 1,
+  lut_code_budget_bytes: 1048576,
+  code_size_weight: 1,
+  memo_budget_bytes: 67108864,
+  mem_weight: 1,
+  max_untrusted_entries: 16384,
+  reactive_enabled: true,
+  expected_runs: 1024,
+  expected_waves: 256,
+);
+
+/// Built-in `#playground` [ReactivityProfile] preset.
+///
+/// ## Returns
+/// `#playground` preset profile.
+reactivity_profile_playground() -> ReactivityProfile = ReactivityProfile(
+  kind: #rpkPlayground,
+  compile_work_budget: 500000,
+  compile_weight: 4,
+  lut_code_budget_bytes: 32768,
+  code_size_weight: 8,
+  memo_budget_bytes: 16777216,
+  mem_weight: 1,
+  max_untrusted_entries: 4096,
+  reactive_enabled: true,
+  expected_runs: 128,
+  expected_waves: 128,
+);
+
+/// Explicit root classification and domain/security seeds for [plan_reactivity] (`WaveRootSpec`).
+///
+/// ## Fields
+/// - [wave_depth]: Active reactive wave nesting depth.
+/// - [init_once_values]: Runtime values established once before waves/loops begin.
+/// - [wave_values]: Dynamic values varying on every reactive wave.
+/// - [secret_values]: Secret-tainted values clamped to `#csHotTransient`.
+/// - [secret_nodes]: Nodes inside `@cryptosafe` or explicitly secret-tainted.
+/// - [in_cryptosafe]: When `true`, entire unit executes inside `@cryptosafe`.
+/// - [untrusted_nodes]: Nodes explicitly tagged untrusted.
+/// - [impure_nodes]: Nodes known to perform impure effects.
+/// - [discharged_fallible_nodes]: Fallible nodes whose failure atoms are statically discharged.
+/// - [loop_min_trips]: Statically proved minimum trip count per `Theta` loop node.
+struct WaveRootSpec {
+  wave_depth: int,
+  init_once_values: Set(int),
+  wave_values: Set(int),
+  secret_values: Set(int),
+  secret_nodes: Set(int),
+  in_cryptosafe: bool,
+  untrusted_nodes: Set(int),
+  impure_nodes: Set(int),
+  discharged_fallible_nodes: Set(int),
+  loop_min_trips: Map(int, int),
+}
+
+/// Constructs an empty default [WaveRootSpec].
+///
+/// ## Returns
+/// Default empty [WaveRootSpec].
+wave_root_spec_default() -> WaveRootSpec = WaveRootSpec(
+  wave_depth: 0,
+  init_once_values: Set(),
+  wave_values: Set(),
+  secret_values: Set(),
+  secret_nodes: Set(),
+  in_cryptosafe: false,
+  untrusted_nodes: Set(),
+  impure_nodes: Set(),
+  discharged_fallible_nodes: Set(),
+  loop_min_trips: Map(),
+);
+
+/// Deterministic placement action chosen by the five reactive staging rules (`ReactiveAction`).
+///
+/// ## Variants
+/// - [#raFoldStatic]: Rule 1 compile-time constant folding.
+/// - [#raEmitStaticLut]: Rule 2 static LUT `(entries, table_bytes)`.
+/// - [#raHoistInitOnce]: Rule 3a one-shot hoisting into session slot.
+/// - [#raHoistLoopInvariant]: Rule 3b loop-invariant hoisting `(target_depth, lazy_guarded)`.
+/// - [#raMemoCheckpoint]: Rule 4 bounded memo checkpoint `(entry_bytes, density_score, max_entries)`.
+/// - [#raInlineRecompute]: Rule 5 ordinary inline recomputation.
+type ReactiveAction = #raFoldStatic
+  | #raEmitStaticLut(int, int)
+  | #raHoistInitOnce
+  | #raHoistLoopInvariant(int, bool)
+  | #raMemoCheckpoint(int, int, int)
+  | #raInlineRecompute;
+
+/// Returns the canonical remark label for [action].
+///
+/// ## Params
+/// - [action]: Reactive placement action.
+///
+/// ## Returns
+/// Canonical string tag.
+reactive_action_label(action: ReactiveAction) -> Utf8String = match action {
+  #raFoldStatic -> "FoldStatic",
+  #raEmitStaticLut(_, _) -> "EmitStaticLut",
+  #raHoistInitOnce -> "HoistInitOnce",
+  #raHoistLoopInvariant(_, _) -> "HoistLoopInvariant",
+  #raMemoCheckpoint(_, _, _) -> "MemoCheckpoint",
+  #raInlineRecompute -> "InlineRecompute",
+};
+
+/// One per-node explainability remark inside [ReactivityPlan].
+///
+/// ## Fields
+/// - [node]: Target `NodeId`.
+/// - [stratum]: Assigned [ChangeStratum].
+/// - [action]: Chosen [ReactiveAction].
+/// - [est_cycles_saved]: Estimated cycles saved.
+/// - [bytes_spent]: Accounted bytes spent.
+/// - [reason]: Structured Rust `ReactiveReason` name.
+struct ReactiveRemark {
+  node: NodeId,
+  stratum: ChangeStratum,
+  action: ReactiveAction,
+  est_cycles_saved: int,
+  bytes_spent: int,
+  reason: Utf8String,
+}
+
+/// Complete placement plan produced by [plan_reactivity] (`ReactivityPlan`).
+///
+/// ## Fields
+/// - [profile]: Active [ReactivityProfile].
+/// - [value_strata]: Per-value [ChangeStratum] indexed by `ValueId`.
+/// - [node_actions]: Per-node [ReactiveAction] indexed by `NodeId`.
+/// - [hot_path_nodes]: Sorted `NodeId`s in the forward hot-path closure.
+/// - [remarks]: Per-node explainability remarks.
+/// - [compile_work_used]: Consumed compile work steps.
+/// - [lut_bytes_used]: Consumed `.rodata` LUT bytes.
+/// - [memo_bytes_used]: Consumed runtime memo bytes.
+struct ReactivityPlan {
+  profile: ReactivityProfile,
+  value_strata: [ChangeStratum],
+  node_actions: [ReactiveAction],
+  hot_path_nodes: [NodeId],
+  remarks: [ReactiveRemark],
+  compile_work_used: int,
+  lut_bytes_used: int,
+  memo_bytes_used: int,
+}
+
+/// Formats [plan] into the exact plain-text `--remarks=reactive` header and remark table.
+///
+/// Mirrors `zed_stage::reactive::format_remarks_table` byte-for-byte.
+///
+/// ## Params
+/// - [plan]: Computed [ReactivityPlan].
+///
+/// ## Returns
+/// Formatted multi-line table string.
+format_remarks_table(plan: ReactivityPlan) -> Utf8String {
+  hdr = "reactive-plan profile=#"
+    ++ reactivity_profile_kind_as_str(plan.profile.kind)
+    ++ " compile_work="
+    ++ int_to_str(plan.compile_work_used)
+    ++ " lut_bytes="
+    ++ int_to_str(plan.lut_bytes_used)
+    ++ " memo_bytes="
+    ++ int_to_str(plan.memo_bytes_used)
+    ++ " hot_path="
+    ++ int_to_str(plan.hot_path_nodes.len)
+    ++ "\n";
+  def_r = ReactiveRemark(
+    node: 0,
+    stratum: #csStatic,
+    action: #raInlineRecompute,
+    est_cycles_saved: 0,
+    bytes_spent: 0,
+    reason: "",
+  );
+  loop i {
+    initial .out = hdr;
+    while i < plan.remarks.len;
+    r = plan.remarks[i] else #outOfBounds -> def_r;
+    out' = out
+      ++ "  n"
+      ++ int_to_str(r.node)
+      ++ " stratum="
+      ++ change_stratum_label(r.stratum)
+      ++ " action="
+      ++ reactive_action_label(r.action)
+      ++ " saved="
+      ++ int_to_str(r.est_cycles_saved)
+      ++ " bytes_spent="
+      ++ int_to_str(r.bytes_spent)
+      ++ " reason="
+      ++ r.reason
+      ++ "\n";
+  }.out
+}
+
+/// Reads `xs[idx]` safely with `#csHotTransient` fallback.
+local get_stratum(xs: [ChangeStratum], idx: int) -> ChangeStratum = if idx >= 0 && idx < xs.len {
+  xs[idx] else #outOfBounds -> #csHotTransient
+} else { #csHotTransient };
+
+/// Updates `xs[idx]` at `RC=1` after explicit bounds check.
+local set_stratum(xs: [ChangeStratum], idx: int, v: ChangeStratum) -> [ChangeStratum] = if idx >= 0
+  && idx < xs.len { xs.set(idx, v) else #outOfBounds -> [] } else { xs };
+
+/// Classifies a single node [nid] and updates [vs] outputs, returning `(vs', stratum, action, remark)`.
+local classify_reactive_node(
+  m: ZirModule,
+  spec: WaveRootSpec,
+  r_depth: [int],
+  vs: [ChangeStratum],
+  nid: NodeId,
+) -> ([ChangeStratum], ChangeStratum, ReactiveAction, ReactiveRemark) {
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  nd = m.nodes[nid] else #outOfBounds -> def_n;
+  ins = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+  in_s = loop k {
+    initial .acc: ChangeStratum = #csStatic;
+    while k < ins.len;
+    acc' = change_stratum_join(acc, get_stratum(vs, get_int(ins, k, -1)));
+  }.acc;
+  is_secret = spec.in_cryptosafe || spec.secret_nodes.contains(nid);
+  is_impure = spec.impure_nodes.contains(nid) || match nd.kind { #portCall(_, _) -> true, _ -> false };
+  node_s: ChangeStratum = if is_secret || is_impure { #csHotTransient } else { in_s };
+  outs = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+  vs_next = loop k {
+    initial .cur = vs;
+    while k < outs.len;
+    cur' = set_stratum(cur, get_int(outs, k, -1), node_s);
+  }.cur;
+  in_theta = get_int(r_depth, nd.region, 0) > 0;
+  act: ReactiveAction = if is_secret || is_impure { #raInlineRecompute } else {
+    match node_s {
+      #csStatic -> #raFoldStatic,
+      #csInitOnce -> if in_theta then #raHoistInitOnce else #raInlineRecompute,
+      #csLoopInvariant(d) -> if in_theta then #raHoistLoopInvariant(d, false) else #raInlineRecompute,
+      _ -> #raInlineRecompute,
+    }
+  };
+  reason = if is_secret { "CryptosafeSecretCeiling" } else if is_impure { "ImpureEffectBarrier" } else {
+    match act {
+      #raFoldStatic -> "StaticFoldProfitable",
+      #raHoistInitOnce -> "InitOnceHoisted",
+      #raHoistLoopInvariant(_, _) -> "LoopInvariantHoisted",
+      _ -> "InlineRecompute",
+    }
+  };
+  rem = ReactiveRemark(node: nid, stratum: node_s, action: act, est_cycles_saved: 0, bytes_spent: 0, reason:);
+  (vs_next, node_s, act, rem)
+}
+
+/// Computes a conservative `O(V + E)` [ReactivityPlan] over [m] under [spec] and [profile].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [spec]: Root strata and taint/effect seeds.
+/// - [profile]: Active four-axis [ReactivityProfile].
+///
+/// ## Returns
+/// Deterministic [ReactivityPlan].
+plan_reactivity(m: ZirModule, spec: WaveRootSpec, profile: ReactivityProfile) -> ReactivityPlan {
+  val_s0 = loop vid {
+    initial .vs: [ChangeStratum] = [];
+    while vid < m.values.len;
+    s: ChangeStratum = if spec.in_cryptosafe || spec.secret_values.contains(vid) {
+      #csHotTransient
+    } else if spec.wave_values.contains(vid) {
+      #csWaveReactive(spec.wave_depth)
+    } else if spec.init_once_values.contains(vid) { #csInitOnce } else { #csStatic };
+    vs' = vs.push(s);
+  }.vs;
+  def_r = Region(kind: #function, params: [], nodes: [], results: []);
+  r_depth = loop rid {
+    initial .ds = fill_ints(m.regions.len, 0);
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> def_r;
+    if reg.kind == #thetaBody {
+      ds' = set_int(ds, rid, 1);
+    };
+  }.ds;
+  st = loop nid {
+    initial .vs = val_s0;
+    initial .acts: [ReactiveAction] = [];
+    initial .hot: [NodeId] = [];
+    initial .rems: [ReactiveRemark] = [];
+    while nid < m.nodes.len;
+    (vs_next, node_s, act, rem) = classify_reactive_node(m, spec, r_depth, vs, nid);
+    vs' = vs_next;
+    acts' = acts.push(act);
+    if change_stratum_is_hot_path(node_s, spec.wave_depth) {
+      hot' = hot.push(nid);
+    };
+    rems' = rems.push(rem);
+  };
+  ReactivityPlan(
+    profile:,
+    value_strata: st.vs,
+    node_actions: st.acts,
+    hot_path_nodes: st.hot,
+    remarks: st.rems,
+    compile_work_used: 0,
+    lut_bytes_used: 0,
+    memo_bytes_used: 0,
+  )
+}

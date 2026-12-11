@@ -108,7 +108,7 @@ evict_mark_restored(ev0: EvictState, g: DirtyConeGraph, id: ConeNodeId) -> Evict
     ev1 = ev0 with { evicted_nodes = ev0.evicted_nodes.remove(id.raw), evicted_derived_preds = dp };
     if ev1.evicted_ancestors_dirty { ev1 } else {
       cur_gen = ev1.evict_gen;
-      w0: [ConeNodeId] = if derived then [id].concat(graph_succs(g, id)) else [id];
+      w0: [ConeNodeId] = if derived then push_cone_ids([id], graph_succs(g, id)) else [id];
       loop {
         initial .ev = ev1;
         initial work = w0;
@@ -365,3 +365,17 @@ evict_sweep_older_epochs(
   };
   (st.pres, st.removed)
 }
+
+/// Appends every [ConeNodeId] from [src] onto [dst] in `O(|src|)` amortized time.
+///
+/// ## Params
+/// - [dst]: Destination array.
+/// - [src]: Elements to append.
+///
+/// ## Returns
+/// Updated array with [src] appended.
+push_cone_ids(dst: [ConeNodeId], src: [ConeNodeId]) -> [ConeNodeId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> cone_node_id(0));
+}.out;

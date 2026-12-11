@@ -131,6 +131,9 @@ local run_query_mode(env: QueryEnv, mode: QueryMode) -> #ok(
     #ok(("calls", name, #none, collect_call_hits_scan(env, name, targets)))
   },
   #usesPort(port) -> #ok(("uses-port", port, #none, collect_port_hits_scan(env, port))),
+  #typeSig(_) -> #err(rt_err("semantic query handled earlier")),
+  #byHash(_) -> #err(rt_err("semantic query handled earlier")),
+  #duplicates -> #err(rt_err("semantic query handled earlier")),
 };
 
 /// Finds all user definitions matching [name] (`foo` or `Type.method`), preferring top-level definitions.

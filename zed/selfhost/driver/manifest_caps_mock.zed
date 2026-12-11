@@ -1,0 +1,213 @@
+//! Deterministic CLI mock port fixture specification builder (`R5-01a/test-doubles`).
+//!
+//! Mirrors: crates/zed-driver/src/manifest_caps.rs (`build_mock_port_host`, `apply_mock_spec_line`).
+
+import driver.s2_core.text.{
+  parse_dec_int,
+  parse_dec_uint,
+  str_find_byte_from,
+  str_strip_trailing_cr,
+  str_to_byte_list,
+  utf8_width_at,
+};
+
+import driver.s2_core.types.{DriverError, PortCaps};
+
+import resolve.deps.text.{str_byte, str_slice_bytes, str_split_byte, str_strip_prefix, str_trim};
+
+import rt.word_atoms.{u64_max};
+
+import zir.arr.{get_str};
+
+/// One scripted process execution outcome inside a deterministic [MockPortSpec].
+///
+/// ## Fields
+/// - [executable]: Exact executable path matched.
+/// - [args]: Exact argument list matched.
+/// - [exit_code]: Scripted process exit code (`0` for success).
+/// - [stdout]: Scripted stdout bytes (`0..=255`).
+/// - [stderr]: Scripted stderr bytes (`0..=255`).
+struct MockProcScript {
+  executable: Utf8String,
+  args: [Utf8String],
+  exit_code: int,
+  stdout: [int],
+  stderr: [int],
+}
+
+/// Pure deterministic mock port host configuration mirroring `zed_rt::MockPortHost` setup.
+///
+/// ## Fields
+/// - [caps]: Enforced `PortCaps`.
+/// - [clock_wall_ns]: Initial virtual wall-clock timestamp in nanoseconds.
+/// - [clock_mono_ns]: Initial virtual monotonic timestamp in nanoseconds.
+/// - [clock_step_ns]: Nanosecond advance per clock query.
+/// - [stdin_text]: Scripted stdin UTF-8 content.
+/// - [files]: Virtual file map (`path -> bytes`).
+/// - [procs]: Scripted child process runs.
+struct MockPortSpec {
+  caps: PortCaps,
+  clock_wall_ns: int,
+  clock_mono_ns: int,
+  clock_step_ns: int,
+  stdin_text: Utf8String,
+  files: Map(Utf8String, [int]),
+  procs: [MockProcScript],
+}
+
+/// Replaces literal `\n` two-byte escape sequences in [s] with newline characters.
+local unescape_nl(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  loop {
+    initial i = 0;
+    initial .out = "";
+    while i < n;
+    b0 = str_byte(s, i);
+    if b0 == 92 && i + 1 < n && str_byte(s, i + 1) == 110 {
+      out' = out ++ "\n";
+      i' = i + 2;
+    } else {
+      w = utf8_width_at(s, i);
+      out' = out ++ str_slice_bytes(s, i, i + w);
+      i' = i + w;
+    };
+  }.out
+}
+
+/// Parses a `clock=wall,mono,step` mock fixture value.
+local apply_mock_clock(host: MockPortSpec, val: Utf8String) -> #ok(MockPortSpec) | #err(DriverError) {
+  parts = str_split_byte(val, 44);
+  if parts.len != 3 {
+    #err(#errRuntime("invalid mock clock spec `" ++ val ++ "` (expected wall,mono,step)"))
+  } else {
+    p0 = get_str(parts, 0, "");
+    p1 = get_str(parts, 1, "");
+    p2 = get_str(parts, 2, "");
+    match parse_dec_uint(p0) {
+      #none -> #err(#errRuntime("invalid clock wall `" ++ p0 ++ "`")),
+      #some(wall) -> match parse_dec_uint(p1) {
+        #none -> #err(#errRuntime("invalid clock mono `" ++ p1 ++ "`")),
+        #some(mono) -> match parse_dec_uint(p2) {
+          #none -> #err(#errRuntime("invalid clock step `" ++ p2 ++ "`")),
+          #some(step) -> if wall > u64_max() || mono > u64_max() || step > u64_max() {
+            #err(#errRuntime("clock spec integer exceeds u64 range"))
+          } else { #ok(host with { clock_wall_ns = wall, clock_mono_ns = mono, clock_step_ns = step }) },
+        },
+      },
+    }
+  }
+}
+
+/// Parses a `proc:<exe>|<args>=<status>|<stdout>|<stderr>` mock fixture line.
+local apply_mock_proc(host: MockPortSpec, proc_spec: Utf8String, val: Utf8String, line: Utf8String) -> #ok(
+  MockPortSpec,
+)
+  | #err(DriverError) {
+  p_pipe = str_find_byte_from(proc_spec, 0, 124);
+  exe = if p_pipe < 0 then proc_spec else str_slice_bytes(proc_spec, 0, p_pipe);
+  args: [Utf8String] = if p_pipe < 0 { [] } else {
+    raw_args = str_slice_bytes(proc_spec, p_pipe + 1, proc_spec.byte_len);
+    if raw_args.byte_len == 0 then [] else str_split_byte(raw_args, 44)
+  };
+  v_p1 = str_find_byte_from(val, 0, 124);
+  status_s = if v_p1 < 0 then val else str_slice_bytes(val, 0, v_p1);
+  (out_s, err_s) = if v_p1 < 0 { ("", "") } else {
+    v_p2 = str_find_byte_from(val, v_p1 + 1, 124);
+    if v_p2 < 0 { (str_slice_bytes(val, v_p1 + 1, val.byte_len), "") } else {
+      (str_slice_bytes(val, v_p1 + 1, v_p2), str_slice_bytes(val, v_p2 + 1, val.byte_len))
+    }
+  };
+  match parse_dec_int(status_s) {
+    #none -> #err(#errRuntime("invalid proc status in `" ++ line ++ "`")),
+    #some(code) -> {
+      entry = MockProcScript(
+        executable: exe,
+        args:,
+        exit_code: code,
+        stdout: str_to_byte_list(unescape_nl(out_s)),
+        stderr: str_to_byte_list(unescape_nl(err_s)),
+      );
+      #ok(host with { procs = host.procs.push(entry) })
+    },
+  }
+}
+
+/// Applies one non-empty, non-comment mock port spec line (`key=value`) to [host].
+local apply_mock_spec_line(host: MockPortSpec, line: Utf8String) -> #ok(MockPortSpec) | #err(DriverError) {
+  eq_pos = str_find_byte_from(line, 0, 61);
+  if eq_pos < 0 {
+    #err(#errRuntime("invalid mock port spec line (expected key=value): `" ++ line ++ "`"))
+  } else {
+    key = str_slice_bytes(line, 0, eq_pos);
+    val = str_slice_bytes(line, eq_pos + 1, line.byte_len);
+    if key == "stdin" { #ok(host with { stdin_text = unescape_nl(val) }) } else if key == "clock" {
+      apply_mock_clock(host, val)
+    } else {
+      match str_strip_prefix(key, "file:") {
+        #none -> match str_strip_prefix(key, "proc:") {
+          #none -> #err(#errRuntime("unknown mock port spec key `" ++ key ++ "`")),
+          proc_spec -> apply_mock_proc(host, proc_spec, val, line),
+        },
+        fpath -> if fpath.byte_len == 0 {
+          #err(#errRuntime("empty mock file path in `" ++ line ++ "`"))
+        } else {
+          content = unescape_nl(val);
+          #ok(host with { files = host.files.set(fpath, str_to_byte_list(content)) })
+        },
+      }
+    }
+  }
+}
+
+/// Builds a deterministic [MockPortSpec] configured with [caps], anchored virtual clock
+/// `(1_700_000_000_000_000_000, 1_000_000, 1_000)`, default scripted stdin/proc entries, and optional
+/// line-based fixture overrides from [spec_text].
+///
+/// ## Params
+/// - [caps]: Capability grants (`PortCaps`).
+/// - [spec_text]: Optional raw fixture text (`#none` for defaults only).
+///
+/// ## Returns
+/// `#ok(MockPortSpec)` or `#err(DriverError)`.
+build_mock_port_host_spec(caps: PortCaps, spec_text: Utf8String | #none) -> #ok(MockPortSpec)
+  | #err(DriverError) {
+  default_echo = MockProcScript(
+    executable: "/bin/echo",
+    args: ["hello"],
+    exit_code: 0,
+    stdout: str_to_byte_list("hello\n"),
+    stderr: [],
+  );
+  base = MockPortSpec(
+    caps:,
+    clock_wall_ns: 1700000000000000000,
+    clock_mono_ns: 1000000,
+    clock_step_ns: 1000,
+    stdin_text: "mock-line-1\nmock-line-2\n",
+    files: Map(),
+    procs: [default_echo],
+  );
+  match spec_text {
+    #none -> #ok(base),
+    raw -> {
+      lines = str_split_byte(raw, 10);
+      st = loop i {
+        initial .cur = base;
+        initial .err: DriverError | #none = #none;
+        while i < lines.len && match err { #none -> true, _ -> false };
+        trimmed = str_trim(str_strip_trailing_cr(get_str(lines, i, "")));
+        if trimmed.byte_len > 0 && str_byte(trimmed, 0) != 35 {
+          match apply_mock_spec_line(cur, trimmed) {
+            #ok(nxt) -> {
+              cur' = nxt;
+            },
+            #err(e) -> {
+              err' = e;
+            },
+          };
+        };
+      };
+      match st.err { #none -> #ok(st.cur), e -> #err(e) }
+    },
+  }
+}

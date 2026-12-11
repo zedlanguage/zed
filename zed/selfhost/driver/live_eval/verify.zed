@@ -47,7 +47,7 @@ import zir.rc_verify.{verify_rc_balance};
 
 import zir.validate.{validate_module};
 
-/// Verifies an externally constructed, `mix`-specialized, or runtime-assembled [ZirModule] fail-closed before
+/// Verifies an externally constructed, `mix`-specialized, or runtime-assembled `ZirModule` fail-closed before
 /// interpretation or W^X splicing.
 ///
 /// Mirrors `live_eval::verify::build_external_artifact`.

@@ -1,0 +1,267 @@
+//! Deterministic wave checkpoints, `O(1)` seek / `O(log W)` epoch lookup, and `Replay`/`Continue` JSON
+//! reporting backing `driver.live_debug` (`R9-01b/live-debug`, `design/06-01 §1.6`).
+//!
+//! Mirrors: crates/zed-driver/src/live_debug.rs
+
+import driver.agent_json.{
+  json_begin_obj,
+  json_end_obj,
+  json_field_int,
+  json_field_raw,
+  json_field_str,
+  json_finish,
+  json_writer_new,
+};
+
+import driver.live_debug.nan_origin.{NanOriginReport, nan_origin_render_json};
+
+import driver.port_replay.{ContinueTier, WaveBatch, WaveReplayReport};
+
+import driver.port_replay.exec.{WaveLogEvent, WaveOutcome};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import zir.arr.{get_int};
+
+/// Single deterministic wave checkpoint inside a [LiveDebugTimeline].
+///
+/// Mirrors `live_debug::DebugCheckpoint`.
+///
+/// ## Fields
+/// - [wave_index]: Zero-based dense index inside `timeline.checkpoints`.
+/// - [wave_epoch]: Monotonic wave epoch from `WaveBatch.stamp.wave_epoch`.
+/// - [source_digest]: Content digest of the source program executing at this checkpoint.
+/// - [schema_hash]: Active persisted state schema hash at this checkpoint.
+/// - [state_digest]: Chained BLAKE3 digest summarizing inputs and outputs up to this wave.
+/// - [emitted_stdout_bytes]: Cumulative `stdout` bytes recorded up to and including this wave.
+/// - [emitted_stderr_bytes]: Cumulative `stderr` bytes recorded up to and including this wave.
+struct DebugCheckpoint {
+  wave_index: int,
+  wave_epoch: int,
+  source_digest: Digest,
+  schema_hash: int,
+  state_digest: Digest,
+  emitted_stdout_bytes: int,
+  emitted_stderr_bytes: int,
+}
+
+/// Recorded time-travel timeline with dense `O(1)` checkpoints and lossless recorded events.
+///
+/// Mirrors `live_debug::LiveDebugTimeline`.
+///
+/// ## Fields
+/// - [source]: Active unit source text at recording time.
+/// - [source_digest]: BLAKE3 digest of `source`.
+/// - [schema_hash]: Active state schema hash.
+/// - [run_canonical]: Canonical output of the recorded program (`live_objects == 0`).
+/// - [recorded_log]: Recorded lossless `[WaveLogEvent]` replay stream.
+/// - [checkpoints]: Dense array of per-wave deterministic checkpoints (`O(1)` seek).
+/// - [recorded_outcomes]: Per-wave observable outcomes recorded during capture.
+/// - [nan_report]: Optional `--debug-nan-origin` provenance report.
+struct LiveDebugTimeline {
+  source: Utf8String,
+  source_digest: Digest,
+  schema_hash: int,
+  run_canonical: Utf8String,
+  recorded_log: [WaveLogEvent],
+  checkpoints: [DebugCheckpoint],
+  recorded_outcomes: [WaveOutcome],
+  nan_report: NanOriginReport,
+}
+
+/// `O(1)` zero-allocation direct indexed seek to checkpoint [wave_index] inside [tl].
+///
+/// Mirrors `LiveDebugTimeline::seek_checkpoint_o1`.
+///
+/// ## Params
+/// - [tl]: Recorded [LiveDebugTimeline].
+/// - [wave_index]: Zero-based checkpoint index.
+///
+/// ## Returns
+/// `#some(DebugCheckpoint)` or `#none`.
+timeline_seek_checkpoint_o1(tl: LiveDebugTimeline, wave_index: int) -> #none
+  | #some(DebugCheckpoint) = if wave_index < 0 || wave_index >= tl.checkpoints.len { #none } else {
+  match tl.checkpoints[wave_index] { #outOfBounds -> #none, cp -> #some(cp) }
+};
+
+/// `O(log W)` binary-search lookup of a checkpoint by [wave_epoch] inside [tl].
+///
+/// Mirrors `LiveDebugTimeline::find_checkpoint_by_epoch`.
+///
+/// ## Params
+/// - [tl]: Recorded [LiveDebugTimeline].
+/// - [wave_epoch]: Target monotonic wave epoch.
+///
+/// ## Returns
+/// `#some(DebugCheckpoint)` or `#none`.
+timeline_find_checkpoint_by_epoch(tl: LiveDebugTimeline, wave_epoch: int) -> #none | #some(DebugCheckpoint) {
+  n = tl.checkpoints.len;
+  found = loop {
+    initial lo = 0;
+    initial hi = n;
+    initial .hit = -1;
+    while lo < hi && hit < 0;
+    mid = lo + shr(hi - lo, 1);
+    match tl.checkpoints[mid] {
+      #outOfBounds -> {
+        hi' = mid;
+      },
+      cp -> if cp.wave_epoch == wave_epoch {
+        hit' = mid;
+      } else if cp.wave_epoch < wave_epoch {
+        lo' = mid + 1;
+      } else {
+        hi' = mid;
+      },
+    };
+  }.hit;
+  if found < 0 then #none else timeline_seek_checkpoint_o1(tl, found)
+}
+
+/// Live-edit resume semantics (`design/06-01 §1.6`).
+///
+/// Mirrors `live_debug::ReplayContinueMode`.
+///
+/// ## Variants
+/// - `#rcReplay`: Re-evaluate edited program from wave 0 over recorded inputs without re-emitting outputs.
+/// - `#rcContinue`: Resume from `(checkpoint_wave, new_schema_hash, migration_ok)` with 3-tier validation.
+type ReplayContinueMode = #rcReplay | #rcContinue(int, int, #none | #some(bool));
+
+/// Deterministic report returned by `live_debug_apply_edit_and_resume`.
+///
+/// Mirrors `live_debug::ReplayContinueReport`.
+///
+/// ## Fields
+/// - [mode_tag]: `"replay"` or `"continue"`.
+/// - [continue_tier]: Three-tier `Continue` compatibility classification when continuing.
+/// - [waves_replayed]: Number of waves strictly replayed from the recorded log.
+/// - [live_waves_continued]: Number of new waves executed live after checkpoint handoff.
+/// - [prior_outputs_suppressed]: Count of pre-edit external output waves suppressed from re-emission.
+/// - [edited_run_canonical]: Canonical output of the edited program (`live_objects == 0`).
+/// - [edited_live_objects]: Live heap objects after executing the edited program (guaranteed `0`).
+/// - [nan_report]: Debug-only `--debug-nan-origin` provenance report for the edited program.
+/// - [replay_report]: Underlying wave-boundary replay verification report.
+struct ReplayContinueReport {
+  mode_tag: Utf8String,
+  continue_tier: ContinueTier | #none,
+  waves_replayed: int,
+  live_waves_continued: int,
+  prior_outputs_suppressed: int,
+  edited_run_canonical: Utf8String,
+  edited_live_objects: int,
+  nan_report: NanOriginReport,
+  replay_report: WaveReplayReport,
+}
+
+/// Returns the canonical lowercase label for a [ContinueTier].
+local continue_tier_label(tier: ContinueTier) -> Utf8String = match tier {
+  #ctExactReuse -> "exact_reuse",
+  #ctRecomputeDownstream -> "recompute_downstream",
+  #ctRequiresMigration -> "requires_migration",
+};
+
+/// Renders a strict RFC-8259 JSON summary (`schema = "zed.debug.replay_continue.v1"`).
+///
+/// Mirrors `ReplayContinueReport::render_json`.
+///
+/// ## Params
+/// - [rep]: Target [ReplayContinueReport].
+///
+/// ## Returns
+/// RFC-8259 JSON string.
+replay_continue_render_json(rep: ReplayContinueReport) -> Utf8String {
+  w0 = json_begin_obj(json_writer_new(512));
+  w1 = json_field_str(w0, "schema", "zed.debug.replay_continue.v1");
+  w2 = json_field_str(w1, "mode", rep.mode_tag);
+  w3 = match rep.continue_tier {
+    #none -> json_field_raw(w2, "continue_tier", "null"),
+    tier -> json_field_str(w2, "continue_tier", continue_tier_label(tier)),
+  };
+  w4 = json_field_int(w3, "waves_replayed", rep.waves_replayed);
+  w5 = json_field_int(w4, "live_waves_continued", rep.live_waves_continued);
+  w6 = json_field_int(w5, "prior_outputs_suppressed", rep.prior_outputs_suppressed);
+  w7 = json_field_str(w6, "edited_run_canonical", rep.edited_run_canonical);
+  w8 = json_field_int(w7, "edited_live_objects", rep.edited_live_objects);
+  w9 = json_field_raw(w8, "nan_origin", nan_origin_render_json(rep.nan_report));
+  json_finish(json_end_obj(w9))
+}
+
+/// Extracts the little-endian 64-bit unsigned prefix of [d].
+///
+/// ## Params
+/// - [d]: Source 256-bit `Digest`.
+///
+/// ## Returns
+/// Little-endian 64-bit unsigned integer prefix.
+digest_prefix_u64(d: Digest) -> int {
+  bs = d.as_bytes;
+  loop i {
+    initial .acc = 0;
+    while i < 8;
+    b = bitAnd(get_int(bs, i, 0), 255);
+    acc' = bitOr(acc, shl(b, i * 8));
+  }.acc
+}
+
+/// Builds chained BLAKE3 `Domain::Module` per-wave [DebugCheckpoint] records bit-identically to Rust.
+///
+/// Mirrors `live_debug::build_checkpoints`.
+///
+/// ## Params
+/// - [source_digest]: Content digest of the active program source.
+/// - [schema_hash]: Active state schema hash.
+/// - [waves]: Ordered wave batches.
+/// - [outcomes]: Matching per-wave observable outcomes.
+///
+/// ## Returns
+/// Dense `[DebugCheckpoint]` array indexed by wave position.
+build_checkpoints(
+  source_digest: Digest,
+  schema_hash: int,
+  waves: [WaveBatch],
+  outcomes: [WaveOutcome],
+) -> [DebugCheckpoint] {
+  n = if waves.len < outcomes.len then waves.len else outcomes.len;
+  loop idx {
+    initial .out: [DebugCheckpoint] = [];
+    initial prev_state = digest_zero();
+    initial cum_out = 0;
+    initial cum_err = 0;
+    while idx < n;
+    (nout, nprev, nco, nce) = match waves[idx] {
+      #outOfBounds -> (out, prev_state, cum_out, cum_err),
+      wave -> match outcomes[idx] {
+        #outOfBounds -> (out, prev_state, cum_out, cum_err),
+        wo -> {
+          co1 = cum_out + wo.stdout.len;
+          ce1 = cum_err + wo.stderr.len;
+          state_digest = hasher_new(#module)
+            .write_str("zed.live_debug.ckpt.v1")
+            .write_bytes(prev_state.as_bytes)
+            .write_bytes(source_digest.as_bytes)
+            .write_u64(schema_hash)
+            .write_u64(wave.stamp.wave_epoch)
+            .write_u64(wave.input_digest)
+            .write_bytes(wo.stdout)
+            .write_bytes(wo.stderr).finish;
+          cp = DebugCheckpoint(
+            wave_index: idx,
+            wave_epoch: wave.stamp.wave_epoch,
+            source_digest:,
+            schema_hash:,
+            state_digest:,
+            emitted_stdout_bytes: co1,
+            emitted_stderr_bytes: ce1,
+          );
+          (out.push(cp), state_digest, co1, ce1)
+        },
+      },
+    };
+    out' = nout;
+    prev_state' = nprev;
+    cum_out' = nco;
+    cum_err' = nce;
+  }.out
+}

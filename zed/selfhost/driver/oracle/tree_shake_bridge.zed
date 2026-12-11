@@ -2,6 +2,8 @@
 //!
 //! Mirrors: crates/zed-driver/src/oracle/tree_shake_bridge.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
+import driver.oracle.{MainLimits, main_limits_effective};
+
 import driver.oracle.fuel_bridge.{FuelLimits, fuel_limits_is_empty, fuel_limits_remap};
 
 import intern.interner.{StringInterner, interner_resolve};
@@ -14,7 +16,7 @@ import zir.ir.{ZirModule};
 
 import zir.ir_ids.{FuncId};
 
-/// Summary of a tree-shake remap pass over a [ZirModule].
+/// Summary of a tree-shake remap pass over a `ZirModule`.
 ///
 /// ## Fields
 /// - [funcs_removed]: Number of unreachable functions pruned.
@@ -24,7 +26,7 @@ struct TreeShakeRemap { funcs_removed: int, func_remap: [#none | #some(int)] }
 /// Returns `true` iff [zir_mod] carries an executable entry function (`main` or `__entry`).
 ///
 /// ## Params
-/// - [zir_mod]: Candidate [ZirModule].
+/// - [zir_mod]: Candidate `ZirModule`.
 /// - [interner]: Optional symbol interner for name verification.
 ///
 /// ## Returns
@@ -46,8 +48,8 @@ has_executable_entry(
 /// Builds sorted deduplicated executable reachability roots from `zir_mod.entry` plus [extra_exports].
 ///
 /// ## Params
-/// - [zir_mod]: Target [ZirModule].
-/// - [extra_exports]: Additional `@export(...)` [FuncId] roots (non-empty for AOT).
+/// - [zir_mod]: Target `ZirModule`.
+/// - [extra_exports]: Additional `@export(...)` `FuncId` roots (non-empty for AOT).
 ///
 /// ## Returns
 /// Sorted unique `[FuncId]` root list.
@@ -111,7 +113,7 @@ build_func_remap_from_reach(live: [bool]) -> TreeShakeRemap {
 /// Maps explicit export `FuncId`s through [res_remap] preserving order and deduplicating.
 ///
 /// ## Params
-/// - [pre_fids]: Pre-PE `@export(...)` [FuncId]s.
+/// - [pre_fids]: Pre-PE `@export(...)` `FuncId`s.
 /// - [res_remap]: Optional residual tree-shake remap.
 ///
 /// ## Returns
@@ -131,3 +133,23 @@ map_explicit_export_fids(pre_fids: [FuncId], res_remap: TreeShakeRemap | #none) 
     seen' = ns;
   }.out
 }
+
+/// Propagated resource limits forwarded into `AotConfig` by `emit_aot_shaken`.
+///
+/// ## Fields
+/// - [stack_limit]: Configured fallback recursion depth.
+/// - [main_limits]: Effective `MainLimits` propagated to the standalone AOT executable.
+struct ShakenAotLimits { stack_limit: int, main_limits: MainLimits }
+
+/// Computes [ShakenAotLimits] forwarding `main_limits` alongside [stack_limit] for `emit_aot_shaken`.
+///
+/// ## Params
+/// - [stack_limit]: Fallback call-frame recursion depth.
+/// - [main_limits]: Configured `MainLimits`.
+///
+/// ## Returns
+/// [ShakenAotLimits] carrying effective limits.
+shaken_aot_limits(stack_limit: int, main_limits: MainLimits) -> ShakenAotLimits = ShakenAotLimits(
+  stack_limit:,
+  main_limits: main_limits_effective(main_limits, stack_limit),
+);

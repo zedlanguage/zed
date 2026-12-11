@@ -1,0 +1,212 @@
+//! Bounded `O(1)` ring queue and deterministic exponential retry policy helpers for
+//! `kernel_port_bridge_tables`.
+//!
+//! Mirrors: crates/zed-driver/src/kernel_port_bridge_ext.rs (pure bounded-queue and retry helpers).
+
+import rt.port_policy.{PolicyErr, policy_sat_add_u64, policy_sat_sub_u64};
+
+import rt.port_types.{
+  CommitStrength,
+  OverflowPolicy,
+  commit_strength_allows_retry_or_hedge,
+  commit_strength_atom_name,
+};
+
+import rt.word.{Word, word_unit};
+
+import rt.word_atoms.{u64_max};
+
+/// Outcome of pushing one `Word` into a [BridgePortQueue].
+///
+/// ## Variants
+/// - [#enqueued]: Item stored into a free ring slot without eviction.
+/// - [#droppedOldest]: Ring full under `#dropOldest`; returns evicted oldest `Word`.
+/// - [#droppedNewest]: Ring full under `#dropNewest`; returns dropped incoming `Word`.
+/// - [#blocked]: Ring full under `#block`; returns unqueued `Word`.
+/// - [#full]: Ring full under `#full`; returns rejected `Word`.
+type QueuePushOutcome = #enqueued
+  | #droppedOldest(Word)
+  | #droppedNewest(Word)
+  | #blocked(Word)
+  | #full(Word);
+
+/// Fixed-capacity `O(1)` ring buffer enforcing `OverflowPolicy` semantics.
+///
+/// ## Fields
+/// - [slots]: Fixed-capacity `Word` ring array (`len == capacity`).
+/// - [occupied]: Parallel occupancy flags (`len == capacity`).
+/// - [head]: Ring index of oldest buffered item.
+/// - [len]: Current number of buffered entries (`0..=capacity`).
+/// - [policy]: Enforced `OverflowPolicy`.
+/// - [dropped_count]: Cumulative entries dropped under `#dropOldest` / `#dropNewest`.
+/// - [blocked_waiters]: Number of producers awaiting space under `#block`.
+struct BridgePortQueue {
+  slots: [Word],
+  occupied: [bool],
+  head: int,
+  len: int,
+  policy: OverflowPolicy,
+  dropped_count: int,
+  blocked_waiters: int,
+}
+
+/// Computes non-negative remainder `a mod m` when `m > 0`.
+local mod_pos(a: int, m: int) -> int = a mod m else #divByZero -> 0;
+
+/// Safely updates one `Word` slot in [arr] without `RC=2` fallback copies.
+local set_word_slot(arr: [Word], idx: int, val: Word) -> [Word] = if idx >= 0 && idx < arr.len {
+  arr.set(idx, val) else #outOfBounds -> []
+} else { arr };
+
+/// Safely updates one occupancy flag in [arr] without `RC=2` fallback copies.
+local set_bool_slot(arr: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < arr.len {
+  arr.set(idx, val) else #outOfBounds -> []
+} else { arr };
+
+/// Creates a [BridgePortQueue] with preallocated `capacity >= 1` slots.
+///
+/// ## Params
+/// - [capacity]: Ring buffer capacity (`1..=1048576`).
+/// - [policy]: Enforced `OverflowPolicy`.
+///
+/// ## Returns
+/// `#ok(BridgePortQueue)` or `#err(PolicyErr)`.
+bridge_queue_new(capacity: int, policy: OverflowPolicy) -> #ok(BridgePortQueue) | #err(PolicyErr) {
+  if capacity <= 0 || capacity > 1048576 {
+    #err(#invalidConfig("bounded port queue capacity must be between 1 and 1048576 slots"))
+  } else {
+    init = loop i {
+      initial .ss: [Word] = [];
+      initial .occ: [bool] = [];
+      while i < capacity;
+      ss' = ss.push(word_unit());
+      occ' = occ.push(false);
+    };
+    #ok(
+      BridgePortQueue(
+        slots: init.ss,
+        occupied: init.occ,
+        head: 0,
+        len: 0,
+        policy:,
+        dropped_count: 0,
+        blocked_waiters: 0,
+      ),
+    )
+  }
+}
+
+/// Pushes [item] into ring [q] in `O(1)` according to `q.policy`.
+///
+/// ## Params
+/// - [q]: Current [BridgePortQueue].
+/// - [item]: Incoming `Word` payload.
+///
+/// ## Returns
+/// Pair `(updated_queue, QueuePushOutcome)`.
+bridge_queue_push(q: BridgePortQueue, item: Word) -> (BridgePortQueue, QueuePushOutcome) {
+  cap = q.slots.len;
+  if q.len < cap {
+    tail = mod_pos(q.head + q.len, cap);
+    nxt = q with {
+      slots = set_word_slot(q.slots, tail, item),
+      occupied = set_bool_slot(q.occupied, tail, true),
+      len = q.len + 1,
+    };
+    (nxt, #enqueued)
+  } else {
+    match q.policy {
+      #dropOldest -> {
+        was_occ = q.occupied[q.head] else #outOfBounds -> false;
+        old_val = q.slots[q.head] else #outOfBounds -> word_unit();
+        nxt = q with {
+          slots = set_word_slot(q.slots, q.head, item),
+          occupied = set_bool_slot(q.occupied, q.head, true),
+          head = mod_pos(q.head + 1, cap),
+          dropped_count = policy_sat_add_u64(q.dropped_count, 1),
+        };
+        out: QueuePushOutcome = if was_occ then #droppedOldest(old_val) else #enqueued;
+        (nxt, out)
+      },
+      #dropNewest -> (
+        q with { dropped_count = policy_sat_add_u64(q.dropped_count, 1) },
+        #droppedNewest(item),
+      ),
+      #block -> (q with { blocked_waiters = policy_sat_add_u64(q.blocked_waiters, 1) }, #blocked(item)),
+      #full -> (q, #full(item)),
+    }
+  }
+}
+
+/// Pops the oldest buffered entry from [q] in `O(1)`.
+///
+/// ## Params
+/// - [q]: Current [BridgePortQueue].
+///
+/// ## Returns
+/// Pair `(updated_queue, popped_word_or_none)`.
+bridge_queue_pop(q: BridgePortQueue) -> (BridgePortQueue, Word | #none) {
+  if q.len == 0 { (q, #none) } else {
+    cap = q.slots.len;
+    was_occ = q.occupied[q.head] else #outOfBounds -> false;
+    val = q.slots[q.head] else #outOfBounds -> word_unit();
+    nxt = q with {
+      occupied = set_bool_slot(q.occupied, q.head, false),
+      head = mod_pos(q.head + 1, cap),
+      len = q.len - 1,
+      blocked_waiters = policy_sat_sub_u64(q.blocked_waiters, 1),
+    };
+    out: Word | #none = if was_occ then val else #none;
+    (nxt, out)
+  }
+}
+
+/// Computes capped exponential delay `min(max_ns, base_ns << min(retry_index, 63))`.
+local exp_backoff_ns(base_ns: int, retry_index: int, max_ns: int) -> int {
+  shift = if retry_index < 0 { 0 } else if retry_index > 63 { 63 } else { retry_index };
+  raw = base_ns * shl(1, shift);
+  clamped = if raw > u64_max() then u64_max() else raw;
+  if clamped > max_ns then max_ns else clamped
+}
+
+/// Runs deterministic exponential retry over `(max_retries, base_delay_ns, fail_count, commit)`.
+///
+/// ## Params
+/// - [max_retries]: Maximum retries permitted after the initial attempt.
+/// - [base_delay_ns]: Base exponential backoff delay in nanoseconds.
+/// - [cap_ns]: Maximum per-retry delay ceiling in nanoseconds.
+/// - [fail_count]: Number of initial transient `#io(#busy)` failures to simulate.
+/// - [commit]: Declared `CommitStrength`.
+///
+/// ## Returns
+/// `#ok((attempts, total_backoff_ns))` or `#err(PolicyErr)`.
+bridge_run_exp_retry(
+  max_retries: int,
+  base_delay_ns: int,
+  cap_ns: int,
+  fail_count: int,
+  commit: CommitStrength,
+) -> #ok((int, int)) | #err(PolicyErr) {
+  if max_retries > 0 && !commit_strength_allows_retry_or_hedge(commit) {
+    #err(#nonIdempotentRetry(("retry", commit_strength_atom_name(commit))))
+  } else {
+    st = loop attempt {
+      initial .done = false;
+      initial .attempts = 0;
+      initial .backoff = 0;
+      initial .failed = false;
+      while !done && attempt <= max_retries;
+      attempts' = attempt + 1;
+      if attempt >= fail_count {
+        done' = true;
+      } else if attempt == max_retries {
+        failed' = true;
+        done' = true;
+      } else {
+        d = exp_backoff_ns(base_delay_ns, attempt, cap_ns);
+        backoff' = policy_sat_add_u64(backoff, d);
+      };
+    };
+    if st.failed { #err(#io(#busy)) } else { #ok((st.attempts, st.backoff)) }
+  }
+}

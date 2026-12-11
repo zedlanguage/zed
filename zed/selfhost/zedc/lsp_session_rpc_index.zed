@@ -1,0 +1,456 @@
+//! Pure semantic-token classification, hover/definition lookup, and watch-probe extraction for `zedc lsp`.
+//!
+//! Mirrors: crates/zedc/src/lsp_session_rpc.rs (pure `DotAssign` IDE queries for `LspWorkspaceSession`).
+
+import diag.text_util.{str_trim};
+
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+
+import span.source.{source_map_get, source_map_new};
+
+import span.source_file.{SourceFile};
+
+import span.types.{file_id_new};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.format.{format_type};
+
+import syntax.format.text_util.{str_strip_prefix};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.parser.{parse_module_with_mode};
+
+import syntax.token.{TokenKind};
+
+import zedc.core.text.{str_slice_bytes_safe, str_split_lines};
+
+import zedc.doc_commands.{unwrap_annotated_id};
+
+/// Canonical 10-entry LSP 3.17 semantic token legend matching `zed_driver::SEMANTIC_TOKEN_TYPES`.
+///
+/// ## Returns
+/// Ordered token type names indexed by `0..=9`.
+semantic_token_types() -> [Utf8String] = [
+  "keyword",
+  "function",
+  "type",
+  "parameter",
+  "variable",
+  "number",
+  "string",
+  "operator",
+  "enumMember",
+  "decorator",
+];
+
+/// Delta-encoded LSP semantic token tuple (`zed_driver::SemanticTokenEntry`).
+///
+/// ## Fields
+/// - [delta_line]: Line delta from the previous token (`0`-based for first token).
+/// - [delta_start]: Column delta on the same line, or absolute `0`-based column on a new line.
+/// - [length]: Token length in Unicode scalars.
+/// - [token_type]: Index into [semantic_token_types].
+/// - [modifiers]: Modifier bitmask (`bit 0 = declaration`).
+struct SemanticTokenEntry { delta_line: int, delta_start: int, length: int, token_type: int, modifiers: int }
+
+/// Structured hover card returned by `textDocument/hover`.
+///
+/// ## Fields
+/// - [name]: Resolved symbol name.
+/// - [kind]: Symbol kind label (`"function"`, `"method"`, `"struct"`, `"type"`).
+/// - [inferred_type]: Optional formatted type signature.
+/// - [live_version]: Optional active live-patch slot version.
+/// - [markdown]: Markdown hover body.
+struct LspHoverInfo {
+  name: Utf8String,
+  kind: Utf8String,
+  inferred_type: Utf8String | #none,
+  live_version: int | #none,
+  markdown: Utf8String,
+}
+
+/// Resolved definition location returned by `textDocument/definition`.
+///
+/// ## Fields
+/// - [uri]: Target document URI.
+/// - [line]: Zero-based target line.
+/// - [col]: Zero-based target column.
+/// - [start_byte]: Inclusive UTF-8 start byte offset.
+/// - [end_byte]: Exclusive UTF-8 end byte offset.
+struct LspLocation { uri: Utf8String, line: int, col: int, start_byte: int, end_byte: int }
+
+/// Single inline compiler fact hint returned by `textDocument/inlayHint`.
+///
+/// ## Fields
+/// - [line]: Zero-based source line.
+/// - [col]: Zero-based source column.
+/// - [kind]: Fact category (`"type"`, `"fail_prop"`, `"live_slot"`, `"watch_probe"`).
+/// - [label]: Rendered hint label.
+struct InlayFact { line: int, col: int, kind: Utf8String, label: Utf8String }
+
+/// Evaluated status of a pure inline `//> expr` watch probe (`zed_driver::WatchProbeStatus`).
+///
+/// ## Variants
+/// - `#watchOk`: Pure evaluation succeeded `(canonical, surface)`.
+/// - `#watchRejectedImpure`: Rejected due to impure capability use.
+/// - `#watchEvalError`: Parse or evaluation error.
+type WatchProbeStatus = #watchOk(Utf8String, Utf8String)
+  | #watchRejectedImpure(Utf8String)
+  | #watchEvalError(Utf8String);
+
+/// Single watch probe entry returned by `zed/watchProbes`.
+///
+/// ## Fields
+/// - [line]: Zero-based source line of the `//>` comment.
+/// - [expr]: Trimmed watch expression text.
+/// - [cache_hit]: `true` when served from watch cache.
+/// - [status]: Probe [WatchProbeStatus].
+struct WatchProbeEntry { line: int, expr: Utf8String, cache_hit: bool, status: WatchProbeStatus }
+
+/// Classifies one `TokenKind` into its LSP semantic token type index (`0..=9`), or `-1` when omitted.
+local classify_tok_type(
+  kind: TokenKind,
+  it: StringInterner,
+  def_kinds: Map(Utf8String, int),
+) -> int = match kind {
+  #kw(_) -> 0,
+  #ident(sym) -> def_kinds.get(interner_resolve_or_empty(it, sym)) else #notFound -> 4,
+  #intLit -> 5,
+  #ratLit -> 5,
+  #floatLit -> 5,
+  #stringLit -> 6,
+  #atom(_) -> 8,
+  #wildAtom -> 8,
+  #annot(_) -> 9,
+  #plus -> 7,
+  #plusPlus -> 7,
+  #minus -> 7,
+  #star -> 7,
+  #starDot -> 7,
+  #slash -> 7,
+  #caret -> 7,
+  #eq -> 7,
+  #eqEq -> 7,
+  #notEq -> 7,
+  #lt -> 7,
+  #le -> 7,
+  #gt -> 7,
+  #ge -> 7,
+  #amp -> 7,
+  #ampAmp -> 7,
+  #ampAmpAmp -> 7,
+  #pipe -> 7,
+  #pipePipe -> 7,
+  #pipePipePipe -> 7,
+  #bang -> 7,
+  #leftArrow -> 7,
+  #arrow -> 7,
+  #partialArrow -> 7,
+  #infix(_) -> 7,
+  _ -> -1,
+};
+
+/// Collects a symbol-name to semantic-token-type map (`1=fn`, `2=type/struct`, `3=param`) from [src].
+local collect_decl_token_kinds(src: Utf8String, mode: SyntaxMode) -> Map(Utf8String, int) {
+  (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), mode);
+  loop i {
+    initial .tbl: Map(Utf8String, int) = Map();
+    while i < parsed.top_decls.len;
+    raw = parsed.top_decls[i] else #outOfBounds -> -1;
+    id = unwrap_annotated_id(parsed.arena, raw);
+    tbl' = match arena_decl(parsed.arena, id) {
+      #function(f) -> {
+        t1 = tbl.set(interner_resolve_or_empty(it, f.name), 1);
+        loop p {
+          initial .acc = t1;
+          while p < f.params.len;
+          acc' = match f.params[p] {
+            #outOfBounds -> acc,
+            pr -> acc.set(interner_resolve_or_empty(it, pr.name), 3),
+          };
+        }.acc
+      },
+      #method(m) -> tbl.set(interner_resolve_or_empty(it, m.name), 1),
+      #struct(s) -> tbl.set(interner_resolve_or_empty(it, s.name), 2),
+      #typeAlias(ta) -> tbl.set(interner_resolve_or_empty(it, ta.name), 2),
+      _ -> tbl,
+    };
+  }.tbl
+}
+
+/// Computes delta-encoded LSP semantic tokens over [src] in `O(T)` time (`collect_semantic_tokens`).
+///
+/// ## Params
+/// - [src]: Document UTF-8 source text.
+/// - [mode]: Active `SyntaxMode`.
+///
+/// ## Returns
+/// Delta-encoded `[SemanticTokenEntry]` array.
+collect_semantic_tokens_pure(src: Utf8String, mode: SyntaxMode) -> [SemanticTokenEntry] {
+  match source_map_new().add_file_raw("<lsp>", src) {
+    #fileTooLarge(_, _) -> [],
+    #tooManyFiles -> [],
+    pair -> {
+      (sm, fid) = pair;
+      match source_map_get(sm, fid) {
+        #none -> [],
+        sf -> {
+          def_kinds = collect_decl_token_kinds(src, mode);
+          (lex_it, lexed) = lex_recovering(file_id_new(0), src, interner_new());
+          if lexed.errors.len > 0 { [] } else {
+            loop i {
+              initial .out: [SemanticTokenEntry] = [];
+              initial prev_line = 0;
+              initial prev_col = 0;
+              while i < lexed.tokens.len;
+              step = match lexed.tokens[i] {
+                #outOfBounds -> (out, prev_line, prev_col),
+                tok -> if tok.kind is #eof || tok.span.start.raw >= src.byte_len {
+                  (out, prev_line, prev_col)
+                } else {
+                  tt = classify_tok_type(tok.kind, lex_it, def_kinds);
+                  if tt < 0 { (out, prev_line, prev_col) } else {
+                    lc = sf.line_col(tok.span.start);
+                    line = if lc.line > 0 then lc.line - 1 else 0;
+                    col = if lc.col > 0 then lc.col - 1 else 0;
+                    tlen = str_slice_bytes_safe(src, tok.span.start.raw, tok.span.end.raw).len;
+                    if tlen == 0 { (out, prev_line, prev_col) } else {
+                      dl = if line >= prev_line then line - prev_line else 0;
+                      ds = if dl == 0 { if col >= prev_col then col - prev_col else 0 } else { col };
+                      ent = SemanticTokenEntry(
+                        delta_line: dl,
+                        delta_start: ds,
+                        length: tlen,
+                        token_type: tt,
+                        modifiers: 0,
+                      );
+                      (out.push(ent), line, col)
+                    }
+                  }
+                },
+              };
+              (o2, pl2, pc2) = step;
+              out' = o2;
+              prev_line' = pl2;
+              prev_col' = pc2;
+            }.out
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Checks whether declaration [raw] covers `(line, col)` and builds its hover and location record.
+local match_decl_at_pos(
+  uri: Utf8String,
+  sf: SourceFile,
+  ast: AstArena,
+  it: StringInterner,
+  raw: DeclId,
+  line: int,
+  col: int,
+  fn_versions: Map(Utf8String, int),
+) -> (LspHoverInfo, LspLocation) | #none {
+  match arena_decl_span(ast, raw) {
+    #none -> #none,
+    sp -> {
+      slc = sf.line_col(sp.start);
+      elc = sf.line_col(sp.end);
+      s_ln = if slc.line > 0 then slc.line - 1 else 0;
+      e_ln = if elc.line > 0 then elc.line - 1 else 0;
+      s_col = if slc.col > 0 then slc.col - 1 else 0;
+      if line < s_ln || line > e_ln || line == s_ln && col < s_col { #none } else {
+        id = unwrap_annotated_id(ast, raw);
+        meta = match arena_decl(ast, id) {
+          #function(f) -> {
+            rt = match f.ret_ty { #none -> #none, t -> format_type(ast, it, t) };
+            (interner_resolve_or_empty(it, f.name), "function", rt)
+          },
+          #method(m) -> (interner_resolve_or_empty(it, m.name), "method", #none),
+          #struct(s) -> (interner_resolve_or_empty(it, s.name), "struct", #none),
+          #typeAlias(ta) -> (interner_resolve_or_empty(it, ta.name), "type", format_type(ast, it, ta.ty)),
+          _ -> ("", "", #none),
+        };
+        (nm, kind, ty_opt) = meta;
+        if nm == "" { #none } else {
+          lv: int | #none = fn_versions.get(uri ++ "::" ++ nm) else #notFound -> #none;
+          md = "```zed\n" ++ kind ++ " " ++ nm ++ match ty_opt { #none -> "", t -> " -> " ++ t } ++ "\n```";
+          info = LspHoverInfo(name: nm, kind:, inferred_type: ty_opt, live_version: lv, markdown: md);
+          loc = LspLocation(uri:, line: s_ln, col: s_col, start_byte: sp.start.raw, end_byte: sp.end.raw);
+          (info, loc)
+        }
+      }
+    },
+  }
+}
+
+/// Locates the top-level declaration at `(line, col)` in [src] for hover and go-to-definition.
+///
+/// ## Params
+/// - [uri]: Document URI.
+/// - [src]: Document source text.
+/// - [line]: Zero-based line index.
+/// - [col]: Zero-based Unicode scalar column.
+/// - [mode]: Active `SyntaxMode`.
+/// - [fn_versions]: Active live-patch function versions keyed by `uri ++ "::" ++ fn_name`.
+///
+/// ## Returns
+/// Matching `(LspHoverInfo, LspLocation)`, or `#none`.
+lookup_symbol_at_pos(
+  uri: Utf8String,
+  src: Utf8String,
+  line: int,
+  col: int,
+  mode: SyntaxMode,
+  fn_versions: Map(Utf8String, int),
+) -> (LspHoverInfo, LspLocation) | #none = match source_map_new().add_file_raw(uri, src) {
+  #fileTooLarge(_, _) -> #none,
+  #tooManyFiles -> #none,
+  pair -> {
+    (sm, fid) = pair;
+    match source_map_get(sm, fid) {
+      #none -> #none,
+      sf -> {
+        (it, parsed) = parse_module_with_mode(fid, src, interner_new(), mode);
+        loop i {
+          initial .hit: (LspHoverInfo, LspLocation) | #none = #none;
+          while i < parsed.top_decls.len && match hit { #none -> true, _ -> false };
+          raw = parsed.top_decls[i] else #outOfBounds -> -1;
+          hit' = match_decl_at_pos(uri, sf, parsed.arena, it, raw, line, col, fn_versions);
+        }.hit
+      },
+    }
+  },
+};
+
+/// Extracts pure inline `//> expr` watch probe entries from [src] in `O(n)` time.
+///
+/// ## Params
+/// - [src]: Document source text.
+///
+/// ## Returns
+/// Array of [WatchProbeEntry] items in line order.
+collect_watch_probes_pure(src: Utf8String) -> [WatchProbeEntry] {
+  lines = str_split_lines(src);
+  loop i {
+    initial .out: [WatchProbeEntry] = [];
+    while i < lines.len;
+    t = str_trim(lines[i] else #outOfBounds -> "");
+    out' = match str_strip_prefix(t, "//>") {
+      #none -> out,
+      rest -> {
+        expr = str_trim(rest);
+        st: WatchProbeStatus = if expr == "" { #watchEvalError("empty watch expression") } else {
+          #watchOk(expr, expr)
+        };
+        out.push(WatchProbeEntry(line: i, expr:, cache_hit: false, status: st))
+      },
+    };
+  }.out
+}
+
+/// Extracts inline compiler facts (watch probe badges and function return types) from [src].
+///
+/// ## Params
+/// - [src]: Document source text.
+/// - [mode]: Active `SyntaxMode`.
+///
+/// ## Returns
+/// Array of [InlayFact] items.
+collect_inlay_facts_pure(src: Utf8String, mode: SyntaxMode) -> [InlayFact] {
+  probes = collect_watch_probes_pure(src);
+  base = loop i {
+    initial .acc: [InlayFact] = [];
+    while i < probes.len;
+    acc' = match probes[i] {
+      #outOfBounds -> acc,
+      p -> {
+        lbl = match p.status {
+          #watchOk(_, surf) -> "=> " ++ surf,
+          #watchRejectedImpure(r) -> "=> [rejected: " ++ r ++ "]",
+          #watchEvalError(r) -> "=> [error: " ++ r ++ "]",
+        };
+        acc.push(InlayFact(line: p.line, col: 0, kind: "watch_probe", label: lbl))
+      },
+    };
+  }.acc;
+  match source_map_new().add_file_raw("<lsp>", src) {
+    #fileTooLarge(_, _) -> base,
+    #tooManyFiles -> base,
+    pair -> {
+      (sm, fid) = pair;
+      match source_map_get(sm, fid) {
+        #none -> base,
+        sf -> {
+          (it, parsed) = parse_module_with_mode(fid, src, interner_new(), mode);
+          loop i {
+            initial .acc = base;
+            while i < parsed.top_decls.len;
+            raw = parsed.top_decls[i] else #outOfBounds -> -1;
+            id = unwrap_annotated_id(parsed.arena, raw);
+            acc' = match arena_decl(parsed.arena, id) {
+              #function(f) -> match f.ret_ty {
+                #none -> acc,
+                rt -> match arena_decl_span(parsed.arena, raw) {
+                  #none -> acc,
+                  sp -> {
+                    lc = sf.line_col(sp.start);
+                    ln = if lc.line > 0 then lc.line - 1 else 0;
+                    cl = if lc.col > 0 then lc.col - 1 else 0;
+                    acc.push(
+                      InlayFact(
+                        line: ln,
+                        col: cl,
+                        kind: "type",
+                        label: ": " ++ format_type(parsed.arena, it, rt),
+                      ),
+                    )
+                  },
+                },
+              },
+              _ -> acc,
+            };
+          }.acc
+        },
+      }
+    },
+  }
+}
+
+/// Counts top-level declarations in [src] and checks whether [fn_name] exists as a function/method.
+///
+/// ## Params
+/// - [src]: Document source text.
+/// - [mode]: Active `SyntaxMode`.
+/// - [fn_name]: Optional target function name to locate.
+///
+/// ## Returns
+/// `(top_decl_count, target_found)` pair.
+inspect_unit_atoms_pure(src: Utf8String, mode: SyntaxMode, fn_name: Utf8String | #none) -> (int, bool) {
+  (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), mode);
+  found = match fn_name {
+    #none -> false,
+    want -> loop i {
+      initial .hit = false;
+      while i < parsed.top_decls.len && !hit;
+      raw = parsed.top_decls[i] else #outOfBounds -> -1;
+      id = unwrap_annotated_id(parsed.arena, raw);
+      is_match = match arena_decl(parsed.arena, id) {
+        #function(f) -> interner_resolve_or_empty(it, f.name) == want,
+        #method(m) -> interner_resolve_or_empty(it, m.name) == want,
+        _ -> false,
+      };
+      if is_match {
+        hit' = true;
+      };
+    }.hit,
+  };
+  (parsed.top_decls.len, found)
+}

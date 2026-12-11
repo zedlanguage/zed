@@ -50,7 +50,7 @@ struct FuncCoverCount { name: Utf8String, hits: int, covered: int, total: int }
 ///
 /// ## Params
 /// - [m]: Enclosing ZIR module.
-/// - [kind]: Inspected [NodeKind].
+/// - [kind]: Inspected `NodeKind`.
 /// - [stk]: Active region traversal stack.
 ///
 /// ## Returns

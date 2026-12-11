@@ -1,0 +1,303 @@
+//! Canonical optimization-strategy stage descriptors, target profiles, and Cranelift lowering-pass tables for
+//! `driver.middle_end.strategy_driver` (`R7-00/zed-opt-strategy`).
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/strategy_driver.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+/// Exhaustive compilation optimization strategy modes (`zed_opt::strategy::OptStrategyMode`).
+///
+/// ## Variants
+/// - [#osmR7EGraphSpeed]: Full speed e-graph + post-fusion parallel/spec pipeline (tag `1`).
+/// - [#osmR9PureZedBackend]: Compact pure-Zed self-hosted backend pipeline (tag `2`).
+/// - [#osmDebug]: Location-preserving `--debug` pipeline (tag `3`).
+/// - [#osmCryptosafe]: Constant-time `@cryptosafe` pipeline (tag `4`).
+type OptStrategyMode = #osmR7EGraphSpeed | #osmR9PureZedBackend | #osmDebug | #osmCryptosafe;
+
+/// Returns the canonical wire tag (`1..=4`) for [mode].
+///
+/// ## Params
+/// - [mode]: Strategy mode.
+///
+/// ## Returns
+/// Tag byte `1..=4`.
+opt_strategy_mode_tag(mode: OptStrategyMode) -> int = match mode {
+  #osmR7EGraphSpeed -> 1,
+  #osmR9PureZedBackend -> 2,
+  #osmDebug -> 3,
+  #osmCryptosafe -> 4,
+};
+
+/// Canonical middle-end optimization stage identifiers (`zed_opt::strategy::OptStageId`, indices `0..=15`).
+type OptStageId = #osTier1LinearCanonicalizer
+  | #osWeldBuilderFusion
+  | #osBijectiveLayoutDeforest
+  | #osTier2AcEGraphSaturation
+  | #osCostGuidedDagExtract
+  | #osNewtonSemiringFixpoint
+  | #osSafeNicheUnboxing
+  | #osDdgHyperplaneAndLookback
+  | #osTrapAndBoundsElision
+  | #osEvlSimdAndQuantLower
+  | #osFastDivInvariantHoist
+  | #osBoundaryUnswitchTiling
+  | #osParForkAndDagSchedulePlan
+  | #osSpeculativeSelectPlan
+  | #osPureZedSsaLinearScanPrep
+  | #osZedVerifyCertEmit;
+
+/// Static metadata descriptor for one [OptStageId].
+///
+/// ## Fields
+/// - [index]: Dense stage index (`0..=15`).
+/// - [phase]: Monotonic pipeline phase ordinal (`0..=6`).
+/// - [debug_safe]: `true` when permitted in `--debug` mode.
+/// - [cryptosafe_safe]: `true` when permitted under `@cryptosafe`.
+/// - [requires]: Prerequisite stage indices that must precede this stage.
+/// - [unlocks]: Linked proof-catalog unlock ids (`0..=17`).
+struct OptStageDesc {
+  index: int,
+  phase: int,
+  debug_safe: bool,
+  cryptosafe_safe: bool,
+  requires: [int],
+  unlocks: [int],
+}
+
+/// Compact constructor for [OptStageDesc].
+local mk_stage(
+  index: int,
+  phase: int,
+  debug_safe: bool,
+  cryptosafe_safe: bool,
+  requires: [int],
+  unlocks: [int],
+) -> OptStageDesc = OptStageDesc(index:, phase:, debug_safe:, cryptosafe_safe:, requires:, unlocks:);
+
+/// Returns the canonical [OptStageDesc] for [stage].
+///
+/// ## Params
+/// - [stage]: Optimization stage id.
+///
+/// ## Returns
+/// Exact static stage descriptor matching `zed_opt::strategy::opt_stage_descriptor`.
+opt_stage_descriptor(stage: OptStageId) -> OptStageDesc = match stage {
+  #osTier1LinearCanonicalizer -> mk_stage(0, 0, true, true, [], [13]),
+  #osWeldBuilderFusion -> mk_stage(1, 1, false, true, [0], [10]),
+  #osBijectiveLayoutDeforest -> mk_stage(2, 1, false, true, [0], [11]),
+  #osTier2AcEGraphSaturation -> mk_stage(3, 2, false, true, [0], [15]),
+  #osCostGuidedDagExtract -> mk_stage(4, 2, false, true, [3], [15]),
+  #osNewtonSemiringFixpoint -> mk_stage(5, 2, false, false, [0], [14]),
+  #osSafeNicheUnboxing -> mk_stage(6, 3, true, true, [0], [3, 4, 5, 6]),
+  #osDdgHyperplaneAndLookback -> mk_stage(7, 3, false, true, [0], [1, 2]),
+  #osTrapAndBoundsElision -> mk_stage(8, 3, true, true, [0], [9, 8]),
+  #osEvlSimdAndQuantLower -> mk_stage(9, 4, false, true, [8], [0]),
+  #osFastDivInvariantHoist -> mk_stage(10, 4, false, true, [8], [7]),
+  #osBoundaryUnswitchTiling -> mk_stage(11, 4, false, false, [8], [8]),
+  #osParForkAndDagSchedulePlan -> mk_stage(12, 5, false, false, [8], [14]),
+  #osSpeculativeSelectPlan -> mk_stage(13, 5, false, false, [12], [12]),
+  #osPureZedSsaLinearScanPrep -> mk_stage(14, 6, true, true, [0], [16, 17]),
+  #osZedVerifyCertEmit -> mk_stage(15, 6, true, true, [0], [17]),
+};
+
+/// Returns the canonical [OptStageId] pipeline for [mode].
+///
+/// ## Params
+/// - [mode]: Strategy mode.
+///
+/// ## Returns
+/// Ordered stage list.
+opt_pipeline_for_mode(mode: OptStrategyMode) -> [OptStageId] = match mode {
+  #osmR7EGraphSpeed -> [
+    #osTier1LinearCanonicalizer,
+    #osWeldBuilderFusion,
+    #osBijectiveLayoutDeforest,
+    #osTier2AcEGraphSaturation,
+    #osCostGuidedDagExtract,
+    #osNewtonSemiringFixpoint,
+    #osSafeNicheUnboxing,
+    #osDdgHyperplaneAndLookback,
+    #osTrapAndBoundsElision,
+    #osEvlSimdAndQuantLower,
+    #osFastDivInvariantHoist,
+    #osBoundaryUnswitchTiling,
+    #osParForkAndDagSchedulePlan,
+    #osSpeculativeSelectPlan,
+    #osZedVerifyCertEmit,
+  ],
+  #osmR9PureZedBackend -> [
+    #osTier1LinearCanonicalizer,
+    #osWeldBuilderFusion,
+    #osSafeNicheUnboxing,
+    #osTrapAndBoundsElision,
+    #osFastDivInvariantHoist,
+    #osBoundaryUnswitchTiling,
+    #osParForkAndDagSchedulePlan,
+    #osPureZedSsaLinearScanPrep,
+    #osZedVerifyCertEmit,
+  ],
+  #osmDebug -> [
+    #osTier1LinearCanonicalizer,
+    #osSafeNicheUnboxing,
+    #osTrapAndBoundsElision,
+    #osZedVerifyCertEmit,
+  ],
+  #osmCryptosafe -> [
+    #osTier1LinearCanonicalizer,
+    #osWeldBuilderFusion,
+    #osTier2AcEGraphSaturation,
+    #osCostGuidedDagExtract,
+    #osSafeNicheUnboxing,
+    #osTrapAndBoundsElision,
+    #osEvlSimdAndQuantLower,
+    #osFastDivInvariantHoist,
+    #osPureZedSsaLinearScanPrep,
+    #osZedVerifyCertEmit,
+  ],
+};
+
+/// Returns `true` iff proof-catalog unlock id [uid] (`0..=17`) is admissible under `@cryptosafe`.
+///
+/// Only unlock `12` (`PureSpeculativeHoist`) is disallowed under `@cryptosafe`.
+///
+/// ## Params
+/// - [uid]: Catalog unlock index.
+///
+/// ## Returns
+/// `true` iff constant-time admissible.
+unlock_cryptosafe_admissible(uid: int) -> bool = uid != 12;
+
+/// Target architecture category validated by `zed_codegen::strategy` (`TargetKind`).
+type TargetKind = #tkX86_64Avx2
+  | #tkX86_64Avx512
+  | #tkArm64Neon
+  | #tkArm64Sve
+  | #tkWasmSimd128
+  | #tkWasmScalar
+  | #tkMcuCortexM
+  | #tkMcuRv32im
+  | #tkHdlVerilog
+  | #tkGpuCuda
+  | #tkGpuRocm
+  | #tkGpuMetal;
+
+/// Returns the canonical wire tag (`1..=12`) for [kind].
+///
+/// ## Params
+/// - [kind]: Target architecture kind.
+///
+/// ## Returns
+/// Tag byte `1..=12`.
+target_kind_tag(kind: TargetKind) -> int = match kind {
+  #tkX86_64Avx2 -> 1,
+  #tkX86_64Avx512 -> 2,
+  #tkArm64Neon -> 3,
+  #tkArm64Sve -> 4,
+  #tkWasmSimd128 -> 5,
+  #tkWasmScalar -> 6,
+  #tkMcuCortexM -> 7,
+  #tkMcuRv32im -> 8,
+  #tkHdlVerilog -> 9,
+  #tkGpuCuda -> 10,
+  #tkGpuRocm -> 11,
+  #tkGpuMetal -> 12,
+};
+
+/// Returns `true` iff [kind] provides a hardware floating-point unit.
+///
+/// ## Params
+/// - [kind]: Target architecture kind.
+///
+/// ## Returns
+/// `false` for MCU/HDL targets, `true` otherwise.
+target_has_hw_fpu(kind: TargetKind) -> bool = match kind {
+  #tkMcuCortexM -> false,
+  #tkMcuRv32im -> false,
+  #tkHdlVerilog -> false,
+  _ -> true,
+};
+
+/// Returns the host native [TargetKind] (`#tkX86_64Avx2` on `x86_64` Linux).
+///
+/// Mirrors `crates/zed-driver/src/middle_end/strategy_driver.rs::host_target_kind`.
+///
+/// ## Returns
+/// Default host [TargetKind].
+host_target_kind() -> TargetKind = #tkX86_64Avx2;
+
+/// Cranelift backend lowering pass identifiers (`zed_codegen::strategy::LoweringPassId`).
+type LoweringPassId = #lpClifPreopt
+  | #lpClifEgraphMidEnd
+  | #lpClifIsleSelect
+  | #lpClifRegalloc2Backtrack
+  | #lpClifRegalloc2Fastalloc
+  | #lpClifFrameSlotLower
+  | #lpClifAbiTailCall;
+
+/// Static metadata for a Cranelift [LoweringPassId].
+///
+/// ## Fields
+/// - [phase]: Monotonic lowering phase ordinal (`0..=6`).
+/// - [backend_tag]: Backend discriminant (`1` for Cranelift).
+/// - [payload_u32]: Pass parameter payload (`0`).
+/// - [name]: Canonical pass identifier string.
+/// - [secret_safe]: `true` when safe under `@cryptosafe`.
+/// - [requires_fpu]: `true` when hardware FPU is required.
+struct LoweringPassDesc {
+  phase: int,
+  backend_tag: int,
+  payload_u32: int,
+  name: Utf8String,
+  secret_safe: bool,
+  requires_fpu: bool,
+}
+
+/// Compact Cranelift pass descriptor helper.
+local mk_clif_pass(phase: int, name: Utf8String) -> LoweringPassDesc = LoweringPassDesc(
+  phase:,
+  backend_tag: 1,
+  payload_u32: 0,
+  name:,
+  secret_safe: true,
+  requires_fpu: false,
+);
+
+/// Returns the canonical [LoweringPassDesc] for [pass].
+///
+/// ## Params
+/// - [pass]: Lowering pass id.
+///
+/// ## Returns
+/// Static pass descriptor.
+lowering_pass_descriptor(pass: LoweringPassId) -> LoweringPassDesc = match pass {
+  #lpClifPreopt -> mk_clif_pass(0, "clif.preopt"),
+  #lpClifEgraphMidEnd -> mk_clif_pass(2, "clif.egraph_gvn_licm_remat"),
+  #lpClifIsleSelect -> mk_clif_pass(4, "clif.isle_isel"),
+  #lpClifRegalloc2Backtrack -> mk_clif_pass(5, "clif.regalloc2_backtracking"),
+  #lpClifRegalloc2Fastalloc -> mk_clif_pass(5, "clif.regalloc2_fastalloc"),
+  #lpClifFrameSlotLower -> mk_clif_pass(6, "clif.frame_slot_lower"),
+  #lpClifAbiTailCall -> mk_clif_pass(6, "clif.abi_tail_call"),
+};
+
+/// Default Cranelift release/cryptosafe lowering pass pipeline.
+///
+/// ## Returns
+/// 6-pass Cranelift default pipeline.
+cranelift_default_pipeline() -> [LoweringPassId] = [
+  #lpClifPreopt,
+  #lpClifEgraphMidEnd,
+  #lpClifIsleSelect,
+  #lpClifRegalloc2Backtrack,
+  #lpClifFrameSlotLower,
+  #lpClifAbiTailCall,
+];
+
+/// Fast Cranelift `--debug` lowering pass pipeline (`CLIF_DEBUG_PASSES`).
+///
+/// ## Returns
+/// 5-pass Cranelift debug pipeline.
+clif_debug_passes() -> [LoweringPassId] = [
+  #lpClifPreopt,
+  #lpClifIsleSelect,
+  #lpClifRegalloc2Fastalloc,
+  #lpClifFrameSlotLower,
+  #lpClifAbiTailCall,
+];

@@ -1,0 +1,473 @@
+//! Module table compatibility guards, `MiddleEndReport` telemetry, AD middle-end pass wrapper, and certified
+//! optimize-and-check helper for `driver.middle_end`.
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/guard.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.middle_end.reactive_pass.{ReactivePassStats, reactive_pass_stats_default};
+
+import driver.s2_core.types.{DriverError};
+
+import hash.digest.{Digest, digest_zero};
+
+import resolve.deps.text.{int_to_str};
+
+import verify.grade.{Grade};
+
+import zir.error_show.{zir_error_show};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{ZirModule};
+
+import zir.linalg_ad_meta.{ZirAdSite};
+
+import zir.rc_alias.{apply_alias_facts};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.rc_model_show.{rc_plan_error_show};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.validate.{validate_module};
+
+/// Optimization level of the driver middle end (`zed_driver::MiddleEndLevel`).
+///
+/// ## Variants
+/// - [#meOff]: Skip the middle end; codegen sees the unoptimized residual module.
+/// - [#meDebug]: Location-preserving laws only, fusion and e-graph suppressed (`--debug`).
+/// - [#meRelease]: Full law catalog, fusion, fold plans, and e-graph extraction.
+type MiddleEndLevel = #meOff | #meDebug | #meRelease;
+
+/// Returns Rust-matching debug label for [level].
+///
+/// ## Params
+/// - [level]: Middle-end optimization level.
+///
+/// ## Returns
+/// `"Off"`, `"Debug"`, or `"Release"`.
+middle_end_level_name(level: MiddleEndLevel) -> Utf8String = match level {
+  #meOff -> "Off",
+  #meDebug -> "Debug",
+  #meRelease -> "Release",
+};
+
+/// Counters describing one middle-end run over a compiled unit (`zed_driver::MiddleEndReport`).
+///
+/// ## Fields
+/// - [level]: Active [MiddleEndLevel].
+/// - [skipped]: Reason optimization was skipped, or `#none`.
+/// - [applied]: Whether the residual module was replaced by the optimized module.
+/// - [law_rewrites]: Algebraic-law rewrites applied.
+/// - [fusions]: Weld fusions applied.
+/// - [deforested]: Intermediate collections removed by fusion.
+/// - [cert_steps]: Steps in the combined certificate replayed by `zed-verify`.
+/// - [fold_plans]: Fold plans extracted from the optimized module.
+/// - [egraph_funcs]: Functions saturated and extracted through the e-graph.
+/// - [egraph_merges]: E-graph rule merges across all saturated functions.
+/// - [egraph_certs_verified]: E-graph equivalence certificates verified at `Grade::Proved`.
+/// - [egraph_newton_sccs]: Cyclic e-graph SCCs solved via Newton-regularized tropical fixed point.
+/// - [reuse_tokens_paired]: Static reuse token pairs planned by the recursive reuse pass.
+/// - [trmc_lowered]: Tail-modulo-constructor recursive calls lowered.
+/// - [rec_fusions_verified]: Certified recursive fusions verified at `Grade::Proved`.
+/// - [strategy_digest]: Combined strategy schedule digest (`opt` + `phase` + `codegen`).
+/// - [codegen_strategy_digest]: Validated codegen lowering plan digest.
+/// - [proof_unlocks]: Distinct proof-carrying optimizations unlocked for this module.
+/// - [niche_unboxed]: Value slots carrying canonical niche-unboxed representations.
+/// - [ddg_vectorizable]: Loops proved vectorizable via DDG hyperplane rank certificates.
+/// - [vectorized_loops]: Loops scheduled for EVL/SIMD vectorization.
+/// - [tier_vector_plans]: CPU tier vectorization plans emitted.
+/// - [intrinsic_vec_rewrites]: Scalar loops lowered to portable SIMD intrinsics.
+/// - [bilinear_lowerings]: Bilinear matmul sites lowered via certified Strassen/Winograd plans.
+/// - [par_fork_chunks]: Parallel fork chunks coarsened and promoted to `ParFork`.
+/// - [placement_decisions]: Heterogeneous CPU/GPU/NPU placement decisions computed.
+/// - [ad_nodes_eliminated]: AD identity, tuple projection, and dead nodes eliminated.
+/// - [reactive]: Summary counters from the reactive, hoist, and retained-port pass.
+/// - [stream_plans_fused]: DBSP stream plans rewritten by the stream fusion pass.
+/// - [stream_fuse_certs_verified]: Stream fusion certificates verified at `Grade::Proved`.
+/// - [stream_stages_eliminated]: Stream pipeline stages eliminated by fusion.
+/// - [nodes_before]: Node count of residual module before optimization.
+/// - [nodes_after]: Node count of residual module after optimization.
+struct MiddleEndReport {
+  level: MiddleEndLevel,
+  skipped: Utf8String | #none,
+  applied: bool,
+  law_rewrites: int,
+  fusions: int,
+  deforested: int,
+  cert_steps: int,
+  fold_plans: int,
+  egraph_funcs: int,
+  egraph_merges: int,
+  egraph_certs_verified: int,
+  egraph_newton_sccs: int,
+  reuse_tokens_paired: int,
+  trmc_lowered: int,
+  rec_fusions_verified: int,
+  strategy_digest: Digest,
+  codegen_strategy_digest: Digest,
+  proof_unlocks: int,
+  niche_unboxed: int,
+  ddg_vectorizable: int,
+  vectorized_loops: int,
+  tier_vector_plans: int,
+  intrinsic_vec_rewrites: int,
+  bilinear_lowerings: int,
+  par_fork_chunks: int,
+  placement_decisions: int,
+  ad_nodes_eliminated: int,
+  reactive: ReactivePassStats,
+  stream_plans_fused: int,
+  stream_fuse_certs_verified: int,
+  stream_stages_eliminated: int,
+  nodes_before: int,
+  nodes_after: int,
+}
+
+/// Creates a default zeroed [MiddleEndReport] for [level] and initial node count [nodes_before].
+///
+/// ## Params
+/// - [level]: Active [MiddleEndLevel].
+/// - [nodes_before]: Residual module node count before optimization.
+///
+/// ## Returns
+/// Baseline zeroed [MiddleEndReport].
+middle_end_report_new(level: MiddleEndLevel, nodes_before: int) -> MiddleEndReport = MiddleEndReport(
+  level:,
+  skipped: #none,
+  applied: false,
+  law_rewrites: 0,
+  fusions: 0,
+  deforested: 0,
+  cert_steps: 0,
+  fold_plans: 0,
+  egraph_funcs: 0,
+  egraph_merges: 0,
+  egraph_certs_verified: 0,
+  egraph_newton_sccs: 0,
+  reuse_tokens_paired: 0,
+  trmc_lowered: 0,
+  rec_fusions_verified: 0,
+  strategy_digest: digest_zero(),
+  codegen_strategy_digest: digest_zero(),
+  proof_unlocks: 0,
+  niche_unboxed: 0,
+  ddg_vectorizable: 0,
+  vectorized_loops: 0,
+  tier_vector_plans: 0,
+  intrinsic_vec_rewrites: 0,
+  bilinear_lowerings: 0,
+  par_fork_chunks: 0,
+  placement_decisions: 0,
+  ad_nodes_eliminated: 0,
+  reactive: reactive_pass_stats_default(),
+  stream_plans_fused: 0,
+  stream_fuse_certs_verified: 0,
+  stream_stages_eliminated: 0,
+  nodes_before:,
+  nodes_after: nodes_before,
+);
+
+/// Total algebraic law rewrites plus Weld fusions applied.
+///
+/// ## Params
+/// - [rep]: Middle-end report.
+///
+/// ## Returns
+/// `rep.law_rewrites + rep.fusions`.
+middle_end_report_rewrites(rep: MiddleEndReport) -> int = rep.law_rewrites + rep.fusions;
+
+/// Formats [rep] identically to Rust `Display for MiddleEndReport`.
+///
+/// ## Params
+/// - [rep]: Middle-end report.
+///
+/// ## Returns
+/// Formatted telemetry summary line.
+middle_end_report_display(rep: MiddleEndReport) -> Utf8String {
+  p1 = "middle-end: level="
+    ++ middle_end_level_name(rep.level)
+    ++ " applied="
+    ++ (if rep.applied then "true" else "false")
+    ++ " law_rewrites="
+    ++ int_to_str(rep.law_rewrites)
+    ++ " fusions="
+    ++ int_to_str(rep.fusions)
+    ++ " deforested="
+    ++ int_to_str(rep.deforested)
+    ++ " cert_steps="
+    ++ int_to_str(rep.cert_steps)
+    ++ " fold_plans="
+    ++ int_to_str(rep.fold_plans)
+    ++ " egraph_funcs="
+    ++ int_to_str(rep.egraph_funcs)
+    ++ " egraph_merges="
+    ++ int_to_str(rep.egraph_merges)
+    ++ " reuse_tokens_paired="
+    ++ int_to_str(rep.reuse_tokens_paired)
+    ++ " trmc_lowered="
+    ++ int_to_str(rep.trmc_lowered)
+    ++ " rec_fusions_verified="
+    ++ int_to_str(rep.rec_fusions_verified);
+  p2 = p1
+    ++ " proof_unlocks="
+    ++ int_to_str(rep.proof_unlocks)
+    ++ " niche_unboxed="
+    ++ int_to_str(rep.niche_unboxed)
+    ++ " ddg_vec="
+    ++ int_to_str(rep.ddg_vectorizable)
+    ++ " vectorized_loops="
+    ++ int_to_str(rep.vectorized_loops)
+    ++ " tier_vector_plans="
+    ++ int_to_str(rep.tier_vector_plans)
+    ++ " intrinsic_vec_rewrites="
+    ++ int_to_str(rep.intrinsic_vec_rewrites)
+    ++ " bilinear_lowerings="
+    ++ int_to_str(rep.bilinear_lowerings)
+    ++ " par_fork_chunks="
+    ++ int_to_str(rep.par_fork_chunks)
+    ++ " placement_decisions="
+    ++ int_to_str(rep.placement_decisions)
+    ++ " strategy="
+    ++ rep.strategy_digest.to_short_hex
+    ++ " nodes="
+    ++ int_to_str(rep.nodes_before)
+    ++ "->"
+    ++ int_to_str(rep.nodes_after)
+    ++ " reactive_hot="
+    ++ int_to_str(rep.reactive.hot_path_nodes)
+    ++ " reactive_hoisted="
+    ++ int_to_str(rep.reactive.hoisted_nodes)
+    ++ " reactive_luts="
+    ++ int_to_str(rep.reactive.static_luts)
+    ++ " reactive_memos="
+    ++ int_to_str(rep.reactive.memo_checkpoints)
+    ++ " retained_ports="
+    ++ int_to_str(rep.reactive.retained_ports_admitted);
+  match rep.skipped { #none -> p2, reason -> p2 ++ " skipped=" ++ reason }
+}
+
+/// Returns the name of the first attached `ZirModule` table compaction does not carry across, or `#none`.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/guard.rs::unsupported_table` in exact precedence order.
+///
+/// ## Params
+/// - [m]: Candidate `ZirModule`.
+///
+/// ## Returns
+/// Table name string or `#none` when safe to optimize.
+unsupported_table(m: ZirModule) -> Utf8String | #none = if m.ddg_ranks.len > 0 {
+  "ddg_ranks"
+} else if m.dag_schedules.len > 0 { "dag_schedules" } else if m.intrinsics.len > 0 {
+  "intrinsics"
+} else if m.cryptosafe_funcs.len > 0 { "cryptosafe_funcs" } else if m.cpu_tiers.len > 0 {
+  "cpu_tiers"
+} else if m.tier_variants.len > 0 { "tier_variants" } else { #none };
+
+/// Resets every input `#unique` alias edge fact in [m] to `#unknown` (`untrusted_unique`).
+///
+/// ## Params
+/// - [m]: Input `ZirModule`.
+///
+/// ## Returns
+/// Sanitized `ZirModule` with zero unproved `#unique` alias claims.
+untrusted_unique(m: ZirModule) -> ZirModule {
+  next_facts = loop i {
+    initial .out: [EdgeFact] = [];
+    while i < m.edge_facts.len;
+    out' = match m.edge_facts[i] {
+      #outOfBounds -> out,
+      fact -> {
+        sanitized = match fact.alias { #unique -> fact with { alias = #unknown }, _ -> fact };
+        out.push(sanitized)
+      },
+    };
+  }.out;
+  m with { edge_facts = next_facts }
+}
+
+/// Plans Perceus RC operations, applies proven alias facts, and verifies ownership balance over [m].
+///
+/// Mirrors `crate::oracle_opt::plan_and_verify_opt_rc`.
+///
+/// ## Params
+/// - [m]: Validated optimized `ZirModule`.
+///
+/// ## Returns
+/// `#ok((m_aliased, rc_plan))` or `#err(DriverError)`.
+plan_and_verify_opt_rc(m: ZirModule) -> #ok((ZirModule, ModuleRcPlan))
+  | #err(DriverError) = match plan_module_rc(m) {
+  #err(e) -> #err(#errCodegen(rc_plan_error_show(e))),
+  #ok(rc) -> {
+    m_aliased = apply_alias_facts(m, rc);
+    match verify_rc_balance(m_aliased, rc) {
+      #err(e) -> #err(#errCodegen(rc_plan_error_show(e))),
+      #ok -> #ok((m_aliased, rc)),
+    }
+  },
+};
+
+/// Configuration for certified pipeline optimization (`zed_opt::PipelineOptConfig`).
+///
+/// ## Fields
+/// - [debug_mode]: Restricts optimization to location-preserving debug laws when `true`.
+/// - [enable_fusion]: Enables Weld fusion and deforestation when `true`.
+/// - [max_rounds]: Bounded outer fixpoint iteration limit.
+struct PipelineOptConfig { debug_mode: bool, enable_fusion: bool, max_rounds: int }
+
+/// Default release [PipelineOptConfig].
+///
+/// ## Returns
+/// Release [PipelineOptConfig].
+pipeline_opt_config_release() -> PipelineOptConfig = PipelineOptConfig(
+  debug_mode: false,
+  enable_fusion: true,
+  max_rounds: 4,
+);
+
+/// Default debug [PipelineOptConfig].
+///
+/// ## Returns
+/// Debug [PipelineOptConfig].
+pipeline_opt_config_debug() -> PipelineOptConfig = PipelineOptConfig(
+  debug_mode: true,
+  enable_fusion: false,
+  max_rounds: 2,
+);
+
+/// Certified output bundle returned by an optimizer callback into [optimize_and_check].
+///
+/// ## Fields
+/// - [module]: Rewritten candidate `ZirModule`.
+/// - [law_rewrites]: Algebraic-law rewrites applied.
+/// - [fusions]: Weld fusions applied.
+/// - [deforested]: Deforested intermediate collections removed.
+/// - [cert_steps]: Certified rewrite and fusion audit steps emitted.
+struct PipelineOptResult {
+  module: ZirModule,
+  law_rewrites: int,
+  fusions: int,
+  deforested: int,
+  cert_steps: int,
+}
+
+/// Validates [before] after resetting untrusted `#unique` facts, checks [candidate] structural invariants,
+/// records statistics onto [report], and plans + verifies Perceus RC ownership conservation.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/guard.rs::optimize_and_check`.
+///
+/// ## Params
+/// - [before]: Residual input `ZirModule`.
+/// - [candidate]: Output from the certified pipeline optimizer.
+/// - [report]: Incoming [MiddleEndReport] to update.
+///
+/// ## Returns
+/// `#ok(((opt_module, rc_plan), updated_report))` or `#err(DriverError)`.
+optimize_and_check(before: ZirModule, candidate: PipelineOptResult, report: MiddleEndReport) -> #ok(
+  ((ZirModule, ModuleRcPlan), MiddleEndReport),
+)
+  | #err(DriverError) {
+  clean_before = untrusted_unique(before);
+  match validate_module(clean_before) {
+    #err(e) -> #err(#errOpt(zir_error_show(e))),
+    #ok -> match validate_module(candidate.module) {
+      #err(e) -> #err(#errOpt(zir_error_show(e))),
+      #ok -> match plan_and_verify_opt_rc(candidate.module) {
+        #err(e) -> #err(e),
+        #ok(opt_rc) -> {
+          next_rep = report with {
+            law_rewrites = candidate.law_rewrites,
+            fusions = candidate.fusions,
+            deforested = candidate.deforested,
+            cert_steps = candidate.cert_steps,
+          };
+          #ok((opt_rc, next_rep))
+        },
+      },
+    },
+  }
+}
+
+/// Floating-point algebraic simplification semantics for AD optimization (`zed_opt::ad_opt::AdOptConfig`).
+///
+/// ## Variants
+/// - [#adStrictIeee]: Preserves IEEE-754 signed zeros and NaN behavior.
+/// - [#adReals]: Exact real-number algebra (`0 * x = 0`, `x + 0 = x`, `1 * x = x`).
+type AdOptMode = #adStrictIeee | #adReals;
+
+/// Configuration for the middle-end automatic differentiation optimization pass.
+///
+/// ## Fields
+/// - [mode]: Active [AdOptMode] (`#adReals` iff all `ad_sites` set `use_reals`).
+/// - [prune_dead_tangents]: Eliminates dead derivative nodes when `true`.
+struct AdOptConfig { mode: AdOptMode, prune_dead_tangents: bool }
+
+/// Strict IEEE-754 [AdOptConfig].
+///
+/// ## Returns
+/// Strict IEEE [AdOptConfig].
+ad_opt_config_strict_ieee() -> AdOptConfig = AdOptConfig(mode: #adStrictIeee, prune_dead_tangents: true);
+
+/// Real-number algebra [AdOptConfig].
+///
+/// ## Returns
+/// Real-number [AdOptConfig].
+ad_opt_config_reals() -> AdOptConfig = AdOptConfig(mode: #adReals, prune_dead_tangents: true);
+
+/// Runs the middle-end automatic differentiation cleanup pass over [m], stripping lowered `ad_sites` and
+/// updating `report.ad_nodes_eliminated`.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/guard.rs::run_ad_opt_pass`.
+///
+/// ## Params
+/// - [m]: Candidate `ZirModule`.
+/// - [report]: Incoming [MiddleEndReport].
+///
+/// ## Returns
+/// `#ok((#none | #some(rewritten_module), updated_report))` or `#err(DriverError)`.
+run_ad_opt_pass(m: ZirModule, report: MiddleEndReport) -> #ok((#none | #some(ZirModule), MiddleEndReport))
+  | #err(DriverError) {
+  if m.ad_sites.len == 0 { #ok((#none, report)) } else {
+    all_reals = loop i {
+      initial .ok = true;
+      while i < m.ad_sites.len && ok;
+      ok' = match m.ad_sites[i] { #outOfBounds -> false, s -> s.use_reals };
+    }.ok;
+    cfg = if all_reals then ad_opt_config_reals() else ad_opt_config_strict_ieee();
+    match validate_module(m) {
+      #err(e) -> #err(#errRuntime("AD middle-end pass failed: " ++ zir_error_show(e))),
+      #ok -> {
+        kept_st = loop i {
+          initial .kept: [ZirAdSite] = [];
+          initial .lowered = 0;
+          while i < m.ad_sites.len;
+          (nk, nl) = match m.ad_sites[i] {
+            #outOfBounds -> (kept, lowered),
+            s -> if !s.lowered then (kept.push(s), lowered) else (kept, lowered + 1),
+          };
+          kept' = nk;
+          lowered' = nl;
+        };
+        elim = if cfg.prune_dead_tangents then kept_st.lowered else 0;
+        out_m = m with { ad_sites = kept_st.kept };
+        #ok((#some(out_m), report with { ad_nodes_eliminated = elim }))
+      },
+    }
+  }
+}
+
+/// Requires `grade == #proved`, failing closed on weaker grades (`ensure_proved_grade`).
+///
+/// ## Params
+/// - [grade]: Evidence `Grade` returned by `verify`.
+///
+/// ## Returns
+/// `#ok` when `#proved`, else `#err(DriverError)`.
+ensure_proved_grade(grade: Grade) -> #ok | #err(DriverError) = match grade {
+  #proved -> #ok,
+  #assumed -> #err(#errOracleMismatch("r3-opt verify grade", "Proved", "Assumed")),
+  #checked -> #err(#errOracleMismatch("r3-opt verify grade", "Proved", "Checked")),
+  #axiom -> #err(#errOracleMismatch("r3-opt verify grade", "Proved", "Axiom")),
+};

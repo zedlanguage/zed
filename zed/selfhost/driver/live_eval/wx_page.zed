@@ -102,7 +102,7 @@ wx_page_compile_from_artifact(
   )
 }
 
-/// Invokes [page] with [args], validating arity and every parameter's [ZirType] fail-closed.
+/// Invokes [page] with [args], validating arity and every parameter's `ZirType` fail-closed.
 ///
 /// Mirrors `WxCodePage::invoke_values`.
 wx_page_invoke_values(page: WxCodePage, args: [LiveVal]) -> #ok(LiveVal) | #err(LiveEvalError) {

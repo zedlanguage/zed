@@ -324,7 +324,7 @@ local append_extra_and_bool_premises(
   }
 }
 
-/// Synthesizes a candidate [ProofTerm] for [goal] using either `#eval` or Omega/Presburger.
+/// Synthesizes a candidate `ProofTerm` for [goal] using either `#eval` or Omega/Presburger.
 local build_candidate_proof_term(goal: Goal, laws: LawContext) -> #ok(ProofTerm) | #err(Utf8String) {
   if goal.vars.len == 0 {
     doms = loop i {

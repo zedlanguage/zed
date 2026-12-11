@@ -1,0 +1,298 @@
+//! `O(V + E)` extraction of Tier-2 disjoint-write and Tier-3 generation-lag, hyperplane wavefront
+//! (`n * d_k >= 1`), and DBSP stream wave-delay witnesses from `ZirModule` (`theta_plans`, `frame_plans`,
+//! `patch_plans`, `splice_plans`, `stream_plans`) into `TraceOrderCert` (`R5-03/ddg-trace-cert`).
+//!
+//! Mirrors: crates/zed-driver/src/ddg_emit_tier3.rs
+
+import driver.ddg_emit_rec.{extract_disjoint_write_witnesses};
+
+import driver.ddg_emit_tier3_scan.{
+  ThetaEntry,
+  collect_lag_plan_candidates,
+  collect_thetas_deterministic,
+  find_region_stream_target,
+  find_unclaimed_ranked,
+  pick_theta_hyperplane_value,
+  tier3_set_rank_edge,
+};
+
+import ds.id.{fill_bools, set_bool};
+
+import verify.trace_order_types.{DisjointWriteWitness, GenLagWitness, HyperplaneWitness, WaveDelayWitness};
+
+import zir.arr.{get_bool};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Collected Tier-2 and Tier-3 witnesses grounded against `module.ddg_ranks`.
+///
+/// Mirrors `ddg_emit_tier3::ExtractedTierWitnesses`.
+///
+/// ## Fields
+/// - [disjoint]: Tier-2 disjoint-write partition witnesses.
+/// - [hyperplanes]: Tier-3 hyperplane wavefront schedule witnesses.
+/// - [gen_lags]: Tier-3 generation-lag plan witnesses.
+/// - [wave_delays]: Tier-3 DBSP wave-delay stage witnesses.
+struct ExtractedTierWitnesses {
+  disjoint: [DisjointWriteWitness],
+  hyperplanes: [HyperplaneWitness],
+  gen_lags: [GenLagWitness],
+  wave_delays: [WaveDelayWitness],
+}
+
+/// Intermediate wave-delay binding collected from `module.stream_plans`.
+///
+/// ## Fields
+/// - [target_value]: Annotated SSA `ValueId`.
+/// - [delta_scope]: Wave scope depth.
+/// - [min_delay]: Strictly positive delay depth (`>= 1`).
+/// - [plan_index]: Zero-based stream plan index.
+/// - [stage_id]: Zero-based stage index.
+local struct WaveBinding {
+  target_value: ValueId,
+  delta_scope: int,
+  min_delay: int,
+  plan_index: int,
+  stage_id: int,
+}
+
+/// Returns empty [ExtractedTierWitnesses].
+///
+/// ## Returns
+/// Empty witness bundle.
+extracted_tier_witnesses_empty() -> ExtractedTierWitnesses = ExtractedTierWitnesses(
+  disjoint: [],
+  hyperplanes: [],
+  gen_lags: [],
+  wave_delays: [],
+);
+
+/// Extracts Tier-3 generation-lag witnesses and upgrades matching `ddg_ranks` entries.
+local extract_gen_lag_witnesses(
+  module: ZirModule,
+  thetas: [ThetaEntry],
+  rank_idx: Map(int, int),
+  claimed0: Set(int),
+) -> (ZirModule, Set(int), [GenLagWitness]) {
+  cands = collect_lag_plan_candidates(module);
+  ranks0 = module.ddg_ranks;
+  m_base = module with { ddg_ranks = [] };
+  st = loop ci {
+    initial .ranks = ranks0;
+    initial .claimed = claimed0;
+    initial .t_claimed = fill_bools(thetas.len, false);
+    initial .next_t = 0;
+    initial .out: [GenLagWitness] = [];
+    while ci < cands.len;
+    (nr, nc, ntc, nnt, no) = match cands[ci] {
+      #outOfBounds -> (ranks, claimed, t_claimed, next_t, out),
+      cand -> {
+        inner = loop {
+          initial .r = ranks;
+          initial .cl = claimed;
+          initial .tc = t_claimed;
+          initial .nt = next_t;
+          initial .o = out;
+          initial .done = false;
+          while nt < thetas.len && !done;
+          ti = nt;
+          nt' = nt + 1;
+          if !get_bool(tc, ti, true) {
+            (r1, cl1, tc1, o1, d1) = match thetas[ti] {
+              #outOfBounds -> (r, cl, tc, o, done),
+              th -> match find_unclaimed_ranked(th.outputs, rank_idx, cl) {
+                #none -> (r, cl, tc, o, done),
+                #some(tv) -> match rank_idx.get(tv) {
+                  #notFound -> (r, cl, tc, o, done),
+                  r_pos -> {
+                    w = GenLagWitness(
+                      target_value: tv,
+                      theta_node: th.node,
+                      plan: cand.plan,
+                      var_slot: cand.var_slot,
+                    );
+                    (
+                      tier3_set_rank_edge(r, r_pos, #tier3GenLag(1, cand.max_window)),
+                      cl.insert(tv),
+                      set_bool(tc, ti, true),
+                      o.push(w),
+                      true,
+                    )
+                  },
+                },
+              },
+            };
+            r' = r1;
+            cl' = cl1;
+            tc' = tc1;
+            o' = o1;
+            done' = d1;
+          };
+        };
+        (inner.r, inner.cl, inner.tc, inner.nt, inner.o)
+      },
+    };
+    ranks' = nr;
+    claimed' = nc;
+    t_claimed' = ntc;
+    next_t' = nnt;
+    out' = no;
+  };
+  (m_base with { ddg_ranks = st.ranks }, st.claimed, st.out)
+}
+
+/// Extracts Tier-3 hyperplane wavefront witnesses (`n * d_k >= 1`) across [thetas].
+local extract_hyperplane_witnesses(
+  module: ZirModule,
+  thetas: [ThetaEntry],
+  rank_idx: Map(int, int),
+  claimed0: Set(int),
+) -> (ZirModule, Set(int), [HyperplaneWitness]) {
+  ranks0 = module.ddg_ranks;
+  m_base = module with { ddg_ranks = [] };
+  st = loop ti {
+    initial .ranks = ranks0;
+    initial .claimed = claimed0;
+    initial .out: [HyperplaneWitness] = [];
+    while ti < thetas.len;
+    (nr, nc, no) = match thetas[ti] {
+      #outOfBounds -> (ranks, claimed, out),
+      th -> match pick_theta_hyperplane_value(m_base, th, rank_idx, claimed) {
+        #none -> (ranks, claimed, out),
+        #some((tv, reg)) -> match rank_idx.get(tv) {
+          #notFound -> (ranks, claimed, out),
+          r_pos -> {
+            sid = if out.len > 4294967295 then 4294967295 else out.len;
+            (normal, deps) = if th.has_nested_theta { ([1, 1], [[1, 0], [0, 1], [1, 1]]) } else {
+              ([1], [[1]])
+            };
+            w = HyperplaneWitness(schedule_id: sid, target_value: tv, region: reg, normal:, deps:);
+            (tier3_set_rank_edge(ranks, r_pos, #tier3Hyperplane(sid)), claimed.insert(tv), out.push(w))
+          },
+        },
+      },
+    };
+    ranks' = nr;
+    claimed' = nc;
+    out' = no;
+  };
+  (m_base with { ddg_ranks = st.ranks }, st.claimed, st.out)
+}
+
+/// Extracts Tier-3 DBSP wave-delay witnesses across `module.stream_plans`.
+local extract_wave_delay_witnesses(module: ZirModule, rank_idx: Map(int, int), claimed0: Set(int)) -> (
+  ZirModule,
+  Set(int),
+  [WaveDelayWitness],
+) {
+  scan = loop pi {
+    initial .claimed = claimed0;
+    initial .binds: [WaveBinding] = [];
+    while pi < module.stream_plans.len;
+    (nc, nb) = match module.stream_plans[pi] {
+      #outOfBounds -> (claimed, binds),
+      plan -> {
+        inner = loop si {
+          initial .cl = claimed;
+          initial .bs = binds;
+          while si < plan.stages.len;
+          (cl1, bs1) = match plan.stages[si] {
+            #outOfBounds -> (cl, bs),
+            st -> {
+              min_d = match st.kind {
+                #delay(_, d) -> if d >= 1 then d else 0,
+                #nestedFixFeedback(_, inc) -> if inc >= 1 then inc else 0,
+                _ -> 0,
+              };
+              if min_d <= 0 { (cl, bs) } else {
+                match find_region_stream_target(module, st.region_id, rank_idx, cl) {
+                  #none -> (cl, bs),
+                  #some(tv) -> (
+                    cl.insert(tv),
+                    bs.push(
+                      WaveBinding(
+                        target_value: tv,
+                        delta_scope: st.scope,
+                        min_delay: min_d,
+                        plan_index: pi,
+                        stage_id: si,
+                      ),
+                    ),
+                  ),
+                }
+              }
+            },
+          };
+          cl' = cl1;
+          bs' = bs1;
+        };
+        (inner.cl, inner.bs)
+      },
+    };
+    claimed' = nc;
+    binds' = nb;
+  };
+  ranks0 = module.ddg_ranks;
+  m_base = module with { ddg_ranks = [] };
+  applied = loop i {
+    initial .ranks = ranks0;
+    initial .out: [WaveDelayWitness] = [];
+    while i < scan.binds.len;
+    (nr, no) = match scan.binds[i] {
+      #outOfBounds -> (ranks, out),
+      b -> match rank_idx.get(b.target_value) {
+        #notFound -> (ranks, out),
+        r_pos -> {
+          w = WaveDelayWitness(target_value: b.target_value, plan_index: b.plan_index, stage_id: b.stage_id);
+          (tier3_set_rank_edge(ranks, r_pos, #tier3WaveDelay(b.delta_scope, b.min_delay)), out.push(w))
+        },
+      },
+    };
+    ranks' = nr;
+    out' = no;
+  };
+  (m_base with { ddg_ranks = applied.ranks }, scan.claimed, applied.out)
+}
+
+/// Extracts all valid Tier-2 disjoint-write and Tier-3 generation-lag, hyperplane wavefront, and stream
+/// wave-delay witnesses from [module], upgrading matching entries in `module.ddg_ranks` (`O(V + E)`).
+///
+/// Mirrors `ddg_emit_tier3::apply_tier2_and_tier3_witnesses`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule` with populated `ddg_ranks`.
+///
+/// ## Returns
+/// Pair `(updated_module, ExtractedTierWitnesses)`.
+apply_tier2_and_tier3_witnesses(module: ZirModule) -> (
+  ZirModule,
+  ExtractedTierWitnesses,
+) = if module.ddg_ranks.len == 0 { (module, extracted_tier_witnesses_empty()) } else {
+  idx_st = loop i {
+    initial .ridx: Map(int, int) = Map();
+    initial .cl: Set(int) = Set();
+    while i < module.ddg_ranks.len;
+    (nr, nc) = match module.ddg_ranks[i] {
+      #outOfBounds -> (ridx, cl),
+      r -> {
+        is_rec = match r.edge_rank { #tier3RecCall(_) -> true, _ -> false };
+        (ridx.set(r.value, i), if is_rec then cl.insert(r.value) else cl)
+      },
+    };
+    ridx' = nr;
+    cl' = nc;
+  };
+  thetas = collect_thetas_deterministic(module);
+  (m1, cl1, gen_lags) = extract_gen_lag_witnesses(module, thetas, idx_st.ridx, idx_st.cl);
+  (m2, cl2, hyperplanes) = extract_hyperplane_witnesses(m1, thetas, idx_st.ridx, cl1);
+  (m3, cl3, wave_delays) = extract_wave_delay_witnesses(m2, idx_st.ridx, cl2);
+  theta_bodies = loop i {
+    initial .bs: [RegionId] = [];
+    while i < thetas.len;
+    bs' = match thetas[i] { #outOfBounds -> bs, t -> bs.push(t.body) };
+  }.bs;
+  dj = extract_disjoint_write_witnesses(m3, theta_bodies, idx_st.ridx, cl3, []);
+  (dj.module, ExtractedTierWitnesses(disjoint: dj.witnesses, hyperplanes:, gen_lags:, wave_delays:))
+};

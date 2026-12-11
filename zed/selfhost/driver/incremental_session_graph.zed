@@ -1,0 +1,495 @@
+//! Iterative `O(V + E)` topology construction, session snapshot types, and `LoadedWorkspace` conversion
+//! helpers for `driver.incremental_session`.
+//!
+//! Mirrors: crates/zed-driver/src/incremental_session_graph.rs
+
+import driver.dirty_cone.{
+  ConeEdgeSpec,
+  ConeEvalErr,
+  ConeNodeId,
+  ConeNodeSpec,
+  ConeRankErr,
+  DirtyConeError,
+  cone_node_id,
+};
+
+import driver.dirty_cone.graph.{DirtyConeGraph, dirty_cone_graph_new};
+
+import driver.incremental_session_eval.{CutoffGranularity, IncrementalUnitInput, unit_fact_addr};
+
+import driver.s1_core.text.{str_slice_byte};
+
+import driver.workspace_ext.{canonicalize_import_segs};
+
+import driver.workspace_fs.{join_unit_path};
+
+import driver.workspace_loader.{LoadedWorkspace};
+
+import ds.id.{fill_ints, set_int};
+
+import hash.digest.{Digest, digest_zero};
+
+import resolve.deps.sort.{sort_dedup_ints};
+
+import rt.memo.{MemoLimits, memo_limits_unbounded};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import zir.ddg_rank.{VersionRank, version_rank_new};
+
+/// Storage teardown policy for the session memo arena.
+///
+/// Mirrors `zed_rt::ArenaPolicy`.
+///
+/// ## Variants
+/// - `#standard`: Standard release on close.
+/// - `#cryptoWipeOnDrop`: Zeroize/wipe arena storage on close.
+type ArenaPolicy = #standard | #cryptoWipeOnDrop;
+
+/// Configuration for `IncrementalWorkspaceSession`.
+///
+/// Mirrors `incremental_session::IncrementalSessionConfig`.
+///
+/// ## Fields
+/// - [syntax_mode]: Surface syntax mode (`#legacy` or `#dotAssign`).
+/// - [cutoff]: Early-cutoff digest granularity (`#exportAddress` or `#interfaceOnly`).
+/// - [memo_limits]: Resource limits enforced by the backing `DirtyConeEngine`.
+/// - [arena_policy]: Storage teardown policy (`#standard` or `#cryptoWipeOnDrop`).
+struct IncrementalSessionConfig {
+  syntax_mode: SyntaxMode,
+  cutoff: CutoffGranularity,
+  memo_limits: MemoLimits,
+  arena_policy: ArenaPolicy,
+}
+
+/// Returns default [IncrementalSessionConfig] (`#legacy`, `#exportAddress`, unbounded limits, `#standard`).
+///
+/// Mirrors `Default for IncrementalSessionConfig`.
+///
+/// ## Returns
+/// Default [IncrementalSessionConfig].
+incremental_session_config_default() -> IncrementalSessionConfig = IncrementalSessionConfig(
+  syntax_mode: #legacy,
+  cutoff: #exportAddress,
+  memo_limits: memo_limits_unbounded(),
+  arena_policy: #standard,
+);
+
+/// Cached per-unit syntax and content-address snapshot maintained by `IncrementalWorkspaceSession`.
+///
+/// Mirrors `incremental_session::UnitCheckSnapshot`.
+///
+/// ## Fields
+/// - [name]: Canonical dotted unit name.
+/// - [node_id]: Derived unit [ConeNodeId] inside the backing `DirtyConeGraph`.
+/// - [rank]: Strict topological `VersionRank` assigned to this unit.
+/// - [source_digest]: BLAKE3 digest of raw UTF-8 source text.
+/// - [export_digest]: Canonical export surface digest.
+/// - [interface_digest]: Exported signature/interface fingerprint digest.
+/// - [syntax_errors]: Number of syntax errors observed on the most recent parse.
+/// - [decl_count]: Number of top-level declarations parsed in this unit.
+/// - [eval_count]: Cumulative evaluations of this unit across all waves.
+/// - [last_epoch]: Most recent wave epoch in which this unit was evaluated.
+struct UnitCheckSnapshot {
+  name: Utf8String,
+  node_id: ConeNodeId,
+  rank: VersionRank,
+  source_digest: Digest,
+  export_digest: Digest,
+  interface_digest: Digest,
+  syntax_errors: int,
+  decl_count: int,
+  eval_count: int,
+  last_epoch: int,
+}
+
+/// Sentinel [UnitCheckSnapshot] for unreachable array-index fallbacks.
+///
+/// ## Returns
+/// Default zeroed [UnitCheckSnapshot].
+unit_snapshot_sentinel() -> UnitCheckSnapshot = UnitCheckSnapshot(
+  name: "",
+  node_id: cone_node_id(0),
+  rank: version_rank_new(0, 0),
+  source_digest: digest_zero(),
+  export_digest: digest_zero(),
+  interface_digest: digest_zero(),
+  syntax_errors: 0,
+  decl_count: 0,
+  eval_count: 0,
+  last_epoch: 0,
+);
+
+/// Maps an array of [ConeNodeId] handles to their canonical unit names in `O(|ids|)`.
+///
+/// ## Params
+/// - [unit_names]: Registered unit names `0..N`.
+/// - [ids]: Node IDs (`0..2*N`).
+///
+/// ## Returns
+/// Mapped unit name strings.
+map_cone_node_names(unit_names: [Utf8String], ids: [ConeNodeId]) -> [Utf8String] {
+  n = unit_names.len;
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < ids.len;
+    cid = ids[i] else #outOfBounds -> cone_node_id(0);
+    u = if cid.raw >= n then cid.raw - n else cid.raw;
+    out' = out.push(unit_names[u] else #outOfBounds -> "");
+  }.out
+}
+
+/// Validated multi-unit dependency graph bundle constructed by [build_unit_cone_graph].
+///
+/// Mirrors `incremental_session_graph::BuiltUnitGraph`.
+///
+/// ## Fields
+/// - [unit_names]: Canonical unit names in registration order.
+/// - [name_to_idx]: `O(1)` lookup map from unit name to index `0..N`.
+/// - [sources]: Initial UTF-8 source texts aligned with [unit_names].
+/// - [ranks]: Assigned topological `VersionRank` per unit.
+/// - [graph]: Validated [DirtyConeGraph] (`2*N` nodes).
+struct BuiltUnitGraph {
+  unit_names: [Utf8String],
+  name_to_idx: Map(Utf8String, int),
+  sources: [Utf8String],
+  ranks: [VersionRank],
+  graph: DirtyConeGraph,
+}
+
+/// Validates and deduplicates direct upstream dependencies of one unit [u] at index [dst].
+///
+/// ## Params
+/// - [dst]: Target unit index.
+/// - [u]: Unit specification.
+/// - [name_to_idx]: Unit name to index lookup map.
+///
+/// ## Returns
+/// `#ok(sorted_unique_src_indices)` or `#err(DirtyConeError)`.
+local resolve_unit_dep_srcs(dst: int, u: IncrementalUnitInput, name_to_idx: Map(Utf8String, int)) -> #ok(
+  [int],
+)
+  | #err(DirtyConeError) {
+  rst = loop di {
+    initial .uniq: Set(int) = Set();
+    initial .derr: DirtyConeError | #none = #none;
+    while di < u.deps.len && derr is #none;
+    dep = u.deps[di] else #outOfBounds -> "";
+    match name_to_idx.get(dep) {
+      #notFound -> {
+        msg = "unit `" ++ u.name ++ "` depends on unknown unit `" ++ dep ++ "`";
+        derr' = #evalFailed(ConeEvalErr(id: cone_node_id(dst), detail: msg));
+      },
+      src -> if src == dst {
+        derr' = #selfEdge(cone_node_id(dst));
+      } else {
+        uniq' = uniq.insert(src);
+      },
+    };
+  };
+  match rst.derr { #none -> #ok(sort_dedup_ints(for s in rst.uniq { s })), e -> #err(e) }
+}
+
+/// Collects validated, deduplicated dependency edges and adjacency tables in `O(V + E log E)`.
+///
+/// Mirrors `incremental_session_graph::collect_dep_edges`.
+///
+/// ## Params
+/// - [units]: Registered unit inputs.
+/// - [name_to_idx]: Unit name to index lookup map.
+///
+/// ## Returns
+/// `#ok((dep_edges, adj, in_deg, out_deg))` or `#err(DirtyConeError)`.
+local collect_dep_edges(units: [IncrementalUnitInput], name_to_idx: Map(Utf8String, int)) -> #ok(
+  ([(int, int)], [[int]], [int], [int]),
+)
+  | #err(DirtyConeError) {
+  n = units.len;
+  empty_adj = loop i {
+    initial .a: [[int]] = [];
+    while i < n;
+    a' = a.push([]);
+  }.a;
+  def_u = IncrementalUnitInput(name: "", source: "", deps: []);
+  st = loop dst {
+    initial .dep_edges: [(int, int)] = [];
+    initial .adj = empty_adj;
+    initial .in_deg = fill_ints(n, 0);
+    initial .out_deg = fill_ints(n, 0);
+    initial .err: DirtyConeError | #none = #none;
+    while dst < n && err is #none;
+    u = units[dst] else #outOfBounds -> def_u;
+    match resolve_unit_dep_srcs(dst, u, name_to_idx) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(srcs) -> {
+        est = loop si {
+          initial .de = dep_edges;
+          initial .ad = adj;
+          initial .idg = in_deg;
+          initial .odg = out_deg;
+          while si < srcs.len;
+          src = srcs[si] else #outOfBounds -> 0;
+          de' = de.push((src, dst));
+          cur_l: [int] = ad[src] else #outOfBounds -> [];
+          ad' = if src >= 0 && src < ad.len { ad.set(src, cur_l.push(dst)) else #outOfBounds -> [] } else {
+            ad
+          };
+          idg' = set_int(idg, dst, (idg[dst] else #outOfBounds -> 0) + 1);
+          odg' = set_int(odg, src, (odg[src] else #outOfBounds -> 0) + 1);
+        };
+        dep_edges' = est.de;
+        adj' = est.ad;
+        in_deg' = est.idg;
+        out_deg' = est.odg;
+      },
+    };
+  };
+  match st.err { #none -> #ok((st.dep_edges, st.adj, st.in_deg, st.out_deg)), e -> #err(e) }
+}
+
+/// Computes longest-path topological depths via iterative Kahn's BFS, rejecting cycles with `#rankViolation`.
+///
+/// Mirrors `incremental_session_graph::compute_topo_depths`.
+///
+/// ## Params
+/// - [n]: Number of units.
+/// - [adj]: Adjacency list `src -> [dst]`.
+/// - [in_deg0]: Initial in-degree per unit.
+///
+/// ## Returns
+/// `#ok(depths)` or `#err(DirtyConeError)`.
+local compute_topo_depths(n: int, adj: [[int]], in_deg0: [int]) -> #ok([int]) | #err(DirtyConeError) {
+  q0 = loop i {
+    initial .q: [int] = [];
+    while i < n;
+    if (in_deg0[i] else #outOfBounds -> 0) == 0 {
+      q' = q.push(i);
+    };
+  }.q;
+  st = loop {
+    initial q = q0;
+    initial head = 0;
+    initial .in_deg = in_deg0;
+    initial .depths = fill_ints(n, 0);
+    initial .visited = 0;
+    while head < q.len;
+    u = q[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    visited' = visited + 1;
+    next_d = (depths[u] else #outOfBounds -> 0) + 1;
+    nbrs: [int] = adj[u] else #outOfBounds -> [];
+    nst = loop ni {
+      initial .cq = q;
+      initial .cid = in_deg;
+      initial .cd = depths;
+      while ni < nbrs.len;
+      v = nbrs[ni] else #outOfBounds -> 0;
+      if next_d > (cd[v] else #outOfBounds -> 0) {
+        cd' = set_int(cd, v, next_d);
+      };
+      nd = (cid[v] else #outOfBounds -> 1) - 1;
+      cid' = set_int(cid, v, nd);
+      if nd == 0 {
+        cq' = cq.push(v);
+      };
+    };
+    q' = nst.cq;
+    in_deg' = nst.cid;
+    depths' = nst.cd;
+  };
+  if st.visited < n {
+    cyc = loop i {
+      initial .hit = 0;
+      initial found = false;
+      while i < n && !found;
+      if (st.in_deg[i] else #outOfBounds -> 0) > 0 {
+        hit' = i;
+        found' = true;
+      };
+    }.hit;
+    cid = cone_node_id(cyc);
+    rk = version_rank_new(1, cyc);
+    #err(#rankViolation(ConeRankErr(src: cid, src_rank: rk, dst: cid, dst_rank: rk)))
+  } else { #ok(st.depths) }
+}
+
+/// Constructs the `2*N` source-feeder and unit [ConeNodeSpec]s, [ConeEdgeSpec]s, and `VersionRank`s.
+///
+/// Mirrors `incremental_session_graph::build_cone_specs`.
+///
+/// ## Params
+/// - [names]: Unit names `0..N`.
+/// - [depths]: Topological depths `0..N`.
+/// - [out_deg]: Out-degrees `0..N`.
+/// - [dep_edges]: Validated dependency edges `(src, dst)`.
+///
+/// ## Returns
+/// `(nodes, edges, ranks)`.
+local build_cone_specs(names: [Utf8String], depths: [int], out_deg: [int], dep_edges: [(int, int)]) -> (
+  [ConeNodeSpec],
+  [ConeEdgeSpec],
+  [VersionRank],
+) {
+  n = names.len;
+  nodes0 = loop idx {
+    initial .ns: [ConeNodeSpec] = [];
+    while idx < n;
+    nm = names[idx] else #outOfBounds -> "";
+    ns' = ns.push(
+      ConeNodeSpec(
+        id: cone_node_id(idx),
+        fact_addr: unit_fact_addr(0, nm),
+        rank: version_rank_new(0, idx),
+        mode: #monotone,
+        zir_value: #none,
+      ),
+    );
+  }.ns;
+  ust = loop idx {
+    initial .ns = nodes0;
+    initial .es: [ConeEdgeSpec] = [];
+    initial .rks: [VersionRank] = [];
+    while idx < n;
+    nm = names[idx] else #outOfBounds -> "";
+    rk = version_rank_new(1 + (depths[idx] else #outOfBounds -> 0), idx);
+    rks' = rks.push(rk);
+    ucid = cone_node_id(n + idx);
+    md = if (out_deg[idx] else #outOfBounds -> 0) == 0 then #calmBarrier else #monotone;
+    ns' = ns.push(
+      ConeNodeSpec(id: ucid, fact_addr: unit_fact_addr(1, nm), rank: rk, mode: md, zir_value: #none),
+    );
+    es' = es.push(ConeEdgeSpec(src: cone_node_id(idx), dst: ucid));
+  };
+  edges = loop i {
+    initial .es = ust.es;
+    while i < dep_edges.len;
+    pair = dep_edges[i] else #outOfBounds -> (0, 0);
+    (src, dst) = pair;
+    es' = es.push(ConeEdgeSpec(src: cone_node_id(n + src), dst: cone_node_id(n + dst)));
+  }.es;
+  (ust.ns, edges, ust.rks)
+}
+
+/// Validates and builds the complete `2*N`-node [BuiltUnitGraph] from [units].
+///
+/// Mirrors `incremental_session_graph::build_unit_cone_graph`.
+///
+/// ## Params
+/// - [units]: Registered workspace units.
+///
+/// ## Returns
+/// `#ok(BuiltUnitGraph)` or `#err(DirtyConeError)`.
+build_unit_cone_graph(units: [IncrementalUnitInput]) -> #ok(BuiltUnitGraph) | #err(DirtyConeError) {
+  def_u = IncrementalUnitInput(name: "", source: "", deps: []);
+  idx_st = loop i {
+    initial .names: [Utf8String] = [];
+    initial .sources: [Utf8String] = [];
+    initial .n2i: Map(Utf8String, int) = Map();
+    initial .err: DirtyConeError | #none = #none;
+    while i < units.len && err is #none;
+    u = units[i] else #outOfBounds -> def_u;
+    if n2i.contains(u.name) {
+      err' = #duplicateNode(cone_node_id(i));
+    } else {
+      n2i' = n2i.set(u.name, i);
+      names' = names.push(u.name);
+      sources' = sources.push(u.source);
+    };
+  };
+  match idx_st.err {
+    #none -> match collect_dep_edges(units, idx_st.n2i) {
+      #err(e) -> #err(e),
+      #ok(dt) -> {
+        (dep_edges, adj, in_deg, out_deg) = dt;
+        match compute_topo_depths(units.len, adj, in_deg) {
+          #err(e) -> #err(e),
+          #ok(depths) -> {
+            (nodes, edges, ranks) = build_cone_specs(idx_st.names, depths, out_deg, dep_edges);
+            match dirty_cone_graph_new(nodes, edges) {
+              #err(e) -> #err(e),
+              #ok(graph) -> #ok(
+                BuiltUnitGraph(
+                  unit_names: idx_st.names,
+                  name_to_idx: idx_st.n2i,
+                  sources: idx_st.sources,
+                  ranks:,
+                  graph:,
+                ),
+              ),
+            }
+          },
+        }
+      },
+    },
+    e -> #err(e),
+  }
+}
+
+/// Splits a dotted unit path `"a.b.c"` into segments `["a", "b", "c"]`.
+///
+/// ## Params
+/// - [dotted]: Dot-separated path string.
+///
+/// ## Returns
+/// Segment array.
+local split_dotted_segs(dotted: Utf8String) -> [Utf8String] {
+  bs = dotted.bytes();
+  loop {
+    initial pos = 0;
+    initial .out: [Utf8String] = [];
+    while pos <= bs.len;
+    dot = loop {
+      initial .j = pos;
+      while j < bs.len && (bs[j] else #outOfBounds -> 0) != 46;
+      j' = j + 1;
+    }.j;
+    seg = str_slice_byte(dotted, pos, dot);
+    if seg.byte_len > 0 {
+      out' = out.push(seg);
+    };
+    pos' = dot + 1;
+  }.out
+}
+
+/// Converts a loaded multi-unit [LoadedWorkspace] into [IncrementalUnitInput] specs over its import DAG.
+///
+/// Mirrors `incremental_session_graph::workspace_to_unit_inputs`.
+///
+/// ## Params
+/// - [ws]: Loaded workspace.
+///
+/// ## Returns
+/// Ordered [IncrementalUnitInput] array.
+workspace_to_unit_inputs(ws: LoadedWorkspace) -> [IncrementalUnitInput] {
+  known = loop i {
+    initial .s: Set(Utf8String) = Set();
+    while i < ws.units.len;
+    s' = match ws.units[i] { #outOfBounds -> s, u -> s.insert(u.dotted) };
+  }.s;
+  loop i {
+    initial .out: [IncrementalUnitInput] = [];
+    while i < ws.units.len;
+    out' = match ws.units[i] {
+      #outOfBounds -> out,
+      u -> {
+        deps = loop j {
+          initial .ds: [Utf8String] = [];
+          while j < u.imports.len;
+          ds' = match u.imports[j] {
+            #outOfBounds -> ds,
+            imp -> {
+              direct = imp.dotted;
+              cand = if known.contains(direct) { direct } else {
+                join_unit_path(canonicalize_import_segs(u.path, split_dotted_segs(direct)))
+              };
+              if known.contains(cand) && cand != u.dotted then ds.push(cand) else ds
+            },
+          };
+        }.ds;
+        out.push(IncrementalUnitInput(name: u.dotted, source: u.source, deps:))
+      },
+    };
+  }.out
+}

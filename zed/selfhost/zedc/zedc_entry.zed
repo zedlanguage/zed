@@ -30,6 +30,12 @@ import zedc.abi_and_proof.bundle.{
   subjects_replay,
 };
 
+import zedc.abi_and_proof.c_spec.{build_export_spec_checked};
+
+import zedc.abi_and_proof.c_spec_types.{lower_surface_to_c_checked};
+
+import zedc.abi_and_proof.egraph_cert.{egraph_proof_path, update_egraph_proof_pure, verify_egraph_proof_pure};
+
 import zedc.abi_and_proof.cost.{
   bridge_claim,
   bridge_expr,
@@ -50,6 +56,7 @@ import zedc.abi_and_proof.goals.{
 import zedc.abi_and_proof.numeric.{lowered_to_fptaylor, spec_to_budget, to_fp_format};
 
 import zedc.agent_commands.{
+  cmd_query_holes_pure,
   parse_param_spec,
   render_dev_snapshot_pure,
   render_skills_list_pure,
@@ -57,6 +64,16 @@ import zedc.agent_commands.{
   resolve_query_mode,
   resolve_view_mode,
 };
+
+import zedc.agent_review_cmd.{cmd_check_exe_pure, cmd_context_pure, cmd_skill_pure, cmd_spec_pure};
+
+import zedc.agent_review_extract.{extract_module_spec};
+
+import zedc.agent_review_pack.{pack_context_bfs};
+
+import zedc.bench_cmd.{cmd_bench_pure, discover_bench_functions_ast};
+
+import zedc.bench_eval.{classify_bench_name, evaluate_bench_scaling};
 
 import zedc.commands.{
   cli_opt_to_middle_end,
@@ -99,6 +116,8 @@ import zedc.gpu_commands.{
   zir_has_float_ops,
 };
 
+import zedc.incremental_cmd.{run_incremental_check_pure};
+
 import zedc.info_and_test.{
   apply_mutation_site,
   collect_mutation_sites,
@@ -110,6 +129,10 @@ import zedc.info_and_test.{
 };
 
 import zedc.info_and_test.harness.{plan_test_harness};
+
+import zedc.info_and_test.hardening.{hardening_options_default, run_hardening_probes_pure};
+
+import zedc.info_and_test.hardening_render.{render_hardening_json, render_hardening_plain};
 
 import zedc.info_and_test.property.{
   integer_samples_new,
@@ -140,6 +163,8 @@ import zedc.info_and_test.verdict.{
 
 import zedc.inspect_commands.{cmd_explain_pure, cmd_targets_pure, parse_emit_kind, validate_target_request};
 
+import zedc.live_debug_commands.{cmd_live_debug_pure};
+
 import zedc.lsp_commands.{
   lsp_handle_message,
   lsp_handle_readonly_request,
@@ -147,6 +172,10 @@ import zedc.lsp_commands.{
   lsp_serve_transcript,
   lsp_server_new,
 };
+
+import zedc.lsp_session_rpc.{dispatch_session_request, lsp_workspace_session_new};
+
+import zedc.mcp_patch_rpc.{handle_mcp_patch_apply, mcp_patch_session_new};
 
 import zedc.lsp_json.{
   full_doc_end_position,
@@ -172,9 +201,19 @@ import zedc.pkg_commands.{
   resolve_build_target,
 };
 
+import zedc.pkg_commands_ext.{format_check_summary_incremental, report_nan_origin_pure};
+
+import zedc.port_cli.{encode_v3, run_port_args_default};
+
+import zedc.port_cli_log.{replay_log_new};
+
 import zedc.protocol_commands.{extract_json_id, extract_json_str, handle_kernel_msg, handle_mcp_request};
 
 import zedc.repl.{format_repl_error_json, format_repl_reply_json, repl_args_default, repl_run_transcript};
+
+import zedc.repl_cmd.{futamura_state_new};
+
+import zedc.repl_multiline.{multi_line_buffer_new};
 
 import zedc.repl.cli.{dispatch_cli_pure, route_augmented_cli};
 

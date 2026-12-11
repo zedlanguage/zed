@@ -1,0 +1,267 @@
+//! `ParFork` work-quantum planning, HEFT/LPT DAG chunk coarsening, and fail-closed `ParBool -> ParFork`
+//! promotion for `driver.middle_end.vector_par_helpers`.
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/vector_par_helpers.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.middle_end.vector_par_types.{
+  CoarsenedChunk,
+  CoarsenedDagSchedule,
+  DagTaskNode,
+  ForkDecision,
+  ForkPlanConfig,
+  ForkPlanReport,
+  ParForkPlanSummary,
+};
+
+import driver.s2_core.types.{DriverError};
+
+import verify.par_fork_verify.{verify_par_fork_module};
+
+import zir.arr.{get_int};
+
+import zir.error_show.{zir_error_show};
+
+import zir.ir.{Node, Region, ZirModule, zir_region_pool_slice};
+
+import zir.ir_ops.{ForkMode, IdSpan, JoinMode};
+
+import zir.par_fork.{ParForkPlan, WorkQuantum, fork_mode_is_parallel, work_quantum_constant};
+
+import zir.share.{share_roots_new};
+
+import zir.validate.{validate_module};
+
+/// Minimum parallel fork work-quantum threshold in microseconds (`MIN_TAU_FORK_US = 30`).
+///
+/// ## Returns
+/// Constant `30`.
+min_tau_fork_us() -> int = 30;
+
+/// Default work-quantum constant `(30 us lb, 60 us ub, 0 alloc)`.
+///
+/// ## Returns
+/// Default `WorkQuantum`.
+default_work_quantum() -> WorkQuantum = work_quantum_constant(min_tau_fork_us(), 60, 0);
+
+/// Fallback empty `Node`.
+local def_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Fallback empty `Region`.
+local def_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Merges two region sets over `0..region_count`.
+local merge_region_sets(base: Set(int), extra: Set(int), region_count: int) -> Set(int) = loop rid {
+  initial .s = base;
+  while rid < region_count;
+  if extra.contains(rid) {
+    s' = s.insert(rid);
+  };
+}.s;
+
+/// Computes static `ParFork` work-quantum decisions over [m] under [cfg].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [cfg]: Effective `ForkPlanConfig`.
+///
+/// ## Returns
+/// Complete `ForkPlanReport`.
+plan_module_par_forks(m: ZirModule, cfg: ForkPlanConfig) -> ForkPlanReport {
+  quanta = loop rid {
+    initial .qs: [WorkQuantum] = [];
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> def_region();
+    lb = reg.nodes.len * 4;
+    qs' = qs.push(work_quantum_constant(lb, lb * 2, 0));
+  }.qs;
+  decs = loop nid {
+    initial .ds: [ForkDecision] = [];
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_node();
+    ds' = match nd.kind {
+      #parBool(_, full_scan, brs) -> {
+        in_cs = cfg.cryptosafe_regions.contains(nd.region);
+        br_list = match zir_region_pool_slice(m, brs) { #none -> [], #some(xs) -> xs };
+        min_lb = loop k {
+          initial .lo = 1000000;
+          while k < br_list.len;
+          br = get_int(br_list, k, -1);
+          q = quanta[br] else #outOfBounds -> default_work_quantum();
+          if q.work_lb_us < lo {
+            lo' = q.work_lb_us;
+          };
+        }.lo;
+        eff_lb = if br_list.len == 0 then 0 else min_lb;
+        fmode: ForkMode = if in_cs || full_scan || br_list.len < 2 { #inline } else if eff_lb
+          >= cfg.target.tau_fork_us { #always } else { #inline };
+        ds.push(ForkDecision(node: nid, fork_mode: fmode, work_lb_us: eff_lb))
+      },
+      #parFork(_, fmode, _, _) -> {
+        eff_mode: ForkMode = if cfg.cryptosafe_regions.contains(nd.region) then #inline else fmode;
+        ds.push(ForkDecision(node: nid, fork_mode: eff_mode, work_lb_us: cfg.target.tau_fork_us))
+      },
+      _ -> ds,
+    };
+  }.ds;
+  ForkPlanReport(decisions: decs, region_quanta: quanta)
+}
+
+/// Plans `ParFork` work-quantum decisions and coarsens `>= 2` parallel sites into a `CoarsenedDagSchedule`.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/vector_par_helpers.rs::plan_par_forks_and_dag`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [base_cfg]: Base `ForkPlanConfig`.
+/// - [cs_regions]: Additional `@cryptosafe` regions.
+///
+/// ## Returns
+/// Complete `ParForkPlanSummary`.
+plan_par_forks_and_dag(m: ZirModule, base_cfg: ForkPlanConfig, cs_regions: Set(int)) -> ParForkPlanSummary {
+  eff_cfg = base_cfg with {
+    cryptosafe_regions = merge_region_sets(base_cfg.cryptosafe_regions, cs_regions, m.regions.len),
+  };
+  rep = plan_module_par_forks(m, eff_cfg);
+  t_st = loop i {
+    initial .tasks: [DagTaskNode] = [];
+    initial .chunks = 0;
+    while i < rep.decisions.len;
+    (nt, nc) = match rep.decisions[i] {
+      #outOfBounds -> (tasks, chunks),
+      dec -> if fork_mode_is_parallel(dec.fork_mode) {
+        q = if dec.node >= 0 && dec.node < m.nodes.len {
+          nd = m.nodes[dec.node] else #outOfBounds -> def_node();
+          rep.region_quanta[nd.region] else #outOfBounds -> default_work_quantum()
+        } else { default_work_quantum() };
+        (tasks.push(DagTaskNode(id: dec.node, quantum: q, comm_cost_us: 2)), chunks + 1)
+      } else { (tasks, chunks) },
+    };
+    tasks' = nt;
+    chunks' = nc;
+  };
+  sched_chunks = loop i {
+    initial .c = t_st.chunks;
+    while i < m.dag_schedules.len;
+    c' = match m.dag_schedules[i] { #outOfBounds -> c, sc -> c + sc.chunks.len };
+  }.c;
+  if t_st.tasks.len >= 2 {
+    coarsened = loop i {
+      initial .cs: [CoarsenedChunk] = [];
+      initial .ms = 0;
+      while i < t_st.tasks.len && cs.len < eff_cfg.target.max_dag_chunks;
+      (ncs, nms) = match t_st.tasks[i] {
+        #outOfBounds -> (cs, ms),
+        tk -> {
+          w = tk.quantum.work_lb_us + tk.comm_cost_us;
+          (cs.push(CoarsenedChunk(task_ids: [tk.id], total_work_us: w)), if w > ms then w else ms)
+        },
+      };
+      cs' = ncs;
+      ms' = nms;
+    };
+    dag_sched = CoarsenedDagSchedule(chunks: coarsened.cs, makespan_us: coarsened.ms);
+    ParForkPlanSummary(report: rep, dag_schedule: #some(dag_sched), chunks: sched_chunks + coarsened.cs.len)
+  } else { ParForkPlanSummary(report: rep, dag_schedule: #none, chunks: sched_chunks) }
+}
+
+/// Promotes a single admitted `#parBool` node `dec.node` inside [cur] when eligible, returning `(cur', hit)`.
+local promote_one_par_bool(
+  cur: ZirModule,
+  dec: ForkDecision,
+  region_quanta: [WorkQuantum],
+  merged_cs: Set(int),
+) -> (ZirModule, bool) {
+  if dec.fork_mode != #always || dec.node < 0 || dec.node >= cur.nodes.len { (cur, false) } else {
+    nd = cur.nodes[dec.node] else #outOfBounds -> def_node();
+    match nd.kind {
+      #parBool(op, false, brs) -> if merged_cs.contains(nd.region) { (cur, false) } else {
+        br_list = match zir_region_pool_slice(cur, brs) { #none -> [], #some(xs) -> xs };
+        if br_list.len < 2 { (cur, false) } else {
+          bquanta = loop k {
+            initial .qs: [WorkQuantum] = [];
+            while k < br_list.len;
+            br = get_int(br_list, k, -1);
+            qs' = qs.push(region_quanta[br] else #outOfBounds -> default_work_quantum());
+          }.qs;
+          regs1 = loop k {
+            initial .rs = cur.regions;
+            while k < br_list.len;
+            br = get_int(br_list, k, -1);
+            if br >= 0 && br < rs.len {
+              rg = rs[br] else #outOfBounds -> def_region();
+              empty_r: [Region] = [];
+              rs' = rs.set(br, rg with { kind = #parForkBranch }) else #outOfBounds -> empty_r;
+            };
+          }.rs;
+          jmode: JoinMode = match op { #and -> #cancelOnFalse, #or -> #cancelOnTrue };
+          empty_n: [Node] = [];
+          nodes1 = cur.nodes.set(dec.node, nd with { kind = #parFork(jmode, #always, 0, brs) })
+            else #outOfBounds -> empty_n;
+          plan_entry = ParForkPlan(
+            node: dec.node,
+            branch_quanta: bquanta,
+            guard: #none,
+            spec_mem_headroom_pct: 0,
+            cryptosafe: false,
+          );
+          nxt = cur with {
+            regions = regs1,
+            nodes = nodes1,
+            par_fork_plans = cur.par_fork_plans.push(plan_entry),
+          };
+          (nxt, true)
+        }
+      },
+      _ -> (cur, false),
+    }
+  }
+}
+
+/// Promotes non-cryptosafe `#parBool` nodes admitted at `#always` into `#parFork` with attached
+/// `ParForkPlan`s, re-verifying structural ZIR and `verify_par_fork_module` fail-closed.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/vector_par_helpers.rs::promote_admitted_par_forks`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [cfg]: Active `ForkPlanConfig`.
+/// - [cs_regions]: Collected `@cryptosafe` regions for [m].
+///
+/// ## Returns
+/// `#ok((updated_module, promoted_count))` or `#err(DriverError)`.
+promote_admitted_par_forks_with_cs(m: ZirModule, cfg: ForkPlanConfig, cs_regions: Set(int)) -> #ok(
+  (ZirModule, int),
+)
+  | #err(DriverError) {
+  merged_cs = merge_region_sets(cfg.cryptosafe_regions, cs_regions, m.regions.len);
+  eff_cfg = cfg with { cryptosafe_regions = merged_cs };
+  rep = plan_module_par_forks(m, eff_cfg);
+  st = loop i {
+    initial .cur = m;
+    initial .promoted = 0;
+    while i < rep.decisions.len;
+    (ncur, nprom) = match rep.decisions[i] {
+      #outOfBounds -> (cur, promoted),
+      dec -> {
+        (nxt, hit) = promote_one_par_bool(cur, dec, rep.region_quanta, merged_cs);
+        (nxt, if hit then promoted + 1 else promoted)
+      },
+    };
+    cur' = ncur;
+    promoted' = nprom;
+  };
+  if st.promoted == 0 { #ok((st.cur, 0)) } else {
+    match validate_module(st.cur) {
+      #err(e) -> #err(#errOpt(zir_error_show(e))),
+      #ok -> match verify_par_fork_module(st.cur, share_roots_new()) {
+        #err(_) -> #err(#errRuntime("par-fork promotion verification failed")),
+        #ok(_) -> #ok((st.cur, st.promoted)),
+      },
+    }
+  }
+}

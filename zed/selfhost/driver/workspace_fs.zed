@@ -6,6 +6,8 @@ import driver.s2_core.text.{str_find_substr_from, str_rfind_byte};
 
 import hash.hasher.{hasher_new};
 
+import intern.interner.{StringInterner};
+
 import resolve.deps.sort.{sort_dedup_strs};
 
 import resolve.deps.text.{
@@ -20,6 +22,12 @@ import resolve.deps.text.{
 
 import resolve.manifest_model.{is_valid_zed_name};
 
+import span.types.{FileId};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.parser.{ParseOutput, parse_module_with_mode};
+
 import zir.arr.{get_str};
 
 /// One byte-span text replacement `(start, end, replacement)`.
@@ -31,7 +39,15 @@ import zir.arr.{get_str};
 struct TextSpanEdit { start: int, end: int, replacement: Utf8String }
 
 /// Returns `true` iff [b] is an ASCII identifier byte (`[A-Za-z0-9_]`).
-local is_ident_byte(b: int) -> bool = is_ascii_alnum(b) || b == 95;
+///
+/// Mirrors `workspace_fs::is_ident_byte`.
+///
+/// ## Params
+/// - [b]: Byte value (`0..=255`).
+///
+/// ## Returns
+/// `true` iff [b] is ASCII alphanumeric or `'_'`.
+is_ident_byte(b: int) -> bool = is_ascii_alnum(b) || b == 95;
 
 /// Finds the first standalone whole-identifier occurrence of [ident] in [slice], or `#none`.
 ///
@@ -106,25 +122,22 @@ local sort_edits_non_overlap(xs: [TextSpanEdit]) -> [TextSpanEdit] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + 2 * width < n then lo + 2 * width else n;
-        merged = loop {
+        dummy = TextSpanEdit(start: 0, end: 0, replacement: "");
+        out' = loop {
           initial i = lo;
           initial j = mid;
-          initial .m: [TextSpanEdit] = [];
+          initial .m = out;
           while i < mid || j < hi;
-          if i < mid
-            && (j >= hi
-              || edit_le_non_overlap(
-                cur[i] else #outOfBounds -> TextSpanEdit(start: 0, end: 0, replacement: ""),
-                cur[j] else #outOfBounds -> TextSpanEdit(start: 0, end: 0, replacement: ""),
-              )) {
-            m' = m.push(cur[i] else #outOfBounds -> TextSpanEdit(start: 0, end: 0, replacement: ""));
+          ea = cur[i] else #outOfBounds -> dummy;
+          eb = cur[j] else #outOfBounds -> dummy;
+          if i < mid && (j >= hi || edit_le_non_overlap(ea, eb)) {
+            m' = m.push(ea);
             i' = i + 1;
           } else {
-            m' = m.push(cur[j] else #outOfBounds -> TextSpanEdit(start: 0, end: 0, replacement: ""));
+            m' = m.push(eb);
             j' = j + 1;
           };
         }.m;
-        out' = out.concat(merged);
         lo' = lo + 2 * width;
       }.out;
       cur' = next;
@@ -315,3 +328,60 @@ local file_stem_or_main(path: Utf8String) -> Utf8String {
 /// ## Returns
 /// Dotted unit path string.
 join_unit_path(segs: [Utf8String]) -> Utf8String = str_join(segs, ".");
+
+/// Parses a workspace unit under [mode], automatically adopting `#dotAssign` for `libzed` units when
+/// `mode == #legacy` and `#dotAssign` parses cleanly (or with strictly fewer syntax errors).
+///
+/// Mirrors `workspace_fs::parse_unit_with_libzed_compat`.
+///
+/// ## Params
+/// - [file_id]: Target `FileId`.
+/// - [source]: Raw UTF-8 unit source text.
+/// - [mode]: Requested `SyntaxMode`.
+/// - [is_libzed_unit]: `true` when the unit belongs to `libzed`.
+/// - [interner]: Active `StringInterner`.
+///
+/// ## Returns
+/// Updated `(StringInterner, ParseOutput)`.
+parse_unit_with_libzed_compat(
+  file_id: FileId,
+  source: Utf8String,
+  mode: SyntaxMode,
+  is_libzed_unit: bool,
+  interner: StringInterner,
+) -> (StringInterner, ParseOutput) {
+  if mode == #dotAssign {
+    parse_module_with_mode(file_id, source, interner, #dotAssign)
+  } else if is_libzed_unit {
+    (it1, dot) = parse_module_with_mode(file_id, source, interner, #dotAssign);
+    if dot.errors.len == 0 { (it1, dot) } else {
+      (it2, legacy) = parse_module_with_mode(file_id, source, it1, #legacy);
+      if legacy.errors.len < dot.errors.len then (it2, legacy) else (it2, dot)
+    }
+  } else { parse_module_with_mode(file_id, source, interner, #legacy) }
+}
+
+/// Derives the workspace-wide `SyntaxMode`: `#dotAssign` if requested or if any loaded unit parsed under
+/// `#dotAssign`, otherwise `#legacy`.
+///
+/// Mirrors `workspace_fs::effective_workspace_mode`.
+///
+/// ## Params
+/// - [configured]: Requested workspace `SyntaxMode`.
+/// - [unit_modes]: Parsed `SyntaxMode` of each loaded unit.
+///
+/// ## Returns
+/// Effective workspace `SyntaxMode`.
+effective_workspace_mode(configured: SyntaxMode, unit_modes: [SyntaxMode]) -> SyntaxMode {
+  if configured == #dotAssign { #dotAssign } else {
+    has_dot = loop i {
+      initial .found = false;
+      while i < unit_modes.len && !found;
+      m = unit_modes[i] else #outOfBounds -> #legacy;
+      if m == #dotAssign {
+        found' = true;
+      };
+    }.found;
+    if has_dot then #dotAssign else #legacy
+  }
+}

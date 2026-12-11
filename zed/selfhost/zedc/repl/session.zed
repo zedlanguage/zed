@@ -1,8 +1,10 @@
-//! Transactional incremental REPL session state machine (`zedc repl`).
+//! Transactional incremental REPL session state machine (`zedc repl`) with 4-mode Futamura tiering.
 //!
 //! Mirrors: crates/zedc/src/repl/session.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 //! Declarations commit atomically only after parsing and verification succeed; queries are keyed by revision
 //! digest for `O(1)` cached hits.
+
+import diag.text_util.{str_trim};
 
 import hash.digest.{Digest, digest_eq};
 
@@ -23,6 +25,20 @@ import syntax.parser.{parse_expr_with_mode, parse_module_with_mode};
 import zedc.core.text.{sort_strings, str_join, str_replace_range, str_slice_bytes_safe, str_trim_end_semi};
 
 import zedc.doc_commands.{unwrap_annotated_id};
+
+import zedc.repl_cmd.{
+  FutamuraState,
+  futamura_check_four_mode_parity,
+  futamura_clear_revision_slots,
+  futamura_format_stats,
+  futamura_inspect_ir,
+  futamura_mode_as_str,
+  futamura_mode_parse,
+  futamura_record_eval,
+  futamura_reset,
+  futamura_set_mode,
+  futamura_state_new,
+};
 
 /// Reserved synthetic query function name matching `QUERY = "__zed_repl_value"`.
 ///
@@ -57,18 +73,19 @@ struct ReplReply { text: Utf8String, cached: bool }
 /// - [type_text]: Inferred type description.
 struct ReplQueryEntry { value_text: Utf8String, type_text: Utf8String }
 
-/// Transactional incremental REPL session state.
+/// Transactional incremental REPL session state with 4-mode Futamura tiering.
 ///
 /// Mirrors `session::Session`.
 ///
 /// ## Fields
-/// - [mode]: Active syntax polarity (`#legacy` or `#dotAssign`).
+/// - [mode]: Active `SyntaxMode` polarity (`#legacy` or `#dotAssign`).
 /// - [limit]: Configured stack recursion limit.
 /// - [defs]: Committed declarations keyed by name.
 /// - [source]: Combined sorted declaration source string.
-/// - [revision]: BLAKE3 revision digest of `(mode, source)`.
+/// - [revision]: BLAKE3 revision `Digest` of `(mode, source)`.
 /// - [cache]: Cached query entries keyed by 64-char query digest hex.
 /// - [dep_count]: Number of top-level dependency declarations in the current revision.
+/// - [futamura]: Active [FutamuraState] tracking tiering mode, promotions, and eval counters.
 struct ReplSession {
   mode: SyntaxMode,
   limit: int,
@@ -77,6 +94,7 @@ struct ReplSession {
   revision: Digest,
   cache: Map(Utf8String, ReplQueryEntry),
   dep_count: int,
+  futamura: FutamuraState,
 }
 
 /// Computes the domain-separated `Domain::Source` revision digest for `(prefix, mode)`.
@@ -85,10 +103,10 @@ struct ReplSession {
 ///
 /// ## Params
 /// - [prefix]: Combined declaration source text.
-/// - [mode]: Active syntax mode.
+/// - [mode]: Active `SyntaxMode`.
 ///
 /// ## Returns
-/// 32-byte revision [Digest].
+/// 32-byte revision `Digest`.
 repl_revision_key(prefix: Utf8String, mode: SyntaxMode) -> Digest {
   hasher_new(#source).write_bool(mode == #dotAssign).write_str(prefix).finish
 }
@@ -98,7 +116,7 @@ repl_revision_key(prefix: Utf8String, mode: SyntaxMode) -> Digest {
 /// Mirrors `Session::new`.
 ///
 /// ## Params
-/// - [mode]: Active syntax polarity.
+/// - [mode]: Active `SyntaxMode` polarity.
 /// - [limit]: Recursion stack frame cap.
 ///
 /// ## Returns
@@ -112,6 +130,7 @@ repl_session_new(mode: SyntaxMode, limit: int) -> ReplSession {
     revision: repl_revision_key("", mode),
     cache: Map(),
     dep_count: 0,
+    futamura: futamura_state_new(limit),
   )
 }
 
@@ -124,12 +143,12 @@ repl_session_new(mode: SyntaxMode, limit: int) -> ReplSession {
 /// - [expr]: Query expression text.
 ///
 /// ## Returns
-/// 32-byte query [Digest].
+/// 32-byte query `Digest`.
 repl_session_query_key(sess: ReplSession, expr: Utf8String) -> Digest {
   hasher_new(#source).write_digest(sess.revision).write_str(expr).finish
 }
 
-/// Renders all committed declarations of [sess] in sorted deterministic name order.
+/// Renders all committed declarations of [defs] in sorted deterministic name order.
 ///
 /// Mirrors `self.defs.values().cloned().collect::<Vec<_>>().join("\n")`.
 ///
@@ -232,7 +251,7 @@ local parse_repl_line(line: Utf8String, mode: SyntaxMode, is_load: bool) -> #upd
   }
 }
 
-/// Evaluates or retrieves cached query [expr] against [sess] using pure callback [eval_fn].
+/// Evaluates or retrieves cached query [expr] against [sess] through Futamura tiering.
 local repl_eval_query(
   sess: ReplSession,
   expr: Utf8String,
@@ -243,15 +262,28 @@ local repl_eval_query(
   match sess.cache.get(kh) {
     #notFound -> match eval_fn(sess.source, expr) {
       #err(e) -> (sess, #err(e)),
-      #ok(entry) -> {
-        sess2 = sess with { cache = sess.cache.set(kh, entry) };
-        txt = if type_only then entry.type_text else entry.value_text;
-        (sess2, #ok(ReplReply(text: txt, cached: false)))
+      #ok(entry) -> if type_only {
+        s2 = sess with { cache = sess.cache.set(kh, entry) };
+        (s2, #ok(ReplReply(text: entry.type_text, cached: false)))
+      } else {
+        match futamura_record_eval(sess.futamura, kh, entry.value_text) {
+          #err(e) -> (sess, #err(e)),
+          #ok(fp) -> {
+            (fut2, val_txt) = fp;
+            sess2 = sess with { cache = sess.cache.set(kh, entry), futamura = fut2 };
+            (sess2, #ok(ReplReply(text: val_txt, cached: false)))
+          },
+        }
       },
     },
-    entry -> {
-      txt = if type_only then entry.type_text else entry.value_text;
-      (sess, #ok(ReplReply(text: txt, cached: true)))
+    entry -> if type_only { (sess, #ok(ReplReply(text: entry.type_text, cached: true))) } else {
+      match futamura_record_eval(sess.futamura, kh, entry.value_text) {
+        #err(e) -> (sess, #err(e)),
+        #ok(fp) -> {
+          (fut2, val_txt) = fp;
+          (sess with { futamura = fut2 }, #ok(ReplReply(text: val_txt, cached: true)))
+        },
+      }
     },
   }
 }
@@ -296,13 +328,16 @@ local commit_repl_updates(
         #err(e) -> (sess, #err(e)),
         #ok(decl_cnt) -> {
           rev = repl_revision_key(combined, sess1.mode);
-          next_cache = if digest_eq(sess1.revision, rev) then sess1.cache else Map();
+          same_rev = digest_eq(sess1.revision, rev);
+          next_cache = if same_rev then sess1.cache else Map();
+          next_fut = if same_rev then sess1.futamura else futamura_clear_revision_slots(sess1.futamura);
           sess2 = sess1 with {
             defs = cand,
             source = combined,
             revision = rev,
             cache = next_cache,
             dep_count = decl_cnt,
+            futamura = next_fut,
           };
           out_txt = if res_txt != "" { res_txt } else {
             nms = loop i {
@@ -317,6 +352,68 @@ local commit_repl_updates(
       }
     },
   }
+}
+
+/// Dispatches colon meta-commands (`:help`, `:reset`, `:stats`, `:mode`, `:ir`, `:parity`, `:vars`, `:defs`,
+/// `:load`, `:type`).
+local submit_colon_cmd(
+  sess: ReplSession,
+  line: Utf8String,
+  files: Map(Utf8String, Utf8String),
+  check_fn: Utf8String -> #ok(int) | #err(Utf8String),
+  eval_fn: (Utf8String, Utf8String) -> #ok(ReplQueryEntry) | #err(Utf8String),
+) -> (ReplSession, #ok(ReplReply) | #err(Utf8String)) {
+  help_txt = ":type EXPR, :ir EXPR, :stats, :mode [auto|interp|jit], :parity EXPR,"
+    ++ " :load FILE, :vars, :defs, :reset, :quit (:q)";
+  if line == ":help" { (sess, #ok(ReplReply(text: help_txt, cached: false))) } else if line == ":reset" {
+    fut = futamura_set_mode(futamura_reset(sess.futamura), #auto);
+    reset_sess = repl_session_new(sess.mode, sess.limit) with { futamura = fut };
+    (reset_sess, #ok(ReplReply(text: "reset", cached: false)))
+  } else if line == ":stats" {
+    stats_txt = futamura_format_stats(sess.futamura, sess.defs.len, sess.cache.len);
+    (sess, #ok(ReplReply(text: stats_txt, cached: false)))
+  } else if line == ":mode" {
+    (sess, #ok(ReplReply(text: futamura_mode_as_str(sess.futamura.mode), cached: false)))
+  } else if line == ":vars" || line == ":defs" {
+    (sess, #ok(ReplReply(text: repl_join_defs(sess.defs), cached: false)))
+  } else if str_starts_with(line, ":mode ") {
+    match futamura_mode_parse(str_slice_bytes_safe(line, 6, line.byte_len)) {
+      #err(e) -> (sess, #err(e)),
+      #ok(m) -> (
+        sess with { futamura = futamura_set_mode(sess.futamura, m) },
+        #ok(ReplReply(text: futamura_mode_as_str(m), cached: false)),
+      ),
+    }
+  } else if str_starts_with(line, ":ir ") {
+    expr = str_trim(str_slice_bytes_safe(line, 4, line.byte_len));
+    match futamura_inspect_ir(sess.source, expr, sess.mode) {
+      #err(e) -> (sess, #err(e)),
+      #ok(txt) -> (sess, #ok(ReplReply(text: txt, cached: false))),
+    }
+  } else if str_starts_with(line, ":parity ") {
+    expr = str_trim(str_slice_bytes_safe(line, 8, line.byte_len));
+    eval_v = (s: Utf8String, ex: Utf8String) -> match eval_fn(s, ex) {
+      #err(e) -> #err(e),
+      #ok(ent) -> #ok(ent.value_text),
+    };
+    match futamura_check_four_mode_parity(sess.source, expr, sess.mode, eval_v) {
+      #err(e) -> (sess, #err(e)),
+      #ok(txt) -> (sess, #ok(ReplReply(text: txt, cached: false))),
+    }
+  } else if str_starts_with(line, ":load ") {
+    path = trim_start_ws(str_slice_bytes_safe(line, 6, line.byte_len));
+    match files.get(path) {
+      #notFound -> (sess, #err("failed to read `:load` file `" ++ path ++ "`")),
+      src -> match parse_repl_line(src, sess.mode, true) {
+        #err(e) -> (sess, #err(e)),
+        #asQuery(_) -> (sess, #err("expected a named declaration in :load")),
+        #updates(ups) -> commit_repl_updates(sess, ups, true, check_fn, eval_fn),
+      },
+    }
+  } else if str_starts_with(line, ":type ") {
+    expr = trim_start_ws(str_slice_bytes_safe(line, 6, line.byte_len));
+    repl_eval_query(sess, expr, true, eval_fn)
+  } else { (sess, #err("unknown REPL command " ++ line)) }
 }
 
 /// Submits one trimmed REPL input [line] to [sess] using pure checking/eval/file-load callbacks.
@@ -339,26 +436,7 @@ repl_session_submit(
   check_fn: Utf8String -> #ok(int) | #err(Utf8String),
   eval_fn: (Utf8String, Utf8String) -> #ok(ReplQueryEntry) | #err(Utf8String),
 ) -> (ReplSession, #ok(ReplReply) | #err(Utf8String)) {
-  if line == ":help" {
-    (sess, #ok(ReplReply(text: ":type EXPR, :load FILE, :vars, :defs, :reset, :quit (:q)", cached: false)))
-  } else if line == ":reset" {
-    (repl_session_new(sess.mode, sess.limit), #ok(ReplReply(text: "reset", cached: false)))
-  } else if line == ":vars" || line == ":defs" {
-    (sess, #ok(ReplReply(text: repl_join_defs(sess.defs), cached: false)))
-  } else if str_starts_with(line, ":load ") {
-    path = trim_start_ws(str_slice_bytes_safe(line, 6, line.byte_len));
-    match files.get(path) {
-      #notFound -> (sess, #err("failed to read `:load` file `" ++ path ++ "`")),
-      src -> match parse_repl_line(src, sess.mode, true) {
-        #err(e) -> (sess, #err(e)),
-        #asQuery(_) -> (sess, #err("expected a named declaration in :load")),
-        #updates(ups) -> commit_repl_updates(sess, ups, true, check_fn, eval_fn),
-      },
-    }
-  } else if str_starts_with(line, ":type ") {
-    expr = trim_start_ws(str_slice_bytes_safe(line, 6, line.byte_len));
-    repl_eval_query(sess, expr, true, eval_fn)
-  } else if str_starts_with(line, ":") { (sess, #err("unknown REPL command " ++ line)) } else {
+  if str_starts_with(line, ":") { submit_colon_cmd(sess, line, files, check_fn, eval_fn) } else {
     expr_only = str_trim_end_semi(line);
     kh = repl_session_query_key(sess, expr_only).to_hex;
     match sess.cache.get(kh) {
@@ -367,7 +445,7 @@ repl_session_submit(
         #asQuery(e) -> repl_eval_query(sess, e, false, eval_fn),
         #updates(ups) -> commit_repl_updates(sess, ups, false, check_fn, eval_fn),
       },
-      entry -> (sess, #ok(ReplReply(text: entry.value_text, cached: true))),
+      _ -> repl_eval_query(sess, expr_only, false, eval_fn),
     }
   }
 }

@@ -48,7 +48,7 @@ import syntax.format.canon.{format_source_canonical_with_mode};
 
 import syntax.parser.{parse_module_with_mode};
 
-/// Options governing [edit_source_with_ctx] and [edit_source_replace_decl].
+/// Options governing [edit_source_with_ctx] and `edit_source_replace_decl`.
 ///
 /// Mirrors `agent_edit::EditOptions`.
 struct EditOptions { expect_hash: Utf8String, op: EditOp, dry_run: bool, force: bool }

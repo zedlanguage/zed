@@ -33,6 +33,10 @@ import zedc.core.text.{str_contains, str_find, str_slice_bytes_safe};
 
 import zedc.inspect_commands.{ExplainArgs, cmd_explain_pure};
 
+import zedc.mcp_patch_rpc.{handle_mcp_patch_apply, mcp_patch_session_new};
+
+import zedc.mcp_patch_rpc_types.{McpPatchSession};
+
 /// CLI arguments for `zedc mcp`.
 ///
 /// Mirrors `McpArgs`.
@@ -55,6 +59,10 @@ struct KernelArgs { connection_file: Utf8String | #none, once: bool, dot_assign:
 /// JSON-RPC 2.0 identifier extracted by `zedc mcp`.
 ///
 /// Mirrors `JsonRpcId`.
+///
+/// ## Variants
+/// - `#idStr`: Quoted JSON string identifier.
+/// - `#idNum`: Raw JSON integer identifier lexeme.
 type JsonRpcId = #idStr(Utf8String) | #idNum(Utf8String);
 
 /// Reply produced by one `zedc kernel` message step.
@@ -184,67 +192,105 @@ local mcp_rpc_error(id: JsonRpcId, code: int, message: Utf8String) -> Utf8String
   jw_finish(jw_end_obj(jw_end_obj(w1)))
 }
 
-/// Dispatches a `tools/call` MCP request purely over in-memory file contents [files].
-local dispatch_mcp_tool(id: JsonRpcId, req: Utf8String, files: Map(Utf8String, Utf8String)) -> Utf8String {
+/// Formats a JSON-RPC 2.0 `tools/call` success response wrapping [payload] for [tool].
+local mcp_tool_ok(id: JsonRpcId, tool: Utf8String, payload: Utf8String) -> Utf8String {
+  w0 = write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id);
+  w1 = jw_field_str(jw_field_str(jw_begin_field_obj(w0, "result"), "tool", tool), "output", payload);
+  jw_finish(jw_end_obj(jw_end_obj(w1)))
+}
+
+/// Dispatches a stateful `tools/call` MCP request over [patch_session] and virtual [files].
+local dispatch_mcp_tool(
+  id: JsonRpcId,
+  req: Utf8String,
+  patch_session: McpPatchSession,
+  files: Map(Utf8String, Utf8String),
+) -> (McpPatchSession, Utf8String, Map(Utf8String, Utf8String)) {
   tool = match extract_json_str(req, "name") { #none -> "", s -> s };
-  res: #ok(Utf8String) | #err(Utf8String) = if tool == "explain" {
-    rule = match extract_json_str(req, "rule_id") { #none -> "list", r -> r };
-    cmd_explain_pure(ExplainArgs(rule_id: rule, json: true))
-  } else if tool == "skills" { #ok(render_skills_list_pure(true)) } else if tool == "dev" {
-    match extract_json_str(req, "file") {
-      #none -> #err("missing `file` argument"),
-      f -> match files.get(f) {
-        #notFound -> #err("file not loaded: " ++ f),
-        src -> #ok(render_dev_snapshot_pure(f, src, true)),
+  if tool == "patch_apply" {
+    match handle_mcp_patch_apply(req, patch_session, files) {
+      #ok(tr) -> {
+        (s2, payload, f2) = tr;
+        (s2, mcp_tool_ok(id, tool, payload), f2)
       },
+      #err(msg) -> (patch_session, mcp_rpc_error(id, -32602, msg), files),
     }
-  } else if tool == "ports" || tool == "cover" {
-    match extract_json_str(req, "file") {
-      #none -> #err("missing `file` argument"),
-      f -> #ok("{\"schema\":\"zedc." ++ tool ++ ".v1\",\"file\":\"" ++ f ++ "\"}"),
+  } else {
+    res: #ok(Utf8String) | #err(Utf8String) = if tool == "explain" {
+      rule = match extract_json_str(req, "rule_id") { #none -> "list", r -> r };
+      cmd_explain_pure(ExplainArgs(rule_id: rule, json: true))
+    } else if tool == "skills" { #ok(render_skills_list_pure(true)) } else if tool == "dev" {
+      match extract_json_str(req, "file") {
+        #none -> #err("missing `file` argument"),
+        f -> match files.get(f) {
+          #notFound -> #err("file not loaded: " ++ f),
+          src -> #ok(render_dev_snapshot_pure(f, src, true)),
+        },
+      }
+    } else if tool == "ports" || tool == "cover" {
+      match extract_json_str(req, "file") {
+        #none -> #err("missing `file` argument"),
+        f -> #ok("{\"schema\":\"zedc." ++ tool ++ ".v1\",\"file\":\"" ++ f ++ "\"}"),
+      }
+    } else { #err("unknown MCP tool `" ++ tool ++ "`") };
+    match res {
+      #ok(payload) -> (patch_session, mcp_tool_ok(id, tool, payload), files),
+      #err(msg) -> (patch_session, mcp_rpc_error(id, -32602, msg), files),
     }
-  } else { #err("unknown MCP tool `" ++ tool ++ "`") };
-  match res {
-    #ok(payload) -> {
-      w0 = write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id);
-      w1 = jw_field_str(jw_field_str(jw_begin_field_obj(w0, "result"), "tool", tool), "output", payload);
-      jw_finish(jw_end_obj(jw_end_obj(w1)))
-    },
-    #err(msg) -> mcp_rpc_error(id, -32602, msg),
   }
 }
 
-/// Handles one stdio JSON-RPC 2.0 MCP line purely against an in-memory virtual file map [files].
+/// Handles one stateful stdio JSON-RPC 2.0 MCP line against [patch_session] and virtual [files].
 ///
-/// Mirrors `handle_mcp_request` byte-for-byte.
+/// Mirrors `handle_mcp_request` byte-for-byte, including stateful `patch_apply`.
 ///
 /// ## Params
 /// - [req]: Single JSON-RPC 2.0 request line.
-/// - [files]: Virtual file contents map used by `dev` tool calls.
+/// - [patch_session]: Active [McpPatchSession] for verified `patch_apply` updates.
+/// - [files]: Virtual file contents map used by `dev` and `patch_apply`.
 ///
 /// ## Returns
-/// JSON-RPC 2.0 response line.
-handle_mcp_request(req: Utf8String, files: Map(Utf8String, Utf8String)) -> Utf8String {
+/// `(next_patch_session, json_rpc_response, next_files)` triple.
+handle_mcp_request_stateful(
+  req: Utf8String,
+  patch_session: McpPatchSession,
+  files: Map(Utf8String, Utf8String),
+) -> (McpPatchSession, Utf8String, Map(Utf8String, Utf8String)) {
   id = extract_json_id(req);
   method = match extract_json_str(req, "method") { #none -> "", s -> s };
   if method == "initialize" {
     w0 = write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id);
     w1 = jw_field_str(jw_begin_field_obj(w0, "result"), "server", "zedc-mcp");
     w2 = jw_field_str(jw_field_str(w1, "version", zedc_version()), "protocolVersion", "2024-11-05");
-    jw_finish(jw_end_obj(jw_end_obj(w2)))
+    (patch_session, jw_finish(jw_end_obj(jw_end_obj(w2))), files)
   } else if method == "tools/list" {
     w0 = write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id);
     w1 = jw_begin_field_arr(jw_begin_field_obj(w0, "result"), "tools");
-    tools = ["dev", "explain", "skills", "ports", "cover"];
+    tools = ["dev", "explain", "skills", "ports", "cover", "patch_apply"];
     w2 = loop i {
       initial .w = w1;
       while i < tools.len;
       w' = jw_str_val(w, tools[i] else #outOfBounds -> "");
     }.w;
-    jw_finish(jw_end_obj(jw_end_obj(jw_end_arr(w2))))
-  } else if method == "tools/call" { dispatch_mcp_tool(id, req, files) } else {
-    mcp_rpc_error(id, -32601, "method not found")
+    (patch_session, jw_finish(jw_end_obj(jw_end_obj(jw_end_arr(w2)))), files)
+  } else if method == "tools/call" { dispatch_mcp_tool(id, req, patch_session, files) } else {
+    (patch_session, mcp_rpc_error(id, -32601, "method not found"), files)
   }
+}
+
+/// Handles one stdio JSON-RPC 2.0 MCP line purely against an in-memory virtual file map [files].
+///
+/// Mirrors `handle_mcp_request` with a fresh [McpPatchSession].
+///
+/// ## Params
+/// - [req]: Single JSON-RPC 2.0 request line.
+/// - [files]: Virtual file contents map used by `dev` and `patch_apply` tool calls.
+///
+/// ## Returns
+/// JSON-RPC 2.0 response line.
+handle_mcp_request(req: Utf8String, files: Map(Utf8String, Utf8String)) -> Utf8String {
+  (_s2, resp, _f2) = handle_mcp_request_stateful(req, mcp_patch_session_new(), files);
+  resp
 }
 
 /// Wraps an expression snippet in `main() = <code>;\n` unless it already defines `main(`.

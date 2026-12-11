@@ -5,6 +5,8 @@
 
 import diag.model.{DiagDoc, diag_error};
 
+import driver.pin_ops_diamond.{push_diags, push_mismatches, verify_hash_scoped_lockfile_entries};
+
 import driver.s2_core.text.{str_find_byte_from, str_rfind_byte};
 
 import driver.workspace_diags.{pin_mismatch_to_doc, pin_parse_error_to_doc};
@@ -137,13 +139,15 @@ is_under_tampered_dep(unit_key: Utf8String, tampered_deps: Set(Utf8String)) -> b
 }
 
 /// Pass 1 of lockfile verification: checks `#pinBytes` dependency byte-tree entries first.
-local verify_pin_bytes_pass(entries: [PinEntry], dep_byte_hashes: Map(Utf8String, Digest)) -> (
-  Set(Utf8String),
-  [PinMismatch],
-) {
+local verify_pin_bytes_pass(
+  entries: [PinEntry],
+  dep_byte_hashes: Map(Utf8String, Digest),
+  tamp0: Set(Utf8String),
+  mms0: [PinMismatch],
+) -> (Set(Utf8String), [PinMismatch]) {
   st = loop i {
-    initial .tamp: Set(Utf8String) = Set();
-    initial .mms: [PinMismatch] = [];
+    initial .tamp = tamp0;
+    initial .mms = mms0;
     while i < entries.len;
     (nt, nm) = match entries[i] {
       #outOfBounds -> (tamp, mms),
@@ -172,14 +176,16 @@ local verify_pin_bytes_pass(entries: [PinEntry], dep_byte_hashes: Map(Utf8String
   (st.tamp, st.mms)
 }
 
-/// Verifies lockfile [pf] entries (bytes pass first, then unit and prelude passes).
-verify_pin_file_entries(
+/// Verifies lockfile [pf] entries seeded with pre-checked `(tamp0, mms0)` hash-scoped results.
+local verify_pin_file_entries_seeded(
   pf: PinFile,
   hash_by_unit: Map(Utf8String, Digest),
   prelude_unit: #none | #some((Utf8String, Digest)),
   dep_byte_hashes: Map(Utf8String, Digest),
+  tamp0: Set(Utf8String),
+  mms0: [PinMismatch],
 ) -> (Set(Utf8String), [PinMismatch]) {
-  (tamp, mms1) = verify_pin_bytes_pass(pf.entries, dep_byte_hashes);
+  (tamp, mms1) = verify_pin_bytes_pass(pf.entries, dep_byte_hashes, tamp0, mms0);
   mms2 = loop i {
     initial .mms = mms1;
     while i < pf.entries.len;
@@ -229,6 +235,21 @@ verify_pin_file_entries(
   }.mms;
   (tamp, mms2)
 }
+
+/// Verifies lockfile [pf] entries (bytes pass first, then unit and prelude passes).
+verify_pin_file_entries(
+  pf: PinFile,
+  hash_by_unit: Map(Utf8String, Digest),
+  prelude_unit: #none | #some((Utf8String, Digest)),
+  dep_byte_hashes: Map(Utf8String, Digest),
+) -> (Set(Utf8String), [PinMismatch]) = verify_pin_file_entries_seeded(
+  pf,
+  hash_by_unit,
+  prelude_unit,
+  dep_byte_hashes,
+  Set(),
+  [],
+);
 
 /// Checks missing strict lockfile entries across dependencies, prelude, and units.
 check_missing_strict_entries(
@@ -400,24 +421,25 @@ verify_workspace_pins_pure(
     initial .hbu: Map(Utf8String, Digest) = Map();
     initial .prel: #none | #some((Utf8String, Digest)) = #none;
     while i < units.len;
-    (nh, np) = match units[i] {
+    (hbu', prel') = match units[i] {
       #outOfBounds -> (hbu, prel),
       u -> (
         hbu.set(u.dotted, u.export_address),
         if u.is_prelude then #some((u.dotted, u.export_address)) else prel,
       ),
     };
-    hbu' = nh;
-    prel' = np;
   };
   empty_mm: [PinMismatch] = [];
   empty_ds: [DiagDoc] = [];
   empty_set: Set(Utf8String) = Set();
-  lock_st = match pins_text {
+  (tampered, mms0, ds0, pf_opt) = match pins_text {
     #none -> {
-      missing: [PinMismatch] = if strict_verify_pins {
-        check_missing_strict_entries(pin_file_new(), idx_st.hbu, idx_st.prel, dep_byte_hashes)
-      } else { empty_mm };
+      missing: [PinMismatch] = if strict_verify_pins then check_missing_strict_entries(
+        pin_file_new(),
+        idx_st.hbu,
+        idx_st.prel,
+        dep_byte_hashes,
+      ) else empty_mm;
       (empty_set, missing, empty_ds, #none)
     },
     #some(txt) -> match pin_file_parse(pins_file_id, txt) {
@@ -430,30 +452,34 @@ verify_workspace_pins_pure(
         (empty_set, empty_mm, eds, #none)
       },
       #pinsOk(pf) -> {
-        (tamp, lmms) = verify_pin_file_entries(pf, idx_st.hbu, idx_st.prel, dep_byte_hashes);
-        (tamp, lmms, empty_ds, #some(pf))
+        (t0, m0, d0) = verify_hash_scoped_lockfile_entries(
+          pf,
+          dep_byte_hashes,
+          empty_set,
+          empty_mm,
+          empty_ds,
+        );
+        (tamp, lmms) = verify_pin_file_entries_seeded(pf, idx_st.hbu, idx_st.prel, dep_byte_hashes, t0, m0);
+        (tamp, lmms, d0, #some(pf))
       },
     },
   };
-  (tampered, mms0, ds0, pf_opt) = lock_st;
   inl = loop i {
     initial .mms: [PinMismatch] = mms0;
     initial .ds: [DiagDoc] = ds0;
     while i < units.len;
-    (nm, nd) = match units[i] {
+    (mms', ds') = match units[i] {
       #outOfBounds -> (mms, ds),
       u -> {
         (um, ud) = verify_unit_inline_pins(u, idx_st.hbu, tampered, strict_verify_pins);
-        (mms.concat(um), ds.concat(ud))
+        (push_mismatches(mms, um), push_diags(ds, ud))
       },
     };
-    mms' = nm;
-    ds' = nd;
   };
   mms_all: [PinMismatch] = match pf_opt {
     #none -> inl.mms,
     #some(pf) -> if strict_verify_pins {
-      inl.mms.concat(check_missing_strict_entries(pf, idx_st.hbu, idx_st.prel, dep_byte_hashes))
+      push_mismatches(inl.mms, check_missing_strict_entries(pf, idx_st.hbu, idx_st.prel, dep_byte_hashes))
     } else { inl.mms },
   };
   ds_all = loop i {

@@ -1,4 +1,4 @@
-//! Structured [DiagDoc] builders for multi-unit loading, manifests, cycles, grants, and `@hash`/`zed.pins`.
+//! Structured `DiagDoc` builders for multi-unit loading, manifests, cycles, grants, and `@hash`/`zed.pins`.
 //!
 //! Mirrors: crates/zed-driver/src/workspace_diags.rs 1-to-1 over live `diag.model`, `diag.repair`, and
 //! `resolve.*`.
@@ -8,6 +8,10 @@ import diag.bag.{DiagBag, diag_bag_push};
 import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair, diag_with_secondary_label};
 
 import diag.repair.{repair_single, repair_with_safety};
+
+import driver.workspace_diags_bridge.{collect_legacy_block_local_strip_edits_impl};
+
+import driver.workspace_fs.{TextSpanEdit};
 
 import intern.interner.{interner_intern, interner_new, interner_resolve};
 
@@ -27,6 +31,8 @@ import resolve.pins_model.{PinMismatch, PinParseError, pin_kind_as_str, pin_pars
 
 import span.types.{BytePos, FileId, Span, file_id_synthetic, span_new, span_synthetic};
 
+import syntax.ast.{AstArena};
+
 import zir.arr.{get_str};
 
 /// Compiler-reserved internal identifier prefix rejected in user declarations (`"__zed_"`).
@@ -35,13 +41,13 @@ import zir.arr.{get_str};
 /// `"__zed_"`.
 reserved_ident_prefix() -> Utf8String = "__zed_";
 
-/// Converts a [ManifestError] into a structured [DiagDoc] with repair hints.
+/// Converts a `ManifestError` into a structured `DiagDoc` with repair hints.
 ///
 /// ## Params
 /// - [err]: Manifest validation error.
 ///
 /// ## Returns
-/// Structured [DiagDoc].
+/// Structured `DiagDoc`.
 manifest_error_to_doc(err: ManifestError) -> DiagDoc = match err {
   #mErrSyntax(msg, sp) -> diag_error("E_MANIFEST_SYNTAX", sp, msg),
   #mErrNonBindDecl(sp) -> diag_error(
@@ -86,14 +92,14 @@ manifest_error_to_doc(err: ManifestError) -> DiagDoc = match err {
   ),
 };
 
-/// Builds a [DiagDoc] when an `import` appears with no `zed.manifest` package root.
+/// Builds a `DiagDoc` when an `import` appears with no `zed.manifest` package root.
 ///
 /// ## Params
 /// - [dotted_import]: Dotted import path.
-/// - [sp]: Source [Span] of the import.
+/// - [sp]: Source `Span` of the import.
 ///
 /// ## Returns
-/// Structured [DiagDoc].
+/// Structured `DiagDoc`.
 missing_manifest_doc(dotted_import: Utf8String, sp: Span) -> DiagDoc = diag_with_note(
   diag_error(
     "E_UNIT_NO_MANIFEST",
@@ -103,16 +109,16 @@ missing_manifest_doc(dotted_import: Utf8String, sp: Span) -> DiagDoc = diag_with
   "create a `zed.manifest` file in the package root directory to enable multi-unit imports",
 );
 
-/// Builds a [DiagDoc] when an imported unit file is missing, attaching spelling repairs from available units.
+/// Builds a `DiagDoc` when an imported unit file is missing, attaching spelling repairs from available units.
 ///
 /// ## Params
 /// - [dotted_import]: Imported unit dotted name.
 /// - [expected_path]: Expected filesystem path display string.
-/// - [sp]: Import statement [Span].
+/// - [sp]: Import statement `Span`.
 /// - [available_units]: Available package unit dotted names.
 ///
 /// ## Returns
-/// Structured [DiagDoc].
+/// Structured `DiagDoc`.
 missing_unit_file_doc(
   dotted_import: Utf8String,
   expected_path: Utf8String,
@@ -158,14 +164,14 @@ missing_unit_file_doc(
   }
 }
 
-/// Converts a canonical [ImportCycleReport] into a structured [DiagDoc] with per-edge labels.
+/// Converts a canonical `ImportCycleReport` into a structured `DiagDoc` with per-edge labels.
 ///
 /// ## Params
 /// - [report]: Canonical cycle witness.
-/// - [interner]: Resolver [StringInterner].
+/// - [interner]: Resolver `StringInterner`.
 ///
 /// ## Returns
-/// Structured [DiagDoc].
+/// Structured `DiagDoc`.
 import_cycle_to_doc(report: ImportCycleReport, interner: StringInterner) -> DiagDoc {
   chain_parts = loop i {
     initial .out: [Utf8String] = [];
@@ -201,16 +207,16 @@ import_cycle_to_doc(report: ImportCycleReport, interner: StringInterner) -> Diag
   )
 }
 
-/// Converts a [GrantViolation] into a structured [DiagDoc] with a verified manifest repair edit.
+/// Converts a `GrantViolation` into a structured `DiagDoc` with a verified manifest repair edit.
 ///
 /// ## Params
 /// - [v]: Capability grant violation.
-/// - [manifest]: Optional parsed root [PackageManifest].
-/// - [manifest_file_id]: Optional `zed.manifest` [FileId].
+/// - [manifest]: Optional parsed root `PackageManifest`.
+/// - [manifest_file_id]: Optional `zed.manifest` `FileId`.
 /// - [manifest_source]: Optional raw `zed.manifest` text.
 ///
 /// ## Returns
-/// Structured [DiagDoc].
+/// Structured `DiagDoc`.
 grant_violation_to_doc(
   v: GrantViolation,
   manifest: PackageManifest | #none,
@@ -277,13 +283,13 @@ grant_violation_to_doc(
   }
 }
 
-/// Converts a [PinParseError] in `zed.pins` into a structured [DiagDoc].
+/// Converts a `PinParseError` in `zed.pins` into a structured `DiagDoc`.
 ///
 /// ## Params
 /// - [err]: Pin file parse error.
 ///
 /// ## Returns
-/// Structured [DiagDoc].
+/// Structured `DiagDoc`.
 pin_parse_error_to_doc(err: PinParseError) -> DiagDoc = match err {
   #pinErrMalformed(line, sp, detail) -> diag_error(
     "E_PIN_MALFORMED",
@@ -310,13 +316,13 @@ pin_parse_error_to_doc(err: PinParseError) -> DiagDoc = match err {
   ),
 };
 
-/// Converts a [PinMismatch] into a structured [DiagDoc] with expected/actual BLAKE3 digests and repairs.
+/// Converts a `PinMismatch` into a structured `DiagDoc` with expected/actual BLAKE3 digests and repairs.
 ///
 /// ## Params
 /// - [mm]: Pin mismatch finding.
 ///
 /// ## Returns
-/// Structured [DiagDoc].
+/// Structured `DiagDoc`.
 pin_mismatch_to_doc(mm: PinMismatch) -> DiagDoc {
   kstr = pin_kind_as_str(mm.kind);
   actual_hex = mm.actual.to_hex;
@@ -379,10 +385,10 @@ pin_mismatch_to_doc(mm: PinMismatch) -> DiagDoc {
 /// ## Params
 /// - [decl_names]: Pairs of `(name, span)` for top-level declarations in a user unit.
 /// - [allow_test_prefix]: `true` when `__zed_test_*` harness names are permitted.
-/// - [bag]: Existing [DiagBag].
+/// - [bag]: Existing `DiagBag`.
 ///
 /// ## Returns
-/// Updated [DiagBag].
+/// Updated `DiagBag`.
 check_reserved_decl_names(
   decl_names: [(Utf8String, Span)],
   allow_test_prefix: bool,
@@ -414,11 +420,29 @@ check_reserved_decl_names(
   }.b
 }
 
-/// Returns the primary source [Span] of [err] via `resolve.pins_model`.
+/// Returns the primary source `Span` of [err] via `resolve.pins_model`.
 ///
 /// ## Params
 /// - [err]: Pin parse error.
 ///
 /// ## Returns
-/// Source [Span].
+/// Source `Span`.
 pin_error_span(err: PinParseError) -> Span = pin_parse_error_span(err);
+
+/// Rewrites retired `Legacy` block/loop syntax (`local` prefix, un-dotted exposed `initial` and Form-2
+/// bindings) when linking a `Legacy`-parsed unit into a `DotAssign` workspace (`O(|AST|)` iterative).
+///
+/// Mirrors `workspace_diags::collect_legacy_block_local_strip_edits`.
+///
+/// ## Params
+/// - [source]: Raw unit source text.
+/// - [arena]: `Legacy`-parsed `AstArena`.
+/// - [edits]: Existing edit buffer.
+///
+/// ## Returns
+/// Updated edit buffer.
+collect_legacy_block_local_strip_edits(
+  source: Utf8String,
+  arena: AstArena,
+  edits: [TextSpanEdit],
+) -> [TextSpanEdit] = collect_legacy_block_local_strip_edits_impl(source, arena, edits);

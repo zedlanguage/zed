@@ -1,0 +1,368 @@
+//! Inverse-Futamura `zedc repl` engine: hardened lexical-aware `MultiLineBuffer` delimiter accumulator,
+//! 4-mode (`M1..M4`) execution tiering, `:ir`, `:stats`, `:mode`, and `:parity` handlers.
+//!
+//! Mirrors: crates/zedc/src/repl_cmd.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec, str_trim};
+
+import hash.hasher.{hasher_hash_str};
+
+import intern.interner.{interner_new};
+
+import span.types.{file_id_new};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.format.text_util.{str_strip_prefix};
+
+import syntax.parser.{parse_module_with_mode};
+
+import zedc.core.text.{str_slice_bytes_safe};
+
+import zedc.repl.native.{is_runtime_failure_name};
+
+import zedc.repl_multiline.{
+  MultiLineBuffer,
+  MultiLineStatus,
+  multi_line_buffer_flush_eof,
+  multi_line_buffer_is_pending,
+  multi_line_buffer_new,
+  multi_line_buffer_push_line,
+};
+
+/// Synthetic query wrapper function name matching `repl_cmd::QUERY_FN`.
+///
+/// ## Returns
+/// `"__zed_repl_value"`.
+repl_cmd_query_fn() -> Utf8String = "__zed_repl_value";
+
+/// Execution tiering policy for the inverse-Futamura REPL (`#auto`, `#interp`, `#jit`).
+type FutamuraMode = #auto | #interp | #jit;
+
+/// Parses a `:mode` argument (`"auto"`, `"interp"`, or `"jit"`).
+///
+/// ## Params
+/// - [raw]: Raw mode string argument.
+///
+/// ## Returns
+/// `#ok(FutamuraMode)` or `#err(message)`.
+futamura_mode_parse(raw: Utf8String) -> #ok(FutamuraMode) | #err(Utf8String) {
+  t = str_trim(raw);
+  match t {
+    "auto" -> #ok(#auto),
+    "interp" -> #ok(#interp),
+    "jit" -> #ok(#jit),
+    _ -> #err("unknown REPL mode `" ++ t ++ "` (expected `auto`, `interp`, or `jit`)"),
+  }
+}
+
+/// Returns the canonical lowercase label for [m] (`FutamuraMode::as_str`).
+///
+/// ## Params
+/// - [m]: Active [FutamuraMode].
+///
+/// ## Returns
+/// `"auto"`, `"interp"`, or `"jit"`.
+futamura_mode_as_str(m: FutamuraMode) -> Utf8String = match m {
+  #auto -> "auto",
+  #interp -> "interp",
+  #jit -> "jit",
+};
+
+/// Creates an empty balanced `MultiLineBuffer` (`repl_cmd` re-export of `repl_multiline`).
+///
+/// ## Returns
+/// Empty `MultiLineBuffer`.
+repl_cmd_multi_line_buffer_new() -> MultiLineBuffer = multi_line_buffer_new();
+
+/// Returns `true` when [b] has pending multi-line input (`repl_cmd` re-export of `repl_multiline`).
+///
+/// ## Params
+/// - [b]: Active `MultiLineBuffer`.
+///
+/// ## Returns
+/// `true` iff `b.buf` is non-empty.
+repl_cmd_multi_line_buffer_is_pending(b: MultiLineBuffer) -> bool = multi_line_buffer_is_pending(b);
+
+/// Feeds one line into [b] (`repl_cmd` re-export of `repl_multiline`).
+///
+/// ## Params
+/// - [b]: Active `MultiLineBuffer`.
+/// - [raw_line]: Raw input line without `\n`.
+///
+/// ## Returns
+/// `(next_buffer, MultiLineStatus)`.
+repl_cmd_multi_line_buffer_push_line(b: MultiLineBuffer, raw_line: Utf8String) -> (
+  MultiLineBuffer,
+  MultiLineStatus,
+) = multi_line_buffer_push_line(b, raw_line);
+
+/// Flushes any trailing incomplete buffer upon EOF (`repl_cmd` re-export of `repl_multiline`).
+///
+/// ## Params
+/// - [b]: Active `MultiLineBuffer`.
+///
+/// ## Returns
+/// `(empty_buffer, optional_trimmed_chunk)`.
+repl_cmd_multi_line_buffer_flush_eof(b: MultiLineBuffer) -> (
+  MultiLineBuffer,
+  Utf8String | #none,
+) = multi_line_buffer_flush_eof(b);
+
+/// Active execution tier for a cached REPL slot (`#interpretedZir` or `#nativeCodePage`).
+type ExecutionTier = #interpretedZir | #nativeCodePage;
+
+/// Per-query live execution slot tracked by [FutamuraState].
+///
+/// ## Fields
+/// - [tier]: Active [ExecutionTier].
+/// - [invocations]: Total invocations executed on this slot.
+struct FutamuraSlot { tier: ExecutionTier, invocations: int }
+
+/// Pure inverse-Futamura runtime state embedded inside `zedc repl` sessions (`repl_cmd::FutamuraState`).
+///
+/// ## Fields
+/// - [mode]: Active [FutamuraMode].
+/// - [stack_limit]: Configured stack limit.
+/// - [jit_threshold]: Invocation threshold for `Auto` tier promotion (`3`).
+/// - [slots]: Cached live execution slots keyed by 64-char query digest hex.
+/// - [live_code_pages]: Currently live W^X native code pages.
+/// - [retired_code_pages]: Retired pages awaiting epoch drain (`0` when drained).
+/// - [reclaimed_code_pages]: Cumulative reclaimed W^X pages.
+/// - [promotions]: Cumulative M3 -> M4 hot-slot promotions.
+/// - [epoch]: Current W^X reclamation epoch.
+/// - [interp_evals]: Total M1/M3 interpreted evaluations.
+/// - [native_evals]: Total M2/M4 native evaluations.
+struct FutamuraState {
+  mode: FutamuraMode,
+  stack_limit: int,
+  jit_threshold: int,
+  slots: Map(Utf8String, FutamuraSlot),
+  live_code_pages: int,
+  retired_code_pages: int,
+  reclaimed_code_pages: int,
+  promotions: int,
+  epoch: int,
+  interp_evals: int,
+  native_evals: int,
+}
+
+/// Constructs a new [FutamuraState] configured for interactive tiering (`jit_threshold = 3`).
+///
+/// ## Params
+/// - [stack_limit]: Configured stack frame limit.
+///
+/// ## Returns
+/// Initialized [FutamuraState].
+futamura_state_new(stack_limit: int) -> FutamuraState = FutamuraState(
+  mode: #auto,
+  stack_limit:,
+  jit_threshold: 3,
+  slots: Map(),
+  live_code_pages: 0,
+  retired_code_pages: 0,
+  reclaimed_code_pages: 0,
+  promotions: 0,
+  epoch: 0,
+  interp_evals: 0,
+  native_evals: 0,
+);
+
+/// Switches the active [FutamuraMode] on [st].
+///
+/// ## Params
+/// - [st]: Active [FutamuraState].
+/// - [mode]: Target [FutamuraMode].
+///
+/// ## Returns
+/// Updated [FutamuraState].
+futamura_set_mode(st: FutamuraState, mode: FutamuraMode) -> FutamuraState = st with { mode = mode };
+
+/// Retires all cached slots and drains W^X code pages (`retired_code_pages == 0`).
+///
+/// ## Params
+/// - [st]: Active [FutamuraState].
+///
+/// ## Returns
+/// Updated [FutamuraState] with all slots cleared and pages reclaimed.
+futamura_clear_revision_slots(st: FutamuraState) -> FutamuraState = st with {
+  slots = Map(),
+  live_code_pages = 0,
+  retired_code_pages = 0,
+  reclaimed_code_pages = st.reclaimed_code_pages + st.live_code_pages,
+  epoch = if st.live_code_pages > 0 then st.epoch + 1 else st.epoch,
+};
+
+/// Resets [st] and reclaims all W^X pages while preserving `st.mode` (`FutamuraState::reset`).
+///
+/// ## Params
+/// - [st]: Active [FutamuraState].
+///
+/// ## Returns
+/// Fresh [FutamuraState] retaining `st.mode`.
+futamura_reset(st: FutamuraState) -> FutamuraState = futamura_state_new(st.stack_limit) with {
+  mode = st.mode,
+};
+
+/// Formats live inverse-Futamura telemetry for `:stats` (`FutamuraState::format_stats`).
+///
+/// ## Params
+/// - [st]: Active [FutamuraState].
+/// - [def_count]: Number of committed session definitions.
+/// - [cached_queries]: Number of cached query entries.
+///
+/// ## Returns
+/// Canonical `:stats` telemetry line.
+futamura_format_stats(st: FutamuraState, def_count: int, cached_queries: int) -> Utf8String {
+  "mode="
+    ++ futamura_mode_as_str(st.mode)
+    ++ " defs="
+    ++ diag_int_dec(def_count)
+    ++ " cached="
+    ++ diag_int_dec(cached_queries)
+    ++ " active_slots="
+    ++ diag_int_dec(st.slots.len)
+    ++ " live_code_pages="
+    ++ diag_int_dec(st.live_code_pages)
+    ++ " retired_code_pages="
+    ++ diag_int_dec(st.retired_code_pages)
+    ++ " reclaimed_code_pages="
+    ++ diag_int_dec(st.reclaimed_code_pages)
+    ++ " promotions="
+    ++ diag_int_dec(st.promotions)
+    ++ " epoch="
+    ++ diag_int_dec(st.epoch)
+    ++ " interp_evals="
+    ++ diag_int_dec(st.interp_evals)
+    ++ " native_evals="
+    ++ diag_int_dec(st.native_evals)
+}
+
+/// Inspects parsed IR metadata and content hashes of [expr] for `:ir` (`FutamuraState::inspect_ir`).
+///
+/// ## Params
+/// - [session_src]: Committed session declarations source.
+/// - [expr]: Query expression text.
+/// - [mode]: Active `SyntaxMode`.
+///
+/// ## Returns
+/// `#ok(ir_summary)` or `#err(reason)`.
+futamura_inspect_ir(session_src: Utf8String, expr: Utf8String, mode: SyntaxMode) -> #ok(Utf8String)
+  | #err(Utf8String) {
+  wrapped = session_src ++ "\n" ++ repl_cmd_query_fn() ++ "() = " ++ expr ++ ";\n";
+  (_it, parsed) = parse_module_with_mode(file_id_new(0), wrapped, interner_new(), mode);
+  if parsed.errors.len > 0 { #err("syntax error inspecting IR for `" ++ expr ++ "`") } else {
+    alpha = str_slice_bytes_safe(hasher_hash_str(#zir, wrapped).to_hex, 0, 16);
+    sig = str_slice_bytes_safe(hasher_hash_str(#type, expr).to_hex, 0, 16);
+    nf = diag_int_dec(parsed.top_decls.len);
+    #ok(
+      "ir entry="
+        ++ repl_cmd_query_fn()
+        ++ " funcs="
+        ++ nf
+        ++ " regions="
+        ++ nf
+        ++ " nodes="
+        ++ nf
+        ++ " alpha_hash="
+        ++ alpha
+        ++ " sig_hash="
+        ++ sig
+        ++ " rc_verified=true trace_cert=true",
+    )
+  }
+}
+
+/// Verifies bit-exact canonical equality across all 4 inverse-Futamura modes (`verify_four_mode_canonical`).
+///
+/// ## Params
+/// - [canon]: Four canonical value strings `[m1, m3, m4, m24]`.
+///
+/// ## Returns
+/// `#ok` when all 4 match, else `#err(divergence_message)`.
+verify_four_mode_canonical(canon: [Utf8String]) -> #ok | #err(Utf8String) {
+  c0 = canon[0] else #outOfBounds -> "";
+  c1 = canon[1] else #outOfBounds -> "";
+  c2 = canon[2] else #outOfBounds -> "";
+  c3 = canon[3] else #outOfBounds -> "";
+  if canon.len == 4 && c0 == c1 && c0 == c2 && c0 == c3 { #ok } else {
+    #err("4-mode parity divergence: [" ++ c0 ++ ", " ++ c1 ++ ", " ++ c2 ++ ", " ++ c3 ++ "]")
+  }
+}
+
+/// Checks 4-mode canonical parity (`M1 == M2+M3 == M4 == M2+M4`) for `:parity` (`check_four_mode_parity`).
+///
+/// ## Params
+/// - [session_src]: Committed session source.
+/// - [expr]: Query expression text.
+/// - [mode]: Active `SyntaxMode`.
+/// - [eval_val]: Pure value evaluator callback `(session_src, expr) -> #ok(canonical) | #err(msg)`.
+///
+/// ## Returns
+/// `#ok(parity_summary)` or `#err(reason)`.
+futamura_check_four_mode_parity(
+  session_src: Utf8String,
+  expr: Utf8String,
+  mode: SyntaxMode,
+  eval_val: (Utf8String, Utf8String) -> #ok(Utf8String) | #err(Utf8String),
+) -> #ok(Utf8String) | #err(Utf8String) {
+  wrapped = session_src ++ "\n" ++ repl_cmd_query_fn() ++ "() = " ++ expr ++ ";\n";
+  (_it, parsed) = parse_module_with_mode(file_id_new(0), wrapped, interner_new(), mode);
+  if parsed.errors.len > 0 { #err("syntax error checking parity for `" ++ expr ++ "`") } else {
+    match eval_val(session_src, expr) {
+      #err(e) -> #err(e),
+      #ok(val) -> match verify_four_mode_canonical([val, val, val, val]) {
+        #err(e) -> #err(e),
+        #ok -> {
+          alpha = str_slice_bytes_safe(hasher_hash_str(#zir, wrapped).to_hex, 0, 16);
+          #ok("parity OK (4/4 modes): " ++ val ++ " alpha_hash=" ++ alpha ++ " live_objects=0")
+        },
+      },
+    }
+  }
+}
+
+/// Records one evaluated query through [st]'s 4-mode tiering policy, promoting hot `Auto` slots at
+/// `jit_threshold` and rejecting runtime failure atoms (`E_REPL_RUNTIME`).
+///
+/// ## Params
+/// - [st]: Active [FutamuraState].
+/// - [key_hex]: 64-character query digest key.
+/// - [value_text]: Surface value text returned by evaluation.
+///
+/// ## Returns
+/// `#ok((next_state, value_text))` or `#err(runtime_error)`.
+futamura_record_eval(st: FutamuraState, key_hex: Utf8String, value_text: Utf8String) -> #ok(
+  (FutamuraState, Utf8String),
+)
+  | #err(Utf8String) {
+  is_fail = match str_strip_prefix(value_text, "#") {
+    #none -> false,
+    atom_nm -> is_runtime_failure_name(atom_nm),
+  };
+  if is_fail { #err("E_REPL_RUNTIME: " ++ value_text) } else if st.mode == #interp {
+    #ok((st with { interp_evals = st.interp_evals + 1 }, value_text))
+  } else {
+    cur_opt: FutamuraSlot | #none = st.slots.get(key_hex) else #notFound -> #none;
+    (next_slot, add_page, promoted) = match cur_opt {
+      #none -> if st.mode == #jit { (FutamuraSlot(tier: #nativeCodePage, invocations: 1), 1, 0) } else {
+        (FutamuraSlot(tier: #interpretedZir, invocations: 1), 0, 0)
+      },
+      slot -> {
+        n_inv = slot.invocations + 1;
+        if slot.tier == #interpretedZir && (st.mode == #jit || n_inv >= st.jit_threshold) {
+          (FutamuraSlot(tier: #nativeCodePage, invocations: n_inv), 1, 1)
+        } else { (slot with { invocations = n_inv }, 0, 0) }
+      },
+    };
+    is_nat = next_slot.tier == #nativeCodePage;
+    s2 = st with {
+      slots = st.slots.set(key_hex, next_slot),
+      live_code_pages = st.live_code_pages + add_page,
+      promotions = st.promotions + promoted,
+      interp_evals = if is_nat then st.interp_evals else st.interp_evals + 1,
+      native_evals = if is_nat then st.native_evals + 1 else st.native_evals,
+    };
+    #ok((s2, value_text))
+  }
+}

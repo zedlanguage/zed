@@ -19,7 +19,7 @@ import rt.heap.{heap_new};
 ///
 /// ## Variants
 /// - `#cInt`: Bounded integer (`|v| <= u64::MAX`).
-/// - `#cFloat`: Canonical IEEE-754 `f64`.
+/// - `#cFloat`: Canonical IEEE-754 `f64` (`CanonF64`).
 /// - `#cBytes`: Raw byte sequence (`0..=255`).
 /// - `#cText`: UTF-8 string.
 /// - `#cList`: Homogeneous sequence.
@@ -40,25 +40,181 @@ type CodecVal = #cInt(int)
 struct CodecFail { at: int, layer: Utf8String, why: Utf8String }
 
 /// Outcome of [apply_codec_op].
+///
+/// ## Variants
+/// - `#ok`: Codec produced a materialized [CodecVal].
+/// - `#invalid`: Unsupported `(op, param)`, depth overflow, or type mismatch.
+/// - `#badEncoding`: Decoding failed with structured [CodecFail].
 type CodecEvalOutcome = #ok(CodecVal) | #invalid | #badEncoding(CodecFail);
+
+/// Iterative stack frame for bounded-depth [codec_normalize_input] traversal.
+///
+/// ## Variants
+/// - `#cnEnter`: Inspect `(val, depth)` with `depth <= 3`.
+/// - `#cnFinish`: Collect `(is_tuple, count)` items from the value stack.
+local type NormFrame = #cnEnter(CodecVal, int) | #cnFinish(bool, int);
 
 /// Validates whether `(op, param)` is a supported runtime codec opcode pair.
 ///
 /// Mirrors `zed_rt::codec_value::valid_param`.
+///
+/// ## Params
+/// - [op]: Signed codec operation code.
+/// - [param]: Codec configuration parameter.
+///
+/// ## Returns
+/// `true` when `|op| in 1..=40` and `param in 0..=64`.
 codec_valid_param(op: int, param: int) -> bool {
   abs_op = if op < 0 then 0 - op else op;
   abs_op >= 1 && abs_op <= 40 && param >= 0 && param <= 64
 }
 
+/// Returns `true` iff sequence values at `(op, depth)` map to `#cTuple` instead of `#cList`.
+///
+/// Mirrors `codec_eval::read` tuple-vs-list discrimination (`34|35|39|40` at depth `1`, `|37|38|` at `0`).
+///
+/// ## Params
+/// - [op]: Signed codec operation code.
+/// - [depth]: Current nesting depth (`0..=3`).
+///
+/// ## Returns
+/// `true` when the sequence represents a structured tuple payload.
+codec_seq_is_tuple(op: int, depth: int) -> bool {
+  abs_op = if op < 0 then 0 - op else op;
+  (op == 34 || op == 35 || op == 39 || op == 40) && depth == 1 || (abs_op == 37 || abs_op == 38) && depth == 0
+}
+
 /// Checks whether integer [v] fits within the codec `|v| <= u64::MAX` magnitude bound.
 ///
 /// Mirrors the `u64::MAX` guard inside `codec_eval::read`.
+///
+/// ## Params
+/// - [v]: Signed integer candidate.
+///
+/// ## Returns
+/// `true` iff `|v| <= 18446744073709551615`.
 codec_int_in_bounds(v: int) -> bool {
   mag = if v < 0 then 0 - v else v;
   mag <= 18446744073709551615
 }
 
+/// Pushes child sequence elements onto [stk] in reverse order after `#cnFinish`.
+///
+/// ## Params
+/// - [stk]: Active traversal stack.
+/// - [items]: Child [CodecVal] sequence.
+/// - [next_depth]: Child depth (`depth + 1`).
+/// - [is_tup]: Whether the reconstructed sequence is `#cTuple`.
+///
+/// ## Returns
+/// Updated traversal stack.
+local push_seq_frames(stk: [NormFrame], items: [CodecVal], next_depth: int, is_tup: bool) -> [NormFrame] {
+  s1 = stk.push(#cnFinish(is_tup, items.len));
+  loop {
+    initial i = items.len - 1;
+    initial .acc = s1;
+    while i >= 0;
+    acc' = match items[i] { #outOfBounds -> acc, item -> acc.push(#cnEnter(item, next_depth)) };
+    i' = i - 1;
+  }.acc
+}
+
+/// Pops [count] values from the top of [vals] preserving original element order.
+///
+/// ## Params
+/// - [vals]: Materialized value stack.
+/// - [count]: Number of elements to pop.
+///
+/// ## Returns
+/// Pair `(remaining_stack, popped_slice)`.
+local pop_norm_items(vals: [CodecVal], count: int) -> ([CodecVal], [CodecVal]) {
+  start = if vals.len > count then vals.len - count else 0;
+  items = loop {
+    initial i = start;
+    initial .out: [CodecVal] = [];
+    while i < vals.len;
+    out' = match vals[i] { #outOfBounds -> out, v -> out.push(v) };
+    i' = i + 1;
+  }.out;
+  rem = loop i {
+    initial .out: [CodecVal] = [];
+    while i < start;
+    out' = match vals[i] { #outOfBounds -> out, v -> out.push(v) };
+  }.out;
+  (rem, items)
+}
+
+/// Validates depth (`<= 3`), integer bounds, and tuple/list shape of [root] for opcode [op].
+///
+/// Mirrors `codec_eval::read` iteratively.
+///
+/// ## Params
+/// - [root]: Input [CodecVal].
+/// - [op]: Signed codec operation code.
+///
+/// ## Returns
+/// `#some(normalized)` or `#none` on depth or range violation.
+codec_normalize_input(root: CodecVal, op: int) -> #some(CodecVal) | #none {
+  empty_f: [NormFrame] = [];
+  st = loop {
+    initial stk: [NormFrame] = [#cnEnter(root, 0)];
+    initial .vals: [CodecVal] = [];
+    initial .ok = true;
+    while stk.len > 0 && ok;
+    (rest, frame) = stk.pop() else #empty -> (empty_f, #cnFinish(false, 0));
+    match frame {
+      #cnEnter(v, depth) -> if depth > 3 {
+        ok' = false;
+        stk' = [];
+      } else {
+        match v {
+          #cInt(n) -> if codec_int_in_bounds(n) {
+            vals' = vals.push(#cInt(n));
+            stk' = rest;
+          } else {
+            ok' = false;
+            stk' = [];
+          },
+          #cFloat(f) -> {
+            vals' = vals.push(#cFloat(f));
+            stk' = rest;
+          },
+          #cBytes(bs) -> {
+            vals' = vals.push(#cBytes(bs));
+            stk' = rest;
+          },
+          #cText(s) -> {
+            vals' = vals.push(#cText(s));
+            stk' = rest;
+          },
+          #cList(xs) -> {
+            stk' = push_seq_frames(rest, xs, depth + 1, codec_seq_is_tuple(op, depth));
+          },
+          #cTuple(xs) -> {
+            stk' = push_seq_frames(rest, xs, depth + 1, codec_seq_is_tuple(op, depth));
+          },
+        };
+      },
+      #cnFinish(is_tup, count) -> {
+        (rem, items) = pop_norm_items(vals, count);
+        node = if is_tup then #cTuple(items) else #cList(items);
+        vals' = rem.push(node);
+        stk' = rest;
+      },
+    };
+  };
+  if !st.ok || st.vals.len == 0 { #none } else {
+    match st.vals[st.vals.len - 1] { #outOfBounds -> #none, v -> #some(v) }
+  }
+}
+
 /// Converts ASCII byte array `[int]` to `Utf8String`.
+///
+/// ## Params
+/// - [bs]: Raw ASCII bytes.
+///
+/// ## Returns
+/// Decoded ASCII string.
 local ascii_bytes_to_str(bs: [int]) -> Utf8String = loop i {
   initial .acc = "";
   while i < bs.len;
@@ -68,6 +224,12 @@ local ascii_bytes_to_str(bs: [int]) -> Utf8String = loop i {
 }.acc;
 
 /// Converts `Utf8String` into raw `[int]` byte values (`0..=255`).
+///
+/// ## Params
+/// - [s]: Input UTF-8 string.
+///
+/// ## Returns
+/// Raw byte array.
 local str_to_byte_arr(s: Utf8String) -> [int] {
   bs = s.bytes();
   loop i {
@@ -77,7 +239,13 @@ local str_to_byte_arr(s: Utf8String) -> [int] {
   }.acc
 }
 
-/// Translates [BinCodecError] into [CodecFail].
+/// Translates `BinCodecError` into [CodecFail].
+///
+/// ## Params
+/// - [err]: Binary codec error.
+///
+/// ## Returns
+/// Structured [CodecFail].
 local bin_err_to_fail(err: BinCodecError) -> CodecFail = match err {
   #binBadEncoding(e) -> CodecFail(at: e.at, layer: e.layer, why: e.why),
   #binTruncated(e) -> CodecFail(at: e.at, layer: e.layer, why: "truncated input"),
@@ -90,51 +258,68 @@ local bin_err_to_fail(err: BinCodecError) -> CodecFail = match err {
 ///
 /// Mirrors `codec_eval::apply` (`1` = hex encode, `-1` = hex decode, `2` = base64 encode, `-2` = base64
 /// decode).
+///
+/// ## Params
+/// - [op]: Signed codec operation code.
+/// - [param]: Codec configuration parameter.
+/// - [val]: Materialized [CodecVal] input.
+///
+/// ## Returns
+/// [CodecEvalOutcome].
 apply_codec_op(op: int, param: int, val: CodecVal) -> CodecEvalOutcome {
-  if !codec_valid_param(op, param) { #invalid } else if op == 1 {
-    match val {
-      #cBytes(bs) -> {
-        (enc, _) = encode_hex(bs, []);
-        #ok(#cText(ascii_bytes_to_str(enc)))
-      },
-      _ -> #invalid,
+  if !codec_valid_param(op, param) { #invalid } else {
+    match codec_normalize_input(val, op) {
+      #none -> #invalid,
+      #some(norm) -> if op == 1 {
+        match norm {
+          #cBytes(bs) -> {
+            (enc, _) = encode_hex(bs, []);
+            #ok(#cText(ascii_bytes_to_str(enc)))
+          },
+          _ -> #invalid,
+        }
+      } else if op == -1 {
+        match norm {
+          #cText(s) -> match decode_hex(str_to_byte_arr(s), 0, false, heap_new(), []) {
+            #binBadEncoding(e) -> #badEncoding(bin_err_to_fail(#binBadEncoding(e))),
+            #binTruncated(e) -> #badEncoding(bin_err_to_fail(#binTruncated(e))),
+            #binFrameTooLarge(e) -> #badEncoding(bin_err_to_fail(#binFrameTooLarge(e))),
+            #binBudgetExceeded(e) -> #badEncoding(bin_err_to_fail(#binBudgetExceeded(e))),
+            #binInvalidConfig(e) -> #badEncoding(bin_err_to_fail(#binInvalidConfig(e))),
+            (dec, _) -> #ok(#cBytes(dec)),
+          },
+          _ -> #invalid,
+        }
+      } else if op == 2 {
+        match norm {
+          #cBytes(bs) -> {
+            (enc, _) = encode_base64(bs, []);
+            #ok(#cText(ascii_bytes_to_str(enc)))
+          },
+          _ -> #invalid,
+        }
+      } else if op == -2 {
+        match norm {
+          #cText(s) -> match decode_base64(str_to_byte_arr(s), 0, false, heap_new(), []) {
+            #binBadEncoding(e) -> #badEncoding(bin_err_to_fail(#binBadEncoding(e))),
+            #binTruncated(e) -> #badEncoding(bin_err_to_fail(#binTruncated(e))),
+            #binFrameTooLarge(e) -> #badEncoding(bin_err_to_fail(#binFrameTooLarge(e))),
+            #binBudgetExceeded(e) -> #badEncoding(bin_err_to_fail(#binBudgetExceeded(e))),
+            #binInvalidConfig(e) -> #badEncoding(bin_err_to_fail(#binInvalidConfig(e))),
+            (dec, _) -> #ok(#cBytes(dec)),
+          },
+          _ -> #invalid,
+        }
+      } else { #ok(norm) },
     }
-  } else if op == -1 {
-    match val {
-      #cText(s) -> match decode_hex(str_to_byte_arr(s), 0, false, heap_new(), []) {
-        #binBadEncoding(e) -> #badEncoding(bin_err_to_fail(#binBadEncoding(e))),
-        #binTruncated(e) -> #badEncoding(bin_err_to_fail(#binTruncated(e))),
-        #binFrameTooLarge(e) -> #badEncoding(bin_err_to_fail(#binFrameTooLarge(e))),
-        #binBudgetExceeded(e) -> #badEncoding(bin_err_to_fail(#binBudgetExceeded(e))),
-        #binInvalidConfig(e) -> #badEncoding(bin_err_to_fail(#binInvalidConfig(e))),
-        (dec, _) -> #ok(#cBytes(dec)),
-      },
-      _ -> #invalid,
-    }
-  } else if op == 2 {
-    match val {
-      #cBytes(bs) -> {
-        (enc, _) = encode_base64(bs, []);
-        #ok(#cText(ascii_bytes_to_str(enc)))
-      },
-      _ -> #invalid,
-    }
-  } else if op == -2 {
-    match val {
-      #cText(s) -> match decode_base64(str_to_byte_arr(s), 0, false, heap_new(), []) {
-        #binBadEncoding(e) -> #badEncoding(bin_err_to_fail(#binBadEncoding(e))),
-        #binTruncated(e) -> #badEncoding(bin_err_to_fail(#binTruncated(e))),
-        #binFrameTooLarge(e) -> #badEncoding(bin_err_to_fail(#binFrameTooLarge(e))),
-        #binBudgetExceeded(e) -> #badEncoding(bin_err_to_fail(#binBudgetExceeded(e))),
-        #binInvalidConfig(e) -> #badEncoding(bin_err_to_fail(#binInvalidConfig(e))),
-        (dec, _) -> #ok(#cBytes(dec)),
-      },
-      _ -> #invalid,
-    }
-  } else {
-    match val { #cInt(n) -> if codec_int_in_bounds(n) then #ok(#cInt(n)) else #invalid, other -> #ok(other) }
   }
 }
 
 /// Converts a bounded [CodecVal] integer into `num.int.Int`.
+///
+/// ## Params
+/// - [n]: Native integer.
+///
+/// ## Returns
+/// Arbitrary-precision `Int`.
 codec_int_to_num(n: int) -> Int = int_from_zed(n);

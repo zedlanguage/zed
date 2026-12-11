@@ -1,0 +1,453 @@
+//! Scaling classification, `1x -> 8x` hardware-PMU and heap-allocation verdict evaluation, and plain-text /
+//! JSON (`zedc.bench.v1`) reporting for `zedc bench` and `zedc test --bench`.
+//!
+//! Mirrors: crates/zedc/src/bench_eval.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.text_util.{diag_int_dec};
+
+import syntax.format.text_util.{join_balanced, str_starts_with};
+
+import zedc.core.json_writer.{
+  jw_begin_field_arr,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+};
+
+import zedc.core.text.{eq_ascii_ci};
+
+/// Scale factor comparing `n` against `8 * n` (`BENCH_FACTOR = 8`).
+bench_factor() -> int = 8;
+
+/// Preferred `1x -> 8x` ceiling in tenths (`90` = `9.0x`, `PREFERRED_RATIO`).
+preferred_ratio_tenths() -> int = 90;
+
+/// Hard fail-closed `1x -> 8x` ceiling in tenths (`105` = `10.5x`, `HARD_LIMIT_RATIO`).
+hard_limit_ratio_tenths() -> int = 105;
+
+/// Ceiling in tenths (`15` = `1.5x`, `O1_LIMIT_RATIO`) for `O(1)` benchmarks (`bench_o1_*`).
+o1_limit_ratio_tenths() -> int = 15;
+
+/// Ceiling in tenths (`20` = `2.0x`, `OLOGN_LIMIT_RATIO`) for `O(log n)` benchmarks.
+ologn_limit_ratio_tenths() -> int = 20;
+
+/// Environment variable name enforcing hardware PMU availability (`REQUIRE_PMU_ENV`).
+require_pmu_env() -> Utf8String = "ZED_BENCH_REQUIRE_PMU";
+
+/// Asymptotic complexity regime enforced for a discovered benchmark function (`ScalingClass`).
+///
+/// ## Variants
+/// - `#o1`: Constant-time `O(1)` fast path (`<= 1.5x`).
+/// - `#oLogN`: Logarithmic `O(log n)` path (`<= 2.0x`).
+/// - `#linear`: Linear `O(n)` or `O(n log n)` workload (`<= 9.0x` preferred, `< 10.5x` hard cap).
+type ScalingClass = #o1 | #oLogN | #linear;
+
+/// Returns the canonical label for [c] (`ScalingClass::label`).
+///
+/// ## Params
+/// - [c]: Scaling class.
+///
+/// ## Returns
+/// `"O(1)"`, `"O(log n)"`, or `"O(n)"`.
+scaling_class_label(c: ScalingClass) -> Utf8String = match c {
+  #o1 -> "O(1)",
+  #oLogN -> "O(log n)",
+  #linear -> "O(n)",
+};
+
+/// Heap-allocation expectation over a `1x -> 8x` benchmark pair (`BenchBytesPolicy`).
+///
+/// ## Variants
+/// - `#expectZero`: Both `n` and `8 * n` must allocate `0` bytes.
+/// - `#mustAllocate`: Both `n` and `8 * n` must allocate `> 0` bytes with ratio `< 10.5x`.
+/// - `#any`: Zero or non-zero allocations allowed; non-zero must stay `< 10.5x`.
+type BenchBytesPolicy = #expectZero | #mustAllocate | #any;
+
+/// CPU work metric used across a coupled `(n, 8n)` benchmark pair (`BenchMetric`).
+///
+/// ## Variants
+/// - `#retiredInstructions`: Hardware retired user-space instructions.
+/// - `#wallNanos`: Monotonic wall-clock nanoseconds fallback.
+type BenchMetric = #retiredInstructions | #wallNanos;
+
+/// Returns the canonical label for [m] (`BenchMetric::label`).
+///
+/// ## Params
+/// - [m]: CPU work metric.
+///
+/// ## Returns
+/// `"pmu_instructions"` or `"wall_ns"`.
+bench_metric_label(m: BenchMetric) -> Utf8String = match m {
+  #retiredInstructions -> "pmu_instructions",
+  #wallNanos -> "wall_ns",
+};
+
+/// Exact rational or infinite scaling ratio (`large / small`) avoiding IEEE float rounding drift.
+///
+/// ## Variants
+/// - `#ratio(int, int)`: Exact `(numerator, denominator)` with `denominator >= 1`.
+/// - `#ratioInf`: Positive infinity (`0 -> >0` byte ratio).
+type BenchRatio = #ratio(int, int) | #ratioInf;
+
+/// Returns `true` iff [r] is less than or equal to `tenths / 10`.
+local ratio_le_tenths(r: BenchRatio, tenths: int) -> bool = match r {
+  #ratioInf -> false,
+  #ratio(num, den) -> num * 10 <= tenths * den,
+};
+
+/// Returns `true` iff [r] is strictly greater than `tenths / 10`.
+local ratio_gt_tenths(r: BenchRatio, tenths: int) -> bool = match r {
+  #ratioInf -> true,
+  #ratio(num, den) -> num * 10 > tenths * den,
+};
+
+/// Returns `true` iff [r] is greater than or equal to `tenths / 10`.
+local ratio_ge_tenths(r: BenchRatio, tenths: int) -> bool = match r {
+  #ratioInf -> true,
+  #ratio(num, den) -> num * 10 >= tenths * den,
+};
+
+/// Formats non-negative [r] with [dp] decimal places (`1`, `2`, or `3`), matching Rust `format!("{r:.N}")`.
+///
+/// ## Params
+/// - [r]: Exact [BenchRatio].
+/// - [dp]: Decimal places (`1`, `2`, or `3`).
+///
+/// ## Returns
+/// Fixed-point decimal string or `"inf"`.
+bench_ratio_format(r: BenchRatio, dp: int) -> Utf8String = match r {
+  #ratioInf -> "inf",
+  #ratio(num, den) -> if den <= 0 { if dp == 1 then "0.0" else if dp == 2 then "0.00" else "0.000" } else {
+    scale = if dp == 1 then 10 else if dp == 2 then 100 else 1000;
+    scaled = (num * scale + den div 2) div den;
+    whole = scaled div scale;
+    frac = scaled mod scale;
+    fstr = diag_int_dec(frac);
+    pad_s = if dp == 1 { fstr } else if dp == 2 { if frac < 10 then "0" ++ fstr else fstr } else if frac
+      < 10 { "00" ++ fstr } else if frac < 100 { "0" ++ fstr } else { fstr };
+    diag_int_dec(whole) ++ "." ++ pad_s
+  },
+};
+
+/// Fail-closed reason explaining why a scaling benchmark rejected (`BenchFailReason`).
+type BenchFailReason = #pmuUnavailable
+  | #pmuMultiplexed
+  | #zeroWork(int, int)
+  | #workRegression(BenchRatio, int)
+  | #bytesRegression(int, int, BenchRatio)
+  | #unexpectedAllocation(int, int)
+  | #unexpectedZeroBytes(int, int)
+  | #heapLeak(int)
+  | #runtimeFailure(Utf8String);
+
+/// Renders a human-readable diagnostic description for [r] (`BenchFailReason::describe`).
+///
+/// ## Params
+/// - [r]: Fail reason.
+///
+/// ## Returns
+/// Diagnostic description string.
+bench_fail_describe(r: BenchFailReason) -> Utf8String = match r {
+  #pmuUnavailable -> "hardware PMU unavailable (--require-pmu active)",
+  #pmuMultiplexed -> "hardware PMU multiplexed (time_running != time_enabled)",
+  #zeroWork(ws, wl) -> "zero measured work (" ++ diag_int_dec(ws) ++ " -> " ++ diag_int_dec(wl) ++ ")",
+  #workRegression(ratio, limit_tenths) -> "work ratio "
+    ++ bench_ratio_format(ratio, 2)
+    ++ "x exceeded limit "
+    ++ bench_ratio_format(#ratio(limit_tenths, 10), 1)
+    ++ "x",
+  #bytesRegression(bs, bl, ratio) -> "bytes ratio "
+    ++ bench_ratio_format(ratio, 2)
+    ++ "x ("
+    ++ diag_int_dec(bs)
+    ++ " -> "
+    ++ diag_int_dec(bl)
+    ++ " B) exceeded 10.5x",
+  #unexpectedAllocation(bs, bl) -> "unexpected allocation under ExpectZero ("
+    ++ diag_int_dec(bs)
+    ++ " -> "
+    ++ diag_int_dec(bl)
+    ++ " B)",
+  #unexpectedZeroBytes(bs, bl) -> "zero allocation under MustAllocate ("
+    ++ diag_int_dec(bs)
+    ++ " -> "
+    ++ diag_int_dec(bl)
+    ++ " B)",
+  #heapLeak(live) -> "heap leak detected (" ++ diag_int_dec(live) ++ " live objects)",
+  #runtimeFailure(atom) -> "runtime failure atom " ++ atom,
+};
+
+/// Overall status of one evaluated `1x -> 8x` scaling benchmark (`BenchVerdictStatus`).
+type BenchVerdictStatus = #passPreferred | #passHardCap | #fail(BenchFailReason);
+
+/// Returns `true` iff [s] passed (`#passPreferred` or `#passHardCap`).
+///
+/// ## Params
+/// - [s]: Verdict status.
+///
+/// ## Returns
+/// `true` on pass.
+bench_verdict_is_pass(s: BenchVerdictStatus) -> bool = match s {
+  #passPreferred -> true,
+  #passHardCap -> true,
+  #fail(_) -> false,
+};
+
+/// Measured report for one benchmark function (`BenchCaseReport`).
+///
+/// ## Fields
+/// - [name]: Benchmark function name.
+/// - [class]: Expected [ScalingClass].
+/// - [metric]: Measured [BenchMetric].
+/// - [small_n]: Small input size `n`.
+/// - [large_n]: Large input size `8 * n`.
+/// - [work_small]: Work at `small_n`.
+/// - [work_large]: Work at `large_n`.
+/// - [work_ratio]: Exact `work_large / work_small` ratio.
+/// - [bytes_small]: Allocated bytes at `small_n`.
+/// - [bytes_large]: Allocated bytes at `large_n`.
+/// - [bytes_ratio]: Optional `bytes_large / bytes_small` ratio (`#none` when `0 -> 0`).
+/// - [status]: Evaluated [BenchVerdictStatus].
+struct BenchCaseReport {
+  name: Utf8String,
+  class: ScalingClass,
+  metric: BenchMetric,
+  small_n: int,
+  large_n: int,
+  work_small: int,
+  work_large: int,
+  work_ratio: BenchRatio,
+  bytes_small: int,
+  bytes_large: int,
+  bytes_ratio: BenchRatio | #none,
+  status: BenchVerdictStatus,
+}
+
+/// Summary report across all selected benchmarks in a `.zed` file (`BenchSuiteReport`).
+///
+/// ## Fields
+/// - [passed]: Count of passing benchmarks.
+/// - [failed]: Count of failing benchmarks.
+/// - [cases]: Ordered [BenchCaseReport] entries.
+struct BenchSuiteReport { passed: int, failed: int, cases: [BenchCaseReport] }
+
+/// Classifies a `bench_*` function name into its expected `(ScalingClass, BenchBytesPolicy)`.
+///
+/// ## Params
+/// - [name]: Benchmark function name.
+///
+/// ## Returns
+/// `(ScalingClass, BenchBytesPolicy)`.
+classify_bench_name(name: Utf8String) -> (ScalingClass, BenchBytesPolicy) {
+  if str_starts_with(name, "bench_o1_") || name == "bench_o1" { (#o1, #expectZero) } else if str_starts_with(
+    name,
+    "bench_ologn_zero_",
+  )
+    || str_starts_with(name, "bench_log_zero_") { (#oLogN, #expectZero) } else if str_starts_with(
+    name,
+    "bench_ologn_",
+  )
+    || str_starts_with(name, "bench_log_") { (#oLogN, #any) } else if str_starts_with(name, "bench_zero_") {
+    (#linear, #expectZero)
+  } else if str_starts_with(name, "bench_alloc_") { (#linear, #mustAllocate) } else { (#linear, #any) }
+}
+
+/// Checks a fixed work ratio ceiling [limit_tenths] (`<= limit` passes as `#passPreferred`).
+local check_fixed_limit(ratio: BenchRatio, limit_tenths: int) -> BenchVerdictStatus = if ratio_le_tenths(
+  ratio,
+  limit_tenths,
+) { #passPreferred } else { #fail(#workRegression(ratio, limit_tenths)) };
+
+/// Validates byte-allocation policy and `< 10.5x` hard limit.
+local check_bytes_verdict(
+  bs: int,
+  bl: int,
+  bytes_ratio: BenchRatio | #none,
+  policy: BenchBytesPolicy,
+) -> BenchFailReason | #none {
+  match policy {
+    #expectZero -> if bs > 0 || bl > 0 { #unexpectedAllocation(bs, bl) } else { #none },
+    #mustAllocate -> if bs == 0 || bl == 0 { #unexpectedZeroBytes(bs, bl) } else {
+      match bytes_ratio {
+        #none -> #none,
+        r -> if ratio_ge_tenths(r, hard_limit_ratio_tenths()) then #bytesRegression(bs, bl, r) else #none,
+      }
+    },
+    #any -> match bytes_ratio {
+      #none -> #none,
+      r -> if ratio_ge_tenths(r, hard_limit_ratio_tenths()) then #bytesRegression(bs, bl, r) else #none,
+    },
+  }
+}
+
+/// Evaluates raw `(work, bytes)` pairs at `n` and `8 * n` against normative scaling thresholds.
+///
+/// ## Params
+/// - [small]: `(work_small, bytes_small)` at `n`.
+/// - [large]: `(work_large, bytes_large)` at `8 * n`.
+/// - [class]: Expected [ScalingClass].
+/// - [bytes_policy]: Heap allocation [BenchBytesPolicy].
+///
+/// ## Returns
+/// `(work_ratio, bytes_ratio, BenchVerdictStatus)`.
+evaluate_bench_scaling(
+  small: (int, int),
+  large: (int, int),
+  class: ScalingClass,
+  bytes_policy: BenchBytesPolicy,
+) -> (BenchRatio, BenchRatio | #none, BenchVerdictStatus) {
+  (ws, bs) = small;
+  (wl, bl) = large;
+  if ws <= 0 || wl <= 0 { (#ratio(0, 1), #none, #fail(#zeroWork(ws, wl))) } else {
+    work_ratio: BenchRatio = #ratio(wl, ws);
+    bytes_ratio: BenchRatio | #none = if bs == 0 && bl == 0 { #none } else if bs == 0 { #ratioInf } else {
+      #ratio(bl, bs)
+    };
+    match check_bytes_verdict(bs, bl, bytes_ratio, bytes_policy) {
+      #none -> {
+        status = match class {
+          #o1 -> check_fixed_limit(work_ratio, o1_limit_ratio_tenths()),
+          #oLogN -> check_fixed_limit(work_ratio, ologn_limit_ratio_tenths()),
+          #linear -> if ratio_ge_tenths(work_ratio, hard_limit_ratio_tenths()) {
+            #fail(#workRegression(work_ratio, hard_limit_ratio_tenths()))
+          } else {
+            bytes_over_pref = match bytes_ratio {
+              #none -> false,
+              r -> ratio_gt_tenths(r, preferred_ratio_tenths()),
+            };
+            if ratio_gt_tenths(work_ratio, preferred_ratio_tenths()) || bytes_over_pref {
+              #passHardCap
+            } else { #passPreferred }
+          },
+        };
+        (work_ratio, bytes_ratio, status)
+      },
+      fail -> (work_ratio, bytes_ratio, #fail(fail)),
+    }
+  }
+}
+
+/// Parses an environment-variable flag value for `ZED_BENCH_REQUIRE_PMU` (`"1"` or ASCII `"true"`).
+///
+/// ## Params
+/// - [val]: Environment variable value or `#none`.
+///
+/// ## Returns
+/// `true` when PMU enforcement is active.
+parse_require_pmu_flag(val: Utf8String | #none) -> bool = match val {
+  #none -> false,
+  v -> v == "1" || eq_ascii_ci(v, "true"),
+};
+
+/// Validates that zero RC heap objects remain live after benchmark execution.
+///
+/// ## Params
+/// - [live_objects]: Live RC heap object count.
+///
+/// ## Returns
+/// `#ok` or `#err(#heapLeak(live_objects))`.
+check_zero_live_objects(live_objects: int) -> #ok | #err(BenchFailReason) = if live_objects != 0 {
+  #err(#heapLeak(live_objects))
+} else { #ok };
+
+/// Renders a [BenchSuiteReport] as `zedc.bench.v1` JSON.
+local render_bench_json(report: BenchSuiteReport) -> Utf8String {
+  w0 = jw_field_int(jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.bench.v1"), "passed", report.passed);
+  w1 = jw_begin_field_arr(jw_field_int(w0, "failed", report.failed), "cases");
+  w2 = loop i {
+    initial .w = w1;
+    while i < report.cases.len;
+    w' = match report.cases[i] {
+      #outOfBounds -> w,
+      c -> {
+        a0a = jw_field_str(jw_begin_obj(w), "name", c.name);
+        a0 = jw_field_str(a0a, "class", scaling_class_label(c.class));
+        a1 = jw_field_int(jw_field_str(a0, "metric", bench_metric_label(c.metric)), "small_n", c.small_n);
+        a2 = jw_field_int(jw_field_int(a1, "large_n", c.large_n), "work_small", c.work_small);
+        a3 = jw_field_str(
+          jw_field_int(a2, "work_large", c.work_large),
+          "work_ratio",
+          bench_ratio_format(c.work_ratio, 3),
+        );
+        a4 = jw_field_int(jw_field_int(a3, "bytes_small", c.bytes_small), "bytes_large", c.bytes_large);
+        a5 = jw_field_bool(a4, "passed", bench_verdict_is_pass(c.status));
+        detail = match c.status {
+          #passPreferred -> "preferred",
+          #passHardCap -> "hard_cap",
+          #fail(reason) -> bench_fail_describe(reason),
+        };
+        jw_end_obj(jw_field_str(a5, "verdict", detail))
+      },
+    };
+  }.w;
+  jw_finish(jw_end_obj(jw_end_arr(w2)))
+}
+
+/// Renders a [BenchSuiteReport] as human-readable plain text.
+local render_bench_plain(report: BenchSuiteReport) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < report.cases.len;
+    acc' = match report.cases[i] {
+      #outOfBounds -> acc,
+      c -> {
+        bytes_str = match c.bytes_ratio {
+          #none -> "0 -> 0 B",
+          r -> diag_int_dec(c.bytes_small)
+            ++ " -> "
+            ++ diag_int_dec(c.bytes_large)
+            ++ " B ("
+            ++ bench_ratio_format(r, 2)
+            ++ "x)",
+        };
+        hdr = c.name ++ " [" ++ scaling_class_label(c.class) ++ " " ++ bench_metric_label(c.metric) ++ "]";
+        line = match c.status {
+          #fail(reason) -> "FAIL " ++ hdr ++ ": " ++ bench_fail_describe(reason) ++ "\n",
+          st -> {
+            tag = match st { #passHardCap -> "PASS(hard-cap) ", _ -> "PASS " };
+            tag
+              ++ hdr
+              ++ " "
+              ++ diag_int_dec(c.small_n)
+              ++ "->"
+              ++ diag_int_dec(c.large_n)
+              ++ ": work "
+              ++ diag_int_dec(c.work_small)
+              ++ " -> "
+              ++ diag_int_dec(c.work_large)
+              ++ " ("
+              ++ bench_ratio_format(c.work_ratio, 2)
+              ++ "x), bytes "
+              ++ bytes_str
+              ++ "\n"
+          },
+        };
+        acc.push(line)
+      },
+    };
+  }.acc;
+  summary = "bench result: "
+    ++ diag_int_dec(report.passed)
+    ++ " passed, "
+    ++ diag_int_dec(report.failed)
+    ++ " failed";
+  join_balanced(parts.push(summary))
+}
+
+/// Renders [report] in plain text or `zedc.bench.v1` JSON, failing closed (`#err`) when `report.failed > 0`.
+///
+/// ## Params
+/// - [report]: Evaluated [BenchSuiteReport].
+/// - [json]: Emit JSON when `true`.
+///
+/// ## Returns
+/// `#ok(text)` when all cases passed, else `#err(text)`.
+render_bench_report(report: BenchSuiteReport, json: bool) -> #ok(Utf8String) | #err(Utf8String) {
+  text = if json then render_bench_json(report) else render_bench_plain(report);
+  if report.failed > 0 then #err(text) else #ok(text)
+}

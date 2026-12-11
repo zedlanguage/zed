@@ -270,7 +270,7 @@ local compute_schedule_digest(batches: [[int]]) -> Digest {
   h1.finish
 }
 
-/// Merges and canonically sorts all unit diagnostics into one [DiagBag].
+/// Merges and canonically sorts all unit diagnostics into one `DiagBag`.
 local merge_unit_diags(units: [ParallelCompiledUnit]) -> DiagBag {
   merged = loop i {
     initial .bag = diag_bag_new();
@@ -385,22 +385,20 @@ local sort_units_by_id(xs: [UnitSource]) -> [UnitSource] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + width * 2 < n then lo + width * 2 else n;
-        a = cur.slice(lo, mid);
-        b = cur.slice(mid, hi);
-        merged = loop {
-          initial i = 0;
-          initial j = 0;
-          initial out: [UnitSource] = [];
-          while i < a.len || j < b.len;
-          if i >= a.len {
-            out' = out.push(b[j] else #outOfBounds -> def_u);
+        acc' = loop {
+          initial i = lo;
+          initial j = mid;
+          initial .out = acc;
+          while i < mid || j < hi;
+          if i >= mid {
+            out' = out.push(cur[j] else #outOfBounds -> def_u);
             j' = j + 1;
-          } else if j >= b.len {
-            out' = out.push(a[i] else #outOfBounds -> def_u);
+          } else if j >= hi {
+            out' = out.push(cur[i] else #outOfBounds -> def_u);
             i' = i + 1;
           } else {
-            au = a[i] else #outOfBounds -> def_u;
-            bu = b[j] else #outOfBounds -> def_u;
+            au = cur[i] else #outOfBounds -> def_u;
+            bu = cur[j] else #outOfBounds -> def_u;
             if au.unit_id <= bu.unit_id {
               out' = out.push(au);
               i' = i + 1;
@@ -409,9 +407,7 @@ local sort_units_by_id(xs: [UnitSource]) -> [UnitSource] {
               j' = j + 1;
             };
           };
-          out
-        };
-        acc' = acc.concat(merged);
+        }.out;
         lo' = hi;
       }.acc;
       cur' = next;

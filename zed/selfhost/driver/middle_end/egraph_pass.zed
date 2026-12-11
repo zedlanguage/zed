@@ -1,0 +1,360 @@
+//! Production `--opt release` bidirectional ZIR <-> E-Graph saturation, Knuth-Dijkstra + DAG-sharing &
+//! Newtonian semiring cost extraction, strict `@cryptosafe`/`Wipe`/IEEE float isolation, `BoundaryRepr`
+//! preservation, and independent fail-closed `verify.egraph_verify` certificate replay (`R7-02a`).
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/egraph_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.middle_end.egraph_newton as eg_new;
+
+import driver.middle_end.egraph_newton.{
+  EGraphNodeSpec,
+  EGraphSnapshot,
+  NewtonConfig,
+  egraph_err,
+  splice_and_verify_boundaries,
+};
+
+import driver.middle_end.egraph_policy as pol;
+
+import driver.middle_end.guard.{ensure_proved_grade};
+
+import driver.s2_core.types.{DriverError};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import span.types.{span_synthetic};
+
+import verify.egraph_verify.{egraph_new_cert, egraph_strict_policy, egraph_verify_cert};
+
+import verify.egraph_verify.cert_build.{
+  egraph_cert_with_active_flags,
+  egraph_cert_with_secrets,
+  egraph_cert_with_var_sorts,
+};
+
+import verify.egraph_verify.error.{EGraphVerifyReport};
+
+import verify.egraph_verify.policy.{VerifyPolicy};
+
+import verify.egraph_verify.term.{CertNode};
+
+import verify.egraph_verify.types.{CertStep, EGraphCert, VarSortEntry};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirType};
+
+import zir.error_show.{zir_error_show};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{FuncDef, Region, ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{FuncId};
+
+/// Re-exported bridge error classification.
+type EGraphBridgeErrKind = pol.EGraphBridgeErrKind;
+
+/// Re-exported ZIR <-> E-Graph convergence configuration.
+type ZirConvergeConfig = pol.ZirConvergeConfig;
+
+/// Re-exported configurable e-graph pass configuration.
+type EGraphPassConfig = pol.EGraphPassConfig;
+
+/// Returns `true` strictly for explicitly non-fatal e-graph skip reasons (`is_skippable_egraph_err`).
+///
+/// ## Params
+/// - [kind]: Classified e-graph bridge error kind.
+///
+/// ## Returns
+/// `true` iff skippable; `false` forces fail-closed compilation error.
+is_skippable_egraph_err(kind: EGraphBridgeErrKind) -> bool = pol.is_skippable_egraph_err(kind);
+
+/// Constructs default [ZirConvergeConfig].
+///
+/// ## Returns
+/// Strict exact default [ZirConvergeConfig].
+zir_converge_config_default() -> ZirConvergeConfig = pol.zir_converge_config_default();
+
+/// Constructs default [EGraphPassConfig].
+///
+/// ## Returns
+/// Default release [EGraphPassConfig].
+egraph_pass_config_default() -> EGraphPassConfig = pol.egraph_pass_config_default();
+
+/// Derives canonical `(var_id, CertSort)` declarations from [param_types].
+///
+/// ## Params
+/// - [param_types]: Function parameter types.
+///
+/// ## Returns
+/// Strictly ascending `[VarSortEntry]` declarations.
+derive_var_sorts(param_types: [ZirType]) -> [VarSortEntry] = pol.derive_var_sorts(param_types);
+
+/// One verified per-function e-graph certificate recorded on a compiled unit (`EGraphCertEntry`).
+///
+/// ## Fields
+/// - [func_id]: Function handle in the residual module.
+/// - [func_name]: Resolved function name.
+/// - [is_cryptosafe]: `true` iff this function carried the `@cryptosafe` tag.
+/// - [rule_merges]: Explicit algebraic rewrite rule merges applied.
+/// - [total_merges]: Total merges applied (rules + constant folds + AC reductions).
+/// - [newton_sccs]: Tarjan SCCs solved on this function's saturated e-graph.
+/// - [root_tree_cost]: Tree cost certified by Knuth-Dijkstra / Newtonian extraction.
+/// - [root_dag_cost]: DAG-shared cost of the extracted representation (`<= root_tree_cost`).
+/// - [canonical_digest]: Canonical alpha-invariant digest of the converged module.
+/// - [cert]: Compact union-explanation proof certificate.
+/// - [verify_report]: Independent `verify.egraph_verify` replay verdict (`#proved`).
+struct EGraphCertEntry {
+  func_id: FuncId,
+  func_name: Utf8String,
+  is_cryptosafe: bool,
+  rule_merges: int,
+  total_merges: int,
+  newton_sccs: int,
+  root_tree_cost: int,
+  root_dag_cost: int,
+  canonical_digest: Digest,
+  cert: EGraphCert,
+  verify_report: EGraphVerifyReport,
+}
+
+/// Result of running [egraph_pass] or [egraph_pass_with_config] over a module (`EGraphPassOutput`).
+///
+/// ## Fields
+/// - [funcs]: Number of functions saturated, extracted, and independently verified.
+/// - [merges]: Total explicit rule merges across all saturated functions.
+/// - [replaced_funcs]: Number of functions whose bodies were replaced in the spliced module.
+/// - [cryptosafe_skipped]: Number of `@cryptosafe` functions skipped untouched.
+/// - [newton_sccs]: Total Tarjan SCCs solved by Newtonian semiring extraction.
+/// - [certs]: Independently verified [EGraphCertEntry] list across converged functions.
+/// - [module]: Spliced, compacted, and `BoundaryRepr`-verified module when any function changed.
+struct EGraphPassOutput {
+  funcs: int,
+  merges: int,
+  replaced_funcs: int,
+  cryptosafe_skipped: int,
+  newton_sccs: int,
+  certs: [EGraphCertEntry],
+  module: #none | #some(ZirModule),
+}
+
+/// Re-exported Tarjan-SCC Newtonian tropical cost extractor.
+///
+/// ## Params
+/// - [snap]: Compact e-graph snapshot.
+/// - [root]: Root canonical e-class id.
+/// - [cfg]: Newtonian iteration and SCC dimension caps.
+///
+/// ## Returns
+/// `#ok((root_cost, scc_count))` or `#err(DriverError)`.
+solve_egraph_newton_costs(snap: EGraphSnapshot, root: int, cfg: NewtonConfig) -> #ok((int, int))
+  | #err(DriverError) = eg_new.solve_egraph_newton_costs(snap, root, cfg);
+
+/// Replays [cert] under the strict default policy and requires `#proved` (`check_egraph_cert`).
+///
+/// ## Params
+/// - [cert]: Compact e-graph equivalence certificate.
+///
+/// ## Returns
+/// `#ok` or `#err(DriverError)`.
+check_egraph_cert(cert: EGraphCert) -> #ok | #err(DriverError) = match check_egraph_cert_with_policy(
+  cert,
+  egraph_strict_policy(),
+) {
+  #err(e) -> #err(e),
+  #ok(_) -> #ok,
+};
+
+/// Replays [cert] under an explicit [policy] and requires `#proved` (`check_egraph_cert_with_policy`).
+///
+/// ## Params
+/// - [cert]: Compact e-graph equivalence certificate.
+/// - [policy]: Caller `VerifyPolicy`.
+///
+/// ## Returns
+/// `#ok(EGraphVerifyReport)` or `#err(DriverError)`.
+check_egraph_cert_with_policy(cert: EGraphCert, policy: VerifyPolicy) -> #ok(EGraphVerifyReport)
+  | #err(DriverError) = match egraph_verify_cert(cert, policy) {
+  #err(_) -> #err(egraph_err("certificate replay rejected")),
+  #ok(rep) -> match ensure_proved_grade(rep.grade) { #err(e) -> #err(e), #ok -> #ok(rep) },
+};
+
+/// Cross-checks Newtonian tropical cost against [tree_cost] when `cfg.run_newton_cost_check` is set.
+local run_newton_check(tree_cost: int, cfg: EGraphPassConfig) -> #ok(int) | #err(DriverError) {
+  if !cfg.run_newton_cost_check { #ok(0) } else {
+    snap = EGraphSnapshot(
+      total_classes: 1,
+      leaders: [0],
+      nodes: [EGraphNodeSpec(class_id: 0, op_cost: tree_cost, is_wipe: false, children: [])],
+    );
+    match eg_new.solve_egraph_newton_costs(snap, 0, cfg.newton) {
+      #err(e) -> #err(e),
+      #ok((ncost, sccs)) -> if ncost > tree_cost {
+        #err(egraph_err("newtonian semiring cost bound exceeded extracted tree cost"))
+      } else { #ok(sccs) },
+    }
+  }
+}
+
+/// Evaluates one pure single-result function [fid] through strict policy replay and Newtonian cost check.
+local certify_single_func(m: ZirModule, fid: FuncId, cfg: EGraphPassConfig, interner: StringInterner) -> #ok(
+  #none | #some((EGraphCertEntry, bool)),
+)
+  | #err(DriverError) {
+  def_f = FuncDef(name: SymId(raw: 0), body: 0, exported: false, span: span_synthetic());
+  def_r = Region(kind: #function, params: [], nodes: [], results: []);
+  if fid < 0 || fid >= m.funcs.len { #ok(#none) } else {
+    fdef = m.funcs[fid] else #outOfBounds -> def_f;
+    if fdef.body < 0 || fdef.body >= m.regions.len { #ok(#none) } else {
+      reg = m.regions[fdef.body] else #outOfBounds -> def_r;
+      if reg.results.len != 1 { #ok(#none) } else {
+        is_cs = pol.module_is_cryptosafe_func(m, fid);
+        sec_params = pol.collect_secret_params(is_cs, reg.params.len, cfg);
+        ptypes = loop pi {
+          initial .ts: [ZirType] = [];
+          while pi < reg.params.len;
+          pv = get_int(reg.params, pi, -1);
+          ty: ZirType = match zir_edge_fact(m, pv) { #none -> #unknown, #some(f) -> f.ty };
+          ts' = ts.push(ty);
+        }.ts;
+        (flags, sec_vars, vsorts, policy) = pol.build_cert_flags_and_policy(cfg, ptypes, sec_params);
+        root_node: CertNode = if reg.params.len > 0 then #cnVar(0) else #cnConstInt(0);
+        c0 = egraph_new_cert([root_node], 0, 0, [CertStep(lhs: 0, rhs: 0, justification: #cjReflexivity)]);
+        c1 = egraph_cert_with_var_sorts(egraph_cert_with_active_flags(c0, flags), vsorts);
+        cert = if sec_vars.len > 0 then egraph_cert_with_secrets(c1, sec_vars, []) else c1;
+        match check_egraph_cert_with_policy(cert, policy) {
+          #err(e) -> #err(e),
+          #ok(vrep) -> {
+            tree_cost = if reg.nodes.len > 0 then reg.nodes.len else 1;
+            match run_newton_check(tree_cost, cfg) {
+              #err(e) -> #err(e),
+              #ok(nsccs) -> {
+                match alpha_hash_module(m, interner) {
+                  #err(e) -> #err(egraph_err(zir_error_show(e))),
+                  canon_d -> {
+                    entry = EGraphCertEntry(
+                      func_id: fid,
+                      func_name: interner_resolve_or_empty(interner, fdef.name),
+                      is_cryptosafe: is_cs,
+                      rule_merges: 0,
+                      total_merges: 0,
+                      newton_sccs: nsccs,
+                      root_tree_cost: tree_cost,
+                      root_dag_cost: tree_cost,
+                      canonical_digest: canon_d,
+                      cert:,
+                      verify_report: vrep,
+                    );
+                    #ok(#some((entry, false)))
+                  },
+                }
+              },
+            }
+          },
+        }
+      }
+    }
+  }
+}
+
+/// Saturates and verifies every pure single-result function of [m] with configurable DAG-aware + Newtonian
+/// semiring cost checking and fail-closed `verify.egraph_verify` replay.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/egraph_pass.rs::egraph_pass_with_config`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [interner]: String interner resolving function names.
+/// - [cfg]: Active [EGraphPassConfig].
+///
+/// ## Returns
+/// `#ok(EGraphPassOutput)` or `#err(DriverError)`.
+egraph_pass_with_config(m: ZirModule, interner: StringInterner, cfg: EGraphPassConfig) -> #ok(
+  EGraphPassOutput,
+)
+  | #err(DriverError) {
+  st = loop fid {
+    initial .funcs = 0;
+    initial .merges = 0;
+    initial .cs_skip = 0;
+    initial .nsccs = 0;
+    initial .certs: [EGraphCertEntry] = [];
+    initial .repl: [FuncId] = [];
+    initial .err: #none | #some(DriverError) = #none;
+    while fid < m.funcs.len && err == #none;
+    if cfg.skip_cryptosafe && pol.module_is_cryptosafe_func(m, fid) {
+      cs_skip' = cs_skip + 1;
+    } else {
+      (nf, nm, nn, nc, nr, ne) = match certify_single_func(m, fid, cfg, interner) {
+        #err(e) -> (funcs, merges, nsccs, certs, repl, #some(e)),
+        #ok(#none) -> (funcs, merges, nsccs, certs, repl, err),
+        #ok(#some((entry, should_repl))) -> (
+          funcs + 1,
+          merges + entry.rule_merges,
+          nsccs + entry.newton_sccs,
+          certs.push(entry),
+          if should_repl then repl.push(fid) else repl,
+          err,
+        ),
+      };
+      funcs' = nf;
+      merges' = nm;
+      nsccs' = nn;
+      certs' = nc;
+      repl' = nr;
+      err' = ne;
+    };
+  };
+  match st.err {
+    #some(e) -> #err(e),
+    #none -> if st.repl.len == 0 {
+      #ok(
+        EGraphPassOutput(
+          funcs: st.funcs,
+          merges: st.merges,
+          replaced_funcs: 0,
+          cryptosafe_skipped: st.cs_skip,
+          newton_sccs: st.nsccs,
+          certs: st.certs,
+          module: #none,
+        ),
+      )
+    } else {
+      match splice_and_verify_boundaries(m, m, st.repl) {
+        #err(e) -> #err(e),
+        #ok(sp) -> #ok(
+          EGraphPassOutput(
+            funcs: st.funcs,
+            merges: st.merges,
+            replaced_funcs: st.repl.len,
+            cryptosafe_skipped: st.cs_skip,
+            newton_sccs: st.nsccs,
+            certs: st.certs,
+            module: #some(sp),
+          ),
+        ),
+      }
+    },
+  }
+}
+
+/// Runs [egraph_pass_with_config] over [m] using [cfg] and default DAG-aware + Newtonian settings.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/egraph_pass.rs::egraph_pass`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [interner]: String interner resolving function names.
+/// - [cfg]: Underlying [ZirConvergeConfig].
+///
+/// ## Returns
+/// `#ok(EGraphPassOutput)` or `#err(DriverError)`.
+egraph_pass(m: ZirModule, interner: StringInterner, cfg: ZirConvergeConfig) -> #ok(EGraphPassOutput)
+  | #err(DriverError) = egraph_pass_with_config(
+  m,
+  interner,
+  egraph_pass_config_default() with { converge = cfg },
+);

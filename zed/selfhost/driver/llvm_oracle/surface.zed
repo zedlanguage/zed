@@ -1,0 +1,403 @@
+//! Strictly iterative, type-directed converter from `zed-codegen::mlir` surface stdout into canonical wire
+//! format matching `format_word_canonical`.
+//!
+//! Mirrors: crates/zed-driver/src/llvm_oracle/surface.rs (`mlir_surface_to_canonical`).
+
+import driver.llvm_oracle.surface_parse.{
+  RecEntry,
+  parse_f64_canonical_bits,
+  parse_i64_literal,
+  sort_rec_entries,
+  split_top_level,
+};
+
+import driver.llvm_oracle.types.{LlvmOracleError};
+
+import driver.s2_core.text.{str_find_byte_from, uint_to_hex_padded};
+
+import intern.interner.{StringInterner, interner_get};
+
+import resolve.deps.text.{int_to_str, str_split_once_byte, str_strip_prefix, str_strip_suffix, str_trim};
+
+import types.arena_node.{RecordType, TypeArena, TypeId, arena_get, record_type_field};
+
+/// Maximum nested container depth accepted while parsing MLIR surface output (`128`).
+///
+/// ## Returns
+/// Depth limit `128`.
+max_surface_depth() -> int = 128;
+
+/// Explicit iterative work-stack step for surface-to-canonical conversion.
+///
+/// ## Variants
+/// - [#wsStatic]: Emit literal delimiter text directly.
+/// - [#wsFieldPrefix]: Emit `"<sym_id>="` before a record field value.
+/// - [#wsValue]: Parse and emit `(tok, ty, depth)`.
+local type WorkStep = #wsStatic(Utf8String) | #wsFieldPrefix(int) | #wsValue(Utf8String, TypeId | #none, int);
+
+/// Constructs an `#mlirOutputParse` error for [raw] and [detail].
+///
+/// ## Params
+/// - [raw]: Offending raw surface slice.
+/// - [detail]: Parse diagnostic detail.
+///
+/// ## Returns
+/// `#mlirOutputParse(raw, detail)`.
+local parse_err(raw: Utf8String, detail: Utf8String) -> LlvmOracleError = #mlirOutputParse(raw, detail);
+
+/// Returns `true` iff [ty] expects a floating-point scalar (or float-only union without integers).
+///
+/// ## Params
+/// - [ty]: Optional static `TypeId`.
+/// - [arena]: Owning `TypeArena`.
+///
+/// ## Returns
+/// `true` when [ty] directs numeric parsing to `f64`.
+local ty_expects_float(ty: TypeId | #none, arena: TypeArena) -> bool = match ty {
+  #none -> false,
+  id -> match arena_get(arena, id) {
+    #float(_) -> true,
+    #union(members) -> {
+      st = loop i {
+        initial .has_float = false;
+        initial .has_int = false;
+        while i < members.len;
+        (nf, ni) = match members[i] {
+          #outOfBounds -> (has_float, has_int),
+          mid -> match arena_get(arena, mid) {
+            #float(_) -> (true, has_int),
+            #int(_) -> (has_float, true),
+            _ -> (has_float, has_int),
+          },
+        };
+        has_float' = nf;
+        has_int' = ni;
+      };
+      st.has_float && !st.has_int
+    },
+    _ -> false,
+  },
+};
+
+/// Formats a numeric scalar token [tok] as canonical `f64:0x<16-hex>` or `int:<n>`.
+///
+/// ## Params
+/// - [tok]: Trimmed numeric scalar token.
+/// - [ty]: Optional static `TypeId`.
+/// - [arena]: Owning `TypeArena`.
+/// - [out]: Canonical output accumulator.
+///
+/// ## Returns
+/// `#ok(Utf8String)` updated output, or `#err(LlvmOracleError)`.
+local write_numeric_scalar(tok: Utf8String, ty: TypeId | #none, arena: TypeArena, out: Utf8String) -> #ok(
+  Utf8String,
+)
+  | #err(LlvmOracleError) {
+  want_float = ty_expects_float(ty, arena)
+    || tok == "NaN"
+    || tok == "inf"
+    || tok == "-inf"
+    || tok == "-0"
+    || str_find_byte_from(tok, 0, 46) >= 0
+    || str_find_byte_from(tok, 0, 101) >= 0
+    || str_find_byte_from(tok, 0, 69) >= 0;
+  if want_float {
+    match parse_f64_canonical_bits(tok) {
+      #none -> #err(parse_err(tok, "invalid f64 literal")),
+      #some(bits) -> #ok(out ++ "f64:0x" ++ uint_to_hex_padded(bits, 16)),
+    }
+  } else {
+    match parse_i64_literal(tok) {
+      #none -> #err(parse_err(tok, "invalid i64 literal")),
+      #some(n) -> #ok(out ++ "int:" ++ int_to_str(n)),
+    }
+  }
+}
+
+/// Pushes iterative tuple conversion work onto [stack] and appends `"tuple:("` to [out].
+///
+/// ## Params
+/// - [inner]: Tuple element substring.
+/// - [ty]: Optional static tuple `TypeId`.
+/// - [depth]: Incremented nesting depth.
+/// - [arena]: Owning `TypeArena`.
+/// - [out]: Canonical output accumulator.
+/// - [stack]: Iterative work stack.
+///
+/// ## Returns
+/// `#ok((Utf8String, [WorkStep]))` or `#err(LlvmOracleError)`.
+local push_tuple_work(
+  inner: Utf8String,
+  ty: TypeId | #none,
+  depth: int,
+  arena: TypeArena,
+  out: Utf8String,
+  stack: [WorkStep],
+) -> #ok((Utf8String, [WorkStep])) | #err(LlvmOracleError) {
+  elem_tys: [TypeId] | #none = match ty {
+    #none -> #none,
+    id -> match arena_get(arena, id) { #tuple(ts) -> ts, _ -> #none },
+  };
+  match split_top_level(inner) {
+    #err(e) -> #err(e),
+    #ok(parts) -> {
+      s0 = stack.push(#wsStatic(")"));
+      s1 = loop {
+        initial idx = parts.len - 1;
+        initial .stk = s0;
+        while idx >= 0;
+        part = parts[idx] else #outOfBounds -> "";
+        child_ty: TypeId | #none = match elem_tys {
+          #none -> #none,
+          ts -> match ts[idx] { #outOfBounds -> #none, tid -> tid },
+        };
+        stk1 = stk.push(#wsValue(part, child_ty, depth));
+        stk' = if idx > 0 then stk1.push(#wsStatic(",")) else stk1;
+        idx' = idx - 1;
+      }.stk;
+      #ok((out ++ "tuple:(", s1))
+    },
+  }
+}
+
+/// Pushes iterative array conversion work onto [stack] and appends `"array:["` to [out].
+///
+/// ## Params
+/// - [inner]: Array element substring.
+/// - [ty]: Optional static array `TypeId`.
+/// - [depth]: Incremented nesting depth.
+/// - [arena]: Owning `TypeArena`.
+/// - [out]: Canonical output accumulator.
+/// - [stack]: Iterative work stack.
+///
+/// ## Returns
+/// `#ok((Utf8String, [WorkStep]))` or `#err(LlvmOracleError)`.
+local push_array_work(
+  inner: Utf8String,
+  ty: TypeId | #none,
+  depth: int,
+  arena: TypeArena,
+  out: Utf8String,
+  stack: [WorkStep],
+) -> #ok((Utf8String, [WorkStep])) | #err(LlvmOracleError) {
+  elem_ty: TypeId | #none = match ty {
+    #none -> #none,
+    id -> match arena_get(arena, id) { #array(el, _) -> el, _ -> #none },
+  };
+  match split_top_level(inner) {
+    #err(e) -> #err(e),
+    #ok(parts) -> {
+      s0 = stack.push(#wsStatic("]"));
+      s1 = loop {
+        initial idx = parts.len - 1;
+        initial .stk = s0;
+        while idx >= 0;
+        part = parts[idx] else #outOfBounds -> "";
+        stk1 = stk.push(#wsValue(part, elem_ty, depth));
+        stk' = if idx > 0 then stk1.push(#wsStatic(",")) else stk1;
+        idx' = idx - 1;
+      }.stk;
+      #ok((out ++ "array:[", s1))
+    },
+  }
+}
+
+/// Parses `field: value` entries from [parts] and resolves each field `SymId` and optional `TypeId`.
+///
+/// ## Params
+/// - [parts]: Split record field slices.
+/// - [rec_ty]: Optional static `RecordType`.
+/// - [interner]: Symbol interner resolving field names.
+///
+/// ## Returns
+/// `#ok([RecEntry])` or `#err(LlvmOracleError)`.
+local parse_record_entries(parts: [Utf8String], rec_ty: RecordType | #none, interner: StringInterner) -> #ok(
+  [RecEntry],
+)
+  | #err(LlvmOracleError) {
+  st = loop i {
+    initial .entries: [RecEntry] = [];
+    initial .err: LlvmOracleError | #none = #none;
+    while i < parts.len && err is #none;
+    part = parts[i] else #outOfBounds -> "";
+    (ne, nerr) = match str_split_once_byte(part, 58) {
+      #none -> (entries, parse_err(part, "expected `field: value` in record")),
+      kv -> {
+        (k, v) = kv;
+        key_name = str_trim(k);
+        match interner_get(interner, key_name) {
+          #none -> (entries, parse_err(key_name, "unknown record field symbol")),
+          sym -> {
+            f_ty: TypeId | #none = match rec_ty { #none -> #none, r -> record_type_field(r, sym.raw) };
+            (entries.push(RecEntry(sym_id: sym.raw, val_tok: str_trim(v), field_ty: f_ty)), #none)
+          },
+        }
+      },
+    };
+    entries' = ne;
+    err' = nerr;
+  };
+  match st.err { #none -> #ok(st.entries), e -> #err(e) }
+}
+
+/// Pushes iterative record conversion work (sorted by `SymId.raw`) onto [stack] and appends `"record:{"`.
+///
+/// ## Params
+/// - [inner]: Record `field: value` substring.
+/// - [ty]: Optional static record `TypeId`.
+/// - [depth]: Incremented nesting depth.
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Symbol interner resolving field names.
+/// - [out]: Canonical output accumulator.
+/// - [stack]: Iterative work stack.
+///
+/// ## Returns
+/// `#ok((Utf8String, [WorkStep]))` or `#err(LlvmOracleError)`.
+local push_record_work(
+  inner: Utf8String,
+  ty: TypeId | #none,
+  depth: int,
+  arena: TypeArena,
+  interner: StringInterner,
+  out: Utf8String,
+  stack: [WorkStep],
+) -> #ok((Utf8String, [WorkStep])) | #err(LlvmOracleError) {
+  rec_ty: RecordType | #none = match ty {
+    #none -> #none,
+    id -> match arena_get(arena, id) { #record(rec) -> rec, _ -> #none },
+  };
+  match split_top_level(inner) {
+    #err(e) -> #err(e),
+    #ok(parts) -> match parse_record_entries(parts, rec_ty, interner) {
+      #err(e) -> #err(e),
+      #ok(entries) -> {
+        sorted = sort_rec_entries(entries);
+        d = RecEntry(sym_id: 0, val_tok: "", field_ty: #none);
+        s0 = stack.push(#wsStatic("}"));
+        s1 = loop {
+          initial idx = sorted.len - 1;
+          initial .stk = s0;
+          while idx >= 0;
+          e = sorted[idx] else #outOfBounds -> d;
+          stk1 = stk.push(#wsValue(e.val_tok, e.field_ty, depth)).push(#wsFieldPrefix(e.sym_id));
+          stk' = if idx > 0 then stk1.push(#wsStatic(",")) else stk1;
+          idx' = idx - 1;
+        }.stk;
+        #ok((out ++ "record:{", s1))
+      },
+    },
+  }
+}
+
+/// Strips matching outer delimiters `(open_s, close_s)` from [tok], returning the inner slice or `#none`.
+///
+/// ## Params
+/// - [tok]: Candidate delimited token.
+/// - [open_s]: Opening delimiter string.
+/// - [close_s]: Closing delimiter string.
+///
+/// ## Returns
+/// Inner substring or `#none`.
+local strip_delims(tok: Utf8String, open_s: Utf8String, close_s: Utf8String) -> Utf8String
+  | #none = match str_strip_prefix(tok, open_s) { #none -> #none, rest -> str_strip_suffix(rest, close_s) };
+
+/// Processes one `#wsValue` work step iteratively.
+///
+/// ## Params
+/// - [tok]: Trimmed value token.
+/// - [ty]: Optional static `TypeId`.
+/// - [depth]: Current nesting depth.
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Symbol interner.
+/// - [out]: Canonical output accumulator.
+/// - [stack]: Iterative work stack.
+///
+/// ## Returns
+/// `#ok((Utf8String, [WorkStep]))` or `#err(LlvmOracleError)`.
+local process_value_step(
+  tok: Utf8String,
+  ty: TypeId | #none,
+  depth: int,
+  arena: TypeArena,
+  interner: StringInterner,
+  out: Utf8String,
+  stack: [WorkStep],
+) -> #ok((Utf8String, [WorkStep])) | #err(LlvmOracleError) {
+  if depth > max_surface_depth() { #err(parse_err(tok, "surface nesting depth exceeded")) } else if tok
+    == "()" { #ok((out ++ "unit", stack)) } else if tok == "true" {
+    #ok((out ++ "bool:true", stack))
+  } else if tok == "false" { #ok((out ++ "bool:false", stack)) } else {
+    match str_strip_prefix(tok, "#") {
+      #none -> match strip_delims(tok, "(", ")") {
+        #none -> match strip_delims(tok, "[", "]") {
+          #none -> match strip_delims(tok, "{", "}") {
+            #none -> match write_numeric_scalar(tok, ty, arena, out) {
+              #err(e) -> #err(e),
+              #ok(o2) -> #ok((o2, stack)),
+            },
+            inner -> push_record_work(inner, ty, depth + 1, arena, interner, out, stack),
+          },
+          inner -> push_array_work(inner, ty, depth + 1, arena, out, stack),
+        },
+        inner -> push_tuple_work(inner, ty, depth + 1, arena, out, stack),
+      },
+      atom_name -> match interner_get(interner, atom_name) {
+        #none -> #err(parse_err(tok, "unknown interned atom name")),
+        sym -> #ok((out ++ "atom:" ++ int_to_str(sym.raw), stack)),
+      },
+    }
+  }
+}
+
+/// Converts surface stdout emitted by `zed-codegen::mlir` into canonical wire format matching
+/// `format_word_canonical`, guided by the entry function's static return type [ret_ty].
+///
+/// ## Params
+/// - [surface]: Raw MLIR native stdout text.
+/// - [ret_ty]: Optional entry function return `TypeId`.
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Symbol interner resolving atom and record field names.
+///
+/// ## Returns
+/// `#ok(Utf8String)` canonical wire representation, or `#err(LlvmOracleError)`.
+mlir_surface_to_canonical(
+  surface: Utf8String,
+  ret_ty: TypeId | #none,
+  arena: TypeArena,
+  interner: StringInterner,
+) -> #ok(Utf8String) | #err(LlvmOracleError) {
+  init_stack: [WorkStep] = [#wsValue(str_trim(surface), ret_ty, 0)];
+  st = loop {
+    initial .out = "";
+    initial .stack = init_stack;
+    initial .err: LlvmOracleError | #none = #none;
+    while stack.len > 0 && err is #none;
+    match stack.pop() {
+      #empty -> {
+        stack' = [];
+      },
+      (rem, step) -> match step {
+        #wsStatic(s) -> {
+          out' = out ++ s;
+          stack' = rem;
+        },
+        #wsFieldPrefix(id) -> {
+          out' = out ++ int_to_str(id) ++ "=";
+          stack' = rem;
+        },
+        #wsValue(tok, ty, depth) -> match process_value_step(tok, ty, depth, arena, interner, out, rem) {
+          #err(e) -> {
+            err' = e;
+            stack' = rem;
+          },
+          #ok(res) -> {
+            (o2, s2) = res;
+            out' = o2;
+            stack' = s2;
+          },
+        },
+      },
+    };
+  };
+  match st.err { #none -> #ok(st.out), e -> #err(e) }
+}

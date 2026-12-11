@@ -54,7 +54,7 @@ local eval_ast_const_int(ast: AstArena, it: StringInterner, id: ExprId) -> int |
   _ -> #none,
 };
 
-/// Maps an AST binary operator to a proof-kernel [BinOp], or `#none` when unsupported.
+/// Maps an AST binary operator to a proof-kernel `BinOp`, or `#none` when unsupported.
 local map_ast_binop(op: ast_ops.BinOp) -> BinOp | #none = match op {
   #ge -> #ge,
   #gt -> #gt,
@@ -70,7 +70,7 @@ local map_ast_binop(op: ast_ops.BinOp) -> BinOp | #none = match op {
   _ -> #none,
 };
 
-/// Explicit work item for iterative AST-to-[ProofExpr] translation.
+/// Explicit work item for iterative AST-to-`ProofExpr` translation.
 local type TransStep = #visit(ExprId) | #applyUnary(UnOp) | #applyBinary(BinOp);
 
 /// Advances one `#visit(eid)` step of [translate_contract_expr].
@@ -110,7 +110,7 @@ local visit_contract_node(
   _ -> #err("contract expression has no replayable lowering"),
 };
 
-/// Iteratively translates surface AST expression [root] into a kernel [ProofExpr].
+/// Iteratively translates surface AST expression [root] into a kernel `ProofExpr`.
 ///
 /// Mirrors `translate` in `crates/zedc/src/abi_and_proof/goals.rs`, rejecting non-linear multiplication
 /// between non-constant operands fail-closed.

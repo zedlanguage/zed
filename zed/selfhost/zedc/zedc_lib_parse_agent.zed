@@ -141,57 +141,100 @@ local parse_view_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
   }
 }
 
+/// Mutable-by-value state while scanning `zedc query` tokens.
+local struct QueryScan {
+  file: Utf8String | #none,
+  refs: Utf8String | #none,
+  calls: Utf8String | #none,
+  port: Utf8String | #none,
+  handle: Utf8String | #none,
+  type_sig: Utf8String | #none,
+  by_hash: Utf8String | #none,
+  pure_only: bool,
+  no_writes: bool,
+  dups: bool,
+  holes: bool,
+  dot: bool,
+  json: bool,
+}
+
+/// Applies one token at [i] to [s] during `zedc query` parsing.
+local step_query_tok(s: QueryScan, args: [Utf8String], i: int) -> #ok((QueryScan, int)) | #err(Utf8String) {
+  tok = args[i] else #outOfBounds -> "";
+  if tok == "--json" { #ok((s with { json = true }, i + 1)) } else if tok == "--pure" {
+    #ok((s with { pure_only = true }, i + 1))
+  } else if tok == "--no-writes" { #ok((s with { no_writes = true }, i + 1)) } else if tok == "--duplicates" {
+    #ok((s with { dups = true }, i + 1))
+  } else if tok == "--holes" { #ok((s with { holes = true }, i + 1)) } else if tok == "--dot-assign" {
+    #ok((s with { dot = true }, i + 1))
+  } else if tok == "--refs"
+    || tok == "--calls"
+    || tok == "--uses-port"
+    || tok == "--handle"
+    || tok == "--type"
+    || tok == "--by-hash" {
+    match cli_need_val(args, i + 1, tok) {
+      #err(e) -> #err(e),
+      #ok(v) -> if tok == "--refs" { #ok((s with { refs = v }, i + 2)) } else if tok == "--calls" {
+        #ok((s with { calls = v }, i + 2))
+      } else if tok == "--uses-port" { #ok((s with { port = v }, i + 2)) } else if tok == "--type" {
+        #ok((s with { type_sig = v }, i + 2))
+      } else if tok == "--by-hash" { #ok((s with { by_hash = v }, i + 2)) } else {
+        #ok((s with { handle = v }, i + 2))
+      },
+    }
+  } else { #ok((s with { file = tok }, i + 1)) }
+}
+
 /// Parses `zedc query` flags.
 local parse_query_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
+  init = QueryScan(
+    file: #none,
+    refs: #none,
+    calls: #none,
+    port: #none,
+    handle: #none,
+    type_sig: #none,
+    by_hash: #none,
+    pure_only: false,
+    no_writes: false,
+    dups: false,
+    holes: false,
+    dot: false,
+    json: false,
+  );
   st = loop {
     initial i = 0;
-    initial .file: Utf8String | #none = #none;
-    initial .refs: Utf8String | #none = #none;
-    initial .calls: Utf8String | #none = #none;
-    initial .port: Utf8String | #none = #none;
-    initial .handle: Utf8String | #none = #none;
-    initial .json = false;
+    initial .cur = init;
     initial .err: Utf8String | #none = #none;
     while i < args.len && match err { #none -> true, _ -> false };
-    tok = args[i] else #outOfBounds -> "";
-    if tok == "--json" {
-      json' = true;
-      i' = i + 1;
-    } else if tok == "--refs" || tok == "--calls" || tok == "--uses-port" || tok == "--handle" {
-      match cli_need_val(args, i + 1, tok) {
-        #err(e) -> {
-          err' = e;
-        },
-        #ok(v) -> {
-          if tok == "--refs" {
-            refs' = v;
-          } else if tok == "--calls" {
-            calls' = v;
-          } else if tok == "--uses-port" {
-            port' = v;
-          } else {
-            handle' = v;
-          };
-          i' = i + 2;
-        },
-      };
-    } else {
-      file' = tok;
-      i' = i + 1;
+    (cur', i', err') = match step_query_tok(cur, args, i) {
+      #err(e) -> (cur, i, e),
+      #ok(pair) -> {
+        (c2, i2) = pair;
+        (c2, i2, err)
+      },
     };
   };
   match st.err {
-    #none -> match st.file {
+    #none -> match st.cur.file {
       #none -> #err("`zedc query` requires `<FILE>`"),
       f -> #ok(
         #query(
           QueryArgs(
             file: f,
-            refs: st.refs,
-            calls: st.calls,
-            uses_port: st.port,
-            handle: st.handle,
-            json: st.json,
+            refs: st.cur.refs,
+            calls: st.cur.calls,
+            uses_port: st.cur.port,
+            handle: st.cur.handle,
+            json: st.cur.json,
+            type_sig: st.cur.type_sig,
+            pure_only: st.cur.pure_only,
+            no_writes: st.cur.no_writes,
+            by_hash: st.cur.by_hash,
+            duplicates: st.cur.dups,
+            holes: st.cur.holes,
+            dot_assign: st.cur.dot,
           ),
         ),
       ),

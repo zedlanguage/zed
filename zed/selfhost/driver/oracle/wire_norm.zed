@@ -426,8 +426,8 @@ local advance_after_value(st: NormState, canon: Utf8String, arena: TypeArena) ->
 ///
 /// ## Params
 /// - [canon]: Canonical wire value string.
-/// - [ret_ty]: Optional return [TypeId].
-/// - [arena]: Owning [TypeArena].
+/// - [ret_ty]: Optional return `TypeId`.
+/// - [arena]: Owning `TypeArena`.
 /// - [errs_id]: Builtin `#errs` atom ID.
 ///
 /// ## Returns

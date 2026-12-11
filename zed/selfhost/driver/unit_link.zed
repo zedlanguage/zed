@@ -22,9 +22,17 @@ import driver.unit_link_ufcs.{
   build_mangle_table,
 };
 
+import driver.workspace_diags.{collect_legacy_block_local_strip_edits};
+
 import driver.workspace_ext.{apply_erased_decl_spans};
 
 import driver.workspace_fs.{TextSpanEdit};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.dot_assign_arena.{arena_syntax_mode};
 
 import zir.arr.{get_int};
 
@@ -135,3 +143,27 @@ link_workspace_units_mapped(
 /// ## Returns
 /// `true` when empty.
 overload_registry_is_empty(reg: OverloadShimRegistry) -> bool = reg.groups.len == 0;
+
+/// Applies legacy-to-`DotAssign` bridge edits when linking a `Legacy`-parsed unit into a `DotAssign`
+/// workspace.
+///
+/// Mirrors the
+/// `ws.syntax_mode == SyntaxMode::DotAssign && unit.parsed.arena.syntax_mode() == SyntaxMode::Legacy` hook in
+/// `unit_link::collect_unit_edits`.
+///
+/// ## Params
+/// - [source]: Raw unit source text.
+/// - [arena]: Unit's parsed `AstArena`.
+/// - [ws_mode]: Effective workspace `SyntaxMode`.
+/// - [edits]: Existing edit buffer.
+///
+/// ## Returns
+/// Updated edit buffer.
+apply_legacy_unit_bridge_edits(
+  source: Utf8String,
+  arena: AstArena,
+  ws_mode: SyntaxMode,
+  edits: [TextSpanEdit],
+) -> [TextSpanEdit] = if ws_mode == #dotAssign && arena_syntax_mode(arena) == #legacy {
+  collect_legacy_block_local_strip_edits(source, arena, edits)
+} else { edits };

@@ -1,5 +1,6 @@
 //! Shard 1 driver root entry points mirroring `crates/zed-driver/src/lib.rs` (`check_source`,
-//! `optimize_verify_and_run_i64`, `check_zero_leaks`, and `DriverError` / `RunBackend` helpers).
+//! `compile_source_with_mode`, `optimize_verify_and_run_i64`, `check_zero_leaks`, `manifest_caps` policy
+//! facades, and `DriverError` / `RunBackend` helpers).
 //!
 //! Placed in `driver_lib.zed` (rather than root `lib.zed`) so Shards 1 and 2 merge with zero conflicts.
 //!
@@ -8,6 +9,14 @@
 import diag.model.{DiagDoc};
 
 import driver.diag_bridge.{syntax_errors_to_docs};
+
+import driver.manifest_caps.{
+  MainLimits,
+  RuntimePolicy,
+  default_cli_caps,
+  derive_manifest_runtime_policy,
+  main_limits_unbounded,
+};
 
 import driver.s1_core.error.{
   CheckSummary,
@@ -22,7 +31,11 @@ import driver.s1_core.error.{
 
 import driver.s1_core.types.{OptLevel};
 
+import driver.s2_core.types.{PortCaps, SyntaxMode};
+
 import intern.interner.{interner_new};
+
+import resolve.manifest_model.{PackageManifest};
 
 import span.types.{file_id_new};
 
@@ -36,22 +49,31 @@ import verify.grade.{HashChainStep, verify_hash_chain};
 
 import zir.rc_plan.{ZirGraph, ZirNode, ZirRegion, zir_graph_content_address, zir_graph_validate};
 
-/// Lexes and parses [source] in `#dotAssign` mode, returning token count (excluding EOF) and structured
-/// syntax diagnostics (`PortCaps = []`).
+/// Lexes and parses [source] under an explicit `SyntaxMode` (`#syntaxLegacy` or `#syntaxDotAssign`),
+/// returning token count (excluding EOF) and structured syntax diagnostics (`PortCaps = []`).
 ///
-/// Mirrors `zed_driver::check_source`.
-check_source_summary(source: Utf8String) -> #ok(CheckSummary) | #err(DriverError) {
+/// Mirrors `zed_driver::compile_source_with_mode` frontend syntax admission.
+check_source_with_mode_summary(source: Utf8String, mode: SyntaxMode) -> #ok(CheckSummary)
+  | #err(DriverError) {
   (it1, lexed) = lex_recovering(file_id_new(0), source, interner_new());
   if lexed.errors.len > 0 {
     first = lexed.errors[0] else #outOfBounds -> #none;
     match first { #none -> #err(#syntax("lexical error")), err -> #err(#syntax(syntax_error_display(err))) }
   } else {
-    (_, parsed) = parse_module_with_mode(file_id_new(0), source, it1, #dotAssign);
+    pmode = match mode { #syntaxLegacy -> #legacy, #syntaxDotAssign -> #dotAssign };
+    (_, parsed) = parse_module_with_mode(file_id_new(0), source, it1, pmode);
     tok_count = if lexed.tokens.len > 0 then lexed.tokens.len - 1 else 0;
     diags: [DiagDoc] = syntax_errors_to_docs(parsed.errors);
     #ok(CheckSummary(token_count: tok_count, diagnostics: diags))
   }
 }
+
+/// Lexes and parses [source] in `#dotAssign` mode, returning token count (excluding EOF) and structured
+/// syntax diagnostics (`PortCaps = []`).
+///
+/// Mirrors `zed_driver::check_source`.
+check_source_summary(source: Utf8String) -> #ok(CheckSummary)
+  | #err(DriverError) = check_source_with_mode_summary(source, #syntaxDotAssign);
 
 /// Validates [graph], folds constant integer arithmetic, independently verifies the rewrite hash chain via
 /// `verify.grade.verify_hash_chain`, and evaluates the resulting `i64` root node.
@@ -78,7 +100,7 @@ optimize_verify_and_run_i64(graph: ZirGraph, _opt: OptLevel) -> #ok(RunSummary) 
   }
 }
 
-/// Evaluates a validated single-region scalar integer [ZirGraph] iteratively.
+/// Evaluates a validated single-region scalar integer `ZirGraph` iteratively.
 local eval_zir_graph_i64(graph: ZirGraph) -> #ok(int) | #err(DriverError) {
   if graph.regions.len == 0 { #err(#opt("empty ZIR graph")) } else {
     empty_nodes: [ZirNode] = [];
@@ -134,17 +156,31 @@ local eval_zir_graph_i64(graph: ZirGraph) -> #ok(int) | #err(DriverError) {
   }
 }
 
-/// Returns a display tag for [RunBackend].
+/// Returns default single-file CLI capability grants (`manifest_caps.default_cli_caps`).
+driver_default_cli_caps() -> PortCaps = default_cli_caps();
+
+/// Returns unbounded runtime resource limits (`manifest_caps.main_limits_unbounded`).
+driver_unbounded_limits() -> MainLimits = main_limits_unbounded();
+
+/// Derives fail-closed `RuntimePolicy` from a parsed `PackageManifest`
+/// (`manifest_caps.derive_manifest_runtime_policy`).
+driver_derive_manifest_policy(
+  manifest: PackageManifest,
+  unit_paths: [[Utf8String]],
+  package_root: Utf8String,
+) -> RuntimePolicy = derive_manifest_runtime_policy(manifest, unit_paths, package_root);
+
+/// Returns a display tag for `RunBackend`.
 run_backend_as_str(b: RunBackend) -> Utf8String = match b { #jit -> "jit", #interpreter -> "interpreter" };
 
 /// Re-exports zero-leak check, runtime/IO error constructors, and error formatting.
 driver_check_zero_leaks(live_objects: int) -> int | DriverError = check_zero_leaks_count(live_objects);
 
-/// Formats a [DriverError] via the root facade.
+/// Formats a `DriverError` via the root facade.
 driver_format_error(err: DriverError) -> Utf8String = driver_error_display(err);
 
-/// Builds a runtime [DriverError] via the root facade.
+/// Builds a runtime `DriverError` via the root facade.
 driver_rt_err(msg: Utf8String) -> DriverError = rt_err(msg);
 
-/// Builds an I/O [DriverError] via the root facade.
+/// Builds an I/O `DriverError` via the root facade.
 driver_io_err(msg: Utf8String) -> DriverError = io_err(msg);

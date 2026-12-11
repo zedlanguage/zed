@@ -79,7 +79,7 @@ struct DevSnapshot {
   symbols: [DevSymbol],
 }
 
-/// Maps a [DefKind] variant to its canonical `zedc dev` string tag.
+/// Maps a `DefKind` variant to its canonical `zedc dev` string tag.
 ///
 /// Mirrors `agent_dev::def_kind_str`.
 def_kind_str(kind: DefKind) -> Utf8String = match kind {
@@ -215,23 +215,23 @@ local dev_sym_le(a: DevSymbol, b: DevSymbol) -> bool {
   }
 }
 
-/// Merges two sorted [DevSymbol] arrays.
-local merge_dev_syms(a: [DevSymbol], b: [DevSymbol]) -> [DevSymbol] {
+/// Merges sorted runs `cur[lo..mid]` and `cur[mid..hi]` directly into [acc].
+local merge_dev_syms_into(cur: [DevSymbol], lo: int, mid: int, hi: int, acc: [DevSymbol]) -> [DevSymbol] {
   def_s = DevSymbol(name: "", kind: "", exported: false, inferred_type: #none, line: 0, col: 0);
   loop {
-    initial i = 0;
-    initial j = 0;
-    initial out: [DevSymbol] = [];
-    while i < a.len || j < b.len;
-    if i >= a.len {
-      out' = out.push(b[j] else #outOfBounds -> def_s);
+    initial i = lo;
+    initial j = mid;
+    initial .out = acc;
+    while i < mid || j < hi;
+    if i >= mid {
+      out' = out.push(cur[j] else #outOfBounds -> def_s);
       j' = j + 1;
-    } else if j >= b.len {
-      out' = out.push(a[i] else #outOfBounds -> def_s);
+    } else if j >= hi {
+      out' = out.push(cur[i] else #outOfBounds -> def_s);
       i' = i + 1;
     } else {
-      ae = a[i] else #outOfBounds -> def_s;
-      be = b[j] else #outOfBounds -> def_s;
+      ae = cur[i] else #outOfBounds -> def_s;
+      be = cur[j] else #outOfBounds -> def_s;
       if dev_sym_le(ae, be) {
         out' = out.push(ae);
         i' = i + 1;
@@ -240,8 +240,7 @@ local merge_dev_syms(a: [DevSymbol], b: [DevSymbol]) -> [DevSymbol] {
         j' = j + 1;
       };
     };
-    out
-  }
+  }.out
 }
 
 /// Iterative bottom-up `O(n log n)` merge sort for [DevSymbol].
@@ -249,7 +248,7 @@ local sort_dev_symbols(xs: [DevSymbol]) -> [DevSymbol] {
   n = xs.len;
   if n <= 1 { xs } else {
     loop {
-      initial cur = xs;
+      initial .cur = xs;
       initial width = 1;
       while width < n;
       next = loop {
@@ -258,13 +257,12 @@ local sort_dev_symbols(xs: [DevSymbol]) -> [DevSymbol] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + width * 2 < n then lo + width * 2 else n;
-        acc' = acc.concat(merge_dev_syms(cur.slice(lo, mid), cur.slice(mid, hi)));
+        acc' = merge_dev_syms_into(cur, lo, mid, hi, acc);
         lo' = hi;
       }.acc;
       cur' = next;
       width' = width * 2;
-      cur
-    }
+    }.cur
   }
 }
 

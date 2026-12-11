@@ -384,6 +384,13 @@ local vm_step_par_bool(
   }
 }
 
+/// Appends every element of [src] onto [dst] in amortized `O(src.len)` time.
+local push_all_live_vals(dst: [LiveVal], src: [LiveVal]) -> [LiveVal] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> #vUnit);
+}.out;
+
 /// Executes direct or indirect closure `#apply`, emitting `#stackOverflow` when `call_depth >= stack_limit`.
 local vm_step_apply(
   module: ZirModule,
@@ -424,7 +431,7 @@ local vm_step_apply(
             #ok(vm with { stack = vm.stack.push(fr1) })
           },
           #vClosure(cl) -> {
-            combined = arg_vals.slice(1, arg_vals.len).concat(cl.env);
+            combined = push_all_live_vals(arg_vals.slice(1, arg_vals.len), cl.env);
             vm_push_frame(
               module,
               vm with { stack = vm.stack.push(fr) },

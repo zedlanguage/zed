@@ -1,0 +1,412 @@
+//! Sealed W^X ZIR module registration, reactive ZIR editing, cooperative multi-wave safepoint execution, and
+//! iterative `LiveVal -> LiveWord` heap conversion (`design/05-08`).
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/live_exec.rs
+
+import driver.live_eval.cap.{WxPageId};
+
+import driver.live_eval.interp_cast_str.{LiveVal};
+
+import driver.live_patch.diff.{ReactiveDiffPlan, reactive_diff_plan_new};
+
+import driver.live_patch.live_exec_zir.{
+  ExtractedZirEntry,
+  ExtractedZirModule,
+  build_entry_verified_artifact,
+  extract_zir_module_entries,
+  wx_resolve_callee_slots,
+  wx_wire_pending_callees,
+};
+
+import driver.live_patch.reconcile.{LiveValueStore, live_value_store_new};
+
+import driver.live_patch.stack_osr.{
+  LiveStackSnapshot,
+  SafepointBarrier,
+  safepoint_barrier_new,
+  safepoint_poll_o1,
+};
+
+import driver.live_patch.types.{
+  FnSlotId,
+  LiveHeapState,
+  LivePatchError,
+  LiveWord,
+  live_heap_release,
+  live_heap_retain,
+};
+
+import driver.live_patch.wx_bridge.{wx_live_add_verified_fn, wx_swap_slot_with_artifact};
+
+import driver.live_patch.wx_bridge_ops.{
+  WxCodeTable,
+  wx_code_table_new,
+  wx_code_table_slot_by_name,
+  wx_code_table_unpin_epoch,
+};
+
+import driver.live_patch.wx_bridge_undo.{WxPatchCap};
+
+import driver.live_patch.wx_invoke.{
+  wx_invoke_native_slot_ref,
+  wx_invoke_pinned_page,
+  wx_invoke_slot,
+  wx_invoke_slot_i64_zero_alloc,
+  wx_live_word_to_val,
+  wx_val_to_live_word,
+};
+
+import driver.live_patch.wx_page.{EvalTableConfig};
+
+import hash.digest.{digest_eq};
+
+import intern.interner.{StringInterner};
+
+import zir.ir.{ZirModule};
+
+/// Cooperative execution frame handle binding a live function slot, active W^X page, and wave counter.
+///
+/// Mirrors `live_exec::CooperativeFrameState`.
+///
+/// ## Fields
+/// - [fn_slot]: Active function slot executing in [WxCodeTable].
+/// - [pinned_page_id]: Mapped `WxPageId` active at safepoint pause time.
+/// - [wave_index]: Completed wave generation counter at pause time.
+struct CooperativeFrameState { fn_slot: FnSlotId, pinned_page_id: #none | #some(WxPageId), wave_index: int }
+
+/// Unified live-patch engine backed by a real executable [WxCodeTable].
+///
+/// Mirrors `LivePatchEngine` W^X execution methods in `live_exec.rs`.
+///
+/// ## Fields
+/// - [code]: Unified W^X [WxCodeTable].
+/// - [values]: Provenance-coned [LiveValueStore].
+/// - [barrier]: Cooperative [SafepointBarrier].
+struct WxLivePatchEngine { code: WxCodeTable, values: LiveValueStore, barrier: SafepointBarrier }
+
+/// Creates an empty [WxLivePatchEngine] configured with [config].
+///
+/// ## Params
+/// - [config]: Underlying `EvalTableConfig`.
+///
+/// ## Returns
+/// Empty [WxLivePatchEngine].
+wx_live_patch_engine_new(config: EvalTableConfig) -> WxLivePatchEngine = WxLivePatchEngine(
+  code: wx_code_table_new(config),
+  values: live_value_store_new(),
+  barrier: safepoint_barrier_new(),
+);
+
+/// Verifies and publishes every function in [zir_mod] as a sealed W^X page inside `eng.code` atomically.
+///
+/// Mirrors `LivePatchEngine::register_zed_source_with_mode`.
+///
+/// ## Params
+/// - [eng]: Target [WxLivePatchEngine].
+/// - [cap]: Active [WxPatchCap].
+/// - [zir_mod]: Elaborated `ZirModule`.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#ok((WxLivePatchEngine, [FnSlotId]))` or `#err(LivePatchError)`.
+wx_engine_register_zir_module(
+  eng: WxLivePatchEngine,
+  cap: WxPatchCap,
+  zir_mod: ZirModule,
+  interner: StringInterner,
+) -> #ok((WxLivePatchEngine, [FnSlotId])) | #err(LivePatchError) = match extract_zir_module_entries(
+  zir_mod,
+  interner,
+) {
+  #err(e) -> #err(e),
+  #ok(emod) -> {
+    st = loop i {
+      initial .c = eng.code;
+      initial .slots: [FnSlotId] = [];
+      initial .pending: [(FnSlotId, [Utf8String])] = [];
+      initial .err: LivePatchError | #none = #none;
+      while i < emod.entries.len && err is #none;
+      (nc, nsl, npend, ne) = match emod.entries[i] {
+        #outOfBounds -> (c, slots, pending, err),
+        ent -> match build_entry_verified_artifact(cap, emod, ent.func_id, ent.spec.name) {
+          #err(e) -> (c, slots, pending, e),
+          #ok(art) -> match wx_live_add_verified_fn(c, cap, ent.spec, art) {
+            #err(e) -> (c, slots, pending, e),
+            #ok(res) -> {
+              (c2, sid, _) = res;
+              (c2, slots.push(sid), pending.push((sid, ent.callee_names)), err)
+            },
+          },
+        },
+      };
+      c' = nc;
+      slots' = nsl;
+      pending' = npend;
+      err' = ne;
+    };
+    match st.err {
+      #none -> #ok((eng with { code = wx_wire_pending_callees(st.c, st.pending) }, st.slots)),
+      e -> #err(e),
+    }
+  },
+};
+
+/// Pending edit descriptor pairing an existing slot with its replacement entry.
+local struct PendingZirEdit { slot: FnSlotId, entry: ExtractedZirEntry }
+
+/// Applies reactive 3-checkpoint ZIR edits from [emod] onto [eng] atomically (zero recompile on cutoff).
+///
+/// Mirrors `LivePatchEngine::apply_zed_source_edit_with_mode` and `apply_extracted_source_inner`.
+///
+/// ## Params
+/// - [eng]: Target [WxLivePatchEngine].
+/// - [cap]: Active [WxPatchCap].
+/// - [emod]: Extracted [ExtractedZirModule].
+///
+/// ## Returns
+/// `#ok((WxLivePatchEngine, ReactiveDiffPlan))` or `#err(LivePatchError)`.
+wx_engine_apply_reactive_zir_edits(eng: WxLivePatchEngine, cap: WxPatchCap, emod: ExtractedZirModule) -> #ok(
+  (WxLivePatchEngine, ReactiveDiffPlan),
+)
+  | #err(LivePatchError) {
+  p1 = loop i {
+    initial .c = eng.code;
+    initial .edits: [PendingZirEdit] = [];
+    initial .added: [(FnSlotId, [Utf8String])] = [];
+    initial .err: LivePatchError | #none = #none;
+    while i < emod.entries.len && err is #none;
+    (nc, ned, nadd, ne) = match emod.entries[i] {
+      #outOfBounds -> (c, edits, added, err),
+      ent -> match wx_code_table_slot_by_name(c, ent.spec.name) {
+        #some(sid) -> (c, edits.push(PendingZirEdit(slot: sid, entry: ent)), added, err),
+        #none -> match build_entry_verified_artifact(cap, emod, ent.func_id, ent.spec.name) {
+          #err(e) -> (c, edits, added, e),
+          #ok(art) -> match wx_live_add_verified_fn(c, cap, ent.spec, art) {
+            #err(e) -> (c, edits, added, e),
+            #ok(r3) -> {
+              (c2, sid, _) = r3;
+              (c2, edits, added.push((sid, ent.callee_names)), err)
+            },
+          },
+        },
+      },
+    };
+    c' = nc;
+    edits' = ned;
+    added' = nadd;
+    err' = ne;
+  };
+  match p1.err {
+    #none -> apply_pending_zir_edits(
+      eng with { code = wx_wire_pending_callees(p1.c, p1.added) },
+      cap,
+      emod,
+      p1.edits,
+    ),
+    e -> #err(e),
+  }
+}
+
+/// Applies direct reactive edits in [edits] onto [eng], cutting off unchanged functions at Checkpoint 1.
+local apply_pending_zir_edits(
+  eng: WxLivePatchEngine,
+  cap: WxPatchCap,
+  emod: ExtractedZirModule,
+  edits: [PendingZirEdit],
+) -> #ok((WxLivePatchEngine, ReactiveDiffPlan)) | #err(LivePatchError) {
+  st = loop i {
+    initial .c = eng.code;
+    initial .plan = reactive_diff_plan_new();
+    initial .err: LivePatchError | #none = #none;
+    while i < edits.len && err is #none;
+    (nc, np, ne) = match edits[i] {
+      #outOfBounds -> (c, plan, err),
+      pe -> {
+        spec = pe.entry.spec with { callees = wx_resolve_callee_slots(c, pe.entry.callee_names) };
+        match c.slots.get(pe.slot) {
+          #notFound -> (c, plan, #lpUnknownSlot(pe.slot)),
+          cur -> if !cur.tombstoned
+            && digest_eq(cur.sig_hash, spec.sig_hash)
+            && digest_eq(cur.alpha_hash, spec.alpha_hash) {
+            (c, plan with { alpha_cutoff = plan.alpha_cutoff.push(pe.slot) }, err)
+          } else {
+            sig_same = digest_eq(cur.sig_hash, spec.sig_hash);
+            match build_entry_verified_artifact(cap, emod, pe.entry.func_id, spec.name) {
+              #err(e) -> (c, plan, e),
+              #ok(art) -> match wx_swap_slot_with_artifact(c, cap, pe.slot, spec, art, plan) {
+                #err(e) -> (c, plan, e),
+                #ok(r4) -> {
+                  (c2, p2, _, _) = r4;
+                  p3 = if sig_same {
+                    cp = match p2.checkpoint { #alphaCutoff -> #bodyOnlyCutoff, other -> other };
+                    p2 with { checkpoint = cp, body_only_changed = p2.body_only_changed.push(pe.slot) }
+                  } else {
+                    p2 with {
+                      checkpoint = #interfaceDirtyCone,
+                      interface_dirty_cone = p2.interface_dirty_cone.push(pe.slot),
+                    }
+                  };
+                  (c2, p3, err)
+                },
+              },
+            }
+          },
+        }
+      },
+    };
+    c' = nc;
+    plan' = np;
+    err' = ne;
+  };
+  match st.err { #none -> #ok((eng with { code = st.c }, st.plan)), e -> #err(e) }
+}
+
+/// Invokes a live compiled slot natively through `eng.code`.
+///
+/// Mirrors `LivePatchEngine::invoke_native_slot`.
+///
+/// ## Params
+/// - [eng]: Active [WxLivePatchEngine].
+/// - [slot]: Logical function slot ID.
+/// - [args]: Concrete `LiveVal` arguments.
+///
+/// ## Returns
+/// `#ok((WxLivePatchEngine, LiveVal))` or `#err(LivePatchError)`.
+wx_engine_invoke_native_slot(eng: WxLivePatchEngine, slot: FnSlotId, args: [LiveVal]) -> #ok(
+  (WxLivePatchEngine, LiveVal),
+)
+  | #err(LivePatchError) = match wx_invoke_slot(eng.code, slot, args) {
+  #err(e) -> #err(e),
+  #ok(pair) -> {
+    (c2, v) = pair;
+    #ok((eng with { code = c2 }, v))
+  },
+};
+
+/// Strictly `O(1)` native `i64 -> i64` invocation on a live W^X slot in [eng].
+///
+/// Mirrors `LivePatchEngine::invoke_native_slot_i64_zero_alloc`.
+///
+/// ## Params
+/// - [eng]: Active [WxLivePatchEngine].
+/// - [slot]: Logical function slot ID.
+/// - [arg]: Integer argument.
+///
+/// ## Returns
+/// `#ok(int)` or `#err(LivePatchError)`.
+wx_engine_invoke_native_slot_i64(eng: WxLivePatchEngine, slot: FnSlotId, arg: int) -> #ok(int)
+  | #err(LivePatchError) = wx_invoke_slot_i64_zero_alloc(eng.code, slot, arg);
+
+/// Executes [total_waves] cooperative native generations of [slot], invoking [on_safepoint] at every wave
+/// boundary with exact Perceus RC balance (`zero leaks`).
+///
+/// Mirrors `LivePatchEngine::run_cooperative_waves`.
+///
+/// ## Params
+/// - [eng]: Active [WxLivePatchEngine].
+/// - [heap]: Live heap tracker.
+/// - [slot]: Target logical function slot ID.
+/// - [initial_state]: Initial state [LiveWord].
+/// - [total_waves]: Number of waves to run.
+/// - [on_safepoint]: Cooperative callback invoked before every wave.
+///
+/// ## Returns
+/// `#ok((WxLivePatchEngine, LiveHeapState, LiveWord))` or `#err(LivePatchError)`.
+wx_engine_run_cooperative_waves(
+  eng: WxLivePatchEngine,
+  heap: LiveHeapState,
+  slot: FnSlotId,
+  initial_state: LiveWord,
+  total_waves: int,
+  on_safepoint: (int, WxLivePatchEngine, LiveHeapState, LiveWord) -> #ok(
+    (WxLivePatchEngine, LiveHeapState, LiveWord),
+  )
+    | #err(LivePatchError),
+) -> #ok((WxLivePatchEngine, LiveHeapState, LiveWord)) | #err(LivePatchError) {
+  st = loop wave {
+    initial .cur_e = eng;
+    initial .cur_h = heap;
+    initial .cur_s = initial_state;
+    initial .err: LivePatchError | #none = #none;
+    while wave < total_waves && err is #none;
+    _ = safepoint_poll_o1(cur_e.barrier);
+    (ne, nh, ns, nerr) = match on_safepoint(wave, cur_e, cur_h, cur_s) {
+      #err(e) -> (cur_e, cur_h, cur_s, e),
+      #ok(t3) -> {
+        (e1, h1, s1) = t3;
+        match wx_invoke_native_slot_ref(e1.code, slot, [wx_live_word_to_val(s1)]) {
+          #err(e) -> (e1, h1, s1, e),
+          #ok(out_val) -> match wx_val_to_live_word(out_val) {
+            #err(e) -> (e1, h1, s1, e),
+            #ok(next_w) -> match live_heap_release(live_heap_retain(h1, next_w), s1) {
+              #err(e) -> (e1, h1, s1, e),
+              #ok(h2) -> (e1, h2, next_w, err),
+            },
+          },
+        }
+      },
+    };
+    cur_e' = ne;
+    cur_h' = nh;
+    cur_s' = ns;
+    err' = nerr;
+  };
+  match st.err { #none -> #ok((st.cur_e, st.cur_h, st.cur_s)), e -> #err(e) }
+}
+
+/// Finishes an in-flight Tier-3 Policy-A deferred frame via its pinned pre-patch W^X page ([old_page_id]) and
+/// reclaims superseded pages once deferred epochs unpin.
+///
+/// Mirrors `LivePatchEngine::finish_deferred_frame_native`.
+///
+/// ## Params
+/// - [eng]: Active [WxLivePatchEngine].
+/// - [stack]: Active [LiveStackSnapshot].
+/// - [old_page_id]: Pinned pre-patch `WxPageId`.
+/// - [args]: Concrete `LiveVal` arguments.
+///
+/// ## Returns
+/// `#ok((WxLivePatchEngine, LiveStackSnapshot, LiveVal, int))` or `#err(LivePatchError)`.
+wx_engine_finish_deferred_frame_native(
+  eng: WxLivePatchEngine,
+  stack: LiveStackSnapshot,
+  old_page_id: WxPageId,
+  args: [LiveVal],
+) -> #ok((WxLivePatchEngine, LiveStackSnapshot, LiveVal, int))
+  | #err(LivePatchError) = match wx_invoke_pinned_page(eng.code, old_page_id, args) {
+  #err(e) -> #err(e),
+  #ok(old_out) -> {
+    st = loop i {
+      initial .c = eng.code;
+      initial .reclaimed = 0;
+      while i < stack.deferred_epochs.len;
+      (nc, nrec) = match stack.deferred_epochs[i] {
+        #outOfBounds -> (c, reclaimed),
+        pair -> {
+          (_, ep) = pair;
+          (c2, rec) = wx_code_table_unpin_epoch(c, ep);
+          (c2, reclaimed + rec)
+        },
+      };
+      c' = nc;
+      reclaimed' = nrec;
+    };
+    #ok((eng with { code = st.c }, stack with { deferred_epochs = [] }, old_out, st.reclaimed))
+  },
+};
+
+/// Strictly iterative conversion from `LiveVal` into a Perceus-retained [LiveWord] in [heap].
+///
+/// Mirrors `live_exec::value_to_heap_word`.
+///
+/// ## Params
+/// - [heap]: Live heap tracker.
+/// - [root]: Concrete `LiveVal`.
+///
+/// ## Returns
+/// `#ok((LiveHeapState, LiveWord))` or `#err(LivePatchError)`.
+live_val_to_heap_word(heap: LiveHeapState, root: LiveVal) -> #ok((LiveHeapState, LiveWord))
+  | #err(LivePatchError) = match wx_val_to_live_word(root) {
+  #err(e) -> #err(e),
+  #ok(w) -> #ok((live_heap_retain(heap, w), w)),
+};

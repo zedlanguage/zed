@@ -1,0 +1,441 @@
+//! Deterministic `Theta` region scanner, lag-plan candidate collector, and target-value selectors supporting
+//! `driver.ddg_emit_tier3` (`R5-03/ddg-trace-cert`).
+//!
+//! Mirrors: crates/zed-driver/src/ddg_emit_tier3.rs
+
+import ds.id.{fill_bools, set_bool};
+
+import verify.trace_order_types.{GenPlanRef};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ddg_rank.{DdgEdgeRank, ValueDdgRank};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{NodeKind};
+
+import zir.theta.{ThetaRetentionSpec, ThetaStepCountSpec, theta_step_count_has_proven_upper_bound};
+
+/// Discovered `Theta` node summary collected during deterministic region traversal.
+///
+/// ## Fields
+/// - [node]: Owning `#theta` `NodeId`.
+/// - [body]: Loop body `RegionId`.
+/// - [outputs]: Output `ValueId`s produced by [node].
+/// - [has_nested_theta]: `true` when [body] transitively encloses another `#theta` node.
+struct ThetaEntry { node: NodeId, body: RegionId, outputs: [ValueId], has_nested_theta: bool }
+
+/// Candidate lag-window entry `(plan, var_slot, max_window)` from `frame_plans` or `theta_plans`.
+///
+/// ## Fields
+/// - [plan]: Owning `GenPlanRef`.
+/// - [var_slot]: Variable slot index.
+/// - [max_window]: Upper lookback window bound (`>= 1`).
+struct LagPlanCand { plan: GenPlanRef, var_slot: int, max_window: int }
+
+/// Updates `ranks[pos].edge_rank` in place at `RC=1` when [pos] is in bounds.
+///
+/// ## Params
+/// - [ranks]: Owned `[ValueDdgRank]` array.
+/// - [pos]: Target index.
+/// - [er]: Replacement `DdgEdgeRank`.
+///
+/// ## Returns
+/// Updated `[ValueDdgRank]`.
+tier3_set_rank_edge(ranks: [ValueDdgRank], pos: int, er: DdgEdgeRank) -> [ValueDdgRank] = if pos < 0
+  || pos >= ranks.len { ranks } else {
+  match ranks[pos] {
+    #outOfBounds -> ranks,
+    cur -> ranks.set(pos, cur with { edge_rank = er }) else #outOfBounds -> [],
+  }
+};
+
+/// Pushes [xs] onto [stk] in reverse order in `O(xs.len)`.
+local push_rev_ints(stk: [int], xs: [int]) -> [int] = loop {
+  initial i = xs.len - 1;
+  initial .acc = stk;
+  while i >= 0;
+  acc' = acc.push(get_int(xs, i, 0));
+  i' = i - 1;
+}.acc;
+
+/// Pushes [xs] onto [stk] in forward order in `O(xs.len)`.
+local push_fwd_ints(stk: [int], xs: [int]) -> [int] = loop i {
+  initial .acc = stk;
+  while i < xs.len;
+  acc' = acc.push(get_int(xs, i, 0));
+}.acc;
+
+/// Returns `true` iff [kind] is a trivial constant, parameter load, or return node.
+///
+/// ## Params
+/// - [kind]: RVSDG `NodeKind`.
+///
+/// ## Returns
+/// `true` for `#constVal`, `#loadParam`, or `#returnNode`.
+tier3_is_trivial_kind(kind: NodeKind) -> bool = match kind {
+  #constVal(_) -> true,
+  #loadParam(_) -> true,
+  #returnNode -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [root] transitively contains a `#theta` node.
+local region_contains_theta(module: ZirModule, root: RegionId) -> bool {
+  empty_r: [RegionId] = [];
+  loop {
+    initial stk: [RegionId] = [root];
+    initial seen: Set(int) = Set();
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    (rest, rid) = stk.pop() else #empty -> (empty_r, -1);
+    if seen.contains(rid) || rid < 0 || rid >= module.regions.len {
+      stk' = rest;
+    } else {
+      seen' = seen.insert(rid);
+      (stk1, found) = match module.regions[rid] {
+        #outOfBounds -> (rest, false),
+        reg -> {
+          ls = loop ni {
+            initial .s = rest;
+            initial .h = false;
+            while ni < reg.nodes.len && !h;
+            nid = get_int(reg.nodes, ni, -1);
+            (ns, nh) = match module.nodes[nid] {
+              #outOfBounds -> (s, h),
+              nd -> match nd.kind {
+                #theta(_) -> (s, true),
+                #gamma(brs) -> match zir_region_pool_slice(module, brs) {
+                  #none -> (s, h),
+                  #some(xs) -> (push_fwd_ints(s, xs), h),
+                },
+                #parBool(_, _, brs) -> match zir_region_pool_slice(module, brs) {
+                  #none -> (s, h),
+                  #some(xs) -> (push_fwd_ints(s, xs), h),
+                },
+                #elseHandle(body, arms, def_arm) -> {
+                  s1 = s.push(body);
+                  s2 = match zir_else_arms(module, arms) {
+                    #none -> s1,
+                    #some(xs) -> loop ai {
+                      initial .cur = s1;
+                      while ai < xs.len;
+                      cur' = match xs[ai] { #outOfBounds -> cur, a -> cur.push(a.handler) };
+                    }.cur,
+                  };
+                  s3 = match def_arm { #none -> s2, #some(dr) -> s2.push(dr) };
+                  (s3, h)
+                },
+                _ -> (s, h),
+              },
+            };
+            s' = ns;
+            h' = nh;
+          };
+          (ls.s, ls.h)
+        },
+      };
+      stk' = stk1;
+      hit' = found;
+    };
+  }.hit
+}
+
+/// Visits nodes inside region [rid], appending discovered [ThetaEntry] records and pushing child regions.
+local visit_theta_region(module: ZirModule, rid: RegionId, stk0: [RegionId], out0: [ThetaEntry]) -> (
+  [RegionId],
+  [ThetaEntry],
+) = match module.regions[rid] {
+  #outOfBounds -> (stk0, out0),
+  reg -> {
+    st = loop ni {
+      initial .s = stk0;
+      initial .o = out0;
+      while ni < reg.nodes.len;
+      nid = get_int(reg.nodes, ni, -1);
+      (ns, no) = match module.nodes[nid] {
+        #outOfBounds -> (s, o),
+        nd -> match nd.kind {
+          #theta(body) -> {
+            outs: [ValueId] = match zir_node_outputs(module, nid) { #none -> [], #some(xs) -> xs };
+            entry = ThetaEntry(
+              node: nid,
+              body:,
+              outputs: outs,
+              has_nested_theta: region_contains_theta(module, body),
+            );
+            (s.push(body), o.push(entry))
+          },
+          #gamma(brs) -> match zir_region_pool_slice(module, brs) {
+            #none -> (s, o),
+            #some(xs) -> (push_rev_ints(s, xs), o),
+          },
+          #parBool(_, _, brs) -> match zir_region_pool_slice(module, brs) {
+            #none -> (s, o),
+            #some(xs) -> (push_rev_ints(s, xs), o),
+          },
+          #parFork(_, _, _, brs) -> match zir_region_pool_slice(module, brs) {
+            #none -> (s, o),
+            #some(xs) -> (push_rev_ints(s, xs), o),
+          },
+          #dagSchedule(_, brs, _) -> match zir_region_pool_slice(module, brs) {
+            #none -> (s, o),
+            #some(xs) -> (push_rev_ints(s, xs), o),
+          },
+          #lambda(body, _, _) -> (s.push(body), o),
+          #elseHandle(body, arms, def_arm) -> {
+            s1 = match def_arm { #none -> s, #some(dr) -> s.push(dr) };
+            s2 = match zir_else_arms(module, arms) {
+              #none -> s1,
+              #some(xs) -> loop {
+                initial ai = xs.len - 1;
+                initial .cur = s1;
+                while ai >= 0;
+                cur' = match xs[ai] { #outOfBounds -> cur, a -> cur.push(a.handler) };
+                ai' = ai - 1;
+              }.cur,
+            };
+            (s2.push(body), o)
+          },
+          _ -> (s, o),
+        },
+      };
+      s' = ns;
+      o' = no;
+    };
+    (st.s, st.o)
+  },
+};
+
+/// Collects all reachable `#theta` entries in deterministic DFS function order.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+///
+/// ## Returns
+/// Deterministically ordered `[ThetaEntry]`.
+collect_thetas_deterministic(module: ZirModule) -> [ThetaEntry] {
+  empty_r: [RegionId] = [];
+  st = loop fid {
+    initial .seen = fill_bools(module.regions.len, false);
+    initial .out: [ThetaEntry] = [];
+    while fid < module.funcs.len;
+    body_rid = match module.funcs[fid] { #outOfBounds -> -1, f -> f.body };
+    inner = loop {
+      initial stk: [RegionId] = if body_rid >= 0 then [body_rid] else [];
+      initial .sn = seen;
+      initial .o = out;
+      while stk.len > 0;
+      (rest, rid) = stk.pop() else #empty -> (empty_r, -1);
+      if get_bool(sn, rid, true) {
+        stk' = rest;
+      } else {
+        sn' = set_bool(sn, rid, true);
+        (s2, o2) = visit_theta_region(module, rid, rest, o);
+        stk' = s2;
+        o' = o2;
+      };
+    };
+    seen' = inner.sn;
+    out' = inner.o;
+  };
+  st.out
+}
+
+/// Computes the Tier-3 generation-lag window upper bound for a variable's retention spec.
+local lag_window_for_retention(
+  retention: ThetaRetentionSpec,
+  step_count: ThetaStepCountSpec,
+  max_lookback: int,
+) -> #none | #some(int) = match retention {
+  #inPlaceZero -> #none,
+  #fixedRing(cap) -> if cap >= 1 then #some(cap) else #none,
+  #boundedHistory(cap) -> if cap >= 1 then #some(cap) else #none,
+  #fullHistory -> match step_count {
+    #exactConst(steps) -> if steps >= 1 {
+      #some(if steps > 4294967295 then 4294967295 else steps)
+    } else if theta_step_count_has_proven_upper_bound(step_count) {
+      #some(if max_lookback < 1 then 1 else max_lookback)
+    } else { #none },
+    _ -> if theta_step_count_has_proven_upper_bound(step_count) {
+      #some(if max_lookback < 1 then 1 else max_lookback)
+    } else { #none },
+  },
+};
+
+/// Collects candidate lag-window bindings from `module.frame_plans` (falling back to `theta_plans`).
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+///
+/// ## Returns
+/// Ordered `[LagPlanCand]` list.
+collect_lag_plan_candidates(module: ZirModule) -> [LagPlanCand] {
+  from_frames = loop idx {
+    initial .cands: [LagPlanCand] = [];
+    while idx < module.frame_plans.len;
+    cands' = match module.frame_plans[idx] {
+      #outOfBounds -> cands,
+      fp -> {
+        hit = loop vi {
+          initial .found: #none | #some((int, int)) = #none;
+          while vi < fp.vars.len && match found { #none -> true, #some(_) -> false };
+          found' = match fp.vars[vi] {
+            #outOfBounds -> found,
+            v -> match lag_window_for_retention(v.retention, fp.step_count, v.max_lookback) {
+              #none -> found,
+              #some(w) -> #some((v.slot, w)),
+            },
+          };
+        }.found;
+        match hit {
+          #none -> cands,
+          #some((slot, max_w)) -> cands.push(
+            LagPlanCand(
+              plan: #gprFramePlan(if idx > 4294967295 then 4294967295 else idx),
+              var_slot: slot,
+              max_window: max_w,
+            ),
+          ),
+        }
+      },
+    };
+  }.cands;
+  if from_frames.len > 0 { from_frames } else {
+    loop idx {
+      initial .cands: [LagPlanCand] = [];
+      while idx < module.theta_plans.len;
+      cands' = match module.theta_plans[idx] {
+        #outOfBounds -> cands,
+        tp -> {
+          hit = loop vi {
+            initial .found: #none | #some((int, int)) = #none;
+            while vi < tp.gen_vars.len && match found { #none -> true, #some(_) -> false };
+            found' = match tp.gen_vars[vi] {
+              #outOfBounds -> found,
+              gv -> match lag_window_for_retention(gv.retention, tp.step_count, gv.max_lookback) {
+                #none -> found,
+                #some(w) -> #some((gv.slot, w)),
+              },
+            };
+          }.found;
+          match hit {
+            #none -> cands,
+            #some((slot, max_w)) -> cands.push(
+              LagPlanCand(
+                plan: #gprThetaPlan(if idx > 4294967295 then 4294967295 else idx),
+                var_slot: slot,
+                max_window: max_w,
+              ),
+            ),
+          }
+        },
+      };
+    }.cands
+  }
+}
+
+/// Finds the first unclaimed ranked `ValueId` inside [vids], or `#none`.
+///
+/// ## Params
+/// - [vids]: Candidate value IDs.
+/// - [rank_idx]: Map from `ValueId` to `ddg_ranks` slot index.
+/// - [claimed]: Claimed `ValueId` set.
+///
+/// ## Returns
+/// `#some(ValueId)` or `#none`.
+find_unclaimed_ranked(vids: [ValueId], rank_idx: Map(int, int), claimed: Set(int)) -> #none
+  | #some(ValueId) = loop i {
+  initial .hit: #none | #some(ValueId) = #none;
+  while i < vids.len && match hit { #none -> true, #some(_) -> false };
+  v = get_int(vids, i, -1);
+  if !claimed.contains(v) && rank_idx.contains(v) {
+    hit' = #some(v);
+  };
+}.hit;
+
+/// Picks the target `(ValueId, RegionId)` for a Tier-3 hyperplane witness on [theta].
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [theta]: Target [ThetaEntry].
+/// - [rank_idx]: Map from `ValueId` to `ddg_ranks` slot index.
+/// - [claimed]: Claimed `ValueId` set.
+///
+/// ## Returns
+/// `#some((target_value, region))` or `#none`.
+pick_theta_hyperplane_value(
+  module: ZirModule,
+  theta: ThetaEntry,
+  rank_idx: Map(int, int),
+  claimed: Set(int),
+) -> #none | #some((ValueId, RegionId)) {
+  out_hit = match find_unclaimed_ranked(theta.outputs, rank_idx, claimed) {
+    #none -> #none,
+    #some(ov) -> match module.values[ov] { #outOfBounds -> #none, vdef -> #some((ov, vdef.region)) },
+  };
+  match out_hit {
+    #some(p) -> #some(p),
+    #none -> match module.regions[theta.body] {
+      #outOfBounds -> #none,
+      reg -> if reg.kind != #thetaBody { #none } else {
+        loop ni {
+          initial .found: #none | #some((ValueId, RegionId)) = #none;
+          while ni < reg.nodes.len && match found { #none -> true, #some(_) -> false };
+          nid = get_int(reg.nodes, ni, -1);
+          found' = match module.nodes[nid] {
+            #outOfBounds -> found,
+            nd -> if tier3_is_trivial_kind(nd.kind) { found } else {
+              match zir_node_outputs(module, nid) {
+                #none -> found,
+                #some(outs) -> match find_unclaimed_ranked(outs, rank_idx, claimed) {
+                  #none -> found,
+                  #some(ov) -> match module.values[ov] {
+                    #outOfBounds -> found,
+                    vdef -> #some((ov, vdef.region)),
+                  },
+                },
+              }
+            },
+          };
+        }.found
+      },
+    },
+  }
+}
+
+/// Finds the first unclaimed ranked output of a non-trivial node inside region [rid].
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [rid]: Target `RegionId`.
+/// - [rank_idx]: Map from `ValueId` to `ddg_ranks` slot index.
+/// - [claimed]: Claimed `ValueId` set.
+///
+/// ## Returns
+/// `#some(ValueId)` or `#none`.
+find_region_stream_target(
+  module: ZirModule,
+  rid: RegionId,
+  rank_idx: Map(int, int),
+  claimed: Set(int),
+) -> #none | #some(ValueId) = match module.regions[rid] {
+  #outOfBounds -> #none,
+  reg -> loop ni {
+    initial .found: #none | #some(ValueId) = #none;
+    while ni < reg.nodes.len && match found { #none -> true, #some(_) -> false };
+    nid = get_int(reg.nodes, ni, -1);
+    found' = match module.nodes[nid] {
+      #outOfBounds -> found,
+      nd -> if tier3_is_trivial_kind(nd.kind) { found } else {
+        match zir_node_outputs(module, nid) {
+          #none -> found,
+          #some(outs) -> find_unclaimed_ranked(outs, rank_idx, claimed),
+        }
+      },
+    };
+  }.found,
+};

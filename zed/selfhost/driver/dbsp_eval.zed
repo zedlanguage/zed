@@ -1,0 +1,263 @@
+//! Kernel bridge evaluating `#prim(#dbspOp)` via pure iterative DBSP `ZSet`/stream primitives for 4-way
+//! differential parity (`R5-02/dbsp-wire`).
+//!
+//! Mirrors: crates/zed-driver/src/dbsp_eval.rs
+
+import driver.dbsp_eval_codec.{DbspFail, DbspVal, read_dbsp_val, write_dbsp_val};
+
+import kernel.error.{BuiltinAtoms};
+
+import kernel.value_types.{ValArena, ValId, val_atom, val_get};
+
+import rt.word.{word_as_int, word_int};
+
+import rt.word_atoms.{i64_max, i64_min};
+
+import rt.zset.{zbatch_from_unsorted};
+
+import rt.zset_ops.{zbatch_add, zbatch_distinct_batch, zbatch_negate, zbatch_sub};
+
+import rt.zset_types.{ZBatch, ZEntry, zbatch_empty};
+
+/// Extracts `(k, v, w)` integer triple from [v], or `#err(#dbInvalid)`.
+local as_triple(v: DbspVal) -> #ok((int, int, int)) | #err(DbspFail) = match v {
+  #dbTuple(xs) -> if xs.len == 3 {
+    e0 = xs[0] else #outOfBounds -> #dbUnit;
+    e1 = xs[1] else #outOfBounds -> #dbUnit;
+    e2 = xs[2] else #outOfBounds -> #dbUnit;
+    match (e0, e1, e2) { (#dbInt(k), #dbInt(val), #dbInt(w)) -> #ok((k, val, w)), _ -> #err(#dbInvalid) }
+  } else { #err(#dbInvalid) },
+  _ -> #err(#dbInvalid),
+};
+
+/// Decodes a sequence of `(k, v, w)` tuples into a canonical sorted `ZBatch`.
+local val_to_batch(v: DbspVal) -> #ok(ZBatch) | #err(DbspFail) {
+  seq_res: #ok([DbspVal]) | #err(DbspFail) = match v {
+    #dbTuple(xs) -> #ok(xs),
+    #dbList(xs) -> #ok(xs),
+    _ -> #err(#dbInvalid),
+  };
+  match seq_res {
+    #err(e) -> #err(e),
+    #ok(items) -> {
+      st = loop i {
+        initial .entries: [ZEntry] = [];
+        initial .err: DbspFail | #none = #none;
+        while i < items.len && match err { #none -> true, _ -> false };
+        (ne, nerr) = match items[i] {
+          #outOfBounds -> (entries, err),
+          it -> match as_triple(it) {
+            #err(e) -> (entries, e),
+            #ok((k, vl, w)) -> (entries.push(ZEntry(key: word_int(k), val: word_int(vl), weight: w)), err),
+          },
+        };
+        entries' = ne;
+        err' = nerr;
+      };
+      match st.err {
+        #none -> match zbatch_from_unsorted(st.entries) {
+          #zsetErr(#weightOverflow) -> #err(#dbOverflow),
+          #zsetErr(_) -> #err(#dbInvalid),
+          batch -> #ok(batch),
+        },
+        e -> #err(e),
+      }
+    },
+  }
+}
+
+/// Encodes a canonical `ZBatch` back into a [DbspVal] list of `(k, v, w)` triples.
+local batch_to_val(b: ZBatch) -> DbspVal {
+  items = loop i {
+    initial .out: [DbspVal] = [];
+    while i < b.entries.len;
+    out' = match b.entries[i] {
+      #outOfBounds -> out,
+      e -> {
+        k = match word_as_int(e.key) { #none -> 0, n -> n };
+        v = match word_as_int(e.val) { #none -> 0, n -> n };
+        out.push(#dbTuple([#dbInt(k), #dbInt(v), #dbInt(e.weight)]))
+      },
+    };
+  }.out;
+  #dbList(items)
+}
+
+/// Computes checked total signed weight across [b] with exact `i64` overflow checking.
+local batch_total_weight(b: ZBatch) -> #ok(int) | #err(DbspFail) {
+  st = loop i {
+    initial .acc = 0;
+    initial .ovf = false;
+    while i < b.entries.len && !ovf;
+    (na, no) = match b.entries[i] {
+      #outOfBounds -> (acc, ovf),
+      e -> {
+        s = acc + e.weight;
+        if s < i64_min() || s > i64_max() then (acc, true) else (s, false)
+      },
+    };
+    acc' = na;
+    ovf' = no;
+  };
+  if st.ovf then #err(#dbOverflow) else #ok(st.acc)
+}
+
+/// Evaluates `ZSET_NEW`, `ZSET_INSERT`, `ZSET_ADD`, `ZSET_NEGATE`, `ZSET_DISTINCT`, `ZSET_COUNT`, and
+/// temporal `STREAM_INTEGRATE`/`STREAM_DIFFERENTIATE` over pure [DbspVal]s.
+///
+/// Mirrors `zed_rt::abi_dbsp_word::eval_dbsp_value` core ZSet and temporal stream operations.
+///
+/// ## Params
+/// - [op]: DBSP opcode (`1..=19`).
+/// - [a]: First [DbspVal] operand.
+/// - [b]: Second [DbspVal] operand.
+/// - `_c`: Third [DbspVal] operand (reserved for ternary ops).
+///
+/// ## Returns
+/// `#ok(DbspVal)` or `#err(DbspFail)`.
+eval_dbsp_value(op: int, a: DbspVal, b: DbspVal, _c: DbspVal) -> #ok(DbspVal) | #err(DbspFail) = if op == 1 {
+  match val_to_batch(a) { #err(e) -> #err(e), #ok(ba) -> #ok(batch_to_val(ba)) }
+} else if op == 2 {
+  match (val_to_batch(a), as_triple(b)) {
+    (#ok(base), #ok((k, vl, w))) -> if w == 0 { #ok(batch_to_val(base)) } else {
+      delta = ZBatch(entries: [ZEntry(key: word_int(k), val: word_int(vl), weight: w)]);
+      match zbatch_add(base, delta) {
+        #zsetErr(#weightOverflow) -> #err(#dbOverflow),
+        #zsetErr(_) -> #err(#dbInvalid),
+        sum -> #ok(batch_to_val(sum)),
+      }
+    },
+    (#err(e), _) -> #err(e),
+    (_, #err(e)) -> #err(e),
+  }
+} else if op == 3 {
+  match (val_to_batch(a), val_to_batch(b)) {
+    (#ok(ba), #ok(bb)) -> match zbatch_add(ba, bb) {
+      #zsetErr(#weightOverflow) -> #err(#dbOverflow),
+      #zsetErr(_) -> #err(#dbInvalid),
+      sum -> #ok(batch_to_val(sum)),
+    },
+    (#err(e), _) -> #err(e),
+    (_, #err(e)) -> #err(e),
+  }
+} else if op == 4 {
+  match val_to_batch(a) {
+    #err(e) -> #err(e),
+    #ok(ba) -> match zbatch_negate(ba) {
+      #zsetErr(#weightOverflow) -> #err(#dbOverflow),
+      #zsetErr(_) -> #err(#dbInvalid),
+      neg -> #ok(batch_to_val(neg)),
+    },
+  }
+} else if op == 8 {
+  match val_to_batch(a) { #err(e) -> #err(e), #ok(ba) -> #ok(batch_to_val(zbatch_distinct_batch(ba))) }
+} else if op == 9 {
+  match val_to_batch(a) {
+    #err(e) -> #err(e),
+    #ok(ba) -> match batch_total_weight(ba) { #err(e) -> #err(e), #ok(w) -> #ok(#dbInt(w)) },
+  }
+} else if op == 11 { eval_stream_integrate(a) } else if op == 12 { eval_stream_differentiate(a) } else {
+  #err(#dbInvalid)
+};
+
+/// Evaluates `STREAM_INTEGRATE` (`I(delta_s)`) across a wave sequence of ZSet deltas.
+local eval_stream_integrate(waves_v: DbspVal) -> #ok(DbspVal) | #err(DbspFail) {
+  seq_res: #ok([DbspVal]) | #err(DbspFail) = match waves_v {
+    #dbTuple(xs) -> #ok(xs),
+    #dbList(xs) -> #ok(xs),
+    _ -> #err(#dbInvalid),
+  };
+  match seq_res {
+    #err(e) -> #err(e),
+    #ok(ws) -> {
+      st = loop i {
+        initial .acc = zbatch_empty();
+        initial .out: [DbspVal] = [];
+        initial .err: DbspFail | #none = #none;
+        while i < ws.len && match err { #none -> true, _ -> false };
+        (na, no, ne) = match ws[i] {
+          #outOfBounds -> (acc, out, err),
+          w -> match val_to_batch(w) {
+            #err(e) -> (acc, out, e),
+            #ok(delta) -> match zbatch_add(acc, delta) {
+              #zsetErr(#weightOverflow) -> (acc, out, #dbOverflow),
+              #zsetErr(_) -> (acc, out, #dbInvalid),
+              next_acc -> (next_acc, out.push(batch_to_val(next_acc)), err),
+            },
+          },
+        };
+        acc' = na;
+        out' = no;
+        err' = ne;
+      };
+      match st.err { #none -> #ok(#dbList(st.out)), e -> #err(e) }
+    },
+  }
+}
+
+/// Evaluates `STREAM_DIFFERENTIATE` (`D(s)`) across a wave sequence of ZSet snapshots.
+local eval_stream_differentiate(waves_v: DbspVal) -> #ok(DbspVal) | #err(DbspFail) {
+  seq_res: #ok([DbspVal]) | #err(DbspFail) = match waves_v {
+    #dbTuple(xs) -> #ok(xs),
+    #dbList(xs) -> #ok(xs),
+    _ -> #err(#dbInvalid),
+  };
+  match seq_res {
+    #err(e) -> #err(e),
+    #ok(ws) -> {
+      st = loop i {
+        initial .prev = zbatch_empty();
+        initial .out: [DbspVal] = [];
+        initial .err: DbspFail | #none = #none;
+        while i < ws.len && match err { #none -> true, _ -> false };
+        (np, no, ne) = match ws[i] {
+          #outOfBounds -> (prev, out, err),
+          w -> match val_to_batch(w) {
+            #err(e) -> (prev, out, e),
+            #ok(snap) -> match zbatch_sub(snap, prev) {
+              #zsetErr(#weightOverflow) -> (prev, out, #dbOverflow),
+              #zsetErr(_) -> (prev, out, #dbInvalid),
+              diff -> (snap, out.push(batch_to_val(diff)), err),
+            },
+          },
+        };
+        prev' = np;
+        out' = no;
+        err' = ne;
+      };
+      match st.err { #none -> #ok(#dbList(st.out)), e -> #err(e) }
+    },
+  }
+}
+
+/// Returns `true` iff [vid] in [va] is a kernel failure/tag `#atom` value.
+local val_is_atom(va: ValArena, vid: ValId) -> bool = match val_get(va, vid) { #atom(_) -> true, _ -> false };
+
+/// Evaluates one `Prim::DbspApply` call in `kernel` with exact failure-atom mapping (`dbsp_eval::apply`).
+///
+/// ## Params
+/// - [va]: Active `ValArena`.
+/// - [op]: DBSP opcode (`1..=19`).
+/// - [a]: First operand `ValId`.
+/// - [b]: Second operand `ValId`.
+/// - [c]: Third operand `ValId`.
+/// - [atoms]: Built-in kernel `BuiltinAtoms`.
+///
+/// ## Returns
+/// Pair `(updated_arena, result_val_id)`.
+apply_dbsp(va: ValArena, op: int, a: ValId, b: ValId, c: ValId, atoms: BuiltinAtoms) -> (
+  ValArena,
+  ValId,
+) = if val_is_atom(va, a) { (va, a) } else if val_is_atom(va, b) { (va, b) } else if val_is_atom(va, c) {
+  (va, c)
+} else {
+  match (read_dbsp_val(va, a), read_dbsp_val(va, b), read_dbsp_val(va, c)) {
+    (#some(av), #some(bv), #some(cv)) -> match eval_dbsp_value(op, av, bv, cv) {
+      #ok(out) -> write_dbsp_val(va, out),
+      #err(#dbInvalid) -> val_atom(va, atoms.invalid),
+      #err(#dbOverflow) -> val_atom(va, atoms.out_of_bounds),
+      #err(#dbFuelExhausted) -> val_atom(va, atoms.boundary),
+    },
+    _ -> val_atom(va, atoms.invalid),
+  }
+};

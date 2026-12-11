@@ -1,22 +1,60 @@
-//! End-to-end interleaved compilation pipeline configurations, outputs, and zero-leak checks.
+//! End-to-end interleaved compilation pipeline configurations, outputs, AOT wrappers, AD lowering hooks, and
+//! zero-leak checks.
 //!
 //! Mirrors: crates/zed-driver/src/pipeline.rs (`R1-09` `pipeline`) in pure `DotAssign` Zed (`PortCaps = []`).
 
 import diag.bag.{DiagBag, diag_bag_error_count, diag_bag_has_errors};
 
+import driver.ad_lower.{lower_staged_ad_modules};
+
+import driver.manifest_caps.{MainLimits, main_limits_unbounded, main_limits_with_stack_depth};
+
 import driver.middle_end.{CompileConfig, MiddleEndReport};
 
+import driver.pipeline_aot.{
+  AotObject,
+  BuildConfig,
+  BuildOutput,
+  aot_build_config_new,
+  build_aot_raw,
+  emit_aot_object_raw,
+  link_aot_object,
+};
+
 import driver.s2_core.types.{
-  AotOutputMode,
   DriverError,
   OptLevel,
   OptStats,
   PortCaps,
+  SyntaxMode,
   default_stack_limit,
+  opt_stats_zero,
   port_caps_deny_all,
 };
 
+import intern.interner.{StringInterner};
+
 import span.types.{FileId};
+
+import zir.ir.{ZirModule};
+
+/// Optional taint-tracking policy passed to [compile_source_with_mode_and_taint_plan].
+///
+/// ## Fields
+/// - [enforce_untrusted]: Rejects unsanitized `#untrusted` flows into sensitive sinks.
+/// - [enforce_secret]: Rejects `#secret` leakage across public/wire boundaries.
+/// - [extra_sanitizers]: Additional recognized sanitizer function names.
+struct TaintConfig { enforce_untrusted: bool, enforce_secret: bool, extra_sanitizers: [Utf8String] }
+
+/// Returns the default fail-closed [TaintConfig].
+///
+/// ## Returns
+/// Strict default [TaintConfig].
+taint_config_default() -> TaintConfig = TaintConfig(
+  enforce_untrusted: true,
+  enforce_secret: true,
+  extra_sanitizers: [],
+);
 
 /// Result of canonical source formatting via `format_source` (`zed_driver::FormatOutput`).
 ///
@@ -29,13 +67,15 @@ struct FormatOutput { formatted: Utf8String, changed: bool }
 ///
 /// ## Fields
 /// - [stack_limit]: Maximum call-frame recursion depth before returning `#stackOverflow`.
-/// - [port_caps]: Capability grants attached to runtime port hosts.
-/// - [opt_level]: Backend optimization level.
+/// - [port_caps]: Capability grants (`PortCaps`) attached to runtime port hosts.
+/// - [main_limits]: Deterministic resource limits (`MainLimits`) enforced during execution.
+/// - [opt_level]: Backend optimization level (`OptLevel`).
 /// - [enable_proof_opts]: Enables proof-driven lowering optimizations.
 /// - [use_residual]: Executes `ResidualZir` when `true` or `PreSpecZir` when `false`.
 struct RunConfig {
   stack_limit: int,
   port_caps: PortCaps,
+  main_limits: MainLimits,
   opt_level: OptLevel,
   enable_proof_opts: bool,
   use_residual: bool,
@@ -48,98 +88,85 @@ struct RunConfig {
 run_config_default() -> RunConfig = RunConfig(
   stack_limit: default_stack_limit(),
   port_caps: port_caps_deny_all(),
+  main_limits: main_limits_unbounded(),
   opt_level: #optFast,
   enable_proof_opts: true,
   use_residual: true,
 );
+
+/// Computes effective `MainLimits` for [config], falling back to `config.stack_limit` when
+/// `config.main_limits.max_stack_depth` is `#none`.
+///
+/// ## Params
+/// - [config]: Active [RunConfig].
+///
+/// ## Returns
+/// Effective `MainLimits` with explicit `max_stack_depth`.
+effective_run_main_limits(config: RunConfig) -> MainLimits {
+  depth = match config.main_limits.max_stack_depth { #none -> config.stack_limit, d -> d };
+  main_limits_with_stack_depth(config.main_limits, depth)
+}
 
 /// Output produced by executing a compiled module natively via JIT (`zed_driver::RunOutput`).
 ///
 /// ## Fields
 /// - [canonical]: Canonical wire string matching AOT `PrintResult` output.
 /// - [surface]: Human-readable surface formatting of the returned value.
-/// - [opt_stats]: Proof-driven optimization counters collected during JIT lowering.
+/// - [opt_stats]: Proof-driven optimization counters (`OptStats`) collected during JIT lowering.
 /// - [live_objects]: Live heap objects after releasing the returned value (guaranteed `0`).
 struct RunOutput { canonical: Utf8String, surface: Utf8String, opt_stats: OptStats, live_objects: int }
 
 /// Output produced by deterministic offline replay (`zed_driver::ReplayOutput`).
 ///
 /// ## Fields
-/// - [run]: Executed JIT output.
+/// - [run]: Executed JIT [RunOutput].
 /// - [stdout]: Verified `stdout` bytes reproduced during replay.
 /// - [stderr]: Verified `stderr` bytes reproduced during replay.
 /// - [events_verified]: Number of recorded port events verified.
 struct ReplayOutput { run: RunOutput, stdout: [int], stderr: [int], events_verified: int }
 
-/// Configuration for standalone native ELF AOT builds (`zed_driver::BuildConfig`).
+/// Finishes deterministic replay by translating a verdict error into `#err(#errPort(...))`
+/// (`replay_host::finish_replay`).
 ///
-/// ## Fields
-/// - [output_path]: Destination executable path.
-/// - [strip]: Strips symbol and debug sections for minimal `< 1 MB` binaries.
-/// - [emit_dwarf]: Emits DWARF5 line-program debug sections into the intermediate object.
-/// - [opt_level]: Backend optimization level.
-/// - [enable_proof_opts]: Enables proof-driven lowering optimizations.
-/// - [stack_limit]: Maximum runtime recursion depth baked into `zed_aot_run`.
-/// - [port_caps]: Runtime port capabilities baked into the executable.
-/// - [output_mode]: Output/exit-code protocol for the generated C `main` shim.
-/// - [comp_dir]: DWARF5 compilation directory.
-struct BuildConfig {
-  output_path: Utf8String,
-  strip: bool,
-  emit_dwarf: bool,
-  opt_level: OptLevel,
-  enable_proof_opts: bool,
-  stack_limit: int,
-  port_caps: PortCaps,
-  output_mode: AotOutputMode,
-  comp_dir: Utf8String,
-}
+/// ## Params
+/// - [run]: Executed [RunOutput].
+/// - [verdict_err]: Optional replay divergence message.
+/// - [stdout]: Verified `stdout` bytes.
+/// - [stderr]: Verified `stderr` bytes.
+/// - [events_consumed]: Count of verified replay events.
+///
+/// ## Returns
+/// `#ok(ReplayOutput)` or `#err(DriverError)`.
+finish_replay_verdict(
+  run: RunOutput,
+  verdict_err: Utf8String | #none,
+  stdout: [int],
+  stderr: [int],
+  events_consumed: int,
+) -> #ok(ReplayOutput) | #err(DriverError) = match verdict_err {
+  #none -> #ok(ReplayOutput(run:, stdout:, stderr:, events_verified: events_consumed)),
+  err_msg -> #err(#errPort(err_msg)),
+};
 
-/// Creates a default stripped [BuildConfig] targeting [output_path].
+/// Creates a default stripped `BuildConfig` targeting [output_path] (delegates to `pipeline_aot`).
 ///
 /// ## Params
 /// - [output_path]: Destination binary path string.
 ///
 /// ## Returns
-/// Default stripped [BuildConfig].
-build_config_new(output_path: Utf8String) -> BuildConfig = BuildConfig(
-  output_path:,
-  strip: true,
-  emit_dwarf: true,
-  opt_level: #optSpeed,
-  enable_proof_opts: true,
-  stack_limit: default_stack_limit(),
-  port_caps: port_caps_deny_all(),
-  output_mode: #aotPrintResult,
-  comp_dir: ".",
-);
-
-/// Metadata produced by `build_aot` (`zed_driver::BuildOutput`).
-///
-/// ## Fields
-/// - [binary_path]: Linked executable path.
-/// - [size_bytes]: Linked binary byte size on disk.
-/// - [stripped]: Whether binary was stripped.
-/// - [object_bytes]: Size of the intermediate relocatable `.o` object.
-/// - [opt_stats]: Proof-driven optimization counters collected during AOT lowering.
-struct BuildOutput {
-  binary_path: Utf8String,
-  size_bytes: int,
-  stripped: bool,
-  object_bytes: int,
-  opt_stats: OptStats,
-}
+/// Default stripped `BuildConfig`.
+build_config_new(output_path: Utf8String) -> BuildConfig = aot_build_config_new(output_path);
 
 /// Summary of one compiled unit (`CompiledUnitSummary`) mirroring `zed_driver::CompiledUnit` metadata.
 ///
 /// ## Fields
-/// - [file_id]: Primary source file handle.
-/// - [diagnostics]: Sorted, deduplicated diagnostics across frontend and staging passes.
+/// - [file_id]: Primary source file handle (`FileId`).
+/// - [diagnostics]: Sorted, deduplicated diagnostics (`DiagBag`) across frontend and staging passes.
 /// - [prelude_used]: `true` when embedded prelude declarations were linked.
 /// - [has_pre_spec]: `true` when `PreSpecZir` elaborated cleanly.
 /// - [has_residual]: `true` when `ResidualZir` staged cleanly.
 /// - [max_check_executions]: Scheduler zero-duplication metric (`<= 1`).
-/// - [middle_end]: Optional [MiddleEndReport].
+/// - [middle_end]: Optional `MiddleEndReport`.
 struct CompiledUnitSummary {
   file_id: FileId,
   diagnostics: DiagBag,
@@ -149,6 +176,70 @@ struct CompiledUnitSummary {
   max_check_executions: int,
   middle_end: MiddleEndReport | #none,
 }
+
+/// Compilation plan summary produced for `compile_source_with_mode_and_taint`.
+///
+/// ## Fields
+/// - [file_name]: Logical source filename.
+/// - [mode]: Active `SyntaxMode`.
+/// - [use_prelude]: Whether embedded prelude linking is enabled.
+/// - [custom_taint]: `true` iff a custom [TaintConfig] override was supplied.
+struct CompileSourcePlan { file_name: Utf8String, mode: SyntaxMode, use_prelude: bool, custom_taint: bool }
+
+/// Plans `compile_source_with_mode_and_taint` over [file_name], [config], [mode], and [taint_cfg].
+///
+/// ## Params
+/// - [file_name]: Source filename.
+/// - [config]: Compilation `CompileConfig`.
+/// - [mode]: Surface `SyntaxMode`.
+/// - [taint_cfg]: Optional [TaintConfig].
+///
+/// ## Returns
+/// Deterministic [CompileSourcePlan].
+compile_source_with_mode_and_taint_plan(
+  file_name: Utf8String,
+  config: CompileConfig,
+  mode: SyntaxMode,
+  taint_cfg: TaintConfig | #none,
+) -> CompileSourcePlan = CompileSourcePlan(
+  file_name:,
+  mode:,
+  use_prelude: config.use_prelude,
+  custom_taint: match taint_cfg { #none -> false, _ -> true },
+);
+
+/// Runs `ad_lower.lower_staged_ad_modules` after frontend diagnostics pass (`compile_prepared_source`).
+///
+/// ## Params
+/// - [unit]: Compiled unit summary checked for errors.
+/// - [pre_spec]: Optional pre-specialization `ZirModule`.
+/// - [residual]: Optional post-specialization residual `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+///
+/// ## Returns
+/// `#ok((pre_spec, residual))` lowered modules or `#err(DriverError)`.
+pipeline_lower_staged_ad(
+  unit: CompiledUnitSummary,
+  pre_spec: ZirModule | #none,
+  residual: ZirModule | #none,
+  interner: StringInterner,
+) -> #ok((ZirModule | #none, ZirModule | #none)) | #err(DriverError) = if diag_bag_has_errors(
+  unit.diagnostics,
+) { #ok((pre_spec, residual)) } else {
+  match pre_spec {
+    #none -> #ok((#none, residual)),
+    em -> {
+      res_opt: #none | #some(ZirModule) = match residual { #none -> #none, rm -> #some(rm) };
+      match lower_staged_ad_modules(em, res_opt, interner) {
+        #err(e) -> #err(e),
+        #ok(out) -> {
+          res2: ZirModule | #none = match out.residual_module { #none -> #none, #some(r) -> r };
+          #ok((out.elab_module, res2))
+        },
+      }
+    },
+  }
+};
 
 /// Verifies `live_objects == 0`, returning `#err(#errHeapLeak(live_objects))` on Perceus RC leak.
 ///
@@ -176,10 +267,46 @@ select_unit_zir_tier(unit: CompiledUnitSummary, use_residual: bool) -> #ok(#resi
   if unit.has_residual then #ok(#residual) else #err(#errMissingEntry)
 } else if unit.has_pre_spec { #ok(#preSpec) } else { #err(#errMissingEntry) };
 
-/// Returns the active [CompileConfig] prelude/middle-end plan for [cfg].
+/// Emits a relocatable `AotObject` for [unit] and [config], delegating to `pipeline_aot`.
+pipeline_emit_aot_object(unit: CompiledUnitSummary, obj_bytes: [int], config: BuildConfig) -> #ok(AotObject)
+  | #err(DriverError) = emit_aot_object_raw(
+  diag_bag_has_errors(unit.diagnostics),
+  diag_bag_error_count(unit.diagnostics),
+  unit.has_residual,
+  obj_bytes,
+  opt_stats_zero(),
+  config,
+);
+
+/// Links [obj] and verifies standalone ELF hygiene, delegating to `pipeline_aot.link_aot_object`.
+pipeline_link_aot_object(
+  obj: AotObject,
+  linked_bytes: [int],
+  archive_cache_hit: bool,
+  config: BuildConfig,
+) -> #ok(BuildOutput) | #err(DriverError) = link_aot_object(obj, linked_bytes, archive_cache_hit, config);
+
+/// End-to-end pure AOT build delegating to `pipeline_aot.build_aot_raw`.
+pipeline_build_aot(
+  unit: CompiledUnitSummary,
+  obj_bytes: [int],
+  linked_bytes: [int],
+  archive_cache_hit: bool,
+  config: BuildConfig,
+) -> #ok(BuildOutput) | #err(DriverError) = build_aot_raw(
+  diag_bag_has_errors(unit.diagnostics),
+  diag_bag_error_count(unit.diagnostics),
+  unit.has_residual,
+  obj_bytes,
+  linked_bytes,
+  archive_cache_hit,
+  config,
+);
+
+/// Returns the active `CompileConfig` prelude/middle-end plan for [cfg].
 ///
 /// ## Params
-/// - [cfg]: Compilation configuration.
+/// - [cfg]: Compilation configuration (`CompileConfig`).
 ///
 /// ## Returns
 /// `true` iff embedded prelude linking is enabled.

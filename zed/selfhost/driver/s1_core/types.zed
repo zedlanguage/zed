@@ -117,7 +117,7 @@ struct FormatOutput { formatted: Utf8String, changed: bool }
 /// ## Fields
 /// - [linked_start]: Inclusive byte start in linked source.
 /// - [linked_end]: Exclusive byte end in linked source.
-/// - [orig_file]: Original source [FileId].
+/// - [orig_file]: Original source `FileId`.
 /// - [orig_start]: Inclusive byte start in original source.
 /// - [orig_end]: Exclusive byte end in original source.
 struct LinkedSpanEntry {
@@ -134,14 +134,14 @@ struct LinkedSpanEntry {
 /// - [entries]: Non-overlapping entries sorted by `linked_start`.
 struct LinkedSpanMap { entries: [LinkedSpanEntry] }
 
-/// Maps a linked [Span] back to its original `(file, start, end)` span via `O(log n)` binary search.
+/// Maps a linked `Span` back to its original `(file, start, end)` span via `O(log n)` binary search.
 ///
 /// ## Params
 /// - [lmap]: Sorted [LinkedSpanMap].
 /// - [sp]: Span inside the linked workspace source.
 ///
 /// ## Returns
-/// Remapped original [Span], or `#none` when outside every user entry.
+/// Remapped original `Span`, or `#none` when outside every user entry.
 linked_span_remap(lmap: LinkedSpanMap, sp: Span) -> Span | #none {
   n = lmap.entries.len;
   if n == 0 || sp.file.raw == 4294967295 { #none } else {
@@ -184,7 +184,7 @@ linked_span_remap(lmap: LinkedSpanMap, sp: Span) -> Span | #none {
 /// - [sp]: Span inside linked source.
 ///
 /// ## Returns
-/// Original [Span] or synthetic sentinel.
+/// Original `Span` or synthetic sentinel.
 linked_span_map_or_synth(lmap: LinkedSpanMap, sp: Span) -> Span = match linked_span_remap(lmap, sp) {
   #none -> span_synthetic(),
   mapped -> mapped,
@@ -194,7 +194,7 @@ linked_span_map_or_synth(lmap: LinkedSpanMap, sp: Span) -> Span = match linked_s
 ///
 /// ## Fields
 /// - [has_report]: `true` when termination verification report succeeded.
-/// - [cert]: Optional verified [TerminationCert].
+/// - [cert]: Optional verified `TerminationCert`.
 struct RecEffectScc { has_report: bool, cert: #none | #some(TerminationCert) }
 
 /// Recursive call-graph SCC effects table passed into `ddg_emit`.
@@ -237,7 +237,7 @@ struct FactConeTopology { nodes: [FactConeNode], edges: [FactConeEdge] }
 ///
 /// ## Fields
 /// - [unit_id]: Stable canonical unit identifier.
-/// - [file_id]: Source [FileId].
+/// - [file_id]: Source `FileId`.
 /// - [name]: Logical unit name.
 /// - [source]: UTF-8 Zed source text.
 struct UnitSource { unit_id: int, file_id: FileId, name: Utf8String, source: Utf8String }

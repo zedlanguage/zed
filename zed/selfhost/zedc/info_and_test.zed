@@ -1,20 +1,15 @@
-//! Compiler metadata (`zedc info`) and extended test/mutation reporting (`zedc test`).
+//! Compiler metadata (`zedc info`) and extended test, mutation, benchmark, and hardening dispatch
+//! (`zedc test`).
 //!
 //! Mirrors: crates/zedc/src/info_and_test.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
 import diag.text_util.{diag_int_dec};
 
-import intern.interner.{interner_new};
-
-import span.types.{file_id_new};
-
-import syntax.ast.{arena_expr, arena_expr_count, arena_expr_span};
-
 import syntax.ast.expr_ops.{BinOp};
 
-import syntax.parser.{parse_module};
-
 import zedc.abi_and_proof.artifact.{default_proof_path};
+
+import zedc.bench_cmd.{BenchArgs, TestBenchOptions, bench_args_from_test};
 
 import zedc.commands.{zedc_version};
 
@@ -30,22 +25,28 @@ import zedc.core.json_writer.{
   jw_new,
 };
 
-import zedc.core.text.{str_find, str_join, str_replace_range, str_slice_bytes_safe};
+import zedc.core.text.{str_join};
 
-import zedc.info_and_test.runner.{TestSuiteReport};
+import zedc.info_and_test.hardening.{HardeningOptions, hardening_any_enabled};
 
-/// CLI arguments for `zedc info`.
-///
-/// Mirrors `InfoArgs`.
+import zedc.info_and_test.runner.{
+  MutationSite,
+  TestSuiteReport,
+  collect_mutation_sites_with_mode,
+  runner_apply_mutation_site,
+  runner_mutation_pair,
+};
+
+import zedc.info_and_test.verdict.{MutantSummary, mutant_summary_default};
+
+/// CLI arguments for `zedc info` (`InfoArgs`).
 ///
 /// ## Fields
 /// - [path]: Optional directory or `.zed` file to probe.
 /// - [json]: Emit `zedc.info.v1` JSON instead of plain text.
 struct InfoArgs { path: Utf8String | #none, json: bool }
 
-/// CLI arguments for `zedc test`.
-///
-/// Mirrors `TestArgs`.
+/// CLI arguments for `zedc test` (`TestArgs`).
 ///
 /// ## Fields
 /// - [file]: Path to the `.zed` source file.
@@ -67,18 +68,7 @@ struct TestArgs {
   dot_assign: bool,
 }
 
-/// Single boundary mutation site extracted from binary expressions (`H1`, `H7`, `H10`).
-///
-/// Mirrors `MutationSite`.
-///
-/// ## Fields
-/// - [rule]: Mutation rule ID (`"H1"`, `"H7"`, or `"H10"`).
-/// - [start]: Inclusive byte start offset of the operator token.
-/// - [end]: Exclusive byte end offset of the operator token.
-/// - [replacement]: Replacement operator text.
-struct MutationSite { rule: Utf8String, start: int, end: int, replacement: Utf8String }
-
-/// Aggregate counts for a `zedc test --mutate` run.
+/// Summary counts for a `zedc test --mutate` run (legacy caller shape preserved alongside [MutantSummary]).
 ///
 /// ## Fields
 /// - [total]: Total candidate mutation sites.
@@ -87,6 +77,70 @@ struct MutationSite { rule: Utf8String, start: int, end: int, replacement: Utf8S
 /// - [skipped]: Mutants that failed compilation/checking.
 /// - [surviving]: Details of surviving [MutationSite] entries.
 struct MutationSummary { total: int, killed: int, survived: int, skipped: int, surviving: [MutationSite] }
+
+/// High-level dispatch decision for `test_with_all_options`.
+///
+/// ## Variants
+/// - `#dispatchHardening(HardeningOptions)`: Run `--distrust` / `--hostile` / `--fault-all` probes.
+/// - `#dispatchReplayOnly(Utf8String)`: Replay `zed.proof` at resolved proof path.
+/// - `#dispatchMutate`: Run test suite followed by cached boundary mutation report.
+/// - `#dispatchTestAndBench(BenchArgs)`: Run test suite followed by `zedc bench` with derived [BenchArgs].
+/// - `#dispatchTestOnly`: Run test suite only.
+type TestDispatchKind = #dispatchHardening(HardeningOptions)
+  | #dispatchReplayOnly(Utf8String)
+  | #dispatchMutate
+  | #dispatchTestAndBench(BenchArgs)
+  | #dispatchTestOnly;
+
+/// Resolves `test_with_all_options` priority (`hardening > replay_only > mutate > bench > test`).
+///
+/// Mirrors `test_with_all_options` and `test_with_bench_options` priority 1-to-1.
+///
+/// ## Params
+/// - [args]: Parsed [TestArgs].
+/// - [bench]: Parsed [TestBenchOptions].
+/// - [hardening]: Parsed [HardeningOptions].
+///
+/// ## Returns
+/// Selected [TestDispatchKind].
+test_with_all_options_dispatch(
+  args: TestArgs,
+  bench: TestBenchOptions,
+  hardening: HardeningOptions,
+) -> TestDispatchKind {
+  if hardening_any_enabled(hardening) { #dispatchHardening(hardening) } else if args.replay_only {
+    #dispatchReplayOnly(default_proof_path(args.file))
+  } else if args.mutate { #dispatchMutate } else if bench.bench {
+    #dispatchTestAndBench(
+      bench_args_from_test(
+        args.file,
+        bench,
+        args.stack_limit,
+        args.only,
+        args.skip,
+        args.json,
+        args.dot_assign,
+      ),
+    )
+  } else { #dispatchTestOnly }
+}
+
+/// Combines passing `zedc test` output and passing `zedc bench` output (`zedc.test_bench.v1` JSON or plain).
+///
+/// Mirrors `test_with_bench_options` combined rendering byte-for-byte.
+///
+/// ## Params
+/// - [test_out]: Rendered test report string.
+/// - [bench_out]: Rendered benchmark report string.
+/// - [json]: Emit `zedc.test_bench.v1` wrapper JSON when `true`.
+///
+/// ## Returns
+/// Combined output string.
+combine_test_and_bench_output(test_out: Utf8String, bench_out: Utf8String, json: bool) -> Utf8String {
+  if json {
+    "{\"schema\":\"zedc.test_bench.v1\",\"test\":" ++ test_out ++ ",\"bench\":" ++ bench_out ++ "}"
+  } else { test_out ++ "\n" ++ bench_out }
+}
 
 /// Returns the canonical target triple string for `(arch, os)`.
 ///
@@ -211,99 +265,16 @@ render_test_report(report: TestSuiteReport, json: bool, hits: int) -> #ok(Utf8St
   if report.failed > 0 then #err(text) else #ok(text)
 }
 
-/// Maps a binary operator [op] to its `(rule_id, token, replacement)` mutation descriptor.
-///
-/// Mirrors `mutation_pair` (`H1`, `H7`, `H10`).
+/// Maps a binary AST operator [op] to its `(rule_id, token, replacement)` mutation descriptor.
 ///
 /// ## Params
 /// - [op]: Binary AST operator.
 ///
 /// ## Returns
 /// `(rule, token, replacement)` triple, or `#none`.
-mutation_pair(op: BinOp) -> (Utf8String, Utf8String, Utf8String) | #none = match op {
-  #lt -> ("H1", "<", "<="),
-  #le -> ("H1", "<=", "<"),
-  #gt -> ("H1", ">", ">="),
-  #ge -> ("H1", ">=", ">"),
-  #eq -> ("H1", "==", "!="),
-  #ne -> ("H1", "!=", "=="),
-  #and -> ("H7", "&&", "||"),
-  #or -> ("H7", "||", "&&"),
-  #add -> ("H10", "+", "-"),
-  #sub -> ("H10", "-", "+"),
-  _ -> #none,
-};
+mutation_pair(op: BinOp) -> (Utf8String, Utf8String, Utf8String) | #none = runner_mutation_pair(op);
 
-/// Compares two [MutationSite] values by ascending `(start, end)` byte offset.
-local mutation_site_cmp(a: MutationSite, b: MutationSite) -> int {
-  if a.start < b.start { -1 } else if a.start > b.start { 1 } else if a.end < b.end { -1 } else if a.end
-    > b.end { 1 } else { 0 }
-}
-
-/// Sorts [sites] by `(start, end)` and removes adjacent duplicate spans in `O(n log n)` time.
-local sort_dedup_mutation_sites(sites: [MutationSite]) -> [MutationSite] {
-  n = sites.len;
-  if n <= 1 { sites } else {
-    def = MutationSite(rule: "", start: 0, end: 0, replacement: "");
-    sorted = loop {
-      initial .cur = sites;
-      initial width = 1;
-      while width < n;
-      nxt = loop {
-        initial start = 0;
-        initial .out: [MutationSite] = [];
-        while start < n;
-        mid = min(start + width, n);
-        end = min(start + width * 2, n);
-        merged = loop {
-          initial i = start;
-          initial j = mid;
-          initial .acc = out;
-          while i < mid || j < end;
-          if i >= mid {
-            acc' = acc.push(cur[j] else #outOfBounds -> def);
-            j' = j + 1;
-          } else if j >= end {
-            acc' = acc.push(cur[i] else #outOfBounds -> def);
-            i' = i + 1;
-          } else {
-            ai = cur[i] else #outOfBounds -> def;
-            bj = cur[j] else #outOfBounds -> def;
-            if mutation_site_cmp(ai, bj) > 0 {
-              acc' = acc.push(bj);
-              j' = j + 1;
-            } else {
-              acc' = acc.push(ai);
-              i' = i + 1;
-            };
-          };
-        }.acc;
-        out' = merged;
-        start' = end;
-      }.out;
-      cur' = nxt;
-      width' = width * 2;
-    }.cur;
-    loop i {
-      initial .out: [MutationSite] = [];
-      initial has_prev = false;
-      initial prev_s = -1;
-      initial prev_e = -1;
-      while i < sorted.len;
-      s = sorted[i] else #outOfBounds -> def;
-      if !has_prev || s.start != prev_s || s.end != prev_e {
-        out' = out.push(s);
-        has_prev' = true;
-        prev_s' = s.start;
-        prev_e' = s.end;
-      };
-    }.out
-  }
-}
-
-/// Parses [source] and collects all sorted, deduplicated binary boundary [MutationSite] locations.
-///
-/// Mirrors `collect_mutation_sites` 1-to-1.
+/// Parses [source] in `#legacy` mode and collects all sorted, deduplicated boundary [MutationSite] spans.
 ///
 /// ## Params
 /// - [source]: Canonical `.zed` source text.
@@ -311,58 +282,22 @@ local sort_dedup_mutation_sites(sites: [MutationSite]) -> [MutationSite] {
 /// ## Returns
 /// Sorted, deduplicated array of [MutationSite] entries.
 collect_mutation_sites(source: Utf8String) -> [MutationSite] {
-  (_it, parsed) = parse_module(file_id_new(0), source, interner_new());
-  total = arena_expr_count(parsed.arena);
-  raw = loop eid {
-    initial .acc: [MutationSite] = [];
-    while eid < total;
-    acc' = match arena_expr(parsed.arena, eid) {
-      #binary(b) -> match arena_expr_span(parsed.arena, b.lhs) {
-        #none -> acc,
-        lsp -> match arena_expr_span(parsed.arena, b.rhs) {
-          #none -> acc,
-          rsp -> {
-            lo = lsp.end.raw;
-            hi = rsp.start.raw;
-            if lo < hi && hi <= source.byte_len {
-              match mutation_pair(b.op) {
-                #none -> acc,
-                triple -> {
-                  (rule, tok, repl) = triple;
-                  gap = str_slice_bytes_safe(source, lo, hi);
-                  rel = str_find(gap, tok);
-                  if rel >= 0 {
-                    s_off = lo + rel;
-                    site = MutationSite(rule:, start: s_off, end: s_off + tok.byte_len, replacement: repl);
-                    acc.push(site)
-                  } else { acc }
-                },
-              }
-            } else { acc }
-          },
-        },
-      },
-      _ -> acc,
-    };
-  }.acc;
-  sort_dedup_mutation_sites(raw)
+  collect_mutation_sites_with_mode(source, #legacy)
 }
 
 /// Applies one [MutationSite] splice onto [source].
 ///
 /// ## Params
 /// - [source]: Original source text.
-/// - [site]: Target mutation site.
+/// - [site]: Target [MutationSite].
 ///
 /// ## Returns
 /// Mutated source string.
 apply_mutation_site(source: Utf8String, site: MutationSite) -> Utf8String {
-  str_replace_range(source, site.start, site.end, site.replacement)
+  runner_apply_mutation_site(source, site)
 }
 
 /// Renders a [MutationSummary] in `zedc.mutate.v1` JSON or plain-text format.
-///
-/// Mirrors `run_mutation_report` formatting byte-for-byte.
 ///
 /// ## Params
 /// - [sum]: Mutation test summary.
@@ -392,12 +327,72 @@ render_mutation_report(sum: MutationSummary, json: bool) -> Utf8String {
       acc' = match sum.surviving[i] {
         #outOfBounds -> acc,
         s -> {
-          off_s = diag_int_dec(s.start);
-          line = "  SURVIVED [" ++ s.rule ++ "] byte " ++ off_s ++ " -> `" ++ s.replacement ++ "`";
+          line = "  SURVIVED ["
+            ++ s.rule
+            ++ "] byte "
+            ++ diag_int_dec(s.start)
+            ++ " -> `"
+            ++ s.replacement
+            ++ "`";
           acc.push(line)
         },
       };
     }.acc;
     str_join(lines, "\n")
+  }
+}
+
+/// Renders cached mutation testing results, failing closed to [render_test_report] if baseline failed.
+///
+/// Mirrors `info_and_test::render_mutation_report` byte-for-byte.
+///
+/// ## Params
+/// - [baseline]: Baseline [TestSuiteReport].
+/// - [summary]: Optional [MutantSummary] produced by `run_cached_mutations_pure`.
+/// - [hits]: Baseline cache hit count.
+/// - [json]: Emit `zedc.mutate.v1` JSON when `true`.
+///
+/// ## Returns
+/// `#ok(rendered)` or `#err(baseline_failure_report)`.
+render_mutant_summary_report(
+  baseline: TestSuiteReport,
+  summary: MutantSummary | #none,
+  hits: int,
+  json: bool,
+) -> #ok(Utf8String) | #err(Utf8String) {
+  if baseline.failed > 0 { render_test_report(baseline, json, hits) } else {
+    s = match summary { #none -> mutant_summary_default(), x -> x };
+    if json {
+      w0 = jw_field_int(jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.mutate.v1"), "total", s.total);
+      w0a = jw_field_int(jw_field_int(w0, "killed", s.killed), "survived", s.survived);
+      #ok(jw_finish(jw_end_obj(jw_field_int(w0a, "skipped", s.skipped))))
+    } else {
+      hdr = "mutation summary: "
+        ++ diag_int_dec(s.total)
+        ++ " total, "
+        ++ diag_int_dec(s.killed)
+        ++ " killed, "
+        ++ diag_int_dec(s.survived)
+        ++ " survived, "
+        ++ diag_int_dec(s.skipped)
+        ++ " skipped";
+      lines = loop i {
+        initial .acc: [Utf8String] = [hdr];
+        while i < s.surviving_sites.len;
+        acc' = match s.surviving_sites[i] {
+          #outOfBounds -> acc,
+          st -> acc.push(
+            "  SURVIVED ["
+              ++ st.rule
+              ++ "] byte "
+              ++ diag_int_dec(st.offset)
+              ++ " -> `"
+              ++ st.replacement
+              ++ "`",
+          ),
+        };
+      }.acc;
+      #ok(str_join(lines, "\n"))
+    }
   }
 }

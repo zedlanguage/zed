@@ -8,6 +8,8 @@ import zedc.abi_and_proof.{AbiArgs, ProofArgs};
 
 import zedc.agent_commands.{DevArgs, EditArgs, QueryArgs, SkillsArgs, ViewArgs};
 
+import zedc.agent_review_cmd.{CheckExeArgs, ContextArgs, SkillArgs, SpecArgs};
+
 import zedc.commands.{CliDiagFormat, CliOptLevel, CliOutputMode};
 
 import zedc.cover_and_ports.{CoverArgs, PortsArgs};
@@ -22,6 +24,8 @@ import zedc.info_and_test.{InfoArgs, TestArgs};
 
 import zedc.inspect_commands.{ExplainArgs, InspectArgs, MemArgs, SizeArgs, TargetsArgs};
 
+import zedc.live_debug_commands.{LiveDebugArgs};
+
 import zedc.lsp_commands.{LspArgs};
 
 import zedc.merge_driver.{MergeDriverArgs};
@@ -30,7 +34,7 @@ import zedc.protocol_commands.{KernelArgs, McpArgs};
 
 import zedc.rewrite_commands.{RewriteArgs};
 
-/// Closed 29-variant tag for `O(1)` zero-allocation `zedc` subcommand lookup.
+/// Closed 35-variant tag for `O(1)` zero-allocation `zedc` subcommand lookup.
 type SubcommandKind = #cmdRun
   | #cmdBuild
   | #cmdCheck
@@ -60,6 +64,12 @@ type SubcommandKind = #cmdRun
   | #cmdPorts
   | #cmdKernel
   | #cmdInfo
+  | #cmdLiveDebug
+  | #cmdSkill
+  | #cmdSpec
+  | #cmdContext
+  | #cmdCheckExe
+  | #cmdBench
   | #cmdRepl;
 
 /// Payload of `Command::Run`.
@@ -153,6 +163,7 @@ struct BuildCliArgs {
 /// - [remarks]: Optional remarks filter.
 /// - [deny_warnings]: Fail on compiler warnings.
 /// - [dot_assign]: Parse using `#dotAssign`.
+/// - [incremental]: Verify workspace units via `DirtyConeEngine` incremental session.
 struct CheckCliArgs {
   file: Utf8String,
   format: CliDiagFormat,
@@ -164,6 +175,7 @@ struct CheckCliArgs {
   remarks: Utf8String | #none,
   deny_warnings: bool,
   dot_assign: bool,
+  incremental: bool = false,
 }
 
 /// Payload of `Command::Pin`.
@@ -187,9 +199,10 @@ struct FmtCliArgs { file: Utf8String, check: bool }
 /// - [file]: Entry `.zed` file.
 /// - [log]: Path to recorded `ZEDRLOG2` log.
 /// - [stack_limit]: Maximum recursion depth.
-struct ReplayCliArgs { file: Utf8String, log: Utf8String, stack_limit: int }
+/// - [dot_assign]: Parse using `#dotAssign`.
+struct ReplayCliArgs { file: Utf8String, log: Utf8String, stack_limit: int, dot_assign: bool = false }
 
-/// Extended analysis, docs, diff, ABI, proof, merge, protocol, and info subcommands.
+/// Extended analysis, docs, diff, ABI, proof, merge, protocol, review, and info subcommands.
 ///
 /// Mirrors `ToolingCommand`.
 type ToolingCommand = #toolDoc(DocArgs)
@@ -202,7 +215,12 @@ type ToolingCommand = #toolDoc(DocArgs)
   | #toolCover(CoverArgs)
   | #toolPorts(PortsArgs)
   | #toolKernel(KernelArgs)
-  | #toolInfo(InfoArgs);
+  | #toolInfo(InfoArgs)
+  | #toolLiveDebug(LiveDebugArgs)
+  | #toolSkill(SkillArgs)
+  | #toolSpec(SpecArgs)
+  | #toolContext(ContextArgs)
+  | #toolCheckExe(CheckExeArgs);
 
 /// Top-level `zedc` subcommand union.
 ///
@@ -239,7 +257,7 @@ type Command = #run(RunCliArgs)
 /// - [command]: Selected [Command].
 struct Cli { target: Utf8String | #none, device: DeviceArgs, wasi: bool, standalone: bool, command: Command }
 
-/// Converts a `--dot-assign` boolean flag into [SyntaxMode].
+/// Converts a `--dot-assign` boolean flag into `SyntaxMode`.
 ///
 /// Mirrors `syntax_mode_flag`.
 ///
@@ -247,7 +265,7 @@ struct Cli { target: Utf8String | #none, device: DeviceArgs, wasi: bool, standal
 /// - [dot_assign]: `true` for `#dotAssign`, `false` for `#legacy`.
 ///
 /// ## Returns
-/// Corresponding [SyntaxMode].
+/// Corresponding `SyntaxMode`.
 syntax_mode_flag(dot_assign: bool) -> SyntaxMode = if dot_assign then #dotAssign else #legacy;
 
 /// Resolves a CLI subcommand name to its [SubcommandKind] in `O(1)` time with zero heap allocation.
@@ -287,6 +305,12 @@ lookup_subcommand_kind(name: Utf8String) -> SubcommandKind | #none = match name 
   "ports" -> #cmdPorts,
   "kernel" -> #cmdKernel,
   "info" -> #cmdInfo,
+  "live-debug" -> #cmdLiveDebug,
+  "skill" -> #cmdSkill,
+  "spec" -> #cmdSpec,
+  "context" -> #cmdContext,
+  "check-exe" -> #cmdCheckExe,
+  "bench" -> #cmdBench,
   "repl" -> #cmdRepl,
   _ -> #none,
 };

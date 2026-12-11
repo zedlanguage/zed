@@ -1,0 +1,127 @@
+//! Focused pure-Zed delta-sync probe covering `kernel_port_bridge` (`readBytes`/`writeBytes` + sync 5/6),
+//! `dbsp_eval`, `r7_wire_eval`, `rpc_split_wire`, `rt_compile_jit.host_bridge`, `pin_ops_diamond`,
+//! `agent_query_ast_hash`, `workspace_diags` legacy bridge, and `intrinsics_driver`.
+//!
+//! Shard F4 pure-Zed bridges/pins/wire probe suite.
+
+import driver.agent_query_ast_hash.{alpha_hash_ast_decl_iter};
+
+import driver.dbsp_eval.{eval_dbsp_value};
+
+import driver.intrinsics_driver.{compile_source_with_cpu_tiers_with_mode};
+
+import driver.kernel_port_bridge.{
+  bridge_fs_read_bytes,
+  bridge_fs_write_bytes,
+  bridge_sync,
+  kernel_port_bridge_new,
+};
+
+import driver.kernel_port_bridge_io.{op_fs_read_bytes, op_fs_write_bytes};
+
+import driver.kernel_port_bridge_state.{bridge_atom_table_from_interner};
+
+import driver.manifest_caps.{default_cli_caps, main_limits_unbounded};
+
+import driver.pin_ops_diamond.{emit_canonical_diamond_pins, parse_and_validate_diamond_pins};
+
+import driver.pin_ops_diamond_model.{DiamondDepSpec};
+
+import driver.r7_wire_eval.{decode_zug1_header};
+
+import driver.rpc_split_wire.{rt_rpc_error_atom_code};
+
+import driver.rt_compile_jit.host_bridge.{map_refusal, rt_compile_config_default};
+
+import driver.workspace_diags.{collect_legacy_block_local_strip_edits};
+
+import hash.hasher.{hasher_hash_str};
+
+import intern.interner.{SymId, interner_new};
+
+import kernel.value_types.{val_arena_new, val_bytes, val_get, val_str};
+
+import span.types.{file_id_new};
+
+import syntax.parser.{parse_module_with_mode};
+
+import zir.builder.{builder_finish, builder_new};
+
+import zir.intrinsics_tiers.{cpu_tier_baseline};
+
+/// Probes `kernel_port_bridge`, `dbsp_eval`, `r7_wire_eval`, `rpc_split_wire`, `rt_compile_jit.host_bridge`,
+/// `pin_ops_diamond`, `agent_query_ast_hash`, `workspace_diags` bridge, and `intrinsics_driver` (`10` on
+/// pass).
+probe_delta_bridges_all() -> int {
+  (it1, atoms) = bridge_atom_table_from_interner(interner_new());
+  caps = default_cli_caps() with { read_paths = ["/"], write_paths = ["/"] };
+  (_, br0) = kernel_port_bridge_new(caps, main_limits_unbounded(), atoms, it1);
+  va0 = val_arena_new();
+  (br1, va1, _) = bridge_fs_write_bytes(br0, va0, "/tmp.bin", [0, 255, 42]);
+  (br2, va2, rv) = bridge_fs_read_bytes(br1, va1, "/tmp.bin");
+  dir_ok = match val_get(va2, rv) { #bytes(bs) -> if bs.len == 3 then 1 else 0, _ -> 0 };
+  (va3, p_val) = val_str(va2, "/sync.bin");
+  (va4, b_val) = val_bytes(va3, [1, 2, 3, 4]);
+  sync_ok = match bridge_sync(br2, va4, SymId(raw: 0), op_fs_write_bytes(), [p_val, b_val]) {
+    #err(_) -> 0,
+    #ok(br3, va5, _) -> match bridge_sync(br3, va5, SymId(raw: 0), op_fs_read_bytes(), [p_val]) {
+      #err(_) -> 0,
+      #ok(_, va6, v6) -> match val_get(va6, v6) { #bytes(bs) -> if bs.len == 4 then 1 else 0, _ -> 0 },
+    },
+  };
+  dbsp_ok = match eval_dbsp_value(
+    1,
+    #dbList([#dbTuple([#dbInt(1), #dbInt(10), #dbInt(2)])]),
+    #dbUnit,
+    #dbUnit,
+  ) {
+    #ok(_) -> 1,
+    #err(_) -> 0,
+  };
+  r7_ok = match decode_zug1_header([0, 1]) { #none -> 1, #some(_) -> 0 };
+  rpc_ok = if rt_rpc_error_atom_code(#rtRpcSchemaMismatch) == 18 then 1 else 0;
+  jit_ok = if !rt_compile_config_default().oversized_for_cache
+    && map_refusal(#rcrMissingCompilerCapability) > 0 { 1 } else { 0 };
+  dspec = [DiamondDepSpec(package: "alpha", digest: hasher_hash_str(#zir, "v1"), purity: #pure)];
+  pin_ok = match emit_canonical_diamond_pins(dspec, #none) {
+    #err(_) -> 0,
+    #ok(txt) -> match parse_and_validate_diamond_pins(file_id_new(0), txt) {
+      #ok(pf) -> if pf.entries.len == 1 then 1 else 0,
+      #err(_) -> 0,
+    },
+  };
+  (ia1, p1) = parse_module_with_mode(
+    file_id_new(0),
+    "a(x: int) -> int = x + 1;\n",
+    interner_new(),
+    #dotAssign,
+  );
+  (ia2, p2) = parse_module_with_mode(
+    file_id_new(0),
+    "b(y: int) -> int = y + 1;\n",
+    interner_new(),
+    #dotAssign,
+  );
+  h1 = alpha_hash_ast_decl_iter(p1.arena, p1.top_decls[0] else #outOfBounds -> 0, ia1);
+  h2 = alpha_hash_ast_decl_iter(p2.arena, p2.top_decls[0] else #outOfBounds -> 0, ia2);
+  hash_ok = if h1.to_hex == h2.to_hex then 1 else 0;
+  (_, parsed0) = parse_module_with_mode(
+    file_id_new(0),
+    "f() -> int { local x = 1; x }\n",
+    interner_new(),
+    #legacy,
+  );
+  edits = collect_legacy_block_local_strip_edits("f() -> int { local x = 1; x }\n", parsed0.arena, []);
+  bridge_ok = if edits.len == 1 then 1 else 0;
+  intr_ok = match compile_source_with_cpu_tiers_with_mode(
+    "main() -> int = 1;\n",
+    builder_finish(builder_new()),
+    [cpu_tier_baseline(#x86_64)],
+    0,
+    #dotAssign,
+  ) {
+    #ok(plan) -> if plan.tiers.len == 1 then 1 else 0,
+    #err(_) -> 0,
+  };
+  dir_ok + sync_ok + dbsp_ok + r7_ok + rpc_ok + jit_ok + pin_ok + hash_ok + bridge_ok + intr_ok
+}

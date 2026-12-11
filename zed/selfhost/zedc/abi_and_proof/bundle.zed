@@ -72,14 +72,14 @@ type ProofSubject = #subjTrace
   | #subjNumeric(FpTaylorDag, ErrorBudget)
   | #subjCost(CostCert);
 
-/// Single `(digest, subject)` binding maintained in ascending [Digest] order.
+/// Single `(digest, subject)` binding maintained in ascending `Digest` order.
 ///
 /// ## Fields
 /// - [id]: Canonical subject digest.
 /// - [subject]: Associated [ProofSubject].
 struct SubjectEntry { id: Digest, subject: ProofSubject }
 
-/// Ordered map of proof subjects keyed by canonical BLAKE3 [Digest].
+/// Ordered map of proof subjects keyed by canonical BLAKE3 `Digest`.
 ///
 /// Mirrors `bundle::Subjects(BTreeMap<Digest, Subject>)`.
 ///
@@ -87,7 +87,7 @@ struct SubjectEntry { id: Digest, subject: ProofSubject }
 /// - [entries]: Sorted unique [SubjectEntry] rows in ascending `digest_cmp` order.
 struct Subjects { entries: [SubjectEntry] }
 
-/// Constructs the canonical [ProofCacheKey] for subject [id].
+/// Constructs the canonical `ProofCacheKey` for subject [id].
 ///
 /// Mirrors `bundle::key`.
 ///
@@ -95,7 +95,7 @@ struct Subjects { entries: [SubjectEntry] }
 /// - [id]: Subject BLAKE3 digest.
 ///
 /// ## Returns
-/// Canonical [ProofCacheKey].
+/// Canonical `ProofCacheKey`.
 proof_cache_key_for(id: Digest) -> ProofCacheKey {
   replay_cache_key(id, replay_proof_kernel_version(), [], [])
 }
@@ -106,7 +106,7 @@ proof_cache_key_for(id: Digest) -> ProofCacheKey {
 /// Empty [Subjects].
 subjects_new() -> Subjects = Subjects(entries: []);
 
-/// Inserts `(id, subject)` into [s] keeping `entries` sorted and deduplicated by [Digest].
+/// Inserts `(id, subject)` into [s] keeping `entries` sorted and deduplicated by `Digest`.
 ///
 /// ## Params
 /// - [s]: Existing subject table.
@@ -156,13 +156,13 @@ local find_witness_by_digest(witnesses: [WitnessBlock], target: Digest) -> Witne
   if lo_hi < 0 then #none else witnesses[lo_hi] else #outOfBounds -> #none
 }
 
-/// Issues a canonical [ZedProofArtifact] covering every subject in [s].
+/// Issues a canonical `ZedProofArtifact` covering every subject in [s].
 ///
 /// Mirrors `Subjects::issue`.
 ///
 /// ## Params
 /// - [s]: Collected proof subjects.
-/// - [trace_cert]: Optional module [TraceOrderCert] required when `#subjTrace` is present.
+/// - [trace_cert]: Optional module `TraceOrderCert` required when `#subjTrace` is present.
 ///
 /// ## Returns
 /// `#ok(ZedProofArtifact)` or `#err(reason)`.
@@ -211,7 +211,7 @@ subjects_issue(s: Subjects, trace_cert: TraceOrderCert | #none) -> #ok(ZedProofA
   }
 }
 
-/// Checks whether two [WitnessKind] tags match.
+/// Checks whether two `WitnessKind` tags match.
 local witness_kind_eq(a: WitnessKind, b: WitnessKind) -> bool = match a {
   #proofKernel -> b is #proofKernel,
   #linearCert -> b is #linearCert,
@@ -223,7 +223,7 @@ local witness_kind_eq(a: WitnessKind, b: WitnessKind) -> bool = match a {
   #combinedOptCert -> b is #combinedOptCert,
 };
 
-/// Registers one verified subject into replay context [ctx1] and returns its expected [WitnessKind].
+/// Registers one verified subject into replay context [ctx1] and returns its expected `WitnessKind`.
 local register_replay_subject(
   ctx1: ReplayContext,
   id: Digest,
@@ -263,9 +263,9 @@ local register_replay_subject(
 ///
 /// ## Params
 /// - [s]: Expected proof subjects.
-/// - [module]: Target residual [ZirModule].
+/// - [module]: Target residual `ZirModule`.
 /// - [it]: Symbol interner matching [module].
-/// - [bundle]: Candidate [ZedProofArtifact] to replay.
+/// - [bundle]: Candidate `ZedProofArtifact` to replay.
 ///
 /// ## Returns
 /// `#ok` when all witnesses replay cleanly, else `#err(reason)`.

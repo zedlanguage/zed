@@ -298,7 +298,7 @@ local record_region_outer_uses(
   }
 }
 
-/// Records outer-value capture edges for every [ValueId] in [vids].
+/// Records outer-value capture edges for every `ValueId` in [vids].
 local record_vals_outer(
   module: ZirModule,
   use_rid: RegionId,

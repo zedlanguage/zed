@@ -22,6 +22,8 @@ import resolve.prelude_names.{embedded_prelude_export_names, embedded_prelude_st
 
 import span.types.{FileId};
 
+import syntax.ast.dot_assign.{SyntaxMode};
+
 import zir.arr.{get_int};
 
 import zir.facts.{ZirType};
@@ -158,12 +160,19 @@ build_mangle_table(entry_unit: int, defs: [MangleDefInfo]) -> (Map(int, Utf8Stri
   (pass2.tbl, pass1.used_ov)
 }
 
+/// Appends all `ZirType` members from [src] onto [dst] in amortized `O(src.len)` time.
+local push_all_zir_types(dst: [ZirType], src: [ZirType]) -> [ZirType] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> #unknown);
+}.out;
+
 /// Returns `true` iff every non-atom branch of [root] is a `#record` guaranteeing [field_sym].
 ///
 /// Mirrors `crates/zed-driver/src/unit_link_ufcs.rs::zir_type_has_field` 1-to-1 iteratively.
 ///
 /// ## Params
-/// - [root]: Receiver [ZirType].
+/// - [root]: Receiver `ZirType`.
 /// - [field_sym]: Interned field `SymId.raw`.
 ///
 /// ## Returns
@@ -179,7 +188,7 @@ zir_type_has_field(root: ZirType, field_sym: int) -> bool {
     (ns, sna, nok) = match ty {
       #atomSym(_) -> (rest, saw_non_atom, true),
       #atomAny -> (rest, saw_non_atom, true),
-      #union(members) -> (rest.concat(members), saw_non_atom, true),
+      #union(members) -> (push_all_zir_types(rest, members), saw_non_atom, true),
       #record(fields) -> {
         has_f = loop i {
           initial .hit = false;
@@ -219,7 +228,7 @@ struct FieldUfcsCandidate {
 ///
 /// ## Fields
 /// - [unit_id]: Unit integer ID.
-/// - [file_id]: Source [FileId].
+/// - [file_id]: Source `FileId`.
 /// - [source]: Original unit source text.
 /// - [base_edits]: Non-UFCS edits collected for this unit.
 struct UnitDraftSpec { unit_id: int, file_id: FileId, source: Utf8String, base_edits: [TextSpanEdit] }
@@ -323,3 +332,22 @@ assemble_draft_mapped(
   } else { st.out ++ "\n\n" ++ trimmed_shim ++ "\n" };
   (fin, st.ends, st.smap, st.rws)
 }
+
+/// Typechecker configuration mode selected by `resolve_field_ufcs_rewrites` for a workspace `SyntaxMode`.
+///
+/// ## Variants
+/// - [#ufcsUniformBlocks]: `CheckConfig::UNIFORM_BLOCKS` for `#legacy`.
+/// - [#ufcsDotAssign]: `CheckConfig::DOT_ASSIGN` for `#dotAssign`.
+type UfcsCheckMode = #ufcsUniformBlocks | #ufcsDotAssign;
+
+/// Selects the [UfcsCheckMode] matching `syntax_mode` in `unit_link_ufcs::resolve_field_ufcs_rewrites`.
+///
+/// ## Params
+/// - [mode]: Effective workspace `SyntaxMode`.
+///
+/// ## Returns
+/// Corresponding [UfcsCheckMode].
+ufcs_check_mode_for_syntax(mode: SyntaxMode) -> UfcsCheckMode = match mode {
+  #legacy -> #ufcsUniformBlocks,
+  #dotAssign -> #ufcsDotAssign,
+};

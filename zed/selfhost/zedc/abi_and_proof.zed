@@ -1,6 +1,9 @@
-//! C ABI schema/header emission (`zedc abi`) and `zed.proof` witness lifecycle (`zedc proof`).
+//! C ABI schema/header emission (`zedc abi`), `--c-library` reporting, and `zed.proof` + `EGraphCert` witness
+//! lifecycle (`zedc proof`).
 //!
 //! Mirrors: crates/zedc/src/abi_and_proof.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec};
 
 import intern.interner.{StringInterner};
 
@@ -13,14 +16,45 @@ import syntax.ast.ids.{DeclId};
 import zedc.abi_and_proof.artifact.{default_proof_path};
 
 import zedc.abi_and_proof.c_export.{
+  AbiStandard,
+  CAbiTarget,
   CTypeArena,
   ExportModuleSpec,
-  build_export_spec,
-  build_export_spec_from_source,
   c_type_arena_new,
   emit_abi_dump_json_spec,
   emit_c_header_spec,
   sanitize_c_prefix,
+};
+
+import zedc.abi_and_proof.c_spec.{
+  build_export_spec_checked,
+  build_export_spec_checked_from_source,
+  host_c_abi_target,
+  parse_abi_standard,
+  parse_target_abi,
+};
+
+import zedc.abi_and_proof.egraph_cert.{
+  inspect_egraph_proof_pure,
+  update_egraph_proof_pure,
+  verify_egraph_proof_pure,
+};
+
+import zedc.abi_and_proof.egraph_cert_codec.{EGraphCertEntry};
+
+import zedc.commands.{zedc_version};
+
+import zedc.core.json_writer.{
+  jw_begin_field_arr,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+  jw_str_val,
 };
 
 /// Payload of `#abiDump`.
@@ -28,15 +62,19 @@ import zedc.abi_and_proof.c_export.{
 /// ## Fields
 /// - [file]: Entry `.zed` source path.
 /// - [prefix]: Optional C symbol/type prefix.
-/// - [header]: Emit a C11 header instead of JSON metadata.
+/// - [header]: Emit a C11/C++11 header instead of JSON metadata.
 /// - [json]: Emit deterministic JSON.
 /// - [dot_assign]: Parse using `#dotAssign`.
+/// - [target_abi]: Optional `--target-abi` psABI profile selector.
+/// - [std]: Optional `--std` header standard selector (`c11` or `cpp11`).
 struct AbiDumpArgs {
   file: Utf8String,
   prefix: Utf8String | #none,
   header: bool,
   json: bool,
   dot_assign: bool,
+  target_abi: Utf8String | #none = #none,
+  std: Utf8String | #none = #none,
 }
 
 /// CLI action for `zedc abi`.
@@ -44,7 +82,7 @@ struct AbiDumpArgs {
 /// Mirrors `AbiAction`.
 ///
 /// ## Variants
-/// - `#abiDump(AbiDumpArgs)`: Emit C ABI JSON metadata or a C11 header.
+/// - `#abiDump(AbiDumpArgs)`: Emit C ABI JSON metadata or a C11/C++11 header.
 type AbiAction = #abiDump(AbiDumpArgs);
 
 /// CLI arguments for `zedc abi`.
@@ -62,7 +100,14 @@ struct AbiArgs { action: AbiAction }
 /// - [proof_file]: Optional custom `zed.proof` path.
 /// - [json]: Emit structured JSON.
 /// - [dot_assign]: Parse using `#dotAssign`.
-struct ProofActionArgs { file: Utf8String, proof_file: Utf8String | #none, json: bool, dot_assign: bool }
+/// - [replay_only]: Enforce cold-cache replay-only verification (`zedc proof check --replay-only`).
+struct ProofActionArgs {
+  file: Utf8String,
+  proof_file: Utf8String | #none,
+  json: bool,
+  dot_assign: bool,
+  replay_only: bool = false,
+}
 
 /// Subcommand action under `zedc proof`.
 ///
@@ -79,7 +124,29 @@ type ProofAction = #proofUpdate(ProofActionArgs)
 /// - [action]: Selected proof subcommand action.
 struct ProofArgs { action: ProofAction }
 
-/// Executes `zedc abi dump` purely over in-memory [source].
+/// Output summary produced by `zedc build --c-library`.
+///
+/// Mirrors `zed_codegen::ffi_export::CLibraryArtifact` rendering inputs.
+///
+/// ## Fields
+/// - [library_path]: Emitted `.so` or `.a` archive path.
+/// - [header_path]: Emitted `<prefix>.h` path.
+/// - [abi_json_path]: Emitted `<prefix>.abi.json` path.
+/// - [abi_hash]: Hex BLAKE3 ABI hash.
+/// - [size_bytes]: Library artifact size in bytes.
+/// - [is_static]: `true` for static `.a` archives.
+/// - [exported_symbols]: Exported C symbol names.
+struct CLibraryArtifact {
+  library_path: Utf8String,
+  header_path: Utf8String,
+  abi_json_path: Utf8String,
+  abi_hash: Utf8String,
+  size_bytes: int,
+  is_static: bool,
+  exported_symbols: [Utf8String],
+}
+
+/// Executes `zedc abi dump` purely over in-memory [source] with strict target/standard checks.
 ///
 /// Mirrors `cmd_abi`.
 ///
@@ -88,17 +155,37 @@ struct ProofArgs { action: ProofAction }
 /// - [source]: Canonical `.zed` source text.
 ///
 /// ## Returns
-/// `#ok(rendered_json_or_c11_header)` or `#err(reason)`.
+/// `#ok(rendered_json_or_header)` or `#err(reason)`.
 cmd_abi_pure(args: AbiArgs, source: Utf8String) -> #ok(Utf8String) | #err(Utf8String) {
   match args.action {
     #abiDump(d) -> {
-      mode: SyntaxMode = if d.dot_assign then #dotAssign else #legacy;
-      c_prefix = match d.prefix { #none -> sanitize_c_prefix(d.file), p -> p };
-      match build_export_spec_from_source(source, c_prefix, mode) {
+      t_res: #ok(CAbiTarget) | #err(Utf8String) = match d.target_abi {
+        #none -> #ok(host_c_abi_target()),
+        raw -> parse_target_abi(raw),
+      };
+      match t_res {
         #err(e) -> #err(e),
-        #ok(pair) -> {
-          (arena, spec) = pair;
-          if d.header then #ok(emit_c_header_spec(arena, spec)) else #ok(emit_abi_dump_json_spec(arena, spec))
+        #ok(target) -> {
+          s_res: #ok(AbiStandard) | #err(Utf8String) = match d.std {
+            #none -> #ok(#c11),
+            raw -> parse_abi_standard(raw),
+          };
+          match s_res {
+            #err(e) -> #err(e),
+            #ok(standard) -> {
+              mode: SyntaxMode = if d.dot_assign then #dotAssign else #legacy;
+              c_prefix = match d.prefix { #none -> sanitize_c_prefix(d.file), p -> p };
+              match build_export_spec_checked_from_source(source, c_prefix, mode, target, standard, false) {
+                #err(e) -> #err(e),
+                #ok(pair) -> {
+                  (arena, spec) = pair;
+                  if d.header { #ok(emit_c_header_spec(arena, spec)) } else {
+                    #ok(emit_abi_dump_json_spec(arena, spec))
+                  }
+                },
+              }
+            },
+          }
         },
       }
     },
@@ -114,10 +201,33 @@ cmd_abi_pure(args: AbiArgs, source: Utf8String) -> #ok(Utf8String) | #err(Utf8St
 /// Valid lowercase C prefix.
 abi_sanitize_prefix(file: Utf8String) -> Utf8String = sanitize_c_prefix(file);
 
-/// Re-exports `build_export_spec` for callers importing `zedc.abi_and_proof`.
+/// Strictly lowers [top_decls] into `(CTypeArena, ExportModuleSpec)` using host C11 defaults.
+///
+/// Mirrors `build_export_spec`.
 ///
 /// ## Params
-/// - [ast]: Parsed AST arena.
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [it]: Symbol interner.
+/// - [prefix]: C symbol/type prefix.
+///
+/// ## Returns
+/// `#ok((CTypeArena, ExportModuleSpec))` or `#err(reason)`.
+abi_build_export_spec_checked(
+  ast: AstArena,
+  top_decls: [DeclId],
+  it: StringInterner,
+  prefix: Utf8String,
+) -> #ok((CTypeArena, ExportModuleSpec)) | #err(Utf8String) {
+  build_export_spec_checked(c_type_arena_new(), ast, top_decls, it, prefix, host_c_abi_target(), #c11, false)
+}
+
+/// Builds a C export spec using strict checked lowering, returning an empty spec on rejection.
+///
+/// Matches `bench_a9_build_export_spec` (`map_or(0, |s| s.functions.len())`) parity 1-to-1.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
 /// - [top_decls]: Top-level declarations.
 /// - [it]: Symbol interner.
 /// - [prefix]: C symbol/type prefix.
@@ -127,7 +237,55 @@ abi_sanitize_prefix(file: Utf8String) -> Utf8String = sanitize_c_prefix(file);
 abi_build_export_spec(ast: AstArena, top_decls: [DeclId], it: StringInterner, prefix: Utf8String) -> (
   CTypeArena,
   ExportModuleSpec,
-) = build_export_spec(c_type_arena_new(), ast, top_decls, it, prefix);
+) = match abi_build_export_spec_checked(ast, top_decls, it, prefix) {
+  #ok(pair) -> pair,
+  #err(_) -> (
+    c_type_arena_new(),
+    ExportModuleSpec(prefix:, version: zedc_version(), exported_types: [], functions: []),
+  ),
+};
+
+/// Renders `zedc build --c-library` output in `zedc.c_library.v1` JSON or plain-text format.
+///
+/// Mirrors `cmd_build_c_library` formatting byte-for-byte.
+///
+/// ## Params
+/// - [art]: Built [CLibraryArtifact] metadata.
+/// - [json]: Emit JSON when `true`.
+///
+/// ## Returns
+/// Formatted CLI summary string.
+render_c_library_result(art: CLibraryArtifact, json: bool) -> Utf8String {
+  if json {
+    w0a = jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.c_library.v1");
+    w0 = jw_field_str(w0a, "target", "c-library");
+    w1 = jw_field_str(jw_field_str(w0, "library", art.library_path), "header", art.header_path);
+    w2 = jw_field_str(jw_field_str(w1, "abi_json", art.abi_json_path), "abi_hash", art.abi_hash);
+    w2a = jw_field_bool(jw_field_int(w2, "size_bytes", art.size_bytes), "is_static", art.is_static);
+    w3 = jw_begin_field_arr(w2a, "exported_symbols");
+    w4 = loop i {
+      initial .w = w3;
+      while i < art.exported_symbols.len;
+      w' = jw_str_val(w, art.exported_symbols[i] else #outOfBounds -> "");
+    }.w;
+    jw_finish(jw_end_obj(jw_end_arr(w4)))
+  } else {
+    st_s = if art.is_static then "true" else "false";
+    "built c-library "
+      ++ art.library_path
+      ++ " ("
+      ++ diag_int_dec(art.size_bytes)
+      ++ " bytes, static="
+      ++ st_s
+      ++ ", header="
+      ++ art.header_path
+      ++ ", abi_json="
+      ++ art.abi_json_path
+      ++ ", exports="
+      ++ diag_int_dec(art.exported_symbols.len)
+      ++ ")"
+  }
+}
 
 /// Resolves the target proof file path for any [ProofAction].
 ///
@@ -143,3 +301,87 @@ resolve_proof_action_target(action: ProofAction) -> (Utf8String, Utf8String, boo
   ppath = match a.proof_file { #none -> default_proof_path(a.file), p -> p };
   (a.file, ppath, a.dot_assign, a.json)
 }
+
+/// Resolves target proof path plus `replay_only` flag for any [ProofAction].
+///
+/// ## Params
+/// - [action]: Parsed [ProofAction].
+///
+/// ## Returns
+/// Resolved `(source_file, proof_path, dot_assign, json, replay_only)` tuple.
+resolve_proof_action_target_ext(action: ProofAction) -> (Utf8String, Utf8String, bool, bool, bool) {
+  a = match action { #proofUpdate(x) -> x, #proofCheck(x) -> x, #proofInspect(x) -> x };
+  ppath = match a.proof_file { #none -> default_proof_path(a.file), p -> p };
+  (a.file, ppath, a.dot_assign, a.json, a.replay_only)
+}
+
+/// Pure `zedc proof update` wrapper combining base `zed.proof` output with sibling `EGraphCert` emission.
+///
+/// ## Params
+/// - [base_out]: Base update output.
+/// - [source_blake3]: Entry source digest hex.
+/// - [zir_blake3]: Alpha-ZIR digest hex.
+/// - [entries]: Compiled function `EGraphCert` entries.
+/// - [json]: Emit JSON when `true`.
+///
+/// ## Returns
+/// `#ok((egraph_json, cli_output))` or `#err(reason)`.
+cmd_proof_update_egraph_pure(
+  base_out: Utf8String,
+  source_blake3: Utf8String,
+  zir_blake3: Utf8String,
+  entries: [EGraphCertEntry],
+  json: bool,
+) -> #ok((Utf8String, Utf8String)) | #err(Utf8String) {
+  update_egraph_proof_pure(base_out, source_blake3, zir_blake3, entries, json)
+}
+
+/// Pure `zedc proof check` wrapper combining base replay with sibling `EGraphCert` verification.
+///
+/// ## Params
+/// - [base_out]: Base check output.
+/// - [proof_path]: Primary `zed.proof` path.
+/// - [egraph_json]: Sibling `zed.proof.egraph` JSON text, or `#none`.
+/// - [expected_source]: Live source digest hex.
+/// - [expected_zir]: Live alpha-ZIR digest hex.
+/// - [json]: Emit JSON when `true`.
+/// - [replay_only]: Whether `--replay-only` is active.
+///
+/// ## Returns
+/// `#ok(cli_output)` or `#err(reason)`.
+cmd_proof_check_egraph_pure(
+  base_out: Utf8String,
+  proof_path: Utf8String,
+  egraph_json: Utf8String | #none,
+  expected_source: Utf8String,
+  expected_zir: Utf8String,
+  json: bool,
+  replay_only: bool,
+) -> #ok(Utf8String) | #err(Utf8String) {
+  verify_egraph_proof_pure(
+    base_out,
+    proof_path,
+    egraph_json,
+    expected_source,
+    expected_zir,
+    json,
+    replay_only,
+  )
+}
+
+/// Pure `zedc proof inspect` wrapper combining base inspect output with sibling `EGraphCert` metadata.
+///
+/// ## Params
+/// - [base_out]: Base inspect output.
+/// - [proof_path]: Primary `zed.proof` path.
+/// - [egraph_json]: Sibling `zed.proof.egraph` JSON text, or `#none`.
+/// - [json]: Emit JSON when `true`.
+///
+/// ## Returns
+/// Rendered inspect summary.
+cmd_proof_inspect_egraph_pure(
+  base_out: Utf8String,
+  proof_path: Utf8String,
+  egraph_json: Utf8String | #none,
+  json: bool,
+) -> Utf8String = inspect_egraph_proof_pure(base_out, proof_path, egraph_json, json);

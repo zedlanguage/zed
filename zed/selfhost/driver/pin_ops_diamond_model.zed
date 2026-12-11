@@ -1,0 +1,480 @@
+//! Validated types, purity classification, zero-allocation `O(1)` lookup index, and typed fail-closed error
+//! model for hash-scoped diamond `zed.pins`.
+//!
+//! Mirrors: crates/zed-driver/src/pin_ops_diamond_model.rs (`R9-02c/ecosys-audit`, `design/03-06`).
+
+import driver.s2_core.text.{str_find_byte_from};
+
+import hash.digest.{Digest, digest_eq};
+
+import resolve.deps.text.{
+  byte_hex,
+  int_to_str,
+  is_ascii_alnum,
+  is_ascii_digit,
+  str_byte,
+  str_join,
+  str_split_once_byte,
+};
+
+import resolve.pins_hash.{PackageByteEntry, hash_package_byte_entries};
+
+import resolve.pins_model.{PinFile, PinParseError};
+
+/// Exact lowercase hexadecimal prefix length required in `<pkg>@<hash8>` keys (`8`).
+///
+/// ## Returns
+/// Required qualifier length `8`.
+hash_qualifier_len() -> int = 8;
+
+/// Validated `<pkg>@<hash8>` hash-scoped dependency pin key.
+///
+/// ## Fields
+/// - [package]: Base dotted package name without `@<hash8>`.
+/// - [hash8]: Validated 8-character lowercase hex digest prefix.
+struct HashScopedPinKey { package: Utf8String, hash8: Utf8String }
+
+/// Purity classification of a transitive dependency node.
+///
+/// ## Variants
+/// - [#pure]: Strictly pure package (`PortCaps = []`, zero C-FFI libraries or ambient ports/stores).
+/// - [#ambientCapabilities]: `(grants, has_ffi)` forbidding diamond coexistence.
+type DepPurity = #pure | #ambientCapabilities([Utf8String], bool);
+
+/// Transitive dependency node supplied to diamond pin emission or verification.
+///
+/// ## Fields
+/// - [package]: Logical dotted package name (`"foo"` or `"vendor.util"`).
+/// - [digest]: Framed BLAKE3-256 package byte-tree digest.
+/// - [purity]: Purity / ambient-capability classification.
+struct DiamondDepSpec { package: Utf8String, digest: Digest, purity: DepPurity }
+
+/// Single verified dependency entry in a resolved diamond lockfile.
+///
+/// ## Fields
+/// - [scoped_key]: Validated `<pkg>@<hash8>` hash-scoped key.
+/// - [digest]: Verified full 256-bit BLAKE3 byte-tree digest.
+/// - [matched_lockfile_key]: Canonical lockfile key matched (`<pkg>@<hash8>` or unscoped `<pkg>`).
+/// - [is_coexisting_diamond]: Whether this package has `>= 2` coexisting pure versions in the diamond graph.
+struct ResolvedDiamondPin {
+  scoped_key: HashScopedPinKey,
+  digest: Digest,
+  matched_lockfile_key: Utf8String,
+  is_coexisting_diamond: bool,
+}
+
+/// Complete deterministic resolution result across all transitive dependencies.
+///
+/// ## Fields
+/// - [resolved]: Canonically sorted verified dependency pins.
+/// - [coexisting_packages]: Packages with `>= 2` coexisting pure hash-scoped versions.
+struct DiamondPinResolution {
+  resolved: [ResolvedDiamondPin],
+  coexisting_packages: Map(Utf8String, [Utf8String]),
+}
+
+/// Fail-closed typed error union for hash-scoped `zed.pins` and diamond resolution.
+///
+/// ## Variants
+/// - [#pinParse]: Underlying `zed.pins` syntax, duplicate-entry, or digest parse failure.
+/// - [#invalidHashQualifier]: `(key, detail)` malformed `@<hash8>` qualifier.
+/// - [#qualifierDigestMismatch]: `(key, expected_prefix, actual_prefix)`.
+/// - [#digestMismatch]: `(key, expected, actual)` byte-tree digest mismatch.
+/// - [#unpinnedDependency]: Missing `<pkg>@<hash8>` entry in `zed.pins`.
+/// - [#ambientCapabilityDiamondConflict]: `(pkg, versions, caps)` conflict.
+/// - [#io]: Filesystem I/O failure while hashing dependency directories.
+type DiamondPinError = #pinParse([PinParseError])
+  | #invalidHashQualifier(Utf8String, Utf8String)
+  | #qualifierDigestMismatch(Utf8String, Utf8String, Utf8String)
+  | #digestMismatch(Utf8String, Digest, Digest)
+  | #unpinnedDependency(Utf8String)
+  | #ambientCapabilityDiamondConflict(Utf8String, [Utf8String], [Utf8String])
+  | #io(Utf8String);
+
+/// Lookup-only `O(1)` index over validated `bytes` pins in `zed.pins`.
+///
+/// ## Fields
+/// - [bytes_by_key]: Hash map from canonical `bytes` pin key to full 256-bit `Digest`.
+struct DiamondPinIndex { bytes_by_key: Map(Utf8String, Digest) }
+
+/// Formats [err] into a deterministic human-readable message matching Rust `Display` for `DiamondPinError`.
+///
+/// ## Params
+/// - [err]: Diamond pin error value.
+///
+/// ## Returns
+/// Formatted error message string.
+diamond_pin_error_display(err: DiamondPinError) -> Utf8String = match err {
+  #pinParse(errs) -> "zed.pins parse failed with " ++ int_to_str(errs.len) ++ " error(s)",
+  #invalidHashQualifier(key, detail) -> "invalid hash-scoped pin key `" ++ key ++ "`: " ++ detail,
+  #qualifierDigestMismatch(key, exp, act) -> "hash qualifier mismatch for `"
+    ++ key
+    ++ "`: `"
+    ++ act
+    ++ "` != `"
+    ++ exp
+    ++ "`",
+  #digestMismatch(key, exp, act) -> "digest mismatch for `"
+    ++ key
+    ++ "`: expected "
+    ++ exp.to_hex
+    ++ ", actual "
+    ++ act.to_hex,
+  #unpinnedDependency(key) -> "unpinned transitive dependency `" ++ key ++ "`",
+  #ambientCapabilityDiamondConflict(pkg, vs, caps) -> "ambient-capability diamond conflict for `"
+    ++ pkg
+    ++ "`: ["
+    ++ str_join(vs, ", ")
+    ++ "] ("
+    ++ str_join(caps, ", ")
+    ++ ")",
+  #io(m) -> "diamond pin I/O error: " ++ m,
+};
+
+/// Constructs an `#invalidHashQualifier` error for [key] and [detail].
+///
+/// ## Params
+/// - [key]: Offending lockfile key.
+/// - [detail]: Concise validation reason.
+///
+/// ## Returns
+/// `#invalidHashQualifier(key, detail)`.
+invalid_qual(key: Utf8String, detail: Utf8String) -> DiamondPinError = #invalidHashQualifier(key, detail);
+
+/// Validates that [pkg] is a non-empty dotted ASCII package name (`[A-Za-z0-9_-]` segments).
+///
+/// ## Params
+/// - [pkg]: Candidate dotted package name.
+/// - [full_key]: Full raw key used in diagnostics on error.
+///
+/// ## Returns
+/// `#ok` or `#err(DiamondPinError)`.
+validate_package_name(pkg: Utf8String, full_key: Utf8String) -> #ok | #err(DiamondPinError) {
+  if pkg.byte_len == 0 {
+    #err(invalid_qual(full_key, "package name must use non-empty ASCII segments"))
+  } else {
+    st = loop i {
+      initial .ok = true;
+      initial .seg_len = 0;
+      while i < pkg.byte_len && ok;
+      b = str_byte(pkg, i);
+      if b == 46 {
+        if seg_len == 0 {
+          ok' = false;
+        } else {
+          seg_len' = 0;
+        };
+      } else if is_ascii_alnum(b) || b == 95 || b == 45 {
+        seg_len' = seg_len + 1;
+      } else {
+        ok' = false;
+      };
+    };
+    if st.ok && st.seg_len > 0 { #ok } else {
+      #err(invalid_qual(full_key, "package name must use non-empty ASCII segments"))
+    }
+  }
+}
+
+/// Validates that [hash8] is exactly 8 lowercase hexadecimal ASCII characters.
+///
+/// ## Params
+/// - [hash8]: Candidate qualifier suffix after `'@'`.
+/// - [full_key]: Full raw key used in diagnostics on error.
+///
+/// ## Returns
+/// `#ok` or `#err(DiamondPinError)`.
+local validate_hash8(hash8: Utf8String, full_key: Utf8String) -> #ok | #err(DiamondPinError) {
+  if hash8.byte_len != hash_qualifier_len() {
+    #err(invalid_qual(full_key, "qualifier after `@` must be 8 lowercase hex chars"))
+  } else {
+    ok = loop i {
+      initial .valid = true;
+      while i < hash8.byte_len && valid;
+      b = str_byte(hash8, i);
+      if !(is_ascii_digit(b) || b >= 97 && b <= 102) {
+        valid' = false;
+      };
+    }.valid;
+    if ok { #ok } else { #err(invalid_qual(full_key, "qualifier after `@` must be 8 lowercase hex chars")) }
+  }
+}
+
+/// Formats the leading 4 bytes (8 lowercase hex chars) of [digest].
+///
+/// ## Params
+/// - [digest]: 256-bit BLAKE3 digest.
+///
+/// ## Returns
+/// 8-character lowercase hex prefix string.
+digest_prefix8(digest: Digest) -> Utf8String = loop i {
+  initial .out = "";
+  while i < 4;
+  out' = out ++ byte_hex(digest.bytes[i] else #outOfBounds -> 0);
+}.out;
+
+/// Parses and validates a `<pkg>@<hash8>` pin key at the boundary.
+///
+/// ## Params
+/// - [raw]: Candidate raw lockfile key.
+///
+/// ## Returns
+/// `#ok(HashScopedPinKey)` or `#err(DiamondPinError)`.
+hash_scoped_pin_key_parse(raw: Utf8String) -> #ok(HashScopedPinKey) | #err(DiamondPinError) {
+  match str_split_once_byte(raw, 64) {
+    #none -> #err(invalid_qual(raw, "missing `@<hash8>` qualifier")),
+    pair -> {
+      (pkg, hash8) = pair;
+      if str_find_byte_from(hash8, 0, 64) >= 0 {
+        #err(invalid_qual(raw, "multiple `@` separators not permitted"))
+      } else {
+        match validate_package_name(pkg, raw) {
+          #err(e) -> #err(e),
+          #ok -> match validate_hash8(hash8, raw) {
+            #err(e) -> #err(e),
+            #ok -> #ok(HashScopedPinKey(package: pkg, hash8:)),
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Constructs a canonical `<pkg>@<hash8>` key from [package] and full [digest].
+///
+/// ## Params
+/// - [package]: Base dotted package name.
+/// - [digest]: Full 256-bit BLAKE3 digest.
+///
+/// ## Returns
+/// `#ok(HashScopedPinKey)` or `#err(DiamondPinError)`.
+hash_scoped_pin_key_from_package_and_digest(package: Utf8String, digest: Digest) -> #ok(HashScopedPinKey)
+  | #err(DiamondPinError) = match validate_package_name(package, package) {
+  #err(e) -> #err(e),
+  #ok -> #ok(HashScopedPinKey(package:, hash8: digest_prefix8(digest))),
+};
+
+/// Formats the canonical `<pkg>@<hash8>` lockfile key string for [k].
+///
+/// ## Params
+/// - [k]: Validated [HashScopedPinKey].
+///
+/// ## Returns
+/// Canonical `"<package>@<hash8>"` string.
+hash_scoped_pin_key_canonical(k: HashScopedPinKey) -> Utf8String = k.package ++ "@" ++ k.hash8;
+
+/// Returns the lowercase ASCII hex byte (`'0'..'9'` or `'a'..'f'`) for nibble [n].
+///
+/// ## Params
+/// - [n]: Nibble in `0..=15`.
+///
+/// ## Returns
+/// Lowercase ASCII hex byte.
+local nibble_hex_byte(n: int) -> int = if n < 10 then 48 + n else 87 + n;
+
+/// Zero-allocation `O(1)` check that `k.hash8` matches the leading 8 lowercase hex digits of [digest].
+///
+/// ## Params
+/// - [k]: Validated [HashScopedPinKey].
+/// - [digest]: Candidate 256-bit `Digest`.
+///
+/// ## Returns
+/// `true` iff the leading 4 bytes of [digest] match `k.hash8`.
+hash_scoped_pin_key_matches_digest(k: HashScopedPinKey, digest: Digest) -> bool {
+  if k.hash8.byte_len != hash_qualifier_len() { false } else {
+    loop i {
+      initial .ok = true;
+      while i < 4 && ok;
+      b = digest.bytes[i] else #outOfBounds -> 0;
+      hi = nibble_hex_byte(bitAnd(shr(b, 4), 15));
+      lo = nibble_hex_byte(bitAnd(b, 15));
+      if str_byte(k.hash8, i * 2) != hi || str_byte(k.hash8, i * 2 + 1) != lo {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Lexicographically compares two [HashScopedPinKey] values by `(package, hash8)`.
+///
+/// ## Params
+/// - [a]: Left key.
+/// - [b]: Right key.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if equal, `1` if `a > b`.
+hash_scoped_pin_key_cmp(a: HashScopedPinKey, b: HashScopedPinKey) -> int {
+  if a.package < b.package { -1 } else if a.package > b.package { 1 } else if a.hash8 < b.hash8 {
+    -1
+  } else if a.hash8 > b.hash8 { 1 } else { 0 }
+}
+
+/// Merges two sorted string runs `[lo..mid)` and `[mid..hi)` of [cur] directly into [acc].
+///
+/// ## Params
+/// - [cur]: Source string array.
+/// - [lo]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [hi]: End of right run.
+/// - [acc]: Destination array appended in-place.
+///
+/// ## Returns
+/// Updated [acc].
+local merge_strs_into(cur: [Utf8String], lo: int, mid: int, hi: int, acc: [Utf8String]) -> [Utf8String] {
+  loop {
+    initial l = lo;
+    initial r = mid;
+    initial .out = acc;
+    while l < mid || r < hi;
+    lv = cur[l] else #outOfBounds -> "";
+    rv = cur[r] else #outOfBounds -> "";
+    if l < mid && (r >= hi || lv <= rv) {
+      out' = out.push(lv);
+      l' = l + 1;
+    } else {
+      out' = out.push(rv);
+      r' = r + 1;
+    };
+  }.out
+}
+
+/// Sorts [xs] lexicographically in `O(n log n)` via direct run merges.
+///
+/// ## Params
+/// - [xs]: Input string array.
+///
+/// ## Returns
+/// Lexicographically sorted string array.
+sort_str_list(xs: [Utf8String]) -> [Utf8String] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .acc: [Utf8String] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        acc' = merge_strs_into(cur, lo, mid, hi, acc);
+        lo' = lo + width * 2;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Sorts and deduplicates [xs] lexicographically in `O(n log n)`.
+///
+/// ## Params
+/// - [xs]: Input string array.
+///
+/// ## Returns
+/// Strictly ascending deduplicated string array.
+sort_dedup_str_list(xs: [Utf8String]) -> [Utf8String] {
+  sorted = sort_str_list(xs);
+  loop i {
+    initial .out: [Utf8String] = [];
+    initial .prev = "";
+    initial .has_prev = false;
+    while i < sorted.len;
+    s = sorted[i] else #outOfBounds -> "";
+    if !has_prev || s != prev {
+      out' = out.push(s);
+      prev' = s;
+      has_prev' = true;
+    };
+  }.out
+}
+
+/// Returns `true` iff [p] is strictly `#pure` and eligible for diamond coexistence.
+///
+/// ## Params
+/// - [p]: Dependency purity classification.
+///
+/// ## Returns
+/// `true` when [p] is `#pure`.
+dep_purity_is_pure(p: DepPurity) -> bool = p is #pure;
+
+/// Merges two [DepPurity] values, unioning grants and FFI flags canonically.
+///
+/// ## Params
+/// - [a]: Existing purity classification.
+/// - [b]: Incoming purity classification.
+///
+/// ## Returns
+/// Merged [DepPurity].
+dep_purity_merge(a: DepPurity, b: DepPurity) -> DepPurity = match a {
+  #pure -> b,
+  #ambientCapabilities(g1, f1) -> match b {
+    #pure -> a,
+    #ambientCapabilities(g2, f2) -> {
+      combined = loop i {
+        initial .acc = g1;
+        while i < g2.len;
+        acc' = acc.push(g2[i] else #outOfBounds -> "");
+      }.acc;
+      #ambientCapabilities(sort_dedup_str_list(combined), f1 || f2)
+    },
+  },
+};
+
+/// Returns the sorted, deduplicated capability labels blocking diamond coexistence for [p].
+///
+/// ## Params
+/// - [p]: Dependency purity classification.
+///
+/// ## Returns
+/// Empty array for `#pure`, or sorted non-empty labels for `#ambientCapabilities`.
+dep_purity_capability_labels(p: DepPurity) -> [Utf8String] = match p {
+  #pure -> [],
+  #ambientCapabilities(grants, has_ffi) -> {
+    l1 = if has_ffi then grants.push("ffi:libraries") else grants;
+    l2 = if l1.len == 0 then l1.push("ambient") else l1;
+    sort_dedup_str_list(l2)
+  },
+};
+
+/// Computes the framed BLAKE3-256 digest from in-memory [entries] and constructs a [DiamondDepSpec].
+///
+/// ## Params
+/// - [package]: Logical dotted package name. Builds a [DiamondDepSpec] directly from in-memory [entries] and
+///   [purity].
+diamond_dep_spec_from_entries(
+  package: Utf8String,
+  entries: [PackageByteEntry],
+  purity: DepPurity,
+) -> DiamondDepSpec = DiamondDepSpec(package:, digest: hash_package_byte_entries(entries), purity:);
+
+/// Builds an `O(1)` lookup [DiamondPinIndex] from a validated `PinFile` in `O(N)` time.
+diamond_pin_index_from_pin_file(pf: PinFile) -> DiamondPinIndex {
+  m = loop i {
+    initial .acc: Map(Utf8String, Digest) = Map();
+    while i < pf.entries.len;
+    acc' = match pf.entries[i] {
+      #outOfBounds -> acc,
+      e -> if e.kind is #pinBytes then acc.set(e.key, e.digest) else acc,
+    };
+  }.acc;
+  DiamondPinIndex(bytes_by_key: m)
+}
+
+/// Returns the count of indexed `bytes` entries in [idx].
+diamond_pin_index_len(idx: DiamondPinIndex) -> int = idx.bytes_by_key.len;
+
+/// Returns `true` when zero `bytes` entries are indexed in [idx].
+diamond_pin_index_is_empty(idx: DiamondPinIndex) -> bool = idx.bytes_by_key.len == 0;
+
+/// Zero-allocation `O(1)` lookup of a `bytes` digest by [canonical_key].
+diamond_pin_index_lookup_bytes(idx: DiamondPinIndex, canonical_key: Utf8String) -> Digest
+  | #none = match idx.bytes_by_key.get(canonical_key) { #notFound -> #none, d -> d };
+
+/// Zero-allocation `O(1)` verification comparing [actual] against the pinned digest for [canonical_key].
+diamond_pin_index_verify_digest_fast(
+  idx: DiamondPinIndex,
+  canonical_key: Utf8String,
+  actual: Digest,
+) -> bool = match idx.bytes_by_key.get(canonical_key) { #notFound -> false, d -> digest_eq(d, actual) };

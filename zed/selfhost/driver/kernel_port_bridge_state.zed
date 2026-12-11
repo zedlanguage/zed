@@ -1,0 +1,374 @@
+//! Shared state structs, `LimitTracker`, `BridgeAtomTable`, and argument/atom codecs for `kernel_port_bridge`
+//! and `kernel_port_bridge_ext`.
+//!
+//! Mirrors: crates/zed-driver/src/kernel_port_bridge.rs
+
+import driver.kernel_port_bridge_host.{VirtualPortHost, host_monotonic_ns_unchecked};
+
+import driver.kernel_port_bridge_tables.{RtPolicyTable, RtStoreTable, policy_err_to_builtin_atom};
+
+import driver.manifest_caps.{MainLimits};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import kernel.port.{MemoryPorts};
+
+import kernel.value_types.{ValArena, ValId, val_atom, val_get, val_i64, val_str};
+
+import num.int.{int_as_small};
+
+import rt.port_policy.{PolicyErr, policy_sat_add_u64, policy_sat_sub_u64};
+
+import rt.word_atoms.{i64_max, u64_max};
+
+import zir.bytes.{byte_list_to_str};
+
+/// Maximum single bounded I/O read/recv byte count (`64 MiB`).
+///
+/// ## Returns
+/// `67108864`.
+max_bounded_io_bytes() -> int = 67108864;
+
+/// Interned kernel atom symbols mirrored from `zed_codegen::AtomTable` for `KernelRtPortBridge`.
+///
+/// ## Fields
+/// - [div_by_zero]..[rate_limited]: Built-in failure and status atom symbols.
+/// - [log_port]: Symbol ID for the diagnostic `log` output port.
+struct BridgeAtomTable {
+  div_by_zero: SymId,
+  int_overflow: SymId,
+  out_of_bounds: SymId,
+  not_found: SymId,
+  stack_overflow: SymId,
+  type_mismatch: SymId,
+  alloc_failed: SymId,
+  invalid_utf8: SymId,
+  arity_mismatch: SymId,
+  timeout: SymId,
+  permission_denied: SymId,
+  io_error: SymId,
+  replay_mismatch: SymId,
+  invalid_limit: SymId,
+  ok: SymId,
+  full: SymId,
+  breaker_open: SymId,
+  contract_mismatch: SymId,
+  collision: SymId,
+  not_finite: SymId,
+  empty: SymId,
+  rate_limited: SymId,
+  log_port: SymId,
+}
+
+/// Interns all 23 [BridgeAtomTable] symbols explicitly into [interner].
+///
+/// ## Params
+/// - [interner]: Target `StringInterner`.
+///
+/// ## Returns
+/// Pair `(updated_interner, BridgeAtomTable)`.
+bridge_atom_table_from_interner(interner: StringInterner) -> (StringInterner, BridgeAtomTable) {
+  (i01, div_by_zero) = interner_intern(interner, "divByZero");
+  (i02, int_overflow) = interner_intern(i01, "intOverflow");
+  (i03, out_of_bounds) = interner_intern(i02, "outOfBounds");
+  (i04, not_found) = interner_intern(i03, "notFound");
+  (i05, stack_overflow) = interner_intern(i04, "stackOverflow");
+  (i06, type_mismatch) = interner_intern(i05, "typeMismatch");
+  (i07, alloc_failed) = interner_intern(i06, "allocFailed");
+  (i08, invalid_utf8) = interner_intern(i07, "invalidUtf8");
+  (i09, arity_mismatch) = interner_intern(i08, "arityMismatch");
+  (i10, timeout) = interner_intern(i09, "timeout");
+  (i11, permission_denied) = interner_intern(i10, "permissionDenied");
+  (i12, io_error) = interner_intern(i11, "ioError");
+  (i13, replay_mismatch) = interner_intern(i12, "replayMismatch");
+  (i14, invalid_limit) = interner_intern(i13, "invalidLimit");
+  (i15, ok) = interner_intern(i14, "ok");
+  (i16, full) = interner_intern(i15, "full");
+  (i17, breaker_open) = interner_intern(i16, "breakerOpen");
+  (i18, contract_mismatch) = interner_intern(i17, "contractMismatch");
+  (i19, collision) = interner_intern(i18, "collision");
+  (i20, not_finite) = interner_intern(i19, "notFinite");
+  (i21, empty) = interner_intern(i20, "empty");
+  (i22, rate_limited) = interner_intern(i21, "rateLimited");
+  (i23, log_port) = interner_intern(i22, "log");
+  tbl = BridgeAtomTable(
+    div_by_zero:,
+    int_overflow:,
+    out_of_bounds:,
+    not_found:,
+    stack_overflow:,
+    type_mismatch:,
+    alloc_failed:,
+    invalid_utf8:,
+    arity_mismatch:,
+    timeout:,
+    permission_denied:,
+    io_error:,
+    replay_mismatch:,
+    invalid_limit:,
+    ok:,
+    full:,
+    breaker_open:,
+    contract_mismatch:,
+    collision:,
+    not_finite:,
+    empty:,
+    rate_limited:,
+    log_port:,
+  );
+  (i23, tbl)
+}
+
+/// Deterministic runtime limit checker mirroring `zed_rt::LimitTracker`.
+///
+/// ## Fields
+/// - [limits]: Configured `MainLimits`.
+/// - [steps]: Cumulative observed step count.
+/// - [start_ns]: Optional anchored start monotonic timestamp in nanoseconds.
+/// - [carried_elapsed_ns]: Carried elapsed nanoseconds across clock re-anchoring.
+/// - [elapsed_ns]: Most recently observed total elapsed nanoseconds.
+struct LimitTracker {
+  limits: MainLimits,
+  steps: int,
+  start_ns: int | #none,
+  carried_elapsed_ns: int,
+  elapsed_ns: int,
+}
+
+/// Creates a fresh [LimitTracker] enforcing [limits].
+limit_tracker_new(limits: MainLimits) -> LimitTracker = LimitTracker(
+  limits:,
+  steps: 0,
+  start_ns: #none,
+  carried_elapsed_ns: 0,
+  elapsed_ns: 0,
+);
+
+/// Anchors [tr]'s start monotonic timestamp to [start_ns].
+limit_tracker_set_start_ns(tr: LimitTracker, start_ns: int) -> LimitTracker = tr with {
+  start_ns = start_ns,
+  carried_elapsed_ns = 0,
+  elapsed_ns = 0,
+};
+
+/// Advances [tr] by [delta_steps] and validates step, wall-time, heap, and stack bounds.
+///
+/// Returns `#ok(LimitTracker)` or `#err(raw_builtin_atom)` (`10`=`#timeout`, `7`=`#allocFailed`,
+/// `5`=`#stackOverflow`).
+limit_tracker_tick(
+  tr: LimitTracker,
+  delta_steps: int,
+  now_ns: int | #none,
+  live_heap_bytes: int,
+  stack_depth: int,
+) -> #ok(LimitTracker) | #err(int) {
+  raw_steps = tr.steps + delta_steps;
+  overflowed = raw_steps > u64_max();
+  next_steps = if overflowed then u64_max() else raw_steps;
+  step_breach = match tr.limits.max_steps { #none -> false, max_s -> overflowed || next_steps > max_s };
+  if step_breach { #err(10) } else {
+    (start1, elapsed1, wall_breach) = match now_ns {
+      #none -> (tr.start_ns, tr.elapsed_ns, false),
+      now -> {
+        st_ns = match tr.start_ns { #none -> now, s -> s };
+        el = policy_sat_add_u64(tr.carried_elapsed_ns, policy_sat_sub_u64(now, st_ns));
+        wb = match tr.limits.max_wall_ns { #none -> false, mw -> el > mw };
+        (st_ns, el, wb)
+      },
+    };
+    if wall_breach { #err(10) } else {
+      heap_breach = match tr.limits.max_heap_bytes { #none -> false, mh -> live_heap_bytes > mh };
+      if heap_breach { #err(7) } else {
+        stack_breach = match tr.limits.max_stack_depth { #none -> false, ms -> stack_depth > ms };
+        if stack_breach { #err(5) } else {
+          #ok(tr with { steps = next_steps, start_ns = start1, elapsed_ns = elapsed1 })
+        }
+      }
+    }
+  }
+}
+
+/// Bridges `zed-kernel` `PortHost::sync` and stdio pushes onto `VirtualPortHost`, `RtStoreTable`,
+/// `RtPolicyTable`, and [LimitTracker].
+///
+/// ## Fields
+/// - [mem]: In-memory kernel `MemoryPorts` state.
+/// - [host]: Pure `VirtualPortHost` providing filesystem, clock, stdio, proc, log, and socket ports.
+/// - [stores]: Transactional `RtStoreTable`.
+/// - [policies]: Resilience `RtPolicyTable`.
+/// - [limits]: Resource [LimitTracker].
+/// - [atoms]: Interned [BridgeAtomTable].
+struct KernelRtPortBridge {
+  mem: MemoryPorts,
+  host: VirtualPortHost,
+  stores: RtStoreTable,
+  policies: RtPolicyTable,
+  limits: LimitTracker,
+  atoms: BridgeAtomTable,
+}
+
+/// Maps a `zed_rt::builtin_atom` integer ID [raw] onto its interned kernel `ValId` atom.
+bridge_translate_builtin(br: KernelRtPortBridge, va: ValArena, raw: int) -> (ValArena, ValId) {
+  at = br.atoms;
+  sym = if raw == 1 { at.div_by_zero } else if raw == 2 { at.int_overflow } else if raw == 3 {
+    at.out_of_bounds
+  } else if raw == 4 { at.not_found } else if raw == 5 { at.stack_overflow } else if raw == 6 {
+    at.type_mismatch
+  } else if raw == 7 { at.alloc_failed } else if raw == 8 { at.invalid_utf8 } else if raw == 9 {
+    at.arity_mismatch
+  } else if raw == 10 { at.timeout } else if raw == 11 { at.permission_denied } else if raw == 12
+    || raw >= 20 && raw <= 35 { at.io_error } else if raw == 13 { at.replay_mismatch } else if raw == 14 {
+    at.invalid_limit
+  } else if raw == 15 { at.ok } else if raw == 16 { at.full } else if raw == 17 {
+    at.breaker_open
+  } else if raw == 18 { at.contract_mismatch } else if raw == 19 { at.collision } else if raw == 36 {
+    at.not_finite
+  } else if raw == 37 { at.empty } else if raw == 38 { at.rate_limited } else { SymId(raw:) };
+  val_atom(va, sym)
+}
+
+/// Maps a `PolicyErr` onto its kernel failure atom `ValId`.
+bridge_map_policy_err(br: KernelRtPortBridge, va: ValArena, err: PolicyErr) -> (
+  ValArena,
+  ValId,
+) = bridge_translate_builtin(br, va, policy_err_to_builtin_atom(err));
+
+/// Ticks [br]'s [LimitTracker] using the host's unchecked monotonic clock.
+bridge_check_limits(br: KernelRtPortBridge, va: ValArena) -> #ok((KernelRtPortBridge, ValArena))
+  | #err((KernelRtPortBridge, ValArena, ValId)) {
+  now_ns = host_monotonic_ns_unchecked(br.host);
+  match limit_tracker_tick(br.limits, 1, now_ns, 0, 0) {
+    #ok(tr1) -> #ok((br with { limits = tr1 }, va)),
+    #err(raw_atom) -> {
+      (va1, av) = bridge_translate_builtin(br, va, raw_atom);
+      #err((br, va1, av))
+    },
+  }
+}
+
+/// Checks capability flag [permitted] before running [bridge_check_limits], returning `#permissionDenied` on
+/// denial.
+bridge_admit(br: KernelRtPortBridge, va: ValArena, permitted: bool) -> #ok((KernelRtPortBridge, ValArena))
+  | #err((KernelRtPortBridge, ValArena, ValId)) = if permitted { bridge_check_limits(br, va) } else {
+  (va1, av) = val_atom(va, br.atoms.permission_denied);
+  #err((br, va1, av))
+};
+
+/// Extracts a string argument at [idx] from [args], or `#typeMismatch`.
+bridge_arg_str(br: KernelRtPortBridge, va: ValArena, args: [ValId], idx: int) -> #ok(Utf8String)
+  | #err((ValArena, ValId)) = if idx < 0 || idx >= args.len {
+  #err(val_atom(va, br.atoms.type_mismatch))
+} else {
+  vid = args[idx] else #outOfBounds -> ValId(raw: 0);
+  match val_get(va, vid) { #str(s) -> #ok(s), _ -> #err(val_atom(va, br.atoms.type_mismatch)) }
+};
+
+/// Extracts a raw-bytes argument at [idx] from [args], or `#typeMismatch`.
+bridge_arg_bytes(br: KernelRtPortBridge, va: ValArena, args: [ValId], idx: int) -> #ok([int])
+  | #err((ValArena, ValId)) = if idx < 0 || idx >= args.len {
+  #err(val_atom(va, br.atoms.type_mismatch))
+} else {
+  vid = args[idx] else #outOfBounds -> ValId(raw: 0);
+  match val_get(va, vid) { #bytes(bs) -> #ok(bs), _ -> #err(val_atom(va, br.atoms.type_mismatch)) }
+};
+
+/// Extracts an `i64` integer argument at [idx] from [args], or `#intOverflow`/`#typeMismatch`.
+bridge_arg_i64(br: KernelRtPortBridge, va: ValArena, args: [ValId], idx: int) -> #ok(int)
+  | #err((ValArena, ValId)) = if idx < 0 || idx >= args.len {
+  #err(val_atom(va, br.atoms.type_mismatch))
+} else {
+  vid = args[idx] else #outOfBounds -> ValId(raw: 0);
+  match val_get(va, vid) {
+    #int(n) -> match int_as_small(n) { #none -> #err(val_atom(va, br.atoms.int_overflow)), v -> #ok(v) },
+    _ -> #err(val_atom(va, br.atoms.type_mismatch)),
+  }
+};
+
+/// Extracts a non-negative `u64` integer argument at [idx] from [args], or `#invalidLimit`.
+bridge_arg_u64(br: KernelRtPortBridge, va: ValArena, args: [ValId], idx: int) -> #ok(int)
+  | #err((ValArena, ValId)) = match bridge_arg_i64(br, va, args, idx) {
+  #err(e) -> #err(e),
+  #ok(n) -> if n < 0 then #err(val_atom(va, br.atoms.invalid_limit)) else #ok(n),
+};
+
+/// Extracts a boolean argument at [idx] from [args], or `#typeMismatch`.
+bridge_arg_bool(br: KernelRtPortBridge, va: ValArena, args: [ValId], idx: int) -> #ok(bool)
+  | #err((ValArena, ValId)) = if idx < 0 || idx >= args.len {
+  #err(val_atom(va, br.atoms.type_mismatch))
+} else {
+  vid = args[idx] else #outOfBounds -> ValId(raw: 0);
+  match val_get(va, vid) { #bool(b) -> #ok(b), _ -> #err(val_atom(va, br.atoms.type_mismatch)) }
+};
+
+/// Extracts a bounded byte count (`0..=max_bounded_io_bytes()`) at [idx], or `#invalidLimit`.
+bridge_arg_max_bytes(br: KernelRtPortBridge, va: ValArena, args: [ValId], idx: int) -> #ok(int)
+  | #err((ValArena, ValId)) = match bridge_arg_u64(br, va, args, idx) {
+  #err(e) -> #err(e),
+  #ok(req) -> if req > max_bounded_io_bytes() then #err(val_atom(va, br.atoms.invalid_limit)) else #ok(req),
+};
+
+/// Extracts a tuple of UTF-8 strings at [idx] from [args], or `#typeMismatch`.
+bridge_arg_str_list(br: KernelRtPortBridge, va: ValArena, args: [ValId], idx: int) -> #ok([Utf8String])
+  | #err((ValArena, ValId)) = if idx < 0 || idx >= args.len {
+  #err(val_atom(va, br.atoms.type_mismatch))
+} else {
+  vid = args[idx] else #outOfBounds -> ValId(raw: 0);
+  match val_get(va, vid) {
+    #tuple(items) -> {
+      st = loop i {
+        initial .out: [Utf8String] = [];
+        initial .ok = true;
+        while i < items.len && ok;
+        item = items[i] else #outOfBounds -> ValId(raw: 0);
+        match val_get(va, item) {
+          #str(s) -> {
+            out' = out.push(s);
+          },
+          _ -> {
+            ok' = false;
+          },
+        };
+      };
+      if st.ok then #ok(st.out) else #err(val_atom(va, br.atoms.type_mismatch))
+    },
+    _ -> #err(val_atom(va, br.atoms.type_mismatch)),
+  }
+};
+
+/// Converts a `u64` integer [v] to a kernel `Value::Int` if `<= i64_max()`, else `#intOverflow`.
+bridge_u64_val(br: KernelRtPortBridge, va: ValArena, v: int) -> (ValArena, ValId) = if v < 0
+  || v > i64_max() { val_atom(va, br.atoms.int_overflow) } else { val_i64(va, v) };
+
+/// Decodes UTF-8 [bytes] into `Value::Str`, returning `#invalidUtf8` on invalid sequences.
+bridge_bytes_to_str_val(br: KernelRtPortBridge, va: ValArena, bytes: [int]) -> (
+  ValArena,
+  ValId,
+) = match byte_list_to_str(bytes) {
+  #badEncoding -> val_atom(va, br.atoms.invalid_utf8),
+  s -> val_str(va, s),
+};
+
+/// Result returned by one `#sync` sub-dispatcher on [KernelRtPortBridge].
+///
+/// ## Variants
+/// - [#syncHandled]: Sub-operation matched; carries `(next_bridge, next_va, result_val)`.
+/// - [#syncUnhandled]: Sub-operation code belongs to another dispatcher or is unknown.
+type SyncStepRes = #syncHandled(KernelRtPortBridge, ValArena, ValId) | #syncUnhandled;
+
+/// Wraps a `#err((va, val))` argument decode failure into [SyncStepRes].
+sync_arg_fail(br: KernelRtPortBridge, pair: (ValArena, ValId)) -> SyncStepRes {
+  (va1, v1) = pair;
+  #syncHandled(br, va1, v1)
+}
+
+/// Wraps a `#err((br, va, val))` limit/capability denial into [SyncStepRes].
+sync_admit_fail(t: (KernelRtPortBridge, ValArena, ValId)) -> SyncStepRes {
+  (br1, va1, v1) = t;
+  #syncHandled(br1, va1, v1)
+}
+
+/// Translates a raw builtin atom error [raw] into a handled [SyncStepRes].
+sync_atom_fail(br: KernelRtPortBridge, va: ValArena, raw: int) -> SyncStepRes {
+  (va1, av) = bridge_translate_builtin(br, va, raw);
+  #syncHandled(br, va1, av)
+}

@@ -1,0 +1,299 @@
+//! Tier-2 disjoint-write witness extraction for live reachable `ThetaBody` regions whose keyed collection
+//! updates target pairwise-distinct constant keys (`R5-03/ddg-trace-cert`).
+//!
+//! Mirrors: crates/zed-driver/src/ddg_emit_rec.rs
+
+import verify.trace_order_types.{DisjointWriteWitness};
+
+import zir.arr.{get_int, sort_ints};
+
+import zir.ddg_rank.{DdgEdgeRank, OptValueId, ValueDdgRank, VersionRank};
+
+import zir.ir.{RegionKind, ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+/// Per-region accumulator for constant write keys inside a candidate `#thetaBody` region.
+///
+/// ## Variants
+/// - `#dwKeys`: Collected `(keys, last_target_value)` from keyed writes so far.
+/// - `#dwPoison`: Region invalidated by `#writeHoleSlot` or a non-constant key.
+local type DisjointAccum = #dwKeys([int], ValueId) | #dwPoison;
+
+/// Result returned by [extract_disjoint_write_witnesses_impl].
+///
+/// ## Fields
+/// - [module]: Updated `ZirModule` with upgraded `#tier2DisjointWrite` rank entries.
+/// - [claimed]: Updated claimed `ValueId` set.
+/// - [witnesses]: Appended `DisjointWriteWitness` list.
+struct DisjointExtractResult { module: ZirModule, claimed: Set(int), witnesses: [DisjointWriteWitness] }
+
+/// Resolves [vid] to an unsigned 64-bit constant integer (`0..=u64::MAX`), or `#none`.
+///
+/// Mirrors `ddg_emit_rec::resolve_const_u64`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [vid]: Candidate constant `ValueId`.
+///
+/// ## Returns
+/// `#some(n)` when [vid] is produced by a non-negative `u64` integer constant node, else `#none`.
+local resolve_const_u64(module: ZirModule, vid: ValueId) -> #none | #some(int) = if vid < 0
+  || vid >= module.values.len { #none } else {
+  match module.values[vid] {
+    #outOfBounds -> #none,
+    vdef -> match vdef.origin {
+      #regionParam(_, _) -> #none,
+      #nodeOutput(nid, _) -> if nid < 0 || nid >= module.nodes.len { #none } else {
+        match module.nodes[nid] {
+          #outOfBounds -> #none,
+          nd -> match nd.kind {
+            #constVal(cid) -> if cid < 0 || cid >= module.consts.len { #none } else {
+              match module.consts[cid] {
+                #outOfBounds -> #none,
+                #int(i) -> if i >= 0 && i <= 18446744073709551615 then #some(i) else #none,
+                _ -> #none,
+              }
+            },
+            _ -> #none,
+          },
+        }
+      },
+    },
+  }
+};
+
+/// Returns `true` iff [op] is a keyed collection write eligible for Tier-2 disjoint-write partitioning.
+///
+/// ## Params
+/// - [op]: Primitive opcode.
+///
+/// ## Returns
+/// `true` for `#arraySet`, `#mapSet`, `#mapRemove`, `#setInsert`, and `#setRemove`.
+local is_keyed_write_prim(op: PrimOp) -> bool = match op {
+  #arraySet -> true,
+  #mapSet -> true,
+  #mapRemove -> true,
+  #setInsert -> true,
+  #setRemove -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff sorted ascending [keys] contains any adjacent duplicate pair.
+///
+/// ## Params
+/// - [keys]: Ascending sorted integer array.
+///
+/// ## Returns
+/// `true` if any `keys[i] == keys[i + 1]`.
+local has_adjacent_dup(keys: [int]) -> bool = loop i {
+  initial .dup = false;
+  while i + 1 < keys.len && !dup;
+  if get_int(keys, i, 0) == get_int(keys, i + 1, 1) {
+    dup' = true;
+  };
+}.dup;
+
+/// Updates `ranks[pos].edge_rank` in place at `RC=1` when [pos] is in bounds.
+///
+/// ## Params
+/// - [ranks]: Owned `ValueDdgRank` array.
+/// - [pos]: Target index.
+/// - [er]: Replacement `DdgEdgeRank`.
+///
+/// ## Returns
+/// Updated `[ValueDdgRank]`.
+local set_rank_edge(ranks: [ValueDdgRank], pos: int, er: DdgEdgeRank) -> [ValueDdgRank] = if pos < 0
+  || pos >= ranks.len { ranks } else {
+  match ranks[pos] {
+    #outOfBounds -> ranks,
+    cur -> ranks.set(pos, cur with { edge_rank = er }) else #outOfBounds -> [],
+  }
+};
+
+/// Collects per-region keyed write accumulators across live `#thetaBody` regions.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [live_thetas]: Live `#thetaBody` region IDs.
+///
+/// ## Returns
+/// Pair `(per_region_map, deterministic_region_order)`.
+local scan_disjoint_writes(module: ZirModule, live_thetas: Set(int)) -> (
+  Map(int, DisjointAccum),
+  [RegionId],
+) {
+  st = loop nid {
+    initial .per_reg: Map(int, DisjointAccum) = Map();
+    initial .order: [RegionId] = [];
+    while nid < module.nodes.len;
+    (np, no) = match module.nodes[nid] {
+      #outOfBounds -> (per_reg, order),
+      nd -> match nd.kind {
+        #prim(op) -> if !live_thetas.contains(nd.region) { (per_reg, order) } else if op is #writeHoleSlot {
+          (per_reg.set(nd.region, #dwPoison), order)
+        } else if !is_keyed_write_prim(op) { (per_reg, order) } else {
+          key_opt = match zir_node_inputs(module, nid) {
+            #none -> #none,
+            #some(ins) -> if ins.len > 1 then resolve_const_u64(module, get_int(ins, 1, -1)) else #none,
+          };
+          tgt_opt = match zir_node_outputs(module, nid) {
+            #none -> #none,
+            #some(outs) -> if outs.len > 0 then #some(get_int(outs, 0, -1)) else #none,
+          };
+          empty_ks: [int] = [];
+          (cur_acc, ord1) = match per_reg.get(nd.region) {
+            #notFound -> (#dwKeys(empty_ks, 0), order.push(nd.region)),
+            existing -> (existing, order),
+          };
+          next_acc = match (cur_acc, key_opt, tgt_opt) {
+            (#dwKeys(ks, _), #some(k), #some(tv)) -> #dwKeys(ks.push(k), tv),
+            _ -> #dwPoison,
+          };
+          (per_reg.set(nd.region, next_acc), ord1)
+        },
+        _ -> (per_reg, order),
+      },
+    };
+    per_reg' = np;
+    order' = no;
+  };
+  (st.per_reg, st.order)
+}
+
+/// Extracts Tier-2 disjoint-write witnesses strictly for live reachable `#thetaBody` regions whose keyed
+/// collection updates target distinct constant keys.
+///
+/// Mirrors `ddg_emit_rec::extract_disjoint_write_witnesses`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule` whose `ddg_ranks` entries are upgraded in place.
+/// - [theta_bodies]: Reachable `Theta` body region IDs.
+/// - [rank_idx]: Map from `ValueId` to index in `module.ddg_ranks`.
+/// - [claimed0]: Already-claimed `ValueId` set.
+/// - [out0]: Initial `DisjointWriteWitness` list.
+///
+/// ## Returns
+/// [DisjointExtractResult] with upgraded module, updated claimed set, and witnesses.
+extract_disjoint_write_witnesses_impl(
+  module: ZirModule,
+  theta_bodies: [RegionId],
+  rank_idx: Map(int, int),
+  claimed0: Set(int),
+  out0: [DisjointWriteWitness],
+) -> DisjointExtractResult {
+  live_thetas = loop i {
+    initial .s: Set(int) = Set();
+    while i < theta_bodies.len;
+    rid = get_int(theta_bodies, i, -1);
+    is_tb = if rid >= 0 && rid < module.regions.len {
+      match module.regions[rid] { #outOfBounds -> false, r -> r.kind == #thetaBody }
+    } else { false };
+    if is_tb {
+      s' = s.insert(rid);
+    };
+  }.s;
+  if live_thetas.len == 0 { DisjointExtractResult(module:, claimed: claimed0, witnesses: out0) } else {
+    (per_reg, region_order) = scan_disjoint_writes(module, live_thetas);
+    ranks0 = module.ddg_ranks;
+    m_base = module with { ddg_ranks = [] };
+    fin = loop i {
+      initial .ranks = ranks0;
+      initial .claimed = claimed0;
+      initial .out = out0;
+      while i < region_order.len;
+      rid = get_int(region_order, i, -1);
+      (nr, nc, no) = match per_reg.get(rid) {
+        #dwKeys(raw_keys, target_value) -> {
+          keys = sort_ints(raw_keys);
+          valid_tgt = if target_value >= 0 && target_value < m_base.values.len {
+            match m_base.values[target_value] { #outOfBounds -> false, v -> v.region == rid }
+          } else { false };
+          if keys.len < 2 || has_adjacent_dup(keys) || claimed.contains(target_value) || !valid_tgt {
+            (ranks, claimed, out)
+          } else {
+            match rank_idx.get(target_value) {
+              #notFound -> (ranks, claimed, out),
+              r_pos -> {
+                wid = if out.len > 4294967295 then 4294967295 else out.len;
+                ranks1 = set_rank_edge(ranks, r_pos, #tier2DisjointWrite(wid));
+                w = DisjointWriteWitness(witness_id: wid, target_value:, region: rid, partition_keys: keys);
+                (ranks1, claimed.insert(target_value), out.push(w))
+              },
+            }
+          }
+        },
+        _ -> (ranks, claimed, out),
+      };
+      ranks' = nr;
+      claimed' = nc;
+      out' = no;
+    };
+    DisjointExtractResult(
+      module: m_base with { ddg_ranks = fin.ranks },
+      claimed: fin.claimed,
+      witnesses: fin.out,
+    )
+  }
+}
+
+/// Returns `true` for branch-induced region kinds.
+ddg_is_branch_region(kind: RegionKind) -> bool = match kind {
+  #gammaBranch -> true,
+  #elseBody -> true,
+  #elseHandler -> true,
+  #parBoolBranch -> true,
+  _ -> false,
+};
+
+/// Classifies the `DdgEdgeRank` and source `OptValueId` for node outputs.
+ddg_classify_node_edge(
+  kind: NodeKind,
+  rk: RegionKind,
+  inputs: [ValueId],
+  max_dep: #none | #some((VersionRank, ValueId)),
+  rec_func_scc: int ->? int,
+  rank_by_val: [VersionRank | #none],
+) -> (DdgEdgeRank, OptValueId) {
+  dep_val: OptValueId = match max_dep {
+    #none -> #none,
+    #some(pair) -> {
+      (_, v) = pair;
+      #some(v)
+    },
+  };
+  match kind {
+    #apply(#direct(callee)) -> if rec_func_scc.contains(callee) {
+      scc_id = rec_func_scc.get(callee) else #notFound -> 0;
+      (#tier3RecCall(scc_id), dep_val)
+    } else if ddg_is_branch_region(rk) { (#tier2BranchInduced, dep_val) } else { (#tier1Static, dep_val) },
+    #prim(op) -> {
+      is_read = match op {
+        #arrayGet -> true,
+        #mapGet -> true,
+        #bytesGet -> true,
+        #rangeGet -> true,
+        #strCharAt -> true,
+        #strByteAt -> true,
+        #collPatch -> true,
+        _ -> false,
+      };
+      if is_read && inputs.len > 0 {
+        cv = inputs[0] else #outOfBounds -> -1;
+        if cv >= 0 && cv < rank_by_val.len {
+          match rank_by_val[cv] {
+            #outOfBounds -> (#tier1Static, dep_val),
+            #none -> (#tier1Static, dep_val),
+            cr -> (#tier2VersionedRead(cr.epoch), #some(cv)),
+          }
+        } else { (#tier1Static, dep_val) }
+      } else if ddg_is_branch_region(rk) { (#tier2BranchInduced, dep_val) } else { (#tier1Static, dep_val) }
+    },
+    #gamma(_) -> (#tier2BranchInduced, dep_val),
+    #elseHandle(_, _, _) -> (#tier2BranchInduced, dep_val),
+    #parBool(_, _, _) -> (#tier2BranchInduced, dep_val),
+    _ -> if ddg_is_branch_region(rk) then (#tier2BranchInduced, dep_val) else (#tier1Static, dep_val),
+  }
+}

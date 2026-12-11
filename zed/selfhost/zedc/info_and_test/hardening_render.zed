@@ -1,0 +1,255 @@
+//! Plain-text and RFC 8259 JSON (`zedc.test.hardening.v1`) rendering and result structs for `zedc test`
+//! hardening probes (`--distrust`, `--hostile`, `--fault-all`).
+//!
+//! Mirrors: crates/zedc/src/info_and_test/hardening_render.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.text_util.{diag_int_dec};
+
+import syntax.format.text_util.{join_balanced};
+
+import zedc.core.json_writer.{
+  JsonWriter,
+  jw_begin_field_arr,
+  jw_begin_field_obj,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+};
+
+/// Result of `--distrust` deterministic boundary probing on one scalar function (`DistrustFnResult`).
+///
+/// ## Fields
+/// - [name]: Function name.
+/// - [probes_run]: Total boundary input combinations tested.
+/// - [failures]: Failure diagnostic lines (empty on pass).
+struct DistrustFnResult { name: Utf8String, probes_run: int, failures: [Utf8String] }
+
+/// Verdict for one of the 6 `--hostile` adversarial environment profiles (`HostileProfileVerdict`).
+///
+/// ## Fields
+/// - [profile]: Profile name (`"clock_frozen"`, `"clock_backwards"`, `"rng_const_zero"`, `"rng_const_one"`,
+///   `"io_empty_fail"`, or `"numeric_extremes"`).
+/// - [passed]: `true` when the module survived this profile.
+/// - [detail]: Human-readable explanation.
+struct HostileProfileVerdict { profile: Utf8String, passed: bool, detail: Utf8String }
+
+/// Single discovered fault-injection site inside ZIR (`FaultSiteInfo`).
+///
+/// ## Fields
+/// - [handled]: Whether the fault site is handled.
+struct FaultSiteInfo { handled: bool }
+
+/// Summary of `--fault-all` bounded exhaustive multi-fault site exploration (`FaultAllSummary`).
+///
+/// ## Fields
+/// - [sites]: Discovered fault sites.
+/// - [total_combinations]: Exact `2^sites.len` (capped at `2^63` / `i64::MAX`).
+/// - [explored_count]: `min(total_combinations, budget)`.
+/// - [truncated_by_budget]: `true` when budget or 64-bit cap truncated exploration.
+/// - [budget]: Configured `--fault-budget`.
+/// - [unhandled_sites]: Number of sites with `handled == false`.
+struct FaultAllSummary {
+  sites: [FaultSiteInfo],
+  total_combinations: int,
+  explored_count: int,
+  truncated_by_budget: bool,
+  budget: int,
+  unhandled_sites: int,
+}
+
+/// Appends the `"distrust"` JSON section onto [w_in].
+local write_distrust_json(w_in: JsonWriter, ds: [DistrustFnResult]) -> JsonWriter {
+  totals = loop i {
+    initial .probes = 0;
+    initial .fails = 0;
+    while i < ds.len;
+    (probes', fails') = match ds[i] {
+      #outOfBounds -> (probes, fails),
+      r -> (probes + r.probes_run, fails + r.failures.len),
+    };
+  };
+  w0 = jw_field_int(jw_begin_field_obj(w_in, "distrust"), "functions_probed", ds.len);
+  w1 = jw_begin_field_arr(
+    jw_field_int(jw_field_int(w0, "probes_run", totals.probes), "failures", totals.fails),
+    "results",
+  );
+  w2 = loop i {
+    initial .w = w1;
+    while i < ds.len;
+    w' = match ds[i] {
+      #outOfBounds -> w,
+      r -> {
+        a0 = jw_field_int(jw_field_str(jw_begin_obj(w), "function", r.name), "probes_run", r.probes_run);
+        jw_end_obj(jw_field_bool(a0, "passed", r.failures.len == 0))
+      },
+    };
+  }.w;
+  jw_end_obj(jw_end_arr(w2))
+}
+
+/// Appends the `"hostile"` JSON section onto [w_in].
+local write_hostile_json(w_in: JsonWriter, hs: [HostileProfileVerdict]) -> JsonWriter {
+  passed = loop i {
+    initial .acc = 0;
+    while i < hs.len;
+    acc' = match hs[i] { #outOfBounds -> acc, v -> if v.passed then acc + 1 else acc };
+  }.acc;
+  failed = hs.len - passed;
+  w0 = jw_field_bool(jw_begin_field_obj(w_in, "hostile"), "universal", failed == 0);
+  w1 = jw_begin_field_arr(
+    jw_field_int(jw_field_int(w0, "passed_count", passed), "failed_count", failed),
+    "profiles",
+  );
+  w2 = loop i {
+    initial .w = w1;
+    while i < hs.len;
+    w' = match hs[i] {
+      #outOfBounds -> w,
+      v -> {
+        a0 = jw_field_bool(jw_field_str(jw_begin_obj(w), "profile", v.profile), "passed", v.passed);
+        jw_end_obj(jw_field_str(a0, "detail", v.detail))
+      },
+    };
+  }.w;
+  jw_end_obj(jw_end_arr(w2))
+}
+
+/// Appends the `"fault_all"` JSON section onto [w_in].
+local write_fault_json(w_in: JsonWriter, fa: FaultAllSummary) -> JsonWriter {
+  w0a = jw_field_int(jw_begin_field_obj(w_in, "fault_all"), "site_count", fa.sites.len);
+  w0 = jw_field_int(w0a, "total_combinations", fa.total_combinations);
+  w0b = jw_field_int(w0, "explored_count", fa.explored_count);
+  w1 = jw_field_bool(w0b, "truncated_by_budget", fa.truncated_by_budget);
+  jw_end_obj(jw_field_int(jw_field_int(w1, "budget", fa.budget), "unhandled_sites", fa.unhandled_sites))
+}
+
+/// Renders hardening probe results as deterministic `zedc.test.hardening.v1` JSON.
+///
+/// Mirrors `hardening_render::render_json` byte-for-byte.
+///
+/// ## Params
+/// - [file]: Source file path label.
+/// - [ok]: `true` when all enabled probes passed.
+/// - [distrust]: Optional `--distrust` results.
+/// - [hostile]: Optional `--hostile` verdicts.
+/// - [fault]: Optional `--fault-all` summary.
+///
+/// ## Returns
+/// Canonical RFC 8259 JSON string.
+render_hardening_json(
+  file: Utf8String,
+  ok: bool,
+  distrust: [DistrustFnResult] | #none,
+  hostile: [HostileProfileVerdict] | #none,
+  fault: FaultAllSummary | #none,
+) -> Utf8String {
+  w0a = jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.test.hardening.v1");
+  w0 = jw_field_bool(jw_field_str(w0a, "file", file), "ok", ok);
+  w1 = match distrust { #none -> w0, ds -> write_distrust_json(w0, ds) };
+  w2 = match hostile { #none -> w1, hs -> write_hostile_json(w1, hs) };
+  w3 = match fault { #none -> w2, fa -> write_fault_json(w2, fa) };
+  jw_finish(jw_end_obj(w3))
+}
+
+/// Appends plain-text `--distrust` section lines onto [parts].
+local append_distrust_plain(parts: [Utf8String], ds: [DistrustFnResult]) -> [Utf8String] {
+  t = loop i {
+    initial .pr = 0;
+    initial .fl = 0;
+    while i < ds.len;
+    (pr', fl') = match ds[i] { #outOfBounds -> (pr, fl), r -> (pr + r.probes_run, fl + r.failures.len) };
+  };
+  hdr = "\n  distrust: "
+    ++ diag_int_dec(ds.len)
+    ++ " fn(s), "
+    ++ diag_int_dec(t.pr)
+    ++ " probe(s), "
+    ++ diag_int_dec(t.fl)
+    ++ " failure(s)";
+  loop i {
+    initial .acc = parts.push(hdr);
+    while i < ds.len;
+    acc' = match ds[i] {
+      #outOfBounds -> acc,
+      r -> loop k {
+        initial .a = acc;
+        while k < r.failures.len;
+        a' = a.push("\n    FAIL " ++ (r.failures[k] else #outOfBounds -> ""));
+      }.a,
+    };
+  }.acc
+}
+
+/// Appends plain-text `--hostile` section lines onto [parts].
+local append_hostile_plain(parts: [Utf8String], hs: [HostileProfileVerdict]) -> [Utf8String] {
+  passed = loop i {
+    initial .cnt = 0;
+    while i < hs.len;
+    cnt' = match hs[i] { #outOfBounds -> cnt, v -> if v.passed then cnt + 1 else cnt };
+  }.cnt;
+  univ = if passed == hs.len then "true" else "false";
+  hdr = "\n  hostile: universal="
+    ++ univ
+    ++ " ("
+    ++ diag_int_dec(passed)
+    ++ "/"
+    ++ diag_int_dec(hs.len)
+    ++ " passed)";
+  loop i {
+    initial .acc = parts.push(hdr);
+    while i < hs.len;
+    acc' = match hs[i] {
+      #outOfBounds -> acc,
+      v -> acc.push("\n    " ++ (if v.passed then "PASS " else "FAIL ") ++ v.profile ++ ": " ++ v.detail),
+    };
+  }.acc
+}
+
+/// Renders hardening probe results as human-readable plain text.
+///
+/// Mirrors `hardening_render::render_plain` byte-for-byte.
+///
+/// ## Params
+/// - [file]: Source file path label.
+/// - [ok]: `true` when all enabled probes passed.
+/// - [distrust]: Optional `--distrust` results.
+/// - [hostile]: Optional `--hostile` verdicts.
+/// - [fault]: Optional `--fault-all` summary.
+///
+/// ## Returns
+/// Plain text summary.
+render_hardening_plain(
+  file: Utf8String,
+  ok: bool,
+  distrust: [DistrustFnResult] | #none,
+  hostile: [HostileProfileVerdict] | #none,
+  fault: FaultAllSummary | #none,
+) -> Utf8String {
+  p0: [Utf8String] = ["hardening " ++ file ++ " (" ++ (if ok then "PASS" else "FAIL") ++ ")"];
+  p1 = match distrust { #none -> p0, ds -> append_distrust_plain(p0, ds) };
+  p2 = match hostile { #none -> p1, hs -> append_hostile_plain(p1, hs) };
+  p3 = match fault {
+    #none -> p2,
+    fa -> {
+      tr_s = if fa.truncated_by_budget then "true" else "false";
+      line = "\n  fault-all: "
+        ++ diag_int_dec(fa.sites.len)
+        ++ " site(s), "
+        ++ diag_int_dec(fa.explored_count)
+        ++ "/"
+        ++ diag_int_dec(fa.total_combinations)
+        ++ " combo(s) explored (truncated="
+        ++ tr_s
+        ++ ", unhandled="
+        ++ diag_int_dec(fa.unhandled_sites)
+        ++ ")";
+      p2.push(line)
+    },
+  };
+  join_balanced(p3)
+}
