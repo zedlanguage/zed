@@ -105,3 +105,150 @@ fn resolve_ad_target_fallback_and_builtin_guards() {
         None
     );
 }
+
+#[test]
+fn ad_post_facets_rejects_impure_inline_lambda_and_allows_pure_inline_lambda() {
+    use crate::ad::E_AD_IMPURE_CALLEE;
+    use crate::{CheckConfig, check_unit_with_config};
+
+    let impure_src =
+        "main() -> (f64, f64) = jvp((x: f64) -> { print(\"side\"); x * x }, 2.0, 1.0);\n";
+    let mut interner = Interner::new();
+    let parsed = parse_module(FileId(0), impure_src, &mut interner);
+    let prelude = standard_prelude_with_collections(&mut interner);
+    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+    let typed = check_unit_with_config(
+        &parsed.arena,
+        &parsed.top_decls,
+        &resolved,
+        &mut interner,
+        Some(impure_src),
+        CheckConfig::DOT_ASSIGN,
+    );
+    assert!(
+        typed
+            .diags
+            .as_slice()
+            .iter()
+            .any(|d| d.code == E_AD_IMPURE_CALLEE),
+        "expected E_AD_IMPURE_CALLEE on impure inline lambda, got: {:?}",
+        typed
+            .diags
+            .as_slice()
+            .iter()
+            .map(|d| d.code)
+            .collect::<Vec<_>>()
+    );
+
+    // Negative control: pure inline lambda must NOT emit E_AD_IMPURE_CALLEE.
+    let pure_src = "main() -> (f64, f64) = jvp((x: f64) -> x * x, 2.0, 1.0);\n";
+    let mut interner2 = Interner::new();
+    let parsed2 = parse_module(FileId(0), pure_src, &mut interner2);
+    let prelude2 = standard_prelude_with_collections(&mut interner2);
+    let resolved2 = resolve_unit(&parsed2.arena, &parsed2.top_decls, &interner2, &prelude2);
+    let typed2 = check_unit_with_config(
+        &parsed2.arena,
+        &parsed2.top_decls,
+        &resolved2,
+        &mut interner2,
+        Some(pure_src),
+        CheckConfig::DOT_ASSIGN,
+    );
+    assert!(
+        !typed2
+            .diags
+            .as_slice()
+            .iter()
+            .any(|d| d.code == E_AD_IMPURE_CALLEE),
+        "unexpected E_AD_IMPURE_CALLEE on pure inline lambda: {:?}",
+        typed2.diags
+    );
+}
+
+#[test]
+fn ad_wire_post_and_rt_compile_security_edge_paths() {
+    use crate::ad::E_AD_SHAPE_MISMATCH;
+    use crate::facet_wire::check_typed_unit_facets;
+    use crate::rt_compile_wire::E_RT_COMPILE_REFUSED;
+    use crate::{CheckConfig, check_unit_with_config};
+
+    let run = |src: &str| {
+        let mut interner = Interner::new();
+        let parsed = parse_module(FileId(0), src, &mut interner);
+        assert!(parsed.errors.is_empty(), "parse errors in:\n{src}");
+        let prelude = standard_prelude_with_collections(&mut interner);
+        let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+        let mut typed = check_unit_with_config(
+            &parsed.arena,
+            &parsed.top_decls,
+            &resolved,
+            &mut interner,
+            Some(src),
+            CheckConfig::DOT_ASSIGN,
+        );
+        check_typed_unit_facets(
+            &mut typed,
+            &parsed.arena,
+            &parsed.top_decls,
+            &resolved,
+            &mut interner,
+        );
+        typed
+    };
+
+    // AD shape mismatch, grad arity != 2*m, layout alias lookup, and symbolic array extent.
+    let t_shape = run(
+        "f(x: f64[2]) -> f64 = 0.0;\nmain() -> (f64, f64) = jvp(f, [1.0, 2.0], [1.0, 2.0, 3.0]);\n",
+    );
+    assert!(
+        t_shape
+            .diags
+            .as_slice()
+            .iter()
+            .any(|d| d.code == E_AD_SHAPE_MISMATCH)
+    );
+    let _ = run("g(x: f64) -> f64 = x * x;\nmain() -> f64 = grad(g, 2.0);\n");
+    let _ = run(
+        "type Mat2 = f64[2, 2] with layout(rowMajor);\nmain(a: Mat2, b: Mat2) -> f64[2, 2] = matmul(a, b);\n",
+    );
+    let _ = run(
+        "f(x: f64[n]) -> f64 = 0.0;\nmain(a: f64[n], b: f64[n]) -> (f64, f64) = jvp(f, a, b);\n",
+    );
+
+    // `rt_compile_wire`: @cryptosafe caller + target, impure target + memLimit, too many args,
+    // non-positive workLimit, and #untrusted static arg.
+    let t_crypto = run(
+        "@cryptosafe\nhelper(x: int, y: int) -> int = x + y;\n@cryptosafe\nmain() -> int { f = compile(helper, 1); f(2) }\n",
+    );
+    assert!(
+        t_crypto
+            .diags
+            .as_slice()
+            .iter()
+            .filter(|d| d.code == E_RT_COMPILE_REFUSED)
+            .count()
+            >= 2
+    );
+    let t_impure = run(
+        "impure(x: int, y: int) -> int { print(\"x\"); x + y }\nmain() -> int { f = compile(impure, 1, memLimit: 100); f(2) }\n",
+    );
+    assert!(
+        t_impure
+            .diags
+            .as_slice()
+            .iter()
+            .any(|d| d.code == E_RT_COMPILE_REFUSED)
+    );
+    let t_limits = run(
+        "pure_fn(x: int) -> int = x;\nmain(raw: int with taint(#untrusted)) -> int { _ = compile(pure_fn, 1, 2); _ = compile(pure_fn, 1, workLimit: 0); _ = compile(pure_fn, raw); 0 }\n",
+    );
+    assert!(
+        t_limits
+            .diags
+            .as_slice()
+            .iter()
+            .filter(|d| d.code == E_RT_COMPILE_REFUSED)
+            .count()
+            >= 3
+    );
+}

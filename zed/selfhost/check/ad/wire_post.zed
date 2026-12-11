@@ -17,7 +17,7 @@ import check.ad.wire_post_linalg.{
 
 import check.ad.wire_types.{AdCallPlan, LinalgAdUnitData, ad_kind_name};
 
-import check.effects.types.{EffectTable, et_def_effects};
+import check.effects.types.{EffectTable, et_def_effects, et_lambda_effects};
 
 import check.s5a_core.bridge.{extract_single_str_arg};
 
@@ -190,6 +190,38 @@ local check_plan_units_and_shapes(
   }
 }
 
+/// Checks AD target purity (`#topFunc` or `#inlineLambda`) and pushes `E_AD_IMPURE_CALLEE` when effectful.
+///
+/// ## Params
+/// - [effects]: Unit `EffectTable`.
+/// - [plan]: Checked [AdCallPlan].
+/// - [ds]: Accumulating `DiagDoc` array.
+///
+/// ## Returns
+/// Updated `DiagDoc` array.
+local check_ad_target_eff(effects: EffectTable, plan: AdCallPlan, ds: [DiagDoc]) -> [DiagDoc] {
+  eff_opt = match plan.target {
+    #topFunc(def_id) -> #some(et_def_effects(effects, def_id)),
+    #inlineLambda(eid) -> #some(et_lambda_effects(effects, eid)),
+    #nestedAd(_) -> #none,
+  };
+  match eff_opt {
+    #none -> ds,
+    #some(eff) -> if eff.reads_external || eff.writes_external {
+      r_s = if eff.reads_external then "true" else "false";
+      w_s = if eff.writes_external then "true" else "false";
+      msg = "cannot apply `"
+        ++ ad_kind_name(plan.kind)
+        ++ "` to effectful function (readsExternal="
+        ++ r_s
+        ++ ", writesExternal="
+        ++ w_s
+        ++ ")";
+      ds.push(diag_error(E_AD_IMPURE_CALLEE, plan.span, msg))
+    } else { ds },
+  }
+}
+
 /// Runs post-effect (`E_AD_IMPURE_CALLEE`), physical-unit & affine-delta (`E_AD_UNIT_MISMATCH`), and
 /// tensor-shape (`E_AD_SHAPE_MISMATCH`) checks over every recorded [AdCallPlan].
 ///
@@ -235,24 +267,7 @@ check_unit_ad_post_facets(
     (ue2, ds2) = match la1.ad_calls.get(cid) {
       #notFound -> (ue, ds),
       plan -> {
-        ds1 = match plan.target {
-          #topFunc(def_id) -> {
-            eff = et_def_effects(effects, def_id);
-            if eff.reads_external || eff.writes_external {
-              r_s = if eff.reads_external then "true" else "false";
-              w_s = if eff.writes_external then "true" else "false";
-              msg = "cannot apply `"
-                ++ ad_kind_name(plan.kind)
-                ++ "` to effectful function (readsExternal="
-                ++ r_s
-                ++ ", writesExternal="
-                ++ w_s
-                ++ ")";
-              ds.push(diag_error(E_AD_IMPURE_CALLEE, plan.span, msg))
-            } else { ds }
-          },
-          _ -> ds,
-        };
+        ds1 = check_ad_target_eff(effects, plan, ds);
         if (plan.kind is #jvp || plan.kind is #hvp) && plan.mode is #applied {
           check_plan_units_and_shapes(ast, resolved, param_map, ue, it1, plan, ds1)
         } else { (ue, ds1) }

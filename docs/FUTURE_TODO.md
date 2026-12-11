@@ -84,3 +84,23 @@ See [`docs/reference_software.md`](reference_software.md) for detailed architect
 
 1. **FrankenTorch** — <https://frankentorch.com/> (memory-safe tensor library and deterministic autograd engine).
 2. **FrankenNetworkX** — <https://franken-networkx.com/> (high-performance, behavior-compatible graph algorithms and network analysis library).
+
+---
+
+## 4. Web Server Capabilities & HttpArena Benchmarks
+
+Reference: **HttpArena** — <https://http-arena.com/>
+
+Post-completion goal: build out the production web-server stack in pure Zed + `libzed` / `zed-rt` needed to implement and run **every** benchmark category in the [HttpArena](https://http-arena.com/) suite, and execute/publish the full reproducible benchmark runs:
+
+1. **Core I/O & Concurrency Runtime (`zed-rt` / `libzed.sys.net`):**
+   - High-concurrency non-blocking socket multiplexing (`epoll` / `io_uring` on Linux, `kqueue` on macOS) integrated with Zed's capability-gated `Net` port, `CancelGroup` structured cancellation, and Perceus zero-copy buffer reuse (`rc == 1` in-place receive/response buffers) for extreme connection scaling.
+2. **Full Multi-Protocol Server Stack (`zed/lib/net/` & `libzed.proto`):**
+   - **HTTP/1.1:** pipelining, keep-alive, chunked transfer encoding, streaming multipart file uploads, strict header parsing & DoS/slowloris bounds.
+   - **HTTP/2:** binary framing, HPACK header compression, stream multiplexing, flow-control windows, ALPN over TLS 1.3 (`zed/lib/net/tls13.zed` / `zed-rt::tls_tcp`).
+   - **HTTP/3 (QUIC):** UDP transport, QUIC connection/stream state machine, TLS 1.3 key schedule integration, QPACK header compression.
+   - **gRPC:** HTTP/2 length-prefixed framing + Protobuf wire codec (`zed/lib/proto/`), unary and streaming RPCs.
+   - **WebSockets (RFC 6455):** HTTP Upgrade handshake, masked frame parsing/emission, ping/pong/close control frames, concurrent broadcast fan-out.
+3. **Workload Primitives & Full HttpArena Execution:**
+   - Fast JSON serialization/deserialization, streaming on-the-fly response compression (`gzip`/`deflate`/brotli/zstd), static/upload file handling, database-backed endpoints (e.g. SQLite via `@foreign` or Zed `store(...)` under concurrent load), and mixed-traffic / resilience stress workloads.
+   - Package containerized, CPU-pinned Zed server entries (Production & Tuned categories) and run the complete [HttpArena](https://http-arena.com/) benchmark matrix, capturing throughput, p50/p99/p99.9 latency, memory/RSS, and hardware-PMU profiles for optimization follow-ups.

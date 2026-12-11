@@ -257,6 +257,40 @@ use_shapes(
 }
 "#;
     let _ = check_src(linalg_post_src)?;
+    // 5. `ad/wire_post.rs`: layout type alias (`find_type_layout`), impure inline lambda,
+    //    nested AD (`jvp(grad(f_sq), ...)`), mismatched primal/tangent shape (`E_AD_SHAPE_MISMATCH`),
+    //    symbolic matmul & array dims, and non-Name `matmul` arg (`find_expr_layout` None).
+    let ad_post_extra = r#"
+type MatLay = [f64; r: 2, c: 3] with layout(r, c);
+f_sq(x: f64) -> f64 = x * x;
+f_sh(x: f64[2]) -> f64 = 0.0;
+main(a: MatLay, b: [f64; 3, 4], s1: [f64; n, 3], s2: [f64; 3, m]) -> f64 {
+    _m = matmul(a, b);
+    _m_sym = matmul(s1, s2);
+    _m_lit = matmul([1.0], [2.0]);
+    _imp = jvp((x: f64) -> { print("io"); x * x }, 2.0, 1.0);
+    _nest = jvp(grad(f_sq), 2.0, 1.0);
+    _sh = jvp(f_sh, [1.0, 2.0], [1.0, 2.0, 3.0]);
+    0.0
+}
+"#;
+    let (_, extra_errs) = check_src(ad_post_extra)?;
+    assert!(extra_errs >= 2);
+    // Clean zero-layout unit with shape mismatch (`E_AD_SHAPE_MISMATCH`), symbolic array dim, and `grad`.
+    let ad_post_shape =
+        "f(x: f64[2]) -> f64 = 0.0;\nmain() -> (f64, f64) = jvp(f, [1.0, 2.0], [1.0, 2.0, 3.0]);\n";
+    let (_, sh_errs) = check_src(ad_post_shape)?;
+    assert!(sh_errs >= 1);
+    let ad_post_clean = r#"
+f_sq(x: f64) -> f64 = x * x;
+f_sym(x: f64[n]) -> f64 = 0.0;
+main(a: f64[n], b: f64[n]) -> f64 {
+    _sy = jvp(f_sym, a, b);
+    _gr = grad(f_sq, 2.0);
+    0.0
+}
+"#;
+    let _ = check_src(ad_post_clean)?;
     Ok(())
 }
 

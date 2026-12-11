@@ -301,12 +301,13 @@ pub(crate) fn check_unit_rt_compile_security(
         }
     }
     let secret_label = taint.lattice.lookup_name("secret");
-    let sites: Vec<(ExprId, RtCompileSitePlan)> = typed
+    let mut sites: Vec<(ExprId, RtCompileSitePlan)> = typed
         .r7
         .rt_compile_sites
         .iter()
         .map(|(&k, v)| (k, v.clone()))
         .collect();
+    sites.sort_by_key(|(k, _)| *k);
     for (call_id, site) in sites {
         if taint.expr_summary(call_id).in_cryptosafe {
             typed.diags.push(DiagDoc::error(

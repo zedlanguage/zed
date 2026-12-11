@@ -20,8 +20,8 @@ use std::error::Error;
 use zed_codegen::{JitConfig, JitModule, OptLevel};
 use zed_driver::{
     CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
-    compile_source, compile_source_with_mode, kernel_to_word, verify_differential,
-    verify_differential_with_mode, word_to_kernel,
+    compile_source, compile_source_with_mode, kernel_to_word, verify_differential_with_mode,
+    word_to_kernel,
 };
 use zed_intern::SymId;
 use zed_kernel::Value;
@@ -128,11 +128,7 @@ fn assert_4way_both_modes(name: &str, src: &str, want: &str) -> TestRes {
             "dot"
         };
         let tag = format!("{name}_{suffix}");
-        let rep = if mode == SyntaxMode::Legacy {
-            verify_differential(&tag, &mode_src, &OracleConfig::default())?
-        } else {
-            verify_differential_with_mode(&tag, &mode_src, &OracleConfig::default(), mode)?
-        };
+        let rep = verify_differential_with_mode(&tag, &mode_src, &OracleConfig::default(), mode)?;
         assert_eq!(rep.kernel_canonical, want, "{name} ({mode:?}) kernel");
         assert_eq!(
             rep.jit_pre_pe_canonical, want,
@@ -735,6 +731,11 @@ fn four_way_execution_tier_parity_and_static_negative_controls() -> TestRes {
     assert_compile_diag(
         "neg_impure.zed",
         "impure(x: f64) -> f64 = { print(\"x\"); x * x };\nmain() -> f64 = grad(impure, 1.0);\n",
+        "E_AD_IMPURE_CALLEE",
+    )?;
+    assert_compile_diag(
+        "neg_impure_lambda.zed",
+        "main() -> (f64, f64) = jvp((x: f64) -> { print(\"x\"); x * x }, 2.0, 1.0);\n",
         "E_AD_IMPURE_CALLEE",
     )?;
     assert_compile_diag(

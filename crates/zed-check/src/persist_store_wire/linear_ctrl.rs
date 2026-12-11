@@ -1,177 +1,315 @@
-//! Control-flow (`if`, `match`, `loop`, `lambda`) linear `StoreTxn` branch join
-//! and capture-rejection helpers for [`super::linear`].
+//! Iterative control-flow (`if`, `match`, `else`, `loop`, `lambda`) linear
+//! `StoreTxn` branch join and capture-rejection helpers for [`super::linear`].
 
 #![forbid(unsafe_code)]
 
 use zed_diag::DiagDoc;
-use zed_hash::FastHashMap;
+use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, BindTarget, Expr, ExprId, InitTarget, MatchArm, Stmt};
+use zed_syntax::ast::{AstArena, BindTarget, DisplayExpr, Expr, ExprId, InitTarget, Stmt};
 
-use super::linear::{LinearCtx, TxnState, unconsumed_diag, walk_expr};
+use super::StoreOpKind;
+use super::linear::{LinearCtx, TxnState, TxnStateMap, Walker, unconsumed_diag};
 
-pub(super) fn walk_if_branches(
-    ctx: &LinearCtx<'_>,
-    then_br: ExprId,
-    else_br: Option<ExprId>,
-    span: Span,
-    state: &mut FastHashMap<DefId, TxnState>,
-    diags: &mut Vec<DiagDoc>,
-) -> Option<Span> {
-    let mut then_state = state.clone();
-    let then_prod = walk_expr(ctx, then_br, &mut then_state, diags);
-    let mut else_state = state.clone();
-    let else_prod = else_br.and_then(|eb| walk_expr(ctx, eb, &mut else_state, diags));
-    for (&def_id, &orig) in state.iter() {
-        if matches!(orig, TxnState::Live(_)) {
-            let t_cons = matches!(then_state.get(&def_id), Some(TxnState::Consumed(_)));
-            let e_cons = matches!(else_state.get(&def_id), Some(TxnState::Consumed(_)));
-            if t_cons != e_cons {
-                diags.push(unconsumed_diag(
-                    span,
-                    "branches disagree on consuming linear `StoreTxn` (`mustConsume(by: [commit, rollback])`)",
-                ));
-            }
-        }
-    }
-    for (def_id, st) in then_state {
-        if matches!(st, TxnState::Consumed(_)) {
-            state.insert(def_id, st);
-        }
-    }
-    then_prod.or(else_prod)
+pub(super) enum LinStep {
+    Eval(ExprId),
+    PushVal(Option<Span>),
+    DiscardOrDiag(&'static str),
+    DiscardSilent,
+    BindBlock {
+        sym: Option<SymId>,
+        sspan: Span,
+        single_name: bool,
+    },
+    BindLoopInit {
+        sym: Option<SymId>,
+        sspan: Span,
+    },
+    BindLoopStmt {
+        sym: Option<SymId>,
+        sspan: Span,
+        single_name: bool,
+        is_primed: bool,
+    },
+    CloseBlock,
+    IfAfterCond {
+        then_br: ExprId,
+        else_br: Option<ExprId>,
+        span: Span,
+    },
+    IfAfterThen,
+    IfFinish,
+    MatchAfterScrutinee {
+        arms: Vec<ExprId>,
+        span: Span,
+    },
+    MatchAfterArm,
+    ElseAfterInner {
+        arms: Vec<ExprId>,
+    },
+    ElseAfterArm,
+    LambdaFinish,
+    LoopFinish,
 }
 
-pub(super) fn walk_match_arms(
-    ctx: &LinearCtx<'_>,
-    arms: &[MatchArm],
-    span: Span,
-    state: &mut FastHashMap<DefId, TxnState>,
-    diags: &mut Vec<DiagDoc>,
-) -> Option<Span> {
-    if arms.is_empty() {
-        return None;
-    }
-    let mut arm_states = Vec::with_capacity(arms.len());
-    let mut produced = None;
-    for arm in arms {
-        let mut st = state.clone();
-        if let Some(sp) = walk_expr(ctx, arm.body, &mut st, diags) {
-            produced = Some(sp);
+pub(super) struct BranchFrame {
+    pub(super) orig: TxnStateMap,
+    pub(super) then_state: Option<TxnStateMap>,
+    pub(super) then_prod: Option<Span>,
+    pub(super) else_br: Option<ExprId>,
+    pub(super) span: Span,
+}
+
+pub(super) struct MatchFrame {
+    pub(super) orig: TxnStateMap,
+    pub(super) arm_states: Vec<TxnStateMap>,
+    pub(super) produced: Option<Span>,
+    pub(super) remaining: Vec<ExprId>,
+    pub(super) span: Span,
+}
+
+pub(super) struct ElseFrame {
+    pub(super) saved: TxnStateMap,
+    pub(super) produced: Option<Span>,
+    pub(super) remaining: Vec<ExprId>,
+}
+
+pub(super) struct LoopFrame {
+    pub(super) outer: TxnStateMap,
+    pub(super) init_txns: Vec<DefId>,
+}
+
+pub(super) fn schedule_store_op(ctx: &LinearCtx<'_>, w: &mut Walker, op: &super::StoreOpCall) {
+    match op.kind {
+        StoreOpKind::Begin => {
+            w.work.push(LinStep::PushVal(Some(op.span)));
+            for &a in op.arg_exprs.iter().rev() {
+                w.work.push(LinStep::DiscardSilent);
+                w.work.push(LinStep::Eval(a));
+            }
         }
-        arm_states.push(st);
-    }
-    for (&def_id, &orig) in state.iter() {
-        if matches!(orig, TxnState::Live(_)) {
-            let first = matches!(arm_states[0].get(&def_id), Some(TxnState::Consumed(_)));
-            if arm_states
-                .iter()
-                .skip(1)
-                .any(|s| matches!(s.get(&def_id), Some(TxnState::Consumed(_))) != first)
+        StoreOpKind::Put | StoreOpKind::Delete => {
+            w.work.push(LinStep::PushVal(Some(op.span)));
+            for &a in op.arg_exprs.iter().skip(1).rev() {
+                w.work.push(LinStep::DiscardOrDiag(
+                    "unconsumed `StoreTxn` passed as value",
+                ));
+                w.work.push(LinStep::Eval(a));
+            }
+            if let Some(&tx_arg) = op.arg_exprs.first() {
+                consume_txn_arg(ctx, w, tx_arg, op.span);
+            }
+        }
+        StoreOpKind::Commit | StoreOpKind::Rollback => {
+            w.work.push(LinStep::PushVal(None));
+            if let Some(&tx_arg) = op.arg_exprs.first() {
+                consume_txn_arg(ctx, w, tx_arg, op.span);
+            }
+        }
+        StoreOpKind::TxnGet => {
+            if let Some(&tx_arg) = op.arg_exprs.first()
+                && let Some(Resolution::Single(def_id)) = ctx.resolved.expr_resolution(tx_arg)
+                && matches!(w.state.get(def_id), Some(TxnState::Consumed(_)))
             {
-                diags.push(unconsumed_diag(
-                    span,
-                    "match arms disagree on consuming linear `StoreTxn` (`mustConsume(by: [commit, rollback])`)",
+                w.diags.push(unconsumed_diag(
+                    op.span,
+                    "`StoreTxn` was already consumed by `store_commit`, `store_rollback`, or threaded update",
                 ));
+            }
+            w.work.push(LinStep::PushVal(None));
+            for &a in op.arg_exprs.iter().skip(1).rev() {
+                w.work.push(LinStep::DiscardSilent);
+                w.work.push(LinStep::Eval(a));
+            }
+        }
+        _ => {
+            w.work.push(LinStep::PushVal(None));
+            for &a in op.arg_exprs.iter().rev() {
+                w.work.push(LinStep::DiscardOrDiag(
+                    "`StoreTxn` must be consumed by `store_commit` or `store_rollback`",
+                ));
+                w.work.push(LinStep::Eval(a));
             }
         }
     }
-    for (def_id, st) in &arm_states[0] {
-        if matches!(st, TxnState::Consumed(_)) {
-            state.insert(*def_id, *st);
-        }
-    }
-    produced
 }
 
-pub(super) fn walk_loop_body(
-    ctx: &LinearCtx<'_>,
-    body: ExprId,
-    state: &mut FastHashMap<DefId, TxnState>,
-    diags: &mut Vec<DiagDoc>,
-) -> Option<Span> {
+fn consume_txn_arg(ctx: &LinearCtx<'_>, w: &mut Walker, arg_expr: ExprId, call_span: Span) {
+    if let Some(Resolution::Single(def_id)) = ctx.resolved.expr_resolution(arg_expr) {
+        match w.state.get(def_id).copied() {
+            Some(TxnState::Live(_)) => {
+                w.state.insert(*def_id, TxnState::Consumed(call_span));
+                return;
+            }
+            Some(TxnState::Consumed(_)) => {
+                w.diags.push(unconsumed_diag(
+                    call_span,
+                    "linear `StoreTxn` consumed more than once (`mustConsume(by: [commit, rollback])`)",
+                ));
+                return;
+            }
+            None => {}
+        }
+    }
+    w.work.push(LinStep::DiscardSilent);
+    w.work.push(LinStep::Eval(arg_expr));
+}
+
+pub(super) fn schedule_loop(ctx: &LinearCtx<'_>, w: &mut Walker, body: ExprId) {
     let Some(Expr::Block { stmts, tail }) = ctx.ast.expr(body) else {
-        return None;
+        w.vals.push(None);
+        return;
     };
-    let mut loop_state = state.clone();
-    let mut init_txns = Vec::new();
-    for &sid in stmts {
-        step_loop_stmt(ctx, sid, &mut loop_state, &mut init_txns, diags);
+    let outer = w.state.clone();
+    w.loop_frames.push(LoopFrame {
+        outer,
+        init_txns: Vec::new(),
+    });
+    w.work.push(LinStep::LoopFinish);
+    if let Some(t) = tail {
+        w.work.push(LinStep::DiscardSilent);
+        w.work.push(LinStep::Eval(*t));
     }
-    let _ = tail.and_then(|t| walk_expr(ctx, t, &mut loop_state, diags));
-    for (def_id, st) in &loop_state {
-        if !state.contains_key(def_id)
-            && !init_txns.contains(def_id)
-            && let TxnState::Live(sp) = *st
-        {
-            diags.push(unconsumed_diag(
-                sp,
-                "linear `StoreTxn` leaked inside loop (`mustConsume(by: [commit, rollback])`)",
-            ));
-        }
-    }
-    None
-}
-
-fn step_loop_stmt(
-    ctx: &LinearCtx<'_>,
-    sid: zed_syntax::ast::StmtId,
-    loop_state: &mut FastHashMap<DefId, TxnState>,
-    init_txns: &mut Vec<DefId>,
-    diags: &mut Vec<DiagDoc>,
-) {
-    match ctx.ast.stmt(sid) {
-        Some(Stmt::Initial { target, value, .. }) => {
-            let sp = ctx.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
-            if let Some(tsp) = walk_expr(ctx, *value, loop_state, diags) {
-                let single_sym = match target {
+    for &sid in stmts.iter().rev() {
+        let sspan = ctx.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
+        match ctx.ast.stmt(sid) {
+            Some(Stmt::Initial { target, value, .. }) => {
+                let sym = match target {
                     InitTarget::Typed { name, .. } => Some(*name),
                     InitTarget::Names(ns) if ns.len() == 1 => ns.first().copied(),
                     _ => None,
                 };
-                if let Some(sym) = single_sym
-                    && let Some(def_id) = ctx.find_stmt_def(sym, sp)
-                {
-                    loop_state.insert(def_id, TxnState::Live(tsp));
-                    init_txns.push(def_id);
-                }
+                w.work.push(LinStep::BindLoopInit { sym, sspan });
+                w.work.push(LinStep::Eval(*value));
             }
+            Some(Stmt::Bind { targets, value, .. }) => {
+                let sym = match targets.first() {
+                    Some(BindTarget::Name(s)) => Some(*s),
+                    _ => None,
+                };
+                let is_primed = sym
+                    .and_then(|s| ctx.interner.resolve(s))
+                    .is_some_and(|s| s.ends_with('\''));
+                w.work.push(LinStep::BindLoopStmt {
+                    sym,
+                    sspan,
+                    single_name: targets.len() == 1 && sym.is_some(),
+                    is_primed,
+                });
+                w.work.push(LinStep::Eval(*value));
+            }
+            Some(Stmt::Expr(e) | Stmt::While(e) | Stmt::Until(e)) => {
+                w.work.push(LinStep::DiscardOrDiag(
+                    "linear `StoreTxn` leaked inside loop iteration",
+                ));
+                w.work.push(LinStep::Eval(*e));
+            }
+            _ => {}
         }
-        Some(Stmt::Bind { targets, value, .. }) => {
-            let produced = walk_expr(ctx, *value, loop_state, diags);
-            let is_primed = targets.first().is_some_and(|t| match *t {
-                BindTarget::Name(sym) => {
-                    ctx.interner.resolve(sym).is_some_and(|s| s.ends_with('\''))
-                }
-                BindTarget::Wild => false,
-            });
-            if let Some(sp) = produced
-                && !is_primed
-            {
-                let sspan = ctx.ast.stmt_span(sid).unwrap_or(sp);
-                if targets.len() == 1
-                    && let BindTarget::Name(sym) = targets[0]
-                    && let Some(def_id) = ctx.find_stmt_def(sym, sspan)
-                {
-                    loop_state.insert(def_id, TxnState::Live(sp));
-                } else {
-                    diags.push(unconsumed_diag(
-                        sp,
-                        "linear `StoreTxn` leaked inside loop iteration",
+    }
+}
+
+pub(super) fn finish_if_branches(w: &mut Walker) {
+    if let Some(frame) = w.branch_frames.pop() {
+        let else_prod = w.vals.pop().flatten();
+        let else_state = std::mem::replace(&mut w.state, frame.orig);
+        let then_state = frame.then_state.unwrap_or_default();
+        for (&def_id, &orig) in &w.state {
+            if matches!(orig, TxnState::Live(_)) {
+                let t_cons = matches!(then_state.get(&def_id), Some(TxnState::Consumed(_)));
+                let e_cons = matches!(else_state.get(&def_id), Some(TxnState::Consumed(_)));
+                if t_cons != e_cons {
+                    w.diags.push(unconsumed_diag(
+                        frame.span,
+                        "branches disagree on consuming linear `StoreTxn` (`mustConsume(by: [commit, rollback])`)",
                     ));
                 }
             }
         }
-        Some(Stmt::Expr(e) | Stmt::While(e) | Stmt::Until(e)) => {
-            if let Some(sp) = walk_expr(ctx, *e, loop_state, diags) {
-                diags.push(unconsumed_diag(
+        for (def_id, st) in then_state {
+            if matches!(st, TxnState::Consumed(_)) {
+                w.state.insert(def_id, st);
+            }
+        }
+        w.vals.push(frame.then_prod.or(else_prod));
+    }
+}
+
+pub(super) fn finish_match_arm(w: &mut Walker) {
+    if let Some(frame) = w.match_frames.last_mut() {
+        if let Some(sp) = w.vals.pop().flatten() {
+            frame.produced = Some(sp);
+        }
+        let finished = std::mem::replace(&mut w.state, frame.orig.clone());
+        frame.arm_states.push(finished);
+        if let Some(next) = frame.remaining.pop() {
+            w.work.push(LinStep::MatchAfterArm);
+            w.work.push(LinStep::Eval(next));
+            return;
+        }
+    }
+    if let Some(frame) = w.match_frames.pop() {
+        w.state = frame.orig;
+        for (&def_id, &orig) in &w.state {
+            if matches!(orig, TxnState::Live(_)) {
+                let first = matches!(
+                    frame.arm_states[0].get(&def_id),
+                    Some(TxnState::Consumed(_))
+                );
+                if frame
+                    .arm_states
+                    .iter()
+                    .skip(1)
+                    .any(|s| matches!(s.get(&def_id), Some(TxnState::Consumed(_))) != first)
+                {
+                    w.diags.push(unconsumed_diag(
+                        frame.span,
+                        "match arms disagree on consuming linear `StoreTxn` (`mustConsume(by: [commit, rollback])`)",
+                    ));
+                }
+            }
+        }
+        for (def_id, st) in &frame.arm_states[0] {
+            if matches!(st, TxnState::Consumed(_)) {
+                w.state.insert(*def_id, *st);
+            }
+        }
+        w.vals.push(frame.produced);
+    }
+}
+
+pub(super) fn finish_else_expr(w: &mut Walker) {
+    let _ = w.vals.pop();
+    if let Some(frame) = w.else_frames.last_mut() {
+        w.state = frame.saved.clone();
+        if let Some(next) = frame.remaining.pop() {
+            w.work.push(LinStep::ElseAfterArm);
+            w.work.push(LinStep::Eval(next));
+            return;
+        }
+    }
+    if let Some(frame) = w.else_frames.pop() {
+        w.state = frame.saved;
+        w.vals.push(frame.produced);
+    }
+}
+
+pub(super) fn finish_loop_body(w: &mut Walker) {
+    if let Some(frame) = w.loop_frames.pop() {
+        let loop_state = std::mem::replace(&mut w.state, frame.outer);
+        for (def_id, st) in &loop_state {
+            if !w.state.contains_key(def_id)
+                && !frame.init_txns.contains(def_id)
+                && let TxnState::Live(sp) = *st
+            {
+                w.diags.push(unconsumed_diag(
                     sp,
-                    "linear `StoreTxn` leaked inside loop iteration",
+                    "linear `StoreTxn` leaked inside loop (`mustConsume(by: [commit, rollback])`)",
                 ));
             }
         }
-        _ => {}
+        w.vals.push(None);
     }
 }
 
@@ -179,7 +317,7 @@ pub(super) fn check_lambda_no_txn_capture(
     ast: &AstArena,
     resolved: &ResolvedUnit,
     body: ExprId,
-    outer_state: &FastHashMap<DefId, TxnState>,
+    outer_state: &TxnStateMap,
     diags: &mut Vec<DiagDoc>,
 ) {
     if outer_state.is_empty() {
@@ -209,8 +347,17 @@ pub(super) fn push_simple_children(ast: &AstArena, expr: &Expr, out: &mut Vec<Ex
             out.push(*lhs);
             out.push(*rhs);
         }
-        Expr::Tuple(xs) | Expr::Array(xs) | Expr::ParBool { operands: xs, .. } => {
+        Expr::Tuple(xs)
+        | Expr::Array(xs)
+        | Expr::Display(DisplayExpr::Set(xs))
+        | Expr::ParBool { operands: xs, .. } => {
             out.extend(xs.iter().copied());
+        }
+        Expr::Display(DisplayExpr::Map(kvs)) => {
+            for &(k, v) in kvs {
+                out.push(k);
+                out.push(v);
+            }
         }
         Expr::Call { callee, args } => {
             out.push(*callee);

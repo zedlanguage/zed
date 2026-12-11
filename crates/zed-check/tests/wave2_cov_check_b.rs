@@ -324,6 +324,116 @@ main() -> int {
 "#;
     let (_, w_errs) = check_src(wire_err_src)?;
     assert!(w_errs > 0);
+
+    // 5. `persist_store_wire/linear{,_ctrl}.rs`: loop init/break/return/leaks, branch disagreement,
+    //    multi-arm else, unconsumed scope exit, lambda capture inside block/match/map/field,
+    //    DisplayExpr::{Set,Map}, and empty store_put/commit.
+    let linear_extra = r#"
+main(s: int, flag: bool) -> int {
+    loop i {
+        initial tx = store_begin(s);
+        initial a, b = (0, 1);
+        while i < 2;
+        leaked = store_begin(s);
+        (u, v) = store_begin(s);
+        store_begin(s);
+        tx' = store_put(tx, 1, 2);
+        if i == 1 { break; };
+        _ = (leaked, u, v, a, b);
+        return 0;
+    };
+    t_br = store_begin(s);
+    _ = if flag { store_commit(t_br); 1 } else { 2 };
+    _ = (store_begin(s) else #a -> 1 else #b -> 2);
+    tx2 = store_begin(s);
+    f = () -> { z = match 1 { _ -> tx2 }; _ = { 1 -> z }; _ = z.x; z };
+    _ = f();
+    _ = { store_begin(s) };
+    _ = { 1 -> store_begin(s) };
+    _ = store_put();
+    _ = store_commit();
+    _ = store_begin(s);
+    t_unconsumed = store_begin(s);
+    _ = if false { store_rollback(t_unconsumed); 0 } else { 0 };
+    return store_begin(s);
+}
+leak_at_body_end(s: int) -> int {
+    _t = store_begin(s);
+    0
+}
+TOP_LEAK = store_begin(0);
+"#;
+    let (_, lin_errs) = check_src(linear_extra)?;
+    assert!(lin_errs > 0);
+
+    // 6. Synthetic edge ASTs for `persist_store_wire/linear.rs`: empty match/else, non-block loop,
+    //    missing ExprId/StmtId.
+    {
+        use zed_syntax::ast::{AstArena, Decl, DisplayExpr, Expr, ExprId, StmtId};
+        let sp = zed_span::Span::synthetic();
+        let mut i = Interner::new();
+        let mut ast = AstArena::new();
+        let b0 = ast.alloc_expr(Expr::Bool(true), sp);
+        let e_empty_match = ast.alloc_expr(
+            Expr::Match {
+                scrutinee: b0,
+                arms: Vec::new(),
+            },
+            sp,
+        );
+        let e_empty_else = ast.alloc_expr(
+            Expr::Else {
+                expr: b0,
+                arms: Vec::new(),
+            },
+            sp,
+        );
+        let e_non_blk_loop = ast.alloc_expr(
+            Expr::Loop {
+                step_var: None,
+                body: b0,
+            },
+            sp,
+        );
+        let e_map = ast.alloc_expr(Expr::Display(DisplayExpr::Map(vec![(b0, b0)])), sp);
+        let e_blk_missing = ast.alloc_expr(
+            Expr::Block {
+                stmts: vec![StmtId(999)],
+                tail: Some(ExprId(999)),
+            },
+            sp,
+        );
+        let top = ast.alloc_expr(
+            Expr::Tuple(vec![
+                e_empty_match,
+                e_empty_else,
+                e_non_blk_loop,
+                e_map,
+                e_blk_missing,
+            ]),
+            sp,
+        );
+        let sb_sym = i.intern("store_begin");
+        let sb_callee = ast.alloc_expr(Expr::Name(sb_sym), sp);
+        let sb_arg = ast.alloc_expr(Expr::Int(i.intern("0")), sp);
+        let sb_call = ast.alloc_expr(
+            Expr::Call {
+                callee: sb_callee,
+                args: vec![zed_syntax::ast::CallArg {
+                    label: None,
+                    value: Some(sb_arg),
+                    span: sp,
+                }],
+            },
+            sp,
+        );
+        let d_sb = ast.alloc_decl(Decl::Expr(sb_call), sp);
+        let d_top = ast.alloc_decl(Decl::Expr(top), sp);
+        let prelude = standard_prelude_with_collections(&mut i);
+        let res = resolve_unit(&ast, &[d_sb, d_top], &i, &prelude);
+        let mut typed = check_unit(&ast, &[d_sb, d_top], &res, &mut i, None);
+        check_typed_unit_facets(&mut typed, &ast, &[d_sb, d_top], &res, &mut i);
+    }
     Ok(())
 }
 
@@ -336,6 +446,8 @@ fn rt_compile_wire_covers_all_refusal_and_diagnostic_paths() -> TestRes {
         "f(x: int) -> int = x; main() -> int { _g = compile(target: f); 0 }",
         // Non-callable first arg
         "main() -> int { _g = compile(42, 1); 0 }",
+        // Too many static args
+        "f(x: int) -> int = x; main() -> int { _g = compile(f, 1, 2); 0 }",
         // Static arg type mismatch
         "f(x: int, y: int) -> int = x + y; main() -> int { _g = compile(f, \"bad\"); 0 }",
         // Unknown named option & duplicate named option
@@ -343,11 +455,14 @@ fn rt_compile_wire_covers_all_refusal_and_diagnostic_paths() -> TestRes {
         "f(x: int, y: int) -> int = x + y; main() -> int { _g = compile(f, 1, workLimit: 10, workLimit: 20); 0 }",
         // Positional arg after named option
         "f(x: int, y: int) -> int = x + y; main() -> int { _g = compile(f, workLimit: 10, 1); 0 }",
-        // Non-int workLimit / memLimit
+        // Non-int workLimit / memLimit & non-positive StageLimits bound
         "f(x: int, y: int) -> int = x + y; main() -> int { _g = compile(f, 1, workLimit: \"no\"); 0 }",
         "f(x: int, y: int) -> int = x + y; main() -> int { _g = compile(f, 1, memLimit: \"no\"); 0 }",
-        // `@cryptosafe` target forbidden
-        "@cryptosafe\ncf(x: int, y: int) -> int = x + y;\nmain() -> int { g = compile(cf, 1); g(2) }",
+        "f(x: int, y: int) -> int = x + y; main() -> int { _g = compile(f, 1, workLimit: 0); 0 }",
+        // `@cryptosafe` target & caller forbidden, impure target + valid memLimit, `#untrusted` static arg
+        "@cryptosafe\ncf(x: int, y: int) -> int = x + y;\n@cryptosafe\nmain() -> int { g = compile(cf, 1); g(2) }",
+        "imp(x: int, y: int) -> int { _w = logWrite(\"hi\"); x + y }\nmain() -> int { g = compile(imp, 1, memLimit: 64); g(2) }",
+        "f(x: int, y: int) -> int = x + y;\nmain() -> int { unt = 4 with taint(#untrusted); _s = 1 with taint(#secret); g = compile(f, unt); g(2) }",
         // Impure closure (`logWrite`), `#secret`-tainted target fn, and closures capturing `#secret`/`#untrusted` (`rt_compile_wire.rs:352,361,371,377`)!
         r#"
 sec_f(x: int) -> int = x + (1 with taint(#secret));

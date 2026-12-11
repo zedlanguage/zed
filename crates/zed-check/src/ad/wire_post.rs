@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use zed_diag::DiagDoc;
-use zed_domains::shapes::{SizeExpr, TensorShape};
+use zed_domains::shapes::TensorShape;
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
@@ -74,14 +74,13 @@ fn static_2d_dims(shape: &TensorShape) -> Option<(usize, usize)> {
     if shape.rank() != 2 {
         return None;
     }
-    let d0 = size_expr_const(&shape.axes[0].extent)?;
-    let d1 = size_expr_const(&shape.axes[1].extent)?;
-    Some((d0, d1))
-}
-
-fn size_expr_const(expr: &SizeExpr) -> Option<usize> {
-    let i = expr.as_const()?;
-    usize::try_from(i.to_i64()?).ok()
+    let dim = |i: usize| {
+        shape.axes[i]
+            .extent
+            .as_const()
+            .and_then(|v| usize::try_from(v.to_i64()?).ok())
+    };
+    Some((dim(0)?, dim(1)?))
 }
 
 /// Attaches verified [`ZirLayout`] (including GF(2) XOR swizzles) from
@@ -94,9 +93,6 @@ pub(crate) fn harvest_linalg_layouts(
     interner: &Interner,
     typed: &mut TypedUnit,
 ) {
-    if report.layouts.is_empty() {
-        return;
-    }
     let mut by_span: FastHashMap<Span, ZirLayout> = FastHashMap::default();
     for site in &report.layouts {
         by_span.insert(site.span, site.info.layout.clone());
@@ -233,24 +229,25 @@ fn find_type_layout(
 fn find_expr_layout(
     ast: &AstArena,
     resolved: &ResolvedUnit,
-    eid: ExprId,
+    mut eid: ExprId,
     by_span: &FastHashMap<Span, ZirLayout>,
     def_layouts: &FastHashMap<DefId, ZirLayout>,
 ) -> Option<ZirLayout> {
-    if let Some(sp) = ast.expr_span(eid)
-        && let Some(lay) = by_span.get(&sp)
-    {
-        return Some(lay.clone());
+    loop {
+        if let Some(sp) = ast.expr_span(eid)
+            && let Some(lay) = by_span.get(&sp)
+        {
+            return Some(lay.clone());
+        }
+        if let Some(Expr::WithFacet { base, .. }) = ast.expr(eid) {
+            eid = *base;
+            continue;
+        }
+        if let Some(Resolution::Single(def_id)) = resolved.expr_resolution(eid) {
+            return def_layouts.get(def_id).cloned();
+        }
+        return None;
     }
-    if let Some(Expr::WithFacet { base, .. }) = ast.expr(eid)
-        && let Some(lay) = find_expr_layout(ast, resolved, *base, by_span, def_layouts)
-    {
-        return Some(lay);
-    }
-    if let Some(Resolution::Single(def_id)) = resolved.expr_resolution(eid) {
-        return def_layouts.get(def_id).cloned();
-    }
-    None
 }
 
 /// Runs post-effect (`E_AD_IMPURE_CALLEE`), physical-unit & affine-delta
@@ -269,24 +266,26 @@ pub(crate) fn check_unit_ad_post_facets(
     }
     let not_diff_sym = interner.intern("notDifferentiable");
     typed.linalg_ad.not_diff_sym = Some(not_diff_sym);
-    let plans: Vec<AdCallPlan> = typed.linalg_ad.ad_calls.values().cloned().collect();
+    let mut plans: Vec<_> = typed.linalg_ad.ad_calls.iter().collect();
+    plans.sort_by_key(|&(k, _)| *k);
     let param_map = index_decl_param_types(ast, top_decls, resolved);
     let mut new_diags: Vec<DiagDoc> = Vec::new();
-    for plan in &plans {
-        if let AdTarget::TopFunc(def_id) = plan.target {
-            let eff = typed.effects.def_effects(def_id);
-            if eff.reads_external || eff.writes_external {
-                new_diags.push(DiagDoc::error(
-                    E_AD_IMPURE_CALLEE,
-                    plan.span,
-                    format!(
-                        "cannot apply `{}` to effectful function (readsExternal={}, writesExternal={})",
-                        plan.kind.name(),
-                        eff.reads_external,
-                        eff.writes_external
-                    ),
-                ));
-            }
+    for &(_, plan) in &plans {
+        let target_eff = match plan.target {
+            AdTarget::TopFunc(def_id) => Some(typed.effects.def_effects(def_id)),
+            AdTarget::InlineLambda(eid) => Some(typed.effects.lambda_effects(eid)),
+            AdTarget::NestedAd(_) => None,
+        };
+        if let Some(eff) = target_eff
+            && (eff.reads_external || eff.writes_external)
+        {
+            let msg = format!(
+                "cannot apply `{}` to effectful function (readsExternal={}, writesExternal={})",
+                plan.kind.name(),
+                eff.reads_external,
+                eff.writes_external
+            );
+            new_diags.push(DiagDoc::error(E_AD_IMPURE_CALLEE, plan.span, msg));
         }
         if matches!(plan.kind, AdSurfaceKind::Jvp | AdSurfaceKind::Hvp)
             && plan.mode == AdInvokeMode::Applied
@@ -302,9 +301,7 @@ pub(crate) fn check_unit_ad_post_facets(
             );
         }
     }
-    for d in new_diags {
-        typed.diags.push(d);
-    }
+    typed.diags.extend_docs(new_diags);
 }
 
 struct DeclParamTypes {
@@ -371,10 +368,11 @@ fn check_plan_units_and_shapes(
     if let Some(uenv) = unit_env {
         let mut p_units = Vec::with_capacity(m);
         let mut t_units = Vec::with_capacity(m);
-        let target_params = match plan.target {
-            AdTarget::TopFunc(fdef) => param_map.get(&fdef).map(|d| d.params.as_slice()),
+        let target_decl = match plan.target {
+            AdTarget::TopFunc(fdef) => param_map.get(&fdef),
             _ => None,
         };
+        let target_params = target_decl.map(|d| d.params.as_slice());
         for (i, (&pe, &te)) in prim_exprs.iter().zip(tan_exprs.iter()).enumerate() {
             let p_q =
                 extract_expr_qty(ast, resolved, param_map, uenv, interner, pe).or_else(|| {
@@ -387,13 +385,9 @@ fn check_plan_units_and_shapes(
                 ast, resolved, param_map, uenv, interner, te,
             ));
         }
-        let ret_u = match plan.target {
-            AdTarget::TopFunc(fdef) => param_map
-                .get(&fdef)
-                .and_then(|d| d.ret)
-                .and_then(|tid| extract_type_qty(ast, uenv, interner, tid)),
-            _ => None,
-        };
+        let ret_u = target_decl
+            .and_then(|d| d.ret)
+            .and_then(|tid| extract_type_qty(ast, uenv, interner, tid));
         if let Err(diag) = check_jvp_units(
             uenv,
             interner,
@@ -479,19 +473,22 @@ fn extract_expr_shape(
     {
         let mut out = Vec::with_capacity(dims.len());
         for d in dims {
-            if let Some(ext) = d.extent
-                && let Some(Expr::Int(sym)) = ast.expr(ext)
-                && let Ok(n) = interner.resolve(*sym)?.replace('_', "").parse::<usize>()
-            {
-                out.push(n);
-            } else {
+            let ext = d.extent?;
+            let Some(Expr::Int(sym)) = ast.expr(ext) else {
                 return None;
-            }
+            };
+            out.push(
+                interner
+                    .resolve(*sym)?
+                    .replace('_', "")
+                    .parse::<usize>()
+                    .ok()?,
+            );
         }
         return Some(AdShape::new(out));
     }
-    if let Some(Expr::Array(elems)) = ast.expr(eid) {
-        return Some(AdShape::new(vec![elems.len()]));
+    match ast.expr(eid) {
+        Some(Expr::Array(elems)) => Some(AdShape::new(vec![elems.len()])),
+        _ => None,
     }
-    None
 }
