@@ -1,0 +1,238 @@
+//! Multi-function 10-workload ELF64/Mach-O 64 object suite, behavioral oracle bundle exporter, and negative
+//! `Meets`/`CT` verifier check harness for `arm64_full` (`PortCaps = []`).
+
+import ct_verify.{verify_ct_dit};
+
+import encode.{encode_inst, mk_inst};
+
+import isa_tiers.{gi};
+
+import lib.{emit_all_76_sample_words, probe_bitflip_bijection, verify_all_roundtrips};
+
+import lower.{Arm64UnitImage, arm64_compile_cfg_fn, concat_unit_images};
+
+import lower_ctrl.{arm64_patch_branch26};
+
+import mop_verify.{verify_meets};
+
+import obj_emit.{arm64_emit_elf64, arm64_emit_macho64};
+
+import programs.{
+  prog_f64_hypot,
+  prog_gamma_abs_diff,
+  prog_sum10_callee,
+  prog_sum10_caller,
+  prog_theta_cycle_swap,
+  prog_theta_fact,
+  prog_theta_fib,
+};
+
+import programs_ext.{
+  prog_bad_cryptosafe,
+  prog_cryptosafe_select,
+  prog_guarded_sdiv,
+  prog_intrinsics_combo,
+  prog_rc_closure_word,
+  prog_rodata_switch,
+  prog_tail_fact,
+};
+
+/// Compiles the 10-function multi-workload suite into one combined `Arm64UnitImage`.
+local build_suite_image() -> (Arm64UnitImage, [int], [int]) {
+  i0 = arm64_compile_cfg_fn(prog_gamma_abs_diff());
+  i1 = arm64_compile_cfg_fn(prog_theta_fact());
+  i2 = arm64_compile_cfg_fn(prog_theta_fib());
+  i3 = arm64_compile_cfg_fn(prog_f64_hypot());
+  i4 = arm64_compile_cfg_fn(prog_sum10_callee());
+  i5 = arm64_compile_cfg_fn(prog_sum10_caller());
+  i6 = arm64_compile_cfg_fn(prog_rodata_switch());
+  i7 = arm64_compile_cfg_fn(prog_rc_closure_word());
+  i8 = arm64_compile_cfg_fn(prog_cryptosafe_select(17));
+  i9 = arm64_compile_cfg_fn(prog_tail_fact());
+  lens = [
+    i0.code.len,
+    i1.code.len,
+    i2.code.len,
+    i3.code.len,
+    i4.code.len,
+    i5.code.len,
+    i6.code.len,
+    i7.code.len,
+    i8.code.len,
+    i9.code.len,
+  ];
+  offs = loop k {
+    initial .out: [int] = [];
+    initial cur = 0;
+    while k < lens.len;
+    out' = out.push(cur);
+    cur' = cur + gi(lens, k, 0);
+  }.out;
+  c1 = concat_unit_images(concat_unit_images(i0, i1), concat_unit_images(i2, i3));
+  c2 = concat_unit_images(concat_unit_images(i4, i5), concat_unit_images(i6, i7));
+  c3 = concat_unit_images(i8, i9);
+  (concat_unit_images(concat_unit_images(c1, c2), c3), offs, lens)
+}
+
+/// Emits the complete 10-function suite as a relocatable ELF64 AArch64 (`.o`, `EM_AARCH64 = 183`).
+///
+/// ## Returns
+/// Complete ELF64 AArch64 object bytes.
+emit_suite_elf64() -> [int] {
+  (img, offs, lens) = build_suite_image();
+  arm64_emit_elf64(
+    img.code,
+    img.rodata,
+    offs,
+    lens,
+    img.reloc_offs,
+    img.reloc_kinds,
+    img.reloc_syms,
+    img.reloc_addends,
+  )
+}
+
+/// Emits the complete 10-function suite as a relocatable Mach-O 64-bit ARM64 (`.o`, `0xFEEDFACF`).
+///
+/// ## Returns
+/// Complete Mach-O 64-bit ARM64 object bytes.
+emit_suite_macho64() -> [int] {
+  (img, offs, lens) = build_suite_image();
+  arm64_emit_macho64(
+    img.code,
+    img.rodata,
+    offs,
+    lens,
+    img.reloc_offs,
+    img.reloc_kinds,
+    img.reloc_syms,
+    img.reloc_addends,
+  )
+}
+
+/// Compiles workload [id] (`0..=11`) and returns `[hdr0, code_len, rodata_len, ...code, ...rodata]`.
+///
+/// Workloads: `0=abs_diff, 1=fact, 2=fib, 3=cycle_swap, 4=f64_hypot, 5=tail_fact(patched),`
+/// `6=rodata_switch, 7=ct_select(spilled), 8=guarded_sdiv, 9=intrinsics, 10=sum10, 11=rc_word`.
+///
+/// ## Params
+/// - [id]: Workload selector (`0..=11`).
+///
+/// ## Returns
+/// Packed `[hdr0, code_len, rodata_len, ...code_bytes, ...rodata_bytes]` for oracle execution.
+emit_workload_bundle(id: int) -> [int] {
+  im = if id == 0 then arm64_compile_cfg_fn(prog_gamma_abs_diff()) else if id == 1 then arm64_compile_cfg_fn(
+    prog_theta_fact(),
+  ) else if id == 2 then arm64_compile_cfg_fn(prog_theta_fib()) else if id == 3 then arm64_compile_cfg_fn(
+    prog_theta_cycle_swap(),
+  ) else if id == 4 then arm64_compile_cfg_fn(prog_f64_hypot()) else if id == 5 then arm64_compile_cfg_fn(
+    prog_tail_fact(),
+  ) else if id == 6 then arm64_compile_cfg_fn(prog_rodata_switch()) else if id == 7 then arm64_compile_cfg_fn(
+    prog_cryptosafe_select(1),
+  ) else if id == 8 then arm64_compile_cfg_fn(prog_guarded_sdiv()) else if id == 9 then arm64_compile_cfg_fn(
+    prog_intrinsics_combo(),
+  ) else if id == 10 then concat_unit_images(
+    arm64_compile_cfg_fn(prog_sum10_callee()),
+    arm64_compile_cfg_fn(prog_sum10_caller()),
+  ) else arm64_compile_cfg_fn(prog_rc_closure_word());
+  code = if id == 5 then arm64_patch_branch26(im.code, gi(im.patch_offs, 0, 0), 0, false) else if id
+    == 10 then arm64_patch_branch26(im.code, gi(im.patch_offs, 0, 0), 0, true) else im.code;
+  hdr0 = if id == 10 then arm64_compile_cfg_fn(prog_sum10_callee()).code.len else im.rodata_base;
+  b0 = [hdr0, code.len, im.rodata.len];
+  b1 = loop k {
+    initial .out = b0;
+    while k < code.len;
+    out' = out.push(gi(code, k, 0));
+  }.out;
+  loop k {
+    initial .out = b1;
+    while k < im.rodata.len;
+    out' = out.push(gi(im.rodata, k, 0));
+  }.out
+}
+
+/// Checks `MOp` `Meets`, 1-bit `#secret` DIT, and `@cryptosafe` negative fail-closed rejections.
+///
+/// ## Returns
+/// Count of negative checks caught (`12` when all `8` verifier + `4` IR negative checks fail closed).
+verify_negative_verifiers() -> int {
+  r1 = verify_meets([0]);
+  c1 = verify_ct_dit([0], 1);
+  r2 = verify_meets(
+    [encode_inst(mk_inst(1, 31, 31, 0, 0, 8, 0, 0)), encode_inst(mk_inst(72, 0, 30, 0, 0, 0, 0, 0))],
+  );
+  r3 = verify_meets(
+    [encode_inst(mk_inst(13, 0, 0, 1, 0, 0, 0, 0)), encode_inst(mk_inst(72, 0, 30, 0, 0, 0, 0, 0))],
+  );
+  c2 = verify_ct_dit(
+    [
+      encode_inst(mk_inst(74, 0, 0, 0, 0, 1, 0, 0)),
+      encode_inst(mk_inst(68, 0, 0, 0, 0, 4, 0, 0)),
+      encode_inst(mk_inst(74, 0, 0, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(72, 0, 30, 0, 0, 0, 0, 0)),
+    ],
+    1,
+  );
+  c3 = verify_ct_dit(
+    [
+      encode_inst(mk_inst(74, 0, 0, 0, 0, 1, 0, 0)),
+      encode_inst(mk_inst(13, 0, 0, 1, 0, 0, 0, 0)),
+      encode_inst(mk_inst(74, 0, 0, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(72, 0, 30, 0, 0, 0, 0, 0)),
+    ],
+    1,
+  );
+  c4 = verify_ct_dit(
+    [
+      encode_inst(mk_inst(74, 0, 0, 0, 0, 1, 0, 0)),
+      encode_inst(mk_inst(28, 0, 0, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(74, 0, 0, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(72, 0, 30, 0, 0, 0, 0, 0)),
+    ],
+    1,
+  );
+  c5 = verify_ct_dit(
+    [encode_inst(mk_inst(74, 0, 0, 0, 0, 1, 0, 0)), encode_inst(mk_inst(72, 0, 30, 0, 0, 0, 0, 0))],
+    0,
+  );
+  v_ok = (if !r1.ok && r1.error_code == 1 then 1 else 0)
+    + (if !c1.ok && c1.error_code == 1 then 1 else 0)
+    + (if !r2.ok && r2.error_code == 2 then 1 else 0)
+    + (if !r3.ok && r3.error_code == 4 then 1 else 0)
+    + (if !c2.ok && c2.error_code == 3 then 1 else 0)
+    + (if !c3.ok && c3.error_code == 2 then 1 else 0)
+    + (if !c4.ok && c4.error_code == 4 then 1 else 0)
+    + (if !c5.ok && c5.error_code == 5 then 1 else 0);
+  ir_ok = (if arm64_compile_cfg_fn(prog_bad_cryptosafe(0)).status == -1 then 1 else 0)
+    + (if arm64_compile_cfg_fn(prog_bad_cryptosafe(1)).status == -1 then 1 else 0)
+    + (if arm64_compile_cfg_fn(prog_bad_cryptosafe(2)).status == -1 then 1 else 0)
+    + (if arm64_compile_cfg_fn(prog_bad_cryptosafe(3)).status == -1 then 1 else 0);
+  v_ok + ir_ok
+}
+
+/// Re-exports `verify_all_roundtrips` for suite test invocations.
+///
+/// ## Returns
+/// Passing roundtrip count (`90`).
+suite_verify_all_roundtrips() -> int = verify_all_roundtrips();
+
+/// Re-exports `emit_all_76_sample_words` for suite test invocations.
+///
+/// ## Returns
+/// 76 canonical encoded AArch64 words.
+suite_emit_all_76_words() -> [int] = emit_all_76_sample_words();
+
+/// Re-exports `probe_bitflip_bijection` for suite test invocations.
+///
+/// ## Params
+/// - [w]: Candidate 32-bit word.
+///
+/// ## Returns
+/// Re-encoded word or `-1`.
+suite_probe_bitflip(w: int) -> int = probe_bitflip_bijection(w);
+
+/// Entrypoint verifying the full 10-function suite and negative checks.
+///
+/// ## Returns
+/// Total emitted bytes plus negative-check bonus.
+main() -> int = verify_negative_verifiers() * 100000 + emit_suite_elf64().len + emit_suite_macho64().len;

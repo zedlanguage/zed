@@ -1,0 +1,315 @@
+//! Extended CFG Low-ZIR program builders: zero-frame tail calls, `.rodata` + jump-table switches, Perceus
+//! `zed_rt_*` + 16-byte `WordPair`, `@cryptosafe` DIT + negatives, guarded `SDIV`, hardware intrinsics, and
+//! parametric `N`-op scaling workloads (`PortCaps = []`).
+
+import ir.{IrFunc, vty_f64, vty_i64, vty_ptr, vty_void, vty_word_pair};
+
+import isa_tiers.{fill_i};
+
+import programs.{mk_base_fn};
+
+/// Builds zero-frame self tail-call `tail_fact(n, acc)` (`O(1)` native stack frames!).
+///
+/// ## Returns
+/// Valid 3-block CFG `IrFunc`.
+prog_tail_fact() -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  e: [int] = [];
+  base = mk_base_fn(
+    3,
+    [2, 2, 0, 19, 48, 50, 6, 7, 42],
+    [i, i, i, i, v, v, i, i, v],
+    [0, 0, 0, 0, 0, 1, 2, 2, 2],
+    [0, 0, 0, 0, 3, 1, 0, 1, 0],
+    [0, 0, 0, 2, 1, -1, 2, 0, 2],
+    [0, 0, 0, 0, 2, 0, 0, 0, 0],
+    [0, 1, 1, 0, -1, 0, 0, 0, 0],
+    fill_i(9, -1),
+    e,
+    e,
+    e,
+    e,
+  );
+  base with { call_args = [6, 7] }
+}
+
+/// Builds `.rodata` constant pool (`ADRP+ADD+LDR`) + jump-table `IR_SWITCH` (`ADR+LDR+ADD+BR`).
+///
+/// Maps selector `0..=3` to `.rodata` constants `1001, 2002, 3003, 4004`, else default `9999`.
+///
+/// ## Returns
+/// Valid 6-block CFG `IrFunc`.
+prog_rodata_switch() -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  e: [int] = [];
+  base = mk_base_fn(
+    6,
+    [2, 49, 39, 50, 39, 50, 39, 50, 39, 50, 0, 50],
+    [i, v, i, v, i, v, i, v, i, v, i, v],
+    [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5],
+    [0, 0, 0, 2, 0, 4, 0, 6, 0, 8, 0, 10],
+    [0, 5, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1],
+    fill_i(12, 0),
+    [0, 4, 0, 0, 8, 0, 16, 0, 24, 0, 9999, 0],
+    fill_i(12, -1),
+    e,
+    e,
+    e,
+    e,
+  );
+  base with { switch_targets = [1, 2, 3, 4], rodata_words = [1001, 2002, 3003, 4004] }
+}
+
+/// Builds a Perceus RC + closure + 16-byte `WordPair` (`x0:x1`) function invoking `zed_rt_*` hooks.
+///
+/// ## Returns
+/// Valid 1-block `IrFunc`.
+prog_rc_closure_word() -> IrFunc {
+  i = vty_i64();
+  p = vty_ptr();
+  w = vty_word_pair();
+  v = vty_void();
+  e: [int] = [];
+  base = mk_base_fn(
+    1,
+    [2, 2, 44, 44, 44, 41, 44, 45, 50],
+    [i, p, p, v, p, i, v, w, v],
+    fill_i(9, 0),
+    [0, 0, 0, 2, 1, 1, 2, 0, 7],
+    [0, 0, 0, 0, 2, 1, 0, 5, -1],
+    fill_i(9, 0),
+    [0, 1, 2, 0, 3, 0, 1, 0, 0],
+    fill_i(9, -1),
+    e,
+    e,
+    e,
+    e,
+  );
+  base with { call_args = [2] }
+}
+
+/// Builds `@cryptosafe` ARMv8.4-DIT `ct_select(cond, t, f)` with branchless `CSEL` and `IR_WIPE`.
+///
+/// ## Params
+/// - [max_gpr]: Allocatable GPR budget (`17` normal, or `1` to force spill-slot zeroization).
+///
+/// ## Returns
+/// Valid 1-block `@cryptosafe` `IrFunc`.
+prog_cryptosafe_select(max_gpr: int) -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  e: [int] = [];
+  base = mk_base_fn(
+    1,
+    [2, 2, 2, 21, 46, 46, 46, 50],
+    [i, i, i, i, i, i, i, v],
+    fill_i(8, 0),
+    [0, 0, 0, 0, 0, 1, 2, 3],
+    [0, 0, 0, 1, 0, 0, 0, -1],
+    [0, 0, 0, 2, 0, 0, 0, 0],
+    [0, 1, 2, 0, 0, 0, 0, 0],
+    fill_i(8, -1),
+    e,
+    e,
+    e,
+    e,
+  );
+  base with { is_secret = [1, 1, 1, 1, 0, 0, 0, 0], cryptosafe = true, max_gpr = max_gpr }
+}
+
+/// Builds a guarded `SDIV` function `safe_div(a, b) = a / b` (with `BRK #101`/`#102` trap guards).
+///
+/// ## Returns
+/// Valid 1-block `IrFunc`.
+prog_guarded_sdiv() -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  e: [int] = [];
+  mk_base_fn(
+    1,
+    [2, 2, 8, 50],
+    [i, i, i, v],
+    [0, 0, 0, 0],
+    [0, 0, 0, 2],
+    [0, 0, 1, -1],
+    [0, 0, 0, 0],
+    [0, 1, 0, 0],
+    [-1, -1, -1, -1],
+    e,
+    e,
+    e,
+    e,
+  )
+}
+
+/// Builds a hardware-intrinsics function computing `popcnt(x) + clz(x) + ctz(x)`.
+///
+/// ## Returns
+/// Valid 1-block `IrFunc`.
+prog_intrinsics_combo() -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  e: [int] = [];
+  mk_base_fn(
+    1,
+    [2, 35, 35, 35, 5, 5, 50],
+    [i, i, i, i, i, i, v],
+    fill_i(7, 0),
+    [0, 0, 0, 0, 1, 4, 5],
+    [0, 0, 0, 0, 2, 3, -1],
+    fill_i(7, 0),
+    [0, 0, 1, 2, 0, 0, 0],
+    fill_i(7, -1),
+    e,
+    e,
+    e,
+    e,
+  )
+}
+
+/// Builds an invalid `@cryptosafe` function (`kind`: `0=SDIV, 1=secret branch`).
+local prog_bad_cs_lo(kind: int) -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  e: [int] = [];
+  if kind == 0 {
+    b = mk_base_fn(
+      1,
+      [2, 2, 8, 50],
+      [i, i, i, v],
+      fill_i(4, 0),
+      [0, 0, 0, 2],
+      [0, 0, 1, -1],
+      fill_i(4, 0),
+      [0, 1, 0, 0],
+      fill_i(4, -1),
+      e,
+      e,
+      e,
+      e,
+    );
+    b with { is_secret = [1, 1, 1, 0], cryptosafe = true }
+  } else {
+    b = mk_base_fn(
+      2,
+      [2, 48, 50],
+      [i, v, v],
+      [0, 0, 1],
+      [0, 0, 0],
+      [0, 1, -1],
+      [0, 1, 0],
+      [0, -1, 0],
+      fill_i(3, -1),
+      e,
+      e,
+      e,
+      e,
+    );
+    b with { is_secret = [1, 0, 0], cryptosafe = true }
+  }
+}
+
+/// Builds an invalid `@cryptosafe` function (`kind`: `0=SDIV, 1=secret branch, 2=FP, 3=unwiped`).
+///
+/// ## Params
+/// - [kind]: Negative violation selector (`0..=3`).
+///
+/// ## Returns
+/// Deliberately invalid `@cryptosafe` `IrFunc`.
+prog_bad_cryptosafe(kind: int) -> IrFunc = if kind <= 1 { prog_bad_cs_lo(kind) } else {
+  i = vty_i64();
+  f = vty_f64();
+  v = vty_void();
+  e: [int] = [];
+  if kind == 2 {
+    b = mk_base_fn(
+      1,
+      [3, 26, 50],
+      [f, f, v],
+      fill_i(3, 0),
+      [0, 0, 1],
+      [0, 0, -1],
+      fill_i(3, 0),
+      fill_i(3, 0),
+      fill_i(3, -1),
+      e,
+      e,
+      e,
+      e,
+    );
+    b with { is_secret = [1, 1, 0], cryptosafe = true }
+  } else {
+    b = mk_base_fn(
+      1,
+      [2, 2, 2, 21, 50],
+      [i, i, i, i, v],
+      fill_i(5, 0),
+      [0, 0, 0, 0, 3],
+      [0, 0, 0, 1, -1],
+      [0, 0, 0, 2, 0],
+      [0, 1, 2, 0, 0],
+      fill_i(5, -1),
+      e,
+      e,
+      e,
+      e,
+    );
+    b with { is_secret = [1, 1, 1, 1, 0], cryptosafe = true }
+  }
+};
+
+/// Builds a scalable `IrFunc` of size [n] for `1x -> 8x` hardware-PMU scaling benchmarks (`<= O(n log n)`).
+///
+/// ## Params
+/// - [n]: Instruction count (`>= 8`).
+///
+/// ## Returns
+/// Valid `IrFunc` of linear size `O(n)`.
+prog_bench_cfg(n: int) -> IrFunc {
+  cnt = if n < 8 then 8 else n;
+  i = vty_i64();
+  v = vty_void();
+  st = loop k {
+    initial .ops: [int] = [];
+    initial .vty: [int] = [];
+    initial .blk: [int] = [];
+    initial .a0: [int] = [];
+    initial .a1: [int] = [];
+    initial .a2: [int] = [];
+    initial .imm: [int] = [];
+    initial .aux: [int] = [];
+    while k < cnt;
+    if k == 0 || k == 1 {
+      ops' = ops.push(2);
+      vty' = vty.push(i);
+      blk' = blk.push(0);
+      a0' = a0.push(0);
+      a1' = a1.push(0);
+      a2' = a2.push(0);
+      imm' = imm.push(k);
+      aux' = aux.push(-1);
+    } else if k + 1 == cnt {
+      ops' = ops.push(50);
+      vty' = vty.push(v);
+      blk' = blk.push(0);
+      a0' = a0.push(k - 1);
+      a1' = a1.push(-1);
+      a2' = a2.push(0);
+      imm' = imm.push(0);
+      aux' = aux.push(-1);
+    } else {
+      ops' = ops.push(5 + k mod 3);
+      vty' = vty.push(i);
+      blk' = blk.push(0);
+      a0' = a0.push(k - 1);
+      a1' = a1.push(k mod 2);
+      a2' = a2.push(0);
+      imm' = imm.push(0);
+      aux' = aux.push(-1);
+    };
+  };
+  e: [int] = [];
+  mk_base_fn(1, st.ops, st.vty, st.blk, st.a0, st.a1, st.a2, st.imm, st.aux, e, e, e, e)
+}

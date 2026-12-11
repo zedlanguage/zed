@@ -1,0 +1,299 @@
+//! Exact 32-bit ARMv8-A instruction decoder (`PortCaps = []`).
+//!
+//! Inverse of `encode.zed`: decodes every supported 32-bit AArch64 instruction word back into its canonical
+//! `ArmInst` and rejects any reserved, unmodeled, or bit-flipped instruction word with `op = -1`
+//! (`op_invalid()`), proving `decode_word(encode_inst(inst)) == inst`.
+
+import encode.{ArmInst, encode_inst, mk_inst};
+
+import isa_tiers.{op_invalid, read_u32_le};
+
+// --- 1. Unsigned & Signed Bitfield Extraction Primitives ---
+
+/// Extracts an unsigned [width]-bit field from [w] starting at bit [shift].
+local ubits(w: int, shift: int[0..=31], width: int[1..=31]) -> int = bitAnd(shr(w, shift), shl(1, width) - 1);
+
+/// Extracts a sign-extended [width]-bit field from [w] starting at bit [shift].
+local sbits(w: int, shift: int[0..=31], width: int[1..=31]) -> int {
+  u = ubits(w, shift, width);
+  half = shl(1, width - 1);
+  if u >= half then u - shl(1, width) else u
+}
+
+/// Constructs the canonical invalid instruction sentinel.
+///
+/// ## Returns
+/// `ArmInst` with `op == -1` and zeroed operands.
+invalid_inst() -> ArmInst = mk_inst(op_invalid(), 0, 0, 0, 0, 0, 0, 0);
+
+// --- 2. Family Decoders ---
+
+/// Decodes `ADD`/`SUB`/`ADDS`/`SUBS`/`CMP` immediate, `MOVZ`/`MOVK`/`MOVN`, and `ADR`/`ADRP`.
+local dec_dp_imm(w: int) -> ArmInst {
+  op0 = ubits(w, 23, 3);
+  if op0 == 0 || op0 == 1 {
+    // `ADR` (`bit31=0`) / `ADRP` (`bit31=1`): bits `[28:24] == 10000`
+    if ubits(w, 24, 5) != 16 { invalid_inst() } else {
+      is_page = ubits(w, 31, 1);
+      immlo = ubits(w, 29, 2);
+      immhi = ubits(w, 5, 19);
+      u = bitOr(shl(immhi, 2), immlo);
+      half = shl(1, 20);
+      imm = if u >= half then u - shl(1, 21) else u;
+      mk_inst(if is_page == 1 then 27 else 26, ubits(w, 0, 5), 0, 0, 0, imm, 0, 0)
+    }
+  } else if op0 == 2 {
+    // `ADD/SUB/ADDS/SUBS/CMP` immediate: `sf=1`, bits `[28:23] == 100010`
+    if ubits(w, 31, 1) != 1 || ubits(w, 23, 6) != 34 { invalid_inst() } else {
+      is_sub = ubits(w, 30, 1);
+      set_f = ubits(w, 29, 1);
+      sh = ubits(w, 22, 1);
+      imm12 = ubits(w, 10, 12);
+      rn = ubits(w, 5, 5);
+      rd = ubits(w, 0, 5);
+      op = if is_sub == 0 && set_f == 0 then 0 else if is_sub == 1 && set_f == 0 then 1 else if is_sub == 0
+        && set_f == 1 then 2 else if rd == 31 then 4 else 3;
+      mk_inst(op, rd, rn, 0, 0, imm12, 0, sh * 12)
+    }
+  } else if op0 == 5 {
+    // `MOVN=0`, `MOVZ=2`, `MOVK=3`: `sf=1`, bits `[28:23] == 100101`
+    opc = ubits(w, 29, 2);
+    if ubits(w, 31, 1) != 1 || ubits(w, 23, 6) != 37 || opc == 1 { invalid_inst() } else {
+      op = if opc == 0 then 25 else if opc == 2 then 23 else 24;
+      mk_inst(op, ubits(w, 0, 5), 0, 0, 0, ubits(w, 5, 16), 0, ubits(w, 21, 2) * 16)
+    }
+  } else { invalid_inst() }
+}
+
+/// Decodes 64-bit register ALU, logical, `MUL`/`MADD`, `SDIV`/`UDIV`, shifts, `CSEL`/`CSET`,
+/// `CLZ`/`RBIT`/`REV`.
+local dec_dp_reg(w: int) -> ArmInst {
+  if ubits(w, 31, 1) != 1 { invalid_inst() } else if ubits(w, 24, 5) == 11
+    && ubits(w, 21, 3) == 0
+    && ubits(w, 10, 6) == 0 {
+    is_sub = ubits(w, 30, 1);
+    set_f = ubits(w, 29, 1);
+    rm = ubits(w, 16, 5);
+    rn = ubits(w, 5, 5);
+    rd = ubits(w, 0, 5);
+    op = if is_sub == 0 && set_f == 0 then 5 else if is_sub == 1
+      && set_f == 0
+      && rn == 31 then 10 else if is_sub == 1 && set_f == 0 then 6 else if is_sub == 0
+      && set_f == 1 then 7 else if rd == 31 then 9 else 8;
+    mk_inst(op, rd, rn, rm, 0, 0, 0, 0)
+  } else if ubits(w, 24, 5) == 10 && ubits(w, 21, 3) == 0 && ubits(w, 10, 6) == 0 {
+    opc = ubits(w, 29, 2);
+    if opc > 2 { invalid_inst() } else {
+      mk_inst(15 + opc, ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5), 0, 0, 0, 0)
+    }
+  } else if ubits(w, 21, 10) == 216 && ubits(w, 15, 1) == 0 {
+    // `MUL`/`MADD`: bits `[30:21] == 00_11011_000 == 216`, `o0=0`
+    ra = ubits(w, 10, 5);
+    op = if ra == 31 then 11 else 12;
+    mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5), ra, 0, 0, 0)
+  } else if ubits(w, 21, 10) == 214 {
+    // Data-processing 2-source (`SDIV`/`UDIV`/`LSLV`/`LSRV`/`ASRV`)
+    opc6 = ubits(w, 10, 6);
+    op = if opc6 == 3 then 13 else if opc6 == 2 then 14 else if opc6 == 8 then 18 else if opc6
+      == 9 then 19 else if opc6 == 10 then 20 else op_invalid();
+    if op < 0 { invalid_inst() } else {
+      mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5), 0, 0, 0, 0)
+    }
+  } else if ubits(w, 21, 10) == 726 && ubits(w, 16, 5) == 0 {
+    // Data-processing 1-source (`CLZ`/`RBIT`/`REV`): `1_1_0_11010110_00000` -> `[30:21] == 726`
+    opc6 = ubits(w, 10, 6);
+    op = if opc6 == 4 then 56 else if opc6 == 0 then 57 else if opc6 == 3 then 58 else op_invalid();
+    if op < 0 { invalid_inst() } else { mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), 0, 0, 0, 0, 0) }
+  } else if ubits(w, 21, 10) == 212 {
+    // Conditional select (`CSEL` / `CSET`)
+    o2 = ubits(w, 10, 2);
+    cond = ubits(w, 12, 4);
+    rm = ubits(w, 16, 5);
+    rn = ubits(w, 5, 5);
+    rd = ubits(w, 0, 5);
+    if o2 == 0 && cond <= 14 { mk_inst(21, rd, rn, rm, 0, 0, cond, 0) } else if o2 == 1
+      && rn == 31
+      && rm == 31
+      && cond <= 13 { mk_inst(22, rd, 0, 0, 0, 0, bitXor(cond, 1), 0) } else { invalid_inst() }
+  } else { invalid_inst() }
+}
+
+/// Decodes GPR & FP load/store unsigned offset, register-indexed, unscaled, and pair ops.
+local dec_mem(w: int) -> ArmInst {
+  top5 = ubits(w, 27, 5);
+  if top5 == 31 {
+    is_fp = ubits(w, 26, 1);
+    mode = ubits(w, 24, 2);
+    opc = ubits(w, 22, 2);
+    if opc > 1 { invalid_inst() } else if mode == 1 {
+      op = if is_fp == 1 then if opc == 1 then 52 else 53 else if opc == 1 then 28 else 29;
+      mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), 0, 0, ubits(w, 10, 12) * 8, 0, 0)
+    } else if mode == 0 && is_fp == 0 && ubits(w, 21, 1) == 1 && ubits(w, 10, 6) == 30 {
+      // `LDR/STR Xt, [Xn, Xm, LSL #3]`: `opt=011, S=1, 10` -> `[15:10] == 011110 == 30`
+      mk_inst(if opc == 1 then 30 else 31, ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5), 0, 0, 0, 0)
+    } else if mode == 0 && is_fp == 0 && ubits(w, 21, 1) == 0 && ubits(w, 10, 2) == 0 {
+      mk_inst(if opc == 1 then 32 else 33, ubits(w, 0, 5), ubits(w, 5, 5), 0, 0, sbits(w, 12, 9), 0, 0)
+    } else { invalid_inst() }
+  } else if ubits(w, 27, 3) == 5 {
+    opc = ubits(w, 30, 2);
+    is_fp = ubits(w, 26, 1);
+    mode = ubits(w, 23, 3);
+    is_ld = ubits(w, 22, 1);
+    imm = sbits(w, 15, 7) * 8;
+    ra = ubits(w, 10, 5);
+    rn = ubits(w, 5, 5);
+    rd = ubits(w, 0, 5);
+    op = if is_fp == 0 && opc == 2 && mode == 3 && is_ld == 0 then 34 else if is_fp == 0
+      && opc == 2
+      && mode == 1
+      && is_ld == 1 then 35 else if is_fp == 0 && opc == 2 && mode == 2 && is_ld == 0 then 36 else if is_fp
+      == 0
+      && opc == 2
+      && mode == 2
+      && is_ld == 1 then 37 else if is_fp == 1 && opc == 1 && mode == 3 && is_ld == 0 then 54 else if is_fp
+      == 1
+      && opc == 1
+      && mode == 1
+      && is_ld == 1 then 55 else op_invalid();
+    if op < 0 { invalid_inst() } else { mk_inst(op, rd, rn, 0, ra, imm, 0, 0) }
+  } else { invalid_inst() }
+}
+
+/// Decodes scalar `f64` FP operations and NEON/Crypto intrinsics.
+local dec_fp_neon(w: int) -> ArmInst {
+  if ubits(w, 21, 11) == 243 && ubits(w, 10, 2) == 2 {
+    // Scalar `f64` 2-source (`000_11110_01_1 == 243`)
+    fop = ubits(w, 12, 4);
+    op = if fop == 2 then 38 else if fop == 3 then 39 else if fop == 0 then 40 else if fop
+      == 1 then 41 else op_invalid();
+    if op < 0 { invalid_inst() } else {
+      mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5), 0, 0, 0, 0)
+    }
+  } else if ubits(w, 21, 11) == 243 && ubits(w, 10, 5) == 16 && ubits(w, 19, 2) == 0 {
+    // Scalar `f64` 1-source (`FSQRT=3, FABS=1, FNEG=2, FMOV_DD=0`)
+    uop = ubits(w, 15, 4);
+    op = if uop == 3 then 42 else if uop == 1 then 43 else if uop == 2 then 44 else if uop
+      == 0 then 45 else op_invalid();
+    if op < 0 { invalid_inst() } else { mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), 0, 0, 0, 0, 0) }
+  } else if ubits(w, 21, 11) == 250 && ubits(w, 15, 1) == 0 {
+    // `FMADD Dd, Dn, Dm, Da` (`000_11111_01_0 == 250`)
+    mk_inst(46, ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5), ubits(w, 10, 5), 0, 0, 0)
+  } else if ubits(w, 21, 11) == 243 && ubits(w, 10, 6) == 8 && ubits(w, 0, 5) == 0 {
+    // `FCMP Dn, Dm`
+    mk_inst(47, 0, ubits(w, 5, 5), ubits(w, 16, 5), 0, 0, 0, 0)
+  } else if ubits(w, 21, 11) == 1267 && ubits(w, 10, 6) == 0 {
+    // `X<->D` conversion/move (`1_00_11110_01_1 == 1267`)
+    rmode = ubits(w, 19, 2);
+    cop = ubits(w, 16, 3);
+    op = if rmode == 0 && cop == 2 then 48 else if rmode == 3 && cop == 0 then 49 else if rmode == 0
+      && cop == 7 then 50 else if rmode == 0 && cop == 6 then 51 else op_invalid();
+    if op < 0 { invalid_inst() } else { mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), 0, 0, 0, 0, 0) }
+  } else { dec_neon_intrinsics(w) }
+}
+
+/// Decodes NEON/Crypto intrinsics (`CNT`, `ADDV`, `UMOV`, `TBL`, `SDOT`, `PMULL`).
+local dec_neon_intrinsics(w: int) -> ArmInst {
+  rd = ubits(w, 0, 5);
+  rn = ubits(w, 5, 5);
+  rm = ubits(w, 16, 5);
+  if ubits(w, 10, 22) == 231446 { mk_inst(59, rd, rn, 0, 0, 0, 0, 0) } else if ubits(w, 10, 22) == 232558 {
+    mk_inst(60, rd, rn, 0, 0, 0, 0, 0)
+  } else if ubits(w, 10, 22) == 229455 { mk_inst(61, rd, rn, 0, 0, 0, 0, 0) } else if ubits(w, 21, 11) == 624
+    && ubits(w, 10, 6) == 0 { mk_inst(62, rd, rn, rm, 0, 0, 0, 0) } else if ubits(w, 21, 11) == 628
+    && ubits(w, 10, 6) == 37 { mk_inst(63, rd, rn, rm, 0, 0, 0, 0) } else if ubits(w, 21, 11) == 113
+    && ubits(w, 10, 6) == 56 { mk_inst(64, rd, rn, rm, 0, 0, 0, 0) } else { invalid_inst() }
+}
+
+/// Decodes branches, `CBZ`/`CBNZ`, `BR`/`BLR`/`RET`, `BRK`, `MSR DIT`, and `NOP`.
+local dec_ctrl_sys(w: int) -> ArmInst {
+  top6 = ubits(w, 26, 6);
+  if top6 == 5 || top6 == 37 {
+    mk_inst(if top6 == 37 then 66 else 65, 0, 0, 0, 0, sbits(w, 0, 26) * 4, 0, 0)
+  } else if ubits(w, 24, 8) == 84 && ubits(w, 4, 1) == 0 {
+    cond = ubits(w, 0, 4);
+    if cond > 14 { invalid_inst() } else { mk_inst(67, 0, 0, 0, 0, sbits(w, 5, 19) * 4, cond, 0) }
+  } else if ubits(w, 25, 7) == 90 {
+    // `CBZ` (`bit24=0`) / `CBNZ` (`bit24=1`): `1_011010 == 90`
+    op = if ubits(w, 24, 1) == 1 then 69 else 68;
+    mk_inst(op, ubits(w, 0, 5), 0, 0, 0, sbits(w, 5, 19) * 4, 0, 0)
+  } else if ubits(w, 23, 9) == 428 && ubits(w, 10, 11) == 1984 && ubits(w, 0, 5) == 0 {
+    // `BR`/`BLR`/`RET`: `110101100 == 428`, `11111_000000 == 1984`
+    opc = ubits(w, 21, 2);
+    if opc > 2 { invalid_inst() } else { mk_inst(70 + opc, 0, ubits(w, 5, 5), 0, 0, 0, 0, 0) }
+  } else if ubits(w, 21, 11) == 1697 && ubits(w, 0, 5) == 0 {
+    // `BRK #imm16`: `11010100_001 == 1697`
+    mk_inst(73, 0, 0, 0, 0, ubits(w, 5, 16), 0, 0)
+  } else if ubits(w, 12, 20) == 872500 && ubits(w, 0, 8) == 95 {
+    // `MSR DIT, #imm1`: `0xD5034x5F`
+    crm = ubits(w, 8, 4);
+    if crm != 0 && crm != 1 { invalid_inst() } else { mk_inst(74, 0, 0, 0, 0, crm, 0, 0) }
+  } else if w == 3573751839 {
+    // `NOP` (`0xD503201F`)
+    mk_inst(75, 0, 0, 0, 0, 0, 0, 0)
+  } else { invalid_inst() }
+}
+
+/// Decodes a 32-bit unsigned AArch64 instruction word [w] into its canonical `ArmInst`.
+///
+/// Dispatches by the ARMv8-A primary decode group (`bits [28:25]`) and returns `invalid_inst()` (`op == -1`)
+/// on any reserved, unknown, or out-of-range bit pattern.
+///
+/// ## Params
+/// - [w]: Unsigned 32-bit instruction word (`0..=4294967295`).
+///
+/// ## Returns
+/// Decoded canonical `ArmInst`, or `invalid_inst()` on malformed input.
+decode_word(w: int) -> ArmInst = if w < 0 || w > 4294967295 { invalid_inst() } else {
+  grp = ubits(w, 25, 4);
+  if grp == 8 || grp == 9 then dec_dp_imm(w) else if grp == 10 || grp == 11 then dec_ctrl_sys(w) else if grp
+    == 4
+    || grp == 6
+    || grp == 12
+    || grp == 14 then dec_mem(w) else if grp == 5 || grp == 13 then dec_dp_reg(w) else if grp == 7
+    || grp == 15 then dec_fp_neon(w) else invalid_inst()
+};
+
+/// Structural equality test between two `ArmInst` records.
+///
+/// ## Params
+/// - [a]: First decoded or constructed instruction.
+/// - [b]: Second decoded or constructed instruction.
+///
+/// ## Returns
+/// `true` iff all 8 fields of [a] and [b] are identical.
+inst_eq(a: ArmInst, b: ArmInst) -> bool = a.op == b.op
+  && a.rd == b.rd
+  && a.rn == b.rn
+  && a.rm == b.rm
+  && a.ra == b.ra
+  && a.imm == b.imm
+  && a.cond == b.cond
+  && a.shift == b.shift;
+
+/// Verifies the `NoCompiler` exact round-trip identity `decode_word(encode_inst(inst)) == inst`.
+///
+/// ## Params
+/// - [inst]: Candidate canonical instruction.
+///
+/// ## Returns
+/// `true` iff [inst] encodes cleanly and decodes back bit-identically.
+roundtrip_ok(inst: ArmInst) -> bool {
+  w = encode_inst(inst);
+  w >= 0 && inst_eq(decode_word(w), inst)
+}
+
+/// Decodes a flat little-endian machine-code byte stream [code] into a `[ArmInst]` list in `$O(n)$`.
+///
+/// ## Params
+/// - [code]: Byte buffer whose length is a multiple of 4.
+///
+/// ## Returns
+/// Decoded instruction list (empty if misaligned).
+decode_bytes(code: [int]) -> [ArmInst] = if code.len mod 4 != 0 { [] } else {
+  n = code.len div 4;
+  loop i {
+    initial .out: [ArmInst] = [];
+    while i < n;
+    out' = out.push(decode_word(read_u32_le(code, i * 4)));
+  }.out
+};

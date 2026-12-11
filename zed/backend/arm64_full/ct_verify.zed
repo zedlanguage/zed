@@ -1,0 +1,197 @@
+//! 1-bit `#secret` constant-time ARMv8.4-DIT trace verifier over decoded AArch64 machine code
+//! (`PortCaps = []`).
+//!
+//! Propagates 1-bit `#secret` taint across GPRs `x0..x30`, NZCV flags, and stack spill slots, enforcing the
+//! ARMv8.4-DIT instruction whitelist, PC/address independence, `MSR DIT` bracketing, and scratch/spill
+//! zeroization before `RET`.
+
+import decode.{decode_word};
+
+import encode.{ArmInst};
+
+import isa_tiers.{fill_i, gi, op_is_dit_whitelisted, set_i};
+
+/// Result of 1-bit `#secret` constant-time DIT trace verification over decoded `.text` words.
+///
+/// ## Fields
+/// - [ok]: `true` iff every `@cryptosafe` ARMv8.4-DIT rule holds on decoded machine code.
+/// - [error_code]: `0` ok; `1` decode error, `2` non-DIT opcode, `3` secret branch/PC leak, `4` secret memory
+///   address leak, `5` missing/unbalanced `MSR DIT`, `6` unscrubbed secret at `RET`.
+/// - [dit_enable_count]: Number of `MSR DIT, #1` words observed.
+/// - [dit_disable_count]: Number of `MSR DIT, #0` words observed.
+/// - [csel_count]: Number of branchless `CSEL` micro-ops observed.
+struct CtReport { ok: bool, error_code: int, dit_enable_count: int, dit_disable_count: int, csel_count: int }
+
+/// Internal state threaded through [verify_ct_dit].
+local struct CtState {
+  err: int,
+  reg_taint: int,
+  flag_taint: bool,
+  slot_taint: [int],
+  dit_on: bool,
+  dit_en: int,
+  dit_dis: int,
+  csels: int,
+}
+
+/// Checks whether register [r] is marked `#secret` in 32-bit bitmask [taint_mask].
+local reg_is_sec(taint_mask: int, r: int) -> bool = r >= 0 && r < 31 && bitAnd(shr(taint_mask, r), 1) != 0;
+
+/// Checks whether any stack spill slot in [slot_taint] still holds an unwiped secret.
+local any_slot_tainted(slot_taint: [int]) -> bool = loop k {
+  initial .found = false;
+  while k < slot_taint.len && !found;
+  if gi(slot_taint, k, 0) != 0 {
+    found' = true;
+  };
+}.found;
+
+/// Updates register [r]'s 1-bit secret taint flag in [taint_mask] (`r == 31` / XZR is always public).
+local set_reg_sec(taint_mask: int, r: int, sec: bool) -> int = if r < 0 || r >= 31 {
+  taint_mask
+} else if sec { bitOr(taint_mask, shl(1, r)) } else { bitAnd(taint_mask, bitXor(2147483647, shl(1, r))) };
+
+/// Checks whether instruction [inst] leaks a secret into control flow (`B.cond`/`CBZ`/`CBNZ`).
+local is_secret_branch(inst: ArmInst, reg_taint: int, flag_taint: bool) -> bool = inst.op == 67 && flag_taint
+  || (inst.op == 68 || inst.op == 69) && reg_is_sec(reg_taint, inst.rd);
+
+/// Steps 1-bit `#secret` taint across memory loads and stores (`op in 28..=33`).
+local step_ct_mem(s: CtState, inst: ArmInst) -> CtState {
+  { err, reg_taint, flag_taint, slot_taint, dit_on, dit_en, dit_dis, csels } = s;
+  op = inst.op;
+  addr_sec = reg_is_sec(reg_taint, inst.rn) || (op == 30 || op == 31) && reg_is_sec(reg_taint, inst.rm);
+  if addr_sec {
+    CtState(err: 4, reg_taint:, flag_taint:, slot_taint:, dit_on:, dit_en:, dit_dis:, csels:)
+  } else {
+    slot = if inst.rn == 31 && inst.imm >= 0 && inst.imm div 8 < 64 then inst.imm div 8 else -1;
+    if op == 28 || op == 30 || op == 32 {
+      s_sec = if slot >= 0 then gi(slot_taint, slot, 0) != 0 else false;
+      CtState(
+        err:,
+        reg_taint: set_reg_sec(reg_taint, inst.rd, s_sec),
+        flag_taint:,
+        slot_taint:,
+        dit_on:,
+        dit_en:,
+        dit_dis:,
+        csels:,
+      )
+    } else if slot >= 0 {
+      v_sec = if inst.rd == 31 then 0 else if reg_is_sec(reg_taint, inst.rd) then 1 else 0;
+      CtState(
+        err:,
+        reg_taint:,
+        flag_taint:,
+        slot_taint: set_i(slot_taint, slot, v_sec),
+        dit_on:,
+        dit_en:,
+        dit_dis:,
+        csels:,
+      )
+    } else { CtState(err:, reg_taint:, flag_taint:, slot_taint:, dit_on:, dit_en:, dit_dis:, csels:) }
+  }
+}
+
+/// Steps 1-bit `#secret` constant-time abstract interpretation across one decoded `ArmInst`.
+local step_ct_inst(s: CtState, inst: ArmInst) -> CtState {
+  op = inst.op;
+  if op >= 28 && op <= 33 { step_ct_mem(s, inst) } else {
+    { err, reg_taint, flag_taint, slot_taint, dit_on, dit_en, dit_dis, csels } = s;
+    if op < 0 {
+      CtState(err: 1, reg_taint:, flag_taint:, slot_taint:, dit_on:, dit_en:, dit_dis:, csels:)
+    } else if is_secret_branch(inst, reg_taint, flag_taint) {
+      CtState(err: 3, reg_taint:, flag_taint:, slot_taint:, dit_on:, dit_en:, dit_dis:, csels:)
+    } else if !op_is_dit_whitelisted(op) {
+      CtState(err: 2, reg_taint:, flag_taint:, slot_taint:, dit_on:, dit_en:, dit_dis:, csels:)
+    } else if op == 74 {
+      if inst.imm == 1 then CtState(
+        err:,
+        reg_taint:,
+        flag_taint:,
+        slot_taint:,
+        dit_on: true,
+        dit_en: dit_en + 1,
+        dit_dis:,
+        csels:,
+      ) else CtState(
+        err:,
+        reg_taint:,
+        flag_taint:,
+        slot_taint:,
+        dit_on: false,
+        dit_en:,
+        dit_dis: dit_dis + 1,
+        csels:,
+      )
+    } else if op == 72 {
+      e_ret = if dit_on then 5 else if bitAnd(reg_taint, 262142) != 0
+        || any_slot_tainted(slot_taint) then 6 else 0;
+      CtState(err: e_ret, reg_taint:, flag_taint:, slot_taint:, dit_on:, dit_en:, dit_dis:, csels:)
+    } else if op == 66 {
+      e_bl = if !dit_on || bitAnd(reg_taint, 255) != 0 then 5 else 0;
+      CtState(err: e_bl, reg_taint:, flag_taint:, slot_taint:, dit_on:, dit_en:, dit_dis:, csels:)
+    } else if op == 17 && inst.rd == inst.rn && inst.rn == inst.rm {
+      rt = set_reg_sec(reg_taint, inst.rd, false);
+      CtState(err:, reg_taint: rt, flag_taint:, slot_taint:, dit_on:, dit_en:, dit_dis:, csels:)
+    } else if op == 21 {
+      if !dit_on {
+        CtState(err: 5, reg_taint:, flag_taint:, slot_taint:, dit_on:, dit_en:, dit_dis:, csels:)
+      } else {
+        d_sec = flag_taint || reg_is_sec(reg_taint, inst.rn) || reg_is_sec(reg_taint, inst.rm);
+        rt = set_reg_sec(reg_taint, inst.rd, d_sec);
+        CtState(err:, reg_taint: rt, flag_taint:, slot_taint:, dit_on:, dit_en:, dit_dis:, csels: csels + 1)
+      }
+    } else if op == 4 || op == 9 {
+      f_sec = reg_is_sec(reg_taint, inst.rn) || op == 9 && reg_is_sec(reg_taint, inst.rm);
+      CtState(err:, reg_taint:, flag_taint: f_sec, slot_taint:, dit_on:, dit_en:, dit_dis:, csels:)
+    } else if op == 22 {
+      rt = set_reg_sec(reg_taint, inst.rd, flag_taint);
+      CtState(err:, reg_taint: rt, flag_taint:, slot_taint:, dit_on:, dit_en:, dit_dis:, csels:)
+    } else if op == 23 || op == 25 || op == 26 || op == 27 {
+      rt = set_reg_sec(reg_taint, inst.rd, false);
+      CtState(err:, reg_taint: rt, flag_taint:, slot_taint:, dit_on:, dit_en:, dit_dis:, csels:)
+    } else if op <= 20 || op >= 56 && op <= 64 {
+      s_sec = reg_is_sec(reg_taint, inst.rn)
+        || op >= 5 && op != 10 && op != 56 && op != 57 && op != 58 && reg_is_sec(reg_taint, inst.rm);
+      e_op = if s_sec && !dit_on then 5 else 0;
+      rt = set_reg_sec(reg_taint, inst.rd, s_sec);
+      CtState(err: e_op, reg_taint: rt, flag_taint:, slot_taint:, dit_on:, dit_en:, dit_dis:, csels:)
+    } else { CtState(err:, reg_taint:, flag_taint:, slot_taint:, dit_on:, dit_en:, dit_dis:, csels:) }
+  }
+}
+
+/// Verifies 1-bit `#secret` constant-time ARMv8.4-DIT trace independence over decoded [words].
+///
+/// ## Params
+/// - [words]: Emitted 32-bit machine-code words of a `@cryptosafe` function.
+/// - [secret_arg_mask]: Bitmask of `#secret`-tainted incoming argument registers (`x0..x7`).
+///
+/// ## Returns
+/// Structured [CtReport] verdict.
+verify_ct_dit(words: [int], secret_arg_mask: int) -> CtReport = if words.len == 0 {
+  CtReport(ok: false, error_code: 5, dit_enable_count: 0, dit_disable_count: 0, csel_count: 0)
+} else {
+  init = CtState(
+    err: 0,
+    reg_taint: bitAnd(secret_arg_mask, 255),
+    flag_taint: false,
+    slot_taint: fill_i(64, 0),
+    dit_on: false,
+    dit_en: 0,
+    dit_dis: 0,
+    csels: 0,
+  );
+  st = loop i {
+    initial .s = init;
+    while i < words.len && s.err == 0;
+    s' = step_ct_inst(s, decode_word(gi(words, i, -1)));
+  }.s;
+  final_err = if st.err != 0 then st.err else if st.dit_en == 0 || st.dit_dis == 0 then 5 else 0;
+  CtReport(
+    ok: final_err == 0,
+    error_code: final_err,
+    dit_enable_count: st.dit_en,
+    dit_disable_count: st.dit_dis,
+    csel_count: st.csels,
+  )
+};

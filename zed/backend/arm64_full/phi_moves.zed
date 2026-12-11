@@ -1,0 +1,167 @@
+//! Strictly `$O(M)` parallel-copy cycle-breaking resolver for `Gamma` and `Theta` phi edges
+//! (`PortCaps = []`).
+//!
+//! Resolves simultaneous assignments `(dsts[k] <- srcs[k])` into a sequential move schedule using degree
+//! tracking, a ready-move stack, and a source-reader linked list, breaking register cycles cleanly via `x16`
+//! (GPR bank) or `d31` (FP bank) with zero recursion.
+
+import isa_tiers.{fill_i, gi, set_i};
+
+/// Ordered sequential move list produced by parallel-copy resolution (`dst[k] <- src[k]`).
+///
+/// ## Fields
+/// - [dsts]: Destination location IDs (`0..=30` phys reg, scratch, or `>= 100` spill slot `100 + s`).
+/// - [srcs]: Source location IDs in exact emission order.
+/// - [is_fp]: Bank flag (`0` GPR, `1` FP) per emitted move.
+struct SeqMoves { dsts: [int], srcs: [int], is_fp: [int] }
+
+/// Builds location degree, destination-owner, and source-reader adjacency tables in `$O(M)`.
+local build_move_graph(pd: [int], ps: [int]) -> {
+  src_deg: [int],
+  dst_owner: [int],
+  src_head: [int],
+  src_next: [int],
+  rstack: [int],
+} {
+  max_loc = loop k {
+    initial .mx = 32;
+    while k < pd.len;
+    d = gi(pd, k, 0);
+    s = gi(ps, k, 0);
+    m1 = if d + 1 > mx then d + 1 else mx;
+    mx' = if s + 1 > m1 then s + 1 else m1;
+  }.mx;
+  g = loop k {
+    initial .sdeg = fill_i(max_loc, 0);
+    initial .down = fill_i(max_loc, -1);
+    initial .shead = fill_i(max_loc, -1);
+    initial .snext: [int] = [];
+    while k < pd.len;
+    d = gi(pd, k, 0);
+    s = gi(ps, k, 0);
+    down' = set_i(down, d, k);
+    sdeg' = set_i(sdeg, s, gi(sdeg, s, 0) + 1);
+    hd = gi(shead, s, -1);
+    snext' = snext.push(hd);
+    shead' = set_i(shead, s, k);
+  };
+  rstack = loop k {
+    initial .rs: [int] = [];
+    while k < pd.len;
+    if gi(g.sdeg, gi(pd, k, 0), 0) == 0 {
+      rs' = rs.push(k);
+    };
+  }.rs;
+  {
+    .src_deg = g.sdeg;
+    .dst_owner = g.down;
+    .src_head = g.shead;
+    .src_next = g.snext;
+    .rstack = rstack;
+  }
+}
+
+/// Redirects all unfinished moves reading [saved] to read [scratch] via the source-reader list.
+local redirect_readers(
+  ps: [int],
+  done: [int],
+  src_head: [int],
+  src_next: [int],
+  saved: int,
+  scratch: int,
+) -> [int] = loop {
+  initial u = gi(src_head, saved, -1);
+  initial .nps = ps;
+  while u >= 0;
+  if gi(done, u, 1) == 0 && gi(nps, u, -1) == saved {
+    nps' = set_i(nps, u, scratch);
+  };
+  u' = gi(src_next, u, -1);
+}.nps;
+
+/// Resolves simultaneous parallel assignments `(dsts[k] <- srcs[k])` into a sequential move list.
+///
+/// Breaks register cycles via `x16` (GPR) or `d31` (FP) in strictly `$O(M)` worst-case time.
+///
+/// ## Params
+/// - [dsts]: Parallel destination location IDs (pairwise distinct).
+/// - [srcs]: Parallel source location IDs.
+/// - [is_fp_bank]: `0` for GPR bank (`scratch = 16`), `1` for FP bank (`scratch = 31`).
+///
+/// ## Returns
+/// Exact cycle-free [SeqMoves] sequence preserving simultaneous copy semantics.
+resolve_parallel_moves(dsts: [int], srcs: [int], is_fp_bank: int) -> SeqMoves {
+  scratch = if is_fp_bank != 0 then 31 else 16;
+  init = loop k {
+    initial .pd: [int] = [];
+    initial .ps: [int] = [];
+    while k < dsts.len;
+    d = gi(dsts, k, -1);
+    s = gi(srcs, k, -1);
+    if d >= 0 && s >= 0 && d != s {
+      pd' = pd.push(d);
+      ps' = ps.push(s);
+    };
+  };
+  mg = build_move_graph(init.pd, init.ps);
+  pd = init.pd;
+  res = loop {
+    initial ps = init.ps;
+    initial sdeg = mg.src_deg;
+    initial down = mg.dst_owner;
+    initial rstack = mg.rstack;
+    initial rtop = mg.rstack.len;
+    initial done = fill_i(init.pd.len, 0);
+    initial scan = 0;
+    initial rem = init.pd.len;
+    initial .od: [int] = [];
+    initial .os: [int] = [];
+    initial .ofp: [int] = [];
+    while rem > 0;
+    if rtop > 0 {
+      ntop = rtop - 1;
+      idx = gi(rstack, ntop, 0);
+      if gi(done, idx, 1) == 0 {
+        d = gi(pd, idx, 0);
+        s = gi(ps, idx, 0);
+        od' = od.push(d);
+        os' = os.push(s);
+        ofp' = ofp.push(is_fp_bank);
+        done' = set_i(done, idx, 1);
+        down' = set_i(down, d, -1);
+        rem' = rem - 1;
+        if s != scratch {
+          nd = gi(sdeg, s, 1) - 1;
+          sdeg' = set_i(sdeg, s, nd);
+          ow = gi(down, s, -1);
+          if nd == 0 && ow >= 0 && gi(done, ow, 1) == 0 {
+            rstack' = if ntop < rstack.len then set_i(rstack, ntop, ow) else rstack.push(ow);
+            rtop' = ntop + 1;
+          } else {
+            rtop' = ntop;
+          };
+        } else {
+          rtop' = ntop;
+        };
+      } else {
+        rtop' = ntop;
+      };
+    } else {
+      c = loop {
+        initial .cur = scan;
+        while cur < pd.len && gi(done, cur, 1) != 0;
+        cur' = cur + 1;
+      }.cur;
+      scan' = c + 1;
+      saved = gi(pd, c, 0);
+      od' = od.push(scratch);
+      os' = os.push(saved);
+      ofp' = ofp.push(is_fp_bank);
+      ps' = redirect_readers(ps, done, mg.src_head, mg.src_next, saved, scratch);
+      sdeg' = set_i(sdeg, saved, 0);
+      rstack' = if rtop < rstack.len then set_i(rstack, rtop, c) else rstack.push(c);
+      rtop' = rtop + 1;
+    };
+  };
+  SeqMoves(dsts: res.od, srcs: res.os, is_fp: res.ofp)
+}

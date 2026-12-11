@@ -1,0 +1,456 @@
+//! Multi-function ELF64 AArch64 (`EM_AARCH64 = 183`) and Mach-O 64-bit ARM64 (`0xFEEDFACF`) relocatable `.o`
+//! object emitters (`PortCaps = []`).
+//!
+//! Emits complete `.text`/`__text`, `.rodata`/`__const`, `.rela.text`/`relocation_info` (`CALL26`, `JUMP26`,
+//! `PAGE21`, `PAGEOFF12`, Mach-O `ADDEND`), and dynamically synthesized symbol/string tables supporting
+//! arbitrary function counts plus canonical `zed_rt_*` runtime symbols (`zed_rt_rc_inc`, `zed_rt_rc_dec`,
+//! `zed_rt_alloc`, `zed_rt_closure_new`, `zed_ext0`).
+
+import isa_tiers.{append_i, gi, push_u16, push_u32, push_u64, push_zeros};
+
+import lower_step.{reloc_call26, reloc_jump26, reloc_page21, reloc_pageoff12, sym_rodata};
+
+// --- 1. Dynamic ASCII Symbol-Table & Name Builders ---
+
+/// Appends decimal ASCII digits of non-negative integer [n] onto [buf] (zero recursion).
+local push_dec_ascii(buf: [int], n: int) -> [int] = if n <= 0 { buf.push(48) } else {
+  rev = loop {
+    initial cur = n;
+    initial .out: [int] = [];
+    while cur > 0;
+    out' = out.push(48 + cur mod 10);
+    cur' = cur div 10;
+  }.out;
+  loop {
+    initial i = rev.len - 1;
+    initial .out = buf;
+    while i >= 0;
+    out' = out.push(gi(rev, i, 48));
+    i' = i - 1;
+  }.out
+};
+
+/// Appends `"zed_fn<k>\0"` (or `"_zed_fn<k>\0"` when [underscore] is `true`) onto [buf].
+local push_fn_name(buf: [int], k: int, underscore: bool) -> [int] {
+  b0 = if underscore then buf.push(95) else buf;
+  // "zed_fn" = [122, 101, 100, 95, 102, 110]
+  b1 = b0.push(122).push(101).push(100).push(95).push(102).push(110);
+  push_dec_ascii(b1, k).push(0)
+}
+
+/// Appends a fixed ASCII runtime/section symbol name onto [buf] with optional leading `_`.
+///
+/// IDs: `0=zed_rodata, 1=zed_rt_rc_inc, 2=zed_rt_rc_dec, 3=zed_rt_alloc, 4=zed_rt_closure_new, 5=zed_ext0`.
+local push_fixed_sym_name(buf: [int], kind: int, underscore: bool) -> [int] {
+  b0 = if underscore then buf.push(95) else buf;
+  // Common prefix "zed_" = [122, 101, 100, 95]
+  b1 = b0.push(122).push(101).push(100).push(95);
+  if kind == 0 {
+    // "rodata\0"
+    b1.push(114).push(111).push(100).push(97).push(116).push(97).push(0)
+  } else if kind == 1 {
+    // "rt_rc_inc\0"
+    b1.push(114).push(116).push(95).push(114).push(99).push(95).push(105).push(110).push(99).push(0)
+  } else if kind == 2 {
+    // "rt_rc_dec\0"
+    b1.push(114).push(116).push(95).push(114).push(99).push(95).push(100).push(101).push(99).push(0)
+  } else if kind == 3 {
+    // "rt_alloc\0"
+    b1.push(114).push(116).push(95).push(97).push(108).push(108).push(111).push(99).push(0)
+  } else if kind == 4 {
+    // "rt_closure_new\0"
+    b1
+      .push(114)
+      .push(116)
+      .push(95)
+      .push(99)
+      .push(108)
+      .push(111)
+      .push(115)
+      .push(117)
+      .push(114)
+      .push(101)
+      .push(95)
+      .push(110)
+      .push(101)
+      .push(119)
+      .push(0)
+  } else {
+    // "ext0\0"
+    b1.push(101).push(120).push(116).push(48).push(0)
+  }
+}
+
+/// Builds string table bytes and per-symbol string offsets for [fn_cnt] functions + 6 standard symbols.
+local build_strtab(fn_cnt: int, underscore: bool) -> {
+  bytes: [int],
+  fn_str_offs: [int],
+  fix_str_offs: [int],
+} {
+  s1 = loop i {
+    initial .buf: [int] = [0];
+    initial .offs: [int] = [];
+    while i < fn_cnt;
+    offs' = offs.push(buf.len);
+    buf' = push_fn_name(buf, i, underscore);
+  };
+  s2 = loop k {
+    initial .buf = s1.buf;
+    initial .offs: [int] = [];
+    while k < 6;
+    offs' = offs.push(buf.len);
+    buf' = push_fixed_sym_name(buf, k, underscore);
+  };
+  {
+    .bytes = s2.buf;
+    .fn_str_offs = s1.offs;
+    .fix_str_offs = s2.offs;
+  }
+}
+
+/// Maps a logical relocation symbol ID (`0..fn_cnt`, `1000..=1004`, `2000`) to a table symbol index.
+///
+/// `base_idx` is `1` for ELF64 (after null sym 0) or `0` for Mach-O 64.
+local resolve_sym_idx(sym_id: int, fn_cnt: int, base_idx: int) -> int = if sym_id >= 0
+  && sym_id < fn_cnt then base_idx + sym_id else if sym_id == sym_rodata() then base_idx
+  + fn_cnt else if sym_id == 1000 then base_idx + fn_cnt + 1 else if sym_id == 1001 then base_idx
+  + fn_cnt
+  + 2 else if sym_id == 1002 then base_idx + fn_cnt + 3 else if sym_id == 1003 then base_idx
+  + fn_cnt
+  + 4 else if sym_id == 1004 then base_idx + fn_cnt + 5 else -1;
+
+// --- 2. Shared Fail-Closed Input Validation ---
+
+/// Validates code/rodata bytes, function spans, and relocation records before object emission.
+local obj_inputs_valid(
+  code: [int],
+  rodata: [int],
+  fn_offs: [int],
+  fn_lens: [int],
+  reloc_offs: [int],
+  reloc_kinds: [int],
+  reloc_syms: [int],
+  reloc_addends: [int],
+) -> bool {
+  n_rel = reloc_offs.len;
+  shapes_ok = fn_offs.len >= 1
+    && fn_offs.len == fn_lens.len
+    && code.len mod 4 == 0
+    && code.len >= 4
+    && reloc_kinds.len == n_rel
+    && reloc_syms.len == n_rel
+    && reloc_addends.len == n_rel;
+  if !shapes_ok { false } else {
+    f_ok = loop i {
+      initial .ok = true;
+      while i < fn_offs.len && ok;
+      o = gi(fn_offs, i, -1);
+      l = gi(fn_lens, i, -1);
+      if o < 0 || l < 4 || o mod 4 != 0 || l mod 4 != 0 || o + l > code.len {
+        ok' = false;
+      };
+    }.ok;
+    r_ok = loop i {
+      initial .ok = f_ok;
+      while i < n_rel && ok;
+      ro = gi(reloc_offs, i, -1);
+      rk = gi(reloc_kinds, i, -1);
+      rs = gi(reloc_syms, i, -1);
+      if ro < 0
+        || ro + 4 > code.len
+        || ro mod 4 != 0
+        || rk < 1
+        || rk > 4
+        || resolve_sym_idx(rs, fn_offs.len, 0) < 0 {
+        ok' = false;
+      };
+    }.ok;
+    c_ok = loop i {
+      initial .ok = r_ok;
+      while i < code.len && ok;
+      b = gi(code, i, -1);
+      if b < 0 || b > 255 {
+        ok' = false;
+      };
+    }.ok;
+    loop i {
+      initial .ok = c_ok;
+      while i < rodata.len && ok;
+      b = gi(rodata, i, -1);
+      if b < 0 || b > 255 {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+// --- 3. ELF64 AArch64 (`EM_AARCH64 = 183`) Emitter ---
+
+/// Appends one 64-byte `Elf64_Shdr` entry onto [buf].
+local emit_elf_shdr(
+  buf: [int],
+  name_off: int,
+  sh_type: int,
+  flags: int,
+  file_off: int,
+  size: int,
+  link: int,
+  info: int,
+  align: int,
+  entsize: int,
+) -> [int] {
+  b0 = push_u64(push_u32(push_u32(buf, name_off), sh_type), flags);
+  b1 = push_u64(push_u64(push_u64(b0, 0), file_off), size);
+  push_u64(push_u64(push_u32(push_u32(b1, link), info), align), entsize)
+}
+
+/// Appends one 24-byte `Elf64_Sym` entry onto [buf].
+local emit_elf_sym(buf: [int], name_off: int, info: int, shndx: int, val: int, size: int) -> [int] = push_u64(
+  push_u64(push_u16(push_u32(buf, name_off).push(info).push(0), shndx), val),
+  size,
+);
+
+/// Maps internal relocation kind (`1..=4`) to exact ELF64 AArch64 `R_AARCH64_*` type number.
+local elf_aarch64_rtype(kind: int) -> int = if kind == reloc_call26() then 283 else if kind
+  == reloc_jump26() then 282 else if kind == reloc_page21() then 275 else 277;
+
+/// Builds the 52-byte ELF64 `.shstrtab` (`\0.text\0.rodata\0.rela.text\0.symtab\0.strtab\0.shstrtab\0`).
+local elf_shstrtab() -> [int] {
+  b0 = [0, 46, 116, 101, 120, 116, 0, 46, 114, 111, 100, 97, 116, 97, 0];
+  b1 = append_i(b0, [46, 114, 101, 108, 97, 46, 116, 101, 120, 116, 0, 46, 115, 121, 109, 116, 97, 98, 0]);
+  append_i(b1, [46, 115, 116, 114, 116, 97, 98, 0, 46, 115, 104, 115, 116, 114, 116, 97, 98, 0])
+}
+
+/// Appends all 7 ELF64 section headers (`.text`, `.rodata`, `.rela.text`, `.symtab`, `.strtab`, `.shstrtab`).
+local emit_elf_all_shdrs(
+  b_sh: [int],
+  code_len: int,
+  rodata_off: int,
+  rodata_len: int,
+  rela_off: int,
+  rela_sz: int,
+  sym_off: int,
+  sym_sz: int,
+  str_off: int,
+  str_len: int,
+  shstr_off: int,
+  shstr_len: int,
+) -> [int] {
+  s1 = emit_elf_shdr(emit_elf_shdr(b_sh, 0, 0, 0, 0, 0, 0, 0, 0, 0), 1, 1, 6, 64, code_len, 0, 0, 4, 0);
+  s2 = emit_elf_shdr(s1, 7, 1, 2, rodata_off, rodata_len, 0, 0, 8, 0);
+  s3 = emit_elf_shdr(s2, 15, 4, 64, rela_off, rela_sz, 4, 1, 8, 24);
+  s4 = emit_elf_shdr(s3, 26, 2, 0, sym_off, sym_sz, 5, 1, 8, 24);
+  s5 = emit_elf_shdr(s4, 34, 3, 0, str_off, str_len, 0, 0, 1, 0);
+  emit_elf_shdr(s5, 42, 3, 0, shstr_off, shstr_len, 0, 0, 1, 0)
+}
+
+/// Emits a relocatable ELF64 AArch64 `.o` (`EM_AARCH64 = 183`) with `.text`, `.rodata`, `.rela.text`,
+/// `.symtab`, `.strtab`, and `.shstrtab`; returns `[]` fail-closed on invalid input.
+///
+/// ## Params
+/// - [code]: Machine-code bytes (multiple of 4).
+/// - [rodata]: Read-only constant/jump-table pool bytes.
+/// - [fn_offs]: Starting byte offset in [code] per exported function.
+/// - [fn_lens]: Byte length in [code] per exported function.
+/// - [reloc_offs]: Relocation byte offsets in [code].
+/// - [reloc_kinds]: Relocation kinds (`1=CALL26, 2=JUMP26, 3=PAGE21, 4=PAGEOFF12`).
+/// - [reloc_syms]: Logical symbol IDs per relocation.
+/// - [reloc_addends]: Signed byte addends per relocation.
+///
+/// ## Returns
+/// Complete ELF64 AArch64 relocatable object bytes, or `[]` on invalid inputs.
+arm64_emit_elf64(
+  code: [int],
+  rodata: [int],
+  fn_offs: [int],
+  fn_lens: [int],
+  reloc_offs: [int],
+  reloc_kinds: [int],
+  reloc_syms: [int],
+  reloc_addends: [int],
+) -> [int] = if !obj_inputs_valid(
+  code,
+  rodata,
+  fn_offs,
+  fn_lens,
+  reloc_offs,
+  reloc_kinds,
+  reloc_syms,
+  reloc_addends,
+) { [] } else {
+  shstr = elf_shstrtab();
+  fn_cnt = fn_offs.len;
+  st = build_strtab(fn_cnt, false);
+  text_pad = (8 - code.len mod 8) mod 8;
+  rodata_off = 64 + code.len + text_pad;
+  rodata_pad = (8 - rodata.len mod 8) mod 8;
+  rela_off = rodata_off + rodata.len + rodata_pad;
+  rela_sz = reloc_offs.len * 24;
+  sym_off = rela_off + rela_sz;
+  sym_sz = (1 + fn_cnt + 6) * 24;
+  str_off = sym_off + sym_sz;
+  shstr_off = str_off + st.bytes.len;
+  shdr_pad = (8 - (shstr_off + shstr.len) mod 8) mod 8;
+  shdr_off = shstr_off + shstr.len + shdr_pad;
+  h0: [int] = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  h1 = push_u32(push_u16(push_u16(h0, 1), 183), 1);
+  h2 = push_u32(push_u64(push_u64(push_u64(h1, 0), 0), shdr_off), 0);
+  h3 = push_u16(push_u16(push_u16(push_u16(push_u16(push_u16(h2, 64), 0), 0), 64), 7), 6);
+  b_ro = push_zeros(append_i(push_zeros(append_i(h3, code), text_pad), rodata), rodata_pad);
+  b_rela = loop i {
+    initial .out = b_ro;
+    while i < reloc_offs.len;
+    sidx = resolve_sym_idx(gi(reloc_syms, i, 0), fn_cnt, 1);
+    rinfo = sidx * 4294967296 + elf_aarch64_rtype(gi(reloc_kinds, i, 1));
+    out' = push_u64(push_u64(push_u64(out, gi(reloc_offs, i, 0)), rinfo), gi(reloc_addends, i, 0));
+  }.out;
+  b_s1 = loop i {
+    initial .out = emit_elf_sym(b_rela, 0, 0, 0, 0, 0);
+    while i < fn_cnt;
+    out' = emit_elf_sym(out, gi(st.fn_str_offs, i, 0), 18, 1, gi(fn_offs, i, 0), gi(fn_lens, i, 0));
+  }.out;
+  b_s3 = loop k {
+    initial .out = emit_elf_sym(b_s1, gi(st.fix_str_offs, 0, 0), 17, 2, 0, rodata.len);
+    while k < 5;
+    out' = emit_elf_sym(out, gi(st.fix_str_offs, 1 + k, 0), 16, 0, 0, 0);
+  }.out;
+  b_sh = push_zeros(append_i(append_i(b_s3, st.bytes), shstr), shdr_pad);
+  emit_elf_all_shdrs(
+    b_sh,
+    code.len,
+    rodata_off,
+    rodata.len,
+    rela_off,
+    rela_sz,
+    sym_off,
+    sym_sz,
+    str_off,
+    st.bytes.len,
+    shstr_off,
+    shstr.len,
+  )
+};
+
+// --- 4. Mach-O 64-Bit ARM64 (`0xFEEDFACF`, `CPU_TYPE_ARM64`) Emitter ---
+
+/// Appends one 16-byte `nlist_64` symbol entry onto [buf].
+local emit_nlist64(buf: [int], strx: int, n_type: int, n_sect: int, value: int) -> [int] = push_u64(
+  push_u16(push_u32(buf, strx).push(n_type).push(n_sect), 0),
+  value,
+);
+
+/// Maps internal relocation kind (`1..=4`) to Mach-O ARM64 `relocation_info` high-word flags.
+local macho_arm64_rflags(kind: int) -> int = if kind == reloc_call26()
+  || kind == reloc_jump26() then 754974720 else if kind == reloc_page21() then 1023410176 else 1275068416;
+
+/// Emits Mach-O ARM64 `relocation_info` entries (including `ARM64_RELOC_ADDEND` when `addend != 0`).
+local build_macho_relocs(
+  fn_cnt: int,
+  reloc_offs: [int],
+  reloc_kinds: [int],
+  reloc_syms: [int],
+  reloc_addends: [int],
+) -> ([int], int) {
+  st = loop i {
+    initial .out: [int] = [];
+    initial .cnt = 0;
+    while i < reloc_offs.len;
+    roff = gi(reloc_offs, i, 0);
+    rk = gi(reloc_kinds, i, 1);
+    sidx = resolve_sym_idx(gi(reloc_syms, i, 0), fn_cnt, 0);
+    add = gi(reloc_addends, i, 0);
+    w0 = if add != 0 {
+      // `ARM64_RELOC_ADDEND = 10` (`0xA4000000 = 2751463424`) immediately precedes target reloc
+      push_u32(push_u32(out, roff), 2751463424 + bitAnd(add, 16777215))
+    } else { out };
+    out' = push_u32(push_u32(w0, roff), macho_arm64_rflags(rk) + sidx);
+    cnt' = cnt + (if add != 0 then 2 else 1);
+  };
+  (st.out, st.cnt)
+}
+
+/// Emits a relocatable Mach-O 64-bit ARM64 `.o` (`0xFEEDFACF`, `CPU_TYPE_ARM64 = 0x0100000C`, `LC_SEGMENT_64`
+/// with `__TEXT,__text` and `__TEXT,__const`, ARM64 relocations, and `LC_SYMTAB`).
+///
+/// ## Params
+/// - [code]: Machine-code bytes (multiple of 4).
+/// - [rodata]: Constant/jump-table pool bytes emitted into `__TEXT,__const`.
+/// - [fn_offs]: Starting byte offset in [code] per exported function.
+/// - [fn_lens]: Byte length in [code] per exported function.
+/// - [reloc_offs]: Relocation byte offsets in [code].
+/// - [reloc_kinds]: Relocation kinds (`1=CALL26, 2=JUMP26, 3=PAGE21, 4=PAGEOFF12`).
+/// - [reloc_syms]: Logical symbol IDs per relocation.
+/// - [reloc_addends]: Signed byte addends per relocation.
+///
+/// ## Returns
+/// Complete Mach-O 64-bit ARM64 object bytes, or `[]` fail-closed on invalid inputs.
+arm64_emit_macho64(
+  code: [int],
+  rodata: [int],
+  fn_offs: [int],
+  fn_lens: [int],
+  reloc_offs: [int],
+  reloc_kinds: [int],
+  reloc_syms: [int],
+  reloc_addends: [int],
+) -> [int] = if !obj_inputs_valid(
+  code,
+  rodata,
+  fn_offs,
+  fn_lens,
+  reloc_offs,
+  reloc_kinds,
+  reloc_syms,
+  reloc_addends,
+) { [] } else {
+  fn_cnt = fn_offs.len;
+  st = build_strtab(fn_cnt, true);
+  sym_cnt = fn_cnt + 6;
+  (rel_bytes, nreloc) = build_macho_relocs(fn_cnt, reloc_offs, reloc_kinds, reloc_syms, reloc_addends);
+  // Header (32) + LC_SEGMENT_64 (72 + 2*80 = 232) + LC_SYMTAB (24) = 288 B
+  text_off = 288;
+  text_pad = (8 - code.len mod 8) mod 8;
+  text_aligned = code.len + text_pad;
+  const_off = text_off + text_aligned;
+  seg_sz = text_aligned + rodata.len;
+  rel_off = const_off + rodata.len;
+  sym_off = rel_off + rel_bytes.len;
+  str_off = sym_off + sym_cnt * 16;
+  // 1. `mach_header_64` (32 B): `ncmds=2`, `sizeofcmds=256`, `MH_SUBSECTIONS_VIA_SYMBOLS=0x2000`
+  h0 = push_u32(push_u32(push_u32(push_u32([], 4277009103), 16777228), 0), 1);
+  h1 = push_u32(push_u32(push_u32(push_u32(h0, 2), 256), 8192), 0);
+  // 2. `LC_SEGMENT_64` (cmd=25, cmdsize=232, nsects=2)
+  seg0 = push_zeros(push_u32(push_u32(h1, 25), 232), 16);
+  seg1 = push_u64(push_u64(push_u64(push_u64(seg0, 0), seg_sz), text_off), seg_sz);
+  seg2 = push_u32(push_u32(push_u32(push_u32(seg1, 7), 7), 2), 0);
+  // Section 1: `__TEXT,__text`
+  t0 = push_zeros(seg2.push(95).push(95).push(116).push(101).push(120).push(116), 10);
+  t1 = push_zeros(t0.push(95).push(95).push(84).push(69).push(88).push(84), 10);
+  t2 = push_u32(push_u32(push_u64(push_u64(t1, 0), code.len), text_off), 2);
+  t3 = push_u32(push_u32(push_u32(t2, if nreloc > 0 then rel_off else 0), nreloc), 2147484672);
+  t4 = push_u32(push_u32(push_u32(t3, 0), 0), 0);
+  // Section 2: `__TEXT,__const` (`__const` = [95,95,99,111,110,115,116])
+  c0 = push_zeros(t4.push(95).push(95).push(99).push(111).push(110).push(115).push(116), 9);
+  c1 = push_zeros(c0.push(95).push(95).push(84).push(69).push(88).push(84), 10);
+  c2 = push_u32(push_u32(push_u64(push_u64(c1, text_aligned), rodata.len), const_off), 3);
+  c3 = push_u32(push_u32(push_u32(push_u32(push_u32(push_u32(c2, 0), 0), 0), 0), 0), 0);
+  // 3. `LC_SYMTAB` (cmd=2, cmdsize=24)
+  sc = push_u32(
+    push_u32(push_u32(push_u32(push_u32(push_u32(c3, 2), 24), sym_off), sym_cnt), str_off),
+    st.bytes.len,
+  );
+  // 4. Section data + relocations + `nlist_64` symbols + string table
+  b_data = append_i(append_i(push_zeros(append_i(sc, code), text_pad), rodata), rel_bytes);
+  b_s1 = loop i {
+    initial .out = b_data;
+    while i < fn_cnt;
+    out' = emit_nlist64(out, gi(st.fn_str_offs, i, 0), 15, 1, gi(fn_offs, i, 0));
+  }.out;
+  b_s2 = emit_nlist64(b_s1, gi(st.fix_str_offs, 0, 0), 15, 2, text_aligned);
+  b_s3 = loop k {
+    initial .out = b_s2;
+    while k < 5;
+    out' = emit_nlist64(out, gi(st.fix_str_offs, 1 + k, 0), 1, 0, 0);
+  }.out;
+  append_i(b_s3, st.bytes)
+};

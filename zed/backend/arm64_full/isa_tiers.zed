@@ -1,0 +1,448 @@
+//! ARM64 (AArch64) ISA feature bitmasks, microarchitecture tiers, opcode/condition constants, `@cryptosafe`
+//! ARMv8.4-DIT whitelist, and `RC=1` array/byte utilities (`PortCaps = []`).
+
+// --- 1. ARM64 ISA Feature Bitmasks ---
+
+/// Baseline AArch64 floating-point unit (`FP`, `bit 0`).
+///
+/// ## Returns
+/// Feature bitmask `1`.
+feat_fp() -> int = 1;
+
+/// Baseline AArch64 Advanced SIMD (`NEON` / `ASIMD`, `bit 1`).
+///
+/// ## Returns
+/// Feature bitmask `2`.
+feat_neon() -> int = 2;
+
+/// ARMv8.0+ CRC32 instructions (`bit 2`).
+///
+/// ## Returns
+/// Feature bitmask `4`.
+feat_crc32() -> int = 4;
+
+/// ARMv8.2 half-precision floating-point (`FP16`, `bit 3`).
+///
+/// ## Returns
+/// Feature bitmask `8`.
+feat_fp16() -> int = 8;
+
+/// ARMv8.2 integer dot-product instructions (`SDOT` / `UDOT`, `bit 4`).
+///
+/// ## Returns
+/// Feature bitmask `16`.
+feat_dotprod() -> int = 16;
+
+/// ARMv8.1 Large System Extensions atomics (`LSE`, `bit 5`).
+///
+/// ## Returns
+/// Feature bitmask `32`.
+feat_lse() -> int = 32;
+
+/// ARMv8.4 Data-Independent Timing (`FEAT_DIT`, `MSR DIT, #1/#0`, `bit 6`).
+///
+/// ## Returns
+/// Feature bitmask `64`.
+feat_dit() -> int = 64;
+
+/// ARMv8 Cryptographic Extensions AES (`AESE`/`AESD`, `bit 7`).
+///
+/// ## Returns
+/// Feature bitmask `128`.
+feat_crypto_aes() -> int = 128;
+
+/// ARMv8 Cryptographic Extensions polynomial multiply (`PMULL`, `bit 8`).
+///
+/// ## Returns
+/// Feature bitmask `256`.
+feat_crypto_pmull() -> int = 256;
+
+/// ARMv8 Cryptographic Extensions SHA-2 (`SHA256H`, `bit 9`).
+///
+/// ## Returns
+/// Feature bitmask `512`.
+feat_crypto_sha2() -> int = 512;
+
+/// ARMv8.6 Int8 matrix multiplication (`I8MM`, `bit 10`).
+///
+/// ## Returns
+/// Feature bitmask `1024`.
+feat_i8mm() -> int = 1024;
+
+/// ARMv8.6 BFloat16 extensions (`BF16`, `bit 11`).
+///
+/// ## Returns
+/// Feature bitmask `2048`.
+feat_bf16() -> int = 2048;
+
+/// ARMv9 Scalable Vector Extension 2 (`SVE2`, `bit 12`).
+///
+/// ## Returns
+/// Feature bitmask `4096`.
+feat_sve2() -> int = 4096;
+
+// --- 2. Named ARM64 ISA Tiers ---
+
+/// Tier 0 (`armv8_0`): baseline FP + NEON (`ASIMD`).
+///
+/// ## Returns
+/// Composite feature bitmask for `armv8_0`.
+tier_armv8_0() -> int = bitOr(feat_fp(), feat_neon());
+
+/// Tier 1 (`armv8_2_dotprod`): `armv8_0` + `CRC32` + `FP16` + `DOTPROD`.
+///
+/// ## Returns
+/// Composite feature bitmask for `armv8_2_dotprod`.
+tier_armv8_2_dotprod() -> int = bitOr(
+  tier_armv8_0(),
+  bitOr(feat_crc32(), bitOr(feat_fp16(), feat_dotprod())),
+);
+
+/// Tier 2 (`armv8_4_dit`): `armv8_2_dotprod` + `LSE` + `FEAT_DIT` + `AES` + `PMULL` + `SHA2`.
+///
+/// ## Returns
+/// Composite feature bitmask for `armv8_4_dit`.
+tier_armv8_4_dit() -> int = bitOr(
+  tier_armv8_2_dotprod(),
+  bitOr(
+    feat_lse(),
+    bitOr(feat_dit(), bitOr(feat_crypto_aes(), bitOr(feat_crypto_pmull(), feat_crypto_sha2()))),
+  ),
+);
+
+/// Tier 3 (`armv8_6_i8mm_bf16`): `armv8_4_dit` + `I8MM` + `BF16`.
+///
+/// ## Returns
+/// Composite feature bitmask for `armv8_6_i8mm_bf16`.
+tier_armv8_6_i8mm_bf16() -> int = bitOr(tier_armv8_4_dit(), bitOr(feat_i8mm(), feat_bf16()));
+
+/// Tier 4 (`sve2`): `armv8_6_i8mm_bf16` + `SVE2`.
+///
+/// ## Returns
+/// Composite feature bitmask for `sve2`.
+tier_sve2() -> int = bitOr(tier_armv8_6_i8mm_bf16(), feat_sve2());
+
+// --- 3. Canonical AArch64 Condition Codes (`0..=14`) ---
+
+/// Condition code `EQ` (`Z == 1`, code `0`).
+///
+/// ## Returns
+/// Architectural condition nibble `0`.
+cond_eq() -> int = 0;
+
+/// Condition code `NE` (`Z == 0`, code `1`).
+///
+/// ## Returns
+/// Architectural condition nibble `1`.
+cond_ne() -> int = 1;
+
+/// Condition code `CS` / `HS` (unsigned `>=`, code `2`).
+///
+/// ## Returns
+/// Architectural condition nibble `2`.
+cond_cs() -> int = 2;
+
+/// Condition code `CC` / `LO` (unsigned `<`, code `3`).
+///
+/// ## Returns
+/// Architectural condition nibble `3`.
+cond_cc() -> int = 3;
+
+/// Condition code `MI` (negative, code `4`).
+///
+/// ## Returns
+/// Architectural condition nibble `4`.
+cond_mi() -> int = 4;
+
+/// Condition code `PL` (non-negative, code `5`).
+///
+/// ## Returns
+/// Architectural condition nibble `5`.
+cond_pl() -> int = 5;
+
+/// Condition code `VS` (overflow, code `6`).
+///
+/// ## Returns
+/// Architectural condition nibble `6`.
+cond_vs() -> int = 6;
+
+/// Condition code `VC` (no overflow, code `7`).
+///
+/// ## Returns
+/// Architectural condition nibble `7`.
+cond_vc() -> int = 7;
+
+/// Condition code `HI` (unsigned `>`, code `8`).
+///
+/// ## Returns
+/// Architectural condition nibble `8`.
+cond_hi() -> int = 8;
+
+/// Condition code `LS` (unsigned `<=`, code `9`).
+///
+/// ## Returns
+/// Architectural condition nibble `9`.
+cond_ls() -> int = 9;
+
+/// Condition code `GE` (signed `>=`, code `10`).
+///
+/// ## Returns
+/// Architectural condition nibble `10`.
+cond_ge() -> int = 10;
+
+/// Condition code `LT` (signed `<`, code `11`).
+///
+/// ## Returns
+/// Architectural condition nibble `11`.
+cond_lt() -> int = 11;
+
+/// Condition code `GT` (signed `>`, code `12`).
+///
+/// ## Returns
+/// Architectural condition nibble `12`.
+cond_gt() -> int = 12;
+
+/// Condition code `LE` (signed `<=`, code `13`).
+///
+/// ## Returns
+/// Architectural condition nibble `13`.
+cond_le() -> int = 13;
+
+/// Condition code `AL` (always, code `14`).
+///
+/// ## Returns
+/// Architectural condition nibble `14`.
+cond_al() -> int = 14;
+
+// --- 4. Canonical AArch64 Encodable Opcode IDs (`0..=66`, `-1` invalid) --- 0..=23 : 64-bit GPR ALU & Moves
+// 0=ADD_IMM 1=SUB_IMM 2=ADDS_IMM 3=SUBS_IMM 4=CMP_IMM 5=ADD_REG 6=SUB_REG 7=ADDS_REG 8=SUBS_REG 9=CMP_REG
+// 10=NEG 11=MUL 12=MADD 13=SDIV 14=UDIV 15=AND_REG 16=ORR_REG 17=EOR_REG 18=LSLV 19=LSRV 20=ASRV 21=CSEL
+// 22=CSET 23=MOVZ 24=MOVK 25=MOVN 26=ADR 27=ADRP 28..=37 : GPR Memory & Stack 28=LDR_UOFF 29=STR_UOFF
+// 30=LDR_REG 31=STR_REG 32=LDUR 33=STUR 34=STP_PRE 35=LDP_POST 36=STP_OFF 37=LDP_OFF 38..=54 : Scalar `f64`
+// Floating-Point (`D0..D31`) 38=FADD_D 39=FSUB_D 40=FMUL_D 41=FDIV_D 42=FSQRT_D 43=FABS_D 44=FNEG_D
+// 45=FMOV_DD 46=FMADD_D 47=FCMP_D 48=SCVTF_DX 49=FCVTZS_XD 50=FMOV_DX 51=FMOV_XD 52=LDR_D_UOFF 53=STR_D_UOFF
+// 54=STP_D_PRE 55=LDP_D_POST 56..=64 : NEON / Bitwise / Crypto Intrinsics 56=CLZ_X 57=RBIT_X 58=REV_X
+// 59=CNT_8B 60=ADDV_8B 61=UMOV_W_B 62=TBL_16B 63=SDOT_4S 64=PMULL_8B 65..=74 : Control Flow & System 65=B
+// 66=BL 67=B_COND 68=CBZ 69=CBNZ 70=BR 71=BLR 72=RET 73=BRK 74=MSR_DIT 75=NOP
+
+/// Sentinel opcode returned when decoding an unrecognized or reserved 32-bit word (`-1`).
+///
+/// ## Returns
+/// Invalid opcode sentinel `-1`.
+op_invalid() -> int = -1;
+
+/// Maximum valid canonical AArch64 opcode ID (`75` = `NOP`).
+///
+/// ## Returns
+/// Highest valid opcode ID `75`.
+op_max_valid() -> int = 75;
+
+// --- 5. `O(1)` Zero-Allocation ISA Tier & `@cryptosafe` DIT Queries ---
+
+/// Checks whether [host_mask] satisfies all feature bits in [req_mask] in `$O(1)$`.
+///
+/// ## Params
+/// - [host_mask]: Available hardware feature bitmask.
+/// - [req_mask]: Required feature bitmask.
+///
+/// ## Returns
+/// `true` iff `(host_mask & req_mask) == req_mask`.
+tier_has_features(host_mask: int, req_mask: int) -> bool = bitAnd(host_mask, req_mask) == req_mask;
+
+/// Selects the highest ARM64 tier (`0..=4`) supported by [host_mask] in `$O(1)$`.
+///
+/// Returns `4` (`sve2`), `3` (`armv8_6_i8mm_bf16`), `2` (`armv8_4_dit`), `1` (`armv8_2_dotprod`), `0`
+/// (`armv8_0`), or `-1` if baseline FP+NEON is absent.
+///
+/// ## Params
+/// - [host_mask]: Host hardware capability bitmask.
+///
+/// ## Returns
+/// Highest supported tier index in `-1..=4`.
+select_best_tier(host_mask: int) -> int = if tier_has_features(
+  host_mask,
+  tier_sve2(),
+) then 4 else if tier_has_features(host_mask, tier_armv8_6_i8mm_bf16()) then 3 else if tier_has_features(
+  host_mask,
+  tier_armv8_4_dit(),
+) then 2 else if tier_has_features(host_mask, tier_armv8_2_dotprod()) then 1 else if tier_has_features(
+  host_mask,
+  tier_armv8_0(),
+) then 0 else -1;
+
+/// Returns the minimum hardware feature bitmask required to execute opcode [op] in `$O(1)$`.
+///
+/// ## Params
+/// - [op]: Canonical AArch64 opcode ID (`0..=75`).
+///
+/// ## Returns
+/// Required feature bitmask, or `-1` when [op] is out of range.
+op_required_features(op: int) -> int = if op < 0 || op > op_max_valid() then -1 else if op
+  == 63 then feat_dotprod() else if op == 64 then feat_crypto_pmull() else if op
+  == 74 then feat_dit() else if op >= 59 && op <= 62 then feat_neon() else if op >= 38
+  && op <= 55 then feat_fp() else 0;
+
+/// Checks whether opcode [op] belongs to the `@cryptosafe` ARMv8.4-DIT whitelist in `$O(1)$`.
+///
+/// Explicitly rejects variable-latency division (`SDIV=13`, `UDIV=14`), scalar FP ops (`38..=55`),
+/// conditional branches (`B_COND=67`, `CBZ=68`, `CBNZ=69`), indirect jumps (`BR=70`, `BLR=71`), and `BRK=73`.
+/// Fixed-latency GPR ALU, `MUL`/`MADD`, `CSEL`/`CSET`, `MOV*`, `LDR`/`STR`/`STP`/`LDP` (with public addresses
+/// verified separately), `CLZ`/`RBIT`/`REV`/`CNT`/`ADDV`/`UMOV`/`TBL`/`PMULL`, `B`/`BL`/`RET`, `MSR DIT`, and
+/// `NOP` are admitted.
+///
+/// ## Params
+/// - [op]: Canonical AArch64 opcode ID.
+///
+/// ## Returns
+/// `true` iff [op] is in the constant-time ARMv8.4-DIT instruction whitelist.
+op_is_dit_whitelisted(op: int) -> bool = if op < 0 || op > op_max_valid() then false else if op == 13
+  || op == 14 then false else if op >= 38 && op <= 55 then false else if op == 67
+  || op == 68
+  || op == 69
+  || op == 70
+  || op == 71
+  || op == 73 then false else true;
+
+/// Zero-allocation `$O(1)` probe combining tier selection, feature check, and DIT whitelist lookup.
+///
+/// Used directly by hardware-PMU `ExpectZero` scaling benchmarks.
+///
+/// ## Params
+/// - [n]: Arbitrary non-negative selector integer.
+///
+/// ## Returns
+/// Deterministic packed summary integer computed in strict `$O(1)$` time and `0` heap bytes.
+o1_isa_dit_probe(n: int) -> int {
+  m = if n < 0 then 0 - n else n;
+  op = m mod 76;
+  tier_sel = m mod 5;
+  host = if tier_sel == 0 then tier_armv8_0() else if tier_sel
+    == 1 then tier_armv8_2_dotprod() else if tier_sel == 2 then tier_armv8_4_dit() else if tier_sel
+    == 3 then tier_armv8_6_i8mm_bf16() else tier_sve2();
+  best = select_best_tier(host);
+  req = op_required_features(op);
+  avail = if req >= 0 && tier_has_features(host, req) then 1 else 0;
+  dit = if op_is_dit_whitelisted(op) then 1 else 0;
+  best * 16 + avail * 4 + dit
+}
+
+// --- 6. Linear-Ownership `RC=1` Array & Little-Endian Byte Helpers ---
+
+/// Reads `xs[idx]` with fallback [def] on out-of-bounds access.
+///
+/// ## Params
+/// - [xs]: Source integer array.
+/// - [idx]: Zero-based slot index.
+/// - [def]: Fallback value when [idx] is out of bounds.
+///
+/// ## Returns
+/// `xs[idx]` when in bounds, else [def].
+gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Updates `xs[idx]` to [val] in-place keeping `RC=1` (zero Perceus array copy).
+///
+/// ## Params
+/// - [xs]: Owned integer array.
+/// - [idx]: Zero-based slot index.
+/// - [val]: Replacement value.
+///
+/// ## Returns
+/// Updated array when in bounds, else [xs] unchanged.
+set_i(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Allocates a flat `[int]` of length [n] initialized with [val] in `$O(n)$`.
+///
+/// ## Params
+/// - [n]: Desired element count.
+/// - [val]: Initial element value.
+///
+/// ## Returns
+/// Array of `max(n, 0)` copies of [val].
+fill_i(n: int, val: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(val);
+}.out;
+
+/// Appends all elements of [src] onto [dst] in `$O(\text{src.len})$` time.
+///
+/// ## Params
+/// - [dst]: Destination array.
+/// - [src]: Source array to append.
+///
+/// ## Returns
+/// Concatenated array.
+append_i(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(gi(src, i, 0));
+}.out;
+
+/// Appends [count] zero bytes onto [buf] in `$O(\text{count})$` time.
+///
+/// ## Params
+/// - [buf]: Byte buffer.
+/// - [count]: Number of zero bytes to append.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_zeros(buf: [int], count: int) -> [int] = loop i {
+  initial .out = buf;
+  while i < count;
+  out' = out.push(0);
+}.out;
+
+/// Appends a 16-bit little-endian integer [v] onto byte buffer [buf].
+///
+/// ## Params
+/// - [buf]: Byte buffer.
+/// - [v]: Integer value (low 16 bits written).
+///
+/// ## Returns
+/// Buffer with 2 appended bytes.
+push_u16(buf: [int], v: int) -> [int] = buf.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+
+/// Appends a 32-bit little-endian integer [v] onto byte buffer [buf].
+///
+/// ## Params
+/// - [buf]: Byte buffer.
+/// - [v]: Integer value (low 32 bits written).
+///
+/// ## Returns
+/// Buffer with 4 appended bytes.
+push_u32(buf: [int], v: int) -> [int] = buf
+  .push(bitAnd(v, 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 24), 255));
+
+/// Appends a 64-bit little-endian integer [v] onto byte buffer [buf].
+///
+/// ## Params
+/// - [buf]: Byte buffer.
+/// - [v]: Signed or unsigned 64-bit integer value.
+///
+/// ## Returns
+/// Buffer with 8 appended bytes.
+push_u64(buf: [int], v: int) -> [int] {
+  b0 = push_u32(buf, v);
+  push_u32(b0, shr(v, 32))
+}
+
+/// Reads an unsigned 32-bit little-endian word from byte buffer [buf] at byte offset [off].
+///
+/// ## Params
+/// - [buf]: Source byte buffer.
+/// - [off]: Byte offset (`off + 4 <= buf.len`).
+///
+/// ## Returns
+/// Unsigned 32-bit word in `0..=4294967295`, or `-1` if out of bounds.
+read_u32_le(buf: [int], off: int) -> int = if off < 0 || off + 4 > buf.len { -1 } else {
+  b0 = bitAnd(gi(buf, off, 0), 255);
+  b1 = bitAnd(gi(buf, off + 1, 0), 255);
+  b2 = bitAnd(gi(buf, off + 2, 0), 255);
+  b3 = bitAnd(gi(buf, off + 3, 0), 255);
+  bitOr(b0, bitOr(shl(b1, 8), bitOr(shl(b2, 16), shl(b3, 24))))
+};

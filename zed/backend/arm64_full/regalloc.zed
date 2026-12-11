@@ -1,0 +1,377 @@
+//! `$O(n \log n)` Wimmer–Franz linear-scan register allocator for AAPCS64 (`PortCaps = []`).
+//!
+//! Allocates separate GPR (`x19..x28` callee-saved, `x9..x15` caller-saved, reserving `x16`/`x17`/`x8` as
+//! scratch and `x29`/`x30` as FP/LR) and FP (`d8..d15` callee-saved, `d16..d28` caller-saved, reserving
+//! `d29..d31` as FP scratch) banks with loop backedge interval extension, live-across-call callee-save
+//! preference, `$O(1)` spill-slot reuse, and 16-byte stack frame alignment.
+
+import ir.{IrFunc, ir_op_is_call, ir_op_is_fp_dst, ir_op_produces_val};
+
+import isa_tiers.{fill_i, gi, set_i};
+
+/// Maps a GPR allocator slot (`0..=16`) to its physical AArch64 GPR number (`x19..x28`, `x9..x15`).
+///
+/// ## Params
+/// - [slot]: Allocator slot index (`0..=16`).
+///
+/// ## Returns
+/// Physical GPR number, or `-1` when out of range.
+gpr_slot_to_phys(slot: int) -> int = if slot >= 0 && slot <= 9 then 19 + slot else if slot >= 10
+  && slot <= 16 then 9 + (slot - 10) else -1;
+
+/// Maps an FP allocator slot (`0..=20`) to its physical AArch64 `D`-register (`d8..d15`, `d16..d28`).
+///
+/// ## Params
+/// - [slot]: Allocator slot index (`0..=20`).
+///
+/// ## Returns
+/// Physical `D`-register number, or `-1` when out of range.
+fp_slot_to_phys(slot: int) -> int = if slot >= 0 && slot <= 7 then 8 + slot else if slot >= 8
+  && slot <= 20 then 16 + (slot - 8) else -1;
+
+/// Complete AAPCS64 register allocation and 16-byte-aligned stack frame layout for one `IrFunc`.
+///
+/// ## Fields
+/// - [vreg_phys]: Assigned physical register (`0..=30`, or `-1` when spilled/non-value).
+/// - [vreg_is_fp]: `1` if vreg belongs to FP bank (`D`-reg), `0` for GPR.
+/// - [vreg_spill]: Assigned spill slot index (`0..spill_slots`, or `-1` if in register).
+/// - [callee_gprs]: Sorted physical callee-saved GPR numbers actually used (`x19..x28`).
+/// - [callee_fps]: Sorted physical callee-saved FP numbers actually used (`d8..d15`).
+/// - [spill_slots]: Total unique 8-byte spill slots allocated.
+/// - [out_stack_bytes]: Outgoing stack-arg area size (bytes, multiple of 16) for calls with `> 8` args.
+/// - [spill_base_off]: Byte offset from `sp` (post-prologue) to spill slot `0`.
+/// - [save_gpr_off]: Byte offset from `sp` to first saved callee GPR.
+/// - [save_fp_off]: Byte offset from `sp` to first saved callee FP register.
+/// - [fp_lr_off]: Byte offset from `sp` to saved `(x29, x30)` pair.
+/// - [frame_bytes]: Total 16-byte-aligned stack frame size (`>= 16`).
+/// - [max_live]: Peak simultaneous live SSA values observed.
+struct RegAllocResult {
+  vreg_phys: [int],
+  vreg_is_fp: [int],
+  vreg_spill: [int],
+  callee_gprs: [int],
+  callee_fps: [int],
+  spill_slots: int,
+  out_stack_bytes: int,
+  spill_base_off: int,
+  save_gpr_off: int,
+  save_fp_off: int,
+  fp_lr_off: int,
+  frame_bytes: int,
+  max_live: int,
+}
+
+/// Extends live end [ends] for one operand [u] used at program point [pos].
+local touch_use(ends: [int], u: int, pos: int) -> [int] = if u >= 0
+  && u < ends.len
+  && pos > gi(ends, u, -1) then set_i(ends, u, pos) else ends;
+
+/// Extends live ends for all source vregs on phi edge [eid] at branch position [pos].
+local touch_edge_uses(fn: IrFunc, ends: [int], eid: int, pos: int) -> [int] {
+  st = gi(fn.edge_start, eid, 0);
+  ln = gi(fn.edge_len, eid, 0);
+  loop k {
+    initial .ee = ends;
+    while k < ln;
+    ee' = touch_use(ee, gi(fn.edge_srcs, st + k, -1), pos);
+  }.ee
+}
+
+/// Scans block start indices, call prefix counts, and max outgoing stack-arg count in `$O(N)`.
+local scan_block_meta(fn: IrFunc) -> { blk_start: [int], call_pfx: [int], out_stack: int } {
+  n = fn.ops.len;
+  loop i {
+    initial .blk_start = fill_i(fn.num_blocks, n);
+    initial .call_pfx: [int] = [];
+    initial calls = 0;
+    initial .out_stack = 0;
+    while i < n;
+    b = gi(fn.blk, i, 0);
+    if gi(blk_start, b, n) == n {
+      blk_start' = set_i(blk_start, b, i);
+    };
+    op = gi(fn.ops, i, 0);
+    c_now = calls + (if ir_op_is_call(op) then 1 else 0);
+    calls' = c_now;
+    call_pfx' = call_pfx.push(c_now);
+    if op == 40 || op == 41 || op == 42 || op == 43 {
+      cnt = gi(fn.a1, i, 0);
+      extra = if cnt > 8 then cnt - 8 else 0;
+      if extra > out_stack {
+        out_stack' = extra;
+      };
+    };
+  }
+}
+
+/// Updates live ends for all operands of instruction [i].
+local touch_inst_uses(fn: IrFunc, ends: [int], i: int) -> [int] {
+  op = gi(fn.ops, i, 0);
+  u0 = gi(fn.a0, i, -1);
+  u1 = gi(fn.a1, i, -1);
+  u2 = gi(fn.a2, i, -1);
+  im = gi(fn.imm, i, 0);
+  ax = gi(fn.aux, i, -1);
+  e0 = if i > gi(ends, i, -1) then set_i(ends, i, i) else ends;
+  e1 = if op >= 5 && op <= 38
+    || op == 41
+    || op == 43
+    || op == 44
+    || op == 45
+    || op == 46
+    || op == 48
+    || op == 49
+    || op == 50 then touch_use(e0, u0, i) else e0;
+  e2 = if op >= 5 && op <= 14
+    || op >= 16 && op <= 25
+    || op == 27
+    || op == 29
+    || op == 30
+    || op == 37
+    || op == 38
+    || op == 45
+    || op == 44 && im == 3
+    || op == 35 && im >= 4 && im <= 6 then touch_use(e1, u1, i) else e1;
+  e3 = if op == 21 || op == 27 then touch_use(e2, u2, i) else e2;
+  e4 = if op == 40 || op == 41 || op == 42 || op == 43 {
+    loop k {
+      initial .ee = e3;
+      while k < u1;
+      ee' = touch_use(ee, gi(fn.call_args, u2 + k, -1), i);
+    }.ee
+  } else { e3 };
+  if op == 47 || op == 48 {
+    ea = if im >= 0 then touch_edge_uses(fn, e4, im, i) else e4;
+    if op == 48 && ax >= 0 then touch_edge_uses(fn, ea, ax, i) else ea
+  } else { e4 }
+}
+
+/// Computes exact live-interval end positions with backedge extension in `$O(N + B)`.
+local compute_intervals(fn: IrFunc) -> { ends: [int], call_pfx: [int], out_stack: int } {
+  n = fn.ops.len;
+  meta = scan_block_meta(fn);
+  scan = loop i {
+    initial .ends = fill_i(n, 0);
+    initial .loop_ext = fill_i(fn.num_blocks, -1);
+    while i < n;
+    ends' = touch_inst_uses(fn, ends, i);
+    op = gi(fn.ops, i, 0);
+    cur_b = gi(fn.blk, i, 0);
+    u0 = gi(fn.a0, i, -1);
+    u1 = gi(fn.a1, i, -1);
+    u2 = gi(fn.a2, i, -1);
+    if op == 47 && u0 <= cur_b && i > gi(loop_ext, u0, -1) {
+      loop_ext' = set_i(loop_ext, u0, i);
+    } else if op == 48 {
+      le1 = if u1 <= cur_b && i > gi(loop_ext, u1, -1) then set_i(loop_ext, u1, i) else loop_ext;
+      if u2 <= cur_b && i > gi(le1, u2, -1) {
+        loop_ext' = set_i(le1, u2, i);
+      } else {
+        loop_ext' = le1;
+      };
+    };
+  };
+  hdr_end = loop b {
+    initial .out = fill_i(fn.num_blocks, -1);
+    initial cur_max = -1;
+    while b < fn.num_blocks;
+    v = gi(scan.loop_ext, b, -1);
+    nx = if v > cur_max then v else cur_max;
+    cur_max' = nx;
+    out' = set_i(out, b, nx);
+  }.out;
+  final_ends = loop i {
+    initial .ee = scan.ends;
+    while i < n;
+    e_cur = gi(ee, i, i);
+    end_b = gi(fn.blk, e_cur, 0);
+    ext = gi(hdr_end, end_b, -1);
+    if ext > e_cur {
+      ee' = set_i(ee, i, ext);
+    };
+  }.ee;
+  {
+    .ends = final_ends;
+    .call_pfx = meta.call_pfx;
+    .out_stack = meta.out_stack;
+  }
+}
+
+/// Reclaims spill slots whose live intervals ended at [pos] in `$O(1)` amortized time.
+local reclaim_spills(bhead: [int], snext: [int], fslots: [int], ftop: int, pos: int) -> ([int], int) = if pos
+  < 0 { (fslots, ftop) } else {
+  st = loop {
+    initial cur = gi(bhead, pos, -1);
+    initial .fs = fslots;
+    initial .ft = ftop;
+    while cur >= 0;
+    fs' = if ft < fs.len then set_i(fs, ft, cur) else fs.push(cur);
+    ft' = ft + 1;
+    cur' = gi(snext, cur, -1);
+  };
+  (st.fs, st.ft)
+};
+
+/// Finds a free register slot in `[lo .. hi)` with `reg_end[r] < pos`, else `-1`.
+local find_free_slot(reg_end: [int], lo: int, hi: int, pos: int) -> int = loop r {
+  initial .found = -1;
+  while r < hi && found < 0;
+  if r >= lo && gi(reg_end, r, -1) < pos {
+    found' = r;
+  };
+}.found;
+
+/// Picks a free register slot preferring caller-saved for leaf values and callee-saved across calls.
+local pick_bank_slot(
+  reg_end: [int],
+  callee_cap: int,
+  total: int,
+  pos: int,
+  crosses_call: bool,
+) -> int = if crosses_call { find_free_slot(reg_end, 0, callee_cap, pos) } else {
+  s_call = find_free_slot(reg_end, callee_cap, total, pos);
+  if s_call >= 0 then s_call else find_free_slot(reg_end, 0, callee_cap, pos)
+};
+
+/// Counts currently active registers across `[0 .. lim)` at position [pos].
+local count_active(reg_end: [int], lim: int, pos: int) -> int = loop r {
+  initial .c = 0;
+  while r < lim;
+  if gi(reg_end, r, -1) >= pos {
+    c' = c + 1;
+  };
+}.c;
+
+/// Collects sorted physical callee-saved registers marked used in [used_arr].
+local collect_callee(used_arr: [int], count: int, is_fp: bool) -> [int] = loop r {
+  initial .out: [int] = [];
+  while r < count;
+  if gi(used_arr, r, 0) != 0 {
+    out' = out.push(if is_fp then fp_slot_to_phys(r) else gpr_slot_to_phys(r));
+  };
+}.out;
+
+/// Builds the finalized 16-byte-aligned AAPCS64 frame layout from scan outputs.
+local finish_regalloc(
+  vphys: [int],
+  vis_fp: [int],
+  vspill: [int],
+  g_used: [int],
+  f_used: [int],
+  spills: int,
+  out_stack: int,
+  max_live: int,
+) -> RegAllocResult {
+  cgprs = collect_callee(g_used, 10, false);
+  cfps = collect_callee(f_used, 8, true);
+  out_stack_bytes = (out_stack * 8 + 15) div 16 * 16;
+  fp_lr_off = out_stack_bytes;
+  save_gpr_off = fp_lr_off + 16;
+  save_fp_off = save_gpr_off + cgprs.len * 8;
+  spill_base_off = save_fp_off + cfps.len * 8;
+  frame_bytes = (spill_base_off + spills * 8 + 15) div 16 * 16;
+  RegAllocResult(
+    vreg_phys: vphys,
+    vreg_is_fp: vis_fp,
+    vreg_spill: vspill,
+    callee_gprs: cgprs,
+    callee_fps: cfps,
+    spill_slots: spills,
+    out_stack_bytes:,
+    spill_base_off:,
+    save_gpr_off:,
+    save_fp_off:,
+    fp_lr_off:,
+    frame_bytes:,
+    max_live:,
+  )
+}
+
+/// Allocates or reuses one 8-byte spill slot expiring at [my_end] (`O(1)` amortized).
+local alloc_spill_slot(rel_fs: [int], rel_ft: int, bhead: [int], snext: [int], spills: int, my_end: int) -> (
+  int,
+  int,
+  [int],
+  [int],
+  int,
+) {
+  reuse = rel_ft > 0;
+  sp = if reuse then gi(rel_fs, rel_ft - 1, 0) else spills;
+  hd = gi(bhead, my_end, -1);
+  nft = if reuse then rel_ft - 1 else 0;
+  nbh = set_i(bhead, my_end, sp);
+  nsn = if reuse then set_i(snext, sp, hd) else snext.push(hd);
+  nsp = if reuse then spills else spills + 1;
+  (sp, nft, nbh, nsn, nsp)
+}
+
+/// Runs `$O(n \log n)` Wimmer–Franz linear-scan allocation over AAPCS64 GPR and FP banks.
+///
+/// ## Params
+/// - [fn]: Validated CFG `IrFunc`.
+///
+/// ## Returns
+/// Complete [RegAllocResult] with 16-byte aligned AAPCS64 stack frame layout.
+arm64_regalloc_cfg(fn: IrFunc) -> RegAllocResult {
+  n = fn.ops.len;
+  iv = compute_intervals(fn);
+  gpr_cc = if fn.max_gpr < 10 then fn.max_gpr else 10;
+  fp_cc = if fn.max_fp < 8 then fn.max_fp else 8;
+  st = loop i {
+    initial .vphys: [int] = [];
+    initial .vis_fp: [int] = [];
+    initial .vspill: [int] = [];
+    initial g_end = fill_i(17, -1);
+    initial .g_used = fill_i(17, 0);
+    initial f_end = fill_i(21, -1);
+    initial .f_used = fill_i(21, 0);
+    initial fslots: [int] = [];
+    initial ftop = 0;
+    initial bhead = fill_i(n, -1);
+    initial snext: [int] = [];
+    initial .spills = 0;
+    initial .max_live = 0;
+    while i < n;
+    (rel_fs, rel_ft) = reclaim_spills(bhead, snext, fslots, ftop, i - 1);
+    op = gi(fn.ops, i, 0);
+    im = gi(fn.imm, i, 0);
+    is_fp = ir_op_is_fp_dst(op, gi(fn.vty, i, -1));
+    prod = ir_op_produces_val(op, im);
+    my_end = gi(iv.ends, i, i);
+    c_s = gi(iv.call_pfx, i, 0);
+    crosses = (if my_end > i then gi(iv.call_pfx, my_end - 1, c_s) else c_s) > c_s;
+    cur_live = count_active(g_end, fn.max_gpr, i)
+      + count_active(f_end, fn.max_fp, i)
+      + (if prod then 1 else 0);
+    if cur_live > max_live {
+      max_live' = cur_live;
+    };
+    slot = if !prod then -2 else if !is_fp then pick_bank_slot(
+      g_end,
+      gpr_cc,
+      fn.max_gpr,
+      i,
+      crosses,
+    ) else pick_bank_slot(f_end, fp_cc, fn.max_fp, i, crosses);
+    phys = if slot >= 0 then if is_fp then fp_slot_to_phys(slot) else gpr_slot_to_phys(slot) else -1;
+    (sp_id, nft, nbh, nsn, nsp) = if prod && slot < 0 {
+      alloc_spill_slot(rel_fs, rel_ft, bhead, snext, spills, my_end)
+    } else { (-1, rel_ft, bhead, snext, spills) };
+    vphys' = vphys.push(phys);
+    vis_fp' = vis_fp.push(if prod && is_fp then 1 else 0);
+    vspill' = vspill.push(sp_id);
+    fslots' = rel_fs;
+    ftop' = nft;
+    bhead' = nbh;
+    snext' = nsn;
+    spills' = nsp;
+    if slot >= 0 && is_fp {
+      f_end' = set_i(f_end, slot, my_end);
+      f_used' = set_i(f_used, slot, 1);
+    } else if slot >= 0 {
+      g_end' = set_i(g_end, slot, my_end);
+      g_used' = set_i(g_used, slot, 1);
+    };
+  };
+  finish_regalloc(st.vphys, st.vis_fp, st.vspill, st.g_used, st.f_used, st.spills, iv.out_stack, st.max_live)
+}

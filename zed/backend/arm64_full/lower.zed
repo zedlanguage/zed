@@ -1,0 +1,276 @@
+//! Complete 2-pass linear Low-ZIR-to-AArch64 instruction selector and Patchable `UnitImage` compiler
+//! (`PortCaps = []`).
+//!
+//! Orchestrates validation, Wimmer–Franz register allocation, `RC=1` Pass-1 lowering, Pass-2 linear
+//! branch/rodata/jump-table patching, and multi-function `UnitImage` packing.
+
+import encode.{words_to_bytes};
+
+import ir.{IrFunc, validate_ir_func};
+
+import isa_tiers.{append_i, fill_i, gi, set_i};
+
+import lower_ctrl.{apply_fixups, build_rodata, emit_simple_op};
+
+import lower_ops.{emit_fp_op, emit_int_alu, emit_intrin_op, emit_prologue};
+
+import lower_step.{
+  EmitStats,
+  FixupBuf,
+  RelocBuf,
+  reloc_page21,
+  reloc_pageoff12,
+  step_ctrl,
+  step_rodata_or_call,
+};
+
+import regalloc.{RegAllocResult, arm64_regalloc_cfg};
+
+/// Relocatable, hot-patchable AArch64 compiled image (`code`, `words`, `.rodata`, relocs, stats).
+///
+/// ## Fields
+/// - [status]: `0` on success, `-1` on fail-closed validation or range failure.
+/// - [words]: Finalized 32-bit AArch64 instruction words.
+/// - [code]: Little-endian machine-code byte buffer (`words.len * 4` bytes).
+/// - [rodata]: Little-endian `.rodata` / `__const` bytes (constants + jump tables, 8-byte aligned).
+/// - [rodata_base]: Page-aligned virtual offset of [rodata] relative to code byte `0`.
+/// - [reloc_offs]: Byte offsets of relocations in [code].
+/// - [reloc_kinds]: Relocation kinds (`1=CALL26, 2=JUMP26, 3=PAGE21, 4=PAGEOFF12`).
+/// - [reloc_syms]: Target symbol IDs (`0..N` module fns, `1000..1004` externs, `2000` `.rodata`).
+/// - [reloc_addends]: Signed byte addends per relocation.
+/// - [patch_offs]: Byte offsets of hot-patchable `BL26`/`B26` sites in [code].
+/// - [patch_is_bl]: `1` for `BL26`, `0` for `B26` per entry in [patch_offs].
+/// - [frame_bytes]: 16-byte-aligned AAPCS64 frame size.
+/// - [spill_slots]: Number of allocated 8-byte spill slots.
+/// - [callee_gpr_count]: Number of saved callee GPRs (`x19..x28`).
+/// - [callee_fp_count]: Number of saved callee FP regs (`d8..d15`).
+/// - [csel_count]: Number of branchless `CSEL` instructions lowered.
+/// - [dit_count]: Number of `MSR DIT` instructions lowered.
+/// - [wipe_count]: Number of explicit `IR_WIPE` ops lowered.
+/// - [branch_count]: Number of conditional branches (`B.cond`/`CBZ`/`CBNZ`) lowered.
+/// - [tail_call_count]: Number of zero-frame tail calls (`B`/`BR`) lowered.
+struct Arm64UnitImage {
+  status: int,
+  words: [int],
+  code: [int],
+  rodata: [int],
+  rodata_base: int,
+  reloc_offs: [int],
+  reloc_kinds: [int],
+  reloc_syms: [int],
+  reloc_addends: [int],
+  patch_offs: [int],
+  patch_is_bl: [int],
+  frame_bytes: int,
+  spill_slots: int,
+  callee_gpr_count: int,
+  callee_fp_count: int,
+  csel_count: int,
+  dit_count: int,
+  wipe_count: int,
+  branch_count: int,
+  tail_call_count: int,
+}
+
+/// Constructs the canonical fail-closed empty error image (`status == -1`).
+local err_image() -> Arm64UnitImage {
+  e: [int] = [];
+  Arm64UnitImage(
+    status: -1,
+    words: e,
+    code: e,
+    rodata: e,
+    rodata_base: 0,
+    reloc_offs: e,
+    reloc_kinds: e,
+    reloc_syms: e,
+    reloc_addends: e,
+    patch_offs: e,
+    patch_is_bl: e,
+    frame_bytes: 0,
+    spill_slots: 0,
+    callee_gpr_count: 0,
+    callee_fp_count: 0,
+    csel_count: 0,
+    dit_count: 0,
+    wipe_count: 0,
+    branch_count: 0,
+    tail_call_count: 0,
+  )
+}
+
+/// Lowers value-only non-control instructions (`op <= 38 || op == 45`) directly onto `RC=1` [ws].
+local lower_val_inst(
+  ws: [int],
+  ra: RegAllocResult,
+  i: int,
+  op: int,
+  u0: int,
+  u1: int,
+  u2: int,
+  im: int,
+) -> [int] = if op <= 4 || op == 36 || op == 37 || op == 38 || op == 45 then emit_simple_op(
+  ws,
+  ra,
+  i,
+  op,
+  u0,
+  u1,
+  im,
+) else if op <= 21 then emit_int_alu(ws, ra, i, op, u0, u1, u2) else if op <= 34 then emit_fp_op(
+  ws,
+  ra,
+  i,
+  op,
+  u0,
+  u1,
+  u2,
+) else emit_intrin_op(ws, ra, i, im, u0, u1);
+
+/// Applies Pass-2 fixups, builds `.rodata`, and packages the final [Arm64UnitImage].
+local finalize_unit_image(
+  fn: IrFunc,
+  ra: RegAllocResult,
+  ws: [int],
+  blk_off: [int],
+  rb: RelocBuf,
+  fb: FixupBuf,
+  es: EmitStats,
+) -> Arm64UnitImage {
+  rodata_base = (ws.len * 4 + 4095) div 4096 * 4096;
+  (patched_ws, fx_ok) = apply_fixups(ws, blk_off, rodata_base, fb.w, fb.k, fb.t, fb.a);
+  if !fx_ok { err_image() } else {
+    rodata = build_rodata(fn.rodata_words, fb.jt_s, fb.jt_l, fn.switch_targets, blk_off, rodata_base);
+    Arm64UnitImage(
+      status: 0,
+      words: patched_ws,
+      code: words_to_bytes(patched_ws),
+      rodata:,
+      rodata_base:,
+      reloc_offs: rb.off,
+      reloc_kinds: rb.knd,
+      reloc_syms: rb.sym,
+      reloc_addends: rb.add,
+      patch_offs: rb.poff,
+      patch_is_bl: rb.pbl,
+      frame_bytes: ra.frame_bytes,
+      spill_slots: ra.spill_slots,
+      callee_gpr_count: ra.callee_gprs.len,
+      callee_fp_count: ra.callee_fps.len,
+      csel_count: es.csels,
+      dit_count: es.dits,
+      wipe_count: es.wipes,
+      branch_count: es.brs,
+      tail_call_count: es.tails,
+    )
+  }
+}
+
+/// Validates, allocates registers, and lowers one complete CFG `IrFunc` into an [Arm64UnitImage].
+///
+/// Fails closed (`status == -1`) on invalid CFG/SSA/ISA/`@cryptosafe` input or branch overflow.
+///
+/// ## Params
+/// - [fn]: Candidate CFG Low-ZIR function.
+///
+/// ## Returns
+/// Finalized, patchable [Arm64UnitImage].
+arm64_compile_cfg_fn(fn: IrFunc) -> Arm64UnitImage = if validate_ir_func(fn) < 0 { err_image() } else {
+  ra = arm64_regalloc_cfg(fn);
+  e: [int] = [];
+  body = loop i {
+    initial .ws = emit_prologue(e, ra, fn.cryptosafe);
+    initial .blk_off = fill_i(fn.num_blocks, -1);
+    initial .rb = RelocBuf(off: e, knd: e, sym: e, add: e, poff: e, pbl: e);
+    initial .fb = FixupBuf(w: e, k: e, t: e, a: e, jt_s: e, jt_l: e, jt_bytes: fn.rodata_words.len * 8);
+    initial .es = EmitStats(csels: 0, dits: if fn.cryptosafe then 1 else 0, wipes: 0, brs: 0, tails: 0);
+    while i < fn.ops.len;
+    b = gi(fn.blk, i, 0);
+    if gi(blk_off, b, -1) < 0 {
+      blk_off' = set_i(blk_off, b, ws.len);
+    };
+    op = gi(fn.ops, i, 0);
+    if op <= 38 || op == 45 {
+      ws' = lower_val_inst(
+        ws,
+        ra,
+        i,
+        op,
+        gi(fn.a0, i, 0),
+        gi(fn.a1, i, 0),
+        gi(fn.a2, i, 0),
+        gi(fn.imm, i, 0),
+      );
+      if op == 21 {
+        es' = es with { csels = es.csels + 1 };
+      };
+    } else {
+      (nw, nr, nf, ne) = if op <= 44 { step_rodata_or_call(ws, rb, fb, es, fn, ra, i) } else {
+        step_ctrl(ws, rb, fb, es, fn, ra, i)
+      };
+      ws' = nw;
+      rb' = nr;
+      fb' = nf;
+      es' = ne;
+    };
+  };
+  finalize_unit_image(fn, ra, body.ws, body.blk_off, body.rb, body.fb, body.es)
+};
+
+/// Packs two compiled [Arm64UnitImage]s sequentially into one combined multi-function image.
+///
+/// Rewrites relocation offsets and `.rodata` addends of [b] cleanly in `$O(|code_b| + |relocs_b|)`.
+///
+/// ## Params
+/// - [a]: First compiled image.
+/// - [b]: Second compiled image to append after [a].
+///
+/// ## Returns
+/// Combined [Arm64UnitImage], or fail-closed error image if either input failed.
+concat_unit_images(a: Arm64UnitImage, b: Arm64UnitImage) -> Arm64UnitImage = if a.status != 0
+  || b.status != 0 { err_image() } else {
+  off_b = a.code.len;
+  ro_b = a.rodata.len;
+  words = append_i(a.words, b.words);
+  code = append_i(a.code, b.code);
+  rodata = append_i(a.rodata, b.rodata);
+  ro_offs = loop k {
+    initial .out = a.reloc_offs;
+    while k < b.reloc_offs.len;
+    out' = out.push(off_b + gi(b.reloc_offs, k, 0));
+  }.out;
+  ro_adds = loop k {
+    initial .out = a.reloc_addends;
+    while k < b.reloc_addends.len;
+    knd = gi(b.reloc_kinds, k, 0);
+    add = gi(b.reloc_addends, k, 0);
+    out' = out.push(if knd == reloc_page21() || knd == reloc_pageoff12() then ro_b + add else add);
+  }.out;
+  poffs = loop k {
+    initial .out = a.patch_offs;
+    while k < b.patch_offs.len;
+    out' = out.push(off_b + gi(b.patch_offs, k, 0));
+  }.out;
+  Arm64UnitImage(
+    status: 0,
+    words:,
+    code:,
+    rodata:,
+    rodata_base: (code.len + 4095) div 4096 * 4096,
+    reloc_offs: ro_offs,
+    reloc_kinds: append_i(a.reloc_kinds, b.reloc_kinds),
+    reloc_syms: append_i(a.reloc_syms, b.reloc_syms),
+    reloc_addends: ro_adds,
+    patch_offs: poffs,
+    patch_is_bl: append_i(a.patch_is_bl, b.patch_is_bl),
+    frame_bytes: if a.frame_bytes > b.frame_bytes then a.frame_bytes else b.frame_bytes,
+    spill_slots: a.spill_slots + b.spill_slots,
+    callee_gpr_count: a.callee_gpr_count + b.callee_gpr_count,
+    callee_fp_count: a.callee_fp_count + b.callee_fp_count,
+    csel_count: a.csel_count + b.csel_count,
+    dit_count: a.dit_count + b.dit_count,
+    wipe_count: a.wipe_count + b.wipe_count,
+    branch_count: a.branch_count + b.branch_count,
+    tail_call_count: a.tail_call_count + b.tail_call_count,
+  )
+};

@@ -1,0 +1,210 @@
+//! Lowering helpers for simple ops, wipe, return, Pass-2 branch/rodata/jump-table fixup patching, and
+//! Patchable `UnitImage` branch hot-patching (`PortCaps = []`).
+
+import encode.{encode_inst, mk_inst};
+
+import ir.{IrFunc, ir_op_is_fp_dst, vty_word_pair};
+
+import isa_tiers.{gi, push_u64, set_i};
+
+import lower_ops.{emit_epilogue, emit_load_vreg, emit_mov_imm64, emit_store_vreg, emit_w};
+
+import regalloc.{RegAllocResult};
+
+/// Lowers `IR_WIPE` (`op == 46`) by zeroing the target secret register or spill slot plus scratch.
+///
+/// ## Params
+/// - [ws]: Instruction word buffer.
+/// - [ra]: Register allocation result.
+/// - [vid]: Result SSA vreg index.
+/// - [u0]: Target secret vreg to zeroize.
+///
+/// ## Returns
+/// Extended instruction word buffer.
+emit_wipe_inst(ws: [int], ra: RegAllocResult, vid: int, u0: int) -> [int] {
+  tr = gi(ra.vreg_phys, u0, -1);
+  w1 = if tr >= 0 { emit_w(ws, mk_inst(17, tr, tr, tr, 0, 0, 0, 0)) } else {
+    off = ra.spill_base_off + gi(ra.vreg_spill, u0, 0) * 8;
+    emit_w(ws, mk_inst(29, 31, 31, 0, 0, off, 0, 0))
+  };
+  w2 = emit_w(emit_w(w1, mk_inst(17, 16, 16, 16, 0, 0, 0, 0)), mk_inst(17, 17, 17, 17, 0, 0, 0, 0));
+  emit_store_vreg(w2, ra, vid, 16)
+}
+
+/// Lowers `IR_PARAM`, `IR_FPARAM`, `IR_CONST_*`, `IR_LOAD_*`, `IR_STORE_*`, and `IR_MAKE_WORD_PAIR`.
+///
+/// ## Params
+/// - [ws]: Instruction word buffer.
+/// - [ra]: Register allocation result.
+/// - [i]: Instruction index.
+/// - [op]: IR opcode.
+/// - [u0]: Operand 0 vreg.
+/// - [u1]: Operand 1 vreg.
+/// - [im]: Immediate / param index / memory offset.
+///
+/// ## Returns
+/// Extended instruction word buffer.
+emit_simple_op(ws: [int], ra: RegAllocResult, i: int, op: int, u0: int, u1: int, im: int) -> [int] {
+  if op == 0 { emit_store_vreg(emit_mov_imm64(ws, 16, im), ra, i, 16) } else if op == 1 {
+    w1 = emit_w(emit_mov_imm64(ws, 16, im), mk_inst(50, 29, 16, 0, 0, 0, 0, 0));
+    emit_store_vreg(w1, ra, i, 29)
+  } else if op == 2 {
+    w1 = if im < 8 { emit_w(ws, mk_inst(16, 16, 31, im, 0, 0, 0, 0)) } else {
+      emit_w(ws, mk_inst(28, 16, 31, 0, 0, ra.frame_bytes + (im - 8) * 8, 0, 0))
+    };
+    emit_store_vreg(w1, ra, i, 16)
+  } else if op == 3 {
+    w1 = if im < 8 { emit_w(ws, mk_inst(45, 29, im, 0, 0, 0, 0, 0)) } else {
+      emit_w(ws, mk_inst(52, 29, 31, 0, 0, ra.frame_bytes + (im - 8) * 8, 0, 0))
+    };
+    emit_store_vreg(w1, ra, i, 29)
+  } else if op == 4 { ws } else if op == 36 {
+    w1 = emit_w(emit_load_vreg(ws, ra, u0, 16), mk_inst(28, 16, 16, 0, 0, im, 0, 0));
+    emit_store_vreg(w1, ra, i, 16)
+  } else if op == 37 {
+    w1 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 16), ra, u1, 17);
+    emit_w(w1, mk_inst(29, 17, 16, 0, 0, im, 0, 0))
+  } else if op == 38 {
+    w1 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 16), ra, u1, 17);
+    emit_store_vreg(emit_w(w1, mk_inst(30, 16, 16, 17, 0, 0, 0, 0)), ra, i, 16)
+  } else { emit_store_vreg(emit_load_vreg(ws, ra, u0, 16), ra, i, 16) }
+}
+
+/// Lowers `IR_RET` (`op == 50`) placing return scalar (`x0`/`d0`) or 16-byte `Word` (`x0:x1`) + epilogue.
+///
+/// ## Params
+/// - [ws]: Instruction word buffer.
+/// - [fn]: Source `IrFunc`.
+/// - [ra]: Register allocation result.
+/// - [u0]: Primary return vreg.
+/// - [u1]: Optional second return vreg for `WordPair`.
+///
+/// ## Returns
+/// Extended instruction word buffer.
+emit_ret_inst(ws: [int], fn: IrFunc, ra: RegAllocResult, u0: int, u1: int) -> [int] {
+  u0_op = gi(fn.ops, u0, 0);
+  u0_vt = gi(fn.vty, u0, -1);
+  w1 = if u0_op == 45 || u0_vt == vty_word_pair() {
+    tag_v = if u0_op == 45 then gi(fn.a0, u0, u0) else u0;
+    pay_v = if u0_op == 45 then gi(fn.a1, u0, u0) else if u1 >= 0 then u1 else u0;
+    emit_load_vreg(emit_load_vreg(ws, ra, tag_v, 0), ra, pay_v, 1)
+  } else if ir_op_is_fp_dst(u0_op, u0_vt) { emit_load_vreg(ws, ra, u0, 0) } else {
+    emit_load_vreg(ws, ra, u0, 0)
+  };
+  emit_epilogue(w1, ra, fn.cryptosafe, true)
+}
+
+/// Patches all recorded branch, `.rodata` `ADRP+ADD`, and jump-table `ADR` fixups in `$O(F)`.
+///
+/// ## Params
+/// - [words]: Instruction word buffer from Pass 1.
+/// - [blk_word_off]: Starting word index per basic block.
+/// - [rodata_base]: Page-aligned virtual byte offset of `.rodata`.
+/// - [fx_word]: Word index of each fixup site.
+/// - [fx_kind]: Fixup kind (`0=B, 1=B.cond, 2=CBZ, 3=CBNZ, 4=ADRP, 5=ADD12, 6=ADR`).
+/// - [fx_tgt]: Target block ID or `.rodata` byte offset.
+/// - [fx_aux]: Auxiliary condition code or register number.
+///
+/// ## Returns
+/// Pair `(patched_words, ok)` where `ok == false` on any range overflow.
+apply_fixups(
+  words: [int],
+  blk_word_off: [int],
+  rodata_base: int,
+  fx_word: [int],
+  fx_kind: [int],
+  fx_tgt: [int],
+  fx_aux: [int],
+) -> ([int], bool) {
+  st = loop k {
+    initial .ws = words;
+    initial .ok = true;
+    while k < fx_word.len && ok;
+    site = gi(fx_word, k, 0);
+    kind = gi(fx_kind, k, 0);
+    tgt = gi(fx_tgt, k, 0);
+    aux = gi(fx_aux, k, 0);
+    site_byte = site * 4;
+    w_new = if kind == 0 {
+      encode_inst(mk_inst(65, 0, 0, 0, 0, (gi(blk_word_off, tgt, 0) - site) * 4, 0, 0))
+    } else if kind == 1 {
+      encode_inst(mk_inst(67, 0, 0, 0, 0, (gi(blk_word_off, tgt, 0) - site) * 4, aux, 0))
+    } else if kind == 2 || kind == 3 {
+      delta = (gi(blk_word_off, tgt, 0) - site) * 4;
+      encode_inst(mk_inst(if kind == 2 then 68 else 69, aux, 0, 0, 0, delta, 0, 0))
+    } else if kind == 4 {
+      page_delta = (rodata_base + tgt) div 4096 - site_byte div 4096;
+      encode_inst(mk_inst(27, 16, 0, 0, 0, page_delta, 0, 0))
+    } else if kind == 5 { encode_inst(mk_inst(0, 16, 16, 0, 0, (rodata_base + tgt) mod 4096, 0, 0)) } else {
+      encode_inst(mk_inst(26, 17, 0, 0, 0, rodata_base + tgt - site_byte, 0, 0))
+    };
+    if w_new < 0 {
+      ok' = false;
+    } else {
+      ws' = set_i(ws, site, w_new);
+    };
+  };
+  (st.ws, st.ok)
+}
+
+/// Builds `.rodata` bytes from constant-pool 64-bit words plus jump-table relative block offsets.
+///
+/// ## Params
+/// - [rodata_words]: 64-bit constant pool entries.
+/// - [jt_starts]: Starting index in [switch_targets] per jump table.
+/// - [jt_lens]: Entry count per jump table.
+/// - [switch_targets]: Flat switch target block table.
+/// - [blk_word_off]: Starting word index per basic block.
+/// - [rodata_base]: Page-aligned virtual byte offset of `.rodata`.
+///
+/// ## Returns
+/// Flat little-endian `.rodata` byte array.
+build_rodata(
+  rodata_words: [int],
+  jt_starts: [int],
+  jt_lens: [int],
+  switch_targets: [int],
+  blk_word_off: [int],
+  rodata_base: int,
+) -> [int] {
+  b0 = loop k {
+    initial .out: [int] = [];
+    while k < rodata_words.len;
+    out' = push_u64(out, gi(rodata_words, k, 0));
+  }.out;
+  loop t {
+    initial .out = b0;
+    while t < jt_starts.len;
+    tbl_addr = rodata_base + out.len;
+    st = gi(jt_starts, t, 0);
+    ln = gi(jt_lens, t, 0);
+    out' = loop j {
+      initial .cur = out;
+      while j < ln;
+      blk_id = gi(switch_targets, st + j, 0);
+      cur' = push_u64(cur, gi(blk_word_off, blk_id, 0) * 4 - tbl_addr);
+    }.cur;
+  }.out
+}
+
+/// Hot-patches a 26-bit PC-relative `BL` or `B` instruction in [code] from [reloc_off] to [target_off].
+///
+/// Fails closed returning `[]` on OOB offsets, 4-byte misalignment, or signed 26-bit range overflow.
+///
+/// ## Params
+/// - [code]: Machine-code byte buffer.
+/// - [reloc_off]: Byte offset of the `BL`/`B` instruction to patch.
+/// - [target_off]: Byte offset of the call/jump target.
+/// - [is_bl]: `true` to patch `BL`, `false` to patch tail-call `B`.
+///
+/// ## Returns
+/// Updated byte buffer, or `[]` on invalid inputs.
+arm64_patch_branch26(code: [int], reloc_off: int, target_off: int, is_bl: bool) -> [int] {
+  w = encode_inst(mk_inst(if is_bl then 66 else 65, 0, 0, 0, 0, target_off - reloc_off, 0, 0));
+  if reloc_off < 0 || reloc_off + 4 > code.len || reloc_off mod 4 != 0 || w < 0 { [] } else {
+    c0 = set_i(code, reloc_off, bitAnd(w, 255));
+    c1 = set_i(c0, reloc_off + 1, bitAnd(shr(w, 8), 255));
+    c2 = set_i(c1, reloc_off + 2, bitAnd(shr(w, 16), 255));
+    set_i(c2, reloc_off + 3, bitAnd(shr(w, 24), 255))
+  }
+}

@@ -1,0 +1,240 @@
+//! Canonical CFG Low-ZIR control-flow, FP, and multi-arg call program builders (`PortCaps = []`).
+
+import ir.{IrFunc, vty_f64, vty_i64, vty_void};
+
+import isa_tiers.{fill_i, tier_armv8_4_dit};
+
+/// Builds a baseline `IrFunc` helper with default full ARMv8.4-DIT feature mask and empty tables.
+///
+/// ## Params
+/// - [num_blocks]: Number of basic blocks.
+/// - [ops]: Per-instruction IR opcodes.
+/// - [vty]: Per-instruction result types.
+/// - [blk]: Per-instruction block IDs.
+/// - [a0]: Operand 0 array.
+/// - [a1]: Operand 1 array.
+/// - [a2]: Operand 2 array.
+/// - [imm]: Immediate / offset array.
+/// - [aux]: Secondary auxiliary array.
+/// - [edge_start]: Edge slice start indices.
+/// - [edge_len]: Edge slice counts.
+/// - [edge_dsts]: Edge phi destination vregs.
+/// - [edge_srcs]: Edge phi source vregs.
+///
+/// ## Returns
+/// Populated `IrFunc` with full ARMv8.4-DIT features enabled.
+mk_base_fn(
+  num_blocks: int,
+  ops: [int],
+  vty: [int],
+  blk: [int],
+  a0: [int],
+  a1: [int],
+  a2: [int],
+  imm: [int],
+  aux: [int],
+  edge_start: [int],
+  edge_len: [int],
+  edge_dsts: [int],
+  edge_srcs: [int],
+) -> IrFunc {
+  n = ops.len;
+  e: [int] = [];
+  IrFunc(
+    num_blocks:,
+    ops:,
+    vty:,
+    blk:,
+    a0:,
+    a1:,
+    a2:,
+    imm:,
+    aux:,
+    is_secret: fill_i(n, 0),
+    call_args: e,
+    edge_start:,
+    edge_len:,
+    edge_dsts:,
+    edge_srcs:,
+    switch_targets: e,
+    rodata_words: e,
+    cryptosafe: false,
+    host_feats: tier_armv8_4_dit(),
+    max_gpr: 17,
+    max_fp: 21,
+  )
+}
+
+/// Builds `Gamma` diamond branch `abs_diff(a, b) = if a < b then b - a else a - b`.
+///
+/// ## Returns
+/// Valid 4-block CFG `IrFunc` with phi-merge block `3`.
+prog_gamma_abs_diff() -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  mk_base_fn(
+    4,
+    [2, 2, 18, 48, 6, 47, 6, 47, 4, 50],
+    [i, i, i, v, i, v, i, v, i, v],
+    [0, 0, 0, 0, 1, 1, 2, 2, 3, 3],
+    [0, 0, 0, 2, 1, 3, 0, 3, 0, 8],
+    [0, 0, 1, 1, 0, 0, 1, 0, 0, -1],
+    [0, 0, 0, 2, 0, 0, 0, 0, 0, 0],
+    [0, 1, 0, -1, 0, 0, 0, 1, 0, 0],
+    fill_i(10, -1),
+    [0, 1],
+    [1, 1],
+    [8, 8],
+    [4, 6],
+  )
+}
+
+/// Builds `Theta` loop `fact(n)`: `initial acc=1, cur=n; while cur > 1; acc'=acc*cur; cur'=cur-1; acc`.
+///
+/// ## Returns
+/// Valid 4-block CFG `IrFunc`.
+prog_theta_fact() -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  mk_base_fn(
+    4,
+    [2, 0, 47, 4, 4, 20, 48, 7, 6, 47, 50],
+    [i, i, v, i, i, i, v, i, i, v, v],
+    [0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 3],
+    [0, 0, 1, 0, 0, 4, 5, 3, 4, 1, 3],
+    [0, 0, 0, 0, 0, 1, 2, 4, 1, 0, -1],
+    [0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0],
+    [0, 1, 0, 0, 0, 0, -1, 0, 0, 1, 0],
+    fill_i(11, -1),
+    [0, 2],
+    [2, 2],
+    [3, 4, 3, 4],
+    [1, 0, 7, 8],
+  )
+}
+
+/// Builds `Theta` loop `fib(n)` with loop-carried state `(a, b, k) <- (b, a + b, k - 1)`.
+///
+/// ## Returns
+/// Valid 4-block CFG `IrFunc`.
+prog_theta_fib() -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  mk_base_fn(
+    4,
+    [2, 0, 0, 47, 4, 4, 4, 20, 48, 5, 6, 47, 50],
+    [i, i, i, v, i, i, i, i, v, i, i, v, v],
+    [0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 3],
+    [0, 0, 0, 1, 0, 0, 0, 6, 7, 4, 6, 1, 4],
+    [0, 0, 0, 0, 0, 0, 0, 1, 2, 5, 2, 0, -1],
+    [0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0],
+    [0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0],
+    fill_i(13, -1),
+    [0, 3],
+    [3, 3],
+    [4, 5, 6, 4, 5, 6],
+    [1, 2, 0, 5, 9, 10],
+  )
+}
+
+/// Builds a `Theta` cyclic parallel-swap loop `(x, y) <- (y, x)` repeated `n` times, returning `x*1000+y`.
+///
+/// Directly exercises `resolve_parallel_moves` register cycle-breaking via scratch `x16`.
+///
+/// ## Returns
+/// Valid 4-block CFG `IrFunc`.
+prog_theta_cycle_swap() -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  mk_base_fn(
+    4,
+    [2, 2, 2, 0, 0, 0, 47, 4, 4, 4, 20, 48, 6, 47, 7, 5, 50],
+    [i, i, i, i, i, i, v, i, i, i, i, v, i, v, i, i, v],
+    [0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3],
+    [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 9, 10, 9, 1, 7, 14, 15],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 2, 4, 0, 5, 8, -1],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0],
+    [0, 1, 2, 0, 1, 1000, 0, 0, 0, 0, 0, -1, 0, 1, 0, 0, 0],
+    fill_i(17, -1),
+    [0, 3],
+    [3, 3],
+    [7, 8, 9, 7, 8, 9],
+    [1, 2, 0, 8, 7, 12],
+  )
+}
+
+/// Builds scalar `f64` function `hypot(x, y) = sqrt(fma(x, x, y * y))` using `FMUL`, `FMADD`, `FSQRT`.
+///
+/// ## Returns
+/// Valid 1-block FP `IrFunc` taking `d0, d1` and returning `d0`.
+prog_f64_hypot() -> IrFunc {
+  f = vty_f64();
+  v = vty_void();
+  e: [int] = [];
+  mk_base_fn(
+    1,
+    [3, 3, 24, 27, 26, 50],
+    [f, f, f, f, f, v],
+    fill_i(6, 0),
+    [0, 0, 1, 0, 3, 4],
+    [0, 0, 1, 0, 0, -1],
+    [0, 0, 0, 2, 0, 0],
+    [0, 1, 0, 0, 0, 0],
+    fill_i(6, -1),
+    e,
+    e,
+    e,
+    e,
+  )
+}
+
+/// Builds 10-argument AAPCS64 callee `sum10(a0..a9)` exercising `x0..x7` + 2 incoming stack args.
+///
+/// ## Returns
+/// Valid 1-block `IrFunc`.
+prog_sum10_callee() -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  e: [int] = [];
+  mk_base_fn(
+    1,
+    [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 5, 5, 5, 5, 5, 5, 5, 5, 5, 50],
+    [i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, v],
+    fill_i(20, 0),
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 11, 12, 13, 14, 15, 16, 17, 18],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1],
+    fill_i(20, 0),
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    fill_i(20, -1),
+    e,
+    e,
+    e,
+    e,
+  )
+}
+
+/// Builds caller `call_sum10(x)` invoking `sym 0` (`sum10`) with 10 arguments `(x, x+1, ..., x+9)`.
+///
+/// ## Returns
+/// Valid 1-block `IrFunc`.
+prog_sum10_caller() -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  e: [int] = [];
+  base = mk_base_fn(
+    1,
+    [2, 0, 5, 5, 5, 5, 5, 5, 5, 5, 5, 40, 50],
+    [i, i, i, i, i, i, i, i, i, i, i, i, v],
+    fill_i(13, 0),
+    [0, 0, 0, 2, 3, 4, 5, 6, 7, 8, 9, 0, 11],
+    [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 10, -1],
+    fill_i(13, 0),
+    [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    fill_i(13, -1),
+    e,
+    e,
+    e,
+    e,
+  );
+  base with { call_args = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10] }
+}

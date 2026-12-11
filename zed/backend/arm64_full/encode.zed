@@ -1,0 +1,325 @@
+//! Algorithmic 32-bit fixed-width ARMv8-A instruction encoder (`PortCaps = []`).
+//!
+//! Follows the `NoCompiler` computed-encoding rule: every 32-bit AArch64 instruction word is assembled
+//! directly from architectural bitfields (`sf`, `opc`, `Rm`, `Rn`, `Rd`, `Ra`, `imm*`, `cond`, `hw`, `ftype`)
+//! with strict operand range validation and zero opaque hex opcode tables. Paired with `decode.zed` to
+//! guarantee `decode_word(encode_inst(inst)) == inst`.
+
+import encode_ext.{
+  bf,
+  enc_ctrl_fields,
+  enc_fp_fields,
+  enc_intrin_fields,
+  in_signed,
+  in_unsigned,
+  ok_r,
+  ok_r30,
+  sbf,
+};
+
+import isa_tiers.{gi, push_u32};
+
+/// Canonical structured representation of one 32-bit AArch64 machine instruction.
+///
+/// ## Fields
+/// - [op]: Canonical opcode ID (`0..=75`, or `-1` for invalid).
+/// - [rd]: Destination or target register (`0..=31`).
+/// - [rn]: First source or base register (`0..=31`).
+/// - [rm]: Second source or index register (`0..=31`).
+/// - [ra]: Third source / second pair register (`0..=31`, `0` when unused).
+/// - [imm]: Immediate or signed byte/page offset (`0` when unused).
+/// - [cond]: Condition code nibble (`0..=14`, `0` when unused).
+/// - [shift]: Shift amount (`0`/`12` for ALU imm, `0`/`16`/`32`/`48` for `MOVZ`/`MOVK`/`MOVN`).
+struct ArmInst { op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int, shift: int }
+
+/// Constructs an [ArmInst] with all 8 canonical architectural fields explicitly set.
+///
+/// ## Params
+/// - [op]: Canonical opcode ID.
+/// - [rd]: Destination/target register.
+/// - [rn]: First source/base register.
+/// - [rm]: Second source/index register.
+/// - [ra]: Third source / pair second register.
+/// - [imm]: Immediate or byte/page offset.
+/// - [cond]: Condition code nibble.
+/// - [shift]: Architectural shift amount.
+///
+/// ## Returns
+/// Populated [ArmInst] value.
+mk_inst(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int, shift: int) -> ArmInst = ArmInst(
+  op:,
+  rd:,
+  rn:,
+  rm:,
+  ra:,
+  imm:,
+  cond:,
+  shift:,
+);
+
+/// Encodes `ADD`/`SUB`/`ADDS`/`SUBS`/`CMP` immediate (`op in 0..=4`).
+local enc_alu_imm(inst: ArmInst) -> int {
+  op = inst.op;
+  is_sub = if op == 1 || op == 3 || op == 4 then 1 else 0;
+  set_f = if op == 2 || op == 3 || op == 4 then 1 else 0;
+  rd = if op == 4 then 31 else inst.rd;
+  rd_ok = if op == 4 then inst.rd == 31 else if op == 3 then ok_r30(inst.rd) else ok_r(inst.rd);
+  sh_ok = inst.shift == 0 || inst.shift == 12;
+  if !rd_ok || !ok_r(inst.rn) || !in_unsigned(inst.imm, 12) || !sh_ok { -1 } else {
+    sh = inst.shift div 12;
+    bitOr(
+      bf(1, 31, 1),
+      bitOr(
+        bf(is_sub, 30, 1),
+        bitOr(
+          bf(set_f, 29, 1),
+          bitOr(
+            bf(34, 23, 6),
+            bitOr(bf(sh, 22, 1), bitOr(bf(inst.imm, 10, 12), bitOr(bf(inst.rn, 5, 5), bf(rd, 0, 5)))),
+          ),
+        ),
+      ),
+    )
+  }
+}
+
+/// Encodes shifted-register `ADD`/`SUB`/`ADDS`/`SUBS`/`CMP`/`NEG` (`op in 5..=10`).
+local enc_alu_reg(inst: ArmInst) -> int {
+  op = inst.op;
+  is_sub = if op == 6 || op == 8 || op == 9 || op == 10 then 1 else 0;
+  set_f = if op == 7 || op == 8 || op == 9 then 1 else 0;
+  rd = if op == 9 then 31 else inst.rd;
+  rn = if op == 10 then 31 else inst.rn;
+  rd_ok = if op == 9 then inst.rd == 31 else if op == 8 then ok_r30(inst.rd) else ok_r(inst.rd);
+  rn_ok = if op == 10 then inst.rn == 31 else if op == 6 then ok_r30(inst.rn) else ok_r(inst.rn);
+  if !rd_ok || !rn_ok || !ok_r(inst.rm) || inst.shift != 0 { -1 } else {
+    bitOr(
+      bf(1, 31, 1),
+      bitOr(
+        bf(is_sub, 30, 1),
+        bitOr(
+          bf(set_f, 29, 1),
+          bitOr(bf(11, 24, 5), bitOr(bf(inst.rm, 16, 5), bitOr(bf(rn, 5, 5), bf(rd, 0, 5)))),
+        ),
+      ),
+    )
+  }
+}
+
+/// Encodes 64-bit `MUL`, `MADD`, `SDIV`, `UDIV`, logical ops, and variable shifts (`op in 11..=20`).
+local enc_mul_div_logic(inst: ArmInst) -> int {
+  op = inst.op;
+  if !ok_r(inst.rd) || !ok_r(inst.rn) || !ok_r(inst.rm) { -1 } else if op == 11 || op == 12 {
+    ra = if op == 11 then 31 else inst.ra;
+    ra_ok = if op == 11 then inst.ra == 31 else ok_r30(inst.ra);
+    if !ra_ok { -1 } else {
+      bitOr(
+        bf(1, 31, 1),
+        bitOr(
+          bf(27, 24, 5),
+          bitOr(bf(inst.rm, 16, 5), bitOr(bf(ra, 10, 5), bitOr(bf(inst.rn, 5, 5), bf(inst.rd, 0, 5)))),
+        ),
+      )
+    }
+  } else if op == 13 || op == 14 || op >= 18 && op <= 20 {
+    opc6 = if op == 13 then 3 else if op == 14 then 2 else if op == 18 then 8 else if op == 19 then 9 else 10;
+    bitOr(
+      bf(1, 31, 1),
+      bitOr(
+        bf(214, 21, 8),
+        bitOr(bf(inst.rm, 16, 5), bitOr(bf(opc6, 10, 6), bitOr(bf(inst.rn, 5, 5), bf(inst.rd, 0, 5)))),
+      ),
+    )
+  } else {
+    bitOr(
+      bf(1, 31, 1),
+      bitOr(
+        bf(op - 15, 29, 2),
+        bitOr(bf(10, 24, 5), bitOr(bf(inst.rm, 16, 5), bitOr(bf(inst.rn, 5, 5), bf(inst.rd, 0, 5)))),
+      ),
+    )
+  }
+}
+
+/// Encodes `CSEL`, `CSET`, `MOVZ`, `MOVK`, `MOVN`, `ADR`, `ADRP` (`op in 21..=27`).
+local enc_sel_mov_adr(inst: ArmInst) -> int {
+  op = inst.op;
+  if op == 21 {
+    if !ok_r(inst.rd) || !ok_r(inst.rn) || !ok_r(inst.rm) || inst.cond < 0 || inst.cond > 14 { -1 } else {
+      bitOr(
+        bf(1, 31, 1),
+        bitOr(
+          bf(212, 21, 8),
+          bitOr(bf(inst.rm, 16, 5), bitOr(bf(inst.cond, 12, 4), bitOr(bf(inst.rn, 5, 5), bf(inst.rd, 0, 5)))),
+        ),
+      )
+    }
+  } else if op == 22 {
+    if !ok_r(inst.rd) || inst.cond < 0 || inst.cond > 13 { -1 } else {
+      inv_c = bitXor(inst.cond, 1);
+      bitOr(
+        bf(1, 31, 1),
+        bitOr(
+          bf(212, 21, 8),
+          bitOr(
+            bf(31, 16, 5),
+            bitOr(bf(inv_c, 12, 4), bitOr(bf(1, 10, 2), bitOr(bf(31, 5, 5), bf(inst.rd, 0, 5)))),
+          ),
+        ),
+      )
+    }
+  } else if op == 23 || op == 24 || op == 25 {
+    hw_ok = inst.shift == 0 || inst.shift == 16 || inst.shift == 32 || inst.shift == 48;
+    if !ok_r(inst.rd) || !in_unsigned(inst.imm, 16) || !hw_ok { -1 } else {
+      opc = if op == 25 then 0 else if op == 23 then 2 else 3;
+      bitOr(
+        bf(1, 31, 1),
+        bitOr(
+          bf(opc, 29, 2),
+          bitOr(
+            bf(37, 23, 6),
+            bitOr(bf(inst.shift div 16, 21, 2), bitOr(bf(inst.imm, 5, 16), bf(inst.rd, 0, 5))),
+          ),
+        ),
+      )
+    }
+  } else if !ok_r(inst.rd) || !in_signed(inst.imm, 21) { -1 } else {
+    u = if inst.imm < 0 then inst.imm + shl(1, 21) else inst.imm;
+    immlo = bitAnd(u, 3);
+    immhi = bitAnd(shr(u, 2), 524287);
+    bitOr(
+      bf(if op == 27 then 1 else 0, 31, 1),
+      bitOr(bf(immlo, 29, 2), bitOr(bf(16, 24, 5), bitOr(bf(immhi, 5, 19), bf(inst.rd, 0, 5)))),
+    )
+  }
+}
+
+/// Encodes pair load/store (`STP`/`LDP`, GPR & FP, `op in 34..=37, 54, 55`).
+local enc_mem_pair(inst: ArmInst) -> int {
+  op = inst.op;
+  is_fp = if op == 54 || op == 55 then 1 else 0;
+  opc = if is_fp == 1 then 1 else 2;
+  is_ld = if op == 35 || op == 37 || op == 55 then 1 else 0;
+  mode = if op == 34 || op == 54 then 3 else if op == 35 || op == 55 then 1 else 2;
+  if !ok_r(inst.rd)
+    || !ok_r(inst.ra)
+    || !ok_r(inst.rn)
+    || inst.imm mod 8 != 0
+    || !in_signed(inst.imm div 8, 7) { -1 } else {
+    bitOr(
+      bf(opc, 30, 2),
+      bitOr(
+        bf(5, 27, 3),
+        bitOr(
+          bf(is_fp, 26, 1),
+          bitOr(
+            bf(mode, 23, 3),
+            bitOr(
+              bf(is_ld, 22, 1),
+              bitOr(
+                sbf(inst.imm div 8, 15, 7),
+                bitOr(bf(inst.ra, 10, 5), bitOr(bf(inst.rn, 5, 5), bf(inst.rd, 0, 5))),
+              ),
+            ),
+          ),
+        ),
+      ),
+    )
+  }
+}
+
+/// Encodes GPR & FP load/store unsigned offset, reg-indexed, unscaled, and pair ops.
+local enc_mem(inst: ArmInst) -> int {
+  op = inst.op;
+  if op == 28 || op == 29 || op == 52 || op == 53 {
+    is_ld = if op == 28 || op == 52 then 1 else 0;
+    is_fp = if op == 52 || op == 53 then 1 else 0;
+    if !ok_r(inst.rd) || !ok_r(inst.rn) || inst.imm mod 8 != 0 || !in_unsigned(inst.imm div 8, 12) {
+      -1
+    } else {
+      bitOr(
+        bf(3, 30, 2),
+        bitOr(
+          bf(7, 27, 3),
+          bitOr(
+            bf(is_fp, 26, 1),
+            bitOr(
+              bf(1, 24, 2),
+              bitOr(
+                bf(is_ld, 22, 2),
+                bitOr(bf(inst.imm div 8, 10, 12), bitOr(bf(inst.rn, 5, 5), bf(inst.rd, 0, 5))),
+              ),
+            ),
+          ),
+        ),
+      )
+    }
+  } else if op == 30 || op == 31 {
+    if !ok_r(inst.rd) || !ok_r(inst.rn) || !ok_r(inst.rm) { -1 } else {
+      is_ld = if op == 30 then 1 else 0;
+      bitOr(
+        bf(3, 30, 2),
+        bitOr(
+          bf(7, 27, 3),
+          bitOr(
+            bf(is_ld, 22, 2),
+            bitOr(
+              bf(1, 21, 1),
+              bitOr(
+                bf(inst.rm, 16, 5),
+                bitOr(
+                  bf(3, 13, 3),
+                  bitOr(bf(1, 12, 1), bitOr(bf(2, 10, 2), bitOr(bf(inst.rn, 5, 5), bf(inst.rd, 0, 5)))),
+                ),
+              ),
+            ),
+          ),
+        ),
+      )
+    }
+  } else if op == 32 || op == 33 {
+    if !ok_r(inst.rd) || !ok_r(inst.rn) || !in_signed(inst.imm, 9) { -1 } else {
+      is_ld = if op == 32 then 1 else 0;
+      bitOr(
+        bf(3, 30, 2),
+        bitOr(
+          bf(7, 27, 3),
+          bitOr(bf(is_ld, 22, 2), bitOr(sbf(inst.imm, 12, 9), bitOr(bf(inst.rn, 5, 5), bf(inst.rd, 0, 5)))),
+        ),
+      )
+    }
+  } else { enc_mem_pair(inst) }
+}
+
+/// Encodes any canonical [ArmInst] into its exact 32-bit unsigned AArch64 instruction word.
+///
+/// Fails closed returning `-1` on any unknown opcode, out-of-range register, misaligned offset, or
+/// out-of-range immediate.
+///
+/// ## Params
+/// - [inst]: Structured instruction to encode.
+///
+/// ## Returns
+/// Exact 32-bit unsigned word in `0..=4294967295`, or `-1` on invalid operands.
+encode_inst(inst: ArmInst) -> int = if inst.op >= 0 && inst.op <= 4 then enc_alu_imm(inst) else if inst.op
+  >= 5
+  && inst.op <= 10 then enc_alu_reg(inst) else if inst.op >= 11 && inst.op <= 20 then enc_mul_div_logic(
+  inst,
+) else if inst.op >= 21 && inst.op <= 27 then enc_sel_mov_adr(inst) else if inst.op >= 28 && inst.op <= 37
+  || inst.op >= 52 && inst.op <= 55 then enc_mem(inst) else if inst.op >= 38
+  && inst.op <= 51 then enc_fp_fields(inst.op, inst.rd, inst.rn, inst.rm, inst.ra) else if inst.op >= 56
+  && inst.op <= 64 then enc_intrin_fields(inst.op, inst.rd, inst.rn, inst.rm) else if inst.op >= 65
+  && inst.op <= 75 then enc_ctrl_fields(inst.op, inst.rd, inst.rn, inst.imm, inst.cond) else -1;
+
+/// Encodes a sequence of 32-bit instruction words into a little-endian byte buffer in `$O(n)`.
+///
+/// ## Params
+/// - [words]: Sequence of 32-bit instruction words.
+///
+/// ## Returns
+/// Flat little-endian byte array (`words.len * 4` bytes).
+words_to_bytes(words: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < words.len;
+  out' = push_u32(out, gi(words, i, 0));
+}.out;

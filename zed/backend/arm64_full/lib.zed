@@ -1,0 +1,293 @@
+//! Lean pure-Zed ARM64 (AArch64) full native backend facade, core self-check (`< 1 MB` AOT ELF), and
+//! hardware-PMU `1x -> 8x` scaling probes (`PortCaps = []`).
+
+import ct_verify.{verify_ct_dit};
+
+import decode.{decode_word, inst_eq, roundtrip_ok};
+
+import encode.{ArmInst, encode_inst, mk_inst};
+
+import ir.{IrFunc};
+
+import isa_tiers.{cond_eq, cond_lt, cond_ne, gi, o1_isa_dit_probe};
+
+import lower.{arm64_compile_cfg_fn};
+
+import lower_ctrl.{arm64_patch_branch26};
+
+import lower_ops.{emit_fp_op, emit_int_alu, emit_intrin_op, emit_prologue};
+
+import mop_verify.{verify_meets};
+
+import obj_emit.{arm64_emit_elf64, arm64_emit_macho64};
+
+import phi_moves.{resolve_parallel_moves};
+
+import programs.{prog_theta_fact};
+
+import programs_ext.{prog_bad_cryptosafe, prog_bench_cfg, prog_cryptosafe_select, prog_tail_fact};
+
+import regalloc.{RegAllocResult, arm64_regalloc_cfg};
+
+/// Returns a canonical representative `ArmInst` for low opcodes (`0..=37`).
+local sample_inst_lo(op: int) -> ArmInst {
+  if op <= 2 { mk_inst(op, 1, 2, 0, 0, 42, 0, 0) } else if op == 3 {
+    mk_inst(3, 1, 2, 0, 0, 42, 0, 12)
+  } else if op == 4 { mk_inst(4, 31, 2, 0, 0, 42, 0, 0) } else if op <= 8 {
+    mk_inst(op, 1, 2, 3, 0, 0, 0, 0)
+  } else if op == 9 { mk_inst(9, 31, 2, 3, 0, 0, 0, 0) } else if op == 10 {
+    mk_inst(10, 1, 31, 3, 0, 0, 0, 0)
+  } else if op == 11 { mk_inst(11, 1, 2, 3, 31, 0, 0, 0) } else if op == 12 {
+    mk_inst(12, 1, 2, 3, 4, 0, 0, 0)
+  } else if op <= 20 { mk_inst(op, 1, 2, 3, 0, 0, 0, 0) } else if op == 21 {
+    mk_inst(21, 1, 2, 3, 0, 0, cond_ne(), 0)
+  } else if op == 22 { mk_inst(22, 1, 0, 0, 0, 0, cond_eq(), 0) } else if op <= 25 {
+    mk_inst(op, 1, 0, 0, 0, 4660, 0, 16)
+  } else if op == 26 { mk_inst(26, 1, 0, 0, 0, -24, 0, 0) } else if op == 27 {
+    mk_inst(27, 1, 0, 0, 0, 3, 0, 0)
+  } else if op <= 29 { mk_inst(op, 8, 29, 0, 0, 32, 0, 0) } else if op <= 31 {
+    mk_inst(op, 1, 2, 3, 0, 0, 0, 0)
+  } else if op <= 33 { mk_inst(op, 1, 29, 0, 0, -16, 0, 0) } else if op == 34 {
+    mk_inst(34, 29, 31, 0, 30, -32, 0, 0)
+  } else if op == 35 { mk_inst(35, 29, 31, 0, 30, 32, 0, 0) } else { mk_inst(op, 29, 31, 0, 30, 16, 0, 0) }
+}
+
+/// Returns a canonical representative `ArmInst` for high opcodes (`38..=75`).
+local sample_inst_hi(op: int) -> ArmInst {
+  if op <= 41 { mk_inst(op, 0, 1, 2, 0, 0, 0, 0) } else if op <= 45 {
+    mk_inst(op, 0, 1, 0, 0, 0, 0, 0)
+  } else if op == 46 { mk_inst(46, 0, 1, 2, 3, 0, 0, 0) } else if op == 47 {
+    mk_inst(47, 0, 1, 2, 0, 0, 0, 0)
+  } else if op <= 51 { mk_inst(op, 0, 1, 0, 0, 0, 0, 0) } else if op <= 53 {
+    mk_inst(op, 8, 29, 0, 0, 32, 0, 0)
+  } else if op == 54 { mk_inst(54, 29, 31, 0, 30, -32, 0, 0) } else if op == 55 {
+    mk_inst(55, 29, 31, 0, 30, 32, 0, 0)
+  } else if op <= 61 { mk_inst(op, 0, 1, 0, 0, 0, 0, 0) } else if op <= 64 {
+    mk_inst(op, 0, 1, 2, 0, 0, 0, 0)
+  } else if op <= 66 { mk_inst(op, 0, 0, 0, 0, -16, 0, 0) } else if op == 67 {
+    mk_inst(67, 0, 0, 0, 0, 28, cond_lt(), 0)
+  } else if op <= 69 { mk_inst(op, 16, 0, 0, 0, 20, 0, 0) } else if op <= 71 {
+    mk_inst(op, 0, 16, 0, 0, 0, 0, 0)
+  } else if op == 72 { mk_inst(72, 0, 30, 0, 0, 0, 0, 0) } else if op == 73 {
+    mk_inst(73, 0, 0, 0, 0, 101, 0, 0)
+  } else if op == 74 { mk_inst(74, 0, 0, 0, 0, 1, 0, 0) } else { mk_inst(75, 0, 0, 0, 0, 0, 0, 0) }
+}
+
+/// Returns a canonical representative `ArmInst` for opcode [op] (`0..=75`) for round-trip checking.
+///
+/// ## Params
+/// - [op]: Canonical AArch64 opcode ID (`0..=75`).
+///
+/// ## Returns
+/// Valid representative `ArmInst` exercising non-trivial registers, immediates, and shifts.
+sample_inst_for_op(op: int) -> ArmInst = if op <= 37 then sample_inst_lo(op) else sample_inst_hi(op);
+
+/// Encodes all 76 canonical AArch64 opcodes into a 32-bit word array for external oracle checking.
+///
+/// ## Returns
+/// Array of 76 encoded 32-bit instruction words (1 per canonical opcode `0..=75`).
+emit_all_76_sample_words() -> [int] = loop op {
+  initial .out: [int] = [];
+  while op < 76;
+  out' = out.push(encode_inst(sample_inst_for_op(op)));
+}.out;
+
+/// Verifies `decode(encode(inst)) == inst` across all 76 opcodes and all 14 `B.cond` codes.
+///
+/// ## Returns
+/// Number of passing round-trip identities (`90` when all `76 + 14` pass).
+verify_all_roundtrips() -> int {
+  c1 = loop op {
+    initial .ok = 0;
+    while op < 76;
+    if roundtrip_ok(sample_inst_for_op(op)) {
+      ok' = ok + 1;
+    };
+  }.ok;
+  c2 = loop cc {
+    initial .ok = 0;
+    while cc < 14;
+    if roundtrip_ok(mk_inst(67, 0, 0, 0, 0, -24 + cc * 4, cc, 0)) {
+      ok' = ok + 1;
+    };
+  }.ok;
+  c1 + c2
+}
+
+/// Decodes [w] and re-encodes the resulting instruction to prove canonical bijection on bit flips.
+///
+/// ## Params
+/// - [w]: Candidate 32-bit instruction word (`0..=4294967295`).
+///
+/// ## Returns
+/// Re-encoded 32-bit word if [w] decodes cleanly, or `-1` if invalid.
+probe_bitflip_bijection(w: int) -> int {
+  inst = decode_word(w);
+  if inst.op < 0 then -1 else encode_inst(inst)
+}
+
+/// Linear `$O(n)` encode + decode round-trip workload over [n] instructions (for `1x -> 8x` PMU).
+///
+/// ## Params
+/// - [n]: Number of instructions to encode and decode.
+///
+/// ## Returns
+/// Number of passing round-trip identities (equals `max(n, 1)`).
+bench_encode_decode(n: int) -> int {
+  cnt = if n < 1 then 1 else n;
+  loop i {
+    initial .passed = 0;
+    while i < cnt;
+    inst = sample_inst_for_op(i mod 76);
+    w = encode_inst(inst);
+    dec = decode_word(w);
+    if w >= 0 && inst_eq(dec, inst) {
+      passed' = passed + 1;
+    };
+  }.passed
+}
+
+/// Builds a scalable `IrFunc` of size [n] outside the measured closure for PMU scaling.
+///
+/// ## Params
+/// - [n]: Instruction count (`>= 8`).
+///
+/// ## Returns
+/// Pre-built CFG `IrFunc`.
+bench_build_cfg(n: int) -> IrFunc = prog_bench_cfg(n);
+
+/// Runs regalloc + 2-pass lowering + `MOp` `Meets` + ELF64 & Mach-O 64 emission on pre-built [fn].
+///
+/// ## Params
+/// - [fn]: Pre-built CFG `IrFunc`.
+///
+/// ## Returns
+/// Combined byte length of emitted ELF64 + Mach-O 64 objects (or `0` on failure).
+bench_lower_and_emit(fn: IrFunc) -> int {
+  img = arm64_compile_cfg_fn(fn);
+  if img.status != 0 { 0 } else {
+    m = verify_meets(img.words);
+    elf = arm64_emit_elf64(
+      img.code,
+      img.rodata,
+      [0],
+      [img.code.len],
+      img.reloc_offs,
+      img.reloc_kinds,
+      img.reloc_syms,
+      img.reloc_addends,
+    );
+    mo = arm64_emit_macho64(
+      img.code,
+      img.rodata,
+      [0],
+      [img.code.len],
+      img.reloc_offs,
+      img.reloc_kinds,
+      img.reloc_syms,
+      img.reloc_addends,
+    );
+    if m.ok then elf.len + mo.len else 0
+  }
+}
+
+/// Zero-allocation `$O(1)` ISA tier + ARMv8.4-DIT whitelist probe (re-exported for PMU `ExpectZero`).
+///
+/// ## Params
+/// - [n]: Selector integer.
+///
+/// ## Returns
+/// Packed `$O(1)` query result.
+bench_o1_isa_dit(n: int) -> int = o1_isa_dit_probe(n);
+
+/// Runs the core pure-Zed backend pipeline self-check exercising encode/decode round-trip, CFG lowering
+/// (`Theta` factorial, zero-frame tail call, `@cryptosafe` DIT + forced spill), `Meets`, 1-bit `#secret` DIT
+/// trace verification, fail-closed rejection, hot-patching, and dual object emit.
+///
+/// ## Returns
+/// Verification summary integer (`111111xxxx`).
+arm64_core_self_check() -> int {
+  rt_ok = if verify_all_roundtrips() == 90 then 1 else 0;
+  im_fact = arm64_compile_cfg_fn(prog_theta_fact());
+  im_cs = arm64_compile_cfg_fn(prog_cryptosafe_select(1));
+  im_tail = arm64_compile_cfg_fn(prog_tail_fact());
+  meets_ok = if verify_meets(im_fact.words).ok
+    && verify_meets(im_cs.words).ok
+    && verify_meets(im_tail.words).ok then 1 else 0;
+  ct = verify_ct_dit(im_cs.words, 7);
+  ct_ok = if ct.ok
+    && ct.csel_count == 1
+    && ct.dit_enable_count == 1
+    && ct.dit_disable_count == 1 then 1 else 0;
+  neg_ok = if arm64_compile_cfg_fn(prog_bad_cryptosafe(0)).status == -1
+    && arm64_compile_cfg_fn(prog_bad_cryptosafe(1)).status == -1 then 1 else 0;
+  patched = arm64_patch_branch26(im_tail.code, gi(im_tail.patch_offs, 0, 0), 0, false);
+  patch_ok = if patched.len == im_tail.code.len then 1 else 0;
+  elf = arm64_emit_elf64(
+    im_fact.code,
+    im_fact.rodata,
+    [0],
+    [im_fact.code.len],
+    im_fact.reloc_offs,
+    im_fact.reloc_kinds,
+    im_fact.reloc_syms,
+    im_fact.reloc_addends,
+  );
+  mo = arm64_emit_macho64(
+    im_fact.code,
+    im_fact.rodata,
+    [0],
+    [im_fact.code.len],
+    im_fact.reloc_offs,
+    im_fact.reloc_kinds,
+    im_fact.reloc_syms,
+    im_fact.reloc_addends,
+  );
+  obj_ok = if elf.len > 256 && gi(elf, 18, 0) == 183 && mo.len > 256 && gi(mo, 0, 0) == 207 then 1 else 0;
+  flags = rt_ok * 100000 + meets_ok * 10000 + ct_ok * 1000 + neg_ok * 100 + patch_ok * 10 + obj_ok;
+  flags * 10000 + elf.len + mo.len
+}
+
+/// Exercises CFG validation, Wimmer–Franz regalloc, and `$O(M)` cyclic parallel-copy resolution.
+///
+/// ## Returns
+/// Deterministic summary integer for `< 1 MB` 4-way differential parity.
+parity_regalloc_phi_probe() -> int {
+  ra = arm64_regalloc_cfg(prog_theta_fact());
+  sm = resolve_parallel_moves([19, 20], [20, 19], 0);
+  ra.frame_bytes * 100 + sm.dsts.len
+}
+
+/// Exercises prologue, integer ALU, `f64` FP, hardware intrinsics, and `BL26` hot-patching.
+///
+/// ## Returns
+/// Emitted word count for `< 1 MB` 4-way differential parity.
+parity_lower_ops_probe() -> int {
+  ra = RegAllocResult(
+    vreg_phys: [19, 20, 21, 8, 9, 10],
+    vreg_is_fp: [0, 0, 0, 1, 1, 1],
+    vreg_spill: [-1, -1, -1, -1, -1, -1],
+    callee_gprs: [19, 20, 21],
+    callee_fps: [8, 9, 10],
+    spill_slots: 0,
+    out_stack_bytes: 0,
+    spill_base_off: 64,
+    save_gpr_off: 16,
+    save_fp_off: 40,
+    fp_lr_off: 0,
+    frame_bytes: 64,
+    max_live: 6,
+  );
+  w0 = emit_prologue([], ra, false);
+  w1 = emit_int_alu(w0, ra, 2, 5, 0, 1, 0);
+  w2 = emit_fp_op(w1, ra, 5, 22, 3, 4, 0);
+  w3 = emit_intrin_op(w2, ra, 2, 0, 0, 0);
+  patched = arm64_patch_branch26([0, 0, 0, 148, 192, 3, 95, 214], 0, 32, true);
+  w3.len * 100 + patched.len
+}
+
+/// Entrypoint executing [arm64_core_self_check] for 4-way differential parity (`< 1 MB` AOT ELF).
+///
+/// ## Returns
+/// Verification summary integer (`111111xxxx`).
+main() -> int = arm64_core_self_check();

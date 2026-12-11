@@ -1,0 +1,350 @@
+//! `RC=1` Pass-1 lowering step helpers for `.rodata` loads, direct/indirect/tail calls, Perceus `zed_rt_*`
+//! hooks, `Gamma` branches, `Theta` jumps, and jump-table switches (`PortCaps = []`).
+
+import encode.{encode_inst, mk_inst};
+
+import ir.{IrFunc, ir_op_is_fp_dst};
+
+import isa_tiers.{cond_cs, gi, set_i};
+
+import lower_ctrl.{emit_ret_inst, emit_wipe_inst};
+
+import lower_ops.{
+  emit_edge_moves,
+  emit_epilogue,
+  emit_load_vreg,
+  emit_marshal_call_args,
+  emit_mov_imm64,
+  emit_store_vreg,
+  emit_w,
+  rc_kind_to_sym,
+};
+
+import regalloc.{RegAllocResult};
+
+/// Call relocation (`BL` 26-bit PC-rel, ELF `R_AARCH64_CALL26 = 283`, Mach-O `BRANCH26`).
+///
+/// ## Returns
+/// Relocation kind code `1`.
+reloc_call26() -> int = 1;
+
+/// Tail-call jump relocation (`B` 26-bit PC-rel, ELF `R_AARCH64_JUMP26 = 282`, Mach-O `BRANCH26`).
+///
+/// ## Returns
+/// Relocation kind code `2`.
+reloc_jump26() -> int = 2;
+
+/// Page-relative high 21-bit `.rodata` relocation (`ADRP`, ELF `275`, Mach-O `PAGE21`).
+///
+/// ## Returns
+/// Relocation kind code `3`.
+reloc_page21() -> int = 3;
+
+/// Low 12-bit `.rodata` page offset relocation (`ADD`, ELF `277`, Mach-O `PAGEOFF12`).
+///
+/// ## Returns
+/// Relocation kind code `4`.
+reloc_pageoff12() -> int = 4;
+
+/// Dedicated symbol ID representing the unit's `.rodata` / `__const` section (`2000`).
+///
+/// ## Returns
+/// Rodata symbol sentinel `2000`.
+sym_rodata() -> int = 2000;
+
+/// Compact `RC=1` relocation and hot-patch log.
+///
+/// ## Fields
+/// - [off]: Relocation byte offsets in `code`.
+/// - [knd]: Relocation kinds (`1..=4`).
+/// - [sym]: Target symbol IDs.
+/// - [add]: Signed byte addends.
+/// - [poff]: Hot-patchable `BL26`/`B26` byte offsets.
+/// - [pbl]: `1` for `BL26`, `0` for `B26`.
+struct RelocBuf { off: [int], knd: [int], sym: [int], add: [int], poff: [int], pbl: [int] }
+
+/// Compact `RC=1` Pass-2 branch/rodata/jump-table fixup log.
+///
+/// ## Fields
+/// - [w]: Fixup word indices.
+/// - [k]: Fixup kinds (`0..=6`).
+/// - [t]: Target block IDs or `.rodata` byte offsets.
+/// - [a]: Auxiliary condition codes or register numbers.
+/// - [jt_s]: Jump-table start indices in `fn.switch_targets`.
+/// - [jt_l]: Jump-table entry counts.
+/// - [jt_bytes]: Next `.rodata` byte offset for appended jump tables.
+struct FixupBuf { w: [int], k: [int], t: [int], a: [int], jt_s: [int], jt_l: [int], jt_bytes: int }
+
+/// Compact lowering telemetry counters.
+///
+/// ## Fields
+/// - [csels]: Count of emitted `CSEL` instructions.
+/// - [dits]: Count of emitted `MSR DIT` instructions.
+/// - [wipes]: Count of emitted `IR_WIPE` ops.
+/// - [brs]: Count of emitted conditional branches.
+/// - [tails]: Count of emitted zero-frame tail calls.
+struct EmitStats { csels: int, dits: int, wipes: int, brs: int, tails: int }
+
+/// Lowers `IR_RODATA_LOAD` (`op == 39`) using `ADRP + ADD + LDR` with `PAGE21`/`PAGEOFF12` relocs.
+local step_rodata(
+  ws: [int],
+  rb: RelocBuf,
+  fb: FixupBuf,
+  es: EmitStats,
+  fn: IrFunc,
+  ra: RegAllocResult,
+  i: int,
+) -> ([int], RelocBuf, FixupBuf, EmitStats) {
+  im = gi(fn.imm, i, 0);
+  w_adrp = ws.len;
+  w1 = emit_w(ws, mk_inst(27, 16, 0, 0, 0, 0, 0, 0));
+  w_add = w1.len;
+  w2 = emit_w(w1, mk_inst(0, 16, 16, 0, 0, 0, 0, 0));
+  w3 = if ir_op_is_fp_dst(39, gi(fn.vty, i, -1)) {
+    emit_store_vreg(emit_w(w2, mk_inst(52, 29, 16, 0, 0, 0, 0, 0)), ra, i, 29)
+  } else { emit_store_vreg(emit_w(w2, mk_inst(28, 16, 16, 0, 0, 0, 0, 0)), ra, i, 16) };
+  { off, knd, sym, add, poff, pbl } = rb;
+  { w, k, t, a, jt_s, jt_l, jt_bytes } = fb;
+  rb2 = RelocBuf(
+    off: off.push(w_adrp * 4).push(w_add * 4),
+    knd: knd.push(reloc_page21()).push(reloc_pageoff12()),
+    sym: sym.push(sym_rodata()).push(sym_rodata()),
+    add: add.push(im).push(im),
+    poff:,
+    pbl:,
+  );
+  fb2 = FixupBuf(
+    w: w.push(w_adrp).push(w_add),
+    k: k.push(4).push(5),
+    t: t.push(im).push(im),
+    a: a.push(0).push(0),
+    jt_s:,
+    jt_l:,
+    jt_bytes:,
+  );
+  (w3, rb2, fb2, es)
+}
+
+/// Lowers `IR_CALL_DIRECT`, `IR_CALL_INDIRECT`, and `IR_RC_OP` (`ops 40, 41, 44`).
+local step_call(
+  ws: [int],
+  rb: RelocBuf,
+  fb: FixupBuf,
+  es: EmitStats,
+  fn: IrFunc,
+  ra: RegAllocResult,
+  i: int,
+) -> ([int], RelocBuf, FixupBuf, EmitStats) {
+  op = gi(fn.ops, i, 0);
+  u0 = gi(fn.a0, i, 0);
+  u1 = gi(fn.a1, i, 0);
+  u2 = gi(fn.a2, i, 0);
+  im = gi(fn.imm, i, 0);
+  w1 = if op == 44 {
+    wa = emit_load_vreg(ws, ra, u0, 0);
+    if im == 3 then emit_load_vreg(wa, ra, u1, 1) else wa
+  } else {
+    wa = emit_marshal_call_args(ws, fn, ra, u2, u1);
+    if op == 41 then emit_load_vreg(wa, ra, u0, 16) else wa
+  };
+  site = w1.len;
+  w2 = if op == 41 then emit_w(w1, mk_inst(71, 0, 16, 0, 0, 0, 0, 0)) else emit_w(
+    w1,
+    mk_inst(66, 0, 0, 0, 0, 0, 0, 0),
+  );
+  w3 = if fn.cryptosafe then emit_w(w2, mk_inst(74, 0, 0, 0, 0, 1, 0, 0)) else w2;
+  w4 = if op == 44 && (im == 0 || im == 1) then w3 else emit_store_vreg(w3, ra, i, 0);
+  sym_id = if op == 44 then rc_kind_to_sym(im) else im;
+  rb2 = if op != 41 {
+    { off, knd, sym, add, poff, pbl } = rb;
+    RelocBuf(
+      off: off.push(site * 4),
+      knd: knd.push(reloc_call26()),
+      sym: sym.push(sym_id),
+      add: add.push(0),
+      poff: poff.push(site * 4),
+      pbl: pbl.push(1),
+    )
+  } else { rb };
+  es2 = if fn.cryptosafe then es with { dits = es.dits + 1 } else es;
+  (w4, rb2, fb, es2)
+}
+
+/// Lowers zero-frame tail calls (`42=DIRECT B`, `43=INDIRECT BR`).
+local step_tail(
+  ws: [int],
+  rb: RelocBuf,
+  fb: FixupBuf,
+  es: EmitStats,
+  fn: IrFunc,
+  ra: RegAllocResult,
+  i: int,
+) -> ([int], RelocBuf, FixupBuf, EmitStats) {
+  op = gi(fn.ops, i, 0);
+  u0 = gi(fn.a0, i, 0);
+  u1 = gi(fn.a1, i, 0);
+  u2 = gi(fn.a2, i, 0);
+  im = gi(fn.imm, i, 0);
+  w1 = emit_marshal_call_args(ws, fn, ra, u2, u1);
+  w2 = if op == 43 then emit_load_vreg(w1, ra, u0, 16) else w1;
+  w3 = emit_epilogue(w2, ra, fn.cryptosafe, false);
+  site = w3.len;
+  w4 = if op == 43 then emit_w(w3, mk_inst(70, 0, 16, 0, 0, 0, 0, 0)) else emit_w(
+    w3,
+    mk_inst(65, 0, 0, 0, 0, 0, 0, 0),
+  );
+  rb2 = if op == 42 {
+    { off, knd, sym, add, poff, pbl } = rb;
+    RelocBuf(
+      off: off.push(site * 4),
+      knd: knd.push(reloc_jump26()),
+      sym: sym.push(im),
+      add: add.push(0),
+      poff: poff.push(site * 4),
+      pbl: pbl.push(0),
+    )
+  } else { rb };
+  es2 = es with { dits = es.dits + (if fn.cryptosafe then 1 else 0), tails = es.tails + 1 };
+  (w4, rb2, fb, es2)
+}
+
+/// Lowers `IR_RODATA_LOAD`, direct/indirect/tail calls, and Perceus `IR_RC_OP` (`ops 39..=44`).
+///
+/// ## Params
+/// - [ws]: Current `RC=1` instruction word buffer.
+/// - [rb]: Current [RelocBuf].
+/// - [fb]: Current [FixupBuf].
+/// - [es]: Current [EmitStats].
+/// - [fn]: Source `IrFunc`.
+/// - [ra]: Register allocation result.
+/// - [i]: Instruction index.
+///
+/// ## Returns
+/// Updated `(words, rb, fb, es)` tuple.
+step_rodata_or_call(
+  ws: [int],
+  rb: RelocBuf,
+  fb: FixupBuf,
+  es: EmitStats,
+  fn: IrFunc,
+  ra: RegAllocResult,
+  i: int,
+) -> ([int], RelocBuf, FixupBuf, EmitStats) {
+  op = gi(fn.ops, i, 0);
+  if op == 39 then step_rodata(ws, rb, fb, es, fn, ra, i) else if op == 40
+    || op == 41
+    || op == 44 then step_call(ws, rb, fb, es, fn, ra, i) else step_tail(ws, rb, fb, es, fn, ra, i)
+}
+
+/// Lowers `IR_BR_IF` (`op == 48`) with per-edge parallel phi moves via `CBZ` + `B` trampolines.
+local step_br_if(
+  ws: [int],
+  rb: RelocBuf,
+  fb: FixupBuf,
+  es: EmitStats,
+  fn: IrFunc,
+  ra: RegAllocResult,
+  i: int,
+) -> ([int], RelocBuf, FixupBuf, EmitStats) {
+  u0 = gi(fn.a0, i, 0);
+  u1 = gi(fn.a1, i, 0);
+  u2 = gi(fn.a2, i, 0);
+  im = gi(fn.imm, i, 0);
+  el_eid = gi(fn.aux, i, -1);
+  w1 = emit_load_vreg(ws, ra, u0, 16);
+  cbz_site = w1.len;
+  w2 = emit_w(w1, mk_inst(68, 16, 0, 0, 0, 0, 0, 0));
+  w3 = emit_edge_moves(w2, fn, ra, im);
+  b_then = w3.len;
+  w4 = emit_w(w3, mk_inst(65, 0, 0, 0, 0, 0, 0, 0));
+  else_tramp = w4.len;
+  w4f = set_i(w4, cbz_site, encode_inst(mk_inst(68, 16, 0, 0, 0, (else_tramp - cbz_site) * 4, 0, 0)));
+  w5 = emit_edge_moves(w4f, fn, ra, el_eid);
+  b_else = w5.len;
+  { w, k, t, a, jt_s, jt_l, jt_bytes } = fb;
+  fb2 = FixupBuf(
+    w: w.push(b_then).push(b_else),
+    k: k.push(0).push(0),
+    t: t.push(u1).push(u2),
+    a: a.push(0).push(0),
+    jt_s:,
+    jt_l:,
+    jt_bytes:,
+  );
+  (emit_w(w5, mk_inst(65, 0, 0, 0, 0, 0, 0, 0)), rb, fb2, es with { brs = es.brs + 1 })
+}
+
+/// Lowers `IR_SWITCH` (`op == 49`) into bounds check + `ADR` + `LDR [x17, x16, LSL #3]` + `ADD` + `BR`.
+local step_switch(
+  ws: [int],
+  rb: RelocBuf,
+  fb: FixupBuf,
+  es: EmitStats,
+  fn: IrFunc,
+  ra: RegAllocResult,
+  i: int,
+) -> ([int], RelocBuf, FixupBuf, EmitStats) {
+  u0 = gi(fn.a0, i, 0);
+  u1 = gi(fn.a1, i, 0);
+  u2 = gi(fn.a2, i, 0);
+  im = gi(fn.imm, i, 0);
+  w1 = emit_mov_imm64(emit_load_vreg(ws, ra, u0, 16), 17, im);
+  w2 = emit_w(w1, mk_inst(9, 31, 16, 17, 0, 0, 0, 0));
+  bcs_site = w2.len;
+  w3 = emit_w(w2, mk_inst(67, 0, 0, 0, 0, 0, cond_cs(), 0));
+  adr_site = w3.len;
+  w4 = emit_w(w3, mk_inst(26, 17, 0, 0, 0, 0, 0, 0));
+  w5 = emit_w(w4, mk_inst(30, 8, 17, 16, 0, 0, 0, 0));
+  w6 = emit_w(w5, mk_inst(5, 16, 17, 8, 0, 0, 0, 0));
+  { w, k, t, a, jt_s, jt_l, jt_bytes } = fb;
+  fb2 = FixupBuf(
+    w: w.push(bcs_site).push(adr_site),
+    k: k.push(1).push(6),
+    t: t.push(u1).push(jt_bytes),
+    a: a.push(cond_cs()).push(0),
+    jt_s: jt_s.push(u2),
+    jt_l: jt_l.push(im),
+    jt_bytes: jt_bytes + im * 8,
+  );
+  (emit_w(w6, mk_inst(70, 0, 16, 0, 0, 0, 0, 0)), rb, fb2, es with { brs = es.brs + 1 })
+}
+
+/// Lowers `IR_WIPE`, `IR_JMP`, `IR_BR_IF`, `IR_SWITCH`, and `IR_RET` (`ops 46..=50`).
+///
+/// ## Params
+/// - [ws]: Current `RC=1` instruction word buffer.
+/// - [rb]: Current [RelocBuf].
+/// - [fb]: Current [FixupBuf].
+/// - [es]: Current [EmitStats].
+/// - [fn]: Source `IrFunc`.
+/// - [ra]: Register allocation result.
+/// - [i]: Instruction index.
+///
+/// ## Returns
+/// Updated `(words, rb, fb, es)` tuple.
+step_ctrl(ws: [int], rb: RelocBuf, fb: FixupBuf, es: EmitStats, fn: IrFunc, ra: RegAllocResult, i: int) -> (
+  [int],
+  RelocBuf,
+  FixupBuf,
+  EmitStats,
+) {
+  op = gi(fn.ops, i, 0);
+  if op == 48 { step_br_if(ws, rb, fb, es, fn, ra, i) } else if op == 49 {
+    step_switch(ws, rb, fb, es, fn, ra, i)
+  } else {
+    u0 = gi(fn.a0, i, 0);
+    u1 = gi(fn.a1, i, 0);
+    im = gi(fn.imm, i, 0);
+    if op == 46 { (emit_wipe_inst(ws, ra, i, u0), rb, fb, es with { wipes = es.wipes + 1 }) } else if op
+      == 47 {
+      w1 = emit_edge_moves(ws, fn, ra, im);
+      site = w1.len;
+      { w, k, t, a, jt_s, jt_l, jt_bytes } = fb;
+      fb2 = FixupBuf(w: w.push(site), k: k.push(0), t: t.push(u0), a: a.push(0), jt_s:, jt_l:, jt_bytes:);
+      (emit_w(w1, mk_inst(65, 0, 0, 0, 0, 0, 0, 0)), rb, fb2, es)
+    } else {
+      es2 = if fn.cryptosafe then es with { dits = es.dits + 1 } else es;
+      (emit_ret_inst(ws, fn, ra, u0, u1), rb, fb, es2)
+    }
+  }
+}

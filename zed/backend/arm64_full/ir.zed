@@ -1,0 +1,467 @@
+//! Flat-arena multi-block CFG Low-ZIR representation and fail-closed static validator (`PortCaps = []`).
+//!
+//! Models structured `Gamma` branches, `Theta` loops with parallel block-parameter phi moves, `f64` scalar
+//! floating-point (`D0..D31`), multi-arg AAPCS64 direct/indirect/tail calls, closures, memory/Perceus RC
+//! (`zed_rt_*`), `.rodata` pools, jump tables, and `@cryptosafe` `#secret` taint tracking with strictly
+//! `$O(V + E)$` iterative validation.
+
+import isa_tiers.{
+  feat_crypto_pmull,
+  feat_dit,
+  feat_dotprod,
+  feat_fp,
+  feat_neon,
+  gi,
+  set_i,
+  tier_has_features,
+};
+
+// --- 1. Value Type Constants (`0..=3`, `-1` for non-value ops) ---
+
+/// 64-bit integer value carried in a GPR (`0`).
+///
+/// ## Returns
+/// Value type tag `0`.
+vty_i64() -> int = 0;
+
+/// 64-bit IEEE-754 floating-point value carried in `D0..D31` (`1`).
+///
+/// ## Returns
+/// Value type tag `1`.
+vty_f64() -> int = 1;
+
+/// 64-bit heap, closure, or `.rodata` pointer carried in a GPR (`2`).
+///
+/// ## Returns
+/// Value type tag `2`.
+vty_ptr() -> int = 2;
+
+/// 16-byte tagged Zed `Word` `(tag, payload)` returned in `x0:x1` (`3`).
+///
+/// ## Returns
+/// Value type tag `3`.
+vty_word_pair() -> int = 3;
+
+/// Non-value statement/terminator tag (`-1`).
+///
+/// ## Returns
+/// Non-value tag `-1`.
+vty_void() -> int = -1;
+
+// --- 2. Canonical External Perceus Runtime Symbol IDs (`1000..=1003`) ---
+
+/// Canonical external symbol ID for `zed_rt_rc_inc` (`1000`).
+///
+/// ## Returns
+/// Runtime symbol ID `1000`.
+rt_sym_rc_inc() -> int = 1000;
+
+/// Canonical external symbol ID for `zed_rt_rc_dec` (`1001`).
+///
+/// ## Returns
+/// Runtime symbol ID `1001`.
+rt_sym_rc_dec() -> int = 1001;
+
+/// Canonical external symbol ID for `zed_rt_alloc` (`1002`).
+///
+/// ## Returns
+/// Runtime symbol ID `1002`.
+rt_sym_alloc() -> int = 1002;
+
+/// Canonical external symbol ID for `zed_rt_closure_new` (`1003`).
+///
+/// ## Returns
+/// Runtime symbol ID `1003`.
+rt_sym_closure_new() -> int = 1003;
+
+// --- 3. Flat-Arena CFG Function Representation ---
+
+/// Flat-arena multi-block Low-ZIR function ready for register allocation and AArch64 lowering.
+///
+/// ## Fields
+/// - [num_blocks]: Number of basic blocks (`>= 1`, blocks ordered `0..num_blocks`).
+/// - [ops]: Per-instruction IR opcode (`0..=50`).
+/// - [vty]: Per-instruction result value type (`-1..=3`).
+/// - [blk]: Owning basic block ID (`0..num_blocks`, non-decreasing).
+/// - [a0]: Primary operand vreg or block target.
+/// - [a1]: Secondary operand vreg, arg count, or branch target.
+/// - [a2]: Tertiary operand vreg, call-arg start, or else-block target.
+/// - [imm]: Immediate constant, offset, symbol ID, or primary edge ID.
+/// - [aux]: Secondary auxiliary field (else-edge ID for `IR_BR_IF`).
+/// - [is_secret]: Per-instruction `#secret` taint flag (`0` or `1`).
+/// - [call_args]: Flat argument vreg pool for calls and tail calls.
+/// - [edge_start]: Per-edge starting index into [edge_dsts] and [edge_srcs].
+/// - [edge_len]: Per-edge count of parallel phi moves.
+/// - [edge_dsts]: Flat pool of destination phi vreg IDs.
+/// - [edge_srcs]: Flat pool of source vreg IDs.
+/// - [switch_targets]: Flat pool of switch target block IDs.
+/// - [rodata_words]: 64-bit constant pool entries referenced by `IR_RODATA_LOAD`.
+/// - [cryptosafe]: Enables strict ARMv8.4-DIT constant-time lowering and verification.
+/// - [host_feats]: Target hardware ISA feature bitmask.
+/// - [max_gpr]: Allocatable GPR budget (`0..=17`, default `17`).
+/// - [max_fp]: Allocatable FP register budget (`0..=21`, default `21`; reserves `d29..d31` scratch).
+struct IrFunc {
+  num_blocks: int,
+  ops: [int],
+  vty: [int],
+  blk: [int],
+  a0: [int],
+  a1: [int],
+  a2: [int],
+  imm: [int],
+  aux: [int],
+  is_secret: [int],
+  call_args: [int],
+  edge_start: [int],
+  edge_len: [int],
+  edge_dsts: [int],
+  edge_srcs: [int],
+  switch_targets: [int],
+  rodata_words: [int],
+  cryptosafe: bool,
+  host_feats: int,
+  max_gpr: int,
+  max_fp: int,
+}
+
+/// Returns `true` iff IR opcode [op] is within the valid Low-ZIR range (`0..=50`).
+///
+/// ## Params
+/// - [op]: Candidate IR opcode.
+///
+/// ## Returns
+/// `true` when `0 <= op <= 50`.
+ir_op_valid(op: int) -> bool = op >= 0 && op <= 50;
+
+/// Returns `true` iff IR opcode [op] produces an SSA value in a register or spill slot.
+///
+/// ## Params
+/// - [op]: Valid IR opcode.
+/// - [imm]: Immediate sub-selector (`IR_RC_OP` `0`/`1` are void).
+///
+/// ## Returns
+/// `true` for value-producing ops.
+ir_op_produces_val(op: int, imm: int) -> bool = if op == 37
+  || op == 42
+  || op == 43
+  || op >= 47 then false else if op == 44 && (imm == 0 || imm == 1) then false else true;
+
+/// Returns `true` iff IR opcode [op] terminates its basic block.
+///
+/// ## Params
+/// - [op]: Valid IR opcode.
+///
+/// ## Returns
+/// `true` for `TAIL_CALL_*`, `JMP`, `BR_IF`, `SWITCH`, and `RET`.
+ir_op_is_term(op: int) -> bool = op == 42 || op == 43 || op >= 47;
+
+/// Returns `true` iff IR opcode [op] executes a C-ABI call clobbering caller-saved registers.
+///
+/// ## Params
+/// - [op]: Valid IR opcode.
+///
+/// ## Returns
+/// `true` for direct/indirect calls and Perceus `zed_rt_*` runtime hooks.
+ir_op_is_call(op: int) -> bool = op == 40 || op == 41 || op == 44;
+
+/// Returns `true` iff IR opcode [op] produces a floating-point `D`-register value.
+///
+/// ## Params
+/// - [op]: Valid IR opcode.
+/// - [vt]: Declared value type tag.
+///
+/// ## Returns
+/// `true` iff the result belongs in the FP register bank.
+ir_op_is_fp_dst(op: int, vt: int) -> bool = vt == vty_f64()
+  || op == 1
+  || op == 3
+  || op >= 22 && op <= 28
+  || op == 31
+  || op == 33;
+
+/// Checks whether an intrinsic ID [id] is supported under [host_feats] and [cryptosafe].
+///
+/// ## Params
+/// - [id]: Intrinsic ID (`0=POPCNT, 1=CLZ, 2=CTZ, 3=BSWAP, 4=PMULL, 5=SDOT, 6=TBL`).
+/// - [host_feats]: Target ISA feature mask.
+/// - [cryptosafe]: Whether inside `@cryptosafe` DIT mode.
+///
+/// ## Returns
+/// `true` iff the intrinsic is valid and supported.
+ir_intrin_allowed(id: int, host_feats: int, cryptosafe: bool) -> bool = if id < 0
+  || id > 6 then false else if id == 0 || id == 6 then tier_has_features(host_feats, feat_neon()) else if id
+  == 4 then tier_has_features(host_feats, feat_crypto_pmull()) else if id == 5 then !cryptosafe
+  && tier_has_features(host_feats, feat_dotprod()) else true;
+
+/// Checks whether [fn] has structurally valid parallel array lengths and edge/table slices.
+local check_shapes(fn: IrFunc) -> bool {
+  n = fn.ops.len;
+  basic_ok = n >= 1
+    && fn.num_blocks >= 1
+    && fn.vty.len == n
+    && fn.blk.len == n
+    && fn.a0.len == n
+    && fn.a1.len == n
+    && fn.a2.len == n
+    && fn.imm.len == n
+    && fn.aux.len == n
+    && fn.is_secret.len == n
+    && fn.edge_start.len == fn.edge_len.len
+    && fn.edge_dsts.len == fn.edge_srcs.len
+    && fn.max_gpr >= 0
+    && fn.max_gpr <= 17
+    && fn.max_fp >= 0
+    && fn.max_fp <= 21;
+  if !basic_ok { false } else {
+    edge_ok = loop e {
+      initial .ok = true;
+      while e < fn.edge_start.len && ok;
+      st = gi(fn.edge_start, e, -1);
+      ln = gi(fn.edge_len, e, -1);
+      if st < 0 || ln < 0 || st + ln > fn.edge_dsts.len {
+        ok' = false;
+      };
+    }.ok;
+    loop s {
+      initial .ok = edge_ok;
+      while s < fn.switch_targets.len && ok;
+      tb = gi(fn.switch_targets, s, -1);
+      if tb < 0 || tb >= fn.num_blocks {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Validates edge [eid] phi moves without copying the full `IrFunc` struct.
+local check_edge_raw(
+  ops: [int],
+  blk: [int],
+  imm: [int],
+  edge_start: [int],
+  edge_len: [int],
+  edge_dsts: [int],
+  edge_srcs: [int],
+  eid: int,
+  target_blk: int,
+  cur_i: int,
+) -> bool = if eid == -1 { true } else if eid < 0 || eid >= edge_start.len { false } else {
+  st = gi(edge_start, eid, 0);
+  ln = gi(edge_len, eid, 0);
+  loop k {
+    initial .ok = true;
+    while k < ln && ok;
+    dst = gi(edge_dsts, st + k, -1);
+    src = gi(edge_srcs, st + k, -1);
+    d_ok = dst >= 0 && dst < ops.len && gi(ops, dst, -1) == 4 && gi(blk, dst, -1) == target_blk;
+    s_ok = src >= 0 && src < cur_i && ir_op_produces_val(gi(ops, src, -1), gi(imm, src, 0));
+    if !d_ok || !s_ok {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Checks call arguments slice `[start .. start + cnt)` for bounds and `#secret` taint.
+local check_call_args_raw(
+  ops: [int],
+  imm: [int],
+  call_args: [int],
+  start: int,
+  cnt: int,
+  cur_i: int,
+  taint: [int],
+) -> (bool, bool) = if start < 0 || cnt < 0 || cnt > 16 || start + cnt > call_args.len {
+  (false, false)
+} else {
+  st = loop k {
+    initial .ok = true;
+    initial .has_sec = false;
+    while k < cnt && ok;
+    v = gi(call_args, start + k, -1);
+    if v < 0 || v >= cur_i || !ir_op_produces_val(gi(ops, v, -1), gi(imm, v, 0)) {
+      ok' = false;
+    } else if gi(taint, v, 0) != 0 {
+      has_sec' = true;
+    };
+  };
+  (st.ok, st.has_sec)
+};
+
+/// Checks scalar ISA feature, parameter, alignment, rodata, RC, and intrinsic bounds for [op].
+local check_inst_meta(host_feats: int, cryptosafe: bool, ro_len: int, op: int, im: int) -> bool {
+  is_fp = op == 1 || op == 3 || op >= 22 && op <= 34;
+  if is_fp && !tier_has_features(host_feats, feat_fp()) { false } else if (op == 2 || op == 3)
+    && (im < 0 || im >= 16) { false } else if (op == 36 || op == 37)
+    && (im < 0 || im mod 8 != 0 || im > 32760) { false } else if op == 39
+    && (im < 0 || im mod 8 != 0 || im div 8 >= ro_len) { false } else if op == 44 && (im < 0 || im > 3) {
+    false
+  } else if op == 35 && !ir_intrin_allowed(im, host_feats, cryptosafe) { false } else { true }
+}
+
+/// Checks scalar `@cryptosafe` violation rules for one instruction.
+local is_cryptosafe_violation(
+  cryptosafe: bool,
+  op: int,
+  arg_taint: int,
+  u0_t: int,
+  cargs_sec: bool,
+  pending_sec: int,
+  ret_excl: int,
+) -> bool {
+  is_fp = op == 1 || op == 3 || op >= 22 && op <= 34;
+  cryptosafe
+    && (op == 8
+      || op == 41
+      || op == 43
+      || op == 49
+      || is_fp
+      || op == 48 && u0_t != 0
+      || (op == 36 || op == 37 || op == 38) && arg_taint != 0
+      || (op == 40 || op == 42) && cargs_sec
+      || op == 44 && u0_t != 0
+      || op == 46 && u0_t == 0
+      || op == 50 && pending_sec - ret_excl != 0)
+}
+
+/// Checks SSA operand bounds and returns `(ok, arg_taint)` without copying `IrFunc`.
+local check_ops_raw(
+  ops: [int],
+  imm: [int],
+  taint: [int],
+  i: int,
+  op: int,
+  u0: int,
+  u1: int,
+  u2: int,
+  im: int,
+) -> (bool, int) {
+  n0 = op >= 5 && op <= 38 || op == 41 || op >= 43 && op <= 46 || op >= 48;
+  n1 = op >= 5 && op <= 14
+    || op >= 16 && op <= 25
+    || op == 27
+    || op == 29
+    || op == 30
+    || op == 37
+    || op == 38
+    || op == 45
+    || op == 44 && im == 3
+    || op == 35 && im >= 4 && im <= 6;
+  n2 = op == 21 || op == 27;
+  ok0 = !n0 || u0 >= 0 && u0 < i && ir_op_produces_val(gi(ops, u0, -1), gi(imm, u0, 0));
+  ok1 = !n1 || u1 >= 0 && u1 < i && ir_op_produces_val(gi(ops, u1, -1), gi(imm, u1, 0));
+  ok2 = !n2 || u2 >= 0 && u2 < i && ir_op_produces_val(gi(ops, u2, -1), gi(imm, u2, 0));
+  t0 = if n0 && u0 >= 0 && u0 < i then gi(taint, u0, 0) else 0;
+  t1 = if n1 && u1 >= 0 && u1 < i then gi(taint, u1, 0) else 0;
+  t2 = if n2 && u2 >= 0 && u2 < i then gi(taint, u2, 0) else 0;
+  (ok0 && ok1 && ok2, bitOr(t0, bitOr(t1, t2)))
+}
+
+/// Validates terminator targets and phi edges without copying the full `IrFunc` struct.
+local check_term_raw(
+  ops: [int],
+  blk: [int],
+  imm: [int],
+  edge_start: [int],
+  edge_len: [int],
+  edge_dsts: [int],
+  edge_srcs: [int],
+  num_blocks: int,
+  sw_len: int,
+  i: int,
+  op: int,
+  u0: int,
+  u1: int,
+  u2: int,
+  im: int,
+  ax: int,
+) -> bool = if op == 47 then u0 >= 0
+  && u0 < num_blocks
+  && check_edge_raw(ops, blk, imm, edge_start, edge_len, edge_dsts, edge_srcs, im, u0, i) else if op
+  == 48 then u1 >= 0
+  && u1 < num_blocks
+  && u2 >= 0
+  && u2 < num_blocks
+  && check_edge_raw(ops, blk, imm, edge_start, edge_len, edge_dsts, edge_srcs, im, u1, i)
+  && check_edge_raw(ops, blk, imm, edge_start, edge_len, edge_dsts, edge_srcs, ax, u2, i) else if op
+  == 49 then u1 >= 0 && u1 < num_blocks && u2 >= 0 && im >= 1 && u2 + im <= sw_len else true;
+
+/// Validates a complete [IrFunc] fail-closed in `$O(V + E)` time.
+///
+/// ## Params
+/// - [fn]: Candidate CFG Low-ZIR function.
+///
+/// ## Returns
+/// `0` when valid, or `-1` on any structural, ISA, or `@cryptosafe` violation.
+validate_ir_func(fn: IrFunc) -> int = if !check_shapes(fn) { -1 } else if fn.cryptosafe
+  && !tier_has_features(fn.host_feats, feat_dit()) { -1 } else {
+  n = fn.ops.len;
+  ro_len = fn.rodata_words.len;
+  sw_len = fn.switch_targets.len;
+  st = loop i {
+    initial .ok = true;
+    initial .cur_blk = 0;
+    initial .blk_term = false;
+    initial .has_ret = false;
+    initial pending_sec = 0;
+    initial taint: [int] = [];
+    initial wiped: [int] = [];
+    while i < n && ok;
+    op = gi(fn.ops, i, -1);
+    b = gi(fn.blk, i, -1);
+    im = gi(fn.imm, i, 0);
+    u0 = gi(fn.a0, i, -1);
+    u1 = gi(fn.a1, i, -1);
+    u2 = gi(fn.a2, i, -1);
+    ax = gi(fn.aux, i, -1);
+    new_blk = b != cur_blk;
+    blk_ok = b >= 0
+      && b < fn.num_blocks
+      && (new_blk && b == cur_blk + 1 && blk_term || !new_blk && !blk_term);
+    (ops_ok, arg_taint) = check_ops_raw(fn.ops, fn.imm, taint, i, op, u0, u1, u2, im);
+    meta_ok = check_inst_meta(fn.host_feats, fn.cryptosafe, ro_len, op, im);
+    is_call = op == 40 || op == 41 || op == 42 || op == 43;
+    (cargs_ok, cargs_sec) = if is_call {
+      check_call_args_raw(fn.ops, fn.imm, fn.call_args, u2, u1, i, taint)
+    } else { (true, false) };
+    term_ok = check_term_raw(
+      fn.ops,
+      fn.blk,
+      fn.imm,
+      fn.edge_start,
+      fn.edge_len,
+      fn.edge_dsts,
+      fn.edge_srcs,
+      fn.num_blocks,
+      sw_len,
+      i,
+      op,
+      u0,
+      u1,
+      u2,
+      im,
+      ax,
+    );
+    sec_in = if gi(fn.is_secret, i, 0) != 0 || arg_taint != 0 || cargs_sec then 1 else 0;
+    eff_sec = if op == 46 then 0 else sec_in;
+    u0_t = if u0 >= 0 && u0 < i then gi(taint, u0, 0) else 0;
+    u0_unwiped = u0 >= 0 && u0 < i && u0_t != 0 && gi(wiped, u0, 0) == 0;
+    wipe_new = op == 46 && u0_unwiped;
+    ret_excl = if op == 50 && u0_unwiped then 1 else 0;
+    bad_cs = is_cryptosafe_violation(fn.cryptosafe, op, arg_taint, u0_t, cargs_sec, pending_sec, ret_excl);
+    step_ok = ir_op_valid(op) && blk_ok && ops_ok && meta_ok && cargs_ok && term_ok && !bad_cs;
+    ok' = step_ok;
+    if step_ok {
+      cur_blk' = b;
+      blk_term' = ir_op_is_term(op);
+      if op == 50 || op == 42 || op == 43 {
+        has_ret' = true;
+      };
+      pending_sec' = pending_sec
+        + (if eff_sec != 0 && ir_op_produces_val(op, im) then 1 else 0)
+        - (if wipe_new then 1 else 0);
+    };
+    taint' = if step_ok then taint.push(eff_sec) else [];
+    wiped' = if step_ok then (if wipe_new then set_i(wiped, u0, 1) else wiped).push(0) else [];
+  };
+  if !st.ok || !st.blk_term || !st.has_ret || st.cur_blk != fn.num_blocks - 1 { -1 } else { 0 }
+};
