@@ -1,0 +1,409 @@
+//! Stable offline diagnostic catalog (`zed/tooling/agent_review/explain_catalog.zed`, `PortCaps = []`).
+//!
+//! Provides `$O(1)` zero-allocation diagnostic code lookup via precomputed 31-bit polynomial hashes and
+//! collision-proof RFC-8259 JSON rendering (`{code, category, summary, rationale, fix_plan, spec_ref}`)
+//! covering Zed's core capability, effect, verification, hole, real-time, and replay rules.
+
+import codec.{json_field_bool, json_field_str, json_str_array, poly_str_hash};
+
+import sort_util.{str_cmp};
+
+/// One structured offline diagnostic explanation entry in the permanent Zed catalog.
+///
+/// ## Fields
+/// - [id]: Canonical 1-based entry identifier (`1..=16`).
+/// - [code]: Stable permanent diagnostic code (e.g. `"E_CAPABILITY_DENIED"`).
+/// - [category]: Subsystem category (`"capabilities"`, `"effects"`, `"verification"`, etc.).
+/// - [severity]: Diagnostic severity (`"error"` or `"warning"`).
+/// - [summary]: Concise one-sentence summary of the rule violation.
+/// - [rationale]: Why the language enforces this invariant.
+/// - [fix_plan]: Actionable closed-menu remediation instructions.
+/// - [spec_ref]: Exact authoritative chapter and section under `design/`.
+struct ExplainEntry {
+  id: int[1..=16],
+  code: Utf8String,
+  category: Utf8String,
+  severity: Utf8String,
+  summary: Utf8String,
+  rationale: Utf8String,
+  fix_plan: Utf8String,
+  spec_ref: Utf8String,
+}
+
+/// Returns the total number of diagnostic rules registered in the catalog (`16`).
+///
+/// ## Returns
+/// Constant `16`.
+explain_catalog_count() -> int = 16;
+
+/// Maps a diagnostic [code] string to its 1-based catalog identifier (`1..=16`) or `0` if unknown, executing
+/// in strict `$O(1)` time with zero heap allocations.
+///
+/// Verifies both the 31-bit polynomial hash and exact byte length without constructing any string literals on
+/// the lookup path.
+///
+/// ## Params
+/// - [code]: Candidate diagnostic code string.
+///
+/// ## Returns
+/// Catalog ID in `1..=16`, or `0` when [code] does not match any known rule signature.
+explain_code_id_o1(code: Utf8String) -> int[0..=16] {
+  h = poly_str_hash(code);
+  blen = code.byte_len;
+  match h {
+    2069270458 -> if blen == 19 then 1 else 0,
+    1112337649 -> if blen == 22 then 2 else 0,
+    919288191 -> if blen == 28 then 3 else 0,
+    1545623338 -> if blen == 22 then 4 else 0,
+    303151754 -> if blen == 16 then 5 else 0,
+    2092874313 -> if blen == 20 then 6 else 0,
+    2071775975 -> if blen == 23 then 7 else 0,
+    101758314 -> if blen == 19 then 8 else 0,
+    618968227 -> if blen == 23 then 9 else 0,
+    1750638297 -> if blen == 23 then 10 else 0,
+    879724891 -> if blen == 25 then 11 else 0,
+    844935658 -> if blen == 24 then 12 else 0,
+    1391184222 -> if blen == 19 then 13 else 0,
+    71804726 -> if blen == 22 then 14 else 0,
+    1723329607 -> if blen == 27 then 15 else 0,
+    793366148 -> if blen == 29 then 16 else 0,
+    _ -> 0,
+  }
+}
+
+/// Maps a catalog entry identifier `id: int[0..=16]` to a compact category code (`0..=8`) with zero heap
+/// allocations (compiled as a `.rodata` scalar LUT).
+///
+/// Category mapping: `0 = unknown`, `1 = capabilities/authority`, `2 = effects`, `3 = verification`,
+/// `4 = holes`, `5 = realtime`, `6 = replay`, `7 = testing`, `8 = types/syntax/generations`.
+///
+/// ## Params
+/// - [id]: Catalog ID (`0..=16`).
+///
+/// ## Returns
+/// Numeric category tag in `0..=8`.
+explain_category_tag_o1(id: int[0..=16]) -> int[0..=8] = match id {
+  0 -> 0,
+  1 -> 1,
+  2 -> 2,
+  3 -> 2,
+  4 -> 3,
+  5 -> 4,
+  6 -> 5,
+  7 -> 3,
+  8 -> 3,
+  9 -> 1,
+  10 -> 6,
+  11 -> 7,
+  12 -> 7,
+  13 -> 8,
+  14 -> 8,
+  15 -> 8,
+  16 -> 8,
+};
+
+/// Performs a complete zero-allocation `$O(1)` lookup returning `id * 16 + category_tag` for [code].
+///
+/// ## Params
+/// - [code]: Pre-allocated diagnostic code string.
+///
+/// ## Returns
+/// Packed non-negative tag (`0` when unknown).
+explain_code_probe_o1(code: Utf8String) -> int {
+  id = explain_code_id_o1(code);
+  id * 16 + explain_category_tag_o1(id)
+}
+
+/// Materializes rules `1..=4` of the catalog via exhaustive bounded matching.
+///
+/// ## Params
+/// - [id]: Entry ID in `1..=4`.
+///
+/// ## Returns
+/// Full [ExplainEntry] for [id].
+local entry_q1(id: int[1..=4]) -> ExplainEntry = match id {
+  1 -> ExplainEntry(
+    id: 1,
+    code: "E_CAPABILITY_DENIED",
+    category: "capabilities",
+    severity: "error",
+    summary: "Operation requires a host capability not granted in zed.manifest or PortCaps.",
+    rationale: "Zed eliminates ambient authority so dependencies cannot silently perform I/O.",
+    fix_plan: "Thread the explicit capability port from main(m) and declare the grant in zed.manifest.",
+    spec_ref: "design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md §6.1",
+  ),
+  2 -> ExplainEntry(
+    id: 2,
+    code: "E_NON_IDEMPOTENT_RETRY",
+    category: "effects",
+    severity: "error",
+    summary: "Retry, hedge, or speculative race targets an external write lacking idempotentWrite.",
+    rationale: "Re-executing a non-idempotent external write violates 1 == 2 safety and corrupts state.",
+    fix_plan: "Attach a verified idempotentWrite port facet or move the write outside retry/hedge.",
+    spec_ref: "design/05-compilation-and-runtime/09-perceus-resources-and-idempotency.md §3",
+  ),
+  3 -> ExplainEntry(
+    id: 3,
+    code: "E_CONCURRENT_EXTERNAL_EFFECT",
+    category: "effects",
+    severity: "error",
+    summary: "Unordered sibling expressions perform conflicting external reads or writes.",
+    rationale: "Zed evaluates pure DAG edges in parallel; conflicting ports require explicit ordering.",
+    fix_plan: "Sequence dependent port calls via @after(...) or thread an explicit acknowledgment value.",
+    spec_ref: "design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md §6.1",
+  ),
+  4 -> ExplainEntry(
+    id: 4,
+    code: "E_VACUOUS_PRECONDITION",
+    category: "verification",
+    severity: "error",
+    summary: "Contract @ensure or @invariant precondition is statically unsatisfiable.",
+    rationale: "False premises make any postcondition trivially true, hiding unverified bugs.",
+    fix_plan: "Relax contradictory interval/domain constraints until a witness satisfies the premise.",
+    spec_ref: "design/04-type-system-and-verification/01-set-theoretic-types.md §8",
+  ),
+};
+
+/// Materializes rules `5..=8` of the catalog via exhaustive bounded matching.
+///
+/// ## Params
+/// - [id]: Entry ID in `5..=8`.
+///
+/// ## Returns
+/// Full [ExplainEntry] for [id].
+local entry_q2(id: int[5..=8]) -> ExplainEntry = match id {
+  5 -> ExplainEntry(
+    id: 5,
+    code: "E_HOLE_REMAINING",
+    category: "holes",
+    severity: "error",
+    summary: "One or more typed ?hole expressions remain during fail-closed build or cert mode.",
+    rationale: "Typed holes aid incremental synthesis in check/query mode but must never ship in binaries.",
+    fix_plan: "Run query --holes --json to inspect expected types and replace every ?hole before build.",
+    spec_ref: "design/04-type-system-and-verification/06-contracts-and-proofs.md §4",
+  ),
+  6 -> ExplainEntry(
+    id: 6,
+    code: "E_REALTIME_VIOLATION",
+    category: "realtime",
+    severity: "error",
+    summary: "Function under @realtime/@bounded violates heap, recursion, I/O, or instruction ceilings.",
+    rationale: "Hard real-time paths require bounded worst-case execution time and zero allocator pauses.",
+    fix_plan: "Mark buffers @preallocated, add @fuel(n) or structural termination, remove blocking I/O.",
+    spec_ref: "design/05-compilation-and-runtime/05-runtime-and-parallelism.md §4",
+  ),
+  7 -> ExplainEntry(
+    id: 7,
+    code: "E_CLAIMED_CHECK_MISSING",
+    category: "verification",
+    severity: "error",
+    summary: "A required runtime check was omitted without a verified compile-time elision proof.",
+    rationale: "Silent elision of bounds, div-by-zero, or overflow checks breaks memory and type soundness.",
+    fix_plan: "Emit the runtime trap in codegen or supply a verified proof certificate for the obligation.",
+    spec_ref: "design/04-type-system-and-verification/06-contracts-and-proofs.md §4",
+  ),
+  8 -> ExplainEntry(
+    id: 8,
+    code: "W_UNACCOUNTED_CHECK",
+    category: "verification",
+    severity: "warning",
+    summary: "Binary contains a runtime trap check with no matching unproved obligation.",
+    rationale: "Orphan or redundant checks indicate stale lowering state or missed proof elision.",
+    fix_plan: "Reconcile ZIR obligations against lowered traps and prune redundant checked elisions.",
+    spec_ref: "design/04-type-system-and-verification/06-contracts-and-proofs.md §4",
+  ),
+};
+
+/// Materializes rules `9..=12` of the catalog via exhaustive bounded matching.
+///
+/// ## Params
+/// - [id]: Entry ID in `9..=12`.
+///
+/// ## Returns
+/// Full [ExplainEntry] for [id].
+local entry_q3(id: int[9..=12]) -> ExplainEntry = match id {
+  9 -> ExplainEntry(
+    id: 9,
+    code: "E_CAPABILITY_ESCALATION",
+    category: "authority",
+    severity: "error",
+    summary: "Change widens capabilities, effects, @foreign calls, @assume waivers, or #bug markers.",
+    rationale: "Reviewers and CI gates must explicitly approve any expansion of a module's trust boundary.",
+    fix_plan: "Remove unneeded grants/@assume waivers or request explicit reviewer authority sign-off.",
+    spec_ref: "design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md §6.1",
+  ),
+  10 -> ExplainEntry(
+    id: 10,
+    code: "E_REPLAY_CHAIN_TAMPERED",
+    category: "replay",
+    severity: "error",
+    summary: "ZEDRLOG3 BLAKE3 Merkle replay chain verification failed at a historical event.",
+    rationale: "Cryptographic chaining guarantees replay evidence cannot be silently altered post-hoc.",
+    fix_plan: "Inspect the reported tampered_index, discard the corrupted log, and re-record from source.",
+    spec_ref: "design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md §6.6",
+  ),
+  11 -> ExplainEntry(
+    id: 11,
+    code: "E_HOSTILE_PROFILE_FAILURE",
+    category: "testing",
+    severity: "error",
+    summary: "Function passed happy-path stubs but failed under --hostile clock, RNG, or I/O profiles.",
+    rationale: "Non-universal code relying on monotonic clocks or non-zero RNG breaks in adversarial runs.",
+    fix_plan: "Handle zero/constant RNG outputs, non-monotonic clock deltas, and failing I/O explicitly.",
+    spec_ref: "design/06-tooling-and-architecture/01-tooling-and-ide.md §1.2",
+  ),
+  12 -> ExplainEntry(
+    id: 12,
+    code: "E_FAULT_BRANCH_UNHANDLED",
+    category: "testing",
+    severity: "error",
+    summary: "Exhaustive --fault-all multi-fault combination uncovered an unhandled failure path.",
+    rationale: "Compound failures across multiple port calls often expose untested error-recovery states.",
+    fix_plan: "Handle every #ioError/#timeout/#notFound combination explicitly and preserve invariants.",
+    spec_ref: "design/04-type-system-and-verification/03-checking-and-narrowing.md §2",
+  ),
+};
+
+/// Materializes rules `13..=16` of the catalog via exhaustive bounded matching.
+///
+/// ## Params
+/// - [id]: Entry ID in `13..=16`.
+///
+/// ## Returns
+/// Full [ExplainEntry] for [id].
+local entry_q4(id: int[13..=16]) -> ExplainEntry = match id {
+  13 -> ExplainEntry(
+    id: 13,
+    code: "E_UNHANDLED_FAILURE",
+    category: "types",
+    severity: "error",
+    summary: "Loose failure atom escapes a function whose return type does not include that atom.",
+    rationale: "Zed treats failure as typed data; silent error swallowing is forbidden.",
+    fix_plan: "Handle the atom with `else #atom -> fallback`, match on it, or widen the return union.",
+    spec_ref: "design/04-type-system-and-verification/03-checking-and-narrowing.md §2",
+  ),
+  14 -> ExplainEntry(
+    id: 14,
+    code: "E_NON_EXHAUSTIVE_MATCH",
+    category: "types",
+    severity: "error",
+    summary: "Match expression omits one or more statically reachable values or atoms.",
+    rationale: "Closed domains require exhaustive case coverage without runtime fallthrough traps.",
+    fix_plan: "Add arms covering the missing values/atoms or narrow the scrutinee domain beforehand.",
+    spec_ref: "design/04-type-system-and-verification/03-checking-and-narrowing.md §3",
+  ),
+  15 -> ExplainEntry(
+    id: 15,
+    code: "E_DOT_EXPOSED_UNBOUND_BLOCK",
+    category: "syntax",
+    severity: "error",
+    summary: "Form 2 dot-exposed block (`.x = e;`) appears outside a bindable value-consuming context.",
+    rationale: "Exposed block fields construct a structural record that must not be silently dropped.",
+    fix_plan: "Bind the block to a local (`r = { .x = 1; };`) or drop leading dots for local bindings.",
+    spec_ref: "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §2.1",
+  ),
+  16 -> ExplainEntry(
+    id: 16,
+    code: "E_DUPLICATE_NEXT_STATE_ASSIGN",
+    category: "generations",
+    severity: "error",
+    summary: "Loop state variable `x'` is assigned more than once along a single execution path.",
+    rationale: "Single-assignment generations forbid overwriting the next-step value within one iteration.",
+    fix_plan: "Compute the final next value in a local binding and write `x' = next_val;` once per path.",
+    spec_ref: "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §3",
+  ),
+};
+
+/// Dispatches rules `1..=8` cleanly into quarters `1..=4` and `5..=8`.
+///
+/// ## Params
+/// - [id]: Entry ID in `1..=8`.
+///
+/// ## Returns
+/// Matching [ExplainEntry].
+local entry_lo(id: int[1..=8]) -> ExplainEntry = if id <= 4 then entry_q1(id) else entry_q2(id);
+
+/// Dispatches rules `9..=16` cleanly into quarters `9..=12` and `13..=16`.
+///
+/// ## Params
+/// - [id]: Entry ID in `9..=16`.
+///
+/// ## Returns
+/// Matching [ExplainEntry].
+local entry_hi(id: int[9..=16]) -> ExplainEntry = if id <= 12 then entry_q3(id) else entry_q4(id);
+
+/// Retrieves the full [ExplainEntry] for a bounded 1-based catalog identifier `id: int[1..=16]`.
+///
+/// ## Params
+/// - [id]: Valid 1-based catalog identifier (`1..=16`).
+///
+/// ## Returns
+/// Corresponding [ExplainEntry].
+explain_entry_by_id(id: int[1..=16]) -> ExplainEntry = if id <= 8 then entry_lo(id) else entry_hi(id);
+
+/// Looks up [code] in `$O(1)` time with exact collision-proof byte verification.
+///
+/// ## Params
+/// - [code]: Diagnostic code string (e.g. `"E_CAPABILITY_DENIED"`).
+///
+/// ## Returns
+/// Matching [ExplainEntry], or `#notFound` when [code] is absent from the catalog.
+explain_lookup(code: Utf8String) -> ExplainEntry | #notFound {
+  id = explain_code_id_o1(code);
+  if id == 0 { #notFound } else {
+    entry = explain_entry_by_id(id);
+    if str_cmp(entry.code, code) == 0 then entry else #notFound
+  }
+}
+
+/// Renders the structured RFC-8259 JSON explanation for diagnostic [code].
+///
+/// Found entries contain `{found, code, category, severity, summary, rationale, fix_plan, spec_ref}`. Unknown
+/// codes fail closed with `{"found":false,"code":...,"error":"E_UNKNOWN_DIAG_CODE"}`.
+///
+/// ## Params
+/// - [code]: Diagnostic code string.
+///
+/// ## Returns
+/// Deterministic RFC-8259 JSON object string.
+explain_code_json(code: Utf8String) -> Utf8String = match explain_lookup(code) {
+  #notFound -> "{"
+    ++ json_field_bool("found", false)
+    ++ ","
+    ++ json_field_str("code", code)
+    ++ ","
+    ++ json_field_str("error", "E_UNKNOWN_DIAG_CODE")
+    ++ "}",
+  e -> "{"
+    ++ json_field_bool("found", true)
+    ++ ","
+    ++ json_field_str("code", e.code)
+    ++ ","
+    ++ json_field_str("category", e.category)
+    ++ ","
+    ++ json_field_str("severity", e.severity)
+    ++ ","
+    ++ json_field_str("summary", e.summary)
+    ++ ","
+    ++ json_field_str("rationale", e.rationale)
+    ++ ","
+    ++ json_field_str("fix_plan", e.fix_plan)
+    ++ ","
+    ++ json_field_str("spec_ref", e.spec_ref)
+    ++ "}",
+};
+
+/// Returns an RFC-8259 JSON array listing every registered diagnostic code in canonical ID order.
+///
+/// ## Returns
+/// JSON array of all 16 catalog code strings.
+explain_all_codes_json() -> Utf8String {
+  codes = loop i {
+    initial .out: [Utf8String] = [];
+    while i < 16;
+    id = i + 1;
+    e = explain_entry_by_id(if id >= 1 && id <= 16 then id else 1);
+    out' = out.push(e.code);
+  }.out;
+  json_str_array(codes)
+}

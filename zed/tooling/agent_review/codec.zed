@@ -1,0 +1,308 @@
+//! Shared pure-Zed RFC-8259 JSON encoding, bounded numeric/hex formatters, zero-allocation polynomial string
+//! hashing, and little-endian byte framing (`zed/tooling/agent_review/codec.zed`, `PortCaps = []`).
+
+/// Converts a bounded 4-bit nibble (`int[0..=15]`) into its lowercase ASCII hex digit.
+///
+/// ## Params
+/// - [n]: Nibble value in `0..=15`.
+///
+/// ## Returns
+/// Single-character lowercase hex string `"0"`..`"f"`.
+hex_nibble(n: int[0..=15]) -> Utf8String = "0123456789abcdef".char_at(n);
+
+/// Formats a bounded unsigned byte (`int[0..=255]`) as two lowercase hex digits.
+///
+/// ## Params
+/// - [b]: Byte value in `0..=255`.
+///
+/// ## Returns
+/// Two-character lowercase hexadecimal string.
+byte_hex(b: int[0..=255]) -> Utf8String = hex_nibble(shr(b, 4)) ++ hex_nibble(bitAnd(b, 15));
+
+/// Formats a bounded decimal digit (`int[0..=9]`) as an ASCII character.
+///
+/// ## Params
+/// - [d]: Digit value in `0..=9`.
+///
+/// ## Returns
+/// Single-character decimal digit `"0"`..`"9"`.
+dec_digit(d: int[0..=9]) -> Utf8String = from_codepoint(48 + d);
+
+/// Formats any signed integer [n] in canonical base-10 decimal notation without recursion.
+///
+/// ## Params
+/// - [n]: Signed integer value.
+///
+/// ## Returns
+/// Base-10 decimal string (e.g. `"-42"`, `"0"`, `"1024"`).
+int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else {
+  neg = n < 0;
+  mag = if neg then 0 - n else n;
+  digits = loop {
+    initial cur = mag;
+    initial .rev: [int] = [];
+    while cur > 0;
+    rev' = rev.push(cur mod 10);
+    cur' = cur div 10;
+  }.rev;
+  body = loop {
+    initial i = digits.len - 1;
+    initial .acc = "";
+    while i >= 0;
+    d = digits[i] else #outOfBounds -> 0;
+    ch = if d >= 0 && d <= 9 then dec_digit(d) else "0";
+    acc' = acc ++ ch;
+    i' = i - 1;
+  }.acc;
+  if neg then "-" ++ body else body
+};
+
+/// Formats a boolean value as an RFC-8259 JSON literal (`"true"` or `"false"`).
+///
+/// ## Params
+/// - [b]: Boolean value.
+///
+/// ## Returns
+/// `"true"` when [b] holds, otherwise `"false"`.
+bool_to_json(b: bool) -> Utf8String = if b then "true" else "false";
+
+/// Escapes one ASCII byte (`int[0..=127]`) for inclusion inside an RFC-8259 JSON string.
+///
+/// ## Params
+/// - [b]: ASCII byte in `0..=127`.
+///
+/// ## Returns
+/// Escaped JSON fragment for [b].
+local json_escape_ascii(b: int[0..=127]) -> Utf8String = if b == 34 { "\\\"" } else if b == 92 {
+  "\\\\"
+} else if b == 8 { "\\b" } else if b == 12 { "\\f" } else if b == 10 { "\\n" } else if b == 13 {
+  "\\r"
+} else if b == 9 { "\\t" } else if b < 32 || b == 127 { "\\u00" ++ byte_hex(b) } else { from_codepoint(b) };
+
+/// Scans [s] in `$O(|s|)$` time with zero heap allocations to check whether RFC-8259 escaping is needed.
+///
+/// ## Params
+/// - [s]: Candidate UTF-8 string.
+///
+/// ## Returns
+/// `true` iff [s] contains quotes, backslashes, or ASCII control bytes (`< 32` or `127`).
+local json_needs_escape(s: Utf8String) -> bool {
+  n = s.byte_len;
+  loop i {
+    initial .dirty = false;
+    while i < n && !dirty;
+    b = s.byte_at(i) else #outOfBounds -> 65;
+    if b is int[0..<32, 34, 92, 127] {
+      dirty' = true;
+    };
+  }.dirty
+}
+
+/// Encodes [s] as a valid RFC-8259 JSON string literal with fast-path zero-copy quoting.
+///
+/// ## Params
+/// - [s]: Raw UTF-8 text.
+///
+/// ## Returns
+/// Quoted and escaped RFC-8259 JSON string literal.
+json_str(s: Utf8String) -> Utf8String = if !json_needs_escape(s) { "\"" ++ s ++ "\"" } else {
+  clen = s.len;
+  inner = loop i {
+    initial .acc = "";
+    while i < clen;
+    ch = s.char_at(i) else #outOfBounds -> "";
+    piece = if ch.byte_len == 1 {
+      b = ch.byte_at(0) else #outOfBounds -> 32;
+      if b >= 0 && b <= 127 then json_escape_ascii(b) else ch
+    } else { ch };
+    acc' = acc ++ piece;
+  }.acc;
+  "\"" ++ inner ++ "\""
+};
+
+/// Formats one `"key":"value"` JSON object member.
+///
+/// ## Params
+/// - [key]: Field name.
+/// - [val]: String field value.
+///
+/// ## Returns
+/// Encoded JSON key-value pair.
+json_field_str(key: Utf8String, val: Utf8String) -> Utf8String = json_str(key) ++ ":" ++ json_str(val);
+
+/// Formats one `"key":123` JSON object member.
+///
+/// ## Params
+/// - [key]: Field name.
+/// - [val]: Integer field value.
+///
+/// ## Returns
+/// Encoded JSON key-value pair.
+json_field_int(key: Utf8String, val: int) -> Utf8String = json_str(key) ++ ":" ++ int_to_dec(val);
+
+/// Formats one `"key":true|false` JSON object member.
+///
+/// ## Params
+/// - [key]: Field name.
+/// - [val]: Boolean field value.
+///
+/// ## Returns
+/// Encoded JSON key-value pair.
+json_field_bool(key: Utf8String, val: bool) -> Utf8String = json_str(key) ++ ":" ++ bool_to_json(val);
+
+/// Formats one `"key":<raw>` JSON object member where [raw] is already valid JSON.
+///
+/// ## Params
+/// - [key]: Field name.
+/// - [raw]: Pre-encoded JSON value fragment.
+///
+/// ## Returns
+/// Encoded JSON key-value pair.
+json_field_raw(key: Utf8String, raw: Utf8String) -> Utf8String = json_str(key) ++ ":" ++ raw;
+
+/// Encodes an array of strings as an RFC-8259 JSON string array.
+///
+/// ## Params
+/// - [xs]: Array of strings.
+///
+/// ## Returns
+/// JSON array literal `[...]`.
+json_str_array(xs: [Utf8String]) -> Utf8String {
+  body = loop i {
+    initial .acc = "";
+    while i < xs.len;
+    item = json_str(xs[i] else #outOfBounds -> "");
+    acc' = if i == 0 then item else acc ++ "," ++ item;
+  }.acc;
+  "[" ++ body ++ "]"
+}
+
+/// Encodes an array of integers as an RFC-8259 JSON number array.
+///
+/// ## Params
+/// - [xs]: Array of signed integers.
+///
+/// ## Returns
+/// JSON array literal `[...]`.
+json_int_array(xs: [int]) -> Utf8String {
+  body = loop i {
+    initial .acc = "";
+    while i < xs.len;
+    item = int_to_dec(xs[i] else #outOfBounds -> 0);
+    acc' = if i == 0 then item else acc ++ "," ++ item;
+  }.acc;
+  "[" ++ body ++ "]"
+}
+
+/// Encodes an array of pre-formatted JSON elements as a JSON array literal.
+///
+/// ## Params
+/// - [xs]: Array of valid JSON fragments.
+///
+/// ## Returns
+/// JSON array literal `[...]`.
+json_raw_array(xs: [Utf8String]) -> Utf8String {
+  body = loop i {
+    initial .acc = "";
+    while i < xs.len;
+    item = xs[i] else #outOfBounds -> "null";
+    acc' = if i == 0 then item else acc ++ "," ++ item;
+  }.acc;
+  "[" ++ body ++ "]"
+}
+
+/// Encodes an array of pre-formatted `"key":value` JSON members as an RFC-8259 JSON object literal.
+///
+/// ## Params
+/// - [fields]: Array of encoded `"key":value` JSON members.
+///
+/// ## Returns
+/// JSON object literal `{...}`.
+json_obj(fields: [Utf8String]) -> Utf8String {
+  body = loop i {
+    initial .acc = "";
+    while i < fields.len;
+    item = fields[i] else #outOfBounds -> "";
+    acc' = if i == 0 then item else acc ++ "," ++ item;
+  }.acc;
+  "{" ++ body ++ "}"
+}
+
+/// Tail-recursive zero-allocation step for [poly_str_hash], lowered by Cranelift TCO to a register loop.
+///
+/// ## Params
+/// - [s]: Input UTF-8 string.
+/// - [rem]: Remaining byte count (`>= 0`, structurally descending).
+/// - [i]: Current zero-based byte index (`>= 0`).
+/// - [h]: Current 31-bit polynomial hash accumulator.
+///
+/// ## Returns
+/// Final hash in `0..=2147483646`.
+local poly_str_hash_step(
+  s: Utf8String,
+  rem: int[0..],
+  i: int[0..],
+  h: int[0..=2147483646],
+) -> int[0..=2147483646] = if rem == 0 { h } else {
+  b = s.byte_at(i) else #outOfBounds -> 0;
+  poly_str_hash_step(s, rem - 1, i + 1, (h * 131 + b) mod 2147483647)
+};
+
+/// Computes a deterministic 31-bit Mersenne-prime polynomial hash of [s] with zero heap allocations.
+///
+/// Uses base `131` modulo `2^31 - 1` (`2147483647`) via tail-call-eliminated structural descent so zero heap
+/// allocations occur on the lookup path.
+///
+/// ## Params
+/// - [s]: Input UTF-8 string.
+///
+/// ## Returns
+/// Deterministic hash in `0..=2147483646`.
+poly_str_hash(s: Utf8String) -> int[0..=2147483646] {
+  n = s.byte_len;
+  rem: int[0..] = if n < 0 then 0 else n;
+  poly_str_hash_step(s, rem, 0, 0)
+}
+
+/// Converts a UTF-8 string into an array of its raw byte values (`0..=255`).
+///
+/// ## Params
+/// - [s]: Input UTF-8 string.
+///
+/// ## Returns
+/// Byte array of length `s.byte_len`.
+str_to_byte_ints(s: Utf8String) -> [int] {
+  n = s.byte_len;
+  for i in 0..<n { s.byte_at(i) else #outOfBounds -> 0 }
+}
+
+/// Appends a 32-bit little-endian integer [v] onto byte array [buf] in `$O(1)$` amortized time.
+///
+/// ## Params
+/// - [buf]: Owned output byte buffer.
+/// - [v]: Integer whose low 32 bits are serialized in little-endian order.
+///
+/// ## Returns
+/// Extended byte array with 4 appended bytes.
+push_u32_le(buf: [int], v: int) -> [int] {
+  u = bitAnd(v, 0xFFFF_FFFF);
+  b0 = bitAnd(u, 0xFF);
+  b1 = bitAnd(shr(u, 8), 0xFF);
+  b2 = bitAnd(shr(u, 16), 0xFF);
+  b3 = bitAnd(shr(u, 24), 0xFF);
+  buf.push(b0).push(b1).push(b2).push(b3)
+}
+
+/// Appends a 64-bit little-endian integer [v] onto byte array [buf] in `$O(1)$` amortized time.
+///
+/// ## Params
+/// - [buf]: Owned output byte buffer.
+/// - [v]: Integer whose low 64 bits are serialized in little-endian order.
+///
+/// ## Returns
+/// Extended byte array with 8 appended bytes.
+push_u64_le(buf: [int], v: int) -> [int] {
+  lo = bitAnd(v, 0xFFFF_FFFF);
+  hi = bitAnd(shr(v, 32), 0xFFFF_FFFF);
+  push_u32_le(push_u32_le(buf, lo), hi)
+}

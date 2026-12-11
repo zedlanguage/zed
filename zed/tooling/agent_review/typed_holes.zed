@@ -1,0 +1,377 @@
+//! Typed `?hole` goal extractor and fail-closed `build`/`cert` rejection gate
+//! (`zed/tooling/agent_review/typed_holes.zed`, `PortCaps = []`).
+//!
+//! Collects every typed `?hole` goal in canonical source order (`$O(H \log H)$`), emitting exact
+//! `{hole_id, span, expected_type, refined_interval, in_scope_bindings, allowed_effects}` JSON objects and
+//! failing closed with `E_HOLE_REMAINING` whenever any hole reaches `build` or `cert`.
+
+import codec.{
+  json_field_bool,
+  json_field_int,
+  json_field_raw,
+  json_field_str,
+  json_raw_array,
+  json_str_array,
+};
+
+import sort_util.{canonical_str_set, str_cmp};
+
+/// One in-scope local or parameter binding visible at a typed `?hole` site.
+///
+/// ## Fields
+/// - [name]: Bound variable identifier.
+/// - [ty]: Narrowed static type visible at the hole site.
+struct ScopeBinding { name: Utf8String, ty: Utf8String }
+
+/// Complete compiler-extracted typing goal for one `?hole` occurrence.
+///
+/// ## Fields
+/// - [hole_id]: Stable hole identifier (e.g. `"hole_0"`, `"?compute_step"`).
+/// - [file]: Source file path containing the hole.
+/// - [start_byte]: Inclusive UTF-8 start byte offset.
+/// - [end_byte]: Exclusive UTF-8 end byte offset.
+/// - [expected_type]: Expected static type demanded by the enclosing context.
+/// - [refined_interval]: Narrowed domain or interval constraint (e.g. `"int[0..=255]"`).
+/// - [in_scope_bindings]: Visible lexical bindings with their narrowed types.
+/// - [allowed_effects]: Effects permitted by the enclosing function's effect mask.
+struct HoleGoal {
+  hole_id: Utf8String,
+  file: Utf8String,
+  start_byte: int[0..],
+  end_byte: int[0..],
+  expected_type: Utf8String,
+  refined_interval: Utf8String,
+  in_scope_bindings: [ScopeBinding],
+  allowed_effects: [Utf8String],
+}
+
+/// Fail-closed gate verdict returned by [reject_holes_for_build].
+///
+/// ## Fields
+/// - [allowed]: `true` iff zero holes exist and the build/cert mode may proceed.
+/// - [error_code]: `"E_HOLE_REMAINING"` when blocked, otherwise `""`.
+/// - [hole_count]: Total number of remaining holes encountered.
+/// - [blocking_ids]: Canonically sorted list of blocking `?hole` identifiers.
+/// - [json]: Deterministic RFC-8259 JSON verdict payload.
+struct BuildGateVerdict {
+  allowed: bool,
+  error_code: Utf8String,
+  hole_count: int[0..],
+  blocking_ids: [Utf8String],
+  json: Utf8String,
+}
+
+/// Compares two [HoleGoal] entries canonically by `(file, start_byte, end_byte, hole_id)`.
+///
+/// ## Params
+/// - [a]: First hole goal.
+/// - [b]: Second hole goal.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local hole_cmp(a: HoleGoal, b: HoleGoal) -> int[-1..=1] {
+  fc = str_cmp(a.file, b.file);
+  if fc != 0 { fc } else if a.start_byte < b.start_byte { -1 } else if a.start_byte > b.start_byte {
+    1
+  } else if a.end_byte < b.end_byte { -1 } else if a.end_byte > b.end_byte { 1 } else {
+    str_cmp(a.hole_id, b.hole_id)
+  }
+}
+
+/// Merges two sorted runs `src[lo..mid]` and `src[mid..hi]` of [HoleGoal] entries.
+///
+/// ## Params
+/// - [src]: Source hole array.
+/// - [lo]: Left run start index.
+/// - [mid]: Split index.
+/// - [hi]: Right run end index.
+///
+/// ## Returns
+/// Merged sorted hole slice.
+local merge_hole_run(src: [HoleGoal], lo: int, mid: int, hi: int) -> [HoleGoal] = loop {
+  initial l = lo;
+  initial r = mid;
+  initial .out: [HoleGoal] = [];
+  while l < mid || r < hi;
+  if l < mid && r < hi {
+    match src[l] {
+      #outOfBounds -> {
+        l' = mid;
+      },
+      gl -> {
+        match src[r] {
+          #outOfBounds -> {
+            r' = hi;
+          },
+          gr -> {
+            if hole_cmp(gl, gr) <= 0 {
+              out' = out.push(gl);
+              l' = l + 1;
+            } else {
+              out' = out.push(gr);
+              r' = r + 1;
+            };
+          },
+        };
+      },
+    };
+  } else if l < mid {
+    match src[l] {
+      #outOfBounds -> {
+        l' = mid;
+      },
+      gl -> {
+        out' = out.push(gl);
+        l' = l + 1;
+      },
+    };
+  } else {
+    match src[r] {
+      #outOfBounds -> {
+        r' = hi;
+      },
+      gr -> {
+        out' = out.push(gr);
+        r' = r + 1;
+      },
+    };
+  };
+}.out;
+
+/// Sorts [holes] into canonical source-location order in `$O(H \log H)$` worst-case time.
+///
+/// ## Params
+/// - [holes]: Unsorted array of [HoleGoal] entries.
+///
+/// ## Returns
+/// Canonically sorted array of [HoleGoal] entries.
+sort_hole_goals(holes: [HoleGoal]) -> [HoleGoal] {
+  n = holes.len;
+  if n <= 1 { holes } else {
+    loop {
+      initial width = 1;
+      initial .cur = holes;
+      while width < n;
+      next_arr = loop {
+        initial pos = 0;
+        initial .built: [HoleGoal] = [];
+        while pos < n;
+        mid_raw = pos + width;
+        mid = if mid_raw < n then mid_raw else n;
+        hi_raw = pos + width * 2;
+        hi = if hi_raw < n then hi_raw else n;
+        built' = built.concat(merge_hole_run(cur, pos, mid, hi));
+        pos' = hi;
+      }.built;
+      cur' = next_arr;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Merges two sorted runs `src[lo..mid]` and `src[mid..hi]` of [ScopeBinding] by variable name.
+///
+/// ## Params
+/// - [src]: Source binding array.
+/// - [lo]: Left run start index.
+/// - [mid]: Split index.
+/// - [hi]: Right run end index.
+///
+/// ## Returns
+/// Merged sorted binding slice.
+local merge_bind_run(src: [ScopeBinding], lo: int, mid: int, hi: int) -> [ScopeBinding] = loop {
+  initial l = lo;
+  initial r = mid;
+  initial .out: [ScopeBinding] = [];
+  while l < mid || r < hi;
+  if l < mid && r < hi {
+    match src[l] {
+      #outOfBounds -> {
+        l' = mid;
+      },
+      bl -> {
+        match src[r] {
+          #outOfBounds -> {
+            r' = hi;
+          },
+          br -> {
+            if str_cmp(bl.name, br.name) <= 0 {
+              out' = out.push(bl);
+              l' = l + 1;
+            } else {
+              out' = out.push(br);
+              r' = r + 1;
+            };
+          },
+        };
+      },
+    };
+  } else if l < mid {
+    match src[l] {
+      #outOfBounds -> {
+        l' = mid;
+      },
+      bl -> {
+        out' = out.push(bl);
+        l' = l + 1;
+      },
+    };
+  } else {
+    match src[r] {
+      #outOfBounds -> {
+        r' = hi;
+      },
+      br -> {
+        out' = out.push(br);
+        r' = r + 1;
+      },
+    };
+  };
+}.out;
+
+/// Sorts [bindings] by variable name in `$O(B \log B)$` worst-case time.
+///
+/// ## Params
+/// - [bindings]: Unsorted in-scope binding list.
+///
+/// ## Returns
+/// Canonically sorted [ScopeBinding] array.
+local sort_bindings(bindings: [ScopeBinding]) -> [ScopeBinding] {
+  n = bindings.len;
+  if n <= 1 { bindings } else {
+    loop {
+      initial width = 1;
+      initial .cur = bindings;
+      while width < n;
+      next_arr = loop {
+        initial pos = 0;
+        initial .built: [ScopeBinding] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + width * 2 < n then pos + width * 2 else n;
+        built' = built.concat(merge_bind_run(cur, pos, mid, hi));
+        pos' = hi;
+      }.built;
+      cur' = next_arr;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Renders one [HoleGoal] as an RFC-8259 JSON object containing all required goal fields.
+///
+/// ## Params
+/// - [g]: Single [HoleGoal].
+///
+/// ## Returns
+/// JSON object with `{hole_id, span, expected_type, refined_interval, in_scope_bindings, allowed_effects}`.
+local render_hole_goal_json(g: HoleGoal) -> Utf8String {
+  span_js = "{"
+    ++ json_field_str("file", g.file)
+    ++ ","
+    ++ json_field_int("start", g.start_byte)
+    ++ ","
+    ++ json_field_int("end", g.end_byte)
+    ++ "}";
+  sorted_b = sort_bindings(g.in_scope_bindings);
+  bind_js = loop i {
+    initial .out: [Utf8String] = [];
+    while i < sorted_b.len;
+    match sorted_b[i] {
+      #outOfBounds -> {
+        break;
+      },
+      b -> {
+        out' = out.push("{" ++ json_field_str("name", b.name) ++ "," ++ json_field_str("type", b.ty) ++ "}");
+      },
+    };
+  }.out;
+  eff_js = json_str_array(canonical_str_set(g.allowed_effects));
+  "{"
+    ++ json_field_str("hole_id", g.hole_id)
+    ++ ","
+    ++ json_field_raw("span", span_js)
+    ++ ","
+    ++ json_field_str("expected_type", g.expected_type)
+    ++ ","
+    ++ json_field_str("refined_interval", g.refined_interval)
+    ++ ","
+    ++ json_field_raw("in_scope_bindings", json_raw_array(bind_js))
+    ++ ","
+    ++ json_field_raw("allowed_effects", eff_js)
+    ++ "}"
+}
+
+/// Collects all typed `?hole` goals in canonical order and emits RFC-8259 JSON (`zed.holes.v1`).
+///
+/// ## Params
+/// - [holes]: Extracted `?hole` goals across one or more units.
+///
+/// ## Returns
+/// Deterministic RFC-8259 JSON document listing every `?hole` goal.
+collect_hole_goals_json(holes: [HoleGoal]) -> Utf8String {
+  ordered = sort_hole_goals(holes);
+  items = loop i {
+    initial .out: [Utf8String] = [];
+    while i < ordered.len;
+    match ordered[i] {
+      #outOfBounds -> {
+        break;
+      },
+      g -> {
+        out' = out.push(render_hole_goal_json(g));
+      },
+    };
+  }.out;
+  "{"
+    ++ json_field_str("schema", "zed.holes.v1")
+    ++ ","
+    ++ json_field_int("hole_count", ordered.len)
+    ++ ","
+    ++ json_field_raw("holes", json_raw_array(items))
+    ++ "}"
+}
+
+/// Fail-closed gate refusing any remaining `?hole` during `build` or `cert` artifact emission.
+///
+/// Returns `allowed: true` strictly when [holes] is empty; any non-empty [holes] list fails closed with
+/// `error_code: "E_HOLE_REMAINING"` and the canonical list of blocking hole identifiers.
+///
+/// ## Params
+/// - [holes]: Remaining typed `?hole` goals in the compilation unit.
+/// - [mode]: Target pipeline mode (`"build"` or `"cert"`).
+///
+/// ## Returns
+/// Fail-closed [BuildGateVerdict] with structured JSON payload.
+reject_holes_for_build(holes: [HoleGoal], mode: Utf8String) -> BuildGateVerdict {
+  ordered = sort_hole_goals(holes);
+  ids = loop i {
+    initial .out: [Utf8String] = [];
+    while i < ordered.len;
+    match ordered[i] {
+      #outOfBounds -> {
+        break;
+      },
+      g -> {
+        out' = out.push(g.hole_id);
+      },
+    };
+  }.out;
+  count: int[0..] = ordered.len;
+  ok = count == 0;
+  code = if ok then "" else "E_HOLE_REMAINING";
+  js = "{"
+    ++ json_field_str("schema", "zed.holes.gate.v1")
+    ++ ","
+    ++ json_field_str("mode", mode)
+    ++ ","
+    ++ json_field_bool("allowed", ok)
+    ++ ","
+    ++ json_field_str("error_code", code)
+    ++ ","
+    ++ json_field_int("hole_count", count)
+    ++ ","
+    ++ json_field_raw("blocking_ids", json_str_array(ids))
+    ++ "}";
+  BuildGateVerdict(allowed: ok, error_code: code, hole_count: count, blocking_ids: ids, json: js)
+}

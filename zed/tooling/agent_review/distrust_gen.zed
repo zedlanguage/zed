@@ -1,0 +1,108 @@
+//! Helper builders for `--distrust` adversarial boundary-input JSON generation
+//! (`zed/tooling/agent_review/distrust_gen.zed`, `PortCaps = []`).
+
+import codec.{int_to_dec, json_field_raw, json_field_str, json_int_array, json_str_array};
+
+import sort_util.{canonical_str_set};
+
+/// Renders adversarial `--distrust` boundary probes for a single parameter domain descriptor.
+///
+/// `domain_kind`: `0 = int`, `1 = float`, `2 = slice`, `3 = union`.
+///
+/// ## Params
+/// - [name]: Parameter name.
+/// - [domain_kind]: Bounded parameter family (`0..=3`).
+/// - [lo]: Inclusive lower integer bound.
+/// - [hi]: Inclusive upper integer bound.
+/// - [max_len]: Maximum slice length (`>= 0`).
+/// - [union_variants]: Declared union variant labels or atoms.
+///
+/// ## Returns
+/// RFC-8259 JSON object describing generated boundary probes for this parameter.
+render_distrust_param_fields(
+  name: Utf8String,
+  domain_kind: int[0..=3],
+  lo: int,
+  hi: int,
+  max_len: int[0..],
+  union_variants: [Utf8String],
+) -> Utf8String = match domain_kind {
+  0 -> {
+    lo_b = if lo <= hi then lo else hi;
+    hi_b = if lo <= hi then hi else lo;
+    mid = lo_b + (hi_b - lo_b) div 2;
+    in_dom = [
+      lo_b,
+      if lo_b < hi_b then lo_b + 1 else lo_b,
+      mid,
+      if hi_b > lo_b then hi_b - 1 else hi_b,
+      hi_b,
+    ];
+    edges = [lo_b - 1, hi_b + 1, 0, -1, 1];
+    "{"
+      ++ json_field_str("name", name)
+      ++ ","
+      ++ json_field_str("kind", "int")
+      ++ ","
+      ++ json_field_raw("in_domain", json_int_array(in_dom))
+      ++ ","
+      ++ json_field_raw("boundary_probes", json_int_array(edges))
+      ++ "}"
+  },
+  1 -> {
+    floats = [
+      "0.0",
+      "-0.0",
+      "1.0",
+      "-1.0",
+      "min_subnormal",
+      "-min_subnormal",
+      "max_finite",
+      "-max_finite",
+      "inf",
+      "-inf",
+      "NaN",
+    ];
+    "{"
+      ++ json_field_str("name", name)
+      ++ ","
+      ++ json_field_str("kind", "float")
+      ++ ","
+      ++ json_field_raw("boundary_probes", json_str_array(floats))
+      ++ "}"
+  },
+  2 -> {
+    lens = [
+      0,
+      if max_len >= 1 then 1 else 0,
+      if max_len >= 2 then 2 else max_len,
+      if max_len > 0 then max_len - 1 else 0,
+      max_len,
+    ];
+    samples = [
+      "[]",
+      "[" ++ int_to_dec(lo) ++ "]",
+      "[" ++ int_to_dec(hi) ++ "]",
+      "[" ++ int_to_dec(lo) ++ "," ++ int_to_dec(hi) ++ "]",
+    ];
+    "{"
+      ++ json_field_str("name", name)
+      ++ ","
+      ++ json_field_str("kind", "slice")
+      ++ ","
+      ++ json_field_raw("lengths", json_int_array(lens))
+      ++ ","
+      ++ json_field_raw("boundary_probes", json_str_array(samples))
+      ++ "}"
+  },
+  3 -> {
+    base = union_variants.concat(["#outOfBounds", "#divByZero", "#notFound", "#empty"]);
+    "{"
+      ++ json_field_str("name", name)
+      ++ ","
+      ++ json_field_str("kind", "union")
+      ++ ","
+      ++ json_field_raw("boundary_probes", json_str_array(canonical_str_set(base)))
+      ++ "}"
+  },
+};

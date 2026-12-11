@@ -1,0 +1,125 @@
+//! Interval-union tightening helpers for `@ensure`/`@invariant` precondition vacuity probing
+//! (`zed/tooling/agent_review/interval_probe.zed`, `PortCaps = []`).
+
+/// Inclusive integer domain range `[lo, hi]` (`lo <= hi` is non-empty).
+///
+/// ## Fields
+/// - [lo]: Inclusive lower endpoint.
+/// - [hi]: Inclusive upper endpoint.
+struct DomainRange { lo: int, hi: int }
+
+/// Atomic integer inequality constraint in a conjunctive precondition.
+///
+/// `op`: `0 = >=`, `1 = >`, `2 = <=`, `3 = <`, `4 = ==`, `5 = !=`.
+///
+/// ## Fields
+/// - [var_id]: Zero-based variable index (`0..<num_vars`).
+/// - [op]: Relational operator tag in `0..=5`.
+/// - [bound]: Constant integer bound.
+struct IntervalAtom { var_id: int[0..], op: int[0..=5], bound: int }
+
+/// Returns the wide default integer domain `[-9007199254740991, 9007199254740991]`.
+///
+/// ## Returns
+/// Singleton wide [DomainRange] array.
+default_int_domain() -> [DomainRange] = [DomainRange(lo: -9007199254740991, hi: 9007199254740991)];
+
+/// Intersects disjoint interval union [ranges] with `[q_lo, q_hi]`.
+///
+/// ## Params
+/// - [ranges]: Existing non-empty disjoint ranges.
+/// - [q_lo]: Lower clip bound.
+/// - [q_hi]: Upper clip bound.
+///
+/// ## Returns
+/// Filtered non-empty intersected ranges.
+intersect_ranges(ranges: [DomainRange], q_lo: int, q_hi: int) -> [DomainRange] = loop i {
+  initial .out: [DomainRange] = [];
+  while i < ranges.len;
+  match ranges[i] {
+    #outOfBounds -> {
+      break;
+    },
+    r -> {
+      nlo = if r.lo > q_lo then r.lo else q_lo;
+      nhi = if r.hi < q_hi then r.hi else q_hi;
+      if nlo <= nhi {
+        out' = out.push(DomainRange(lo: nlo, hi: nhi));
+      };
+    },
+  };
+}.out;
+
+/// Removes point [val] (`!= val`) from [ranges], splitting containing intervals cleanly.
+///
+/// ## Params
+/// - [ranges]: Existing disjoint ranges.
+/// - [val]: Excluded point.
+///
+/// ## Returns
+/// Updated range union excluding [val].
+exclude_point(ranges: [DomainRange], val: int) -> [DomainRange] = loop i {
+  initial .out: [DomainRange] = [];
+  while i < ranges.len;
+  match ranges[i] {
+    #outOfBounds -> {
+      break;
+    },
+    r -> {
+      if val < r.lo || val > r.hi {
+        out' = out.push(r);
+      } else if r.lo <= val - 1 && val + 1 <= r.hi {
+        out' = out.push(DomainRange(lo: r.lo, hi: val - 1)).push(DomainRange(lo: val + 1, hi: r.hi));
+      } else if r.lo <= val - 1 {
+        out' = out.push(DomainRange(lo: r.lo, hi: val - 1));
+      } else if val + 1 <= r.hi {
+        out' = out.push(DomainRange(lo: val + 1, hi: r.hi));
+      };
+    },
+  };
+}.out;
+
+/// Applies a single [IntervalAtom] constraint to [ranges].
+///
+/// ## Params
+/// - [ranges]: Current feasible range union.
+/// - [atom]: Atomic constraint (`>=`, `>`, `<=`, `<`, `==`, `!=`).
+///
+/// ## Returns
+/// Tightened feasible range union.
+apply_interval_atom(ranges: [DomainRange], atom: IntervalAtom) -> [DomainRange] {
+  min_b = -9007199254740991;
+  max_b = 9007199254740991;
+  match atom.op {
+    0 -> intersect_ranges(ranges, atom.bound, max_b),
+    1 -> intersect_ranges(ranges, atom.bound + 1, max_b),
+    2 -> intersect_ranges(ranges, min_b, atom.bound),
+    3 -> intersect_ranges(ranges, min_b, atom.bound - 1),
+    4 -> intersect_ranges(ranges, atom.bound, atom.bound),
+    5 -> exclude_point(ranges, atom.bound),
+  }
+}
+
+/// Filters valid non-empty ranges from [ds], falling back to [default_int_domain] when empty.
+///
+/// ## Params
+/// - [ds]: Optional initial range list.
+///
+/// ## Returns
+/// Non-empty initial domain list (or empty if all supplied intervals were inverted).
+normalize_var_domain(ds: [DomainRange]) -> [DomainRange] = if ds.len == 0 { default_int_domain() } else {
+  loop j {
+    initial .ok_d: [DomainRange] = [];
+    while j < ds.len;
+    match ds[j] {
+      #outOfBounds -> {
+        break;
+      },
+      r -> {
+        if r.lo <= r.hi {
+          ok_d' = ok_d.push(r);
+        };
+      },
+    };
+  }.ok_d
+};

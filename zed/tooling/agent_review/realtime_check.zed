@@ -1,0 +1,395 @@
+//! Unified `@realtime` / `@bounded` static call-graph verifier
+//! (`zed/tooling/agent_review/realtime_check.zed`, `PortCaps = []`).
+//!
+//! Runs a strictly iterative `$O(V + E)` three-color DFS and bottom-up postorder instruction tally over the
+//! call graph reachable from `entry_id`, enforcing:
+//! 1. Zero un-preallocated heap allocations (requires `@preallocated` when allocating).
+//! 2. Zero unbounded recursion (cycles require structural termination or `@fuel(n)`).
+//! 3. Zero blocking or external I/O on real-time paths.
+//! 4. Optional static instruction-count ceiling (`max_insns > 0`) with exact tally reporting.
+
+import codec.{int_to_dec, json_field_bool, json_field_int, json_field_raw, json_field_str, json_raw_array};
+
+import sort_util.{set_int};
+
+/// One function node inside a call graph verified under `@realtime` / `@bounded`.
+///
+/// ## Fields
+/// - [id]: Zero-based dense function index matching its position in the node array.
+/// - [name]: Qualified function name.
+/// - [is_realtime]: `true` when explicitly annotated `@realtime` or `@bounded`.
+/// - [is_preallocated]: `true` when buffers are statically `@preallocated`.
+/// - [allocates_heap]: `true` when lowered ZIR contains dynamic heap allocation.
+/// - [has_blocking_io]: `true` when the function can block on OS/network/lock I/O.
+/// - [has_external_io]: `true` when the function performs external port I/O.
+/// - [has_structural_termination]: `true` when recursion is structurally proved terminating.
+/// - [fuel_bound]: Static `@fuel(n)` bound (`0` means no fuel bound declared).
+/// - [own_insns]: Lowered static instruction count of this function's own body (`>= 0`).
+/// - [callees]: Zero-based indices of direct callee functions.
+struct RtFnNode {
+  id: int[0..],
+  name: Utf8String,
+  is_realtime: bool,
+  is_preallocated: bool,
+  allocates_heap: bool,
+  has_blocking_io: bool,
+  has_external_io: bool,
+  has_structural_termination: bool,
+  fuel_bound: int[0..],
+  own_insns: int[0..],
+  callees: [int],
+}
+
+/// One real-time profile violation detected during call-graph analysis.
+///
+/// ## Fields
+/// - [code]: Always `"E_REALTIME_VIOLATION"`.
+/// - [fn_id]: Offending function index.
+/// - [fn_name]: Offending function name.
+/// - [reason]: Canonical machine-readable violation reason.
+struct RtViolation { code: Utf8String, fn_id: int[0..], fn_name: Utf8String, reason: Utf8String }
+
+/// Complete `@realtime` / `@bounded` verification report returned by [check_realtime_graph].
+///
+/// ## Fields
+/// - [ok]: `true` iff zero violations occurred and instruction count stayed within `max_insns`.
+/// - [entry_id]: Verified entry function index.
+/// - [reachable_count]: Total reachable functions audited.
+/// - [total_insns]: Exact cumulative static worst-case instruction tally from [entry_id].
+/// - [max_insns]: Configured ceiling (`0` disables the instruction-count cap).
+/// - [exceeded_insn_budget]: `true` iff `max_insns > 0 && total_insns > max_insns`.
+/// - [violations]: Deterministically ordered list of all detected `E_REALTIME_VIOLATION` items.
+/// - [json]: Canonical RFC-8259 JSON report.
+struct RtCheckReport {
+  ok: bool,
+  entry_id: int[0..],
+  reachable_count: int[0..],
+  total_insns: int[0..],
+  max_insns: int[0..],
+  exceeded_insn_budget: bool,
+  violations: [RtViolation],
+  json: Utf8String,
+}
+
+/// Renders one [RtViolation] as an RFC-8259 JSON object.
+///
+/// ## Params
+/// - [v]: Violation record.
+///
+/// ## Returns
+/// Serialized JSON object string.
+local render_rt_violation_json(v: RtViolation) -> Utf8String = "{"
+  ++ json_field_str("code", v.code)
+  ++ ","
+  ++ json_field_int("fn_id", v.fn_id)
+  ++ ","
+  ++ json_field_str("fn_name", v.fn_name)
+  ++ ","
+  ++ json_field_str("reason", v.reason)
+  ++ "}";
+
+/// Collects per-node static violations (`allocates_heap`, `has_blocking_io`, `has_external_io`) for [f].
+///
+/// ## Params
+/// - [f]: Reachable function node.
+///
+/// ## Returns
+/// Zero or more [RtViolation] entries for [f].
+local check_node_profile(f: RtFnNode) -> [RtViolation] {
+  v1: [RtViolation] = if f.allocates_heap && !f.is_preallocated {
+    [
+      RtViolation(
+        code: "E_REALTIME_VIOLATION",
+        fn_id: f.id,
+        fn_name: f.name,
+        reason: "heap_allocation_requires_preallocated",
+      ),
+    ]
+  } else { [] };
+  v2: [RtViolation] = if f.has_blocking_io {
+    v1.push(
+      RtViolation(
+        code: "E_REALTIME_VIOLATION",
+        fn_id: f.id,
+        fn_name: f.name,
+        reason: "blocking_io_forbidden",
+      ),
+    )
+  } else { v1 };
+  if f.has_external_io {
+    v2.push(
+      RtViolation(
+        code: "E_REALTIME_VIOLATION",
+        fn_id: f.id,
+        fn_name: f.name,
+        reason: "external_io_forbidden",
+      ),
+    )
+  } else { v2 }
+}
+
+/// Builds a fail-closed [RtCheckReport] when `entry_id` is out of range.
+///
+/// ## Params
+/// - [cap]: Non-negative instruction budget.
+///
+/// ## Returns
+/// Rejected [RtCheckReport] flagging `"invalid_entry_id"`.
+local invalid_entry_report(cap: int[0..]) -> RtCheckReport {
+  v = RtViolation(code: "E_REALTIME_VIOLATION", fn_id: 0, fn_name: "<invalid>", reason: "invalid_entry_id");
+  js = "{"
+    ++ json_field_str("schema", "zed.realtime.v1")
+    ++ ","
+    ++ json_field_bool("ok", false)
+    ++ ","
+    ++ json_field_int("entry_id", 0)
+    ++ ","
+    ++ json_field_int("reachable_count", 0)
+    ++ ","
+    ++ json_field_int("total_insns", 0)
+    ++ ","
+    ++ json_field_int("max_insns", cap)
+    ++ ","
+    ++ json_field_bool("exceeded_insn_budget", false)
+    ++ ","
+    ++ json_field_int("violation_count", 1)
+    ++ ","
+    ++ json_field_raw("violations", json_raw_array([render_rt_violation_json(v)]))
+    ++ "}";
+  RtCheckReport(
+    ok: false,
+    entry_id: 0,
+    reachable_count: 0,
+    total_insns: 0,
+    max_insns: cap,
+    exceeded_insn_budget: false,
+    violations: [v],
+    json: js,
+  )
+}
+
+/// Pops the last element from an integer stack in `$O(1)` time.
+///
+/// ## Params
+/// - [xs]: Owned integer stack.
+///
+/// ## Returns
+/// Stack with its top element removed, or `[]` when empty.
+local pop_int_stack(xs: [int]) -> [int] = match xs.pop() { #empty -> [], (rest, _top) -> rest };
+
+/// Records an unbounded-recursion violation when back-edge source [fn_u] lacks termination proof.
+///
+/// ## Params
+/// - [fn_u]: Back-edge caller function node.
+/// - [violations]: Existing violation list.
+///
+/// ## Returns
+/// Updated violation list.
+local check_cycle_violation(
+  fn_u: RtFnNode,
+  violations: [RtViolation],
+) -> [RtViolation] = if fn_u.has_structural_termination || fn_u.fuel_bound > 0 { violations } else {
+  violations.push(
+    RtViolation(
+      code: "E_REALTIME_VIOLATION",
+      fn_id: fn_u.id,
+      fn_name: fn_u.name,
+      reason: "unbounded_recursion",
+    ),
+  )
+};
+
+/// Computes the iterative `$O(V + E)` DFS traversal, cycle check, and postorder list from [entry_id].
+///
+/// ## Params
+/// - [nodes]: Full call-graph node arena.
+/// - [entry_id]: Valid entry index in `0..<nodes.len`.
+///
+/// ## Returns
+/// Form 2 record exposing `.postorder`, `.in_cycle`, and `.violations`.
+local dfs_realtime_pass(nodes: [RtFnNode], entry_id: int[0..]) {
+  n = nodes.len;
+  init_color = set_int(for _i in 0..<n { 0 }, entry_id, 1);
+  init_cyc = for _i in 0..<n { 0 };
+  dfs = loop {
+    initial color = init_color;
+    initial stk_u: [int] = [entry_id];
+    initial stk_e: [int] = [0];
+    initial .postorder: [int] = [];
+    initial .in_cycle = init_cyc;
+    initial .violations: [RtViolation] = [];
+    while stk_u.len > 0;
+    top = stk_u.len - 1;
+    u = stk_u[top] else #outOfBounds -> 0;
+    ei = stk_e[top] else #outOfBounds -> 0;
+    match nodes[u] {
+      #outOfBounds -> {
+        stk_u' = pop_int_stack(stk_u);
+        stk_e' = pop_int_stack(stk_e);
+      },
+      fn_u -> {
+        if ei < fn_u.callees.len {
+          stk_e_next = set_int(stk_e, top, ei + 1);
+          dst = fn_u.callees[ei] else #outOfBounds -> -1;
+          if dst >= 0 && dst < n {
+            c = color[dst] else #outOfBounds -> 2;
+            if c == 0 {
+              color' = set_int(color, dst, 1);
+              stk_u' = stk_u.push(dst);
+              stk_e' = stk_e_next.push(0);
+            } else if c == 1 {
+              in_cycle' = set_int(in_cycle, u, 1);
+              violations' = check_cycle_violation(fn_u, violations);
+              stk_e' = stk_e_next;
+            } else {
+              stk_e' = stk_e_next;
+            };
+          } else {
+            stk_e' = stk_e_next;
+          };
+        } else {
+          color' = set_int(color, u, 2);
+          postorder' = postorder.push(u);
+          violations' = violations.concat(check_node_profile(fn_u));
+          stk_u' = pop_int_stack(stk_u);
+          stk_e' = pop_int_stack(stk_e);
+        };
+      },
+    };
+  };
+  .postorder = dfs.postorder;
+  .in_cycle = dfs.in_cycle;
+  .violations = dfs.violations;
+}
+
+/// Computes exact bottom-up static instruction counts over [postorder] in `$O(V + E)` time.
+///
+/// ## Params
+/// - [nodes]: Full call-graph node arena.
+/// - [postorder]: Reverse-topological ordering produced by [dfs_realtime_pass].
+/// - [in_cycle]: Per-node cycle flag (`1` when the node has a back-edge).
+/// - [entry_id]: Entry function index.
+///
+/// ## Returns
+/// Non-negative cumulative instruction count rooted at [entry_id].
+local tally_static_insns(
+  nodes: [RtFnNode],
+  postorder: [int],
+  in_cycle: [int],
+  entry_id: int[0..],
+) -> int[0..] {
+  n = nodes.len;
+  // Rank array records each node's postorder position so back-edges are skipped during DAG summation.
+  init_rank = for _i in 0..<n { -1 };
+  ranks = loop pi {
+    initial .rk = init_rank;
+    while pi < postorder.len;
+    u = postorder[pi] else #outOfBounds -> 0;
+    rk' = set_int(rk, u, pi);
+  }.rk;
+  init_tally = for _i in 0..<n { 0 };
+  tallies = loop pi {
+    initial .tl = init_tally;
+    while pi < postorder.len;
+    u = postorder[pi] else #outOfBounds -> 0;
+    match nodes[u] {
+      #outOfBounds -> {
+        break;
+      },
+      fn_u -> {
+        child_sum = loop ci {
+          initial .acc = 0;
+          while ci < fn_u.callees.len;
+          dst = fn_u.callees[ci] else #outOfBounds -> -1;
+          if dst >= 0 && dst < n {
+            dst_rk = ranks[dst] else #outOfBounds -> -1;
+            if dst_rk >= 0 && dst_rk < pi {
+              acc' = acc + (tl[dst] else #outOfBounds -> 0);
+            };
+          };
+        }.acc;
+        cyc = (in_cycle[u] else #outOfBounds -> 0) == 1;
+        mult = if cyc && fn_u.fuel_bound > 0 then fn_u.fuel_bound else 1;
+        node_total = (fn_u.own_insns + child_sum) * mult;
+        tl' = set_int(tl, u, node_total);
+      },
+    };
+  }.tl;
+  raw = tallies[entry_id] else #outOfBounds -> 0;
+  if raw < 0 then 0 else raw
+}
+
+/// Checks the `@realtime` / `@bounded` profile over the call graph [nodes] starting at [entry_id].
+///
+/// Runs in strictly `$O(V + E)` time and `$O(V)` space using iterative DFS and bottom-up postorder
+/// instruction tallying. Enforces `max_insns` whenever `max_insns > 0`.
+///
+/// ## Params
+/// - [nodes]: Flat call-graph function arena (`0..<nodes.len`).
+/// - [entry_id]: Zero-based index of the `@realtime`/`@bounded` entry function.
+/// - [max_insns]: Optional static instruction ceiling (`0` disables the ceiling check).
+///
+/// ## Returns
+/// Complete [RtCheckReport] with exact instruction tally, violations, and RFC-8259 JSON.
+check_realtime_graph(nodes: [RtFnNode], entry_id: int, max_insns: int) -> RtCheckReport {
+  cap: int[0..] = if max_insns < 0 then 0 else max_insns;
+  if entry_id < 0 || entry_id >= nodes.len { invalid_entry_report(cap) } else {
+    pass = dfs_realtime_pass(nodes, entry_id);
+    total_insns = tally_static_insns(nodes, pass.postorder, pass.in_cycle, entry_id);
+    exceeded = cap > 0 && total_insns > cap;
+    entry_name = match nodes[entry_id] { #outOfBounds -> "<unknown>", f -> f.name };
+    all_viols: [RtViolation] = if exceeded {
+      pass.violations.push(
+        RtViolation(
+          code: "E_REALTIME_VIOLATION",
+          fn_id: entry_id,
+          fn_name: entry_name,
+          reason: "instruction_budget_exceeded:" ++ int_to_dec(total_insns) ++ ">" ++ int_to_dec(cap),
+        ),
+      )
+    } else { pass.violations };
+    viol_js = loop i {
+      initial .out: [Utf8String] = [];
+      while i < all_viols.len;
+      match all_viols[i] {
+        #outOfBounds -> {
+          break;
+        },
+        v -> {
+          out' = out.push(render_rt_violation_json(v));
+        },
+      };
+    }.out;
+    ok = all_viols.len == 0;
+    reach_cnt: int[0..] = pass.postorder.len;
+    js = "{"
+      ++ json_field_str("schema", "zed.realtime.v1")
+      ++ ","
+      ++ json_field_bool("ok", ok)
+      ++ ","
+      ++ json_field_int("entry_id", entry_id)
+      ++ ","
+      ++ json_field_int("reachable_count", reach_cnt)
+      ++ ","
+      ++ json_field_int("total_insns", total_insns)
+      ++ ","
+      ++ json_field_int("max_insns", cap)
+      ++ ","
+      ++ json_field_bool("exceeded_insn_budget", exceeded)
+      ++ ","
+      ++ json_field_int("violation_count", all_viols.len)
+      ++ ","
+      ++ json_field_raw("violations", json_raw_array(viol_js))
+      ++ "}";
+    RtCheckReport(
+      ok:,
+      entry_id:,
+      reachable_count: reach_cnt,
+      total_insns:,
+      max_insns: cap,
+      exceeded_insn_budget: exceeded,
+      violations: all_viols,
+      json: js,
+    )
+  }
+}

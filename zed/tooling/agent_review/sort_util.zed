@@ -1,0 +1,213 @@
+//! Deterministic `$O(n \log n)$` bottom-up merge sorting, string ordering, deduplication, and linear `RC=1`
+//! array update utilities (`zed/tooling/agent_review/sort_util.zed`, `PortCaps = []`).
+
+/// Updates `xs[idx]` to [val] in-place when in bounds while preserving unique `RC=1` ownership.
+///
+/// ## Params
+/// - [xs]: Owned integer array.
+/// - [idx]: Zero-based slot index.
+/// - [val]: Replacement integer value.
+///
+/// ## Returns
+/// Updated array when `$0 \le \text{idx} < \text{xs.len}$`, otherwise [xs] unchanged.
+set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Updates `xs[idx]` to [val] in-place when in bounds while preserving unique `RC=1` ownership.
+///
+/// ## Params
+/// - [xs]: Owned boolean array.
+/// - [idx]: Zero-based slot index.
+/// - [val]: Replacement boolean value.
+///
+/// ## Returns
+/// Updated array when `$0 \le \text{idx} < \text{xs.len}$`, otherwise [xs] unchanged.
+set_bool(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Compares two UTF-8 strings lexicographically by byte order with zero heap allocations.
+///
+/// ## Params
+/// - [a]: Left-hand string.
+/// - [b]: Right-hand string.
+///
+/// ## Returns
+/// `-1` when `a < b`, `0` when `a == b`, and `1` when `a > b`.
+str_cmp(a: Utf8String, b: Utf8String) -> int[-1..=1] {
+  la = a.byte_len;
+  lb = b.byte_len;
+  lim = if la < lb then la else lb;
+  diff = loop i {
+    initial .res: int[-1..=1] = 0;
+    while i < lim && res == 0;
+    ba = a.byte_at(i) else #outOfBounds -> 0;
+    bb = b.byte_at(i) else #outOfBounds -> 0;
+    if ba < bb {
+      res' = -1;
+    } else if ba > bb {
+      res' = 1;
+    };
+  }.res;
+  if diff != 0 then diff else if la < lb then -1 else if la > lb then 1 else 0
+}
+
+/// Merges two sorted runs `src[lo..mid]` and `src[mid..hi]` of UTF-8 strings.
+///
+/// ## Params
+/// - [src]: Source string array.
+/// - [lo]: Left run start index.
+/// - [mid]: Split index.
+/// - [hi]: Right run end index.
+///
+/// ## Returns
+/// Merged sorted run.
+local merge_str_run(src: [Utf8String], lo: int, mid: int, hi: int) -> [Utf8String] = loop {
+  initial l = lo;
+  initial r = mid;
+  initial .out: [Utf8String] = [];
+  while l < mid || r < hi;
+  if l < mid && r < hi {
+    sl = src[l] else #outOfBounds -> "";
+    sr = src[r] else #outOfBounds -> "";
+    if str_cmp(sl, sr) <= 0 {
+      out' = out.push(sl);
+      l' = l + 1;
+    } else {
+      out' = out.push(sr);
+      r' = r + 1;
+    };
+  } else if l < mid {
+    out' = out.push(src[l] else #outOfBounds -> "");
+    l' = l + 1;
+  } else {
+    out' = out.push(src[r] else #outOfBounds -> "");
+    r' = r + 1;
+  };
+}.out;
+
+/// Sorts [xs] in canonical ascending lexicographic order in `$O(n \log n)$` worst-case time.
+///
+/// ## Params
+/// - [xs]: Unsorted string array.
+///
+/// ## Returns
+/// Canonically sorted string array.
+sort_strs(xs: [Utf8String]) -> [Utf8String] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial width = 1;
+      initial .cur = xs;
+      while width < n;
+      next_arr = loop {
+        initial pos = 0;
+        initial .built: [Utf8String] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + width * 2 < n then pos + width * 2 else n;
+        built' = built.concat(merge_str_run(cur, pos, mid, hi));
+        pos' = hi;
+      }.built;
+      cur' = next_arr;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Removes adjacent duplicates from a canonically sorted string array in `$O(n)$` time.
+///
+/// ## Params
+/// - [sorted]: Already sorted string array.
+///
+/// ## Returns
+/// Deduplicated sorted string array.
+dedup_sorted_strs(sorted: [Utf8String]) -> [Utf8String] = loop i {
+  initial .out: [Utf8String] = [];
+  while i < sorted.len;
+  cur = sorted[i] else #outOfBounds -> "";
+  keep = if out.len == 0 { true } else {
+    prev = out[out.len - 1] else #outOfBounds -> "";
+    str_cmp(prev, cur) != 0
+  };
+  if keep {
+    out' = out.push(cur);
+  };
+}.out;
+
+/// Sorts and deduplicates [xs] in `$O(n \log n)$` time.
+///
+/// ## Params
+/// - [xs]: Unsorted string array.
+///
+/// ## Returns
+/// Canonical sorted unique string set.
+canonical_str_set(xs: [Utf8String]) -> [Utf8String] = dedup_sorted_strs(sort_strs(xs));
+
+/// Merges two index runs `order[lo..mid]` and `order[mid..hi]` stably by ascending `keys[idx]`.
+///
+/// ## Params
+/// - [order]: Current index permutation array.
+/// - [keys]: Integer sort keys aligned with indices `0..<keys.len`.
+/// - [lo]: Left run start index.
+/// - [mid]: Split index.
+/// - [hi]: Right run end index.
+///
+/// ## Returns
+/// Merged index run sorted stably by [keys].
+local merge_idx_run(order: [int], keys: [int], lo: int, mid: int, hi: int) -> [int] = loop {
+  initial l = lo;
+  initial r = mid;
+  initial .out: [int] = [];
+  while l < mid || r < hi;
+  if l < mid && r < hi {
+    il = order[l] else #outOfBounds -> 0;
+    ir = order[r] else #outOfBounds -> 0;
+    kl = keys[il] else #outOfBounds -> 0;
+    kr = keys[ir] else #outOfBounds -> 0;
+    if kl <= kr {
+      out' = out.push(il);
+      l' = l + 1;
+    } else {
+      out' = out.push(ir);
+      r' = r + 1;
+    };
+  } else if l < mid {
+    out' = out.push(order[l] else #outOfBounds -> 0);
+    l' = l + 1;
+  } else {
+    out' = out.push(order[r] else #outOfBounds -> 0);
+    r' = r + 1;
+  };
+}.out;
+
+/// Computes the stable ascending index permutation of [keys] in `$O(n \log n)$` worst-case time.
+///
+/// ## Params
+/// - [keys]: Integer key vector of length `n`.
+///
+/// ## Returns
+/// Permutation of `0..<n` sorted stably by ascending `keys[idx]`.
+sort_indices_by_int_key(keys: [int]) -> [int] {
+  n = keys.len;
+  init = for i in 0..<n { i };
+  if n <= 1 { init } else {
+    loop {
+      initial width = 1;
+      initial .cur = init;
+      while width < n;
+      next_arr = loop {
+        initial pos = 0;
+        initial .built: [int] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        hi = if pos + width * 2 < n then pos + width * 2 else n;
+        built' = built.concat(merge_idx_run(cur, keys, pos, mid, hi));
+        pos' = hi;
+      }.built;
+      cur' = next_arr;
+      width' = width * 2;
+    }.cur
+  }
+}

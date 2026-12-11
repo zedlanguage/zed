@@ -1,0 +1,463 @@
+//! Tamper-evident BLAKE3 keyed-hash Merkle-chained `ZEDRLOG3` replay evidence bundle writer and verifier
+//! (`zed/tooling/agent_review/merkle_replay.zed`, `PortCaps = []`).
+//!
+//! Cryptographically chains every recorded step's sequence index, capability, input bytes, output bytes, and
+//! outcome atom via keyed BLAKE3 (`b3_keyed_hash_bytes`), and binds all step hashes under a balanced binary
+//! Merkle root in strictly `$O(N)` time. Flipping any single bit in any historical event, chain link, or root
+//! digest fails closed with the exact tampered index.
+
+import b3_compress.{b3_digest_hex, b3_keyed_hash_bytes};
+
+import codec.{json_field_bool, json_field_int, json_field_str, push_u32_le, push_u64_le, str_to_byte_ints};
+
+import sort_util.{set_int, str_cmp};
+
+/// Canonical magic header identifying tamper-evident `ZEDRLOG3` replay bundles.
+///
+/// ## Returns
+/// `"ZEDRLOG3"`.
+replay_magic_v3() -> Utf8String = "ZEDRLOG3";
+
+/// One deterministic port/effect step recorded in a `ZEDRLOG3` evidence bundle.
+///
+/// ## Fields
+/// - [seq]: Zero-based monotonically increasing event sequence number.
+/// - [capability]: Invoked capability category (e.g. `"fs.read"`, `"clock.now"`, `"net.send"`).
+/// - [inputs_payload]: Raw input argument bytes (`0..=255`).
+/// - [outputs_payload]: Raw observed output bytes (`0..=255`).
+/// - [outcome_atom]: Outcome tag (`"#ok"`, `"#ioError"`, `"#notFound"`, etc.).
+struct ReplayStepEvent {
+  seq: int[0..],
+  capability: Utf8String,
+  inputs_payload: [int],
+  outputs_payload: [int],
+  outcome_atom: Utf8String,
+}
+
+/// One cryptographically chained replay record binding [event] to [prev_hash] and [step_hash].
+///
+/// ## Fields
+/// - [event]: Recorded [ReplayStepEvent].
+/// - [prev_hash]: 32-byte keyed BLAKE3 digest of the previous chain tip (or genesis digest).
+/// - [step_hash]: 32-byte keyed BLAKE3 digest of `prev_hash || canonical_frame(event)`.
+struct ChainedEvent { event: ReplayStepEvent, prev_hash: [int], step_hash: [int] }
+
+/// Incremental writer building a `ZEDRLOG3` Merkle-chained replay bundle.
+///
+/// ## Fields
+/// - [magic]: Protocol magic string (`"ZEDRLOG3"`).
+/// - [key32]: 32-byte MAC key material (`0..=255`).
+/// - [chain_tip]: Current 32-byte running chain digest.
+/// - [events]: Ordered list of appended [ChainedEvent] entries.
+struct ReplayBundleBuilder { magic: Utf8String, key32: [int], chain_tip: [int], events: [ChainedEvent] }
+
+/// Finalized tamper-evident `ZEDRLOG3` replay evidence bundle produced by [finalize_bundle].
+///
+/// ## Fields
+/// - [magic]: Protocol magic string (`"ZEDRLOG3"`).
+/// - [key32]: 32-byte verification key.
+/// - [event_count]: Recorded event count.
+/// - [root_hash]: 32-byte balanced binary Merkle root over all [ChainedEvent::step_hash] leaves.
+/// - [chain_tip]: 32-byte final sequential chain tip digest.
+/// - [events]: Chained replay records.
+/// - [finalized]: `true` when sealed by [finalize_bundle].
+struct ReplayEvidenceBundle {
+  magic: Utf8String,
+  key32: [int],
+  event_count: int[0..],
+  root_hash: [int],
+  chain_tip: [int],
+  events: [ChainedEvent],
+  finalized: bool,
+}
+
+/// Verification verdict returned by [verify_chain].
+///
+/// ## Fields
+/// - [ok]: `true` iff every event link, payload MAC, chain tip, and Merkle root verified cleanly.
+/// - [verified_count]: Number of events verified prior to completion or first failure.
+/// - [tampered_index]: Exact zero-based index of the first tampered event (`-1` when clean or header error).
+/// - [error_code]: `""` when valid, otherwise `"E_REPLAY_CHAIN_TAMPERED"`.
+/// - [detail]: Exact human-readable diagnostic summary.
+/// - [computed_root_hex]: Lowercase 64-char hex encoding of the recomputed Merkle root.
+/// - [json]: Canonical RFC-8259 JSON verification report.
+struct ChainVerifyResult {
+  ok: bool,
+  verified_count: int[0..],
+  tampered_index: int,
+  error_code: Utf8String,
+  detail: Utf8String,
+  computed_root_hex: Utf8String,
+  json: Utf8String,
+}
+
+/// Appends a length-prefixed byte array (`u32_le(len) || bytes`) onto [buf].
+///
+/// ## Params
+/// - [buf]: Output byte buffer.
+/// - [xs]: Payload bytes.
+///
+/// ## Returns
+/// Extended byte buffer.
+local push_len_bytes(buf: [int], xs: [int]) -> [int] = push_u32_le(buf, xs.len).concat(xs);
+
+/// Appends a length-prefixed UTF-8 string onto [buf].
+///
+/// ## Params
+/// - [buf]: Output byte buffer.
+/// - [s]: UTF-8 string.
+///
+/// ## Returns
+/// Extended byte buffer.
+local push_len_str(buf: [int], s: Utf8String) -> [int] = push_len_bytes(buf, str_to_byte_ints(s));
+
+/// Checks exact byte-for-byte equality of two byte arrays in `$O(n)` time.
+///
+/// ## Params
+/// - [a]: First byte array.
+/// - [b]: Second byte array.
+///
+/// ## Returns
+/// `true` iff lengths and every byte (`0..=255`) match identically.
+local bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    ba = bitAnd(a[i] else #outOfBounds -> 0, 0xFF);
+    bb = bitAnd(b[i] else #outOfBounds -> 0, 0xFF);
+    if ba != bb {
+      eq' = false;
+    };
+  }.eq
+};
+
+/// Computes the domain-separated 32-byte `ZEDRLOG3` genesis chain digest under [key32].
+///
+/// ## Params
+/// - [key32]: 32-byte key material.
+///
+/// ## Returns
+/// 32-byte genesis digest.
+replay_genesis_hash(key32: [int]) -> [int] = b3_keyed_hash_bytes(key32, str_to_byte_ints("ZEDRLOG3:GENESIS"));
+
+/// Serializes [prev_hash] and [ev] into a canonical unambiguous length-prefixed byte frame.
+///
+/// ## Params
+/// - [prev_hash]: Preceding 32-byte chain digest.
+/// - [ev]: Step event to frame.
+///
+/// ## Returns
+/// Canonical serialized byte frame for keyed BLAKE3 hashing.
+local encode_event_frame(prev_hash: [int], ev: ReplayStepEvent) -> [int] {
+  b0 = str_to_byte_ints("ZEDRLOG3:EV:").concat(prev_hash);
+  b1 = push_u64_le(b0, ev.seq);
+  b2 = push_len_str(b1, ev.capability);
+  b3 = push_len_bytes(b2, ev.inputs_payload);
+  b4 = push_len_bytes(b3, ev.outputs_payload);
+  push_len_str(b4, ev.outcome_atom)
+}
+
+/// Computes the keyed BLAKE3 step digest linking [prev_hash] and [ev].
+///
+/// ## Params
+/// - [key32]: 32-byte MAC key.
+/// - [prev_hash]: Preceding 32-byte chain digest.
+/// - [ev]: Step event.
+///
+/// ## Returns
+/// 32-byte step digest.
+local compute_step_hash(key32: [int], prev_hash: [int], ev: ReplayStepEvent) -> [int] = b3_keyed_hash_bytes(
+  key32,
+  encode_event_frame(prev_hash, ev),
+);
+
+/// Computes the balanced binary Merkle root over [leaves] in strictly `$O(N)` keyed BLAKE3 hashes.
+///
+/// ## Params
+/// - [key32]: 32-byte MAC key.
+/// - [leaves]: Ordered 32-byte leaf step hashes.
+///
+/// ## Returns
+/// 32-byte Merkle root digest (`replay_genesis_hash(key32)` when [leaves] is empty).
+compute_merkle_root(key32: [int], leaves: [[int]]) -> [int] = if leaves.len == 0 {
+  replay_genesis_hash(key32)
+} else if leaves.len == 1 { leaves[0] else #outOfBounds -> replay_genesis_hash(key32) } else {
+  node_tag = str_to_byte_ints("ZEDRLOG3:NODE:");
+  empty_leaf: [int] = [];
+  loop {
+    initial .level = leaves;
+    while level.len > 1;
+    next_lvl = loop {
+      initial idx = 0;
+      initial .out: [[int]] = [];
+      while idx < level.len;
+      left: [int] = level[idx] else #outOfBounds -> empty_leaf;
+      right: [int] = if idx + 1 < level.len then (level[idx + 1] else #outOfBounds -> left) else left;
+      frame = node_tag.concat(left).concat(right);
+      out' = out.push(b3_keyed_hash_bytes(key32, frame));
+      idx' = idx + 2;
+    }.out;
+    level' = next_lvl;
+  }.level[0]
+    else #outOfBounds -> replay_genesis_hash(key32)
+};
+
+/// Creates a fresh `ZEDRLOG3` [ReplayBundleBuilder] keyed by [key32].
+///
+/// ## Params
+/// - [key32]: 32-byte MAC key array (`0..=255`).
+///
+/// ## Returns
+/// Empty initialized [ReplayBundleBuilder] anchored at [replay_genesis_hash].
+new_replay_builder(key32: [int]) -> ReplayBundleBuilder = ReplayBundleBuilder(
+  magic: replay_magic_v3(),
+  key32:,
+  chain_tip: replay_genesis_hash(key32),
+  events: [],
+);
+
+/// Appends [ev] onto [builder], chaining its keyed BLAKE3 hash onto `builder.chain_tip` in `$O(|ev|)`.
+///
+/// ## Params
+/// - [builder]: Active [ReplayBundleBuilder].
+/// - [ev]: Next deterministic replay event.
+///
+/// ## Returns
+/// Updated [ReplayBundleBuilder] with advanced `chain_tip`.
+append_event(builder: ReplayBundleBuilder, ev: ReplayStepEvent) -> ReplayBundleBuilder {
+  prev_hash = builder.chain_tip;
+  step_hash = compute_step_hash(builder.key32, prev_hash, ev);
+  rec = ChainedEvent(event: ev, prev_hash:, step_hash:);
+  ReplayBundleBuilder(
+    magic: builder.magic,
+    key32: builder.key32,
+    chain_tip: step_hash,
+    events: builder.events.push(rec),
+  )
+}
+
+/// Seals [builder] into a finalized [ReplayEvidenceBundle] with its exact `$O(N)` Merkle root.
+///
+/// ## Params
+/// - [builder]: Populated [ReplayBundleBuilder].
+///
+/// ## Returns
+/// Finalized [ReplayEvidenceBundle].
+finalize_bundle(builder: ReplayBundleBuilder) -> ReplayEvidenceBundle {
+  leaves = loop i {
+    initial .out: [[int]] = [];
+    while i < builder.events.len;
+    match builder.events[i] {
+      #outOfBounds -> {
+        break;
+      },
+      rec -> {
+        out' = out.push(rec.step_hash);
+      },
+    };
+  }.out;
+  root_hash = compute_merkle_root(builder.key32, leaves);
+  cnt: int[0..] = builder.events.len;
+  ReplayEvidenceBundle(
+    magic: builder.magic,
+    key32: builder.key32,
+    event_count: cnt,
+    root_hash:,
+    chain_tip: builder.chain_tip,
+    events: builder.events,
+    finalized: true,
+  )
+}
+
+/// Constructs a formatted [ChainVerifyResult] with its canonical RFC-8259 JSON report.
+///
+/// ## Params
+/// - [ok]: Pass/fail flag.
+/// - [verified_count]: Events verified cleanly.
+/// - [tampered_index]: Exact index of first tampered event (`-1` if clean or header mismatch).
+/// - [detail]: Human-readable explanation.
+/// - [computed_root_hex]: Lowercase hex of recomputed Merkle root (or `""` on early abort).
+///
+/// ## Returns
+/// Populated [ChainVerifyResult].
+local make_verify_result(
+  ok: bool,
+  verified_count: int[0..],
+  tampered_index: int,
+  detail: Utf8String,
+  computed_root_hex: Utf8String,
+) -> ChainVerifyResult {
+  code = if ok then "" else "E_REPLAY_CHAIN_TAMPERED";
+  js = "{"
+    ++ json_field_str("schema", "zed.replay_verify.v1")
+    ++ ","
+    ++ json_field_str("magic", replay_magic_v3())
+    ++ ","
+    ++ json_field_bool("ok", ok)
+    ++ ","
+    ++ json_field_int("verified_count", verified_count)
+    ++ ","
+    ++ json_field_int("tampered_index", tampered_index)
+    ++ ","
+    ++ json_field_str("error_code", code)
+    ++ ","
+    ++ json_field_str("detail", detail)
+    ++ ","
+    ++ json_field_str("computed_root_hex", computed_root_hex)
+    ++ "}";
+  ChainVerifyResult(
+    ok:,
+    verified_count:,
+    tampered_index:,
+    error_code: code,
+    detail:,
+    computed_root_hex:,
+    json: js,
+  )
+}
+
+/// Scans all chained events of [bundle] in `$O(N)` time, stopping at the first tampered index.
+///
+/// ## Params
+/// - [bundle]: Finalized [ReplayEvidenceBundle].
+///
+/// ## Returns
+/// Form 2 record exposing `.expected_prev`, `.leaves`, `.bad_idx`, `.bad_detail`, and `.verified`.
+local verify_events_scan(bundle: ReplayEvidenceBundle) = loop i {
+  initial .expected_prev = replay_genesis_hash(bundle.key32);
+  initial .leaves: [[int]] = [];
+  initial .bad_idx = -1;
+  initial .bad_detail = "";
+  initial .verified: int[0..] = 0;
+  while i < bundle.events.len && bad_idx < 0;
+  match bundle.events[i] {
+    #outOfBounds -> {
+      bad_idx' = i;
+      bad_detail' = "missing_event_slot";
+    },
+    rec -> {
+      if rec.event.seq != i {
+        bad_idx' = i;
+        bad_detail' = "sequence_index_mismatch";
+      } else if !bytes_eq(rec.prev_hash, expected_prev) {
+        bad_idx' = i;
+        bad_detail' = "prev_hash_chain_break";
+      } else {
+        calc = compute_step_hash(bundle.key32, expected_prev, rec.event);
+        if !bytes_eq(calc, rec.step_hash) {
+          bad_idx' = i;
+          bad_detail' = "step_payload_or_hash_tampered";
+        } else {
+          expected_prev' = calc;
+          leaves' = leaves.push(calc);
+          verified' = verified + 1;
+        };
+      };
+    },
+  };
+};
+
+/// Verifies every hash link, payload MAC, sequence index, chain tip, and Merkle root of [bundle] in strictly
+/// `$O(N)` time.
+///
+/// Flipping any single bit in any historical event fails closed and reports the exact zero-based
+/// `tampered_index`.
+///
+/// ## Params
+/// - [bundle]: Finalized `ZEDRLOG3` [ReplayEvidenceBundle].
+///
+/// ## Returns
+/// Complete [ChainVerifyResult] with exact `tampered_index` on any tampering.
+verify_chain(bundle: ReplayEvidenceBundle) -> ChainVerifyResult {
+  if str_cmp(bundle.magic, replay_magic_v3()) != 0 {
+    make_verify_result(false, 0, -1, "invalid_replay_magic", "")
+  } else if !bundle.finalized {
+    make_verify_result(false, 0, -1, "bundle_not_finalized", "")
+  } else if bundle.event_count != bundle.events.len {
+    make_verify_result(false, 0, -1, "event_count_header_mismatch", "")
+  } else {
+    scan = verify_events_scan(bundle);
+    if scan.bad_idx >= 0 {
+      make_verify_result(false, scan.verified, scan.bad_idx, scan.bad_detail, "")
+    } else {
+      root = compute_merkle_root(bundle.key32, scan.leaves);
+      root_hex = b3_digest_hex(root);
+      if !bytes_eq(scan.expected_prev, bundle.chain_tip) {
+        make_verify_result(false, scan.verified, -1, "chain_tip_header_mismatch", root_hex)
+      } else if !bytes_eq(root, bundle.root_hash) {
+        make_verify_result(false, scan.verified, -1, "merkle_root_mismatch", root_hex)
+      } else { make_verify_result(true, scan.verified, -1, "verified", root_hex) }
+    }
+  }
+}
+
+/// Flips one bit (`bit_idx: int[0..=7]`) at [byte_idx] inside byte array [xs] (or appends a flipped byte if
+/// [xs] is empty) for deterministic tamper-detection testing.
+///
+/// ## Params
+/// - [xs]: Target byte array.
+/// - [byte_idx]: Byte offset to mutate.
+/// - [bit_idx]: Bit index in `0..=7`.
+///
+/// ## Returns
+/// Copy of [xs] with exactly one bit inverted.
+local flip_bit_in_bytes(xs: [int], byte_idx: int, bit_idx: int[0..=7]) -> [int] {
+  mask = shl(1, bit_idx);
+  if xs.len == 0 { [mask] } else {
+    idx = if byte_idx < 0 then 0 else if byte_idx >= xs.len then xs.len - 1 else byte_idx;
+    orig = bitAnd(xs[idx] else #outOfBounds -> 0, 0xFF);
+    set_int(xs, idx, bitXor(orig, mask))
+  }
+}
+
+/// Returns a copy of [bundle] with a single bit flipped in historical event [event_idx].
+///
+/// `field_kind`: `0 = inputs_payload`, `1 = outputs_payload`, `2 = step_hash`, `3 = prev_hash`.
+///
+/// ## Params
+/// - [bundle]: Finalized [ReplayEvidenceBundle].
+/// - [event_idx]: Target event index (`0..<bundle.events.len`).
+/// - [field_kind]: Target field selector (`0..=3`).
+/// - [byte_idx]: Byte offset inside the selected field.
+/// - [bit_idx]: Bit position (`0..=7`).
+///
+/// ## Returns
+/// Tampered [ReplayEvidenceBundle] differing in exactly one bit.
+flip_event_bit(
+  bundle: ReplayEvidenceBundle,
+  event_idx: int,
+  field_kind: int[0..=3],
+  byte_idx: int,
+  bit_idx: int[0..=7],
+) -> ReplayEvidenceBundle = if event_idx < 0 || event_idx >= bundle.events.len { bundle } else {
+  match bundle.events[event_idx] {
+    #outOfBounds -> bundle,
+    rec -> {
+      ev = rec.event;
+      mut_rec = match field_kind {
+        0 -> ChainedEvent(
+          event: ev with { inputs_payload = flip_bit_in_bytes(ev.inputs_payload, byte_idx, bit_idx) },
+          prev_hash: rec.prev_hash,
+          step_hash: rec.step_hash,
+        ),
+        1 -> ChainedEvent(
+          event: ev with { outputs_payload = flip_bit_in_bytes(ev.outputs_payload, byte_idx, bit_idx) },
+          prev_hash: rec.prev_hash,
+          step_hash: rec.step_hash,
+        ),
+        2 -> rec with { step_hash = flip_bit_in_bytes(rec.step_hash, byte_idx, bit_idx) },
+        3 -> rec with { prev_hash = flip_bit_in_bytes(rec.prev_hash, byte_idx, bit_idx) },
+      };
+      next_events = bundle.events.set(event_idx, mut_rec) else #outOfBounds -> [];
+      ReplayEvidenceBundle(
+        magic: bundle.magic,
+        key32: bundle.key32,
+        event_count: bundle.event_count,
+        root_hash: bundle.root_hash,
+        chain_tip: bundle.chain_tip,
+        events: next_events,
+        finalized: bundle.finalized,
+      )
+    },
+  }
+};

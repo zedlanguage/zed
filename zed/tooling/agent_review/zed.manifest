@@ -1,0 +1,5 @@
+// Package manifest for pure-Zed verification hardening and agent/reviewer CLI core.
+// Declares zero ambient host capabilities (`PortCaps = []`).
+
+version = "0.1.0";
+compiler = "0.1.0";

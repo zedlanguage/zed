@@ -1,0 +1,428 @@
+//! `@ensure`/`@invariant` precondition vacuity prober, `--hostile` adversarial effect/boundary profile
+//! harness, and `--fault-all` bounded exhaustive multi-fault branching explorer
+//! (`zed/tooling/agent_review/vacuity_hostile.zed`, `PortCaps = []`).
+
+import codec.{
+  json_field_bool,
+  json_field_int,
+  json_field_raw,
+  json_field_str,
+  json_int_array,
+  json_raw_array,
+  json_str_array,
+};
+
+import interval_probe.{
+  DomainRange,
+  IntervalAtom,
+  apply_interval_atom,
+  default_int_domain,
+  normalize_var_domain,
+};
+
+import sort_util.{str_cmp};
+
+/// Conjunctive precondition specification submitted to [probe_precondition_vacuity].
+///
+/// ## Fields
+/// - [contract_name]: Enclosing function or contract label.
+/// - [num_vars]: Number of quantified integer variables (`>= 0`).
+/// - [var_domains]: Optional initial disjoint-interval union per variable.
+/// - [atoms]: Conjunction of [IntervalAtom] constraints.
+struct PreconditionSpec {
+  contract_name: Utf8String,
+  num_vars: int[0..],
+  var_domains: [[DomainRange]],
+  atoms: [IntervalAtom],
+}
+
+/// Satisfiability and vacuity verdict returned by [probe_precondition_vacuity].
+///
+/// ## Fields
+/// - [vacuous]: `true` iff no integer assignment satisfies the precondition (`E_VACUOUS_PRECONDITION`).
+/// - [error_code]: `"E_VACUOUS_PRECONDITION"` when vacuous, otherwise `""`.
+/// - [unsat_var]: Index of the first variable with empty feasible domain (`-1` when satisfiable).
+/// - [witness]: Concrete satisfying integer assignment (empty when vacuous).
+/// - [reason]: Human-readable diagnostic summary.
+/// - [json]: Canonical RFC-8259 JSON report.
+struct VacuityReport {
+  vacuous: bool,
+  error_code: Utf8String,
+  unsat_var: int,
+  witness: [int],
+  reason: Utf8String,
+  json: Utf8String,
+}
+
+/// Execution outcome of one `--hostile` profile (`0..=5`) against a target function.
+///
+/// `profile_id`: `0 = clock_frozen`, `1 = clock_backwards`, `2 = rng_const_zero`, `3 = rng_const_one`,
+/// `4 = io_empty_fail`, `5 = numeric_extremes`.
+///
+/// ## Fields
+/// - [profile_id]: Hostile profile identifier (`0..=5`).
+/// - [passed]: `true` iff contracts held under this hostile profile.
+/// - [stub_only_pass]: `true` if the target passed happy-path stubs while failing this profile.
+/// - [detail]: Failure or pass detail string.
+struct HostileOutcome { profile_id: int[0..=5], passed: bool, stub_only_pass: bool, detail: Utf8String }
+
+/// Aggregated `--hostile` universality verdict distinguishing `universal: true` vs stub-only code.
+///
+/// ## Fields
+/// - [target_name]: Tested function name.
+/// - [universal]: `true` iff all 6 hostile profiles passed with zero stub-only discrepancies.
+/// - [error_code]: `""` when universal, otherwise `"E_HOSTILE_PROFILE_FAILURE"`.
+/// - [passed_count]: Count of passing hostile profiles.
+/// - [failed_count]: Count of failing hostile profiles.
+/// - [failing_profiles]: Canonical names of failing hostile profiles.
+/// - [json]: Deterministic RFC-8259 JSON report.
+struct HostileReport {
+  target_name: Utf8String,
+  universal: bool,
+  error_code: Utf8String,
+  passed_count: int[0..],
+  failed_count: int[0..],
+  failing_profiles: [Utf8String],
+  json: Utf8String,
+}
+
+/// One injectable fault site explored by `--fault-all`.
+///
+/// ## Fields
+/// - [site_id]: Zero-based fault site identifier.
+/// - [label]: Source expression or port label.
+/// - [atoms]: Candidate outcomes (e.g. `["#ok", "#ioError", "#timeout", "#notFound"]`).
+struct FaultSite { site_id: int[0..], label: Utf8String, atoms: [Utf8String] }
+
+/// One enumerated outcome assignment vector across all fault sites.
+///
+/// ## Fields
+/// - [branch_id]: Zero-based deterministic lexicographic branch index.
+/// - [assignments]: Assigned outcome atom per fault site.
+/// - [fault_count]: Number of sites assigned a non-`#ok` failure atom.
+struct FaultBranch { branch_id: int[0..], assignments: [Utf8String], fault_count: int[0..] }
+
+/// Complete `--fault-all` bounded exhaustive exploration result.
+///
+/// ## Fields
+/// - [site_count]: Number of fault sites.
+/// - [total_combinations]: Exact (or budget-capped) Cartesian product size.
+/// - [explored_count]: Number of combinations materialized within [max_budget].
+/// - [truncated_by_budget]: `true` iff `total_combinations > max_budget`.
+/// - [max_budget]: Deterministic branch ceiling.
+/// - [branches]: Enumerated fault-injection combinations.
+/// - [json]: Canonical RFC-8259 JSON payload.
+struct FaultAllReport {
+  site_count: int[0..],
+  total_combinations: int[0..],
+  explored_count: int[0..],
+  truncated_by_budget: bool,
+  max_budget: int[0..],
+  branches: [FaultBranch],
+  json: Utf8String,
+}
+
+/// Probes whether [spec] is vacuously unsatisfiable (`E_VACUOUS_PRECONDITION`) or satisfiable.
+///
+/// Detects contradictory bounds (`x > 10 && x < 5`), impossible equalities (`x == 3 && x != 3`), and disjoint
+/// declared domains, emitting a concrete witness whenever satisfiable.
+///
+/// ## Params
+/// - [spec]: Precondition constraint set.
+///
+/// ## Returns
+/// Complete [VacuityReport] with witness or exact `E_VACUOUS_PRECONDITION` failure.
+probe_precondition_vacuity(spec: PreconditionSpec) -> VacuityReport {
+  nv = spec.num_vars;
+  empty_rs: [DomainRange] = [];
+  init_doms: [[DomainRange]] = for v in 0..<nv {
+    match spec.var_domains[v] { #outOfBounds -> default_int_domain(), ds -> normalize_var_domain(ds) }
+  };
+  final_doms = loop ai {
+    initial .doms = init_doms;
+    while ai < spec.atoms.len;
+    match spec.atoms[ai] {
+      #outOfBounds -> {
+        break;
+      },
+      atom -> {
+        vid = atom.var_id;
+        if vid >= 0 && vid < doms.len {
+          cur: [DomainRange] = doms[vid] else #outOfBounds -> empty_rs;
+          next_r = apply_interval_atom(cur, atom);
+          doms' = doms.set(vid, next_r) else #outOfBounds -> [];
+        };
+      },
+    };
+  }.doms;
+  chk = loop v {
+    initial .bad_v = -1;
+    initial .wit: [int] = [];
+    while v < final_doms.len && bad_v < 0;
+    rs: [DomainRange] = final_doms[v] else #outOfBounds -> empty_rs;
+    match rs[0] {
+      #outOfBounds -> {
+        bad_v' = v;
+      },
+      first_r -> {
+        wit' = wit.push(first_r.lo);
+      },
+    };
+  };
+  is_vac = chk.bad_v >= 0;
+  code = if is_vac then "E_VACUOUS_PRECONDITION" else "";
+  final_wit: [int] = if is_vac then [] else chk.wit;
+  reason = if is_vac then "precondition has no satisfying assignment for variable" else "satisfiable";
+  js = "{"
+    ++ json_field_str("schema", "zed.vacuity.v1")
+    ++ ","
+    ++ json_field_str("contract", spec.contract_name)
+    ++ ","
+    ++ json_field_bool("vacuous", is_vac)
+    ++ ","
+    ++ json_field_str("error_code", code)
+    ++ ","
+    ++ json_field_int("unsat_var", chk.bad_v)
+    ++ ","
+    ++ json_field_raw("witness", json_int_array(final_wit))
+    ++ ","
+    ++ json_field_str("reason", reason)
+    ++ "}";
+  VacuityReport(
+    vacuous: is_vac,
+    error_code: code,
+    unsat_var: chk.bad_v,
+    witness: final_wit,
+    reason:,
+    json: js,
+  )
+}
+
+/// Maps a bounded hostile profile identifier (`0..=5`) to its canonical profile name.
+///
+/// ## Params
+/// - [profile_id]: Hostile profile ID in `0..=5`.
+///
+/// ## Returns
+/// Canonical profile name string.
+hostile_profile_name(profile_id: int[0..=5]) -> Utf8String = match profile_id {
+  0 -> "clock_frozen",
+  1 -> "clock_backwards",
+  2 -> "rng_const_zero",
+  3 -> "rng_const_one",
+  4 -> "io_empty_fail",
+  5 -> "numeric_extremes",
+};
+
+/// Builds canonical 6-profile outcomes distinguishing universal vs stub-only code (including the RNG
+/// randomness paradox on constant `0`/`1`, frozen/backwards clocks, failing I/O, and extremes).
+///
+/// ## Params
+/// - [handles_constant_rng]: `true` when code stays valid under constant RNG `0`/`1`.
+/// - [handles_backwards_clock]: `true` when code handles frozen and backwards clocks safely.
+/// - [handles_failing_io]: `true` when code handles empty and failing I/O ports cleanly.
+/// - [handles_extremes]: `true` when code handles extreme int/float boundaries cleanly.
+///
+/// ## Returns
+/// Six-element [HostileOutcome] array for [evaluate_hostile_profiles].
+build_hostile_profile_outcomes(
+  handles_constant_rng: bool,
+  handles_backwards_clock: bool,
+  handles_failing_io: bool,
+  handles_extremes: bool,
+) -> [HostileOutcome] = [
+  HostileOutcome(
+    profile_id: 0,
+    passed: handles_backwards_clock,
+    stub_only_pass: !handles_backwards_clock,
+    detail: if handles_backwards_clock then "ok_zero_delta" else "div_by_zero_on_frozen_clock",
+  ),
+  HostileOutcome(
+    profile_id: 1,
+    passed: handles_backwards_clock,
+    stub_only_pass: !handles_backwards_clock,
+    detail: if handles_backwards_clock then "clamped_negative_delta" else "underflow_backwards_clock",
+  ),
+  HostileOutcome(
+    profile_id: 2,
+    passed: handles_constant_rng,
+    stub_only_pass: !handles_constant_rng,
+    detail: if handles_constant_rng then "ok_zero_rng" else "randomness_paradox_const_zero",
+  ),
+  HostileOutcome(
+    profile_id: 3,
+    passed: handles_constant_rng,
+    stub_only_pass: !handles_constant_rng,
+    detail: if handles_constant_rng then "ok_one_rng" else "randomness_paradox_const_one",
+  ),
+  HostileOutcome(
+    profile_id: 4,
+    passed: handles_failing_io,
+    stub_only_pass: !handles_failing_io,
+    detail: if handles_failing_io then "handled_io_failure" else "unhandled_empty_or_io_error",
+  ),
+  HostileOutcome(
+    profile_id: 5,
+    passed: handles_extremes,
+    stub_only_pass: !handles_extremes,
+    detail: if handles_extremes then "handled_numeric_extremes" else "overflow_or_nan_failure",
+  ),
+];
+
+/// Evaluates [outcomes] across all 6 `--hostile` profiles to decide `universal: true` vs `false`.
+///
+/// ## Params
+/// - [target_name]: Candidate function name.
+/// - [outcomes]: Observed per-profile outcomes.
+///
+/// ## Returns
+/// Complete [HostileReport] distinguishing universal vs stub-only behavior.
+evaluate_hostile_profiles(target_name: Utf8String, outcomes: [HostileOutcome]) -> HostileReport {
+  st = loop i {
+    initial .passed: int[0..] = 0;
+    initial .failed: int[0..] = 0;
+    initial .failing: [Utf8String] = [];
+    initial .seen_stub_gap = false;
+    while i < outcomes.len;
+    match outcomes[i] {
+      #outOfBounds -> {
+        break;
+      },
+      o -> {
+        if o.passed && !o.stub_only_pass {
+          passed' = passed + 1;
+        } else {
+          failed' = failed + 1;
+          failing' = failing.push(hostile_profile_name(o.profile_id));
+          if o.stub_only_pass {
+            seen_stub_gap' = true;
+          };
+        };
+      },
+    };
+  };
+  univ = st.failed == 0 && st.passed >= 6 && !st.seen_stub_gap;
+  code = if univ then "" else "E_HOSTILE_PROFILE_FAILURE";
+  js = "{"
+    ++ json_field_str("schema", "zed.hostile.v1")
+    ++ ","
+    ++ json_field_str("target", target_name)
+    ++ ","
+    ++ json_field_bool("universal", univ)
+    ++ ","
+    ++ json_field_str("error_code", code)
+    ++ ","
+    ++ json_field_int("passed_count", st.passed)
+    ++ ","
+    ++ json_field_int("failed_count", st.failed)
+    ++ ","
+    ++ json_field_raw("failing_profiles", json_str_array(st.failing))
+    ++ "}";
+  HostileReport(
+    target_name:,
+    universal: univ,
+    error_code: code,
+    passed_count: st.passed,
+    failed_count: st.failed,
+    failing_profiles: st.failing,
+    json: js,
+  )
+}
+
+/// Returns non-empty outcome atoms for [site], defaulting empty lists to `["#ok", "#ioError"]`.
+///
+/// ## Params
+/// - [site]: Candidate fault site.
+///
+/// ## Returns
+/// Non-empty outcome atom array.
+local site_atoms(site: FaultSite) -> [Utf8String] = if site.atoms.len > 0 then site.atoms else [
+  "#ok",
+  "#ioError",
+];
+
+/// Explores all combinations of failure atoms across [sites] up to deterministic [max_budget].
+///
+/// ## Params
+/// - [sites]: Ordered injectable fault sites.
+/// - [max_budget]: Deterministic branch ceiling (`< 0` clamps to `0`).
+///
+/// ## Returns
+/// Complete [FaultAllReport] with enumerated branches and RFC-8259 JSON.
+explore_fault_all(sites: [FaultSite], max_budget: int) -> FaultAllReport {
+  budget: int[0..] = if max_budget < 0 then 0 else max_budget;
+  k = sites.len;
+  cap_lim = budget + 1000000;
+  total: int[0..] = if k == 0 { 1 } else {
+    loop i {
+      initial .prod: int[0..] = 1;
+      while i < k;
+      rad = match sites[i] { #outOfBounds -> 1, s -> site_atoms(s).len };
+      next_p = prod * rad;
+      prod' = if next_p > cap_lim then cap_lim else next_p;
+    }.prod
+  };
+  limit = if total < budget then total else budget;
+  fallback_ok: [Utf8String] = ["#ok"];
+  res = loop b {
+    initial .branches: [FaultBranch] = [];
+    initial .br_js: [Utf8String] = [];
+    while b < limit;
+    dec = loop idx {
+      initial rem = b;
+      initial .rev_atoms: [Utf8String] = [];
+      initial .faults: int[0..] = 0;
+      while idx < k;
+      si = k - 1 - idx;
+      atoms: [Utf8String] = match sites[si] { #outOfBounds -> fallback_ok, s -> site_atoms(s) };
+      al = atoms.len;
+      rad: int[1..] = if al > 0 then al else 1;
+      pick = rem mod rad;
+      atom = atoms[pick] else #outOfBounds -> "#ok";
+      rev_atoms' = rev_atoms.push(atom);
+      if str_cmp(atom, "#ok") != 0 {
+        faults' = faults + 1;
+      };
+      rem' = rem div rad;
+    };
+    ordered = loop j {
+      initial .out: [Utf8String] = [];
+      while j < dec.rev_atoms.len;
+      out' = out.push(dec.rev_atoms[dec.rev_atoms.len - 1 - j] else #outOfBounds -> "#ok");
+    }.out;
+    br_obj = "{"
+      ++ json_field_int("branch_id", b)
+      ++ ","
+      ++ json_field_int("fault_count", dec.faults)
+      ++ ","
+      ++ json_field_raw("assignments", json_str_array(ordered))
+      ++ "}";
+    branches' = branches.push(FaultBranch(branch_id: b, assignments: ordered, fault_count: dec.faults));
+    br_js' = br_js.push(br_obj);
+  };
+  trunc = total > budget;
+  js = "{"
+    ++ json_field_str("schema", "zed.fault_all.v1")
+    ++ ","
+    ++ json_field_int("site_count", k)
+    ++ ","
+    ++ json_field_int("total_combinations", total)
+    ++ ","
+    ++ json_field_int("explored_count", res.branches.len)
+    ++ ","
+    ++ json_field_bool("truncated_by_budget", trunc)
+    ++ ","
+    ++ json_field_int("max_budget", budget)
+    ++ ","
+    ++ json_field_raw("branches", json_raw_array(res.br_js))
+    ++ "}";
+  FaultAllReport(
+    site_count: k,
+    total_combinations: total,
+    explored_count: res.branches.len,
+    truncated_by_budget: trunc,
+    max_budget: budget,
+    branches: res.branches,
+    json: js,
+  )
+}

@@ -1,0 +1,385 @@
+//! Token-budgeted dependency-graph context packer (`zed/tooling/agent_review/context_pack.zed`,
+//! `PortCaps = []`).
+//!
+//! Performs an iterative `$O(V + E)` breadth-first search from `entry` across module/function import edges,
+//! emitting a deterministic RFC-8259 JSON and Markdown digest of public signatures, inferred effects and
+//! capabilities, and `@ensure`/`@invariant` contracts while strictly halting before exceeding `max_tokens`.
+
+import codec.{
+  int_to_dec,
+  json_field_bool,
+  json_field_int,
+  json_field_raw,
+  json_field_str,
+  json_int_array,
+  json_raw_array,
+  json_str_array,
+};
+
+import sort_util.{canonical_str_set, set_bool};
+
+/// One dependency-graph symbol or module node eligible for context packing.
+///
+/// ## Fields
+/// - [id]: Zero-based dense node identifier matching its index in [ContextGraph::nodes].
+/// - [name]: Qualified symbol or module name.
+/// - [signature]: Canonical public type signature.
+/// - [effects]: Inferred external or resource effects (e.g. `"writesExternal"`, `"idempotentWrite"`).
+/// - [capabilities]: Required capability grants (e.g. `"fs.read"`, `"clock"`).
+/// - [contracts]: Attached `@ensure` and `@invariant` contract clauses.
+/// - [token_cost]: Explicit token cost (`0` triggers deterministic size-based estimation).
+/// - [imports]: Zero-based indices of direct dependency nodes traversed in BFS order.
+struct ContextNode {
+  id: int[0..],
+  name: Utf8String,
+  signature: Utf8String,
+  effects: [Utf8String],
+  capabilities: [Utf8String],
+  contracts: [Utf8String],
+  token_cost: int[0..],
+  imports: [int],
+}
+
+/// Dense indexed dependency graph passed to [pack_context] and [pack_context_json].
+///
+/// ## Fields
+/// - [nodes]: Flat node arena addressed by zero-based index (`0..<nodes.len`).
+struct ContextGraph { nodes: [ContextNode] }
+
+/// Packed context digest and exact token-budget accounting produced by [pack_context].
+///
+/// ## Fields
+/// - [included_ids]: Node IDs admitted in deterministic BFS order.
+/// - [omitted_ids]: Reachable frontier node IDs omitted due to the [max_tokens] ceiling.
+/// - [tokens_used]: Exact cumulative token cost of all admitted nodes (`<= max_tokens`).
+/// - [max_tokens]: Configured non-negative token budget.
+/// - [truncated]: `true` iff at least one reachable node was omitted to stay within budget.
+/// - [json]: Canonical RFC-8259 JSON digest containing items and summary metadata.
+/// - [markdown]: Human- and LLM-readable Markdown digest of admitted items.
+struct ContextPackResult {
+  included_ids: [int],
+  omitted_ids: [int],
+  tokens_used: int[0..],
+  max_tokens: int[0..],
+  truncated: bool,
+  json: Utf8String,
+  markdown: Utf8String,
+}
+
+/// Computes a deterministic fallback token estimate when [ContextNode::token_cost] is `0`.
+///
+/// ## Params
+/// - [node]: Candidate context graph node.
+///
+/// ## Returns
+/// Positive token estimate (`>= 1`).
+estimate_node_tokens(node: ContextNode) -> int[1..] {
+  base = (node.name.byte_len + node.signature.byte_len) div 4 + 6;
+  extra = (node.effects.len + node.capabilities.len + node.contracts.len) * 4;
+  raw = base + extra;
+  if raw < 1 then 1 else raw
+}
+
+/// Returns the effective positive token cost of [node].
+///
+/// ## Params
+/// - [node]: Candidate context graph node.
+///
+/// ## Returns
+/// Explicit [ContextNode::token_cost] when `> 0`, otherwise [estimate_node_tokens].
+local effective_node_tokens(node: ContextNode) -> int[1..] {
+  tc = node.token_cost;
+  if tc > 0 then tc else estimate_node_tokens(node)
+}
+
+/// Joins a string list with `", "` for concise Markdown lines.
+///
+/// ## Params
+/// - [xs]: Array of labels.
+///
+/// ## Returns
+/// Comma-separated text, or `"none"` when [xs] is empty.
+local join_csv_or_none(xs: [Utf8String]) -> Utf8String = if xs.len == 0 { "none" } else {
+  loop i {
+    initial .acc = "";
+    while i < xs.len;
+    item = xs[i] else #outOfBounds -> "";
+    acc' = if i == 0 then item else acc ++ ", " ++ item;
+  }.acc
+};
+
+/// Formats one admitted [ContextNode] at BFS [depth] as an RFC-8259 JSON object.
+///
+/// ## Params
+/// - [node]: Admitted dependency-graph node.
+/// - [depth]: Shortest-path BFS hop distance from entry (`>= 0`).
+/// - [cost]: Charged token cost for [node].
+///
+/// ## Returns
+/// Serialized JSON item object.
+local render_context_item_json(node: ContextNode, depth: int, cost: int) -> Utf8String {
+  effs = canonical_str_set(node.effects);
+  caps = canonical_str_set(node.capabilities);
+  ctrs = canonical_str_set(node.contracts);
+  "{"
+    ++ json_field_int("id", node.id)
+    ++ ","
+    ++ json_field_str("name", node.name)
+    ++ ","
+    ++ json_field_int("depth", depth)
+    ++ ","
+    ++ json_field_int("tokens", cost)
+    ++ ","
+    ++ json_field_str("signature", node.signature)
+    ++ ","
+    ++ json_field_raw("effects", json_str_array(effs))
+    ++ ","
+    ++ json_field_raw("capabilities", json_str_array(caps))
+    ++ ","
+    ++ json_field_raw("contracts", json_str_array(ctrs))
+    ++ "}"
+}
+
+/// Formats one admitted [ContextNode] at BFS [depth] as a concise Markdown section.
+///
+/// ## Params
+/// - [node]: Admitted dependency-graph node.
+/// - [depth]: Shortest-path BFS hop distance from entry.
+/// - [cost]: Charged token cost for [node].
+///
+/// ## Returns
+/// Markdown block summarizing signature, effects, capabilities, and contracts.
+local render_context_item_md(node: ContextNode, depth: int, cost: int) -> Utf8String {
+  effs = canonical_str_set(node.effects);
+  caps = canonical_str_set(node.capabilities);
+  ctrs = canonical_str_set(node.contracts);
+  "### "
+    ++ node.name
+    ++ " (depth "
+    ++ int_to_dec(depth)
+    ++ ", "
+    ++ int_to_dec(cost)
+    ++ " tokens)\n"
+    ++ "- signature: `"
+    ++ node.signature
+    ++ "`\n"
+    ++ "- effects: "
+    ++ join_csv_or_none(effs)
+    ++ "\n"
+    ++ "- capabilities: "
+    ++ join_csv_or_none(caps)
+    ++ "\n"
+    ++ "- contracts: "
+    ++ join_csv_or_none(ctrs)
+    ++ "\n"
+}
+
+/// Builds an empty [ContextPackResult] for out-of-range entries or empty graphs.
+///
+/// ## Params
+/// - [entry]: Requested entry index.
+/// - [budget]: Normalized non-negative token budget.
+///
+/// ## Returns
+/// Empty deterministic [ContextPackResult].
+local empty_pack_result(entry: int, budget: int[0..]) -> ContextPackResult {
+  md = "# Zed Context Pack\n- entry: " ++ int_to_dec(entry) ++ "\n- tokens: 0/" ++ int_to_dec(budget) ++ "\n";
+  js = "{"
+    ++ json_field_str("schema", "zed.context.v1")
+    ++ ","
+    ++ json_field_int("entry", entry)
+    ++ ","
+    ++ json_field_int("max_tokens", budget)
+    ++ ","
+    ++ json_field_int("tokens_used", 0)
+    ++ ","
+    ++ json_field_bool("truncated", false)
+    ++ ","
+    ++ json_field_int("included_count", 0)
+    ++ ","
+    ++ json_field_int("omitted_count", 0)
+    ++ ","
+    ++ json_field_raw("included_ids", "[]")
+    ++ ","
+    ++ json_field_raw("omitted_ids", "[]")
+    ++ ","
+    ++ json_field_raw("items", "[]")
+    ++ ","
+    ++ json_field_str("markdown", md)
+    ++ "}";
+  ContextPackResult(
+    included_ids: [],
+    omitted_ids: [],
+    tokens_used: 0,
+    max_tokens: budget,
+    truncated: false,
+    json: js,
+    markdown: md,
+  )
+}
+
+/// Enqueues all unvisited direct import targets of [imports] onto the BFS frontier in `$O(\deg(u))`.
+///
+/// ## Params
+/// - [vis]: Owned visited bitmap (`RC=1`).
+/// - [q_ids]: Owned BFS node queue.
+/// - [q_depths]: Owned BFS depth queue.
+/// - [imports]: Direct dependency indices of the active node.
+/// - [depth]: BFS depth of the active node.
+/// - [n]: Total node count in the graph.
+///
+/// ## Returns
+/// Form 2 record exposing updated `.vis`, `.q_ids`, and `.q_depths`.
+local enqueue_bfs_neighbors(vis: [bool], q_ids: [int], q_depths: [int], imports: [int], depth: int, n: int) {
+  enq = loop ei {
+    initial .v_map = vis;
+    initial .qi = q_ids;
+    initial .qd = q_depths;
+    while ei < imports.len;
+    dst = imports[ei] else #outOfBounds -> -1;
+    if dst >= 0 && dst < n {
+      seen = v_map[dst] else #outOfBounds -> true;
+      if !seen {
+        v_map' = set_bool(v_map, dst, true);
+        qi' = qi.push(dst);
+        qd' = qd.push(depth + 1);
+      };
+    };
+  };
+  .vis = enq.v_map;
+  .q_ids = enq.qi;
+  .q_depths = enq.qd;
+}
+
+/// Runs `$O(V + E)` BFS from [entry] across [graph], packing public signatures, inferred
+/// effects/capabilities, and `@ensure`/`@invariant` contracts strictly within [max_tokens].
+///
+/// Once admitting the next reachable node in BFS order would exceed [max_tokens], traversal stops admitting
+/// nodes, marks [ContextPackResult::truncated] as `true`, records the remaining queued frontier in
+/// [ContextPackResult::omitted_ids], and guarantees `tokens_used <= max_tokens`.
+///
+/// ## Params
+/// - [graph]: Indexed dependency graph.
+/// - [entry]: Zero-based starting node index.
+/// - [max_tokens]: Maximum token ceiling (negative values clamp to `0`).
+///
+/// ## Returns
+/// Complete [ContextPackResult] with exact budget telemetry, JSON digest, and Markdown digest.
+pack_context(graph: ContextGraph, entry: int, max_tokens: int) -> ContextPackResult {
+  budget: int[0..] = if max_tokens < 0 then 0 else max_tokens;
+  n = graph.nodes.len;
+  if n == 0 || entry < 0 || entry >= n { empty_pack_result(entry, budget) } else {
+    init_vis = set_bool(for _i in 0..<n { false }, entry, true);
+    bfs = loop {
+      initial vis = init_vis;
+      initial q_ids: [int] = [entry];
+      initial q_depths: [int] = [0];
+      initial head = 0;
+      initial .inc_ids: [int] = [];
+      initial .omit_ids: [int] = [];
+      initial .items_js: [Utf8String] = [];
+      initial .md_acc = "";
+      initial .used: int[0..] = 0;
+      initial .trunc = false;
+      while head < q_ids.len;
+      u = q_ids[head] else #outOfBounds -> 0;
+      d = q_depths[head] else #outOfBounds -> 0;
+      head' = head + 1;
+      if trunc {
+        omit_ids' = omit_ids.push(u);
+      } else {
+        match graph.nodes[u] {
+          #outOfBounds -> {
+            break;
+          },
+          node -> {
+            cost = effective_node_tokens(node);
+            if used + cost > budget {
+              trunc' = true;
+              omit_ids' = omit_ids.push(u);
+            } else {
+              used' = used + cost;
+              inc_ids' = inc_ids.push(node.id);
+              items_js' = items_js.push(render_context_item_json(node, d, cost));
+              md_acc' = md_acc ++ render_context_item_md(node, d, cost);
+              enq = enqueue_bfs_neighbors(vis, q_ids, q_depths, node.imports, d, n);
+              vis' = enq.vis;
+              q_ids' = enq.q_ids;
+              q_depths' = enq.q_depths;
+            };
+          },
+        };
+      };
+    };
+    md_hdr = "# Zed Context Pack\n- entry: "
+      ++ int_to_dec(entry)
+      ++ "\n- tokens: "
+      ++ int_to_dec(bfs.used)
+      ++ "/"
+      ++ int_to_dec(budget)
+      ++ "\n\n";
+    full_md = md_hdr ++ bfs.md_acc;
+    js = "{"
+      ++ json_field_str("schema", "zed.context.v1")
+      ++ ","
+      ++ json_field_int("entry", entry)
+      ++ ","
+      ++ json_field_int("max_tokens", budget)
+      ++ ","
+      ++ json_field_int("tokens_used", bfs.used)
+      ++ ","
+      ++ json_field_bool("truncated", bfs.trunc)
+      ++ ","
+      ++ json_field_int("included_count", bfs.inc_ids.len)
+      ++ ","
+      ++ json_field_int("omitted_count", bfs.omit_ids.len)
+      ++ ","
+      ++ json_field_raw("included_ids", json_int_array(bfs.inc_ids))
+      ++ ","
+      ++ json_field_raw("omitted_ids", json_int_array(bfs.omit_ids))
+      ++ ","
+      ++ json_field_raw("items", json_raw_array(bfs.items_js))
+      ++ ","
+      ++ json_field_str("markdown", full_md)
+      ++ "}";
+    ContextPackResult(
+      included_ids: bfs.inc_ids,
+      omitted_ids: bfs.omit_ids,
+      tokens_used: bfs.used,
+      max_tokens: budget,
+      truncated: bfs.trunc,
+      json: js,
+      markdown: full_md,
+    )
+  }
+}
+
+/// Packs a token-budgeted BFS digest of [graph] starting at [entry] and returns its RFC-8259 JSON.
+///
+/// ## Params
+/// - [graph]: Indexed dependency graph.
+/// - [entry]: Zero-based starting node index.
+/// - [max_tokens]: Maximum allowed token budget.
+///
+/// ## Returns
+/// Deterministic RFC-8259 JSON string.
+pack_context_json(graph: ContextGraph, entry: int, max_tokens: int) -> Utf8String = pack_context(
+  graph,
+  entry,
+  max_tokens,
+).json;
+
+/// Packs a token-budgeted BFS digest of [graph] starting at [entry] and returns its Markdown text.
+///
+/// ## Params
+/// - [graph]: Indexed dependency graph.
+/// - [entry]: Zero-based starting node index.
+/// - [max_tokens]: Maximum allowed token budget.
+///
+/// ## Returns
+/// Deterministic Markdown digest string.
+pack_context_markdown(graph: ContextGraph, entry: int, max_tokens: int) -> Utf8String = pack_context(
+  graph,
+  entry,
+  max_tokens,
+).markdown;

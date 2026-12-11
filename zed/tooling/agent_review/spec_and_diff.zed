@@ -1,0 +1,495 @@
+//! Compiler-extracted module specification renderer, semantic authority-escalation differ, `--dry-run`
+//! effect-plan previewer, and schedule/secret/grant invariance comparator
+//! (`zed/tooling/agent_review/spec_and_diff.zed`, `PortCaps = []`).
+//!
+//! All set comparisons run in strictly `$O(n \log n)$` via canonical sorting and linear two-pointer set
+//! differencing (`sorted_set_diff`), ensuring deterministic output across renames.
+
+import codec.{
+  json_field_bool,
+  json_field_int,
+  json_field_raw,
+  json_field_str,
+  json_obj,
+  json_raw_array,
+  json_str_array,
+};
+
+import sort_util.{canonical_str_set, str_cmp};
+
+/// Compiler-extracted capability, effect, contract, and trust-boundary summary for one function.
+///
+/// ## Fields
+/// - [name]: Function name.
+/// - [signature]: Canonical type signature.
+/// - [capabilities]: Required host/manifest capabilities.
+/// - [effects]: Inferred effect flags (e.g. `"writesExternal"`, `"readsExternal"`).
+/// - [contracts]: Declared `@ensure` / `@invariant` predicates.
+/// - [foreign_calls]: Invoked `@foreign` C/FFI symbols.
+/// - [assumptions]: Unproved `@assume` waiver sites.
+/// - [bug_markers]: Explicit `#bug` trust-boundary markers.
+/// - [idempotent_write]: `true` when external writes satisfy `idempotentWrite` (`1 == 2`).
+struct FnSpec {
+  name: Utf8String,
+  signature: Utf8String,
+  capabilities: [Utf8String],
+  effects: [Utf8String],
+  contracts: [Utf8String],
+  foreign_calls: [Utf8String],
+  assumptions: [Utf8String],
+  bug_markers: [Utf8String],
+  idempotent_write: bool,
+}
+
+/// Complete compiler-extracted authority and contract surface for one Zed module.
+///
+/// ## Fields
+/// - [module_name]: Dotted unit or package module path.
+/// - [version]: Package version string.
+/// - [functions]: Per-function specification entries.
+struct ModuleSpec { module_name: Utf8String, version: Utf8String, functions: [FnSpec] }
+
+/// Semantic authority diff comparing an old [ModuleSpec] against a new [ModuleSpec].
+///
+/// ## Fields
+/// - [capability_escalation]: `true` iff any capability, effect, `@foreign`, `@assume`, or `#bug` widened.
+/// - [widened_capabilities]: Capabilities newly present in the new spec.
+/// - [narrowed_capabilities]: Capabilities removed relative to the old spec.
+/// - [widened_effects]: Effects newly introduced in the new spec.
+/// - [added_foreign]: New `@foreign` symbols added in the new spec.
+/// - [added_assume]: New `@assume` waivers added in the new spec.
+/// - [added_bug]: New `#bug` markers added in the new spec.
+/// - [renamed_only]: `true` iff authority sets are identical while function names changed.
+/// - [json]: Deterministic RFC-8259 JSON representation of the diff report.
+struct AuthorityDiff {
+  capability_escalation: bool,
+  widened_capabilities: [Utf8String],
+  narrowed_capabilities: [Utf8String],
+  widened_effects: [Utf8String],
+  added_foreign: [Utf8String],
+  added_assume: [Utf8String],
+  added_bug: [Utf8String],
+  renamed_only: bool,
+  json: Utf8String,
+}
+
+/// One planned external effect step emitted by `--dry-run` preview or recorded during execution.
+///
+/// ## Fields
+/// - [seq]: Zero-based deterministic step sequence number.
+/// - [capability]: Capability category invoked (e.g. `"fs.write"`, `"net.send"`, `"clock"`).
+/// - [target]: Normalized target path, endpoint, or port name.
+/// - [writes_external]: `true` if this step mutates external state.
+/// - [idempotent]: `true` if the step carries `idempotentWrite`.
+/// - [detail]: Deterministic summary payload or action verb.
+struct DryRunStep {
+  seq: int[0..],
+  capability: Utf8String,
+  target: Utf8String,
+  writes_external: bool,
+  idempotent: bool,
+  detail: Utf8String,
+}
+
+/// Observable execution summary for one run under specific schedule, secret, and grant settings.
+///
+/// ## Fields
+/// - [run_label]: Human-readable run identifier.
+/// - [schedule_id]: Deterministic scheduler / interleaving seed identifier.
+/// - [secret_tag]: Identifier of the secret input partition supplied to the run.
+/// - [grants]: Sorted or unsorted capability grants active during the run.
+/// - [output_digest]: Hex digest of the canonical program output.
+/// - [effect_plan]: Ordered sequence of observed or previewed [DryRunStep]s.
+struct RunObservation {
+  run_label: Utf8String,
+  schedule_id: int,
+  secret_tag: int,
+  grants: [Utf8String],
+  output_digest: Utf8String,
+  effect_plan: [DryRunStep],
+}
+
+/// Relational comparison report proving schedule, secret, and grant invariance between two runs.
+///
+/// ## Fields
+/// - [output_invariant]: `true` iff canonical output digests are identical.
+/// - [effect_plan_invariant]: `true` iff every step of both effect plans matches identically.
+/// - [schedule_invariant]: `true` iff outputs and effects stayed invariant across schedule settings.
+/// - [secret_invariant]: `true` iff no observable output or effect depended on [RunObservation::secret_tag].
+/// - [grant_invariant]: `true` iff outputs and effects stayed invariant across active grants.
+/// - [divergence_reason]: `"none"` when invariant, otherwise the exact failure class.
+/// - [json]: Deterministic RFC-8259 JSON report.
+struct RelateRunsReport {
+  output_invariant: bool,
+  effect_plan_invariant: bool,
+  schedule_invariant: bool,
+  secret_invariant: bool,
+  grant_invariant: bool,
+  divergence_reason: Utf8String,
+  json: Utf8String,
+}
+
+/// Computes the set difference `a_sorted \ b_sorted` of two sorted unique string arrays in `$O(n + m)$`.
+///
+/// ## Params
+/// - [a_sorted]: Sorted deduplicated left array.
+/// - [b_sorted]: Sorted deduplicated right array.
+///
+/// ## Returns
+/// Sorted array of elements present in [a_sorted] but absent from [b_sorted].
+sorted_set_diff(a_sorted: [Utf8String], b_sorted: [Utf8String]) -> [Utf8String] = loop {
+  initial ia = 0;
+  initial ib = 0;
+  initial .out: [Utf8String] = [];
+  while ia < a_sorted.len;
+  sa = a_sorted[ia] else #outOfBounds -> "";
+  if ib >= b_sorted.len {
+    out' = out.push(sa);
+    ia' = ia + 1;
+  } else {
+    sb = b_sorted[ib] else #outOfBounds -> "";
+    c = str_cmp(sa, sb);
+    if c < 0 {
+      out' = out.push(sa);
+      ia' = ia + 1;
+    } else if c == 0 {
+      ia' = ia + 1;
+      ib' = ib + 1;
+    } else {
+      ib' = ib + 1;
+    };
+  };
+}.out;
+
+/// Checks exact equality of two sorted unique string sets in `$O(n)$` time.
+///
+/// ## Params
+/// - [a]: First canonical string set.
+/// - [b]: Second canonical string set.
+///
+/// ## Returns
+/// `true` iff [a] and [b] have identical length and element-wise equality.
+local str_sets_equal(a: [Utf8String], b: [Utf8String]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    sa = a[i] else #outOfBounds -> "";
+    sb = b[i] else #outOfBounds -> "";
+    if str_cmp(sa, sb) != 0 {
+      eq' = false;
+    };
+  }.eq
+};
+
+/// Aggregates all string items for a selected [FnSpec] field (`0..=4`) across [spec].
+///
+/// Field selector: `0 = capabilities`, `1 = effects`, `2 = foreign_calls`, `3 = assumptions`,
+/// `4 = bug_markers`.
+///
+/// ## Params
+/// - [spec]: Module specification.
+/// - [field_kind]: Bounded field selector in `0..=4`.
+///
+/// ## Returns
+/// Canonical sorted deduplicated string set for the requested trust dimension.
+local collect_module_set(spec: ModuleSpec, field_kind: int[0..=4]) -> [Utf8String] {
+  raw = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < spec.functions.len;
+    match spec.functions[i] {
+      #outOfBounds -> {
+        break;
+      },
+      f -> {
+        xs = match field_kind {
+          0 -> f.capabilities,
+          1 -> f.effects,
+          2 -> f.foreign_calls,
+          3 -> f.assumptions,
+          4 -> f.bug_markers,
+        };
+        acc' = acc.concat(xs);
+      },
+    };
+  }.acc;
+  canonical_str_set(raw)
+}
+
+/// Renders one [FnSpec] entry as a deterministic RFC-8259 JSON object.
+///
+/// ## Params
+/// - [f]: Function specification.
+///
+/// ## Returns
+/// Encoded JSON object string.
+local render_fn_spec_json(f: FnSpec) -> Utf8String = json_obj(
+  [
+    json_field_str("name", f.name),
+    json_field_str("signature", f.signature),
+    json_field_raw("capabilities", json_str_array(canonical_str_set(f.capabilities))),
+    json_field_raw("effects", json_str_array(canonical_str_set(f.effects))),
+    json_field_raw("contracts", json_str_array(canonical_str_set(f.contracts))),
+    json_field_raw("foreign_calls", json_str_array(canonical_str_set(f.foreign_calls))),
+    json_field_raw("assumptions", json_str_array(canonical_str_set(f.assumptions))),
+    json_field_raw("bug_markers", json_str_array(canonical_str_set(f.bug_markers))),
+    json_field_bool("idempotent_write", f.idempotent_write),
+  ],
+);
+
+/// Renders a compiler-extracted [ModuleSpec] as deterministic RFC-8259 JSON (`zed.spec.v1`).
+///
+/// ## Params
+/// - [spec]: Extracted module specification.
+///
+/// ## Returns
+/// Deterministic JSON string listing aggregated authority sets and per-function specs.
+render_module_spec_json(spec: ModuleSpec) -> Utf8String {
+  fn_js = loop i {
+    initial .out: [Utf8String] = [];
+    while i < spec.functions.len;
+    match spec.functions[i] {
+      #outOfBounds -> {
+        break;
+      },
+      f -> {
+        out' = out.push(render_fn_spec_json(f));
+      },
+    };
+  }.out;
+  json_obj(
+    [
+      json_field_str("schema", "zed.spec.v1"),
+      json_field_str("module", spec.module_name),
+      json_field_str("version", spec.version),
+      json_field_raw("capabilities", json_str_array(collect_module_set(spec, 0))),
+      json_field_raw("effects", json_str_array(collect_module_set(spec, 1))),
+      json_field_raw("foreign_calls", json_str_array(collect_module_set(spec, 2))),
+      json_field_raw("assumptions", json_str_array(collect_module_set(spec, 3))),
+      json_field_raw("bug_markers", json_str_array(collect_module_set(spec, 4))),
+      json_field_raw("functions", json_raw_array(fn_js)),
+    ],
+  )
+}
+
+/// Extracts sorted unique function names from [spec].
+///
+/// ## Params
+/// - [spec]: Module specification.
+///
+/// ## Returns
+/// Sorted unique list of function names.
+local collect_fn_names(spec: ModuleSpec) -> [Utf8String] {
+  raw = loop i {
+    initial .out: [Utf8String] = [];
+    while i < spec.functions.len;
+    match spec.functions[i] {
+      #outOfBounds -> {
+        break;
+      },
+      f -> {
+        out' = out.push(f.name);
+      },
+    };
+  }.out;
+  canonical_str_set(raw)
+}
+
+/// Computes the semantic authority-escalation diff between [old_spec] and [new_spec] in `$O(n \log n)`.
+///
+/// Sets [AuthorityDiff::capability_escalation] to `true` iff the new spec widens capabilities, effects,
+/// `@foreign` calls, `@assume` waivers, or `#bug` markers. Pure function renames and capability narrowings
+/// report `capability_escalation: false`.
+///
+/// ## Params
+/// - [old_spec]: Baseline module specification.
+/// - [new_spec]: Candidate updated module specification.
+///
+/// ## Returns
+/// Complete [AuthorityDiff] with widened/narrowed items and JSON report.
+diff_authority(old_spec: ModuleSpec, new_spec: ModuleSpec) -> AuthorityDiff {
+  old_caps = collect_module_set(old_spec, 0);
+  new_caps = collect_module_set(new_spec, 0);
+  widened_caps = sorted_set_diff(new_caps, old_caps);
+  narrowed_caps = sorted_set_diff(old_caps, new_caps);
+  widened_effs = sorted_set_diff(collect_module_set(new_spec, 1), collect_module_set(old_spec, 1));
+  added_for = sorted_set_diff(collect_module_set(new_spec, 2), collect_module_set(old_spec, 2));
+  added_asm = sorted_set_diff(collect_module_set(new_spec, 3), collect_module_set(old_spec, 3));
+  added_bug = sorted_set_diff(collect_module_set(new_spec, 4), collect_module_set(old_spec, 4));
+  esc = widened_caps.len > 0
+    || widened_effs.len > 0
+    || added_for.len > 0
+    || added_asm.len > 0
+    || added_bug.len > 0;
+  names_same = str_sets_equal(collect_fn_names(old_spec), collect_fn_names(new_spec));
+  ren_only = !esc && narrowed_caps.len == 0 && !names_same;
+  js = json_obj(
+    [
+      json_field_str("schema", "zed.diff.authority.v1"),
+      json_field_bool("capability_escalation", esc),
+      json_field_bool("renamed_only", ren_only),
+      json_field_raw("widened_capabilities", json_str_array(widened_caps)),
+      json_field_raw("narrowed_capabilities", json_str_array(narrowed_caps)),
+      json_field_raw("widened_effects", json_str_array(widened_effs)),
+      json_field_raw("added_foreign", json_str_array(added_for)),
+      json_field_raw("added_assume", json_str_array(added_asm)),
+      json_field_raw("added_bug", json_str_array(added_bug)),
+    ],
+  );
+  AuthorityDiff(
+    capability_escalation: esc,
+    widened_capabilities: widened_caps,
+    narrowed_capabilities: narrowed_caps,
+    widened_effects: widened_effs,
+    added_foreign: added_for,
+    added_assume: added_asm,
+    added_bug:,
+    renamed_only: ren_only,
+    json: js,
+  )
+}
+
+/// Renders one [DryRunStep] as an RFC-8259 JSON object.
+///
+/// ## Params
+/// - [s]: Single effect-plan step.
+///
+/// ## Returns
+/// Serialized JSON object string.
+local render_dry_run_step_json(s: DryRunStep) -> Utf8String = json_obj(
+  [
+    json_field_int("seq", s.seq),
+    json_field_str("capability", s.capability),
+    json_field_str("target", s.target),
+    json_field_bool("writes_external", s.writes_external),
+    json_field_bool("idempotent", s.idempotent),
+    json_field_str("detail", s.detail),
+  ],
+);
+
+/// Renders a `--dry-run` effect-plan preview as deterministic RFC-8259 JSON (`zed.dryrun.v1`).
+///
+/// ## Params
+/// - [steps]: Ordered planned effect steps.
+///
+/// ## Returns
+/// Deterministic JSON preview with write/idempotency summary flags.
+render_dry_run_plan_json(steps: [DryRunStep]) -> Utf8String {
+  st = loop i {
+    initial .has_ext = false;
+    initial .all_idemp = true;
+    initial .items: [Utf8String] = [];
+    while i < steps.len;
+    match steps[i] {
+      #outOfBounds -> {
+        break;
+      },
+      s -> {
+        if s.writes_external {
+          has_ext' = true;
+          if !s.idempotent {
+            all_idemp' = false;
+          };
+        };
+        items' = items.push(render_dry_run_step_json(s));
+      },
+    };
+  };
+  json_obj(
+    [
+      json_field_str("schema", "zed.dryrun.v1"),
+      json_field_int("step_count", steps.len),
+      json_field_bool("has_external_writes", st.has_ext),
+      json_field_bool("all_writes_idempotent", st.all_idemp),
+      json_field_raw("steps", json_raw_array(st.items)),
+    ],
+  )
+}
+
+/// Checks exact structural equality of two [DryRunStep] plans in `$O(n)$` time.
+///
+/// ## Params
+/// - [a]: First effect plan.
+/// - [b]: Second effect plan.
+///
+/// ## Returns
+/// `true` iff both plans have identical length and step-by-step fields.
+local effect_plans_equal(a: [DryRunStep], b: [DryRunStep]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    match a[i] {
+      #outOfBounds -> {
+        eq' = false;
+      },
+      sa -> {
+        match b[i] {
+          #outOfBounds -> {
+            eq' = false;
+          },
+          sb -> {
+            same = sa.seq == sb.seq
+              && str_cmp(sa.capability, sb.capability) == 0
+              && str_cmp(sa.target, sb.target) == 0
+              && sa.writes_external == sb.writes_external
+              && sa.idempotent == sb.idempotent
+              && str_cmp(sa.detail, sb.detail) == 0;
+            if !same {
+              eq' = false;
+            };
+          },
+        };
+      },
+    };
+  }.eq
+};
+
+/// Compares two [RunObservation] executions for schedule, secret, and capability-grant invariance.
+///
+/// Detects non-determinism across schedules (`"schedule_dependence"`), secret leakage across differing secret
+/// tags (`"secret_leak"`), grant-dependent behavior (`"grant_dependence"`), and general output/effect
+/// divergences.
+///
+/// ## Params
+/// - [run_a]: First execution observation.
+/// - [run_b]: Second execution observation.
+///
+/// ## Returns
+/// Complete [RelateRunsReport] with invariance booleans and JSON payload.
+relate_runs(run_a: RunObservation, run_b: RunObservation) -> RelateRunsReport {
+  out_eq = str_cmp(run_a.output_digest, run_b.output_digest) == 0;
+  eff_eq = effect_plans_equal(run_a.effect_plan, run_b.effect_plan);
+  both_eq = out_eq && eff_eq;
+  sched_diff = run_a.schedule_id != run_b.schedule_id;
+  secret_diff = run_a.secret_tag != run_b.secret_tag;
+  grants_diff = !str_sets_equal(canonical_str_set(run_a.grants), canonical_str_set(run_b.grants));
+  sched_inv = both_eq || !sched_diff;
+  secret_inv = both_eq || !secret_diff;
+  grant_inv = both_eq || !grants_diff;
+  reason = if both_eq { "none" } else if secret_diff { "secret_leak" } else if sched_diff {
+    "schedule_dependence"
+  } else if grants_diff { "grant_dependence" } else if !out_eq { "output_mismatch" } else {
+    "effect_plan_mismatch"
+  };
+  js = json_obj(
+    [
+      json_field_str("schema", "zed.relate_runs.v1"),
+      json_field_str("run_a", run_a.run_label),
+      json_field_str("run_b", run_b.run_label),
+      json_field_bool("output_invariant", out_eq),
+      json_field_bool("effect_plan_invariant", eff_eq),
+      json_field_bool("schedule_invariant", sched_inv),
+      json_field_bool("secret_invariant", secret_inv),
+      json_field_bool("grant_invariant", grant_inv),
+      json_field_str("divergence_reason", reason),
+    ],
+  );
+  RelateRunsReport(
+    output_invariant: out_eq,
+    effect_plan_invariant: eff_eq,
+    schedule_invariant: sched_inv,
+    secret_invariant: secret_inv,
+    grant_invariant: grant_inv,
+    divergence_reason: reason,
+    json: js,
+  )
+}
